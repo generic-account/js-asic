@@ -1,0 +1,11 @@
+; check.exe builds every program (running all checks) and prints a summary.
+(executable
+ (name check)
+ (libraries protodsl)
+ (preprocess
+  (pps ppx_proto)))
+
+(rule
+ (alias runtest)
+ (action
+  (run ./check.exe)))

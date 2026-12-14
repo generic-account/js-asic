@@ -1,0 +1,10 @@
+(executable
+ (name neg)
+ (libraries protodsl)
+ (preprocess
+  (pps ppx_proto)))
+
+(rule
+ (alias runtest)
+ (action
+  (run ./neg.exe)))
