@@ -9,12 +9,12 @@ You can also include images in this folder and reference them in the markdown. E
 
 ## How it works
 
-Explain how your project works
+Placeholder: `uo_out` is a register loaded with `ui_in + uio_in` each clock (while `ena`), cleared by `rst_n`.
 
 ## How to test
 
-Explain how to use your project
+Drive `ui_in` and `uio_in`; one clock later `uo_out` shows their 8-bit sum.
 
 ## External hardware
 
-List external hardware used in your project (e.g. PMOD, LED display, etc), if any
+None.
