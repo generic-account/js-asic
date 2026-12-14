@@ -1,0 +1,14 @@
+[options]
+mode prove
+
+[engines]
+smtbmc bitwuzla
+
+[script]
+read -formal tt_um_generic_account_js_asic.v
+read -formal props.sv
+prep -top props
+
+[files]
+../src/tt_um_generic_account_js_asic.v
+props.sv

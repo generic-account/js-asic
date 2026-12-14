@@ -1,0 +1,48 @@
+name: ci
+on: [push, workflow_dispatch]
+jobs:
+  ci:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ocaml/setup-ocaml@v3
+        with:
+          ocaml-compiler: 5.3.0
+          dune-cache: true
+
+      - run: opam install ./hw --deps-only --with-test -y
+
+      - name: Generated Verilog is up to date
+        run: |
+          opam exec -- make gen
+          git status --porcelain -- src
+          test -z "$(git status --porcelain -- src)"
+
+      # cocotb needs an iverilog/vvp without OSS CAD Suite's bundled-Python env, so test before adding it to PATH
+      - run: sudo apt-get update && sudo apt-get install -y iverilog
+
+      - uses: astral-sh/setup-uv@v10.4.2
+
+      - run: opam exec -- make test
+
+      - name: Test Summary
+        uses: test-summary/action@v2.6
+        with:
+          paths: test/results.xml
+        if: always()
+
+      - uses: YosysHQ/setup-oss-cad-suite@v4
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - run: make formal
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: test-results
+          path: |
+            test/tb.fst
+            test/results.xml
+            formal/js_asic/logfile.txt
