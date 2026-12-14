@@ -13,7 +13,7 @@ jobs:
 
       - uses: actions/cache@v6
         with:
-          path: ~/.opam
+          path: _opam
           key: opam-deps-${{ runner.os }}-5.3.0-${{ hashFiles('hw/js_asic.opam') }}
 
       - run: opam install ./hw --deps-only --with-test -y
