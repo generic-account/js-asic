@@ -10,48 +10,54 @@ type error = Wait_timeout | Fault | No_response | Parity_error
 let%pin swclk = output
 let%pin swdio = inout
 
-(* We drive SWDIO while SWCLK is low; the target drives it after the rise,
-   so we read its bits on the rise. *)
+(* We drive SWDIO while SWCLK is low and read the target's bits on the rise. *)
 let swd =
-  Line.create ~tx:swdio ~rx:swdio ~start:Immediately ~bit_order:Lsb_first
-    (Timing.clocked swclk ~low:(cycles 8) ~high:(cycles 7) ~setup:(cycles 2) ~hold:(cycles 1))
+  line ~tx:swdio ~rx:swdio ~bit_order:Lsb_first ~byte_order:Little_endian
+    (Timing.clocked swclk ~t_low:(cycles 8) ~t_high:(cycles 7) ~t_setup:(cycles 2) ~t_hold:(cycles 1))
 
 let%param ap = bits 1 (* APnDP *) and addr = bits 2 (* A[3:2] *) and wdata = bits 32
 let%result rdata = bits 32
-let%var ack = bits 3 and tries = bits 4 and parity_ok = bits 1
+let%var ack = bits 3 and tries = bits 4 and request_ok = bits 1 and data_ok = bits 1
 
-let request rnw = frame [ field vdd; parity Even [ field ap; field rnw; field addr ]; field gnd; field vdd ]
-let target_drives items = by_receiver (frame ~sample:Clock_rise items)
+let request rnw =
+  [ reserved vdd (* start *);
+    parity Even ~ok:request_ok [ field ap; reserved rnw; field addr ];
+    reserved gnd (* stop *);
+    reserved vdd (* park *) ]
 
 let read_frame =
-  [ request vdd;
-    skip 1 (* turnaround *);
-    target_drives [ field ack ];
-    branch (ack ==:. 0b001) [ target_drives [ parity Even ~ok:parity_ok [ field rdata ] ] ];
-    skip 1 ]
+  request vdd
+  @ [ skip 1 (* turnaround *);
+      by_receiver [ field ack ];
+      branch (ack ==:. 0b001) [ by_receiver [ parity Even ~ok:data_ok [ field rdata ] ] ];
+      skip 1 ]
 
 let write_frame =
-  [ request gnd;
-    skip 1;
-    target_drives [ field ack ];
-    skip 1;
-    branch (ack ==:. 0b001) [ parity Even [ field wdata ] ] ]
+  request gnd
+  @ [ skip 1;
+      by_receiver [ field ack ];
+      skip 1;
+      branch (ack ==:. 0b001) [ parity Even ~ok:data_ok [ field wdata ] ] ]
 
 (* Repeat the whole transfer while the target answers WAIT. *)
+type state = Try
+
 let with_retries frame =
   seq
     [ tries := zero 4;
-      ack := of_int ~width:3 0b010;
-      while_ (ack ==:. 0b010)
-        [ check (tries <:. 8) ~else_:[ fail Wait_timeout ];
-          tries := tries +:. 1;
-          send swd frame ];
-      choose ack [ case 0b001 []; case 0b100 [ fail Fault ] ] ~else_:[ fail No_response ] ]
+      machine Try (function
+        | Try ->
+            [ branch (tries ==:. 8) [ fail Wait_timeout ];
+              tries := tries +:. 1;
+              send swd frame;
+              branch (ack ==:. 0b010) [ goto Try ] ]);
+      branch (ack ==:. 0b100) [ fail Fault ];
+      branch (ack <>:. 0b001) [ fail No_response ] ]
 
-let%transaction read = [ parity_ok := vdd; with_retries read_frame; check parity_ok ~else_:[ fail Parity_error ] ]
+let%transaction read = [ with_retries read_frame; branch (~:data_ok) [ fail Parity_error ] ]
 let%transaction write = [ with_retries write_frame ]
 
 (* At least 50 ones, then at least 2 idle cycles. *)
-let%transaction line_reset = [ send swd [ field (ones 56); field (zero 2) ] ]
+let%transaction line_reset = [ send swd [ reserved (ones 56); reserved (zero 2) ] ]
 
 let%process swd_host = [ read; write; line_reset ]

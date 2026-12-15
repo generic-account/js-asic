@@ -1,8 +1,6 @@
 (* Two rewrites; that is the whole ppx.
 
    [let%k x = e and y = f]  ==>  [let x = Protodsl.Proto.Declare.k "x" e and y = ...]
-   ([let%process] also adds [: error Protodsl.Proto.process]: every protocol
-   file declares its [type error], possibly empty: [type error = |].)
 
    [let%fields can = { id = bits 11; dlc = bits 4 }]  ==>
      [type can = { id : Protodsl.Proto.t; dlc : Protodsl.Proto.t }
@@ -31,9 +29,7 @@ let rule kind =
            (List.map
               (fun vb ->
                 let loc = vb.pvb_loc in
-                let e = declare ~loc kind (name_of kind vb) vb.pvb_expr in
-                let e = if kind = "process" then [%expr ([%e e] : error Protodsl.Proto.process)] else e in
-                { vb with pvb_expr = e })
+                { vb with pvb_expr = declare ~loc kind (name_of kind vb) vb.pvb_expr })
               vbs)))
 
 let fields =

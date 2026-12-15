@@ -1,4 +1,4 @@
-# Protocol description DSL, v4
+# Protocol description DSL, v5
 
 An OCaml library (with a 40-line ppx) for describing wire protocols. Each
 description is built into an IR (`src/ir.ml`). The IR then feeds two
@@ -6,7 +6,7 @@ backends: a Hardcaml reference circuit, and microcode for the chip's
 protocol engines. Neither backend exists yet.
 
 - `src/proto.mli`: the whole language. Start here.
-- `examples/`: UART, I2C (controller and target), SPI target, a CAN node
+- `examples/`: UART, I2C (controller and target), an SPI target, a CAN node
   with fault confinement, an SWD host, 10BASE-T Ethernet, a glitch
   generator, and `boards.ml`, the programs that place them on the chip.
 - `neg/neg.ml`: mistakes that are rejected at build time, with their messages.
@@ -42,18 +42,26 @@ dune test --root .   # builds every program, prints summaries and the negative c
   time per process.
 - **Pin sharing:** decided at the program level (`~share`); open-drain pins
   default to wired-AND. Two drivers without a `~share` is a build error.
-- **Receiving:** in a received frame, `field x` *stores* into a var. Only
-  constants are *checked*. A param or expression there is a build error:
-  match explicitly with `branch` after receiving.
+- **Frame items, by what the reader does:** `field x` is data (stored into
+  a var; a param or expression there is a build error, so match with
+  `branch` after receiving); `expect c ~else_:[..]` is a fixed value the
+  reader checks; `reserved c` is a fixed value the reader ignores.
 - **`~else_`:** one label, always taking a list of steps; an error is the
-  step `fail Err`.
-- **Default for failed constant checks:** a failed constant check runs the
-  field's own `~else_`, or otherwise the `~else_` of the `receive`.
+  step `fail Err`. No defaults on `send` / `receive`, and no `check`:
+  write `branch bad [ fail Err ]`.
+- **Control flow:** `machine start ~on:[ (cond, State) ] (function State ->
+  [ ..; goto Next ] | ..)` over an ordinary OCaml variant. `goto` is the
+  only loop; `~on` jumps from any state at any bit (I2C START/STOP, SPI
+  chip select).
 - **Errors:** `catch [steps] ~on_error:(function ...)` around any group of
-  steps. An uncaught `fail` ends the transaction and reports to the host.
+  steps, each with its own error type. An uncaught `fail` ends the
+  transaction and reports to the host.
+- **Starting:** `receive` starts now (write `wait (falls rx)` before it);
+  Ethernet uses `hunt pattern`.
 - **CRC and parity:** outcomes are values (`~ok:var`), checked explicitly,
   because CAN signals a CRC error only after the ACK delimiter.
-- **One frame description serves both `send` and `receive`.**
+- **One frame description serves both `send` and `receive`;** parts that
+  differ by side are function arguments.
 
 ## Goals
 

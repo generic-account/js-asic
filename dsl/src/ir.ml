@@ -8,7 +8,7 @@ type phys = Ui of int | Uo of int | Uio of int (* Tiny Tapeout pin banks *)
 type channel = { chan_name : string; chan_width : int; to_host : bool }
 type reg = Param | Result | Var
 
-type time = Ns of int | Cycles of int | Bit_times of int | Cycles_of of expr
+type time = Ns of int | Cycles of int | Bit_times of line_timing * int | Cycles_of of expr
 
 and expr = { e : expr_node; width : int }
 
@@ -22,87 +22,88 @@ and expr_node =
   | Is of pin * level
   | Rises of pin
   | Falls of pin
-  | Stable of expr * time
+  | Stable of expr * time (* has held for the last [time], continuously *)
   | Has_data of channel
   (* program level only: pin sharing *)
   | Drive_value of string
   | Drive_enable of string
   | Pin_in of phys
 
+(* The bit clock of a line. *)
+and line_timing =
+  | Period of time
+  | Quanta of { quantum : time; segments : int * int * int * int; sjw : int }
+  | Clocked of { clock : pin; t_low : time; t_high : time; t_setup : time; t_hold : time }
+  | Clocked_by of pin * edge
+
+and edge = Rise | Fall
+
 type bit_order = Msb_first | Lsb_first
 type byte_order = Big_endian | Little_endian
 type coding = Nrz | Nrzi | Manchester
-type sample = Middle | Clock_rise | Clock_fall
-type parity = Even | Odd
 type on_loss = Stop | Listen
-type start = Falling_edge | Rising_edge | Immediately | After of expr
+type attrs = { bit_order : bit_order option; byte_order : byte_order option; coding : coding option }
+type length = Bytes of expr | Until of expr
 
-type attrs = {
-  bit_order : bit_order option;
-  byte_order : byte_order option;
-  coding : coding option;
-  sample : sample option;
+(* Frame items and steps share one type, so [branch], [fail] and [goto] serve both. *)
+type +'e line = {
+  tx : pin option;
+  rx : pin option;
+  line_attrs : attrs;
+  timing : line_timing;
+  stretch : (time * 'e node list) option; (* Clocked with an open-drain clock *)
 }
 
-
-(* Frame items and steps share one type so [branch] and [choose] serve both. *)
-type 'e timing =
-  | Bit_period of time
-  | Bit_timing of { quantum : time; segments : int * int * int * int; sjw : int }
-  | Clocked of {
-      clock : pin;
-      period : time option;
-      low : time;
-      high : time;
-      setup : time;
-      hold : time;
-      stretch : (time * 'e node list) option;
-    }
-  | Clocked_by of pin
-
-and 'e line = { tx : pin option; rx : pin option; start : start; line_attrs : attrs; timing : 'e timing }
-
-and 'e node =
+and +'e node =
   (* items *)
-  | Field of { x : expr; attrs : attrs; bytes : expr option; max_bytes : int option; else_ : 'e node list option }
-  | Reserved of expr
-  | Frame of attrs * 'e node list
-  | Parity of { kind : parity; ok : expr option; over : 'e node list }
-  | Crc of { width : int; poly : int; init : int; xor_out : int; attrs : attrs; ok : expr option; over : 'e node list }
-  | Stuffed of { after : int; over : 'e node list; else_ : 'e node list }
-  | By_receiver of 'e node
-  | Monitored of { on_loss : on_loss; over : 'e node list; else_ : 'e node list }
-  | Skip of int
-  | Stream of {
-      ch : channel;
+  | Field : { x : expr; bytes : expr option } -> 'e node
+  | Expect : expr * 'e node list -> 'e node
+  | Reserved : expr -> 'e node
+  | Hunt : expr -> 'e node
+  | Frame : attrs * 'e node list -> 'e node
+  | Crc : {
+      width : int;
+      poly : int;
+      init : int;
+      xor_out : int;
       attrs : attrs;
-      bytes : expr option;
+      ok : expr;
+      over : 'e node list;
+    }
+      -> 'e node
+  | Stuffed : { after : int; over : 'e node list; else_ : 'e node list } -> 'e node
+  | By_receiver : 'e node list -> 'e node
+  | Monitored : { on_loss : on_loss; over : 'e node list; else_ : 'e node list } -> 'e node
+  | Skip : int -> 'e node
+  | Stream : {
+      ch : channel;
+      length : length;
       max_bytes : int;
-      until : expr option;
       count : expr option;
       else_ : 'e node list;
     }
+      -> 'e node
   (* both *)
-  | Branch of expr * 'e node list * 'e node list
-  | Choose of expr * (expr * 'e node list) list * 'e node list
+  | Branch : expr * 'e node list * 'e node list -> 'e node
+  | Fail : 'e -> 'e node
+  | Goto : int -> 'e node (* a state of the nearest machine *)
+  | Goto_pending : Obj.t -> 'e node (* before its machine numbers it *)
   (* steps *)
-  | Send of 'e line * 'e node list
-  | Receive of 'e line * 'e node list * 'e node list option
-  | Drive of pin * level
-  | Assign of expr * expr
-  | Hold of time
-  | Wait of expr * time option * 'e node list
-  | Check of expr * 'e node list
-  | Fail of 'e
-  | While of expr * 'e node list
-  | Forever of 'e node list
-  | Catch of 'e node list * ('e -> 'e node list)
-  | Seq of 'e node list
-  | Pop of channel * expr
-  | Push of channel * expr
+  | Send : 'e line * 'e node list -> 'e node
+  | Receive : 'e line * 'e node list -> 'e node
+  | Drive : pin * level -> 'e node
+  | Assign : expr * expr -> 'e node
+  | Hold : time -> 'e node
+  | Wait : expr * time option * 'e node list -> 'e node
+  | Stay : 'e node
+  | Machine : { states : 'e node list list; on : (expr * int) list } -> 'e node (* starts in state 0 *)
+  | Catch : 'a node list * ('a -> 'e node list) -> 'e node
+  | Seq : 'e node list -> 'e node
+  | Pop : channel * expr -> 'e node
+  | Push : channel * expr -> 'e node
 
-type 'e transaction = { t_name : string; body : 'e node list }
-type 'e process = { p_name : string; transactions : 'e transaction list }
+type +'e transaction = { t_name : string; body : 'e node list }
+type +'e process = { p_name : string; transactions : 'e transaction list }
 type instance = Instance : { i_name : string; process : 'e process; pins : (pin * phys) list } -> instance
 type resolved = { value : expr; enable : expr; conflict : expr }
 type program = { prog_name : string; instances : instance list; shares : (phys * resolved) list }
