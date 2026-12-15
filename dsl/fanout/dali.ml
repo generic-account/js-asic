@@ -79,14 +79,14 @@ let%transaction control =
             goto Settle ]
       | Settle -> [ wait bus_settled; goto Send ]
       | Send ->
-          [ send dali forward_frame (* ends at its last read, 208 us before the stop condition begins *);
+          [ send dali forward_frame;
             branch (twice &: ~:second) [ second := vdd; goto Again ];
             branch wants_answer [ goto Answer ];
             report Ok ]
       | Again (* 102 9.x: a "send twice" command again, within 100 ms *) ->
           [ wait bus_settled ~timeout:(ms 100) ~else_:[ report Not_sent ]; goto Send ]
       | Answer (* 101 8.x: a backward frame starts 5.5..10.5 ms after a forward frame; accept 2.4..12.4 ms *) ->
-          [ wait (falls dali_rx) ~timeout:(us 2600) (* 208 us tail of last bit + 2.4 ms *) ~else_:[ goto Window ];
+          [ wait (falls dali_rx) ~timeout:(us 2400) ~else_:[ goto Window ];
             report Garbled ]
       | Window -> [ wait (falls dali_rx) ~timeout:(ms 10) ~else_:[ report No_answer ]; goto Backward ]
       | Backward ->

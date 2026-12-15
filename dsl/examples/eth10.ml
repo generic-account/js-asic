@@ -67,7 +67,7 @@ let%transaction transmit =
                   [ collided := vdd;
                     hold (cycles 1) (* the jam starts its own bit grid *);
                     send eth [ reserved (ones 32) ] ]);
-            hold (ns 300) (* last 25 ns of last bit + TP_IDL (250..350 ns, 14.3.1.2.1); td idles high *);
+            hold (ns 250) (* TP_IDL (14.3.1.2.1): td idles high *);
             drive td_en low;
             hold (ns 9600) (* inter-packet gap *);
             branch collided [ goto Backoff ];

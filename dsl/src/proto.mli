@@ -77,7 +77,8 @@ val cycles_of : ?min:time -> t -> time
     holds until the next one, or until a transfer drives the pin. Pins
     {e rest} at reset and whenever a transaction ends, however it ends
     (also when the host stops it): a line's tx and a clock we drive are
-    idle (see Lines), any other output low, other pins released. *)
+    idle (see Lines; an open-drain clock is released), any other output
+    low, other pins released. *)
 
 type 'can pin
 type 'can pin_kind
@@ -181,15 +182,15 @@ type no_machine
     next bit's change (JTAG's TMS on the last bit); of the line's own
     pins, it is a build error.
     - [Timing.period p]: each bit lasts [p] and is read in its middle. A
-      transfer ends at its last read; the end of a send's last bit
-      overlaps the steps after it.
+      receive ends at its last read, a send at the end of its last bit.
     - [Timing.quanta]: as [period], read at the sample point; a transfer
       ends at the end of its last bit.
     - [Timing.pulses]: each bit is its symbol, and starts when its first
       level starts. The reader takes each change to that level as the start
       of a bit (at least the shorter symbol's length after the last one)
-      and reads the level [read] after it. A transfer ends at its last
-      read; the rest of the last symbol overlaps the steps after it.
+      and reads the level [read] after it: a 1 if it is the 1 symbol's
+      level there (the symbols must differ there). A receive ends at its
+      last read, a send at the end of its last symbol.
       In a [by_receiver] item the transmitter sends a 1's first level and
       the receiver, from the start it sees, its own symbol (on an
       open-drain pin, a 0 wins: 1-Wire's read slots, CEC's ACK).
@@ -396,7 +397,7 @@ val fail : 'e -> ('s, 'e) step
 
 val goto : 's -> ('s, 'e) step (** go to a state of the enclosing [machine] *)
 
-val forever : ('s, 'e) step list -> ('s0, 'e) step
+val forever : (no_machine, 'e) step list -> ('s, 'e) step
 (** The steps, again and again: a machine of one state. *)
 
 val code : 'e -> width:int -> t

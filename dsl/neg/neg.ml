@@ -36,6 +36,8 @@ let () =
   (* Pin groups and pulse timing. *)
   let pulse = [ high, cycles 2; low, cycles 3 ] in
   let pulses zero one read = Timing.pulses ~zero ~one ~read:(cycles read) in
+  expect_error "pulses symbols equal at read" (fun () ->
+      Timing.pulses ~zero:[ (high, cycles 10); (low, cycles 10) ] ~one:[ (high, cycles 20); (low, cycles 5) ] ~read:(cycles 2));
   expect_error "empty zero" (fun () -> pulses [] pulse 1);
   expect_error "empty one" (fun () -> pulses pulse [] 1);
   expect_error "different pulse starts" (fun () -> pulses pulse [ low, cycles 5 ] 1);
@@ -78,7 +80,6 @@ let () =
       proc "dl" [ send line_ [ field v ~bits:w ~into:w ] ]);
   expect_error "multiply in field count" (fun () -> proc "mf" [ send line_ [ field v ~bits:(v *: w) ] ]);
   expect_error "forever without time" (fun () -> forever [ v := w ]);
-  expect_error "unknown forever state" (fun () -> forever [ wait ok; goto 1 ]);
   expect_error "code with an argument" (fun () -> code (Some 1) ~width:8);
   (* Grid continuation and setup costs. *)
   expect_error "drive a lane between sends" (fun () ->

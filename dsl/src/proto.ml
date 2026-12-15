@@ -250,6 +250,17 @@ module Timing = struct
     in
     check zero;
     check one;
+    (* The level a symbol has [r] cycles in, if its lengths are constants. *)
+    let level_at symbol r =
+      let rec go t = function
+        | [] -> None
+        | (l, d) :: rest -> (match minimum d with Some n when r < t + n -> Some l | Some n -> go (t + n) rest | None -> None)
+      in
+      go 0 symbol
+    in
+    (match minimum read with
+    | Some r when level_at zero r <> None && level_at zero r = level_at one r -> err "Timing.pulses: the symbols have the same level at ~read"
+    | _ -> ());
     Pulses { zero; one; read }
 end
 
@@ -446,9 +457,7 @@ let machine ?(on = []) start f =
   [ Machine { start; states; on } ]
 
 let forever body =
-  let loop = flat body @ [ Goto 0 ] in
-  if List.exists (( <> ) 0) (List.concat_map gotos loop) then err "forever: only state 0 exists";
-  machine () (fun () -> [ loop ])
+  machine () (fun () -> [ flat body @ [ Goto 0 ] ])
 
 (* The registers stored into by [x]; each at most once. *)
 let destinations what x =
