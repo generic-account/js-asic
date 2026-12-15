@@ -39,7 +39,7 @@ type line_timing =
   | Clocked of { clock : pin; t_low : time; t_high : time; t_hold : time }
   | Clocked_by of { clock : pin; sample : edge; t_hold : time }
 
-type bit_order = Msb_first | Lsb_first | Lsb_in_byte
+type bit_order = Msb_first | Lsb_first
 type coding = Nrz | Manchester
 type line = { tx : pin option; rx : pin option; bit_order : bit_order; coding : coding; timing : line_timing }
 

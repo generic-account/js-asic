@@ -1,4 +1,4 @@
-# Protocol description DSL, v9
+# Protocol description DSL, v10
 
 An OCaml library (with a 40-line ppx) for describing wire protocols. Each
 description is built into an IR (`src/ir.ml`). The IR then feeds two
@@ -24,8 +24,9 @@ dune test --root .   # builds every program, prints summaries and the negative c
 - It has a few identical **engines**. Each is a sequencer running microcode
   from SRAM, with a shifter, a CRC/LFSR unit, timers, a 16-bit ALU, a line
   coder and FIFOs. There is no CPU.
-- A process runs on one engine. Timing is deterministic, and whole
-  transactions run on-chip: the host only loads programs, sets params and
+- A process runs on one engine. Timing is exact (the steps between two
+  timed steps run in one cycle; a backend that cannot do that for a
+  program rejects it), and whole transactions run on-chip: the host only loads programs, sets params and
   moves FIFO data.
 - Each drivable pin combines up to 4 signals through small lookup tables
   (value, enable), so engines can share a pin.

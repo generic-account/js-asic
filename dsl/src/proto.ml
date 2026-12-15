@@ -152,7 +152,7 @@ let rec gotos = function Goto s -> [ s ] | Machine _ -> [] | n -> List.concat_ma
 
 (* ---------------- Lines ---------------- *)
 
-type bit_order = Ir.bit_order = Msb_first | Lsb_first | Lsb_in_byte
+type bit_order = Ir.bit_order = Msb_first | Lsb_first
 type coding = Ir.coding = Nrz | Manchester
 type edge = Ir.edge = Rise | Fall
 type timing = Ir.line_timing
@@ -242,6 +242,8 @@ let stuffed ~after ~else_ over =
   if over = [] then err "stuffed over nothing";
   if List.exists (exists_item (function Stuffed _ -> true | _ -> false)) over then err "stuffed inside stuffed";
   if List.exists has_skip over then err "stuffed over a skip: nobody drives those bits";
+  if List.exists (exists_item (function By_receiver _ -> true | _ -> false)) over then
+    err "stuffed over a by_receiver: the run would change hands";
   [ Stuffed { after; over; else_ = flat else_ } ]
 
 let by_receiver l = [ By_receiver (flat l) ]
@@ -281,7 +283,7 @@ let frame what ~reads f =
 let send l f = [ Send (l, frame "send" ~reads:false f) ]
 let receive ?hunt l f = Option.iter (const "receive ~hunt") hunt; [ Receive (l, hunt, frame "receive" ~reads:true f) ]
 let drive p l = [ Drive (p, l) ]
-let hold t = [ Hold t ]
+let hold t = at_least 1 "hold" t; [ Hold t ]
 
 let wait ?timeout ?(else_ = []) c =
   one_bit "wait" c;
@@ -301,6 +303,17 @@ let index what v =
 let fail e = [ Fail (index "errors" e) ]
 let goto s = [ Goto (index "machine states" s) ]
 
+(* The states [l] can go to before any step that takes time, and whether
+   every path through [l] takes time or jumps. *)
+let rec instant = function
+  | [] -> ([], false)
+  | (Send _ | Receive _ | Hold _ | Wait _ | Pop _ | Fail _) :: _ -> ([], true)
+  | Goto s :: _ -> ([ s ], true)
+  | Branch (_, a, b) :: rest ->
+      let ga, ta = instant a and gb, tb = instant b in
+      if ta && tb then (ga @ gb, true) else let g, t = instant rest in (ga @ gb @ g, t)
+  | _ :: rest -> instant rest
+
 let machine ?(on = []) start f =
   let states = ref [] in
   let rec visit i =
@@ -312,7 +325,13 @@ let machine ?(on = []) start f =
   let start = index "machine states" start in
   visit start;
   let on = List.map (fun (c, s) -> one_bit "machine ~on" c; let i = index "machine states" s in visit i; (c, i)) on in
-  [ Machine { start; states = List.rev !states; on } ]
+  let states = List.rev !states in
+  let rec loop path i =
+    if List.mem i path then err "machine: a loop of states with no step that takes time (add a wait or hold)";
+    List.iter (loop (i :: path)) (fst (instant (List.assoc i states)))
+  in
+  List.iter (fun (i, _) -> loop [] i) states;
+  [ Machine { start; states; on } ]
 
 (* The registers stored into by [x]; each at most once. *)
 let destinations what x =
@@ -504,10 +523,11 @@ and transfer u (l : line) f ~sending =
   (match own with
   | Some p -> add_pin u p
   | None -> err "%s on a line without ~%s" what (if sending then "tx" else "rx"));
-  if List.exists (other_way ~sending) f then (
+  (* a quanta transfer resyncs on rx *)
+  if (match l.timing with Quanta _ -> true | _ -> false) || List.exists (other_way ~sending) f then (
     match other with
     | Some p -> add_pin u p
-    | None -> err "%s: by_receiver and monitored need a line with both ~tx and ~rx" what);
+    | None -> err "%s: by_receiver, monitored and Timing.quanta need a line with both ~tx and ~rx" what);
   timing u l.timing;
   until_last ~last:true ~in_crc:false f;
   items u { reads = not sending; later = [] } f

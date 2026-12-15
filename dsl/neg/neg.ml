@@ -56,6 +56,10 @@ let () =
   expect_error "stuffed over a skip" (fun () -> stuffed ~after:5 ~else_:[] [ skip 2 ]);
   expect_error "stream on a 16-bit FIFO" (fun () -> stream words_in);
   expect_error "stuffed inside stuffed" (fun () -> stuffed ~after:5 ~else_:[] [ stuffed ~after:3 ~else_:[] [ field v ] ]);
+  expect_error "stuffed over a by_receiver" (fun () -> stuffed ~after:5 ~else_:[] [ field v; by_receiver [ field w ] ]);
+  expect_error "quanta send without ~rx" (fun () ->
+      proc "q" [ send (line ~tx (Timing.quanta ~quantum:(ns 100) ~before:16 ~after:3 ~sjw:3)) [ field v ] ]);
+  expect_error "hold (cycles 0)" (fun () -> hold (cycles 0));
   expect_error "two arbitrations" (fun () -> send line_ [ arbitration ~won:ok [ field v ]; arbitration ~won:ok [ field w ] ]);
   expect_error "0-bit ~bytes" (fun () -> stream bytes_in ~bytes:empty);
   expect_error "send without ~tx" (fun () -> proc "s" [ send rx_only [ field v ] ]);
@@ -76,6 +80,8 @@ let () =
   expect_error "error with an argument" (fun () -> fail (Some 3));
   expect_error "error index over 255" (fun () -> fail 1000);
   expect_error "endless states" (fun () -> machine 0 (fun i -> [ goto (i + 1) ]));
+  expect_error "a loop that takes no time" (fun () ->
+      machine 0 (function 0 -> [ v := v +:. 1; branch (v ==:. 9) [ goto 1 ] ~else_:[ goto 0 ] ] | _ -> [ wait ok ]));
   expect_error "branch on a field read later" (fun () ->
       proc "late" [ receive line_ [ branch (v ==:. 0) [ field w ]; field v ] ]);
   expect_error "~bytes from a field read later" (fun () ->

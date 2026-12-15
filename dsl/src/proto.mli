@@ -1,9 +1,9 @@
-(** Protocol descriptions, v9. Start a file with [open Protodsl.Proto].
+(** Protocol descriptions, v10. Start a file with [open Protodsl.Proto].
 
     {b Declare, then use.} Everything with a name is a top-level [let%kind]:
     {v
       let%pin sda = open_drain                 (* input | output | open_drain | inout *)
-      let%param device = bits 7                (* host -> chip, read-only here *)
+      let%param device = bits 7                (* host -> chip; written while idle *)
       let%result value = bits 8                (* chip -> host, the transaction's answer *)
       let%var rx_byte = bits 8 and n = bits 4  (* a register; keeps its value until assigned *)
       let%from_host tx_data = bits 8           (* host FIFOs *)
@@ -22,13 +22,16 @@
     {b Steps} run in order; an assignment is visible to the next step.
     [send], [receive], [hold], [wait], [pop] and [machine] take time; the
     others take none. Control flow is [branch] and [machine] /
-    [goto] (the only loop). [fail e] ends the transaction and reports [e]
+    [goto] (the only loop; each loop must take time). [fail e] ends the transaction and reports [e]
     to the host; to recover instead, [goto] a state.
 
     {b Build errors.} Mistakes OCaml's types cannot see raise
     [Invalid_argument] when the declaration is built, which [dune build]
     runs: e.g. a param in a received frame, two programs driving a pin
-    without [~share], a width mismatch. *)
+    without [~share], a width mismatch.
+
+    {b Params} are written by the host only while their process runs no
+    transaction. *)
 
 (** {1 Expressions} *)
 
@@ -42,10 +45,14 @@ type 'a shape
 val bits : int -> t shape
 
 (** {1 Time} Exact counts of 60 MHz cycles ([ns] rounds up; a fraction of
-    a bit rounds down), from the end of the previous step that takes time:
-    steps that take no time in between delay only their own effects (a
-    [drive], a [push]), by one cycle each. Pins are seen 2 cycles late
-    (synchronisers), the same for every backend. *)
+    a bit rounds down), on the pins. A step that takes time counts as
+    such even when it takes 0 cycles. The steps between two such steps run
+    in order (each sees the ones before) in the cycle after the first one
+    ends; their effects land in that cycle (the last drive of a pin wins),
+    and the second step starts there (or at its next bit, if it continues
+    a bit grid). The engine sees pins 2 cycles late
+    (synchronisers) and allows for it. A backend that cannot run a program
+    this way rejects it. *)
 
 type time
 
@@ -89,8 +96,9 @@ val stable : t -> for_:time -> t
     passed since reset). *)
 
 (** {1 Host FIFOs} [push] into a full FIFO drops the word and sets the
-    FIFO's overflow flag; a [stream] that finds its FIFO empty sends 0s and
-    sets the underrun flag. The host reads both flags. *)
+    FIFO's overflow flag. A [stream] that finds its FIFO empty sends a byte
+    of 0s; once that is read, it sets the underrun flag, and an enclosing
+    [crc] sends its CRC inverted. The host reads both flags. *)
 
 type +'dir channel
 
@@ -134,11 +142,12 @@ type no_machine
       ends [t_hold] after its last clock fall; one that continues the grid
       began its first bit at that fall.
     - [Timing.clocked_by]: someone else drives the clock. We read at the
-      [sample] edge; the other edge is the change edge. Each bit of ours is
-      driven [t_hold] after the change edge before its sample edge, or at
-      once if that edge has passed or does not exist. A transfer ends at
-      its last sample edge, or, if its last bit is ours, [t_hold] after the
-      change edge that follows it. *)
+      [sample] edge; the other edge is the change edge. Our tx changes
+      (to a bit of ours, or to idle after one) [t_hold] after a change
+      edge; a transfer's first bit goes out at once if its change edge has
+      passed. A transfer ends at its last sample edge, or, if its last bit
+      is ours, [t_hold] after the next change edge (if none comes, as in
+      SPI modes 1 and 3, a [~on] ends it). *)
 
 type timing
 type edge = Ir.edge = Rise | Fall
@@ -149,7 +158,7 @@ module Timing : sig
   val quanta : quantum:time -> before:int -> after:int -> sjw:int -> timing
   (** CAN. Each bit: 1 sync quantum, [before] quanta, the sample point,
       [after] quanta. A receive that does not continue a grid hard-syncs to
-      its start. Every transfer resyncs as ISO 11898-1 11.3.2 says: on a
+      its start. Every transfer (so its line needs [~rx]) resyncs as ISO 11898-1 11.3.2 says: on a
       recessive-to-dominant edge after a recessive sample, at most once a
       bit, an edge before the sample point lengthens [before], one after it
       shortens [after], by at most [sjw] quanta; not while this side drives
@@ -162,7 +171,6 @@ end
 type bit_order = Ir.bit_order =
   | Msb_first
   | Lsb_first (** bit 0 first, so whole bytes go little-endian *)
-  | Lsb_in_byte (** a field of whole bytes: most significant byte first, each bit 0 first (Ethernet) *)
 
 type coding = Ir.coding = Nrz | Manchester
 (** Manchester (IEEE 802.3), on [period] lines only: 1 = low then high. The
@@ -212,12 +220,12 @@ val stream : ?bytes:t -> _ channel -> ('s, 'e) item
 (** [bytes] bytes (default 1) straight from / to a host FIFO of bytes. The
     sender takes each byte from a [from_host] FIFO when its first bit is
     due, and pops it once that bit is read (a transfer cut off before
-    leaves it there); the reader pushes a [to_host] one. *)
+    leaves it there); the reader pushes to a [to_host] one. *)
 
 val stream_until : count:t -> [ `To_host ] channel -> t -> ('s, 'e) item
 (** [stream_until ch c ~count]: receive only, the last item of its frame
-    (or of a [crc] that is). Bytes until [c], tested all the time; a
-    partial last byte is dropped. The number of bytes goes into the var
+    (or of a [crc] that is). Bytes until [c], tested from the start of
+    the receive (also during a [~hunt]); a partial last byte is dropped. The number of bytes goes into the var
     [count] when [c] stops it; bytes beyond what [count] can count are
     read but not pushed. *)
 
@@ -236,7 +244,8 @@ val crc :
 val stuffed : after:int -> else_:('s, 'e) step list -> ('s, 'e) item list -> ('s, 'e) item
 (** A complement bit after [after] equal bits, also after the region's
     last bit; it starts the next run. The reader drops it and runs [else_]
-    on [after + 1] equal bits. Not inside another [stuffed]. *)
+    on [after + 1] equal bits. Not around another [stuffed], a [skip] or a
+    [by_receiver]. *)
 
 val by_receiver : ('s, 'e) item list -> ('s, 'e) item
 (** Driven by the receiver (an ACK slot). Not covered by an enclosing
@@ -269,7 +278,7 @@ val send : line -> ('s, 'e) item list -> ('s, 'e) step
 
 val receive : ?hunt:t -> line -> ('s, 'e) item list -> ('s, 'e) step
 (** Starts now. With [~hunt:c], it first skips bits until the last ones
-    read equal the constant [c] (in the line's bit and byte order), e.g.
+    read equal the constant [c] (in the line's bit order), e.g.
     Ethernet's SFD. *)
 
 val drive : 'l pin -> 'l level -> ('s, 'e) step
@@ -277,7 +286,7 @@ val drive : 'l pin -> 'l level -> ('s, 'e) step
 val ( := ) : t -> t -> ('s, 'e) step
 (** Into a var, a result, or a concatenation of distinct ones. *)
 
-val hold : time -> ('s, 'e) step (** exactly this long *)
+val hold : time -> ('s, 'e) step (** exactly this long; at least 1 cycle *)
 
 val wait : ?timeout:time -> ?else_:('s, 'e) step list -> t -> ('s, 'e) step
 (** Until the condition holds; after [timeout], run [else_] instead. *)

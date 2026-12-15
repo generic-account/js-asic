@@ -30,8 +30,8 @@ let%to_host rx_frames = bits 99
 let packed = concat_msb [ msg.ide; msg.id; msg.id_ext; msg.rtr; msg.dlc; msg.data ]
 
 type state =
-  | Start | Idle | Sending | Receiving | Received | Error_flag | Overload | Delimiter | Intermission | Suspended
-  | Recovering
+  | Start | Idle | Sending | Receiving | Received | Error_flag | Flag_done | Still_dominant | Overload | Delimiter
+  | Intermission | Suspended | Recovering
 
 let passive = (tx_errors >=:. 128) |: (rx_errors >=:. 128)
 let bus_off = tx_errors >=:. 256
@@ -45,6 +45,7 @@ let error = seq [ branch transmitted [ tx_errors := tx_errors +:. 8 ] ~else_:[ r
 let plus8 = branch transmitted [ tx_errors := tx_errors +:. 8 ] ~else_:[ rx_plus 8 ]
 let dominant_flag = monitored ~else_:[ plus8; goto Error_flag ] [ reserved (zero 6) ] (* rules 4, 5 *)
 let nack = seq [ branch (~:passive) [ tx_errors := tx_errors +:. 8 ]; goto Error_flag ]
+let check_bus_off = branch bus_off [ recovered := zero 8; goto Recovering ]
 
 (* SOF to the ACK delimiter, for both sides. A CRC error is signalled
    after the ACK delimiter, so the receiver tests [crc_ok] then. *)
@@ -93,26 +94,27 @@ let%transaction node =
             receive can [ expect vdd ~else_:[ goto Overload ] ];
             goto Intermission ]
       | Error_flag ->
-          [ branch bus_off [ recovered := zero 8; goto Recovering ];
+          [ check_bus_off;
             branch passive
-              [ (* a passive flag ends at 6 equal bits on the bus, which stuffing detects *)
-                receive can [ stuffed ~after:5 ~else_:[ goto Delimiter ] [ reserved (zero 64) ] ] ]
+              [ (* a passive flag ends at 6 equal bits on the bus, which stuffing detects;
+                   128 bits outlast any frame *)
+                receive can [ stuffed ~after:5 ~else_:[ goto Flag_done ] [ reserved (zero 128) ] ] ]
               ~else_:[ send can [ dominant_flag ] ];
-            branch (~:transmitted) [ wait (is can_rx high) ~timeout:(bit_times 1) ~else_:[ rx_plus 8 ] ] (* rule 2 *);
+            goto Flag_done ]
+      | Flag_done (* rule 2: a receiver's first bit after its flag *) ->
+          [ branch (~:transmitted)
+              [ wait (is can_rx high) ~timeout:(bit_times 1) ~else_:[ rx_plus 8; goto Still_dominant ] ];
             goto Delimiter ]
+      | Still_dominant (* so that rule 6 counts from the flag's 6th bit, as for a transmitter *) ->
+          [ wait (is can_rx high) ~timeout:(bit_times 7) ~else_:[ plus8; goto Delimiter ]; goto Delimiter ]
       | Overload -> [ transmitted := gnd; send can [ dominant_flag ]; goto Delimiter ]
       | Delimiter (* after the first recessive bit, 7 more; a dominant 8th is an overload *) ->
-          [ wait (is can_rx high) ~timeout:(bit_times 8)
-              ~else_:
-                [ (* 12.1.4.2 rule 6: still dominant 8 bits on *)
-                  branch transmitted [ tx_errors := tx_errors +:. 8 ] ~else_:[ rx_plus 8 ];
-                  branch bus_off [ recovered := zero 8; goto Recovering ];
-                  goto Delimiter ];
+          [ check_bus_off;
+            wait (is can_rx high) ~timeout:(bit_times 8) ~else_:[ plus8 (* rule 6 *); goto Delimiter ];
             receive can [ expect (ones 7) ~else_:[ error ]; expect vdd ~else_:[ goto Overload ] ];
             goto Intermission ]
       | Intermission ->
-          [ branch bus_off [ recovered := zero 8; goto Recovering ];
-            receive can [ expect (ones 2) ~else_:[ goto Overload ] ];
+          [ receive can [ expect (ones 2) ~else_:[ goto Overload ] ];
             branch (passive &: transmitted) [ goto Suspended ];
             wait (is can_rx low) ~timeout:(bit_times 1) ~else_:[ goto Idle ];
             branch pending [ goto Sending ] (* a SOF in bit 3: ours too, if one is waiting *);
