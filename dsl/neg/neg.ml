@@ -41,7 +41,15 @@ let () =
   expect_error "~bytes on a non-byte field" (fun () -> field ok ~bytes:v);
   expect_error "hunt on a non-constant" (fun () -> receive line_ ~hunt:v [ field w ]);
   expect_error "field of 0 bits" (fun () -> field empty);
-  expect_error "parity ~ok is a param" (fun () -> proc "e" [ receive line_ [ parity Even ~ok:(msb p) [ field v ] ] ]);
+  expect_error "crc ~ok is a param" (fun () -> proc "e" [ receive line_ [ crc ~width:1 ~poly:1 ~ok:(msb p) [ field v ] ] ]);
+  expect_error "empty frame" (fun () -> send line_ []);
+  expect_error "crc in a crc around stream_until" (fun () ->
+      proc "cc"
+        [ receive line_
+            [ crc ~ok ~width:8 ~poly:7
+                [ crc ~ok:(lsb v) ~width:8 ~poly:7 [ stream_until bytes_out ok ~max_bytes:3 ~count:n ~else_:[ fail A ] ] ] ] ]);
+  expect_error "arbitration inside by_receiver" (fun () ->
+      proc "ab" [ receive line_ [ by_receiver [ arbitration ~won:ok [ field p ] ] ] ]);
   expect_error "crc wider than 32" (fun () -> crc ~ok ~width:33 ~poly:1 []);
   expect_error "crc read without ~ok" (fun () -> proc "co" [ receive line_ [ crc ~width:8 ~poly:7 [ field v ] ] ]);
   expect_error "stuffed ~after:0" (fun () -> stuffed ~after:0 ~else_:[] [ field v ]);
@@ -57,10 +65,8 @@ let () =
   expect_error "stream_until not last" (fun () ->
       proc "ul" [ receive line_ [ stream_until bytes_out ok ~max_bytes:3 ~count:n ~else_:[]; field v ] ]);
   expect_error "crc over a skip" (fun () -> crc ~ok ~width:8 ~poly:7 [ skip 1 ]);
-  expect_error "timed ~else_ without a jump" (fun () ->
-      proc "tb" [ receive line_ [ field v; expect vdd ~else_:[ hold (us 1) ] ] ]);
-  expect_error "arbitration frame not receivable" (fun () ->
-      proc "ar" [ send line_ [ arbitration ~else_:[] [ field p ] ] ]);
+  expect_error "~else_ without a jump" (fun () -> proc "tb" [ receive line_ [ field v; expect vdd ~else_:[ v := w ] ] ]);
+  expect_error "arbitration frame not receivable" (fun () -> proc "ar" [ send line_ [ arbitration ~won:ok [ field p ] ] ]);
   (* steps *)
   expect_error "store into one var twice" (fun () -> (v @: v) := zero 16);
   expect_error "wait gnd without timeout" (fun () -> wait gnd);
@@ -75,6 +81,10 @@ let () =
   expect_error "~bytes from a field read later" (fun () ->
       proc "lb" [ receive line_ [ field (v @: w) ~bytes:n; field n ] ]);
   expect_error "stream ~bytes read later" (fun () -> proc "ls" [ receive line_ [ stream bytes_out ~bytes:v; field v ] ]);
+  expect_error "stable ~for_ read later" (fun () ->
+      proc "lt" [ receive line_ [ branch (stable (is rx high) ~for_:(cycles_of v)) [ field w ]; field v ] ]);
+  expect_error "stream_until tests its count" (fun () ->
+      proc "lc" [ receive line_ [ stream_until bytes_out (n ==:. 2) ~max_bytes:3 ~count:n ~else_:[ fail A ] ] ]);
   expect_error "send tests a by_receiver field" (fun () ->
       proc "lr" [ send line_ [ branch (v ==:. 0) [ reserved vdd ]; by_receiver [ field v ] ] ]);
   expect_error "assigning a param" (fun () -> proc "c" [ p := v ]);
@@ -138,13 +148,11 @@ let () =
              [ (uio 0, custom (fun _ -> { value = ~:(pin_in (uio 1)); enable = vdd }));
                (uio 1, custom (fun _ -> { value = pin_in (uio 0); enable = vdd })) ]
            [ place bus_driver [ bus => uio 0 ]; place b2 [ od_clk => uio 1 ] ]));
-  expect_error "wired_and over a push-pull pin" (fun () ->
-      Declare.program "wa" (chip ~share:[ (uo 0, wired_and) ] [ place sender [ tx => uo 0 ] ]));
   expect_error "tri_state on a uo pin" (fun () ->
       Declare.program "ts" (chip ~share:[ (uo 0, tri_state) ] [ place sender [ tx => uo 0 ] ]));
   expect_error "share given twice" (fun () ->
       Declare.program "s4"
-        (chip ~share:[ (uio 0, wired_and); (uio 0, wired_and) ] [ place bus_driver [ bus => uio 0 ] ]));
+        (chip ~share:[ (uio 0, tri_state); (uio 0, tri_state) ] [ place bus_driver [ bus => uio 0 ] ]));
   expect_error "share reads a var" (fun () ->
       Declare.program "s3"
         (chip ~share:[ (uo 0, custom (fun _ -> { value = msb v; enable = vdd })) ]

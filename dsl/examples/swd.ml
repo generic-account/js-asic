@@ -22,7 +22,7 @@ let%var ack = bits 3 and tries = bits 4 and data_ok = bits 1
 let request rnw =
   seq
     [ reserved vdd (* start *);
-      parity Even [ field ap; reserved rnw; field addr ];
+      crc ~width:1 ~poly:1 [ field ap; reserved rnw; field addr ] (* even parity *);
       reserved gnd (* stop *);
       reserved vdd (* park *) ]
 
@@ -30,7 +30,7 @@ let read_frame =
   [ request vdd;
     skip 1 (* turnaround *);
     by_receiver [ field ack ];
-    branch (ack ==:. 0b001) [ by_receiver [ parity Even ~ok:data_ok [ field rdata ] ] ];
+    branch (ack ==:. 0b001) [ by_receiver [ crc ~width:1 ~poly:1 ~ok:data_ok [ field rdata ] ] ];
     skip 1 ]
 
 let write_frame =
@@ -38,7 +38,7 @@ let write_frame =
     skip 1;
     by_receiver [ field ack ];
     skip 1;
-    branch (ack ==:. 0b001) [ parity Even [ field wdata ]; reserved (zero 8) (* idle cycles *) ] ]
+    branch (ack ==:. 0b001) [ crc ~width:1 ~poly:1 [ field wdata ]; reserved (zero 8) (* idle cycles *) ] ]
 
 (* Repeat the whole transfer while the target answers WAIT. *)
 type state = Try

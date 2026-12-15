@@ -26,8 +26,8 @@ and expr_node =
   | Stable of expr * time (* has held for the last [time], continuously *)
   | Has_data of channel
   (* program level only: pin sharing *)
-  | Drive_value of string
-  | Drive_enable of string
+  | Drive_value of int (* of the driver: its index in [program.instances] *)
+  | Drive_enable of int
   | Pin_in of phys
 
 type edge = Rise | Fall
@@ -57,7 +57,7 @@ type node =
   | Stuffed of { after : int; over : node list; else_ : node list }
   | By_receiver of node list
   | Monitored of { over : node list; else_ : node list }
-  | Arbitration of { over : node list; else_ : node list }
+  | Arbitration of { won : expr; over : node list }
   (* both *)
   | Branch of expr * node list * node list
   (* steps *)

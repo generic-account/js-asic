@@ -32,7 +32,7 @@ let%fields header_fields = { length = bits 16; dst = bits 48; src = bits 48; eth
 let%var h = header_fields
 
 let preamble = of_int ~width:56 0x55555555555555 @: of_int ~width:8 0xD5
-let link_pulse = seq [ drive td_en high; drive td high; hold (ns 100); drive td_en low ]
+let link_pulse = seq [ drive td_en high; hold (ns 100); drive td_en low ] (* td idles high *)
 
 type tx_state = Idle | Sending
 

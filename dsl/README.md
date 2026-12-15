@@ -1,4 +1,4 @@
-# Protocol description DSL, v7
+# Protocol description DSL, v8
 
 An OCaml library (with a 40-line ppx) for describing wire protocols. Each
 description is built into an IR (`src/ir.ml`). The IR then feeds two
@@ -41,14 +41,14 @@ dune test --root .   # builds every program, prints summaries and the negative c
   **`let%transaction`** is a host-callable entry point, and one runs at a
   time per process.
 - **Pin sharing:** decided at the program level (`~share`); open-drain pins
-  default to wired-AND. Two drivers without a `~share` is a build error.
+  share as wired-AND without one. Two drivers without a `~share` is a build error.
 - **Frame items, by what the reader does:** `field x` is data (stored into
   a var; a param or expression there is a build error, so match with
   `branch` after receiving); `expect c ~else_:[..]` is a fixed value the
   reader checks; `reserved c` is a fixed value the reader ignores.
 - **`~else_`:** one label, always taking a list of steps, and one rule:
-  an item's `~else_` runs on the reading side at the end of the bit; if it
-  takes time the transfer ends first and it must end in `fail` or `goto`.
+  an item's `~else_` runs only on the side that reads it; the transfer
+  ends at that bit, and the steps must end in `fail` or `goto`.
   No defaults on `send` / `receive`, and no `check`: write `branch bad [ .. ]`.
 - **Control flow:** `machine start ~on:[ (cond, State) ] (function State ->
   [ ..; goto Next ] | ..)` over an ordinary OCaml variant. `goto` is the
@@ -59,14 +59,14 @@ dune test --root .   # builds every program, prints summaries and the negative c
   and states are constant constructors; the IR holds their index.
 - **Starting:** `receive` starts now (write `wait (falls rx)` before it);
   Ethernet uses `receive ~hunt:pattern`.
-- **CRC and parity:** outcomes are values (`~ok:var`, needed only where
-  read), checked explicitly, because CAN signals a CRC error only after the
-  ACK delimiter.
+- **CRC and parity:** outcomes are values (`~ok:var`, stored by the side
+  that reads it), checked explicitly, because CAN signals a CRC error only
+  after the ACK delimiter. Parity is a 1-bit `crc`.
 - **One frame description serves both `send` and `receive`;** parts that
   differ by side are function arguments.
-- **Arbitration** (CAN) is the `arbitration` item: its `~else_` runs at
-  the losing bit, and the loser reads the rest of the frame as a receiver,
-  so such a frame must also be a valid received frame.
+- **Arbitration** (CAN) is the `arbitration ~won:var` item: the loser
+  reads the rest of the frame as a receiver, so such a frame must also be
+  a valid received frame.
 - **Grouping:** `seq [..]` names a group of items or steps.
 
 ## Goals
