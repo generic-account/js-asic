@@ -40,7 +40,7 @@ let frame_bits f ~crc_ok ~error ~nack ~lost =
                 branch f.ide [ reserved gnd (* r1 *) ];
                 reserved gnd (* r0 *);
                 field f.dlc;
-                branch (f.rtr ==:. 0) [ field f.data ~bytes:f.dlc ] ] ];
+                branch (mux2 f.ide f.rtr f.bit12 ==:. 0) [ field f.data ~bytes:f.dlc ] ] ];
       expect vdd ~else_:error (* CRC delimiter *);
       by_receiver [ branch crc_ok [ expect gnd ~else_:nack ] ~else_:[ reserved vdd ] ] (* ACK *);
       expect vdd ~else_:error (* ACK delimiter *) ] ]

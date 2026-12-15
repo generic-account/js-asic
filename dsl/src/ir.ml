@@ -44,17 +44,9 @@ type coding = Nrz | Nrzi | Manchester
 type length = Bytes of expr | Until of expr
 
 (* Frame items and steps share one type, so [branch], [fail] and [goto] serve both. *)
-type +'e line = {
-  tx : pin option;
-  rx : pin option;
-  bit_order : bit_order;
-  byte_order : byte_order;
-  coding : coding;
-  timing : line_timing;
-  stretch : (time * 'e node list) option; (* Clocked with an open-drain clock *)
-}
+type line = { tx : pin option; rx : pin option; bit_order : bit_order; byte_order : byte_order; coding : coding; timing : line_timing }
 
-and +'e node =
+type +'e node =
   (* items *)
   | Field of { x : expr; bytes : expr option }
   | Expect of expr * 'e node list
@@ -73,8 +65,8 @@ and +'e node =
   | Goto of int (* a state of the nearest machine *)
   | Goto_pending of Obj.t (* before its machine numbers it *)
   (* steps *)
-  | Send of 'e line * 'e node list
-  | Receive of 'e line * 'e node list
+  | Send of line * 'e node list
+  | Receive of line * 'e node list
   | Drive of pin * level
   | Assign of expr * expr
   | Hold of time

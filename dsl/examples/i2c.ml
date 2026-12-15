@@ -18,10 +18,8 @@ let t_rise = ns 300
 
 let%pin sda = open_drain and scl = open_drain
 
-(* We drive SCL (controller). *)
-let i2c =
-  line ~tx:sda ~rx:sda ~stretch:(ms 25) ~else_:[ fail Stretch_timeout ]
-    (Timing.clocked scl ~t_low ~t_high:(ns 1200) ~t_setup:(ns 100) ~t_hold:(ns 300))
+(* We drive SCL (controller); a target may stretch it. *)
+let i2c = line ~tx:sda ~rx:sda (Timing.clocked scl ~t_low ~t_high:(ns 1200) ~t_setup:(ns 100) ~t_hold:(ns 300))
 
 (* Someone else drives SCL (target). *)
 let i2c_target = line ~tx:sda ~rx:sda (Timing.clocked_by ~sample:Rise scl)
@@ -71,7 +69,7 @@ let%transaction read_register =
 
 let%param my_addr = bits 7
 let%var addr = bits 7 and rw = bits 1 and reg = bits 8 and data = bits 8 and nack = bits 1
-let%from_host read_data = bits 8 (* the host keeps it filled *)
+let%from_host read_data = bits 8
 let%to_host writes = bits 16 (* register, data *)
 
 let started = falls sda &: is scl high
@@ -90,8 +88,7 @@ let%transaction target =
             branch (addr <>: my_addr) [ goto Idle ];
             branch rw [ goto Reading ] ~else_:[ goto Writing_reg ] ]
       | Reading ->
-          [ pop read_data ~into:data;
-            send i2c_target [ field data; by_receiver [ field nack ] ];
+          [ send i2c_target [ stream read_data (Bytes vdd) ~max_bytes:1; by_receiver [ field nack ] ];
             branch nack [ goto Idle ] ~else_:[ goto Reading ] ]
       | Writing_reg -> [ receive i2c_target [ field reg; by_receiver [ reserved gnd ] ]; goto Writing_data ]
       | Writing_data ->

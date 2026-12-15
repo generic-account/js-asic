@@ -43,7 +43,9 @@ type 'a shape
 
 val bits : int -> t shape
 
-(** {1 Time} Lengths known at build time are checked in 60 MHz cycles. *)
+(** {1 Time} Lengths are counted in 60 MHz cycles, rounded up. Steps that
+    do not wait take a few cycles; the timing below holds to within 2
+    cycles. *)
 
 type time
 
@@ -107,18 +109,22 @@ type no_machine
     the bits inside each byte, or of the whole field if it is not whole
     bytes. A bit 1 is the idle (recessive) level: high, or released for an
     open-drain pin. NRZI: a 0 toggles the line (USB). Manchester (IEEE
-    802.3): 1 = low then high, read at 1/4 and 3/4 of the bit.
+    802.3): 1 = low then high; the reader resyncs on every mid-bit
+    transition.
 
     {b When a transfer starts, reads and ends:}
-    - [Timing.period p]: starts at once; each bit lasts [p]; the reader
-      reads in the middle; ends [p] after its last bit began.
+    - [Timing.period p] (at least 4 cycles): starts at once; each bit
+      lasts [p]; the reader reads in the middle; ends [p] after its last
+      bit began.
     - [Timing.quanta]: as [period], read at the end of phase1.
     - [Timing.clocked]: we drive the clock, so the frame waits for us:
       between frames, and while an item's [~else_] runs. Ends with the
-      clock low.
+      clock low. On an open-drain clock we release it and wait until it is
+      high, so a target can stretch it and controllers synchronise.
     - [Timing.clocked_by]: ends at the clock edge after the last read (the
       edge where the next bit would change), so the next transfer drives
-      its first bit there.
+      its first bit there; a send that does not follow a transfer drives
+      its first bit at once (SPI mode 0).
 
     When a transfer is cut off (by [fail], [goto] or [~on]) or ends, its
     open-drain and inout pins are released and outputs keep their level. *)
@@ -148,16 +154,13 @@ end
 type bit_order = Ir.bit_order = Msb_first | Lsb_first
 type byte_order = Ir.byte_order = Big_endian | Little_endian
 type coding = Ir.coding = Nrz | Nrzi | Manchester
-type +'e line
+type line
 
 val line :
   ?tx:[> `Low ] pin -> ?rx:[> `Read ] pin -> ?bit_order:bit_order -> ?byte_order:byte_order -> ?coding:coding ->
-  ?stretch:time -> ?else_:(no_machine, 'e) step list -> timing -> 'e line
-(** [~stretch:limit ~else_:steps], for [Timing.clocked] with an open-drain
-    clock: a target may hold the clock low. [limit] counts from when we
-    release the clock; after it, [steps] run. Both or neither. *)
+  timing -> line
 
-val bit_times : 'e line -> int -> time (** bit periods of a [period] or [quanta] line *)
+val bit_times : line -> int -> time (** bit periods of a [period] or [quanta] line *)
 
 (** {1 Frame items}
 
@@ -178,7 +181,8 @@ val bit_times : 'e line -> int -> time (** bit periods of a [period] or [quanta]
     only on the side that reads. Unless it ends in [fail] or [goto], the
     frame then goes on; if the bit clock does not wait for us (all but
     [Timing.clocked]) its steps must take no time, or the item must be the
-    frame's last. *)
+    frame's last. In a stuffed region the stuff bits are driven, read and
+    monitored like the others. *)
 
 val field : ?bytes:t -> t -> ('s, 'e) item
 (** With [~bytes:n], only the first n bytes (in byte order) go on the
@@ -193,16 +197,18 @@ val hunt : t -> ('s, 'e) item
     Ethernet's SFD. The sender sends it. *)
 
 val skip : int -> ('s, 'e) item
-(** Bit periods where no data pin is driven or read (a bus turnaround);
-    a clock we drive keeps running. *)
+(** Bit periods where no data pin is driven or read (a bus turnaround):
+    open-drain and inout pins are released, an output keeps its level, a
+    clock we drive keeps running. *)
 
 type length = Bytes of t | Until of t
 
 val stream : ?count:t -> ?else_:('s, 'e) step list -> max_bytes:int -> _ channel -> length -> ('s, 'e) item
 (** Bytes straight from / to a host FIFO of bytes: the sender pops a
-    [from_host] FIFO (empty: it sends 0s and sets the FIFO's underrun
-    flag), the reader pushes a [to_host] one. [Until c] (receive only):
-    bytes until [c]; a partial last byte is dropped. The reader stores
+    [from_host] FIFO, each byte when its first bit is due (empty: it sends
+    0s and sets the FIFO's underrun flag), at most [max_bytes]; the reader
+    pushes a [to_host] one. [Until c] (receive only): bytes until [c],
+    tested at every bit; a partial last byte is dropped. The reader stores
     the number of bytes into the var [count] and runs [else_] if more than
     [max_bytes] arrive. *)
 
@@ -223,16 +229,17 @@ val crc :
     neither pushed nor counted. *)
 
 val stuffed : after:int -> else_:('s, 'e) step list -> ('s, 'e) item list -> ('s, 'e) item
-(** A complement bit after [after] equal bits; the reader drops it and
-    runs [else_] on [after + 1] equal bits. *)
+(** A complement bit after [after] equal bits, also after the region's
+    last bit; it starts the next run. The reader drops it and runs [else_]
+    on [after + 1] equal bits. *)
 
 val by_receiver : ('s, 'e) item list -> ('s, 'e) item
 (** Driven by the receiver (an ACK slot): the transmitter releases and
     reads. Not covered by [monitored] or [arbitration]. *)
 
 val monitored : else_:('s, 'e) step list -> ('s, 'e) item list -> ('s, 'e) item
-(** The transmitter reads back every bit it drives here and runs [else_]
-    at the first difference. *)
+(** Whoever drives these bits reads them back and runs [else_] at the
+    first difference. *)
 
 val arbitration : else_:('s, 'e) step list -> ('s, 'e) item list -> ('s, 'e) item
 (** Like [monitored], but only a 1 sent and a 0 read loses (another
@@ -244,17 +251,20 @@ val arbitration : else_:('s, 'e) step list -> ('s, 'e) item list -> ('s, 'e) ite
 (** {1 Items and steps} *)
 
 val branch : ?else_:('k, 's, 'e) node list -> t -> ('k, 's, 'e) node list -> ('k, 's, 'e) node
-(** [branch c [..] ~else_:[..]]. In a frame, [c] may test fields read
-    earlier in that frame. *)
+(** [branch c [..] ~else_:[..]]. In a received frame, [c] may test fields
+    read earlier in that frame, not later ones. *)
 
-val fail : 'e -> ('k, 's, 'e) node (** end the transaction; report the error to the host *)
+val fail : 'e -> ('k, 's, 'e) node
+(** End the transaction and report the error to the host, as the index of
+    its constructor. Errors are constant constructors ([type e = A | B]).
+    The host can also stop a running transaction. *)
 
 val goto : 's -> ('k, 's, 'e) node (** go to a state of the enclosing [machine] *)
 
 (** {1 Steps} *)
 
-val send : 'e line -> ('s, 'e) item list -> ('s, 'e) step
-val receive : 'e line -> ('s, 'e) item list -> ('s, 'e) step (** starts now *)
+val send : line -> ('s, 'e) item list -> ('s, 'e) step
+val receive : line -> ('s, 'e) item list -> ('s, 'e) step (** starts now *)
 
 val drive : 'l pin -> 'l level -> ('s, 'e) step
 
@@ -272,11 +282,14 @@ val stay : ('s, 'e) step (** until an [~on] of the machine fires *)
 val machine : ?on:(t * 's) list -> 's -> ('s -> ('s, 'e) step list) -> ('s0, 'e) step
 (** [machine ~on start (function A -> [ ..; goto B ] | B -> ..)]. Runs the
     start state's steps; [goto s] runs state [s] next. A state that ends
-    without [goto] ends the machine. When a condition of [~on] goes from 0
-    to 1 (checked every cycle, also mid-bit and inside inner machines),
-    the machine drops what it is doing and goes to that state; the first
-    listed wins, an outer machine's before an inner one's. The function is
-    called at build time, once for each state reached. *)
+    without [goto] ends the machine. States are constant constructors
+    ([type state = A | B]). When a condition of [~on] goes from 0 to 1
+    (checked every cycle, also mid-bit and inside inner machines; not one
+    already true when the machine starts), the machine drops what it is
+    doing and goes to that state: a step it cuts off has no effect, apart
+    from bytes already moved. The first listed wins, an outer machine's
+    before an inner one's. The function is called at build time, once
+    for each state reached. *)
 
 val seq : ('s, 'e) step list -> ('s, 'e) step (** a group of steps, to name it *)
 

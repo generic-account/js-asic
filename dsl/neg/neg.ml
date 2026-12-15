@@ -55,7 +55,10 @@ let () =
   (* steps *)
   expect_error "store into one var twice" (fun () -> (v @: v) := zero 16);
   expect_error "wait gnd without timeout" (fun () -> wait gnd);
-  expect_error "function as a machine state" (fun () -> machine (fun () -> 0) (fun _ -> [ goto (fun () -> 1) ]));
+  expect_error "machine state with an argument" (fun () -> machine (Some 1) (fun _ -> [ goto None ]));
+  expect_error "error with an argument" (fun () -> fail (Some 3));
+  expect_error "branch on a field read later" (fun () ->
+      proc "late" [ receive line_ [ branch (v ==:. 0) [ field w ]; field v ] ]);
   expect_error "assigning a param" (fun () -> proc "c" [ p := v ]);
   expect_error "width mismatch" (fun () -> proc "d" [ v := ok ]);
   expect_error "pop width mismatch" (fun () -> pop words_in ~into:v);
@@ -68,9 +71,7 @@ let () =
   expect_error "zero bit period" (fun () -> Timing.period (cycles 0));
   expect_error "setup + hold > t_low" (fun () ->
       Timing.clocked clk ~t_low:(ns 10) ~t_high:(ns 10) ~t_setup:(ns 8) ~t_hold:(ns 8));
-  expect_error "stretch on a push-pull clock" (fun () ->
-      line ~tx ~stretch:(ms 1)
-        (Timing.clocked clk ~t_low:(ns 100) ~t_high:(ns 100) ~t_setup:(ns 10) ~t_hold:(ns 10)));
+  expect_error "bit period under 4 cycles" (fun () -> Timing.period (ns 50));
   expect_error "clock is also the data pin" (fun () ->
       line ~tx:clk (Timing.clocked clk ~t_low:(ns 100) ~t_high:(ns 100) ~t_setup:(ns 10) ~t_hold:(ns 10)));
   expect_error "setup in cycles > t_low in ns" (fun () ->
