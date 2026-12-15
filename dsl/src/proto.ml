@@ -372,6 +372,79 @@ let ( := ) dst x =
   if width dst <> width x then err "%s := %s: %d bits := %d bits" (show dst) (show x) (width dst) (width x);
   [ Assign (dst, x) ]
 
+(* ---------------- Step costs ---------------- *)
+
+let chunks w = (w + 15) / 16
+let widest l = List.fold_left (fun m (y : Ir.expr) -> max m y.width) 0 l
+
+(* Cycles for the operators in [x]. *)
+let rec ops x =
+  let sum l = List.fold_left (fun s y -> s + ops y) 0 l in
+  match x.e with
+  | Op (_, l) -> chunks (widest l) + sum l
+  | Mux (s, l) -> chunks (widest l) + sum (s :: l)
+  | Select (a, _, _) -> ops a
+  | Concat l -> sum l
+  | _ -> 0
+
+(* Each path from here to the next step that takes time: its cycles, and that step. *)
+let rec runs states cost = function
+  | [] -> [ (cost, None) ]
+  | Machine { start; states = inner; _ } :: _ -> runs inner cost (List.assoc start inner)
+  | ((Send _ | Receive _ | Hold _ | Wait _ | Pop _) as t) :: _ -> [ (cost, Some t) ]
+  | Fail _ :: _ -> []
+  | Goto s :: _ -> runs states (cost + 1) (List.assoc s states)
+  | Branch (c, a, b) :: rest ->
+      let k = cost + 1 + ops c in
+      runs states k (a @ rest) @ runs states k (b @ rest)
+  | Assign (d, x) :: rest -> runs states (cost + chunks d.width + ops x) rest
+  | Push (_, x) :: rest -> runs states (cost + chunks x.width + ops x) rest
+  | Drive _ :: rest -> runs states (cost + 1) rest
+  | _ :: rest -> runs states cost rest
+
+(* Cycles from a transfer's last read to the next bit's first drive or read. *)
+let slack (l : line) next =
+  let drives = match next with Send _ | Receive (_, _, By_receiver _ :: _) -> true | _ -> false in
+  match l.timing with
+  | Period (Cycles p) -> Some (if drives then p - (p / 2) else p)
+  | Quanta { quantum = Cycles q; before; after; _ } -> Some (q * if drives then after else after + 1 + before)
+  | _ -> None
+
+(* The longest run of steps between two timed steps; a build error where
+   a transfer continuing a grid would start late. *)
+let longest body =
+  let open Stdlib in
+  let worst = ref 0 in
+  let from states x rest =
+    List.iter
+      (fun (c, next) ->
+        worst := max !worst c;
+        match (x, next) with
+        | (Send (l, _) | Receive (l, _, _)), Some ((Send (l', _) | Receive (l', _, _)) as n) when l = l' -> (
+            match slack l n with
+            | Some s when c >= s ->
+                err "%s continues a bit grid, but the steps before it take up to %d cycles; its first bit is due in %d"
+                  (match n with Send _ -> "a send" | _ -> "a receive") c s
+            | _ -> ())
+        | _ -> ())
+      (runs states 0 rest)
+  in
+  let rec visit states k = function
+    | [] -> ()
+    | x :: rest ->
+        let k' = rest @ k in
+        (match x with
+        | Send _ | Receive _ | Hold _ | Pop _ -> from states x k'
+        | Wait (_, _, e) -> from states x k'; from states x (e @ k'); visit states k' e
+        | Branch (_, a, b) -> visit states k' a; visit states k' b
+        | Machine { states = inner; _ } -> List.iter (fun (_, b) -> visit inner [] b) inner
+        | _ -> ());
+        visit states k rest
+  in
+  List.iter (fun (c, _) -> worst := max !worst c) (runs [] 0 body);
+  visit [] [] body;
+  !worst
+
 (* ---------------- Checking a process ---------------- *)
 
 type process = Ir.process
@@ -732,7 +805,10 @@ module Declare = struct
     { chan_name = name; chan_id = fresh (); chan_width = w.n; chan_depth = Option.value w.depth ~default:16; to_host }
   let from_host = chan false
   let to_host = chan true
-  let transaction name body = { t_name = name; body = flat body }
+  let transaction name body =
+    let body = flat body in
+    ignore (longest body);
+    { t_name = name; body }
 
   let process name ts =
     let p = { p_name = name; transactions = ts } in
@@ -759,6 +835,8 @@ let summary (p : program) =
       list "params" (regs Param);
       list "results" (regs Result);
       list "FIFOs" (List.rev_map (fun (c : Ir.channel) -> (if c.to_host then "to_host " else "from_host ") ^ c.chan_name) u.chans);
+      pr "    longest run of steps: %d cycles\n"
+        (List.fold_left (fun m (t : transaction) -> max m (longest t.body)) 0 i.process.transactions);
       pr "    vars: %d; errors reaching the host: %d\n"
         (List.fold_left (fun s (k, _, _) -> if k = Var then s + 1 else s) 0 u.regs)
         u.errors)

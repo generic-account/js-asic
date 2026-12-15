@@ -40,7 +40,7 @@ let preamble = of_int ~width:8 0xD5 @: of_int ~width:56 0x55555555555555 (* bit 
 let link_pulse = seq [ drive td_en high; hold (ns 100); drive td_en low ] (* td idles high *)
 
 type tx_state = Idle | Sending | Backoff | Slots
-type frame_state = Frame | Jam
+type frame_state = Frame | Collided
 
 let%transaction transmit =
   [ random := seed;
@@ -57,19 +57,21 @@ let%transaction transmit =
             collided := gnd;
             drive td_en high;
             send eth [ reserved preamble ] (* finished even after a collision (4.2.3.2.4) *);
-            machine Frame ~on:[ (busy, Jam) ] (function
-              | Frame -> [ branch busy [ goto Jam ]; send eth [ fcs [ stream tx_bytes ~bytes:length ] ] ]
-              | Jam -> [ collided := vdd; send eth [ reserved (ones 32) ] ]);
+            machine Frame ~on:[ (busy, Collided) ] (function
+              | Frame -> [ branch busy [ goto Collided ]; send eth [ fcs [ stream tx_bytes ~bytes:length ] ] ]
+              | Collided -> [ collided := vdd ]);
+            branch collided [ send eth [ reserved (ones 32) (* jam *) ] ];
             hold (ns 250) (* TP_IDL: td idles high *);
             drive td_en low;
-            branch collided [ goto Backoff ];
             hold (ns 9600) (* inter-packet gap *);
+            branch collided [ goto Backoff ];
             goto Idle ]
       | Backoff (* 4.2.3.2.5: wait r slots of 512 bits, r random below 2^min(attempts, 10) *) ->
           [ attempts := attempts +:. 1;
             branch (attempts ==:. 16) [ fail Excessive_collisions ];
             mask := mux2 (msb mask) mask (mask.:[8, 0] @: vdd);
-            random := random.:[14, 0] @: (bit random 15 ^: bit random 13 ^: bit random 12 ^: bit random 10);
+            (* 11 LFSR steps at once (taps 16, 14, 13, 11): every bit of r is new *)
+            random := random.:[4, 0] @: (random.:[15, 5] ^: random.:[13, 3] ^: random.:[12, 2] ^: random.:[10, 0]);
             slots := random.:[9, 0] &: mask;
             goto Slots ]
       | Slots (* link pulses go on meanwhile: one every 256 slots, about 13 ms *) ->

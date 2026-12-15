@@ -11,8 +11,9 @@ open Protodsl.Proto
 let%pin can_tx = output
 let%pin can_rx = input
 
-(* 20 quanta of 100 ns = 2 us per bit; sample point at 85 %. *)
-let can = line ~tx:can_tx ~rx:can_rx (Timing.quanta ~quantum:(ns 100) ~before:16 ~after:3 ~sjw:3)
+(* 20 quanta of 100 ns = 2 us per bit; sample point at 80 %, which
+   leaves the steps after a bit 24 cycles before the next one. *)
+let can = line ~tx:can_tx ~rx:can_rx (Timing.quanta ~quantum:(ns 100) ~before:15 ~after:4 ~sjw:3)
 let bit_times n = us (2 * n)
 
 (* The frame we send, or read (also after losing arbitration). [bit12]

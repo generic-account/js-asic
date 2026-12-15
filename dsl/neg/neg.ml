@@ -68,6 +68,9 @@ let () =
       proc "u" [ send line_ [ stream_until bytes_out ok ~count:n ] ]);
   expect_error "stream_until not last" (fun () ->
       proc "ul" [ receive line_ [ stream_until bytes_out ok ~count:n; field v ] ]);
+  expect_error "steps too slow for the next bit" (fun () ->
+      let fast = line ~tx ~rx (Timing.period (cycles 4)) in
+      proc "g" [ receive fast [ field v ]; v := v +:. 1; w := w +:. 1; receive fast [ field w ] ]);
   expect_error "~depth on a var" (fun () -> Declare.var "d" (bits 8 ~depth:4));
   expect_error "stream past the FIFO's depth" (fun () -> stream bytes_in ~bytes:(of_int ~width:8 17));
   expect_error "stream with an arbitration" (fun () ->

@@ -1,4 +1,4 @@
-(** Protocol descriptions, v11. Start a file with [open Protodsl.Proto].
+(** Protocol descriptions, v12. Start a file with [open Protodsl.Proto].
 
     {b Declare, then use.} Everything with a name is a top-level [let%kind]:
     {v
@@ -43,16 +43,21 @@ val bits : ?depth:int -> int -> width
 (** [bits 8 ~depth:2048]: a host FIFO of 2048 8-bit words (default 16). *)
 
 (** {1 Time} Exact counts of 60 MHz cycles ([ns] rounds up; a fraction of
-    a bit rounds down). A step that takes time takes at least 1 cycle
-    (e.g. a [wait] whose condition already holds). The steps between two
-    such steps run in order (each sees the ones before) in the cycle after
-    the first one ends; a drive reaches the pin in that cycle (the last
-    drive of a pin wins), and the second step starts there (or at its next
-    bit, if it continues a bit grid). Every read of a pin (a condition, an
-    edge, a bit, a clock edge) sees its level 2 cycles earlier
+    a bit rounds down). A step that takes time takes at least 1 cycle.
+    The steps between two such steps run one after another, from the cycle
+    after the first ends (a transfer: see Lines), each for a fixed time:
+    - [x := e], [push]: 1 cycle per 16 bits stored, plus 1 per operator in
+      [e] per 16 bits of its widest operand (selecting and concatenating
+      are free);
+    - [branch c]: 1 cycle, plus the operators in [c];
+    - [drive], [goto]: 1 cycle; [fail]: none.
+    A drive reaches the pin in its last cycle. The second timed step starts
+    when they are done. A [wait] ends, and an [~on] fires, 1 cycle after
+    the engine sees its condition hold. Every read of a pin (a condition,
+    an edge, a bit, a clock edge) sees its level 2 cycles earlier
     (synchronisers), and a time counted from it counts from when the
-    engine sees it. A backend that cannot run a program this way rejects
-    it. *)
+    engine sees it. [summary] shows each process's longest run of steps
+    between timed steps. *)
 
 type time
 
@@ -98,13 +103,14 @@ val stable : t -> for_:time -> t
 
 (** {1 Host FIFOs} [push] into a full FIFO drops the word and sets the
     FIFO's overflow flag. A [stream] that finds no byte to read sends a
-    byte of 0s; once that is read, it sets the underrun flag. The flags stay
+    byte of 0s; once its first bit is read, it sets the underrun flag. The flags stay
     set until the host clears them; while the underrun flag is set, every
     [crc] of that process sends its CRC inverted. *)
 
 type +'dir channel
 
 val has_data : [ `From_host ] channel -> t
+(** Holds a word that no [pop] or [stream] has read. *)
 
 (** {1 Nodes} *)
 
@@ -128,10 +134,14 @@ type no_machine
     losing [arbitration]), and when a transfer ends or is cut off. A clock
     we drive is left low.
 
-    {b When a transfer starts, reads and ends.} A transfer starts at once,
-    except that one following another on the same line (same tx, rx and
-    timing) with only steps that take no time between them continues its
-    bit grid, and tx does not go idle between them.
+    {b When a transfer starts, reads and ends.} The steps after a transfer
+    start at its last read; a timed step after it starts no earlier than
+    its end. A transfer starts at once, except that one following another
+    on the same line (same tx, rx and timing) with only steps that take no
+    time between them continues its bit grid: it starts at the next bit,
+    tx does not go idle between them, and the steps between must be done
+    by its first drive or read (a build error where the bit time is a
+    constant; on a clock we drive, the clock waits for them).
     - [Timing.period p]: each bit lasts [p] and is read in its middle. A
       receive ends at its last read, a send at the end of its last bit.
     - [Timing.quanta]: as [period], read at the sample point; a transfer
@@ -146,9 +156,9 @@ type no_machine
     - [Timing.clocked_by]: someone else drives the clock. We read at the
       [sample] edge; the other edge is the change edge. Our tx changes
       (to a bit of ours, or to idle after one) [t_hold] after a change
-      edge; a transfer's first bit goes out at once if the clock is at its
-      level after a change edge and [t_hold] has passed since the last
-      one (or there was none). A transfer ends at its last sample edge, or, if its last bit
+      edge; if a transfer starts with the clock at its level after a
+      change edge, its first bit goes out [t_hold] after that edge (at
+      once if that has passed, or there was no edge). A transfer ends at its last sample edge, or, if its last bit
       is ours, [t_hold] after the next change edge (if none comes, as in
       SPI modes 1 and 3, a [~on] ends it). *)
 
