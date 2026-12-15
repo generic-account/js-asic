@@ -87,7 +87,9 @@ let ns n = nonneg "ns" n; Cycles ((n * 60 + 999) / 1000)
 let us n = nonneg "us" n; ns (n * 1_000)
 let ms n = nonneg "ms" n; ns (n * 1_000_000)
 let cycles n = nonneg "cycles" n; Cycles n
-let cycles_of x = match const_value x with Some k -> Cycles k | None -> Cycles_of x
+let cycles_of x =
+  if width x = 0 then err "cycles_of: 0 bits";
+  match const_value x with Some k -> Cycles k | None -> Cycles_of x
 
 let at_least n what = function
   | Cycles k when k < n -> err "%s: %d cycles; at least %d" what k n
@@ -129,7 +131,7 @@ let flat = List.concat
 
 (* The nodes directly inside [n]. *)
 let inside = function
-  | Expect (_, l) | By_receiver l | Wait (_, _, l) | Stream_until { else_ = l; _ } | Crc { over = l; _ } -> l
+  | Expect (_, l) | By_receiver l | Wait (_, _, l) | Crc { over = l; _ } -> l
   | Stuffed { over; else_; _ } | Monitored { over; else_ } -> over @ else_
   | Arbitration { over; _ } -> over
   | Branch (_, a, b) -> a @ b
@@ -150,8 +152,7 @@ let rec gotos = function Goto s -> [ s ] | Machine _ -> [] | n -> List.concat_ma
 
 (* ---------------- Lines ---------------- *)
 
-type bit_order = Ir.bit_order = Msb_first | Lsb_first
-type byte_order = Ir.byte_order = Big_endian | Little_endian
+type bit_order = Ir.bit_order = Msb_first | Lsb_first | Lsb_in_byte
 type coding = Ir.coding = Nrz | Manchester
 type edge = Ir.edge = Rise | Fall
 type timing = Ir.line_timing
@@ -177,14 +178,7 @@ module Timing = struct
   let clocked_by ?(t_hold = Cycles 0) ~sample clock = Clocked_by { clock; sample; t_hold }
 end
 
-let bit_times (l : line) n =
-  if n < 1 then err "bit_times %d: at least 1" n;
-  match l.timing with
-  | Period (Cycles p) -> Cycles (p * n)
-  | Quanta { quantum = Cycles q; before; after; _ } -> Cycles (q * (1 + before + after) * n)
-  | _ -> err "bit_times: the line has no constant bit period"
-
-let line ?tx ?rx ?(bit_order = Msb_first) ?(byte_order = Big_endian) ?(coding = Nrz) timing =
+let line ?tx ?rx ?(bit_order = Msb_first) ?(coding = Nrz) timing =
   (match timing with
   | Clocked { clock; _ } | Clocked_by { clock; _ } ->
       let is_clock = function Some (p : Ir.pin) -> p.pin_id = clock.pin_id | None -> false in
@@ -193,7 +187,7 @@ let line ?tx ?rx ?(bit_order = Msb_first) ?(byte_order = Big_endian) ?(coding = 
   (match (coding, timing) with
   | Manchester, (Quanta _ | Clocked _ | Clocked_by _) -> err "line: Manchester needs a Timing.period line"
   | _ -> ());
-  { tx; rx; timing; bit_order; byte_order; coding }
+  { tx; rx; timing; bit_order; coding }
 
 (* ---------------- Items ---------------- *)
 
@@ -202,6 +196,7 @@ let field ?bytes x =
   if width x = 0 then err "field: 0 bits";
   Option.iter
     (fun n ->
+      if width n = 0 then err "field ~bytes: 0 bits";
       if width x mod 8 <> 0 then err "field %s ~bytes: %d bits is not whole bytes" (show x) (width x);
       match const_value n with
       | Some k when k > width x / 8 -> err "field %s ~bytes:%d: the field has %d bytes" (show x) k (width x / 8)
@@ -213,17 +208,15 @@ let expect ~else_ c = const "expect" c; [ Expect (c, flat else_) ]
 let reserved c = const "reserved" c; [ Reserved c ]
 let skip n = if n < 1 then err "skip %d: at least 1 bit" n else [ Skip n ]
 let bytes_only what (ch : Ir.channel) = if ch.chan_width <> 8 then err "%s %s: a %d-bit FIFO; it moves bytes" what ch.chan_name ch.chan_width
-let stream ?(bytes = vdd) ch = bytes_only "stream" ch; [ Stream { ch; bytes } ]
+let stream ?(bytes = vdd) ch =
+  bytes_only "stream" ch;
+  if width bytes = 0 then err "stream ~bytes: 0 bits";
+  [ Stream { ch; bytes } ]
 
-let rec bits_for n = if n = 0 then 0 else 1 + bits_for (n lsr 1)
-
-let stream_until ~max_bytes ~count ~else_ ch until =
+let stream_until ~count ch until =
   bytes_only "stream_until" ch;
-  if max_bytes < 1 then err "stream_until %s ~max_bytes:%d: at least 1" ch.chan_name max_bytes;
   one_bit "stream_until" until;
-  if width count < bits_for max_bytes then
-    err "stream_until %s ~count:%s: %d bits cannot count to %d" ch.chan_name (show count) (width count) max_bytes;
-  [ Stream_until { ch; until; max_bytes; count; else_ = flat else_ } ]
+  [ Stream_until { ch; until; count } ]
 
 let has_skip = exists_item (function Skip _ -> true | _ -> false)
 
@@ -247,6 +240,7 @@ let stuffed ~after ~else_ over =
   let over = flat over in
   if after < 1 then err "stuffed ~after:%d: at least 1" after;
   if over = [] then err "stuffed over nothing";
+  if List.exists (exists_item (function Stuffed _ -> true | _ -> false)) over then err "stuffed inside stuffed";
   if List.exists has_skip over then err "stuffed over a skip: nobody drives those bits";
   [ Stuffed { after; over; else_ = flat else_ } ]
 
@@ -261,9 +255,31 @@ let seq = flat
 
 (* ---------------- Steps ---------------- *)
 
-let frame what f = match flat f with [] -> err "%s: an empty frame" what | f -> f
-let send l f = [ Send (l, frame "send" f) ]
-let receive ?hunt l f = Option.iter (const "receive ~hunt") hunt; [ Receive (l, hunt, frame "receive" f) ]
+(* Drop the ~else_ and ~ok that this side ([reads]: the receiver) never runs. *)
+let rec strip ~reads n =
+  let l = List.map (strip ~reads) in
+  match n with
+  | Expect (c, e) -> Expect (c, if reads then e else [])
+  | Crc r -> Crc { r with ok = (if reads then r.ok else None); over = l r.over }
+  | Stuffed r -> Stuffed { r with over = l r.over; else_ = (if reads then r.else_ else []) }
+  | Monitored r -> Monitored { over = l r.over; else_ = (if reads then [] else r.else_) }
+  | Arbitration r -> Arbitration { r with over = l r.over }
+  | By_receiver x -> By_receiver (List.map (strip ~reads:(not reads)) x)
+  | Branch (c, a, b) -> Branch (c, l a, l b)
+  | n -> n
+
+let frame what ~reads f =
+  match flat f with
+  | [] -> err "%s: an empty frame" what
+  | f ->
+      let rec count n = (match n with Arbitration _ -> 1 | _ -> 0) + List.fold_left (fun k x -> k + count x) 0 (sub_items n) in
+      let arbitrations = List.fold_left (fun k x -> k + count x) 0 f in
+      if arbitrations > 1 then err "%s: more than one arbitration" what;
+      (* after losing arbitration a sender reads too *)
+      if arbitrations = 1 && not reads then f else List.map (strip ~reads) f
+
+let send l f = [ Send (l, frame "send" ~reads:false f) ]
+let receive ?hunt l f = Option.iter (const "receive ~hunt") hunt; [ Receive (l, hunt, frame "receive" ~reads:true f) ]
 let drive p l = [ Drive (p, l) ]
 let hold t = [ Hold t ]
 
@@ -271,10 +287,9 @@ let wait ?timeout ?(else_ = []) c =
   one_bit "wait" c;
   (match (timeout, else_) with None, _ :: _ -> err "wait ~else_ needs ~timeout" | _ -> ());
   Option.iter (at_least 1 "wait ~timeout") timeout;
-  if timeout = None && const_value c = Some 0 then err "wait gnd waits forever: use stay in a machine with ~on";
+  if timeout = None && const_value c = Some 0 then err "wait gnd waits forever";
   [ Wait (c, timeout, flat else_) ]
 
-let stay = [ Stay ]
 
 (* Errors and states are constant constructors: their index, 0..255. *)
 let index what v =
@@ -368,22 +383,28 @@ let write u what x = destinations what x; expr u x
 
 let rec jumps l = match List.rev l with (Fail _ | Goto _) :: _ -> true | Branch (_, a, b) :: _ -> jumps a && jumps b | _ -> false
 
-(* The leaves of an expression: registers, pins, constants, ... *)
+(* The leaves of an expression: registers, pins, constants, [stable] ... *)
 let rec leaves x =
   match x.e with
   | Op (_, l) | Concat l -> List.concat_map leaves l
   | Mux (s, l) -> List.concat_map leaves (s :: l)
-  | Select (a, _, _) | Stable (a, Cycles _) -> leaves a
-  | Stable (a, Cycles_of t) -> leaves a @ leaves t
+  | Select (a, _, _) -> leaves a
   | _ -> [ x ]
 
-let reg_ids x = List.filter_map (fun y -> match y.e with Reg (_, _, id) -> Some id | _ -> None) (leaves x)
+let rec reg_ids x =
+  List.concat_map
+    (fun y ->
+      match y.e with
+      | Reg (_, _, id) -> [ id ]
+      | Stable (a, t) -> reg_ids a @ (match t with Cycles_of e -> reg_ids e | Cycles _ -> [])
+      | _ -> [])
+    (leaves x)
 
 (* The registers that this side ([reads]: the receiver's side) stores into
    in a frame. *)
 let rec stored ~reads = function
   | Field { x; _ } -> if reads then reg_ids x else []
-  | Crc { ok; over; _ } -> Option.fold ~none:[] ~some:reg_ids ok @ List.concat_map (stored ~reads) over
+  | Crc { ok; over; _ } -> (if reads then Option.fold ~none:[] ~some:reg_ids ok else []) @ List.concat_map (stored ~reads) over
   | Stream_until { count; _ } -> if reads then reg_ids count else []
   | By_receiver l -> List.concat_map (stored ~reads:(not reads)) l
   | n -> List.concat_map (stored ~reads) (sub_items n)
@@ -407,12 +428,11 @@ let rec until_last ~last ~in_crc l =
 
 type ctx = {
   reads : bool; (* in a frame: this side reads the current item *)
-  machine : [ `None | `Plain | `On ]; (* the enclosing machine, and whether it has ~on *)
   later : int list; (* in a frame: registers this side stores into later *)
 }
 
 let rec check u c n =
-  let steps l = List.iter (check u { c with reads = false; later = [] }) l in
+  let steps l = List.iter (check u { reads = false; later = [] }) l in
   let items c l = items u c l in
   (* an item's ~else_ runs, and is checked, only on the side that reads it *)
   let between ~runs what l =
@@ -439,12 +459,11 @@ let rec check u c n =
       add_chan u ch;
       if ch.to_host <> c.reads then err "stream %s: the reader pushes a to_host FIFO, the sender pops a from_host one" ch.chan_name;
       test "stream ~bytes" ~later:c.later bytes
-  | Stream_until { ch; until; count; else_; _ } ->
+  | Stream_until { ch; until; count } ->
       add_chan u ch;
       if not c.reads then err "stream_until %s: only a reader stops on a condition" ch.chan_name;
       test "stream_until" ~later:(reg_ids count @ c.later) until;
-      write u "stream_until ~count" count;
-      between ~runs:true "stream_until" else_
+      write u "stream_until ~count" count
   | Crc { ok; over; _ } ->
       (match ok with
       | Some ok -> if c.reads then write u "crc ~ok" ok
@@ -463,25 +482,23 @@ let rec check u c n =
       items c a;
       items c b
   | Send (l, f) ->
-      transfer u c l f ~sending:true;
+      transfer u l f ~sending:true;
       (* after losing arbitration the sender reads the rest as a receiver *)
-      if List.exists arbitrates f then transfer u c l f ~sending:false
-  | Receive (l, _, f) -> transfer u c l f ~sending:false
+      if List.exists arbitrates f then transfer u l f ~sending:false
+  | Receive (l, _, f) -> transfer u l f ~sending:false
   | Drive (p, _) -> add_pin u p
   | Assign (dst, x) -> write u ":=" dst; expr u x
   | Hold t -> time u t
   | Wait (x, t, e) -> expr u x; Option.iter (time u) t; steps e
-  | Stay -> if c.machine <> `On then err "stay waits for a machine's ~on, and there is none"
   | Fail e -> u.fails <- e :: u.fails
   | Goto _ -> ()
   | Machine { states; on; _ } ->
       List.iter (fun (x, _) -> expr u x) on;
-      let c = { c with machine = (if on = [] && c.machine <> `On then `Plain else `On) } in
       List.iter (fun (_, body) -> List.iter (check u c) body) states
   | Pop (ch, into) -> add_chan u ch; write u "pop ~into" into
   | Push (ch, x) -> add_chan u ch; expr u x
 
-and transfer u c (l : line) f ~sending =
+and transfer u (l : line) f ~sending =
   let what = if sending then "send" else "receive" in
   let own, other = if sending then (l.tx, l.rx) else (l.rx, l.tx) in
   (match own with
@@ -493,7 +510,7 @@ and transfer u c (l : line) f ~sending =
     | None -> err "%s: by_receiver and monitored need a line with both ~tx and ~rx" what);
   timing u l.timing;
   until_last ~last:true ~in_crc:false f;
-  items u { c with reads = not sending; later = [] } f
+  items u { reads = not sending; later = [] } f
 
 (* Each item sees what the rest of the list stores later. *)
 and items u c = function
@@ -505,7 +522,7 @@ let uses_of (p : process) =
   List.iter
     (fun (t : transaction) ->
       u.fails <- [];
-      List.iter (check u { reads = false; machine = `None; later = [] }) t.body;
+      List.iter (check u { reads = false; later = [] }) t.body;
       u.errors <- u.errors + List.length (List.sort_uniq compare u.fails))
     p.transactions;
   u

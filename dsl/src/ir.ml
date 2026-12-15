@@ -39,10 +39,9 @@ type line_timing =
   | Clocked of { clock : pin; t_low : time; t_high : time; t_hold : time }
   | Clocked_by of { clock : pin; sample : edge; t_hold : time }
 
-type bit_order = Msb_first | Lsb_first
-type byte_order = Big_endian | Little_endian
+type bit_order = Msb_first | Lsb_first | Lsb_in_byte
 type coding = Nrz | Manchester
-type line = { tx : pin option; rx : pin option; bit_order : bit_order; byte_order : byte_order; coding : coding; timing : line_timing }
+type line = { tx : pin option; rx : pin option; bit_order : bit_order; coding : coding; timing : line_timing }
 
 (* Frame items and steps share one type, so [branch] serves both. *)
 type node =
@@ -52,7 +51,7 @@ type node =
   | Reserved of expr
   | Skip of int
   | Stream of { ch : channel; bytes : expr }
-  | Stream_until of { ch : channel; until : expr; max_bytes : int; count : expr; else_ : node list }
+  | Stream_until of { ch : channel; until : expr; count : expr }
   | Crc of { width : int; poly : int; init : int; xor_out : int; ok : expr option; over : node list }
   | Stuffed of { after : int; over : node list; else_ : node list }
   | By_receiver of node list
@@ -67,7 +66,6 @@ type node =
   | Assign of expr * expr
   | Hold of time
   | Wait of expr * time option * node list
-  | Stay
   | Fail of int
   | Goto of int (* a state of the nearest machine *)
   | Machine of { start : int; states : (int * node list) list; on : (expr * int) list }

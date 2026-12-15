@@ -12,7 +12,7 @@ let%pin swdio = inout
 
 (* We drive SWDIO while SWCLK is low and read the target's bits on the rise. *)
 let swd =
-  line ~tx:swdio ~rx:swdio ~bit_order:Lsb_first ~byte_order:Little_endian
+  line ~tx:swdio ~rx:swdio ~bit_order:Lsb_first
     (Timing.clocked swclk ~t_low:(cycles 8) ~t_high:(cycles 7) ~t_hold:(cycles 1))
 
 let%param ap = bits 1 (* APnDP *) and addr = bits 2 (* A[3:2] *) and wdata = bits 32

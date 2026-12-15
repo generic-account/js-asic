@@ -13,6 +13,7 @@ let%pin can_rx = input
 
 (* 20 quanta of 100 ns = 2 us per bit; sample point at 85 %. *)
 let can = line ~tx:can_tx ~rx:can_rx (Timing.quanta ~quantum:(ns 100) ~before:16 ~after:3 ~sjw:3)
+let bit_times n = us (2 * n)
 
 (* [bit12] follows the ID: RTR, or SRR (always 1) in an extended frame. *)
 let%fields can_frame =
@@ -34,12 +35,15 @@ type state =
 
 let passive = (tx_errors >=:. 128) |: (rx_errors >=:. 128)
 let bus_off = tx_errors >=:. 256
-let bus_idle = stable (is can_rx high) ~for_:(bit_times can 11)
+let bus_idle = stable (is can_rx high) ~for_:(bit_times 11)
 let down x = branch (x <>:. 0) [ x := x -:. 1 ]
 let rx_plus n = rx_errors := mux2 (rx_errors >:. 255 - n) (ones 8) (rx_errors +:. n)
 
-(* ISO 11898-1 12.1.4.2: a transmitter's error costs 8, a receiver's 1. *)
+(* ISO 11898-1 12.1.4.2: a transmitter's error costs 8, a receiver's 1;
+   rules 2, 4, 5 and 6 cost either 8. *)
 let error = seq [ branch transmitted [ tx_errors := tx_errors +:. 8 ] ~else_:[ rx_plus 1 ]; goto Error_flag ]
+let plus8 = branch transmitted [ tx_errors := tx_errors +:. 8 ] ~else_:[ rx_plus 8 ]
+let dominant_flag = monitored ~else_:[ plus8; goto Error_flag ] [ reserved (zero 6) ] (* rules 4, 5 *)
 let nack = seq [ branch (~:passive) [ tx_errors := tx_errors +:. 8 ]; goto Error_flag ]
 
 (* SOF to the ACK delimiter, for both sides. A CRC error is signalled
@@ -88,10 +92,17 @@ let%transaction node =
             deliver;
             receive can [ expect vdd ~else_:[ goto Overload ] ];
             goto Intermission ]
-      | Error_flag -> [ send can [ branch passive [ reserved (ones 6) ] ~else_:[ reserved (zero 6) ] ]; goto Delimiter ]
-      | Overload -> [ send can [ reserved (zero 6) ]; goto Delimiter ]
+      | Error_flag ->
+          [ branch bus_off [ recovered := zero 8; goto Recovering ];
+            branch passive
+              [ (* a passive flag ends at 6 equal bits on the bus, which stuffing detects *)
+                receive can [ stuffed ~after:5 ~else_:[ goto Delimiter ] [ reserved (zero 64) ] ] ]
+              ~else_:[ send can [ dominant_flag ] ];
+            branch (~:transmitted) [ wait (is can_rx high) ~timeout:(bit_times 1) ~else_:[ rx_plus 8 ] ] (* rule 2 *);
+            goto Delimiter ]
+      | Overload -> [ transmitted := gnd; send can [ dominant_flag ]; goto Delimiter ]
       | Delimiter (* after the first recessive bit, 7 more; a dominant 8th is an overload *) ->
-          [ wait (is can_rx high) ~timeout:(bit_times can 8)
+          [ wait (is can_rx high) ~timeout:(bit_times 8)
               ~else_:
                 [ (* 12.1.4.2 rule 6: still dominant 8 bits on *)
                   branch transmitted [ tx_errors := tx_errors +:. 8 ] ~else_:[ rx_plus 8 ];
@@ -103,15 +114,16 @@ let%transaction node =
           [ branch bus_off [ recovered := zero 8; goto Recovering ];
             receive can [ expect (ones 2) ~else_:[ goto Overload ] ];
             branch (passive &: transmitted) [ goto Suspended ];
-            wait (is can_rx low) ~timeout:(bit_times can 1) ~else_:[ goto Idle ] (* a SOF in bit 3 *);
+            wait (is can_rx low) ~timeout:(bit_times 1) ~else_:[ goto Idle ];
+            branch pending [ goto Sending ] (* a SOF in bit 3: ours too, if one is waiting *);
             goto Receiving ]
       | Suspended (* an error-passive transmitter waits 8 more bits *) ->
-          [ wait (is can_rx low) ~timeout:(bit_times can 9) ~else_:[ goto Idle ]; goto Receiving ]
+          [ wait (is can_rx low) ~timeout:(bit_times 9) ~else_:[ goto Idle ]; goto Receiving ]
       | Recovering (* bus-off: 128 runs of 11 recessive bits *) ->
           [ wait bus_idle;
             recovered := recovered +:. 1;
             branch (recovered ==:. 128) [ tx_errors := zero 9; rx_errors := zero 8; goto Idle ];
-            hold (bit_times can 11);
+            hold (bit_times 11);
             goto Recovering ]) ]
 
 let%process can_node = [ node ]

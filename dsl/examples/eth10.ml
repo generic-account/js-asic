@@ -11,7 +11,7 @@ open Protodsl.Proto
 let%pin td = output and td_en = output
 let%pin rd = input
 
-let eth = line ~tx:td ~rx:rd ~coding:Manchester ~bit_order:Lsb_first (Timing.period (ns 100))
+let eth = line ~tx:td ~rx:rd ~coding:Manchester ~bit_order:Lsb_in_byte (Timing.period (ns 100))
 
 (* No transition for 2 bit times: the frame is over. *)
 let carrier_lost = stable (is rd high) ~for_:(ns 200) |: stable (is rd low) ~for_:(ns 200)
@@ -64,7 +64,9 @@ let report status =
 
 (* Clock recovery may eat the first preamble bits, so the receiver hunts
    for the last preamble octet and the SFD. A link pulse (at most 200 ns)
-   is not a frame: the line goes quiet again at once. *)
+   is not a frame: the line goes quiet again at once. A fragment that ends
+   before its SFD is skipped by the hunt; one that ends inside its header
+   is reported with a bad status. *)
 let%transaction receive_frames =
   [ machine Listening (function
       | Listening ->
@@ -73,8 +75,8 @@ let%transaction receive_frames =
             branch carrier_lost [ goto Listening ];
             receive eth ~hunt:(of_int ~width:16 0x55D5)
               [ mac_frame ~ok:rx_fcs_ok ~dst:rx.dst ~src:rx.src ~ethertype:rx.ethertype
-                  (stream_until rx_payload carrier_lost ~max_bytes:1500 ~count:rx.length
-                     ~else_:[ wait carrier_lost; report 2 ]) ];
+                  (stream_until rx_payload carrier_lost ~count:rx.length) ];
+            branch (rx.length >:. 1500) [ report 2 ];
             branch (rx.length <:. 46) [ report 1 ];
             branch (~:rx_fcs_ok) [ report 3 ];
             report 0 ]) ]

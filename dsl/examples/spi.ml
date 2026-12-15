@@ -17,8 +17,8 @@ let spi = line ~tx:miso ~rx:mosi (Timing.clocked_by ~sample:Rise sck)
 type state = Deselected | Command | Read | Write
 
 let%transaction serve =
-  [ machine Deselected ~on:[ (rises cs_n, Deselected); (falls cs_n, Command) ] (function
-      | Deselected -> [ stay ]
+  [ machine Deselected ~on:[ (rises cs_n, Deselected) ] (function
+      | Deselected -> [ wait (falls cs_n); goto Command ]
       | Command -> [ receive spi [ field cmd ]; branch (msb cmd) [ goto Read ] ~else_:[ goto Write ] ]
       | Read -> [ send spi [ stream read_data ]; goto Read ]
       | Write -> [ receive spi [ field data ]; push writes (cmd @: data); goto Write ]) ]

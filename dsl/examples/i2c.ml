@@ -4,7 +4,11 @@
 
      controller:  S  dev+W A  reg A  Sr  dev+R A  value NACK  P
      target:      S  addr+W A  reg A  data A ...  P
-                  S  addr+R A  data A  data A ... data NACK  P            *)
+                  S  addr+R A  data A  data A ... data NACK  P
+
+   A controller that loses arbitration reports Arbitration_lost; it does
+   not switch to target mode within the same transfer (UM10204 3.1.8), so
+   the winner must not address it. *)
 open Protodsl.Proto
 
 type error = Bus_busy | Nack | Arbitration_lost | Stretch_timeout
@@ -79,7 +83,7 @@ type state = Idle | Address | Reading | Writing_reg | Writing_data
 
 let%transaction target =
   [ machine Idle ~on:[ (stopped, Idle); (started, Address) ] (function
-      | Idle -> [ stay ]
+      | Idle -> [ wait started; goto Address ]
       | Address ->
           [ receive i2c_target
               [ field addr;
