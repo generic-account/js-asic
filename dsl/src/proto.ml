@@ -67,9 +67,9 @@ end
 
 include (Hardcaml.Comb.Make (Prims) : Hardcaml.Comb.S with type t := t)
 
-type 'a shape = { make : (string -> int -> t) -> 'a }
+type width = int
 
-let bits n = if n <= 0 then err "bits %d: a width is at least 1" n else { make = (fun leaf -> leaf "" n) }
+let bits n = if n <= 0 then err "bits %d: a width is at least 1" n else n
 let id = ref 0
 let reg kind name w = incr id; mk (Reg (kind, name, !id)) w
 let const_value x = match x.e with Const b when String.length b < 62 -> Some (int_of_string ("0b" ^ b)) | _ -> None
@@ -714,14 +714,12 @@ type program = Ir.program
 module Declare = struct
   let fresh () = incr id; !id
   let pin name kind = { pin_name = name; pin_id = fresh (); kind }
-  let decl kind name sh = sh.make (fun sub w -> reg kind (name ^ sub) w)
-  let param name sh = decl Param name sh
-  let result name sh = decl Result name sh
-  let var name sh = decl Var name sh
-  let chan to_host name sh = { chan_name = name; chan_id = fresh (); chan_width = width (sh.make (fun _ w -> zero w)); to_host }
+  let param = reg Param
+  let result = reg Result
+  let var = reg Var
+  let chan to_host name w = { chan_name = name; chan_id = fresh (); chan_width = w; to_host }
   let from_host = chan false
   let to_host = chan true
-  let fields build = { make = (fun leaf -> build (fun f sh -> sh.make (fun sub w -> leaf ("." ^ f ^ sub) w))) }
   let transaction name body = { t_name = name; body = flat body }
 
   let process name ts =

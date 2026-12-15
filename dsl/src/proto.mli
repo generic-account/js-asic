@@ -8,8 +8,6 @@
       let%var rx_byte = bits 8 and n = bits 4  (* a register: 0 at reset, then kept until assigned *)
       let%from_host tx_data = bits 8           (* host FIFOs *)
       let%to_host rx_data = bits 9
-      let%fields can = { id = bits 11; dlc = bits 4 }  (* a record of widths; then: *)
-      let%var rx = can                         (* rx.id, rx.dlc are vars *)
       let%transaction read = [ <steps> ]       (* the host starts it *)
       let%process controller = [ read; write ] (* one engine; one transaction at a time *)
       let%program board = chip [ place controller [ sda => uio 0; scl => uio 1 ] ]
@@ -39,10 +37,9 @@ type t = private Ir.expr
 
 include Hardcaml.Comb.S with type t := t
 
-type 'a shape
-(** What a declaration's width looks like: [bits n], or a [let%fields] record. *)
+type width
 
-val bits : int -> t shape
+val bits : int -> width
 
 (** {1 Time} Exact counts of 60 MHz cycles ([ns] rounds up; a fraction of
     a bit rounds down). A step that takes time takes at least 1 cycle
@@ -367,12 +364,11 @@ type program
 
 module Declare : sig
   val pin : string -> 'c pin_kind -> 'c pin
-  val param : string -> 'a shape -> 'a
-  val result : string -> 'a shape -> 'a
-  val var : string -> 'a shape -> 'a
-  val from_host : string -> t shape -> [ `From_host ] channel
-  val to_host : string -> t shape -> [ `To_host ] channel
-  val fields : ((string -> t shape -> t) -> 'r) -> 'r shape
+  val param : string -> width -> t
+  val result : string -> width -> t
+  val var : string -> width -> t
+  val from_host : string -> width -> [ `From_host ] channel
+  val to_host : string -> width -> [ `To_host ] channel
   val transaction : string -> (no_machine, 'e) step list -> transaction
   val process : string -> transaction list -> process (** checks the process *)
 

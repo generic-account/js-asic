@@ -15,19 +15,18 @@ let%pin can_rx = input
 let can = line ~tx:can_tx ~rx:can_rx (Timing.quanta ~quantum:(ns 100) ~before:16 ~after:3 ~sjw:3)
 let bit_times n = us (2 * n)
 
-(* [bit12] follows the ID: RTR, or SRR (always 1) in an extended frame. *)
-let%fields can_frame =
-  { id = bits 11; bit12 = bits 1; ide = bits 1; id_ext = bits 18; rtr = bits 1; dlc = bits 4; data = bits 64 }
-
-(* [msg]: the frame we send, or read (also after losing arbitration). *)
-let%var msg = can_frame and crc_ok = bits 1 and transmitted = bits 1
+(* The frame we send, or read (also after losing arbitration). [bit12]
+   follows the ID: RTR, or SRR (always 1) in an extended frame. *)
+let%var id = bits 11 and bit12 = bits 1 and ide = bits 1 and id_ext = bits 18 and rtr = bits 1 and dlc = bits 4
+let%var data = bits 64
+let%var crc_ok = bits 1 and transmitted = bits 1
 let%var queued = bits 99 and pending = bits 1
 let%var tx_errors = bits 9 and rx_errors = bits 8 and recovered = bits 8
 let%from_host tx_queue = bits 99
 let%to_host rx_frames = bits 99
 
 (* How a frame travels to and from the host. *)
-let packed = concat_msb [ msg.ide; msg.id; msg.id_ext; msg.rtr; msg.dlc; msg.data ]
+let packed = concat_msb [ ide; id; id_ext; rtr; dlc; data ]
 
 type state =
   | Start | Idle | Sending | Receiving | Received | Error_flag | Flag_done | Dominant | Overload | Delimiter
@@ -55,18 +54,18 @@ let frame_bits =
           [ crc ~width:15 ~poly:0x4599 ~ok:crc_ok
               [ expect gnd ~else_:[ error ] (* SOF *);
                 arbitration ~won:transmitted
-                  [ field msg.id; field msg.bit12; field msg.ide; branch msg.ide [ field msg.id_ext; field msg.rtr ] ];
-                branch msg.ide [ reserved gnd (* r1 *) ];
+                  [ field id; field bit12; field ide; branch ide [ field id_ext; field rtr ] ];
+                branch ide [ reserved gnd (* r1 *) ];
                 reserved gnd (* r0 *);
-                field msg.dlc;
-                branch (mux2 msg.ide msg.rtr msg.bit12 ==:. 0) [ field msg.data ~bytes:msg.dlc ] ] ];
+                field dlc;
+                branch (mux2 ide rtr bit12 ==:. 0) [ field data ~bytes:dlc ] ] ];
       expect vdd ~else_:[ error ] (* CRC delimiter *);
       by_receiver [ branch crc_ok [ expect gnd ~else_:[ nack ] ] ~else_:[ reserved vdd ] ] (* ACK *);
       expect vdd ~else_:[ error ] (* ACK delimiter *) ] ]
 
 (* ISO 11898-1 12.1.4.2: a good reception brings an error-passive counter back to 119..127. *)
 let received_ok = branch (rx_errors >:. 127) [ rx_errors := of_int ~width:8 119 ] ~else_:[ down rx_errors ]
-let deliver = seq [ branch (~:(msg.ide)) [ msg.rtr := msg.bit12 ]; push rx_frames packed; received_ok ]
+let deliver = seq [ branch (~:ide) [ rtr := bit12 ]; push rx_frames packed; received_ok ]
 
 let%transaction node =
   [ machine Start (function
@@ -78,10 +77,10 @@ let%transaction node =
             goto Sending ]
       | Sending ->
           [ packed := queued;
-            msg.bit12 := mux2 msg.ide vdd msg.rtr;
+            bit12 := mux2 ide vdd rtr;
             crc_ok := vdd (* we read the ACK slot as if our CRC matched *);
             send can frame_bits;
-            branch (~:transmitted) [ goto Received ] (* lost arbitration: msg is the winner's frame *);
+            branch (~:transmitted) [ goto Received ] (* lost arbitration: the vars hold the winner's frame *);
             send can [ monitored ~else_:[ error ] [ reserved (ones 7) (* EOF *) ] ];
             pending := gnd;
             down tx_errors;

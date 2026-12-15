@@ -1,10 +1,6 @@
-(* Two rewrites; that is the whole ppx.
+(* One rewrite; that is the whole ppx.
 
-   [let%k x = e and y = f]  ==>  [let x = Protodsl.Proto.Declare.k "x" e and y = ...]
-
-   [let%fields can = { id = bits 11; dlc = bits 4 }]  ==>
-     [type can = { id : Protodsl.Proto.t; dlc : Protodsl.Proto.t }
-      let can = Protodsl.Proto.Declare.fields (fun f -> { id = f "id" (bits 11); dlc = f "dlc" (bits 4) })] *)
+   [let%k x = e and y = f]  ==>  [let x = Protodsl.Proto.Declare.k "x" e and y = ...] *)
 open Ppxlib
 
 let kinds =
@@ -32,41 +28,4 @@ let rule kind =
                 { vb with pvb_expr = declare ~loc kind (name_of kind vb) vb.pvb_expr })
               vbs)))
 
-let fields =
-  Context_free.Rule.extension
-    (Extension.V3.declare "fields" Extension.Context.structure_item
-       Ast_pattern.(pstr (pstr_value nonrecursive (__ ^:: nil) ^:: nil))
-       (fun ~ctxt vb ->
-         let loc = Expansion_context.Extension.extension_point_loc ctxt in
-         let name = name_of "fields" vb in
-         let labels =
-           match vb.pvb_expr.pexp_desc with
-           | Pexp_record (l, None) -> l
-           | _ -> Location.raise_errorf ~loc "let%%fields %s = { a = bits 3; b = bits 8 }" name
-         in
-         let open Ast_builder.Default in
-         let decl =
-           List.map
-             (fun ({ txt; loc }, _) ->
-               let txt = match txt with Lident s -> s | _ -> Location.raise_errorf ~loc "plain field name" in
-               label_declaration ~loc ~name:{ txt; loc } ~mutable_:Immutable
-                 ~type_:[%type: Protodsl.Proto.t])
-             labels
-         in
-         let typ = type_declaration ~loc ~name:{ txt = name; loc } ~params:[] ~cstrs:[] ~private_:Public
-             ~manifest:None ~kind:(Ptype_record decl) in
-         let build =
-           pexp_record ~loc
-             (List.map
-                (fun ((lid : longident_loc), e) ->
-                  (lid, [%expr f [%e estring ~loc (Longident.name lid.txt)] [%e e]]))
-                labels)
-             None
-         in
-         [%stri
-           include struct
-             [%%i pstr_type ~loc Recursive [ typ ]]
-             let [%p pvar ~loc name] = Protodsl.Proto.Declare.fields (fun f -> [%e build])
-           end]))
-
-let () = Driver.register_transformation "proto" ~rules:(fields :: List.map rule kinds)
+let () = Driver.register_transformation "proto" ~rules:(List.map rule kinds)
