@@ -20,15 +20,8 @@
 
      SLO  ‾‾‾‾‾‾\__Ack__/ S | CDS | position | nE | nW | ~CRC6 |___timeout___/‾‾‾
 
-   A clocked line's clock idles low and is read on the rise, so the engine
-   drives MA inverted: the program inverts the pin (see [encoder_board]).
-   The engine's rise is then an MA fall, where we read. *)
+   MA idles high. We sample SLO on each falling edge. *)
 open Protodsl.Proto
-
-(* GAP: Timing.clocked has no clock polarity; MA idles high, and it is
-   read on the fall. The program's [custom] share inverts the pin, which
-   works because the engine is the pin's only driver. A [~idle:high] on
-   [Timing.clocked] (SPI CPOL = 1 too) would say it where it belongs. *)
 
 type error = Busy | No_encoder | No_start | Crc_error | Encoder_error | No_timeout
 
@@ -39,7 +32,10 @@ let%pin slo = input
    up to about 5 MHz for BiSS over a short cable. *)
 let%param ma_half = bits 9
 
-let encoder = line ~rx:slo (Timing.clocked ma ~t_low:(cycles_of ma_half) ~t_high:(cycles_of ma_half) ~t_hold:(cycles 1))
+let half = cycles_of ~min:(cycles 6) ma_half
+let encoder =
+  line ~rx:slo
+    (Timing.clocked ma ~idle:high ~t_low:half ~t_high:half ~t_hold:(cycles 1))
 
 (* GAP: no line delay compensation. Data comes back a cable's round trip
    after the MA rise that sent it, and we read at the next MA fall, half a
@@ -48,10 +44,17 @@ let encoder = line ~rx:slo (Timing.clocked ma ~t_low:(cycles_of ma_half) ~t_high
    the delay (from the MA edge to the Ack's fall) and read that much later;
    a line has no run-time sample delay to do that. *)
 
-(* GAP: the width of a position is fixed when the program is built (a
-   field is as wide as its var; ~bytes counts whole bytes only). Encoders
-   differ (13, 17, 25, 32 bits ...), so this is set here, not by the host. *)
-let%result position = bits 25
+(* MSB-first fields are left aligned. Return a right-aligned position. *)
+let%param position_bits = bits 6 (* 1..32 *)
+let%result position = bits 32
+let position_field = field position ~bits:position_bits
+let%var shift = bits 6
+
+let align =
+  seq
+    [ shift := of_int ~width:6 32 -: position_bits;
+      position := log_shift srl position shift.:[4, 0] ]
+
 let%result warning = bits 1
 
 let%param gray = bits 1 (* SSI: the encoder sends Gray code *)
@@ -76,7 +79,8 @@ let ready ~bad = wait (is slo high) ~timeout:(us 100) ~else_:[ bad Busy ]
 let%transaction read_ssi =
   [ ready ~bad:fail;
     receive encoder
-      [ expect vdd ~else_:[ fail Busy ]; field position; expect gnd ~else_:[ fail No_encoder ] ];
+      [ expect vdd ~else_:[ fail Busy ]; position_field; expect gnd ~else_:[ fail No_encoder ] ];
+    align;
     from_gray ]
 
 (* ---------------- BiSS C ---------------- *)
@@ -91,7 +95,7 @@ type biss = Request | Ack | Frame | Done
    Both must jump or end the machine. *)
 (* GAP: the Ack / Start search is a loop of 1-bit receives (a [~hunt] for
    01 would have no limit: if the slave never answers, MA runs forever).
-   Each pass stretches MA by about 8 cycles. *)
+   Add a clock limit and an error exit to [~hunt]. *)
 let biss_frame ~bad ~deliver =
   machine Request (function
     | Request -> [ ready ~bad; acked := gnd; waited := zero 8; goto Ack ]
@@ -104,12 +108,13 @@ let biss_frame ~bad ~deliver =
           goto Ack ]
     | Frame ->
         [ receive encoder
-            [ field cds; crc ~width:6 ~poly:0x03 ~xor_out:0x3F ~ok:crc_ok [ field position; field n_error; field n_warning ] ];
+            [ field cds; crc ~width:6 ~poly:0x03 ~xor_out:0x3F ~ok:crc_ok [ position_field; field n_error; field n_warning ] ];
           branch (~:crc_ok) [ bad Crc_error ];
           branch (~:n_error) [ bad Encoder_error ];
           warning := ~:n_warning;
           (* the slave's timeout: SLO low, then high *)
           wait (is slo high) ~timeout:(us 100) ~else_:[ bad No_timeout ];
+          align;
           goto Done ]
     | Done -> deliver)
 
@@ -120,26 +125,22 @@ let%transaction read_biss = [ biss_frame ~bad:fail ~deliver:[] ]
 
 (* ---------------- Polling ---------------- *)
 
-(* A frame every [interval] cycles (a servo's sample rate), each pushed
-   as error code (3 bits, 0 = good), warning, position. Errors do not stop
-   it. The interval counts from the end of one frame to the start of the
-   next. *)
+(* Leave [interval] cycles between frames. For a start-to-start period,
+   restart a [stable] timer at Request and wait on it after reporting.
+   Report 0 for success or
+   the host error index plus one, then warning and position. *)
 let%param interval = bits 16
-let%to_host samples = bits 29 ~depth:32
+let%to_host samples = bits 36 ~depth:32
 
-let code = function Busy -> 1 | No_encoder -> 2 | No_start -> 3 | Crc_error -> 4 | Encoder_error -> 5 | No_timeout -> 6
+let report e =
+  seq
+    [ push samples ((code e ~width:3 +:. 1) @: gnd @: zero 32);
+      hold (cycles_of interval);
+      goto Request ]
 
-let report e = seq [ push samples (of_int ~width:3 (code e) @: gnd @: zero 25); hold (cycles_of interval); goto Request ]
-
-(* GAP: no repeat at a fixed rate. [hold] after each frame gives a period
-   of interval plus the frame's own (varying) length; a steady sample rate
-   needs a timer that runs across the frame. *)
 let%transaction poll_biss =
   [ biss_frame ~bad:report ~deliver:[ push samples (zero 3 @: warning @: position); hold (cycles_of interval); goto Request ] ]
 
 let%process encoder_master = [ read_ssi; read_biss; poll_biss ]
 
-(* MA on uo 0, inverted on its way out; SLO on ui 0. *)
-let master = place encoder_master [ ma => uo 0; slo => ui 0 ]
-
-let%program encoder_board = chip ~share:[ (uo 0, custom (fun d -> { value = ~:((d master).value); enable = vdd })) ] [ master ]
+let%program encoder_board = chip [ place encoder_master [ ma => uo 0; slo => ui 0 ] ]

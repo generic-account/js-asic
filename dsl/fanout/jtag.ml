@@ -20,69 +20,51 @@ let%pin tck = output and tms = output and tdi = output
 let%pin tdo = input
 let%pin trst_n = open_drain (* optional (4.6); the target pulls it up, so it rests released *)
 
-(* TCK low and high times in cycles (at least 2); while shifting, the low
-   time also has the loop's steps, up to 32 cycles. TMS and TDI change on
-   the TCK fall, the TAP samples them on the rise; it changes TDO on the
-   fall (4.5), and we read it on the rise. *)
+(* TMS and TDI change after the fall. TDO changes on the fall (4.5)
+   and is sampled on the rise. TCK can pause between bytes. *)
 let%param half_period = bits 8
 let%param length = bits 16 (* scan bits, host-given *)
 let%param run_clocks = bits 16
 let%from_host tdi_bytes = bits 8 ~depth:64
 let%to_host tdo_bytes = bits 8 ~depth:64
-let%var left = bits 16 and k = bits 3 and out_byte = bits 8 and in_byte = bits 8
-let%var first = bits 1 and capture_ok = bits 1
+let%var left = bits 16 and out_byte = bits 8 and in_byte = bits 8
+let%var last = bits 3 and last_bit = bits 1 and capture_ok = bits 1
 
-(* TMS walks are frames on a line whose tx is TMS. Written MSB first, so a
-   constant reads left to right in time. *)
-let tap =
-  line ~tx:tms (Timing.clocked tck ~t_low:(cycles_of half_period) ~t_high:(cycles_of half_period) ~t_hold:(cycles 1))
+let half = cycles_of ~min:(cycles 2) half_period
+let clock = Timing.clocked tck ~t_low:half ~t_high:half ~t_hold:(cycles 1)
+let tap = line ~tx:tms ~idle:low clock
+let scan = line ~tx:tdi ~rx:tdo ~bit_order:Lsb_first clock
 
 let walk tms_bits = send tap [ reserved tms_bits ]
 let to_shift_ir = of_int ~width:4 0b1100 (* Select-DR, Select-IR, Capture-IR, Shift-IR *)
 let to_shift_dr = of_int ~width:3 0b100 (* Select-DR, Capture-DR, Shift-DR *)
 let back_to_idle = of_int ~width:2 0b10 (* Exit1 -> Update, Update -> Run-Test/Idle *)
 
-(* GAP: a bit of Shift-IR/DR drives TDI and TMS and reads TDO on one TCK
-   rise. A line has one tx and one rx, and a frame's bits are either ours
-   or the other side's, never both in one clock: no full duplex, and no
-   second data pin. What we would write:
-     let scan = line ~tx:tdi ~rx:tdo (Timing.clocked tck ...)
-     send scan [ field out_bits ~bits:length ~back:in_bits ]   with TMS 1 on the last bit
-   GAP: lengths are whole bytes ([~bytes]); a scan length is in bits.
-   So the shift is bit-banged: one TCK cycle per loop, reading TDO as a
-   condition at the end of the high phase (it changed on the last fall). *)
-type shift_state = Load | Bit | Push
+(* Only the last bit leaves Shift-IR/DR. TMS rises with that bit. *)
+let final_byte =
+  seq
+    [ last := left.:[2, 0] -:. 1;
+      branch (last ==:. 0) [ in_byte := zero 8 ]
+        ~else_:[ send scan [ field out_byte ~bits:last ~into:in_byte ] ];
+      drive tms high;
+      send scan [ field (mux last (bits_lsb out_byte)) ~into:last_bit ];
+      in_byte := in_byte |: log_shift sll (zero 7 @: last_bit) last ]
 
-(* Bit k of a byte set, the rest 0. (Hardcaml's [binary_to_onehot k] is
-   the same value but costs 42 cycles as a step; this costs 7.) *)
-let bit_at k = mux k (List.init 8 (fun i -> of_int ~width:8 (1 lsl i)))
+type shift_state = Byte
 
 let shift =
   seq
     [ left := length;
-      k := zero 3;
-      first := vdd;
-      machine Load (function
-        | Load -> [ pop tdi_bytes ~into:out_byte; in_byte := zero 8; goto Bit ]
-        | Bit ->
-            [ branch (lsb out_byte) [ drive tdi high ] ~else_:[ drive tdi low ];
-              branch (left ==:. 1) [ drive tms high (* the last bit leaves for Exit1 *) ] ~else_:[ drive tms low ];
-              hold (cycles_of half_period);
-              drive tck high;
-              hold (cycles_of half_period);
-              in_byte := in_byte |: mux2 (is tdo high) (bit_at k) (zero 8);
-              drive tck low;
-              out_byte := gnd @: out_byte.:[7, 1];
-              left := left -:. 1;
-              k := k +:. 1;
-              branch ((left ==:. 0) |: (k ==:. 0)) [ goto Push ];
-              goto Bit ]
-        | Push ->
-            [ (* 7.1.1: Capture-IR loads 01 into the two bits nearest TDO *)
-              branch first [ capture_ok := in_byte.:[1, 0] ==:. 0b01; first := gnd ];
-              (* GAP: no way to wait for room in a to_host FIFO; a full one drops the byte *)
+      machine Byte (function
+        | Byte ->
+            [ pop tdi_bytes ~into:out_byte;
+              wait (has_room tdo_bytes);
+              branch (left >:. 8) [ send scan [ field out_byte ~into:in_byte ] ]
+                ~else_:[ final_byte ];
               push tdo_bytes in_byte;
-              branch (left <>:. 0) [ goto Load ] ]) ]
+              (* Capture-IR loads 01 into the two bits nearest TDO (7.1.1). *)
+              branch (left ==: length) [ capture_ok := in_byte.:[1, 0] ==:. 0b01 ];
+              branch (left >:. 8) [ left := left -:. 8; goto Byte ] ]) ]
 
 (* TRST* low for 1 us, then five TMS 1s, which reach Test-Logic-Reset from
    any state (6.1.1.1), and a 0 to Run-Test/Idle. *)
@@ -103,13 +85,8 @@ let%transaction scan_ir =
 let%transaction scan_dr =
   [ branch (length ==:. 0) [ fail Bad_length ]; walk to_shift_dr; shift; walk back_to_idle ]
 
-type idle_state = Clock
-
-(* TMS 0 keeps the TAP in Run-Test/Idle (6.1.1.2). *)
-let%transaction run_test =
-  [ left := run_clocks;
-    machine Clock (function
-      | Clock -> [ branch (left <>:. 0) [ walk gnd; left := left -:. 1; goto Clock ] ]) ]
+(* TMS idles low throughout Run-Test/Idle (6.1.1.2). *)
+let%transaction run_test = [ branch (run_clocks <>:. 0) [ send tap [ skip run_clocks ] ] ]
 
 let%process jtag_host = [ reset; scan_ir; scan_dr; run_test ]
 

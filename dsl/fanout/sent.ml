@@ -24,90 +24,50 @@ let%param legacy_crc = bits 1 (* 0 = J2716 2010/2016 (+0 nibble), 1 = 2007 legac
 (* Host pushes one 28-bit word per frame: status(4), d0(4), d1(4), d2(4), d3(4), d4(4), d5(4).
    When num_nibbles < 6, the upper num_nibbles data nibbles are sent. *)
 let%from_host tx_frames = bits 28
-let%var frame = bits 28 and data_shift = bits 24
-let%var cur_nib = bits 4 and crc = bits 4 and nib_idx = bits 3 and stage = bits 2
-let%var used = bits 10 and pad = bits 10
+let%var frame = bits 28 and crc = bits 4 and used = bits 10 and pad = bits 10
 
-(* GAP: No variable-bit-count pulse/repeat item on a [line] (nor multiplication
-   for [hold (cycles_of (n *: tick_cycles))]). We model each tick as 1 bit on a
-   [Timing.period (cycles_of tick_cycles)] line and rely on bit-grid continuation
-   across 1-bit [send] loops to emit variable HIGH widths without jitter; all
-   inter-send step paths stay <= 40 cycles (< 90 cycles half-tick at 3 us). *)
-let sent = line ~tx:sent_tx (Timing.period (cycles_of tick_cycles))
+(* GAP: pulses has two symbols, and a SENT pulse has 16 lengths. A tick is
+   a bit here, and a pulse with value v is 5 low ticks, 7 high ones and
+   then v more: a run-time [skip], where the line idles high. *)
+let sent = line ~tx:sent_tx (Timing.period (cycles_of ~min:(us 3) tick_cycles))
+let pulse v = [ reserved (zero 5); reserved (ones 7); skip v ]
 
-(* GAP: The hardware [crc] unit only runs over wire bits inside [send]/[receive],
-   so protocols whose wire symbols are not 1:1 with data bits (pulse-width nibbles
-   here) cannot use it. We compute SAE J2716 5.4.2.4.1 CRC4 in the ALU via its
-   16-entry lookup table (15 cycles for the 16-way 4-bit mux + 1 for XOR). *)
+(* GAP: the CRC unit only sees wire bits, and these are ticks. J2716
+   5.4.2.4.1's 16-entry table, in the ALU (15 cycles for the mux). *)
 let crc4_table c =
   mux c (List.map (of_int ~width:4) [ 0; 13; 7; 10; 14; 3; 9; 4; 1; 12; 6; 11; 15; 2; 8; 5 ])
 
-type state = Idle | Sync | Nibble | Pad | Next | Load_crc | After_crc | Pause | Pause_pad | Finish
+(* Each pulse is its own send, so the CRC and the frame length can be
+   worked out between them; the steps between take no time, so the ticks
+   keep one grid. *)
+let nibble v = seq [ used := used +:. 12 +: uresize v 10; send sent (pulse v) ]
+let data k v = branch (num_nibbles >:. k) [ crc := crc4_table crc ^: v; nibble v ]
 
 let%transaction transmit =
   [ branch ((tick_cycles <:. 180) |: (tick_cycles >:. 5400)) [ fail Bad_config ];
     branch ((num_nibbles ==:. 0) |: (num_nibbles >:. 6)) [ fail Bad_config ];
-    machine Idle (function
-      | Idle ->
-          [ (* GAP: [pop] is always a timed step, even when [has_data tx_frames] is
-               already true, so popping the next 28-bit frame breaks the tick grid by
-               at least 1 cycle (~0.5% of a 3 us tick; [stream] avoids this only for
-               8-bit raw-bit FIFOs). *)
-            pop tx_frames ~into:frame;
-            data_shift := frame.:[23, 0];
-            crc := of_int ~width:4 5 (* J2716 5.4.2.4 seed = 0x5 *);
-            used := of_int ~width:10 56 (* sync pulse = 56 ticks *);
-            nib_idx := zero 3;
-            stage := zero 2;
-            goto Sync ]
-      | Sync ->
-          [ send sent [ reserved (zero 5); reserved (ones 51) ] (* J2716 5.4.2.1: 56 ticks *);
-            cur_nib := frame.:[27, 24] (* J2716 5.4.2.2: status & comm nibble *);
-            used := used +:. 12 +: (zero 6 @: cur_nib);
-            goto Nibble ]
-      | Nibble ->
-          [ send sent [ reserved (zero 5); reserved (ones 7) ] (* base 12 ticks: 5 low, 7 high *);
-            branch (cur_nib <>:. 0) [ pad := zero 6 @: cur_nib; goto Pad ];
-            goto Next ]
-      | Pad ->
-          [ send sent [ reserved vdd ];
-            pad := pad -:. 1;
-            branch (pad <>:. 0) [ goto Pad ];
-            goto Next ]
-      | Next ->
-          [ branch (stage ==:. 1) [ goto After_crc ];
-            branch (nib_idx ==: num_nibbles) [ goto Load_crc ];
-            cur_nib := data_shift.:[23, 20];
-            data_shift := data_shift.:[19, 0] @: zero 4;
-            crc := crc4_table crc ^: cur_nib;
-            used := used +:. 12 +: (zero 6 @: cur_nib);
-            nib_idx := nib_idx +:. 1;
-            goto Nibble ]
-      | Load_crc ->
-          [ branch (~:legacy_crc) [ crc := crc4_table crc ] (* J2716 2010/2016 trailing 0 nibble *);
-            cur_nib := crc;
-            used := used +:. 12 +: (zero 6 @: cur_nib);
-            stage := of_int ~width:2 1;
-            goto Nibble ]
-      | After_crc ->
-          [ branch (~:pause_en) [ goto Finish ];
-            (* J2716 5.4.2.5: pause pulse must be 12..768 ticks. *)
-            branch (frame_ticks <: (used +:. 12)) [ fail Bad_pause ];
+    forever
+      [ pop tx_frames ~into:frame;
+        crc := of_int ~width:4 5 (* J2716 5.4.2.4 seed = 0x5 *);
+        used := of_int ~width:10 56;
+        send sent [ reserved (zero 5); reserved (ones 51) ] (* J2716 5.4.2.1: sync, 56 ticks *);
+        nibble frame.:[27, 24] (* J2716 5.4.2.2: status & comm nibble *);
+        data 0 frame.:[23, 20];
+        data 1 frame.:[19, 16];
+        data 2 frame.:[15, 12];
+        data 3 frame.:[11, 8];
+        data 4 frame.:[7, 4];
+        data 5 frame.:[3, 0];
+        branch (~:legacy_crc) [ crc := crc4_table crc ] (* J2716 2010/2016 trailing 0 nibble *);
+        nibble crc;
+        (* J2716 5.4.2.5: pause pulse must be 12..768 ticks. *)
+        branch pause_en
+          [ branch (frame_ticks <: (used +:. 12)) [ fail Bad_pause ];
             pad := frame_ticks -: used;
             branch (pad >:. 768) [ fail Bad_pause ];
-            pad := pad -:. 5;
-            goto Pause ]
-      | Pause -> [ send sent [ reserved (zero 5) ]; goto Pause_pad ]
-      | Pause_pad ->
-          [ send sent [ reserved vdd ];
-            pad := pad -:. 1;
-            branch (pad <>:. 0) [ goto Pause_pad ];
-            goto Finish ]
-      | Finish ->
-          [ branch (has_data tx_frames) [ goto Idle ];
-            (* Terminate the final pulse's falling edge before idling HIGH. *)
-            send sent [ reserved (zero 5) ];
-            goto Idle ]) ]
+            send sent [ reserved (zero 5); skip (pad -:. 5) ] ];
+        (* No next frame yet: end the last pulse with a falling edge, then idle high. *)
+        branch (~:(has_data tx_frames)) [ send sent [ reserved (zero 5) ] ] ] ]
 
 let%process sent_transmitter = [ transmit ]
 

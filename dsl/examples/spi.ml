@@ -12,14 +12,16 @@ let%var cmd = bits 8 and data = bits 8
 let%from_host read_data = bits 8
 let%to_host writes = bits 16 (* command, data *)
 
-let spi = line ~tx:miso ~rx:mosi (Timing.clocked_by ~sample:Rise sck)
+let spi = line ~tx:miso ~rx:mosi (Timing.clocked_by ~min_period:(cycles 8) ~sample:Rise sck)
 
-type state = Deselected | Command | Read | Write
+type state = Command | Read | Write
 
 let%transaction serve =
-  [ machine Deselected ~on:[ (rises cs_n, Deselected) ] (function
-      | Deselected -> [ wait (falls cs_n); goto Command ]
-      | Command -> [ receive spi [ field cmd ]; branch (msb cmd) [ goto Read ] ~else_:[ goto Write ] ]
+  [ machine Command ~on:[ (is cs_n high, Command) ] (function
+      | Command ->
+          [ wait (falls cs_n);
+            receive spi [ field cmd ];
+            branch (msb cmd) [ goto Read ] ~else_:[ goto Write ] ]
       | Read -> [ send spi [ stream read_data ]; goto Read ]
       | Write -> [ receive spi [ field data ]; push writes (cmd @: data); goto Write ]) ]
 

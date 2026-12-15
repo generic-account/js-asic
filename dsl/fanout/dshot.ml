@@ -20,15 +20,14 @@ open Protodsl.Proto
 (* The ESC has a pull-up, so released is high (bidirectional idle). *)
 let%pin esc = inout
 
-(* GAP: no pulse-width coding (as for WS2812). A bit is 8 eighths here:
-   high for 3 (a 0) or 6 (a 1), then low. An eighth of 100 cycles is
-   12.5 cycles, which a period line cannot have, so this uses 12: 625
-   kbit/s, 4 % fast, T0H 600 ns, T1H 1.2 us. With a pulse-width coding the
-   bit could be 100 cycles with a 38- or 75-cycle high. *)
-let dshot = line ~tx:esc (Timing.period (cycles 12))
+(* A bit is 100 cycles; 0.625 us is 37.5 cycles, so a 0 is high for 38. Nothing
+   reads these lines: [~read] is only there because pulses needs one. *)
+let dshot =
+  line ~tx:esc ~idle:low
+    (Timing.pulses ~zero:[ (high, cycles 38); (low, cycles 62) ] ~one:[ (high, cycles 75); (low, cycles 25) ] ~read:(cycles 50))
 
-let mark b = [ reserved (ones 3); field (repeat b 3); reserved (zero 2) ]
-let inverted b = [ reserved (zero 3); field (repeat (~:b) 3); reserved (ones 2) ]
+let inverted =
+  line ~tx:esc (Timing.pulses ~zero:[ (low, cycles 38); (high, cycles 62) ] ~one:[ (low, cycles 75); (high, cycles 25) ] ~read:(cycles 50))
 
 (* Params change only while no transaction runs, and the throttle changes
    all the time, so it comes through a FIFO. The last word popped is sent
@@ -39,75 +38,63 @@ let inverted b = [ reserved (zero 3); field (repeat (~:b) 3); reserved (ones 2) 
    throttle 0. *)
 let%from_host commands = bits 16 (* repeat(4) throttle(11) telemetry request(1) *)
 let%param pause = bits 16 (* cycles between frames, at least 120 (2 us): sets the frame rate *)
-let%var word = bits 16 and left = bits 4 and frame = bits 16
+let%var word = bits 16 and left = bits 4
 
 let next_word =
   branch (left ==:. 0)
     [ branch (has_data commands) [ pop commands ~into:word; left := word.:[15, 12] ] ]
     ~else_:[ left := left -:. 1 ]
 
-let crc4 = word.:[11, 8] ^: word.:[7, 4] ^: word.:[3, 0]
-
-(* The CRC is computed by the ALU: the CRC unit would also count the
-   eighths. (With plain bits, [crc ~width:4 ~poly:1] is exactly this XOR
-   of nibbles.) *)
-let frame_bits code = List.concat_map code (bits_msb frame)
+(* On plain bits, the XOR of the three nibbles is a CRC with poly 1. *)
+let frame = [ crc ~width:4 ~poly:1 [ field word.:[11, 0] ] ]
+let inverted_frame = [ crc ~width:4 ~poly:1 ~xor_out:0xF [ field word.:[11, 0] ] ]
+let between_frames = hold (cycles_of ~min:(us 2) pause)
 
 (* ---------------- DShot ---------------- *)
 
-type frame_state = Frame
-
-let%transaction run =
-  [ drive esc low;
-    machine Frame (function
-      | Frame ->
-          [ next_word;
-            frame := word.:[11, 0] @: crc4;
-            send dshot (frame_bits mark);
-            drive esc low (* the frame's end leaves the line released; DShot idles low *);
-            hold (cycles_of pause);
-            goto Frame ]) ]
+let%transaction run = [ forever [ next_word; send dshot frame; between_frames ] ]
 
 (* ---------------- Bidirectional DShot ---------------- *)
 
 (* 80 cycles a bit, read in the middle. Timing.quanta rather than period,
    because it resyncs on falling edges as CAN does, and a 21-bit reply
    timed by the ESC's own clock needs that: 20 quanta of 4 cycles, the
-   read after 10. *)
-let reply = line ~tx:esc ~rx:esc (Timing.quanta ~quantum:(cycles 4) ~before:9 ~after:10 ~sjw:4)
+   read after 10. With Nrzi a transition reads as 0, so the GCR bits
+   arrive inverted. *)
+let reply = line ~tx:esc ~rx:esc ~coding:Nrzi (Timing.quanta ~quantum:(cycles 4) ~before:9 ~after:10 ~sjw:4)
 
-let%to_host telemetry = bits 14 (* status(2) value(12); status 0 good, 1 no answer, 2 bad code, 3 bad CRC *)
-let%var levels = bits 20 and gcr = bits 20 and n3 = bits 5 and n2 = bits 5 and n1 = bits 5 and n0 = bits 5
+type status = Good | No_answer | Bad_code | Bad_crc
+
+let%to_host telemetry = bits 14 (* status(2) value(12) *)
+let%var not_gcr = bits 20 and n3 = bits 5 and n2 = bits 5 and n1 = bits 5 and n0 = bits 5
 
 (* GCR quintet (0..31) -> nibble; 16 where the quintet is not a code. *)
 let ungcr =
   [ 16; 16; 16; 16; 16; 16; 16; 16; 16; 9; 10; 11; 16; 13; 14; 15;
     16; 16; 2; 3; 16; 5; 6; 7; 16; 0; 8; 1; 16; 4; 12; 16 ]
 
-let nibble q = mux q (List.map (of_int ~width:5) ungcr)
+let nibble q = mux (~:q) (List.map (of_int ~width:5) ungcr)
 
-type bidir_state = Next | Pause
+type state = Next | Pause
 
-let report status value = seq [ push telemetry (of_int ~width:2 status @: value); goto Pause ]
+let report status value = seq [ push telemetry (code status ~width:2 @: value); goto Pause ]
 
 let%transaction run_bidir =
   [ machine Next (function
       | Next ->
           [ next_word;
-            frame := word.:[11, 0] @: ~:crc4;
-            send dshot (frame_bits inverted);
-            wait (falls esc) ~timeout:(us 60) ~else_:[ report 1 (zero 12) ];
-            receive reply [ expect gnd ~else_:[ report 2 (zero 12) ]; field levels ];
-            (* a transition is a 1; the level before the first bit is 0 *)
-            gcr := levels ^: srl levels 1;
-            n3 := nibble gcr.:[19, 15];
-            n2 := nibble gcr.:[14, 10];
-            n1 := nibble gcr.:[9, 5];
-            n0 := nibble gcr.:[4, 0];
-            branch (msb (n3 |: n2 |: n1 |: n0)) [ report 2 (zero 12) ];
-            branch ((n3 ^: n2 ^: n1 ^: n0).:[3, 0] <>:. 0xF) [ report 3 (zero 12) ];
-            report 0 (n3.:[3, 0] @: n2.:[3, 0] @: n1.:[3, 0]) ]
-      | Pause -> [ hold (cycles_of pause); goto Next ]) ]
+            send inverted inverted_frame;
+            wait (falls esc) ~timeout:(us 60) ~else_:[ report No_answer (zero 12) ];
+            (* the first bit is the fall just seen: a transition *)
+            receive reply [ expect gnd ~else_:[ report Bad_code (zero 12) ]; field not_gcr ];
+            n3 := nibble not_gcr.:[19, 15];
+            n2 := nibble not_gcr.:[14, 10];
+            n1 := nibble not_gcr.:[9, 5];
+            n0 := nibble not_gcr.:[4, 0];
+            branch (msb (n3 |: n2 |: n1 |: n0)) [ report Bad_code (zero 12) ];
+            branch ((n3 ^: n2 ^: n1 ^: n0).:[3, 0] <>:. 0xF) [ report Bad_crc (zero 12) ];
+            report Good (n3.:[3, 0] @: n2.:[3, 0] @: n1.:[3, 0]) ]
+      | Pause -> [ between_frames; goto Next ]) ]
 
 let%process esc_driver = [ run; run_bidir ]
 

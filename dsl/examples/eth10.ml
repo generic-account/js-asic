@@ -59,12 +59,15 @@ let%transaction transmit =
             drive td_en high;
             send eth [ reserved preamble ] (* finished even after a collision (4.2.3.2.4) *);
             machine Frame ~on:[ (busy &: ~:collided, Collided) ] (function
-              | Frame -> [ branch (~:clear) [ goto Collided ]; send eth [ fcs [ stream tx_bytes ~words:length ] ] ]
+              | Frame ->
+                  [ (* ~on catches a collision still going; clear catches one that ended during the preamble *)
+                    branch (~:clear) [ goto Collided ];
+                    send eth [ fcs [ stream tx_bytes ~words:length ] ] ]
               | Collided ->
                   [ collided := vdd;
                     hold (cycles 1) (* the jam starts its own bit grid *);
                     send eth [ reserved (ones 32) ] ]);
-            hold (ns 250) (* TP_IDL: td idles high *);
+            hold (ns 300) (* last 25 ns of last bit + TP_IDL (250..350 ns, 14.3.1.2.1); td idles high *);
             drive td_en low;
             hold (ns 9600) (* inter-packet gap *);
             branch collided [ goto Backoff ];
@@ -87,29 +90,28 @@ let%transaction transmit =
 
 (* ---------------- Receive ---------------- *)
 
+type rx_status = Ok | Short | Long | Bad_fcs
+
 let%var rx_length = bits 16 and rx_fcs_ok = bits 1
 let%to_host rx_bytes = bits 8
-let%to_host rx_status = bits 18 (* status(2), length with the FCS; status 0 = good *)
+let%to_host rx_status = bits 18 (* rx_status(2), length with the FCS *)
 
-type rx_state = Listening
-
-let report status = seq [ push rx_status (of_int ~width:2 status @: rx_length); goto Listening ]
+let status =
+  mux2 (rx_length >:. 1518) (code Long ~width:2)
+    (mux2 (rx_length <:. 64) (code Short ~width:2)
+       (mux2 (~:rx_fcs_ok) (code Bad_fcs ~width:2) (code Ok ~width:2)))
 
 (* Clock recovery may eat the first preamble bits, so the receiver hunts
    for the last preamble octet and the SFD. A link pulse ends the receive
    before any SFD. A fragment ends it wherever it stops, and is reported
    as short. The bytes pushed include the FCS. *)
 let%transaction receive_frames =
-  [ machine Listening (function
-      | Listening ->
-          [ wait (~:carrier_lost);
-            receive eth ~hunt:(of_int ~width:16 0xD555)
-              [ fcs ~ok:rx_fcs_ok [ stream_until rx_bytes carrier_lost ~count:rx_length ] ];
-            branch (rx_length ==:. 0) [ goto Listening ] (* a link pulse or noise: no SFD *);
-            branch (rx_length >:. 1518) [ report 2 ];
-            branch (rx_length <:. 64) [ report 1 ];
-            branch (~:rx_fcs_ok) [ report 3 ];
-            report 0 ]) ]
+  [ forever
+      [ wait (~:carrier_lost);
+        receive eth ~hunt:(of_int ~width:16 0xD555)
+          [ fcs ~ok:rx_fcs_ok [ stream_until rx_bytes carrier_lost ~count:rx_length ] ];
+        branch (rx_length <>:. 0) (* 0 = a link pulse or noise: no SFD *)
+          [ push rx_status (status @: rx_length) ] ] ]
 
 let%process eth_tx = [ transmit ]
 let%process eth_rx = [ receive_frames ]

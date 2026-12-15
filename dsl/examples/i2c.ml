@@ -23,11 +23,14 @@ let t_rise = ns 300
 
 let%pin sda = open_drain and scl = open_drain
 
-(* We drive SCL (controller); a target may stretch it. *)
+(* We drive SCL (controller); a target may stretch it.
+   GAP: in v14, a clock we drive rests at its [~idle] level (low by default)
+   at reset and when a transaction ends; an open-drain I2C clock must rest
+   released instead (and [~idle:high] would invert the clock and sample edge). *)
 let i2c = line ~tx:sda ~rx:sda (Timing.clocked scl ~t_low ~t_high:(ns 1200) ~t_hold:t_hd_dat)
 
-(* Someone else drives SCL (target). *)
-let i2c_target = line ~tx:sda ~rx:sda (Timing.clocked_by ~sample:Rise ~t_hold:t_hd_dat scl)
+(* Someone else drives SCL (target); 2.5 us is Fast-mode's shortest period. *)
+let i2c_target = line ~tx:sda ~rx:sda (Timing.clocked_by ~sample:Rise ~t_hold:t_hd_dat ~min_period:(ns 2500) scl)
 
 (* ---------------- Target ---------------- *)
 

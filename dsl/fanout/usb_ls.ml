@@ -29,10 +29,7 @@ open Protodsl.Proto
 
 let%pin dp = inout and dm = inout
 
-(* GAP: no NRZI coding. The line should be [~coding:Nrzi] (a 0 toggles
-   the line, a 1 keeps it; stuffing and CRCs see the bits before coding).
-   As written, bits go out NRZ on D-. *)
-let usb = line ~tx:dm ~rx:dm ~bit_order:Lsb_first (Timing.period (cycles 40))
+let usb = line ~tx:dm ~rx:dm ~coding:Nrzi ~bit_order:Lsb_first (Timing.period (cycles 40))
 let bit_times n = cycles (40 * n)
 
 let se0 = is dp low &: is dm low
@@ -45,11 +42,7 @@ let idle_j = is dm high &: is dp low
 let bus_reset = stable se0 ~for_:(us 3)
 let suspend = stable idle_j ~for_:(ms 3)
 
-(* GAP: [stuffed ~after:6] stuffs after 6 equal bits of either value
-   (CAN). USB stuffs a 0 only after six 1s, and a run of 7 ones is an
-   error; runs of 0s are never stuffed. Needs e.g. [stuffed ~after:6
-   ~of_:vdd]. *)
-let stuffing ?else_ items = stuffed ~after:6 ?else_ items
+let stuffing ?else_ items = stuffed ~value:vdd ~after:6 ?else_ items
 let crc5 ?ok items = crc ~width:5 ~poly:0x05 ~init:0x1F ~xor_out:0x1F ?ok items
 let crc16 ?ok items = crc ~width:16 ~poly:0x8005 ~init:0xFFFF ~xor_out:0xFFFF ?ok items
 
@@ -72,7 +65,7 @@ let%to_host events = bits 12 (* event(4), detail(8) *)
 
 let%var pid = bits 8 and addr = bits 7 and endp = bits 4 and crc_ok = bits 1 and out_count = bits 4
 let%var my_addr = bits 7 and op = bits 2 and arg = bits 7
-let%var stall0 = bits 1 and halt1 = bits 1
+let%var stall0 = bits 1 and halt1 = bits 1 and was_setup = bits 1 and good = bits 1
 let%var ep0_out_toggle = bits 1 and ep0_in_toggle = bits 1 and ep1_toggle = bits 1
 let%var ep0_ready = bits 1 and ep0_len = bits 4 and ep0_data = bits 64
 let%var ep1_ready = bits 1 and ep1_len = bits 4 and ep1_data = bits 64
@@ -84,17 +77,18 @@ let is_data = pid.:[2, 0] ==:. 0b011 (* DATA0 or DATA1 *)
 let toggle_bit = pid.:[3, 3] (* DATA1 *)
 
 (* Events: 1 bus reset, 2 suspend, 3 resume, 4 IN on endpoint [d] ACKed,
-   5 SETUP / 6 OUT data, with crc ok(1), duplicate(1), 0(2), bytes(4). *)
+   5 SETUP / 6 OUT data, with good(1), duplicate(1), 0(2), bytes(4): the
+   host drops the bytes of a packet that is not good. *)
 let report event detail = push events (of_int ~width:4 event @: detail)
 
 (* ---------------- Frames ---------------- *)
 
 type state =
-  | Idle | Command | Packet | Ignore | Setup | Out | In | In0 | In1
+  | Idle | Command | Packet | Ignore | Data | Data_end | Setup | Out | Busy | In | In0 | In1
   | Reset | Suspended | Asleep | Wake
 
 (* What follows SYNC: every packet starts with a PID; a token goes on to
-   its address and CRC5. Data packets end in a second receive. *)
+   its address and CRC5. *)
 let packet_head =
   [ stuffing ~else_:[ goto Ignore ]
       [ field pid; branch is_token [ crc5 ~ok:crc_ok [ field addr; field endp ] ] ] ]
@@ -108,11 +102,14 @@ let data_packet toggle len data =
         crc16 [ field data ~bits:(len @: zero 3) ] ] ]
 
 (* GAP: SE0 is a third line state; a line has one data pin and two
-   levels. So EOP is driven after the send ends, and D- is released (J)
-   for the 2 cycles before the SE0 drives land. *)
+   levels. So EOP is driven by hand after the send, from the end of its
+   last bit (a drive right after a send lands at its last read, mid-bit).
+   Smallest fix: let a drive right after a send land at the end of its
+   last bit, as v14 already does for side pins between grid transfers. *)
 let eop =
   seq
-    [ drive dp low;
+    [ hold (cycles 20) (* the rest of the last bit *);
+      drive dp low;
       drive dm low;
       hold (bit_times 2);
       drive dm high;
@@ -132,22 +129,9 @@ let end_of_packet =
     [ wait se0 ~timeout:(bit_times 3) ~else_:[ goto Ignore ];
       wait (~:se0) ~timeout:(bit_times 3) ~else_:[ goto Ignore ] ]
 
-(* The data packet that follows SETUP or OUT (8.5.2, 8.5.3). The host
-   sends it within 7.5 bit times; we wait up to 16 (8.7.2). *)
-let data_from_host =
-  seq
-    [ wait (is dp high) ~timeout:(bit_times 16) ~else_:[ goto Idle ];
-      receive usb ~hunt:sync_end packet_head;
-      branch (~:pid_ok |: ~:is_data) [ goto Ignore ];
-      (* GAP: this continues the PID's bit grid but not its stuffing: a
-         [stream_until] must be the whole frame (or the whole of a crc),
-         so it cannot follow the PID nor sit inside [stuffed]. A data
-         packet's length is known only at its EOP. *)
-      receive usb [ crc16 ~ok:crc_ok [ stream_until out_bytes se0 ~count:out_count ] ];
-      end_of_packet ]
-
-(* GAP: no test for room in a to_host FIFO. A full [out_bytes] should be
-   answered NAK (8.4.5); [push] drops the bytes after we ACK them. *)
+(* The host sends a packet within 7.5 bit times of the last; we wait up
+   to 16 (8.7.2). SOP is J to K. *)
+let next_packet = wait (is dp high) ~timeout:(bit_times 16) ~else_:[ goto Idle ]
 
 (* An IN on one endpoint (8.5.2): STALL if halted, NAK if nothing is
    queued, else DATA0/1 with the packet. It stays [ready] (sent again on
@@ -159,7 +143,7 @@ let serve_in ~halted ~queue ~ready ~len ~data ~toggle ~ep =
     hold (bit_times 2);
     branch (~:ready) [ pop queue ~into:(len @: data); ready := vdd ];
     send_packet (data_packet toggle len data);
-    wait (is dp high) ~timeout:(bit_times 16) ~else_:[ goto Idle ] (* no answer: keep it *);
+    next_packet (* no answer: keep it *);
     receive usb ~hunt:sync_end packet_head;
     end_of_packet;
     branch (pid_ok &: pid_is ack)
@@ -186,28 +170,41 @@ let device = function
         branch (~:pid_ok |: ~:is_token) [ goto Ignore ] (* 8.7.1, or not ours to answer *);
         end_of_packet;
         branch (~:crc_ok |: (addr <>: my_addr)) [ goto Idle ];
-        branch (pid_is setup &: (endp ==:. 0)) [ goto Setup ];
-        branch (pid_is out_ &: (endp ==:. 0)) [ goto Out ];
+        was_setup := pid_is setup;
+        branch (pid_is setup &: (endp ==:. 0)) [ goto Data ];
+        branch (pid_is out_ &: (endp ==:. 0) &: ~:(has_room out_bytes)) [ goto Busy ];
+        branch (pid_is out_ &: (endp ==:. 0)) [ goto Data ];
         branch (pid_is in_) [ goto In ];
         goto Ignore ]
   | Ignore (* a packet not for us, or broken: wait for its EOP *) ->
       [ wait se0 ~timeout:(us 100) ~else_:[ goto Idle ]; wait (~:se0); goto Idle ]
+  | Data (* the DATA0/1 packet after SETUP or OUT (8.5.2, 8.5.3), up to its EOP *) ->
+      [ next_packet;
+        receive usb ~hunt:sync_end
+          [ stuffing ~else_:[ good := gnd; goto Data_end ]
+              [ field pid; crc16 ~ok:crc_ok [ stream_until out_bytes se0 ~count:out_count ] ] ];
+        good := crc_ok &: pid_ok &: is_data;
+        wait (~:se0) ~timeout:(bit_times 3) ~else_:[ good := gnd ];
+        goto Data_end ]
+  | Data_end -> [ branch was_setup [ goto Setup ]; goto Out ]
   | Setup (* 8.5.3: DATA0, always ACKed; both EP0 toggles start at DATA1 *) ->
-      [ data_from_host;
-        report 5 (crc_ok @: gnd @: zero 2 @: out_count);
-        branch (~:crc_ok |: ~:(pid_is data0)) [ goto Idle ];
+      [ report 5 (good @: gnd @: zero 2 @: out_count);
+        branch (~:good |: ~:(pid_is data0)) [ goto Idle ];
         ep0_out_toggle := vdd;
         ep0_in_toggle := vdd;
         stall0 := gnd;
         ep0_ready := gnd (* a new control transfer drops the old IN data *);
         respond ack ]
   | Out (* 8.6.3: a repeated toggle is ACKed but marked duplicate *) ->
-      [ data_from_host;
-        report 6 (crc_ok @: (toggle_bit ^: ep0_out_toggle) @: zero 2 @: out_count);
-        branch (~:crc_ok) [ goto Idle ];
+      [ report 6 (good @: (toggle_bit ^: ep0_out_toggle) @: zero 2 @: out_count);
+        branch (~:good) [ goto Idle ];
         branch stall0 [ respond stall ];
         branch (toggle_bit ==: ep0_out_toggle) [ ep0_out_toggle := ~:ep0_out_toggle ];
         respond ack ]
+  | Busy (* 8.4.5: no room for OUT data: let it pass, then NAK.
+            GAP: [has_room] is for one word; a packet pushes up to 10.
+            Smallest fix: [has_room ~words:10]. *) ->
+      [ next_packet; wait se0 ~timeout:(us 100) ~else_:[ goto Idle ]; wait (~:se0); respond nak ]
   | In ->
       [ branch (endp ==:. 0) [ goto In0 ];
         branch (endp ==:. 1) [ goto In1 ];

@@ -15,7 +15,7 @@
      block     0 data(512 bytes) CRC16 1                     (3.6)
 
    CRC7 is x^7 + x^3 + 1, CRC16 x^16 + x^12 + x^5 + 1, both from 0 (4.5).
-   A response's start bit is read before its frame (see [until_level]):
+   A response's start bit is read before its frame (see [wait_while]):
    that leaves its CRC7 as it is, since a leading 0 keeps a 0 register 0.
 
    CLK = 60 MHz / (2 x clk_half): 100..400 kHz for init (clk_half
@@ -55,35 +55,28 @@ let issue n arg = send sd_cmd (cmd_frame (reserved (index n)) arg)
 
 (* ---------------- Waiting for a start bit ---------------- *)
 
-let%var bit = bits 1 and clocks = bits 24 and missing = bits 1
+let%var clocks = bits 24 and missing = bits 1
 
 type hunt = Hunting | Found
 
-(* Clock bits on [ln] until it reads [level], at most [limit] of them;
-   then [missing] says whether it never did. A transfer on [ln] right
-   after continues the bit grid, so a frame can follow the start bit.
-   About 10 cycles of steps a bit: at high speed CLK's low phase stretches. *)
-(* GAP: [receive ~hunt] has no limit and no ~else_, and no transfer has a
-   timeout, so "a start bit within n clocks" is this loop of 1-bit
-   receives. [receive ~hunt:c ~within:n ~else_:[..]] would say it (also
-   N_AC, R1b busy, and BiSS's start bit). *)
-let until_level ln level limit =
+(* GAP: a bounded [receive ~hunt ~within ~else_] would avoid this
+   one-clock loop and the longer CLK low time at high speeds. *)
+let wait_while ln level limit =
   seq
-    [ clocks := zero 24;
+    [ clocks := limit;
       missing := gnd;
       machine Hunting (function
         | Hunting ->
-            [ receive ln [ field bit ];
-              branch (bit ==: level) [ goto Found ];
-              clocks := clocks +:. 1;
-              branch (clocks ==: limit) [ missing := vdd ] ~else_:[ goto Hunting ] ]
+            [ receive ln [ expect level ~else_:[ goto Found ] ];
+              clocks := clocks -:. 1;
+              branch (clocks <>:. 0) [ goto Hunting ];
+              missing := vdd ]
         | Found -> []) ]
 
 let n_cr = of_int ~width:24 64
 
-(* GAP: [goto] reaches only the nearest machine, so the hunt cannot jump
-   to "no response" itself: it ends, and the caller tests [missing]. *)
-let response frame = seq [ until_level sd_cmd gnd n_cr; branch missing [ fail No_response ]; receive sd_cmd frame ]
+(* CMD8 treats a missing response as a version 1.x card. *)
+let response frame = seq [ wait_while sd_cmd vdd n_cr; branch missing [ fail No_response ]; receive sd_cmd frame ]
 
 (* ---------------- Responses (4.9), from the transmission bit ---------------- *)
 
@@ -129,11 +122,11 @@ let%param nac_limit = bits 24 (* clocks in 100 ms (4.6.2.1); also the busy limit
 
 (* R1b (4.9.2): the card holds DAT0 low while busy, from up to 2 clocks
    after the end bit. Read past those, then clock until DAT0 is high. *)
-let busy = seq [ receive sd_dat [ reserved (zero 2) ]; until_level sd_dat vdd nac_limit; branch missing [ fail Busy_timeout ] ]
+let busy = seq [ receive sd_dat [ reserved (zero 2) ]; wait_while sd_dat gnd nac_limit; branch missing [ fail Busy_timeout ] ]
 
 (* ---------------- Init (4.2.3, figure 4-2) ---------------- *)
 
-let%var arg = bits 32 and hcs = bits 1 and ccs = bits 1 and tries = bits 7
+let%var hcs = bits 1 and ccs = bits 1 and tries = bits 7
 
 type init_state = Ask | Ready
 
@@ -141,9 +134,8 @@ let%transaction init =
   [ send sd_cmd [ reserved (ones 80) ] (* 6.4.1: at least 74 clocks, CMD high *);
     issue 0 no_arg (* GO_IDLE_STATE: no response *);
     (* CMD8 SEND_IF_COND; a version 1.x card does not answer (4.2.2) *)
-    arg := of_int ~width:32 0x1AA;
-    issue 8 (field arg);
-    until_level sd_cmd gnd n_cr;
+    issue 8 (reserved (of_int ~width:32 0x1AA));
+    wait_while sd_cmd vdd n_cr;
     branch missing [ hcs := gnd ] ~else_:[ receive sd_cmd r7; branch (~:resp_ok) [ fail Response_crc ]; hcs := vdd ];
     (* ACMD41 until OCR bit 31 says the card is ready, for at most 1 s
        (4.2.3.1); the clock stops between tries *)
@@ -152,10 +144,8 @@ let%transaction init =
       | Ask ->
           [ tries := tries +:. 1;
             branch (tries ==:. 100) [ fail Not_ready ];
-            arg := zero 32;
-            exchange 55 (field arg) (* APP_CMD, RCA 0 *);
-            arg := gnd @: hcs @: of_int ~width:30 0x00FF8000 (* HCS, 2.7-3.6 V *);
-            issue 41 (field arg);
+            exchange 55 no_arg (* APP_CMD, RCA 0 *);
+            issue 41 (field (gnd @: hcs @: of_int ~width:30 0x00FF8000)) (* HCS, 2.7-3.6 V *);
             response r3;
             branch (msb ocr) [ goto Ready ];
             hold (ms 10);
@@ -168,10 +158,9 @@ let%transaction init =
     issue 3 no_arg (* SEND_RELATIVE_ADDR *);
     response r6;
     branch (~:resp_ok) [ fail Response_crc ];
-    arg := rca @: zero 16;
-    exchange 7 (field arg) (* SELECT_CARD, R1b *);
+    exchange 7 (field (rca @: zero 16)) (* SELECT_CARD, R1b *);
     busy;
-    branch (~:ccs) [ arg := of_int ~width:32 512; exchange 16 (field arg) (* SET_BLOCKLEN 512 *) ] ]
+    branch (~:ccs) [ exchange 16 (reserved (of_int ~width:32 512)) (* SET_BLOCKLEN 512 *) ] ]
 
 (* ---------------- One block (4.3.3) ---------------- *)
 
@@ -185,17 +174,16 @@ let block_frame =
 
 (* CMD13 SEND_STATUS: the status CMD17's R1 would have carried (its error
    bits are cleared when read, 4.10.1). *)
-let get_status = seq [ arg := rca @: zero 16; exchange 13 (field arg) ]
+let get_status = exchange 13 (field (rca @: zero 16))
 
-(* GAP: CMD17's R1 (on CMD) and its block (on DAT0) can overlap, as N_AC
-   counts from the command's end bit (4.12.4). A line reads one pin per
-   bit, so one engine cannot read both: this reads DAT0, leaves R1 unread,
-   and gets the status with CMD13. A line with several rx pins read in the
-   same bits (lanes: also the 4-bit bus, DAT0..3) would read both. *)
+(* GAP: CMD17's R1 and DAT0 can overlap (N_AC, 4.12.4). [lanes]
+   interleaves bits into one frame. Independent receives on the same
+   clock would let us check both. For now, read status with CMD13. *)
+let block_address = mux2 ccs block (block.:[22, 0] @: zero 9) (* SDSC: a byte address *)
+
 let%transaction read_block =
-  [ arg := mux2 ccs block (block.:[22, 0] @: zero 9) (* SDSC: a byte address *);
-    issue 17 (field arg) (* READ_SINGLE_BLOCK *);
-    until_level sd_dat gnd nac_limit;
+  [ issue 17 (field block_address) (* READ_SINGLE_BLOCK *);
+    wait_while sd_dat vdd nac_limit;
     branch missing [ get_status; fail Read_timeout ];
     receive sd_dat block_frame;
     branch (~:data_ok) [ fail Data_crc ];
@@ -210,13 +198,12 @@ let%result long_resp = bits 120
 let%var resp_index = bits 6
 
 let any_response =
-  [ expect gnd ~else_:bad;
+  [ branch (resp_kind ==:. 1)
+      [ crc7 ~ok:resp_ok [ expect gnd ~else_:bad; field resp_index; field status ]; expect vdd ~else_:bad ];
     branch (resp_kind ==:. 2)
-      [ expect (ones 6) ~else_:bad; crc7 ~ok:resp_ok [ field long_resp ]; expect vdd ~else_:bad ]
-      ~else_:
-        [ branch (resp_kind ==:. 3)
-            [ expect (ones 6) ~else_:bad; field ocr; expect (ones 8) ~else_:bad ]
-            ~else_:[ crc7 ~ok:resp_ok [ field resp_index; field status ]; expect vdd ~else_:bad ] ] ]
+      [ expect gnd ~else_:bad; expect (ones 6) ~else_:bad;
+        crc7 ~ok:resp_ok [ field long_resp ]; expect vdd ~else_:bad ];
+    branch (resp_kind ==:. 3) r3 ]
 
 let%transaction any_command =
   [ send sd_cmd (cmd_frame (field cmd_index) (field cmd_arg));

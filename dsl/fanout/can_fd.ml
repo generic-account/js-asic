@@ -23,16 +23,14 @@ let%pin can_rx = input
 let can = line ~tx:can_tx ~rx:can_rx (Timing.quanta ~quantum:(ns 400) ~before:14 ~after:5 ~sjw:1)
 let bit_times n = us (8 * n)
 
-(* GAP: the data phase. With BRS = 1 the frame switches to this timing at
-   BRS's sample point, and back to [can] at the CRC delimiter's sample
-   point (11.3.1); a transmitter reads its own bits back at a secondary
-   sample point, its loop delay plus an offset (transmitter delay
-   compensation, 11.3.3), because at 1 Mbit/s and up the transceiver's
-   delay is a large part of a bit. A line has one timing for the whole of
-   a transfer, so [frame_bits] runs on [can] throughout. 1 Mbit/s: 20
-   quanta of 50 ns. Note that its slack between bits would be
-   3 x (5 - 2) = 9 cycles. *)
-let data_phase = line ~tx:can_tx ~rx:can_rx (Timing.quanta ~quantum:(ns 50) ~before:14 ~after:5 ~sjw:2)
+(* GAP: the data phase. With BRS = 1 the frame switches to the data bit rate
+   (e.g. 1 Mbit/s: 20 quanta of 50 ns, before:14, after:5, sjw:2; slack
+   3 x (5 - 2) = 9 cycles) at BRS's sample point, and back to [can] at the
+   CRC delimiter's sample point (11.3.1); a transmitter reads its own bits
+   back at a secondary sample point, its loop delay plus an offset
+   (transmitter delay compensation, 11.3.3), because at 1 Mbit/s and up the
+   transceiver's delay is a large part of a bit. A line has one timing for
+   the whole of a transfer, so [frame_bits] runs on [can] throughout. *)
 
 (* The frame we send, or read (also after losing arbitration). [bit12]
    follows the ID: RRS (sent 0; read as either) in a base frame, SRR
@@ -90,9 +88,7 @@ let frame_bits =
            one at the CRC field. Written: CRC-21 always. *)
         crc ~width:21 ~poly:0x102899 ~init:0x100000 ~ok:crc_ok
           [ (* GAP: in FD frames the CRC covers the dynamic stuff bits too
-               (10.4.2.6). proto.mli says "each bit b in wire order" of the
-               items, which does not say whether a [stuffed] region's stuff
-               bits are among them. *)
+               (10.4.2.6), but [crc] around [stuffed] covers data bits only. *)
             stuffed ~after:5 ~else_:[ error ]
               [ expect gnd ~else_:[ error ] (* SOF *);
                 arbitration ~won:transmitted

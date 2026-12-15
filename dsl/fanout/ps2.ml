@@ -23,17 +23,18 @@ open Protodsl.Proto
 
 let%pin clk = open_drain and data = open_drain
 
-(* GAP: [Timing.clocked] begins each bit low, with our data changing
-   [t_hold] into the low phase, and leaves the clock low. PS/2 is the
-   other polarity: CLK rests high, each bit is high then low, the device
-   changes DATA in the middle of the high phase (at least 5 us from either
-   edge), and the PC reads on the fall. As written, the device's data
-   changes 5 us after each fall, while the PC may still be reading it; the
-   start bit is driven before the send so that the send's first fall
-   reads it, and the clock is released by hand after every transfer.
-   Needs e.g. [Timing.clocked ~idle:high] (a bit is high then low, data
-   changes [t_hold] into the high phase, read on the fall). *)
-let ps2 = line ~tx:data ~rx:data ~bit_order:Lsb_first (Timing.clocked clk ~t_low:(us 40) ~t_high:(us 40) ~t_hold:(us 5))
+(* Device to PC: CLK rests high; each bit is high, with DATA changing in
+   the middle, then low; the PC reads on the fall. *)
+let to_pc = line ~tx:data ~bit_order:Lsb_first (Timing.clocked ~idle:high clk ~t_low:(us 40) ~t_high:(us 40) ~t_hold:(us 20))
+
+(* PC to device: each bit is low, the PC changing DATA, then high; we read
+   on the rise.
+   GAP: such a [Timing.clocked] line leaves CLK low after a transfer: a
+   short 12th clock pulse ends every command, cut off by [release]
+   (with [~idle:high] the read is on the fall, a clock late for the ACK).
+   Smallest fix: a resting level apart from the bit's shape, e.g.
+   [Timing.clocked ~rest:high]: low then high, read on the rise, left high. *)
+let from_pc = line ~tx:data ~rx:data ~bit_order:Lsb_first (Timing.clocked clk ~t_low:(us 40) ~t_high:(us 40) ~t_hold:(us 5))
 
 let odd_parity ?ok items = crc ~width:1 ~poly:1 ~xor_out:1 ?ok items
 
@@ -52,13 +53,11 @@ let inhibited = stable (is clk low) ~for_:(us 60)
 type state = Idle | To_send | Sending | Request | Late_stop | Late_ack
 
 let reply byte = seq [ answer := of_int ~width:8 byte; answering := vdd; goto Idle ]
-
-(* Our 11th clock low after a transfer, then release (the line leaves CLK low). *)
-let release_clock = seq [ hold (us 35); drive clk released ]
+let release = drive clk released
 
 let keyboard = function
   | Idle ->
-      [ drive clk released (* also after an inhibit cut a transfer off *);
+      [ release (* also after an inhibit cut a transfer off *);
         branch (pending |: answering) [ goto To_send ];
         wait (request_to_send |: has_data keys);
         branch request_to_send [ goto Request ];
@@ -71,32 +70,26 @@ let keyboard = function
         goto Sending ]
   | Sending ->
       [ out := mux2 answering answer key;
-        drive data low (* the start bit, see GAP above *);
-        hold (us 20);
-        send ps2 [ odd_parity [ field out ]; reserved vdd (* stop *) ];
+        send to_pc [ reserved gnd (* start *); odd_parity [ field out ]; reserved vdd (* stop *) ];
         (* through: its 11th clock has fallen; an inhibit from here on is too late *)
         branch answering [ answering := gnd ] ~else_:[ pending := gnd ];
         last := out;
-        release_clock;
         goto Idle ]
   | Request ->
       [ hold (us 20);
-        receive ps2
+        receive from_pc
           [ odd_parity ~ok:parity_ok [ field cmd ];
             expect vdd ~else_:[ goto Late_stop ] (* stop *);
-            by_receiver [ reserved gnd ]
-            (* ACK. GAP above: IBM's ACK is DATA low, then one CLK fall; a
-               clocked bit is low, high, then the closing fall, so the PC
-               sees one clock pulse more. *) ];
-        release_clock;
+            by_receiver [ reserved gnd ] (* ACK *) ];
+        release;
         branch (~:parity_ok) [ reply 0xFE ];
         push commands cmd;
         branch (cmd ==:. 0xFE) [ answer := last; answering := vdd; goto Idle ];
         branch (cmd ==:. 0xEE) [ reply 0xEE ];
         reply 0xFA ]
   | Late_stop (* DATA still low at the stop bit: clock on until it is released *) ->
-      [ receive ps2 [ expect gnd ~else_:[ goto Late_ack ] ]; goto Late_stop ]
-  | Late_ack -> [ receive ps2 [ by_receiver [ reserved gnd ] ]; release_clock; reply 0xFE ]
+      [ receive from_pc [ expect gnd ~else_:[ goto Late_ack ] ]; goto Late_stop ]
+  | Late_ack -> [ receive from_pc [ by_receiver [ reserved gnd ] ]; release; reply 0xFE ]
 
 let%transaction serve = [ machine Idle ~on:[ (inhibited, Idle) ] keyboard ]
 

@@ -1,5 +1,5 @@
 (* LIN 2.2A node through a LIN transceiver: lin_tx (TXD) and lin_rx (RXD),
-   dominant = 0. One process, two transactions: the host runs it either as
+   dominant = 0. One process. The host runs it either as
    the commander (it runs the schedule: headers, its own responses, and
    reads the others') or as a responder (it finds each header, measures the
    baud rate from the sync byte, and publishes or subscribes).
@@ -22,7 +22,9 @@ let%pin lin_rx = input
 let%param bit_cycles = bits 16 (* nominal: 60 MHz / baud, e.g. 3125 for 19200 baud *)
 let%var bit_time = bits 16
 
-let lin = line ~tx:lin_tx ~rx:lin_rx ~bit_order:Lsb_first (Timing.period (cycles_of bit_time))
+(* 20 kbit/s maximum, allowing 14% oscillator tolerance. *)
+let lin =
+  line ~tx:lin_tx ~rx:lin_rx ~bit_order:Lsb_first (Timing.period (cycles_of ~min:(cycles 2500) bit_time))
 
 (* ---------------- Host interface ---------------- *)
 
@@ -33,28 +35,18 @@ let%from_host tx_data = bits 64
 let%to_host rx_bytes = bits 8 ~depth:64
 let%to_host status = bits 16 (* code(4), data bytes(4), PID(8) *)
 
-(* Status codes *)
-let received = 0 (* a response read; its data bytes are in rx_bytes *)
-let sent = 1
-let no_response = 2 (* 2.3.2: nothing within T_response_max *)
-let incomplete = 3 (* some bytes, then T_response_max ran out *)
-let checksum_error = 4
-let framing_error = 5 (* a stop bit read as 0 *)
-let bit_error = 6 (* what we sent read back different (2.7) *)
-let sync_error = 7 (* responder: sync byte outside the clock tolerance *)
-let parity_error = 8 (* responder: PID parity wrong; the frame is ignored *)
-let bus_idle = 9 (* responder: 4 s without activity: go to sleep (network management) *)
-let wake_up = 10 (* responder: a wake-up pulse while asleep (network management) *)
+(* Constructor order is the host status code. *)
+type status =
+  | Received | Sent | No_response | Incomplete | Checksum_error | Framing_error
+  | Bit_error (* 2.7: readback mismatch *)
+  | Sync_error | Parity_error | Bus_idle | Wake_up
 
 (* ---------------- Frames ---------------- *)
 
 let%var pid = bits 8 and count = bits 4 and classic = bits 1 and data = bits 64
 let%var sum = bits 8 and wide = bits 9 and b = bits 8 and n = bits 4
 
-let report code = push status (of_int ~width:4 code @: n @: pid)
-
-(* One character: start bit, the item, stop bit. *)
-let char ~bad x = seq [ expect gnd ~else_:bad (* start *); x; expect vdd ~else_:bad (* stop *) ]
+let report event = push status (code event ~width:4 @: n @: pid)
 
 (* 2.3.1.3: P0 = ID0 ^ ID1 ^ ID2 ^ ID4, P1 = not (ID1 ^ ID3 ^ ID4 ^ ID5). *)
 let protect id =
@@ -68,9 +60,7 @@ let diagnostic id = (id ==:. 0x3C) |: (id ==:. 0x3D)
    enhanced checksum starts with the PID, the classic one with 0. The
    checksum sent is the inverted sum, so a receiver's sum over the data and
    the checksum is 0xFF.
-   GAP: [crc] is the only check item and a carry sum is not a CRC, so the
-   checksum is computed in steps: the data must sit in vars (no [stream]
-   from the FIFO), and the reader checks after the frame. *)
+   GAP: crc cannot add with end-around carry. Accumulate each byte in steps. *)
 let start_sum = sum := mux2 classic (zero 8) pid
 let add_byte x = seq [ wide := (gnd @: sum) +: (gnd @: x); sum := wide.:[7, 0] +: (zero 7 @: msb wide) ]
 let byte i = data.:[(8 * i) + 7, 8 * i]
@@ -79,30 +69,20 @@ let add_data = seq (List.init 8 (fun i -> branch (count >:. i) [ add_byte (byte 
 (* 2.3.1.1, 2.3.1.2: a break of 13 dominant bits, a delimiter of 1 bit, and
    the sync byte. Only the commander sends a header. *)
 let header =
-  [ reserved (zero 13); reserved vdd; char ~bad:[] (reserved (of_int ~width:8 0x55)); char ~bad:[] (field pid) ]
+  [ reserved (zero 13); reserved vdd;
+    chars ~stop:1 [ reserved (of_int ~width:8 0x55); field pid ] ]
 
-(* 2.3.1.4: count bytes of [data], then the checksum. Sent only (a reader
-   takes the bytes one by one).
-   GAP: no character framing for a multi-byte item: [field data ~bits:(count @: zero 3)]
-   would send 64 bits with no start and stop bits, so each byte is its own
-   [char] under a [branch]. And a receive keeps one bit grid for the whole
-   frame, but a LIN sender may leave space between bytes, so the reader
-   cannot use this frame: [listen] receives byte by byte instead. *)
-let response =
-  seq
-    [ seq (List.init 8 (fun i -> branch (count >:. i) [ char ~bad:[] (field (byte i)) ]));
-      char ~bad:[] (field (~:sum)) ]
+(* 2.3.1.4: one to eight data bytes, then the inverted sum. *)
+let response = chars ~stop:1 [ field data ~bits:(count @: zero 3); field (~:sum) ]
 
 (* ---------------- Reading a response (both roles) ---------------- *)
 
 (* 2.3.2: T_response_max = 1.4 x T_response_nominal = 14 x (N + 1) bit
-   times, from the end of the header. Its watchdog is a 1-bit var that is 1
-   while we read a response: [late] holds once it has been 1 that long. *)
+   times from the end of the header.
+   GAP: elapsed times one wait. For deadlines across steps we still arm
+   stable with a flag, here and for the commander's slot. *)
 let%var resp_on = bits 1 and resp_max = bits 24 and t14 = bits 20 and k = bits 4
 
-(* GAP: no timer that runs alongside the steps ("this long after point X").
-   A [stable] over a 1-bit var that goes 0 then 1 at X is the only way;
-   used here and for the commander's frame slot. *)
 let late = stable resp_on ~for_:(cycles_of resp_max)
 
 type state =
@@ -111,7 +91,7 @@ type state =
   (* commander *)
   | Next | Respond | Slot_end
   (* responder *)
-  | Idle | Asleep | Break | Sync_low | Sync_high | Pid | Publish
+  | Idle | Asleep | Break | Pid | Publish
 
 (* GAP: no multiply in a step, not even by a small var: 14 x (N + 1) x T_bit
    is done by hand, shifts and adds. *)
@@ -131,15 +111,14 @@ let listen ~exit state =
   match state with
   | Listen -> [ n := zero 4; start_sum; response_limit; resp_on := vdd; goto Byte ]
   | Byte ->
-      [ wait (is lin_rx low);
-        receive lin [ char ~bad:[ finish framing_error ] (field b) ];
+      [ receive lin [ chars ~stop:1 ~else_:[ finish Framing_error ] [ field b ] ];
         add_byte b;
         branch (n ==: count) [ goto Check ] (* the byte after the data is the checksum *);
         push rx_bytes b;
         n := n +:. 1;
         goto Byte ]
-  | Check -> [ branch (sum ==:. 0xFF) [ finish received ] ~else_:[ finish checksum_error ] ]
-  | Late -> [ branch (n ==:. 0) [ finish no_response ] ~else_:[ finish incomplete ] ]
+  | Check -> [ branch (sum ==:. 0xFF) [ finish Received ] ~else_:[ finish Checksum_error ] ]
+  | Late -> [ branch (n ==:. 0) [ finish No_response ] ~else_:[ finish Incomplete ] ]
   | _ -> []
 
 (* ---------------- Commander ---------------- *)
@@ -158,20 +137,20 @@ let%var entry = bits 32 and publish = bits 1 and slot_len = bits 22 and slot_on 
 let commander = function
   | Next ->
       [ pop schedule ~into:entry;
-        slot_on := vdd (* the slot starts now *);
         slot_len := entry.:[31, 16] @: zero 6;
         pid := protect entry.:[5, 0];
         count := (gnd @: entry.:[8, 6]) +:. 1;
         publish := entry.:[9, 9];
         classic := entry.:[10, 10] |: diagnostic entry.:[5, 0];
-        start_sum;
-        branch publish [ pop tx_data ~into:data; add_data ];
-        send lin [ monitored ~else_:[ report bit_error; goto Slot_end ] header ];
+        branch publish [ pop tx_data ~into:data; start_sum; add_data ];
+        n := zero 4;
+        slot_on := vdd;
+        send lin [ monitored ~else_:[ report Bit_error; goto Slot_end ] header ];
         branch publish [ goto Respond ] ~else_:[ goto Listen ] ]
   | Respond (* no response space: the response continues the header's bit grid *) ->
-      [ send lin [ monitored ~else_:[ report bit_error; goto Slot_end ] [ response ] ];
+      [ send lin [ monitored ~else_:[ report Bit_error; goto Slot_end ] [ response ] ];
         n := count;
-        report sent;
+        report Sent;
         goto Slot_end ]
   | Slot_end ->
       [ wait (stable slot_on ~for_:(cycles_of slot_len)) (* at once if the frame overran the slot *);
@@ -205,51 +184,36 @@ let take i = seq [ count := (gnd @: (entry_of i).:[8, 6]) +:. 1; classic := (ent
    a responder without a crystal is within 14 % before it measures the
    sync byte; 1/8 + 1/64 is 14.1 %. *)
 let%var break_len = bits 20 and tolerance = bits 16 and lo = bits 16 and hi = bits 16
-let%var ticks = bits 16 and edges = bits 4
-
 let break_seen = stable (is lin_rx low) ~for_:(cycles_of break_len)
 
-(* 2.3.1.2: the sync byte is 0x55: with its start and stop bits, ten bits
-   that alternate 0 1 0 1 ... From the first fall to the fifth (8
-   transitions) is 8 bit times.
-   GAP: no way to measure a time. We count it: a tick is a 5-cycle wait
-   that times out, then 3 cycles of steps (an add and store, a goto), so 8
-   cycles a tick, and 8 bits of ticks is one bit time in cycles. The edge
-   path costs about a tick too, so each of the 8 edges is off by a few
-   cycles. This leans on every step's stated cost. *)
-let tick = ticks := ticks +:. 1
+(* 2.3.1.2: from the start of 0x55 to its fifth falling edge is eight bits.
+   Keep the waits consecutive, then divide the total by eight. *)
+let%var t1 = bits 19 and t2 = bits 19 and t3 = bits 19 and t4 = bits 19
+let%var span = bits 21
+let measured = span.:[20, 3]
 
 let responder = function
-  | Idle -> [ resp_on := gnd; wait (stable (is lin_rx high) ~for_:(ms 4000)); report bus_idle; goto Asleep ]
+  | Idle -> [ resp_on := gnd; wait (stable (is lin_rx high) ~for_:(ms 4000)); report Bus_idle; goto Asleep ]
   | Asleep (* a wake-up pulse is 250 us to 5 ms dominant; a responder sees one of 150 us *) ->
-      [ wait (stable (is lin_rx low) ~for_:(us 150)); report wake_up; wait (is lin_rx high); goto Idle ]
+      [ wait (stable (is lin_rx low) ~for_:(us 150)); report Wake_up; wait (is lin_rx high); goto Idle ]
   | Break ->
       [ resp_on := gnd;
         n := zero 4;
         wait (is lin_rx high) (* the break delimiter *);
         branch (has_data tx_data) [ pop tx_data ~into:data; fresh := vdd ];
-        ticks := zero 16;
-        edges := zero 4;
-        wait (is lin_rx low) (* the sync byte's start bit *);
-        goto Sync_low ]
-  | Sync_low ->
-      [ wait (is lin_rx high) ~timeout:(cycles 5) ~else_:[ tick; goto Sync_low ];
-        tick;
-        edges := edges +:. 1;
-        goto Sync_high ]
-  | Sync_high ->
-      [ wait (is lin_rx low) ~timeout:(cycles 5) ~else_:[ tick; goto Sync_high ];
-        tick;
-        edges := edges +:. 1;
-        branch (edges ==:. 8) [ goto Pid ];
-        goto Sync_low ]
-  | Pid ->
-      [ branch ((ticks <: lo) |: (ticks >: hi)) [ report sync_error; goto Idle ];
-        bit_time := ticks;
+        wait (falls lin_rx);
+        wait (falls lin_rx) ~elapsed:t1;
+        wait (falls lin_rx) ~elapsed:t2;
+        wait (falls lin_rx) ~elapsed:t3;
+        wait (falls lin_rx) ~elapsed:t4;
+        span := uresize t1 21 +: uresize t2 21 +: uresize t3 21 +: uresize t4 21;
+        branch ((measured <: uresize lo 18) |: (measured >: uresize hi 18)) [ report Sync_error; goto Idle ];
+        bit_time := measured.:[15, 0];
         wait (is lin_rx high) (* the sync byte's stop bit *);
-        wait (is lin_rx low);
-        receive lin [ char ~bad:[ report framing_error; goto Idle ] (field pid) ];
-        branch (pid <>: protect pid.:[5, 0]) [ report parity_error; goto Idle ];
+        goto Pid ]
+  | Pid ->
+      [ receive lin [ chars ~stop:1 ~else_:[ report Framing_error; goto Idle ] [ field pid ] ];
+        branch (pid <>: protect pid.:[5, 0]) [ report Parity_error; goto Idle ];
         branch (listed 0) [ take 0; goto Publish ];
         branch (listed 1) [ take 1; goto Listen ];
         branch (listed 2) [ take 2; goto Listen ];
@@ -259,10 +223,10 @@ let responder = function
       [ branch (event &: ~:fresh) [ goto Idle ];
         start_sum;
         add_data;
-        send lin [ monitored ~else_:[ report bit_error; goto Idle ] [ response ] ];
+        send lin [ monitored ~else_:[ report Bit_error; goto Idle ] [ response ] ];
         fresh := gnd;
         n := count;
-        report sent;
+        report Sent;
         goto Idle ]
   | s -> listen ~exit:Idle s
 

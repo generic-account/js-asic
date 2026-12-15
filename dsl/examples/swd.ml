@@ -19,25 +19,25 @@ let%param ap = bits 1 (* APnDP *) and addr = bits 2 (* A[3:2] *) and wdata = bit
 let%result rdata = bits 32
 let%var ack = bits 3 and tries = bits 4 and data_ok = bits 1
 
+let turnaround = skip vdd
+
 let request rnw =
   seq
     [ reserved vdd (* start *);
       crc ~width:1 ~poly:1 [ field ap; reserved rnw; field addr ] (* even parity *);
       reserved gnd (* stop *);
-      reserved vdd (* park *) ]
+      reserved vdd (* park *);
+      turnaround;
+      by_receiver [ field ack ] ]
 
 let read_frame =
   [ request vdd;
-    skip vdd (* turnaround *);
-    by_receiver [ field ack ];
     branch (ack ==:. 0b001) [ by_receiver [ crc ~width:1 ~poly:1 ~ok:data_ok [ field rdata ] ] ];
-    skip vdd ]
+    turnaround ]
 
 let write_frame =
   [ request gnd;
-    skip vdd;
-    by_receiver [ field ack ];
-    skip vdd;
+    turnaround;
     branch (ack ==:. 0b001) [ crc ~width:1 ~poly:1 [ field wdata ]; reserved (zero 8) (* idle cycles *) ] ]
 
 (* Repeat the whole transfer while the target answers WAIT. *)

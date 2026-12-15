@@ -49,19 +49,21 @@ let write_frame = [ header 0b01; reserved (of_int ~width:2 0b10) (* TA *); field
 let%transaction read = [ send mdio_line read_frame ]
 let%transaction write = [ send mdio_line write_frame ]
 
-type poll_state = Read | Again
+type poll_state = Read | Matched
 
 (* Read until (value & mask) = (want & mask), [tries] more times at most,
    [interval] cycles apart. The last value read is the result. *)
 let%transaction poll =
   [ count := tries;
     machine Read (function
-      | Read -> [ send mdio_line read_frame; branch ((value &: mask) <>: (want &: mask)) [ goto Again ] ]
-      | Again ->
-          [ branch (count ==:. 0) [ fail Poll_timeout ];
+      | Read ->
+          [ send mdio_line read_frame;
+            branch ((value &: mask) ==: (want &: mask)) [ goto Matched ];
+            branch (count ==:. 0) [ fail Poll_timeout ];
             count := count -:. 1;
             hold (cycles_of interval);
-            goto Read ]) ]
+            goto Read ]
+      | Matched -> []) ]
 
 let%process mdio_controller = [ read; write; poll ]
 let%program mdio_board = chip [ place mdio_controller [ mdc => uo 0; mdio => uio 0 ] ]
