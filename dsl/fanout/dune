@@ -1,0 +1,7 @@
+; Protocols written to stress the language (fan-out round). run.exe builds
+; every program in this directory, running all checks.
+(executable
+ (name run)
+ (libraries protodsl)
+ (preprocess
+  (pps ppx_proto)))
