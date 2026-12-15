@@ -59,7 +59,7 @@ let%transaction transmit =
             drive td_en high;
             send eth [ reserved preamble ] (* finished even after a collision (4.2.3.2.4) *);
             machine Frame ~on:[ (busy &: ~:collided, Collided) ] (function
-              | Frame -> [ branch (~:clear) [ goto Collided ]; send eth [ fcs [ stream tx_bytes ~bytes:length ] ] ]
+              | Frame -> [ branch (~:clear) [ goto Collided ]; send eth [ fcs [ stream tx_bytes ~words:length ] ] ]
               | Collided ->
                   [ collided := vdd;
                     hold (cycles 1) (* the jam starts its own bit grid *);

@@ -28,16 +28,16 @@ let request rnw =
 
 let read_frame =
   [ request vdd;
-    skip 1 (* turnaround *);
+    skip vdd (* turnaround *);
     by_receiver [ field ack ];
     branch (ack ==:. 0b001) [ by_receiver [ crc ~width:1 ~poly:1 ~ok:data_ok [ field rdata ] ] ];
-    skip 1 ]
+    skip vdd ]
 
 let write_frame =
   [ request gnd;
-    skip 1;
+    skip vdd;
     by_receiver [ field ack ];
-    skip 1;
+    skip vdd;
     branch (ack ==:. 0b001) [ crc ~width:1 ~poly:1 [ field wdata ]; reserved (zero 8) (* idle cycles *) ] ]
 
 (* Repeat the whole transfer while the target answers WAIT. *)

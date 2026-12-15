@@ -106,7 +106,7 @@ let frame_bits =
                 field brs (* GAP: the data phase starts at this bit's sample point *);
                 field esi;
                 field dlc;
-                field data ~bytes:dlc_bytes ];
+                field data ~bits:(dlc_bytes @: zero 3) ];
             (* GAP: [stuffed] puts a stuff bit after its last bit if the last
                5 are equal, but here the first fixed stuff bit replaces it
                (10.5, as I read it). *)

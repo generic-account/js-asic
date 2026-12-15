@@ -52,7 +52,7 @@ let char_frame data =
    as a line coding (start, parity and stop around each byte, any idle
    between them), the whole request would be one send and the CRC unit
    would do this:
-     send rtu [ crc ~width:16 ~poly:0x8005 ~init:0xFFFF [ stream request ~bytes:length ] ]
+     send rtu [ crc ~width:16 ~poly:0x8005 ~init:0xFFFF [ stream request ~words:length ] ]
    (0x8005 over bits in wire order, sent x^15 first, is exactly Modbus's
    CRC, low byte first). Instead the ALU does it, 8 steps a byte. *)
 let crc_bit = crc16 := mux2 (lsb crc16) (srl crc16 1 ^: of_int ~width:16 0xA001) (srl crc16 1)

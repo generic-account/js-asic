@@ -33,16 +33,106 @@ let rx_only = line ~rx (Timing.period (us 1))
 let proc name steps = Declare.process name [ Declare.transaction "t" steps ]
 
 let () =
+  (* Pin groups and pulse timing. *)
+  let pulse = [ high, cycles 2; low, cycles 3 ] in
+  let pulses zero one read = Timing.pulses ~zero ~one ~read:(cycles read) in
+  expect_error "empty zero" (fun () -> pulses [] pulse 1);
+  expect_error "empty one" (fun () -> pulses pulse [] 1);
+  expect_error "different pulse starts" (fun () -> pulses pulse [ low, cycles 5 ] 1);
+  expect_error "read at shorter symbol end" (fun () -> pulses pulse [ high, cycles 3 ] 3);
+  expect_error "zero duration pulse" (fun () -> pulses pulse [ high, cycles 0; low, cycles 3 ] 1);
+  expect_error "release output in pulse" (fun () -> line ~tx (pulses pulse [ high, cycles 2; released, cycles 3 ] 1));
+  expect_error "release output at idle" (fun () -> line ~tx ~idle:released (Timing.period (us 1)));
+  expect_error "empty lanes" (fun () -> lanes []);
+  expect_error "drive lanes" (fun () -> drive (lanes [ tx; clk ]) low);
+  expect_error "condition on lanes" (fun () -> is (lanes [ rx ]) low);
+  expect_error "edge on lanes" (fun () -> rises (lanes [ rx ]));
+  expect_error "clock on lanes" (fun () -> Timing.clocked_by ~sample:Rise (lanes [ rx ]));
+  expect_error "falling edge on lanes" (fun () -> falls (lanes [ rx ]));
+  expect_error "clock is a lane" (fun () ->
+      line ~tx:(lanes [ tx; clk ]) (Timing.clocked clk ~t_low:(cycles 4) ~t_high:(cycles 4) ~t_hold:(cycles 1)));
+  (* Reader-only checks. *)
+  expect_error "elapsed into a param" (fun () -> wait ~elapsed:p ok);
+  expect_error "elapsed into a result" (fun () -> wait ~elapsed:r ok);
+  expect_error "stuffed read without handler" (fun () -> proc "sr" [ receive line_ [ stuffed ~after:5 [ field v ] ] ]);
+  expect_error "chars read without handler" (fun () -> proc "cr" [ receive line_ [ chars ~stop:1 [ field v ] ] ]);
+  expect_error "stuffed read after arbitration" (fun () ->
+      proc "ar" [ send line_ [ arbitration ~won:ok [ stuffed ~after:5 [ field v ] ] ] ]);
+  expect_error "chars read by sender" (fun () ->
+      proc "ack" [ send line_ [ by_receiver [ chars ~stop:1 [ field v ] ] ] ]);
+  expect_error "empty chars handler" (fun () ->
+      proc "eh" [ receive line_ [ chars ~else_:[] ~stop:1 [ field v ] ] ]);
+  expect_error "partial character" (fun () -> chars ~stop:1 [ field v; field ok ]);
+  expect_error "partial character in branch" (fun () -> chars ~stop:1 [ branch ok [ field n ] ]);
+  expect_error "no stop bit" (fun () -> chars ~stop:0 [ field v ]);
+  expect_error "chars around stuffed" (fun () -> chars ~stop:1 [ stuffed ~after:5 [ field v ] ]);
+  expect_error "stuffed around chars" (fun () -> stuffed ~after:5 [ chars ~stop:1 [ field v ] ]);
+  expect_error "multi-bit stuff value" (fun () -> stuffed ~value:v ~after:5 [ field w ]);
+  expect_error "empty skip count" (fun () -> skip empty);
+  expect_error "skip count read later" (fun () -> proc "sk" [ receive line_ [ skip v; field v ] ]);
+  expect_error "duplex without rx" (fun () ->
+      proc "du" [ send (line ~tx (Timing.period (us 1))) [ field v ~into:w ] ]);
+  expect_error "duplex into param" (fun () -> proc "dp" [ send line_ [ field v ~into:p ] ]);
+  expect_error "duplex width mismatch" (fun () -> proc "dw" [ send line_ [ field v ~into:n ] ]);
+  expect_error "duplex count read later" (fun () ->
+      proc "dl" [ send line_ [ field v ~bits:w ~into:w ] ]);
+  expect_error "multiply in field count" (fun () -> proc "mf" [ send line_ [ field v ~bits:(v *: w) ] ]);
+  expect_error "forever without time" (fun () -> forever [ v := w ]);
+  expect_error "unknown forever state" (fun () -> forever [ wait ok; goto 1 ]);
+  expect_error "code with an argument" (fun () -> code (Some 1) ~width:8);
+  (* Grid continuation and setup costs. *)
+  expect_error "drive a lane between sends" (fun () ->
+      let l = line ~tx:(lanes [ tx; clk ]) (Timing.period (us 1)) in
+      proc "lane" [ send l [ field v ]; drive clk low; send l [ field w ] ]);
+  expect_error "nested stream_until not last" (fun () ->
+      proc "tail" [ receive line_ [ stuffed ~after:5 ~else_:[ fail 0 ] [ stream_until bytes_out ok ~count:n ]; field v ] ]);
+  let late timing =
+    let l = line ~tx timing in
+    proc "late" [ send l [ field v ]; pop bytes_in ~into:w; v := w; send l [ field v ] ]
+  in
+  expect_error "pop continues a grid" (fun () -> late (Timing.period (cycles_of ~min:(cycles 4) p)));
+  expect_error "external clock minimum" (fun () -> late (Timing.clocked_by ~sample:Rise ~min_period:(cycles 6) ~t_hold:(cycles 1) rx));
+  expect_error "multiply in hold" (fun () -> proc "mh" [ hold (cycles_of (v *: w)) ]);
+  expect_error "multiply in timeout" (fun () -> proc "mt" [ wait ~timeout:(cycles_of (v *: w)) ok ]);
+  expect_error "multiply in line timing" (fun () -> late (Timing.period (cycles_of (v *: w))));
+  let driven = Timing.clocked ~idle:high clk ~t_low:(cycles 2) ~t_high:(cycles 3) ~t_hold:(cycles 2) in
+  let clocked = line ~tx driven in
+  let bit = send clocked [ field ok ] in
+  ignore (proc "exact" [ bit; v := w; v := w; v := w; bit ]);
+  expect_error "driven clock over budget" (fun () -> proc "over" [ bit; v := w; v := w; v := w; v := w; bit ]);
+  expect_error "drive clock between sends" (fun () -> proc "dc" [ bit; drive clk high; bit ]);
+  expect_error "swapped hold outside high" (fun () ->
+      Timing.clocked ~idle:high clk ~t_low:(cycles 4) ~t_high:(cycles 2) ~t_hold:(cycles 2));
+  expect_error "short pulse budget" (fun () -> late (pulses pulse pulse 4));
+  expect_error "line setup consumes slack" (fun () -> late (Timing.period (cycles_of ~min:(cycles 6) (v +: w))));
+  let pair = line ~tx:(lanes [ tx; clk ]) ~coding:Nrzi ~idle:low (Timing.period (cycles 8)) in
+  ignore (place (proc "pair" [ send pair [ field v ] ]) [ tx => uo 0; clk => uo 1 ]);
+  let timeout = cycles_of (v +: w) in
+  let t1 = Declare.transaction "one" [ v := w; hold timeout; branch ok [ fail 0 ] ~else_:[ fail 0 ] ] in
+  let t2 = Declare.transaction "two" [ wait ~timeout ok; fail 0 ] in
+  let process = Declare.process "counts" [ t1; t2 ] in
+  let report = summary (Declare.program "counts" (chip [ place process [] ])) in
+  let lines = String.split_on_char '\n' report in
+  assert (List.mem "    longest run of steps: 2 cycles" lines);
+  assert (List.exists (String.ends_with ~suffix:"errors reaching the host: 2") lines);
+  ignore (proc "valid"
+    [ wait ~elapsed:v (is rx low |: is rx high |: rises rx |: falls rx |: has_room bytes_out);
+      send line_ [ chars ~stop:1 ~parity:`Odd [ field n; reserved (zero 6) ] ];
+      drive clk high;
+      send line_ [ field v ~into:w ];
+      receive line_ [ field v ~into:p; stuffed ~value:vdd ~after:5 ~else_:[ fail 0 ]
+        [ crc ~width:3 ~poly:1 ~ok [ field w; stream_until bytes_out (is rx low) ~count:n ] ] ];
+      forever [ pop bytes_in ~into:v ] ]);
   (* items *)
   expect_error "param in a received frame" (fun () -> proc "a" [ receive line_ [ field p ] ]);
   expect_error "field on a constant" (fun () -> field vdd);
   expect_error "expect on a non-constant" (fun () -> expect v ~else_:[]);
-  expect_error "~bytes on a non-byte field" (fun () -> field ok ~bytes:v);
+  expect_error "empty field bit count" (fun () -> field ok ~bits:empty);
   expect_error "hunt on a non-constant" (fun () -> receive line_ ~hunt:v [ field w ]);
   expect_error "field of 0 bits" (fun () -> field empty);
   expect_error "crc ~ok is a param" (fun () -> proc "e" [ receive line_ [ crc ~width:1 ~poly:1 ~ok:(msb p) [ field v ] ] ]);
   expect_error "empty frame" (fun () -> send line_ []);
-  expect_error "crc in a crc around stream_until" (fun () ->
+  expect_error "inner crc ~ok is a select" (fun () ->
       proc "cc"
         [ receive line_
             [ crc ~ok ~width:8 ~poly:7
@@ -53,15 +143,15 @@ let () =
   expect_error "crc read without ~ok" (fun () -> proc "co" [ receive line_ [ crc ~width:8 ~poly:7 [ field v ] ] ]);
   expect_error "stuffed ~after:0" (fun () -> stuffed ~after:0 ~else_:[] [ field v ]);
   expect_error "stuffed over nothing" (fun () -> stuffed ~after:5 ~else_:[] []);
-  expect_error "stuffed over a skip" (fun () -> stuffed ~after:5 ~else_:[] [ skip 2 ]);
-  expect_error "stream on a 16-bit FIFO" (fun () -> stream words_in);
+  expect_error "stuffed over a skip" (fun () -> stuffed ~after:5 ~else_:[] [ skip (of_int ~width:2 2) ]);
+  ignore (proc "wide" [ send line_ [ stream words_in ] ]);
   expect_error "stuffed inside stuffed" (fun () -> stuffed ~after:5 ~else_:[] [ stuffed ~after:3 ~else_:[] [ field v ] ]);
   expect_error "stuffed over a by_receiver" (fun () -> stuffed ~after:5 ~else_:[] [ field v; by_receiver [ field w ] ]);
   expect_error "quanta send without ~rx" (fun () ->
       proc "q" [ send (line ~tx (Timing.quanta ~quantum:(ns 100) ~before:16 ~after:3 ~sjw:3)) [ field v ] ]);
   expect_error "hold (cycles 0)" (fun () -> hold (cycles 0));
   expect_error "two arbitrations" (fun () -> send line_ [ arbitration ~won:ok [ field v ]; arbitration ~won:ok [ field w ] ]);
-  expect_error "0-bit ~bytes" (fun () -> stream bytes_in ~bytes:empty);
+  expect_error "0-bit ~words" (fun () -> stream bytes_in ~words:empty);
   expect_error "send without ~tx" (fun () -> proc "s" [ send rx_only [ field v ] ]);
   expect_error "by_receiver without ~tx" (fun () -> proc "r" [ receive rx_only [ by_receiver [ field v ] ] ]);
   expect_error "stream_until on send" (fun () ->
@@ -89,12 +179,11 @@ let () =
   expect_error "7 stable timers" (fun () ->
       proc "tm" (List.init 7 (fun i -> wait (stable (is rx high) ~for_:(cycles (i + 1))))));
   expect_error "~depth on a var" (fun () -> Declare.var "d" (bits 8 ~depth:4));
-  expect_error "stream past the FIFO's depth" (fun () -> stream bytes_in ~bytes:(of_int ~width:8 17));
+  expect_error "stream past the FIFO's depth" (fun () -> stream bytes_in ~words:(of_int ~width:8 17));
   expect_error "stream with an arbitration" (fun () ->
       send line_ [ arbitration ~won:ok [ field v ]; stream bytes_in ]);
-  expect_error "stream_until after a field" (fun () ->
-      proc "uf" [ receive line_ [ field v; stream_until bytes_out ok ~count:n ] ]);
-  expect_error "crc over a skip" (fun () -> crc ~ok ~width:8 ~poly:7 [ skip 1 ]);
+  ignore (proc "uf" [ receive line_ [ field v; stream_until bytes_out ok ~count:n ] ]);
+  expect_error "crc over a skip" (fun () -> crc ~ok ~width:8 ~poly:7 [ skip vdd ]);
   expect_error "~else_ without a jump" (fun () -> proc "tb" [ receive line_ [ field v; expect vdd ~else_:[ v := w ] ] ]);
   expect_error "arbitration frame not receivable" (fun () -> proc "ar" [ send line_ [ arbitration ~won:ok [ field p ] ] ]);
   (* steps *)
@@ -110,13 +199,13 @@ let () =
       machine 0 (function 0 -> [ v := v +:. 1; branch (v ==:. 9) [ goto 1 ] ~else_:[ goto 0 ] ] | _ -> [ wait ok ]));
   expect_error "branch on a field read later" (fun () ->
       proc "late" [ receive line_ [ branch (v ==:. 0) [ field w ]; field v ] ]);
-  expect_error "~bytes from a field read later" (fun () ->
-      proc "lb" [ receive line_ [ field (v @: w) ~bytes:n; field n ] ]);
-  expect_error "stream ~bytes read later" (fun () -> proc "ls" [ receive line_ [ stream bytes_out ~bytes:v; field v ] ]);
+  expect_error "~bits from a field read later" (fun () ->
+      proc "lb" [ receive line_ [ field (v @: w) ~bits:n; field n ] ]);
+  expect_error "stream ~words read later" (fun () -> proc "ls" [ receive line_ [ stream bytes_out ~words:v; field v ] ]);
   expect_error "stable ~for_ read later" (fun () ->
       proc "lt" [ receive line_ [ branch (stable (is rx high) ~for_:(cycles_of v)) [ field w ]; field v ] ]);
   expect_error "stream_until tests its count" (fun () ->
-      proc "lc" [ receive line_ [ stream_until bytes_out (n ==:. 2) ~count:n ] ]);
+      proc "lc" [ receive line_ [ stream_until bytes_out ok ~count:ok ] ]);
   expect_error "send tests a by_receiver field" (fun () ->
       proc "lr" [ send line_ [ branch (v ==:. 0) [ reserved vdd ]; by_receiver [ field v ] ] ]);
   expect_error "assigning a param" (fun () -> proc "c" [ p := v ]);

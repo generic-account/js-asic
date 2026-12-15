@@ -49,7 +49,7 @@ let suspend = stable idle_j ~for_:(ms 3)
    (CAN). USB stuffs a 0 only after six 1s, and a run of 7 ones is an
    error; runs of 0s are never stuffed. Needs e.g. [stuffed ~after:6
    ~of_:vdd]. *)
-let stuffing ~else_ items = stuffed ~after:6 ~else_ items
+let stuffing ?else_ items = stuffed ~after:6 ?else_ items
 let crc5 ?ok items = crc ~width:5 ~poly:0x05 ~init:0x1F ~xor_out:0x1F ?ok items
 let crc16 ?ok items = crc ~width:16 ~poly:0x8005 ~init:0xFFFF ~xor_out:0xFFFF ?ok items
 
@@ -99,13 +99,13 @@ let packet_head =
   [ stuffing ~else_:[ goto Ignore ]
       [ field pid; branch is_token [ crc5 ~ok:crc_ok [ field addr; field endp ] ] ] ]
 
-let handshake p = [ stuffing ~else_:[] [ sync; reserved (pid_byte p) ] ]
+let handshake p = [ stuffing [ sync; reserved (pid_byte p) ] ]
 
 let data_packet toggle len data =
-  [ stuffing ~else_:[]
+  [ stuffing
       [ sync;
         branch toggle [ reserved (pid_byte data1) ] ~else_:[ reserved (pid_byte data0) ];
-        crc16 [ field data ~bytes:len ] ] ]
+        crc16 [ field data ~bits:(len @: zero 3) ] ] ]
 
 (* GAP: SE0 is a third line state; a line has one data pin and two
    levels. So EOP is driven after the send ends, and D- is released (J)

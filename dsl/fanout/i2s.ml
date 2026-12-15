@@ -64,7 +64,7 @@ let ws_out_of_place wrap = (is ws high ^: wrap) ==: tdm
 (* GAP: [reserved] and [skip] have no run-time length (only [field] and
    [stream] take ~bytes), so a pad of 0 or 8 bits is a field on a var that
    is never assigned (0 at reset). *)
-let pad x = field x ~bytes:padded
+let pad x = field x ~bits:(padded @: zero 3)
 
 type sync = Sync | Slot | Lost
 
@@ -121,7 +121,7 @@ let%transaction send_audio =
             send tx_bus [ reserved gnd (* the bit after the WS edge *) ];
             goto Slot ]
       | Slot ->
-          [ send tx_bus [ stream tx_samples ~bytes:(of_int ~width:2 3); pad tx_pad ];
+          [ send tx_bus [ stream tx_samples ~words:(of_int ~width:2 3); pad tx_pad ];
             tx_wrap := tx_slot ==: slots -:. 1;
             branch (ws_out_of_place tx_wrap) [ push tx_lost tx_slot; goto Sync ];
             tx_slot := mux2 tx_wrap (zero 4) (tx_slot +:. 1);
@@ -161,7 +161,7 @@ let%transaction make_clocks =
       | Each_slot ->
           [ ws_first := mux2 tdm (k ==:. 0) (lsb k);
             ws_level := lsb k &: ~:tdm;
-            send clocks [ field ws_first; field (repeat ws_level 23); field (repeat ws_level 8) ~bytes:padded ];
+            send clocks [ field ws_first; field (repeat ws_level 23); field (repeat ws_level 8) ~bits:(padded @: zero 3) ];
             k := mux2 (k ==: slots -:. 1) (zero 4) (k +:. 1);
             goto Each_slot ]) ]
 

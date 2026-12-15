@@ -64,7 +64,7 @@ let frame_bits =
                 branch ide [ reserved gnd (* r1 *) ];
                 reserved gnd (* r0 *);
                 field dlc;
-                branch (mux2 ide rtr bit12 ==:. 0) [ field data ~bytes:dlc ] ] ];
+                branch (mux2 ide rtr bit12 ==:. 0) [ field data ~bits:(dlc @: zero 3) ] ] ];
       expect vdd ~else_:[ error ] (* CRC delimiter *);
       by_receiver [ branch crc_ok [ expect gnd ~else_:[ nack ] ] ~else_:[ reserved vdd ] ] (* ACK *);
       expect vdd ~else_:[ error ] (* ACK delimiter *) ] ]

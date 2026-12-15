@@ -50,7 +50,7 @@ let no_arg = reserved (zero 32)
 
 (* 4.7.2, after N_CC / N_RC (4.12.4): at least 8 clocks since the last
    command or response, CMD pulled high. *)
-let cmd_frame idx arg = [ skip 8; crc7 [ reserved gnd (* start *); reserved vdd (* host *); idx; arg ]; reserved vdd ]
+let cmd_frame idx arg = [ skip (of_int ~width:4 8); crc7 [ reserved gnd (* start *); reserved vdd (* host *); idx; arg ]; reserved vdd ]
 let issue n arg = send sd_cmd (cmd_frame (reserved (index n)) arg)
 
 (* ---------------- Waiting for a start bit ---------------- *)
@@ -180,7 +180,7 @@ let%to_host block_data = bits 8 ~depth:512
 let%var data_ok = bits 1
 
 let block_frame =
-  [ crc ~width:16 ~poly:0x1021 ~ok:data_ok [ stream block_data ~bytes:(of_int ~width:10 512) ];
+  [ crc ~width:16 ~poly:0x1021 ~ok:data_ok [ stream block_data ~words:(of_int ~width:10 512) ];
     expect vdd ~else_:[ fail Data_end_bit ] ]
 
 (* CMD13 SEND_STATUS: the status CMD17's R1 would have carried (its error

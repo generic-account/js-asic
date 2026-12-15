@@ -40,11 +40,11 @@ let header op =
    that is absent leaves MDIO high there. *)
 let read_frame =
   [ header 0b10;
-    skip 1 (* TA, first bit: nobody drives *);
+    skip vdd (* TA, first bit: nobody drives *);
     by_receiver [ expect gnd ~else_:[ fail No_response ] (* TA, second bit *); field value ];
-    skip 1 (* IDLE: one clock with MDIO released, so frames are apart without a preamble *) ]
+    skip vdd (* IDLE: one clock with MDIO released, so frames are apart without a preamble *) ]
 
-let write_frame = [ header 0b01; reserved (of_int ~width:2 0b10) (* TA *); field wdata; skip 1 (* IDLE *) ]
+let write_frame = [ header 0b01; reserved (of_int ~width:2 0b10) (* TA *); field wdata; skip vdd (* IDLE *) ]
 
 let%transaction read = [ send mdio_line read_frame ]
 let%transaction write = [ send mdio_line write_frame ]

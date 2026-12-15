@@ -2,14 +2,14 @@
    reference circuit, IR -> engine microcode). Times are in 60 MHz cycles;
    errors and machine states are numbers (their constructor's index). *)
 
-type pin_kind = Input | Output | Open_drain | Inout
-type pin = { pin_name : string; pin_id : int; kind : pin_kind }
+type pin_kind = Input | Output | Open_drain | Inout | Lanes of pin list (* first wire first *)
+and pin = { pin_name : string; pin_id : int; kind : pin_kind }
 type level = Low | High | Released
 type phys = Ui of int | Uo of int | Uio of int (* Tiny Tapeout pin banks *)
 type channel = { chan_name : string; chan_id : int; chan_width : int; chan_depth : int; to_host : bool }
 type reg = Param | Result | Var
 
-type time = Cycles of int | Cycles_of of expr
+type time = Cycles of int | Cycles_of of expr * time option (* expression and lower bound *)
 
 and expr = { e : expr_node; width : int }
 
@@ -25,6 +25,7 @@ and expr_node =
   | Falls of pin
   | Stable of expr * time (* has held for the last [time], continuously *)
   | Has_data of channel
+  | Has_room of channel
   (* program level only: pin sharing *)
   | Drive_value of int (* of the driver: its index in [program.instances] *)
   | Drive_enable of int
@@ -36,24 +37,27 @@ type edge = Rise | Fall
 type line_timing =
   | Period of time
   | Quanta of { quantum : time; before : int; after : int; sjw : int } (* 1 sync quantum, then before, sample, after *)
-  | Clocked of { clock : pin; t_low : time; t_high : time; t_hold : time }
-  | Clocked_by of { clock : pin; sample : edge; t_hold : time }
+  | Clocked of { clock : pin; idle : level; t_low : time; t_high : time; t_hold : time }
+  | Clocked_by of { clock : pin; sample : edge; t_hold : time; min_period : time option }
+  | Pulses of { zero : (level * time) list; one : (level * time) list; read : time }
 
 type bit_order = Msb_first | Lsb_first
-type coding = Nrz | Manchester
-type line = { tx : pin option; rx : pin option; bit_order : bit_order; coding : coding; timing : line_timing }
+type coding = Nrz | Nrzi | Manchester
+type line = { tx : pin option; rx : pin option; idle : level; bit_order : bit_order; coding : coding; timing : line_timing }
 
 (* Frame items and steps share one type, so [branch] serves both. *)
 type node =
   (* items *)
-  | Field of { x : expr; bytes : expr option }
+  | Field of { x : expr; bits : expr option; into : expr option }
   | Expect of expr * node list
   | Reserved of expr
-  | Skip of int
-  | Stream of { ch : channel; bytes : expr }
+  | Skip of expr
+  | Stream of { ch : channel; words : expr }
   | Stream_until of { ch : channel; until : expr; count : expr }
+  (* CRC sees data before stuffing, character framing and line coding. *)
   | Crc of { width : int; poly : int; init : int; xor_out : int; ok : expr option; over : node list }
-  | Stuffed of { after : int; over : node list; else_ : node list }
+  | Stuffed of { after : int; value : expr option; over : node list; else_ : node list option }
+  | Chars of { parity : [ `Even | `Odd ] option; stop : int; over : node list; else_ : node list option }
   | By_receiver of node list
   | Monitored of { over : node list; else_ : node list }
   | Arbitration of { won : expr; over : node list }
@@ -65,7 +69,7 @@ type node =
   | Drive of pin * level
   | Assign of expr * expr
   | Hold of time
-  | Wait of expr * time option * node list
+  | Wait of expr * time option * expr option * node list (* condition, timeout, elapsed, timeout steps *)
   | Fail of int
   | Goto of int (* a state of the nearest machine *)
   | Machine of { start : int; states : (int * node list) list; on : (expr * int) list }

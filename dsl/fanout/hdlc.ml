@@ -51,7 +51,7 @@ let%transaction transmit =
                    sends a 1 after five 0s, which no HDLC receiver removes.
                    Missing: the value of the runs, e.g. [stuffed ~ones:true]
                    (USB too: a 0 after six 1s). *)
-                stuffed ~after:5 ~else_:[] (* only a reader runs it *) [ fcs16 [ stream tx_bytes ~bytes:length ] ];
+                stuffed ~after:5 [ fcs16 [ stream tx_bytes ~words:length ] ];
                 reserved flag ];
             length := zero 16;
             goto Fill ]

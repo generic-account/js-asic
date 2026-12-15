@@ -36,7 +36,7 @@ let%var left = bits 16 and byte = bits 8 and status = bits 8 and polls = bits 16
 (* GAP: a line has one data pin each way; the data phase moves 4 bits a
    clock on IO3..IO0. What we would write:
      let quad = line ~rx:[ io3; io2; io1; io0 ] (Timing.clocked sck ...)
-     receive quad [ stream data ~bytes:length ]
+     receive quad [ stream data ~words:length ]
    So the data phase is bit-banged, one SCK cycle per nibble, read as
    conditions just before the rise (the flash drove them tCLQV = 7 ns
    after the fall). *)
@@ -66,7 +66,7 @@ let%transaction fast_read_quad =
     drive io3 released;
     (* GAP: [skip] takes a build-time count; parts differ (SFDP gives the
        wait states), so a host-given dummy count would need [skip_bits n] *)
-    send spi [ skip 8 ];
+    send spi [ skip (of_int ~width:4 8) ];
     machine Bytes (function
       | Bytes ->
           [ clock_in_nibble;

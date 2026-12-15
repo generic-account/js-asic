@@ -83,7 +83,7 @@ let header =
 
 (* 2.3.1.4: count bytes of [data], then the checksum. Sent only (a reader
    takes the bytes one by one).
-   GAP: no character framing for a multi-byte item: [field data ~bytes:count]
+   GAP: no character framing for a multi-byte item: [field data ~bits:(count @: zero 3)]
    would send 64 bits with no start and stop bits, so each byte is its own
    [char] under a [branch]. And a receive keeps one bit grid for the whole
    frame, but a LIN sender may leave space between bytes, so the reader
