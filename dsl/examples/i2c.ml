@@ -10,6 +10,7 @@ open Protodsl.Proto
 type error = Bus_busy | Nack | Arbitration_lost | Stretch_timeout
 
 let t_low = ns 1300 (* UM10204 Table 10; t_low + t_high = 2.5 us *)
+let t_hd_dat = ns 300 (* covers SCL's fall time *)
 let t_hd_sta = ns 600
 let t_su_sta = ns 600
 let t_su_sto = ns 600
@@ -19,10 +20,10 @@ let t_rise = ns 300
 let%pin sda = open_drain and scl = open_drain
 
 (* We drive SCL (controller); a target may stretch it. *)
-let i2c = line ~tx:sda ~rx:sda (Timing.clocked scl ~t_low ~t_high:(ns 1200) ~t_setup:(ns 100) ~t_hold:(ns 300))
+let i2c = line ~tx:sda ~rx:sda (Timing.clocked scl ~t_low ~t_high:(ns 1200) ~t_hold:t_hd_dat)
 
 (* Someone else drives SCL (target). *)
-let i2c_target = line ~tx:sda ~rx:sda (Timing.clocked_by ~sample:Rise scl)
+let i2c_target = line ~tx:sda ~rx:sda (Timing.clocked_by ~sample:Rise ~t_hold:t_hd_dat scl)
 
 (* ---------------- Controller ---------------- *)
 
@@ -43,8 +44,7 @@ let stop =
 
 let repeated_start =
   seq
-    [ drive sda released;
-      hold t_low;
+    [ hold t_low;
       release_scl;
       hold t_su_sta;
       branch (is sda low) [ fail Arbitration_lost ];
@@ -88,7 +88,7 @@ let%transaction target =
             branch (addr <>: my_addr) [ goto Idle ];
             branch rw [ goto Reading ] ~else_:[ goto Writing_reg ] ]
       | Reading ->
-          [ send i2c_target [ stream read_data (Bytes vdd) ~max_bytes:1; by_receiver [ field nack ] ];
+          [ send i2c_target [ stream read_data; by_receiver [ field nack ] ];
             branch nack [ goto Idle ] ~else_:[ goto Reading ] ]
       | Writing_reg -> [ receive i2c_target [ field reg; by_receiver [ reserved gnd ] ]; goto Writing_data ]
       | Writing_data ->

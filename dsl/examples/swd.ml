@@ -13,31 +13,32 @@ let%pin swdio = inout
 (* We drive SWDIO while SWCLK is low and read the target's bits on the rise. *)
 let swd =
   line ~tx:swdio ~rx:swdio ~bit_order:Lsb_first ~byte_order:Little_endian
-    (Timing.clocked swclk ~t_low:(cycles 8) ~t_high:(cycles 7) ~t_setup:(cycles 2) ~t_hold:(cycles 1))
+    (Timing.clocked swclk ~t_low:(cycles 8) ~t_high:(cycles 7) ~t_hold:(cycles 1))
 
 let%param ap = bits 1 (* APnDP *) and addr = bits 2 (* A[3:2] *) and wdata = bits 32
 let%result rdata = bits 32
-let%var ack = bits 3 and tries = bits 4 and request_ok = bits 1 and data_ok = bits 1
+let%var ack = bits 3 and tries = bits 4 and data_ok = bits 1
 
 let request rnw =
-  [ reserved vdd (* start *);
-    parity Even ~ok:request_ok [ field ap; reserved rnw; field addr ];
-    reserved gnd (* stop *);
-    reserved vdd (* park *) ]
+  seq
+    [ reserved vdd (* start *);
+      parity Even [ field ap; reserved rnw; field addr ];
+      reserved gnd (* stop *);
+      reserved vdd (* park *) ]
 
 let read_frame =
-  request vdd
-  @ [ skip 1 (* turnaround *);
-      by_receiver [ field ack ];
-      branch (ack ==:. 0b001) [ by_receiver [ parity Even ~ok:data_ok [ field rdata ] ] ];
-      skip 1 ]
+  [ request vdd;
+    skip 1 (* turnaround *);
+    by_receiver [ field ack ];
+    branch (ack ==:. 0b001) [ by_receiver [ parity Even ~ok:data_ok [ field rdata ] ] ];
+    skip 1 ]
 
 let write_frame =
-  request gnd
-  @ [ skip 1;
-      by_receiver [ field ack ];
-      skip 1;
-      branch (ack ==:. 0b001) [ parity Even ~ok:data_ok [ field wdata ]; reserved (zero 8) (* idle cycles *) ] ]
+  [ request gnd;
+    skip 1;
+    by_receiver [ field ack ];
+    skip 1;
+    branch (ack ==:. 0b001) [ parity Even [ field wdata ]; reserved (zero 8) (* idle cycles *) ] ]
 
 (* Repeat the whole transfer while the target answers WAIT. *)
 type state = Try

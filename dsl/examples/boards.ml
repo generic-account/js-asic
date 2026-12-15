@@ -21,7 +21,7 @@ let glitch = Glitch.(place glitcher [ pulse_out => uo 0 ])
 
 let%program uart_proxy =
   chip
-    ~share:[ (uo 0, custom (fun d -> { value = pin_in (ui 0) ^: (d glitch).value; enable = vdd; conflict = gnd })) ]
+    ~share:[ (uo 0, custom (fun d -> { value = pin_in (ui 0) ^: (d glitch).value; enable = vdd })) ]
     [ sniffer; glitch ]
 
 (* A debug probe and a CAN node side by side. *)

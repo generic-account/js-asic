@@ -8,13 +8,13 @@ let%pin rx = input
 let%param baud_divisor = bits 16
 let%from_host tx_data = bits 8
 let%to_host rx_data = bits 9 (* 0 and the byte, or 1 and an error code *)
-let%var tx_byte = bits 8 and rx_byte = bits 8 and tx_ok = bits 1 and rx_ok = bits 1
+let%var tx_byte = bits 8 and rx_byte = bits 8 and rx_ok = bits 1
 
 let uart = line ~tx ~rx ~bit_order:Lsb_first (Timing.period (cycles_of baud_divisor))
 
-let uart_frame ~ok ~framing_error data =
+let uart_frame ?ok ~framing_error data =
   [ expect gnd ~else_:framing_error (* start *);
-    parity Even ~ok [ field data ];
+    parity Even ?ok [ field data ];
     expect vdd ~else_:framing_error (* stop *) ]
 
 type state = Next
@@ -22,10 +22,10 @@ type state = Next
 let report code = seq [ push rx_data (vdd @: of_int ~width:8 code); goto Next ]
 
 let%transaction send_bytes =
-  [ drive tx high;
-    machine Next (function
-      | Next -> [ pop tx_data ~into:tx_byte; send uart (uart_frame ~ok:tx_ok ~framing_error:[] tx_byte); goto Next ]) ]
+  [ machine Next (function
+      | Next -> [ pop tx_data ~into:tx_byte; send uart (uart_frame ~framing_error:[] tx_byte); goto Next ]) ]
 
+(* A receive ends in the middle of the stop bit, in time for the next start bit. *)
 let%transaction receive_bytes =
   [ machine Next (function
       | Next ->

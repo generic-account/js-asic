@@ -12,7 +12,7 @@ let%pin can_tx = output
 let%pin can_rx = input
 
 (* 20 quanta of 100 ns = 2 us per bit; sample point at 85 %. *)
-let can = line ~tx:can_tx ~rx:can_rx (Timing.quanta ~quantum:(ns 100) ~segments:(1, 8, 8, 3) ~sjw:3)
+let can = line ~tx:can_tx ~rx:can_rx (Timing.quanta ~quantum:(ns 100) ~segments:(16, 3) ~sjw:3)
 
 (* [bit12] follows the ID: RTR, or SRR (always 1) in an extended frame. *)
 let%fields can_frame =
@@ -27,43 +27,41 @@ let%to_host rx_frames = bits 99
 (* How a frame travels to and from the host. *)
 let packed f = concat_msb [ f.ide; f.id; f.id_ext; f.rtr; f.dlc; f.data ]
 
-(* SOF to the ACK delimiter, for both sides; what to do on each kind of
-   error is an argument. A CRC error is signalled after the ACK delimiter,
-   so the caller tests [crc_ok] then, before the end of frame. *)
-let frame_bits f ~crc_ok ~error ~nack ~lost =
-  [ monitored ~else_:error
-      [ stuffed ~after:5 ~else_:error
-          [ crc ~width:15 ~poly:0x4599 ~ok:crc_ok
-              [ expect gnd ~else_:error (* SOF *);
-                arbitration ~else_:lost
-                  [ field f.id; field f.bit12; field f.ide; branch f.ide [ field f.id_ext; field f.rtr ] ];
-                branch f.ide [ reserved gnd (* r1 *) ];
-                reserved gnd (* r0 *);
-                field f.dlc;
-                branch (mux2 f.ide f.rtr f.bit12 ==:. 0) [ field f.data ~bytes:f.dlc ] ] ];
-      expect vdd ~else_:error (* CRC delimiter *);
-      by_receiver [ branch crc_ok [ expect gnd ~else_:nack ] ~else_:[ reserved vdd ] ] (* ACK *);
-      expect vdd ~else_:error (* ACK delimiter *) ] ]
-
-let end_of_frame ~error ~overload =
-  [ monitored ~else_:error [ expect (ones 6) ~else_:error; expect vdd ~else_:overload (* the last bit *) ] ]
+type state = Start | Idle | Sending | Receiving | Received | Intermission | Suspended | Recovering
 
 let passive = (tx_errors >=:. 128) |: (rx_errors >=:. 128)
 let bus_off = tx_errors >=:. 256
 let bus_idle = stable (is can_rx high) ~for_:(bit_times can 11)
 let delimiter = seq [ wait (is can_rx high); send can [ reserved (ones 8) ] ]
 let error_flag = seq [ send can [ branch passive [ reserved (ones 6) ] ~else_:[ reserved (zero 6) ] ]; delimiter ]
+let overload = seq [ send can [ reserved (zero 6) ]; delimiter; goto Intermission ]
 let down x = branch (x <>:. 0) [ x := x -:. 1 ]
+
+(* ISO 11898-1 12.1.4.2: a transmitter's error costs 8, a receiver's 1. *)
+let tx_error = seq [ error_flag; tx_errors := tx_errors +:. 8; goto Intermission ]
+let rx_error = seq [ error_flag; rx_errors := mux2 (rx_errors ==:. 255) rx_errors (rx_errors +:. 1); goto Intermission ]
+let error = branch transmitted [ tx_error ] ~else_:[ rx_error ] (* after losing arbitration we are a receiver *)
+
+(* SOF to the ACK delimiter, for both sides. A CRC error is signalled
+   after the ACK delimiter, so the receiver tests [crc_ok] then. *)
+let frame_bits f ~crc_ok ~nack =
+  [ monitored ~else_:[ error ]
+      [ stuffed ~after:5 ~else_:[ error ]
+          [ crc ~width:15 ~poly:0x4599 ~ok:crc_ok
+              [ expect gnd ~else_:[ error ] (* SOF *);
+                arbitration ~else_:[ transmitted := gnd ]
+                  [ field f.id; field f.bit12; field f.ide; branch f.ide [ field f.id_ext; field f.rtr ] ];
+                branch f.ide [ reserved gnd (* r1 *) ];
+                reserved gnd (* r0 *);
+                field f.dlc;
+                branch (mux2 f.ide f.rtr f.bit12 ==:. 0) [ field f.data ~bytes:f.dlc ] ] ];
+      expect vdd ~else_:[ error ] (* CRC delimiter *);
+      by_receiver [ branch crc_ok [ expect gnd ~else_:nack ] ~else_:[ reserved vdd ] ] (* ACK *);
+      expect vdd ~else_:[ error ] (* ACK delimiter *) ] ]
 
 (* ISO 11898-1 12.1.4.2: a good reception brings an error-passive counter back to 119..127. *)
 let received_ok = branch (rx_errors >:. 127) [ rx_errors := of_int ~width:8 119 ] ~else_:[ down rx_errors ]
 let deliver f = seq [ branch (~:(f.ide)) [ f.rtr := f.bit12 ]; push rx_frames (packed f); received_ok ]
-
-type state = Start | Idle | Sending | Receiving | Received | Intermission | Suspended | Recovering
-
-let tx_error = [ error_flag; tx_errors := tx_errors +:. 8; goto Intermission ]
-let rx_error = [ error_flag; rx_errors := mux2 (rx_errors ==:. 255) rx_errors (rx_errors +:. 1); goto Intermission ]
-let overload = [ send can [ reserved (zero 6) ]; delimiter; goto Intermission ]
 
 let%transaction node =
   [ drive can_tx high;
@@ -79,32 +77,31 @@ let%transaction node =
             tx.bit12 := mux2 tx.ide vdd tx.rtr;
             transmitted := vdd;
             send can
-              (frame_bits tx ~crc_ok:tx_crc_ok ~error:tx_error
-                 ~nack:[ error_flag; branch (~:passive) [ tx_errors := tx_errors +:. 8 ]; goto Intermission ]
-                 ~lost:[ (* the winner's frame was read into tx *)
-                         packed rx := packed tx; rx.bit12 := tx.bit12; rx_crc_ok := tx_crc_ok;
-                         transmitted := gnd; goto Received ]);
-            send can (end_of_frame ~error:tx_error ~overload);
+              (frame_bits tx ~crc_ok:tx_crc_ok
+                 ~nack:[ error_flag; branch (~:passive) [ tx_errors := tx_errors +:. 8 ]; goto Intermission ]);
+            branch (~:transmitted)
+              [ (* lost arbitration: the winner's frame was read into tx *)
+                packed rx := packed tx; rx.bit12 := tx.bit12; rx_crc_ok := tx_crc_ok; goto Received ];
+            send can [ monitored ~else_:[ tx_error ] [ reserved (ones 7) (* EOF *) ] ];
             pending := gnd;
             down tx_errors;
             goto Intermission ]
-      | Receiving -> [ receive can (frame_bits rx ~crc_ok:rx_crc_ok ~error:rx_error ~nack:[] ~lost:[]); goto Received ]
-      | Received ->
-          [ branch (~:rx_crc_ok) rx_error;
-            receive can (end_of_frame ~error:rx_error ~overload);
+      | Receiving -> [ receive can (frame_bits rx ~crc_ok:rx_crc_ok ~nack:[]); goto Received ]
+      | Received (* the frame counts once 6 EOF bits are good; a 7th dominant is an overload *) ->
+          [ branch (~:rx_crc_ok) [ rx_error ];
+            receive can [ expect (ones 6) ~else_:[ rx_error ] ];
             deliver rx;
+            receive can [ expect vdd ~else_:[ overload ] ];
             goto Intermission ]
       | Intermission ->
           [ branch bus_off [ recovered := zero 8; goto Recovering ];
-            receive can [ expect (ones 2) ~else_:overload ];
-            branch (passive &: transmitted)
-              [ transmitted := gnd;
-                goto Suspended ]
-              ~else_:[ transmitted := gnd ];
-            wait (falls can_rx) ~timeout:(bit_times can 1) ~else_:[ goto Idle ];
+            receive can [ expect (ones 2) ~else_:[ overload ] ];
+            branch (passive &: transmitted) [ transmitted := gnd; goto Suspended ];
+            transmitted := gnd;
+            wait (is can_rx low) ~timeout:(bit_times can 1) ~else_:[ goto Idle ] (* a SOF in bit 3 *);
             goto Receiving ]
       | Suspended (* an error-passive transmitter waits 8 more bits *) ->
-          [ wait (falls can_rx) ~timeout:(bit_times can 9) ~else_:[ goto Idle ]; goto Receiving ]
+          [ wait (is can_rx low) ~timeout:(bit_times can 9) ~else_:[ goto Idle ]; goto Receiving ]
       | Recovering (* bus-off: 128 runs of 11 recessive bits *) ->
           [ wait bus_idle;
             recovered := recovered +:. 1;

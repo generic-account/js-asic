@@ -5,7 +5,7 @@
    preamble 7 x 55 | SFD D5 | dst(6) src(6) type(2) | payload 46..1500 | FCS(4)
 
    Octets go LSB first; multi-byte header fields most significant byte
-   first. The FCS goes x^31 first: the [crc]'s own bit_order. *)
+   first; the FCS x^31 first. *)
 open Protodsl.Proto
 
 let%pin td = output and td_en = output
@@ -16,11 +16,9 @@ let eth = line ~tx:td ~rx:rd ~coding:Manchester ~bit_order:Lsb_first (Timing.per
 (* No transition for 2 bit times: the frame is over. *)
 let carrier_lost = stable (is rd high) ~for_:(ns 200) |: stable (is rd low) ~for_:(ns 200)
 
-(* [start]: the preamble and SFD, which differ by side. *)
-let mac_frame ~start ~ok ~dst ~src ~ethertype payload =
-  [ start;
-    crc ~width:32 ~poly:0x04C11DB7 ~init:0xFFFFFFFF ~xor_out:0xFFFFFFFF ~bit_order:Msb_first ~ok
-      [ field dst; field src; field ethertype; payload ] ]
+(* After the preamble and SFD. *)
+let mac_frame ?ok ~dst ~src ~ethertype payload =
+  crc ~width:32 ~poly:0x04C11DB7 ~init:0xFFFFFFFF ~xor_out:0xFFFFFFFF ?ok [ field dst; field src; field ethertype; payload ]
 
 (* ---------------- Transmit ---------------- *)
 
@@ -31,7 +29,7 @@ type tx_error = Bad_length
 
 let%from_host tx_header = bits 128 and tx_payload = bits 8
 let%fields header_fields = { length = bits 16; dst = bits 48; src = bits 48; ethertype = bits 16 }
-let%var h = header_fields and tx_fcs_ok = bits 1
+let%var h = header_fields
 
 let preamble = of_int ~width:56 0x55555555555555 @: of_int ~width:8 0xD5
 let link_pulse = seq [ drive td_en high; drive td high; hold (ns 100); drive td_en low ]
@@ -46,10 +44,9 @@ let%transaction transmit =
             branch ((h.length <:. 46) |: (h.length >:. 1500)) [ fail Bad_length ];
             drive td_en high;
             send eth
-              (mac_frame ~start:(reserved preamble) ~ok:tx_fcs_ok ~dst:h.dst ~src:h.src ~ethertype:h.ethertype
-                 (stream tx_payload (Bytes h.length) ~max_bytes:1500));
-            drive td high (* TP_IDL, roughly *);
-            hold (ns 250);
+              [ reserved preamble;
+                mac_frame ~dst:h.dst ~src:h.src ~ethertype:h.ethertype (stream tx_payload ~bytes:h.length) ];
+            hold (ns 250) (* TP_IDL: td idles high *);
             drive td_en low;
             hold (ns 9600) (* inter-packet gap *);
             goto Idle ]) ]
@@ -66,19 +63,18 @@ let report status =
   seq [ push rx_header (concat_msb [ of_int ~width:2 status; rx.length; rx.dst; rx.src; rx.ethertype ]); goto Listening ]
 
 (* Clock recovery may eat the first preamble bits, so the receiver hunts
-   for the last preamble octet and the SFD. A link pulse (100 ns) is not a
-   frame: the line goes quiet again at once. *)
+   for the last preamble octet and the SFD. A link pulse (at most 200 ns)
+   is not a frame: the line goes quiet again at once. *)
 let%transaction receive_frames =
   [ machine Listening (function
       | Listening ->
           [ wait (~:carrier_lost);
-            hold (ns 300);
+            hold (ns 450);
             branch carrier_lost [ goto Listening ];
-            receive eth
-              (mac_frame ~start:(hunt (of_int ~width:16 0x55D5)) ~ok:rx_fcs_ok ~dst:rx.dst ~src:rx.src
-                 ~ethertype:rx.ethertype
-                 (stream rx_payload (Until carrier_lost) ~max_bytes:1500 ~count:rx.length
-                    ~else_:[ wait carrier_lost; report 2 ]));
+            receive eth ~hunt:(of_int ~width:16 0x55D5)
+              [ mac_frame ~ok:rx_fcs_ok ~dst:rx.dst ~src:rx.src ~ethertype:rx.ethertype
+                  (stream_until rx_payload carrier_lost ~max_bytes:1500 ~count:rx.length
+                     ~else_:[ wait carrier_lost; report 2 ]) ];
             branch (rx.length <:. 46) [ report 1 ];
             branch (~:rx_fcs_ok) [ report 3 ];
             report 0 ]) ]
