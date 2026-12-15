@@ -65,7 +65,7 @@ dune test --root .   # builds every program, prints summaries and the negative c
   after the ACK delimiter. Parity is a 1-bit `crc`.
 - **One frame description serves both `send` and `receive`;** parts that
   differ by side are function arguments.
-- **Arbitration** (CAN) is the `arbitration ~won:var` item: the loser
+- **Arbitration** (CAN, I2C addresses) is the `arbitration ~won:var` item: the loser
   reads the rest of the frame as a receiver, so such a frame must also be
   a valid received frame.
 - **Grouping:** `seq [..]` names a group of items or steps.

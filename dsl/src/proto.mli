@@ -96,8 +96,8 @@ val stable : t -> for_:time -> t
     passed since reset). *)
 
 (** {1 Host FIFOs} [push] into a full FIFO drops the word and sets the
-    FIFO's overflow flag. A [stream] that finds its FIFO empty sends a byte
-    of 0s; once that is read, it sets the underrun flag. The flags stay
+    FIFO's overflow flag. A [stream] that finds no byte to read sends a
+    byte of 0s; once that is read, it sets the underrun flag. The flags stay
     set until the host clears them; while the underrun flag is set, every
     [crc] of that process sends its CRC inverted. *)
 
@@ -220,9 +220,10 @@ val skip : int -> ('s, 'e) item
 
 val stream : ?bytes:t -> _ channel -> ('s, 'e) item
 (** [bytes] bytes (default 1) straight from / to a host FIFO of bytes. The
-    sender takes each byte from a [from_host] FIFO when its first bit is
-    due, and pops it once that bit is read (a transfer cut off before
-    leaves it there); the reader pushes to a [to_host] one. *)
+    sender reads each byte from a [from_host] FIFO when its first bit is
+    due, and removes the bytes it read when the transfer ends; a transfer
+    cut off (by [~on] or an [~else_]) leaves them there, to be sent again.
+    The reader pushes to a [to_host] one. *)
 
 val stream_until : count:t -> [ `To_host ] channel -> t -> ('s, 'e) item
 (** [stream_until ch c ~count]: receive only, the only item of its frame

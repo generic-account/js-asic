@@ -33,7 +33,7 @@ let%program probe_and_can =
 (* 10BASE-T: transmit and receive on their own engines. *)
 let%program ethernet =
   chip
-    [ Eth10.(place eth_tx [ td => uo 0; td_en => uo 1 ]);
+    [ Eth10.(place eth_tx [ td => uo 0; td_en => uo 1; rd => ui 0 ]);
       Eth10.(place eth_rx [ rd => ui 0 ]) ]
 
 (* A full-duplex UART. *)

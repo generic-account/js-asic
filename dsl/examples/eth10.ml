@@ -1,6 +1,5 @@
-(* 10BASE-T Ethernet MAC on raw pins (IEEE 802.3 clauses 3, 4, 14), full
-   duplex only (no carrier sense or collision handling): set the partner
-   to 10BASE-T full duplex.
+(* 10BASE-T Ethernet MAC on raw pins (IEEE 802.3 clauses 3, 4, 14), half
+   duplex: carrier sense, collision detection, jam and backoff (4.2.3.2).
    td / td_en: data and enable of a twisted-pair driver (disabled = idle);
    rd: the output of a receive comparator.
 
@@ -22,30 +21,55 @@ let carrier_lost = stable (is rd high) ~for_:(ns 200) |: stable (is rd low) ~for
 (* ---------------- Transmit ---------------- *)
 
 (* Per frame the host pushes its length (60..1514 bytes, without the FCS),
-   then its bytes. A bad length ends the transaction with Bad_length; the
-   host then empties tx_bytes and starts it again. *)
-type tx_error = Bad_length
+   then its bytes; tx_bytes holds a whole frame, so a collision can send
+   it again. An error ends the transaction; the host then empties tx_bytes
+   and starts it again. *)
+type tx_error = Bad_length | Excessive_collisions
 
 let%from_host tx_length = bits 16 and tx_bytes = bits 8
-let%var length = bits 16
+let%param seed = bits 16 (* not 0; different on every node, e.g. from the MAC address *)
+let%var length = bits 16 and collided = bits 1 and attempts = bits 5 and mask = bits 10 and random = bits 16
+
+(* Someone else on the wire: activity longer than a link pulse. While we
+   send, that is a collision (we do not hear ourselves). *)
+let busy = stable (~:carrier_lost) ~for_:(ns 450)
+let quiet = stable carrier_lost ~for_:(ns 9600) (* and for the inter-packet gap *)
 
 let preamble = of_int ~width:8 0xD5 @: of_int ~width:56 0x55555555555555 (* bit 0 goes first *)
 let link_pulse = seq [ drive td_en high; hold (ns 100); drive td_en low ] (* td idles high *)
 
-type tx_state = Idle | Sending
+type tx_state = Idle | Sending | Backoff
+type frame_state = Frame | Jam
 
 let%transaction transmit =
-  [ machine Idle (function
-      | Idle -> [ wait (has_data tx_length) ~timeout:(ms 16) ~else_:[ link_pulse; goto Idle ]; goto Sending ]
-      | Sending ->
-          [ pop tx_length ~into:length;
+  [ random := seed;
+    machine Idle (function
+      | Idle ->
+          [ wait (has_data tx_length) ~timeout:(ms 16) ~else_:[ link_pulse; goto Idle ];
+            pop tx_length ~into:length;
             branch ((length <:. 60) |: (length >:. 1514)) [ fail Bad_length ];
+            attempts := zero 5;
+            mask := zero 10;
+            goto Sending ]
+      | Sending ->
+          [ wait quiet;
+            collided := gnd;
             drive td_en high;
-            send eth [ reserved preamble; fcs [ stream tx_bytes ~bytes:length ] ];
+            machine Frame ~on:[ (busy, Jam) ] (function
+              | Frame -> [ send eth [ reserved preamble; fcs [ stream tx_bytes ~bytes:length ] ] ]
+              | Jam -> [ collided := vdd; send eth [ reserved (ones 32) ] ]);
             hold (ns 250) (* TP_IDL: td idles high *);
             drive td_en low;
+            branch collided [ goto Backoff ];
             hold (ns 9600) (* inter-packet gap *);
-            goto Idle ]) ]
+            goto Idle ]
+      | Backoff (* 4.2.3.2.5: wait r slots of 512 bits, r random below 2^min(attempts, 10) *) ->
+          [ attempts := attempts +:. 1;
+            branch (attempts ==:. 16) [ fail Excessive_collisions ];
+            mask := mux2 (msb mask) mask (mask.:[8, 0] @: vdd);
+            random := random.:[14, 0] @: (bit random 15 ^: bit random 13 ^: bit random 12 ^: bit random 10);
+            hold (cycles_of ((random.:[9, 0] &: mask) *: of_int ~width:12 3072));
+            goto Sending ]) ]
 
 (* ---------------- Receive ---------------- *)
 
