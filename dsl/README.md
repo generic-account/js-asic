@@ -1,4 +1,4 @@
-# Protocol description DSL, v10
+# Protocol description DSL, v11
 
 An OCaml library (with a 40-line ppx) for describing wire protocols. Each
 description is built into an IR (`src/ir.ml`). The IR then feeds two

@@ -1,11 +1,11 @@
-(** Protocol descriptions, v10. Start a file with [open Protodsl.Proto].
+(** Protocol descriptions, v11. Start a file with [open Protodsl.Proto].
 
     {b Declare, then use.} Everything with a name is a top-level [let%kind]:
     {v
       let%pin sda = open_drain                 (* input | output | open_drain | inout *)
       let%param device = bits 7                (* host -> chip; written while idle *)
       let%result value = bits 8                (* chip -> host, the transaction's answer *)
-      let%var rx_byte = bits 8 and n = bits 4  (* a register; keeps its value until assigned *)
+      let%var rx_byte = bits 8 and n = bits 4  (* a register: 0 at reset, then kept until assigned *)
       let%from_host tx_data = bits 8           (* host FIFOs *)
       let%to_host rx_data = bits 9
       let%fields can = { id = bits 11; dlc = bits 4 }  (* a record of widths; then: *)
@@ -20,8 +20,8 @@
     Hardcaml's meaning, built by [Comb.Make] over our IR.
 
     {b Steps} run in order; an assignment is visible to the next step.
-    [send], [receive], [hold], [wait], [pop] and [machine] take time; the
-    others take none. Control flow is [branch] and [machine] /
+    [send], [receive], [hold], [wait] and [pop] take time; the others,
+    [machine] included, take none. Control flow is [branch] and [machine] /
     [goto] (the only loop; each loop must take time). [fail e] ends the transaction and reports [e]
     to the host; to recover instead, [goto] a state.
 
@@ -45,14 +45,16 @@ type 'a shape
 val bits : int -> t shape
 
 (** {1 Time} Exact counts of 60 MHz cycles ([ns] rounds up; a fraction of
-    a bit rounds down), on the pins. A step that takes time counts as
-    such even when it takes 0 cycles. The steps between two such steps run
-    in order (each sees the ones before) in the cycle after the first one
-    ends; their effects land in that cycle (the last drive of a pin wins),
-    and the second step starts there (or at its next bit, if it continues
-    a bit grid). The engine sees pins 2 cycles late
-    (synchronisers) and allows for it. A backend that cannot run a program
-    this way rejects it. *)
+    a bit rounds down). A step that takes time takes at least 1 cycle
+    (e.g. a [wait] whose condition already holds). The steps between two
+    such steps run in order (each sees the ones before) in the cycle after
+    the first one ends; a drive reaches the pin in that cycle (the last
+    drive of a pin wins), and the second step starts there (or at its next
+    bit, if it continues a bit grid). Every read of a pin (a condition, an
+    edge, a bit, a clock edge) sees its level 2 cycles earlier
+    (synchronisers), and a time counted from it counts from when the
+    engine sees it. A backend that cannot run a program this way rejects
+    it. *)
 
 type time
 
@@ -63,7 +65,8 @@ val cycles : int -> time
 
 val cycles_of : t -> time
 (** A run-time length, e.g. a baud divisor. Where a length has a minimum,
-    a smaller one counts as the minimum. *)
+    a smaller one counts as the minimum. A line's lengths are fixed when a
+    transfer starts. *)
 
 (** {1 Pins and levels} A pin's type lists what it can do. A [drive]
     holds until the next one. Pins {e rest} at reset and whenever a
@@ -97,8 +100,9 @@ val stable : t -> for_:time -> t
 
 (** {1 Host FIFOs} [push] into a full FIFO drops the word and sets the
     FIFO's overflow flag. A [stream] that finds its FIFO empty sends a byte
-    of 0s; once that is read, it sets the underrun flag, and an enclosing
-    [crc] sends its CRC inverted. The host reads both flags. *)
+    of 0s; once that is read, it sets the underrun flag. The flags stay
+    set until the host clears them; while the underrun flag is set, every
+    [crc] of that process sends its CRC inverted. *)
 
 type +'dir channel
 
@@ -129,7 +133,7 @@ type no_machine
     {b When a transfer starts, reads and ends.} A transfer starts at once,
     except that one following another on the same line (same tx, rx and
     timing) with only steps that take no time between them continues its
-    bit grid.
+    bit grid, and tx does not go idle between them.
     - [Timing.period p]: each bit lasts [p] and is read in its middle. A
       receive ends at its last read, a send at the end of its last bit.
     - [Timing.quanta]: as [period], read at the sample point; a transfer
@@ -144,8 +148,9 @@ type no_machine
     - [Timing.clocked_by]: someone else drives the clock. We read at the
       [sample] edge; the other edge is the change edge. Our tx changes
       (to a bit of ours, or to idle after one) [t_hold] after a change
-      edge; a transfer's first bit goes out at once if its change edge has
-      passed. A transfer ends at its last sample edge, or, if its last bit
+      edge; a transfer's first bit goes out at once if the clock is at its
+      level after a change edge and [t_hold] has passed since the last
+      one (or there was none). A transfer ends at its last sample edge, or, if its last bit
       is ours, [t_hold] after the next change edge (if none comes, as in
       SPI modes 1 and 3, a [~on] ends it). *)
 
@@ -223,11 +228,11 @@ val stream : ?bytes:t -> _ channel -> ('s, 'e) item
     leaves it there); the reader pushes to a [to_host] one. *)
 
 val stream_until : count:t -> [ `To_host ] channel -> t -> ('s, 'e) item
-(** [stream_until ch c ~count]: receive only, the last item of its frame
+(** [stream_until ch c ~count]: receive only, the only item of its frame
     (or of a [crc] that is). Bytes until [c], tested from the start of
-    the receive (also during a [~hunt]); a partial last byte is dropped. The number of bytes goes into the var
-    [count] when [c] stops it; bytes beyond what [count] can count are
-    read but not pushed. *)
+    the receive (also during a [~hunt]); a partial last byte is dropped.
+    The number of bytes goes into the var [count] when [c] stops it;
+    bytes beyond what [count] can count are read but not pushed. *)
 
 val crc :
   ?init:int -> ?xor_out:int -> ?ok:t -> width:int -> poly:int -> ('s, 'e) item list -> ('s, 'e) item
@@ -238,8 +243,8 @@ val crc :
     [ok] (needed there); test it with [branch]. Parity is [~width:1
     ~poly:1] (even; [~xor_out:1] for odd). If the items end in a
     [stream_until], the CRC is the last [width] bits of the whole bytes
-    read: they are neither pushed nor counted, and fewer than [width] bits
-    do not match. *)
+    read (pushed and counted like the rest); fewer than [width] bits do
+    not match. *)
 
 val stuffed : after:int -> else_:('s, 'e) step list -> ('s, 'e) item list -> ('s, 'e) item
 (** A complement bit after [after] equal bits, also after the region's
@@ -286,7 +291,7 @@ val drive : 'l pin -> 'l level -> ('s, 'e) step
 val ( := ) : t -> t -> ('s, 'e) step
 (** Into a var, a result, or a concatenation of distinct ones. *)
 
-val hold : time -> ('s, 'e) step (** exactly this long; at least 1 cycle *)
+val hold : time -> ('s, 'e) step (** exactly this long *)
 
 val wait : ?timeout:time -> ?else_:('s, 'e) step list -> t -> ('s, 'e) step
 (** Until the condition holds; after [timeout], run [else_] instead. *)

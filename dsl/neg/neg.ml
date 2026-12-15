@@ -68,6 +68,8 @@ let () =
       proc "u" [ send line_ [ stream_until bytes_out ok ~count:n ] ]);
   expect_error "stream_until not last" (fun () ->
       proc "ul" [ receive line_ [ stream_until bytes_out ok ~count:n; field v ] ]);
+  expect_error "stream_until after a field" (fun () ->
+      proc "uf" [ receive line_ [ field v; stream_until bytes_out ok ~count:n ] ]);
   expect_error "crc over a skip" (fun () -> crc ~ok ~width:8 ~poly:7 [ skip 1 ]);
   expect_error "~else_ without a jump" (fun () -> proc "tb" [ receive line_ [ field v; expect vdd ~else_:[ v := w ] ] ]);
   expect_error "arbitration frame not receivable" (fun () -> proc "ar" [ send line_ [ arbitration ~won:ok [ field p ] ] ]);

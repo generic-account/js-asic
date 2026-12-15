@@ -30,7 +30,7 @@ let%to_host rx_frames = bits 99
 let packed = concat_msb [ msg.ide; msg.id; msg.id_ext; msg.rtr; msg.dlc; msg.data ]
 
 type state =
-  | Start | Idle | Sending | Receiving | Received | Error_flag | Flag_done | Still_dominant | Overload | Delimiter
+  | Start | Idle | Sending | Receiving | Received | Error_flag | Flag_done | Dominant | Overload | Delimiter
   | Intermission | Suspended | Recovering
 
 let passive = (tx_errors >=:. 128) |: (rx_errors >=:. 128)
@@ -102,17 +102,17 @@ let%transaction node =
               ~else_:[ send can [ dominant_flag ] ];
             goto Flag_done ]
       | Flag_done (* rule 2: a receiver's first bit after its flag *) ->
-          [ branch (~:transmitted)
-              [ wait (is can_rx high) ~timeout:(bit_times 1) ~else_:[ rx_plus 8; goto Still_dominant ] ];
-            goto Delimiter ]
-      | Still_dominant (* so that rule 6 counts from the flag's 6th bit, as for a transmitter *) ->
-          [ wait (is can_rx high) ~timeout:(bit_times 7) ~else_:[ plus8; goto Delimiter ]; goto Delimiter ]
-      | Overload -> [ transmitted := gnd; send can [ dominant_flag ]; goto Delimiter ]
-      | Delimiter (* after the first recessive bit, 7 more; a dominant 8th is an overload *) ->
-          [ check_bus_off;
-            wait (is can_rx high) ~timeout:(bit_times 8) ~else_:[ plus8 (* rule 6 *); goto Delimiter ];
-            receive can [ expect (ones 7) ~else_:[ error ]; expect vdd ~else_:[ goto Overload ] ];
-            goto Intermission ]
+          [ branch transmitted [ goto Dominant ];
+            receive can [ expect gnd ~else_:[ goto Delimiter ] ];
+            rx_plus 8;
+            receive can [ expect (zero 7) ~else_:[ goto Delimiter ] ];
+            plus8;
+            goto Dominant ]
+      | Dominant (* rule 6: each 8 dominant bits after a flag cost 8 *) ->
+          [ check_bus_off; receive can [ expect (zero 8) ~else_:[ goto Delimiter ] ]; plus8; goto Dominant ]
+      | Overload -> [ send can [ dominant_flag ]; goto Dominant ]
+      | Delimiter (* its first recessive bit is read: 6 more; a dominant 8th is an overload *) ->
+          [ receive can [ expect (ones 6) ~else_:[ error ]; expect vdd ~else_:[ goto Overload ] ]; goto Intermission ]
       | Intermission ->
           [ receive can [ expect (ones 2) ~else_:[ goto Overload ] ];
             branch (passive &: transmitted) [ goto Suspended ];

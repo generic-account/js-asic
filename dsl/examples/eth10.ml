@@ -51,26 +51,25 @@ let%transaction transmit =
 
 let%var rx_length = bits 16 and rx_fcs_ok = bits 1
 let%to_host rx_bytes = bits 8
-let%to_host rx_status = bits 18 (* status(2), length; status 0 = good *)
+let%to_host rx_status = bits 18 (* status(2), length with the FCS; status 0 = good *)
 
 type rx_state = Listening
 
 let report status = seq [ push rx_status (of_int ~width:2 status @: rx_length); goto Listening ]
 
 (* Clock recovery may eat the first preamble bits, so the receiver hunts
-   for the last preamble octet and the SFD. A link pulse (at most 200 ns)
-   is not a frame: the line goes quiet again at once. A fragment ends the
-   receive wherever it stops, and is reported as short. *)
+   for the last preamble octet and the SFD. A link pulse ends the receive
+   before any SFD. A fragment ends it wherever it stops, and is reported
+   as short. The bytes pushed include the FCS. *)
 let%transaction receive_frames =
   [ machine Listening (function
       | Listening ->
           [ wait (~:carrier_lost);
-            hold (ns 450);
-            branch carrier_lost [ goto Listening ];
             receive eth ~hunt:(of_int ~width:16 0xD555)
               [ fcs ~ok:rx_fcs_ok [ stream_until rx_bytes carrier_lost ~count:rx_length ] ];
-            branch (rx_length >:. 1514) [ report 2 ];
-            branch (rx_length <:. 60) [ report 1 ];
+            branch (rx_length ==:. 0) [ goto Listening ] (* a link pulse or noise: no SFD *);
+            branch (rx_length >:. 1518) [ report 2 ];
+            branch (rx_length <:. 64) [ report 1 ];
             branch (~:rx_fcs_ok) [ report 3 ];
             report 0 ]) ]
 

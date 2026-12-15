@@ -309,6 +309,9 @@ let rec instant = function
   | [] -> ([], false)
   | (Send _ | Receive _ | Hold _ | Wait _ | Pop _ | Fail _) :: _ -> ([], true)
   | Goto s :: _ -> ([ s ], true)
+  | Machine { states; _ } :: rest ->
+      (* it takes time if no state of it can end it at once *)
+      if List.for_all (fun (_, b) -> snd (instant b)) states then ([], true) else instant rest
   | Branch (_, a, b) :: rest ->
       let ga, ta = instant a and gb, tb = instant b in
       if ta && tb then (ga @ gb, true) else let g, t = instant rest in (ga @ gb @ g, t)
@@ -434,16 +437,12 @@ let other_way ~sending =
 
 let arbitrates = exists_item (function Arbitration _ -> true | _ -> false)
 
-(* A stream_until is the last item of its frame, or of a crc that is. *)
-let rec until_last ~last ~in_crc l =
-  List.iteri
-    (fun i x ->
-      let last = last && i = List.length l - 1 in
-      match x with
-      | Stream_until { ch; _ } -> if not last then err "stream_until %s: only last in a frame, or in a crc that is" ch.chan_name
-      | Crc { over; _ } -> until_last ~last:(last && not in_crc) ~in_crc:true over
-      | x -> until_last ~last:false ~in_crc (sub_items x))
-    l
+(* A stream_until is the whole frame, or the whole of a crc that is. *)
+let until_alone = function
+  | [ Stream_until _ ] | [ Crc { over = [ Stream_until _ ]; _ } ] -> ()
+  | f ->
+      if List.exists (exists_item (function Stream_until _ -> true | _ -> false)) f then
+        err "stream_until: the only item of its frame, or of a crc that is"
 
 type ctx = {
   reads : bool; (* in a frame: this side reads the current item *)
@@ -529,7 +528,7 @@ and transfer u (l : line) f ~sending =
     | Some p -> add_pin u p
     | None -> err "%s: by_receiver, monitored and Timing.quanta need a line with both ~tx and ~rx" what);
   timing u l.timing;
-  until_last ~last:true ~in_crc:false f;
+  until_alone f;
   items u { reads = not sending; later = [] } f
 
 (* Each item sees what the rest of the list stores later. *)
