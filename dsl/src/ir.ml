@@ -41,66 +41,49 @@ and edge = Rise | Fall
 type bit_order = Msb_first | Lsb_first
 type byte_order = Big_endian | Little_endian
 type coding = Nrz | Nrzi | Manchester
-type on_loss = Stop | Listen
-type attrs = { bit_order : bit_order option; byte_order : byte_order option; coding : coding option }
 type length = Bytes of expr | Until of expr
 
 (* Frame items and steps share one type, so [branch], [fail] and [goto] serve both. *)
 type +'e line = {
   tx : pin option;
   rx : pin option;
-  line_attrs : attrs;
+  bit_order : bit_order;
+  byte_order : byte_order;
+  coding : coding;
   timing : line_timing;
   stretch : (time * 'e node list) option; (* Clocked with an open-drain clock *)
 }
 
 and +'e node =
   (* items *)
-  | Field : { x : expr; bytes : expr option } -> 'e node
-  | Expect : expr * 'e node list -> 'e node
-  | Reserved : expr -> 'e node
-  | Hunt : expr -> 'e node
-  | Frame : attrs * 'e node list -> 'e node
-  | Crc : {
-      width : int;
-      poly : int;
-      init : int;
-      xor_out : int;
-      attrs : attrs;
-      ok : expr;
-      over : 'e node list;
-    }
-      -> 'e node
-  | Stuffed : { after : int; over : 'e node list; else_ : 'e node list } -> 'e node
-  | By_receiver : 'e node list -> 'e node
-  | Monitored : { on_loss : on_loss; over : 'e node list; else_ : 'e node list } -> 'e node
-  | Skip : int -> 'e node
-  | Stream : {
-      ch : channel;
-      length : length;
-      max_bytes : int;
-      count : expr option;
-      else_ : 'e node list;
-    }
-      -> 'e node
+  | Field of { x : expr; bytes : expr option }
+  | Expect of expr * 'e node list
+  | Reserved of expr
+  | Hunt of expr
+  | Crc of { width : int; poly : int; init : int; xor_out : int; bit_order : bit_order option; ok : expr; over : 'e node list }
+  | Stuffed of { after : int; over : 'e node list; else_ : 'e node list }
+  | By_receiver of 'e node list
+  | Monitored of { over : 'e node list; else_ : 'e node list }
+  | Arbitration of { over : 'e node list; else_ : 'e node list }
+  | Skip of int
+  | Stream of { ch : channel; length : length; max_bytes : int; count : expr option; else_ : 'e node list }
   (* both *)
-  | Branch : expr * 'e node list * 'e node list -> 'e node
-  | Fail : 'e -> 'e node
-  | Goto : int -> 'e node (* a state of the nearest machine *)
-  | Goto_pending : Obj.t -> 'e node (* before its machine numbers it *)
+  | Branch of expr * 'e node list * 'e node list
+  | Fail of 'e
+  | Goto of int (* a state of the nearest machine *)
+  | Goto_pending of Obj.t (* before its machine numbers it *)
   (* steps *)
-  | Send : 'e line * 'e node list -> 'e node
-  | Receive : 'e line * 'e node list -> 'e node
-  | Drive : pin * level -> 'e node
-  | Assign : expr * expr -> 'e node
-  | Hold : time -> 'e node
-  | Wait : expr * time option * 'e node list -> 'e node
-  | Stay : 'e node
-  | Machine : { states : 'e node list list; on : (expr * int) list } -> 'e node (* starts in state 0 *)
-  | Catch : 'a node list * ('a -> 'e node list) -> 'e node
-  | Seq : 'e node list -> 'e node
-  | Pop : channel * expr -> 'e node
-  | Push : channel * expr -> 'e node
+  | Send of 'e line * 'e node list
+  | Receive of 'e line * 'e node list
+  | Drive of pin * level
+  | Assign of expr * expr
+  | Hold of time
+  | Wait of expr * time option * 'e node list
+  | Stay
+  | Machine of { states : 'e node list list; on : (expr * int) list } (* starts in state 0 *)
+  | Seq of 'e node list
+  | Pop of channel * expr
+  | Push of channel * expr
 
 type +'e transaction = { t_name : string; body : 'e node list }
 type +'e process = { p_name : string; transactions : 'e transaction list }

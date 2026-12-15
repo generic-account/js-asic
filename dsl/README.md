@@ -1,4 +1,4 @@
-# Protocol description DSL, v5
+# Protocol description DSL, v6
 
 An OCaml library (with a 40-line ppx) for describing wire protocols. Each
 description is built into an IR (`src/ir.ml`). The IR then feeds two
@@ -46,22 +46,23 @@ dune test --root .   # builds every program, prints summaries and the negative c
   a var; a param or expression there is a build error, so match with
   `branch` after receiving); `expect c ~else_:[..]` is a fixed value the
   reader checks; `reserved c` is a fixed value the reader ignores.
-- **`~else_`:** one label, always taking a list of steps; an error is the
-  step `fail Err`. No defaults on `send` / `receive`, and no `check`:
-  write `branch bad [ fail Err ]`.
+- **`~else_`:** one label, always taking a list of steps. No defaults on
+  `send` / `receive`, and no `check`: write `branch bad [ .. ]`.
 - **Control flow:** `machine start ~on:[ (cond, State) ] (function State ->
   [ ..; goto Next ] | ..)` over an ordinary OCaml variant. `goto` is the
   only loop; `~on` jumps from any state at any bit (I2C START/STOP, SPI
   chip select).
-- **Errors:** `catch [steps] ~on_error:(function ...)` around any group of
-  steps, each with its own error type. An uncaught `fail` ends the
-  transaction and reports to the host.
+- **Errors:** `fail Err` ends the transaction and reports `Err` to the
+  host. To recover instead, `goto` a state (there is no `catch`).
 - **Starting:** `receive` starts now (write `wait (falls rx)` before it);
   Ethernet uses `hunt pattern`.
 - **CRC and parity:** outcomes are values (`~ok:var`), checked explicitly,
   because CAN signals a CRC error only after the ACK delimiter.
 - **One frame description serves both `send` and `receive`;** parts that
   differ by side are function arguments.
+- **Arbitration** (CAN, I2C multi-controller) is the `arbitration` item: a
+  loser reads the rest of the frame as a receiver, so such a frame must
+  also be a valid received frame.
 
 ## Goals
 

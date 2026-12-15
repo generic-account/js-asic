@@ -56,37 +56,32 @@ let%transaction transmit =
 
 (* ---------------- Receive ---------------- *)
 
-type rx_error = Runt | Giant | Crc_error
-
 let%var rx = header_fields and rx_fcs_ok = bits 1
 let%to_host rx_payload = bits 8
-let%to_host rx_header = bits 114 (* status(2), dst, src, type; status 0 = good *)
+let%to_host rx_header = bits 130 (* status(2), length, dst, src, type; status 0 = good *)
 
-let report status = push rx_header (concat_msb [ of_int ~width:2 status; rx.dst; rx.src; rx.ethertype ])
-
-(* Clock recovery may eat the first preamble bits, so the receiver hunts
-   for the last preamble octet and the SFD. [rx.length] counts the payload
-   and the 4 FCS bytes, which also reach rx_payload. *)
 type rx_state = Listening
 
+let report status =
+  seq [ push rx_header (concat_msb [ of_int ~width:2 status; rx.length; rx.dst; rx.src; rx.ethertype ]); goto Listening ]
+
+(* Clock recovery may eat the first preamble bits, so the receiver hunts
+   for the last preamble octet and the SFD. A link pulse (100 ns) is not a
+   frame: the line goes quiet again at once. *)
 let%transaction receive_frames =
   [ machine Listening (function
       | Listening ->
           [ wait (~:carrier_lost);
-            catch
-              [ receive eth
-                  (mac_frame ~start:(hunt (of_int ~width:16 0x55D5)) ~ok:rx_fcs_ok ~dst:rx.dst ~src:rx.src
-                     ~ethertype:rx.ethertype
-                     (stream rx_payload (Until carrier_lost) ~max_bytes:1504 ~count:rx.length
-                        ~else_:[ fail Giant ]));
-                branch (rx.length <:. 50) [ fail Runt ];
-                branch (~:rx_fcs_ok) [ fail Crc_error ];
-                report 0 ]
-              ~on_error:(function
-                | Runt -> [ report 1 ]
-                | Giant -> [ report 2; wait carrier_lost ]
-                | Crc_error -> [ report 3 ]);
-            goto Listening ]) ]
+            hold (ns 300);
+            branch carrier_lost [ goto Listening ];
+            receive eth
+              (mac_frame ~start:(hunt (of_int ~width:16 0x55D5)) ~ok:rx_fcs_ok ~dst:rx.dst ~src:rx.src
+                 ~ethertype:rx.ethertype
+                 (stream rx_payload (Until carrier_lost) ~max_bytes:1500 ~count:rx.length
+                    ~else_:[ wait carrier_lost; report 2 ]));
+            branch (rx.length <:. 46) [ report 1 ];
+            branch (~:rx_fcs_ok) [ report 3 ];
+            report 0 ]) ]
 
 let%process eth_tx = [ transmit ]
 let%process eth_rx = [ receive_frames ]

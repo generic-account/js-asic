@@ -37,7 +37,7 @@ let write_frame =
   @ [ skip 1;
       by_receiver [ field ack ];
       skip 1;
-      branch (ack ==:. 0b001) [ parity Even ~ok:data_ok [ field wdata ] ] ]
+      branch (ack ==:. 0b001) [ parity Even ~ok:data_ok [ field wdata ]; reserved (zero 8) (* idle cycles *) ] ]
 
 (* Repeat the whole transfer while the target answers WAIT. *)
 type state = Try

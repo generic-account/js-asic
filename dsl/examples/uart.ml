@@ -3,8 +3,6 @@
    processes, so they run at the same time. *)
 open Protodsl.Proto
 
-type rx_error = Parity_error | Framing_error
-
 let%pin tx = output
 let%pin rx = input
 let%param baud_divisor = bits 16
@@ -14,28 +12,27 @@ let%var tx_byte = bits 8 and rx_byte = bits 8 and tx_ok = bits 1 and rx_ok = bit
 
 let uart = line ~tx ~rx ~bit_order:Lsb_first (Timing.period (cycles_of baud_divisor))
 
-let uart_frame ~ok data =
-  [ expect gnd ~else_:[ fail Framing_error ] (* start *);
+let uart_frame ~ok ~framing_error data =
+  [ expect gnd ~else_:framing_error (* start *);
     parity Even ~ok [ field data ];
-    expect vdd ~else_:[ fail Framing_error ] (* stop *) ]
+    expect vdd ~else_:framing_error (* stop *) ]
 
 type state = Next
 
+let report code = seq [ push rx_data (vdd @: of_int ~width:8 code); goto Next ]
+
 let%transaction send_bytes =
-  [ machine Next (function
-      | Next -> [ pop tx_data ~into:tx_byte; send uart (uart_frame ~ok:tx_ok tx_byte); goto Next ]) ]
+  [ drive tx high;
+    machine Next (function
+      | Next -> [ pop tx_data ~into:tx_byte; send uart (uart_frame ~ok:tx_ok ~framing_error:[] tx_byte); goto Next ]) ]
 
 let%transaction receive_bytes =
   [ machine Next (function
       | Next ->
           [ wait (falls rx);
-            catch
-              [ receive uart (uart_frame ~ok:rx_ok rx_byte);
-                branch (~:rx_ok) [ fail Parity_error ];
-                push rx_data (gnd @: rx_byte) ]
-              ~on_error:(function
-                | Parity_error -> [ push rx_data (vdd @: of_int ~width:8 1) ]
-                | Framing_error -> [ push rx_data (vdd @: of_int ~width:8 2) ]);
+            receive uart (uart_frame ~ok:rx_ok ~framing_error:[ report 2 ] rx_byte);
+            branch (~:rx_ok) [ report 1 ];
+            push rx_data (gnd @: rx_byte);
             goto Next ]) ]
 
 let%process transmitter = [ send_bytes ]

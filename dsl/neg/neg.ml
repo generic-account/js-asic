@@ -1,9 +1,9 @@
 (* Mistakes the build rejects, and the messages it gives. Exits non-zero if
    one is not caught.
    OCaml's types already reject, before this runs: a frame item used as a
-   step, driving an input pin or reading an output pin, [high] on an
-   open-drain pin, popping a to_host FIFO, a [catch] handler that misses
-   an error, and a [goto] to another machine's state. *)
+   step, driving an input pin or reading an output pin (also through a
+   coercion), [high] on an open-drain pin, popping a to_host FIFO, a [goto]
+   outside a machine or to another machine's state. *)
 open Protodsl.Proto
 
 let failures = ref 0
@@ -25,6 +25,9 @@ let%pin clk = output
 let%param p = bits 8
 let%var v = bits 8 and w = bits 8 and ok = bits 1 and n = bits 2
 let%from_host bytes_in = bits 8 and words_in = bits 16
+let%result r = bits 8
+let%pin od_clk = open_drain
+let%to_host bytes_out = bits 8
 let line_ = line ~tx ~rx (Timing.period (us 1))
 let rx_only = line ~rx (Timing.period (us 1))
 let proc name steps = Declare.process name [ Declare.transaction "t" steps ]
@@ -43,14 +46,22 @@ let () =
   expect_error "stream ~count too narrow" (fun () -> stream bytes_in (Bytes v) ~max_bytes:8 ~count:n);
   expect_error "send without ~tx" (fun () -> proc "s" [ send rx_only [ field v ] ]);
   expect_error "by_receiver without ~tx" (fun () -> proc "r" [ receive rx_only [ by_receiver [ field v ] ] ]);
+  expect_error "stream Until on send" (fun () -> proc "u" [ send line_ [ stream bytes_in (Until ok) ~max_bytes:4 ] ]);
+  expect_error "crc over a skip" (fun () -> crc ~ok ~width:8 ~poly:7 [ skip 1 ]);
+  expect_error "timed ~else_ between bits" (fun () ->
+      proc "tb" [ receive line_ [ expect vdd ~else_:[ hold (us 1) ]; field v ] ]);
+  expect_error "arbitration frame not receivable" (fun () ->
+      proc "ar" [ send line_ [ arbitration ~else_:[] [ field p ] ] ]);
   (* steps *)
+  expect_error "store into one var twice" (fun () -> (v @: v) := zero 16);
+  expect_error "wait gnd without timeout" (fun () -> wait gnd);
+  expect_error "function as a machine state" (fun () -> machine (fun () -> 0) (fun _ -> [ goto (fun () -> 1) ]));
   expect_error "assigning a param" (fun () -> proc "c" [ p := v ]);
   expect_error "width mismatch" (fun () -> proc "d" [ v := ok ]);
   expect_error "pop width mismatch" (fun () -> pop words_in ~into:v);
   expect_error "multi-bit condition" (fun () -> proc "f" [ branch v [ v := w ] ]);
   expect_error "Hardcaml width check" (fun () -> proc "g" [ v := v +: ok ]);
   expect_error "wait ~else_ without ~timeout" (fun () -> wait ok ~else_:[ v := w ]);
-  expect_error "goto outside a machine" (fun () -> proc "i" [ goto A ]);
   expect_error "stay without ~on" (fun () -> proc "j" [ machine A (function A -> [ stay ]) ]);
   (* timing *)
   expect_error "negative time" (fun () -> ns (-1));
@@ -59,7 +70,13 @@ let () =
       Timing.clocked clk ~t_low:(ns 10) ~t_high:(ns 10) ~t_setup:(ns 8) ~t_hold:(ns 8));
   expect_error "stretch on a push-pull clock" (fun () ->
       line ~tx ~stretch:(ms 1)
-        (Timing.clocked clk ~t_low:(ns 10) ~t_high:(ns 10) ~t_setup:(ns 1) ~t_hold:(ns 1)));
+        (Timing.clocked clk ~t_low:(ns 100) ~t_high:(ns 100) ~t_setup:(ns 10) ~t_hold:(ns 10)));
+  expect_error "clock is also the data pin" (fun () ->
+      line ~tx:clk (Timing.clocked clk ~t_low:(ns 100) ~t_high:(ns 100) ~t_setup:(ns 10) ~t_hold:(ns 10)));
+  expect_error "setup in cycles > t_low in ns" (fun () ->
+      Timing.clocked clk ~t_low:(ns 100) ~t_high:(ns 100) ~t_setup:(cycles 100) ~t_hold:(ns 0));
+  expect_error "bit_times of a clocked line" (fun () ->
+      bit_times (line ~rx (Timing.clocked_by ~sample:Rise bus)) 3);
   (* programs *)
   let sender = proc "sender" [ send line_ [ field v ] ] in
   let other = proc "other" [ send line_ [ field w ] ] in
@@ -74,15 +91,35 @@ let () =
       Declare.program "y" (chip [ place sender [ tx => uo 0 ]; place user_of_v [] ]));
   expect_error "FIFO used by two processes" (fun () ->
       Declare.program "y2" (chip [ place (popper "1" v) []; place (popper "2" w) [] ]));
+  let bus_driver = proc "bd" [ drive bus low ] in
   expect_error "tri_state over 3 drivers" (fun () ->
       Declare.program "z"
-        (chip ~share:[ (uo 0, tri_state) ]
-           [ place sender [ tx => uo 0 ]; place sender [ tx => uo 0 ]; place sender [ tx => uo 0 ] ]));
+        (chip ~share:[ (uio 0, tri_state) ]
+           [ place bus_driver [ bus => uio 0 ]; place bus_driver [ bus => uio 0 ]; place bus_driver [ bus => uio 0 ] ]));
   expect_error "share on an input pin" (fun () ->
       Declare.program "s1" (chip ~share:[ (ui 0, tri_state) ] [ place sender [ tx => uo 0 ] ]));
   expect_error "share on an undriven pin" (fun () ->
       Declare.program "s2" (chip ~share:[ (uo 5, tri_state) ] [ place sender [ tx => uo 0 ] ]));
   expect_error "pin_in on an output" (fun () -> pin_in (uo 0));
+  expect_error "two pins on one physical pin" (fun () ->
+      place (proc "tp" [ drive tx high; drive clk low ]) [ tx => uo 0; clk => uo 0 ]);
+  expect_error "one instance listed twice" (fun () ->
+      let i = place sender [ tx => uo 0 ] in
+      Declare.program "it" (chip [ i; i ]));
+  expect_error "result used by two processes" (fun () ->
+      Declare.program "rr" (chip [ place (proc "r1" [ r := w ]) []; place (proc "r2" [ r := v ]) [] ]));
+  expect_error "share reads its own pin" (fun () ->
+      Declare.program "loop"
+        (chip ~share:[ (uio 0, custom (fun _ -> { value = ~:(pin_in (uio 0)); enable = vdd; conflict = gnd })) ]
+           [ place bus_driver [ bus => uio 0 ] ]));
+  expect_error "wired_and over a push-pull pin" (fun () ->
+      Declare.program "wa" (chip ~share:[ (uo 0, wired_and) ] [ place sender [ tx => uo 0 ] ]));
+  expect_error "tri_state on a uo pin" (fun () ->
+      Declare.program "ts" (chip ~share:[ (uo 0, tri_state) ] [ place sender [ tx => uo 0 ] ]));
+  expect_error "share given twice" (fun () ->
+      Declare.program "s4"
+        (chip ~share:[ (uio 0, wired_and); (uio 0, wired_and) ] [ place bus_driver [ bus => uio 0 ] ]));
+  ignore (od_clk, bytes_out);
   expect_error "share reads a var" (fun () ->
       Declare.program "s3"
         (chip ~share:[ (uo 0, custom (fun _ -> { value = msb v; enable = vdd; conflict = gnd })) ]
