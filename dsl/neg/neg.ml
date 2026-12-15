@@ -82,6 +82,12 @@ let () =
             | _ -> [ send fast [ field v ] ]) ]);
   expect_error "a drive between grid transfers" (fun () ->
       proc "gd" [ send line_ [ field v ]; drive tx low; send line_ [ field w ] ]);
+  expect_error "wait on arithmetic" (fun () -> wait (v ==:. 3));
+  expect_error "watched condition, 5 inputs" (fun () ->
+      let p5 = List.init 5 (fun i -> Declare.pin (Printf.sprintf "p%d" i) input) in
+      wait (List.fold_left (fun c q -> c &: is q high) vdd p5));
+  expect_error "7 stable timers" (fun () ->
+      proc "tm" (List.init 7 (fun i -> wait (stable (is rx high) ~for_:(cycles (i + 1))))));
   expect_error "~depth on a var" (fun () -> Declare.var "d" (bits 8 ~depth:4));
   expect_error "stream past the FIFO's depth" (fun () -> stream bytes_in ~bytes:(of_int ~width:8 17));
   expect_error "stream with an arbitration" (fun () ->

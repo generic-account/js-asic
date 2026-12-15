@@ -92,7 +92,14 @@ val low : [> `Low ] level
 val high : [> `High ] level
 val released : [> `Released ] level
 
-(** {1 Conditions} 1-bit expressions; combine with [&:], [|:], [~:]. *)
+(** {1 Conditions} 1-bit expressions; combine with [&:], [|:], [~:].
+
+    {b Watched conditions} ([wait], [~on], [stable], [stream_until]) are
+    checked every cycle by the engine's condition unit, not its ALU. They
+    combine at most 4 inputs (pins, [rises], [falls], [has_data],
+    [stable] and 1-bit vars) with [&:], [|:], [^:] and [~:]; store
+    anything else into a 1-bit var first. A process has at most 6
+    [stable] timers. (The 4 and 6 are placeholders for the hardware.) *)
 
 val is : [> `Read ] pin -> [< `Low | `High ] level -> t
 val rises : [> `Read ] pin -> t

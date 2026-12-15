@@ -116,7 +116,28 @@ let released = Released
 let is p l = mk (Is (p, l)) 1
 let rises p = mk (Rises p) 1
 let falls p = mk (Falls p) 1
-let stable c ~for_ = one_bit "stable" c; at_least 1 "stable ~for_" for_; mk (Stable (c, for_)) 1
+(* A watched condition: what the engine's condition unit checks every
+   cycle. Pins, edges, has_data, stable timers and 1-bit registers,
+   combined with &: |: ^: ~:, at most 4 of them. *)
+let max_inputs = 4
+let max_timers = 6
+
+let watched what c =
+  one_bit what c;
+  let rec inputs x =
+    match x.e with
+    | Op (("&:" | "|:" | "^:" | "~:"), l) -> List.concat_map inputs l
+    | Const _ -> []
+    | Is _ | Rises _ | Falls _ | Has_data _ | Stable _ -> [ x ]
+    | Reg _ when x.width = 1 -> [ x ]
+    | _ ->
+        err "%s %s: a watched condition is pins, edges, has_data, stable and 1-bit vars with &: |: ^: ~: (store anything else in a 1-bit var first)"
+          what (show x)
+  in
+  let n = List.length (List.sort_uniq compare (inputs c)) in
+  if n > max_inputs then err "%s %s: %d inputs; a watched condition has at most %d" what (show c) n max_inputs
+
+let stable c ~for_ = watched "stable" c; at_least 1 "stable ~for_" for_; mk (Stable (c, for_)) 1
 
 type 'dir channel = Ir.channel
 
@@ -221,7 +242,7 @@ let stream ?(bytes = vdd) ch =
 
 let stream_until ~count ch until =
   bytes_only "stream_until" ch;
-  one_bit "stream_until" until;
+  watched "stream_until" until;
   [ Stream_until { ch; until; count } ]
 
 let has_skip = exists_item (function Skip _ -> true | _ -> false)
@@ -294,7 +315,7 @@ let drive p l = [ Drive (p, l) ]
 let hold t = at_least 1 "hold" t; [ Hold t ]
 
 let wait ?timeout ?(else_ = []) c =
-  one_bit "wait" c;
+  watched "wait" c;
   (match (timeout, else_) with None, _ :: _ -> err "wait ~else_ needs ~timeout" | _ -> ());
   Option.iter (at_least 1 "wait ~timeout") timeout;
   if timeout = None && const_value c = Some 0 then err "wait gnd waits forever";
@@ -335,7 +356,7 @@ let machine ?(on = []) start f =
   in
   let start = index "machine states" start in
   visit start;
-  let on = List.map (fun (c, s) -> one_bit "machine ~on" c; let i = index "machine states" s in visit i; (c, i)) on in
+  let on = List.map (fun (c, s) -> watched "machine ~on" c; let i = index "machine states" s in visit i; (c, i)) on in
   let states = List.rev !states in
   let rec loop path i =
     if List.mem i path then err "machine: a loop of states with no step that takes time (add a wait or hold)";
@@ -477,6 +498,7 @@ type uses = {
   mutable chans : Ir.channel list;
   mutable errors : int; (* distinct errors that can reach the host *)
   mutable fails : int list; (* those of the transaction being checked *)
+  mutable timers : Ir.expr list; (* distinct stable conditions *)
 }
 
 let add_pin u (p : Ir.pin) = if not (List.exists (fun (q : Ir.pin) -> q.pin_id = p.pin_id) u.pins) then u.pins <- p :: u.pins
@@ -487,7 +509,7 @@ let rec expr u x =
   | Reg (k, n, i) -> if not (List.mem (k, n, i) u.regs) then u.regs <- (k, n, i) :: u.regs
   | Is (p, _) | Rises p | Falls p -> add_pin u p
   | Has_data c -> add_chan u c
-  | Stable (c, t) -> expr u c; time u t
+  | Stable (c, t) -> if not (List.mem x u.timers) then u.timers <- x :: u.timers; expr u c; time u t
   | Op (_, l) | Concat l -> List.iter (expr u) l
   | Mux (s, l) -> List.iter (expr u) (s :: l)
   | Select (a, _, _) -> expr u a
@@ -638,7 +660,7 @@ and items u c = function
   | x :: rest -> check u { c with later = List.concat_map (stored ~reads:c.reads) rest @ c.later } x; items u c rest
 
 let uses_of (p : process) =
-  let u = { pins = []; regs = []; chans = []; errors = 0; fails = [] } in
+  let u = { pins = []; regs = []; chans = []; errors = 0; fails = []; timers = [] } in
   List.iter
     (fun (t : transaction) ->
       u.fails <- [];
@@ -832,7 +854,9 @@ module Declare = struct
 
   let process name ts =
     let p = { p_name = name; transactions = ts } in
-    ignore (uses_of p);
+    let u = uses_of p in
+    let n = List.length u.timers in
+    if n > max_timers then err "process %s: %d stable timers; an engine has %d" name n max_timers;
     p
 
   let program = program
