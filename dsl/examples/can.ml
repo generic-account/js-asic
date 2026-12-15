@@ -11,9 +11,10 @@ open Protodsl.Proto
 let%pin can_tx = output
 let%pin can_rx = input
 
-(* 20 quanta of 100 ns = 2 us per bit; sample point at 80 %, which
-   leaves the steps after a bit 24 cycles before the next one. *)
-let can = line ~tx:can_tx ~rx:can_rx (Timing.quanta ~quantum:(ns 100) ~before:15 ~after:4 ~sjw:3)
+(* 20 quanta of 100 ns = 2 us per bit; sample point at 75 %. A resync
+   may shorten [after] by sjw quanta, so the steps after a bit get
+   (after - sjw) quanta = 24 cycles before the next one. *)
+let can = line ~tx:can_tx ~rx:can_rx (Timing.quanta ~quantum:(ns 100) ~before:14 ~after:5 ~sjw:1)
 let bit_times n = us (2 * n)
 
 (* The frame we send, or read (also after losing arbitration). [bit12]
@@ -47,6 +48,10 @@ let dominant_flag = monitored ~else_:[ plus8; goto Error_flag ] [ reserved (zero
 let nack = seq [ branch (~:passive) [ tx_errors := tx_errors +:. 8 ]; goto Error_flag ]
 let check_bus_off = branch bus_off [ recovered := zero 8; goto Recovering ]
 
+(* Our frame into the frame vars, ready to send; we read the ACK slot as
+   if our CRC matched. *)
+let load = seq [ packed := queued; bit12 := mux2 ide vdd rtr; crc_ok := vdd ]
+
 (* SOF to the ACK delimiter, for both sides. A CRC error is signalled
    after the ACK delimiter, so the receiver tests [crc_ok] then. *)
 let frame_bits =
@@ -75,12 +80,10 @@ let%transaction node =
           [ wait (is can_rx low |: pending |: has_data tx_queue);
             branch (is can_rx low) [ goto Receiving ];
             branch (~:pending) [ pop tx_queue ~into:queued; pending := vdd ];
+            load;
             goto Sending ]
       | Sending ->
-          [ packed := queued;
-            bit12 := mux2 ide vdd rtr;
-            crc_ok := vdd (* we read the ACK slot as if our CRC matched *);
-            send can frame_bits;
+          [ send can frame_bits;
             branch (~:transmitted) [ goto Received ] (* lost arbitration: the vars hold the winner's frame *);
             send can [ monitored ~else_:[ error ] [ reserved (ones 7) (* EOF *) ] ];
             pending := gnd;
@@ -116,6 +119,7 @@ let%transaction node =
       | Intermission ->
           [ receive can [ expect (ones 2) ~else_:[ goto Overload ] ];
             branch (passive &: transmitted) [ goto Suspended ];
+            branch pending [ load ] (* ahead of a SOF in bit 3 *);
             wait (is can_rx low) ~timeout:(bit_times 1) ~else_:[ goto Idle ];
             branch pending [ goto Sending ] (* a SOF in bit 3: ours too, if one is waiting *);
             goto Receiving ]

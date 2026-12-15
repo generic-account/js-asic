@@ -29,12 +29,13 @@ type tx_error = Bad_length | Excessive_collisions
 let%from_host tx_length = bits 16 and tx_bytes = bits 8 ~depth:2048
 let%param seed = bits 16 (* not 0; different on every node, e.g. from the MAC address *)
 let%var length = bits 16 and collided = bits 1 and attempts = bits 5 and mask = bits 10 and random = bits 16
-let%var slots = bits 10
+let%var slots = bits 10 and elapsed = bits 10
 
 (* Someone else on the wire: activity longer than a link pulse. While we
    send, that is a collision (we do not hear ourselves). *)
 let busy = stable (~:carrier_lost) ~for_:(ns 450)
 let quiet = stable carrier_lost ~for_:(ns 9600) (* and for the inter-packet gap *)
+let clear = stable (~:busy) ~for_:(ns 6400) (* no collision during the preamble *)
 
 let preamble = of_int ~width:8 0xD5 @: of_int ~width:56 0x55555555555555 (* bit 0 goes first *)
 let link_pulse = seq [ drive td_en high; hold (ns 100); drive td_en low ] (* td idles high *)
@@ -57,10 +58,12 @@ let%transaction transmit =
             collided := gnd;
             drive td_en high;
             send eth [ reserved preamble ] (* finished even after a collision (4.2.3.2.4) *);
-            machine Frame ~on:[ (busy, Collided) ] (function
-              | Frame -> [ branch busy [ goto Collided ]; send eth [ fcs [ stream tx_bytes ~bytes:length ] ] ]
-              | Collided -> [ collided := vdd ]);
-            branch collided [ send eth [ reserved (ones 32) (* jam *) ] ];
+            machine Frame ~on:[ (busy &: ~:collided, Collided) ] (function
+              | Frame -> [ branch (~:clear) [ goto Collided ]; send eth [ fcs [ stream tx_bytes ~bytes:length ] ] ]
+              | Collided ->
+                  [ collided := vdd;
+                    hold (cycles 1) (* the jam starts its own bit grid *);
+                    send eth [ reserved (ones 32) ] ]);
             hold (ns 250) (* TP_IDL: td idles high *);
             drive td_en low;
             hold (ns 9600) (* inter-packet gap *);
@@ -73,12 +76,13 @@ let%transaction transmit =
             (* 11 LFSR steps at once (taps 16, 14, 13, 11): every bit of r is new *)
             random := random.:[4, 0] @: (random.:[15, 5] ^: random.:[13, 3] ^: random.:[12, 2] ^: random.:[10, 0]);
             slots := random.:[9, 0] &: mask;
+            elapsed := zero 10;
             goto Slots ]
       | Slots (* link pulses go on meanwhile: one every 256 slots, about 13 ms *) ->
-          [ branch (slots ==:. 0) [ goto Sending ];
+          [ branch (elapsed ==: slots) [ goto Sending ];
             hold (ns 51200) (* a slot: 512 bits *);
-            slots := slots -:. 1;
-            branch (slots.:[7, 0] ==:. 0) [ link_pulse ];
+            elapsed := elapsed +:. 1;
+            branch ((elapsed.:[7, 0] ==:. 0) &: (elapsed <>: slots)) [ link_pulse ];
             goto Slots ]) ]
 
 (* ---------------- Receive ---------------- *)

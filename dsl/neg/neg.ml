@@ -71,6 +71,17 @@ let () =
   expect_error "steps too slow for the next bit" (fun () ->
       let fast = line ~tx ~rx (Timing.period (cycles 4)) in
       proc "g" [ receive fast [ field v ]; v := v +:. 1; w := w +:. 1; receive fast [ field w ] ]);
+  expect_error "slow steps after a machine ends" (fun () ->
+      let fast = line ~tx ~rx (Timing.period (cycles 4)) in
+      proc "gm" [ receive fast [ field v ]; machine 0 (fun _ -> [ v := v +:. 1; w := w +:. 1 ]); receive fast [ field w ] ]);
+  expect_error "slow steps in an ~else_" (fun () ->
+      let fast = line ~tx ~rx (Timing.period (cycles 4)) in
+      proc "ge"
+        [ machine 0 (function
+            | 0 -> [ receive fast [ expect vdd ~else_:[ v := v +:. 1; w := w +:. 1; goto 1 ] ]; goto 0 ]
+            | _ -> [ send fast [ field v ] ]) ]);
+  expect_error "a drive between grid transfers" (fun () ->
+      proc "gd" [ send line_ [ field v ]; drive tx low; send line_ [ field w ] ]);
   expect_error "~depth on a var" (fun () -> Declare.var "d" (bits 8 ~depth:4));
   expect_error "stream past the FIFO's depth" (fun () -> stream bytes_in ~bytes:(of_int ~width:8 17));
   expect_error "stream with an arbitration" (fun () ->

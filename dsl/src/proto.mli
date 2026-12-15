@@ -1,4 +1,4 @@
-(** Protocol descriptions, v12. Start a file with [open Protodsl.Proto].
+(** Protocol descriptions, v13. Start a file with [open Protodsl.Proto].
 
     {b Declare, then use.} Everything with a name is a top-level [let%kind]:
     {v
@@ -46,12 +46,13 @@ val bits : ?depth:int -> int -> width
     a bit rounds down). A step that takes time takes at least 1 cycle.
     The steps between two such steps run one after another, from the cycle
     after the first ends (a transfer: see Lines), each for a fixed time:
-    - [x := e], [push]: 1 cycle per 16 bits stored, plus 1 per operator in
-      [e] per 16 bits of its widest operand (selecting and concatenating
-      are free);
-    - [branch c]: 1 cycle, plus the operators in [c];
+    - [x := e], [push]: 1 cycle per 16 bits stored, plus the cost of [e];
+    - [branch c]: 1 cycle, plus the cost of [c];
     - [drive], [goto]: 1 cycle; [fail]: none.
-    A drive reaches the pin in its last cycle. The second timed step starts
+    An expression costs 1 cycle per operator, select or concatenation per
+    16 bits of its widest input (an n-way [mux]: n - 1 of them; [~:] is
+    free; a multiply is a build error in a step); storing into a
+    concatenation costs each var's 16-bit words. A drive reaches the pin in its last cycle. The second timed step starts
     when they are done. A [wait] ends, and an [~on] fires, 1 cycle after
     the engine sees its condition hold. Every read of a pin (a condition,
     an edge, a bit, a clock edge) sees its level 2 cycles earlier
@@ -110,7 +111,7 @@ val stable : t -> for_:time -> t
 type +'dir channel
 
 val has_data : [ `From_host ] channel -> t
-(** Holds a word that no [pop] or [stream] has read. *)
+(** Holds a word not yet removed. *)
 
 (** {1 Nodes} *)
 
@@ -134,14 +135,19 @@ type no_machine
     losing [arbitration]), and when a transfer ends or is cut off. A clock
     we drive is left low.
 
-    {b When a transfer starts, reads and ends.} The steps after a transfer
-    start at its last read; a timed step after it starts no earlier than
-    its end. A transfer starts at once, except that one following another
-    on the same line (same tx, rx and timing) with only steps that take no
-    time between them continues its bit grid: it starts at the next bit,
-    tx does not go idle between them, and the steps between must be done
-    by its first drive or read (a build error where the bit time is a
-    constant; on a clock we drive, the clock waits for them).
+    {b When a transfer starts, reads and ends.} The steps after a transfer,
+    or after an item's [~else_] fires, start in the cycle after the read
+    point of its last bit (whoever reads it); a [drive] or a timed step
+    among them waits for the transfer's end. A transfer starts at once,
+    except that one following another on the same line (same tx, rx and
+    timing) with only steps that take no time between them, and that was
+    not cut off by [~on] or the host, continues its bit grid: it starts at
+    the next bit and tx does not go idle between them. Its first bit must
+    start after the steps are done (a build error where the bit time is a
+    constant, counting the shortest bit a resync allows; so is a [drive]
+    between them); if they are late,
+    the grid slips: the next bit starts when they are done (on a clock we
+    drive, the clock stays low until then).
     - [Timing.period p]: each bit lasts [p] and is read in its middle. A
       receive ends at its last read, a send at the end of its last bit.
     - [Timing.quanta]: as [period], read at the sample point; a transfer
@@ -213,7 +219,7 @@ val line :
     An item's [~else_] runs only on the side that reads it ([send] and
     [receive] drop the others, unless the frame has an [arbitration]): the
     transfer ends as if the bit that set it off were its
-    last, then its steps run. They must end in [fail] or [goto]. If one
+    last, and its steps run (see Lines for when). They must end in [fail] or [goto]. If one
     bit sets off several, the innermost runs.
 
     A test in a frame ([branch], [~bytes]) may not use a var that this
@@ -235,8 +241,9 @@ val stream : ?bytes:t -> _ channel -> ('s, 'e) item
     due (beyond the FIFO's depth it finds none), and removes the bytes it
     read once the frame's last bit is read. If the transaction leaves the
     frame before that (by [~on], an [~else_], [fail] or the host), they
-    stay, to be sent again. The reader pushes to a [to_host] one. Not in a
-    frame with an [arbitration]. *)
+    stay, unread again, to be sent again ([pop] takes the oldest word not
+    removed). The reader pushes to a [to_host] one. Not in a frame with an
+    [arbitration]. *)
 
 val stream_until : count:t -> [ `To_host ] channel -> t -> ('s, 'e) item
 (** [stream_until ch c ~count]: receive only, the only item of its frame

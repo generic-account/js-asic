@@ -215,7 +215,7 @@ let stream ?(bytes = vdd) ch =
   bytes_only "stream" ch;
   if width bytes = 0 then err "stream ~bytes: 0 bits";
   (match const_value bytes with
-  | Some k when k > ch.chan_depth -> err "stream %s ~bytes:%d: the FIFO holds %d" ch.chan_name k ch.chan_depth
+  | Some k when (not ch.to_host) && k > ch.chan_depth -> err "stream %s ~bytes:%d: the FIFO holds %d" ch.chan_name k ch.chan_depth
   | _ -> ());
   [ Stream { ch; bytes } ]
 
@@ -377,72 +377,92 @@ let ( := ) dst x =
 let chunks w = (w + 15) / 16
 let widest l = List.fold_left (fun m (y : Ir.expr) -> max m y.width) 0 l
 
-(* Cycles for the operators in [x]. *)
+(* Cycles for the operators in [x]: 1 per operator, select or
+   concatenation per 16 bits of its widest input; [~:] is free. *)
 let rec ops x =
   let sum l = List.fold_left (fun s y -> s + ops y) 0 l in
   match x.e with
-  | Op (_, l) -> chunks (widest l) + sum l
-  | Mux (s, l) -> chunks (widest l) + sum (s :: l)
-  | Select (a, _, _) -> ops a
-  | Concat l -> sum l
+  | Op (("*:" | "*+"), _) -> err "%s: a multiply is not done in a step" (show x)
+  | Op ("~:", [ a ]) -> ops a
+  | Op (_, l) | Concat l -> chunks (widest l) + sum l
+  | Mux (s, l) -> ((List.length l - 1) * chunks (widest l)) + sum (s :: l)
+  | Select (a, _, _) -> chunks a.width + ops a
   | _ -> 0
 
-(* Each path from here to the next step that takes time: its cycles, and that step. *)
-let rec runs states cost = function
-  | [] -> [ (cost, None) ]
-  | Machine { start; states = inner; _ } :: _ -> runs inner cost (List.assoc start inner)
-  | ((Send _ | Receive _ | Hold _ | Wait _ | Pop _) as t) :: _ -> [ (cost, Some t) ]
+(* Cycles to store into [d]: per register, 1 per 16 bits. *)
+let rec stores d = match d.e with Concat l -> List.fold_left (fun s y -> s + stores y) 0 l | _ -> chunks d.width
+
+(* Each path from here to the next step that takes time: its cycles,
+   whether it drives a pin, and that step. [outer]: where each enclosing
+   machine goes on when it ends. *)
+let rec runs (states, outer) cost drove = function
+  | [] -> (
+      match outer with [] -> [ (cost, drove, None) ] | (st, l) :: o -> runs (st, o) cost drove l)
+  | Machine { start; states = inner; _ } :: rest ->
+      runs (inner, (states, rest) :: outer) cost drove (List.assoc start inner)
+  | ((Send _ | Receive _ | Hold _ | Wait _ | Pop _) as t) :: _ -> [ (cost, drove, Some t) ]
   | Fail _ :: _ -> []
-  | Goto s :: _ -> runs states (cost + 1) (List.assoc s states)
+  | Goto s :: _ -> runs (states, outer) (cost + 1) drove (List.assoc s states)
   | Branch (c, a, b) :: rest ->
       let k = cost + 1 + ops c in
-      runs states k (a @ rest) @ runs states k (b @ rest)
-  | Assign (d, x) :: rest -> runs states (cost + chunks d.width + ops x) rest
-  | Push (_, x) :: rest -> runs states (cost + chunks x.width + ops x) rest
-  | Drive _ :: rest -> runs states (cost + 1) rest
-  | _ :: rest -> runs states cost rest
+      runs (states, outer) k drove (a @ rest) @ runs (states, outer) k drove (b @ rest)
+  | Assign (d, x) :: rest -> runs (states, outer) (cost + stores d + ops x) drove rest
+  | Push (_, x) :: rest -> runs (states, outer) (cost + chunks x.width + ops x) drove rest
+  | Drive _ :: rest -> runs (states, outer) (cost + 1) true rest
+  | _ :: rest -> runs (states, outer) cost drove rest
 
-(* Cycles from a transfer's last read to the next bit's first drive or read. *)
-let slack (l : line) next =
-  let drives = match next with Send _ | Receive (_, _, By_receiver _ :: _) -> true | _ -> false in
+(* Cycles from a bit's read point to the next bit's start, at the
+   earliest (a resync may shorten the bit by sjw quanta). *)
+let slack (l : line) =
   match l.timing with
-  | Period (Cycles p) -> Some (if drives then p - (p / 2) else p)
-  | Quanta { quantum = Cycles q; before; after; _ } -> Some (q * if drives then after else after + 1 + before)
+  | Period (Cycles p) -> Some (p - if l.coding = Manchester then p * 3 / 4 else p / 2)
+  | Quanta { quantum = Cycles q; after; sjw; _ } -> Some (q * (after - sjw))
   | _ -> None
+
+(* The ~else_ step lists in a frame. *)
+let rec elses n =
+  (match n with Expect (_, e) | Stuffed { else_ = e; _ } | Monitored { else_ = e; _ } -> [ e ] | _ -> [])
+  @ List.concat_map elses (sub_items n)
+
+let same_line (a : line) (b : line) = a.tx = b.tx && a.rx = b.rx && a.timing = b.timing
 
 (* The longest run of steps between two timed steps; a build error where
    a transfer continuing a grid would start late. *)
 let longest body =
   let open Stdlib in
   let worst = ref 0 in
-  let from states x rest =
+  let from ctx x l =
     List.iter
-      (fun (c, next) ->
+      (fun (c, drove, next) ->
         worst := max !worst c;
         match (x, next) with
-        | (Send (l, _) | Receive (l, _, _)), Some ((Send (l', _) | Receive (l', _, _)) as n) when l = l' -> (
-            match slack l n with
+        | (Send (a, _) | Receive (a, _, _)), Some ((Send (b, _) | Receive (b, _, _)) as n) when same_line a b -> (
+            let what = match n with Send _ -> "a send" | _ -> "a receive" in
+            if drove then err "%s continues a bit grid, but a drive comes before it, while the line is busy" what;
+            match slack a with
             | Some s when c >= s ->
-                err "%s continues a bit grid, but the steps before it take up to %d cycles; its first bit is due in %d"
-                  (match n with Send _ -> "a send" | _ -> "a receive") c s
+                err "%s continues a bit grid, but the steps before it take up to %d cycles; its first bit starts in %d" what c s
             | _ -> ())
         | _ -> ())
-      (runs states 0 rest)
+      (runs ctx 0 false l)
   in
-  let rec visit states k = function
+  let rec visit ((states, outer) as ctx) k = function
     | [] -> ()
     | x :: rest ->
         let k' = rest @ k in
         (match x with
-        | Send _ | Receive _ | Hold _ | Pop _ -> from states x k'
-        | Wait (_, _, e) -> from states x k'; from states x (e @ k'); visit states k' e
-        | Branch (_, a, b) -> visit states k' a; visit states k' b
-        | Machine { states = inner; _ } -> List.iter (fun (_, b) -> visit inner [] b) inner
+        | Send (_, f) | Receive (_, _, f) ->
+            from ctx x k';
+            List.iter (fun e -> from ctx x e; visit ctx k' e) (List.concat_map elses f)
+        | Hold _ | Pop _ -> from ctx x k'
+        | Wait (_, _, e) -> from ctx x k'; from ctx x (e @ k'); visit ctx k' e
+        | Branch (_, a, b) -> visit ctx k' a; visit ctx k' b
+        | Machine { states = inner; _ } -> List.iter (fun (_, b) -> visit (inner, (states, k') :: outer) [] b) inner
         | _ -> ());
-        visit states k rest
+        visit ctx k rest
   in
-  List.iter (fun (c, _) -> worst := max !worst c) (runs [] 0 body);
-  visit [] [] body;
+  List.iter (fun (c, _, _) -> worst := max !worst c) (runs ([], []) 0 false body);
+  visit ([], []) [] body;
   !worst
 
 (* ---------------- Checking a process ---------------- *)
