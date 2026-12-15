@@ -22,13 +22,14 @@ let carrier_lost = stable (is rd high) ~for_:(ns 200) |: stable (is rd low) ~for
 
 (* Per frame the host pushes its length (60..1514 bytes, without the FCS),
    then its bytes; tx_bytes holds a whole frame, so a collision can send
-   it again. An error ends the transaction; the host then empties tx_bytes
-   and starts it again. *)
+   it again. An error ends the transaction; the host then empties
+   tx_length and tx_bytes and starts it again. *)
 type tx_error = Bad_length | Excessive_collisions
 
-let%from_host tx_length = bits 16 and tx_bytes = bits 8
+let%from_host tx_length = bits 16 and tx_bytes = bits 8 ~depth:2048
 let%param seed = bits 16 (* not 0; different on every node, e.g. from the MAC address *)
 let%var length = bits 16 and collided = bits 1 and attempts = bits 5 and mask = bits 10 and random = bits 16
+let%var slots = bits 10
 
 (* Someone else on the wire: activity longer than a link pulse. While we
    send, that is a collision (we do not hear ourselves). *)
@@ -38,7 +39,7 @@ let quiet = stable carrier_lost ~for_:(ns 9600) (* and for the inter-packet gap 
 let preamble = of_int ~width:8 0xD5 @: of_int ~width:56 0x55555555555555 (* bit 0 goes first *)
 let link_pulse = seq [ drive td_en high; hold (ns 100); drive td_en low ] (* td idles high *)
 
-type tx_state = Idle | Sending | Backoff
+type tx_state = Idle | Sending | Backoff | Slots
 type frame_state = Frame | Jam
 
 let%transaction transmit =
@@ -52,11 +53,12 @@ let%transaction transmit =
             mask := zero 10;
             goto Sending ]
       | Sending ->
-          [ wait quiet;
+          [ wait quiet ~timeout:(ms 16) ~else_:[ link_pulse; goto Sending ];
             collided := gnd;
             drive td_en high;
+            send eth [ reserved preamble ] (* finished even after a collision (4.2.3.2.4) *);
             machine Frame ~on:[ (busy, Jam) ] (function
-              | Frame -> [ send eth [ reserved preamble; fcs [ stream tx_bytes ~bytes:length ] ] ]
+              | Frame -> [ branch busy [ goto Jam ]; send eth [ fcs [ stream tx_bytes ~bytes:length ] ] ]
               | Jam -> [ collided := vdd; send eth [ reserved (ones 32) ] ]);
             hold (ns 250) (* TP_IDL: td idles high *);
             drive td_en low;
@@ -68,8 +70,14 @@ let%transaction transmit =
             branch (attempts ==:. 16) [ fail Excessive_collisions ];
             mask := mux2 (msb mask) mask (mask.:[8, 0] @: vdd);
             random := random.:[14, 0] @: (bit random 15 ^: bit random 13 ^: bit random 12 ^: bit random 10);
-            hold (cycles_of ((random.:[9, 0] &: mask) *: of_int ~width:12 3072));
-            goto Sending ]) ]
+            slots := random.:[9, 0] &: mask;
+            goto Slots ]
+      | Slots (* link pulses go on meanwhile: one every 256 slots, about 13 ms *) ->
+          [ branch (slots ==:. 0) [ goto Sending ];
+            hold (ns 51200) (* a slot: 512 bits *);
+            slots := slots -:. 1;
+            branch (slots.:[7, 0] ==:. 0) [ link_pulse ];
+            goto Slots ]) ]
 
 (* ---------------- Receive ---------------- *)
 

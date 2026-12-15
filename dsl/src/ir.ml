@@ -6,7 +6,7 @@ type pin_kind = Input | Output | Open_drain | Inout
 type pin = { pin_name : string; pin_id : int; kind : pin_kind }
 type level = Low | High | Released
 type phys = Ui of int | Uo of int | Uio of int (* Tiny Tapeout pin banks *)
-type channel = { chan_name : string; chan_id : int; chan_width : int; to_host : bool }
+type channel = { chan_name : string; chan_id : int; chan_width : int; chan_depth : int; to_host : bool }
 type reg = Param | Result | Var
 
 type time = Cycles of int | Cycles_of of expr

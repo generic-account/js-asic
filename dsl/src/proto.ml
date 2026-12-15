@@ -67,9 +67,12 @@ end
 
 include (Hardcaml.Comb.Make (Prims) : Hardcaml.Comb.S with type t := t)
 
-type width = int
+type width = { n : int; depth : int option }
 
-let bits n = if n <= 0 then err "bits %d: a width is at least 1" n else n
+let bits ?depth n =
+  if n <= 0 then err "bits %d: a width is at least 1" n;
+  Option.iter (fun d -> if d < 1 then err "bits ~depth:%d: at least 1 word" d) depth;
+  { n; depth }
 let id = ref 0
 let reg kind name w = incr id; mk (Reg (kind, name, !id)) w
 let const_value x = match x.e with Const b when String.length b < 62 -> Some (int_of_string ("0b" ^ b)) | _ -> None
@@ -211,6 +214,9 @@ let bytes_only what (ch : Ir.channel) = if ch.chan_width <> 8 then err "%s %s: a
 let stream ?(bytes = vdd) ch =
   bytes_only "stream" ch;
   if width bytes = 0 then err "stream ~bytes: 0 bits";
+  (match const_value bytes with
+  | Some k when k > ch.chan_depth -> err "stream %s ~bytes:%d: the FIFO holds %d" ch.chan_name k ch.chan_depth
+  | _ -> ());
   [ Stream { ch; bytes } ]
 
 let stream_until ~count ch until =
@@ -278,6 +284,8 @@ let frame what ~reads f =
       let arbitrations = List.fold_left (fun k x -> k + count x) 0 f in
       if arbitrations > 1 then err "%s: more than one arbitration" what;
       (* after losing arbitration a sender reads too *)
+      if arbitrations = 1 && List.exists (exists_item (function Stream _ -> true | _ -> false)) f then
+        err "%s: a stream in a frame with an arbitration" what;
       if arbitrations = 1 && not reads then f else List.map (strip ~reads) f
 
 let send l f = [ Send (l, frame "send" ~reads:false f) ]
@@ -714,10 +722,14 @@ type program = Ir.program
 module Declare = struct
   let fresh () = incr id; !id
   let pin name kind = { pin_name = name; pin_id = fresh (); kind }
-  let param = reg Param
-  let result = reg Result
-  let var = reg Var
-  let chan to_host name w = { chan_name = name; chan_id = fresh (); chan_width = w; to_host }
+  let register kind name w =
+    if w.depth <> None then err "%s: ~depth is for a host FIFO" name;
+    reg kind name w.n
+  let param = register Param
+  let result = register Result
+  let var = register Var
+  let chan to_host name w =
+    { chan_name = name; chan_id = fresh (); chan_width = w.n; chan_depth = Option.value w.depth ~default:16; to_host }
   let from_host = chan false
   let to_host = chan true
   let transaction name body = { t_name = name; body = flat body }

@@ -6,7 +6,7 @@
       let%param device = bits 7                (* host -> chip; written while idle *)
       let%result value = bits 8                (* chip -> host, the transaction's answer *)
       let%var rx_byte = bits 8 and n = bits 4  (* a register: 0 at reset, then kept until assigned *)
-      let%from_host tx_data = bits 8           (* host FIFOs *)
+      let%from_host tx_data = bits 8           (* host FIFOs; bits 8 ~depth:n for n words *)
       let%to_host rx_data = bits 9
       let%transaction read = [ <steps> ]       (* the host starts it *)
       let%process controller = [ read; write ] (* one engine; one transaction at a time *)
@@ -39,7 +39,8 @@ include Hardcaml.Comb.S with type t := t
 
 type width
 
-val bits : int -> width
+val bits : ?depth:int -> int -> width
+(** [bits 8 ~depth:2048]: a host FIFO of 2048 8-bit words (default 16). *)
 
 (** {1 Time} Exact counts of 60 MHz cycles ([ns] rounds up; a fraction of
     a bit rounds down). A step that takes time takes at least 1 cycle
@@ -221,9 +222,11 @@ val skip : int -> ('s, 'e) item
 val stream : ?bytes:t -> _ channel -> ('s, 'e) item
 (** [bytes] bytes (default 1) straight from / to a host FIFO of bytes. The
     sender reads each byte from a [from_host] FIFO when its first bit is
-    due, and removes the bytes it read when the transfer ends; a transfer
-    cut off (by [~on] or an [~else_]) leaves them there, to be sent again.
-    The reader pushes to a [to_host] one. *)
+    due (beyond the FIFO's depth it finds none), and removes the bytes it
+    read once the frame's last bit is read. If the transaction leaves the
+    frame before that (by [~on], an [~else_], [fail] or the host), they
+    stay, to be sent again. The reader pushes to a [to_host] one. Not in a
+    frame with an [arbitration]. *)
 
 val stream_until : count:t -> [ `To_host ] channel -> t -> ('s, 'e) item
 (** [stream_until ch c ~count]: receive only, the only item of its frame
