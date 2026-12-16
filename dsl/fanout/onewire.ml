@@ -26,11 +26,11 @@ let%pin spu = output
    less than 15 us, 2 us: the device lets go then). *)
 let standard =
   line ~tx:dq ~rx:dq ~bit_order:Lsb_first
-    (Timing.pulses ~zero:[ (low, us 60); (released, us 10) ] ~one:[ (low, us 6); (released, us 64) ] ~read:(ns 14_900))
+    (Timing.pulses ~zero:[ (low, us 60); (released, us 10) ] ~one:[ (low, us 6); (released, us 64) ] ~read:(ns 14_900) ())
 
 let overdrive =
   line ~tx:dq ~rx:dq ~bit_order:Lsb_first
-    (Timing.pulses ~zero:[ (low, ns 7_500); (released, ns 2_500) ] ~one:[ (low, ns 1_000); (released, ns 7_500) ] ~read:(ns 1_950))
+    (Timing.pulses ~zero:[ (low, ns 7_500); (released, ns 2_500) ] ~one:[ (low, ns 1_000); (released, ns 7_500) ] ~read:(ns 1_950) ())
 
 (* Devices are in overdrive: after 3C or 69, until a standard-speed reset. *)
 let%var fast = bits 1

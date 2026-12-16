@@ -30,7 +30,7 @@ let%pin cec = open_drain
    the error notification (CEC 7.x, low for 3.6 ms). *)
 let cec_line =
   line ~tx:cec ~rx:cec
-    (Timing.pulses ~zero:[ (low, us 1500); (released, us 900) ] ~one:[ (low, us 600); (released, us 1800) ] ~read:(us 1050))
+    (Timing.pulses ~zero:[ (low, us 1500); (released, us 900) ] ~one:[ (low, us 600); (released, us 1800) ] ~read:(us 1050) ())
 
 let%param my_addr = bits 4 (* our logical address; 15: unregistered, broadcasts only *)
 let%from_host outgoing = bits 132 (* blocks - 1 (4 bits), then 16 bytes, header first *)

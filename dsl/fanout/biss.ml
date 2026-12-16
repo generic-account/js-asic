@@ -35,7 +35,7 @@ let%param ma_half = bits 9
 let half = cycles_of ~min:(cycles 6) ma_half
 let encoder =
   line ~rx:slo
-    (Timing.clocked ma ~idle:high ~t_low:half ~t_high:half ~t_hold:(cycles 1))
+    (Timing.clocked ma ~idle:high ~t_low:half ~t_high:half)
 
 (* GAP: no line delay compensation. Data comes back a cable's round trip
    after the MA rise that sent it, and we read at the next MA fall, half a

@@ -21,13 +21,13 @@ open Protodsl.Proto
 let%pin esc = inout
 
 (* A bit is 100 cycles; 0.625 us is 37.5 cycles, so a 0 is high for 38. Nothing
-   reads these lines: [~read] is only there because pulses needs one. *)
+   reads these lines, so they have no [~read]. *)
 let dshot =
   line ~tx:esc ~idle:low
-    (Timing.pulses ~zero:[ (high, cycles 38); (low, cycles 62) ] ~one:[ (high, cycles 75); (low, cycles 25) ] ~read:(cycles 50))
+    (Timing.pulses ~zero:[ (high, cycles 38); (low, cycles 62) ] ~one:[ (high, cycles 75); (low, cycles 25) ] ())
 
 let inverted =
-  line ~tx:esc (Timing.pulses ~zero:[ (low, cycles 38); (high, cycles 62) ] ~one:[ (low, cycles 75); (high, cycles 25) ] ~read:(cycles 50))
+  line ~tx:esc (Timing.pulses ~zero:[ (low, cycles 38); (high, cycles 62) ] ~one:[ (low, cycles 75); (high, cycles 25) ] ())
 
 (* Params change only while no transaction runs, and the throttle changes
    all the time, so it comes through a FIFO. The last word popped is sent

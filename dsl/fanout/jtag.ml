@@ -28,7 +28,7 @@ let%param run_clocks = bits 16
 let%from_host tdi_bytes = bits 8 ~depth:64
 let%to_host tdo_bytes = bits 8 ~depth:64
 let%var left = bits 16 and out_byte = bits 8 and in_byte = bits 8
-let%var last = bits 3 and last_bit = bits 1 and capture_ok = bits 1
+let%var last = bits 3 and last_bit = bits 1 and last_out = bits 1 and capture_ok = bits 1
 
 let half = cycles_of ~min:(cycles 2) half_period
 let clock = Timing.clocked tck ~t_low:half ~t_high:half ~t_hold:(cycles 1)
@@ -40,14 +40,17 @@ let to_shift_ir = of_int ~width:4 0b1100 (* Select-DR, Select-IR, Capture-IR, Sh
 let to_shift_dr = of_int ~width:3 0b100 (* Select-DR, Capture-DR, Shift-DR *)
 let back_to_idle = of_int ~width:2 0b10 (* Exit1 -> Update, Update -> Run-Test/Idle *)
 
-(* Only the last bit leaves Shift-IR/DR. TMS rises with that bit. *)
+(* Only the last bit leaves Shift-IR/DR. TMS rises with that bit. Its TDI
+   bit is picked before the first send: the steps between the two sends
+   have one TCK phase and t_hold. *)
 let final_byte =
   seq
     [ last := left.:[2, 0] -:. 1;
+      last_out := mux last (bits_lsb out_byte);
       branch (last ==:. 0) [ in_byte := zero 8 ]
         ~else_:[ send scan [ field out_byte ~bits:last ~into:in_byte ] ];
       drive tms high;
-      send scan [ field (mux last (bits_lsb out_byte)) ~into:last_bit ];
+      send scan [ field last_out ~into:last_bit ];
       in_byte := in_byte |: log_shift sll (zero 7 @: last_bit) last ]
 
 type shift_state = Byte

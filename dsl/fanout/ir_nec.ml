@@ -76,7 +76,7 @@ let nec =
     (Timing.pulses
        ~zero:[ (high, ns 562_500); (low, ns 562_500) ]
        ~one:[ (high, ns 1_687_500); (low, ns 562_500) ]
-       ~read:(ns 843_750))
+       ~read:(ns 843_750) ())
 
 (* Demodulator timing windows (TSOP38238 allows ~+/-200 us pulse-width
    distortion), in cycles of [width]:

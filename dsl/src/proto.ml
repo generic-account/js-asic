@@ -46,6 +46,8 @@ module Prims = struct
     | _ -> err "%s is not a constant" (show x)
 
   let concat_msb l =
+    (* a @: b @: c is one concatenation, as concat_msb [a; b; c] *)
+    let l = List.concat_map (fun x -> match x.e with Concat inner -> inner | _ -> [ x ]) l in
     let w = List.fold_left (fun w x -> w + x.width) 0 l in
     let const x = match x.e with Const b -> Some b | _ -> None in
     if l <> [] && List.for_all (fun x -> const x <> None) l then mk (Const (String.concat "" (List.filter_map const l))) w
@@ -80,6 +82,19 @@ let const_value x = match x.e with Const b when String.length b < 62 -> Some (in
 let is_const x = match x.e with Const _ -> true | _ -> false
 let one_bit what c = if width c <> 1 then err "%s: %s is %d bits, not 1" what (show c) (width c)
 let const what c = if not (is_const c) then err "%s %s: not a constant" what (show c)
+
+(* The registers stored into by [x]; each at most once. *)
+let destinations what x =
+  let rec go x =
+    match x.e with
+    | Reg ((Var | Result), _, id) -> [ id ]
+    | Concat l -> List.concat_map go l
+    | _ -> err "%s: %s is not a var or result (only those can be stored into)" what (show x)
+  in
+  if width x = 0 then err "%s: nothing to store into" what;
+  let ids = go x in
+  if List.length (List.sort_uniq compare ids) <> List.length ids then
+    err "%s: %s stores into one register twice" what (show x)
 
 
 (* ---------------- Time ---------------- *)
@@ -215,6 +230,22 @@ let symbol_length symbol =
   in
   List.fold_left add (Some 0) symbol
 
+(* The level a symbol has [r] cycles in, if its lengths are known. *)
+let level_at symbol r =
+  let rec go t = function
+    | [] -> None
+    | (l, d) :: rest -> (match minimum d with Some n when r < t + n -> Some l | Some n -> go (t + n) rest | None -> None)
+  in
+  go 0 symbol
+
+(* The first cycle at which the two symbols have different levels. *)
+let first_difference zero one =
+  match symbol_length zero, symbol_length one with
+  | Some a, Some b ->
+      let rec go r = if r >= min a b then None else if level_at zero r <> level_at one r then Some r else go (r + 1) in
+      go 0
+  | _ -> None
+
 module Timing = struct
   let period p = at_least 4 "Timing.period" p; Period p
 
@@ -224,7 +255,7 @@ module Timing = struct
     if sjw < 1 || sjw > min before after then err "Timing.quanta: ~sjw:%d is not 1..%d" sjw (min before after);
     Quanta { quantum; before; after; sjw }
 
-  let clocked ?(idle = Low) ~t_low ~t_high ~t_hold clock =
+  let clocked ?(idle = Low) ~t_low ~t_high ?(t_hold = Cycles 0) clock =
     at_least 2 "Timing.clocked ~t_low" t_low;
     at_least 2 "Timing.clocked ~t_high" t_high;
     single "Timing.clocked" clock;
@@ -237,28 +268,20 @@ module Timing = struct
     single "Timing.clocked_by" clock;
     Clocked_by { clock; sample; t_hold; min_period }
 
-  let pulses ~zero ~one ~read =
+  let pulses ~zero ~one ?read () =
     (match zero, one with
     | [], _ | _, [] -> err "Timing.pulses: empty symbol"
     | (a, _) :: _, (b, _) :: _ when a <> b -> err "Timing.pulses: different starting levels"
     | _ -> ());
     let check symbol =
       List.iter (fun (_, t) -> at_least 1 "pulse" t) symbol;
-      match minimum read, symbol_length symbol with
+      match Option.bind read minimum, symbol_length symbol with
       | Some r, Some n when r >= n -> err "Timing.pulses: read outside symbol"
       | _ -> ()
     in
     check zero;
     check one;
-    (* The level a symbol has [r] cycles in, if its lengths are constants. *)
-    let level_at symbol r =
-      let rec go t = function
-        | [] -> None
-        | (l, d) :: rest -> (match minimum d with Some n when r < t + n -> Some l | Some n -> go (t + n) rest | None -> None)
-      in
-      go 0 symbol
-    in
-    (match minimum read with
+    (match Option.bind read minimum with
     | Some r when level_at zero r <> None && level_at zero r = level_at one r -> err "Timing.pulses: the symbols have the same level at ~read"
     | _ -> ());
     Pulses { zero; one; read }
@@ -287,6 +310,12 @@ let field ?bits ?into x =
   if is_const x then err "field %s: a constant is not data; use expect or reserved" (show x);
   if width x = 0 then err "field: 0 bits";
   Option.iter (fun n -> if width n = 0 then err "field ~bits: 0 bits") bits;
+  (* checked here, as a receive drops ~into *)
+  Option.iter
+    (fun y ->
+      destinations "field ~into" y;
+      if width y <> width x then err "field ~into: expected %d bits" (width x))
+    into;
   [ Field { x; bits; into } ]
 
 let expect ~else_ c = const "expect" c; [ Expect (c, flat else_) ]
@@ -323,7 +352,7 @@ let crc ?(init = 0) ?(xor_out = 0) ?ok ~width ~poly over =
   [ Crc { width; poly; init; xor_out; ok; over } ]
 
 let stuffed ?value ?else_ ~after over =
-  Option.iter (one_bit "stuffed ~value") value;
+  Option.iter (fun v -> one_bit "stuffed ~value" v; const "stuffed ~value" v) value;
   let over = flat over in
   if after < 1 then err "stuffed ~after:%d: at least 1" after;
   if over = [] then err "stuffed over nothing";
@@ -334,30 +363,66 @@ let stuffed ?value ?else_ ~after over =
   if List.exists (exists_item (function Chars _ -> true | _ -> false)) over then err "stuffed around chars";
   [ Stuffed { after; value; over; else_ = Option.map flat else_ } ]
 
-(* Track possible lengths modulo eight. Unknown runtime counts stay unchecked. *)
+(* How many of [x]'s low bits are known to be 0 (n @: zero 3 has 3). *)
+let rec low_zeros x =
+  match x.e with
+  | Const b ->
+      let rec count i = if i >= 0 && b.[i] = '0' then 1 + count (i - 1) else 0 in
+      count (String.length b - 1)
+  | Concat l ->
+      (* from the last (lowest) part up, while the parts are all zeros *)
+      let add (total, going) part =
+        if not going then (total, false)
+        else
+          let z = low_zeros part in
+          (total + z, z = width part)
+      in
+      fst (List.fold_left add (0, true) (List.rev l))
+  | _ -> 0
+
+(* [x]'s value modulo 8, if known: a constant, or a multiple of 8. *)
+let mod8 x =
+  match const_value x with
+  | Some k -> Some (k mod 8)
+  | None -> if low_zeros x >= 3 then Some 0 else None
+
+(* The possible lengths of [items] modulo 8, or None if one cannot be told. *)
 let rec lengths items =
   let item = function
-    | Field { x; bits = None; _ } | Expect (x, _) | Reserved x -> [ width x ]
-    | Field { x; bits = Some n; _ } -> List.map (min (width x)) (Option.to_list (const_value n))
-    | Stream { ch; _ } when ch.chan_width mod 8 = 0 -> [ 0 ]
-    | Stream { ch; words } -> List.map (( * ) ch.chan_width) (Option.to_list (const_value words))
-    | Skip n -> Option.to_list (const_value n)
-    | Branch (_, a, b) -> lengths a @ lengths b
-    | Crc { width; over; _ } -> List.map (( + ) width) (lengths over)
+    | Field { x; bits = None; _ } | Expect (x, _) | Reserved x -> Some [ width x mod 8 ]
+    | Field { x; bits = Some n; _ } -> (
+        match const_value n, mod8 n with
+        | Some k, _ -> Some [ min (width x) k mod 8 ]
+        | None, Some 0 -> Some [ 0; width x mod 8 ] (* fewer bits than x, or all of them *)
+        | _ -> None)
+    | Stream { ch; _ } when ch.chan_width mod 8 = 0 -> Some [ 0 ]
+    | Stream { ch; words } -> Option.map (fun k -> [ ch.chan_width * k mod 8 ]) (mod8 words)
+    | Skip n -> Option.map (fun k -> [ k ]) (mod8 n)
+    | Branch (_, a, b) -> (
+        match lengths a, lengths b with
+        | Some x, Some y -> Some (x @ y)
+        | _ -> None)
+    | Crc { width; over; _ } -> Option.map (List.map (( + ) width)) (lengths over)
     | By_receiver over | Monitored { over; _ } | Arbitration { over; _ } -> lengths over
-    | _ -> []
+    | Chars _ -> Some [ 0 ] (* checks its own *)
+    | _ -> None
   in
   let add sums n =
-    let widths = item n in
-    List.concat_map (fun s -> List.map (fun w -> (s + w) mod 8) widths) sums |> List.sort_uniq compare
+    match sums, item n with
+    | Some sums, Some widths ->
+        Some (List.sort_uniq compare (List.concat_map (fun s -> List.map (fun w -> (s + w) mod 8) widths) sums))
+    | _ -> None
   in
-  List.fold_left add [ 0 ] items
+  List.fold_left add (Some [ 0 ]) items
 
 let chars ?parity ?else_ ~stop over =
   let over = flat over in
   if stop < 1 then err "chars: at least one stop bit";
   if List.exists (exists_item (function Stuffed _ -> true | _ -> false)) over then err "chars around stuffed";
-  if List.exists (( <> ) 0) (lengths over) then err "chars: expected whole characters";
+  (match lengths over with
+  | Some l when List.for_all (( = ) 0) l -> ()
+  | Some _ -> err "chars: expected whole characters"
+  | None -> err "chars: a length here may not be whole characters (a run-time count must be a multiple of 8, e.g. n @: zero 3)");
   [ Chars { parity; stop; over; else_ = Option.map flat else_ } ]
 
 let by_receiver l = [ By_receiver (flat l) ]
@@ -404,7 +469,7 @@ let drive p l = single "drive" p; [ Drive (p, l) ]
 let hold t = at_least 1 "hold" t; [ Hold t ]
 
 let wait ?timeout ?(else_ = []) ?elapsed c =
-  Option.iter (fun v -> match v.e with Reg (Var, _, _) -> () | _ -> err "wait ~elapsed: expected a var") elapsed;
+  Option.iter (destinations "wait ~elapsed") elapsed;
   watched "wait" c;
   (match (timeout, else_) with None, _ :: _ -> err "wait ~else_ needs ~timeout" | _ -> ());
   Option.iter (at_least 1 "wait ~timeout") timeout;
@@ -419,7 +484,10 @@ let index what v =
     err "%s must be constant constructors (A | B), at most 256 of them" what;
   (Obj.obj r : int)
 
-let code e ~width = of_int ~width (index "errors" e)
+let code e ~width =
+  let i = index "errors" e in
+  if i >= 1 lsl min width 8 then err "code: error index %d does not fit in %d bits" i width;
+  of_int ~width i
 let fail e = [ Fail (index "errors" e) ]
 let goto s = [ Goto (index "machine states" s) ]
 
@@ -459,19 +527,6 @@ let machine ?(on = []) start f =
 let forever body =
   machine () (fun () -> [ flat body @ [ Goto 0 ] ])
 
-(* The registers stored into by [x]; each at most once. *)
-let destinations what x =
-  let rec go x =
-    match x.e with
-    | Reg ((Var | Result), _, id) -> [ id ]
-    | Concat l -> List.concat_map go l
-    | _ -> err "%s: %s is not a var or result (only those can be stored into)" what (show x)
-  in
-  if width x = 0 then err "%s: nothing to store into" what;
-  let ids = go x in
-  if List.length (List.sort_uniq compare ids) <> List.length ids then
-    err "%s: %s stores into one register twice" what (show x)
-
 let pop ch ~into =
   destinations "pop ~into" into;
   if width into <> ch.chan_width then
@@ -492,8 +547,14 @@ let ( := ) dst x =
 let chunks w = (w + 15) / 16
 let widest l = List.fold_left (fun m (y : Ir.expr) -> max m y.width) 0 l
 
-(* Cycles for the operators in [x]: 1 per operator, select or
-   concatenation per 16 bits of its widest input; [~:] is free. *)
+let rec time_exprs = function
+  | Cycles _ -> []
+  | Cycles_of (x, bound) -> x :: List.concat_map time_exprs (Option.to_list bound)
+
+(* Cycles for the operators in [x]: 1 per operator or concatenation per 16
+   bits of its widest input, 1 per select per 16 bits it selects; [~:] is
+   free. A [stable]'s condition is watched, not computed; its run-time
+   length costs as any expression. *)
 let rec ops x =
   let sum l = List.fold_left (fun s y -> s + ops y) 0 l in
   match x.e with
@@ -501,7 +562,16 @@ let rec ops x =
   | Op ("~:", [ a ]) -> ops a
   | Op (_, l) | Concat l -> chunks (widest l) + sum l
   | Mux (s, l) -> ((List.length l - 1) * chunks (widest l)) + sum (s :: l)
-  | Select (a, _, _) -> chunks a.width + ops a
+  | Select (a, hi, lo) -> chunks (hi - lo + 1) + ops a
+  | Stable (_, t) -> sum (time_exprs t)
+  | _ -> 0
+
+(* The cost of the [stable] lengths in a watched condition [c]: the condition
+   unit checks [c] itself for free. *)
+let rec timer_ops c =
+  match c.e with
+  | Stable _ -> ops c
+  | Op (_, l) -> List.fold_left (fun s y -> s + timer_ops y) 0 l
   | _ -> 0
 
 (* Cycles to store into [d]: per register, 1 per 16 bits. *)
@@ -518,16 +588,44 @@ let timing_times = function
   | Period t | Quanta { quantum = t; _ } -> [ t ]
   | Clocked { t_low; t_high; t_hold; _ } -> [ t_low; t_high; t_hold ]
   | Clocked_by { t_hold; _ } -> [ t_hold ]
-  | Pulses { zero; one; read } -> read :: List.map snd (zero @ one)
+  | Pulses { zero; one; read } -> Option.to_list read @ List.map snd (zero @ one)
 
-let rec time_exprs = function
-  | Cycles _ -> []
-  | Cycles_of (x, bound) -> x :: List.concat_map time_exprs (Option.to_list bound)
+(* The stream_until conditions in a frame. *)
+let rec untils n = (match n with Stream_until { until; _ } -> [ until ] | _ -> []) @ List.concat_map untils (sub_items n)
 
-let setup = function
-  | Hold t | Wait (_, Some t, _, _) -> [ t ]
-  | Send (l, _) | Receive (l, _, _) -> timing_times l.timing
-  | _ -> []
+(* Cycles to work out what a frame's first bit needs (in the bit before
+   it: for a transfer that continues a grid, with the steps between). *)
+let rec lead ~sending items =
+  match items with
+  | [] -> 0
+  | Field { x; bits; _ } :: _ -> (if sending then ops x else 0) + Option.fold ~none:0 ~some:ops bits
+  | Branch (c, a, b) :: rest -> 1 + ops c + max (lead ~sending (a @ rest)) (lead ~sending (b @ rest))
+  | Skip n :: _ -> ops n
+  | Stream { words; _ } :: _ -> ops words
+  | (Crc { over; _ } | Chars { over; _ } | Stuffed { over; _ } | Monitored { over; _ } | Arbitration { over; _ }) :: _ ->
+      lead ~sending over
+  | By_receiver l :: _ -> lead ~sending:(not sending) l
+  | _ -> 0
+
+(* Cycles to work out what a timed step needs as it starts: its run-time
+   lengths, those of the [stable]s it watches, and its first bit's. *)
+let setup t =
+  let times =
+    match t with
+    | Hold t | Wait (_, Some t, _, _) -> [ t ]
+    | Send (l, _) | Receive (l, _, _) -> timing_times l.timing
+    | _ -> []
+  in
+  let watched =
+    match t with
+    | Wait (c, _, _, _) -> [ c ]
+    | Receive (_, _, f) -> List.concat_map untils f
+    | _ -> []
+  in
+  let first = match t with Send (_, f) -> lead ~sending:true f | Receive (_, _, f) -> lead ~sending:false f | _ -> 0 in
+  List.fold_left (fun k x -> k + ops x) 0 (List.concat_map time_exprs times)
+  + List.fold_left (fun k c -> k + timer_ops c) 0 watched
+  + first
 
 (* Each path from here to the next step that takes time: its cycles,
    whether it drives a pin, and that step. [outer]: where each enclosing
@@ -539,12 +637,10 @@ let rec runs ?(seen = []) ((states, outer) as ctx) cost drove steps =
       match outer with
       | [] -> [ (cost, drove, None) ]
       | (st, l, path) :: o -> runs ~seen:path (st, o) cost drove l)
-  | Machine { start; states = inner; _ } :: rest ->
+  | Machine { start; states = inner; on } :: rest ->
+      let cost = List.fold_left (fun k (c, _) -> k + timer_ops c) cost on in
       runs ~seen:[ start ] (inner, (states, rest, seen) :: outer) cost drove (List.assoc start inner)
-  | ((Send _ | Receive _ | Hold _ | Wait _) as t) :: _ ->
-      let inputs = List.concat_map time_exprs (setup t) in
-      let cost = List.fold_left (fun k x -> k + ops x) cost inputs in
-      [ (cost, drove, Some t) ]
+  | ((Send _ | Receive _ | Hold _ | Wait _) as t) :: _ -> [ (cost + setup t, drove, Some t) ]
   | Fail _ :: _ -> [ (cost, drove, None) ]
   | Goto s :: _ ->
       (* A loop through pop may wait. Count one pass instead of following it forever. *)
@@ -559,26 +655,49 @@ let rec runs ?(seen = []) ((states, outer) as ctx) cost drove steps =
   | Drive (p, _) :: rest -> next (cost + 1) (p :: drove) rest
   | _ :: rest -> next cost drove rest
 
-(* Cycles from a bit's read point to the next bit's start, at the
-   earliest (a resync may shorten the bit by sjw quanta). *)
-let slack (l : line) =
+(* Cycles from a bit's read point to the first cycle the next bit needs
+   what the steps between them compute, at the earliest (a resync may
+   shorten the bit by sjw quanta). Steps that take this long or more are
+   late. Run-time lengths count at their ~min, as the build checks do.
+   [sending]: whether the next bit is ours to send. *)
+let slack ~sending (l : line) =
   match l.timing with
   | Period t ->
       let remaining p = p - if l.coding = Manchester then p * 3 / 4 else p / 2 in
       Option.map remaining (shortest 4 t)
   | Quanta { quantum; after; sjw; _ } -> Option.map (fun q -> q * (after - sjw)) (shortest 2 quantum)
-  | Clocked_by { min_period = Some t; t_hold = Cycles h; _ } ->
-      Option.map (fun p -> max 0 (p / 2 - h)) (minimum t)
-  | Clocked { t_low; t_high; t_hold = Cycles h; _ } ->
-      (* Driven clock budget = t_high + t_low - t_hold. The change reserves the hold interval. *)
-      (match shortest 2 t_low, shortest 2 t_high with
-      | Some lo, Some hi -> Some (max 0 (lo + hi - h))
+  | Clocked_by { min_period = Some t; t_hold; _ } -> (
+      (* From the sample edge to the change edge is half the period (the
+         clock's shorter phase is at least half of it); less t_hold. A
+         run-time t_hold counts at its ~min, as the mli says, though a
+         longer one leaves less room; without a ~min nothing bounds it, so
+         this is unchecked. *)
+      match minimum t, minimum t_hold with
+      | Some p, Some h -> Some (max 0 (p / 2 - h))
       | _ -> None)
-  | Pulses { zero; one; read = Cycles r } ->
-      (match symbol_length zero, symbol_length one with
-      | Some a, Some b -> Some (min a b - r)
+  | Clocked { idle; t_low; t_high; t_hold; _ } ->
+      (* A bit starts with the idle phase (t_low, or t_high with ~idle:high),
+         and our data changes t_hold into it; we read as the other phase
+         starts. From the read, the next bit first needs the steps at its
+         data change (the other phase, then t_hold) if we send it, else at
+         its read (the other phase, then the idle phase; the clock stays
+         idle while the steps run). A longer t_hold only leaves more room,
+         so a run-time one without ~min counts as 0. *)
+      let idle_phase, other = if idle = High then (t_high, t_low) else (t_low, t_high) in
+      let then_ = if sending then Some (Option.value (minimum t_hold) ~default:0) else shortest 2 idle_phase in
+      (match shortest 2 other, then_ with
+      | Some a, Some b -> Some (a + b)
       | _ -> None)
-  | _ -> None
+  | Pulses { zero; one; read } -> (
+      (* Without ~read (nothing reads the line), a bit counts as read where
+         the symbols first differ. A run-time ~read counts at its ~min, as
+         the mli says, though a later read leaves less room; without a ~min
+         nothing bounds it, so this is unchecked. *)
+      let r = match read with Some t -> minimum t | None -> first_difference zero one in
+      match symbol_length zero, symbol_length one, r with
+      | Some a, Some b, Some r -> Some (min a b - r)
+      | _ -> None)
+  | Clocked_by { min_period = None; _ } -> None
 
 (* The ~else_ step lists in a frame. *)
 let rec elses n =
@@ -593,11 +712,7 @@ let rec elses n =
 let same_line (a : line) (b : line) =
   let wires = Option.map members in
   wires a.tx = wires b.tx && wires a.rx = wires b.rx && a.timing = b.timing
-
-(* On a driven clock the hold interval is already excluded from the budget.
-   Otherwise the next bit's start cycle must itself be free. *)
-let late timing cost budget =
-  match timing with Clocked _ -> cost > budget | _ -> cost >= budget
+  && a.idle = b.idle && a.bit_order = b.bit_order && a.coding = b.coding
 
 (* The longest run of steps between two timed steps; a build error where
    a transfer continuing a grid would start late. *)
@@ -613,9 +728,9 @@ let longest body =
             let what = match n with Send _ -> "a send" | _ -> "a receive" in
             if List.exists (fun p -> List.mem p (line_pins a)) drove then
               err "%s continues a bit grid, but a drive comes before it, while the line is busy" what;
-            match slack a with
-            | Some s when late a.timing c s ->
-                err "%s continues a bit grid, but the steps before it take up to %d cycles; its first bit starts in %d" what c s
+            match slack ~sending:(match n with Send _ -> true | _ -> false) a with
+            | Some s when c >= s ->
+                err "%s continues a bit grid, but the steps before it take up to %d cycles; its first bit needs them done in %d" what c s
             | _ -> ())
         | _ -> ())
       (runs ctx 0 [] l)
@@ -631,7 +746,13 @@ let longest body =
         | Hold _ -> from ctx x k'
         | Wait (_, _, _, e) -> from ctx x k'; from ctx x (e @ k'); visit ctx k' e
         | Branch (_, a, b) -> visit ctx k' a; visit ctx k' b
-        | Machine { states = inner; _ } -> List.iter (fun (_, b) -> visit (inner, (states, k', []) :: outer) [] b) inner
+        | Machine { states = inner; on; _ } ->
+            let ctx' = (inner, (states, k', []) :: outer) in
+            List.iter (fun (_, b) -> visit ctx' [] b) inner;
+            (* a state an ~on goes to starts a run too (it cuts off any transfer) *)
+            List.iter
+              (fun (_, s) -> List.iter (fun (c, _, _) -> worst := max !worst c) (runs ~seen:[ s ] ctx' 0 [] (List.assoc s inner)))
+              on
         | _ -> ());
         visit ctx k rest
   in
@@ -665,14 +786,19 @@ let rec expr u x =
   | Reg (k, n, i) -> if not (List.mem (k, n, i) u.regs) then u.regs <- (k, n, i) :: u.regs
   | Is (p, _) | Rises p | Falls p -> add_pin u p
   | Has_data c | Has_room c -> add_chan u c
-  | Stable (c, t) -> if not (List.mem x u.timers) then u.timers <- x :: u.timers; expr u c; List.iter (expr u) (time_exprs t)
+  | Stable (c, t) ->
+      if not (List.mem x u.timers) then u.timers <- x :: u.timers;
+      expr u c;
+      ignore (ops x) (* its run-time length: no multiply *);
+      List.iter (expr u) (time_exprs t)
   | Op (_, l) | Concat l -> List.iter (expr u) l
   | Mux (s, l) -> List.iter (expr u) (s :: l)
   | Select (a, _, _) -> expr u a
   | Const _ -> ()
   | Drive_value _ | Drive_enable _ | Pin_in _ -> err "pin_in is for a program's custom share, not a process"
 
-let time u t = List.iter (expr u) (time_exprs t)
+(* A run-time length is computed as in a step (so no multiply). *)
+let time u t = List.iter (fun x -> ignore (ops x); expr u x) (time_exprs t)
 
 let timing u t =
   Option.iter (add_pin u) (clock_pin t);
@@ -726,7 +852,10 @@ let rec until_last = function
 type ctx = {
   reads : bool; (* in a frame: this side reads the current item *)
   later : int list; (* in a frame: registers this side stores into later *)
+  budget : int option; (* in a frame: cycles for what is worked out inside the bit before *)
 }
+
+let outside = { reads = false; later = []; budget = None }
 
 (* Each item sees what the rest of the list stores later. *)
 let rec items check u c = function
@@ -747,13 +876,17 @@ let transfer check u (l : line) f ~sending =
     match other with
     | Some p -> add_pin u p
     | None -> err "%s: field ~into, by_receiver, monitored and Timing.quanta need a line with both ~tx and ~rx" what);
+  (match l.timing with
+  | Pulses { read = None; _ } when (not sending) || List.exists (other_way ~sending) f ->
+      err "%s: this side reads the line (a receive, by_receiver, field ~into or monitored), so its Timing.pulses needs ~read" what
+  | _ -> ());
   timing u l.timing;
   until_last f;
-  items check u { reads = not sending; later = [] } f
+  items check u { reads = not sending; later = []; budget = slack ~sending l } f
 
 let rec check u c n =
   let transfer = transfer check u in
-  let steps l = List.iter (check u { reads = false; later = [] }) l in
+  let steps l = List.iter (check u outside) l in
   let items = items check u in
   (* an item's ~else_ runs, and is checked, only on the side that reads it *)
   let between ~runs what l =
@@ -768,12 +901,20 @@ let rec check u c n =
     | Some e -> between ~runs:c.reads what e
     | None -> ()
   in
-  let test what ~later x =
-    ignore (ops x);
+  (* Worked out in a frame, inside the bit before, as in a step. *)
+  let costs what x extra =
+    let k = extra + ops x in
+    match c.budget with
+    | Some s when k >= s ->
+        err "%s %s: costs %d cycles, worked out inside the bit before; this line leaves %d" what (show x) k s
+    | _ -> ()
+  in
+  let uses what ~later x =
     expr u x;
     if List.exists (fun i -> List.mem i later) (reg_ids x) then
       err "%s %s: tests a var this side reads later in the frame" what (show x)
   in
+  let test what ~later x = costs what x 0; uses what ~later x in
   match n with
   | Field { x; bits; into } ->
       Option.iter (test "field ~bits" ~later:(stored ~reads:c.reads n @ c.later)) bits;
@@ -783,10 +924,9 @@ let rec check u c n =
           (show x);
       if c.reads then write u "field" x
       else (
+        costs "field" x 0;
         expr u x;
-        Option.iter (fun y ->
-          if width y <> width x then err "field ~into: expected %d bits" (width x);
-          write u "field ~into" y) into)
+        Option.iter (write u "field ~into") into)
   | Expect (_, e) -> between ~runs:c.reads "expect" e
   | Reserved _ -> ()
   | Skip n -> test "skip" ~later:c.later n
@@ -797,7 +937,8 @@ let rec check u c n =
   | Stream_until { ch; until; count } ->
       add_chan u ch;
       if not c.reads then err "stream_until %s: only a reader stops on a condition" ch.chan_name;
-      test "stream_until" ~later:(reg_ids count @ c.later) until;
+      (* watched, not computed: its stable lengths cost as the receive starts *)
+      uses "stream_until" ~later:(reg_ids count @ c.later) until;
       write u "stream_until ~count" count
   | Crc { ok; over; _ } ->
       (match ok with
@@ -816,7 +957,8 @@ let rec check u c n =
   | Monitored { over; else_ } -> items c over; between ~runs:(not c.reads) "monitored" else_
   | Arbitration { won; over } -> write u "arbitration ~won" won; items c over
   | Branch (x, a, b) ->
-      test "branch" ~later:(stored ~reads:c.reads n @ c.later) x;
+      costs "branch" x 1;
+      uses "branch" ~later:(stored ~reads:c.reads n @ c.later) x;
       items c a;
       items c b
   | Send (l, f) ->
@@ -845,7 +987,7 @@ let uses_of (p : process) =
   List.iter
     (fun (t : transaction) ->
       u.fails <- Errors.empty;
-      List.iter (check u { reads = false; later = [] }) t.body;
+      List.iter (check u outside) t.body;
       u.errors <- u.errors + Errors.cardinal u.fails)
     p.transactions;
   u

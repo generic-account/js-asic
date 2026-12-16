@@ -35,15 +35,15 @@ let proc name steps = Declare.process name [ Declare.transaction "t" steps ]
 let () =
   (* Pin groups and pulse timing. *)
   let pulse = [ high, cycles 2; low, cycles 3 ] in
-  let pulses zero one read = Timing.pulses ~zero ~one ~read:(cycles read) in
+  let pulses zero one read = Timing.pulses ~zero ~one ~read:(cycles read) () in
   expect_error "pulses symbols equal at read" (fun () ->
-      Timing.pulses ~zero:[ (high, cycles 10); (low, cycles 10) ] ~one:[ (high, cycles 20); (low, cycles 5) ] ~read:(cycles 2));
+      Timing.pulses ~zero:[ (high, cycles 10); (low, cycles 10) ] ~one:[ (high, cycles 20); (low, cycles 5) ] ~read:(cycles 2) ());
   expect_error "empty zero" (fun () -> pulses [] pulse 1);
   expect_error "empty one" (fun () -> pulses pulse [] 1);
   expect_error "different pulse starts" (fun () -> pulses pulse [ low, cycles 5 ] 1);
   expect_error "read at shorter symbol end" (fun () -> pulses pulse [ high, cycles 3 ] 3);
   expect_error "zero duration pulse" (fun () -> pulses pulse [ high, cycles 0; low, cycles 3 ] 1);
-  expect_error "release output in pulse" (fun () -> line ~tx (pulses pulse [ high, cycles 2; released, cycles 3 ] 1));
+  expect_error "release output in pulse" (fun () -> line ~tx (pulses pulse [ high, cycles 3; released, cycles 2 ] 2));
   expect_error "release output at idle" (fun () -> line ~tx ~idle:released (Timing.period (us 1)));
   expect_error "empty lanes" (fun () -> lanes []);
   expect_error "drive lanes" (fun () -> drive (lanes [ tx; clk ]) low);
@@ -55,7 +55,9 @@ let () =
       line ~tx:(lanes [ tx; clk ]) (Timing.clocked clk ~t_low:(cycles 4) ~t_high:(cycles 4) ~t_hold:(cycles 1)));
   (* Reader-only checks. *)
   expect_error "elapsed into a param" (fun () -> wait ~elapsed:p ok);
-  expect_error "elapsed into a result" (fun () -> wait ~elapsed:r ok);
+  expect_error "elapsed into an expression" (fun () -> wait ~elapsed:(v +: w) ok);
+  expect_error "elapsed into one var twice" (fun () -> wait ~elapsed:(v @: v) ok);
+  ignore (proc "elapsed" [ wait ~elapsed:r ok; wait ~elapsed:(v @: w) ok ]);
   expect_error "stuffed read without handler" (fun () -> proc "sr" [ receive line_ [ stuffed ~after:5 [ field v ] ] ]);
   expect_error "chars read without handler" (fun () -> proc "cr" [ receive line_ [ chars ~stop:1 [ field v ] ] ]);
   expect_error "stuffed read after arbitration" (fun () ->
@@ -81,6 +83,14 @@ let () =
   expect_error "multiply in field count" (fun () -> proc "mf" [ send line_ [ field v ~bits:(v *: w) ] ]);
   expect_error "forever without time" (fun () -> forever [ v := w ]);
   expect_error "code with an argument" (fun () -> code (Some 1) ~width:8);
+  expect_error "code too narrow for its error" (fun () -> code 4 ~width:2);
+  ignore (code 3 ~width:2);
+  expect_error "chars over a run-time length" (fun () -> chars ~stop:1 [ field (v @: w) ~bits:n ]);
+  expect_error "chars over a run-time skip" (fun () -> chars ~stop:1 [ field v; skip n ]);
+  ignore (chars ~stop:1 [ field (v @: w) ~bits:(n @: zero 3); skip (n @: zero 3) ]);
+  expect_error "chars, whole bytes of an odd field" (fun () -> chars ~stop:1 [ field (v @: n) ~bits:(n @: zero 3) ]);
+  expect_error "receive into a param" (fun () -> proc "rp" [ receive line_ [ field v ~into:p ] ]);
+  expect_error "non-constant stuff value" (fun () -> stuffed ~value:ok ~after:5 ~else_:[] [ field v ]);
   (* Grid continuation and setup costs. *)
   expect_error "drive a lane between sends" (fun () ->
       let l = line ~tx:(lanes [ tx; clk ]) (Timing.period (us 1)) in
@@ -104,8 +114,37 @@ let () =
   expect_error "drive clock between sends" (fun () -> proc "dc" [ bit; drive clk high; bit ]);
   expect_error "swapped hold outside high" (fun () ->
       Timing.clocked ~idle:high clk ~t_low:(cycles 4) ~t_high:(cycles 2) ~t_hold:(cycles 2));
-  expect_error "short pulse budget" (fun () -> late (pulses pulse pulse 4));
+  expect_error "short pulse budget" (fun () ->
+      late (pulses [ high, cycles 1; low, cycles 4 ] [ high, cycles 4; low, cycles 1 ] 3));
   expect_error "line setup consumes slack" (fun () -> late (Timing.period (cycles_of ~min:(cycles 6) (v +: w))));
+  (* What a frame works out costs as in a step, inside the bit before. *)
+  let fast = line ~tx ~rx (Timing.period (cycles 4)) in
+  ignore (proc "fits" [ send fast [ field (v +: w) ] ]);
+  expect_error "sent field too slow for its bit" (fun () -> proc "sf" [ send fast [ field (v +: w +: v) ] ]);
+  expect_error "frame branch too slow for its bit" (fun () ->
+      proc "sb" [ send fast [ field v; branch (v ==: w) [ field w ] ] ]);
+  expect_error "first sent field counts with the steps" (fun () ->
+      proc "sl" [ send fast [ field v ]; v := w; send fast [ field (v +: w) ] ]);
+  expect_error "field ~bits too slow for its bit" (fun () -> proc "sc" [ send fast [ field v ~bits:(n +: n +: n) ] ]);
+  expect_error "skip count too slow for its bit" (fun () -> proc "sk2" [ receive fast [ field v; skip (n +: n +: n) ] ]);
+  expect_error "multiply in a stable length" (fun () ->
+      proc "ms" [ wait (stable (is rx high) ~for_:(cycles_of (v *: w))) ]);
+  expect_error "stable length costs in a grid" (fun () ->
+      proc "sg"
+        [ receive fast [ field v ]; branch (stable (is rx high) ~for_:(cycles_of (v +: w))) [ fail 0 ]; receive fast [ field w ] ]);
+  expect_error "multiply in a state only ~on reaches" (fun () ->
+      proc "on" [ machine 0 ~on:[ (ok, 1) ] (function 0 -> [ wait ok ] | _ -> [ v := (v *: w).:[7, 0]; hold (cycles 1) ]) ]);
+  let lsb_first = line ~tx ~rx ~bit_order:Lsb_first (Timing.period (cycles 4)) in
+  ignore (proc "new grid" [ receive fast [ field v ]; v := v +:. 1; w := w +:. 1; receive lsb_first [ field w ] ]);
+  let symbol_one = [ high, cycles 3; low, cycles 2 ] in
+  let unread = line ~tx ~rx (Timing.pulses ~zero:pulse ~one:symbol_one ()) in
+  ignore (proc "unread" [ send unread [ field v ] ]);
+  expect_error "receive on pulses without ~read" (fun () -> proc "pr" [ receive unread [ field v ] ]);
+  expect_error "by_receiver on pulses without ~read" (fun () ->
+      proc "pb" [ send unread [ field v; by_receiver [ field w ] ] ]);
+  expect_error "unread pulses still checked" (fun () ->
+      (* the symbols first differ 2 cycles in, so 3 cycles are left *)
+      proc "pu" [ send unread [ field v ]; v := v +:. 1; w := w +:. 1; v := w; send unread [ field v ] ]);
   let pair = line ~tx:(lanes [ tx; clk ]) ~coding:Nrzi ~idle:low (Timing.period (cycles 8)) in
   ignore (place (proc "pair" [ send pair [ field v ] ]) [ tx => uo 0; clk => uo 1 ]);
   let timeout = cycles_of (v +: w) in
@@ -121,7 +160,7 @@ let () =
       send line_ [ chars ~stop:1 ~parity:`Odd [ field n; reserved (zero 6) ] ];
       drive clk high;
       send line_ [ field v ~into:w ];
-      receive line_ [ field v ~into:p; stuffed ~value:vdd ~after:5 ~else_:[ fail 0 ]
+      receive line_ [ field v ~into:r; stuffed ~value:vdd ~after:5 ~else_:[ fail 0 ]
         [ crc ~width:3 ~poly:1 ~ok [ field w; stream_until bytes_out (is rx low) ~count:n ] ] ];
       forever [ pop bytes_in ~into:v ] ]);
   (* items *)

@@ -18,8 +18,8 @@
     Hardcaml's meaning, built by [Comb.Make] over our IR.
 
     {b Steps} run in order; an assignment is visible to the next step.
-    [send], [receive], [hold], [wait] and [pop] take time; the others,
-    [machine] included, take none. Control flow is [branch] and [machine] /
+    [send], [receive], [hold] and [wait] take time, and so does [pop]
+    while it waits for a word; the others, [machine] included, take none. Control flow is [branch] and [machine] /
     [goto] (the only loop; each loop must take time). [fail e] ends the transaction and reports [e]
     to the host; to recover instead, [goto] a state.
 
@@ -49,8 +49,9 @@ val bits : ?depth:int -> int -> width
     - [x := e], [push]: 1 cycle per 16 bits stored, plus the cost of [e];
     - [branch c]: 1 cycle, plus the cost of [c];
     - [drive], [goto]: 1 cycle; [fail]: none.
-    An expression costs 1 cycle per operator, select or concatenation per
-    16 bits of its widest input (an n-way [mux]: n - 1 of them; [~:] is
+    An expression costs 1 cycle per operator or concatenation per 16 bits
+    of its widest input, and per select per 16 bits it selects
+    ([a @: b @: c] is one concatenation; an n-way [mux]: n - 1 operators; [~:] is
     free; a multiply is a build error in a step); storing into a
     concatenation costs each var's 16-bit words. A drive reaches the pin in its last cycle. The second timed step starts
     when they are done. A [wait] ends, and an [~on] fires, 1 cycle after
@@ -125,8 +126,8 @@ val stable : t -> for_:time -> t
     restarts a [stable v] timer. *)
 
 (** {1 Host FIFOs} [push] into a full FIFO drops the word and sets the
-    FIFO's overflow flag. A [stream] that finds no byte to read sends a
-    byte of 0s; once its first bit is read, it sets the underrun flag. The flags stay
+    FIFO's overflow flag. A [stream] that finds no word to read sends a
+    word of 0s; once its first bit is read, it sets the underrun flag. The flags stay
     set until the host clears them; while the underrun flag is set, every
     [crc] of that process sends its CRC inverted. *)
 
@@ -163,14 +164,15 @@ type no_machine
 
     {b Full duplex.} [field x ~into:y] on a send also reads rx into [y]
     each bit; on [clocked] and [clocked_by] lines at the sample edge, on
-    others at the read point. [~into] is ignored by a receive.
+    others at the read point. [~into] is ignored by a receive (it must
+    still be something [:=] can store into).
 
     {b When a transfer starts, reads and ends.} The steps after a transfer,
     or after an item's [~else_] fires, start in the cycle after the read
     point of its last bit (whoever reads it); a [drive] or a timed step
     among them waits for the transfer's end. A transfer starts at once,
-    except that one following another on the same line (same tx, rx and
-    timing) with only steps that take no time between them, and that was
+    except that one following another on the same line (same tx, rx,
+    timing, idle, bit order and coding) with only steps that take no time between them, and that was
     not cut off by [~on] or the host, continues its bit grid: it starts at
     the next bit and tx does not go idle between them. Its first bit must
     start after the steps are done (a build error where the bit time is a
@@ -201,7 +203,9 @@ type no_machine
       when the clock reads high (a target can stretch it) and ends early
       if someone else pulls it low (controllers synchronise). A transfer
       ends [t_hold] after its last clock fall; one that continues the grid
-      began its first bit at that fall.
+      began its first bit at that fall. The steps before it must be done
+      by its first data change if we send that bit, or by its first read
+      if we receive it.
     - [Timing.clocked_by]: someone else drives the clock. We read at the
       [sample] edge; the other edge is the change edge. Our tx changes
       (to a bit of ours, or to idle after one) [t_hold] after a change
@@ -210,7 +214,8 @@ type no_machine
       once if that has passed, or there was no edge). A transfer ends at its last sample edge, or, if its last bit
       is ours, [t_hold] after the next change edge (if none comes, as in
       SPI modes 1 and 3, a [~on] ends it). [min_period] is the shortest
-      clock period the other side may use, for the build checks. *)
+      clock period the other side may use, for the build checks, which
+      take the clock's shorter phase to be at least half of it. *)
 
 type timing
 type edge = Ir.edge = Rise | Fall
@@ -227,13 +232,24 @@ module Timing : sig
       shortens [after], by at most [sjw] quanta; not while this side drives
       a dominant bit. *)
 
-  val clocked : ?idle:[< `Low | `High ] level -> t_low:time -> t_high:time -> t_hold:time -> [> `Low ] pin -> timing
+  val clocked : ?idle:[< `Low | `High ] level -> t_low:time -> t_high:time -> ?t_hold:time -> [> `Low ] pin -> timing
+  (** [t_hold] defaults to 0. *)
+
   val clocked_by : ?t_hold:time -> ?min_period:time -> sample:edge -> [> `Read ] pin -> timing
 
-  val pulses : zero:([< `Low | `High | `Released ] level * time) list -> one:([< `Low | `High | `Released ] level * time) list -> read:time -> timing
+  val pulses :
+    zero:([< `Low | `High | `Released ] level * time) list ->
+    one:([< `Low | `High | `Released ] level * time) list ->
+    ?read:time ->
+    unit ->
+    timing
   (** Each bit is a run of levels ([released] on an open-drain or inout
       pin), both symbols starting with the same one: WS2812
-      [~zero:[ (high, ns 400); (low, ns 850) ] ~one:[ (high, ns 800); (low, ns 450) ]]. *)
+      [~zero:[ (high, ns 400); (low, ns 850) ] ~one:[ (high, ns 800); (low, ns 450) ] ()].
+      [read] is needed where this side reads the line (a receive, a
+      [by_receiver] item in a send, [field ~into], [monitored]): a build
+      error otherwise. Without it, a bit counts as read, for when the
+      steps after a send start, where the symbols first differ. *)
 end
 
 type bit_order = Ir.bit_order =
@@ -242,7 +258,10 @@ type bit_order = Ir.bit_order =
 
 type coding = Ir.coding = Nrz | Nrzi | Manchester
 (** [Nrzi]: a 0 changes the level, a 1 keeps it (USB, HDLC); items, [crc]
-    and [stuffed] see the bits before coding.
+    and [stuffed] see the bits before coding. A send starts from tx's
+    level as it starts, a receive from the level it reads just before the
+    first bit; a transfer that continues a grid keeps the level the last
+    one left.
     [Manchester] (IEEE 802.3), on [period] lines only: 1 = low then high. The
     reader takes a receive's first transition, and then each one at least
     3/4 bit after the last it took, as a bit middle; a bit is the level 1/4
@@ -329,8 +348,8 @@ val crc :
     only, not the added ones. *)
 
 val stuffed : ?value:t -> ?else_:('s, 'e) step list -> after:int -> ('s, 'e) item list -> ('s, 'e) item
-(** A complement bit after [after] equal bits (of [value] only, if given:
-    HDLC [~value:vdd ~after:5], USB [~after:6]), also after the region's
+(** A complement bit after [after] equal bits (of [value] only, if given,
+    a constant: HDLC [~value:vdd ~after:5], USB [~after:6]), also after the region's
     last bit; it starts the next run. The reader drops it and runs [else_]
     (needed there) on [after + 1] equal bits. Not around another
     [stuffed], a [chars], a [skip] or a [by_receiver]. *)
@@ -341,7 +360,8 @@ val chars : ?parity:[ `Even | `Odd ] -> ?else_:('s, 'e) step list -> stop:int ->
     [stop] 1s. Sent back to back; the reader waits for each start bit and
     resyncs to it, so any idle may come between characters. A stop bit
     read as 0 or a wrong parity runs [else_] (needed there). Not inside or
-    around a [stuffed]; the items must be whole characters. *)
+    around a [stuffed]; the items must be whole characters (a run-time
+    count must be a multiple of 8, e.g. [n @: zero 3]). *)
 
 val by_receiver : ('s, 'e) item list -> ('s, 'e) item
 (** Driven by the receiver (an ACK slot). Not covered by an enclosing
@@ -387,7 +407,7 @@ val hold : time -> ('s, 'e) step (** exactly this long *)
 val wait : ?timeout:time -> ?else_:('s, 'e) step list -> ?elapsed:t -> t -> ('s, 'e) step
 (** Until the condition holds; after [timeout], run [else_] instead (then
     the steps after the [wait], unless [else_] jumps). [~elapsed:v] stores
-    the cycles it took into the var [v] (all 1s if more), however it
+    the cycles it took into [v] (as [:=] stores; all 1s if more), however it
     ends: a pulse width, a baud rate. *)
 
 val fail : 'e -> ('s, 'e) step

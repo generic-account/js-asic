@@ -131,20 +131,22 @@ let clocks =
   line ~tx:ws_out ~idle:low
     (Timing.clocked sck_out ~t_low:half ~t_high:half ~t_hold:(cycles 1))
 
-let%var k = bits 4 and ws_first = bits 1 and ws_level = bits 1
+let%var k = bits 4 and ws_first = bits 1
 
 (* WS over slot k, counted from its first bit (the one after the edge):
-   I2S: low for slot 0, high for slot 1. TDM: high in slot 0's first bit. *)
+   I2S: low for slot 0, high for slot 1. TDM: high in slot 0's first bit.
+   The level after the first bit is worked out inside the first bit: the
+   steps between two sends have only SCK's high phase and t_hold. *)
+let ws_level n = mux2 (lsb k &: ~:tdm) (ones n) (zero n)
 let%transaction make_clocks =
   [ k := zero 4;
     branch (~:tdm) [ drive ws_out high ];
     forever
       [ ws_first := mux2 tdm (k ==:. 0) (lsb k);
-        ws_level := lsb k &: ~:tdm;
         send clocks
           [ field ws_first;
-            field (repeat ws_level 23);
-            branch padded [ field (repeat ws_level 8) ] ];
+            field (ws_level 23);
+            branch padded [ field (ws_level 8) ] ];
         k := mux2 (k ==: slots -:. 1) (zero 4) (k +:. 1) ] ]
 
 let%process audio_clocks = [ make_clocks ]

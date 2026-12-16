@@ -17,10 +17,10 @@ type error = Underrun
 
 let%pin dout = output
 
-(* Nothing reads this line: [~read] is only there because pulses needs one. *)
+(* Nothing reads this line, so it has no [~read]. *)
 let ws =
   line ~tx:dout ~idle:low
-    (Timing.pulses ~zero:[ (high, ns 400); (low, ns 850) ] ~one:[ (high, ns 800); (low, ns 450) ] ~read:(ns 600))
+    (Timing.pulses ~zero:[ (high, ns 400); (low, ns 850) ] ~one:[ (high, ns 800); (low, ns 450) ] ())
 
 let%param count = bits 10 (* LEDs in the strip *)
 let%from_host pixels = bits 24 ~depth:16 (* G, R, B *)
