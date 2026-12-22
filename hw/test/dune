@@ -2,4 +2,4 @@
  (name js_asic_test)
  (inline_tests)
  (libraries js_asic hardcaml hardcaml_waveterm)
- (preprocess (pps ppx_jane)))
+ (preprocess (pps ppx_hardcaml ppx_jane)))

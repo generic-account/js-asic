@@ -22,3 +22,4 @@ formal/pin_share/
 formal/*_props.v
 formal/harness_*.sv
 formal/channel/
+formal/core/

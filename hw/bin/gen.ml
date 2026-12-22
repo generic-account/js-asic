@@ -20,6 +20,7 @@ let props : (string * (module Props)) list =
   ; "crc", (module Js_asic.Crc_props)
   ; "pin_share", (module Js_asic.Pin_share_props)
   ; "host_spi", (module Js_asic.Host_spi_props)
+  ; "core", (module Js_asic.Core_props)
   ]
 ;;
 

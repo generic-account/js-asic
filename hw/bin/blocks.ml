@@ -42,3 +42,20 @@ endmodule
 let () =
   channel Sys.argv.(1) "channel_tx" Js_asic.Channel.From_host;
   channel Sys.argv.(1) "channel_rx" Js_asic.Channel.To_host
+
+(* The engine's control core at Isa.default; the program store SRAM is a blackbox. *)
+let () =
+  let dir = Sys.argv.(1) in
+  let p = Js_asic.Isa.default in
+  let module K = Js_asic.Core.Make (struct let p = p let base = 0x1000 end) in
+  let module C = Circuit.With_interface (K.I) (K.O) in
+  let ram = Js_asic.Prog_store.instance ~name:"prog_ram" in
+  write dir "core" (C.create_exn ~name:"core" (K.create_with_sram ram));
+  let oc = open_out_gen [ Open_append; Open_text ] 0 (Filename.concat dir "core.v") in
+  Printf.fprintf oc
+    {|(* blackbox *) module prog_ram(input A_CLK, A_MEN, A_REN, A_WEN,
+  input [%d:0] A_ADDR, input [63:0] A_DIN, A_BM, output [63:0] A_DOUT);
+endmodule
+|}
+    (p.pc_bits - 1);
+  close_out oc

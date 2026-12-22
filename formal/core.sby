@@ -1,0 +1,17 @@
+# Properties of hw/src/core.ml (see hw/src/core_props.ml).
+# core_props.v and harness_core.sv are written by hw/bin/gen.ml (make gen).
+[options]
+mode prove
+depth 16
+
+[engines]
+smtbmc bitwuzla
+
+[script]
+read -formal core_props.v
+read -formal harness_core.sv
+prep -top harness_core
+
+[files]
+core_props.v
+harness_core.sv
