@@ -10,7 +10,10 @@ let%from_host tx_data = bits 8
 let%to_host rx_data = bits 9 (* 0 and the byte, or 1 and an error code *)
 let%var tx_byte = bits 8 and rx_byte = bits 8 and rx_ok = bits 1
 
-let uart = line ~tx ~rx ~bit_order:Lsb_first (Timing.period (cycles_of baud_divisor))
+(* A divisor below 16 counts as 16 (3.75 Mbaud): the receiver's steps after
+   a character must end before the next start bit can fall, half a stop
+   bit after its read. *)
+let uart = line ~tx ~rx ~bit_order:Lsb_first (Timing.period (cycles_of ~min:(cycles 16) baud_divisor))
 
 (* One character; the receiver keeps parity (1) and framing (2) errors apart. *)
 let character ?ok ?else_ byte = chars ~parity:`Even ~stop:1 ?ok ?else_ [ field byte ]

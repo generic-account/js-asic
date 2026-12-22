@@ -171,17 +171,16 @@ let%transaction read_block =
 (* ---------------- Any command ---------------- *)
 
 let%param cmd_index = bits 6 and cmd_arg = bits 32
-let%param resp_kind = bits 2 (* 0: none; 1: R1, R1b, R6, R7 (into status); 2: R2 (long_resp); 3: R3 (ocr) *)
+(* An R2 goes into [cid], whatever register it carries: a second 120-bit
+   result would not fit in the engine's 32 register words. *)
+let%param resp_kind = bits 2 (* 0: none; 1: R1, R1b, R6, R7 (into status); 2: R2 (cid); 3: R3 (ocr) *)
 let%param resp_busy = bits 1 (* R1b *)
-let%result long_resp = bits 120
 let%var resp_index = bits 6
 
 let any_response =
   [ branch (resp_kind ==:. 1)
       [ crc7 ~ok:resp_ok [ expect gnd ~else_:bad; field resp_index; field status ]; expect vdd ~else_:bad ];
-    branch (resp_kind ==:. 2)
-      [ expect gnd ~else_:bad; expect (ones 6) ~else_:bad;
-        crc7 ~ok:resp_ok [ field long_resp ]; expect vdd ~else_:bad ];
+    branch (resp_kind ==:. 2) r2;
     branch (resp_kind ==:. 3) r3 ]
 
 let%transaction any_command =

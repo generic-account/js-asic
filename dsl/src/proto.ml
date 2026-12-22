@@ -2,6 +2,21 @@ open Ir
 
 let err fmt = Printf.ksprintf invalid_arg fmt
 
+(* ---------------- Engine limits (proto.mli: Engine limits) ---------------- *)
+
+let max_words = 32 (* 16-bit register words: params, results and multi-bit vars, each whole words *)
+let max_flags = 32 (* 1-bit vars *)
+let max_lines = 3
+let max_crc_configs = 2 (* CRCs wider than 1 bit: width, poly, init, xor_out *)
+let max_inputs = 4 (* inputs of one watched condition *)
+let max_slots = 8 (* watched conditions that combine inputs *)
+let max_on = 4 (* ~on entries *)
+let max_timers = 6 (* stable timers *)
+let max_timer_bits = 32 (* a stable's length *)
+let fifo_entries = 16 (* 16-bit entries in an engine's FIFO; a deeper one uses the frame buffer *)
+let latency_in = 2 (* a pin is seen this late (synchronisers) *)
+let latency_out = 1 (* a drive reaches the pin this late (pin sharing registers outputs) *)
+
 (* ---------------- Expressions: Hardcaml's Comb.Make over the IR ---------------- *)
 
 type t = Ir.expr
@@ -14,6 +29,7 @@ let rec show x =
   | Op (op, l) -> op ^ "(" ^ String.concat ", " (List.map show l) ^ ")"
   | Mux (s, l) -> "mux " ^ show s ^ " [" ^ String.concat "; " (List.map show l) ^ "]"
   | Select (a, hi, lo) -> Printf.sprintf "%s.:[%d, %d]" (show a) hi lo
+  | Shift (by, l) -> Printf.sprintf "log_shift %s %s" (show (List.hd l)) (show by)
   | Concat l -> "(" ^ String.concat " @: " (List.map show l) ^ ")"
   | Is (p, _) -> "is " ^ p.pin_name
   | Rises p -> "rises " ^ p.pin_name
@@ -69,6 +85,13 @@ module Prims = struct
 end
 
 include (Hardcaml.Comb.Make (Prims) : Hardcaml.Comb.S with type t := t)
+
+(* A run-time shift is one IR node (it costs as one, see [ops]): the value
+   shifted by each amount, as Hardcaml's chain of mux2s would give it. *)
+let log_shift op a by =
+  let stages = List.init (width by) Fun.id in
+  let shifted k = List.fold_left (fun x i -> if k land (1 lsl i) <> 0 then op x (1 lsl i) else x) a stages in
+  mk (Shift (by, List.init (1 lsl width by) shifted)) (width a)
 
 type width = { n : int; depth : int option }
 
@@ -159,10 +182,7 @@ let rises p = single "rises" p; mk (Rises p) 1
 let falls p = single "falls" p; mk (Falls p) 1
 (* A watched condition: what the engine's condition unit checks every
    cycle. Pins, edges, has_data, has_room, stable timers and 1-bit registers,
-   combined with &: |: ^: ~:, at most 4 of them. *)
-let max_inputs = 4
-let max_timers = 6
-
+   combined with &: |: ^: ~:, at most [max_inputs] of them. *)
 let watched what c =
   one_bit what c;
   let rec inputs x =
@@ -171,7 +191,7 @@ let watched what c =
     | Const _ -> []
     | Is (p, _) -> [ is p high ]
     | Rises _ | Falls _ | Has_data _ | Has_room _ | Stable _ -> [ x ]
-    | Reg _ when x.width = 1 -> [ x ]
+    | Reg (Var, _, _) when x.width = 1 -> [ x ]
     | _ ->
         err "%s %s: a watched condition is pins, edges, has_data, has_room, stable and 1-bit vars with &: |: ^: ~: (store anything else in a 1-bit var first)"
           what (show x)
@@ -179,15 +199,27 @@ let watched what c =
   let n = List.length (List.sort_uniq compare (inputs c)) in
   if n > max_inputs then err "%s %s: %d inputs; a watched condition has at most %d" what (show c) n max_inputs
 
-let stable c ~for_ = watched "stable" c; at_least 1 "stable ~for_" for_; mk (Stable (c, for_)) 1
+let stable c ~for_ =
+  watched "stable" c;
+  at_least 1 "stable ~for_" for_;
+  (match for_ with
+  | Cycles k when k >= 1 lsl max_timer_bits -> err "stable ~for_: %d cycles; a timer counts %d bits" k max_timer_bits
+  | Cycles_of (x, _) when width x > max_timer_bits -> err "stable ~for_: a %d-bit length; a timer counts %d bits" (width x) max_timer_bits
+  | _ -> ());
+  mk (Stable (c, for_)) 1
 
 type 'dir channel = Ir.channel
+
+let chunks w = (w + 15) / 16
+
+(* A FIFO's depth counts 16-bit entries; a word takes whole ones. *)
+let words_held ch = ch.chan_depth / chunks ch.chan_width
 
 (* At least [words] words, or room for them: more than the FIFO holds is never. *)
 let fill what ch words =
   if width words = 0 then err "%s %s ~words: 0 bits" what ch.chan_name;
   match const_value words with
-  | Some k when k > ch.chan_depth -> err "%s %s ~words:%d: the FIFO holds %d" what ch.chan_name k ch.chan_depth
+  | Some k when k > words_held ch -> err "%s %s ~words:%d: the FIFO holds %d" what ch.chan_name k (words_held ch)
   | _ -> ()
 
 let has_room ?(words = vdd) ch = fill "has_room" ch words; mk (Has_room (ch, words)) 1
@@ -289,13 +321,15 @@ module Timing = struct
     Clocked { clock; sample; idle; t_low; t_high; t_hold }
 
   (* The settle check: each phase is at least p/2 - 1 cycles, and tx must
-     have changed (seen 2 cycles late, then t_hold) within it. *)
+     have changed on the pin within it: the change edge is seen 2 cycles
+     late, tx changes t_hold later and reaches the pin 1 cycle after that. *)
   let clocked_by ?(t_hold = Cycles 0) ~min_period ~sample clock =
     single "Timing.clocked_by" clock;
     let h = constant "Timing.clocked_by ~t_hold:" t_hold in
     let p = constant "Timing.clocked_by ~min_period:" min_period in
-    if not (2 + h < (p / 2) - 1) then
-      err "Timing.clocked_by: 2 + t_hold (%d cycles) is not less than min_period/2 - 1 (%d cycles)" (2 + h) ((p / 2) - 1);
+    let settle = latency_in + h + latency_out in
+    if not (settle < (p / 2) - 1) then
+      err "Timing.clocked_by: 3 + t_hold (%d cycles) is not less than min_period/2 - 1 (%d cycles)" settle ((p / 2) - 1);
     Clocked_by { clock; sample; t_hold; min_period }
 
   let pulses ~zero ~one ?read () =
@@ -370,7 +404,7 @@ let stream ?words ?until ?count ?else_ ch =
     (fun w ->
       if width w = 0 then err "%s ~words: 0 bits" what;
       match const_value w with
-      | Some k when (not ch.to_host) && k > ch.chan_depth -> err "%s ~words:%d: the FIFO holds %d" what k ch.chan_depth
+      | Some k when (not ch.to_host) && k > words_held ch -> err "%s ~words:%d: the FIFO holds %d" what k (words_held ch)
       | _ -> ())
     words;
   [ Stream { ch; words; until; count; else_ = Option.map flat else_ } ]
@@ -383,6 +417,9 @@ let crc ?(init = 0) ?(xor_out = 0) ?ok ?reg ~width ~poly over =
   if poly = 0 then err "crc ~poly:0";
   if over = [] then err "crc over nothing";
   if List.exists has_skip over then err "crc over a skip: nobody drives those bits";
+  (* one CRC unit, and a parity flop beside it *)
+  if width > 1 && List.exists (exists_item (function Crc { width; _ } -> width > 1 | _ -> false)) over then
+    err "crc inside crc: an engine runs one CRC wider than 1 bit at a time (parity inside is fine)";
   let fits what v = if v < 0 || v >= 1 lsl width then err "crc %s:0x%x: more than %d bits" what v width in
   fits "~poly" poly;
   fits "~init" init;
@@ -596,24 +633,40 @@ let ( := ) dst x =
 
 (* ---------------- Step costs ---------------- *)
 
-let chunks w = (w + 15) / 16
 let widest l = List.fold_left (fun m (y : Ir.expr) -> max m y.width) 0 l
 
 let rec time_exprs = function
   | Cycles _ -> []
   | Cycles_of (x, bound) -> x :: List.concat_map time_exprs (Option.to_list bound)
 
-(* Cycles for the operators in [x]: 1 per operator or concatenation per 16
-   bits of its widest input, 1 per select per 16 bits it selects; [~:] is
-   free. A [stable]'s condition is watched, not computed; its run-time
-   length costs as any expression. *)
+let rec uninverted x = match x.e with Op ("~:", [ a ]) -> uninverted a | _ -> x
+let is_flag x = match (uninverted x).e with Reg (Var, _, _) -> x.width = 1 | _ -> false
+let is_zero x = match x.e with Const b -> not (String.contains b '1') | _ -> false
+
+(* A concatenation's pieces: each part's bits that land in one 16-bit word
+   of the result, but none for a part of 0s. *)
+let pieces l =
+  let add (lo, k) x =
+    let k = if is_zero x then k else k + ((lo + x.width - 1) / 16) - (lo / 16) + 1 in
+    (lo + x.width, k)
+  in
+  snd (List.fold_left add (0, 0) (List.rev l))
+
+(* Cycles for the operators in [x]: 1 per operator per 16 bits of its
+   widest input; a concatenation, 1 per piece; an n-way mux, n - 1 per 16
+   bits, and 1 more for a selector that is not a 1-bit var; 1 per select
+   per 16 bits it selects; a [log_shift], 1 per 16 bits; [~:] is free. A
+   [stable]'s condition is watched, not computed; its run-time length
+   costs as any expression. *)
 let rec ops x =
   let sum l = List.fold_left (fun s y -> s + ops y) 0 l in
   match x.e with
   | Op (("*:" | "*+"), _) -> err "%s: a multiply is not done in a step" (show x)
   | Op ("~:", [ a ]) -> ops a
-  | Op (_, l) | Concat l -> chunks (widest l) + sum l
-  | Mux (s, l) -> ((List.length l - 1) * chunks (widest l)) + sum (s :: l)
+  | Op (_, l) -> chunks (widest l) + sum l
+  | Concat l -> pieces l + sum l
+  | Mux (s, l) -> ((List.length l - 1) * chunks (widest l)) + (if is_flag s then 0 else 1) + sum (s :: l)
+  | Shift (by, l) -> chunks x.width + ops by + ops (List.hd l)
   | Select (a, hi, lo) -> chunks (hi - lo + 1) + ops a
   | Stable (_, t) -> sum (time_exprs t)
   | Has_data (_, w) | Has_room (_, w) -> ops w
@@ -660,8 +713,10 @@ let rec lead ~sending items =
   | By_receiver l :: _ -> lead ~sending:(not sending) l
   | _ -> 0
 
-(* Whether this side drives a frame's first bit; None if it is never due
-   (a chars start bit). Where branches differ, ours: it is due sooner. *)
+(* Whether a frame's first bit is due at its change (this side drives it)
+   rather than its read; None if it is never due (a chars start bit we
+   send). A chars start bit we read is due at its change: we must be
+   waiting for its fall. Where branches differ, the change: it is sooner. *)
 let either a b =
   match a, b with
   | Some x, Some y -> Some (x || y)
@@ -670,7 +725,7 @@ let either a b =
 
 let rec first_ours ~sending items =
   match items with
-  | Chars _ :: _ -> None
+  | Chars _ :: _ -> if sending then None else Some true
   | Branch (_, a, b) :: rest -> either (first_ours ~sending (a @ rest)) (first_ours ~sending (b @ rest))
   | (Crc { over; _ } | Stuffed { over; _ } | Monitored { over; _ } | Arbitration { over; _ }) :: _ ->
       first_ours ~sending over
@@ -855,29 +910,42 @@ module Errors = Set.Make (Int)
 (* Everything a process touches. *)
 type uses = {
   mutable pins : Ir.pin list;
-  mutable regs : (reg * string * int) list;
+  mutable regs : (reg * string * int * int) list; (* kind, name, id, width *)
   mutable chans : Ir.channel list;
   mutable errors : int; (* distinct errors that can reach the host *)
   mutable fails : Errors.t; (* those of the transaction being checked *)
   mutable timers : Ir.expr list; (* distinct stable conditions *)
+  mutable slots : Ir.expr list; (* distinct watched conditions that combine inputs *)
+  mutable ons : Ir.node list; (* distinct machines with an ~on *)
+  mutable lines : line list;
+  mutable crcs : (int * int * int * int) list; (* CRC configurations wider than 1 bit *)
 }
 
 let add_wire u (p : Ir.pin) = if not (List.exists (fun (q : Ir.pin) -> q.pin_id = p.pin_id) u.pins) then u.pins <- p :: u.pins
 let add_pin u p = List.iter (add_wire u) (members p)
 let add_chan u (c : Ir.channel) = if not (List.exists (fun (d : Ir.channel) -> d.chan_id = c.chan_id) u.chans) then u.chans <- c :: u.chans
+let add_new l x = if List.mem x l then l else x :: l
+
+(* A watched condition takes a slot of the condition unit unless it is one
+   input (or its [~:]). *)
+let add_condition u c =
+  match (uninverted c).e with
+  | Op (("&:" | "|:" | "^:"), _) -> u.slots <- add_new u.slots c
+  | _ -> ()
 
 let rec expr u x =
   match x.e with
-  | Reg (k, n, i) -> if not (List.mem (k, n, i) u.regs) then u.regs <- (k, n, i) :: u.regs
+  | Reg (k, n, i) -> if not (List.exists (fun (_, _, j, _) -> j = i) u.regs) then u.regs <- (k, n, i, x.width) :: u.regs
   | Is (p, _) | Rises p | Falls p -> add_pin u p
   | Has_data (c, w) | Has_room (c, w) -> add_chan u c; expr u w
   | Stable (c, t) ->
-      if not (List.mem x u.timers) then u.timers <- x :: u.timers;
+      u.timers <- add_new u.timers x;
+      add_condition u c;
       expr u c;
       ignore (ops x) (* its run-time length: no multiply *);
       List.iter (expr u) (time_exprs t)
   | Op (_, l) | Concat l -> List.iter (expr u) l
-  | Mux (s, l) -> List.iter (expr u) (s :: l)
+  | Mux (s, l) | Shift (s, l) -> List.iter (expr u) (s :: l)
   | Select (a, _, _) -> expr u a
   | Const _ -> ()
   | Drive_value _ | Drive_enable _ | Pin_in _ -> err "pin_in is for a program's custom share, not a process"
@@ -897,7 +965,7 @@ let rec jumps l = match List.rev l with (Fail _ | Goto _) :: _ -> true | Branch 
 let rec leaves x =
   match x.e with
   | Op (_, l) | Concat l -> List.concat_map leaves l
-  | Mux (s, l) -> List.concat_map leaves (s :: l)
+  | Mux (s, l) | Shift (s, l) -> List.concat_map leaves (s :: l)
   | Select (a, _, _) -> leaves a
   | _ -> [ x ]
 
@@ -956,8 +1024,41 @@ let rec items check u c = function
       check u { c with later = List.concat_map (stored ~reads:c.reads) rest @ c.later } x;
       items check u { c with at = Option.bind c.at (fun from -> lengths ~from [ x ]) } rest
 
+(* Where one side's drive and the other's read meet in one bit (this side
+   reads back its own bits, or a [by_receiver] answers a start it sees),
+   the level is read 3 cycles after the drive that sets it would land in
+   time: 2 to see the pin, 1 for the drive to reach it. The bit must still
+   read the same. *)
+let round_trip what (l : line) f ~sending =
+  let lag = latency_in + latency_out in
+  let has p = List.exists (exists_item p) f in
+  let own = sending && has (function Monitored _ | Arbitration _ -> true | _ -> false) in
+  let answer = has (function By_receiver _ -> true | _ -> false) in
+  match l.timing with
+  | Period { bit; sample; _ } when own || answer -> (
+      let read p = match sample with Some s -> constant "~sample" s | None -> if l.coding = Manchester then p * 3 / 4 else p / 2 in
+      match shortest 4 bit with
+      | Some p when read p < lag ->
+          err "%s: a bit is read back %d cycles after its change; it reaches the pin and is seen %d cycles later" what (read p) lag
+      | _ -> ())
+  | Clocked { clock; t_hold; sample; t_low; t_high; _ } when own && clock.kind <> Open_drain -> (
+      (* an open-drain clock's read phase starts when it is seen high *)
+      match minimum t_hold, shortest 2 (fst (Timing.phases ~sample ~t_low ~t_high)) with
+      | Some h, Some first when first < h + lag ->
+          err "%s: tx changes %d cycles into a %d-cycle phase, and is read back %d cycles after it changes" what h first lag
+      | _ -> ())
+  | Pulses { zero; one; read = Some r } when own || answer ->
+      let r = constant "~read" r in
+      let steady symbol = r >= lag && List.for_all (fun d -> level_at symbol (r - d) = level_at symbol r) (List.init lag succ) in
+      if not (steady zero && steady one) then
+        err "%s: a symbol changes level in the %d cycles before ~read, where a read back or an answer lands (%d to see the pin, %d to drive it)"
+          what lag latency_in latency_out
+  | _ -> ()
+
 let transfer check u (l : line) f ~sending =
   let what = if sending then "send" else "receive" in
+  u.lines <- add_new u.lines l;
+  round_trip what l f ~sending;
   let own, other = if sending then (l.tx, l.rx) else (l.rx, l.tx) in
   (match own with
   | Some p -> add_pin u p
@@ -988,12 +1089,14 @@ let rec check u c n =
   (* Worked out in a frame, inside the bit before, as in a step: done
      before the bit is due (Lines: due). The bit is ours if we do not
      read it (nobody drives a skip). An item that starts a character is
-     worked out before its start bit, which is never due. *)
+     worked out before its start bit: never due for its sender, due at
+     its fall for its reader. *)
   let costs ?(ours = not c.reads) what x extra =
     let k = extra + ops x in
+    let fits l ~ours = fits (Printf.sprintf "%s %s, worked out inside the bit before" what (show x)) k (room ~ours l) in
     match c.line with
-    | Some l when c.at <> Some [ 0 ] ->
-        fits (Printf.sprintf "%s %s, worked out inside the bit before" what (show x)) k (room ~ours l)
+    | Some l when c.at <> Some [ 0 ] -> fits l ~ours
+    | Some l when c.reads -> fits l ~ours:true
     | _ -> ()
   in
   let uses what ~later x =
@@ -1026,10 +1129,12 @@ let rec check u c n =
           if not c.reads then err "stream %s ~count: only a reader counts words" ch.chan_name;
           (* watched, not computed: its stable lengths cost as the receive starts *)
           Option.iter (uses "stream ~until" ~later:(reg_ids count @ c.later)) until;
+          Option.iter (add_condition u) until;
           write u "stream ~count" count)
         count;
       Option.iter (between ~runs:true "stream") else_
-  | Crc { ok; reg; over; _ } ->
+  | Crc { width; poly; init; xor_out; ok; reg; over } ->
+      if width > 1 then u.crcs <- add_new u.crcs (width, poly, init, xor_out);
       if c.reads && ok = None then err "crc is read here: give ~ok to store whether it matched";
       let ok = if c.reads then ok else None in
       Option.iter (write u "crc ~ok") ok;
@@ -1068,6 +1173,7 @@ let rec check u c n =
   | Assign (dst, x) -> write u ":=" dst; expr u x
   | Hold t -> time u t
   | Wait (x, t, elapsed, e) ->
+      add_condition u x;
       expr u x;
       Option.iter (time u) t;
       Option.iter (write u "wait ~elapsed") elapsed;
@@ -1075,13 +1181,15 @@ let rec check u c n =
   | Fail e -> u.fails <- Errors.add e u.fails
   | Goto _ -> ()
   | Machine { states; on; _ } ->
-      List.iter (fun (x, _) -> expr u x) on;
+      (* one machine built twice is one piece of shared code *)
+      if on <> [] then u.ons <- add_new u.ons n;
+      List.iter (fun (x, _) -> add_condition u x; expr u x) on;
       List.iter (fun (_, body) -> List.iter (check u c) body) states
   | Pop (ch, into) -> add_chan u ch; write u "pop ~into" into
   | Push (ch, x) -> add_chan u ch; expr u x
 
 let uses_of (p : process) =
-  let u = { pins = []; regs = []; chans = []; errors = 0; fails = Errors.empty; timers = [] } in
+  let u = { pins = []; regs = []; chans = []; errors = 0; fails = Errors.empty; timers = []; slots = []; ons = []; lines = []; crcs = [] } in
   List.iter
     (fun (t : transaction) ->
       u.fails <- Errors.empty;
@@ -1089,6 +1197,12 @@ let uses_of (p : process) =
       u.errors <- u.errors + Errors.cardinal u.fails)
     p.transactions;
   u
+
+(* 16-bit register words (params, results and multi-bit vars, each whole
+   words), and 1-bit vars. *)
+let registers u =
+  let flags, words = List.partition (fun (k, _, _, w) -> k = Var && w = 1) u.regs in
+  (List.fold_left (fun s (_, _, _, w) -> s + chunks w) 0 words, List.length flags)
 
 (* ---------------- Programs ---------------- *)
 
@@ -1183,7 +1297,7 @@ let program name { instances; share } =
   let uses = List.map (fun (i : instance) -> (i, uses_of i.process)) instances in
   let uses_of_inst i = List.assq i uses in
   owned "var or result"
-    (fun i -> List.filter_map (fun (k, n, id) -> if k = Param then None else Some (id, n)) (uses_of_inst i).regs)
+    (fun i -> List.filter_map (fun (k, n, id, _) -> if k = Param then None else Some (id, n)) (uses_of_inst i).regs)
     instances;
   owned "FIFO" (fun i -> List.map (fun (c : Ir.channel) -> (c.chan_id, c.chan_name)) (uses_of_inst i).chans) instances;
   let pins_on x (i : instance) = List.filter (fun (_, y) -> y = x) i.pins in
@@ -1265,7 +1379,10 @@ module Declare = struct
   let result = register Result
   let var = register Var
   let chan to_host name w =
-    { chan_name = name; chan_id = fresh (); chan_width = w.n; chan_depth = Option.value w.depth ~default:16; to_host }
+    let ch = { chan_name = name; chan_id = fresh (); chan_width = w.n; chan_depth = Option.value w.depth ~default:fifo_entries; to_host } in
+    if words_held ch = 0 then
+      err "%s: a %d-bit word takes %d entries of 16 bits; ~depth:%d holds none" name w.n (chunks w.n) ch.chan_depth;
+    ch
   let from_host = chan false
   let to_host = chan true
   let transaction name body =
@@ -1276,8 +1393,16 @@ module Declare = struct
   let process name ts =
     let p = { p_name = name; transactions = ts } in
     let u = uses_of p in
-    let n = List.length u.timers in
-    if n > max_timers then err "process %s: %d stable timers; an engine has %d" name n max_timers;
+    let limit what n max = if n > max then err "process %s: %d %s; an engine has %d" name n what max in
+    let words, flags = registers u in
+    limit "16-bit words of params, results and multi-bit vars" words max_words;
+    limit "1-bit vars" flags max_flags;
+    limit "lines" (List.length u.lines) max_lines;
+    limit "CRC configurations" (List.length u.crcs) max_crc_configs;
+    limit "watched conditions that combine inputs" (List.length u.slots) max_slots;
+    let entries s = function Machine { on; _ } -> s + List.length on | _ -> s in
+    limit "~on entries" (List.fold_left entries 0 u.ons) max_on;
+    limit "stable timers" (List.length u.timers) max_timers;
     p
 
   let program = program
@@ -1292,20 +1417,25 @@ let summary (p : program) =
   List.iter
     (fun (i : instance) ->
       let u = uses_of i.process in
-      let regs k = List.rev (List.filter_map (fun (k', n, _) -> if k = k' then Some n else None) u.regs) in
+      let regs k = List.rev (List.filter_map (fun (k', n, _, _) -> if k = k' then Some n else None) u.regs) in
       pr "  %s: %s\n" i.i_name
         (String.concat ", " (List.map (fun ((p : Ir.pin), x) -> p.pin_name ^ " => " ^ phys_name x) i.pins));
       pr "    transactions: %s\n" (String.concat ", " (List.map (fun (t : transaction) -> t.t_name) i.process.transactions));
       let list name l = if l <> [] then pr "    %s: %s\n" name (String.concat ", " l) in
       list "params" (regs Param);
       list "results" (regs Result);
-      list "FIFOs" (List.rev_map (fun (c : Ir.channel) -> (if c.to_host then "to_host " else "from_host ") ^ c.chan_name) u.chans);
+      let fifo (c : Ir.channel) =
+        (if c.to_host then "to_host " else "from_host ") ^ c.chan_name
+        ^ if c.chan_depth > fifo_entries then Printf.sprintf " (%d entries: the frame buffer)" c.chan_depth else ""
+      in
+      list "FIFOs" (List.rev_map fifo u.chans);
       let worst f = List.fold_left (fun m (t : transaction) -> max m (f (longest t.body))) 0 i.process.transactions in
       pr "    longest run of steps: %d cycles\n" (worst fst);
       pr "    costliest step: %d cycles\n" (worst snd);
-      pr "    vars: %d; errors reaching the host: %d\n"
-        (List.fold_left (fun s (k, _, _) -> if k = Var then s + 1 else s) 0 u.regs)
-        u.errors)
+      let words, flags = registers u in
+      pr "    vars: %d; register words: %d; 1-bit vars: %d; errors reaching the host: %d\n"
+        (List.fold_left (fun s (k, _, _, _) -> if k = Var then s + 1 else s) 0 u.regs)
+        words flags u.errors)
     p.instances;
   List.iter (fun (x, _) -> pr "  shared pin: %s\n" (phys_name x)) p.shares;
   Buffer.contents b

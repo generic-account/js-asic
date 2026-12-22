@@ -40,7 +40,7 @@ let encoder =
 (* GAP: no line delay compensation. Data comes back a cable's round trip
    after the MA rise that sent it, and we read at the next MA fall, half a
    bit later: cable plus transceivers must stay under half an MA period
-   (less 2 cycles for our synchroniser). BiSS masters at 10 MHz measure
+   (less 3 cycles: 1 for our MA to reach the pin, 2 for our synchroniser). BiSS masters at 10 MHz measure
    the delay (from the MA edge to the Ack's fall) and read that much later;
    a line has no run-time sample delay to do that. *)
 
@@ -121,7 +121,7 @@ let%transaction read_biss = [ biss_frame ~bad:fail ~deliver:[] ]
    Report 0 for success or
    the host error index plus one, then warning and position. *)
 let%param interval = bits 16
-let%to_host samples = bits 36 ~depth:32
+let%to_host samples = bits 36 ~depth:96 (* 32 words *)
 
 let report e =
   seq

@@ -170,7 +170,7 @@ let%transaction run_schedule =
    With [event] set, entry 0 is event triggered (2.3.3.2): we answer only
    when tx_data had a new word.
    GAP: no table indexed by a run-time value. A full LIN node config is a
-   table of 64 IDs; [mux id (split_lsb frames)] costs 63 cycles plus 64
+   table of 64 IDs; [mux id (split_lsb frames)] costs 64 cycles plus 64
    selects of the wide param, so this is 4 entries matched one by one. *)
 let%param frames = bits 44 and event = bits 1
 let%var fresh = bits 1
@@ -183,14 +183,17 @@ let take i = seq [ count := (gnd @: (entry_of i).:[8, 6]) +:. 1; classic := (ent
    wherever it is in a frame (a break ends the frame in progress). Physical layer:
    a responder without a crystal is within 14 % before it measures the
    sync byte; 1/8 + 1/64 is 14.1 %. *)
-let%var break_len = bits 20 and tolerance = bits 16 and lo = bits 16 and hi = bits 16
+let%var break_len = bits 20
 let break_seen = stable (is lin_rx low) ~for_:(cycles_of break_len)
+let tolerance = (zero 3 @: bit_cycles.:[15, 3]) +: (zero 6 @: bit_cycles.:[15, 6])
 
 (* 2.3.1.2: from the start of 0x55 to its fifth falling edge is eight bits.
-   Keep the waits consecutive, then divide the total by eight. *)
-let%var t1 = bits 19 and t2 = bits 19 and t3 = bits 19 and t4 = bits 19
-let%var span = bits 21
+   Add up the four spans edge to edge (each wait's ~elapsed counts from the
+   wait before it), then divide the total by eight. The registers hold 32
+   words, so one span at a time. *)
+let%var t = bits 19 and span = bits 21
 let measured = span.:[20, 3]
+let next_span = seq [ wait (falls lin_rx) ~elapsed:t; span := span +: uresize t 21 ]
 
 let responder = function
   | Idle -> [ resp_on := gnd; wait (stable (is lin_rx high) ~for_:(ms 4000)); report Bus_idle; goto Asleep ]
@@ -201,13 +204,15 @@ let responder = function
         n := zero 4;
         wait (is lin_rx high) (* the break delimiter *);
         branch (has_data tx_data) [ pop tx_data ~into:data; fresh := vdd ];
+        span := zero 21;
         wait (falls lin_rx);
-        wait (falls lin_rx) ~elapsed:t1;
-        wait (falls lin_rx) ~elapsed:t2;
-        wait (falls lin_rx) ~elapsed:t3;
-        wait (falls lin_rx) ~elapsed:t4;
-        span := uresize t1 21 +: uresize t2 21 +: uresize t3 21 +: uresize t4 21;
-        branch ((measured <: uresize lo 18) |: (measured >: uresize hi 18)) [ report Sync_error; goto Idle ];
+        next_span;
+        next_span;
+        next_span;
+        next_span;
+        branch
+          ((measured <: uresize (bit_cycles -: tolerance) 18) |: (measured >: uresize (bit_cycles +: tolerance) 18))
+          [ report Sync_error; goto Idle ];
         bit_time := measured.:[15, 0];
         wait (is lin_rx high) (* the sync byte's stop bit *);
         goto Pid ]
@@ -233,9 +238,6 @@ let responder = function
 let%transaction serve =
   [ bit_time := bit_cycles;
     break_len := (gnd @: bit_cycles @: zero 3) +: (zero 3 @: bit_cycles @: gnd) +: (zero 4 @: bit_cycles) (* 11 T *);
-    tolerance := (zero 3 @: bit_cycles.:[15, 3]) +: (zero 6 @: bit_cycles.:[15, 6]);
-    lo := bit_cycles -: tolerance;
-    hi := bit_cycles +: tolerance;
     resp_on := gnd;
     machine Idle ~on:[ (break_seen, Break); (late, Late) ] responder ]
 

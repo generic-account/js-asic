@@ -28,6 +28,10 @@ let%from_host bytes_in = bits 8 and words_in = bits 16
 let%result r = bits 8
 let%pin od_clk = open_drain
 let%to_host bytes_out = bits 8
+let%var big = bits 512 and long = bits 64 and huge = bits 33
+let%param flag_p = bits 1
+let%from_host quads_in = bits 32
+let%to_host quads_out = bits 32
 let line_ = line ~tx ~rx (Timing.period (us 1))
 let rx_only = line ~rx (Timing.period (us 1))
 let proc name steps = Declare.process name [ Declare.transaction "t" steps ]
@@ -177,7 +181,7 @@ let () =
       proc "cc"
         [ receive line_
             [ crc ~ok ~width:8 ~poly:7
-                [ crc ~ok:(lsb v) ~width:8 ~poly:7 [ stream bytes_out ~until:ok ~count:n ] ] ] ]);
+                [ crc ~ok:(lsb v) ~width:1 ~poly:1 [ stream bytes_out ~until:ok ~count:n ] ] ] ]);
   expect_error "arbitration inside by_receiver" (fun () ->
       proc "ab" [ receive line_ [ by_receiver [ arbitration ~won:ok [ field p ] ] ] ]);
   expect_error "crc wider than 32" (fun () -> crc ~ok ~width:33 ~poly:1 []);
@@ -413,8 +417,85 @@ let () =
   ignore (proc "chars ok" [ receive line_ [ chars ~ok ~parity:`Even ~stop:1 [ field v ] ]; send line_ [ chars ~ok ~stop:1 [ field v ] ] ]);
   (* An item inside a branch (or other group) that starts a character is
      not due; the next one, mid-character, is. *)
-  let late_in_char group = proc "lc" [ send fast [ chars ~stop:1 [ group [ field n; field ((v +: w +: v +: w).:[5, 0]) ] ] ] ] in
+  (* 6 cycles a bit: a read back (monitored) 3 cycles after the change sees it *)
+  let six = line ~tx ~rx (Timing.period (cycles 6)) in
+  let late_in_char group = proc "lc" [ send six [ chars ~stop:1 [ group [ field n; field ((v +: w +: v +: w).:[5, 0]) ] ] ] ] in
   expect_error "chars: mid-character item in a branch" (fun () -> late_in_char (branch ok));
   expect_error "chars: mid-character item in monitored" (fun () -> late_in_char (monitored ~else_:[ fail 0 ]));
   ignore (proc "char start" [ send fast [ chars ~stop:1 [ branch ok [ field (v +: w +: v +: w) ] ] ] ]);
+  (* The engine ISA study. [fast]: a sent bit is due 2 cycles after the
+     read before it; [six]: 3. *)
+  (* A concatenation costs 1 per piece; parts of 0s are free. *)
+  expect_error "concat: one per piece" (fun () -> proc "cp" [ send fast [ field (v @: w) ] ]);
+  expect_error "concat: a part across a word" (fun () -> proc "cw" [ send six [ field (v @: w @: v.:[3, 0]) ] ]);
+  ignore (proc "concat zeros" [ send fast [ field (zero 8 @: v) ] ]);
+  (* An n-way mux: n - 1, and 1 more unless its selector is a 1-bit var. *)
+  expect_error "mux: selector not a 1-bit var" (fun () -> proc "ms" [ send six [ field (mux2 (msb v) v w) ] ]);
+  ignore (proc "mux on a flag" [ send six [ field (mux2 ok v w) ]; send six [ field (mux2 (~:ok) v w) ] ]);
+  (* A run-time shift: 1 per 16 bits. *)
+  ignore (proc "log_shift" [ send six [ field (log_shift sll v n) ] ]);
+  expect_error "log_shift of 64 bits" (fun () -> proc "ls" [ send six [ field (log_shift srl long n) ] ]);
+  (* 2 cycles to see a pin, 1 for a drive to reach one. *)
+  expect_error "clocked_by: 3 + t_hold" (fun () ->
+      Timing.clocked_by ~sample:Rise ~min_period:(cycles 10) ~t_hold:(cycles 1) rx);
+  ignore (Timing.clocked_by ~sample:Rise ~min_period:(cycles 10) rx);
+  let readback l = proc "rb" [ send l [ monitored ~else_:[ fail 0 ] [ field v ] ] ] in
+  expect_error "period: read back 2 cycles after the change" (fun () -> readback fast);
+  ignore (readback six);
+  let clocked_rb ~t_low clock = line ~tx ~rx (Timing.clocked ~sample:Rise clock ~t_low ~t_high:(cycles 4) ~t_hold:(cycles 1)) in
+  expect_error "clocked: read back too soon in the phase" (fun () -> readback (clocked_rb ~t_low:(cycles 3) clk));
+  ignore (readback (clocked_rb ~t_low:(cycles 4) clk));
+  ignore (readback (clocked_rb ~t_low:(cycles 3) od_clk) (* read when the clock is seen high *));
+  let answered r = line ~tx ~rx (Timing.pulses ~zero:[ low, cycles 8; high, cycles 2 ] ~one:[ low, cycles 2; high, cycles 8 ] ~read:(cycles r) ()) in
+  expect_error "pulses: by_receiver answer 3 cycles late" (fun () -> proc "pa" [ send (answered 4) [ field v; by_receiver [ field w ] ] ]);
+  expect_error "pulses: answering 3 cycles late" (fun () -> proc "pb" [ receive (answered 4) [ field v; by_receiver [ field w ] ] ]);
+  ignore (proc "pulses answer" [ send (answered 6) [ field v; by_receiver [ field w ] ] ]);
+  (* FIFO depths count 16-bit entries. *)
+  expect_error "FIFO depth holds no word" (fun () -> Declare.to_host "wide" (bits 99 ~depth:6));
+  expect_error "has_room past 8 32-bit words" (fun () -> has_room quads_out ~words:(of_int ~width:4 9));
+  expect_error "stream past 8 32-bit words" (fun () -> stream quads_in ~words:(of_int ~width:4 9));
+  ignore (proc "quads" [ wait (has_room quads_out ~words:(of_int ~width:4 8)); send line_ [ stream quads_in ~words:(of_int ~width:4 8) ] ]);
+  ignore (Declare.from_host "deep" (bits 8 ~depth:2048) (* the frame buffer *));
+  (* One CRC wider than 1 bit at a time. *)
+  expect_error "crc inside crc" (fun () -> crc ~ok ~width:8 ~poly:7 [ field v; crc ~ok ~width:5 ~poly:5 [ field w ] ]);
+  expect_error "crc inside parity inside crc" (fun () ->
+      crc ~ok ~width:8 ~poly:7 [ crc ~ok ~width:1 ~poly:1 [ crc ~ok ~width:5 ~poly:5 [ field w ] ] ]);
+  ignore (proc "parity in crc" [ send line_ [ crc ~width:8 ~poly:7 [ field v; crc ~width:1 ~poly:1 [ field w ] ] ] ]);
+  (* Engine limits. *)
+  expect_error "33 register words" (fun () -> proc "rw" [ big := ~:big; v := w ]);
+  expect_error "a 1-bit param takes a word" (fun () -> proc "rp" [ big := ~:big; branch flag_p [ fail 0 ] ]);
+  ignore (proc "32 register words" [ big := ~:big ]);
+  let flags k = List.init k (fun i -> Declare.var (Printf.sprintf "f%d" i) (bits 1)) in
+  let set l = List.map (fun f -> f := vdd) l in
+  expect_error "33 1-bit vars" (fun () -> proc "fl" (set (flags 33)));
+  ignore (proc "32 1-bit vars" (set (flags 32)));
+  let four = [ line_; fast; six; answered 6 ] in
+  expect_error "4 lines" (fun () -> proc "li" (List.map (fun l -> send l [ field v ]) four));
+  ignore (proc "3 lines" (List.map (fun l -> send l [ field v ]) (List.tl four)));
+  let crcs k = List.init k (fun i -> send line_ [ crc ~width:8 ~poly:(i + 1) [ field v ] ]) in
+  expect_error "3 CRC configurations" (fun () -> proc "cr" (crcs 3));
+  ignore (proc "2 CRC configurations" (crcs 2 @ [ send line_ [ crc ~width:1 ~poly:1 [ field v ] ] ]));
+  let slots k = List.map (fun f -> wait (f &: is rx high)) (flags k) in
+  expect_error "9 compound conditions" (fun () -> proc "sl" (slots 9));
+  ignore (proc "8 compound conditions" (slots 8 @ [ wait (~:ok); wait (is rx low) ]));
+  let ons k = List.map (fun f -> (f, 0)) (flags k) in
+  expect_error "5 ~on entries" (fun () -> proc "on" [ machine 0 ~on:(ons 5) (fun _ -> [ hold (cycles 1) ]) ]);
+  let shared = machine 0 ~on:(ons 4) (fun _ -> [ hold (cycles 1) ]) in
+  ignore (proc "4 ~on entries, shared" [ shared; shared ]);
+  expect_error "stable of 2^32 cycles" (fun () -> stable ok ~for_:(cycles (1 lsl 32)));
+  expect_error "stable of a 33-bit length" (fun () -> stable ok ~for_:(cycles_of huge));
+  ignore (stable ok ~for_:(cycles_of huge.:[31, 0]));
+  (* A watched condition's 1-bit inputs are vars, not params. *)
+  expect_error "param in a watched condition" (fun () -> wait flag_p);
+  (* A chars start bit we read is due at its fall. *)
+  let unbounded_rx = line ~tx ~rx (Timing.period (cycles_of v)) in
+  let chars_twice ~sending l =
+    let char = [ chars ~ok ~stop:1 [ field v ] ] in
+    let transfer = if sending then send l char else receive l char in
+    proc "ct" [ transfer; w := v; n := w.:[1, 0]; transfer ]
+  in
+  expect_error "chars reader: start bit needs a ~min" (fun () -> chars_twice ~sending:false unbounded_rx);
+  expect_error "chars reader: start bit due at its fall" (fun () -> chars_twice ~sending:false fast);
+  ignore (chars_twice ~sending:true unbounded_rx);
+  ignore (chars_twice ~sending:true fast);
   if !failures > 0 then exit 1

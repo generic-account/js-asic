@@ -33,7 +33,7 @@ let sent = line ~tx:sent_tx (Timing.period (cycles_of ~min:(us 3) tick_cycles))
 let pulse v = [ reserved (zero 5); reserved (ones 7); skip v ]
 
 (* GAP: the CRC unit only sees wire bits, and these are ticks. J2716
-   5.4.2.4.1's 16-entry table, in the ALU (15 cycles for the mux). *)
+   5.4.2.4.1's 16-entry table, in the ALU (16 cycles for the mux). *)
 let crc4_table c =
   mux c (List.map (of_int ~width:4) [ 0; 13; 7; 10; 14; 3; 9; 4; 1; 12; 6; 11; 15; 2; 8; 5 ])
 

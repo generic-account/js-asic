@@ -28,6 +28,18 @@
     runs: e.g. a param in a received frame, two programs driving a pin
     without [~share], a width mismatch.
 
+    {b Engine limits.} A process runs on one engine, which holds at most
+    (more is a build error):
+    - 32 words of 16 bits for its params, results and multi-bit vars
+      (each takes whole words; a 1-bit param or result takes one), and
+      32 1-bit vars;
+    - 3 lines, and 2 CRC configurations (width, poly, init and xor_out;
+      parity aside);
+    - 8 watched conditions that combine inputs (see Conditions), each of
+      at most 4 inputs; 4 [~on] entries (a machine built twice the same
+      counts once); 6 [stable] timers, of lengths up to 32 bits;
+    - FIFOs of 16 entries of 16 bits; a deeper one uses the frame buffer.
+
     {b Params} are written by the host only while no process that uses
     them runs a transaction. *)
 
@@ -40,11 +52,15 @@ include Hardcaml.Comb.S with type t := t
 type width
 
 val bits : ?depth:int -> int -> width
-(** [bits 8 ~depth:2048]: a host FIFO of 2048 8-bit words (default 16). *)
+(** [bits 8 ~depth:2048]: a host FIFO of 2048 entries of 16 bits (default
+    16), each 8-bit word in one; a 99-bit word takes 7. *)
 
 (** {1 Time} Exact counts of 60 MHz cycles ([ns] rounds up; a fraction of
-    a bit rounds down). A pin is seen 2 cycles late (synchronisers); a
-    time counted from a pin counts from when the engine sees it.
+    a bit rounds down). A pin is seen 2 cycles late (synchronisers), and a
+    drive reaches the pin 1 cycle later (pin sharing registers outputs); a
+    time counted from a pin counts from when the engine sees it. So a
+    level this side drives is seen 3 cycles after the drive (Lines: read
+    back).
 
     {b Timed steps} take at least 1 cycle: [send], [receive], [hold],
     [wait], and a [pop] that finds no word. The steps between two timed
@@ -52,10 +68,14 @@ val bits : ?depth:int -> int -> width
     transfer: see Lines), one after another, each for a fixed time:
     - [x := e], [push], [pop]: 1 cycle per 16 bits stored, plus [e];
       [branch c]: 1, plus [c]; [drive], [goto]: 1; [fail]: 0;
-    - an expression: 1 per operator or concatenation ([a @: b @: c] is
-      one) per 16 bits of its widest input; an n-way [mux], n - 1; a
-      select, 1 per 16 bits selected; [~:], 0; a multiply is a build
-      error; storing into a concatenation costs each var's 16-bit words.
+    - an expression: 1 per operator per 16 bits of its widest input; a
+      concatenation, 1 per piece: a part's bits that land in one 16-bit
+      word of the result, none for a part of 0s ([a @: b @: c] of bytes
+      is 3, [zero 8 @: a] 1); an n-way [mux], n - 1 per 16 bits, and 1
+      more if its selector is not a 1-bit var (or its [~:]); a select, 1
+      per 16 bits selected; [log_shift], 1 per 16 bits; [~:], 0; a
+      multiply is a build error; storing into a concatenation costs each
+      var's 16-bit words.
     A timed step's run-time lengths, the [stable]s and [~words] it watches
     and its first bit's work (Lines) cost as expressions at the end of the run
     before it. A run's [drive]s land together as it ends (a pin driven
@@ -113,10 +133,11 @@ val lanes : 'c pin list -> 'c pin
     {b Watched conditions} ([wait], [~on], [stable], [stream ~until]) are
     checked every cycle by the engine's condition unit, not its ALU. They
     combine at most 4 inputs (pins, [rises], [falls], [has_data],
-    [has_room], [stable] and 1-bit vars; [is p low] and [is p high] are one
-    input) with [&:], [|:], [^:] and [~:]; store anything else into a 1-bit
-    var first. A process has at most 6 [stable] timers. (The 4 and 6 are
-    placeholders for the hardware.)
+    [has_room], [stable] and 1-bit vars, not params; [is p low] and [is p
+    high] are one input) with [&:], [|:], [^:] and [~:]; store anything
+    else into a 1-bit var first. One that combines inputs takes a slot of
+    the condition unit; one input, or its [~:], takes none (Engine
+    limits).
 
     A watched condition acts 1 cycle after the engine sees it hold (a
     [wait] ends, an [~on] fires); one true as a [wait] or [machine]
@@ -142,10 +163,10 @@ val stable : t -> for_:time -> t
 type +'dir channel
 
 val has_data : ?words:t -> [ `From_host ] channel -> t
-(** Holds at least [words] (default 1) words not yet removed. *)
+(** Holds at least [words] (default 1) whole words not yet removed. *)
 
 val has_room : ?words:t -> [ `To_host ] channel -> t
-(** Can take [words] (default 1) more words without dropping one. *)
+(** Can take [words] (default 1) more whole words without dropping one. *)
 
 (** {1 Nodes} *)
 
@@ -190,8 +211,19 @@ type no_machine
       in a frame, a sent value, a test, [~bits], [~words], a stream
       word) starts after the bit before is read and must end before it
       is due, at the shortest bits the timing and [min]s allow: a build
-      error otherwise. A [chars] start bit is never due (tx idles until
-      it is ready). Nothing else can be late.
+      error otherwise. A [chars] start bit is never due for its sender
+      (tx idles until it is ready); its reader must be waiting for its
+      fall, so it is due at its change. Nothing else can be late.
+    - {b Read back.} Where this side reads back its own bits
+      ([monitored], [arbitration]) or a [by_receiver] bit answers within
+      the other side's (the transmitter reads it, or we answer), the
+      level is read 3 cycles late (2 to see the pin, 1 for the drive to
+      reach it), and must still be the bit's: a [period] read comes at
+      least 3 cycles after the change; a [clocked] tx changes at least 3
+      cycles before the read (on an open-drain clock the read phase
+      starts when the clock is seen high, so it does); no [pulses]
+      symbol changes level in the 3 cycles before [read]. A build error
+      otherwise.
     - {b Cut off.} An [~on] or the host's stop cuts off a timed step at
       once, and a run as its current step ends: nothing the step would
       still do happens, the drives already issued in the run land, tx
@@ -206,8 +238,9 @@ type no_machine
       level): SPI modes 0 to 3 are [~sample:Rise], [Fall ~idle:low],
       [Fall], [Rise ~idle:high]. Fresh, the first phase starts at once.
       On an open-drain clock high is released, and the high phase starts
-      when the clock reads high (a target stretches it) and ends early if
-      someone else pulls it low (controllers synchronise).
+      when the clock reads high (a target stretches it; at least 3 cycles
+      after the release) and ends early if someone else pulls it low
+      (controllers synchronise).
     - [clocked_by]: read at the [sample] edge; tx changes [t_hold] after
       the other, the change edge. Fresh, the first bit changes [t_hold]
       after the last change edge if the clock still has the level it
@@ -244,8 +277,9 @@ module Timing : sig
   val clocked_by : ?t_hold:time -> min_period:time -> sample:edge -> [> `Read ] pin -> timing
   (** [min_period], a constant: the other side's shortest period. The
       checks take each phase to be at least [min_period/2 - 1] cycles;
-      [2 + t_hold] (a constant) must be less than that: a build error
-      otherwise. *)
+      tx reaches the pin [3 + t_hold] cycles after the change edge (seen
+      2 late, the drive 1 more; [t_hold] a constant), which must be less
+      than that: a build error otherwise. *)
 
   val pulses :
     zero:([< `Low | `High | `Released ] level * time) list ->
@@ -261,7 +295,7 @@ module Timing : sig
       it, a bit is read where the symbols first differ. In a [by_receiver]
       item the transmitter sends a 1's first level and the receiver its
       own symbol from the start it sees (on an open-drain pin a 0 wins:
-      1-Wire's read slots, CEC's ACK). *)
+      1-Wire's read slots, CEC's ACK), 3 cycles late (Lines: read back). *)
 end
 
 type bit_order = Ir.bit_order =
@@ -361,7 +395,8 @@ val crc :
     is the last [width] bits of the whole words read (pushed and counted
     like the rest); fewer than [width] bits do not match. Around a
     [stuffed] or [chars], it covers the data bits only, not the added
-    ones. *)
+    ones. A [crc] wider than 1 bit may not be inside another (a parity
+    may): an engine runs one at a time. *)
 
 val stuffed : ?value:t -> ?else_:('s, 'e) step list -> after:int -> ('s, 'e) item list -> ('s, 'e) item
 (** A complement bit after [after] equal bits (of [value] only, if given,
@@ -528,4 +563,6 @@ end
 
 val ir : program -> Ir.program (** for backends *)
 
-val summary : program -> string (** engines, pins, and per process its params, results, FIFOs *)
+val summary : program -> string
+(** engines, pins, and per process its params, results, FIFOs, longest
+    run and costliest step, and register words and 1-bit vars *)

@@ -39,8 +39,9 @@ let tx_bus = line ~tx:sd_out ~idle:low clock
 let padding = branch padded [ reserved (zero 8) ]
 
 (* The edge that starts a frame: WS falls (I2S, the left slot), or the
-   frame sync rises (TDM, slot 0). *)
-let frame_starts = (falls ws &: ~:tdm) |: (rises ws &: tdm)
+   frame sync rises (TDM, slot 0). A watched condition reads 1-bit vars,
+   not params, so each process first copies [tdm] into its own [mode]. *)
+let frame_starts mode = (falls ws &: ~:mode) |: (rises ws &: mode)
 
 (* No SCK edge for 20 us (the slowest I2S here, 8 kHz x 64, has 2 us bits). *)
 let clock_stopped = stable (is sck low) ~for_:(us 20) |: stable (is sck high) ~for_:(us 20)
@@ -59,8 +60,8 @@ type sync = Sync | Slot | Lost
 (* ---------------- Receiver ---------------- *)
 
 let%var sample_hi = bits 16 and sample_lo = bits 8
-let%var rx_last = bits 4 and rx_slot = bits 4 and next_slot = bits 4 and rx_wrap = bits 1
-let%to_host rx_samples = bits 28 ~depth:64 (* slot, sample; slot 15: lost sync, the next word is slot 0 *)
+let%var rx_last = bits 4 and rx_slot = bits 4 and next_slot = bits 4 and rx_wrap = bits 1 and rx_tdm = bits 1
+let%to_host rx_samples = bits 28 ~depth:128 (* 64 words: slot, sample; slot 15: lost sync, the next word is slot 0 *)
 
 (* GAP: I2S lets word lengths differ: a receiver zero-fills a short word
    and drops the extra bits of a long one, the WS edge saying where the
@@ -69,9 +70,10 @@ let%to_host rx_samples = bits 28 ~depth:64 (* slot, sample; slot 15: lost sync, 
    bits read so far, MSB-aligned) would cover it. *)
 let%transaction receive_audio =
   [ rx_last := slots -:. 1;
+    rx_tdm := tdm;
     machine Sync ~on:[ (clock_stopped, Lost) ] (function
       | Sync ->
-          [ wait frame_starts;
+          [ wait (frame_starts rx_tdm);
             next_slot := zero 4;
             receive rx_bus [ reserved gnd (* the last bit of the slot before *) ];
             goto Slot ]
@@ -92,15 +94,16 @@ let%process audio_rx = [ receive_audio ]
 (* ---------------- Transmitter ---------------- *)
 
 (* One FIFO word per slot. Underrun sends a whole silent sample. *)
-let%from_host tx_samples = bits 24 ~depth:32
+let%from_host tx_samples = bits 24 ~depth:64 (* 32 words *)
 let%to_host tx_lost = bits 4 (* the slot where WS was out of place, or 15: SCK stopped *)
-let%var tx_slot = bits 4 and tx_last = bits 4 and tx_wrap = bits 1
+let%var tx_slot = bits 4 and tx_last = bits 4 and tx_wrap = bits 1 and tx_tdm = bits 1
 
 let%transaction send_audio =
   [ tx_last := slots -:. 1;
+    tx_tdm := tdm;
     machine Sync ~on:[ (clock_stopped, Lost) ] (function
       | Sync ->
-          [ wait frame_starts;
+          [ wait (frame_starts tx_tdm);
             tx_slot := zero 4;
             send tx_bus [ reserved gnd (* the bit after the WS edge *) ];
             goto Slot ]
@@ -132,23 +135,26 @@ let clocks =
   line ~tx:ws_out ~idle:low
     (Timing.clocked ~sample:Rise sck_out ~t_low:half ~t_high:half ~t_hold:(cycles 1))
 
-let%var k = bits 4 and ws_first = bits 1
+let%var k = bits 4 and ws_first = bits 1 and k_last = bits 4 and clk_tdm = bits 1
 
 (* WS over slot k, counted from its first bit (the one after the edge):
    I2S: low for slot 0, high for slot 1. TDM: high in slot 0's first bit.
    The level after the first bit is worked out inside the first bit: the
-   steps between two sends have only SCK's high phase and t_hold. *)
+   steps between two sends have only SCK's high phase and t_hold (11
+   cycles; they take 10, with [tdm] and [slots - 1] in vars). *)
 let ws_level n = mux2 (lsb k &: ~:tdm) (ones n) (zero n)
 let%transaction make_clocks =
   [ k := zero 4;
+    k_last := slots -:. 1;
+    clk_tdm := tdm;
     branch (~:tdm) [ drive ws_out high ];
     forever
-      [ ws_first := mux2 tdm (k ==:. 0) (lsb k);
+      [ ws_first := mux2 clk_tdm (k ==:. 0) (lsb k);
         send clocks
           [ field ws_first;
             field (ws_level 23);
             branch padded [ field (ws_level 8) ] ];
-        k := mux2 (k ==: slots -:. 1) (zero 4) (k +:. 1) ] ]
+        k := mux2 (k ==: k_last) (zero 4) (k +:. 1) ] ]
 
 let%process audio_clocks = [ make_clocks ]
 

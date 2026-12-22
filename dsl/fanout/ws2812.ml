@@ -23,7 +23,7 @@ let ws =
     (Timing.pulses ~zero:[ (high, ns 400); (low, ns 850) ] ~one:[ (high, ns 800); (low, ns 450) ] ())
 
 let%param count = bits 10 (* LEDs in the strip *)
-let%from_host pixels = bits 24 ~depth:16 (* G, R, B *)
+let%from_host pixels = bits 24 ~depth:32 (* 16 words: G, R, B *)
 let%var sent = bits 10
 
 type state = Pixel | Latch

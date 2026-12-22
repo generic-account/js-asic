@@ -6,7 +6,7 @@ type pin_kind = Input | Output | Open_drain | Inout | Lanes of pin list (* first
 and pin = { pin_name : string; pin_id : int; kind : pin_kind }
 type level = Low | High | Released
 type phys = Ui of int | Uo of int | Uio of int (* Tiny Tapeout pin banks *)
-type channel = { chan_name : string; chan_id : int; chan_width : int; chan_depth : int; to_host : bool }
+type channel = { chan_name : string; chan_id : int; chan_width : int; chan_depth : int (* 16-bit entries *); to_host : bool }
 type reg = Param | Result | Var
 
 type time = Cycles of int | Cycles_of of expr * time option (* expression and lower bound *)
@@ -20,6 +20,7 @@ and expr_node =
   | Mux of expr * expr list
   | Select of expr * int * int
   | Concat of expr list (* MSB first *)
+  | Shift of expr * expr list (* log_shift: by the run-time amount, the value shifted by 0, 1, ... (the first is the value) *)
   | Is of pin * level
   | Rises of pin
   | Falls of pin
