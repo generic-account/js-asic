@@ -5,7 +5,7 @@ export PATH := $(CURDIR)/$(VENV)/bin:$(PATH):$(HOME)/.local/opt/oss-cad-suite/bi
 .PHONY: gen test formal check area
 
 gen:
-	dune build --root hw
+	dune build
 	hw/_build/default/bin/gen.exe src formal
 
 $(VENV): test/requirements.txt
@@ -14,7 +14,7 @@ $(VENV): test/requirements.txt
 	touch $(VENV)
 
 test: $(VENV)
-	dune test --root hw
+	dune test
 	cd test && $(MAKE) clean && $(MAKE)
 	python -m cocotb_tools.check_results test/results.xml
 
@@ -27,5 +27,5 @@ check: gen
 	$(MAKE) test formal
 
 area:
-	dune build --root hw
+	dune build
 	hw/area.sh
