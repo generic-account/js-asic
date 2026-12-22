@@ -6,7 +6,7 @@ export PATH := $(CURDIR)/$(VENV)/bin:$(PATH):$(HOME)/.local/opt/oss-cad-suite/bi
 
 gen:
 	dune build
-	hw/_build/default/bin/gen.exe src formal
+	_build/default/hw/bin/gen.exe src formal
 
 $(VENV): test/requirements.txt
 	uv venv -q --allow-existing $(VENV)
