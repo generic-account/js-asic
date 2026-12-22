@@ -2,382 +2,616 @@
 
    One module for the RTL and the microcode compiler. Plain OCaml (no
    Hardcaml): the RTL takes field positions from [layout] and [field], the
-   compiler builds [word]s and [encode]s them, and both are generated from
-   one [params] record ([default] is the engine the DSL's limits ask for).
+   compiler builds [word]s and [encode]s them. Both come from one [params]
+   record, made by [of_class] from an engine class ([full], [std], [mid],
+   [tiny]: the numbers of dsl/src/chip.ml); [default] is STD.
 
    This comment is the engine's specification: the RTL is built to it and
-   the compiler is checked against it. "The DSL" is dsl/src/proto.mli
-   (v15). The DSL defines bit timing (Lines, Timings, pin time); this spec
-   defines the program store, sequencer, ALU and condition unit, and what
-   the sequencer asks of the bit unit. Bit positions of every field, for
-   [default], are printed by hw/test/test_isa.ml.
+   the compiler is checked against it. "The DSL" is dsl/src/proto.mli. It
+   defines bit timing (Lines, Timings, Pin time) and every cost; this spec
+   defines the words, sequencer, condition unit, ALU, what the bit unit
+   does with items, and the configuration. Where the DSL is silent or not
+   causal, the rule here is the reading chosen, marked (chosen). Field
+   positions of every class are printed by hw/test/test_isa.ml.
 
    =====================================================================
-   1. Conventions and state
+   1. Terms and state
    =====================================================================
-   A cycle is one 60 MHz clock. The program store is a synchronous SRAM:
-   word w "issues" in cycle t when it is the sequencer's current word in t
-   (its address was chosen in t-1). The next PC is chosen combinationally
-   in a word's last cycle, so a jump, branch, call, return, event vector or
-   ~on target issues in the next cycle: no bubbles. E is the last cycle of
-   a timed step; the run after it starts at E+1 (DSL: Time).
-
-   | State   | Width           | Meaning                                                    |
-   |---------|-----------------|------------------------------------------------------------|
-   | PC, LR  | pc_bits         | program counter; link register (one level)                 |
-   | AM      | on_entries      | armed ~on entries (from the current word, section 6)       |
-   | RF      | rf_words x 16   | vars, params, results, temps; 2 read ports A, B, 1 write;  |
-   |         | + 1 zero tag    | a tagged word reads 0 until written (DATA, section 5)      |
-   | ZERO    | 16              | register: reads 0, writes are dropped; "none" in fields    |
-   | PR      | 16              | register: selector of MUX (Pr_ge) and FSHP (amount)        |
-   | ELV     | 32 (2 regs)     | register pair: the ~elapsed var wider than 16 bits         |
-   | CRCV    | 32 (2 regs)     | register pair: the crc ~reg var (copy of the CRC register) |
-   | FL      | flags           | flags: 1-bit vars, 1-bit params and results, temps         |
-   | ACC     | 16              | the value the last word with a 16-bit result wrote         |
-   | CY, CS  | 1, 1            | carry of ADD; chain state of CMP                           |
-   | PD      | pins x (lvl,v)  | pending drives of the run                                  |
-   | THR     | channels x 16   | has_thr thresholds, in words (config, or THR)              |
-   | SL      | stables x 32    | stable lengths, in cycles (config, or SLD)                 |
-   | EC      | elapsed_bits    | cycles since the last timed step ended (saturates)         |
-   Every RF word holds its value zero-extended: an op that writes a word
-   masks its result to W bits (W = 0 means 16). ACC, CY, CS and PR are only
-   read by the word right after the one that set them (PR: after the last
-   write in the same step); the compiler never carries them across steps.
+   A cycle is one 60 MHz clock. The program store is a synchronous SRAM.
+   | Term  | Meaning                                                        |
+   |-------|----------------------------------------------------------------|
+   | issue | word w issues in cycle t: it is current from t (its address    |
+   |       | was chosen in t-1). The next PC is chosen in a word's last     |
+   |       | cycle: a jump, branch, call, return or vector costs no cycle.  |
+   | stall | current, not acting (section 3)                                |
+   | act   | a word's first cycle not stalled: RUN/IMM execute, TIMED       |
+   |       | starts, an ITEM enters the bit unit's queue                    |
+   | S, E  | a timed step's first and last cycle; the run after starts E+1  |
+   | D     | a bit's due cycle: its change if ours, its read if theirs      |
+   | seen  | a pin: its synchronised level (DSL: Time); a register or flag: |
+   |       | from the cycle after its write; a channel: its status as shown |
+   |       | in the cycle (channel.ml, fifo.ml outputs)                     |
+   | State | Width             | Meaning                                       |
+   |-------|-------------------|-----------------------------------------------|
+   | PC,LR | pc_bits           | program counter; link register (one level)    |
+   | AS,BF | on_entries each   | armed ~on entries; their before bits (sec. 4) |
+   | RF    | rf_words x 16     | params, results, multi-bit vars, 2 temps;     |
+   |       | + 1 zero tag each | read ports A, B, write port W; a tagged word  |
+   |       |                   | reads 0 until written                         |
+   | FL    | flags             | 1-bit vars, params, results, 2 temps (flops;  |
+   |       |                   | ALU, bit unit and host write distinct flags   |
+   |       |                   | in one cycle)                                 |
+   | ZERO  | 16                | reads 0, writes dropped; "none" in fields     |
+   | PR    | 16                | MUX Pr_ge selector, FSHP amount; holds until  |
+   |       |                   | written                                       |
+   | ACC   | 16                | the D value of the last word with a 16-bit    |
+   |       |                   | result                                        |
+   | CY,CS | 1, 1              | ADD carry; CMP chain state                    |
+   | THR   | channels x 16     | Has_thr thresholds, in words                  |
+   | SL    | stables x         | stable lengths, in cycles                     |
+   |       | stable_bits       |                                               |
+   | SLH   | 16                | the high word of the next SL write            |
+   | CP    | copies x 16       | copies of RF words for the bit unit (sec. 6)  |
+   | PD    | pins x (lvl, v)   | pending drives of the run                     |
+   | EC    | elapsed_bits      | cycles since the last timed step ended        |
+   | ST    | timer_bits        | step timer: 1 at a timed step's S, +1 a cycle |
+   A register write masks its result to W bits (W = 0: 16), zero-extended.
+   ACC, CY and CS are read only by the word right after the one that set
+   them; none is carried across steps. Every value of several words lives
+   in ascending registers, low word first; a pair's low word is even.
 
    =====================================================================
    2. Words
    =====================================================================
    Head (top bits, every word):
-   | Field | Meaning                                                            |
-   |-------|--------------------------------------------------------------------|
-   | U     | format: 0 RUN, 1 IMM, 2 TIMED, 3 ITEM                              |
-   | NX    | 0 SEQ: PC+1, the step goes on. 1 NEXT: PC+1, the step ends here.   |
-   |       | 2 JMP T. 3 BR (RUN only): C ? T : PC+1. 4 CALL T: LR := PC+1.      |
-   |       | 5 RET: LR. 6 DONE, 7 FAIL T[7:0] (RUN and IMM only): the           |
-   |       | transaction ends (section 6). Every NX but SEQ ends a step.        |
-   | T     | target; FAIL's error index; an ITEM's leaf ~else_ target           |
-   | AM    | the ~on entries armed while this word is current                   |
-   | AI    | 1: keep the AM of the word before (code shared by CALL)            |
-   Bodies:
-   | U     | Common fields               | Then                                  |
-   |-------|-----------------------------|---------------------------------------|
-   | RUN   | OP, C, DL, INF              | OP's fields (B is a register)         |
-   | IMM   | OP, DL, INF                 | OP's fields (imm16 in B's place)      |
-   | TIMED | -                           | C, TS, TO, E, EW, CONT                |
-   | ITEM  | KIND, RC, RX, HS, ST        | KIND's fields                         |
-   C (and every condition field) is INV:1 + SRC (section 7). DL: the word
-   lasts 1 + DL cycles. INF = 1: frame work (the word runs inside a
-   transfer); INF = 0: a run word. NX per format: RUN all; IMM all but BR;
-   TIMED SEQ, NEXT, JMP, RET; ITEM SEQ, NEXT, JMP, CALL, RET (JMP and CALL
-   only if the item has no leaf ~else_, which owns T).
+   | Field | Bits     | Meaning                                            |
+   |-------|----------|----------------------------------------------------|
+   | U     | 2        | format: 0 RUN, 1 IMM, 2 TIMED, 3 ITEM              |
+   | NX    | 3        | next (below); every NX but SEQ ends a step         |
+   | T     | pc_bits  | target; FAIL's error index is T[7:0]               |
+   | MID   | mid_bits | armed set: 0 keep, k: entry k of the set table     |
+   | MS    | 1        | machine start: clears the set's OWN before bits    |
+   | NX   | RUN / IMM              | TIMED: cond / timeout | ITEM: next / leaf event |
+   |------|------------------------|-----------------------|-------------------------|
+   | SEQ  | PC+1, the step goes on | PC+1 / T              | PC+1 / T                |
+   | NEXT | PC+1, the step ends    | -                     | -                       |
+   | JMP  | T                      | T / T                 | T / - (no leaf event)   |
+   | BR   | C ? T : PC+1 (RUN)     | T / PC+1              | T / PC+1 (leaf only)    |
+   | CALL | T, LR := PC+1          | -                     | T, LR := PC+1 / -       |
+   | RET  | LR                     | LR / LR               | LR / T                  |
+   | DONE | the end (section 7)    | -                     | -                       |
+   | FAIL | the end, error T[7:0]  | -                     | -                       |
+   An ITEM's "next" is the word fetched after it; a leaf event (section 6)
+   vectors to the other column. An UNTIL header (HD = 1) takes SEQ only:
+   its T is where an until end goes. MID <> 0 or MS = 1 only on a step's
+   first word: never on INF words, a CONT TIMED, or an ITEM but a START.
+   | U     | Common fields        | Then                                     |
+   |-------|----------------------|------------------------------------------|
+   | RUN   | OP, C, DL, INF       | OP's fields (B a register)               |
+   | IMM   | OP, DL, INF          | OP's fields (imm16 for B)                |
+   | TIMED | -                    | C, TS, TO, E, EW, CONT                   |
+   | ITEM  | KIND, RC, RX, HS, ST | KIND's fields                            |
+   C and every condition field: INV:1 + SRC (section 4). DL: the word lasts
+   1 + DL cycles. INF = 1: frame work (inside a transfer); 0: a run word.
 
    =====================================================================
-   3. Sequencer: cycles, stalls, next PC
+   3. Sequencer
    =====================================================================
-   A RUN or IMM word executes its op in its first cycle (the result is
-   written at that cycle's end, visible from the next) and lasts 1 + DL
-   cycles. Its NX acts in its last cycle; BR samples C there, so a BR on a
-   flag the same word writes needs DL >= 1. A word may first stall (stay
-   current without acting):
-   | Stall | Word                                   | Until                              |
-   |-------|----------------------------------------|------------------------------------|
-   | S1    | RUN/IMM with INF=0, TIMED, a START     | the active transfer ends (E); it   |
-   |       | ITEM that does not continue the grid   | then acts at E+1 at the earliest   |
-   | S2    | the first word of a timed step or end, | the bit unit releases its lines;   |
-   |       | when drives are pending                | the drives commit as it starts     |
-   | S3    | ITEM                                   | the queue has room                 |
-   | S4    | the word after an ITEM with HS=1       | that item completes in cycle r;    |
-   |       |                                        | the word issues at r+1             |
-   | S5    | POP with WAIT=1                        | the channel holds a whole word     |
-   An ITEM word that does not stall takes 1 cycle, then the next word
-   issues. A pure end word (RUN, OP=NOP, DL=0, INF=0, NX=DONE/FAIL) takes
-   no cycle: the transaction ends in the cycle it issues.
-
-   The engine is in a run in a cycle where a RUN/IMM word with INF=0
-   executes (not stalled); otherwise it is in a timed step (TIMED, ITEM,
-   INF=1, any stall). In each cycle the first of these that applies picks
-   the next PC (DSL: In one cycle):
-   | # | What                                  | Next                              |
-   |---|---------------------------------------|-----------------------------------|
-   | 1 | host stop pending, and cuttable       | the end (stopped)                 |
-   | 2 | ~on fired (pending), and cuttable     | the target of the first such entry|
-   | 3 | a bit unit event (section 5)          | its vector                        |
-   | 4 | the word completes (TIMED: condition) | by NX                             |
-   | 5 | TIMED timeout                         | T                                 |
-   "Cuttable": at once in a timed step; in a run, in the last cycle of a
-   word whose NX is not SEQ (the current step's end). A stop or an ~on seen
-   in cycle t stays pending until then. The cut cycle is E for the step
-   cut; the target issues at E+1, pending drives commit then, the bit unit
-   releases tx and our clock and drops the grid, a TIMED word stores no
-   ~elapsed, and every other pending ~on is dropped.
-
-   =====================================================================
-   4. Timed steps
-   =====================================================================
-   TIMED word, issued (after S1, S2) at S. L = TO (TS=0; 0: no timeout),
-   or (TS=1) L = max(reg[R], FLOOR, 1) with R, R+1 read at S through ports
-   A, B if TWO (TO = FLOOR:TWO:R). C is checked in every cycle t from S
-   (a source or slot as the condition unit sees it in t; DSL: Watched
-   conditions): the first t <= S+L-1 where it holds is E; if none, E =
-   S+L-1, a timeout (#4 beats #5 in cycle S+L-1). C = FALSE is a hold of
-   exactly L cycles. Next: SEQ/NEXT: PC+1 on the condition, T on a timeout
-   (a wait's else_); JMP: T and RET: LR on either (a hold, or a wait whose
-   timeout goes on after it). ~elapsed: E <>
-   ZERO, then in cycle E (also on timeout, not if cut) the destination :=
-   min(EC, 2^w - 1), w = EW+1 (an RF word) or EW+17 (E = ELV0: the ELV
-   pair). CONT = 1: the word is entered from the timeout of the TIMED word
-   before it and continues its step (no S2, no drive commit, EC and the
-   condition go on): a constant longer than 2^24 - 1 is a chain.
-   POP wait (S5) from S: E = the first cycle the channel holds a whole
-   word; the POP then executes at E+1. A transfer: section 5.
-   EC: 1 in the cycle after a timed step's last cycle (cut or not), and in
-   the transaction's first cycle; +1 per cycle, saturating. Drives: DRV
-   sets PD; PD commits (the engine's outputs change; pin_share puts them on
-   the pin a cycle later) in the first cycle of the next timed step, of
-   the end, or of an ~on target (after S2), and clears.
+   A RUN or IMM word executes its op as it acts (the result is written at
+   that cycle's end) and lasts 1 + DL cycles; nothing happens in the DL
+   cycles. NX acts in its last cycle; BR samples C there, so a BR on a flag
+   the same word writes needs DL >= 1. An ITEM that does not stall takes 1
+   cycle. A pure end word (RUN, OP = NOP, DL = 0, INF = 0, NX = DONE/FAIL)
+   takes no cycle: the end is the cycle it acts in.
+   | Stall | Word                                | Until; then                    |
+   |-------|-------------------------------------|--------------------------------|
+   | S1    | RUN/IMM with INF = 0, TIMED, a fresh| the active transfer's E; acts  |
+   |       | START, a pure end word              | at E+1 at the earliest         |
+   | S2    | the first word of a timed step      | the bit unit's release (sec.   |
+   |       | (TIMED, a fresh START, a POP finding| 5), drives pending or not; PD  |
+   |       | no word) or of the end              | commits as it acts             |
+   | S3    | ITEM                                | the queue has room             |
+   | S4    | the word after an ITEM with HS = 1  | that item completes (cycle r); |
+   |       |                                     | acts at r+1                    |
+   | S5    | POP with WAIT = 1 finding no word   | section 5                      |
+   A START that continues the grid has S3 only; PD commits as it acts. A
+   stalled word's MID and MS take effect as it acts (the set before stays).
+   The engine is in a run in a cycle where a RUN/IMM word with INF = 0 is
+   current and not stalled; otherwise in a timed step. In each cycle the
+   first that applies wins (DSL: In one cycle); the others, and their side
+   effects (an RF or flag write, push, take, CRC step, ~elapsed), do not
+   happen in that cycle:
+   | # | What                                             | Next               |
+   |---|--------------------------------------------------|--------------------|
+   | 1 | host stop pending, cuttable                      | the end (stopped)  |
+   | 2 | ~on pending, cuttable                            | the target of the  |
+   |   |                                                  | first pending entry|
+   | 3 | the step's own end: a bit-unit event, an until   | the vector; T; the |
+   |   | end, the transfer's end; TIMED's condition       | S1 word; by NX     |
+   | 4 | TIMED timeout                                    | by NX              |
+   Cuttable: at once in a timed step; in a run, in the last cycle of a word
+   whose NX is not SEQ (the step finishes first). A stop or ~on that acts in
+   cycle t (section 4) stays pending until then; the first pending in the
+   ~on table's order wins. A cut in cycle t: t is the step's last cycle;
+   the target issues at t+1 and PD commits as it acts (no S2); the bit unit
+   drops its queue, rewinds its takes, releases tx and our clock in t+1;
+   no grid continues; ~elapsed is not stored; other pending ~ons drop.
 
    =====================================================================
-   5. Transfers and the bit unit
+   4. Conditions and ~on
    =====================================================================
-   ST <> 0 starts a transfer (1 send, 2 receive) on the line slot of its
-   context RC. If the bit unit's grid on that line is live (the last timed
-   step was a transfer on it, not cut off, and only a run since) it
-   continues the grid: the word goes into the queue at once, even before
-   the transfer before has ended (that one's E is its last read; this
-   step's S is E+1). Otherwise it stalls (S1, S2) and the transfer starts
-   fresh in the cycle it issues (S). The transfer is active until it ends.
-   The bit unit holds a queue of [queue] items, the first current. An item
-   word enters the queue as it issues; the next item becomes current when
-   the current one completes, at its last bit's read r (DSL: change, read,
-   pin time), or as it becomes current if it has no bits (count 0). An
-   item sends or reads its bits exactly as the DSL says; it is due at its
-   first bit's change (ours) or read (theirs) and must be in the queue by
-   then: the compiler's due check guarantees it (section 8).
-   This side drives an item iff RX = (the transfer is a receive); losing an
-   arbitration makes the transfer a receive from that bit (no event).
-   HS = 1: the next word waits (S4) for this item to complete: frame work
-   (INF = 1 words: tests, ~bits, ~words, sent values) runs from r+1 and the
-   item after it issues at the latest in its due cycle (an ITEM is usable
-   in the cycle it issues). The transfer ends when its last item completes
-   (E = r), the last item being the last one issued before a word S1 holds
-   (INF = 0 RUN/IMM, TIMED, a fresh START, a pure end word); that word acts
-   at max(its issue, E+1). An until-ended UNTIL: E = the cycle UNTIL is
-   seen. An event: E = its read.
-   Events, at a read r of the current item (or, for an underrun, at the
-   read of the bit before it; the first bit of a transfer: at S):
-   | Event                                       | Vector to            |
-   |---------------------------------------------|----------------------|
-   | leaf: EXPECT differs; STREAM/UNTIL with ELSE | T of the item's word |
-   |   over/underruns; HUNT not found by X       |                      |
-   | reg: stuffing error; chars error            | context H_REG        |
-   | mon: monitored bit differs                  | context H_MON        |
-   Several at once: leaf, then mon before reg if the context's MON_IN,
-   else reg before mon. E = r, the queue and any stall are dropped, the
-   vector issues at r+1 (its steps are a run, INF = 0).
-   RF ports: the bit unit reads through A, B and writes through the write
-   port, only in cycles where no RUN/IMM word executes (frame work runs
-   only after an HS item, when the queue is empty; the bit unit writes
-   only at reads): line lengths (<= 2 registers) as a START issues, X as
-   an item becomes current, a sent word as its first bit is due, a read
-   word as its last bit is read.
-   | KIND   | Fields                 | Bits                         | Reader                     | Sender                    |
-   |--------|------------------------|------------------------------|----------------------------|---------------------------|
-   | DATA   | R FL LEN X CT INTO     | n = min(LEN, count): count = | writes each word as its    | sends; INTO <> none: reads|
-   |        |                        | all (X=ZERO), reg[X], or (CT)| last bit is read; words not| rx at each read into INTO |
-   |        |                        | what the DATA before left; R | reached: zero tag, bits not|                           |
-   |        |                        | words from bit 0 (FL: flag R)| reached: 0                 |                           |
-   | CONST  | VALUE LEN REPS EXPECT  | LEN bits of VALUE, REPS times| EXPECT: compares (leaf)    | sends                     |
-   | SKIP   | X N                    | reg[X] (or N), nobody drives | -                          | - (our clock runs)        |
-   | STREAM | CH ELSE X N INTO       | reg[X] (or N) words of CH's  | pushes CH as a word's last | takes a word from CH as   |
-   |        |                        | width                        | bit is read                | its first bit is due; INTO|
-   |        |                        |                              |                            | as the DSL says           |
-   | UNTIL  | CH ELSE UNTIL COUNT OK | words until UNTIL (watched   | pushes; at E: COUNT :=     | (reader only)             |
-   |        |                        | from the transfer's start)   | words, OK := crc match     |                           |
-   | CHECK  | PAR OK                 | the CRC (PAR: parity) bits   | compares; OK := match      | sends                     |
-   | HUNT   | PATTERN LEN X          | until the last LEN read equal| X <> ZERO: leaf event at   | (reader only)             |
-   |        |                        | PATTERN                      | the reg[X]-th bit read     |                           |
-   Bit order: a value's bit LEN-1 goes first on an MSB-first line, bit 0
-   first on LSB-first (VALUE, PATTERN, and a DATA's R words read as one
-   LEN-bit value). OK, COUNT, INTO and the dests below are "none" as all
-   1s (flags) or ZERO (registers).
-   Context RC (config table [contexts], type [context]): the line slot, the
-   arbitration's won flag, the regions its items are inside (CRC config
-   index, PAR init/xor_out, STF after/value, CHR parity/stop/ok flag, MON,
-   ARB, CRCV copy) and the handlers H_REG, H_MON. A region of a kind starts
-   at an item whose context has it after one whose context has not (or has
-   other parameters for it) and ends likewise; a CHECK ends its CRC/PAR.
-   Chars OK is stored as its region ends; won := 1 (send) / 0 (receive) as
-   a transfer with ARB starts, 0 at the losing bit.
+   | SRC group | Count    | Value in cycle t                                  |
+   |-----------|----------|---------------------------------------------------|
+   | flag      | flags    | FL[i] as seen                                     |
+   | level     | pins     | the pin's level as seen                           |
+   | rises     | pins     | level seen 1 in t, 0 in t-1                       |
+   | falls     | pins     | level seen 0 in t, 1 in t-1                       |
+   | slot      | slots    | LUT16 of its 4 inputs in t (inputs: no slots)     |
+   | stable    | stables  | cnt(t) >= SL[i]: cnt(t) = 0 if its input is 0 in  |
+   |           |          | t, 1 if a flag of its input (or of its slot's     |
+   |           |          | inputs) was written at t-1's end, else cnt(t-1)+1 |
+   |           |          | (saturating; 0 at reset). Input: a source, a slot |
+   |           |          | or a stable < i, no loops                         |
+   | has       | channels | from_host: >= 1 whole word not removed (a word an |
+   |           |          | uncommitted stream took counts); to_host: room    |
+   |           |          | for >= 1 whole word                               |
+   | has_thr   | channels | likewise, THR[ch] words                           |
+   | false     | 1        | 0                                                 |
+   | true      | 1        | 1                                                 |
+   INV complements. Direct uses (BR's C, FOP, BSET V, MUX By) take the
+   value in their cycle. Watched uses (TIMED's C, ~on, UNTIL) are
+   registered: a condition seen in t acts in t+1; one that holds in the
+   cycle before a wait, machine or receive starts acts in its first cycle.
+   ~on table (config, on_entries entries: COND, TARGET) in priority order:
+   an outer machine's entries first, then each machine's as listed. Set
+   table (config, on_sets entries: ARM, OWN masks): a word with MID = k
+   sets AS := ARM[k] as it acts (a START: as it becomes current); MS = 1
+   then clears BF of OWN[k] (MID = 0: of the set in force), the entries of
+   the machine that starts. Entry i fires in t if AS[i], its registered
+   condition is 1 in t and BF[i] = 0; BF[i] := the registered condition
+   while armed, 0 while not. A fired entry is pending (section 3). The
+   compiler puts MID on every step's first word whose armed set differs
+   from the one before it in time (a machine's first word, with MS = 1; an
+   ~on target; the word after an inner machine).
 
    =====================================================================
-   6. Machines, ~on, calls, the end
+   5. Timed steps
    =====================================================================
-   ~on table (config, [on_entries] entries of [on_entry]: a condition and
-   a target), in priority order: an outer machine's entries first, then
-   each machine's in listed order. AM (or, with AI, the AM before) is the
-   set armed in a cycle. An armed entry fires in cycle t when its
-   condition holds in t and did not in t-1 while armed (a disarmed entry's
-   "before" is 0, so one true as its machine starts fires at once). The
-   compiler sets AM on every word to its machine's entries and those of
-   the machines around it; an ~on target's word has its own AM.
+   TIMED, acting (after S1, S2) at S; a CONT word acts as it issues. END,
+   the value of ST in the step's last possible cycle: TS = 0: END = ST at
+   entry - 1 + TO (TO = 0: none); TS = 1 (TO = FLOOR:TWO:R): END =
+   max(reg[R], FLOOR, ST at entry), reg read as the word acts through A
+   (TWO: R even, R+1 the high word, through B). E = the first cycle from
+   the step's S where C acts (section 4); if none, the cycle ST = END: a
+   timeout (#3 beats #4 there). C = FALSE: a hold of exactly END cycles.
+   ~elapsed (E <> ZERO, w = EW + 1): in cycle E, unless cut, reg[E] :=
+   min(EC, 2^w - 1); w > 16: E even, the pair E, E+1. CONT = 1: the word
+   continues the step of the TIMED word before it, entered by that word's
+   timeout (NX = BR): no S1, S2, PD commit, EC or ST restart, no "acts in
+   its first cycle"; C goes on; the chain's words have one E, EW. A chain
+   covers a TO beyond the field, and a FLOOR beyond its bits (a TS = 0
+   word of FLOOR - 1 cycles, then a CONT TS = 1 word with FLOOR 0).
+   POP with WAIT acting at t: a whole word seen in t: it executes at t (a
+   run word). Else the run ends at t-1 and the POP is a timed step: S2;
+   then E = the first cycle from S where "has" acts; it executes at E+1.
+   Drives: DRV sets PD[PIN] := LEVEL. PD commits (the engine's outputs
+   change in that cycle; pin_share puts them on the pin a cycle later) and
+   clears at a timed step's S, as a continuing START acts, as a cut's
+   target acts. At the end it is dropped: the pins rest (section 7).
+   Release: a transfer that drives tx or our clock in its last bit
+   releases them at the change of the bit that would follow (DSL: End);
+   any other at its E. S2 ends in that cycle: it is S.
+   EC := 1 in the cycle after a timed step's last cycle (cut or not) and in
+   the transaction's first cycle, then +1 a cycle, saturating.
+
+   =====================================================================
+   6. Transfers and the bit unit
+   =====================================================================
+   ST <> 0 makes an ITEM a START (1 send, 2 receive) on the line slot of
+   its context RC. It continues the grid if that line slot's grid is live
+   (the last timed step was a transfer on it with bits, not cut, and only
+   a run since): it acts at once (S3 aside) and its transfer begins as the
+   one before ends, its first bit the one that would follow. Else it is
+   fresh: S1, S2, and its transfer begins at S, the cycle it acts.
+   Queue: [queue] items, the first current. An ITEM enters as it acts; the
+   next becomes current as the current completes, at most one a cycle; an
+   item with no bits (count 0) completes in the cycle it becomes current.
+   Bits: an item sends or reads its bits as the DSL says. Its last bit is
+   the last of the bits its regions add after it before the next item's
+   first bit (parity, stop bits, a stuff bit); a chars start bit belongs to
+   the item with the character's first data bit. It completes at r, the
+   read of its last bit. HS = 1: the next word waits (S4); frame work (INF
+   = 1 words) runs from r+1 while the queue is empty.
+   A transfer's items run from its START to the item before the next START
+   or before a word S1 holds. It ends normally as its last item completes:
+   E = r, the read of its last bit on the wire (no bits: E = its first
+   cycle; it leaves no grid). This side drives an item iff RX = (the
+   transfer is a receive). A lost arbitration makes the rest a receive (tx
+   idles, our clock runs, no event).
+   RF: the bit unit uses ports A, B and W only in cycles where no RUN/IMM
+   word executes: it reads X (X+1 if TWO) as an item becomes current, a
+   sent word at its first bit's D; it writes a read word at its last bit's
+   read, COUNT at E. Its flags (DATA of a flag, OK, won, chars OK) take
+   FL's bit-unit port. Run-time line lengths come from CP, no port: CP[i]
+   follows every write (ALU, bit unit, host) to its configured RF word, so
+   at S it holds the word's value (4 copy words: 64 flops, 64 mux2 and 4
+   index compares, against 16 x (rf_words - 1) mux2 for a third port).
+   Streams: a sender takes the word at its channel's cursor at the word's
+   first bit's D. Underrun: no available word shown in D-1 (chosen: seen
+   in D-1, acts in D): E = D, tx releases at D; with ELSE a leaf event,
+   the vector issues at D+1; else the word goes as 0s and the underrun
+   flag sets. A reader pushes at a word's last read r; no room shown in r
+   is an overrun: E = r with ELSE, else dropped, overflow flag. Takes
+   commit (are removed) at the transfer's normal end; a cut, an event or a
+   lost arbitration rewinds them.
+   Events, at a read r of the current item (underrun: at D):
+   | Event                                         | Vector to              |
+   |-----------------------------------------------|------------------------|
+   | leaf: EXPECT differs; STREAM/UNTIL with ELSE  | the item's leaf column |
+   |   under/overruns; HUNT not found by its bound | (section 2)            |
+   | reg: stuffing error; chars stop bit 0, or bad | context H_REG          |
+   |   parity without an OK flag                   |                        |
+   | mon: a monitored bit read back differs        | context H_MON          |
+   Several at once: leaf, then mon before reg if MON_IN, else reg before
+   mon (the innermost first). E = r; the queue and any stall drop; the
+   vector is an ordinary step's first word, of any format.
+   Until: the transfer's UNTIL condition, from its header or the UNTIL item
+   that is its START, is watched from S (section 4). It acts in t before
+   t's read (chosen: that read and its events do not happen): E = t,
+   COUNT and OK are stored, the queue drops; next: the header's T, else
+   the word S1 holds. An event ending such a transfer stores them too.
+   | KIND   | Fields           | Bits                      | Reader                  | Sender                 |
+   |--------|------------------|---------------------------|-------------------------|------------------------|
+   | DATA   | R FL LEN X CT    | n = min(LEN, count), count| each 16-bit word of R is| sends R (INV: ~R);     |
+   |        | INTO INV         | = all (X = ZERO), reg[X]  | written at its last read| INTO <> none: rx into  |
+   |        |                  | or (CT) what the DATA     | (chosen); at the item's | INTO at each read      |
+   |        |                  | before left; R from bit 0 | last, the rest: 0 bits, | (INTO's words likewise)|
+   |        |                  | (FL: flag R, 1 bit)       | zero-tagged words       |                        |
+   | CONST  | VALUE LEN REPS   | LEN bits of VALUE, REPS   | EXPECT: compares (leaf) | sends                  |
+   |        | EXPECT           | times                     |                         |                        |
+   | SKIP   | X N              | reg[X] (ZERO: N); nobody  | -                       | - (our clock runs)     |
+   |        |                  | drives                    |                         |                        |
+   | STREAM | CH ELSE X N      | reg[X] (ZERO: N) words of | pushes each word        | takes (above); INTO_EN:|
+   |        | INTO_EN INTO     | CH's width                |                         | from the lost word on, |
+   |        |                  |                           |                         | pushes rx words to INTO|
+   | UNTIL  | CH ELSE HD UNTIL | HD = 1: none (a header);  | pushes; words past      | (reader only)          |
+   |        | COUNT CW OK      | 0: words until E          | 2^CW - 1 read, not      |                        |
+   |        |                  |                           | pushed; at E COUNT :=   |                        |
+   |        |                  |                           | words pushed, OK := OKW |                        |
+   | CHECK  | PAR OK           | the CRC (PAR: parity)     | compares; OK := match,  | sends                  |
+   |        |                  |                           | the last bit included   |                        |
+   | HUNT   | PATTERN LEN X    | until the last LEN read   | bound: reg[X] (TWO: the | (reader only)          |
+   |        | TWO N            | equal PATTERN             | pair), X = ZERO: N - 1  |                        |
+   |        |                  |                           | (N = 0: none); a match  |                        |
+   |        |                  |                           | at the bound's bit wins;|                        |
+   |        |                  |                           | bound 0: at once, E = S,|                        |
+   |        |                  |                           | no read                 |                        |
+   Bit order: a value's bit LEN-1 goes first MSB first, bit 0 first LSB
+   first (VALUE, PATTERN, and R read as one LEN-bit value). OK, COUNT and
+   INTO are "none" as all 1s (flags) or ZERO (registers).
+   CRC unit (crc.ml): starts as its region's first item becomes current;
+   feeds each data bit (not an added one) at its change (ours) or read
+   (theirs); a CHECK compares or sends. UNTIL's OKW: at each whole word's
+   last read, OKW := (reg = RESIDUE) and >= width bits read; 0 at S.
+   RESIDUE (config) is the register after feeding XOR_OUT's bits from 0.
+   Needed in crc.ml: start and feed in one cycle (feed from INIT), a reg =
+   RESIDUE output, and CHECK's OK including the last compare.
+   Context RC (config): line slot, regions (CRC, PAR, STF, CHR, MON, ARB,
+   MON_IN), an instance bit per kind, handlers H_REG, H_MON, a START's won
+   flag. A region of a kind spans consecutive items whose contexts have it
+   with the same parameters and instance bit; it starts at the first (CRC:
+   start; STF: run count 0; CHR: OK from 1) and ends after the last (a
+   CHECK ends its CRC or PAR; CHR stores OK). A stuff bit follows every
+   AFTER equal bits, at a region's end too, so no item needs the next.
+   won := 1 (send) or 0 (receive) as a transfer whose START context has
+   WON begins; := 0 at the losing bit.
+
+   =====================================================================
+   7. Calls, the end, start and reset
+   =====================================================================
    CALL T: LR := PC+1 (the word after the CALL word), go to T. RET: go to
-   LR. One level; both take no cycle (they are NX). Shared code uses AI=1.
+   LR. One level, no cycle (they are NX); called code has no CALL.
    The end: DONE/FAIL on a RUN/IMM word ends the transaction in the cycle
-   after the word; a pure end word ends it in its own cycle. The end
-   cycle X: PD commits, then every pin rests (DSL: Pins), the bit unit
-   stops, AM := 0, the host sees done / error T[7:0] / stopped (#1).
-   Host start of transaction k: PC := entry[k]; its first word issues in
-   cycle X0, where EC := 1. Registers and flags keep their values.
+   after it, a pure end word in the cycle it acts (both after S1, S2): X.
+   In X: PD drops, the engine's outputs take each pin's rest level (DSL:
+   Pins), the bit unit stops (takes rewind), AS := 0, BF := 0, the host
+   sees done / error T[7:0] / stopped (a stop: X follows the cut).
+   Start of transaction k (by the host, idle only): PC := ENTRY[k], the
+   first word issues in X0; EC := 1. RF, FL, THR, SL, CP keep their values.
+   Reset: RF, tags, FL, THR, SL, SLH, CP, PD, BF, AS, EC := 0 (then THR and
+   SL load their config values); pins rest. The condition unit, stables
+   and CP run always, idle or not.
 
    =====================================================================
-   7. Operands and ops
+   8. Operands and ops
    =====================================================================
-   Registers (A, B, D, R, X, E fields: reg_bits): 0 .. rf_words-1 the RF;
-   then from the top 2^reg_bits-1 down: ZERO, PR, ELV0, ELV1, CRCV0, CRCV1
-   (ELVx/CRCVx: low/high word). Flag fields: 0 .. flags-1, all 1s = none.
-   Condition sources (SRC), in this order from 0: flags; Level (the pin's
-   synchronised level, as the engine sees it), Rises, Falls of each local
-   pin; slots (4 inputs and a LUT16, config); stables; Has (has_data of a
-   from_host channel, has_room of a to_host one: 1 whole word); Has_thr
-   (THR[ch] words); FALSE; TRUE. INV complements.
-   | OP    | RUN (B: register)                       | IMM (B: imm16)            |
-   |-------|-----------------------------------------|---------------------------|
-   | NOP   | -                                       | -                         |
-   | ADD   | D := (A' + B' + cin) & W; CY := carry;  | same                      |
-   |       | A' = INV_A ? ~A : A (B' alike);         |                           |
-   |       | cin: 0, 1, CY                           |                           |
-   | LOGIC | D := LUT(A, B) per bit & W; LUT bit 2a+b| same (move/load: LUT = B) |
-   | CMP   | flag F := KIND (A, B) over CHAIN (below)| same                      |
-   | FSH   | D := (ACCUM ? ACC : 0) | ((B:A) >> K) & W | -                       |
-   | FSHP  | BYB=0: q = PR[4], s = PR[3:0]; right:   | -                         |
-   |       | ((q ? 0:B : B:A) >> s), left: ((q ? B:0 |                           |
-   |       | : A:B) << s)[31:16]. BYB=1: s = B[3:0], |                           |
-   |       | A >> s or A << s. & W                   |                           |
-   | MUX   | D := sel ? A : B; sel = SRC (By) or     | D := sel ? imm : A        |
-   |       | PR >= K (Pr_ge)                         |                           |
-   | BSET  | D := A with bit K := V (a condition)    | -                         |
-   | BTST  | flag F := A[K]                          | -                         |
-   | SEL   | PR := A; D := B                         | PR := A; D := imm         |
-   | FOP   | flag F := LUT8 bit 4z+2x+y; x, y SRC, z | -                         |
-   |       | the word's C                            |                           |
-   | POP   | entry J of the oldest whole word of CH; | -                         |
-   |       | D := (entry >> K) & W (FL: flag D :=    |                           |
-   |       | entry[K]); WAIT: S5 first; LAST: remove |                           |
-   | PUSH  | entry J of the word into CH := A (FL:   | := imm                    |
-   |       | flag); J=0 with no room for a whole     |                           |
-   |       | word: the word is dropped (overflow);   |                           |
-   |       | LAST: the word is complete              |                           |
-   | THR   | THR[CH] := A                            | -                         |
-   | SLD   | SL[I] := B:A                            | -                         |
-   | DRV   | PD[PIN] := LEVEL (0 low, 1 high, 2 rel.)| -                         |
-   ACC := the D value of ADD, LOGIC, FSH, FSHP, MUX, BSET, SEL, POP (not FL).
-   CMP, lowest word first: EQ/NE: CS := (CHAIN ? CS : 1) & A = B; LT/GE:
-   CS := A < B | (A = B & CHAIN & CS); GT/LE: CS := A > B | (A = B & CHAIN
-   & CS); F := CS (EQ, LT, GT) or ~CS (NE, GE, LE); unsigned.
+   Registers (A, B, D, R, X, E, COUNT fields: reg_bits): 0 .. rf_words-1
+   the RF; from 2^reg_bits - 1 down: ZERO, PR, SLH, THR 0 .. channels-1,
+   SL 0 .. stables-1. THR, SL, SLH are destinations only (they read 0):
+   SL[i] := SLH:value, then SLH := 0. Flag fields (flag_bits): 0 ..
+   flags-1; all 1s: none. DATA R, INTO, POP D, PUSH A (loc_bits): a
+   register, or a flag with FL = 1.
+   | OP    | RUN (B a register)                         | IMM (imm for B)          |
+   |-------|--------------------------------------------|--------------------------|
+   | NOP   | -                                          | -                        |
+   | ADD   | D := (A' + B' + cin) & W; A' = INV_A ? ~A  | same, no INV_B (the      |
+   |       | : A, B' alike; cin 0, 1, CY; CY := the     | compiler complements imm)|
+   |       | carry out of bit 15                        |                          |
+   | LOGIC | D := LUT(A, B) per bit & W; LUT bit 2a+b   | same (load: LUT = B)     |
+   | CMP   | flag F := CS ^ NEG (F none: no write)      | same, no INV_B           |
+   | FSH   | D := (ACCUM ? ACC : 0) | ((((A+1):A) >> K) | -                        |
+   |       | ^ INV) & bits [LO, W)); A+1: the next index|                          |
+   |       | mod 2^reg_bits                             |                          |
+   | FSHP  | BYB = 1: s = reg[B]; D := (A' >> s or A' <<| -                        |
+   |       | s) & W, A' = A ^ INV, s >= 16: 0. BYB = 0: |                          |
+   |       | s = PR, q = s >> 4, r = s & 15, x[i] =     |                          |
+   |       | reg[i] ^ INV for i from A to B (the source |                          |
+   |       | word index A, its last word B), 0 past B;  |                          |
+   |       | right: (x[A+q+1]:x[A+q]) >> r, left:       |                          |
+   |       | ((x[A-q]:x[A-q-1]) << r)[31:16]; & W       |                          |
+   | MUX   | D := sel ? A' : B' (INV_A, INV_B); sel =   | D := sel ? imm : A'      |
+   |       | a condition (By) or PR >= K (Pr_ge)        |                          |
+   | BSET  | D := A with bit K := V (a condition)       | -                        |
+   | BTST  | flag F := A[K] ^ INV                       | -                        |
+   | SEL   | PR := A ^ INV; D := B                      | PR := A ^ INV; D := imm  |
+   | FOP   | flag F := LUT8 bit 4z+2x+y; x, y sources,  | -                        |
+   |       | z the word's C                             |                          |
+   | POP   | e = entries J+1:J of CH's oldest whole word| -                        |
+   |       | (0 past the word): D := (e >> K) & W (FL:  |                          |
+   |       | flag D := e[K]); WAIT: section 5; LAST:    |                          |
+   |       | remove the word                            |                          |
+   | PUSH  | entry J of CH's word := A ^ INV (FL: flag  | := imm                   |
+   |       | A); J = 0 with no room shown for a whole   |                          |
+   |       | word: the word drops (overflow); LAST: it  |                          |
+   |       | enters CH                                  |                          |
+   | DRV   | PD[PIN] := LEVEL (0 low, 1 high, 2 rel.)   | -                        |
+   ACC := the D value of ADD, LOGIC, FSH, FSHP, MUX, BSET, SEL, POP (not
+   FL). CMP, low word first, B' = INV_B ? ~B : B, unsigned: EQ: CS :=
+   (CHAIN ? CS : 1) & A = B'; LT: CS := A < B' | (A = B' & CHAIN & CS); GT
+   likewise. NE, GE, LE are EQ, LT, GT with NEG.
 
    =====================================================================
-   8. From the IR: words and cycles
+   9. From the IR: words and cycles
    =====================================================================
    The compiler emits, for each step, words whose cycles (sum of 1 + DL)
-   are exactly the DSL's cost: never more words than the cost, then DL or
-   NOP padding. Per operator (ops, DSL: Timed steps; per result word):
-   | IR                         | DSL ops                 | Words                              |
-   |----------------------------|-------------------------|------------------------------------|
-   | &: |: ^: (1-bit: FOP)      | 1 per word              | LOGIC (IMM LOGIC with a constant)  |
-   | +: -:                      | 1 per word              | ADD, low word first, cin CY        |
-   | ==: <: (with ~: around)    | 1 per word              | CMP chain, the last gives F        |
-   | ~:                         | 0                       | INV_A/INV_B, LUT, C's INV, swap    |
-   | concat                     | 1 per piece             | FSH (a word's first piece), FSH    |
-   |                            |                         | ACCUM (the next), BSET (a flag),   |
-   |                            |                         | IMM LOGIC (a constant); 0s free    |
-   | select                     | 1 per word selected     | FSH (BTST: one bit into a flag)    |
-   | mux2, 1-bit var selector   | 1 per word              | MUX By                             |
-   | mux n, other selector      | (n-1) per word + 1      | the +1 writes PR (SEL; IMM SEL     |
-   |                            |                         | also loads a constant first case), |
-   |                            |                         | then n-1 MUX Pr_ge k per word      |
-   | log_shift (srl/sll)        | 1 per word              | FSHP BYB=1 (1 word), else PR + FSHP|
-   Steps:
-   | IR                    | DSL cycles          | Words                                         |
+   are exactly the DSL's cost: never more, then DL or NOP padding.
+   | IR                         | DSL ops               | Words                              |
+   |----------------------------|-----------------------|------------------------------------|
+   | &: |: ^: (1-bit: FOP)      | 1 per word            | LOGIC (IMM LOGIC with a constant)  |
+   | +: -:                      | 1 per word            | ADD, low word first, cin CY        |
+   | ==: <: (~: around)         | 1 per word            | CMP chain, F only on the last      |
+   | ~:                         | 0                     | INV_A/B, INV, LUT, NEG, C's INV,   |
+   |                            |                       | an arm or operand swap             |
+   | concat                     | 1 per piece           | FSH (ACCUM after the first), BSET  |
+   |                            |                       | (a flag), IMM LOGIC on D (a        |
+   |                            |                       | constant); 0s free                 |
+   | select                     | 1 per word selected   | FSH (BTST: one bit into a flag)    |
+   | mux2, 1-bit var selector   | 1 per word            | MUX By                             |
+   | mux n, other selector      | (n-1) per word + 1    | the +1 writes PR (SEL; IMM SEL also|
+   |                            |                       | loads a constant first case), then |
+   |                            |                       | n-1 MUX Pr_ge k per word           |
+   | log_shift                  | 1 per word, + 1 over  | FSHP BYB = 1 (one word); wider: PR |
+   |                            | 16 bits               | := amount, then FSHP per word      |
+   | IR step               | DSL cycles          | Words                                         |
    |-----------------------|---------------------|-----------------------------------------------|
-   | x := e                | stores x + ops e    | e's ops, each word's last op writing x; no op:|
-   |                       |                     | 1 move per word; into a concatenation: 1 FSH  |
-   |                       |                     | (BTST) per var word                           |
+   | x := e                | stores x + ops e    | e's ops, each word's last op writing x (a word|
+   |                       |                     | of x an op still reads: into a temp, moved    |
+   |                       |                     | last); no op: 1 move per word; into a concat- |
+   |                       |                     | enation: 1 FSH (BTST) per var word            |
    | push ch e             | chunks e + ops e    | e's ops, then 1 PUSH per entry, LAST on the   |
    |                       |                     | last                                          |
    | pop ch ~into:x        | stores x            | 1 POP per var word / flag, WAIT on the first, |
-   |                       |                     | LAST on the last (a wait: S5, a timed step)   |
+   |                       |                     | LAST on the last                              |
    | branch c a b          | 1 + ops c           | c's ops (into a flag), BR on it (a NOP word,  |
    |                       |                     | or the last op word with DL >= 1); one arm at |
    |                       |                     | PC+1, one at T; an arm not ending at the join |
-   |                       |                     | ends with NX=JMP (no cycle)                   |
+   |                       |                     | ends with NX = JMP (or BR on TIMED / ITEM)    |
    | drive p l             | 1                   | DRV                                           |
-   | goto s                | 1                   | NX=JMP on a run word with DL+1, or NOP+JMP    |
-   | fail e                | 0                   | NX=FAIL on the run's last word, or a pure end |
-   | machine ~on           | ~on timer_ops       | AM on its words; SLD/THR for its run-time     |
-   |                       |                     | stable lengths and ~words                     |
-   | hold t                | t                   | TIMED C=FALSE (TS=1 for cycles_of)            |
-   | wait c ~timeout ...   | the wait            | TIMED (C: c's source or slot; T: else_, or the|
-   |                       |                     | continuation with NX=JMP); ~elapsed: E, EW    |
-   | send / receive        | the transfer        | items; the first with ST; HUNT first for      |
-   |                       |                     | ~hunt (X: within)                             |
-   | (end of a run)        | setup of the step   | its run-time lengths into registers (or read  |
-   |                       |                     | in place), SLD/THR, the first item's work     |
-   Frames: field: DATA (a part or <= 240-bit piece each, the first with X,
-   the rest CT); expect/reserved: CONST (REPS repeats); skip: SKIP; stream
-   ~words: STREAM; stream ~count: UNTIL; crc: the CRC (PAR) region and a
+   | goto s                | 1                   | its own word: NOP, NX = JMP                   |
+   | fail e                | 0                   | NX = FAIL on the run's last word, or a pure   |
+   |                       |                     | end word                                      |
+   | machine ~on           | 0                   | MID, MS on its first word                     |
+   | hold t                | t                   | TIMED C = FALSE (TS = 1 for cycles_of)        |
+   | wait c ~timeout ...   | the wait            | TIMED (C: c's source or slot), successors by  |
+   |                       |                     | NX; ~elapsed: E, EW                           |
+   | send / receive        | the transfer        | items, the first with ST; with a stream       |
+   |                       |                     | ~until, an UNTIL header first unless the      |
+   |                       |                     | UNTIL is the first; HUNT for ~hunt            |
+   | (end of a run)        | setup of the step   | a step (NX = NEXT on its last word): last ops |
+   |                       |                     | into THR / SL (SLH first) / copied words, the |
+   |                       |                     | first item's work                             |
+   Frames: field: DATA (a part, or a piece of <= 255 bits, the first with
+   X, the rest CT); expect / reserved: CONST (REPS repeats); skip: SKIP;
+   stream ~words: STREAM; stream ~count: UNTIL; crc: its region and a
    CHECK after its items (UNTIL's OK if they end in one); stuffed, chars,
-   monitored, arbitration: contexts; by_receiver: RX=1; a branch or other
-   test: HS on the item before, its words with INF=1 (tests in one bit run
-   one after the other), arms as in a run. Compiler rules: INF=1 words
-   only after an HS item or another INF word; every item that work follows
-   has HS; the work between two bits, plus 1 per item word after the first
-   issued there, is less than the DSL's room.
-*)
+   monitored, arbitration: contexts (adjacent regions of a kind: other
+   instance bits); by_receiver: RX = 1; a branch or other test: HS on the
+   item before, its words INF = 1, arms as in a run.
+   Rules the compiler keeps (the DSL's checker rejects what breaks one):
+   - INF = 1 words only after an HS item or another INF word; every item
+     that work follows has HS.
+   - From an HS item's completion r to the next bit due at D: the INF
+     words and the item words issued there but the first take at most
+     D - r - 1 cycles, and the item for D acts by D (S3 included). An item
+     that may be empty counts its word as work for the bit after it, also
+     before a fresh transfer's S.
+   - One frame-buffer channel: takes, POPs and PUSHes >= 2 cycles apart.
+   - Distinct armed sets <= on_sets (the empty one included).
+   - A layout needing a third successor duplicates code; CALL only to code
+     without CALL.
+   - THR[ch]: one value per channel while watched; temps: 2 RF words, 2
+     flags; CP: <= copies words, each written only by its var.
+
+   =====================================================================
+   10. Configuration (written by the host while idle)
+   =====================================================================
+   Line slot (lines entries):
+   | Field  | Bits                    | Meaning                                  |
+   |--------|-------------------------|------------------------------------------|
+   | TIM    | 2                       | period, clocked, clocked_by, pulses      |
+   | TX RX  | 3 x (1 + pin_bits)      | enable + local pin; CK: the clock        |
+   | CK     |                         |                                          |
+   | LN     | 2                       | lanes - 1: TX / RX first of LN+1 pins    |
+   | IDLE   | 2                       | tx idle: low, high, released             |
+   | ORD    | 1                       | 1: LSB first                             |
+   | COD    | 2                       | NRZ, NRZI, Manchester                    |
+   | L0, L1 | 2 x timer_bits          | period: bit, sample; clocked: t_low,     |
+   |        |                         | t_high; clocked_by: min_period; pulses:  |
+   |        |                         | read (0: where the symbols differ). A    |
+   |        |                         | run-time length: its floor               |
+   | R0, R1 | 2 x (2 + copy_bits)     | L0 / L1 at run time: enable, TWO, CP i   |
+   |        |                         | (TWO: CP i low, i+1 high)                |
+   | SMP    | 2                       | sample: L1, half, three quarters         |
+   | HOLD   | 16                      | t_hold                                   |
+   | SJW    | 8                       | period's resync (0: none)                |
+   | EDGE   | 1                       | sample edge: Rise, Fall                  |
+   | CKI    | 2                       | clocked: the clock's idle level          |
+   | SYM    | 2 x 2 x (2 + 20)        | pulses: zero, one; 2 (level, cycles) each|
+   Pins (per local pin; pin_share's engine_pins = pins): its level comes
+   from the last of: rest (reset, X: DSL Pins); a drive (PD's commit); the
+   bit unit (from the first bit of a transfer that drives it, tx or our
+   clock, while its grid is live: idle in bits not ours); idle at the
+   release (tx: IDLE, our clock: CKI, released if open-drain). A fresh NRZI
+   send starts from the pin's level.
+   Channel (channels entries):
+   | Field | Bits | Meaning                                               |
+   |-------|------|-------------------------------------------------------|
+   | DIR   | 1    | from_host, to_host                                    |
+   | FB    | 1    | a frame buffer (channel.ml: words <= 16 bits), else a |
+   |       |      | flop FIFO (fifo.ml: the whole front word shown)       |
+   | WB    | 8    | word bits - 1                                         |
+   | EPW   | 4    | 16-bit entries per word - 1                           |
+   | THR0  | 16   | THR's config value                                    |
+   | OVF   | 1    | status: overflow (sticky, host clears)                |
+   | UNF   | 1    | status: underrun (sticky, host clears)                |
+   PUSH stages a word's entries in one staging register (the widest
+   to_host word); LAST enters it. A stream from a flop FIFO needs fifo.ml
+   to take at a cursor, commit and rewind (or the DSL limits it to
+   ~words:1, where the front word is taken and a commit pops it).
+   Context (contexts entries):
+   | Field        | Bits                     | Meaning                         |
+   |--------------|--------------------------|---------------------------------|
+   | LINE         | clog2 lines              | line slot                       |
+   | CRC          | 1 + clog2 crc_configs    | in a CRC wider than 1 bit       |
+   | PAR          | 3                        | in a parity: en, init, xor_out  |
+   | STF          | 1 + 3 + 2                | in a stuffed: en, after (1..7), |
+   |              |                          | value (any, 0, 1)               |
+   | CHR          | 1 + 2 + 2 + 1 + flag_bits| in a chars: en, parity (none,   |
+   |              |                          | even, odd), stop (1..3), OK flag|
+   | MON ARB      | 3                        | in a monitored, an arbitration; |
+   | MON_IN       |                          | monitored inside STF / CHR      |
+   | INST         | 6                        | instance bit per kind           |
+   | WON          | 1 + flag_bits            | a START: the frame's won flag   |
+   | H_REG H_MON  | 2 x pc_bits              | handlers                        |
+   | Table   | Entries      | Fields (bits)                                             |
+   |---------|--------------|-----------------------------------------------------------|
+   | CRC     | crc_configs  | WIDTH-1 (5), POLY, INIT, XOR_OUT, RESIDUE (crc_bits each) |
+   | slot    | slots        | IN (4 x src_bits, no slots), LUT (16)                     |
+   | stable  | stables      | IN (src_bits), SL0 (stable_bits: SL's config value)       |
+   | ~on     | on_entries   | COND (cond_bits), TARGET (pc_bits)                        |
+   | set     | on_sets      | ARM, OWN (on_entries each)                                |
+   | copy    | copies       | EN (1), SRC (reg_bits)                                    |
+   | entry   | transactions | ENTRY (pc_bits)                                           |
+   Host register map (reg_bus, per engine, in this order, each entry a
+   whole number of bytes, low byte first; reads have no side effect):
+   | Region   | Size                       | Access                               |
+   |----------|----------------------------|--------------------------------------|
+   | CTRL     | 1                          | w: bit 7 start ENTRY[bits 2:0] (idle |
+   |          |                            | only), bit 6 stop                    |
+   | STATUS   | 2                          | r: busy, done, failed, stopped (till |
+   |          |                            | the next start); error index         |
+   | CHAN     | channels                   | r: OVF, UNF; w: 1s clear them        |
+   | RF       | rf_words x 2               | params (w, idle), results (r)        |
+   | FL       | flags / 8                  | 1-bit params (w, idle), results (r)  |
+   | PROG     | 2^pc_bits x 8              | program store (w, idle)              |
+   | tables   | the tables above, in order | w, idle                              |
+   A channel's data and counts are its own block's (channel.ml); a flop
+   FIFO's are a CHAN-like range: DATA, level, room. *)
 
 (* ------------------------------------------------------------------ *)
-(* Parameters                                                          *)
+(* Engine classes and parameters                                       *)
 (* ------------------------------------------------------------------ *)
 
-type params = {
-  reg_bits : int; (* register address width: RF words and specials *)
-  rf_words : int; (* RF words: vars, params, results (32 by the DSL's limit) and temps *)
-  pc_bits : int; (* program address width (at least 8: FAIL's error index) *)
-  flags : int; (* flags: 1-bit vars (32 by the DSL), 1-bit params/results, temps *)
-  pins : int; (* local pins of a process *)
-  lines : int; (* line slots *)
-  slots : int; (* condition slots (watched conditions that combine inputs) *)
-  stables : int; (* stable timers *)
-  on_entries : int; (* ~on entries *)
-  channels : int; (* host FIFO ports *)
-  contexts : int; (* region contexts *)
-  transactions : int; (* entry table *)
-  crc_configs : int; (* CRC configurations wider than 1 bit *)
-  queue : int; (* bit unit item queue *)
-  timer_bits : int; (* step timer *)
-  elapsed_bits : int; (* EC *)
-  stable_bits : int; (* stable timer counters and SL *)
+(* An engine class: the numbers of dsl/src/chip.ml that size the engine. *)
+type cls = {
+  name : string;
+  c_rf_words : int;
+  c_flags : int; (* 1-bit vars *)
+  c_stables : int;
+  c_stable_bits : int;
+  c_slots : int;
+  c_on_entries : int;
+  c_lines : int;
+  c_timer_bits : int;
+  c_elapsed_bits : int;
+  c_crc_bits : int;
+  c_crc_configs : int;
+  c_channels : int;
+  c_program_words : int;
+  c_local_pins : int;
 }
 
-let default =
+let full =
   {
-    reg_bits = 6;
-    rf_words = 40;
-    pc_bits = 9;
-    flags = 40;
-    pins = 8;
-    lines = 3;
-    slots = 8;
-    stables = 6;
-    on_entries = 4;
-    channels = 6;
-    contexts = 8;
-    transactions = 8;
-    crc_configs = 2;
-    queue = 2;
-    timer_bits = 32;
-    elapsed_bits = 24;
-    stable_bits = 32;
+    name = "full";
+    c_rf_words = 48;
+    c_flags = 32;
+    c_stables = 6;
+    c_stable_bits = 32;
+    c_slots = 4;
+    c_on_entries = 6;
+    c_lines = 3;
+    c_timer_bits = 32;
+    c_elapsed_bits = 24;
+    c_crc_bits = 32;
+    c_crc_configs = 2;
+    c_channels = 6;
+    c_program_words = 512;
+    c_local_pins = 6;
   }
+
+let std = { full with name = "std"; c_rf_words = 32; c_stables = 5; c_program_words = 256 }
+let mid = { std with name = "mid"; c_rf_words = 24; c_stables = 2 }
+
+let tiny =
+  {
+    std with
+    name = "tiny";
+    c_rf_words = 12;
+    c_stables = 2;
+    c_stable_bits = 24;
+    c_slots = 2;
+    c_on_entries = 2;
+    c_lines = 2;
+    c_crc_bits = 16;
+    c_crc_configs = 1;
+    c_channels = 2;
+  }
+
+let classes = [ tiny; mid; std; full ]
+
+type params = {
+  reg_bits : int; (* register fields: RF words and specials *)
+  rf_words : int; (* params, results, multi-bit vars, 2 temps *)
+  pc_bits : int; (* program address (at least 8: FAIL's error index) *)
+  flags : int; (* 1-bit vars, params and results, 2 temps *)
+  pins : int; (* local pins *)
+  lines : int; (* line slots *)
+  slots : int; (* condition slots *)
+  stables : int;
+  on_entries : int; (* ~on table *)
+  on_sets : int; (* set table: distinct armed sets *)
+  channels : int;
+  contexts : int;
+  transactions : int; (* entry table *)
+  crc_configs : int;
+  copies : int; (* CP words *)
+  queue : int; (* bit unit item queue *)
+  timer_bits : int; (* ST *)
+  elapsed_bits : int; (* EC *)
+  stable_bits : int; (* stable counters and SL *)
+  crc_bits : int;
+}
 
 let err fmt = Printf.ksprintf invalid_arg fmt
 
@@ -387,6 +621,42 @@ let clog2 n =
   max 1 (go 0)
 
 let word_bits = 64
+let flag_temps = 2
+
+(* Register indices above the RF: ZERO, PR, SLH, THR per channel, SL per stable. *)
+let specials p = 3 + p.channels + p.stables
+
+let of_class c =
+  let p =
+    {
+      reg_bits = 0;
+      rf_words = c.c_rf_words;
+      pc_bits = clog2 c.c_program_words;
+      flags = c.c_flags + flag_temps;
+      pins = c.c_local_pins;
+      lines = c.c_lines;
+      slots = c.c_slots;
+      stables = c.c_stables;
+      on_entries = c.c_on_entries;
+      on_sets = c.c_on_entries + 1;
+      channels = c.c_channels;
+      contexts = 8;
+      transactions = 8;
+      crc_configs = c.c_crc_configs;
+      copies = 4;
+      queue = 2;
+      timer_bits = c.c_timer_bits;
+      elapsed_bits = c.c_elapsed_bits;
+      stable_bits = c.c_stable_bits;
+      crc_bits = c.c_crc_bits;
+    }
+  in
+  { p with reg_bits = clog2 (p.rf_words + specials p) }
+
+let default = of_class std
+let flag_bits p = clog2 (p.flags + 1) (* all 1s: none *)
+let loc_bits p = max p.reg_bits (flag_bits p)
+let mid_bits p = clog2 (p.on_sets + 1)
 
 (* ------------------------------------------------------------------ *)
 (* Operands                                                            *)
@@ -396,10 +666,10 @@ type reg =
   | R of int (* RF word *)
   | Zero
   | Pr
-  | Elv of int (* 0 low, 1 high *)
-  | Crcv of int (* 0 low, 1 high *)
+  | Slh
+  | Thr of int (* channel *)
+  | Sl of int (* stable *)
 
-let specials = 6
 let top p = (1 lsl p.reg_bits) - 1
 
 let reg_index p = function
@@ -408,28 +678,36 @@ let reg_index p = function
       i
   | Zero -> top p
   | Pr -> top p - 1
-  | Elv i when i = 0 || i = 1 -> top p - 2 - i
-  | Crcv i when i = 0 || i = 1 -> top p - 4 - i
-  | Elv i | Crcv i -> err "special register word %d: 0 or 1" i
+  | Slh -> top p - 2
+  | Thr c ->
+      if c < 0 || c >= p.channels then err "THR %d: %d channels" c p.channels;
+      top p - 3 - c
+  | Sl i ->
+      if i < 0 || i >= p.stables then err "SL %d: %d stables" i p.stables;
+      top p - 3 - p.channels - i
 
 let reg_of_index p i =
   let t = top p in
+  let thr = t - 3 and sl = t - 3 - p.channels in
   if i = t then Zero
   else if i = t - 1 then Pr
-  else if i = t - 2 || i = t - 3 then Elv (t - 2 - i)
-  else if i = t - 4 || i = t - 5 then Crcv (t - 4 - i)
-  else if i < p.rf_words then R i
+  else if i = t - 2 then Slh
+  else if i <= thr && i > thr - p.channels then Thr (thr - i)
+  else if i <= sl && i > sl - p.stables then Sl (sl - i)
+  else if i >= 0 && i < p.rf_words then R i
   else err "register index %d: not an RF word (%d) or a special" i p.rf_words
 
 (* A flag field: an index, or none (all 1s). *)
+let flag_none p = (1 lsl flag_bits p) - 1
+
 let flag_index p = function
-  | None -> top p
+  | None -> flag_none p
   | Some f ->
       if f < 0 || f >= p.flags then err "flag f%d: there are %d flags" f p.flags;
       f
 
 let flag_of_index p i =
-  if i = top p then None else if i < p.flags then Some i else err "flag index %d: there are %d flags" i p.flags
+  if i = flag_none p then None else if i < p.flags then Some i else err "flag index %d: there are %d flags" i p.flags
 
 type source =
   | Flag of int
@@ -509,42 +787,40 @@ type nx = Seq | Next | Jmp | Br | Call | Ret | Done | Fail
 
 type head = {
   nx : nx;
-  t : int; (* target, error index, or an item's leaf ~else_ target *)
-  am : int; (* armed ~on entries, one bit each *)
-  ai : bool; (* keep the AM before *)
+  t : int; (* target, error index, leaf-event target *)
+  mid : int; (* armed set: 0 keep, else a set table entry *)
+  ms : bool; (* machine start: clear the set's OWN before bits *)
 }
 
 type cin = C0 | C1 | Cy
-type cmp = Eq | Ne | Lt | Ge | Gt | Le
+type cmp = Eq | Lt | Gt
 type level = Low | High | Released
-type msel = By of source | Pr_ge of int
+type msel = By of cond | Pr_ge of int
 
 (* RUN ops; B is a register. W: result width 1..16 (16 is encoded 0). *)
 type op =
   | Nop
   | Add of { d : reg; a : reg; b : reg; w : int; cin : cin; inv_a : bool; inv_b : bool }
   | Logic of { d : reg; a : reg; b : reg; w : int; lut : int }
-  | Cmp of { f : int; a : reg; b : reg; kind : cmp; chain : bool }
-  | Fsh of { d : reg; a : reg; b : reg; w : int; k : int; accum : bool }
-  | Fshp of { d : reg; a : reg; b : reg; w : int; left : bool; byb : bool }
-  | Mux of { d : reg; a : reg; b : reg; sel : msel }
+  | Cmp of { f : int option; a : reg; b : reg; kind : cmp; neg : bool; inv_b : bool; chain : bool }
+  | Fsh of { d : reg; a : reg; k : int; lo : int; w : int; accum : bool; inv : bool } (* bits [lo, w) of ((a+1):a) >> k *)
+  | Fshp of { d : reg; a : reg; b : reg; w : int; left : bool; byb : bool; inv : bool }
+  | Mux of { d : reg; a : reg; b : reg; sel : msel; inv_a : bool; inv_b : bool }
   | Bset of { d : reg; a : reg; k : int; c : cond }
-  | Btst of { f : int; a : reg; k : int }
-  | Sel of { d : reg; a : reg; b : reg }
+  | Btst of { f : int; a : reg; k : int; inv : bool }
+  | Sel of { d : reg; a : reg; b : reg; inv : bool }
   | Fop of { f : int; x : source; y : source; lut : int }
   | Pop of { d : loc; ch : int; j : int; last : bool; wait : bool; k : int; w : int }
-  | Push of { a : loc; ch : int; j : int; last : bool }
-  | Thr of { a : reg; ch : int }
-  | Sld of { a : reg; b : reg; i : int }
+  | Push of { a : loc; ch : int; j : int; last : bool; inv : bool }
   | Drv of { pin : int; level : level }
 
 (* IMM ops; imm16 in B's place. *)
 type iop =
-  | Iadd of { d : reg; a : reg; imm : int; w : int; cin : cin; inv_a : bool; inv_b : bool }
+  | Iadd of { d : reg; a : reg; imm : int; w : int; cin : cin; inv_a : bool }
   | Ilogic of { d : reg; a : reg; imm : int; w : int; lut : int }
-  | Icmp of { f : int; a : reg; imm : int; kind : cmp; chain : bool }
-  | Imux of { d : reg; a : reg; imm : int; sel : msel }
-  | Isel of { d : reg; a : reg; imm : int }
+  | Icmp of { f : int option; a : reg; imm : int; kind : cmp; neg : bool; chain : bool }
+  | Imux of { d : reg; a : reg; imm : int; sel : msel; inv_a : bool }
+  | Isel of { d : reg; a : reg; imm : int; inv : bool }
   | Ipush of { imm : int; ch : int; j : int; last : bool }
 
 (* A TIMED word's length: TS=0 cycles (0: none), or TS=1 from registers. *)
@@ -553,22 +829,23 @@ type length = Cycles of int | From of { r : reg; two : bool; floor : int }
 type timed = {
   c : cond; (* FALSE: hold *)
   len : length;
-  elapsed : (reg * int) option; (* destination (an RF word or Elv 0) and its width *)
+  elapsed : (reg * int) option; (* destination (an RF word, even for > 16 bits) and its width *)
   cont : bool;
 }
 
 type amount = N of int | In of reg (* an immediate, or a register *)
 type count = All | Upto of reg | Rest
 type start = Send | Receive
+type bound = Unbounded | Bits of int | Within of { r : reg; two : bool }
 
 type payload =
-  | Data of { src : loc; len : int; count : count; into : loc option }
+  | Data of { src : loc; len : int; count : count; into : loc option; inv : bool }
   | Const of { value : int; len : int; reps : int; expect : bool }
   | Skip of amount
   | Stream of { ch : int; has_else : bool; words : amount; into : int option }
-  | Until of { ch : int; has_else : bool; until : cond; count_to : reg; ok : int option }
+  | Until of { ch : int; has_else : bool; header : bool; until : cond; count_to : reg; count_w : int; ok : int option }
   | Check of { parity : bool; ok : int option }
-  | Hunt of { pattern : int; len : int; within : reg option }
+  | Hunt of { pattern : int; len : int; bound : bound }
 
 type item = {
   rc : int; (* region context *)
@@ -582,23 +859,24 @@ type body = Run of { c : cond; dl : int; inf : bool; op : op } | Imm of { dl : i
 
 type word = { head : head; body : body }
 
-(* Configuration the words refer to (loaded by the host while idle). *)
+(* Configuration the words refer to (section 10; loaded by the host while idle). *)
 type context = {
   line : int;
-  won : int option; (* arbitration's won flag *)
   crc : int option; (* CRC config index: inside a crc wider than 1 bit *)
-  crc_reg : bool; (* copy the CRC register into CRCV after each bit *)
   parity : (bool * bool) option; (* inside a parity: init, xor_out *)
   stuff : (int * bool option) option; (* inside a stuffed: after, value *)
   chars : ([ `Even | `Odd ] option * int * int option) option; (* parity, stop bits, ok flag *)
   mon : bool;
   arb : bool;
   mon_in : bool; (* the monitored is inside the stuffed/chars: a mon event goes first *)
+  inst : int; (* instance bits, one per kind: CRC PAR STF CHR MON ARB *)
+  won : int option; (* a START: the frame's won flag *)
   h_reg : int option; (* stuffing / chars error target *)
   h_mon : int option; (* monitor mismatch target *)
 }
 
 type on_entry = { on_cond : cond; target : int }
+type on_set = { arm : int; own : int (* masks over the ~on table *) }
 
 (* ------------------------------------------------------------------ *)
 (* Codes                                                               *)
@@ -606,7 +884,7 @@ type on_entry = { on_cond : cond; target : int }
 
 let nx_codes = [ (Seq, 0); (Next, 1); (Jmp, 2); (Br, 3); (Call, 4); (Ret, 5); (Done, 6); (Fail, 7) ]
 let cin_codes = [ (C0, 0); (C1, 1); (Cy, 2) ]
-let cmp_codes = [ (Eq, 0); (Ne, 1); (Lt, 2); (Ge, 3); (Gt, 4); (Le, 5) ]
+let cmp_codes = [ (Eq, 0); (Lt, 1); (Gt, 2) ]
 let level_codes = [ (Low, 0); (High, 1); (Released, 2) ]
 let start_codes = [ (None, 0); (Some Send, 1); (Some Receive, 2) ]
 let code table x = List.assoc x table
@@ -618,9 +896,7 @@ let u_run = 0
 let u_imm = 1
 let u_timed = 2
 let u_item = 3
-
-let op_names =
-  [| "nop"; "add"; "logic"; "cmp"; "fsh"; "fshp"; "mux"; "bset"; "btst"; "sel"; "fop"; "pop"; "push"; "thr"; "sld"; "drv" |]
+let op_names = [| "nop"; "add"; "logic"; "cmp"; "fsh"; "fshp"; "mux"; "bset"; "btst"; "sel"; "fop"; "pop"; "push"; "drv" |]
 
 let op_code = function
   | Nop -> 0
@@ -636,9 +912,7 @@ let op_code = function
   | Fop _ -> 10
   | Pop _ -> 11
   | Push _ -> 12
-  | Thr _ -> 13
-  | Sld _ -> 14
-  | Drv _ -> 15
+  | Drv _ -> 13
 
 let iop_code = function Iadd _ -> 1 | Ilogic _ -> 2 | Icmp _ -> 3 | Imux _ -> 6 | Isel _ -> 9 | Ipush _ -> 12
 let imm_ops = [ 1; 2; 3; 6; 9; 12 ]
@@ -669,7 +943,7 @@ let shape_name = function
   | Item_kind k -> "ITEM " ^ kind_names.(k)
 
 let all_shapes =
-  List.init 16 (fun o -> Run_op o)
+  List.init (Array.length op_names) (fun o -> Run_op o)
   @ List.map (fun o -> Imm_op o) imm_ops
   @ [ Timed_word ]
   @ List.init (Array.length kind_names) (fun k -> Item_kind k)
@@ -678,19 +952,22 @@ let head_spec p =
   [
     ("u", 2, "format: 0 RUN, 1 IMM, 2 TIMED, 3 ITEM");
     ("nx", 3, "next: SEQ NEXT JMP BR CALL RET DONE FAIL");
-    ("t", p.pc_bits, "target / error index / leaf else_ target");
-    ("am", p.on_entries, "armed ~on entries");
-    ("ai", 1, "keep the AM before");
+    ("t", p.pc_bits, "target / error index / leaf-event target");
+    ("mid", mid_bits p, "armed set (0: keep)");
+    ("ms", 1, "machine start");
   ]
 
+let head_bits p = List.fold_left (fun n (_, w, _) -> n + w) 0 (head_spec p)
+let body_bits p = word_bits - head_bits p
+let ew_bits = 5
+let hunt_n_bits = 9
+
+(* TIMED's TO takes what the rest of its word leaves. *)
+let to_bits p = body_bits p - (cond_bits p + 1 + p.reg_bits + ew_bits + 1)
+let floor_bits p = to_bits p - p.reg_bits - 1
+
 let common_spec p = function
-  | Run_op _ ->
-      [
-        ("op", 4, "op");
-        ("c", cond_bits p, "BR condition (FOP: input z)");
-        ("dl", 3, "extra cycles");
-        ("inf", 1, "frame work");
-      ]
+  | Run_op _ -> [ ("op", 4, "op"); ("c", cond_bits p, "BR condition (FOP: input z)"); ("dl", 3, "extra cycles"); ("inf", 1, "frame work") ]
   | Imm_op _ -> [ ("op", 4, "op"); ("dl", 3, "extra cycles"); ("inf", 1, "frame work") ]
   | Timed_word -> []
   | Item_kind _ ->
@@ -703,77 +980,74 @@ let common_spec p = function
       ]
 
 let specific_spec p shape =
-  let rb = p.reg_bits and cb = cond_bits p and sb = src_bits p and chb = clog2 p.channels in
-  let d = ("d", rb, "destination register") and a = ("a", rb, "operand A") and b = ("b", rb, "operand B") in
-  let f = ("f", rb, "destination flag") and w = ("w", 4, "result width (0: 16)") in
+  let rb = p.reg_bits and fb = flag_bits p and lb = loc_bits p and cb = cond_bits p and sb = src_bits p in
+  let chb = clog2 p.channels in
+  let a = ("a", rb, "operand A") and b = ("b", rb, "operand B") and d = ("d", rb, "destination register") in
+  let f = ("f", fb, "destination flag") and w = ("w", 4, "result width (0: 16)") in
   let imm = ("imm", 16, "operand B: immediate") in
-  let pad n = ("pad", n, "0") in
+  let sel = ("sel", cb + 1, "top 0: condition (A if true); top 1: PR >= low bits") in
+  let inv what = ("inv", 1, "complement " ^ what) in
   match shape with
   | Run_op 0 -> []
-  | Run_op 1 -> [ d; a; b; w; ("cin", 2, "carry in: 0, 1, CY"); ("inv_a", 1, "complement A"); ("inv_b", 1, "complement B") ]
-  | Run_op 2 -> [ d; a; b; w; ("lut", 4, "bit 2a+b") ]
-  | Run_op 3 -> [ f; a; b; ("kind", 3, "EQ NE LT GE GT LE"); ("chain", 1, "continue CS") ]
-  | Run_op 4 -> [ d; a; b; w; ("k", 4, "right shift of B:A"); ("accum", 1, "OR into ACC") ]
-  | Run_op 5 -> [ d; a; b; w; ("left", 1, "shift left"); ("byb", 1, "amount B[3:0], one word (else PR)") ]
-  | Run_op 6 -> [ d; a; b; ("sel", cb, "top 0: source (A if true); top 1: PR >= low bits") ]
-  | Run_op 7 -> [ d; a; ("k", 4, "bit"); ("v", cb, "the bit's value") ]
-  | Run_op 8 -> [ f; a; ("k", 4, "bit") ]
-  | Run_op 9 -> [ d; a; b ]
+  | Run_op 1 -> [ a; b; d; w; ("cin", 2, "carry in: 0, 1, CY"); ("inv_a", 1, "complement A"); ("inv_b", 1, "complement B") ]
+  | Run_op 2 -> [ a; b; d; w; ("lut", 4, "bit 2a+b") ]
+  | Run_op 3 ->
+      [ a; b; ("f", fb, "destination flag (none: chain word)"); ("kind", 2, "EQ LT GT"); ("neg", 1, "F := ~CS"); ("inv_b", 1, "complement B"); ("chain", 1, "continue CS") ]
+  | Run_op 4 -> [ ("a", rb, "low word of the window (A+1):A"); d; ("k", 4, "right shift"); ("lo", 4, "lowest bit kept"); ("w", 4, "bits kept: [lo, w) (0: 16)"); ("accum", 1, "OR into ACC"); inv "the window" ]
+  | Run_op 5 ->
+      [ a; ("b", rb, "BYB=1: amount register; BYB=0: the source's last word"); d; w; ("left", 1, "shift left"); ("byb", 1, "one word, amount reg[B] (else PR)"); inv "the source" ]
+  | Run_op 6 -> [ a; b; d; sel; ("inv_a", 1, "complement A"); ("inv_b", 1, "complement B") ]
+  | Run_op 7 -> [ a; d; ("k", 4, "bit"); ("v", cb, "the bit's value") ]
+  | Run_op 8 -> [ a; f; ("k", 4, "bit"); inv "the bit" ]
+  | Run_op 9 -> [ a; b; d; inv "A (PR's value)" ]
   | Run_op 10 -> [ f; ("x", sb, "source x"); ("y", sb, "source y"); ("lut", 8, "bit 4z+2x+y") ]
   | Run_op 11 ->
       [
-        ("d", rb, "destination (FL: flag)");
-        ("fl", 1, "d is a flag: entry bit k");
+        ("d", lb, "destination (FL: flag)");
+        ("fl", 1, "d is a flag: bit k");
         ("ch", chb, "from_host channel");
-        ("j", 3, "entry of the word");
+        ("j", 4, "low entry of the pair");
         ("last", 1, "remove the word");
-        ("wait", 1, "stall until a whole word");
+        ("wait", 1, "wait for a whole word");
         ("k", 4, "right shift");
         w;
       ]
   | Run_op 12 ->
-      [
-        ("a", rb, "source (FL: flag)");
-        ("fl", 1, "a is a flag");
-        ("ch", chb, "to_host channel");
-        ("j", 3, "entry of the word");
-        ("last", 1, "the word is complete");
-      ]
-  | Run_op 13 -> [ a; ("ch", chb, "channel") ]
-  | Run_op 14 -> [ a; b; ("i", clog2 p.stables, "stable") ]
-  | Run_op 15 -> [ ("pin", clog2 p.pins, "local pin"); ("level", 2, "0 low, 1 high, 2 released") ]
-  | Imm_op 1 -> [ d; a; imm; w; ("cin", 2, "carry in: 0, 1, CY"); ("inv_a", 1, "complement A"); ("inv_b", 1, "complement imm") ]
-  | Imm_op 2 -> [ d; a; imm; w; ("lut", 4, "bit 2a+b") ]
-  | Imm_op 3 -> [ f; a; imm; ("kind", 3, "EQ NE LT GE GT LE"); ("chain", 1, "continue CS") ]
-  | Imm_op 6 -> [ d; a; imm; ("sel", cb, "top 0: source (imm if true); top 1: PR >= low bits") ]
-  | Imm_op 9 -> [ d; a; imm ]
-  | Imm_op 12 -> [ pad (2 * rb); imm; ("ch", chb, "to_host channel"); ("j", 3, "entry of the word"); ("last", 1, "the word is complete") ]
+      [ ("a", lb, "source (FL: flag)"); ("fl", 1, "a is a flag"); ("ch", chb, "to_host channel"); ("j", 4, "entry of the word"); ("last", 1, "the word is complete"); inv "A" ]
+  | Run_op 13 -> [ ("pin", clog2 p.pins, "local pin"); ("level", 2, "0 low, 1 high, 2 released") ]
+  | Imm_op 1 -> [ imm; a; d; w; ("cin", 2, "carry in: 0, 1, CY"); ("inv_a", 1, "complement A") ]
+  | Imm_op 2 -> [ imm; a; d; w; ("lut", 4, "bit 2a+b") ]
+  | Imm_op 3 -> [ imm; a; ("f", fb, "destination flag (none: chain word)"); ("kind", 2, "EQ LT GT"); ("neg", 1, "F := ~CS"); ("chain", 1, "continue CS") ]
+  | Imm_op 6 -> [ imm; a; d; sel; ("inv_a", 1, "complement A") ]
+  | Imm_op 9 -> [ imm; a; d; inv "A (PR's value)" ]
+  | Imm_op 12 -> [ imm; ("ch", chb, "to_host channel"); ("j", 4, "entry of the word"); ("last", 1, "the word is complete") ]
   | Timed_word ->
       [
         ("c", cb, "condition (FALSE: hold)");
         ("ts", 1, "length from registers");
-        ("to", 24, "TS=0: cycles (0 none); TS=1: floor:two:r");
+        ("to", to_bits p, "TS=0: cycles (0 none); TS=1: floor:two:r");
         ("e", rb, "elapsed destination (ZERO: none)");
-        ("ew", 4, "elapsed width - 1 (ELV: - 17)");
+        ("ew", ew_bits, "elapsed width - 1");
         ("cont", 1, "continues the TIMED word before");
       ]
   | Item_kind 0 ->
       [
-        ("r", rb, "register (FL: flag)");
+        ("r", lb, "register (FL: flag)");
         ("fl", 1, "r and into are flags");
         ("len", 8, "bits");
         ("x", rb, "count register (ZERO: all)");
         ("ct", 1, "count: what the DATA before left");
-        ("into", rb, "readback destination (none: all 1s)");
+        ("into", lb, "readback destination (none: all 1s)");
+        inv "the sent value";
       ]
   | Item_kind 1 -> [ ("value", 16, "pattern"); ("len", 4, "bits - 1"); ("reps", 8, "repeats - 1"); ("expect", 1, "compare") ]
-  | Item_kind 2 -> [ ("x", rb, "count register (ZERO: n)"); ("n", 12, "bits") ]
+  | Item_kind 2 -> [ ("x", rb, "count register (ZERO: n)"); ("n", 16, "bits") ]
   | Item_kind 3 ->
       [
         ("ch", chb, "channel");
         ("else", 1, "over/underrun is a leaf event");
         ("x", rb, "words register (ZERO: n)");
-        ("n", 12, "words");
+        ("n", 16, "words");
         ("into_en", 1, "push what a loser reads");
         ("into", chb, "to_host channel for that");
       ]
@@ -781,17 +1055,17 @@ let specific_spec p shape =
       [
         ("ch", chb, "to_host channel");
         ("else", 1, "overrun is a leaf event");
-        ("until", cb, "ends the stream");
+        ("hd", 1, "header: no bits, T = the until end's next");
+        ("until", cb, "ends the transfer");
         ("count", rb, "words read: register");
-        ("ok", rb, "crc ok flag (all 1s: none)");
+        ("cw", 4, "count width - 1");
+        ("ok", fb, "crc ok flag (all 1s: none)");
       ]
-  | Item_kind 5 -> [ ("par", 1, "parity, not the CRC"); ("ok", rb, "match flag (all 1s: none)") ]
-  | Item_kind 6 -> [ ("pattern", 16, "pattern"); ("len", 4, "bits - 1"); ("x", rb, "within register (ZERO: none)") ]
+  | Item_kind 5 -> [ ("par", 1, "parity, not the CRC"); ("ok", fb, "match flag (all 1s: none)") ]
+  | Item_kind 6 ->
+      [ ("pattern", 16, "pattern"); ("len", 4, "bits - 1"); ("x", rb, "bound register (ZERO: n)"); ("two", 1, "bound in x, x+1"); ("n", hunt_n_bits, "bound in bits + 1 (0: none)") ]
   | Run_op o | Imm_op o -> err "op %d: none" o
   | Item_kind k -> err "item kind %d: none" k
-
-let head_bits p = List.fold_left (fun n (_, w, _) -> n + w) 0 (head_spec p)
-let body_bits p = word_bits - head_bits p
 
 (* Pack from [hi] down, or from [lo] up. *)
 let pack_down hi l =
@@ -828,12 +1102,26 @@ let overlaps p shape =
   List.map (fun s -> shape_name shape ^ ": " ^ s) (outside @ pairs l)
 
 let check_params p =
-  if p.rf_words < 1 || p.rf_words > (1 lsl p.reg_bits) - specials then
-    err "rf_words %d: 1 .. %d with %d-bit registers" p.rf_words ((1 lsl p.reg_bits) - specials) p.reg_bits;
-  if p.flags < 1 || p.flags > top p then err "flags %d: 1 .. %d" p.flags (top p);
+  if p.rf_words < 1 || p.rf_words + specials p > 1 lsl p.reg_bits then
+    err "rf_words %d + %d specials: more than %d-bit registers hold" p.rf_words (specials p) p.reg_bits;
   if p.pc_bits < 8 then err "pc_bits %d: at least 8 (FAIL's error index)" p.pc_bits;
-  if p.on_entries < 1 then err "on_entries %d: at least 1" p.on_entries;
-  List.iter (fun c -> if c < 1 then err "a count of %d in params" c) [ p.pins; p.lines; p.slots; p.stables; p.channels; p.contexts; p.transactions; p.queue ];
+  if p.on_sets < 1 then err "on_sets %d: at least 1" p.on_sets;
+  if p.elapsed_bits > 1 lsl ew_bits then err "elapsed_bits %d: EW holds %d" p.elapsed_bits (1 lsl ew_bits);
+  List.iter
+    (fun (what, c) -> if c < 1 then err "%s %d: at least 1" what c)
+    [
+      ("pins", p.pins);
+      ("lines", p.lines);
+      ("slots", p.slots);
+      ("stables", p.stables);
+      ("on_entries", p.on_entries);
+      ("channels", p.channels);
+      ("contexts", p.contexts);
+      ("transactions", p.transactions);
+      ("copies", p.copies);
+      ("queue", p.queue);
+    ];
+  if floor_bits p < 1 then err "TIMED: no room for a floor";
   match List.concat_map (overlaps p) all_shapes with [] -> () | problems -> err "layout: %s" (String.concat "; " problems)
 
 let shape_of = function
@@ -849,56 +1137,80 @@ let shape_of = function
 let b2i b = if b then 1 else 0
 let w4 what w = if w < 1 || w > 16 then err "%s: width %d, 1..16" what w else w land 15
 
+(* A register read as an operand: the RF, ZERO or PR. *)
+let rd p what r =
+  (match r with R _ | Zero | Pr -> () | Slh | Thr _ | Sl _ -> err "%s: a destination-only register is not an operand" what);
+  reg_index p r
+
+(* An RF word, and [n] words from it (a pair: the low word even). *)
+let rf p what ?(n = 1) r =
+  match r with
+  | R i ->
+      if n = 2 && i land 1 = 1 then err "%s: a pair starts at an even register, not r%d" what i;
+      if i + n > p.rf_words then err "%s: r%d..r%d past the RF (%d words)" what i (i + n - 1) p.rf_words;
+      reg_index p r
+  | _ -> err "%s: an RF word" what
+
 let msel_value p = function
-  | By s -> source_index p s
+  | By c -> cond_value p c
   | Pr_ge k ->
-      if k < 0 || k >= 1 lsl src_bits p then err "Pr_ge %d" k;
-      (1 lsl src_bits p) lor k
+      if k < 0 || k >= 1 lsl cond_bits p then err "Pr_ge %d" k;
+      (1 lsl cond_bits p) lor k
 
-let msel_of p v = if (v lsr src_bits p) land 1 = 1 then Pr_ge (v land ((1 lsl src_bits p) - 1)) else By (source_of_index p v)
+let msel_of p v = if (v lsr cond_bits p) land 1 = 1 then Pr_ge (v land ((1 lsl cond_bits p) - 1)) else By (cond_of_value p v)
 
-let loc_values p = function Reg r -> (reg_index p r, 0) | Flg f -> (flag_index p (Some f), 1)
-let amount_values p = function N n -> (top p, n) | In Zero -> err "a count in ZERO: use N 0" | In r -> (reg_index p r, 0)
+let loc_values p ~read = function
+  | Reg r -> ((if read then rd p "loc" r else reg_index p r), 0)
+  | Flg f -> (flag_index p (Some f), 1)
+
+let amount_values p = function
+  | N n -> (top p, n)
+  | In Zero -> err "a count in ZERO: use N 0"
+  | In r -> (rf p "count" r, 0)
 
 let head_values p h =
-  if h.am < 0 || h.am >= 1 lsl p.on_entries then err "am %d: %d entries" h.am p.on_entries;
-  [ ("nx", code nx_codes h.nx); ("t", h.t); ("am", h.am); ("ai", b2i h.ai) ]
+  if h.mid < 0 || h.mid > p.on_sets then err "mid %d: %d sets" h.mid p.on_sets;
+  [ ("nx", code nx_codes h.nx); ("t", h.t); ("mid", h.mid); ("ms", b2i h.ms) ]
+
+let cmp_flag p f = flag_index p f
 
 let op_values p op =
-  let r = reg_index p in
+  let r = rd p "operand" and d = reg_index p in
   match op with
   | Nop -> []
-  | Add { d; a; b; w; cin; inv_a; inv_b } ->
-      [ ("d", r d); ("a", r a); ("b", r b); ("w", w4 "add" w); ("cin", code cin_codes cin); ("inv_a", b2i inv_a); ("inv_b", b2i inv_b) ]
-  | Logic { d; a; b; w; lut } -> [ ("d", r d); ("a", r a); ("b", r b); ("w", w4 "logic" w); ("lut", lut) ]
-  | Cmp { f; a; b; kind; chain } -> [ ("f", flag_index p (Some f)); ("a", r a); ("b", r b); ("kind", code cmp_codes kind); ("chain", b2i chain) ]
-  | Fsh { d; a; b; w; k; accum } -> [ ("d", r d); ("a", r a); ("b", r b); ("w", w4 "fsh" w); ("k", k); ("accum", b2i accum) ]
-  | Fshp { d; a; b; w; left; byb } -> [ ("d", r d); ("a", r a); ("b", r b); ("w", w4 "fshp" w); ("left", b2i left); ("byb", b2i byb) ]
-  | Mux { d; a; b; sel } -> [ ("d", r d); ("a", r a); ("b", r b); ("sel", msel_value p sel) ]
-  | Bset { d; a; k; c } -> [ ("d", r d); ("a", r a); ("k", k); ("v", cond_value p c) ]
-  | Btst { f; a; k } -> [ ("f", flag_index p (Some f)); ("a", r a); ("k", k) ]
-  | Sel { d; a; b } -> [ ("d", r d); ("a", r a); ("b", r b) ]
+  | Add { d = x; a; b; w; cin; inv_a; inv_b } ->
+      [ ("d", d x); ("a", r a); ("b", r b); ("w", w4 "add" w); ("cin", code cin_codes cin); ("inv_a", b2i inv_a); ("inv_b", b2i inv_b) ]
+  | Logic { d = x; a; b; w; lut } -> [ ("d", d x); ("a", r a); ("b", r b); ("w", w4 "logic" w); ("lut", lut) ]
+  | Cmp { f; a; b; kind; neg; inv_b; chain } ->
+      [ ("f", cmp_flag p f); ("a", r a); ("b", r b); ("kind", code cmp_codes kind); ("neg", b2i neg); ("inv_b", b2i inv_b); ("chain", b2i chain) ]
+  | Fsh { d = x; a; k; lo; w; accum; inv } ->
+      let hi = w4 "fsh" w in
+      if lo < 0 || lo >= (if hi = 0 then 16 else hi) then err "FSH: bits [%d, %d) are empty" lo w;
+      [ ("d", d x); ("a", r a); ("k", k); ("lo", lo); ("w", hi); ("accum", b2i accum); ("inv", b2i inv) ]
+  | Fshp { d = x; a; b; w; left; byb; inv } ->
+      [ ("d", d x); ("a", r a); ("b", (if byb then r b else rf p "FSHP's last word" b)); ("w", w4 "fshp" w); ("left", b2i left); ("byb", b2i byb); ("inv", b2i inv) ]
+  | Mux { d = x; a; b; sel; inv_a; inv_b } -> [ ("d", d x); ("a", r a); ("b", r b); ("sel", msel_value p sel); ("inv_a", b2i inv_a); ("inv_b", b2i inv_b) ]
+  | Bset { d = x; a; k; c } -> [ ("d", d x); ("a", r a); ("k", k); ("v", cond_value p c) ]
+  | Btst { f; a; k; inv } -> [ ("f", flag_index p (Some f)); ("a", r a); ("k", k); ("inv", b2i inv) ]
+  | Sel { d = x; a; b; inv } -> [ ("d", d x); ("a", r a); ("b", r b); ("inv", b2i inv) ]
   | Fop { f; x; y; lut } -> [ ("f", flag_index p (Some f)); ("x", source_index p x); ("y", source_index p y); ("lut", lut) ]
-  | Pop { d; ch; j; last; wait; k; w } ->
-      let d, fl = loc_values p d in
-      [ ("d", d); ("fl", fl); ("ch", ch); ("j", j); ("last", b2i last); ("wait", b2i wait); ("k", k); ("w", w4 "pop" w) ]
-  | Push { a; ch; j; last } ->
-      let a, fl = loc_values p a in
-      [ ("a", a); ("fl", fl); ("ch", ch); ("j", j); ("last", b2i last) ]
-  | Thr { a; ch } -> [ ("a", r a); ("ch", ch) ]
-  | Sld { a; b; i } -> [ ("a", r a); ("b", r b); ("i", i) ]
+  | Pop { d = x; ch; j; last; wait; k; w } ->
+      let x, fl = loc_values p ~read:false x in
+      [ ("d", x); ("fl", fl); ("ch", ch); ("j", j); ("last", b2i last); ("wait", b2i wait); ("k", k); ("w", w4 "pop" w) ]
+  | Push { a; ch; j; last; inv } ->
+      let a, fl = loc_values p ~read:true a in
+      [ ("a", a); ("fl", fl); ("ch", ch); ("j", j); ("last", b2i last); ("inv", b2i inv) ]
   | Drv { pin; level } -> [ ("pin", pin); ("level", code level_codes level) ]
 
 let iop_values p op =
-  let r = reg_index p in
+  let r = rd p "operand" and d = reg_index p in
   match op with
-  | Iadd { d; a; imm; w; cin; inv_a; inv_b } ->
-      [ ("d", r d); ("a", r a); ("imm", imm); ("w", w4 "add" w); ("cin", code cin_codes cin); ("inv_a", b2i inv_a); ("inv_b", b2i inv_b) ]
-  | Ilogic { d; a; imm; w; lut } -> [ ("d", r d); ("a", r a); ("imm", imm); ("w", w4 "logic" w); ("lut", lut) ]
-  | Icmp { f; a; imm; kind; chain } -> [ ("f", flag_index p (Some f)); ("a", r a); ("imm", imm); ("kind", code cmp_codes kind); ("chain", b2i chain) ]
-  | Imux { d; a; imm; sel } -> [ ("d", r d); ("a", r a); ("imm", imm); ("sel", msel_value p sel) ]
-  | Isel { d; a; imm } -> [ ("d", r d); ("a", r a); ("imm", imm) ]
-  | Ipush { imm; ch; j; last } -> [ ("pad", 0); ("imm", imm); ("ch", ch); ("j", j); ("last", b2i last) ]
+  | Iadd { d = x; a; imm; w; cin; inv_a } -> [ ("d", d x); ("a", r a); ("imm", imm); ("w", w4 "add" w); ("cin", code cin_codes cin); ("inv_a", b2i inv_a) ]
+  | Ilogic { d = x; a; imm; w; lut } -> [ ("d", d x); ("a", r a); ("imm", imm); ("w", w4 "logic" w); ("lut", lut) ]
+  | Icmp { f; a; imm; kind; neg; chain } -> [ ("f", cmp_flag p f); ("a", r a); ("imm", imm); ("kind", code cmp_codes kind); ("neg", b2i neg); ("chain", b2i chain) ]
+  | Imux { d = x; a; imm; sel; inv_a } -> [ ("d", d x); ("a", r a); ("imm", imm); ("sel", msel_value p sel); ("inv_a", b2i inv_a) ]
+  | Isel { d = x; a; imm; inv } -> [ ("d", d x); ("a", r a); ("imm", imm); ("inv", b2i inv) ]
+  | Ipush { imm; ch; j; last } -> [ ("imm", imm); ("ch", ch); ("j", j); ("last", b2i last) ]
 
 let timed_values p { c; len; elapsed; cont } =
   let ts, to_ =
@@ -906,19 +1218,15 @@ let timed_values p { c; len; elapsed; cont } =
     | Cycles n -> (0, n)
     | From { r; two; floor } ->
         let rb = p.reg_bits in
-        if floor < 0 || floor >= 1 lsl (24 - rb - 1) then err "TIMED floor %d: %d bits" floor (24 - rb - 1);
-        (1, reg_index p r lor (b2i two lsl rb) lor (floor lsl (rb + 1)))
+        if floor < 0 || floor >= 1 lsl floor_bits p then err "TIMED floor %d: %d bits (a larger one: a chain)" floor (floor_bits p);
+        (1, rf p "TIMED length" ~n:(if two then 2 else 1) r lor (b2i two lsl rb) lor (floor lsl (rb + 1)))
   in
   let e, ew =
     match elapsed with
     | None -> (top p, 0)
-    | Some (Elv 0, w) ->
-        if w < 17 || w > 32 then err "~elapsed into ELV: width %d, 17..32" w;
-        (reg_index p (Elv 0), w - 17)
-    | Some ((R _ as r), w) ->
-        if w < 1 || w > 16 then err "~elapsed into a register: width %d, 1..16" w;
-        (reg_index p r, w - 1)
-    | Some _ -> err "~elapsed: an RF word or Elv 0"
+    | Some (r, w) ->
+        if w < 1 || w > p.elapsed_bits then err "~elapsed: width %d, 1..%d" w p.elapsed_bits;
+        (rf p "~elapsed" ~n:(if w > 16 then 2 else 1) r, w - 1)
   in
   [ ("c", cond_value p c); ("ts", ts); ("to", to_); ("e", e); ("ew", ew); ("cont", b2i cont) ]
 
@@ -927,18 +1235,26 @@ let item_values p { rc; rx; hs; st; payload } =
   let flag_opt = flag_index p in
   let specific =
     match payload with
-    | Data { src; len; count; into } ->
-        let r, fl = loc_values p src in
+    | Data { src; len; count; into; inv } ->
+        if len < 1 || len > 255 then err "DATA: %d bits, 1..255" len;
+        let words = (len + 15) / 16 in
+        let r, fl =
+          match src with
+          | Flg f ->
+              if len <> 1 then err "DATA of a flag: 1 bit, not %d" len;
+              (flag_index p (Some f), 1)
+          | Reg r -> ((if words > 1 then rf p "DATA" ~n:words r else rd p "DATA" r), 0)
+        in
         let into =
           match into, src with
-          | None, _ -> top p
+          | None, Flg _ -> flag_none p
+          | None, Reg _ -> top p
           | Some (Flg f), Flg _ -> flag_index p (Some f)
-          | Some (Reg x), Reg _ -> reg_index p x
+          | Some (Reg x), Reg _ -> rf p "DATA ~into" ~n:words x
           | Some _, _ -> err "DATA ~into: a flag for a flag, a register for a register"
         in
-        if fl = 1 && len <> 1 then err "DATA of a flag: 1 bit, not %d" len;
-        let x, ct = match count with All -> (top p, 0) | Upto Zero -> err "DATA count in ZERO" | Upto x -> (reg_index p x, 0) | Rest -> (top p, 1) in
-        [ ("r", r); ("fl", fl); ("len", len); ("x", x); ("ct", ct); ("into", into) ]
+        let x, ct = match count with All -> (top p, 0) | Upto Zero -> err "DATA count in ZERO" | Upto x -> (rf p "DATA count" x, 0) | Rest -> (top p, 1) in
+        [ ("r", r); ("fl", fl); ("len", len); ("x", x); ("ct", ct); ("into", into); ("inv", b2i inv) ]
     | Const { value; len; reps; expect } ->
         if len < 1 || len > 16 then err "CONST: %d bits, 1..16" len;
         if reps < 1 || reps > 256 then err "CONST: %d repeats, 1..256" reps;
@@ -949,13 +1265,29 @@ let item_values p { rc; rx; hs; st; payload } =
     | Stream { ch; has_else; words; into } ->
         let x, n = amount_values p words in
         [ ("ch", ch); ("else", b2i has_else); ("x", x); ("n", n); ("into_en", b2i (into <> None)); ("into", Option.value into ~default:0) ]
-    | Until { ch; has_else; until; count_to; ok } ->
-        [ ("ch", ch); ("else", b2i has_else); ("until", cond_value p until); ("count", reg_index p count_to); ("ok", flag_opt ok) ]
+    | Until { ch; has_else; header; until; count_to; count_w; ok } ->
+        if count_w < 1 || count_w > 16 then err "UNTIL: count width %d, 1..16" count_w;
+        [
+          ("ch", ch);
+          ("else", b2i has_else);
+          ("hd", b2i header);
+          ("until", cond_value p until);
+          ("count", (match count_to with Zero -> top p | r -> rf p "UNTIL count" r));
+          ("cw", count_w - 1);
+          ("ok", flag_opt ok);
+        ]
     | Check { parity; ok } -> [ ("par", b2i parity); ("ok", flag_opt ok) ]
-    | Hunt { pattern; len; within } ->
+    | Hunt { pattern; len; bound } ->
         if len < 1 || len > 16 then err "HUNT: %d bits, 1..16" len;
-        let x = match within with None -> top p | Some Zero -> err "HUNT within ZERO: use None" | Some r -> reg_index p r in
-        [ ("pattern", pattern); ("len", len - 1); ("x", x) ]
+        let x, two, n =
+          match bound with
+          | Unbounded -> (top p, 0, 0)
+          | Bits n ->
+              if n < 0 || n > (1 lsl hunt_n_bits) - 2 then err "HUNT bound %d: 0..%d (else a register)" n ((1 lsl hunt_n_bits) - 2);
+              (top p, 0, n + 1)
+          | Within { r; two } -> (rf p "HUNT bound" ~n:(if two then 2 else 1) r, b2i two, 0)
+        in
+        [ ("pattern", pattern); ("len", len - 1); ("x", x); ("two", two); ("n", n) ]
   in
   common @ specific
 
@@ -965,29 +1297,45 @@ let body_values p = function
   | Timed t -> timed_values p t
   | Item i -> item_values p i
 
-let leaf_else = function
-  | Item { payload = Const { expect = true; _ } | Stream { has_else = true; _ } | Until { has_else = true; _ } | Hunt { within = Some _; _ }; _ }
-    ->
+let leaf_event = function
+  | Item
+      {
+        payload =
+          ( Const { expect = true; _ }
+          | Stream { has_else = true; _ }
+          | Until { has_else = true; header = false; _ }
+          | Hunt { bound = Bits _ | Within _; _ } );
+        _;
+      } ->
       true
   | _ -> false
 
-(* What NX each format allows (section 2). *)
-let check_nx w =
+(* What NX each format allows, and where MID / MS may be (section 2). *)
+let check_word w =
+  let header = match w.body with Item { payload = Until { header = true; _ }; _ } -> true | _ -> false in
   let ok =
     match w.body, w.head.nx with
     | Run _, _ -> true
     | Imm _, nx -> nx <> Br
-    | Timed _, (Seq | Next | Jmp | Ret) -> true
-    | Item _, (Seq | Next | Ret) -> true
-    | Item _, (Jmp | Call) -> not (leaf_else w.body)
+    | Timed _, (Seq | Br | Jmp | Ret) -> true
+    | Item _, Seq -> true
+    | Item _, Ret -> not header
+    | Item _, Br -> leaf_event w.body
+    | Item _, (Jmp | Call) -> not (leaf_event w.body || header)
     | _ -> false
   in
-  if not ok then err "NX %d not allowed on this word" (code nx_codes w.head.nx)
+  if not ok then err "NX %d not allowed on this word" (code nx_codes w.head.nx);
+  let no_set =
+    match w.body with
+    | Run { inf = true; _ } | Imm { inf = true; _ } | Timed { cont = true; _ } | Item { st = None; _ } -> true
+    | _ -> false
+  in
+  if no_set && (w.head.mid <> 0 || w.head.ms) then err "MID / MS on a word that is not a step's first"
 
 let u_of = function Run _ -> u_run | Imm _ -> u_imm | Timed _ -> u_timed | Item _ -> u_item
 
 let encode p w =
-  check_nx w;
+  check_word w;
   let shape = shape_of w.body in
   let values = (("u", u_of w.body) :: head_values p w.head) @ body_values p w.body in
   let l = layout p shape in
@@ -1016,7 +1364,7 @@ let decode p x =
   let sel = Option.fold ~none:0 ~some:(read x) selector in
   let shape =
     match u with
-    | 0 -> Run_op sel
+    | 0 -> if sel < Array.length op_names then Run_op sel else err "RUN op %d" sel
     | 1 -> if List.mem sel imm_ops then Imm_op sel else err "IMM op %d" sel
     | 2 -> Timed_word
     | _ -> if sel < Array.length kind_names then Item_kind sel else err "item kind %d" sel
@@ -1026,7 +1374,8 @@ let decode p x =
   let reg name = reg_of_index p (get name) in
   let bool name = get name = 1 in
   let flag name = Option.get (flag_of_index p (get name)) in
-  let head = { nx = of_code "nx" nx_codes (get "nx"); t = get "t"; am = get "am"; ai = bool "ai" } in
+  let flag_opt name = flag_of_index p (get name) in
+  let head = { nx = of_code "nx" nx_codes (get "nx"); t = get "t"; mid = get "mid"; ms = bool "ms" } in
   let loc name = if bool "fl" then Flg (flag name) else Reg (reg name) in
   let amount () = if get "x" = top p then N (get "n") else In (reg "x") in
   let body =
@@ -1036,21 +1385,20 @@ let decode p x =
         let op =
           match o with
           | 0 -> Nop
-          | 1 ->
-              Add { d = d (); a = a (); b = b (); w = w (); cin = of_code "cin" cin_codes (get "cin"); inv_a = bool "inv_a"; inv_b = bool "inv_b" }
+          | 1 -> Add { d = d (); a = a (); b = b (); w = w (); cin = of_code "cin" cin_codes (get "cin"); inv_a = bool "inv_a"; inv_b = bool "inv_b" }
           | 2 -> Logic { d = d (); a = a (); b = b (); w = w (); lut = get "lut" }
-          | 3 -> Cmp { f = flag "f"; a = a (); b = b (); kind = of_code "cmp" cmp_codes (get "kind"); chain = bool "chain" }
-          | 4 -> Fsh { d = d (); a = a (); b = b (); w = w (); k = get "k"; accum = bool "accum" }
-          | 5 -> Fshp { d = d (); a = a (); b = b (); w = w (); left = bool "left"; byb = bool "byb" }
-          | 6 -> Mux { d = d (); a = a (); b = b (); sel = msel_of p (get "sel") }
+          | 3 ->
+              Cmp
+                { f = flag_opt "f"; a = a (); b = b (); kind = of_code "cmp" cmp_codes (get "kind"); neg = bool "neg"; inv_b = bool "inv_b"; chain = bool "chain" }
+          | 4 -> Fsh { d = d (); a = a (); k = get "k"; lo = get "lo"; w = w (); accum = bool "accum"; inv = bool "inv" }
+          | 5 -> Fshp { d = d (); a = a (); b = b (); w = w (); left = bool "left"; byb = bool "byb"; inv = bool "inv" }
+          | 6 -> Mux { d = d (); a = a (); b = b (); sel = msel_of p (get "sel"); inv_a = bool "inv_a"; inv_b = bool "inv_b" }
           | 7 -> Bset { d = d (); a = a (); k = get "k"; c = cond_of_value p (get "v") }
-          | 8 -> Btst { f = flag "f"; a = a (); k = get "k" }
-          | 9 -> Sel { d = d (); a = a (); b = b () }
+          | 8 -> Btst { f = flag "f"; a = a (); k = get "k"; inv = bool "inv" }
+          | 9 -> Sel { d = d (); a = a (); b = b (); inv = bool "inv" }
           | 10 -> Fop { f = flag "f"; x = source_of_index p (get "x"); y = source_of_index p (get "y"); lut = get "lut" }
           | 11 -> Pop { d = loc "d"; ch = get "ch"; j = get "j"; last = bool "last"; wait = bool "wait"; k = get "k"; w = w () }
-          | 12 -> Push { a = loc "a"; ch = get "ch"; j = get "j"; last = bool "last" }
-          | 13 -> Thr { a = a (); ch = get "ch" }
-          | 14 -> Sld { a = a (); b = b (); i = get "i" }
+          | 12 -> Push { a = loc "a"; ch = get "ch"; j = get "j"; last = bool "last"; inv = bool "inv" }
           | _ -> Drv { pin = get "pin"; level = of_code "level" level_codes (get "level") }
         in
         Run { c = cond_of_value p (get "c"); dl = get "dl"; inf = bool "inf"; op }
@@ -1059,51 +1407,59 @@ let decode p x =
         let w () = width16 (get "w") in
         let op =
           match o with
-          | 1 -> Iadd { d = d (); a = a (); imm; w = w (); cin = of_code "cin" cin_codes (get "cin"); inv_a = bool "inv_a"; inv_b = bool "inv_b" }
+          | 1 -> Iadd { d = d (); a = a (); imm; w = w (); cin = of_code "cin" cin_codes (get "cin"); inv_a = bool "inv_a" }
           | 2 -> Ilogic { d = d (); a = a (); imm; w = w (); lut = get "lut" }
-          | 3 -> Icmp { f = flag "f"; a = a (); imm; kind = of_code "cmp" cmp_codes (get "kind"); chain = bool "chain" }
-          | 6 -> Imux { d = d (); a = a (); imm; sel = msel_of p (get "sel") }
-          | 9 -> Isel { d = d (); a = a (); imm }
-          | _ ->
-              if get "pad" <> 0 then err "IMM push: pad not 0";
-              Ipush { imm; ch = get "ch"; j = get "j"; last = bool "last" }
+          | 3 -> Icmp { f = flag_opt "f"; a = a (); imm; kind = of_code "cmp" cmp_codes (get "kind"); neg = bool "neg"; chain = bool "chain" }
+          | 6 -> Imux { d = d (); a = a (); imm; sel = msel_of p (get "sel"); inv_a = bool "inv_a" }
+          | 9 -> Isel { d = d (); a = a (); imm; inv = bool "inv" }
+          | _ -> Ipush { imm; ch = get "ch"; j = get "j"; last = bool "last" }
         in
         Imm { dl = get "dl"; inf = bool "inf"; op }
     | Timed_word ->
         let rb = p.reg_bits in
         let v = get "to" in
         let len =
-          if bool "ts" then From { r = reg_of_index p (v land ((1 lsl rb) - 1)); two = (v lsr rb) land 1 = 1; floor = v lsr (rb + 1) }
-          else Cycles v
+          if bool "ts" then From { r = reg_of_index p (v land ((1 lsl rb) - 1)); two = (v lsr rb) land 1 = 1; floor = v lsr (rb + 1) } else Cycles v
         in
-        let elapsed =
-          match reg "e" with
-          | Zero -> None
-          | Elv 0 -> Some (Elv 0, get "ew" + 17)
-          | R _ as r -> Some (r, get "ew" + 1)
-          | _ -> err "TIMED elapsed into register %d: an RF word or ELV0" (get "e")
-        in
+        let elapsed = match reg "e" with Zero -> None | r -> Some (r, get "ew" + 1) in
         Timed { c = cond_of_value p (get "c"); len; elapsed; cont = bool "cont" }
     | Item_kind k ->
-        let ok () = flag_of_index p (get "ok") in
         let payload =
           match k with
           | 0 ->
               let fl = bool "fl" in
-              let into = if get "into" = top p then None else if fl then Some (Flg (flag "into")) else Some (Reg (reg "into")) in
+              let into =
+                if fl then Option.map (fun f -> Flg f) (flag_of_index p (get "into"))
+                else if get "into" = top p then None
+                else Some (Reg (reg "into"))
+              in
               let count = if bool "ct" then Rest else if get "x" = top p then All else Upto (reg "x") in
-              Data { src = loc "r"; len = get "len"; count; into }
+              Data { src = loc "r"; len = get "len"; count; into; inv = bool "inv" }
           | 1 -> Const { value = get "value"; len = get "len" + 1; reps = get "reps" + 1; expect = bool "expect" }
           | 2 -> Skip (amount ())
           | 3 -> Stream { ch = get "ch"; has_else = bool "else"; words = amount (); into = (if bool "into_en" then Some (get "into") else None) }
-          | 4 -> Until { ch = get "ch"; has_else = bool "else"; until = cond_of_value p (get "until"); count_to = reg "count"; ok = ok () }
-          | 5 -> Check { parity = bool "par"; ok = ok () }
-          | _ -> Hunt { pattern = get "pattern"; len = get "len" + 1; within = (if get "x" = top p then None else Some (reg "x")) }
+          | 4 ->
+              Until
+                {
+                  ch = get "ch";
+                  has_else = bool "else";
+                  header = bool "hd";
+                  until = cond_of_value p (get "until");
+                  count_to = reg "count";
+                  count_w = get "cw" + 1;
+                  ok = flag_opt "ok";
+                }
+          | 5 -> Check { parity = bool "par"; ok = flag_opt "ok" }
+          | _ ->
+              let bound =
+                if get "x" <> top p then Within { r = reg "x"; two = bool "two" } else if get "n" = 0 then Unbounded else Bits (get "n" - 1)
+              in
+              Hunt { pattern = get "pattern"; len = get "len" + 1; bound }
         in
         Item { rc = get "rc"; rx = bool "rx"; hs = bool "hs"; st = of_code "st" start_codes (get "st"); payload }
   in
   let w = { head; body } in
-  check_nx w;
+  check_word w;
   w
 
 (* ------------------------------------------------------------------ *)
@@ -1116,8 +1472,9 @@ let show_reg = function
   | R i -> sp "r%d" i
   | Zero -> "zero"
   | Pr -> "pr"
-  | Elv i -> sp "elv%d" i
-  | Crcv i -> sp "crcv%d" i
+  | Slh -> "slh"
+  | Thr c -> sp "thr%d" c
+  | Sl i -> sp "sl%d" i
 
 let show_src = function
   | Flag i -> sp "f%d" i
@@ -1133,59 +1490,63 @@ let show_src = function
 
 let show_cond c = (if c.inv then "~" else "") ^ show_src c.src
 let show_loc = function Reg r -> show_reg r | Flg f -> sp "f%d" f
-let show_msel = function By s -> show_src s | Pr_ge k -> sp "pr>=%d" k
+let show_msel = function By c -> show_cond c | Pr_ge k -> sp "pr>=%d" k
 let name table x = List.assoc x table
 let nx_name = name [ (Seq, "seq"); (Next, "next"); (Jmp, "jmp"); (Br, "br"); (Call, "call"); (Ret, "ret"); (Done, "done"); (Fail, "fail") ]
 let cin_name = name [ (C0, "0"); (C1, "1"); (Cy, "cy") ]
-let cmp_name = name [ (Eq, "eq"); (Ne, "ne"); (Lt, "lt"); (Ge, "ge"); (Gt, "gt"); (Le, "le") ]
+let cmp_name = name [ (Eq, "eq"); (Lt, "lt"); (Gt, "gt") ]
 let level_name = name [ (Low, "low"); (High, "high"); (Released, "released") ]
 let show_amount = function N n -> string_of_int n | In r -> show_reg r
 let show_opt f = function None -> "-" | Some x -> f x
 let flagname f = sp "f%d" f
+let tilde b = if b then "~" else ""
 
 let show_op = function
   | Nop -> "nop"
-  | Add { d; a; b; w; cin; inv_a; inv_b } ->
-      sp "add %s := %s%s + %s%s + %s /%d" (show_reg d) (if inv_a then "~" else "") (show_reg a) (if inv_b then "~" else "") (show_reg b) (cin_name cin) w
+  | Add { d; a; b; w; cin; inv_a; inv_b } -> sp "add %s := %s%s + %s%s + %s /%d" (show_reg d) (tilde inv_a) (show_reg a) (tilde inv_b) (show_reg b) (cin_name cin) w
   | Logic { d; a; b; w; lut } -> sp "logic %s := lut%x(%s, %s) /%d" (show_reg d) lut (show_reg a) (show_reg b) w
-  | Cmp { f; a; b; kind; chain } -> sp "cmp f%d := %s %s %s%s" f (show_reg a) (cmp_name kind) (show_reg b) (if chain then " chain" else "")
-  | Fsh { d; a; b; w; k; accum } -> sp "fsh %s := %s(%s:%s) >> %d /%d" (show_reg d) (if accum then "acc | " else "") (show_reg b) (show_reg a) k w
-  | Fshp { d; a; b; w; left; byb } ->
-      sp "fshp %s := %s %s %s by %s /%d" (show_reg d) (show_reg a) (show_reg b) (if left then "<<" else ">>") (if byb then "b" else "pr") w
-  | Mux { d; a; b; sel } -> sp "mux %s := %s ? %s : %s" (show_reg d) (show_msel sel) (show_reg a) (show_reg b)
+  | Cmp { f; a; b; kind; neg; inv_b; chain } ->
+      sp "cmp %s := %s%s %s %s%s%s" (show_opt flagname f) (tilde neg) (show_reg a) (cmp_name kind) (tilde inv_b) (show_reg b) (if chain then " chain" else "")
+  | Fsh { d; a; k; lo; w; accum; inv } ->
+      sp "fsh %s := %s%s(%s+1:%s) >> %d [%d,%d)" (show_reg d) (if accum then "acc | " else "") (tilde inv) (show_reg a) (show_reg a) k lo w
+  | Fshp { d; a; b; w; left; byb; inv } ->
+      if byb then sp "fshp %s := %s%s %s %s /%d" (show_reg d) (tilde inv) (show_reg a) (if left then "<<" else ">>") (show_reg b) w
+      else sp "fshp %s := %s%s..%s %s pr /%d" (show_reg d) (tilde inv) (show_reg a) (show_reg b) (if left then "<<" else ">>") w
+  | Mux { d; a; b; sel; inv_a; inv_b } -> sp "mux %s := %s ? %s%s : %s%s" (show_reg d) (show_msel sel) (tilde inv_a) (show_reg a) (tilde inv_b) (show_reg b)
   | Bset { d; a; k; c } -> sp "bset %s := %s[%d] <- %s" (show_reg d) (show_reg a) k (show_cond c)
-  | Btst { f; a; k } -> sp "btst f%d := %s[%d]" f (show_reg a) k
-  | Sel { d; a; b } -> sp "sel pr := %s; %s := %s" (show_reg a) (show_reg d) (show_reg b)
+  | Btst { f; a; k; inv } -> sp "btst f%d := %s%s[%d]" f (tilde inv) (show_reg a) k
+  | Sel { d; a; b; inv } -> sp "sel pr := %s%s; %s := %s" (tilde inv) (show_reg a) (show_reg d) (show_reg b)
   | Fop { f; x; y; lut } -> sp "fop f%d := lut%02x(%s, %s, c)" f lut (show_src x) (show_src y)
   | Pop { d; ch; j; last; wait; k; w } ->
-      sp "pop %s := ch%d[%d] >> %d /%d%s%s" (show_loc d) ch j k w (if wait then " wait" else "") (if last then " last" else "")
-  | Push { a; ch; j; last } -> sp "push ch%d[%d] := %s%s" ch j (show_loc a) (if last then " last" else "")
-  | Thr { a; ch } -> sp "thr ch%d := %s" ch (show_reg a)
-  | Sld { a; b; i } -> sp "sld stable%d := %s:%s" i (show_reg b) (show_reg a)
+      sp "pop %s := ch%d[%d+1:%d] >> %d /%d%s%s" (show_loc d) ch j j k w (if wait then " wait" else "") (if last then " last" else "")
+  | Push { a; ch; j; last; inv } -> sp "push ch%d[%d] := %s%s%s" ch j (tilde inv) (show_loc a) (if last then " last" else "")
   | Drv { pin; level } -> sp "drv pin%d %s" pin (level_name level)
 
 let show_iop = function
-  | Iadd { d; a; imm; w; cin; inv_a; inv_b } ->
-      sp "add %s := %s%s + %s0x%x + %s /%d" (show_reg d) (if inv_a then "~" else "") (show_reg a) (if inv_b then "~" else "") imm (cin_name cin) w
+  | Iadd { d; a; imm; w; cin; inv_a } -> sp "add %s := %s%s + 0x%x + %s /%d" (show_reg d) (tilde inv_a) (show_reg a) imm (cin_name cin) w
   | Ilogic { d; a; imm; w; lut } -> sp "logic %s := lut%x(%s, 0x%x) /%d" (show_reg d) lut (show_reg a) imm w
-  | Icmp { f; a; imm; kind; chain } -> sp "cmp f%d := %s %s 0x%x%s" f (show_reg a) (cmp_name kind) imm (if chain then " chain" else "")
-  | Imux { d; a; imm; sel } -> sp "mux %s := %s ? 0x%x : %s" (show_reg d) (show_msel sel) imm (show_reg a)
-  | Isel { d; a; imm } -> sp "sel pr := %s; %s := 0x%x" (show_reg a) (show_reg d) imm
+  | Icmp { f; a; imm; kind; neg; chain } ->
+      sp "cmp %s := %s%s %s 0x%x%s" (show_opt flagname f) (tilde neg) (show_reg a) (cmp_name kind) imm (if chain then " chain" else "")
+  | Imux { d; a; imm; sel; inv_a } -> sp "mux %s := %s ? 0x%x : %s%s" (show_reg d) (show_msel sel) imm (tilde inv_a) (show_reg a)
+  | Isel { d; a; imm; inv } -> sp "sel pr := %s%s; %s := 0x%x" (tilde inv) (show_reg a) (show_reg d) imm
   | Ipush { imm; ch; j; last } -> sp "push ch%d[%d] := 0x%x%s" ch j imm (if last then " last" else "")
 
 let show_payload = function
-  | Data { src; len; count; into } ->
-      sp "data %s /%d%s%s" (show_loc src) len
+  | Data { src; len; count; into; inv } ->
+      sp "data %s%s /%d%s%s" (tilde inv) (show_loc src) len
         (match count with All -> "" | Upto r -> " upto " ^ show_reg r | Rest -> " rest")
         (match into with None -> "" | Some l -> " into " ^ show_loc l)
   | Const { value; len; reps; expect } -> sp "%s 0x%x /%d x%d" (if expect then "expect" else "reserved") value len reps
   | Skip n -> "skip " ^ show_amount n
   | Stream { ch; has_else; words; into } ->
       sp "stream ch%d words %s%s%s" ch (show_amount words) (if has_else then " else" else "") (match into with None -> "" | Some c -> sp " into ch%d" c)
-  | Until { ch; has_else; until; count_to; ok } ->
-      sp "until ch%d %s count %s ok %s%s" ch (show_cond until) (show_reg count_to) (show_opt flagname ok) (if has_else then " else" else "")
+  | Until { ch; has_else; header; until; count_to; count_w; ok } ->
+      sp "until%s ch%d %s count %s/%d ok %s%s" (if header then " header" else "") ch (show_cond until) (show_reg count_to) count_w (show_opt flagname ok)
+        (if has_else then " else" else "")
   | Check { parity; ok } -> sp "check %s ok %s" (if parity then "parity" else "crc") (show_opt flagname ok)
-  | Hunt { pattern; len; within } -> sp "hunt 0x%x /%d within %s" pattern len (show_opt show_reg within)
+  | Hunt { pattern; len; bound } ->
+      sp "hunt 0x%x /%d within %s" pattern len
+        (match bound with Unbounded -> "-" | Bits n -> string_of_int n | Within { r; two } -> show_reg r ^ if two then ":+1" else "")
 
 let show_body = function
   | Run { c; dl; inf; op } -> sp "RUN %s | c %s dl %d%s" (show_op op) (show_cond c) dl (if inf then " inf" else "")
@@ -1199,4 +1560,4 @@ let show_body = function
       sp "ITEM %s | rc %d%s%s%s" (show_payload payload) rc (if rx then " rx" else "") (if hs then " hs" else "")
         (match st with None -> "" | Some Send -> " send" | Some Receive -> " receive")
 
-let show w = sp "%s | %s t %d am %x%s" (show_body w.body) (nx_name w.head.nx) w.head.t w.head.am (if w.head.ai then " ai" else "")
+let show w = sp "%s | %s t %d set %d%s" (show_body w.body) (nx_name w.head.nx) w.head.t w.head.mid (if w.head.ms then " ms" else "")

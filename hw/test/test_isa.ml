@@ -1,228 +1,355 @@
-(* The engine word format: every field's position, no overlaps, and
-   encode/decode round trips on representative words. *)
+(* The engine word format: every field's position, every engine class's
+   fit, no overlaps, and encode/decode round trips on representative
+   words. *)
 module Isa = Js_asic.Isa
 open Isa
 
 let p = default
 let printf = Printf.printf
+let show_fields l = String.concat " " (List.map (fun (f : field) -> Printf.sprintf "%s[%d:%d]" f.name (f.lo + f.width - 1) f.lo) l)
+let head_count p = List.length (head_spec p)
 
-let%expect_test "layout: field positions (default params)" =
+let print_layout p =
   check_params p;
-  let show_fields l = String.concat " " (List.map (fun (f : field) -> Printf.sprintf "%s[%d:%d]" f.name (f.lo + f.width - 1) f.lo) l) in
-  let head = List.filteri (fun i _ -> i < 5) (layout p (Run_op 0)) in
-  printf "head: %s\n" (show_fields head);
+  printf "head: %s\n" (show_fields (List.filteri (fun i _ -> i < head_count p) (layout p (Run_op 0))));
   List.iter
-    (fun shape ->
-      let body = List.filteri (fun i _ -> i >= 5) (layout p shape) in
-      printf "%-12s %s\n" (shape_name shape) (show_fields body))
-    all_shapes;
+    (fun shape -> printf "%-12s %s\n" (shape_name shape) (show_fields (List.filteri (fun i _ -> i >= head_count p) (layout p shape))))
+    all_shapes
+
+let%expect_test "layout: field positions (std, the default)" =
+  print_layout p;
   [%expect {|
-    head: u[63:62] nx[61:59] t[58:50] am[49:46] ai[45:45]
-    RUN nop      op[44:41] c[40:33] dl[32:30] inf[29:29]
-    RUN add      op[44:41] c[40:33] dl[32:30] inf[29:29] d[5:0] a[11:6] b[17:12] w[21:18] cin[23:22] inv_a[24:24] inv_b[25:25]
-    RUN logic    op[44:41] c[40:33] dl[32:30] inf[29:29] d[5:0] a[11:6] b[17:12] w[21:18] lut[25:22]
-    RUN cmp      op[44:41] c[40:33] dl[32:30] inf[29:29] f[5:0] a[11:6] b[17:12] kind[20:18] chain[21:21]
-    RUN fsh      op[44:41] c[40:33] dl[32:30] inf[29:29] d[5:0] a[11:6] b[17:12] w[21:18] k[25:22] accum[26:26]
-    RUN fshp     op[44:41] c[40:33] dl[32:30] inf[29:29] d[5:0] a[11:6] b[17:12] w[21:18] left[22:22] byb[23:23]
-    RUN mux      op[44:41] c[40:33] dl[32:30] inf[29:29] d[5:0] a[11:6] b[17:12] sel[25:18]
-    RUN bset     op[44:41] c[40:33] dl[32:30] inf[29:29] d[5:0] a[11:6] k[15:12] v[23:16]
-    RUN btst     op[44:41] c[40:33] dl[32:30] inf[29:29] f[5:0] a[11:6] k[15:12]
-    RUN sel      op[44:41] c[40:33] dl[32:30] inf[29:29] d[5:0] a[11:6] b[17:12]
-    RUN fop      op[44:41] c[40:33] dl[32:30] inf[29:29] f[5:0] x[12:6] y[19:13] lut[27:20]
-    RUN pop      op[44:41] c[40:33] dl[32:30] inf[29:29] d[5:0] fl[6:6] ch[9:7] j[12:10] last[13:13] wait[14:14] k[18:15] w[22:19]
-    RUN push     op[44:41] c[40:33] dl[32:30] inf[29:29] a[5:0] fl[6:6] ch[9:7] j[12:10] last[13:13]
-    RUN thr      op[44:41] c[40:33] dl[32:30] inf[29:29] a[5:0] ch[8:6]
-    RUN sld      op[44:41] c[40:33] dl[32:30] inf[29:29] a[5:0] b[11:6] i[14:12]
-    RUN drv      op[44:41] c[40:33] dl[32:30] inf[29:29] pin[2:0] level[4:3]
-    IMM add      op[44:41] dl[40:38] inf[37:37] d[5:0] a[11:6] imm[27:12] w[31:28] cin[33:32] inv_a[34:34] inv_b[35:35]
-    IMM logic    op[44:41] dl[40:38] inf[37:37] d[5:0] a[11:6] imm[27:12] w[31:28] lut[35:32]
-    IMM cmp      op[44:41] dl[40:38] inf[37:37] f[5:0] a[11:6] imm[27:12] kind[30:28] chain[31:31]
-    IMM mux      op[44:41] dl[40:38] inf[37:37] d[5:0] a[11:6] imm[27:12] sel[35:28]
-    IMM sel      op[44:41] dl[40:38] inf[37:37] d[5:0] a[11:6] imm[27:12]
-    IMM push     op[44:41] dl[40:38] inf[37:37] pad[11:0] imm[27:12] ch[30:28] j[33:31] last[34:34]
-    TIMED        c[7:0] ts[8:8] to[32:9] e[38:33] ew[42:39] cont[43:43]
-    ITEM data    kind[44:42] rc[41:39] rx[38:38] hs[37:37] st[36:35] r[5:0] fl[6:6] len[14:7] x[20:15] ct[21:21] into[27:22]
-    ITEM const   kind[44:42] rc[41:39] rx[38:38] hs[37:37] st[36:35] value[15:0] len[19:16] reps[27:20] expect[28:28]
-    ITEM skip    kind[44:42] rc[41:39] rx[38:38] hs[37:37] st[36:35] x[5:0] n[17:6]
-    ITEM stream  kind[44:42] rc[41:39] rx[38:38] hs[37:37] st[36:35] ch[2:0] else[3:3] x[9:4] n[21:10] into_en[22:22] into[25:23]
-    ITEM until   kind[44:42] rc[41:39] rx[38:38] hs[37:37] st[36:35] ch[2:0] else[3:3] until[11:4] count[17:12] ok[23:18]
-    ITEM check   kind[44:42] rc[41:39] rx[38:38] hs[37:37] st[36:35] par[0:0] ok[6:1]
-    ITEM hunt    kind[44:42] rc[41:39] rx[38:38] hs[37:37] st[36:35] pattern[15:0] len[19:16] x[25:20]
+    head: u[63:62] nx[61:59] t[58:51] mid[50:48] ms[47:47]
+    RUN nop      op[46:43] c[42:35] dl[34:32] inf[31:31]
+    RUN add      op[46:43] c[42:35] dl[34:32] inf[31:31] a[5:0] b[11:6] d[17:12] w[21:18] cin[23:22] inv_a[24:24] inv_b[25:25]
+    RUN logic    op[46:43] c[42:35] dl[34:32] inf[31:31] a[5:0] b[11:6] d[17:12] w[21:18] lut[25:22]
+    RUN cmp      op[46:43] c[42:35] dl[34:32] inf[31:31] a[5:0] b[11:6] f[17:12] kind[19:18] neg[20:20] inv_b[21:21] chain[22:22]
+    RUN fsh      op[46:43] c[42:35] dl[34:32] inf[31:31] a[5:0] d[11:6] k[15:12] lo[19:16] w[23:20] accum[24:24] inv[25:25]
+    RUN fshp     op[46:43] c[42:35] dl[34:32] inf[31:31] a[5:0] b[11:6] d[17:12] w[21:18] left[22:22] byb[23:23] inv[24:24]
+    RUN mux      op[46:43] c[42:35] dl[34:32] inf[31:31] a[5:0] b[11:6] d[17:12] sel[26:18] inv_a[27:27] inv_b[28:28]
+    RUN bset     op[46:43] c[42:35] dl[34:32] inf[31:31] a[5:0] d[11:6] k[15:12] v[23:16]
+    RUN btst     op[46:43] c[42:35] dl[34:32] inf[31:31] a[5:0] f[11:6] k[15:12] inv[16:16]
+    RUN sel      op[46:43] c[42:35] dl[34:32] inf[31:31] a[5:0] b[11:6] d[17:12] inv[18:18]
+    RUN fop      op[46:43] c[42:35] dl[34:32] inf[31:31] f[5:0] x[12:6] y[19:13] lut[27:20]
+    RUN pop      op[46:43] c[42:35] dl[34:32] inf[31:31] d[5:0] fl[6:6] ch[9:7] j[13:10] last[14:14] wait[15:15] k[19:16] w[23:20]
+    RUN push     op[46:43] c[42:35] dl[34:32] inf[31:31] a[5:0] fl[6:6] ch[9:7] j[13:10] last[14:14] inv[15:15]
+    RUN drv      op[46:43] c[42:35] dl[34:32] inf[31:31] pin[2:0] level[4:3]
+    IMM add      op[46:43] dl[42:40] inf[39:39] imm[15:0] a[21:16] d[27:22] w[31:28] cin[33:32] inv_a[34:34]
+    IMM logic    op[46:43] dl[42:40] inf[39:39] imm[15:0] a[21:16] d[27:22] w[31:28] lut[35:32]
+    IMM cmp      op[46:43] dl[42:40] inf[39:39] imm[15:0] a[21:16] f[27:22] kind[29:28] neg[30:30] chain[31:31]
+    IMM mux      op[46:43] dl[42:40] inf[39:39] imm[15:0] a[21:16] d[27:22] sel[36:28] inv_a[37:37]
+    IMM sel      op[46:43] dl[42:40] inf[39:39] imm[15:0] a[21:16] d[27:22] inv[28:28]
+    IMM push     op[46:43] dl[42:40] inf[39:39] imm[15:0] ch[18:16] j[22:19] last[23:23]
+    TIMED        c[7:0] ts[8:8] to[34:9] e[40:35] ew[45:41] cont[46:46]
+    ITEM data    kind[46:44] rc[43:41] rx[40:40] hs[39:39] st[38:37] r[5:0] fl[6:6] len[14:7] x[20:15] ct[21:21] into[27:22] inv[28:28]
+    ITEM const   kind[46:44] rc[43:41] rx[40:40] hs[39:39] st[38:37] value[15:0] len[19:16] reps[27:20] expect[28:28]
+    ITEM skip    kind[46:44] rc[43:41] rx[40:40] hs[39:39] st[38:37] x[5:0] n[21:6]
+    ITEM stream  kind[46:44] rc[43:41] rx[40:40] hs[39:39] st[38:37] ch[2:0] else[3:3] x[9:4] n[25:10] into_en[26:26] into[29:27]
+    ITEM until   kind[46:44] rc[43:41] rx[40:40] hs[39:39] st[38:37] ch[2:0] else[3:3] hd[4:4] until[12:5] count[18:13] cw[22:19] ok[28:23]
+    ITEM check   kind[46:44] rc[43:41] rx[40:40] hs[39:39] st[38:37] par[0:0] ok[6:1]
+    ITEM hunt    kind[46:44] rc[43:41] rx[40:40] hs[39:39] st[38:37] pattern[15:0] len[19:16] x[25:20] two[26:26] n[35:27]
     |}]
 
-let%expect_test "no two fields overlap" =
-  let count p = List.length (List.concat_map (overlaps p) all_shapes) in
-  List.iter
-    (fun (what, p) -> printf "%s: %d layouts, %d problems\n" what (List.length all_shapes) (count p))
-    [ ("default", p); ("pc_bits 10", { p with pc_bits = 10 }); ("small", { p with rf_words = 16; flags = 16; pins = 2; slots = 2; stables = 1; channels = 1; contexts = 2; on_entries = 1 }) ];
-  (* a word too full is caught *)
-  (try check_params { p with pc_bits = 12 } with Invalid_argument m -> printf "pc_bits 12: %s\n" m);
+let%expect_test "layout: field positions (full)" =
+  print_layout (of_class full);
   [%expect {|
-    default: 30 layouts, 0 problems
-    pc_bits 10: 30 layouts, 0 problems
-    small: 30 layouts, 0 problems
-    pc_bits 12: layout: RUN fsh: inf overlaps accum; RUN fop: dl overlaps lut; RUN fop: inf overlaps lut; IMM add: dl overlaps inv_b; IMM add: inf overlaps inv_a; IMM logic: dl overlaps lut; IMM logic: inf overlaps lut; IMM mux: dl overlaps sel; IMM mux: inf overlaps sel; IMM push: inf overlaps last; TIMED: am overlaps cont; TIMED: ai overlaps ew
+    head: u[63:62] nx[61:59] t[58:50] mid[49:47] ms[46:46]
+    RUN nop      op[45:42] c[41:34] dl[33:31] inf[30:30]
+    RUN add      op[45:42] c[41:34] dl[33:31] inf[30:30] a[5:0] b[11:6] d[17:12] w[21:18] cin[23:22] inv_a[24:24] inv_b[25:25]
+    RUN logic    op[45:42] c[41:34] dl[33:31] inf[30:30] a[5:0] b[11:6] d[17:12] w[21:18] lut[25:22]
+    RUN cmp      op[45:42] c[41:34] dl[33:31] inf[30:30] a[5:0] b[11:6] f[17:12] kind[19:18] neg[20:20] inv_b[21:21] chain[22:22]
+    RUN fsh      op[45:42] c[41:34] dl[33:31] inf[30:30] a[5:0] d[11:6] k[15:12] lo[19:16] w[23:20] accum[24:24] inv[25:25]
+    RUN fshp     op[45:42] c[41:34] dl[33:31] inf[30:30] a[5:0] b[11:6] d[17:12] w[21:18] left[22:22] byb[23:23] inv[24:24]
+    RUN mux      op[45:42] c[41:34] dl[33:31] inf[30:30] a[5:0] b[11:6] d[17:12] sel[26:18] inv_a[27:27] inv_b[28:28]
+    RUN bset     op[45:42] c[41:34] dl[33:31] inf[30:30] a[5:0] d[11:6] k[15:12] v[23:16]
+    RUN btst     op[45:42] c[41:34] dl[33:31] inf[30:30] a[5:0] f[11:6] k[15:12] inv[16:16]
+    RUN sel      op[45:42] c[41:34] dl[33:31] inf[30:30] a[5:0] b[11:6] d[17:12] inv[18:18]
+    RUN fop      op[45:42] c[41:34] dl[33:31] inf[30:30] f[5:0] x[12:6] y[19:13] lut[27:20]
+    RUN pop      op[45:42] c[41:34] dl[33:31] inf[30:30] d[5:0] fl[6:6] ch[9:7] j[13:10] last[14:14] wait[15:15] k[19:16] w[23:20]
+    RUN push     op[45:42] c[41:34] dl[33:31] inf[30:30] a[5:0] fl[6:6] ch[9:7] j[13:10] last[14:14] inv[15:15]
+    RUN drv      op[45:42] c[41:34] dl[33:31] inf[30:30] pin[2:0] level[4:3]
+    IMM add      op[45:42] dl[41:39] inf[38:38] imm[15:0] a[21:16] d[27:22] w[31:28] cin[33:32] inv_a[34:34]
+    IMM logic    op[45:42] dl[41:39] inf[38:38] imm[15:0] a[21:16] d[27:22] w[31:28] lut[35:32]
+    IMM cmp      op[45:42] dl[41:39] inf[38:38] imm[15:0] a[21:16] f[27:22] kind[29:28] neg[30:30] chain[31:31]
+    IMM mux      op[45:42] dl[41:39] inf[38:38] imm[15:0] a[21:16] d[27:22] sel[36:28] inv_a[37:37]
+    IMM sel      op[45:42] dl[41:39] inf[38:38] imm[15:0] a[21:16] d[27:22] inv[28:28]
+    IMM push     op[45:42] dl[41:39] inf[38:38] imm[15:0] ch[18:16] j[22:19] last[23:23]
+    TIMED        c[7:0] ts[8:8] to[33:9] e[39:34] ew[44:40] cont[45:45]
+    ITEM data    kind[45:43] rc[42:40] rx[39:39] hs[38:38] st[37:36] r[5:0] fl[6:6] len[14:7] x[20:15] ct[21:21] into[27:22] inv[28:28]
+    ITEM const   kind[45:43] rc[42:40] rx[39:39] hs[38:38] st[37:36] value[15:0] len[19:16] reps[27:20] expect[28:28]
+    ITEM skip    kind[45:43] rc[42:40] rx[39:39] hs[38:38] st[37:36] x[5:0] n[21:6]
+    ITEM stream  kind[45:43] rc[42:40] rx[39:39] hs[38:38] st[37:36] ch[2:0] else[3:3] x[9:4] n[25:10] into_en[26:26] into[29:27]
+    ITEM until   kind[45:43] rc[42:40] rx[39:39] hs[38:38] st[37:36] ch[2:0] else[3:3] hd[4:4] until[12:5] count[18:13] cw[22:19] ok[28:23]
+    ITEM check   kind[45:43] rc[42:40] rx[39:39] hs[38:38] st[37:36] par[0:0] ok[6:1]
+    ITEM hunt    kind[45:43] rc[42:40] rx[39:39] hs[38:38] st[37:36] pattern[15:0] len[19:16] x[25:20] two[26:26] n[35:27]
+    |}]
+
+(* Per class: the derived widths, and the words with the least room left. *)
+let report (c : cls) =
+  let p = of_class c in
+  check_params p;
+  let used shape = List.fold_left (fun n (f : field) -> n + f.width) 0 (layout p shape) in
+  let free = List.map (fun s -> (word_bits - used s, shape_name s)) all_shapes in
+  let tight = List.filter (fun (n, _) -> n <= 2) (List.sort compare free) in
+  printf "%s: reg_bits %d (%d RF + %d specials), flag_bits %d (%d flags), cond_bits %d, pc_bits %d, mid_bits %d (%d sets)\n" c.name p.reg_bits p.rf_words
+    (specials p) (flag_bits p) p.flags (cond_bits p) p.pc_bits (mid_bits p) p.on_sets;
+  printf "  head %d, TIMED to %d (floor %d), free bits <= 2: %s\n" (head_bits p) (to_bits p) (floor_bits p)
+    (String.concat ", " (List.map (fun (n, s) -> Printf.sprintf "%s %d" s n) tight))
+
+let%expect_test "class tiny fits" =
+  report tiny;
+  [%expect {|
+    tiny: reg_bits 5 (12 RF + 7 specials), flag_bits 6 (34 flags), cond_bits 7, pc_bits 8, mid_bits 2 (3 sets)
+      head 16, TIMED to 29 (floor 23), free bits <= 2: TIMED 0
+    |}]
+
+let%expect_test "class mid fits" =
+  report mid;
+  [%expect {|
+    mid: reg_bits 6 (24 RF + 11 specials), flag_bits 6 (34 flags), cond_bits 8, pc_bits 8, mid_bits 3 (7 sets)
+      head 17, TIMED to 26 (floor 19), free bits <= 2: TIMED 0, IMM mux 1, ITEM hunt 1, RUN mux 2
+    |}]
+
+let%expect_test "class std fits" =
+  report std;
+  [%expect {|
+    std: reg_bits 6 (32 RF + 14 specials), flag_bits 6 (34 flags), cond_bits 8, pc_bits 8, mid_bits 3 (7 sets)
+      head 17, TIMED to 26 (floor 19), free bits <= 2: TIMED 0, IMM mux 1, ITEM hunt 1, RUN mux 2
+    |}]
+
+let%expect_test "class full fits" =
+  report full;
+  [%expect {|
+    full: reg_bits 6 (48 RF + 15 specials), flag_bits 6 (34 flags), cond_bits 8, pc_bits 9, mid_bits 3 (7 sets)
+      head 18, TIMED to 25 (floor 18), free bits <= 2: IMM mux 0, ITEM hunt 0, TIMED 0, RUN mux 1, IMM logic 2, RUN fop 2
+    |}]
+
+let%expect_test "no two fields overlap; a word too full is caught" =
+  let count p = List.length (List.concat_map (overlaps p) all_shapes) in
+  List.iter (fun (c : cls) -> printf "%s: %d layouts, %d problems\n" c.name (List.length all_shapes) (count (of_class c))) classes;
+  (try check_params { (of_class full) with pc_bits = 11 } with Invalid_argument m -> printf "full, pc_bits 11: %s\n" m);
+  (try check_params { (of_class full) with rf_words = 50 } with Invalid_argument m -> printf "full, rf_words 50: %s\n" m);
+  [%expect {|
+    tiny: 28 layouts, 0 problems
+    mid: 28 layouts, 0 problems
+    std: 28 layouts, 0 problems
+    full: 28 layouts, 0 problems
+    full, pc_bits 11: layout: RUN mux: inf overlaps inv_b; IMM mux: dl overlaps inv_a; IMM mux: inf overlaps sel; ITEM hunt: st overlaps n
+    full, rf_words 50: rf_words 50 + 15 specials: more than 6-bit registers hold
     |}]
 
 let r i = R i
 let c ?(inv = false) src = { inv; src }
 let none = c False
-let h ?(nx = Next) ?(t = 0) ?(am = 0) ?(ai = false) () = { nx; t; am; ai }
+let h ?(nx = Next) ?(t = 0) ?(mid = 0) ?(ms = false) () = { nx; t; mid; ms }
 let run ?(c = none) ?(dl = 0) ?(inf = false) ?head op = { head = Option.value head ~default:(h ()); body = Run { c; dl; inf; op } }
 let imm ?(dl = 0) ?(inf = false) ?head op = { head = Option.value head ~default:(h ()); body = Imm { dl; inf; op } }
 let timed ?head t = { head = Option.value head ~default:(h ~nx:Seq ()); body = Timed t }
 let item ?head ?(rc = 0) ?(rx = false) ?(hs = false) ?st payload = { head = Option.value head ~default:(h ~nx:Seq ()); body = Item { rc; rx; hs; st; payload } }
 
+(* Words valid on std (and so on full). *)
 let words =
   [
-    (* head: every NX, a target, armed entries, inherit *)
+    (* head: every NX, a target, a set, a machine start *)
     run Nop ~head:(h ~nx:Seq ());
-    run Nop ~head:(h ~nx:Jmp ~t:511 ());
-    run Nop ~c:(c ~inv:true (Flag 39)) ~head:(h ~nx:Br ~t:17 ~am:0b1010 ());
-    run Nop ~head:(h ~nx:Call ~t:300 ~ai:true ());
-    run Nop ~head:(h ~nx:Ret ~am:0b1111 ());
+    run Nop ~head:(h ~nx:Jmp ~t:255 ());
+    run Nop ~c:(c ~inv:true (Flag 33)) ~head:(h ~nx:Br ~t:17 ~mid:3 ~ms:true ());
+    run Nop ~head:(h ~nx:Call ~t:200 ());
+    run Nop ~head:(h ~nx:Ret ~mid:7 ());
     run Nop ~head:(h ~nx:Done ());
     run Nop ~head:(h ~nx:Fail ~t:255 ());
     (* RUN ops *)
     run (Add { d = r 3; a = r 3; b = Zero; w = 8; cin = C1; inv_a = false; inv_b = false }) ~dl:1;
-    run (Add { d = r 39; a = r 0; b = r 1; w = 16; cin = Cy; inv_a = true; inv_b = true }) ~inf:true;
+    run (Add { d = r 31; a = r 0; b = r 1; w = 16; cin = Cy; inv_a = true; inv_b = true }) ~inf:true;
+    run (Add { d = Thr 5; a = r 2; b = Zero; w = 16; cin = C1; inv_a = false; inv_b = false });
     run (Logic { d = Pr; a = r 5; b = Zero; w = 5; lut = 0b1100 });
-    run (Cmp { f = 31; a = r 2; b = r 4; kind = Ge; chain = true }) ~dl:1 ~c:(c (Flag 31)) ~head:(h ~nx:Br ~t:40 ());
-    run (Fsh { d = r 7; a = Zero; b = r 6; w = 16; k = 13; accum = true });
-    run (Fshp { d = Elv 1; a = r 1; b = Crcv 0; w = 12; left = true; byb = false });
-    run (Mux { d = r 8; a = r 9; b = r 10; sel = By (Has_thr 5) });
-    run (Mux { d = r 8; a = r 11; b = r 8; sel = Pr_ge 30 });
-    run (Bset { d = r 12; a = r 12; k = 15; c = c ~inv:true (Stable 5) });
-    run (Btst { f = 0; a = Elv 0; k = 7 });
-    run (Sel { d = r 13; a = r 14; b = r 15 });
-    run (Fop { f = 20; x = Rises 7; y = Slot 7; lut = 0xe8 }) ~c:(c (Falls 0));
-    run (Pop { d = Reg (r 16); ch = 5; j = 6; last = false; wait = true; k = 8; w = 8 });
+    run (Logic { d = Slh; a = r 6; b = Zero; w = 16; lut = 0b1100 });
+    run (Logic { d = Sl 4; a = r 5; b = Zero; w = 16; lut = 0b1100 });
+    run (Cmp { f = None; a = r 2; b = r 4; kind = Lt; neg = false; inv_b = true; chain = false });
+    run (Cmp { f = Some 31; a = r 3; b = r 5; kind = Lt; neg = true; inv_b = true; chain = true }) ~dl:1 ~c:(c (Flag 31)) ~head:(h ~nx:Br ~t:40 ());
+    run (Fsh { d = r 7; a = Zero; k = 13; lo = 3; w = 16; accum = true; inv = false });
+    run (Fsh { d = r 8; a = r 10; k = 4; lo = 0; w = 12; accum = false; inv = true });
+    run (Fshp { d = r 9; a = r 1; b = r 3; w = 12; left = true; byb = false; inv = false });
+    run (Fshp { d = r 9; a = r 1; b = r 6; w = 16; left = false; byb = true; inv = true });
+    run (Mux { d = r 8; a = r 9; b = r 10; sel = By (c ~inv:true (Has_thr 5)); inv_a = true; inv_b = false });
+    run (Mux { d = r 8; a = r 11; b = r 8; sel = Pr_ge 30; inv_a = false; inv_b = true });
+    run (Bset { d = r 12; a = r 12; k = 15; c = c ~inv:true (Stable 4) });
+    run (Btst { f = 0; a = r 13; k = 7; inv = true });
+    run (Sel { d = r 13; a = r 14; b = r 15; inv = true });
+    run (Fop { f = 20; x = Rises 5; y = Slot 3; lut = 0xe8 }) ~c:(c (Falls 0));
+    run (Pop { d = Reg (r 16); ch = 5; j = 14; last = false; wait = true; k = 8; w = 16 });
     run (Pop { d = Flg 21; ch = 0; j = 1; last = true; wait = false; k = 15; w = 1 });
-    run (Push { a = Reg (r 17); ch = 4; j = 0; last = true });
-    run (Push { a = Flg 22; ch = 3; j = 7; last = false });
-    run (Thr { a = r 18; ch = 2 });
-    run (Sld { a = r 19; b = r 20; i = 5 });
-    run (Drv { pin = 7; level = Released }) ~dl:7;
+    run (Push { a = Reg (r 17); ch = 4; j = 0; last = true; inv = true });
+    run (Push { a = Flg 22; ch = 3; j = 15; last = false; inv = false });
+    run (Drv { pin = 5; level = Released }) ~dl:7;
     (* IMM ops *)
-    imm (Iadd { d = r 3; a = r 3; imm = 0xffff; w = 4; cin = C0; inv_a = false; inv_b = true }) ~dl:1;
+    imm (Iadd { d = r 3; a = r 3; imm = 0xffff; w = 4; cin = C0; inv_a = true }) ~dl:1;
     imm (Ilogic { d = r 21; a = Zero; imm = 0xd555; w = 16; lut = 0b1010 }) ~head:(h ~nx:Fail ~t:3 ());
-    imm (Icmp { f = 1; a = r 22; imm = 6000; kind = Lt; chain = false }) ~inf:true;
-    imm (Imux { d = r 23; a = r 23; imm = 13; sel = Pr_ge 15 });
-    imm (Isel { d = r 24; a = r 25; imm = 0 });
+    imm (Icmp { f = Some 1; a = r 22; imm = 6000; kind = Gt; neg = true; chain = false }) ~inf:true;
+    imm (Imux { d = r 23; a = r 23; imm = 13; sel = Pr_ge 15; inv_a = false });
+    imm (Imux { d = r 23; a = r 20; imm = 0x8000; sel = By (c ~inv:true (Flag 2)); inv_a = true });
+    imm (Isel { d = r 24; a = r 25; imm = 0; inv = false });
     imm (Ipush { imm = 0x1ff; ch = 1; j = 0; last = true }) ~head:(h ~nx:Jmp ~t:9 ());
     (* TIMED *)
     timed { c = none; len = Cycles 1320; elapsed = None; cont = false } ~head:(h ~nx:Jmp ~t:42 ());
-    timed { c = c (Level 1); len = Cycles 0xffffff; elapsed = Some (r 30, 14); cont = false } ~head:(h ~t:99 ());
-    timed { c = c (Falls 1); len = From { r = r 31; two = true; floor = 0x1ffff }; elapsed = Some (Elv 0, 24); cont = false };
+    timed { c = c (Level 1); len = Cycles ((1 lsl 25) - 1); elapsed = Some (r 30, 14); cont = false } ~head:(h ~nx:Seq ~t:99 ());
+    timed { c = c (Falls 1); len = From { r = r 30; two = true; floor = (1 lsl 18) - 1 }; elapsed = Some (r 28, 24); cont = false } ~head:(h ~nx:Br ~t:7 ());
     timed { c = c ~inv:true (Slot 2); len = Cycles 1; elapsed = None; cont = true } ~head:(h ~nx:Ret ~t:7 ());
-    timed { c = c True; len = From { r = r 0; two = false; floor = 1 }; elapsed = Some (r 1, 16); cont = false };
+    timed { c = c True; len = From { r = r 0; two = false; floor = 1 }; elapsed = Some (r 1, 16); cont = false } ~head:(h ~nx:Seq ~mid:2 ~ms:true ());
     (* ITEMs *)
-    item (Data { src = Reg (r 2); len = 11; count = All; into = None }) ~st:Send ~rc:7;
-    item (Data { src = Reg (r 4); len = 64; count = Upto (r 33); into = None }) ~hs:true;
-    item (Data { src = Reg (r 0); len = 255; count = Rest; into = Some (Reg (r 20)) }) ~head:(h ~nx:Jmp ~t:5 ());
-    item (Data { src = Flg 9; len = 1; count = All; into = Some (Flg 10) }) ~rx:true ~hs:true;
+    item (Data { src = Reg (r 2); len = 11; count = All; into = None; inv = false }) ~st:Send ~rc:7 ~head:(h ~nx:Seq ~mid:1 ~ms:true ());
+    item (Data { src = Reg (r 4); len = 64; count = Upto (r 23); into = None; inv = false }) ~hs:true;
+    item (Data { src = Reg (r 0); len = 255; count = Rest; into = Some (Reg (r 16)); inv = true }) ~head:(h ~nx:Jmp ~t:5 ());
+    item (Data { src = Flg 9; len = 1; count = All; into = Some (Flg 10); inv = false }) ~rx:true ~hs:true;
     item (Const { value = 0; len = 16; reps = 8; expect = false });
-    item (Const { value = 0b100; len = 3; reps = 256; expect = true }) ~head:(h ~t:200 ()) ~st:Receive;
+    item (Const { value = 0b100; len = 3; reps = 256; expect = true }) ~head:(h ~nx:Seq ~t:200 ()) ~st:Receive;
+    item (Const { value = 1; len = 1; reps = 1; expect = true }) ~head:(h ~nx:Br ~t:201 ());
     item (Skip (N 2));
     item (Skip (In (r 6))) ~head:(h ~nx:Call ~t:64 ());
-    item (Stream { ch = 0; has_else = true; words = In (r 7); into = Some 1 }) ~head:(h ~t:77 ());
-    item (Stream { ch = 5; has_else = false; words = N 4095; into = None });
-    item (Until { ch = 2; has_else = true; until = c (Stable 0); count_to = r 8; ok = Some 3 }) ~head:(h ~t:88 ());
-    item (Until { ch = 2; has_else = false; until = none; count_to = Elv 0; ok = None });
-    item (Check { parity = false; ok = Some 39 });
+    item (Stream { ch = 0; has_else = true; words = In (r 7); into = Some 1 }) ~head:(h ~nx:Seq ~t:77 ());
+    item (Stream { ch = 5; has_else = false; words = N 65535; into = None });
+    item (Until { ch = 2; has_else = false; header = true; until = c (Stable 0); count_to = r 8; count_w = 4; ok = Some 3 }) ~st:Receive ~head:(h ~nx:Seq ~t:88 ());
+    item (Until { ch = 2; has_else = true; header = false; until = none; count_to = r 8; count_w = 16; ok = None }) ~head:(h ~nx:Br ~t:90 ());
+    item (Check { parity = false; ok = Some 33 });
     item (Check { parity = true; ok = None }) ~head:(h ~nx:Ret ());
-    item (Hunt { pattern = 0xd555; len = 16; within = None }) ~st:Receive;
-    item (Hunt { pattern = 0; len = 1; within = Some (r 9) }) ~st:Receive ~head:(h ~t:123 ());
+    item (Hunt { pattern = 0xd555; len = 16; bound = Unbounded }) ~st:Receive;
+    item (Hunt { pattern = 0; len = 1; bound = Bits 510 }) ~st:Receive ~head:(h ~nx:Seq ~t:123 ());
+    item (Hunt { pattern = 1; len = 2; bound = Bits 0 }) ~st:Receive ~head:(h ~nx:Br ~t:124 ());
+    item (Hunt { pattern = 0x7e; len = 8; bound = Within { r = r 10; two = true } }) ~head:(h ~nx:Ret ~t:5 ());
   ]
 
-let%expect_test "encode/decode round trip" =
+let round_trip p = List.map (fun w -> (w, encode p w)) words |> List.map (fun (w, x) -> (w, x, decode p x))
+
+let%expect_test "encode/decode round trip (std)" =
   let bad = ref 0 in
   List.iter
-    (fun w ->
-      let x = encode p w in
-      let back = decode p x in
+    (fun (w, x, back) ->
       if back <> w then incr bad;
       printf "%016Lx %s%s\n" x (show w) (if back = w then "" else "\n  decodes as " ^ show back))
-    words;
+    (round_trip p);
   printf "%d words, %d mismatches\n" (List.length words) !bad;
   [%expect {|
-    000000b400000000 RUN nop | c false dl 0 | seq t 0 am 0
-    17fc00b400000000 RUN nop | c false dl 0 | jmp t 511 am 0
-    1846814e00000000 RUN nop | c ~f39 dl 0 | br t 17 am a
-    24b020b400000000 RUN nop | c false dl 0 | call t 300 am 0 ai
-    2803c0b400000000 RUN nop | c false dl 0 | ret t 0 am f
-    300000b400000000 RUN nop | c false dl 0 | done t 0 am 0
-    3bfc00b400000000 RUN nop | c false dl 0 | fail t 255 am 0
-    080002b44063f0c3 RUN add r3 := r3 + zero + 1 /8 | c false dl 1 | next t 0 am 0
-    080002b423801027 RUN add r39 := ~r0 + ~r1 + cy /16 | c false dl 0 inf | next t 0 am 0
-    080004b40317f17e RUN logic pr := lutc(r5, zero) /5 | c false dl 0 | next t 0 am 0
-    18a0063e402c409f RUN cmp f31 := r2 ge r4 chain | c f31 dl 1 | br t 40 am 0
-    080008b407406fc7 RUN fsh r7 := acc | (r6:zero) >> 13 /16 | c false dl 0 | next t 0 am 0
-    08000ab40073b07c RUN fshp elv1 := r1 crcv0 << by pr /12 | c false dl 0 | next t 0 am 0
-    08000cb40164a248 RUN mux r8 := has_thr5 ? r9 : r10 | c false dl 0 | next t 0 am 0
-    08000cb4027882c8 RUN mux r8 := pr>=30 ? r11 : r8 | c false dl 0 | next t 0 am 0
-    08000eb400cdf30c RUN bset r12 := r12[15] <- ~stable5 | c false dl 0 | next t 0 am 0
-    080010b400007f40 RUN btst f0 := elv0[7] | c false dl 0 | next t 0 am 0
-    080012b40000f38d RUN sel pr := r14; r13 := r15 | c false dl 0 | next t 0 am 0
-    080014700e88edd4 RUN fop f20 := lute8(rises7, slot7, c) | c falls0 dl 0 | next t 0 am 0
-    080016b400445a90 RUN pop r16 := ch5[6] >> 8 /8 wait | c false dl 0 | next t 0 am 0
-    080016b4000fa455 RUN pop f21 := ch0[1] >> 15 /1 last | c false dl 0 | next t 0 am 0
-    080018b400002211 RUN push ch4[0] := r17 last | c false dl 0 | next t 0 am 0
-    080018b400001dd6 RUN push ch3[7] := f22 | c false dl 0 | next t 0 am 0
-    08001ab400000092 RUN thr ch2 := r18 | c false dl 0 | next t 0 am 0
-    08001cb400005513 RUN sld stable5 := r20:r19 | c false dl 0 | next t 0 am 0
-    08001eb5c0000017 RUN drv pin7 released | c false dl 7 | next t 0 am 0
-    480002484ffff0c3 IMM add r3 := r3 + ~0xffff + 0 /4 | dl 1 | next t 0 am 0
-    780c040a0d555fd5 IMM logic r21 := luta(zero, 0xd555) /16 | dl 0 | fail t 3 am 0
-    4800062021770581 IMM cmp f1 := r22 lt 0x1770 | dl 0 inf | next t 0 am 0
-    48000c08f000d5d7 IMM mux r23 := pr>=15 ? 0xd : r23 | dl 0 | next t 0 am 0
-    4800120000000658 IMM sel pr := r25; r24 := 0x0 | dl 0 | next t 0 am 0
-    50241804101ff000 IMM push ch1[0] := 0x1ff last | dl 0 | jmp t 9 am 0
-    90a8007e000a505a TIMED false len 1320 | jmp t 42 am 0
-    898c06bdfffffe29 TIMED pin1 len 16777215 elapsed r30/14 | next t 99 am 0
-    800003fbffffbf39 TIMED falls1 len r31:+1 floor 131071 elapsed elv0/24 | seq t 0 am 0
-    a81c087e000002c2 TIMED ~slot2 len 1 cont | ret t 7 am 0
-    800007820001015b TIMED true len r0 floor 1 elapsed r1/16 | seq t 0 am 0
-    c00003880fdf8582 ITEM data r2 /11 | rc 7 send | seq t 0 am 0
-    c00000200fd0a004 ITEM data r4 /64 upto r33 | rc 0 hs | seq t 0 am 0
-    d0140000053fff80 ITEM data r0 /255 rest into r20 | rc 0 | jmp t 5 am 0
-    c0000060029f80c9 ITEM data f9 /1 into f10 | rc 0 rx hs | seq t 0 am 0
-    c0000400007f0000 ITEM reserved 0x0 /16 x8 | rc 0 | seq t 0 am 0
-    cb2004101ff20004 ITEM expect 0x4 /3 x256 | rc 0 receive | next t 200 am 0
-    c0000800000000bf ITEM skip 2 | rc 0 | seq t 0 am 0
-    e100080000000006 ITEM skip r6 | rc 0 | call t 64 am 0
-    c9340c0000c00078 ITEM stream ch0 words r7 else into ch1 | rc 0 | next t 77 am 0
-    c0000c00003ffff5 ITEM stream ch5 words 4095 | rc 0 | seq t 0 am 0
-    c9601000000c848a ITEM until ch2 stable0 count r8 ok f3 else | rc 0 | next t 88 am 0
-    c000100000ffd5a2 ITEM until ch2 false count elv0 ok - | rc 0 | seq t 0 am 0
-    c00014000000004e ITEM check crc ok f39 | rc 0 | seq t 0 am 0
-    e80014000000007f ITEM check parity ok - | rc 0 | ret t 0 am 0
-    c000181003ffd555 ITEM hunt 0xd555 /16 within - | rc 0 receive | seq t 0 am 0
-    c9ec181000900000 ITEM hunt 0x0 /1 within r9 | rc 0 receive | next t 123 am 0
-    53 words, 0 mismatches
+    0000024800000000 RUN nop | c false dl 0 | seq t 0 set 0
+    17f8024800000000 RUN nop | c false dl 0 | jmp t 255 set 0
+    188b850800000000 RUN nop | c ~f33 dl 0 | br t 17 set 3 ms
+    2640024800000000 RUN nop | c false dl 0 | call t 200 set 0
+    2807024800000000 RUN nop | c false dl 0 | ret t 0 set 7
+    3000024800000000 RUN nop | c false dl 0 | done t 0 set 0
+    3ff8024800000000 RUN nop | c false dl 0 | fail t 255 set 0
+    08000a4900603fc3 RUN add r3 := r3 + zero + 1 /8 | c false dl 1 | next t 0 set 0
+    08000a488381f040 RUN add r31 := ~r0 + ~r1 + cy /16 | c false dl 0 inf | next t 0 set 0
+    08000a4800437fc2 RUN add thr5 := r2 + zero + 1 /16 | c false dl 0 | next t 0 set 0
+    080012480317efc5 RUN logic pr := lutc(r5, zero) /5 | c false dl 0 | next t 0 set 0
+    080012480303dfc6 RUN logic slh := lutc(r6, zero) /16 | c false dl 0 | next t 0 set 0
+    0800124803032fc5 RUN logic sl4 := lutc(r5, zero) /16 | c false dl 0 | next t 0 set 0
+    08001a480027f102 RUN cmp - := r2 lt ~r4 | c false dl 0 | next t 0 set 0
+    194018f90075f143 RUN cmp f31 := ~r3 lt ~r5 chain | c f31 dl 1 | br t 40 set 0
+    080022480103d1ff RUN fsh r7 := acc | (zero+1:zero) >> 13 [3,16) | c false dl 0 | next t 0 set 0
+    0800224802c0420a RUN fsh r8 := ~(r10+1:r10) >> 4 [0,12) | c false dl 0 | next t 0 set 0
+    08002a48007090c1 RUN fshp r9 := r1..r3 << pr /12 | c false dl 0 | next t 0 set 0
+    08002a4801809181 RUN fshp r9 := ~r1 >> r6 /16 | c false dl 0 | next t 0 set 0
+    080032480b208289 RUN mux r8 := ~has_thr5 ? ~r9 : r10 | c false dl 0 | next t 0 set 0
+    080032481478820b RUN mux r8 := pr>=30 ? r11 : ~r8 | c false dl 0 | next t 0 set 0
+    08003a4800bcf30c RUN bset r12 := r12[15] <- ~stable4 | c false dl 0 | next t 0 set 0
+    080042480001700d RUN btst f0 := ~r13[7] | c false dl 0 | next t 0 set 0
+    08004a480004d3ce RUN sel pr := ~r14; r13 := r15 | c false dl 0 | next t 0 set 0
+    080051700e86eb54 RUN fop f20 := lute8(rises5, slot3, c) | c falls0 dl 0 | next t 0 set 0
+    08005a480008ba90 RUN pop r16 := ch5[14+1:14] >> 8 /16 wait | c false dl 0 | next t 0 set 0
+    08005a48001f4455 RUN pop f21 := ch0[1+1:1] >> 15 /1 last | c false dl 0 | next t 0 set 0
+    080062480000c211 RUN push ch4[0] := ~r17 last | c false dl 0 | next t 0 set 0
+    0800624800003dd6 RUN push ch3[15] := f22 | c false dl 0 | next t 0 set 0
+    08006a4f00000015 RUN drv pin5 released | c false dl 7 | next t 0 set 0
+    4800090440c3ffff IMM add r3 := ~r3 + 0xffff + 0 /4 | dl 1 | next t 0 set 0
+    7818100a057fd555 IMM logic r21 := luta(zero, 0xd555) /16 | dl 0 | fail t 3 set 0
+    4800188060561770 IMM cmp f1 := ~r22 gt 0x1770 | dl 0 inf | next t 0 set 0
+    48003010f5d7000d IMM mux r23 := pr>=15 ? 0xd : r23 | dl 0 | next t 0 set 0
+    4800302825d48000 IMM mux r23 := ~f2 ? 0x8000 : ~r20 | dl 0 | next t 0 set 0
+    4800480006190000 IMM sel pr := r25; r24 := 0x0 | dl 0 | next t 0 set 0
+    50486000008101ff IMM push ch1[0] := 0x1ff last | dl 0 | jmp t 9 set 0
+    915001f8000a5049 TIMED false len 1320 | jmp t 42 set 0
+    83181af3fffffe23 TIMED pin1 len 33554431 elapsed r30/14 | seq t 99 set 0
+    98382ee3ffffbd2f TIMED falls1 len r30:+1 floor 262143 elapsed r28/24 | br t 7 set 0
+    a83841f8000002b6 TIMED ~slot2 len 1 cont | ret t 7 set 0
+    80029e080001014a TIMED true len r0 floor 1 elapsed r1/16 | seq t 0 set 2 ms
+    c0018e200fdf8582 ITEM data r2 /11 | rc 7 send | seq t 0 set 1 ms
+    c00000800fcba004 ITEM data r4 /64 upto r23 | rc 0 hs | seq t 0 set 0
+    d0280000143fff80 ITEM data ~r0 /255 rest into r16 | rc 0 | jmp t 5 set 0
+    c0000180029f80c9 ITEM data f9 /1 into f10 | rc 0 rx hs | seq t 0 set 0
+    c0001000007f0000 ITEM reserved 0x0 /16 x8 | rc 0 | seq t 0 set 0
+    c64010401ff20004 ITEM expect 0x4 /3 x256 | rc 0 receive | seq t 200 set 0
+    de48100010000001 ITEM expect 0x1 /1 x1 | rc 0 | br t 201 set 0
+    c0002000000000bf ITEM skip 2 | rc 0 | seq t 0 set 0
+    e200200000000006 ITEM skip r6 | rc 0 | call t 64 set 0
+    c26830000c000078 ITEM stream ch0 words r7 else into ch1 | rc 0 | seq t 77 set 0
+    c000300003fffff5 ITEM stream ch5 words 65535 | rc 0 | seq t 0 set 0
+    c2c0404001990712 ITEM until header ch2 stable0 count r8/4 ok f3 | rc 0 receive | seq t 88 set 0
+    dad040001ff9092a ITEM until ch2 false count r8/16 ok - else | rc 0 | br t 90 set 0
+    c000500000000042 ITEM check crc ok f33 | rc 0 | seq t 0 set 0
+    e80050000000007f ITEM check parity ok - | rc 0 | ret t 0 set 0
+    c000604003ffd555 ITEM hunt 0xd555 /16 within - | rc 0 receive | seq t 0 set 0
+    c3d8604ffbf00000 ITEM hunt 0x0 /1 within 510 | rc 0 receive | seq t 123 set 0
+    dbe060400bf10001 ITEM hunt 0x1 /2 within 0 | rc 0 receive | br t 124 set 0
+    e828600004a7007e ITEM hunt 0x7e /8 within r10:+1 | rc 0 | ret t 5 set 0
+    61 words, 0 mismatches
     |}]
+
+let%expect_test "the same words round trip on full" =
+  let l = round_trip (of_class full) in
+  printf "%d words, %d mismatches\n" (List.length l) (List.length (List.filter (fun (w, _, back) -> back <> w) l));
+  [%expect {| 61 words, 0 mismatches |}]
 
 let%expect_test "fields that do not fit are refused" =
   let try_ what f = match f () with _ -> printf "%s: accepted\n" what | exception Invalid_argument m -> printf "%s: %s\n" what m in
+  let hold n = { c = none; len = Cycles n; elapsed = None; cont = false } in
   try_ "dl 8" (fun () -> encode p (run Nop ~dl:8));
-  try_ "r40" (fun () -> encode p (run (Thr { a = r 40; ch = 0 })));
-  try_ "flag 40" (fun () -> encode p (run (Btst { f = 40; a = r 0; k = 0 })));
-  try_ "BR on IMM" (fun () -> encode p (imm (Isel { d = r 0; a = r 0; imm = 0 }) ~head:(h ~nx:Br ())));
+  try_ "r32" (fun () -> encode p (run (Logic { d = r 32; a = r 0; b = r 0; w = 16; lut = 0 })));
+  try_ "flag 34" (fun () -> encode p (run (Btst { f = 34; a = r 0; k = 0; inv = false })));
+  try_ "THR as an operand" (fun () -> encode p (run (Logic { d = r 0; a = Thr 0; b = r 0; w = 16; lut = 0 })));
+  try_ "BR on IMM" (fun () -> encode p (imm (Isel { d = r 0; a = r 0; imm = 0; inv = false }) ~head:(h ~nx:Br ())));
   try_ "JMP on an expect" (fun () -> encode p (item (Const { value = 1; len = 1; reps = 1; expect = true }) ~head:(h ~nx:Jmp ())));
-  try_ "FAIL on TIMED" (fun () -> encode p (timed { c = none; len = Cycles 1; elapsed = None; cont = false } ~head:(h ~nx:Fail ())));
-  try_ "hold 2^24" (fun () -> encode p (timed { c = none; len = Cycles (1 lsl 24); elapsed = None; cont = false }));
-  try_ "elapsed 20 bits in a word" (fun () -> encode p (timed { c = c True; len = Cycles 0; elapsed = Some (r 0, 20); cont = false }));
-  try_ "data of a flag, 2 bits" (fun () -> encode p (item (Data { src = Flg 0; len = 2; count = All; into = None })));
-  try_ "slot 8" (fun () -> encode p (run Nop ~c:(c (Slot 8))));
+  try_ "BR on a reserved" (fun () -> encode p (item (Const { value = 1; len = 1; reps = 1; expect = false }) ~head:(h ~nx:Br ())));
+  try_ "FAIL on TIMED" (fun () -> encode p (timed (hold 1) ~head:(h ~nx:Fail ())));
+  try_ "NEXT on TIMED" (fun () -> encode p (timed (hold 1) ~head:(h ~nx:Next ())));
+  try_ "hold 2^26" (fun () -> encode p (timed (hold (1 lsl 26))));
+  try_ "floor 2^19" (fun () -> encode p (timed { c = none; len = From { r = r 0; two = false; floor = 1 lsl 19 }; elapsed = None; cont = false }));
+  try_ "length pair at r1" (fun () -> encode p (timed { c = none; len = From { r = r 1; two = true; floor = 0 }; elapsed = None; cont = false }));
+  try_ "elapsed 25 bits" (fun () -> encode p (timed { c = c True; len = Cycles 0; elapsed = Some (r 0, 25); cont = false }));
+  try_ "elapsed 20 bits at r3" (fun () -> encode p (timed { c = c True; len = Cycles 0; elapsed = Some (r 3, 20); cont = false }));
+  try_ "data of a flag, 2 bits" (fun () -> encode p (item (Data { src = Flg 0; len = 2; count = All; into = None; inv = false })));
+  try_ "data past the RF" (fun () -> encode p (item (Data { src = Reg (r 30); len = 48; count = All; into = None; inv = false })));
+  try_ "slot 4" (fun () -> encode p (run Nop ~c:(c (Slot 4))));
+  try_ "set 8" (fun () -> encode p (run Nop ~head:(h ~mid:8 ())));
+  try_ "set on an INF word" (fun () -> encode p (run Nop ~inf:true ~head:(h ~mid:1 ())));
+  try_ "set on an item not a START" (fun () -> encode p (item (Skip (N 1)) ~head:(h ~nx:Seq ~ms:true ())));
+  try_ "JMP on an UNTIL header" (fun () ->
+      encode p (item (Until { ch = 0; has_else = false; header = true; until = none; count_to = r 0; count_w = 8; ok = None }) ~st:Receive ~head:(h ~nx:Jmp ())));
+  try_ "RET on an UNTIL header" (fun () ->
+      encode p (item (Until { ch = 0; has_else = false; header = true; until = none; count_to = r 0; count_w = 8; ok = None }) ~st:Receive ~head:(h ~nx:Ret ())));
+  try_ "HUNT bound 511" (fun () -> encode p (item (Hunt { pattern = 0; len = 1; bound = Bits 511 })));
+  try_ "FSH bits [12, 12)" (fun () -> encode p (run (Fsh { d = r 0; a = r 0; k = 0; lo = 12; w = 12; accum = false; inv = false })));
   [%expect {|
     dl 8: RUN nop: dl = 8 does not fit 3 bits
-    r40: register r40: the RF has 40 words
-    flag 40: flag f40: there are 40 flags
+    r32: register r32: the RF has 32 words
+    flag 34: flag f34: there are 34 flags
+    THR as an operand: operand: a destination-only register is not an operand
     BR on IMM: NX 3 not allowed on this word
     JMP on an expect: NX 2 not allowed on this word
+    BR on a reserved: NX 3 not allowed on this word
     FAIL on TIMED: NX 7 not allowed on this word
-    hold 2^24: TIMED: to = 16777216 does not fit 24 bits
-    elapsed 20 bits in a word: ~elapsed into a register: width 20, 1..16
+    NEXT on TIMED: NX 1 not allowed on this word
+    hold 2^26: TIMED: to = 67108864 does not fit 26 bits
+    floor 2^19: TIMED floor 524288: 19 bits (a larger one: a chain)
+    length pair at r1: TIMED length: a pair starts at an even register, not r1
+    elapsed 25 bits: ~elapsed: width 25, 1..24
+    elapsed 20 bits at r3: ~elapsed: a pair starts at an even register, not r3
     data of a flag, 2 bits: DATA of a flag: 1 bit, not 2
-    slot 8: condition source slot 8: there are 8
+    data past the RF: DATA: r30..r32 past the RF (32 words)
+    slot 4: condition source slot 4: there are 4
+    set 8: mid 8: 7 sets
+    set on an INF word: MID / MS on a word that is not a step's first
+    set on an item not a START: MID / MS on a word that is not a step's first
+    JMP on an UNTIL header: NX 2 not allowed on this word
+    RET on an UNTIL header: NX 5 not allowed on this word
+    HUNT bound 511: HUNT bound 511: 0..510 (else a register)
+    FSH bits [12, 12): FSH: bits [12, 12) are empty
     |}]
