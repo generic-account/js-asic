@@ -2,7 +2,7 @@ VENV := test/.venv
 # OSS CAD Suite goes last: its vvp wrapper forces its own Python, which breaks the cocotb venv
 export PATH := $(CURDIR)/$(VENV)/bin:$(PATH):$(HOME)/.local/opt/oss-cad-suite/bin
 
-.PHONY: gen test formal check
+.PHONY: gen test formal check area
 
 gen:
 	dune build --root hw
@@ -25,3 +25,7 @@ formal:
 check: gen
 	@test -z "$$(git status --porcelain -- src)" || { git status --short -- src; echo "src/ is stale: run make gen and commit"; exit 1; }
 	$(MAKE) test formal
+
+area:
+	dune build --root hw
+	hw/area.sh
