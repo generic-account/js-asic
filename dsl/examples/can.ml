@@ -120,11 +120,11 @@ let%transaction node =
           [ receive can [ expect (ones 2) ~else_:[ goto Overload ] ];
             branch (passive &: transmitted) [ goto Suspended ];
             branch pending [ load ] (* ahead of a SOF in bit 3 *);
-            wait (is can_rx low) ~timeout:(bit_times 1) ~else_:[ goto Idle ];
+            wait (is can_rx low) ~timeout:(ns 2_500) ~else_:[ goto Idle ] (* bit 2's after segment, then bit 3 *);
             branch pending [ goto Sending ] (* a SOF in bit 3: ours too, if one is waiting *);
             goto Receiving ]
       | Suspended (* an error-passive transmitter waits 8 more bits *) ->
-          [ wait (is can_rx low) ~timeout:(bit_times 9) ~else_:[ goto Idle ]; goto Receiving ]
+          [ wait (is can_rx low) ~timeout:(ns 18_500) ~else_:[ goto Idle ]; goto Receiving ]
       | Recovering (* bus-off: 128 runs of 11 recessive bits *) ->
           [ wait bus_idle;
             recovered := recovered +:. 1;

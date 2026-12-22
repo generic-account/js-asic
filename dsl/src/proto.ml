@@ -124,6 +124,11 @@ let at_least n what = function
   | Cycles k when k < n -> err "%s: %d cycles; at least %d" what k n
   | _ -> ()
 
+(* A time the build knows: not a run-time length. *)
+let constant what = function
+  | Cycles k -> k
+  | Cycles_of (x, _) -> err "%s cycles_of %s: must be a constant" what (show x)
+
 (* ---------------- Pins, conditions, FIFOs ---------------- *)
 
 type 'can pin = Ir.pin
@@ -259,13 +264,20 @@ module Timing = struct
     at_least 2 "Timing.clocked ~t_low" t_low;
     at_least 2 "Timing.clocked ~t_high" t_high;
     single "Timing.clocked" clock;
-    (match ((if idle = High then t_high else t_low), t_hold) with
-    | Cycles l, Cycles h when h >= l -> err "Timing.clocked: t_hold (%d cycles) is not inside the idle phase (%d cycles)" h l
+    let h = constant "Timing.clocked ~t_hold:" t_hold in
+    (match if idle = High then t_high else t_low with
+    | Cycles l when h >= l -> err "Timing.clocked: t_hold (%d cycles) is not inside the idle phase (%d cycles)" h l
     | _ -> ());
     Clocked { clock; idle; t_low; t_high; t_hold }
 
-  let clocked_by ?(t_hold = Cycles 0) ?min_period ~sample clock =
+  (* The settle check: each phase is at least p/2 - 1 cycles, and tx must
+     have changed (seen 2 cycles late, then t_hold) within it. *)
+  let clocked_by ?(t_hold = Cycles 0) ~min_period ~sample clock =
     single "Timing.clocked_by" clock;
+    let h = constant "Timing.clocked_by ~t_hold:" t_hold in
+    let p = constant "Timing.clocked_by ~min_period:" min_period in
+    if not (2 + h < (p / 2) - 1) then
+      err "Timing.clocked_by: 2 + t_hold (%d cycles) is not less than min_period/2 - 1 (%d cycles)" (2 + h) ((p / 2) - 1);
     Clocked_by { clock; sample; t_hold; min_period }
 
   let pulses ~zero ~one ?read () =
@@ -273,15 +285,16 @@ module Timing = struct
     | [], _ | _, [] -> err "Timing.pulses: empty symbol"
     | (a, _) :: _, (b, _) :: _ when a <> b -> err "Timing.pulses: different starting levels"
     | _ -> ());
+    let r = Option.map (constant "Timing.pulses ~read:") read in
     let check symbol =
       List.iter (fun (_, t) -> at_least 1 "pulse" t) symbol;
-      match Option.bind read minimum, symbol_length symbol with
+      match r, symbol_length symbol with
       | Some r, Some n when r >= n -> err "Timing.pulses: read outside symbol"
       | _ -> ()
     in
     check zero;
     check one;
-    (match Option.bind read minimum with
+    (match r with
     | Some r when level_at zero r <> None && level_at zero r = level_at one r -> err "Timing.pulses: the symbols have the same level at ~read"
     | _ -> ());
     Pulses { zero; one; read }
@@ -607,6 +620,24 @@ let rec lead ~sending items =
   | By_receiver l :: _ -> lead ~sending:(not sending) l
   | _ -> 0
 
+(* Whether this side drives a frame's first bit; None if it is never due
+   (a chars start bit). Where branches differ, ours: it is due sooner. *)
+let either a b =
+  match a, b with
+  | Some x, Some y -> Some (x || y)
+  | Some x, None | None, Some x -> Some x
+  | None, None -> None
+
+let rec first_ours ~sending items =
+  match items with
+  | Chars _ :: _ -> None
+  | Branch (_, a, b) :: rest -> either (first_ours ~sending (a @ rest)) (first_ours ~sending (b @ rest))
+  | (Crc { over; _ } | Stuffed { over; _ } | Monitored { over; _ } | Arbitration { over; _ }) :: _ ->
+      first_ours ~sending over
+  | By_receiver l :: _ -> first_ours ~sending:(not sending) l
+  | Skip _ :: _ -> Some false (* nobody drives it *)
+  | _ -> Some sending
+
 (* Cycles to work out what a timed step needs as it starts: its run-time
    lengths, those of the [stable]s it watches, and its first bit's. *)
 let setup t =
@@ -627,77 +658,85 @@ let setup t =
   + List.fold_left (fun k c -> k + timer_ops c) 0 watched
   + first
 
-(* Each path from here to the next step that takes time: its cycles,
-   whether it drives a pin, and that step. [outer]: where each enclosing
-   machine goes on when it ends. *)
+(* A run so far: its cycles, and its costliest step's. *)
+let add k (run, step) = (run + k, max step k)
+
+(* Each path from here to the next step that takes time: its cycles and
+   its costliest step's, the pins it drives, and that step. [outer]: where
+   each enclosing machine goes on when it ends. *)
 let rec runs ?(seen = []) ((states, outer) as ctx) cost drove steps =
-  let next = runs ~seen ctx in
+  let next k = runs ~seen ctx (add k cost) in
   match steps with
   | [] -> (
       match outer with
       | [] -> [ (cost, drove, None) ]
       | (st, l, path) :: o -> runs ~seen:path (st, o) cost drove l)
   | Machine { start; states = inner; on } :: rest ->
-      let cost = List.fold_left (fun k (c, _) -> k + timer_ops c) cost on in
-      runs ~seen:[ start ] (inner, (states, rest, seen) :: outer) cost drove (List.assoc start inner)
-  | ((Send _ | Receive _ | Hold _ | Wait _) as t) :: _ -> [ (cost + setup t, drove, Some t) ]
+      let run, step = cost in
+      let run = List.fold_left (fun k (c, _) -> k + timer_ops c) run on in
+      runs ~seen:[ start ] (inner, (states, rest, seen) :: outer) (run, step) drove (List.assoc start inner)
+  | ((Send _ | Receive _ | Hold _ | Wait _) as t) :: _ -> [ (add (setup t) cost, drove, Some t) ]
   | Fail _ :: _ -> [ (cost, drove, None) ]
   | Goto s :: _ ->
       (* A loop through pop may wait. Count one pass instead of following it forever. *)
-      if List.mem s seen then [ (cost + 1, drove, None) ]
-      else runs ~seen:(s :: seen) (states, outer) (cost + 1) drove (List.assoc s states)
+      if List.mem s seen then [ (add 1 cost, drove, None) ]
+      else runs ~seen:(s :: seen) (states, outer) (add 1 cost) drove (List.assoc s states)
   | Branch (c, a, b) :: rest ->
-      let k = cost + 1 + ops c in
+      let k = 1 + ops c in
       next k drove (a @ rest) @ next k drove (b @ rest)
-  | Pop (_, d) :: rest -> next (cost + stores d) drove rest
-  | Assign (d, x) :: rest -> next (cost + stores d + ops x) drove rest
-  | Push (_, x) :: rest -> next (cost + chunks x.width + ops x) drove rest
-  | Drive (p, _) :: rest -> next (cost + 1) (p :: drove) rest
-  | _ :: rest -> next cost drove rest
+  | Pop (_, d) :: rest -> next (stores d) drove rest
+  | Assign (d, x) :: rest -> next (stores d + ops x) drove rest
+  | Push (_, x) :: rest -> next (chunks x.width + ops x) drove rest
+  | Drive (p, _) :: _ when List.memq p drove ->
+      err "drive %s twice in one run: a run's drives land together as it ends" p.pin_name
+  | Drive (p, _) :: rest -> next 1 (p :: drove) rest
+  | _ :: rest -> next 0 drove rest
 
-(* Cycles from a bit's read point to the first cycle the next bit needs
-   what the steps between them compute, at the earliest (a resync may
-   shorten the bit by sjw quanta). Steps that take this long or more are
-   late. Run-time lengths count at their ~min, as the build checks do.
-   [sending]: whether the next bit is ours to send. *)
-let slack ~sending (l : line) =
+(* Cycles from a bit's read to when the next bit is due (Lines: due): at
+   its change if it is [ours], else at its read; at the shortest bits the
+   timing and ~mins allow. None where a length has no ~min. *)
+let room ~ours (l : line) =
   match l.timing with
   | Period t ->
-      let remaining p = p - if l.coding = Manchester then p * 3 / 4 else p / 2 in
-      Option.map remaining (shortest 4 t)
-  | Quanta { quantum; after; sjw; _ } -> Option.map (fun q -> q * (after - sjw)) (shortest 2 quantum)
-  | Clocked_by { min_period = Some t; t_hold; _ } -> (
-      (* From the sample edge to the change edge is half the period (the
-         clock's shorter phase is at least half of it); less t_hold. A
-         run-time t_hold counts at its ~min, as the mli says, though a
-         longer one leaves less room; without a ~min nothing bounds it, so
-         this is unchecked. *)
-      match minimum t, minimum t_hold with
-      | Some p, Some h -> Some (max 0 (p / 2 - h))
-      | _ -> None)
+      (* read p/2 into a bit; with Manchester 3/4, and the next read may
+         come 3/4 bit after the last *)
+      let manchester = l.coding = Manchester in
+      let read p = if manchester then p * 3 / 4 else p / 2 in
+      let room p = if ours then p - read p else if manchester then read p else p in
+      Option.map room (shortest 4 t)
+  | Quanta { quantum; before; after; sjw } ->
+      (* a resync may shorten a bit by sjw quanta *)
+      let quanta = if ours then after - sjw else 1 + before + after - sjw in
+      Option.map (fun q -> q * quanta) (shortest 2 quantum)
+  | Clocked_by { min_period; t_hold; _ } ->
+      (* each phase is at least p/2 - 1 cycles *)
+      let p = constant "Timing.clocked_by ~min_period:" min_period in
+      let h = constant "Timing.clocked_by ~t_hold:" t_hold in
+      Some (if ours then (p / 2) - 1 + h else p - 1)
   | Clocked { idle; t_low; t_high; t_hold; _ } ->
       (* A bit starts with the idle phase (t_low, or t_high with ~idle:high),
          and our data changes t_hold into it; we read as the other phase
-         starts. From the read, the next bit first needs the steps at its
-         data change (the other phase, then t_hold) if we send it, else at
-         its read (the other phase, then the idle phase; the clock stays
-         idle while the steps run). A longer t_hold only leaves more room,
-         so a run-time one without ~min counts as 0. *)
+         starts. From the read, the next bit is due after the other phase,
+         then t_hold if it is ours, else the idle phase (the clock stays
+         idle while the steps run). *)
       let idle_phase, other = if idle = High then (t_high, t_low) else (t_low, t_high) in
-      let then_ = if sending then Some (Option.value (minimum t_hold) ~default:0) else shortest 2 idle_phase in
+      let then_ = if ours then minimum t_hold else shortest 2 idle_phase in
       (match shortest 2 other, then_ with
       | Some a, Some b -> Some (a + b)
       | _ -> None)
   | Pulses { zero; one; read } -> (
-      (* Without ~read (nothing reads the line), a bit counts as read where
-         the symbols first differ. A run-time ~read counts at its ~min, as
-         the mli says, though a later read leaves less room; without a ~min
-         nothing bounds it, so this is unchecked. *)
+      (* without ~read, a bit is read where the symbols first differ *)
       let r = match read with Some t -> minimum t | None -> first_difference zero one in
       match symbol_length zero, symbol_length one, r with
-      | Some a, Some b, Some r -> Some (min a b - r)
+      | Some a, Some b, Some r -> Some (if ours then min a b - r else min a b)
       | _ -> None)
-  | Clocked_by { min_period = None; _ } -> None
+
+(* A bit's work, [cost] cycles, must end before the bit is due. *)
+let fits what cost room =
+  match room with
+  | None when cost > 0 -> err "%s: costs %d cycles, but a length of the line has no ~min to check it against" what cost
+  | Some s when cost >= s -> err "%s: costs %d cycles; the bit is due in %d" what cost s
+  | _ -> ()
 
 (* The ~else_ step lists in a frame. *)
 let rec elses n =
@@ -714,26 +753,35 @@ let same_line (a : line) (b : line) =
   wires a.tx = wires b.tx && wires a.rx = wires b.rx && a.timing = b.timing
   && a.idle = b.idle && a.bit_order = b.bit_order && a.coding = b.coding
 
-(* The longest run of steps between two timed steps; a build error where
-   a transfer continuing a grid would start late. *)
+(* A run [cost] cycles long (its drives [drove]) from transfer [x] to the
+   timed step [next]: where [next] continues [x]'s grid, a build error if
+   it drives the line, or if its work is not done before its first bit is
+   due. *)
+let grid x cost drove next =
+  match (x, next) with
+  | (Send (a, _) | Receive (a, _, _)), Some ((Send (b, f) | Receive (b, _, f)) as n) when same_line a b -> (
+      let sending = match n with Send _ -> true | _ -> false in
+      let what = if sending then "a send" else "a receive" in
+      if List.exists (fun p -> List.mem p (line_pins a)) drove then
+        err "%s continues a bit grid, but a drive comes before it, while the line is busy" what;
+      match first_ours ~sending f with
+      | Some ours -> fits (what ^ " continues a bit grid; the steps before it and its first bit's work") cost (room ~ours a)
+      | None -> ())
+  | _ -> ()
+
+(* The longest run of steps between two timed steps, and the costliest
+   step; a build error where a transfer continuing a grid would start
+   late. *)
 let longest body =
   let open Stdlib in
-  let worst = ref 0 in
+  let run = ref 0 and step = ref 0 in
+  let count ((r, s), _, _) = run := max !run r; step := max !step s in
   let from ctx x l =
     List.iter
-      (fun (c, drove, next) ->
-        worst := max !worst c;
-        match (x, next) with
-        | (Send (a, _) | Receive (a, _, _)), Some ((Send (b, _) | Receive (b, _, _)) as n) when same_line a b -> (
-            let what = match n with Send _ -> "a send" | _ -> "a receive" in
-            if List.exists (fun p -> List.mem p (line_pins a)) drove then
-              err "%s continues a bit grid, but a drive comes before it, while the line is busy" what;
-            match slack ~sending:(match n with Send _ -> true | _ -> false) a with
-            | Some s when c >= s ->
-                err "%s continues a bit grid, but the steps before it take up to %d cycles; its first bit needs them done in %d" what c s
-            | _ -> ())
-        | _ -> ())
-      (runs ctx 0 [] l)
+      (fun (((r, _), drove, next) as path) ->
+        count path;
+        grid x r drove next)
+      (runs ctx (0, 0) [] l)
   in
   let rec visit ((states, outer) as ctx) k = function
     | [] -> ()
@@ -750,15 +798,13 @@ let longest body =
             let ctx' = (inner, (states, k', []) :: outer) in
             List.iter (fun (_, b) -> visit ctx' [] b) inner;
             (* a state an ~on goes to starts a run too (it cuts off any transfer) *)
-            List.iter
-              (fun (_, s) -> List.iter (fun (c, _, _) -> worst := max !worst c) (runs ~seen:[ s ] ctx' 0 [] (List.assoc s inner)))
-              on
+            List.iter (fun (_, s) -> List.iter count (runs ~seen:[ s ] ctx' (0, 0) [] (List.assoc s inner))) on
         | _ -> ());
         visit ctx k rest
   in
-  List.iter (fun (c, _, _) -> worst := max !worst c) (runs ([], []) 0 [] body);
+  List.iter count (runs ([], []) (0, 0) [] body);
   visit ([], []) [] body;
-  !worst
+  (!run, !step)
 
 (* ---------------- Checking a process ---------------- *)
 
@@ -852,18 +898,27 @@ let rec until_last = function
 type ctx = {
   reads : bool; (* in a frame: this side reads the current item *)
   later : int list; (* in a frame: registers this side stores into later *)
-  budget : int option; (* in a frame: cycles for what is worked out inside the bit before *)
+  line : line option; (* in a frame: its line, whose room its work must fit; None where nothing is due *)
 }
 
-let outside = { reads = false; later = []; budget = None }
+let outside = { reads = false; later = []; line = None }
 
-(* Each item sees what the rest of the list stores later. *)
-let rec items check u c = function
+(* Each item sees what the rest of the list stores later, and [tweak]
+   sees the items before it. *)
+let rec items_after tweak check u c before = function
   | [] -> ()
   | x :: rest ->
       let later = List.concat_map (stored ~reads:c.reads) rest @ c.later in
-      check u { c with later } x;
-      items check u c rest
+      check u (tweak before { c with later }) x;
+      items_after tweak check u c (before @ [ x ]) rest
+
+let items check u c l = items_after (fun _ c -> c) check u c [] l
+
+(* In a [chars], an item that starts a character is worked out before
+   its start bit, which is never due. *)
+let char_items check u c l =
+  let starts before c = if lengths before = Some [ 0 ] then { c with line = None } else c in
+  items_after starts check u c [] l
 
 let transfer check u (l : line) f ~sending =
   let what = if sending then "send" else "receive" in
@@ -882,7 +937,7 @@ let transfer check u (l : line) f ~sending =
   | _ -> ());
   timing u l.timing;
   until_last f;
-  items check u { reads = not sending; later = []; budget = slack ~sending l } f
+  items check u { reads = not sending; later = []; line = Some l } f
 
 let rec check u c n =
   let transfer = transfer check u in
@@ -894,20 +949,21 @@ let rec check u c n =
       if not (jumps l) then err "%s ~else_ ends the transfer: end it with fail or goto" what;
       steps l)
   in
-  let framing what over else_ =
-    items c over;
+  let framing what check_over over else_ =
+    check_over over;
     match else_ with
     | None when c.reads -> err "%s is read here: give ~else_" what
     | Some e -> between ~runs:c.reads what e
     | None -> ()
   in
-  (* Worked out in a frame, inside the bit before, as in a step. *)
-  let costs what x extra =
+  (* Worked out in a frame, inside the bit before, as in a step: done
+     before the bit is due (Lines: due). The bit is ours if we do not
+     read it (nobody drives a skip). *)
+  let costs ?(ours = not c.reads) what x extra =
     let k = extra + ops x in
-    match c.budget with
-    | Some s when k >= s ->
-        err "%s %s: costs %d cycles, worked out inside the bit before; this line leaves %d" what (show x) k s
-    | _ -> ()
+    match c.line with
+    | Some l -> fits (Printf.sprintf "%s %s, worked out inside the bit before" what (show x)) k (room ~ours l)
+    | None -> ()
   in
   let uses what ~later x =
     expr u x;
@@ -929,7 +985,7 @@ let rec check u c n =
         Option.iter (write u "field ~into") into)
   | Expect (_, e) -> between ~runs:c.reads "expect" e
   | Reserved _ -> ()
-  | Skip n -> test "skip" ~later:c.later n
+  | Skip n -> costs ~ours:false "skip" n 0; uses "skip" ~later:c.later n
   | Stream { ch; words } ->
       add_chan u ch;
       if ch.to_host <> c.reads then err "stream %s: the reader pushes a to_host FIFO, the sender pops a from_host one" ch.chan_name;
@@ -948,8 +1004,8 @@ let rec check u c n =
       items { c with later = ok @ c.later } over
   | Stuffed { over; else_; value; _ } ->
       Option.iter (expr u) value;
-      framing "stuffed" over else_
-  | Chars { over; else_; _ } -> framing "chars" over else_
+      framing "stuffed" (items c) over else_
+  | Chars { over; else_; _ } -> framing "chars" (char_items check u c) over else_
   | By_receiver l ->
       if List.exists (exists_item (function Monitored _ | Arbitration _ -> true | _ -> false)) l then
         err "by_receiver: monitored and arbitration are for the transmitter's bits";
@@ -1202,8 +1258,9 @@ let summary (p : program) =
       list "params" (regs Param);
       list "results" (regs Result);
       list "FIFOs" (List.rev_map (fun (c : Ir.channel) -> (if c.to_host then "to_host " else "from_host ") ^ c.chan_name) u.chans);
-      pr "    longest run of steps: %d cycles\n"
-        (List.fold_left (fun m (t : transaction) -> max m (longest t.body)) 0 i.process.transactions);
+      let worst f = List.fold_left (fun m (t : transaction) -> max m (f (longest t.body))) 0 i.process.transactions in
+      pr "    longest run of steps: %d cycles\n" (worst fst);
+      pr "    costliest step: %d cycles\n" (worst snd);
       pr "    vars: %d; errors reaching the host: %d\n"
         (List.fold_left (fun s (k, _, _) -> if k = Var then s + 1 else s) 0 u.regs)
         u.errors)

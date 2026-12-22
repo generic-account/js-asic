@@ -101,15 +101,11 @@ let data_packet toggle len data =
         branch toggle [ reserved (pid_byte data1) ] ~else_:[ reserved (pid_byte data0) ];
         crc16 [ field data ~bits:(len @: zero 3) ] ] ]
 
-(* GAP: SE0 is a third line state; a line has one data pin and two
-   levels. So EOP is driven by hand after the send, from the end of its
-   last bit (a drive right after a send lands at its last read, mid-bit).
-   Smallest fix: let a drive right after a send land at the end of its
-   last bit, as v14 already does for side pins between grid transfers. *)
+(* EOP, driven by hand after the send; its first drives land as the send
+   releases the line, at the end of its last bit. *)
 let eop =
   seq
-    [ hold (cycles 20) (* the rest of the last bit *);
-      drive dp low;
+    [ drive dp low;
       drive dm low;
       hold (bit_times 2);
       drive dm high;

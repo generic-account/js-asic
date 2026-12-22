@@ -35,7 +35,7 @@ let%var byte = bits 8 and crc16 = bits 16 and address = bits 8 and fn = bits 8
 let%var n = bits 16 and rx_address = bits 8 and rx_fn = bits 8 and silence = bits 24
 let%var parity_ok = bits 1 and parity_bad = bits 1 and broken = bits 1 and waiting = bits 1
 
-let rtu = line ~tx ~rx ~bit_order:Lsb_first (Timing.period (cycles_of baud_divisor))
+let rtu = line ~tx ~rx ~bit_order:Lsb_first (Timing.period (cycles_of ~min:(cycles 4) baud_divisor))
 
 (* SL 6.2.2: 0x8005 in wire order gives the reflected 0xA001 CRC, low byte first.
    Keep the address and function for matching the reply. *)
@@ -119,7 +119,6 @@ let%transaction transact =
     drive de high;
     hold (us 1);
     send_request;
-    hold (cycles_of (srl baud_divisor 1)) (* remaining half of the last stop bit *);
     drive de low;
     waiting := vdd;
     branch (address ==:. 0) [ hold (cycles_of turnaround) ] (* broadcast, SL 2.4.1 *)

@@ -19,8 +19,9 @@
    that leaves its CRC7 as it is, since a leading 0 keeps a 0 register 0.
 
    CLK = 60 MHz / (2 x clk_half): 100..400 kHz for init (clk_half
-   75..300), then up to 15 MHz (clk_half 2), set by the host between
-   transactions. *)
+   75..300), then up to 3.75 MHz (clk_half 8), set by the host between
+   transactions. A command 15 cycles of steps after a response needs a
+   bit of at least 16 cycles; the check takes clk_half at its ~min. *)
 open Protodsl.Proto
 
 type sd_error =
@@ -40,7 +41,7 @@ let%pin cmd = inout (* pulled up on the board *)
 let%pin dat0 = input (* reads only; writing blocks would make it inout *)
 
 let%param clk_half = bits 9
-let sd_timing = Timing.clocked clk ~t_low:(cycles_of clk_half) ~t_high:(cycles_of clk_half) ~t_hold:(cycles 1)
+let sd_timing = Timing.clocked clk ~t_low:(cycles_of ~min:(cycles 8) clk_half) ~t_high:(cycles_of ~min:(cycles 8) clk_half) ~t_hold:(cycles 1)
 let sd_cmd = line ~tx:cmd ~rx:cmd sd_timing
 let sd_dat = line ~rx:dat0 sd_timing
 

@@ -49,7 +49,7 @@ let () =
   expect_error "drive lanes" (fun () -> drive (lanes [ tx; clk ]) low);
   expect_error "condition on lanes" (fun () -> is (lanes [ rx ]) low);
   expect_error "edge on lanes" (fun () -> rises (lanes [ rx ]));
-  expect_error "clock on lanes" (fun () -> Timing.clocked_by ~sample:Rise (lanes [ rx ]));
+  expect_error "clock on lanes" (fun () -> Timing.clocked_by ~sample:Rise ~min_period:(cycles 20) (lanes [ rx ]));
   expect_error "falling edge on lanes" (fun () -> falls (lanes [ rx ]));
   expect_error "clock is a lane" (fun () ->
       line ~tx:(lanes [ tx; clk ]) (Timing.clocked clk ~t_low:(cycles 4) ~t_high:(cycles 4) ~t_hold:(cycles 1)));
@@ -126,12 +126,12 @@ let () =
   expect_error "first sent field counts with the steps" (fun () ->
       proc "sl" [ send fast [ field v ]; v := w; send fast [ field (v +: w) ] ]);
   expect_error "field ~bits too slow for its bit" (fun () -> proc "sc" [ send fast [ field v ~bits:(n +: n +: n) ] ]);
-  expect_error "skip count too slow for its bit" (fun () -> proc "sk2" [ receive fast [ field v; skip (n +: n +: n) ] ]);
+  expect_error "skip count too slow for its bit" (fun () -> proc "sk2" [ receive fast [ field v; skip (n +: n +: n +: n +: n) ] ]);
   expect_error "multiply in a stable length" (fun () ->
       proc "ms" [ wait (stable (is rx high) ~for_:(cycles_of (v *: w))) ]);
   expect_error "stable length costs in a grid" (fun () ->
       proc "sg"
-        [ receive fast [ field v ]; branch (stable (is rx high) ~for_:(cycles_of (v +: w))) [ fail 0 ]; receive fast [ field w ] ]);
+        [ receive fast [ field v ]; branch (stable (is rx high) ~for_:(cycles_of (v +: w +: v +: w))) [ fail 0 ]; receive fast [ field w ] ]);
   expect_error "multiply in a state only ~on reaches" (fun () ->
       proc "on" [ machine 0 ~on:[ (ok, 1) ] (function 0 -> [ wait ok ] | _ -> [ v := (v *: w).:[7, 0]; hold (cycles 1) ]) ]);
   let lsb_first = line ~tx ~rx ~bit_order:Lsb_first (Timing.period (cycles 4)) in
@@ -154,6 +154,7 @@ let () =
   let report = summary (Declare.program "counts" (chip [ place process [] ])) in
   let lines = String.split_on_char '\n' report in
   assert (List.mem "    longest run of steps: 2 cycles" lines);
+  assert (List.mem "    costliest step: 1 cycles" lines);
   assert (List.exists (String.ends_with ~suffix:"errors reaching the host: 2") lines);
   ignore (proc "valid"
     [ wait ~elapsed:v (is rx low |: is rx high |: rises rx |: falls rx |: has_room bytes_out);
@@ -261,7 +262,7 @@ let () =
   expect_error "bit period under 4 cycles" (fun () -> Timing.period (ns 50));
   expect_error "clock is also the data pin" (fun () ->
       line ~tx:clk (Timing.clocked clk ~t_low:(ns 100) ~t_high:(ns 100) ~t_hold:(ns 10)));
-  expect_error "Manchester on a clocked line" (fun () -> line ~rx ~coding:Manchester (Timing.clocked_by ~sample:Rise bus));
+  expect_error "Manchester on a clocked line" (fun () -> line ~rx ~coding:Manchester (Timing.clocked_by ~sample:Rise ~min_period:(cycles 20) bus));
   (* programs *)
   let sender = proc "sender" [ send line_ [ field v ] ] in
   let other = proc "other" [ send line_ [ field w ] ] in
@@ -318,4 +319,25 @@ let () =
       Declare.program "s3"
         (chip ~share:[ (uo 0, custom (fun _ -> { value = msb v; enable = vdd })) ]
            [ place sender [ tx => uo 0 ] ]));
+  (* The timing model: runs, constants, and when a bit is due. *)
+  expect_error "drive twice in a run" (fun () -> proc "d2" [ drive tx high; drive tx low; hold (us 1) ]);
+  expect_error "clocked_by does not settle" (fun () -> Timing.clocked_by ~sample:Rise ~min_period:(cycles 6) rx);
+  expect_error "clocked_by run-time t_hold" (fun () ->
+      Timing.clocked_by ~sample:Rise ~min_period:(cycles 20) ~t_hold:(cycles_of n) rx);
+  expect_error "clocked_by run-time min_period" (fun () ->
+      Timing.clocked_by ~sample:Rise ~min_period:(cycles_of ~min:(cycles 20) v) rx);
+  expect_error "clocked run-time t_hold" (fun () ->
+      Timing.clocked clk ~t_low:(cycles 4) ~t_high:(cycles 4) ~t_hold:(cycles_of n));
+  expect_error "pulses run-time read" (fun () ->
+      Timing.pulses ~zero:pulse ~one:[ high, cycles 3; low, cycles 2 ] ~read:(cycles_of n) ());
+  let unbounded = line ~tx (Timing.period (cycles_of v)) in
+  expect_error "grid needs a ~min" (fun () -> proc "gn" [ send unbounded [ field v ]; v := w; send unbounded [ field v ] ]);
+  expect_error "frame test needs a ~min" (fun () -> proc "fn" [ send unbounded [ field v; branch (msb w) [ field w ] ] ]);
+  expect_error "by_receiver bit due at its change" (fun () ->
+      (* ours: the high phase and t_hold, 5; a receive's own bits have 8 *)
+      let l = line ~tx ~rx (Timing.clocked clk ~t_low:(cycles 4) ~t_high:(cycles 4) ~t_hold:(cycles 1)) in
+      proc "bc" [ receive l [ field v; by_receiver [ field (v +: w +: v +: w +: v +: w) ] ] ]);
+  expect_error "clocked_by: ours due P/2 - 1 + t_hold" (fun () ->
+      let l = line ~tx (Timing.clocked_by ~sample:Rise ~min_period:(cycles 20) rx) in
+      proc "cb" [ send l [ field v; field (v +: w +: v +: w +: v +: w +: v +: w +: v +: w) ] ]);
   if !failures > 0 then exit 1

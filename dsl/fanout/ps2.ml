@@ -81,7 +81,7 @@ let keyboard = function
           [ odd_parity ~ok:parity_ok [ field cmd ];
             expect vdd ~else_:[ goto Late_stop ] (* stop *);
             by_receiver [ reserved gnd ] (* ACK *) ];
-        release;
+        (* every path goes to Idle, whose release lands as this run ends *)
         branch (~:parity_ok) [ reply 0xFE ];
         push commands cmd;
         branch (cmd ==:. 0xFE) [ answer := last; answering := vdd; goto Idle ];
@@ -89,7 +89,7 @@ let keyboard = function
         reply 0xFA ]
   | Late_stop (* DATA still low at the stop bit: clock on until it is released *) ->
       [ receive from_pc [ expect gnd ~else_:[ goto Late_ack ] ]; goto Late_stop ]
-  | Late_ack -> [ receive from_pc [ by_receiver [ reserved gnd ] ]; release; reply 0xFE ]
+  | Late_ack -> [ receive from_pc [ by_receiver [ reserved gnd ] ]; reply 0xFE ]
 
 let%transaction serve = [ machine Idle ~on:[ (inhibited, Idle) ] keyboard ]
 

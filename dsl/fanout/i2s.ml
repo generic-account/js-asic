@@ -31,8 +31,9 @@ let%param padded = bits 1 (* 1: 32-bit slots; 0: 24-bit slots *)
 
 (* I2S "Serial data": the receiver latches on the rising (leading) edge;
    the transmitter may change on either edge, here t_hold after the fall. *)
-(* Allow 10 cycles from the last sample to the next change edge. *)
-let clock = Timing.clocked_by ~sample:Rise ~min_period:(cycles 20) sck
+(* Allow 10 cycles from the last sample to the next change: a phase of
+   at least 20/2 - 1, then t_hold. *)
+let clock = Timing.clocked_by ~sample:Rise ~t_hold:(cycles 1) ~min_period:(cycles 20) sck
 let rx_bus = line ~rx:sd_in clock
 let tx_bus = line ~tx:sd_out ~idle:low clock
 let padding = branch padded [ reserved (zero 8) ]

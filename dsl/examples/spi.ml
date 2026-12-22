@@ -21,7 +21,9 @@ let%transaction serve =
       | Command ->
           [ wait (falls cs_n);
             receive spi [ field cmd ];
-            branch (msb cmd) [ goto Read ] ~else_:[ goto Write ] ]
+            (* the first read byte goes out here: through goto Read it
+               would be due 3 cycles after the read, with 3 spent *)
+            branch (msb cmd) [ send spi [ stream read_data ]; goto Read ] ~else_:[ goto Write ] ]
       | Read -> [ send spi [ stream read_data ]; goto Read ]
       | Write -> [ receive spi [ field data ]; push writes (cmd @: data); goto Write ]) ]
 

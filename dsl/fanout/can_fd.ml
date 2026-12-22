@@ -175,15 +175,17 @@ let%transaction node =
       | Intermission ->
           [ receive can [ expect (ones 2) ~else_:[ goto Overload ] ];
             branch (passive &: transmitted) [ goto Suspended ];
-            (* About 55 cycles of steps from the 2nd bit's sample point to the
-               wait: bit 3 starts 120 cycles after it, so the wait is on time.
-               At 500 kbit/s bit 3 starts 30 cycles after it: the wait would
-               start 25 cycles late and see a SOF late, and nothing checks it. *)
+            (* The receive ends at the 2nd bit's sample point, with its after
+               segment (5 quanta, 120 cycles) to go; about 55 cycles of steps
+               come before the wait, so it starts in that segment, before bit
+               3, and its timeout is that segment and bit 3 (2 + 8 us). At
+               500 kbit/s the segment is 30 cycles: the wait would start 25
+               cycles into bit 3 and see a SOF late. *)
             branch pending [ load ];
-            wait (is can_rx low) ~timeout:(bit_times 1) ~else_:[ goto Idle ];
+            wait (is can_rx low) ~timeout:(us 10) ~else_:[ goto Idle ];
             branch pending [ goto Sending ];
             goto Receiving ]
-      | Suspended -> [ wait (is can_rx low) ~timeout:(bit_times 9) ~else_:[ goto Idle ]; goto Receiving ]
+      | Suspended -> [ wait (is can_rx low) ~timeout:(us 74) ~else_:[ goto Idle ]; goto Receiving ]
       | Recovering ->
           [ wait bus_idle;
             recovered := recovered +:. 1;

@@ -38,7 +38,7 @@ type line_timing =
   | Period of time
   | Quanta of { quantum : time; before : int; after : int; sjw : int } (* 1 sync quantum, then before, sample, after *)
   | Clocked of { clock : pin; idle : level; t_low : time; t_high : time; t_hold : time }
-  | Clocked_by of { clock : pin; sample : edge; t_hold : time; min_period : time option }
+  | Clocked_by of { clock : pin; sample : edge; t_hold : time; min_period : time }
   | Pulses of { zero : (level * time) list; one : (level * time) list; read : time option }
 
 type bit_order = Msb_first | Lsb_first
