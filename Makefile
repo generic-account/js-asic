@@ -18,8 +18,9 @@ test: $(VENV)
 	cd test && $(MAKE) clean && $(MAKE)
 	python -m cocotb_tools.check_results test/results.xml
 
-formal:
+formal: gen
 	cd formal && sby -f js_asic.sby
+	cd formal && sby -f host_spi.sby
 
 check: gen
 	@test -z "$$(git status --porcelain -- src)" || { git status --short -- src; echo "src/ is stale: run make gen and commit"; exit 1; }

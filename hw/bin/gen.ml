@@ -7,3 +7,11 @@ let () =
   let file = Filename.concat Sys.argv.(1) (Js_asic.Top.name ^ ".v") in
   Out_channel.with_open_text file (fun oc ->
     Rtl.output ~output_mode:(To_channel oc) Verilog circuit)
+
+module P = Js_asic.Host_spi_props
+module Props = Circuit.With_interface (P.I) (P.O)
+
+let () =
+  let circuit = Props.create_exn ~name:"host_spi_props" P.create in
+  Out_channel.with_open_text "formal/host_spi_props.v" (fun oc ->
+    Rtl.output ~output_mode:(To_channel oc) Verilog circuit)

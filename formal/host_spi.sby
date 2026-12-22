@@ -1,0 +1,14 @@
+[options]
+mode prove
+depth 8
+
+[engines]
+smtbmc bitwuzla
+
+[script]
+read -formal host_spi_props.v harness_host_spi.sv
+prep -top harness_host_spi
+
+[files]
+host_spi_props.v
+harness_host_spi.sv

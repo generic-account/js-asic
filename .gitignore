@@ -14,3 +14,4 @@ test/gate_level_netlist.v
 _build
 .venv
 formal/js_asic/
+formal/host_spi/
