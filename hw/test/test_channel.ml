@@ -40,6 +40,8 @@ module Tx = Test (Config)
 module Rx = Test (struct include Config let direction = Channel.To_host end)
 module Wide = Test (struct include Config let width = 16 end)
 module Wide_rx = Test (struct include Config let width = 16 let direction = Channel.To_host end)
+module Small_tx = Test (struct include Config let entries = 4 end)
+module Small_rx = Test (struct include Config let entries = 4 let direction = Channel.To_host end)
 
 let n r = Bits.to_int !r
 
@@ -77,17 +79,17 @@ let%expect_test "abort, immediate replay, commit a prefix, append while reading"
     0/0 00 |}]
 ;;
 
-let%expect_test "host preview, concurrent push wins port, refill and pop" =
+let%expect_test "host preview: a pop's fetch wins over a push, which waits in the queue" =
   let step, o = Rx.create () in
-  let show () = Stdio.printf "%d %d %02x\n" (n o.level) (n o.host_ready) (n o.bus.rdata) in
+  let show () = Stdio.printf "%d %02x %02x\n" (n o.level) (n o.data_out) (n o.bus.rdata) in
   step ~push:17 ();
+  step ();
   step ~push:34 ();
-  show ();
   step ();
   show ();
   step ~pop:true ~push:51 ();
   show ();
-  step ~addr:5 ();
+  step ();
   show ();
   step ~pop:true ();
   show ();
@@ -97,13 +99,12 @@ let%expect_test "host preview, concurrent push wins port, refill and pop" =
   step ~addr:5 ();
   show ();
   [%expect {|
-    2 1 11
-    2 1 11
-    2 0 11
-    2 1 00
-    1 1 22
-    0 0 33
-    0 0 04 |}]
+    2 11 11
+    2 22 11
+    2 22 22
+    1 33 22
+    0 00 33
+    0 00 02 |}]
 ;;
 
 let%expect_test "full, overflow, replay across wrap and empty underrun" =
@@ -116,7 +117,7 @@ let%expect_test "full, overflow, replay across wrap and empty underrun" =
     step ~addr:2 ();
     assert (n o.bus.rdata = 2);
     step ~addr:5 ();
-    assert (n o.bus.rdata = 2);
+    assert (n o.bus.rdata = 1);
     for pass = 0 to 1 do
       for k = 0 to 511 do
         assert (n o.data_out = byte k);
@@ -127,8 +128,8 @@ let%expect_test "full, overflow, replay across wrap and empty underrun" =
     done;
     step ~read:true ();
     step ~addr:5 ();
-    assert (n o.bus.rdata = 7);
-    step ~addr:5 ~write:6 ();
+    assert (n o.bus.rdata = 3);
+    step ~addr:5 ~write:3 ();
     step ~addr:4 ();
     assert (n o.bus.rdata = 2)
   done;
@@ -152,40 +153,116 @@ let%expect_test "16-bit words are atomic, low byte first" =
   [%expect {| |}]
 ;;
 
-let%expect_test "queued write survives read and rewind contention" =
+let%expect_test "breaking the contract: a write right after a write, with a fetch, is dropped" =
   let step, o = Tx.create () in
   for write = 1 to 5 do step ~write () done;
   step ~read:true ~write:99 ();
   assert (n o.level = 5 && n o.data_out = 2);
+  step ~addr:5 ();
+  assert (n o.bus.rdata = 1);
+  (* every other cycle is fine, whatever the engine does *)
+  step ~addr:5 ~write:1 ();
+  step ~write:99 ~read:true ();
+  step ~read:true ~rewind:true ();
+  step ~write:100 ~read:true ();
   step ~rewind:true ();
-  assert (n o.data_out = 1);
+  step ~write:101 ~read:true ();
+  step ~addr:5 ~rewind:true ();
+  assert (n o.bus.rdata = 0 && n o.level = 8);
   for k = 1 to 5 do
     assert (n o.data_out = k);
     step ~read:true ()
   done;
-  step ~commit:true ();
-  step ~addr:5 ();
-  assert (n o.bus.rdata = 3);
+  List.iter [ 99; 100; 101 ] ~f:(fun k ->
+    assert (n o.data_out = k);
+    step ~read:true ());
   [%expect {| |}]
 ;;
 
-let%expect_test "engine pushes uninterrupted until full, then host drains" =
+let%expect_test "engine pushes every cycle until full, then the host drains every cycle" =
   let step, o = Rx.create () in
-  step ~push:0 ();
-  step ~push:1 ();
-  step ~push:2 ~pop:true ();
-  for k = 3 to 512 do
-    assert (n o.host_ready = 0);
-    step ~push:(k land 255) ()
-  done;
+  for k = 0 to 511 do step ~push:(k land 255) () done;
   assert (n o.room = 0);
   step ~push:99 ();
   step ~addr:5 ();
-  assert (n o.bus.rdata = 3);
-  for k = 1 to 512 do
+  assert (n o.bus.rdata = 1);
+  for k = 0 to 511 do
     step ~pop:true ();
     assert (n o.bus.rdata = k land 255)
   done;
   assert (n o.level = 0);
   [%expect {| |}]
+;;
+
+(* Random runs that keep the contract, against a model, on 8-word rings:
+   writes and takes at most every other cycle. *)
+let capacity = 8
+
+let%expect_test "From_host, contract kept: no errors but misuse, data in order" =
+  let step, o = Small_tx.create () in
+  let rand = Random.State.make [| 7 |] in
+  let words = Queue.create () in
+  let head = ref 0 and cursor = ref 0 and tail = ref 0 in
+  let wrote = ref false and took = ref false in
+  let overflow = ref false and underrun = ref false and errors = ref 0 in
+  let status = ref false and flags = ref 0 in
+  for _ = 1 to 20000 do
+    let level = !tail - !head and unread = !tail - !cursor in
+    assert (n o.level = level && n o.available = unread);
+    assert (n o.data_out = if unread > 0 then Queue.get words (!cursor - !head) else 0);
+    if !status then assert (n o.bus.rdata = !flags);
+    flags := Bool.to_int !overflow + (2 * Bool.to_int !underrun);
+    let write = (not !wrote) && Random.State.int rand 3 = 0 in
+    let rewind = Random.State.int rand 8 = 0 in
+    let read = ((not !took) || rewind) && Random.State.int rand 2 = 0 in
+    let commit = Random.State.int rand 6 = 0 in
+    let clear_flags = (not write) && Random.State.int rand 50 = 0 in
+    status := (not write) && not clear_flags;
+    let data = Random.State.int rand 256 in
+    if clear_flags then (overflow := false; underrun := false);
+    if write && level = capacity then (overflow := true; Int.incr errors);
+    if read && unread = 0 && not rewind then (underrun := true; Int.incr errors);
+    let take = read && unread > 0 in
+    let next = if rewind then !head else !cursor + Bool.to_int take in
+    if commit && not rewind
+    then (
+      for _ = !head + 1 to next do ignore (Queue.dequeue_exn words : int) done;
+      head := next);
+    cursor := next;
+    if write && level < capacity then (Queue.enqueue words data; Int.incr tail);
+    wrote := write;
+    took := take && not rewind;
+    step ~read ~commit ~rewind
+      ?write:(if write then Some data else if clear_flags then Some 3 else None)
+      ~addr:(if write then 0 else 5) ()
+  done;
+  Stdio.printf "%d words, %d misuse errors\n" !tail !errors;
+  [%expect {| 3734 words, 1471 misuse errors |}]
+;;
+
+let%expect_test "To_host, contract kept: the next byte shows the cycle after a pop" =
+  let step, o = Small_rx.create () in
+  let rand = Random.State.make [| 11 |] in
+  let words = Queue.create () in
+  let pushed = ref false and popped = ref false and preview = ref None in
+  let count = ref 0 in
+  for _ = 1 to 20000 do
+    (match !preview with
+     | Some b -> assert (n o.bus.rdata = b)
+     | None -> ());
+    let level = Queue.length words in
+    assert (n o.level = level);
+    assert (n o.data_out = Option.value (Queue.peek words) ~default:0);
+    let push = (not !pushed) && Random.State.int rand 3 > 0 in
+    let pop = (not !popped) && Random.State.int rand 2 = 0 in
+    let data = Random.State.int rand 256 in
+    preview := Some (Option.value (Queue.peek words) ~default:0);
+    if pop && level > 0 then (ignore (Queue.dequeue_exn words : int); Int.incr count);
+    if push && level < capacity then Queue.enqueue words data;
+    pushed := push;
+    popped := pop;
+    step ?push:(if push then Some data else None) ~pop ()
+  done;
+  Stdio.printf "%d bytes read\n" !count;
+  [%expect {| 6741 bytes read |}]
 ;;
