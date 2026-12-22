@@ -6,7 +6,7 @@ export PATH := $(CURDIR)/$(VENV)/bin:$(PATH):$(HOME)/.local/opt/oss-cad-suite/bi
 
 gen:
 	dune build --root hw
-	hw/_build/default/bin/gen.exe src
+	hw/_build/default/bin/gen.exe src formal
 
 $(VENV): test/requirements.txt
 	uv venv -q --allow-existing $(VENV)
@@ -18,9 +18,9 @@ test: $(VENV)
 	cd test && $(MAKE) clean && $(MAKE)
 	python -m cocotb_tools.check_results test/results.xml
 
-formal: gen
-	cd formal && sby -f js_asic.sby
-	cd formal && sby -f host_spi.sby
+# the block proofs read formal/<block>_props.v and harness_<block>.sv: run make gen first
+formal:
+	cd formal && for f in *.sby; do sby -f $$f || exit 1; done
 
 check: gen
 	@test -z "$$(git status --porcelain -- src)" || { git status --short -- src; echo "src/ is stale: run make gen and commit"; exit 1; }

@@ -1,0 +1,16 @@
+# Properties of hw/src/crc.ml (see hw/src/crc_props.ml).
+# crc_props.v and harness_crc.sv are written by hw/bin/gen.ml (make gen).
+[options]
+mode prove
+
+[engines]
+smtbmc bitwuzla
+
+[script]
+read -formal crc_props.v
+read -formal harness_crc.sv
+prep -top harness_crc
+
+[files]
+crc_props.v
+harness_crc.sv

@@ -3,6 +3,7 @@
 open! Base
 open Hardcaml
 open Signal
+let name = "host_spi_props"
 module I = Host_spi.I
 module O = struct
   type 'a t = { ok : 'a } [@@deriving hardcaml]

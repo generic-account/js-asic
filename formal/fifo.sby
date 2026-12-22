@@ -1,0 +1,16 @@
+# Properties of hw/src/fifo.ml (see hw/src/fifo_props.ml).
+# fifo_props.v and harness_fifo.sv are written by hw/bin/gen.ml (make gen).
+[options]
+mode prove
+
+[engines]
+smtbmc bitwuzla
+
+[script]
+read -formal fifo_props.v
+read -formal harness_fifo.sv
+prep -top harness_fifo
+
+[files]
+fifo_props.v
+harness_fifo.sv

@@ -15,3 +15,9 @@ _build
 .venv
 formal/js_asic/
 formal/host_spi/
+formal/fifo/
+formal/crc/
+formal/pin_share/
+# written by hw/bin/gen.ml (make gen)
+formal/*_props.v
+formal/harness_*.sv

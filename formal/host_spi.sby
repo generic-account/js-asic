@@ -1,12 +1,14 @@
+# Properties of hw/src/host_spi.ml (see hw/src/host_spi_props.ml).
+# host_spi_props.v and harness_host_spi.sv are written by hw/bin/gen.ml (make gen).
 [options]
 mode prove
-depth 8
 
 [engines]
 smtbmc bitwuzla
 
 [script]
-read -formal host_spi_props.v harness_host_spi.sv
+read -formal host_spi_props.v
+read -formal harness_host_spi.sv
 prep -top harness_host_spi
 
 [files]

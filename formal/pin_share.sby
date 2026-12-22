@@ -1,0 +1,16 @@
+# Properties of hw/src/pin_share.ml (see hw/src/pin_share_props.ml).
+# pin_share_props.v and harness_pin_share.sv are written by hw/bin/gen.ml (make gen).
+[options]
+mode prove
+
+[engines]
+smtbmc bitwuzla
+
+[script]
+read -formal pin_share_props.v
+read -formal harness_pin_share.sv
+prep -top harness_pin_share
+
+[files]
+pin_share_props.v
+harness_pin_share.sv

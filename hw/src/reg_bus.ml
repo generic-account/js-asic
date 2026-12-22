@@ -1,6 +1,19 @@
-(* Byte bus. The slave accepts write/wdata or read at addr on the strobe
-   edge. rdata is valid in the following cycle. For Host_spi, also preview
-   the addressed value each cycle without side effects (see host_spi.ml). *)
+(* Register bus: the host's view of every block's configuration.
+
+   Master -> slave:
+     addr   byte address
+     wdata  byte to write
+     write  one-cycle strobe: write [wdata] at [addr]
+     read   one-cycle strobe: the byte at [addr] is taken (a FIFO pops)
+   Slave -> master:
+     rdata  the byte at [addr], shown in the cycle after [addr] is
+            presented, whether or not [read] is set, and with no side
+            effect; only [read] has one. (The SPI host port must fetch a
+            byte before it knows the host will clock it out.)
+
+   One byte per strobe. A block has a [base] address parameter and decodes
+   its own range; outside it, writes do nothing and reads give 0 (so the
+   rdata of several blocks can be ORed). *)
 open! Base
 
 module Master = struct
