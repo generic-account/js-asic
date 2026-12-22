@@ -26,7 +26,7 @@ let carrier_lost = stable (is rd high) ~for_:(ns 200) |: stable (is rd low) ~for
    tx_length and tx_bytes and starts it again. *)
 type tx_error = Bad_length | Excessive_collisions
 
-let%from_host tx_length = bits 16 and tx_bytes = bits 8 ~depth:2048
+let%from_host tx_length = bits 16 and tx_bytes = bits 8 ~depth:2032 (* with tx_length, a full engine's 2048 entries *)
 let%param seed = bits 16 (* not 0; different on every node, e.g. from the MAC address *)
 let%var length = bits 16 and collided = bits 1 and attempts = bits 5 and mask = bits 10 and random = bits 16
 let%var slots = bits 10 and elapsed = bits 10

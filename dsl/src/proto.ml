@@ -2,20 +2,13 @@ open Ir
 
 let err fmt = Printf.ksprintf invalid_arg fmt
 
-(* ---------------- Engine limits (proto.mli: Engine limits) ---------------- *)
+(* ---------------- Engine limits: chip.ml (proto.mli: Engine limits) ---------------- *)
 
-let max_words = 32 (* 16-bit register words: params, results and multi-bit vars, each whole words *)
-let max_flags = 32 (* 1-bit vars *)
-let max_lines = 3
-let max_crc_configs = 2 (* CRCs wider than 1 bit: width, poly, init, xor_out *)
-let max_inputs = 4 (* inputs of one watched condition *)
-let max_slots = 8 (* watched conditions that combine inputs *)
-let max_on = 4 (* ~on entries *)
-let max_timers = 6 (* stable timers *)
-let max_timer_bits = 32 (* a stable's length *)
-let fifo_entries = 16 (* 16-bit entries in an engine's FIFO; a deeper one uses the frame buffer *)
-let latency_in = 2 (* a pin is seen this late (synchronisers) *)
-let latency_out = 1 (* a drive reaches the pin this late (pin sharing registers outputs) *)
+module Chip = Chip
+
+let max_inputs = Chip.inputs
+let latency_in = Chip.latency_in
+let latency_out = Chip.latency_out
 
 (* ---------------- Expressions: Hardcaml's Comb.Make over the IR ---------------- *)
 
@@ -199,10 +192,6 @@ let watched what c =
 let stable c ~for_ =
   watched "stable" c;
   at_least 1 "stable ~for_" for_;
-  (match for_ with
-  | Cycles k when k >= 1 lsl max_timer_bits -> err "stable ~for_: %d cycles; a timer counts %d bits" k max_timer_bits
-  | Cycles_of (x, _) when width x > max_timer_bits -> err "stable ~for_: a %d-bit length; a timer counts %d bits" (width x) max_timer_bits
-  | _ -> ());
   mk (Stable (c, for_)) 1
 
 type 'dir channel = Ir.channel
@@ -232,18 +221,21 @@ type no_machine = |
 
 let flat = List.concat
 
-(* The nodes directly inside [n]. *)
-let inside = function
-  | Expect (_, l) | By_receiver l | Wait (_, _, _, l) | Crc { over = l; _ } -> l
-  | Stuffed { over; else_; _ } | Chars { over; else_; _ } -> over @ Option.value else_ ~default:[]
-  | Stream { else_ = Some l; _ } -> l
-  | Receive (_, Some { else_; _ }, f) -> f @ else_
-  | Monitored { over; else_ } -> over @ else_
-  | Arbitration { over; _ } -> over
-  | Branch (_, a, b) -> a @ b
-  | Send (_, f) | Receive (_, None, f) -> f
-  | Machine { states; _ } -> List.concat_map snd states
+(* The lists of nodes directly inside [n]: frames, ~else_ steps, branch arms, states. *)
+let arms = function
+  | Expect (_, l) | By_receiver l | Wait (_, _, _, l) | Crc { over = l; _ } -> [ l ]
+  | Stuffed { over; else_; _ } | Chars { over; else_; _ } -> over :: Option.to_list else_
+  | Stream { else_ = Some l; _ } -> [ l ]
+  | Receive (_, Some { else_; _ }, f) -> [ f; else_ ]
+  | Monitored { over; else_ } -> [ over; else_ ]
+  | Arbitration { over; _ } -> [ over ]
+  | Branch (_, a, b) -> [ a; b ]
+  | Send (_, f) | Receive (_, None, f) -> [ f ]
+  | Machine { states; _ } -> List.map snd states
   | _ -> []
+
+(* The nodes directly inside [n]. *)
+let inside n = List.concat (arms n)
 
 (* The frame items directly inside an item (not its ~else_ steps). *)
 let sub_items = function
@@ -416,7 +408,8 @@ let has_skip = exists_item (function Skip _ -> true | _ -> false)
 
 let crc ?(init = 0) ?(xor_out = 0) ?ok ?reg ~width ~poly over =
   let over = flat over in
-  if width < 1 || width > 32 then err "crc ~width:%d: 1..32" width;
+  let widest = Chip.largest (fun c -> c.Chip.crc_bits) in
+  if width < 1 || width > widest then err "crc ~width:%d: 1..%d" width widest;
   if poly = 0 then err "crc ~poly:0";
   if over = [] then err "crc over nothing";
   if List.exists has_skip over then err "crc over a skip: nobody drives those bits";
@@ -872,7 +865,7 @@ let reads_end x =
   | _ -> false
 
 (* A bit's work, [cost] cycles, must end before the bit is due. *)
-let fits what cost room =
+let in_time what cost room =
   match room with
   | None when cost > 0 -> err "%s: costs %d cycles, but a length of the line has no ~min to check it against" what cost
   | Some s when cost >= s -> err "%s: costs %d cycles; the bit is due in %d" what cost s
@@ -907,7 +900,7 @@ let grid x cost drove next =
       let timed = times_reads ~send:(match x with Send _ -> true | _ -> false) a in
       match first_ours ~sending f with
       | Some ours ->
-          fits (what ^ " continues a bit grid; the steps before it and its first bit's work") cost
+          in_time (what ^ " continues a bit grid; the steps before it and its first bit's work") cost
             (room_after ~timed ~read:(reads_end x) ~ours a)
       | None -> ())
   | _ -> ()
@@ -966,6 +959,8 @@ type uses = {
   mutable errors : int; (* distinct errors that can reach the host *)
   mutable fails : Errors.t; (* those of the transaction being checked *)
   mutable timers : Ir.expr list; (* distinct stable conditions *)
+  mutable steps : time list; (* hold and wait ~timeout lengths: the step timer's *)
+  mutable elapsed : int; (* the widest wait ~elapsed *)
   mutable slots : Ir.expr list; (* distinct watched conditions that combine inputs *)
   mutable ons : Ir.node list; (* distinct machines with an ~on *)
   mutable lines : line list;
@@ -1151,13 +1146,13 @@ let rec check u c n =
      its fall for its reader. *)
   let costs ?(ours = not c.reads) what x extra =
     let k = extra + ops x in
-    let fits l ~ours =
-      fits (Printf.sprintf "%s %s, worked out inside the bit before" what (show x)) k
+    let in_time l ~ours =
+      in_time (Printf.sprintf "%s %s, worked out inside the bit before" what (show x)) k
         (room_after ~timed:c.timed ~read:c.read ~ours l)
     in
     match c.line with
-    | Some l when c.at <> Some [ 0 ] -> fits l ~ours
-    | Some l when c.reads -> fits l ~ours:true
+    | Some l when c.at <> Some [ 0 ] -> in_time l ~ours
+    | Some l when c.reads -> in_time l ~ours:true
     | _ -> ()
   in
   let uses what ~later x =
@@ -1237,12 +1232,12 @@ let rec check u c n =
       Option.iter (fun h -> Option.iter (expr u) h.within; steps h.else_) h
   | Drive (p, _) -> add_pin u p
   | Assign (dst, x) -> write u ":=" dst; expr u x
-  | Hold t -> time u t
+  | Hold t -> u.steps <- t :: u.steps; time u t
   | Wait (x, t, elapsed, e) ->
       add_condition u x;
       expr u x;
-      Option.iter (time u) t;
-      Option.iter (write u "wait ~elapsed") elapsed;
+      Option.iter (fun t -> u.steps <- t :: u.steps; time u t) t;
+      Option.iter (fun d -> u.elapsed <- max u.elapsed (width d); write u "wait ~elapsed" d) elapsed;
       steps e
   | Fail e -> u.fails <- Errors.add e u.fails
   | Goto _ -> ()
@@ -1255,7 +1250,7 @@ let rec check u c n =
   | Push (ch, x) -> add_chan u ch; expr u x
 
 let uses_of (p : process) =
-  let u = { pins = []; reads = []; regs = []; chans = []; errors = 0; fails = Errors.empty; timers = []; slots = []; ons = []; lines = []; crcs = [] } in
+  let u = { pins = []; reads = []; regs = []; chans = []; errors = 0; fails = Errors.empty; timers = []; steps = []; elapsed = 0; slots = []; ons = []; lines = []; crcs = [] } in
   List.iter
     (fun (t : transaction) ->
       u.fails <- Errors.empty;
@@ -1269,6 +1264,108 @@ let uses_of (p : process) =
 let registers u =
   let flags, words = List.partition (fun (k, _, _, w) -> k = Var && w = 1) u.regs in
   (List.fold_left (fun s (_, _, _, w) -> s + chunks w) 0 words, List.length flags)
+
+(* ---------------- Needs: what a process asks of an engine ---------------- *)
+
+(* Bits to count to [k]. *)
+let rec bits_for k = if k <= 0 then 0 else 1 + bits_for (k lsr 1)
+
+(* Bits to count a length: a constant's, or a run-time one's width (or its ~min's). *)
+let rec time_bits = function
+  | Cycles k -> bits_for k
+  | Cycles_of (x, bound) -> max (width x) (Option.fold ~none:0 ~some:time_bits bound)
+
+let time_ops t = List.fold_left (fun k x -> k + ops x) 0 (time_exprs t)
+
+(* Program words for an expected or reserved constant: one PATTERN word if
+   it repeats with a period of at most 16 bits, else one per 16 bits. *)
+let constant_words x =
+  let periodic b p = String.length b > p && Seq.for_all (fun i -> b.[i] = b.[i - p]) (Seq.init (String.length b - p) (fun i -> i + p)) in
+  match x.e with
+  | Const b when List.exists (periodic b) (List.init 16 succ) -> 1
+  | _ -> chunks (width x)
+
+(* Program words: an ESTIMATE from the IR (the sizing study's method, section
+   1) until the microcode compiler exists. One word per cycle of ALU work
+   (as the step costs count it), per 16 bits of a field or constant (a
+   periodic constant is one PATTERN word), per timed step and per item that
+   frames others; gotos, fails and drives fold
+   into the words beside them; a piece of 4 or more words met again (a
+   machine or helper built twice) is one CALL. It runs high (the study
+   found up to 2x hand counts). *)
+let program_words (p : process) =
+  let seen = Hashtbl.create 64 in
+  let opt f = Option.fold ~none:0 ~some:f in
+  let line_ops (l : line) = List.fold_left (fun k t -> k + time_ops t) 0 (timing_times l.timing) in
+  let own = function
+    | Field { x; bits; _ } -> chunks (width x) + ops x + opt ops bits
+    | Expect (x, _) | Reserved x -> constant_words x
+    | Skip n -> 1 + ops n
+    | Stream { words; count; _ } -> 1 + opt ops words + opt stores count
+    | Crc _ | Stuffed _ | Chars _ | Monitored _ | Arbitration _ -> 1
+    | Branch (c, _, _) -> 1 + ops c
+    | Send (l, _) -> 1 + line_ops l
+    | Receive (l, h, _) -> 1 + line_ops l + opt (fun h -> 1 + opt ops h.within) h
+    | Assign (d, x) -> stores d + ops x
+    | Hold t -> 1 + time_ops t
+    | Wait (c, t, e, _) -> 1 + timer_ops c + opt time_ops t + opt stores e
+    | Pop (_, d) -> stores d
+    | Push (_, x) -> chunks (width x) + ops x
+    | By_receiver _ | Drive _ | Goto _ | Fail _ | Machine _ -> 0
+  in
+  (* [k] words of a node or list: one CALL if it is 4 or more, met before *)
+  let call key k = if k >= 4 && Hashtbl.mem seen key then 1 else (Hashtbl.replace seen key (); k) in
+  let rec words l =
+    let node n = call (`Node n) (own n + List.fold_left (fun s a -> s + words a) 0 (arms n)) in
+    call (`List l) (List.fold_left (fun s n -> s + node n) 0 l)
+  in
+  List.fold_left (fun s (t : transaction) -> s + words t.body) 0 p.transactions
+
+(* A process's needs, in an engine class's terms (named for the process). *)
+type needs = Chip.engine_class
+
+let needs (p : process) : needs =
+  let u = uses_of p in
+  let words, flags = registers u in
+  let most f l = List.fold_left (fun m x -> max m (f x)) 0 l in
+  let stable x = match x.e with Stable (_, t) -> time_bits t | _ -> 0 in
+  let on_entries n = match n with Machine { on; _ } -> List.length on | _ -> 0 in
+  {
+    Chip.name = p.p_name;
+    count = 1;
+    rf_words = words + Chip.temps + chunks flags;
+    flags;
+    stables = List.length u.timers;
+    stable_bits = most stable u.timers;
+    slots = List.length u.slots;
+    on_entries = List.fold_left (fun s n -> s + on_entries n) 0 u.ons;
+    lines = List.length u.lines;
+    timer_bits = most time_bits u.steps;
+    elapsed_bits = u.elapsed;
+    crc_bits = most (fun (w, _, _, _) -> w) u.crcs;
+    crc_configs = List.length u.crcs;
+    channels = List.length u.chans;
+    channel_entries = List.fold_left (fun s (c : Ir.channel) -> s + c.chan_depth) 0 u.chans;
+    program_words = program_words p;
+    local_pins = List.length u.pins;
+  }
+
+(* Each limit of [c] that [n] breaks. *)
+let fits (c : Chip.engine_class) (n : needs) =
+  List.filter_map
+    (fun ((what, limit), (_, need)) -> if need > limit then Some (Printf.sprintf "%s %d > %d" what need limit) else None)
+    (List.combine (Chip.limits c) (Chip.limits n))
+
+(* Per class that [n] does not fit, the limits it breaks. *)
+let broken (classes : Chip.chip) n =
+  String.concat "; "
+    (List.filter_map
+       (fun (c : Chip.engine_class) ->
+         match fits c n with [] -> None | l -> Some (c.Chip.name ^ ": " ^ String.concat ", " l))
+       classes)
+
+let show_needs (n : needs) =
+  String.concat ", " (List.map (fun (what, k) -> Printf.sprintf "%s %d" what k) (Chip.limits n))
 
 (* ---------------- Programs ---------------- *)
 
@@ -1293,9 +1390,9 @@ type copy = Ir.copy
 
 let copy ?(inverted = false) ~from pin = { pin; from; inverted }
 
-type chip = { instances : instance list; copies : copy list }
+type chip = { instances : instance list; copies : copy list; engines : Chip.chip }
 
-let chip ?(copies = []) instances = { instances; copies }
+let chip ?(engines = Chip.default) ?(copies = []) instances = { instances; copies; engines }
 let same_pin (p : Ir.pin) (q : Ir.pin) = p.pin_id = q.pin_id
 
 let kind_name = function
@@ -1305,7 +1402,7 @@ let kind_name = function
   | Inout -> "inout"
   | Lanes _ -> "lanes"
 
-let place (p : process) pins =
+let place ?on (p : process) pins =
   let u = uses_of p in
   List.iter
     (fun pn ->
@@ -1327,7 +1424,7 @@ let place (p : process) pins =
       | (Open_drain | Inout), Uo _ -> () (* only where the pin copies another: see program *)
       | _ -> err "place %s: %s (%s) cannot go on %s, an input" p.p_name pn.pin_name (kind_name pn.kind) (phys_name x))
     pins;
-  { i_name = p.p_name; process = p; pins }
+  { i_name = p.p_name; process = p; pins; on }
 
 (* Things a process owns, by id: no other process may use them. *)
 let owned what (items : instance -> (int * string) list) instances =
@@ -1391,7 +1488,49 @@ let check_copy who instances copies (c : copy) =
           (who [ d ]))
     (drivers instances c.pin)
 
-let program name { instances; copies } =
+let chip_name (engines : Chip.chip) =
+  String.concat " + " (List.map (fun (c : Chip.engine_class) -> Printf.sprintf "%d %s" c.count c.name) engines)
+
+(* Each instance goes on an engine: of the class [place ~on] names, else of
+   the first class in the chip's order that it fits and has one free. Pinned
+   instances go first, so the others do not take their engines. Gives each
+   instance's name with its class's. *)
+let assign prog (engines : Chip.chip) (instances : instance list) =
+  let names = List.map (fun (c : Chip.engine_class) -> c.name) engines in
+  if List.length (List.sort_uniq compare names) <> List.length names then
+    err "program %s: two engine classes named alike in %s" prog (chip_name engines);
+  let taken = Hashtbl.create 8 in (* class name -> the instances on its engines *)
+  let on_it (c : Chip.engine_class) = List.rev (Hashtbl.find_all taken c.name) in
+  let free (c : Chip.engine_class) = List.length (on_it c) < c.count in
+  let why n (c : Chip.engine_class) =
+    match fits c n with
+    | [] -> Printf.sprintf "%s: its %d taken (%s)" c.name c.count (String.concat ", " (on_it c))
+    | l -> c.name ^ ": " ^ String.concat ", " l
+  in
+  let put (i : instance) =
+    let n = needs i.process in
+    let classes =
+      match i.on with
+      | None -> engines
+      | Some k -> (
+          match List.filter (fun (c : Chip.engine_class) -> c.name = k) engines with
+          | [] -> err "program %s: %s is placed ~on:%S, and the chip (%s) has none" prog i.i_name k (chip_name engines)
+          | l -> l)
+    in
+    match List.find_opt (fun c -> free c && fits c n = []) classes with
+    | Some c ->
+        Hashtbl.add taken c.name i.i_name;
+        (i.i_name, c.name)
+    | None ->
+        err "program %s: %s fits no free engine of the chip (%s): %s" prog i.i_name (chip_name engines)
+          (String.concat "; " (List.map (why n) classes))
+  in
+  let pinned, others = List.partition (fun (i : instance) -> i.on <> None) instances in
+  let first = List.map put pinned in
+  let placed = first @ List.map put others in
+  List.map (fun (i : instance) -> (i.i_name, List.assoc i.i_name placed)) instances
+
+let program name { instances; copies; engines } =
   List.iteri
     (fun k (i : instance) ->
       if List.exists (fun j -> j == i) (List.filteri (fun j _ -> j < k) instances) then
@@ -1422,7 +1561,8 @@ let program name { instances; copies } =
     all_phys;
   List.iter (check_copy who instances copies) copies;
   let instances = List.map (fun (i : instance) -> { i with i_name = name_of i }) instances in
-  { prog_name = name; instances; copies }
+  let placed = assign name engines instances in
+  { prog_name = name; instances; copies; engines; placed }
 
 (* ---------------- Declarations ---------------- *)
 
@@ -1438,7 +1578,7 @@ module Declare = struct
   let result = register Result
   let var = register Var
   let chan to_host name w =
-    let ch = { chan_name = name; chan_id = fresh (); chan_width = w.n; chan_depth = Option.value w.depth ~default:fifo_entries; to_host } in
+    let ch = { chan_name = name; chan_id = fresh (); chan_width = w.n; chan_depth = Option.value w.depth ~default:Chip.fifo_depth; to_host } in
     if words_held ch = 0 then
       err "%s: a %d-bit word takes %d entries of 16 bits; ~depth:%d holds none" name w.n (chunks w.n) ch.chan_depth;
     ch
@@ -1451,17 +1591,8 @@ module Declare = struct
 
   let process name ts =
     let p = { p_name = name; transactions = ts } in
-    let u = uses_of p in
-    let limit what n max = if n > max then err "process %s: %d %s; an engine has %d" name n what max in
-    let words, flags = registers u in
-    limit "16-bit words of params, results and multi-bit vars" words max_words;
-    limit "1-bit vars" flags max_flags;
-    limit "lines" (List.length u.lines) max_lines;
-    limit "CRC configurations" (List.length u.crcs) max_crc_configs;
-    limit "watched conditions that combine inputs" (List.length u.slots) max_slots;
-    let entries s = function Machine { on; _ } -> s + List.length on | _ -> s in
-    limit "~on entries" (List.fold_left entries 0 u.ons) max_on;
-    limit "stable timers" (List.length u.timers) max_timers;
+    let n = needs p in
+    if List.for_all (fun c -> fits c n <> []) Chip.classes then err "process %s fits no engine class: %s" name (broken Chip.classes n);
     p
 
   let program = program
@@ -1472,20 +1603,21 @@ let ir p = p
 let summary (p : program) =
   let b = Buffer.create 256 in
   let pr fmt = Printf.bprintf b fmt in
-  pr "program %s: %d engine(s)\n" p.prog_name (List.length p.instances);
+  pr "program %s: %d engine(s), on a chip of %s\n" p.prog_name (List.length p.instances) (chip_name p.engines);
   List.iter
     (fun (i : instance) ->
       let u = uses_of i.process in
       let regs k = List.rev (List.filter_map (fun (k', n, _, _) -> if k = k' then Some n else None) u.regs) in
-      pr "  %s: %s\n" i.i_name
+      pr "  %s (on %s%s): %s\n" i.i_name (List.assoc i.i_name p.placed) (if i.on <> None then ", as placed" else "")
         (String.concat ", " (List.map (fun ((p : Ir.pin), x) -> p.pin_name ^ " => " ^ phys_name x) i.pins));
+      pr "    needs: %s\n" (show_needs (needs i.process));
       pr "    transactions: %s\n" (String.concat ", " (List.map (fun (t : transaction) -> t.t_name) i.process.transactions));
       let list name l = if l <> [] then pr "    %s: %s\n" name (String.concat ", " l) in
       list "params" (regs Param);
       list "results" (regs Result);
       let fifo (c : Ir.channel) =
         (if c.to_host then "to_host " else "from_host ") ^ c.chan_name
-        ^ if c.chan_depth > fifo_entries then Printf.sprintf " (%d entries: the frame buffer)" c.chan_depth else ""
+        ^ if c.chan_depth <> Chip.fifo_depth then Printf.sprintf " (%d entries)" c.chan_depth else ""
       in
       list "FIFOs" (List.rev_map fifo u.chans);
       let worst f = List.fold_left (fun m (t : transaction) -> max m (f (longest t.body))) 0 i.process.transactions in

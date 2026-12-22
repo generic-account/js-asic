@@ -29,7 +29,7 @@ let%result r = bits 8
 let%pin od_clk = open_drain
 let%pin io = inout
 let%to_host bytes_out = bits 8
-let%var big = bits 512 and long = bits 64 and huge = bits 33
+let%var long = bits 64 and huge = bits 33 and rf_46 = bits 736
 let%param flag_p = bits 1
 let%from_host quads_in = bits 32
 let%to_host quads_out = bits 32
@@ -304,7 +304,7 @@ let () =
       Declare.program "y2" (chip [ place (popper "1" v) []; place (popper "2" w) [] ]));
   let bus_driver = proc "bd" [ drive bus low ] in
   let io_driver = proc "iod" [ drive io high ] in
-  ignore (Declare.program "od3" (chip (List.init 3 (fun _ -> place bus_driver [ bus => uio 0 ]))));
+  ignore (Declare.program "od3" (chip ~engines:Chip.[ times 3 tiny ] (List.init 3 (fun _ -> place bus_driver [ bus => uio 0 ]))));
   ignore (Declare.program "io2" (chip [ place io_driver [ io => uio 0 ]; place io_driver [ io => uio 0 ] ]));
   expect_error "open-drain and push-pull on a pin" (fun () ->
       Declare.program "mix" (chip [ place bus_driver [ bus => uio 0 ]; place io_driver [ io => uio 0 ] ]));
@@ -320,6 +320,21 @@ let () =
       Declare.program "it" (chip [ i; i ]));
   expect_error "result used by two processes" (fun () ->
       Declare.program "rr" (chip [ place (proc "r1" [ r := w ]) []; place (proc "r2" [ r := v ]) [] ]));
+  (* engines: a process fits some class; a program, its chip *)
+  let rf_50 = Declare.var "rf_50" (bits 800) and rf_32 = Declare.var "rf_32" (bits 512) in
+  expect_error "a process too big for every class" (fun () -> proc "rf50" [ rf_50 := rf_50 ]);
+  let rf34 = proc "rf34" [ rf_32 := rf_32 ] (* 32 words, and the 2 temps: full only *) in
+  expect_error "a program that doesn't fit its chip" (fun () -> Declare.program "nofit" (chip [ place rf34 [] ]));
+  expect_error "3 engines on a chip of 2" (fun () -> Declare.program "three" (chip (List.init 3 (fun _ -> place bus_driver [ bus => uio 0 ]))));
+  let on_full = Declare.program "fullchip" (chip ~engines:Chip.[ std; full ] [ place rf34 []; place sender [ tx => uo 0 ] ]) in
+  assert ((ir on_full).placed = [ ("rf34", "full"); ("sender", "std") ]);
+  let pinned = Declare.program "pinned" (chip ~engines:Chip.[ std; full ] [ place sender [ tx => uo 0 ]; place ~on:"full" other [ tx => uo 1 ] ]) in
+  assert ((ir pinned).placed = [ ("sender", "std"); ("other", "full") ]);
+  let first = Declare.program "first" (chip ~engines:Chip.[ std; full ] [ place sender [ tx => uo 0 ]; place ~on:"std" other [ tx => uo 1 ] ]) in
+  assert ((ir first).placed = [ ("sender", "full"); ("other", "std") ]) (* the pinned one is placed first *);
+  expect_error "place ~on a class the chip lacks" (fun () -> Declare.program "pt" (chip [ place ~on:"tiny" sender [ tx => uo 0 ] ]));
+  expect_error "place ~on a class too small" (fun () ->
+      Declare.program "ps" (chip ~engines:Chip.[ std; full ] [ place ~on:"std" rf34 [] ]));
   (* copies *)
   ignore (Declare.program "cp" (chip ~copies:[ copy (uo 0) ~from:(ui 0) ] [ place io_driver [ io => uo 0 ] ]));
   expect_error "copy onto a ui pin" (fun () -> Declare.program "c1" (chip ~copies:[ copy (ui 1) ~from:(ui 0) ] []));
@@ -494,16 +509,16 @@ let () =
   expect_error "has_room past 8 32-bit words" (fun () -> has_room quads_out ~words:(of_int ~width:4 9));
   expect_error "stream past 8 32-bit words" (fun () -> stream quads_in ~words:(of_int ~width:4 9));
   ignore (proc "quads" [ wait (has_room quads_out ~words:(of_int ~width:4 8)); send line_ [ stream quads_in ~words:(of_int ~width:4 8) ] ]);
-  ignore (Declare.from_host "deep" (bits 8 ~depth:2048) (* the frame buffer *));
+  ignore (Declare.from_host "deep" (bits 8 ~depth:2048) (* checked where a process uses it *));
   (* One CRC wider than 1 bit at a time. *)
   expect_error "crc inside crc" (fun () -> crc ~ok ~width:8 ~poly:7 [ field v; crc ~ok ~width:5 ~poly:5 [ field w ] ]);
   expect_error "crc inside parity inside crc" (fun () ->
       crc ~ok ~width:8 ~poly:7 [ crc ~ok ~width:1 ~poly:1 [ crc ~ok ~width:5 ~poly:5 [ field w ] ] ]);
   ignore (proc "parity in crc" [ send line_ [ crc ~width:8 ~poly:7 [ field v; crc ~width:1 ~poly:1 [ field w ] ] ] ]);
-  (* Engine limits. *)
-  expect_error "33 register words" (fun () -> proc "rw" [ big := ~:big; v := w ]);
-  expect_error "a 1-bit param takes a word" (fun () -> proc "rp" [ big := ~:big; branch flag_p [ fail 0 ] ]);
-  ignore (proc "32 register words" [ big := ~:big ]);
+  (* Engine limits: a process fits the largest class (Chip.full). *)
+  expect_error "47 register words" (fun () -> proc "rw" [ rf_46 := ~:rf_46; v := v ]);
+  expect_error "a 1-bit param takes a word" (fun () -> proc "rp" [ rf_46 := ~:rf_46; branch flag_p [ fail 0 ] ]);
+  ignore (proc "46 register words, and 2 temps" [ rf_46 := ~:rf_46 ]);
   let flags k = List.init k (fun i -> Declare.var (Printf.sprintf "f%d" i) (bits 1)) in
   let set l = List.map (fun f -> f := vdd) l in
   expect_error "33 1-bit vars" (fun () -> proc "fl" (set (flags 33)));
@@ -515,15 +530,16 @@ let () =
   expect_error "3 CRC configurations" (fun () -> proc "cr" (crcs 3));
   ignore (proc "2 CRC configurations" (crcs 2 @ [ send line_ [ crc ~width:1 ~poly:1 [ field v ] ] ]));
   let slots k = List.map (fun f -> wait (f &: is rx high)) (flags k) in
-  expect_error "9 compound conditions" (fun () -> proc "sl" (slots 9));
-  ignore (proc "8 compound conditions" (slots 8 @ [ wait (~:ok); wait (is rx low) ]));
+  expect_error "5 compound conditions" (fun () -> proc "sl" (slots 5));
+  ignore (proc "4 compound conditions" (slots 4 @ [ wait (~:ok); wait (is rx low) ]));
   let ons k = List.map (fun f -> (f, 0)) (flags k) in
-  expect_error "5 ~on entries" (fun () -> proc "on" [ machine 0 ~on:(ons 5) (fun _ -> [ hold (cycles 1) ]) ]);
-  let shared = machine 0 ~on:(ons 4) (fun _ -> [ hold (cycles 1) ]) in
-  ignore (proc "4 ~on entries, shared" [ shared; shared ]);
-  expect_error "stable of 2^32 cycles" (fun () -> stable ok ~for_:(cycles (1 lsl 32)));
-  expect_error "stable of a 33-bit length" (fun () -> stable ok ~for_:(cycles_of huge));
-  ignore (stable ok ~for_:(cycles_of huge.:[31, 0]));
+  expect_error "7 ~on entries" (fun () -> proc "on" [ machine 0 ~on:(ons 7) (fun _ -> [ hold (cycles 1) ]) ]);
+  let shared = machine 0 ~on:(ons 6) (fun _ -> [ hold (cycles 1) ]) in
+  ignore (proc "6 ~on entries, shared" [ shared; shared ]);
+  let stable_for t = proc "st" [ wait (stable ok ~for_:t) ] in
+  expect_error "stable of 2^32 cycles" (fun () -> stable_for (cycles (1 lsl 32)));
+  expect_error "stable of a 33-bit length" (fun () -> stable_for (cycles_of huge));
+  ignore (stable_for (cycles_of huge.:[31, 0]));
   (* A watched condition's 1-bit inputs are vars, not params. *)
   expect_error "param in a watched condition" (fun () -> wait flag_p);
   (* A chars start bit we read is due at its fall. *)

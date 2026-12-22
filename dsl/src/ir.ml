@@ -85,9 +85,15 @@ and hunt = { pattern : expr; within : expr option; else_ : node list }
 
 type transaction = { t_name : string; body : node list }
 type process = { p_name : string; transactions : transaction list }
-type instance = { i_name : string; process : process; pins : (pin * phys) list }
+type instance = { i_name : string; process : process; pins : (pin * phys) list; on : string option (* the engine class asked for *) }
 
 (* [pin] drives what [from] does (inverted if asked) wherever no engine drives [pin]:
    the chip's drive of [from] if an engine can drive it there, else its level. *)
 type copy = { pin : phys; from : phys; inverted : bool }
-type program = { prog_name : string; instances : instance list; copies : copy list }
+type program = {
+  prog_name : string;
+  instances : instance list;
+  copies : copy list;
+  engines : Chip.chip;
+  placed : (string * string) list; (* each instance's name, and the class of the engine it runs on *)
+}

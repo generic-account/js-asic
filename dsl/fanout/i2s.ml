@@ -169,7 +169,7 @@ let%program i2s_slave_board =
 (* We drive SCK and WS on uio 0 and 1; the receiver and transmitter read
    them back there, like any other slave on the bus. *)
 let%program i2s_master_board =
-  chip
+  chip ~engines:Chip.[ times 3 tiny ]
     [ place audio_clocks [ sck_out => uio 0; ws_out => uio 1 ];
       place audio_rx [ sck => uio 0; ws => uio 1; sd_in => ui 2 ];
       place audio_tx [ sck => uio 0; ws => uio 1; sd_out => uo 0 ] ]

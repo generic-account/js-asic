@@ -28,20 +28,23 @@
     runs: e.g. a param in a received frame, two outputs on one pin, a
     width mismatch.
 
-    {b Engine limits.} A process runs on one engine, which holds at most
-    (more is a build error):
-    - 32 words of 16 bits for its params, results and multi-bit vars
-      (each takes whole words; a 1-bit param or result takes one), and
-      32 1-bit vars;
-    - 3 lines, and 2 CRC configurations (width, poly, init and xor_out;
-      parity aside);
-    - 8 watched conditions that combine inputs (see Conditions), each of
-      at most 4 inputs; 4 [~on] entries (a machine built twice the same
-      counts once); 6 [stable] timers, of lengths up to 32 bits;
-    - FIFOs of 16 entries of 16 bits; a deeper one uses the frame buffer.
+    {b Engine limits.} A process runs on one engine. Engines come in
+    classes, with the numbers in [chip.ml]; each class limits a process's
+    register words (params, results and multi-bit vars, each whole 16-bit
+    words, plus the engine's own), 1-bit vars, [stable] timers and their
+    length, watched conditions that combine inputs, [~on] entries (a
+    machine built twice counts once), lines, step-timer and [~elapsed]
+    bits, CRC width and configurations (parity aside), FIFOs and their
+    16-bit entries, program words, and pins. A process that fits no class
+    is a build error; [program] places each on an engine of its chip. Every
+    watched condition has at most [Chip.inputs] inputs.
+
+    {b Programs} build for [Chip.default], or the chip [chip ~engines] gives.
 
     {b Params} are written by the host only while no process that uses
     them runs a transaction. *)
+
+module Chip = Chip (** engine classes and their limits *)
 
 (** {1 Expressions} *)
 
@@ -53,7 +56,7 @@ type width
 
 val bits : ?depth:int -> int -> width
 (** [bits 8 ~depth:2048]: a host FIFO of 2048 entries of 16 bits (default
-    16), each 8-bit word in one; a 99-bit word takes 7. *)
+    [Chip.fifo_depth]), each 8-bit word in one; a 99-bit word takes 7. *)
 
 (** {1 Time} Exact counts of 60 MHz cycles ([ns] rounds up; a fraction of
     a bit rounds down). A pin is seen 2 cycles late (synchronisers), and a
@@ -533,8 +536,11 @@ val ( => ) : _ pin -> phys -> placement
 type process
 type instance
 
-val place : process -> placement list -> instance
-(** Every pin the process uses goes on its own physical pin, once; the
+val place : ?on:string -> process -> placement list -> instance
+(** [~on:"full"] puts it on an engine of that class (else [program] picks
+    the first class in the chip's order that it fits and has one free).
+
+    Every pin the process uses goes on its own physical pin, once; the
     engine reads that pin, and drives it if the pin's kind can. An input
     goes on ui or uio, an output on uo or uio, open_drain and inout on
     uio, or on a uo pin that copies another (where they are not read).
@@ -564,7 +570,19 @@ val copy : ?inverted:bool -> from:phys -> phys -> copy
 
 type chip
 
-val chip : ?copies:copy list -> instance list -> chip
+val chip : ?engines:Chip.chip -> ?copies:copy list -> instance list -> chip
+(** [~engines:Chip.[ full; times 2 tiny ]]: the engines it has (default
+    [Chip.default]); each instance takes one, and one that fits none free
+    is a build error, listing per class the limits it breaks. *)
+
+type needs = Chip.engine_class
+(** What a process asks of an engine, in a class's terms (named for the
+    process; program words are an estimate until the microcode compiler) *)
+
+val needs : process -> needs
+
+val fits : Chip.engine_class -> needs -> string list
+(** each limit broken, e.g. ["rf_words 42 > 32"] *)
 
 (** {1 Declarations} What the [let%kind] ppx calls. *)
 
@@ -587,5 +605,6 @@ end
 val ir : program -> Ir.program (** for backends *)
 
 val summary : program -> string
-(** engines, pins, and per process its params, results, FIFOs, longest
-    run and costliest step, and register words and 1-bit vars *)
+(** the chip, and per instance its engine class, pins and needs, and its
+    process's params, results, FIFOs, longest run and costliest step,
+    register words and 1-bit vars *)

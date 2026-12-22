@@ -99,7 +99,7 @@ let%process esc_driver = [ run; run_bidir ]
 
 (* A quadcopter: four ESCs, each on its own engine. *)
 let%program quad =
-  chip
+  chip ~engines:Chip.[ times 4 mid ]
     [ place esc_driver [ esc => uio 0 ];
       place esc_driver [ esc => uio 1 ];
       place esc_driver [ esc => uio 2 ];

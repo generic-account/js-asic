@@ -103,4 +103,4 @@ let%transaction receive_packets =
 let%process receiver = [ receive_packets ]
 
 let%program dmx512_board =
-  chip [ place transmitter [ dmx_tx => uo 0; dmx_de => uo 1 ]; place receiver [ dmx_rx => ui 0 ] ]
+  chip ~engines:Chip.[ times 2 full ] (* a universe each way: 513 and 512 FIFO entries *) [ place transmitter [ dmx_tx => uo 0; dmx_de => uo 1 ]; place receiver [ dmx_rx => ui 0 ] ]

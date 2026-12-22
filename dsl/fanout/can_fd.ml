@@ -41,7 +41,7 @@ let%var tx_errors = bits 9 and rx_errors = bits 8 and recovered = bits 8
 
 (* A frame travels to and from the host as a head and its data bytes: 64
    of them do not fit in an engine's registers, so they are streamed (64
-   entries: the frame buffer). A sent frame's bytes stay in [tx_data]
+   entries of the engine's FIFO memory). A sent frame's bytes stay in [tx_data]
    until it is sent whole, so a retry sends them again; the host pushes
    them before the head. Each received frame (also one we lose
    arbitration to) pushes its bytes as they come, then a head: 1 and the
@@ -211,4 +211,4 @@ let%transaction node =
           [ wait bus_idle; goto Idle ]) ]
 
 let%process can_fd_node = [ node ]
-let%program can_fd_board = chip [ place can_fd_node [ can_tx => uo 0; can_rx => ui 0 ] ]
+let%program can_fd_board = chip ~engines:Chip.[ full ] (* 4 FIFOs *) [ place can_fd_node [ can_tx => uo 0; can_rx => ui 0 ] ]

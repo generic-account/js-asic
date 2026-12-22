@@ -233,4 +233,4 @@ let%transaction serve = [ machine Idle ~on:[ (bus_reset, Reset); (suspend, Suspe
 let%process usb_device = [ serve ]
 
 let%program usb_ls_board =
-  chip ~copies:[ copy (uio 0) ~from:(uio 1) ~inverted:true ] [ place usb_device [ dp => uio 0; dm => uio 1 ] ]
+  chip ~engines:Chip.[ full ] (* 5 FIFOs *) ~copies:[ copy (uio 0) ~from:(uio 1) ~inverted:true ] [ place usb_device [ dp => uio 0; dm => uio 1 ] ]

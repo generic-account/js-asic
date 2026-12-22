@@ -6,6 +6,7 @@ backends: a Hardcaml reference circuit, and microcode for the chip's
 protocol engines. Neither backend exists yet.
 
 - `src/proto.mli`: the whole language. Start here.
+- `src/chip.ml`: the engine classes and their limits (plain data, also for `hw/`).
 - `examples/`: UART, I2C (controller and target), an SPI target, a CAN node
   with fault confinement, an SWD host, 10BASE-T Ethernet, a glitch
   generator, and `boards.ml`, the programs that place them on the chip.
@@ -21,9 +22,11 @@ dune test --root .   # builds every program, prints summaries and the negative c
 - A Tiny Tapeout ASIC (IHP 130 nm, about 1.2 mm², 60 MHz) with pins
   `ui[0..7]` (input), `uo[0..7]` (output) and `uio[0..7]` (bidirectional),
   driven by a host microcontroller.
-- It has a few identical **engines**. Each is a sequencer running microcode
+- It has a few **engines**. Each is a sequencer running microcode
   from SRAM, with a shifter, a CRC/LFSR unit, timers, a 16-bit ALU, a line
-  coder and FIFOs. There is no CPU.
+  coder and FIFOs. There is no CPU. Engines come in classes of different
+  sizes (`src/chip.ml`, the one source of their limits); a program builds
+  for a chip of 2 `std` engines unless it gives `chip ~engines`.
 - A process runs on one engine. Timing is exact: every step has a stated
   cost in cycles (about one per operation per 16 bits, what a microcode
   engine with a 16-bit ALU takes), the checker counts them, and both

@@ -246,4 +246,4 @@ let%transaction wake = [ drive lin_tx low; hold (ms 1); drive lin_tx high ]
 
 let%process lin_node = [ run_schedule; serve; wake ]
 
-let%program lin_board = chip [ place lin_node [ lin_tx => uo 0; lin_rx => ui 0 ] ]
+let%program lin_board = chip ~engines:Chip.[ full ] [ place lin_node [ lin_tx => uo 0; lin_rx => ui 0 ] ]

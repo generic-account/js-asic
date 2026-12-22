@@ -102,6 +102,6 @@ let%process hdlc_transmitter = [ transmit ]
 let%process hdlc_receiver = [ receive_frames ]
 
 let%program hdlc_board =
-  chip
+  chip ~engines:Chip.[ times 2 full ] (* 512-byte FIFOs and their lengths *)
     [ place hdlc_transmitter [ txc => ui 0; txd => uo 0 ];
       place hdlc_receiver [ rxc => ui 1; rxd => ui 2 ] ]

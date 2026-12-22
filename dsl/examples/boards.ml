@@ -26,9 +26,10 @@ let%program probe_and_can =
     [ Swd.(place swd_host [ swclk => uo 0; swdio => uio 0 ]);
       Can.(place can_node [ can_tx => uo 1; can_rx => ui 0 ]) ]
 
-(* 10BASE-T: transmit and receive on their own engines. *)
+(* 10BASE-T: transmit and receive on their own engines; transmit holds a
+   whole frame, which takes a full engine's FIFO memory. *)
 let%program ethernet =
-  chip
+  chip ~engines:Chip.[ std; full ]
     [ Eth10.(place eth_tx [ td => uo 0; td_en => uo 1; rd => ui 0 ]);
       Eth10.(place eth_rx [ rd => ui 0 ]) ]
 
