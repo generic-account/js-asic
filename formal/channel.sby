@@ -1,0 +1,17 @@
+# Properties of hw/src/channel.ml (see hw/src/channel_props.ml).
+# channel_props.v and harness_channel.sv are written by hw/bin/gen.ml (make gen).
+[options]
+mode bmc
+depth 12
+
+[engines]
+smtbmc bitwuzla
+
+[script]
+read -formal channel_props.v
+read -formal harness_channel.sv
+prep -top harness_channel
+
+[files]
+channel_props.v
+harness_channel.sv

@@ -21,3 +21,4 @@ formal/pin_share/
 # written by hw/bin/gen.ml (make gen)
 formal/*_props.v
 formal/harness_*.sv
+formal/channel/

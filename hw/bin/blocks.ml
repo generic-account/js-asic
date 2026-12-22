@@ -18,3 +18,27 @@ let () =
   write dir "crc" (C.create_exn ~name:"crc" Js_asic.Crc.create);
   let module C = Circuit.With_interface (Js_asic.Host_spi.I) (Js_asic.Host_spi.O) in
   write dir "host_spi" (C.create_exn ~name:"host_spi" Js_asic.Host_spi.create)
+
+(* Keep SRAM out of the standard cell count. *)
+let channel dir name direction =
+  let module F = Js_asic.Channel.Make (struct
+      let entries = 1024
+      let width = 8
+      let base = 0x300
+      let direction = direction
+    end)
+  in
+  let module C = Circuit.With_interface (F.I) (F.O) in
+  let ram = Js_asic.Sram.instance ~name:"channel_ram" in
+  write dir name (C.create_exn ~name (F.create_with_sram ram));
+  let oc = open_out_gen [ Open_append; Open_text ] 0 (Filename.concat dir (name ^ ".v")) in
+  output_string oc
+    {|(* blackbox *) module channel_ram(input A_CLK, A_MEN, A_REN, A_WEN,
+  input [9:0] A_ADDR, input [15:0] A_DIN, A_BM, output [15:0] A_DOUT);
+endmodule
+|};
+  close_out oc
+
+let () =
+  channel Sys.argv.(1) "channel_tx" Js_asic.Channel.From_host;
+  channel Sys.argv.(1) "channel_rx" Js_asic.Channel.To_host
