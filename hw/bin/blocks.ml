@@ -5,7 +5,7 @@ let write dir name circuit =
   Out_channel.with_open_text (Filename.concat dir (name ^ ".v")) (fun oc ->
     Rtl.output ~output_mode:(To_channel oc) Verilog circuit)
 
-module Pins = Js_asic.Pin_share.Make (struct let engines = 4 let base = 0x0200 end)
+module Pins = Js_asic.Pin_share.Make (struct let engines = 2 let engine_pins = 8 let base = 0x0200 end)
 module Fifo = Js_asic.Fifo.Make (struct let width = 16 let depth = 8 end)
 
 let () =

@@ -1,167 +1,162 @@
-(* Pin sharing: decides every drivable pin's value and output enable from
-   the engines' requests and the pins, by a small run-time configured
-   lookup per pin.
+(* Pin sharing: puts the engines' pins on the chip's physical pins and
+   combines their drives by the pin's kind, as the protocol language's
+   programs say (dsl/src/proto.mli: place, pin kinds, chip ~copies).
 
-   Pins. Drivable pin p (0..15): p 0..7 is uo_out[p] (output only), p 8..15
-   is uio[p-8] (bidirectional). Input pin i (0..15): i 0..7 is ui_in[i],
-   i 8..15 is uio_in[i-8].
+   Physical pins, numbered 0..23:
+     0..7    ui 0..7    input only
+     8..15   uo 0..7    output only (always driven: no enable)
+     16..23  uio 0..7   bidirectional (value + enable)
+   The 16 drivable pins (uo, uio) are also numbered d = 0..15 (uo i is d = i,
+   uio i is d = 8 + i): drivable pin d is physical pin 8 + d.
+   ui_in and uio_in pass through a 2-flop synchronizer: the chip sees every
+   pin's level 2 cycles late. A uo pin's level reads 0 (uo pins are not
+   read); so do the unused numbers 24..31.
 
-   Inputs
-     engine_value[e], engine_enable[e]   (e < [engines], 16 bits each)
-             what engine e asks for on every drivable pin: bit p is
-             its value / enable for pin p
-     ui_in, uio_in   the pins, asynchronous
-     bus     register bus, decoding [base] .. [base] + 0x101
-   Outputs (all registers)
-     pins_in   the input pins after a 2-flop synchronizer (bit i = input
-               pin i): pins are seen 2 cycles late. The engines read these.
-     uo_out, uio_out, uio_oe   the pins
-     conflict  bit p: pin p's lookup gave a conflict in the last cycle
-               (the engines turn it into a bus-conflict error)
-     bus       register bus read data
+   Engine pins. Engine e has [engine_pins] pins (N); engine pin k = e*N + j
+   is pin j of engine e. Per engine pin the engine gives a value and an
+   enable ([engine_value], [engine_enable]: bit j of engine e's word) and
+   gets back [engine_level] bit j: the synchronized level of the physical
+   pin it is bound to (0 if unbound).
 
-   Per drivable pin p, every cycle:
-     4 selectors each pick one bit (a "source"):
-       constant 0, engine e's value or enable for pin p, or any input
-       pin from [pins_in];
-     idx = the 4 picked bits, selector 0 as bit 0 (0..15);
-     value[idx], enable[idx], conflict[idx] from three 16-entry tables;
-     next cycle: pin p shows value[idx]; for uio pins uio_oe shows
-     enable[idx] (uo pins ignore enable[idx]); conflict[p] shows
-     conflict[idx], and conflict[idx] sets bit p of the sticky conflict
-     register.
-   So the pins follow the engines 1 cycle later, and the input pins 3
-   cycles later (2 synchronizer flops + 1).
+   Resolution, per drivable pin d, every cycle:
+     1. Engine drive, from the bound engine pins whose enable is 1:
+        - open-drain: an enabled driver pulls low: value 0, enable 1 if any
+          is enabled. An open-drain driver's value is ignored (it can only
+          pull low; the DSL's [released] is enable 0).
+        - push-pull: the enabled driver drives (value, enable 1). If two or
+          more are enabled, the lowest engine pin number k (so the lowest
+          engine) wins, and the pin's sticky conflict flag sets.
+     2. Copy: if no engine drives the pin (no bound engine pin enabled) and
+        the pin has a copy, the copy drives:
+        - follow drive set: the source's engine drive (step 1, before the
+          output register, so both pins change in the same cycle; released
+          when the source is). A source with no engine drive (a ui pin, or
+          24..31) is released. Taking the source's engine drive, not its
+          own copy, is what keeps copies from looping.
+        - follow drive clear: the source's synchronized level, enable 1
+          (it lands 3 cycles after the source pin: 2 synchronizer flops + 1).
+        The invert bit inverts the copy's value (never its enable).
+     3. Kind: on an open-drain pin a drive of 1 releases (enable 0); so an
+        open-drain pin is never driven high, whatever its copy does.
+     4. Pins, registered (1 cycle): a uio pin outputs the value and the
+        enable (value 0 when released). A uo pin has no enable: it outputs
+        the value; released shows 1 on an open-drain uo pin (the DSL allows
+        open-drain there only as a copy destination, where it is not read)
+        and 0 on a push-pull one.
+   So the pins follow the engines 1 cycle later.
 
-   Registers (byte offsets from [base]; unlisted offsets read 0, writes
-   to them do nothing):
-     0x10*p + 0..3   selector 0..3 of pin p:
-                       0x00         constant 0
-                       0x40 + e     engine e's value for pin p
-                       0x80 + e     engine e's enable for pin p
-                       0xC0 + i     input pin i (pins_in bit i)
-                     bits 5:4 are not stored (read 0); an engine number
-                     e >= [engines] selects constant 0.
-     0x10*p + 4, 5   value table: byte 4 holds entries 0..7 (entry k in
-                     bit k), byte 5 entries 8..15
-     0x10*p + 6, 7   enable table, same layout
-     0x10*p + 8, 9   conflict table, same layout
-     0x100, 0x101    sticky conflict register, bits 0..7 and 8..15 (bit
-                     p = pin p); writing 1 to a bit clears it (a conflict
-                     in the same cycle sets it again)
-   After [clear] every register is 0: every selector picks constant 0,
-   every table entry is 0, so every pin is 0 and not enabled. Reads show
-   the byte at [addr] one cycle later (see Reg_bus). *)
+   Registers (byte offsets from [base]; unlisted offsets read 0, writes to
+   them do nothing; reads show the byte at [addr] one cycle later, with no
+   side effect, see Reg_bus):
+     0x00 + k   binding of engine pin k (k < E*N <= 64):
+                  bit 7     bound
+                  bits 4:0  physical pin 0..23 (24..31: bound to nothing)
+                  bits 6:5  not stored, read 0
+     0x40 + d   copy onto drivable pin d:
+                  bit 7     copy on
+                  bit 6     invert
+                  bit 5     follow drive (the compiler sets it when an engine
+                            can drive the source)
+                  bits 4:0  source, physical pin 0..23
+     0x50       kinds of uo 0..7 (bit i = uo i):   1 open-drain, 0 push-pull
+     0x51       kinds of uio 0..7 (bit i = uio i), same
+     0x52       conflict flags of uo 0..7 (bit i = uo i), sticky
+     0x53       conflict flags of uio 0..7, sticky
+                Writing 1 to a flag clears it (a conflict in the same cycle
+                sets it again). The DSL only shares push-pull pins on uio,
+                but the unit checks every drivable pin the same way.
+   After [clear] every register is 0: nothing bound, no copies, every pin
+   push-pull, so every pin is 0 and not enabled. *)
 open! Base
 open Hardcaml
 open Signal
 
 module type Config = sig
-  val engines : int (* 1..16; the chip uses 4 *)
+  val engines : int (* 1..8; the chip uses 2 *)
+  val engine_pins : int (* N, pins per engine; the chip uses 8; E*N <= 64 *)
   val base : int (* register bus address of offset 0 *)
 end
 
-let pins = 16
+let drivable_pins = 16
+let copy_offset = 0x40
+let kinds_offset = 0x50
+let conflicts_offset = 0x52
+let size = 0x54
 
-(* OCaml helper (not hardware): the register bytes for common policies. *)
-module Policy = struct
-  type source =
-    | Zero
-    | Value of int (* engine e's value for this pin *)
-    | Enable of int (* engine e's enable for this pin *)
-    | Input of int (* input pin i *)
-
+(* A physical pin, for the OCaml-side helpers (not hardware). *)
+module Phys = struct
   type t =
-    { sources : source list (* selector 0 first; missing ones are Zero *)
-    ; value : int (* 16-bit tables, entry k in bit k *)
-    ; enable : int
-    ; conflict : int
-    }
+    | Ui of int
+    | Uo of int
+    | Uio of int
 
-  let selector_byte = function
-    | Zero -> 0x00
-    | Value e -> 0x40 lor e
-    | Enable e -> 0x80 lor e
-    | Input i -> 0xC0 lor i
+  let number = function
+    | Ui i -> i
+    | Uo i -> 8 + i
+    | Uio i -> 16 + i
   ;;
 
-  (* A table from a function of the picked bits: [b k] is selector k's bit. *)
-  let table f =
-    List.fold (List.range 0 16) ~init:0 ~f:(fun acc idx ->
-      let b k = idx land (1 lsl k) <> 0 in
-      if f b then acc lor (1 lsl idx) else acc)
-  ;;
-
-  let make sources ~value ~enable ~conflict =
-    { sources; value = table value; enable = table enable; conflict = table conflict }
-  ;;
-
-  let never _ = false
-  let always _ = true
-
-  (* The state after reset: 0, not enabled. *)
-  let off = make [] ~value:never ~enable:never ~conflict:never
-
-  (* Engine e drives the pin alone: its value, its enable. *)
-  let drive_from e =
-    make [ Value e; Enable e ] ~value:(fun b -> b 0) ~enable:(fun b -> b 1) ~conflict:never
-  ;;
-
-  (* Wired-AND of one or two engines: the pin is driven low when any engine
-     enables a 0, otherwise released (not enabled). Its value is 1 when
-     released, so on a uo pin (always driven) it shows the wired-AND. *)
-  let open_drain_and engines =
-    if List.is_empty engines || List.length engines > 2
-    then raise_s [%message "Policy.open_drain_and: 1 or 2 engines" (engines : int list)];
-    let sources = List.concat_map engines ~f:(fun e -> [ Value e; Enable e ]) in
-    let low b =
-      List.existsi engines ~f:(fun j _ -> b ((2 * j) + 1) && not (b (2 * j)))
-    in
-    make sources ~value:(fun b -> not (low b)) ~enable:low ~conflict:never
-  ;;
-
-  (* Engines e1 and e2 share the pin: whichever enables drives it (e1 if
-     both); both enabling is a conflict. *)
-  let tri_state e1 e2 =
-    let value b = if b 1 then b 0 else b 3 && b 2 in
-    make
-      [ Value e1; Enable e1; Value e2; Enable e2 ]
-      ~value
-      ~enable:(fun b -> b 1 || b 3)
-      ~conflict:(fun b -> b 1 && b 3)
-  ;;
-
-  (* Input pin i, driven out (enabled). *)
-  let pass_through i = make [ Input i ] ~value:(fun b -> b 0) ~enable:always ~conflict:never
-
-  (* The same policy with the value inverted. *)
-  let invert t = { t with value = lnot t.value land 0xFFFF }
-
-  (* The 10 bytes at offsets 0..9 of the pin's registers. *)
-  let bytes t =
-    let sources = List.take (t.sources @ List.init 4 ~f:(fun _ -> Zero)) 4 in
-    let lo x = x land 0xFF in
-    let hi x = (x lsr 8) land 0xFF in
-    List.map sources ~f:selector_byte
-    @ [ lo t.value; hi t.value; lo t.enable; hi t.enable; lo t.conflict; hi t.conflict ]
+  let drivable = function
+    | Ui i -> raise_s [%message "Pin_share.Phys: ui pins are not drivable" (i : int)]
+    | Uo i -> i
+    | Uio i -> 8 + i
   ;;
 end
 
+type kind =
+  | Open_drain
+  | Push_pull
+
+(* A drive: a value and an enable, 1 bit each. *)
+type drive =
+  { value : Signal.t
+  ; enable : Signal.t
+  }
+
+let released = { value = gnd; enable = gnd }
+let choose sel a b = { value = mux2 sel a.value b.value; enable = mux2 sel a.enable b.enable }
+
+(* The configuration, as stored. *)
+type binding =
+  { bound : Signal.t
+  ; pin : Signal.t (* 5 bits *)
+  }
+
+type copy =
+  { on : Signal.t
+  ; invert : Signal.t
+  ; follow : Signal.t
+  ; source : Signal.t (* 5 bits *)
+  }
+
+type config =
+  { bindings : binding list (* per engine pin k *)
+  ; copies : copy list (* per drivable pin d *)
+  ; open_drain : Signal.t (* 16 bits, bit d *)
+  }
+
 module Make (Config : Config) = struct
   let engines = Config.engines
+  let engine_pins = Config.engine_pins
   let base = Config.base
+  let total_pins = engines * engine_pins
 
   let () =
-    if engines < 1 || engines > 16
-    then raise_s [%message "Pin_share: engines must be 1..16" (engines : int)]
+    if engines < 1 || engines > 8 || engine_pins < 1 || total_pins > 64
+    then
+      raise_s
+        [%message
+          "Pin_share: engines must be 1..8, engine_pins >= 1, engines * engine_pins <= 64"
+            (engines : int)
+            (engine_pins : int)]
   ;;
 
   module I = struct
     type 'a t =
       { clock : 'a
       ; clear : 'a
-      ; engine_value : 'a list [@length engines] [@bits 16]
-      ; engine_enable : 'a list [@length engines] [@bits 16]
+      ; engine_value : 'a list [@length engines] [@bits engine_pins]
+      ; engine_enable : 'a list [@length engines] [@bits engine_pins]
       ; ui_in : 'a [@bits 8]
       ; uio_in : 'a [@bits 8]
       ; bus : 'a Reg_bus.Master.t [@rtlprefix "bus_"]
@@ -171,131 +166,212 @@ module Make (Config : Config) = struct
 
   module O = struct
     type 'a t =
-      { pins_in : 'a [@bits 16]
+      { engine_level : 'a list [@length engines] [@bits engine_pins]
       ; uo_out : 'a [@bits 8]
       ; uio_out : 'a [@bits 8]
       ; uio_oe : 'a [@bits 8]
-      ; conflict : 'a [@bits 16]
       ; bus : 'a Reg_bus.Slave.t [@rtlprefix "bus_"]
       }
     [@@deriving hardcaml]
   end
 
-  (* The bus writes that set pin [pin] to [policy]: (address, byte). *)
-  let writes ~pin policy =
-    List.mapi (Policy.bytes policy) ~f:(fun k byte -> base + (16 * pin) + k, byte)
+  (* OCaml helpers (not hardware): the bus writes, (address, byte), for a
+     placement. *)
+  let bind ~engine ~pin phys = [ base + (engine * engine_pins) + pin, 0x80 lor Phys.number phys ]
+
+  let copy ?(inverted = false) ?(follow = false) ~from dest =
+    let byte =
+      0x80
+      lor (if inverted then 0x40 else 0)
+      lor (if follow then 0x20 else 0)
+      lor Phys.number from
+    in
+    [ base + copy_offset + Phys.drivable dest, byte ]
+  ;;
+
+  (* Both kind bytes: the pins listed as open-drain, every other pin push-pull. *)
+  let kinds open_drain_pins =
+    let mask =
+      List.fold open_drain_pins ~init:0 ~f:(fun acc p -> acc lor (1 lsl Phys.drivable p))
+    in
+    [ base + kinds_offset, mask land 0xFF; base + kinds_offset + 1, mask lsr 8 ]
   ;;
 
   (* What the properties look at. *)
-  module State = struct
-    type t =
-      { pin_bytes : Signal.t list list (* per pin, its 10 bytes as read back *)
-      ; sticky : Signal.t (* the sticky conflict register *)
-      }
-  end
-
-  (* The configuration of one pin, as written through the bus. *)
-  type pin_config =
-    { kinds : Signal.t list (* per selector: 0 zero, 1 value, 2 enable, 3 input *)
-    ; numbers : Signal.t list (* per selector: engine or input number *)
-    ; value_table : Signal.t
-    ; enable_table : Signal.t
-    ; conflict_table : Signal.t
+  type state =
+    { config : config
+    ; sticky : Signal.t (* 16 bits, bit d *)
+    ; bytes : Signal.t list (* the [size] register bytes, as read back *)
     }
 
-  let pin_config spec (bus : _ Reg_bus.Master.t) ~offset pin =
-    let byte_written k = bus.write &: (offset ==:. (16 * pin) + k) in
-    let byte_reg k = reg spec ~enable:(byte_written k) bus.wdata in
-    let table k = byte_reg (k + 1) @: byte_reg k in
-    { kinds = List.init 4 ~f:(fun s -> reg spec ~enable:(byte_written s) bus.wdata.:[7, 6])
-    ; numbers = List.init 4 ~f:(fun s -> reg spec ~enable:(byte_written s) bus.wdata.:[3, 0])
-    ; value_table = table 4
-    ; enable_table = table 6
-    ; conflict_table = table 8
+  (* -- configuration -- *)
+
+  let stored spec (bus : _ Reg_bus.Master.t) ~offset k bits =
+    reg spec ~enable:(bus.write &: (offset ==:. k)) bits
+  ;;
+
+  let binding spec bus ~offset k =
+    let b = stored spec bus ~offset k (bus.wdata.:(7) @: bus.wdata.:[4, 0]) in
+    { bound = b.:(5); pin = b.:[4, 0] }
+  ;;
+
+  let copy_config spec bus ~offset d =
+    let b = stored spec bus ~offset (copy_offset + d) bus.wdata in
+    { on = b.:(7); invert = b.:(6); follow = b.:(5); source = b.:[4, 0] }
+  ;;
+
+  let configure spec bus ~offset =
+    { bindings = List.init total_pins ~f:(binding spec bus ~offset)
+    ; copies = List.init drivable_pins ~f:(copy_config spec bus ~offset)
+    ; open_drain =
+        stored spec bus ~offset (kinds_offset + 1) bus.wdata
+        @: stored spec bus ~offset kinds_offset bus.wdata
     }
   ;;
 
-  (* The 16 bytes at the pin's offsets, as read back. *)
-  let pin_readback c =
-    let selectors =
-      List.map2_exn c.kinds c.numbers ~f:(fun kind number -> kind @: zero 2 @: number)
+  (* -- the rules -- *)
+
+  (* Every physical pin's level, 2 flops late: 32 bits by pin number (uo
+     pins and 24..31 read 0). *)
+  let levels spec (i : _ I.t) =
+    let sync x = reg spec (reg spec x) in
+    concat_lsb [ sync i.ui_in; zero 8; sync i.uio_in; zero 8 ]
+  ;;
+
+  let level_of levels pin = mux pin (bits_lsb levels)
+
+  (* What engine pin k reads: its pin's level, 0 if unbound. *)
+  let engine_level levels (b : binding) = b.bound &: level_of levels b.pin
+
+  (* The drives of the engine pins bound to drivable pin d, by k. *)
+  let drivers config ~values ~enables d =
+    List.map3_exn config.bindings values enables ~f:(fun b value enable ->
+      { value; enable = enable &: b.bound &: (b.pin ==:. 8 + d) })
+  ;;
+
+  (* Open-drain: any enabled driver pulls low. *)
+  let open_drain_drive drivers =
+    { value = gnd; enable = reduce ~f:( |: ) (List.map drivers ~f:(fun d -> d.enable)) }
+  ;;
+
+  (* Push-pull: the lowest enabled driver drives. *)
+  let push_pull_drive drivers =
+    List.fold_right drivers ~init:released ~f:(fun d rest -> choose d.enable d rest)
+  ;;
+
+  (* Two or more push-pull drivers enabled. *)
+  let conflict drivers =
+    let _any, two =
+      List.fold drivers ~init:(gnd, gnd) ~f:(fun (any, two) d ->
+        any |: d.enable, two |: (any &: d.enable))
     in
-    let bytes t = [ t.:[7, 0]; t.:[15, 8] ] in
-    selectors
-    @ bytes c.value_table
-    @ bytes c.enable_table
-    @ bytes c.conflict_table
-    @ List.init 6 ~f:(fun _ -> zero 8)
+    two
   ;;
 
-  (* Bit [pin] of each engine's request, padded with 0s to 16 engines. *)
-  let engine_bits requests pin =
-    List.map requests ~f:(fun r -> r.:(pin)) @ List.init (16 - engines) ~f:(fun _ -> gnd)
+  let engine_drive ~open_drain drivers =
+    choose open_drain (open_drain_drive drivers) (push_pull_drive drivers)
   ;;
 
-  let source (i : _ I.t) ~pins_in ~pin ~kind ~number =
-    mux
-      kind
-      [ gnd
-      ; mux number (engine_bits i.engine_value pin)
-      ; mux number (engine_bits i.engine_enable pin)
-      ; mux number (bits_lsb pins_in)
-      ]
+  (* The copy's drive; [engine_drives] by drivable pin. *)
+  let copy_drive (c : copy) ~levels ~engine_drives =
+    let source_drive =
+      (* by pin number: ui 0..7 and 24..31 have no engine drive *)
+      let none = List.init 8 ~f:(fun _ -> released) in
+      let by_pin = none @ engine_drives @ none in
+      let pick f = mux c.source (List.map by_pin ~f) in
+      { value = pick (fun d -> d.value); enable = pick (fun d -> d.enable) }
+    in
+    let level = { value = level_of levels c.source; enable = vdd } in
+    let d = choose c.follow source_drive level in
+    { value = d.value ^: c.invert; enable = d.enable &: c.on }
   ;;
+
+  (* An engine that drives overrides the copy. *)
+  let pick ~engine ~copy = choose engine.enable engine copy
+
+  (* Open-drain: a drive of 1 releases. *)
+  let apply_kind ~open_drain d =
+    { value = d.value &: ~:open_drain; enable = d.enable &: ~:(open_drain &: d.value) }
+  ;;
+
+  (* What the pin outputs while released: 1 on an open-drain uo pin, else 0. *)
+  let pin_value ~is_uo ~open_drain d =
+    mux2 d.enable d.value (if is_uo then open_drain else gnd)
+  ;;
+
+  (* -- the unit -- *)
 
   let create_with_state (i : _ I.t) =
     let spec = Reg_spec.create ~clock:i.clock ~clear:i.clear () in
     let bus = i.bus in
     let offset = bus.addr -:. base in
-    (* inputs: 2-flop synchronizer *)
-    let pins_in = reg spec (reg spec (i.uio_in @: i.ui_in)) in
-    (* per pin: configuration and lookup *)
-    let configs = List.init pins ~f:(pin_config spec bus ~offset) in
-    let lookups =
-      List.mapi configs ~f:(fun pin c ->
-        let picked =
-          List.map2_exn c.kinds c.numbers ~f:(fun kind number ->
-            source i ~pins_in ~pin ~kind ~number)
-        in
-        let idx = concat_lsb picked in
-        ( mux idx (bits_lsb c.value_table)
-        , mux idx (bits_lsb c.enable_table)
-        , mux idx (bits_lsb c.conflict_table) ))
+    let config = configure spec bus ~offset in
+    let levels = levels spec i in
+    let values = List.concat_map i.engine_value ~f:bits_lsb in
+    let enables = List.concat_map i.engine_enable ~f:bits_lsb in
+    let drivers = List.init drivable_pins ~f:(drivers config ~values ~enables) in
+    let open_drain d = config.open_drain.:(d) in
+    let engine_drives =
+      List.mapi drivers ~f:(fun d ds -> engine_drive ~open_drain:(open_drain d) ds)
     in
-    let value = concat_lsb (List.map lookups ~f:(fun (v, _, _) -> v)) in
-    let enable = concat_lsb (List.map lookups ~f:(fun (_, e, _) -> e)) in
-    let conflict_now = concat_lsb (List.map lookups ~f:(fun (_, _, c) -> c)) in
-    let value_q = reg spec value in
-    (* sticky conflicts; the host writes 1s to clear *)
+    let pins =
+      List.mapi engine_drives ~f:(fun d engine ->
+        let copy = copy_drive (List.nth_exn config.copies d) ~levels ~engine_drives in
+        let drive = apply_kind ~open_drain:(open_drain d) (pick ~engine ~copy) in
+        pin_value ~is_uo:(d < 8) ~open_drain:(open_drain d) drive, drive.enable)
+    in
+    let value = concat_lsb (List.map pins ~f:fst) in
+    let enable = concat_lsb (List.map pins ~f:snd) in
+    (* sticky conflicts (push-pull only); the host writes 1s to clear *)
+    let conflicts =
+      concat_lsb (List.mapi drivers ~f:(fun d ds -> conflict ds &: ~:(open_drain d)))
+    in
     let cleared =
-      mux2 (bus.write &: (offset ==:. 0x101)) bus.wdata (zero 8)
-      @: mux2 (bus.write &: (offset ==:. 0x100)) bus.wdata (zero 8)
+      let w k = mux2 (bus.write &: (offset ==:. k)) bus.wdata (zero 8) in
+      w (conflicts_offset + 1) @: w conflicts_offset
     in
-    let sticky = wire pins in
-    sticky <== reg spec ((sticky &: ~:cleared) |: conflict_now);
+    let sticky = wire drivable_pins in
+    sticky <== reg spec ((sticky &: ~:cleared) |: conflicts);
     (* register reads *)
-    let pin_bytes = List.map configs ~f:pin_readback in
-    let read_pin = mux offset.:[7, 4] (List.map pin_bytes ~f:(mux offset.:[3, 0])) in
+    let bytes =
+      List.init size ~f:(fun k ->
+        if k < total_pins
+        then (
+          let b = List.nth_exn config.bindings k in
+          b.bound @: zero 2 @: b.pin)
+        else if k >= copy_offset && k < copy_offset + drivable_pins
+        then (
+          let c = List.nth_exn config.copies (k - copy_offset) in
+          concat_msb [ c.on; c.invert; c.follow; c.source ])
+        else if k = kinds_offset
+        then config.open_drain.:[7, 0]
+        else if k = kinds_offset + 1
+        then config.open_drain.:[15, 8]
+        else if k = conflicts_offset
+        then sticky.:[7, 0]
+        else if k = conflicts_offset + 1
+        then sticky.:[15, 8]
+        else zero 8)
+    in
     let read_byte =
       mux2
-        (offset <:. 0x100)
-        read_pin
-        (mux2
-           (offset ==:. 0x100)
-           sticky.:[7, 0]
-           (mux2 (offset ==:. 0x101) sticky.:[15, 8] (zero 8)))
+        (offset.:[15, 7] ==:. 0)
+        (mux offset.:[6, 0] (bytes @ List.init (128 - size) ~f:(fun _ -> zero 8)))
+        (zero 8)
     in
-    let rdata = reg spec read_byte in
     let o =
-      { O.pins_in
-      ; uo_out = value_q.:[7, 0]
-      ; uio_out = value_q.:[15, 8]
+      { O.engine_level =
+          List.chunks_of
+            (List.map config.bindings ~f:(engine_level levels))
+            ~length:engine_pins
+          |> List.map ~f:concat_lsb
+      ; uo_out = reg spec value.:[7, 0]
+      ; uio_out = reg spec value.:[15, 8]
       ; uio_oe = reg spec enable.:[15, 8]
-      ; conflict = reg spec conflict_now
-      ; bus = { rdata }
+      ; bus = { rdata = reg spec read_byte }
       }
     in
-    o, { State.pin_bytes = List.map pin_bytes ~f:(fun b -> List.take b 10); sticky }
+    o, { config; sticky; bytes }
   ;;
 
   let create i = fst (create_with_state i)
