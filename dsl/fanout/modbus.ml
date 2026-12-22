@@ -109,8 +109,8 @@ let%transaction transact =
     waiting := gnd;
     wait (stable (is rx high) ~for_:(cycles_of t3_5)) ~timeout:(ms 1000) ~else_:[ fail Bus_busy ];
     pop request ~into:address;
+    drive de high (* between the pops: a frame buffer's go 2 cycles apart; it lands as the run ends *);
     pop request ~into:fn;
-    drive de high;
     hold (us 1);
     send_request;
     drive de low;

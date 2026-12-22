@@ -144,7 +144,8 @@ let deliver = seq [ push rx_heads (vdd @: head); received_ok ]
    as a receiver does. *)
 let sent_frame =
   frame_bits ~payload:(stream tx_data ~words:dlc_bytes ~into:rx_data)
-  @ [ branch transmitted [ monitored ~else_:[ error ] [ reserved (ones 7) (* EOF *) ] ] ]
+  @ [ branch transmitted [ monitored ~else_:[ rx_error ] [ reserved (ones 7) (* EOF *) ] ] ]
+  (* rx_error, as [error] here (transmitted): the frame's handler, so one context fewer *)
 
 let received_frame = frame_bits ~payload:(stream rx_data ~words:dlc_bytes)
 

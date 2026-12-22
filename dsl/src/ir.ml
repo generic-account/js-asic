@@ -20,7 +20,7 @@ and expr_node =
   | Mux of expr * expr list
   | Select of expr * int * int
   | Concat of expr list (* MSB first *)
-  | Shift of expr * expr list (* log_shift: by the run-time amount, the value shifted by 0, 1, ... (the first is the value) *)
+  | Shift of expr * expr list (* log_shift: by the run-time amount, the value shifted by 0, 1, ... (the first is the value; an amount past the list: 0s) *)
   | Is of pin * level
   | Rises of pin
   | Falls of pin
@@ -59,7 +59,7 @@ type node =
       else_ : node list option;
     }
   (* CRC sees data before stuffing, character framing and line coding. *)
-  | Crc of { width : int; poly : int; init : int; xor_out : int; ok : expr option; reg : expr option; over : node list }
+  | Crc of { width : int; poly : int; init : int; xor_out : int; ok : expr option; over : node list }
   | Stuffed of { after : int; value : expr option; over : node list; else_ : node list option }
   | Chars of { parity : [ `Even | `Odd ] option; stop : int; ok : expr option; over : node list; else_ : node list option }
   | By_receiver of node list

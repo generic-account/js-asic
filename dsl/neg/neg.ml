@@ -32,6 +32,7 @@ let%to_host bytes_out = bits 8
 let%var long = bits 64 and huge = bits 33 and rf_46 = bits 736
 let%param flag_p = bits 1
 let%from_host quads_in = bits 32
+let%from_host deep_in = bits 8 ~depth:64 (* a frame buffer *)
 let%to_host quads_out = bits 32
 let line_ = line ~tx ~rx (Timing.period (us 1))
 let rises_rx = rises rx
@@ -439,12 +440,6 @@ let () =
             | 0 -> [ receive line_ ~hunt:vdd ~within:v ~else_:[ goto 1 ] []; goto 0 ]
             | _ -> [ v := (v *: w).:[7, 0]; hold (cycles 1) ]) ]);
   ignore (proc "hunt" [ receive line_ ~hunt:(of_int ~width:2 1) ~within:v ~else_:[ w := v ] [ field w ]; v := w ]);
-  (* The CRC register. *)
-  expect_error "crc ~reg of another width" (fun () -> crc ~ok ~reg:v ~width:16 ~poly:7 [ field w ]);
-  expect_error "crc ~reg into a param" (fun () -> proc "rp" [ send line_ [ crc ~reg:p ~width:8 ~poly:7 [ field v ] ] ]);
-  expect_error "crc ~reg tested inside the crc" (fun () ->
-      proc "rt" [ send line_ [ crc ~reg:w ~width:8 ~poly:7 [ field v; branch (msb w) [ field v ] ] ] ]);
-  ignore (proc "reg" [ send line_ [ crc ~reg:w ~width:8 ~poly:7 [ field v ]; branch (msb w) [ field (~:w) ] ] ]);
   (* Characters: their parity and stop bits into ~ok. *)
   expect_error "chars ~ok of 8 bits" (fun () -> chars ~ok:v ~stop:1 [ field w ]);
   expect_error "chars ~ok tested inside" (fun () ->
@@ -518,13 +513,15 @@ let () =
   expect_entries "16 bytes: a flop FIFO, one each" 16 (Declare.from_host "bytes16" (bits 8 ~depth:16));
   expect_entries "17 bytes: frame buffer, two each" 9 (Declare.from_host "bytes17" (bits 8 ~depth:17));
   expect_entries "17 9-bit words do not pack" 17 (Declare.from_host "nines17" (bits 9 ~depth:17));
-  expect_entries "6 99-bit words, 7 entries each" 42 (Declare.from_host "wide" (bits 99 ~depth:6));
+  expect_error "6 99-bit words: a frame buffer's" (fun () -> Declare.from_host "wide" (bits 99 ~depth:6));
+  expect_entries "2 99-bit words, 7 entries each" 14 (Declare.from_host "wide2" (bits 99 ~depth:2));
+  expect_entries "17 16-bit words: a frame buffer's" 17 (Declare.from_host "w16" (bits 16 ~depth:17));
   expect_entries "99-bit default: 2 words" 14 (Declare.from_host "wide_default" (bits 99));
   expect_error "2050 bytes: past FULL's 1024 entries" (fun () ->
       proc "deep" [ wait (has_data (Declare.from_host "bytes2050" (bits 8 ~depth:2050))) ]);
   expect_error "has_room past 8 32-bit words" (fun () -> has_room quads_out ~words:(of_int ~width:4 9));
   expect_error "stream past 8 32-bit words" (fun () -> stream quads_in ~words:(of_int ~width:4 9));
-  ignore (proc "quads" [ wait (has_room quads_out ~words:(of_int ~width:4 8)); send line_ [ stream quads_in ~words:(of_int ~width:4 8) ] ]);
+  ignore (proc "quads" [ wait (has_room quads_out ~words:(of_int ~width:4 8)); send line_ [ stream quads_in ] ]);
   ignore (Declare.from_host "deep" (bits 8 ~depth:2048) (* checked where a process uses it *));
   (* One CRC wider than 1 bit at a time. *)
   expect_error "crc inside crc" (fun () -> crc ~ok ~width:8 ~poly:7 [ field v; crc ~ok ~width:5 ~poly:5 [ field w ] ]);
@@ -533,7 +530,7 @@ let () =
   ignore (proc "parity in crc" [ send line_ [ crc ~width:8 ~poly:7 [ field v; crc ~width:1 ~poly:1 [ field w ] ] ] ]);
   (* Engine limits: a process fits the largest class (Chip.full). *)
   expect_error "47 register words" (fun () -> proc "rw" [ rf_46 := ~:rf_46; v := v ]);
-  expect_error "a 1-bit param takes a word" (fun () -> proc "rp" [ rf_46 := ~:rf_46; branch flag_p [ fail 0 ] ]);
+  ignore (proc "a 1-bit param is a flag" [ rf_46 := ~:rf_46; branch flag_p [ fail 0 ] ]);
   ignore (proc "46 register words, and 2 temps" [ rf_46 := ~:rf_46 ]);
   let flags k = List.init k (fun i -> Declare.var (Printf.sprintf "f%d" i) (bits 1)) in
   let set l = List.map (fun f -> f := vdd) l in
@@ -584,10 +581,10 @@ let () =
   expect_error "two tests in one bit" (fun () -> proc "t2" [ send fast [ field v; branch ok [ field w ]; branch ok [ field w ] ] ]);
   expect_error "a test and the next ~bits" (fun () -> proc "tb" [ send fast [ field v; branch ok [ field w ~bits:(n +: n) ] ] ]);
   expect_error "a test, then an item with no bits" (fun () ->
-      proc "te" [ send fast [ field v; branch ok [ reserved vdd ]; stream bytes_in ~words:n; field w ] ]);
-  ignore (proc "an item with no bits, queued" [ send fast [ field v; stream bytes_in ~words:n; field w ] ]);
+      proc "te" [ send fast [ field v; branch ok [ reserved vdd ]; stream deep_in ~words:n; field w ] ]);
+  ignore (proc "an item with no bits, queued" [ send fast [ field v; stream deep_in ~words:n; field w ] ]);
   expect_error "a crc after a stream of no words" (fun () ->
-      proc "tc" [ send fast [ field v; branch ok [ reserved vdd ]; crc ~width:8 ~poly:7 [ stream bytes_in ~words:n ] ] ]);
+      proc "tc" [ send fast [ field v; branch ok [ reserved vdd ]; crc ~width:8 ~poly:7 [ stream deep_in ~words:n ] ] ]);
   (* R2: a test after a frame's last bit delays the run after it. *)
   ignore (proc "no trailing test" [ send six [ field v ]; v := w; v := w; send six [ field v ] ]);
   expect_error "a trailing test delays the run" (fun () ->
@@ -615,9 +612,10 @@ let () =
   let dw = Declare.var "dw" (bits 32) and five = Declare.var "five" (bits 5) and h16 = Declare.var "h16" (bits 16) in
   expect_error "log_shift that rotates" (fun () -> log_shift rotl v n);
   expect_error "log_shift of 33 bits" (fun () -> log_shift srl huge n);
-  expect_error "log_shift by 6 bits" (fun () -> log_shift srl v (v.:[5, 0]));
+  expect_error "log_shift by 17 bits" (fun () -> log_shift srl v (huge.:[16, 0]));
+  ignore (log_shift srl v h16);
   expect_run "log_shift, one word by a var" 2 [ v := log_shift srl v n; hold (cycles 1) ];
-  expect_run "log_shift, one word by 5 bits" 3 [ v := log_shift srl v five; hold (cycles 1) ];
+  expect_run "log_shift, one word by 5 bits" 2 [ v := log_shift srl v five; hold (cycles 1) ];
   expect_run "log_shift, two words by a var" 5 [ dw := log_shift sll dw n; hold (cycles 1) ];
   expect_run "log_shift, two words, computed" 5 [ dw := log_shift sll dw (n +:. 1); hold (cycles 1) ];
   expect_error "mux on a 17-bit selector" (fun () -> proc "m17" [ v := mux huge.:[16, 0] [ v; w ] ]);
@@ -637,12 +635,11 @@ let () =
   ignore (proc "machine, a step, itself" [ m; v := w; m ]);
   let plain = machine 0 (fun _ -> [ hold (cycles 1) ]) in
   ignore (proc "machine without ~on twice" [ plain; plain ]);
-  (* R13: a line's run-time lengths fit 2 register words. *)
-  expect_error "line lengths of 3 words" (fun () ->
+  (* A run-time line length is one register or a pair. *)
+  expect_error "line length of 33 bits" (fun () ->
       line ~tx (Timing.clocked ~sample:Rise clk ~t_low:(cycles_of ~min:(cycles 4) huge) ~t_high:(cycles 4)));
   ignore (line ~tx (Timing.clocked ~sample:Rise clk ~t_low:(cycles_of ~min:(cycles 4) dw) ~t_high:(cycles_of ~min:(cycles 4) dw)));
-  expect_error "line lengths: two 2-word ones" (fun () ->
-      line ~tx (Timing.clocked ~sample:Rise clk ~t_low:(cycles_of ~min:(cycles 4) dw) ~t_high:(cycles_of ~min:(cycles 4) (~:dw))));
+  ignore (line ~tx (Timing.clocked ~sample:Rise clk ~t_low:(cycles_of ~min:(cycles 4) dw) ~t_high:(cycles_of ~min:(cycles 4) (~:dw))));
   (* R19: stream ~count into one register. *)
   expect_error "stream ~count of 33 bits" (fun () -> stream bytes_out ~until:ok ~count:huge);
   expect_error "stream ~count into a 1-bit var" (fun () -> stream bytes_out ~until:(is rx low) ~count:ok);
@@ -660,11 +657,120 @@ let () =
   let e20 = Declare.var "e20" (bits 20) and f20 = Declare.var "f20" (bits 20) in
   expect_error "elapsed into a concatenation" (fun () -> wait ~elapsed:(v @: w) ok);
   expect_error "elapsed into a 1-bit var" (fun () -> wait ~elapsed:ok rises_rx);
-  expect_error "two wide ~elapsed vars" (fun () -> proc "we" [ wait ~elapsed:e20 ok; wait ~elapsed:f20 ok ]);
-  ignore (proc "one wide ~elapsed var" [ wait ~elapsed:e20 ok; wait ~elapsed:e20 (~:ok); wait ~elapsed:v ok ]);
-  (* R5: crc ~reg into the one CRCV pair. *)
-  expect_error "crc ~reg into a concatenation" (fun () -> crc ~reg:(v @: w) ~width:16 ~poly:7 [ field n ]);
-  expect_error "two crc ~reg vars" (fun () ->
-      proc "cr2" [ send line_ [ crc ~reg:w ~width:8 ~poly:7 [ field v ] ]; send line_ [ crc ~reg:r ~width:8 ~poly:7 [ field v ] ] ]);
-  ignore (proc "one crc ~reg var" [ send line_ [ crc ~reg:w ~width:8 ~poly:7 [ field v ] ]; send line_ [ crc ~reg:w ~width:8 ~poly:9 [ field v ] ] ]);
+  ignore (proc "two wide ~elapsed vars (pairs)" [ wait ~elapsed:e20 ok; wait ~elapsed:f20 ok; wait ~elapsed:v ok ]);
+  (* The revised instruction set (isa.ml): (b) of its review. [crc ~reg]
+     is gone (a type error). *)
+  let need name field want pr =
+    let got = List.assoc field (Chip.limits (needs pr)) in
+    if got = want then Printf.printf "%-36s %s %d\n" name field got
+    else (
+      incr failures;
+      Printf.printf "%-36s NOT CAUGHT: %s %d, not %d\n" name field got want)
+  in
+  (* x := e: a word of x read after it is written takes a temp (2 words, 2 flags). *)
+  let q = List.init 6 (fun i -> Declare.var (Printf.sprintf "q%d" i) (bits 16)) in
+  let first k = List.filteri (fun i _ -> i < k) q in
+  let reverse k = concat_msb (first k) := concat_msb (List.rev (first k)) in
+  expect_error "6 words reversed: 3 temps" (fun () -> proc "t6" [ reverse 6 ]);
+  ignore (proc "4 words reversed: 2 temps" [ reverse 4 ]);
+  ignore (proc "4 words rotated: 1 temp" [ concat_msb (first 4) := concat_msb (List.tl (first 4) @ [ List.hd q ]) ]);
+  ignore (proc "byte shift of 6 words: high first" [ concat_msb q := (concat_msb q).:[87, 0] @: zero 8 ]);
+  let fa = Declare.var "fa" (bits 1) and fb = Declare.var "fb" (bits 1) and fc = Declare.var "fc" (bits 1) in
+  let a16 = Declare.var "a16" (bits 16) and b13 = Declare.var "b13" (bits 13) and b14 = Declare.var "b14" (bits 14) in
+  expect_error "3 flags read after written" (fun () ->
+      proc "tf" [ concat_msb [ a16; fa; fb; fc; b13 ] := concat_msb [ fa; fb; fc; b13; a16 ] +:. 1 ]);
+  ignore (proc "2 flags read after written" [ concat_msb [ a16; fa; fb; b14 ] := concat_msb [ fa; fb; b14; a16 ] +:. 1 ]);
+  (* One THR per FIFO while an ~on watches it. *)
+  let watched_in on_words inner_words =
+    proc "tw"
+      [ machine 0 ~on:[ (has_data deep_in ~words:on_words, 1) ] (function
+          | 0 -> [ wait (has_data deep_in ~words:inner_words); hold (cycles 1) ]
+          | _ -> [ hold (cycles 1) ]) ]
+  in
+  expect_error "~on threshold, another inside" (fun () -> watched_in v w);
+  ignore (watched_in v v);
+  (* SL and THR are destinations: a bare var is moved, 1 per 16 bits; an op writes them. *)
+  expect_run "stable length, a 32-bit var: 2 moves" 2 [ wait (stable ok ~for_:(cycles_of dw)) ];
+  expect_run "stable length computed: op into SL" 1 [ wait (stable ok ~for_:(cycles_of (v +: w))) ];
+  expect_run "32-bit stable length by +:: 1 more" 3 [ wait (stable ok ~for_:(cycles_of (dw +: dw))) ];
+  expect_run "32-bit stable length by &:: none" 2 [ wait (stable ok ~for_:(cycles_of (dw &: dw))) ];
+  expect_run "~words computed: op into THR" 1 [ wait (has_data deep_in ~words:(v +: w)) ];
+  (* ~: costs 1 where the value is read in place. *)
+  expect_run "~: of a timed length: 1" 1 [ hold (cycles_of (~:v)) ];
+  expect_run "a var as a timed length: 0" 0 [ hold (cycles_of v) ];
+  (* Run-time line lengths: copies of registers, an expression in its own. *)
+  let per x = line ~tx (Timing.period (cycles_of ~min:(cycles 4) x)) in
+  need "line length a var: no own word" "rf_words" 4 (proc "lv" [ send (per w) [ field v ] ]);
+  need "line length ~:: its own word" "rf_words" 5 (proc "le" [ send (per (~:w)) [ field v ] ]);
+  let dw2 = Declare.var "dw2" (bits 32) in
+  expect_error "5 copy words of line lengths" (fun () ->
+      proc "cp5" [ send (per dw) [ field v ]; send (per dw2) [ field v ]; send (per w) [ field v ] ]);
+  ignore (proc "4 copy words" [ send (per dw) [ field v ]; send (per dw2) [ field v ] ]);
+  let div = Declare.var "div" (bits 16) in
+  let by_div = line ~tx ~rx (Timing.period (cycles_of ~min:(cycles 16) div)) in
+  expect_error "line length read in its own frame" (fun () -> proc "lr" [ receive by_div [ field div ] ]);
+  ignore (proc "line length read elsewhere" [ receive by_div [ field h16 ]; div := h16 ]);
+  (* A flop FIFO sends its front word only. *)
+  expect_error "flop FIFO stream of n words" (fun () -> proc "fw" [ send line_ [ stream bytes_in ~words:n ] ]);
+  ignore (proc "frame buffer stream of n words" [ send line_ [ stream deep_in ~words:n ] ]);
+  expect_error "two streams from a flop FIFO" (fun () -> proc "f2" [ send line_ [ stream bytes_in; stream bytes_in ] ]);
+  ignore (proc "flop FIFO stream in either arm" [ send line_ [ branch ok [ stream bytes_in ] ~else_:[ stream bytes_in ] ] ]);
+  (* A frame buffer: words of at most 16 bits (above); takes, pops and pushes 2 cycles apart. *)
+  let deep_out = Declare.to_host "deep_out" (bits 8 ~depth:64) and deep16 = Declare.from_host "deep16" (bits 16 ~depth:32) in
+  expect_error "two pops of a frame buffer, 1 apart" (fun () -> proc "p2" [ pop deep_in ~into:v; pop deep_in ~into:w ]);
+  ignore (proc "two pops, a step between" [ pop deep_in ~into:v; drive tx low; pop deep_in ~into:w ]);
+  expect_error "pop into two vars of a frame buffer" (fun () -> proc "pv" [ pop deep16 ~into:(v @: w) ]);
+  ignore (proc "pop into one var of a frame buffer" [ pop deep16 ~into:h16 ]);
+  expect_error "pop, then a stream from it" (fun () -> proc "ps" [ pop deep_in ~into:v; send line_ [ stream deep_in ] ]);
+  ignore (proc "pop, a step, a stream" [ pop deep_in ~into:v; w := v; send line_ [ stream deep_in ] ]);
+  expect_error "stream into it, then a push" (fun () -> proc "sp" [ receive line_ [ stream deep_out ]; push deep_out v ]);
+  ignore (proc "stream, a step, a push" [ receive line_ [ stream deep_out ]; v := w; push deep_out v ]);
+  let cut first =
+    proc "pc"
+      [ machine 0 ~on:[ (ok, 1) ] (function
+          | 0 -> [ push deep_out v; hold (cycles 1) ]
+          | _ -> first @ [ push deep_out w; hold (cycles 1) ]) ]
+  in
+  expect_error "push, cut, push at once" (fun () -> cut []);
+  ignore (cut [ v := w ]);
+  let short = line ~tx (Timing.pulses ~zero:[ (high, cycles 1) ] ~one:[ (high, cycles 1); (low, cycles 1) ] ()) in
+  let bits1 = Declare.from_host "bits1" (bits 1 ~depth:32) and bits2 = Declare.from_host "bits2" (bits 2 ~depth:32) in
+  expect_error "frame buffer: words of 1 cycle" (fun () -> proc "fb1" [ send short [ stream bits1 ] ]);
+  ignore (proc "frame buffer: words of 2 cycles" [ send short [ stream bits2 ] ]);
+  (* A CRC steps once in 2 cycles. *)
+  let ln k = Declare.pin (Printf.sprintf "ln%d" k) output in
+  let quad = line ~tx:(lanes [ ln 0; ln 1; ln 2; ln 3 ]) (Timing.period (cycles 4)) in
+  let dual = line ~tx:(lanes [ ln 4; ln 5 ]) (Timing.period (cycles 4)) in
+  expect_error "crc on 4 lanes of 4 cycles" (fun () -> proc "cq" [ send quad [ crc ~width:8 ~poly:7 [ field v ] ] ]);
+  ignore (proc "crc on 2 lanes of 4 cycles" [ send dual [ crc ~width:8 ~poly:7 [ field v ] ] ]);
+  (* Engine tables: armed sets (on_entries + 1), contexts, transactions. *)
+  let inner_m = machine 0 ~on:[ (ok, 0) ] (fun _ -> [ hold (cycles 1) ]) in
+  let nest l = List.concat_map (fun f -> [ machine 0 ~on:[ (f, 0) ] (fun _ -> [ inner_m ]); v := w ]) l in
+  expect_error "11 armed sets, 6 entries" (fun () -> proc "as" (nest (flags 5)));
+  ignore (proc "7 armed sets, 4 entries" (nest (flags 3)));
+  let stuffs k = List.init k (fun i -> send line_ [ stuffed ~after:(i + 1) [ field v ] ]) in
+  expect_error "9 contexts" (fun () -> proc "cx" (stuffs 9));
+  ignore (proc "8 contexts" (stuffs 8));
+  let ts k = Declare.process "tr" (List.init k (fun i -> Declare.transaction (Printf.sprintf "t%d" i) [ v := w ])) in
+  expect_error "9 transactions" (fun () -> ts 9);
+  ignore (ts 8);
+  (* HUNT: a pattern of at most 16 bits; a constant bound up to 510, else a register. *)
+  expect_error "hunt of 17 bits" (fun () -> receive line_ ~hunt:(ones 17) [ field v ]);
+  ignore (receive line_ ~hunt:(ones 16) [ field v ]);
+  expect_error "~within of 33 bits" (fun () -> receive line_ ~hunt:vdd ~within:huge ~else_:[ fail 0 ] [ field v ]);
+  let within k = [ receive line_ ~hunt:vdd ~within:(of_int ~width:10 k) ~else_:[ fail 0 ] [ field v ] ] in
+  expect_run ~pins:[ rx => ui 0 ] "~within 511: loaded" 1 (within 511);
+  expect_run ~pins:[ rx => ui 0 ] "~within 510: in the item" 0 (within 510);
+  need "~within 511: its own register" "rf_words" 4 (proc "w511" (within 511));
+  need "~within 510: none" "rf_words" 3 (proc "w510" (within 510));
+  (* Timing.pulses: the line slot's SYM, 2 constant levels a symbol, each under 2^20 cycles. *)
+  let sym zero = Timing.pulses ~zero ~one:[ (high, cycles 1); (low, cycles 1) ] () in
+  expect_error "pulse of 2^20 cycles" (fun () -> sym [ (high, cycles (1 lsl 20)); (low, cycles 1) ]);
+  ignore (sym [ (high, cycles ((1 lsl 20) - 1)); (low, cycles 1) ]);
+  expect_error "pulses: 3 levels a symbol" (fun () -> sym [ (high, cycles 1); (low, cycles 1); (high, cycles 1) ]);
+  expect_error "pulses: a run-time pulse" (fun () -> sym [ (high, cycles_of v); (low, cycles 1) ]);
+  (* 1-bit params and results are flags, not register words. *)
+  expect_error "32 1-bit vars and a 1-bit param" (fun () -> proc "fp" (set (flags 32) @ [ branch flag_p [ fail 0 ] ]));
+  need "17 flags: no register word" "rf_words" 2 (proc "f17" (set (flags 17)));
+  need "17 flags and 2 temps" "flags" 19 (proc "f17b" (set (flags 17)));
   if !failures > 0 then exit 1

@@ -122,7 +122,7 @@ let%transaction read_biss = [ biss_frame ~bad:fail ~deliver:[] ]
    Report 0 for success or
    the host error index plus one, then warning and position. *)
 let%param interval = bits 16
-let%to_host samples = bits 36 ~depth:32
+let%to_host samples = bits 36 ~depth:5 (* a flop FIFO: a frame buffer's words have at most 16 bits *)
 
 let report e =
   seq
