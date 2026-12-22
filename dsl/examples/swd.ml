@@ -35,10 +35,13 @@ let read_frame =
     branch (ack ==:. 0b001) [ by_receiver [ crc ~width:1 ~poly:1 ~ok:data_ok [ field rdata ] ] ];
     turnaround ]
 
+(* The ACK test comes before the turnaround, not after it: a test after a
+   frame's last bit would delay the retry's run, which has 8 cycles. *)
 let write_frame =
   [ request gnd;
-    turnaround;
-    branch (ack ==:. 0b001) [ crc ~width:1 ~poly:1 [ field wdata ]; reserved (zero 8) (* idle cycles *) ] ]
+    branch (ack ==:. 0b001)
+      [ turnaround; crc ~width:1 ~poly:1 [ field wdata ]; reserved (zero 8) (* idle cycles *) ]
+      ~else_:[ turnaround ] ]
 
 (* Repeat the whole transfer while the target answers WAIT. *)
 type state = Try

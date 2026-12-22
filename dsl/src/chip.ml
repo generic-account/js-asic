@@ -34,6 +34,19 @@ let fifo_entries = 16 (* 16-bit entries of a flop FIFO at most; a FIFO declared 
 let latency_in = 2 (* a pin is seen this late (synchronisers) *)
 let latency_out = 1 (* a drive reaches the pin this late (pin sharing registers outputs) *)
 
+(* The same on every engine, from the engine instruction set (hw/src/isa.ml,
+   its top comment). dsl does not depend on hw, so the numbers are copied
+   here; each names what it comes from in isa.ml. *)
+let word_bits = 16 (* a register word: isa.ml's RF words (rf_words x 16), PR, ACC *)
+let wide_elapsed = 1 (* wait ~elapsed vars wider than 16 bits: isa.ml's one ELV register pair *)
+let crc_regs = 1 (* crc ~reg vars: isa.ml's one CRCV register pair *)
+let shift_bits = 32 (* the widest log_shift: isa.ml's FSHP shifts B:A (two words) *)
+let shift_amount_bits = 5 (* a log_shift amount: isa.ml's FSHP takes PR[4:0] (one word by a 4-bit amount: B[3:0]) *)
+let selector_bits = 16 (* the selector of a mux not on a 1-bit var: isa.ml's PR *)
+let line_words = 2 (* register words of one line's run-time lengths: isa.ml's ports A, B, read as a START issues *)
+let count_bits = 16 (* a stream ~count var: isa.ml's UNTIL COUNT, one register *)
+let thresholds = 1 (* has_data / has_room ~words thresholds (other than 1) per FIFO: isa.ml's THR[ch] *)
+
 (* Where the study gives no number (flags; TINY's timers and pins) the class
    keeps STD's. *)
 let full =

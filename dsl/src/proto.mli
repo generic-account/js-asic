@@ -15,7 +15,11 @@
 
     {b Expressions} are Hardcaml's: this module includes [Hardcaml.Comb.S]
     ([==:], [+:], [@:], [mux2], [of_int ~width], [.:[hi, lo]], ...) with
-    Hardcaml's meaning, built by [Comb.Make] over our IR.
+    Hardcaml's meaning, built by [Comb.Make] over our IR. The engine
+    shifts in 0s: [log_shift] takes [srl] or [sll], of at most
+    [Chip.shift_bits] bits by an amount of at most [Chip.shift_amount_bits];
+    a [mux] selector that is not a 1-bit var has at most
+    [Chip.selector_bits], and a mux of 1-bit values needs a 1-bit one.
 
     {b Steps} run in order; an assignment is visible to the next step.
     [send], [receive], [hold] and [wait] take time, and so does [pop]
@@ -37,7 +41,12 @@
     bits, CRC width and configurations (parity aside), FIFOs and their
     16-bit entries, program words, and pins. A process that fits no class
     is a build error; [program] places each on an engine of its chip. Every
-    watched condition has at most [Chip.inputs] inputs.
+    watched condition has at most [Chip.inputs] inputs. Limits that are
+    the same on every engine are in [Chip] too, from the engine's
+    instruction set (hw/src/isa.ml), each stated where its topic is:
+    [~elapsed], [crc ~reg], [log_shift], [mux], [pop] into a
+    concatenation, a line's run-time lengths, [stream ~count], FIFO
+    thresholds, and a [machine] with [~on] right after itself.
 
     {b Programs} build for [Chip.default], or the chip [chip ~engines] gives.
 
@@ -76,13 +85,18 @@ val bits : ?depth:int -> int -> width
       concatenation, 1 per piece: a part's bits that land in one 16-bit
       word of the result, none for a part of 0s ([a @: b @: c] of bytes
       is 3, [zero 8 @: a] 1); an n-way [mux], n - 1 per 16 bits, and 1
-      more if its selector is not a 1-bit var (or its [~:]); a select, 1
-      per 16 bits selected; [log_shift], 1 per 16 bits; [~:], 0; a
-      multiply is a build error; storing into a concatenation costs each
-      var's 16-bit words.
+      more if its selector is not a 1-bit var (or its [~:]); a [mux2] on a
+      1-bit var whose arm for the var's 0 is a constant other than 0, 1
+      more per 16 bits of that constant that are not 0, unless [:=] stores
+      the mux into one var; a select, 1 per 16 bits selected; [log_shift],
+      1 per 16 bits, and 1 more unless its amount is computed (an
+      operator) or, for at most 16 bits shifted by at most 4, a var of 2
+      bits or more; [~:], 0; a multiply is a build error; storing into a
+      concatenation costs each var's 16-bit words.
     A timed step's run-time lengths, the [stable]s and [~words] it watches
     and its first bit's work (Lines) cost as expressions at the end of the run
-    before it. A run's [drive]s land together as it ends (a pin driven
+    before it; a run-time [stable] length or [~words] costs 1 more, to store
+    it (also in a [branch] or an [~on]). A run's [drive]s land together as it ends (a pin driven
     twice in one run is a build error), but not before the transfer
     before it releases (Lines); the next timed step, or the transaction's
     end, starts then. [summary] shows each process's longest run and
@@ -167,7 +181,9 @@ val stable : t -> for_:time -> t
 type +'dir channel
 
 val has_data : ?words:t -> [ `From_host ] channel -> t
-(** Holds at least [words] (default 1) whole words not yet removed. *)
+(** Holds at least [words] (default 1) whole words not yet removed. A
+    FIFO has one threshold besides 1: one constant [words] in a process,
+    or run-time ones, one per watched condition (also for [has_room]). *)
 
 val has_room : ?words:t -> [ `To_host ] channel -> t
 (** Can take [words] (default 1) more whole words without dropping one. *)
@@ -199,7 +215,9 @@ type no_machine
     timing places both where the wire sees them (Pin time). A bit is
     {e ours} if this side drives tx in it.
     - {b End.} The steps after a transfer start the cycle after its last
-      bit's read; after an item's [~else_], the bit that set it off is
+      bit's read, and after the work that follows it in the frame (a test
+      after the last item, an item with no bits; see Due), which they add
+      to their run; after an item's [~else_], the bit that set it off is
       the last. A transfer that drives tx or a clock in its last bit
       {e releases} them at the change of the bit that would follow (if
       the other side's clock makes one: in SPI modes 1 and 3 it does not,
@@ -216,7 +234,10 @@ type no_machine
       in a frame, a sent value, a test, [~bits], [~words], a stream
       word) starts after the bit before is read and must end before it
       is due, at the shortest bits the timing and [min]s allow: a build
-      error otherwise. A [chars] start bit is never due for its sender
+      error otherwise. The work of one gap adds up: every test between
+      the two bits, the bit's own item's, and 1 for each item before it
+      in the gap that may have no bits (a run-time count that may be 0),
+      unless nothing comes between that item and the bit before it. A [chars] start bit is never due for its sender
       (tx idles until it is ready); its reader must be waiting for its
       fall, so it is due at its change. Nothing else can be late.
     - {b Pin time.} Every read is where the wire sees it. Where this
@@ -323,6 +344,8 @@ type coding = Ir.coding = Nrz | Nrzi | Manchester
 
 type line
 
+(** A line's run-time lengths together take at most [Chip.line_words]
+    register words (one per 16 bits of each distinct [cycles_of]). *)
 val line :
   ?tx:[> `Low ] pin ->
   ?rx:[> `Read ] pin ->
@@ -341,7 +364,10 @@ val line :
 
     - [field x]: data. Sent from [x]; read into the var [x], written when
       its last bit is read (a param or an expression cannot be read: build
-      error; a constant is not data: use [expect] or [reserved]).
+      error; a constant is not data: use [expect] or [reserved]). Each
+      16-bit word of [x] (each var of a concatenation, each 16 bits of a
+      wider var) is written as its own last bit is read, so a transfer
+      that ends early leaves the words already read written.
     - [expect c ~else_]: a fixed value. Sent as [c]; read and compared, and
       [else_] runs on a difference.
     - [reserved c]: a fixed value. Sent as [c]; read and ignored.
@@ -379,8 +405,9 @@ val stream :
     that (cut off, or by an [~else_] or [fail]), or loses arbitration,
     they stay, unread again, to be sent again ([pop] takes the oldest word
     not removed). The reader pushes to a [to_host] one. [else_] runs on an
-    underrun (as a word's first bit is due: the bit before is the last)
-    or an overrun (as its last bit is read); without it, see Host FIFOs.
+    underrun (decided as the bit before the word is read: that bit is the
+    last) or an overrun (as its last bit is read); without it, see Host
+    FIFOs.
 
     In a [send] whose frame has an [arbitration], a stream needs [~into]
     (and only there may it have one): a sender also reads each word back,
@@ -391,9 +418,11 @@ val stream :
     A reader with [~count] instead of [~words] reads words until [~until]
     holds (tested from the start of the receive, also during a [~hunt])
     or an [~else_] around it ends the transfer (HDLC's closing flag is a
-    stuffing error); a partial last word is dropped. Such a stream
-    is the last item of its frame (inside any [crc] or [stuffed]). The
-    number of words goes into the var [count], and a [crc]'s [ok] is
+    stuffing error); a partial last word is dropped. Ended by [~until],
+    the transfer's last cycle is the one in which the engine sees it hold.
+    Such a stream is the last item of its frame (inside any [crc] or
+    [stuffed]). The number of words goes into the var [count] (one var
+    or result of 2 to [Chip.count_bits] bits), and a [crc]'s [ok] is
     stored, either way; words beyond what [count] can count are read but
     not pushed. *)
 
@@ -403,7 +432,8 @@ val crc :
     [f = b xor reg[width-1]; reg = (reg << 1) xor (f ? poly : 0)], from
     [reg = init]; the CRC sent is [reg xor xor_out], x^(width-1) first.
     The side that reads it stores whether it matched into the 1-bit var
-    [ok] (needed there); test it with [branch]. With [~reg:v], either side
+    [ok] (needed there); test it with [branch]. With [~reg:v] (one var or
+    result, and one per process: the engine's CRCV), either side
     stores [reg] into the var [v] after each bit of the items, so [v]
     holds the CRC before [xor_out] once they end, or where an [~else_]
     ends the transfer early (to send it inverted, say). Parity is [~width:1 ~poly:1] (even;
@@ -482,7 +512,8 @@ val hold : time -> ('s, 'e) step (** exactly this long *)
 val wait : ?timeout:time -> ?else_:('s, 'e) step list -> ?elapsed:t -> t -> ('s, 'e) step
 (** Until the condition holds; [timeout] after the wait starts (as [hold]
     counts), run [else_] instead (then the steps after the [wait], unless
-    [else_] jumps). [~elapsed:v] stores (as [:=]; all 1s if more) the
+    [else_] jumps). [~elapsed:v] (one var or result of 2 bits or more; of
+    those wider than 16 bits, one per process) stores (all 1s if more) the
     cycles since the timed step before it ended (or the transaction
     started), unless cut off: back-to-back waits measure edge to edge, a
     wait after a receive the silence. *)
@@ -510,12 +541,17 @@ val machine : ?on:(t * 's) list -> 's -> ('s -> ('s, 'e) step list) -> ('s0, 'e)
     or is true as the machine starts (checked every cycle, also inside
     inner machines), the machine cuts off what it is doing (Lines) and
     goes to that state. The first listed wins, an outer machine's
-    before an inner one's. The function is called at build time, once
-    for each state reached. *)
+    before an inner one's. A machine with [~on] right after itself (or
+    one built alike) is a build error: its entries stay armed, so one
+    true as it starts again would not act; put a step between. The
+    function is called at build time, once for each state reached. *)
 
 val pop : [ `From_host ] channel -> into:t -> ('s, 'e) step
 (** The oldest word not removed, as [x := e] if one is there; else a
-    timed step that waits for one. *)
+    timed step that waits for one, so a transfer after it starts fresh
+    and [~elapsed] counts from its end. Into a concatenation, no 16-bit
+    word of a var may span two 16-bit entries of the FIFO word (bits 16k
+    to 16k + 15). *)
 
 val push : [ `To_host ] channel -> t -> ('s, 'e) step
 

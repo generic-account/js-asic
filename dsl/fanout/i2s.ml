@@ -96,24 +96,30 @@ let%process audio_rx = [ receive_audio ]
 (* One FIFO word per slot. Underrun sends a whole silent sample. *)
 let%from_host tx_samples = bits 24 ~depth:32
 let%to_host tx_lost = bits 4 (* the slot where WS was out of place, or 15: SCK stopped *)
-let%var tx_slot = bits 4 and tx_last = bits 4 and tx_wrap = bits 1 and tx_tdm = bits 1
+let%var tx_slot = bits 4 and tx_last = bits 4 and tx_wrap = bits 1
+
+(* Between two slots the transmitter has 10 cycles, and the padding test
+   after the stream takes one of them, so it runs I2S's machine or TDM's,
+   each with [ws_out_of_place] for its mode built in (one op, not two). *)
+let transmitter ~tdm_mode =
+  let frame_start = if tdm_mode then rises ws else falls ws in
+  let out_of_place wrap = if tdm_mode then is ws high ^: wrap else ~:(is ws high ^: wrap) in
+  machine Sync ~on:[ (clock_stopped, Lost) ] (function
+    | Sync ->
+        [ wait frame_start;
+          tx_slot := zero 4;
+          send tx_bus [ reserved gnd (* the bit after the WS edge *) ];
+          goto Slot ]
+    | Slot ->
+        [ send tx_bus [ stream tx_samples; padding ];
+          tx_wrap := tx_slot ==: tx_last;
+          branch (out_of_place tx_wrap) [ push tx_lost tx_slot; goto Sync ];
+          tx_slot := mux2 tx_wrap (zero 4) (tx_slot +:. 1);
+          goto Slot ]
+    | Lost -> [ push tx_lost (ones 4); goto Sync ])
 
 let%transaction send_audio =
-  [ tx_last := slots -:. 1;
-    tx_tdm := tdm;
-    machine Sync ~on:[ (clock_stopped, Lost) ] (function
-      | Sync ->
-          [ wait (frame_starts tx_tdm);
-            tx_slot := zero 4;
-            send tx_bus [ reserved gnd (* the bit after the WS edge *) ];
-            goto Slot ]
-      | Slot ->
-          [ send tx_bus [ stream tx_samples; padding ];
-            tx_wrap := tx_slot ==: tx_last;
-            branch (ws_out_of_place tx_wrap) [ push tx_lost tx_slot; goto Sync ];
-            tx_slot := mux2 tx_wrap (zero 4) (tx_slot +:. 1);
-            goto Slot ]
-      | Lost -> [ push tx_lost (ones 4); goto Sync ]) ]
+  [ tx_last := slots -:. 1; branch tdm [ transmitter ~tdm_mode:true ] ~else_:[ transmitter ~tdm_mode:false ] ]
 
 let%process audio_tx = [ send_audio ]
 
@@ -141,7 +147,8 @@ let%var k = bits 4 and ws_first = bits 1 and k_last = bits 4 and clk_tdm = bits 
    I2S: low for slot 0, high for slot 1. TDM: high in slot 0's first bit.
    The level after the first bit is worked out inside the first bit: the
    steps between two sends have only SCK's high phase and t_hold (11
-   cycles; they take 10, with [tdm] and [slots - 1] in vars). *)
+   cycles; they take 10, with [tdm] and [slots - 1] in vars), so the
+   padding test comes before the 23 bits, not after the frame's last. *)
 let ws_level n = mux2 (lsb k &: ~:tdm) (ones n) (zero n)
 let%transaction make_clocks =
   [ k := zero 4;
@@ -152,8 +159,7 @@ let%transaction make_clocks =
       [ ws_first := mux2 clk_tdm (k ==:. 0) (lsb k);
         send clocks
           [ field ws_first;
-            field (ws_level 23);
-            branch padded [ field (ws_level 8) ] ];
+            branch padded [ field (ws_level 23); field (ws_level 8) ] ~else_:[ field (ws_level 23) ] ];
         k := mux2 (k ==: k_last) (zero 4) (k +:. 1) ] ]
 
 let%process audio_clocks = [ make_clocks ]

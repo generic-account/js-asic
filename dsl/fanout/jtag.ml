@@ -50,7 +50,7 @@ let back_to_idle = of_int ~width:2 0b10 (* Exit1 -> Update, Update -> Run-Test/I
 let final_byte =
   seq
     [ last := left.:[2, 0] -:. 1;
-      last_out := mux last (bits_lsb out_byte);
+      last_out := lsb (log_shift srl out_byte last) (* bit [last]: the engine's mux needs whole words *);
       branch (last ==:. 0) [ in_byte := zero 8 ]
         ~else_:[ send scan [ field out_byte ~bits:last ~into:in_byte ] ];
       drive tms high;

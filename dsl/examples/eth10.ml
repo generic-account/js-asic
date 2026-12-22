@@ -30,6 +30,7 @@ let%from_host tx_length = bits 16 and tx_bytes = bits 8 ~depth:1514 (* the longe
 let%param seed = bits 16 (* not 0; different on every node, e.g. from the MAC address *)
 let%var length = bits 16 and collided = bits 1 and attempts = bits 5 and mask = bits 10 and random = bits 16
 let%var slots = bits 10 and elapsed = bits 10
+let%var rest = bits 16 (* the bytes after the first *)
 
 (* Someone else on the wire: activity longer than a link pulse. While we
    send, that is a collision (we do not hear ourselves). *)
@@ -51,6 +52,7 @@ let%transaction transmit =
             pop tx_length ~into:length;
             branch ((length <:. 60) |: (length >:. 1514)) [ fail Bad_length ];
             wait (has_data tx_bytes ~words:length);
+            rest := length -:. 1;
             attempts := zero 5;
             mask := zero 10;
             goto Sending ]
@@ -63,7 +65,10 @@ let%transaction transmit =
               | Frame ->
                   [ (* ~on catches a collision still going; clear catches one that ended during the preamble *)
                     branch (~:clear) [ goto Collided ];
-                    send eth [ fcs [ stream tx_bytes ~words:length ] ] ]
+                    (* the first byte apart: a stream of run-time length may
+                       have no words, and then the CRC's word would issue in
+                       the same bit as the branch *)
+                    send eth [ fcs [ stream tx_bytes; stream tx_bytes ~words:rest ] ] ]
               | Collided ->
                   [ collided := vdd;
                     hold (cycles 1) (* the jam starts its own bit grid *);
