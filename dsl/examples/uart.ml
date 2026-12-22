@@ -12,24 +12,20 @@ let%var tx_byte = bits 8 and rx_byte = bits 8 and rx_ok = bits 1
 
 let uart = line ~tx ~rx ~bit_order:Lsb_first (Timing.period (cycles_of baud_divisor))
 
-let%transaction send_bytes =
-  [ forever [ pop tx_data ~into:tx_byte; send uart [ chars ~parity:`Even ~stop:1 [ field tx_byte ] ] ] ]
+(* One character; the receiver keeps parity (1) and framing (2) errors apart. *)
+let character ?ok ?else_ byte = chars ~parity:`Even ~stop:1 ?ok ?else_ [ field byte ]
 
-(* GAP: chars has one error path. Keep parity (1) distinct from framing (2). *)
+let%transaction send_bytes = [ forever [ pop tx_data ~into:tx_byte; send uart [ character tx_byte ] ] ]
+
+let error n = push rx_data (vdd @: of_int ~width:8 n)
+
 type state = Next
-
-let framing_error = [ push rx_data (vdd @: of_int ~width:8 2); goto Next ]
 
 let%transaction receive_bytes =
   [ machine Next (function
       | Next ->
-          [ wait (falls rx);
-            receive uart
-              [ expect gnd ~else_:framing_error;
-                crc ~width:1 ~poly:1 ~ok:rx_ok [ field rx_byte ];
-                expect vdd ~else_:framing_error ];
-            branch rx_ok [ push rx_data (gnd @: rx_byte) ]
-              ~else_:[ push rx_data (vdd @: of_int ~width:8 1) ];
+          [ receive uart [ character rx_byte ~ok:rx_ok ~else_:[ error 2; goto Next ] ];
+            branch rx_ok [ push rx_data (gnd @: rx_byte) ] ~else_:[ error 1 ];
             goto Next ]) ]
 
 let%process transmitter = [ send_bytes ]

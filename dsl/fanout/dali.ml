@@ -123,7 +123,7 @@ let%var size = bits 2
 let%transaction listen =
   [ forever
       [ wait (falls dali_rx);
-        receive dali ~hunt:vdd [ stream_until heard frame_gap ~count:size ];
+        receive dali ~hunt:vdd [ stream heard ~until:frame_gap ~count:size ];
         push heard_sizes size ] ]
 
 let%process monitor = [ listen ]

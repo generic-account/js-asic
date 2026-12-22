@@ -25,16 +25,13 @@ let%pin clk = open_drain and data = open_drain
 
 (* Device to PC: CLK rests high; each bit is high, with DATA changing in
    the middle, then low; the PC reads on the fall. *)
-let to_pc = line ~tx:data ~bit_order:Lsb_first (Timing.clocked ~idle:high clk ~t_low:(us 40) ~t_high:(us 40) ~t_hold:(us 20))
+let to_pc = line ~tx:data ~bit_order:Lsb_first (Timing.clocked ~sample:Fall clk ~t_low:(us 40) ~t_high:(us 40) ~t_hold:(us 20))
 
 (* PC to device: each bit is low, the PC changing DATA, then high; we read
-   on the rise.
-   GAP: such a [Timing.clocked] line leaves CLK low after a transfer: a
-   short 12th clock pulse ends every command, cut off by [release]
-   (with [~idle:high] the read is on the fall, a clock late for the ACK).
-   Smallest fix: a resting level apart from the bit's shape, e.g.
-   [Timing.clocked ~rest:high]: low then high, read on the rise, left high. *)
-let from_pc = line ~tx:data ~rx:data ~bit_order:Lsb_first (Timing.clocked clk ~t_low:(us 40) ~t_high:(us 40) ~t_hold:(us 5))
+   on the rise. CLK rests high here too, so the ACK's clock is the last. *)
+let from_pc =
+  line ~tx:data ~rx:data ~bit_order:Lsb_first
+    (Timing.clocked ~sample:Rise ~idle:high clk ~t_low:(us 40) ~t_high:(us 40) ~t_hold:(us 5))
 
 let odd_parity ?ok items = crc ~width:1 ~poly:1 ~xor_out:1 ?ok items
 

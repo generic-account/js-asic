@@ -168,7 +168,8 @@ let device = function
         branch (~:crc_ok |: (addr <>: my_addr)) [ goto Idle ];
         was_setup := pid_is setup;
         branch (pid_is setup &: (endp ==:. 0)) [ goto Data ];
-        branch (pid_is out_ &: (endp ==:. 0) &: ~:(has_room out_bytes)) [ goto Busy ];
+        (* up to 8 bytes and the CRC *)
+        branch (pid_is out_ &: (endp ==:. 0) &: ~:(has_room out_bytes ~words:(of_int ~width:4 10))) [ goto Busy ];
         branch (pid_is out_ &: (endp ==:. 0)) [ goto Data ];
         branch (pid_is in_) [ goto In ];
         goto Ignore ]
@@ -178,7 +179,7 @@ let device = function
       [ next_packet;
         receive usb ~hunt:sync_end
           [ stuffing ~else_:[ good := gnd; goto Data_end ]
-              [ field pid; crc16 ~ok:crc_ok [ stream_until out_bytes se0 ~count:out_count ] ] ];
+              [ field pid; crc16 ~ok:crc_ok [ stream out_bytes ~until:se0 ~count:out_count ] ] ];
         good := crc_ok &: pid_ok &: is_data;
         wait (~:se0) ~timeout:(bit_times 3) ~else_:[ good := gnd ];
         goto Data_end ]
@@ -197,9 +198,7 @@ let device = function
         branch stall0 [ respond stall ];
         branch (toggle_bit ==: ep0_out_toggle) [ ep0_out_toggle := ~:ep0_out_toggle ];
         respond ack ]
-  | Busy (* 8.4.5: no room for OUT data: let it pass, then NAK.
-            GAP: [has_room] is for one word; a packet pushes up to 10.
-            Smallest fix: [has_room ~words:10]. *) ->
+  | Busy (* 8.4.5: no room for OUT data: let it pass, then NAK *) ->
       [ next_packet; wait se0 ~timeout:(us 100) ~else_:[ goto Idle ]; wait (~:se0); respond nak ]
   | In ->
       [ branch (endp ==:. 0) [ goto In0 ];

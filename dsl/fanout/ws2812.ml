@@ -36,8 +36,7 @@ let%transaction show =
     machine Pixel (function
       | Pixel ->
           [ branch (sent ==: count) [ goto Latch ];
-            branch (~:(has_data pixels)) [ fail Underrun ];
-            send ws [ stream pixels ];
+            send ws [ stream pixels ~else_:[ fail Underrun ] ];
             sent := sent +:. 1;
             goto Pixel ]
       | Latch -> [ hold (us 300) ]) ]

@@ -24,8 +24,8 @@ and expr_node =
   | Rises of pin
   | Falls of pin
   | Stable of expr * time (* has held for the last [time], continuously *)
-  | Has_data of channel
-  | Has_room of channel
+  | Has_data of channel * expr (* at least this many words *)
+  | Has_room of channel * expr
   (* program level only: pin sharing *)
   | Drive_value of int (* of the driver: its index in [program.instances] *)
   | Drive_enable of int
@@ -35,9 +35,8 @@ type edge = Rise | Fall
 
 (* The bit clock of a line. *)
 type line_timing =
-  | Period of time
-  | Quanta of { quantum : time; before : int; after : int; sjw : int } (* 1 sync quantum, then before, sample, after *)
-  | Clocked of { clock : pin; idle : level; t_low : time; t_high : time; t_hold : time }
+  | Period of { bit : time; sample : time option; resync : time option (* CAN's, by at most this *) }
+  | Clocked of { clock : pin; sample : edge; idle : level; t_low : time; t_high : time; t_hold : time }
   | Clocked_by of { clock : pin; sample : edge; t_hold : time; min_period : time }
   | Pulses of { zero : (level * time) list; one : (level * time) list; read : time option }
 
@@ -52,12 +51,12 @@ type node =
   | Expect of expr * node list
   | Reserved of expr
   | Skip of expr
-  | Stream of { ch : channel; words : expr }
-  | Stream_until of { ch : channel; until : expr; count : expr }
+  (* [words], or (a reader) words until [until] holds, counted into [count] *)
+  | Stream of { ch : channel; words : expr option; until : expr option; count : expr option; else_ : node list option }
   (* CRC sees data before stuffing, character framing and line coding. *)
-  | Crc of { width : int; poly : int; init : int; xor_out : int; ok : expr option; over : node list }
+  | Crc of { width : int; poly : int; init : int; xor_out : int; ok : expr option; reg : expr option; over : node list }
   | Stuffed of { after : int; value : expr option; over : node list; else_ : node list option }
-  | Chars of { parity : [ `Even | `Odd ] option; stop : int; over : node list; else_ : node list option }
+  | Chars of { parity : [ `Even | `Odd ] option; stop : int; ok : expr option; over : node list; else_ : node list option }
   | By_receiver of node list
   | Monitored of { over : node list; else_ : node list }
   | Arbitration of { won : expr; over : node list }
@@ -65,7 +64,7 @@ type node =
   | Branch of expr * node list * node list
   (* steps *)
   | Send of line * node list
-  | Receive of line * expr option * node list (* the optional hunt pattern *)
+  | Receive of line * hunt option * node list
   | Drive of pin * level
   | Assign of expr * expr
   | Hold of time
@@ -75,6 +74,9 @@ type node =
   | Machine of { start : int; states : (int * node list) list; on : (expr * int) list }
   | Pop of channel * expr
   | Push of channel * expr
+
+(* Skip bits until the last ones read are [pattern]; not by the [within]th: [else_]. *)
+and hunt = { pattern : expr; within : expr option; else_ : node list }
 
 type transaction = { t_name : string; body : node list }
 type process = { p_name : string; transactions : transaction list }

@@ -15,17 +15,15 @@ let dmx = line ~tx:dmx_tx ~rx:dmx_rx ~bit_order:Lsb_first (Timing.period (us 4))
 
 (* ---------------- Transmitter ---------------- *)
 
-(* Per packet the host pushes its bytes (the START code, then 0..512 slots)
-   into tx_slots, and then the number of slots into tx_lengths: a packet
-   starts only once it is all queued, so it never runs dry midway.
-   GAP: no condition on how full a FIFO is (has_data says only "at least
-   one"), so a second FIFO serves as the "packet complete" flag. *)
+(* Per packet the host pushes the number of slots into tx_lengths and
+   the bytes (the START code, then 0..512 slots) into tx_slots: a packet
+   starts only once it is all queued, so it never runs dry midway. *)
 type tx_error = Bad_length
 
 let%param break_extra = bits 16 and mab_extra = bits 16 (* cycles on top of the minimums *)
 let%from_host tx_lengths = bits 16
 let%from_host tx_slots = bits 8 ~depth:513
-let%var length = bits 16 and since_break = bits 1
+let%var length = bits 16 and since_break = bits 1 (* a timer: restarts at each BREAK *)
 
 (* GAP: a frame cannot hold a level for a run-time number of cycles.
    Drive BREAK and mark after break separately, then send all slots. *)
@@ -35,8 +33,8 @@ let%transaction transmit =
     forever
       [ pop tx_lengths ~into:length;
         branch (length >:. 512) [ fail Bad_length ];
+        wait (has_data tx_slots ~words:(length +:. 1));
         wait (stable since_break ~for_:(us 1204));
-        since_break := gnd;
         drive dmx_tx low;
         since_break := vdd;
         hold (cycles_of (uresize break_extra 17 +:. 5520)) (* 92 us minimum *);

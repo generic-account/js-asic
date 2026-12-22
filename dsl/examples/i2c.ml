@@ -25,7 +25,7 @@ let%pin sda = open_drain and scl = open_drain
 
 (* We drive SCL (controller); a target may stretch it. Between transfers
    SCL stays low; at rest (reset, a transaction's end) it is released. *)
-let i2c = line ~tx:sda ~rx:sda (Timing.clocked scl ~t_low ~t_high:(ns 1200) ~t_hold:t_hd_dat)
+let i2c = line ~tx:sda ~rx:sda (Timing.clocked ~sample:Rise scl ~t_low ~t_high:(ns 1200) ~t_hold:t_hd_dat)
 
 (* Someone else drives SCL (target); 2.5 us is Fast-mode's shortest period. *)
 let i2c_target = line ~tx:sda ~rx:sda (Timing.clocked_by ~sample:Rise ~t_hold:t_hd_dat ~min_period:(ns 2500) scl)

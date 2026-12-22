@@ -20,7 +20,7 @@ let%pin mdio = inout
    MDIO set up 10 ns before and held 10 ns after the MDC rise. The PHY
    drives MDIO 0..300 ns after a rise; we read it at the next rise, 400 ns
    on. *)
-let mdio_line = line ~tx:mdio ~rx:mdio (Timing.clocked mdc ~t_low:(ns 200) ~t_high:(ns 200) ~t_hold:(ns 20))
+let mdio_line = line ~tx:mdio ~rx:mdio (Timing.clocked ~sample:Rise mdc ~t_low:(ns 200) ~t_high:(ns 200) ~t_hold:(ns 20))
 
 let%param phy = bits 5 and register = bits 5 and wdata = bits 16
 let%param no_preamble = bits 1 (* PRE, 22.2.4.5.2: only for PHYs that accept a suppressed preamble *)

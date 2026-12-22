@@ -21,8 +21,8 @@ let carrier_lost = stable (is rd high) ~for_:(ns 200) |: stable (is rd low) ~for
 (* ---------------- Transmit ---------------- *)
 
 (* Per frame the host pushes its length (60..1514 bytes, without the FCS),
-   then its bytes; tx_bytes holds a whole frame, so a collision can send
-   it again. An error ends the transaction; the host then empties
+   then its bytes; a frame starts once it is all queued, so it never runs
+   dry, and tx_bytes holds it whole, so a collision can send it again. An error ends the transaction; the host then empties
    tx_length and tx_bytes and starts it again. *)
 type tx_error = Bad_length | Excessive_collisions
 
@@ -50,6 +50,7 @@ let%transaction transmit =
           [ wait (has_data tx_length) ~timeout:(ms 16) ~else_:[ link_pulse; goto Idle ];
             pop tx_length ~into:length;
             branch ((length <:. 60) |: (length >:. 1514)) [ fail Bad_length ];
+            wait (has_data tx_bytes ~words:length);
             attempts := zero 5;
             mask := zero 10;
             goto Sending ]
@@ -109,7 +110,7 @@ let%transaction receive_frames =
   [ forever
       [ wait (~:carrier_lost);
         receive eth ~hunt:(of_int ~width:16 0xD555)
-          [ fcs ~ok:rx_fcs_ok [ stream_until rx_bytes carrier_lost ~count:rx_length ] ];
+          [ fcs ~ok:rx_fcs_ok [ stream rx_bytes ~until:carrier_lost ~count:rx_length ] ];
         branch (rx_length <>:. 0) (* 0 = a link pulse or noise: no SFD *)
           [ push rx_status (status @: rx_length) ] ] ]
 

@@ -14,18 +14,19 @@ open Protodsl.Proto
 let%pin can_tx = output
 let%pin can_rx = input
 
-(* Nominal (arbitration) phase, 125 kbit/s: 20 quanta of 400 ns = 8 us,
-   sample point at 75 %. A resync may shorten [after] by sjw, so the steps
-   between two bits get (5 - 1) x 24 = 96 cycles. At 500 kbit/s (as in
-   examples/can.ml) they would get 24, and pushing a received 548-bit frame
-   to the host between the 6th and 7th EOF bits takes 70..73 (35 to store
-   the word, 32 for the concatenation): a build error. *)
-let can = line ~tx:can_tx ~rx:can_rx (Timing.quanta ~quantum:(ns 400) ~before:14 ~after:5 ~sjw:1)
+(* Nominal (arbitration) phase, 125 kbit/s: 8 us a bit, sample point at
+   75 %, resync by up to 400 ns. A resync may shorten the rest of a bit by
+   that, so the steps between two bits get 2 us - 400 ns = 96 cycles. At
+   500 kbit/s (as in examples/can.ml) they would get 24, and pushing a
+   received 548-bit frame to the host between the 6th and 7th EOF bits
+   takes 70..73 (35 to store the word, 32 for the concatenation): a build
+   error. *)
+let can = line ~tx:can_tx ~rx:can_rx (Timing.period ~sample:(us 6) ~resync:(ns 400) (us 8))
 let bit_times n = us (8 * n)
 
 (* GAP: the data phase. With BRS = 1 the frame switches to the data bit rate
-   (e.g. 1 Mbit/s: 20 quanta of 50 ns, before:14, after:5, sjw:2; slack
-   3 x (5 - 2) = 9 cycles) at BRS's sample point, and back to [can] at the
+   (e.g. 1 Mbit/s: [Timing.period ~sample:(ns 750) ~resync:(ns 100) (us 1)];
+   slack 250 - 100 ns = 9 cycles) at BRS's sample point, and back to [can] at the
    CRC delimiter's sample point (11.3.1); a transmitter reads its own bits
    back at a secondary sample point, its loop delay plus an offset
    (transmitter delay compensation, 11.3.3), because at 1 Mbit/s and up the
@@ -175,11 +176,11 @@ let%transaction node =
       | Intermission ->
           [ receive can [ expect (ones 2) ~else_:[ goto Overload ] ];
             branch (passive &: transmitted) [ goto Suspended ];
-            (* The receive ends at the 2nd bit's sample point, with its after
-               segment (5 quanta, 120 cycles) to go; about 55 cycles of steps
+            (* The receive ends at the 2nd bit's sample point, with 2 us
+               (120 cycles) of it to go; about 55 cycles of steps
                come before the wait, so it starts in that segment, before bit
                3, and its timeout is that segment and bit 3 (2 + 8 us). At
-               500 kbit/s the segment is 30 cycles: the wait would start 25
+               500 kbit/s that is 30 cycles: the wait would start 25
                cycles into bit 3 and see a SOF late. *)
             branch pending [ load ];
             wait (is can_rx low) ~timeout:(us 10) ~else_:[ goto Idle ];

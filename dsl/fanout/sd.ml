@@ -15,7 +15,7 @@
      block     0 data(512 bytes) CRC16 1                     (3.6)
 
    CRC7 is x^7 + x^3 + 1, CRC16 x^16 + x^12 + x^5 + 1, both from 0 (4.5).
-   A response's start bit is read before its frame (see [wait_while]):
+   A response's start bit is the receive's [~hunt], before its frame:
    that leaves its CRC7 as it is, since a leading 0 keeps a 0 register 0.
 
    CLK = 60 MHz / (2 x clk_half): 100..400 kHz for init (clk_half
@@ -41,7 +41,7 @@ let%pin cmd = inout (* pulled up on the board *)
 let%pin dat0 = input (* reads only; writing blocks would make it inout *)
 
 let%param clk_half = bits 9
-let sd_timing = Timing.clocked clk ~t_low:(cycles_of ~min:(cycles 8) clk_half) ~t_high:(cycles_of ~min:(cycles 8) clk_half) ~t_hold:(cycles 1)
+let sd_timing = Timing.clocked ~sample:Rise clk ~t_low:(cycles_of ~min:(cycles 8) clk_half) ~t_high:(cycles_of ~min:(cycles 8) clk_half) ~t_hold:(cycles 1)
 let sd_cmd = line ~tx:cmd ~rx:cmd sd_timing
 let sd_dat = line ~rx:dat0 sd_timing
 
@@ -54,30 +54,8 @@ let no_arg = reserved (zero 32)
 let cmd_frame idx arg = [ skip (of_int ~width:4 8); crc7 [ reserved gnd (* start *); reserved vdd (* host *); idx; arg ]; reserved vdd ]
 let issue n arg = send sd_cmd (cmd_frame (reserved (index n)) arg)
 
-(* ---------------- Waiting for a start bit ---------------- *)
-
-let%var clocks = bits 24 and missing = bits 1
-
-type hunt = Hunting | Found
-
-(* GAP: a bounded [receive ~hunt ~within ~else_] would avoid this
-   one-clock loop and the longer CLK low time at high speeds. *)
-let wait_while ln level limit =
-  seq
-    [ clocks := limit;
-      missing := gnd;
-      machine Hunting (function
-        | Hunting ->
-            [ receive ln [ expect level ~else_:[ goto Found ] ];
-              clocks := clocks -:. 1;
-              branch (clocks <>:. 0) [ goto Hunting ];
-              missing := vdd ]
-        | Found -> []) ]
-
-let n_cr = of_int ~width:24 64
-
-(* CMD8 treats a missing response as a version 1.x card. *)
-let response frame = seq [ wait_while sd_cmd vdd n_cr; branch missing [ fail No_response ]; receive sd_cmd frame ]
+let n_cr = of_int ~width:7 64
+let response frame = receive sd_cmd ~hunt:gnd ~within:n_cr ~else_:[ fail No_response ] frame
 
 (* ---------------- Responses (4.9), from the transmission bit ---------------- *)
 
@@ -123,7 +101,7 @@ let%param nac_limit = bits 24 (* clocks in 100 ms (4.6.2.1); also the busy limit
 
 (* R1b (4.9.2): the card holds DAT0 low while busy, from up to 2 clocks
    after the end bit. Read past those, then clock until DAT0 is high. *)
-let busy = seq [ receive sd_dat [ reserved (zero 2) ]; wait_while sd_dat gnd nac_limit; branch missing [ fail Busy_timeout ] ]
+let busy = seq [ receive sd_dat [ reserved (zero 2) ]; receive sd_dat ~hunt:vdd ~within:nac_limit ~else_:[ fail Busy_timeout ] [] ]
 
 (* ---------------- Init (4.2.3, figure 4-2) ---------------- *)
 
@@ -136,8 +114,10 @@ let%transaction init =
     issue 0 no_arg (* GO_IDLE_STATE: no response *);
     (* CMD8 SEND_IF_COND; a version 1.x card does not answer (4.2.2) *)
     issue 8 (reserved (of_int ~width:32 0x1AA));
-    wait_while sd_cmd vdd n_cr;
-    branch missing [ hcs := gnd ] ~else_:[ receive sd_cmd r7; branch (~:resp_ok) [ fail Response_crc ]; hcs := vdd ];
+    hcs := vdd;
+    resp_ok := vdd (* stays 1 without a response *);
+    receive sd_cmd ~hunt:gnd ~within:n_cr ~else_:[ hcs := gnd ] r7;
+    branch (~:resp_ok) [ fail Response_crc ];
     (* ACMD41 until OCR bit 31 says the card is ready, for at most 1 s
        (4.2.3.1); the clock stops between tries *)
     tries := zero 7;
@@ -184,9 +164,7 @@ let block_address = mux2 ccs block (block.:[22, 0] @: zero 9) (* SDSC: a byte ad
 
 let%transaction read_block =
   [ issue 17 (field block_address) (* READ_SINGLE_BLOCK *);
-    wait_while sd_dat vdd nac_limit;
-    branch missing [ get_status; fail Read_timeout ];
-    receive sd_dat block_frame;
+    receive sd_dat ~hunt:gnd ~within:nac_limit ~else_:[ get_status; fail Read_timeout ] block_frame;
     branch (~:data_ok) [ fail Data_crc ];
     get_status ]
 

@@ -14,7 +14,7 @@ open Protodsl.Proto
 
 type error =
   | Bad_length | Bus_busy | No_response | Frame_error | Parity_error | Crc_error
-  | Too_short | Too_long | Wrong_function | Exception_response
+  | Too_short | Too_long | Wrong_function | Exception_response | Underrun
 
 let%pin tx = output and de = output
 let%pin rx = input
@@ -41,25 +41,19 @@ let rtu = line ~tx ~rx ~bit_order:Lsb_first (Timing.period (cycles_of ~min:(cycl
    Keep the address and function for matching the reply. *)
 let request_frame =
   crc ~width:16 ~poly:0x8005 ~init:0xFFFF
-    [ field address; field fn; stream request ~words:(length -:. 2) ]
+    [ field address; field fn; stream request ~words:(length -:. 2) ~else_:[ fail Underrun ] ]
 
-let send_request =
-  send rtu
-    [ branch no_parity [ chars ~stop:2 [ request_frame ] ]
-        ~else_:[ chars ~parity:`Even ~stop:1 [ request_frame ] ] ]
+(* SL 2.5.1: characters with even parity, or none and a second stop bit. *)
+let characters ?ok ?else_ items =
+  branch no_parity [ chars ~stop:2 ?ok ?else_ items ] ~else_:[ chars ~parity:`Even ~stop:1 ?ok ?else_ items ]
+
+let send_request = send rtu [ characters [ request_frame ] ]
 
 type state = Listen | Char | Gap | Check
 
-(* GAP: chars cannot distinguish parity and framing errors. *)
-let framing_error = [ broken := vdd; goto Gap ]
-let read_char =
-  receive rtu
-    [ expect gnd ~else_:framing_error;
-      branch no_parity [ field byte; expect vdd ~else_:framing_error ]
-        ~else_:[ crc ~width:1 ~poly:1 ~ok:parity_ok [ field byte ] ];
-      expect vdd ~else_:framing_error ]
+let read_char = receive rtu [ characters ~ok:parity_ok ~else_:[ broken := vdd; goto Gap ] [ field byte ] ]
 
-(* GAP: stream_until cannot end chars or time the gap from each stop.
+(* GAP: stream ~until cannot end chars or time the gap from each stop.
    Separate receives let us filter replies and enforce both silence limits,
    but crc cannot carry its register across them (SL 6.2.2). *)
 let crc_bit = crc16 := mux2 (lsb crc16) (srl crc16 1 ^: of_int ~width:16 0xA001) (srl crc16 1)
@@ -76,7 +70,6 @@ let read_reply =
     | Listen ->
         [ crc16 := ones 16;
           n := zero 16;
-          parity_ok := vdd (* stays 1 with no parity *);
           parity_bad := gnd;
           broken := gnd;
           wait (falls rx |: expired);
@@ -109,7 +102,8 @@ let read_reply =
           branch (rx_fn ==: (fn |:. 0x80)) [ fail Exception_response ];
           branch (rx_fn <>: fn) [ fail Wrong_function ] ])
 
-(* Queue the whole request before starting. A stream underrun spoils the CRC. *)
+(* Queue the whole request before starting: one that runs dry is cut
+   short (the slave drops it) and fails. *)
 let%transaction transact =
   [ branch ((length <:. 2) |: (length >:. 254)) [ fail Bad_length ] (* SL 2.5.1.1 *);
     waiting := gnd;

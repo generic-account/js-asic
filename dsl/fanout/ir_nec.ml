@@ -35,7 +35,7 @@ let repeat_frame = [ mark 342; space 257 (* 2.25 ms *); mark 21 ]
 
 (* 108 ms from the start of one frame to the next: a [stable] timer that
    restarts at each frame. *)
-let start_timer = seq [ tx_timer := gnd; tx_timer := vdd ]
+let start_timer = tx_timer := vdd
 let period_over = stable tx_timer ~for_:(ms 108)
 
 type tx_state = Tx_next | Tx_repeat | Tx_wait

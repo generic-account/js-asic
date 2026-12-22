@@ -24,7 +24,7 @@ let t_slch = ns 5 (* CS# low to the first SCK rise *)
 let t_chsh = ns 5 (* the last SCK rise to CS# high *)
 let t_shsl = ns 50 (* CS# high between commands *)
 
-let clock = Timing.clocked sck ~t_low:t_half ~t_high:t_half ~t_hold:(cycles 1)
+let clock = Timing.clocked ~sample:Rise sck ~t_low:t_half ~t_high:t_half ~t_hold:(cycles 1)
 let spi = line ~tx:io0 ~rx:io1 clock
 let quad = line ~rx:(lanes [ io3; io2; io1; io0 ]) clock
 

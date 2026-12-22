@@ -31,7 +31,7 @@ let%var left = bits 16 and out_byte = bits 8 and in_byte = bits 8
 let%var last = bits 3 and last_bit = bits 1 and last_out = bits 1 and capture_ok = bits 1
 
 let half = cycles_of ~min:(cycles 2) half_period
-let clock = Timing.clocked tck ~t_low:half ~t_high:half ~t_hold:(cycles 1)
+let clock = Timing.clocked ~sample:Rise tck ~t_low:half ~t_high:half ~t_hold:(cycles 1)
 let tap = line ~tx:tms ~idle:low clock
 let scan = line ~tx:tdi ~rx:tdo ~bit_order:Lsb_first clock
 

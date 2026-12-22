@@ -20,7 +20,7 @@ open Protodsl.Proto
    ([crc] puts its check after the items; P_even comes first anyway).
    Smallest fix: a dual-rail coding on [lanes [ d1; d0 ]] (a bit is a low
    pulse on the lane of its value), read with [Timing.pulses]-style
-   start detection; then [receive] with [field]s and a [stream_until] on
+   start detection; then [receive] with [field]s and a [stream ~until] on
    the 25 ms quiet. *)
 
 let%pin d0 = input and d1 = input

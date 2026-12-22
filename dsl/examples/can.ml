@@ -11,10 +11,10 @@ open Protodsl.Proto
 let%pin can_tx = output
 let%pin can_rx = input
 
-(* 20 quanta of 100 ns = 2 us per bit; sample point at 75 %. A resync
-   may shorten [after] by sjw quanta, so the steps after a bit get
-   (after - sjw) quanta = 24 cycles before the next one. *)
-let can = line ~tx:can_tx ~rx:can_rx (Timing.quanta ~quantum:(ns 100) ~before:14 ~after:5 ~sjw:1)
+(* 2 us per bit; sample point at 75 %, resync by up to 100 ns. A resync
+   may shorten the rest of a bit by that, so the steps after a bit get
+   500 ns - 100 ns = 24 cycles before the next one. *)
+let can = line ~tx:can_tx ~rx:can_rx (Timing.period ~sample:(ns 1500) ~resync:(ns 100) (us 2))
 let bit_times n = us (2 * n)
 
 (* The frame we send, or read (also after losing arbitration). [bit12]
@@ -120,7 +120,7 @@ let%transaction node =
           [ receive can [ expect (ones 2) ~else_:[ goto Overload ] ];
             branch (passive &: transmitted) [ goto Suspended ];
             branch pending [ load ] (* ahead of a SOF in bit 3 *);
-            wait (is can_rx low) ~timeout:(ns 2_500) ~else_:[ goto Idle ] (* bit 2's after segment, then bit 3 *);
+            wait (is can_rx low) ~timeout:(ns 2_500) ~else_:[ goto Idle ] (* the rest of bit 2, then bit 3 *);
             branch pending [ goto Sending ] (* a SOF in bit 3: ours too, if one is waiting *);
             goto Receiving ]
       | Suspended (* an error-passive transmitter waits 8 more bits *) ->

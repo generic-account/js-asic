@@ -56,12 +56,11 @@ let%transaction run = [ forever [ next_word; send dshot frame; between_frames ] 
 
 (* ---------------- Bidirectional DShot ---------------- *)
 
-(* 80 cycles a bit, read in the middle. Timing.quanta rather than period,
-   because it resyncs on falling edges as CAN does, and a 21-bit reply
-   timed by the ESC's own clock needs that: 20 quanta of 4 cycles, the
-   read after 10. With Nrzi a transition reads as 0, so the GCR bits
+(* 80 cycles a bit, read in the middle. It resyncs on falling edges as
+   CAN does, by up to 16 cycles: a 21-bit reply timed by the ESC's own
+   clock needs that. With Nrzi a transition reads as 0, so the GCR bits
    arrive inverted. *)
-let reply = line ~tx:esc ~rx:esc ~coding:Nrzi (Timing.quanta ~quantum:(cycles 4) ~before:9 ~after:10 ~sjw:4)
+let reply = line ~tx:esc ~rx:esc ~coding:Nrzi (Timing.period ~resync:(cycles 16) (cycles 80))
 
 type status = Good | No_answer | Bad_code | Bad_crc
 

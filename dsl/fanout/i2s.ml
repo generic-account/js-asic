@@ -130,7 +130,7 @@ let%param half_period = bits 8
 let half = cycles_of ~min:(cycles 10) half_period
 let clocks =
   line ~tx:ws_out ~idle:low
-    (Timing.clocked sck_out ~t_low:half ~t_high:half ~t_hold:(cycles 1))
+    (Timing.clocked ~sample:Rise sck_out ~t_low:half ~t_high:half ~t_hold:(cycles 1))
 
 let%var k = bits 4 and ws_first = bits 1
 

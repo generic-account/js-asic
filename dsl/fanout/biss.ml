@@ -35,7 +35,7 @@ let%param ma_half = bits 9
 let half = cycles_of ~min:(cycles 6) ma_half
 let encoder =
   line ~rx:slo
-    (Timing.clocked ma ~idle:high ~t_low:half ~t_high:half)
+    (Timing.clocked ~sample:Fall ma ~t_low:half ~t_high:half)
 
 (* GAP: no line delay compensation. Data comes back a cable's round trip
    after the MA rise that sent it, and we read at the next MA fall, half a
@@ -85,29 +85,20 @@ let%transaction read_ssi =
 
 (* ---------------- BiSS C ---------------- *)
 
-let%param max_ack = bits 8 (* MA periods to wait for Start: line delay and the slave's processing *)
-let%var bit = bits 1 and acked = bits 1 and waited = bits 8
+let%param max_ack = bits 8 (* MA periods to wait for Start, 1..255: line delay and the slave's processing *)
 let%var cds = bits 1 and n_error = bits 1 and n_warning = bits 1 and crc_ok = bits 1
 
-type biss = Request | Ack | Frame | Done
+type biss = Request | Done
+
+let start = of_int ~width:2 0b01 (* the last of Ack, then Start *)
 
 (* [bad e] ends the frame on error [e]; [deliver] runs after a good one.
    Both must jump or end the machine. *)
-(* GAP: the Ack / Start search is a loop of 1-bit receives (a [~hunt] for
-   01 would have no limit: if the slave never answers, MA runs forever).
-   Add a clock limit and an error exit to [~hunt]. *)
 let biss_frame ~bad ~deliver =
   machine Request (function
-    | Request -> [ ready ~bad; acked := gnd; waited := zero 8; goto Ack ]
-    | Ack ->
-        [ receive encoder [ field bit ];
-          branch (bit &: acked) [ goto Frame ] (* Start *);
-          acked := acked |: ~:bit;
-          waited := waited +:. 1;
-          branch (waited ==: max_ack) [ bad No_start ];
-          goto Ack ]
-    | Frame ->
-        [ receive encoder
+    | Request ->
+        [ ready ~bad;
+          receive encoder ~hunt:start ~within:max_ack ~else_:[ bad No_start ]
             [ field cds; crc ~width:6 ~poly:0x03 ~xor_out:0x3F ~ok:crc_ok [ position_field; field n_error; field n_warning ] ];
           branch (~:crc_ok) [ bad Crc_error ];
           branch (~:n_error) [ bad Encoder_error ];
