@@ -27,6 +27,7 @@ let%var v = bits 8 and w = bits 8 and ok = bits 1 and n = bits 2
 let%from_host bytes_in = bits 8 and words_in = bits 16
 let%result r = bits 8
 let%pin od_clk = open_drain
+let%pin io = inout
 let%to_host bytes_out = bits 8
 let%var big = bits 512 and long = bits 64 and huge = bits 33
 let%param flag_p = bits 1
@@ -291,23 +292,27 @@ let () =
   let popper k into = proc ("popper" ^ k) [ pop bytes_in ~into ] in
   expect_error "pin not placed" (fun () -> place sender []);
   expect_error "pin placed twice" (fun () -> place sender [ tx => uo 0; tx => uo 1 ]);
-  expect_error "open_drain on a uo pin" (fun () -> place (proc "od" [ drive bus low ]) [ bus => uo 0 ]);
-  expect_error "two drivers, no ~share" (fun () ->
+  expect_error "open_drain on a uo pin" (fun () ->
+      Declare.program "od" (chip [ place (proc "od" [ drive bus low ]) [ bus => uo 0 ] ]));
+  expect_error "input on a uo pin" (fun () -> place (proc "in" [ wait (is rx high) ]) [ rx => uo 0 ]);
+  expect_error "inout on a ui pin" (fun () -> place (proc "io" [ drive io low ]) [ io => ui 0 ]);
+  expect_error "two outputs on one pin" (fun () ->
       Declare.program "x" (chip [ place sender [ tx => uo 0 ]; place other [ tx => uo 0 ] ]));
   expect_error "var used by two processes" (fun () ->
       Declare.program "y" (chip [ place sender [ tx => uo 0 ]; place user_of_v [] ]));
   expect_error "FIFO used by two processes" (fun () ->
       Declare.program "y2" (chip [ place (popper "1" v) []; place (popper "2" w) [] ]));
   let bus_driver = proc "bd" [ drive bus low ] in
-  expect_error "tri_state over 3 drivers" (fun () ->
-      Declare.program "z"
-        (chip ~share:[ (uio 0, tri_state) ]
-           [ place bus_driver [ bus => uio 0 ]; place bus_driver [ bus => uio 0 ]; place bus_driver [ bus => uio 0 ] ]));
-  expect_error "share on an input pin" (fun () ->
-      Declare.program "s1" (chip ~share:[ (ui 0, tri_state) ] [ place sender [ tx => uo 0 ] ]));
-  expect_error "share on an undriven pin" (fun () ->
-      Declare.program "s2" (chip ~share:[ (uo 5, tri_state) ] [ place sender [ tx => uo 0 ] ]));
-  expect_error "pin_in on an output" (fun () -> pin_in (uo 0));
+  let io_driver = proc "iod" [ drive io high ] in
+  ignore (Declare.program "od3" (chip (List.init 3 (fun _ -> place bus_driver [ bus => uio 0 ]))));
+  ignore (Declare.program "io2" (chip [ place io_driver [ io => uio 0 ]; place io_driver [ io => uio 0 ] ]));
+  expect_error "open-drain and push-pull on a pin" (fun () ->
+      Declare.program "mix" (chip [ place bus_driver [ bus => uio 0 ]; place io_driver [ io => uio 0 ] ]));
+  expect_error "an output shares a uio pin" (fun () ->
+      Declare.program "out" (chip [ place sender [ tx => uio 0 ]; place io_driver [ io => uio 0 ] ]));
+  expect_error "inouts share a uo pin" (fun () ->
+      Declare.program "iouo"
+        (chip ~copies:[ copy (uo 0) ~from:(ui 0) ] [ place io_driver [ io => uo 0 ]; place io_driver [ io => uo 0 ] ]));
   expect_error "two pins on one physical pin" (fun () ->
       place (proc "tp" [ drive tx high; drive clk low ]) [ tx => uo 0; clk => uo 0 ]);
   expect_error "one instance listed twice" (fun () ->
@@ -315,31 +320,20 @@ let () =
       Declare.program "it" (chip [ i; i ]));
   expect_error "result used by two processes" (fun () ->
       Declare.program "rr" (chip [ place (proc "r1" [ r := w ]) []; place (proc "r2" [ r := v ]) [] ]));
-  expect_error "share reads its own pin" (fun () ->
-      Declare.program "loop"
-        (chip ~share:[ (uio 0, custom (fun _ -> { value = ~:(pin_in (uio 0)); enable = vdd })) ]
-           [ place bus_driver [ bus => uio 0 ] ]));
-  expect_error "two shares read each other" (fun () ->
-      let b2 = proc "b2" [ drive od_clk low ] in
-      Declare.program "loop2"
-        (chip
-           ~share:
-             [ (uio 0, custom (fun _ -> { value = ~:(pin_in (uio 1)); enable = vdd }));
-               (uio 1, custom (fun _ -> { value = pin_in (uio 0); enable = vdd })) ]
-           [ place bus_driver [ bus => uio 0 ]; place b2 [ od_clk => uio 1 ] ]));
-  expect_error "tri_state on a uo pin" (fun () ->
-      Declare.program "ts" (chip ~share:[ (uo 0, tri_state) ] [ place sender [ tx => uo 0 ] ]));
-  expect_error "share given twice" (fun () ->
-      Declare.program "s4"
-        (chip ~share:[ (uio 0, tri_state); (uio 0, tri_state) ] [ place bus_driver [ bus => uio 0 ] ]));
-  expect_error "share uses stable" (fun () ->
-      Declare.program "s5"
-        (chip ~share:[ (uo 0, custom (fun _ -> { value = stable (pin_in (ui 0)) ~for_:(ms 1); enable = vdd })) ]
-           [ place sender [ tx => uo 0 ] ]));
-  expect_error "share reads a var" (fun () ->
-      Declare.program "s3"
-        (chip ~share:[ (uo 0, custom (fun _ -> { value = msb v; enable = vdd })) ]
-           [ place sender [ tx => uo 0 ] ]));
+  (* copies *)
+  ignore (Declare.program "cp" (chip ~copies:[ copy (uo 0) ~from:(ui 0) ] [ place io_driver [ io => uo 0 ] ]));
+  expect_error "copy onto a ui pin" (fun () -> Declare.program "c1" (chip ~copies:[ copy (ui 1) ~from:(ui 0) ] []));
+  expect_error "copy from itself" (fun () -> Declare.program "c2" (chip ~copies:[ copy (uio 0) ~from:(uio 0) ] []));
+  expect_error "copy given twice" (fun () ->
+      Declare.program "c3" (chip ~copies:[ copy (uo 0) ~from:(ui 0); copy (uo 0) ~from:(ui 1) ] []));
+  expect_error "copy from a copy" (fun () ->
+      Declare.program "c4" (chip ~copies:[ copy (uo 0) ~from:(ui 0); copy (uo 1) ~from:(uo 0) ] []));
+  expect_error "copy from an undriven uo pin" (fun () -> Declare.program "c5" (chip ~copies:[ copy (uo 1) ~from:(uo 0) ] []));
+  expect_error "copy under an output" (fun () ->
+      Declare.program "c6" (chip ~copies:[ copy (uo 0) ~from:(ui 0) ] [ place sender [ tx => uo 0 ] ]));
+  expect_error "inout on a uo pin, no copy" (fun () -> Declare.program "c7" (chip [ place io_driver [ io => uo 0 ] ]));
+  expect_error "inout read on a uo pin" (fun () ->
+      place (proc "rd" [ drive io low; wait (is io high) ]) [ io => uo 0 ]);
   (* The timing model: runs, constants, and when a bit is due. *)
   expect_error "drive twice in a run" (fun () -> proc "d2" [ drive tx high; drive tx low; hold (us 1) ]);
   expect_error "clocked_by does not settle" (fun () -> Timing.clocked_by ~sample:Rise ~min_period:(cycles 6) rx);

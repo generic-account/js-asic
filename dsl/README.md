@@ -29,8 +29,9 @@ dune test --root .   # builds every program, prints summaries and the negative c
   engine with a 16-bit ALU takes), the checker counts them, and both
   backends keep to them. Whole transactions run on-chip: the host only loads programs, sets params and
   moves FIFO data.
-- Each drivable pin combines up to 4 signals through small lookup tables
-  (value, enable), so engines can share a pin.
+- Engines can share a pin: open-drain drivers as a wired AND, push-pull
+  ones (on a uio pin) as one enabled driver at a time. An output pin can
+  copy another pin, and an engine driving it overrides the copy.
 
 ## Decisions the owner has made
 
@@ -42,8 +43,10 @@ dune test --root .   # builds every program, prints summaries and the negative c
 - **`let%process`:** one engine, running concurrently. A
   **`let%transaction`** is a host-callable entry point, and one runs at a
   time per process.
-- **Pin sharing:** decided at the program level (`~share`); open-drain pins
-  share as wired-AND without one. Two drivers without a `~share` is a build error.
+- **Pin sharing:** follows the kind the processes declare for the pin
+  (open-drain: wired AND; push-pull: the enabled driver, uio only, a bus
+  conflict sets a host flag); mixing kinds is a build error. A program can
+  `copy` one pin onto another (`chip ~copies:[ copy (uo 0) ~from:(ui 0) ]`).
 - **Frame items, by what the reader does:** `field x` is data (stored into
   a var; a param or expression there is a build error, so match with
   `branch` after receiving); `expect c ~else_:[..]` is a fixed value the

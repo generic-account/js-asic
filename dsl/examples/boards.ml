@@ -2,9 +2,9 @@
 open Protodsl.Proto
 
 (* Two SPI targets on one bus: shared SCK and MOSI inputs, their own chip
-   selects, and one MISO that whoever is selected drives. *)
+   selects, and one MISO (inout, on a uio pin) that whoever is selected drives. *)
 let%program spi_pair =
-  chip ~share:[ (uio 0, tri_state) ]
+  chip
     [ Spi.(place spi_target [ sck => ui 0; mosi => ui 1; cs_n => ui 2; miso => uio 0 ]);
       Spi.(place spi_target [ sck => ui 0; mosi => ui 1; cs_n => ui 3; miso => uio 0 ]) ]
 
@@ -15,14 +15,10 @@ let%program i2c_pair =
       I2c.(place i2c_node [ sda => uio 0; scl => uio 1 ]) ]
 
 (* A UART man-in-the-middle: the line from device A (ui 0) passes through
-   to device B (uo 0), the host sees every byte, and a glitch can be XORed in. *)
-let sniffer = Uart.(place receiver [ rx => ui 0 ])
-let glitch = Glitch.(place glitcher [ pulse_out => uo 0 ])
-
+   to device B (uo 0), the host sees every byte, and a glitch can force it low. *)
 let%program uart_proxy =
-  chip
-    ~share:[ (uo 0, custom (fun d -> { value = pin_in (ui 0) ^: (d glitch).value; enable = vdd })) ]
-    [ sniffer; glitch ]
+  chip ~copies:[ copy (uo 0) ~from:(ui 0) ]
+    [ Uart.(place receiver [ rx => ui 0 ]); Glitch.(place glitcher [ pulse_out => uo 0 ]) ]
 
 (* A debug probe and a CAN node side by side. *)
 let%program probe_and_can =

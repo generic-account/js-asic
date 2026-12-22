@@ -22,9 +22,9 @@
      - events: what happened, one word each, see [report];
      - commands: set the address, stall EP0, halt EP1, remote wakeup.
 
-   D+ and D- are raw pins (an external 1.5k pull-up on D-). D+ is driven
-   as the complement of D- by the program's [~share]: [drive dp high]
-   means "follow D-", [drive dp low] means low. *)
+   D+ and D- are raw pins (an external 1.5k pull-up on D-). The program
+   copies D- inverted onto D+, so D+ follows every drive of D- and is
+   released with it; [drive dp low] overrides that for SE0. *)
 open Protodsl.Proto
 
 let%pin dp = inout and dm = inout
@@ -109,12 +109,11 @@ let eop =
       drive dm low;
       hold (bit_times 2);
       drive dm high;
-      drive dp high (* J *);
+      drive dp released (* J *);
       hold (bit_times 1);
-      drive dp released;
       drive dm released ]
 
-let send_packet frame = seq [ drive dp high; send usb frame; eop ]
+let send_packet frame = seq [ send usb frame; eop ]
 
 (* 7.1.18: answer 2 to 6.5 bit times after the EOP before it. *)
 let respond p = seq [ hold (bit_times 2); send_packet (handshake p); goto Idle ]
@@ -224,10 +223,8 @@ let device = function
         apply_command;
         branch (op <>:. 3) [ goto Asleep ];
         hold (ms 2);
-        drive dm low;
-        drive dp high (* K *);
+        drive dm low (* K *);
         hold (ms 10);
-        drive dp released;
         drive dm released;
         goto Asleep ]
 
@@ -235,11 +232,5 @@ let%transaction serve = [ machine Idle ~on:[ (bus_reset, Reset); (suspend, Suspe
 
 let%process usb_device = [ serve ]
 
-(* D+ is the complement of D- while [dp] is driven high, low when [dp] is
-   driven low, released when [dp] is released. *)
-let dev = place usb_device [ dp => uio 0; dm => uio 1 ]
-
 let%program usb_ls_board =
-  chip
-    ~share:[ (uio 0, custom (fun d -> { value = (d dev).value &: ~:(pin_in (uio 1)); enable = (d dev).enable })) ]
-    [ dev ]
+  chip ~copies:[ copy (uio 0) ~from:(uio 1) ~inverted:true ] [ place usb_device [ dp => uio 0; dm => uio 1 ] ]

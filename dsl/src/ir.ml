@@ -27,10 +27,6 @@ and expr_node =
   | Stable of expr * time (* has held for the last [time], continuously *)
   | Has_data of channel * expr (* at least this many words *)
   | Has_room of channel * expr
-  (* program level only: pin sharing *)
-  | Drive_value of int (* of the driver: its index in [program.instances] *)
-  | Drive_enable of int
-  | Pin_in of phys
 
 type edge = Rise | Fall
 
@@ -90,5 +86,8 @@ and hunt = { pattern : expr; within : expr option; else_ : node list }
 type transaction = { t_name : string; body : node list }
 type process = { p_name : string; transactions : transaction list }
 type instance = { i_name : string; process : process; pins : (pin * phys) list }
-type resolved = { value : expr; enable : expr }
-type program = { prog_name : string; instances : instance list; shares : (phys * resolved) list }
+
+(* [pin] drives what [from] does (inverted if asked) wherever no engine drives [pin]:
+   the chip's drive of [from] if an engine can drive it there, else its level. *)
+type copy = { pin : phys; from : phys; inverted : bool }
+type program = { prog_name : string; instances : instance list; copies : copy list }

@@ -25,8 +25,8 @@
 
     {b Build errors.} Mistakes OCaml's types cannot see raise
     [Invalid_argument] when the declaration is built, which [dune build]
-    runs: e.g. a param in a received frame, two programs driving a pin
-    without [~share], a width mismatch.
+    runs: e.g. a param in a received frame, two outputs on one pin, a
+    width mismatch.
 
     {b Engine limits.} A process runs on one engine, which holds at most
     (more is a build error):
@@ -524,7 +524,7 @@ val ui : int -> phys (** dedicated inputs 0..7 *)
 
 val uo : int -> phys (** dedicated outputs 0..7: always driven *)
 
-val uio : int -> phys (** bidirectional 0..7; open_drain and inout need these *)
+val uio : int -> phys (** bidirectional 0..7 *)
 
 type placement
 
@@ -534,26 +534,37 @@ type process
 type instance
 
 val place : process -> placement list -> instance
-(** Every pin the process uses goes on its own physical pin, once. Placing
-    a process twice gives two engines with their own registers and FIFOs. *)
+(** Every pin the process uses goes on its own physical pin, once; the
+    engine reads that pin, and drives it if the pin's kind can. An input
+    goes on ui or uio, an output on uo or uio, open_drain and inout on
+    uio, or on a uo pin that copies another (where they are not read).
+    Placing a process twice gives two engines with their own registers and
+    FIFOs.
 
-(** Two instances driving one physical pin need a [share], unless all
-    their pins there are open-drain: then anyone pulling low wins. The chip combines up to 4
-    signals per pin (drivers' values and enables, input pins). *)
-type share
+    {b Sharing.} Engines may put pins on one physical pin; how their
+    drives combine follows the kind they all declare there (inputs only
+    read, and go with any):
+    - open_drain: anyone pulling low wins (a wired AND);
+    - output and inout ({e push-pull}): the one enabled driver drives. Only
+      on a uio pin, and only inouts (an output always drives). Two
+      enabled at once is a bus conflict: the first in [chip]'s order
+      drives, and the chip sets the pin's conflict flag, which stays set
+      until the host clears it (the processes do not see it).
+    Open-drain and push-pull drivers on one pin are a build error. *)
 
-type signals = { value : t; enable : t }
+type copy
 
-val tri_state : share (** the first enabled driver, in [chip]'s order, wins; uio only *)
-
-val custom : ((instance -> signals) -> signals) -> share
-(** E.g. fault injection: [custom (fun d -> { value = pin_in (ui 0) ^: (d glitch).value; enable = vdd })]. *)
-
-val pin_in : phys -> t (** another input pin's level, for [custom] *)
+val copy : ?inverted:bool -> from:phys -> phys -> copy
+(** [copy (uo 0) ~from:(ui 0)]: wherever no engine drives it, the pin
+    drives what [from] does (its complement if [~inverted:true]): the
+    chip's drive of [from] if an engine can drive it there (landing with
+    it, released when it is); else its level, as seen (3 cycles late). An engine that
+    drives the pin overrides the copy, so its pin there must be able to
+    release (open_drain or inout). Not onto a ui pin or from a copy. *)
 
 type chip
 
-val chip : ?share:(phys * share) list -> instance list -> chip
+val chip : ?copies:copy list -> instance list -> chip
 
 (** {1 Declarations} What the [let%kind] ppx calls. *)
 
@@ -570,7 +581,7 @@ module Declare : sig
   val transaction : string -> (no_machine, 'e) step list -> transaction
   val process : string -> transaction list -> process (** checks the process *)
 
-  val program : string -> chip -> program (** checks pins and sharing *)
+  val program : string -> chip -> program (** checks placement, sharing and copies *)
 end
 
 val ir : program -> Ir.program (** for backends *)

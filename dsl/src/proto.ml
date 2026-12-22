@@ -37,9 +37,6 @@ let rec show x =
   | Stable (c, _) -> "stable " ^ show c
   | Has_room (c, _) -> "has_room " ^ c.chan_name
   | Has_data (c, _) -> "has_data " ^ c.chan_name
-  | Drive_value i -> Printf.sprintf "driver %d value" i
-  | Drive_enable i -> Printf.sprintf "driver %d enable" i
-  | Pin_in _ -> "pin_in"
 
 let mk e width = { e; width }
 
@@ -963,6 +960,7 @@ module Errors = Set.Make (Int)
 (* Everything a process touches. *)
 type uses = {
   mutable pins : Ir.pin list;
+  mutable reads : Ir.pin list; (* the pins it reads *)
   mutable regs : (reg * string * int * int) list; (* kind, name, id, width *)
   mutable chans : Ir.channel list;
   mutable errors : int; (* distinct errors that can reach the host *)
@@ -976,6 +974,9 @@ type uses = {
 
 let add_wire u (p : Ir.pin) = if not (List.exists (fun (q : Ir.pin) -> q.pin_id = p.pin_id) u.pins) then u.pins <- p :: u.pins
 let add_pin u p = List.iter (add_wire u) (members p)
+let add_read u p =
+  add_pin u p;
+  List.iter (fun (q : Ir.pin) -> if not (List.memq q u.reads) then u.reads <- q :: u.reads) (members p)
 let add_chan u (c : Ir.channel) = if not (List.exists (fun (d : Ir.channel) -> d.chan_id = c.chan_id) u.chans) then u.chans <- c :: u.chans
 let add_new l x = if List.mem x l then l else x :: l
 
@@ -989,7 +990,7 @@ let add_condition u c =
 let rec expr u x =
   match x.e with
   | Reg (k, n, i) -> if not (List.exists (fun (_, _, j, _) -> j = i) u.regs) then u.regs <- (k, n, i, x.width) :: u.regs
-  | Is (p, _) | Rises p | Falls p -> add_pin u p
+  | Is (p, _) | Rises p | Falls p -> add_read u p
   | Has_data (c, w) | Has_room (c, w) -> add_chan u c; expr u w
   | Stable (c, t) ->
       u.timers <- add_new u.timers x;
@@ -1001,13 +1002,15 @@ let rec expr u x =
   | Mux (s, l) | Shift (s, l) -> List.iter (expr u) (s :: l)
   | Select (a, _, _) -> expr u a
   | Const _ -> ()
-  | Drive_value _ | Drive_enable _ | Pin_in _ -> err "pin_in is for a program's custom share, not a process"
 
 (* A run-time length is computed as in a step (so no multiply). *)
 let time u t = List.iter (fun x -> ignore (ops x); expr u x) (time_exprs t)
 
 let timing u t =
-  Option.iter (add_pin u) (clock_pin t);
+  (match t with
+  | Clocked_by { clock; _ } -> add_read u clock
+  | Clocked { clock; _ } -> if clock.kind = Open_drain then add_read u clock else add_pin u clock (* stretching *)
+  | _ -> ());
   List.iter (time u) (timing_times t)
 
 let write u what x = destinations what x; expr u x
@@ -1116,12 +1119,12 @@ let transfer check u (l : line) f ~sending ~timed =
   read_back what l f ~sending ~timed;
   let own, other = if sending then (l.tx, l.rx) else (l.rx, l.tx) in
   (match own with
-  | Some p -> add_pin u p
+  | Some p -> if sending then add_pin u p else add_read u p
   | None -> err "%s on a line without ~%s" what (if sending then "tx" else "rx"));
   (* a ~resync transfer resyncs on rx *)
   if (match l.timing with Period { resync = Some _; _ } -> true | _ -> false) || List.exists (other_way ~sending) f then (
     match other with
-    | Some p -> add_pin u p
+    | Some p -> if sending then add_read u p else add_pin u p
     | None -> err "%s: field ~into, by_receiver, monitored and ~resync need a line with both ~tx and ~rx" what);
   (match l.timing with
   | Pulses { read = None; _ } when (not sending) || List.exists (other_way ~sending) f ->
@@ -1252,7 +1255,7 @@ let rec check u c n =
   | Push (ch, x) -> add_chan u ch; expr u x
 
 let uses_of (p : process) =
-  let u = { pins = []; regs = []; chans = []; errors = 0; fails = Errors.empty; timers = []; slots = []; ons = []; lines = []; crcs = [] } in
+  let u = { pins = []; reads = []; regs = []; chans = []; errors = 0; fails = Errors.empty; timers = []; slots = []; ons = []; lines = []; crcs = [] } in
   List.iter
     (fun (t : transaction) ->
       u.fails <- Errors.empty;
@@ -1286,25 +1289,21 @@ type placement = Ir.pin * phys
 let ( => ) p x = (p, x)
 
 type instance = Ir.instance
-type signals = { value : t; enable : t }
-type share = (instance -> signals) -> instance list -> signals
+type copy = Ir.copy
 
-let any_ l = List.fold_left ( |: ) gnd l
-let wired_and : share = fun d ds -> { value = gnd; enable = any_ (List.map (fun i -> (d i).enable) ds) }
+let copy ?(inverted = false) ~from pin = { pin; from; inverted }
 
-let tri_state : share =
- fun d ds ->
-  let ds = List.map d ds in
-  let rec pick = function [] -> gnd | x :: r -> mux2 x.enable x.value (pick r) in
-  { value = pick ds; enable = any_ (List.map (fun x -> x.enable) ds) }
+type chip = { instances : instance list; copies : copy list }
 
-let custom f : share = fun d _ -> f d
-let pin_in x = match x with Uo _ -> err "pin_in (%s): an output pin" (phys_name x) | _ -> mk (Pin_in x) 1
-
-type chip = { instances : instance list; share : (phys * share) list }
-
-let chip ?(share = []) instances = { instances; share }
+let chip ?(copies = []) instances = { instances; copies }
 let same_pin (p : Ir.pin) (q : Ir.pin) = p.pin_id = q.pin_id
+
+let kind_name = function
+  | Input -> "input"
+  | Output -> "output"
+  | Open_drain -> "open_drain"
+  | Inout -> "inout"
+  | Lanes _ -> "lanes"
 
 let place (p : process) pins =
   let u = uses_of p in
@@ -1321,9 +1320,12 @@ let place (p : process) pins =
       (match List.find_opt (fun ((q : Ir.pin), y) -> y = x && not (same_pin q pn)) pins with
       | Some (q, _) -> err "place %s: %s and %s are both on %s" p.p_name pn.pin_name q.pin_name (phys_name x)
       | None -> ());
-      let ok = match (pn.kind, x) with _, Uio _ | Input, Ui _ | Output, Uo _ -> true | _ -> false in
-      if not ok then
-        err "place %s: %s cannot go on %s (open_drain and inout need uio)" p.p_name pn.pin_name (phys_name x))
+      let read = List.exists (same_pin pn) u.reads in
+      match (pn.kind, x) with
+      | _, Uio _ | Input, Ui _ | Output, Uo _ -> ()
+      | _, Uo _ when read -> err "place %s: %s is read, and %s cannot be read (a uo pin)" p.p_name pn.pin_name (phys_name x)
+      | (Open_drain | Inout), Uo _ -> () (* only where the pin copies another: see program *)
+      | _ -> err "place %s: %s (%s) cannot go on %s, an input" p.p_name pn.pin_name (kind_name pn.kind) (phys_name x))
     pins;
   { i_name = p.p_name; process = p; pins }
 
@@ -1341,9 +1343,55 @@ let owned what (items : instance -> (int * string) list) instances =
         (items i))
     instances
 
-let pin_ins y = List.filter_map (fun z -> match z.e with Pin_in p -> Some p | _ -> None) (leaves y)
+(* The engine pins on a physical pin that can drive it, with their instance. *)
+let drivers instances x =
+  List.concat_map
+    (fun (i : instance) -> List.filter_map (fun ((p : Ir.pin), y) -> if y = x && p.kind <> Input then Some (i, p) else None) i.pins)
+    instances
 
-let program name { instances; share } =
+(* How the drivers of one physical pin combine, by their kind (proto.mli: Programs). *)
+let check_drivers who x ds ~copied =
+  let kinds = List.sort_uniq compare (List.map (fun (_, (p : Ir.pin)) -> p.kind) ds) in
+  let open_drain = List.mem Open_drain kinds in
+  (match x with
+  | Uo _ when not copied ->
+      List.iter
+        (fun ((_, (p : Ir.pin)) as d) ->
+          if p.kind <> Output then
+            err "%s on %s: open_drain and inout need uio, or a uo pin that copies another" (who [ d ]) (phys_name x))
+        ds
+  | _ -> ());
+  if open_drain && List.length kinds > 1 then
+    err "%s: open-drain and push-pull drivers cannot share it: %s" (phys_name x) (who ds);
+  if List.length ds > 1 && not open_drain then (
+    (match x with
+    | Uio _ -> ()
+    | _ -> err "%s is driven by %s: push-pull drivers share only a uio pin (it has an enable)" (phys_name x) (who ds));
+    List.iter
+      (fun ((_, (p : Ir.pin)) as d) ->
+        if p.kind = Output then
+          err "%s is driven by %s: %s always drives; declare it inout to share the pin" (phys_name x) (who ds)
+            (who [ d ]))
+      ds)
+
+let check_copy who instances copies (c : copy) =
+  let copied x = List.exists (fun (d : copy) -> d.pin = x) copies in
+  let at = "copy on " ^ phys_name c.pin in
+  (match c.pin with Ui _ -> err "%s: an input pin; the chip cannot drive it" at | _ -> ());
+  if c.from = c.pin then err "%s: from itself" at;
+  if List.length (List.filter (fun (d : copy) -> d.pin = c.pin) copies) > 1 then err "%s: given twice" at;
+  if copied c.from then err "%s: from %s, itself a copy; copy that one's source" at (phys_name c.from);
+  (match c.from with
+  | Uo _ when drivers instances c.from = [] -> err "%s: from %s, which nothing drives" at (phys_name c.from)
+  | _ -> ());
+  List.iter
+    (fun ((_, (p : Ir.pin)) as d) ->
+      if p.kind = Output then
+        err "%s: %s always drives, so the copy never shows; declare it inout to override the copy" at
+          (who [ d ]))
+    (drivers instances c.pin)
+
+let program name { instances; copies } =
   List.iteri
     (fun k (i : instance) ->
       if List.exists (fun j -> j == i) (List.filteri (fun j _ -> j < k) instances) then
@@ -1352,10 +1400,13 @@ let program name { instances; share } =
   (* name repeated instances name#1, name#2 *)
   let name_of (i : instance) =
     let same = List.filter (fun (j : instance) -> j.i_name = i.i_name) instances in
-    if List.length same = 1 then i.i_name
-    else
-      let rec idx n = function [] -> n | x :: r -> if x == i then n else idx (n + 1) r in
-      Printf.sprintf "%s#%d" i.i_name (idx 1 same)
+    match List.find_index (fun j -> j == i) same with
+    | Some k when List.length same > 1 -> Printf.sprintf "%s#%d" i.i_name (k + 1)
+    | _ -> i.i_name
+  in
+  let who ds =
+    String.concat " and "
+      (List.map (fun (i, (p : Ir.pin)) -> Printf.sprintf "%s's %s (%s)" (name_of i) p.pin_name (kind_name p.kind)) ds)
   in
   let uses = List.map (fun (i : instance) -> (i, uses_of i.process)) instances in
   let uses_of_inst i = List.assq i uses in
@@ -1363,70 +1414,15 @@ let program name { instances; share } =
     (fun i -> List.filter_map (fun (k, n, id, _) -> if k = Param then None else Some (id, n)) (uses_of_inst i).regs)
     instances;
   owned "FIFO" (fun i -> List.map (fun (c : Ir.channel) -> (c.chan_id, c.chan_name)) (uses_of_inst i).chans) instances;
-  let pins_on x (i : instance) = List.filter (fun (_, y) -> y = x) i.pins in
-  let drivers x = List.filter (fun i -> List.exists (fun ((p : Ir.pin), _) -> p.kind <> Input) (pins_on x i)) instances in
-  let open_drain_only x =
-    List.for_all (fun i -> List.for_all (fun ((p : Ir.pin), _) -> p.kind = Open_drain || p.kind = Input) (pins_on x i))
-  in
-  let resolve x (policy : share) ds =
-    let d i =
-      if not (List.memq i ds) then err "share on %s: %s does not drive it" (phys_name x) (name_of i);
-      let rec index k = function [] -> k | j :: r -> if j == i then k else index (k + 1) r in
-      let n = index 0 instances in
-      { value = mk (Drive_value n) 1; enable = mk (Drive_enable n) 1 }
-    in
-    let r = policy d ds in
-    let signals =
-      List.concat_map
-        (fun (what, y) ->
-          one_bit ("share on " ^ phys_name x ^ ": " ^ what) y;
-          List.filter_map
-            (fun z ->
-              match z.e with
-              | Drive_value _ | Drive_enable _ | Pin_in _ -> Some z.e
-              | Const _ -> None
-              | _ -> err "share on %s: %s is not a driver's signal, a pin_in or a constant" (phys_name x) (show z))
-            (leaves y))
-        [ ("value", r.value); ("enable", r.enable) ]
-    in
-    let n = List.length (List.sort_uniq compare signals) in
-    (match (x, r.enable.e) with
-    | Uo _, Const "1" | (Ui _ | Uio _), _ -> ()
-    | Uo _, _ -> err "share on %s: a uo pin is always driven; its enable must be vdd" (phys_name x));
-    if n > 4 then err "share on %s needs %d signals; a pin combines at most 4" (phys_name x) n;
-    (x, { Ir.value = r.value; enable = r.enable })
-  in
-  List.iter
-    (fun (x, _) ->
-      (match x with Ui _ -> err "share on %s: an input pin; nothing drives it" (phys_name x) | _ -> ());
-      if List.length (List.filter (fun (y, _) -> y = x) share) > 1 then err "share on %s: given twice" (phys_name x);
-      if drivers x = [] then err "share on %s: no placed process drives it" (phys_name x))
-    share;
   let all_phys = List.sort_uniq compare (List.concat_map (fun (i : instance) -> List.map snd i.pins) instances) in
-  let shares =
-    List.filter_map
-      (fun x ->
-        let ds = drivers x in
-        match List.assoc_opt x share with
-        | Some p -> Some (resolve x p ds)
-        | None when List.length ds <= 1 -> None
-        | None when open_drain_only x ds -> Some (resolve x wired_and ds)
-        | None ->
-            err "%s is driven by %s: give the program ~share:[ (%s, tri_state) ] (or another share)" (phys_name x)
-              (String.concat " and " (List.map name_of ds))
-              (phys_name x))
-      all_phys
-  in
-  (* a share may read other pins, but not (through them) its own *)
-  let rec visit path x =
-    if List.mem x path then err "share on %s: it reads its own pin (a loop)" (phys_name x);
-    match List.assoc_opt x shares with
-    | Some (r : Ir.resolved) -> List.iter (visit (x :: path)) (pin_ins r.value @ pin_ins r.enable)
-    | None -> ()
-  in
-  List.iter (fun (x, _) -> visit [] x) shares;
+  List.iter
+    (fun x ->
+      let copied = List.exists (fun (c : copy) -> c.pin = x) copies in
+      check_drivers who x (drivers instances x) ~copied)
+    all_phys;
+  List.iter (check_copy who instances copies) copies;
   let instances = List.map (fun (i : instance) -> { i with i_name = name_of i }) instances in
-  { prog_name = name; instances; shares }
+  { prog_name = name; instances; copies }
 
 (* ---------------- Declarations ---------------- *)
 
@@ -1500,5 +1496,16 @@ let summary (p : program) =
         (List.fold_left (fun s (k, _, _, _) -> if k = Var then s + 1 else s) 0 u.regs)
         words flags u.errors)
     p.instances;
-  List.iter (fun (x, _) -> pr "  shared pin: %s\n" (phys_name x)) p.shares;
+  let all_phys = List.sort_uniq compare (List.concat_map (fun (i : instance) -> List.map snd i.pins) p.instances) in
+  List.iter
+    (fun x ->
+      match drivers p.instances x with
+      | (_, (d : Ir.pin)) :: _ :: _ ->
+          pr "  shared pin: %s (%s)\n" (phys_name x) (if d.kind = Open_drain then "open drain" else "push-pull")
+      | _ -> ())
+    all_phys;
+  List.iter
+    (fun (c : copy) ->
+      pr "  %s copies %s%s\n" (phys_name c.pin) (phys_name c.from) (if c.inverted then ", inverted" else ""))
+    p.copies;
   Buffer.contents b
