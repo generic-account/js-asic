@@ -59,8 +59,8 @@ val bits : ?depth:int -> int -> width
     a bit rounds down). A pin is seen 2 cycles late (synchronisers), and a
     drive reaches the pin 1 cycle later (pin sharing registers outputs); a
     time counted from a pin counts from when the engine sees it. So a
-    level this side drives is seen 3 cycles after the drive (Lines: read
-    back).
+    level this side drives is seen 3 cycles after the drive (Lines: pin
+    time).
 
     {b Timed steps} take at least 1 cycle: [send], [receive], [hold],
     [wait], and a [pop] that finds no word. The steps between two timed
@@ -190,9 +190,10 @@ type no_machine
     then rests at its own [~idle] level (Timings).
 
     Each bit, whoever sends it, has a {e change}, where its sender sets
-    the level, and a {e read}, where it is taken ([field ~into] and
-    [monitored] read rx there; a receive ignores [~into]); its timing
-    places both. A bit is {e ours} if this side drives tx in it.
+    the level, and a {e read}, where it is taken ([field ~into], [stream
+    ~into] and [monitored] read rx there; a receive ignores [~into]); its
+    timing places both where the wire sees them (Pin time). A bit is
+    {e ours} if this side drives tx in it.
     - {b End.} The steps after a transfer start the cycle after its last
       bit's read; after an item's [~else_], the bit that set it off is
       the last. A transfer that drives tx or a clock in its last bit
@@ -214,16 +215,21 @@ type no_machine
       error otherwise. A [chars] start bit is never due for its sender
       (tx idles until it is ready); its reader must be waiting for its
       fall, so it is due at its change. Nothing else can be late.
-    - {b Read back.} Where this side reads back its own bits
-      ([monitored], [arbitration]) or a [by_receiver] bit answers within
-      the other side's (the transmitter reads it, or we answer), the
-      level is read 3 cycles late (2 to see the pin, 1 for the drive to
-      reach it), and must still be the bit's: a [period] read comes at
-      least 3 cycles after the change; a [clocked] tx changes at least 3
-      cycles before the read (on an open-drain clock the read phase
-      starts when the clock is seen high, so it does); no [pulses]
-      symbol changes level in the 3 cycles before [read]. A build error
-      otherwise.
+    - {b Pin time.} Every read is where the wire sees it. Where this
+      side's own edge times it (a clock it drives, but not the rise of
+      an open-drain one, which starts when seen high; the bits of a send
+      on a [period] or [pulses] line, also after losing arbitration),
+      the engine sees the read 3 cycles after it issues the edge (1 out,
+      2 in), and the work after a bit this side reads starts then: a
+      next bit due at its change has 3 cycles less (one due at its read
+      is seen as late). Elsewhere a time counts from when the engine
+      sees the edge, and so does a read. A bit read back ([monitored],
+      [arbitration]) must be seen before the next bit's change. A
+      [by_receiver] answer starts when its sender sees the other side's
+      change and reaches the pin 3 cycles later, so it must be steady
+      by the read: a [period] read comes at least 3 cycles after the
+      change; no [pulses] symbol changes level in the 3 cycles before
+      [read]. A build error otherwise.
     - {b Cut off.} An [~on] or the host's stop cuts off a timed step at
       once, and a run as its current step ends: nothing the step would
       still do happens, the drives already issued in the run land, tx
@@ -295,7 +301,7 @@ module Timing : sig
       it, a bit is read where the symbols first differ. In a [by_receiver]
       item the transmitter sends a 1's first level and the receiver its
       own symbol from the start it sees (on an open-drain pin a 0 wins:
-      1-Wire's read slots, CEC's ACK), 3 cycles late (Lines: read back). *)
+      1-Wire's read slots, CEC's ACK), 3 cycles late (Lines: pin time). *)
 end
 
 type bit_order = Ir.bit_order =
@@ -360,17 +366,23 @@ val skip : t -> ('s, 'e) item
 (** [skip n]: n bit periods where neither side drives (a bus turnaround;
     a clock we drive keeps running). *)
 
-val stream : ?words:t -> ?until:t -> ?count:t -> ?else_:('s, 'e) step list -> _ channel -> ('s, 'e) item
+val stream :
+  ?words:t -> ?until:t -> ?count:t -> ?into:[ `To_host ] channel -> ?else_:('s, 'e) step list -> _ channel -> ('s, 'e) item
 (** [words] words (default 1) straight from / to a host FIFO. The
     sender reads each word from a [from_host] FIFO when its first bit is
     due (beyond the FIFO's depth it finds none), and removes the words it
     read once the frame ends. If the transaction leaves the frame before
-    that (cut off, or by an [~else_] or [fail]), they stay, unread again,
-    to be sent again ([pop] takes the oldest word not removed). The
-    reader pushes to a [to_host] one. Not in a frame with an
-    [arbitration]. [else_] runs on an underrun (as a word's first bit is
-    due: the bit before is the last) or an overrun (as its last bit is
-    read); without it, see Host FIFOs.
+    that (cut off, or by an [~else_] or [fail]), or loses arbitration,
+    they stay, unread again, to be sent again ([pop] takes the oldest word
+    not removed). The reader pushes to a [to_host] one. [else_] runs on an
+    underrun (as a word's first bit is due: the bit before is the last)
+    or an overrun (as its last bit is read); without it, see Host FIFOs.
+
+    In a [send] whose frame has an [arbitration], a stream needs [~into]
+    (and only there may it have one): a sender also reads each word back,
+    and from the word in which it loses arbitration (its bits before the
+    loss, read back, are the ones sent) pushes the words it reads to
+    [into]; before, none.
 
     A reader with [~count] instead of [~words] reads words until [~until]
     holds (tested from the start of the receive, also during a [~hunt])

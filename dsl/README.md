@@ -68,7 +68,8 @@ dune test --root .   # builds every program, prints summaries and the negative c
   differ by side are function arguments.
 - **Arbitration** (CAN, I2C addresses) is the `arbitration ~won:var` item: the loser
   reads the rest of the frame as a receiver, so such a frame must also be
-  a valid received frame.
+  a valid received frame (a sent `stream` names with `~into` the to-host
+  FIFO the loser pushes to).
 - **Grouping:** `seq [..]` names a group of items or steps.
 
 ## Goals

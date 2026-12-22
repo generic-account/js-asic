@@ -40,7 +40,8 @@ let encoder =
 (* GAP: no line delay compensation. Data comes back a cable's round trip
    after the MA rise that sent it, and we read at the next MA fall, half a
    bit later: cable plus transceivers must stay under half an MA period
-   (less 3 cycles: 1 for our MA to reach the pin, 2 for our synchroniser). BiSS masters at 10 MHz measure
+   (the read is at the fall on the wire; the engine sees it 3 cycles
+   after it issues the fall: Lines, pin time). BiSS masters at 10 MHz measure
    the delay (from the MA edge to the Ack's fall) and read that much later;
    a line has no run-time sample delay to do that. *)
 

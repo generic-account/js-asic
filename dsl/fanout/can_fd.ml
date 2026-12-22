@@ -30,9 +30,9 @@ let bit_times n = us (8 * n)
    transceiver's delay is a large part of a bit. A line has one timing for
    the whole of a transfer, so [frame_bits] runs on [can] throughout. *)
 
-(* The frame we send, or read. [bit12] follows the ID: RRS (sent 0; read
-   as either) in a base frame, SRR (always 1) in an extended one, where
-   [rrs] follows the ID extension. *)
+(* The frame we send, or read (also after losing arbitration). [bit12]
+   follows the ID: RRS (sent 0; read as either) in a base frame, SRR
+   (always 1) in an extended one, where [rrs] follows the ID extension. *)
 let%var id = bits 11 and bit12 = bits 1 and ide = bits 1 and id_ext = bits 18 and rrs = bits 1
 let%var brs = bits 1 and esi = bits 1 and dlc = bits 4
 let%var sc_gray = bits 3 and crc_ok = bits 1 and sc_ok = bits 1 and ack_tail = bits 1 and transmitted = bits 1
@@ -43,10 +43,10 @@ let%var tx_errors = bits 9 and rx_errors = bits 8 and recovered = bits 8
    of them do not fit in an engine's registers, so they are streamed (64
    entries: the frame buffer). A sent frame's bytes stay in [tx_data]
    until it is sent whole, so a retry sends them again; the host pushes
-   them before the head. Each received frame pushes its bytes as they
-   come, then a head: 1 and the head if the frame is good, else 0 (the
-   host drops the bytes since the last head). The host's [esi] is
-   ignored. *)
+   them before the head. Each received frame (also one we lose
+   arbitration to) pushes its bytes as they come, then a head: 1 and the
+   head if the frame is good, else 0 (the host drops the bytes since the
+   last head). The host's [esi] is ignored. *)
 let%from_host tx_heads = bits 36
 let%from_host tx_data = bits 8 ~depth:64
 let%to_host rx_heads = bits 37
@@ -67,7 +67,9 @@ let rx_plus n = rx_errors := mux2 (rx_errors >:. 255 - n) (ones 8) (rx_errors +:
 (* 12.1.4.2: a transmitter's error costs 8, a receiver's 1; rules 2, 4, 5
    and 6 cost either 8. *)
 let error = seq [ branch transmitted [ tx_errors := tx_errors +:. 8 ] ~else_:[ rx_plus 1 ]; goto Error_flag ]
-let rx_error = seq [ push rx_heads (gnd @: zero 36); error ]
+
+(* A receiver's error (also after losing arbitration) drops the bytes. *)
+let rx_error = seq [ branch (~:transmitted) [ push rx_heads (gnd @: zero 36) ]; error ]
 let plus8 = branch transmitted [ tx_errors := tx_errors +:. 8 ] ~else_:[ rx_plus 8 ]
 let dominant_flag = monitored ~else_:[ plus8; goto Error_flag ] [ reserved (zero 6) ]
 let nack = seq [ branch (~:passive) [ tx_errors := tx_errors +:. 8 ]; goto Error_flag ]
@@ -77,22 +79,16 @@ let check_bus_off = branch bus_off [ recovered := zero 8; goto Recovering ]
 let dlc_bytes = mux dlc (List.map (of_int ~width:7) [ 0; 1; 2; 3; 4; 5; 6; 7; 8; 12; 16; 20; 24; 32; 48; 64 ])
 
 (* Our frame into the frame vars, ready to send. ESI (10.4.2.4) is 0 while
-   we are error active. We read the ACK slot as if our CRC matched. *)
+   we are error active. We read the ACK slot as if our CRC matched, and
+   drive a recessive ACK tail if we lose arbitration. *)
 let load =
-  seq [ head := queued; bit12 := ide; rrs := gnd; esi := passive; crc_ok := vdd; sc_ok := vdd; ack_tail := vdd; transmitted := vdd ]
+  seq [ head := queued; bit12 := ide; rrs := gnd; esi := passive; crc_ok := vdd; sc_ok := vdd; ack_tail := vdd ]
 
-let id_fields = [ field id; field bit12; field ide; branch ide [ field id_ext; field rrs ] ]
-
-(* GAP: [stream] is not allowed in a frame with an [arbitration] (a sender
-   that loses reads the rest), so a sent frame has none: a difference in
-   the ID ends the send, and we wait for the bus to be idle and try again.
-   We do not receive (or acknowledge) the frame that won, and a 0 sent and
-   read as 1 there counts as a loss, not a bit error. *)
-let lost = [ transmitted := gnd; goto Foreign ]
-
-(* SOF to the ACK delimiter, for both sides. *)
-let frame_bits ~ids ~payload ~error =
-  [ monitored ~else_:[ error ]
+(* SOF to the ACK delimiter, for both sides. A node that loses arbitration
+   in the ID reads the rest: the winner's frame, its bytes into [rx_data]
+   (the payload's ~into), and ACKs it. *)
+let frame_bits ~payload =
+  [ monitored ~else_:[ rx_error ]
       [ (* GAP: the CRC is CRC-17 if DLC <= 10, else CRC-21 (10.4.2.6). The
            DLC is read inside the CRC, and a frame may not test a var it reads
            later, so [branch (dlc >:. 10) [ crc ~width:21 .. ] ~else_:[ crc
@@ -102,9 +98,9 @@ let frame_bits ~ids ~payload ~error =
         crc ~width:21 ~poly:0x102899 ~init:0x100000 ~ok:crc_ok
           [ (* GAP: in FD frames the CRC covers the dynamic stuff bits too
                (10.4.2.6), but [crc] around [stuffed] covers data bits only. *)
-            stuffed ~after:5 ~else_:[ error ]
-              [ expect gnd ~else_:[ error ] (* SOF *);
-                seq ids;
+            stuffed ~after:5 ~else_:[ rx_error ]
+              [ expect gnd ~else_:[ rx_error ] (* SOF *);
+                arbitration ~won:transmitted [ field id; field bit12; field ide; branch ide [ field id_ext; field rrs ] ];
                 (* GAP: a classic frame (FDF = 0) has a CRC-15 and no stuff
                    count, so it cannot share this frame (see the CRC GAP above).
                    Written: it is ignored until the bus is idle, like a
@@ -129,7 +125,7 @@ let frame_bits ~ids ~payload ~error =
                Written: whatever [sc_gray] holds is sent, and the receiver
                checks only its parity. *)
             crc ~width:1 ~poly:1 ~ok:sc_ok [ field sc_gray ] (* even parity *) ];
-      expect vdd ~else_:[ error ] (* CRC delimiter; GAP: the data phase ends at its sample point *);
+      expect vdd ~else_:[ rx_error ] (* CRC delimiter; GAP: the data phase ends at its sample point *);
       by_receiver [ branch (crc_ok &: sc_ok) [ expect gnd ~else_:[ nack ] ] ~else_:[ reserved vdd ] ] (* ACK *);
       (* 10.4.2.7: after a bit rate switch, receivers' ACKs may be out of
          phase, so a transmitter accepts a 2-bit ACK. Receivers drive a
@@ -137,18 +133,20 @@ let frame_bits ~ids ~payload ~error =
          [by_receiver] has no [monitored]); if the transmitter reads it as
          dominant, the delimiter is the next bit. *)
       by_receiver [ field ack_tail ];
-      branch (~:ack_tail) [ expect vdd ~else_:[ error ] (* ACK delimiter *) ] ] ]
+      branch (~:ack_tail) [ expect vdd ~else_:[ rx_error ] (* ACK delimiter *) ] ] ]
 
 (* 12.1.4.2: a good reception brings an error-passive counter back to 119..127. *)
 let received_ok = branch (rx_errors >:. 127) [ rx_errors := of_int ~width:8 119 ] ~else_:[ down rx_errors ]
 let deliver = seq [ push rx_heads (vdd @: head); received_ok ]
 
-(* Sent with its EOF, so its bytes leave [tx_data] only once it is through. *)
+(* Sent with its EOF, so its bytes leave [tx_data] only once it is through.
+   A node that has lost (they stay) ends the frame after the ACK delimiter,
+   as a receiver does. *)
 let sent_frame =
-  frame_bits ~ids:[ monitored ~else_:lost id_fields ] ~payload:(stream tx_data ~words:dlc_bytes) ~error
-  @ [ monitored ~else_:[ error ] [ reserved (ones 7) (* EOF *) ] ]
+  frame_bits ~payload:(stream tx_data ~words:dlc_bytes ~into:rx_data)
+  @ [ branch transmitted [ monitored ~else_:[ error ] [ reserved (ones 7) (* EOF *) ] ] ]
 
-let received_frame = frame_bits ~ids:id_fields ~payload:(stream rx_data ~words:dlc_bytes) ~error:rx_error
+let received_frame = frame_bits ~payload:(stream rx_data ~words:dlc_bytes)
 
 let%transaction node =
   [ machine Start (function
@@ -161,6 +159,7 @@ let%transaction node =
             goto Sending ]
       | Sending ->
           [ send can sent_frame;
+            branch (~:transmitted) [ goto Received ] (* lost arbitration: the vars hold the winner's frame *);
             pending := gnd;
             down tx_errors;
             goto Intermission ]
@@ -208,7 +207,7 @@ let%transaction node =
             branch (recovered ==:. 128) [ tx_errors := zero 9; rx_errors := zero 8; goto Idle ];
             hold (bit_times 11);
             goto Recovering ]
-      | Foreign (* a protocol exception, a classic frame, or lost arbitration: wait for 11 recessive bits (10.4.2.4) *) ->
+      | Foreign (* a protocol exception, or a classic frame: wait for 11 recessive bits (10.4.2.4) *) ->
           [ wait bus_idle; goto Idle ]) ]
 
 let%process can_fd_node = [ node ]

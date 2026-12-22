@@ -52,8 +52,16 @@ type node =
   | Expect of expr * node list
   | Reserved of expr
   | Skip of expr
-  (* [words], or (a reader) words until [until] holds, counted into [count] *)
-  | Stream of { ch : channel; words : expr option; until : expr option; count : expr option; else_ : node list option }
+  (* [words], or (a reader) words until [until] holds, counted into [count];
+     [into]: where a sender that loses arbitration pushes what it reads *)
+  | Stream of {
+      ch : channel;
+      words : expr option;
+      until : expr option;
+      count : expr option;
+      into : channel option;
+      else_ : node list option;
+    }
   (* CRC sees data before stuffing, character framing and line coding. *)
   | Crc of { width : int; poly : int; init : int; xor_out : int; ok : expr option; reg : expr option; over : node list }
   | Stuffed of { after : int; value : expr option; over : node list; else_ : node list option }

@@ -392,12 +392,18 @@ let skip n =
   if width n = 0 then err "skip: empty count";
   [ Skip n ]
 
-let stream ?words ?until ?count ?else_ ch =
+let stream ?words ?until ?count ?into ?else_ ch =
   let what = "stream " ^ ch.chan_name in
   (match words, until, count with
   | Some _, _, Some _ -> err "%s: ~words or ~count, not both" what
   | _, Some _, None -> err "%s ~until: give ~count, for the number of words" what
   | _ -> ());
+  Option.iter
+    (fun (d : Ir.channel) ->
+      if ch.to_host then err "%s ~into:%s: ~into is for a sender, which streams from a from_host FIFO" what d.chan_name;
+      if d.chan_width <> ch.chan_width then
+        err "%s ~into:%s: %d-bit words into a %d-bit FIFO" what d.chan_name ch.chan_width d.chan_width)
+    into;
   Option.iter (watched (what ^ " ~until")) until;
   let words = if count = None then Some (Option.value words ~default:vdd) else None in
   Option.iter
@@ -407,7 +413,7 @@ let stream ?words ?until ?count ?else_ ch =
       | Some k when (not ch.to_host) && k > words_held ch -> err "%s ~words:%d: the FIFO holds %d" what k (words_held ch)
       | _ -> ())
     words;
-  [ Stream { ch; words; until; count; else_ = Option.map flat else_ } ]
+  [ Stream { ch; words; until; count; into; else_ = Option.map flat else_ } ]
 
 let has_skip = exists_item (function Skip _ -> true | _ -> false)
 
@@ -537,9 +543,13 @@ let frame what ~reads f =
       let rec count n = (match n with Arbitration _ -> 1 | _ -> 0) + List.fold_left (fun k x -> k + count x) 0 (sub_items n) in
       let arbitrations = List.fold_left (fun k x -> k + count x) 0 f in
       if arbitrations > 1 then err "%s: more than one arbitration" what;
-      (* after losing arbitration a sender reads too *)
-      if arbitrations = 1 && List.exists (exists_item (function Stream _ -> true | _ -> false)) f then
-        err "%s: a stream in a frame with an arbitration" what;
+      (* after losing arbitration a sender reads too: a stream says where to *)
+      let streams into = List.exists (exists_item (function Stream s -> (s.into <> None) = into | _ -> false)) f in
+      if (not reads) && arbitrations = 1 && streams false then
+        err "%s: a stream in a frame with an arbitration needs ~into, for what it reads after a loss" what;
+      if (not reads) && arbitrations = 0 && streams true then
+        err "%s: a stream ~into pushes only after losing arbitration, and this frame has none" what;
+      if reads && streams true then err "%s: a stream ~into is for a send (a receive pushes to the stream's own FIFO)" what;
       if arbitrations = 1 && not reads then f else List.map (strip ~sending:(not reads) ~reads) f
 
 let send l f = [ Send (l, frame "send" ~reads:false f) ]
@@ -824,6 +834,46 @@ let room ~ours (l : line) =
       | Some a, Some b, Some r -> Some (if ours then min a b - r else min a b)
       | _ -> None)
 
+(* Reads are in pin time (Lines: pin time). Where this side's own edge
+   times a read ([timed]), the engine sees it [round_trip] cycles after it
+   issued the edge, so the work after a bit this side reads ([read]) starts
+   that much later; a next bit due at its read is seen as late, but one due
+   at its change ([ours]) is due as the engine issues it. *)
+let round_trip = latency_out + latency_in
+
+let times_reads ~send (l : line) =
+  match l.timing with
+  | Clocked { clock; sample; _ } -> not (clock.kind = Open_drain && sample = Rise) (* a high phase starts when seen *)
+  | Clocked_by _ -> false
+  | Period _ | Pulses _ -> send
+
+let room_after ~timed ~read ~ours l =
+  Option.map (fun s -> if timed && read && ours then s - round_trip else s) (room ~ours l)
+
+(* Whether this side reads the last bit of [n] ([prev] if it has none):
+   [reads], the receiver's side; [back], the sender's in a [monitored] or
+   [arbitration]. Where branches differ, it does. *)
+let rec read_last ~reads ~back prev n =
+  let all ~reads ~back l = List.fold_left (read_last ~reads ~back) prev l in
+  match n with
+  | Field { into = Some _; _ } -> true
+  | Field _ | Expect _ | Reserved _ | Stream _ | Crc _ | Chars _ -> reads || back
+  | Skip _ -> false (* nobody drives it *)
+  | Stuffed { over; _ } -> reads || back || all ~reads ~back over
+  | By_receiver l -> all ~reads:(not reads) ~back:false l
+  | Monitored { over; _ } | Arbitration { over; _ } -> all ~reads ~back:(back || not reads) over
+  | Branch (_, a, b) -> all ~reads ~back a || all ~reads ~back b
+  | _ -> prev
+
+(* Whether this side reads the last bit of transfer [x]; after losing an
+   arbitration, a sender reads. *)
+let reads_end x =
+  let arbitrated f = List.exists (exists_item (function Arbitration _ -> true | _ -> false)) f in
+  match x with
+  | Send (_, f) -> arbitrated f || List.fold_left (read_last ~reads:false ~back:false) false f
+  | Receive (_, _, f) -> List.fold_left (read_last ~reads:true ~back:false) true f
+  | _ -> false
+
 (* A bit's work, [cost] cycles, must end before the bit is due. *)
 let fits what cost room =
   match room with
@@ -857,8 +907,11 @@ let grid x cost drove next =
       let what = if sending then "a send" else "a receive" in
       if List.exists (fun p -> List.mem p (line_pins a)) drove then
         err "%s continues a bit grid, but a drive comes before it, while the line is busy" what;
+      let timed = times_reads ~send:(match x with Send _ -> true | _ -> false) a in
       match first_ours ~sending f with
-      | Some ours -> fits (what ^ " continues a bit grid; the steps before it and its first bit's work") cost (room ~ours a)
+      | Some ours ->
+          fits (what ^ " continues a bit grid; the steps before it and its first bit's work") cost
+            (room_after ~timed ~read:(reads_end x) ~ours a)
       | None -> ())
   | _ -> ()
 
@@ -1012,53 +1065,55 @@ type ctx = {
   later : int list; (* in a frame: registers this side stores into later *)
   line : line option; (* in a frame: its line, whose room its work must fit *)
   at : int list option; (* in a chars: where the item starts in its character (mod 8) *)
+  back : bool; (* in a frame: the sender reads back the current item *)
+  timed : bool; (* in a frame: this side's own edges time its reads (Lines: pin time) *)
+  read : bool; (* in a frame: this side reads the bit before the current item *)
 }
 
-let outside = { reads = false; later = []; line = None; at = None }
+let outside = { reads = false; later = []; line = None; at = None; back = false; timed = false; read = false }
 
-(* Each item sees what the rest of the list stores later, and where it
-   starts in a character. *)
+(* Each item sees what the rest of the list stores later, where it starts
+   in a character, and whether this side reads the bit before it. *)
 let rec items check u c = function
   | [] -> ()
   | x :: rest ->
       check u { c with later = List.concat_map (stored ~reads:c.reads) rest @ c.later } x;
-      items check u { c with at = Option.bind c.at (fun from -> lengths ~from [ x ]) } rest
+      let at = Option.bind c.at (fun from -> lengths ~from [ x ]) in
+      items check u { c with at; read = read_last ~reads:c.reads ~back:c.back c.read x } rest
 
-(* Where one side's drive and the other's read meet in one bit (this side
-   reads back its own bits, or a [by_receiver] answers a start it sees),
-   the level is read 3 cycles after the drive that sets it would land in
-   time: 2 to see the pin, 1 for the drive to reach it. The bit must still
-   read the same. *)
-let round_trip what (l : line) f ~sending =
-  let lag = latency_in + latency_out in
+(* Lines: pin time. A bit this side reads back on its own timing must be
+   seen before the next bit's change is issued. A [by_receiver] answer
+   starts when its sender sees the other side's change, and reaches the
+   pin [round_trip] cycles after it: it must be steady by the read. *)
+let read_back what (l : line) f ~sending ~timed =
   let has p = List.exists (exists_item p) f in
   let own = sending && has (function Monitored _ | Arbitration _ -> true | _ -> false) in
   let answer = has (function By_receiver _ -> true | _ -> false) in
+  (match room_after ~timed ~read:true ~ours:true l with
+  | Some s when own && timed && s < 1 ->
+      err "%s: a bit read back is seen %d cycles after the edge that times it (%d out, %d in): not before the next bit's change (%d short)"
+        what round_trip latency_out latency_in (1 - s)
+  | _ -> ());
   match l.timing with
-  | Period { bit; sample; _ } when own || answer -> (
+  | Period { bit; sample; _ } when answer -> (
       let read p = match sample with Some s -> constant "~sample" s | None -> if l.coding = Manchester then p * 3 / 4 else p / 2 in
       match shortest 4 bit with
-      | Some p when read p < lag ->
-          err "%s: a bit is read back %d cycles after its change; it reaches the pin and is seen %d cycles later" what (read p) lag
+      | Some p when read p < round_trip ->
+          err "%s: a by_receiver bit is read %d cycles after its change; the answer reaches the pin %d cycles after it" what (read p)
+            round_trip
       | _ -> ())
-  | Clocked { clock; t_hold; sample; t_low; t_high; _ } when own && clock.kind <> Open_drain -> (
-      (* an open-drain clock's read phase starts when it is seen high *)
-      match minimum t_hold, shortest 2 (fst (Timing.phases ~sample ~t_low ~t_high)) with
-      | Some h, Some first when first < h + lag ->
-          err "%s: tx changes %d cycles into a %d-cycle phase, and is read back %d cycles after it changes" what h first lag
-      | _ -> ())
-  | Pulses { zero; one; read = Some r } when own || answer ->
+  | Pulses { zero; one; read = Some r } when answer ->
       let r = constant "~read" r in
-      let steady symbol = r >= lag && List.for_all (fun d -> level_at symbol (r - d) = level_at symbol r) (List.init lag succ) in
+      let steady symbol = r >= round_trip && List.for_all (fun d -> level_at symbol (r - d) = level_at symbol r) (List.init round_trip succ) in
       if not (steady zero && steady one) then
-        err "%s: a symbol changes level in the %d cycles before ~read, where a read back or an answer lands (%d to see the pin, %d to drive it)"
-          what lag latency_in latency_out
+        err "%s: a symbol changes level in the %d cycles before ~read, where a by_receiver answer lands (%d to see the start, %d to drive it)"
+          what round_trip latency_in latency_out
   | _ -> ()
 
-let transfer check u (l : line) f ~sending =
+let transfer check u (l : line) f ~sending ~timed =
   let what = if sending then "send" else "receive" in
   u.lines <- add_new u.lines l;
-  round_trip what l f ~sending;
+  read_back what l f ~sending ~timed;
   let own, other = if sending then (l.tx, l.rx) else (l.rx, l.tx) in
   (match own with
   | Some p -> add_pin u p
@@ -1074,7 +1129,7 @@ let transfer check u (l : line) f ~sending =
   | _ -> ());
   timing u l.timing;
   until_last f;
-  items check u { reads = not sending; later = []; line = Some l; at = None } f
+  items check u { outside with reads = not sending; line = Some l; timed } f
 
 let rec check u c n =
   let transfer = transfer check u in
@@ -1093,7 +1148,10 @@ let rec check u c n =
      its fall for its reader. *)
   let costs ?(ours = not c.reads) what x extra =
     let k = extra + ops x in
-    let fits l ~ours = fits (Printf.sprintf "%s %s, worked out inside the bit before" what (show x)) k (room ~ours l) in
+    let fits l ~ours =
+      fits (Printf.sprintf "%s %s, worked out inside the bit before" what (show x)) k
+        (room_after ~timed:c.timed ~read:c.read ~ours l)
+    in
     match c.line with
     | Some l when c.at <> Some [ 0 ] -> fits l ~ours
     | Some l when c.reads -> fits l ~ours:true
@@ -1120,7 +1178,9 @@ let rec check u c n =
   | Expect (_, e) -> between ~runs:c.reads "expect" e
   | Reserved _ -> ()
   | Skip n -> costs ~ours:false "skip" n 0; uses "skip" ~later:c.later n
-  | Stream { ch; words; until; count; else_ } ->
+  | Stream { ch; words; until; count; into; else_ } ->
+      (* a sender that has lost arbitration reads, into [into] *)
+      let ch = match into with Some d when c.reads -> d | _ -> ch in
       add_chan u ch;
       if ch.to_host <> c.reads then err "stream %s: the reader pushes a to_host FIFO, the sender pops a from_host one" ch.chan_name;
       Option.iter (test "stream ~words" ~later:c.later) words;
@@ -1154,20 +1214,23 @@ let rec check u c n =
   | By_receiver l ->
       if List.exists (exists_item (function Monitored _ | Arbitration _ -> true | _ -> false)) l then
         err "by_receiver: monitored and arbitration are for the transmitter's bits";
-      items { c with reads = not c.reads } l
-  | Monitored { over; else_ } -> items c over; between ~runs:(not c.reads) "monitored" else_
-  | Arbitration { won; over } -> write u "arbitration ~won" won; items c over
+      items { c with reads = not c.reads; back = false } l
+  | Monitored { over; else_ } ->
+      items { c with back = c.back || not c.reads } over;
+      between ~runs:(not c.reads) "monitored" else_
+  | Arbitration { won; over } -> write u "arbitration ~won" won; items { c with back = c.back || not c.reads } over
   | Branch (x, a, b) ->
       costs "branch" x 1;
       uses "branch" ~later:(stored ~reads:c.reads n @ c.later) x;
       items c a;
       items c b
   | Send (l, f) ->
-      transfer l f ~sending:true;
+      let timed = times_reads ~send:true l in
+      transfer l f ~sending:true ~timed;
       (* after losing arbitration the sender reads the rest as a receiver *)
-      if List.exists arbitrates f then transfer l f ~sending:false
+      if List.exists arbitrates f then transfer l f ~sending:false ~timed
   | Receive (l, h, f) ->
-      transfer l f ~sending:false;
+      transfer l f ~sending:false ~timed:(times_reads ~send:false l);
       Option.iter (fun h -> Option.iter (expr u) h.within; steps h.else_) h
   | Drive (p, _) -> add_pin u p
   | Assign (dst, x) -> write u ":=" dst; expr u x

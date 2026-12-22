@@ -225,8 +225,25 @@ let () =
       proc "tm" (List.init 7 (fun i -> wait (stable (is rx high) ~for_:(cycles (i + 1))))));
   expect_error "~depth on a var" (fun () -> Declare.var "d" (bits 8 ~depth:4));
   expect_error "stream past the FIFO's depth" (fun () -> stream bytes_in ~words:(of_int ~width:8 17));
-  expect_error "stream with an arbitration" (fun () ->
+  (* A sent stream in a frame with an arbitration says where a loser pushes
+     what it reads; only there. *)
+  expect_error "stream with an arbitration, no ~into" (fun () ->
       send line_ [ arbitration ~won:ok [ field v ]; stream bytes_in ]);
+  ignore (proc "stream ~into" [ send line_ [ arbitration ~won:ok [ field v ]; stream bytes_in ~into:bytes_out ] ]);
+  ignore (proc "stream ~into, loss inside" [ send line_ [ arbitration ~won:ok [ stream bytes_in ~into:bytes_out ] ] ]);
+  ignore (proc "arbitrated receive streams" [ receive line_ [ arbitration ~won:ok [ field v ]; stream bytes_out ] ]);
+  expect_error "stream ~into without an arbitration" (fun () -> send line_ [ stream bytes_in ~into:bytes_out ]);
+  expect_error "stream ~into, width" (fun () -> stream words_in ~into:bytes_out);
+  expect_error "stream ~into on a to_host stream" (fun () -> stream bytes_out ~into:bytes_out);
+  expect_error "stream ~into on a receive" (fun () ->
+      proc "sr" [ receive line_ [ arbitration ~won:ok [ field v ]; stream bytes_in ~into:bytes_out ] ]);
+  expect_error "stream ~into, ~count" (fun () ->
+      proc "sc" [ send line_ [ arbitration ~won:ok [ field v ]; stream bytes_in ~into:bytes_out ~until:ok ~count:n ] ]);
+  expect_error "stream ~into: the loser's push counts" (fun () ->
+      Declare.program "si"
+        (chip
+           [ place (proc "s1" [ send line_ [ arbitration ~won:ok [ field v ]; stream bytes_in ~into:bytes_out ] ]) [ tx => uo 0; rx => ui 0 ];
+             place (proc "s2" [ receive line_ [ field w; stream bytes_out ] ]) [ rx => ui 1 ] ]));
   ignore (proc "uf" [ receive line_ [ field v; stream bytes_out ~until:ok ~count:n ] ]);
   expect_error "crc over a skip" (fun () -> crc ~ok ~width:8 ~poly:7 [ skip vdd ]);
   expect_error "~else_ without a jump" (fun () -> proc "tb" [ receive line_ [ field v; expect vdd ~else_:[ v := w ] ] ]);
@@ -338,7 +355,7 @@ let () =
   expect_error "grid needs a ~min" (fun () -> proc "gn" [ send unbounded [ field v ]; v := w; send unbounded [ field v ] ]);
   expect_error "frame test needs a ~min" (fun () -> proc "fn" [ send unbounded [ field v; branch (msb w) [ field w ] ] ]);
   expect_error "by_receiver bit due at its change" (fun () ->
-      (* ours: the high phase and t_hold, 5; a receive's own bits have 8 *)
+      (* ours: the high phase and t_hold, less the 3 a read is seen late: 2 *)
       let l = line ~tx ~rx (Timing.clocked ~sample:Rise clk ~t_low:(cycles 4) ~t_high:(cycles 4) ~t_hold:(cycles 1)) in
       proc "bc" [ receive l [ field v; by_receiver [ field (v +: w +: v +: w +: v +: w) ] ] ]);
   expect_error "clocked_by: ours due P/2 - 1 + t_hold" (fun () ->
@@ -417,9 +434,10 @@ let () =
   ignore (proc "chars ok" [ receive line_ [ chars ~ok ~parity:`Even ~stop:1 [ field v ] ]; send line_ [ chars ~ok ~stop:1 [ field v ] ] ]);
   (* An item inside a branch (or other group) that starts a character is
      not due; the next one, mid-character, is. *)
-  (* 6 cycles a bit: a read back (monitored) 3 cycles after the change sees it *)
+  (* 8 cycles a bit: a read back (monitored) at 4 is seen at 7 *)
   let six = line ~tx ~rx (Timing.period (cycles 6)) in
-  let late_in_char group = proc "lc" [ send six [ chars ~stop:1 [ group [ field n; field ((v +: w +: v +: w).:[5, 0]) ] ] ] ] in
+  let eight = line ~tx ~rx (Timing.period (cycles 8)) in
+  let late_in_char group = proc "lc" [ send eight [ chars ~stop:1 [ group [ field n; field ((v +: w +: v +: w).:[5, 0]) ] ] ] ] in
   expect_error "chars: mid-character item in a branch" (fun () -> late_in_char (branch ok));
   expect_error "chars: mid-character item in monitored" (fun () -> late_in_char (monitored ~else_:[ fail 0 ]));
   ignore (proc "char start" [ send fast [ chars ~stop:1 [ branch ok [ field (v +: w +: v +: w) ] ] ] ]);
@@ -439,13 +457,40 @@ let () =
   expect_error "clocked_by: 3 + t_hold" (fun () ->
       Timing.clocked_by ~sample:Rise ~min_period:(cycles 10) ~t_hold:(cycles 1) rx);
   ignore (Timing.clocked_by ~sample:Rise ~min_period:(cycles 10) rx);
+  (* Reads are in pin time: one on this side's own edge is seen 3 cycles
+     after the engine issues the edge, and a bit read back must be seen
+     before the next bit's change. *)
   let readback l = proc "rb" [ send l [ monitored ~else_:[ fail 0 ] [ field v ] ] ] in
-  expect_error "period: read back 2 cycles after the change" (fun () -> readback fast);
-  ignore (readback six);
-  let clocked_rb ~t_low clock = line ~tx ~rx (Timing.clocked ~sample:Rise clock ~t_low ~t_high:(cycles 4) ~t_hold:(cycles 1)) in
-  expect_error "clocked: read back too soon in the phase" (fun () -> readback (clocked_rb ~t_low:(cycles 3) clk));
-  ignore (readback (clocked_rb ~t_low:(cycles 4) clk));
-  ignore (readback (clocked_rb ~t_low:(cycles 3) od_clk) (* read when the clock is seen high *));
+  expect_error "period: read back seen at the next change" (fun () -> readback six);
+  ignore (readback eight (* read at 4, seen at 7 *));
+  let clocked_rb ~t_high clock = line ~tx ~rx (Timing.clocked ~sample:Rise clock ~t_low:(cycles 3) ~t_high ~t_hold:(cycles 1)) in
+  expect_error "clocked: read back seen at the next change" (fun () -> readback (clocked_rb ~t_high:(cycles 2) clk));
+  ignore (readback (clocked_rb ~t_high:(cycles 3) clk));
+  ignore (readback (clocked_rb ~t_high:(cycles 2) od_clk) (* read when the clock is seen high *));
+  expect_error "clocked: open-drain clock read at our fall" (fun () ->
+      readback (line ~tx ~rx (Timing.clocked ~sample:Fall od_clk ~t_low:(cycles 2) ~t_high:(cycles 3) ~t_hold:(cycles 1))));
+  (* The work after a bit this side reads on its own clock starts 3 cycles
+     later; a bit due at its change has 3 cycles less (t_high 4 + t_hold 1
+     - 3 = 2). *)
+  let ours_clock = line ~tx ~rx (Timing.clocked ~sample:Rise clk ~t_low:(cycles 4) ~t_high:(cycles 4) ~t_hold:(cycles 1)) in
+  expect_error "clocked: answer worked out after a read" (fun () ->
+      proc "ca" [ receive ours_clock [ field v; by_receiver [ field (w +: w +: w) ] ] ]);
+  ignore (proc "clocked answer" [ receive ours_clock [ field v; by_receiver [ field (w +: w) ] ] ]);
+  ignore (proc "clocked: not after a sent bit" [ send ours_clock [ field v; field (w +: w +: w) ] ]);
+  expect_error "clocked: sent after a duplex bit" (fun () ->
+      proc "cd" [ send ours_clock [ field v ~into:w; field (r +: r +: r) ] ]);
+  expect_error "clocked: grid after a duplex send" (fun () ->
+      proc "cg" [ send ours_clock [ field v ~into:w ]; v := w +: w; send ours_clock [ field v ] ]);
+  ignore (proc "clocked: grid after a send" [ send ours_clock [ field v ]; v := w +: w; send ours_clock [ field v ] ]);
+  (* the other side's clock: reads count from when the engine sees its edge *)
+  let their_clock = line ~tx ~rx (Timing.clocked_by ~sample:Rise ~min_period:(cycles 12) bus) in
+  ignore (proc "clocked_by answer" [ receive their_clock [ field v; by_receiver [ field (w +: w +: w) ] ] ]);
+  (* a period send times its reads: a by_receiver bit read, then ours *)
+  let p12 = line ~tx ~rx (Timing.period (cycles 12)) in
+  expect_error "period: sent after an answer we read" (fun () ->
+      proc "pr" [ send p12 [ by_receiver [ field v ]; field (w +: w +: w +: w) ] ]);
+  ignore (proc "period: sent after an answer we read" [ send p12 [ by_receiver [ field v ]; field (w +: w) ] ]);
+  ignore (proc "period: receive then answer" [ receive p12 [ field v; by_receiver [ field (w +: w +: w +: w) ] ] ]);
   let answered r = line ~tx ~rx (Timing.pulses ~zero:[ low, cycles 8; high, cycles 2 ] ~one:[ low, cycles 2; high, cycles 8 ] ~read:(cycles r) ()) in
   expect_error "pulses: by_receiver answer 3 cycles late" (fun () -> proc "pa" [ send (answered 4) [ field v; by_receiver [ field w ] ] ]);
   expect_error "pulses: answering 3 cycles late" (fun () -> proc "pb" [ receive (answered 4) [ field v; by_receiver [ field w ] ] ]);
