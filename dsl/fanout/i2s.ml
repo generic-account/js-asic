@@ -61,7 +61,7 @@ type sync = Sync | Slot | Lost
 
 let%var sample_hi = bits 16 and sample_lo = bits 8
 let%var rx_last = bits 4 and rx_slot = bits 4 and next_slot = bits 4 and rx_wrap = bits 1 and rx_tdm = bits 1
-let%to_host rx_samples = bits 28 ~depth:128 (* 64 words: slot, sample; slot 15: lost sync, the next word is slot 0 *)
+let%to_host rx_samples = bits 28 ~depth:64 (* slot, sample; slot 15: lost sync, the next word is slot 0 *)
 
 (* GAP: I2S lets word lengths differ: a receiver zero-fills a short word
    and drops the extra bits of a long one, the WS edge saying where the
@@ -94,7 +94,7 @@ let%process audio_rx = [ receive_audio ]
 (* ---------------- Transmitter ---------------- *)
 
 (* One FIFO word per slot. Underrun sends a whole silent sample. *)
-let%from_host tx_samples = bits 24 ~depth:64 (* 32 words *)
+let%from_host tx_samples = bits 24 ~depth:32
 let%to_host tx_lost = bits 4 (* the slot where WS was out of place, or 15: SCK stopped *)
 let%var tx_slot = bits 4 and tx_last = bits 4 and tx_wrap = bits 1 and tx_tdm = bits 1
 

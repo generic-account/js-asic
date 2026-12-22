@@ -198,14 +198,21 @@ type 'dir channel = Ir.channel
 
 let chunks w = (w + 15) / 16
 
-(* A FIFO's depth counts 16-bit entries; a word takes whole ones. *)
-let words_held ch = ch.chan_depth / chunks ch.chan_width
+(* A FIFO's depth counts words; the 16-bit entries it takes: a flop FIFO
+   (at most Chip.fifo_entries) gives a word whole entries, the frame buffer
+   (deeper) packs two words of at most 8 bits into one. *)
+let entries ch =
+  let whole = ch.chan_depth * chunks ch.chan_width in
+  if whole <= Chip.fifo_entries || ch.chan_width > 8 then whole else (ch.chan_depth + 1) / 2
+
+(* Without ~depth: the words that fit a flop FIFO (at least one). *)
+let default_depth w = max 1 (Chip.fifo_entries / chunks w)
 
 (* At least [words] words, or room for them: more than the FIFO holds is never. *)
 let fill what ch words =
   if width words = 0 then err "%s %s ~words: 0 bits" what ch.chan_name;
   match const_value words with
-  | Some k when k > words_held ch -> err "%s %s ~words:%d: the FIFO holds %d" what ch.chan_name k (words_held ch)
+  | Some k when k > ch.chan_depth -> err "%s %s ~words:%d: the FIFO holds %d" what ch.chan_name k ch.chan_depth
   | _ -> ()
 
 let has_room ?(words = vdd) ch = fill "has_room" ch words; mk (Has_room (ch, words)) 1
@@ -399,7 +406,7 @@ let stream ?words ?until ?count ?into ?else_ ch =
     (fun w ->
       if width w = 0 then err "%s ~words: 0 bits" what;
       match const_value w with
-      | Some k when (not ch.to_host) && k > words_held ch -> err "%s ~words:%d: the FIFO holds %d" what k (words_held ch)
+      | Some k when (not ch.to_host) && k > ch.chan_depth -> err "%s ~words:%d: the FIFO holds %d" what k ch.chan_depth
       | _ -> ())
     words;
   [ Stream { ch; words; until; count; into; else_ = Option.map flat else_ } ]
@@ -1345,7 +1352,7 @@ let needs (p : process) : needs =
     crc_bits = most (fun (w, _, _, _) -> w) u.crcs;
     crc_configs = List.length u.crcs;
     channels = List.length u.chans;
-    channel_entries = List.fold_left (fun s (c : Ir.channel) -> s + c.chan_depth) 0 u.chans;
+    channel_entries = List.fold_left (fun s (c : Ir.channel) -> s + entries c) 0 u.chans;
     program_words = program_words p;
     local_pins = List.length u.pins;
   }
@@ -1578,10 +1585,7 @@ module Declare = struct
   let result = register Result
   let var = register Var
   let chan to_host name w =
-    let ch = { chan_name = name; chan_id = fresh (); chan_width = w.n; chan_depth = Option.value w.depth ~default:Chip.fifo_depth; to_host } in
-    if words_held ch = 0 then
-      err "%s: a %d-bit word takes %d entries of 16 bits; ~depth:%d holds none" name w.n (chunks w.n) ch.chan_depth;
-    ch
+    { chan_name = name; chan_id = fresh (); chan_width = w.n; chan_depth = Option.value w.depth ~default:(default_depth w.n); to_host }
   let from_host = chan false
   let to_host = chan true
   let transaction name body =
@@ -1617,7 +1621,9 @@ let summary (p : program) =
       list "results" (regs Result);
       let fifo (c : Ir.channel) =
         (if c.to_host then "to_host " else "from_host ") ^ c.chan_name
-        ^ if c.chan_depth <> Chip.fifo_depth then Printf.sprintf " (%d entries)" c.chan_depth else ""
+        ^
+        if c.chan_depth <> default_depth c.chan_width then Printf.sprintf " (%d words, %d entries)" c.chan_depth (entries c)
+        else ""
       in
       list "FIFOs" (List.rev_map fifo u.chans);
       let worst f = List.fold_left (fun m (t : transaction) -> max m (f (longest t.body))) 0 i.process.transactions in

@@ -30,20 +30,18 @@ type chip = engine_class list (* smallest first: a process goes on the first fre
 (* The same on every engine. *)
 let inputs = 4 (* inputs of one watched condition (the condition unit's LUT16) *)
 let temps = 2 (* register-file words the engine keeps for itself *)
-let fifo_depth = 16 (* 16-bit entries of a FIFO declared without ~depth *)
+let fifo_entries = 16 (* 16-bit entries of a flop FIFO at most; a FIFO declared without ~depth holds what fits *)
 let latency_in = 2 (* a pin is seen this late (synchronisers) *)
 let latency_out = 1 (* a drive reaches the pin this late (pin sharing registers outputs) *)
 
 (* Where the study gives no number (flags; TINY's timers and pins) the class
-   keeps STD's. FULL's FIFO memory is the study's 2048-entry option, not its
-   1024: a FIFO word takes whole entries, so 10BASE-T's transmit (a
-   1514-byte frame held whole) needs 2048. *)
+   keeps STD's. *)
 let full =
   { name = "full"; count = 1; rf_words = 48; flags = 32; stables = 6; stable_bits = 32; slots = 4; on_entries = 6; lines = 3;
-    timer_bits = 32; elapsed_bits = 24; crc_bits = 32; crc_configs = 2; channels = 6; channel_entries = 2048;
+    timer_bits = 32; elapsed_bits = 24; crc_bits = 32; crc_configs = 2; channels = 6; channel_entries = 1024;
     program_words = 512; local_pins = 6 }
 
-let std = { full with name = "std"; rf_words = 32; stables = 5; channels = 3; channel_entries = 512; program_words = 256 }
+let std = { full with name = "std"; rf_words = 32; stables = 5; channel_entries = 512; program_words = 256 }
 
 let mid = { std with name = "mid"; rf_words = 24; stables = 2 }
 

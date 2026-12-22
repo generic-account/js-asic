@@ -59,7 +59,7 @@ let sync_end = of_int ~width:4 0b1000
 (* ---------------- State ---------------- *)
 
 let%from_host commands = bits 9 (* command(2), argument(7) *)
-let%from_host ep0_in = bits 68 ~depth:10 and ep1_in = bits 68 ~depth:10 (* 2 words: length(4), bytes *)
+let%from_host ep0_in = bits 68 ~depth:2 and ep1_in = bits 68 ~depth:2 (* length(4), bytes *)
 let%to_host out_bytes = bits 8 ~depth:32
 let%to_host events = bits 12 (* event(4), detail(8) *)
 
@@ -233,4 +233,4 @@ let%transaction serve = [ machine Idle ~on:[ (bus_reset, Reset); (suspend, Suspe
 let%process usb_device = [ serve ]
 
 let%program usb_ls_board =
-  chip ~engines:Chip.[ full ] (* 5 FIFOs *) ~copies:[ copy (uio 0) ~from:(uio 1) ~inverted:true ] [ place usb_device [ dp => uio 0; dm => uio 1 ] ]
+  chip ~copies:[ copy (uio 0) ~from:(uio 1) ~inverted:true ] [ place usb_device [ dp => uio 0; dm => uio 1 ] ]

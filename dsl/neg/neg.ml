@@ -37,6 +37,14 @@ let line_ = line ~tx ~rx (Timing.period (us 1))
 let rx_only = line ~rx (Timing.period (us 1))
 let proc name steps = Declare.process name [ Declare.transaction "t" steps ]
 
+(* The 16-bit entries of FIFO memory a process using only [ch] needs. *)
+let expect_entries name want ch =
+  let got = (needs (proc name [ wait (has_data ch) ])).channel_entries in
+  if got = want then Printf.printf "%-36s %d entries\n" name got
+  else (
+    incr failures;
+    Printf.printf "%-36s NOT CAUGHT: %d entries, not %d\n" name got want)
+
 let () =
   (* Pin groups and pulse timing. *)
   let pulse = [ high, cycles 2; low, cycles 3 ] in
@@ -504,8 +512,15 @@ let () =
   expect_error "pulses: by_receiver answer 3 cycles late" (fun () -> proc "pa" [ send (answered 4) [ field v; by_receiver [ field w ] ] ]);
   expect_error "pulses: answering 3 cycles late" (fun () -> proc "pb" [ receive (answered 4) [ field v; by_receiver [ field w ] ] ]);
   ignore (proc "pulses answer" [ send (answered 6) [ field v; by_receiver [ field w ] ] ]);
-  (* FIFO depths count 16-bit entries. *)
-  expect_error "FIFO depth holds no word" (fun () -> Declare.to_host "wide" (bits 99 ~depth:6));
+  (* FIFO depths count words; a process's FIFO memory counts 16-bit entries. *)
+  expect_error "FIFO depth of no word" (fun () -> Declare.to_host "none" (bits 8 ~depth:0));
+  expect_entries "16 bytes: a flop FIFO, one each" 16 (Declare.from_host "bytes16" (bits 8 ~depth:16));
+  expect_entries "17 bytes: frame buffer, two each" 9 (Declare.from_host "bytes17" (bits 8 ~depth:17));
+  expect_entries "17 9-bit words do not pack" 17 (Declare.from_host "nines17" (bits 9 ~depth:17));
+  expect_entries "6 99-bit words, 7 entries each" 42 (Declare.from_host "wide" (bits 99 ~depth:6));
+  expect_entries "99-bit default: 2 words" 14 (Declare.from_host "wide_default" (bits 99));
+  expect_error "2050 bytes: past FULL's 1024 entries" (fun () ->
+      proc "deep" [ wait (has_data (Declare.from_host "bytes2050" (bits 8 ~depth:2050))) ]);
   expect_error "has_room past 8 32-bit words" (fun () -> has_room quads_out ~words:(of_int ~width:4 9));
   expect_error "stream past 8 32-bit words" (fun () -> stream quads_in ~words:(of_int ~width:4 9));
   ignore (proc "quads" [ wait (has_room quads_out ~words:(of_int ~width:4 8)); send line_ [ stream quads_in ~words:(of_int ~width:4 8) ] ]);

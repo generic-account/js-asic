@@ -55,8 +55,9 @@ include Hardcaml.Comb.S with type t := t
 type width
 
 val bits : ?depth:int -> int -> width
-(** [bits 8 ~depth:2048]: a host FIFO of 2048 entries of 16 bits (default
-    [Chip.fifo_depth]), each 8-bit word in one; a 99-bit word takes 7. *)
+(** [bits 8 ~depth:1514]: a host FIFO of 1514 words (default: what fits 16
+    entries of 16 bits). Up to 16 entries a word takes whole ones (a 99-bit
+    word 7); deeper, two words of at most 8 bits share one. *)
 
 (** {1 Time} Exact counts of 60 MHz cycles ([ns] rounds up; a fraction of
     a bit rounds down). A pin is seen 2 cycles late (synchronisers), and a
