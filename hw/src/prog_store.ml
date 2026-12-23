@@ -1,9 +1,10 @@
 (* The program store: a single-port synchronous SRAM of 64-bit words
-   (IHP RM_IHPSG13_1P_512x64 for pc_bits = 9), the functional A port as in
-   sram.ml. A read of [a_addr] in cycle t (MEN, REN) shows in t+1; a write
-   (MEN, WEN) stores [a_din] under the bit mask. The core reads every cycle
-   while it runs and the host writes only while it is idle, so REN and WEN
-   are never set together. *)
+   (IHP RM_IHPSG13_1P_256x64 for pc_bits = 8, 512x64 for 9), the
+   functional A port as in sram.ml. A read of [a_addr] in cycle t (MEN,
+   REN) shows in t+1; a write (MEN, WEN) stores [a_din] under the bit mask
+   [a_bm] (active high). The core reads every cycle while it runs and the
+   host writes single bytes (whole byte masks) only while it is idle, so
+   REN and WEN are never set together. *)
 open! Base
 open Hardcaml
 open Signal
@@ -20,17 +21,21 @@ type port =
   ; a_bm : t
   }
 
-(* Whole-word writes only: the mask is all ones or all zeros. *)
+(* Byte lanes: the mask is read at each byte's bit 0. *)
 let model p =
-  ram_rbw
-    (1 lsl width p.a_addr)
-    ~write_port:
-      { write_clock = p.a_clk
-      ; write_address = p.a_addr
-      ; write_data = p.a_din
-      ; write_enable = p.a_men &: p.a_wen &: lsb p.a_bm
-      }
-    ~read_port:{ read_clock = p.a_clk; read_address = p.a_addr; read_enable = p.a_men &: p.a_ren }
+  let lane b =
+    let lo = 8 * b in
+    ram_rbw
+      (1 lsl width p.a_addr)
+      ~write_port:
+        { write_clock = p.a_clk
+        ; write_address = p.a_addr
+        ; write_data = select p.a_din (lo + 7) lo
+        ; write_enable = p.a_men &: p.a_wen &: bit p.a_bm lo
+        }
+      ~read_port:{ read_clock = p.a_clk; read_address = p.a_addr; read_enable = p.a_men &: p.a_ren }
+  in
+  concat_lsb (List.init (word_bits / 8) ~f:lane)
 ;;
 
 let instance ~name p =
