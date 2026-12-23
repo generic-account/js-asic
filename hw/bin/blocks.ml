@@ -20,10 +20,11 @@ let () =
   write dir "host_spi" (C.create_exn ~name:"host_spi" Js_asic.Host_spi.create)
 
 (* Keep SRAM out of the standard cell count. *)
-let channel dir name direction =
+let channel ?(width = 8) ?(depth = 2048) dir name direction =
   let module F = Js_asic.Channel.Make (struct
       let entries = 1024
-      let width = 8
+      let width = width
+      let depth = depth
       let base = 0x300
       let direction = direction
     end)
@@ -41,7 +42,10 @@ endmodule
 
 let () =
   channel Sys.argv.(1) "channel_tx" Js_asic.Channel.From_host;
-  channel Sys.argv.(1) "channel_rx" Js_asic.Channel.To_host
+  channel Sys.argv.(1) "channel_rx" Js_asic.Channel.To_host;
+  (* words of 3 entries (biss) and of 7 (CAN) *)
+  channel ~width:36 ~depth:341 Sys.argv.(1) "channel_tx36" Js_asic.Channel.From_host;
+  channel ~width:99 ~depth:146 Sys.argv.(1) "channel_tx99" Js_asic.Channel.From_host
 
 (* The engine's control core at Isa.default; the program store SRAM is a blackbox. *)
 let () =

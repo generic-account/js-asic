@@ -16,7 +16,8 @@ end
 
 let props : (string * (module Props)) list =
   [ "fifo", (module Js_asic.Fifo_props)
-  ; "channel", (module Js_asic.Channel_props)
+  ; "channel", (module Js_asic.Channel_props.Packed)
+  ; "channel_wide", (module Js_asic.Channel_props.Wide)
   ; "crc", (module Js_asic.Crc_props)
   ; "pin_share", (module Js_asic.Pin_share_props)
   ; "host_spi", (module Js_asic.Host_spi_props)

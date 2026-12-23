@@ -1,0 +1,16 @@
+# Properties of hw/src/channel.ml for 24-bit words (see hw/src/channel_props.ml, Wide).
+# channel_wide_props.v and harness_channel_wide.sv are written by hw/bin/gen.ml (make gen).
+[options]
+mode prove
+
+[engines]
+smtbmc bitwuzla
+
+[script]
+read -formal channel_wide_props.v
+read -formal harness_channel_wide.sv
+prep -top harness_channel_wide
+
+[files]
+channel_wide_props.v
+harness_channel_wide.sv
