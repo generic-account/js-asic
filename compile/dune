@@ -1,0 +1,5 @@
+; The microcode compiler: a built protocol program's IR (dsl/src/ir.ml)
+; into engine programs of hw/src/isa.ml, their configuration and host image.
+(library
+ (name jscompile)
+ (libraries protodsl js_asic))
