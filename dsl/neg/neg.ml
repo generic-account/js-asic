@@ -672,19 +672,26 @@ let () =
       incr failures;
       Printf.printf "%-36s NOT CAUGHT: %s %d, not %d\n" name field got want)
   in
-  (* x := e: a word of x read after it is written takes a temp (2 words, 2 flags). *)
+  (* x := e: e is worked out whole; if a word of x is read after it would
+     be written, e is kept in temps (2 words) until stored. *)
   let q = List.init 6 (fun i -> Declare.var (Printf.sprintf "q%d" i) (bits 16)) in
   let first k = List.filteri (fun i _ -> i < k) q in
   let reverse k = concat_msb (first k) := concat_msb (List.rev (first k)) in
-  expect_error "6 words reversed: 3 temps" (fun () -> proc "t6" [ reverse 6 ]);
-  ignore (proc "4 words reversed: 2 temps" [ reverse 4 ]);
-  ignore (proc "4 words rotated: 1 temp" [ concat_msb (first 4) := concat_msb (List.tl (first 4) @ [ List.hd q ]) ]);
-  ignore (proc "byte shift of 6 words: high first" [ concat_msb q := (concat_msb q).:[87, 0] @: zero 8 ]);
+  expect_error "6 words reversed: 6 temps" (fun () -> proc "t6" [ reverse 6 ]);
+  expect_error "4 words reversed: 4 temps" (fun () -> proc "t4" [ reverse 4 ]);
+  ignore (proc "2 words reversed: 2 temps" [ reverse 2 ]);
+  expect_error "4 words rotated: 4 temps" (fun () -> proc "tr" [ concat_msb (first 4) := concat_msb (List.tl (first 4) @ [ List.hd q ]) ]);
+  expect_error "byte shift of 6 words: 6 temps" (fun () -> proc "ts" [ concat_msb q := (concat_msb q).:[87, 0] @: zero 8 ]);
   let fa = Declare.var "fa" (bits 1) and fb = Declare.var "fb" (bits 1) and fc = Declare.var "fc" (bits 1) in
   let a16 = Declare.var "a16" (bits 16) and b13 = Declare.var "b13" (bits 13) and b14 = Declare.var "b14" (bits 14) in
-  expect_error "3 flags read after written" (fun () ->
-      proc "tf" [ concat_msb [ a16; fa; fb; fc; b13 ] := concat_msb [ fa; fb; fc; b13; a16 ] +:. 1 ]);
+  ignore (proc "3 flags read after written: 2 words kept" [ concat_msb [ a16; fa; fb; fc; b13 ] := concat_msb [ fa; fb; fc; b13; a16 ] +:. 1 ]);
   ignore (proc "2 flags read after written" [ concat_msb [ a16; fa; fb; b14 ] := concat_msb [ fa; fb; b14; a16 ] +:. 1 ]);
+  (* An op holds a computed operand whole: the 18-bit select of 2 words and
+     the other side's word are 3 (lin's sync check before the fix). *)
+  let span = Declare.var "span" (bits 21) and bc = Declare.var "bc" (bits 16) in
+  expect_error "shifted 2-word compare operand: 3 temps" (fun () ->
+      proc "tc" [ branch (span.:[20, 3] <: (zero 2 @: (bc -: (zero 3 @: bc.:[15, 3])))) [ span := zero 21 ] ]);
+  ignore (proc "compare after dividing in place" [ span := uresize span.:[20, 3] 21; branch (span <: uresize (bc -: (zero 3 @: bc.:[15, 3])) 21) [ span := zero 21 ] ]);
   (* Also across an ~on. *)
   let watched_in on_words inner_words =
     proc "tw"
@@ -856,14 +863,16 @@ let () =
   expect_error "temps: 3 flags in a branch" (fun () ->
       proc "tf" [ branch ((v ==: w) &: (w ==: p) |: ((v ==: p) &: (w ==: c 3))) [ fail 0 ] ]);
   ignore (proc "temps: 2 flags in a branch" [ branch ((v ==: w) &: (w ==: p) |: (v ==: p)) [ fail 0 ] ]);
-  (* Program words: a piece of 4 or more met again is a CALL (one level). *)
+  (* Program words: a piece of 3 words or more met again after a word that
+     takes the CALL is called (one level; the call cases of compile/test). *)
   let piece = [ v := v +: w; w := w +: v; v := v ^: w; w := w ^: v ] in
-  need "a piece met twice: one CALL" "program_words" 6 (proc "pc" (piece @ [ ok := vdd ] @ piece));
-  need "a piece at an arm's start: called" "program_words" 7 (proc "pa" (piece @ [ ok := vdd; branch ok piece ]));
+  need "a piece met twice: one CALL" "program_words" 7 (proc "pc" ([ ok := gnd ] @ piece @ [ ok := vdd ] @ piece @ [ ok := gnd ]));
+  need "a piece at the entry: its rest called" "program_words" 7 (proc "pe" (piece @ [ ok := vdd ] @ piece @ [ ok := gnd ]));
+  need "a piece at an arm's start: not called" "program_words" 11 (proc "pa" (piece @ [ ok := vdd; branch ok piece ]));
   let piece_b = branch ok [ v := w ] :: List.tl piece in
-  need "a piece led by a branch: not called" "program_words" 12 (proc "pb" (piece_b @ [ ok := vdd; branch ok piece_b ]));
-  need "a billion-cycle hold: 15 TIMED words" "program_words" 15 (proc "bh" [ hold (cycles 1_000_000_000) ]);
-  need "17 alternating bits: 2 CONST words" "program_words" 2 (proc "ab" [ send line_ [ reserved (of_int ~width:17 0x15555) ] ]);
+  need "a piece after a join: not called" "program_words" 13 (proc "pb" (piece_b @ [ ok := vdd; branch ok piece_b ]));
+  need "a billion-cycle hold: 15 TIMED words, DONE" "program_words" 16 (proc "bh" [ hold (cycles 1_000_000_000) ]);
+  need "17 alternating bits: 2 CONST words, DONE" "program_words" 3 (proc "ab" [ send line_ [ reserved (of_int ~width:17 0x15555) ] ]);
   need "a drive and a goto: a word each" "program_words" 3 (proc "dg" [ machine 0 (function 0 -> [ drive tx low; hold (cycles 1); goto 0 ] | _ -> []) ]);
   (* Run-time counts and lengths are registers: not 1 bit (a flag). *)
   expect_error "skip of a flag" (fun () -> skip ok);

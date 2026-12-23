@@ -24,3 +24,4 @@ formal/harness_*.sv
 formal/channel/
 formal/channel_wide/
 formal/core/
+formal/bit_unit/

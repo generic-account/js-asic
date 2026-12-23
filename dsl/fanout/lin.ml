@@ -189,7 +189,8 @@ let tolerance = (zero 3 @: bit_cycles.:[15, 3]) +: (zero 6 @: bit_cycles.:[15, 6
 
 (* 2.3.1.2: from the start of 0x55 to its fifth falling edge is eight bits.
    Add up the four spans edge to edge (each wait's ~elapsed counts from the
-   wait before it), then divide the total by eight. The registers hold 32
+   wait before it), then divide the total by eight (in place: a compare
+   holds a computed operand whole, see the branch). The registers hold 32
    words, so one span at a time. *)
 let%var t = bits 19 and span = bits 21
 let measured = span.:[20, 3]
@@ -210,10 +211,13 @@ let responder = function
         next_span;
         next_span;
         next_span;
+        (* divided in place: a compare holds a computed operand whole, and
+           the shifted span's 2 words and the bound's would need 3 temps *)
+        span := uresize measured 21;
         branch
-          ((measured <: uresize (bit_cycles -: tolerance) 18) |: (measured >: uresize (bit_cycles +: tolerance) 18))
+          ((span <: uresize (bit_cycles -: tolerance) 21) |: (span >: uresize (bit_cycles +: tolerance) 21))
           [ report Sync_error; goto Idle ];
-        bit_time := measured.:[15, 0];
+        bit_time := span.:[15, 0];
         wait (is lin_rx high) (* the sync byte's stop bit *);
         goto Pid ]
   | Pid ->
@@ -237,7 +241,10 @@ let responder = function
 
 let%transaction serve =
   [ bit_time := bit_cycles;
-    break_len := (gnd @: bit_cycles @: zero 3) +: (zero 3 @: bit_cycles @: gnd) +: (zero 4 @: bit_cycles) (* 11 T *);
+    (* 11 T, a term at a time: each shifted term is 2 temps, held whole *)
+    break_len := zero 4 @: bit_cycles;
+    break_len := break_len +: (gnd @: bit_cycles @: zero 3);
+    break_len := break_len +: (zero 3 @: bit_cycles @: gnd);
     resp_on := gnd;
     machine Idle ~on:[ (break_seen, Break); (late, Late) ] responder ]
 

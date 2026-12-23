@@ -72,6 +72,7 @@ type t = {
   mutable issues : string list;
   mutable next_sid : int;
   mutable done_l : C.label option;
+  mutable fails : (int * C.label) list; (* one pure end word per error, for branches and handlers to go to *)
   mutable entries : C.label list;
   mutable tr : string;
 }
@@ -92,6 +93,7 @@ let create env =
     issues = [];
     next_sid = 1;
     done_l = None;
+    fails = [];
     entries = [];
     tr = "";
   }
@@ -131,6 +133,25 @@ let done_label st =
       l
 
 let target st = function Jump l -> l | End -> done_label st | Fall -> invalid_arg "target of Fall"
+
+(* The shared pure end word of error [e] (placed after the code). *)
+let fail_label st e =
+  match List.assoc_opt e st.fails with
+  | Some l -> l
+  | None ->
+      let l = C.label st.c in
+      st.fails <- st.fails @ [ (e, l) ];
+      l
+
+(* A list that is one fail: it can be the shared word. *)
+let only_fail = function [ Fail e ] -> Some e | _ -> None
+
+(* Whether code [e] depends on the machine around it: a goto (to its
+   states), or a machine with ~on (its armed set includes the outer's). *)
+let rec scoped e =
+  List.exists
+    (fun n -> match n with Goto _ | Machine { on = _ :: _; _ } -> true | n -> List.exists scoped (arms n))
+    e
 
 let set_nx (w : C.cw) nx tgt =
   w.w <- { w.w with head = { w.w.head with nx } };
@@ -419,14 +440,19 @@ let field_payloads st s (fr : frame) x bits into =
         | None -> I.Upto (length_reg s b))
   in
   let lsb = fr.line.bit_order = Lsb_first in
+  (* isa.ml section 9: pieces of whole register words of at most 240 bits,
+     then one of at most 255, in wire order: LSB first from the bottom, MSB
+     first from the top (the top word may be part of one) *)
   let cut w = if w <= 255 then [ (0, w) ] else let rec go lo = if w - lo <= 255 then [ (lo, w) ] else (lo, lo + 240) :: go (lo + 240) in go 0 in
+  let cut_top w =
+    let rec go hi = if hi <= 255 then [ (0, hi) ] else let lo = 16 * ((hi - 240 + 15) / 16) in (lo, hi) :: go lo in
+    go w
+  in
   let off loc lo = match loc with I.Reg (I.R i) -> I.Reg (I.R (i + (lo / 16))) | l -> l in
   let pieces =
     List.concat_map
       (fun ((src, w, inv), into) ->
-        let c = cut w in
-        if (not lsb) && List.length c > 1 then issue st "a field of %d bits MSB first: pieces cut from the bottom (the first sent holds the rest; spec: 240-bit pieces first)" w;
-        List.map (fun (lo, hi) -> I.Data { src = off src lo; len = hi - lo; count = I.All; into = Option.map (fun i -> off i lo) into; inv }) (if lsb then c else List.rev c))
+        List.map (fun (lo, hi) -> I.Data { src = off src lo; len = hi - lo; count = I.All; into = Option.map (fun i -> off i lo) into; inv }) (if lsb then cut w else cut_top w))
       (let l = List.combine srcs intos in
        if lsb then List.rev l else l)
   in
@@ -579,6 +605,15 @@ and branch st sc c a b k =
   let what = "branch " ^ short c in
   if a = [] && b = [] then run_step st ~what ~expect k (fun () -> ignore (session_emit st (fun s -> ignore (Expr.cond s c))))
   else
+    match only_fail a, only_fail b with
+    | Some e, _ when b <> [] || k = Fall ->
+        (* an arm that only fails: BR to the error's shared end word *)
+        br_word st ~kind:C.Run_step ~what ~expect c ~neg:false (fail_label st e);
+        steps st sc b k
+    | None, Some e when a <> [] ->
+        br_word st ~kind:C.Run_step ~what ~expect c ~neg:true (fail_label st e);
+        steps st sc a k
+    | _ ->
     let join = C.label st.c in
     let tk = match k with Fall -> join | k -> target st k in
     (if a = [] then (
@@ -679,8 +714,11 @@ and wait st sc n c t el e k =
     Option.map
       (fun d ->
         let w = d.width in
-        if w > env.p.elapsed_bits then issue st "wait ~elapsed:%s: %d bits, EC has %d (the count saturates at 2^%d - 1, not all 1s)" (dest_name d) w env.p.elapsed_bits env.p.elapsed_bits;
-        match words_of env (match d.e with Reg (_, _, id) -> id | _ -> unsupported "~elapsed") with r :: _ -> (r, min w env.p.elapsed_bits) | [] -> assert false)
+        (* proto.mli: all 1s if the count is more than the var holds; EC
+           (saturating) is as wide as the widest ~elapsed (the checker's
+           elapsed_bits need), so reg := min(EC, 2^w - 1) is that *)
+        if w > env.p.elapsed_bits then unsupported "wait ~elapsed:%s: %d bits, EC has %d (the checker's elapsed_bits)" (dest_name d) w env.p.elapsed_bits;
+        match words_of env (match d.e with Reg (_, _, id) -> id | _ -> unsupported "~elapsed") with r :: _ -> (r, w) | [] -> assert false)
       el
   in
   let t' = match t with Some t -> t | None -> Cycles 0 in
@@ -690,6 +728,9 @@ and wait st sc n c t el e k =
       let next = C.label st.c in
       timed st ~c:cw ~elapsed (chain st !len) ~t:t' ~nx:(match k with Fall -> (I.Jmp, C.L next) | k -> (I.Jmp, C.L (target st k)));
       place st next
+  | Some _, [ Fail x ] when k = Fall && List.length (chain st !len) = 1 ->
+      (* the condition to PC+1, the timeout to the error's end word *)
+      timed st ~c:cw ~elapsed !len ~t:t' ~nx:(I.Seq, C.L (fail_label st x))
   | Some _, e ->
       (* the condition to the continuation, the timeout to the steps at PC+1 *)
       let join = C.label st.c in
@@ -830,7 +871,9 @@ and transfer st sc n k =
                       in
                       I.Within { r; two = w.width > 16 })
             in
-            let leaf = if h.within <> None then Some (Cont (h.else_, k')) else None in
+            let leaf =
+              if h.within = None then None else if only_fail h.else_ <> None then Some (Memo h.else_) else Some (Cont (h.else_, k'))
+            in
             emit_leaf st sc fr (I.Hunt { pattern; len = h.pattern.width; bound }) leaf (if f = [] then k' else Fall)
         | None -> ());
         if items <> [] then frame_items st sc fr items k'
@@ -848,7 +891,10 @@ and emit_item st (fr : frame) ?(tgt = C.No) nx payload =
   cw
 
 and handler st sc e =
-  let key = (e, sc.sid) in
+  let key = (e, if scoped e then sc.sid else -1) in
+  match only_fail e with
+  | Some x -> fail_label st x
+  | None ->
   match List.assoc_opt key st.memo with
   | Some l -> l
   | None ->
@@ -889,13 +935,15 @@ and emit_leaf st sc fr payload leaf k =
       let last = fr.last_items in
       (match lf with
       | Memo e -> (
-          match List.assoc_opt (e, sc.sid) st.memo with
+          (* the key as [handler]'s: per machine only if it has a goto or an ~on *)
+          let key = (e, if scoped e then sc.sid else -1) in
+          match List.assoc_opt key st.memo with
           | Some _ ->
               (* already out of line: a copy at PC+1 (a jump word would cost a cycle) *)
               steps st sc e End
           | None ->
               let l = C.label st.c in
-              st.memo <- ((e, sc.sid), l) :: st.memo;
+              st.memo <- (key, l) :: st.memo;
               place st l;
               steps st sc e End)
       | Cont (e, ke) -> steps st sc e ke);
@@ -1031,9 +1079,26 @@ let transaction st (t : transaction) =
 let process st (p : process) =
   if List.length p.transactions > st.env.p.transactions then unsupported "%d transactions; the entry table has %d" (List.length p.transactions) st.env.p.transactions;
   List.iter (transaction st) p.transactions;
-  match st.done_l with
-  | Some l ->
-      st.tr <- "end";
+  (* the end word, if anything goes there (a machine's exit at the end
+     asks for it even when no state leaves) *)
+  let referenced l =
+    let l = C.resolve st.c l in
+    let at m = C.resolve st.c m = l in
+    let words = ref false in
+    for i = 0 to st.c.n - 1 do
+      match st.c.items.(i) with C.W { tgt = C.L m; _ } when at m -> words := true | _ -> ()
+    done;
+    !words || List.exists (fun (_, m) -> at m) st.ons
+    || List.exists (fun (x : ctx) -> List.exists at (Option.to_list x.h_reg @ Option.to_list x.h_mon)) st.ctxs
+  in
+  st.tr <- "end";
+  (match st.done_l with
+  | Some l when referenced l ->
       place st l;
       ignore (emit st (C.nop I.Done 0 0))
-  | None -> ()
+  | _ -> ());
+  List.iter
+    (fun (e, l) ->
+      place st l;
+      ignore (emit st ~tgt:(C.Err e) (C.nop I.Fail 0 0)))
+    st.fails

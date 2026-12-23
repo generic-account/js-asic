@@ -588,7 +588,8 @@ val hold : time -> ('s, 'e) step (** exactly this long *)
 val wait : ?timeout:time -> ?else_:('s, 'e) step list -> ?elapsed:t -> t -> ('s, 'e) step
 (** Until the condition holds; [timeout] after the wait starts (as [hold]
     counts), run [else_] instead (then the steps after the [wait], unless
-    [else_] jumps). [~elapsed:v] (one var or result of 2 bits or more) stores (all 1s if more) the
+    [else_] jumps). [~elapsed:v] (one var or result of 2 bits or more;
+    the widest is the process's [~elapsed] bits) stores (all 1s if more) the
     cycles since the timed step before it ended (or the transaction
     started), unless cut off: back-to-back waits measure edge to edge, a
     wait after a receive the silence. *)
@@ -689,9 +690,11 @@ val chip : ?engines:Chip.chip -> ?copies:copy list -> instance list -> chip
 
 type needs = Chip.engine_class
 (** What a process asks of an engine, in a class's terms (named for the
-    process; program words are an estimate until the microcode compiler:
-    a piece of 4 or more words met again is called code, one level, if it
-    follows a word or does not start with a branch, [goto] or [fail]) *)
+    process; program words are an estimate of what the microcode compiler
+    (compile/) lowers, meant to be at least its count: called code as the
+    compiler finds it, a piece of 3 or more words met again after a word
+    that can take the CALL, one level; the compiler checks its real counts
+    against the class) *)
 
 val needs : process -> needs
 
@@ -744,4 +747,13 @@ module Cost : sig
   val gap_cost : gap -> int -> int
   val after_item : gap -> Ir.node -> int -> gap
   val after_test : gap -> Ir.expr -> gap
+
+  val needs : Ir.process -> Chip.engine_class
+  (** [needs] of an IR process (the compiler's real counts are checked
+      against the same class limits) *)
+
+  val program_words : ?share:bool -> Ir.process -> int
+  (** the program-words estimate, an upper bound of the compiler's count
+      (compile/test checks it on every case and board); [~share:false]: no
+      called code *)
 end

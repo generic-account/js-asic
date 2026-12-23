@@ -47,6 +47,22 @@ let () =
   channel ~width:36 ~depth:341 Sys.argv.(1) "channel_tx36" Js_asic.Channel.From_host;
   channel ~width:99 ~depth:146 Sys.argv.(1) "channel_tx99" Js_asic.Channel.From_host
 
+(* The engine's bit unit at Isa.default, its config tables in flops. *)
+let () =
+  let dir = Sys.argv.(1) in
+  let p = Js_asic.Isa.default in
+  let module Bc = Js_asic.Bit_config in
+  let ls = Bc.stride (Bc.line_fields p) and cs = Bc.stride (Bc.context_fields p) in
+  let module B = Js_asic.Bit_unit.Make (struct
+      let p = p
+      let line_at = 0x0400
+      let context_at = 0x0400 + (p.lines * ls)
+      let crc_at = 0x0400 + (p.lines * ls) + (p.contexts * cs)
+    end)
+  in
+  let module C = Circuit.With_interface (B.I) (B.O) in
+  write dir "bit_unit" (C.create_exn ~name:"bit_unit" (B.create ?cfg:None))
+
 (* The engine's control core at Isa.default; the program store SRAM is a blackbox. *)
 let () =
   let dir = Sys.argv.(1) in

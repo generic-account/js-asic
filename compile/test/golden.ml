@@ -22,13 +22,10 @@ let goldens : (string * string list) list = [
     "RUN logic r2 := lut2(r3, r4) /16 | c false dl 1 | done t 0 set 0";
   ]);
   ("concat", [
-    "IMM logic r0 := lute(zero, 0x5) /4 | dl 0 | seq t 0 set 0";
-    "RUN bset r0 := r0[3] <- f0 | c false dl 0 | seq t 0 set 0";
-    "RUN fsh r0 := (r0+1:r0) >> 0 [0,4) | c false dl 0 | seq t 0 set 0";
-    "RUN fsh r0 := acc | (r3+1:r3) >> 12 [4,8) | c false dl 0 | seq t 0 set 0";
-    "RUN fsh r0 := (r0+1:r0) >> 0 [0,8) | c false dl 0 | seq t 0 set 0";
-    "RUN fsh r0 := acc | (r2+1:r2) >> 8 [8,16) | c false dl 0 | seq t 0 set 0";
-    "RUN logic r2 := lutc(r0, zero) /16 | c false dl 2 | done t 0 set 0";
+    "RUN fsh r2 := (r2+1:r2) >> 8 [8,16) | c false dl 0 | seq t 0 set 0";
+    "RUN fsh r2 := acc | (r3+1:r3) >> 12 [4,8) | c false dl 0 | seq t 0 set 0";
+    "IMM logic r2 := lute(r2, 0x5) /16 | dl 0 | seq t 0 set 0";
+    "RUN bset r2 := r2[3] <- f0 | c false dl 5 | done t 0 set 0";
   ]);
   ("select", [
     "RUN fsh r4 := (r2+1:r2) >> 8 [0,16) | c false dl 1 | next t 0 set 0";
@@ -61,7 +58,6 @@ let goldens : (string * string list) list = [
     "RUN cmp f0 := r2 eq r3 /16 | c ~f0 dl 1 | br t 2 set 0";
     "IMM logic r4 := luta(zero, 0x1) /16 | dl 0 | done t 0 set 0";
     "IMM logic r4 := luta(zero, 0x2) /16 | dl 0 | done t 0 set 0";
-    "RUN nop | c false dl 0 | done t 0 set 0";
   ]);
   ("drive", [
     "RUN drv pin1 high | c false dl 0 | done t 0 set 0";
@@ -82,9 +78,9 @@ let goldens : (string * string list) list = [
     "RUN nop | c false dl 0 | done t 0 set 0";
   ]);
   ("wait", [
-    "TIMED pin2 len 50 | br t 2 set 0";
-    "RUN nop | c false dl 0 | fail t 1 set 0";
+    "TIMED pin2 len 50 | seq t 2 set 0";
     "RUN drv pin1 low | c false dl 0 | done t 0 set 0";
+    "RUN nop | c false dl 0 | fail t 1 set 0";
   ]);
   ("send", [
     "ITEM reserved 0xa5 /8 x1 | rc 0 hs send | seq t 0 set 0";
@@ -95,12 +91,12 @@ let goldens : (string * string list) list = [
     "RUN nop | c false dl 0 | done t 0 set 0";
   ]);
   ("receive", [
-    "ITEM hunt 0xb /4 within 32 | rc 0 receive | seq t 3 set 0";
-    "ITEM expect 0x1 /2 x1 | rc 0 | seq t 4 set 0";
-    "ITEM data r2 /16 | rc 0 | jmp t 5 set 0";
+    "ITEM hunt 0xb /4 within 32 | rc 0 receive | seq t 4 set 0";
+    "ITEM expect 0x1 /2 x1 | rc 0 | seq t 5 set 0";
+    "ITEM data r2 /16 | rc 0 | jmp t 3 set 0";
+    "RUN nop | c false dl 0 | done t 0 set 0";
     "RUN nop | c false dl 0 | fail t 4 set 0";
     "RUN nop | c false dl 0 | fail t 5 set 0";
-    "RUN nop | c false dl 0 | done t 0 set 0";
   ]);
   ("counted", [
     "ITEM until header ch0 pin2 count r2/8 ok f0 | rc 0 | next t 2 set 0";
@@ -119,6 +115,76 @@ let goldens : (string * string list) list = [
     "ITEM data r2 /16 | rc 0 | jmp t 4 set 0";
     "ITEM reserved 0x0 /1 x2 | rc 0 | seq t 0 set 0";
     "ITEM reserved 0x1 /1 x1 | rc 0 | jmp t 5 set 0";
+    "RUN nop | c false dl 0 | done t 0 set 0";
+  ]);
+  ("call", [
+    "RUN fop f0 := lutcc(f1, false, c) | c false dl 0 | call t 3 set 0";
+    "RUN fop f0 := lutcc(f2, false, c) | c false dl 0 | call t 3 set 0";
+    "RUN fop f0 := lutcc(f1, false, c) | c false dl 0 | done t 0 set 0";
+    "RUN add r6 := r6 + r7 + 0 /16 | c false dl 1 | next t 0 set 0";
+    "RUN logic r6 := lut6(r6, r8) /16 | c false dl 1 | next t 0 set 0";
+    "RUN add r2 := r2 + r4 + 0 /16 | c false dl 0 | seq t 0 set 0";
+    "RUN add r3 := r3 + r5 + cy /16 | c false dl 2 | next t 0 set 0";
+    "RUN logic r6 := lut8(r6, r7) /16 | c false dl 1 | ret t 0 set 0";
+  ]);
+  ("call_entry", [
+    "RUN add r6 := r6 + r7 + 0 /16 | c false dl 1 | call t 5 set 0";
+    "RUN logic r6 := lut8(r6, r7) /16 | c false dl 1 | next t 0 set 0";
+    "RUN fop f0 := lutcc(f1, false, c) | c false dl 0 | next t 0 set 0";
+    "RUN add r6 := r6 + r7 + 0 /16 | c false dl 1 | call t 5 set 0";
+    "RUN logic r6 := lut8(r6, r7) /16 | c false dl 1 | done t 0 set 0";
+    "RUN logic r6 := lut6(r6, r8) /16 | c false dl 1 | next t 0 set 0";
+    "RUN add r2 := r2 + r4 + 0 /16 | c false dl 0 | seq t 0 set 0";
+    "RUN add r3 := r3 + r5 + cy /16 | c false dl 2 | ret t 0 set 0";
+  ]);
+  ("call_arm", [
+    "RUN fop f0 := lutcc(f1, false, c) | c false dl 0 | next t 0 set 0";
+    "RUN add r6 := r6 + r7 + 0 /16 | c false dl 1 | call t 8 set 0";
+    "RUN logic r6 := lut8(r6, r7) /16 | c false dl 1 | next t 0 set 0";
+    "RUN fop f0 := lutcc(f2, false, c) | c false dl 0 | next t 0 set 0";
+    "RUN nop | c ~f0 dl 0 | br t 7 set 0";
+    "RUN add r6 := r6 + r7 + 0 /16 | c false dl 1 | call t 8 set 0";
+    "RUN logic r6 := lut8(r6, r7) /16 | c false dl 1 | done t 0 set 0";
+    "RUN nop | c false dl 0 | done t 0 set 0";
+    "RUN logic r6 := lut6(r6, r8) /16 | c false dl 1 | next t 0 set 0";
+    "RUN add r2 := r2 + r4 + 0 /16 | c false dl 0 | seq t 0 set 0";
+    "RUN add r3 := r3 + r5 + cy /16 | c false dl 2 | ret t 0 set 0";
+  ]);
+  ("call_join", [
+    "RUN nop | c ~f0 dl 0 | br t 2 set 0";
+    "RUN logic r6 := lutc(r7, zero) /16 | c false dl 0 | next t 0 set 0";
+    "RUN logic r6 := lut6(r6, r8) /16 | c false dl 1 | next t 0 set 0";
+    "RUN add r2 := r2 + r4 + 0 /16 | c false dl 0 | seq t 0 set 0";
+    "RUN add r3 := r3 + r5 + cy /16 | c false dl 2 | next t 0 set 0";
+    "RUN logic r6 := lut8(r6, r7) /16 | c false dl 1 | next t 0 set 0";
+    "RUN fop f0 := lutcc(f1, false, c) | c false dl 0 | next t 0 set 0";
+    "RUN nop | c ~f0 dl 0 | br t 14 set 0";
+    "RUN nop | c ~f0 dl 0 | br t 10 set 0";
+    "RUN logic r6 := lutc(r7, zero) /16 | c false dl 0 | next t 0 set 0";
+    "RUN logic r6 := lut6(r6, r8) /16 | c false dl 1 | next t 0 set 0";
+    "RUN add r2 := r2 + r4 + 0 /16 | c false dl 0 | seq t 0 set 0";
+    "RUN add r3 := r3 + r5 + cy /16 | c false dl 2 | next t 0 set 0";
+    "RUN logic r6 := lut8(r6, r7) /16 | c false dl 1 | done t 0 set 0";
+    "RUN nop | c false dl 0 | done t 0 set 0";
+  ]);
+  ("call_rest", [
+    "RUN add r6 := r6 + r7 + 0 /16 | c false dl 1 | call t 4 set 0";
+    "RUN fop f0 := lutcc(f1, false, c) | c false dl 0 | next t 0 set 0";
+    "RUN add r6 := r6 + r7 + 0 /16 | c false dl 1 | call t 4 set 0";
+    "RUN fop f0 := lutcc(f2, false, c) | c false dl 0 | done t 0 set 0";
+    "RUN logic r6 := lut6(r6, r8) /16 | c false dl 1 | next t 0 set 0";
+    "RUN add r2 := r2 + r4 + 0 /16 | c false dl 0 | seq t 0 set 0";
+    "RUN add r3 := r3 + r5 + cy /16 | c false dl 2 | next t 0 set 0";
+    "RUN logic r6 := lut8(r6, r7) /16 | c false dl 1 | ret t 0 set 0";
+  ]);
+  ("data_msb", [
+    "ITEM data r6 /236 | rc 0 send | seq t 0 set 0";
+    "ITEM data r2 /64 | rc 0 | jmp t 2 set 0";
+    "RUN nop | c false dl 0 | done t 0 set 0";
+  ]);
+  ("data_lsb", [
+    "ITEM data r2 /240 | rc 0 send | seq t 0 set 0";
+    "ITEM data r17 /60 | rc 0 | jmp t 2 set 0";
     "RUN nop | c false dl 0 | done t 0 set 0";
   ]);
 ]

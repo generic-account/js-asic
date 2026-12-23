@@ -1,7 +1,9 @@
 (* jsc: compile every board of dsl/examples and dsl/fanout; print each
    instance's engine class, program words, configuration table sizes,
    per-step cycles, the cycle check and the real counts against the
-   checker's estimates.
+   checker's estimates. An instance is not compiled if its real counts do
+   not fit the class it is placed on (the reason is printed); then, or on
+   a cycle difference or a verifier finding, jsc exits 1.
    jsc [-q] [-words NAME] [-image NAME] [BOARD ...]
    -q: no per-step cycles; -words: list an instance's words; -image: its
    host image (address byte). *)
@@ -102,4 +104,7 @@ let () =
       match r with
       | Some (w, m, v) -> pr "%-14s %-18s %4d %4d%s%s\n" b i w e (if m > 0 then Printf.sprintf "  %d cycle diffs" m else "") (if v > 0 then Printf.sprintf "  %d verifier" v else "")
       | None -> pr "%-14s %-18s    - %4d  not compiled\n" b i e)
-    (List.rev !totals)
+    (List.rev !totals);
+  (* an instance that does not compile (or fit its class), or whose cycles
+     or words break a rule, fails the run *)
+  if List.exists (fun (_, _, r, _) -> match r with None -> true | Some (_, m, v) -> m > 0 || v > 0) !totals then exit 1

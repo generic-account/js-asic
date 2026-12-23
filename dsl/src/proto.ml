@@ -1484,11 +1484,11 @@ let add_condition u c =
 (* isa.ml: ops read registers, so a value an op works out for another op
    waits in a temp (Chip.temps words, Chip.flag_temps flags) until it is
    read. [scratch x]: the most temps (words, flags) in use at once while x
-   is worked out into its destination. A computed operand is worked out a
-   word at a time with its user, holding 1 word (2 for a concatenation,
-   select or log_shift, which take a word from two), but all its words if
-   it is an add or subtract of more than 16 bits (one carry, CY) or a mux
-   on a selector that is not a 1-bit var (one PR); a 1-bit one holds a
+   is worked out into its destination. As the compiler does it
+   (compile/expr.ml), a computed operand of an op is worked out whole
+   before the op and held: its words that are not known 0, a select at an
+   offset its FSH words, all of them (for a concatenation, select or
+   log_shift, which take a word from two: 2 at most); a 1-bit one holds a
    flag; a mux's selector goes into PR. Selects and concatenations of
    registers inside a concatenation or select are its FSH pieces (no
    temp); its 1-bit parts are BSET into it one at a time, after its other
@@ -1502,6 +1502,21 @@ let whole x =
   x.width > Chip.word_bits
   && match (uninverted x).e with Op (("+:" | "-:"), _) -> true | Mux (s, _) -> not (is_flag s) | _ -> false
 
+(* The words of a value that are not known 0 (a concatenation's words of
+   constant 0s are the zero register, no temp). *)
+let nonzero_words c =
+  match (uninverted c).e with
+  | Concat l ->
+      let placed = snd (List.fold_left (fun (lo, acc) p -> (lo + p.width, (lo, p) :: acc)) (0, []) (List.rev l)) in
+      List.length
+        (List.filter
+           (fun k ->
+             List.exists
+               (fun (lo, p) -> lo < 16 * (k + 1) && lo + p.width > 16 * k && match p.e with Const b -> String.contains b '1' | _ -> true)
+               placed)
+           (List.init (chunks c.width) Fun.id))
+  | _ -> chunks c.width
+
 let rec scratch ?(host = 0) x =
   let x = uninverted x in
   let window = match x.e with Concat _ | Select _ | Shift _ -> 2 | _ -> 1 in
@@ -1509,7 +1524,7 @@ let rec scratch ?(host = 0) x =
     if ops c = 0 || (window = 2 && (match x.e with Shift _ -> false | _ -> true) && moves c) then (0, 0)
     else if c.width = 1 then (0, 1)
     else if sel then (0, 0)
-    else if whole c then (chunks c.width, 0)
+    else if whole c || window = 1 then (nonzero_words c, 0)
     else (min window (chunks c.width), 0)
   in
   let operands =
@@ -2082,12 +2097,16 @@ let rec check u c n =
   | Assign (dst, x) ->
       write u ":=" dst;
       expr u x;
+      (* the compiler works e out whole: if x is read after a word of it
+         would be written, e is kept in temps until it is stored *)
       let words, flags = temps_needed dst x in
-      if words > Chip.temps || flags > Chip.flag_temps then
-        err "%s := %s: %d register words and %d flags of it are read after they are written; the engine keeps %d and %d temps for them (split it)"
-          (show dst) (show x) words flags Chip.temps Chip.flag_temps;
+      let reads = List.exists (fun i -> List.mem i (reg_ids x)) (List.concat_map (fun p -> if p.width > 1 then reg_ids p else []) (parts dst)) in
+      let kept = match dst.e with Concat _ when reads -> chunks (width x) | _ -> if words > 0 || flags > 0 then chunks (width x) else 0 in
+      if kept > Chip.temps then
+        err "%s := %s: %d register words and %d flags of it are read after they are written, so its %d words are kept in temps until stored; the engine keeps %d (split it)"
+          (show dst) (show x) words flags kept Chip.temps;
       let host = if List.exists (fun i -> List.mem i (reg_ids x)) (reg_ids dst) then 0 else chunks (width dst) in
-      check_temps ~host (show dst ^ " := " ^ show x) x (0, 0) (words, flags)
+      check_temps ~host (show dst ^ " := " ^ show x) x (kept, 0) (0, 0)
   | Hold t -> u.steps <- t :: u.steps; time u t
   | Wait (x, t, elapsed, e) ->
       add_condition u x;
@@ -2236,113 +2255,608 @@ let timed_words = function
   | Cycles k -> max 1 ((k + (1 lsl Chip.timed_bits) - 2) / ((1 lsl Chip.timed_bits) - 1))
   | Cycles_of _ -> 1
 
+(* Words to work out an expression, as the microcode compiler lowers it
+   (compile/expr.ml; its cycles are [ops], padded with DL where they are
+   more): a value is in registers from bit 0 ([Regs], complemented or not),
+   at an offset ([Shifted]: FSH words to use it in an op), a constant, a
+   flag or condition ([Fl]: [fresh] if an op wrote it into a temp flag), or
+   a fresh group of temps ([Group], [zeros] of its words known 0). [fold]:
+   the last word is a RUN CMP or a BTST (a BR folds into it). *)
+type xk = Regs of bool | Shifted | Konst of string | Fl of { fresh : bool; inv : bool; flag : bool } | Group of int
+type xv = { w : int; k : xk; fold : bool }
+
+let rec xw x : xv =
+  let n = chunks x.width in
+  let mk ?(fold = false) w k = { w; k; fold } in
+  (* into whole registers from bit 0 *)
+  let mat ?(inv_ok = false) v w = match v.k with Regs inv -> if inv && not inv_ok then chunks w else 0 | Shifted | Konst _ -> chunks w | Fl _ -> 1 | Group _ -> 0 in
+  (* a 1-bit value as a condition: BTST from a register *)
+  let bit v = match v.k with Fl _ | Konst _ -> 0 | _ -> 1 in
+  let fop a b = let va = xw a and vb = xw b in mk (va.w + vb.w + bit va + bit vb + 1) (Fl { fresh = true; inv = false; flag = true }) in
+  let konst v = match v.k with Konst _ -> true | _ -> false in
+  match x.e with
+  | Op ("~:", [ a ]) ->
+      let v = xw a in
+      { v with k = (match v.k with Regs i -> Regs (not i) | Fl f -> Fl { f with inv = not f.inv } | k -> k) }
+  | Reg _ -> if x.width = 1 then mk 0 (Fl { fresh = false; inv = false; flag = true }) else mk 0 (Regs false)
+  | Const b -> mk 0 (Konst b)
+  | Is _ | Rises _ | Falls _ | Stable _ | Has_data _ | Has_room _ -> mk (timer_ops x) (Fl { fresh = false; inv = false; flag = false })
+  | Op (("&:" | "|:" | "^:" | "+:" | "-:"), [ a; b ]) when x.width = 1 -> fop a b
+  | Op (("&:" | "|:" | "^:" | "+:" | "-:"), [ a; b ]) ->
+      let va = xw a and vb = xw b in
+      if konst va && konst vb then mk 0 (Konst (String.make x.width '0'))
+      else
+        let va, vb = if konst va then (vb, va) else (va, vb) in
+        mk (va.w + vb.w + mat ~inv_ok:true va x.width + (if konst vb then 0 else mat ~inv_ok:true vb x.width) + n) (Group 0)
+  | Op (("==:" | "<:"), [ a; b ]) when width a = 1 -> fop a b
+  | Op (("==:" | "<:"), [ a; b ]) ->
+      let va = xw a and vb = xw b in
+      let fl = Fl { fresh = true; inv = false; flag = true } in
+      if konst va && konst vb then mk 1 fl
+      else
+        let r, o = if konst va then (vb, va) else (va, vb) in
+        let m = mat ~inv_ok:true r (width a) + if konst o then 0 else mat ~inv_ok:true o (width a) in
+        mk ~fold:(not (konst o)) (va.w + vb.w + m + chunks (width a)) fl
+  | Concat l ->
+      let rec flat l = List.concat_map (fun p -> match p.e with Concat l -> flat l | _ -> [ p ]) l in
+      let l = flat l in
+      if List.for_all (fun p -> konst (xw p)) l then mk 0 (Konst (String.make x.width '0'))
+      else
+        let work, per = concat_words x l in
+        let words = List.fold_left (fun s (others, ones) -> s + others + if ones then 1 else 0) 0 per in
+        mk (work + words) (Group (List.length (List.filter (fun (o, c) -> o = 0 && not c) per)))
+  | Select (a, _, lo) -> (
+      let v = xw a in
+      match v.k with
+      | Konst _ -> mk 0 (Konst (String.make x.width '0'))
+      | Fl _ -> v
+      | Regs i -> { v with k = (if lo = 0 then Regs i else Shifted) }
+      | Group z -> { v with k = (if lo = 0 then Group z else Shifted) }
+      | Shifted -> v)
+  | Mux (s, l) when x.width = 1 ->
+      let vs = xw s and v0 = xw (List.nth l 0) and v1 = xw (List.nth l (min 1 (List.length l - 1))) in
+      mk (vs.w + v0.w + v1.w + bit vs + bit v0 + bit v1 + 1) (Fl { fresh = true; inv = false; flag = true })
+  | Mux (s, l) when width s = 1 ->
+      let vs = xw s and v0 = xw (List.nth l 0) and v1 = xw (List.nth l (min 1 (List.length l - 1))) in
+      let per_word =
+        match v0.k, v1.k with
+        | Konst _, Konst _ -> 2
+        | _, Konst _ -> mat v0 x.width + 1
+        | Konst _, _ -> mat v1 x.width + 1
+        | _ -> 1
+      in
+      let both = match v0.k, v1.k with Konst _, _ | _, Konst _ -> 0 | _ -> mat ~inv_ok:true v0 x.width + mat ~inv_ok:true v1 x.width in
+      mk (vs.w + v0.w + v1.w + bit vs + both + (n * per_word)) (Group 0)
+  | Mux (s, l) ->
+      let vs = xw s in
+      let cs = List.map xw l in
+      let cases = List.fold_left (fun s v -> s + v.w) 0 cs + List.fold_left (fun s v -> s + if konst v then 0 else mat ~inv_ok:true v x.width) 0 cs in
+      mk (vs.w + mat ~inv_ok:true vs (width s) + cases + n + (n * (List.length l - 1))) (Group 0)
+  | Shift (by, l) ->
+      let va = xw (List.hd l) and vb = xw by in
+      let amount = match vb.k, by.e with Regs false, Select _ -> 1 | Regs false, _ -> 0 | Group _, _ -> 0 | _ -> 1 in
+      mk (va.w + mat va (width (List.hd l)) + vb.w + amount + n) (Group 0)
+  | Op _ -> mk (ops x) (Group 0)
+
+(* A concatenation's parts' own words, and per result word: its parts that
+   are not constant (an FSH per register part, a BSET per 1-bit one) and
+   whether it has constant 1s (one IMM LOGIC). A 1-bit part worked out is
+   BTST into a flag first. *)
+and concat_words x l =
+  let placed = snd (List.fold_left (fun (lo, acc) p -> (lo + p.width, (lo, p, xw p) :: acc)) (0, []) (List.rev l)) in
+  let konst v = match v.k with Konst _ -> true | _ -> false in
+  let late p = p.width = 1 && ops p > 0 && match p.e with Select _ -> false | _ -> true in
+  let bit v = match v.k with Fl _ | Konst _ -> 0 | _ -> 1 in
+  let work = List.fold_left (fun s (_, p, v) -> s + v.w + if late p then bit v else 0) 0 placed in
+  let per =
+    List.init (chunks x.width) (fun k ->
+        let base = 16 * k and top = min x.width (16 * (k + 1)) in
+        let here = List.filter (fun (lo, p, _) -> lo < top && lo + p.width > base) placed in
+        let ones = List.exists (fun (_, _, v) -> match v.k with Konst b -> String.contains b '1' | _ -> false) here in
+        (List.length (List.filter (fun (_, _, v) -> not (konst v)) here), ones))
+  in
+  (work, per)
+
+(* [x := e]'s words: e's, then into x (a fresh group is x itself, its
+   words of 0s loaded; else a move per word), into a concatenation one
+   FSH or BTST per var word or flag. *)
+let assign_words d x =
+  let v = xw x in
+  let rec reads id y =
+    match y.e with
+    | Reg (_, _, i) -> i = id
+    | Op (_, l) | Concat l -> List.exists (reads id) l
+    | Mux (s, l) | Shift (s, l) -> List.exists (reads id) (s :: l)
+    | Select (a, _, _) | Stable (a, _) | Has_data (_, a) | Has_room (_, a) -> reads id a
+    | Const _ | Is _ | Rises _ | Falls _ -> false
+  in
+  (* the result is built in x's registers unless x is read after its
+     first word is written: a concatenation's parts after the first (from
+     bit 0) taken from x, a shift or a many-way choice of several words *)
+  let rec unsafe id y =
+    match y.e with
+    | Concat l -> ( match List.rev l with _ :: later -> List.exists (fun p -> match (uninverted p).e with Reg _ | Select _ -> reads id p | _ -> false) later | [] -> false)
+    | Shift _ -> chunks y.width > 1 && reads id y
+    | Mux (_, l) -> List.length l > 2 && chunks y.width > 1 && reads id y
+    | Select (a, _, _) -> unsafe id a
+    | _ -> false
+  in
+  match d.e with
+  | Reg _ when d.width = 1 -> v.w + (match v.k with Fl _ | Konst _ -> 0 | _ -> 1) + (match v.k with Fl { fresh = true; inv = false; _ } -> 0 | _ -> 1)
+  | Reg (_, _, id) -> v.w + (match v.k, x.e with Group z, e when (match e with Op ("~:", _) -> false | _ -> true) && not (unsafe id x) -> z | _ -> chunks d.width)
+  | Concat l -> v.w + List.fold_left (fun s p -> s + chunks p.width) 0 l
+  | _ -> v.w + stores d
+
+(* [push ch e]'s words: e's and a PUSH per entry; a concatenation of
+   several words a word at a time (a constant word: IMM PUSH). *)
+let push_words e =
+  let v = xw e in
+  let n = chunks e.width in
+  match e.e, v.k with
+  | Concat _, Group z when n > 1 -> v.w - z + n
+  | _, Shifted -> v.w + (2 * n)
+  | _, Fl { flag = false; _ } -> v.w + 1 + n
+  | _ -> v.w + n
+
+(* A sent field's words for its value: none for vars (a DATA each), else
+   its ops into registers of its own. *)
+let operand_words x =
+  if List.for_all (fun p -> match (uninverted p).e with Reg _ | Const _ -> true | _ -> false) (parts x) then 0
+  else
+    let v = xw x in
+    v.w + match v.k with Shifted -> chunks x.width | Group z -> z | Fl { flag = false; _ } -> 1 | _ -> 0
+
 (* DATA items for a field (isa.ml section 9): per part (a computed value:
-   one), pieces of at most 255 bits, 240 but the last. *)
+   one), pieces of whole register words of at most 240 bits, then one of at
+   most 255, in wire order (MSB first from the top, whose word may be a
+   part one: the more of the two cuts); a constant part of a concatenation
+   is CONST words. *)
 let data_items x =
-  let pieces w = if w <= 255 then 1 else 1 + ((w - 255 + 239) / 240) in
-  if ops x > 0 then pieces x.width else List.fold_left (fun k p -> k + pieces p.width) 0 (parts x)
+  let pieces w =
+    let bottom = if w <= 255 then 1 else 1 + ((w - 255 + 239) / 240) in
+    let rec top hi = if hi <= 255 then 1 else 1 + top (16 * ((hi - 240 + 15) / 16)) in
+    max bottom (top w)
+  in
+  if operand_words x > 0 || (match x.e with Concat _ -> false | _ -> ops x > 0) then pieces x.width
+  else List.fold_left (fun k p -> k + match p.e with Const _ -> constant_words p | _ -> pieces p.width) 0 (parts x)
 
-(* A branch's words (isa.ml section 9): its condition's ops, BR on the
-   last (a compare's) unless that is a FOP or MUX, or there is none: then a
-   NOP. *)
+(* A branch's words (isa.ml section 9): its condition's words, BR on the
+   last if that is a RUN CMP (a compare of registers: an IMM CMP has no C
+   for the BR, nor has a FOP or MUX, whose C is their input) or a BTST;
+   else a NOP (a register value: BTST, BR on it). *)
 let branch_words c =
-  let rec folds x = match x.e with Op ("~:", [ a ]) -> folds a | Op (("==:" | "<:"), _) -> true | _ -> false in
-  if ops c > 0 && folds c then ops c else 1 + ops c
+  let v = xw c in
+  match v.k with
+  | Regs _ | Shifted | Group _ -> v.w + 1
+  | _ -> v.w + if v.fold then 0 else 1
 
-(* Whether a piece's first word can take a CALL in its NX (isa.ml section
-   9: at a list's start, a copy of the called code's first word calls the
-   rest): not a branch's, a goto's or a fail's. *)
-let rec head_folds = function
-  | (Branch _ | Goto _ | Fail _) :: _ | [] -> false
-  | Machine { start; states; _ } :: _ -> head_folds (List.assoc start states)
-  | (Send (_, f) | Receive (_, None, f)) :: _ -> head_folds f
-  | _ :: _ -> true
+(* A test at a frame's first item (inside regions and by_receiver too:
+   lifted around them) is a test before the transfer, each arm with the
+   rest of the frame (isa.ml: the START is the frame's first item word, so
+   the rest is lowered once per arm). *)
+let rec lift_test items =
+  match items with
+  | n :: rest -> (
+      let wrap over =
+        match n with
+        | By_receiver _ -> By_receiver over
+        | Crc r -> Crc { r with over }
+        | Stuffed r -> Stuffed { r with over }
+        | Chars r -> Chars { r with over }
+        | Monitored r -> Monitored { r with over }
+        | Arbitration r -> Arbitration { r with over }
+        | n -> n
+      in
+      match n with
+      | By_receiver over | Crc { over; _ } | Stuffed { over; _ } | Chars { over; _ } | Monitored { over; _ } | Arbitration { over; _ } -> (
+          match lift_test over with Branch (c, a, b) :: more -> Branch (c, [ wrap (a @ more) ], [ wrap (b @ more) ]) :: rest | _ -> items)
+      | _ -> items)
+  | [] -> []
 
-(* Program words: an ESTIMATE from the IR (the sizing study's method, section
-   1) until the microcode compiler exists, after isa.ml section 9's
-   lowering: one word per cycle of ALU work (as the step costs count it;
-   [x := e]: e's ops write x, a move per word without one; a branch's BR
-   on its last op, a compare's), per DATA item, CONST word, other item
-   (regions are contexts), timed step (a long constant one chains TIMED
-   words), drive and goto; fails fold into the words beside them. A piece
-   (steps or items one after another) of 4 or more words met more than
-   once (a machine or helper built twice) is called code (isa.ml CALL, one
-   level): its words once, and 1 word each other time (the word before,
-   with the CALL in its NX; at a list's start, a copy of the piece's first
-   word, if that can take it); called code has no CALL (the pieces inside
-   it are its own words), and gotos and armed sets are absolute: a piece
-   with a goto out of it is the same code only in the same machine, one
-   with a machine with ~on in it only under the same machines with ~on. It
-   runs high (the study found up to 2x hand counts). *)
+(* Every frame that starts with a test, split into a test around one
+   transfer per arm (for the word estimate only). *)
+let rec split_tests l = List.map split_node l
 
-let program_words (p : process) =
+and split_node n =
+  let l = split_tests in
+  match n with
+  | Send (ln, f) -> (
+      match lift_test f with
+      | Branch (c, a, b) :: rest -> Branch (c, [ split_node (Send (ln, a @ rest)) ], [ split_node (Send (ln, b @ rest)) ])
+      | f -> Send (ln, l f))
+  | Receive (ln, None, f) -> (
+      match lift_test f with
+      | Branch (c, a, b) :: rest -> Branch (c, [ split_node (Receive (ln, None, a @ rest)) ], [ split_node (Receive (ln, None, b @ rest)) ])
+      | f -> Receive (ln, None, l f))
+  | Receive (ln, Some h, f) -> Receive (ln, Some { h with else_ = l h.else_ }, l f)
+  | Expect (c, e) -> Expect (c, l e)
+  | By_receiver x -> By_receiver (l x)
+  | Wait (c, t, el, e) -> Wait (c, t, el, l e)
+  | Crc r -> Crc { r with over = l r.over }
+  | Stuffed r -> Stuffed { r with over = l r.over; else_ = Option.map l r.else_ }
+  | Chars r -> Chars { r with over = l r.over; else_ = Option.map l r.else_ }
+  | Stream ({ else_ = Some e; _ } as r) -> Stream { r with else_ = Some (l e) }
+  | Monitored r -> Monitored { over = l r.over; else_ = l r.else_ }
+  | Arbitration r -> Arbitration { r with over = l r.over }
+  | Branch (c, a, b) -> Branch (c, l a, l b)
+  | Machine m -> Machine { m with states = List.map (fun (s, b) -> (s, l b)) m.states }
+  | n -> n
+
+(* Whether a step's last word is a RUN or IMM word that ends it (NX NEXT):
+   a fail folds into it, a CALL can. *)
+let ends_in_run = function Assign _ | Push _ | Pop _ | Drive _ | Branch (_, [], []) -> true | _ -> false
+
+(* Whether a step's last word can take a CALL for what follows (isa.ml
+   section 9): a RUN or IMM word, a hold, a wait with no timeout, a
+   transfer's last item (with no leaf event or test after it); not a
+   join (a branch's, a machine's exit, a frame-start test's). *)
+let site_ok = function
+  | Hold _ | Wait (_, None, _, _) -> true
+  | Send (_, f) | Receive (_, _, f) ->
+      let rec last_ok l =
+        match List.rev l with
+        | (Expect (_, _ :: _) | Stream { else_ = Some _; _ } | Branch _ | Crc _) :: _ | [] -> false
+        | (By_receiver l | Stuffed { over = l; _ } | Chars { over = l; _ } | Monitored { over = l; _ } | Arbitration { over = l; _ }) :: _ ->
+            last_ok l
+        | _ :: _ -> true
+      in
+      lift_test f = f && last_ok f
+  | n -> ends_in_run n
+
+(* Whether called code can end with a step: its last word falls out of it
+   or jumps (a RET then), or it does not go on (a goto, a fail); not a BR
+   to what follows (a branch's, a leaf event's or a frame test's). At its
+   list's end ([last]) it must not go on: what follows there (the
+   continuation, folded into its last word) is not the same elsewhere. *)
+let ends_ok ~last n =
+  let rec jumps l =
+    match List.rev l with
+    | (Goto _ | Fail _) :: _ -> true
+    | Branch (_, a, b) :: _ -> jumps a && jumps b
+    | (Machine _ as m) :: _ -> not (exits m)
+    | _ -> false
+  and exits = function Machine { states; _ } -> List.exists (fun (_, b) -> not (jumps b)) states | _ -> true in
+  match n with
+  | Goto _ | Fail _ -> true
+  | Branch (_, a, b) -> jumps a && jumps b || ((not last) && a = [] && b = [])
+  | Machine _ -> not (exits n)
+  | Wait (_, Some _, _, []) -> not last
+  | n -> (not last) && site_ok n
+
+(* Whether code ends the transaction with a word that cannot take DONE (a
+   TIMED or ITEM word, a join): the end is then a word of its own, once. *)
+let needs_done body =
+  let rec ends l =
+    match List.rev l with
+    | [] -> true
+    | n :: _ -> (
+        match n with
+        | Goto _ | Fail _ -> false
+        | Machine { states; _ } -> List.exists (fun (_, b) -> ends b) states
+        | n -> not (ends_in_run n))
+  in
+  ends body
+
+(* Program words: an ESTIMATE from the IR (the sizing study's method,
+   section 1), after isa.ml section 9's lowering as the microcode compiler
+   (compile/) does it, and meant to be at least its real count (the
+   compiler checks the real one against the class, compile/test that it is
+   at most this): an expression's words as compile/expr.ml lowers it
+   ([xw]: an op word per 16 bits, FSH words for a shifted operand, a move
+   per word into a var unless the value is built in it; a branch's BR on
+   its last word if that is a RUN CMP or BTST), per DATA item, CONST word,
+   other item (regions are contexts), timed step (a long constant one
+   chains TIMED words), drive and goto, a NOP for a frame's first-bit work
+   with no word of its own. A fail folds into a RUN or IMM word before it;
+   else it is a word, but a branch arm or handler that only fails goes to
+   the error's own end word (one per error), unless it is the last step's
+   then-arm with no else (or an item's handler on its frame's last item:
+   copied after it). One DONE word if a transaction ends in a word that
+   cannot take it. A frame that starts with a test is one frame per arm,
+   each with the rest. Called code as compile.ml's share finds it, on the
+   words as tokens ([wtok]: a node's words, a transfer's setup and items
+   one by one through its regions, a branch or machine whole with its
+   lists as tokens of their own): the longest piece of 3 to 64 words met
+   twice or more after a word that can take the CALL (not a join), with no
+   table pointing into it and its last word able to RET, is called; each
+   other copy goes. Gotos are absolute (the same code only in the same
+   machine), items take their context (frame regions, the START), and a
+   list's last word takes what follows it (the same only at a
+   transaction's end). *)
+
+type wctx = { machine : Ir.node option; frame : Ir.node list; start : bool }
+
+(* A run of words, for CALL sharing: what they are (a node, in the machine
+   its gotos go to, the frame regions its items are in, whether it is the
+   frame's first item), how many, whether the last can take a CALL
+   ([site]), whether it can end called code ([ret]: it falls out as a RUN,
+   TIMED or ITEM word can, or does not fall), whether it falls, whether a
+   table points into it, and the tokens inside it, [ix, hi). [joined]: a
+   branch or machine before it jumps to it. *)
+type wtok = {
+  id : string * Ir.node list * Ir.node option * Ir.node list * bool;
+  tw : int;
+  site : bool;
+  ret : bool;
+  falls : bool;
+  ext : bool;
+  joined : bool;
+  ix : int;
+  mutable hi : int;
+}
+
+let program_words ?(share = true) (p : process) =
   let opt f = Option.fold ~none:0 ~some:f in
   let line_ops (l : line) = List.fold_left (fun k t -> k + time_ops t) 0 (timing_times l.timing) in
+  (* the cycles to work out a frame's first bit are a step of their own: a
+     word (a NOP if the first item needs none) *)
+  let lead_pad ~sending f =
+    let rec first ~sending = function
+      | (By_receiver l) :: _ -> first ~sending:(not sending) l
+      | (Crc { over; _ } | Stuffed { over; _ } | Chars { over; _ } | Monitored { over; _ } | Arbitration { over; _ }) :: _ -> first ~sending over
+      | Field { x; bits; _ } :: _ -> (if sending then operand_words x else 0) + opt ops bits
+      | Skip n :: _ -> ops n
+      | Stream { words; _ } :: _ -> opt ops words
+      | _ -> 0
+    in
+    if lead ~sending f > 0 && first ~sending f = 0 then 1 else 0
+  in
   let own = function
-    | Field { x; bits; _ } -> data_items x + ops x + opt ops bits
+    | Field { x; bits; _ } -> data_items x + operand_words x + opt ops bits
     | Expect (x, _) | Reserved x -> constant_words x
     | Skip n -> 1 + ops n
     | Stream { words; count; _ } -> 1 + opt ops words + opt (fun _ -> 1) count (* its UNTIL header *)
     | Crc _ -> 1 (* its CHECK *)
     | Stuffed _ | Chars _ | Monitored _ | Arbitration _ -> 0 (* contexts *)
     | Branch (c, _, _) -> branch_words c
-    | Send (l, _) -> line_ops l
-    | Receive (l, h, _) -> line_ops l + opt (fun h -> 1 + opt ops h.within) h
-    | Assign (d, x) -> max (stores d) (ops x)
+    | Send (l, f) -> line_ops l + lead_pad ~sending:true f
+    | Receive (l, h, f) -> line_ops l + opt (fun h -> 1 + opt ops h.within) h + if h = None then lead_pad ~sending:false f else 0
+    | Assign (d, x) -> assign_words d x
     | Hold t -> timed_words t + time_ops t
     | Wait (c, t, _, _) -> opt timed_words t + (if t = None then 1 else 0) + timer_ops c + opt time_ops t
     | Pop (_, d) -> stores d
-    | Push (_, x) -> chunks (width x) + ops x
+    | Push (_, x) -> push_words x
     | Drive _ | Goto _ -> 1
     | By_receiver _ | Fail _ | Machine _ -> 0
   in
-  let rec full_node n = own n + List.fold_left (fun s a -> s + full_list a) 0 (arms n)
-  and full_list l = List.fold_left (fun s n -> s + full_node n) 0 l in
-  (* a piece, with what its code depends on: the machine its gotos go to,
-     the machines with ~on around it if it arms a set *)
-  let arms_set = exists_item (function Machine { on = _ :: _; _ } -> true | _ -> false) in
-  let rec arms_any n = arms_set n || List.exists arms_any (inside n) in
-  let key nodes (machine, ons) =
-    (nodes, (if List.concat_map gotos nodes <> [] then machine else None), if List.exists arms_any nodes then ons else [])
-  in
-  (* the pieces of a list: its runs of nodes, from [i], of [n] nodes *)
-  let run l i n = List.filteri (fun k _ -> k >= i && k < i + n) l in
-  let met = Hashtbl.create 64 in
-  let meet k = Hashtbl.replace met k (1 + Option.value (Hashtbl.find_opt met k) ~default:0) in
-  let under ((_, ons) as ctx) n =
-    match n with Machine { on; _ } -> (Some n, if on = [] then ons else n :: ons) | _ -> ctx
-  in
-  let rec scan ctx l =
-    let len = List.length l in
-    List.iteri (fun i _ -> for n = 1 to len - i do meet (key (run l i n) ctx) done) l;
-    List.iter (fun n -> List.iter (scan (under ctx n)) (arms n)) l
-  in
-  List.iter (fun (t : transaction) -> scan (None, []) t.body) p.transactions;
-  (* from the outside in, left to right: the longest (or the shortest)
-     piece met twice is called, else the node's own words and its lists are
-     looked at; each is a layout, the fewer words is taken *)
-  let layout longest =
-  let called = Hashtbl.create 64 in
-  let rec words ctx l =
-    let len = List.length l in
-    let rec from i =
-      if i >= len then 0
-      else
-        let callee n = let r = run l i n in (i > 0 || head_folds r) && full_list r >= 4 && Hashtbl.find met (key r ctx) >= 2 in
-        let sizes = List.init (len - i) (fun k -> if longest then len - i - k else k + 1) in
-        match List.find_opt callee sizes with
-        | Some n ->
-            let k = key (run l i n) ctx in
-            (if Hashtbl.mem called k then 1 else (Hashtbl.replace called k (); full_list (run l i n))) + from (i + n)
-        | None ->
-            let x = List.nth l i in
-            own x + List.fold_left (fun s a -> s + words (under ctx x) a) 0 (arms x) + from (i + 1)
+  (* the shared end words of errors, and the handlers (the compiler keeps
+     one copy of each, per machine if it has a goto or a machine with ~on) *)
+  let shared_fails = Hashtbl.create 8 and handlers = Hashtbl.create 8 in
+  let rec scoped e = List.exists (fun n -> match n with Goto _ | Machine { on = _ :: _; _ } -> true | n -> List.exists scoped (arms n)) e in
+  (* node [n] of a list ([prev] before it, [last] in it, [scope] the
+     machine around it): its own words and those of its lists ([sub]) *)
+  let node ~sub ~scope ~prev ~last n =
+    let handler ~copied e =
+      match e with
+      | [ Fail x ] when not copied -> Hashtbl.replace shared_fails x (); 0
+      | [] -> 0
+      | e when not copied -> Hashtbl.replace handlers (e, if scoped e then scope else None) (); 0
+      | e -> sub e
     in
-    from 0
+    let arm a ~other = match a with [ Fail x ] when other <> [] || not last -> Hashtbl.replace shared_fails x (); 0 | a -> sub a in
+    (match n with Fail _ -> (match prev with Some x when ends_in_run x -> 0 | _ -> 1) | n -> own n)
+    +
+    match n with
+    | Branch (_, a, b) -> arm a ~other:b + arm b ~other:a
+    | Expect (_, e) | Stream { else_ = Some e; _ } -> handler ~copied:last e
+    | Stuffed { over; else_; _ } | Chars { over; else_; _ } -> sub over + opt (handler ~copied:false) else_
+    | Monitored { over; else_ } -> sub over + handler ~copied:false else_
+    | Receive (_, Some { within = Some _; else_ = [ Fail _ ] as e; _ }, f) -> handler ~copied:(f = [] && last) e + sub f
+    | Wait (_, Some _, _, ([ Fail _ ] as e)) when not last -> handler ~copied:false e
+    | n -> List.fold_left (fun s a -> s + sub a) 0 (arms n)
   in
-  List.fold_left (fun s (t : transaction) -> s + words (None, []) t.body) 0 p.transactions
+  (* the words of [l]'s nodes [i, i + n) *)
+  let rec cost_run ~sub ~scope l i n =
+    let len = List.length l in
+    let rec go k prev = function
+      | [] -> 0
+      | x :: rest ->
+          (if k >= i && k < i + n then node ~sub:(sub k x) ~scope ~prev ~last:(k = len - 1) x else 0) + go (k + 1) (Some x) rest
+    in
+    go 0 None l
+  and full_list ~scope l =
+    cost_run ~scope ~sub:(fun _ x -> full_list ~scope:(match x with Machine _ -> Some x | _ -> scope)) l 0 (List.length l)
   in
-  min (layout true) (layout false)
+  let transactions = List.map (fun (t : transaction) -> { t with body = split_tests t.body }) p.transactions in
+  let done_word = if List.exists (fun (t : transaction) -> needs_done t.body) transactions then 1 else 0 in
+  (* the handlers' words, once each (a handler met in one may be new) *)
+  let handler_words () =
+    let counted = Hashtbl.create 8 in
+    let rec go total =
+      let fresh = Hashtbl.fold (fun k () acc -> if Hashtbl.mem counted k then acc else k :: acc) handlers [] in
+      if fresh = [] then total
+      else
+        go
+          (List.fold_left
+             (fun s ((e, scope) as k) ->
+               Hashtbl.replace counted k ();
+               s + full_list ~scope e)
+             total fresh)
+    in
+    go 0
+  in
+  let total words = words + handler_words () + done_word + Hashtbl.length shared_fails in
+  let unshared = List.fold_left (fun s (t : transaction) -> s + full_list ~scope:None t.body) 0 transactions in
+  if not share then total unshared
+  else
+  let rec on_inside n = (match n with Machine { on = _ :: _; _ } -> true | _ -> false) || List.exists on_inside (inside n) in
+  let stripped n =
+    match n with
+    | Send (l, _) -> Send (l, [])
+    | Receive (l, _, _) -> Receive (l, None, [])
+    | Crc r -> Crc { r with over = [] }
+    | Stuffed r -> Stuffed { r with over = []; else_ = None }
+    | Chars r -> Chars { r with over = []; else_ = None }
+    | Monitored _ -> Monitored { over = []; else_ = [] }
+    | Arbitration r -> Arbitration { r with over = [] }
+    | By_receiver _ -> By_receiver []
+    | n -> n
+  in
+  (* the words as tokens, list by list (a transfer's setup and items, a
+     region's items, in line; a branch or machine one token, its lists
+     streams of their own) *)
+  let ( := ) = Stdlib.( := ) in
+  let count = ref 0 and streams = ref [] in
+  let add s = streams := s :: !streams in
+  let tok ?(site = true) ?(ret = true) ?(falls = true) ?(ext = false) ~joined id tw =
+    let t = { id; tw; site; ret; falls; ext; joined; ix = !count; hi = !count + 1 } in
+    incr count;
+    t
+  in
+  let rec jumps l = match List.rev l with (Goto _ | Fail _) :: _ -> true | Branch (_, a, b) :: _ -> jumps a && jumps b | _ -> false in
+  (* [mid]: the machine's occurrence (its gotos are absolute); [ends]: the
+     continuation after the stream's last word, folded into it (the
+     transaction's end is the same everywhere; else none alike) *)
+  let occurrence = ref 0 in
+  let fresh () =
+    incr occurrence;
+    !occurrence
+  in
+  let rec stream ?(ends = "") ~mid ctx l =
+    let out = ref [] and join = ref false in
+    let push t =
+      out := t :: !out;
+      join := false
+    in
+    let rec go ctx l =
+      let len = List.length l in
+      List.iteri
+        (fun k x ->
+          let prev = if k = 0 then None else Some (List.nth l (k - 1)) in
+          let last = k = len - 1 in
+          let start = ctx.start && k = 0 in
+          let id tag nodes = ((if List.concat_map gotos nodes <> [] then tag ^ "@" ^ string_of_int mid else tag), nodes, None, ctx.frame, start) in
+          let words ?(skip = []) () =
+            node ~scope:ctx.machine ~prev ~last x ~sub:(fun y ->
+                if List.exists (fun s -> s == y) skip then 0 else full_list ~scope:(match x with Machine _ -> Some x | _ -> ctx.machine) y)
+          in
+          let leaf ?site ?ret ?falls () =
+            let w = words () in
+            if w > 0 then push (tok ?site ?ret ?falls ~joined:!join (id "n" [ x ]) w)
+          in
+          let inner over = go { ctx with frame = stripped x :: ctx.frame; start } over in
+          match x with
+          | Fail _ when words () = 0 -> (
+              (* folded into the word before *)
+              match !out with
+              | t :: rest ->
+                  let tag, ns, m, f, s = t.id in
+                  out := { t with id = (tag, ns @ [ x ], m, f, s); site = false; falls = false } :: rest
+              | [] -> ())
+          | Send (_, f) | Receive (_, _, f) ->
+              let hunt = match x with Receive (_, h, _) -> h | _ -> None in
+              let site = match hunt with Some { within = Some _; _ } -> false | _ -> true in
+              let ret = match hunt with Some { else_ = _ :: _; _ } -> not (f = [] && last) | _ -> true in
+              let w = words ~skip:[ f ] () in
+              let shape = match x with Receive (ln, h, _) -> Receive (ln, h, []) | x -> stripped x in
+              if w > 0 then push (tok ~site ~ret ~joined:!join (id "setup" [ shape ]) w);
+              go { ctx with frame = [ stripped x ]; start = hunt = None } f
+          | Crc { over; _ } ->
+              inner over;
+              push (tok ~joined:!join (id "check" [ stripped x ]) (words ~skip:[ over ] ()))
+          | Stuffed { over; _ } | Chars { over; _ } | Monitored { over; _ } | Arbitration { over; _ } | By_receiver over ->
+              let w = words ~skip:[ over ] () in
+              if w > 0 then push (tok ~site:false ~ret:false ~joined:!join (id "region" [ stripped x ]) w);
+              inner over
+          | Branch (_, [], []) -> leaf ()
+          | Branch (_, a, b) ->
+              let t = tok ~site:false ~ret:(ends_ok ~last:false x) ~falls:(not (jumps a && jumps b)) ~joined:!join (id "n" [ x ]) (words ()) in
+              let ctx' = { ctx with start = false } in
+              add (stream ~mid ctx' a);
+              add (stream ~mid ctx' b);
+              t.hi <- !count;
+              push t;
+              join := true
+          | Machine { states; _ } ->
+              let t = tok ~site:false ~ret:(ends_ok ~last:false x) ~ext:(on_inside x) ~joined:!join (id "n" [ x ]) (words ()) in
+              let mid = fresh () in
+              List.iter (fun (_, b) -> add (stream ~mid { machine = Some x; frame = []; start = false } b)) states;
+              t.hi <- !count;
+              push t;
+              join := true
+          | Goto _ | Fail _ -> leaf ~site:false ~falls:false ()
+          | Hold _ | Wait (_, None, _, _) | Assign _ | Push _ | Pop _ | Drive _ | Field _ | Reserved _ | Skip _ -> leaf ()
+          | Stream { count = Some _; _ } -> leaf ~site:false ~ret:false ()
+          | Expect (_, e) | Stream { else_ = Some e; _ } -> leaf ~site:false ~ret:(not (last && e <> [])) ()
+          | Stream _ -> leaf ()
+          | Wait _ -> leaf ~site:false ~ret:false ())
+        l
+    in
+    go ctx l;
+    (match !out with
+    | t :: rest when t.falls ->
+        let tag, ns, m, f, s = t.id in
+        let ends = if ends = "" then "#" ^ string_of_int (fresh ()) else ends in
+        out := { t with id = (tag ^ ends, ns, m, f, s) } :: rest
+    | _ -> ());
+    Array.of_list (List.rev !out)
+  in
+  let top = { machine = None; frame = []; start = false } in
+  List.iter (fun (t : transaction) -> add (stream ~ends:"#done" ~mid:(fresh ()) top t.body)) transactions;
+  Hashtbl.iter (fun (e, scope) () -> add (stream ~mid:(fresh ()) { top with machine = scope } e)) (Hashtbl.copy handlers);
+  (* compile.ml's share: the longest pieces first (3 to 64 words), met
+     twice or more where the word before takes the CALL, nothing in them
+     called or a site, no table pointing in, no join at their start, the
+     last word falling out as a RET may; each other copy goes *)
+  let chosen = Array.make !count false and used = Array.make !count false in
+  let free t =
+    let ok = ref (not t.ext) in
+    for i = t.ix to t.hi - 1 do
+      if chosen.(i) || used.(i) then ok := false
+    done;
+    !ok
+  in
+  let valid s a b =
+    let before = s.(a - 1) and fin = s.(b - 1) in
+    before.site && (not chosen.(before.ix)) && (not used.(before.ix)) && (not s.(a).joined)
+    && ((not fin.falls) || fin.ret)
+    &&
+    let ok = ref true in
+    for x = a to b - 1 do
+      if not (free s.(x)) then ok := false
+    done;
+    !ok
+  in
+  let cands = ref [] in
+  List.iter
+    (fun s ->
+      for a = 1 to Array.length s - 1 do
+        let w = ref 0 and b = ref a in
+        while !b < Array.length s && !w + s.(!b).tw <= 64 do
+          w := !w + s.(!b).tw;
+          incr b;
+          if !w >= 3 then cands := (!w, s, a, !b) :: !cands
+        done
+      done)
+    !streams;
+  let saved = ref 0 in
+  for len = 64 downto 3 do
+    let tbl = Hashtbl.create 16 and keys = ref [] in
+    List.iter
+      (fun (w, s, a, b) ->
+        if w = len && valid s a b then (
+          let key = List.init (b - a) (fun j -> s.(a + j).id) in
+          if not (Hashtbl.mem tbl key) then keys := key :: !keys;
+          Hashtbl.add tbl key (s, a, b)))
+      (List.rev !cands);
+    List.iter
+      (fun key ->
+        let mark v (s, a, b) =
+          used.(s.(a - 1).ix) <- v;
+          for x = a to b - 1 do
+            for i = s.(x).ix to s.(x).hi - 1 do
+              chosen.(i) <- v
+            done
+          done
+        in
+        let picked = List.filter (fun ((s, a, b) as o) -> valid s a b && (mark true o; true)) (List.rev (Hashtbl.find_all tbl key)) in
+        match picked with
+        | _ :: _ :: _ -> saved := !saved + ((List.length picked - 1) * len)
+        | [ o ] -> mark false o
+        | [] -> ())
+      (List.rev !keys)
+  done;
+  total (unshared - !saved)
 
 (* A process's needs, in an engine class's terms (named for the process). *)
 type needs = Chip.engine_class
@@ -2688,4 +3202,6 @@ module Cost = struct
   let gap_cost = gap_cost
   let after_item = after_item
   let after_test = after_test
+  let needs = needs
+  let program_words = program_words
 end

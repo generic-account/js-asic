@@ -48,6 +48,9 @@ let program body =
     placed = [ ("t", "std") ];
   }
 
+(* four steps of a word each, for CALL sharing *)
+let piece = [ Assign (x, x +: a); Assign (x, x ^: b); Assign (y, y +: p); Assign (x, x &: a) ]
+
 (* name, section 9 row, steps *)
 let cases =
   [
@@ -88,4 +91,18 @@ let cases =
     ( "frame_test",
       "a test in a frame: HS on the item before, INF words, arms",
       [ Send (line, [ Reserved (c "1"); Branch (g, [ Field { x; bits = None; into = None } ], [ Reserved (c "00") ]); Reserved (c "1") ]) ] );
+    ("call", "a piece met twice: CALL on the word before, RET on its last", [ Assign (f, g) ] @ piece @ [ Assign (f, h) ] @ piece @ [ Assign (f, g) ]);
+    ("call_entry", "a piece at the entry: not called (a table points at it)", piece @ [ Assign (f, g) ] @ piece);
+    ("call_arm", "a piece at an arm's start: not called (the BR before)", [ Assign (f, h) ] @ piece @ [ Assign (f, g); Branch (f, piece, []) ]);
+    ( "call_join",
+      "a piece after a join: not called (the branch jumps into it)",
+      let pb = Branch (f, [ Assign (x, a) ], []) :: List.tl piece in
+      pb @ [ Assign (f, g); Branch (f, pb, []) ] );
+    ("call_rest", "a piece at the entry: its rest called", piece @ [ Assign (f, g) ] @ piece @ [ Assign (f, h) ]);
+    ( "data_msb",
+      "a field over 255 bits MSB first: whole words of 240 bits at most from the top, then the bottom",
+      [ Send ({ line with bit_order = Msb_first }, [ Field { x = r "wide" 21 300; bits = None; into = None } ]) ] );
+    ( "data_lsb",
+      "a field over 255 bits LSB first: from the bottom",
+      [ Send (line, [ Field { x = r "wide" 21 300; bits = None; into = None } ]) ] );
   ]

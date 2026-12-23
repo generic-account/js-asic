@@ -132,6 +132,11 @@ let is_flag_var x =
   (* the checker's [is_flag]: a 1-bit var, or its ~: *)
   match (Cond.uninverted x).e with Reg (Var, _, _) -> x.width = 1 | _ -> false
 
+(* A concatenation's parts, those of a concatenation inside it in its
+   place (each part is then an FSH piece of the result, not a value of its
+   own moved in). *)
+let rec flat_parts l = List.concat_map (fun (p : Protodsl.Ir.expr) -> match p.e with Concat l -> flat_parts l | _ -> [ p ]) l
+
 (* Two operands, the costlier worked out first (fewer temps held). *)
 let both _s f a b =
   if Protodsl.Proto.Cost.ops b > Protodsl.Proto.Cost.ops a then
@@ -223,7 +228,7 @@ and eval s ?(inv = false) x : v =
         if x.width = 1 then fop s ~inv f a b else logic s ~inv f a b x.width
     | Op (("+:" | "-:") as o, [ a; b ]) -> if x.width = 1 then fop s ~inv ( <> ) a b else add s ~inv ~sub:(o = "-:") a b x.width
     | Op (("==:" | "<:") as o, [ a; b ]) -> cmp s ~inv ~lt:(o = "<:") a b
-    | Concat l -> concat s ~inv l x.width
+    | Concat l -> concat s ~inv (flat_parts l) x.width
     | Select (a, hi, lo) -> select s ~inv a hi lo
     | Mux (sel, l) -> mux s ~inv sel l x.width
     | Shift (by, l) -> shift s ~inv by l x.width

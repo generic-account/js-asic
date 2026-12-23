@@ -1,0 +1,19 @@
+# Properties of hw/src/bit_unit.ml (see hw/src/bit_unit_props.ml), by
+# k-induction at reduced parameters (one line slot, two contexts, one
+# channel, three pins).
+# bit_unit_props.v and harness_bit_unit.sv are written by hw/bin/gen.ml (make gen).
+[options]
+mode prove
+depth 4
+
+[engines]
+smtbmc bitwuzla
+
+[script]
+read -formal bit_unit_props.v
+read -formal harness_bit_unit.sv
+prep -top harness_bit_unit
+
+[files]
+bit_unit_props.v
+harness_bit_unit.sv

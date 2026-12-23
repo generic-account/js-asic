@@ -358,6 +358,33 @@ let show_ctx (x : Lower.ctx) =
          Option.map (Printf.sprintf "hmon L%d") x.h_mon;
        ])
 
+(* The real counts against the engine class the instance is placed on
+   (chip.ml; the checker's needs are estimates of these): what does not fit,
+   each with its count and the class's. FIFO memory and bit widths are the
+   declarations' (the checker's counts are exact); a width too wide for a
+   field fails in the encoder. *)
+let misfits (cls : Chip.engine_class) (env : Target.env) (st : Lower.t) ~words ~temps:(tw, tf) =
+  List.filter_map
+    (fun (what, real, limit) -> if real > limit then Some (Printf.sprintf "%s %d > %d" what real limit) else None)
+    [
+      ("program_words", words, cls.program_words);
+      ("rf_words", env.rf_used, cls.rf_words);
+      ("flags", env.flags_used, cls.flags);
+      ("temps", tw, Chip.temps);
+      ("flag_temps", tf, Chip.flag_temps);
+      ("contexts", List.length st.ctxs, cls.contexts);
+      ("on_entries", List.length st.ons, cls.on_entries);
+      ("on_sets", List.length st.sets + 1 (* the empty one *), cls.on_sets);
+      ("lines", List.length env.lines, cls.lines);
+      ("channels", List.length env.chans, cls.channels);
+      ("crc_configs", List.length env.crcs, cls.crc_configs);
+      ("slots", List.length env.slots, cls.slots);
+      ("stables", List.length env.stables, cls.stables);
+      ("copies", List.fold_left (fun s (x : expr) -> s + Target.chunks x.width) 0 env.copies, cls.copies);
+      ("local_pins", Array.length env.pins, cls.local_pins);
+      ("transactions", List.length st.entries, cls.transactions);
+    ]
+
 let instance ?(share_calls = true) (prog : program) (inst : instance) =
   let env = Target.create prog inst in
   let st = Lower.create env in
@@ -383,6 +410,13 @@ let instance ?(share_calls = true) (prog : program) (inst : instance) =
   if List.length st.sets > p.on_sets then Target.unsupported "%d armed sets; the engine has %d" (List.length st.sets) p.on_sets;
   let image = Tables.build env p ~words:encoded ~contexts ~ons ~sets:st.sets ~entries in
   let words = Array.to_list decoded in
+  let temps = temps_used env words in
+  (match List.find_opt (fun (c : Chip.engine_class) -> c.name = env.cls_name) (prog.engines @ Chip.classes) with
+  | None -> Target.unsupported "no engine class %s" env.cls_name
+  | Some cls -> (
+      match misfits cls env st ~words:(List.length cws) ~temps with
+      | [] -> ()
+      | l -> Target.unsupported "does not fit a %s engine: %s" cls.name (String.concat ", " l)));
   {
     env;
     lower = st;
@@ -397,7 +431,7 @@ let instance ?(share_calls = true) (prog : program) (inst : instance) =
     shared;
     mismatches;
     violations;
-    temps_used = temps_used env words;
+    temps_used = temps;
   }
 
 (* The checker's needs per instance, from [Proto.summary]'s text. *)
