@@ -20,9 +20,10 @@ let%pin tx = output and de = output
 let%pin rx = input
 
 (* The host sets, from the baud rate (SL 2.5.1.1): t1_5 and t3_5 in cycles,
-   1.5 and 3.5 characters, or 750 us and 1750 us above 19200 baud. A
-   receive ends in the middle of a stop bit, so the host adds half a bit
-   to t1_5 (t3_5 counts from the same point as t1_5). *)
+   1.5 and 3.5 characters, or 750 us and 1750 us above 19200 baud. Both
+   count from where a receive ends, the middle of a stop bit, so the host
+   adds half a bit to t3_5, and a whole character to t1_5: it is timed up
+   to the next character's stop bit, 10.5 bits after its start. *)
 let%param baud_divisor = bits 16 and no_parity = bits 1
 let%param t1_5 = bits 24 and t3_5 = bits 24
 let%param response_timeout = bits 32 and turnaround = bits 32 (* SL 2.4.1 *)
@@ -32,10 +33,13 @@ let%to_host reply = bits 8 ~depth:256 (* the reply's bytes, CRC included *)
 let%result received = bits 16 (* how many *)
 
 let%var byte = bits 8 and crc16 = bits 16 and address = bits 8 and fn = bits 8
-let%var n = bits 16 and rx_address = bits 8 and rx_fn = bits 8 and silence = bits 24
-let%var parity_ok = bits 1 and parity_bad = bits 1 and broken = bits 1 and waiting = bits 1
+let%var n = bits 16 and rx_address = bits 8 and rx_fn = bits 8
+let%var parity_ok = bits 1 and parity_bad = bits 1 and broken = bits 1 and waiting = bits 1 and in_frame = bits 1
 
-let rtu = line ~tx ~rx ~bit_order:Lsb_first (Timing.period (cycles_of ~min:(cycles 4) baud_divisor))
+(* A slave may send the next character's start bit right after a stop
+   bit, so the work after each character is done in the stop bit's second
+   half: at least 200 cycles a bit (300 kbit/s at 60 MHz). *)
+let rtu = line ~tx ~rx ~bit_order:Lsb_first (Timing.period (cycles_of ~min:(cycles 200) baud_divisor))
 
 (* SL 6.2.2: 0x8005 in wire order gives the reflected 0xA001 CRC, low byte first.
    Keep the address and function for matching the reply. *)
@@ -49,9 +53,21 @@ let characters ?ok ?else_ items =
 
 let send_request = send rtu [ characters [ request_frame ] ]
 
-type state = Listen | Char | Gap | Check
+type state = Listen | Char | Check | Timed_out
 
-let read_char = receive rtu [ characters ~ok:parity_ok ~else_:[ broken := vdd; goto Gap ] [ field byte ] ]
+(* Each character's receive waits for its own start bit: a [wait (falls
+   rx)] before it would take that fall, and the receive would wait for the
+   next one (proto.mli chars). The silences are timed from [in_frame],
+   stored after each character (a store restarts a stable). *)
+let read_char = receive rtu [ characters ~ok:parity_ok ~else_:[ broken := vdd; in_frame := vdd; goto Char ] [ field byte ] ]
+
+(* SL 2.5.1.1: 3.5 characters of idle line after a character end the
+   frame. The ~on cuts off the receive waiting for a start bit. *)
+let frame_over = stable (in_frame &: is rx high) ~for_:(cycles_of t3_5)
+
+(* Over 1.5 characters of silence before a character spoils the frame;
+   tested once that character is in (t1_5 then includes it). *)
+let late = stable in_frame ~for_:(cycles_of t1_5)
 
 (* GAP: stream ~until cannot end chars or time the gap from each stop.
    Separate receives let us filter replies and enforce both silence limits,
@@ -62,21 +78,24 @@ let crc_byte =
         crc_bit; crc_bit; crc_bit; crc_bit; crc_bit; crc_bit; crc_bit; crc_bit ]
 
 (* The reply must start within response_timeout of our last stop bit
-   (SL 2.4.1), even after a frame from another slave. *)
+   (SL 2.4.1), even after a frame from another slave: [expired] runs on
+   from the request while no frame is in. A first character still coming
+   in as it ends is cut off. *)
 let expired = stable waiting ~for_:(cycles_of response_timeout)
 
 let read_reply =
-  machine Listen (function
+  machine Listen ~on:[ (expired &: ~:in_frame, Timed_out); (frame_over, Check) ] (function
     | Listen ->
         [ crc16 := ones 16;
           n := zero 16;
           parity_bad := gnd;
           broken := gnd;
-          wait (falls rx |: expired);
-          branch expired [ fail No_response ];
+          in_frame := gnd;
           goto Char ]
     | Char ->
         [ read_char;
+          branch late [ broken := vdd ];
+          in_frame := vdd;
           branch (~:parity_ok) [ parity_bad := vdd ];
           crc_byte;
           branch (n ==:. 0) [ rx_address := byte ];
@@ -84,11 +103,8 @@ let read_reply =
           (* only our slave's bytes go to the host *)
           branch ((rx_address ==: address) &: (n <:. 256)) [ push reply byte ];
           n := n +:. 1;
-          goto Gap ]
-    | Gap (* SL 2.5.1.1: silence over 1.5 characters but under 3.5 spoils the frame *) ->
-        [ wait (falls rx) ~elapsed:silence ~timeout:(cycles_of t3_5) ~else_:[ goto Check ];
-          branch (silence >: t1_5) [ broken := vdd ];
           goto Char ]
+    | Timed_out -> [ fail No_response ]
     | Check ->
         [ branch (n ==:. 0) [ goto Listen ] (* noise: a start bit that was not *);
           branch (rx_address <>: address) [ goto Listen ] (* SL 2.4.1: another slave's: keep waiting *);
@@ -107,6 +123,7 @@ let read_reply =
 let%transaction transact =
   [ branch ((length <:. 2) |: (length >:. 254)) [ fail Bad_length ] (* SL 2.5.1.1 *);
     waiting := gnd;
+    in_frame := gnd (* the machine's ~on sees it as it starts *);
     wait (stable (is rx high) ~for_:(cycles_of t3_5)) ~timeout:(ms 1000) ~else_:[ fail Bus_busy ];
     pop request ~into:address;
     drive de high (* between the pops: a frame buffer's go 2 cycles apart; it lands as the run ends *);
@@ -116,7 +133,12 @@ let%transaction transact =
     drive de low;
     waiting := vdd;
     branch (address ==:. 0) [ hold (cycles_of turnaround) ] (* broadcast, SL 2.4.1 *)
-      ~else_:[ read_reply ] ]
+      ~else_:
+        [ (* a timed step: the run ends, and DE drops, as the last stop bit
+             does (the release); the reply's receive does not continue
+             the request's grid *)
+          hold (cycles 1);
+          read_reply ] ]
 
 let%process master = [ transact ]
 

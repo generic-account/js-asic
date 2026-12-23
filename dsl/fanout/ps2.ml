@@ -52,6 +52,10 @@ type state = Idle | To_send | Sending | Request | Late_stop | Late_ack
 let reply byte = seq [ answer := of_int ~width:8 byte; answering := vdd; goto Idle ]
 let release = drive clk released
 
+(* Our ACK's DATA low lasts until its release reaches the pin and is seen
+   (3 cycles): with CLK high it would look like the PC's request to send. *)
+let acked = wait (is data high)
+
 let keyboard = function
   | Idle ->
       [ release (* also after an inhibit cut a transfer off *);
@@ -78,6 +82,7 @@ let keyboard = function
           [ odd_parity ~ok:parity_ok [ field cmd ];
             expect vdd ~else_:[ goto Late_stop ] (* stop *);
             by_receiver [ reserved gnd ] (* ACK *) ];
+        acked;
         (* every path goes to Idle, whose release lands as this run ends *)
         branch (~:parity_ok) [ reply 0xFE ];
         push commands cmd;
@@ -86,7 +91,7 @@ let keyboard = function
         reply 0xFA ]
   | Late_stop (* DATA still low at the stop bit: clock on until it is released *) ->
       [ receive from_pc [ expect gnd ~else_:[ goto Late_ack ] ]; goto Late_stop ]
-  | Late_ack -> [ receive from_pc [ by_receiver [ reserved gnd ] ]; reply 0xFE ]
+  | Late_ack -> [ receive from_pc [ by_receiver [ reserved gnd ] ]; acked; reply 0xFE ]
 
 let%transaction serve = [ machine Idle ~on:[ (inhibited, Idle) ] keyboard ]
 

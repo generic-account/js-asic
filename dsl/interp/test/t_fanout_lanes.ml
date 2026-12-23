@@ -201,7 +201,7 @@ let qspi () =
   check_eq "the flash saw 05h" show_hex 0x05 (fst (List.hd f.cmds));
   check_eq "poll: no pin driven by both" show_int 0 f.conflicts
 
-(* Busy forever: Busy_timeout (error 1) after max_polls + 1 bytes; length 0: Bad_length (0). *)
+(* Busy forever: Busy_timeout (error 1) after max_polls status bytes; length 0: Bad_length (0). *)
 let qspi_errors () =
   print_endline "qspi: a flash that stays busy, and a zero length";
   let bn = bench [ Proto.ir Qspi.qspi_board ] qspi_nets in
@@ -214,8 +214,8 @@ let qspi_errors () =
   step bn;
   sim bn ~until:(fun () -> not (busy c m)) model;
   check_eq "busy flash: Busy_timeout" show_status (I.Failed 1) (I.status c m);
-  check_eq "status bytes read: max_polls + 1 (the flash began a 4th)" show_int 4 !polls;
-  check_eq "SCK rises: 8 + 3 x 8" show_int 32 (List.length (rises (edges bn "sck")));
+  check_eq "status bytes read: max_polls (the flash began a 3rd)" show_int 3 !polls;
+  check_eq "SCK rises: 8 + 2 x 8" show_int 24 (List.length (rises (edges bn "sck")));
   check "CS# high again" (lvl bn "cs_n");
   I.write c m "length" (bits 16 0);
   I.start c m "fast_read_quad";

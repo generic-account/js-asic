@@ -1382,6 +1382,35 @@ let grid x cost drove next =
       | None -> ())
   | _ -> ()
 
+(* Whether condition [c] can end a wait on a fall of pin [p] ([falls p],
+   [is p low]; not inside a [stable]). *)
+let rec on_fall (p : Ir.pin) ~neg (c : Ir.expr) =
+  match c.e with
+  | Falls q -> q.pin_id = p.pin_id && not neg
+  | Is (q, l) -> q.pin_id = p.pin_id && (l = Low) <> neg
+  | Op ("~:", [ x ]) -> on_fall p ~neg:(not neg) x
+  | Op ("^:", l) -> List.exists (fun x -> on_fall p ~neg x || on_fall p ~neg:(not neg) x) l
+  | Op (_, l) -> List.exists (on_fall p ~neg) l
+  | _ -> false
+
+(* Whether a frame's first bit may be a [chars] start bit. *)
+let rec starts_chars = function
+  | [] -> false
+  | Chars _ :: _ -> true
+  | (Crc { over; _ } | Monitored { over; _ } | Arbitration { over; _ }) :: rest -> starts_chars (over @ rest)
+  | Branch (_, a, b) :: rest -> starts_chars (a @ rest) || starts_chars (b @ rest)
+  | n :: rest -> may_be_empty n && starts_chars rest
+
+(* A [wait] for [c] that can end on rx's fall takes it: a fresh [chars]
+   receive as the next timed step waits for the next fall (Lines: due), so
+   the character whose start bit that was is missed. *)
+let took_start c next =
+  match next with
+  | Some (Receive ({ rx = Some p; _ }, None, f)) when starts_chars f && on_fall p ~neg:false c ->
+      err "wait %s, then a receive of chars on %s: the wait takes the start bit's fall and the receive waits for the next one; let the receive wait for it (bound it with a machine ~on)"
+        (show c) p.pin_name
+  | _ -> ()
+
 (* The longest run of steps between two timed steps, and the costliest
    step; a build error where a transfer continuing a grid would start
    late. *)
@@ -1421,7 +1450,9 @@ let longest body =
         | Send (_, f) | Receive (_, None, f) -> transfer f
         | Receive (_, Some { else_ = e; _ }, f) -> transfer f; from ctx x (e @ k'); visit ctx k' e
         | Hold _ -> from ctx x k'
-        | Wait (_, _, _, e) -> from ctx x k'; from ctx x (e @ k'); visit ctx k' e
+        | Wait (c, _, _, e) ->
+            List.iter (fun (_, _, next) -> took_start c next) (runs ctx (0, 0) [] k');
+            from ctx x k'; from ctx x (e @ k'); visit ctx k' e
         | Branch (_, a, b) -> visit ctx k' a; visit ctx k' b
         | Machine { states = inner; on; _ } ->
             let ctx' = (inner, (states, k', []) :: outer) in
@@ -2178,6 +2209,18 @@ let uses_of (p : process) =
   in
   if conflict then
     err "process %s: its lanes groups share pins in orders no one row of consecutive local pins gives (isa.ml LN)" p.p_name;
+  (* a pin rests at its lines' idle (proto.mli Pins): one level for all *)
+  let idles =
+    List.concat_map
+      (fun (l : line) -> match l.tx with Some t -> List.map (fun (q : Ir.pin) -> (q, l.idle)) (members t) | None -> [])
+      u.lines
+  in
+  List.iter
+    (fun ((q : Ir.pin), lv) ->
+      if List.exists (fun ((q' : Ir.pin), lv') -> q'.pin_id = q.pin_id && lv' <> lv) idles then
+        err "process %s: %s is tx of lines with different ~idle, but rests at one level; give them one ~idle, or put them in separate processes"
+          p.p_name q.pin_name)
+    idles;
   (* a FIFO's one threshold (isa.ml channel THR0, or TR: a copy of a register) *)
   List.iter
     (fun ((ch : Ir.channel), _) ->

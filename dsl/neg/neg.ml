@@ -75,6 +75,16 @@ let () =
   ignore (proc "elapsed" [ wait ~elapsed:r ok; wait ~elapsed:v ok ]);
   expect_error "stuffed read without handler" (fun () -> proc "sr" [ receive line_ [ stuffed ~after:5 [ field v ] ] ]);
   expect_error "chars read without handler" (fun () -> proc "cr" [ receive line_ [ chars ~stop:1 [ field v ] ] ]);
+  (* A wait that can end on the start bit's fall takes it from a fresh chars receive. *)
+  let char_in = receive line_ [ chars ~stop:1 ~ok [ field v ] ] in
+  expect_error "chars after a wait for its fall" (fun () -> proc "cf" [ wait (falls rx |: ok); v := w; char_in ]);
+  expect_error "chars after a wait for low, by goto" (fun () ->
+      proc "cg" [ machine 0 (function 0 -> [ wait (~:(is rx high)); goto 1 ] | _ -> [ char_in ]) ]);
+  ignore (proc "chars waiting for its own fall" [ wait (is rx high); v := w; char_in ]);
+  (* A pin rests at its lines' one idle. *)
+  let low_idle = line ~tx:io ~idle:low (Timing.period (us 1)) and rel_idle = line ~tx:io (Timing.period (us 1)) in
+  expect_error "tx of lines with two idles" (fun () -> proc "ti" [ send low_idle [ field v ]; send rel_idle [ field v ] ]);
+  ignore (proc "tx of lines with one idle" [ send rel_idle [ field v ]; send (line ~tx:io (Timing.period (us 2))) [ field v ] ]);
   expect_error "stuffed read after arbitration" (fun () ->
       proc "ar" [ send line_ [ arbitration ~won:ok [ stuffed ~after:5 [ field v ] ] ] ]);
   expect_error "chars read by sender" (fun () ->

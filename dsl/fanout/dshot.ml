@@ -84,8 +84,11 @@ let%transaction run_bidir =
           [ next_word;
             send inverted inverted_frame;
             wait (falls esc) ~timeout:(us 60) ~else_:[ report No_answer (zero 12) ];
-            (* the first bit is the fall just seen: a transition *)
-            receive reply [ expect gnd ~else_:[ report Bad_code (zero 12) ]; field not_gcr ];
+            (* The first bit is the fall the wait just took: the fresh
+               receive starts from the level after it (proto.mli coding),
+               so that bit reads as no change, 1 (still low). Every bit
+               after it reads against the one before. *)
+            receive reply [ expect vdd ~else_:[ report Bad_code (zero 12) ]; field not_gcr ];
             n3 := nibble not_gcr.:[19, 15];
             n2 := nibble not_gcr.:[14, 10];
             n1 := nibble not_gcr.:[9, 5];
@@ -95,7 +98,12 @@ let%transaction run_bidir =
             report Good (n3.:[3, 0] @: n2.:[3, 0] @: n1.:[3, 0]) ]
       | Pause -> [ between_frames; goto Next ]) ]
 
-let%process esc_driver = [ run; run_bidir ]
+(* One process per mode: a pin rests at its lines' idle (proto.mli Pins),
+   low for plain DShot, released for bidirectional (high on the ESC's
+   pull-up, which the ESC reads as the inverted protocol's idle). An ESC
+   takes its mode at power-up, so it is fixed per placement. *)
+let%process esc_driver = [ run ]
+let%process esc_driver_bidir = [ run_bidir ]
 
 (* A quadcopter: four ESCs, each on its own engine. *)
 let%program quad =
@@ -104,3 +112,11 @@ let%program quad =
       place esc_driver [ esc => uio 1 ];
       place esc_driver [ esc => uio 2 ];
       place esc_driver [ esc => uio 3 ] ]
+
+(* The same with bidirectional DShot (eRPM telemetry for an RPM filter). *)
+let%program quad_bidir =
+  chip ~engines:Chip.[ times 4 mid ]
+    [ place esc_driver_bidir [ esc => uio 0 ];
+      place esc_driver_bidir [ esc => uio 1 ];
+      place esc_driver_bidir [ esc => uio 2 ];
+      place esc_driver_bidir [ esc => uio 3 ] ]

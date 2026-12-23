@@ -19,6 +19,7 @@ let fanout =
     ("dali", Dali.dali_board);
     ("dmx512", Dmx512.dmx512_board);
     ("dshot", Dshot.quad);
+    ("dshot_bidir", Dshot.quad_bidir);
     ("hdlc", Hdlc.hdlc_board);
     ("i2s_slave", I2s.i2s_slave_board);
     ("i2s_master", I2s.i2s_master_board);

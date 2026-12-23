@@ -156,7 +156,8 @@ val cycles_of : ?min:time -> t -> time
     holds until the next one, or until a transfer drives the pin. Pins
     {e rest} at reset and whenever a transaction ends, however it ends
     (also when the host stops it): a line's tx and a clock we drive are
-    idle (see Lines; an open-drain clock is released), any other output
+    idle (see Lines; an open-drain clock is released; the lines a pin is
+    tx of have one [~idle], a build error otherwise), any other output
     low, other pins released. *)
 
 type 'can pin
@@ -535,7 +536,7 @@ val chars :
     [else_]. Not inside or around a [stuffed], nor with [~ok] right after
     one alike (same parity and stop, no bit between on some path); the
     items must be whole characters (a run-time count must be a multiple
-    of 8, e.g. [n @: zero 3]). *)
+    of 8, e.g. [n @: zero 3]). A [wait] that can end on rx's fall right before a fresh [chars] receive takes its start bit: a build error (let the receive wait; bound it with a [machine ~on]). *)
 
 val by_receiver : ('s, 'e) item list -> ('s, 'e) item
 (** Driven by the receiver (an ACK slot). Not covered by an enclosing

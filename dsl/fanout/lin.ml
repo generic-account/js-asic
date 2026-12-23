@@ -89,7 +89,7 @@ type state =
   (* both *)
   | Listen | Byte | Check | Late
   (* commander *)
-  | Next | Respond | Slot_end
+  | Next | Respond
   (* responder *)
   | Idle | Asleep | Break | Pid | Publish
 
@@ -125,41 +125,47 @@ let listen ~exit state =
 
 (* The schedule table, one entry per frame slot, which the host
    pushes again and again:
-     bits 31..16: slot length in units of 64 cycles (about 1 us)
+     bits 31..16: slot length in units of 64 cycles (about 1 us), at least 1
      bit 10: classic checksum (a LIN 1.x frame)
      bit 9: we publish the response (its data: the next word of tx_data)
      bits 8..6: data bytes - 1
      bits 5..0: frame ID
-   A slot is timed from the start of its break. *)
+   A slot is timed from the start of its break: the next slot's entry and
+   data are made ready while the slot before runs out, so from its end to
+   the next break is the same short run every slot, whose cycles
+   ([slot_end]) the slot's length leaves out. *)
 let%from_host schedule = bits 32
 let%var entry = bits 32 and publish = bits 1 and slot_len = bits 22 and slot_on = bits 1
+
+(* From the cycle [wait] sees the slot over to the store into [slot_on]
+   that times the next one (the wait acts in the cycle after; the store's
+   own cycle). *)
+let slot_end = 2
 
 let commander = function
   | Next ->
       [ pop schedule ~into:entry;
-        slot_len := entry.:[31, 16] @: zero 6;
         pid := protect entry.:[5, 0];
         count := (gnd @: entry.:[8, 6]) +:. 1;
         publish := entry.:[9, 9];
         classic := entry.:[10, 10] |: diagnostic entry.:[5, 0];
         branch publish [ pop tx_data ~into:data; start_sum; add_data ];
         n := zero 4;
+        wait (stable slot_on ~for_:(cycles_of slot_len)) (* the slot before; at once if its frame overran it *);
         slot_on := vdd;
-        send lin [ monitored ~else_:[ report Bit_error; goto Slot_end ] header ];
+        slot_len := (entry.:[31, 16] @: zero 6) -:. slot_end;
+        send lin [ monitored ~else_:[ report Bit_error; goto Next ] header ];
         branch publish [ goto Respond ] ~else_:[ goto Listen ] ]
   | Respond (* no response space: the response continues the header's bit grid *) ->
-      [ send lin [ monitored ~else_:[ report Bit_error; goto Slot_end ] [ response ] ];
+      [ send lin [ monitored ~else_:[ report Bit_error; goto Next ] [ response ] ];
         n := count;
         report Sent;
-        goto Slot_end ]
-  | Slot_end ->
-      [ wait (stable slot_on ~for_:(cycles_of slot_len)) (* at once if the frame overran the slot *);
-        slot_on := gnd;
         goto Next ]
-  | s -> listen ~exit:Slot_end s
+  | s -> listen ~exit:Next s
 
+(* The first slot's wait (no slot before it) passes at once. *)
 let%transaction run_schedule =
-  [ bit_time := bit_cycles; slot_on := gnd; resp_on := gnd; machine Next ~on:[ (late, Late) ] commander ]
+  [ bit_time := bit_cycles; slot_len := zero 22; slot_on := vdd; resp_on := gnd; machine Next ~on:[ (late, Late) ] commander ]
 
 (* ---------------- Responder ---------------- *)
 

@@ -29,7 +29,8 @@ let spi = line ~tx:io0 ~rx:io1 clock
 let quad = line ~rx:(lanes [ io3; io2; io1; io0 ]) clock
 
 let%param dummy = bits 8 (* SFDP wait states, normally 8 *)
-let%param address = bits 24 and length = bits 16 (* bytes *) and max_polls = bits 16
+let%param address = bits 24 and length = bits 16 (* bytes *)
+let%param max_polls = bits 16 (* status bytes read before Busy_timeout; 0 reads one *)
 let%to_host data = bits 8 ~depth:64
 let%var left = bits 16 and status = bits 8 and polls = bits 16
 
@@ -73,7 +74,7 @@ let%transaction wait_ready =
       | Poll ->
           [ receive spi [ field status ];
             branch (~:(lsb status)) [ goto Ready ];
-            branch (polls ==:. 0) [ deselect; fail Busy_timeout ];
+            branch (polls <:. 2) [ deselect; fail Busy_timeout ];
             polls := polls -:. 1;
             hold (cycles 1);
             goto Poll ]

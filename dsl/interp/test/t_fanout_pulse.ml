@@ -521,17 +521,12 @@ let ps2_bench plan =
    the ACK: DATA low t_hold (5 us = 300) after the 11th fall, released t_hold
    after where the 12th fall would be (which the device does not make).
 
-   PROTOCOL BUG (ps2.ml, reported, not fixed): after the receive the path
-   goes Idle -> To_send, whose [wait (stable bus_idle | request_to_send)]
-   starts at its S2, the cycle the ACK's DATA is released (issue). The
-   device sees the wire 2 cycles late and its release reaches it 1 later,
-   so at the watch's start it still sees its own ACK low with CLK high:
-   [request_to_send] holds, and it goes to Request and clocks in a command
-   nobody sends: 0xFF (DATA released; parity 1 is right for 0xFF, stop 1),
-   pushes it, ACKs it, and does the same again, forever (until the PC
-   inhibits). The FA answer is never sent. The test pins this trace. *)
+   Then the device answers FA (Acknowledge): it waits until it sees its
+   ACK's DATA release (else, with CLK high, its own low would look like a
+   request to send), and for the bus idle 50 us, then sends FA as it sent
+   the key; the PC model reads it. *)
 let ps2 () =
-  print_endline "ps2: ps2_board vs a PC model: a key, then command ED (and the phantom request after its ACK)";
+  print_endline "ps2: ps2_board vs a PC model: a key, then command ED, answered FA";
   let bn, m = ps2_bench [ (100_000, 0xED, true) ] in
   let c = chip bn 0 and d = "keyboard_device" in
   ignore (I.push c d "keys" (bits 8 0x1C));
@@ -578,32 +573,34 @@ let ps2 () =
   (* the 11th rise is f11 + 2400; the 12th fall would be 2403 later *)
   check_eq "ED: ACK released t_hold after where the 12th fall would be" show_int (f11 + 2400 + 2403 + 300)
     (match ack_rise with Some (t, _) -> t | None -> -1);
-  check_eq "device: pushed ED first" show_hexes [ 0xED ] (List.filteri (fun i _ -> i = 0) (drain c d "commands"));
-  (* the bug: the release lands at r = f11 + 5103 (issue r - 1); the
-     To_send wait's S is r - 1 and sees DATA low (its own ACK) and CLK
-     high: Request: hold 20 us (1200), then the receive's first fall
-     (issue + 1) *)
+  (* the release is on the wire at r = f11 + 5103; from there the bus is
+     idle (CLK and DATA high), and the answer starts as the key did from
+     reset: 50 us of idle bus, then its first high phase and fall *)
   let r = f11 + 5103 in
+  let key_fall = List.hd falls in
   let next_fall = List.find_opt (fun (t, v) -> (not v) && t > r) ck in
-  Printf.printf "  (ED: 11th fall %d, ACK %d .. %d, the device's next CLK fall %s)\n" f11 (f11 + 300) r
-    (match next_fall with Some (t, _) -> string_of_int t | None -> "none");
-  check "PROTOCOL BUG pinned: the device clocks again by itself 20 us after its ACK's release (its own ACK seen as a request to send)"
-    (match next_fall with Some (t, _) -> t > r + 1200 && t <= r + 1210 | None -> false);
+  Printf.printf "  (ED: 11th fall %d, ACK %d .. %d, the device's next CLK fall %s; the key's first fall %d after reset)\n" f11 (f11 + 300) r
+    (match next_fall with Some (t, _) -> string_of_int t | None -> "none") key_fall;
+  check "the answer's first fall as the key's, from the ACK's release (+ 0..10: the release seen 3 late)"
+    (match next_fall with Some (t, _) -> t - r >= key_fall && t - r <= key_fall + 10 | None -> false);
   run_fast bn 100_000;
-  check "PROTOCOL BUG pinned: it takes phantom FF commands, and never answers FA"
-    (List.for_all (fun x -> x = 0xFF) (drain c d "commands") && not (List.exists (fun (v, _, _) -> v = 0xFA) m.got))
+  check_eq "device: pushed ED only (no request after its own ACK)" show_hexes [ 0xED ] (drain c d "commands");
+  check_eq "PC got 1C, then FA (Acknowledge)" show_hexes [ 0x1C; 0xFA ] (List.map (fun (v, _, _) -> v) (List.rev m.got));
+  check "FA's odd parity, start 0, stop 1" (List.for_all (fun (_, p, f) -> p && f) m.got);
+  check_eq "one ACK" show_int 1 (List.length m.acks)
 
-(* A command with a bad parity bit: the device does not push it (it would
-   answer FE; the phantom request above takes over first). *)
+(* A command with a bad parity bit: the device does not push it, and
+   answers FE (Resend). *)
 let ps2_bad_parity () =
-  print_endline "ps2: a command with a bad parity bit is not taken";
+  print_endline "ps2: a command with a bad parity bit is not taken: Resend";
   let bn, m = ps2_bench [ (10_000, 0x55, false) ] in
   let c = chip bn 0 and d = "keyboard_device" in
   I.start c d "serve";
-  run_fast bn 80_000;
+  run_fast bn 150_000;
   check_eq "PC saw the ACK" show_int 1 (List.length m.acks);
-  let cmds = drain c d "commands" in
-  check_eq "0x55 not pushed (then only phantom FF requests)" show_bool true (not (List.mem 0x55 cmds) && List.for_all (fun x -> x = 0xFF) cmds)
+  check_eq "nothing pushed" show_hexes [] (drain c d "commands");
+  check_eq "PC got FE (Resend), its parity good" (fun l -> show_hexes (List.map fst l)) [ (0xFE, true) ]
+    (List.map (fun (v, p, f) -> (v, p && f)) (List.rev m.got))
 
 (* The PC inhibits (holds CLK low) in the middle of a key's frame: the
    device stops (its [inhibited] ~on after 60 us low) and sends the key

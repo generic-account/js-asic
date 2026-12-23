@@ -6,6 +6,7 @@ let programs = [
   Dali.dali_board;
   Dmx512.dmx512_board;
   Dshot.quad;
+  Dshot.quad_bidir;
   Hdlc.hdlc_board;
   I2s.i2s_slave_board;
   I2s.i2s_master_board;
