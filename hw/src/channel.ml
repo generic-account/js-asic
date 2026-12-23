@@ -30,7 +30,8 @@
                 word (overflow; its other entries are ignored).
      level      whole words held (not removed; taken ones count);
                 available: not taken; room: depth - level - (1 while a
-                word is being written). [has_data o ~words], [has_room o
+                word is being written). [has_data o ~words] (level >=
+                words: taken, uncommitted words count) and [has_room o
                 ~words] are the language's tests. A word counts, and can
                 be read, from the cycle after its last entry: all at once.
    To_host takes at the host's reads: there level = available.
@@ -187,7 +188,7 @@ module Make (C : Config) = struct
     uresize n w >=: uresize words w
   ;;
 
-  let has_data (o : _ O.t) ~words = enough o.available words
+  let has_data (o : _ O.t) ~words = enough o.level words
   let has_room (o : _ O.t) ~words = enough o.room words
   let counter n = Int.max 1 (num_bits_to_represent (n - 1))
 

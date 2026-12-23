@@ -44,7 +44,8 @@
     and distinct sets of them armed at once (the machines with [~on] around
     a step; none is one), lines, step-timer and [~elapsed] bits, CRC width
     and configurations (parity aside), FIFOs and their 16-bit entries,
-    program words, pins, register words of run-time line lengths, item
+    program words, pins, copy words (of run-time line lengths, [stable]
+    lengths and [~words] that are vars), item
     contexts (a line and the regions around an item, with their [~else_]
     and [~ok]; adjacent regions of a kind differ), and transactions. A
     process that fits no class is a build error; [program] places each on
@@ -53,7 +54,8 @@
     [Chip] too, from the engine's instruction set (hw/src/isa.ml), each
     stated where its topic is: [~elapsed], [log_shift], [mux], [:=] and
     [pop] into a concatenation, temps (Time), [lanes], counts ([~bits],
-    [skip], [~words]), a line's run-time lengths, [Timing], [crc],
+    [skip], [~words], [cycles_of], [~within]: 2 bits or more if run-time),
+    a line's run-time lengths, [Timing], [crc],
     [stuffed], [chars],
     [stream ~count], [~hunt] and [~within], FIFO thresholds, frame
     buffers, a [crc]'s line, and a [machine] with [~on] right after itself.
@@ -75,9 +77,9 @@ type width
 
 val bits : ?depth:int -> int -> width
 (** [bits 8 ~depth:1514]: a host FIFO of 1514 words (default: what fits 16
-    entries of 16 bits). Up to 16 entries a word takes whole ones (a 99-bit
-    word 7); deeper (a frame buffer: Host FIFOs), two words of at most 8
-    bits share one. *)
+    entries of 16 bits, at least 1). A word takes whole entries (a 99-bit
+    word 7); in a frame buffer (Host FIFOs) two words of at most 8 bits
+    share one. *)
 
 (** {1 Time} Exact counts of 60 MHz cycles ([ns] rounds up; a fraction of
     a bit rounds down). A pin is seen 2 cycles late (synchronisers), and a
@@ -99,12 +101,13 @@ val bits : ?depth:int -> int -> width
       concatenation, 1 per piece: a part's bits that land in one 16-bit
       word of the result, none for a part of 0s ([a @: b @: c] of bytes
       is 3, [zero 8 @: a] 1); an n-way [mux], n - 1 per 16 bits, and 1
-      more if its selector is not a 1-bit var (or its [~:]); a [mux2] on a
-      1-bit var whose arm for the var's 0 is a constant other than 0, 1
-      more per 16 bits of that constant that are not 0, unless [:=] stores
-      the mux into one var; a select, 1 per 16 bits selected; [log_shift],
-      1 per 16 bits, and 1 more unless its amount is computed (an
-      operator) or a var of 2 bits or more; a [mux2] on a 1-bit var with
+      more if its selector is not a 1-bit var (or its [~:]); constants to
+      load, unless [:=] stores the mux into one var: a [mux2] of two
+      constants on a 1-bit var, 1 per 16 bits where both are not 0, a mux
+      on a wider selector, 1 per 16 bits above the low ones where case 0 is
+      not 0; a select, 1 per 16 bits selected; [log_shift], 1 per 16 bits,
+      and 1 more unless its amount is computed (an operator, not of a
+      1-bit result) or a var of 2 bits or more; a [mux2] on a 1-bit var with
       a constant arm that needs no load and a [~:] var as the other, 1
       more per 16 bits; [~:], 0, but 1 per 16 bits on a var read in place
       (a timed length, [~bits], [~words], [skip], [~within], a line's
@@ -120,10 +123,11 @@ val bits : ?depth:int -> int -> width
       holds the first; a sent [field] holds its whole value, a [push] a
       word, a [branch] its condition's flag.
     A timed step's run-time lengths, the [stable]s and [~words] it watches
-    and its first bit's work (Lines) cost as expressions at the end of the run
-    before it, and a [receive] with a [stream ~until] 1 more there; a run-time [stable] length or [~words] that is a var (or its
-    [~:]) costs 1 per 16 bits, to store it, and one of more than 16 bits
-    computed with [+:] or [-:] 1 more (also in a [branch] or an [~on]). A run's [drive]s land together as it ends (a pin driven
+    (nested ones too) and its first bit's work (Lines) cost as expressions
+    at the end of the run before it, and a [receive] with a counted
+    [stream] 1 more there; a run-time [stable] length or [~words] that is
+    a var is copied (none), an expression costs its ops into a register
+    of its own (also in a [branch] or an [~on]). A run's [drive]s land together as it ends (a pin driven
     twice in one run is a build error), but not before the transfer
     before it releases (Lines); the next timed step, or the transaction's
     end, starts then. [summary] shows each process's longest run and
@@ -145,7 +149,8 @@ val cycles_of : ?min:time -> t -> time
 (** A run-time length, e.g. a baud divisor, taken when the step or
     transfer that uses it starts; less than [min] (a constant), or than
     the length's own minimum, counts as that. A build check (Lines: due)
-    that needs a length without [min] is a build error. *)
+    that needs a length without [min] is a build error. Not of a 1-bit
+    value. *)
 
 (** {1 Pins and levels} A pin's type lists what it can do. A [drive]
     holds until the next one, or until a transfer drives the pin. Pins
@@ -171,10 +176,13 @@ val released : [> `Released ] level
 val lanes : 'c pin list -> 'c pin
 (** Several pins as one, first listed first, for a line that moves a bit
     on each per bit time (Quad SPI: [lanes [ io3; io2; io1; io0 ]]), at
-    most [Chip.lanes]. Not in [drive] or a condition. Each item on its line
-    is a whole number of bit times (a multiple of the pins in bits, a
-    [crc]'s width too); a process's lanes are the same pins in the same
-    order, or share none (the engine takes them as consecutive pins). *)
+    most [Chip.lanes], each once. Not in [drive] or a condition. A line's
+    tx and rx lanes have as many pins. Each part of an item on its line (a
+    var of a concatenation, a stream word, a [crc]'s width) is a whole
+    number of bit times, and one over 16 bits starts its 16-bit words on
+    one; no parity, [stuffed], [chars] or [~hunt] there. In a process each
+    pin follows at most one pin and is followed by at most one, with no
+    cycle (the engine takes them as consecutive pins). *)
 
 (** {1 Conditions} 1-bit expressions; combine with [&:], [|:], [~:].
 
@@ -201,7 +209,9 @@ val stable : t -> for_:time -> t
 (** Has held without a break for the last [for_] (false until [for_] has
     passed since reset; transactions do not restart it). A store into a
     var it watches restarts it, even of the value the var has: [v := vdd]
-    restarts [stable v]. A run-time [for_] has no [min]. *)
+    restarts [stable v]. A run-time [for_] has no [min]; a var is
+    followed, an expression is worked out as its step starts, so a store into one of its vars while an [~on] watches it, or a frame
+    reading into one while its [~until] does, is a build error. *)
 
 (** {1 Host FIFOs} [push] into a full FIFO drops the word and sets the
     FIFO's overflow flag. A [stream] without [~else_] that finds no word
@@ -209,22 +219,26 @@ val stable : t -> for_:time -> t
     no room drops the word and sets the overflow flag. The flags stay set
     until the host clears them.
 
-    A FIFO of at most [Chip.fifo_entries] whole entries is a flop FIFO: a
-    [stream] from it sends its front word only ([~words:1], once a
-    frame). Deeper is a frame buffer: words of at most [Chip.fb_word_bits]
-    bits, of at least [Chip.fb_spacing] cycles on a line, and its takes,
-    [pop]s (one per var or flag) and [push]es go [Chip.fb_spacing] cycles
-    apart (counting a take at a send's first bit as the send starts, a
-    push at a frame's last bit, and a cut-off run's last cycle): a build
-    error otherwise. *)
+    A FIFO of 2 words or more in at most [Chip.fifo_entries] entries is a
+    flop FIFO. Any other is a frame buffer, of words of at most
+    [Chip.fb_word_bits] bits, k entries each: a take (a stream word, a
+    [pop]'s last word) and a [pop]'s read come k cycles or more after the
+    take before, and it is busy (a take and the k - 1 cycles after, a
+    pushed entry: one a cycle) at most [Chip.fb_busy] cycles running,
+    counting a send's first takes as it starts, a frame's last push in
+    its last cycle, and a take in the cycle before a run that follows a
+    cut-off or an [~else_];
+    a stream word has more than k cycles on the line: a build error
+    otherwise. A reader's [stream] (or [~into]) pushes words of at most
+    [Chip.pushed_bits] bits. *)
 
 type +'dir channel
 
 val has_data : ?words:t -> [ `From_host ] channel -> t
-(** Holds at least [words] (default 1) whole words not yet removed. A
-    FIFO has one threshold besides 1: one constant [words] in a process,
-    or run-time ones, one per watched condition, and none other inside a
-    [machine] whose [~on] watches one (also for [has_room]). *)
+(** Holds at least [words] (default 1) whole words not yet removed (taken
+    words count until the frame ends). A FIFO has one [words] besides 1
+    in a process (also for [has_room]): a constant, or a run-time one of
+    2 to [Chip.threshold_bits] bits. *)
 
 val has_room : ?words:t -> [ `To_host ] channel -> t
 (** Can take [words] (default 1) more whole words without dropping one. *)
@@ -263,9 +277,10 @@ type no_machine
       the last. A transfer that drives tx or a clock in its last bit
       {e releases} them at the change of the bit that would follow (our
       clock: at that bit's first edge, which it then does not make; the
-      other side's clock: if it makes one, in SPI modes 1 and 3 it does
-      not, and only a cut-off releases); any other, as it ends. A [drive]
-      landing in the cycle of a release wins.
+      other side's clock: if it makes one; in SPI modes 1 and 3 it does
+      not, and tx releases as the next timed step that does not continue
+      the grid starts, or the transaction ends); any other, as it ends. A
+      [drive] landing in the cycle of a release wins.
     - {b Grid.} A transfer on the same line (same pins, timing, idle,
       bit order and coding) as the transfer before, with only a run
       between and that one not cut off, {e continues its grid}: its
@@ -282,7 +297,8 @@ type no_machine
       error otherwise. The work of one gap adds up: every test between
       the two bits, the bit's own item's, and 1 for each item before it
       in the gap that may have no bits (a run-time count that may be 0),
-      unless nothing comes between that item and the bit before it. A [chars] start bit is never due for its sender
+      unless nothing comes between that item and the bit before it; with
+      no work, the bit before must be read (Pin time) by then. A [chars] start bit is never due for its sender
       (tx idles until it is ready); its reader must be waiting for its
       fall, so it is due at its change. Nothing else can be late.
     - {b Pin time.} Every read is where the wire sees it. Where this
@@ -316,7 +332,7 @@ type no_machine
       On an open-drain clock high is released, and the high phase starts
       when the clock reads high (a target stretches it; at least 3 cycles
       after the release) and ends early if someone else pulls it low
-      (controllers synchronise).
+      (controllers synchronise); the low phase then counts from that fall.
     - [clocked_by]: read at the [sample] edge; tx changes [t_hold] after
       the other, the change edge. Fresh, the first bit changes [t_hold]
       after the last change edge if the clock still has the level it
@@ -348,8 +364,8 @@ module Timing : sig
 
   val clocked :
     sample:edge -> ?idle:[< `Low | `High ] level -> t_low:time -> t_high:time -> ?t_hold:time -> [> `Low ] pin -> timing
-  (** [t_hold] defaults to 0, and is a constant, less than the first phase
-      and 2^[Chip.hold_bits]. *)
+  (** [t_hold] defaults to 0, and is a constant, less than the first
+      phase's shortest (a run-time one's [~min]) and 2^[Chip.hold_bits]. *)
 
   val clocked_by : ?t_hold:time -> min_period:time -> sample:edge -> [> `Read ] pin -> timing
   (** [min_period], a constant: the other side's shortest period. The
@@ -437,9 +453,10 @@ val field : ?bits:t -> ?into:t -> t -> ('s, 'e) item
 (** With [~bits:n], only the first n bits (in wire order) go on the wire
     (a larger n means all of them); a reader zeroes the rest. A count the
     bit unit reads ([~bits], [skip], [stream ~words]) is a constant less
-    than 2^[Chip.word_bits], or one register (at most [Chip.word_bits]
-    bits). [~into] has [x]'s parts, of the same widths (each part is read
-    into its twin); see Lines. *)
+    than 2^[Chip.word_bits], or one register (2 to [Chip.word_bits] bits).
+    A constant [~bits] under [x]'s width is less than 255 and its width
+    (than [Chip.constant_count] over 255 bits). [~into] has [x]'s parts,
+    of the same widths (each part is read into its twin); see Lines. *)
 
 val expect : else_:('s, 'e) step list -> t -> ('s, 'e) item
 val reserved : t -> ('s, 'e) item
@@ -468,9 +485,10 @@ val stream :
     [into]; before, none.
 
     A reader with [~count] instead of [~words] reads words until [~until]
-    holds (tested from the start of the receive, also during a [~hunt])
-    or an [~else_] around it ends the transfer (HDLC's closing flag is a
-    stuffing error); a partial last word is dropped. Ended by [~until],
+    holds (tested from the start of the receive, also during a [~hunt];
+    true at the start, it ends at once) or an [~else_] around it ends the
+    transfer (HDLC's closing flag is a stuffing error); a partial last
+    word is dropped. Ended by [~until],
     the transfer's last cycle is the one after the engine sees it (a read
     due then does not happen).
     Such a stream is the last item of its frame (inside any [crc] or
@@ -484,7 +502,8 @@ val crc :
 (** The items, then their CRC. For each bit [b] in wire order:
     [f = b xor reg[width-1]; reg = (reg << 1) xor (f ? poly : 0)], from
     [reg = init]; the CRC sent is [reg xor xor_out], x^(width-1) first.
-    [poly] is odd (its x^0 term set).
+    [poly] is odd (its x^0 term set) where the items end in a [stream
+    ~count].
     The side that reads it stores whether it matched into the 1-bit var
     [ok] (needed there); test it with [branch]. A line with a [crc] has
     at least [Chip.crc_cycles] cycles a bit per lane. Parity is [~width:1 ~poly:1] (even;
@@ -492,15 +511,17 @@ val crc :
     is the last [width] bits of the whole words read (pushed and counted
     like the rest); fewer than [width] bits do not match. Around a
     [stuffed] or [chars], it covers the data bits only, not the added
-    ones. A [crc] wider than 1 bit may not be inside another (a parity
-    may): an engine runs one at a time. *)
+    ones. A [crc] may not be inside another of its kind (a parity may be
+    inside a wider one, and the reverse): an engine runs one of each at a
+    time. *)
 
 val stuffed : ?value:t -> ?else_:('s, 'e) step list -> after:int -> ('s, 'e) item list -> ('s, 'e) item
 (** A complement bit after [after] (1 to [Chip.stuff_after]) equal bits
     (of [value] only, if given, a constant: HDLC [~value:vdd ~after:5],
     USB [~after:6]), also after the region's last bit; it starts the next run. The reader drops it and runs [else_]
     (needed there) on [after + 1] equal bits. Not around another
-    [stuffed], a [chars], a [skip] or a [by_receiver]. *)
+    [stuffed], a [chars], a [skip] or a [by_receiver]; not right after one
+    alike (same [after] and [value], no bit between on some path). *)
 
 val chars :
   ?parity:[ `Even | `Odd ] -> ?ok:t -> ?else_:('s, 'e) step list -> stop:int -> ('s, 'e) item list -> ('s, 'e) item
@@ -511,9 +532,10 @@ val chars :
     reader stores into the 1-bit var [ok] whether every character's
     parity and stop bits were good; a stop bit read as 0 runs [else_],
     and so does a wrong parity without [ok]. The reader needs [ok] or
-    [else_]. Not inside or around a [stuffed]; the items must be whole
-    characters (a run-time count must be a multiple of 8, e.g. [n @:
-    zero 3]). *)
+    [else_]. Not inside or around a [stuffed], nor with [~ok] right after
+    one alike (same parity and stop, no bit between on some path); the
+    items must be whole characters (a run-time count must be a multiple
+    of 8, e.g. [n @: zero 3]). *)
 
 val by_receiver : ('s, 'e) item list -> ('s, 'e) item
 (** Driven by the receiver (an ACK slot). Not covered by an enclosing
@@ -531,7 +553,8 @@ val arbitration : won:t -> ('s, 'e) item list -> ('s, 'e) item
     the frame ends as a receive does. So such a frame must also be valid
     as a received frame. The 1-bit var [won] gets 1 when a send starts and
     0 at the bit where it loses, and 0 when a receive starts. At most one
-    per frame. *)
+    per frame; no [field ~into] inside (after a loss a field is read into
+    itself). *)
 
 (** {1 Items and steps} *)
 
@@ -667,7 +690,8 @@ val chip : ?engines:Chip.chip -> ?copies:copy list -> instance list -> chip
 type needs = Chip.engine_class
 (** What a process asks of an engine, in a class's terms (named for the
     process; program words are an estimate until the microcode compiler:
-    a piece of 4 or more words met again is called code, one level) *)
+    a piece of 4 or more words met again is called code, one level, if it
+    follows a word or does not start with a branch, [goto] or [fail]) *)
 
 val needs : process -> needs
 

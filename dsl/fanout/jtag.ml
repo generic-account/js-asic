@@ -47,7 +47,7 @@ let back_to_idle = of_int ~width:2 0b10 (* Exit1 -> Update, Update -> Run-Test/I
 
 (* Only the last bit leaves Shift-IR/DR. TMS rises with that bit. Its TDI
    bit is picked before the first send: the steps between the two sends
-   have one TCK phase and t_hold. *)
+   have the high phase after the last read (less 3: pin time). *)
 let final_byte =
   seq
     [ last := left.:[2, 0] -:. 1;

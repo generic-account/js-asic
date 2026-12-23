@@ -71,9 +71,12 @@ let%var won = bits 1
 let release_scl = seq [ drive scl released; wait (is scl high) ~timeout:(ms 25) ~else_:[ fail Stretch_timeout ] ]
 let start_condition = seq [ drive sda low; hold t_hd_sta; drive scl low ]
 
+(* SDA falls t_hd_dat after SCL's fall (the release that ends the last
+   bit), as a data change does: never with SCL high. *)
 let stop =
   seq
-    [ drive sda low;
+    [ hold t_hd_dat;
+      drive sda low;
       hold t_low;
       release_scl;
       hold t_su_sto;

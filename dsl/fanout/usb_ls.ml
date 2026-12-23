@@ -35,6 +35,10 @@ let bit_times n = cycles (40 * n)
 let se0 = is dp low &: is dm low
 let idle_j = is dm high &: is dp low
 
+(* 7.1.4.1: a receiver takes SE0 only once it has held 210 ns (the pins
+   are synchronised apart, so a J-K change can look like a 1-cycle SE0). *)
+let se0_seen = stable se0 ~for_:(ns 210)
+
 (* 7.1.7.5: a device sees reset after SE0 for more than 2.5 us; a
    keep-alive (11.8.4.1, an EOP every 1 ms) is only 2 bits of SE0.
    7.1.7.6: 3 ms of idle J is suspend. A keep-alive breaks the J, so
@@ -121,7 +125,7 @@ let respond p = seq [ hold (bit_times 2); send_packet (handshake p); goto Idle ]
 (* A packet's EOP: SE0, then J. Anything else: wait for the bus to settle. *)
 let end_of_packet =
   seq
-    [ wait se0 ~timeout:(bit_times 3) ~else_:[ goto Ignore ];
+    [ wait se0_seen ~timeout:(bit_times 3) ~else_:[ goto Ignore ];
       wait (~:se0) ~timeout:(bit_times 3) ~else_:[ goto Ignore ] ]
 
 (* The host sends a packet within 7.5 bit times of the last; we wait up
@@ -173,12 +177,12 @@ let device = function
         branch (pid_is in_) [ goto In ];
         goto Ignore ]
   | Ignore (* a packet not for us, or broken: wait for its EOP *) ->
-      [ wait se0 ~timeout:(us 100) ~else_:[ goto Idle ]; wait (~:se0); goto Idle ]
+      [ wait se0_seen ~timeout:(us 100) ~else_:[ goto Idle ]; wait (~:se0); goto Idle ]
   | Data (* the DATA0/1 packet after SETUP or OUT (8.5.2, 8.5.3), up to its EOP *) ->
       [ next_packet;
         receive usb ~hunt:sync_end
           [ stuffing ~else_:[ good := gnd; goto Data_end ]
-              [ field pid; crc16 ~ok:crc_ok [ stream out_bytes ~until:se0 ~count:out_count ] ] ];
+              [ field pid; crc16 ~ok:crc_ok [ stream out_bytes ~until:se0_seen ~count:out_count ] ] ];
         good := crc_ok &: pid_ok &: is_data;
         wait (~:se0) ~timeout:(bit_times 3) ~else_:[ good := gnd ];
         goto Data_end ]
@@ -198,7 +202,7 @@ let device = function
         branch (toggle_bit ==: ep0_out_toggle) [ ep0_out_toggle := ~:ep0_out_toggle ];
         respond ack ]
   | Busy (* 8.4.5: no room for OUT data: let it pass, then NAK *) ->
-      [ next_packet; wait se0 ~timeout:(us 100) ~else_:[ goto Idle ]; wait (~:se0); respond nak ]
+      [ next_packet; wait se0_seen ~timeout:(us 100) ~else_:[ goto Idle ]; wait (~:se0); respond nak ]
   | In ->
       [ branch (endp ==:. 0) [ goto In0 ];
         branch (endp ==:. 1) [ goto In1 ];
@@ -233,4 +237,5 @@ let%transaction serve = [ machine Idle ~on:[ (bus_reset, Reset); (suspend, Suspe
 let%process usb_device = [ serve ]
 
 let%program usb_ls_board =
-  chip ~copies:[ copy (uio 0) ~from:(uio 1) ~inverted:true ] [ place usb_device [ dp => uio 0; dm => uio 1 ] ]
+  (* about 280 program words: a full engine *)
+  chip ~engines:Chip.[ full ] ~copies:[ copy (uio 0) ~from:(uio 1) ~inverted:true ] [ place usb_device [ dp => uio 0; dm => uio 1 ] ]

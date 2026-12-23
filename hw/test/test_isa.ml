@@ -41,7 +41,7 @@ let%expect_test "layout: field positions (std, the default)" =
     IMM sel      op[47:44] dl[43:41] inf[40:40] imm[15:0] a[21:16] d[27:22] inv[28:28] w[32:29]
     IMM push     op[47:44] dl[43:41] inf[40:40] imm[15:0] ch[18:16] j[22:19] last[23:23]
     TIMED        c[7:0] ts[8:8] to[35:9] e[41:36] ew[46:42] cont[47:47]
-    ITEM data    kind[47:45] rc[44:42] rx[41:41] hs[40:40] st[39:38] r[5:0] fl[6:6] len[14:7] x[20:15] ct[21:21] into[27:22] inv[28:28]
+    ITEM data    kind[47:45] rc[44:42] rx[41:41] hs[40:40] st[39:38] r[5:0] fl[6:6] len[14:7] x[20:15] n[28:21] ct[29:29] into[35:30] inv[36:36]
     ITEM const   kind[47:45] rc[44:42] rx[41:41] hs[40:40] st[39:38] value[15:0] len[19:16] reps[27:20] expect[28:28]
     ITEM skip    kind[47:45] rc[44:42] rx[41:41] hs[40:40] st[39:38] x[5:0] n[21:6]
     ITEM stream  kind[47:45] rc[44:42] rx[41:41] hs[40:40] st[39:38] ch[2:0] else[3:3] x[9:4] n[25:10] into_en[26:26] into[29:27]
@@ -75,7 +75,7 @@ let%expect_test "layout: field positions (full)" =
     IMM sel      op[46:43] dl[42:40] inf[39:39] imm[15:0] a[21:16] d[27:22] inv[28:28] w[32:29]
     IMM push     op[46:43] dl[42:40] inf[39:39] imm[15:0] ch[18:16] j[22:19] last[23:23]
     TIMED        c[7:0] ts[8:8] to[34:9] e[40:35] ew[45:41] cont[46:46]
-    ITEM data    kind[46:44] rc[43:41] rx[40:40] hs[39:39] st[38:37] r[5:0] fl[6:6] len[14:7] x[20:15] ct[21:21] into[27:22] inv[28:28]
+    ITEM data    kind[46:44] rc[43:41] rx[40:40] hs[39:39] st[38:37] r[5:0] fl[6:6] len[14:7] x[20:15] n[28:21] ct[29:29] into[35:30] inv[36:36]
     ITEM const   kind[46:44] rc[43:41] rx[40:40] hs[39:39] st[38:37] value[15:0] len[19:16] reps[27:20] expect[28:28]
     ITEM skip    kind[46:44] rc[43:41] rx[40:40] hs[39:39] st[38:37] x[5:0] n[21:6]
     ITEM stream  kind[46:44] rc[43:41] rx[40:40] hs[39:39] st[38:37] ch[2:0] else[3:3] x[9:4] n[25:10] into_en[26:26] into[29:27]
@@ -99,43 +99,43 @@ let report (c : cls) =
 let%expect_test "class tiny fits" =
   report tiny;
   [%expect {|
-    tiny: reg_bits 5 (12 RF + 7 specials), flag_bits 6 (34 flags), cond_bits 7, pc_bits 8, mid_bits 2 (3 sets)
-      head 15, TIMED to 30 (floor 24), free bits <= 2: TIMED 0
+    tiny: reg_bits 4 (12 RF + 2 specials), flag_bits 6 (34 flags), cond_bits 7, pc_bits 8, mid_bits 2 (3 sets)
+      head 15, TIMED to 31 (floor 26), free bits <= 2: TIMED 0
     |}]
 
 let%expect_test "class mid fits" =
   report mid;
   [%expect {|
-    mid: reg_bits 6 (24 RF + 11 specials), flag_bits 6 (34 flags), cond_bits 8, pc_bits 8, mid_bits 3 (7 sets)
-      head 16, TIMED to 27 (floor 20), free bits <= 2: TIMED 0, ITEM hunt 2
+    mid: reg_bits 5 (24 RF + 2 specials), flag_bits 6 (34 flags), cond_bits 8, pc_bits 8, mid_bits 3 (7 sets)
+      head 16, TIMED to 28 (floor 22), free bits <= 2: TIMED 0, ITEM data 2
     |}]
 
 let%expect_test "class std fits" =
   report std;
   [%expect {|
-    std: reg_bits 6 (32 RF + 14 specials), flag_bits 6 (34 flags), cond_bits 8, pc_bits 8, mid_bits 3 (7 sets)
-      head 16, TIMED to 27 (floor 20), free bits <= 2: TIMED 0, ITEM hunt 2
+    std: reg_bits 6 (32 RF + 2 specials), flag_bits 6 (34 flags), cond_bits 8, pc_bits 8, mid_bits 3 (7 sets)
+      head 16, TIMED to 27 (floor 20), free bits <= 2: TIMED 0, ITEM data 1, ITEM hunt 2
     |}]
 
 let%expect_test "class full fits" =
   report full;
   [%expect {|
-    full: reg_bits 6 (48 RF + 15 specials), flag_bits 6 (34 flags), cond_bits 8, pc_bits 9, mid_bits 3 (7 sets)
-      head 17, TIMED to 26 (floor 19), free bits <= 2: TIMED 0, ITEM hunt 1, IMM mux 2
+    full: reg_bits 6 (48 RF + 2 specials), flag_bits 6 (34 flags), cond_bits 8, pc_bits 9, mid_bits 3 (7 sets)
+      head 17, TIMED to 26 (floor 19), free bits <= 2: ITEM data 0, TIMED 0, ITEM hunt 1, IMM mux 2
     |}]
 
 let%expect_test "no two fields overlap; a word too full is caught" =
   let count p = List.length (List.concat_map (overlaps p) all_shapes) in
   List.iter (fun (c : cls) -> printf "%s: %d layouts, %d problems\n" c.name (List.length all_shapes) (count (of_class c))) classes;
   (try check_params { (of_class full) with pc_bits = 11 } with Invalid_argument m -> printf "full, pc_bits 11: %s\n" m);
-  (try check_params { (of_class full) with rf_words = 50 } with Invalid_argument m -> printf "full, rf_words 50: %s\n" m);
+  (try check_params { (of_class full) with rf_words = 63 } with Invalid_argument m -> printf "full, rf_words 63: %s\n" m);
   [%expect {|
     tiny: 28 layouts, 0 problems
     mid: 28 layouts, 0 problems
     std: 28 layouts, 0 problems
     full: 28 layouts, 0 problems
-    full, pc_bits 11: layout: ITEM hunt: st overlaps n
-    full, rf_words 50: rf_words 50 + 15 specials: more than 6-bit registers hold
+    full, pc_bits 11: layout: ITEM data: st overlaps into; ITEM data: st overlaps inv; ITEM hunt: st overlaps n
+    full, rf_words 63: rf_words 63 + 2 specials: more than 6-bit registers hold
     |}]
 
 let r i = R i
@@ -161,10 +161,7 @@ let words =
     (* RUN ops *)
     run (Add { d = r 3; a = r 3; b = Zero; w = 8; cin = C1; inv_a = false; inv_b = false }) ~dl:1;
     run (Add { d = r 31; a = r 0; b = r 1; w = 16; cin = Cy; inv_a = true; inv_b = true }) ~inf:true;
-    run (Add { d = Thr 5; a = r 2; b = Zero; w = 16; cin = C1; inv_a = false; inv_b = false });
     run (Logic { d = Pr; a = r 5; b = Zero; w = 5; lut = 0b1100 });
-    run (Logic { d = Slh; a = r 6; b = Zero; w = 16; lut = 0b1100 });
-    run (Logic { d = Sl 4; a = r 5; b = Zero; w = 16; lut = 0b1100 });
     run (Cmp { f = None; a = r 2; b = r 4; kind = Lt; neg = false; inv_b = true; chain = false; w = 16 });
     run (Cmp { f = Some 31; a = r 3; b = r 5; kind = Lt; neg = true; inv_b = true; chain = true; w = 8 }) ~dl:1 ~c:(c (Flag 31)) ~head:(h ~nx:Br ~t:40 ());
     run (Fsh { d = r 7; a = Zero; k = 13; lo = 3; w = 16; accum = true; inv = false });
@@ -196,9 +193,12 @@ let words =
     timed { c = c (Falls 1); len = From { r = r 30; two = true; floor = (1 lsl 18) - 1 }; elapsed = Some (r 28, 24); cont = false } ~head:(h ~nx:Br ~t:7 ());
     timed { c = c ~inv:true (Slot 2); len = Cycles 1; elapsed = None; cont = true } ~head:(h ~nx:Ret ~t:7 ());
     timed { c = c True; len = From { r = r 0; two = false; floor = 1 }; elapsed = Some (r 1, 16); cont = false } ~head:(h ~nx:Seq ~mid:2 ());
+    timed { c = none; len = Cycles 3; elapsed = None; cont = false } ~head:(h ~nx:Call ~t:60 ());
     (* ITEMs *)
     item (Data { src = Reg (r 2); len = 11; count = All; into = None; inv = false }) ~st:Send ~rc:7 ~head:(h ~nx:Seq ~mid:1 ());
     item (Data { src = Reg (r 4); len = 64; count = Upto (r 23); into = None; inv = false }) ~hs:true;
+    item (Data { src = Reg (r 6); len = 16; count = Fixed 5; into = None; inv = false });
+    item (Data { src = Reg (r 8); len = 255; count = Fixed 254; into = None; inv = false });
     item (Data { src = Reg (r 0); len = 255; count = Rest; into = Some (Reg (r 16)); inv = true }) ~head:(h ~nx:Jmp ~t:5 ());
     item (Data { src = Flg 9; len = 1; count = All; into = Some (Flg 10); inv = false }) ~rx:true ~hs:true;
     item (Const { value = 0; len = 16; reps = 8; expect = false });
@@ -208,7 +208,7 @@ let words =
     item (Skip (In (r 6))) ~head:(h ~nx:Call ~t:64 ());
     item (Stream { ch = 0; has_else = true; words = In (r 7); into = Some 1 }) ~head:(h ~nx:Seq ~t:77 ());
     item (Stream { ch = 5; has_else = false; words = N 65535; into = None });
-    item (Until { ch = 0; has_else = false; header = true; until = c (Stable 0); count_to = r 8; count_w = 4; ok = Some 3 }) ~head:(h ~nx:Seq ~t:88 ~mid:4 ());
+    item (Until { ch = 0; has_else = false; header = true; until = c (Stable 0); count_to = r 8; count_w = 4; ok = Some 3 }) ~head:(h ~nx:Next ~t:88 ~mid:4 ());
     item (Until { ch = 2; has_else = true; header = false; until = none; count_to = Zero; count_w = 1; ok = None }) ~st:Receive ~head:(h ~nx:Br ~t:90 ());
     item (Check { parity = false; ok = Some 33 });
     item (Check { parity = true; ok = None }) ~head:(h ~nx:Ret ());
@@ -238,10 +238,7 @@ let%expect_test "encode/decode round trip (std)" =
     3ff8049000000000 RUN nop | c false dl 0 | fail t 255 set 0
     0800149200603fc3 RUN add r3 := r3 + zero + 1 /8 | c false dl 1 | next t 0 set 0
     080014910381f040 RUN add r31 := ~r0 + ~r1 + cy /16 | c false dl 0 inf | next t 0 set 0
-    0800149000437fc2 RUN add thr5 := r2 + zero + 1 /16 | c false dl 0 | next t 0 set 0
     080024900317efc5 RUN logic pr := lutc(r5, zero) /5 | c false dl 0 | next t 0 set 0
-    080024900303dfc6 RUN logic slh := lutc(r6, zero) /16 | c false dl 0 | next t 0 set 0
-    0800249003032fc5 RUN logic sl4 := lutc(r5, zero) /16 | c false dl 0 | next t 0 set 0
     080034900027f102 RUN cmp - := r2 lt ~r4 /16 | c false dl 0 | next t 0 set 0
     194031f20475f143 RUN cmp f31 := ~r3 lt ~r5 chain /8 | c f31 dl 1 | br t 40 set 0
     080044900103d1ff RUN fsh r7 := acc | (zero+1:zero) >> 13 [3,16) | c false dl 0 | next t 0 set 0
@@ -271,10 +268,13 @@ let%expect_test "encode/decode round trip (std)" =
     98385dc3ffffbd2f TIMED falls1 len r30:+1 floor 262143 elapsed r28/24 | br t 7 set 0
     a83883f0000002b6 TIMED ~slot2 len 1 cont | ret t 7 set 0
     80023c100001014a TIMED true len r0 floor 1 elapsed r1/16 | seq t 0 set 2
-    c0011c400fdf8582 ITEM data r2 /11 | rc 7 send | seq t 0 set 1
-    c00001000fcba004 ITEM data r4 /64 upto r23 | rc 0 hs | seq t 0 set 0
-    d0280000143fff80 ITEM data ~r0 /255 rest into r16 | rc 0 | jmp t 5 set 0
-    c0000300029f80c9 ITEM data f9 /1 into f10 | rc 0 rx hs | seq t 0 set 0
+    a1e003f000000649 TIMED false len 3 | call t 60 set 0
+    c0011c4fc01f8582 ITEM data r2 /11 | rc 7 send | seq t 0 set 1
+    c000010fc00ba004 ITEM data r4 /64 upto r23 | rc 0 hs | seq t 0 set 0
+    c000000fc0df8806 ITEM data r6 /16 upto 5 | rc 0 | seq t 0 set 0
+    c000000fdfffff88 ITEM data r8 /255 upto 254 | rc 0 | seq t 0 set 0
+    d0280014201fff80 ITEM data ~r0 /255 rest into r16 | rc 0 | jmp t 5 set 0
+    c0000302801f80c9 ITEM data f9 /1 into f10 | rc 0 rx hs | seq t 0 set 0
     c0002000007f0000 ITEM reserved 0x0 /16 x8 | rc 0 | seq t 0 set 0
     c64020801ff20004 ITEM expect 0x4 /3 x256 | rc 0 receive | seq t 200 set 0
     de48200010000001 ITEM expect 0x1 /1 x1 | rc 0 | br t 201 set 0
@@ -282,7 +282,7 @@ let%expect_test "encode/decode round trip (std)" =
     e200400000000006 ITEM skip r6 | rc 0 | call t 64 set 0
     c26860000c000078 ITEM stream ch0 words r7 else into ch1 | rc 0 | seq t 77 set 0
     c000600003fffff5 ITEM stream ch5 words 65535 | rc 0 | seq t 0 set 0
-    c2c4800001990710 ITEM until header ch0 stable0 count r8/4 ok f3 | rc 0 | seq t 88 set 4
+    cac4800001990710 ITEM until header ch0 stable0 count r8/4 ok f3 | rc 0 | next t 88 set 4
     dad080801f87e92a ITEM until ch2 false count zero/1 ok - else | rc 0 receive | br t 90 set 0
     c000a00000000042 ITEM check crc ok f33 | rc 0 | seq t 0 set 0
     e800a0000000007f ITEM check parity ok - | rc 0 | ret t 0 set 0
@@ -304,7 +304,7 @@ let%expect_test "fields that do not fit are refused" =
   try_ "dl 8" (fun () -> encode p (run Nop ~dl:8));
   try_ "r32" (fun () -> encode p (run (Logic { d = r 32; a = r 0; b = r 0; w = 16; lut = 0 })));
   try_ "flag 34" (fun () -> encode p (run (Btst { f = 34; a = r 0; k = 0; inv = false })));
-  try_ "THR as an operand" (fun () -> encode p (run (Logic { d = r 0; a = Thr 0; b = r 0; w = 16; lut = 0 })));
+  try_ "DATA constant count 16 of 16" (fun () -> encode p (item (Data { src = Reg (r 0); len = 16; count = Fixed 16; into = None; inv = false })));
   try_ "BR on IMM" (fun () -> encode p (imm (Isel { d = r 0; a = r 0; imm = 0; inv = false; w = 16 }) ~head:(h ~nx:Br ())));
   try_ "JMP on an expect" (fun () -> encode p (item (Const { value = 1; len = 1; reps = 1; expect = true }) ~head:(h ~nx:Jmp ())));
   try_ "BR on a reserved" (fun () -> encode p (item (Const { value = 1; len = 1; reps = 1; expect = false }) ~head:(h ~nx:Br ())));
@@ -324,6 +324,8 @@ let%expect_test "fields that do not fit are refused" =
   let header = Until { ch = 0; has_else = false; header = true; until = none; count_to = r 0; count_w = 8; ok = None } in
   try_ "JMP on an UNTIL header" (fun () -> encode p (item header ~head:(h ~nx:Jmp ())));
   try_ "RET on an UNTIL header" (fun () -> encode p (item header ~head:(h ~nx:Ret ())));
+  try_ "SEQ on an UNTIL header" (fun () -> encode p (item header ~head:(h ~nx:Seq ())));
+  try_ "NEXT on an item" (fun () -> encode p (item (Skip (N 1)) ~head:(h ~nx:Next ())));
   try_ "an UNTIL header that is a START" (fun () -> encode p (item header ~st:Receive));
   try_ "MUX on PR >= k with a condition" (fun () ->
       encode p (run (Mux { d = r 0; a = r 0; b = r 0; pr = Some 3; inv_a = false; inv_b = false; w = 16 }) ~c:(c (Flag 0))));
@@ -335,7 +337,7 @@ let%expect_test "fields that do not fit are refused" =
     dl 8: RUN nop: dl = 8 does not fit 3 bits
     r32: register r32: the RF has 32 words
     flag 34: flag f34: there are 34 flags
-    THR as an operand: operand: a destination-only register is not an operand
+    DATA constant count 16 of 16: DATA: a constant count 16, 0..15 (more: all)
     BR on IMM: NX 3 not allowed on this word
     JMP on an expect: NX 2 not allowed on this word
     BR on a reserved: NX 3 not allowed on this word
@@ -354,6 +356,8 @@ let%expect_test "fields that do not fit are refused" =
     set on an item not a START: MID on a word that is not a step's first
     JMP on an UNTIL header: NX 2 not allowed on this word
     RET on an UNTIL header: NX 5 not allowed on this word
+    SEQ on an UNTIL header: NX 0 not allowed on this word
+    NEXT on an item: NX 1 not allowed on this word
     an UNTIL header that is a START: an UNTIL header is a run word, not a START
     MUX on PR >= k with a condition: MUX on PR >= 3: C holds k (give C = FALSE)
     MUX on PR >= 256: MUX: PR >= 256: C holds 0..255

@@ -56,7 +56,7 @@ let head = concat_msb [ ide; id; id_ext; brs; esi; dlc ]
 
 type state =
   | Start | Idle | Sending | Receiving | Received | Error_flag | Flag_done | Dominant | Overload | Delimiter
-  | Intermission | Suspended | Recovering | Foreign | Rx_error
+  | Intermission | Suspended | Recovering | Foreign
 
 let passive = (tx_errors >=:. 128) |: (rx_errors >=:. 128)
 let bus_off = tx_errors >=:. 256
@@ -68,9 +68,8 @@ let rx_plus n = rx_errors := mux2 (rx_errors >:. 255 - n) (ones 8) (rx_errors +:
    and 6 cost either 8. *)
 let error = seq [ branch transmitted [ tx_errors := tx_errors +:. 8 ] ~else_:[ rx_plus 1 ]; goto Error_flag ]
 
-(* A receiver's error (also after losing arbitration) drops the bytes: a
-   state, so the frame's items share its code. *)
-let rx_error = goto Rx_error
+(* A receiver's error (also after losing arbitration) drops the bytes. *)
+let rx_error = seq [ branch (~:transmitted) [ push rx_heads (gnd @: zero 36) ]; error ]
 let plus8 = branch transmitted [ tx_errors := tx_errors +:. 8 ] ~else_:[ rx_plus 8 ]
 let dominant_flag = monitored ~else_:[ plus8; goto Error_flag ] [ reserved (zero 6) ]
 let nack = seq [ branch (~:passive) [ tx_errors := tx_errors +:. 8 ]; goto Error_flag ]
@@ -210,8 +209,8 @@ let%transaction node =
             hold (bit_times 11);
             goto Recovering ]
       | Foreign (* a protocol exception, or a classic frame: wait for 11 recessive bits (10.4.2.4) *) ->
-          [ wait bus_idle; goto Idle ]
-      | Rx_error -> [ branch (~:transmitted) [ push rx_heads (gnd @: zero 36) ]; error ]) ]
+          [ wait bus_idle; goto Idle ]) ]
 
 let%process can_fd_node = [ node ]
-let%program can_fd_board = chip [ place can_fd_node [ can_tx => uo 0; can_rx => ui 0 ] ]
+(* about 290 program words: a full engine *)
+let%program can_fd_board = chip ~engines:Chip.[ full ] [ place can_fd_node [ can_tx => uo 0; can_rx => ui 0 ] ]
