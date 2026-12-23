@@ -542,25 +542,30 @@
    | Field  | Bits                    | Meaning                                  |
    |--------|-------------------------|------------------------------------------|
    | TIM    | 2                       | period, clocked, clocked_by, pulses      |
-   | TX RX  | 3 x (1 + pin_bits)      | enable + local pin; CK: the clock        |
+   | TX RX  | 3 x clog2 (pins + 1)    | a local pin, all 1s: none; CK: the clock |
    | CK     |                         |                                          |
    | LN     | 2                       | lanes - 1: TX / RX first of LN+1         |
    | IDLE   | 2                       | tx idle: low, high, released             |
    | ORD    | 1                       | 1: LSB first                             |
    | COD    | 2                       | NRZ, NRZI, Manchester                    |
-   | L0, L1 | 2 x timer_bits          | period: bit, sample; clocked: t_low,     |
-   |        |                         | t_high; clocked_by: min_period; pulses:  |
-   |        |                         | read (0: where the symbols differ). A    |
-   |        |                         | run-time length: its floor               |
-   | R0, R1 | 2 x (2 + copy_bits)     | L0 / L1 at run time: enable, TWO, CP i   |
-   |        |                         | (TWO: CP i low, i+1 high); latched at S  |
-   | TP     | 88                      | by TIM: period: SMP (2: L1, half, three  |
+   | TP     | the most of the TIMs    | by TIM, one union (a slot's TIM fixes    |
+   |        | (107 at every class)    | which fields it holds): period: L0, R0,  |
+   |        |                         | L1, R1, SMP (2: L1, half, three          |
    |        |                         | quarters), SJW (8: resync, 0 none);      |
-   |        |                         | clocked: EDGE (1: Rise, Fall), CKI (2:   |
-   |        |                         | idle level), HOLD (16: t_hold);          |
-   |        |                         | clocked_by: EDGE, HOLD; pulses: SYM (2 x |
-   |        |                         | 2 x (2 + 20): zero, one; 2 (level,       |
-   |        |                         | cycles) each)                            |
+   |        |                         | clocked: L0, R0, L1, R1, EDGE (1: Rise,  |
+   |        |                         | Fall), CKI (2: idle level), HOLD (16:    |
+   |        |                         | t_hold); clocked_by: EDGE, HOLD at       |
+   |        |                         | clocked's places (min_period is the      |
+   |        |                         | checker's, not held); pulses: READ (21,  |
+   |        |                         | at L0's place: the read, 0 where the     |
+   |        |                         | symbols differ), SYM (Z0_LVL 2: both     |
+   |        |                         | symbols' first level (the DSL's rule),   |
+   |        |                         | Z0 20, Z1_LVL 2, Z1 20, O0 20, O1_LVL 2, |
+   |        |                         | O1 20: (level, cycles) of each segment)  |
+   | L0, L1 | timer_bits each         | period: bit, sample; clocked: t_low,     |
+   |        |                         | t_high. A run-time length: its floor     |
+   | R0, R1 | (2 + copy_bits) each    | L0 / L1 at run time: enable, TWO, CP i   |
+   |        |                         | (TWO: CP i low, i+1 high); latched at S  |
    Our clock on an open-drain pin (PIN OD): its high is released; the high
    phase starts when it is seen high, and ends at our fall (t_high later)
    or at a seen-low before it; the next low phase starts there (from a
@@ -590,8 +595,9 @@
    |       |              | (fifo.ml)                                     |
    | WB    | 8            | word bits - 1                                 |
    | DEPTH | depth_bits   | words - 1: room and overflow count these      |
-   | THR0  | 16           | has_thr's constant L                          |
-   | TR    | 1 + copy_bits| has_thr's L from CP i                         |
+   | TR_EN | 1            | has_thr's L from CP i (else THR0)             |
+   | THR   | 16           | THR0, has_thr's constant L; with TR_EN: CP i  |
+   |       |              | in its low copy_bits                          |
    Channel slots: each is built (fifo.ml at most fifo_entries entries, 2
    .. 16 words; channel.ml, its own SRAM, 1 .. fifo_words words) at the
    width and depth the generator gives it; WB, DEPTH select the logical
@@ -604,24 +610,27 @@
    | LINE         | clog2 lines              | line slot                       |
    | CRC          | 1 + clog2 crc_configs    | in a CRC wider than 1 bit       |
    | PAR          | 3                        | in a parity: en, init, xor_out  |
-   | STF          | 1 + 3 + 2                | in a stuffed: en, after (1..7), |
-   |              |                          | value (any, 0, 1)               |
-   | CHR          | 1 + 2 + 2 + 1 + flag_bits| in a chars: en, parity (none,   |
-   |              |                          | even, odd), stop (1..3), OK flag|
+   | STF          | 3 + 2                    | in a stuffed: after (1..7; 0:   |
+   |              |                          | none), value (any, 0, 1)        |
+   | CHR          | 2 + 2 + flag_bits        | in a chars: parity (none, even, |
+   |              |                          | odd), stop (1..3; 0: none), OK  |
+   |              |                          | flag (none: no OK flag)         |
    | MON ARB      | 3                        | in a monitored, an arbitration; |
    | MON_IN       |                          | monitored inside STF / CHR      |
-   | WON          | 1 + flag_bits            | a START: the frame's won flag   |
+   | WON          | flag_bits                | a START: the frame's won flag   |
+   |              |                          | (none: no won flag)             |
    | H_REG H_MON  | 2 x pc_bits              | handlers                        |
    | Table   | Entries      | Fields (bits)                                             |
    |---------|--------------|-----------------------------------------------------------|
    | pin     | pins         | REST (2): low, high, released; OD (1): open-drain         |
    | CRC     | crc_configs  | WIDTH-1 (5), POLY, INIT, XOR_OUT, RESIDUE (crc_bits)      |
    | slot    | slots        | IN (4 x src_bits), LUT (16)                               |
-   | stable  | stables      | IN (cond_bits), SL0 (stable_bits), SR (2 + copy_bits: L   |
-   |         |              | from CP: enable, TWO, CP i)                               |
+   | stable  | stables      | IN (cond_bits), SR_EN (1: L from CP), then (max           |
+   |         |              | (stable_bits, 1 + copy_bits)): SL0, or with SR_EN TWO (1),|
+   |         |              | CP i (copy_bits)                                          |
    | ~on     | on_entries   | COND (cond_bits), TARGET (pc_bits)                        |
    | set     | on_sets      | ARM (on_entries)                                          |
-   | copy    | copies       | EN (1), SRC (reg_bits)                                    |
+   | copy    | copies       | EN (1), SRC (clog2 rf_words: an RF word)                  |
    | entry   | transactions | ENTRY (pc_bits)                                           |
    Host register map (reg_bus, per engine, in this order; reads have no
    side effect but a flop FIFO's DATA):
@@ -649,7 +658,11 @@
    |          |                            | its last byte; level, room: r        |
    | FB       | per frame buffer: 6        | channel.ml's map                     |
    Each config entry packs its fields in the order listed from bit 0 up,
-   padded to whole bytes, low byte first. *)
+   padded to whole bytes, low byte first. Each value is held once, and
+   only where something reads it: a field that is one of two (TP's TIMs,
+   SL0 / SR, THR0 / TR) shares its bits with the other; an enable that a
+   field implies (a pin or flag other than none, a STF / CHR parameter
+   not 0) is that field (bit_config.ml). *)
 
 (* ------------------------------------------------------------------ *)
 (* Engine classes and parameters                                       *)

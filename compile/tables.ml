@@ -6,6 +6,8 @@ open Protodsl
 open Ir
 open Target
 module I = Js_asic.Isa
+module Bc = Js_asic.Bit_config
+module M = Js_asic.Core.Map
 
 let clog2 = I.clog2
 
@@ -37,77 +39,80 @@ let const_time what = function
 type table = { name : string; entry_bytes : int; entries : int list list (* bytes per entry, all entries *) }
 
 (* A time for L0 / L1: its constant (a run-time one's floor) and R. *)
-let slot_time env (p : I.params) t =
-  let cb = I.copy_bits p in
+let slot_time env t =
   match t with
-  | None -> [ (0, p.timer_bits) ], [ (0, 2 + cb) ]
-  | Some (Cycles k) -> [ (k, p.timer_bits) ], [ (0, 2 + cb) ]
+  | None -> (0, None)
+  | Some (Cycles k) -> (k, None)
   | Some (Cycles_of (x, b)) ->
       let floor = match b with Some (Cycles k) -> k | _ -> 0 in
-      let i = Cond.copy env x in
-      [ (floor, p.timer_bits) ], [ (1, 1); (b2i (x.width > 16), 1); (i, cb) ]
+      (floor, Some { Bc.cp = Cond.copy env x; two = x.width > 16 })
 
+let isa_level : level -> I.level = function Low -> Low | High -> High | Released -> Released
+
+(* A line slot: Bit_config's layout (isa.ml section 10). *)
 let line_entry env (p : I.params) (l : line) =
-  let pb = clog2 p.pins in
-  let pin_f = function
-    | None -> [ (0, 1); (0, pb) ]
-    | Some (q : pin) -> (
+  let pin_i = function
+    | None -> None
+    | Some (q : pin) ->
         (* a pin this instance does not place (a receiver's tx): none *)
-        match Hashtbl.find_opt env.pin_ix (List.hd (members q)).pin_id with Some i -> [ (1, 1); (i, pb) ] | None -> [ (0, 1); (0, pb) ])
+        Hashtbl.find_opt env.pin_ix (List.hd (members q)).pin_id
   in
-  let tim, ck, l0, l1, tp =
+  let timing, ck, l0, l1 =
     match l.timing with
     | Period { bit; sample; resync } ->
-        let smp = match sample with Some _ -> 0 | None -> if l.coding = Manchester then 2 else 1 in
+        let smp = match sample with Some _ -> `L1 | None -> if l.coding = Manchester then `Three_quarters else `Half in
         let sjw = match resync with None -> 0 | Some t -> const_time "~resync" t in
-        (0, None, Some bit, sample, [ (smp, 2); (sjw, 8) ])
+        (Bc.Period { smp; sjw }, None, Some bit, sample)
     | Clocked { clock; sample; idle; t_low; t_high; t_hold } ->
-        (1, Some clock, Some t_low, Some t_high, [ (b2i (sample = Fall), 1); (level_code idle, 2); (const_time "t_hold" t_hold, 16) ])
-    | Clocked_by { clock; sample; t_hold; min_period } ->
-        (2, Some clock, Some min_period, None, [ (b2i (sample = Fall), 1); (const_time "t_hold" t_hold, 16) ])
+        (Bc.Clocked { fall = sample = Fall; cki = isa_level idle; hold = const_time "t_hold" t_hold }, Some clock, Some t_low, Some t_high)
+    | Clocked_by { clock; sample; t_hold; min_period = _ } ->
+        (* min_period is the checker's: the slot does not hold it *)
+        (Bc.Clocked_by { fall = sample = Fall; hold = const_time "t_hold" t_hold }, Some clock, None, None)
     | Pulses { zero; one; read } ->
         let sym l =
           if List.length l > 2 then unsupported "a pulse symbol of %d phases (the slot holds 2)" (List.length l);
-          List.concat_map (fun (lv, t) -> [ (level_code lv, 2); (const_time "a pulse" t, 20) ]) l @ List.concat (List.init (2 - List.length l) (fun _ -> [ (0, 2); (0, 20) ]))
+          match List.map (fun (lv, t) -> (isa_level lv, const_time "a pulse" t)) l with
+          | [ a; b ] -> (a, b)
+          | [ a ] -> (a, (I.Low, 0))
+          | _ -> unsupported "an empty pulse symbol"
         in
-        (3, None, read, None, sym zero @ sym one)
+        (Bc.Pulses { zero = sym zero; one = sym one }, None, read, None)
   in
-  let tpw = List.fold_left (fun n (_, w) -> n + w) 0 tp in
-  let tp = tp @ [ (0, 88 - tpw) ] in
-  let l0, r0 = slot_time env p l0 and l1, r1 = slot_time env p l1 in
-  pack
-    ([ (tim, 2) ] @ pin_f l.tx @ pin_f l.rx @ pin_f ck
-    @ [ (lanes_of l - 1, 2); (level_code l.idle, 2); (b2i (l.bit_order = Lsb_first), 1); ((match l.coding with Nrz -> 0 | Nrzi -> 1 | Manchester -> 2), 2) ]
-    @ l0 @ l1 @ r0 @ r1 @ tp)
+  let l0, r0 = slot_time env l0 and l1, r1 = slot_time env l1 in
+  Bc.line_bytes p
+    {
+      Bc.timing;
+      tx = pin_i l.tx;
+      rx = pin_i l.rx;
+      ck = pin_i ck;
+      lanes = lanes_of l;
+      idle = isa_level l.idle;
+      lsb_first = l.bit_order = Lsb_first;
+      coding = (match l.coding with Nrz -> Bc.Nrz | Nrzi -> Bc.Nrzi | Manchester -> Bc.Manchester);
+      l0;
+      l1;
+      r0;
+      r1;
+    }
 
 let frame_buffer (ch : channel) = ch.chan_depth * chunks ch.chan_width > Chip.fifo_entries || ch.chan_depth < 2
 
-let channel_entry env (p : I.params) i (ch : channel) =
-  let cb = I.copy_bits p in
-  let thr0, tr =
-    match List.assoc_opt i env.thresholds with
-    | None -> (0, [ (0, 1); (0, cb) ])
-    | Some w -> ( match const_value w with Some k -> (k, [ (0, 1); (0, cb) ]) | None -> (0, [ (1, 1); (Cond.copy env w, cb) ]))
-  in
-  pack ([ (b2i ch.to_host, 1); (b2i (frame_buffer ch), 1); (ch.chan_width - 1, 8); (ch.chan_depth - 1, I.depth_bits p); (thr0, 16) ] @ tr)
+(* Fields padded to region [name]'s entry bits (Core.Map). *)
+let pack_to (p : I.params) name fields =
+  let used = List.fold_left (fun n (_, w) -> n + w) 0 fields and bits = (M.find p name).bits in
+  if used > bits then invalid_arg (Printf.sprintf "%s: %d bits in %d" name used bits);
+  pack (fields @ [ (0, bits - used) ])
 
-let context_entry (p : I.params) (c : I.context) =
-  let fb = I.flag_bits p in
-  let opt_flag = function None -> (0, fb) | Some f -> (f, fb) in
-  pack
-    ([ (c.line, clog2 p.lines) ]
-    @ (match c.crc with None -> [ (0, 1); (0, clog2 p.crc_configs) ] | Some i -> [ (1, 1); (i, clog2 p.crc_configs) ])
-    @ (match c.parity with None -> [ (0, 3) ] | Some (a, b) -> [ (1, 1); (b2i a, 1); (b2i b, 1) ])
-    @ (match c.stuff with
-      | None -> [ (0, 6) ]
-      | Some (after, v) -> [ (1, 1); (after, 3); ((match v with None -> 0 | Some false -> 1 | Some true -> 2), 2) ])
-    @ (match c.chars with
-      | None -> [ (0, 6); (0, fb) ]
-      | Some (par, stop, ok) ->
-          [ (1, 1); ((match par with None -> 0 | Some `Even -> 1 | Some `Odd -> 2), 2); (stop, 2); (b2i (ok <> None), 1); opt_flag ok ])
-    @ [ (b2i c.mon, 1); (b2i c.arb, 1); (b2i c.mon_in, 1) ]
-    @ (match c.won with None -> [ (0, 1); (0, fb) ] | Some f -> [ (1, 1); (f, fb) ])
-    @ [ (Option.value c.h_reg ~default:0, p.pc_bits); (Option.value c.h_mon ~default:0, p.pc_bits) ])
+(* DIR FB WB DEPTH TR_EN, then THR0 or TR's CP i *)
+let channel_entry env (p : I.params) i (ch : channel) =
+  let thr =
+    match List.assoc_opt i env.thresholds with
+    | None -> [ (0, 1); (0, 16) ]
+    | Some w -> ( match const_value w with Some k -> [ (0, 1); (k, 16) ] | None -> [ (1, 1); (Cond.copy env w, I.copy_bits p) ])
+  in
+  pack_to p "channel" ([ (b2i ch.to_host, 1); (b2i (frame_buffer ch), 1); (ch.chan_width - 1, 8); (ch.chan_depth - 1, I.depth_bits p) ] @ thr)
+
+let context_entry (p : I.params) (c : I.context) = Bc.context_bytes p c
 
 (* Each pin's rest level (proto.mli Pins): a line's tx and a clock we
    drive idle (an open-drain clock released), any other output low, other
@@ -155,9 +160,7 @@ type image = {
 let fill n entry used = List.init n (fun i -> if i < List.length used then List.nth used i else entry)
 
 (* A line slot's size: fields only (values 0). *)
-let line_entry_zero (p : I.params) =
-  let pb = clog2 p.pins and cb = I.copy_bits p in
-  pack [ (0, 2 + (3 * (1 + pb)) + 2 + 2 + 1 + 2 + (2 * p.timer_bits) + (2 * (2 + cb))); (0, 88) ]
+let line_entry_zero (p : I.params) = List.init (Bc.stride (Bc.line_fields p)) (fun _ -> 0)
 
 let build env (p : I.params) ~(words : int64 list) ~(contexts : I.context list) ~(ons : (I.cond * int) list) ~(sets : int list) ~(entries : int list) =
   let sb = I.src_bits p and cb = I.cond_bits p and cpb = I.copy_bits p in
@@ -177,8 +180,9 @@ let build env (p : I.params) ~(words : int64 list) ~(contexts : I.context list) 
   let stables =
     List.map
       (fun (_, input, t) ->
-        let sl0, sr = match t with Cycles k -> (k, [ (0, 2 + cpb) ]) | Cycles_of (x, _) -> (0, [ (1, 1); (b2i (x.width > 16), 1); (Cond.copy env x, cpb) ]) in
-        pack ([ (I.cond_value p input, cb); (sl0, p.stable_bits) ] @ sr))
+        (* IN, SR_EN, then SL0 or SR's TWO, CP i *)
+        let l = match t with Cycles k -> [ (0, 1); (k, p.stable_bits) ] | Cycles_of (x, _) -> [ (1, 1); (b2i (x.width > 16), 1); (Cond.copy env x, cpb) ] in
+        pack_to p "stable" ((I.cond_value p input, cb) :: l))
       env.stables
   in
   let ons_e = List.map (fun (c, t) -> pack [ (I.cond_value p c, cb); (t, p.pc_bits) ]) ons in
@@ -186,7 +190,7 @@ let build env (p : I.params) ~(words : int64 list) ~(contexts : I.context list) 
   let crcs = List.map (crc_entry p) env.crcs in
   (* the copies last: line slots, channels and stables add theirs *)
   let copies =
-    List.concat_map (fun x -> List.map (fun r -> pack [ (1, 1); (I.reg_index p r, p.reg_bits) ]) (Cond.copy_sources env x)) env.copies
+    List.concat_map (fun x -> List.map (fun r -> pack_to p "copy" [ (1, 1); (I.reg_index p r, clog2 p.rf_words) ]) (Cond.copy_sources env x)) env.copies
   in
   if List.length copies > p.copies then unsupported "%d CP copies; the engine has %d" (List.length copies) p.copies;
   let entries_e = List.map (fun a -> pack [ (a, p.pc_bits) ]) entries in
@@ -198,10 +202,10 @@ let build env (p : I.params) ~(words : int64 list) ~(contexts : I.context list) 
       mk "pins" p.pins (pin_entries env p) [ 0 ];
       mk "crc" p.crc_configs crcs (zero_of (crc_entry p (1, 0, 0, 0)));
       mk "slots" p.slots slots (zero_of (pack [ (0, (4 * sb) + 16) ]));
-      mk "stables" p.stables stables (zero_of (pack [ (0, cb + p.stable_bits + 2 + cpb) ]));
+      mk "stables" p.stables stables (zero_of (pack_to p "stable" []));
       mk "~on" p.on_entries ons_e (zero_of (pack [ (0, cb + p.pc_bits) ]));
       mk "sets" p.on_sets sets_e (zero_of (pack [ (0, p.on_entries) ]));
-      mk "copies" p.copies copies (zero_of (pack [ (0, 1 + p.reg_bits) ]));
+      mk "copies" p.copies copies (zero_of (pack_to p "copy" []));
       mk "entries" p.transactions entries_e (zero_of (pack [ (0, p.pc_bits) ]));
     ]
   in

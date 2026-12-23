@@ -106,7 +106,7 @@ let create (i : _ I.t) : _ O.t =
   in
   (* a pulses symbol phase lasts at least a cycle (the DSL checker's rule) *)
   let pulses_ok =
-    implies (lf "tim" ==:. 3) (List.fold [ "z0"; "z1"; "o0"; "o1" ] ~init:vdd ~f:(fun a s -> a &: (lf ("tp." ^ s ^ "_len") <>:. 0)))
+    implies (lf "tim" ==:. 3) (List.fold [ "z0"; "z1"; "o0"; "o1" ] ~init:vdd ~f:(fun a s -> a &: (lf (s ^ "_len") <>:. 0)))
   in
   let legal = pulses_ok &: implies started (cfg_all ==: past cfg_all) &: implies bi.s2 (m.q_n ==:. 0) &: implies m.s_push ((m.q_n ==:. 0) &: (o.continues |: o.released)) &: implies m.i_push m.xopen in
   (* one item current *)

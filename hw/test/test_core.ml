@@ -496,15 +496,15 @@ let status tb =
 let ctrl = addr "ctrl" 0
 let stop_ctrl = 0x40
 
-(* Channels: the core's entry (DIR FB WB DEPTH THR0 TR), the host's DATA. *)
+(* Channels: the core's entry (DIR FB WB DEPTH TR_EN, THR0 or TR's CP i),
+   the host's DATA. *)
 let chan_entry tb ?(thr0 = 1) ?tr c =
   let s = List.nth_exn slots c in
   let dir = match s.dir with From_host -> 0 | To_host -> 1 in
   let fb = match s.kind with Flop -> 0 | Frame _ -> 1 in
-  let tr = match tr with None -> 0 | Some i -> 1 lor (i lsl 1) in
+  let thr = match tr with None -> thr0 lsl Map.thr0_lo p | Some i -> (1 lsl Map.tr_lo p) lor (i lsl Map.thr0_lo p) in
   write_entry tb ~e:c "channel"
-    (dir lor (fb lsl 1) lor ((s.width - 1) lsl Map.wb_lo) lor ((s.depth - 1) lsl Map.depth_lo)
-     lor (thr0 lsl Map.thr0_lo p) lor (tr lsl Map.tr_lo p))
+    (dir lor (fb lsl 1) lor ((s.width - 1) lsl Map.wb_lo) lor ((s.depth - 1) lsl Map.depth_lo) lor thr)
 ;;
 
 let data_at c = List.nth_exn (Chan_port.regions p slots) c
@@ -1345,10 +1345,10 @@ let%expect_test "condition unit: slot LUT, rises, stables (SL0, CP, restart), ha
   let slot e ins lut =
     write_entry tb ~e "slot" (List.foldi ins ~init:(lut lsl (4 * sb)) ~f:(fun j acc s -> acc lor (si s lsl (j * sb))))
   in
-  (* IN, SL0, SR (enable, TWO, CP i) *)
+  (* IN, SR_EN, then SL0 or SR's TWO, CP i *)
   let stable ?sr e input sl =
-    let sr = match sr with None -> 0 | Some (two, i) -> 1 lor (Bool.to_int two lsl 1) lor (i lsl 2) in
-    write_entry tb ~e "stable" (si input lor (sl lsl cb) lor (sr lsl (cb + p.stable_bits)))
+    let v = match sr with None -> sl lsl (cb + 1) | Some (two, i) -> (1 lsl cb) lor ((Bool.to_int two lor (i lsl 1)) lsl (cb + 1)) in
+    write_entry tb ~e "stable" (si input lor v)
   in
   slot 0 [ Level 0; Level 1; False; False ] 0x8888 (* in0 & in1 *);
   stable 0 (Level 3) 4;
@@ -1427,7 +1427,7 @@ let%expect_test "has / has_thr: the real channel's level, a word's bytes, THR fr
   in
   run "has: a word's bytes at 2, 3" [ wait (Has 2); done_ ] [ byte 2 0x11; byte 3 0x22 ];
   run "has_thr (THR0 2): words at 1-2, 4-5" [ wait (Has_thr 2); done_ ] [ byte 1 1; byte 2 0; byte 4 2; byte 5 0 ];
-  chan_entry tb 2 ~thr0:2 ~tr:4;
+  chan_entry tb 2 ~tr:4 (* THR0's bits hold CP i *);
   write_entry tb ~e:4 "copy" (1 lor (23 lsl 1));
   set tb (r 23) 1;
   run "has_thr (L = CP[4] = 1): at 1-2" [ wait (Has_thr 2); done_ ] [ byte 1 1; byte 2 0 ];

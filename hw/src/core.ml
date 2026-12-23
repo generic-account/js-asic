@@ -32,7 +32,8 @@
    - Config is write-only; fields not used here are not kept: a channel's
      DIR, FB (the slot's build), WB, DEPTH (chan_port.ml keeps them), the
      copy table's EN (CP follows SRC either way; a disabled copy is never
-     read). THR0 and SL0 are kept as written.
+     read). THR0 and SL0 are kept as written, sharing their bits with TR's
+     and SR's CP i (TR_EN / SR_EN pick); config has no reset.
    - A host stop written in cycle t is pending from t (cut in t if
      cuttable). A CALL code on any format writes LR.
 
@@ -73,21 +74,21 @@ module Map = struct
     ; stride : int (* bytes per entry *)
     }
 
-  let line_bits (p : Isa.params) =
-    2 + (3 * (1 + Isa.clog2 p.pins)) + 2 + 2 + 1 + 2 + (2 * p.timer_bits) + (2 * (2 + Isa.copy_bits p)) + 88
-  ;;
+  (* the bit unit's tables: Bit_config's layouts *)
+  let line_bits p = Bit_config.bits (Bit_config.line_fields p)
+  let context_bits p = Bit_config.bits (Bit_config.context_fields p)
+  let crc_bits p = Bit_config.bits (Bit_config.crc_fields p)
 
-  (* channel entry: DIR FB WB DEPTH THR0 TR *)
+  (* channel entry: DIR FB WB DEPTH TR_EN, then THR0 (TR_EN = 0) or TR's
+     CP i in THR0's low bits (TR_EN = 1) *)
   let wb_lo = 2
   let depth_lo = 10
-  let thr0_lo p = depth_lo + Isa.depth_bits p
-  let tr_lo p = thr0_lo p + 16
-  let channel_bits p = tr_lo p + 1 + Isa.copy_bits p
+  let tr_lo p = depth_lo + Isa.depth_bits p
+  let thr0_lo p = tr_lo p + 1
+  let channel_bits p = thr0_lo p + 16
 
-  let context_bits (p : Isa.params) =
-    let fb = Isa.flag_bits p in
-    Isa.clog2 p.lines + (1 + Isa.clog2 p.crc_configs) + 3 + 6 + (1 + 2 + 2 + 1 + fb) + 3 + (1 + fb) + (2 * p.pc_bits)
-  ;;
+  (* stable entry: IN, SR_EN, then SL0 (SR_EN = 0) or TWO, CP i *)
+  let stable_bits (p : Isa.params) = Isa.cond_bits p + 1 + Int.max p.stable_bits (1 + Isa.copy_bits p)
 
   let regions (p : Isa.params) =
     let sb = Isa.src_bits p
@@ -103,12 +104,12 @@ module Map = struct
       ; "channel", p.channels, channel_bits p
       ; "context", p.contexts, context_bits p
       ; "pin", p.pins, 3
-      ; "crc", p.crc_configs, 5 + (4 * p.crc_bits)
+      ; "crc", p.crc_configs, crc_bits p
       ; "slot", p.slots, (4 * sb) + 16
-      ; "stable", p.stables, cb + p.stable_bits + 2 + Isa.copy_bits p
+      ; "stable", p.stables, stable_bits p
       ; "on", p.on_entries, cb + p.pc_bits
       ; "set", p.on_sets, p.on_entries
-      ; "copy", p.copies, 1 + p.reg_bits
+      ; "copy", p.copies, 1 + Isa.clog2 p.rf_words (* SRC: an RF word *)
       ; "entry", p.transactions, p.pc_bits
       ]
     in
@@ -138,6 +139,7 @@ module Make (C : Config) = struct
     limit "pc_bits" p.pc_bits 16;
     limit "timer_bits" p.timer_bits 32 (* TS = 1 reads at most a pair *);
     limit "elapsed_bits" p.elapsed_bits 32;
+    if Int.min 16 (Isa.depth_bits p + 1) < Isa.copy_bits p then raise_s [%message "Core: TR's CP i past THR0's kept bits"];
     if C.base + Map.size p > 1 lsl 16 then raise_s [%message "Core: host map past 16 bits"]
   ;;
 
@@ -267,13 +269,19 @@ module Make (C : Config) = struct
     let hw off = hwa off &: idle in
     (* A config field [lo, lo + width) of entry [e] of region [r], written
        by the host while idle, one byte at a time. *)
+    (* registers are named by part (PART__n), for the area by part *)
+    let nreg = ref 0 in
+    let named part s =
+      Int.incr nreg;
+      s -- Printf.sprintf "%s__%d" part !nreg
+    in
     let cfg r ?(e = 0) ~lo width =
       let v = wire width in
       let bytes = List.range (lo / 8) (((lo + width - 1) / 8) + 1) in
       let parts =
         List.map bytes ~f:(fun b ->
           let l = Int.max lo (8 * b) and h = Int.min (lo + width) ((8 * b) + 8) in
-          reg cspec ~enable:(hw (Map.addr p r ~e b)) (select bus.wdata ((h - 1) % 8) (l % 8)))
+          named ("cfg" ^ r) (reg cspec ~enable:(hw (Map.addr p r ~e b)) (select bus.wdata ((h - 1) % 8) (l % 8))))
       in
       v <== concat_lsb parts;
       v
@@ -393,8 +401,8 @@ module Make (C : Config) = struct
       concat_lsb
         (List.mapi i.chan_count ~f:(fun c n ->
            (* THR0 kept as its low count_bits bits and, per byte, whether any
-              bit above them is set *)
-           let thr0 =
+              bit above them is set; with TR_EN its low bits are TR's CP i *)
+           let low, thr0 =
              let lo0 = Map.thr0_lo p in
              let kept = Int.min 16 count_bits in
              let parts =
@@ -404,16 +412,17 @@ module Make (C : Config) = struct
                  let low = List.filter (List.range l h) ~f:(fun k -> k - lo0 < kept) in
                  let high = List.filter (List.range l h) ~f:(fun k -> k - lo0 >= kept) in
                  let bits l = List.map l ~f:(fun k -> bit bus.wdata (k % 8)) in
-                 ( List.map (bits low) ~f:(reg cspec ~enable:en)
-                 , if List.is_empty high then [] else [ reg cspec ~enable:en (reduce ~f:( |: ) (bits high)) ] ))
+                 ( List.map (bits low) ~f:(fun d -> named "cfgchannel" (reg cspec ~enable:en d))
+                 , if List.is_empty high then [] else [ named "cfgchannel" (reg cspec ~enable:en (reduce ~f:( |: ) (bits high))) ] ))
              in
              let low = concat_lsb (List.concat_map parts ~f:fst) in
-             match List.concat_map parts ~f:snd with
-             | [] -> uresize low (count_bits + 1)
-             | big -> mux2 (reduce ~f:( |: ) big) (ones (count_bits + 1)) (uresize low (count_bits + 1))
+             ( low
+             , match List.concat_map parts ~f:snd with
+               | [] -> uresize low (count_bits + 1)
+               | big -> mux2 (reduce ~f:( |: ) big) (ones (count_bits + 1)) (uresize low (count_bits + 1)) )
            in
-           let tr = cfg "channel" ~e:c ~lo:(Map.tr_lo p) (1 + cpb) in
-           let l = mux2 (lsb tr) (mux (drop_bottom tr 1) cp_narrow) thr0 in
+           let tr_en = cfg "channel" ~e:c ~lo:(Map.tr_lo p) 1 in
+           let l = mux2 tr_en (mux (sel_bottom low cpb) cp_narrow) thr0 in
            uresize n (count_bits + 1) >=: l))
     in
     (* The sources in Isa.groups order. *)
@@ -450,9 +459,10 @@ module Make (C : Config) = struct
     let sbits = p.stable_bits in
     let stable_cfg =
       List.init p.stables ~f:(fun s ->
-        ( cfg "stable" ~e:s ~lo:0 cb
-        , cfg "stable" ~e:s ~lo:cb sbits
-        , cfg "stable" ~e:s ~lo:(cb + sbits) (2 + cpb) ))
+        (* SL0 and SR's TWO, CP i share their bits (SR_EN picks) *)
+        let en = cfg "stable" ~e:s ~lo:cb 1 in
+        let v = cfg "stable" ~e:s ~lo:(cb + 1) (Map.stable_bits p - cb - 1) in
+        cfg "stable" ~e:s ~lo:0 cb, sel_bottom v sbits, concat_msb [ select v cpb 1; lsb v; en ])
     in
     (* a stable's count: cnt(t) = 0 if its input is 0 in t, 1 if restarted
        (a watched flag written at t-1's end), else cnt(t-1) + 1
@@ -502,7 +512,7 @@ module Make (C : Config) = struct
     in
     List.iteri cnt ~f:(fun j c ->
       let next, _ = List.nth_exn held j in
-      c <== rg (mux2 (List.nth_exn stable_inputs j) next (zero sbits)));
+      c <== named "cond" (rg (mux2 (List.nth_exn stable_inputs j) next (zero sbits))));
     let vec = sources ~slots ~stables:(concat_lsb stables) in
     (* ---------------------------------------------------------------- *)
     (* Sequencer state                                                   *)
@@ -602,7 +612,8 @@ module Make (C : Config) = struct
     let core_ports = exec |: timed_act in
     (* idle: port B reads a copy entry's new SRC as the host writes it *)
     let copy_r = Map.find p "copy" in
-    let src_of_wdata = select bus.wdata rb 1 in
+    let src_narrow = select bus.wdata (Isa.clog2 p.rf_words) 1 in
+    let src_of_wdata = uresize src_narrow rb in
     let addr_a = mux2 core_ports (mux2 is_timed t_r fa) bu.rf_a_addr in
     let addr_b = mux2 idle src_of_wdata (mux2 core_ports fbr bu.rf_b_addr) in
     (* port A's window from two banks (even, odd words): one read of each *)
@@ -862,8 +873,8 @@ module Make (C : Config) = struct
       let lo_en = we |: h 0
       and hi_en = we |: h 1 in
       let d = if idx % 2 = 1 then bus_odd else bus_even in
-      let lo = reg cspec ~enable:lo_en (sel_bottom d 8) in
-      let hi = reg cspec ~enable:hi_en (sel_top d 8) in
+      let lo = named "rf" (reg cspec ~enable:lo_en (sel_bottom d 8)) in
+      let hi = named "rf" (reg cspec ~enable:hi_en (sel_top d 8)) in
       r <== hi @: lo;
       let tag = List.nth_exn tags idx in
       let set = bu.tag &: running &: tag_hit (of_int ~width:rb idx) in
@@ -875,7 +886,7 @@ module Make (C : Config) = struct
        follows writes to that word (the W port, a host byte, a tag) *)
     List.iteri cp ~f:(fun c v ->
       let load = hw (copy_r.at + (c * copy_r.stride)) in
-      let src = reg cspec ~enable:load src_of_wdata in
+      let src = uresize (named "cfgcopy" (reg cspec ~enable:load src_narrow)) rb in
       let core = (w_en &: (w_addr ==: src)) |: (w_pair &: lsb src &: (w_addr ==: (src &: ~:(one rb)))) in
       let host b = h_rf &: (lsb rf_off ==:. b) &: (h_word ==: src) in
       let lo_en = core |: host 0
@@ -884,7 +895,7 @@ module Make (C : Config) = struct
       let d = mux2 (lsb src) bus_odd bus_even in
       (* as the RF: a write beats a tag *)
       let byte en sel_d n =
-        rg ~enable:(en |: tg |: load) (mux2 load (sel_d port_b n) (mux2 en (sel_d d n) (zero 8)))
+        named "cp" (rg ~enable:(en |: tg |: load) (mux2 load (sel_d port_b n) (mux2 en (sel_d d n) (zero 8))))
       in
       let lo = byte lo_en sel_bottom 8 in
       let hi = byte hi_en sel_top 8 in

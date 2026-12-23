@@ -3,7 +3,8 @@
 
    Structure (one transfer at a time, one line slot active):
    - config: line slots, contexts, CRC configs (Bit_config layouts), byte
-     registers written over the host bus while idle;
+     registers written over the host bus while idle (no reset: the host
+     writes them before use); a slot's TP is a union by TIM;
    - queue: 2 items (q0 current, q1 queued); an item is set up as it
      becomes current (its X read on port A, counts, regions begun); at most
      one set-up a cycle, so at most two completions a cycle (a read's and
@@ -266,23 +267,42 @@ module Make (C : Config) = struct
     let dec_sat x = mux2 (x ==:. 0) x (x -:. 1) in
     (* ---------------- configuration ---------------- *)
     part := "config";
-    let table at n stride =
+    let cspec = Reg_spec.create ~clock:i.clock () in
+    let table name at n stride =
       Array.init n ~f:(fun e ->
         concat_lsb
           (List.init stride ~f:(fun b ->
-             rg ~enable:(i.bus_write &: (i.bus_addr ==:. at + (e * stride) + b)) i.bus_wdata)))
+             (* no reset: written by the host before use (section 7) *)
+             Int.incr nreg;
+             reg cspec ~enable:(i.bus_write &: (i.bus_addr ==:. at + (e * stride) + b)) i.bus_wdata
+             -- Printf.sprintf "%s__%d" name !nreg)))
     in
     let lines_t, ctx_t, crc_t =
       match cfg with
       | Some c -> c
       | None ->
-        ( table C.line_at p.lines line_stride
-        , table C.context_at p.contexts context_stride
-        , table C.crc_at p.crc_configs crc_stride )
+        ( table "cfgline" C.line_at p.lines line_stride
+        , table "cfgctx" C.context_at p.contexts context_stride
+        , table "cfgcrc" C.crc_at p.crc_configs crc_stride )
     in
     let fld e (f : Bit_config.field) = select e (f.lo + f.width - 1) f.lo in
     let lf e n = fld e (Bit_config.line_field p n) in
     let cx e n = fld e (Bit_config.find cfs n) in
+    (* a context flag: stored, or a region's parameter not 0 / a flag field
+       not none *)
+    let cx_on e = function
+      | "stf_en" -> cx e "stf_after" <>:. 0
+      | "chr_en" -> cx e "chr_stop" <>:. 0
+      | "chr_oken" -> cx e "chr_ok" <>:. fnone
+      | "won_en" -> cx e "won" <>:. fnone
+      | n -> cx e n ==:. 1
+    in
+    (* a line's pin field: (enabled, the pin; 0 if none) *)
+    let pin_of e n =
+      let v = lf e n in
+      let en = v <>:. Bit_config.pin_none p in
+      en, mux2 en (uresize v pb) (zero pb)
+    in
     let kx e n = fld e (Bit_config.find kfs n) in
     let ctx_of rc = pick rc (Array.to_list ctx_t) in
     let crc_of k = pick k (Array.to_list crc_t) in
@@ -359,21 +379,25 @@ module Make (C : Config) = struct
     let ln_now = mux2 s_now word_line ln_q in
     (* ---------------- line config ---------------- *)
     let le = line_of ln_now in
-    let tim = lf le "tim" and tx_pin = lf le "tx" and rx_pin = lf le "rx" and ck_pin = lf le "ck" in
-    let tx_en = lf le "tx_en" and rx_en = lf le "rx_en" in
+    let tim = lf le "tim" in
+    let tx_en, tx_pin = pin_of le "tx" and rx_en, rx_pin = pin_of le "rx" and ck_en, ck_pin = pin_of le "ck" in
     let lnk = uresize (lf le "ln") 3 +:. 1 in
     let idle = lf le "idle" and lsbf = lf le "ord" and cod = lf le "cod" in
     let t_per = tim ==:. 0 and t_clk = tim ==:. 1 and t_cb = tim ==:. 2 and t_pul = tim ==:. 3 in
     let nrzi = cod ==:. 1 and man = cod ==:. 2 in
-    let rt n base =
-      let en = lf le (n ^ "_en") and two = lf le (n ^ "_two") and c = lf le (n ^ "_cp") in
+    (* TP is a union by TIM: R0's bits are pulses' symbols (R1 and L1 are
+       read only by period and clocked) *)
+    let rt n ?(gate = vdd) base =
+      let en = lf le (n ^ "_en") &: gate and two = lf le (n ^ "_two") and c = lf le (n ^ "_cp") in
       let lo = pick c i.cp in
       let hi = pick (c +:. 1) i.cp in
       let v = uresize (mux2 two (concat_msb [ hi; lo ]) (uresize lo 32)) tb in
       mux2 (en &: (v >: base)) v base
     in
-    let l0_now = mux2 s_now (rt "r0" (lf le "l0")) l0e in
+    let l0_field = mux2 t_pul (uresize (lf le "read") tb) (lf le "l0") in
+    let l0_now = mux2 s_now (rt "r0" ~gate:~:t_pul l0_field) l0e in
     let l1_now = mux2 s_now (rt "r1" (lf le "l1")) l1e in
+    part := "rtlen";
     l0e <-- l0_now;
     l1e <-- l1_now;
     let pin_at v k = pick k (bits_lsb v) in
@@ -397,7 +421,7 @@ module Make (C : Config) = struct
     let s_cyc = s_now in
     (* ---------------- regions at set-up ---------------- *)
     part := "regions";
-    let has n = cx ctx_w n ==:. 1 in
+    let has n = cx_on ctx_w n in
     let closed_crc_q = wire 1 and closed_par_q = wire 1 in
     let comp_reg_chk par = comp_reg &: (cm hw "kind" ==:. k_check) &: (wf k_check hw "par" ==:. par) in
     let closed_crc = closed_crc_q |: comp_reg_chk 0 and closed_par = closed_par_q |: comp_reg_chk 1 in
@@ -606,10 +630,10 @@ module Make (C : Config) = struct
     let fall = prev_rx &: ~:rxl and redge = prev_rx ^: rxl in
     let c1 = cnt +:. 1 in
     (* period *)
-    let smp_code = lf le "tp.smp" in
+    let smp_code = lf le "smp" in
     let half = srl l0_now 1 and quart = srl l0_now 2 in
     let smp = mux smp_code [ l1_now; half; half +: quart; half +: quart ] in
-    let sjw = uresize (lf le "tp.sjw") tb in
+    let sjw = uresize (lf le "sjw") tb in
     let drv_dom = d_v &: dq.ours &: ~:(lsb dq.vals) in
     let rs_en = t_per &: (sjw <>:. 0) &: rx_en &: (em ==:. m_run) &: fall &: lastrd &: ~:rsy &: ~:drv_dom &: ~:man in
     let ph = mux2 xsend (cnt -:. 3) cnt in
@@ -621,7 +645,7 @@ module Make (C : Config) = struct
     let p_run = em ==:. m_run and p_wait = em ==:. m_wait and p_rest = em ==:. m_rest in
     let xsend_now = mux2 s_cyc st_send xsend in
     let man_rx = man &: ~:xsend_now in
-    let p_fresh_wait = ~:st_send &: (((lf le "tp.sjw") <>:. 0) |: (cx ctx_w "chr_en" ==:. 1) |: man) in
+    let p_fresh_wait = ~:st_send &: (((lf le "sjw") <>:. 0) |: cx_on ctx_w "chr_en" |: man) in
     let p_c0 = p_run &: (cnt ==:. 0) &: ~:man_rx in
     let p_to_rest = p_c0 &: after_stop &: xsend &: ~:ready in
     let p_man_take = p_wait &: man_rx &: redge &: (first |: (cnt >=: half +: quart)) in
@@ -648,7 +672,7 @@ module Make (C : Config) = struct
         (mux2 (p_cls &: ~:man_rx) (ofi 3 m_run) (mux2 p_to_rest (ofi 3 m_rest) em))
     in
     (* clocked (our clock) *)
-    let c_edge = lf le "tp.c_edge" and cki = lf le "tp.c_cki" and c_hold = uresize (lf le "tp.c_hold") tb in
+    let c_edge = lf le "edge" and cki = lf le "cki" and c_hold = uresize (lf le "hold") tb in
     let p1lvl = c_edge in
     let p1len = mux2 c_edge l1_now l0_now and p2len = mux2 c_edge l0_now l1_now in
     let odp2 = ck_od &: ~:p1lvl in
@@ -688,12 +712,12 @@ module Make (C : Config) = struct
     let cb_mon =
       List.init p.lines ~f:(fun l ->
         let e = lines_t.(l) in
-        let lvl = pin_at i.pin_level (lf e "ck") in
+        let lvl = pin_at i.pin_level (snd (pin_of e "ck")) in
         let prev = rg lvl in
         (* sample Rise: the change edge is the fall (it leaves 0); Fall: the rise *)
-        let chl = lf e "tp.cb_edge" in
+        let chl = lf e "edge" in
         let ce = (prev ^: lvl) &: (lvl ==: chl) in
-        let hold = lf e "tp.cb_hold" in
+        let hold = lf e "hold" in
         let cbc = wire 16 and cblv = wire 1 and cbs = wire 1 in
         cbc <-- mux2 ce (zero 16) (mux2 (cbc >=: hold) cbc (cbc +:. 1));
         cblv <-- mux2 ce lvl cblv;
@@ -704,7 +728,7 @@ module Make (C : Config) = struct
     let cb_ce = cb_get (fun (a, _, _, _, _) -> a) and cb_se = cb_get (fun (_, b, _, _, _) -> b) in
     let cb_c = cb_get (fun (_, _, c, _, _) -> c) and cb_lv = cb_get (fun (_, _, _, d, _) -> d) in
     let cb_s = cb_get (fun (_, _, _, _, e) -> e) in
-    let cb_hold = lf le "tp.cb_hold" in
+    let cb_hold = lf le "hold" in
     let cb_fresh_now = fresh &: (~:cb_s |: ((ckl ==: cb_lv) &: (cb_c >=: cb_hold))) in
     let cb_fresh_cnt = fresh &: cb_s &: (ckl ==: cb_lv) &: (cb_c <: cb_hold) in
     let cb_hw = em ==:. m_hold in
@@ -726,10 +750,10 @@ module Make (C : Config) = struct
        leaves, so no change edge follows a transfer's last bit: tx releases
        as the next step or the end reaches S2 *)
     let cb_m13 = wire 1 in
-    cb_m13 <-- mux2 s_cyc (ckl ==: ~:(lf le "tp.cb_edge")) cb_m13;
-    (* pulses *)
-    let z0 = lf le "tp.z0_len" and z1 = lf le "tp.z1_len" and o0 = lf le "tp.o0_len" and o1 = lf le "tp.o1_len" in
-    let z0l = lf le "tp.z0_lvl" and z1l = lf le "tp.z1_lvl" and o0l = lf le "tp.o0_lvl" and o1l = lf le "tp.o1_lvl" in
+    cb_m13 <-- mux2 s_cyc (ckl ==: ~:(lf le "edge")) cb_m13;
+    (* pulses (both symbols start at Z0's level) *)
+    let z0 = lf le "z0_len" and z1 = lf le "z1_len" and o0 = lf le "o0_len" and o1 = lf le "o1_len" in
+    let z0l = lf le "z0_lvl" and z1l = lf le "z1_lvl" and o0l = lf le "z0_lvl" and o1l = lf le "o1_lvl" in
     let ext x = uresize x 21 in
     let ztot = ext z0 +: ext z1 and otot = ext o0 +: ext o1 in
     let mintot = umin ztot otot in
@@ -788,7 +812,7 @@ module Make (C : Config) = struct
     in
     let rbits = concat_lsb (List.init 4 ~f:rbit_lane) in
     let arb_h = cx ctx_h "arb" ==:. 1 and mon_h = cx ctx_h "mon" ==:. 1 in
-    let stf_h = cx ctx_h "stf_en" ==:. 1 and chr_h = cx ctx_h "chr_en" ==:. 1 in
+    let stf_h = cx_on ctx_h "stf_en" and chr_h = cx_on ctx_h "chr_en" in
     let crc_h = cx ctx_h "crc_en" ==:. 1 and par_h = cx ctx_h "par_en" ==:. 1 in
     let reader (d : desc) valid =
       let rv = r_now &: valid in
@@ -827,7 +851,7 @@ module Make (C : Config) = struct
       let par_good = b0 ==: mux2 (cx ctx_h "chr_par" ==:. 2) ~:cpar_r cpar_r in
       let par_rd = rv &: is b_par &: rd_theirs in
       let stop_rd = rv &: is b_stop &: rd_theirs in
-      let chr_oken = cx ctx_h "chr_oken" ==:. 1 in
+      let chr_oken = cx_on ctx_h "chr_oken" in
       let chr_err = (par_rd &: ~:par_good &: ~:chr_oken) |: (stop_rd &: ~:b0) in
       (* stream / until overrun *)
       let wend = rv &: d.wlast in
@@ -1013,7 +1037,7 @@ module Make (C : Config) = struct
     let char_good_now = mux2 ra.par_rd ra.par_good vdd &: mux2 ra.stop_rd (lsb ra.fv) vdd in
     let chr_acc_next = chr_acc_in &: char_good_now in
     chr_acc <-- chr_acc_next;
-    let chr_flag_w = ra.stop_rd &: rdd.clast &: (cx ctx_h "chr_oken" ==:. 1) in
+    let chr_flag_w = ra.stop_rd &: rdd.clast &: cx_on ctx_h "chr_oken" in
     (* ---------------- reader registers and writes ---------------- *)
     part := "reader";
     let fv = ra.fv in
@@ -1129,12 +1153,12 @@ module Make (C : Config) = struct
     cntp_d <-- count_val;
     (* ---------------- flag ports ---------------- *)
     part := "ports";
-    let won_en_w = cx word_ctx "won_en" ==:. 1 in
+    let won_en_w = cx_on word_ctx "won_en" in
     let reqs =
       [ (d_fl_wr &: ~:kill, uresize d_dest fb, lsb fv)
       ; (chk_ok_w &: ~:kill, wf k_check hw "ok", ck_in &: ~:ck_bad)
       ; (s_cyc &: won_en_w, cx word_ctx "won", st_send)
-      ; (ra.loss &: (cx ctx_h "won_en" ==:. 1), cx ctx_h "won", gnd)
+      ; (ra.loss &: cx_on ctx_h "won_en", cx ctx_h "won", gnd)
       ; (ud_end &: (ud_ok <>:. fnone), ud_ok, mux2 (u_wend) (crc_o.at_residue &: (uresize nb1 6 >: uresize crc_wm1 6)) okw)
       ; (chr_flag_w &: ~:kill, cx ctx_h "chr_ok", chr_acc_next)
       ]
@@ -1199,7 +1223,7 @@ module Make (C : Config) = struct
     in
     let tx_code j = if j = 0 then mux2 t_pul pu_tx txl_now.(0) else txl_now.(j) in
     (* our clock *)
-    let ck_drv = t_clk &: lf le "ck_en" in
+    let ck_drv = t_clk &: ck_en in
     let ck_run = wire 1 in
     ck_run <-- mux2 kill gnd (t_clk &: ((em_next ==:. m_run) |: (em_next ==:. m_p2) |: (em_next ==:. m_p2w) |: (em_next ==:. m_p1w)));
     (* ---------------- engine registers ---------------- *)
