@@ -251,11 +251,10 @@ module Make (C : Config) = struct
     if List.length l >= n then mux idx (List.take l n) else mux idx (l @ [ gnd ])
   ;;
 
-  let create_with_monitor ram (i : _ I.t) =
+  let create_with_monitor ?storage ?rf_storage ram (i : _ I.t) =
     let spec = Reg_spec.create ~clock:i.clock ~clear:i.clear () in
-    (* configuration and the RF: no reset needed by the spec beyond what is
-       listed in section 7 *)
-    let cspec = Reg_spec.create ~clock:i.clock () in
+    (* configuration and the RF: Storage words (no reset), [storage] and
+       [rf_storage] their cells *)
     let rg ?enable d = reg spec ?enable d in
     let bu = i.bit in
     let bus = i.bus in
@@ -266,7 +265,11 @@ module Make (C : Config) = struct
     let idle = ~:running in
     let at off = bus.addr ==:. C.base + off in
     let hwa off = bus.write &: at off in
-    let hw off = hwa off &: idle in
+    (* one signal per offset: words of one byte share its clock gate *)
+    let hws = Hashtbl.create (module Int) in
+    let hw off = Hashtbl.find_or_add hws off ~default:(fun () -> hwa off &: idle) in
+    let cfg_bank = Storage.bank ?kind:storage ~clock:i.clock bus.wdata in
+    let cfg_word ~enable f = Storage.word cfg_bank ~enable f in
     (* A config field [lo, lo + width) of entry [e] of region [r], written
        by the host while idle, one byte at a time. *)
     (* registers are named by part (PART__n), for the area by part *)
@@ -281,7 +284,7 @@ module Make (C : Config) = struct
       let parts =
         List.map bytes ~f:(fun b ->
           let l = Int.max lo (8 * b) and h = Int.min (lo + width) ((8 * b) + 8) in
-          named ("cfg" ^ r) (reg cspec ~enable:(hw (Map.addr p r ~e b)) (select bus.wdata ((h - 1) % 8) (l % 8))))
+          named ("cfg" ^ r) (cfg_word ~enable:(hw (Map.addr p r ~e b)) (fun d -> select d ((h - 1) % 8) (l % 8))))
       in
       v <== concat_lsb parts;
       v
@@ -411,9 +414,11 @@ module Make (C : Config) = struct
                  let en = hw (Map.addr p "channel" ~e:c b) in
                  let low = List.filter (List.range l h) ~f:(fun k -> k - lo0 < kept) in
                  let high = List.filter (List.range l h) ~f:(fun k -> k - lo0 >= kept) in
-                 let bits l = List.map l ~f:(fun k -> bit bus.wdata (k % 8)) in
-                 ( List.map (bits low) ~f:(fun d -> named "cfgchannel" (reg cspec ~enable:en d))
-                 , if List.is_empty high then [] else [ named "cfgchannel" (reg cspec ~enable:en (reduce ~f:( |: ) (bits high))) ] ))
+                 let bits d l = List.map l ~f:(fun k -> bit d (k % 8)) in
+                 ( List.map low ~f:(fun k -> named "cfgchannel" (cfg_word ~enable:en (fun d -> bit d (k % 8))))
+                 , if List.is_empty high
+                   then []
+                   else [ named "cfgchannel" (cfg_word ~enable:en (fun d -> reduce ~f:( |: ) (bits d high))) ] ))
              in
              let low = concat_lsb (List.concat_map parts ~f:fst) in
              ( low
@@ -867,14 +872,16 @@ module Make (C : Config) = struct
     let h_word = select rf_off rb 1 in
     let h_dec = binary_to_onehot h_word in
     let w_dec = binary_to_onehot w_addr in
+    let rf_even = Storage.bank ?kind:rf_storage ~clock:i.clock bus_even
+    and rf_odd = Storage.bank ?kind:rf_storage ~clock:i.clock bus_odd in
     List.iteri rf ~f:(fun idx r ->
       let we = (w_en &: bit w_dec idx) |: (if idx % 2 = 1 then w_pair &: bit w_dec (idx - 1) else gnd) in
       let h b = h_rf &: (lsb rf_off ==:. b) &: bit h_dec idx in
       let lo_en = we |: h 0
       and hi_en = we |: h 1 in
-      let d = if idx % 2 = 1 then bus_odd else bus_even in
-      let lo = named "rf" (reg cspec ~enable:lo_en (sel_bottom d 8)) in
-      let hi = named "rf" (reg cspec ~enable:hi_en (sel_top d 8)) in
+      let d = if idx % 2 = 1 then rf_odd else rf_even in
+      let lo = named "rf" (Storage.word d ~enable:lo_en (fun d -> sel_bottom d 8)) in
+      let hi = named "rf" (Storage.word d ~enable:hi_en (fun d -> sel_top d 8)) in
       r <== hi @: lo;
       let tag = List.nth_exn tags idx in
       let set = bu.tag &: running &: tag_hit (of_int ~width:rb idx) in
@@ -886,7 +893,7 @@ module Make (C : Config) = struct
        follows writes to that word (the W port, a host byte, a tag) *)
     List.iteri cp ~f:(fun c v ->
       let load = hw (copy_r.at + (c * copy_r.stride)) in
-      let src = uresize (named "cfgcopy" (reg cspec ~enable:load src_narrow)) rb in
+      let src = uresize (named "cfgcopy" (cfg_word ~enable:load (fun d -> select d (Isa.clog2 p.rf_words) 1))) rb in
       let core = (w_en &: (w_addr ==: src)) |: (w_pair &: lsb src &: (w_addr ==: (src &: ~:(one rb)))) in
       let host b = h_rf &: (lsb rf_off ==:. b) &: (h_word ==: src) in
       let lo_en = core |: host 0
@@ -1109,6 +1116,6 @@ module Make (C : Config) = struct
       } )
   ;;
 
-  let create_with_sram ram i = fst (create_with_monitor ram i)
+  let create_with_sram ?storage ?rf_storage ram i = fst (create_with_monitor ?storage ?rf_storage ram i)
   let create i = create_with_sram Prog_store.model i
 end

@@ -248,7 +248,7 @@ module Make (C : Config) = struct
     ; inv : Signal.t (* internal invariants (strengthen the induction; checked in the tests) *)
     }
 
-  let create_with_monitor ?cfg (i : _ I.t) =
+  let create_with_monitor ?cfg ?storage (i : _ I.t) =
     let spec = Reg_spec.create ~clock:i.clock ~clear:i.clear () in
     (* registers are named by part (PART__n), for the area by part *)
     let part = ref "config" and nreg = ref 0 in
@@ -267,14 +267,14 @@ module Make (C : Config) = struct
     let dec_sat x = mux2 (x ==:. 0) x (x -:. 1) in
     (* ---------------- configuration ---------------- *)
     part := "config";
-    let cspec = Reg_spec.create ~clock:i.clock () in
+    let bank = Storage.bank ?kind:storage ~clock:i.clock i.bus_wdata in
     let table name at n stride =
       Array.init n ~f:(fun e ->
         concat_lsb
           (List.init stride ~f:(fun b ->
              (* no reset: written by the host before use (section 7) *)
              Int.incr nreg;
-             reg cspec ~enable:(i.bus_write &: (i.bus_addr ==:. at + (e * stride) + b)) i.bus_wdata
+             Storage.word bank ~enable:(i.bus_write &: (i.bus_addr ==:. at + (e * stride) + b)) Fn.id
              -- Printf.sprintf "%s__%d" name !nreg)))
     in
     let lines_t, ctx_t, crc_t =
@@ -1355,5 +1355,5 @@ module Make (C : Config) = struct
     in
     o, m
 
-  let create ?cfg i = fst (create_with_monitor ?cfg i)
+  let create ?cfg ?storage i = fst (create_with_monitor ?cfg ?storage i)
 end

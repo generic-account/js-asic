@@ -1,5 +1,9 @@
-(* Usage: blocks.exe OUT_DIR -- writes each fixed block's Verilog, for area estimates. *)
+(* Usage: blocks.exe OUT_DIR [CONFIG [RF]] -- writes each fixed block's
+   Verilog, for area estimates; CONFIG, RF: the cells of the config tables
+   and of the RF (Storage: flops, gated, latches; default flops). *)
 open Hardcaml
+
+let kind n = if Array.length Sys.argv > n then Some (Js_asic.Storage.kind_of_string Sys.argv.(n)) else None
 
 let write dir name circuit =
   Out_channel.with_open_text (Filename.concat dir (name ^ ".v")) (fun oc ->
@@ -61,7 +65,7 @@ let () =
     end)
   in
   let module C = Circuit.With_interface (B.I) (B.O) in
-  write dir "bit_unit" (C.create_exn ~name:"bit_unit" (B.create ?cfg:None))
+  write dir "bit_unit" (C.create_exn ~name:"bit_unit" (B.create ?cfg:None ?storage:(kind 2)))
 
 (* The engine's control core at Isa.default; the program store SRAM is a blackbox. *)
 let () =
@@ -70,7 +74,7 @@ let () =
   let module K = Js_asic.Core.Make (struct let p = p let base = 0x1000 end) in
   let module C = Circuit.With_interface (K.I) (K.O) in
   let ram = Js_asic.Prog_store.instance ~name:"prog_ram" in
-  write dir "core" (C.create_exn ~name:"core" (K.create_with_sram ram));
+  write dir "core" (C.create_exn ~name:"core" (K.create_with_sram ?storage:(kind 2) ?rf_storage:(kind 3) ram));
   let oc = open_out_gen [ Open_append; Open_text ] 0 (Filename.concat dir "core.v") in
   Printf.fprintf oc
     {|(* blackbox *) module prog_ram(input A_CLK, A_MEN, A_REN, A_WEN,
