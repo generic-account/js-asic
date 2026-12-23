@@ -2471,3 +2471,20 @@ let summary (p : program) =
       pr "  %s copies %s%s\n" (phys_name c.pin) (phys_name c.from) (if c.inverted then ", inverted" else ""))
     p.copies;
   Buffer.contents b
+
+module Cost = struct
+  let ops = ops
+  let stores = stores
+  let assign_ops = assign_ops
+  let timer_ops = timer_ops
+  let setup = setup
+  let own_work = own_work
+
+  type nonrec gap = gap = { work : int; words : int; queued : bool }
+
+  let frame_start = frame_start
+  let after_bit = after_bit
+  let gap_cost = gap_cost
+  let after_item = after_item
+  let after_test = after_test
+end

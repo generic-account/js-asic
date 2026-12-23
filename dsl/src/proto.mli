@@ -698,3 +698,26 @@ val summary : program -> string
 (** the chip, and per instance its engine class, pins and needs, and its
     process's params, results, FIFOs, longest run and costliest step,
     register words and flags *)
+
+(**/**)
+
+(** The checker's cycle costs (Time; Lines: due), for the reference
+    interpreter (dsl/interp), which must not re-derive them. [assign_ops x
+    e] is [x := e]'s for [e]; [setup] a timed step's, at the end of the run
+    before it. *)
+module Cost : sig
+  val ops : Ir.expr -> int
+  val stores : Ir.expr -> int
+  val assign_ops : Ir.expr -> Ir.expr -> int
+  val timer_ops : Ir.expr -> int
+  val setup : Ir.node -> int
+  val own_work : sending:bool -> Ir.node -> int
+
+  type gap = { work : int; words : int; queued : bool }
+
+  val frame_start : gap
+  val after_bit : gap
+  val gap_cost : gap -> int -> int
+  val after_item : gap -> Ir.node -> int -> gap
+  val after_test : gap -> Ir.expr -> gap
+end

@@ -1,0 +1,4 @@
+; The reference interpreter: a cycle-accurate simulation of a program's IR.
+(library
+ (name protointerp)
+ (libraries protodsl hardcaml))

@@ -1,0 +1,22 @@
+; Loopback pairs on the interpreter, against hand-worked cycles. The
+; example protocols they run are copied in (the examples are executables).
+(copy_files# ../../examples/glitch.ml)
+(copy_files# ../../examples/uart.ml)
+(copy_files# ../../examples/spi.ml)
+(copy_files# ../../examples/i2c.ml)
+(copy_files# ../../examples/can.ml)
+(copy_files# ../../examples/swd.ml)
+(copy_files# ../../examples/eth10.ml)
+(copy_files# ../../examples/boards.ml)
+(copy_files# ../../fanout/onewire.ml)
+
+(executable
+ (name test_interp)
+ (libraries protodsl protointerp hardcaml)
+ (preprocess
+  (pps ppx_proto)))
+
+(rule
+ (alias runtest)
+ (action
+  (run ./test_interp.exe)))
