@@ -1,14 +1,11 @@
-; Loopback pairs on the interpreter, against hand-worked cycles. The
-; example protocols they run are copied in (the examples are executables).
-(copy_files# ../../examples/glitch.ml)
-(copy_files# ../../examples/uart.ml)
-(copy_files# ../../examples/spi.ml)
-(copy_files# ../../examples/i2c.ml)
-(copy_files# ../../examples/can.ml)
-(copy_files# ../../examples/swd.ml)
-(copy_files# ../../examples/eth10.ml)
-(copy_files# ../../examples/boards.ml)
-(copy_files# ../../fanout/onewire.ml)
+; The interpreter's tests: loopback pairs and every board of dsl/examples
+; and dsl/fanout against a test partner, checked against hand-worked
+; cycles and the protocols' standards. The protocols are copied in (the
+; examples and fanout directories are executables).
+(copy_files# ../../examples/{boards,can,eth10,glitch,i2c,spi,swd,uart}.ml)
+
+(copy_files#
+ ../../fanout/{biss,can_fd,cec,dali,dmx512,dshot,hdlc,i2s,ir_nec,jtag,lin,mdio,modbus,onewire,ps2,qspi,sd,sent,usb_ls,wiegand,ws2812}.ml)
 
 (executable
  (name test_interp)

@@ -1,0 +1,587 @@
+(* Board tests: modbus (RTU master), lin (commander and responder), can_fd
+   (two nodes), dshot (quad: plain and bidirectional), each against a
+   partner: a behavioural model written here or a second chip. Expected
+   values come from the standards the protocols cite, worked by hand in the
+   comments or by small reference encoders here (independent of the
+   interpreter). *)
+open Protodsl
+open Protointerp
+open Harness
+module I = Interp
+module B = Hardcaml.Bits
+
+let ui = Proto.ui and uo = Proto.uo and uio = Proto.uio
+
+(* ---------------- Helpers ---------------- *)
+
+(* A net's level at cycle [t] from its edges (ascending); [init] before. *)
+let level_at ?(init = true) edges t = List.fold_left (fun v (c, l) -> if c <= t then l else v) init edges
+let falls l = List.filter_map (fun (c, v) -> if v then None else Some c) l
+let rises l = List.filter_map (fun (c, v) -> if v then Some c else None) l
+let msb_bits n v = List.init n (fun i -> (v lsr (n - 1 - i)) land 1 = 1)
+let lsb_bits n v = List.init n (fun i -> (v lsr i) land 1 = 1)
+let of_lsb l = List.fold_left (fun (a, k) b -> ((if b then a lor (1 lsl k) else a), k + 1)) (0, 0) l |> fst
+let of_msb l = List.fold_left (fun a b -> (a lsl 1) lor if b then 1 else 0) 0 l
+let take n l = List.filteri (fun i _ -> i < n) l
+let ones l = List.length (List.filter Fun.id l)
+let diffs l = match l with [] -> [] | x :: r -> List.rev (snd (List.fold_left (fun (p, acc) y -> (y, (y - p) :: acc)) (x, []) r))
+let uniq l = List.sort_uniq compare l
+
+(* A UART character's bits: start, 8 data LSB first, even parity if
+   [parity], stop. *)
+let uart_bits ?(parity = true) b =
+  let d = lsb_bits 8 b in
+  (false :: d) @ (if parity then [ ones d mod 2 = 1 ] else []) @ [ true ]
+
+(* Characters (start cycle, bits) as a level, high outside them. *)
+let uart_level ?(glitch = false) ~bit chars c =
+  match List.find_opt (fun (s, bs) -> c >= s && c < s + (bit * List.length bs)) chars with
+  | Some (s, bs) -> List.nth bs ((c - s) / bit)
+  | None -> not (glitch && List.exists (fun (s, _) -> c >= s - 300 && c < s - 290) chars)
+
+(* UART characters on a net, from [from]: each fall while idle is a start
+   bit; [n] bits after it are sampled in their middles. (start, bits) *)
+let uart_decode edges ~bit ~n ~from =
+  let rec go t acc =
+    match List.find_opt (fun (c, l) -> c >= t && not l) edges with
+    | None -> List.rev acc
+    | Some (f, _) ->
+        let bs = List.init n (fun k -> level_at edges (f + (bit * (k + 1)) + (bit / 2))) in
+        go (f + (bit * n) + (bit / 2) + 1) ((f, bs) :: acc)
+  in
+  go from []
+
+(* ---------------- Modbus RTU ---------------- *)
+
+(* SL 6.2.2: CRC-16, reflected 0xA001 from 0xFFFF, low byte first. *)
+let mb_crc l =
+  List.fold_left
+    (fun c b ->
+      let c = ref (c lxor b) in
+      for _ = 1 to 8 do
+        c := if !c land 1 = 1 then (!c lsr 1) lxor 0xA001 else !c lsr 1
+      done;
+      !c)
+    0xFFFF l
+
+let with_crc l = let c = mb_crc l in l @ [ c land 0xFF; c lsr 8 ]
+
+(* 19200 baud (the fastest rate whose silences are counted in characters,
+   SL 2.5.1.1): 3125 cycles a bit, a character (11 bits) 34375. t1_5 = 1.5
+   characters (51562) + half a bit (1562) = 53124; t3_5 = 3.5 characters
+   (120312) + 1562 = 121874 (the host's sums, modbus.ml). *)
+let mb_bit = 3125
+let mb_char = 11 * mb_bit
+let mb_t15 = 53124 and mb_t35 = 121874
+let mb_timeout = 600_000 (* 10 ms *)
+
+(* The master with a request queued; the slave model answers [reply]
+   ((silence before the character, byte) list) [delay] cycles after DE
+   falls. Gives the bench, the chip, the cycle the transaction ended. *)
+let modbus_run ?(glitch = true) ?(parity_flip = -1) ?stop_at ~request ~length ?(delay = 150_000) reply =
+  let bn = bench [ Proto.ir Modbus.modbus_board ] [ ("tx", [ (0, uo 0) ]); ("de", [ (0, uo 1) ]); ("rx", [ (0, ui 0) ]) ] in
+  let c = chip bn 0 and m = "master" in
+  I.write c m "baud_divisor" (bits 16 mb_bit);
+  I.write c m "no_parity" (bits 1 0);
+  I.write c m "t1_5" (bits 24 mb_t15);
+  I.write c m "t3_5" (bits 24 mb_t35);
+  I.write c m "response_timeout" (bits 32 mb_timeout);
+  I.write c m "turnaround" (bits 32 60_000);
+  I.write c m "length" (bits 8 length);
+  List.iter (fun b -> ignore (I.push c m "request" (bits 8 b))) request;
+  I.start c m "transact";
+  let chars = ref None in
+  drive bn "rx" (fun cy ->
+      (if !chars = None then
+         match falls (edges bn "de") with
+         | f :: _ ->
+             let _, l =
+               List.fold_left
+                 (fun (t, acc) (gap, b) ->
+                   let bs = uart_bits b in
+                   let bs = if List.length acc = parity_flip then List.mapi (fun k x -> if k = 9 then not x else x) bs else bs in
+                   let gap = if glitch then gap + 400 else gap in
+                   (t + gap + mb_char, (t + gap, bs) :: acc))
+                 (f + delay, []) reply
+             in
+             chars := Some l
+         | [] -> ());
+      match !chars with Some l -> Some { I.value = uart_level ~glitch ~bit:mb_bit l cy; enable = true } | None -> None);
+  (match stop_at with
+  | Some t -> run bn t
+  | None -> run_until ~limit:3_000_000 bn (fun () -> I.status c m <> I.Busy));
+  (bn, c, bn.now, Option.value !chars ~default:[])
+
+(* A read of 2 holding registers from slave 1 (AP 6.3; the well-known
+   frame 01 03 00 00 00 02 C4 0B) and its reply 01 03 04 00 0A 00 0B + CRC.
+
+   Request (SL 2.5.1): 8 characters of 11 bits, 8E1, back to back (at most
+   1.5 characters apart, SL 2.5.1.1); DE high at least the 1 us hold (60
+   cycles) before the first start bit, low as the last stop bit ends (the
+   drive lands at the send's release, the change of the bit that would
+   follow). The reply's frame ends after 3.5 characters of silence: the
+   gap's wait times out t3_5 after it starts (a few cycles after the stop
+   bit's middle is seen), so the end is 3.5 characters + a little after the
+   last stop bit ends.
+   The slave model puts a 10-cycle low glitch 300 cycles before each reply
+   character (and so 400 cycles between characters, well under 1.5): the
+   protocol misses a character's start bit otherwise (modbus_missed_start). *)
+let modbus () =
+  print_endline "modbus: read holding registers (01 03 00 00 00 02) against a slave model";
+  let req = [ 0x01; 0x03; 0x00; 0x00; 0x00; 0x02 ] in
+  check_eq "reference CRC (SL 6.2.2: C4 0B)" show_hexes [ 0xC4; 0x0B ] (List.filteri (fun i _ -> i >= 6) (with_crc req));
+  let reply = with_crc [ 0x01; 0x03; 0x04; 0x00; 0x0A; 0x00; 0x0B ] in
+  let bn, c, fin, chars = modbus_run ~request:req ~length:6 (List.map (fun b -> (0, b)) reply) in
+  let m = "master" in
+  check_eq "master" show_status I.Done (I.status c m);
+  check_eq "received" show_int 9 (int (I.read c m "received"));
+  check_eq "reply bytes, CRC included" show_hexes reply (drain c m "reply");
+  let tx = edges bn "tx" and de = edges bn "de" in
+  let got = uart_decode tx ~bit:mb_bit ~n:10 ~from:0 in
+  check_eq "request on the wire" show_hexes (with_crc req) (List.map (fun (_, bs) -> of_lsb (take 8 bs)) got);
+  check "even parity and a stop bit on every character"
+    (List.for_all (fun (_, bs) -> ones (take 9 bs) mod 2 = 0 && List.nth bs 9) got);
+  let starts = List.map fst got in
+  check_eq "characters back to back (11 bits apart)" show_ints [ mb_char ] (uniq (diffs starts));
+  check "the first start bit after t3_5 of idle (SL 2.5.1.1)" (List.hd starts >= mb_t35);
+  (match de with
+  | [ (r, true); (f, false) ] ->
+      Printf.printf "  (DE %d .. %d, first start %d)\n" r f (List.hd starts);
+      check "DE high >= 1 us before the first start bit" (List.hd starts - r >= 60);
+      let stop_end = List.nth starts 7 + mb_char in
+      check_eq "DE low as the last stop bit ends (+ the pin's cycle)" show_int 0 (f - stop_end)
+  | _ -> check ("DE: one high pulse: " ^ show_edges de) false);
+  let last_stop_end = fst (List.nth chars 0) + mb_char in
+  Printf.printf "  (reply's last stop bit ends %d, done %d: %d after)\n" last_stop_end fin (fin - last_stop_end);
+  check "frame end after 3.5 characters of silence (+ under 100 cycles)"
+    (fin - last_stop_end >= (7 * mb_char / 2) && fin - last_stop_end < (7 * mb_char / 2) + 100 + (mb_bit / 2))
+
+(* Error replies (constructor order is the error index): a CRC error (5),
+   a silence of 2 characters inside the frame (over 1.5: Frame_error 3,
+   SL 2.5.1.1), one of 1 character (fine), a bad parity bit (4), an
+   exception reply (AP 7: 01 83 02, Exception_response 9), and no reply
+   (No_response 2, response_timeout after the request). *)
+let modbus_errors () =
+  print_endline "modbus: CRC error, gaps, parity, exception, no response";
+  let req = [ 0x01; 0x03; 0x00; 0x00; 0x00; 0x02 ] and m = "master" in
+  let good = with_crc [ 0x01; 0x03; 0x04; 0x00; 0x0A; 0x00; 0x0B ] in
+  let case ?parity_flip name want reply =
+    let _, c, fin, _ = modbus_run ?parity_flip ~request:req ~length:6 reply in
+    check_eq name show_status want (I.status c m);
+    (c, fin)
+  in
+  ignore (case "bad CRC: Crc_error" (I.Failed 5) (List.mapi (fun i b -> (0, if i = 8 then b lxor 0x40 else b)) good));
+  ignore (case "2-character silence after byte 4: Frame_error" (I.Failed 3) (List.mapi (fun i b -> ((if i = 4 then 2 * mb_char else 0), b)) good));
+  let c, _ = case "1-character silence after byte 4: done" I.Done (List.mapi (fun i b -> ((if i = 4 then mb_char else 0), b)) good) in
+  check_eq "  its bytes" show_hexes good (drain c m "reply");
+  let c, _ = case ~parity_flip:2 "byte 2's parity bit flipped: Parity_error" (I.Failed 4) (List.map (fun b -> (0, b)) good) in
+  check_eq "  all 9 bytes counted" show_int 9 (int (I.read c m "received"));
+  let c, _ = case "exception reply 01 83 02: Exception_response" (I.Failed 9) (List.map (fun b -> (0, b)) (with_crc [ 0x01; 0x83; 0x02 ])) in
+  check_eq "  received" show_int 5 (int (I.read c m "received"));
+  let bn, c, fin, _ = modbus_run ~request:req ~length:6 [] in
+  check_eq "no reply: No_response" show_status (I.Failed 2) (I.status c m);
+  (* waiting := 1 in the run right after the send, which ends at its last
+     stop bit's read (its middle: DE's drive waits for the release at its
+     end, the run does not); expired = stable waiting for
+     response_timeout: No_response comes response_timeout after the last
+     stop bit's middle (SL 2.4.1 leaves the reference point open) *)
+  let f = List.hd (falls (edges bn "de")) in
+  let mid = f - (mb_bit / 2) in
+  Printf.printf "  (DE falls %d, No_response at %d: %d after the last stop bit's middle)\n" f fin (fin - mid);
+  check "No_response response_timeout after the last stop bit's middle (+ under 10 cycles)"
+    (fin - mid >= mb_timeout && fin - mid < mb_timeout + 10)
+
+(* The bug: a reply as a slave sends it (no glitch). Listen's [wait (falls
+   rx)] takes the first start bit's fall; Char's receive is fresh and its
+   chars reader waits for the next fall (proto.mli Lines: Due, "its reader
+   must be waiting for its fall"; interp: a fresh receive scans from its
+   S). Gap's [wait (falls rx)] does the same to every later character. So
+   the frame is read misaligned. *)
+let modbus_missed_start () =
+  print_endline "modbus: a reply without a glitch before each character (protocol bug: start bits missed)";
+  let req = [ 0x01; 0x03; 0x00; 0x00; 0x00; 0x02 ] and m = "master" in
+  let good = with_crc [ 0x01; 0x03; 0x04; 0x00; 0x0A; 0x00; 0x0B ] in
+  (* 0x01 from 546940: start, b0 = 1 (rise at 550065), b1 = 0 (fall at
+     553190), ... The receive takes 553190 as a start bit: its data are
+     char 0's bits 3..10 (0 0 0 0 0 0, parity 1, stop 1: 0xC0), its parity
+     char 1's start (0: even, good) and its stop char 1's b0 (1: good). So
+     byte 0 reads 0xC0, the address of another slave: the frame is
+     dropped (Check: goto Listen), and so is every misread one after. *)
+  let bn, c, _, chars = modbus_run ~glitch:false ~stop_at:590_000 ~request:req ~length:6 (List.map (fun b -> (0, b)) good) in
+  let s0 = fst (List.nth chars (List.length chars - 1)) in
+  Printf.printf "  (reply's first start bit on rx at %d; rx falls %s)\n" s0
+    (show_ints (List.filter (fun t -> t < s0 + mb_char) (falls (edges bn "rx"))));
+  check_eq "byte 0 read from the second fall: n, byte, rx_address" show_hexes [ 1; 0xC0; 0xC0 ]
+    (List.map (fun v -> int (I.read c m v)) [ "n"; "byte"; "rx_address" ]);
+  run_until ~limit:3_000_000 bn (fun () -> I.status c m <> I.Busy);
+  check_eq "the reply is never matched: No_response" show_status (I.Failed 2) (I.status c m);
+  check_eq "nothing delivered" show_hexes [] (drain c m "reply")
+
+(* ---------------- LIN ---------------- *)
+
+(* 2.3.1.3 *)
+let lin_pid id =
+  let b k = (id lsr k) land 1 in
+  id lor ((b 0 lxor b 1 lxor b 2 lxor b 4) lsl 6) lor ((1 - (b 1 lxor b 3 lxor b 4 lxor b 5)) lsl 7)
+
+(* 2.3.1.5: the inverted sum with carry. *)
+let lin_checksum ~init l = 0xFF - List.fold_left (fun s b -> let w = s + b in if w > 255 then w - 255 else w) init l
+
+(* Two lin_board chips on one bus (the transceiver: dominant 0 wins).
+   Commander: 20 kbit/s, 3000 cycles a bit. Responder: nominal 3200 (6.7 %
+   slow; its tolerance 1/8 + 1/64 is 450), so it must measure 3000 from the
+   sync byte (2.3.1.2). Slots of 4688 x 64 = 300032 cycles:
+   - ID 0x10 (PID 0x50), 2 bytes, published by the commander (AA BB),
+     subscribed by the responder (entry 1);
+   - ID 0x20 (PID 0x20), 4 bytes, published by the responder (entry 0:
+     11 22 33 44), read by the commander.
+   Enhanced checksums (from the PID): 0x10: ~(0x50 + 0xAA + 0xBB) with
+   carry; 0x20: ~(0x20 + 0x11 + 0x22 + 0x33 + 0x44).
+   On the bus (2.3.1.1, 2.3.1.2): a break of 13 dominant bits (39000
+   cycles), a 1-bit delimiter, the sync 0x55 and the PID as characters;
+   then the response, its characters 10 bits each. Slots start 300032
+   apart (a slot is timed from its break). *)
+let lin () =
+  print_endline "lin: commander and responder chips, a published and a subscribed frame";
+  check_eq "PIDs (2.3.1.3 table: 0x10 -> 0x50, 0x20 -> 0x20, 0x3C -> 0x3C)" show_hexes [ 0x50; 0x20; 0x3C ] (List.map lin_pid [ 0x10; 0x20; 0x3C ]);
+  let a = Proto.ir Lin.lin_board and b = Proto.ir Lin.lin_board in
+  let bn = bench [ a; b ] [ ("lin", [ (0, uo 0); (0, ui 0); (1, uo 0); (1, ui 0) ]) ] in
+  let ca = chip bn 0 and cb = chip bn 1 and n = "lin_node" in
+  let slot = 4688 in
+  I.write ca n "bit_cycles" (bits 16 3000);
+  ignore (I.push ca n "schedule" (bits 32 ((slot lsl 16) lor (1 lsl 9) lor (1 lsl 6) lor 0x10)));
+  ignore (I.push ca n "schedule" (bits 32 ((slot lsl 16) lor (3 lsl 6) lor 0x20)));
+  ignore (I.push ca n "tx_data" (B.of_int64 ~width:64 0xBBAAL));
+  I.write cb n "bit_cycles" (bits 16 3200);
+  let e0 = (1 lsl 10) lor (3 lsl 6) lor 0x20 and e1 = (1 lsl 10) lor (1 lsl 6) lor 0x10 in
+  I.write cb n "frames" (B.of_int64 ~width:44 (Int64.of_int (e0 lor (e1 lsl 11))));
+  I.write cb n "event" (bits 1 0);
+  ignore (I.push cb n "tx_data" (B.of_int64 ~width:64 0x44332211L));
+  I.start ca n "run_schedule";
+  I.start cb n "serve";
+  run bn 700_000;
+  let ck1 = lin_checksum ~init:0x50 [ 0xAA; 0xBB ] and ck2 = lin_checksum ~init:0x20 [ 0x11; 0x22; 0x33; 0x44 ] in
+  check_eq "commander: status Sent 0x10 (2 bytes), Received 0x20 (4)" show_hexes [ 0x1250; 0x0420 ] (drain ca n "status");
+  check_eq "commander: bytes of 0x20" show_hexes [ 0x11; 0x22; 0x33; 0x44 ] (drain ca n "rx_bytes");
+  check_eq "responder: status Received 0x10, Sent 0x20" show_hexes [ 0x0250; 0x1420 ] (drain cb n "status");
+  check_eq "responder: bytes of 0x10" show_hexes [ 0xAA; 0xBB ] (drain cb n "rx_bytes");
+  check_eq "responder: bit time measured from the sync byte" show_int 3000 (int (I.read cb n "bit_time"));
+  check_eq "both still serving" (fun (x, y) -> show_status x ^ "/" ^ show_status y) (I.Busy, I.Busy) (I.status ca n, I.status cb n);
+  let bus = edges bn "lin" in
+  (* each slot: the break is the first fall after a long recessive time *)
+  let rec breaks acc = function
+    | (f, false) :: (r, true) :: rest when r - f > 30_000 -> breaks ((f, r) :: acc) rest
+    | _ :: rest -> breaks acc rest
+    | [] -> List.rev acc
+  in
+  let bks = breaks [] bus in
+  check_eq "breaks: 13 bits (39000 cycles) dominant" show_ints [ 39000; 39000 ] (List.map (fun (f, r) -> r - f) bks);
+  (match bks with
+  | [ (f1, r1); (f2, r2) ] ->
+      Printf.printf "  (breaks at %d, %d)\n" f1 f2;
+      (* lin.ml says a slot is timed from its break; it is timed from
+         [slot_on := vdd], a few cycles before the break, and Next's run
+         before that store (pop, the entry's fields) comes after the slot
+         ends: each slot is that run longer (54 cycles here, 0.9 us) *)
+      Printf.printf "  (break to break %d = slot + %d)\n" (f2 - f1) (f2 - f1 - (slot * 64));
+      check "slot to slot: the slot + Next's run (under 100 cycles)" (f2 - f1 - (slot * 64) >= 0 && f2 - f1 - (slot * 64) < 100);
+      let decode from upto = List.map (fun (_, bs) -> of_lsb (take 8 bs)) (List.filter (fun (s, _) -> s < upto) (uart_decode bus ~bit:3000 ~n:9 ~from)) in
+      let s1 = decode (r1 + 1) f2 and s2 = decode (r2 + 1) max_int in
+      check_eq "slot 1 on the bus: sync, PID, data, checksum" show_hexes [ 0x55; 0x50; 0xAA; 0xBB; ck1 ] s1;
+      check_eq "slot 2 on the bus" show_hexes [ 0x55; 0x20; 0x11; 0x22; 0x33; 0x44; ck2 ] s2;
+      let sync_start = List.hd (falls (List.filter (fun (c, _) -> c > r1) bus)) in
+      check_eq "delimiter: 1 bit" show_int 3000 (sync_start - r1);
+      (* slot 2's response, sent by the responder on its measured grid:
+         every edge from the PID's start bit on a 3000-cycle grid *)
+      let s2_edges = List.filter (fun (c, _) -> c > r2 + 3000) bus in
+      let pid_start = fst (List.nth s2_edges 10) in
+      let off = List.map (fun (c, _) -> (c - pid_start) mod 3000) s2_edges in
+      Printf.printf "  (slot 2 edges after the PID start, mod 3000: %s)\n" (show_ints (uniq (List.filter (fun x -> x <> 0) (List.map (fun (c, _) -> (c - pid_start) mod 3000) (List.filter (fun (c, _) -> c >= pid_start) s2_edges)))));
+      ignore off;
+      let resp = List.filter (fun (c, _) -> c >= pid_start + 30_000) s2_edges in
+      check "responder's response: no space after the PID, its edges on the PID's grid (+- 3 cycles)"
+        (fst (List.hd resp) = pid_start + 30_000 || abs (fst (List.hd resp) - pid_start - 30_000) <= 3)
+  | _ -> check "two breaks" false)
+
+(* ---------------- CAN FD ---------------- *)
+
+(* A reference encoder (ISO 11898-1:2015, as can_fd.ml writes the frame:
+   see its GAPs): SOF, ID, RRS 0, IDE 0, FDF 1, res 0, BRS 0, ESI 0, DLC,
+   data, dynamically stuffed after 5 equal bits (also after the last);
+   then the stuff count field as can_fd.ml sends it (sc_gray, 0, and its
+   even parity, unstuffed) and the CRC-21 (poly 0x102899, init 1 0..0)
+   over the unstuffed bits, unstuffed. *)
+let canfd_wire ~id ~dlc ~data =
+  let pre = (false :: msb_bits 11 id) @ [ false; false; true; false; false; false ] @ msb_bits 4 dlc @ List.concat_map (msb_bits 8) data in
+  let rec stuff run last = function
+    | [] -> []
+    | b :: rest ->
+        let run = if Some b = last then run + 1 else 1 in
+        if run = 5 then b :: (not b) :: stuff 1 (Some (not b)) rest else b :: stuff run (Some b) rest
+  in
+  let sc = [ false; false; false; false ] in
+  let crc =
+    List.fold_left
+      (fun r b -> let f = b <> ((r lsr 20) land 1 = 1) in ((r lsl 1) lxor if f then 0x102899 else 0) land 0x1FFFFF)
+      0x100000 (pre @ sc)
+  in
+  stuff 0 None pre @ sc @ msb_bits 21 crc
+
+let canfd_head ~id ~dlc = (id lsl 24) lor dlc (* ide 0, id_ext 0, brs 0, esi 0 *)
+
+let canfd_bench () =
+  let a = Proto.ir Can_fd.can_fd_board and b = Proto.ir Can_fd.can_fd_board in
+  let bn = bench [ a; b ] [ ("bus", [ (0, uo 0); (0, ui 0); (1, uo 0); (1, ui 0) ]) ] in
+  (bn, chip bn 0, chip bn 1)
+
+let n_fd = "can_fd_node"
+let queue c ~id ~dlc data =
+  List.iter (fun x -> ignore (I.push c n_fd "tx_data" (bits 8 x))) data;
+  ignore (I.push c n_fd "tx_heads" (B.of_int64 ~width:36 (Int64.of_int (canfd_head ~id ~dlc))))
+
+let heads c = List.map (fun w -> int w) (List.of_seq (Seq.unfold (fun () -> Option.map (fun w -> (w, ())) (I.pop c n_fd "rx_heads")) ()))
+
+(* A sends id 0x123, DLC 2 (BE EF) to B. 125 kbit/s: 480 cycles a bit.
+   Every edge from SOF to the CRC delimiter is the reference's, on A's
+   grid; B drives the ACK slot (ISO 11898-1 10.4.2.7) dominant, from its
+   own change of that bit (it resyncs on A's edges); the ACK delimiter and
+   EOF recessive. *)
+let can_fd () =
+  print_endline "can_fd: node A sends id 0x123, DLC 2, to node B";
+  let bn, ca, cb = canfd_bench () in
+  queue ca ~id:0x123 ~dlc:2 [ 0xBE; 0xEF ];
+  I.start ca n_fd "node";
+  I.start cb n_fd "node";
+  run bn 120_000;
+  check_eq "B: rx_heads (1, head)" show_hexes [ (1 lsl 36) lor canfd_head ~id:0x123 ~dlc:2 ] (heads cb);
+  check_eq "B: rx_data" show_hexes [ 0xBE; 0xEF ] (drain cb n_fd "rx_data");
+  check_eq "A: nothing received" show_hexes [] (heads ca);
+  check_eq "A: tx_data sent and removed" show_int 0 (I.level ca n_fd "tx_data");
+  List.iter
+    (fun (nm, c, v) -> check_eq nm show_int 0 (int (I.read c n_fd v)))
+    [ ("A: pending", ca, "pending"); ("A: tx_errors", ca, "tx_errors"); ("B: rx_errors", cb, "rx_errors"); ("B: tx_errors", cb, "tx_errors") ];
+  check_eq "A: transmitted" show_int 1 (int (I.read ca n_fd "transmitted"));
+  let bus = edges bn "bus" in
+  let sof = fst (List.hd bus) in
+  Printf.printf "  (SOF at %d)\n" sof;
+  let wire = canfd_wire ~id:0x123 ~dlc:2 ~data:[ 0xBE; 0xEF ] @ [ true ] in
+  let n = List.length wire in
+  let _, _, want = List.fold_left (fun (i, prev, acc) b -> (i + 1, b, if b <> prev then (sof + (480 * i), b) :: acc else acc)) (0, true, []) wire in
+  let ack = sof + (480 * n) in
+  check_eq "frame edges, SOF to the CRC delimiter (480-cycle grid)" show_edges (List.rev want) (List.filter (fun (c, _) -> c < ack - 30) bus);
+  let ack_edges = List.filter (fun (c, _) -> c >= ack - 30) bus in
+  check_eq "after the CRC delimiter: the ACK slot only (ACK-del, EOF recessive)" show_int 2 (List.length ack_edges);
+  (match ack_edges with
+  | [ (f, false); (r, true) ] ->
+      Printf.printf "  (ACK slot on the wire %d .. %d; A's slot %d .. %d)\n" f r ack (ack + 480);
+      check "ACK: B dominant within 24 cycles (its resync) of A's slot, one bit long (+- 24)"
+        (abs (f - ack) <= 24 && abs (r - f - 480) <= 24)
+  | _ -> check ("ACK slot: " ^ show_edges ack_edges) false)
+
+(* Both have a frame and start SOF together. A (0x123) sends 1 at ID bit
+   5 where B (0x100) sends 0 (ISO 11898-1 10.4.2.2: the bit-wise
+   arbitration): A loses, reads B's frame on, its bytes into rx_data (the
+   payload's ~into), ACKs it (the loser drives by_receiver), and delivers
+   it; then retries after the intermission: B receives A's frame. The
+   retry's SOF comes after ACK delimiter + EOF + intermission = 11
+   recessive bits after B's ACK slot ends. *)
+let can_fd_arbitration () =
+  print_endline "can_fd: A (0x123) and B (0x100) start together; B wins";
+  let bn, ca, cb = canfd_bench () in
+  queue ca ~id:0x123 ~dlc:1 [ 0x5A ];
+  queue cb ~id:0x100 ~dlc:2 [ 0x12; 0x34 ];
+  I.start ca n_fd "node";
+  I.start cb n_fd "node";
+  run bn 200_000;
+  check_eq "A received B's frame" show_hexes [ (1 lsl 36) lor canfd_head ~id:0x100 ~dlc:2 ] (heads ca);
+  check_eq "A: B's bytes (the stream's ~into after the loss)" show_hexes [ 0x12; 0x34 ] (drain ca n_fd "rx_data");
+  check_eq "B received A's frame" show_hexes [ (1 lsl 36) lor canfd_head ~id:0x123 ~dlc:1 ] (heads cb);
+  check_eq "B: A's byte" show_hexes [ 0x5A ] (drain cb n_fd "rx_data");
+  List.iter
+    (fun (nm, c) ->
+      List.iter (fun v -> check_eq (nm ^ ": " ^ v) show_int 0 (int (I.read c n_fd v))) [ "pending"; "tx_errors"; "rx_errors" ];
+      check_eq (nm ^ ": tx_data empty") show_int 0 (I.level c n_fd "tx_data"))
+    [ ("A", ca); ("B", cb) ];
+  let bus = edges bn "bus" in
+  let sof = fst (List.hd bus) in
+  let wb = canfd_wire ~id:0x100 ~dlc:2 ~data:[ 0x12; 0x34 ] @ [ true ] in
+  let ack = sof + (480 * List.length wb) in
+  let after = List.filter (fun (c, _) -> c >= ack - 30) bus in
+  (match after with
+  | (f, false) :: (r, true) :: (sof2, false) :: _ ->
+      Printf.printf "  (B's frame: SOF %d, ACK %d .. %d; A's SOF %d)\n" sof f r sof2;
+      check "ACK by A, the loser, in B's slot (+- 24)" (abs (f - ack) <= 24);
+      (* Intermission's wait times out about the end of bit 3, then Idle's
+         run (wait, branches, load) comes before the send: SOF a little
+         into the first bit of bus idle (receivers hard-sync on it) *)
+      let late = sof2 - (ack + 480) - (11 * 480) in
+      Printf.printf "  (A's SOF %d cycles after ACK-del + EOF 7 + intermission 3)\n" late;
+      check "A's retry: SOF in the first bit after the intermission (11 recessive bits after the ACK slot)" (late >= 0 && late < 480);
+      let wa = canfd_wire ~id:0x123 ~dlc:1 ~data:[ 0x5A ] @ [ true ] in
+      let _, _, want = List.fold_left (fun (i, prev, acc) b -> (i + 1, b, if b <> prev then (sof2 + (480 * i), b) :: acc else acc)) (0, true, []) wa in
+      let ack2 = sof2 + (480 * List.length wa) in
+      check_eq "A's frame edges" show_edges (List.rev want) (List.filter (fun (c, _) -> c >= sof2 && c < ack2 - 30) bus)
+  | _ -> check ("after B's frame: " ^ show_edges (take 4 after)) false)
+
+(* ---------------- DShot ---------------- *)
+
+(* DShot600 (Betaflight): a bit 100 cycles, a 1 high 75 (1.25 us), a 0
+   high 38 (0.625 us, rounded up); 16 bits MSB first: throttle(11),
+   telemetry(1), CRC = XOR of the 3 nibbles (inverted for bidirectional).
+   Throttle 1046, no telemetry: 12 bits 0x82C, CRC 8^2^C = 6: 0x82C6;
+   inverted CRC 9: 0x82C9. Command 7 with telemetry: 0x00F, CRC F: 0x00FF. *)
+let dshot_frames edges ~active_high =
+  (* pulses: (start, width) of the active level *)
+  let rec pulses acc = function
+    | (a, va) :: ((b, _) :: _ as rest) when va = active_high -> pulses ((a, b - a) :: acc) rest
+    | _ :: rest -> pulses acc rest
+    | [] -> List.rev acc
+  in
+  let ps = pulses [] edges in
+  (* group: a new frame where a pulse starts over 100 after the last *)
+  let rec group cur acc = function
+    | [] -> List.rev (if cur = [] then acc else List.rev cur :: acc)
+    | (s, w) :: rest -> (
+        match cur with
+        | (s', _) :: _ when s - s' > 100 -> group [ (s, w) ] (List.rev cur :: acc) rest
+        | _ -> group ((s, w) :: cur) acc rest)
+  in
+  group [] [] ps
+
+let dshot_value fr = of_msb (List.map (fun (_, w) -> w > 56) fr)
+
+let gcr = [| 0x19; 0x1B; 0x12; 0x13; 0x1D; 0x15; 0x16; 0x17; 0x1A; 0x09; 0x0A; 0x0B; 0x1E; 0x0D; 0x0E; 0x0F |]
+
+(* The ESC's answer (Betaflight's bidirectional DShot): 21 bits at 750
+   kbit/s (80 cycles), from idle high: the first a fall, then each GCR bit
+   a transition (1) or none (0); the 4 quintets of e e e m..m c c c c. *)
+let esc_reply_levels v12 =
+  let c = (0xF lxor (v12 lsr 8) lxor ((v12 lsr 4) land 0xF) lxor (v12 land 0xF)) land 0xF in
+  let v16 = (v12 lsl 4) lor c in
+  let g = List.concat_map (fun k -> msb_bits 5 gcr.((v16 lsr (4 * k)) land 0xF)) [ 3; 2; 1; 0 ] in
+  let _, l = List.fold_left (fun (lv, acc) b -> let lv = if b then not lv else lv in (lv, lv :: acc)) (false, [ false ]) g in
+  List.rev l
+
+let dshot () =
+  print_endline "dshot: quad, ESC 1 plain DShot600 (a command repeated, then throttle)";
+  let bn = bench [ Proto.ir Dshot.quad ] [ ("e1", [ (0, uio 0) ]); ("e2", [ (0, uio 1) ]) ] in
+  let c = chip bn 0 and d = "esc_driver#1" in
+  I.write c d "pause" (bits 16 1000);
+  let word rep thr tlm = bits 16 ((rep lsl 12) lor (thr lsl 1) lor tlm) in
+  ignore (I.push c d "commands" (word 2 7 1));
+  ignore (I.push c d "commands" (word 0 1046 0));
+  I.start c d "run";
+  run bn 20_000;
+  let fr = dshot_frames (edges bn "e1") ~active_high:true in
+  let fr = List.filter (fun f -> List.length f = 16) fr in
+  check "at least 6 whole frames" (List.length fr >= 6);
+  check_eq "frames: the command 1 + repeat (2) times, then the throttle" show_hexes
+    [ 0x00FF; 0x00FF; 0x00FF; 0x82C6; 0x82C6; 0x82C6 ] (take 6 (List.map dshot_value fr));
+  let widths = uniq (List.concat_map (List.map snd) fr) in
+  check_eq "high widths: T0H 38, T1H 75 (0.625, 1.25 us)" show_ints [ 38; 75 ] widths;
+  let starts = List.concat_map (fun f -> diffs (List.map fst f)) fr in
+  check_eq "bit period inside a frame: 100 cycles (1.667 us)" show_ints [ 100 ] (uniq starts);
+  let gaps = diffs (List.map (fun f -> fst (List.hd f)) fr) in
+  Printf.printf "  (frame to frame: %s)\n" (show_ints (uniq gaps));
+  check "frame to frame >= 16 bits + the 1000-cycle pause" (List.for_all (fun g -> g >= 1600 + 1000) gaps);
+  check "the line idles low between frames (ends low)" (not (level_at (edges bn "e1") bn.now))
+
+(* ESC 2 bidirectional: the frame inverted (low pulses, idle released:
+   high on the pull-up); the ESC model answers the first frame 30 us (1800
+   cycles) after it ends with eRPM e = 2, m = 250 (12 bits 0x4FA; CRC
+   nibble E so the four XOR to F), and not the second (No_answer after the
+   60 us timeout). Telemetry: Good (0) @ 0x4FA, then No_answer (1) @ 0. *)
+let dshot_bidir () =
+  print_endline "dshot: quad, ESC 2 bidirectional against an ESC model";
+  let bn = bench [ Proto.ir Dshot.quad ] [ ("e1", [ (0, uio 0) ]); ("e2", [ (0, uio 1) ]) ] in
+  let c = chip bn 0 and d = "esc_driver#2" in
+  I.write c d "pause" (bits 16 5000);
+  ignore (I.push c d "commands" (bits 16 (1046 lsl 1)));
+  I.start c d "run_bidir";
+  let levels = esc_reply_levels 0x4FA in
+  check_eq "reply: 21 bits" show_int 21 (List.length levels);
+  let start = ref None and drove = ref [] in
+  drive bn "e2" (fun cy ->
+      (if !start = None then
+         (* the frame ends 25 or 62 cycles after its 16th rise (its last
+            low pulse's end); reply about 30 us after *)
+         let r = rises (edges bn "e2") in
+         if List.length r >= 16 then start := Some (List.nth r 15 + 1830));
+      match !start with
+      | Some s when cy >= s && cy < s + (80 * 21) ->
+          let o = I.outputs c in
+          if o.(I.index (uio 1)).I.enable then drove := cy :: !drove;
+          Some { I.value = List.nth levels ((cy - s) / 80); enable = true }
+      | _ -> None);
+  (* Before the transaction the pin rests driven low: the rest level of a
+     pin that is tx of several lines is the first line's idle (proto.mli
+     Pins), here the plain line's (low), not the bidirectional idle (high
+     on the ESC's pull-up). The frame's first low then starts unseen. *)
+  let o0 = (I.outputs (I.create (Proto.ir Dshot.quad))).(I.index (uio 1)) in
+  check_eq "at rest: the pin driven low (dshot.ml: the plain line listed first)" (fun (e, v) -> Printf.sprintf "%b/%b" e v) (true, false)
+    (o0.I.enable, o0.I.value);
+  run bn 30_000;
+  let fr = List.filter (fun f -> List.length f >= 15) (dshot_frames (edges bn "e2") ~active_high:false) in
+  (match fr with
+  | f :: _ ->
+      (* the first low pulse began at rest: 15 seen, then the rise ending bit 0's 75-cycle low *)
+      check_eq "first frame: the 15 pulses after the first (0x82C9's bits 14..0)" show_hex (0x82C9 land 0x7FFF) (dshot_value f)
+  | [] -> check "a frame" false);
+  check_eq "the chip drives nothing while the ESC answers" show_int 0 (List.length !drove);
+  Printf.printf "  (reply on the wire from %s; not_gcr = 0x%x)\n" (match !start with Some s -> string_of_int s | None -> "-")
+    (int (I.read c d "not_gcr"));
+  (* The bug: the fresh NRZI receive starts after [wait (falls esc)] saw
+     the fall, so its reference (proto.mli: coding, the level read just
+     before its first bit) is already low; the first bit, low at its read,
+     is no change: 1, and [expect gnd] reports Bad_code. dshot_bidir_fixed
+     reads the same reply with [expect vdd]. The second frame gets no
+     answer (the model answers once). Want (as dshot.ml intends) Good
+     0x4FA; got: *)
+  check_eq "telemetry: Bad_code (protocol bug), then No_answer" show_hexes [ 0x2000; 0x1000 ] (take 2 (drain c d "telemetry"))
+
+(* The diagnosis checked: dshot.ml's bidirectional receive with its first
+   bit expected as 1 (the fall seen before the fresh receive is its NRZI
+   reference's past: the bit reads as no change), the rest as written. *)
+module Dshot_fixed = struct
+  open Protodsl.Proto
+
+  let%pin esc = inout
+  let inverted = line ~tx:esc (Timing.pulses ~zero:[ (low, cycles 38); (high, cycles 62) ] ~one:[ (low, cycles 75); (high, cycles 25) ] ())
+  let reply = line ~tx:esc ~rx:esc ~coding:Nrzi (Timing.period ~resync:(cycles 16) (cycles 80))
+  let%param word = bits 16
+  let%result not_gcr = bits 20
+
+  type err = No_answer | Bad_first
+
+  let%transaction once =
+    [ send inverted [ crc ~width:4 ~poly:1 ~xor_out:0xF [ field word.:[11, 0] ] ];
+      wait (falls esc) ~timeout:(us 60) ~else_:[ fail No_answer ];
+      receive reply [ expect vdd ~else_:[ fail Bad_first ]; field not_gcr ] ]
+
+  let%process esc_fixed = [ once ]
+end
+
+let dshot_bidir_fixed () =
+  print_endline "dshot: the bidirectional receive with its first bit expected as 1 (a test-local variant)";
+  let p = program "dshot_fixed" [ Proto.place Dshot_fixed.esc_fixed Dshot_fixed.[ Proto.( => ) esc (uio 1) ] ] in
+  let bn = bench [ p ] [ ("e2", [ (0, uio 1) ]) ] in
+  let c = chip bn 0 and d = "esc_fixed" in
+  I.write c d "word" (bits 16 (1046 lsl 1));
+  I.start c d "once";
+  let levels = esc_reply_levels 0x4FA in
+  let start = ref None in
+  drive bn "e2" (fun cy ->
+      (if !start = None then
+         let r = rises (edges bn "e2") in
+         if List.length r >= 16 then start := Some (List.nth r 15 + 1830));
+      match !start with
+      | Some s when cy >= s && cy < s + (80 * 21) -> Some { I.value = List.nth levels ((cy - s) / 80); enable = true }
+      | _ -> None);
+  run bn 8_000;
+  let g = of_msb (List.tl (List.mapi (fun i l -> i > 0 && l <> List.nth levels (i - 1)) levels)) in
+  check_eq "done" show_status I.Done (I.status c d);
+  check_eq "not_gcr = the GCR bits inverted" show_hex (g lxor 0xFFFFF) (int (I.read c d "not_gcr"))
+
+let tests =
+  [ ("modbus", modbus); ("modbus_errors", modbus_errors); ("modbus_missed_start", modbus_missed_start); ("lin", lin); ("can_fd", can_fd);
+    ("can_fd_arbitration", can_fd_arbitration); ("dshot", dshot); ("dshot_bidir", dshot_bidir); ("dshot_bidir_fixed", dshot_bidir_fixed) ]

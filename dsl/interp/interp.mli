@@ -21,10 +21,10 @@ type out = { value : bool; enable : bool }
     false) leave it to the wire. A [uo] pin is always enabled. *)
 
 exception Unsupported of string
-(** A construct the interpreter does not simulate yet: Manchester coding,
-    [lanes], an open-drain clock sampled on its fall. Frame-buffer
-    spacing and the other build checks are not re-checked (the checker
-    rejects what breaks them). *)
+(** A construct the interpreter does not simulate: an operator outside
+    the language, a sent bit read back on [lanes]. Frame-buffer spacing
+    and the other build checks are not re-checked (the checker rejects
+    what breaks them). *)
 
 val create : Ir.program -> t
 val pins : int (** 24 *)
