@@ -20,8 +20,9 @@
 
    CLK = 60 MHz / (2 x clk_half): 100..400 kHz for init (clk_half
    75..300), then up to 3.75 MHz (clk_half 8), set by the host between
-   transactions. A command 15 cycles of steps after a response needs a
-   bit of at least 16 cycles; the check takes clk_half at its ~min. *)
+   transactions. CLK may stop: a command starts fresh after a 1-cycle
+   hold, so the steps after a response (up to 15 cycles) need no room in
+   the bit after it (due at CLK's fall, a high phase after the read). *)
 open Protodsl.Proto
 
 type sd_error =
@@ -52,7 +53,7 @@ let no_arg = reserved (zero 32)
 (* 4.7.2, after N_CC / N_RC (4.12.4): at least 8 clocks since the last
    command or response, CMD pulled high. *)
 let cmd_frame idx arg = [ skip (of_int ~width:4 8); crc7 [ reserved gnd (* start *); reserved vdd (* host *); idx; arg ]; reserved vdd ]
-let issue n arg = send sd_cmd (cmd_frame (reserved (index n)) arg)
+let issue n arg = seq [ hold (cycles 1); send sd_cmd (cmd_frame (reserved (index n)) arg) ]
 
 let n_cr = of_int ~width:7 64
 let response frame = receive sd_cmd ~hunt:gnd ~within:n_cr ~else_:[ fail No_response ] frame
@@ -177,16 +178,18 @@ let%param resp_kind = bits 2 (* 0: none; 1: R1, R1b, R6, R7 (into status); 2: R2
 let%param resp_busy = bits 1 (* R1b *)
 let%var resp_index = bits 6
 
+(* resp_kind is 1..3 here; two tests at most fit in the bit after the
+   start bit (due at CLK's fall). *)
 let any_response =
   [ branch (resp_kind ==:. 1)
-      [ crc7 ~ok:resp_ok [ expect gnd ~else_:bad; field resp_index; field status ]; expect vdd ~else_:bad ];
-    branch (resp_kind ==:. 2) r2;
-    branch (resp_kind ==:. 3) r3 ]
+      [ crc7 ~ok:resp_ok [ expect gnd ~else_:bad; field resp_index; field status ]; expect vdd ~else_:bad ]
+      ~else_:[ branch (resp_kind ==:. 2) r2 ~else_:r3 ] ]
 
 let%transaction any_command =
   [ send sd_cmd (cmd_frame (field cmd_index) (field cmd_arg));
     branch (resp_kind <>:. 0)
-      [ response any_response;
+      [ hold (cycles 1) (* CLK stops: the tests before the first bit take longer than a high phase *);
+        response any_response;
         branch ((resp_kind <>:. 3) &: ~:resp_ok) [ fail Response_crc ];
         branch ((resp_kind ==:. 1) &: (resp_index <>: cmd_index)) [ fail Bad_response ];
         branch resp_busy [ busy ] ] ]

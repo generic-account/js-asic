@@ -87,7 +87,7 @@ let late = stable resp_on ~for_:(cycles_of resp_max)
 
 type state =
   (* both *)
-  | Listen | Byte | Check | Late
+  | Listen | Late
   (* commander *)
   | Next | Respond | Slot_end
   (* responder *)
@@ -105,20 +105,27 @@ let response_limit =
       branch k.:[2, 2] [ resp_max := resp_max +: (zero 2 @: t14 @: zero 2) ];
       branch k.:[3, 3] [ resp_max := resp_max +: (gnd @: t14 @: zero 3) ] ]
 
-(* [count], [classic] and [pid] are set; [exit] is where the role goes on. *)
-let listen ~exit state =
-  let finish code = seq [ resp_on := gnd; report code; goto exit ] in
-  match state with
-  | Listen -> [ n := zero 4; start_sum; response_limit; resp_on := vdd; goto Byte ]
+(* [count], [classic] and [pid] are set; [exit] is where the role goes on.
+   The bytes are an inner machine that ends, so both roles share its code. *)
+type byte = Byte | Check | Framing
+
+let finish code = seq [ resp_on := gnd; report code ]
+
+let bytes = function
   | Byte ->
-      [ receive lin [ chars ~stop:1 ~else_:[ finish Framing_error ] [ field b ] ];
+      [ receive lin [ chars ~stop:1 ~else_:[ goto Framing ] [ field b ] ];
         add_byte b;
         branch (n ==: count) [ goto Check ] (* the byte after the data is the checksum *);
         push rx_bytes b;
         n := n +:. 1;
         goto Byte ]
   | Check -> [ branch (sum ==:. 0xFF) [ finish Received ] ~else_:[ finish Checksum_error ] ]
-  | Late -> [ branch (n ==:. 0) [ finish No_response ] ~else_:[ finish Incomplete ] ]
+  | Framing -> [ finish Framing_error ]
+
+let listen ~exit state =
+  match state with
+  | Listen -> [ n := zero 4; start_sum; response_limit; resp_on := vdd; machine Byte bytes; goto exit ]
+  | Late -> [ branch (n ==:. 0) [ finish No_response ] ~else_:[ finish Incomplete ]; goto exit ]
   | _ -> []
 
 (* ---------------- Commander ---------------- *)
@@ -177,7 +184,7 @@ let%var fresh = bits 1
 
 let entry_of i = frames.:[(11 * i) + 10, 11 * i]
 let listed i = msb (entry_of i) &: ((entry_of i).:[5, 0] ==: pid.:[5, 0])
-let take i = seq [ count := (gnd @: (entry_of i).:[8, 6]) +:. 1; classic := (entry_of i).:[9, 9] |: diagnostic pid.:[5, 0] ]
+let take i = seq [ count := (gnd @: (entry_of i).:[8, 6]) +:. 1; classic := classic |: (entry_of i).:[9, 9] ]
 
 (* 2.3.1.1: a responder takes 11 nominal bit times of dominant as a break,
    wherever it is in a frame (a break ends the frame in progress). Physical layer:
@@ -219,6 +226,7 @@ let responder = function
   | Pid ->
       [ receive lin [ chars ~stop:1 ~else_:[ report Framing_error; goto Idle ] [ field pid ] ];
         branch (pid <>: protect pid.:[5, 0]) [ report Parity_error; goto Idle ];
+        classic := diagnostic pid.:[5, 0] (* once for the four entries: [take] adds the entry's bit *);
         branch (listed 0) [ take 0; goto Publish ];
         branch (listed 1) [ take 1; goto Listen ];
         branch (listed 2) [ take 2; goto Listen ];

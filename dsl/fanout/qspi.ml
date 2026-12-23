@@ -63,7 +63,8 @@ let%transaction fast_read_quad =
 type poll_state = Poll | Ready
 
 (* The status register repeats while CS# stays low, so one 0x05 and then
-   byte after byte. *)
+   byte after byte. The tests between two bytes take longer than SCK's
+   high phase, so SCK pauses (a hold) and the next byte starts fresh. *)
 let%transaction wait_ready =
   [ polls := max_polls;
     select;
@@ -74,6 +75,7 @@ let%transaction wait_ready =
             branch (~:(lsb status)) [ goto Ready ];
             branch (polls ==:. 0) [ deselect; fail Busy_timeout ];
             polls := polls -:. 1;
+            hold (cycles 1);
             goto Poll ]
       | Ready -> []);
     deselect ]

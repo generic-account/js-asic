@@ -141,14 +141,15 @@ let clocks =
   line ~tx:ws_out ~idle:low
     (Timing.clocked ~sample:Rise sck_out ~t_low:half ~t_high:half ~t_hold:(cycles 1))
 
-let%var k = bits 4 and ws_first = bits 1 and k_last = bits 4 and clk_tdm = bits 1
+let%var k = bits 4 and k_last = bits 4 and clk_tdm = bits 1
 
 (* WS over slot k, counted from its first bit (the one after the edge):
    I2S: low for slot 0, high for slot 1. TDM: high in slot 0's first bit.
    The level after the first bit is worked out inside the first bit: the
-   steps between two sends have only SCK's high phase and t_hold (11
-   cycles; they take 10, with [tdm] and [slots - 1] in vars), so the
-   padding test comes before the 23 bits, not after the frame's last. *)
+   steps between two sends have only SCK's high phase (10 cycles; they
+   take 9, with [tdm] and [slots - 1] in vars, the first bit sent as an
+   expression), so the padding test comes before the 23 bits, not after
+   the frame's last. *)
 let ws_level n = mux2 (lsb k &: ~:tdm) (ones n) (zero n)
 let%transaction make_clocks =
   [ k := zero 4;
@@ -156,9 +157,8 @@ let%transaction make_clocks =
     clk_tdm := tdm;
     branch (~:tdm) [ drive ws_out high ];
     forever
-      [ ws_first := mux2 clk_tdm (k ==:. 0) (lsb k);
-        send clocks
-          [ field ws_first;
+      [ send clocks
+          [ field (mux2 clk_tdm (k ==:. 0) (lsb k));
             branch padded [ field (ws_level 23); field (ws_level 8) ] ~else_:[ field (ws_level 23) ] ];
         k := mux2 (k ==: k_last) (zero 4) (k +:. 1) ] ]
 

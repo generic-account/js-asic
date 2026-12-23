@@ -10,10 +10,12 @@ type error = Wait_timeout | Fault | No_response | Parity_error
 let%pin swclk = output
 let%pin swdio = inout
 
-(* We drive SWDIO while SWCLK is low and read the target's bits on the rise. *)
+(* We drive SWDIO while SWCLK is low and read the target's bits on the rise.
+   The high phase is the longer: the steps between two transfers fit in it
+   (the next bit is due at SWCLK's fall). *)
 let swd =
   line ~tx:swdio ~rx:swdio ~bit_order:Lsb_first
-    (Timing.clocked ~sample:Rise swclk ~t_low:(cycles 8) ~t_high:(cycles 7) ~t_hold:(cycles 1))
+    (Timing.clocked ~sample:Rise swclk ~t_low:(cycles 7) ~t_high:(cycles 8) ~t_hold:(cycles 1))
 
 let%param ap = bits 1 (* APnDP *) and addr = bits 2 (* A[3:2] *) and wdata = bits 32
 let%result rdata = bits 32

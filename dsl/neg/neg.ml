@@ -124,8 +124,9 @@ let () =
   let driven = Timing.clocked ~sample:Fall clk ~t_low:(cycles 2) ~t_high:(cycles 3) ~t_hold:(cycles 2) in
   let clocked = line ~tx driven in
   let bit = send clocked [ field ok ] in
-  ignore (proc "exact" [ bit; v := w; v := w; v := w; bit ]);
-  expect_error "driven clock over budget" (fun () -> proc "over" [ bit; v := w; v := w; v := w; v := w; bit ]);
+  (* the room is the phase from the read to the next first edge: t_low, 2 *)
+  ignore (proc "exact" [ bit; v := w; bit ]);
+  expect_error "driven clock over budget" (fun () -> proc "over" [ bit; v := w; v := w; bit ]);
   expect_error "drive clock between sends" (fun () -> proc "dc" [ bit; drive clk high; bit ]);
   expect_error "swapped hold outside high" (fun () ->
       Timing.clocked ~sample:Fall clk ~t_low:(cycles 4) ~t_high:(cycles 2) ~t_hold:(cycles 2));
@@ -386,8 +387,9 @@ let () =
   ignore (Timing.clocked ~sample:Fall ~idle:low clk ~t_low:(cycles 2) ~t_high:(cycles 4) ~t_hold:(cycles 2) (* mode 1 *));
   let mode3 = line ~tx (Timing.clocked ~sample:Rise ~idle:high clk ~t_low:(cycles 3) ~t_high:(cycles 2) ~t_hold:(cycles 2)) in
   let bit3 = send mode3 [ field ok ] in
-  ignore (proc "mode3" [ bit3; v := w; v := w; v := w; bit3 ]);
-  expect_error "mode 3 clock over budget" (fun () -> proc "m3" [ bit3; v := w; v := w; v := w; v := w; bit3 ]);
+  (* room: the high phase, 2 *)
+  ignore (proc "mode3" [ bit3; v := w; bit3 ]);
+  expect_error "mode 3 clock over budget" (fun () -> proc "m3" [ bit3; v := w; v := w; bit3 ]);
   (* Periods: a sample point and CAN's resync. *)
   expect_error "sample outside the bit" (fun () -> Timing.period ~sample:(cycles 120) (cycles 120));
   expect_error "sjw over the rest of the bit" (fun () -> Timing.period ~sample:(cycles 90) ~resync:(cycles 31) (cycles 120));
@@ -483,9 +485,9 @@ let () =
   expect_error "clocked: open-drain clock read at our fall" (fun () ->
       readback (line ~tx ~rx (Timing.clocked ~sample:Fall od_clk ~t_low:(cycles 2) ~t_high:(cycles 3) ~t_hold:(cycles 1))));
   (* The work after a bit this side reads on its own clock starts 3 cycles
-     later; a bit due at its change has 3 cycles less (t_high 4 + t_hold 1
-     - 3 = 2). *)
-  let ours_clock = line ~tx ~rx (Timing.clocked ~sample:Rise clk ~t_low:(cycles 4) ~t_high:(cycles 4) ~t_hold:(cycles 1)) in
+     later; the next bit, due at our clock's next first edge, has 3 cycles
+     less (t_high 5 - 3 = 2). *)
+  let ours_clock = line ~tx ~rx (Timing.clocked ~sample:Rise clk ~t_low:(cycles 4) ~t_high:(cycles 5) ~t_hold:(cycles 1)) in
   expect_error "clocked: answer worked out after a read" (fun () ->
       proc "ca" [ receive ours_clock [ field v; by_receiver [ field (w +: w +: w) ] ] ]);
   ignore (proc "clocked answer" [ receive ours_clock [ field v; by_receiver [ field (w +: w) ] ] ]);
@@ -539,7 +541,7 @@ let () =
   let four = [ line_; fast; six; answered 6 ] in
   expect_error "4 lines" (fun () -> proc "li" (List.map (fun l -> send l [ field v ]) four));
   ignore (proc "3 lines" (List.map (fun l -> send l [ field v ]) (List.tl four)));
-  let crcs k = List.init k (fun i -> send line_ [ crc ~width:8 ~poly:(i + 1) [ field v ] ]) in
+  let crcs k = List.init k (fun i -> send line_ [ crc ~width:8 ~poly:((2 * i) + 1) [ field v ] ]) in
   expect_error "3 CRC configurations" (fun () -> proc "cr" (crcs 3));
   ignore (proc "2 CRC configurations" (crcs 2 @ [ send line_ [ crc ~width:1 ~poly:1 [ field v ] ] ]));
   let slots k = List.map (fun f -> wait (f &: is rx high)) (flags k) in
@@ -616,7 +618,9 @@ let () =
   ignore (log_shift srl v h16);
   expect_run "log_shift, one word by a var" 2 [ v := log_shift srl v n; hold (cycles 1) ];
   expect_run "log_shift, one word by 5 bits" 2 [ v := log_shift srl v five; hold (cycles 1) ];
-  expect_run "log_shift, two words by a var" 5 [ dw := log_shift sll dw n; hold (cycles 1) ];
+  (* FSHP reads the amount from the RF: a flag is copied there first *)
+  expect_run "log_shift, two words by a var" 4 [ dw := log_shift sll dw n; hold (cycles 1) ];
+  expect_run "log_shift, two words by a flag" 5 [ dw := log_shift sll dw ok; hold (cycles 1) ];
   expect_run "log_shift, two words, computed" 5 [ dw := log_shift sll dw (n +:. 1); hold (cycles 1) ];
   expect_error "mux on a 17-bit selector" (fun () -> proc "m17" [ v := mux huge.:[16, 0] [ v; w ] ]);
   ignore (proc "mux on a 16-bit selector" [ v := mux h16 [ v; w ] ]);
@@ -653,13 +657,12 @@ let () =
   expect_error "two thresholds in one condition" (fun () -> wait (has_data bytes_in ~words:v |: has_data bytes_in ~words:w));
   ignore (proc "run-time thresholds, one at a time" [ wait (has_data bytes_in ~words:v); wait (has_data bytes_in ~words:w) ]);
   ignore (proc "1 word and a threshold" [ wait (has_data bytes_in |: has_data bytes_in ~words:(k 3)); wait (has_data bytes_in ~words:(k 3)) ]);
-  (* R4: ~elapsed into one register, or the one ELV pair. *)
+  (* R4: ~elapsed into one register, or an even register pair. *)
   let e20 = Declare.var "e20" (bits 20) and f20 = Declare.var "f20" (bits 20) in
   expect_error "elapsed into a concatenation" (fun () -> wait ~elapsed:(v @: w) ok);
   expect_error "elapsed into a 1-bit var" (fun () -> wait ~elapsed:ok rises_rx);
   ignore (proc "two wide ~elapsed vars (pairs)" [ wait ~elapsed:e20 ok; wait ~elapsed:f20 ok; wait ~elapsed:v ok ]);
-  (* The revised instruction set (isa.ml): (b) of its review. [crc ~reg]
-     is gone (a type error). *)
+  (* Engine resources (isa.ml). [crc ~reg] is gone (a type error). *)
   let need name field want pr =
     let got = List.assoc field (Chip.limits (needs pr)) in
     if got = want then Printf.printf "%-36s %s %d\n" name field got
@@ -748,7 +751,11 @@ let () =
   let nest l = List.concat_map (fun f -> [ machine 0 ~on:[ (f, 0) ] (fun _ -> [ inner_m ]); v := w ]) l in
   expect_error "11 armed sets, 6 entries" (fun () -> proc "as" (nest (flags 5)));
   ignore (proc "7 armed sets, 4 entries" (nest (flags 3)));
-  let stuffs k = List.init k (fun i -> send line_ [ stuffed ~after:(i + 1) [ field v ] ]) in
+  let stuffs k =
+    List.init k (fun i ->
+        let value = if i < 7 then None else Some vdd in
+        send line_ [ stuffed ?value ~after:((i mod 7) + 1) [ field v ] ])
+  in
   expect_error "9 contexts" (fun () -> proc "cx" (stuffs 9));
   ignore (proc "8 contexts" (stuffs 8));
   let ts k = Declare.process "tr" (List.init k (fun i -> Declare.transaction (Printf.sprintf "t%d" i) [ v := w ])) in
@@ -773,4 +780,72 @@ let () =
   expect_error "32 1-bit vars and a 1-bit param" (fun () -> proc "fp" (set (flags 32) @ [ branch flag_p [ fail 0 ] ]));
   need "17 flags: no register word" "rf_words" 2 (proc "f17" (set (flags 17)));
   need "17 flags and 2 temps" "flags" 19 (proc "f17b" (set (flags 17)));
+  (* Line slot fields: LN, SJW, HOLD; ~min a constant (the floor). *)
+  expect_error "lanes of 5 pins" (fun () -> lanes (List.init 5 ln));
+  expect_error "~min run-time" (fun () -> cycles_of ~min:(cycles_of w) v);
+  ignore (cycles_of ~min:(cycles 4) v);
+  expect_error "stable length with ~min" (fun () -> stable ok ~for_:(cycles_of ~min:(cycles 4) v));
+  ignore (stable ok ~for_:(cycles_of v));
+  expect_error "resync of 256 cycles" (fun () -> Timing.period ~sample:(cycles 600) ~resync:(cycles 256) (cycles 1200));
+  ignore (Timing.period ~sample:(cycles 600) ~resync:(cycles 255) (cycles 1200));
+  let slow h = Timing.clocked ~sample:Rise clk ~t_low:(cycles 70000) ~t_high:(cycles 70000) ~t_hold:(cycles h) in
+  expect_error "clocked t_hold of 2^16" (fun () -> slow 65536);
+  ignore (slow 65535);
+  let slow_by h = Timing.clocked_by ~sample:Rise ~min_period:(cycles 200000) ~t_hold:(cycles h) rx in
+  expect_error "clocked_by t_hold of 2^16" (fun () -> slow_by 65536);
+  ignore (slow_by 65535);
+  (* Lanes: each item whole bit times; a process's groups the same pins in the same order, or none. *)
+  expect_error "2 bits on 4 lanes" (fun () -> proc "l2" [ send quad [ field n ] ]);
+  ignore (proc "8 bits on 4 lanes" [ send quad [ field v ] ]);
+  expect_error "a 6-bit crc on 4 lanes" (fun () -> proc "lc" [ send quad [ crc ~width:6 ~poly:3 [ field v ] ] ]);
+  let la = ln 6 and lb = ln 7 and lc = ln 8 in
+  let on g = line ~tx:(lanes g) (Timing.period (cycles 8)) in
+  expect_error "lanes in two orders" (fun () -> proc "lo" [ send (on [ la; lb ]) [ field v ]; send (on [ lb; la ]) [ field v ] ]);
+  expect_error "lanes overlapping" (fun () -> proc "lv" [ send (on [ la; lb ]) [ field v ]; send (on [ lb; lc ]) [ field v ] ]);
+  ignore (proc "lanes the same" [ send (on [ la; lb ]) [ field v ]; send (on [ la; lb ]) [ field w ] ]);
+  (* Counts the bit unit reads: one register, or a constant under 2^16. *)
+  expect_error "field ~bits of 17 bits" (fun () -> field long ~bits:huge.:[16, 0]);
+  ignore (field long ~bits:h16);
+  expect_error "skip 2^16" (fun () -> skip (of_int ~width:17 65536));
+  ignore (skip (of_int ~width:16 65535));
+  expect_error "stream ~words of 17 bits" (fun () -> stream deep_in ~words:huge.:[16, 0]);
+  ignore (stream deep_in ~words:h16);
+  (* DATA INTO: each part read into its twin. *)
+  expect_error "~into parts not lined up" (fun () -> field (v @: w) ~into:h16);
+  ignore (field (v @: w) ~into:(w @: v));
+  (* CRC, STF, CHR fields. *)
+  expect_error "crc ~poly even" (fun () -> crc ~ok ~width:8 ~poly:6 [ field v ]);
+  ignore (crc ~ok ~width:8 ~poly:7 [ field v ]);
+  expect_error "stuffed ~after:8" (fun () -> stuffed ~after:8 ~else_:[] [ field v ]);
+  ignore (stuffed ~after:7 ~else_:[] [ field v ]);
+  expect_error "chars ~stop:4" (fun () -> chars ~stop:4 [ field v ]);
+  ignore (chars ~stop:3 [ field v ]);
+  (* MUX PR >= k: k < 128. *)
+  expect_error "mux of 129 cases" (fun () -> proc "m129" [ v := mux h16 (List.init 129 (fun _ -> w)) ]);
+  ignore (proc "mux of 128 cases" [ v := mux h16 (List.init 128 (fun _ -> w)) ]);
+  (* IMM MUX has no INV: a ~: arm opposite a constant is complemented first. *)
+  expect_run "mux2, constant and a var" 2 [ v := mux2 ok (c 2) w; hold (cycles 1) ];
+  expect_run "mux2, constant and a ~: var" 3 [ v := mux2 ok (c 2) (~:w); hold (cycles 1) ];
+  (* An UNTIL header: 1 in the run before the receive. *)
+  let counted = receive line_ [ stream bytes_out ~until:ok ~count:n ] in
+  expect_run ~pins:[ rx => ui 0 ] "receive ~until: its header" 2 [ v := w; counted; hold (cycles 1) ];
+  expect_run ~pins:[ rx => ui 0 ] "receive ~words: no header" 1 [ v := w; receive line_ [ stream bytes_out ]; hold (cycles 1) ];
+  (* Temps: what an expression holds at once (2 words, 2 flags). *)
+  let a32 = Declare.var "a32" (bits 32) and b32 = Declare.var "b32" (bits 32) and y32 = Declare.var "y32" (bits 32) in
+  let a64 = Declare.var "a64" (bits 64) and b64 = Declare.var "b64" (bits 64) in
+  let w16 = Declare.var "w16" (bits 16) and x16 = Declare.var "x16" (bits 16) in
+  expect_error "temps: xors of 32-bit sums" (fun () -> proc "t4" [ a32 := (a32 +: b32 ^: (a32 +: y32)) &: (a32 +: b32 ^: (b32 +: y32)) ]);
+  ignore (proc "temps: 2 words" [ y32 := a32 +: b32 ^: (a32 +: b32) ]);
+  expect_error "temps: 3 words, 16 bits" (fun () -> proc "t3" [ w16 := (w16 +: x16 ^: (w16 +: h16)) &: (w16 +: x16 ^: (x16 +: h16)) ]);
+  ignore (proc "temps: into a free destination" [ x16 := (w16 +: h16 ^: (w16 +: h16)) &: (h16 +: w16) ]);
+  expect_error "temps: a sent 64-bit sum" (fun () -> proc "ts" [ send line_ [ field (a64 +: b64) ] ]);
+  ignore (proc "temps: a sent 32-bit sum" [ send line_ [ field (a32 +: b32) ] ]);
+  expect_error "temps: a pushed sum of sums" (fun () -> proc "tp" [ push quads_out (a32 +: b32 +: (a32 +: y32)) ]);
+  ignore (proc "temps: a pushed sum" [ push quads_out (a32 +: b32 +: y32) ]);
+  expect_error "temps: 3 flags in a branch" (fun () ->
+      proc "tf" [ branch ((v ==: w) &: (w ==: p) |: ((v ==: p) &: (w ==: c 3))) [ fail 0 ] ]);
+  ignore (proc "temps: 2 flags in a branch" [ branch ((v ==: w) &: (w ==: p) |: (v ==: p)) [ fail 0 ] ]);
+  (* Program words: a piece of 4 or more met again is a CALL (one level). *)
+  let piece = [ v := v +: w; w := w +: v; v := v ^: w; w := w ^: v ] in
+  need "a piece met twice: one CALL" "program_words" 10 (proc "pc" (piece @ [ ok := vdd ] @ piece));
   if !failures > 0 then exit 1

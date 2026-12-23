@@ -31,11 +31,12 @@ let%var left = bits 16 and out_byte = bits 8 and in_byte = bits 8
 let%var last = bits 3 and last_bit = bits 1 and last_out = bits 1 and capture_ok = bits 1
 
 (* TDO, read at the rise, is seen 3 cycles after the engine issues it
-   (Lines: pin time), and the next TDI bit is due a high phase and t_hold
-   after the rise: 3 + 2 - 3 cycles for the drive of TMS between the
-   last two sends (see [final_byte]), so TCK is at most 10 MHz. *)
+   (Lines: pin time), and the next bit is due at the fall, a high phase
+   after the rise: 5 - 3 cycles for the drive of TMS between the last two
+   sends (see [final_byte]), so the high phase is at least 5 cycles and
+   TCK at most 7.5 MHz. *)
 let half = cycles_of ~min:(cycles 3) half_period
-let clock = Timing.clocked ~sample:Rise tck ~t_low:half ~t_high:half ~t_hold:(cycles 2)
+let clock = Timing.clocked ~sample:Rise tck ~t_low:half ~t_high:(cycles_of ~min:(cycles 5) half_period) ~t_hold:(cycles 2)
 let tap = line ~tx:tms ~idle:low clock
 let scan = line ~tx:tdi ~rx:tdo ~bit_order:Lsb_first clock
 
