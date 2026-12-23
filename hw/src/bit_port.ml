@@ -1,60 +1,91 @@
-(* The port between the engine's control core (core.ml) and its bit unit
-   (isa.ml sections 3, 5, 6), as two records named from the core's side.
-   Widths come from [Isa.params]. Every signal is for the current cycle t;
-   strobes are high for one cycle; the bit unit decodes item words itself
-   with [Isa.layout].
+(* The bit unit's ports (isa.ml sections 3, 5, 6): to and from the control
+   core (core.ml), and to and from the channels (chan_port.ml). Widths come
+   from [Isa.params]. Every signal is for the current cycle t; strobes are
+   high for one cycle. The bit unit decodes item words itself with
+   [Isa.layout], and holds the queue, UD, AV, the line slots, contexts,
+   CRC configs and their host-map bytes ([Core.Map] "line", "context",
+   "crc").
 
    Core -> bit unit ([To_bit]):
-     word, pc   the current word and its address, every cycle (a leaf
-                event's PC+1 column is the item's pc + 1)
-     push       the ITEM [word] acts: it enters the queue (not cut, no
-                event); a START begins a transfer (fresh) or continues
-     finish     a word S1 holds is current: no item comes before the
-                transfer ends, so the queue's last item is its last
-     cut        a cut in t (stop or ~on): t is the step's last cycle; drop
-                the queue, rewind takes, release tx and our clock in t+1,
-                no grid continues, store nothing (COUNT, OK, ~elapsed)
-     stop       the end cycle X: stop, rewind takes, every pin rests
-     step       a timed step that is not a transfer starts (a TIMED's or a
-                waiting POP's S): no grid continues past it
-     ports      the core uses RF ports A, B and W in t (a RUN/IMM op
-                executes, or a TIMED acts); else they are the bit unit's
-     rf_a rf_b  ports A and B, read at [rf_a_addr] / [rf_b_addr] when not
-                [ports] (a tagged word reads 0)
+     word       the current word, every cycle
+     pc         its address (an item's leaf column PC+1 is pc + 1)
+     push       the current ITEM word acts in t and no cut or event takes
+                t: an item enters the queue (a START begins its transfer,
+                fresh or continuing as [continues] said); an UNTIL header
+                (HD = 1, not queued) loads UD
+     finish     the current word is one S1 holds (RUN/IMM with INF = 0, a
+                TIMED but CONT, a START, an UNTIL header, a pure end word)
+                and has not acted: no item comes after those queued, so the
+                transfer's R is its last item's completion (or t, if done)
+     s2         the current word waits on S2 in t (a TIMED but CONT, a fresh
+                START, a POP found waiting, the end; S1 met, not a cut's
+                target): a release kept for the next timed step (SPI modes
+                1, 3) happens in t
+     cut        a cut in t (stop or ~on): t is the step's last cycle; do
+                nothing in t (no read, push, take, write, CRC step); drop the
+                queue and UD, rewind takes, release tx and our clock at t+1
+     stop       X, the end: stop, rewind takes, drop UD; the pins rest
+     rf_a       port A's window, reg[a+1]:reg[a] at [rf_a_addr] (tagged
+                words read 0)
+     rf_b       port B, reg[rf_b_addr]
      flags      FL as seen
-     sources    every condition source as seen in t (Isa.groups order)
-     watched    the same, registered: a watched use (UNTIL's condition)
-                takes [watched] (seen in t-1, acts in t)
-     cp         the copy words CP (line lengths at run time)
-     pin_level  the local pins' synchronised levels
+     sources    every condition source in t, raw (Isa.groups order; the
+                pins' levels are its level group). A watched use takes it
+                in its start cycle, else its value in t-1 (register a pick)
+     cp         the copy words CP
+     drive_value drive_enable
+                the core's drive of each pin as of t-1 (a fresh NRZI send
+                starts from it where the bit unit did not own the pin)
 
-   Bit unit -> core ([Of_bit]); room, continues, released and active
-   depend only on the bit unit's state and [word], not on the core's
-   strobes in the same cycle:
+   Bit unit -> core ([Of_bit]). [room], [continues], [active], [released]
+   and [event] must not depend on [push], [cut] or [stop] in the same cycle
+   ([released] may depend on [s2]; [hs_done] and [e] may depend on [push]):
      room       the queue has room for an item (else S3)
-     continues  [word] is a START that continues its line slot's grid
-     released   the transfer before has released tx and our clock, in t
-                or earlier (else S2; t is S)
-     active     an item of a transfer is queued, one completing in t
-                included (else the transfer has reached E: S1 is over)
-     hs_done    an item with HS = 1 completes in t (its read r): S4 ends
-     event      an event at a read in t (E = r; underrun: at D), an until
-                end with a header included ...
-     vector     ... and its target, the bit unit having ordered several
-     rf_a_addr rf_b_addr       indices for ports A and B
-     rf_we rf_waddr rf_wdata   RF write (an RF word; others dropped), only
-                               when not [ports]; clears the zero tag
-     tag tag_lo tag_n          zero-tag the RF words tag_lo .. +tag_n-1
-     fl_we fl_waddr fl_wdata   FL's bit-unit write port (DATA of a flag,
-                               OK, won, chars OK)
-     ovf unf    per channel: an overrun / underrun (the sticky status)
-     pin_own pin_value pin_enable
-                the pins the bit unit drives (tx, our clock, while a grid
-                is live) and their drives; any other pin shows the core's
+     continues  the current word is a START that continues its line slot's
+                grid (read while it is current and S1 met)
+     released   tx and our clock are released, in t or before (S2 ends)
+     active     an item of the transfer is queued, one completing in t
+                included (S1 holds until it falls: R + 1)
+     hs_done    an item with HS = 1 completes in t (S4 ends: the next word
+                acts at t+1)
+     e          a candidate E in t: an item completes (its last bit's r; an
+                item with no bits as it becomes current), or an event's E
+                (its read; an until end; an underrun's read before the word,
+                or S): EC := 1 at t+1. The last before R is the transfer's E
+     event      an event takes the step in t (leaf, reg, mon, an until end,
+                an underrun's vector): [vector] issues at t+1
+     vector     its target, the bit unit having ordered several
+     rf_a_addr rf_b_addr       port A (window) and B indices; the core's own
+                               while a RUN/IMM word executes or a TIMED acts
+     rf_we rf_waddr rf_wdata   RF write port W (an RF word; others drop); a
+                               core write in t wins
+     tag tag_lo tag_n          zero-tag RF words tag_lo .. tag_lo + tag_n - 1
+     fl0_* fl1_*               FL's two bit-unit write ports (DATA of a
+                               flag, OK, won, chars OK)
+     pin_own    per pin: the bit unit drives it in t (tx in its bits, our
+                clock): [pin_value], [pin_enable] are the engine's output
+                there (it wins a tie with a drive commit)
+     pin_rel    per pin: a release in t: [pin_value], [pin_enable] give its
+                level from t on (tx: IDLE, our clock: CKI) until a later
+                drive commit; a commit in t wins
 
-   The bit unit's configuration (line slots, contexts, CRC configs) sits
-   at its own offsets of the engine's host map ([Core.Map]). *)
+   Bit unit -> channels ([To_chan]), and back ([Of_chan]):
+     ch         the stream's channel (selects [data])
+     take       take the word at ch's cursor (a sender's word at its first
+                bit's D, AV at the read before)
+     push push_data  a reader's word (one entry) to ch; a push finding no
+                room drops (OVF)
+     commit     commit every channel's takes (R)
+     rewind     rewind every channel's takes (cut, event, lost
+                arbitration, X)
+     unf        per channel: an underrun without ELSE (the word went as 0s)
+     avail      per channel: a word available at the cursor (AV's input);
+                0 for to_host channels (their room: the "has" sources)
+     data       the word at ch's cursor (bit 0 first entry's bit 0), 0
+                past its width *)
 open! Base
+
+let data_bits = 256 (* the widest channel word (dsl Chip.fb_word_bits) *)
 
 module Make (P : sig
     val p : Isa.params
@@ -62,6 +93,7 @@ module Make (P : sig
 struct
   let p = P.p
   let rb = p.reg_bits
+  let fb = Isa.flag_bits p
 
   module To_bit = struct
     type 'a t =
@@ -69,17 +101,16 @@ struct
       ; pc : 'a [@bits p.pc_bits]
       ; push : 'a
       ; finish : 'a
+      ; s2 : 'a
       ; cut : 'a
       ; stop : 'a
-      ; step : 'a
-      ; ports : 'a
-      ; rf_a : 'a [@bits 16]
+      ; rf_a : 'a [@bits 32]
       ; rf_b : 'a [@bits 16]
       ; flags : 'a [@bits p.flags]
       ; sources : 'a [@bits Isa.source_count p]
-      ; watched : 'a [@bits Isa.source_count p]
       ; cp : 'a list [@length p.copies] [@bits 16]
-      ; pin_level : 'a [@bits p.pins]
+      ; drive_value : 'a [@bits p.pins]
+      ; drive_enable : 'a [@bits p.pins]
       }
     [@@deriving hardcaml]
   end
@@ -91,6 +122,7 @@ struct
       ; released : 'a
       ; active : 'a
       ; hs_done : 'a
+      ; e : 'a
       ; event : 'a
       ; vector : 'a [@bits p.pc_bits]
       ; rf_a_addr : 'a [@bits rb]
@@ -101,14 +133,39 @@ struct
       ; tag : 'a
       ; tag_lo : 'a [@bits rb]
       ; tag_n : 'a [@bits 4]
-      ; fl_we : 'a
-      ; fl_waddr : 'a [@bits Isa.flag_bits p]
-      ; fl_wdata : 'a
-      ; ovf : 'a [@bits p.channels]
-      ; unf : 'a [@bits p.channels]
+      ; fl0_we : 'a
+      ; fl0_waddr : 'a [@bits fb]
+      ; fl0_wdata : 'a
+      ; fl1_we : 'a
+      ; fl1_waddr : 'a [@bits fb]
+      ; fl1_wdata : 'a
       ; pin_own : 'a [@bits p.pins]
+      ; pin_rel : 'a [@bits p.pins]
       ; pin_value : 'a [@bits p.pins]
       ; pin_enable : 'a [@bits p.pins]
+      }
+    [@@deriving hardcaml]
+  end
+
+  let chb = Isa.clog2 p.channels
+
+  module To_chan = struct
+    type 'a t =
+      { ch : 'a [@bits chb]
+      ; take : 'a
+      ; push : 'a
+      ; push_data : 'a [@bits 16]
+      ; commit : 'a
+      ; rewind : 'a
+      ; unf : 'a [@bits p.channels]
+      }
+    [@@deriving hardcaml]
+  end
+
+  module Of_chan = struct
+    type 'a t =
+      { avail : 'a [@bits p.channels]
+      ; data : 'a [@bits data_bits]
       }
     [@@deriving hardcaml]
   end
