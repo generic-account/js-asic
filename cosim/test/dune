@@ -1,0 +1,40 @@
+; The interpreter's board tests (dsl/interp/test), run against the dual
+; chip: each file copied with Protointerp's Interp replaced by Cosim's and
+; each test named for the report. COSIM_TRACE=a-b, COSIM_MAX_CYCLES=n,
+; COSIM_QUIET=1 (see cosim/interp.ml).
+(copy_files# ../../dsl/examples/{boards,can,eth10,glitch,i2c,spi,swd,uart}.ml)
+
+(copy_files#
+ ../../dsl/fanout/{biss,can_fd,cec,dali,dmx512,dshot,hdlc,i2s,ir_nec,jtag,lin,mdio,modbus,onewire,ps2,qspi,sd,sent,usb_ls,wiegand,ws2812}.ml)
+
+(rule
+ (targets
+  harness.ml
+  protos.ml
+  t_examples.ml
+  t_fanout_async.ml
+  t_fanout_bus.ml
+  t_fanout_lanes.ml
+  t_fanout_misc.ml
+  t_fanout_pulse.ml
+  t_fanout_sync.ml
+  t_paths.ml
+  test_interp.ml)
+ (deps
+  (glob_files %{project_root}/dsl/interp/test/*.ml))
+ ; only the test's own files: the glob also sees the protocol copies
+ (action
+  (progn
+   (bash
+    "for t in %{targets}; do f=%{project_root}/dsl/interp/test/$(basename $t); sed -e 's/open Protointerp/open Cosim/' -e 's/Protointerp\\.Interp/Cosim.Interp/' -e 's/try f () with ex ->/try Interp.begin_test n; f () with ex ->/' $f > $(basename $t); done"))))
+
+(executable
+ (name test_interp)
+ (libraries protodsl protointerp jscompile js_asic cosim hardcaml)
+ (preprocess
+  (pps ppx_proto)))
+
+(rule
+ (alias runtest)
+ (action
+  (run ./test_interp.exe)))

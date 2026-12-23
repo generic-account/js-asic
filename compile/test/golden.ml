@@ -46,7 +46,8 @@ let goldens : (string * string list) list = [
     "RUN fshp r2 := (0:r4) << r2, lo /16 | c false dl 1 | done t 0 set 0";
   ]);
   ("push", [
-    "RUN push ch0[0] := r4 last | c false dl 1 | next t 0 set 0";
+    "RUN nop | c false dl 0 | seq t 0 set 0";
+    "RUN push ch0[0] := r4 last | c false dl 0 | next t 0 set 0";
     "RUN push ch1[0] := r2 | c false dl 0 | seq t 0 set 0";
     "RUN push ch1[1] := r3 last | c false dl 0 | done t 0 set 0";
   ]);

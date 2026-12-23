@@ -110,7 +110,8 @@ type rres =
   ; par_good : Signal.t
   ; stop_rd : Signal.t
   ; rv : Signal.t
-  ; wend : Signal.t
+  ; wend : Signal.t (* a stream / until word's last read (after its added bits) *)
+  ; owed_n : Signal.t (* next w_owed *)
   }
 
 let desc_of_list = function
@@ -164,6 +165,8 @@ module Make (C : Config) = struct
         ; pin_level : 'a [@bits p.pins] (* seen *)
         ; pin_od : 'a [@bits p.pins] (* pin table OD *)
         ; pd_commit : 'a [@bits p.pins] (* a PD commit drives the pin in t *)
+        ; drive_value : 'a [@bits p.pins] (* the core's own drives (a fresh NRZI send's level) *)
+        ; drive_enable : 'a [@bits p.pins]
         ; ch_avail : 'a [@bits p.channels] (* a word at the cursor (from_host) *)
         ; ch_room : 'a [@bits p.channels] (* room for a word (to_host) *)
         ; ch_data : 'a list [@length p.channels] [@bits 16] (* the cursor word *)
@@ -239,6 +242,7 @@ module Make (C : Config) = struct
     ; em : Signal.t
     ; cnt : Signal.t
     ; lost : Signal.t
+    ; crc_feed : Signal.t (* debug: a CRC op in t (op, send, bit), a CHECK miss, the expected bit *)
     ; xopen : Signal.t
     ; own : Signal.t
     ; tx_lane0 : Signal.t
@@ -334,6 +338,7 @@ module Make (C : Config) = struct
     let cpos = wire 4 and cpar_w = wire 1 and cpar_r = wire 1 and chr_acc = wire 1 in
     let ck_ok = wire 1 in
     (* reader *)
+    let w_owed = wire 1 in
     let acc = wire 16 and hwin = wire 16 and hcnt = wire 5 and hb = wire 32 and hb_en = wire 1 in
     let ucount = wire 16 and nrzi_tx = wire 1 and nrzi_rx = wire 1 and lastrd = wire 1 in
     (* descriptor *)
@@ -545,7 +550,8 @@ module Make (C : Config) = struct
     let par_exp = par_base ^: cx ctx_w "par_xor" in
     let k_vals = mux2 chk_par (uresize par_exp 4) crc_exp in
     let data_vals = mux kind_w [ d_vals; c_vals; zero 4; s_vals; zero 4; k_vals; zero 4 ] in
-    let nk = mux2 (w_stf |: w_chr |: d_fl |: chk_par) (ofi 3 1) lnk in
+    (* FL and PAR are fields of DATA and CHECK words only *)
+    let nk = mux2 (w_stf |: w_chr |: (is_kind ww k_data &: d_fl) |: (is_kind ww k_check &: chk_par)) (ofi 3 1) lnk in
     let is_stuffb = stuff_due in
     let is_start = ~:stuff_due &: c_start in
     let is_parb = ~:stuff_due &: ~:c_start &: c_par in
@@ -645,7 +651,10 @@ module Make (C : Config) = struct
     let p_run = em ==:. m_run and p_wait = em ==:. m_wait and p_rest = em ==:. m_rest in
     let xsend_now = mux2 s_cyc st_send xsend in
     let man_rx = man &: ~:xsend_now in
-    let p_fresh_wait = ~:st_send &: (((lf le "sjw") <>:. 0) |: cx_on ctx_w "chr_en" |: man) in
+    (* a fresh receive waits for an edge only for a chars start bit or
+       Manchester; with ~resync its grid starts at S, as the interpreter's
+       (a CAN receive after a flag, a reply after the fall a wait saw) *)
+    let p_fresh_wait = ~:st_send &: (cx_on ctx_w "chr_en" |: man) in
     let p_c0 = p_run &: (cnt ==:. 0) &: ~:man_rx in
     let p_to_rest = p_c0 &: after_stop &: xsend &: ~:ready in
     let p_man_take = p_wait &: man_rx &: redge &: (first |: (cnt >=: half +: quart)) in
@@ -660,11 +669,18 @@ module Make (C : Config) = struct
     let p_rp = (p_run &: (cnt ==: smp) &: ~:man_rx) |: (p_wait &: man_rx &: took_b &: (cnt ==: quart)) in
     let p_mid = man &: xsend &: p_run &: (cnt ==: half) in
     let p_wrap x = mux2 (x >=: l0_now) (zero tb) x in
+    (* a sender counts in issue time (3 cycles ahead of the wire), a reader
+       in seen time: a START that continues the grid the other way shifts
+       the count by the latency, as the interpreter's off (a CAN loser's EOF
+       receive after its ACK, a flag after a receive) *)
+    let to_rx = t_per &: s_cyc &: continues &: xsend &: ~:st_send &: (cnt >=:. 3) in
+    let to_tx = t_per &: s_cyc &: continues &: ~:xsend &: st_send in
+    let pc1 = mux2 to_rx (c1 -:. 3) (mux2 to_tx (c1 +:. 3) c1) in
     let p_cnt =
       mux2 (fresh &: p_fresh_wait) (zero tb)
         (mux2 p_cls (ofi tb 1)
            (mux2 p_run
-              (mux2 p_to_rest (zero tb) (p_wrap (mux2 lengthen (c1 -: dl) (mux2 shorten (c1 +: ds) c1))))
+              (mux2 p_to_rest (zero tb) (p_wrap (mux2 lengthen (pc1 -: dl) (mux2 shorten (pc1 +: ds) pc1))))
               (mux2 p_wait (mux2 (cnt ==: ones tb) cnt c1) cnt)))
     in
     let p_em =
@@ -675,28 +691,40 @@ module Make (C : Config) = struct
     let c_edge = lf le "edge" and cki = lf le "cki" and c_hold = uresize (lf le "hold") tb in
     let p1lvl = c_edge in
     let p1len = mux2 c_edge l1_now l0_now and p2len = mux2 c_edge l0_now l1_now in
-    let odp2 = ck_od &: ~:p1lvl in
+    let odp2 = ck_od &: ~:p1lvl and odp1 = ck_od &: p1lvl in
     let c_restlike = (em ==:. m_rest) |: (em ==:. m_idle) |: fresh in
     let c_p1 = em ==:. m_run and c_p2 = em ==:. m_p2 and c_p2w = em ==:. m_p2w and c_p1w = em ==:. m_p1w in
-    let c_sync = c_p2 &: ck_od &: ~:ckl &: (cnt >=:. 1) in
+    (* an OD clock whose first phase is the released high (sample on its
+       fall): that phase counts from where the clock is seen high (m_wait
+       until then: held low by another, or our own low not yet seen gone),
+       and a seen-low in it ends it (pulled early): we drive the low phase
+       from there *)
+    let c_p1h = em ==:. m_wait in
+    let c_p1h_go = c_p1h &: ckl in
+    let c_sync1 = c_p1 &: odp1 &: ~:ckl &: (cnt >=:. 1) in
+    let c_sync = c_p2 &: odp2 &: ~:ckl &: (cnt >=:. 1) in
     let c_cls = ((c_restlike &: (xopen |: s_cyc)) |: c_p1w |: c_sync) &: ready in
+    let c_cls_wait = c_cls &: odp1 &: ~:ckl in
     (* phases end at >= (a length latched at S may be shorter than the
        count, or 0); a hold past phase 1 changes at its last cycle *)
     let ends len = (len ==:. 0) |: (cnt >=: len -:. 1) in
     let c_p1_end = c_p1 &: ends p1len and c_p2_end = c_p2 &: ends p2len in
+    let c_p1_end = c_p1_end &: ~:c_sync1 in
     let c_txc = (c_cls &: (c_hold ==:. 0)) |: (c_p1 &: (c_hold <>:. 0) &: ((cnt ==: c_hold) |: (c_p1_end &: (cnt <: c_hold)))) in
-    let c_rp = (c_p2 &: (cnt ==:. 0) &: ~:odp2) |: (c_p2w &: ckl) in
+    let c_rp = (c_p2 &: (cnt ==:. 0) &: ~:odp2) |: (c_p2w &: ckl) |: c_sync1 in
     let c_rp_dly = c_p2 &: ~:odp2 in
     let c_em =
-      mux2 c_cls (ofi 3 m_run)
+      mux2 c_cls (mux2 c_cls_wait (ofi 3 m_wait) (ofi 3 m_run))
+        (mux2 c_p1h_go (ofi 3 m_run)
+        (mux2 c_sync1 (ofi 3 m_p2)
         (mux2 c_p1_end (mux2 odp2 (ofi 3 m_p2w) (ofi 3 m_p2))
            (mux2 c_sync (mux2 xopen (ofi 3 m_p1w) (ofi 3 m_rest))
               (mux2 c_p2_end (ofi 3 m_rest)
                  (mux2 (c_p2w &: ckl) (ofi 3 m_p2)
-                    (mux2 (c_p1w &: ~:xopen) (ofi 3 m_rest) (mux2 (em ==:. m_idle) (ofi 3 m_rest) em))))))
+                    (mux2 (c_p1w &: ~:xopen) (ofi 3 m_rest) (mux2 (em ==:. m_idle) (ofi 3 m_rest) em))))))))
     in
     let c_cnt =
-      mux2 c_cls (ofi tb 1)
+      mux2 (c_cls |: c_p1h_go |: c_sync1) (ofi tb 1)
         (mux2 (c_p1_end |: c_p2_end) (zero tb) (mux2 (c_p2w &: ckl) (ofi tb 1) (mux2 (c_p1 |: c_p2) c1 cnt)))
     in
     (* a seen-low ends the OD high phase: we drive low there (the next
@@ -706,7 +734,9 @@ module Make (C : Config) = struct
       mux2 c_cls (uresize p1lvl 2)
         (mux2 c_restlike cki
            (mux2 c_p1w (zero 2)
-              (mux2 c_p1 (uresize p1lvl 2) (mux2 c_sync (mux2 xopen (zero 2) cki) (uresize ~:p1lvl 2)))))
+              (mux2 c_p1h (uresize p1lvl 2)
+                 (mux2 c_sync1 (uresize ~:p1lvl 2)
+                    (mux2 c_p1 (uresize p1lvl 2) (mux2 c_sync (mux2 xopen (zero 2) cki) (uresize ~:p1lvl 2)))))))
     in
     (* clocked_by: per-slot monitors *)
     let cb_mon =
@@ -835,7 +865,9 @@ module Make (C : Config) = struct
       let h_len = wf k_hunt hw "len" and h_pat = wf k_hunt hw "pattern" in
       let hwin' = concat_lsb [ b0; select hwin 14 0 ] in
       let hmask = log_shift srl (ones 16) (ofi 4 15 -: h_len) in
-      let hpat = mux2 lsbf h_pat (log_shift srl (reverse h_pat) (ofi 4 15 -: h_len)) in
+      (* the window has the last bit read at bit 0: MSB first that is
+         PATTERN as it is, LSB first PATTERN reversed in its LEN bits *)
+      let hpat = mux2 lsbf (log_shift srl (reverse h_pat) (ofi 4 15 -: h_len)) h_pat in
       let hcnt' = sat_inc hcnt in
       let hmatch = (hcnt' >: uresize h_len 5) &: ((hwin' &: hmask) ==: (hpat &: hmask)) in
       let hunt_rd = rv &: is_data &: kd k_hunt in
@@ -854,15 +886,22 @@ module Make (C : Config) = struct
       let chr_oken = cx_on ctx_h "chr_oken" in
       let chr_err = (par_rd &: ~:par_good &: ~:chr_oken) |: (stop_rd &: ~:b0) in
       (* stream / until overrun *)
-      let wend = rv &: d.wlast in
+      (* a word's last read is its last data bit's, or that of the bits
+         its regions add after it (a stuff bit, parity, stop bits) *)
+      let w_due = d.wlast |: w_owed in
+      let wend = rv &: w_due &: ~:owe in
+      let owed_n = mux2 rv (w_due &: owe) w_owed in
       let s_into = wf k_stream hw "into_en" ==:. 1 in
-      let s_dest = mux2 (kd k_until) (uresize (wf k_until hw "ch") chb) (mux2 d.ours (uresize (wf k_stream hw "into") chb) (uresize (wf k_stream hw "ch") chb)) in
+      (* a from_host stream with INTO pushes there what it reads once lost
+         (the bits after the loss are not ours, d.ours is 0, but CH is the
+         from_host channel); without INTO a loser's reads go nowhere; a
+         to_host stream (also one read in a send: 1-wire) pushes to CH *)
+      let s_dest = mux2 (kd k_until) (uresize (wf k_until hw "ch") chb) (mux2 s_into (uresize (wf k_stream hw "into") chb) (uresize (wf k_stream hw "ch") chb)) in
       let lost_now = lost |: loss in
-      let u_lim =
-        log_shift srl (ones 16) (ofi 4 15 -: wf k_until hw "cw")
-      in
+      (* CW is the header's (UD): an HD = 0 item has only CH and ELSE *)
+      let u_lim = log_shift srl (ones 16) (ofi 4 15 -: ud_cw) in
       let s_push_ok =
-        (kd k_stream &: (rd_theirs |: (lost_now &: s_into))) |: (kd k_until &: (ucount <: u_lim))
+        (kd k_stream &: mux2 s_into lost_now (rd_theirs &: ~:lost_now)) |: (kd k_until &: (ucount <: u_lim))
       in
       let s_push = wend &: (kd k_stream |: kd k_until) &: s_push_ok in
       let s_room = pick s_dest (bits_lsb i.ch_room) in
@@ -889,6 +928,7 @@ module Make (C : Config) = struct
       ; stop_rd
       ; rv
       ; wend
+      ; owed_n
       }
     in
     let rr = reader dq d_v in
@@ -1091,17 +1131,22 @@ module Make (C : Config) = struct
     hb_en <-- mux2 hunt_su h_has hb_en;
     (* CHECK compare *)
     let k_exp_h = mux2 r_par (uresize (par_q ^: cx ctx_h "par_xor") 4) crc_exp in
-    let ck_bad = ra.rv &: r_kind_chk &: ~:(rdd.ours) &: (((ra.fv ^: k_exp_h) &: lane_mask) <>:. 0) in
+    (* the CHECK's own bits (a stuff bit inside it is no CRC bit) *)
+    let ck_bad =
+      ra.rv &: r_kind_chk &: ~:(rdd.ours) &: (rdd.kind ==:. b_data) &: (((ra.fv ^: k_exp_h) &: lane_mask) <>:. 0)
+    in
     let ck_in = mux2 (su &: is_kind ww k_check) vdd ck_ok in
     ck_ok <-- (ck_in &: ~:ck_bad);
     let chk_ok_w = ra.comp &: r_kind_chk &: ~:(rdd.ours) &: (wf k_check hw "ok" <>:. fnone) in
     (* UNTIL count, OKW *)
+    w_owed <== reg spec (mux2 (s_cyc |: drop) gnd ra.owed_n);
     let u_wend = ra.wend &: (kind_h ==:. k_until) in
     ucount <-- mux2 s_cyc (zero 16) (mux2 u_wend (sat_inc ucount) ucount);
     okw <-- mux2 s_cyc gnd (mux2 u_wend (crc_o.at_residue &: (uresize nb1 6 >: uresize crc_wm1 6)) okw);
     (* NRZI / last read *)
     nrzi_rx <-- mux2 (s_cyc &: fresh) rxl (mux2 ra.rv rxl nrzi_rx);
-    lastrd <-- mux2 ra.rv rxl lastrd;
+    (* fresh: as after a recessive read (the interpreter's) *)
+    lastrd <-- mux2 (s_cyc &: fresh) vdd (mux2 ra.rv rxl lastrd);
     av_q <-- mux2 (r_now |: s_cyc) i.ch_avail av_q;
     (* ---------------- streams: takes, commit, rewind ---------------- *)
     part := "streams";
@@ -1155,7 +1200,8 @@ module Make (C : Config) = struct
     part := "ports";
     let won_en_w = cx_on word_ctx "won_en" in
     let reqs =
-      [ (d_fl_wr &: ~:kill, uresize d_dest fb, lsb fv)
+      [ (* a sender's ~into flag takes the bit as read, as an RF ~into does *)
+        (d_fl_wr &: ~:kill, uresize d_dest fb, lsb (mux2 (data_h &: rdd.ours &: ~:lost_now &: ~:arb_h) rbits fv))
       ; (chk_ok_w &: ~:kill, wf k_check hw "ok", ck_in &: ~:ck_bad)
       ; (s_cyc &: won_en_w, cx word_ctx "won", st_send)
       ; (ra.loss &: cx_on ctx_h "won_en", cx ctx_h "won", gnd)
@@ -1182,9 +1228,12 @@ module Make (C : Config) = struct
     let tx_ours = txc &: tx_has &: tx_bit_src.ours in
     let idle_c = idle in
     let lv_code b = mux2 b (ofi 2 1) (ofi 2 0) in
+    (* a fresh NRZI send starts from the engine's own tx output: ours, or
+       the core's drive, else (released) the level as seen *)
     let nrzi_init =
       let own_tx = pin_at own tx_pin and c0 = txl.(0) in
-      mux2 (own_tx &: (c0 <>:. 2)) (code_bit c0) (pin_at i.pin_level tx_pin)
+      mux2 (own_tx &: (c0 <>:. 2)) (code_bit c0)
+        (mux2 (~:own_tx &: pin_at i.drive_enable tx_pin) (pin_at i.drive_value tx_pin) (pin_at i.pin_level tx_pin))
     in
     let nrzi_cur = mux2 (s_cyc &: fresh &: st_send) nrzi_init nrzi_tx in
     let nrzi_lvl = mux2 (lsb tx_bit_src.vals) nrzi_cur ~:nrzi_cur in
@@ -1196,15 +1245,29 @@ module Make (C : Config) = struct
     (* clocked_by modes 1, 3: tx releases as a step after the transfer
        reaches S2 *)
     let rel_s2 = t_cb &: cb_m13 &: i.s2 &: (q_n ==:. 0) &: ~:tx_has &: ~:kill in
+    (* clocked (our clock), no bit next: our clock rests at the next bit's
+       first edge, tx goes idle at that bit's change, HOLD later (isa.ml 5:
+       Release); a bit classified meanwhile takes over *)
+    let c_rest_now = t_clk &: ~:c_cls &: ~:xopen &: (q_n ==:. 0) &: (c_p2_end |: c_sync) in
+    let crel_p = wire 1 and crel_c = wire tb in
+    (* at c_rest_now our clock's idle is issued in the next cycle: tx's
+       release HOLD cycles after that *)
+    let crel_fire = ~:kill &: crel_p &: ~:c_cls &: (crel_c ==:. 0) in
+    crel_p <== reg spec (mux2 (kill |: c_cls |: crel_fire) gnd (mux2 c_rest_now vdd crel_p));
+    crel_c <== reg spec (mux2 c_rest_now c_hold (mux2 crel_p (crel_c -:. 1) crel_c));
     let txl_now =
       Array.mapi txl ~f:(fun j r ->
         let lane_on = lnk >:. j in
         let v_ours = if j = 0 then tx0_ours else lv_code (bit tx_bit_src.vals j) in
-        mux2 ((txc &: (~:tx_has |: ~:(tx_bit_src.ours) |: ~:lane_on)) |: rel_s2) idle_c
+        mux2 ((txc &: (~:tx_has |: ~:(tx_bit_src.ours) |: ~:lane_on)) |: rel_s2 |: crel_fire) idle_c
           (mux2 tx_ours v_ours (if j = 0 then mux2 mid (lv_code (lsb dq.vals)) r else r)))
     in
     Array.iteri txl ~f:(fun j r -> r <-- mux2 kill idle_c txl_now.(j));
-    drv_tx <-- mux2 (kill |: rel_s2) gnd (mux2 txc tx_ours (mux2 (t_pul &: (em ==:. m_rest) &: ~:ready &: ~:(d_v &: dq.ours)) gnd drv_tx));
+    (* pulses: a slot we start to read the answer is ours too (we drive
+       its first level), so it releases at the symbol's end, as the
+       interpreter's (1-Wire: the transaction ends after the last slot) *)
+    let pu_answer = t_pul &: xsend_now &: tx_en &: tx_has &: ~:lost in
+    drv_tx <-- mux2 (kill |: rel_s2) gnd (mux2 txc (tx_ours |: pu_answer) (mux2 (t_pul &: (em ==:. m_rest) &: ~:ready &: ~:(d_v &: dq.ours)) gnd drv_tx));
     (* pulses: tx follows the symbol *)
     psym <-- mux2 (pu_cls &: cls_w) (lsb wout.vals) (mux2 (ra.rv &: t_pul &: ~:(rdd.ours)) (lsb ra.fv) psym);
     pours <-- mux2 (pu_cls &: cls_w) wout.ours pours;
@@ -1225,7 +1288,7 @@ module Make (C : Config) = struct
     (* our clock *)
     let ck_drv = t_clk &: ck_en in
     let ck_run = wire 1 in
-    ck_run <-- mux2 kill gnd (t_clk &: ((em_next ==:. m_run) |: (em_next ==:. m_p2) |: (em_next ==:. m_p2w) |: (em_next ==:. m_p1w)));
+    ck_run <-- mux2 kill gnd (t_clk &: ((em_next ==:. m_run) |: (em_next ==:. m_p2) |: (em_next ==:. m_p2w) |: (em_next ==:. m_p1w) |: (em_next ==:. m_wait)));
     (* ---------------- engine registers ---------------- *)
     part := "engine";
     let em_k = mux2 kill (ofi 3 m_idle) (mux2 (r_now &: rdd.clast &: ~:(rdd.ours) &: t_per) (ofi 3 m_wait) em_next) in
@@ -1254,8 +1317,14 @@ module Make (C : Config) = struct
         let own_k = bit own k in
         let own_now = (take |: (own_k &: ~:(bit i.pd_commit k))) &: ~:(i.stop) &: (is_tx |: is_ck |: own_k) in
         let od = bit i.pin_od k in
-        let value = code ==:. 1 in
-        let enable = (code ==:. 0) |: ((code ==:. 1) &: ~:od) in
+        (* a pin still ours from an earlier line (not in this one) keeps the
+           level it was left at (its IDLE after the release) until PD commits *)
+        let in_line = is_tx |: is_ck in
+        let last_v = wire 1 and last_e = wire 1 in
+        let value = mux2 in_line (code ==:. 1) last_v in
+        let enable = mux2 in_line ((code ==:. 0) |: ((code ==:. 1) &: ~:od)) last_e in
+        last_v <-- value;
+        last_e <-- enable;
         (own_now, value, enable, take))
     in
     let pin_own = concat_lsb (List.map pins ~f:(fun (a, _, _, _) -> a)) in
@@ -1264,8 +1333,23 @@ module Make (C : Config) = struct
     let pin_value = concat_lsb (List.map pins ~f:(fun (_, b, _, _) -> b)) in
     let pin_enable = concat_lsb (List.map pins ~f:(fun (_, _, c, _) -> c)) in
     (* released: tx carries no bit of ours, our clock rests *)
-    let dec_np = by_tim (p_run &: (cnt ==:. 0)) ((em ==:. m_rest) |: c_sync) (cb_hw &: (hc ==:. 0)) (em ==:. m_rest) in
-    let released = (~:drv_tx &: ~:ck_run) |: (dec_np &: (q_n ==:. 0)) |: (t_cb &: cb_m13 &: i.s2 &: (q_n ==:. 0) &: ~:tx_has) in
+    (* [released] reads the line slot as it was (ln_q), not a START's
+       pushed in t: that START does not change whether the transfer before
+       let go of its pins, and the core needs [released] to let it act (on
+       the new line [released] would depend on the push it allows) *)
+    let le_q = line_of ln_q in
+    let tim_q = lf le_q "tim" in
+    let ck_q = lf le_q "ck" in
+    let c_sync_q = c_p2 &: pin_at i.pin_od ck_q &: ~:(lf le_q "edge") &: ~:(pin_at i.pin_level ck_q) &: (cnt >=:. 1) in
+    let dec_np = mux tim_q [ p_run &: (cnt ==:. 0); (em ==:. m_rest) |: c_sync_q; cb_hw &: (hc ==:. 0); em ==:. m_rest ] in
+    (* the S2 release (clocked_by modes 1, 3): with the queue empty and a
+       word S2 holds current nothing is classified in t, so a pending bit
+       is [d_v] alone (not [tx_has]: that would make [released] depend on
+       this cycle's event, and the end the core makes of [released] on it) *)
+    (* our clock's release completes HOLD after its idle (isa.ml 5: the end
+       is the later), tx driven or not *)
+    let crel_wait = crel_p &: (crel_c <>:. 0) in
+    let released = ((~:drv_tx &: ~:ck_run) |: (dec_np &: (q_n ==:. 0))) &: ~:crel_wait |: ((tim_q ==:. 2) &: cb_m13 &: i.s2 &: (q_n ==:. 0) &: ~:d_v) in
     let hs_done = ((comp_rd &: (cm hw "hs" ==:. 1)) |: (comp_su &: (cm ww "hs" ==:. 1))) &: ~:ev in
     let o =
       { O.room = q_n <:. 2
@@ -1344,6 +1428,7 @@ module Make (C : Config) = struct
       ; em = n "em" em
       ; cnt = n "cnt" cnt
       ; lost
+      ; crc_feed = concat_msb [ uresize ra.s_dest 4; uresize i.ch_room 8; ra.s_over; ra.s_push; ra.wend; rd_valid; op_v; op_send; op_bit; ck_bad; crc_exp.:(0) ]
       ; xopen = n "xopen" xopen
       ; own
       ; tx_lane0 = txl.(0)

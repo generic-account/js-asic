@@ -234,8 +234,9 @@ module Make (Config : Config) = struct
   (* Every physical pin's level, 2 flops late: 32 bits by pin number (uo
      pins and 24..31 read 0). *)
   let levels spec (i : _ I.t) =
-    let sync x = reg spec (reg spec x) in
-    concat_lsb [ sync i.ui_in; zero 8; sync i.uio_in; zero 8 ]
+    (* named, so that a simulation can preset the pins' history *)
+    let sync name x = reg spec (reg spec x -- (name ^ "_sync1")) -- (name ^ "_sync2") in
+    concat_lsb [ sync "ps_ui" i.ui_in; zero 8; sync "ps_uio" i.uio_in; zero 8 ]
   ;;
 
   let level_of levels pin = mux pin (bits_lsb levels)

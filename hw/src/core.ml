@@ -25,8 +25,10 @@
      but its ~elapsed is stored there too (the next word is not known yet);
      the chain's E stores again.
    - Slots and stables (structurally loop-free): a slot's inputs see the
-     stables as computed with every slot reading 0 at their inputs; a
-     stable's own input sees the real slots and lower stables.
+     stables as computed over the slots of a first level (whose stable
+     inputs see every slot read 0): a slot -> stable -> slot -> stable
+     chain is exact, a deeper one is not; a stable's own input sees the
+     real slots and lower stables.
    - A tagged RF word reads 0 everywhere (ports, host, CP); a host byte
      write ends its tag (the other byte keeps its value).
    - Config is write-only; fields not used here are not kept: a channel's
@@ -504,20 +506,26 @@ module Make (C : Config) = struct
         stable_value j (lower ^: inv) :: acc)
       |> List.rev
     in
-    let vec_a = sources ~slots:no_slots ~stables:(concat_lsb stables_a) in
-    let slots =
-      concat_lsb (List.map slot_cfg ~f:(fun (ins, lut) -> pick lut (concat_lsb (List.map ins ~f:(pick vec_a)))))
+    let slots_of vec =
+      concat_lsb (List.map slot_cfg ~f:(fun (ins, lut) -> pick lut (concat_lsb (List.map ins ~f:(pick vec)))))
     in
-    let stable_inputs, stables =
+    let stables_with slots =
       List.foldi stable_ins ~init:([], []) ~f:(fun j (xs, acc) (src, inv, x) ->
         let v = if j = 0 then x else mux2 (in_range src stable0 j) (mux (rel src stable0 j) (List.rev acc)) x in
         let v = mux2 (in_range src slot0 p.slots) (mux (rel src slot0 p.slots) (bits_lsb slots)) v ^: inv in
         v :: xs, stable_value j v :: acc)
       |> fun (xs, acc) -> List.rev xs, List.rev acc
     in
+    (* level B: the stables over level A's slots, and the slots over them:
+       a slot may read a stable whose input is another slot (isa.ml
+       section 4: no stable >= one its value feeds), one such step deep *)
+    let slots_a = slots_of (sources ~slots:no_slots ~stables:(concat_lsb stables_a)) in
+    let _, stables_b = stables_with slots_a in
+    let slots = slots_of (sources ~slots:no_slots ~stables:(concat_lsb stables_b)) in
+    let stable_inputs, stables = stables_with slots in
     List.iteri cnt ~f:(fun j c ->
       let next, _ = List.nth_exn held j in
-      c <== named "cond" (rg (mux2 (List.nth_exn stable_inputs j) next (zero sbits))));
+      c <== (rg (mux2 (List.nth_exn stable_inputs j) next (zero sbits)) -- Printf.sprintf "stable_cnt%d" j));
     let vec = sources ~slots ~stables:(concat_lsb stables) in
     (* ---------------------------------------------------------------- *)
     (* Sequencer state                                                   *)
@@ -796,7 +804,8 @@ module Make (C : Config) = struct
     let host_start = hw ctrl &: bit bus.wdata 7 in
     let next_pc =
       priority_select_with_default
-        [ { With_valid.valid = idle; value = (match entries with [ e ] -> e | _ -> mux start_k entries) }
+        [ (* idle, PC holds; the start loads the entry *)
+          { With_valid.valid = idle &: host_start; value = (match entries with [ e ] -> e | _ -> mux start_k entries) }
         ; { valid = on_now; value = on_target }
         ; { valid = event_now; value = bu.vector }
         ; { valid = advance; value = target }
@@ -806,7 +815,8 @@ module Make (C : Config) = struct
     let issue = cut |: event_now |: advance in
     pc <== rg next_pc;
     lr <== rg ~enable:(advance &: nx_is Call) pc1;
-    k <== rg (mux2 (issue |: ~:live) (zero 3) (mux2 (acting &: (k <>:. 7)) (k +:. 1) k));
+    (* cleared at X too, so an idle core's k is 0 whenever the host starts it *)
+    k <== rg (mux2 (issue |: ~:live |: x) (zero 3) (mux2 (acting &: (k <>:. 7)) (k +:. 1) k));
     endw <== rg (live &: ~:x &: quiet &: (endw |: (rw_done &: nx_end)));
     xs <== rg stop_now;
     running <== rg (mux2 running ~:x host_start);
@@ -815,11 +825,11 @@ module Make (C : Config) = struct
     on_pend <== rg (mux2 (live &: ~:cut &: ~:x) on_hit (zero p.on_entries));
     stop_pend <== rg (live &: stop_req &: ~:x);
     hs_wait <== rg (live &: quiet &: ~:x &: (hs_wait |: (push &: rf_ "hs" (Item_kind 0))) &: ~:(bu.hs_done));
-    cut_first <== rg (on_now |: (cut_first &: live &: ~:act &: ~:pop0 &: ~:issue));
+    cut_first <== rg (~:x &: (on_now |: (cut_first &: live &: ~:act &: ~:pop0 &: ~:issue)));
     popst
     <== rg
           (mux2
-             (issue |: ~:live)
+             (issue |: ~:live |: x)
              (zero 2)
              (mux2 pop_e (of_int ~width:2 3)
                 (mux2 pop_s (of_int ~width:2 2)
@@ -1049,11 +1059,11 @@ module Make (C : Config) = struct
       ; bit =
           { word
           ; pc
-          ; push
+          ; push = act &: is_item &: ~:cut
           ; finish = live &: first &: s1_kind
           ; s2
           ; cut
-          ; stop = x
+          ; stop = xs |: (end_word &: ~:cut) (* X, read without the event (an end and an event never meet) *)
           ; rf_a = port_a1 @: port_a
           ; rf_b = port_b
           ; flags
@@ -1061,6 +1071,9 @@ module Make (C : Config) = struct
           ; cp
           ; drive_value = held_v
           ; drive_enable = held_e
+          ; step = live &: ~:x &: ((act &: is_timed &: ~:cont) |: pop_s)
+          ; pd_commit = concat_lsb (List.init p.pins ~f:(fun n -> commit &: bit pd_v n))
+          ; pin_od = od
           }
       }
     in

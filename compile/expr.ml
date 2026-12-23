@@ -326,10 +326,22 @@ and cmp s ~inv ~lt a b =
         (* the constant (if any) as B; a complemented A moves to B or into the constant *)
         let kind0 = if lt then I.Lt else I.Eq in
         let flipk = function I.Lt -> I.Gt | I.Gt -> I.Lt | I.Eq -> I.Eq in
-        let reg_side, other, kind = match va.k with Bits _ -> (vb, va, flipk kind0) | _ -> (va, vb, kind0) in
+        let reg_x, reg_side, other, kind = match va.k with Bits _ -> (b, vb, va, flipk kind0) | _ -> (a, va, vb, kind0) in
         let reg_side = materialize ~inv_ok:true s reg_side in
         (match other.k with
         | Bits y ->
+            (* IMM CMP has no W: it compares the whole word, so a low slice
+               (its register's bits above it not 0) is masked first *)
+            let rec narrowed (x : Protodsl.Ir.expr) =
+              match x.e with Op ("~:", [ a ]) -> narrowed a | Select (a, hi, lo) -> lo = 0 && hi + 1 < a.width | _ -> false
+            in
+            let reg_side =
+              if narrowed reg_x && wa mod 16 <> 0 then (
+                let g = group s (chunks wa) in
+                moves s reg_side g;
+                { reg_side with k = Regs { regs = g; off = 0; inv = false } })
+              else reg_side
+            in
             (* ~a op K  <=>  a op' ~K (on the value's bits) *)
             let ia = inv_of reg_side in
             let kind = if ia then flipk kind else kind in

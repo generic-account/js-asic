@@ -1384,6 +1384,10 @@ and transfer e ~send (l : Ir.line) hunt frame n =
         commit e;
         e.release <- None;
         e.rel_s2 <- false;
+        (* the other side's clock ran on meanwhile: the first bit is at its
+           next change edge from S, not at edges already past (they were
+           never on the wire) *)
+        (match l.timing with Clocked_by _ -> g.scan <- max g.scan (now e - 1) | _ -> ());
         g
     | _ ->
         timed_begin e;

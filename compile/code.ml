@@ -119,8 +119,18 @@ let record ?checker c ~what ~kind ~expect f =
   let ws = List.filter (fun (w : cw) -> w.rid = rid) ws in
   let raw = List.fold_left (fun s (w : cw) -> s + run_cycles w.w) 0 ws in
   r.raw <- raw;
-  (* pad: DL on the RUN / IMM words that can take it, from the last *)
+  (* pad: DL on the RUN / IMM words that can take it, from the last; but
+     not on a last PUSH / POP: the host sees it, and the DSL has it in the
+     step's last cycle (so the DL goes before it, or NOP words) *)
   let need = ref (expect - raw) in
+  let order =
+    match List.rev ws with
+    | (l : cw) :: rest -> (
+        match l.w.body with
+        | I.Run { op = I.Push _ | I.Pop _; _ } | I.Imm { op = I.Ipush _; _ } -> rest
+        | _ -> l :: rest)
+    | [] -> []
+  in
   List.iter
     (fun w ->
       match w.w.body with
@@ -130,7 +140,7 @@ let record ?checker c ~what ~kind ~expect f =
           w.w <- set_dl w.w (d + add);
           need := !need - add
       | _ -> ())
-    (List.rev ws);
+    order;
   (* then NOP words, before the last RUN / IMM word (it ends the step), or
      at the end if there is none *)
   let pads = ref [] in

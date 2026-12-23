@@ -93,8 +93,13 @@ let () =
                       Hashtbl.replace by tr (Option.value (Hashtbl.find_opt by tr) ~default:[] @ [ Printf.sprintf "%s=%d" what (if r.kind = C.Timed_len then r.checker else r.expect) ]))
                   c.records;
                 List.iter (fun tr -> pr "  %s: %s\n" tr (String.concat ", " (Hashtbl.find by tr))) !order);
-              if List.mem r.inst.i_name !words_of then
+              if List.mem r.inst.i_name !words_of then (
                 List.iteri (fun i w -> pr "    %3d %016Lx %s\n" i (List.nth c.encoded i) (I.show w)) c.words;
+                List.iteri
+                  (fun i (_, inp, t) ->
+                    pr "    stable%d := stable (%s) %s\n" i (I.show_cond inp)
+                      (match t with Protodsl.Ir.Cycles k -> string_of_int k | Cycles_of _ -> "run-time"))
+                  c.env.stables);
               if List.mem r.inst.i_name !image_of then List.iter (fun (a, b) -> pr "    %05x %02x\n" a b) c.image.writes)
         (Compile.program ~summary ir))
     selected;

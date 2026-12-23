@@ -9,10 +9,12 @@
    Core -> bit unit ([To_bit]):
      word       the current word, every cycle
      pc         its address (an item's leaf column PC+1 is pc + 1)
-     push       the current ITEM word acts in t and no cut or event takes
-                t: an item enters the queue (a START begins its transfer,
-                fresh or continuing as [continues] said); an UNTIL header
-                (HD = 1, not queued) loads UD
+     push       the current ITEM word acts in t and no cut takes t: an
+                item enters the queue (a START begins its transfer, fresh
+                or continuing as [continues] said); an UNTIL header (HD =
+                1, not queued) loads UD. Not gated by an event: an event in
+                t (which may come of this very push: an underrun as the
+                item becomes current, a HUNT of bound 0) drops the queue
      finish     the current word is one S1 holds (RUN/IMM with INF = 0, a
                 TIMED but CONT, a START, an UNTIL header, a pure end word)
                 and has not acted: no item comes after those queued, so the
@@ -25,6 +27,8 @@
                 nothing in t (no read, push, take, write, CRC step); drop the
                 queue and UD, rewind takes, release tx and our clock at t+1
      stop       X, the end: stop, rewind takes, drop UD; the pins rest
+                (not gated by an event: the end word acts with the queue
+                empty, where no event comes)
      rf_a       port A's window, reg[a+1]:reg[a] at [rf_a_addr] (tagged
                 words read 0)
      rf_b       port B, reg[rf_b_addr]
@@ -36,6 +40,12 @@
      drive_value drive_enable
                 the core's drive of each pin as of t-1 (a fresh NRZI send
                 starts from it where the bit unit did not own the pin)
+     step       a timed step that is not a transfer reaches S in t (a
+                TIMED but CONT acts, a waiting POP's S): no grid continues
+                past it
+     pd_commit  per pin: a PD commit drives it in t (the bit unit lets go
+                of a pin it owns there)
+     pin_od     the pin table's OD bits
 
    Bit unit -> core ([Of_bit]). [room], [continues], [active], [released]
    and [event] must not depend on [push], [cut] or [stop] in the same cycle
@@ -111,6 +121,9 @@ struct
       ; cp : 'a list [@length p.copies] [@bits 16]
       ; drive_value : 'a [@bits p.pins]
       ; drive_enable : 'a [@bits p.pins]
+      ; step : 'a
+      ; pd_commit : 'a [@bits p.pins]
+      ; pin_od : 'a [@bits p.pins]
       }
     [@@deriving hardcaml]
   end
@@ -132,7 +145,7 @@ struct
       ; rf_wdata : 'a [@bits 16]
       ; tag : 'a
       ; tag_lo : 'a [@bits rb]
-      ; tag_n : 'a [@bits 4]
+      ; tag_n : 'a [@bits 5]
       ; fl0_we : 'a
       ; fl0_waddr : 'a [@bits fb]
       ; fl0_wdata : 'a

@@ -102,6 +102,9 @@ module Make (C : Config) = struct
       ; ovf : 'a [@bits p.channels]
       ; unf : 'a [@bits p.channels]
       ; chan : 'a Port.Of_chan.t [@rtlprefix "chan_"]
+      ; words : 'a list [@length p.channels] [@bits 16] (* each slot's cursor word, entry 0 *)
+      ; wb : 'a list [@length p.channels] [@bits 8] (* each slot's WB *)
+      ; level : 'a list [@length p.channels] [@bits count_bits] (* whole words held (not an open one) *)
       }
     [@@deriving hardcaml]
   end
@@ -223,7 +226,8 @@ module Make (C : Config) = struct
           , (if tx then have else gnd)
           , rdata
           , ovf
-          , (if tx then gnd else host_r &: ~:have) )
+          , (if tx then gnd else host_r &: ~:have)
+          , (wb, uresize o.level count_bits) )
         | Frame { entries } ->
           let module F =
             Channel.Make (struct
@@ -257,20 +261,24 @@ module Make (C : Config) = struct
           , (if tx then o.ready &: (o.available <>:. 0) else gnd)
           , o.bus.rdata
           , ovf
-          , (if tx then gnd else host_r &: (o.level ==:. 0)) ))
+          , (if tx then gnd else host_r &: (o.level ==:. 0))
+          , (wb, uresize o.level count_bits) ))
     in
     let get f = List.map per ~f in
-    let counts = get (fun (n, _, _, _, _, _) -> n) in
-    let words = get (fun (_, d, _, _, _, _) -> uresize d Bit_port.data_bits) in
+    let counts = get (fun (n, _, _, _, _, _, _) -> n) in
+    let words = get (fun (_, d, _, _, _, _, _) -> uresize d Bit_port.data_bits) in
     let entry_of w = mux i.j (split_lsb ~exact:false ~part_width:16 w) in
-    let host_rdata = List.filter_mapi per ~f:(fun c (_, _, _, rd, _, _) ->
+    let host_rdata = List.filter_mapi per ~f:(fun c (_, _, _, rd, _, _, _) ->
       match (List.nth_exn C.slots c).kind with Flop -> Some (reg spec rd) | Frame _ -> Some rd) in
     { O.bus = { rdata = reduce ~f:( |: ) (zero 8 :: host_rdata) }
     ; count = counts
     ; entry = sel_bottom (entry_of (mux i.ch words)) 16
-    ; ovf = concat_lsb (get (fun (_, _, _, _, o, _) -> o))
-    ; unf = concat_lsb (get (fun (_, _, _, _, _, u) -> u)) |: i.bit.unf
-    ; chan = { avail = concat_lsb (get (fun (_, _, a, _, _, _) -> a)); data = mux i.bit.ch words }
+    ; ovf = concat_lsb (get (fun (_, _, _, _, o, _, _) -> o))
+    ; unf = concat_lsb (get (fun (_, _, _, _, _, u, _) -> u)) |: i.bit.unf
+    ; chan = { avail = concat_lsb (get (fun (_, _, a, _, _, _, _) -> a)); data = mux i.bit.ch words }
+    ; words = List.map words ~f:(fun w -> sel_bottom w 16)
+    ; wb = get (fun (_, _, _, _, _, _, (w, _)) -> w)
+    ; level = get (fun (_, _, _, _, _, _, (_, l)) -> l)
     }
   ;;
 

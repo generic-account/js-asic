@@ -975,11 +975,13 @@ let%expect_test "manchester: receive" =
     r1=1
     |}]
 
-(* Resync (SJW 2), period 16, read at 10: a fresh receive hard-syncs to
-   the fall (wire 10, seen 12): reads at 22, 38 (1: recessive). The peer's
-   bit 2 falls 2 late (wire 46, seen 48, 4 cycles after the change at 44):
-   the bit lengthens by min(4, 2) = 2: its read at 56, the next change at
-   62, bit 3's read at 72 (r1 = 0101 written there). *)
+(* Resync (SJW 2), period 16, read at 10: a fresh receive's grid starts at
+   S (0), as the interpreter's (dsl/interp: period_bit): bit 0 reads 1 at
+   10 (wire 8). The fall seen at 12 (wire 10), after that recessive read
+   and 4 before the change at 16, shortens bit 0 by min(4, 2) = 2: changes
+   at 14, 30, 46, reads at 24 (0), 40 (1). The fall seen at 48, 2 after
+   bit 3's change and before its read, lengthens it by 2: its read at 58
+   (0); r1 = 1010 written there. *)
 let%expect_test "period: resync" =
   let line = { line0 with timing = Period { smp = `L1; sjw = 2 }; l0 = 16; l1 = 10 } in
   let peer t = if t >= 10 && t < 26 then Some false else if t >= 46 && t < 62 then Some false else None in
@@ -987,9 +989,9 @@ let%expect_test "period: resync" =
   print_rf rf [ 1 ];
   [%expect {|
       0: push 0
-     72: hs r1=5
-     73: X act0
-    r1=5
+     58: hs r1=a
+     59: X act0
+    r1=a
     |}]
 
 (* clocked_by SPI mode 1 (Fall, change on the rise, t_hold 1): an earlier

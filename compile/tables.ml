@@ -125,14 +125,19 @@ let pin_entries env (p : I.params) =
       od.(i) <- q.kind = Open_drain;
       rest.(i) <- (match q.kind with Output -> Low | _ -> Released))
     env.pins;
+  (* several lines on a pin: the first with it as tx, else the first with
+     it as our clock (the interpreter's rule) *)
+  let as_tx = Array.make p.pins None and as_ck = Array.make p.pins None in
+  let first a i v = if a.(i) = None then a.(i) <- Some v in
   process_nodes env.inst.process (function
     | Send (l, _) | Receive (l, _, _) ->
-        Option.iter (fun t -> List.iter (fun m -> match Hashtbl.find_opt env.pin_ix m.pin_id with Some i -> rest.(i) <- l.idle | None -> ()) (members t)) l.tx;
+        Option.iter (fun t -> List.iter (fun m -> match Hashtbl.find_opt env.pin_ix m.pin_id with Some i -> first as_tx i l.idle | None -> ()) (members t)) l.tx;
         (match l.timing with
         | Clocked { clock; idle; _ } -> (
-            match Hashtbl.find_opt env.pin_ix clock.pin_id with Some i -> rest.(i) <- (if clock.kind = Open_drain then Released else idle) | None -> ())
+            match Hashtbl.find_opt env.pin_ix clock.pin_id with Some i -> first as_ck i (if clock.kind = Open_drain then Released else idle) | None -> ())
         | _ -> ())
     | _ -> ());
+  Array.iteri (fun i t -> match t, as_ck.(i) with Some l, _ | None, Some l -> rest.(i) <- l | None, None -> ()) as_tx;
   List.init p.pins (fun i -> pack [ (level_code rest.(i), 2); (b2i od.(i), 1) ])
 
 (* RESIDUE: the CRC register after feeding XOR_OUT's bits from 0. *)

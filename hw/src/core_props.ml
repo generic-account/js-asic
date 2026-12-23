@@ -291,7 +291,9 @@ let create (i : _ I.t) : _ O.t =
   check (implies (m.act &: is_item &: ~:is_header) i.bit.room);
   let hs = fld (Item_kind 0) "hs" in
   let pushed = m.act &: is_item &: ~:(m.cut) &: ~:(m.event_now) in
-  check (o.bit.push ==: pushed);
+  (* the port's push is not gated by an event (bit_port.ml: the event,
+     which may come of that very push, drops the queue) *)
+  check (o.bit.push ==: (m.act &: is_item &: ~:(m.cut)));
   let hs_pend =
     reg_fb spec ~width:1 ~f:(fun h ->
       m.live &: ~:(m.cut) &: ~:(m.event_now) &: ~:(m.x) &: (h |: (pushed &: hs)) &: ~:(i.bit.hs_done))

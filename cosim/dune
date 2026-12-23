@@ -1,0 +1,6 @@
+; Co-simulation: the compiled engines (hw/src Chip_top, Cyclesim) against
+; the reference interpreter, pin for pin and cycle for cycle. [Cosim.Interp]
+; has the interpreter's signature: it runs both and compares.
+(library
+ (name cosim)
+ (libraries protodsl protointerp jscompile js_asic hardcaml))
