@@ -687,6 +687,8 @@ type cls = {
   c_local_pins : int;
   c_channel_entries : int; (* 16-bit FIFO entries: a frame buffer holds twice as many words of <= 8 bits *)
   c_copies : int;
+  c_contexts : int;
+  c_transactions : int;
 }
 
 let full =
@@ -708,6 +710,8 @@ let full =
     c_local_pins = 6;
     c_channel_entries = 1024;
     c_copies = 8;
+    c_contexts = 8;
+    c_transactions = 8;
   }
 
 let std = { full with name = "std"; c_rf_words = 32; c_stables = 5; c_program_words = 256; c_channel_entries = 512 }
@@ -729,7 +733,52 @@ let tiny =
     c_channel_entries = 256;
   }
 
-let classes = [ tiny; mid; std; full ]
+(* Candidates of the two-engine search (dsl/src/chip.ml's [candidates], the
+   same numbers; c_flags there less the 2 temps). [big]: the largest need
+   of every process; [partner]: of every second process of a two-engine
+   board; [_p]: stables of 16 bits (a prescaler counts longer ones);
+   [big_d]: 4 contexts; [big_e]: 256 program words; [partner_lite]: the
+   partner without i2c_pair's second node. *)
+let big =
+  {
+    full with
+    name = "big";
+    c_rf_words = 32;
+    c_flags = 10;
+    c_stables = 5;
+    c_lines = 2;
+    c_elapsed_bits = 20;
+    c_copies = 7;
+    c_transactions = 5;
+  }
+
+let partner =
+  {
+    big with
+    name = "partner";
+    c_rf_words = 9;
+    c_flags = 6 (* 4 needed; 6 makes the condition sources 33: MUX's PR >= k needs cond_bits 7 *);
+    c_stables = 2;
+    c_stable_bits = 26;
+    c_slots = 3;
+    c_timer_bits = 24;
+    c_crc_configs = 1;
+    c_channels = 3;
+    c_program_words = 256;
+    c_local_pins = 4;
+    c_channel_entries = 272;
+    c_copies = 1;
+    c_contexts = 4;
+    c_transactions = 4;
+  }
+
+let big_p = { big with name = "big_p"; c_stable_bits = 16 }
+let partner_p = { partner with name = "partner_p"; c_stable_bits = 16 }
+let big_d = { big_p with name = "big_d"; c_contexts = 4 }
+let big_e = { big_p with name = "big_e"; c_program_words = 256 }
+let partner_lite = { partner_p with name = "partner_lite"; c_flags = 7; c_slots = 2; c_on_entries = 2; c_lines = 1; c_contexts = 2 }
+let candidates = [ big; partner; big_p; partner_p; big_d; big_e; partner_lite ]
+let classes = [ tiny; mid; std; full ] @ candidates
 
 type params = {
   reg_bits : int; (* register fields: RF words and specials *)
@@ -783,8 +832,8 @@ let of_class c =
       on_entries = c.c_on_entries;
       on_sets = c.c_on_entries + 1;
       channels = c.c_channels;
-      contexts = 8;
-      transactions = 8;
+      contexts = c.c_contexts;
+      transactions = c.c_transactions;
       crc_configs = c.c_crc_configs;
       copies = c.c_copies;
       queue = 2;

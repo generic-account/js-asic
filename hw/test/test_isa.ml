@@ -134,6 +134,13 @@ let%expect_test "no two fields overlap; a word too full is caught" =
     mid: 28 layouts, 0 problems
     std: 28 layouts, 0 problems
     full: 28 layouts, 0 problems
+    big: 28 layouts, 0 problems
+    partner: 28 layouts, 0 problems
+    big_p: 28 layouts, 0 problems
+    partner_p: 28 layouts, 0 problems
+    big_d: 28 layouts, 0 problems
+    big_e: 28 layouts, 0 problems
+    partner_lite: 28 layouts, 0 problems
     full, pc_bits 11: layout: ITEM data: st overlaps into; ITEM data: st overlaps inv; ITEM hunt: st overlaps n
     full, rf_words 63: rf_words 63 + 2 specials: more than 6-bit registers hold
     |}]

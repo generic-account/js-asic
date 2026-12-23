@@ -86,6 +86,42 @@ let tiny =
 (* Every class, smallest first: a process must fit one of them. *)
 let classes = [ tiny; mid; std; full ]
 
+(* Candidates of the two-engine search (not in [classes]; isa.ml has the
+   same). [big]: the largest need of every process (real counts included);
+   [partner]: of every process that is a two-engine board's second (the
+   smaller half); [_p]: stables of 16 bits (a prescaler would count longer
+   ones in coarse ticks); [big_d]: 4 contexts; [big_e]: 256 program words;
+   [partner_lite]: the partner without i2c_pair's second node. *)
+let big =
+  { full with name = "big"; rf_words = 32; flags = 12; stables = 5; lines = 2; elapsed_bits = 20; copies = 7; transactions = 5 }
+
+let partner =
+  {
+    big with
+    name = "partner";
+    rf_words = 9;
+    flags = 8 (* 6 needed; see isa.ml's partner *);
+    stables = 2;
+    stable_bits = 26;
+    slots = 3;
+    timer_bits = 24;
+    crc_configs = 1;
+    channels = 3;
+    program_words = 256;
+    local_pins = 4;
+    channel_entries = 272;
+    copies = 1;
+    contexts = 4;
+    transactions = 4;
+  }
+
+let big_p = { big with name = "big_p"; stable_bits = 16 }
+let partner_p = { partner with name = "partner_p"; stable_bits = 16 }
+let big_d = { big_p with name = "big_d"; contexts = 4 }
+let big_e = { big_p with name = "big_e"; program_words = 256 }
+let partner_lite = { partner_p with name = "partner_lite"; flags = 9; slots = 2; on_entries = 2; on_sets = 3; lines = 1; contexts = 2 }
+let candidates = [ big; partner; big_p; partner_p; big_d; big_e; partner_lite ]
+
 (* [times 2 std]: two engines of the class. *)
 let times n c = { c with count = n }
 
