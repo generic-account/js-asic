@@ -1,0 +1,414 @@
+(* The chip-wide condition unit of the barrel chip: 8 entries of small,
+   user-programmable glue logic over the synchronised pins, the 8 chip-wide
+   soft flags and each other's outputs. It replaces bchip.ml's 4 nets
+   (docs/studies/council-1.md: minimalist M7, maximalist §3 #1, hawk §3 #3).
+   Interface version [version]; bump with any change to the bus, the
+   fields or the timing below.
+
+   ==== 1. What an entry is ====
+
+     2 sources a, b (select) and their previous values a', b' --> 16-bit
+     LUT --> L
+     L --> filter (N cycles) --> f --> mode (plain / held / count / count-to,
+     with the counter cnt and threshold thr) --> out
+     out --> level (event source, net, pad), fired (sticky rise), stamp
+
+   Sources (6-bit select each):
+     0..23   pin_s[s]: the pad, synchronised by the chip (2 flops); absent
+             pins (s >= pins) read 0
+     24..31  out of entry s - 24 (itself included; absent entries read 0)
+     32..39  soft flag s - 32
+     40..63  0
+   a' (b') is the selected value in the previous cycle (the source's own
+   flop: after a select change, the old source's value; after reset, 0).
+   LUT: L(t) = lut[{b'(t), b(t), a'(t), a(t)}] (bit 0 = a). Any function of
+   two inputs and their edges: rise a = a & ~a', fall, either, levels, and
+   two-input edges qualified by levels, e.g.
+     I2C START (fall SDA while SCL high): a = SDA, b = SCL: ~a & a' & b
+     quadrature up step: a = A, b = B: a Gray step from (a', b') to (a, b).
+   Conditions over 3 or more inputs chain (an entry reads another's out),
+   one cycle per hop. (Measured alternative: 4 selected slots with
+   qualifiers, +21k um2 for 8 entries; docs/studies/cond-unit.md.)
+
+   Filter (entries < filt_entries; others N = 1), N = 1..8 cycles (ctl
+   field nf = N - 1): f flips to L once L has
+   differed from f for N consecutive cycles:
+     f(t+1) = L(t)  if L(t-N+1) .. L(t) all differ from f(t) (and all are
+                    after reset)
+     f(t+1) = f(t)  otherwise.
+   N = 1 is a plain register: f(t+1) = L(t). A filter longer than 1 drops
+   pulses shorter than N, so filter levels (a pin, a LUT of levels) in one
+   entry and take edges of its out in the next (I2C: 50 ns = N 3).
+
+   Modes (ctl field mode; entries without a counter: always plain):
+     0 plain     out = f; cnt = 0
+     1 held      out = f & (cnt >= thr); cnt(t+1) = f(t) ? min(cnt+1, max) : 0
+                 so out(t) = f(t-thr) & .. & f(t): "f stable for thr+1 cycles"
+     2 count     out = f; cnt(t+1) = cnt(t) + f(t) (mod 2^C): counts the
+                 cycles f is 1 (with an edge-qualified L, the edges)
+     3 count-to  out = (cnt >= thr); cnt(t+1) = min(cnt(t) + f(t), max):
+                 "thr edges seen", stays until a CLR of the counter
+   max = 2^C - 1, C = counter bits. A ctl write (mode, N) zeroes cnt; a
+   thr write keeps it.
+
+   fired(t+1) = (fired(t) & ~clr(t)) | rise(t), rise(t) = out(t) & ~out(t-1)
+     (a rise in the cycle of its CLR is kept).
+   stamp(t+1) = rise(t) ? tbase(t) : stamp(t): tbase of the cycle out rose.
+
+   ==== 2. Timing (exact, static: the checker's model) ====
+
+   A pad changes in cycle p (first cycle with the new value). Then
+     pin_s changes at p + 2 (the chip's synchroniser), and so does L of
+       an entry that reads it;
+     f at p + 2 + N if L holds for N cycles (N = 1: p + 3);
+     out: plain / count p + 2 + N; held p + 2 + N + thr;
+     the level source and nets show out in the same cycle (pads: next);
+     fired is 1 from the cycle after out rises (p + 3 + N [+ thr]);
+     stamp = tbase(p + 2 + N [+ thr]): the pad cycle is
+       stamp - 2 - N [- thr] (tport's stamp mode returns tbase(p + 2)).
+   A chained entry reading out of entry j at cycle t sees it in cycle t
+   (out is a function of registers), so each hop adds its own N
+   (and thr): the stable-in-stable of eth10 is exact if the compiler
+   subtracts the hops (below). Soft flags: SFLG written in cycle w is seen
+   by sources in w + 1. Config written in cycle w applies from w + 1
+   (silicon: latches loaded from wd_q, as tport's); CLR in w: fired and cnt
+   read 0 in w + 1 (unless set again in w).
+
+   ==== 3. Bus (one command per cycle; from the barrel's W stage or the
+   host) ====
+
+   Inputs: wr, op[1:0], k[2:0] (entry), fld[2:0], wd[15:0], wd_q (wd one
+   cycle late: the chip's register, silicon only).
+   op 0 CFG entry k, field fld:
+       0     src: wd[5:0] a, wd[11:6] b
+       1     lut: wd[15:0]
+       2     ctl: wd[1:0] mode, wd[4:2] nf = N - 1
+       3     thr: wd[C-1:0]
+       4..7: nothing
+   op 1 CLR: wd[7:0] clear fired of entries (mask), wd[15:8] zero cnt
+   op 2 SFLG: flag j := wd[j] | (flag j & ~wd[8+j]) (set wins)
+   op 3 PAD: pad wd[4:0] (< pads): wd[7:5] entry, wd[8] en, wd[9] od.
+       While en, the chip drives the pad from the unit instead of its port:
+       push-pull pad_o = level, pad_oe = 1; od: pad_o = 0, pad_oe = ~level
+       (released while the level is 1). Registered: a pad copy of pad p is
+       on the output pad from p + 3 + N (+ thr): 4 cycles for a plain copy.
+   Outputs pad_en, pad_o, pad_oe [pads] (registered).
+   Reads (combinational, from registers): level[E], fired[E], flags[F];
+   rdata = rsel's stamp (rcnt = 0) or cnt (rcnt = 1), 0 if absent.
+   Reset: every flop and latch 0 (all entries plain, LUT 0: out = 0).
+
+   ==== 4. Uses (hw/test/test_cond.ml) ====
+   I2C START / STOP with the 50 ns filter: e0 = SDA (N 3), e1 = SCL (N 3),
+     e2 = fall e0 & e1, e3 = rise e0 & e1 (4 entries; 2 without filter).
+   CAN bus idle: held(RX, thr = 11 P - 1): fires 11 bit times after the
+     last dominant bit (C >= 13 for 125 kbit/s: 11 x 480 = 5280).
+   eth10: e0 = held(rd, 11), e1 = held(~rd, 11) (carrier_lost = e0 | e1),
+     busy = held(~(e0|e1), 26), quiet = held(e0|e1, 575 - hop), clear =
+     held(~busy, 383 - hop).
+   SPI target CS: fall CS (begin), rise CS (end), fired + stamp.
+   Quadrature x4: a = A, b = B; e_up (count) with the up steps, e_dn
+     (count) with the down ones; position = up - down (one SUB). Up to 1
+     step per cycle at the synchronised pins.
+   RC-5 carrier (36 kHz) and copies / MITM glue: out to a pad (a uo pin's
+   pin_s is its own output: data AND carrier port).
+
+   ==== 5. Parameters ====
+   entries E (<= 8), srcs (1 or 2: LUT of 4^srcs bits), pins (<= 24),
+   flags F (<= 8), counter bits C on entries < cnt_entries (0: none),
+   stamps (tb bits) on entries < stamp_entries, filter field bits fb on
+   entries < filt_entries (fb = 0: N = 1 only), pads (pad
+   outputs 0..pads-1: the chip's uio 0-7 and uo 0-6 ports), silicon (config in
+   latches, stamps in gated flops, as tport.ml §6). Area / path: see
+   docs/studies/cond-unit.md. *)
+open! Base
+open Hardcaml
+open Signal
+
+let version = 1
+
+type params =
+  { entries : int
+  ; srcs : int
+  ; pins : int
+  ; flags : int
+  ; cnt_bits : int
+  ; cnt_entries : int
+  ; stamp_entries : int
+  ; tb : int
+  ; filt_bits : int
+  ; filt_entries : int
+  ; pads : int
+  ; silicon : bool
+  }
+
+(* the recommended chip size (docs/studies/cond-unit.md) *)
+let chip =
+  { entries = 8
+  ; srcs = 2
+  ; pins = 20
+  ; flags = 8
+  ; cnt_bits = 12
+  ; cnt_entries = 4
+  ; stamp_entries = 4
+  ; tb = 16
+  ; filt_bits = 3
+  ; filt_entries = 4
+  ; pads = 0
+  ; silicon = false
+  }
+;;
+
+(* sources *)
+let src_pin = 0
+let src_entry = 24
+let src_flag = 32
+let sel_bits = 6
+
+(* modes *)
+let m_plain = 0
+let m_held = 1
+let m_count = 2
+let m_count_to = 3
+
+(* ops and fields *)
+let op_cfg = 0
+let op_clr = 1
+let op_sflg = 2
+let op_pad = 3
+let f_src = 0
+let f_lut = 1
+let f_ctl = 2
+let f_thr = 3
+
+(* software side: field words *)
+let src_word a b = a lor (b lsl 6)
+let ctl_word ~mode ~n = mode lor ((n - 1) lsl 2)
+
+(* The LUT of a function of a, a', b, b'. *)
+let lut f =
+  List.fold (List.init 16 ~f:Fn.id) ~init:0 ~f:(fun acc idx ->
+    let b j = (idx lsr j) land 1 = 1 in
+    if f ~a:(b 0) ~a':(b 1) ~b:(b 2) ~b':(b 3) then acc lor (1 lsl idx) else acc)
+;;
+
+module Make (P : sig
+    val p : params
+  end) =
+struct
+  let p = P.p
+  let ne = p.entries
+  let cb = p.cnt_bits
+  let tb = p.tb
+  let has_cnt e = cb > 0 && e < p.cnt_entries
+  let has_stamp e = e < p.stamp_entries
+  let has_filt e = p.filt_bits > 0 && e < p.filt_entries
+
+  module I = struct
+    type 'a t =
+      { clock : 'a
+      ; reset : 'a
+      ; pin_s : 'a [@bits p.pins]
+      ; tbase : 'a [@bits tb]
+      ; wr : 'a
+      ; op : 'a [@bits 2]
+      ; k : 'a [@bits 3]
+      ; fld : 'a [@bits 3]
+      ; wd : 'a [@bits 16]
+      ; wd_q : 'a [@bits 16]
+      ; rsel : 'a [@bits 3]
+      ; rcnt : 'a
+      }
+    [@@deriving hardcaml]
+  end
+
+  module O = struct
+    type 'a t =
+      { level : 'a [@bits ne]
+      ; fired : 'a [@bits ne]
+      ; flags : 'a [@bits p.flags]
+      ; rdata : 'a [@bits 16]
+      ; pad_en : 'a [@bits max 1 p.pads]
+      ; pad_o : 'a [@bits max 1 p.pads]
+      ; pad_oe : 'a [@bits max 1 p.pads]
+      }
+    [@@deriving hardcaml]
+  end
+
+  (* internal state, for the proofs' induction helpers *)
+  type entry_state =
+    { pv : Signal.t list (* the sources' previous values *)
+    ; f : Signal.t
+    ; cf : Signal.t (* the filter's run of mismatches *)
+    ; cnt : Signal.t
+    ; out_prev : Signal.t
+    ; stamp : Signal.t
+    ; src_cfg : Signal.t (* a 5:0, b 11:6 *)
+    ; lut_cfg : Signal.t
+    ; mode_cfg : Signal.t (* empty without a counter *)
+    ; nm1_cfg : Signal.t (* empty without a filter *)
+    ; thr_cfg : Signal.t (* gnd without a counter *)
+    }
+
+  let cell name inputs out =
+    Map.find_exn
+      (Instantiation.create () ~name:("sg13cmos5l_" ^ name) ~inputs ~outputs:[ out, 1 ])
+      out
+  ;;
+
+  let build (i : Signal.t I.t) =
+    let spec = Reg_spec.create ~clock:i.clock ~reset:i.reset () in
+    let r ?enable x = reg spec ?enable x in
+    let reset_b = lazy (~:(i.reset)) in
+    (* clock gate, latch store and gated register: as tport.ml §6 *)
+    let cgate en =
+      let q = cell "dllrq_1" [ "D", en; "GATE_N", i.clock; "RESET_B", Lazy.force reset_b ] "Q" in
+      cell "and2_1" [ "A", i.clock; "B", q ] "X"
+    in
+    let gr ~en x =
+      if p.silicon then reg (Reg_spec.create ~clock:(cgate en) ~reset:i.reset ()) x else r ~enable:en x
+    in
+    let store ?(lo = 0) ~en n =
+      if n = 0
+      then empty
+      else if p.silicon
+      then (
+        let g = cgate en in
+        concat_lsb
+          (List.init n ~f:(fun k ->
+             cell "dlhrq_1" [ "D", bit i.wd_q (lo + k); "GATE", g; "RESET_B", Lazy.force reset_b ] "Q")))
+      else r ~enable:en (select i.wd (lo + n - 1) lo)
+    in
+    let op_is k = i.wr &: (i.op ==:. k) in
+    let w_cfg = op_is op_cfg
+    and w_clr = op_is op_clr
+    and w_sflg = op_is op_sflg in
+    let cfgw e f = w_cfg &: (i.k ==:. e) &: (i.fld ==:. f) in
+    (* soft flags *)
+    let flags =
+      List.init p.flags ~f:(fun j ->
+        let fl = wire 1 in
+        let set = w_sflg &: bit i.wd j
+        and clr = w_sflg &: bit i.wd (8 + j) in
+        fl <== r (set |: (fl &: ~:clr));
+        fl)
+    in
+    let outs = List.init ne ~f:(fun _ -> wire 1) in
+    let srcs =
+      List.init (1 lsl sel_bits) ~f:(fun s ->
+        if s < src_entry
+        then if s < p.pins then bit i.pin_s s else gnd
+        else if s < src_flag
+        then if s - src_entry < ne then List.nth_exn outs (s - src_entry) else gnd
+        else if s - src_flag < p.flags
+        then List.nth_exn flags (s - src_flag)
+        else gnd)
+    in
+    let entry e =
+      (* sources, their previous values, the LUT *)
+      let sc = store ~en:(cfgw e f_src) (sel_bits * p.srcs) in
+      let sl =
+        List.init p.srcs ~f:(fun j ->
+          let v = mux (select sc ((sel_bits * j) + sel_bits - 1) (sel_bits * j)) srcs in
+          v, r v)
+      in
+      let lut = store ~en:(cfgw e f_lut) (1 lsl (2 * p.srcs)) in
+      let l = mux (concat_lsb (List.concat_map sl ~f:(fun (v, pv) -> [ v; pv ]))) (bits_lsb lut) in
+      (* ctl: mode (counter entries only), nf *)
+      let mode = if has_cnt e then store ~en:(cfgw e f_ctl) 2 else empty in
+      let nm1 = if has_filt e then store ~lo:2 ~en:(cfgw e f_ctl) p.filt_bits else empty in
+      (* filter *)
+      let f = wire 1 in
+      let cf =
+        if not (has_filt e)
+        then (
+          f <== r l;
+          gnd)
+        else (
+          let cf = wire p.filt_bits in
+          let mism = l ^: f in
+          let flip = mism &: (cf >=: nm1) in
+          f <== r (mux2 flip l f);
+          cf <== r (mux2 (mism &: ~:flip) (cf +:. 1) (zero p.filt_bits));
+          cf)
+      in
+      (* modes and the counter *)
+      let thr = if has_cnt e then store ~en:(cfgw e f_thr) cb else gnd in
+      let out, cnt =
+        if not (has_cnt e)
+        then f, gnd
+        else (
+          let cnt = wire cb in
+          let all1 = cnt ==:. -1 in
+          let inc = cnt +:. 1 in
+          let ge = cnt >=: thr in
+          let next =
+            mux
+              mode
+              [ zero cb
+              ; mux2 f (mux2 all1 cnt inc) (zero cb)
+              ; mux2 f inc cnt
+              ; mux2 (f &: ~:all1) inc cnt
+              ]
+          in
+          let zero_it = (w_clr &: bit i.wd (8 + e)) |: cfgw e f_ctl in
+          cnt <== r (mux2 zero_it (zero cb) next);
+          mux mode [ f; f &: ge; f; ge ], cnt)
+      in
+      List.nth_exn outs e <== out;
+      let out_prev = r out in
+      let rise = out &: ~:out_prev in
+      let fired = wire 1 in
+      fired <== r (rise |: (fired &: ~:(w_clr &: bit i.wd e)));
+      let stamp = if has_stamp e then gr ~en:rise i.tbase else gnd in
+      ( fired
+      , { pv = List.map sl ~f:snd
+        ; f
+        ; cf
+        ; cnt
+        ; out_prev
+        ; stamp
+        ; src_cfg = sc
+        ; lut_cfg = lut
+        ; mode_cfg = mode
+        ; nm1_cfg = nm1
+        ; thr_cfg = thr
+        } )
+    in
+    let es = List.init ne ~f:entry in
+    let read e =
+      let _, st = List.nth_exn es e in
+      let c = if has_cnt e then uresize st.cnt 16 else zero 16 in
+      let s = if has_stamp e then uresize st.stamp 16 else zero 16 in
+      mux2 i.rcnt c s
+    in
+    let rdata = mux i.rsel (List.init 8 ~f:(fun e -> if e < ne then read e else zero 16)) in
+    (* pad outputs *)
+    let w_pad = op_is op_pad in
+    let pads =
+      List.init p.pads ~f:(fun d ->
+        let c = store ~lo:5 ~en:(w_pad &: (select i.wd 4 0 ==:. d)) 5 in
+        let lv = mux (select c 2 0) (List.init 8 ~f:(fun e -> if e < ne then List.nth_exn outs e else gnd)) in
+        let en = bit c 3
+        and od = bit c 4 in
+        (r en, r (lv &: ~:od), r (~:od |: ~:lv)), c)
+    in
+    let pad_cfg = List.map pads ~f:snd in
+    let pads = List.map pads ~f:fst in
+    let vec f = if p.pads = 0 then gnd else concat_lsb (List.map pads ~f) in
+    let o =
+      { O.level = concat_lsb outs
+      ; fired = concat_lsb (List.map es ~f:fst)
+      ; flags = (if p.flags = 0 then empty else concat_lsb flags)
+      ; rdata
+      ; pad_en = vec (fun (a, _, _) -> a)
+      ; pad_o = vec (fun (_, b, _) -> b)
+      ; pad_oe = vec (fun (_, _, c) -> c)
+      }
+    in
+    o, List.map es ~f:snd, pad_cfg
+  ;;
+
+  let create i =
+    let o, _, _ = build i in
+    o
+end
