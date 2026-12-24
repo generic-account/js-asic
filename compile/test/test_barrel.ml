@@ -19,6 +19,14 @@ let () =
       let n = i.board ^ "/" ^ i.name in
       (match i.error with Some m -> check (n ^ ": " ^ m) false | None -> ());
       List.iter (fun w -> check (n ^ ": round trip " ^ w) false) i.roundtrip;
+      (* the code transforms (Barrel_opt, Barrel_outline) against the code as lowered *)
+      (match i.lowered with
+      | Some r -> (
+          let crc_wide = Barrel.crc_wide_of r in
+          match Barrel_check.compare ~persist:r.persist ~crc_wide ~entries:(List.map snd r.entries) r.unopt r.code with
+          | Some d -> check (n ^ ": emitted code differs from the lowered code: " ^ d) false
+          | None -> ())
+      | None -> ());
       if i.error = None then (
         check (n ^ ": words") (i.a_words > 0 && i.b_words > 0);
         (* B: at most A's words, at least half *)
@@ -36,8 +44,9 @@ let () =
       slots_are "uart" "receiver" isa (Some 1);
       slots_are "dshot" "esc_driver#1" isa (Some 1);
       slots_are "usb_ls" "usb_device" isa (Some 2);
-      (* the decision point after spi's command byte: 2 cycles, no split pass *)
-      slots_are "spi_pair" "spi_target#1" isa None;
+      (* the decision point after spi's command byte: the receive split
+         decides after the first bit *)
+      slots_are "spi_pair" "spi_target#1" isa (Some 1);
       (* boards and combos *)
       let boards = Barrel.board_groups insts |> List.filter (fun (g : Barrel.group) -> List.length g.members > 1) in
       check "15 multi-process boards" (List.length boards = 15);

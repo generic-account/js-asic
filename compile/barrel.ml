@@ -9,6 +9,15 @@ module B = Js_asic.Bisa
 module L = Barrel_lower
 module Tm = Barrel_time
 
+(* ops by identity (the lowering's tables: construct, timed) *)
+module PH = Hashtbl.Make (struct
+  type t = B.op
+
+  let equal = ( == )
+  let hash = Hashtbl.hash
+end)
+
+
 type isa = Tm.isa = A | B
 
 let isa_name = function A -> "A" | B -> "B"
@@ -59,7 +68,25 @@ let roundtrip_b ?crc_wide (ws : B.pair array) =
 
 let max_promote = 6
 
-let compile_instance board (inst : Ir.instance) =
+let crc_wide_of (r : L.result) i = match List.nth_opt r.polys i with Some (w, _) -> w > 16 | None -> false
+
+(* a lowering's cost: the slots ISA A needs (9: more than 8), then its A words *)
+let score (r : L.result) =
+  let crc_wide = crc_wide_of r in
+  let slots = List.fold_left (fun acc x -> match (Tm.analyse ~crc_wide A x).slots with Some s -> max acc s | None -> 9) 1 r.xfers in
+  (slots, List.length (Barrel_code.ops_of r.code))
+
+(* Which var words live in registers: greedy over the most used, a word
+   kept if the program still lowers and its (slots, words) does not get
+   worse; against the old rule (the [max_promote] most used that lower). *)
+let promotion_search inst =
+  let try_ chosen =
+    match L.lower ~chosen inst with
+    | r -> Some r
+    | exception L.Out_of_regs m ->
+        if Sys.getenv_opt "BPROMO" <> None then prerr_endline (inst.i_name ^ ": " ^ m);
+        None
+  in
   let rec go k =
     match L.lower ~promote:k inst with
     | r -> Ok r
@@ -67,6 +94,47 @@ let compile_instance board (inst : Ir.instance) =
     | exception Target.Unsupported m -> Error m
   in
   match go max_promote with
+  | Error m -> Error m
+  | Ok old ->
+      let cands = List.filteri (fun i _ -> i < 16) (L.candidates inst) in
+      let best = ref (match try_ [] with Some r -> r | None -> old) in
+      let chosen = ref [] in
+      List.iter
+        (fun c ->
+          if List.length !chosen < 7 then
+            match try_ (!chosen @ [ c ]) with
+            | Some r when score r <= score !best ->
+                best := r;
+                chosen := !chosen @ [ c ]
+            | _ -> ())
+        cands;
+      Ok (if score old < score !best then old else !best)
+
+(* the outliner over the chosen lowering (Barrel_outline), off the timed paths *)
+let outline (r : L.result) =
+  if not !L.optimize then r
+  else
+    let orig = PH.create 256 and tset = PH.create 1024 in
+    List.iter (fun (n, o) -> PH.replace orig n o) r.origin;
+    List.iter (fun o -> PH.replace tset o ()) r.timed_ops;
+    let timed o = PH.mem tset (match PH.find_opt orig o with Some x -> x | None -> o) in
+    { r with code = Barrel_code.optimize ~keep:(List.map snd r.entries) (Barrel_outline.run ~timed r.code) }
+
+let compile_instance board (inst : Ir.instance) =
+  (* both temp orders (Barrel_lower.lowest_first), each promotion-searched
+     and outlined: the better *)
+  let with_order lo =
+    let o = !L.lowest_first in
+    L.lowest_first := lo;
+    Fun.protect ~finally:(fun () -> L.lowest_first := o) (fun () -> Result.map outline (promotion_search inst))
+  in
+  let best =
+    match (with_order false, with_order true) with
+    | Ok a, Ok b -> Ok (if score b < score a then b else a)
+    | Ok a, Error _ | Error _, Ok a -> Ok a
+    | (Error _ as e), Error _ -> e
+  in
+  match best with
   | Error m ->
       { board; name = inst.i_name; process = inst.process.p_name; lowered = None; error = Some m; a_words = 0; b_words = 0; slots_a = None; slots_b = None; hot_a = None;
         hot_b = None; roundtrip = [] }
@@ -230,6 +298,32 @@ let group_table isa title groups =
         (if probs = [] then "yes" else String.concat "; " probs))
     groups
 
+(* ---------------- Where the words go ---------------- *)
+
+(* the A words of an instance by the construct that emitted them; with
+   the words that are data-page loads and stores, LDI constants and
+   branches / jumps *)
+let category (r : L.result) =
+  let orig = PH.create 256 and attr = PH.create 1024 in
+  List.iter (fun (n, o) -> PH.replace orig n o) r.origin;
+  List.iter (fun (o, c) -> PH.replace attr o c) r.attr;
+  fun (o : B.op) ->
+    let o0 = match PH.find_opt orig o with Some x -> x | None -> o in
+    match PH.find_opt attr o0 with Some c -> c | None -> if B.jumps o then "branches and jumps" else "other"
+
+let breakdown (r : L.result) =
+  let cat = category r in
+  let tbl = Hashtbl.create 16 in
+  let add c = Hashtbl.replace tbl c (1 + Option.value ~default:0 (Hashtbl.find_opt tbl c)) in
+  let ld = ref 0 and ldi = ref 0 and ctl = ref 0 in
+  List.iter
+    (fun (o : B.op) ->
+      (match o with Ld _ | St _ -> incr ld | Ldi _ -> incr ldi | B _ | Bi _ | Jmp _ -> incr ctl | _ -> ());
+      add (cat o))
+    (Barrel_code.ops_of r.code);
+  let l = Hashtbl.fold (fun c n acc -> (c, n) :: acc) tbl [] |> List.sort (fun (_, a) (_, b) -> compare b a) in
+  (l, !ld, !ldi, !ctl)
+
 let details isa i =
   match i.lowered with
   | None -> ()
@@ -244,7 +338,7 @@ let details isa i =
           let evs = Tm.group_soft ~flush:(Tm.cost ~crc_wide isa x.x_flush) (Tm.flat ~crc_wide isa (List.rev x.x_trace)) in
           pr "    transfer %d: %s %s P=%d sample %d: slots %s; at 1 slot: %s%s; events:" n (line_name x) (if x.x_recv then "receive" else "send") x.x_p x.x_sample (so a.slots)
             (if a.why1 = "" then "ok" else a.why1) (if a.pause1 > 0 then Printf.sprintf " (pause %d)" a.pause1 else "");
-          List.iteri (fun j (e : Tm.fev) -> if j < 40 then pr " %s%d/%d" (match e.k with L.Ev_out -> "o" | Ev_in -> "i" | Ev_soft -> "s" | Ev_drv -> "d") e.bits e.c) evs;
+          List.iteri (fun j (e : Tm.fev) -> if j < 40 then pr " %s%d/%d" (match e.k with L.Ev_out -> "o" | Ev_in -> "i" | Ev_soft -> "s" | Ev_drv -> "d" | Ev_skip -> "k" | Ev_late -> "l" | Ev_cap -> "c") e.bits e.c) evs;
           pr "\n")
         r.xfers;
       List.iter (fun m -> pr "    ENCODING %s\n" m) i.roundtrip
@@ -257,12 +351,27 @@ let listing isa i =
       match isa with
       | A ->
           let la = Barrel_code.layout_a r.code in
-          Array.iteri (fun k o -> pr "    %4d %08x %s\n" k (B.encode_a o) (B.show o)) la.a_ops
+          let cat = category r in
+          Array.iteri (fun k o -> pr "    %4d %08x %-32s %s\n" k (B.encode_a o) (B.show o) (cat o)) la.a_ops
       | B ->
           let lb = Barrel_code.layout_b ~crc_wide r.code in
           Array.iteri (fun k p -> pr "    %4d %016Lx %s\n" k (B.encode_b ~crc_wide p) (B.show_pair p)) lb.b_words)
 
-let report ?(words_of = []) ?(verbose = false) isa insts =
+let where_table insts =
+  pr "--- ISA A: where the words go (one copy per process; by the construct that emitted them; then the words that are data-page LD/ST, LDI and branches)\n";
+  let seen = Hashtbl.create 8 in
+  List.iter
+    (fun i ->
+      match i.lowered with
+      | Some r when not (Hashtbl.mem seen i.process) ->
+          Hashtbl.replace seen i.process ();
+          let l, ld, ldi, ctl = breakdown r in
+          pr "%-18s %5d: %s; LD/ST %d, LDI %d, branch/jump %d\n" i.process i.a_words (String.concat ", " (List.map (fun (c, n) -> Printf.sprintf "%s %d" c n) l)) ld ldi ctl
+      | _ -> ())
+    insts
+
+let report ?(words_of = []) ?(verbose = false) ?(where = false) isa insts =
+  if where then where_table insts;
   instance_table isa insts;
   group_table isa "multi-process boards" (List.filter (fun g -> List.length g.members > 1) (board_groups insts));
   group_table isa "combos (the study's 13)" (combo_groups insts);

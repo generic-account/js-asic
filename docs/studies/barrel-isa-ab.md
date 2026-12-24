@@ -4,15 +4,21 @@ Follows docs/studies/barrel-study.md (§2 ISA, §3 per-protocol budget, §6 DSL 
 
 The pieces:
 - Encodings: hw/src/bisa.ml.
-- Back end: compile/barrel_code.ml, barrel_lower.ml, barrel_time.ml and barrel.ml.
-- Report: `jsc -target barrel-a|barrel-b [-v] [-words NAME] [BOARD ...]`.
+- Back end: compile/barrel_code.ml, barrel_lower.ml, barrel_opt.ml, barrel_outline.ml, barrel_time.ml and barrel.ml; barrel_check.ml checks the code transforms.
+- Report: `jsc -target barrel-a|barrel-b [-v] [-where] [-noopt] [-words NAME] [BOARD ...]`. `-where` breaks each program's words down by the construct that emitted them. `-noopt` skips the machine-level clean-up and the outliner.
 - Test: compile/test/test_barrel.ml.
 
-**Recommendation: ISA A.** B packs 26% fewer words, but at 64 bits a word it needs 1.49× the program bits. It lowers the slot count in only 2 of 49 instances (can_node 3→2, mdio 8→4). It changes no board or combo resource fit. On the same SRAM bits, A fits more combos:
-- 16 kbit (512x32 vs 256x64): A fits spi×2 + i2c×2 + ws2812×2 + 4 dshot and the i2c_pair board; B fits neither.
-- 64 kbit (2048x32 vs 1024x64): A fits eth + can + uart×2 + i2c, 8 × usb and qspi + 8 slow; B fits none of them.
+**Recommendation: ISA A.** B packs 24% fewer words (0.60–0.96 of A), but at 64 bits a word it needs 1.5× the program bits. It lowers the slot count in only 3 of 49 instances (swd_host 4→2, can_node 3→2, mdio 8→4). It changes no board or combo resource fit. On the same SRAM bits, A fits more combos:
+- 16 kbit (512x32 vs 256x64): A fits spi×2 + i2c×2 + ws2812×2 + 4 dshot; B does not.
+- 64 kbit (2048x32 vs 1024x64): A fits swd + can + usb + dmx×2, i2s_slave + can_fd + usb + ws2812×2 and sd + uart×2 + i2c×2 + onewire + ps2 + ir×2; B fits none of the three.
 
 B also costs 2 ALUs and an RF with 4 reads and 2 writes. More slots are cheaper than wider words.
+
+**Size and speed since the first numbers (§3a):**
+- Every instance fits a 1024x32 program SRAM. The largest is lin_node at 1012 words.
+- The 35 distinct programs went from 11,114 A words to 8,380 (−25%).
+- Every board fits 1024x32. At 2048x32, every combo fits except eth + 8 others (2438 words; it also needs 10 threads and 9 ports).
+- spi_target fits 1 slot at top speed (the receive split). jtag_host fits 1 slot at top speed. swd_host fits 4 slots (2 for reads) at top speed.
 
 ## 1. Encodings (bisa.ml)
 
@@ -67,14 +73,36 @@ Lowering (barrel_lower.ml) works directly on dsl/src/ir.ml:
 - transactions become POP/PUSH host-channel handshakes;
 - machines become ON/OFF.
 
-Registers are r0..r7 (16 bits). Vars live in the data page, and the hottest var words are promoted to registers. Two loop transforms keep code small:
+Registers are r0..r7 (16 bits). That is all of them: the RTL register file (hw/src/barrel.ml) has 8 words per thread (4 latch pairs), and bisa's register fields are 3 bits wide. Vars live in the data page; var words are promoted to registers by a search (below). Two loop transforms keep code small:
 - repeated constant bit runs become loops;
 - runs of per-bit `branch`es with the same arms become a shift loop (NEC's 32 data bits).
 
+What the lowering also does now:
+- **Shared bit subroutines.** Soft-bit subroutines (stuffing, NRZI, pulses) take the lowest free registers, so frames that use the same subroutine share one copy.
+- **One block per error path.** One `~else_` block serves every use with the same steps, port, machine and `~on` depth.
+- **Compare-and-branch.** `x == k` and `x < k` against a constant up to 255 use one op: BEQI, BNEI or BLTUI.
+- **Aligned CRC pairs.** A wide CRC gets an aligned even/odd register pair. This fixes a latent bug: two unrelated temps were allocated before.
+- **The receive split (study §6)** applies to a branch on the first bit of a field just read from their clock, MSB first. The field is read as IN 1, then the test (BEQI), then IN n−1 in each arm. In an arm that starts with a send of one host word, the late read comes after that word's OUT: the data goes out at the field's end while the test runs during its other bits.
+- **The early clock** applies to a branch inside an our-clock send, on bits just read, where every path starts with a released bit: a read, or a skip such as a turnaround. That clock goes out before the test, and the test gets a bit time more. A read takes the captured bit as its first. A skip's bit is drained by an IN after the next OUT. An empty arm takes the item after the branch.
+- **Released OUTs go first.** A send's released OUT (a read's clocks, a turnaround) goes before the IN just before it on the same port, if only register ops lie between and the RX FIFO can hold the captured bits that aren't read yet. The port keeps clocking while the thread waits for the IN.
+- **Fresh transfers after a branch.** After a branch, a send continues the line only if every path that falls through leaves the same transfer open. Otherwise it starts afresh, with its setup. This fixes a latent bug: jtag's 1-bit scan path never set the scan port's period.
+
+After lowering:
+- **Barrel_opt** is a machine-level clean-up.
+  - Value numbering over the flow graph: a register read takes the oldest register holding the same value, and a ST of the value its word already holds goes.
+  - Dead-op removal, with flags and ~on targets in the liveness. At DONE and FAIL only the promoted registers stay live.
+- **Barrel_outline** outlines repeated code off the timed paths.
+  - It merges repeated tails into one copy reached by JMP.
+  - It turns repeated straight runs into CALL subroutines. CALL has one level, so outlined code doesn't call.
+  - Timed code stays in place: a transfer's ops, the ops that may continue a line, bit subroutines and the lost-arbitration copy. That keeps the timing traces true upper bounds: the transforms only remove ops from timed paths. No new op was needed in bisa.ml.
+- **The promotion search.** Two strategies are tried and the better (slots, words) kept. The old rule promotes the k most-used words that still lower. A greedy pass keeps each candidate (up to 7 of the 16 most used) that doesn't worsen (slots, words). Both temp orders, round robin and lowest first, are tried.
+- **The check.** Barrel_check runs the code as lowered and the code emitted (after Barrel_opt and Barrel_outline) on an ISA A interpreter, from every entry with 24 seeded input streams. It compares the logs of port, channel, timer and memory effects and the end state; test_barrel runs it on all 49 instances.
+
 Timing (barrel_time.ml) works per transfer:
 - The worst path's ops between port events form a trace. Each op costs one issue, every ceil(8/k) cycles at k slots, plus a 4-cycle pipe.
-- The trace is played against the FIFO model. A send's word is due at s0 + pos·P. A receive's read must come before (pos + 32)·P + sample.
+- The trace is played against the FIFO model. A send's word is due at s0 + pos·P. A receive's read must come before (pos + 32)·P + sample. A send's IN reads the oldest captured bits (cap OUTs). The receive split's late bits are read from where they were skipped.
 - Our-clock lines pause rather than fail.
+- **Caveat:** the gap ceil(8/k) is optimistic for k > 2. The RTL interlock (hw/src/barrel.ml) issues a thread at most once every 4 cycles, so 3–8 slots give the gap of 2 slots. That puts these counts out of reach on today's RTL: mdio at 8 slots, can_node at 3, swd_host's writes at 4, and the slot sums of combos that rely on them.
 - **Slots** is the smallest k with no late word. For our clock, it is the smallest k with no pause.
 - **op/bit** is the hottest window of ≥ 32 bits (the FIFO). **avail/need** gives that window's cycles: bits·P available against ops·ceil(8/k) needed at the slots found. The FIFO verdict, not the window, decides the slot count. A burst after a receive's last bit (hdlc_receiver) shows need > avail but fits.
 
@@ -84,97 +112,196 @@ Program bits count one copy per distinct process (instances share code; data is 
 
 | board | instance | line | A words | A bits | A slots | A op/bit | A op/byte | A avail/need | B words | B bits | B slots | B op/bit | B avail/need | fit A / B |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| spi_pair | spi_target#1 | P=10 their clock | 22 | 704 | >8 | 0.31 | 2.5 | 160/9 | 21 | 1344 | >8 | 0.25 | 240/10 | slots > 8 |
-| spi_pair | spi_target#2 | P=10 their clock | 22 | 704 | >8 | 0.31 | 2.5 | 160/9 | 21 | 1344 | >8 | 0.25 | 240/10 | slots > 8 |
-| i2c_pair | i2c_node#1 | P=150 their clock | 316 | 10112 | 1 | 6.00 | 48.0 | 150/52 | 269 | 17216 | 1 | 4.00 | 150/36 | yes |
-| i2c_pair | i2c_node#2 | P=150 their clock | 316 | 10112 | 1 | 6.00 | 48.0 | 150/52 | 269 | 17216 | 1 | 4.00 | 150/36 | yes |
-| uart_proxy | receiver | P=16 period | 31 | 992 | 1 | 0.82 | 6.5 | 176/76 | 27 | 1728 | 1 | 0.55 | 176/52 | yes |
+| spi_pair | spi_target#1 | P=10 their clock | 26 | 832 | 1 | 0.25 | 2.0 | 80/20 | 25 | 1600 | 1 | 0.25 | 80/20 | yes |
+| spi_pair | spi_target#2 | P=10 their clock | 26 | 832 | 1 | 0.25 | 2.0 | 80/20 | 25 | 1600 | 1 | 0.25 | 80/20 | yes |
+| i2c_pair | i2c_node#1 | P=150 their clock | 262 | 8384 | 1 | 6.00 | 48.0 | 150/52 | 223 | 14272 | 1 | 4.00 | 150/36 | yes |
+| i2c_pair | i2c_node#2 | P=150 their clock | 262 | 8384 | 1 | 6.00 | 48.0 | 150/52 | 223 | 14272 | 1 | 4.00 | 150/36 | yes |
+| uart_proxy | receiver | P=16 period | 25 | 800 | 1 | 0.82 | 6.5 | 176/76 | 21 | 1344 | 1 | 0.55 | 176/52 | yes |
 | uart_proxy | glitcher | - | 9 | 288 | 1 | - | - | - | 8 | 512 | 1 | - | - | yes |
-| probe_and_can | swd_host | P=15 our clock | 121 | 3872 | >8 | 6.00 | 48.0 | 15/10 | 79 | 5056 | >8 | 5.00 | 15/9 | runs below top speed |
-| probe_and_can | can_node | P=120 period | 1192 | 38144 | 3 | 11.00 | 88.0 | 3840/1060 | 828 | 52992 | 2 | 8.00 | 3840/1028 | yes |
-| ethernet | eth_tx | P=6 period | 147 | 4704 | 1 | 0.50 | 4.0 | 192/132 | 116 | 7424 | 1 | 0.44 | 192/116 | yes |
-| ethernet | eth_rx | P=6 period | 34 | 1088 | 1 | 0.31 | 2.5 | 192/84 | 23 | 1472 | 1 | 0.19 | 192/52 | yes |
-| uart | transmitter | P=16 period | 14 | 448 | 1 | 0.91 | 7.3 | 176/84 | 10 | 640 | 1 | 0.64 | 176/60 | yes |
-| uart | receiver | P=16 period | 31 | 992 | 1 | 0.82 | 6.5 | 176/76 | 27 | 1728 | 1 | 0.55 | 176/52 | yes |
-| biss | encoder_master | P=12 our clock | 319 | 10208 | 1 | 2.00 | 16.0 | 12/20 | 236 | 15104 | 1 | 1.00 | 12/12 | yes |
-| can_fd | can_fd_node | P=480 period | 1263 | 40416 | 1 | 44.00 | 352.0 | 480/356 | 878 | 56192 | 1 | 30.00 | 480/244 | yes |
-| cec | cec_device | P=144000 pulses | 567 | 18144 | 1 | 12.00 | 96.0 | 1152000/772 | 440 | 28160 | 1 | 10.00 | 1152000/644 | yes |
-| dali | controller | P=50000 period | 152 | 4864 | 1 | 0.56 | 4.4 | 450000/44 | 117 | 7488 | 1 | 0.44 | 450000/36 | yes |
+| probe_and_can | swd_host | P=15 our clock | 111 | 3552 | 4 | 0.84 | 6.8 | 480/58 | 81 | 5184 | 2 | 0.66 | 480/88 | yes |
+| probe_and_can | can_node | P=120 period | 893 | 28576 | 3 | 11.00 | 88.0 | 3840/1060 | 637 | 40768 | 2 | 8.00 | 3840/1028 | yes |
+| ethernet | eth_tx | P=6 period | 132 | 4224 | 1 | 0.50 | 4.0 | 192/132 | 106 | 6784 | 1 | 0.44 | 192/116 | yes |
+| ethernet | eth_rx | P=6 period | 33 | 1056 | 1 | 0.31 | 2.5 | 192/84 | 22 | 1408 | 1 | 0.19 | 192/52 | yes |
+| uart | transmitter | P=16 period | 13 | 416 | 1 | 0.91 | 7.3 | 176/84 | 9 | 576 | 1 | 0.64 | 176/60 | yes |
+| uart | receiver | P=16 period | 25 | 800 | 1 | 0.82 | 6.5 | 176/76 | 21 | 1344 | 1 | 0.55 | 176/52 | yes |
+| biss | encoder_master | P=12 our clock | 260 | 8320 | 1 | 2.00 | 16.0 | 12/20 | 200 | 12800 | 1 | 1.00 | 12/12 | yes |
+| can_fd | can_fd_node | P=480 period | 901 | 28832 | 1 | 41.00 | 328.0 | 480/332 | 651 | 41664 | 1 | 30.00 | 480/244 | yes |
+| cec | cec_device | P=144000 pulses | 451 | 14432 | 1 | 12.00 | 96.0 | 1152000/772 | 335 | 21440 | 1 | 10.00 | 1152000/644 | yes |
+| dali | controller | P=50000 period | 134 | 4288 | 1 | 0.56 | 4.4 | 450000/44 | 98 | 6272 | 1 | 0.44 | 450000/36 | yes |
 | dali | monitor | P=50000 period | 11 | 352 | 1 | 0.19 | 1.5 | 1600000/52 | 9 | 576 | 1 | 0.12 | 1600000/36 | yes |
-| dmx512 | transmitter | P=240 period | 38 | 1216 | 1 | 0.55 | 4.4 | 7920/148 | 25 | 1600 | 1 | 0.55 | 7920/148 | yes |
-| dmx512 | receiver | P=240 period | 79 | 2528 | 1 | 0.30 | 2.4 | 2400/28 | 62 | 3968 | 1 | 0.20 | 2400/20 | yes |
-| dshot | esc_driver#1..4 | P=100 pulses | 42 | 1344 | 1 | 8.00 | 64.0 | 1600/1028 | 33 | 2112 | 1 | 7.00 | 1600/900 | yes |
-| dshot_bidir | esc_driver_bidir#1..4 | P=100 pulses | 130 | 4160 | 1 | 8.00 | 64.0 | 1600/1028 | 110 | 7040 | 1 | 7.00 | 1600/900 | yes |
-| hdlc | hdlc_transmitter | P=30 their clock | 91 | 2912 | 2 | 7.19 | 57.5 | 960/924 | 66 | 4224 | 2 | 5.12 | 960/660 | yes |
-| hdlc | hdlc_receiver | P=30 their clock | 99 | 3168 | 1 | 7.00 | 56.0 | 240/452 | 72 | 4608 | 1 | 6.00 | 240/388 | yes |
-| i2s_slave, i2s_master | audio_rx | P=20 their clock | 46 | 1472 | 1 | 2.00 | 16.0 | 20/20 | 35 | 2240 | 1 | 2.00 | 20/20 | yes |
-| i2s_slave, i2s_master | audio_tx | P=20 their clock | 71 | 2272 | 1 | 2.00 | 16.0 | 20/20 | 55 | 3520 | 1 | 2.00 | 20/20 | yes |
-| i2s_master | audio_clocks | P=20 our clock | 69 | 2208 | 1 | 1.25 | 10.0 | 640/324 | 40 | 2560 | 1 | 0.78 | 640/204 | yes |
-| ir_nec | ir_tx | P=526 period | 165 | 5280 | 1 | 1.00 | 8.0 | 1052/20 | 106 | 6784 | 1 | 1.00 | 1052/20 | yes |
-| ir_nec | ir_rx | P=67500 pulses | 149 | 4768 | 1 | 6.00 | 48.0 | 2160000/1540 | 106 | 6784 | 1 | 4.00 | 2160000/1028 | yes |
-| jtag | jtag_host | P=8 our clock | 248 | 7936 | >8 | 10.50 | 84.0 | 16/25 | 180 | 11520 | >8 | 8.00 | 16/20 | runs below top speed |
-| lin | lin_node | P=2500 period | 1402 | 44864 | 1 | 1.12 | 9.0 | 100000/364 | 1115 | 71360 | 1 | 0.88 | 100000/284 | yes |
-| mdio | mdio_controller | P=24 our clock | 90 | 2880 | 8 | 3.00 | 24.0 | 24/7 | 65 | 4160 | 4 | 2.00 | 24/8 | yes |
-| modbus | master | P=200 period | 309 | 9888 | 1 | 1.18 | 9.5 | 6600/316 | 244 | 15616 | 1 | 1.00 | 6600/268 | yes |
-| onewire | onewire_master | P=510 pulses | 883 | 28256 | 1 | 9.00 | 72.0 | 16320/2308 | 691 | 44224 | 1 | 7.00 | 4080/452 | yes |
-| ps2 | keyboard_device | P=4800 our clock | 98 | 3136 | 1 | 4.00 | 32.0 | 14400/100 | 72 | 4608 | 1 | 3.67 | 14400/92 | yes |
-| qspi | flash_reader | P=8 our clock | 67 | 2144 | 1 | 6.00 | 48.0 | 8/52 | 54 | 3456 | 1 | 5.00 | 8/44 | yes |
-| sd | sd_host | P=16 our clock | 932 | 29824 | 1 | 6.00 | 48.0 | 32/100 | 605 | 38720 | 1 | 4.00 | 16/36 | yes |
-| sent | sent_transmitter | P=180 period | 224 | 7168 | 1 | 3.44 | 27.5 | 5760/884 | 157 | 10048 | 1 | 2.67 | 2160/260 | yes |
-| usb_ls | usb_device | P=40 period | 1619 | 51808 | 2 | 10.00 | 80.0 | 1280/1284 | 1250 | 80000 | 2 | 9.00 | 1280/1156 | yes |
-| wiegand | wiegand_reader | - | 133 | 4256 | 1 | - | - | - | 112 | 7168 | 1 | - | - | yes |
-| ws2812 | strip#1, #2 | P=75 pulses | 45 | 1440 | 1 | 8.00 | 64.0 | 2400/2052 | 38 | 2432 | 1 | 7.00 | 2400/1796 | yes |
+| dmx512 | transmitter | P=240 period | 32 | 1024 | 1 | 0.55 | 4.4 | 7920/148 | 23 | 1472 | 1 | 0.55 | 7920/148 | yes |
+| dmx512 | receiver | P=240 period | 71 | 2272 | 1 | 0.30 | 2.4 | 2400/28 | 57 | 3648 | 1 | 0.20 | 2400/20 | yes |
+| dshot | esc_driver#1 | P=100 pulses | 41 | 1312 | 1 | 8.00 | 64.0 | 1600/1028 | 33 | 2112 | 1 | 7.00 | 1600/900 | yes |
+| dshot | esc_driver#2 | P=100 pulses | 41 | 1312 | 1 | 8.00 | 64.0 | 1600/1028 | 33 | 2112 | 1 | 7.00 | 1600/900 | yes |
+| dshot | esc_driver#3 | P=100 pulses | 41 | 1312 | 1 | 8.00 | 64.0 | 1600/1028 | 33 | 2112 | 1 | 7.00 | 1600/900 | yes |
+| dshot | esc_driver#4 | P=100 pulses | 41 | 1312 | 1 | 8.00 | 64.0 | 1600/1028 | 33 | 2112 | 1 | 7.00 | 1600/900 | yes |
+| dshot_bidir | esc_driver_bidir#1 | P=100 pulses | 121 | 3872 | 1 | 8.00 | 64.0 | 1600/1028 | 102 | 6528 | 1 | 7.00 | 1600/900 | yes |
+| dshot_bidir | esc_driver_bidir#2 | P=100 pulses | 121 | 3872 | 1 | 8.00 | 64.0 | 1600/1028 | 102 | 6528 | 1 | 7.00 | 1600/900 | yes |
+| dshot_bidir | esc_driver_bidir#3 | P=100 pulses | 121 | 3872 | 1 | 8.00 | 64.0 | 1600/1028 | 102 | 6528 | 1 | 7.00 | 1600/900 | yes |
+| dshot_bidir | esc_driver_bidir#4 | P=100 pulses | 121 | 3872 | 1 | 8.00 | 64.0 | 1600/1028 | 102 | 6528 | 1 | 7.00 | 1600/900 | yes |
+| hdlc | hdlc_transmitter | P=30 their clock | 88 | 2816 | 2 | 7.19 | 57.5 | 960/924 | 65 | 4160 | 2 | 5.12 | 960/660 | yes |
+| hdlc | hdlc_receiver | P=30 their clock | 78 | 2496 | 1 | 7.00 | 56.0 | 240/452 | 57 | 3648 | 1 | 6.00 | 240/388 | yes |
+| i2s_slave | audio_rx | P=20 their clock | 45 | 1440 | 1 | 2.00 | 16.0 | 20/20 | 34 | 2176 | 1 | 2.00 | 20/20 | yes |
+| i2s_slave | audio_tx | P=20 their clock | 69 | 2208 | 1 | 2.00 | 16.0 | 20/20 | 53 | 3392 | 1 | 2.00 | 20/20 | yes |
+| i2s_master | audio_clocks | P=20 our clock | 62 | 1984 | 1 | 1.25 | 10.0 | 640/324 | 37 | 2368 | 1 | 0.78 | 640/204 | yes |
+| i2s_master | audio_rx | P=20 their clock | 45 | 1440 | 1 | 2.00 | 16.0 | 20/20 | 34 | 2176 | 1 | 2.00 | 20/20 | yes |
+| i2s_master | audio_tx | P=20 their clock | 69 | 2208 | 1 | 2.00 | 16.0 | 20/20 | 53 | 3392 | 1 | 2.00 | 20/20 | yes |
+| ir_nec | ir_tx | P=526 period | 142 | 4544 | 1 | 1.00 | 8.0 | 1052/20 | 94 | 6016 | 1 | 1.00 | 1052/20 | yes |
+| ir_nec | ir_rx | P=67500 pulses | 140 | 4480 | 1 | 6.00 | 48.0 | 2160000/1540 | 107 | 6848 | 1 | 4.00 | 2160000/1028 | yes |
+| jtag | jtag_host | P=8 our clock | 248 | 7936 | 1 | 14.00 | 112.0 | 8/116 | 182 | 11648 | 1 | 10.00 | 8/84 | yes |
+| lin | lin_node | P=2500 period | 1012 | 32384 | 1 | 1.12 | 9.0 | 100000/364 | 812 | 51968 | 1 | 0.90 | 100000/292 | yes |
+| mdio | mdio_controller | P=24 our clock | 84 | 2688 | 8 | 0.42 | 3.4 | 792/18 | 62 | 3968 | 4 | 0.36 | 792/28 | yes |
+| modbus | master | P=200 period | 274 | 8768 | 1 | 1.18 | 9.5 | 6600/316 | 220 | 14080 | 1 | 1.00 | 6600/268 | yes |
+| onewire | onewire_master | P=510 pulses | 563 | 18016 | 1 | 9.00 | 72.0 | 16320/2308 | 444 | 28416 | 1 | 7.00 | 4080/452 | yes |
+| ps2 | keyboard_device | P=4800 our clock | 91 | 2912 | 1 | 4.00 | 32.0 | 14400/100 | 68 | 4352 | 1 | 3.67 | 14400/92 | yes |
+| qspi | flash_reader | P=8 our clock | 59 | 1888 | 1 | 6.00 | 48.0 | 8/52 | 48 | 3072 | 1 | 5.00 | 8/44 | yes |
+| sd | sd_host | P=16 our clock | 792 | 25344 | 1 | 6.00 | 48.0 | 32/100 | 508 | 32512 | 1 | 4.00 | 32/68 | yes |
+| sent | sent_transmitter | P=180 period | 198 | 6336 | 1 | 3.33 | 26.7 | 2160/324 | 151 | 9664 | 1 | 2.75 | 2160/268 | yes |
+| usb_ls | usb_device | P=40 period | 873 | 27936 | 2 | 10.00 | 80.0 | 1280/1284 | 685 | 43840 | 2 | 9.00 | 1280/1156 | yes |
+| wiegand | wiegand_reader | - | 94 | 3008 | 1 | - | - | - | 74 | 4736 | 1 | - | - | yes |
+| ws2812 | strip#1 | P=75 pulses | 45 | 1440 | 1 | 8.00 | 64.0 | 2400/2052 | 38 | 2432 | 1 | 7.00 | 2400/1796 | yes |
+| ws2812 | strip#2 | P=75 pulses | 45 | 1440 | 1 | 8.00 | 64.0 | 2400/2052 | 38 | 2432 | 1 | 7.00 | 2400/1796 | yes |
 
-The 40 distinct programs total A 11,375 words (364,000 bits) and B 8,471 words (542,144 bits). B's word count is 0.58–0.95 of A's.
+The 35 distinct programs total 8,380 A words, down from 11,114.
 
-The instances that don't fit:
-- **spi_target (>8 slots on both):** the target decides 2 cycles after the command byte's last read (R = 2). That needs the study's split pass (§6), which isn't implemented.
-- **swd_host and jtag_host:** our clock; they run, but below top speed at 8 slots (JTAG needs 25 cycles per 16-bit window at P=8).
+The slot results that changed:
+- **spi_target (1 slot, was >8).** The target decides on the command's read bit 2 cycles after the byte's last read. With the receive split it decides after the first bit (IN 1, BEQI) and queues the first read byte. The other 7 bits are read after that, so there is room R = 70 cycles at P=10 (6 MHz). It costs 4 words.
+- **jtag_host (1 slot at top speed, P=8, was >8).** Within a transfer the port never runs dry.
+  - TCK pauses only between transfers: between bytes (POP, PUSH) and before the last bit, where TMS must rise after the read that confirms the bits before it went out. The DSL allows both pauses ("TCK can pause between bytes").
+  - The old >8 came from a trace that joined the full-byte path to the last-bit path, and from the latent setup bug above.
+- **swd_host (4 slots, read 2, at top speed P=15, was >8).**
+  - The ACK test was the problem: after the ACK's last read, the next bit is due 1 cycle past the 4-cycle pipe.
+  - The early clock sends the bit after ACK before the test. That bit is the first data bit of a read, or the turnaround of a write or a WAIT/FAULT. The read's clocks then run ahead of its INs.
+  - A write needs 4 slots: 7 ops lie between the ACK and the first data word (the test, the parity init, LD, PAR, XOR, OUT) and must fit in 16 cycles.
+  - On today's RTL (see the caveat in §2) that is 2 slots' speed. Writes then pause once per transfer, after the ACK, for a few cycles.
+
+## 3a. Where the words went, and what changed
+
+Baseline: the code at the start of this work (commit a3fcb23). After: the code now. Both are A words, from `jsc -target barrel-a`; `-noopt -where` shows the breakdown of the code as lowered.
+
+What was found (the big programs, as lowered at the baseline):
+- **lin_node (1402):** assignments 717 and data-page LD/ST 445. Its 24-bit adds ran out of temps, so few vars were promoted, and every var access was a LD or ST.
+- **can_node / can_fd_node (1192 / 1263):** assignments 332, branches and jumps 249, LD/ST 265. Each `~else_` repeated its error block. Promotion failed on `packed := queued`, which ran out of temps.
+- **usb_device (1619):** inline NRZI 360 and bit subroutines 230. The soft subroutines were keyed on their registers, so each frame got its own copy. A CRC inside the stuffed receive blocked promotion.
+- **sd_host (932):** CRC 185, transfer setup 181, constant bits 171. The same CRC7/CRC16 and command framing appear in every command.
+- **onewire_master (883):** assignments 198, plus duplicated timed tails.
+
+What took the words out, in the order of the work (the first four together took the 35 programs from 11,114 words to 8,648):
+1. Shared soft subroutines and one block per `~else_`. Most of usb's cut and part of can's.
+2. The promotion search: greedy beside the old rule, both temp orders. Most of lin's cut.
+3. Barrel_opt: value numbering, ST elision and DCE. Everywhere.
+4. Barrel_outline: tails and CALL subroutines off the timed paths. Mostly sd, onewire, can and cec.
+5. Fresh transfers after a branch, a correctness fix: jtag +20. onewire −76, because fewer of its ops count as timed and the outliner can reach them.
+6. BEQI/BNEI/BLTUI for constant compares: −1–3% everywhere; lin −34, usb −21.
+7. DONE/FAIL liveness, so temps die at a transaction's end: sd −31, modbus −19.
+
+| board | instance | A words before | A words after | change | A slots before | A slots after |
+|---|---|---|---|---|---|---|
+| spi_pair | spi_target#1 | 22 | 26 | +18% | >8 | 1 |
+| spi_pair | spi_target#2 | 22 | 26 | +18% | >8 | 1 |
+| i2c_pair | i2c_node#1 | 316 | 262 | -17% | 1 | 1 |
+| i2c_pair | i2c_node#2 | 316 | 262 | -17% | 1 | 1 |
+| uart_proxy | receiver | 31 | 25 | -19% | 1 | 1 |
+| uart_proxy | glitcher | 9 | 9 | +0% | 1 | 1 |
+| probe_and_can | swd_host | 121 | 111 | -8% | >8 | 4 |
+| probe_and_can | can_node | 1192 | 893 | -25% | 3 | 3 |
+| ethernet | eth_tx | 147 | 132 | -10% | 1 | 1 |
+| ethernet | eth_rx | 34 | 33 | -3% | 1 | 1 |
+| uart | transmitter | 14 | 13 | -7% | 1 | 1 |
+| uart | receiver | 31 | 25 | -19% | 1 | 1 |
+| biss | encoder_master | 319 | 260 | -18% | 1 | 1 |
+| can_fd | can_fd_node | 1263 | 901 | -29% | 1 | 1 |
+| cec | cec_device | 567 | 451 | -20% | 1 | 1 |
+| dali | controller | 152 | 134 | -12% | 1 | 1 |
+| dali | monitor | 11 | 11 | +0% | 1 | 1 |
+| dmx512 | transmitter | 38 | 32 | -16% | 1 | 1 |
+| dmx512 | receiver | 79 | 71 | -10% | 1 | 1 |
+| dshot | esc_driver#1 | 42 | 41 | -2% | 1 | 1 |
+| dshot | esc_driver#2 | 42 | 41 | -2% | 1 | 1 |
+| dshot | esc_driver#3 | 42 | 41 | -2% | 1 | 1 |
+| dshot | esc_driver#4 | 42 | 41 | -2% | 1 | 1 |
+| dshot_bidir | esc_driver_bidir#1 | 130 | 121 | -7% | 1 | 1 |
+| dshot_bidir | esc_driver_bidir#2 | 130 | 121 | -7% | 1 | 1 |
+| dshot_bidir | esc_driver_bidir#3 | 130 | 121 | -7% | 1 | 1 |
+| dshot_bidir | esc_driver_bidir#4 | 130 | 121 | -7% | 1 | 1 |
+| hdlc | hdlc_transmitter | 91 | 88 | -3% | 2 | 2 |
+| hdlc | hdlc_receiver | 101 | 78 | -23% | 1 | 1 |
+| i2s_slave | audio_rx | 48 | 45 | -6% | 1 | 1 |
+| i2s_slave | audio_tx | 71 | 69 | -3% | 1 | 1 |
+| i2s_master | audio_clocks | 69 | 62 | -10% | 1 | 1 |
+| i2s_master | audio_rx | 48 | 45 | -6% | 1 | 1 |
+| i2s_master | audio_tx | 71 | 69 | -3% | 1 | 1 |
+| ir_nec | ir_tx | 165 | 142 | -14% | 1 | 1 |
+| ir_nec | ir_rx | 149 | 140 | -6% | 1 | 1 |
+| jtag | jtag_host | 248 | 248 | +0% | >8 | 1 |
+| lin | lin_node | 1402 | 1012 | -28% | 1 | 1 |
+| mdio | mdio_controller | 90 | 84 | -7% | 8 | 8 |
+| modbus | master | 309 | 274 | -11% | 1 | 1 |
+| onewire | onewire_master | 883 | 563 | -36% | 1 | 1 |
+| ps2 | keyboard_device | 98 | 91 | -7% | 1 | 1 |
+| qspi | flash_reader | 67 | 59 | -12% | 1 | 1 |
+| sd | sd_host | 932 | 792 | -15% | 1 | 1 |
+| sent | sent_transmitter | 224 | 198 | -12% | 1 | 1 |
+| usb_ls | usb_device | 1619 | 873 | -46% | 2 | 2 |
+| wiegand | wiegand_reader | 133 | 94 | -29% | 1 | 1 |
+| ws2812 | strip#1 | 45 | 45 | +0% | 1 | 1 |
+| ws2812 | strip#2 | 45 | 45 | +0% | 1 | 1 |
+
+Where the words are now (`-where`, the largest):
+- **lin_node 1012:** assignments 371, branches and jumps 201, tests 137; LD/ST 240.
+- **can_fd_node 901 / can_node 893:** branches and jumps ~200, assignments ~160, CRC 64–83, constant bits ~80; LD/ST ~180.
+- **usb_device 873:** branches and jumps 229, field sends 122, stuffing 74, NRZI 36; LDI 157.
+- **sd_host 792:** CRC 185, constant bits 167, transfer setup 160.
+- **onewire_master 563:** branches and jumps 171, assignments 88.
+
+The rest is state vars that don't fit 8 registers (LD/ST is 20–25% of CAN and LIN) and branch-heavy control.
 
 ## 4. Boards and combos (program bits against the SRAMs)
 
 | board | threads | slots A/B | ports | clk | A bits | 512x32 | 1024x32 | 2048x32 | B bits | 256x64 | 512x64 | 1024x64 | resources (A; B) |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| spi_pair | 2 | >8/>8 | 2 | 0 | 704 | yes | yes | yes | 1344 | yes | yes | yes | a thread > 8 slots |
-| i2c_pair | 2 | 2/2 | 2 | 2 | 10112 | yes | yes | yes | 17216 | no | yes | yes | yes |
-| uart_proxy | 2 | 2/2 | 1 | 0 | 1280 | yes | yes | yes | 2240 | yes | yes | yes | yes |
-| probe_and_can | 2 | >8/>8 | 2 | 1 | 42016 | no | no | yes | 58048 | no | no | yes | swd below top speed |
-| ethernet | 2 | 2/2 | 2 | 0 | 5792 | yes | yes | yes | 8896 | yes | yes | yes | yes |
-| uart | 2 | 2/2 | 2 | 0 | 1440 | yes | yes | yes | 2368 | yes | yes | yes | yes |
-| dali | 2 | 2/2 | 2 | 0 | 5216 | yes | yes | yes | 8064 | yes | yes | yes | yes |
-| dmx512 | 2 | 2/2 | 2 | 0 | 3744 | yes | yes | yes | 5568 | yes | yes | yes | yes |
-| dshot | 4 | 4/4 | 0 | 0 | 1344 | yes | yes | yes | 2112 | yes | yes | yes | yes |
-| dshot_bidir | 4 | 4/4 | 4 | 0 | 4160 | yes | yes | yes | 7040 | yes | yes | yes | yes |
-| hdlc | 2 | 3/3 | 2 | 0 | 6080 | yes | yes | yes | 8832 | yes | yes | yes | yes |
-| i2s_slave | 2 | 2/2 | 2 | 0 | 3744 | yes | yes | yes | 5760 | yes | yes | yes | yes |
-| i2s_master | 3 | 3/3 | 3 | 1 | 5952 | yes | yes | yes | 8320 | yes | yes | yes | yes |
-| ir_nec | 2 | 2/2 | 1 | 0 | 10048 | yes | yes | yes | 13568 | yes | yes | yes | yes |
+| spi_pair | 2 | 2/2 | 2 | 0 | 832 | yes | yes | yes | 1600 | yes | yes | yes | yes |
+| i2c_pair | 2 | 2/2 | 2 | 2 | 8384 | yes | yes | yes | 14272 | yes | yes | yes | yes |
+| uart_proxy | 2 | 2/2 | 1 | 0 | 1088 | yes | yes | yes | 1856 | yes | yes | yes | yes |
+| probe_and_can | 2 | 7/4 | 2 | 1 | 32128 | no | yes | yes | 45952 | no | no | yes | yes |
+| ethernet | 2 | 2/2 | 2 | 0 | 5280 | yes | yes | yes | 8192 | yes | yes | yes | yes |
+| uart | 2 | 2/2 | 2 | 0 | 1216 | yes | yes | yes | 1920 | yes | yes | yes | yes |
+| dali | 2 | 2/2 | 2 | 0 | 4640 | yes | yes | yes | 6848 | yes | yes | yes | yes |
+| dmx512 | 2 | 2/2 | 2 | 0 | 3296 | yes | yes | yes | 5120 | yes | yes | yes | yes |
+| dshot | 4 | 4/4 | 0 | 0 | 1312 | yes | yes | yes | 2112 | yes | yes | yes | yes |
+| dshot_bidir | 4 | 4/4 | 4 | 0 | 3872 | yes | yes | yes | 6528 | yes | yes | yes | yes |
+| hdlc | 2 | 3/3 | 2 | 0 | 5312 | yes | yes | yes | 7808 | yes | yes | yes | yes |
+| i2s_slave | 2 | 2/2 | 2 | 0 | 3648 | yes | yes | yes | 5568 | yes | yes | yes | yes |
+| i2s_master | 3 | 3/3 | 3 | 1 | 5632 | yes | yes | yes | 7936 | yes | yes | yes | yes |
+| ir_nec | 2 | 2/2 | 1 | 0 | 9024 | yes | yes | yes | 12864 | yes | yes | yes | yes |
 | ws2812 | 2 | 2/2 | 0 | 0 | 1440 | yes | yes | yes | 2432 | yes | yes | yes | yes |
 
 | combo (the study's 13) | threads | slots A/B | ports | clk | A bits | 512x32 | 1024x32 | 2048x32 | B bits | 256x64 | 512x64 | 1024x64 | resources (A; B) |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| jtag + uart x2 + 4 dshot | 7 | >8/>8 | 4 | 1 | 10720 | yes | yes | yes | 16000 | yes | yes | yes | jtag below top speed |
-| 4 dshot_bidir | 4 | 4/4 | 4 | 0 | 4160 | yes | yes | yes | 7040 | yes | yes | yes | yes |
-| 8 uart tx | 8 | 8/8 | 8 | 0 | 448 | yes | yes | yes | 640 | yes | yes | yes | yes |
-| 8 dshot | 8 | 8/8 | 0 | 0 | 1344 | yes | yes | yes | 2112 | yes | yes | yes | yes |
-| eth + can + uart x2 + i2c | 6 | 8/7 | 6 | 1 | 55488 | no | no | **yes** | 81472 | no | no | **no** | yes |
-| swd + can + usb + dmx x2 | 5 | >8/>8 | 5 | 1 | 97568 | no | no | no | 143616 | no | no | no | swd below top speed |
-| i2s_slave + can_fd + usb + ws2812 x2 | 6 | 7/7 | 4 | 0 | 97408 | no | no | no | 144384 | no | no | no | yes |
-| 8 x can | 8 | 24/16 | 8 | 0 | 38144 | no | no | yes | 52992 | no | no | yes | slots 24; slots 16 |
-| 8 x usb | 8 | 16/16 | 8 | 0 | 51808 | no | no | yes | 80000 | no | no | no | slots 16 |
-| qspi + 8 slow | 9 | 9/9 | 9 | 4 | 55136 | no | no | yes | 85440 | no | no | no | threads 9; slots 9; ports 9 |
-| sd + uart x2 + i2c x2 + onewire + ps2 + ir x2 | 9 | 9/9 | 9 | 4 | 82816 | no | no | no | 120704 | no | no | no | threads 9; slots 9; ports 9 |
-| spi x2 + i2c x2 + ws2812 x2 + 4 dshot | 10 | >8/>8 | 4 | 2 | 13600 | yes | yes | yes | 23104 | no | yes | yes | threads 10; spi |
-| eth + 8 others | 10 | >8/>8 | 9 | 2 | 112736 | no | no | no | 166464 | no | no | no | threads 10; ports 9 |
+| jtag + uart x2 + 4 dshot | 7 | 7/7 | 4 | 1 | 10464 | yes | yes | yes | 15680 | yes | yes | yes | yes |
+| 4 dshot_bidir | 4 | 4/4 | 4 | 0 | 3872 | yes | yes | yes | 6528 | yes | yes | yes | yes |
+| 8 uart tx | 8 | 8/8 | 8 | 0 | 416 | yes | yes | yes | 576 | yes | yes | yes | yes |
+| 8 dshot | 8 | 8/8 | 0 | 0 | 1312 | yes | yes | yes | 2112 | yes | yes | yes | yes |
+| eth + can + uart x2 + i2c | 6 | 8/7 | 6 | 1 | 43456 | no | no | yes | 65152 | no | no | yes | yes |
+| swd + can + usb + dmx x2 | 5 | 11/8 | 5 | 1 | 63360 | no | no | yes | 94912 | no | no | no | slots 11; yes |
+| i2s_slave + can_fd + usb + ws2812 x2 | 6 | 7/7 | 4 | 0 | 61856 | no | no | yes | 93504 | no | no | no | yes |
+| 8 x can | 8 | 24/16 | 8 | 0 | 28576 | no | yes | yes | 40768 | no | no | yes | slots 24; slots 16 |
+| 8 x usb | 8 | 16/16 | 8 | 0 | 27936 | no | yes | yes | 43840 | no | no | yes | slots 16 |
+| qspi + 8 slow | 9 | 9/9 | 9 | 4 | 41440 | no | no | yes | 64896 | no | no | yes | threads 9; slots 9; ports 9 |
+| sd + uart x2 + i2c x2 + onewire + ps2 + ir x2 | 9 | 9/9 | 9 | 4 | 64896 | no | no | yes | 94336 | no | no | no | threads 9; slots 9; ports 9 |
+| spi x2 + i2c x2 + ws2812 x2 + 4 dshot | 10 | 10/10 | 4 | 2 | 11968 | yes | yes | yes | 20416 | no | yes | yes | threads 10; slots 10 |
+| eth + 8 others | 10 | 16/13 | 9 | 2 | 78016 | no | no | no | 117184 | no | no | no | threads 10; slots 16; ports 9; threads 10; slots 13; ports 9 |
 
 The rows to read:
-- **eth + can + uart×2 + i2c** is the only combo that changes between A and B. It fits on A at 2048x32 (+121k µm², study §7). On B it does not fit even at 1024x64.
-- **Two mixed combos are blocked by program size on both ISAs.** swd + can + usb + dmx×2 is ~97k bits on A and i2s_slave + can_fd + usb + ws2812×2 ~97k. CAN, CAN FD, USB and LIN are 1.2–1.6k A words each.
-- **Where the size goes:**
-  - CAN and LIN are dominated by data-page LD/ST traffic (can_node: 160 LD, 105 ST; lin_node: 315 LD, 130 ST), because state vars spill out of 8 registers.
-  - USB is dominated by unrolled software NRZI and stuffing (201 XOR, 170 SHR).
-  - These are compiler issues, not ISA issues. Each affects A and B alike.
-- **8 × can and 8 × usb** fail on slots (CAN needs 3 on A and 2 on B; USB needs 2), as §3 predicts.
+- **At 1024x32:**
+  - Every board fits, including probe_and_can (1004 words; it needed 2048 before).
+  - Seven combos fit: jtag + uart×2 + 4 dshot, 4 dshot_bidir, 8 uart tx, 8 dshot, 8 × can, 8 × usb, and spi×2 + i2c×2 + ws2812×2 + 4 dshot.
+  - eth + can + uart×2 + i2c is 1358 words, almost all CAN.
+- **At 2048x32:** every combo fits except eth + 8 others (2438 words). That combo also needs 10 threads and 9 ports.
+- **Combos that fail on resources, not size:**
+  - 8 × can and 8 × usb fail on slots: 3 and 2 a thread.
+  - swd + can + usb + dmx×2 needs 11 slots (swd 4 + can 3 + usb 2 + 2).
+  - qspi + 8 slow, sd + 8 and spi×2 + … fail on threads, ports or slots.
 
 ## 5. Checker plan (dsl/src/proto.ml)
 
@@ -197,16 +324,20 @@ The language does not change; only the cost model and the deadline rule do.
    - our clock pauses (a warning with the slowdown), it is not an error.
 
    The rules that go away are the bit-unit queue of 2 (`queued`), `frame_start`'s lead and the per-bit `room`. `round_trip` stays for readback on our clock.
-4. **Decision points.** A branch on bits just read, whose next bit is due within R cycles, needs ops·ceil(8/k) + 4 ≤ R. It is an error naming the slots it would need (spi_target: R = 2). The split pass from study §6 is the fix, and the message should suggest it.
+4. **Decision points.** A branch on bits just read, whose next bit is due within R cycles, needs ops·ceil(8/k) + 4 ≤ R. It is an error naming the slots it would need (spi_target: R = 2). The fixes the compiler now applies should be modelled the same way: the receive split for their clock, and the early clock for our clock (§2).
 5. **Resources.** `summary` adds needs per instance: slots, ports, clock blocks (≤ 4), watches (≤ 8), soft flags (≤ 8), ~on (≤ 4) and program words for A/B. A board fails when it has more than 8 threads, Σ slots > 8, more than 8 ports, or a program too big for the SRAM chosen.
 6. **Order of work.** Start with the FIFO rule over today's walk, using the barrel_time.ml simulate code as the reference. Then the op table. Then the DIFF against barrel.ml in jsc, with a rule that every board's estimate must be ≥ the real cost. No first version of the checker is written yet.
 
 ## 6. Open items
 
-- **The spi_target split pass** (study §6): the only period/their-clock instance over 8 slots.
-- **Code size:**
-  - load CSE and a register allocator that keeps state vars across items (CAN, LIN);
-  - a per-bit NRZI loop in USB instead of the unrolled one;
-  - outlining identical arms.
+- **barrel_time's gap model against the RTL interlock** (§2 caveat). Either the model uses max(4, ceil(8/k)), or the RTL lets a thread with more than 2 slots issue back to back.
+- **Code size, for eth + can + uart×2 + i2c in 1024x32 and eth + 8 in 2048x32:**
+  - A register allocator that keeps state vars across items: LD/ST is ~180 words in CAN and 240 in LIN.
+  - The ideas not done:
+    - delete a def whose register already holds the value;
+    - fold EXT of EXT;
+    - compute a run-time field clamp once per transfer (jtag, sd: the PCFG period clamps repeat per byte).
+  - A table-driven sd command frame (CRC7 and the constant framing repeat per command).
+- **The receive split is narrow:** a single-bit test of the first bit of a promoted field, with a following send of one host word. Wider tests (EXT of the first k bits) and unpromoted fields aren't done.
 - **A barrel ISA simulator** to run the generated code against the interpreter's board tests (the timing here is a model of the code, not a run of it). After that, integration with hw/src/bdecode.ml and tport.ml once those land.
 - **Soft flags** mirror `var != 0` of a watched var's low word. Conditions that need a var's value (`x == 3`) in a watch slot need SFLG of the computed condition. That is not done, and I have not checked which boards' watched conditions are more than a non-zero test.

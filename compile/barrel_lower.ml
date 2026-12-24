@@ -30,7 +30,14 @@ let unsupported = T.unsupported
 
 (* ---------------- Timing trace ---------------- *)
 
-type ev_kind = Ev_out | Ev_in | Ev_soft (* a bit into a software accumulator *) | Ev_drv (* a timed pulse bit *)
+type ev_kind =
+  | Ev_out
+  | Ev_in
+  | Ev_soft (* a bit into a software accumulator *)
+  | Ev_drv (* a timed pulse bit *)
+  | Ev_skip (* the receive split: [bits] left in the RX FIFO, read later *)
+  | Ev_late (* the read of the oldest skipped bits (bits 0) *)
+  | Ev_cap (* an OUT whose bits the RX FIFO also takes (cap): a send's IN reads the oldest *)
 
 type ev = { kind : ev_kind; bits : int; pre : B.op list (* the worst path's ops since the event before, this one's included *) }
 type tl = Ev of ev | Loop of { body : tl list; iters : int option }
@@ -89,23 +96,54 @@ type st = {
   mutable states : (int * int) list; (* the nearest machine's states -> labels *)
   mutable machine_ports : int list list;
   mutable fails : int;
+  (* where the words go: each op emitted, with the construct emitting it *)
+  mutable cat : string;
+  mutable attr : (B.op * string) list;
+  mutable elses : (int * node list * (int * int) list * int * int) list; (* port, steps, states, ~on depth -> the block's label *)
+  (* timed code: ops on a path between a transfer's port events (or that
+     may be: after a transfer whose line the next step may continue), in a
+     bit subroutine or the lost-arbitration copy; the outliner leaves them *)
+  mutable in_sub : bool;
+  mutable timed_ops : B.op list;
+  (* the receive split (study section 6): a field's late bits not read yet *)
+  mutable split : split option;
+  (* a captured clock bit no read wants (the early clock, items Branch): read after the next OUT *)
+  mutable drain : (xfer * int * int) option; (* transfer, port, bits *)
 }
+
+and split = { sx : xfer; sline : line; sp : int; sr : int (* the var's register *); rest : int }
 
 let issue st fmt = Printf.ksprintf (fun s -> if not (List.mem s st.issues) then st.issues <- st.issues @ [ s ]) fmt
 
 let emit st o =
   C.emit st.c o;
+  st.attr <- (o, st.cat) :: st.attr;
+  if st.in_sub || st.cur <> None || st.last_line <> None then st.timed_ops <- o :: st.timed_ops;
   st.acc <- o :: st.acc
+
+(* [f ()] as code the timing model does not follow op by op *)
+let in_sub st f =
+  let s0 = st.in_sub in
+  st.in_sub <- true;
+  Fun.protect ~finally:(fun () -> st.in_sub <- s0) f
+
+(* [f ()] with its ops counted under [c] *)
+let with_cat st c f =
+  let c0 = st.cat in
+  st.cat <- c;
+  Fun.protect ~finally:(fun () -> st.cat <- c0) f
 
 let label st = C.new_label st.c
 let place st l = C.place st.c l
 
 (* ---------------- Registers ---------------- *)
 
-let alloc st =
-  match st.free with
-  | r :: rest ->
-      st.free <- rest;
+(* [~low]: the lowest free register (a bit subroutine's state, so frames
+   that need the same subroutine get the same registers and share it) *)
+let alloc ?(low = false) st =
+  match (if low then List.sort compare st.free else st.free) with
+  | r :: _ ->
+      st.free <- List.filter (( <> ) r) st.free;
       st.in_use <- r :: st.in_use;
       r
   | [] ->
@@ -113,10 +151,23 @@ let alloc st =
         List.iteri (fun i x -> if i < 40 then prerr_endline (match x with C.Op o -> B.show o | C.Lab l -> Printf.sprintf "L%d:" l)) st.c.rev;
       raise (Out_of_regs (Printf.sprintf "%d registers in use" (List.length st.in_use)))
 
+(* temps: round robin (a freed register goes last) or lowest first (the
+   same step then gets the same registers, so equal code outlines) *)
+let lowest_first = ref false
+
+(* an aligned pair r:r+1, r even (a CRC wider than 16 bits works on rd:rd+1) *)
+let alloc_pair st =
+  match List.find_opt (fun r -> r land 1 = 0 && List.mem (r + 1) st.free) (List.sort compare st.free) with
+  | Some r ->
+      st.free <- List.filter (fun x -> x <> r && x <> r + 1) st.free;
+      st.in_use <- r :: (r + 1) :: st.in_use;
+      (r, r + 1)
+  | None -> raise (Out_of_regs (Printf.sprintf "no free register pair (%d in use)" (List.length st.in_use)))
+
 let release st r =
   if List.mem r st.in_use then (
     st.in_use <- List.filter (( <> ) r) st.in_use;
-    st.free <- st.free @ [ r ])
+    st.free <- (if !lowest_first then List.sort compare (r :: st.free) else st.free @ [ r ]))
 
 (* A value word: a register (owned: a temp to release) or a constant. *)
 type w = Wr of int * bool | Wi of int
@@ -835,6 +886,31 @@ let assign st (d : expr) (x : expr) =
       List.iteri (fun k w -> store_word st id k w) v.ws;
       release_ws st v.ws;
       sflag_update st id
+  | parts
+    when word_local x
+         && x.width > 16
+         && List.for_all (function { e = Reg _; _ } -> true | _ -> false) parts
+         &&
+         let ids = List.filter_map (function { e = Reg (_, _, id); _ } -> Some id | _ -> None) parts in
+         let rec reads (y : expr) = (match y.e with Reg (_, _, id) -> [ id ] | _ -> []) @ List.concat_map reads (T.sub_exprs y) in
+         not (List.exists (fun id -> List.mem id ids) (reads x)) ->
+      (* a split of a wide value into vars it does not read: each var word
+         from the few source words it needs *)
+      let off = ref 0 in
+      List.iter
+        (fun (p : expr) ->
+          match p.e with
+          | Reg (_, _, id) ->
+              for k = 0 to chunks p.width - 1 do
+                let len = min 16 (p.width - (16 * k)) in
+                let w = get_bits st x (!off + (16 * k)) len in
+                store_word st id k w;
+                release_w st w
+              done;
+              off := !off + p.width;
+              sflag_update st id
+          | _ -> ())
+        (List.rev parts)
   | parts ->
       let v = eval st x in
       (* split: the last part is the low bits *)
@@ -900,9 +976,31 @@ let rec jump_false st (c : expr) l =
           emit st (Ld { rd = r; off });
           emit st (Bi { kind = Beq; ra = r; imm = 0; target = l });
           release st r)
+  | _ when bi_test st c ~jump_if:false l -> ()
   | _ ->
       let cc = test st c in
       emit st (B { cc = neg cc; target = l })
+
+(* a compare with a small constant as one BEQI / BNEI / BLTUI *)
+and bi_test st (c : expr) ~jump_if l =
+  let small (x : expr) = match T.const_value x with Some v when x.width <= 16 && v >= 0 && v <= 255 -> Some v | _ -> None in
+  let one (x : expr) = x.width <= 16 && small x = None in
+  let go (a : expr) kind imm =
+    let v = eval st a in
+    let r, own = reg_of st (List.hd v.ws) in
+    emit st (Bi { kind; ra = r; imm; target = l });
+    if own then release st r;
+    release_ws st v.ws;
+    true
+  in
+  match c.e with
+  | Op ("==:", [ a; b ]) when one a && small b <> None -> go a (if jump_if then Beq else Bne) (Option.get (small b))
+  | Op ("==:", [ b; a ]) when one a && small b <> None -> go a (if jump_if then Beq else Bne) (Option.get (small b))
+  (* a < k *)
+  | Op ("<:", [ a; b ]) when jump_if && one a && small b <> None -> go a Bltu (Option.get (small b))
+  (* not (k < a): a < k + 1 *)
+  | Op ("<:", [ b; a ]) when (not jump_if) && one a && (match small b with Some v -> v < 255 | None -> false) -> go a Bltu (Option.get (small b) + 1)
+  | _ -> false
 
 and jump_true st (c : expr) l =
   match c.e with
@@ -923,29 +1021,104 @@ and jump_true st (c : expr) l =
           emit st (Ld { rd = r; off });
           emit st (Bi { kind = Bne; ra = r; imm = 0; target = l });
           release st r)
+  | _ when bi_test st c ~jump_if:true l -> ()
   | _ ->
       let cc = test st c in
       emit st (B { cc; target = l })
 
 (* ---------------- Timing helpers ---------------- *)
 
-let event_ev st kind bits =
+let rec event_ev st kind bits =
+  let kind = match (kind, st.acc) with Ev_out, B.Out { fl = { cap = true; _ }; _ } :: _ when bits > 0 -> Ev_cap | _ -> kind in
   match st.cur with
   | Some x ->
-      x.x_trace <- Ev { kind; bits; pre = List.rev st.acc } :: x.x_trace;
-      st.acc <- []
+      if not ((kind = Ev_out || kind = Ev_cap) && hoist_out st x kind bits) then (
+        x.x_trace <- Ev { kind; bits; pre = List.rev st.acc } :: x.x_trace;
+        st.acc <- []);
+      (* a split field's late bits: read right after the send's first word *)
+      (match st.split with Some s when (kind = Ev_out || kind = Ev_cap) && s.sx == x -> split_flush st | _ -> ());
+      (match st.drain with Some (dx, _, _) when (kind = Ev_out || kind = Ev_cap) && dx == x && bits > 0 -> drain_flush st | _ -> ())
   | None -> st.acc <- []
 
-(* worst of two arms: the trace and path of each *)
+and drain_flush st =
+  match st.drain with
+  | None -> ()
+  | Some (x, p, k) ->
+      st.drain <- None;
+      let cur = st.cur in
+      st.cur <- Some x;
+      let t = alloc st in
+      emit st (In { r = t; p; n = N k });
+      event_ev st Ev_in k;
+      release st t;
+      st.cur <- cur
+
+(* A send's released OUT (no data driven: a read's clocks, a turnaround)
+   goes before the IN just before it on its port, with only register ops
+   between: the port keeps clocking while the thread waits for the IN's
+   bits and works on them. The RX FIFO must hold the captured bits not
+   read yet. *)
+and hoist_out st x kind bits =
+  let plain (o : B.op) = match o with Alu _ | Ldi _ | Ld _ | St _ | Ldx _ | Crc _ -> true | _ -> false in
+  match (st.acc, x.x_trace) with
+  | (B.Out { p; fl = { oe = false; mon = false; arb = false; _ }; _ } as out) :: between, Ev ({ kind = Ev_in; pre = ipre; bits = ibits } as ie) :: rest
+    when (not x.x_recv) && List.for_all plain between -> (
+      match List.rev ipre with
+      | (B.In { p = ip; _ } as inop) :: before when ip = p -> (
+          (* the code: OUT, the ops between (newest first), the IN *)
+          let rec strip ops rev =
+            match (ops, rev) with
+            | [], C.Op o :: r when o == inop -> Some r
+            | o :: os, C.Op o' :: r when o == o' -> strip os r
+            | _ -> None
+          in
+          (* captured bits not read before the IN (its own included) *)
+          let rec occ acc = function
+            | [] -> Some acc
+            | Ev { kind = Ev_cap; bits; _ } :: t -> occ (acc + bits) t
+            | Ev { kind = Ev_in; bits; _ } :: t -> occ (acc - bits) t
+            | Ev _ :: t -> occ acc t
+            | Loop _ :: _ -> None
+          in
+          match (strip (out :: between) st.c.rev, occ 0 (List.rev rest)) with
+          | Some r, Some o when o >= ibits && o + (if kind = Ev_cap then bits else 0) <= 32 ->
+              st.c.rev <- List.map (fun o -> C.Op o) between @ [ C.Op inop; C.Op out ] @ r;
+              x.x_trace <- Ev { ie with pre = [ inop ] } :: Ev { kind; bits; pre = List.rev before @ [ out ] } :: rest;
+              st.acc <- between;
+              true
+          | _ -> false)
+      | _ -> false)
+  | _ -> false
+
+(* the receive split's late read: IN t, rest; var := var << rest | t *)
+and split_flush st =
+  match st.split with
+  | None -> ()
+  | Some s ->
+      st.split <- None;
+      let cur = st.cur in
+      if cur = None then st.cur <- Some s.sx;
+      let t = alloc st in
+      emit st (In { r = t; p = s.sp; n = N s.rest });
+      event_ev st Ev_late 0;
+      alu st SHL s.sr s.sr (I s.rest);
+      alu st OR s.sr s.sr (R t);
+      release st t;
+      st.cur <- cur
+
+(* worst of two arms: the trace and path of each (the transfer's, or
+   between transfers the one the arms may continue) *)
 let fork st (f1 : unit -> unit) (f2 : unit -> unit) =
-  let acc0 = st.acc and tr0 = match st.cur with Some x -> x.x_trace | None -> [] in
-  let set_tr t = match st.cur with Some x -> x.x_trace <- t | None -> () in
+  let xo = match (st.cur, st.last_line) with Some x, _ -> Some x | None, Some (_, x) -> Some x | None, None -> None in
+  let get () = match xo with Some x -> x.x_trace | None -> [] in
+  let acc0 = st.acc and tr0 = get () in
+  let set_tr t = match xo with Some x -> x.x_trace <- t | None -> () in
   f1 ();
-  let acc1 = st.acc and tr1 = match st.cur with Some x -> x.x_trace | None -> [] in
+  let acc1 = st.acc and tr1 = get () in
   st.acc <- acc0;
   set_tr tr0;
   f2 ();
-  let acc2 = st.acc and tr2 = match st.cur with Some x -> x.x_trace | None -> [] in
+  let acc2 = st.acc and tr2 = get () in
   let cost acc tr =
     let rec ev = function Ev e -> List.length e.pre | Loop { body; _ } -> List.fold_left (fun s t -> s + ev t) 0 body in
     (List.length tr, List.fold_left (fun s t -> s + ev t) (List.length acc) tr)
@@ -957,8 +1130,31 @@ let fork st (f1 : unit -> unit) (f2 : unit -> unit) =
     st.acc <- acc2;
     set_tr tr2)
 
+(* a branch's two arms, as steps: after it, a next send continues the
+   line only if every arm that falls through leaves the same transfer
+   open (else it starts afresh: its setup runs on each path) *)
+let branch_arms st (fa : unit -> unit) (fb : unit -> unit) l_else l_end =
+  let terminal () = match st.c.rev with C.Op (Jmp _ | Fail _ | Done | Ret | B { cc = Always; _ }) :: _ -> true | _ -> false in
+  let ll = st.last_line in
+  let ends = ref [] in
+  fork st
+    (fun () ->
+      fa ();
+      if not (terminal ()) then ends := st.last_line :: !ends;
+      emit st (Jmp { target = l_end }))
+    (fun () ->
+      st.last_line <- ll;
+      place st l_else;
+      fb ();
+      if not (terminal ()) then ends := st.last_line :: !ends);
+  let same a b = match (a, b) with Some (_, x), Some (_, y) -> x == y | None, None -> true | _ -> false in
+  (st.last_line <- match !ends with [] -> None | e :: more -> if List.for_all (same e) more then e else None);
+  place st l_end
+
 (* a loop: [f] lowers one pass; its events become a Loop *)
 let loop_trace st iters f =
+  split_flush st;
+  drain_flush st;
   match st.cur with
   | None -> f ()
   | Some x ->
@@ -992,6 +1188,7 @@ type frame = {
   mutable last_out : bool;
   mutable lost : int option; (* the lost-arbitration handler label *)
   mutable stuff : (int * bool option) option; (* the stuffed region's after, value *)
+  mutable preclk : int; (* released clocks already sent and captured, ahead of a branch (items) *)
 }
 
 let lanes (l : line) = T.lanes_of l
@@ -1000,6 +1197,7 @@ let flags fr = { B.oe = fr.oe; mon = fr.mon && fr.oe; arb = fr.arb && fr.oe; cap
 
 (* NRZI of an n-bit word in place (register d), the level in [lvl] (0 or 0xFFFF) *)
 let nrzi_tx st fr d n =
+  with_cat st "NRZI (inline)" @@ fun () ->
   match fr.nrzi with
   | None -> ()
   | Some lvl ->
@@ -1021,6 +1219,7 @@ let nrzi_tx st fr d n =
       release st t
 
 let nrzi_rx st fr d n =
+  with_cat st "NRZI (inline)" @@ fun () ->
   match fr.nrzi with
   | None -> ()
   | Some lvl ->
@@ -1039,6 +1238,7 @@ let nrzi_rx st fr d n =
       release st t
 
 let crc_feed st fr r n =
+  with_cat st "CRC and parity" @@ fun () ->
   (* data bits r[n-1:0] in line order: <= 8 per op *)
   List.iter
     (fun (cr, pi, _) ->
@@ -1070,11 +1270,17 @@ let port_out st fr r n =
     fr.last_out <- true)
 
 let port_in ?into st fr n =
+  (* the RX FIFO's oldest bits first *)
+  drain_flush st;
   if (not fr.recv) && not fr.oe then (
-    let d = alloc st in
-    emit st (Out { p = fr.port; r = d; n = N n; fl = { B.no_flags with oe = false; cap = true } });
-    event_ev st Ev_out (max 1 (n / lanes fr.line));
-    release st d);
+    (* clocks sent ahead (before a branch) are this read's first bits *)
+    let k = min n fr.preclk in
+    fr.preclk <- fr.preclk - k;
+    if n - k > 0 then (
+      let d = alloc st in
+      emit st (Out { p = fr.port; r = d; n = N (n - k); fl = { B.no_flags with oe = false; cap = true } });
+      event_ev st Ev_out (max 1 ((n - k) / lanes fr.line));
+      release st d));
   let r = match into with Some r -> r | None -> alloc st in
   emit st (In { r; p = fr.port; n = N n });
   event_ev st Ev_in (max 1 (n / lanes fr.line));
@@ -1093,7 +1299,7 @@ let soft_tx ?regs st fr ~after ~value =
       fr.arb
   in
   let nregs = 3 + (if comp then 1 else 0) in
-  let regs = match regs with Some r -> r | None -> List.init nregs (fun _ -> alloc st) in
+  let regs = match regs with Some r -> r | None -> List.init nregs (fun _ -> alloc ~low:true st) in
   let src = List.nth regs 0 and acc = List.nth regs 1 and run = List.nth regs 2 in
   let last = if comp then List.nth regs 3 else 0 in
   let key = key ^ " " ^ String.concat "," (List.map string_of_int regs) ^ (match fr.nrzi with Some l -> Printf.sprintf " l%d" l | None -> "") in
@@ -1105,6 +1311,8 @@ let soft_tx ?regs st fr ~after ~value =
       let fl = flags fr in
       let flush_ops = ref [] in
       let gen () =
+        in_sub st @@ fun () ->
+        with_cat st "bit subroutines (stuffing, NRZI, pulses)" @@ fun () ->
         (* emitted after the transaction code; not on any frame's path *)
         let save = st.acc in
         let saved_cur = st.cur in
@@ -1224,7 +1432,7 @@ let soft_rx st fr ~after ~value =
   let v1 = match value with Some b -> b | None -> true in
   let key = Printf.sprintf "rx p%d a%d v%s nrzi%b" fr.port after (match value with None -> "c" | Some b -> if b then "1" else "0") (fr.nrzi <> None) in
   let nregs = 3 + if comp then 1 else 0 in
-  let regs = List.init nregs (fun _ -> alloc st) in
+  let regs = List.init nregs (fun _ -> alloc ~low:true st) in
   let b = List.nth regs 0 and dacc = List.nth regs 1 and run = List.nth regs 2 in
   let last = if comp then List.nth regs 3 else 0 in
   let key = key ^ " " ^ String.concat "," (List.map string_of_int regs) ^ (match fr.nrzi with Some l -> Printf.sprintf " l%d" l | None -> "") in
@@ -1233,6 +1441,8 @@ let soft_rx st fr ~after ~value =
   | None ->
       let l = label st in
       let gen () =
+        in_sub st @@ fun () ->
+        with_cat st "bit subroutines (stuffing, NRZI, pulses)" @@ fun () ->
         let save = st.acc and saved_cur = st.cur in
         st.cur <- None;
         place st l;
@@ -1321,6 +1531,7 @@ let soft_rx st fr ~after ~value =
 (* ---- sending bits ---- *)
 
 let flush_pending st fr =
+  with_cat st "constant bits" @@ fun () ->
   let bits = List.rev fr.pending in
   fr.pending <- [];
   (* 16-bit words (value, bits) in line order *)
@@ -1465,6 +1676,7 @@ and put_char_bits_owned st fr w n =
   release_w st w
 
 and emit_char ?(borrowed = false) st fr =
+  with_cat st "characters (start, parity, stop)" @@ fun () ->
   match fr.chars with
   | None -> ()
   | Some (parity, stop, _, _) ->
@@ -1639,6 +1851,7 @@ let rec get_word ?into st fr n : int =
       | None -> port_in ?into st fr n)
 
 and get_char_bits st fr n =
+  with_cat st "characters (start, parity, stop)" @@ fun () ->
   (* whole characters: one IN per char; parts of a char are not split *)
   match fr.chars with
   | None -> assert false
@@ -1767,8 +1980,65 @@ let rec items st fr ~sending (l : node list) =
     | _ -> None
   in
   let same x y = try x = y with Invalid_argument _ -> false in
+  (* The early clock: a branch (on bits just read, our clock) whose every
+     path starts with a released bit (a read's, or a skip's) sends that
+     clock before the test: the test then has a bit time more. A read
+     takes the captured bit as its first; a skip's is drained. *)
+  let released_first = function
+    | By_receiver (Field { bits = None; _ } :: _ | Crc { over = Field { bits = None; _ } :: _; _ } :: _) :: _ -> true
+    | Skip x :: _ -> ( match const_value x with Some b -> int_of_string ("0b" ^ b) > 0 | None -> false)
+    | _ -> false
+  in
+  let early n rest =
+    match n with
+    | Branch (c, a, b)
+      when sending && (not fr.recv) && fr.oe && fr.soft = None && fr.chars = None && (not fr.mon) && (not fr.arb) && fr.preclk = 0 && st.drain = None
+           && (match fr.line.timing with Clocked _ -> true | _ -> false)
+           && (match st.cur with Some { x_trace = Ev { kind = Ev_in; _ } :: _; _ } -> true | _ -> false)
+           && released_first (if a = [] then rest else a)
+           && released_first (if b = [] then rest else b) ->
+        (* an empty arm: the next item goes into both *)
+        if a = [] || b = [] then (
+          match rest with
+          | r1 :: rest' -> Some (c, (if a = [] then [ r1 ] else a @ [ r1 ]), (if b = [] then [ r1 ] else b @ [ r1 ]), rest')
+          | [] -> None)
+        else Some (c, a, b, rest)
+    | _ -> None
+  in
+  let early_branch (c, a, b) =
+    flush_pending st fr;
+    flush_skip st fr;
+    let d = alloc st in
+    emit st (Out { p = fr.port; r = d; n = N 1; fl = { B.no_flags with oe = false; cap = true } });
+    event_ev st Ev_out 1;
+    release st d;
+    let l_else = label st and l_end = label st in
+    jump_false st c l_else;
+    let pend = fr.pending in
+    let arm l =
+      fr.preclk <- 1;
+      items st fr ~sending l;
+      flush_pending st fr;
+      flush_skip st fr;
+      drain_flush st;
+      if fr.preclk <> 0 then unsupported "barrel: the early clock was not taken"
+    in
+    fork st
+      (fun () ->
+        arm a;
+        emit st (Jmp { target = l_end }))
+      (fun () ->
+        place st l_else;
+        fr.pending <- pend;
+        arm b);
+    place st l_end
+  in
   let rec go = function
     | [] -> ()
+    | n :: rest when early n rest <> None ->
+        let c, a, b, rest = Option.get (early n rest) in
+        early_branch (c, a, b);
+        go rest
     | n :: rest as l -> (
         match bit_of n with
         | Some (v, j0, a, b) ->
@@ -1837,23 +2107,33 @@ and bit_loop st fr ~sending v j0 step len a b =
   release st s
 
 and else_label st fr (steps : node list) =
-  (* an out-of-line block: abort the port, run the steps *)
-  let l = label st in
+  (* an out-of-line block: abort the port, run the steps; one block for
+     every ~else_ with the same steps, port, machine and ~on depth *)
   let states = st.states and ons = st.ons in
+  let same (p, s, ss, o, _) = p = fr.port && ss = states && o = ons && try s = steps with Invalid_argument _ -> false in
+  match List.find_opt same st.elses with
+  | Some (_, _, _, _, l) -> l
+  | None ->
+  let l = label st in
+  st.elses <- (fr.port, steps, states, ons, l) :: st.elses;
   st.pending_subs <-
     st.pending_subs
     @ [ (fun () ->
-          let save = st.acc and cur = st.cur and states0 = st.states and ons0 = st.ons in
+          with_cat st "error paths (~else_)" @@ fun () ->
+          let save = st.acc and cur = st.cur and states0 = st.states and ons0 = st.ons and ll = st.last_line in
           st.cur <- None;
           st.states <- states;
           st.ons <- ons;
+          (* after the cut, no transfer goes on *)
+          st.last_line <- None;
           place st l;
           emit st (Pabort { p = fr.port });
           !steps_ref st steps;
           st.acc <- save;
           st.cur <- cur;
           st.states <- states0;
-          st.ons <- ons0) ];
+          st.ons <- ons0;
+          st.last_line <- ll) ];
   l
 
 and item st fr ~sending (n : node) =
@@ -1861,6 +2141,18 @@ and item st fr ~sending (n : node) =
     raise (Out_of_regs (Printf.sprintf "%s [soft %s] @ item %s" m (match fr.soft with Some s -> s.s_key | None -> "-") (String.trim (List.hd (String.split_on_char '\n' (Irshow.node 0 n))))))
 
 and item1 st fr ~sending (n : node) =
+  let c =
+    match n with
+    | Field _ -> if sending then "frame fields (send)" else "frame fields (receive)"
+    | Expect _ | Reserved _ | Skip _ -> "constant bits"
+    | Crc _ -> "CRC and parity"
+    | Stuffed _ -> "stuffing (inline)"
+    | Chars _ -> "characters (start, parity, stop)"
+    | Stream _ -> "streams"
+    | Branch _ -> "branches (tests)"
+    | _ -> "frame other"
+  in
+  with_cat st c @@ fun () ->
   match n with
   | Field { x; bits; into } ->
       if sending then (
@@ -1990,6 +2282,17 @@ and item1 st fr ~sending (n : node) =
       match const_value x with
       | Some b ->
           let n = int_of_string ("0b" ^ b) in
+          (* a clock sent ahead is this skip's first: its captured bit is drained *)
+          let n =
+            if sending && fr.preclk > 0 && n > 0 then (
+              fr.preclk <- fr.preclk - 1;
+              (st.drain <-
+                 match st.drain with
+                 | Some (x, p, k) -> Some (x, p, k + 1)
+                 | None -> Some ((match st.cur with Some x -> x | None -> assert false), fr.port, 1));
+              n - 1)
+            else n
+          in
           if sending then (
             let oe = fr.oe in
             fr.oe <- false;
@@ -2051,8 +2354,7 @@ and item1 st fr ~sending (n : node) =
       else
         let wide = width > 16 in
         let pi = poly_ix st width poly in
-        let cr = alloc st in
-        let cr2 = if wide then Some (alloc st) else None in
+        let cr, cr2 = if wide then (let a, b = alloc_pair st in (a, Some b)) else (alloc st, None) in
         emit st (Ldi { rd = cr; imm = (init lsr if wide then 16 else 0) land 0xFFFF });
         (match cr2 with Some c2 -> emit st (Ldi { rd = c2; imm = init land 0xFFFF }) | None -> ());
         fr.crcs <- (cr, pi, wide) :: fr.crcs;
@@ -2322,7 +2624,7 @@ let edge_to (p : pin) lvl = { e = (if lvl = Low then Falls p else Rises p); widt
 (* TX: per bit, the symbol's drives at T, T advancing *)
 let soft_pulses_tx ?src ?(check = None) st _fr ~(pin : pin) ~zero ~one =
   let key = Printf.sprintf "ptx %s %s" pin.pin_name (String.concat "," (List.map (fun (l, t) -> Printf.sprintf "%d:%d" (level_code l) (time_min t)) (zero @ one))) in
-  let src = match src with Some r -> r | None -> alloc st in
+  let src = match src with Some r -> r | None -> alloc ~low:true st in
   let key = key ^ string_of_int src ^ match check with Some (l, _) -> Printf.sprintf " check%d" l | None -> "" in
   let pn = pin_no st pin in
   (* readback (monitored, arbitration): sample at the read, compare with the bit sent, to the handler *)
@@ -2337,6 +2639,8 @@ let soft_pulses_tx ?src ?(check = None) st _fr ~(pin : pin) ~zero ~one =
   | None ->
       let l = label st in
       let gen () =
+        in_sub st @@ fun () ->
+        with_cat st "bit subroutines (stuffing, NRZI, pulses)" @@ fun () ->
         let save = st.acc and cur = st.cur in
         st.cur <- None;
         place st l;
@@ -2368,7 +2672,8 @@ let soft_pulses_rx st fr ~(pin : pin) ~zero ~one ~read ~answer =
   let first = match zero with (lv, _) :: _ -> lv | [] -> Low in
   let w = watch st (edge_to pin first) in
   let pn = pin_no st pin in
-  let b = alloc st and dacc = alloc st in
+  let b = alloc ~low:true st in
+  let dacc = alloc ~low:true st in
   let key = Printf.sprintf "prx %s %d %d %d %b" pin.pin_name w read b answer ^ string_of_int dacc in
   match List.find_opt (fun s -> s.s_key = key) st.softs with
   | Some s -> s
@@ -2384,6 +2689,8 @@ let soft_pulses_rx st fr ~(pin : pin) ~zero ~one ~read ~answer =
             Alu { f = OR; rd = dacc; ra = dacc; b = R b; aux = 0 } ]
       in
       let gen () =
+        in_sub st @@ fun () ->
+        with_cat st "bit subroutines (stuffing, NRZI, pulses)" @@ fun () ->
         let save = st.acc and cur = st.cur in
         st.cur <- None;
         place st l;
@@ -2405,7 +2712,8 @@ let soft_pulses_rx st fr ~(pin : pin) ~zero ~one ~read ~answer =
 (* TX side of a by_receiver pulse: drive the 1's first level, sample at read *)
 let soft_pulses_read st ~(pin : pin) ~one ~read =
   let pn = pin_no st pin in
-  let b = alloc st and dacc = alloc st in
+  let b = alloc ~low:true st in
+  let dacc = alloc ~low:true st in
   let key = Printf.sprintf "prd %s %d %d %d" pin.pin_name read b dacc in
   match List.find_opt (fun s -> s.s_key = key) st.softs with
   | Some s -> s
@@ -2419,6 +2727,8 @@ let soft_pulses_read st ~(pin : pin) ~one ~read =
           Alu { f = ADD; rd = dacc; ra = dacc; b = R dacc; aux = 0 }; Alu { f = OR; rd = dacc; ra = dacc; b = R b; aux = 0 } ]
       in
       let gen () =
+        in_sub st @@ fun () ->
+        with_cat st "bit subroutines (stuffing, NRZI, pulses)" @@ fun () ->
         let save = st.acc and cur = st.cur in
         st.cur <- None;
         place st l;
@@ -2487,14 +2797,14 @@ let rec transfer st name (line : line) ~recv (hunt : hunt option) (its : node li
       if continuing = None then line_setup st port line;
       let nrzi =
         if line.coding = Nrzi then (
-          let r = alloc st in
+          let r = alloc ~low:true st in
           emit st (Ldi { rd = r; imm = (if line.idle = Low then 0 else 0xFFFF) });
           Some r)
         else None
       in
       let fr =
         { line; port; recv; lsb = line.bit_order = Lsb_first; mon = false; arb = false; oe = not recv; crcs = []; pars = []; pending = []; pend_skip = 0; soft = None;
-          soft_regs = []; chars = None; char_bits = []; nrzi; last_out = false; lost = None; stuff = None }
+          soft_regs = []; chars = None; char_bits = []; nrzi; last_out = false; lost = None; stuff = None; preclk = 0 }
       in
       if recv && continuing = None then (
         match (hunt, first_item its) with
@@ -2534,8 +2844,7 @@ let rec transfer st name (line : line) ~recv (hunt : hunt option) (its : node li
             | Stream s -> Stream { s with words = s.words }
             | n -> n
           in
-          (match line.timing with _ -> ());
-          items st fr2 ~sending:false (List.map as_recv its);
+          in_sub st (fun () -> with_cat st "lost arbitration (the frame again as a receive)" (fun () -> items st fr2 ~sending:false (List.map as_recv its)));
           flush_skip st fr2;
           st.acc <- save;
           st.cur <- cur;
@@ -2544,7 +2853,11 @@ let rec transfer st name (line : line) ~recv (hunt : hunt option) (its : node li
       (* the end: release tx *)
       if not recv then (
         match st.c.rev with
-        | C.Op (Out o) :: rest -> st.c.rev <- C.Op (Out { o with fl = { o.fl with last = true } }) :: rest
+        | C.Op (Out o as o0) :: rest ->
+            let o1 = B.Out { o with fl = { o.fl with last = true } } in
+            st.c.rev <- C.Op o1 :: rest;
+            st.timed_ops <- o1 :: st.timed_ops;
+            st.attr <- (o1, (match List.assq_opt o0 st.attr with Some c -> c | None -> st.cat)) :: st.attr
         | _ -> emit st (Pcfg { p = port; field = 6; r = 0 }));
       (match nrzi with Some r -> release st r | None -> ()));
   st.cur <- None;
@@ -2556,7 +2869,7 @@ and pulses_transfer st line ~recv zero one read its =
   let rxp = match line.rx with Some p -> Some p | None -> line.tx in
   let fr =
     { line; port = 0; recv; lsb = line.bit_order = Lsb_first; mon = false; arb = false; oe = not recv; crcs = []; pars = []; pending = []; pend_skip = 0; soft = None;
-      soft_regs = []; chars = None; char_bits = []; nrzi = None; last_out = false; lost = None; stuff = None }
+      soft_regs = []; chars = None; char_bits = []; nrzi = None; last_out = false; lost = None; stuff = None; preclk = 0 }
   in
   (* T := now: the first symbol starts at once *)
   emit st (Addt { b = I 1; base = 1 });
@@ -2606,6 +2919,33 @@ let long_timer st n ~src ~(else_ : unit -> unit) =
     place st dn;
     release st c
 
+(* The receive split (study section 6): a branch on the first bit of a
+   field just read from their clock (MSB first, in its register) decides
+   after that bit: IN 1, the test, then the other bits are read in each
+   arm (after a send's first word on the line: its data goes out at the
+   field's end; split_flush). *)
+let split_point st (c : expr) =
+  match (c.e, st.last_line, st.c.rev, st.split) with
+  | Select ({ e = Reg (_, _, id); width }, h, l), Some (line, x), C.Op (In { r; p; n = N n }) :: _, None
+    when h = l && h = n - 1 && n > 1 && width = n && line.bit_order = Msb_first && line.coding = Nrz && x.x_recv && x.x_mode = Ttheirs && st.acc = []
+         && home st id 0 = Hreg r -> (
+      match x.x_trace with
+      | Ev { kind = Ev_in; bits; pre } :: _ when bits = n && pre <> [] && (match List.rev pre with B.In i :: _ -> i.r = r | _ -> false) ->
+          Some { sx = x; sline = line; sp = p; sr = r; rest = n - 1 }
+      | _ -> None)
+  | _ -> None
+
+let split_apply st s =
+  match (st.c.rev, s.sx.x_trace) with
+  | C.Op (In i as o0) :: rest, Ev e :: tr ->
+      let o1 = B.In { i with n = N 1 } in
+      st.c.rev <- C.Op o1 :: rest;
+      st.timed_ops <- o1 :: st.timed_ops;
+      st.attr <- (o1, (match List.assq_opt o0 st.attr with Some c -> c | None -> st.cat)) :: st.attr;
+      let pre = List.rev (o1 :: List.tl (List.rev e.pre)) in
+      s.sx.x_trace <- Ev { kind = Ev_skip; bits = s.rest; pre = [] } :: Ev { e with bits = 1; pre } :: tr
+  | _ -> assert false
+
 let rec steps st (l : node list) = List.iter (step st) l
 
 and step st (n : node) =
@@ -2613,7 +2953,39 @@ and step st (n : node) =
     raise (Out_of_regs (Printf.sprintf "%s @ %s" m (String.trim (List.hd (String.split_on_char '\n' (Irshow.node 0 n))))))
 
 and step1 st (n : node) =
+  let c =
+    match n with
+    | Send _ | Receive _ -> "transfer setup"
+    | Assign _ -> "assignments"
+    | Branch _ -> "branches (tests)"
+    | Pop _ | Push _ -> "host channels"
+    | Wait _ | Hold _ | Drive _ -> "waits and drives"
+    | Machine _ | Goto _ -> "state machines"
+    | _ -> "other steps"
+  in
+  with_cat st c @@ fun () ->
+  (* a pending split read waits only through a send of one host word on
+     its line (it reads the bits after that word is queued) *)
+  (match (n, st.split) with
+  | Send (line, [ Stream { words = None | Some { e = Const "1"; _ }; until = None; count = None; into = None; else_ = None; _ } ]), Some s when T.same_line line s.sline -> ()
+  | _, Some _ -> split_flush st
+  | _ -> ());
   match n with
+  | Branch (c, a, b) when split_point st c <> None ->
+      let s = Option.get (split_point st c) in
+      split_apply st s;
+      let l_else = label st and l_end = label st in
+      emit st (Bi { kind = Beq; ra = s.sr; imm = 0; target = l_else });
+      branch_arms st
+        (fun () ->
+          st.split <- Some s;
+          steps st a;
+          split_flush st)
+        (fun () ->
+          st.split <- Some s;
+          steps st b;
+          split_flush st)
+        l_else l_end
   | Send (line, its) -> transfer st st.inst.i_name line ~recv:false None its
   | Receive (line, h, its) -> transfer st st.inst.i_name line ~recv:true h its
   | Drive (p, lvl) -> emit st (Drv { pin = pin_no st p; level = level_code lvl; at_t = false })
@@ -2775,16 +3147,7 @@ and step1 st (n : node) =
   | Branch (c, a, b) ->
       let l_else = label st and l_end = label st in
       jump_false st c l_else;
-      let ll = st.last_line in
-      fork st
-        (fun () ->
-          steps st a;
-          emit st (Jmp { target = l_end }))
-        (fun () ->
-          st.last_line <- ll;
-          place st l_else;
-          steps st b);
-      place st l_end
+      branch_arms st (fun () -> steps st a) (fun () -> steps st b) l_else l_end
   | _ -> unsupported "barrel: an item as a step"
 
 let () = steps_ref := steps
@@ -2793,8 +3156,16 @@ let () = pulses_checked_ref := fun st fr ~src ~pin ~zero ~one ~check -> soft_pul
 
 (* ---------------- An instance ---------------- *)
 
+(* the machine-level clean-up (Barrel_opt); off: the code as lowered *)
+let optimize = ref true
+
 type result = {
   code : C.ins list;
+  unopt : C.ins list; (* before Barrel_opt (and the outliner): the reference for the checks *)
+  persist : int; (* registers that outlive a transaction (the promoted words'; bit i = r_i) *)
+  origin : (B.op * B.op) list; (* an op Barrel_opt rewrote -> the op lowered *)
+  attr : (B.op * string) list; (* each op lowered -> the construct it came from *)
+  timed_ops : B.op list; (* ops on timed paths (st.timed_ops), as lowered *)
   entries : (string * int) list;
   xfers : xfer list;
   ports : int;
@@ -2819,10 +3190,14 @@ let var_uses (p : process) =
   T.process_nodes p (fun n -> List.iter ex (T.node_exprs n));
   Hashtbl.fold (fun (id, w) n acc -> (id, w, n) :: acc) tbl [] |> List.sort (fun (_, _, a) (_, _, b) -> compare b a)
 
-let lower ~promote (inst : instance) =
+(* var words that may live in registers, most used first: (id, word, uses) *)
+let candidates (inst : instance) = List.concat_map (fun (id, w, n) -> List.init (chunks w) (fun k -> (id, k, n))) (var_uses inst.process)
+
+(* [chosen]: the var words promoted (to r7, r6, ...); default: the
+   [promote] most used *)
+let lower ?chosen ?(promote = 0) (inst : instance) =
   let homes = Hashtbl.create 32 in
-  let cands = List.concat_map (fun (id, w, n) -> List.init (chunks w) (fun k -> (id, k, n))) (var_uses inst.process) in
-  let chosen = List.filteri (fun i _ -> i < promote) cands in
+  let chosen = match chosen with Some c -> c | None -> List.filteri (fun i _ -> i < promote) (candidates inst) in
   let regs = List.mapi (fun i (id, k, _) -> Hashtbl.replace homes (id, k) (Hreg (7 - i)); 7 - i) chosen in
   let pins = Hashtbl.create 16 in
   List.iter
@@ -2833,7 +3208,7 @@ let lower ~promote (inst : instance) =
   let st =
     { c = C.create (); inst; homes; promoted = regs; page = 0; free = List.filter (fun r -> not (List.mem r regs)) [ 0; 1; 2; 3; 4; 5; 6; 7 ]; in_use = []; pins; ports = [];
       clocks = []; watches = []; sflags = []; chans = []; polys = []; ons = 0; max_ons = 0; tables = 0; acc = []; cur = None; last_line = None; xfers = []; softs = [];
-      pending_subs = []; issues = []; states = []; machine_ports = []; fails = 0 }
+      pending_subs = []; issues = []; states = []; machine_ports = []; fails = 0; cat = "state machines"; attr = []; elses = []; in_sub = false; timed_ops = []; split = None; drain = None }
   in
   let entries =
     List.map
@@ -2855,16 +3230,27 @@ let lower ~promote (inst : instance) =
         drain ()
   in
   drain ();
+  let keep = List.map snd entries in
+  let crc_wide i = match List.nth_opt st.polys i with Some (w, _) -> w > 16 | None -> false in
+  let unopt =
+    let raw = C.code st.c in
+    let placed = List.filter_map (function C.Lab l -> Some l | C.Op _ -> None) raw in
+    List.iter
+      (function
+        | C.Op o -> (match C.target o with Some t when not (List.mem t placed) -> unsupported "barrel: internal: %s to an unplaced label" (B.show o) | _ -> ())
+        | C.Lab _ -> ())
+      raw;
+    C.optimize ~keep raw
+  in
+  let persist = List.fold_left (fun m r -> m lor (1 lsl r)) 0 regs in
+  let code, origin = if !optimize then Barrel_opt.run ~persist ~crc_wide ~entries:keep unopt else (unopt, []) in
   {
-    code =
-      (let raw = C.code st.c in
-       let placed = List.filter_map (function C.Lab l -> Some l | C.Op _ -> None) raw in
-       List.iter
-         (function
-           | C.Op o -> (match C.target o with Some t when not (List.mem t placed) -> unsupported "barrel: internal: %s to an unplaced label" (B.show o) | _ -> ())
-           | C.Lab _ -> ())
-         raw;
-       C.optimize ~keep:(List.map snd entries) raw);
+    code = C.optimize ~keep code;
+    unopt;
+    persist;
+    origin;
+    attr = st.attr;
+    timed_ops = st.timed_ops;
     entries;
     xfers = List.rev st.xfers;
     ports = List.length st.ports;

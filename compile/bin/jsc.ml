@@ -11,8 +11,10 @@
    barrel-b: the barrel engine's ISA A or B (compile/barrel.ml): per
    instance its words, bits, slots and fit, then per multi-process board
    and per combo the program bits against the SRAM sizes; -words lists
-   an instance's words. Exits 1 if an instance does not compile or a word
-   does not encode. *)
+   an instance's words; -where: each program's words by the construct
+   that emitted them; -noopt: without the machine-level clean-up and the
+   outliner (Barrel_opt, Barrel_outline). Exits 1 if an instance does not
+   compile or a word does not encode. *)
 open Jscompile
 module I = Js_asic.Isa
 module C = Code
@@ -22,7 +24,7 @@ let pr = Printf.printf
 let kind_name = function C.Run_step -> "step" | C.Setup -> "setup" | C.Frame_work -> "frame" | C.Timed_len -> "length"
 
 let () =
-  let verbose = ref false in
+  let verbose = ref false and where = ref false in
   let quiet = ref false and words_of = ref [] and image_of = ref [] and boards = ref [] and target = ref "engine" in
   let rec args = function
     | "-q" :: r ->
@@ -36,6 +38,12 @@ let () =
         args r
     | "-v" :: r ->
         verbose := true;
+        args r
+    | "-where" :: r ->
+        where := true;
+        args r
+    | "-noopt" :: r ->
+        Barrel_lower.optimize := false;
         args r
     | "-target" :: t :: r ->
         target := t;
@@ -52,7 +60,7 @@ let () =
   | ("barrel-a" | "barrel-b") as t ->
       let isa = if t = "barrel-a" then Barrel.A else Barrel.B in
       let insts = List.concat_map (fun (name, p) -> Barrel.compile_program name (Protodsl.Proto.ir p)) selected in
-      Barrel.report ~words_of:!words_of ~verbose:(not !quiet && !verbose) isa insts;
+      Barrel.report ~words_of:!words_of ~verbose:(not !quiet && !verbose) ~where:!where isa insts;
       if List.exists (fun (i : Barrel.inst) -> i.error <> None || i.roundtrip <> []) insts then exit 1;
       exit 0
   | t ->

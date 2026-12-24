@@ -11,7 +11,9 @@
    - an IN waits for its bits; it must take them before the FIFO is full
      (32 more bits arrive);
    - a timed pulse bit (DRV @T, 2 queued) must be queued before its
-     symbol starts.
+     symbol starts;
+   - a send's IN reads the oldest captured bits (OUT cap); the receive
+     split's late read takes the bits skipped after its first.
    Loops with no constant count, or long ones, are run 8 passes and must
    also hold in steady state: a pass's work fits its bits' time. *)
 module L = Barrel_lower
@@ -84,7 +86,7 @@ let start_bits = 16
 (* run one transfer's events with gap g *)
 let simulate (x : L.xfer) (evs : fev list) g =
   let p = max 1 x.x_p in
-  let t = ref 0 and s0 = ref None and pos = ref 0 and pause = ref 0 and bad = ref None in
+  let t = ref 0 and s0 = ref None and pos = ref 0 and pause = ref 0 and bad = ref None and skipped = ref [] and capq = ref [] in
   let start () = match !s0 with Some s -> s | None -> let s = !t + pipe in s0 := Some s; s in
   if x.x_recv then s0 := Some pipe;
   let last = List.length evs - 1 in
@@ -93,12 +95,16 @@ let simulate (x : L.xfer) (evs : fev list) g =
       if !bad = None then (
         t := !t + (e.c * g);
         match e.k with
+        | L.Ev_cap when !s0 = None && !pos + e.bits < start_bits && i < last ->
+            capq := !capq @ [ (!pos, e.bits) ];
+            pos := !pos + e.bits
         | (L.Ev_out | L.Ev_soft) when !s0 = None && !pos + e.bits < start_bits && i < last ->
             (* a send starts once its FIFO holds start_bits (or at its
                last word, or when the thread reads) *)
             pos := !pos + e.bits
-        | L.Ev_out | L.Ev_soft ->
+        | L.Ev_out | L.Ev_soft | L.Ev_cap ->
             let s = start () in
+            if e.k = L.Ev_cap then capq := !capq @ [ (!pos, e.bits) ];
             (* room *)
             let shifted = if !t < s then 0 else ((!t - s) / p) + 1 in
             let occ = !pos - shifted in
@@ -114,8 +120,21 @@ let simulate (x : L.xfer) (evs : fev list) g =
             pos := !pos + e.bits
         | L.Ev_in ->
             let s = start () in
-            let first = if x.x_recv then !pos else max 0 (!pos - e.bits) in
-            let last = first + e.bits - 1 in
+            (* a send's IN: the oldest captured bits (else the last sent) *)
+            let take () =
+              let rec go need q =
+                match q with
+                | [] -> (None, [])
+                | (p0, n) :: more -> if n > need then (Some (p0 + need - 1), (p0 + need, n - need) :: more) else if n = need then (Some (p0 + n - 1), more) else go (need - n) more
+              in
+              match !capq with
+              | (p0, _) :: _ ->
+                  let l, q = go e.bits !capq in
+                  capq := q;
+                  (p0, match l with Some l -> l | None -> !pos - 1)
+              | [] -> let f = max 0 (!pos - e.bits) in (f, f + e.bits - 1)
+            in
+            let first, last = if x.x_recv then (!pos, !pos + e.bits - 1) else take () in
             if x.x_recv && !t > s + ((first + cap) * p) + x.x_sample then
               if x.x_mode = L.Tours then (
                 let d = !t - (s + ((first + cap) * p) + x.x_sample) in
@@ -126,6 +145,19 @@ let simulate (x : L.xfer) (evs : fev list) g =
             let avail = s + (last * p) + x.x_sample + 3 in
             t := max !t avail;
             if x.x_recv then pos := !pos + e.bits
+        | L.Ev_skip ->
+            (* the split: these bits stay in the RX FIFO *)
+            ignore (start ());
+            skipped := !skipped @ [ (!pos, e.bits) ];
+            pos := !pos + e.bits
+        | L.Ev_late -> (
+            match !skipped with
+            | [] -> bad := Some "a late read with no skipped bits"
+            | (first, n) :: more ->
+                skipped := more;
+                let s = start () in
+                if !t > s + ((first + cap) * p) + x.x_sample then bad := Some (Printf.sprintf "late read %d (%d bits) overruns" i n);
+                t := max !t (s + ((first + n - 1) * p) + x.x_sample + 3))
         | L.Ev_drv ->
             let s = start () in
             let due = s + (!pos * p) in
