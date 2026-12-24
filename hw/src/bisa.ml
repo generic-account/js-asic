@@ -127,6 +127,10 @@
    B's cost: 2 ALUs, an RF with 4 reads and 2 writes, a 64-bit program
    macro. *)
 
+(* Interface version (docs/flow.md): bump with any encoding change; the
+   image (hw/src/bhost.ml) holds words of this encoding. *)
+let version = 1
+
 (* ---------------- Ops ---------------- *)
 
 type reg = int (* 0..7 *)

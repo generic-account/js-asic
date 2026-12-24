@@ -1,4 +1,6 @@
-(* The timed pin port of the barrel engine: one per pin.
+(* The timed pin port of the barrel engine: one per pin. Interface version
+   [version] (docs/flow.md): the bus below (I, O, ops, f fields) and the
+   barrel-side mapping; bump with any change to them.
 
    ==== 1. What is in the port, and why ====
 
@@ -291,6 +293,8 @@ type params =
   ; feat : features
   ; silicon : bool
   }
+
+let version = 1
 
 let all =
   { drive = true

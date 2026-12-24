@@ -1,6 +1,10 @@
 (* The IR that [Proto] builds: plain data, for the backends (IR -> Hardcaml
    reference circuit, IR -> engine microcode). Times are in 60 MHz cycles;
-   errors and machine states are numbers (their constructor's index). *)
+   errors and machine states are numbers (their constructor's index).
+   Interface version [version] (docs/flow.md): bump it with any change a
+   backend must follow (a node, a field, a meaning). *)
+
+let version = 1
 
 type pin_kind = Input | Output | Open_drain | Inout | Lanes of pin list (* first wire first *)
 and pin = { pin_name : string; pin_id : int; kind : pin_kind }

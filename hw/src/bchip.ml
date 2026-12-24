@@ -89,6 +89,16 @@ let cls_name = function
   | Lead -> "lead"
 ;;
 
+(* The pin plan of the TT top, pad by pad (info.yaml's pinout keys): what
+   gen.ml writes next to the Verilog (pinout_barrel.yaml). *)
+let pinout () =
+  let port p = Printf.sprintf "port %d (%s)" p (match cls_of p with Ui -> "in" | Uo -> "out" | Uio -> "in/out" | Lead -> "in/out, qspi lead") in
+  List.init 8 ~f:(fun k ->
+    Printf.sprintf "ui[%d]" k, if k = Top.sclk_pin then "SPI SCLK" else if k = Top.mosi_pin then "SPI MOSI" else if k = Top.cs_n_pin then "SPI CS_N" else port (15 + k))
+  @ List.init 8 ~f:(fun k -> Printf.sprintf "uo[%d]" k, if k = Top.miso_pin then "SPI MISO" else port (8 + k))
+  @ List.init 8 ~f:(fun k -> Printf.sprintf "uio[%d]" k, port k)
+;;
+
 let params ?(silicon = false) c =
   let all = Tport.all in
   let feat =
@@ -343,7 +353,7 @@ let create (i : _ I.t) : _ O.t =
     ; p_txr = vec (fun o -> o.txr)
     ; p_rxv = vec (fun o -> o.rxv)
     ; p_busy = vec (fun o -> o.busy)
-    ; p_flags = vec (fun o -> o.flags)
+    ; p_flags = vec (fun o -> o.flags) -- "port_flags" (* named for the e2e's late-port check *)
     ; p_q = vec (fun o -> o.q)
     ; p_lvl = concat_lsb pin_out
     ; p_drv = concat_lsb pin_oe

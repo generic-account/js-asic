@@ -1,0 +1,370 @@
+(* The barrel chip (hw/src/bchip.ml, the TT top) in Cyclesim, driven the
+   way a board drives it: its 20 port pins from the bench, and a host on
+   the SPI pins (ui5-7, uo7) speaking hw/src/bhost.ml's protocol.
+
+   The host runs its frames in real time (4 cycles an SPI clock, 15 MHz):
+   one job at a time, each a list of frames and what to do with the bytes
+   read. Before the bench's first cycle the chip is loaded (Bhost.load_ops),
+   the host calls made before it run (params, pushes, starts), and the slot
+   table goes in last, so every started thread begins in the same cycle:
+   that cycle is the RTL's cycle 0. Host calls made later run when the host
+   gets to them; their trace events are stamped with the cycle their last
+   frame ended.
+
+   The trace (dsl/src/trace.ml): every protocol pin each cycle (uo[0..6],
+   uio[0..7]; ui are inputs), host results, and a Fault when a port's
+   underrun or overrun flag (tport.ml flags 0, 1) rises. *)
+open Protodsl
+module H = Js_asic.Bhost
+module Bc = Js_asic.Bchip
+module Sim = Hardcaml.Cyclesim.With_interface (Bc.I) (Bc.O)
+module Bits = Hardcaml.Bits
+module Cs = Hardcaml.Cyclesim
+
+type job = { frames : H.op list; k : int list list -> unit (* bytes read per Read frame *) }
+
+type t = {
+  sim : Sim.t;
+  i : Bits.t ref Bc.I.t;
+  o : Bits.t ref Bc.O.t;
+  img : H.image;
+  trace : Trace.t;
+  rec_ : Trace.pins;
+  mutable cycle : int; (* simulated cycles since reset *)
+  mutable zero : int option; (* the sim cycle that is the RTL's cycle 0 *)
+  jobs : job Queue.t;
+  mutable spi : (bool * bool * bool * bool) array; (* cs, sclk, mosi, sample miso; one per cycle *)
+  mutable spi_at : int;
+  mutable rx : bool list; (* miso bits sampled, reversed *)
+  mutable cur : (H.op * job * H.op list * int list list) option; (* frame running, its job, frames left, results *)
+  mutable levels : bool array; (* the bench's wire levels, as last given *)
+  flags : Cs.Node.t option;
+  slot : Cs.Reg.t option;
+  mutable last_flags : Bits.t option;
+  mutable faults : int;
+}
+
+let names = [ "port_flags"; "slot_ctr" ]
+
+let config = { Cs.Config.default with is_internal_port = Some (fun s -> List.exists (fun n -> List.mem n names) (Hardcaml.Signal.names s)) }
+
+(* the SPI waveform of a frame: cs low 2, then per bit: mosi with sclk low
+   2 cycles, sclk high 2 (miso sampled in its first), then sclk low 2, cs
+   high 3 (hw/test/test_barrel.ml's [transfer]) *)
+let wave bits =
+  let a = ref [] in
+  let add n st = for _ = 1 to n do a := st :: !a done in
+  add 2 (true, false, false, false);
+  List.iter
+    (fun b ->
+      add 2 (true, false, b, false);
+      add 1 (true, true, b, true);
+      add 1 (true, true, b, false))
+    bits;
+  add 2 (true, false, false, false);
+  add 3 (false, false, false, false);
+  Array.of_list (List.rev !a)
+
+let value x = Bits.to_int !x
+let now t = match t.zero with Some z -> t.cycle - z | None -> -1
+let started t = t.zero <> None
+
+let fault t what =
+  t.faults <- t.faults + 1;
+  Trace.add t.trace (Fault { t = now t; what })
+
+let create img =
+  let sim = Sim.create ~config Bc.create in
+  let t =
+    {
+      sim;
+      i = Cs.inputs sim;
+      o = Cs.outputs ~clock_edge:Before sim;
+      img;
+      trace = Trace.create ();
+      rec_ = Trace.pins (Trace.create ());
+      cycle = 0;
+      zero = None;
+      jobs = Queue.create ();
+      spi = [||];
+      spi_at = 0;
+      rx = [];
+      cur = None;
+      levels = Array.make 24 true;
+      flags = Cs.lookup_node_by_name sim "port_flags";
+      slot = Cs.lookup_reg_by_name sim "slot_ctr";
+      last_flags = None;
+      faults = 0;
+    }
+  in
+  let t = { t with rec_ = Trace.pins t.trace } in
+  t.i.rst_n := Bits.gnd;
+  t.i.ui_in := Bits.of_int ~width:8 0x80;
+  t.i.ena := Bits.vdd;
+  Cs.cycle sim;
+  Cs.cycle sim;
+  t.i.rst_n := Bits.vdd;
+  for _ = 1 to 4 do
+    Cs.cycle sim
+  done;
+  t
+
+let submit t frames k = Queue.add { frames; k } t.jobs
+let submit_front t frames k =
+  let rest = Queue.fold (fun acc j -> j :: acc) [] t.jobs |> List.rev in
+  Queue.clear t.jobs;
+  Queue.add { frames; k } t.jobs;
+  List.iter (fun j -> Queue.add j t.jobs) rest
+
+let idle t = t.cur = None && Queue.is_empty t.jobs
+
+(* the next frame, if the host is free *)
+let rec next_frame t =
+  match t.cur with
+  | Some _ -> ()
+  | None -> (
+      match Queue.take_opt t.jobs with
+      | None -> ()
+      | Some j -> (
+          match j.frames with
+          | [] ->
+              j.k [];
+              next_frame t
+          | f :: rest -> begin_frame t f j rest []))
+
+and begin_frame t f j rest res =
+  t.cur <- Some (f, j, rest, res);
+  t.spi <- wave (H.bits f);
+  t.spi_at <- 0;
+  t.rx <- []
+
+let end_frame t =
+  match t.cur with
+  | None -> ()
+  | Some (f, j, rest, res) -> (
+      let res =
+        match f with
+        | H.Read (_, n) ->
+            let bits = List.rev t.rx in
+            (* the payload: bytes from bit 32 *)
+            let bytes = List.init n (fun b -> List.fold_left (fun acc k -> (acc lsl 1) lor if List.nth bits (32 + (8 * b) + k) then 1 else 0) 0 (List.init 8 Fun.id)) in
+            res @ [ bytes ]
+        | Write _ -> res
+      in
+      t.cur <- None;
+      match rest with
+      | f' :: rest' -> begin_frame t f' j rest' res
+      | [] -> j.k res)
+
+(* one cycle: the bench's levels in, the chip's pins out (what it does to
+   them in this cycle) *)
+let cycle t =
+  next_frame t;
+  let cs, sclk, mosi, sample = if t.cur <> None && t.spi_at < Array.length t.spi then t.spi.(t.spi_at) else (false, false, false, false) in
+  let b x k = if x then 1 lsl k else 0 in
+  let ui = ref (b (not cs) 7 lor b sclk 5 lor b mosi 6) in
+  for k = 0 to 4 do
+    if t.levels.(k) then ui := !ui lor (1 lsl k)
+  done;
+  let uio = ref 0 in
+  for k = 0 to 7 do
+    if t.levels.(16 + k) then uio := !uio lor (1 lsl k)
+  done;
+  t.i.ui_in := Bits.of_int ~width:8 !ui;
+  t.i.uio_in := Bits.of_int ~width:8 !uio;
+  Cs.cycle t.sim;
+  if sample then t.rx <- (value t.o.uo_out lsr 7 land 1 = 1) :: t.rx;
+  (* the pins *)
+  let uo = value t.o.uo_out and uo_ = value t.o.uio_out and oe = value t.o.uio_oe in
+  let outs =
+    Array.init 24 (fun p ->
+        if p < 8 then (false, false)
+        else if p < 15 then ((uo lsr (p - 8)) land 1 = 1, true)
+        else if p = 15 then (false, false) (* uo7: the host's miso *)
+        else ((uo_ lsr (p - 16)) land 1 = 1, (oe lsr (p - 16)) land 1 = 1))
+  in
+  if started t then Trace.sample t.rec_ (now t) outs;
+  (* late ports *)
+  (match t.flags with
+  | Some n when started t ->
+      let f = Cs.Node.to_bits n in
+      (match t.last_flags with
+      | Some l when not (Bits.equal f l) ->
+          for p = 0 to Js_asic.Barrel.ports - 1 do
+            List.iter
+              (fun (k, what) ->
+                if Bits.to_int (Bits.select f ((4 * p) + k) ((4 * p) + k)) = 1 && Bits.to_int (Bits.select l ((4 * p) + k) ((4 * p) + k)) = 0 then
+                  fault t (Printf.sprintf "port %d (%s) %s" p (Trace.pin_name (H.phys_of_port p)) what))
+              [ (0, "underrun"); (1, "overrun") ]
+          done
+      | _ -> ());
+      t.last_flags <- Some f
+  | _ -> ());
+  t.cycle <- t.cycle + 1;
+  if t.cur <> None then (
+    t.spi_at <- t.spi_at + 1;
+    if t.spi_at >= Array.length t.spi then end_frame t);
+  outs
+
+let run_until_idle ?(limit = 2_000_000) t =
+  let n = ref 0 in
+  while (not (idle t)) && !n < limit do
+    ignore (cycle t);
+    incr n
+  done;
+  idle t
+
+(* the load, the calls before the first cycle, then go; cycle 0 is the
+   first slot-0 cycle after the commit *)
+let go t =
+  submit_front t (H.load_ops t.img) (fun _ -> ());
+  submit t (H.go_ops t.img.slot_table) (fun _ -> ());
+  if not (run_until_idle t) then failwith "e2e: the load did not finish";
+  let slot () = match t.slot with Some r -> Bits.to_int (Cs.Reg.to_bits r) | None -> 0 in
+  let n = ref 0 in
+  while slot () <> 0 && !n < 16 do
+    ignore (cycle t);
+    incr n
+  done;
+  t.zero <- Some t.cycle
+
+(* ---------------- Host calls (queued) ---------------- *)
+
+let host_ev t op inst name value = Trace.add t.trace (Host { t = now t; op; inst; name; value })
+
+let thread t inst = match H.thread t.img inst with Some th -> th | None -> failwith ("e2e: no thread for " ^ inst)
+
+let start t inst tr =
+  let th = thread t inst in
+  match List.assoc_opt tr th.entries with
+  | None -> failwith ("e2e: no entry " ^ tr)
+  | Some pc -> submit t (H.start_ops ~tid:th.tid ~pc) (fun _ -> host_ev t "start" inst tr "-")
+
+let stop t inst =
+  let th = thread t inst in
+  submit t (H.stop_ops ~tid:th.tid) (fun _ -> host_ev t "stop" inst "-" "-")
+
+let reg t inst name =
+  let th = thread t inst in
+  match List.find_opt (fun (r : H.reg) -> r.r_name = name) th.regs with Some r -> (th, r) | None -> failwith ("e2e: no reg " ^ name)
+
+let write t inst name v =
+  let th, r = reg t inst name in
+  let ops = List.concat (List.map2 (fun off w -> if off >= 0 then [ H.Write (H.data_base + (2 * H.word_addr th off), H.le16 w) ] else []) r.r_offs (H.split r.r_width v)) in
+  submit t ops (fun _ -> host_ev t "write" inst name (Printf.sprintf "%x" v))
+
+(* a read: the value from the words it has in the page (a word in a
+   register or never stored reads 0) *)
+let read t inst name =
+  let th, r = reg t inst name in
+  let ops = List.filter_map (fun off -> if off >= 0 then Some (H.Read (H.data_base + (2 * H.word_addr th off), 2)) else None) r.r_offs in
+  submit t ops (fun res ->
+      let ws = ref (List.map (fun b -> List.hd (H.words16 b)) res) in
+      let words = List.map (fun off -> if off >= 0 then (match !ws with w :: rest -> ws := rest; w | [] -> 0) else 0) r.r_offs in
+      let v = H.join words land if r.r_width >= 62 then -1 else (1 lsl r.r_width) - 1 in
+      host_ev t "read" inst name (Printf.sprintf "%x" v))
+
+let fifo t inst name =
+  let th = thread t inst in
+  match List.find_opt (fun (f : H.fifo) -> f.f_name = name) th.fifos with Some f -> f | None -> failwith ("e2e: no fifo " ^ name)
+
+(* packed FIFOs: the host keeps half a ring word *)
+let half : (string, int) Hashtbl.t = Hashtbl.create 4
+
+let push t inst name v =
+  let f = fifo t inst name in
+  let key = inst ^ "." ^ name in
+  if f.f_packed then (
+    match Hashtbl.find_opt half key with
+    | Some lo ->
+        Hashtbl.remove half key;
+        submit t [ H.Write (H.window f.f_ch, [ lo; v land 255 ]) ] (fun _ -> host_ev t "push" inst name (Printf.sprintf "%x" lo); host_ev t "push" inst name (Printf.sprintf "%x" v))
+    | None -> Hashtbl.replace half key (v land 255))
+  else submit t (H.push_ops f v) (fun _ -> host_ev t "push" inst name (Printf.sprintf "%x" v))
+
+(* a packed FIFO's lone last byte goes as a word of its own *)
+let flush_pushes t =
+  Hashtbl.iter
+    (fun key lo ->
+      match String.split_on_char '.' key with
+      | [ inst; name ] ->
+          let f = fifo t inst name in
+          submit t [ H.Write (H.window f.f_ch, [ lo; 0 ]) ] (fun _ -> host_ev t "push" inst name (Printf.sprintf "%x" lo))
+      | _ -> ())
+    half;
+  Hashtbl.reset half
+
+let pending_pop : (string, int list) Hashtbl.t = Hashtbl.create 4
+
+(* a pop: the count, then the window if a whole value is there *)
+let pop t inst name =
+  let f = fifo t inst name in
+  let key = inst ^ "." ^ name in
+  match Hashtbl.find_opt pending_pop key with
+  | Some (v :: rest) ->
+      (* the high byte of a packed word read earlier *)
+      submit t [] (fun _ -> Hashtbl.replace pending_pop key rest; host_ev t "pop" inst name (Printf.sprintf "%x" v))
+  | _ ->
+      submit t (H.count_ops f) (fun res ->
+          let count = match res with [ b ] -> List.hd (H.words16 b) | _ -> 0 in
+          let need = if f.f_packed then 1 else H.words_of_width f.f_width in
+          if count >= need then
+            submit_front t (H.pop_ops { f with f_width = (if f.f_packed then 16 else f.f_width) }) (fun res ->
+                let ws = match res with [ b ] -> H.words16 b | _ -> [] in
+                if f.f_packed then (
+                  match ws with
+                  | [ w ] ->
+                      Hashtbl.replace pending_pop key [ w lsr 8 ];
+                      host_ev t "pop" inst name (Printf.sprintf "%x" (w land 255))
+                  | _ -> ())
+                else host_ev t "pop" inst name (Printf.sprintf "%x" (H.join ws land if f.f_width >= 62 then -1 else (1 lsl f.f_width) - 1))))
+
+let show_status (running, done_, failed, code) = if failed then Printf.sprintf "failed %d" code else if running then "busy" else if done_ then "done" else "idle"
+
+let status t inst ?(stopped = false) () =
+  let th = thread t inst in
+  submit t (H.status_ops ~tid:th.tid) (fun res ->
+      let s = match res with [ b ] -> show_status (H.status_of b) | _ -> "?" in
+      let s = if s = "idle" && stopped then "stopped" else s in
+      host_ev t "status" inst "-" s)
+
+(* ---------------- ISA conformance probe ---------------- *)
+
+(* Does the chip run ISA A (hw/src/bisa.ml)? A one-thread image: LDI r0,
+   #0x5A5; ST r0, [page + 3]; DONE, encoded by Bisa; after it the data
+   word must be 0x5A5 and the thread done. *)
+let probe prog =
+  let img =
+    {
+      H.board = "isa-probe";
+      prog;
+      data = [ (16, Array.make 16 0) ];
+      slot_table = [| 0; -1; -1; -1; -1; -1; -1; -1 |];
+      threads = [ { tid = 0; inst = "probe"; process = "probe"; page = 1; t_slots = 1; entries = [ ("run", 0) ]; regs = [ { r_name = "w"; r_kind = Result; r_width = 16; r_offs = [ 3 ] } ]; fifos = []; ports = [] } ];
+      chans = [];
+      polys = [];
+      nets = [];
+      gaps = [];
+    }
+  in
+  let t = create img in
+  start t "probe" "run";
+  go t;
+  for _ = 1 to 200 do
+    ignore (cycle t)
+  done;
+  read t "probe" "w";
+  status t "probe" ();
+  ignore (run_until_idle t);
+  let got op = List.find_map (function Trace.Host h when h.op = op -> Some h.value | _ -> None) (Trace.events t.trace) in
+  (Option.value ~default:"?" (got "read"), Option.value ~default:"?" (got "status"))
+
+let isa_probe () =
+  let module B = Js_asic.Bisa in
+  let module A = Js_asic.Bdecode.Asm in
+  (* the harness itself: the same program in bdecode's own encoding must pass *)
+  let own = Array.of_list (A.assemble A.[ ldi 0 0x5A5; st 0 3; done_ ]) in
+  let harness = match probe own with "5a5", "done" -> "host protocol ok (load, start, go, read, status: bdecode-encoded probe passes)" | r, s -> Printf.sprintf "HOST PROTOCOL BROKEN (bdecode-encoded probe: word %s, thread %s)" r s in
+  match probe (Array.map B.encode_a [| B.Ldi { rd = 0; imm = 0x5A5 }; St { rd = 0; off = 3 }; Done |]) with
+  | "5a5", "done" -> Ok ("the chip runs ISA A (Bisa LDI/ST/DONE probe passes); " ^ harness)
+  | r, s -> Error (Printf.sprintf "the chip does not run ISA A: Bisa's LDI r0,#0x5A5; ST r0,[page+3]; DONE left the word %s and the thread %s (the decoder is bdecode.ml's own encoding); %s" r s harness)

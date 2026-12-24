@@ -13,8 +13,10 @@
    and per combo the program bits against the SRAM sizes; -words lists
    an instance's words; -where: each program's words by the construct
    that emitted them; -noopt: without the machine-level clean-up and the
-   outliner (Barrel_opt, Barrel_outline). Exits 1 if an instance does not
-   compile or a word does not encode. *)
+   outliner (Barrel_opt, Barrel_outline); -emit DIR (barrel-a): each
+   board's and combo's program image (hw/src/bhost.ml) as DIR/<name>.img
+   and the fit table (Barrel_image.emit_all). Exits 1 if an instance does
+   not compile or a word does not encode. *)
 open Jscompile
 module I = Js_asic.Isa
 module C = Code
@@ -25,6 +27,7 @@ let kind_name = function C.Run_step -> "step" | C.Setup -> "setup" | C.Frame_wor
 
 let () =
   let verbose = ref false and where = ref false in
+  let emit = ref None in
   let quiet = ref false and words_of = ref [] and image_of = ref [] and boards = ref [] and target = ref "engine" in
   let rec args = function
     | "-q" :: r ->
@@ -45,6 +48,9 @@ let () =
     | "-noopt" :: r ->
         Barrel_lower.optimize := false;
         args r
+    | "-emit" :: d :: r ->
+        emit := Some d;
+        args r
     | "-target" :: t :: r ->
         target := t;
         args r
@@ -59,8 +65,11 @@ let () =
   | "engine" -> ()
   | ("barrel-a" | "barrel-b") as t ->
       let isa = if t = "barrel-a" then Barrel.A else Barrel.B in
-      let insts = List.concat_map (fun (name, p) -> Barrel.compile_program name (Protodsl.Proto.ir p)) selected in
+      let progs = List.map (fun (name, p) -> (name, Protodsl.Proto.ir p)) selected in
+      let compiled = List.map (fun (name, ir) -> (name, ir, Barrel.compile_program name ir)) progs in
+      let insts = List.concat_map (fun (_, _, l) -> l) compiled in
       Barrel.report ~words_of:!words_of ~verbose:(not !quiet && !verbose) ~where:!where isa insts;
+      Option.iter (fun dir -> if isa = Barrel.A then Barrel_image.emit_all ~dir compiled) !emit;
       if List.exists (fun (i : Barrel.inst) -> i.error <> None || i.roundtrip <> []) insts then exit 1;
       exit 0
   | t ->

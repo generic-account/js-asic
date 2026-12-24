@@ -85,6 +85,7 @@ type st = {
   mutable ons : int; (* armed ~on entries now *)
   mutable max_ons : int;
   mutable tables : int; (* LDX table words in the data page *)
+  mutable table_data : (int * int list) list; (* the image's: (offset, words), reversed *)
   (* timing *)
   mutable acc : B.op list; (* reversed *)
   mutable cur : xfer option;
@@ -488,6 +489,7 @@ and mux st ?dst s cases width =
     let r, own = reg_of st (List.hd vs.ws) in
     let d = dst_or_alloc st dst in
     emit st (Ldx { rd = d; ra = r; off = 0x200 + st.tables });
+    st.table_data <- (st.tables, List.map (fun (c : expr) -> match c.e with Const b -> int_of_string ("0b" ^ b) land 0xFFFF | _ -> 0) cases) :: st.table_data;
     st.tables <- st.tables + n;
     if own then release st r;
     release_ws st vs.ws;
@@ -3178,6 +3180,7 @@ type result = {
   polys : (int * int) list;
   promoted : int;
   issues : string list;
+  layout : Barrel_layout.t; (* for the image (barrel_image.ml) *)
 }
 
 (* var words by use, for promotion *)
@@ -3207,7 +3210,7 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
     inst.pins;
   let st =
     { c = C.create (); inst; homes; promoted = regs; page = 0; free = List.filter (fun r -> not (List.mem r regs)) [ 0; 1; 2; 3; 4; 5; 6; 7 ]; in_use = []; pins; ports = [];
-      clocks = []; watches = []; sflags = []; chans = []; polys = []; ons = 0; max_ons = 0; tables = 0; acc = []; cur = None; last_line = None; xfers = []; softs = [];
+      clocks = []; watches = []; sflags = []; chans = []; polys = []; ons = 0; max_ons = 0; tables = 0; table_data = []; acc = []; cur = None; last_line = None; xfers = []; softs = [];
       pending_subs = []; issues = []; states = []; machine_ports = []; fails = 0; cat = "state machines"; attr = []; elses = []; in_sub = false; timed_ops = []; split = None; drain = None }
   in
   let entries =
@@ -3263,4 +3266,19 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
     polys = st.polys;
     promoted = List.length regs;
     issues = st.issues;
+    layout =
+      (let ids s = if s = "-" then [] else List.map int_of_string (String.split_on_char ',' s) in
+       let pin id = Hashtbl.find_opt st.pins id in
+       {
+         Barrel_layout.homes = Hashtbl.fold (fun k h acc -> (k, match h with Hreg r -> Barrel_layout.Reg r | Hpage o -> Page o) :: acc) st.homes [];
+         chans = st.chans;
+         ports =
+           List.map
+             (fun (key, _) ->
+               match String.split_on_char '/' key with
+               | [ tx; rx; ck ] -> (List.filter_map pin (ids tx), List.filter_map pin (ids rx), (match ids ck with [ c ] -> pin c | _ -> None))
+               | _ -> ([], [], None))
+             st.ports;
+         tables = List.rev st.table_data;
+       });
   }

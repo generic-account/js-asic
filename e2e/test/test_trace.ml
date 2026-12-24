@@ -1,0 +1,61 @@
+(* The fixed interfaces' own checks: the trace comparator (dsl/src/
+   trace.ml) on hand-made traces, and the image text form (hw/src/
+   bhost.ml) read back to itself for every image in the directories given.
+   test_trace.exe [IMAGE_DIR ...]; exits 1 on a failure. *)
+open Protodsl
+module T = Trace
+
+let fails = ref 0
+
+let check name ok =
+  Printf.printf "  %s %s\n" (if ok then "ok  " else "FAIL") name;
+  if not ok then incr fails
+
+let pin t pin level = T.Pin { t; pin; level; oe = true }
+let host t op value = T.Host { t; op; inst = "x"; name = "f"; value }
+
+let tr ?(timed = true) evs =
+  let x = T.create ~timed () in
+  List.iter (T.add x) evs;
+  x
+
+(* a UART-like line on uo0 (pin 8): bit time 20 *)
+let tol _ = { T.edge = 2; gap = 60; start = 64 }
+let frame at = [ pin at 8 false; pin (at + 20) 8 true; pin (at + 60) 8 false; pin (at + 80) 8 true ]
+let same a b = T.compare ~tol (tr a) (tr b) = None
+
+let () =
+  print_endline "trace comparator";
+  let a = frame 10 @ frame 300 in
+  check "identical" (same a a);
+  check "shifted start within tolerance" (same a (frame 40 @ frame 330));
+  check "gap between frames stretched" (same a (frame 10 @ frame 500));
+  check "edge inside a frame off by 1 (tolerance 2)" (same a ([ pin 10 8 false; pin 31 8 true; pin 70 8 false; pin 90 8 true ] @ frame 300));
+  (match T.compare ~tol (tr a) (tr ([ pin 10 8 false; pin 35 8 true; pin 70 8 false; pin 90 8 true ] @ frame 300)) with
+  | Some d -> check ("edge off by 5 named: " ^ T.show_div d) (d.where = "uo0" && d.index = 1)
+  | None -> check "edge off by 5 found" false);
+  (match T.compare ~tol (tr a) (tr (frame 10)) with Some d -> check ("missing frame: " ^ T.show_div d) (d.index = 4) | None -> check "missing frame found" false);
+  check "start too late" (not (same a (frame 200 @ frame 500)));
+  check "host pops equal" (same [ host 5 "pop" "5a" ] [ host 900 "pop" "5a" ]);
+  check "host pop differs" (not (same [ host 5 "pop" "5a" ] [ host 900 "pop" "5b" ]));
+  check "a fault fails" (not (same a (a @ [ T.Fault { t = 3; what = "port 8 underrun" } ])));
+  check "untimed: order only" (T.compare (tr ~timed:false a) (tr ~timed:false (frame 1 @ frame 2)) = None);
+  let x = tr (a @ [ host 7 "push" "3"; T.Fault { t = 9; what = "late port" } ]) in
+  check "text form round trip" (T.to_string (T.of_string (T.to_string x)) = T.to_string x);
+  let isa = Jscompile.Barrel_trace.of_log ~inst:"t" "out0/8=90/1;push1=3;done" in
+  check "ISA log as an untimed trace" (List.length (T.events isa) = 3 && not isa.timed && T.compare isa isa = None);
+  (* images *)
+  let dirs = List.tl (Array.to_list Sys.argv) in
+  List.iter
+    (fun d ->
+      let imgs = Sys.readdir d |> Array.to_list |> List.filter (fun f -> Filename.check_suffix f ".img") |> List.sort compare in
+      let bad =
+        List.filter
+          (fun f ->
+            let s = In_channel.with_open_text (Filename.concat d f) In_channel.input_all in
+            match Js_asic.Bhost.to_string (Js_asic.Bhost.of_string s) = s with ok -> not ok | exception _ -> true)
+          imgs
+      in
+      check (Printf.sprintf "%d images in %s read back to themselves%s" (List.length imgs) d (if bad = [] then "" else ": not " ^ String.concat " " bad)) (bad = []))
+    dirs;
+  if !fails > 0 then (Printf.printf "%d failure(s)\n" !fails; exit 1) else print_endline "all ok"

@@ -1,0 +1,297 @@
+(* Program image and host protocol of the barrel chip (bchip.ml).
+   Interface version [version] = 1. The owner of both: this file. Writers:
+   compile/barrel_image.ml (jsc -target barrel-a -emit DIR). Readers: the
+   e2e harness (e2e/), a board-side host driver.
+
+   ==== 1. The image ====
+   What a host loads into the chip to run one board (or combo):
+     prog        program SRAM words from address 0 (ISA A, hw/src/bisa.ml;
+                 at most 2^Barrel.prog_abits)
+     data        data SRAM initial words, (word address, words) runs: the
+                 pages' initial values and the LDX tables
+     slots       the slot table: 8 entries, a thread or -1
+     threads     per thread: its instance, data page (LD/ST base = 16 x
+                 page), transaction entry PCs, host-visible words (params,
+                 results, vars: each 16-bit word's page offset, low word
+                 first), host FIFOs (chip channel, width, direction), and
+                 its port binding (the ISA's thread port k -> chip ports)
+     chans       the chip channels' rings: (channel, SRAM base, size)
+     polys       the CRC table: entries 0..3, (width, poly MSB-aligned as
+                 given by the IR)
+     nets        net k -> chip port (the pin it watches)
+   Chip ports (bchip.ml): 0..7 = uio[0..7], 8..14 = uo[0..6], 15..19 =
+   ui[0..4]; ui[5..7] and uo[7] are the host SPI. [port_of_phys] maps the
+   IR's pin index (ui 0..7 = 0..7, uo = 8..15, uio = 16..23).
+
+   Text form ([to_string] / [of_string]): one record per line, fields
+   separated by spaces, numbers in decimal unless noted:
+     js-asic-image <version>
+     board <name>
+     prog <addr> <hex32> ...          (up to 8 words a line)
+     data <addr> <hex16> ...
+     slots <e0> .. <e7>               (- for none)
+     poly <k> <width> <hex poly>
+     net <k> <chip port>
+     chan <ch> <base> <size>
+     thread <tid> <instance> <process> <page> <slots>
+     entry <tid> <transaction> <pc>
+     reg <tid> <param|result|var> <name> <width> <off0>,<off1>,...
+     fifo <tid> <name> <ch> <width> <depth> <to_host|from_host> <packed|plain>
+     port <tid> <k> <chip port>,...
+     gap <text>                       (what the image lacks, see 3)
+   Unknown record kinds are an error; a reader of version v accepts only v.
+
+   ==== 2. The host protocol (over the SPI of host_spi.ml) ====
+   Frames: mode 0, [cmd, addr_hi, addr_lo] then bytes (host_spi.ml;
+   Host_spi_model builds the bits). Every operation below is a list of
+   frames ([op]): Write (addr, bytes) or Read (addr, n); the register map
+   is barrel.ml's, bchan.ml's and bchip.ml's.
+     load        program words: 0x0000 + 4a, 4 bytes little endian (byte 3
+                 commits; the word goes in at the first cycle with no
+                 issue: the loader writes the program before any thread runs);
+                 data words: 0x2000 + 2w, low byte then high (the high
+                 byte writes); rings: 0x3100 + 8ch (base, size, 16 bits
+                 each, little endian: writing them empties the ring); CRC
+                 table: 0x3050 + 4k (4 bytes, little endian); pages: 0x3040
+                 + t; nets: 0x3200 + k
+     start       0x3010 + 4t <- PC low, 0x3011 + 4t <- PC high: thread t
+                 runs from PC (sets running, clears done / failed / ~on)
+     go          the slot table: 0x3000..0x3003 (entry = 8 | thread, two a
+                 byte, low nibble first), then 0x3004 <- 1: applied whole at
+                 the next slot-0 cycle. Threads started while the table is
+                 empty do not issue, so start-all-then-go starts every thread
+                 in the same cycle: the loader's order is load, start ..., go.
+     stop        0x3012 + 4t <- 0
+     status      read 0x3010 + 4t: bit 0 running, 1 done, 2 failed; 0x3011 +
+                 4t: the FAIL code
+     write/read  a param / result / var word: data SRAM word 16 page + off
+                 (0x2000 + 2w, 2 bytes)
+     push        from_host FIFO: the channel window 0x4000 + 0x100 ch, 2
+                 bytes a 16-bit ring word (low, high: the high byte pushes);
+                 a value of w bits is ceil(w/16) ring words, low word first;
+                 a packed FIFO (w <= 8, its code moves pairs) holds two
+                 values a ring word, the first in the low byte.
+                 The host checks room first (count, 0x3104 + 8ch, against
+                 the ring size): a push into a full ring is dropped
+     pop         to_host FIFO: count (0x3104 + 8ch); if >= the value's ring
+                 words, read 2 bytes per word from the window (the odd byte
+                 pops)
+   Times: a frame of n bytes takes 8 n + 3 SPI clocks + framing; the
+   harness runs SPI at 4 chip cycles per clock (15 MHz at 60 MHz).
+
+   ==== 3. Gaps (version 1) ====
+   The image records what the compiler gives; the builder adds a gap line
+   for what the chip v1 cannot take yet:
+   - port binding: ISA A's port field is a thread port (0..7) for a line
+     (tx, rx and clock pins together); bchip's decoder (bdecode.ml) takes a
+     chip port per pin. No register maps one to the other;
+   - watch slots: the compiler names them by condition; no configuration is
+     emitted and the chip has none to load;
+   - copies (Ir.copy): bchip has no copy path. *)
+
+let version = 1
+
+(* ---------------- Image ---------------- *)
+
+type reg_kind = Param | Result | Var
+
+type reg = { r_name : string; r_kind : reg_kind; r_width : int; r_offs : int list (* page offset of each 16-bit word, low first *) }
+type fifo = { f_name : string; f_ch : int; f_width : int; f_depth : int; f_to_host : bool; f_packed : bool (* two values a ring word *) }
+
+type thread = {
+  tid : int;
+  inst : string;
+  process : string;
+  page : int;
+  t_slots : int;
+  entries : (string * int) list;
+  regs : reg list;
+  fifos : fifo list;
+  ports : (int * int list) list; (* thread port k -> chip ports *)
+}
+
+type chan = { ch : int; base : int; size : int }
+
+type image = {
+  board : string;
+  prog : int array;
+  data : (int * int array) list;
+  slot_table : int array; (* 8 *)
+  threads : thread list;
+  chans : chan list;
+  polys : (int * int) list; (* entry k = List.nth *)
+  nets : int list;
+  gaps : string list;
+}
+
+let words_of_width w = (w + 15) / 16
+let page_words = 16
+
+(* the IR's pin index (ui 0..7, uo 8..15, uio 16..23) -> chip port *)
+let port_of_phys i = if i >= 16 then Some (i - 16) else if i >= 8 then (if i - 8 < 7 then Some (8 + (i - 8)) else None) else if i < 5 then Some (15 + i) else None
+
+let phys_of_port p = if p < 8 then 16 + p else if p < 15 then 8 + (p - 8) else p - 15
+
+let thread img name = List.find_opt (fun t -> t.inst = name) img.threads
+
+(* ---------------- Text form ---------------- *)
+
+let kind_name = function Param -> "param" | Result -> "result" | Var -> "var"
+let kind_of = function "param" -> Param | "result" -> Result | "var" -> Var | s -> failwith ("Bhost: reg kind " ^ s)
+
+let to_string img =
+  let b = Buffer.create 4096 in
+  let pr fmt = Printf.bprintf b fmt in
+  pr "js-asic-image %d\n" version;
+  pr "board %s\n" (String.map (fun c -> if c = ' ' then '_' else c) img.board);
+  let runs tag fmt (a0 : int) (ws : int array) =
+    Array.iteri
+      (fun i w ->
+        if i mod 8 = 0 then (if i > 0 then pr "\n"; pr "%s %d" tag (a0 + i));
+        pr " %s" (fmt w))
+      ws;
+    if Array.length ws > 0 then pr "\n"
+  in
+  runs "prog" (Printf.sprintf "%08x") 0 img.prog;
+  List.iter (fun (a, ws) -> runs "data" (Printf.sprintf "%04x") a ws) img.data;
+  pr "slots %s\n" (String.concat " " (Array.to_list (Array.map (fun e -> if e < 0 then "-" else string_of_int e) img.slot_table)));
+  List.iteri (fun k (w, p) -> pr "poly %d %d %x\n" k w p) img.polys;
+  List.iteri (fun k p -> pr "net %d %d\n" k p) img.nets;
+  List.iter (fun c -> pr "chan %d %d %d\n" c.ch c.base c.size) img.chans;
+  List.iter
+    (fun t ->
+      pr "thread %d %s %s %d %d\n" t.tid t.inst t.process t.page t.t_slots;
+      List.iter (fun (n, pc) -> pr "entry %d %s %d\n" t.tid n pc) t.entries;
+      List.iter (fun r -> pr "reg %d %s %s %d %s\n" t.tid (kind_name r.r_kind) r.r_name r.r_width (String.concat "," (List.map string_of_int r.r_offs))) t.regs;
+      List.iter (fun f -> pr "fifo %d %s %d %d %d %s %s\n" t.tid f.f_name f.f_ch f.f_width f.f_depth (if f.f_to_host then "to_host" else "from_host") (if f.f_packed then "packed" else "plain")) t.fifos;
+      List.iter (fun (k, ps) -> pr "port %d %d %s\n" t.tid k (String.concat "," (List.map string_of_int ps))) t.ports)
+    img.threads;
+  List.iter (fun g -> pr "gap %s\n" g) img.gaps;
+  Buffer.contents b
+
+let of_string s =
+  let lines = String.split_on_char '\n' s |> List.filter (fun l -> String.trim l <> "") in
+  let words l = String.split_on_char ' ' (String.trim l) |> List.filter (( <> ) "") in
+  let ints l = List.map int_of_string l in
+  let csv s = if s = "" then [] else ints (String.split_on_char ',' s) in
+  let hex h = int_of_string ("0x" ^ h) in
+  (match lines with
+  | l :: _ -> (match words l with [ "js-asic-image"; v ] when int_of_string v = version -> () | _ -> failwith "Bhost.of_string: not a version-1 image")
+  | [] -> failwith "Bhost.of_string: empty");
+  let board = ref "" and prog = Hashtbl.create 1024 and data = ref [] and slots = ref (Array.make 8 (-1)) in
+  let polys = ref [] and nets = ref [] and chans = ref [] and threads = ref [] and gaps = ref [] in
+  let upd tid f = threads := List.map (fun t -> if t.tid = tid then f t else t) !threads in
+  List.iteri
+    (fun i l ->
+      if i > 0 then
+        match words l with
+        | [ "board"; b ] -> board := b
+        | "prog" :: a :: ws -> List.iteri (fun j w -> Hashtbl.replace prog (int_of_string a + j) (hex w)) ws
+        | "data" :: a :: ws -> data := (int_of_string a, Array.of_list (List.map hex ws)) :: !data
+        | "slots" :: es -> slots := Array.of_list (List.map (fun e -> if e = "-" then -1 else int_of_string e) es)
+        | [ "poly"; _; w; p ] -> polys := (int_of_string w, hex p) :: !polys
+        | [ "net"; _; p ] -> nets := int_of_string p :: !nets
+        | [ "chan"; c; b; z ] -> chans := { ch = int_of_string c; base = int_of_string b; size = int_of_string z } :: !chans
+        | [ "thread"; t; inst; process; page; sl ] ->
+            threads := !threads @ [ { tid = int_of_string t; inst; process; page = int_of_string page; t_slots = int_of_string sl; entries = []; regs = []; fifos = []; ports = [] } ]
+        | [ "entry"; t; n; pc ] -> upd (int_of_string t) (fun x -> { x with entries = x.entries @ [ (n, int_of_string pc) ] })
+        | [ "reg"; t; k; n; w; offs ] -> upd (int_of_string t) (fun x -> { x with regs = x.regs @ [ { r_name = n; r_kind = kind_of k; r_width = int_of_string w; r_offs = csv offs } ] })
+        | [ "reg"; t; k; n; w ] -> upd (int_of_string t) (fun x -> { x with regs = x.regs @ [ { r_name = n; r_kind = kind_of k; r_width = int_of_string w; r_offs = [] } ] })
+        | [ "fifo"; t; n; c; w; d; dir; pk ] ->
+            upd (int_of_string t) (fun x ->
+                { x with fifos = x.fifos @ [ { f_name = n; f_ch = int_of_string c; f_width = int_of_string w; f_depth = int_of_string d; f_to_host = dir = "to_host"; f_packed = pk = "packed" } ] })
+        | [ "port"; t; k; ps ] -> upd (int_of_string t) (fun x -> { x with ports = x.ports @ [ (int_of_string k, csv ps) ] })
+        | "gap" :: rest -> gaps := String.concat " " rest :: !gaps
+        | _ -> failwith ("Bhost.of_string: line " ^ string_of_int (i + 1) ^ ": " ^ l))
+    lines;
+  let n = Hashtbl.fold (fun a _ m -> max m (a + 1)) prog 0 in
+  {
+    board = !board;
+    prog = Array.init n (fun a -> Option.value ~default:0 (Hashtbl.find_opt prog a));
+    data = List.rev !data;
+    slot_table = !slots;
+    threads = !threads;
+    chans = List.rev !chans;
+    polys = List.rev !polys;
+    nets = List.rev !nets;
+    gaps = List.rev !gaps;
+  }
+
+(* ---------------- Host protocol ---------------- *)
+
+type op = Write of int * int list | Read of int * int
+
+let prog_base = 0x0000
+let data_base = 0x2000
+let slots_addr = 0x3000
+let commit_addr = 0x3004
+let thread_addr t = 0x3010 + (4 * t)
+let page_addr t = 0x3040 + t
+let poly_addr k = 0x3050 + (4 * k)
+let chan_addr ch = 0x3100 + (8 * ch)
+let count_addr ch = chan_addr ch + 4
+let net_addr k = 0x3200 + k
+let window ch = 0x4000 + (0x100 * ch)
+let le16 x = [ x land 255; (x lsr 8) land 255 ]
+let le32 x = le16 (x land 0xffff) @ le16 ((x lsr 16) land 0xffff)
+
+(* program in bursts of [burst] words (a burst is one frame; auto increment) *)
+let burst = 32
+
+let chunked n l =
+  let rec go acc cur k = function
+    | [] -> List.rev (if cur = [] then acc else List.rev cur :: acc)
+    | x :: r -> if k = n then go (List.rev cur :: acc) [ x ] 1 r else go acc (x :: cur) (k + 1) r
+  in
+  go [] [] 0 l
+
+let load_ops img =
+  let prog =
+    chunked burst (Array.to_list (Array.mapi (fun a w -> (a, w)) img.prog))
+    |> List.map (function (a, _) :: _ as ws -> Write (prog_base + (4 * a), List.concat_map (fun (_, w) -> le32 w) ws) | [] -> assert false)
+  in
+  let data =
+    List.concat_map
+      (fun (a, ws) ->
+        chunked burst (Array.to_list (Array.mapi (fun i w -> (a + i, w)) ws))
+        |> List.map (function (a, _) :: _ as ws -> Write (data_base + (2 * a), List.concat_map (fun (_, w) -> le16 w) ws) | [] -> assert false))
+      img.data
+  in
+  let chans = List.map (fun c -> Write (chan_addr c.ch, le16 c.base @ le16 c.size)) img.chans in
+  let polys = List.mapi (fun k (_, p) -> Write (poly_addr k, le32 p)) img.polys in
+  let pages = List.map (fun t -> Write (page_addr t.tid, [ t.page ])) img.threads in
+  let nets = List.mapi (fun k p -> Write (net_addr k, [ p ])) img.nets in
+  prog @ data @ chans @ polys @ pages @ nets
+
+let start_ops ~tid ~pc = [ Write (thread_addr tid, [ pc land 255; (pc lsr 8) land 255 ]) ]
+let stop_ops ~tid = [ Write (thread_addr tid + 2, [ 0 ]) ]
+
+let go_ops table =
+  let nib e = if e < 0 then 0 else 8 lor e in
+  let bytes = List.init 4 (fun k -> nib table.(2 * k) lor (nib table.((2 * k) + 1) lsl 4)) in
+  [ Write (slots_addr, bytes); Write (commit_addr, [ 1 ]) ]
+
+let status_ops ~tid = [ Read (thread_addr tid, 2) ]
+
+(* status bytes -> running, done, failed, code *)
+let status_of = function
+  | s :: code :: _ -> (s land 1 <> 0, s land 2 <> 0, s land 4 <> 0, code)
+  | _ -> invalid_arg "Bhost.status_of"
+
+let word_addr t off = (page_words * t.page) + off
+
+(* a value of [r_width] bits -> its words, low first *)
+let split w v = List.init (words_of_width w) (fun k -> (v lsr (16 * k)) land 0xffff)
+let join ws = List.fold_left (fun (acc, k) w -> (acc lor (w lsl (16 * k)), k + 1)) (0, 0) ws |> fst
+
+let write_reg_ops t r v = List.map2 (fun off w -> Write (data_base + (2 * word_addr t off), le16 w)) r.r_offs (split r.r_width v)
+let read_reg_ops t r = List.map (fun off -> Read (data_base + (2 * word_addr t off), 2)) r.r_offs
+let count_ops f = [ Read (count_addr f.f_ch, 2) ]
+let push_ops f v = [ Write (window f.f_ch, List.concat_map le16 (split f.f_width v)) ]
+let pop_ops f = [ Read (window f.f_ch, 2 * words_of_width f.f_width) ]
+let words16 bytes =
+  let rec go = function lo :: hi :: r -> (lo lor (hi lsl 8)) :: go r | _ -> [] in
+  go bytes
+
+(* SPI bits of a frame (Host_spi_model) *)
+let bits = function Write (a, bs) -> Host_spi_model.write a bs | Read (a, n) -> Host_spi_model.read a n
