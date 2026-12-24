@@ -9,8 +9,8 @@ if ! command -v opam >/dev/null; then
   curl -fsSL -o "$E/bin/opam" https://github.com/ocaml/opam/releases/download/2.3.0/opam-2.3.0-x86_64-linux
   chmod +x "$E/bin/opam"
 fi
-if ! command -v bwrap >/dev/null || ! dpkg -s libgmp-dev >/dev/null 2>&1; then
-  (sudo -n apt-get update -qq && sudo -n apt-get install -y -qq libgmp-dev bubblewrap pkg-config m4) || (apt-get update -qq && apt-get install -y -qq libgmp-dev bubblewrap pkg-config m4) || true
+if ! command -v bwrap >/dev/null || ! command -v unzip >/dev/null || ! dpkg -s libgmp-dev >/dev/null 2>&1; then
+  (sudo -n apt-get update -qq && sudo -n apt-get install -y -qq libgmp-dev bubblewrap pkg-config m4 unzip build-essential git rsync curl) || (apt-get update -qq && apt-get install -y -qq libgmp-dev bubblewrap pkg-config m4 unzip build-essential git rsync curl) || true
 fi
 export OPAMROOT="$E/opam" OPAMYES=1 OPAMCOLOR=never
 if [ ! -f "$E/opam/.ready" ]; then
