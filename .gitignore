@@ -13,17 +13,7 @@ test/results.xml
 test/gate_level_netlist.v
 _build
 .venv
-formal/js_asic/
-formal/host_spi/
-formal/fifo/
-formal/crc/
-formal/pin_share/
+formal/*/
 # written by hw/bin/gen.ml (make gen)
 formal/*_props.v
 formal/harness_*.sv
-formal/channel/
-formal/channel_wide/
-formal/core/
-formal/bit_unit/
-formal/barrel/
-formal/bchan/
