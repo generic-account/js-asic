@@ -28,6 +28,7 @@ let props : (string * (module Props)) list =
   ; "bit_unit", (module Js_asic.Bit_unit_props)
   ; "barrel", (module Js_asic.Barrel_props)
   ; "bchan", (module Js_asic.Bchan_props)
+  ; "tport", (module Js_asic.Tport_props)
   ]
 ;;
 

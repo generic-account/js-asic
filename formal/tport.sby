@@ -1,0 +1,16 @@
+# Properties of hw/src/tport.ml (see hw/src/tport_props.ml).
+# tport_props.v and harness_tport.sv are written by hw/bin/gen.ml (make gen).
+[options]
+mode prove
+
+[engines]
+smtbmc bitwuzla
+
+[script]
+read -formal tport_props.v
+read -formal harness_tport.sv
+prep -top harness_tport
+
+[files]
+tport_props.v
+harness_tport.sv
