@@ -2,6 +2,7 @@
    the SPI pins only; programs are hand-assembled (Bdecode.Asm). *)
 open! Base
 open Hardcaml
+module Engine = Js_asic.Barrel
 module B = Js_asic.Bchip
 module Sim = Cyclesim.With_interface (B.I) (B.O)
 module Spi = Js_asic.Host_spi_model
@@ -235,9 +236,11 @@ let%expect_test "a thread owning all 8 slots" =
   slots t (List.init 8 ~f:(fun _ -> 0));
   start t 0 0;
   ignore (wait_done t 0 : int);
-  (* 9 instructions from TIME to TIME at one issue per 4 cycles *)
-  Stdio.printf "%s\n" (hex (mem t 0 6));
-  [%expect {| 0010 0015 0025 0010 0010 0024 |}]
+  (* B waits one extra cycle for the first ADD (LDI two slots
+     earlier), then two extra cycles on each of seven RAW edges. *)
+  let delta = match Engine.variant with A -> 36 | B -> 24 | C -> 9 in
+  [%test_result: int list] (mem t 0 6) ~expect:[16;21;37;16;16;delta];
+  [%expect {| |}]
 ;;
 
 let%expect_test "FIFO host to thread and back" =
@@ -621,10 +624,7 @@ let%expect_test "WAIT on T and an ~on vector" =
   [%expect {| 0008 0004 |}]
 ;;
 
-(* The issue rule (barrel.ml): a thread issues in its slot iff its last
-   issue was >= 4 cycles earlier. TIME to TIME across 12 instructions,
-   against that rule from the first TIME's issue cycle (slot = time mod 8,
-   F = X - 2). *)
+(* TIME in X is two clocks after its slot. *)
 let%expect_test "issue timing follows the slot rule for any table" =
   let tables =
     [ [ 0 ]; [ 0; 1 ]; [ 0; 2 ]; [ 0; 4 ]; [ 0; 3; 5 ]; [ 1; 2; 3 ]; List.init 8 ~f:Fn.id; [ 7 ] ]
@@ -632,7 +632,7 @@ let%expect_test "issue timing follows the slot rule for any table" =
   List.iter tables ~f:(fun owned ->
     let t = create () in
     let prog =
-      A.([ time 6 ] @ List.init 12 ~f:(fun _ -> add 0 0 0) @ [ time 7; st 6 0; st 7 1; done_ ])
+      A.([ time 6 ] @ List.init 12 ~f:(fun _ -> nop) @ [ time 7; st 6 0; st 7 1; done_ ])
     in
     load t ~org:0 prog;
     slots t (List.init 8 ~f:(fun s -> if List.mem owned s ~equal:Int.equal then 2 else -1));
@@ -644,25 +644,323 @@ let%expect_test "issue timing follows the slot rule for any table" =
       let rec next c last n =
         if n = 0
         then last
-        else if c - last >= 4 && List.mem owned (c % 8) ~equal:Int.equal
+        else if c - last >= (match Engine.variant with A -> 4 | B | C -> 1) && List.mem owned (c % 8) ~equal:Int.equal
         then next (c + 1) c (n - 1)
         else next (c + 1) last n
       in
       let model = next (c0 + 1) c0 13 - c0 in
-      Stdio.printf
-        "slots %-16s %3d cycles, model %3d\n"
-        (String.concat ~sep:"," (List.map owned ~f:Int.to_string))
-        ((t7 - t6) land 0xffff)
-        model
+      [%test_result: int] ((t7 - t6) land 0xffff) ~expect:model
     | _ -> assert false);
+  [%expect {| |}]
+;;
+
+
+(* ------------------------------------------------------------------ *)
+(* The issue rule, instruction by instruction (docs/barrel-rtl.md "Slots
+   and hazards"), modelled here from the ISA's meaning of each op, not
+   from barrel.ml's Hz. A probe records every instruction that reaches X
+   (its thread, PC, cycle); the model predicts each issue (F = X - 2) from
+   the ones before and the thread's slots:
+     A    the next owned slot >= the previous issue + 4;
+     B/C  the next owned slot >= the previous issue + 1 and >= issue(j) +
+          sep(j, i) for each older j: 3 after a control op; a read of a
+          word j writes: B 3, C 2 if j's result is late (LD, LDX, POP,
+          CRC) else 1; a port user after a port op: 2. *)
+
+type fact =
+  { src : int list
+  ; dst : int list
+  ; late : bool
+  ; port_op : bool
+  ; port_user : bool
+  ; ctrl : bool
+  }
+
+let fact ?(src = []) ?(dst = []) ?(late = false) ?(port_op = false) ?(port_user = false) ?(ctrl = false) () =
+  { src; dst; late; port_op; port_user; ctrl }
+;;
+
+let sep (j : fact) (i : fact) =
+  let raw = List.exists i.src ~f:(fun r -> List.mem j.dst r ~equal:Int.equal) in
+  List.reduce_exn
+    ~f:Int.max
+    [ 1
+    ; (if j.ctrl then 3 else 1)
+    ; (if raw
+       then (
+         match Engine.variant with
+         | A | B -> 3
+         | C -> if j.late then 2 else 1)
+       else 1)
+    ; (if j.port_op && i.port_user then 2 else 1)
+    ]
+;;
+
+(* issues predicted for a thread's executed facts, from the first issue;
+   slot numbers: cycle c is slot c mod 8 *)
+let predict ~owned (seq : fact list) first =
+  let own c = List.mem owned (c % 8) ~equal:Int.equal in
+  let rec slot c = if own c then c else slot (c + 1) in
+  let a = Array.of_list seq in
+  let iss = Array.create ~len:(Array.length a) first in
+  for i = 1 to Array.length a - 1 do
+    let lower =
+      match Engine.variant with
+      | A -> iss.(i - 1) + 4
+      | B | C ->
+        let m = ref (iss.(i - 1) + 1) in
+        for j = Int.max 0 (i - 3) to i - 1 do
+          m := Int.max !m (iss.(j) + sep a.(j) a.(i))
+        done;
+        !m
+    in
+    iss.(i) <- slot lower
+  done;
+  Array.to_list iss
+;;
+
+(* record (thread, pc, F slot-cycle) of every instruction X takes; the
+   F cycle is counted so that its value mod 8 is its slot *)
+let probe_x t =
+  let reg n = Option.value_exn (Cyclesim.lookup_reg_by_name t.sim n) in
+  let vx = reg "sched_vx"
+  and tid = reg "sched_tidx"
+  and pcx = reg "pcx"
+  and slot = reg "slot_ctr" in
+  let v r = Bits.to_int (Cyclesim.Reg.to_bits r) in
+  let log = ref [] in
+  t.probe
+  <- (fun () ->
+       (* the registers now hold the next cycle's state *)
+       let c = t.cycles + 1 in
+       let phase = (v slot - c) % 8 in
+       if v vx = 1 then log := (v tid, v pcx, c - 2 + phase) :: !log);
+  fun () -> List.rev !log
+;;
+
+(* a random op over r0..r6 (r7: the loop counter); [lbl]: a forward label *)
+let rand_op rng ~lbl =
+  let n k = Random.State.int rng k in
+  let r () = n 7 in
+  match n 21 with
+  | 0 | 1 ->
+    let d = r ()
+    and a = r ()
+    and b = r () in
+    let op =
+      List.nth_exn
+        Js_asic.Bdecode.Op.[ add; addc; sub; subc; and_; or_; xor; andn; shl; shr; sar; sel ]
+        (n 12)
+    in
+    A.alu op d a b, fact ~src:[ a; b ] ~dst:[ d ] ()
+  | 2 ->
+    let d = r ()
+    and a = r () in
+    A.addi d a (n 0x10000), fact ~src:[ a ] ~dst:[ d ] ()
+  | 3 ->
+    let d = r () in
+    A.ldi d (n 0x10000), fact ~dst:[ d ] ()
+  | 4 ->
+    let d = r ()
+    and b = r () in
+    A.mov d b, fact ~src:[ b ] ~dst:[ d ] ()
+  | 5 | 6 ->
+    let d = r () in
+    A.ld d (n 16), fact ~dst:[ d ] ~late:true ()
+  | 7 ->
+    let d = r () in
+    A.st d (7 + n 9), fact ~src:[ d ] ()
+  | 8 | 9 ->
+    let p = 2 * n 3
+    and b = r () in
+    ( A.crc ~n:(1 + n 8) ~lsb:(n 2 = 0) ~hi:(n 2 = 0) ~poly:(n 4) p b
+    , fact ~src:[ p; p + 1; b ] ~dst:[ p; p + 1 ] ~late:true () )
+  | 10 ->
+    let d = r ()
+    and a = r () in
+    A.ext d a ~pos:(n 16) ~len:(1 + n 16), fact ~src:[ a ] ~dst:[ d ] ()
+  | 11 ->
+    let d = r ()
+    and b = r () in
+    A.ins d b ~pos:(n 16) ~len:(1 + n 16), fact ~src:[ d; b ] ~dst:[ d ] ()
+  | 12 ->
+    let d = r ()
+    and a = r () in
+    A.brev d a (1 + n 16), fact ~src:[ a ] ~dst:[ d ] ()
+  | 13 ->
+    let a = r ()
+    and b = r () in
+    A.cmp a b, fact ~src:[ a; b ] ()
+  | 14 ->
+    let a = r () in
+    (if n 2 = 0 then A.beqi else A.bnei) a (n 4) lbl, fact ~src:[ a ] ~ctrl:true ()
+  | 15 -> A.b ~cc:(n 8) lbl, fact ~ctrl:true ()
+  | 16 -> A.nop, fact ()
+  | 17 -> A.chk (n 8), fact ~port_user:true ()
+  | 18 ->
+    let d = r () in
+    A.pstat d (n 20), fact ~dst:[ d ] ~port_op:true ~port_user:true ()
+  | 19 ->
+    (* r7 (0..4) + 0x300..: words no thread writes *)
+    let d = r () in
+    A.ldx d 7 (0x300 + n 0xf0), fact ~src:[ 7 ] ~dst:[ d ] ~late:true ()
+  | _ -> A.addt (n 0x10000), fact ~ctrl:true ()
+;;
+
+(* a program at [org]: random ops with forward branches and one counted
+   loop, then r0..r6 stored at offsets 0..6 of the page, DONE; and the
+   facts by PC *)
+let rand_prog rng ~org ~len =
+  let lab k = Printf.sprintf "o%d_%d" org k in
+  let body =
+    List.init len ~f:(fun k -> k, rand_op rng ~lbl:(lab (Int.min len (k + 1 + Random.State.int rng 4))))
+  in
+  let lp = Random.State.int rng len in
+  let lend = lp + Int.min 5 (len - 1 - lp) in
+  let items =
+    (A.ldi 7 (2 + Random.State.int rng 3), fact ~dst:[ 7 ] ())
+    :: List.concat_map body ~f:(fun (k, (it, f)) ->
+      let head = [ A.label (lab k), fact () ] in
+      let tail =
+        if k = lend
+        then
+          [ A.subi 7 7 1, fact ~src:[ 7 ] ~dst:[ 7 ] (); A.bnei 7 0 (lab lp), fact ~src:[ 7 ] ~ctrl:true () ]
+        else []
+      in
+      head @ [ it, f ] @ tail)
+    @ [ A.label (lab len), fact () ]
+    @ List.init 7 ~f:(fun k -> A.st k k, fact ~src:[ k ] ())
+    @ [ A.done_, fact ~ctrl:true () ]
+  in
+  let facts = Hashtbl.create (module Int) in
+  ignore
+    (List.fold items ~init:org ~f:(fun pc (it, f) ->
+       match it with
+       | A.Label _ -> pc
+       | A.I _ ->
+         Hashtbl.set facts ~key:pc ~data:f;
+         pc + 1)
+     : int);
+  List.map items ~f:fst, facts
+;;
+
+(* 1..4 threads with random programs and a random slot table: the pages
+   afterwards (the same for A, B and C) and every issue against [predict] *)
+let scenario seed =
+  let rng = Random.State.make [| seed |] in
+  let k = 1 + Random.State.int rng 4 in
+  let t = create () in
+  let get = probe_x t in
+  let table =
+    let tb = Array.init 8 ~f:(fun _ -> if Random.State.int rng 4 = 0 then -1 else Random.State.int rng k) in
+    for th = 0 to k - 1 do
+      if not (Array.mem tb th ~equal:Int.equal) then tb.(Random.State.int rng 8) <- th
+    done;
+    for th = 0 to k - 1 do
+      if not (Array.mem tb th ~equal:Int.equal) then tb.(th) <- th
+    done;
+    Array.to_list tb
+  in
+  let facts =
+    List.init k ~f:(fun th ->
+      let prog, facts = rand_prog rng ~org:(0x80 * th) ~len:(20 + Random.State.int rng 30) in
+      load t ~org:(0x80 * th) prog;
+      page t th (th + 1);
+      facts)
+  in
+  slots t table;
+  List.iter (List.init k ~f:Fn.id) ~f:(fun th -> start t th (0x80 * th));
+  List.iter (List.init k ~f:Fn.id) ~f:(fun th -> ignore (wait_done t th : int));
+  let log = get () in
+  let bad = ref 0
+  and n = ref 0 in
+  List.iteri facts ~f:(fun th facts ->
+    let mine = List.filter log ~f:(fun (tid, _, _) -> tid = th) in
+    let owned = List.filter_mapi table ~f:(fun s e -> if e = th then Some s else None) in
+    let seq = List.map mine ~f:(fun (_, pc, _) -> Hashtbl.find_exn facts pc) in
+    let got = List.map mine ~f:(fun (_, _, c) -> c) in
+    let want = predict ~owned seq (List.hd_exn got) in
+    n := !n + List.length got;
+    List.iter2_exn got want ~f:(fun g w -> if g <> w then Int.incr bad));
+  let pages = List.init k ~f:(fun th -> mem t (16 * (th + 1)) 16) in
+  k, !n, !bad, pages
+;;
+
+let%expect_test "random programs: the same results on A, B, C; every issue as the rule" =
+  let issues = ref 0 in
+  let seeds = Option.value_map (Stdlib.Sys.getenv_opt "BARREL_SEEDS") ~default:12 ~f:Int.of_string in
+  for seed = 1 to seeds do
+    let k, n, bad, pages = scenario seed in
+    issues := !issues + n;
+    if bad > 0 then Stdio.printf "seed %d: %d of %d issues off the rule\n" seed bad n;
+    Stdio.printf "seed %2d: %d threads, pages %s\n" seed k (Stdlib.Digest.to_hex (Stdlib.Digest.string (hex (List.concat pages))))
+  done;
+  [%test_pred: int] (fun n -> n > 1000) !issues;
   [%expect {|
-    slots 0                104 cycles, model 104
-    slots 0,1              104 cycles, model 104
-    slots 0,2              104 cycles, model 104
-    slots 0,4               52 cycles, model  52
-    slots 0,3,5             69 cycles, model  69
-    slots 1,2,3            104 cycles, model 104
-    slots 0,1,2,3,4,5,6,7   52 cycles, model  52
-    slots 7                104 cycles, model 104
+    seed  1: 3 threads, pages 43f2cf39f28672aa7c5fe9c7aa5f476c
+    seed  2: 2 threads, pages e3e920406732e2f7249c6e36b3d34e0b
+    seed  3: 4 threads, pages 98601c0a9723769702602a2f61f06d2f
+    seed  4: 1 threads, pages e3e15ee18c64d283f059eaf2e3278a5b
+    seed  5: 4 threads, pages 955bb24a592b558418385aae2eb8a41e
+    seed  6: 1 threads, pages faa61e110aaeaaee6dd1a7ca3f21b326
+    seed  7: 4 threads, pages 16571a042402c2e6bf2c37b62b0b2240
+    seed  8: 1 threads, pages c4a5729d3233ba2c4235503a0c138ef0
+    seed  9: 1 threads, pages 1447029d3b1d7ea34c2c8d6a95af8792
+    seed 10: 4 threads, pages f0044b78c06cc9cf41f16f86d866ad2b
+    seed 11: 3 threads, pages b3c0f3a1a597e2b9d207273ca5063f11
+    seed 12: 3 threads, pages 266a813f12ee5c28f1c2f2ae04b08bf4
     |}]
+;;
+
+(* the gaps between the issues of a thread's instructions (DONE left out) *)
+let gaps ?(owned = List.init 8 ~f:Fn.id) prog =
+  let t = create () in
+  let get = probe_x t in
+  load t ~org:0 (prog @ [ A.done_ ]);
+  slots t (List.init 8 ~f:(fun s -> if List.mem owned s ~equal:Int.equal then 0 else -1));
+  start t 0 0;
+  ignore (wait_done t 0 : int);
+  let cs = List.map (get ()) ~f:(fun (_, _, c) -> c) in
+  let rec d = function
+    | a :: (b :: _ as rest) -> (b - a) :: d rest
+    | _ -> []
+  in
+  List.drop_last_exn (d cs)
+;;
+
+let v a b c =
+  match Engine.variant with
+  | A -> a
+  | B -> b
+  | C -> c
+;;
+
+let%expect_test "8 slots: independent code issues every cycle (B, C); dependent code stalls exactly" =
+  let check name prog want = [%test_result: int list] ~message:name (gaps prog) ~expect:want in
+  let rep n x = List.init n ~f:(fun _ -> x) in
+  check "independent LDI" (List.init 16 ~f:(fun k -> A.ldi (k % 8) k)) (rep 15 (v 4 1 1));
+  check "independent ALU" (List.init 12 ~f:(fun k -> A.addi (k % 4) (4 + (k % 4)) 1)) (rep 11 (v 4 1 1));
+  check "RAW chain" (rep 8 (A.add 1 1 1)) (rep 7 (v 4 3 1));
+  (* B checks W too: one independent op between writer and reader *)
+  check "RAW over one" A.[ ldi 1 5; ldi 2 6; add 3 1 1 ] (v [ 4; 4 ] [ 1; 2 ] [ 1; 1 ]);
+  check "load use" A.[ ld 1 0; addi 2 1 1 ] [ v 4 3 2 ];
+  check "load to store" A.[ ld 1 0; st 1 1 ] [ v 4 3 2 ];
+  check "load over one" A.[ ld 1 0; nop; addi 2 1 1 ] (v [ 4; 4 ] [ 1; 2 ] [ 1; 1 ]);
+  check "CRC chain" A.[ crc 0 4; crc 0 4; crc 0 5 ] (rep 2 (v 4 3 2));
+  check "CRC pair half" A.[ crc 2 4; mov 5 3 ] [ v 4 3 2 ];
+  check "branch untaken, taken" A.[ ldi 1 1; nop; nop; bnei 1 1 "x"; beqi 1 1 "x"; label "x"; nop ]
+    (v [ 4; 4; 4; 4; 4 ] [ 1; 1; 1; 3; 3 ] [ 1; 1; 1; 3; 3 ]);
+  check "ADDT" A.[ addt 5; nop; nop ] (v [ 4; 4 ] [ 3; 1 ] [ 3; 1 ]);
+  check "port op, port user" A.[ pstat 1 3; pstat 2 3; nop; chk 0 ] (v [ 4; 4; 4 ] [ 2; 1; 1 ] [ 2; 1; 1 ]);
+  check "port op, other work" A.[ pstat 1 3; ldi 2 0; chk 0 ] (v [ 4; 4 ] [ 1; 1 ] [ 1; 1 ]);
+  [%expect {| |}]
+;;
+
+let%expect_test "fewer slots: each issue rounds up to the thread's next slot" =
+  let g owned prog want = [%test_result: int list] (gaps ~owned prog) ~expect:want in
+  g [ 0; 4 ] (List.init 6 ~f:(fun k -> A.ldi k k)) [ 4; 4; 4; 4; 4 ];
+  g [ 0; 4 ] (List.init 6 ~f:(fun _ -> A.add 1 1 1)) [ 4; 4; 4; 4; 4 ];
+  g [ 0; 1; 2 ] (List.init 7 ~f:(fun k -> A.ldi k k)) (v [ 8; 8; 8; 8; 8; 8 ] [ 1; 1; 6; 1; 1; 6 ] [ 1; 1; 6; 1; 1; 6 ]);
+  g [ 0; 1; 2 ] (List.init 4 ~f:(fun _ -> A.add 1 1 1)) (v [ 8; 8; 8 ] [ 8; 8; 8 ] [ 1; 1; 6 ]);
+  [%expect {| |}]
 ;;

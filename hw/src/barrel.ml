@@ -10,7 +10,7 @@
 
    Stages (cycle t is F of an instruction):
      F  slot -> entry -> thread; issue if the entry is valid, the thread
-        runs and has nothing in flight. The thread's armed ~on entries are
+        runs and is eligible. The thread's armed ~on entries are
         checked: one that fires replaces the PC with its vector (and is
         disarmed). Program SRAM read at the PC.
      D  SRAM word -> Bdecode.decode; RF reads: the pair port (32 bits, the
@@ -23,18 +23,8 @@
         replay of an item the port refused (txr fell after X).
 
    Slot table and hazards. The table maps cycle (mod 8) to a thread or to
-   nothing; a thread may own any number of entries, 0 to 8. A thread
-   never has two instructions in flight: it issues in one of its slots only
-   if none of its instructions is in D, X or W (an interlock: 3 compares
-   in F, Sched below). So an instruction of a thread always sees every
-   write of the previous one, with any table, and no forwarding exists.
-   A thread therefore issues at most once per 4 cycles: with slots at
-   cycles s1 < s2 < ... of the round, it issues at s_j iff its previous
-   issue was >= 4 cycles earlier. This is fixed by the table alone (a
-   blocked or waiting instruction still issues and retires in its slot),
-   so each thread's rate is static, as the checker needs: e.g. 1 slot ->
-   1 issue per 8 cycles, 2 slots 4 apart -> 2 per 8, 8 slots -> 2 per 8
-   (slots 0 and 4), slots {0, 1} -> 1 per 8.
+   nothing; a thread may own any number of entries, 0 to 8. Who issues
+   when: the issue policy (A, B or C) below and docs/barrel-rtl.md.
 
    The table is written by the host into a staging copy (4 bytes, 2
    entries each, entry = valid 3 | thread 2:0); a commit copies it to a
@@ -74,6 +64,106 @@ open Hardcaml
 open Signal
 module Ctl = Bdecode.Ctl
 
+(* The issue policy (docs/barrel-rtl.md, "Slots and hazards"), fixed at
+   generation by BARREL_VARIANT (default A):
+   A  interlock: a thread issues only with nothing of its own in D, X, W;
+   B  scoreboard: a thread issues in any of its slots; D rejects an
+      instruction that reads a register word an older one of its thread
+      (in X or W) still has to write, or that is a port user right behind
+      a port op (in X); the rejected fetch is retried at once, in F of the
+      same cycle if the thread owns it, else in its next slot;
+   C  B with forwarding: W to D (any result) and W to X (X results); only
+      a late result (LD/LDX/POP: the data SRAM; CRC: steps 5-8 in W)
+      still in X makes D reject.
+   B and C: a control instruction (branch, CALL, RET, WAIT, ON, OFF, SETT,
+   ADDT, DONE, FAIL) and an ~on vector entry hold the thread's next fetch
+   until they have left X (3 cycles: taken or not, so that timing is a
+   function of the code alone). *)
+type variant = A | B | C
+
+let variant =
+  match Stdlib.Sys.getenv_opt "BARREL_VARIANT" with
+  | None | Some "" | Some "A" -> A
+  | Some "B" -> B
+  | Some "C" -> C
+  | _ -> invalid_arg "BARREL_VARIANT must be A, B or C"
+;;
+
+(* What a decoded instruction is, for the B/C rule; masks are over the
+   thread's 8 register words (bit k: rk). The timing models (compile/
+   barrel_time.ml's [facts], dsl/src/barrel_model.ml's [separation]) take
+   the same facts from the ISA's ops. *)
+module Hz = struct
+  let words r = binary_to_onehot r
+  let pair r = concat_msb (List.concat_map (bits_msb (binary_to_onehot (select r 2 1))) ~f:(fun x -> [ x; x ]))
+  let en e m = mux2 e m (zero 8)
+
+  (* register words read: the A operand (pa's word; CRC the whole pair)
+     and the B operand (rb's word) when the instruction uses them *)
+  let reads (d : Signal.t Ctl.t) =
+    let alu = bit d.fl_we 2 |: d.par in
+    let port k = d.p_op ==:. k in
+    let ra =
+      (alu &: (d.alu <>:. Bdecode.Alu.mov))
+      |: d.mem_x |: d.sett
+      |: (d.ch_op ==:. Bdecode.Chop.push)
+      |: (d.cmpi <>:. Bdecode.Cmpi.none)
+      |: port Bdecode.Pop.out |: port Bdecode.Pop.start |: port Bdecode.Pop.cfg |: port Bdecode.Pop.drive
+    in
+    let rb =
+      d.mem_st |: d.crc
+      |: (~:(d.use_imm) &: (d.addt |: (alu &: (d.alu <>:. Bdecode.Alu.ext) &: (d.alu <>:. Bdecode.Alu.brev))))
+    in
+    en ra (words d.pa) |: en rb (words d.rb) |: en d.crc (pair d.pa)
+  ;;
+
+  (* register words written (in W) *)
+  let writes (d : Signal.t Ctl.t) = en d.wr (words d.rd) |: en d.crc (pair d.pa)
+
+  (* the result is made in W (data SRAM, CRC steps 5-8): no W-to-X path *)
+  let late (d : Signal.t Ctl.t) = (d.wsrc ==:. Bdecode.Wsrc.mem) |: d.crc
+
+  (* changes port or channel state (seen from the cycle after W) *)
+  let port_op (d : Signal.t Ctl.t) =
+    (d.p_op <>:. Bdecode.Pop.none) |: (d.ch_op ==:. Bdecode.Chop.push) |: (d.ch_op ==:. Bdecode.Chop.pop)
+  ;;
+
+  (* reads port or channel state in X *)
+  let port_user (d : Signal.t Ctl.t) = (d.p_op <>:. Bdecode.Pop.none) |: (d.ch_op <>:. Bdecode.Chop.none) |: d.wait
+
+  (* holds the thread's next fetch until it has left X *)
+  let control (d : Signal.t Ctl.t) =
+    d.br |: d.call |: d.ret |: d.wait |: d.on |: d.off |: d.sett |: d.addt |: d.done_ |: d.fail
+  ;;
+
+  (* D's verdict on its instruction [d] (sources [src]) given the same
+     thread's older instructions: X's (decoded [x], [in_x]) and W's
+     (written words [w_words]) *)
+  let reject ~src ~(x : Signal.t Ctl.t) ~in_x ~w_words (d : Signal.t Ctl.t) =
+    let hit m = (src &: m) <>:. 0 in
+    let xw = en in_x (writes x) in
+    let raw =
+      match variant with
+      | A -> gnd
+      | B -> hit xw |: hit w_words
+      | C -> hit xw &: late x
+    in
+    raw |: (in_x &: port_op x &: port_user d)
+  ;;
+
+  (* C's forwarding of W's register write into a pair read [pair] (of
+     [pa]'s pair) and a word read [b] (of [rb]) of thread [tid] *)
+  let forward ~w_lo ~w_hi ~w_pair ~w_data ~tid ~pa ~rb pair b =
+    let half high addr old =
+      let we, data = if high then w_hi, select w_data 31 16 else w_lo, select w_data 15 0 in
+      mux2 (we &: (w_pair ==: (tid @: select addr 2 1))) data old
+    in
+    let lo = half false pa (select pair 15 0)
+    and hi = half true pa (select pair 31 16) in
+    hi @: lo, mux2 (lsb rb) (half true rb b) (half false rb b)
+  ;;
+end
+
 let threads = 8
 let tbits = 3
 let ports = 20
@@ -102,6 +192,8 @@ module Sched = struct
     type 'a t =
       { clock : 'a
       ; reset : 'a
+      ; allow_f : 'a
+      ; accept_d : 'a
       ; running : 'a [@bits threads]
       ; st_we : 'a
       ; st_idx : 'a [@bits 2]
@@ -114,6 +206,7 @@ module Sched = struct
   module O = struct
     type 'a t =
       { issue : 'a
+      ; cand : 'a (* the slot's thread runs: F reads the program SRAM (B/C) *)
       ; tid : 'a [@bits tbits] (* F's thread (the slot's entry) *)
       ; slot : 'a [@bits 3]
       ; vd : 'a
@@ -150,15 +243,22 @@ module Sched = struct
     and tidx = wire tbits
     and vw = wire 1
     and tidw = wire tbits in
-    let busy = (vd &: (tidd ==: tid)) |: (vx &: (tidx ==: tid)) |: (vw &: (tidw ==: tid)) in
-    let issue = bit e 3 &: mux tid (bits_lsb i.running) &: ~:busy in
+    (* A: the interlock (3 compares); B/C: [allow_f] from the pipeline *)
+    let busy =
+      match variant with
+      | A -> (vd &: (tidd ==: tid)) |: (vx &: (tidx ==: tid)) |: (vw &: (tidw ==: tid))
+      | B | C -> ~:(i.allow_f)
+    in
+    let cand = bit e 3 &: mux tid (bits_lsb i.running) in
+    let issue = cand &: ~:busy in
     vd <== r issue;
     tidd <== r tid;
-    vx <== r vd;
-    tidx <== r tidd;
+    (* named for the tests' probes *)
+    vx <== (r (match variant with A -> vd | B | C -> vd &: i.accept_d) -- "sched_vx");
+    tidx <== (r tidd -- "sched_tidx");
     vw <== r vx;
     tidw <== r tidx;
-    { issue; tid; slot; vd; tidd; vx; tidx; vw; tidw; active; staged; pending; tpend }
+    { issue; cand; tid; slot; vd; tidd; vx; tidx; vw; tidw; active; staged; pending; tpend }
   ;;
 end
 
@@ -309,10 +409,13 @@ let create (i : _ I.t) : _ O.t =
   let pw_addr = r ~enable:commit_word (select b.addr (prog_abits + 1) 2) in
   let pw_pend = wire 1 in
   let running = List.init threads ~f:(fun _ -> wire 1) in
+  let accept_d = wire 1 and allow_f = wire 1 in
   let s =
     Sched.create
       { clock = i.clock
       ; reset = i.reset
+      ; allow_f
+      ; accept_d
       ; running = concat_lsb running
       ; st_we = b.write &: ctrl &: (off <:. 4)
       ; st_idx = sel_bottom off 2
@@ -320,7 +423,10 @@ let create (i : _ I.t) : _ O.t =
       ; commit = hw 4
       }
   in
-  let prog_write = ~:(s.issue) &: pw_pend in
+  (* B/C: the SRAM is read for any running slot thread ([cand]), so that
+     its address does not wait for X's verdicts in [allow_f] *)
+  let fetch = match variant with A -> s.issue | B | C -> s.cand in
+  let prog_write = ~:fetch &: pw_pend in
   pw_pend <== r (commit_word |: (pw_pend &: ~:prog_write));
   (* contexts (state as wires, written below) *)
   let ws n = List.init threads ~f:(fun _ -> wire n) in
@@ -361,9 +467,12 @@ let create (i : _ I.t) : _ O.t =
   (* ---- F ---- *)
   let tidf = s.tid in
   let tr_f = pick treached tidf in
+  (* B/C: no ~on check while a port / channel op of the thread is in
+     flight (its events are not up to date until the cycle after its W) *)
+  let fire_ok = wire 1 in
   let fires =
     List.init on_entries ~f:(fun k ->
-      pick (List.nth_exn on_armed k) tidf &: ev (pick (List.nth_exn on_src k) tidf) tr_f)
+      pick (List.nth_exn on_armed k) tidf &: ev (pick (List.nth_exn on_src k) tidf) tr_f &: fire_ok)
   in
   let fire = List.reduce_exn fires ~f:( |: ) in
   let fire_k, fire_vec =
@@ -374,8 +483,17 @@ let create (i : _ I.t) : _ O.t =
         let k = on_entries - 1 - j in
         mux2 f (of_int ~width:2 k) kk, mux2 f (pick (List.nth_exn on_vec k) tidf) v)
   in
-  let pcf = fire_vec in
-  let prog_addr = mux2 s.issue (sel_bottom pcf prog_abits) pw_addr in
+  (* B/C: [pc] holds the thread's oldest instruction not yet accepted in
+     D; if D accepts one of this thread now ([advance]), F fetches the
+     word after it, else the PC (a retry when D rejects) *)
+  let advance = wire 1
+  and next_d = wire 12 in
+  let pcf =
+    match variant with
+    | A -> fire_vec
+    | B | C -> mux2 (advance &: ~:fire) next_d fire_vec
+  in
+  let prog_addr = mux2 fetch (sel_bottom pcf prog_abits) pw_addr in
   (* ---- D ---- *)
   let pcd = r pcf
   and fired = r (s.issue &: fire)
@@ -399,12 +517,42 @@ let create (i : _ I.t) : _ O.t =
   in
   (* ---- X ---- *)
   let c = Ctl.map ctl ~f:(fun x -> r x) in
+  (* C: W's write into D's reads (any result) and into X's (an X result:
+     W's flopped [w_res]; a late one never meets a reader in X) *)
+  let w_early = wire 1 in
+  let a32, bword =
+    match variant with
+    | C -> Hz.forward ~w_lo ~w_hi ~w_pair ~w_data ~tid:s.tidd ~pa:ctl.pa ~rb:ctl.rb a32 bword
+    | A | B -> a32, bword
+  in
   let a32x = r a32 -- "a32x"
   and bx = r bword -- "bx"
   and pcx = r pcd -- "pcx"
   and firex = r fired
   and fire_kx = r fire_kd in
-  let vx = s.vx
+  let replay = wire 1
+  and replay_pc = wire 12
+  and w_res_fwd = wire 16 in
+  let a32x, bx =
+    match variant with
+    | C ->
+      Hz.forward
+        ~w_lo:(w_lo &: w_early)
+        ~w_hi:(w_hi &: w_early)
+        ~w_pair
+        ~w_data:(w_res_fwd @: w_res_fwd)
+        ~tid:s.tidx
+        ~pa:c.pa
+        ~rb:c.rb
+        a32x
+        bx
+    | A | B -> a32x, bx
+  in
+  (* B/C: a port item W refuses (replay, below) cancels its thread's X *)
+  let vx =
+    match variant with
+    | A -> s.vx
+    | B | C -> s.vx &: ~:(replay &: (s.tidw ==: s.tidx))
   and tidx = s.tidx in
   let fl = pick flags tidx in
   let z = bit fl 0
@@ -488,11 +636,36 @@ let create (i : _ I.t) : _ O.t =
   let lr_bank = bank ~name:"ctx_lr_d" ~clock:i.clock ~reset:i.reset pc1 in
   let src_bank = bank ~name:"ctx_on_src_d" ~clock:i.clock ~reset:i.reset c.on_src in
   let vec_bank = bank ~name:"ctx_on_vec_d" ~clock:i.clock ~reset:i.reset c.target in
-  (* a port item refused in W (see the ports below): its thread's PC goes
-     back to it. The thread has nothing else in flight, so nothing else
-     writes its PC in that cycle. *)
-  let replay = wire 1
-  and replay_pc = wire 12 in
+  (* B/C. D accepts or rejects (Hz.reject) its instruction; only an
+     accepted one goes on to X. [pc] (see F) moves past it when accepted,
+     to X's next PC when X redirects (a branch taken, CALL, RET, a WAIT's
+     jump, a blocked op: retried), and back to a W-refused port item. A
+     redirect or a replay cancels the thread's younger D and F. *)
+  let redirect = blocked |: taken |: c.call |: c.ret |: (c.wait &: ~:ev0) |: c.done_ |: c.fail in
+  let same_x t = vx &: (tidx ==: t) in
+  let poison t = (same_x t &: redirect) |: (replay &: (s.tidw ==: t)) in
+  let w_words =
+    Hz.en (s.tidw ==: s.tidd)
+      (Hz.en w_lo (Hz.words (sel_bottom w_pair 2 @: gnd)) |: Hz.en w_hi (Hz.words (sel_bottom w_pair 2 @: vdd)))
+  in
+  let rejected = Hz.reject ~src:(Hz.reads ctl) ~x:c ~in_x:(same_x s.tidd) ~w_words ctl in
+  let d_ok = s.vd &: ~:rejected in
+  accept_d <== (d_ok &: ~:(poison s.tidd));
+  next_d <== pcd +:. 1;
+  (* the address path leaves out [poison]: a poisoned D's thread does not
+     issue in F either *)
+  advance <== (d_ok &: (s.tidd ==: tidf));
+  (* a port / channel op in W that went (its effect is seen next cycle) *)
+  let w_port = r (go &: Hz.port_op c) in
+  fire_ok
+  <== (match variant with
+       | A -> vdd
+       | B | C ->
+         ~:(advance &: Hz.port_op ctl) &: ~:(same_x tidf &: Hz.port_op c) &: ~:(w_port &: (s.tidw ==: tidf)));
+  allow_f
+  <== (~:(poison tidf)
+       &: ~:(advance &: (Hz.control ctl |: fired))
+       &: ~:(same_x tidf &: (Hz.control c |: firex)));
   List.iteri (List.zip_exn pc running) ~f:(fun t (pc_t, run_t) ->
     let x = vx &: (tidx ==:. t) in
     let xg = x &: go in
@@ -503,7 +676,12 @@ let create (i : _ I.t) : _ O.t =
           (mux2
              start
              (sel_bottom b.wdata 4 @: pc_lo)
-             (mux2 (replay &: (s.tidw ==:. t)) replay_pc (mux2 x npc pc_t)));
+             (mux2
+                (replay &: (s.tidw ==:. t))
+                replay_pc
+                (match variant with
+                 | A -> mux2 x npc pc_t
+                 | B | C -> mux2 (x &: redirect) npc (mux2 (accept_d &: (s.tidd ==:. t)) next_d pc_t))));
     run_t <== r (mux2 start vdd (mux2 stop gnd (run_t &: ~:(xg &: (c.done_ |: c.fail)))));
     let d = List.nth_exn done_ t
     and f = List.nth_exn failed t
@@ -616,6 +794,8 @@ let create (i : _ I.t) : _ O.t =
   let w_reg = r (mux2 c.crc c.pa c.rd) in
   let w_src = r c.wsrc in
   let w_res = r res16 in
+  w_res_fwd <== w_res;
+  w_early <== ~:((w_src ==:. Bdecode.Wsrc.mem) |: (w_src ==:. Bdecode.Wsrc.crc));
   let w_s4 = r s4
   and w_poly = r poly
   and w_byte = r byte
@@ -663,7 +843,7 @@ let create (i : _ I.t) : _ O.t =
   in
   { rdata = r (mux2 ctrl ctrl_rd (zero 8))
   ; prog_addr
-  ; prog_ren = s.issue
+  ; prog_ren = fetch
   ; prog_wen = prog_write
   ; prog_din = pw_data
   ; mem_addr

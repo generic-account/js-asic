@@ -3086,7 +3086,7 @@ module Barrel = struct
         (fun acc (x : xfer) ->
           match (acc, x.slots, x.problem) with
           | Some a, Some s, _ -> Some (max a s)
-          | Some a, None, None -> Some (max a 2) (* our clock, paused: the most slots that help *)
+          | Some a, None, None -> Some (max a M.best_slots) (* our clock, paused: the most slots that help *)
           | _ -> None)
         (Some 1) xs
     in

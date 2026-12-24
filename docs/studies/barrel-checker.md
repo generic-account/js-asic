@@ -8,9 +8,16 @@ the `barrel:` lines.
 
 ## Rules
 
-- Machine: 8 threads and an 8-entry slot table. A thread with k slots issues
-  every max(4, ceil(8/k)) cycles: the interlock makes it 8 cycles at 1 slot
-  and 4 at 2 or more. An op reaches its port 4 cycles after issue.
+- Machine: 8 threads and an 8-entry slot table, with the issue rule of
+  `BARREL_VARIANT` (A, the default: the interlock; B: a scoreboard; C: B
+  with forwarding; docs/barrel-rtl.md "Slots and hazards"). The checker has
+  op counts, not ops, so it costs every op at the rule's worst separation
+  (`Barrel_model.issue_gap`): A an op every max(4, ceil(8/k)) cycles at k
+  slots (8 at 1 slot, 4 at 2 or more), B and C every 3 rounded up to the
+  slots (8 at 1, 4 at 2 and 4 slots, 3 at 3 or 8). An upper bound of the
+  rule for any code; B and C come out the same here. The compiler applies
+  the rule op by op (`Barrel_model.separation`, `issue`). An op reaches its
+  port 4 cycles after issue.
 - tport, per pin: an item of 16 bits or fewer, plus one waiting behind it.
   An item written to an idle port starts at w+2. The next item is due
   2 cycles before its first bit, and can only be written once the item
@@ -40,16 +47,22 @@ the `barrel:` lines.
 
 ## Bound against the compiler
 
-On the compiler's own machine (32-bit FIFOs, no interlock), xcheck requires
-the checker's estimate to be at least the compiler's for all 49 instances:
-slots per transfer and per instance, program words, ports, watches, soft
-flags and `~on` entries. It passes today.
+On the compiler's machine (32-bit FIFOs, the selected variant), xcheck
+requires the checker's estimate to be at least the compiler's for all 49
+instances: slots per transfer and per instance, program words, ports,
+watches, soft flags and `~on` entries, and the same transfers with the same
+receive splits. It passes on A, B and C. (Transfers: as the lowering's
+`branch_arms`, a send after a branch continues the line only if every arm
+that falls through leaves the same transfer open, and an `~else_` handler
+starts afresh; without that cec, jtag and onewire had more compiler
+transfers than checker ones.)
 
 ## Where the models disagree
 
-1. Interlock. The compiler uses gap = ceil(8/k). The RTL can't issue faster
-   than every 4 cycles, so the compiler's counts above 2 slots can't be
-   reached (can_node 3, mdio 8).
+1. Issue spacing. The compiler schedules each op by the rule from its
+   facts; the checker costs each op at the worst separation. Both take a
+   thread's k slots as evenly spaced, ceil(8/k) apart (exact for k = 1, 2,
+   4, 8).
 2. Port buffer. The compiler models a 32-bit FIFO, where a send starts at
    16 bits queued. tport holds one item of ≤16 bits plus one ahead, and a
    receive word of a new size has to be queued ahead.
@@ -62,3 +75,76 @@ flags and `~on` entries. It passes today.
    item, which costs one op per word.
 6. Pulses. The compiler uses DRV@T/TSMP. tport uses segment items.
 7. A run-time-length `put_word` is costed by the checker as n bits.
+
+## Per board, A / B / C
+
+`xcheck -table` (the checker, the real machine: tport, the variant's
+issue rule) and `jsc -target barrel-a` (the compiler, the rule op by op on
+its code, its 32-bit-FIFO machine), with `BARREL_VARIANT=A`, `B`, `C`.
+Slots: the fewest for the line's top speed (>8: none; "our clock pauses":
+the line runs below top speed at the most slots that help, A 2, B/C 3).
+Spare: the tightest check's cycles to spare at those slots. Speed: the
+slowest transfer, reached / asked. The checker costs every op at the
+worst separation, so its B and C columns are the same; the compiler's
+show the difference.
+
+| board | instance | checker slots A/B/C | compiler slots A/B/C | tightest check A (spare) | spare B/C | verdict (A) | slowest transfer reached / asked, Mbit/s A; B; C |
+|---|---|---|---|---|---|---|---|
+| spi_pair | spi_target#1 | 1/1/1 | 1/1/1 | receive on miso/mosi (their clock, 10 cycles a bit): word 2 (8 bits) (54) | 57/57 | pass | 6/6; 6/6; 6/6 |
+| spi_pair | spi_target#2 | 1/1/1 | 1/1/1 | receive on miso/mosi (their clock, 10 cycles a bit): word 2 (8 bits) (54) | 57/57 | pass | 6/6; 6/6; 6/6 |
+| i2c_pair | i2c_node#1 | 1/1/1 | 1/1/1 | send on sda (our clock, 150 cycles a bit): word 4 (8 bits) (35) | 42/42 | pass | 0.4/0.4; 0.4/0.4; 0.4/0.4 |
+| i2c_pair | i2c_node#2 | 1/1/1 | 1/1/1 | send on sda (our clock, 150 cycles a bit): word 4 (8 bits) (35) | 42/42 | pass | 0.4/0.4; 0.4/0.4; 0.4/0.4 |
+| uart_proxy | receiver | 1/1/1 | 1/1/1 | - | -/- | pass | 3.75/3.75; 3.75/3.75; 3.75/3.75 |
+| uart_proxy | glitcher | 1/1/1 | 1/1/1 | - | -/- | pass | -; -; - |
+| probe_and_can | swd_host | 2/3/3 | >8/8/4 | send on swdio (our clock, 15 cycles a bit): word 9 (16 bits) (-45) | -34/-34 | pass (our clock pauses) | 0.612/4; 0.779/4; 0.779/4 |
+| probe_and_can | can_node | >8/3/3 | >8/3/3 | receive on can_tx/can_rx (period, 120 cycles a bit): word 119 (1 bits) (-7) | 0/0 | FAIL: decision, 1689 words | 0.414/0.5; 0.5/0.5; 0.5/0.5 |
+| ethernet | eth_tx | 1/1/1 | 1/1/1 | send on td/rd (period, 6 cycles a bit): word 1 (16 bits) (45) | 45/45 | pass | 10/10; 10/10; 10/10 |
+| ethernet | eth_rx | 2/2/2 | 1/1/1 | receive on td/rd (period, 6 cycles a bit): read 8 (16 bits) before the next word (16 bits) (130) | 144/144 | pass | 10/10; 10/10; 10/10 |
+| uart | transmitter | 1/1/1 | 1/1/1 | - | -/- | pass | 3.75/3.75; 3.75/3.75; 3.75/3.75 |
+| uart | receiver | 1/1/1 | 1/1/1 | - | -/- | pass | 3.75/3.75; 3.75/3.75; 3.75/3.75 |
+| biss | encoder_master | 2/3/3 | 1/1/1 | receive on slo (our clock, 12 cycles a bit): receive word 1 (16 bits, after 1-bit words): its RX item (-36) | -24/-24 | pass (our clock pauses) | 1.25/5; 1.67/5; 1.67/5 |
+| can_fd | can_fd_node | 1/1/1 | 1/1/1 | receive on can_tx/can_rx (period, 480 cycles a bit): word 110 (1 bits) (75) | 84/84 | FAIL: 1623 words | 0.125/0.125; 0.125/0.125; 0.125/0.125 |
+| cec | cec_device | 1/1/1 | 1/1/1 | send on cec (pulses, 144000 cycles a bit): a pulse symbol's later segment (53996) | 53997/53997 | pass | 0.000417/0.000417; 0.000417/0.000417; 0.000417/0.000417 |
+| dali | controller | 1/1/1 | 1/1/1 | receive on dali_tx/dali_rx (period, 50000 cycles a bit): receive word 1 (8 bits, after 1-bit words): its RX item (49988) | 49991/49991 | pass | 0.0012/0.0012; 0.0012/0.0012; 0.0012/0.0012 |
+| dali | monitor | 1/1/1 | 1/1/1 | receive on dali_tx/dali_rx (period, 50000 cycles a bit): read 0 (16 bits) before the next word (16 bits) (1587495) | 1587497/1587497 | pass | 0.0012/0.0012; 0.0012/0.0012; 0.0012/0.0012 |
+| dmx512 | transmitter | 1/1/1 | 1/1/1 | send on dmx_tx/dmx_rx (period, 240 cycles a bit): word 1 (11 bits) (2637) | 2637/2637 | pass | 0.25/0.25; 0.25/0.25; 0.25/0.25 |
+| dmx512 | receiver | 1/1/1 | 1/1/1 | - | -/- | pass | 0.25/0.25; 0.25/0.25; 0.25/0.25 |
+| dshot | esc_driver#1 | 1/1/1 | 1/1/1 | send on esc (pulses, 100 cycles a bit): a pulse symbol's later segment (21) | 22/22 | pass | 0.6/0.6; 0.6/0.6; 0.6/0.6 |
+| dshot | esc_driver#2 | 1/1/1 | 1/1/1 | send on esc (pulses, 100 cycles a bit): a pulse symbol's later segment (21) | 22/22 | pass | 0.6/0.6; 0.6/0.6; 0.6/0.6 |
+| dshot | esc_driver#3 | 1/1/1 | 1/1/1 | send on esc (pulses, 100 cycles a bit): a pulse symbol's later segment (21) | 22/22 | pass | 0.6/0.6; 0.6/0.6; 0.6/0.6 |
+| dshot | esc_driver#4 | 1/1/1 | 1/1/1 | send on esc (pulses, 100 cycles a bit): a pulse symbol's later segment (21) | 22/22 | pass | 0.6/0.6; 0.6/0.6; 0.6/0.6 |
+| dshot_bidir | esc_driver_bidir#1 | 1/1/1 | 1/1/1 | send on esc (pulses, 100 cycles a bit): a pulse symbol's later segment (21) | 22/22 | pass | 0.6/0.6; 0.6/0.6; 0.6/0.6 |
+| dshot_bidir | esc_driver_bidir#2 | 1/1/1 | 1/1/1 | send on esc (pulses, 100 cycles a bit): a pulse symbol's later segment (21) | 22/22 | pass | 0.6/0.6; 0.6/0.6; 0.6/0.6 |
+| dshot_bidir | esc_driver_bidir#3 | 1/1/1 | 1/1/1 | send on esc (pulses, 100 cycles a bit): a pulse symbol's later segment (21) | 22/22 | pass | 0.6/0.6; 0.6/0.6; 0.6/0.6 |
+| dshot_bidir | esc_driver_bidir#4 | 1/1/1 | 1/1/1 | send on esc (pulses, 100 cycles a bit): a pulse symbol's later segment (21) | 22/22 | pass | 0.6/0.6; 0.6/0.6; 0.6/0.6 |
+| hdlc | hdlc_transmitter | 2/2/2 | 2/2/2 | send on txd (their clock, 30 cycles a bit): word 7 (8 bits) (27) | 27/27 | pass | 2/2; 2/2; 2/2 |
+| hdlc | hdlc_receiver | 2/2/2 | 1/1/1 | receive on rxd (their clock, 30 cycles a bit): read 0 (1 bits) before the next word (1 bits) (20) | 27/27 | pass | 2/2; 2/2; 2/2 |
+| i2s_slave | audio_rx | 1/1/1 | 1/1/1 | receive on sd_in (their clock, 20 cycles a bit): read 1 (8 bits) before the next word (8 bits) (238) | 257/257 | pass | 3/3; 3/3; 3/3 |
+| i2s_slave | audio_tx | 1/1/1 | 1/1/1 | send on sd_out (their clock, 20 cycles a bit): word 1 (16 bits) (312) | 314/314 | pass | 3/3; 3/3; 3/3 |
+| i2s_master | audio_clocks | 1/1/1 | 1/1/1 | send on ws_out (our clock, 20 cycles a bit): word 1 (16 bits) (17) | 17/17 | pass | 3/3; 3/3; 3/3 |
+| i2s_master | audio_rx | 1/1/1 | 1/1/1 | receive on sd_in (their clock, 20 cycles a bit): read 1 (8 bits) before the next word (8 bits) (238) | 257/257 | pass | 3/3; 3/3; 3/3 |
+| i2s_master | audio_tx | 1/1/1 | 1/1/1 | send on sd_out (their clock, 20 cycles a bit): word 1 (16 bits) (312) | 314/314 | pass | 3/3; 3/3; 3/3 |
+| ir_nec | ir_tx | 1/1/1 | 1/1/1 | send on ir_out (period, 526 cycles a bit): word 100 (16 bits) (1575) | 1575/1575 | pass | 0.114/0.114; 0.114/0.114; 0.114/0.114 |
+| ir_nec | ir_rx | 1/1/1 | 1/1/1 | receive on ir_in (pulses, 67500 cycles a bit): read 0 (1 bits) before the next word (1 bits) (118104) | 118110/118110 | pass | 0.000889/0.000889; 0.000889/0.000889; 0.000889/0.000889 |
+| jtag | jtag_host | 2/3/3 | 1/1/1 | send on tms (our clock, 8 cycles a bit): word 1 (1 bits) (5) | 5/5 | pass (our clock pauses) | 1.15/7.5; 1.54/7.5; 1.54/7.5 |
+| lin | lin_node | 1/1/1 | 1/1/1 | send on lin_tx/lin_rx (period, 2500 cycles a bit): word 2 (10 bits) (24997) | 24997/24997 | FAIL: 2515 words | 0.024/0.024; 0.024/0.024; 0.024/0.024 |
+| mdio | mdio_controller | 2/3/3 | >8/>8/8 | send on mdio (our clock, 24 cycles a bit): word 8 (16 bits) (-17) | -12/-12 | pass (our clock pauses) | 1.05/2.5; 1.28/2.5; 1.28/2.5 |
+| modbus | master | 1/1/1 | 1/1/1 | send on tx/rx (period, 200 cycles a bit): word 1 (11 bits) (2197) | 2197/2197 | pass | 0.3/0.3; 0.3/0.3; 0.3/0.3 |
+| onewire | onewire_master | 1/1/1 | 1/1/1 | send on dq (pulses, 510 cycles a bit): a pulse symbol's later segment (146) | 147/147 | pass | 0.118/0.118; 0.118/0.118; 0.118/0.118 |
+| ps2 | keyboard_device | 1/1/1 | 1/1/1 | receive on data (our clock, 4800 cycles a bit): word 3 (1 bits) (2371) | 2376/2376 | pass | 0.0125/0.0125; 0.0125/0.0125; 0.0125/0.0125 |
+| qspi | flash_reader | 2/3/3 | 1/1/1 | send on io0/io1 (our clock, 8 cycles a bit): word 6 (1 bits) (-28) | -19/-19 | pass (our clock pauses) | 1.88/7.5; 2.5/7.5; 2.5/7.5 |
+| sd | sd_host | 2/3/3 | 1/1/1 | receive on cmd (our clock, 16 cycles a bit): receive word 10 (6 bits, after 1-bit words): its RX item (-59) | -43/-43 | FAIL: 1160 words | 1.22/3.75; 1.58/3.75; 1.58/3.75 |
+| sent | sent_transmitter | 2/2/2 | 1/1/1 | send on sent_tx (period, 180 cycles a bit): word 58 (12 bits) (105) | 168/168 | pass | 0.333/0.333; 0.333/0.333; 0.333/0.333 |
+| usb_ls | usb_device | 2/2/2 | 2/2/2 | receive on dm (period, 40 cycles a bit): read 8 (1 bits) before the next word (1 bits) (34) | 44/44 | FAIL: 2160 words | 1.5/1.5; 1.5/1.5; 1.5/1.5 |
+| wiegand | wiegand_reader | 1/1/1 | 1/1/1 | - | -/- | pass | -; -; - |
+| ws2812 | strip#1 | 1/1/1 | 1/1/1 | send on dout (pulses, 75 cycles a bit): a pulse symbol's later segment (23) | 24/24 | pass | 0.8/0.8; 0.8/0.8; 0.8/0.8 |
+| ws2812 | strip#2 | 1/1/1 | 1/1/1 | send on dout (pulses, 75 cycles a bit): a pulse symbol's later segment (23) | 24/24 | pass | 0.8/0.8; 0.8/0.8; 0.8/0.8 |
+
+instances (of 49) at the protocol's top speed within 8 slots, checker: A 42, B 43, C 43
+instances the compiler fits in <= 8 slots at top speed: A 46, B 48, C 49
+compiler: sum of slots over fitting instances, A: 48
+compiler: sum of slots over fitting instances, B: 59
+compiler: sum of slots over fitting instances, C: 63
+
+FAIL rows fail on program words (> 1024), not on time; can_node also on a
+decision too fast under A.

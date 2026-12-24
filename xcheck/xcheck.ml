@@ -3,14 +3,14 @@
    instance of every board of dsl/examples and dsl/fanout. The two meet
    only through the IR.
 
-   On the compiler's own machine (the ISA study's: 32-bit port FIFOs, no
-   interlock; Barrel_model.study) the checker's estimate must be an upper
+   On the compiler's own machine (the ISA study's: 32-bit port FIFOs, selected
+   issue variant; Barrel_model.study) the checker's estimate must be an upper
    bound of the compiler's, as compile/test requires of the engine target:
    - slots, per transfer and per instance (more than 8: 9);
    - program words (the checker's, ISA A);
    - ports (the checker: one per pin; the compiler: one per line), watches,
      soft flags and ~on entries armed at once.
-   Then the real machine (tport, the interlock: Barrel_model.real, what the
+   Then the real machine (tport, selected variant: Barrel_model.real, what the
    barrel target checks): per instance its slots, its tightest check, and
    for a transfer that misses, the speed it fits at.
    xcheck [-v] [-table]: -v every transfer's events, both sides; -table the
@@ -39,7 +39,7 @@ let events_k (x : M.xfer) =
   Printf.printf "    checker  %d P=%s s=%d %s:" (List.length evs) (match x.p with Some p -> string_of_int p | None -> "-") x.sample (if x.recv then "rx" else "tx");
   List.iter
     (fun (e : M.fev) ->
-      Printf.printf " %s%d/%d%s" (match e.fk with M.Out -> "o" | In -> if e.frx then "i" else "b" | Soft -> "s" | Drv -> "d") e.fbits e.fc (if e.fdec then "!" else ""))
+      Printf.printf " %s%d/%d%s" (match e.fk with M.Skip -> "k" | Late_read -> "l" | M.Out -> "o" | In -> if e.frx then "i" else "b" | Soft -> "s" | Drv -> "d") e.fbits e.fc (if e.fdec then "!" else ""))
     evs;
   print_newline ()
 
@@ -80,6 +80,15 @@ let () =
               else
                 List.iteri
                   (fun j ((c : Tm.xresult), (k : M.xresult)) ->
+                    let compiler_skips =
+                      Tm.flat ~crc_wide Tm.A (List.rev c.x.x_trace)
+                      |> List.filter_map (fun (e : Tm.fev) -> if e.k = L.Ev_skip then Some e.bits else None)
+                    in
+                    let checker_skips =
+                      M.events k.x
+                      |> List.filter_map (fun (e : M.fev) -> if e.fk = M.Skip then Some e.fbits else None)
+                    in
+                    if compiler_skips <> checker_skips then fail "%s: transfer %d: receive split mismatch" name j;
                     if k9 k.slots < k9 c.slots then fail "%s: transfer %d: slots: checker %s < compiler %s" name j (so k.slots) (so c.slots))
                   (List.combine cx ks);
               if (verbose || !fails > before) && not table then (
@@ -88,6 +97,9 @@ let () =
         (Barrel.compile_program board ir) ir.instances)
     All_boards.all;
   if table then (
+    Printf.printf "Variant %s%s\n\n"
+      (match M.variant with A -> "A" | B -> "B" | C -> "C")
+      (match M.variant with A -> "" | B | C -> " (the checker costs each op at the rule's worst separation, 3)");
     print_endline "| board | instance | slots | tightest check (cycles to spare at those slots) | barrel | top speed it fits |";
     print_endline "|---|---|---|---|---|---|";
     List.iter
@@ -110,7 +122,14 @@ let () =
           String.concat "; "
             (List.filter_map
                (fun (x : Pb.xfer) ->
-                 match (x.slots, x.max_p) with None, Some p' -> Some (Printf.sprintf "%s at %d cycles a bit (P=%s)" x.line p' (match x.p with Some p -> string_of_int p | None -> "-")) | _ -> None)
+                 match x.p with
+                 | Some p when p > 0 ->
+                     let reached = match x.slots, x.max_p with
+                       | Some _, _ -> Some p | None, slower -> slower in
+                     Some (Printf.sprintf "%s / %.3g Mbit/s"
+                       (match reached with Some q -> Printf.sprintf "%.3g" (60. /. float q) | None -> "?")
+                       (60. /. float p))
+                 | _ -> None)
                nd.xfers)
         in
         Printf.printf "| %s | %s | %s | %s | %s | %s |\n" board inst (so nd.slots) tight verdict (if fit = "" then "" else fit))
