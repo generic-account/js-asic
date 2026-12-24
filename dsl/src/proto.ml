@@ -383,19 +383,45 @@ module Timing = struct
     single "Timing.clocked" clock;
     let h = constant "Timing.clocked ~t_hold:" t_hold in
     if h >= 1 lsl Chip.hold_bits then err "Timing.clocked ~t_hold: %d cycles; less than 2^%d (isa.ml's HOLD)" h Chip.hold_bits;
-    (* against the first phase's shortest (a run-time one: its ~min) *)
-    (match shortest 2 (fst (phases ~sample ~t_low ~t_high)) with
-    | Some l when h >= l -> err "Timing.clocked: t_hold (%d cycles) is not inside the first phase (%d cycles at least)" h l
-    | None when h > 0 -> err "Timing.clocked: t_hold %d against a run-time first phase without ~min" h
-    | _ -> ());
-    let idle = Option.value idle ~default:(if sample = Rise then Low else High) in
-    (* lang-ext F4: ~read, ~sample:Both *)
+    if sample = Both && clock.kind = Open_drain then err "Timing.clocked ~sample:Both: an open-drain clock (its high phase is the wire's)";
+    (* against the first phase's shortest (a run-time one: its ~min); on
+       Both, each phase is a bit's *)
+    let firsts = if sample = Both then [ t_low; t_high ] else [ fst (phases ~sample ~t_low ~t_high) ] in
+    List.iter
+      (fun first ->
+        match shortest 2 first with
+        | Some l when h >= l -> err "Timing.clocked: t_hold (%d cycles) is not inside %s (%d cycles at least)" h (if sample = Both then "a phase" else "the first phase") l
+        | None when h > 0 -> err "Timing.clocked: t_hold %d against a run-time first phase without ~min" h
+        | _ -> ())
+      firsts;
+    (* a bit is its two phases (Both: one); the read lies inside it, and
+       on Both is seen before the phase ends *)
+    Option.iter
+      (fun r ->
+        let r = constant "Timing.clocked ~read:" r in
+        let bits = if sample = Both then [ t_low; t_high ] else [ fst (phases ~sample ~t_low ~t_high) ] in
+        List.iter
+          (fun first ->
+            let len =
+              if sample = Both then shortest 2 first
+              else Option.bind (shortest 2 first) (fun a -> Option.map (( + ) a) (shortest 2 (snd (phases ~sample ~t_low ~t_high))))
+            in
+            match len with
+            | None -> err "Timing.clocked ~read: a run-time phase without ~min"
+            | Some n when sample = Both && r + latency_in + latency_out > n ->
+                err "Timing.clocked ~read:%d on Both: the read is seen %d cycles after the edge (3 + read), after the phase (%d cycles) ends" r
+                  (r + latency_in + latency_out) n
+            | Some n when r < 1 || r >= n -> err "Timing.clocked ~read:%d: not inside the bit (1..%d cycles after its first edge)" r (n - 1)
+            | _ -> ())
+          bits)
+      read;
+    let idle = Option.value idle ~default:(if sample = Fall then High else Low) in
     Clocked { clock; sample; idle; t_low; t_high; t_hold; read }
 
   (* The settle check: each phase is at least p/2 - 1 cycles, and tx must
      have changed on the pin within it: the change edge is seen 2 cycles
      late, tx changes t_hold later and reaches the pin 1 cycle after that. *)
-  let clocked_by ?(t_hold = Cycles 0) ?(preload = false) ~min_period ~sample clock =
+  let clocked_by ?(t_hold = Cycles 0) ?(preload = false) ?(release_at_edge = false) ~min_period ~sample clock =
     single "Timing.clocked_by" clock;
     let h = constant "Timing.clocked_by ~t_hold:" t_hold in
     if h >= 1 lsl Chip.hold_bits then err "Timing.clocked_by ~t_hold: %d cycles; less than 2^%d (isa.ml's HOLD)" h Chip.hold_bits;
@@ -403,8 +429,7 @@ module Timing = struct
     let settle = latency_in + h + latency_out in
     if not (settle < (p / 2) - 1) then
       err "Timing.clocked_by: 3 + t_hold (%d cycles) is not less than min_period/2 - 1 (%d cycles)" settle ((p / 2) - 1);
-    (* lang-ext F4: ~preload, ~sample:Both *)
-    Clocked_by { clock; sample; t_hold; min_period; preload }
+    Clocked_by { clock; sample; t_hold; min_period; preload; release_at_edge }
 
   let pulses ~zero ~one ?(others = []) ?tol ?read () =
     (* lang-ext F2: symbols at either level, ~others, ~tol *)
@@ -477,8 +502,20 @@ let line ?tx ?rx ?idle ?(bit_order = Msb_first) ?(coding = Nrz) ?(inverted = fal
   | Manchester, Period { sample = Some _; _ } | Manchester, Period { resync = Some _; _ } ->
       err "line: Manchester places its own reads (no ~sample or ~resync)"
   | _ -> ());
-  (* lang-ext F2: ~inverted; F4: ~de *)
-  Option.iter (single "line ~de") de;
+  (* lang-ext F2: ~inverted *)
+  (* the driver enable is a pin of its own *)
+  Option.iter
+    (fun d ->
+      single "line ~de" d;
+      let is_d = function Some p -> List.mem d (members p) | None -> false in
+      let clock = match timing with Clocked { clock; _ } | Clocked_by { clock; _ } -> Some clock | _ -> None in
+      if is_d tx || is_d rx || is_d clock then err "line ~de:%s: the driver enable is also a pin of the line" d.pin_name;
+      if tx = None then err "line ~de:%s: no ~tx to enable" d.pin_name)
+    de;
+  (match timing with
+  | Clocked_by { preload = true; _ } when tx = None -> err "Timing.clocked_by ~preload: the line has no ~tx"
+  | Clocked_by { release_at_edge = true; _ } when tx = None -> err "Timing.clocked_by ~release_at_edge: the line has no ~tx"
+  | _ -> ());
   { tx; rx; idle; timing; bit_order; coding; inverted; de }
 
 (* lang-ext F2: cell codings *)
@@ -660,7 +697,7 @@ let modulo m x =
    one cannot be told. *)
 let rec lengths ?(m = 8) ?(from = [ 0 ]) items =
   let item = function
-    | Field { x; bits = None; _ } | Expect (x, _) | Reserved x -> Some [ width x mod m ]
+    | Field { x; bits = None; _ } | Expect (x, _) | Reserved x | Park x -> Some [ width x mod m ]
     | Field { x; bits = Some n; _ } -> (
         match const_value n, modulo m n with
         | Some k, _ -> Some [ min (width x) k mod m ]
@@ -1152,7 +1189,7 @@ let clock_pin = function
   | _ -> None
 
 let line_pins l =
-  List.concat_map members (List.filter_map Fun.id [ l.tx; l.rx; clock_pin l.timing ])
+  List.concat_map members (List.filter_map Fun.id [ l.tx; l.rx; clock_pin l.timing; l.de ])
 
 let timing_times = function
   | Period { bit; sample; resync } -> bit :: Option.to_list sample @ Option.to_list resync
@@ -1424,11 +1461,20 @@ let room ~ours (l : line) =
       let sjw = Option.fold ~none:0 ~some:(constant "~resync") resync in
       let room p = (if ours then p - read p else if manchester then read p else p) - sjw in
       Option.map room (shortest 4 bit)
-  | Clocked_by { min_period; t_hold; _ } ->
-      (* each phase is at least p/2 - 1 cycles *)
+  | Clocked_by { min_period; t_hold; sample; _ } ->
+      (* each phase is at least p/2 - 1 cycles; on Both a bit is read at
+         an edge that is the next one's change edge *)
       let p = constant "Timing.clocked_by ~min_period:" min_period in
       let h = constant "Timing.clocked_by ~t_hold:" t_hold in
-      Some (if ours then (p / 2) - 1 + h else 2 * ((p / 2) - 1))
+      if sample = Both then Some (if ours then h else (p / 2) - 1)
+      else Some (if ours then (p / 2) - 1 + h else 2 * ((p / 2) - 1))
+  | Clocked { sample = Both; t_low; t_high; read; _ } ->
+      (* a bit a phase: read [read] into it (default its middle), the next
+         bit due at the next edge; the read is seen 3 cycles after it is
+         issued; room_after takes the 3 off) *)
+      let ph = min (Option.value (shortest 2 t_low) ~default:2) (Option.value (shortest 2 t_high) ~default:2) in
+      let r = match read with Some r -> constant "~read" r | None -> ph / 2 in
+      Some (ph - r)
   | Clocked { sample; t_low; t_high; _ } ->
       (* A bit is its first phase, then the second; we read as the second
          starts. The next bit's first edge ends the second phase, and the
@@ -1459,7 +1505,15 @@ let times_reads ~send (l : line) =
 
 let room_after ~timed ~read ~ours l =
   let issued = ours || match l.timing with Clocked _ -> true | _ -> false in
-  Option.map (fun s -> if timed && read && issued then s - round_trip else s) (room ~ours l)
+  match l.timing with
+  | Clocked { sample; t_low; t_high; read = Some r; _ } when sample <> Both && read && timed ->
+      (* the read is seen 3 cycles after its issue, the work starts at the
+         later of that and the sample edge *)
+      let first, second = Timing.phases ~sample ~t_low ~t_high in
+      let r = constant "~read" r in
+      Option.bind (shortest 2 first) (fun a -> Option.map (fun b -> a + b - max a (r + round_trip)) (shortest 2 second))
+  | Clocked { sample = Both; _ } when read && timed -> Option.map (fun s -> s - round_trip) (room ~ours l)
+  | _ -> Option.map (fun s -> if timed && read && issued then s - round_trip else s) (room ~ours l)
 
 (* Whether this side reads the last bit of [n] ([prev] if it has none):
    [reads], the receiver's side; [back], the sender's in a [monitored] or
@@ -1468,7 +1522,7 @@ let rec read_last ~reads ~back prev n =
   let all ~reads ~back l = List.fold_left (read_last ~reads ~back) prev l in
   match n with
   | Field { into = Some _; _ } -> true
-  | Field _ | Expect _ | Reserved _ | Stream _ | Crc _ | Chars _ -> reads || back
+  | Field _ | Expect _ | Reserved _ | Park _ | Stream _ | Crc _ | Chars _ -> reads || back
   | Skip _ -> false (* nobody drives it *)
   | Stuffed { over; _ } -> reads || back || all ~reads ~back over
   | By_receiver l -> all ~reads:(not reads) ~back:false l
@@ -1954,7 +2008,7 @@ let contexts ?scope (l : line) ~hunt f =
         | Stuffed { over; _ } | Chars { over; _ } | Monitored { over; _ } | Arbitration { over; _ } -> go inner first over
         | By_receiver l -> go regions first l
         | Branch (_, a, b) -> let fa = go regions first a in let fb = go regions first b in fa || fb
-        | Field _ | Expect _ | Reserved _ | Skip _ | Stream _ -> add ~first regions; false
+        | Field _ | Expect _ | Reserved _ | Park _ | Skip _ | Stream _ -> add ~first regions; false
         | _ -> first)
       first items
   in
@@ -2024,7 +2078,7 @@ let transfer check u (l : line) f ~sending ~timed =
         if width mod ln <> 0 then err "%s: a crc of %d bits on a line of %d lanes; each item is a whole number of bit times" what width ln;
         List.iter whole over
     | Stuffed _ | Chars _ -> err "%s: stuffed or chars on a line of %d lanes (they add single bits)" what ln
-    | (Field _ | Expect _ | Reserved _ | Stream _ | Skip _) as i -> (
+    | (Field _ | Expect _ | Reserved _ | Park _ | Stream _ | Skip _) as i -> (
         (match i with
         | Field { x; _ } ->
             if not (List.for_all (fun p -> aligned (width p)) (parts x)) then
@@ -2049,6 +2103,17 @@ let transfer check u (l : line) f ~sending ~timed =
   (match own with
   | Some p -> if sending then add_pin u p else add_read u p
   | None -> err "%s on a line without ~%s" what (if sending then "tx" else "rx"));
+  (* the driver enable goes with every transfer this side drives bits in *)
+  Option.iter (fun d -> if sending || List.exists (other_way ~sending) f then add_pin u d) l.de;
+  (* park releases tx in each bit: a pin that can release, one wire, a bit
+     with a read point *)
+  if List.exists (exists_item (function Park _ -> true | _ -> false)) f then (
+    (match l.tx with
+    | Some { kind = Open_drain | Inout; _ } -> ()
+    | Some { kind = Lanes _; _ } -> err "%s: park on lanes" what
+    | Some t -> err "%s: park releases tx, and %s (an output) cannot release" what t.pin_name
+    | None -> ());
+    match l.timing with Pulses _ | Symbols _ -> err "%s: park on a Timing.pulses line (a symbol has no read point to release at)" what | _ -> ());
   (* a ~resync transfer resyncs on rx *)
   if (match l.timing with Period { resync = Some _; _ } -> true | _ -> false) || List.exists (other_way ~sending) f then (
     match other with
@@ -2186,6 +2251,7 @@ let rec check u c n =
         Option.iter (write u "field ~into") into)
   | Expect (x, e) -> due ("expect " ^ show x) n; between ~runs:c.reads "expect" e
   | Reserved x -> due ("reserved " ^ show x) n
+  | Park x -> due ("park " ^ show x) n
   | Skip k ->
       due ~ours:false ~own:(own_work ~sending:(not c.reads) n) ("skip " ^ show k) n;
       uses "skip" ~later:c.later k;
@@ -2807,7 +2873,7 @@ let program_words ?(share = true) (p : process) =
   in
   let own = function
     | Field { x; bits; _ } -> data_items x + operand_words x + opt ops bits
-    | Expect (x, _) | Reserved x -> constant_words x
+    | Expect (x, _) | Reserved x | Park x -> constant_words x
     | Skip n -> 1 + ops n
     | Stream { words; count; _ } -> 1 + opt ops words + opt (fun _ -> 1) count (* its UNTIL header *)
     | Crc _ -> 1 (* its CHECK *)
@@ -2979,7 +3045,7 @@ let program_words ?(share = true) (p : process) =
               push t;
               join := true
           | Goto _ | Fail _ -> leaf ~site:false ~falls:false ()
-          | Hold _ | Wait (_, None, _, _) | Assign _ | Push _ | Pop _ | Drive _ | Field _ | Reserved _ | Skip _ -> leaf ()
+          | Hold _ | Wait (_, None, _, _) | Assign _ | Push _ | Pop _ | Drive _ | Field _ | Reserved _ | Park _ | Skip _ -> leaf ()
           | Stream { count = Some _; _ } -> leaf ~site:false ~ret:false ()
           | Expect (_, e) | Stream { else_ = Some e; _ } -> leaf ~site:false ~ret:(not (last && e <> [])) ()
           | Stream _ -> leaf ()

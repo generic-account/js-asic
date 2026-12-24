@@ -52,8 +52,9 @@ type line_timing =
   | Period of { bit : time; sample : time option; resync : time option (* CAN's, by at most this *) }
   (* [read]: rx is read this long after the bit's first edge (None: at its sample edge) *)
   | Clocked of { clock : pin; sample : edge; idle : level; t_low : time; t_high : time; t_hold : time; read : time option }
-  (* [preload]: a fresh send drives its first bit as it starts *)
-  | Clocked_by of { clock : pin; sample : edge; t_hold : time; min_period : time; preload : bool }
+  (* [preload]: a fresh send drives its first bit as it starts, to the first change edge; [release_at_edge]:
+     tx driven in a transfer's last bit releases only at the next change edge *)
+  | Clocked_by of { clock : pin; sample : edge; t_hold : time; min_period : time; preload : bool; release_at_edge : bool }
   | Pulses of { zero : (level * time) list; one : (level * time) list; read : time option }
   (* An alphabet of symbols: [zero] and [one] carry data bits, [others] are
      sent and read by [Sym] items; symbols may start at either level. With
@@ -200,6 +201,7 @@ let line_ext (l : line) =
   (match l.timing with
   | Clocked { read = Some _; _ } -> [ "Timing.clocked ~read" ]
   | Clocked_by { preload = true; _ } -> [ "Timing.clocked_by ~preload" ]
+  | Clocked_by { release_at_edge = true; _ } -> [ "Timing.clocked_by ~release_at_edge" ]
   | Symbols _ -> [ "Timing.pulses symbols (other levels, ~others, ~tol)" ]
   | _ -> [])
   @ (match l.timing with Clocked { sample = Both; _ } | Clocked_by { sample = Both; _ } -> [ "~sample:Both" ] | _ -> [])
