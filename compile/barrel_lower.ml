@@ -2946,6 +2946,10 @@ let split_apply st s =
       s.sx.x_trace <- Ev { kind = Ev_skip; bits = s.rest; pre = [] } :: Ev { e with bits = 1; pre } :: tr
   | _ -> assert false
 
+(* the translation-validation certificate's hook (compile/barrel_cert.ml):
+   a machine's state labels and ~on handler labels as it is lowered *)
+let on_machine : (st -> node -> (int * int) list -> int list -> unit) ref = ref (fun _ _ _ _ -> ())
+
 let rec steps st (l : node list) = List.iter (step st) l
 
 and step st (n : node) =
@@ -3053,6 +3057,7 @@ and step1 st (n : node) =
             (h, target))
           on
       in
+      !on_machine st n labels (List.map fst handlers);
       st.ons <- e0 + List.length on;
       st.max_ons <- max st.max_ons st.ons;
       let exit = label st in
@@ -3180,6 +3185,9 @@ type result = {
   issues : string list;
 }
 
+(* the certificate's hook: the state a lowering ends in, with its result *)
+let on_lowered : (st -> result -> unit) ref = ref (fun _ _ -> ())
+
 (* var words by use, for promotion *)
 let var_uses (p : process) =
   let tbl = Hashtbl.create 16 in
@@ -3244,7 +3252,7 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
   in
   let persist = List.fold_left (fun m r -> m lor (1 lsl r)) 0 regs in
   let code, origin = if !optimize then Barrel_opt.run ~persist ~crc_wide ~entries:keep unopt else (unopt, []) in
-  {
+  let r = {
     code = C.optimize ~keep code;
     unopt;
     persist;
@@ -3263,4 +3271,6 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
     polys = st.polys;
     promoted = List.length regs;
     issues = st.issues;
-  }
+  } in
+  !on_lowered st r;
+  r

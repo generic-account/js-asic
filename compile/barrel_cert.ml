@@ -1,0 +1,128 @@
+(* The translation-validation certificate of a barrel ISA A program
+   (jsc -target barrel-a -cert DIR; checked by verif/tv). Per instance, a
+   text file DIR/<board>.<instance>.cert:
+
+     cert 1
+     instance <board> <instance> <process>
+     w <addr> <hex>                       the program, ISA A words
+     entry <transaction index> <addr>     where each transaction starts
+     home <var id> <word> r <reg>         where a var word lives at every
+     home <var id> <word> p <offset>        block boundary (all of them)
+     persist <mask>                       registers that outlive a transaction
+     port <p> <line key>                  port p carries this line
+     chan <index> <channel id>            CHK/POP/PUSH channel numbers
+     pin <chip pin> <pin id>              DRV/RDP pin numbers
+     watch <slot> <condition>             EVT/WAIT watch sources
+     poly <index> <width> <poly>          CRC table entries
+     state <t> <m> <s> <addr>             block correspondence: state s of
+                                          the m-th machine (pre-order) of
+                                          transaction t starts at addr
+     handler <t> <m> <i> <addr>           its ~on entry i's handler
+     late <addr>                          an IN of the receive split: it
+                                          reads bits received before the
+                                          OUTs just before it
+     end
+
+   Only data the lowering already has; the checker trusts none of it
+   beyond using it as the claimed correspondence (a wrong home or state
+   address makes the proof fail, not pass). *)
+open Protodsl
+module L = Barrel_lower
+module C = Barrel_code
+
+let enabled = ref false
+
+type info = {
+  homes : ((int * int) * L.home) list;
+  ports : (string * int) list;
+  chans : int list;
+  pins : (int * int) list; (* pin id, chip pin *)
+  watches : string list;
+  polys : (int * int) list;
+  machines : (Ir.node * (int * int) list * int list) list; (* node, state labels, handler labels *)
+}
+
+let pending : (L.st * (Ir.node * (int * int) list * int list) list ref) list ref = ref []
+let infos : (C.ins list * info) list ref = ref []
+
+let () =
+  (L.on_machine :=
+     fun st n labels handlers ->
+       if !enabled then
+         match List.assq_opt st !pending with
+         | Some l -> l := (n, labels, handlers) :: !l
+         | None -> pending := (st, ref [ (n, labels, handlers) ]) :: !pending);
+  L.on_lowered :=
+    fun st r ->
+      if !enabled then (
+        let ms = match List.assq_opt st !pending with Some l -> List.rev !l | None -> [] in
+        pending := List.filter (fun (s, _) -> s != st) !pending;
+        let info =
+          { homes = Hashtbl.fold (fun k h acc -> (k, h) :: acc) st.L.homes [] |> List.sort compare; ports = st.L.ports; chans = st.L.chans;
+            pins = Hashtbl.fold (fun id n acc -> (id, n) :: acc) st.L.pins [] |> List.sort compare; watches = st.L.watches; polys = st.L.polys; machines = ms }
+        in
+        infos := (r.unopt, info) :: !infos)
+
+(* the machines of a transaction, pre-order (Target.iter_node) *)
+let machines_of (t : Ir.transaction) =
+  let out = ref [] in
+  List.iter (Target.iter_node (fun n -> match n with Ir.Machine _ -> out := n :: !out | _ -> ())) t.body;
+  List.rev !out
+
+let index_q x l =
+  let rec go i = function [] -> None | y :: r -> if y == x then Some i else go (i + 1) r in
+  go 0 l
+
+let write ~dir (inst : Ir.instance) (i : Barrel.inst) =
+  match i.lowered with
+  | None -> ()
+  | Some r -> (
+      match List.assq_opt r.unopt !infos with
+      | None -> failwith ("Barrel_cert: no record of the lowering of " ^ i.name)
+      | Some info ->
+          let la = C.layout_a r.code in
+          let file = Filename.concat dir (Printf.sprintf "%s.%s.cert" i.board i.name) in
+          let oc = open_out file in
+          let p fmt = Printf.fprintf oc fmt in
+          p "cert 1\ninstance %s %s %s\n" i.board i.name i.process;
+          Array.iteri (fun a o -> p "w %d %08x\n" a (Js_asic.Bisa.encode_a o)) la.a_ops;
+          let txs = inst.process.transactions in
+          List.iteri
+            (fun ti (t : Ir.transaction) ->
+              match List.assoc_opt t.t_name r.entries with Some l -> p "entry %d %d\n" ti (C.resolve la.a_label l) | None -> ())
+            txs;
+          List.iter (fun ((id, k), h) -> match h with L.Hreg reg -> p "home %d %d r %d\n" id k reg | Hpage off -> p "home %d %d p %d\n" id k off) info.homes;
+          p "persist %d\n" r.persist;
+          List.iter (fun (k, port) -> p "port %d %s\n" port k) info.ports;
+          List.iteri (fun ix c -> p "chan %d %d\n" ix c) info.chans;
+          List.iter (fun (id, n) -> p "pin %d %d\n" n id) info.pins;
+          List.iteri (fun ix w -> p "watch %d %s\n" ix w) info.watches;
+          List.iteri (fun ix (w, poly) -> p "poly %d %d %d\n" ix w poly) info.polys;
+          (* the receive split's late reads: INs of bits already received
+             before the OUTs just before them (Barrel_lower.split_flush) *)
+          let late = ref [] in
+          let rec walk = function
+            | L.Ev { kind = L.Ev_late; pre; _ } -> (match List.rev pre with (Js_asic.Bisa.In _ as o) :: _ -> late := o :: !late | _ -> ())
+            | L.Ev _ -> ()
+            | L.Loop { body; _ } -> List.iter walk body
+          in
+          List.iter (fun (x : L.xfer) -> List.iter walk x.x_trace) r.xfers;
+          Array.iteri
+            (fun a o -> if List.exists (fun l -> l == o || List.exists (fun (n, o0) -> n == o && o0 == l) r.origin) !late then p "late %d\n" a)
+            la.a_ops;
+          (* the block correspondence: labels that survived to the final code *)
+          let addr l = Hashtbl.find_opt la.a_label l in
+          List.iteri
+            (fun ti (t : Ir.transaction) ->
+              let ms = machines_of t in
+              List.iter
+                (fun (n, labels, handlers) ->
+                  match index_q n ms with
+                  | None -> ()
+                  | Some mi ->
+                      List.iter (fun (s, l) -> match addr l with Some a -> p "state %d %d %d %d\n" ti mi s a | None -> ()) labels;
+                      List.iteri (fun hi l -> match addr l with Some a -> p "handler %d %d %d %d\n" ti mi hi a | None -> ()) handlers)
+                info.machines)
+            txs;
+          p "end\n";
+          close_out oc)

@@ -1,0 +1,12 @@
+; tv: translation validation, ISA A programs against their DSL source
+; (docs/verification.md, layer 2). The boards are copied in, as for jsc.
+(copy_files# ../../dsl/examples/{glitch,uart,spi,i2c,can,swd,eth10,boards}.ml)
+(copy_files# ../../dsl/fanout/{biss,can_fd,cec,dali,dmx512,dshot,hdlc,i2s,ir_nec,jtag,lin,mdio,modbus,onewire,ps2,qspi,sd,sent,usb_ls,wiegand,ws2812}.ml)
+(copy_files# ../../compile/bin/all_boards.ml)
+(copy_files# ../protocols/*.ml)
+
+(executable
+ (name tv_main)
+ (libraries protodsl js_asic jscompile jsverif unix)
+ (preprocess
+  (pps ppx_proto)))

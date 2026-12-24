@@ -1,0 +1,5 @@
+; The verification layers' shared core (docs/verification.md): SMT terms
+; and a solver pipe, the IR's symbolic semantics, proof reports.
+(library
+ (name jsverif)
+ (libraries protodsl js_asic jscompile unix))
