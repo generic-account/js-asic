@@ -95,6 +95,56 @@ as starting high (it read it as low).
 
 ## Lowering (barrel ISA): plans for a later job
 
-(filled in per construct)
+Each group's plan is in its own note. The index and the hardware asks are
+below. Protocols: set 1 is from minimal-changes.md §3, set 2 from
+heldout-2.md.
 
-- F1: docs/studies/lang-ext-timing.md
+| group | plan | needs new hardware? |
+|---|---|---|
+| F1 anchored timing | lang-ext-timing.md | one port event (asks 6, 7) |
+| F2 line alphabets | lang-ext-alpha.md | none required. The cell table and invert bits are optional speed-ups (asks 4, 8, 9) |
+| F3 data | lang-ext-data.md | 3 ISA/channel changes (asks 1-3), 1 optional (ask 5) |
+| F4 clocks, line properties | lang-ext-clock.md | 1 small port change (ask 10), 1 conditional (ask 11) |
+
+### Hardware asks (ISA ops, port features), deduplicated
+
+These are what the owner decides on for the ISA and the port. "Fallback"
+means what the compiler does if the ask is not taken.
+
+| # | ask | kind | constructs | held-out protocols | fallback if not taken |
+|---|---|---|---|---|---|
+| 1 | `STX rs, [ra + imm]`: an indexed store (M format, ST's write path) | ISA, new op | `array` stores (`buf.%(i) <- v`) | none of the probes needs it (general buffers) | none: var arrays stay barrel-refused |
+| 2 | POP with a "peek at index" flag (`POP rd, ch, peek, ri`), or a channel head/count read (`CSTAT`) | ISA + bchan | `peek` | IO-Link COM3 (set 2) | none: `peek` stays barrel-refused |
+| 3 | Channel read cursor separate from the head; the end of a frame moves the head by the takes, or keeps them (kept = max). Plus `CCOMMIT ch` (or a POP flag) | ISA + bchan.ml end-of-frame | `stream ~keep`, `commit` | none of the probes needs it (retransmit on NAK) | none: keep/commit stay barrel-refused |
+| 4 | OUT/IN `raw` flag: bypass the port cell table | ISA flag | raw `cells "..."` | S/PDIF preambles, 1553 sync, FlexRay FES (set 1) | only needed if ask 8 is taken; else raw cells are plain NRZ at the cell rate |
+| 5 | A chip-wide soft-flag bank that every thread's watch slots can read (today `SFLG` is per thread) | ISA/condition unit, optional | `wait` on a 1-bit `let%shared` | SpaceWire full duplex, dual 1553 RT (set 1) | a poll loop (LD, B) with latency of one thread interval, which the model counts |
+| 6 | A port event "the queued PSTART has started" as a WAIT source | port + condition unit | `receive ~at:(window ..) ~else_` when the other side makes the start (chars start bit, `~on_edge`, a symbol) | 1553 RT response, UPDI guard time, PS/2 host, LIN response (set 1); KNX response windows, Commodore IEC deadlines (set 2) | poll `PSTAT 2` in a loop with the T check: bounded, but a word pair per pass, so wider windows |
+| 7 | @T with a count already in the past: the delay subtractor in bit_port.ml must saturate at 0, not wrap to a long delay | port, check/fix | `send ~at`, `receive ~at` (ours) | as ask 6 | the compiler emits plain OUT when the model proves the run passes a + lo − 4 |
+| 8 | Port cell table + coding state (2 × states × n bits, n ≤ 4, states ≤ 4; about 140 flops), loaded by a PCFG field; a pattern in no entry sets the sticky violation event (4p+2, shared with mon/arb) | port, optional | `Coding.cells`, `Coding.biphase_mark`, `coded ~else_` | S/PDIF/AES3, 1553 no-middle, ARINC RZ (set 1); KNX TP1 3-cell bits (set 2); data-strobe also needs M7 | software: LDX per bit + IN/compare decode, about 4 ops a bit (slow rates only). council-1's `rel`/`inv` mode bits are a cheaper option for biphase-mark TX |
+| 9 | Invert bits per port, tx and rx (XOR at the pin after the od decision), set by PCFG | port, optional (2 flops a port) | `line ~inverted` | S.BUS (set 1); SDI-12 (set 2) | 1 XOR per word on OUT/IN; DRV levels and TSMP/watch slots mapped in the compiler |
+| 10 | ck mode with both erise and efall: every edge is E_read, and E_change = E_read + a (a 2-input term in the edge logic) | port, small | `clocked_by ~sample:Both` (their clock) | QSPI DTR target, SpaceWire RX (set 1, which also needs M7) | none: Both on their clock stays barrel-refused. Both on our clock needs nothing |
+| 11 | A "release at E_read / at the next E_change" item flag (a P-format spare bit), if a seg/release item cannot already wait for a ck edge | port + ISA flag, conditional | `park` on `clocked_by`, `clocked_by ~release_at_edge` | MIPI RFFE bus park, cJTAG turnaround (set 2); SMBus ACK release (set 1) | none if tport's seg item can already start on E_read/E_change (to check). Note: the P spare bits are also M8's od-per-item flag |
+
+The lowerings also rely on these existing bisa ops. A frozen ISA must
+keep them: `TIME`, `SETT`/`ADDT` (base 0/1/2, the WAIT stamp), `OUT @T`,
+`PSTART p,1` and `p,2,rs` (es), `PSTAT` (port stamp), watch slots on an
+rx change, `LDX`, `EXT`/`INS`, `BREV` (`field ~order`), `ADDC`
+(`Add_carry` sums), the CRC op with the 4-entry poly table
+(`crc_acc`: distinct (width, poly) count toward it), and `DRV`. council-1
+warns that some of these may not be in the silicon ISA. The asks above
+assume they are.
+
+No hardware needed: hold/wait `~from`, `min_gap` (a checker promise),
+`~on_edge` (es), alphabets/`~tol`/`sym`/`syms` (DRV/WAIT/stamp software),
+`chars ~data:5..9`, accumulators, loop, constant tables, shared vars
+(poll), `Timing.clocked ~read` and `park` on our clock (data port a/b),
+`~sample:Both` on our clock, `~preload` (port ck preload exists),
+`field ~order`. `line ~de` costs a third port and a pin per RS-485 line
+(Modbus RTU, DMX, PROFIBUS), but no new feature.
+
+Interfaces, not ISA: the host image (bhost.ml) gains constant tables in
+data SRAM, the base/width/length of each host array per thread,
+shared-var addresses, and (ask 8) cell tables. Barrel_model gains the
+costs listed in each plan: run overrun and window slack, the min_gap
+rule, cells per bit, symbol segment costs, feed, peek, LDX/STX, loop
+passes, the shared poll, the half-period due, and the BREV op.
