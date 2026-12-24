@@ -14,3 +14,4 @@ Owner decision (2026-12-24): mild contamination (the orchestrator chose the list
 |---|---|---|---|---|
 | 1 | 13 | 2026-12-24 | 2026-12-24 at 647c526 | (not recorded at sealing) |
 | 2 | 16 | 2026-12-24 | 2026-12-24 at 167d9e8 | (not recorded at sealing) |
+| 3 | 16 | 2026-12-24 | not yet | 8949da98a3383e941b85db42e6397cd58ad4b7491d4d0d90d7e2f2557cd72df9 |
