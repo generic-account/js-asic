@@ -1,0 +1,17 @@
+; Throwaway measurement prototype (barrel core + timed ports); see barrel.ml.
+; Area / timing: proto/barrel/measure.sh
+
+(library
+ (name barrel_proto)
+ (modules barrel)
+ (libraries base hardcaml))
+
+(executable
+ (name gen)
+ (modules gen)
+ (libraries base stdio hardcaml barrel_proto))
+
+(test
+ (name test_barrel)
+ (modules test_barrel)
+ (libraries base stdio hardcaml barrel_proto))
