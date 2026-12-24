@@ -147,7 +147,7 @@ let bit_times (prog : Ir.program) =
           | Period { bit; _ } -> time_cycles bit
           | Clocked { t_low; t_high; _ } -> ( match (time_cycles t_low, time_cycles t_high) with Some a, Some b -> Some (a + b) | _ -> None)
           | Clocked_by { min_period; _ } -> time_cycles min_period
-          | Pulses { zero; one; _ } ->
+          | Pulses { zero; one; _ } | Symbols { zero; one; _ } ->
               let sum l = List.fold_left (fun acc (_, t) -> match (acc, time_cycles t) with Some a, Some b -> Some (a + b) | _ -> None) (Some 0) l in
               ( match (sum zero, sum one) with Some a, Some b -> Some (max a b) | _ -> None)
         in

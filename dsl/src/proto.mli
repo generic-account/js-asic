@@ -209,6 +209,10 @@ val output : [ `Low | `High ] pin_kind
 val open_drain : [ `Read | `Low | `Released ] pin_kind
 val inout : [ `Read | `Low | `High | `Released ] pin_kind
 
+val min_gap : time -> ([> `Read ] as 'c) pin_kind -> 'c pin_kind
+(** [let%pin a = min_gap (ns 500) input]: the other side's promise, the
+    shortest time between two edges of the pin (a constant). (lang-ext F1) *)
+
 type +'can level
 
 val low : [> `Low ] level
@@ -388,7 +392,7 @@ type no_machine
     bit) are assumed; beyond them, what is read is unspecified. *)
 
 type timing
-type edge = Ir.edge = Rise | Fall
+type edge = Ir.edge = Rise | Fall | Both
 
 module Timing : sig
   val period : ?sample:time -> ?resync:time -> time -> timing
@@ -405,11 +409,11 @@ module Timing : sig
       [period ~sample:(ns 1500) ~resync:(ns 100) (us 2)]. *)
 
   val clocked :
-    sample:edge -> ?idle:[< `Low | `High ] level -> t_low:time -> t_high:time -> ?t_hold:time -> [> `Low ] pin -> timing
+    sample:edge -> ?idle:[< `Low | `High ] level -> t_low:time -> t_high:time -> ?t_hold:time -> ?read:time -> [> `Low ] pin -> timing
   (** [t_hold] defaults to 0, and is a constant, less than the first
       phase's shortest (a run-time one's [~min]) and 2^[Chip.hold_bits]. *)
 
-  val clocked_by : ?t_hold:time -> min_period:time -> sample:edge -> [> `Read ] pin -> timing
+  val clocked_by : ?t_hold:time -> ?preload:bool -> min_period:time -> sample:edge -> [> `Read ] pin -> timing
   (** [min_period], a constant: the other side's shortest period. The
       checks take each phase to be at least [min_period/2 - 1] cycles;
       tx reaches the pin [3 + t_hold] cycles after the change edge (seen
@@ -420,6 +424,8 @@ module Timing : sig
   val pulses :
     zero:([< `Low | `High | `Released ] level * time) list ->
     one:([< `Low | `High | `Released ] level * time) list ->
+    ?others:([< `Low | `High | `Released ] level * time) list list ->
+    ?tol:time ->
     ?read:time ->
     unit ->
     timing
@@ -439,7 +445,7 @@ type bit_order = Ir.bit_order =
   | Msb_first
   | Lsb_first (** bit 0 first, so whole bytes go little-endian *)
 
-type coding = Ir.coding = Nrz | Nrzi | Manchester
+type coding = Ir.coding = Nrz | Nrzi | Manchester | Cells of Ir.cells
 (** [Nrzi]: a 0 changes the level, a 1 keeps it (USB, HDLC); items, [crc]
     and [stuffed] see the bits before coding. Fresh, a send starts from
     tx's level, a receive from the level read just before its first bit.
@@ -447,6 +453,12 @@ type coding = Ir.coding = Nrz | Nrzi | Manchester
     The reader takes a receive's first transition, then each one at least
     3/4 bit after the last it took, as a bit's middle; the bit is the
     level 1/4 bit after it. No middle, no bit: a fresh receive waits. *)
+
+(** Cell codings (lang-ext F2). *)
+module Coding : sig
+  val cells : n:int -> ?states:int -> (bit:bool -> state:int -> bool list * int) -> coding
+  val biphase_mark : coding
+end
 
 type line
 
@@ -460,6 +472,8 @@ val line :
   ?idle:[< `Low | `High | `Released ] level ->
   ?bit_order:bit_order ->
   ?coding:coding ->
+  ?inverted:bool ->
+  ?de:[> `Low | `High ] pin ->
   timing ->
   line
 
@@ -491,7 +505,7 @@ val line :
     frame reaches it, and costs as in a step, inside the bit before. A
     sent expression is taken as its first bit is due. *)
 
-val field : ?bits:t -> ?into:t -> t -> ('s, 'e) item
+val field : ?bits:t -> ?into:t -> ?order:bit_order -> t -> ('s, 'e) item
 (** With [~bits:n], only the first n bits (in wire order) go on the wire
     (a larger n means all of them); a reader zeroes the rest. A count the
     bit unit reads ([~bits], [skip], [stream ~words]) is a constant less
@@ -508,7 +522,14 @@ val skip : t -> ('s, 'e) item
     a clock we drive keeps running). *)
 
 val stream :
-  ?words:t -> ?until:t -> ?count:t -> ?into:[ `To_host ] channel -> ?else_:('s, 'e) step list -> _ channel -> ('s, 'e) item
+  ?words:t ->
+  ?until:t ->
+  ?count:t ->
+  ?into:[ `To_host ] channel ->
+  ?else_:('s, 'e) step list ->
+  ?keep:bool ->
+  _ channel ->
+  ('s, 'e) item
 (** [words] words (default 1) straight from / to a host FIFO. The
     sender reads each word from a [from_host] FIFO when its first bit is
     due (beyond the FIFO's depth it finds none), and removes the words it
@@ -566,7 +587,7 @@ val stuffed : ?value:t -> ?else_:('s, 'e) step list -> after:int -> ('s, 'e) ite
     alike (same [after] and [value], no bit between on some path). *)
 
 val chars :
-  ?parity:[ `Even | `Odd ] -> ?ok:t -> ?else_:('s, 'e) step list -> stop:int -> ('s, 'e) item list -> ('s, 'e) item
+  ?data:int -> ?parity:[ `Even | `Odd ] -> ?ok:t -> ?else_:('s, 'e) step list -> stop:int -> ('s, 'e) item list -> ('s, 'e) item
 (** Asynchronous characters (UART, LIN, DMX, Modbus): every 8 bits of the
     items go as a 0 start bit, the 8 bits, the parity bit if any and
     [stop] (1 to [Chip.stop_bits]) 1s. Sent back to back; the reader waits for each start bit's
@@ -578,6 +599,28 @@ val chars :
     one alike (same parity and stop, no bit between on some path); the
     items must be whole characters (a run-time count must be a multiple
     of 8, e.g. [n @: zero 3]). A [wait] that can end on rx's fall right before a fresh [chars] receive takes its start bit: a build error (let the receive wait; bound it with a [machine ~on]). *)
+
+(** {2 Raw cells and symbols} (lang-ext F2) *)
+
+val cells : ?else_:('s, 'e) step list -> string -> ('s, 'e) item
+val sym : ?else_:('s, 'e) step list -> ([< `Low | `High | `Released ] level * time) list -> ('s, 'e) item
+val syms : into:t -> ?else_:('s, 'e) step list -> ([< `Low | `High | `Released ] level * time) list list -> ('s, 'e) item
+
+(** {2 Checksum accumulators} (lang-ext F3) *)
+
+type acc
+type acc_kind
+
+val crc_acc : ?init:int -> ?xor_out:int -> width:int -> poly:int -> unit -> acc_kind
+val sum_acc : ?init:int -> ?word:int -> ?op:[ `Add | `Add_carry | `Xor ] -> width:int -> unit -> acc_kind
+val feed : acc -> ('s, 'e) item list -> ('s, 'e) item
+val checksum : ?ok:t -> ?else_:('s, 'e) step list -> acc -> ('s, 'e) item
+val reset : acc -> ('s, 'e) step
+val value : acc -> t
+
+(** {2 Clocks we drive} (lang-ext F4) *)
+
+val park : t -> ('s, 'e) item
 
 val by_receiver : ('s, 'e) item list -> ('s, 'e) item
 (** Driven by the receiver (an ACK slot). Not covered by an enclosing
@@ -607,9 +650,31 @@ val seq : ('k, 's, 'e) node list -> ('k, 's, 'e) node (** a group, to name it *)
 
 (** {1 Steps} *)
 
-val send : line -> ('s, 'e) item list -> ('s, 'e) step
+(** {2 Anchors} (lang-ext F1) *)
 
-val receive : ?hunt:t -> ?within:t -> ?else_:('s, 'e) step list -> line -> ('s, 'e) item list -> ('s, 'e) step
+type anchor
+type anchor_decl
+type window
+
+val anchor : anchor_decl (** [let%anchor slot = anchor] *)
+
+val previous : anchor
+val window : time -> time -> window
+val exactly : time -> window
+
+val send : ?mark:anchor -> ?from:anchor -> ?at:window -> line -> ('s, 'e) item list -> ('s, 'e) step
+
+val receive :
+  ?mark:anchor ->
+  ?from:anchor ->
+  ?at:window ->
+  ?on_edge:t ->
+  ?hunt:t ->
+  ?within:t ->
+  ?else_:('s, 'e) step list ->
+  line ->
+  ('s, 'e) item list ->
+  ('s, 'e) step
 (** Starts now. With [~hunt:c], it first skips bits until the last ones
     read equal the constant [c] (at most [Chip.hunt_bits] bits, in the
     line's bit order), e.g. Ethernet's SFD; then the frame (which may be
@@ -625,9 +690,9 @@ val drive : 'l pin -> 'l level -> ('s, 'e) step
 val ( := ) : t -> t -> ('s, 'e) step
 (** Into a var, a result, or a concatenation of distinct ones. *)
 
-val hold : time -> ('s, 'e) step (** exactly this long *)
+val hold : ?mark:anchor -> ?from:anchor -> time -> ('s, 'e) step (** exactly this long *)
 
-val wait : ?timeout:time -> ?else_:('s, 'e) step list -> ?elapsed:t -> t -> ('s, 'e) step
+val wait : ?mark:anchor -> ?from:anchor -> ?timeout:time -> ?else_:('s, 'e) step list -> ?elapsed:t -> t -> ('s, 'e) step
 (** Until the condition holds; [timeout] after the wait starts (as [hold]
     counts), run [else_] instead (then the steps after the [wait], unless
     [else_] jumps). [~elapsed:v] (one var or result of 2 bits or more;
@@ -672,6 +737,20 @@ val pop : [ `From_host ] channel -> into:t -> ('s, 'e) step
     to 16k + 15). *)
 
 val push : [ `To_host ] channel -> t -> ('s, 'e) step
+
+(** {2 FIFO peek and commit, tables, repeat} (lang-ext F3) *)
+
+val peek : ?at:t -> [ `From_host ] channel -> into:t -> ('s, 'e) step
+val commit : [ `From_host ] channel -> ('s, 'e) step
+
+type table
+type table_decl
+
+val table : width:int -> int list -> table_decl
+val array : ?host:bool -> len:int -> width -> table_decl
+val ( .%() ) : table -> t -> t
+val ( .%()<- ) : table -> t -> t -> ('s, 'e) step
+val loop : ?index:t -> t -> ('s, 'e) step list -> ('s, 'e) step
 
 (** {1 Programs} What is loaded onto the chip: placed processes, each on its
     own engine, with its pins on physical pins. *)
@@ -755,6 +834,10 @@ module Declare : sig
   val var : string -> width -> t
   val from_host : string -> width -> [ `From_host ] channel
   val to_host : string -> width -> [ `To_host ] channel
+  val anchor : string -> anchor_decl -> anchor
+  val shared : string -> width -> t
+  val acc : string -> acc_kind -> acc
+  val table : string -> table_decl -> table
   val transaction : string -> (no_machine, 'e) step list -> transaction
   val process : string -> transaction list -> process (** checks the process *)
 

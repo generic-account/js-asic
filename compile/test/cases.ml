@@ -2,7 +2,7 @@
    exactly the construct), for the golden words of test_compile.ml. *)
 open Protodsl.Ir
 
-let pin pin_name pin_id kind = { pin_name; pin_id; kind }
+let pin pin_name pin_id kind = { pin_name; pin_id; kind; min_gap = None }
 let pa = pin "pa" 1 Inout
 let pb = pin "pb" 2 Output
 let pc = pin "pc" 3 Input
@@ -35,7 +35,7 @@ let s = r ~k:Param "s" 19 2
 let n = r "n" 20 8
 let rx_ch = { chan_name = "rx"; chan_id = 1; chan_width = 8; chan_depth = 16; to_host = true }
 let tx_ch = { chan_name = "tx"; chan_id = 2; chan_width = 32; chan_depth = 8; to_host = false }
-let line = { tx = Some pa; rx = Some pa; idle = High; bit_order = Lsb_first; coding = Nrz; timing = Period { bit = Cycles 20; sample = None; resync = None } }
+let line = { tx = Some pa; rx = Some pa; idle = High; bit_order = Lsb_first; coding = Nrz; timing = Period { bit = Cycles 20; sample = None; resync = None }; inverted = false; de = None }
 let line_rt = { line with timing = Period { bit = Cycles_of (a +: c "0000000000000100", Some (Cycles 8)); sample = None; resync = None } }
 
 let program body =
@@ -78,19 +78,19 @@ let cases =
     ( "wait",
       "wait c ~timeout ~else_: TIMED, BR, the else at PC+1",
       [ Wait ({ e = Is (pc, High); width = 1 }, Some (Cycles 50), None, [ Fail 1 ]); Drive (pb, Low) ] );
-    ("send", "send: items, the first with ST; field DATA, reserved CONST", [ Send (line, [ Reserved (c "10100101"); Field { x = sel a 7 0 @: sel b 7 0; bits = None; into = None }; Field { x; bits = None; into = None } ]) ]);
+    ("send", "send: items, the first with ST; field DATA, reserved CONST", [ Send (line, [ Reserved (c "10100101"); Field { x = sel a 7 0 @: sel b 7 0; bits = None; into = None; order = None }; Field { x; bits = None; into = None; order = None } ]) ]);
     ( "receive",
       "receive ~hunt ~within: HUNT, expect CONST with its leaf",
-      [ Receive (line, Some { pattern = c "1011"; within = Some (c "00100000"); else_ = [ Fail 4 ] }, [ Expect (c "01", [ Fail 5 ]); Field { x; bits = None; into = None } ]) ] );
+      [ Receive (line, Some { pattern = c "1011"; within = Some (c "00100000"); else_ = [ Fail 4 ] }, [ Expect (c "01", [ Fail 5 ]); Field { x; bits = None; into = None; order = None } ]) ] );
     ( "counted",
       "receive stream ~count: the UNTIL header, the setup's last word",
-      [ Receive (line, None, [ Crc { width = 8; poly = 0x07; init = 0; xor_out = 0; ok = Some f; over = [ Stream { ch = rx_ch; words = None; until = Some { e = Is (pc, High); width = 1 }; count = Some n; into = None; else_ = None } ] } ]) ] );
+      [ Receive (line, None, [ Crc { width = 8; poly = 0x07; init = 0; xor_out = 0; ok = Some f; over = [ Stream { ch = rx_ch; words = None; until = Some { e = Is (pc, High); width = 1 }; count = Some n; into = None; else_ = None; keep = false } ] } ]) ] );
     ( "setup",
       "end of a run: a run-time length into its own register, the first item's work",
-      [ Send (line_rt, [ Field { x = a +: b; bits = None; into = None } ]) ] );
+      [ Send (line_rt, [ Field { x = a +: b; bits = None; into = None; order = None } ]) ] );
     ( "frame_test",
       "a test in a frame: HS on the item before, INF words, arms",
-      [ Send (line, [ Reserved (c "1"); Branch (g, [ Field { x; bits = None; into = None } ], [ Reserved (c "00") ]); Reserved (c "1") ]) ] );
+      [ Send (line, [ Reserved (c "1"); Branch (g, [ Field { x; bits = None; into = None; order = None } ], [ Reserved (c "00") ]); Reserved (c "1") ]) ] );
     ("call", "a piece met twice: CALL on the word before, RET on its last", [ Assign (f, g) ] @ piece @ [ Assign (f, h) ] @ piece @ [ Assign (f, g) ]);
     ("call_entry", "a piece at the entry: not called (a table points at it)", piece @ [ Assign (f, g) ] @ piece);
     ("call_arm", "a piece at an arm's start: not called (the BR before)", [ Assign (f, h) ] @ piece @ [ Assign (f, g); Branch (f, piece, []) ]);
@@ -101,8 +101,8 @@ let cases =
     ("call_rest", "a piece at the entry: its rest called", piece @ [ Assign (f, g) ] @ piece @ [ Assign (f, h) ]);
     ( "data_msb",
       "a field over 255 bits MSB first: whole words of 240 bits at most from the top, then the bottom",
-      [ Send ({ line with bit_order = Msb_first }, [ Field { x = r "wide" 21 300; bits = None; into = None } ]) ] );
+      [ Send ({ line with bit_order = Msb_first }, [ Field { x = r "wide" 21 300; bits = None; into = None; order = None } ]) ] );
     ( "data_lsb",
       "a field over 255 bits LSB first: from the bottom",
-      [ Send (line, [ Field { x = r "wide" 21 300; bits = None; into = None } ]) ] );
+      [ Send (line, [ Field { x = r "wide" 21 300; bits = None; into = None; order = None } ]) ] );
   ]

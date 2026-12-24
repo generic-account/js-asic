@@ -1,0 +1,16 @@
+; The language extensions' tests (docs/studies/lang-ext.md): each construct
+; against a partner, and the held-out protocols rewritten with them
+; (dsl/heldout). Apart from dsl/interp/test, which cosim/ and e2e/ copy:
+; those run the compiled engines, which do not lower these constructs yet.
+(copy_files# ../test/harness.ml)
+
+(executable
+ (name test_ext)
+ (libraries protodsl protointerp hardcaml)
+ (preprocess
+  (pps ppx_proto)))
+
+(rule
+ (alias runtest)
+ (action
+  (run ./test_ext.exe)))

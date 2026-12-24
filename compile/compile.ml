@@ -464,7 +464,12 @@ let program ?share_calls ?(summary = "") (prog : program) =
       let cls = Option.value (List.assoc_opt inst.i_name prog.placed) ~default:"?" in
       let needs = Option.value (List.assoc_opt inst.i_name needs) ~default:[] in
       let out =
-        try Ok (instance ?share_calls prog inst) with
+        try
+          (match Ir.extensions inst.process with
+          | [] -> ()
+          | l -> Target.unsupported "IR version 2 constructs, not lowered yet (docs/studies/lang-ext.md): %s" (String.concat ", " l));
+          Ok (instance ?share_calls prog inst)
+        with
         | Target.Unsupported m -> Error m
         | Invalid_argument m -> Error ("invalid: " ^ m)
         | Not_found -> Error "Not_found"

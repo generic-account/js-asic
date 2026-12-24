@@ -218,6 +218,7 @@ let rec eval e (x : Ir.expr) : B.t =
   | Has_room (ch, w) ->
       let f = fifo e ch in
       B.of_bool (f.ch.chan_depth - Queue.length f.q >= to_int (eval e w))
+  | Index _ -> unsupported "tables (not yet)"
 
 (* A 1-bit condition, without building Bits for the common cases (watched
    conditions are worked out every cycle); the same value as [eval]. *)
@@ -902,6 +903,7 @@ let phys1 xf ~send ~read ~start =
     | Clocked _ -> clocked_bit xf ~send:send_l ~read
     | Clocked_by _ -> clocked_by_bit xf ~send:send_l ~read
     | Pulses _ -> pulses_bit xf ~send:send_l ~read
+    | Symbols _ -> unsupported "symbols (not yet)"
   in
   if nrzi then (
     g.nrzi <- v;
@@ -1097,7 +1099,7 @@ and leaf xf env n f =
 and item xf env (n : Ir.node) =
   let e = xf.e in
   match n with
-  | Field { x; bits; into } ->
+  | Field { x; bits; into; _ } ->
       leaf xf env n (fun _ ->
           let w = x.width in
           let count = match bits with None -> w | Some b -> min w (to_int (eval e b)) in
@@ -1157,7 +1159,7 @@ and item xf env (n : Ir.node) =
   | Stuffed { after; value; over; else_ } ->
       let value = Option.map (fun v -> bool_of (eval e v)) value in
       walk xf { env with regions = R_stuff { after; sval = value; run_v = false; run_n = 0; s_else = else_ } :: env.regions } over
-  | Chars { parity; stop; ok; over; else_ } ->
+  | Chars { parity; stop; ok; over; else_; _ } ->
       if not (ours xf env) then Option.iter (fun ok -> write_dst e ok B.vdd) ok;
       walk xf
         { env with regions = R_chars { parity; stop; count = 0; par = false; good = true; c_ok = ok; c_else = else_ } :: env.regions }
@@ -1174,7 +1176,7 @@ and item xf env (n : Ir.node) =
 and stream xf env (s : Ir.node) work =
   let e = xf.e in
   match s with
-  | Stream { ch; words; until = _; count; into; else_ } -> (
+  | Stream { ch; words; until = _; count; into; else_; _ } -> (
       let w = ch.chan_width in
       let word_bits ~send_v =
         let taken = Array.make w false in
@@ -1249,7 +1251,7 @@ let line_lengths e (l : Ir.line) =
   | Clocked { sample; t_low; t_high; _ } ->
       let lo = cycles e ~floor:2 t_low and hi = cycles e ~floor:2 t_high in
       if sample = Rise then (lo, hi) else (hi, lo)
-  | Clocked_by _ | Pulses _ -> (0, 0)
+  | Clocked_by _ | Pulses _ | Symbols _ -> (0, 0)
 
 let sub_items (n : Ir.node) =
   match n with
@@ -1496,7 +1498,7 @@ and transfer e ~send (l : Ir.line) hunt frame n =
               let off = if send then Chip.latency_in + Chip.latency_out else 0 in
               let c = g.next - off in
               fun t -> t >= c
-          | Pulses _ ->
+          | Pulses _ | Symbols _ ->
               let c = g.next in
               fun t -> t >= c
           | Clocked { clock; sample; t_hold; idle; _ } ->
@@ -1615,7 +1617,7 @@ let rec node_exprs (n : Ir.node) : Ir.expr list =
     | _ -> []
   in
   match n with
-  | Field { x; bits; into } -> (x :: Option.to_list bits) @ Option.to_list into
+  | Field { x; bits; into; _ } -> (x :: Option.to_list bits) @ Option.to_list into
   | Expect (c, el) -> c :: l el
   | Reserved c | Skip c -> [ c ]
   | Stream { words; until; count; else_; _ } ->
@@ -1638,6 +1640,16 @@ let rec node_exprs (n : Ir.node) : Ir.expr list =
   | Machine { states; on; _ } -> List.map fst on @ List.concat_map (fun (_, b) -> l b) states
   | Pop (_, d) -> [ d ]
   | Push (_, x) -> [ x ]
+  | Raw { else_; _ } | Sym { else_ = (Some _ as else_); _ } -> l (Option.value else_ ~default:[])
+  | Sym { into; _ } -> Option.to_list into
+  | Feed { acc; over } -> acc.reg :: l over
+  | Acc_check { acc; ok; else_ } -> (acc.reg :: Option.to_list ok) @ l (Option.value else_ ~default:[])
+  | Park c -> [ c ]
+  | Timed { step; on_edge; at; _ } -> Option.to_list on_edge @ (match at with Some (a, b) -> time a @ time b | None -> []) @ node_exprs step
+  | Peek (_, d, i) -> [ d; i ]
+  | Commit _ -> []
+  | Repeat { count; index; body } -> (count :: Option.to_list index) @ l body
+  | Store (_, i, v) -> [ i; v ]
 
 let rec sub_exprs (x : Ir.expr) =
   x
