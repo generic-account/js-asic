@@ -70,7 +70,14 @@ val stop : t -> string -> unit
 val status : t -> string -> status
 val write : t -> string -> string -> Hardcaml.Bits.t -> unit (** a param, idle only *)
 
-val read : t -> string -> string -> Hardcaml.Bits.t (** a param, result or var *)
+val read : t -> string -> string -> Hardcaml.Bits.t (** a param, result, var or shared var *)
+
+val write_elt : t -> string -> string -> int -> Hardcaml.Bits.t -> unit
+(** [write_elt t instance array i v]: element [i] of an [array ~host:true],
+    idle only. *)
+
+val read_elt : t -> string -> string -> int -> Hardcaml.Bits.t
+(** Element [i] of a table or array (var arrays as the process stored them). *)
 
 val push : t -> string -> string -> Hardcaml.Bits.t -> bool
 (** Into a from_host FIFO; false (and nothing pushed) if it is full. *)

@@ -53,7 +53,17 @@ exception Fail_ of int
 exception Event of Ir.node list * int (* an item's ~else_, and the work before its first step *)
 exception Until_end
 
-type fifo = { ch : Ir.channel; q : B.t Queue.t; mutable taken : int; mutable ovf : bool; mutable unf : bool }
+(* [kept]: the words at the head that kept streams read (stream ~keep),
+   removed by a commit; [keep_now]: the frame's takes are a kept stream's. *)
+type fifo = {
+  ch : Ir.channel;
+  q : B.t Queue.t;
+  mutable taken : int;
+  mutable ovf : bool;
+  mutable unf : bool;
+  mutable kept : int;
+  mutable keep_now : bool;
+}
 
 (* An armed [~on] entry: [bf], its value in the cycle before (isa.ml BF);
    [last], the condition in the cycle before. *)
@@ -92,6 +102,8 @@ type engine = {
   names : (string, Ir.expr) Hashtbl.t; (* params, results, vars *)
   fifos : (int, fifo) Hashtbl.t;
   fifo_names : (string, fifo) Hashtbl.t;
+  tables : (int, B.t array) Hashtbl.t; (* tables and arrays by id *)
+  table_names : (string, Ir.table) Hashtbl.t;
   phys : (int, int) Hashtbl.t; (* pin id -> physical pin *)
   local : Ir.pin list;
   out : (int, Ir.level) Hashtbl.t; (* pin id -> the level issued *)
@@ -132,6 +144,8 @@ and chip = {
   conflicts : bool array;
   mutable drv : (engine * Ir.pin) list array; (* per physical pin, the engines' pins that can drive it *)
   jitter : (Random.State.t * int) option; (* each run step: 0..extra cycles more *)
+  shared : (int, B.t) Hashtbl.t; (* shared vars as the readers see them *)
+  mutable shared_next : (int * B.t) list; (* stored this cycle, seen from the next *)
 }
 
 type t = chip
@@ -179,11 +193,38 @@ let set_reg e id (v : B.t) =
   Hashtbl.replace e.regs id v;
   e.written_now <- id :: e.written_now
 
+(* A shared var: its writer sees its own stores at once (in its regs),
+   every other engine the cycle after. *)
+let shared_get e id w =
+  match Hashtbl.find_opt e.regs id with
+  | Some v -> v
+  | None -> ( match Hashtbl.find_opt e.chip.shared id with Some v -> v | None -> B.zero w)
+
+let shared_set e id v =
+  set_reg e id v;
+  e.chip.shared_next <- (id, v) :: e.chip.shared_next
+
+let table e (t : Ir.table) =
+  match Hashtbl.find_opt e.tables t.tbl_id with
+  | Some a -> a
+  | None ->
+      let a =
+        match t.tkind with
+        | `Const l -> Array.of_list (List.map B.of_bit_string l)
+        | `Var | `Param -> Array.make t.len (B.zero t.elt)
+      in
+      Hashtbl.replace e.tables t.tbl_id a;
+      Hashtbl.replace e.table_names t.tbl_name t;
+      a
+
+(* An index as an element number, past the end (or too wide) as -1. *)
+let slot (t : Ir.table) (i : B.t) = if B.width i > 30 then -1 else let k = B.to_int i in if k < t.len then k else -1
+
 let fifo e (ch : Ir.channel) =
   match Hashtbl.find_opt e.fifos ch.chan_id with
   | Some f -> f
   | None ->
-      let f = { ch; q = Queue.create (); taken = 0; ovf = false; unf = false } in
+      let f = { ch; q = Queue.create (); taken = 0; ovf = false; unf = false; kept = 0; keep_now = false } in
       Hashtbl.replace e.fifos ch.chan_id f;
       Hashtbl.replace e.fifo_names ch.chan_name f;
       f
@@ -192,6 +233,7 @@ let to_int e_val = B.to_int e_val
 
 let rec eval e (x : Ir.expr) : B.t =
   match x.e with
+  | Reg (Shared, _, id) -> shared_get e id x.width
   | Reg (_, _, id) -> get_reg e id x.width
   | Const s -> B.of_bit_string s
   | Op ("&:", [ a; b ]) -> B.( &: ) (eval e a) (eval e b)
@@ -227,7 +269,7 @@ let rec eval e (x : Ir.expr) : B.t =
   | Has_room (ch, w) ->
       let f = fifo e ch in
       B.of_bool (f.ch.chan_depth - Queue.length f.q >= to_int (eval e w))
-  | Index _ -> unsupported "tables (not yet)"
+  | Index (t, i) -> ( match slot t (eval e i) with -1 -> B.zero t.elt | k -> (table e t).(k))
 
 (* A 1-bit condition, without building Bits for the common cases (watched
    conditions are worked out every cycle); the same value as [eval]. *)
@@ -240,6 +282,7 @@ let rec cond e (c : Ir.expr) =
   | Op ("|:", [ a; b ]) when c.width = 1 -> cond e a || cond e b
   | Op ("^:", [ a; b ]) when c.width = 1 -> cond e a <> cond e b
   | Op ("~:", [ a ]) when c.width = 1 -> not (cond e a)
+  | Reg (Shared, _, id) -> bool_of (shared_get e id 1)
   | Reg (_, _, id) when c.width = 1 -> ( match Hashtbl.find_opt e.regs id with Some v -> bool_of v | None -> false)
   | Stable _ -> (
       match List.find_opt (fun s -> s.sx == c) e.stables with
@@ -251,6 +294,7 @@ let rec cond e (c : Ir.expr) =
 (* Store into a var, a result or a concatenation of them (MSB first). *)
 let rec write_dst e (d : Ir.expr) v =
   match d.e with
+  | Reg (Shared, _, id) -> shared_set e id v
   | Reg (_, _, id) -> set_reg e id v
   | Concat l ->
       ignore
@@ -377,7 +421,7 @@ let run e k f =
     tick e)
 
 let rewind e =
-  List.iter (fun f -> f.taken <- 0) e.takes;
+  List.iter (fun f -> f.taken <- 0; f.keep_now <- false) e.takes;
   e.takes <- []
 
 (* After a cut in cycle t: t + 1, where tx and our clock are released, the
@@ -489,12 +533,14 @@ let push_word e ch v =
   let f = fifo e ch in
   if Queue.length f.q < ch.chan_depth then (Queue.push v f.q; true) else (f.ovf <- true; false)
 
-(* A sender's take: the word at the cursor, removed only when the frame ends. *)
-let take e ch =
+(* A sender's take: the word at the cursor, removed only when the frame
+   ends (a kept stream's: kept, until a commit). *)
+let take ?(keep = false) e ch =
   let f = fifo e ch in
   if f.taken < Queue.length f.q then (
     let v = List.nth (List.of_seq (Queue.to_seq f.q)) f.taken in
     f.taken <- f.taken + 1;
+    if keep then f.keep_now <- true;
     if not (List.memq f e.takes) then e.takes <- f :: e.takes;
     Some v)
   else None
@@ -502,12 +548,24 @@ let take e ch =
 let commit_takes e =
   List.iter
     (fun f ->
-      for _ = 1 to f.taken do
-        ignore (Queue.pop f.q)
-      done;
-      f.taken <- 0)
+      if f.keep_now then f.kept <- max f.kept f.taken
+      else (
+        for _ = 1 to f.taken do
+          ignore (Queue.pop f.q)
+        done;
+        f.kept <- max 0 (f.kept - f.taken));
+      f.taken <- 0;
+      f.keep_now <- false)
     e.takes;
   e.takes <- []
+
+(* A removed head word (a pop): if it was kept, it is no longer. *)
+let pop_head f =
+  let v = Queue.pop f.q in
+  f.kept <- max 0 (f.kept - 1);
+  v
+
+let nth_word f k = List.nth (List.of_seq (Queue.to_seq f.q)) k
 
 (* ---------------- Transfers ---------------- *)
 
@@ -535,6 +593,9 @@ type chars_st = {
   c_else : Ir.node list option;
 }
 
+(* A feed: the accumulator, and the word of a sum being taken. *)
+type acc_st = { acc : Ir.acc; mutable word : int; mutable wbits : int }
+
 type region =
   | R_crc of crc_st
   | R_stuff of stuff_st
@@ -542,6 +603,7 @@ type region =
   | R_mon of Ir.node list
   | R_arb
   | R_coded of Ir.node list
+  | R_acc of acc_st
 
 type env = { br : bool; (* inside by_receiver *) regions : region list (* innermost first *) }
 
@@ -1203,12 +1265,47 @@ let count_crc_ok st ~from =
       bits;
     !reg lxor st.xor_out = !last
 
+let acc_width (a : Ir.acc) = match a.akind with Crc_acc { width; _ } | Sum_acc { width; _ } -> width
+
+(* An accumulator's value (a CRC's with xor_out). *)
+let acc_value e (a : Ir.acc) =
+  let w = acc_width a in
+  let r = B.to_int (get_reg e (match a.reg.e with Reg (_, _, id) -> id | _ -> assert false) w) in
+  match a.akind with Crc_acc { xor_out; _ } -> r lxor xor_out | Sum_acc _ -> r
+
+(* A data bit into a feed: a CRC steps; a sum takes the word's bits in
+   the line's order and adds the word as its last comes. *)
+let acc_bit xf st b =
+  let e = xf.e in
+  let a = st.acc in
+  let w = acc_width a in
+  let id = match a.reg.e with Reg (_, _, id) -> id | _ -> assert false in
+  let reg = B.to_int (get_reg e id w) in
+  let put v = set_reg e id (B.of_int ~width:w v) in
+  match a.akind with
+  | Crc_acc { poly; _ } -> put (crc_step w poly reg b)
+  | Sum_acc { unit; op; _ } ->
+      let bit = if b then 1 else 0 in
+      st.word <- (if xf.line.bit_order = Msb_first then (st.word lsl 1) lor bit else st.word lor (bit lsl st.wbits));
+      st.wbits <- st.wbits + 1;
+      if st.wbits = unit then (
+        let top = 1 lsl w in
+        let v =
+          match op with
+          | `Add -> (reg + st.word) land (top - 1)
+          | `Add_carry -> let s = reg + st.word in if s >= top then s - top + 1 else s
+          | `Xor -> reg lxor st.word
+        in
+        put v;
+        st.word <- 0;
+        st.wbits <- 0)
+
 let rec data_bit xf env ~v ~rx_too =
   let o = ours xf env in
   let ch = find_chars env in
   (match ch with Some c when c.count mod c.data = 0 -> char_start xf env | _ -> ());
   let taken, rx = checked xf env ~send:(if o then Some v else None) ~read:((not o) || rx_too) ~start:false in
-  List.iter (function R_crc st -> feed st taken | _ -> ()) env.regions;
+  List.iter (function R_crc st -> feed st taken | R_acc st -> acc_bit xf st taken | _ -> ()) env.regions;
   (match ch with
   | Some c ->
       c.count <- c.count + 1;
@@ -1388,6 +1485,23 @@ and item xf env (n : Ir.node) =
       walk xf { br = not env.br; regions = List.filter (function R_mon _ | R_arb -> false | _ -> true) env.regions } l
   | Monitored { over; else_ } -> walk xf { env with regions = R_mon else_ :: env.regions } over
   | Arbitration { over; _ } -> walk xf { env with regions = R_arb :: env.regions } over
+  | Feed { acc; over } -> walk xf { env with regions = R_acc { acc; word = 0; wbits = 0 } :: env.regions } over
+  | Acc_check { acc; ok; else_ } ->
+      leaf xf env n (fun _ ->
+          let w = acc_width acc in
+          let value = acc_value e acc in
+          let reading = not (ours xf env) in
+          let matched = ref true in
+          for k = 0 to w - 1 do
+            (* a CRC's x^(w-1) first; a sum as a field, in the line's order *)
+            let pos = match acc.akind with Crc_acc _ -> w - 1 - k | Sum_acc _ -> bit_pos xf.line w k in
+            let b = (value lsr pos) land 1 = 1 in
+            let tk, _ = data_bit xf env ~v:b ~rx_too:false in
+            if reading && tk <> b then matched := false
+          done;
+          if reading then (
+            Option.iter (fun ok -> write_dst e ok (B.of_bool !matched)) ok;
+            match else_ with Some el when not !matched -> raise (Event (el, 0)) | _ -> ()))
   | Branch (c, a, b) ->
       xf.gap <- C.after_test xf.gap c;
       walk xf env (if cond e c then a else b)
@@ -1424,7 +1538,7 @@ and item xf env (n : Ir.node) =
 and stream xf env (s : Ir.node) work =
   let e = xf.e in
   match s with
-  | Stream { ch; words; until = _; count; into; else_; _ } -> (
+  | Stream { ch; words; until = _; count; into; else_; keep } -> (
       let w = ch.chan_width in
       let word_bits ~send_v =
         let taken = Array.make w false in
@@ -1468,7 +1582,7 @@ and stream xf env (s : Ir.node) work =
             if ours xf env then (
               let lost_before = xf.lost in
               let v =
-                match take e ch with
+                match take ~keep e ch with
                 | Some v -> bools v
                 | None -> (
                     match else_ with
@@ -1504,7 +1618,7 @@ let line_lengths e (l : Ir.line) =
 let sub_items (n : Ir.node) =
   match n with
   | By_receiver l | Crc { over = l; _ } | Chars { over = l; _ } | Stuffed { over = l; _ } | Monitored { over = l; _ }
-  | Arbitration { over = l; _ } | Coded { over = l; _ } ->
+  | Arbitration { over = l; _ } | Coded { over = l; _ } | Feed { over = l; _ } ->
       l
   | Branch (_, a, b) -> a @ b
   | _ -> []
@@ -1565,7 +1679,7 @@ and exec e (n : Ir.node) : flow =
       exec_list e (if !v then a else b)
   | Pop (ch, d) ->
       let f = fifo e ch in
-      let pop () = write_dst e d (Queue.pop f.q) in
+      let pop () = write_dst e d (pop_head f) in
       if Queue.length f.q > 0 then run e (C.stores d) pop
       else (
         (* a timed step: until a word is there, then the pop, in the run after *)
@@ -1605,6 +1719,49 @@ and exec e (n : Ir.node) : flow =
       | Receive (l, h, f) ->
           transfer e ~send:false l h f step ~anch:{ base; a_mark = mark; a_at = Option.map (fun (lo, hi) -> (cycles e lo, cycles e hi)) at; a_edge = on_edge; a_else = else_ }
       | _ -> invalid_arg "anchoring: not a timed step")
+  | Peek (ch, d, i) ->
+      let f = fifo e ch in
+      let k = to_int (eval e i) in
+      let cost = C.stores d + C.ops i in
+      let peek () = write_dst e d (nth_word f k) in
+      if Queue.length f.q > k then run e cost peek
+      else (
+        (* as a pop: until the word is there, then the read, in the run after *)
+        timed_begin e;
+        e.grid <- None;
+        let s = now e in
+        let rec go prev =
+          let v = Queue.length f.q > k in
+          if (now e = s && v) || (now e > s && prev) then ()
+          else (
+            tick e;
+            cut_point e;
+            go v)
+        in
+        go false;
+        timed_end e;
+        run e cost peek);
+      Next
+  | Commit ch ->
+      let f = fifo e ch in
+      run e 1 (fun () ->
+          for _ = 1 to min f.kept (Queue.length f.q) do
+            ignore (Queue.pop f.q)
+          done;
+          f.kept <- 0);
+      Next
+  | Store (t, i, v) ->
+      run e (C.store_cost t i v) (fun () -> match slot t (eval e i) with -1 -> () | k -> (table e t).(k) <- eval e v);
+      Next
+  | Repeat { count; index; body } ->
+      let n = ref 0 in
+      run e (1 + C.ops count) (fun () -> n := to_int (eval e count));
+      for k = 0 to !n - 1 do
+        run e (C.repeat_pass index) (fun () ->
+            Option.iter (fun (d : Ir.expr) -> write_dst e d (B.of_int ~width:d.width k)) index);
+        match exec_list e body with Next -> () | Jump _ -> invalid_arg "loop: a goto out of it"
+      done;
+      Next
   | Machine _ -> exec_machine e n
   | Send (l, f) -> transfer e ~send:true l None f n
   | Receive (l, h, f) -> transfer e ~send:false l h f n
@@ -1925,6 +2082,8 @@ let step t (levels : bool array) =
       e.written_prev <- e.written_now;
       e.written_now <- [])
     t.engines;
+  List.iter (fun (id, v) -> Hashtbl.replace t.shared id v) (List.rev t.shared_next);
+  t.shared_next <- [];
   let o = compute_outputs t in
   t.now <- t.now + 1;
   t.cur <- o;
@@ -1987,6 +2146,7 @@ let rec sub_exprs (x : Ir.expr) =
   | Select (a, _, _) -> sub_exprs a
   | Stable (c, t) -> sub_exprs c @ (match t with Cycles_of (y, _) -> sub_exprs y | Cycles _ -> [])
   | Has_data (_, w) | Has_room (_, w) -> sub_exprs w
+  | Index (_, i) -> sub_exprs i
   | _ -> [])
 
 (* What [l] finds in a node's parts: its ~else_ steps and its items both
@@ -2001,6 +2161,8 @@ let node_subs l (n : Ir.node) =
   | Wait (_, _, _, el) -> l el
   | Machine { states; _ } -> List.concat_map (fun (_, b) -> l b) states
   | Timed { step; else_; _ } -> l [ step ] @ l else_
+  | Acc_check { else_ = Some el; _ } -> l el
+  | Repeat { body; _ } -> l body
   | _ -> [])
   @ l (sub_items n)
 
@@ -2012,7 +2174,7 @@ let rec node_lines (n : Ir.node) =
 let rec node_chans (n : Ir.node) =
   let l = List.concat_map node_chans in
   (match n with
-  | Pop (ch, _) | Push (ch, _) -> [ ch ]
+  | Pop (ch, _) | Push (ch, _) | Peek (ch, _, _) | Commit ch -> [ ch ]
   | Stream { ch; into; _ } -> ch :: Option.to_list into
   | _ -> [])
   @ node_subs l n
@@ -2076,6 +2238,8 @@ let make_engine chip (inst : Ir.instance) =
       names;
       fifos = Hashtbl.create 4;
       fifo_names = Hashtbl.create 4;
+      tables = Hashtbl.create 4;
+      table_names = Hashtbl.create 4;
       phys;
       local;
       out = Hashtbl.create 8;
@@ -2108,6 +2272,18 @@ let make_engine chip (inst : Ir.instance) =
     }
   in
   List.iter (fun ch -> ignore (fifo e ch)) (List.concat_map node_chans body);
+  (* tables and arrays: read in expressions, stored by steps *)
+  let rec node_tables (n : Ir.node) =
+    (match n with Store (t, _, _) -> [ t ] | _ -> [])
+    @ List.concat_map (fun n -> node_tables n) (match n with
+      | Repeat { body; _ } -> body
+      | Branch (_, a, b) -> a @ b
+      | Machine { states; _ } -> List.concat_map snd states
+      | Wait (_, _, _, el) | Expect (_, el) -> el
+      | _ -> [])
+  in
+  List.iter (fun t -> ignore (table e t)) (List.concat_map node_tables body);
+  List.iter (fun (x : Ir.expr) -> match x.e with Index (t, _) -> ignore (table e t) | _ -> ()) exprs;
   rest_all e;
   e
 
@@ -2123,7 +2299,8 @@ let env_jitter () =
 let create ?jitter (prog : Ir.program) =
   let jitter = match jitter with Some j -> Some j | None -> env_jitter () in
   let jitter = Option.map (fun (seed, x) -> (Random.State.make [| seed |], x)) jitter in
-  let t = { prog; engines = [||]; now = 0; hist = Bytes.make (3 * ring) '\000'; hist_len = 0; cur = [||]; conflicts = Array.make pins false; drv = Array.make pins []; jitter } in
+  let t = { prog; engines = [||]; now = 0; hist = Bytes.make (3 * ring) '\000'; hist_len = 0; cur = [||]; conflicts = Array.make pins false; drv = Array.make pins []; jitter;
+            shared = Hashtbl.create 4; shared_next = [] } in
   t.engines <- Array.of_list (List.map (make_engine t) prog.instances);
   t.drv <- Array.init pins (find_drivers t);
   t.cur <- compute_outputs t;
@@ -2162,7 +2339,24 @@ let write t inst name v =
 
 let read t inst name =
   let e, x = reg t inst name in
-  match x.e with Reg (_, _, id) -> get_reg e id x.width | _ -> assert false
+  match x.e with Reg (Shared, _, id) -> shared_get e id x.width | Reg (_, _, id) -> get_reg e id x.width | _ -> assert false
+
+let elt_table t inst name =
+  let e = engine t inst in
+  match Hashtbl.find_opt e.table_names name with Some tb -> (e, tb) | None -> invalid_arg ("no table or array " ^ name)
+
+let write_elt t inst name i v =
+  let e, tb = elt_table t inst name in
+  if tb.tkind <> `Param then invalid_arg (name ^ ": not a host array (array ~host:true)");
+  if e.status = Busy then invalid_arg (inst ^ ": host arrays are written while idle");
+  if B.width v <> tb.elt then invalid_arg (Printf.sprintf "%s: %d bits, not %d" name (B.width v) tb.elt);
+  if i < 0 || i >= tb.len then invalid_arg (Printf.sprintf "%s: element %d of %d" name i tb.len);
+  (table e tb).(i) <- v
+
+let read_elt t inst name i =
+  let e, tb = elt_table t inst name in
+  if i < 0 || i >= tb.len then invalid_arg (Printf.sprintf "%s: element %d of %d" name i tb.len);
+  (table e tb).(i)
 
 let chan t inst name =
   let e = engine t inst in
