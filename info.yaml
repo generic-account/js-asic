@@ -3,7 +3,7 @@ project:
   title:        "js-asic"      # Project title
   author:       "generic-account"      # Your name
   discord:      ""      # Your discord username, for communication and automatically assigning you a Tapeout role (optional)
-  description:  "Protocol emulator (placeholder)"      # One line description of what your project does
+  description:  "Protocol engine: one microcoded engine with its SRAM program store, loaded over SPI"      # One line description of what your project does
   language:     "Hardcaml" # other examples include SystemVerilog, Amaranth, VHDL, etc
   clock_hz:     60000000       # Clock frequency in Hz (or 0 if not applicable)
 
@@ -23,34 +23,34 @@ project:
 # This section is for the datasheet/website. Use descriptive names (e.g., RX, TX, MOSI, SCL, SEG_A, etc.).
 pinout:
   # Inputs
-  ui[0]: "A0"
-  ui[1]: "A1"
-  ui[2]: "A2"
-  ui[3]: "A3"
-  ui[4]: "A4"
-  ui[5]: "A5"
-  ui[6]: "A6"
-  ui[7]: "A7"
+  ui[0]: "IN0 (engine pin)"
+  ui[1]: "IN1 (engine pin)"
+  ui[2]: "IN2 (engine pin)"
+  ui[3]: "IN3 (engine pin)"
+  ui[4]: "IN4 (engine pin)"
+  ui[5]: "SPI SCLK"
+  ui[6]: "SPI MOSI"
+  ui[7]: "SPI CS_N"
 
   # Outputs
-  uo[0]: "SUM0"
-  uo[1]: "SUM1"
-  uo[2]: "SUM2"
-  uo[3]: "SUM3"
-  uo[4]: "SUM4"
-  uo[5]: "SUM5"
-  uo[6]: "SUM6"
-  uo[7]: "SUM7"
+  uo[0]: "OUT0 (engine pin)"
+  uo[1]: "OUT1 (engine pin)"
+  uo[2]: "OUT2 (engine pin)"
+  uo[3]: "OUT3 (engine pin)"
+  uo[4]: "OUT4 (engine pin)"
+  uo[5]: "OUT5 (engine pin)"
+  uo[6]: "OUT6 (engine pin)"
+  uo[7]: "SPI MISO"
 
   # Bidirectional pins
-  uio[0]: "B0"
-  uio[1]: "B1"
-  uio[2]: "B2"
-  uio[3]: "B3"
-  uio[4]: "B4"
-  uio[5]: "B5"
-  uio[6]: "B6"
-  uio[7]: "B7"
+  uio[0]: "IO0 (engine pin)"
+  uio[1]: "IO1 (engine pin)"
+  uio[2]: "IO2 (engine pin)"
+  uio[3]: "IO3 (engine pin)"
+  uio[4]: "IO4 (engine pin)"
+  uio[5]: "IO5 (engine pin)"
+  uio[6]: "IO6 (engine pin)"
+  uio[7]: "IO7 (engine pin)"
 
 # Do not change!
 yaml_version: 6

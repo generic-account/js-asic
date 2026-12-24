@@ -22,7 +22,7 @@ type port =
   }
 
 (* Byte lanes: the mask is read at each byte's bit 0. *)
-let model p =
+let behavioural p =
   let lane b =
     let lo = 8 * b in
     ram_rbw
@@ -36,6 +36,28 @@ let model p =
       ~read_port:{ read_clock = p.a_clk; read_address = p.a_addr; read_enable = p.a_men &: p.a_ren }
   in
   concat_lsb (List.init (word_bits / 8) ~f:lane)
+;;
+
+(* The macro's instance name (src/config.json's MACROS instances). *)
+let macro_instance = "prog_sram"
+
+(* What the core calls: the behavioural RAM, or on silicon (Sram.silicon)
+   RM_IHPSG13_1P_256x64_c2_bm_bist (512x64 for pc_bits 9). *)
+let model p =
+  match !Sram.target with
+  | Simulation -> behavioural p
+  | Silicon ->
+    Sram.macro
+      ~name:(Sram.macro_name ~rows:(1 lsl width p.a_addr) ~bits:word_bits)
+      ~instance:macro_instance
+      { Sram.a_clk = p.a_clk
+      ; a_men = p.a_men
+      ; a_ren = p.a_ren
+      ; a_wen = p.a_wen
+      ; a_addr = p.a_addr
+      ; a_din = p.a_din
+      ; a_bm = p.a_bm
+      }
 ;;
 
 let instance ~name p =

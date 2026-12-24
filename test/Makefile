@@ -8,6 +8,14 @@ TOPLEVEL_LANG ?= verilog
 SRC_DIR = $(PWD)/../src
 PROJECT_SOURCES = tt_um_generic_account_js_asic.v
 
+# The SRAM macro's model (the PDK's, functional): RTL and gate level both
+# instantiate RM_IHPSG13_1P_256x64_c2_bm_bist. Needs PDK_ROOT.
+PDK ?= ihp-sg13cmos5l
+SRAM_MODELS = $(PDK_ROOT)/$(PDK)/libs.ref/$(patsubst ihp-%,%,$(PDK))_sram/verilog
+VERILOG_SOURCES += $(SRAM_MODELS)/RM_IHPSG13_1P_256x64_c2_bm_bist.v
+VERILOG_SOURCES += $(SRAM_MODELS)/RM_IHPSG13_1P_core_behavioral_bm_bist.v
+COMPILE_ARGS += -DFUNCTIONAL
+
 ifneq ($(GATES),yes)
 
 # RTL simulation:
@@ -19,10 +27,8 @@ else
 # Gate level simulation:
 SIM_BUILD				= sim_build/gl
 COMPILE_ARGS    += -DGL_TEST
-COMPILE_ARGS    += -DFUNCTIONAL
 COMPILE_ARGS    += -DSIM
 # Cell models for the PDK in $(PDK) (ihp-sg13cmos5l or ihp-sg13g2), e.g. sg13cmos5l_stdcell.v
-PDK ?= ihp-sg13cmos5l
 PDK_CELL_PREFIX = $(patsubst ihp-%,%,$(PDK))
 PDK_LIBS_REF = $(PDK_ROOT)/$(PDK)/libs.ref
 VERILOG_SOURCES += $(PDK_LIBS_REF)/$(PDK_CELL_PREFIX)_io/verilog/$(PDK_CELL_PREFIX)_io.v

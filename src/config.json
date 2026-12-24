@@ -13,11 +13,42 @@
 
   "//": "PL_TARGET_DENSITY_PCT - You can increase this if Global Placement fails with error GPL-0302.",
   "//": "Users have reported that values up to 80 worked well for them.",
-  "PL_TARGET_DENSITY_PCT": 60,
+  "PL_TARGET_DENSITY_PCT": 75,
 
   "//": "CLOCK_PERIOD - Increase this in case you are getting setup time violations.",
   "//": "The value is in nanoseconds, so 20ns == 50MHz.",
-  "CLOCK_PERIOD": 20,
+  "CLOCK_PERIOD": 16.667,
+
+  "//": "js-asic: the program store, an IHP SRAM macro (instance prog_sram, hw/src/prog_store.ml).",
+  "//": "Placed N at the top right: its pins (Metal2, bottom edge) face the logic; the die is 1724.16 x 710.64.",
+  "//": "vh is a blackbox (the PDK's Verilog model does not parse in Yosys); simulations use the PDK model.",
+  "MACROS": {
+    "RM_IHPSG13_1P_256x64_c2_bm_bist": {
+      "gds": ["pdk_dir::libs.ref/sg13cmos5l_sram/gds/RM_IHPSG13_1P_256x64_c2_bm_bist.gds"],
+      "lef": ["pdk_dir::libs.ref/sg13cmos5l_sram/lef/RM_IHPSG13_1P_256x64_c2_bm_bist.lef"],
+      "vh": ["dir::RM_IHPSG13_1P_256x64_c2_bm_bist.bb.v"],
+      "lib": {
+        "*_typ_*": ["pdk_dir::libs.ref/sg13cmos5l_sram/lib/RM_IHPSG13_1P_256x64_c2_bm_bist_typ_1p20V_25C.lib"],
+        "*_slow_*": ["pdk_dir::libs.ref/sg13cmos5l_sram/lib/RM_IHPSG13_1P_256x64_c2_bm_bist_slow_1p08V_125C.lib"],
+        "*_fast_*": ["pdk_dir::libs.ref/sg13cmos5l_sram/lib/RM_IHPSG13_1P_256x64_c2_bm_bist_fast_1p32V_m55C.lib"]
+      },
+      "instances": {
+        "prog_sram": { "location": [860.16, 578.34], "orientation": "N" }
+      }
+    }
+  },
+
+  "//": "Its power pins: VDD! and VDDARRAY! on VPWR, VSS! on VGND.",
+  "PDN_MACRO_CONNECTIONS": [
+    "prog_sram VPWR VGND ^VDD! ^VSS!",
+    "prog_sram VPWR VGND ^VDDARRAY! ^VSS!"
+  ],
+
+  "//": "Rows are cut 10um around the macro; src/pdn_cfg.tcl puts its power hookup in that band",
+  "//": "(TT's Metal4-only grid cannot cross the macro, so LibreLane's default PDN fails on it).",
+  "FP_MACRO_HORIZONTAL_HALO": 10,
+  "FP_MACRO_VERTICAL_HALO": 10,
+  "PDN_CFG": "dir::pdn_cfg.tcl",
 
   "//": "Hold slack margin - Increase them in case you are getting hold violations.",
   "PL_RESIZER_HOLD_SLACK_MARGIN": 0.1,

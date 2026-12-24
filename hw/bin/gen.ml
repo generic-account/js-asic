@@ -1,5 +1,6 @@
 (* Usage: gen.exe OUT_DIR [FORMAL_DIR]
-   - writes OUT_DIR/<top>.v;
+   - writes OUT_DIR/<top>.v (the silicon build: SRAMs as IHP macro
+     instances, Sram.silicon);
    - for each block with properties, writes FORMAL_DIR/<block>_props.v (the
      props circuit) and FORMAL_DIR/harness_<block>.sv (its formal wrapper).
    FORMAL_DIR defaults to OUT_DIR/../formal. *)
@@ -79,9 +80,10 @@ let () =
     else Filename.concat (Filename.dirname out_dir) "formal"
   in
   let module C = Circuit.With_interface (Js_asic.Top.I) (Js_asic.Top.O) in
+  (* silicon: the SRAMs are the IHP macros (instances), not models *)
   write_verilog
     (Filename.concat out_dir (Js_asic.Top.name ^ ".v"))
-    (C.create_exn ~name:Js_asic.Top.name Js_asic.Top.create);
+    (Js_asic.Sram.silicon (fun () -> C.create_exn ~name:Js_asic.Top.name Js_asic.Top.create));
   List.iter
     (fun (block, (module P : Props)) ->
       let module C = Circuit.With_interface (P.I) (P.O) in
