@@ -67,6 +67,47 @@
 
 module Chip = Chip (** engine classes and their limits *)
 
+(** {1 Targets} What the build checks a program's timing and size against.
+
+    [Engine] (the default): the microcode engines above, their per-bit
+    room rule and classes.
+
+    [Barrel { sram_words }]: the barrel engine (docs/barrel-rtl.md): 8
+    threads share a pipeline through an 8-entry slot table, one timed port
+    a pin (hw/src/tport.ml). Costs are op counts from [Barrel_model]: a
+    thread with k evenly spaced slots issues an op every
+    max 4 (ceil (8 / k)) cycles (8 at 1 slot, 4 at 2 or more: the
+    interlock), each op's effect at its port 4 cycles later. Per transfer,
+    at the line's top speed (its shortest bits):
+    - send: each port item (a word of up to 16 bits, a pulse symbol) is
+      accepted 2 cycles before its start, and only once the item before it
+      is current (one item ahead); the word at bit [pos] starts at
+      [start + pos * P];
+    - receive: a word's result must be read before the next word's last
+      read (its deposit); a word of a new size is a new item, due 2 cycles
+      before its first bit; after a branch on bits this transfer read (a
+      decision) it is queued only after that test;
+    - a line this side clocks pauses instead (each word also writes the
+      clock port's item); a loop's pass must also fit its bits' time.
+    A process needs the fewest slots (1 or 2) with every check met; a miss
+    at 2 slots is a build error, naming the check, the speed the line would
+    fit at, and for a decision the slots it would need. Per thread: at most
+    [Barrel.watches] watched conditions, [Barrel.flags] vars in them,
+    [Barrel.ons] [~on] entries armed at once. Per chip ([program]): at most
+    [Barrel.threads] instances, their slots summed at most [Barrel.slots],
+    their ports (one per pin each uses) summed at most [Barrel.ports], and
+    their program words (one copy per process) at most [sram_words]. The
+    engine's per-bit room, CRC-unit and engine-class rules do not apply;
+    the language's rules do.
+
+    Set [target] before any declaration runs (the environment variable
+    JS_ASIC_TARGET=barrel or barrel:WORDS does, at startup). *)
+
+type target = Engine | Barrel of { sram_words : int }
+
+val target : target ref
+val default_sram_words : int (** 1024: the 1P 1024x32 program SRAM *)
+
 (** {1 Expressions} *)
 
 type t = private Ir.expr
@@ -722,8 +763,70 @@ end
 
 val ir : program -> Ir.program (** for backends *)
 
+(** The barrel target's numbers (Targets, above), for any build. *)
+module Barrel : sig
+  val threads : int
+  val slots : int
+  val ports : int
+  val watches : int
+  val flags : int
+  val ons : int
+
+  (** A transfer (sends and receives on a line with no timed step between
+      are one): its line, the slots it needs (None: none meets its top
+      speed), the cycles its clock pauses at 2 slots (our clock), its
+      tightest check and the cycles to spare there (negative: missed), the
+      shortest bit time it fits at 2 slots if it misses, and why it is an
+      error, if it is. *)
+  type xfer = {
+    line : string;
+    recv : bool;
+    p : int option;
+    slots : int option;
+    pause : int;
+    tightest : string;
+    slack : int;
+    max_p : int option;
+    problem : string option;
+  }
+
+  (** What a process asks of a barrel thread; [problems]: its build errors. *)
+  type needs = {
+    process : string;
+    slots : int option;
+    pauses : bool;
+    xfers : xfer list;
+    ports : int;
+    clocks : int;
+    watches : int;
+    flags : int;
+    ons : int;
+    words : int;
+    problems : string list;
+  }
+
+  val needs : ?sram_words:int -> process -> needs
+
+  val of_ir : ?sram_words:int -> Ir.process -> needs
+  (** [needs] of an IR process (a backend's, e.g. xcheck/) *)
+
+  val show_needs : needs -> string
+
+  val tight : needs -> xfer option
+  (** the transfer with the least to spare *)
+
+  val chip_problems : ?sram_words:int -> string -> instance list -> string list
+  (** a program's (named) build errors on the barrel chip: its threads', and
+      the chip's limits *)
+
+  val report : ?sram_words:int -> program -> string
+  (** per instance its needs and transfers, then whether the chip fits;
+      for a program built for either target *)
+end
+
 val summary : program -> string
-(** the chip, and per instance its engine class, pins and needs, and its
+(** the chip, and per instance its engine class (barrel: thread and barrel
+    needs), pins and needs, and its
     process's params, results, FIFOs, longest run and costliest step,
     register words and flags *)
 

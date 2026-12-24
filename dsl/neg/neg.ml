@@ -39,6 +39,75 @@ let rises_rx = rises rx
 let rx_only = line ~rx (Timing.period (us 1))
 let proc name steps = Declare.process name [ Declare.transaction "t" steps ]
 
+(* ---- The barrel target: each rule's error, with a near-identical case that builds ---- *)
+
+let%pin in1 = input
+let%pin in2 = input
+let%pin in3 = input
+let%pin in4 = input
+let%var a16 = bits 16 and b16 = bits 16 and c16 = bits 16
+
+let on_barrel ?(sram_words = default_sram_words) f =
+  target.contents <- Barrel { sram_words };
+  Fun.protect ~finally:(fun () -> target.contents <- Engine) f
+
+let barrel_error ?sram_words name f = on_barrel ?sram_words (fun () -> expect_error name f)
+
+let barrel_ok ?sram_words name f =
+  on_barrel ?sram_words (fun () ->
+      match f () with
+      | _ -> Printf.printf "%-36s builds\n" name
+      | exception Invalid_argument m ->
+          incr failures;
+          Printf.printf "%-36s REJECTED: %s\n" name m)
+
+let period k = line ~tx ~rx (Timing.period (cycles k))
+
+(* 64 stuffed bits, a soft putbits loop: about 8 ops a bit *)
+let%var long2 = bits 64
+let stuffer ?(x = long) k = proc (Printf.sprintf "stuffer_%d" k) [ send (period k) [ stuffed ~after:5 [ field x ] ] ]
+
+(* [n] copies of a process on its own tx pin each *)
+let copies n pr = List.init n (fun k -> place pr [ tx => uo k ])
+
+let slots_of pr = match (Barrel.needs pr).slots with Some k -> string_of_int k | None -> ">8"
+
+let barrel_cases () =
+  (* a send's word late at 2 slots (an op every 4 cycles): 8 ops a stuffed bit, 20 cycles a bit *)
+  barrel_error "barrel: a late port item" (fun () -> stuffer 20);
+  barrel_ok "barrel: the same at 40 cycles a bit" (fun () -> stuffer 40);
+  on_barrel (fun () -> Printf.printf "%-36s slots %s, %s\n" "barrel: 40 and 100 cycles a bit" (slots_of (stuffer 40)) (slots_of (stuffer 100)));
+  (* 2 slots each: 5 threads need 10 of the 8 *)
+  barrel_error "barrel: too many slots" (fun () -> Declare.program "slots10" (chip (copies 5 (stuffer 40))));
+  barrel_ok "barrel: 4 threads of 2 slots" (fun () -> Declare.program "slots8" (chip (copies 4 (stuffer 40))));
+  (* a branch on the byte just read picks the next bit we send: 10 cycles a bit *)
+  let answer k = proc (Printf.sprintf "answer_%d" k) [ receive (period k) [ field v ]; branch (v ==: p) [ send (period k) [ field w ] ] ] in
+  barrel_error "barrel: a decision too fast" (fun () -> answer 10);
+  barrel_ok "barrel: the same decision, slower line" (fun () -> answer 200);
+  (* a receive's word read after the next one is deposited: work between the reads *)
+  let heavy = (long +: long) ==: (long ^: (long +: long)) in
+  let reader c = proc "reader" [ receive (period 6) [ field a16; branch c []; field b16; field c16 ] ] in
+  barrel_error "barrel: a receive read too late" (fun () -> reader heavy);
+  barrel_ok "barrel: the same, a light test" (fun () -> reader (w ==: p));
+  (* threads: 9 instances of a process, on the 8 *)
+  let idle = proc "idle" [ hold (cycles 10) ] in
+  barrel_error "barrel: too many threads" (fun () -> Declare.program "t9" (chip (List.init 9 (fun _ -> place idle []))));
+  barrel_ok "barrel: 8 threads" (fun () -> Declare.program "t8" (chip (List.init 8 (fun _ -> place idle []))));
+  (* ports: one a pin each thread uses; 7 threads of 4 pins *)
+  let l pin = line ~rx:pin (Timing.period (cycles 60)) in
+  (* four lines: a barrel process (the engine classes have at most 3) *)
+  let listener () = proc "listener" [ receive (l in1) [ field v ]; receive (l in2) [ field v ]; receive (l in3) [ field v ]; receive (l in4) [ field v ] ] in
+  let listeners n = let lp = listener () in List.init n (fun _ -> place lp [ in1 => ui 0; in2 => ui 1; in3 => ui 2; in4 => ui 3 ]) in
+  barrel_error "barrel: too many ports" (fun () -> Declare.program "p28" (chip (listeners 7)));
+  barrel_ok "barrel: 24 ports" (fun () -> Declare.program "p24" (chip (listeners 6)));
+  (* program words, one copy per process, against the SRAM chosen *)
+  let words = on_barrel (fun () -> (Barrel.needs (stuffer 40)).words) in
+  barrel_error ~sram_words:(words - 1) "barrel: a process too big" (fun () -> stuffer 40);
+  barrel_ok ~sram_words:words "barrel: a process at the SRAM's size" (fun () -> stuffer 40);
+  let two a b = Declare.program "two" (chip [ place a [ tx => uo 0 ]; place b [ tx => uo 1 ] ]) in
+  barrel_error ~sram_words:(words + 10) "barrel: a program too big" (fun () -> two (stuffer 40) (stuffer ~x:long2 100));
+  barrel_ok ~sram_words:(words + 10) "barrel: one process twice: one copy" (fun () -> let s = stuffer 40 in two s s)
+
 (* The 16-bit entries of FIFO memory a process using only [ch] needs. *)
 let expect_entries name want ch =
   let got = (needs (proc name [ wait (has_data ch) ])).channel_entries in
@@ -991,4 +1060,5 @@ let () =
   need "a handler's goto, two machines" "contexts" 2
     (proc "hg" [ machine 0 (function 0 -> [ stf 1 ] | _ -> []); v := w; machine 0 (function 0 -> [ stf 1; hold (cycles 1) ] | _ -> []) ]);
   need "a handler's goto, one machine" "contexts" 1 (proc "hg1" [ machine 0 (function 0 -> [ stf 1; stf 1 ] | _ -> []) ]);
+  barrel_cases ();
   if !failures > 0 then exit 1

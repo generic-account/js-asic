@@ -1,0 +1,19 @@
+; The checker's barrel estimates (dsl/src/barrel_model.ml) against the
+; compiler's barrel back end (compile/barrel*.ml) over every board of
+; dsl/examples and dsl/fanout: on the compiler's machine the checker's
+; must be upper bounds (xcheck.ml). Outside both, so neither depends on
+; the other.
+(copy_files# ../dsl/examples/{glitch,uart,spi,i2c,can,swd,eth10,boards}.ml)
+(copy_files# ../dsl/fanout/{biss,can_fd,cec,dali,dmx512,dshot,hdlc,i2s,ir_nec,jtag,lin,mdio,modbus,onewire,ps2,qspi,sd,sent,usb_ls,wiegand,ws2812}.ml)
+(copy_files# ../compile/bin/all_boards.ml)
+
+(executable
+ (name xcheck)
+ (libraries protodsl js_asic jscompile)
+ (preprocess
+  (pps ppx_proto)))
+
+(rule
+ (alias runtest)
+ (action
+  (run ./xcheck.exe)))

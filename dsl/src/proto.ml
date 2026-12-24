@@ -10,6 +10,27 @@ let max_inputs = Chip.inputs
 let latency_in = Chip.latency_in
 let latency_out = Chip.latency_out
 
+(* ---------------- The target (proto.mli: Targets) ---------------- *)
+
+type target = Engine | Barrel of { sram_words : int }
+
+let default_sram_words = 1024
+
+(* JS_ASIC_TARGET=barrel (or barrel:WORDS) selects the barrel target for a
+   whole build, before any declaration runs. *)
+let target =
+  ref
+    (match Sys.getenv_opt "JS_ASIC_TARGET" with
+    | Some "barrel" -> Barrel { sram_words = default_sram_words }
+    | Some s when String.starts_with ~prefix:"barrel:" s -> (
+        match int_of_string_opt (String.sub s 7 (String.length s - 7)) with
+        | Some n when n > 0 -> Barrel { sram_words = n }
+        | _ -> invalid_arg ("JS_ASIC_TARGET=" ^ s ^ ": barrel:WORDS, WORDS > 0"))
+    | None | Some "" | Some "engine" -> Engine
+    | Some s -> invalid_arg ("JS_ASIC_TARGET=" ^ s ^ ": engine, barrel or barrel:WORDS"))
+
+let on_barrel () = match !target with Barrel _ -> true | Engine -> false
+
 (* ---------------- Expressions: Hardcaml's Comb.Make over the IR ---------------- *)
 
 type t = Ir.expr
@@ -1341,9 +1362,12 @@ let reads_end x =
   | Receive (_, _, f) -> List.fold_left (read_last ~reads:true ~back:false) true f
   | _ -> false
 
-(* A bit's work, [cost] cycles, must end before the bit is due. *)
+(* A bit's work, [cost] cycles, must end before the bit is due. (The
+   engine's rule; the barrel target checks its own deadlines per process,
+   with Barrel_model.) *)
 let in_time ?(before = "") what cost room =
   match room with
+  | _ when on_barrel () -> ()
   | None when cost > 0 -> err "%s: costs %d cycles%s, but a length of the line has no ~min to check it against" what cost before
   | Some s when cost >= s -> err "%s: costs %d cycles%s; the bit is due in %d" what cost before s
   | _ -> ()
@@ -1893,8 +1917,9 @@ let transfer check u (l : line) f ~sending ~timed =
     | i -> List.iter whole (sub_items i)
   in
   if ln > 1 then List.iter whole f;
-  (* a CRC unit steps once in Chip.crc_cycles *)
-  if List.exists (exists_item (function Crc _ -> true | _ -> false)) f && bit_floor l < Chip.crc_cycles * lanes_of l then
+  (* a CRC unit steps once in Chip.crc_cycles (the engine's; the barrel's
+     CRC op is in its cost model) *)
+  if (not (on_barrel ())) && List.exists (exists_item (function Crc _ -> true | _ -> false)) f && bit_floor l < Chip.crc_cycles * lanes_of l then
     err "%s: a crc on a line of %d cycles a bit (%d lanes); a crc needs %d a bit per lane" what (bit_floor l) (lanes_of l) Chip.crc_cycles;
   read_back what l f ~sending ~timed;
   let own, other = if sending then (l.tx, l.rx) else (l.rx, l.tx) in
@@ -2004,7 +2029,7 @@ let rec check u c n =
         (* with no work the item is current as the bit before is read
            (isa.ml section 9: r <= D) *)
         match room with
-        | Some s when s < 0 ->
+        | Some s when s < 0 && not (on_barrel ()) ->
             err "%s: due %d cycles before the engine sees the bit before read (Lines: pin time); lengthen the phase after the read"
               what (-s)
         | _ -> ()
@@ -2964,6 +2989,178 @@ let broken (classes : Chip.chip) n =
 let show_needs (n : needs) =
   String.concat ", " (List.map (fun (what, k) -> Printf.sprintf "%s %d" what k) (Chip.limits n))
 
+(* ---------------- The barrel target: needs and deadlines ---------------- *)
+
+(* proto.mli: Targets. The costs and the port's rules are Barrel_model's. *)
+module Barrel = struct
+  module M = Barrel_model
+
+  type instance = Ir.instance
+
+  let threads = 8
+  let slots = 8
+  let ports = 24
+  let watches = 8
+  let flags = 8
+  let ons = 4
+
+  type xfer = {
+    line : string;
+    recv : bool;
+    p : int option;
+    slots : int option;
+    pause : int;
+    tightest : string;
+    slack : int;
+    max_p : int option;
+    problem : string option;
+  }
+
+  type needs = {
+    process : string;
+    slots : int option;
+    pauses : bool;
+    xfers : xfer list;
+    ports : int;
+    clocks : int;
+    watches : int;
+    flags : int;
+    ons : int;
+    words : int;
+    problems : string list;
+  }
+
+  let pin_names = function None -> "-" | Some (p : Ir.pin) -> p.pin_name
+
+  let describe (x : M.xfer) =
+    let l = x.x_line in
+    let pins = match (l.tx, l.rx) with Some t, Some r when t.pin_id <> r.pin_id -> pin_names (Some t) ^ "/" ^ pin_names (Some r) | Some t, _ -> t.pin_name | None, r -> pin_names r in
+    Printf.sprintf "%s on %s (%s%s)" (if x.recv then "receive" else "send") pins (M.mode_name x.mode)
+      (match x.p with Some p -> Printf.sprintf ", %d cycles a bit" p | None -> "")
+
+  let rate p = if p <= 0 then "-" else if 60_000 / p >= 1000 then Printf.sprintf "%.2f Mbit/s" (60. /. float p) else Printf.sprintf "%.1f kbit/s" (60_000. /. float p)
+
+  let slower = function Some p' -> Printf.sprintf "; it fits at %d cycles a bit (%s)" p' (rate p') | None -> ""
+
+  let xfer_of (r : M.xresult) =
+    let x = r.x in
+    let line = describe x in
+    let g = M.top_gap M.real in
+    let problem =
+      match r.slots with
+      | Some _ -> None
+      | None when x.p = None -> Some (Printf.sprintf "%s: a length of the line has no ~min, so its top speed is unknown; give it a ~min" line)
+      | None when x.mode = M.Tours -> None
+      | None -> (
+          match (r.at_top.decision, r.steady) with
+          | Some (ops, room), _ ->
+              let due =
+                let d = room + M.pipe in
+                if d < 0 then Printf.sprintf "%d cycles before the thread sees them" (-d)
+                else if d = 0 then "as the thread sees them"
+                else Printf.sprintf "%d cycles after the thread sees them" d
+              in
+              let need =
+                match M.slots_for ~ops ~room with
+                | Some k -> Printf.sprintf "; that needs an op every %d cycles (%d slots), but a thread issues at most every %d (the interlock)" (room / ops) k g
+                | None -> "; no slot count makes it"
+              in
+              Some
+                (Printf.sprintf
+                   "%s: a decision after a read is too fast: the next item depends on bits just read (seen %d cycles after their read), and is due %s; the %d ops between take %d cycles at the most slots (%d an op, + %d to the port)%s (%s). Split the decision (study section 6: branch on bits read earlier, or have both answers ready), or slow the line%s"
+                   line M.sync due ops ((ops * g) + M.pipe) g M.pipe need r.at_top.why (slower r.max_p))
+          | None, Some (c, b) ->
+              Some
+                (Printf.sprintf "%s: a loop pass does %d ops for %d bits: %d cycles at the most slots, over its %d cycles%s" line c b (c * g)
+                   (b * Option.value x.p ~default:1) (slower r.max_p))
+          | None, None -> Some (Printf.sprintf "%s: at the most slots (an op every %d cycles): %s%s" line g r.at_top.why (slower r.max_p)))
+    in
+    { line; recv = x.recv; p = x.p; slots = r.slots; pause = r.at_top.pause; tightest = r.at_top.tight; slack = r.at_top.slack; max_p = r.max_p; problem }
+
+  let needs ?(sram_words = default_sram_words) (p : process) =
+    let b = M.build p.p_name p in
+    let xs = List.map (fun x -> xfer_of (M.analyse M.real x)) b.b_xfers in
+    let pauses = List.exists (fun (x : xfer) -> x.slots = None && x.problem = None) xs in
+    let slots =
+      List.fold_left
+        (fun acc (x : xfer) ->
+          match (acc, x.slots, x.problem) with
+          | Some a, Some s, _ -> Some (max a s)
+          | Some a, None, None -> Some (max a 2) (* our clock, paused: the most slots that help *)
+          | _ -> None)
+        (Some 1) xs
+    in
+    let over what n limit = if n > limit then [ Printf.sprintf "process %s: %d %s; a thread has %d" p.p_name n what limit ] else [] in
+    let problems =
+      List.filter_map (fun (x : xfer) -> Option.map (fun m -> "process " ^ p.p_name ^ ": " ^ m) x.problem) xs
+      @ over "watched conditions" b.b_watches watches
+      @ over "vars in watched conditions (soft flags)" b.b_sflags flags
+      @ over "machine ~on entries armed at once" b.b_ons ons
+      @ (if b.b_words > sram_words then [ Printf.sprintf "process %s: about %d program words; the program SRAM holds %d" p.p_name b.b_words sram_words ] else [])
+    in
+    { process = p.p_name; slots; pauses; xfers = xs; ports = b.b_ports; clocks = b.b_clocks; watches = b.b_watches; flags = b.b_sflags; ons = b.b_ons; words = b.b_words; problems }
+
+  let of_ir = needs
+  let sram () = match !target with Barrel { sram_words } -> sram_words | Engine -> default_sram_words
+
+  let check_process (p : process) =
+    let n = needs ~sram_words:(sram ()) p in
+    match n.problems with [] -> () | l -> err "%s" (String.concat "\n" l)
+
+  let so = function Some k -> string_of_int k | None -> ">8"
+
+  let tight (n : needs) =
+    List.fold_left (fun acc (x : xfer) -> match acc with Some (a : xfer) when a.slack <= x.slack -> acc | _ -> Some x) None n.xfers
+
+  let show_needs (n : needs) =
+    Printf.sprintf "slots %s%s, ports %d, clocks %d, watches %d, soft flags %d, ~on %d, program words %d" (so n.slots) (if n.pauses then " (our clock pauses)" else "") n.ports n.clocks
+      n.watches n.flags n.ons n.words
+
+  (* Per chip: threads, slots, ports, program words (one copy per process). *)
+  let chip_problems ?(sram_words = default_sram_words) prog (instances : instance list) =
+    let ns = List.map (fun (i : instance) -> (i, needs ~sram_words i.process)) instances in
+    let th = List.length instances in
+    let sl = List.fold_left (fun a (_, n) -> match (a, n.slots) with Some a, Some s -> Some (a + s) | _ -> None) (Some 0) ns in
+    let po = List.fold_left (fun a (_, n) -> a + n.ports) 0 ns in
+    let seen = Hashtbl.create 8 in
+    let words =
+      List.fold_left
+        (fun a ((i : instance), n) -> if Hashtbl.mem seen i.process.p_name then a else (Hashtbl.replace seen i.process.p_name (); a + n.words))
+        0 ns
+    in
+    let who f = String.concat ", " (List.map (fun ((i : instance), n) -> Printf.sprintf "%s %s" i.i_name (f n)) ns) in
+    (if th > threads then [ Printf.sprintf "program %s: %d threads; the barrel has %d" prog th threads ] else [])
+    @ (match sl with
+      | Some s when s > slots -> [ Printf.sprintf "program %s: its threads need %d slots (%s); the slot table has %d" prog s (who (fun n -> so n.slots)) slots ]
+      | _ -> [])
+    @ (if po > ports then [ Printf.sprintf "program %s: %d ports (one per pin each thread uses: %s); the chip has %d" prog po (who (fun n -> string_of_int n.ports)) ports ] else [])
+    @ (if words > sram_words then
+         [ Printf.sprintf "program %s: about %d program words (one copy per process: %s); the program SRAM holds %d" prog words (who (fun n -> string_of_int n.words)) sram_words ]
+       else [])
+    @ List.concat_map (fun (_, n) -> n.problems) ns
+
+  let report ?(sram_words = default_sram_words) (p : Ir.program) =
+    let b = Buffer.create 256 in
+    let pr fmt = Printf.bprintf b fmt in
+    List.iter
+      (fun (i : instance) ->
+        let n = needs ~sram_words i.process in
+        pr "  %s: %s\n" i.i_name (show_needs n);
+        List.iter
+          (fun (x : xfer) ->
+            pr "    %s: slots %s%s; tightest: %s (%s)%s\n" x.line (so x.slots)
+              (if x.pause > 0 then Printf.sprintf ", pauses %d cycles" x.pause else "")
+              (if x.tightest = "" then "-" else x.tightest)
+              (if x.slack = max_int then "-" else Printf.sprintf "%d cycles to spare" x.slack)
+              (match (x.slots, x.max_p) with None, Some p' -> Printf.sprintf "; top speed it fits: %d cycles a bit (%s)" p' (rate p') | _ -> ""))
+          n.xfers)
+      p.instances;
+    (match chip_problems ~sram_words p.prog_name p.instances with
+    | [] -> pr "  fits the barrel chip (SRAM %d words)\n" sram_words
+    | l -> List.iter (fun m -> pr "  DOES NOT FIT: %s\n" m) l);
+    Buffer.contents b
+end
+
 (* ---------------- Programs ---------------- *)
 
 type phys = Ir.phys
@@ -3158,7 +3355,15 @@ let program name { instances; copies; engines } =
     all_phys;
   List.iter (check_copy who instances copies) copies;
   let instances = List.map (fun (i : instance) -> { i with i_name = name_of i }) instances in
-  let placed = assign name engines instances in
+  let placed =
+    match !target with
+    | Engine -> assign name engines instances
+    | Barrel { sram_words } -> (
+        (* threads, not engine classes: each instance is one *)
+        match Barrel.chip_problems ~sram_words name instances with
+        | [] -> List.mapi (fun k (i : instance) -> (i.i_name, Printf.sprintf "thread %d" k)) instances
+        | l -> err "%s" (String.concat "\n" l))
+  in
   { prog_name = name; instances; copies; engines; placed }
 
 (* ---------------- Declarations ---------------- *)
@@ -3190,8 +3395,10 @@ module Declare = struct
 
   let process name ts =
     let p = { p_name = name; transactions = ts } in
-    let n = needs p in
-    if List.for_all (fun c -> fits c n <> []) Chip.classes then err "process %s fits no engine class: %s" name (broken Chip.classes n);
+    (if on_barrel () then Barrel.check_process p
+     else
+       let n = needs p in
+       if List.for_all (fun c -> fits c n <> []) Chip.classes then err "process %s fits no engine class: %s" name (broken Chip.classes n));
     p
 
   let program = program
@@ -3209,7 +3416,9 @@ let summary (p : program) =
       let regs k = List.rev (List.filter_map (fun (k', n, _, _) -> if k = k' then Some n else None) u.regs) in
       pr "  %s (on %s%s): %s\n" i.i_name (List.assoc i.i_name p.placed) (if i.on <> None then ", as placed" else "")
         (String.concat ", " (List.map (fun ((p : Ir.pin), x) -> p.pin_name ^ " => " ^ phys_name x) i.pins));
-      pr "    needs: %s\n" (show_needs (needs i.process));
+      (match !target with
+      | Engine -> pr "    needs: %s\n" (show_needs (needs i.process))
+      | Barrel { sram_words } -> pr "    barrel needs: %s\n" (Barrel.show_needs (Barrel.needs ~sram_words i.process)));
       pr "    transactions: %s\n" (String.concat ", " (List.map (fun (t : transaction) -> t.t_name) i.process.transactions));
       let list name l = if l <> [] then pr "    %s: %s\n" name (String.concat ", " l) in
       list "params" (regs Param);
