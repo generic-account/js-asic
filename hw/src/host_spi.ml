@@ -43,15 +43,17 @@ module O = struct
   [@@deriving hardcaml]
 end
 
-let create_with_monitor (i : _ I.t) =
-  let spec = Reg_spec.create ~clock:i.clock ~clear:i.clear () in
+(* [reset]: an asynchronous reset for every flop as well (the barrel chip
+   drives it from its reset net, so no flop's reset pin is tied off). *)
+let create_with_monitor ?reset (i : _ I.t) =
+  let spec = Reg_spec.create ~clock:i.clock ~clear:i.clear ?reset () in
   let sync x = reg spec (reg spec x) in
   let selected = sync ~:(i.cs_n) in
   let sclk = sync i.sclk in
   let mosi = sync i.mosi in
   let previous = reg spec sclk in
   let rise = selected &: sclk &: ~:previous &: ~:(i.clear) in
-  let frame = Reg_spec.create ~clock:i.clock ~clear:(i.clear |: ~:selected) () in
+  let frame = Reg_spec.create ~clock:i.clock ~clear:(i.clear |: ~:selected) ?reset () in
   let count = reg_fb frame ~enable:rise ~width:3 ~f:(fun x -> x +:. 1) in
   let last = rise &: (count ==:. 7) in
   let rx = reg_fb spec ~enable:rise ~width:7 ~f:(fun x -> concat_msb [ sel_bottom x 6; mosi ]) in
@@ -89,4 +91,4 @@ let create_with_monitor (i : _ I.t) =
   output, (selected, rise, mosi, count)
 ;;
 
-let create i = fst (create_with_monitor i)
+let create ?reset i = fst (create_with_monitor ?reset i)

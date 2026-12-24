@@ -2,11 +2,17 @@ VENV := test/.venv
 # OSS CAD Suite goes last: its vvp wrapper forces its own Python, which breaks the cocotb venv
 export PATH := $(CURDIR)/$(VENV)/bin:$(PATH):$(HOME)/.local/opt/oss-cad-suite/bin
 
-.PHONY: gen test formal check area
+.PHONY: gen gen-barrel test formal check area
 
 gen:
 	dune build
 	_build/default/hw/bin/gen.exe src formal
+
+# the barrel chip (hw/src/bchip.ml) as the TT top instead of the engine;
+# its LibreLane config is src/config_barrel.json
+gen-barrel:
+	dune build
+	_build/default/hw/bin/gen.exe --top barrel src formal
 
 $(VENV): test/requirements.txt
 	uv venv -q --allow-existing $(VENV)

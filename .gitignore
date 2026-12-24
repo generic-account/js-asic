@@ -25,3 +25,5 @@ formal/channel/
 formal/channel_wide/
 formal/core/
 formal/bit_unit/
+formal/barrel/
+formal/bchan/

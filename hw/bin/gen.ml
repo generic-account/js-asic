@@ -1,6 +1,8 @@
-(* Usage: gen.exe OUT_DIR [FORMAL_DIR]
+(* Usage: gen.exe [--top engine|barrel] OUT_DIR [FORMAL_DIR]
    - writes OUT_DIR/<top>.v (the silicon build: SRAMs as IHP macro
-     instances, Sram.silicon);
+     instances, Sram.silicon). --top picks the chip: engine (the default:
+     top.ml, one std engine) or barrel (bchip.ml, the barrel engine); both
+     are tt_um_generic_account_js_asic;
    - for each block with properties, writes FORMAL_DIR/<block>_props.v (the
      props circuit) and FORMAL_DIR/harness_<block>.sv (its formal wrapper).
    FORMAL_DIR defaults to OUT_DIR/../formal. *)
@@ -24,6 +26,8 @@ let props : (string * (module Props)) list =
   ; "host_spi", (module Js_asic.Host_spi_props)
   ; "core", (module Js_asic.Core_props)
   ; "bit_unit", (module Js_asic.Bit_unit_props)
+  ; "barrel", (module Js_asic.Barrel_props)
+  ; "bchan", (module Js_asic.Bchan_props)
   ]
 ;;
 
@@ -73,17 +77,28 @@ let harness ~block (module P : Props) =
 ;;
 
 let () =
-  let out_dir = Sys.argv.(1) in
-  let formal_dir =
-    if Array.length Sys.argv > 2
-    then Sys.argv.(2)
-    else Filename.concat (Filename.dirname out_dir) "formal"
+  let top, args =
+    match List.tl (Array.to_list Sys.argv) with
+    | "--top" :: top :: rest -> top, rest
+    | rest -> "engine", rest
+  in
+  let out_dir, formal_dir =
+    match args with
+    | [ o; f ] -> o, f
+    | [ o ] -> o, Filename.concat (Filename.dirname o) "formal"
+    | _ -> failwith "usage: gen.exe [--top engine|barrel] OUT_DIR [FORMAL_DIR]"
   in
   let module C = Circuit.With_interface (Js_asic.Top.I) (Js_asic.Top.O) in
+  let create =
+    match top with
+    | "engine" -> Js_asic.Top.create
+    | "barrel" -> Js_asic.Bchip.create
+    | t -> failwith ("gen.exe: unknown --top " ^ t ^ " (engine, barrel)")
+  in
   (* silicon: the SRAMs are the IHP macros (instances), not models *)
   write_verilog
     (Filename.concat out_dir (Js_asic.Top.name ^ ".v"))
-    (Js_asic.Sram.silicon (fun () -> C.create_exn ~name:Js_asic.Top.name Js_asic.Top.create));
+    (Js_asic.Sram.silicon (fun () -> C.create_exn ~name:Js_asic.Top.name create));
   List.iter
     (fun (block, (module P : Props)) ->
       let module C = Circuit.With_interface (P.I) (P.O) in

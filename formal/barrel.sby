@@ -1,0 +1,18 @@
+# Properties of the barrel scheduler, hw/src/barrel.ml Sched (see hw/src/barrel_props.ml):
+# no two instructions of a thread in flight, the slot table applied atomically.
+# barrel_props.v and harness_barrel.sv are written by hw/bin/gen.ml (make gen).
+[options]
+mode prove
+depth 20
+
+[engines]
+smtbmc bitwuzla
+
+[script]
+read -formal barrel_props.v
+read -formal harness_barrel.sv
+prep -top harness_barrel
+
+[files]
+barrel_props.v
+harness_barrel.sv

@@ -1,0 +1,17 @@
+# Properties of the barrel chip's channel pointers, hw/src/bchan.ml (see hw/src/bchan_props.ml).
+# bchan_props.v and harness_bchan.sv are written by hw/bin/gen.ml (make gen).
+[options]
+mode prove
+depth 4
+
+[engines]
+smtbmc bitwuzla
+
+[script]
+read -formal bchan_props.v
+read -formal harness_bchan.sv
+prep -top harness_bchan
+
+[files]
+bchan_props.v
+harness_bchan.sv

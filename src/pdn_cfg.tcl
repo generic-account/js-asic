@@ -13,6 +13,15 @@
 # Needs: the macro placed (MACROS), R0 or MX orientation, a vertical halo of
 # at least [expr $bar_far] um (FP_MACRO_VERTICAL_HALO: rows cut there), and
 # PDN_MACRO_CONNECTIONS for its pins (the stubs take their nets from it).
+# Several macros (the barrel chip, src/config_barrel.json: prog_sram and
+# data_sram) each get their own hookup; their bars must not reach each
+# other (checked below: more than 2 * (PDN_VPITCH + 10) um apart in x, or
+# clear of each other's bands in y).
+# Leave no narrow sliver of rows (one strap pair wide) between a macro's
+# halo and the core edge: the bars block that strap's Via3s and pdngen
+# fails with PDN-0179. Either reach the core edge with the halo or leave
+# more than one strap pitch. (Checked in OpenROAD with config_barrel.json's
+# placements: pdngen clean, check_power_grid VPWR/VGND all connected.)
 
 source $::env(SCRIPTS_DIR)/openroad/common/set_global_connections.tcl
 set_global_connections
@@ -96,6 +105,19 @@ foreach inst [$block getInsts] {
     set bx1 [expr {max([$core xMin], $xl - [um $bar_reach])}]
     set bx2 [expr {min([$core xMax], $xr + [um $bar_reach])}]
     set near [um $bar_near]; set w [um $bar_width]; set far [um $bar_far]; set in [um $stub_in]
+    # with several macros: no bar band (yb - far .. yb, yt .. yt + far, from
+    # bx1 to bx2) may reach another macro or its bands (a short of VPWR and
+    # VGND bars at different heights): place them further apart
+    foreach other [$block getInsts] {
+        if { $other == $inst || ![string match "RM_IHPSG13_*" [[$other getMaster] getName]] } { continue }
+        set ob [$other getBBox]
+        foreach {y1 y2} [list [expr {$yb - $far}] $yb $yt [expr {$yt + $far}]] {
+            if { $bx1 < [$ob xMax] && $bx2 > [$ob xMin] && $y1 < [$ob yMax] + $far && $y2 > [$ob yMin] - $far } {
+                puts stderr "\[ERROR\] pdn_cfg: the power hookup of [$inst getName] runs into [$other getName]; move them apart"
+                exit 1
+            }
+        }
+    }
     set nets [dict create]
     foreach it [$inst getITerms] {
         set net [$it getNet]

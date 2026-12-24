@@ -1,0 +1,633 @@
+(* The barrel engine: 8 threads on one 4-stage pipeline, issued by an
+   8-entry slot table (docs/studies/barrel-study.md §1). Grown from the
+   measurement prototype (proto/barrel/barrel.ml): same stages, latch RF,
+   CRC split across X/W; now with the study's ISA (decoded in bdecode.ml),
+   the slot table, per-thread contexts, waits, ~on vectors, timers, the
+   data SRAM, channels and ports.
+
+   The memories, channels and ports are outside (bchip.ml): this module
+   drives their request signals and takes their outputs.
+
+   Stages (cycle t is F of an instruction):
+     F  slot -> entry -> thread; issue if the entry is valid, the thread
+        runs and has nothing in flight. The thread's armed ~on entries are
+        checked: one that fires replaces the PC with its vector (and is
+        disarmed). Program SRAM read at the PC.
+     D  SRAM word -> Bdecode.decode; RF reads: the pair port (32 bits, the
+        pair of Ctl.pa) and the B port (Ctl.rb).
+     X  ALU, branch, waits, blocking checks, CRC steps 1-4; the context
+        writes (PC, flags, T, LR, ~on, running) land at the end of X; data
+        SRAM, channel and port requests leave at the end of X.
+     W  CRC steps 5-8; LD / POP data from the SRAM; the RF write.
+
+   Slot table and hazards. The table maps cycle (mod 8) to a thread or to
+   nothing; a thread may own any number of entries, 0 to 8. A thread
+   never has two instructions in flight: it issues in one of its slots only
+   if none of its instructions is in D, X or W (an interlock: 3 compares
+   in F, Sched below). So an instruction of a thread always sees every
+   write of the previous one, with any table, and no forwarding exists.
+   A thread therefore issues at most once per 4 cycles: with slots at
+   cycles s1 < s2 < ... of the round, it issues at s_j iff its previous
+   issue was >= 4 cycles earlier. This is fixed by the table alone (a
+   blocked or waiting instruction still issues and retires in its slot),
+   so each thread's rate is static, as the checker needs: e.g. 1 slot ->
+   1 issue per 8 cycles, 2 slots 4 apart -> 2 per 8, 8 slots -> 2 per 8
+   (slots 0 and 4), slots {0, 1} -> 1 per 8.
+
+   The table is written by the host into a staging copy (4 bytes, 2
+   entries each, entry = valid 3 | thread 2:0); a commit copies it to a
+   pending copy, which becomes the active table at the next round start
+   (the cycle whose slot is 0), all 8 entries at once.
+
+   Program SRAM writes from the host are staged (byte 3 of a word
+   commits) and go to the SRAM in the first cycle with no issue. A word
+   committed while the previous one is still pending replaces it.
+
+   Host registers (reg bus):
+     0x0000-0x1FFF  program words, 4 bytes each, little endian (write only;
+                    word address mod 2^prog_abits)
+     0x3000-0x3003  staged slot table (byte k: entries 2k (bits 3:0), 2k+1)
+     0x3004         write: commit; read: bit 0 commit pending
+     0x3005         read: bit 0 a program word pending
+     0x3008/9/A     read: running / done / failed, one bit per thread
+     0x3010 + 4t    write: PC low byte (staging, shared)   read: {failed, done, running}
+     0x3011 + 4t    write: start thread t at PC {wdata[3:0], low}   read: FAIL code
+     0x3012 + 4t    write: stop thread t                    read: PC low
+     0x3013 + 4t    read: PC high
+     0x3040 + t     data page of thread t (6 bits: LD/ST base = page * 16)
+     0x3050 + 4k+j  CRC poly table entry k, byte j (little endian)
+   Start sets running, clears done / failed / the ~on entries.
+
+   Every flop and latch takes [reset] (asynchronous). On silicon
+   (Sram.target = Silicon) the RF, the context fields written only by X
+   (flags, T, LR, ~on sources and vectors) and the host tables (pages, CRC
+   polys) are latch words ([bank] / [word] below): an sg13cmos5l_dlhrq_1
+   per bit with RESET_B = ~reset, one clock gate per word made of an
+   sg13cmos5l_dllrq_1 (low-transparent latch on the enable, reset) and an
+   and2 (lgcp_1 is on the PDK's synth / PnR exclude lists), write data
+   flopped once per bank; the protocol is storage.ml's. Simulation builds
+   enabled flops, the same behaviour. *)
+open! Base
+open Hardcaml
+open Signal
+module Ctl = Bdecode.Ctl
+
+let threads = 8
+let tbits = 3
+let ports = 20
+let max_ports = 24
+let prog_abits = 10 (* 1024 words: RM_IHPSG13_1P_1024x32 (bchip.ml) *)
+let on_entries = 4
+let prog_host_end = 0x2000
+let ctrl_base = 0x3000
+
+(* [sel] over [l], padded to 2^width sel with [default] *)
+let pmux sel l ~default =
+  let n = 1 lsl width sel in
+  let l = List.take l n in
+  mux sel (l @ List.init (n - List.length l) ~f:(fun _ -> default))
+;;
+
+let cell name inputs out =
+  Map.find_exn (Instantiation.create () ~name ~inputs ~outputs:[ out, 1 ]) out
+;;
+
+(* ------------------------------------------------------------------ *)
+(* Slot table, issue and the in-flight interlock *)
+
+module Sched = struct
+  module I = struct
+    type 'a t =
+      { clock : 'a
+      ; reset : 'a
+      ; running : 'a [@bits threads]
+      ; st_we : 'a
+      ; st_idx : 'a [@bits 2]
+      ; st_data : 'a [@bits 8]
+      ; commit : 'a
+      }
+    [@@deriving hardcaml]
+  end
+
+  module O = struct
+    type 'a t =
+      { issue : 'a
+      ; tid : 'a [@bits tbits] (* F's thread (the slot's entry) *)
+      ; slot : 'a [@bits 3]
+      ; vd : 'a
+      ; tidd : 'a [@bits tbits]
+      ; vx : 'a
+      ; tidx : 'a [@bits tbits]
+      ; vw : 'a
+      ; tidw : 'a [@bits tbits]
+      ; active : 'a [@bits 32]
+      ; staged : 'a [@bits 32]
+      ; pending : 'a [@bits 32]
+      ; tpend : 'a
+      }
+    [@@deriving hardcaml]
+  end
+
+  let create (i : _ I.t) : _ O.t =
+    let spec = Reg_spec.create ~clock:i.clock ~reset:i.reset () in
+    let r ?enable d = reg spec ?enable d in
+    let slot = reg_fb spec ~width:3 ~f:(fun x -> x +:. 1) -- "slot_ctr" in
+    let staged =
+      concat_lsb (List.init 4 ~f:(fun k -> r ~enable:(i.st_we &: (i.st_idx ==:. k)) i.st_data))
+    in
+    let tpend = wire 1 in
+    let pending = r ~enable:i.commit staged in
+    let apply = tpend &: (slot ==:. 7) in
+    tpend <== r (i.commit |: (tpend &: ~:apply));
+    let active = r ~enable:apply pending -- "slot_table" in
+    let e = mux slot (List.init 8 ~f:(fun k -> select active ((4 * k) + 3) (4 * k))) in
+    let tid = sel_bottom e tbits in
+    let vd = wire 1
+    and tidd = wire tbits
+    and vx = wire 1
+    and tidx = wire tbits
+    and vw = wire 1
+    and tidw = wire tbits in
+    let busy = (vd &: (tidd ==: tid)) |: (vx &: (tidx ==: tid)) |: (vw &: (tidw ==: tid)) in
+    let issue = bit e 3 &: mux tid (bits_lsb i.running) &: ~:busy in
+    vd <== r issue;
+    tidd <== r tid;
+    vx <== r vd;
+    tidx <== r tidd;
+    vw <== r vx;
+    tidw <== r tidx;
+    { issue; tid; slot; vd; tidd; vx; tidx; vw; tidw; active; staged; pending; tpend }
+  ;;
+end
+
+(* ------------------------------------------------------------------ *)
+(* Latch storage (storage.ml's protocol, with resets). A [bank] is one
+   write-data source; [word bank ~en] takes the bank's data at the clock
+   edge after a cycle with [en] high and holds otherwise: an enabled flop
+   in behaviour. Silicon: the data is flopped once per bank; each word is
+   an sg13cmos5l_dlhrq_1 per bit (RESET_B = ~reset) opened by its own
+   gate, an sg13cmos5l_dllrq_1 on [en] (low-transparent, reset) and an
+   and2 with the clock. Simulation: an enabled flop on the unflopped data. *)
+
+let silicon () =
+  match !Sram.target with
+  | Sram.Silicon -> true
+  | Simulation -> false
+;;
+
+type bank =
+  { spec : Reg_spec.t
+  ; clock : Signal.t
+  ; reset : Signal.t
+  ; data : Signal.t
+  ; latches : bool
+  }
+
+let bank ?name ~clock ~reset d =
+  let spec = Reg_spec.create ~clock ~reset () in
+  let latches = silicon () in
+  let data = if latches then reg spec d else d in
+  let data = match name with Some n when latches -> data -- n | _ -> data in
+  { spec; clock; reset; data; latches }
+;;
+
+let word ?(f = Fn.id) b ~en =
+  let d = f b.data in
+  if b.latches
+  then (
+    let reset_b = ~:(b.reset) in
+    let q = cell "sg13cmos5l_dllrq_1" [ "D", en; "GATE_N", b.clock; "RESET_B", reset_b ] "Q" in
+    let g = cell "sg13cmos5l_and2_1" [ "A", b.clock; "B", q ] "X" in
+    concat_lsb
+      (List.map (bits_lsb d) ~f:(fun d -> cell "sg13cmos5l_dlhrq_1" [ "D", d; "GATE", g; "RESET_B", reset_b ] "Q")))
+  else reg b.spec ~enable:en d
+;;
+
+(* Register file: threads x 4 pairs x 2 words of 16 bits. One write port
+   (a pair, each half enabled alone), a pair read port and a word read
+   port, both asynchronous. *)
+let regfile ~clock ~reset ~we_lo ~we_hi ~wpair ~wdata ~rpair ~rword =
+  let b = bank ~name:"rf_wdata" ~clock ~reset wdata in
+  let pairs =
+    List.init (threads * 4) ~f:(fun p ->
+      let mine = wpair ==:. p in
+      let lo = word b ~en:(we_lo &: mine) ~f:(fun d -> select d 15 0) -- Printf.sprintf "rf%d_lo" p
+      and hi = word b ~en:(we_hi &: mine) ~f:(fun d -> select d 31 16) -- Printf.sprintf "rf%d_hi" p in
+      lo, hi)
+  in
+  let pair_q = mux rpair (List.map pairs ~f:(fun (lo, hi) -> hi @: lo)) in
+  let word_q = mux rword (List.concat_map pairs ~f:(fun (lo, hi) -> [ lo; hi ])) in
+  pair_q, word_q
+;;
+
+(* MSB-first CRC steps [from..to_] (1-based) of 8: step i feeds byte bit
+   8 - i if i - 1 <= nm1 *)
+let crc_steps ~from ~to_ ~state ~poly ~byte ~nm1 =
+  let s = ref state in
+  for k = from to to_ do
+    let c = !s ^: (bit byte (8 - k) @: zero 31) in
+    let stepped = mux2 (msb c) (sll c 1 ^: poly) (sll c 1) in
+    s := mux2 (nm1 >=:. k - 1) stepped !s
+  done;
+  !s
+;;
+
+(* ------------------------------------------------------------------ *)
+
+module I = struct
+  type 'a t =
+    { clock : 'a
+    ; reset : 'a
+    ; bus : 'a Reg_bus.Master.t [@rtlprefix "bus_"]
+    ; instr : 'a [@bits 32] (* program SRAM output *)
+    ; mem_dout : 'a [@bits 16] (* data SRAM port A output *)
+    ; p_tx_ready : 'a [@bits ports]
+    ; p_rx_valid : 'a [@bits ports]
+    ; p_rx_flag : 'a [@bits ports]
+    ; p_event : 'a [@bits ports]
+    ; p_watch : 'a [@bits ports]
+    ; p_rx_data : 'a [@bits 16 * ports]
+    ; p_status : 'a [@bits 16 * ports]
+    ; ch_has_data : 'a [@bits Bchan.channels]
+    ; ch_has_room : 'a [@bits Bchan.channels]
+    ; ch_t_ok : 'a
+    ; ch_t_addr : 'a [@bits 10]
+    }
+  [@@deriving hardcaml]
+end
+
+module O = struct
+  type 'a t =
+    { rdata : 'a [@bits 8]
+    ; prog_addr : 'a [@bits prog_abits]
+    ; prog_ren : 'a
+    ; prog_wen : 'a
+    ; prog_din : 'a [@bits 32]
+    ; mem_addr : 'a [@bits 10]
+    ; mem_ren : 'a
+    ; mem_wen : 'a
+    ; mem_din : 'a [@bits 16]
+    ; ch_push : 'a
+    ; ch_pop : 'a
+    ; ch_sel : 'a [@bits 3]
+    ; p_cmd_valid : 'a [@bits ports]
+    ; p_cmd_op : 'a [@bits 3]
+    ; p_cmd_data : 'a [@bits 16]
+    ; p_cmd_n : 'a [@bits 4]
+    ; p_cmd_flags : 'a [@bits 5]
+    ; p_cmd_aux : 'a [@bits 5]
+    ; p_cmd_t : 'a [@bits 16]
+    ; p_rx_take : 'a [@bits ports]
+    ; tbase : 'a [@bits 16]
+    ; running : 'a [@bits threads]
+    ; dbg_issue : 'a
+    ; dbg_tid : 'a [@bits tbits]
+    ; dbg_wb : 'a (* an RF write this cycle (W) *)
+    ; dbg_wb_tid : 'a [@bits tbits]
+    ; dbg_wb_pair : 'a [@bits 2]
+    ; dbg_wb_lo : 'a
+    ; dbg_wb_hi : 'a
+    ; dbg_wb_data : 'a [@bits 32]
+    }
+  [@@deriving hardcaml]
+end
+
+let create (i : _ I.t) : _ O.t =
+  let spec = Reg_spec.create ~clock:i.clock ~reset:i.reset () in
+  let r ?enable d = reg spec ?enable d in
+  let b = i.bus in
+  let time = reg_fb spec ~width:16 ~f:(fun x -> x +:. 1) -- "time_base" in
+  (* host decode *)
+  let ctrl = (b.addr >=:. ctrl_base) &: (b.addr <:. ctrl_base + 0x100) in
+  let off = sel_bottom b.addr 8 in
+  let hw k = b.write &: ctrl &: (off ==:. k) in
+  let prog_w = b.write &: (b.addr <:. prog_host_end) in
+  let lane = sel_bottom b.addr 2 in
+  let stage = List.init 3 ~f:(fun k -> r ~enable:(prog_w &: (lane ==:. k)) b.wdata) in
+  let commit_word = prog_w &: (lane ==:. 3) in
+  let pw_data = r ~enable:commit_word (concat_msb (b.wdata :: List.rev stage)) in
+  let pw_addr = r ~enable:commit_word (select b.addr (prog_abits + 1) 2) in
+  let pw_pend = wire 1 in
+  let running = List.init threads ~f:(fun _ -> wire 1) in
+  let s =
+    Sched.create
+      { clock = i.clock
+      ; reset = i.reset
+      ; running = concat_lsb running
+      ; st_we = b.write &: ctrl &: (off <:. 4)
+      ; st_idx = sel_bottom off 2
+      ; st_data = b.wdata
+      ; commit = hw 4
+      }
+  in
+  let prog_write = ~:(s.issue) &: pw_pend in
+  pw_pend <== r (commit_word |: (pw_pend &: ~:prog_write));
+  (* contexts (state as wires, written below) *)
+  let ws n = List.init threads ~f:(fun _ -> wire n) in
+  let pc = ws 12
+  and lr = ws 12
+  and flags = ws 4
+  and tt = ws 16
+  and done_ = ws 1
+  and failed = ws 1
+  and err = ws 8 in
+  let on_armed = List.init on_entries ~f:(fun _ -> ws 1)
+  and on_src = List.init on_entries ~f:(fun _ -> ws 7)
+  and on_vec = List.init on_entries ~f:(fun _ -> ws 12) in
+  let host_t k t = hw (0x10 + (4 * t) + k) in
+  (* host-written tables: latch words on the bus data *)
+  let hbank = bank ~name:"host_wdata" ~clock:i.clock ~reset:i.reset b.wdata in
+  let pages = List.init threads ~f:(fun t -> word hbank ~en:(hw (0x40 + t)) ~f:(fun d -> sel_bottom d 6)) in
+  let polys =
+    List.init 4 ~f:(fun k ->
+      concat_lsb (List.init 4 ~f:(fun j -> word hbank ~en:(hw (0x50 + (4 * k) + j)))))
+  in
+  let pc_lo = r ~enable:(b.write &: ctrl &: (off >=:. 0x10) &: (off <:. 0x30) &: (sel_bottom off 2 ==:. 0)) b.wdata in
+  let pick l t = mux t l in
+  (* events *)
+  let treached = List.map tt ~f:(fun t -> ~:(msb (time -: t))) in
+  let ev_bits =
+    let pbit v k = if k < ports then bit v k else gnd in
+    List.concat
+      [ List.init 32 ~f:(fun k -> if k < max_ports then pbit i.p_tx_ready k else bit i.ch_has_data (k - 24))
+      ; List.init 32 ~f:(fun k -> if k < max_ports then pbit i.p_rx_valid k else bit i.ch_has_room (k - 24))
+      ; List.init 32 ~f:(fun k -> if k < max_ports then pbit i.p_event k else if k = 25 then vdd else gnd)
+      ; List.init 32 ~f:(fun k -> if k < max_ports then pbit i.p_watch k else gnd)
+      ]
+  in
+  let ev src treach = mux src ev_bits |: ((src ==:. Bdecode.Src.t) &: treach) in
+  (* ---- F ---- *)
+  let tidf = s.tid in
+  let tr_f = pick treached tidf in
+  let fires =
+    List.init on_entries ~f:(fun k ->
+      pick (List.nth_exn on_armed k) tidf &: ev (pick (List.nth_exn on_src k) tidf) tr_f)
+  in
+  let fire = List.reduce_exn fires ~f:( |: ) in
+  let fire_k, fire_vec =
+    List.foldi
+      (List.rev fires)
+      ~init:(zero 2, pick pc tidf)
+      ~f:(fun j (kk, v) f ->
+        let k = on_entries - 1 - j in
+        mux2 f (of_int ~width:2 k) kk, mux2 f (pick (List.nth_exn on_vec k) tidf) v)
+  in
+  let pcf = fire_vec in
+  let prog_addr = mux2 s.issue (sel_bottom pcf prog_abits) pw_addr in
+  (* ---- D ---- *)
+  let pcd = r pcf
+  and fired = r (s.issue &: fire)
+  and fire_kd = r fire_k in
+  let ctl = Bdecode.decode i.instr in
+  (* W-stage write port, defined below *)
+  let w_lo = wire 1
+  and w_hi = wire 1
+  and w_pair = wire 5
+  and w_data = wire 32 in
+  let a32, bword =
+    regfile
+      ~clock:i.clock
+      ~reset:i.reset
+      ~we_lo:w_lo
+      ~we_hi:w_hi
+      ~wpair:w_pair
+      ~wdata:w_data
+      ~rpair:(s.tidd @: select ctl.pa 2 1)
+      ~rword:(s.tidd @: ctl.rb)
+  in
+  (* ---- X ---- *)
+  let c = Ctl.map ctl ~f:(fun x -> r x) in
+  let a32x = r a32 -- "a32x"
+  and bx = r bword -- "bx"
+  and pcx = r pcd -- "pcx"
+  and firex = r fired
+  and fire_kx = r fire_kd in
+  let vx = s.vx
+  and tidx = s.tidx in
+  let fl = pick flags tidx in
+  let z = bit fl 0
+  and cf = bit fl 1
+  and nf = bit fl 2
+  and pf = bit fl 3 in
+  let a = mux2 (lsb c.pa) (select a32x 31 16) (select a32x 15 0) in
+  let bop = mux2 c.use_imm c.imm bx in
+  let b_in = mux2 c.sub ~:bop bop in
+  let cin = mux2 c.carry cf c.sub in
+  let sum = uresize a 17 +: uresize b_in 17 +: uresize cin 17 in
+  let shamt = select bop 3 0 in
+  let pos = select c.imm 3 0 in
+  let mask = log_shift srl (ones 16) (of_int ~width:4 15 -: select c.imm 7 4) in
+  let alu_res =
+    mux
+      c.alu
+      [ select sum 15 0
+      ; a &: bop
+      ; a |: bop
+      ; a ^: bop
+      ; a &: ~:bop
+      ; log_shift sll a shamt
+      ; log_shift srl a shamt
+      ; log_shift sra a shamt
+      ; bop
+      ; mux2 cf a bop
+      ; log_shift srl a pos &: mask
+      ; a &: ~:(log_shift sll mask pos) |: log_shift sll (bx &: mask) pos
+      ; log_shift srl (reverse a) (of_int ~width:4 15 -: select c.imm 3 0)
+      ]
+  in
+  let parity = List.reduce_exn (bits_lsb (a &: bop)) ~f:( ^: ) in
+  let zres = alu_res ==:. 0 in
+  let is_chk = c.fl_src ==:. Bdecode.Flsrc.chk in
+  let hd = mux c.ch (bits_lsb i.ch_has_data)
+  and hr = mux c.ch (bits_lsb i.ch_has_room) in
+  let pbit l = pmux c.port (bits_lsb l) ~default:gnd in
+  let pword l = pmux c.port (split_lsb ~part_width:16 l) ~default:(zero 16) in
+  let new_flags =
+    let we k = bit c.fl_we k in
+    concat_lsb
+      [ mux2 (we 0) (mux2 is_chk ~:hd (mux2 c.z_chain (z &: zres) zres)) z
+      ; mux2 (we 1) (mux2 is_chk hr (mux2 c.par parity (msb sum))) cf
+      ; mux2 (we 2) (msb alu_res) nf
+      ; mux2 (we 3) (pbit i.p_rx_flag) pf
+      ]
+  in
+  let cond = mux c.cc [ vdd; z; ~:z; cf; ~:cf; nf; pf; ~:pf ] in
+  let imm8 = uresize c.imm8 16 in
+  let taken = c.br &: mux c.cmpi [ cond; a ==: imm8; a <>: imm8; a <: imm8 ] in
+  let tr_x = pick treached tidx in
+  let ev0 = ev c.src0 tr_x
+  and ev1 = ev c.src1 tr_x in
+  let is_p k = c.p_op ==:. k in
+  let is_ch k = c.ch_op ==:. k in
+  let blocked =
+    (is_p Bdecode.Pop.out &: ~:(pbit i.p_tx_ready))
+    |: (is_p Bdecode.Pop.in_ &: ~:(pbit i.p_rx_valid))
+    |: ((is_ch Bdecode.Chop.push |: is_ch Bdecode.Chop.pop) &: ~:(i.ch_t_ok))
+    |: (c.wait &: ~:ev0 &: ~:ev1)
+  in
+  let go = vx &: ~:blocked in
+  let lr_x = pick lr tidx in
+  let pc1 = pcx +:. 1 in
+  let npc =
+    mux2
+      (c.wait &: ~:ev0 &: ev1)
+      c.target
+      (mux2 blocked pcx (mux2 (taken |: c.call) c.target (mux2 c.ret lr_x pc1)))
+  in
+  let t_x = pick tt tidx in
+  (* context writes: X (end of X) and the host (wins). PC, running, done,
+     failed, err and the armed bits are flops; flags, T, LR and the ~on
+     sources / vectors are latch words, one bank (data flop) per field
+     shared by the threads: only thread tidx writes them, at the end of X. *)
+  let fl_bank = bank ~name:"ctx_flags_d" ~clock:i.clock ~reset:i.reset new_flags in
+  let t_bank = bank ~name:"ctx_t_d" ~clock:i.clock ~reset:i.reset (mux2 c.sett a (t_x +: bop)) in
+  let lr_bank = bank ~name:"ctx_lr_d" ~clock:i.clock ~reset:i.reset pc1 in
+  let src_bank = bank ~name:"ctx_on_src_d" ~clock:i.clock ~reset:i.reset c.on_src in
+  let vec_bank = bank ~name:"ctx_on_vec_d" ~clock:i.clock ~reset:i.reset c.target in
+  List.iteri (List.zip_exn pc running) ~f:(fun t (pc_t, run_t) ->
+    let x = vx &: (tidx ==:. t) in
+    let xg = x &: go in
+    let start = host_t 1 t
+    and stop = host_t 2 t in
+    pc_t <== r (mux2 start (sel_bottom b.wdata 4 @: pc_lo) (mux2 x npc pc_t));
+    run_t <== r (mux2 start vdd (mux2 stop gnd (run_t &: ~:(xg &: (c.done_ |: c.fail)))));
+    let d = List.nth_exn done_ t
+    and f = List.nth_exn failed t
+    and e = List.nth_exn err t in
+    d <== r (mux2 start gnd (d |: (xg &: c.done_)));
+    f <== r (mux2 start gnd (f |: (xg &: c.fail)));
+    e <== r ~enable:(xg &: c.fail) (select c.imm 7 0);
+    let fl_t = List.nth_exn flags t in
+    fl_t <== word fl_bank ~en:xg;
+    List.nth_exn tt t <== word t_bank ~en:(xg &: (c.sett |: c.addt));
+    List.nth_exn lr t <== word lr_bank ~en:(xg &: c.call);
+    for k = 0 to on_entries - 1 do
+      let armed = List.nth_exn (List.nth_exn on_armed k) t in
+      let set = xg &: c.on &: (c.on_k ==:. k) in
+      let clr = (xg &: c.off &: bit c.imm k) |: (x &: firex &: (fire_kx ==:. k)) in
+      armed <== r (~:start &: mux2 set vdd (armed &: ~:clr));
+      List.nth_exn (List.nth_exn on_src k) t <== word src_bank ~en:set;
+      List.nth_exn (List.nth_exn on_vec k) t <== word vec_bank ~en:set
+    done);
+  (* memory and channels (requests leave at the end of X) *)
+  let page = pick pages tidx in
+  let imm10 = sel_bottom c.imm 10 in
+  let direct = mux2 c.mem_x (sel_bottom a 10 +: imm10) ((page @: zero 4) +: imm10) in
+  let ch_req = is_ch Bdecode.Chop.push |: is_ch Bdecode.Chop.pop in
+  let mem_addr = mux2 ch_req i.ch_t_addr direct in
+  let mem_ren = go &: (c.mem_ld |: is_ch Bdecode.Chop.pop) in
+  let mem_wen = go &: (c.mem_st |: is_ch Bdecode.Chop.push) in
+  let mem_din = mux2 (is_ch Bdecode.Chop.push) a bx in
+  (* ports (registered: they see the command in W) *)
+  let p_cmd = go &: (c.p_op <>:. Bdecode.Pop.none) &: ~:(is_p Bdecode.Pop.in_) in
+  let onehot = sel_bottom (binary_to_onehot c.port) ports in
+  let cmd_op =
+    let k = of_int ~width:3 in
+    mux
+      c.p_op
+      [ k 0
+      ; k Tport_stub.Op.out
+      ; k 0
+      ; k Tport_stub.Op.start
+      ; k Tport_stub.Op.cfg
+      ; k Tport_stub.Op.ack
+      ; k Tport_stub.Op.abort
+      ; k Tport_stub.Op.drive
+      ]
+  in
+  let p_cmd_valid = r (mux2 p_cmd onehot (zero ports)) in
+  let p_rx_take = r (mux2 (go &: is_p Bdecode.Pop.in_) onehot (zero ports)) in
+  (* X result and CRC steps 1-4 *)
+  let res16 =
+    mux c.res [ alu_res; time; pword i.p_rx_data; pword i.p_status ]
+  in
+  let lsbm = bit c.imm 3
+  and nm1 = select c.imm 2 0 in
+  let poly = mux (select c.imm 6 5) polys in
+  let s0 = mux2 lsbm (reverse a32x) a32x in
+  let byte = mux2 (bit c.imm 4) (select bx 15 8) (select bx 7 0) in
+  let byte = mux2 lsbm (reverse byte) byte in
+  let s4 = crc_steps ~from:1 ~to_:4 ~state:s0 ~poly ~byte ~nm1 in
+  (* ---- W ---- *)
+  let w_we = r (go &: (c.wr |: c.crc)) in
+  let w_crc = r c.crc in
+  let w_reg = r (mux2 c.crc c.pa c.rd) in
+  let w_src = r c.wsrc in
+  let w_res = r res16 in
+  let w_s4 = r s4
+  and w_poly = r poly
+  and w_byte = r byte
+  and w_nm1 = r nm1
+  and w_lsbm = r lsbm in
+  let s8 = crc_steps ~from:5 ~to_:8 ~state:w_s4 ~poly:w_poly ~byte:w_byte ~nm1:w_nm1 in
+  let crc_out = mux2 w_lsbm (reverse s8) s8 in
+  let tidw = s.tidw in
+  w_lo <== (w_we &: (w_crc |: ~:(lsb w_reg)));
+  w_hi <== (w_we &: (w_crc |: lsb w_reg));
+  w_pair <== (tidw @: select w_reg 2 1);
+  w_data
+  <== mux
+        w_src
+        [ w_res @: w_res; i.mem_dout @: i.mem_dout; crc_out; w_res @: w_res ];
+  (* host read back (registered) *)
+  let bits_of l = concat_lsb l in
+  let tsel = select (off -:. 0x10) 4 2 in
+  let thread_reg =
+    mux
+      (sel_bottom off 2)
+      [ uresize (pick failed tsel @: pick done_ tsel @: pick running tsel) 8
+      ; pick err tsel
+      ; select (pick pc tsel) 7 0
+      ; uresize (select (pick pc tsel) 11 8) 8
+      ]
+  in
+  let byte_of w k = select w ((8 * k) + 7) (8 * k) in
+  let ctrl_rd =
+    let in_ lo hi = (off >=:. lo) &: (off <:. hi) in
+    List.fold
+      ~init:(zero 8)
+      [ in_ 0 4, mux (sel_bottom off 2) (List.init 4 ~f:(byte_of s.staged))
+      ; in_ 4 5, uresize s.tpend 8
+      ; in_ 5 6, uresize pw_pend 8
+      ; in_ 8 9, bits_of running
+      ; in_ 9 10, bits_of done_
+      ; in_ 10 11, bits_of failed
+      ; in_ 0x10 0x30, thread_reg
+      ; in_ 0x40 0x48, uresize (mux (sel_bottom off 3) pages) 8
+      ; ( in_ 0x50 0x60
+        , mux (sel_bottom off 2) (List.init 4 ~f:(fun j -> byte_of (mux (select off 3 2) polys) j)) )
+      ]
+      ~f:(fun acc (cnd, v) -> mux2 cnd v acc)
+  in
+  { rdata = r (mux2 ctrl ctrl_rd (zero 8))
+  ; prog_addr
+  ; prog_ren = s.issue
+  ; prog_wen = prog_write
+  ; prog_din = pw_data
+  ; mem_addr
+  ; mem_ren
+  ; mem_wen
+  ; mem_din
+  ; ch_push = vx &: is_ch Bdecode.Chop.push
+  ; ch_pop = vx &: is_ch Bdecode.Chop.pop
+  ; ch_sel = c.ch
+  ; p_cmd_valid
+  ; p_cmd_op = r cmd_op
+  ; p_cmd_data = r a
+  ; p_cmd_n = r c.p_n
+  ; p_cmd_flags = r c.p_flags
+  ; p_cmd_aux = r c.p_aux
+  ; p_cmd_t = r t_x
+  ; p_rx_take
+  ; tbase = time
+  ; running = concat_lsb running
+  ; dbg_issue = s.issue
+  ; dbg_tid = s.tid
+  ; dbg_wb = w_lo |: w_hi
+  ; dbg_wb_tid = tidw
+  ; dbg_wb_pair = select w_reg 2 1
+  ; dbg_wb_lo = w_lo
+  ; dbg_wb_hi = w_hi
+  ; dbg_wb_data = w_data
+  }
+;;
