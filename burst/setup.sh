@@ -10,9 +10,9 @@ if ! command -v opam >/dev/null; then
   chmod +x "$E/bin/opam"
 fi
 if ! command -v bwrap >/dev/null || ! command -v unzip >/dev/null || ! dpkg -s libgmp-dev >/dev/null 2>&1; then
-  (sudo -n apt-get update -qq && sudo -n apt-get install -y -qq libgmp-dev bubblewrap pkg-config m4 unzip build-essential git rsync curl) || (apt-get update -qq && apt-get install -y -qq libgmp-dev bubblewrap pkg-config m4 unzip build-essential git rsync curl) || true
+  (sudo -n apt-get update -qq && sudo -n apt-get install -y -qq libgmp-dev bubblewrap pkg-config m4 unzip build-essential git rsync curl zlib1g-dev libffi-dev) || (apt-get update -qq && apt-get install -y -qq libgmp-dev bubblewrap pkg-config m4 unzip build-essential git rsync curl zlib1g-dev libffi-dev) || true
 fi
-export OPAMROOT="$E/opam" OPAMYES=1 OPAMCOLOR=never
+export OPAMROOT="$E/opam" OPAMYES=1 OPAMCOLOR=never OPAMCONFIRMLEVEL=unsafe-yes
 if [ ! -f "$E/opam/.ready" ]; then
   opam init --bare --disable-sandboxing -n
   opam switch create js-asic --empty
