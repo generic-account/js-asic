@@ -438,7 +438,26 @@ module Timing : sig
       it, a bit is read where the symbols first differ. In a [by_receiver]
       item the transmitter sends a 1's first level and the receiver its
       own symbol from the start it sees (on an open-drain pin a 0 wins:
-      1-Wire's read slots, CEC's ACK), 3 cycles late (Lines: pin time). *)
+      1-Wire's read slots, CEC's ACK), 3 cycles late (Lines: pin time).
+
+      {b An alphabet} (a symbol of ~zero and ~one starting at other levels,
+      or [~others], or [~tol]): symbols of constant segments of any number,
+      each of a level other than the one before it, all distinct; [others]
+      are sent and read by [sym] and [syms]. KNX: [~zero:[ (low, us 35);
+      (high, us 69) ] ~one:[ (high, us 104) ]]. With [~tol:t] (a constant,
+      less than every segment; not with [~read]) a reader matches lengths:
+      a symbol starts at the end of the one before (fresh: at the first
+      change of rx), and matches if each segment's level holds, and the
+      change to the next segment comes [len - t] to [len + t] into it,
+      each change re-anchoring the next segment; a last segment whose
+      level the next symbol may share ends at its change if one comes by
+      [len + t], else [len] in. Once each candidate (~zero and ~one for a
+      data bit; a [syms]'s) matches or not, the reader takes the first in
+      list order that matches ending at a change, else the first that
+      matches (held); none: a code violation ([coded]). A
+      [~tol] line is read only by a receive. Without [~tol] a reader
+      samples at [~read], which needs ~zero and ~one to start alike, and
+      reads only those two. A [released] level reads as high. *)
 end
 
 type bit_order = Ir.bit_order =
@@ -452,12 +471,26 @@ type coding = Ir.coding = Nrz | Nrzi | Manchester | Cells of Ir.cells
     [Manchester] (IEEE 802.3), on [period] lines only: 1 = low then high.
     The reader takes a receive's first transition, then each one at least
     3/4 bit after the last it took, as a bit's middle; the bit is the
-    level 1/4 bit after it. No middle, no bit: a fresh receive waits. *)
+    level 1/4 bit after it. No middle, no bit: a fresh receive waits.
+    [Cells]: see [Coding]. *)
 
-(** Cell codings (lang-ext F2). *)
+(** Cell codings, on [period] lines (no [~sample], [~resync]). *)
 module Coding : sig
   val cells : n:int -> ?states:int -> (bit:bool -> state:int -> bool list * int) -> coding
+  (** Each bit is [n] cells of a bit time / n (a constant bit a multiple of
+      n; at least 2 cycles a cell), [f ~bit ~state] its cells (first
+      first; true = high) and the state after, from state 0 as a transfer
+      starts fresh (a continuing grid keeps it). The table is built once;
+      in every state a 0 and a 1 differ. A sender issues each cell at its
+      place; a reader reads each cell at its middle and decodes with the
+      table in its state: a pattern in neither entry is a code violation
+      ([coded]), else read as 0 with the state kept. Items, [crc],
+      [chars] and [stuffed] see the bits before coding. Manchester as
+      cells: [cells ~n:2 (fun ~bit ~state:_ -> ([ not bit; bit ], 0))]. *)
+
   val biphase_mark : coding
+  (** S/PDIF, AES3: every bit starts with a change, a 1 has another in
+      its middle; the state is the level. *)
 end
 
 type line
@@ -465,7 +498,14 @@ type line
 (** A run-time length has at most [Chip.length_bits] bits; the engine
     times the line from copies of its registers (one per 16 bits of each
     distinct [cycles_of]), and of an expression's own. A frame on the line
-    may not read into them. *)
+    may not read into them.
+
+    [~inverted:true]: every level of a transfer on tx and rx is the other
+    one on the wire (data, start and stop bits, raw cells, symbols, tx's
+    idle and rest level); [released] stays released (on an open-drain pin
+    a logical 1 drives low, a logical 0 releases). [~idle] is the logical
+    level (SDI-12 marking: an inout line [~inverted:true ~idle:high] idles
+    driven low). Clocks are not inverted. *)
 val line :
   ?tx:[> `Low ] pin ->
   ?rx:[> `Read ] pin ->
@@ -588,23 +628,50 @@ val stuffed : ?value:t -> ?else_:('s, 'e) step list -> after:int -> ('s, 'e) ite
 
 val chars :
   ?data:int -> ?parity:[ `Even | `Odd ] -> ?ok:t -> ?else_:('s, 'e) step list -> stop:int -> ('s, 'e) item list -> ('s, 'e) item
-(** Asynchronous characters (UART, LIN, DMX, Modbus): every 8 bits of the
-    items go as a 0 start bit, the 8 bits, the parity bit if any and
+(** Asynchronous characters (UART, LIN, DMX, Modbus): every [data] bits
+    (5 to 9, default 8: MDB 9, SDI-12 7) of the items go as a 0 start bit,
+    those bits, the parity bit (over them) if any and
     [stop] (1 to [Chip.stop_bits]) 1s. Sent back to back; the reader waits for each start bit's
     fall and resyncs to it, so any idle may come between characters. The
     reader stores into the 1-bit var [ok] whether every character's
     parity and stop bits were good; a stop bit read as 0 runs [else_],
     and so does a wrong parity without [ok]. The reader needs [ok] or
     [else_]. Not inside or around a [stuffed], nor with [~ok] right after
-    one alike (same parity and stop, no bit between on some path); the
+    one alike (same data, parity and stop, no bit between on some path); the
     items must be whole characters (a run-time count must be a multiple
-    of 8, e.g. [n @: zero 3]). A [wait] that can end on rx's fall right before a fresh [chars] receive takes its start bit: a build error (let the receive wait; bound it with a [machine ~on]). *)
+    of 8, e.g. [n @: zero 3]; with another [data], constant counts). A [wait] that can end on rx's fall right before a fresh [chars] receive takes its start bit: a build error (let the receive wait; bound it with a [machine ~on]). *)
 
-(** {2 Raw cells and symbols} (lang-ext F2) *)
+(** {2 Raw cells and symbols} *)
 
 val cells : ?else_:('s, 'e) step list -> string -> ('s, 'e) item
+(** [cells "111000"]: cells sent as given ([1] high), bypassing the line's
+    coding (sync patterns, code violations, preambles: the 1553 sync), on
+    a [period] line with [Nrz] (a cell is a bit) or [Coding.cells] (a cell
+    is a bit time / n; the grid goes on after the last cell, the coding's
+    state kept). Logical levels: [~inverted] flips them. Not data: no
+    [crc], [chars] or [stuffed] sees them (not inside the last two). Read:
+    each cell at its middle, compared; [else_] on a difference (without
+    it, ignored). *)
+
 val sym : ?else_:('s, 'e) step list -> ([< `Low | `High | `Released ] level * time) list -> ('s, 'e) item
+(** One symbol of the line's alphabet (Timing.pulses: ~zero, ~one or one
+    of ~others; a build error otherwise): sent; read, the reader matches
+    it ([~tol]) or samples a ~zero or ~one at [~read], and runs [else_] if
+    it is another (without it, ignored). PT2262's sync: [sym sync]. *)
+
 val syms : into:t -> ?else_:('s, 'e) step list -> ([< `Low | `High | `Released ] level * time) list list -> ('s, 'e) item
+(** One of these symbols (2 or more, of the alphabet): sent, the one [into]
+    indexes (past the end: the last); read, the first that matches, its
+    index into the var [into]; none matches: [else_] (without it, 0).
+    PT2262's trits: [syms ~into:t [ zero_pair; one_pair; float_pair ]]
+    on an alphabet whose symbols are the pulse pairs. *)
+
+val coded : else_:('s, 'e) step list -> ('s, 'e) item list -> ('s, 'e) item
+(** The items, whose code violations (a [Coding.cells] pattern in no
+    entry of its state; on a [~tol] line, a data bit that matches neither
+    symbol) run [else_] on the reader: the transfer ends as if the bit
+    with the violation were its last. Only on such lines; [else_] ends in
+    [fail] or [goto]. *)
 
 (** {2 Checksum accumulators} (lang-ext F3) *)
 
