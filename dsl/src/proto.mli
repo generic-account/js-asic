@@ -558,7 +558,18 @@ val stream :
     [stuffed]). The number of words goes into the var [count] (one var
     or result of 2 to [Chip.count_bits] bits), and a [crc]'s [ok] is
     stored, either way; words beyond what [count] can count are read but
-    not pushed. *)
+    not pushed.
+
+    [~keep:true] (a sender's, from a [from_host] FIFO): the words it read
+    stay in the FIFO after the frame ends, kept. The next stream on the
+    FIFO, kept or not, reads again from the oldest not removed, so a
+    retransmit sends them again; a plain stream's frame removes all it
+    read, kept ones included. [commit] removes the kept words (the most
+    any kept stream read since the last commit or removal); [pop] removes
+    the oldest, kept or not. [has_data], [has_room], [peek] and the
+    host's level count the kept words: they are in the FIFO. In a frame
+    with a kept stream on a FIFO, every stream on it keeps. Kept words
+    stay across transactions until removed. *)
 
 val crc :
   ?init:int -> ?xor_out:int -> ?ok:t -> width:int -> poly:int -> ('s, 'e) item list -> ('s, 'e) item
@@ -606,17 +617,54 @@ val cells : ?else_:('s, 'e) step list -> string -> ('s, 'e) item
 val sym : ?else_:('s, 'e) step list -> ([< `Low | `High | `Released ] level * time) list -> ('s, 'e) item
 val syms : into:t -> ?else_:('s, 'e) step list -> ([< `Low | `High | `Released ] level * time) list list -> ('s, 'e) item
 
-(** {2 Checksum accumulators} (lang-ext F3) *)
+(** {2 Checksum accumulators} (lang-ext F3)
+
+    A checksum over items that are not one frame: [let%acc pec =
+    crc_acc ~width:8 ~poly:0x07 ()]. Its state is a var of [width] bits
+    (named as the accumulator: [Interp.read] reads it), 0 at reset, kept
+    across frames, transfers and transactions until [reset]. A process
+    owns it, as a var. *)
 
 type acc
 type acc_kind
 
 val crc_acc : ?init:int -> ?xor_out:int -> width:int -> poly:int -> unit -> acc_kind
+(** As [crc] (1 to 32 bits; [poly] without the x^width term), each bit
+    fed stepping it; [xor_out] is applied by [value] and [checksum], not
+    kept in the state. *)
+
 val sum_acc : ?init:int -> ?word:int -> ?op:[ `Add | `Add_carry | `Xor ] -> width:int -> unit -> acc_kind
+(** A sum of [width] (1 to 32) bits over words of [word] bits (default
+    [width]; at most [width]), each word's bits taken in the line's bit
+    order (as a [field] of [word] bits) and added as its last bit comes:
+    [`Add] (default) modulo 2^width (MDB, PROFIBUS FCS), [`Add_carry] with
+    the carry out added back in (LIN's checksum before its inversion),
+    [`Xor] (KNX TP1, IO-Link). *)
+
 val feed : acc -> ('s, 'e) item list -> ('s, 'e) item
+(** The items, with their data bits fed to the accumulator as this side
+    takes them: what is sent, what is read (by_receiver bits, the bits
+    read after an arbitration loss), in wire order. Not fed: [chars]
+    start, parity and stop bits and [stuffed]'s stuff bits (inside or
+    around the feed), and items outside it, so [feed pec [ field a ];
+    by_receiver [ ack ]; feed pec [ field b ]] leaves the ACK slot out.
+    Fed: a [crc]'s own bits inside it, and another accumulator's
+    [checksum]. Nested [feed]s of other accumulators each get the bits.
+    Not over a [skip], nor around a [feed] or [checksum] of the same
+    accumulator. A sum's items are whole words on every path (data bits:
+    as the items' without stuffing and character framing). *)
+
 val checksum : ?ok:t -> ?else_:('s, 'e) step list -> acc -> ('s, 'e) item
-val reset : acc -> ('s, 'e) step
+(** Its [value] as [width] bits: a CRC's x^(width-1) first (as [crc]), a
+    sum's as a [field] in the line's bit order. Not fed to the
+    accumulator itself. The reader compares the bits it reads: the 1-bit
+    var [ok] gets whether they matched, and [else_] runs after its last
+    bit if they did not; it needs one of them. *)
+
+val reset : acc -> ('s, 'e) step (** back to its [~init] (default 0): [x := init] *)
+
 val value : acc -> t
+(** Its current value, [width] bits: the state, a CRC's with [xor_out]. *)
 
 (** {2 Clocks we drive} (lang-ext F4) *)
 
@@ -738,19 +786,51 @@ val pop : [ `From_host ] channel -> into:t -> ('s, 'e) step
 
 val push : [ `To_host ] channel -> t -> ('s, 'e) step
 
-(** {2 FIFO peek and commit, tables, repeat} (lang-ext F3) *)
+(** {2 FIFO peek and commit, tables, loop} (lang-ext F3) *)
 
 val peek : ?at:t -> [ `From_host ] channel -> into:t -> ('s, 'e) step
+(** The word [at] places after the oldest not removed (default 0: the
+    one [pop] would take), into [into] as [pop], without removing it;
+    words kept by a [stream ~keep] count. If the FIFO has fewer than
+    [at + 1] words, a timed step that waits for them, as [pop]. [at] is a
+    constant below the FIFO's depth, or a register (past the words
+    there: it waits). *)
+
 val commit : [ `From_host ] channel -> ('s, 'e) step
+(** Removes the words kept streams have read and left (see [stream]
+    [~keep]); none kept: nothing. 1 cycle. *)
+
+(** A table: [let%table crc_lo = table ~width:8 [ ... ]], constants in
+    the program; [let%table buf = array ~len:16 (bits 8)], a var of
+    elements, 0 at reset and kept, stored only by the process;
+    [array ~host:true], a param of elements the host writes while idle
+    ([Interp.write_elt]) and the process only reads. A process owns its
+    arrays (constant tables may be read by several). *)
 
 type table
 type table_decl
 
 val table : width:int -> int list -> table_decl
+(** At least one element; each fits in [width] bits. *)
+
 val array : ?host:bool -> len:int -> width -> table_decl
 val ( .%() ) : table -> t -> t
+(** [t.%(i)]: element [i] (any width of index), its elements' width; an
+    index past the end reads 0. *)
+
 val ( .%()<- ) : table -> t -> t -> ('s, 'e) step
+(** [buf.%(i) <- v]: a step that stores [v] (the elements' width) into
+    element [i] of a var array; past the end it stores nothing. *)
+
 val loop : ?index:t -> t -> ('s, 'e) step list -> ('s, 'e) step
+(** [loop ~index:i n steps]: the steps [n] times, [n] a constant or a
+    register (of at most 20 bits) read as the loop starts, the var [i]
+    set to 0, 1, .. n - 1 before each pass (wide enough for n - 1; after
+    the loop it keeps its last value). The steps take no time: no
+    transfer, [hold], [wait], [machine], [goto] or [drive] in them, so a
+    loop is bounded and the rule that a machine's loop must take time
+    does not apply; [pop] and [peek] may wait, [branch] and [fail] are
+    fine. A run's cost counts the most passes the count allows. *)
 
 (** {1 Programs} What is loaded onto the chip: placed processes, each on its
     own engine, with its pins on physical pins. *)
@@ -836,6 +916,13 @@ module Declare : sig
   val to_host : string -> width -> [ `To_host ] channel
   val anchor : string -> anchor_decl -> anchor
   val shared : string -> width -> t
+  (** [let%shared link = bits 1]: a var of the program, not of a process
+      (lang-ext F3): one process (one engine) stores into it, any reads
+      it. The writer sees its store at once, the others from the cycle
+      after. Watched only by [wait] (not [~on], [stable] or
+      [stream ~until]); [branch] and expressions read it. On an engine,
+      a register word of each process that uses it. *)
+
   val acc : string -> acc_kind -> acc
   val table : string -> table_decl -> table
   val transaction : string -> (no_machine, 'e) step list -> transaction
@@ -926,6 +1013,12 @@ module Cost : sig
   val timer_ops : Ir.expr -> int
   val setup : Ir.node -> int
   val own_work : sending:bool -> Ir.node -> int
+
+  val store_cost : Ir.table -> Ir.expr -> Ir.expr -> int
+  (** a [t.%(i) <- v] step's cycles *)
+
+  val repeat_pass : Ir.expr option -> int
+  (** a loop's cycles a pass besides its body's (its count, its [~index]) *)
 
   type gap = { work : int; words : int; queued : bool }
 
