@@ -1,20 +1,30 @@
 (* Usage: barrel_blocks.exe OUT_DIR -- the barrel chip and its blocks as
-   Verilog, silicon build (SRAM macros, latch RF), for hw/barrel_area.sh. *)
+   Verilog, silicon build (SRAM macros, latch RF, latch port config), for
+   hw/barrel_area.sh. *)
 open Hardcaml
 
 let write dir name circuit =
   Out_channel.with_open_text (Filename.concat dir (name ^ ".v")) (fun oc ->
     Rtl.output ~output_mode:(To_channel oc) Verilog circuit)
 
-(* a blackbox declaration of the port module, for bchip_noports *)
+let classes = Js_asic.Bchip.[ Ui; Uo; Uio; Lead ]
+
+(* blackbox declarations of the port modules, for bchip_noports *)
 let tport_blackbox () =
-  let module P = Js_asic.Tport_stub in
+  let module P = Js_asic.Bchip.Tp in
   let decl dir (n, w) = Printf.sprintf "  %s %s%s" dir (if w = 1 then "" else Printf.sprintf "[%d:0] " (w - 1)) n in
+  let ports =
+    String.concat
+      ",\n"
+      (List.map (decl "input") (P.I.to_list P.I.port_names_and_widths)
+       @ List.map (decl "output") (P.O.to_list P.O.port_names_and_widths))
+  in
   String.concat
-    ",\n"
-    (List.map (decl "input") (P.I.to_list P.I.port_names_and_widths)
-     @ List.map (decl "output") (P.O.to_list P.O.port_names_and_widths))
-  |> Printf.sprintf "(* blackbox *) module tport(\n%s);\nendmodule\n"
+    ""
+    (List.map
+       (fun c ->
+         Printf.sprintf "(* blackbox *) module tport_%s(\n%s);\nendmodule\n" (Js_asic.Bchip.cls_name c) ports)
+       classes)
 
 let () =
   let dir = Sys.argv.(1) in
@@ -32,8 +42,18 @@ let () =
     write dir "sched" (C.create_exn ~name:"sched" Js_asic.Barrel.Sched.create);
     let module C = Circuit.With_interface (Js_asic.Bchan.I) (Js_asic.Bchan.O) in
     write dir "bchan" (C.create_exn ~name:"bchan" Js_asic.Bchan.create);
-    let module C = Circuit.With_interface (Js_asic.Tport_stub.I) (Js_asic.Tport_stub.O) in
-    write dir "tport_stub" (C.create_exn ~name:"tport_stub" Js_asic.Tport_stub.create));
+    (* one port of each class, silicon (latch config, gated flops) *)
+    List.iter
+      (fun c ->
+        let module T =
+          Js_asic.Tport.Make (struct
+            let p = Js_asic.Bchip.params ~silicon:true c
+          end)
+        in
+        let module C = Circuit.With_interface (T.I) (T.O) in
+        let n = "tport_" ^ Js_asic.Bchip.cls_name c in
+        write dir n (C.create_exn ~name:n T.create))
+      classes);
   (* the barrel with a flop RF, for comparison *)
   let module C = Circuit.With_interface (Js_asic.Barrel.I) (Js_asic.Barrel.O) in
   write dir "barrel_rf_flops" (C.create_exn ~name:"barrel_rf_flops" Js_asic.Barrel.create)

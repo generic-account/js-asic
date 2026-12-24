@@ -17,8 +17,10 @@
         pair of Ctl.pa) and the B port (Ctl.rb).
      X  ALU, branch, waits, blocking checks, CRC steps 1-4; the context
         writes (PC, flags, T, LR, ~on, running) land at the end of X; data
-        SRAM, channel and port requests leave at the end of X.
-     W  CRC steps 5-8; LD / POP data from the SRAM; the RF write.
+        SRAM and channel requests leave at the end of X.
+     W  CRC steps 5-8; LD / POP data from the SRAM; the RF write; the port
+        command (tport.ml's bus: the "at T" delay computed here), and the
+        replay of an item the port refused (txr fell after X).
 
    Slot table and hazards. The table maps cycle (mod 8) to a thread or to
    nothing; a thread may own any number of entries, 0 to 8. A thread
@@ -241,13 +243,14 @@ module I = struct
     ; bus : 'a Reg_bus.Master.t [@rtlprefix "bus_"]
     ; instr : 'a [@bits 32] (* program SRAM output *)
     ; mem_dout : 'a [@bits 16] (* data SRAM port A output *)
-    ; p_tx_ready : 'a [@bits ports]
-    ; p_rx_valid : 'a [@bits ports]
-    ; p_rx_flag : 'a [@bits ports]
-    ; p_event : 'a [@bits ports]
-    ; p_watch : 'a [@bits ports]
-    ; p_rx_data : 'a [@bits 16 * ports]
-    ; p_status : 'a [@bits 16 * ports]
+    ; p_txr : 'a [@bits ports] (* the ports' Tport outputs *)
+    ; p_rxv : 'a [@bits ports]
+    ; p_busy : 'a [@bits ports]
+    ; p_flags : 'a [@bits 4 * ports]
+    ; p_q : 'a [@bits 16 * ports]
+    ; p_lvl : 'a [@bits ports] (* pin_o, pin_oe: the hold level of a delay segment *)
+    ; p_drv : 'a [@bits ports]
+    ; p_watch : 'a [@bits ports] (* the synchronised pin is low *)
     ; ch_has_data : 'a [@bits Bchan.channels]
     ; ch_has_room : 'a [@bits Bchan.channels]
     ; ch_t_ok : 'a
@@ -270,14 +273,11 @@ module O = struct
     ; ch_push : 'a
     ; ch_pop : 'a
     ; ch_sel : 'a [@bits 3]
-    ; p_cmd_valid : 'a [@bits ports]
-    ; p_cmd_op : 'a [@bits 3]
-    ; p_cmd_data : 'a [@bits 16]
-    ; p_cmd_n : 'a [@bits 4]
-    ; p_cmd_flags : 'a [@bits 5]
-    ; p_cmd_aux : 'a [@bits 5]
-    ; p_cmd_t : 'a [@bits 16]
-    ; p_rx_take : 'a [@bits ports]
+    ; p_wr : 'a [@bits ports] (* the Tport bus, in W *)
+    ; p_op : 'a [@bits 2]
+    ; p_f : 'a [@bits 9]
+    ; p_wd : 'a [@bits 16]
+    ; p_rd : 'a [@bits ports]
     ; tbase : 'a [@bits 16]
     ; running : 'a [@bits threads]
     ; dbg_issue : 'a
@@ -346,12 +346,14 @@ let create (i : _ I.t) : _ O.t =
   let pick l t = mux t l in
   (* events *)
   let treached = List.map tt ~f:(fun t -> ~:(msb (time -: t))) in
+  (* a port's event: any sticky flag set *)
+  let p_event = concat_lsb (List.map (split_lsb ~part_width:4 i.p_flags) ~f:(fun f -> f <>:. 0)) in
   let ev_bits =
     let pbit v k = if k < ports then bit v k else gnd in
     List.concat
-      [ List.init 32 ~f:(fun k -> if k < max_ports then pbit i.p_tx_ready k else bit i.ch_has_data (k - 24))
-      ; List.init 32 ~f:(fun k -> if k < max_ports then pbit i.p_rx_valid k else bit i.ch_has_room (k - 24))
-      ; List.init 32 ~f:(fun k -> if k < max_ports then pbit i.p_event k else if k = 25 then vdd else gnd)
+      [ List.init 32 ~f:(fun k -> if k < max_ports then pbit i.p_txr k else bit i.ch_has_data (k - 24))
+      ; List.init 32 ~f:(fun k -> if k < max_ports then pbit i.p_rxv k else bit i.ch_has_room (k - 24))
+      ; List.init 32 ~f:(fun k -> if k < max_ports then pbit p_event k else if k = 25 then vdd else gnd)
       ; List.init 32 ~f:(fun k -> if k < max_ports then pbit i.p_watch k else gnd)
       ]
   in
@@ -448,7 +450,7 @@ let create (i : _ I.t) : _ O.t =
       [ mux2 (we 0) (mux2 is_chk ~:hd (mux2 c.z_chain (z &: zres) zres)) z
       ; mux2 (we 1) (mux2 is_chk hr (mux2 c.par parity (msb sum))) cf
       ; mux2 (we 2) (msb alu_res) nf
-      ; mux2 (we 3) (pbit i.p_rx_flag) pf
+      ; mux2 (we 3) (pbit p_event) pf
       ]
   in
   let cond = mux c.cc [ vdd; z; ~:z; cf; ~:cf; nf; pf; ~:pf ] in
@@ -459,9 +461,11 @@ let create (i : _ I.t) : _ O.t =
   and ev1 = ev c.src1 tr_x in
   let is_p k = c.p_op ==:. k in
   let is_ch k = c.ch_op ==:. k in
+  let p_item = is_p Bdecode.Pop.out |: is_p Bdecode.Pop.start |: is_p Bdecode.Pop.drive in
   let blocked =
-    (is_p Bdecode.Pop.out &: ~:(pbit i.p_tx_ready))
-    |: (is_p Bdecode.Pop.in_ &: ~:(pbit i.p_rx_valid))
+    (p_item &: ~:(pbit i.p_txr))
+    |: (is_p Bdecode.Pop.in_ &: ~:(pbit i.p_rxv))
+    |: (is_p Bdecode.Pop.cfg &: pbit i.p_busy)
     |: ((is_ch Bdecode.Chop.push |: is_ch Bdecode.Chop.pop) &: ~:(i.ch_t_ok))
     |: (c.wait &: ~:ev0 &: ~:ev1)
   in
@@ -484,12 +488,22 @@ let create (i : _ I.t) : _ O.t =
   let lr_bank = bank ~name:"ctx_lr_d" ~clock:i.clock ~reset:i.reset pc1 in
   let src_bank = bank ~name:"ctx_on_src_d" ~clock:i.clock ~reset:i.reset c.on_src in
   let vec_bank = bank ~name:"ctx_on_vec_d" ~clock:i.clock ~reset:i.reset c.target in
+  (* a port item refused in W (see the ports below): its thread's PC goes
+     back to it. The thread has nothing else in flight, so nothing else
+     writes its PC in that cycle. *)
+  let replay = wire 1
+  and replay_pc = wire 12 in
   List.iteri (List.zip_exn pc running) ~f:(fun t (pc_t, run_t) ->
     let x = vx &: (tidx ==:. t) in
     let xg = x &: go in
     let start = host_t 1 t
     and stop = host_t 2 t in
-    pc_t <== r (mux2 start (sel_bottom b.wdata 4 @: pc_lo) (mux2 x npc pc_t));
+    pc_t
+    <== r
+          (mux2
+             start
+             (sel_bottom b.wdata 4 @: pc_lo)
+             (mux2 (replay &: (s.tidw ==:. t)) replay_pc (mux2 x npc pc_t)));
     run_t <== r (mux2 start vdd (mux2 stop gnd (run_t &: ~:(xg &: (c.done_ |: c.fail)))));
     let d = List.nth_exn done_ t
     and f = List.nth_exn failed t
@@ -518,29 +532,77 @@ let create (i : _ I.t) : _ O.t =
   let mem_ren = go &: (c.mem_ld |: is_ch Bdecode.Chop.pop) in
   let mem_wen = go &: (c.mem_st |: is_ch Bdecode.Chop.push) in
   let mem_din = mux2 (is_ch Bdecode.Chop.push) a bx in
-  (* ports (registered: they see the command in W) *)
+  (* ports: the instruction's fields are registered at the end of X; W
+     translates them into one Tport bus command (tport.ml, "Barrel side"):
+       OUT    ITEM, f = {flags, n - 1}, wd = ra
+       PSTART ITEM, the same with keep
+       DRV    ITEM segment, last, level ra[0], drive ra[1], count 1
+       @T (aux[0], on any of the three): only the delay segment, holding
+         the pin's level and drive, count T - w - 3 (w: this W cycle)
+       PCFG   CFG field aux[1:0], wd = ra
+       PSTAT  CLR of the flags it read in X
+       PABORT STOP
+     IN takes the result with rd in W. An item that finds txr = 0 in W
+     (it was 1 in X) is not accepted by the port; it replays. *)
+  let pflags = split_lsb ~part_width:4 i.p_flags in
+  let fl_x = pmux c.port pflags ~default:(zero 4) in
   let p_cmd = go &: (c.p_op <>:. Bdecode.Pop.none) &: ~:(is_p Bdecode.Pop.in_) in
-  let onehot = sel_bottom (binary_to_onehot c.port) ports in
-  let cmd_op =
-    let k = of_int ~width:3 in
-    mux
-      c.p_op
-      [ k 0
-      ; k Tport_stub.Op.out
-      ; k 0
-      ; k Tport_stub.Op.start
-      ; k Tport_stub.Op.cfg
-      ; k Tport_stub.Op.ack
-      ; k Tport_stub.Op.abort
-      ; k Tport_stub.Op.drive
-      ]
+  let wp_v = r p_cmd
+  and wp_port = r c.port
+  and wp_op = r c.p_op
+  and wp_n = r c.p_n
+  and wp_flags = r c.p_flags
+  and wp_aux = r c.p_aux
+  and wp_a = r a
+  and wp_t = r t_x
+  and wp_fl = r fl_x
+  and wp_pc = r pcx in
+  let is_w k = wp_op ==:. k in
+  let w_item = is_w Bdecode.Pop.out |: is_w Bdecode.Pop.start |: is_w Bdecode.Pop.drive in
+  let at_t = w_item &: lsb wp_aux in
+  let wsel l = pmux wp_port (bits_lsb l) ~default:gnd in
+  let fb k = of_int ~width:9 (1 lsl k) in
+  let seg_f ~lvl ~drv ~last =
+    fb Tport.f_seg
+    |: mux2 last (fb Tport.f_last) (zero 9)
+    |: mux2 lvl (fb Tport.f_keep) (zero 9)
+    |: mux2 drv (fb Tport.f_tx) (zero 9)
   in
-  let p_cmd_valid = r (mux2 p_cmd onehot (zero ports)) in
-  let p_rx_take = r (mux2 (go &: is_p Bdecode.Pop.in_) onehot (zero ports)) in
+  let item_f =
+    mux2
+      at_t
+      (seg_f ~lvl:(wsel i.p_lvl) ~drv:(wsel i.p_drv) ~last:gnd)
+      (mux2
+         (is_w Bdecode.Pop.drive)
+         (seg_f ~lvl:(bit wp_a 0) ~drv:(bit wp_a 1) ~last:vdd)
+         ((wp_flags @: wp_n) |: mux2 (is_w Bdecode.Pop.start) (fb Tport.f_keep) (zero 9)))
+  in
+  let delay = wp_t -: time -:. 3 in
+  let p_wd =
+    mux2 at_t delay (mux2 (is_w Bdecode.Pop.drive) (of_int ~width:16 1) wp_a)
+  in
+  let p_op =
+    let k = of_int ~width:2 in
+    mux2
+      (is_w Bdecode.Pop.cfg)
+      (k Tport.op_cfg)
+      (mux2 (is_w Bdecode.Pop.stat) (k Tport.op_clr) (mux2 (is_w Bdecode.Pop.abort) (k Tport.op_stop) (k Tport.op_item)))
+  in
+  let p_f =
+    mux2
+      (is_w Bdecode.Pop.cfg)
+      (uresize (sel_bottom wp_aux 2) 9)
+      (mux2 (is_w Bdecode.Pop.stat) (uresize wp_fl 9) item_f)
+  in
+  let p_wr = mux2 wp_v (sel_bottom (binary_to_onehot wp_port) ports) (zero ports) in
+  replay <== ((wp_v &: w_item &: ~:(wsel i.p_txr)) -- "port_replay");
+  replay_pc <== wp_pc;
+  let p_rd = r (mux2 (go &: is_p Bdecode.Pop.in_) (sel_bottom (binary_to_onehot c.port) ports) (zero ports)) in
   (* X result and CRC steps 1-4 *)
-  let res16 =
-    mux c.res [ alu_res; time; pword i.p_rx_data; pword i.p_status ]
+  let status =
+    uresize (pbit i.p_busy @: pbit i.p_rxv @: pbit i.p_txr @: fl_x) 16
   in
+  let res16 = mux c.res [ alu_res; time; pword i.p_q; status ] in
   let lsbm = bit c.imm 3
   and nm1 = select c.imm 2 0 in
   let poly = mux (select c.imm 6 5) polys in
@@ -611,14 +673,11 @@ let create (i : _ I.t) : _ O.t =
   ; ch_push = vx &: is_ch Bdecode.Chop.push
   ; ch_pop = vx &: is_ch Bdecode.Chop.pop
   ; ch_sel = c.ch
-  ; p_cmd_valid
-  ; p_cmd_op = r cmd_op
-  ; p_cmd_data = r a
-  ; p_cmd_n = r c.p_n
-  ; p_cmd_flags = r c.p_flags
-  ; p_cmd_aux = r c.p_aux
-  ; p_cmd_t = r t_x
-  ; p_rx_take
+  ; p_wr
+  ; p_op
+  ; p_f
+  ; p_wd
+  ; p_rd
   ; tbase = time
   ; running = concat_lsb running
   ; dbg_issue = s.issue

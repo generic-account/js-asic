@@ -138,30 +138,32 @@
    flags: 0 under, 1 over, 2 mis (readback mismatch), 3 lost
      (arbitration lost).
 
-   Barrel side, against hw/src/tport_stub.ml's commands (the stub's
-   cmd_valid/cmd_op become wr/op; the barrel translates):
-     OUT p, ra, n, flags -> ITEM, wd = ra, f[3:0] = n - 1, f[4] = the
-       stub's oe flag (1 for a plain OUT), f[5] = keep (for readback),
-       f[6] last, f[7] rep. raw needs nothing, because the port has no
-       coding to bypass. mon and arb are mode bits, set by PCFG once per
-       transfer, not per word.
-     OUT ... at-T, PSTART @T, DRV @T -> first a delay segment:
-       ITEM seg, tx = 0 (or the current level, driven), wd = T - w - 3,
-       where w is the cycle this segment is written. The barrel computes
-       it once for all ports (one 12-bit subtractor in W). The next item
-       then has its first level on the pin at exactly T.
-     PSTART p, now -> ITEM RX word (keep, n) at once.
-     PSTART on edge -> the same, with mode es.
-     DRV level, oe -> ITEM segment (f[5] = level, f[4] = oe).
-     IN rd, p -> read q while rxv, with rd = 1 in that cycle. An n-bit RX
-       word sits in q[d-1:d-n]; right-align with SHR (16 - n).
-     PCFG p, field, ra -> CFG.
+   Barrel side (as built: hw/src/barrel.ml's W stage translates the port
+   instructions, bdecode.ml's P format; the chip, bchip.ml, wires one
+   port per pin):
+     OUT p, ra, n, flags -> ITEM, wd = ra, f[3:0] = n - 1, f[8:4] = the
+       instruction's 5 flags (tx, keep, last, rep, seg) as they are. mon
+       and arb are mode bits, set by PCFG once per transfer, not per word.
+     OUT/PSTART/DRV with @T -> only a delay segment: ITEM seg, last = 0,
+       holding the pin's present level and drive, wd = T - w - 3, where w
+       is the cycle it is written (one subtractor in W for all ports).
+       Written to an idle port, the next item (the thread's next port
+       instruction, written by T - 3) has its first level on the pin at
+       exactly T.
+     PSTART p, n, flags -> ITEM with keep (an RX word at once; with mode
+       es, on the edge).
+     DRV p, r -> ITEM seg, last, level r[0], drive r[1], count 1 (the
+       level holds after it).
+     IN rd, p -> read q while rxv, rd = 1 in W. An n-bit RX word sits in
+       q[d-1:d-n]; right-align with SHR (16 - n).
+     PCFG p, field, ra -> CFG (blocks while busy: a wait for idle).
      PABORT p -> STOP.
-     PSTAT / ack -> flags / CLR.
-     pin_in, aux_in -> pin_s and nets[] (synchronised once in pin_share,
-       not per port).
-     The stub's rx_flag (partial/end), status and watch have no
-     counterpart: end detection, watch and stamps are as in 1.
+     PSTAT rd, p -> rd = {busy, rxv, txr, flags}; CLR of the flags read.
+     pin_s, nets[] come synchronised from the chip (2 flops per pad, 4
+       chip-wide nets), not per port.
+     An item port instruction that saw txr in X but finds txr = 0 in W
+       (a keep word reached its last bit in between) is not written and
+       replays (the thread's PC goes back to it).
 
    ==== 3. Timing and the contract ====
 
@@ -245,14 +247,17 @@
    Every flop has the reset net as its asynchronous reset (no tie cells).
    - Config (mode, a, b) and the pending item's command (bk) are latches
      (sg13cmos5l_dlhrq_1, RESET_B from the reset net), each group opened
-     by an lgcp clock gate on its write enable.
+     by a clock gate on its write enable. A gate is barrel.ml's: an
+     sg13cmos5l_dllrq_1 on the enable (low-transparent, reset) and an
+     and2 with the clock, the same timing as an lgcp (lgcp_1 is on the
+     PDK's synth / PnR exclude lists).
    - The latches load wd_q/f_q (the bus one cycle late, so their D is
      stable while they are open, in the cycle after the write). They are
      safe as latches because nothing reads them in the cycle they are
      written, and CFG only happens when the port is idle (mode, a, b), or
      the pending command is read the cycle after (bk).
    - The shift register, buffer, counter and current-item flags are flops
-     behind lgcp gates. The sim build (silicon = false) uses enabled flops
+     behind such gates. The sim build (silicon = false) uses enabled flops
      with the same timing.
 
    Area (yosys + abc, CMOS5L typ; OpenSTA longest path, no wires; um2):
@@ -487,13 +492,18 @@ struct
     let spec = Reg_spec.create ~clock:i.clock ~reset:i.reset () in
     let r ?enable x = reg spec ?enable x in
     let reset_b = lazy (~:(i.reset)) in
+    (* a clock gate: a low-transparent latch on [en] (with the reset) and an
+       and2 with the clock, as barrel.ml's (lgcp_1 is on the PDK's synth /
+       PnR exclude lists) *)
+    let cgate en =
+      let q = cell "dllrq_1" [ "D", en; "GATE_N", i.clock; "RESET_B", Lazy.force reset_b ] "Q" in
+      cell "and2_1" [ "A", i.clock; "B", q ] "X"
+    in
     (* an enabled register: Sim, an enabled flop; Silicon, plain flops on
-       a clock gated by one lgcp (no hold mux per bit) *)
+       a gated clock (no hold mux per bit) *)
     let gr ~en x =
       if p.silicon
-      then (
-        let g = cell "lgcp_1" [ "CLK", i.clock; "GATE", en ] "GCLK" in
-        reg (Reg_spec.create ~clock:g ~reset:i.reset ()) x)
+      then reg (Reg_spec.create ~clock:(cgate en) ~reset:i.reset ()) x
       else r ~enable:en x
     in
     (* Storage of words the thread writes (config, the pending item's
@@ -506,7 +516,7 @@ struct
       | _ ->
         if p.silicon
         then (
-          let g = cell "lgcp_1" [ "CLK", i.clock; "GATE", en ] "GCLK" in
+          let g = cgate en in
           List.map idx ~f:(fun k ->
             cell "dlhrq_1" [ "D", bit src_q k; "GATE", g; "RESET_B", Lazy.force reset_b ] "Q"))
         else bits_lsb (r ~enable:en (concat_lsb (List.map idx ~f:(fun k -> bit src k))))

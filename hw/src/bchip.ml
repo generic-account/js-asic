@@ -1,7 +1,7 @@
 (* The barrel chip (Tiny Tapeout top, same pins as top.ml): the barrel
    engine (barrel.ml), its program SRAM, the data SRAM with the channels'
-   ring buffers (bchan.ml), one timed port per pin (tport_stub.ml, to be
-   replaced by tport.ml), and the host SPI (host_spi.ml) on the reg bus.
+   ring buffers (bchan.ml), one timed port per pin (tport.ml), and the
+   host SPI (host_spi.ml) on the reg bus.
 
    Memories (IHP macros on silicon, Sram.target = Silicon):
      prog_sram  RM_IHPSG13_1P_2048x32  2048 instructions, shared by all
@@ -16,19 +16,20 @@
 
    Pins (TT):
      ui[5] SPI sclk, ui[6] mosi, ui[7] cs_n; uo[7] miso (as top.ml).
-     ports 0..7    uio[0..7]   (in, out, oe)
+     ports 0..7    uio[0..7]   (in, out, oe; port 0 the qspi leader,
+                               driving uio[1..3] while its lanes drive)
      ports 8..14   uo[0..6]    (out; the port reads back its own output)
-     ports 15..19  ui[0..4]    (in; the port's outputs go nowhere)
-   Each port's aux_in is any of the 20 pins, chosen by the host (aux_sel).
-   No pin_share: with a port per pin there is nothing left to share; the
-   only routing idea kept from it is the per-port pin select for the
-   second input.
+     ports 15..19  ui[0..4]    (in; input-only ports)
+   Every pad is synchronised once (2 flops, pin_s); each port gets its own
+   pin_s and the 4 chip-wide nets: net k is the synchronised pin the host
+   chose (net_sel). No pin_share: with a port per pin there is nothing
+   left to share. Classes and features: [cls] below.
 
    Host map (reg bus), besides barrel.ml's (0x0000-0x1FFF program,
    0x3000-0x30FF control) and bchan.ml's (0x3100-0x313F channel config):
      0x2000-0x27FF  data SRAM words, byte 2w low, 2w+1 high (a write of
                     the low byte is staged, the high byte writes the word)
-     0x3200 + p     port p's aux_in pin select (0..19)
+     0x3200 + k     net k's pin (0..19), k < 4
      0x4000 + 0x100 ch + j   channel ch's data window: even j = low byte of
                     the head word, odd j = high byte; a read of an odd byte
                     pops; a write of an even byte stages, of an odd byte
@@ -54,33 +55,86 @@ let prog_words = 1 lsl Barrel.prog_abits
 let data_words = 1024
 let prog_macro = Printf.sprintf "RM_IHPSG13_1P_%dx32_c2_bm_bist" prog_words
 let data_macro = "RM_IHPSG13_2P_1024x16_c2_bm_bist"
-let aux_base = 0x3200
 let data_base = 0x2000
 let win_base = 0x4000
 
-(* [ports_blackbox]: each port an instance of a module [tport] (same
-   ports as Tport_stub) instead of the stub's logic: for area numbers
-   without the ports, and the way to join tport.ml as its own module. *)
-let ports_blackbox = ref false
-
-let port (inp : _ Tport_stub.I.t) =
-  if !ports_blackbox
-  then (
-    let m =
-      Instantiation.create
-        ()
-        ~name:"tport"
-        ~inputs:(Tport_stub.I.to_list (Tport_stub.I.zip Tport_stub.I.port_names inp))
-        ~outputs:(Tport_stub.O.to_list Tport_stub.O.port_names_and_widths)
-    in
-    Tport_stub.O.map Tport_stub.O.port_names ~f:(Map.find_exn m))
-  else Tport_stub.create inp
-;;
+let net_base = 0x3200
+let nets = 4
 
 let silicon () =
   match !Sram.target with
   | Sram.Silicon -> true
   | Simulation -> false
+;;
+
+(* Port classes (tport.ml §5), d = 16, w = 12, 4 nets each:
+     ui    ports 15..19 (ui[0..4]): input only (no drive, od, mon, lanes)
+     uo    ports 8..14  (uo[0..6]): no od, no stamp; the pad is always
+           driven (TT uo has no enable), with pin_o
+     uio   ports 1..7   (uio[1..7]): everything but lanes
+     lead  port 0       (uio[0]): everything, with lanes (io1..3 =
+           uio[1..3], the qspi group) *)
+type cls =
+  | Ui
+  | Uo
+  | Uio
+  | Lead
+
+let cls_of p = if p = 0 then Lead else if p < 8 then Uio else if p < 15 then Uo else Ui
+
+let cls_name = function
+  | Ui -> "ui"
+  | Uo -> "uo"
+  | Uio -> "uio"
+  | Lead -> "lead"
+;;
+
+let params ?(silicon = false) c =
+  let all = Tport.all in
+  let feat =
+    match c with
+    | Ui -> { all with drive = false; od = false; mon = false; lanes = false }
+    | Uo -> { all with od = false; stamp = false; lanes = false }
+    | Uio -> { all with lanes = false }
+    | Lead -> { all with lanes = true }
+  in
+  { Tport.default with feat; nets; silicon }
+;;
+
+(* the port interface (the same for every class: absent features are
+   constants inside) *)
+module Tp = Tport.Make (struct
+    let p = params Uio
+  end)
+
+(* [ports_blackbox]: each port an instance of a module tport_<class> (the
+   ports of Tp.I / Tp.O, clock and reset included) instead of its logic:
+   for area numbers without the ports. *)
+let ports_blackbox = ref false
+
+let port c (inp : _ Tp.I.t) : _ Tp.O.t =
+  if !ports_blackbox
+  then (
+    let m =
+      Instantiation.create
+        ()
+        ~name:("tport_" ^ cls_name c)
+        ~inputs:(Tp.I.to_list (Tp.I.zip Tp.I.port_names inp))
+        ~outputs:(Tp.O.to_list Tp.O.port_names_and_widths)
+    in
+    Tp.O.map Tp.O.port_names ~f:(Map.find_exn m))
+  else (
+    let module T =
+      Tport.Make (struct
+        let p = params ~silicon:(silicon ()) c
+      end)
+    in
+    (* same field names and widths: convert by name *)
+    let find l n = List.Assoc.find_exn l n ~equal:String.equal in
+    let ins = Tp.I.to_list (Tp.I.zip Tp.I.port_names inp) in
+    let o = T.create (T.I.map T.I.port_names ~f:(find ins)) in
+    let outs = T.O.to_list (T.O.zip T.O.port_names o) in
+    Tp.O.map Tp.O.port_names ~f:(find outs))
 ;;
 
 let bist_ties p ~aw ~w =
@@ -187,10 +241,11 @@ let create (i : _ I.t) : _ O.t =
       }
   in
   let bus = spi.bus in
-  (* pins seen by the ports *)
+  (* pins seen by the ports: every pad synchronised once (2 flops); a uo
+     port sees its own output *)
   let pin_out = List.init ports ~f:(fun _ -> wire 1)
   and pin_oe = List.init ports ~f:(fun _ -> wire 1) in
-  let pin_val =
+  let pad =
     List.init ports ~f:(fun k ->
       if k < 8
       then bit i.uio_in k
@@ -198,9 +253,13 @@ let create (i : _ I.t) : _ O.t =
       then List.nth_exn pin_out k
       else bit i.ui_in (k - 15))
   in
-  let aux_sel =
-    List.init ports ~f:(fun p -> r ~enable:(bus.write &: (bus.addr ==:. aux_base + p)) (sel_bottom bus.wdata 5))
+  let pin_s = List.mapi pad ~f:(fun k x -> r (r x) -- Printf.sprintf "pin_s%d" k) in
+  (* the chip-wide nets: net k is the synchronised pin net_sel[k] *)
+  let net_sel =
+    List.init nets ~f:(fun k ->
+      r ~enable:(bus.write &: (bus.addr ==:. net_base + k)) (sel_bottom bus.wdata 5))
   in
+  let net_v = concat_lsb (List.map net_sel ~f:(fun s -> Barrel.pmux s pin_s ~default:gnd)) in
   (* channels and the data SRAM's host port *)
   let in_ lo hi = (bus.addr >=:. lo) &: (bus.addr <:. hi) in
   let data_r = in_ data_base (data_base + (2 * data_words)) in
@@ -239,43 +298,56 @@ let create (i : _ I.t) : _ O.t =
   let instr =
     prog_mem ~clock { addr = bo.prog_addr; ren = bo.prog_ren; wen = bo.prog_wen; din = bo.prog_din }
   in
-  (* ports *)
+  (* ports: the barrel's bus in W, and its copy one cycle late (wd_q, f_q:
+     the silicon latches' data) *)
+  let wd_q = r bo.p_wd
+  and f_q = r bo.p_f in
+  let ps k = List.nth_exn pin_s k in
   let po =
     List.init ports ~f:(fun p ->
       port
+        (cls_of p)
         { clock
         ; reset
         ; tbase = bo.tbase
-        ; cmd_valid = bit bo.p_cmd_valid p
-        ; cmd_op = bo.p_cmd_op
-        ; cmd_data = bo.p_cmd_data
-        ; cmd_n = bo.p_cmd_n
-        ; cmd_flags = bo.p_cmd_flags
-        ; cmd_aux = bo.p_cmd_aux
-        ; cmd_t = bo.p_cmd_t
-        ; rx_take = bit bo.p_rx_take p
-        ; pin_in = List.nth_exn pin_val p
-        ; aux_in = Barrel.pmux (List.nth_exn aux_sel p) pin_val ~default:gnd
+        ; pin_s = ps p
+        ; lane_s = (if p = 0 then concat_lsb [ ps 1; ps 2; ps 3 ] else zero 3)
+        ; nets = net_v
+        ; wr = bit bo.p_wr p
+        ; op = bo.p_op
+        ; f = bo.p_f
+        ; wd = bo.p_wd
+        ; wd_q
+        ; f_q
+        ; rd = bit bo.p_rd p
         })
   in
-  List.iteri po ~f:(fun p (o : _ Tport_stub.O.t) ->
-    List.nth_exn pin_out p <== o.pin_out;
-    List.nth_exn pin_oe p <== o.pin_oe);
+  (* io1..3 of the qspi group: the leader's lane outputs while it drives
+     them (lane_oe), else their own ports' *)
+  let lead = List.hd_exn po in
+  List.iteri po ~f:(fun p (o : _ Tp.O.t) ->
+    if p >= 1 && p <= 3
+    then (
+      List.nth_exn pin_out p <== mux2 lead.lane_oe (bit lead.lane_o (p - 1)) o.pin_o;
+      List.nth_exn pin_oe p <== (lead.lane_oe |: o.pin_oe))
+    else (
+      List.nth_exn pin_out p <== o.pin_o;
+      List.nth_exn pin_oe p <== o.pin_oe));
   let vec f = concat_lsb (List.map po ~f) in
-  let words f = concat_lsb (List.map po ~f) in
   let bi : _ Barrel.I.t =
     { clock
     ; reset
     ; bus
     ; instr
     ; mem_dout = a_dout
-    ; p_tx_ready = vec (fun o -> o.tx_ready)
-    ; p_rx_valid = vec (fun o -> o.rx_valid)
-    ; p_rx_flag = vec (fun o -> o.rx_flag)
-    ; p_event = vec (fun o -> o.events)
-    ; p_watch = vec (fun o -> o.watch)
-    ; p_rx_data = words (fun o -> o.rx_data)
-    ; p_status = words (fun o -> o.status)
+    ; p_txr = vec (fun o -> o.txr)
+    ; p_rxv = vec (fun o -> o.rxv)
+    ; p_busy = vec (fun o -> o.busy)
+    ; p_flags = vec (fun o -> o.flags)
+    ; p_q = vec (fun o -> o.q)
+    ; p_lvl = concat_lsb pin_out
+    ; p_drv = concat_lsb pin_oe
+    ; p_watch = concat_lsb (List.map pin_s ~f:( ~: ))
     ; ch_has_data = ch.has_data
     ; ch_has_room = ch.has_room
     ; ch_t_ok = ch.t_ok
@@ -286,15 +358,15 @@ let create (i : _ I.t) : _ O.t =
   (* host read back *)
   let sram_d = r (data_r |: win_r) in
   let odd_d = r odd in
-  let aux_rd =
+  let net_rd =
     r
       (mux2
-         (in_ aux_base (aux_base + ports))
-         (uresize (Barrel.pmux (sel_bottom bus.addr 5) aux_sel ~default:(zero 5)) 8)
+         (in_ net_base (net_base + nets))
+         (uresize (mux (sel_bottom bus.addr 2) net_sel) 8)
          (zero 8))
   in
   let sram_rd = mux2 sram_d (mux2 odd_d (select b_dout 15 8) (select b_dout 7 0)) (zero 8) in
-  rdata <== (bo.rdata |: ch.rdata |: aux_rd |: sram_rd);
+  rdata <== (bo.rdata |: ch.rdata |: net_rd |: sram_rd);
   (* pins *)
   let uo =
     concat_lsb (List.init 8 ~f:(fun k -> if k < 7 then List.nth_exn pin_out (8 + k) else spi.miso))

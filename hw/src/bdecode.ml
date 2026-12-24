@@ -40,12 +40,23 @@
        26 ST rd, [page+imm]   27 STX rd, [ra+imm]     (rd is the data)
        28 PUSH ch, ra (blocks while full)  29 POP rd, ch (blocks while empty)
        30 CHK ch (Z = empty, C = has room)
-     ports (P)
-       32 OUT p, r, n, flags (blocks while the TX buffer is full)
-       33 IN r, p (blocks until RX is valid; P flag = rx_flag)
-       34 PSTART p, aux        35 PCFG p, aux(field), r
-       36 PSTAT r, p (also clears the port's sticky events)
-       37 PABORT p             38 DRV p, r, aux (r[0] level, r[1] oe)
+     ports (P; the timed port, hw/src/tport.ml; barrel.ml's W stage
+     turns each into one port command)
+       32 OUT p, r, n, flags   an item: the word r, n bits; flags ([Pf])
+          tx 0, keep 1, last 2, rep 3, seg 4 are the item's f[8:4]
+          (a segment's count is r). Blocks while ~txr.
+       33 IN r, p (blocks until rxv; the word in r's top n bits; P flag =
+          any port flag set)
+       34 PSTART p, n, flags   an RX word: OUT with keep (blocks while ~txr)
+       35 PCFG p, aux(field), r   config field 0 mode, 1 a, 2 b (blocks
+          while the port is busy)
+       36 PSTAT r, p (r = {busy 6, rxv 5, txr 4, flags 3:0}; clears the
+          flags it read)
+       37 PABORT p (STOP)      38 DRV p, r (a segment: r[0] level, r[1]
+          drive, held; blocks while ~txr)
+       aux[0] (@T) on OUT, PSTART, DRV: instead, only a delay segment
+       that holds the pin and makes the next item start at the thread's
+       T (write it to an idle port by T - 4, the next item by T - 3).
      time
        40 TIME rd   41 SETT ra (T = ra)   42 ADDT b (T += rb / imm)
      control
@@ -57,10 +68,11 @@
    cc: 0 always, 1 Z, 2 NZ, 3 C, 4 NC, 5 N, 6 P, 7 NP.
 
    Event sources (7 bits: kind 6:5, index 4:0):
-     kind 0: index < 24 port tx_ready; 24..31 channel has_data
-     kind 1: index < 24 port rx_valid; 24..31 channel has_room
-     kind 2: index < 24 port event; 24 T reached (now - T >= 0, signed); 25 always
-     kind 3: index < 24 port watch
+     kind 0: index < 24 port txr; 24..31 channel has_data
+     kind 1: index < 24 port rxv; 24..31 channel has_room
+     kind 2: index < 24 port event (a flag set); 24 T reached (now - T >= 0,
+             signed); 25 always
+     kind 3: index < 24 port watch (its synchronised pin is low)
      anything else: never *)
 open! Base
 open Hardcaml
@@ -160,6 +172,15 @@ module Pop = struct
   let stat = 5
   let abort = 6
   let drive = 7
+end
+
+(* OUT / PSTART flags (the port item's f[8:4]) *)
+module Pf = struct
+  let tx = 1
+  let keep = 2
+  let last = 4
+  let rep = 8
+  let seg = 16
 end
 
 (* Ctl.ch_op *)
@@ -415,13 +436,17 @@ module Asm = struct
     k (fld op 31 26 lor fld reg 25 23 lor fld port 22 18 lor fld (n - 1) 17 14 lor fld flags 13 9 lor fld aux 8 4)
   ;;
 
+  (* flags: Pf.*; [seg] items take their count from ra *)
   let out ?flags port ra n = p Op.out ~n ?flags ra port
   let in_ rd port = p Op.in_ rd port
-  let pstart port aux = p Op.pstart ~aux 0 port
+  let pstart ?flags port n = p Op.pstart ~n ?flags 0 port
   let pcfg port field ra = p Op.pcfg ~aux:field ra port
   let pstat rd port = p Op.pstat rd port
   let pabort port = p Op.pabort 0 port
-  let drv ?(at_t = false) port ra = p Op.drv ~aux:(Bool.to_int at_t) ra port
+  let drv port ra = p Op.drv ra port
+
+  (* @T: the delay segment that starts the port's next item at T *)
+  let at port = p Op.out ~aux:1 0 port
 
   (* time *)
   let time rd = k (r Op.time rd 0 0 0)
