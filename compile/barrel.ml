@@ -1,0 +1,270 @@
+(* The barrel targets (jsc -target barrel-a | barrel-b): every instance of
+   a program lowered (Barrel_lower), laid out as ISA A and packed as ISA B
+   (Barrel_code), each word checked to encode and decode the same
+   (hw/src/bisa.ml), and each transfer's slots found (Barrel_time). Then
+   per board and per combo: threads, slots, ports and program bits against
+   the program SRAM sizes. *)
+open Protodsl
+module B = Js_asic.Bisa
+module L = Barrel_lower
+module Tm = Barrel_time
+
+type isa = Tm.isa = A | B
+
+let isa_name = function A -> "A" | B -> "B"
+
+type inst = {
+  board : string;
+  name : string;
+  process : string;
+  lowered : L.result option;
+  error : string option;
+  a_words : int;
+  b_words : int;
+  slots_a : int option;
+  slots_b : int option;
+  hot_a : Tm.xresult option; (* the transfer that needs the most slots *)
+  hot_b : Tm.xresult option;
+  roundtrip : string list; (* words that do not decode to themselves *)
+}
+
+let bits isa n = match isa with A -> n * B.a_bits | B -> n * B.b_bits
+let words i = function A -> i.a_words | B -> i.b_words
+let slots i = function A -> i.slots_a | B -> i.slots_b
+
+(* the binding transfer: the most slots, then the most work per bit *)
+let worst (rs : Tm.xresult list) =
+  List.fold_left
+    (fun acc (r : Tm.xresult) ->
+      match acc with
+      | None -> Some r
+      | Some (a : Tm.xresult) ->
+          let k = function None -> 99 | Some s -> s in
+          if k r.slots > k a.slots || (k r.slots = k a.slots && r.ops_bit *. float a.x.x_p > a.ops_bit *. float r.x.x_p) then Some r else acc)
+    None rs
+
+let roundtrip_a (ops : B.op array) =
+  Array.to_list ops
+  |> List.filter_map (fun o ->
+         match B.encode_a o with
+         | exception Invalid_argument m -> Some (B.show o ^ ": " ^ m)
+         | w -> if B.encode_a (B.decode_a w) <> w then Some (B.show o) else None)
+
+let roundtrip_b ?crc_wide (ws : B.pair array) =
+  Array.to_list ws
+  |> List.filter_map (fun p ->
+         match B.encode_b ?crc_wide p with
+         | exception Invalid_argument m -> Some (B.show_pair p ^ ": " ^ m)
+         | w -> if B.encode_b ?crc_wide (B.decode_b w) <> w then Some (B.show_pair p) else None)
+
+let max_promote = 6
+
+let compile_instance board (inst : Ir.instance) =
+  let rec go k =
+    match L.lower ~promote:k inst with
+    | r -> Ok r
+    | exception L.Out_of_regs m -> if k > 0 then go (k - 1) else Error ("registers: " ^ m)
+    | exception Target.Unsupported m -> Error m
+  in
+  match go max_promote with
+  | Error m ->
+      { board; name = inst.i_name; process = inst.process.p_name; lowered = None; error = Some m; a_words = 0; b_words = 0; slots_a = None; slots_b = None; hot_a = None;
+        hot_b = None; roundtrip = [] }
+  | Ok r ->
+      let crc_wide i = match List.nth_opt r.polys i with Some (w, _) -> w > 16 | None -> false in
+      let la = Barrel_code.layout_a r.code in
+      let lb = Barrel_code.layout_b ~crc_wide r.code in
+      let ra = List.map (Tm.analyse ~crc_wide A) r.xfers and rb = List.map (Tm.analyse ~crc_wide B) r.xfers in
+      let need rs = List.fold_left (fun acc (x : Tm.xresult) -> match (acc, x.slots) with Some a, Some s -> Some (max a s) | _ -> None) (Some 1) rs in
+      {
+        board;
+        name = inst.i_name;
+        process = inst.process.p_name;
+        lowered = Some r;
+        error = None;
+        a_words = Array.length la.a_ops;
+        b_words = Array.length lb.b_words;
+        slots_a = need ra;
+        slots_b = need rb;
+        hot_a = worst ra;
+        hot_b = worst rb;
+        roundtrip = roundtrip_a la.a_ops @ roundtrip_b ~crc_wide lb.b_words;
+      }
+
+let compile_program board (p : Ir.program) = List.map (compile_instance board) p.instances
+
+(* ---------------- Fit ---------------- *)
+
+let ports i = match i.lowered with Some r -> r.ports | None -> 0
+let clocks i = match i.lowered with Some r -> r.clocks | None -> 0
+
+(* an instance alone: slots <= 8, ports <= 8, ~on <= 4, watches <= 8 *)
+let fit_problems isa i =
+  match i.lowered with
+  | None -> [ "not compiled" ]
+  | Some r ->
+      (match slots i isa with
+      | None -> (
+          match (match isa with A -> i.hot_a | B -> i.hot_b) with
+          | Some h when h.x.x_mode = L.Tours -> [ "slots > 8 (our clock: runs, below top speed)" ]
+          | _ -> [ "slots > 8" ])
+      | Some _ -> [])
+      @ (if r.ports > 8 then [ "ports" ] else [])
+      @ (if r.ons > 4 then [ Printf.sprintf "~on %d > 4" r.ons ] else [])
+      @ (if r.watches > 8 then [ Printf.sprintf "watches %d > 8" r.watches ] else [])
+      @ (if r.sflags > 8 then [ "soft flags" ] else [])
+      @ if i.roundtrip <> [] then [ "encoding" ] else []
+
+let sram_sizes = function A -> [ (512, 32); (1024, 32); (2048, 32) ] | B -> [ (256, 64); (512, 64); (1024, 64) ]
+
+type group = { g_name : string; members : inst list }
+
+(* program bits: one copy per distinct process (instances share code, page-relative data) *)
+let program_bits isa (g : group) =
+  let seen = Hashtbl.create 8 in
+  List.fold_left
+    (fun s i ->
+      if Hashtbl.mem seen i.process then s
+      else (
+        Hashtbl.replace seen i.process ();
+        s + bits isa (words i isa)))
+    0 g.members
+
+let group_slots isa g = List.fold_left (fun acc i -> match (acc, slots i isa) with Some a, Some s -> Some (a + s) | _ -> None) (Some 0) g.members
+
+let group_fit isa g =
+  let th = List.length g.members in
+  let sl = group_slots isa g in
+  let po = List.fold_left (fun s i -> s + ports i) 0 g.members in
+  let ck = List.fold_left (fun s i -> s + clocks i) 0 g.members in
+  let probs =
+    (if th > 8 then [ Printf.sprintf "threads %d" th ] else [])
+    @ (match sl with None -> [ "a thread > 8 slots" ] | Some s when s > 8 -> [ Printf.sprintf "slots %d" s ] | _ -> [])
+    @ (if po > 8 then [ Printf.sprintf "ports %d" po ] else [])
+    @ (if ck > 4 then [ Printf.sprintf "clock blocks %d" ck ] else [])
+    @ List.concat_map (fun i -> List.map (fun p -> i.name ^ ": " ^ p) (List.filter (fun p -> not (String.starts_with ~prefix:"slots > 8" p)) (fit_problems isa i))) g.members
+  in
+  (th, sl, po, ck, probs)
+
+(* The study's combos (section 4, after 0ce374dd), as boards' instances. *)
+let combos : (string * (string * string list) list) list =
+  let all b = (b, []) in
+  let only b l = (b, l) in
+  [
+    ("jtag + uart x2 + 4 dshot", [ all "jtag"; all "uart"; all "dshot" ]);
+    ("4 dshot_bidir", [ all "dshot_bidir" ]);
+    ("8 uart tx", List.init 8 (fun _ -> only "uart" [ "transmitter" ]));
+    ("8 dshot", [ all "dshot"; all "dshot" ]);
+    ("eth + can + uart x2 + i2c", [ all "ethernet"; only "probe_and_can" [ "can_node" ]; all "uart"; only "i2c_pair" [ "i2c_node#1" ] ]);
+    ("swd + can + usb + dmx x2", [ all "probe_and_can"; all "usb_ls"; all "dmx512" ]);
+    ("i2s_slave + can_fd + usb + ws2812 x2", [ all "i2s_slave"; all "can_fd"; all "usb_ls"; all "ws2812" ]);
+    ("8 x can", List.init 8 (fun _ -> only "probe_and_can" [ "can_node" ]));
+    ("8 x usb", List.init 8 (fun _ -> all "usb_ls"));
+    ( "qspi + 8 slow",
+      [ all "qspi"; all "uart"; all "i2c_pair"; all "onewire"; all "ps2"; all "ir_nec" ] );
+    ("sd + uart x2 + i2c x2 + onewire + ps2 + ir x2", [ all "sd"; all "uart"; all "i2c_pair"; all "onewire"; all "ps2"; all "ir_nec" ]);
+    ("spi x2 + i2c x2 + ws2812 x2 + 4 dshot", [ all "spi_pair"; all "i2c_pair"; all "ws2812"; all "dshot" ]);
+    ( "eth + 8 others",
+      [ all "ethernet"; only "probe_and_can" [ "can_node" ]; only "probe_and_can" [ "swd_host" ]; all "usb_ls"; all "dmx512"; all "ws2812"; all "jtag" ] );
+  ]
+
+let combo_groups (insts : inst list) =
+  List.map
+    (fun (name, parts) ->
+      let members =
+        List.concat_map
+          (fun (b, only) ->
+            List.filter (fun i -> i.board = b && (only = [] || List.mem i.name only)) insts)
+          parts
+      in
+      { g_name = name; members })
+    combos
+
+let board_groups (insts : inst list) =
+  let names = List.sort_uniq compare (List.map (fun i -> i.board) insts) in
+  let order = List.filter (fun b -> List.mem b names) (List.map (fun i -> i.board) insts) |> List.fold_left (fun acc b -> if List.mem b acc then acc else acc @ [ b ]) [] in
+  List.map (fun b -> { g_name = b; members = List.filter (fun i -> i.board = b) insts }) order
+
+(* ---------------- Report ---------------- *)
+
+let pr = Printf.printf
+let so = function None -> ">8" | Some s -> string_of_int s
+
+let line_name (x : L.xfer) = match x.x_mode with L.Tperiod -> "period" | Tours -> "our clock" | Ttheirs -> "their clock" | Tsoft -> "pulses"
+
+let hot_cols isa i =
+  match (match isa with A -> i.hot_a | B -> i.hot_b) with
+  | None -> ("-", "-", "-", "-")
+  | Some h ->
+      let k = match h.slots with Some k -> k | None -> 8 in
+      let g = Tm.gap k in
+      ( Printf.sprintf "%.2f" h.ops_bit,
+        Printf.sprintf "%.1f" (8. *. h.ops_bit),
+        Printf.sprintf "%d/%d" (h.win_bits * h.x.x_p) ((h.win_ops * g) + Tm.pipe),
+        Printf.sprintf "P=%d %s" h.x.x_p (line_name h.x) )
+
+let instance_table isa insts =
+  pr "--- ISA %s: per instance (program words, bits; the hottest transfer: ops per bit time and per byte, cycles available/needed over its >=32-bit window at the slots found)\n" (isa_name isa);
+  pr "%-14s %-20s %6s %7s %5s %7s %7s %13s %-18s %s\n" "board" "instance" "words" "bits" "slots" "op/bit" "op/byte" "avail/need" "line" "fit";
+  List.iter
+    (fun i ->
+      match i.error with
+      | Some m -> pr "%-14s %-20s NOT COMPILED: %s\n" i.board i.name m
+      | None ->
+          let a, b, c, d = hot_cols isa i in
+          let probs = fit_problems isa i in
+          pr "%-14s %-20s %6d %7d %5s %7s %7s %13s %-18s %s\n" i.board i.name (words i isa) (bits isa (words i isa)) (so (slots i isa)) a b c d
+            (if probs = [] then "yes" else String.concat ", " probs))
+    insts
+
+let group_table isa title groups =
+  let sizes = sram_sizes isa in
+  pr "--- ISA %s: %s (program bits, one copy per process; SRAM %s)\n" (isa_name isa) title (String.concat ", " (List.map (fun (d, w) -> Printf.sprintf "%dx%d" d w) sizes));
+  pr "%-42s %3s %5s %3s %3s %8s %s  %s\n" "" "thr" "slots" "prt" "clk" "bits" (String.concat " " (List.map (fun (d, w) -> Printf.sprintf "%9s" (Printf.sprintf "%dx%d" d w)) sizes)) "fit (resources)";
+  List.iter
+    (fun g ->
+      let th, sl, po, ck, probs = group_fit isa g in
+      let pb = program_bits isa g in
+      pr "%-42s %3d %5s %3d %3d %8d %s  %s\n" g.g_name th (so sl) po ck pb
+        (String.concat " " (List.map (fun (d, w) -> Printf.sprintf "%9s" (if pb <= d * w then "yes" else "no")) sizes))
+        (if probs = [] then "yes" else String.concat "; " probs))
+    groups
+
+let details isa i =
+  match i.lowered with
+  | None -> ()
+  | Some r ->
+      pr "%s %s (%s): %d words; ports %d, clock blocks %d, watches %d, soft flags %d, ~on %d, page %d words, tables %d, promoted %d, CRC polys %d\n" i.board i.name (isa_name isa)
+        (words i isa) r.ports r.clocks r.watches r.sflags r.ons r.page r.tables r.promoted (List.length r.polys);
+      List.iter (fun m -> pr "    ISSUE %s\n" m) r.issues;
+      let crc_wide k = match List.nth_opt r.polys k with Some (w, _) -> w > 16 | None -> false in
+      List.iteri
+        (fun n (x : L.xfer) ->
+          let a = Tm.analyse ~crc_wide isa x in
+          let evs = Tm.group_soft ~flush:(Tm.cost ~crc_wide isa x.x_flush) (Tm.flat ~crc_wide isa (List.rev x.x_trace)) in
+          pr "    transfer %d: %s %s P=%d sample %d: slots %s; at 1 slot: %s%s; events:" n (line_name x) (if x.x_recv then "receive" else "send") x.x_p x.x_sample (so a.slots)
+            (if a.why1 = "" then "ok" else a.why1) (if a.pause1 > 0 then Printf.sprintf " (pause %d)" a.pause1 else "");
+          List.iteri (fun j (e : Tm.fev) -> if j < 40 then pr " %s%d/%d" (match e.k with L.Ev_out -> "o" | Ev_in -> "i" | Ev_soft -> "s" | Ev_drv -> "d") e.bits e.c) evs;
+          pr "\n")
+        r.xfers;
+      List.iter (fun m -> pr "    ENCODING %s\n" m) i.roundtrip
+
+let listing isa i =
+  match i.lowered with
+  | None -> ()
+  | Some r -> (
+      let crc_wide k = match List.nth_opt r.polys k with Some (w, _) -> w > 16 | None -> false in
+      match isa with
+      | A ->
+          let la = Barrel_code.layout_a r.code in
+          Array.iteri (fun k o -> pr "    %4d %08x %s\n" k (B.encode_a o) (B.show o)) la.a_ops
+      | B ->
+          let lb = Barrel_code.layout_b ~crc_wide r.code in
+          Array.iteri (fun k p -> pr "    %4d %016Lx %s\n" k (B.encode_b ~crc_wide p) (B.show_pair p)) lb.b_words)
+
+let report ?(words_of = []) ?(verbose = false) isa insts =
+  instance_table isa insts;
+  group_table isa "multi-process boards" (List.filter (fun g -> List.length g.members > 1) (board_groups insts));
+  group_table isa "combos (the study's 13)" (combo_groups insts);
+  List.iter (fun i -> if verbose && not (List.mem i.name words_of) then details isa i) insts;
+  List.iter (fun i -> if List.mem i.name words_of then (details isa i; listing isa i)) insts

@@ -4,9 +4,15 @@
    checker's estimates. An instance is not compiled if its real counts do
    not fit the class it is placed on (the reason is printed); then, or on
    a cycle difference or a verifier finding, jsc exits 1.
-   jsc [-q] [-words NAME] [-image NAME] [BOARD ...]
+   jsc [-q] [-words NAME] [-image NAME] [-target T] [BOARD ...]
    -q: no per-step cycles; -words: list an instance's words; -image: its
-   host image (address byte). *)
+   host image (address byte).
+   -target engine (default): the engine microcode above; barrel-a /
+   barrel-b: the barrel engine's ISA A or B (compile/barrel.ml): per
+   instance its words, bits, slots and fit, then per multi-process board
+   and per combo the program bits against the SRAM sizes; -words lists
+   an instance's words. Exits 1 if an instance does not compile or a word
+   does not encode. *)
 open Jscompile
 module I = Js_asic.Isa
 module C = Code
@@ -16,7 +22,8 @@ let pr = Printf.printf
 let kind_name = function C.Run_step -> "step" | C.Setup -> "setup" | C.Frame_work -> "frame" | C.Timed_len -> "length"
 
 let () =
-  let quiet = ref false and words_of = ref [] and image_of = ref [] and boards = ref [] in
+  let verbose = ref false in
+  let quiet = ref false and words_of = ref [] and image_of = ref [] and boards = ref [] and target = ref "engine" in
   let rec args = function
     | "-q" :: r ->
         quiet := true;
@@ -27,6 +34,12 @@ let () =
     | "-image" :: n :: r ->
         image_of := n :: !image_of;
         args r
+    | "-v" :: r ->
+        verbose := true;
+        args r
+    | "-target" :: t :: r ->
+        target := t;
+        args r
     | b :: r ->
         boards := b :: !boards;
         args r
@@ -34,6 +47,17 @@ let () =
   in
   args (List.tl (Array.to_list Sys.argv));
   let selected = List.filter (fun (n, _) -> !boards = [] || List.mem n !boards) All_boards.all in
+  (match !target with
+  | "engine" -> ()
+  | ("barrel-a" | "barrel-b") as t ->
+      let isa = if t = "barrel-a" then Barrel.A else Barrel.B in
+      let insts = List.concat_map (fun (name, p) -> Barrel.compile_program name (Protodsl.Proto.ir p)) selected in
+      Barrel.report ~words_of:!words_of ~verbose:(not !quiet && !verbose) isa insts;
+      if List.exists (fun (i : Barrel.inst) -> i.error <> None || i.roundtrip <> []) insts then exit 1;
+      exit 0
+  | t ->
+      prerr_endline ("jsc: unknown target " ^ t ^ " (engine, barrel-a, barrel-b)");
+      exit 2);
   let totals = ref [] in
   List.iter
     (fun (name, p) ->

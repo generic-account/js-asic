@@ -1,0 +1,56 @@
+(* The barrel targets: every instance of every board compiles on ISA A and
+   ISA B, every word encodes and decodes to itself, and the size and fit
+   report holds together (B packs A's ops two a word; a few slot counts
+   and fits the study relies on). *)
+open Jscompile
+
+let fails = ref 0
+
+let check what ok =
+  if not ok then (
+    incr fails;
+    Printf.printf "FAIL %s\n" what)
+
+let () =
+  let insts = List.concat_map (fun (name, p) -> Barrel.compile_program name (Protodsl.Proto.ir p)) All_boards.all in
+  check (Printf.sprintf "49 instances (%d)" (List.length insts)) (List.length insts = 49);
+  List.iter
+    (fun (i : Barrel.inst) ->
+      let n = i.board ^ "/" ^ i.name in
+      (match i.error with Some m -> check (n ^ ": " ^ m) false | None -> ());
+      List.iter (fun w -> check (n ^ ": round trip " ^ w) false) i.roundtrip;
+      if i.error = None then (
+        check (n ^ ": words") (i.a_words > 0 && i.b_words > 0);
+        (* B: at most A's words, at least half *)
+        check (Printf.sprintf "%s: B words %d of A %d" n i.b_words i.a_words) (i.b_words <= i.a_words && 2 * i.b_words >= i.a_words);
+        check (n ^ ": bits") (Barrel.bits A i.a_words = 32 * i.a_words && Barrel.bits B i.b_words = 64 * i.b_words);
+        (* two ops a word never needs more slots *)
+        let k = function None -> 9 | Some s -> s in
+        check (n ^ ": B slots <= A slots") (k i.slots_b <= k i.slots_a)))
+    insts;
+  let find b n = List.find (fun (i : Barrel.inst) -> i.board = b && i.name = n) insts in
+  let slots_are b n isa s = check (Printf.sprintf "%s/%s slots (ISA %s)" b n (Barrel.isa_name isa)) (Barrel.slots (find b n) isa = s) in
+  List.iter
+    (fun isa ->
+      slots_are "uart" "transmitter" isa (Some 1);
+      slots_are "uart" "receiver" isa (Some 1);
+      slots_are "dshot" "esc_driver#1" isa (Some 1);
+      slots_are "usb_ls" "usb_device" isa (Some 2);
+      (* the decision point after spi's command byte: 2 cycles, no split pass *)
+      slots_are "spi_pair" "spi_target#1" isa None;
+      (* boards and combos *)
+      let boards = Barrel.board_groups insts |> List.filter (fun (g : Barrel.group) -> List.length g.members > 1) in
+      check "15 multi-process boards" (List.length boards = 15);
+      let combos = Barrel.combo_groups insts in
+      check "13 combos" (List.length combos = 13);
+      let fits name = let _, _, _, _, p = Barrel.group_fit isa (List.find (fun (g : Barrel.group) -> g.g_name = name) (boards @ combos)) in p = [] in
+      List.iter (fun g -> check (g ^ " fits") (fits g)) [ "uart"; "dshot"; "ethernet"; "8 uart tx"; "8 dshot"; "4 dshot_bidir"; "i2s_slave + can_fd + usb + ws2812 x2" ];
+      List.iter (fun g -> check (g ^ " does not fit") (not (fits g))) [ "8 x usb"; "qspi + 8 slow"; "eth + 8 others" ];
+      (* one program copy per process *)
+      let g8 = List.find (fun (g : Barrel.group) -> g.g_name = "8 uart tx") combos in
+      check "8 uart tx: one copy" (Barrel.program_bits isa g8 = Barrel.bits isa (Barrel.words (find "uart" "transmitter") isa)))
+    [ Barrel.A; Barrel.B ];
+  if !fails > 0 then (
+    Printf.printf "%d failures\n" !fails;
+    exit 1)
+  else Printf.printf "barrel: %d instances on A and B: ok\n" (List.length insts)
