@@ -388,6 +388,15 @@ type no_machine
       after the last change edge if the clock still has the level it
       left (at once if that has passed, or there was none), else after
       the next.
+    - [~sample:Both] (DDR): a bit per clock edge. On our clock each phase
+      is a bit (its level's [t_low] or [t_high]), from the edge that
+      starts it: tx changes [t_hold] after it, and rx is read [~read]
+      after it (default the middle of the phase); the clock rests at
+      [~idle] (default low), and fresh, the first bit is the phase at that
+      level, from at once (as with one sample edge). On their clock every
+      edge is the read of one bit and the change edge of the next; fresh,
+      the first bit changes [t_hold] after the last edge (at once if that
+      has passed, or there was none).
     - [pulses]: a bit changes as its symbol starts and is read [read]
       after; the next changes as the symbol read ends (a reader: at the
       next change to the first level, at least the shorter symbol on; a
@@ -415,15 +424,34 @@ module Timing : sig
   val clocked :
     sample:edge -> ?idle:[< `Low | `High ] level -> t_low:time -> t_high:time -> ?t_hold:time -> ?read:time -> [> `Low ] pin -> timing
   (** [t_hold] defaults to 0, and is a constant, less than the first
-      phase's shortest (a run-time one's [~min]) and 2^[Chip.hold_bits]. *)
+      phase's shortest (a run-time one's [~min]; on [Both], each phase's)
+      and 2^[Chip.hold_bits]. [~read:t] (a constant): rx is read where the
+      wire is [t] after the bit's first edge reaches the pin, so the
+      engine sees it [3 + t] cycles after it issues that edge (Lines: pin
+      time); 1 to the bit's shortest length less 1 (before the sample edge:
+      a strobe-high read window). The work after a bit read so starts at
+      the later of that and the sample edge. On [Both], [t] is from the
+      phase's edge, and [3 + t] is at most the shortest phase. Not
+      [Both] on an open-drain clock. *)
 
-  val clocked_by : ?t_hold:time -> ?preload:bool -> min_period:time -> sample:edge -> [> `Read ] pin -> timing
+  val clocked_by :
+    ?t_hold:time -> ?preload:bool -> ?release_at_edge:bool -> min_period:time -> sample:edge -> [> `Read ] pin -> timing
   (** [min_period], a constant: the other side's shortest period. The
       checks take each phase to be at least [min_period/2 - 1] cycles;
       tx reaches the pin [3 + t_hold] cycles after the change edge (seen
       2 late, the drive 1 more; [t_hold] a constant under
       2^[Chip.hold_bits]), which must be less than that: a build error
-      otherwise. *)
+      otherwise. [~preload:true]: a fresh send drives its first bit as it
+      starts and holds it to the first change edge, where the second bit
+      changes: no sample edge reads the first (PS/2: the host's start bit,
+      a request to send, set as it releases the clock; the device's first
+      rise reads data bit 0). On [Both], the first edge reads it.
+      [~release_at_edge:true]: tx driven in a transfer's last bit
+      ([by_receiver] included: an I2C/SMBus target's ACK) releases only at
+      the next change edge, [t_hold] after it; a timed step after the
+      transfer, and the transaction's end, wait for it (without it, they
+      release it as they start: Lines, End). The other side must make
+      that edge. *)
 
   val pulses :
     zero:([< `Low | `High | `Released ] level * time) list ->
@@ -520,6 +548,10 @@ val line :
   ?de:[> `Low | `High ] pin ->
   timing ->
   line
+(** [~de:pin]: a driver enable (RS-485), a pin of its own: high in each bit
+    this side drives tx in, and after its last such bit until tx releases
+    (Lines: End); low in the other side's bits, between transfers and at
+    rest. A process that drives the line drives it. *)
 
 (** {1 Frame items}
 
@@ -556,7 +588,9 @@ val field : ?bits:t -> ?into:t -> ?order:bit_order -> t -> ('s, 'e) item
     than 2^[Chip.word_bits], or one register (2 to [Chip.word_bits] bits).
     A constant [~bits] under [x]'s width is less than 255 and its width
     (than [Chip.constant_count] over 255 bits). [~into] has [x]'s parts,
-    of the same widths (each part is read into its twin); see Lines. *)
+    of the same widths (each part is read into its twin); see Lines.
+    [~order] is the field's own bit order, in place of the line's (an
+    LSB-first label in an MSB-first word); [~into] reads in it too. *)
 
 val expect : else_:('s, 'e) step list -> t -> ('s, 'e) item
 val reserved : t -> ('s, 'e) item
@@ -740,6 +774,12 @@ val value : acc -> t
 (** {2 Clocks we drive} (lang-ext F4) *)
 
 val park : t -> ('s, 'e) item
+(** [park c]: fixed bits, each driven only until its read: tx changes as
+    usual, then releases at the read (a line we clock: as it issues the
+    sample edge; [period]: at the read point; [clocked_by]: as it sees the
+    sample edge), so the other side may drive from the next change (RFFE's
+    bus park, a turnaround inside a bit). The reader ignores them. tx is
+    open-drain or inout, one wire; not on a [pulses] line. *)
 
 val by_receiver : ('s, 'e) item list -> ('s, 'e) item
 (** Driven by the receiver (an ACK slot). Not covered by an enclosing

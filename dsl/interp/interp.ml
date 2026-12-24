@@ -627,6 +627,7 @@ type xf = {
   mutable lane_send : bool list; (* a bit time's levels, first wire first *)
   mutable counted : bool; (* a stream ~count stored its count *)
   mutable viol : bool; (* the bit just read was a code violation *)
+  mutable park : bool; (* the bit is a park bit: tx releases at its read *)
 }
 
 let same_line (a : Ir.line) (b : Ir.line) =
@@ -688,7 +689,14 @@ let set_tx xf (lv : Ir.level option) =
           in
           issue xf.e w (wire_level xf.line l);
           take_line xf.e w (wire_level xf.line xf.line.idle))
-        (wires tx)
+        (wires tx);
+      (* the driver enable: high while this side drives, low in the other's bits
+         (its own pin: ~inverted is the data line's polarity, not the enable's) *)
+      Option.iter
+        (fun d ->
+          issue xf.e d (if lv = None then Low else High);
+          take_line xf.e d Low)
+        xf.line.de
 
 let rx_pin xf = match xf.line.rx with Some p -> p | None -> invalid_arg "a read on a line without ~rx"
 
@@ -714,6 +722,13 @@ let note_start xf t =
         Hashtbl.replace e.marks m.anc_id t;
         e.to_mark <- None
     | None -> ())
+
+(* A park bit's release, at its read: tx (and the driver enable) let go. *)
+let park_release xf =
+  if xf.park then (
+    Option.iter (fun tx -> List.iter (fun w -> issue xf.e w Released) (wires tx)) xf.line.tx;
+    Option.iter (fun d -> issue xf.e d Low) xf.line.de;
+    xf.g.tx_driven <- false)
 
 let finish_bit xf ~drove =
   let e = xf.e in
@@ -829,9 +844,10 @@ let period_bit xf ~send ~read ~start =
     if now e >= r then () else (tick_t xf; go ())
   in
   go ();
+  if send <> None then park_release xf;
   let v = if read then seen_rx xf else Option.value send ~default:false in
   g.last_read <- v;
-  finish_bit xf ~drove:(send <> None);
+  finish_bit xf ~drove:(send <> None && not xf.park);
   v
 
 (* -- clocked: we drive the clock -- *)
@@ -839,7 +855,37 @@ let period_bit xf ~send ~read ~start =
 let clocked_bit xf ~send ~read =
   let g = xf.g and e = xf.e in
   match xf.line.timing with
-  | Clocked { clock; sample; t_hold; idle; _ } ->
+  | Clocked { clock; sample = Both; t_hold; idle; t_low; t_high; read = rd } ->
+      (* a bit a phase, from the edge that starts it *)
+      let h = cycles e t_hold in
+      take_line e clock idle;
+      let f =
+        if g.fresh then now e
+        else
+          let rec go () = if now e >= g.next then now e else (tick_t xf; go ()) in
+          go ()
+      in
+      (* fresh, the first bit is the phase at ~idle, from at once *)
+      let level = if g.fresh then idle <> Low else out_level e clock = Low in
+      issue e clock (level_of level);
+      note_start xf f;
+      let len = cycles e ~floor:2 (if level then t_high else t_low) in
+      g.next <- f + len;
+      wait_until xf (f + h);
+      if send <> None || g.tx_driven then set_tx xf (Option.map level_of send);
+      g.tx_driven <- send <> None;
+      let r = match rd with Some t -> cycles e t | None -> len / 2 in
+      if send <> None && xf.park then (wait_until xf (f + r); park_release xf);
+      let v =
+        if read then (
+          let rt = f + r + Chip.latency_out + Chip.latency_in in
+          wait_until xf rt;
+          read_rx_at xf rt)
+        else Option.value send ~default:false
+      in
+      finish_bit xf ~drove:(not xf.park || send = None);
+      v
+  | Clocked { clock; sample; t_hold; idle; read = rd; _ } ->
       let od = clock.kind = Open_drain in
       let first, second = if sample = Rise then (Ir.Low, Ir.High) else (Ir.High, Ir.Low) in
       let h = cycles e t_hold in
@@ -878,6 +924,7 @@ let clocked_bit xf ~send ~read =
       else wait_until xf (f + xf.p_bit);
       let f2 = now e and early = od && first = High && now e < f + xf.p_bit in
       issue e clock second;
+      if send <> None then park_release xf;
       if od && second = High then (
         (* the high phase starts when the clock is seen high *)
         while not (seen e clock) do
@@ -889,8 +936,16 @@ let clocked_bit xf ~send ~read =
         (* our edge is read where the wire sees it; one someone else made
            early is seen already *)
         g.next <- f2 + xf.p_sample;
-        if read && not early then wait_until xf (f2 + Chip.latency_out + Chip.latency_in));
-      let v = if read then seen_rx xf else Option.value send ~default:false in
+        if read && (not early) && rd = None then wait_until xf (f2 + Chip.latency_out + Chip.latency_in));
+      let v =
+        match rd with
+        | Some t when read ->
+            (* ~read: the wire t after the first edge reached the pin, seen 3 after its issue *)
+            let rt = f + cycles e t + Chip.latency_out + Chip.latency_in in
+            wait_until xf rt;
+            read_rx_at xf rt
+        | _ -> if read then seen_rx xf else Option.value send ~default:false
+      in
       finish_bit xf ~drove:true;
       v
   | _ -> assert false
@@ -911,6 +966,48 @@ let rec next_edge xf p ~rise ~from =
 let clocked_by_bit xf ~send ~read =
   let g = xf.g and e = xf.e in
   match xf.line.timing with
+  | Clocked_by { clock; sample = Both; t_hold; preload; _ } ->
+      (* a bit per edge: each read edge is the next bit's change edge *)
+      let h = cycles e t_hold in
+      let any t = seen_at e clock t <> seen_at e clock (t - 1) in
+      let rec next_any from =
+        let rec past t = if t > now e then None else if any t then Some t else past (t + 1) in
+        match past from with Some t -> t | None -> tick_t xf; next_any (now e)
+      in
+      if send <> None || g.tx_driven then (
+        let c =
+          if g.fresh && preload && send <> None then now e
+          else if g.fresh then (
+            let oldest = max 1 (now e - ring + 2) in
+            let rec last t = if t < oldest then None else if any t then Some t else last (t - 1) in
+            match last (now e) with None -> now e | Some t -> max (now e) (t + h))
+          else max (now e) (g.scan + h)
+        in
+        wait_until xf c;
+        note_start xf c;
+        set_tx xf (Option.map level_of send));
+      g.tx_driven <- send <> None;
+      let r = next_any (g.scan + 1) in
+      note_start xf r;
+      wait_until xf r;
+      g.scan <- r;
+      if send <> None then park_release xf;
+      let v = if read then read_rx_at xf r else Option.value send ~default:false in
+      finish_bit xf ~drove:(send <> None && not xf.park);
+      v
+  | Clocked_by { clock; sample; preload = true; _ } when g.fresh && send <> None ->
+      (* preloaded: driven at once, until the first change edge (no sample
+         edge reads it: PS/2's start bit, a request to send); the next bit
+         changes at that edge *)
+      note_start xf (now e);
+      set_tx xf (Option.map level_of send);
+      g.tx_driven <- true;
+      let f = next_edge xf clock ~rise:(sample <> Rise) ~from:(now e) in
+      wait_until xf f;
+      g.scan <- f - 1;
+      let v = if read then read_rx_at xf f else Option.value send ~default:false in
+      finish_bit xf ~drove:true;
+      v
   | Clocked_by { clock; sample; t_hold; _ } ->
       let h = cycles e t_hold in
       let sample_rise = sample = Rise in
@@ -937,8 +1034,9 @@ let clocked_by_bit xf ~send ~read =
       note_start xf r;
       wait_until xf r;
       g.scan <- r;
+      if send <> None then park_release xf;
       let v = if read then read_rx_at xf r else Option.value send ~default:false in
-      finish_bit xf ~drove:(send <> None);
+      finish_bit xf ~drove:(send <> None && not xf.park);
       v
   | _ -> assert false
 
@@ -1416,7 +1514,7 @@ and leaf xf env n f =
 and item xf env (n : Ir.node) =
   let e = xf.e in
   match n with
-  | Field { x; bits; into; _ } ->
+  | Field { x; bits; into; order } ->
       leaf xf env n (fun _ ->
           let w = x.width in
           let count = match bits with None -> w | Some b -> min w (to_int (eval e b)) in
@@ -1428,7 +1526,7 @@ and item xf env (n : Ir.node) =
           in
           let taken = Array.make w false in
           for k = 0 to count - 1 do
-            let pos = bit_pos xf.line w k in
+            let pos = bit_pos { xf.line with bit_order = Option.value order ~default:xf.line.bit_order } w k in
             let tk, rx = data_bit xf env ~v:v.(pos) ~rx_too:(into <> None && ours xf env) in
             taken.(pos) <- tk;
             set pos tk;
@@ -1452,6 +1550,14 @@ and item xf env (n : Ir.node) =
           let v = bools (eval e c) and w = c.width in
           for k = 0 to w - 1 do
             ignore (data_bit xf env ~v:v.(bit_pos xf.line w k) ~rx_too:false)
+          done)
+  | Park c ->
+      (* each bit driven until its read; the reader ignores them *)
+      leaf xf env n (fun _ ->
+          let v = bools (eval e c) and w = c.width in
+          for k = 0 to w - 1 do
+            xf.park <- ours xf env;
+            Fun.protect ~finally:(fun () -> xf.park <- false) (fun () -> ignore (data_bit xf env ~v:v.(bit_pos xf.line w k) ~rx_too:false))
           done)
   | Skip k ->
       leaf xf env n (fun _ ->
@@ -1918,6 +2024,7 @@ and transfer ?anch e ~send (l : Ir.line) hunt frame n =
       lane_send = [];
       counted = false;
       viol = false;
+      park = false;
     }
   in
   Option.iter (fun w -> write_dst e w (B.of_bool send)) xf.won;
@@ -1998,10 +2105,13 @@ and transfer ?anch e ~send (l : Ir.line) hunt frame n =
                 (match !first with Some f -> t >= f + h | None -> false)
           | Clocked_by { clock; sample; t_hold; _ } ->
               let h = cycles e t_hold and from = g.scan in
-              fun t -> t - h > from && edge e clock ~rise:(sample <> Rise) (t - h)
+              let change t =
+                if sample = Both then seen_at e clock t <> seen_at e clock (t - 1) else edge e clock ~rise:(sample <> Rise) t
+              in
+              fun t -> t - h > from && change (t - h)
         in
         e.release <- Some (due, pins);
-        e.rel_s2 <- (match l.timing with Clocked_by _ -> true | _ -> false))
+        e.rel_s2 <- (match l.timing with Clocked_by { release_at_edge; _ } -> not release_at_edge | _ -> false))
       else release_now e)
   else release_now e;
   if outcome = `Until then e.ec_base <- now e + 1;
@@ -2222,8 +2332,10 @@ let make_engine chip (inst : Ir.instance) =
             match l.timing with Clocked { clock; idle; _ } when clock.pin_id = p.pin_id -> Some idle | _ -> None)
           lines
       in
+      let as_de = List.exists (fun (l : Ir.line) -> match l.de with Some d -> d.pin_id = p.pin_id | None -> false) lines in
       let lv =
         match as_tx, as_clock with
+        | _ when as_de -> Ir.Low
         | Some l, _ -> l
         | None, Some l -> if p.kind = Open_drain then Ir.Released else l
         | None, None -> if p.kind = Output then Ir.Low else Ir.Released
