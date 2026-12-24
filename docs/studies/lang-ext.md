@@ -47,7 +47,7 @@ that is late, or an input that breaks its `~min_gap`, raises
 
 | syntax | meaning |
 |---|---|
-| `line ~coding:(Coding.cells ~n ?states f)` | each bit is n cells of p/n; `f ~bit ~state` gives the cells and the next state; a reader decodes with the same table, a pattern in no entry of its state is a code violation (the receive's `~else_`) |
+| `line ~coding:(Coding.cells ~n ?states f)` | each bit is n cells of p/n; `f ~bit ~state` gives the cells and the next state; a reader decodes with the same table, a pattern in no entry of its state is a code violation (`coded`'s `~else_`) |
 | `Coding.biphase_mark` | library coding (S/PDIF, AES3) |
 | `cells ?else_ "111000"` | raw cells, bypassing the coding (sync, violations, preambles); read: compared, `~else_` on a difference |
 | `Timing.pulses ~zero ~one ?others ?tol ?read ()` | symbols may start at either level; `~others` are further symbols (sync, stop, a trit); `~tol:t`: a reader matches each segment's length within +-t instead of sampling at `~read` |
@@ -55,6 +55,9 @@ that is late, or an input that breaks its `~min_gap`, raises
 | `syms ~into:v ?else_ [s0; s1; s2]` | sent: the one `v` indexes; read: the first that matches, its index into `v`; none: `~else_` |
 | `chars ~data:9 ...` | 5 to 9 data bits a character (MDB 9-bit, SDI-12 7E1) |
 | `line ~inverted:true` | every level on tx and rx is the other one on the wire (idle, start bits, data, symbols); released stays released |
+| `coded ~else_ [items]` | a code violation in the items' bits (a cells pattern in no entry; on a `~tol` line, a bit matching neither symbol) runs `~else_` |
+
+Lowering plan: lang-ext-alpha.md.
 
 Interpreter fix: a pulses symbol whose first level is `released` is read
 as starting high (it read it as low).

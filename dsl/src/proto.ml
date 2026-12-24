@@ -301,6 +301,7 @@ let arms = function
   | Send (_, f) | Receive (_, None, f) -> [ f ]
   | Machine { states; _ } -> List.map snd states
   | Raw { else_ = Some l; _ } | Sym { else_ = Some l; _ } -> [ l ]
+  | Coded { over; else_ } -> [ over; else_ ]
   | Acc_check { else_ = Some l; _ } -> [ l ]
   | Feed { over; _ } -> [ over ]
   | Timed { step; else_; _ } -> [ [ step ]; else_ ]
@@ -313,7 +314,7 @@ let inside n = List.concat (arms n)
 (* The frame items directly inside an item (not its ~else_ steps). *)
 let sub_items = function
   | By_receiver l | Crc { over = l; _ } | Chars { over = l; _ } | Stuffed { over = l; _ }
-  | Monitored { over = l; _ } | Arbitration { over = l; _ } | Feed { over = l; _ } -> l
+  | Monitored { over = l; _ } | Arbitration { over = l; _ } | Feed { over = l; _ } | Coded { over = l; _ } -> l
   | Branch (_, a, b) -> a @ b
   | _ -> []
 
@@ -440,9 +441,38 @@ module Timing = struct
     Clocked_by { clock; sample; t_hold; min_period; preload }
 
   let pulses ~zero ~one ?(others = []) ?tol ?read () =
-    (* lang-ext F2: symbols at either level, ~others, ~tol *)
-    if others <> [] || tol <> None then
-      Symbols { zero; one; others; tol = Option.map (constant "Timing.pulses ~tol:") tol; read }
+    let starts = function (l, _) :: _ -> Some l | [] -> None in
+    if others <> [] || tol <> None || starts zero <> starts one then begin
+      (* an alphabet (Ir.Symbols): constant segments, each a level other
+         than the one before it *)
+      let all = zero :: one :: others in
+      List.iter
+        (fun sym ->
+          if sym = [] then err "Timing.pulses: empty symbol";
+          List.iter (fun (_, t) -> at_least 1 "pulse" t; ignore (constant "Timing.pulses: a pulse of" t)) sym;
+          ignore
+            (List.fold_left
+               (fun prev (l, _) -> if Some l = prev then err "Timing.pulses: a symbol with two segments of one level in a row (join them)"; Some l)
+               None sym))
+        all;
+      List.iteri
+        (fun i a -> List.iteri (fun j b -> if i < j && a = b then err "Timing.pulses: two symbols alike in the alphabet") all)
+        all;
+      let tol = Option.map (constant "Timing.pulses ~tol:") tol in
+      Option.iter
+        (fun k ->
+          let shortest = List.fold_left (fun m sym -> List.fold_left (fun m (_, t) -> min m (constant "pulse" t)) m sym) max_int all in
+          if k >= shortest then err "Timing.pulses ~tol:%d: less than the shortest segment (%d cycles)" k shortest)
+        tol;
+      (match tol, read with
+      | Some _, Some _ -> err "Timing.pulses: ~tol reads segment lengths, ~read samples a point: not both"
+      | _ -> ());
+      let r = Option.map (constant "Timing.pulses ~read:") read in
+      (match r, symbol_length zero, symbol_length one with
+      | Some r, Some a, Some b when r >= min a b -> err "Timing.pulses: read outside symbol"
+      | _ -> ());
+      Symbols { zero; one; others; tol; read }
+    end
     else begin
     (match zero, one with
     | [], _ | _, [] -> err "Timing.pulses: empty symbol"
@@ -478,7 +508,7 @@ let line_lengths timing =
     match timing with
     | Period { bit; _ } -> [ bit ]
     | Clocked { t_low; t_high; _ } -> [ t_low; t_high ]
-    | Clocked_by _ | Pulses _ -> []
+    | Clocked_by _ | Pulses _ | Symbols _ -> []
   in
   List.sort_uniq compare (List.filter_map (function Cycles_of (x, _) -> Some x | Cycles _ -> None) lengths)
 
@@ -497,6 +527,8 @@ let line ?tx ?rx ?idle ?(bit_order = Msb_first) ?(coding = Nrz) ?(inverted = fal
       if is_clock tx || is_clock rx then err "line: the clock %s is also a data pin" clock.pin_name
   | Pulses { zero; one; _ } when fixed ->
       if List.mem_assoc Released (zero @ one) then err "Timing.pulses: an output cannot be released"
+  | Symbols { zero; one; others; _ } when fixed ->
+      if List.mem_assoc Released (List.concat (zero :: one :: others)) then err "Timing.pulses: an output cannot be released"
   | _ -> ());
   (* the bit unit takes a line's run-time lengths from copies of their
      registers (isa.ml CP), each one register or a pair *)
@@ -509,6 +541,15 @@ let line ?tx ?rx ?idle ?(bit_order = Msb_first) ?(coding = Nrz) ?(inverted = fal
   | Manchester, (Pulses _ | Clocked _ | Clocked_by _) -> err "line: Manchester needs a Timing.period line"
   | Manchester, Period { sample = Some _; _ } | Manchester, Period { resync = Some _; _ } ->
       err "line: Manchester places its own reads (no ~sample or ~resync)"
+  | Cells _, (Pulses _ | Symbols _ | Clocked _ | Clocked_by _) -> err "line: Coding.cells needs a Timing.period line"
+  | Cells _, Period { sample = Some _; _ } | Cells _, Period { resync = Some _; _ } ->
+      err "line: Coding.cells reads each cell at its middle (no ~sample or ~resync)"
+  | Cells { n; _ }, Period { bit; _ } -> (
+      (match bit with Cycles p when p mod n <> 0 -> err "line: Coding.cells: a bit of %d cycles is not %d whole cells" p n | _ -> ());
+      match shortest 4 bit with
+      | Some p when p / n < 2 -> err "line: Coding.cells: cells of %d cycles; at least 2" (p / n)
+      | None -> err "line: Coding.cells: a run-time bit length needs a ~min"
+      | _ -> ())
   | _ -> ());
   (* lang-ext F2: ~inverted; F4: ~de *)
   Option.iter (single "line ~de") de;
@@ -526,6 +567,10 @@ module Coding = struct
           if next < 0 || next >= states then err "Coding.cells: state %d is not 0..%d" next (states - 1);
           (cells, next))
     in
+    (* a reader decodes by the state: a 0 and a 1 differ in every state *)
+    for st = 0 to states - 1 do
+      if fst enc.(2 * st) = fst enc.((2 * st) + 1) then err "Coding.cells: in state %d a 0 and a 1 have the same cells" st
+    done;
     Cells { n; states; enc }
 
   (* biphase mark (S/PDIF, AES3): every bit starts with a change, a 1 has
@@ -662,6 +707,7 @@ let stuffed ?value ?else_ ~after over =
   if List.exists (exists_item (function By_receiver _ -> true | _ -> false)) over then
     err "stuffed over a by_receiver: the run would change hands";
   if List.exists (exists_item (function Chars _ -> true | _ -> false)) over then err "stuffed around chars";
+  if List.exists (exists_item (function Raw _ | Sym _ -> true | _ -> false)) over then err "stuffed around cells or sym: they are not data bits";
   [ Stuffed { after; value; over; else_ = Option.map flat else_ } ]
 
 (* How many of [x]'s low bits are known to be 0 (n @: zero 3 has 3). *)
@@ -709,7 +755,8 @@ let rec lengths ?(m = 8) ?(from = [ 0 ]) items =
         | _ -> None)
     | Crc { width; over; _ } -> Option.map (List.map (( + ) width)) (lengths ~m over)
     | By_receiver over | Monitored { over; _ } | Arbitration { over; _ } -> lengths ~m over
-    | Chars _ when m = 8 -> Some [ 0 ] (* checks its own *)
+    | Chars { data; _ } when m = data -> Some [ 0 ] (* checks its own *)
+    | Coded { over; _ } -> lengths ~m over
     | _ -> None
   in
   let add sums n =
@@ -722,12 +769,14 @@ let rec lengths ?(m = 8) ?(from = [ 0 ]) items =
 
 let chars ?(data = 8) ?parity ?ok ?else_ ~stop over =
   let over = flat over in
+  if data < 5 || data > 9 then err "chars ~data:%d: 5..9 data bits a character" data;
   if stop < 1 || stop > Chip.stop_bits then err "chars ~stop:%d: 1..%d stop bits (isa.ml's CHR)" stop Chip.stop_bits;
   if List.exists (exists_item (function Stuffed _ -> true | _ -> false)) over then err "chars around stuffed";
-  (match lengths over with
+  if List.exists (exists_item (function Raw _ | Sym _ -> true | _ -> false)) over then err "chars around cells or sym: they are not data bits";
+  (match lengths ~m:data over with
   | Some l when List.for_all (( = ) 0) l -> ()
-  | Some _ -> err "chars: expected whole characters"
-  | None -> err "chars: a length here may not be whole characters (a run-time count must be a multiple of 8, e.g. n @: zero 3)");
+  | Some _ -> err "chars: expected whole characters (of %d bits)" data
+  | None -> err "chars: a length here may not be whole characters (a run-time count must be a multiple of %d%s)" data (if data = 8 then ", e.g. n @: zero 3" else ""));
   Option.iter (one_bit "chars ~ok") ok;
   (* lang-ext F2: ~data (and the whole-character check above in its units) *)
   [ Chars { parity; stop; ok; over; else_ = Option.map flat else_; data } ]
@@ -740,8 +789,19 @@ let cells ?else_ pattern =
   String.iter (fun c -> if c <> '0' && c <> '1' then err "cells %S: 0s and 1s" pattern) pattern;
   [ Raw { cells = List.init (String.length pattern) (fun i -> pattern.[i] = '1'); else_ = Option.map flat else_ } ]
 
-let sym ?else_ s = [ Sym { syms = [ s ]; into = None; else_ = Option.map flat else_ } ]
-let syms ~into ?else_ l = [ Sym { syms = l; into = Some into; else_ = Option.map flat else_ } ]
+let sym ?else_ s =
+  if s = [] then err "sym: an empty symbol";
+  [ Sym { syms = [ s ]; into = None; else_ = Option.map flat else_ } ]
+
+let syms ~into ?else_ l =
+  if List.length l < 2 then err "syms: give 2 symbols or more (sym for one)";
+  if List.length l > 1 lsl min (width into) 30 then err "syms ~into:%s: %d bits cannot index %d symbols" (show into) (width into) (List.length l);
+  [ Sym { syms = l; into = Some into; else_ = Option.map flat else_ } ]
+
+let coded ~else_ over =
+  let over = flat over in
+  if over = [] then err "coded over nothing";
+  [ Coded { over; else_ = flat else_ } ]
 
 (* F3: accumulators *)
 type acc = Ir.acc
@@ -785,6 +845,9 @@ let rec strip ~sending ~reads n =
   | Arbitration r -> Arbitration { r with over = l r.over }
   | By_receiver x -> By_receiver (List.map (strip ~sending ~reads:(not reads)) x)
   | Branch (c, a, b) -> Branch (c, l a, l b)
+  | Raw r -> Raw { r with else_ = (if reads then r.else_ else None) }
+  | Sym r -> Sym { r with else_ = (if reads then r.else_ else None) }
+  | Coded r -> Coded { over = l r.over; else_ = (if reads then r.else_ else []) }
   | n -> n
 
 (* An item that has no bits if its count is 0. *)
@@ -801,7 +864,7 @@ let may_be_empty n =
 let adjacent_regions what f =
   let key = function
     | Stuffed { after; value; _ } -> Some (`Stuffed (after, value))
-    | Chars { parity; stop; _ } -> Some (`Chars (parity, stop))
+    | Chars { parity; stop; data; _ } -> Some (`Chars (parity, stop, data))
     | _ -> None
   in
   (* a chars that follows one alike differs only in its ~ok (CHR's OK runs on) *)
@@ -823,7 +886,7 @@ let adjacent_regions what f =
         let fa, la, ea = list a and fb, lb, eb = list b in
         (fa @ fb, la @ lb, ea || eb)
     | _, (Crc { over; _ }) -> let f, _, _ = list over in (f, [], false)
-    | _, (Monitored { over; _ } | Arbitration { over; _ } | By_receiver over) -> list over
+    | _, (Monitored { over; _ } | Arbitration { over; _ } | By_receiver over | Coded { over; _ }) -> list over
     | _ -> ([], [], may_be_empty n)
   in
   ignore (list f)
@@ -1216,6 +1279,7 @@ let timing_times = function
   | Clocked { t_low; t_high; t_hold; _ } -> [ t_low; t_high; t_hold ]
   | Clocked_by { t_hold; _ } -> [ t_hold ]
   | Pulses { zero; one; read } -> Option.to_list read @ List.map snd (zero @ one)
+  | Symbols { zero; one; others; read; _ } -> Option.to_list read @ List.map snd (List.concat (zero :: one :: others))
 
 (* The stream ~until conditions in a frame. *)
 let rec untils n = (match n with Stream { until = Some c; _ } -> [ c ] | _ -> []) @ List.concat_map untils (sub_items n)
@@ -1272,7 +1336,7 @@ let rec gaps ~sending ~at st items =
             (* then its CRC bits *)
             List.iter (fun (g, seen) -> at n (gap_cost g 0) ~first:(not seen)) (gaps ~sending ~at st over);
             [ (after_bit, true) ]
-        | Stuffed { over; _ } | Chars { over; _ } | Monitored { over; _ } | Arbitration { over; _ } -> gaps ~sending ~at st over
+        | Stuffed { over; _ } | Chars { over; _ } | Monitored { over; _ } | Arbitration { over; _ } | Coded { over; _ } -> gaps ~sending ~at st over
         | _ ->
             let w = own_work ~sending n in
             List.iter (fun (g, seen) -> at n (gap_cost g w) ~first:(not seen)) st;
@@ -1322,7 +1386,7 @@ let rec first_ours ~sending items =
   match items with
   | Chars _ :: _ -> if sending then None else Some true
   | Branch (_, a, b) :: rest -> either (first_ours ~sending (a @ rest)) (first_ours ~sending (b @ rest))
-  | (Crc { over; _ } | Stuffed { over; _ } | Monitored { over; _ } | Arbitration { over; _ }) :: _ ->
+  | (Crc { over; _ } | Stuffed { over; _ } | Monitored { over; _ } | Arbitration { over; _ } | Coded { over; _ }) :: _ ->
       first_ours ~sending over
   | By_receiver l :: _ -> first_ours ~sending:(not sending) l
   | Skip _ :: _ -> Some false (* nobody drives it *)
@@ -1504,6 +1568,12 @@ let room ~ours (l : line) =
       match symbol_length zero, symbol_length one, r with
       | Some a, Some b, Some r -> Some (if ours then min a b - r else min a b)
       | _ -> None)
+  | Symbols { zero; one; others; read; tol } -> (
+      (* the shortest symbol; a reader with ~tol decides a symbol as it
+         ends, so the next is due a whole symbol later *)
+      let shortest = List.fold_left (fun m s -> match m, symbol_length s with Some m, Some k -> Some (min m k) | _ -> None) (Some max_int) (zero :: one :: others) in
+      let r = match read, tol with Some t, _ -> minimum t | None, Some _ -> Some 0 | None, None -> Some 0 in
+      match shortest, r with Some a, Some r -> Some (if ours then a - r else a) | _ -> None)
 
 (* Reads are in pin time (Lines: pin time). Where this side's own edge
    times a read ([timed]), the engine sees it [round_trip] cycles after it
@@ -1517,7 +1587,7 @@ let times_reads ~send (l : line) =
   match l.timing with
   | Clocked { clock; sample; _ } -> not (clock.kind = Open_drain && sample = Rise) (* a high phase starts when seen *)
   | Clocked_by _ -> false
-  | Period _ | Pulses _ -> send
+  | Period _ | Pulses _ | Symbols _ -> send
 
 let room_after ~timed ~read ~ours l =
   let issued = ours || match l.timing with Clocked _ -> true | _ -> false in
@@ -1530,7 +1600,8 @@ let rec read_last ~reads ~back prev n =
   let all ~reads ~back l = List.fold_left (read_last ~reads ~back) prev l in
   match n with
   | Field { into = Some _; _ } -> true
-  | Field _ | Expect _ | Reserved _ | Stream _ | Crc _ | Chars _ -> reads || back
+  | Field _ | Expect _ | Reserved _ | Stream _ | Crc _ | Chars _ | Raw _ | Sym _ -> reads || back
+  | Coded { over; _ } -> all ~reads ~back over
   | Skip _ -> false (* nobody drives it *)
   | Stuffed { over; _ } -> reads || back || all ~reads ~back over
   | By_receiver l -> all ~reads:(not reads) ~back:false l
@@ -1562,7 +1633,8 @@ let rec elses n =
   let here =
     match n with
     | Expect (_, e) | Monitored { else_ = e; _ } -> [ e ]
-    | Stuffed { else_; _ } | Chars { else_; _ } | Stream { else_; _ } -> Option.to_list else_
+    | Stuffed { else_; _ } | Chars { else_; _ } | Stream { else_; _ } | Raw { else_; _ } | Sym { else_; _ } -> Option.to_list else_
+    | Coded { else_; _ } -> [ else_ ]
     | _ -> []
   in
   here @ List.concat_map elses (sub_items n)
@@ -1570,7 +1642,7 @@ let rec elses n =
 let same_line (a : line) (b : line) =
   let wires = Option.map members in
   wires a.tx = wires b.tx && wires a.rx = wires b.rx && a.timing = b.timing
-  && a.idle = b.idle && a.bit_order = b.bit_order && a.coding = b.coding
+  && a.idle = b.idle && a.bit_order = b.bit_order && a.coding = b.coding && a.inverted = b.inverted
 
 (* A run [cost] cycles long (its drives [drove]) from transfer [x] to the
    timed step [next]: where [next] continues [x]'s grid, a build error if
@@ -2039,6 +2111,7 @@ let rec stored ~reads = function
   | Crc { ok; over; _ } -> (if reads then opt_ids ok else []) @ List.concat_map (stored ~reads) over
   | Chars { ok; over; _ } -> (if reads then opt_ids ok else []) @ List.concat_map (stored ~reads) over
   | Stream { count; _ } -> if reads then opt_ids count else []
+  | Sym { into; _ } -> if reads then opt_ids into else []
   | By_receiver l -> List.concat_map (stored ~reads:(not reads)) l
   | n -> List.concat_map (stored ~reads) (sub_items n)
 
@@ -2060,6 +2133,7 @@ let rec node_writes n =
   | Crc { ok; _ } | Chars { ok; _ } -> opt_ids ok
   | Stream { count; _ } -> opt_ids count
   | Arbitration { won; _ } -> reg_ids won
+  | Sym { into; _ } -> opt_ids into
   | _ -> [])
   @ List.concat_map node_writes (inside n)
 
@@ -2087,9 +2161,10 @@ type ctx = {
   timed : bool; (* in a frame: this side's own edges time its reads (Lines: pin time) *)
   read : bool; (* in a frame: this side reads the bit before the current item *)
   gap : gap ref; (* in a frame: the gap before the next bit (Lines: due) *)
+  cm : int; (* in a chars: its data bits a character *)
 }
 
-let outside = { reads = false; later = []; line = None; at = None; back = false; timed = false; read = false; gap = ref frame_start }
+let outside = { reads = false; later = []; line = None; at = None; back = false; timed = false; read = false; gap = ref frame_start; cm = 8 }
 
 (* Each item sees what the rest of the list stores later, where it starts
    in a character, and whether this side reads the bit before it. *)
@@ -2097,7 +2172,7 @@ let rec items check u c = function
   | [] -> ()
   | x :: rest ->
       check u { c with later = List.concat_map (stored ~reads:c.reads) rest @ c.later } x;
-      let at = Option.bind c.at (fun from -> lengths ~from [ x ]) in
+      let at = Option.bind c.at (fun from -> lengths ~m:c.cm ~from [ x ]) in
       items check u { c with at; read = read_last ~reads:c.reads ~back:c.back c.read x } rest
 
 (* Lines: pin time. A bit this side reads back on its own timing must be
@@ -2140,6 +2215,9 @@ let bit_floor (l : line) =
   | Pulses { zero; one; _ } ->
       let symbol l = List.fold_left (fun k (_, t) -> k + at_least 1 t) 0 l in
       min (symbol zero) (symbol one)
+  | Symbols { zero; one; others; _ } ->
+      let symbol l = List.fold_left (fun k (_, t) -> k + at_least 1 t) 0 l in
+      List.fold_left (fun m s -> min m (symbol s)) max_int (zero :: one :: others)
 
 let lanes_of (l : line) =
   List.fold_left (fun m p -> max m (List.length (members p))) 1 (List.filter_map Fun.id [ l.tx; l.rx ])
@@ -2155,7 +2233,7 @@ let contexts ?scope (l : line) ~hunt f =
   let keys = ref [] in
   let handlers = function
     | Stuffed { else_; _ } | Chars { else_; _ } -> Option.value else_ ~default:[]
-    | Monitored { else_; _ } -> else_
+    | Monitored { else_; _ } | Coded { else_; _ } -> else_
     | _ -> []
   in
   let add ~first regions =
@@ -2188,8 +2266,9 @@ let contexts ?scope (l : line) ~hunt f =
         | Crc { over; _ } -> ignore (go inner first over); add ~first:false inner (* its CRC bits *); false
         | Stuffed { over; _ } | Chars { over; _ } | Monitored { over; _ } | Arbitration { over; _ } -> go inner first over
         | By_receiver l -> go regions first l
+        | Coded { over; _ } -> go (Coded { over = []; else_ = (match n with Coded { else_; _ } -> else_ | _ -> []) } :: regions) first over
         | Branch (_, a, b) -> let fa = go regions first a in let fb = go regions first b in fa || fb
-        | Field _ | Expect _ | Reserved _ | Skip _ | Stream _ -> add ~first regions; false
+        | Field _ | Expect _ | Reserved _ | Skip _ | Stream _ | Raw _ | Sym _ -> add ~first regions; false
         | _ -> first)
       first items
   in
@@ -2211,7 +2290,7 @@ let add_context l ((line, regions, won, scope) as k) =
         else None
     | Stuffed x, Stuffed y when x.after = y.after && x.value = y.value ->
         Option.map (fun e -> Stuffed { x with else_ = e }) (either x.else_ y.else_)
-    | Chars x, Chars y when x.parity = y.parity && x.stop = y.stop -> (
+    | Chars x, Chars y when x.parity = y.parity && x.stop = y.stop && x.data = y.data -> (
         match either x.else_ y.else_, either x.ok y.ok with
         | Some e, Some ok -> Some (Chars { x with else_ = e; ok })
         | _ -> None)
@@ -2292,6 +2371,12 @@ let transfer check u (l : line) f ~sending ~timed =
   (match l.timing with
   | Pulses { read = None; _ } when (not sending) || List.exists (other_way ~sending) f ->
       err "%s: this side reads the line (a receive, by_receiver, field ~into or monitored), so its Timing.pulses needs ~read" what
+  | Symbols { tol = Some _; _ } when List.exists (other_way ~sending) f ->
+      err "%s: a Timing.pulses ~tol line is read by its receive only (no by_receiver, field ~into or monitored)" what
+  | Symbols { tol = None; read; zero; one; _ } when (not sending) || List.exists (other_way ~sending) f ->
+      if read = None then err "%s: this side reads the line, so its Timing.pulses needs ~read (or ~tol)" what;
+      if fst (List.hd zero) <> fst (List.hd one) then
+        err "%s: this side reads at ~read, which needs ~zero and ~one to start alike; give the line ~tol to read symbols that start at other levels" what
   | _ -> ());
   timing u l.timing;
   until_last f;
@@ -2458,7 +2543,7 @@ let rec check u c n =
       Option.iter (write u "crc ~ok") ok;
       items { c with later = opt_ids ok @ c.later } over;
       (* then the CRC's bits, after the items *)
-      let at = Option.bind c.at (fun from -> lengths ~from over) in
+      let at = Option.bind c.at (fun from -> lengths ~m:c.cm ~from over) in
       let read = List.fold_left (read_last ~reads:c.reads ~back:c.back) c.read over in
       due ~c:{ c with at; read } "the crc's bits" n
   | Stuffed { over; else_; value; _ } ->
@@ -2466,12 +2551,40 @@ let rec check u c n =
       items c over;
       if c.reads && else_ = None then err "stuffed is read here: give ~else_";
       Option.iter (between ~runs:c.reads "stuffed") else_
-  | Chars { over; ok; else_; _ } ->
+  | Chars { over; ok; else_; data; _ } ->
+      (match c.line with Some { coding = Cells _; _ } -> err "chars: not on a Coding.cells line (its start bit is a fall)" | _ -> ());
       if c.reads && ok = None && else_ = None then err "chars is read here: give ~ok or ~else_";
       let ok = if c.reads then ok else None in
       Option.iter (write u "chars ~ok") ok;
-      items { c with later = opt_ids ok @ c.later; at = Some [ 0 ] } over;
+      items { c with later = opt_ids ok @ c.later; at = Some [ 0 ]; cm = data } over;
       Option.iter (between ~runs:c.reads "chars") else_
+  | Raw { cells; else_ } ->
+      (match c.line with
+      | Some { timing = Period _; coding = Nrz | Cells _; _ } -> ()
+      | _ -> err "cells: raw cells are for a Timing.period line, NRZ or Coding.cells");
+      due ("cells " ^ String.concat "" (List.map (fun b -> if b then "1" else "0") cells)) n;
+      Option.iter (between ~runs:c.reads "cells") else_
+  | Sym { syms; into; else_ } ->
+      let alphabet, tol =
+        match c.line with
+        | Some { timing = Pulses { zero; one; _ }; _ } -> ([ zero; one ], false)
+        | Some { timing = Symbols { zero; one; others; tol; _ }; _ } -> (zero :: one :: others, tol <> None)
+        | _ -> err "sym: a symbol item is for a Timing.pulses line"
+      in
+      List.iter (fun sy -> if not (List.mem sy alphabet) then err "sym: a symbol that is not in the line's alphabet (~zero, ~one, ~others)") syms;
+      (match alphabet with
+      | zero :: one :: _ when c.reads && (not tol) && List.exists (fun sy -> sy <> zero && sy <> one) syms ->
+          err "sym: this side reads a symbol other than ~zero and ~one; give the line ~tol (a reader then matches lengths)"
+      | _ -> ());
+      due "sym" n;
+      Option.iter (fun x -> if c.reads then write u "syms ~into" x else expr u x) into;
+      Option.iter (between ~runs:c.reads "sym") else_
+  | Coded { over; else_ } ->
+      (match c.line with
+      | Some { coding = Cells _; _ } | Some { timing = Symbols { tol = Some _; _ }; _ } -> ()
+      | _ -> err "coded: only a Coding.cells line, or a Timing.pulses ~tol line, has code violations");
+      items c over;
+      if c.reads then between ~runs:true "coded" else_
   | By_receiver l ->
       if List.exists (exists_item (function Monitored _ | Arbitration _ -> true | _ -> false)) l then
         err "by_receiver: monitored and arbitration are for the transmitter's bits";
@@ -2654,7 +2767,7 @@ let slot_times = function
   | Period { bit; sample; _ } -> bit :: Option.to_list sample
   | Clocked { t_low; t_high; _ } -> [ t_low; t_high ]
   | Clocked_by { min_period; _ } -> [ min_period ]
-  | Pulses { read; _ } -> Option.to_list read
+  | Pulses { read; _ } | Symbols { read; _ } -> Option.to_list read
 
 (* Program words for an expected or reserved constant (isa.ml CONST: a
    value of at most 16 bits, REPS times, at most 256): from the first bit,
@@ -3049,7 +3162,9 @@ let program_words ?(share = true) (p : process) =
     | Skip n -> 1 + ops n
     | Stream { words; count; _ } -> 1 + opt ops words + opt (fun _ -> 1) count (* its UNTIL header *)
     | Crc _ -> 1 (* its CHECK *)
-    | Stuffed _ | Chars _ | Monitored _ | Arbitration _ -> 0 (* contexts *)
+    | Stuffed _ | Chars _ | Monitored _ | Arbitration _ | Coded _ -> 0 (* contexts *)
+    | Raw { cells; _ } -> chunks (List.length cells) (* a constant item per 16 cells *)
+    | Sym { into; _ } -> 1 + opt operand_words into
     | Branch (c, _, _) -> branch_words c
     | Send (l, f) -> line_ops l + lead_pad ~sending:true f
     | Receive (l, h, f) -> line_ops l + opt (fun h -> 1 + opt ops h.within) h + if h = None then lead_pad ~sending:false f else 0
@@ -3196,7 +3311,7 @@ let program_words ?(share = true) (p : process) =
           | Crc { over; _ } ->
               inner over;
               push (tok ~joined:!join (id "check" [ stripped x ]) (words ~skip:[ over ] ()))
-          | Stuffed { over; _ } | Chars { over; _ } | Monitored { over; _ } | Arbitration { over; _ } | By_receiver over ->
+          | Stuffed { over; _ } | Chars { over; _ } | Monitored { over; _ } | Arbitration { over; _ } | By_receiver over | Coded { over; _ } ->
               let w = words ~skip:[ over ] () in
               if w > 0 then push (tok ~site:false ~ret:false ~joined:!join (id "region" [ stripped x ]) w);
               inner over
@@ -3219,7 +3334,8 @@ let program_words ?(share = true) (p : process) =
           | Goto _ | Fail _ -> leaf ~site:false ~falls:false ()
           | Hold _ | Wait (_, None, _, _) | Assign _ | Push _ | Pop _ | Drive _ | Field _ | Reserved _ | Skip _ -> leaf ()
           | Stream { count = Some _; _ } -> leaf ~site:false ~ret:false ()
-          | Expect (_, e) | Stream { else_ = Some e; _ } -> leaf ~site:false ~ret:(not (last && e <> [])) ()
+          | Expect (_, e) | Stream { else_ = Some e; _ } | Raw { else_ = Some e; _ } | Sym { else_ = Some e; _ } -> leaf ~site:false ~ret:(not (last && e <> [])) ()
+          | Raw _ | Sym _ -> leaf ()
           | Stream _ -> leaf ()
           | Wait _ -> leaf ~site:false ~ret:false ())
         l

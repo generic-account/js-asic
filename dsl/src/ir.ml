@@ -132,6 +132,9 @@ type node =
      [syms] (or the only one); read, the first of [syms] that matches,
      its index into [into]; none matches: [else_]. *)
   | Sym of { syms : (level * time) list list; into : expr option; else_ : node list option }
+  (* A code violation in these items' bits (a cell pattern in no entry of
+     the coding's state, a symbol that matches none within ~tol): [else_] *)
+  | Coded of { over : node list; else_ : node list }
   | Feed of { acc : acc; over : node list } (* the items, fed to the accumulator *)
   (* The accumulator's value: sent; read and compared, into [ok] and/or
      [else_] on a difference *)
@@ -226,6 +229,7 @@ let rec node_ext (n : node) =
   | Arbitration { won; over } -> expr_ext won @ l over
   | Raw { else_; _ } -> "cells" :: o else_
   | Sym { into; else_; _ } -> "sym" :: (ex into @ o else_)
+  | Coded { over; else_ } -> "coded" :: (l over @ l else_)
   | Feed { over; _ } -> "feed" :: l over
   | Acc_check { ok; else_; _ } -> "checksum" :: (ex ok @ o else_)
   | Park c -> "park" :: expr_ext c

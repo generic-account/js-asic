@@ -124,7 +124,8 @@ let () =
       Timing.pulses ~zero:[ (high, cycles 10); (low, cycles 10) ] ~one:[ (high, cycles 20); (low, cycles 5) ] ~read:(cycles 2) ());
   expect_error "empty zero" (fun () -> pulses [] pulse 1);
   expect_error "empty one" (fun () -> pulses pulse [] 1);
-  expect_error "different pulse starts" (fun () -> pulses pulse [ low, cycles 5 ] 1);
+  (* symbols may start at other levels (lang-ext F2); a point reader may not *)
+  expect_error "different pulse starts" (fun () -> proc "dps" [ receive (line ~rx (pulses pulse [ low, cycles 5 ] 1)) [ field v ] ]);
   expect_error "read at shorter symbol end" (fun () -> pulses pulse [ high, cycles 3 ] 3);
   expect_error "zero duration pulse" (fun () -> pulses pulse [ high, cycles 0; low, cycles 3 ] 1);
   expect_error "release output in pulse" (fun () -> line ~tx (pulses pulse [ high, cycles 3; released, cycles 2 ] 2));

@@ -82,6 +82,7 @@ type grid = {
   mutable tx_driven : bool;
   mutable mid : int; (* Manchester, a reader: the last bit middle taken (as seen) *)
   mutable on_edge : Ir.expr option; (* a fresh receive's ~on_edge, until its first bit *)
+  mutable cst : int; (* Coding.cells: the coding's state *)
 }
 
 type engine = {
@@ -526,6 +527,7 @@ type stuff_st = { after : int; sval : bool option; mutable run_v : bool; mutable
 type chars_st = {
   parity : [ `Even | `Odd ] option;
   stop : int;
+  data : int;
   mutable count : int;
   mutable par : bool;
   mutable good : bool;
@@ -533,7 +535,13 @@ type chars_st = {
   c_else : Ir.node list option;
 }
 
-type region = R_crc of crc_st | R_stuff of stuff_st | R_chars of chars_st | R_mon of Ir.node list | R_arb
+type region =
+  | R_crc of crc_st
+  | R_stuff of stuff_st
+  | R_chars of chars_st
+  | R_mon of Ir.node list
+  | R_arb
+  | R_coded of Ir.node list
 
 type env = { br : bool; (* inside by_receiver *) regions : region list (* innermost first *) }
 
@@ -556,12 +564,13 @@ type xf = {
   mutable lane_acc : bool list; (* the bits of a bit time to send, reversed *)
   mutable lane_send : bool list; (* a bit time's levels, first wire first *)
   mutable counted : bool; (* a stream ~count stored its count *)
+  mutable viol : bool; (* the bit just read was a code violation *)
 }
 
 let same_line (a : Ir.line) (b : Ir.line) =
   let wires = Option.map (fun (p : Ir.pin) -> match p.kind with Lanes l -> l | _ -> [ p ]) in
   wires a.tx = wires b.tx && wires a.rx = wires b.rx && a.timing = b.timing && a.idle = b.idle && a.bit_order = b.bit_order
-  && a.coding = b.coding
+  && a.coding = b.coding && a.inverted = b.inverted
 
 (* This side drives the current item. *)
 let ours xf env = (xf.is_send && not xf.lost) <> env.br
@@ -590,6 +599,16 @@ let wait_until xf c =
 (* The level a bit puts on tx. *)
 let level_of b = if b then Ir.High else Ir.Low
 
+(* A logical level on the wire: ~inverted flips high and low. *)
+let wire_level (l : Ir.line) (lv : Ir.level) =
+  if not l.inverted then lv else match lv with High -> Low | Low -> High | Released -> Released
+
+(* rx as this side sees it, logical. *)
+let rx_at xf (p : Ir.pin) t = seen_at xf.e p t <> xf.line.inverted
+
+(* A level to issue on tx at [t]. *)
+let sched xf t tx l = xf.e.sched <- (t, tx, wire_level xf.line l) :: xf.e.sched
+
 let wires (p : Ir.pin) = match p.kind with Lanes l -> l | _ -> [ p ]
 
 (* On lanes, a bit time's levels are [lane_send], first wire first. *)
@@ -605,8 +624,8 @@ let set_tx xf (lv : Ir.level option) =
             | Some l -> l
             | None -> xf.line.idle
           in
-          issue xf.e w l;
-          take_line xf.e w xf.line.idle)
+          issue xf.e w (wire_level xf.line l);
+          take_line xf.e w (wire_level xf.line xf.line.idle))
         (wires tx)
 
 let rx_pin xf = match xf.line.rx with Some p -> p | None -> invalid_arg "a read on a line without ~rx"
@@ -614,7 +633,7 @@ let rx_pin xf = match xf.line.rx with Some p -> p | None -> invalid_arg "a read 
 (* rx at the read point [t] (as seen); on lanes, the other wires' levels
    go to [lane_got]. *)
 let read_rx_at xf t =
-  match List.map (fun w -> seen_at xf.e w t) (wires (rx_pin xf)) with
+  match List.map (fun w -> rx_at xf w t) (wires (rx_pin xf)) with
   | v :: rest ->
       xf.lane_got <- rest;
       v
@@ -649,7 +668,7 @@ let resync_scan xf =
   | Period { resync = Some sjw; _ }, Some rx ->
       let sjw = cycles e sjw in
       for t = g.scan + 1 to now e do
-        if (not (seen_at e rx t)) && seen_at e rx (t - 1) && (not g.resynced) && g.last_read && not g.dominant then
+        if (not (rx_at xf rx t)) && rx_at xf rx (t - 1) && (not g.resynced) && g.last_read && not g.dominant then
           if t > g.c_seen && t < g.r_seen then (
             let a = min (t - g.c_seen) sjw in
             g.r_seen <- g.r_seen + a;
@@ -710,7 +729,7 @@ let period_bit xf ~send ~read ~start =
     else if reader_start then (
       (* the reader waits for the start bit's fall and resyncs to it *)
       let rx = rx_pin xf in
-      let fell t = (not (seen_at e rx t)) && seen_at e rx (t - 1) in
+      let fell t = (not (rx_at xf rx t)) && rx_at xf rx (t - 1) in
       let rec past t = if t > now e then None else if fell t then Some t else past (t + 1) in
       match past (g.scan + 1) with
       | Some t -> t
@@ -733,7 +752,7 @@ let period_bit xf ~send ~read ~start =
   | Some b, Some tx when xf.line.coding = Manchester ->
       (* 1 = low then high, the middle half a bit on *)
       set_tx xf (Some (level_of (not b)));
-      e.sched <- (c_seen - off + (xf.p_bit / 2), tx, level_of b) :: e.sched
+      sched xf (c_seen - off + (xf.p_bit / 2)) tx (level_of b)
   | _ -> if send <> None || g.tx_driven then set_tx xf (Option.map level_of send));
   g.mid <- c_seen + (xf.p_bit / 2);
   g.tx_driven <- send <> None;
@@ -874,94 +893,229 @@ let level_at e sym r =
   in
   go 0 sym
 
-let pulses_bit xf ~send ~read =
+(* A symbol's levels from [c] (as issued). *)
+let schedule xf c sym =
+  let e = xf.e in
+  ignore
+    (List.fold_left
+       (fun t (l, d) ->
+         (if t = c then set_tx xf (Some l) else match xf.line.tx with Some tx -> sched xf t tx l | None -> ());
+         t + cycles e ~floor:1 d)
+       c sym)
+
+(* Where a reader samples: [read], else where the symbols first differ. *)
+let read_point e ~zero ~one (rd : Ir.time option) =
+  match rd with
+  | Some t -> cycles e t
+  | None ->
+      let n = min (symbol_len e zero) (symbol_len e one) in
+      let rec go r = if r >= n then n - 1 else if level_at e zero r <> level_at e one r then r else go (r + 1) in
+      go 0
+
+let pulses_bit xf ~zero ~one ~rd ~send ~read =
   let g = xf.g and e = xf.e in
+  let rd = read_point e ~zero ~one rd in
+  let first = fst (List.hd zero) in
+  let symbol b = if b then one else zero in
+  if xf.is_send then (
+    if xf.nbits = 0 && (not g.fresh) && now e > g.next then
+      violation "send: a transfer continuing a pulses grid starts %d cycles late (its run took too long)" (now e - g.next);
+    let c = if g.fresh then now e else max g.next (now e) in
+    wait_until xf c;
+    note_start xf c;
+    (match send with
+    | Some b -> schedule xf c (symbol b)
+    | None -> (
+        (* the other side answers: we send a 1's first level *)
+        match one with
+        | (l, d) :: _ ->
+            schedule xf c [ (l, d) ];
+            Option.iter (fun tx -> sched xf (c + cycles e ~floor:1 d) tx xf.line.idle) xf.line.tx
+        | [] -> ()));
+    let r = if read then c + rd + Chip.latency_in + Chip.latency_out else c + rd in
+    wait_until xf r;
+    let v = if read then seen_rx xf else Option.value send ~default:false in
+    g.next <- c + symbol_len e (symbol v);
+    (* an answered bit is ours too: we drive its first level (Lines: a
+       bit is ours if this side drives tx in it), so it releases at the
+       next symbol's start *)
+    finish_bit xf ~drove:(send <> None || (read && (not xf.lost) && one <> [] && xf.line.tx <> None));
+    v)
+  else (
+    (* a reader: the next change to the first level, at least the shorter
+       symbol on; a released level reads high *)
+    let rx = rx_pin xf in
+    let is_first t = rx_at xf rx t = (first <> Low) in
+    let start t = is_first t && not (is_first (t - 1)) in
+    let from = if g.fresh then now e else max (g.scan + 1) g.next in
+    let rec past t = if t > now e then None else if start t then Some t else past (t + 1) in
+    let c =
+      match past from with
+      | Some t -> t
+      | None ->
+          let rec live () = if start (now e) then now e else (tick_t xf; live ()) in
+          live ()
+    in
+    note_start xf c;
+    (match send with Some b -> schedule xf (max c (now e)) (symbol b) | None -> ());
+    wait_until xf (c + rd);
+    let v = seen_rx xf in
+    g.next <- c + min (symbol_len e zero) (symbol_len e one);
+    g.scan <- now e;
+    finish_bit xf ~drove:(send <> None);
+    v)
+
+(* A symbol this side sends on its own (an alphabet's): from the end of
+   the one before; the step ends as its last segment starts. *)
+let symbol_send xf sym =
+  let g = xf.g and e = xf.e in
+  let c = if g.fresh then now e else max g.next (now e) in
+  wait_until xf c;
+  note_start xf c;
+  schedule xf c sym;
+  let len = symbol_len e sym in
+  g.next <- c + len;
+  wait_until xf (c + len - cycles e ~floor:1 (snd (List.nth sym (List.length sym - 1))));
+  finish_bit xf ~drove:true
+
+(* A ~tol reader (proto.mli: Timing.pulses): from the symbol's start (the
+   end of the one before; fresh, the first change of rx), once every one
+   of [cands] matches or not: the first that matches ending at a change,
+   else the first that matches. *)
+let symbol_match xf ~tol cands =
+  let g = xf.g and e = xf.e in
+  let rx = rx_pin xf in
+  let at t = rx_at xf rx t in
+  let rec first_change t = if t > now e then (tick_t xf; first_change t) else if at t <> at (t - 1) then t else first_change (t + 1) in
+  let s = if g.fresh then first_change (max (now e) (g.scan + 1)) else g.next in
+  note_start xf s;
+  (* `Match (end, at a change), `Fail, or `More (history short) *)
+  let status sym =
+    let rec seg pos = function
+      | [] -> `Match (pos, true)
+      | (l, d) :: rest -> (
+          let n = cycles e ~floor:1 d and lv = l <> Ir.Low in
+          if pos > now e then `More
+          else if at pos <> lv then `Fail
+          else
+            let rec scan x =
+              if x > now e then `More
+              else if at x <> at (x - 1) then if x < pos + n - tol then `Fail else `Change x
+              else if x >= pos + n + tol then `Held
+              else scan (x + 1)
+            in
+            match scan (pos + 1), rest with
+            | `More, _ -> `More
+            | `Fail, _ -> `Fail
+            | `Change x, _ -> seg x rest
+            | `Held, [] -> `Match (pos + n, false)
+            | `Held, _ -> `Fail)
+    in
+    seg s sym
+  in
+  let rec decide () =
+    let st = List.mapi (fun i c -> (i, status c)) cands in
+    if List.exists (fun (_, x) -> x = `More) st then (
+      tick_t xf;
+      decide ())
+    else
+      let pick ch = List.find_map (function i, `Match (t, c) when c = ch -> Some (i, t) | _ -> None) st in
+      match pick true with Some r -> Some r | None -> pick false
+  in
+  let r = decide () in
+  g.next <- (match r with Some (_, t) -> t | None -> now e);
+  g.scan <- now e;
+  finish_bit xf ~drove:false;
+  Option.map fst r
+
+(* A data bit on an alphabet line. *)
+let symbols_bit xf ~send ~read =
   match xf.line.timing with
-  | Pulses { zero; one; read = rd } ->
-      let rd =
-        match rd with
-        | Some t -> cycles e t
-        | None ->
-            let n = min (symbol_len e zero) (symbol_len e one) in
-            let rec go r = if r >= n then n - 1 else if level_at e zero r <> level_at e one r then r else go (r + 1) in
-            go 0
-      in
-      let first = fst (List.hd zero) in
-      let symbol b = if b then one else zero in
-      let schedule c sym =
-        ignore
-          (List.fold_left
-             (fun t (l, d) ->
-               (if t = c then set_tx xf (Some l)
-                else
-                  match xf.line.tx with
-                  | Some tx -> e.sched <- (t, tx, l) :: e.sched
-                  | None -> ());
-               t + cycles e ~floor:1 d)
-             c sym)
-      in
-      if xf.is_send then (
-        if xf.nbits = 0 && (not g.fresh) && now e > g.next then
-          violation "send: a transfer continuing a pulses grid starts %d cycles late (its run took too long)" (now e - g.next);
-        let c = if g.fresh then now e else max (g.next) (now e) in
-        wait_until xf c;
-        note_start xf c;
-        (match send with
-        | Some b -> schedule c (symbol b)
-        | None -> (
-            (* the other side answers: we send a 1's first level *)
-            match one with
-            | (l, d) :: _ ->
-                schedule c [ (l, d) ];
-                Option.iter (fun tx -> e.sched <- (c + cycles e ~floor:1 d, tx, xf.line.idle) :: e.sched) xf.line.tx
-            | [] -> ()));
-        let r = if read then c + rd + Chip.latency_in + Chip.latency_out else c + rd in
-        wait_until xf r;
-        let v = if read then seen_rx xf else Option.value send ~default:false in
-        g.next <- c + symbol_len e (symbol v);
-        (* an answered bit is ours too: we drive its first level (Lines: a
-           bit is ours if this side drives tx in it), so it releases at the
-           next symbol's start *)
-        finish_bit xf ~drove:(send <> None || (read && (not xf.lost) && one <> [] && xf.line.tx <> None));
-        v)
-      else (
-        (* a reader: the next change to the first level, at least the shorter symbol on *)
-        let rx = rx_pin xf in
-        let is_first t = seen_at e rx t = (first = High) in
-        let start t = is_first t && not (is_first (t - 1)) in
-        let from = if g.fresh then now e else max (g.scan + 1) g.next in
-        let rec past t = if t > now e then None else if start t then Some t else past (t + 1) in
-        let c =
-          match past from with
-          | Some t -> t
+  | Symbols { zero; one; tol = None; read = rd; _ } -> pulses_bit xf ~zero ~one ~rd ~send ~read
+  | Symbols { zero; one; tol = Some tol; _ } -> (
+      match send with
+      | Some b ->
+          if read then unsupported "a read back on a ~tol line";
+          symbol_send xf (if b then one else zero);
+          b
+      | None -> (
+          if xf.is_send then unsupported "a ~tol line read by a send";
+          match symbol_match xf ~tol [ zero; one ] with
+          | Some i -> i = 1
           | None ->
-              let rec live () = if start (now e) then now e else (tick_t xf; live ()) in
-              live ()
-        in
-        note_start xf c;
-        (match send with Some b -> schedule (max c (now e)) (symbol b) | None -> ());
-        wait_until xf (c + rd);
-        let v = seen_rx xf in
-        g.next <- c + min (symbol_len e zero) (symbol_len e one);
-        g.scan <- now e;
-        finish_bit xf ~drove:(send <> None);
-        v)
+              xf.viol <- true;
+              false))
   | _ -> assert false
+
+(* Coding.cells: [nc] cells from the grid's next change (each a bit time
+   / n; a reader reads each at its middle); gives the cells read (else
+   those sent). *)
+let cells_run xf (cs : Ir.cells) ~send ~read ~nc =
+  let g = xf.g and e = xf.e in
+  let pc = xf.p_bit / cs.n in
+  let off = if xf.is_send then Chip.latency_in + Chip.latency_out else 0 in
+  let c_seen =
+    if g.fresh then now e + off
+    else (
+      wait_until xf (g.next - off);
+      g.next)
+  in
+  wait_until xf (c_seen - off);
+  note_start xf (c_seen - off);
+  (match send, xf.line.tx with
+  | Some l, Some tx ->
+      List.iteri (fun i c -> if i = 0 then set_tx xf (Some (level_of c)) else sched xf (c_seen - off + (i * pc)) tx (level_of c)) l
+  | _ -> if g.tx_driven then set_tx xf None);
+  g.tx_driven <- send <> None;
+  g.c_seen <- c_seen;
+  g.next <- c_seen + (nc * pc);
+  let got =
+    List.init nc (fun i ->
+        let m = c_seen + (i * pc) + (pc / 2) in
+        if read then (
+          wait_until xf m;
+          seen_rx xf)
+        else (
+          wait_until xf (m - off);
+          match send with Some l -> List.nth l i | None -> false))
+  in
+  finish_bit xf ~drove:(send <> None);
+  got
+
+let cells_bit xf (cs : Ir.cells) ~send ~read =
+  let g = xf.g in
+  let st = g.cst in
+  let enc b = cs.enc.((2 * st) + Bool.to_int b) in
+  let got = cells_run xf cs ~send:(Option.map (fun b -> fst (enc b)) send) ~read ~nc:cs.n in
+  let v =
+    if not read then Option.value send ~default:false
+    else if got = fst (enc false) then false
+    else if got = fst (enc true) then true
+    else (
+      xf.viol <- true;
+      false)
+  in
+  (match send with
+  | Some b -> g.cst <- snd (enc b)
+  | None -> if not xf.viol then g.cst <- snd (enc v));
+  v
 
 (* One bit on the wire: [send] the bit this side drives (None: tx idle),
    [read] whether it takes rx; gives what it read (else what it sent). *)
 let phys1 xf ~send ~read ~start =
   let g = xf.g in
+  xf.viol <- false;
   let nrzi = xf.line.coding = Nrzi in
   let send_l = match send with Some b when nrzi -> Some (if b then g.nrzi else not g.nrzi) | s -> s in
   let prev = g.nrzi in
   let v =
     match xf.line.timing with
-    | Period _ -> period_bit xf ~send:send_l ~read ~start
+    | Period _ -> (
+        match xf.line.coding with Cells cs -> cells_bit xf cs ~send:send_l ~read | _ -> period_bit xf ~send:send_l ~read ~start)
     | Clocked _ -> clocked_bit xf ~send:send_l ~read
     | Clocked_by _ -> clocked_by_bit xf ~send:send_l ~read
-    | Pulses _ -> pulses_bit xf ~send:send_l ~read
-    | Symbols _ -> unsupported "symbols (not yet)"
+    | Pulses { zero; one; read = rd } -> pulses_bit xf ~zero ~one ~rd ~send:send_l ~read
+    | Symbols _ -> symbols_bit xf ~send:send_l ~read
   in
   if nrzi then (
     g.nrzi <- v;
@@ -998,6 +1152,13 @@ let find_chars env = List.find_map (function R_chars c -> Some c | _ -> None) en
 let find_stuff env = List.find_map (function R_stuff s -> Some s | _ -> None) env.regions
 let find_mon env = List.find_map (function R_mon l -> Some l | _ -> None) env.regions
 let in_arb env = List.exists (function R_arb -> true | _ -> false) env.regions
+let find_coded env = List.find_map (function R_coded l -> Some l | _ -> None) env.regions
+
+(* A code violation in the bit just read: the innermost coded's ~else_. *)
+let code_violation xf env =
+  if xf.viol then (
+    xf.viol <- false;
+    match find_coded env with Some el when el <> [] -> raise (Event (el, 0)) | _ -> ())
 
 let lose xf =
   xf.lost <- true;
@@ -1010,6 +1171,7 @@ let checked xf env ~send ~read ~start =
   let mon = find_mon env and arb = in_arb env in
   let back = send <> None && (mon <> None || arb) in
   let r = phys xf ~send ~read:(read || back) ~start in
+  code_violation xf env;
   match send with
   | Some v when back ->
       if arb && v && not r then (lose xf; (r, r))
@@ -1044,14 +1206,14 @@ let count_crc_ok st ~from =
 let rec data_bit xf env ~v ~rx_too =
   let o = ours xf env in
   let ch = find_chars env in
-  (match ch with Some c when c.count mod 8 = 0 -> char_start xf env | _ -> ());
+  (match ch with Some c when c.count mod c.data = 0 -> char_start xf env | _ -> ());
   let taken, rx = checked xf env ~send:(if o then Some v else None) ~read:((not o) || rx_too) ~start:false in
   List.iter (function R_crc st -> feed st taken | _ -> ()) env.regions;
   (match ch with
   | Some c ->
       c.count <- c.count + 1;
       c.par <- c.par <> taken;
-      if c.count mod 8 = 0 then char_end xf env c
+      if c.count mod c.data = 0 then char_end xf env c
   | None -> ());
   (match find_stuff env with Some st -> stuff_after xf env st taken | None -> ());
   (taken, rx)
@@ -1217,10 +1379,10 @@ and item xf env (n : Ir.node) =
   | Stuffed { after; value; over; else_ } ->
       let value = Option.map (fun v -> bool_of (eval e v)) value in
       walk xf { env with regions = R_stuff { after; sval = value; run_v = false; run_n = 0; s_else = else_ } :: env.regions } over
-  | Chars { parity; stop; ok; over; else_; _ } ->
+  | Chars { parity; stop; ok; over; else_; data } ->
       if not (ours xf env) then Option.iter (fun ok -> write_dst e ok B.vdd) ok;
       walk xf
-        { env with regions = R_chars { parity; stop; count = 0; par = false; good = true; c_ok = ok; c_else = else_ } :: env.regions }
+        { env with regions = R_chars { parity; stop; data; count = 0; par = false; good = true; c_ok = ok; c_else = else_ } :: env.regions }
         over
   | By_receiver l ->
       walk xf { br = not env.br; regions = List.filter (function R_mon _ | R_arb -> false | _ -> true) env.regions } l
@@ -1229,6 +1391,34 @@ and item xf env (n : Ir.node) =
   | Branch (c, a, b) ->
       xf.gap <- C.after_test xf.gap c;
       walk xf env (if cond e c then a else b)
+  | Raw { cells; else_ } ->
+      leaf xf env n (fun _ ->
+          let o = ours xf env in
+          let got =
+            match xf.line.coding with
+            | Cells cs -> cells_run xf cs ~send:(if o then Some cells else None) ~read:(not o) ~nc:(List.length cells)
+            | _ -> List.map (fun c -> phys xf ~send:(if o then Some c else None) ~read:(not o) ~start:false) cells
+          in
+          if (not o) && got <> cells then Option.iter (fun el -> raise (Event (el, 0))) else_)
+  | Sym { syms; into; else_ } ->
+      leaf xf env n (fun _ ->
+          if ours xf env then
+            let i = match into with Some x -> min (to_int (eval e x)) (List.length syms - 1) | None -> 0 in
+            symbol_send xf (List.nth syms i)
+          else
+            let r =
+              match xf.line.timing with
+              | Pulses { zero; one; read = rd } | Symbols { zero; one; tol = None; read = rd; _ } ->
+                  let s = if pulses_bit xf ~zero ~one ~rd ~send:None ~read:true then one else zero in
+                  List.find_index (fun x -> x = s) syms
+              | Symbols { tol = Some tol; _ } -> symbol_match xf ~tol syms
+              | _ -> invalid_arg "sym: not an alphabet line"
+            in
+            match r, else_ with
+            | Some i, _ -> Option.iter (fun (x : Ir.expr) -> write_dst e x (B.of_int ~width:x.width i)) into
+            | None, Some el -> raise (Event (el, 0))
+            | None, None -> Option.iter (fun (x : Ir.expr) -> write_dst e x (B.zero x.width)) into)
+  | Coded { over; else_ } -> walk xf { env with regions = R_coded else_ :: env.regions } over
   | _ -> invalid_arg "not a frame item"
 
 and stream xf env (s : Ir.node) work =
@@ -1314,7 +1504,7 @@ let line_lengths e (l : Ir.line) =
 let sub_items (n : Ir.node) =
   match n with
   | By_receiver l | Crc { over = l; _ } | Chars { over = l; _ } | Stuffed { over = l; _ } | Monitored { over = l; _ }
-  | Arbitration { over = l; _ } ->
+  | Arbitration { over = l; _ } | Coded { over = l; _ } ->
       l
   | Branch (_, a, b) -> a @ b
   | _ -> []
@@ -1528,6 +1718,7 @@ and transfer ?anch e ~send (l : Ir.line) hunt frame n =
           | Some tx, None -> seen e (List.hd (wires tx))
           | None, None -> true
         in
+        let level = level <> l.inverted in
         {
           gline = l;
           fresh = true;
@@ -1543,6 +1734,7 @@ and transfer ?anch e ~send (l : Ir.line) hunt frame n =
           tx_driven = false;
           mid = now e;
           on_edge = Option.bind anch (fun a -> a.a_edge);
+          cst = 0;
         }
   in
   let s_start = now e in
@@ -1568,6 +1760,7 @@ and transfer ?anch e ~send (l : Ir.line) hunt frame n =
       lane_acc = [];
       lane_send = [];
       counted = false;
+      viol = false;
     }
   in
   Option.iter (fun w -> write_dst e w (B.of_bool send)) xf.won;
@@ -1773,8 +1966,9 @@ let rec node_exprs (n : Ir.node) : Ir.expr list =
   | Machine { states; on; _ } -> List.map fst on @ List.concat_map (fun (_, b) -> l b) states
   | Pop (_, d) -> [ d ]
   | Push (_, x) -> [ x ]
-  | Raw { else_; _ } | Sym { else_ = (Some _ as else_); _ } -> l (Option.value else_ ~default:[])
-  | Sym { into; _ } -> Option.to_list into
+  | Raw { else_; _ } -> l (Option.value else_ ~default:[])
+  | Sym { into; else_; _ } -> Option.to_list into @ l (Option.value else_ ~default:[])
+  | Coded { over; else_ } -> l over @ l else_
   | Feed { acc; over } -> acc.reg :: l over
   | Acc_check { acc; ok; else_ } -> (acc.reg :: Option.to_list ok) @ l (Option.value else_ ~default:[])
   | Park c -> [ c ]
@@ -1801,6 +1995,7 @@ let node_subs l (n : Ir.node) =
   (match n with
   | Expect (_, el) | Monitored { else_ = el; _ } -> l el
   | Stream { else_ = Some el; _ } | Stuffed { else_ = Some el; _ } | Chars { else_ = Some el; _ } -> l el
+  | Raw { else_ = Some el; _ } | Sym { else_ = Some el; _ } | Coded { else_ = el; _ } -> l el
   | Send (_, f) -> l f
   | Receive (_, h, f) -> l f @ (match h with Some { else_; _ } -> l else_ | None -> [])
   | Wait (_, _, _, el) -> l el
@@ -1855,7 +2050,7 @@ let make_engine chip (inst : Ir.instance) =
         List.find_map
           (fun (l : Ir.line) ->
             match l.tx with
-            | Some q when List.exists (fun (w : Ir.pin) -> w.pin_id = p.pin_id) (wires q) -> Some l.idle
+            | Some q when List.exists (fun (w : Ir.pin) -> w.pin_id = p.pin_id) (wires q) -> Some (wire_level l l.idle)
             | _ -> None)
           lines
       in
