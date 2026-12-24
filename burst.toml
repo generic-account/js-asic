@@ -1,0 +1,13 @@
+# Heavy js-asic work (formal proofs, board sweeps, e2e sims, synthesis) on Colab.
+# Tasks: burst run -- bash -c '. burst/env.sh && make formal'
+[env]
+setup = "bash burst/setup.sh"
+files = ["burst/opam-switch.export", "burst/setup.sh"]
+
+[run]
+command = "bash -c '. burst/env.sh && dune build && dune test'"
+timeout = 7200
+exclude = ["_build/*", "runs/*", "formal/*/"]
+
+[colab]
+high_mem = true
