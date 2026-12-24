@@ -211,7 +211,11 @@ val inout : [ `Read | `Low | `High | `Released ] pin_kind
 
 val min_gap : time -> ([> `Read ] as 'c) pin_kind -> 'c pin_kind
 (** [let%pin a = min_gap (ns 500) input]: the other side's promise, the
-    shortest time between two edges of the pin (a constant). (lang-ext F1) *)
+    shortest time between two edges of the pin as the engine sees them (a
+    constant; Anchors). A wait that can end on an edge of the pin ([rises],
+    [falls]) must be followed by the next wait on its edges within the
+    gap: the run between, plus the 1 cycle in which the wait acts, less
+    than it; a build error otherwise (engine costs). *)
 
 type +'can level
 
@@ -650,7 +654,39 @@ val seq : ('k, 's, 'e) node list -> ('k, 's, 'e) node (** a group, to name it *)
 
 (** {1 Steps} *)
 
-(** {2 Anchors} (lang-ext F1) *)
+(** {2 Anchors} A run takes the target's time (Time), so a step that must
+    start at a time says so against an {e anchor}, not by counting the
+    run's cycles. An anchor is a point in time:
+    - [previous]: the end of the timed step before (the first cycle of the
+      run after it; the transaction's start), where [~elapsed] counts from;
+    - a named one, [let%anchor slot = anchor], set by [~mark:slot] on a
+      timed step to that step's start: a [hold] or [wait]'s first cycle; a
+      send's first change as issued; a receive's first bit's change as
+      seen (a start it waits for: where it is seen; a grid this side
+      times: where it starts). Marked again, it moves: [~from:a ~mark:a]
+      counts from where it was (a slot every t: [send ~from:a ~mark:a
+      ~at:(exactly t)]).
+
+    [~from:a] counts from [a] (default [previous]): [hold ~from:a t] ends
+    [t] after it (the run after starts at a + t), [wait ~from:a ~timeout:t]
+    times out [t] after it, and [~at:(window lo hi)] places a transfer's
+    first bit, [lo] and [hi] constants: a send's first change, or the
+    first bit of a receive whose grid this side times, at a + lo, or as
+    the run before ends if later; a receive whose first bit the other side
+    starts ([theirs]: a chars start bit, [~on_edge], a Manchester middle,
+    a [pulses] symbol, a [clocked_by] clock) takes only a start from
+    a + lo on, and none by a + hi runs its [~else_] (needed there, and
+    only there) instead, as [~within] does. A [~from] names an anchor
+    marked on every path before the step in its transaction (the states
+    an [~on] goes to: those marked before the machine). [~at] and
+    [~on_edge] are for a fresh transfer (Lines: grid); a build error on
+    one that continues a grid.
+
+    A step whose run alone (with its setup, engine costs) passes its
+    time — [hi], or a hold's or timeout's [t] less 1 — is a build error;
+    an anchor further back can be passed by the steps between, which only
+    the run shows (Interp's [Timing_violation]). An anchored step costs
+    as the bare one; a process has a register word per anchor it marks. *)
 
 type anchor
 type anchor_decl
@@ -659,10 +695,12 @@ type window
 val anchor : anchor_decl (** [let%anchor slot = anchor] *)
 
 val previous : anchor
-val window : time -> time -> window
-val exactly : time -> window
+val window : time -> time -> window (** [window lo hi]: from [lo] to [hi] after the anchor *)
+
+val exactly : time -> window (** [window t t] *)
 
 val send : ?mark:anchor -> ?from:anchor -> ?at:window -> line -> ('s, 'e) item list -> ('s, 'e) step
+(** [~from] needs [~at] (Anchors). *)
 
 val receive :
   ?mark:anchor ->
@@ -683,14 +721,21 @@ val receive :
     loaded into a register, 1 per 16 bits), if they do not by the [n]th
     bit read (0: at once), that bit is the last and [else_] runs instead
     of the frame, then the steps after the receive unless it jumps (as
-    [wait]'s [~else_]). *)
+    [wait]'s [~else_]). [~mark], [~from], [~at]: Anchors ([~else_] without
+    [~within] is then the window's). With [~on_edge:c] (a watched 1-bit
+    condition, e.g. [falls rx]), a fresh receive on a [Timing.period] line
+    (not Manchester, not a frame starting with [chars], no [~hunt]) waits
+    for [c]: its first bit's change is the cycle the engine sees [c] true,
+    and the grid runs from there, not from the end of the run. *)
 
 val drive : 'l pin -> 'l level -> ('s, 'e) step
 
 val ( := ) : t -> t -> ('s, 'e) step
 (** Into a var, a result, or a concatenation of distinct ones. *)
 
-val hold : ?mark:anchor -> ?from:anchor -> time -> ('s, 'e) step (** exactly this long *)
+val hold : ?mark:anchor -> ?from:anchor -> time -> ('s, 'e) step
+(** Exactly this long; with [~from] (a constant time), until that long
+    after the anchor (Anchors). *)
 
 val wait : ?mark:anchor -> ?from:anchor -> ?timeout:time -> ?else_:('s, 'e) step list -> ?elapsed:t -> t -> ('s, 'e) step
 (** Until the condition holds; [timeout] after the wait starts (as [hold]
@@ -699,7 +744,8 @@ val wait : ?mark:anchor -> ?from:anchor -> ?timeout:time -> ?else_:('s, 'e) step
     the widest is the process's [~elapsed] bits) stores (all 1s if more) the
     cycles since the timed step before it ended (or the transaction
     started), unless cut off: back-to-back waits measure edge to edge, a
-    wait after a receive the silence. *)
+    wait after a receive the silence. [~from] (with a constant
+    [~timeout]): the timeout counts from the anchor (Anchors). *)
 
 val fail : 'e -> ('s, 'e) step
 (** End the transaction and report the error to the host, as the index of
@@ -906,6 +952,13 @@ module Barrel : sig
   (** per instance its needs and transfers, then whether the chip fits;
       for a program built for either target *)
 end
+
+val lint : program -> string list
+(** Fresh receives whose grid this side times from the end of the run (a
+    [period] line, not Manchester, no [~at], [~on_edge], [~hunt], [chars] or
+    [~resync]): their bits land where the run's cost puts them (M1 rule 1,
+    docs/studies/lang-ext.md). Not an error; a receive after a transfer
+    on its line in the same list is taken to continue that grid. *)
 
 val summary : program -> string
 (** the chip, and per instance its engine class (barrel: thread and barrel

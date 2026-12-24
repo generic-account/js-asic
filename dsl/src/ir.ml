@@ -154,8 +154,9 @@ type node =
   (* A timed step with its anchoring: [mark] names its start; [from] the
      anchor its time counts from (a hold's end, a wait's timeout, [at]); [at]
      the window its first bit starts in; [on_edge] a receive's first bit
-     starts where the engine sees the condition. *)
-  | Timed of { step : node; mark : anchor option; from : anchor option; at : (time * time) option; on_edge : expr option }
+     starts where the engine sees the condition; [else_]: a receive whose
+     first bit the other side starts, when none starts in [at]. *)
+  | Timed of { step : node; mark : anchor option; from : anchor option; at : (time * time) option; on_edge : expr option; else_ : node list }
   | Peek of channel * expr * expr (* the word [index] places after the oldest not removed, as [Pop] waits for it *)
   | Commit of channel (* removes the words kept streams read *)
   | Repeat of { count : expr; index : expr option; body : node list } (* body count times, index 0, 1, ... *)
@@ -239,12 +240,12 @@ let rec node_ext (n : node) =
   | Machine { states; on; _ } -> List.concat_map (fun (c, _) -> expr_ext c) on @ List.concat_map (fun (_, b) -> l b) states
   | Pop (_, d) -> expr_ext d
   | Push (_, x) -> expr_ext x
-  | Timed { step; mark; from; at; on_edge } ->
+  | Timed { step; mark; from; at; on_edge; else_ } ->
       (match mark with Some _ -> [ "~mark" ] | None -> [])
       @ (match from with Some _ -> [ "~from" ] | None -> [])
       @ (match at with Some _ -> [ "~at" ] | None -> [])
       @ (match on_edge with Some c -> "~on_edge" :: expr_ext c | None -> [])
-      @ node_ext step
+      @ node_ext step @ l else_
   | Peek (_, d, i) -> ("peek" :: expr_ext d) @ expr_ext i
   | Commit _ -> [ "commit" ]
   | Repeat { count; index; body } -> ("repeat" :: expr_ext count) @ ex index @ l body

@@ -21,8 +21,10 @@ module B = Hardcaml.Bits
 module C = Proto.Cost
 
 exception Unsupported of string
+exception Timing_violation of string
 
 let unsupported fmt = Printf.ksprintf (fun s -> raise (Unsupported s)) fmt
+let violation fmt = Printf.ksprintf (fun s -> raise (Timing_violation s)) fmt
 
 type out = { value : bool; enable : bool }
 type status = Idle | Busy | Done | Failed of int | Stopped
@@ -79,6 +81,7 @@ type grid = {
   mutable hi : int;
   mutable tx_driven : bool;
   mutable mid : int; (* Manchester, a reader: the last bit middle taken (as seen) *)
+  mutable on_edge : Ir.expr option; (* a fresh receive's ~on_edge, until its first bit *)
 }
 
 type engine = {
@@ -112,6 +115,10 @@ type engine = {
   mutable grid : grid option;
   mutable takes : fifo list;
   mutable until : (Ir.expr * bool ref) option;
+  marks : (int, int) Hashtbl.t; (* anchor id -> the cycle it marks *)
+  mutable to_mark : Ir.anchor option; (* a transfer's ~mark, set at its first bit's change *)
+  mutable first_by : (int * Ir.node list) option; (* a window's end for the other side's first bit, and its ~else_ *)
+  gaps : (int * int * int ref) list; (* pins with a ~min_gap: id, gap, last edge seen *)
 }
 
 and chip = {
@@ -123,6 +130,7 @@ and chip = {
   mutable cur : out array;
   conflicts : bool array;
   mutable drv : (engine * Ir.pin) list array; (* per physical pin, the engines' pins that can drive it *)
+  jitter : (Random.State.t * int) option; (* each run step: 0..extra cycles more *)
 }
 
 type t = chip
@@ -354,8 +362,10 @@ let cut_point e =
   | Some a -> raise (Cut (On (a.uid, a.target)))
   | None -> ()
 
-(* A run step of [k] cycles, acting in its last. *)
+(* A run step of [k] cycles, acting in its last; with jitter, a random
+   0..extra cycles more. *)
 let run e k f =
+  let k = match e.chip.jitter with Some (st, x) when k > 0 && x > 0 -> k + Random.State.int st (x + 1) | _ -> k in
   if k <= 0 then f ()
   else (
     for _ = 2 to k do
@@ -377,6 +387,8 @@ let after_cut e =
   rewind e;
   e.sched <- [];
   e.until <- None;
+  e.to_mark <- None;
+  e.first_by <- None;
   release_now e;
   commit e;
   e.grid <- None
@@ -423,6 +435,16 @@ let load_stables e c =
 
 let pre_cycle e =
   let n = now e in
+  (* the other side's ~min_gap, on a pin this engine does not drive *)
+  List.iter
+    (fun (id, g, last) ->
+      match List.find_opt (fun ((p : Ir.pin), _) -> p.pin_id = id) e.inst.pins with
+      | Some (p, _) when out_level e p <> Low ->
+          if seen e p <> seen_at e p (n - 1) then (
+            if !last <> min_int && n - !last < g then violation "%s: edges %d cycles apart; its ~min_gap is %d" p.pin_name (n - !last) g;
+            last := n)
+      | _ -> ())
+    e.gaps;
   List.iter
     (fun s ->
       if followed s.len then s.sl <- cycles e s.len;
@@ -548,6 +570,11 @@ let tick_t xf =
   let e = xf.e in
   tick e;
   cut_point e;
+  (match e.first_by with
+  | Some (d, el) when now e > d ->
+      e.first_by <- None;
+      raise (Event (el, 0))
+  | _ -> ());
   match e.until with
   | Some (c, prev) ->
       let acts = !prev in
@@ -595,6 +622,18 @@ let read_rx_at xf t =
 
 let seen_rx xf = read_rx_at xf (now xf.e)
 
+(* A transfer's first bit changes at [t] (a sender: as issued; a reader:
+   as seen): its ~mark, and the window's start is met. *)
+let note_start xf t =
+  let e = xf.e in
+  if xf.nbits = 0 then (
+    e.first_by <- None;
+    match e.to_mark with
+    | Some m ->
+        Hashtbl.replace e.marks m.anc_id t;
+        e.to_mark <- None
+    | None -> ())
+
 let finish_bit xf ~drove =
   let e = xf.e in
   xf.nbits <- xf.nbits + 1;
@@ -641,6 +680,7 @@ let manchester_read xf =
         live ()
   in
   g.mid <- m;
+  note_start xf (m - (xf.p_bit / 2));
   g.c_seen <- m - (xf.p_bit / 2);
   g.next <- m + (xf.p_bit / 2);
   g.r_seen <- m + (xf.p_bit / 4);
@@ -656,8 +696,18 @@ let period_bit xf ~send ~read ~start =
   let off = if xf.is_send then Chip.latency_in + Chip.latency_out else 0 in
   if xf.line.coding = Manchester && send = None && read then manchester_read xf else
   let reader_start = start && send = None in
+  let edge_start = match g.on_edge with Some c when g.fresh && send = None -> g.on_edge <- None; Some c | _ -> None in
+  (* a continuing grid's first bit: its run ended late (the checker's due
+     rule holds at engine costs; under jitter it may not) *)
+  if xf.nbits = 0 && (not g.fresh) && not start then (
+    let due = if send <> None then g.next - off else g.next + xf.p_sample in
+    if now e > due then violation "%s: a transfer continuing a bit grid starts %d cycles late (its run took too long)" (if xf.is_send then "send" else "receive") (now e - due));
   let c_seen =
-    if reader_start then (
+    if edge_start <> None then (
+      let c = Option.get edge_start in
+      let rec live () = if cond e c then now e else (tick_t xf; live ()) in
+      live ())
+    else if reader_start then (
       (* the reader waits for the start bit's fall and resyncs to it *)
       let rx = rx_pin xf in
       let fell t = (not (seen_at e rx t)) && seen_at e rx (t - 1) in
@@ -678,6 +728,7 @@ let period_bit xf ~send ~read ~start =
       if start && now e > g.next - off then now e + off else g.next)
   in
   wait_until xf (c_seen - off);
+  note_start xf (c_seen - off);
   (match send, xf.line.tx with
   | Some b, Some tx when xf.line.coding = Manchester ->
       (* 1 = low then high, the middle half a bit on *)
@@ -736,6 +787,7 @@ let clocked_bit xf ~send ~read =
           now e)
         else f
       in
+      note_start xf f;
       wait_until xf (f + h);
       if send <> None || g.tx_driven then set_tx xf (Option.map level_of send);
       g.tx_driven <- send <> None;
@@ -797,9 +849,11 @@ let clocked_by_bit xf ~send ~read =
           else next_edge xf clock ~rise:(not sample_rise) ~from:(g.scan + 1) + h
         in
         wait_until xf c;
+        note_start xf c;
         set_tx xf (Option.map level_of send));
       g.tx_driven <- send <> None;
       let r = next_edge xf clock ~rise:sample_rise ~from:(g.scan + 1) in
+      note_start xf r;
       wait_until xf r;
       g.scan <- r;
       let v = if read then read_rx_at xf r else Option.value send ~default:false in
@@ -847,8 +901,11 @@ let pulses_bit xf ~send ~read =
              c sym)
       in
       if xf.is_send then (
+        if xf.nbits = 0 && (not g.fresh) && now e > g.next then
+          violation "send: a transfer continuing a pulses grid starts %d cycles late (its run took too long)" (now e - g.next);
         let c = if g.fresh then now e else max (g.next) (now e) in
         wait_until xf c;
+        note_start xf c;
         (match send with
         | Some b -> schedule c (symbol b)
         | None -> (
@@ -881,6 +938,7 @@ let pulses_bit xf ~send ~read =
               let rec live () = if start (now e) then now e else (tick_t xf; live ()) in
               live ()
         in
+        note_start xf c;
         (match send with Some b -> schedule (max c (now e)) (symbol b) | None -> ());
         wait_until xf (c + rd);
         let v = seen_rx xf in
@@ -1272,6 +1330,24 @@ let rec counts l =
 
 type flow = Next | Jump of int
 
+(* A transfer's anchoring (proto.mli Anchors): the anchor's cycle, its
+   ~mark, ~at (cycles from the anchor), ~on_edge, and the window's ~else_. *)
+type anch = { base : int; a_mark : Ir.anchor option; a_at : (int * int) option; a_edge : Ir.expr option; a_else : Ir.node list }
+
+(* A receive whose first bit the other side starts (it waits for it). *)
+let rec starts_chars = function
+  | [] -> false
+  | Ir.Chars _ :: _ -> true
+  | (Ir.Crc { over; _ } | Monitored { over; _ } | Arbitration { over; _ }) :: rest -> starts_chars (over @ rest)
+  | Branch (_, a, b) :: rest -> starts_chars (a @ rest) || starts_chars (b @ rest)
+  | _ -> false
+
+let theirs_start (l : Ir.line) frame ~on_edge =
+  match l.timing with
+  | Period _ -> on_edge || starts_chars frame || l.coding = Manchester
+  | Pulses _ | Symbols _ | Clocked_by _ -> true
+  | Clocked _ -> false
+
 (* ---------------- Steps ---------------- *)
 
 let rec exec_list e = function
@@ -1318,31 +1394,68 @@ and exec e (n : Ir.node) : flow =
         timed_end e;
         run e (C.stores d) pop);
       Next
-  | Hold t ->
-      run e (C.setup n) ignore;
-      timed_begin e;
-      e.grid <- None;
-      let s = now e in
-      let len = cycles e ~floor:1 t in
-      while now e < s + len - 1 do
-        tick e;
-        cut_point e
-      done;
-      timed_end e;
-      Next
-  | Wait (c, timeout, elapsed, el) ->
+  | Hold t -> exec_hold e n t None None
+  | Wait (c, timeout, elapsed, el) -> exec_wait e n c timeout elapsed el None None
+  | Timed { step; mark; from; at; on_edge; else_ } -> (
+      (* proto.mli Anchors: [base], the anchor's cycle *)
+      let base =
+        match from with
+        | None | Some { anc_id = 0; _ } -> e.ec_base
+        | Some m -> (
+            match Hashtbl.find_opt e.marks m.anc_id with
+            | Some t -> t
+            | None -> violation "~from:%s: not marked in this transaction" m.anc_name)
+      in
+      let from = Option.map (fun _ -> base) from in
+      match step with
+      | Hold t -> exec_hold e step t mark from
+      | Wait (c, timeout, elapsed, el) -> exec_wait e step c timeout elapsed el mark from
+      | Send (l, f) ->
+          transfer e ~send:true l None f step ~anch:{ base; a_mark = mark; a_at = Option.map (fun (lo, hi) -> (cycles e lo, cycles e hi)) at; a_edge = on_edge; a_else = else_ }
+      | Receive (l, h, f) ->
+          transfer e ~send:false l h f step ~anch:{ base; a_mark = mark; a_at = Option.map (fun (lo, hi) -> (cycles e lo, cycles e hi)) at; a_edge = on_edge; a_else = else_ }
+      | _ -> invalid_arg "anchoring: not a timed step")
+  | Machine _ -> exec_machine e n
+  | Send (l, f) -> transfer e ~send:true l None f n
+  | Receive (l, h, f) -> transfer e ~send:false l h f n
+  | _ -> invalid_arg "not a step"
+
+(* [mark]: name the step's start; [from]: the anchor's cycle, its end is
+   [t] after it (proto.mli Anchors). *)
+and exec_hold e n t mark from =
+  run e (C.setup n) ignore;
+  timed_begin e;
+  e.grid <- None;
+  let s = now e in
+  Option.iter (fun (m : Ir.anchor) -> Hashtbl.replace e.marks m.anc_id s) mark;
+  let len = cycles e ~floor:1 t in
+  let last = match from with Some b -> b + len - 1 | None -> s + len - 1 in
+  if last < s then violation "hold ~from: starts %d cycles after its end (the run before took too long)" (s - last);
+  while now e < last do
+    tick e;
+    cut_point e
+  done;
+  timed_end e;
+  Next
+
+and exec_wait e n c timeout elapsed el mark from =
       run e (C.setup n) ignore;
       timed_begin e;
       e.grid <- None;
       load_stables e c;
       let s = now e in
+      Option.iter (fun (m : Ir.anchor) -> Hashtbl.replace e.marks m.anc_id s) mark;
       let tmo = Option.map (cycles e ~floor:1) timeout in
+      let tmo_end = Option.map (fun k -> match from with Some b -> b + k - 1 | None -> s + k - 1) tmo in
+      (match tmo_end with
+      | Some l when l < s -> violation "wait ~from: its timeout was %d cycles before it starts (the run before took too long)" (s - l)
+      | _ -> ());
       let rec go prev =
         let v = cond e c in
         if (now e = s && v) || (now e > s && prev) then `Cond
         else
-          match tmo with
-          | Some k when now e >= s + k - 1 -> `Timeout
+          match tmo_end with
+          | Some l when now e >= l -> `Timeout
           | _ ->
               tick e;
               cut_point e;
@@ -1357,6 +1470,9 @@ and exec e (n : Ir.node) : flow =
         elapsed;
       timed_end e;
       if r = `Timeout then exec_list e el else Next
+
+and exec_machine e n =
+  match n with
   | Machine { start; states; on } ->
       run e (List.fold_left (fun k (c, _) -> k + C.timer_ops c) 0 on) (fun () -> List.iter (fun (c, _) -> load_stables e c) on);
       let uid = Oo.id (object end) in
@@ -1372,12 +1488,11 @@ and exec e (n : Ir.node) : flow =
       in
       Fun.protect ~finally:(fun () -> disarm e entries) (fun () -> guarded start);
       Next
-  | Send (l, f) -> transfer e ~send:true l None f n
-  | Receive (l, h, f) -> transfer e ~send:false l h f n
-  | _ -> invalid_arg "not a step"
+  | _ -> assert false
 
-and transfer e ~send (l : Ir.line) hunt frame n =
+and transfer ?anch e ~send (l : Ir.line) hunt frame n =
   run e (C.setup n) ignore;
+  e.to_mark <- Option.bind anch (fun a -> a.a_mark);
   let cont = match e.grid with Some g -> same_line g.gline l | None -> false in
   let g =
     match e.grid with
@@ -1393,6 +1508,17 @@ and transfer e ~send (l : Ir.line) hunt frame n =
         g
     | _ ->
         timed_begin e;
+        (match anch with
+        | Some { base; a_at = Some (lo, hi); a_else; a_edge; _ } ->
+            let theirs = (not send) && theirs_start l frame ~on_edge:(a_edge <> None) in
+            if (not theirs) && now e > base + hi then
+              violation "%s ~at: starts %d cycles after its window's end (the run before took too long)" (if send then "send" else "receive") (now e - base - hi);
+            while now e < base + lo do
+              tick e;
+              cut_point e
+            done;
+            if theirs then e.first_by <- Some (base + hi, a_else)
+        | _ -> ());
         let level =
           match l.tx, l.rx with
           | Some tx, _ when send -> (
@@ -1416,8 +1542,10 @@ and transfer e ~send (l : Ir.line) hunt frame n =
           hi = now e;
           tx_driven = false;
           mid = now e;
+          on_edge = Option.bind anch (fun a -> a.a_edge);
         }
   in
+  let s_start = now e in
   e.grid <- None;
   let p_bit, p_sample = line_lengths e l in
   let xf =
@@ -1478,6 +1606,8 @@ and transfer e ~send (l : Ir.line) hunt frame n =
     | Event (el, extra) -> `Event (el, extra)
     | Until_end -> `Until
   in
+  e.first_by <- None;
+  Option.iter (fun (m : Ir.anchor) -> Hashtbl.replace e.marks m.anc_id s_start; e.to_mark <- None) e.to_mark;
   (* a receive that ends before its stream ~count (~until during the
      ~hunt, an ~else_ before it) read no words: its count is 0 *)
   if (not send) && not xf.counted then
@@ -1542,6 +1672,9 @@ let rest_all e =
 
 let run_transaction e (tr : Ir.transaction) () =
   e.ec_base <- now e;
+  Hashtbl.reset e.marks;
+  e.to_mark <- None;
+  e.first_by <- None;
   e.stop_req <- false;
   let st =
     match exec_list e tr.body with
@@ -1645,7 +1778,7 @@ let rec node_exprs (n : Ir.node) : Ir.expr list =
   | Feed { acc; over } -> acc.reg :: l over
   | Acc_check { acc; ok; else_ } -> (acc.reg :: Option.to_list ok) @ l (Option.value else_ ~default:[])
   | Park c -> [ c ]
-  | Timed { step; on_edge; at; _ } -> Option.to_list on_edge @ (match at with Some (a, b) -> time a @ time b | None -> []) @ node_exprs step
+  | Timed { step; on_edge; at; else_; _ } -> Option.to_list on_edge @ (match at with Some (a, b) -> time a @ time b | None -> []) @ node_exprs step @ l else_
   | Peek (_, d, i) -> [ d; i ]
   | Commit _ -> []
   | Repeat { count; index; body } -> (count :: Option.to_list index) @ l body
@@ -1672,6 +1805,7 @@ let node_subs l (n : Ir.node) =
   | Receive (_, h, f) -> l f @ (match h with Some { else_; _ } -> l else_ | None -> [])
   | Wait (_, _, _, el) -> l el
   | Machine { states; _ } -> List.concat_map (fun (_, b) -> l b) states
+  | Timed { step; else_; _ } -> l [ step ] @ l else_
   | _ -> [])
   @ l (sub_items n)
 
@@ -1769,14 +1903,32 @@ let make_engine chip (inst : Ir.instance) =
       grid = None;
       takes = [];
       until = None;
+      marks = Hashtbl.create 4;
+      to_mark = None;
+      first_by = None;
+      gaps =
+        List.filter_map
+          (fun ((p : Ir.pin), _) -> match (p.min_gap, p.kind) with Some g, (Input | Open_drain | Inout) -> Some (p.pin_id, g, ref min_int) | _ -> None)
+          inst.pins;
     }
   in
   List.iter (fun ch -> ignore (fifo e ch)) (List.concat_map node_chans body);
   rest_all e;
   e
 
-let create (prog : Ir.program) =
-  let t = { prog; engines = [||]; now = 0; hist = Bytes.make (3 * ring) '\000'; hist_len = 0; cur = [||]; conflicts = Array.make pins false; drv = Array.make pins [] } in
+(* JS_ASIC_JITTER=seed:extra, when [create] has no ~jitter *)
+let env_jitter () =
+  match Sys.getenv_opt "JS_ASIC_JITTER" with
+  | None | Some "" -> None
+  | Some v -> (
+      match String.split_on_char ':' v with
+      | [ a; b ] -> (try Some (int_of_string a, int_of_string b) with _ -> invalid_arg ("JS_ASIC_JITTER=" ^ v ^ ": seed:extra"))
+      | _ -> invalid_arg ("JS_ASIC_JITTER=" ^ v ^ ": seed:extra"))
+
+let create ?jitter (prog : Ir.program) =
+  let jitter = match jitter with Some j -> Some j | None -> env_jitter () in
+  let jitter = Option.map (fun (seed, x) -> (Random.State.make [| seed |], x)) jitter in
+  let t = { prog; engines = [||]; now = 0; hist = Bytes.make (3 * ring) '\000'; hist_len = 0; cur = [||]; conflicts = Array.make pins false; drv = Array.make pins []; jitter } in
   t.engines <- Array.of_list (List.map (make_engine t) prog.instances);
   t.drv <- Array.init pins (find_drivers t);
   t.cur <- compute_outputs t;

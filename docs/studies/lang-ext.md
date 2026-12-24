@@ -93,3 +93,5 @@ as starting high (it read it as low).
 ## Lowering (barrel ISA): plans for a later job
 
 (filled in per construct)
+
+- F1: docs/studies/lang-ext-timing.md

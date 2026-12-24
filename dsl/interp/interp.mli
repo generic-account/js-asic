@@ -26,7 +26,19 @@ exception Unsupported of string
     and the other build checks are not re-checked (the checker rejects
     what breaks them). *)
 
-val create : Ir.program -> t
+exception Timing_violation of string
+(** A step that the run before made late: an anchored step past its time
+    (proto.mli Anchors), a transfer continuing a bit grid whose first bit
+    is late (Lines: due), or an input's edges closer than its [~min_gap].
+    At engine costs the checker rules the first two out; under [~jitter]
+    they show a program that is right only at those costs. *)
+
+val create : ?jitter:int * int -> Ir.program -> t
+(** [~jitter:(seed, extra)] (default: the environment's
+    JS_ASIC_JITTER=seed:extra, else none): every run step takes its
+    checker cost plus a random 0..extra cycles, as a target whose runs
+    differ would (proto.mli Time). *)
+
 val pins : int (** 24 *)
 
 val index : Ir.phys -> int

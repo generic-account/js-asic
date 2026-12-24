@@ -303,7 +303,7 @@ let arms = function
   | Raw { else_ = Some l; _ } | Sym { else_ = Some l; _ } -> [ l ]
   | Acc_check { else_ = Some l; _ } -> [ l ]
   | Feed { over; _ } -> [ over ]
-  | Timed { step; _ } -> [ [ step ] ]
+  | Timed { step; else_; _ } -> [ [ step ]; else_ ]
   | Repeat { body; _ } -> [ body ]
   | _ -> []
 
@@ -326,6 +326,39 @@ let rec gotos = function Goto s -> [ s ] | Machine _ -> [] | n -> List.concat_ma
 let rec node_chans n =
   (match n with Pop (ch, _) | Push (ch, _) -> [ ch ] | Stream { ch; into; _ } -> ch :: Option.to_list into | _ -> [])
   @ List.concat_map node_chans (inside n)
+
+(* [n] with every anchoring unwrapped: the bare timed steps, which the
+   checks and costs of version 1 see (a Timed step costs as its step; its
+   own rules are [anchored]'s). *)
+let rec core n =
+  let l = List.map core in
+  let o = Option.map l in
+  match n with
+  | Timed { step; else_ = []; _ } -> core step
+  (* a receive's window ~else_: the step or the else_ steps, as a branch *)
+  | Timed { step; else_; _ } -> Branch (vdd, [ core step ], l else_)
+  | Expect (c, e) -> Expect (c, l e)
+  | Stream r -> Stream { r with else_ = o r.else_ }
+  | Crc r -> Crc { r with over = l r.over }
+  | Stuffed r -> Stuffed { r with over = l r.over; else_ = o r.else_ }
+  | Chars r -> Chars { r with over = l r.over; else_ = o r.else_ }
+  | By_receiver x -> By_receiver (l x)
+  | Monitored { over; else_ } -> Monitored { over = l over; else_ = l else_ }
+  | Arbitration r -> Arbitration { r with over = l r.over }
+  | Raw r -> Raw { r with else_ = o r.else_ }
+  | Sym r -> Sym { r with else_ = o r.else_ }
+  | Feed r -> Feed { r with over = l r.over }
+  | Acc_check r -> Acc_check { r with else_ = o r.else_ }
+  | Branch (c, a, b) -> Branch (c, l a, l b)
+  | Send (ln, f) -> Send (ln, l f)
+  | Receive (ln, h, f) -> Receive (ln, Option.map (fun (h : Ir.hunt) -> { h with else_ = l h.else_ }) h, l f)
+  | Wait (c, t, el, e) -> Wait (c, t, el, l e)
+  | Machine r -> Machine { r with states = List.map (fun (s, b) -> (s, l b)) r.states }
+  | Repeat r -> Repeat { r with body = l r.body }
+  | n -> n
+
+let core_process (p : Ir.process) =
+  { p with transactions = List.map (fun (t : Ir.transaction) -> { t with body = List.map core t.body }) p.transactions }
 
 (* ---------------- Lines ---------------- *)
 
@@ -823,18 +856,30 @@ let previous = { anc_name = "previous"; anc_id = 0 }
 let window lo hi = (lo, hi)
 let exactly t = (t, t)
 
-(* A timed step with its anchoring, if any. *)
-let timed ?mark ?from ?at ?on_edge step =
+(* A timed step with its anchoring, if any (the rules that need the
+   whole transaction are [anchored]'s, at Declare.transaction). *)
+let timed ?mark ?from ?at ?on_edge ?(else_ = []) step =
+  Option.iter
+    (fun (lo, hi) ->
+      let lo = constant "~at: a window's start" lo and hi = constant "~at: a window's end" hi in
+      if lo > hi then err "~at:(window %d %d): its end is before its start (cycles)" lo hi)
+    at;
+  Option.iter (fun c -> watched "receive ~on_edge" c; one_bit "receive ~on_edge" c) on_edge;
+  (match (mark, from) with
+  | Some { anc_id = 0; _ }, _ -> err "~mark:previous: previous is the end of the timed step before; mark a named anchor (let%%anchor)"
+  | _ -> ());
   match (mark, from, at, on_edge, step) with
   | None, None, None, None, _ -> step
-  | _, _, _, _, [ step ] -> [ Timed { step; mark; from; at; on_edge } ]
+  | _, _, _, _, [ step ] -> [ Timed { step; mark; from; at; on_edge; else_ = flat else_ } ]
   | _ -> err "a timed step's anchoring on more than one step"
 
-let send ?mark ?from ?at l f = timed ?mark ?from ?at [ Send (l, frame "send" ~reads:false f) ]
+let send ?mark ?from ?at l f =
+  if from <> None && at = None then err "send ~from: give ~at, the window counted from it";
+  timed ?mark ?from ?at [ Send (l, frame "send" ~reads:false f) ]
 let receive0 ?hunt ?within ?(else_ = []) l f =
   match hunt with
   | None ->
-      if within <> None || else_ <> [] then err "receive ~within and ~else_ need ~hunt";
+      if within <> None || else_ <> [] then err "receive ~within and ~else_ need ~hunt (or ~at, for no start in the window)";
       [ Receive (l, None, frame "receive" ~reads:true f) ]
   | Some pattern ->
       const "receive ~hunt" pattern;
@@ -850,12 +895,23 @@ let receive0 ?hunt ?within ?(else_ = []) l f =
       let f = if flat f = [] then [] else frame "receive" ~reads:true f (* the hunt alone *) in
       [ Receive (l, Some { pattern; within; else_ = flat else_ }, f) ]
 let receive ?mark ?from ?at ?on_edge ?hunt ?within ?else_ l f =
-  timed ?mark ?from ?at ?on_edge (receive0 ?hunt ?within ?else_ l f)
+  if from <> None && at = None then err "receive ~from: give ~at, the window counted from it";
+  match (at, hunt, within) with
+  | Some _, None, _ | Some _, Some _, None ->
+      (* ~else_: no start in the window *)
+      let step = receive0 ?hunt l f in
+      timed ?mark ?from ?at ?on_edge ?else_ step
+  | _ -> timed ?mark ?from ?at ?on_edge (receive0 ?hunt ?within ?else_ l f)
 
 let drive p l = single "drive" p; [ Drive (p, l) ]
-let hold ?mark ?from t = at_least 1 "hold" t; timed ?mark ?from [ Hold t ]
+let hold ?mark ?from t =
+  at_least 1 "hold" t;
+  if from <> None then ignore (constant "hold ~from: its time" t);
+  timed ?mark ?from [ Hold t ]
 
 let rec wait ?mark ?from ?timeout ?else_ ?elapsed c =
+  if from <> None && timeout = None then err "wait ~from: give ~timeout, counted from it";
+  Option.iter (fun t -> if from <> None then ignore (constant "wait ~from: its ~timeout" t)) timeout;
   if mark <> None || from <> None then timed ?mark ?from (wait ?timeout ?else_ ?elapsed c) else
   let else_ = Option.value else_ ~default:[] in
   Option.iter (destinations "wait ~elapsed") elapsed;
@@ -891,7 +947,7 @@ let goto s = [ Goto (index "machine states" s) ]
    every path through [l] takes time or jumps. *)
 let rec instant = function
   | [] -> ([], false)
-  | (Send _ | Receive _ | Hold _ | Wait _ | Pop _ | Fail _) :: _ -> ([], true)
+  | (Send _ | Receive _ | Hold _ | Wait _ | Pop _ | Fail _ | Timed _) :: _ -> ([], true)
   | Goto s :: _ -> ([ s ], true)
   | Machine { states; _ } :: rest ->
       (* it takes time if no state of it can end it at once *)
@@ -930,6 +986,7 @@ let rec ending_ons l =
   | (Machine { on; states; _ } as m) :: _ -> (if on <> [] then [ m ] else []) @ List.concat_map (fun (_, b) -> ending_ons b) states
   | Branch (_, a, b) :: _ -> ending_ons a @ ending_ons b
   | Wait (_, _, _, e) :: _ | Receive (_, Some { else_ = e; _ }, _) :: _ -> ending_ons e
+  | Timed { step; else_; _ } :: _ -> ending_ons [ step ] @ ending_ons else_
   | _ -> []
 
 (* A machine with an ~on that starts as soon as it (one built alike: the
@@ -1382,6 +1439,11 @@ let rec runs ?(seen = []) ?(fb = []) ((states, outer) as ctx) cost drove steps =
       let run, step = cost in
       let run = List.fold_left (fun k (c, _) -> k + timer_ops c) run on in
       runs ~seen:[ start ] ~fb (inner, (states, rest, seen) :: outer) (run, step) drove (List.assoc start inner)
+  | (Timed { step; _ } as t) :: _ ->
+      (* as its step; [anchored_run] checks its window *)
+      List.map
+        (fun (c, d, next) -> (c, d, match next with Some n when n == step -> Some t | n -> n))
+        (runs ~seen ~fb ctx cost drove [ step ])
   | ((Send _ | Receive _ | Hold _ | Wait _) as t) :: _ ->
       let cost = add (setup t) cost in
       (match t with Send (_, f) -> ignore (List.fold_left (fun fb ch -> fb_take fb ch (fst cost)) fb (first_takes f)) | _ -> ());
@@ -1558,6 +1620,71 @@ let took_start c next =
         (show c) p.pin_name
   | _ -> ()
 
+(* ---------------- lang-ext F1: the anchoring rules ---------------- *)
+
+let bare = function Timed { step; _ } -> step | n -> n
+
+let anchor_name (a : Ir.anchor) = if a.anc_id = 0 then "previous" else a.anc_name
+
+(* A run of [r] cycles (its next step's setup included) ending at an
+   anchored step: its start is at least [r] after the anchor (exactly, from
+   previous), so a run that alone passes the window is late. *)
+let anchored_run r next =
+  match next with
+  | Some (Timed { step; from; at; _ }) -> (
+      let a = anchor_name (Option.value from ~default:previous) in
+      let late what limit =
+        err "%s ~from:%s: the run before it takes %d cycles (engine costs) and the step must start by %d cycles after the anchor; move work out of the run or widen the window"
+          what a r limit
+      in
+      (match at with
+      | Some (_, hi) ->
+          let hi = Option.value (minimum hi) ~default:0 in
+          if r > hi then late (match step with Send _ -> "send ~at" | _ -> "receive ~at") hi
+      | None -> ());
+      match (from, step) with
+      | Some _, Hold t -> (match minimum t with Some t when r >= t -> late "hold" (t - 1) | _ -> ())
+      | Some _, Wait (_, Some t, _, _) -> (match minimum t with Some t when r >= t -> late "wait ~timeout" (t - 1) | _ -> ())
+      | _ -> ())
+  | _ -> ()
+
+(* ~at and ~on_edge place a fresh grid: a transfer that would continue
+   the one before's (same line, only a run between) is a build error. *)
+let fresh_needed x next =
+  match (x, next) with
+  | (Send (a, _) | Receive (a, _, _)), Some (Timed { step = Send (b, _) | Receive (b, _, _); at; on_edge; _ })
+    when same_line a b && (at <> None || on_edge <> None) ->
+      err "%s: a transfer that continues the bit grid of the one before (same line, only a run between) is already placed; ~at and ~on_edge are for a fresh one (put a timed step between, or drop them)"
+        (if at <> None then "~at" else "~on_edge")
+  | _ -> ()
+
+(* The pins whose edges can end a wait on [c] (not inside a [stable]). *)
+let rec edge_pins (c : Ir.expr) =
+  match c.e with
+  | Rises p | Falls p -> [ p ]
+  | Op (_, l) -> List.concat_map edge_pins l
+  | _ -> []
+
+(* proto.mli min_gap: after a wait that can end on an edge of a pin with a
+   ~min_gap, the run to the next wait on that pin's edges must fit in the
+   gap, or the edge after may come before that wait watches. *)
+let gap_kept c paths =
+  List.iter
+    (fun (p : Ir.pin) ->
+      match p.min_gap with
+      | None -> ()
+      | Some g ->
+          List.iter
+            (fun ((r, _), _, next) ->
+              match Option.map bare next with
+              | Some (Wait (c', _, _, _)) when List.exists (fun (q : Ir.pin) -> q.pin_id = p.pin_id) (edge_pins c') ->
+                  if r + 1 >= g then
+                    err "wait on an edge of %s (~min_gap %d cycles): the run to the next wait on its edges takes %d cycles, and the wait acts 1 after; the next edge may come first (move work out of the loop, or keep it within %d)"
+                      p.pin_name g r (g - 2)
+              | _ -> ())
+            paths)
+    (List.sort_uniq compare (edge_pins c))
+
 (* The longest run of steps between two timed steps, and the costliest
    step; a build error where a transfer continuing a grid would start
    late. *)
@@ -1569,7 +1696,9 @@ let longest body =
     List.iter
       (fun (((r, _), drove, next) as path) ->
         count path;
-        grid x r drove next)
+        anchored_run r next;
+        fresh_needed x next;
+        grid x r drove (Option.map bare next))
       (runs ~fb ctx (start, start) [] l)
   in
   (* a frame's trailing work delays the run after it (a sender that may
@@ -1586,6 +1715,8 @@ let longest body =
     | [] -> ()
     | x :: rest ->
         let k' = rest @ k in
+        let original = x in
+        let x = bare x in
         (* after a transfer: the steps that follow, or an item's ~else_ *)
         let transfer f =
           let sending = match x with Send _ -> true | _ -> false in
@@ -1598,7 +1729,8 @@ let longest body =
         | Receive (_, Some { else_ = e; _ }, f) -> transfer f; from ctx x (e @ k'); visit ctx k' e
         | Hold _ -> from ctx x k'
         | Wait (c, _, _, e) ->
-            List.iter (fun (_, _, next) -> took_start c next) (runs ctx (0, 0) [] k');
+            List.iter (fun (_, _, next) -> took_start c (Option.map bare next)) (runs ctx (0, 0) [] k');
+            gap_kept c (runs ctx (0, 0) [] k');
             from ctx x k'; from ctx x (e @ k'); visit ctx k' e
         | Branch (_, a, b) -> visit ctx k' a; visit ctx k' b
         | Machine { states = inner; on; _ } ->
@@ -1607,13 +1739,116 @@ let longest body =
             (* a state an ~on goes to starts a run too (it cuts off any transfer,
                or a run whose last word may access a FIFO) *)
             let cut = taken (List.concat_map (fun (_, b) -> List.concat_map node_chans b) inner) in
-            List.iter (fun (_, s) -> List.iter count (runs ~seen:[ s ] ~fb:cut ctx' (0, 0) [] (List.assoc s inner))) on
+            List.iter (fun (_, s) -> List.iter (fun ((((r, _), _, next)) as p) -> count p; anchored_run r next) (runs ~seen:[ s ] ~fb:cut ctx' (0, 0) [] (List.assoc s inner))) on
         | _ -> ());
+        (match original with Timed { else_; _ } -> from ctx x (else_ @ k'); visit ctx k' else_ | _ -> ());
         visit ctx k rest
   in
-  List.iter count (runs ([], []) (0, 0) [] body);
+  List.iter (fun (((r, _), _, next) as p) -> count p; anchored_run r next) (runs ([], []) (0, 0) [] body);
   visit ([], []) [] body;
   (!run, !step)
+
+(* Whether a receive's first bit is started by the other side (it waits
+   for it): a chars start bit, ~on_edge, a Manchester middle, a symbol, the
+   other side's clock. Else this side times its grid. *)
+let theirs_start (l : line) f ~on_edge =
+  match l.timing with
+  | Period _ -> on_edge || starts_chars f || l.coding = Manchester
+  | Pulses _ | Symbols _ | Clocked_by _ -> true
+  | Clocked _ -> false
+
+(* The per-step rules of an anchoring, and that every ~from names an anchor
+   marked earlier on every path to it (the anchors are the transaction's:
+   each [Some ids] is those marked on every path so far, None: no path
+   falls through). *)
+let anchored body =
+  let inter a b = List.filter (fun x -> List.mem x b) a in
+  let join (f1, j1) (f2, j2) =
+    ((match (f1, f2) with Some a, Some b -> Some (inter a b) | Some a, None | None, Some a -> Some a | None, None -> None), j1 @ j2)
+  in
+  let rec elses_of items =
+    List.concat_map
+      (fun n ->
+        (match n with
+        | Expect (_, e) | Monitored { else_ = e; _ } -> [ e ]
+        | Stream { else_ = Some e; _ } | Stuffed { else_ = Some e; _ } | Chars { else_ = Some e; _ } | Raw { else_ = Some e; _ }
+        | Sym { else_ = Some e; _ } | Acc_check { else_ = Some e; _ } ->
+            [ e ]
+        | _ -> [])
+        @ elses_of (sub_items n))
+      items
+  in
+  let rec seq avail = function
+    | [] -> (Some avail, [])
+    | n :: rest -> (
+        let f, j = node avail n in
+        match f with None -> (None, j) | Some a -> let f', j' = seq a rest in (f', j @ j'))
+  and alts avail ls = List.fold_left (fun acc l -> join acc (seq avail l)) (Some avail, []) ls
+  and node avail n =
+    match n with
+    | Goto s -> (None, [ (s, avail) ])
+    | Fail _ -> (None, [])
+    | Timed { step; mark; from; at; on_edge; else_ } ->
+        rules step ~at ~on_edge ~else_;
+        (match from with
+        | Some a when a.anc_id <> 0 && not (List.mem a.anc_id avail) ->
+            err "~from:%s: %s is not marked on every path before this step (mark it with ~mark on a timed step before, in this transaction)" a.anc_name a.anc_name
+        | _ -> ());
+        let f, j = node avail step in
+        let f = Option.map (fun a -> match mark with Some m when not (List.mem m.anc_id a) -> m.anc_id :: a | _ -> a) f in
+        if else_ = [] then (f, j) else join (f, j) (seq avail else_)
+    | Branch (_, a, b) -> join (seq avail a) (seq avail b)
+    | Wait (_, _, _, el) -> alts avail [ el ]
+    | Receive (_, h, f) -> alts avail ((match h with Some h -> [ h.else_ ] | None -> []) @ elses_of f)
+    | Send (_, f) -> alts avail (elses_of f)
+    | Repeat { body; _ } -> alts avail [ body ]
+    | Machine { start; states; on } ->
+        let ins = Hashtbl.create 8 in
+        let set s a =
+          match Hashtbl.find_opt ins s with
+          | Some b when List.length (inter b a) = List.length b -> false
+          | Some b -> Hashtbl.replace ins s (inter b a); true
+          | None -> Hashtbl.replace ins s a; true
+        in
+        ignore (set start avail);
+        List.iter (fun (_, s) -> ignore (set s avail)) on;
+        let fall = ref None in
+        let changed = ref true in
+        while !changed do
+          changed.contents <- false;
+          fall.contents <- None;
+          List.iter
+            (fun (s, b) ->
+              match Hashtbl.find_opt ins s with
+              | None -> ()
+              | Some a ->
+                  let f, j = seq a b in
+                  fall.contents <- fst (join (!fall, []) (f, []));
+                  List.iter (fun (t, a') -> if set t a' then changed.contents <- true) j)
+            states
+        done;
+        (!fall, [])
+    | _ -> (Some avail, [])
+  and rules step ~at ~on_edge ~else_ =
+    match step with
+    | Receive (l, h, f) ->
+        let theirs = theirs_start l f ~on_edge:(on_edge <> None) in
+        Option.iter
+          (fun _ ->
+            (match l.timing with
+            | Period _ when l.coding <> Manchester -> ()
+            | _ -> err "receive ~on_edge: on a Timing.period line (not Manchester: it takes its own first transition)");
+            if starts_chars f then err "receive ~on_edge: a chars start bit syncs the grid already; drop ~on_edge";
+            if h <> None then err "receive ~on_edge with ~hunt: the hunt reads from the start; drop one")
+          on_edge;
+        if at <> None && h = None then
+          if theirs && else_ = [] then
+            err "receive ~at: its first bit is the other side's (it waits for it); give ~else_, for none in the window"
+          else if (not theirs) && else_ <> [] then
+            err "receive ~at ~else_: this side times the grid, so its first bit is always in the window; drop ~else_"
+    | _ -> ()
+  in
+  ignore (seq [] body)
 
 (* ---------------- Checking a process ---------------- *)
 
@@ -2328,6 +2563,7 @@ let rec check u c n =
         check_temps ("push " ^ show x) x (if x.width = 1 then (0, 1) else (1, 0)) (0, 0)
 
 let uses_of (p : process) =
+  let p = core_process p in
   let u = { pins = []; reads = []; regs = []; chans = []; errors = 0; fails = Errors.empty; timers = []; steps = []; elapsed = 0; slots = []; ons = []; lines = []; crcs = [];
             thresholds = []; lengths = []; own = []; contexts = []; scope = None } in
   List.iter
@@ -2388,6 +2624,7 @@ let registers u =
 (* The distinct sets of armed ~on entries (isa.ml's set table): those of
    the machines with ~on around a step, the empty one included. *)
 let armed_sets (p : process) =
+  let p = core_process p in
   let sets = ref [ [] ] in
   let rec go chain n =
     match n with
@@ -2790,6 +3027,7 @@ type wtok = {
 }
 
 let program_words ?(share = true) (p : process) =
+  let p = core_process p in
   let opt f = Option.fold ~none:0 ~some:f in
   let line_ops (l : line) = List.fold_left (fun k t -> k + time_ops t) 0 (timing_times l.timing) in
   (* the cycles to work out a frame's first bit are a step of their own: a
@@ -3065,6 +3303,12 @@ let program_words ?(share = true) (p : process) =
 (* A process's needs, in an engine class's terms (named for the process). *)
 type needs = Chip.engine_class
 
+(* The named anchors a process marks: each a register word holding the
+   time it was marked (the engine's step timer, copied as the step starts). *)
+let marks (p : process) =
+  let rec go n = (match n with Timed { mark = Some m; _ } -> [ m.anc_id ] | _ -> []) @ List.concat_map go (inside n) in
+  List.length (List.sort_uniq compare (List.concat_map (fun (t : transaction) -> List.concat_map go t.body) p.transactions))
+
 let needs (p : process) : needs =
   let u = uses_of p in
   let words, flags = registers u in
@@ -3074,7 +3318,7 @@ let needs (p : process) : needs =
   {
     Chip.name = p.p_name;
     count = 1;
-    rf_words = words + Chip.temps + List.fold_left (fun s x -> s + chunks (width x)) 0 u.own;
+    rf_words = words + Chip.temps + List.fold_left (fun s x -> s + chunks (width x)) 0 u.own + marks p;
     flags = flags + Chip.flag_temps;
     stables = List.length u.timers;
     stable_bits = most stable u.timers;
@@ -3527,6 +3771,7 @@ module Declare = struct
   let transaction name body =
     let body = flat body in
     restarts body;
+    anchored body;
     ignore (longest body);
     { t_name = name; body }
 
@@ -3542,6 +3787,36 @@ module Declare = struct
 end
 
 let ir p = p
+
+(* proto.mli lint *)
+let lint (p : program) =
+  let found = ref [] in
+  let rec list what prev = function
+    | [] -> ()
+    | n :: rest ->
+        let prev' =
+          match n with
+          | Timed { step = Receive _ | Send _; _ } -> None (* placed *)
+          | Receive ((l : line), None, f) ->
+              let cont = match prev with Some (l' : line) -> same_line l l' | None -> false in
+              (match l.timing with
+              | Period { resync = None; _ } when (not cont) && l.coding <> Manchester && not (starts_chars f) ->
+                  found.contents <- Printf.sprintf "%s: a fresh receive on %s timed from the end of the run" what
+                    (match l.rx with Some r -> r.pin_name | None -> "?") :: !found
+              | _ -> ());
+              Some l
+          | Send (l, _) | Receive (l, _, _) -> Some l
+          | Hold _ | Wait _ | Pop _ | Timed _ -> None
+          | _ -> prev
+        in
+        List.iter (list what None) (arms (bare n));
+        list what prev' rest
+  in
+  List.iter
+    (fun (i : instance) ->
+      List.iter (fun (t : transaction) -> list (i.i_name ^ "." ^ t.t_name) None t.body) i.process.transactions)
+    p.instances;
+  List.rev !found
 
 let summary (p : program) =
   let b = Buffer.create 256 in
