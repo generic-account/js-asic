@@ -210,7 +210,7 @@ let run (s : sc) =
     set i.ch_avail (bl (List.init p.channels ~f:(fun c -> cur.(c) < Array.length chw.(c))));
     set i.ch_room (bl (List.init p.channels ~f:(fun c -> s.room c t0)));
     List.iteri i.ch_data ~f:(fun c r -> set r (bits 16 (if cur.(c) < Array.length chw.(c) then chw.(c).(cur.(c)) else 0)));
-    List.iteri i.ch_wb ~f:(fun c r -> set r (bits 4 (Option.value (List.Assoc.find s.wb c ~equal:Int.equal) ~default:7)));
+    List.iteri i.ch_wb ~f:(fun c r -> set r (bits 8 (Option.value (List.Assoc.find s.wb c ~equal:Int.equal) ~default:7)));
     List.iter i.cp ~f:(fun r -> set r (bits 16 0));
     let rd a = if a < p.rf_words then rf.(a) else 0 in
     let settle () =

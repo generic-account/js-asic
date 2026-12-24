@@ -2337,9 +2337,13 @@ let rec xw x : xv =
       let fl = Fl { fresh = true; inv = false; flag = true } in
       if konst va && konst vb then mk 1 fl
       else
-        let r, o = if konst va then (vb, va) else (va, vb) in
+        let (r, rx), o = if konst va then ((vb, b), va) else ((va, a), vb) in
+        (* IMM CMP compares whole words: a low slice of a wider value
+           (not whole words) is moved into a temp first, masked *)
+        let rec narrowed y = match y.e with Op ("~:", [ y ]) -> narrowed y | Select (y, hi, 0) -> hi + 1 < y.width | _ -> false in
+        let mask = if konst o && narrowed rx && width a mod 16 <> 0 then chunks (width a) else 0 in
         let m = mat ~inv_ok:true r (width a) + if konst o then 0 else mat ~inv_ok:true o (width a) in
-        mk ~fold:(not (konst o)) (va.w + vb.w + m + chunks (width a)) fl
+        mk ~fold:(not (konst o)) (va.w + vb.w + m + mask + chunks (width a)) fl
   | Concat l ->
       let rec flat l = List.concat_map (fun p -> match p.e with Concat l -> flat l | _ -> [ p ]) l in
       let l = flat l in
@@ -2440,6 +2444,15 @@ let push_words e =
   | _, Shifted -> v.w + (2 * n)
   | _, Fl { flag = false; _ } -> v.w + 1 + n
   | _ -> v.w + n
+
+(* ... and the NOP words that pad it to its cycles (chunks + [ops]): the
+   compiler pads with DL (at most 7 a word) on its words but the last
+   PUSH (the host sees it in the step's last cycle), then NOPs of up to 8
+   cycles each. *)
+let push_words e =
+  let w = push_words e in
+  let need = chunks e.width + ops e - w - (7 * (w - 1)) in
+  w + if need > 0 then (need + 7) / 8 else 0
 
 (* A sent field's words for its value: none for vars (a DATA each), else
    its ops into registers of its own. *)

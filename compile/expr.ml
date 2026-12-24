@@ -862,6 +862,17 @@ let cond s e = keep_flag s (as_bit s (eval s e))
 let regs s e =
   let v = eval s e in
   let v = whole s v in
+  (* they read whole words: a low slice (its register's bits above it not
+     0) is moved (masked) into a temp first, as for IMM CMP *)
+  let rec narrowed (x : Protodsl.Ir.expr) = match x.e with Select (a, hi, 0) -> hi + 1 < a.width | Op ("~:", [ a ]) -> narrowed a | _ -> false in
+  let v =
+    match v.k with
+    | Regs _ when narrowed e && v.w mod 16 <> 0 ->
+        let g = group s (chunks v.w) in
+        moves s v g;
+        { v with k = Regs { regs = g; off = 0; inv = false } }
+    | _ -> v
+  in
   match keep s v with { k = Regs { regs; _ }; _ } -> regs | _ -> assert false
 
 (* A 1-bit or multi-bit value, for an item that sends it: a flag, a

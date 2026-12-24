@@ -74,10 +74,10 @@ let diag (r : Rtl.t) =
          Printf.sprintf
            "    e%d %s: pc %d word %016Lx [%s]\n\
            \      core: running %d live %d act %d k %d s2 %d cut %d event %d ec %d popst %d hs_wait %d pd %x drive %x/%x set %d push %d finish %d\n\
-           \      bit:  room %d released %d active %d e %d rf_we %d rf_w r%d=%x q_n %d em %d cnt %d d_v %d xopen %d own %x drv_tx %d ck_run %d r_now %d cls %d lost %d%s"
+           \      bit:  room %d released %d active %d e %d ev %d vec %d rf_we %d rf_w r%d=%x q_n %d em %d cnt %d d_v %d xopen %d own %x drv_tx %d ck_run %d r_now %d cls %d lost %d%s"
            k it.name (g "pc") w shown (g "running") (g "live") (g "act") (g "k") (g "s2") (g "cut") (g "event") (g "ec") (g "popst")
            (g "hs_wait") (g "pd") (g "drive_value") (g "drive_enable") (g "set_no") (g "push") (g "finish") (g "room") (g "released")
-           (g "active") (g "e") (g "rf_we") (g "rf_waddr") (g "rf_wdata") (g "bu_q_n") (g "bu_em") (g "bu_cnt") (g "bu_d_v") (g "bu_xopen")
+           (g "active") (g "e") (g "bu_ev") (g "bu_vector") (g "rf_we") (g "rf_waddr") (g "rf_wdata") (g "bu_q_n") (g "bu_em") (g "bu_cnt") (g "bu_d_v") (g "bu_xopen")
            (g "bu_own") (g "bu_drv_tx") (g "bu_ck_run") (g "bu_r_now") (g "bu_cls") (g "bu_lost")
            (String.concat "" (List.mapi (fun c _ -> Printf.sprintf " ch%d %d" c (g (Printf.sprintf "chan%d" c))) it.c.env.chans)
            ^ String.concat ""
@@ -85,14 +85,7 @@ let diag (r : Rtl.t) =
                   (fun n ->
                     let v = g n and fb = Js_asic.Isa.flag_bits it.p in
                     if (v lsr (fb + 1)) land 1 = 1 then Printf.sprintf " %s f%d:=%d" n (v land ((1 lsl fb) - 1)) ((v lsr fb) land 1) else "")
-                  [ "fl0"; "fl1" ])
-           ^
-           let c = g "bu_crc" in
-           (if c land 16 = 16 then Printf.sprintf " crc%s%d" (if c land 8 = 8 then ">" else "<-") ((c lsr 2) land 1) else "")
-           ^ (if c land 2 = 2 then Printf.sprintf " ck_bad(exp %d)" (c land 1) else "")
-           ^ String.concat ""
-               (List.filteri (fun i _ -> (c lsr (5 + i)) land 1 = 1) [ " rd_valid"; " wend"; " s_push"; " s_over" ])
-           ^ if (c lsr 6) land 1 = 1 then Printf.sprintf " room=%x dest=%d" ((c lsr 9) land 255) ((c lsr 17) land 15) else ""))
+                  [ "fl0"; "fl1" ])))
        r.insts)
 
 (* COSIM_GO_ON (debugging): the RTL runs on after the first mismatch, so a
@@ -288,7 +281,7 @@ let clear_conflict t x =
 let result t =
   match t.first, t.note with
   | Some m, _ -> Printf.sprintf "MISMATCH at cycle %d: %s: interp %s, rtl %s" m.cycle m.what m.interp m.rtl
-  | None, "" -> if t.limit_hit then Printf.sprintf "matches (RTL to cycle %d, the limit)" max_cycles else Printf.sprintf "matches (%d cycles, %d RTL pin changes, %d host calls)" (R.cycle t.i) t.edges t.checks
+  | None, "" -> if t.limit_hit then Printf.sprintf "matches (RTL to cycle %d of %d, the limit)" max_cycles (R.cycle t.i) else Printf.sprintf "matches (%d cycles, %d RTL pin changes, %d host calls)" (R.cycle t.i) t.edges t.checks
   | None, n -> n
 
 let () =

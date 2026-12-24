@@ -92,6 +92,9 @@ struct
     let room =
       concat_lsb (List.map2_exn C.to_host counts ~f:(fun th n -> if th then n <>:. 0 else gnd))
     in
+    (* the entry of each slot's cursor word that the bit unit reads *)
+    let entry = wire 4 in
+    let words = List.map words ~f:(fun w -> mux entry (split_lsb ~exact:false ~part_width:16 w)) in
     let o, m =
       B.create_with_monitor
         { B.I.clock
@@ -121,9 +124,10 @@ struct
         ; ch_avail = avail
         ; ch_room = room
         ; ch_data = words
-        ; ch_wb = List.map wb ~f:(fun w -> sel_bottom w 4)
+        ; ch_wb = wb
         }
     in
+    entry <== o.ch_entry;
     let of_bit =
       { Port.Of_bit.room = o.room
       ; continues = o.continues

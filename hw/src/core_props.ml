@@ -202,7 +202,7 @@ let create (i : _ I.t) : _ O.t =
   let after a b = implies (valid &: past a) b in
   (* n = cycles the current word has acted (the props' own count) *)
   let leaves = m.cut |: m.event_now |: m.advance |: ~:(m.live) in
-  let n = reg_fb spec ~width:3 ~f:(fun n -> mux2 leaves (zero 3) (mux2 (m.acting &: (n <>:. 7)) (n +:. 1) n)) in
+  let n = reg_fb spec ~width:3 ~f:(fun n -> mux2 (leaves |: m.x) (zero 3) (mux2 (m.acting &: (n <>:. 7)) (n +:. 1) n)) in
   check (n ==: m.k) (* the core's own count: a strengthening for induction *);
   (* a waiting POP's state only while that POP is current, not acted *)
   let pop_op = Isa.op_code (Pop { d = Reg Zero; ch = 0; j = 0; last = false; wait = false; k = 0; w = 0 }) in

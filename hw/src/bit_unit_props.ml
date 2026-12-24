@@ -118,8 +118,8 @@ let create (i : _ I.t) : _ O.t =
     implies (m.take_pins <>:. 0) ((m.take_pins &: o.pin_own) ==: m.take_pins |: bi.stop)
     &: ((bi.pd_commit &: ~:(m.take_pins) &: o.pin_own) ==:. 0)
   in
-  (* no take without AV *)
-  let take_av = (o.ch_take &: ~:(past (m.take_now &: m.av_eff))) ==:. 0 in
+  (* no take without AV (a stream word's, decided at its first bit) *)
+  let take_av = (o.ch_take &: ~:(past (m.take_now &: m.av_take))) ==:. 0 in
   (* commit only at R *)
   let commit_r =
     implies (o.ch_commit <>:. 0) (bi.finish &: m.q_empty_next &: ~:(o.ev) &: ~:(bi.cut) &: ~:(bi.stop))

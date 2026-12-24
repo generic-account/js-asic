@@ -144,7 +144,8 @@ let record ?checker c ~what ~kind ~expect f =
   (* then NOP words, before the last RUN / IMM word (it ends the step), or
      at the end if there is none *)
   let pads = ref [] in
-  let inf = List.exists (fun (w : cw) -> match w.w.body with I.Run { inf = true; _ } | I.Imm { inf = true; _ } -> true | _ -> false) ws in
+  (* frame work pads are frame work (INF), also with no word of its own *)
+  let inf = kind = Frame_work || List.exists (fun (w : cw) -> match w.w.body with I.Run { inf = true; _ } | I.Imm { inf = true; _ } -> true | _ -> false) ws in
   while !need > 0 do
     let d = min max_dl (!need - 1) in
     pads := { w = nop ~inf ~dl:d I.Seq 0 0; tgt = No; rid; addr = -1; called = false } :: !pads;
@@ -171,9 +172,10 @@ let record ?checker c ~what ~kind ~expect f =
          List.iter (fun p -> push c (W p)) !pads;
          Array.iter (push c) tail
      | None ->
-         (* no word: the pads are the step; the last ends it *)
+         (* no word: the pads are the step; the last ends it (frame work
+            goes on to the items after it) *)
          let l = List.rev !pads in
-         let l = match l with p :: rest -> { p with w = { p.w with head = { p.w.head with nx = I.Next } } } :: rest | [] -> [] in
+         let l = match l with p :: rest when not inf -> { p with w = { p.w with head = { p.w.head with nx = I.Next } } } :: rest | l -> l in
          List.iter (fun p -> push c (W p)) (List.rev l));
   r.words <- List.filter (fun (w : cw) -> w.rid = rid) (words_since c from);
   c.open_rid <- outer;

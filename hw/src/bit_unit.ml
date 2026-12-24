@@ -169,8 +169,8 @@ module Make (C : Config) = struct
         ; drive_enable : 'a [@bits p.pins]
         ; ch_avail : 'a [@bits p.channels] (* a word at the cursor (from_host) *)
         ; ch_room : 'a [@bits p.channels] (* room for a word (to_host) *)
-        ; ch_data : 'a list [@length p.channels] [@bits 16] (* the cursor word *)
-        ; ch_wb : 'a list [@length p.channels] [@bits 4] (* WB (word bits - 1) *)
+        ; ch_data : 'a list [@length p.channels] [@bits 16] (* the cursor word's entry [ch_entry] *)
+        ; ch_wb : 'a list [@length p.channels] [@bits 8] (* WB (word bits - 1) *)
         }
       [@@deriving hardcaml]
     end
@@ -203,6 +203,7 @@ module Make (C : Config) = struct
         ; ch_rewind : 'a [@bits p.channels]
         ; ch_push : 'a [@bits p.channels]
         ; ch_push_data : 'a [@bits 16]
+        ; ch_entry : 'a [@bits 4] (* the entry of a sent stream word read (ch_data) *)
         ; ovf : 'a [@bits p.channels]
         ; unf : 'a [@bits p.channels]
         ; pin_own : 'a [@bits p.pins]
@@ -232,7 +233,7 @@ module Make (C : Config) = struct
     ; comp_rd : Signal.t
     ; comp_su : Signal.t
     ; take_now : Signal.t (* channels: a take decided (strobed next cycle) *)
-    ; av_eff : Signal.t
+    ; av_take : Signal.t (* channels: the AV a take decides on (a stream word's, at its first bit) *)
     ; took : Signal.t
     ; tk_q : Signal.t
     ; q_empty_next : Signal.t
@@ -242,7 +243,6 @@ module Make (C : Config) = struct
     ; em : Signal.t
     ; cnt : Signal.t
     ; lost : Signal.t
-    ; crc_feed : Signal.t (* debug: a CRC op in t (op, send, bit), a CHECK miss, the expected bit *)
     ; xopen : Signal.t
     ; own : Signal.t
     ; tx_lane0 : Signal.t
@@ -538,7 +538,14 @@ module Make (C : Config) = struct
       mux2 d_fl (uresize (bitsel i.flags (uresize d_r fb)) 4) (lanes_of d_src) ^: repeat d_inv 4
     in
     let c_vals = lanes_of (wf k_const ww "value") in
-    let s_take_ok = pick ch_w (bits_lsb av_eff) in
+    (* a stream word of k > 1 entries: entry q / 16 is read at its first
+       bit; the take (AV at the word's first bit decides) strobes at the
+       last entry's, the cursor held till then *)
+    let s_word_begin = e_n ==: uresize wb_k 16 +:. 1 in
+    let s_okq = wire 1 in
+    let s_take_ok = mux2 s_word_begin (pick ch_w (bits_lsb av_eff)) s_okq in
+    let s_entry = select e_q 7 4 in
+    let s_last_entry = mux2 lsbf (s_entry ==: select wb_k 7 4) (s_entry ==:. 0) in
     let s_src = mux2 e_first (mux2 s_take_ok (pick ch_w i.ch_data) (zero 16)) w_word in
     let s_vals = lanes_of s_src in
     (* CRC expected bits *)
@@ -590,7 +597,7 @@ module Make (C : Config) = struct
       mux2 (unit_end &: is_word_kind) (msb_q (uresize wb_k 8))
         (mux2 (unit_end &: is_kind ww k_const) (msb_q (uresize c_len 8)) q_step)
     in
-    let first_after = mux2 (is_kind ww k_data) crosses (is_word_kind &: unit_end) in
+    let first_after = mux2 (is_kind ww k_data) crosses (is_word_kind &: (unit_end |: (is_kind ww k_stream &: crosses))) in
     let w_exh_data = item_end in
     (* a trailing added bit, or a mid-item one *)
     let trail = e_done in
@@ -658,8 +665,15 @@ module Make (C : Config) = struct
     let p_c0 = p_run &: (cnt ==:. 0) &: ~:man_rx in
     let p_to_rest = p_c0 &: after_stop &: xsend &: ~:ready in
     let p_man_take = p_wait &: man_rx &: redge &: (first |: (cnt >=: half +: quart)) in
+    (* a send continuing a receive that ended at its last stop bit (m_wait,
+       seen time, past the sample point): as to_tx below, its first bit
+       changes at the grid's next change less the latency, or at S if that
+       is past (LIN: a response continuing the PID's grid) *)
+    let w_tx = t_per &: s_cyc &: continues &: st_send &: p_wait &: ~:man in
+    let w_late = w_tx &: (uresize cnt (tb + 1) +:. 4 >=: uresize l0_now (tb + 1)) in
     let p_cls =
       (fresh &: ~:p_fresh_wait)
+      |: w_late
       |: (p_c0 &: ~:p_to_rest)
       |: sh_now
       |: (p_wait &: ~:man_rx &: fall)
@@ -679,13 +693,14 @@ module Make (C : Config) = struct
     let p_cnt =
       mux2 (fresh &: p_fresh_wait) (zero tb)
         (mux2 p_cls (ofi tb 1)
+           (mux2 w_tx (c1 +:. 3)
            (mux2 p_run
               (mux2 p_to_rest (zero tb) (p_wrap (mux2 lengthen (pc1 -: dl) (mux2 shorten (pc1 +: ds) pc1))))
-              (mux2 p_wait (mux2 (cnt ==: ones tb) cnt c1) cnt)))
+              (mux2 p_wait (mux2 (cnt ==: ones tb) cnt c1) cnt))))
     in
     let p_em =
       mux2 (fresh &: p_fresh_wait) (ofi 3 m_wait)
-        (mux2 (p_cls &: ~:man_rx) (ofi 3 m_run) (mux2 p_to_rest (ofi 3 m_rest) em))
+        (mux2 ((p_cls &: ~:man_rx) |: w_tx) (ofi 3 m_run) (mux2 p_to_rest (ofi 3 m_rest) em))
     in
     (* clocked (our clock) *)
     let c_edge = lf le "edge" and cki = lf le "cki" and c_hold = uresize (lf le "hold") tb in
@@ -1151,8 +1166,9 @@ module Make (C : Config) = struct
     (* ---------------- streams: takes, commit, rewind ---------------- *)
     part := "streams";
     let s_word_first = cls_data &: (kind_w ==:. k_stream) &: ours_w &: ~:lost_now &: e_first in
-    let take_now = mux2 (s_word_first &: s_take_ok) (binary_to_onehot ch_w |> fun x -> uresize x p.channels) (zero p.channels) in
-    let unf_now = mux2 (s_word_first &: ~:s_take_ok &: ~:str_else_w) (uresize (binary_to_onehot ch_w) p.channels) (zero p.channels) in
+    let take_now = mux2 (s_word_first &: s_last_entry &: s_take_ok) (binary_to_onehot ch_w |> fun x -> uresize x p.channels) (zero p.channels) in
+    let unf_now = mux2 (s_word_first &: s_word_begin &: ~:s_take_ok &: ~:str_else_w) (uresize (binary_to_onehot ch_w) p.channels) (zero p.channels) in
+    s_okq <== reg spec ~enable:(s_word_first &: s_word_begin) s_take_ok;
     let rewind_now = ev |: kill |: ra.loss in
     let commit_now = xopen &: i.finish &: q_empty_next &: ~:rewind_now in
     let all_took = took |: tk_q in
@@ -1245,6 +1261,9 @@ module Make (C : Config) = struct
     (* clocked_by modes 1, 3: tx releases as a step after the transfer
        reaches S2 *)
     let rel_s2 = t_cb &: cb_m13 &: i.s2 &: (q_n ==:. 0) &: ~:tx_has &: ~:kill in
+    (* period, no bit next: tx releases at the change of the bit that
+       would follow, as the sender rests (no change there) *)
+    let rel_p = t_per &: p_to_rest &: ~:d_v &: ~:kill in
     (* clocked (our clock), no bit next: our clock rests at the next bit's
        first edge, tx goes idle at that bit's change, HOLD later (isa.ml 5:
        Release); a bit classified meanwhile takes over *)
@@ -1259,7 +1278,7 @@ module Make (C : Config) = struct
       Array.mapi txl ~f:(fun j r ->
         let lane_on = lnk >:. j in
         let v_ours = if j = 0 then tx0_ours else lv_code (bit tx_bit_src.vals j) in
-        mux2 ((txc &: (~:tx_has |: ~:(tx_bit_src.ours) |: ~:lane_on)) |: rel_s2 |: crel_fire) idle_c
+        mux2 ((txc &: (~:tx_has |: ~:(tx_bit_src.ours) |: ~:lane_on)) |: rel_s2 |: rel_p |: crel_fire) idle_c
           (mux2 tx_ours v_ours (if j = 0 then mux2 mid (lv_code (lsb dq.vals)) r else r)))
     in
     Array.iteri txl ~f:(fun j r -> r <-- mux2 kill idle_c txl_now.(j));
@@ -1267,7 +1286,7 @@ module Make (C : Config) = struct
        its first level), so it releases at the symbol's end, as the
        interpreter's (1-Wire: the transaction ends after the last slot) *)
     let pu_answer = t_pul &: xsend_now &: tx_en &: tx_has &: ~:lost in
-    drv_tx <-- mux2 (kill |: rel_s2) gnd (mux2 txc (tx_ours |: pu_answer) (mux2 (t_pul &: (em ==:. m_rest) &: ~:ready &: ~:(d_v &: dq.ours)) gnd drv_tx));
+    drv_tx <-- mux2 (kill |: rel_s2 |: rel_p) gnd (mux2 txc (tx_ours |: pu_answer) (mux2 (t_pul &: (em ==:. m_rest) &: ~:ready &: ~:(d_v &: dq.ours)) gnd drv_tx));
     (* pulses: tx follows the symbol *)
     psym <-- mux2 (pu_cls &: cls_w) (lsb wout.vals) (mux2 (ra.rv &: t_pul &: ~:(rdd.ours)) (lsb ra.fv) psym);
     pours <-- mux2 (pu_cls &: cls_w) wout.ours pours;
@@ -1276,7 +1295,10 @@ module Make (C : Config) = struct
                (mux2 (ra.rv &: t_pul &: ~:(rdd.ours)) (tot_of (lsb ra.fv)) ptot);
     let pu_pos = mux2 pu_cls (zero 21) pc21 in
     let pu_sym1 = mux2 pu_cls (lsb wout.vals) psym and pu_ours = mux2 pu_cls wout.ours pours in
-    let pu_on = mux2 pu_cls cls_w ((pu_run |: pu_wait) &: (pc21 <: ptot) &: (pours |: pu_send)) in
+    (* a reader's symbol (not ours, not a slot we start) leaves tx idle,
+       from its first cycle on (CEC: a follower's EOM after a lost
+       arbitration) *)
+    let pu_on = mux2 pu_cls (cls_w &: (wout.ours |: pu_send)) ((pu_run |: pu_wait) &: (pc21 <: ptot) &: (pours |: pu_send)) in
     let pu_tx =
       mux2 pu_on
         (mux2 pu_ours
@@ -1297,13 +1319,22 @@ module Make (C : Config) = struct
     hc <-- mux2 kill (zero 16) (mux2 t_cb cb_hc hc);
     rsy <-- mux2 cls gnd (rsy |: lengthen |: shorten);
     first <-- mux2 fresh vdd (mux2 cls gnd first);
-    took_b <-- mux2 cls vdd (mux2 rp gnd took_b);
+    (* a fresh START begins with no bit taken (a Manchester reader waits
+       for its first middle; one left over from the transfer before would
+       read a quarter bit after S) *)
+    took_b <-- mux2 cls vdd (mux2 (rp |: fresh) gnd took_b);
     prev_rx <-- rxl;
     prev_ck <-- ckl;
     (* ---------------- pins ---------------- *)
     part := "pins";
     let take_tx j = tx_ours &: (lnk >:. j) in
     let take_ck = cls &: t_clk in
+    (* the line before's tx releases HOLD after our clock rests; a fresh
+       START on another line may act in that cycle (the release lets it):
+       those pins go to that line's idle then *)
+    let le_q = line_of ln_q in
+    let txq_en, txq_pin = pin_of le_q "tx" and lnk_q = uresize (lf le_q "ln") 3 +:. 1 and idle_q = lf le_q "idle" in
+    let sw_rel = ~:kill &: crel_p &: (crel_c ==:. 0) &: s_now &: (word_line <>: ln_q) in
     let pins =
       List.init p.pins ~f:(fun k ->
         let lane = List.init 4 ~f:(fun j -> tx_en &: (tx_pin +:. j ==:. k) &: (lnk >:. j)) in
@@ -1321,8 +1352,10 @@ module Make (C : Config) = struct
            level it was left at (its IDLE after the release) until PD commits *)
         let in_line = is_tx |: is_ck in
         let last_v = wire 1 and last_e = wire 1 in
-        let value = mux2 in_line (code ==:. 1) last_v in
-        let enable = mux2 in_line ((code ==:. 0) |: ((code ==:. 1) &: ~:od)) last_e in
+        let was_tx = txq_en &: any (List.init 4 ~f:(fun j -> (txq_pin +:. j ==:. k) &: (lnk_q >:. j))) in
+        let code = mux2 in_line code (mux2 (sw_rel &: was_tx) idle_q (ofi 2 3)) in
+        let value = mux2 (in_line |: (code <>:. 3)) (code ==:. 1) last_v in
+        let enable = mux2 (in_line |: (code <>:. 3)) ((code ==:. 0) |: ((code ==:. 1) &: ~:od)) last_e in
         last_v <-- value;
         last_e <-- enable;
         (own_now, value, enable, take))
@@ -1337,7 +1370,6 @@ module Make (C : Config) = struct
        pushed in t: that START does not change whether the transfer before
        let go of its pins, and the core needs [released] to let it act (on
        the new line [released] would depend on the push it allows) *)
-    let le_q = line_of ln_q in
     let tim_q = lf le_q "tim" in
     let ck_q = lf le_q "ck" in
     let c_sync_q = c_p2 &: pin_at i.pin_od ck_q &: ~:(lf le_q "edge") &: ~:(pin_at i.pin_level ck_q) &: (cnt >=:. 1) in
@@ -1374,6 +1406,7 @@ module Make (C : Config) = struct
       ; fl1_addr
       ; fl1_data
       ; ch_take = tk_q
+      ; ch_entry = s_entry
       ; ch_commit
       ; ch_rewind
       ; ch_push
@@ -1397,8 +1430,9 @@ module Make (C : Config) = struct
         ; (* a pending bit belongs to an open transfer *)
           implies d_v xopen
         ; (* an ours bit pending is on tx, but in our clock's phase 1 before
-             the hold point *)
-          implies (d_v &: dq.ours &: ~:drv_tx) (t_clk &: (em ==:. m_run) &: (c_hold <>:. 0) &: (cnt <=: c_hold))
+             the hold point (or waiting for an OD phase 1 to be seen high) *)
+          implies (d_v &: dq.ours &: ~:drv_tx)
+            (t_clk &: ((em ==:. m_run) |: (em ==:. m_wait)) &: (c_hold <>:. 0) &: (cnt <=: c_hold))
         ]
     in
     let m =
@@ -1418,7 +1452,9 @@ module Make (C : Config) = struct
       ; comp_rd = n "comp_rd" comp_rd
       ; comp_su = n "comp_su" comp_su
       ; take_now
-      ; av_eff
+      ; av_take =
+          (let w1 = uresize (binary_to_onehot ch_w) p.channels in
+           (av_eff &: ~:w1) |: mux2 s_take_ok w1 (zero p.channels))
       ; took
       ; tk_q
       ; q_empty_next
@@ -1428,7 +1464,6 @@ module Make (C : Config) = struct
       ; em = n "em" em
       ; cnt = n "cnt" cnt
       ; lost
-      ; crc_feed = concat_msb [ uresize ra.s_dest 4; uresize i.ch_room 8; ra.s_over; ra.s_push; ra.wend; rd_valid; op_v; op_send; op_bit; ck_bad; crc_exp.:(0) ]
       ; xopen = n "xopen" xopen
       ; own
       ; tx_lane0 = txl.(0)

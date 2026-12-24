@@ -102,7 +102,7 @@ module Make (C : Config) = struct
       ; ovf : 'a [@bits p.channels]
       ; unf : 'a [@bits p.channels]
       ; chan : 'a Port.Of_chan.t [@rtlprefix "chan_"]
-      ; words : 'a list [@length p.channels] [@bits 16] (* each slot's cursor word, entry 0 *)
+      ; words : 'a list [@length p.channels] [@bits Bit_port.data_bits] (* each slot's cursor word *)
       ; wb : 'a list [@length p.channels] [@bits 8] (* each slot's WB *)
       ; level : 'a list [@length p.channels] [@bits count_bits] (* whole words held (not an open one) *)
       }
@@ -276,7 +276,7 @@ module Make (C : Config) = struct
     ; ovf = concat_lsb (get (fun (_, _, _, _, o, _, _) -> o))
     ; unf = concat_lsb (get (fun (_, _, _, _, _, u, _) -> u)) |: i.bit.unf
     ; chan = { avail = concat_lsb (get (fun (_, _, a, _, _, _, _) -> a)); data = mux i.bit.ch words }
-    ; words = List.map words ~f:(fun w -> sel_bottom w 16)
+    ; words
     ; wb = get (fun (_, _, _, _, _, _, (w, _)) -> w)
     ; level = get (fun (_, _, _, _, _, _, (_, l)) -> l)
     }

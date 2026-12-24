@@ -77,6 +77,8 @@ module Make (C : Config) = struct
     ; "released", o.released
     ; "active", o.active
     ; "e", o.e
+    ; "bu_ev", o.event
+    ; "bu_vector", o.vector
     ; "rf_we", o.rf_we
     ; "rf_waddr", o.rf_waddr
     ; "rf_wdata", o.rf_wdata
@@ -91,7 +93,6 @@ module Make (C : Config) = struct
     ; "bu_r_now", b.r_now
     ; "bu_cls", b.cls
     ; "bu_lost", b.lost
-    ; "bu_crc", b.crc_feed
     ; "fl0", o.fl0_we @: o.fl0_wdata @: o.fl0_waddr
     ; "fl1", o.fl1_we @: o.fl1_wdata @: o.fl1_waddr
     ]

@@ -191,6 +191,12 @@ let frozen t ops =
           done)
     ops;
   idle_bus t;
+  if List.for_all (function Read _ -> true | _ -> false) ops then (
+    (* reads without the strobe change nothing: S1 = S2, the state is S0 *)
+    Bytes.blit s0 0 t.rt 0 (Bytes.length s0);
+    t.frozen_cycles <- t.frozen_cycles + !ncyc;
+    List.rev !reads)
+  else
   let s1 = Bytes.copy t.rt in
   Bytes.blit s0 0 t.rt 0 (Bytes.length s0);
   for _ = 1 to !ncyc do
