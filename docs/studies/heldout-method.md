@@ -1,0 +1,16 @@
+# Held-out protocol method
+
+Purpose: measure flexibility on protocols the design was not tuned on.
+
+1. **Selection.** Each set is chosen to probe features the design does not model (listed per protocol with the feature it probes), plus a few ordinary protocols as controls.
+2. **Sealing.** The list is kept outside the repository (not in any design job's prompt or files) until it is probed. Its SHA-256 at sealing time is recorded below, so the list can be shown unchanged.
+3. **Probe.** A fresh agent writes each protocol in the DSL from its standard alone, builds it under the default and barrel targets, benches it in the interpreter, and reports: expressible as-is / with workaround / no; checker result; slots; words; speed vs the standard; the missing construct, classified by layer (language/compiler vs ISA vs port). It may not change the language, compiler or hardware.
+4. **After a probe.** The set is spent: its results and sources go into the repository (docs/studies/heldout-N*). Gaps are fixed by general mechanisms only; anything fixed after a probe is reported as fixed-after-seeing. The next claim uses a fresh sealed set.
+5. **Stopping rule.** A fresh set that needs no ISA or port change, only small language tweaks.
+
+Owner decision (2026-12-24): mild contamination (the orchestrator chose the lists) is accepted.
+
+| set | protocols | sealed | probed | list SHA-256 (at sealing) |
+|---|---|---|---|---|
+| 1 | 13 | 2026-12-24 | 2026-12-24 at 647c526 | (not recorded at sealing) |
+| 2 | 16 | 2026-12-24 | 2026-12-24 at 167d9e8 | (not recorded at sealing) |

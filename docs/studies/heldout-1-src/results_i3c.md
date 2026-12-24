@@ -1,0 +1,18 @@
+# I3C SDR controller (MIPI I3C Basic v1.1.1), 12.5 MHz
+
+Files: i3c.ml (controller: private write/read, ENTDAA, IBI), i3c_test.ml (bench against a behavioural I3C target written from the spec).
+
+| variant | expressible | engine checker | barrel checker | slots | words (est / barrel-a) | speed vs standard |
+|---|---|---|---|---|---|---|
+| controller, one forever command-queue transaction | with workaround (2 SDA pins wired together; T-bit line with idle-high clock; never-ending transaction) | pass (std engine, 166 words) | pass | 2 (our clock pauses in the IBI header) | 535 / 338 | PP SCL 5 cycles = 12 MHz (96% of 12.5; 4.8 cycles not whole); OD tHIGH forced to 3 cycles = 50 ns (> 41 ns mixed-bus max) |
+
+Bench (interpreter, behavioural target): ENTDAA assigns 0x08 and returns PID/BCR/DCR; private write of 3 bytes with T = odd parity (0 parity errors); private read of 2 of 4 ended by the controller's Sr in the T bit; IBI with mandatory byte; read of 5 ended by the target's T=0 after 2. All 7 checks pass.
+
+Gaps:
+- G-ODPP (port hardware + language): SDA must switch open-drain <-> push-pull between bits (OD for the 7E arbitration and ACKs, PP for data/T). A pin's kind is fixed per process, a physical pin is one process pin once, and OD+PP drivers on one pin are a build error. Workaround: two chip pins (sda_od, sda_pp) tied on the board; each switch is a fresh transfer (SCL stretched low a few cycles). Port: `od` is a CFG mode bit, writable only while the port is idle, so even one port cannot switch inside a transfer. Smallest fix: a per-item "od" flag in the ITEM command (like tx/keep), and in the language a pin kind `od_pp` with a per-item or per-line `~drive:Open_drain|Push_pull`. The line-coding LUT covers it if its state bit is set per item (oe = ~level | pp). Also used by: SMBus/I2C (no), 1-Wire overdrive strong pull-up (spu pin today), PS/2 (no), UPDI (no); mainly I3C (and I3C HDR-DDR).
+- G-REST (language): a clock we drive rests at its idle level (low for sample:Rise) whenever a transaction ends; an I3C/I2C push-pull bus at rest needs SCL high while bits idle low between transfers. Workaround: one never-ending transaction (command FIFO); `drive scl high` after each STOP. Smallest fix: a separate rest level for a driven clock (`~rest:high`) or let rest keep the last drive. Language-only.
+- G-DRIVE-IN-LAST-BIT (language): a drive after a transfer lands no earlier than its release (the next SCL fall), so the controller cannot drive SDA inside the last bit's SCL high (I3C read abort = Sr in the T bit). Workaround: the T bit is its own 1-bit transfer on a line with `~idle:high`, so SCL stays high after it and the drive lands then. Smallest fix: an item/step "drive at the read" or a frame item for START/STOP conditions. Language-only.
+- G-READBACK (port/pin path): arbitration reads back 3 cycles after our edge (1 out, 2 in) and must be before the next change, so the OD high phase is >= 3 cycles = 50 ns > tHIGH 41 ns for mixed buses. Fix: an unsynchronised (1-flop) read path for readback or a faster clock. Port hardware. LUT: no.
+- G-PIPELINE (engine): the run between write bytes (pop, count) outlasts SCL high (3 cycles), so each byte is a fresh transfer (SCL stretched ~7 cycles/byte, ~85% throughput). Barrel pauses the clock instead (legal).
+- Missing in the language for an I3C target (not required): a [clocked_by] target at 12.5 MHz needs 3 + t_hold < min_period/2 - 1, i.e. >= 10-cycle SCL (6 MHz): the pin round trip.
+- Not attempted: HDR modes, hot-join handling beyond reporting it, CCC catalogue beyond ENTDAA (any broadcast/direct CCC is a private write/read with 7E/addr and is expressible the same way).
