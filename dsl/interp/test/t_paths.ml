@@ -191,6 +191,23 @@ module P = struct
   let%transaction odf_receive = [ receive odf_rx [ field rr ]; push gotf rr ]
   let%process odf_sender = [ odf_send ]
   let%process odf_receiver = [ odf_receive ]
+
+  (* ---- a one-word stream of a byte channel (LSB first) ---- *)
+  let lsb_tx = line ~tx ~bit_order:Lsb_first (Timing.period (cycles 20))
+  let%from_host one_out = bits 8 ~depth:4
+  let%transaction stream_one = [ send lsb_tx [ stream one_out ] ]
+  let%process one_streamer = [ stream_one ]
+
+  (* ---- a send's read-back (~into): SPI mode 0, slow enough for 1 slot ---- *)
+  let%pin s_sck = output and s_mosi = output and s_miso = input
+  let%pin s_cs = inout
+  let slow_spi = line ~tx:s_mosi ~rx:s_miso (Timing.clocked ~sample:Rise s_sck ~t_low:(cycles 40) ~t_high:(cycles 40))
+  let%result rb = bits 8
+
+  let%transaction exchange =
+    [ drive s_cs low; hold (cycles 10); send slow_spi [ field b ~into:rb ]; hold (cycles 10); drive s_cs released; hold (cycles 10) ]
+
+  let%process spi_exchanger = [ exchange ]
 end
 
 (* ---------------- Manchester ---------------- *)
@@ -417,6 +434,69 @@ let monitored () =
   run bn 200;
   check_eq "edges" show_edges [ (41, false); (61, true) ] (edges bn "line")
 
+(* The readback's end (barrel: the OFF that disarms the ~else_ waits for
+   the last bit's read). The line held low from outside all along: 0x01
+   (MSB first) differs only in its last bit, 0xF0 in its first, 0x00
+   nowhere. Each run ends long before cycle 1000, so the bench's start
+   latency (e2e) does not matter. *)
+let monitored_held () =
+  print_endline "monitored: the line held low; a difference in the last bit, the first, none";
+  let case v =
+    let p = program "mon" [ place P.mon_sender P.[ tx => uo 0; rx => ui 0 ] ] in
+    let bn = bench [ p ] [ ("line", [ (0, uo 0); (0, ui 0) ]) ] in
+    let c = chip bn 0 in
+    drive bn "line" (fun _ -> low_);
+    I.write c "mon_sender" "b" (bits 8 v);
+    I.start c "mon_sender" "mon_send";
+    run bn 1000;
+    I.status c "mon_sender"
+  in
+  check_eq "0x01: the last bit differs" show_status (I.Failed 0) (case 0x01);
+  check_eq "0xF0: the first bit differs" show_status (I.Failed 0) (case 0xF0);
+  check_eq "0x00: no difference" show_status I.Done (case 0x00)
+
+(* A stream with no ~words moves one word: one byte of the two the host
+   pushed goes out (8 bits LSB first from S = 0: bit k issued at 20k,
+   wire 20k + 1; the last bit's end at 160), the other stays queued. 0x5A
+   = 0 1 0 1 1 0 1 0 LSB first; idle (released) after. *)
+let stream_one () =
+  print_endline "stream: one word of a byte channel, not a pair";
+  let p = program "one" [ place P.one_streamer P.[ tx => uo 0 ] ] in
+  let bn = bench [ p ] [ ("tx", [ (0, uo 0) ]) ] in
+  let c = chip bn 0 in
+  ignore (I.push c "one_streamer" "one_out" (bits 8 0x5A));
+  ignore (I.push c "one_streamer" "one_out" (bits 8 0xC3));
+  I.start c "one_streamer" "stream_one";
+  run bn 1000;
+  check_eq "done" show_status I.Done (I.status c "one_streamer");
+  check_eq "one byte left" show_int 1 (I.level c "one_streamer" "one_out");
+  check_eq "tx: 0x5A, LSB first" show_edges [ (1, false); (21, true); (41, false); (61, true); (101, false); (121, true); (141, false) ]
+    (List.filter (fun (cy, _) -> cy < 161) (edges bn "tx"));
+  I.start c "one_streamer" "stream_one";
+  run bn 1000;
+  check_eq "the second run: none left" show_int 0 (I.level c "one_streamer" "one_out")
+
+(* ~into on a send: the bits read on MISO while MOSI shifts 0xA6 out
+   (barrel: the OUT must be a keep word, or its IN never returns). MISO is
+   held at a level (e2e runs the RTL open loop against the interpreter's
+   wires, a few bit times apart: a level does not depend on that), so the
+   read-back is 0x00 or 0xFF, not the byte sent. *)
+let send_into () =
+  print_endline "send ~into: the read-back of a send, MISO held low, then high";
+  let case lv =
+    let p = program "xchg" [ place P.spi_exchanger P.[ s_sck => uo 0; s_mosi => uo 1; s_miso => ui 0; s_cs => uio 0 ] ] in
+    let bn = bench [ p ] [ ("sck", [ (0, uo 0) ]); ("mosi", [ (0, uo 1) ]); ("miso", [ (0, ui 0) ]); ("cs", [ (0, uio 0) ]) ] in
+    let c = chip bn 0 in
+    drive bn "miso" (fun _ -> if lv then high_ else low_);
+    I.write c "spi_exchanger" "b" (bits 8 0xA6);
+    I.start c "spi_exchanger" "exchange";
+    run bn 3000;
+    check_eq "done" show_status I.Done (I.status c "spi_exchanger");
+    int (I.read c "spi_exchanger" "rb")
+  in
+  check_eq "MISO low: read back" show_hex 0x00 (case false);
+  check_eq "MISO high: read back" show_hex 0xFF (case true)
+
 (* ---------------- stuffing ---------------- *)
 
 (* after:3, 0x0F MSB first: 0 0 0 [1] 0 1 1 1 [0] 1 (the stuff bits in
@@ -620,7 +700,8 @@ let spi_mode1 () =
   check_eq "reply_on: done" show_status I.Done (I.status cb "mode1_target")
 
 let tests =
-  [ ("nrzi", nrzi); ("hunt", hunt); ("until", until); ("monitored", monitored); ("stuffing", stuffing);
+  [ ("nrzi", nrzi); ("hunt", hunt); ("until", until); ("monitored", monitored); ("monitored_held", monitored_held); ("stream_one", stream_one);
+    ("send_into", send_into); ("stuffing", stuffing);
     ("stop_bit", stop_bit); ("push_pull", push_pull); ("frame_buffer", frame_buffer); ("timers", timers);
     ("spi_mode1", spi_mode1); ("manchester", manchester); ("lanes", lanes);
     ("od_fall", od_fall) ]

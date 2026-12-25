@@ -183,6 +183,46 @@ let i2c () =
     (List.filter (fun (c, _) -> c >= fc && c <= fc + 375) scl);
   check_eq "target still serving" show_status I.Busy (I.status cb "i2c_node")
 
+(* Two controllers read registers of device 0x50 at once (both start in
+   the same cycle; a third chip is the target). A sends register 0x06, B
+   0x05 (MSB first): the address bytes are the same, the register bytes
+   differ first at bit 6 (SCL rise 16 of the transaction), where A sends 1
+   and B 0: A loses (UM10204 3.1.8) and must switch its SDA output off at
+   once. At bit 7 A's 0 against B's 1: a controller that kept driving
+   (i2c.ml before, a [monitored] byte) would pull SDA low there and the
+   target would read 0x04. A clocks out the rest of the byte, releases SCL
+   and fails with Arbitration_lost (2); B reads the register's value. *)
+let i2c_register_arbitration () =
+  print_endline "i2c: two controllers, the register byte decides (the loser releases SDA)";
+  let node n = program n [ place I2c.i2c_node I2c.[ sda => uio 0; scl => uio 1 ] ] in
+  let bn =
+    bench [ node "i2c_a"; node "i2c_b"; node "i2c_t" ]
+      [ ("sda", [ (0, uio 0); (1, uio 0); (2, uio 0) ]); ("scl", [ (0, uio 1); (1, uio 1); (2, uio 1) ]) ]
+  in
+  let ca = chip bn 0 and cb = chip bn 1 and ct = chip bn 2 in
+  List.iter (fun (c, r) -> I.write c "i2c_node" "device" (bits 7 0x50); I.write c "i2c_node" "register" (bits 8 r)) [ (ca, 0x06); (cb, 0x05) ];
+  I.write ct "i2c_node" "my_addr" (bits 7 0x50);
+  ignore (I.push ct "i2c_node" "read_data" (bits 8 0x3C));
+  (* the cycles A drives SDA low *)
+  let a_low = ref [] in
+  drive bn "sda" (fun c ->
+      let o = (I.outputs ca).(I.index (uio 0)) in
+      if o.enable && not o.value then a_low := c :: !a_low;
+      None);
+  I.start ca "i2c_node" "read_register";
+  I.start cb "i2c_node" "read_register";
+  I.start ct "i2c_node" "target";
+  run_until ~limit:400_000 bn (fun () -> I.status cb "i2c_node" <> I.Busy);
+  run bn 2000;
+  check_eq "B" show_status I.Done (I.status cb "i2c_node");
+  check_eq "B's value" show_hex 0x3C (int (I.read cb "i2c_node" "value"));
+  check_eq "A" show_status (I.Failed 2) (I.status ca "i2c_node");
+  check_eq "the target's register: B's" show_hex 0x05 (int (I.read ct "i2c_node" "reg"));
+  let rises = List.filter_map (fun (c, v) -> if v then Some c else None) (edges bn "scl") in
+  let r16 = List.nth rises 15 in
+  check_eq "A drives SDA low after its lost bit (rise 16)" show_ints [] (List.filter (fun c -> c > r16) !a_low);
+  check "A drove SDA (START, address)" (!a_low <> [])
+
 (* ---------------- CAN ---------------- *)
 
 (* A reference encoder (ISO 11898-1), independent of the interpreter: SOF
@@ -381,7 +421,7 @@ let copies () =
 
 let () =
   let tests =
-    [ ("uart", uart); ("spi_write", spi_write); ("spi_read", spi_read); ("i2c", i2c); ("can", can);
+    [ ("uart", uart); ("spi_write", spi_write); ("spi_read", spi_read); ("i2c", i2c); ("i2c_register_arbitration", i2c_register_arbitration); ("can", can);
       ("can_arbitration", can_arbitration); ("onewire", onewire); ("ons", ons); ("copies", copies) ]
     @ T_paths.tests @ T_examples.tests @ T_fanout_sync.tests @ T_fanout_async.tests @ T_fanout_misc.tests
     @ T_fanout_bus.tests @ T_fanout_pulse.tests @ T_fanout_lanes.tests
