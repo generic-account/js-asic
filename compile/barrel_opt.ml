@@ -311,7 +311,6 @@ let rename_reads (o : B.op) (f : int -> int) : B.op =
   | In x -> In { x with n = (match x.n with Nr c -> Nr (f c) | n -> n) }
   | Pcfg ({ b = R r; _ } as x) -> Pcfg { x with b = R (f r) }
   | Sett { ra } -> Sett { ra = f ra }
-  | Sflg x -> Sflg { x with ra = f x.ra }
   | Addt ({ b = R rb; _ } as a) -> Addt { a with b = R (f rb) }
   | Bi b -> Bi { b with ra = f b.ra }
   | o -> o

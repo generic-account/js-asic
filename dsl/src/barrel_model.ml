@@ -231,8 +231,7 @@ type st = {
   mutable xfers : xfer list;
   mutable softs : soft list;
   mutable pending : (unit -> unit) list; (* out-of-line code *)
-  mutable watches : string list;
-  mutable sflags : int list;
+  cn : Cond_net.t; (* the condition unit's entries (Cond_net, as the compiler builds them) *)
   mutable ons : int;
   mutable max_ons : int;
   mutable ports : int list; (* pin ids *)
@@ -304,19 +303,25 @@ let rec cond_vars (x : expr) =
   | Has_data (_, w) | Has_room (_, w) -> cond_vars w
   | _ -> []
 
-(* a watched condition: a watch slot, its vars mirrored into soft flags *)
-let watch st (x : expr) =
+(* A watched condition: entries of the condition unit (Cond_net: the
+   compiler's own, built before the code by Cond_net.prescan). Its cost
+   as the watching step starts: a CLR of a fired bit, and each run-time
+   length's write (its ops, + 1 a word over 16 bits, + 3 each word past
+   the first, + 5: clamp, - 1, PCFG). *)
+let watch ?fired ?(level = false) st (x : expr) =
   match x.e with
   | Has_data _ | Has_room _ | Const _ -> ()
-  | _ ->
-      List.iter (fun id -> if not (List.mem id st.sflags) then st.sflags <- st.sflags @ [ id ]) (cond_vars x);
-      let k = show_cond x in
-      if not (List.mem k st.watches) then st.watches <- st.watches @ [ k ]
+  | _ -> (
+      match Cond_net.use ?fired st.cn x with
+      | u ->
+          (match u with Fired _ when not level -> op st 1 | _ -> ());
+          List.iter (fun (_, len) -> op st (ops len + 1 + (3 * (chunks len.width - 1)) + 5)) (Cond_net.runtime_of_use st.cn u)
+      | exception Cond_net.Unsupported m -> if not (List.mem m st.issues) then st.issues <- st.issues @ [ m ])
 
-(* an edge or stable read in an expression: a watch too *)
+(* an edge or stable read in an expression: an entry's level (EVT) *)
 let rec watch_sub st (x : expr) =
   match x.e with
-  | Rises _ | Falls _ | Stable _ -> watch st x
+  | Rises _ | Falls _ | Stable _ -> watch ~level:true st x
   | Op (_, l) | Concat l -> List.iter (watch_sub st) l
   | Mux (s, l) | Shift (s, l) -> List.iter (watch_sub st) (s :: l)
   | Select (a, _, _) -> watch_sub st a
@@ -347,9 +352,18 @@ let got st (d : expr) = st.got <- reg_ids d @ st.got
 let decides st (c : expr) = if List.exists (fun i -> List.mem i st.got) (reg_ids c) then st.dec <- true
 let test st c = eval st c + 2
 
-(* a store into a var a watched condition reads: its soft flag too *)
-let sflag st (d : expr) =
-  List.iter (fun (p : expr) -> match p.e with Reg (_, _, id) when List.mem id st.sflags -> op st 2 | _ -> ()) (dest_parts d)
+(* a store into a var a watched condition reads: its soft flag follows
+   (a constant: PCFGI SFLG; else LD, CMP, B, PCFGI, JMP, PCFGI), and a
+   CLR of the held entries that read it *)
+let sflag ?(x : expr option) st (d : expr) =
+  List.iter
+    (fun (p : expr) ->
+      match p.e with
+      | Reg (_, _, id) when List.mem id st.cn.flags ->
+          op st (match x with Some { e = Const _; _ } -> 1 | _ -> 6);
+          if Cond_net.restarted st.cn id <> [] then op st 1
+      | _ -> ())
+    (dest_parts d)
 
 let add_port st (p : pin) = List.iter (fun (q : pin) -> if not (List.mem q.pin_id st.ports) then st.ports <- st.ports @ [ q.pin_id ]) (members p)
 let () = add_port_ref := add_port
@@ -1027,6 +1041,9 @@ let transfer st (line : line) ~recv (hunt : hunt option) (its : node list) =
       if not (List.mem clock.pin_id st.clocks) then st.clocks <- st.clocks @ [ clock.pin_id ]
   | Clocked_by { clock; _ } -> add_port st clock
   | _ -> ());
+  (* the nets (condition entries) the port may read: a clock pin, a separate rx pin *)
+  (match line.timing with Clocked { clock; _ } | Clocked_by { clock; _ } -> ignore (Cond_net.net st.cn clock) | _ -> ());
+  (match (line.tx, line.rx) with Some t, Some r when t.pin_id <> r.pin_id && not recv -> ignore (Cond_net.net st.cn r) | _ -> ());
   (match line.timing with
   | Pulses { zero; one; _ } ->
       let fr = mk_frame line ~recv in
@@ -1037,7 +1054,6 @@ let transfer st (line : line) ~recv (hunt : hunt option) (its : node list) =
           soft_pulses ~rx:true st (Printf.sprintf "prx %s" st.name) ~bit:6 ~size:8)
         else soft_pulses st (Printf.sprintf "ptx %s" st.name) ~bit:(4 + (2 * nseg)) ~size:(6 + (2 * (List.length zero + List.length one)))
       in
-      if recv then st.watches <- (if List.mem "pulse edge" st.watches then st.watches else st.watches @ [ "pulse edge " ^ st.name ]);
       fr.fsoft <- Some s;
       items st fr ~sending:(not recv) its
   | _ ->
@@ -1141,14 +1157,14 @@ and step st (n : node) =
   | Assign (d, x) ->
       op st (eval st x + stores d);
       if List.exists (fun i -> List.mem i st.got) (reg_ids x) then got st d;
-      sflag st d
+      sflag ~x st d
   | Hold t ->
       st.last <- None;
       (match t with Cycles n -> op st (timer n) | Cycles_of (x, _) -> op st (eval st x + 4))
   | Wait (c, t, el, else_) ->
       st.last <- None;
       if el <> None then op st 1;
-      watch st c;
+      Option.iter (watch st) (Cond_net.wait_cond c);
       (match t with None -> op st 1 | Some (Cycles n) -> op st (timer n) | Some (Cycles_of (x, _)) -> op st (eval st x + 2));
       if el <> None then op st 6;
       if t <> None && else_ <> [] then (
@@ -1158,7 +1174,8 @@ and step st (n : node) =
   | Machine { states; on; _ } ->
       st.last <- None;
       let e0 = st.ons in
-      List.iter (fun (c, _) -> watch st c; op st 1) on;
+      (* each ~on: (a CLR,) ON; a level that holds now: EVT, CMP, B to its handler *)
+      List.iter (fun (c, _) -> watch ~fired:true st c; op st 4) on;
       st.ons <- e0 + List.length on;
       st.max_ons <- max st.max_ons st.ons;
       op st 1;
@@ -1168,8 +1185,8 @@ and step st (n : node) =
           steps st body;
           op st 1)
         states;
-      (* each ~on's handler: abort the ports, go to its state *)
-      st.words <- st.words + (List.length on * (2 + List.length st.ports));
+      (* each ~on's handler: CLR its fired bit, re-arm, abort the ports, go to its state *)
+      st.words <- st.words + (List.length on * (3 + List.length st.ports));
       if on <> [] then op st 1;
       st.ons <- e0
   | Pop (ch, x) ->
@@ -1535,16 +1552,19 @@ type built = {
   b_words : int; (* program words, ISA A *)
   b_ports : int; (* pins: one port each *)
   b_clocks : int; (* clocks we drive *)
-  b_watches : int;
+  b_watches : int; (* condition entries (Cond_net) *)
+  b_low : int; (* of those, with a counter or a net: entries 0-3 *)
   b_sflags : int;
+  b_issues : string list; (* conditions the condition unit cannot watch *)
   b_ons : int; (* ~on entries armed at once, at most *)
 }
 
 let build name (p : process) =
   let st =
-    { acc = 0; words = 0; cur = None; last = None; xfers = []; softs = []; pending = []; watches = []; sflags = []; ons = 0; max_ons = 0; ports = []; clocks = [];
+    { acc = 0; words = 0; cur = None; last = None; xfers = []; softs = []; pending = []; cn = Cond_net.create (); ons = 0; max_ons = 0; ports = []; clocks = [];
       issues = []; name; dec = false; got = [] }
   in
+  (try Cond_net.prescan st.cn p with Cond_net.Unsupported m -> st.issues <- st.issues @ [ m ]);
   List.iter
     (fun (t : transaction) ->
       st.last <- None;
@@ -1553,8 +1573,8 @@ let build name (p : process) =
     p.transactions;
   let rec drain () = match st.pending with [] -> () | f :: rest -> st.pending <- rest; f (); drain () in
   drain ();
-  { b_xfers = List.rev st.xfers; b_words = st.words; b_ports = List.length st.ports; b_clocks = List.length st.clocks; b_watches = List.length st.watches;
-    b_sflags = List.length st.sflags; b_ons = st.max_ons }
+  { b_xfers = List.rev st.xfers; b_words = st.words; b_ports = List.length st.ports; b_clocks = List.length st.clocks; b_watches = Cond_net.size st.cn;
+    b_low = List.length (Cond_net.lows st.cn); b_sflags = List.length st.cn.flags; b_ons = st.max_ons; b_issues = st.issues }
 
 let mode_name = function Tperiod -> "period" | Tours -> "our clock" | Ttheirs -> "their clock" | Tpulses -> "pulses"
 

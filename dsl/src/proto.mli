@@ -798,7 +798,8 @@ module Barrel : sig
     xfers : xfer list;
     ports : int;
     clocks : int;
-    watches : int;
+    watches : int;  (** condition entries (chip-wide: at most 8) *)
+    low : int;  (** of those, with a counter or a net (entries 0-3) *)
     flags : int;
     ons : int;
     words : int;

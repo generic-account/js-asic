@@ -129,13 +129,11 @@ type st = {
   pins : (int, int) Hashtbl.t; (* pin id -> chip pin 0..23 *)
   mutable ports : (string * int) list; (* line pins key -> its data port *)
   mutable used : int list; (* every port used: data, clock *)
-  mutable nets : int list; (* pin ids on the chip's 4 nets (clock pins we are clocked by, rx pins read through a net) *)
   mutable pconf : (int * pconf) list; (* the configuration each port has on every path here *)
   mutable rx_open : int list; (* ports a receive may have left running (a repeating RX item): STOP before reuse *)
   mutable rxq : (int * int) list; (* of those, the RX item's size on every path *)
   mutable clocks : int list; (* clock blocks: pin ids of the clocks we drive *)
-  mutable watches : string list;
-  mutable sflags : int list; (* var ids mirrored into soft flags *)
+  cn : Cond_net.t; (* the condition unit's entries this instance uses (local numbers; the image places them), its soft flags, its nets *)
   mutable chans : int list; (* channel ids, index order *)
   mutable polys : (int * int) list; (* CRC (width, poly) table entries *)
   mutable ons : int; (* armed ~on entries now *)
@@ -312,15 +310,17 @@ let pin_no st (p : pin) =
   | Some _ -> unsupported "pin %s is on a host SPI pin (no port)" p.pin_name
   | None -> unsupported "pin %s is not placed" p.pin_name
 
-(* the chip net carrying pin p's synchronised level (clocks we follow, rx pins a tx port reads) *)
+(* the chip net carrying pin p's synchronised level (clocks we follow,
+   rx pins a tx port reads): a plain copy in a condition entry, which the
+   image places in 0-3 (bchip's nets); the code's net k (csel, rnet) is
+   the k-th such entry *)
 let net_of st (p : pin) =
-  match List.find_index (( = ) p.pin_id) st.nets with
-  | Some i -> i
-  | None ->
-      st.nets <- st.nets @ [ p.pin_id ];
-      let i = List.length st.nets - 1 in
+  let e = Cond_net.net st.cn p in
+  match List.find_index (( = ) e) st.cn.net with
+  | Some i ->
       if i >= 4 then issue st "more than 4 chip nets (%s)" p.pin_name;
       min i 3
+  | None -> assert false
 
 let pin_ids p = List.map (fun (q : pin) -> q.pin_id) (T.members p)
 
@@ -374,26 +374,6 @@ let chan_ix st (ch : channel) =
       st.chans <- st.chans @ [ ch.chan_id ];
       List.length st.chans - 1
 
-(* vars read by a watched condition: mirrored into soft flags *)
-let rec cond_vars (x : expr) = match x.e with Reg (Var, _, id) | Reg (Result, _, id) -> [ id ] | _ -> List.concat_map cond_vars (T.sub_exprs x)
-
-let watch st (x : expr) =
-  List.iter (fun id -> if not (List.mem id st.sflags) then st.sflags <- st.sflags @ [ id ]) (cond_vars x);
-  let k = show_cond x in
-  let rec ix i = function [] -> None | c :: r -> if c = k then Some i else ix (i + 1) r in
-  match ix 0 st.watches with
-  | Some i -> B.src_watch i
-  | None ->
-      st.watches <- st.watches @ [ k ];
-      B.src_watch (min 7 (List.length st.watches - 1))
-
-(* the event source of a watched condition *)
-let event st (x : expr) =
-  match x.e with
-  | Has_data (ch, _) -> B.src_chan (chan_ix st ch) 0
-  | Has_room (ch, _) -> B.src_chan (chan_ix st ch) 1
-  | _ -> watch st x
-
 let poly_ix st width poly =
   let rec ix i = function [] -> None | c :: r -> if c = (width, poly) then Some i else ix (i + 1) r in
   match ix 0 st.polys with
@@ -425,6 +405,68 @@ let const_words b width =
       Wi !x)
 
 let alu st f rd ra b = emit st (Alu { f; rd; ra; b; aux = 0 })
+
+(* ---- watched conditions: the condition unit (Cond_net; Bisa section 1) ---- *)
+
+let eval_ws_ref : (st -> expr -> w list) ref = ref (fun _ _ -> assert false)
+let clamp_ref : (st -> int -> int -> unit) ref = ref (fun _ _ _ -> ())
+
+let cond_net (_ : st) f = try f () with Cond_net.Unsupported m -> unsupported "barrel: %s" m
+
+(* a CLR of entry k's fired bit (PCFGI 24, aux CLR; the image renumbers the mask) *)
+let clr_fired st k = emit st (Pcfg { p = B.cond_port 0; reg = B.ca_clr; sub = 0; b = I (1 lsl k) })
+
+(* the barrel source of a use; a run-time length is written (thr :=
+   min(len, 4096) - 1) and a fired bit cleared as the watching step starts *)
+let rec use_src ?(clear = true) st (u : Cond_net.use) =
+  List.iter (fun (k, x) -> write_thr st k x) (Cond_net.runtime_of_use st.cn u);
+  match u with
+  | Always -> B.src_always
+  | Never -> B.src_none
+  | Pin_low p -> B.src_pin_low (pin_no st p)
+  | Level k -> B.src_level k
+  | Fired k ->
+      if clear then clr_fired st k;
+      B.src_fired k
+
+and write_thr st k (x : expr) =
+  let ws = !eval_ws_ref st x in
+  let r = match List.hd ws with Wr (r, true) -> r | w -> let t = alloc st in (match w with Wi c -> emit st (Ldi { rd = t; imm = c land 0xFFFF }) | Wr (q, _) -> alu st MOV t q (R 0)); t in
+  (* over 16 bits: a high word that is not 0 caps it *)
+  List.iter
+    (fun w ->
+      match w with
+      | Wi 0 -> ()
+      | Wi _ -> emit st (Ldi { rd = r; imm = Cond_net.max_len })
+      | Wr (q, _) ->
+          let ok = label st in
+          alu st CMP 0 q (I 0);
+          emit st (B { cc = Z; target = ok });
+          emit st (Ldi { rd = r; imm = Cond_net.max_len });
+          place st ok)
+    (List.tl ws);
+  !clamp_ref st r Cond_net.max_len;
+  alu st SUB r r (I 1);
+  emit st (Pcfg { p = B.cond_port k; reg = B.ca_thr; sub = 0; b = R r });
+  release st r;
+  release_ws st (List.tl ws)
+
+(* the event source of a watched condition (one source) *)
+and event ?fired st (x : expr) =
+  match x.e with
+  | Has_data (ch, _) -> B.src_chan (chan_ix st ch) 0
+  | Has_room (ch, _) -> B.src_chan (chan_ix st ch) 1
+  | _ -> use_src st (cond_net st (fun () -> Cond_net.use ?fired st.cn x))
+
+(* a WAIT's sources: the condition unit's part, and a channel's *)
+and wait_srcs st (x : expr) =
+  let ch = List.filter Cond_net.is_chan (Cond_net.or_terms x) in
+  let cs = match Cond_net.wait_cond x with None -> [] | Some c -> [ event st c ] in
+  match cs @ List.map (event st) ch with
+  | [] -> [ B.src_none ]
+  | l when List.length l > 2 -> unsupported "barrel: a watched condition over %d channels (a WAIT has 2 sources)" (List.length ch)
+  | l -> l
+
 let alux st f rd ra b aux = emit st (Alu { f; rd; ra; b; aux })
 let ext st rd ra pos len = alux st EXT rd ra (R 0) (pos lor ((len - 1) lsl 4))
 let ins st rd ra pos len = alux st INS rd ra (R 0) (pos lor ((len - 1) lsl 4))
@@ -580,7 +622,13 @@ and evalc st ?dst (x : expr) : cv =
       Val { ws = [ Wr (d, dst = None) ]; width = 1 }
   | Rises _ | Falls _ | Stable _ | Has_data _ | Has_room _ ->
       let d = dst_or_alloc st dst in
-      emit st (Evt { rd = d; src = event st x });
+      (* an edge in an expression: its entry's level (a pulse), as the reference's one-cycle edge *)
+      let src =
+        match x.e with
+        | Has_data _ | Has_room _ -> event st x
+        | _ -> use_src st (match cond_net st (fun () -> Cond_net.use st.cn x) with Fired k -> Level k | u -> u)
+      in
+      emit st (Evt { rd = d; src });
       Val { ws = [ Wr (d, dst = None) ]; width = 1 }
 
 (* a 1-bit test into the flags: Z set when [x] is 0, unless a Flag *)
@@ -936,18 +984,38 @@ and get_bits st (x : expr) off len : w =
         release_w st w1;
         Wr (d, true)
 
+let () =
+  eval_ws_ref := (fun st x -> (eval st x).ws);
+  clamp_ref := fun st r m -> clamp st r m ~up:false
+
 (* ---------------- Assignment ---------------- *)
 
 let rec dest_parts (d : expr) = match d.e with Concat l -> List.concat_map dest_parts l | Reg _ -> [ d ] | _ -> unsupported "barrel: assignment into %s" (show_cond d)
 
-let sflag_update st id =
-  match List.find_index (( = ) id) st.sflags with
-  | Some k when k < 8 ->
-      let w = load_word st id 0 in
-      let r, own = reg_of st w in
-      emit st (Sflg { k; ra = r });
-      if own then release st r;
-      release_w st w
+(* a store into a var a watched condition reads: its soft flag follows
+   (PCFGI 24 SFLG: set or clear mask; the image renumbers the flags), and
+   the held entries that read it restart (a CLR of their counters) *)
+let sflag_update ?v st id =
+  match List.find_index (( = ) id) st.cn.flags with
+  | Some j when j < 8 ->
+      let sflg m = emit st (Pcfg { p = B.cond_port 0; reg = B.ca_sflg; sub = 0; b = I m }) in
+      (match v with
+      | Some (Wi c) -> sflg (if c land 1 = 1 then 1 lsl j else 1 lsl (8 + j))
+      | _ ->
+          let w = match v with Some w -> w | None -> load_word st id 0 in
+          let r, own = reg_of st w in
+          let l0 = label st and l1 = label st in
+          alu st CMP 0 r (I 0);
+          if own then release st r;
+          if v = None then release_w st w;
+          emit st (B { cc = Z; target = l0 });
+          sflg (1 lsl j);
+          emit st (Jmp { target = l1 });
+          place st l0;
+          sflg (1 lsl (8 + j));
+          place st l1);
+      let rs = Cond_net.restarted st.cn id in
+      if rs <> [] then emit st (Pcfg { p = B.cond_port 0; reg = B.ca_clr; sub = 0; b = I (List.fold_left (fun m k -> m lor (1 lsl (8 + k))) 0 rs) })
   | Some _ -> issue st "more than 8 vars in watched conditions (soft flags)"
   | None -> ()
 
@@ -1001,8 +1069,8 @@ let assign st (d : expr) (x : expr) =
       ignore dr;
       let v = eval st ?dst x in
       List.iteri (fun k w -> store_word st id k w) v.ws;
-      release_ws st v.ws;
-      sflag_update st id
+      (match v.ws with [ w ] when width = 1 && List.mem id st.cn.flags -> sflag_update ~v:w st id | _ -> sflag_update st id);
+      release_ws st v.ws
   | parts
     when word_local x
          && x.width > 16
@@ -3923,11 +3991,12 @@ and step1 st (n : node) =
   | Wait (c, t, el, else_) ->
       st.last_line <- None;
       let t0 = match el with Some _ -> let r = alloc st in emit st (Time { rd = r }); Some r | None -> None in
-      let src = match c.e with Const "1" -> if t = None then B.src_always else B.src_none | _ -> event st c in
+      let srcs = match c.e with Const "1" -> [ (if t = None then B.src_always else B.src_none) ] | _ -> wait_srcs st c in
+      let src = match srcs with [ s ] -> s | _ when t = None -> B.src_none | _ -> unsupported "barrel: a wait with a timeout on a condition and a channel (a WAIT has 2 sources)" in
       (* the condition jumps to ok; a timeout falls through to the else *)
       let ok = label st in
       (match t with
-      | None -> emit st (Wait { src0 = src; src1 = B.src_none; target = ok })
+      | None -> emit st (Wait { src0 = List.hd srcs; src1 = (match srcs with [ _; s1 ] -> s1 | _ -> B.src_none); target = ok })
       | Some (Cycles n) -> long_timer st n ~src ~ok
       | Some (Cycles_of (x, _)) ->
           let v = eval st x in
@@ -3961,15 +4030,38 @@ and step1 st (n : node) =
       let e0 = st.ons in
       let lines = List.fold_left (fun acc (_, body) -> List.fold_left scope_lines acc body) [] states in
       let ports = List.concat_map (ports_of_key st) lines in
+      (* an ~on acts on its condition's rises, and at once if it holds as
+         the machine starts (the reference's): armed on the entry's fired
+         bit (cleared first); a level condition that holds now jumps to its
+         handler at once. A firing disarms the entry: its handler clears
+         the fired bit and re-arms it. *)
       let handlers =
         List.mapi
           (fun i (cnd, target) ->
             let h = label st in
-            let entry = e0 + i in
-            emit st (On { entry = min 3 entry; src = event st cnd; target = h });
-            (h, target))
+            let entry = min 3 (e0 + i) in
+            if Cond_net.is_chan cnd then (
+              let src = event st cnd in
+              emit st (On { entry; src; target = h });
+              (h, target, entry, src, None))
+            else
+              let u = cond_net st (fun () -> Cond_net.use ~fired:true st.cn cnd) in
+              let src = use_src st u in
+              emit st (On { entry; src; target = h });
+              (h, target, entry, src, (match (u, Cond_net.has_edge cnd) with Fired k, false -> Some k | _ -> None)))
           on
       in
+      List.iter
+        (fun (h, _, _, _, lv) ->
+          match lv with
+          | Some k ->
+              let r = alloc st in
+              emit st (Evt { rd = r; src = B.src_level k });
+              alu st CMP 0 r (I 0);
+              release st r;
+              emit st (B { cc = NZ; target = h })
+          | None -> ())
+        handlers;
       st.ons <- e0 + List.length on;
       st.max_ons <- max st.max_ons st.ons;
       let exit = label st in
@@ -4002,8 +4094,14 @@ and step1 st (n : node) =
       let lines = List.fold_left (fun acc (_, body) -> List.fold_left scope_lines acc body) [] states in
       let ports = ports @ List.concat_map (ports_of_key st) lines |> List.sort_uniq compare in
       List.iter
-        (fun (h, target) ->
+        (fun (h, target, entry, src, _) ->
           place st h;
+          (match src with
+          | s when s >= 120 || (s >= 84 && s < 88) || (s >= 116 && s < 120) ->
+              let k = if s >= 120 then s - 120 else if s < 88 then s - 84 else s - 112 in
+              clr_fired st k;
+              emit st (On { entry; src = B.src_fired k; target = h })
+          | _ -> () (* a channel's: fires once, as before *));
           List.iter (fun p -> emit st (Pabort { p })) ports;
           emit st (Jmp { target = List.assoc target labels }))
         handlers;
@@ -4110,7 +4208,8 @@ type result = {
   ports : int; (* one per pin used, clock pins included *)
   nets : int; (* chip nets: clock pins followed, rx pins read by a tx port *)
   clocks : int;
-  watches : int;
+  watches : int; (* condition entries (Cond_net) *)
+  lows : int; (* of those, with a counter or a net: entries 0-3 *)
   sflags : int;
   ons : int;
   page : int; (* data page words *)
@@ -4147,10 +4246,12 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
       List.iteri (fun i (q : pin) -> if not (Hashtbl.mem pins q.pin_id) then Hashtbl.replace pins q.pin_id (phys_index ph + i)) (T.members p))
     inst.pins;
   let st =
-    { c = C.create (); inst; homes; promoted = regs; page = 0; free = List.filter (fun r -> not (List.mem r regs)) [ 0; 1; 2; 3; 4; 5; 6; 7 ]; in_use = []; pins; ports = []; used = []; nets = []; pconf = []; rx_open = []; rxq = [];
-      clocks = []; watches = []; sflags = []; chans = []; polys = []; ons = 0; max_ons = 0; tables = 0; table_data = []; acc = []; cur = None; last_line = None; xfers = []; softs = [];
+    { c = C.create (); inst; homes; promoted = regs; page = 0; free = List.filter (fun r -> not (List.mem r regs)) [ 0; 1; 2; 3; 4; 5; 6; 7 ]; in_use = []; pins; ports = []; used = []; pconf = []; rx_open = []; rxq = [];
+      clocks = []; cn = Cond_net.create (); chans = []; polys = []; ons = 0; max_ons = 0; tables = 0; table_data = []; acc = []; cur = None; last_line = None; xfers = []; softs = [];
       pending_subs = []; issues = []; states = []; machine_ports = []; fails = 0; cat = "state machines"; attr = []; elses = []; in_sub = false; timed_ops = []; split = None; drain = None; pack_flush = None; pack = None; pinned = []; boot = []; co_pins = [] }
   in
+  (* the conditions first: a store anywhere knows its soft flag *)
+  cond_net st (fun () -> Cond_net.prescan st.cn inst.process);
   let entries =
     List.map
       (fun (t : transaction) ->
@@ -4199,10 +4300,11 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
     entries;
     xfers = List.rev st.xfers;
     ports = List.length st.used;
-    nets = List.length st.nets;
+    nets = List.length st.cn.net;
     clocks = List.length st.clocks;
-    watches = List.length st.watches;
-    sflags = List.length st.sflags;
+    watches = Cond_net.size st.cn;
+    lows = List.length (Cond_net.lows st.cn);
+    sflags = List.length st.cn.flags;
     ons = st.max_ons;
     page = st.page;
     tables = st.tables;
@@ -4223,7 +4325,27 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
                | _ -> ([], [], None))
              st.ports;
          tables = List.rev st.table_data;
-         nets = List.map (fun id -> Option.value ~default:(-1) (pin id)) st.nets;
+         nets = st.cn.net;
+         conds =
+           List.mapi
+             (fun k (e : Cond_net.entry) ->
+               let src : Cond_net.src -> Barrel_layout.csrc = function
+                 | Pin p -> (match pin p.pin_id with Some c when c >= 0 -> Cpin c | _ -> unsupported "barrel: a watched pin %s is not on a port" p.pin_name)
+                 | Flag v -> Cflag (Option.get (List.find_index (( = ) v) st.cn.flags))
+                 | Ent j -> Cent j
+                 | Zero -> Czero
+               in
+               {
+                 Barrel_layout.a = src e.a;
+                 b = src e.b;
+                 lut = e.lut;
+                 held = e.mode = Held;
+                 thr = (match e.thr with Static n -> n | Runtime _ -> 0);
+                 low = Cond_net.low st.cn k;
+                 owned = List.mem k st.cn.fired || e.restarts <> [] || (match e.thr with Runtime _ -> true | Static _ -> false);
+               })
+             st.cn.es;
+         flags = List.length st.cn.flags;
          co = st.co_pins;
          boot =
            List.rev_map

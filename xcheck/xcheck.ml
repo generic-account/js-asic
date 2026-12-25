@@ -11,7 +11,8 @@
    - slots, per transfer and per instance (more than 8: 9);
    - program words (the checker's, ISA A);
    - ports (both: one per pin, a pin read by RDP too), watches, soft
-     flags and ~on entries armed at once.
+     flags and ~on entries armed at once;
+   - an instance the compiler rejects, the checker must reject too.
    Then the barrel target's needs (Proto.Barrel, on the same model): per
    instance its slots, its tightest check, and for a transfer that misses,
    the speed it fits at.
@@ -59,7 +60,12 @@ let () =
           incr n;
           let name = board ^ "/" ^ ci.name in
           match ci.lowered with
-          | None -> fail "%s: not compiled by the compiler: %s" name (Option.value ci.error ~default:"?")
+          | None -> (
+              (* the checker rejecting it too is a bound kept (e.g. a
+                 condition the condition unit cannot watch) *)
+              match (Pb.of_ir inst.process).problems with
+              | [] -> fail "%s: not compiled by the compiler: %s" name (Option.value ci.error ~default:"?")
+              | m :: _ -> if not table then Printf.printf "%-14s %-20s both reject: compiler: %s; checker: %s\n" board ci.name (Option.value ci.error ~default:"?") m)
           | Some r ->
               let before = !fails in
               let b = M.build inst.i_name inst.process in
