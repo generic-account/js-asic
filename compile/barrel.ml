@@ -80,8 +80,10 @@ let score (r : L.result) =
   (need (fun x -> x.slots), need (fun x -> x.slots_alone), List.length (Barrel_code.ops_of r.code))
 
 (* Which var words live in registers: greedy over the most used, a word
-   kept if the program still lowers and its (slots, words) does not get
-   worse; against the old rule (the [max_promote] most used that lower). *)
+   kept if the program still lowers and its (slots, words) gets better (a
+   promoted word has no page home, so the host cannot read it: none
+   without a gain); against the old rule (the [max_promote] most used that
+   lower). *)
 let promotion_search inst =
   let try_ chosen =
     match L.lower ~chosen inst with
@@ -106,7 +108,7 @@ let promotion_search inst =
         (fun c ->
           if List.length !chosen < 7 then
             match try_ (!chosen @ [ c ]) with
-            | Some r when score r <= score !best ->
+            | Some r when score r < score !best ->
                 best := r;
                 chosen := !chosen @ [ c ]
             | _ -> ())
