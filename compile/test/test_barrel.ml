@@ -114,9 +114,11 @@ let junctions () =
   check (Printf.sprintf "counter: more slots for the work between words (%s)" (match rc.slots with Some k -> string_of_int k | None -> ">8"))
     (match rc.slots with Some k -> k > 1 | None -> false)
 (* rejected by the condition unit's size: [stable]s past 4 chained held
-   entries at the slowest tick (4 x 4095 x 256 cycles, 70 ms at 60 MHz):
-   dali's 0.5 s, dmx512's 1 s, ir_nec's 108 ms, lin's 4 s *)
-let long_stable = [ "dali/controller"; "dmx512/receiver"; "ir_nec/ir_tx"; "lin/lin_node" ]
+   entries at the slowest tick (4 x 4095 x 256 cycles, 70 ms at 60 MHz)
+   that an ~on watches: dali's 0.5 s, dmx512's 1 s. A wait's alone is
+   counted in software (r3-g: ir_nec's 108 ms over a var, lin's 4 s over a
+   pin; [soft_stable] below) *)
+let long_stable = [ "dali/controller"; "dmx512/receiver" ]
 
 let contains s sub =
   let n = String.length sub in
@@ -193,6 +195,28 @@ let () =
   check "jtag/jtag_host: a run-time count's read-back IN has the OUT's count" (rt_ok (ops "jtag" "jtag_host"));
   check "jtag/jtag_host: a run-time count read back"
     (List.exists (function Js_asic.Bisa.In { n = Nr _; _ } -> true | _ -> false) (ops "jtag" "jtag_host"));
+  (* r3-g: a wait's long stable in software. ir_tx's over a var: P (held,
+     reading itself, a pulse every 4096) and Y (count-to of P), the code
+     takes P's stamp and Y's count, then chunks of 16384 on T; a store into
+     the var clears P's fired too. lin_node's over a pin: H (held 128 x
+     256), its stamp and counter *)
+  let conds b n = match (find b n).lowered with Some r -> r.layout.conds | None -> [] in
+  let has b n f = List.exists f (ops b n) in
+  check "ir_nec/ir_tx: compiles (108 ms stable)" ((find "ir_nec" "ir_tx").error = None);
+  check "ir_nec/ir_tx: P reads itself, held 4094; Y counts to"
+    (List.exists (fun (c : Barrel_layout.cond) -> c.held && c.thr = 4094 && c.ts = 0 && c.b = Cent 0) (conds "ir_nec" "ir_tx")
+    && List.exists (fun (c : Barrel_layout.cond) -> c.count_to && c.a = Cent 0) (conds "ir_nec" "ir_tx"));
+  check "ir_nec/ir_tx: P's stamp, Y's count, the chunks"
+    (has "ir_nec" "ir_tx" (function Js_asic.Bisa.Cin { cnt = false; _ } -> true | _ -> false)
+    && has "ir_nec" "ir_tx" (function Js_asic.Bisa.Cin { cnt = true; _ } -> true | _ -> false)
+    && has "ir_nec" "ir_tx" (function Js_asic.Bisa.Addt { b = I 16384; base = 0 } -> true | _ -> false));
+  check "ir_nec/ir_tx: the store clears P's fired (and its counter, Y's)"
+    (has "ir_nec" "ir_tx" (function Js_asic.Bisa.Pcfg { p = 24; reg = 9; b = I 0x301; _ } -> true | _ -> false));
+  check "lin/lin_node: lowered (its 4 s stable)" ((find "lin" "lin_node").lowered <> None);
+  check "lin/lin_node: H, held 128 x 256"
+    (List.exists (fun (c : Barrel_layout.cond) -> c.held && c.thr = 128 && c.ts = 2) (conds "lin" "lin_node")
+    && has "lin" "lin_node" (function Js_asic.Bisa.Cin { cnt = true; _ } -> true | _ -> false));
+  (* /r3-g *)
   if (find "dali" "controller").lowered <> None || not (List.mem "dali/controller" long_stable) then
     check "dali/controller: the forward frame reads its rx pin (a chip net)" (Barrel.nets (find "dali" "controller") = 1);
   let slots_are b n isa s = check (Printf.sprintf "%s/%s slots (ISA %s)" b n (Barrel.isa_name isa)) (Barrel.slots (find b n) isa = s) in

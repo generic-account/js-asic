@@ -135,6 +135,24 @@ module P = struct
 
   let%process timer = [ timers ]
 
+  (* ---- r3-g: stables past one condition entry (the barrel counts them in software) ---- *)
+  let%pin la = input and lq = output
+  let%var lv = bits 1
+
+  let%transaction long_waits =
+    [ lv := vdd;
+      hold (cycles 1_200_000);
+      wait (stable lv ~for_:(cycles 2_000_000));
+      drive lq high;
+      wait (stable (is la high) ~for_:(cycles 1_100_000));
+      drive lq low;
+      wait (is la low);
+      wait (stable (is la high) ~for_:(cycles 1_100_000));
+      drive lq high;
+      hold (cycles 1000) ]
+
+  let%process long_timer = [ long_waits ]
+
   (* ---- SPI mode 1 (CPOL 0, CPHA 1): a target sends, then a timed step ---- *)
   let%pin sck = input and cs_n = input and miso = output
   let mode1 = line ~tx:miso (Timing.clocked_by ~min_period:(cycles 12) ~sample:Fall sck)
@@ -636,6 +654,30 @@ let timers () =
   check_eq "e3 (saturated)" show_int 15 (int (I.read c "timer" "e3"));
   check_eq "done" show_status I.Done (I.status c "timer")
 
+(* r3-g: stables longer than one condition entry holds (4095 x 256
+   cycles), which the barrel counts in software (barrel_lower
+   soft_stable). lv := vdd in 0 (cnt 1 in 1): the stable of 2000000 holds
+   from 2000000, though its wait starts at 1200001 (after the hold), and
+   acts in 2000001; its drive lands as the run ends (2000002) and the wire
+   follows. la high from 1900000 (100000 cycles of run as the second wait
+   starts), low for 10 cycles from 2500000, high again from 2500010 (seen
+   2500012): stable 1100000 at 3600011, acts in 3600012. la low for 100
+   cycles from 3700000; high from 3700100 (seen 3700102), so the third
+   stable starts low: 4800101, acts in 4800102. Each lq change is 3
+   cycles after its wait acts; the last falls as the transaction ends
+   (pins rest low). *)
+let long_stable () =
+  print_endline "stable past one condition entry (vars: after a long hold; pins: a break, a start low)";
+  let p = program "long_timer" [ place P.long_timer P.[ la => ui 0; lq => uo 0 ] ] in
+  let bn = bench [ p ] [ ("la", [ (0, ui 0) ]); ("lq", [ (0, uo 0) ]) ] in
+  let c = chip bn 0 in
+  drive bn "la" (fun cy ->
+      if (cy >= 1_900_000 && cy < 2_500_000) || (cy >= 2_500_010 && cy < 3_700_000) || cy >= 3_700_100 then high_ else low_);
+  I.start c "long_timer" "long_waits";
+  run bn 4_900_000;
+  check_eq "lq" show_edges [ (2_000_004, true); (3_600_015, false); (4_800_105, true); (4_801_105, false) ] (edges bn "lq");
+  check_eq "done" show_status I.Done (I.status c "long_timer")
+
 (* ---------------- SPI mode 1: the release at S2 ---------------- *)
 
 (* Ambiguity 6 of the first version. Mode 1: the target changes MISO on
@@ -702,6 +744,6 @@ let spi_mode1 () =
 let tests =
   [ ("nrzi", nrzi); ("hunt", hunt); ("until", until); ("monitored", monitored); ("monitored_held", monitored_held); ("stream_one", stream_one);
     ("send_into", send_into); ("stuffing", stuffing);
-    ("stop_bit", stop_bit); ("push_pull", push_pull); ("frame_buffer", frame_buffer); ("timers", timers);
+    ("stop_bit", stop_bit); ("push_pull", push_pull); ("frame_buffer", frame_buffer); ("timers", timers); ("long_stable", long_stable);
     ("spi_mode1", spi_mode1); ("manchester", manchester); ("lanes", lanes);
     ("od_fall", od_fall) ]

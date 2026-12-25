@@ -1067,7 +1067,22 @@ let sflag_update ?v st id =
           sflg (1 lsl (8 + j));
           place st l1);
       let rs = Cond_net.restarted st.cn id in
-      if rs <> [] then emit st (Pcfg { p = B.cond_port 0; reg = B.ca_clr; sub = 0; b = I (List.fold_left (fun m k -> m lor (1 lsl (8 + k))) 0 rs) })
+      (* r3-g: and the fired bit of a long stable's P (Cond_net); a P pulse
+         in the CLR's cycle keeps it (and Y counts it): then once more *)
+      let pf = Cond_net.restarted_fired st.cn id in
+      let clr () = emit st (Pcfg { p = B.cond_port 0; reg = B.ca_clr; sub = 0; b = I (List.fold_left (fun m k -> m lor (1 lsl (8 + k))) (List.fold_left (fun m k -> m lor (1 lsl k)) 0 pf) rs) }) in
+      if rs <> [] then clr ();
+      List.iter
+        (fun k ->
+          let r = alloc st and ok = label st in
+          emit st (Evt { rd = r; src = B.src_fired k });
+          alu st CMP 0 r (I 0);
+          release st r;
+          emit st (B { cc = Z; target = ok });
+          clr ();
+          place st ok)
+        pf
+      (* /r3-g *)
   | Some _ -> issue st "more than 8 vars in watched conditions (soft flags)"
   | None -> ()
 
@@ -3556,6 +3571,151 @@ let runtime_wait st r ~wide ~src ~ok =
   else emit st (Addt { b = R r; base = 1 });
   wait ()
 
+(* r3-g: a long [stable c ~for_:n] a wait watches alone (Cond_net
+   [long_stable]: its entries), counted in software, exact. The deadline
+   is where one held entry of n - 1 cycles over c would rise: an anchor
+   (a tbase: a stamp or TIME) and the cycles after it, rem (32 bits: hi,
+   lo). Then T := anchor + r0 and K chunks of [soft_chunk] (ADDT base T:
+   no drift), r0 + K x chunk = rem, r0 in 1..chunk; T is never more than
+   a chunk ahead, nor more than a run of 4096 behind. Over pins, after
+   each chunk H's level is checked: H low lasts at least its 32768 cycles
+   after any break, so a break in a chunk is still seen at its end; then
+   the wait starts again from the top (H's next rise).
+   - Lpin (H = held c, 128 ticks of 256 = hh): at the top, a fired H is
+     taken (CIN: its stamp, saved in a page word: the fired bit is only
+     cleared here, so with H high and no fired the saved stamp is H's last
+     rise). H low: CIN waits for its rise; anchor = the stamp, rem = n - 1 -
+     hh. H high: anchor = TIME; E = cycles since the rise, (TIME - stamp)
+     mod 2^16 put in the window [cnt x 256 - hh - 1024, + 65535] (cnt =
+     H's counter, run / 256, read a few cycles after TIME); rem = n - 1 -
+     hh - E. A counter at 4095 (a run past 1,048,575 as the wait starts)
+     makes E a lower bound: the wait ends late by what is past it.
+   - Lvar (P, Y; c over vars only, restarted by this thread's stores):
+     c false now: false for good (no store while waiting): WAIT never.
+     Else CIN P: the stamp of its latest pulse; Y = its count; P's fired
+     again since (a pulse while reading): read again. The pulse was at
+     run Y x 4096 - 2: anchor = the stamp, rem = n + 1 - Y x 4096. *)
+let soft_chunk = 16384
+
+let soft_stable st (l : Cond_net.long) (c : expr) =
+  let top = label st and fin = label st in
+  (* rem = hi:lo from anchor a, then the chunks; [h]: H's level checked after each *)
+  let tail a hi lo ~h =
+    let t = alloc st in
+    alux st TST 0 hi (I 0x8000) 0;
+    emit st (B { cc = NZ; target = fin });
+    alu st OR t hi (R lo);
+    emit st (B { cc = Z; target = fin });
+    alu st SUB lo lo (I 1);
+    alu st SUBC hi hi (I 0);
+    (* K = (rem - 1) >> 14 into hi (rem < 2^30), r0 = ((rem - 1) & (chunk - 1)) + 1 *)
+    alu st SHR t lo (I 14);
+    alu st SHL hi hi (I 2);
+    alu st OR hi hi (R t);
+    release st t;
+    alu st AND lo lo (I (soft_chunk - 1));
+    alu st ADD lo lo (I 1);
+    alu st ADD a a (R lo);
+    release st lo;
+    emit st (Sett { ra = a });
+    release st a;
+    let kc = hi in
+    alu st ADD kc kc (I 1);
+    let more = label st and lp = label st in
+    emit st (Jmp { target = lp });
+    place st more;
+    emit st (Addt { b = I soft_chunk; base = 0 });
+    place st lp;
+    emit st (Wait { src0 = B.src_t; src1 = B.src_none; target = lp });
+    (match h with
+    | Some h ->
+        let r = alloc st in
+        emit st (Evt { rd = r; src = B.src_level h });
+        alu st CMP 0 r (I 0);
+        release st r;
+        emit st (B { cc = Z; target = top })
+    | None -> ());
+    dec_branch st kc more;
+    release st kc
+  in
+  (match l with
+  | Lpin { h; n } ->
+      let sv = match home st (-1 - h) 0 with Hpage o -> o | Hreg _ -> assert false in
+      let r0 = n - 1 - (Cond_net.long_thr * 256) in
+      place st top;
+      let nof = label st and high = label st and common = label st in
+      let r = alloc st in
+      emit st (Evt { rd = r; src = B.src_fired h });
+      alu st CMP 0 r (I 0);
+      emit st (B { cc = Z; target = nof });
+      emit st (Cin { r; k = h; cnt = false });
+      emit st (St { rd = r; off = sv });
+      place st nof;
+      emit st (Evt { rd = r; src = B.src_level h });
+      alu st CMP 0 r (I 0);
+      release st r;
+      emit st (B { cc = NZ; target = high });
+      (* H low: its next rise *)
+      let a = alloc st in
+      emit st (Cin { r = a; k = h; cnt = false });
+      emit st (St { rd = a; off = sv });
+      let hi = alloc st and lo = alloc st in
+      emit st (Ldi { rd = hi; imm = r0 lsr 16 });
+      emit st (Ldi { rd = lo; imm = r0 land 0xFFFF });
+      emit st (Jmp { target = common });
+      (* H high: the cycles since its rise *)
+      place st high;
+      emit st (Time { rd = a });
+      emit st (Ld { rd = lo; off = sv });
+      alu st SUB lo a (R lo) (* d = (now - stamp) mod 2^16 *);
+      emit st (Cin { r = hi; k = h; cnt = true });
+      let t = alloc st in
+      alu st SHL t hi (I 8);
+      alu st SHR hi hi (I 8);
+      let k0 = (Cond_net.long_thr * 256) + 1024 in
+      alu st SUB t t (I k0);
+      alu st SUBC hi hi (I 0) (* base = cnt x 256 - k0: hi:t *);
+      alu st SUB lo lo (R t);
+      alu st ADD t t (R lo);
+      alu st ADDC hi hi (I 0) (* E = base + ((d - base) mod 2^16) *);
+      emit st (Ldi { rd = lo; imm = r0 land 0xFFFF });
+      alu st SUB lo lo (R t);
+      emit st (Ldi { rd = t; imm = r0 lsr 16 });
+      alu st SUBC t t (R hi);
+      alu st MOV hi t (R 0);
+      release st t;
+      place st common;
+      tail a hi lo ~h:(Some h)
+  | Lvar { p; y; n } ->
+      let go = label st in
+      let cc = test st c in
+      emit st (B { cc; target = go });
+      emit st (Wait { src0 = B.src_none; src1 = B.src_none; target = go });
+      place st go;
+      place st top;
+      let a = alloc st and yv = alloc st in
+      emit st (Cin { r = a; k = p; cnt = false });
+      emit st (Cin { r = yv; k = y; cnt = true });
+      let r = alloc st in
+      emit st (Evt { rd = r; src = B.src_fired p });
+      alu st CMP 0 r (I 0);
+      emit st (B { cc = NZ; target = top });
+      let rc = n + 1 in
+      alu st SHL r yv (I 12);
+      alu st SHR yv yv (I 4);
+      let lo = alloc st in
+      emit st (Ldi { rd = lo; imm = rc land 0xFFFF });
+      alu st SUB lo lo (R r);
+      emit st (Ldi { rd = r; imm = rc lsr 16 });
+      alu st SUBC r r (R yv);
+      release st yv;
+      let hi = r in
+      tail a hi lo ~h:None);
+  place st fin
+
+(* the ops the checker charges (Barrel_model: words; after the last WAIT) *)
+(* /r3-g *)
+
 (* a receive left running on its port: STOP before the port's next use *)
 let stop_rx st port =
   if List.mem port st.rx_open then (
@@ -4243,6 +4403,12 @@ and step1 st (n : node) =
           release_ws st (List.tl v.ws));
       pend_hold st (match t with Cycles n -> n | Cycles_of (_, Some b) -> time_min b | Cycles_of (_, None) -> 0);
       place st ok
+  (* r3-g: a long stable alone: in software *)
+  | Wait (c, None, None, _) when Cond_net.long_of st.cn c <> None ->
+      st.last_line <- None;
+      soft_stable st (Option.get (Cond_net.long_of st.cn c)) (match c.e with Stable (x, _) -> x | _ -> assert false);
+      st.pend <- []
+  (* /r3-g *)
   | Wait (c, t, el, else_) ->
       st.last_line <- None;
       let t0 = match el with Some _ -> let r = alloc st in emit st (Time { rd = r }); Some r | None -> None in
@@ -4660,6 +4826,7 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
                  b = src e.b;
                  lut = e.lut;
                  held = e.mode = Held;
+                 count_to = e.mode = Count_to (* r3-g *);
                  thr = (match e.thr with Static n -> n | Runtime _ -> 0);
                  ts = e.tick;
                  low = Cond_net.low st.cn k;
