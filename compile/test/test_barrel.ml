@@ -216,6 +216,17 @@ let () =
   check "jtag/jtag_host: a run-time count's read-back IN has the OUT's count" (rt_ok (ops "jtag" "jtag_host"));
   check "jtag/jtag_host: a run-time count read back"
     (List.exists (function Js_asic.Bisa.In { n = Nr _; _ } -> true | _ -> false) (ops "jtag" "jtag_host"));
+  (* r3-f, TV bug C: no send streams by OUTC (it waits for its word; the
+     DSL's underrun sends 0s, as POP? does) *)
+  List.iter
+    (fun (i : Barrel.inst) ->
+      let n = i.board ^ "/" ^ i.name in
+      match i.lowered with
+      | None -> ()
+      | Some r ->
+          let os = Barrel_code.ops_of r.unopt in
+          check (n ^ ": no OUTC (bug C)") (not (List.exists (function Js_asic.Bisa.Outc _ -> true | _ -> false) os)))
+    insts;
   (* r3-f: a send on a line its peer clocks (i2s's transmitter) has no
      start delay: an AT there lands on the port still busy with the send
      before (the reserved bit), tport's guard sets late *)

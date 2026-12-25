@@ -3099,7 +3099,12 @@ and stream st fr ~sending (s : node) =
       let dn = label st in
       let one_pass () =
         let plain_words = !use_fused && fr.crcs = [] && fr.pars = [] && fr.soft = None && fr.chars = None && fr.nrzi = None && el = None && unit_bits <= 16 && lanes fr.line = 1 in
-        if sending && fr.oe && plain_words then (
+        (* r3-f (TV bug C): no OUTC for a send. OUTC blocks until its
+           word is there, where the DSL's underrun (no [~else_]) sends a
+           word of 0s; POP? (nowait: 0s when empty) and OUT do *)
+        let outc = false in
+        (* /r3-f *)
+        if sending && fr.oe && plain_words && outc then (
           (* OUTC: the channel's word straight to the port *)
           flush_pending st fr;
           emit st (Outc { p = fr.port; ch = ci; n = unit_bits; f = flags fr; msb = msb fr });
