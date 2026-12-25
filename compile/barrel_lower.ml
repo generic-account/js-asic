@@ -2032,7 +2032,7 @@ and emit_char ?(borrowed = false) st fr =
       release st ch
 
 (* the first c (a register, 0..n) of a word's n bits *)
-let put_word_rt st fr (w : w) c n =
+let put_word_rt ?(after = fun () -> ()) st fr (w : w) c n =
   let skip = label st in
   emit st (Bi { kind = Beq; ra = c; imm = 0; target = skip });
   (match (fr.chars, fr.soft) with
@@ -2075,7 +2075,8 @@ let put_word_rt st fr (w : w) c n =
       if fr.crcs <> [] then crc_feed st fr r n;
       out_item st fr r (Nr c);
       event_ev st Ev_out n;
-      if own then release st r);
+      if own then release st r;
+      after ());
   place st skip
 
 let put_const st fr (c : expr) =
@@ -2569,13 +2570,28 @@ and item1 st fr ~sending (n : node) =
                   release st z);
                 clamp st c n ~up:false;
                 let w = word k in
-                put_word_rt st fr w c n;
+                (match into with
+                | None -> put_word_rt st fr w c n
+                | Some d ->
+                    (* the read-back of a run-time count: the IN takes the
+                       OUT's count (c bits, right-aligned), 0 when none *)
+                    if fr.soft <> None || fr.chars <> None then unsupported "barrel: a read-back (~into) of a run-time count of stuffed or character bits";
+                    let id = match dest_parts d with [ { e = Reg (_, _, id); _ } ] -> id | _ -> unsupported "barrel: ~into a part of a var" in
+                    let r = alloc st in
+                    emit st (Ldi { rd = r; imm = 0 });
+                    put_word_rt st fr w c n ~after:(fun () ->
+                        drain_flush st;
+                        emit st (In { r; p = fr.port; n = Nr c; al = al fr });
+                        event_ev st Ev_rd n);
+                    store_word st id k (Wr (r, true));
+                    release st r);
                 release st c;
                 done_ w)
               order);
         (match whole with Some v -> release_ws st v.ws | None -> ());
         if into <> None then (flush_pending st fr; fr.keep <- false);
         match into with
+        | Some _ when bits <> None -> () (* read back word by word above *)
         | Some d ->
             (* read back what was sent (cap): IN the same bits *)
             (match dest_parts d with

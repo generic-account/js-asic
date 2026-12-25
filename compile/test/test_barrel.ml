@@ -66,6 +66,16 @@ let () =
   let ops b n = match (find b n).lowered with Some r -> Barrel_code.ops_of r.unopt | None -> [] in
   check "ethernet/eth_tx: no paired POP (its first stream is one word)"
     (not (List.exists (function Js_asic.Bisa.Pop { pair = true; _ } -> true | _ -> false) (ops "ethernet" "eth_tx")));
+  (* a run-time count's read-back (jtag's final byte, ~bits ~into): the IN
+     takes the OUT's count register, not the field's width *)
+  let rec rt_ok = function
+    | Js_asic.Bisa.Out { p; n = Nr c; f; _ } :: In { p = q; n; _ } :: rest when f.keep && p = q -> n = Nr c && rt_ok rest
+    | _ :: rest -> rt_ok rest
+    | [] -> true
+  in
+  check "jtag/jtag_host: a run-time count's read-back IN has the OUT's count" (rt_ok (ops "jtag" "jtag_host"));
+  check "jtag/jtag_host: a run-time count read back"
+    (List.exists (function Js_asic.Bisa.In { n = Nr _; _ } -> true | _ -> false) (ops "jtag" "jtag_host"));
   check "dali/controller: the forward frame reads its rx pin (a chip net)" (Barrel.nets (find "dali" "controller") = 1);
   let slots_are b n isa s = check (Printf.sprintf "%s/%s slots (ISA %s)" b n (Barrel.isa_name isa)) (Barrel.slots (find b n) isa = s) in
   List.iter
