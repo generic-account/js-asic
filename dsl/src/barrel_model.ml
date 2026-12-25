@@ -1295,7 +1295,10 @@ let transfer st (line : line) ~recv (hunt : hunt option) (its : node list) =
   | _ ->
       let fr = mk_frame line ~recv in
       if continuing = None then List.iter (function Cycles_of (e, _) -> op st (eval st e + 3) | Cycles _ -> ()) (timing_times line.timing);
-      if fr.nrzi then op st 1;
+      (* r3-de: a fresh receive reads its level (RDP, SHR, SUBC) *)
+      if fr.nrzi then op st (if recv && continuing = None then 3 else 1);
+      (* r3-de: a fresh receive with resync: its 1-cycle release segment first (LDI, OUT) *)
+      (match line.timing with Period { resync = Some _; _ } when recv && continuing = None && hunt = None -> op st 2 | _ -> ());
       if recv && continuing = None then (
         match (hunt, first_item its) with
         | Some h, _ when hw_hunt_ok line h its ->

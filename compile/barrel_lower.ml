@@ -1660,6 +1660,10 @@ let nrzi_rx st fr d n =
   match fr.nrzi with
   | None -> ()
   | Some lvl ->
+      (* r3-de: the level as nrzi_tx has it (0 or 0xFFFF, so a grid that
+         goes on carries it either way); the word is low-aligned (IN: msb
+         is the n bits MSB first, the first at n - 1): each bit's previous
+         one, the first's the level *)
       let t = alloc st in
       if fr.lsb then (
         alu st SHL t d (I 1);
@@ -1667,9 +1671,12 @@ let nrzi_rx st fr d n =
         alu st OR t t (R lvl))
       else (
         alu st SHR t d (I 1);
-        alu st AND lvl lvl (I 0x8000);
+        alu st AND lvl lvl (I (1 lsl (n - 1)));
         alu st OR t t (R lvl));
-      alu st SHR lvl d (I (if fr.lsb then n - 1 else 0));
+      (* the level: C := the last bit (LSB first n - 1, MSB first 0), lvl := -C *)
+      if fr.lsb && n > 1 then alu st SHL lvl d (I (17 - n)) else alu st SHR lvl d (I 1);
+      alu st SUBC lvl lvl (R lvl);
+      (* /r3-de *)
       alu st XOR d d (R t);
       alu st XOR d d (I (mask n));
       release st t
@@ -4059,6 +4066,15 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
       let nrzi =
         if line.coding = Nrzi then (
           let r = alloc ~low:true st in
+          (* r3-de: a fresh receive starts from the level read just before
+             its first bit (proto.mli coding; the interpreter's level at the
+             step's start): RDP *)
+          if recv && continuing = None then (
+            emit st (Rdp { rd = r; p = port });
+            (* 0 / 1 -> 0 / 0xFFFF: C := bit 0, r := 0 - 0 - C *)
+            emit st (Alu { f = SHR; rd = r; ra = r; b = I 1; aux = 0 });
+            emit st (Alu { f = SUBC; rd = r; ra = r; b = R r; aux = 0 }))
+          else (* /r3-de *)
           emit st (Ldi { rd = r; imm = (if line.idle = Low then 0 else 0xFFFF) });
           Some r)
         else None
@@ -4069,6 +4085,19 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
           rxn = (if recv && continuing <> None then List.assoc_opt port st.rxq else None); keep = false }
       in
       (match hunt_ with Some h when recv && continuing = None -> if hw_hunt then hunt_hw st fr h ~p ~next_read:(next_read_after its h.pattern.width) else hunt st fr h | _ -> ());
+      (* r3-de: a fresh receive with resync starts at once, its first bit
+         from the step (proto.mli Grid; the interpreter's c_seen = now): the
+         port's rsy would hold an RX word from idle for the next edge (hard
+         sync; the edge a wait just took is gone), so a 1-cycle release
+         segment goes first, and the RX word follows it, not idle *)
+      (match line.timing with
+      | Period { resync = Some _; _ } when recv && continuing = None && hunt_ = None && not chars ->
+          let t = alloc st in
+          emit st (Ldi { rd = t; imm = 1 });
+          emit st (Out { p = port; r = t; n = N 1; f = { B.no_flags with seg = true }; msb = false });
+          release st t
+      | _ -> ());
+      (* /r3-de *)
       (* a send's start: a delay (ADDT, AT) so the port starts once the
          first 16 bits are queued (fixed up below, or dropped) *)
       let lead =
