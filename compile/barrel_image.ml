@@ -407,6 +407,34 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
       members
   in
   let threads = List.filter_map Fun.id threads in
+  (* r3-b1: the slot entries no thread needs go to the threads: each, in
+     order, to the next even count (1 -> 2 -> 4 -> 8) while the table has
+     room. The timing checks hold at more slots (an op issues no later),
+     and the reference has no issue latency: a thread whose timing the
+     checks do not bound (an ~on handler against the next edge, a wait's
+     reaction before a their-clock transfer, a hold between drives) runs
+     closer to it. The fit report keeps the counts needed.
+     JS_BARREL_SPARE=0: the counts needed only. *)
+  let need = List.fold_left (fun s (_, _, _, _, _, _, _, k) -> s + k) 0 threads in
+  let threads =
+    if need > 8 || Sys.getenv_opt "JS_BARREL_SPARE" = Some "0" then threads
+    else
+      let a = Array.of_list threads in
+      let total () = Array.fold_left (fun s (_, _, _, _, _, _, _, k) -> s + k) 0 a in
+      let bumped = ref true in
+      while !bumped do
+        bumped := false;
+        Array.iteri
+          (fun i (tid, ii, bi, r, entries, regs, ports, k) ->
+            let k' = if k < 2 then 2 else if k < 4 then 4 else 8 in
+            if k < 8 && total () - k + k' <= 8 then (
+              a.(i) <- (tid, ii, bi, r, entries, regs, ports, k');
+              bumped := true))
+          a
+      done;
+      Array.to_list a
+  in
+  (* /r3-b1 *)
   (* the clock nets: a shared clock pin of 3 or 4 data ports takes all 4
      (pin driver 3; a missing one repeats the last), shared pins of 2 a
      pair each (nets 0-1, 2-3: driver 1 + j), then the single ones *)
@@ -712,6 +740,9 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
   let want = List.map (fun (t : H.thread) -> (t.tid, t.t_slots)) threads_img in
   let used = List.fold_left (fun s (_, k) -> s + k) 0 want in
   if used > 8 then problem "slot entries %d > 8" used;
+  (* r3-b1: the fit report's count: the entries needed (spares aside) *)
+  let used = if used <= 8 then need else used in
+  (* /r3-b1 *)
   let table = slot_table want in
   if used <= 8 then
     List.iter (fun (t, k) -> if not (slot_gaps_ok table (t, k)) then problem "slot table: thread %d's %d entries are not evenly spaced (H6)" t k) want;

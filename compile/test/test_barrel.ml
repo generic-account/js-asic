@@ -171,6 +171,112 @@ module Ours_bits = struct
   let%program board = chip [ place reader [ sck => uo 0; dat => uio 0 ] ]
 end
 
+(* r3-b1: two edge waits with ~elapsed: the second's CLR comes right
+   after the first's WAIT, before the elapsed work (TIME, SUB, ST) *)
+module Edges = struct
+  open Protodsl.Proto
+
+  let%pin a = input
+  let%var e1 = bits 16 and e2 = bits 16
+
+  let%transaction t = [ wait (rises a) ~elapsed:e1; wait (falls a) ~elapsed:e2 ]
+  let%process p = [ t ]
+  let%program board = chip [ place p [ a => ui 0 ] ]
+end
+
+(* r3-b1: two ~ons: a cut drops every pending one (the reference's
+   after_cut), so each handler clears both fired bits *)
+module Two_ons = struct
+  open Protodsl.Proto
+
+  let%pin a = input and b = input and o = output
+
+  type state = Idle | A | B
+
+  let%transaction t =
+    [ machine Idle ~on:[ (is a high, A); (is b high, B) ] (function
+        | Idle -> [ hold (cycles 100); goto Idle ]
+        | A -> [ drive o high; goto Idle ]
+        | B -> [ drive o low; goto Idle ]) ]
+
+  let%process p = [ t ]
+  let%program board = chip [ place p [ a => ui 0; b => ui 1; o => uo 0 ] ]
+end
+
+(* r3-b1: 2 lanes on uo pins: the chip's lanes are 4, on uio0..3 only *)
+module Lanes2 = struct
+  open Protodsl.Proto
+
+  let%pin k = output and d1 = output and d0 = output
+  let ltx = line ~tx:(lanes [ d1; d0 ]) (Timing.clocked ~sample:Rise k ~t_low:(cycles 6) ~t_high:(cycles 6))
+  let%param b = bits 8
+  let%transaction t = [ send ltx [ field b ] ]
+  let%process p = [ t ]
+  let%program board = chip [ place p [ k => uo 0; d1 => uo 1; d0 => uo 2 ] ]
+end
+
+(* r3-b1: a receive on our clock with its data on a ui pin (no clock-out
+   there): the clock port sends a word per data word *)
+module Ck_rx = struct
+  open Protodsl.Proto
+
+  let%pin c = output and d = input
+  let l = line ~rx:d (Timing.clocked ~sample:Fall ~idle:low c ~t_low:(cycles 6) ~t_high:(cycles 6))
+  let%result r = bits 8
+  let%transaction t = [ receive l [ field r ] ]
+  let%process p = [ t ]
+  let%program board = chip [ place p [ c => uo 0; d => ui 0 ] ]
+end
+
+(* r3-b1: our clock (no clock-out), SPI mode 1 (Fall, idle low): a bit
+   is high (t_high), then low (t_low); the clock port's word is zeros
+   (Manchester: high for a, low for b), a = t_high *)
+module Ck_m1 = struct
+  open Protodsl.Proto
+
+  let%pin c = output and d = input
+  let l = line ~rx:d (Timing.clocked ~sample:Fall ~idle:low c ~t_low:(cycles 4) ~t_high:(cycles 7))
+  let%result r = bits 8
+  let%transaction t = [ receive l [ field r ] ]
+  let%process p = [ t ]
+  let%program board = chip [ place p [ c => uo 0; d => ui 0 ] ]
+end
+
+(* r3-b1: a long hold (over t_max) is exact: the remainder from now, each
+   chunk from the last T *)
+module Long_hold = struct
+  open Protodsl.Proto
+
+  let%pin o = output
+  let%transaction t = [ drive o high; hold (cycles 100_001); drive o low ]
+  let%process p = [ t ]
+  let%program board = chip [ place p [ o => uo 0 ] ]
+end
+
+(* r3-b1: pins rest when a transaction ends: a driven inout is released,
+   a driven output low (proto.mli, Pins) *)
+module Rest = struct
+  open Protodsl.Proto
+
+  let%pin io = inout and o = output
+  let%transaction t = [ drive io low; drive o high; hold (cycles 10) ]
+  let%process p = [ t ]
+  let%program board = chip [ place p [ io => uio 0; o => uo 0 ] ]
+end
+
+(* r3-b1: a send right after a wait: its setup (PCFGs, the LD of its
+   word) goes before the WAIT, only the OUT after it *)
+module Wait_send = struct
+  open Protodsl.Proto
+
+  let%pin sck = input and cs_n = input and miso = output
+  let l = line ~tx:miso (Timing.clocked_by ~min_period:(cycles 12) ~sample:Fall sck)
+  let%param tb = bits 8
+  let%transaction t = [ wait (falls cs_n); send l [ field tb ] ]
+  let%process p = [ t ]
+  let%program board = chip [ place p [ sck => ui 0; cs_n => ui 1; miso => uo 0 ] ]
+end
+
 let one_inst name p = match Barrel.compile_program name (Protodsl.Proto.ir p) with [ i ] -> i | _ -> failwith name
 
 let fails = ref 0
@@ -367,6 +473,117 @@ let () =
                   | _ -> ()))
             r.unopt)
     insts;
+  (* r3-b1: a machine's pinned port setup comes before its ~on entries: an
+     ~on taken at once (its level holds as the machine starts) jumps to
+     its state, past anything after the check (spi_pair skipped its
+     PCFGs). No port PCFG between an ON and the next label or jump
+     (a conditional branch goes on). *)
+  List.iter
+    (fun (i : Barrel.inst) ->
+      match i.lowered with
+      | None -> ()
+      | Some r ->
+          let armed = ref false in
+          List.iter
+            (function
+              | Barrel_code.Lab _ -> armed := false
+              | Barrel_code.Op (o : Js_asic.Bisa.op) -> (
+                  match o with
+                  | On _ -> armed := true
+                  | Pcfg { p; _ } when !armed && not (Js_asic.Bisa.is_cond_port p) ->
+                      check (i.board ^ "/" ^ i.name ^ ": a port PCFG after an ~on's check") false;
+                      armed := false
+                  | B _ | Bi _ -> () (* the level check's branch: the run goes on *)
+                  | o when Js_asic.Bisa.jumps o -> armed := false
+                  | _ -> ()))
+            r.unopt)
+    insts;
+  (match (one_inst "edges" Edges.board).lowered with
+  | Some r ->
+      let rec after_wait = function
+        | Barrel_code.Op (Js_asic.Bisa.Wait _) :: Barrel_code.Lab _ :: Barrel_code.Op (Js_asic.Bisa.Pcfg { p; reg; _ }) :: _
+        | Barrel_code.Op (Js_asic.Bisa.Wait _) :: Barrel_code.Op (Js_asic.Bisa.Pcfg { p; reg; _ }) :: _ ->
+            Js_asic.Bisa.is_cond_port p && reg = Js_asic.Bisa.ca_clr
+        | _ :: r -> after_wait r
+        | [] -> false
+      in
+      check "edges: the falls wait's CLR right after the rises WAIT" (after_wait r.unopt)
+  | None -> check "edges: compiles" false);
+  (match (one_inst "two_ons" Two_ons.board).lowered with
+  | Some r ->
+      (* the handlers' CLRs: a mask of more than one entry each *)
+      let clrs = List.filter_map (function Barrel_code.Op (Js_asic.Bisa.Pcfg { p; reg; b = I m; _ }) when Js_asic.Bisa.is_cond_port p && reg = Js_asic.Bisa.ca_clr -> Some m | _ -> None) r.unopt in
+      let pops = List.filter (fun m -> m land (m - 1) <> 0) clrs in
+      check (Printf.sprintf "two_ons: both handlers clear both fired bits (CLRs %s)" (String.concat " " (List.map string_of_int clrs))) (List.length pops = 2)
+  | None -> check "two_ons: compiles" false);
+  (match (one_inst "lanes2" Lanes2.board).error with
+  | Some m -> check ("lanes2: rejected: " ^ m) (contains m "lanes")
+  | None -> check "lanes2: 2 lanes on uo pins rejected" false);
+  (match (one_inst "ck_rx" Ck_rx.board).lowered with
+  | Some r ->
+      check "ck_rx: the clock port (uo0, port 8) gets a word"
+        (List.exists (function Js_asic.Bisa.Out { p = 8; f; _ } -> f.tx | _ -> false) (Barrel_code.ops_of r.unopt))
+  | None -> check "ck_rx: compiles" false);
+  (match (one_inst "ck_m1" Ck_m1.board).lowered with
+  | Some r ->
+      let ops = Barrel_code.ops_of r.unopt in
+      let pc reg = List.find_map (function Js_asic.Bisa.Pcfg { p = 8; reg = g; b = I v; _ } when g = reg -> Some v | _ -> None) ops in
+      let word = List.find_map (function Js_asic.Bisa.Out { p = 8; r; _ } -> Some r | _ -> None) ops in
+      let ldi = match word with Some w -> List.find_map (function Js_asic.Bisa.Ldi { rd; imm } when rd = w -> Some imm | _ -> None) ops | None -> None in
+      check "ck_m1: clock port a = t_high (7), b = t_low (4), word zeros" (pc 1 = Some 7 && pc 2 = Some 4 && ldi = Some 0)
+  | None -> check "ck_m1: compiles" false);
+  (match (one_inst "long_hold" Long_hold.board).lowered with
+  | Some r ->
+      let ops = Barrel_code.ops_of r.unopt in
+      let k = (100_001 + Protodsl.Barrel_model.t_max - 1) / Protodsl.Barrel_model.t_max in
+      let has o = List.mem o ops in
+      check "long_hold: ADDT now+(n mod k), then ADDT T+n/k per chunk"
+        (has (Js_asic.Bisa.Addt { b = I (100_001 mod k); base = 1 }) && has (Addt { b = I (100_001 / k); base = 0 })
+        && not (has (Addt { b = I (100_001 / k); base = 1 })))
+  | None -> check "long_hold: compiles" false);
+  (match (one_inst "rest" Rest.board).lowered with
+  | Some r ->
+      let rec before_done = function
+        | Js_asic.Bisa.Drv { p = 0; level = 2 } :: Drv { p = 8; level = 0 } :: Done :: _
+        | Drv { p = 8; level = 0 } :: Drv { p = 0; level = 2 } :: Done :: _ -> true
+        | _ :: r -> before_done r
+        | [] -> false
+      in
+      check "rest: uio0 released, uo0 low before DONE" (before_done (Barrel_code.ops_of r.unopt))
+  | None -> check "rest: compiles" false);
+  (match (one_inst "wait_send" Wait_send.board).lowered with
+  | Some r ->
+      let rec after_wait = function
+        | Barrel_code.Op (Js_asic.Bisa.Wait _) :: (Barrel_code.Op (Js_asic.Bisa.Out _) | Barrel_code.Lab _) :: _ -> true
+        | _ :: r -> after_wait r
+        | [] -> false
+      in
+      check "wait_send: only the OUT after the WAIT" (after_wait r.unopt)
+  | None -> check "wait_send: compiles" false);
+  (* r3-b1: a promoted var word's host home is a page word (its shadow,
+     stored before each DONE), and a fired bit's CLR comes before the
+     plain work after the op it waits behind (no ALU, LD, ST, TIME op
+     right before a CLR) *)
+  List.iter
+    (fun (i : Barrel.inst) ->
+      match i.lowered with
+      | None -> ()
+      | Some r ->
+          let n = i.board ^ "/" ^ i.name in
+          if List.exists (fun (_, h) -> match h with Barrel_layout.Reg _ -> true | Page _ -> false) r.layout.homes then
+            check (n ^ ": a var word with no page home") false;
+          let rec scan prev = function
+            | Barrel_code.Op (Js_asic.Bisa.Pcfg { p; reg; _ } as o) :: rest when Js_asic.Bisa.is_cond_port p && reg = Js_asic.Bisa.ca_clr ->
+                (match prev with
+                | Some (Js_asic.Bisa.Alu _ | Ldi _ | Ld _ | St _ | Time _) -> check (n ^ ": a CLR after plain work") false
+                | _ -> ());
+                scan (Some o) rest
+            | Barrel_code.Op o :: rest -> scan (Some o) rest
+            | Barrel_code.Lab _ :: rest -> scan None rest
+            | [] -> ()
+          in
+          scan None r.unopt)
+    insts;
   let find b n = List.find (fun (i : Barrel.inst) -> i.board = b && i.name = n) insts in
   let ops b n = match (find b n).lowered with Some r -> Barrel_code.ops_of r.unopt | None -> [] in
   check "ethernet/eth_tx: no paired POP (its first stream is one word)"
@@ -452,8 +669,18 @@ let () =
      store, the next call): an overrun of the 1-bit reads at any count *)
   alone_is "usb_ls" "usb_device" None;
   (* the decision point after spi's command byte: the receive split
-     decides after the first bit *)
+     decides after the first 3 bits (r3-b1: a 1-bit keep word blocks the
+     item behind it, tport) *)
   alone_is "spi_pair" "spi_target#1" (Some 1);
+  (match (find "spi_pair" "spi_target#1").lowered with
+  | Some r ->
+      let rec two = function
+        | Js_asic.Bisa.Out { p; n = N 3; f; _ } :: Out _ :: Out { p = q; n = N 5; _ } :: In { p = p'; n = N 3; _ } :: _ when p = q && p = p' && f.keep && not f.rep -> true
+        | _ :: r -> two r
+        | [] -> false
+      in
+      check "spi_target: the split's 3-bit word, the tx port's word, the rest's item, then the IN" (two (Barrel_code.ops_of r.unopt))
+  | None -> ());
   List.iter
     (fun isa ->
       (* between transfers: each of these reconfigures its port (a PCFG,
@@ -680,6 +907,14 @@ let () =
         (Printf.sprintf "held %d: %s" h (String.concat " + " (List.map (fun (t, ts) -> Printf.sprintf "%dx%d" t (List.assoc ts CN.ticks)) got)))
         (got = want && List.fold_left (fun a (t, ts) -> a + (t * List.assoc ts CN.ticks)) 0 got = h))
     [ (4095, [ (4095, 0) ]); (4096, [ (256, 1) ]); (50000, [ (3125, 1) ]); (50001, [ (3125, 1); (1, 0) ]); (1048320, [ (4095, 2) ]); (1048575, [ (4095, 2); (255, 0) ]); (2000000, [ (4095, 2); (3717, 2); (128, 0) ]) ];
+  (* r3-b1: the spare slot entries go to the threads (each to the next
+     even count while they fit); the fit report keeps the count needed *)
+  let ub = Barrel_image.build ~board:"uart" (image "uart" []) ~copies:[] in
+  let need = List.fold_left (fun s (i : Barrel.inst) -> s + match i.alone_a with Some k -> k | None -> 0) 0 (List.filter (fun (i : Barrel.inst) -> i.board = "uart") insts) in
+  check
+    (Printf.sprintf "uart: spare slots to its threads (table %s, used %d of %d)"
+       (String.concat " " (Array.to_list (Array.map string_of_int ub.image.slot_table))) ub.slots_used need)
+    (Array.for_all (fun t -> t >= 0) ub.image.slot_table && ub.slots_used = need);
   (* more than 8 entries chip-wide: the image says so (ethernet's 8 and an i2c node's) *)
   let both = Barrel_image.build ~board:"x" (image "ethernet" [] @ image "i2c_pair" [ "i2c_node#1" ]) ~copies:[] in
   check

@@ -1528,7 +1528,7 @@ let transfer st (line : line) ~recv (hunt : hunt option) (its : node list) =
   (* /r3-a *)
 
 (* a timer of n cycles: ADDT, WAIT; over [t_max] a loop of chunks (LDI,
-   ADDT, WAIT, B, SUB, B) *)
+   ADDT, WAIT, B, SUB, B; r3-b1: + the remainder's ADDT) *)
 let timer n = if n <= t_max then 2 else 7
 
 (* A branch on the first wire bit can queue a reply before reading
@@ -1536,7 +1536,7 @@ let timer n = if n <= t_max then 2 else 7
 let rec steps st = function
   | (Receive (line, None, [Field {x = {e = Reg (_, _, id); width}; bits = None; into = None}]) as rx)
     :: Branch ({e = Select ({e = Reg (_, _, rid); _}, h, l); _}, a, b) :: tail
-    when id = rid && width > 1 && width <= 16 && h = l && h = width - 1
+    when id = rid && width > 3 && width <= 16 && h = l && h = width - 1
       && line.bit_order = Msb_first && line.coding = Nrz && lanes line = 1
       && (match line.timing with Clocked_by _ -> true | _ -> false) ->
       step st rx;
@@ -1544,8 +1544,10 @@ let rec steps st = function
       let saved = st.last in
       (match x.trace with
        | Ev ({k = In; bits; _} as e) :: rest when bits = width ->
-           x.trace <- Ev {e with k = Skip; bits = width - 1; c = 0; rx = false}
-                      :: Ev {e with bits = 1} :: rest
+           (* r3-b1: the first word is 3 bits (compile/barrel_lower.ml's
+              split_first: a 1-bit keep word blocks the item behind it) *)
+           x.trace <- Ev {e with k = Skip; bits = width - 3; c = 0; rx = false}
+                      :: Ev {e with bits = 3} :: rest
        | _ -> assert false);
       st.acc <- 0;
       op st 1;
