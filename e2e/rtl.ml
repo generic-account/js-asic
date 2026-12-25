@@ -338,7 +338,7 @@ let go t =
      (found at the edge it changes; without the probe, the next slot-0
      cycle after the commit) *)
   t.arm <- (if t.table <> None then Some ready else None);
-  submit t (H.go_ops t.img.slot_table) (fun _ -> ());
+  submit t (H.board_go_ops t.img.slot_table) (fun _ -> ());
   if not (run_until_idle t) then failwith "e2e: the load did not finish";
   let n = ref 0 in
   while t.arm <> None && !n < 32 do

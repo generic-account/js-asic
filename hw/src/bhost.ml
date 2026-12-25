@@ -4,7 +4,8 @@
    drivers and the boot program. 3: pin drivers 1 + j, the shared clock of
    clock nets 2j and 2j + 1, and 3, of all four; 4: each entry's first
    start, its pre-run and its ready cycle; 5: the condition unit's entries
-   replace the nets, ISA A rev 3 (Bisa 3), cond ctl's tick select). The
+   replace the nets, ISA A rev 3 (Bisa 3), cond ctl's tick select; 6:
+   go restarts the condition unit's history). The
    owner of both: this file. Writers:
    compile/barrel_image.ml (jsc -target barrel-a -emit DIR). Readers: the
    e2e harness (e2e/), a board-side host driver.
@@ -112,7 +113,10 @@
                  Its line setup is then done before cycle 0, and its
                  first item reaches the port by its ready cycle. A start
                  after go runs the entry itself (no pre-run).
-     go          the slot table: 0x3000..0x3003 (entry = 8 | thread, two a
+     go          a CLR of every cond entry's fired bit and counter (0x32C0
+                 <- 0xFFFF: a [stable] counts from here, as the
+                 interpreter's from reset, not from the load), the slot
+                 table: 0x3000..0x3003 (entry = 8 | thread, two a
                  byte, low nibble first), then 0x3004 <- 1: applied whole at
                  the next slot-0 cycle. Threads started while the table is
                  empty do not issue, so start-all-then-go starts every thread
@@ -142,12 +146,12 @@
    Times: a frame of n bytes takes 8 n + 3 SPI clocks + framing; the
    harness runs SPI at 4 chip cycles per clock (15 MHz at 60 MHz).
 
-   ==== 3. Gaps (version 5) ====
+   ==== 3. Gaps (version 6) ====
    The image records what the compiler gives; the builder adds a gap line
    for what the chip cannot take yet:
    - copies (Ir.copy): bchip has no copy path. *)
 
-let version = 5
+let version = 6
 
 (* ---------------- Image ---------------- *)
 
@@ -356,6 +360,10 @@ let go_ops table =
   let nib e = if e < 0 then 0 else 8 lor e in
   let bytes = List.init 4 (fun k -> nib table.(2 * k) lor (nib table.((2 * k) + 1) lsl 4)) in
   [ Write (slots_addr, bytes); Write (commit_addr, [ 1 ]) ]
+
+(* the board's go (section 2): the conditions' history restarts, then the slot table *)
+let restart_conds_ops = [ Write (cond_clr_addr, le16 0xffff) ]
+let board_go_ops table = restart_conds_ops @ go_ops table
 
 let status_ops ~tid = [ Read (thread_addr tid, 2) ]
 
