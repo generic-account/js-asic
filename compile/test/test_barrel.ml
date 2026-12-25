@@ -196,6 +196,16 @@ let r3_b2 () =
     ~on_op:(fun o armed ->
       match o with Out { p; f = { seg = true; _ }; _ } -> check (Printf.sprintf "answer: RX item armed under the answer on %d" p) (not (List.mem p armed)) | _ -> ())
     (fun _ armed _ -> check "answer: no RX item armed at the end" (armed = []));
+  (* each answer symbol's last segment is marked last (the port idles after it: no underrun) *)
+  let ac = List.filter_map (function Barrel_code.Op o -> Some o | Lab _ -> None) a.code in
+  let rec lasts = function
+    | Js_asic.Bisa.Out { f = { seg = true; last; _ }; _ } :: (o :: _ as r) ->
+        (match o with Js_asic.Bisa.Ldi _ -> () | _ -> check "answer: a symbol's last segment is marked last" last);
+        lasts r
+    | _ :: r -> lasts r
+    | [] -> ()
+  in
+  lasts ac;
   (* the Manchester receive after its edge: configured before the wait
      (the OUT is the op after it), and timed from the edge: 2 slots (1
      slot: the item 13 cycles after the fall is seen, 9 at 2) *)

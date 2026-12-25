@@ -3266,7 +3266,10 @@ let soft_pulses_answer st ~(pin : pin) ~zero ~one =
     if n > Rm.phase_max then issue st "a pulse segment over %d counts of its port's tick" Rm.phase_max;
     [ Ldi { rd = tr; imm = n land 0xFFF }; Out { p = pn; r = tr; n = N 1; f = { B.no_flags with seg = true; tx = lv <> Released; keep = lv = High }; msb = false } ]
   in
-  let sym l = match List.concat_map seg l with ld :: rest -> ld :: B.Wait { src0 = B.src_pin_low pn; src1 = B.src_none; target = 0 } :: rest | [] -> [] in
+  (* the symbol's last segment is marked last: the port goes idle after it
+     (no underrun), and the wait for idle below ends there *)
+  let last_seg (ops : B.op list) = match List.rev ops with B.Out o :: r -> List.rev (B.Out { o with f = { o.f with last = true } } :: r) | _ -> ops in
+  let sym l = match last_seg (List.concat_map seg l) with ld :: rest -> ld :: B.Wait { src0 = B.src_pin_low pn; src1 = B.src_none; target = 0 } :: rest | [] -> [] in
   let idle : B.op = Pcfg { p = pn; reg = 3; sub = Pm.x_wait; b = R 0 } in
   match List.find_opt (fun s -> s.s_key = key) st.softs with
   | Some s -> s
