@@ -1609,10 +1609,19 @@ let plain (o : B.op) = match o with Alu _ | Ldi _ | Ld _ | St _ | Ldx _ | Crc _ 
    queued has that size. It goes before the IN of the word before, with
    only register ops between (the port then switches size at that word's
    end); else here. *)
+(* r3-c: a 1-bit word on our clock (clock-out). tport takes no item while a
+   keep word is in its last bit, which is all of a 1-bit word, and a
+   repeating one repeats at once: nothing could follow it. So each 1-bit
+   read is its own item, not repeating, written after the IN before it (a
+   pause of our clock, no underrun); and no item goes before a 1-bit IN. *)
+let ours_co st fr = fr.recv && fr.cport = None && match st.cur with Some x -> x.x_mode = Tours | None -> false
+(* /r3-c *)
+
 let rx_item st fr n =
   if fr.recv && fr.rxn <> Some n then (
     fr.rxn <- Some n;
-    let o = B.Out { p = fr.port; r = 0; n = N n; f = { B.rx_flags with rep = true }; msb = false } in
+    let co1 = ours_co st fr && n = 1 (* r3-c *) in
+    let o = B.Out { p = fr.port; r = 0; n = N n; f = { B.rx_flags with rep = not co1 }; msb = false } in
     (* ops the item may move before: no port op of this port, no call, no
        join (a label stops the strip below); a branch out (an ~else_) is
        fine: that path aborts the port *)
@@ -1670,6 +1679,7 @@ let rx_item st fr n =
           match find [] x.x_trace with
           | Some (seen, ie, pre, rest) -> (
               match List.rev pre with
+              | B.In { n = N 1; _ } :: _ when ours_co st fr -> false (* r3-c *)
               | (B.In { p = ip; _ } as inop) :: before when ip = fr.port -> (
                   match region inop with
                   | Some (since, r) ->
@@ -1716,6 +1726,7 @@ let port_in ?into st fr n =
     rx_item st fr n';
     let r = match into with Some r when early = None -> r | _ -> alloc st in
     emit st (In { r; p = fr.port; n = N n'; al = al fr });
+    if n' = 1 && ours_co st fr then fr.rxn <- None (* r3-c: the next read, its own item *);
     event_ev st (if fr.recv then Ev_in else Ev_rd) (max 1 (n' / lanes fr.line));
     let r =
       match early with
@@ -4007,7 +4018,29 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
         | None -> emit st (Drv { p = port; level = (if line.tx = None then 2 else level_code line.idle) }))
       else (
         if not (List.mem port st.rx_open) then st.rx_open <- port :: st.rx_open;
-        st.rxq <- (match fr.rxn with Some n -> (port, n) :: List.remove_assoc port st.rxq | None -> List.remove_assoc port st.rxq));
+        st.rxq <- (match fr.rxn with Some n -> (port, n) :: List.remove_assoc port st.rxq | None -> List.remove_assoc port st.rxq);
+        (* r3-c: on our clock the receive's clock stops at its end (a late
+           next item is a pause, tport section 3): its last RX item, read by
+           one IN after it in straight code, does not repeat (a repeat would
+           clock a word nobody reads: an overrun while the thread is slow;
+           a label between them may be a loop's) *)
+        if x.x_mode = Tours && cport = None then (
+          let rec find ins = function
+            | C.Op (Out { p; r; n; f; msb } as o0) :: _ when p = port && f.keep && f.rep && (not f.tx) && ins = 1 -> Some (B.Out { p; r; n; f = { f with rep = false }; msb }, o0)
+            | C.Op (In { p; _ } | Inc { p; _ }) :: rest when p = port -> find (ins + 1) rest
+            | C.Op o :: rest when plain o || (match o with Push _ | Pop _ -> true | _ -> false) -> find ins rest
+            | C.Op (Out { p; _ } | Pcfg { p; _ }) :: rest when p <> port -> find ins rest
+            | C.Lab _ :: rest when ins = 0 -> find ins rest (* the stream's end, after its read *)
+            | _ -> None
+          in
+          match find 0 st.c.rev with
+          | Some (o1, o0) ->
+              st.c.rev <- List.map (function C.Op o' when o' == o0 -> C.Op o1 | i -> i) st.c.rev;
+              if List.memq o0 st.timed_ops then st.timed_ops <- o1 :: st.timed_ops;
+              st.attr <- (o1, (match List.assq_opt o0 st.attr with Some c -> c | None -> st.cat)) :: st.attr;
+              st.rxq <- List.remove_assoc port st.rxq
+          | None -> ())
+        (* /r3-c *));
       (* r3-c: a send under an armed ~on: not through yet ([open_sends]) *)
       if (not recv) && st.ons > 0 then open_sends := port :: List.filter (( <> ) port) !open_sends;
       (* /r3-c *)

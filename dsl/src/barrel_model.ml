@@ -484,6 +484,8 @@ let port_in st fr n =
   if (not fr.frecv) && not fr.oe then (
     op st 2;
     event st Out (max 1 (n / fr.ln)));
+  (* a 1-bit read on our clock: its own item (compile/barrel_lower.ml's ours_co) *)
+  if fr.frecv && n = 1 && (match fr.line.timing with Clocked _ -> true | _ -> false) then op st 1;
   op st 1;
   event ~rx:fr.frecv st In (max 1 (n / fr.ln));
   if fr.nrzi then op st 7
