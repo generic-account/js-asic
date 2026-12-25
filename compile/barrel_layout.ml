@@ -13,7 +13,7 @@ type csrc = Cpin of int | Cflag of int | Cent of int | Czero
    16, 256, Cond.tick_unit); [low]: needs entries 0-3 (a counter, a
    net); [owned]: its thread clears its fired bit or counter or writes
    its thr (not shared with another thread's) *)
-type cond = { a : csrc; b : csrc; lut : int; held : bool; thr : int; ts : int; low : bool; owned : bool }
+type cond = { a : csrc; b : csrc; lut : int; held : bool; thr : int; ts : int; low : bool; owned : bool; count_to : bool (* r3-g: count-to mode (a long stable's) *) }
 
 type t = {
   homes : ((int * int) * home) list; (* (IR reg id, 16-bit word k) -> where it lives *)

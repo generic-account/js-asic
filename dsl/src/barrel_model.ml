@@ -463,7 +463,10 @@ let sflag ?(x : expr option) st (d : expr) =
       match p.e with
       | Reg (_, _, id) when List.mem id st.cn.flags ->
           op st (match x with Some { e = Const _; _ } -> 1 | _ -> 6);
-          if Cond_net.restarted st.cn id <> [] then op st 1
+          if Cond_net.restarted st.cn id <> [] then op st 1;
+          (* r3-g: a long stable's P: its pulse in the CLR's cycle (EVT, CMP, B, CLR) *)
+          op st (4 * List.length (Cond_net.restarted_fired st.cn id))
+          (* /r3-g *)
       | _ -> ())
     (dest_parts d)
 
@@ -1234,9 +1237,11 @@ let hw_hunt_ok (line : line) (h : hunt) its =
 let rec reads_back (l : node list) =
   List.exists
     (function
-      | Field { into = Some _; _ } | By_receiver _ | Arbitration _ -> true
+      (* (round3 merge, lin since r3-g lowers it) a monitored region reads
+         back, as the lowering's (its rnet: a net entry in 0-3) *)
+      | Field { into = Some _; _ } | By_receiver _ | Arbitration _ | Monitored _ -> true
       | Stream { into = Some _; _ } -> true
-      | Crc { over; _ } | Stuffed { over; _ } | Monitored { over; _ } | Chars { over; _ } -> reads_back over
+      | Crc { over; _ } | Stuffed { over; _ } | Chars { over; _ } -> reads_back over
       | Branch (_, a, b) -> reads_back a || reads_back b
       | _ -> false)
     l
@@ -1648,6 +1653,18 @@ and step st (n : node) =
       (* timed from the transfer before: its least cycles *)
       let d = match t with Cycles n -> n | Cycles_of (_, b) -> Option.value (Option.bind b tmin) ~default:0 in
       st.pend <- List.map (fun (s, g) -> (s, Jhold d :: g)) st.pend
+  (* r3-g: a long stable alone, counted in software (barrel_lower
+     soft_stable): over vars, the test of c, WAIT, the reads (5), rem (6)
+     and the chunks' setup and WAIT (17); over pins, the reads, both
+     paths and the rem (29), the chunks (17); after the last WAIT the
+     check (2, pins: EVT, BEQI) and the count (2) *)
+  | Wait (c, None, None, _) when Cond_net.long_of st.cn c <> None ->
+      st.last <- None;
+      let pin = match Cond_net.long_of st.cn c with Some (Lpin _) -> true | _ -> false in
+      (match c.e with Stable (x, _) when not pin -> op st (test st x + 1 + 5 + 6 + 17) | _ -> op st (29 + 17));
+      st.pend <- [];
+      op st ((if pin then 2 else 0) + 2)
+  (* /r3-g *)
   | Wait (c, t, el, else_) ->
       st.last <- None;
       if el <> None then op st 1;
