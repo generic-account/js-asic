@@ -368,10 +368,11 @@ let decode (w : Signal.t) : Signal.t Ctl.t =
   (* the registers the op really reads (Bisa.effects; barrel.ml's Hz
      takes its RAW hazards from these): the A word (pa), the B word (rb).
      Not reads: SET, LDI, PCFGI (its reg field overlaps rd / pa), AT, DRV,
-     OUTC / INC (rd holds the channel), an OUT that neither drives nor
-     sends a segment (its word is not used) *)
+     OUTC / INC (rd holds the channel), an OUT that neither drives, keeps
+     nor sends a segment (its word is not used; an RX word's is the hunt
+     pattern under mode hs: Bisa version 4) *)
   let pf_bit k = bit (f Bisa.F.pf) k in
-  let out_word = is Op.out &: ~:(abit Bisa.F.a_at) &: (pf_bit 0 |: pf_bit 4) in
+  let out_word = is Op.out &: ~:(abit Bisa.F.a_at) &: (pf_bit 0 |: pf_bit 1 |: pf_bit 4) in
   let rd_a =
     (is_alu &: ~:set)
     |: any [ Op.crc; Op.ldx; Op.stx; Op.sett; Op.pcfg ]

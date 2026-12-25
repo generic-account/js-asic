@@ -210,11 +210,14 @@ let first_item (o : B.op) = match o with Out _ | In _ | At _ | Drv _ | Outc _ | 
    whose first slot table entry is [first]: its first op is in X at
    [first] + 1, each later one at the issue rule of variant A (exact for A
    at 1, 2, 4, 8 slots; B and C issue sooner: an upper bound), along every
-   path (both ways of a branch, JMP and CALL followed, [max_seg] ops at
+   path (both ways of a branch, JMP and CALL followed, RET back to the
+   CALL (r3-b2), [max_seg] ops at
    most a path; the latest), then the pipe. *)
 let ready_cycles ?(first = 0) (prog : B.op array) pc k =
   let best = ref 0 and steps = ref 0 in
-  let rec walk pc st n =
+  (* r3-b2: [ret]: the return PCs of the CALLs followed (a RET goes back
+     there; a path ends at a RET only at the entry's own level) *)
+  let rec walk ?(ret = []) pc st n =
     incr steps;
     let at = if pc >= 0 && pc < Array.length prog && !steps < 4096 then Some prog.(pc) else None in
     match at with
@@ -232,13 +235,16 @@ let ready_cycles ?(first = 0) (prog : B.op array) pc k =
         if first_item o || n >= max_seg then best := max !best t
         else (
           match o with
-          | Jmp { target } | Call { target } -> walk target st (n + 1)
-          | B { cc = Always; target } -> walk target st (n + 1)
+          | Jmp { target } -> walk ~ret target st (n + 1)
+          | Call { target } -> walk ~ret:((pc + 1) :: ret) target st (n + 1)
+          | B { cc = Always; target } -> walk ~ret target st (n + 1)
           | B { target; _ } | Bi { target; _ } | Dbnz { target; _ } ->
-              walk target { st with R.last = st.R.last } (n + 1);
-              walk (pc + 1) st (n + 1)
+              walk ~ret target { st with R.last = st.R.last } (n + 1);
+              walk ~ret (pc + 1) st (n + 1)
+          | Ret when ret <> [] -> walk ~ret:(List.tl ret) (List.hd ret) st (n + 1)
           | Ret | Done | Fail _ -> best := max !best t
-          | _ -> walk (pc + 1) st (n + 1))
+          | _ -> walk ~ret (pc + 1) st (n + 1))
+  (* /r3-b2 *)
   in
   walk pc (R.issue_start R.A k) 0;
   !best + R.pipe
@@ -265,6 +271,7 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
      position; numbers after all threads: [cond_num]) *)
   let cents = ref [] and cflags = ref 0 in
   let cond_fix = ref [] (* (base, length, local entry -> position, local flag -> chip flag, local net -> local entry) *) in
+  let cond_init = Hashtbl.create 8 (* r3-de: tid -> its first start's cond ops (Lay.cond_init), its entry -> position map *) in
   let cond_pos (c : Lay.cond) key =
     let rec find i = function
       | [] -> None
@@ -328,8 +335,9 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
                   let emap = Array.make (List.length lay.conds) 0 in
                   List.iteri
                     (fun k (c : Lay.cond) ->
-                      let src : Lay.csrc -> _ = function Cpin p -> `P p | Cflag j -> `F fmap.(j) | Cent j -> `E emap.(j) | Czero -> `Z in
-                      emap.(k) <- cond_pos c (src c.a, src c.b, c.lut, c.held, c.thr, c.ts))
+                      (* r3-g: an entry reading itself (a long stable's P): `S *)
+                      let src : Lay.csrc -> _ = function Cpin p -> `P p | Cflag j -> `F fmap.(j) | Cent j when j = k -> `S | Cent j -> `E emap.(j) | Czero -> `Z in
+                      emap.(k) <- cond_pos c (src c.a, src c.b, c.lut, (c.held, c.count_to), c.thr, c.ts))
                     lay.conds;
                   let reloc k (o : B.op) : B.op =
                     let o = Barrel_code.retarget (fun t -> t + base) o in
@@ -350,6 +358,7 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
                   in
                   let ops = Array.mapi reloc la.a_ops in
                   cond_fix := (base, Array.length ops, emap, fmap, Array.of_list lay.nets, bi.name) :: !cond_fix;
+                  if lay.cond_init <> [] then Hashtbl.replace cond_init tid (lay.cond_init, emap) (* r3-de *);
                   code := ops :: !code;
                   pc := !pc + Array.length ops;
                   let entries = List.map (fun (n, l) -> (n, base + Barrel_code.resolve la.a_label l)) r.entries in
@@ -405,6 +414,47 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
       members
   in
   let threads = List.filter_map Fun.id threads in
+  (* r3-b1: the slot entries no thread needs go to the threads: each, in
+     order, to the next even count (1 -> 2 -> 4 -> 8) while the table has
+     room. The timing checks hold at more slots (an op issues no later),
+     and the reference has no issue latency: a thread whose timing the
+     checks do not bound (an ~on handler against the next edge, a wait's
+     reaction before a their-clock transfer, a hold between drives) runs
+     closer to it. The fit report keeps the counts needed.
+     JS_BARREL_SPARE=0: the counts needed only. *)
+  (* not a thread with a delay from an op's issue (ADDT now+): the
+     compiler sizes it for its own slot count (dshot's gap after a frame,
+     ADDT now+half: at more slots each frame starts earlier, and the
+     drift adds a frame), when it has port items *)
+  let now_timed (bi : Barrel.inst) =
+    match bi.lowered with
+    | Some r ->
+        (* with port items (a frame's end is the port's, the delay the op's:
+           sized for the slots); drives alone (ons) only gain *)
+        let ops = (Barrel_code.layout_a r.code).a_ops in
+        Array.exists (function B.Addt { base = 1; _ } -> true | _ -> false) ops && Array.exists (function B.Out _ -> true | _ -> false) ops
+    | None -> false
+  in
+  let need = List.fold_left (fun s (_, _, _, _, _, _, _, k) -> s + k) 0 threads in
+  let threads =
+    if need > 8 || Sys.getenv_opt "JS_BARREL_SPARE" = Some "0" then threads
+    else
+      let a = Array.of_list threads in
+      let total () = Array.fold_left (fun s (_, _, _, _, _, _, _, k) -> s + k) 0 a in
+      let bumped = ref true in
+      while !bumped do
+        bumped := false;
+        Array.iteri
+          (fun i (tid, ii, bi, r, entries, regs, ports, k) ->
+            let k' = if k < 2 then 2 else if k < 4 then 4 else 8 in
+            if k < 8 && total () - k + k' <= 8 && not (now_timed bi) then (
+              a.(i) <- (tid, ii, bi, r, entries, regs, ports, k');
+              bumped := true))
+          a
+      done;
+      Array.to_list a
+  in
+  (* /r3-b1 *)
   (* the clock nets: a shared clock pin of 3 or 4 data ports takes all 4
      (pin driver 3; a missing one repeats the last), shared pins of 2 a
      pair each (nets 0-1, 2-3: driver 1 + j), then the single ones *)
@@ -451,9 +501,11 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
     let by_num = List.sort compare (List.mapi (fun i _ -> (cond_num.(i), i)) !cents) in
     List.map
       (fun (_, i) ->
-        let (a, b, lut, held, thr, ts), _, _ = List.nth !cents i in
-        let s = function `P p -> p | `F f -> Js_asic.Cond.src_flag + (f land 7) | `E j -> Js_asic.Cond.src_entry + cond_num.(j) | `Z -> 40 in
-        (Js_asic.Cond.src_word (s a) (s b), lut, (if held then Js_asic.Cond.ctl_word ~ts ~mode:Js_asic.Cond.m_held ~n:1 () else 0), thr))
+        let (a, b, lut, (held, cto), thr, ts), _, _ = List.nth !cents i in
+        let s = function `P p -> p | `F f -> Js_asic.Cond.src_flag + (f land 7) | `E j -> Js_asic.Cond.src_entry + cond_num.(j) | `S -> Js_asic.Cond.src_entry + cond_num.(i) | `Z -> 40 in
+        (* r3-g: count-to *)
+        let mode = if cto then Some Js_asic.Cond.m_count_to else if held then Some Js_asic.Cond.m_held else None in
+        (Js_asic.Cond.src_word (s a) (s b), lut, (match mode with Some mode -> Js_asic.Cond.ctl_word ~ts ~mode ~n:1 () | None -> 0), thr))
       by_num
   in
   (* the boot program: each port's idle (mode idle bits; clock-out's ext
@@ -527,7 +579,15 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
   next := !next + !table_words;
   (* packing: a byte FIFO whose code moves pairs *)
   let packed = Hashtbl.create 8 in
-  Array.iter (fun (o : B.op) -> match o with Push { ch; pair = true; _ } | Pop { ch; pair = true; _ } -> Hashtbl.replace packed ch () | _ -> ()) prog;
+  (* a pair also moves as one 16-bit port word (INC, OUTC of a byte channel) *)
+  let width_of c = List.find_map (fun (c', (ch : Ir.channel), _) -> if c' = c then Some ch.chan_width else None) !chans in
+  Array.iter
+    (fun (o : B.op) ->
+      match o with
+      | Push { ch; pair = true; _ } | Pop { ch; pair = true; _ } -> Hashtbl.replace packed ch ()
+      | (Inc { ch; n; _ } | Outc { ch; n; _ }) when n > 8 && width_of ch = Some 8 -> Hashtbl.replace packed ch ()
+      | _ -> ())
+    prog;
   let rings =
     List.map
       (fun (c, (ch : Ir.channel), tid) ->
@@ -552,24 +612,115 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
     pc
   in
   let split = Hashtbl.create 8 in
-  List.iter
-    (fun (_, _, _, _, entries, _, _, _) ->
-      List.iter
-        (fun (_, pc) ->
-          if not (Hashtbl.mem split pc) then
-            let seg, p = setup_segment prog pc in
-            let n = Array.length seg in
-            let f =
-              if p = [] then (None, pc)
-              else
-                let pre = add (List.map (fun i -> seg.(i)) p @ [ B.Done ]) in
-                let kept = List.filter (fun i -> not (List.mem i p)) (List.init n Fun.id) in
-                if kept = List.init (List.length kept) (fun j -> List.length p + j) then (Some pre, pc + List.length p)
-                else (Some pre, add (List.map (fun i -> seg.(i)) kept @ [ B.Jmp { target = pc + n } ]))
-            in
-            Hashtbl.replace split pc f)
-        entries)
-    threads;
+  (* r3-de: the held entries count from the board's start. proto.mli's
+     stable counts from reset (the interpreter's cycle 0, the RTL's ready
+     cycle); a counter configured with the load has counted through it,
+     the boot and the pre-runs, so a [stable] would hold at once. The
+     ready copy zeroes every held entry's counter (CLR cnt mask) just
+     before its first timed op (the first item, a hold or a WAIT: where
+     its ready cycle is counted to, the RTL's cycle 0): the copy goes on
+     past the segment, every path up to its first timed op (or CALL), and
+     there a CLR, that op and a JMP back into the code after it; at most [max_trace] ops,
+     else the CLR ends the copy. *)
+  let held_mask = List.fold_left (fun m (j, (_, _, ctl, _)) -> if ctl land 3 = Js_asic.Cond.m_held then m lor (1 lsl (8 + j)) else m) 0 (List.mapi (fun j c -> (j, c)) conds_img) in
+  let with_clr (ops : B.op list) =
+    let clr = B.Pcfg { p = B.cond_port 0; reg = B.ca_clr; sub = 0; b = I held_mask } in
+    let rec ins = function [] -> [ clr ] | o :: r when first_item o -> clr :: o :: r | o :: r -> o :: ins r in
+    if held_mask = 0 then ops else ins ops
+  in
+  let max_trace = 48 in
+  (* the code from [from] up to each path's first timed op, copied to
+     [base]: branches between copied ops retargeted, the rest as they are *)
+  let trace_copy from base =
+    let clr = B.Pcfg { p = B.cond_port 0; reg = B.ca_clr; sub = 0; b = I held_mask } in
+    let idx = Hashtbl.create 16 and slots = ref [] and n = ref 0 and queue = Queue.create () in
+    let push x = slots := x :: !slots; incr n in
+    let rec chain pc =
+      if !n > max_trace || pc < 0 || pc >= Array.length prog then raise Exit
+      else if Hashtbl.mem idx pc then push (`Copy pc)
+      else (
+        Hashtbl.replace idx pc !n;
+        let o = prog.(pc) in
+        if first_item o || (match o with Call _ -> true | _ -> false) then (push (`Op clr); push (`Op o); push (`Op (B.Jmp { target = pc + 1 })))
+        else
+          match o with
+          | Done | Fail _ | Ret -> push (`Orig pc)
+          | Jmp { target } | B { cc = Always; target } -> push (`Orig pc); Queue.add target queue
+          | B { target; _ } | Bi { target; _ } | Dbnz { target; _ } -> push (`Orig pc); Queue.add target queue; chain (pc + 1)
+          | _ -> push (`Orig pc); chain (pc + 1))
+    in
+    match
+      chain from;
+      while not (Queue.is_empty queue) do
+        let t = Queue.pop queue in
+        if not (Hashtbl.mem idx t) then chain t
+      done
+    with
+    | exception Exit -> None
+    | () ->
+        let at t = base + Hashtbl.find idx t in
+        Some
+          (List.rev_map
+             (function
+               | `Op o -> o
+               | `Copy pc -> B.Jmp { target = at pc }
+               | `Orig pc -> (
+                   match prog.(pc) with
+                   | (B _ | Bi _ | Dbnz _ | Jmp _) as o -> Barrel_code.retarget at o
+                   | o -> o))
+             !slots)
+  in
+  (* /r3-de *)
+  (* r3-de: the copied paths first; without them if that does not fit;
+     then the CLR alone *)
+  let build_firsts ?(clr_only = false) ~trace () =
+    extra := [];
+    at := Array.length prog;
+    Hashtbl.reset split;
+    List.iter
+      (fun (tid, _, _, _, entries, _, _, _) ->
+        (* r3-de: the thread's run-time tick selects, renumbered, head each pre-run *)
+        let ci =
+          match Hashtbl.find_opt cond_init tid with
+          | None -> []
+          | Some (ops, emap) ->
+              List.map (fun (o : B.op) -> match o with Pcfg ({ p; _ } as x) when B.is_cond_port p -> B.Pcfg { x with p = B.cond_port cond_num.(emap.(p - 24)) } | o -> o) ops
+        in
+        (* /r3-de *)
+        List.iter
+          (fun (_, pc) ->
+            if not (Hashtbl.mem split pc) then
+              let seg, p = setup_segment prog pc in
+              let n = Array.length seg in
+              let f =
+                (* r3-de: with held entries, a ready copy always (its CLR) *)
+                if held_mask <> 0 && clr_only then (None, add (with_clr [] @ [ B.Jmp { target = pc } ]))
+                else if held_mask <> 0 then
+                  let pre = if p = [] && ci = [] then None else Some (add (ci @ List.map (fun i -> seg.(i)) p @ [ B.Done ])) in
+                  let kept = List.map (fun i -> seg.(i)) (List.filter (fun i -> not (List.mem i p)) (List.init n Fun.id)) in
+                  let tail = if (not trace) || List.exists first_item kept then None else trace_copy (pc + n) (!at + List.length kept) in
+                  match tail with
+                  | Some t -> (pre, add (kept @ t))
+                  | None when p = [] && not trace -> (pre, add (with_clr [] @ [ B.Jmp { target = pc } ]))
+                  | None -> (pre, add (with_clr kept @ [ B.Jmp { target = pc + n } ]))
+                else (* /r3-de *)
+                if p = [] then (None, pc)
+                else
+                  let pre = add (List.map (fun i -> seg.(i)) p @ [ B.Done ]) in
+                  let kept = List.filter (fun i -> not (List.mem i p)) (List.init n Fun.id) in
+                  if kept = List.init (List.length kept) (fun j -> List.length p + j) then (Some pre, pc + List.length p)
+                  else (Some pre, add (List.map (fun i -> seg.(i)) kept @ [ B.Jmp { target = pc + n } ]))
+              in
+              Hashtbl.replace split pc f)
+          entries)
+      threads
+  in
+  let over () = Array.length prog + List.length !extra > prog_words in
+  build_firsts ~trace:true ();
+  if over () then build_firsts ~trace:false ();
+  (* at last, no pre-runs: only the CLR *)
+  if over () && held_mask <> 0 then build_firsts ~clr_only:true ~trace:false ();
+  (* /r3-de *)
   let fits = Array.length prog + List.length !extra <= prog_words in
   let prog = if fits then Array.append prog (Array.of_list !extra) else prog in
   (* the slot table (as below): each thread's first entry *)
@@ -611,6 +762,9 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
   let want = List.map (fun (t : H.thread) -> (t.tid, t.t_slots)) threads_img in
   let used = List.fold_left (fun s (_, k) -> s + k) 0 want in
   if used > 8 then problem "slot entries %d > 8" used;
+  (* r3-b1: the fit report's count: the entries needed (spares aside) *)
+  let used = if used <= 8 then need else used in
+  (* /r3-b1 *)
   let table = slot_table want in
   if used <= 8 then
     List.iter (fun (t, k) -> if not (slot_gaps_ok table (t, k)) then problem "slot table: thread %d's %d entries are not evenly spaced (H6)" t k) want;
@@ -622,7 +776,9 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
       slot_table = table;
       threads = threads_img;
       chans = List.map (fun (_, _, _, _, c) -> c) rings;
-      polys = !polys;
+      (* r3-de: the CRC table holds each poly MSB-aligned in 32 bits (Bhost
+         polys; the CRC op's feedback is bit 31, Bisa section 3) *)
+      polys = List.map (fun (w, p) -> (w, (p lsl (32 - w)) land 0xFFFFFFFF)) !polys;
       conds = conds_img;
       cknets = !cknets;
       pindrv = !pindrv;

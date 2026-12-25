@@ -89,8 +89,25 @@ let fault t what =
   t.faults <- t.faults + 1;
   Trace.add t.trace (Fault { t = now t; what })
 
+(* E2E_VCD=dir: each RTL chip's whole design (internals too) to
+   dir/<n>.vcd, numbered in creation order (the ISA probes, created at exit,
+   come last; slow: for tracing one test) *)
+let vcd_n = ref 0
+
+let make_sim () =
+  match Sys.getenv_opt "E2E_VCD" with
+  | None -> Sim.create ~config Bc.create
+  | Some dir ->
+      incr vcd_n;
+      (try Sys.mkdir dir 0o755 with Sys_error _ -> ());
+      let oc = open_out (Filename.concat dir (Printf.sprintf "%d.vcd" !vcd_n)) in
+      (* not closed: the chip runs on in the harness's at_exit; the
+         runtime flushes open channels last *)
+      let sim = Sim.create ~config:Cs.Config.trace_all Bc.create in
+      Hardcaml.Vcd.wrap oc sim
+
 let create img =
-  let sim = Sim.create ~config Bc.create in
+  let sim = make_sim () in
   let t =
     {
       sim;
@@ -291,7 +308,10 @@ let go t =
   | Some pc ->
       (* thread 0 runs the boot (the ports' idle levels), alone *)
       submit t (H.start_ops ~tid:0 ~pc @ H.go_ops (Array.make 8 0)) (fun _ -> ());
-      poll_done 0 "boot");
+      poll_done 0 "boot";
+      (* its status idle again (Bhost 6) *)
+      submit t (H.unboot_ops ~pc) (fun _ -> ());
+      if not (run_until_idle t) then failwith "e2e: the boot's end did not finish");
   List.iter (fun j -> Queue.add j t.jobs) pre;
   if not (run_until_idle t) then failwith "e2e: the calls before go did not finish";
   (* first starts (E2E_FIRST=0: none, no hold; the entries as started) *)
@@ -321,7 +341,7 @@ let go t =
      (found at the edge it changes; without the probe, the next slot-0
      cycle after the commit) *)
   t.arm <- (if t.table <> None then Some ready else None);
-  submit t (H.go_ops t.img.slot_table) (fun _ -> ());
+  submit t (H.clear_conds_ops @ H.go_ops t.img.slot_table) (fun _ -> ());
   if not (run_until_idle t) then failwith "e2e: the load did not finish";
   let n = ref 0 in
   while t.arm <> None && !n < 32 do

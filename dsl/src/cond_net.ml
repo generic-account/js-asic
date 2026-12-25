@@ -21,9 +21,13 @@
      - 1 = thr * u: the smallest u of 1, 16, 256 with h / u <= 4095, thr =
      h / u; a remainder (h mod u, or past 4095 x 256) is a chained held
      entry of its own ([pieces]; stable (stable c a) b = stable c (a + b -
-     1)), at most 4 entries a [stable]; a run-time length is one held
-     entry (u = 1) whose thr the code writes as the watching step starts
-     (capped at 4095);
+     1)), at most 4 entries a [stable] (r3-g: one past a single entry
+     that a wait watches alone is counted in software from 1 or 2
+     entries, [long_stable]); a run-time length is one held
+     entry whose thr the code writes as the watching step starts (u = 1,
+     capped at 4095; over 12 bits, r3-de: its tick select too, the
+     smallest u that fits, thr = (len - 1) / u, written once in the
+     pre-run when params alone make it, else when it changes);
    - [stable (is p high) n |: stable (is p low) n] (p unchanged for n
      samples) is one held entry over a = a', thr = n - 2;
    - a 1-bit var is a soft flag (the code mirrors every store into it; a
@@ -41,7 +45,7 @@ exception Unsupported of string
 let unsupported fmt = Printf.ksprintf (fun s -> raise (Unsupported s)) fmt
 
 type src = Pin of pin | Flag of int (* var id *) | Ent of int | Zero
-type mode = Plain | Held
+type mode = Plain | Held | Count_to (* r3-g: count-to (out = cnt >= thr), a long stable's period count *)
 type thr = Static of int | Runtime of expr (* the length; thr = its value - 1 *)
 
 type entry = {
@@ -69,14 +73,22 @@ let rec pieces h =
     let thr = min max_thr (h / u) in
     (thr, ts) :: pieces (h - (thr * u))
 
+(* r3-g: a long [stable] a wait lowers in software (barrel_lower
+   [soft_stable]; below, [long_stable]) *)
+type long =
+  | Lvar of { p : int; y : int; n : int } (* over vars only: P pulses every [var_period] of the run, Y counts them *)
+  | Lpin of { h : int; n : int } (* over pins: H = held [long_thr] ticks of 256, its stamp and counter *)
+(* /r3-g *)
+
 type t = {
   mutable es : entry list; (* index order *)
   mutable net : int list; (* entries that are nets *)
   mutable fired : int list; (* entries whose fired bit the code uses (owned by its thread) *)
   mutable flags : int list; (* var ids read, soft flag order *)
+  mutable longs : (expr * long) list; (* r3-g: the long stables lowered in software *)
 }
 
-let create () = { es = []; net = []; fired = []; flags = [] }
+let create () = { es = []; net = []; fired = []; flags = []; longs = [] }
 let size t = List.length t.es
 let entry t i = List.nth t.es i
 
@@ -93,7 +105,7 @@ let add t e =
       List.length t.es - 1
 
 (* does an entry need entries 0-3 *)
-let low t i = (entry t i).mode = Held || List.mem i t.net
+let low t i = (entry t i).mode <> Plain || List.mem i t.net
 
 (* ---------------- Boolean functions over (a, a', b, b') ---------------- *)
 
@@ -180,7 +192,7 @@ and join t op x y =
 and held_chain t (x : fn) h restarts ~what : src =
   let ps = pieces h in
   if List.length ps > low_entries then
-    unsupported "%s: %d held entries chained (at most %d x %d cycles each); the condition unit has %d with a counter" what (List.length ps) max_thr
+    unsupported "%s: %d held entries chained (at most %d x %d cycles each); the condition unit has %d with a counter (a wait on such a stable alone, no timeout or ~elapsed, is lowered in software)" what (List.length ps) max_thr
       (snd (List.nth ticks (List.length ticks - 1))) low_entries;
   let held restarts (x : fn) (thr, tick) =
     let a, b, lut = lut_of x in
@@ -201,6 +213,80 @@ and stable t c len : src =
   | Cycles_of (e, _) ->
       let a, b, lut = lut_of base in
       Ent (add t { a; b; lut; mode = Held; thr = Runtime e; tick = 0; restarts })
+
+(* r3-g: a long [stable c ~for_:n] (held time n - 1 past one entry's
+   4095 x 256) watched by a wait alone: entries the code reads (barrel_lower
+   [soft_stable] counts the rest in software, exact):
+   - over vars only (c changes only at this thread's stores, which restart
+     it), n <= [var_max]: P, held over c & ~P (u = 1, thr [var_period] - 2):
+     a pulse every [var_period] cycles of the run (out at run m x 4096 - 2,
+     then 2 cycles low; the run's phase restarts with each store), and Y,
+     count-to over P's out (cnt = the pulses since the store, from 2 cycles
+     after each). Both restart at a store into c's vars (a CLR of their
+     counters, and of P's fired). A wait reads P's stamp (CIN: the latest
+     pulse) and Y: the run at that pulse is Y x 4096 - 2.
+   - otherwise (pins, past a chain of 4 held entries: [soft_pins_from]): H, held over c (u = 256, thr [long_thr]): H rises at
+     run [long_thr] x 256; its stamp is when, its counter the run / 256
+     (saturating at 4095: a run longer than 4095 x 256 + 255 cycles as the
+     wait starts counts as that long); a break restarts H, and the wait
+     restarts with it.
+   Their keys are their own (P reads itself), so another use shares them
+   only through [longs]. *)
+let var_period = 4096
+let var_max = (max_thr * var_period) - 1 (* n + 1 <= 4095 x 4096: Y does not saturate before the deadline *)
+let long_thr = 128 (* H: 32768 cycles, past the software's chunk (16384) and a check *)
+let one_max = max_thr * 256
+
+let rec has_pin (x : expr) =
+  match x.e with
+  | Is _ | Rises _ | Falls _ | Stable _ -> true
+  | Op (_, l) | Concat l -> List.exists has_pin l
+  | Mux (s, l) | Shift (s, l) -> List.exists has_pin (s :: l)
+  | Select (a, _, _) -> has_pin a
+  | _ -> false
+
+let long_of t (x : expr) = List.assoc_opt x t.longs
+
+(* over pins, the software's only past what a chain of held entries can
+   hold (a chain is exact whatever the run as the wait starts; software
+   past 4095 x 256 + 255 of it is late); a test lowers it *)
+let soft_pins_from = ref (low_entries * one_max)
+
+let long_stable t (x : expr) =
+  match x.e with
+  | Stable (c, Cycles n) when n - 1 > one_max && (not (has_pin c) || n - 1 > !soft_pins_from) -> (
+      match long_of t x with
+      | Some l -> Some l
+      | None ->
+          let fc = comb t c in
+          let restarts = vars c in
+          let l =
+            if (not (has_pin c)) && restarts <> [] && n <= var_max then (
+              let base = if List.length fc.srcs <= 1 then fc else leaf (as_ent t fc) in
+              let p = size t in
+              let a, b, lut = lut_of (lift2 ( && ) base (fnot (leaf (Ent p)))) in
+              t.es <- t.es @ [ { a; b; lut; mode = Held; thr = Static (var_period - 2); tick = 0; restarts } ];
+              let y = size t in
+              t.es <- t.es @ [ { a = Ent p; b = Zero; lut = 0xAAAA; mode = Count_to; thr = Static max_thr; tick = 0; restarts } ];
+              Lvar { p; y; n })
+            else
+              let base = if List.length fc.srcs <= 2 then fc else leaf (as_ent t fc) in
+              let a, b, lut = lut_of base in
+              let h = size t in
+              t.es <- t.es @ [ { a; b; lut; mode = Held; thr = Static long_thr; tick = 2; restarts } ];
+              Lpin { h; n }
+          in
+          let k = match l with Lvar { p; _ } -> p | Lpin { h; _ } -> h in
+          if not (List.mem k t.fired) then t.fired <- t.fired @ [ k ];
+          t.longs <- t.longs @ [ (x, l) ];
+          Some l)
+  | _ -> None
+
+(* the P entries a store into var [id] clears the fired bit of (a pulse in
+   the store's cycle sets it again: the code checks, barrel_lower) *)
+let restarted_fired t id =
+  List.filter_map (fun (_, l) -> match l with Lvar { p; _ } when List.mem id (entry t p).restarts -> Some p | _ -> None) t.longs
+(* /r3-g *)
 
 (* ---------------- Uses ---------------- *)
 
@@ -304,6 +390,9 @@ let rec reads (x : expr) =
 let prescan t (p : process) =
   let rec node n =
     (match n with
+    (* r3-g: a long stable alone, no timeout or ~elapsed: in software *)
+    | Wait (c, None, None, _) when long_stable t c <> None -> ()
+    (* /r3-g *)
     | Wait (c, _, _, _) -> Option.iter (fun c -> ignore (use t c)) (wait_cond c)
     | Machine { on; _ } -> List.iter (fun (c, _) -> if not (is_chan c) then ignore (use ~fired:true t c)) on
     | Stream { until = Some u; _ } when not (is_chan u) -> ignore (use t u)

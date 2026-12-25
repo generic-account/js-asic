@@ -147,3 +147,28 @@ let%expect_test "program: PSTAT clear, ~on on a level, SFLG into an entry" =
     (List.nth_exn (H.mem t 16 3) 0) (List.nth_exn (H.mem t 16 3) 1) (List.nth_exn (H.mem t 16 3) 2) (rd8 t 0x340A);
   [%expect {| PSTAT before the edge 00, at it 20, after 00; flags 08 |}]
 ;;
+
+(* Bhost 6: go first clears every entry's fired bit and count
+   (Bhost.clear_conds_ops), so a held entry ([stable]) whose pin kept its
+   level through the load counts from go, as the interpreter's from its
+   cycle 0 (i2s's clock_stopped had fired before its thread armed it). *)
+let%expect_test "host: go's CLR restarts a held entry" =
+  let t = H.create () in
+  (* e0: ui0 (pin 15) high, held 1500 cycles (longer than the reads) *)
+  cfg t 0 C.f_src 15;
+  cfg t 0 C.f_lut lut_a;
+  cfg t 0 C.f_ctl (C.ctl_word ~mode:C.m_held ~n:1 ());
+  cfg t 0 C.f_thr 1500;
+  set_ui t ~bit:0 ~at:t.cycles 1;
+  H.run t 1600;
+  Stdio.printf "held: level %02x fired %02x\n" (rd8 t 0x3408) (rd8 t 0x3409);
+  List.iter Js_asic.Bhost.clear_conds_ops ~f:(function Js_asic.Bhost.Write (a, b) -> H.write t a b | Read _ -> ());
+  Stdio.printf "after go's CLR: level %02x fired %02x count < 1000 %b\n" (rd8 t 0x3408) (rd8 t 0x3409) (cnt t 0 < 1000);
+  H.run t 1600;
+  Stdio.printf "held again: level %02x fired %02x\n" (rd8 t 0x3408) (rd8 t 0x3409);
+  [%expect {|
+    held: level 01 fired 01
+    after go's CLR: level 00 fired 00 count < 1000 true
+    held again: level 01 fired 01
+    |}]
+;;

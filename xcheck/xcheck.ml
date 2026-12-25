@@ -12,7 +12,10 @@
    - program words (the checker's, ISA A);
    - ports (both: one per pin, a pin read by RDP too), watches, soft
      flags and ~on entries armed at once;
-   - an instance the compiler rejects, the checker must reject too.
+   - an instance the compiler rejects, the checker must reject too;
+   - per board, the condition entries (and those in 0-3) after the image
+     builder's sharing (Barrel.group_conds; the checker's
+     Barrel_model.shared_conds).
    Then the barrel target's needs (Proto.Barrel, on the same model): per
    instance its slots, its tightest check, and for a transfer that misses,
    the speed it fits at.
@@ -55,6 +58,28 @@ let () =
   List.iter
     (fun (board, prog) ->
       let ir = Protodsl.Proto.ir prog in
+      let cis = Barrel.compile_program board ir in
+      (* r3-f: the board's condition entries after sharing *)
+      (if List.for_all (fun (ci : Barrel.inst) -> ci.lowered <> None) cis then (
+         (* the image builder's sharing (Barrel.group_conds); the checker's must bound it *)
+         let ce, cl, _ = Barrel.group_conds cis in
+         let ke, kl =
+           M.shared_conds
+             (List.map
+                (fun (inst : Protodsl.Ir.instance) ->
+                  let phys id =
+                    match List.find_opt (fun ((p : Protodsl.Ir.pin), _) -> p.pin_id = id) inst.pins with
+                    | Some (_, Protodsl.Ir.Ui k) -> Printf.sprintf "ui%d" k
+                    | Some (_, Uo k) -> Printf.sprintf "uo%d" k
+                    | Some (_, Uio k) -> Printf.sprintf "uio%d" k
+                    | None -> Printf.sprintf "%s.%d" inst.i_name id
+                  in
+                  (phys, (M.build inst.i_name inst.process).b_conds))
+                ir.instances)
+         in
+         if (not table) && (ce > 0 || ke > 0) then Printf.printf "%-14s %-20s condition entries after sharing (all/0-3): compiler %d/%d : checker %d/%d\n" board "(board)" ce cl ke kl;
+         if ke < ce then fail "%s: shared condition entries: checker %d < compiler %d" board ke ce;
+         if kl < cl then fail "%s: shared condition entries in 0-3: checker %d < compiler %d" board kl cl));
       List.iter2
         (fun (ci : Barrel.inst) (inst : Protodsl.Ir.instance) ->
           incr n;
@@ -102,7 +127,7 @@ let () =
               if (verbose || !fails > before) && not table then (
                 List.iter (events_c ~crc_wide) r.xfers;
                 List.iter events_k b.b_xfers))
-        (Barrel.compile_program board ir) ir.instances)
+        cis ir.instances)
     All_boards.all;
   if table then (
     Printf.printf "Variant %s%s\n\n"
