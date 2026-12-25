@@ -122,6 +122,20 @@ module Ck_rx = struct
   let%program board = chip [ place p [ c => uo 0; d => ui 0 ] ]
 end
 
+(* r3-b1: our clock (no clock-out), SPI mode 1 (Fall, idle low): a bit
+   is high (t_high), then low (t_low); the clock port's word is zeros
+   (Manchester: high for a, low for b), a = t_high *)
+module Ck_m1 = struct
+  open Protodsl.Proto
+
+  let%pin c = output and d = input
+  let l = line ~rx:d (Timing.clocked ~sample:Fall ~idle:low c ~t_low:(cycles 4) ~t_high:(cycles 7))
+  let%result r = bits 8
+  let%transaction t = [ receive l [ field r ] ]
+  let%process p = [ t ]
+  let%program board = chip [ place p [ c => uo 0; d => ui 0 ] ]
+end
+
 (* r3-b1: pins rest when a transaction ends: a driven inout is released,
    a driven output low (proto.mli, Pins) *)
 module Rest = struct
@@ -311,6 +325,14 @@ let () =
       check "ck_rx: the clock port (uo0, port 8) gets a word"
         (List.exists (function Js_asic.Bisa.Out { p = 8; f; _ } -> f.tx | _ -> false) (Barrel_code.ops_of r.unopt))
   | None -> check "ck_rx: compiles" false);
+  (match (one_inst "ck_m1" Ck_m1.board).lowered with
+  | Some r ->
+      let ops = Barrel_code.ops_of r.unopt in
+      let pc reg = List.find_map (function Js_asic.Bisa.Pcfg { p = 8; reg = g; b = I v; _ } when g = reg -> Some v | _ -> None) ops in
+      let word = List.find_map (function Js_asic.Bisa.Out { p = 8; r; _ } -> Some r | _ -> None) ops in
+      let ldi = match word with Some w -> List.find_map (function Js_asic.Bisa.Ldi { rd; imm } when rd = w -> Some imm | _ -> None) ops | None -> None in
+      check "ck_m1: clock port a = t_high (7), b = t_low (4), word zeros" (pc 1 = Some 7 && pc 2 = Some 4 && ldi = Some 0)
+  | None -> check "ck_m1: compiles" false);
   (match (one_inst "rest" Rest.board).lowered with
   | Some r ->
       let rec before_done = function

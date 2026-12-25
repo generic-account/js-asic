@@ -3441,7 +3441,15 @@ let line_conf st (l : line) ~recv ~chars ~readback =
         let k = net_of st clock in
         let data = { mode = base lor Pm.ck lor Pm.csel k lor edge_bit sample; pa = time_min t_hold; pb = 1; ext = rnet } in
         let cmode = Pm.manch lor Pm.idle_drv lor (if cidle = High then Pm.idle_lvl else 0) lor if clock.kind = Open_drain then Pm.od else 0 in
-        (data, Some ({ mode = cmode; pa = max 1 idle_ph; pb = max 1 act_ph; ext = [] }, if cidle = High then 0 else 0xFFFF))
+        (* r3-b1: a bit is the phase before its sample edge, then the one
+           after (proto.mli), whatever the idle level: Rise low then high
+           (Manchester ones: ~1 for a, 1 for b), Fall high then low (zeros).
+           It was the idle phase first: modes 1 and 3 (idle not the first
+           phase's level) had a leading idle phase, the edges half a bit
+           late (spi_mode1's controller) *)
+        let first_low = sample = Rise in
+        (data, Some ({ mode = cmode; pa = max 1 (if first_low then tl else th); pb = max 1 (if first_low then th else tl); ext = [] }, if first_low then 0xFFFF else 0))
+        (* /r3-b1 *)
   | Clocked_by { clock; sample; t_hold; _ } ->
       let k = net_of st clock in
       ({ mode = base lor Pm.ck lor Pm.csel k lor edge_bit sample; pa = time_min t_hold; pb = 1; ext = rnet }, None)
@@ -3462,6 +3470,9 @@ let runtime_regs (l : line) ~port ~cport =
         | None -> if sample <> lead then (port, 2, 1) else (port, 1, 2)
       in
       let low_r, high_r = if cidle = High then (act_r, idle_r) else (idle_r, act_r) in
+      (* r3-b1: the clock port's a is the bit's first phase (line_conf) *)
+      let low_r, high_r = match cport with Some _ -> if sample = Rise then (1, 2) else (2, 1) | None -> (low_r, high_r) in
+      (* /r3-b1 *)
       (if rt t_low then [ (p, low_r) ] else []) @ if rt t_high then [ (p, high_r) ] else []
   | Clocked_by { t_hold; _ } -> if rt t_hold then [ (port, 1) ] else []
   | Pulses _ -> []
