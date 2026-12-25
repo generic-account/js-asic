@@ -161,6 +161,8 @@ two sides: the interpreter itself, and one RTL chip per bench chip
 - At exit, the RTL host finishes its queue and both sides' final
   statuses are taken. The traces are then compared, and one line per
   chip goes to `E2E_OUT`. `E2E_TRACES=dir` keeps both traces.
+- `E2E_VCD=dir` writes each RTL chip's waveform (its named signals) to
+  `dir/<n>.vcd`, in creation order (slow: for tracing one test).
 - The RTL is cut at `E2E_MAX_CYCLES` (400k by default). Both traces are
   compared up to that cycle.
 - An ISA probe runs first. It loads a 3-word ISA A program (LDI, ST,

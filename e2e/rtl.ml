@@ -89,8 +89,25 @@ let fault t what =
   t.faults <- t.faults + 1;
   Trace.add t.trace (Fault { t = now t; what })
 
+(* E2E_VCD=dir: each RTL chip's whole design (internals too) to
+   dir/<n>.vcd, numbered in creation order (the ISA probes, created at exit,
+   come last; slow: for tracing one test) *)
+let vcd_n = ref 0
+
+let make_sim () =
+  match Sys.getenv_opt "E2E_VCD" with
+  | None -> Sim.create ~config Bc.create
+  | Some dir ->
+      incr vcd_n;
+      (try Sys.mkdir dir 0o755 with Sys_error _ -> ());
+      let oc = open_out (Filename.concat dir (Printf.sprintf "%d.vcd" !vcd_n)) in
+      (* not closed: the chip runs on in the harness's at_exit; the
+         runtime flushes open channels last *)
+      let sim = Sim.create ~config:Cs.Config.trace_all Bc.create in
+      Hardcaml.Vcd.wrap oc sim
+
 let create img =
-  let sim = Sim.create ~config Bc.create in
+  let sim = make_sim () in
   let t =
     {
       sim;
