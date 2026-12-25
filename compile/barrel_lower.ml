@@ -2409,6 +2409,12 @@ let pulses_checked_ref :
 (* the steps lowering, tied after its definition *)
 let steps_ref : (st -> node list -> unit) ref = ref (fun _ _ -> ())
 
+(* r3-b2: a receive's ~within else_ goes on after the receive (proto.mli:
+   "then the steps after the receive unless it jumps"): the label after
+   the receive being lowered, for its hunt's else block *)
+let within_cont : int option ref = ref None
+(* /r3-b2 *)
+
 (* the frame's leaf for a ~else_: run the steps (they end in fail/goto) *)
 let rec items st fr ~sending (l : node list) =
   (* a run of branches on consecutive bits of one word with the same arms
@@ -2541,16 +2547,18 @@ and bit_loop st fr ~sending v j0 step len a b =
   release st c;
   release st s
 
-and else_label st fr (steps : node list) =
+and else_label ?cont st fr (steps : node list) =
   (* an out-of-line block: abort the port, run the steps; one block for
      every ~else_ with the same steps, port, machine and ~on depth *)
   let states = st.states and ons = st.ons in
   let same (p, s, ss, o, _) = p = fr.port && ss = states && o = ons && try s = steps with Invalid_argument _ -> false in
-  match List.find_opt same st.elses with
+  (* r3-b2: a block that goes on at [cont] is its receive's own *)
+  match (if cont = None then List.find_opt same st.elses else None) with
+  (* /r3-b2 *)
   | Some (_, _, _, _, l) -> l
   | None ->
   let l = label st in
-  st.elses <- (fr.port, steps, states, ons, l) :: st.elses;
+  if cont = None then st.elses <- (fr.port, steps, states, ons, l) :: st.elses;
   let rxo = List.filter (( <> ) fr.port) st.rx_open in
   st.pending_subs <-
     st.pending_subs
@@ -2568,6 +2576,11 @@ and else_label st fr (steps : node list) =
           place st l;
           emit st (Pabort { p = fr.port });
           !steps_ref st steps;
+          (* r3-b2: then the steps after the receive, unless it jumped *)
+          (match cont with
+          | Some c when not (match st.c.rev with C.Op (Jmp _ | Fail _ | Done | Ret | B { cc = Always; _ }) :: _ -> true | _ -> false) -> emit st (Jmp { target = c })
+          | _ -> ());
+          (* /r3-b2 *)
           st.acc <- save;
           st.cur <- cur;
           st.states <- states0;
@@ -3675,7 +3688,7 @@ let hunt_hw st fr (h : hunt) ~p ~next_read =
           pass n p;
           release st n);
       emit st (Pabort { p = fr.port });
-      emit st (Jmp { target = else_label st fr h.else_ });
+      emit st (Jmp { target = else_label ?cont:!within_cont st fr h.else_ (* r3-b2: ?cont *) });
       place st ok
 
 (* A software hunt: 1-bit RX words, shifted into a register and compared
@@ -3701,7 +3714,7 @@ let hunt st fr (h : hunt) =
         release_ws st (List.tl v.ws);
         Some r
   in
-  let el = match h.within with Some _ -> Some (else_label st fr h.else_) | None -> None in
+  let el = match h.within with Some _ -> Some (else_label ?cont:!within_cont st fr h.else_ (* r3-b2: ?cont *)) | None -> None in
   rx_item st fr 1;
   let b = alloc st in
   let acc = if w > 1 then Some (alloc st) else None in
@@ -4223,6 +4236,25 @@ and step1 st (n : node) =
       match pulse_table line with
       | Some (l, tab) when (match line.tx with Some p -> (port_feat (pin_no st p)).code | None -> false) -> transfer ~tab st st.inst.i_name l ~recv:false None its
       | _ -> transfer st st.inst.i_name line ~recv:false None its)
+  (* r3-b2: a ~within: its else block goes on after the receive; when it
+     can fall through, the line is not left open there (that path stopped
+     its port), and the ports' configuration is unknown if it ran a
+     transfer or a drive *)
+  | Receive (line, (Some { within = Some _; else_; _ } as h), its) ->
+      let after = label st in
+      let outer = !within_cont in
+      within_cont := Some after;
+      Fun.protect ~finally:(fun () -> within_cont := outer) (fun () -> transfer st st.inst.i_name line ~recv:true h its);
+      let jumps = match List.rev else_ with (Fail _ | Goto _) :: _ -> true | _ -> false in
+      if not jumps then (
+        let plain = ref true in
+        List.iter (T.iter_node (function Send _ | Receive _ | Drive _ | Machine _ | Wait _ -> plain := false | _ -> ())) else_;
+        place st after;
+        st.last_line <- None;
+        st.last_port <- None;
+        if not !plain then st.pconf <- [])
+      else place st after
+  (* /r3-b2 *)
   | Receive (line, h, its) -> transfer st st.inst.i_name line ~recv:true h its
   | Drive (p, lvl) ->
       let pn = pin_no st p in
