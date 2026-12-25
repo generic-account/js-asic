@@ -18,8 +18,10 @@
    RDP) and PAR. Shift amounts and mask lengths come from [sh_k] / [sh_len]
    (constants of the word), from b's low 4 bits, or from rs - 1 (nr).
 
-   Ops the RTL does not implement decode as NOP: SFLG (watch slots, open),
-   and every unused opcode. Watch-slot event sources never fire. *)
+   SFLG (watch slots, open) decodes as NOP. An undefined opcode
+   (Bisa.defined_opcode; opcode 0 only as the all-zero NOP) decodes as FAIL
+   #Bisa.fail_undef: the thread stops with failed set and FAIL code 255
+   (host status, barrel.ml). Watch-slot event sources never fire. *)
 open! Base
 open Hardcaml
 open Signal
@@ -238,6 +240,11 @@ let decode (w : Signal.t) : Signal.t Ctl.t =
   let any l = List.fold l ~init:gnd ~f:(fun acc k -> acc |: is k) in
   let alu l = any (List.map l ~f:Op.alu) in
   let is_alu = (op >=:. 1) &: (op <=:. Bisa.op_alu_last) in
+  (* an undefined opcode: FAIL #Bisa.fail_undef *)
+  let undef =
+    let defined = List.fold (List.init 64 ~f:Fn.id) ~init:gnd ~f:(fun acc k -> if Bisa.defined_opcode k then acc |: is k else acc) in
+    ~:defined &: ~:(is 0 &: (sel_bottom w 26 ==:. 0))
+  in
   let rd = f Bisa.F.rd
   and ra = f Bisa.F.ra
   and rb = f Bisa.F.rb
@@ -399,7 +406,7 @@ let decode (w : Signal.t) : Signal.t Ctl.t =
   ; br = any [ Op.b; Op.jmp ] |: b_fmt
   ; cc = mux2 (is Op.b) (f Bisa.F.cc) (mux2 set (select imm 2 0) (zero 3))
   ; cmpi
-  ; imm8 = f Bisa.F.imm8
+  ; imm8 = mux2 undef (of_int ~width:8 Bisa.fail_undef) (f Bisa.F.imm8)
   ; dbnz
   ; target = f Bisa.F.target
   ; call = is Op.call
@@ -429,7 +436,7 @@ let decode (w : Signal.t) : Signal.t Ctl.t =
   ; on_src = f Bisa.F.on_src
   ; off = is Op.off
   ; done_ = is Op.done_
-  ; fail = is Op.fail
+  ; fail = is Op.fail |: undef
   }
 ;;
 

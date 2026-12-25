@@ -3096,6 +3096,7 @@ module Barrel = struct
       @ over "watched conditions" b.b_watches watches
       @ over "vars in watched conditions (soft flags)" b.b_sflags flags
       @ over "machine ~on entries armed at once" b.b_ons ons
+      @ List.map (fun m -> "process " ^ m) b.b_issues
       @ (if b.b_words > sram_words then [ Printf.sprintf "process %s: about %d program words; the program SRAM holds %d" p.p_name b.b_words sram_words ] else [])
     in
     { process = p.p_name; slots; pauses; xfers = xs; ports = b.b_ports; clocks = b.b_clocks; watches = b.b_watches; flags = b.b_sflags; ons = b.b_ons; words = b.b_words; problems }

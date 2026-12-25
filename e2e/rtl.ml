@@ -13,7 +13,8 @@
 
    The trace (dsl/src/trace.ml): every protocol pin each cycle (uo[0..6],
    uio[0..7]; ui are inputs), host results, and a Fault when a port's
-   underrun or overrun flag (tport.ml flags 0, 1) rises. *)
+   underrun, overrun or late flag (tport.ml flags 0, 1, 4: late is the
+   barrel's @T guard) rises. *)
 open Protodsl
 module H = Js_asic.Bhost
 module Bc = Js_asic.Bchip
@@ -193,9 +194,10 @@ let cycle t =
           for p = 0 to Js_asic.Barrel.ports - 1 do
             List.iter
               (fun (k, what) ->
-                if Bits.to_int (Bits.select f ((4 * p) + k) ((4 * p) + k)) = 1 && Bits.to_int (Bits.select l ((4 * p) + k) ((4 * p) + k)) = 0 then
+                let nf = Js_asic.Tport.nflags in
+                if Bits.to_int (Bits.select f ((nf * p) + k) ((nf * p) + k)) = 1 && Bits.to_int (Bits.select l ((nf * p) + k) ((nf * p) + k)) = 0 then
                   fault t (Printf.sprintf "port %d (%s) %s" p (Trace.pin_name (H.phys_of_port p)) what))
-              [ (0, "underrun"); (1, "overrun") ]
+              [ (Js_asic.Tport.fl_under, "underrun"); (Js_asic.Tport.fl_over, "overrun"); (Js_asic.Tport.fl_late, "late @T") ]
           done
       | _ -> ());
       t.last_flags <- Some f

@@ -218,7 +218,7 @@ let step s ~events =
         ev s "push%d=%d" ch (align al n ((d lsr 3) land m16));
         s.p <- d mod 8 = 0
     | Pcfg { p; reg; sub; b } -> ev s "pcfg%d/%d/%d=%d" p reg sub (match b with R r -> s.r.(r) | I i -> i land m16)
-    | Pstat { r; p } -> s.r.(r) <- draw s land 0x7F; ev s "pstat%d" p
+    | Pstat { r; p } -> s.r.(r) <- draw s land 0xFF; ev s "pstat%d" p
     | Pabort { p } -> ev s "pabort%d" p
     | Time { rd } -> s.r.(rd) <- draw s land m16
     | Sett { ra } -> ev s "sett=%d" s.r.(ra)

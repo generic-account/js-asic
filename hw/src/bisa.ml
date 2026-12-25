@@ -21,12 +21,19 @@
    Event sources (7 bits: kind 6:5, index 4:0), as one thread sees them:
    | 0..23    | port p's txr (an item is accepted)       | 24..31   | channel c has data |
    | 32..55   | port p's rxv (a result is held)          | 56..63   | channel c has room |
-   | 64..87   | port p's event (a sticky flag is set)    | 88 T reached, 89 always, 95 never |
+   | 64..87   | port p's event (a sticky flag is set)    | 88 T reached [2], 89 always, 95 never |
    | 96..119  | pin p is low (its synchronised level)    | 120..127 | watch slot w [1]  |
    [1] the thread's watch slots (a LUT over pin levels and edges, soft
    flags, a "held for t" counter: the DSL's rises/falls/stable): in the
    ISA, not yet in the RTL, where they never fire (docs/barrel-rtl.md, open
    items).
+   [2] sticky: set when the 16-bit time reaches T (time - T >= 0 as a
+   signed 16-bit difference), held until the thread writes T again (SETT,
+   ADDT). A T must be set less than 2^15 cycles ahead (the checker's rule:
+   < 2^15 - g); a stale T stays reached however long ago it was.
+   A port's sticky flags (tport.ml): under, over, mis, lost and late (the
+   AT guard below); the port event (64 + p), IN's P flag and PSTAT see all
+   five.
 
    Ports: one timed port per pin (tport.ml, the spec of record; its top
    comment section 2 is the bus these ops write). Chip port numbers:
@@ -50,7 +57,11 @@
      f[3:0] = rs[3:0] - 1).
    - AT p: a delay segment holding the pin's level and drive until T: the
      port's next item starts at exactly T (write AT by T - 4, the item by
-     T - 3).
+     T - 3). Guarded in W (w: AT's W cycle): exact for 4 <= T - w <= 4098
+     on an idle port; otherwise the port's flag late is set (a T past or
+     too near: the next item starts at once; too far: 4095 cycles; a busy
+     port: queued as is). The delay counts cycles on a port with a tick
+     select.
    - IN r, p, n: blocks until rxv; takes the result. The port's word sits
      in q[15:16-n] (first bit at q[16-n]); IN returns it aligned: lsb
      r = q >> (16 - n); msb r = the n bits MSB first (reverse q, masked to
@@ -62,8 +73,8 @@
      a wait for idle): reg 0 mode, 1 a, 2 b, 3 the extended registers,
      number sub (tport.ml section 2); wd = r, or (PCFGI) imm16 with sub
      0..3 for reg 3.
-   - PSTAT r, p: r := {busy 6, rxv 5, txr 4, flags 3:0}; CLR of the flags
-     it read.
+   - PSTAT r, p: r := {late 7, busy 6, rxv 5, txr 4, flags 3:0 (lost
+     mis over under)}; CLR of the flags it read.
    - PABORT p: STOP (current and pending items, a held result).
    - OUTC p, ch, n, f: POP + OUT in one op: the channel's head word goes
      from the data SRAM to the port in W, no register (blocks until the
@@ -115,10 +126,14 @@
    Control (B): B cc, L (cc 0 always, 1 Z, 2 NZ, 3 C, 4 NC, 5 N, 6 P, 7
    NP); BEQI BNEI BLTUI ra, #imm8, L; DBNZ ra, L (ra := ra - 1; jump if the
    result is not 0; no flags); JMP L; CALL L (LR := PC + 1; one level);
-   RET; DONE (ends the transaction); FAIL #imm8. WAIT src0, src1, L (src0:
+   RET; DONE (ends the transaction); FAIL #imm8 (255 is reserved: an
+   undefined opcode, below). WAIT src0, src1, L (src0:
    go on; else src1: jump to L; else wait); ON k, src, L (arm ~on entry k:
    when src is 1 at an issue, the thread jumps to L, cutting the blocking
-   op); OFF mask. NOP = all zeros.
+   op); OFF mask. NOP = all zeros. Undefined opcodes (not in [opcodes]:
+   31, 47, 61..63, and opcode 0 in a word that is not all zeros) stop the
+   thread as FAIL #255 does (host status: failed, code 255). SFLG is
+   assigned but not in the RTL (a NOP there).
 
    =====================================================================
    4. ISA B: 64-bit words, two ops
@@ -138,7 +153,9 @@
 
 (* Interface version (docs/flow.md): bump with any encoding change; the
    image (hw/src/bhost.ml) holds words of this encoding. *)
-let version = 1
+let version = 2
+(* 2: undefined opcodes FAIL #255 (reserved); PSTAT bit 7 late; T reached
+   sticky; AT guarded (flag late) *)
 
 (* ---------------- Ops ---------------- *)
 
@@ -269,6 +286,19 @@ and op_fail = 57
 and op_wait = 58
 and op_on = 59
 and op_off = 60
+
+(* The assigned opcodes. Every other opcode (31, 47, 61, 62, 63), and
+   opcode 0 in any word but the all-zero NOP, is undefined: the RTL decodes
+   it as FAIL #[fail_undef] (the thread stops, failed, with that code). *)
+let opcodes =
+  List.init op_alu_last (fun k -> k + 1)
+  @ [ op_ldi; op_crc; op_ld; op_st; op_ldx; op_stx; op_push; op_pop; op_chk; op_out; op_in; op_pcfg; op_pstat; op_pabort; op_drv; op_outc; op_inc; op_time; op_sett;
+      op_addt; op_rdp; op_evt; op_sflg; op_pcfgi; op_b; op_beqi; op_bnei; op_bltui; op_dbnz; op_jmp; op_call; op_ret; op_done; op_fail; op_wait; op_on; op_off ]
+
+let defined_opcode k = List.mem k opcodes
+
+(* the FAIL code of an undefined opcode (reserved: FAIL #255 does not encode) *)
+let fail_undef = 255
 
 (* field positions, for bdecode.ml *)
 module F = struct
@@ -425,7 +455,7 @@ let encode_a (o : op) =
   | Call { target } -> b_word op_call 0 0 0 target
   | Ret -> b_word op_ret 0 0 0 0
   | Done -> b_word op_done 0 0 0 0
-  | Fail { e } -> b_word op_fail 0 0 e 0
+  | Fail { e } -> if e = fail_undef then bad "Bisa: FAIL #%d is reserved (an undefined opcode)" e; b_word op_fail 0 0 e 0
   | Wait { src0; src1; target } -> w_word op_wait src0 src1 target
   | On { entry; src; target } ->
       chk "entry" entry 2;

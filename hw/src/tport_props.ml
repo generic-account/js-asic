@@ -61,12 +61,13 @@ let name = "tport_props"
 let d = 4
 let w = 3
 let lb = 2
+let tk = 2 (* the tick select: every cycle, every 2nd, every 4th *)
 
 let p =
   { Tport.d
   ; w
   ; nets = 2
-  ; feat = { Tport.all with lanes = false; code = true; hs = true }
+  ; feat = { Tport.all with lanes = false; code = true; hs = true; tick = tk }
   ; silicon = false
   }
 ;;
@@ -136,6 +137,7 @@ let create (i : _ I.t) =
   let gmode = reg spec ~enable:(cfgw Tport.r_mode) (i.wd &: mask 16 T.mode_present) in
   let gxr = reg spec ~enable:(cfgx Tport.x_rnet) (sel_bottom i.wd 3 &: mask 3 T.xrnet_present) in
   let gxc = reg spec ~enable:(cfgx Tport.x_ck) (sel_bottom i.wd 4 &: mask 4 T.xck_present) in
+  let gxt = reg spec ~enable:(cfgx Tport.x_tick) (sel_bottom i.wd 2 &: mask 2 T.xtick_present) in
   let rn = bit gxr Tport.xr_rn
   and rsel = bit gxr Tport.xr_rsel
   and co = bit gxc Tport.xc_co
@@ -201,6 +203,7 @@ let create (i : _ I.t) =
   and q0seg = wire 1
   and q0mon = wire 1
   and q0arb = wire 1
+  and q0raw = wire 1
   and q1v = wire 1
   and q1dat = wire d
   and q1n = wire lb
@@ -211,6 +214,7 @@ let create (i : _ I.t) =
   and q1seg = wire 1
   and q1mon = wire 1
   and q1arb = wire 1
+  and q1raw = wire 1
   and gy = wire 1
   and gk = wire lb
   and gacc = wire d
@@ -218,13 +222,14 @@ let create (i : _ I.t) =
   and gbuf = wire d
   and gn = wire lb
   and glast = wire 1
-  and gfl = wire 4
+  and gfl = wire Tport.nflags
   and glvl = wire 1
   and gdrv = wire 1
   and gph = wire 3
-  and gcnt = wire (w + 1)
+  and gcnt = wire (w + 1 + tk)
   and gtgt = wire w
   and gseg = wire 1
+  and gsraw = wire 1 (* the current segment counts cycles (f_raw) *)
   and gsp = wire 1 (* in the read phase: the second of two phases before the read *)
   and gs = wire 1 (* the code's state *)
   and gaux = wire 1 (* the aux level (the clock out), in a word *)
@@ -246,9 +251,14 @@ let create (i : _ I.t) =
   let edge_wait = ~:q0seg &: ~:q0tx &: (es |: rsy) in
   let dom = gdrv &: ~:glvl in
   let mrx = manch &: ~:q0tx in
-  (* timing: a count of cycles since the event; due at the target *)
+  (* timing: a count of cycles since the event; due at the target times
+     the tick (x8: 1, 2^(tk/2), 2^tk; 1 in a raw segment) *)
   let tgt_ext = mux2 (gtgt ==:. 0) (of_int ~width:(w + 1) (1 lsl w)) (uresize gtgt (w + 1)) in
-  let fire = (g_ch |: g_rd) &: (gcnt ==: tgt_ext) in
+  let tsel = mux2 (gseg &: gsraw) (zero 2) gxt in
+  let shifts = [ 0; tk / 2; tk; tk ] in
+  let scaled x = mux tsel (List.map shifts ~f:(fun k -> sll (uresize x (w + 1 + tk)) k)) in
+  let tgt_sc = scaled tgt_ext in
+  let fire = (g_ch |: g_rd) &: (gcnt ==: tgt_sc) in
   let rs = rsy &: ~:ck &: ed &: ~:dom &: ((g_ch &: ~:gseg) |: g_rd) in
   let pech =
     (g_off &: elig &: ~:st &: (~:edge_wait |: ed))
@@ -311,6 +321,7 @@ let create (i : _ I.t) =
   and f_seg = bit i.f Tport.f_seg
   and f_mon = bit i.f Tport.f_mon
   and f_arb = bit i.f Tport.f_arb
+  and f_raw = bit i.f Tport.f_raw
   and f_dat = sel_bottom i.wd d in
   (* the queue after this cycle: the head leaves (a segment as it starts,
      a word at its last read unless it repeats); the pending one moves up;
@@ -335,6 +346,7 @@ let create (i : _ I.t) =
   q0seg <== reg spec (hsel ~q1:q1seg ~bus:f_seg ~cur:q0seg);
   q0mon <== reg spec (hsel ~q1:q1mon ~bus:f_mon ~cur:q0mon);
   q0arb <== reg spec (hsel ~q1:q1arb ~bus:f_arb ~cur:q0arb);
+  q0raw <== reg spec (hsel ~q1:q1raw ~bus:f_raw ~cur:q0raw);
   q0s
   <== reg
         spec
@@ -349,6 +361,7 @@ let create (i : _ I.t) =
   p1 q1seg f_seg;
   p1 q1mon f_mon;
   p1 q1arb f_arb;
+  p1 q1raw f_raw;
   (* the word: reads done, its shift register *)
   gk
   <== reg
@@ -367,8 +380,9 @@ let create (i : _ I.t) =
   gbuf <== reg spec (mux2 (deposit &: ~:over) (mux2 stamp_ev (sel_bottom i.tbase d) acc_sh) gbuf);
   gres <== reg spec (mux2 w_stop gnd (mux2 (deposit &: ~:over) vdd (mux2 i.rd gnd gres)));
   (* flags *)
-  let set = concat_lsb [ idle &: ~:glast &: ~:co; over; mis; lost ] in
-  let clr = mux2 w_clr (sel_bottom i.f 4) (zero 4) in
+  let late = acc &: bit i.f Tport.f_late in
+  let set = concat_lsb [ idle &: ~:glast &: ~:co; over; mis; lost; late ] in
+  let clr = mux2 w_clr (sel_bottom i.f Tport.nflags) (zero Tport.nflags) in
   gfl <== reg spec (set |: (gfl &: ~:clr));
   (* the pin *)
   let bit0 = lsb gacc in
@@ -399,7 +413,7 @@ let create (i : _ I.t) =
            ]);
   (* the timing machine *)
   let phc k = of_int ~width:3 k in
-  let one = of_int ~width:(w + 1) 1 in
+  let one = of_int ~width:(w + 1 + tk) 1 in
   let ab e = mux2 (len e) gb ga in
   let cw_load = g_cw &: ed_n &: ~:(ga ==:. 0) in
   let rd_restart = g_rd &: rs &: ~:fire in
@@ -437,6 +451,7 @@ let create (i : _ I.t) =
            ; { valid = perd; value = mux2 code (ab (ent_last dg)) (mux2 mrx ga gb) }
            ]);
   gseg <== reg spec (mux2 w_stop gnd (mux2 pech startseg gseg));
+  gsraw <== reg spec (mux2 pech (startseg &: q0raw) gsraw);
   gsp <== reg spec (mux2 (word_ev |: perd |: w_stop) gnd (mux2 gsub vdd gsp));
   (* the clock's level: cpol outside a word's bits; in them the table's aux
      (code), or by the timing machine's state alone (co) *)
@@ -504,7 +519,8 @@ let create (i : _ I.t) =
            &: eq m.k_rep q0rep
            &: eq m.k_seg q0seg
            &: eq m.k_mon q0mon
-           &: eq m.k_arb q0arb)
+           &: eq m.k_arb q0arb
+           &: eq m.k_raw q0raw)
     ; m.cv ==> eq m.left (q0n -: gk)
     ; (q0v &: q0s) ==> (~:q0seg &: (gk <=: q0n))
     ; m.full ==> eq m.buf (mux2 q1v q1dat q0dat)
@@ -516,6 +532,7 @@ let create (i : _ I.t) =
            &: eq m.b_seg (mux2 q1v q1seg q0seg)
            &: eq m.b_mon (mux2 q1v q1mon q0mon)
            &: eq m.b_arb (mux2 q1v q1arb q0arb)
+           &: eq m.b_raw (mux2 q1v q1raw q0raw)
            &: eq m.b_n (mux2 q1v q1n q0n))
     ; eq m.b_n gn
     ; (~:(m.cv) &: ~:(m.ph ==:. Tport.ph_off)) ==> eq m.k_last glast
@@ -523,10 +540,21 @@ let create (i : _ I.t) =
     ; eq m.ph gph
     ; eq m.sg gseg
     ; gseg ==> g_ch
-    ; (g_ch |: g_rd)
-      ==> (eq (m.cnt +: sel_bottom gcnt w) (gtgt +:. 1)
+    ; (* no word has started while a segment times (a segment can now
+         outlast the induction depth: with the tick, 4 x 8 cycles) *)
+      gseg ==> ~:(q0v &: q0s)
+    ; (* the timer and the prescaler: gcnt - 1 cycles since the load are
+         (T - cnt) ticks and pre's low bits *)
+      (g_ch |: g_rd)
+      ==> (let gq = gcnt -:. 1 in
+           let sh k = sel_bottom (srl gq k) w in
+           let lowm k = if k = 0 then vdd else sel_bottom gq k ==: sel_bottom m.pre k in
+           eq (mux tsel (List.map shifts ~f:sh)) (gtgt -: m.cnt)
+           &: mux tsel (List.map shifts ~f:lowm)
            &: (gcnt >=:. 1)
-           &: (gcnt <=: tgt_ext))
+           &: (gcnt <=: tgt_sc))
+    ; eq m.xtick gxt
+    ; gseg ==> eq m.sraw gsraw
     ; eq m.eprev geprev
     ; eq m.mode gmode
     ; eq m.xrnet gxr
@@ -572,6 +600,10 @@ let create (i : _ I.t) =
     ; g_rd ==> ~:(ck |: mrx)
     ]
   in
+  (* ghost and monitor state, named for reading counterexample traces *)
+  List.iter
+    [ gpre, "g_pre"; gsm0, "g_sm0"; gsp, "g_sp"; gph, "g_ph"; gcnt, "g_cnt"; gtgt, "g_tgt"; gseg, "g_seg"; tsel, "g_tsel"; m.rl, "m_rl"; m.cnt, "m_cnt"; m.pre, "m_pre"; m.ph, "m_ph"; m.sp, "m_sp"; code, "g_code"; k3, "g_k3"; perd, "g_perd"; pech, "g_pech"; gsub, "g_sub"; m.esub, "m_esub"; rx, "g_rx"; q0v, "g_q0v"; q0s, "g_q0s"; m.erd, "m_erd"; m.ech, "m_ech"; i.wr, "i_wr"; i.op, "i_op" ]
+    ~f:(fun (x, n) -> ignore (x -- n : Signal.t));
   (* named, so a counterexample trace shows which check fails *)
   let checks = List.mapi checks ~f:(fun k c -> c -- Printf.sprintf "check_%d" k) in
   let ok = List.reduce_exn checks ~f:( &: ) in

@@ -87,11 +87,19 @@ let separation variant (j : facts) (i : facts) =
 (* the worst separation after any op *)
 let worst_separation variant = separation variant any any
 
-(* A thread with k slots gets one every ceil(8/k) cycles (evenly spaced:
-   exact for k = 1, 2, 4, 8). A issues at most every 4 cycles. *)
-let slot_gap variant k =
+(* A thread with k slots is counted at its evenly spaced part: the
+   largest power of two m <= k, one slot every 8 / m cycles (H6: k = 3
+   slots can't be evenly spaced in 8, and its worst gap is not 8/3; the
+   rest of its slots only make it earlier). The image's slot table
+   (compile/barrel_image.ml) gives every thread m entries exactly 8 / m
+   apart, so this is a bound of the real table: exact for k = 1, 2, 4, 8.
+   A issues at most every 4 cycles. *)
+let even_slots k =
   if k < 1 || k > 8 then invalid_arg "slot count";
-  let g = (8 + k - 1) / k in
+  if k >= 8 then 8 else if k >= 4 then 4 else if k >= 2 then 2 else 1
+
+let slot_gap variant k =
+  let g = 8 / even_slots k in
   match variant with A -> max 4 g | B | C -> g
 
 (* The issue cycles of a thread's ops, one after the other: each at its
@@ -138,6 +146,29 @@ let issue_gap variant k =
 
 let pipe = 4
 let accept = 2
+
+(* The timing guards (hw/src/barrel.ml, tport.ml section 2; council-1
+   H3-H5):
+   - a timer: T at most [t_max] cycles ahead of the ADDT that sets it (T
+     reached is a 16-bit compare: under 2^15, less a margin); longer
+     waits are chained ([timer]);
+   - AT: 4 <= T - w <= 4098 on an idle port (w its W cycle), else the
+     port's flag late (a fault): the compiler's start delay is at most
+     [at_max];
+   - a port phase (a, b, a segment, a pulse read) is at most [phase_max]
+     counts of the port's tick (tport x8): 1, 16 or 256 cycles, the
+     smallest that holds every phase of the line ([tick_for]); a phase is
+     then its count, rounded, times the tick ([in_ticks]). *)
+let t_max = 32768 - 64
+let at_max = 4096
+let phase_max = 4095
+let ticks = [ (0, 1); (1, 16); (2, 256) ] (* x8 value, cycles a count *)
+
+let tick_for phases = List.find_opt (fun (_, u) -> List.for_all (fun c -> c <= phase_max * u) phases) ticks
+let in_ticks u c = max 1 ((c + (u / 2)) / u)
+
+(* a phase of c cycles on a port at the tick for [phases]: what it lasts *)
+let phase_cycles phases c = match tick_for phases with Some (_, u) -> u * in_ticks u c | None -> c
 let sync = 3 (* an IN's data is seen this long after the bit's read: the compiler's figure *)
 let fifo_start = 16 (* study: a send starts once its FIFO holds this many bits *)
 let gap m k = issue_gap m.variant k
@@ -941,12 +972,21 @@ let first_diff zero one =
   let rec find t = if t >= n then n / 2 else if at zero t <> at one t then t else find (t + 1) in
   find 0
 
+(* the line's port phases at its tick ([phase_cycles]: a constant phase
+   over 4095 cycles counts 16 or 256 at a time, rounded), as the compiler
+   sets them; run-time lengths stay in cycles *)
 let line_mode (l : line) =
   match l.timing with
   | Period { bit; sample; _ } ->
       let p = tmin bit in
       let s = match sample with Some s -> Option.value (tmin s) ~default:0 | None -> ( match p with Some p -> if l.coding = Manchester then 3 * p / 4 else p / 2 | None -> 0) in
-      (Tperiod, p, s, [])
+      let const = (match bit with Cycles _ -> true | _ -> false) && match sample with Some (Cycles_of _) -> false | _ -> true in
+      (match p with
+      | Some p when const ->
+          let a = max 1 s and b = max 1 (p - s) in
+          let ph = phase_cycles [ a; b ] in
+          (Tperiod, Some (ph a + ph b), ph a, [])
+      | _ -> (Tperiod, p, s, []))
   | Clocked { t_low; t_high; _ } -> (
       match (tmin t_low, tmin t_high) with Some a, Some b -> (Tours, Some (a + b), a, []) | _ -> (Tours, None, 0, []))
   | Clocked_by { min_period; _ } -> (Ttheirs, tmin min_period, Option.value (tmin min_period) ~default:0 / 2, [])
@@ -957,7 +997,8 @@ let line_mode (l : line) =
       let seg i l = match List.nth_opt l i with Some (_, t) -> tmin t | None -> None in
       let n = max (List.length zero) (List.length one) in
       let segs = List.init n (fun i -> match (seg i zero, seg i one) with Some a, Some b -> min a b | Some a, None | None, Some a -> a | None, None -> 1) in
-      (Tpulses, p, r, segs)
+      let ph = phase_cycles (r :: List.filter_map (fun (_, t) -> tmin t) (zero @ one)) in
+      (Tpulses, Option.map (fun p -> max p 1) p, ph r, List.map ph segs)
 
 let same_line (a : line) (b : line) =
   let wires = Option.map (fun p -> List.map (fun (q : pin) -> q.pin_id) (members p)) in
@@ -1006,6 +1047,11 @@ let hw_hunt_ok (line : line) (h : hunt) its =
   ok its
 
 let transfer st (line : line) ~recv (hunt : hunt option) (its : node list) =
+  (* a port phase must fit 4095 counts of the coarsest tick (256 cycles) *)
+  let consts = List.filter_map (function Cycles n -> Some n | Cycles_of _ -> None) (timing_times line.timing) in
+  if tick_for consts = None then (
+    let m = Printf.sprintf "%s: a phase of the line is over %d x 256 cycles (the port's timer at its slowest tick)" st.name phase_max in
+    if not (List.mem m st.issues) then st.issues <- st.issues @ [ m ]);
   let mode, p, sample, segs = line_mode line in
   let continuing = match st.last with Some (l, x) when same_line l line && x.mode = mode -> Some x | _ -> None in
   let x =
@@ -1087,9 +1133,9 @@ let transfer st (line : line) ~recv (hunt : hunt option) (its : node list) =
   st.cur <- None;
   st.last <- Some (line, x)
 
-(* a timer of n cycles: ADDT, WAIT; over 16 bits a loop of chunks (LDI,
+(* a timer of n cycles: ADDT, WAIT; over [t_max] a loop of chunks (LDI,
    ADDT, WAIT, B, SUB, B) *)
-let timer n = if n <= 0xFFFF then 2 else 7
+let timer n = if n <= t_max then 2 else 7
 
 (* A branch on the first wire bit can queue a reply before reading
    the suffix. Only match a directly adjacent, single-register field. *)
@@ -1144,12 +1190,13 @@ and step st (n : node) =
       sflag st d
   | Hold t ->
       st.last <- None;
-      (match t with Cycles n -> op st (timer n) | Cycles_of (x, _) -> op st (eval st x + 4))
+      (* a 16-bit run-time count waits in two halves (+4: SHR, SUB, ADDT, WAIT) *)
+      (match t with Cycles n -> op st (timer n) | Cycles_of (x, _) -> op st (eval st x + 4 + if x.width >= 16 then 4 else 0))
   | Wait (c, t, el, else_) ->
       st.last <- None;
       if el <> None then op st 1;
       watch st c;
-      (match t with None -> op st 1 | Some (Cycles n) -> op st (timer n) | Some (Cycles_of (x, _)) -> op st (eval st x + 2));
+      (match t with None -> op st 1 | Some (Cycles n) -> op st (timer n) | Some (Cycles_of (x, _)) -> op st (eval st x + 2 + if x.width >= 16 then 4 else 0));
       if el <> None then op st 6;
       if t <> None && else_ <> [] then (
         op st 1;
@@ -1538,6 +1585,7 @@ type built = {
   b_watches : int;
   b_sflags : int;
   b_ons : int; (* ~on entries armed at once, at most *)
+  b_issues : string list; (* the timing guards' rules a line breaks *)
 }
 
 let build name (p : process) =
@@ -1554,7 +1602,7 @@ let build name (p : process) =
   let rec drain () = match st.pending with [] -> () | f :: rest -> st.pending <- rest; f (); drain () in
   drain ();
   { b_xfers = List.rev st.xfers; b_words = st.words; b_ports = List.length st.ports; b_clocks = List.length st.clocks; b_watches = List.length st.watches;
-    b_sflags = List.length st.sflags; b_ons = st.max_ons }
+    b_sflags = List.length st.sflags; b_ons = st.max_ons; b_issues = st.issues }
 
 let mode_name = function Tperiod -> "period" | Tours -> "our clock" | Ttheirs -> "their clock" | Tpulses -> "pulses"
 

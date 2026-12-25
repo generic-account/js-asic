@@ -133,6 +133,13 @@ Rev 2 (ISA A rev 2, ports with clock-out, line-code table, hunt):
 | barrel (latch RF/contexts) | 15,789 | 216,382 | 914 | 2,240 + 176 gates | 6.24 |
 | bchip, 20 ports | 34,488 | 500,613 | 3,165 | 3,914 + 416 | 7.35 |
 
+Freeze (round 2 item 5: AT guard and late, sticky T reached, tick
+select, undefined-opcode fault): bchip 35,803 cells, 522,681 µm² (+21.9k,
++4.4%), 3,403 flops (+238), 3,994 latches (+80), 6.86 ns. Per port: ui
+11,452 (+1.2k), uo 10,603 (+1.1k), uio 15,986 (+1.0k); almost all of it
+the tick select (8-bit prescaler, x8, the raw bit). With the macros:
+818k µm² = 67.7% of the core.
+
 Rev 1, for comparison: tport ui 8,213, uo 8,696, uio 9,041, lead 9,736;
 barrel 208,529 (6.71 ns); bchip 424,706 (7.00 ns). Rev 2 adds 75.9k:
 - barrel: +7.9k. That is DBNZ ≈0, OUTC/INC with the stash 2.6k, msb
@@ -148,7 +155,9 @@ outputs; these disappear in the chip. Each port's gates are dllrq + and2
 
 The macros add 140k + 155k µm². Cells + macros = 796k µm² = 65.9% of the
 1.208 mm² core (1718.4 × 703.08), against a ~65% budget at density 0.75.
-Options for trimming (owner's call):
+(After the freeze: 818k = 67.7%.) Options for trimming (owner's call):
+- the tick select on fewer ports (only the slow-line pins): about −1.0k
+  per port without it;
 - drop hs on ui: −8.9k (eth_rx needs it: >8 slots without);
 - drop OUTC/INC: −2.6k (−11 words);
 - 2 nets instead of 4: ≈−5k;
@@ -198,8 +207,14 @@ source; bdecode.ml decodes them with `Bisa`'s field table into `Ctl`:
   LSB first; `msb` reverses them in W). The flags are tport's f[10:4]
   (tx, keep, last, rep, seg, mon, arb).
 - AT p, r, n, flags → the same item, started at T: a delay segment that
-  holds the pin with count T - w - 3 goes first. One subtractor in W
-  serves all ports.
+  holds the pin with count d = T - w - 3 goes first. One subtractor in W
+  serves all ports. Guard (freeze, council H3): d in 1..4095 is exact;
+  a past T (d <= 0) starts at once (count 1), T more than 4098 ahead
+  (d >= 4096, msb clear) counts 4095, and a busy port queues it as is;
+  each of those three marks the item f_late, and the port sets its
+  sticky flag late (flag 4) when it takes the item. late is seen through
+  the port event source (64+p) and PSTAT bit 7; e2e treats it as a fault.
+  The delay segment counts cycles whatever the port's tick (f_raw).
 - OUTC / INC (A/B: fused channel ops) → ITEM with wd = the bchan FIFO
   word popped in W, or IN with the word pushed to the FIFO. A stash holds
   a popped word over a W replay.
@@ -207,12 +222,25 @@ source; bdecode.ml decodes them with `Bisa`'s field table into `Ctl`:
 - PCFG p, reg, sub, rb / PCFGI p, reg, sub, imm16 → CFG (f[1:0] = reg,
   f[8:2] = the ext register for reg 3). Blocks while the port is busy,
   so it doubles as a wait for idle.
-- PSTAT → r = {busy, rxv, txr, flags}, plus a CLR of exactly the flags it
-  read.
+- PSTAT → r = {late, busy, rxv, txr, flags[3:0]} (bit 7 late), plus a
+  CLR of exactly the flags it read.
+- Tick select (x8, PCFG reg 3 sub 8; council H9): 0 = a phase count is
+  cycles, 1 = 16 cycles, 2 = 256 cycles (a per-port 8-bit prescaler that
+  restarts at every load, so timing is exact: c counts = c·u cycles).
+  Segments marked raw (AT's delay, DRV) count cycles. The compiler sets
+  x8 for lines with a phase over 4095 cycles (DALI, CEC, IR NEC) and
+  rounds phases to the tick (Barrel_model.tick_for / in_ticks).
 - PABORT → STOP (drops current, pending and the held result).
 - IN → rd in W: the word in the low n bits (`msb` reverses).
 - DBNZ ra, L: ra - 1, branch if non-zero, in X (no port side).
-- Event sources: txr (kind 0), rxv (1), any flag (2), pin low (3).
+- Event sources: txr (kind 0), rxv (1), any flag (2, late included),
+  pin low (3). Source 88 (T reached) is sticky per thread: the 16-bit
+  compare ~msb(time - T) sets it, and only SETT/ADDT clear it, so a T
+  passed more than 2^15 cycles ago still reads reached (council H4).
+- Undefined opcodes (31, 47, 61..63; opcode 0 with a non-zero word) decode
+  as FAIL #255 (`Bisa.fail_undef`, reserved: `encode_a (Fail 255)`
+  raises): the thread stops, the host sees failed (status bit 2) with
+  code 255 at 0x3011 (council H5).
 
 PCFGI's rd bits hold reg; the hazard logic takes the real reads from the
 decoder's `rd_a` / `rd_b` (`Bisa.effects`), so it sees no read there
@@ -229,7 +257,8 @@ ports, for the area numbers without them.
 
 ## ISA
 
-ISA A rev 2, in bisa.ml's top comment (formats, opcodes, the port-op
+ISA A rev 2 (`Bisa.version` 2, `Tport.version` 2 since the freeze:
+undefined opcodes fault, AT guard and flag late, tick select x8), in bisa.ml's top comment (formats, opcodes, the port-op
 mapping above). bdecode.ml builds `Ctl` from `Bisa.F` field positions and
 `Bisa.op_*` codes, so there is no second encoding. The bisa round trip in
 test_barrel covers all 90 forms. A 64-bit two-op word (ISA B) would need
