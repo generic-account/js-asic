@@ -1613,8 +1613,12 @@ let plain (o : B.op) = match o with Alu _ | Ldi _ | Ld _ | St _ | Ldx _ | Crc _ 
    keep word is in its last bit, which is all of a 1-bit word, and a
    repeating one repeats at once: nothing could follow it. So each 1-bit
    read is its own item, not repeating, written after the IN before it (a
-   pause of our clock, no underrun); and no item goes before a 1-bit IN. *)
-let ours_co st fr = fr.recv && fr.cport = None && match st.cur with Some x -> x.x_mode = Tours | None -> false
+   pause of our clock, no underrun); and no item goes before a 1-bit IN.
+   Only in a receive with bits the receiver drives (by_receiver: ps2's
+   ACK), where an item of another kind follows the 1-bit reads; elsewhere
+   the repeating item serves them at full speed. *)
+let co_byrx = ref false (* the receive being lowered has bits the receiver drives (by_receiver) *)
+let ours_co st fr = !co_byrx && fr.recv && fr.cport = None && match st.cur with Some x -> x.x_mode = Tours | None -> false
 (* /r3-c *)
 
 let rx_item st fr n =
@@ -3955,7 +3959,9 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
           Some (a, at))
         else None
       in
+      co_byrx := recv && List.exists (function By_receiver _ -> true | _ -> false) its (* r3-c *);
       items st fr ~sending:(not recv) its;
+      co_byrx := false (* r3-c *);
       flush_pack st;
       flush_pending st fr;
       flush_skip st fr;
