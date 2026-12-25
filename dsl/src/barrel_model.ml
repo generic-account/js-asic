@@ -1454,7 +1454,8 @@ and step st (n : node) =
       (* timed from the condition, not from a transfer *)
       st.pend <- []
   | Fail _ ->
-      op st 1;
+      (* the FAIL and a PABORT of each receive left running (at most every port) *)
+      op st (1 + List.length st.ports);
       st.pend <- []
   | Goto s ->
       op st 1;
@@ -1978,8 +1979,10 @@ let build name (p : process) =
       st.last <- None;
       st.pend <- [];
       st.known <- [];
+      open_sends := 0;
       steps st t.body;
-      st.words <- st.words + 1;
+      (* the DONE, after a PABORT of each receive left running *)
+      st.words <- st.words + 1 + List.length st.ports;
       st.pend <- [])
     p.transactions;
   let rec drain () = match st.pending with [] -> () | f :: rest -> st.pending <- rest; st.pend <- []; f (); st.pend <- []; drain () in

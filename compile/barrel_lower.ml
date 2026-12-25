@@ -4304,6 +4304,10 @@ and step1 st (n : node) =
       (* after a wait for a condition: timed from it, not from a transfer *)
       st.pend <- []
   | Fail e ->
+      (* r3-c: the transaction ends: a receive left running stops (its
+         repeating RX item would overrun) *)
+      List.iter (fun p -> emit st (Pabort { p })) (List.sort compare st.rx_open);
+      (* /r3-c *)
       emit st (Fail { e });
       st.pend <- []
   | Goto s -> (
@@ -4602,7 +4606,11 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
         st.rx_open <- [];
         st.rxq <- [];
         st.pend <- [];
+        open_sends := [] (* r3-c *);
         steps st t.body;
+        (* r3-c: as at a FAIL, the receives left running stop *)
+        List.iter (fun p -> emit st (Pabort { p })) (List.sort compare st.rx_open);
+        (* /r3-c *)
         emit st Done;
         st.pend <- [];
         (t.t_name, l))
