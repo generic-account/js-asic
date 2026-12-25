@@ -9,9 +9,11 @@ open Jscompile
 (* ---------------- Junctions: three small programs ---------------- *)
 
 (* ws2812-like: one pulse send per pass of a machine state, nothing
-   waits between. Its port is configured at each pass (a pulse line is
-   not pinned), and tport takes a CFG only while idle: the next pixel's
-   first item comes after the line went idle, at any slot count. *)
+   waits between. The pulse line is pinned (configured once, at the
+   machine's start) and the send's last item is marked last (no held
+   level taking the item ahead): the next pixel's first item only waits
+   for the one ahead; late at 1 slot (the stream's pop and the bit's
+   ops), in time from 2. *)
 module Ws_like = struct
   open Protodsl.Proto
 
@@ -28,9 +30,8 @@ module Ws_like = struct
 end
 
 (* The same with a hold between: the DSL times it from the end of the
-   send, the lowering from its ADDT (after the send's held level, which
-   waits for the last item), so it covers the work before it, not the
-   work after it (the setup's wait for idle and the rest) *)
+   send, the lowering from its ADDT; the work after it (the pop, the
+   bit's ops) comes after the resume *)
 module Ws_held = struct
   open Protodsl.Proto
 
@@ -82,11 +83,21 @@ let junctions () =
   check "ws_like: the send follows itself" (List.exists (fun ((y : Barrel_lower.xfer), _) -> y == x) x.x_from);
   let r = Barrel_time.analyse Barrel_time.A x in
   check "ws_like: alone 1 slot" (r.slots_alone = Some 1);
-  check "ws_like: between pixels late at any slot count" (r.slots = None);
-  check "ws_like: the instance does not meet timing; its image runs with 1" (w.slots_a = None && w.alone_a = Some 1);
-  (* how late at 1 slot: the PCFGs wait for idle, then the rest of the
-     setup and the first bit's ops to its first OUT (8 cycles each on A),
-     the pipe and the accept, all after the line's end *)
+  check (Printf.sprintf "ws_like: between pixels in time at 2 slots (%s)" (match r.slots with Some k -> string_of_int k | None -> ">8")) (r.slots = Some 2);
+  check "ws_like: the instance meets timing at 2" (w.slots_a = Some 2 && w.alone_a = Some 1);
+  (* the lowering: the port configured once (no PCFG in the loop: all
+     before the first OUT), no held level (DRV) *)
+  (match w.lowered with
+  | Some lr ->
+      let ops = Array.to_list (Barrel_code.layout_a lr.code).a_ops in
+      let rec before_out = function [] -> [] | (Js_asic.Bisa.Out _ | Outc _) :: _ -> [] | o :: r -> o :: before_out r in
+      let pcfg l = List.length (List.filter (function Js_asic.Bisa.Pcfg _ -> true | _ -> false) l) in
+      check "ws_like: PCFGs only at the machine's start" (pcfg ops > 0 && pcfg ops = pcfg (before_out ops));
+      check "ws_like: no DRV" (not (List.exists (function Js_asic.Bisa.Drv _ -> true | _ -> false) ops))
+  | None -> check "ws_like: lowered" false);
+  (* how late at 1 slot: from the last segment's OUT (once the last bit
+     started) the stream's pop and the first bit's ops to its first OUT
+     (8 cycles each on A), the pipe and the accept *)
   let lateness_of (x : Barrel_lower.xfer) k =
     List.filter_map
       (fun ((y : Barrel_lower.xfer), gap) ->
@@ -96,14 +107,14 @@ let junctions () =
   in
   let lateness = lateness_of x in
   check "ws_like: a junction is timed" (lateness 1 <> []);
-  List.iter (fun l -> check (Printf.sprintf "ws_like: late %d at 1 slot (at least 8 cycles an op after the idle)" l) (l >= 8 * 6)) (lateness 1);
-  List.iter (fun l -> check (Printf.sprintf "ws_like: still late at 8 slots (%d)" l) (l > 0)) (lateness 8);
+  List.iter (fun l -> check (Printf.sprintf "ws_like: late %d at 1 slot" l) (l > 0)) (lateness 1);
+  List.iter (fun l -> check (Printf.sprintf "ws_like: in time at 8 slots (%d)" l) (l <= 0)) (lateness 8);
   (* with a hold between: in time at 1 slot *)
   let h = one_inst "ws_held" Ws_held.board in
   let xh = xfer0 h in
   check "ws_held: a junction through the hold" (xh.x_from <> [] && List.for_all (fun (_, g) -> List.exists (function Barrel_lower.Ghold 2000 -> true | _ -> false) g) xh.x_from);
-  (match (lateness 1, lateness_of xh 1) with
-  | [ l ], [ lh ] -> check (Printf.sprintf "ws_held: the hold covers the work before it (late %d, without it %d)" lh l) (lh > 0 && lh < l)
+  (match (lateness 1, lateness_of xh 1, lateness_of xh 8) with
+  | [ l ], [ lh ], [ lh8 ] -> check (Printf.sprintf "ws_held: the work after the hold is timed (late %d at 1, %d at 8, without it %d)" lh lh8 l) (lh > 0 && lh8 <= 0)
   | _ -> check "ws_held: one junction each" false);
   (* the pinned counter: alone 1 slot, more for the work between words *)
   let c = one_inst "counter" Counter.board in
@@ -214,18 +225,20 @@ let () =
          which waits for idle) or re-arms its receive before the next
          transfer on it, with nothing waiting between: late at any slot
          count *)
-      slots_are "uart" "transmitter" isa None;
-      slots_are "uart" "receiver" isa None;
-      slots_are "dshot" "esc_driver#1" isa None;
       slots_are "spi_pair" "spi_target#1" isa None;
+      (* the uart's: the transmitter's line configured once, at its
+         machine's start (its run-time bit time from a param); the
+         receiver's RX item armed across passes *)
+      slots_are "uart" "transmitter" isa (Some 1);
+      slots_are "uart" "receiver" isa (Some 1);
       (* boards and combos *)
       let boards = Barrel.board_groups insts |> List.filter (fun (g : Barrel.group) -> List.length g.members > 1) in
       check "15 multi-process boards" (List.length boards = 15);
       let combos = Barrel.combo_groups insts in
       check "13 combos" (List.length combos = 13);
       let fits name = let _, _, _, _, p = Barrel.group_fit isa (List.find (fun (g : Barrel.group) -> g.g_name = name) (boards @ combos)) in p = [] in
-      List.iter (fun g -> check (g ^ " fits") (fits g)) [ "ethernet" ];
-      List.iter (fun g -> check (g ^ " does not fit") (not (fits g))) [ "uart"; "dshot"; "i2s_slave + can_fd + usb + ws2812 x2"; "8 x usb"; "qspi + 8 slow"; "eth + 8 others" ];
+      List.iter (fun g -> check (g ^ " fits") (fits g)) [ "ethernet"; "uart" ];
+      List.iter (fun g -> check (g ^ " does not fit") (not (fits g))) [ "i2s_slave + can_fd + usb + ws2812 x2"; "8 x usb"; "qspi + 8 slow"; "eth + 8 others" ];
       (* one program copy per process *)
       let g8 = List.find (fun (g : Barrel.group) -> g.g_name = "8 uart tx") combos in
       check "8 uart tx: one copy" (Barrel.program_bits isa g8 = Barrel.bits isa (Barrel.words (find "uart" "transmitter") isa)))

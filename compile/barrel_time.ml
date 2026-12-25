@@ -287,16 +287,67 @@ let head (y : L.xfer) =
    y's first item must reach the port [accept] before x0's end (the next
    bit time; for a receive the next word's first bit, back to back); an AT
    start, its T by then. *)
+(* r3-a: a receive whose machine keeps its RX item armed (x_armed n):
+   y's head runs to its first IN, which takes the result of the word
+   after x0's; that result is held until the next word's last read
+   (n bits on). A gap that re-arms the port (an OUT after PABORT) starts
+   from idle: no junction. *)
+let armed_head (y : L.xfer) =
+  let rec go acc = function
+    | [] -> None
+    | L.Ev e :: rest -> (
+        match e.kind with
+        | L.Ev_in when e.bits > 0 -> Some (acc @ e.pre, e)
+        | L.Ev_in | L.Ev_ops -> go (acc @ e.pre) rest
+        | _ -> None)
+    | L.Loop { body; _ } :: rest -> go acc (body @ rest)
+  in
+  go [] (List.rev y.x_trace)
+
+let armed_junction ?crc_wide isa (x0 : L.xfer) (fin : fin) (gap : L.gap list) (y : L.xfer) n k =
+  let port = y.x_port in
+  let rearms = List.exists (function L.Gop (Bi.Out { p; _ } | Pabort { p } | Pcfg { p; _ }) -> p = port | _ -> false) gap in
+  match (fin.t_end, armed_head y) with
+  | None, _ | _, None -> None
+  | _ when rearms || not x0.x_recv || x0.x_port <> port -> None
+  | Some t_end, Some (hops, ev) ->
+      let st = R.issue_start R.variant k in
+      st.last <- [ (0, fin.f_last) ];
+      let rel v = v - fin.t_last in
+      let t = ref 0 and t_a = ref 0 in
+      let wait_until v = if v > !t then (t := v; R.issue_wait st v) in
+      let run ops = List.iter (fun f -> t := R.issue st f) (facts_of ?crc_wide isa ops) in
+      List.iter
+        (function
+          | L.Gop o -> (match o with Bi.Addt _ -> (run [ o ]; t_a := !t) | _ -> run [ o ])
+          | L.Ghold d -> wait_until (!t_a + 2 + d))
+        gap;
+      run hops;
+      let p = max 1 y.x_p in
+      (* x0's last read at t_end - p + sample; y's word's n2 bits, then n *)
+      let dl = rel t_end - p + y.x_sample + ((ev.bits + n) * p) + 1 in
+      Some (!t + pipe - dl)
+(* /r3-a *)
+
 let junction ?crc_wide isa (x0 : L.xfer) (fin : fin) (gap : L.gap list) (y : L.xfer) k =
+  match y.x_armed with
+  | Some n -> armed_junction ?crc_wide isa x0 fin gap y n k (* r3-a *)
+  | None ->
   match (fin.t_end, head y) with
   | None, _ | _, None -> None
   | Some t_end, Some (hops, ev) ->
+      (* r3-a: a pulse send's last bit is several segment items (one
+         ahead each): its last segment's OUT waits until the bit has
+         started, not only the bit before *)
+      let fin = if x0.x_tail > 0 && not x0.x_recv then { fin with t_last = max fin.t_last (fin.last_start + 1 - pipe) } else fin in
+      (* /r3-a *)
       let port = y.x_port in
       let st = R.issue_start R.variant k in
       st.last <- [ (0, fin.f_last) ];
       let rel v = v - fin.t_last in
       let idle = rel t_end and cur = rel (if x0.x_tail > 0 then t_end - x0.x_tail else fin.last_start) in
       let t = ref 0 and dead = ref (rel t_end) and t_a = ref 0 in
+      let held = ref false (* r3-a *) in
       let wait_until v = if v > !t then (t := v; R.issue_wait st v) in
       let stop (o : Bi.op) =
         match o with
@@ -315,6 +366,11 @@ let junction ?crc_wide isa (x0 : L.xfer) (fin : fin) (gap : L.gap list) (y : L.x
           match last with
           | Some (Pcfg _) -> wait_until (idle - pipe)
           | Some (Addt _) -> t_a := !t
+          (* r3-a: an item after a held level (DRV) waits until the DRV
+             is current, at x0's end (it takes the item ahead) *)
+          | Some _ when !held -> wait_until (idle + 1 - pipe)
+          | Some (Drv _) -> wait_until (cur - pipe); held := true
+          (* /r3-a *)
           | Some _ -> wait_until (cur - pipe)
           | None -> ()
         in
@@ -387,7 +443,8 @@ let late_junction ?crc_wide isa (x : L.xfer) k =
   List.fold_left
     (fun acc ((x0 : L.xfer), gap) ->
       let _, fin = simulate x0 (events ?crc_wide isa x0) k in
-      match junction ?crc_wide isa x0 fin gap x k with
+      let jl = junction ?crc_wide isa x0 fin gap x k in
+      match jl with
       | Some late when late > 0 && (match acc with Some (l, _) -> late > l | None -> true) -> Some (late, x0)
       | _ -> acc)
     None x.x_from
