@@ -109,6 +109,19 @@ module Lanes2 = struct
   let%program board = chip [ place p [ k => uo 0; d1 => uo 1; d0 => uo 2 ] ]
 end
 
+(* r3-b1: a receive on our clock with its data on a ui pin (no clock-out
+   there): the clock port sends a word per data word *)
+module Ck_rx = struct
+  open Protodsl.Proto
+
+  let%pin c = output and d = input
+  let l = line ~rx:d (Timing.clocked ~sample:Fall ~idle:low c ~t_low:(cycles 6) ~t_high:(cycles 6))
+  let%result r = bits 8
+  let%transaction t = [ receive l [ field r ] ]
+  let%process p = [ t ]
+  let%program board = chip [ place p [ c => uo 0; d => ui 0 ] ]
+end
+
 let one_inst name p = match Barrel.compile_program name (Protodsl.Proto.ir p) with [ i ] -> i | _ -> failwith name
 
 let fails = ref 0
@@ -269,6 +282,11 @@ let () =
   (match (one_inst "lanes2" Lanes2.board).error with
   | Some m -> check ("lanes2: rejected: " ^ m) (contains m "lanes")
   | None -> check "lanes2: 2 lanes on uo pins rejected" false);
+  (match (one_inst "ck_rx" Ck_rx.board).lowered with
+  | Some r ->
+      check "ck_rx: the clock port (uo0, port 8) gets a word"
+        (List.exists (function Js_asic.Bisa.Out { p = 8; f; _ } -> f.tx | _ -> false) (Barrel_code.ops_of r.unopt))
+  | None -> check "ck_rx: compiles" false);
   (* r3-b1: a promoted var word's host home is a page word (its shadow,
      stored before each DONE), and a fired bit's CLR comes before the
      plain work after the op it waits behind (no ALU, LD, ST, TIME op

@@ -1490,7 +1490,11 @@ let msb fr = (not fr.lsb) && lanes fr.line = 1
 let al fr : B.align = if lanes fr.line > 1 then Raw else if fr.lsb then Lsb else Msb
 
 (* our clock without clock-out: the clock port's item for a word of n bits *)
-let clock_item st fr (n : B.count) = match fr.cport with Some cp -> emit st (Out { p = cp; r = fr.ckr; n; f = B.tx_flags; msb = false }) | None -> ()
+let clock_item st fr (n : B.count) =
+  (* r3-b1: last: our clock late (or done) is a pause, not an underrun (as
+     with clock-out); a word queued in time follows on at once *)
+  match fr.cport with Some cp -> emit st (Out { p = cp; r = fr.ckr; n; f = { B.tx_flags with last = true }; msb = false }) | None -> ()
+(* /r3-b1 *)
 
 (* an item of a frame's port, with its clock *)
 let out_item st fr ?(f = flags fr) ?(msb = msb fr) r (n : B.count) =
@@ -1730,6 +1734,11 @@ let port_in ?into st fr n =
       out_item st fr ~f:B.rx_flags 0 (N n');
       event_ev st Ev_out (max 1 (n' / lanes fr.line)));
     rx_item st fr n';
+    (* r3-b1: a receive on our clock without clock-out (the data port
+       cannot drive it: a ui pin): the clock port's word for this one, as
+       a send's out_item has (spi_mode1's controller: SCK never moved) *)
+    if fr.recv then clock_item st fr (N (max 1 (n' / lanes fr.line)));
+    (* /r3-b1 *)
     let r = match into with Some r when early = None -> r | _ -> alloc st in
     emit st (In { r; p = fr.port; n = N n'; al = al fr });
     event_ev st (if fr.recv then Ev_in else Ev_rd) (max 1 (n' / lanes fr.line));
@@ -3111,6 +3120,9 @@ and stream st fr ~sending (s : node) =
           (* INC: the port's word straight to the channel *)
           drain_flush st;
           rx_item st fr unit_bits;
+          (* r3-b1: our clock's word (as port_in) *)
+          clock_item st fr (N unit_bits);
+          (* /r3-b1 *)
           emit st (Inc { ch = dst; p = fr.port; n = unit_bits; al = al fr });
           event_ev st Ev_in unit_bits;
           match counter with Some c -> alu st ADD c c (I (if pair then 2 else 1)) | None -> ())
