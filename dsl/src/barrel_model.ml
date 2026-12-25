@@ -1338,7 +1338,7 @@ let transfer st (line : line) ~recv (hunt : hunt option) (its : node list) =
   st.pend <- [ (Jx x, if recv then [ Jops tail ] else [ Jtxr; Jops tail ]) ]
 
 (* a timer of n cycles: ADDT, WAIT; over [t_max] a loop of chunks (LDI,
-   ADDT, WAIT, B, SUB, B) *)
+   ADDT, WAIT, B, SUB, B; r3-b1: + the remainder's ADDT) *)
 let timer n = if n <= t_max then 2 else 7
 
 (* A branch on the first wire bit can queue a reply before reading

@@ -136,6 +136,17 @@ module Ck_m1 = struct
   let%program board = chip [ place p [ c => uo 0; d => ui 0 ] ]
 end
 
+(* r3-b1: a long hold (over t_max) is exact: the remainder from now, each
+   chunk from the last T *)
+module Long_hold = struct
+  open Protodsl.Proto
+
+  let%pin o = output
+  let%transaction t = [ drive o high; hold (cycles 100_001); drive o low ]
+  let%process p = [ t ]
+  let%program board = chip [ place p [ o => uo 0 ] ]
+end
+
 (* r3-b1: pins rest when a transaction ends: a driven inout is released,
    a driven output low (proto.mli, Pins) *)
 module Rest = struct
@@ -333,6 +344,15 @@ let () =
       let ldi = match word with Some w -> List.find_map (function Js_asic.Bisa.Ldi { rd; imm } when rd = w -> Some imm | _ -> None) ops | None -> None in
       check "ck_m1: clock port a = t_high (7), b = t_low (4), word zeros" (pc 1 = Some 7 && pc 2 = Some 4 && ldi = Some 0)
   | None -> check "ck_m1: compiles" false);
+  (match (one_inst "long_hold" Long_hold.board).lowered with
+  | Some r ->
+      let ops = Barrel_code.ops_of r.unopt in
+      let k = (100_001 + Protodsl.Barrel_model.t_max - 1) / Protodsl.Barrel_model.t_max in
+      let has o = List.mem o ops in
+      check "long_hold: ADDT now+(n mod k), then ADDT T+n/k per chunk"
+        (has (Js_asic.Bisa.Addt { b = I (100_001 mod k); base = 1 }) && has (Addt { b = I (100_001 / k); base = 0 })
+        && not (has (Addt { b = I (100_001 / k); base = 1 })))
+  | None -> check "long_hold: compiles" false);
   (match (one_inst "rest" Rest.board).lowered with
   | Some r ->
       let rec before_done = function

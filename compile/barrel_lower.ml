@@ -3577,9 +3577,16 @@ let long_timer st n ~src ~ok =
     let k = (n + tm - 1) / tm in
     let c = alloc st in
     emit st (Ldi { rd = c; imm = k });
+    (* r3-b1: each chunk from the last T (ADDT T+), the remainder first
+       (now+): exactly n cycles. Each chunk was now+n/k, after the
+       WAIT's exit and the loop's ops: k (late + 2 issues) cycles late and
+       n mod k short (wiegand's 25 ms: 46 chunks, ~550 cycles late, the
+       report missed) *)
+    emit st (Addt { b = I (n mod k); base = 1 });
     let lp = label st in
     place st lp;
-    emit st (Addt { b = I (n / k); base = 1 });
+    emit st (Addt { b = I (n / k); base = 0 });
+    (* /r3-b1 *)
     wait ();
     if !use_dbnz then emit st (Dbnz { ra = c; target = lp })
     else (
