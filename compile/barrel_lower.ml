@@ -3654,16 +3654,19 @@ let line_setup st port ~cport (l : line) =
       cfg 2 t;
       release st t;
       release st s
-  | Clocked { t_low; t_high; _ } ->
+  | Clocked { t_low; t_high; clock; _ } ->
       (* runtime_regs lists t_low's register first when both are run-time *)
       let regs = ref (runtime_regs l ~port ~cport) in
-      List.iter
-        (fun t ->
+      List.iteri
+        (fun k t ->
           match t with
           | Cycles_of (x, b) ->
               let p, reg = List.hd !regs in
               regs := List.tl !regs;
               let r = value x b in
+              (* r3-de: t_high (k = 1) *)
+              if k = 1 && od_rise clock > 0 then alu st ADD r r (I (od_rise clock));
+              (* /r3-de *)
               emit st (Pcfg { p; reg; sub = 0; b = R r });
               release st r
           | Cycles _ -> ())
