@@ -220,6 +220,16 @@ SRAMs, 65.9% core use, longest path 7.87 ns.
     pulse or run-time line inside the loop, a send's trailing DRV and a
     receive's restart need lowering changes, not slots. Their images
     still build at their transfers' own slots, with an image gap.
+- Round 3, item b2 (hunts, receives after an edge wait, 1-Wire answers):
+  a hunt's pattern register is live (Bisa 4); a receive is stopped at
+  DONE, FAIL, goto and a state's end (hunt, manchester rx pass); a receive
+  right after a wait for its pin's edge is configured before the wait and
+  timed from the edge; a by_receiver pulse answer sends our symbols (each
+  ending marked last, its tail short by the wake) with no RX item armed
+  under them (ow_device's pins match). Left: the 1-Wire master's holds
+  drift (~20 cycles a hold step), ow_device's vars live in registers
+  (the host reads 0), can_fd's receiver arms after the SOF edge (its rsy
+  word hard-syncs on the next fall, 4 bits on).
 - Images that do not fit: slots > 8 (biss, can, mdio, sd, swd), the
   program or data SRAM (lin, dmx512, hdlc, probe_and_can). A clock pin
   that several data ports clock in turn (jtag: tap and scan; qspi: spi
