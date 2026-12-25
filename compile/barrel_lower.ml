@@ -466,7 +466,23 @@ let clamp_ref : (st -> int -> int -> unit) ref = ref (fun _ _ _ -> ())
 let cond_net (_ : st) f = try f () with Cond_net.Unsupported m -> unsupported "barrel: %s" m
 
 (* a CLR of entry k's fired bit (PCFGI 24, aux CLR; the image renumbers the mask) *)
-let clr_fired st k = emit st (Pcfg { p = B.cond_port 0; reg = B.ca_clr; sub = 0; b = I (1 lsl k) })
+let clr_fired st k =
+  emit st (Pcfg { p = B.cond_port 0; reg = B.ca_clr; sub = 0; b = I (1 lsl k) });
+  (* r3-b1: the CLR goes back over the plain register / page / time ops
+     before it, to the op that blocks, jumps or is a label: the
+     reference's step starts as the one before ends, and that work (an
+     ~elapsed's TIME, SUB, ST; LDs of the next step) is free there, so an
+     edge in its cycles must be kept (timers: wait (rises a) ~elapsed then
+     wait (falls a) lost a fall 37 cycles later at 1 slot) *)
+  let movable : B.op -> bool = function Alu _ | Ldi _ | Ld _ | St _ | Ldx _ | Stx _ | Time _ | Crc _ -> true | _ -> false in
+  match st.c.rev with
+  | c :: rest ->
+      (* rest newest first: the movable run, then the op it stops at *)
+      let rec back acc = function C.Op o :: r when movable o -> back (C.Op o :: acc) r | r -> (acc, r) in
+      let over, before = back [] rest in
+      if over <> [] then st.c.rev <- List.rev_append over (c :: before)
+  | [] -> ()
+(* /r3-b1 *)
 
 (* the barrel source of a use; a run-time length is written (thr :=
    min(len, 4096) - 1) and a fired bit cleared as the watching step starts *)
@@ -4570,6 +4586,20 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
   in
   (* the conditions first: a store anywhere knows its soft flag *)
   cond_net st (fun () -> Cond_net.prescan st.cn inst.process);
+  (* r3-b1: each promoted var word also has a page word, its shadow: a
+     transaction's end (DONE) stores the register there, so the host reads
+     the var as the reference has it once the transaction is over (while
+     it runs the page lags the register; a host write to a promoted var is
+     not seen by the thread: it keeps the register) *)
+  let shadows =
+    List.map
+      (fun r ->
+        let off = st.page in
+        st.page <- st.page + 1;
+        (r, off))
+      regs
+  in
+  (* /r3-b1 *)
   let entries =
     List.map
       (fun (t : transaction) ->
@@ -4583,6 +4613,9 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
         st.rxq <- [];
         st.pend <- [];
         steps st t.body;
+        (* r3-b1: the promoted words to their shadows *)
+        List.iter (fun (r, off) -> emit st (St { rd = r; off })) shadows;
+        (* /r3-b1 *)
         emit st Done;
         st.pend <- [];
         (t.t_name, l))
@@ -4640,7 +4673,17 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
       (let ids s = if s = "-" then [] else List.map int_of_string (String.split_on_char ',' s) in
        let pin id = Hashtbl.find_opt st.pins id in
        {
-         Barrel_layout.homes = Hashtbl.fold (fun k h acc -> (k, match h with Hreg r -> Barrel_layout.Reg r | Hpage o -> Page o) :: acc) st.homes [];
+         Barrel_layout.homes =
+           Hashtbl.fold
+             (fun k h acc ->
+               ( k,
+                 match h with
+                 (* r3-b1: a promoted word's host home is its shadow *)
+                 | Hreg r -> (match List.assoc_opt r shadows with Some o -> Barrel_layout.Page o | None -> Barrel_layout.Reg r)
+                 (* /r3-b1 *)
+                 | Hpage o -> Page o )
+               :: acc)
+             st.homes [];
          chans = st.chans;
          ports =
            List.map

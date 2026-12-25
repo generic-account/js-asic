@@ -65,6 +65,19 @@ module Counter = struct
   let%program board = chip [ place counter [ tx => uo 0 ] ]
 end
 
+(* r3-b1: two edge waits with ~elapsed: the second's CLR comes right
+   after the first's WAIT, before the elapsed work (TIME, SUB, ST) *)
+module Edges = struct
+  open Protodsl.Proto
+
+  let%pin a = input
+  let%var e1 = bits 16 and e2 = bits 16
+
+  let%transaction t = [ wait (rises a) ~elapsed:e1; wait (falls a) ~elapsed:e2 ]
+  let%process p = [ t ]
+  let%program board = chip [ place p [ a => ui 0 ] ]
+end
+
 let one_inst name p = match Barrel.compile_program name (Protodsl.Proto.ir p) with [ i ] -> i | _ -> failwith name
 
 let fails = ref 0
@@ -203,6 +216,41 @@ let () =
                   | o when Js_asic.Bisa.jumps o -> armed := false
                   | _ -> ()))
             r.unopt)
+    insts;
+  (match (one_inst "edges" Edges.board).lowered with
+  | Some r ->
+      let rec after_wait = function
+        | Barrel_code.Op (Js_asic.Bisa.Wait _) :: Barrel_code.Lab _ :: Barrel_code.Op (Js_asic.Bisa.Pcfg { p; reg; _ }) :: _
+        | Barrel_code.Op (Js_asic.Bisa.Wait _) :: Barrel_code.Op (Js_asic.Bisa.Pcfg { p; reg; _ }) :: _ ->
+            Js_asic.Bisa.is_cond_port p && reg = Js_asic.Bisa.ca_clr
+        | _ :: r -> after_wait r
+        | [] -> false
+      in
+      check "edges: the falls wait's CLR right after the rises WAIT" (after_wait r.unopt)
+  | None -> check "edges: compiles" false);
+  (* r3-b1: a promoted var word's host home is a page word (its shadow,
+     stored before each DONE), and a fired bit's CLR comes before the
+     plain work after the op it waits behind (no ALU, LD, ST, TIME op
+     right before a CLR) *)
+  List.iter
+    (fun (i : Barrel.inst) ->
+      match i.lowered with
+      | None -> ()
+      | Some r ->
+          let n = i.board ^ "/" ^ i.name in
+          if List.exists (fun (_, h) -> match h with Barrel_layout.Reg _ -> true | Page _ -> false) r.layout.homes then
+            check (n ^ ": a var word with no page home") false;
+          let rec scan prev = function
+            | Barrel_code.Op (Js_asic.Bisa.Pcfg { p; reg; _ } as o) :: rest when Js_asic.Bisa.is_cond_port p && reg = Js_asic.Bisa.ca_clr ->
+                (match prev with
+                | Some (Js_asic.Bisa.Alu _ | Ldi _ | Ld _ | St _ | Time _) -> check (n ^ ": a CLR after plain work") false
+                | _ -> ());
+                scan (Some o) rest
+            | Barrel_code.Op o :: rest -> scan (Some o) rest
+            | Barrel_code.Lab _ :: rest -> scan None rest
+            | [] -> ()
+          in
+          scan None r.unopt)
     insts;
   let find b n = List.find (fun (i : Barrel.inst) -> i.board = b && i.name = n) insts in
   let ops b n = match (find b n).lowered with Some r -> Barrel_code.ops_of r.unopt | None -> [] in
