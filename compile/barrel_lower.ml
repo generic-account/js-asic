@@ -482,6 +482,7 @@ let rec use_src ?(clear = true) st (u : Cond_net.use) =
       B.src_fired k
 
 and write_thr st k (x : expr) =
+  if x.width > 12 then write_thr_ts st k x else
   let ws = !eval_ws_ref st x in
   let r = match List.hd ws with Wr (r, true) -> r | w -> let t = alloc st in (match w with Wi c -> emit st (Ldi { rd = t; imm = c land 0xFFFF }) | Wr (q, _) -> alu st MOV t q (R 0)); t in
   (* over 16 bits: a high word that is not 0 caps it *)
@@ -503,6 +504,81 @@ and write_thr st k (x : expr) =
   release st r;
   release_ws st (List.tl ws)
 
+(* r3-de: a run-time length over 12 bits takes the tick select (Cond_net:
+   h = len - 1 = thr * u, u the smallest of 1, 16, 256 with h / u <= 4095,
+   thr = h / u, capped at 4095: short by under u cycles, h mod u). The
+   entry's ts is a ctl write, which zeroes its counter (cond.ml 1), so it
+   is written only when it changes: the code keeps the ts it wrote in a
+   page word of its own (0, the image's, at the start). A thr write keeps
+   the count. *)
+and write_thr_ts st k (x : expr) =
+  let ws = !eval_ws_ref st x in
+  let lo, own_lo = reg_of st (List.hd ws) in
+  let his = List.tl ws in
+  (* the high word first: the SUBC follows the SUB with the flags kept *)
+  let h1 = match his with [] -> None | w :: _ -> Some (reg_of st w) in
+  let r = alloc st and s = alloc st and t = alloc st in
+  alu st SUB r lo (I 1);
+  (match h1 with
+  | None -> ()
+  | Some (h, own_h) ->
+      alu st SUBC t h (I 0);
+      if own_h then release st h;
+      (* words past the second: not 0 caps it *)
+      List.iter
+        (fun w ->
+          let q, own_q = reg_of st w in
+          let ok = label st in
+          alu st CMP 0 q (I 0);
+          emit st (B { cc = Z; target = ok });
+          emit st (Ldi { rd = t; imm = 16 });
+          place st ok;
+          if own_q then release st q)
+        (List.tl his));
+  if own_lo then release st lo;
+  let fin = label st in
+  (match h1 with
+  | None -> ()
+  | Some _ ->
+      let one = label st in
+      alu st CMP 0 t (I 0);
+      emit st (B { cc = Z; target = one });
+      (* u = 256: thr = min (h >> 8, 4095), h's high word in t *)
+      let c = alloc st in
+      alu st SHR r r (I 8);
+      alu st SHL c t (I 8);
+      alu st OR r r (R c);
+      alu st CMP 0 t (I 16);
+      emit st (Ldi { rd = c; imm = Cond_net.max_thr });
+      emit st (Alu { f = SEL; rd = r; ra = r; b = R c; aux = 1 });
+      release st c;
+      emit st (Ldi { rd = s; imm = 2 });
+      emit st (Jmp { target = fin });
+      place st one);
+  (* h < 65536: u = 1 below 4096, else 16 *)
+  alu st SHR t r (I 4);
+  alu st CMP 0 r (I (Cond_net.max_thr + 1));
+  emit st (Alu { f = SEL; rd = r; ra = r; b = R t; aux = 1 });
+  emit st (Alu { f = SET; rd = s; ra = 0; b = R 0; aux = B.cc_code NC });
+  place st fin;
+  (* the ctl (held, N 1, ts) only when ts changes *)
+  let same = label st in
+  let off = match home st (-1000 - k) 0 with Hpage o -> o | Hreg _ -> assert false in
+  emit st (Ld { rd = t; off });
+  alu st CMP 0 t (R s);
+  emit st (B { cc = Z; target = same });
+  alu st SHL t s (I 5);
+  alu st OR t t (I Js_asic.Cond.m_held);
+  emit st (Pcfg { p = B.cond_port k; reg = B.ca_ctl; sub = 0; b = R t });
+  emit st (St { rd = s; off });
+  place st same;
+  emit st (Pcfg { p = B.cond_port k; reg = B.ca_thr; sub = 0; b = R r });
+  release st t;
+  release st s;
+  release st r;
+  release_ws st ws
+(* /r3-de *)
+
 (* the event source of a watched condition (one source) *)
 and event ?fired st (x : expr) =
   match x.e with
@@ -518,6 +594,80 @@ and wait_srcs st (x : expr) =
   | [] -> [ B.src_none ]
   | l when List.length l > 2 -> unsupported "barrel: a watched condition over %d channels (a WAIT has 2 sources)" (List.length ch)
   | l -> l
+
+(* r3-de: the first start's part of the tick select: for each run-time
+   length over 12 bits that only params make (<= 32 bits), the ts, its page
+   word and thr, branch-free, as ops (local cond ports, page offsets) that
+   the image puts at the head of each pre-run (before go: the ctl write
+   zeroes the counter there, the ready copy's CLR at go again; the step's
+   own write then finds ts unchanged and keeps the count, so a [stable]
+   counts from the start, proto.mli). Not in the code: [] if it does not
+   apply or the temps run out. *)
+let cond_init_ops st =
+  let rec params_only (x : expr) = match x.e with Reg (Param, _, _) -> true | Reg _ -> false | _ -> List.for_all params_only (T.sub_exprs x) in
+  let rt =
+    List.concat
+      (List.mapi
+         (fun k (e : Cond_net.entry) -> match e.thr with Runtime x when x.width > 12 && x.width <= 32 && params_only x -> [ (k, x) ] | _ -> [])
+         st.cn.es)
+  in
+  if rt = [] then []
+  else
+    let saved = (st.c.rev, st.attr, st.timed_ops, st.acc, st.pend, st.free, st.in_use) in
+    let restore () =
+      let rev, attr, timed, acc, pend, free, in_use = saved in
+      st.c.rev <- rev; st.attr <- attr; st.timed_ops <- timed; st.acc <- acc; st.pend <- pend; st.free <- free; st.in_use <- in_use
+    in
+    st.c.rev <- [];
+    st.pend <- [];
+    match
+      List.iter
+        (fun (k, x) ->
+          let ws = !eval_ws_ref st x in
+          let lo, _ = reg_of st (List.hd ws) in
+          let h1 = match List.tl ws with [] -> None | w :: _ -> Some (fst (reg_of st w)) in
+          let r = alloc st and a = alloc st and s = alloc st in
+          alu st SUB r lo (I 1);
+          (match h1 with Some h -> alu st SUBC h h (I 0) | None -> ());
+          (* u = 1 or 16 *)
+          alu st SHR a r (I 4);
+          alu st CMP 0 r (I (Cond_net.max_thr + 1));
+          emit st (Alu { f = SEL; rd = a; ra = r; b = R a; aux = 1 });
+          emit st (Alu { f = SET; rd = s; ra = 0; b = R 0; aux = B.cc_code NC });
+          (match h1 with
+          | None -> ()
+          | Some h ->
+              (* u = 256 where h's high word is not 0 *)
+              let c = alloc st in
+              alu st SHR r r (I 8);
+              alu st SHL c h (I 8);
+              alu st OR r r (R c);
+              alu st CMP 0 h (I 16);
+              emit st (Ldi { rd = c; imm = Cond_net.max_thr });
+              emit st (Alu { f = SEL; rd = r; ra = r; b = R c; aux = 1 });
+              emit st (Ldi { rd = c; imm = 2 });
+              alu st CMP 0 h (I 0);
+              emit st (Alu { f = SEL; rd = a; ra = a; b = R r; aux = 0 });
+              emit st (Alu { f = SEL; rd = s; ra = s; b = R c; aux = 0 });
+              release st c);
+          let off = match home st (-1000 - k) 0 with Hpage o -> o | Hreg _ -> assert false in
+          emit st (St { rd = s; off });
+          alu st SHL s s (I 5);
+          alu st OR s s (I Js_asic.Cond.m_held);
+          emit st (Pcfg { p = B.cond_port k; reg = B.ca_ctl; sub = 0; b = R s });
+          emit st (Pcfg { p = B.cond_port k; reg = B.ca_thr; sub = 0; b = R a });
+          st.free <- [ 0; 1; 2; 3; 4; 5; 6; 7 ] |> List.filter (fun r -> not (List.mem r st.promoted));
+          st.in_use <- [])
+        rt
+    with
+    | () ->
+        let ops = C.ops_of (C.code st.c) in
+        restore ();
+        ops
+    | exception Out_of_regs _ ->
+        restore ();
+        []
+(* /r3-de *)
 
 let alux st f rd ra b aux = emit st (Alu { f; rd; ra; b; aux })
 let ext st rd ra pos len = alux st EXT rd ra (R 0) (pos lor ((len - 1) lsl 4))
@@ -4596,6 +4746,9 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
   in
   drain ();
   resolve_junctions st;
+  (* r3-de *)
+  let cond_init = cond_init_ops st in
+  (* /r3-de *)
   let keep = List.map snd entries in
   let crc_wide i = match List.nth_opt st.polys i with Some (w, _) -> w > 16 | None -> false in
   let unopt =
@@ -4673,5 +4826,6 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
              (fun (port, (c : pconf)) ->
                (port, c.mode land (Pm.idle_lvl lor Pm.idle_drv lor Pm.od), List.filter (fun (k, _) -> k = Pm.x_co) c.ext))
              st.boot;
+         cond_init (* r3-de *);
        });
   }

@@ -22,8 +22,10 @@
      h / u; a remainder (h mod u, or past 4095 x 256) is a chained held
      entry of its own ([pieces]; stable (stable c a) b = stable c (a + b -
      1)), at most 4 entries a [stable]; a run-time length is one held
-     entry (u = 1) whose thr the code writes as the watching step starts
-     (capped at 4095);
+     entry whose thr the code writes as the watching step starts (u = 1,
+     capped at 4095; over 12 bits, r3-de: its tick select too, the
+     smallest u that fits, thr = (len - 1) / u, written once in the
+     pre-run when params alone make it, else when it changes);
    - [stable (is p high) n |: stable (is p low) n] (p unchanged for n
      samples) is one held entry over a = a', thr = n - 2;
    - a 1-bit var is a soft flag (the code mirrors every store into it; a

@@ -395,7 +395,13 @@ let watch ?fired ?(level = false) st (x : expr) =
       match Cond_net.use ?fired st.cn x with
       | u ->
           (match u with Fired _ when not level -> op st 1 | _ -> ());
-          List.iter (fun (_, len) -> op st (ops len + 1 + (3 * (chunks len.width - 1)) + 5)) (Cond_net.runtime_of_use st.cn u)
+          (* r3-de: over 12 bits, the tick select (barrel_lower write_thr_ts):
+             h = len - 1 and its u and thr (both ways), the ctl if ts changed, thr *)
+          List.iter
+            (fun (_, len) ->
+              op st (if len.width > 12 then ops len + (3 * chunks len.width) + 22 else ops len + 1 + (3 * (chunks len.width - 1)) + 5))
+            (Cond_net.runtime_of_use st.cn u)
+          (* /r3-de *)
       | exception Cond_net.Unsupported m -> if not (List.mem m st.issues) then st.issues <- st.issues @ [ m ])
 
 (* an edge or stable read in an expression: an entry's level (EVT) *)

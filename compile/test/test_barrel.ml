@@ -287,8 +287,15 @@ let () =
   List.iter
     (fun (name, p) ->
       let ir = Protodsl.Proto.ir p in
-      let b = Barrel_image.of_program ~board:name ir (Barrel.compile_program name ir) in
+      let cinsts = Barrel.compile_program name ir in
+      let b = Barrel_image.of_program ~board:name ir cinsts in
       let prog = Array.map B.decode_a b.image.prog in
+      (* r3-de: the held entries' counters (CLR cnt mask), and each thread's
+         run-time tick selects at the head of its pre-runs *)
+      let held = List.fold_left (fun m (j, (_, _, c, _)) -> if c land 3 = Js_asic.Cond.m_held then m lor (1 lsl (8 + j)) else m) 0 (List.mapi (fun j c -> (j, c)) b.image.conds) in
+      let is_clr (o : B.op) = match o with Pcfg { p; reg; b = I m; _ } -> B.is_cond_port p && reg = B.ca_clr && m = held | _ -> false in
+      let ci_len tid = match (List.nth cinsts tid).Barrel.lowered with Some r -> List.length r.layout.cond_init | None -> 0 in
+      (* /r3-de *)
       List.iter
         (fun (th : H.thread) ->
           List.iter
@@ -297,18 +304,27 @@ let () =
               let n = Printf.sprintf "%s/%s %s: first" name th.inst tr in
               let seg, _ = Barrel_image.setup_segment prog pc in
               let e = pc + Array.length seg in
+              (* r3-de: with held entries the ready copy always has their CLR *)
+              (* (unless the code leaves no 2 words for it) *)
+              if held <> 0 && Array.length prog <= 1022 then (
+                let near = Array.to_list (Array.sub prog f.ready_pc (min 80 (Array.length prog - f.ready_pc))) in
+                check (n ^ ": the ready copy zeroes the held counters") (List.exists is_clr near));
               (match f.pre with
-              | None -> check (n ^ ": no pre-run, ready at the entry") (f.ready_pc = pc)
+              | None -> check (n ^ ": no pre-run, ready at the entry or a ready copy") (f.ready_pc = pc || held <> 0)
               | Some pre ->
                   incr firsts;
                   let rec upto pc stop = if pc >= Array.length prog || stop prog.(pc) then [] else prog.(pc) :: upto (pc + 1) stop in
-                  let pre_ops = upto pre (function B.Done -> true | _ -> false) in
+                  let all_pre = upto pre (function B.Done -> true | _ -> false) in
+                  let ci = List.filteri (fun i _ -> i < ci_len th.tid) all_pre in
+                  let pre_ops = List.filteri (fun i _ -> i >= ci_len th.tid) all_pre in
+                  check (n ^ ": the tick selects' ctl writes") (ci_len th.tid = 0 || List.exists (function B.Pcfg { p; reg; _ } -> B.is_cond_port p && reg = B.ca_ctl | _ -> false) ci);
+                  let kept = Array.length seg - List.length pre_ops in
                   let ready_ops =
                     if f.ready_pc >= pc && f.ready_pc <= e then Array.to_list (Array.sub prog f.ready_pc (e - f.ready_pc))
                     else (
-                      let ops = upto f.ready_pc (function B.Jmp _ -> true | _ -> false) in
-                      check (n ^ ": the ready copy jumps to the segment's end") (prog.(f.ready_pc + List.length ops) = B.Jmp { target = e });
-                      ops)
+                      (* the kept ops (a CLR among them aside), then a JMP to the segment's end or the copied path *)
+                      let rec take pc k = if k = 0 || pc >= Array.length prog then [] else if is_clr prog.(pc) then take (pc + 1) k else prog.(pc) :: take (pc + 1) (k - 1) in
+                      take f.ready_pc kept)
                   in
                   check (n ^ ": pre-run ops are line setup") (List.for_all Barrel_image.movable pre_ops);
                   check (n ^ ": pre-run + ready = the entry's order") (sym (pre_ops @ ready_ops) = sym (Array.to_list seg)));
