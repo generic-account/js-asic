@@ -715,7 +715,9 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
       slot_table = table;
       threads = threads_img;
       chans = List.map (fun (_, _, _, _, c) -> c) rings;
-      polys = !polys;
+      (* r3-de: the CRC table holds each poly MSB-aligned in 32 bits (Bhost
+         polys; the CRC op's feedback is bit 31, Bisa section 3) *)
+      polys = List.map (fun (w, p) -> (w, (p lsl (32 - w)) land 0xFFFFFFFF)) !polys;
       conds = conds_img;
       cknets = !cknets;
       pindrv = !pindrv;

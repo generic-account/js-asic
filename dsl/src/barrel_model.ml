@@ -475,7 +475,9 @@ type frame = {
 }
 
 let lanes (l : line) = List.fold_left (fun m p -> max m (List.length (members p))) 1 (List.filter_map Fun.id [ l.tx; l.rx ])
-let crc_feed st fr n = op st ((List.length fr.crcs * if n <= 8 then 1 else 2) + (2 * fr.pars))
+(* r3-de: + 1, MSB first, the data shifted to the top of the byte (n <> 8, < 16) *)
+let crc_feed st fr n =
+  op st ((List.length fr.crcs * if n <= 8 then 1 else 2) + (2 * fr.pars) + if fr.crcs <> [] && (not fr.lsb) && n <> 8 && n < 16 then 1 else 0)
 
 let port_out st fr n =
   if fr.fsoft = None && fr.chars = None then (
@@ -916,6 +918,8 @@ and item st fr ~sending (n : node) =
         items st fr ~sending over;
         fr.crcs <- List.tl fr.crcs;
         flush_pending st fr;
+        (* r3-de: MSB first, the MSB-aligned state comes down *)
+        if (not fr.lsb) && width <> 16 && width <> 32 then op st (if wide then 4 else 1);
         let wbits k = if wide then if k = 0 then width - 16 else 16 else width in
         if sending then
           for k = 0 to regs - 1 do

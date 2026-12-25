@@ -1684,16 +1684,26 @@ let nrzi_rx st fr d n =
 let crc_feed st fr r n =
   with_cat st "CRC and parity" @@ fun () ->
   (* data bits r[n-1:0] in line order: <= 8 per op *)
+  (* r3-de: MSB first, the op steps over the top n bits of the byte
+     (Bisa section 3): fewer than 8 (or 9 to 15 of the high byte) go there
+     shifted, once for all the CRCs *)
+  let al = if fr.crcs <> [] && (not fr.lsb) && n <> 8 && n < 16 then (
+      let t = alloc st in
+      alu st SHL t r (I (if n < 8 then 8 - n else 16 - n));
+      Some t) else None in
+  let ra = match al with Some t -> t | None -> r in
+  (* /r3-de *)
   List.iter
     (fun (cr, pi, wide) ->
-      if n <= 8 then emit st (Crc { rd = cr; rb = r; n; lsb = fr.lsb; hi = false; poly = pi; wide })
+      if n <= 8 then emit st (Crc { rd = cr; rb = ra; n; lsb = fr.lsb; hi = false; poly = pi; wide })
       else if fr.lsb then (
         emit st (Crc { rd = cr; rb = r; n = 8; lsb = true; hi = false; poly = pi; wide });
         emit st (Crc { rd = cr; rb = r; n = n - 8; lsb = true; hi = true; poly = pi; wide }))
       else (
-        emit st (Crc { rd = cr; rb = r; n = n - 8; lsb = false; hi = true; poly = pi; wide });
+        emit st (Crc { rd = cr; rb = ra; n = n - 8; lsb = false; hi = true; poly = pi; wide });
         emit st (Crc { rd = cr; rb = r; n = 8; lsb = false; hi = false; poly = pi; wide })))
     fr.crcs;
+  Option.iter (release st) al;
   List.iter
     (fun p ->
       let t = alloc st in
@@ -3023,15 +3033,38 @@ and item1 st fr ~sending (n : node) =
       else
         let wide = width > 16 in
         let pi = poly_ix st width poly in
-        let cr, cr2 = if wide then (let a, b = alloc_pair st in (a, Some b)) else (alloc st, None) in
-        emit st (Ldi { rd = cr; imm = (init lsr if wide then 16 else 0) land 0xFFFF });
-        (match cr2 with Some c2 -> emit st (Ldi { rd = c2; imm = init land 0xFFFF }) | None -> ());
+        (* r3-de: the CRC op's state (Bisa section 3): a pair rd:rd+1 has
+           its high half in rd + 1; MSB first, the state is MSB-aligned
+           (in the register, or the pair), so it sits [sh] bits up while
+           the frame runs, and comes down after it (LSB first it is
+           LSB-aligned) *)
+        let rd, hi = if wide then (let a, b = alloc_pair st in (a, Some b)) else (alloc st, None) in
+        let sh = if fr.lsb then 0 else (if wide then 32 else 16) - width in
+        let ini = (init lsl sh) land 0xFFFFFFFF in
+        (match hi with
+        | Some h ->
+            emit st (Ldi { rd = h; imm = (ini lsr 16) land 0xFFFF });
+            emit st (Ldi { rd; imm = ini land 0xFFFF })
+        | None -> emit st (Ldi { rd; imm = ini land 0xFFFF }));
+        let cr = rd in
         fr.crcs <- (cr, pi, wide) :: fr.crcs;
         let counted = List.exists (function Stream { count = Some _; _ } -> true | _ -> false) over in
         items st fr ~sending over;
         fr.crcs <- List.filter (fun (r, _, _) -> r <> cr) fr.crcs;
         flush_pending st fr;
-        let regs = cr :: Option.to_list cr2 in
+        (if sh > 0 then
+           match hi with
+           | None -> alu st SHR rd rd (I sh)
+           | Some h ->
+               let t = alloc st in
+               alu st SHR rd rd (I sh);
+               alu st SHL t h (I (16 - sh));
+               alu st OR rd rd (R t);
+               alu st SHR h h (I sh);
+               release st t);
+        (* high word first *)
+        let regs = Option.to_list hi @ [ rd ] in
+        (* /r3-de *)
         (* value: reg xor xor_out, x^(width-1) first: MSB-first words *)
         let xo k = if wide then if k = 0 then (xor_out lsr 16) land 0xFFFF else xor_out land 0xFFFF else xor_out land 0xFFFF in
         let wbits k = if wide then if k = 0 then width - 16 else 16 else width in
@@ -3514,6 +3547,15 @@ let runtime_period (l : line) =
   let rt = function Cycles_of _ -> true | Cycles _ -> false in
   match l.timing with Period { bit; sample; _ } -> rt bit || (match sample with Some s -> rt s | None -> false) | _ -> false
 
+(* r3-de: an open-drain clock's high phase starts where the clock reads
+   high (proto.mli timings): at least the release's drive and the
+   synchroniser after it, so t_high + 3 when no one stretches it. The port
+   counts its phase from the release (tport cod): it takes the 3. A
+   stretch or an early pull (clock synchronisation) the port does not
+   follow. *)
+let od_rise (clock : pin) = if clock.kind = Open_drain then Chip.latency_out + Chip.latency_in else 0
+(* /r3-de *)
+
 (* The data port's configuration for a transfer, and (our clock without
    clock-out) the clock port's, with the clock word. *)
 let line_conf st (l : line) ~recv ~chars ~readback =
@@ -3544,7 +3586,7 @@ let line_conf st (l : line) ~recv ~chars ~readback =
       in
       ({ mode = base lor es lor rsy; pa; pb; ext = rnet @ tick }, None)
   | Clocked { clock; sample; idle = cidle; t_low; t_high; t_hold } ->
-      let tl = time_min t_low and th = time_min t_high in
+      let tl = time_min t_low and th = time_min t_high + od_rise clock in
       let idle_ph, act_ph = if cidle = High then (th, tl) else (tl, th) in
       (* the leading edge leaves the idle level *)
       let lead = if cidle = High then Fall else Rise in

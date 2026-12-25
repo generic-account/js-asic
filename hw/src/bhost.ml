@@ -24,8 +24,8 @@
                  its port binding (the thread's line k -> its chip ports;
                  the code names chip ports itself, one port per pin)
      chans       the chip channels' rings: (channel, SRAM base, size)
-     polys       the CRC table: entries 0..3, (width, poly MSB-aligned as
-                 given by the IR)
+     polys       the CRC table: entries 0..3, (width, poly MSB-aligned in
+                 32 bits: the IR's poly << (32 - width), the CRC op's form)
      conds       the condition unit's entries (bchip.ml, cond.ml section
                  3; version 3: ctl's tick select ts 6:5): entry k's
                  src, lut, ctl and thr words, loaded by the

@@ -341,6 +341,39 @@ let () =
           b.image.threads)
     All_boards.all;
   check (Printf.sprintf "pre-runs on most boards (%d)" !firsts) (!firsts >= 20);
+  (* r3-de: the CRC table MSB-aligned in 32 bits (the CRC op's form);
+     modbus's run-time t3_5 (121,879 cycles: u = 256) has its tick select
+     in the pre-run *)
+  List.iter
+    (fun (bd, want) ->
+      let ir = Protodsl.Proto.ir (List.assoc bd All_boards.all) in
+      let b = Barrel_image.of_program ~board:bd ir (Barrel.compile_program bd ir) in
+      check (Printf.sprintf "%s polys %s" bd (String.concat "," (List.map (fun (w, p) -> Printf.sprintf "%d:%x" w p) b.image.polys))) (b.image.polys = want))
+    [ ("modbus", [ (16, 0x80050000) ]); ("dshot", [ (4, 0x10000000) ]) ];
+  let image_ops bd =
+    let ir = Protodsl.Proto.ir (List.assoc bd All_boards.all) in
+    let b = Barrel_image.of_program ~board:bd ir (Barrel.compile_program bd ir) in
+    Array.to_list (Array.map B.decode_a b.image.prog)
+  in
+  (* r3-de: dshot_bidir's reply (Nrzi, resync): the fresh receive reads its
+     level (RDP) and starts at once (a 1-cycle release segment before its
+     first RX word, not the port's hard sync to a later edge) *)
+  (let ops = image_ops "dshot_bidir" in
+   let rec after_rdp = function
+     | B.Rdp _ :: r -> r
+     | _ :: r -> after_rdp r
+     | [] -> []
+   in
+   let rest = after_rdp ops in
+   let rec seg_then_rx = function
+     | B.Out { f; _ } :: r when f.seg && not f.tx -> (match List.find_opt (function B.Out { f; _ } -> true && f.keep && f.rep | _ -> false) r with Some _ -> true | None -> false)
+     | B.Out { f; _ } :: _ when f.keep && f.rep -> false
+     | _ :: r -> seg_then_rx r
+     | [] -> false
+   in
+   check "dshot_bidir: RDP, then a release segment before the first RX word" (rest <> [] && seg_then_rx rest));
+  (* r3-de: i2c's open-drain SCL: its high phase t_high + 3 (72 + 3) *)
+  check "i2c_pair: SCL high 75" (List.exists (function B.Pcfg { reg = 2; b = I 75; _ } -> true | _ -> false) (image_ops "i2c_pair"));
   (* the condition unit: ethernet's entries, the held ones in 0-3:
      carrier_lost (rd unchanged for 12 samples: one held entry over a =
      a', LUT 9999, thr 10), quiet and busy on it (thr 575, 26), clear on
