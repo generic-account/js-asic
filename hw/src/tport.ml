@@ -111,13 +111,13 @@
 
    ==== 2. Interface (port side; one command per cycle) ====
 
-   Inputs: wr, op[1:0], f[10:0], wd[15:0] (a command, when wr); rd (the
+   Inputs: wr, op[1:0], f[12:0], wd[15:0] (a command, when wr); rd (the
    result is taken); tbase[15:0] (+1 per cycle); pin_s, lane_s[2:0] (the
    pin and its 3 lane partners, synchronised); nets[nets-1:0]
    (synchronised signals chosen by the chip); wd_q, f_q (wd and f one
    cycle later: a chip-wide register, silicon only, see 6).
    Outputs: txr (an item is accepted this cycle), rxv (a result is held),
-   q[d-1:0] (the result), flags[3:0] (sticky), busy, pin_o, pin_oe,
+   q[d-1:0] (the result), flags[4:0] (sticky), busy, pin_o, pin_oe,
    lane_o[2:0], lane_oe, ck_o, ck_oe (the clock out, or the code table's
    aux pin; the chip routes it, bchip.ml's clock nets).
 
@@ -128,7 +128,10 @@
      mon: readback compare on this word's driven bits. f[10] arb:
      arbitration on this word (a CAN frame: arb on its arbitration words,
      mon on the rest). mon / arb only in plain-timer modes (not manch,
-     ck, stamp; co is fine).
+     ck, stamp; co is fine). f[11] late: set flag late when the item is
+     accepted (the barrel's @T guard). f[12] raw: a segment that counts
+     cycles whatever the tick select (the barrel's AT and DRV segments).
+     The thread's OUT can set neither (its flags are f[10:4]).
      wd[d-1:0]: the word, LSB sent first; a segment's count in wd[w-1:0]
      (0 means 2^w); with hs, an RX word's data is its hunt pattern.
      The kinds: TX word (tx); RX word (keep); TX with readback (tx, keep);
@@ -138,7 +141,7 @@
    op 2 STOP: drop the current and pending items and a held result (rxv
      := 0), go idle; the pin takes its idle level and drive (the clock
      cpol) in the next cycle.
-   op 3 CLR: clear flags f[3:0].
+   op 3 CLR: clear flags f[4:0].
 
    mode bits:
      0 idle_lvl, 1 idle_drv: the pin between items.
@@ -164,6 +167,9 @@
      x2, x3, x4: the code table, phase 0, 1, 2 (section 7).
      x5 code: bit 0 on, 1 k3 (3 phases a bit, else 2), 5:2 the state LUT.
      x6 stuff, x7 psel: A/B features, not built (section 8).
+     x8 tick (feature tick, chip t = 8): bits 1:0, the timer's count unit:
+       0 one cycle, 1 2^(t/2) cycles (16), 2 and 3 2^t cycles (256). It
+       scales a, b and segment counts (not raw segments); see section 3.
      x127 (x_none): no register; a CFG to it changes nothing, so the
        barrel's PCFG p, x127 is only a wait for p's idle (the compiler's
        hand-over of a shared clock pin, bchip.ml).
@@ -172,7 +178,8 @@
    with es.
    flags: 0 under, 1 over, 2 mis (readback mismatch; with the code table,
      a code violation of a read word; with stuff, a stuff error), 3 lost
-     (arbitration lost).
+     (arbitration lost), 4 late (an item with f[11] was accepted: the
+     barrel's @T was out of range or its port busy).
 
    Barrel side (as built: hw/src/barrel.ml's W stage translates the port
    instructions, bdecode.ml's P format; the chip, bchip.ml, wires one
@@ -180,22 +187,28 @@
      OUT p, ra, n, flags -> ITEM, wd = ra, f[3:0] = n - 1, f[10:4] = the
        instruction's 7 flags (tx, keep, last, rep, seg, mon, arb; bisa.ml
        section 2). The chip zero-extends the barrel's f to 11 bits.
-     OUT/PSTART/DRV with @T -> only a delay segment: ITEM seg, last = 0,
-       holding the pin's present level and drive, wd = T - w - 3, where w
-       is the cycle it is written (one subtractor in W for all ports).
-       Written to an idle port, the next item (the thread's next port
-       instruction, written by T - 3) has its first level on the pin at
-       exactly T.
+     OUT/PSTART/DRV with @T (AT) -> only a delay segment: ITEM seg raw,
+       last = 0, holding the pin's present level and drive, wd = d = T - w
+       - 3, where w is the cycle it is written (one subtractor in W for
+       all ports). Written to an idle port with 1 <= d <= 4095 (T - w in
+       4..4098), the next item (the thread's next port instruction,
+       written by T - 3) has its first level on the pin at exactly T.
+       The guard (H3): otherwise the segment is written with f[11] (late
+       is set when it is accepted): d <= 0 (T past or too near; d as a
+       signed 16-bit number) with count 1, so the next item starts as
+       soon as it can; 4096 <= d < 2^15 with count 4095; on a busy port
+       (busy in W) as it is, queued behind the current item.
      PSTART p, n, flags -> ITEM with keep (an RX word at once; with mode
        es, on the edge).
-     DRV p, r -> ITEM seg, last, level r[0], drive r[1], count 1 (the
+     DRV p, r -> ITEM seg raw, last, level r[0], drive r[1], count 1 (the
        level holds after it).
      IN rd, p -> read q while rxv, rd = 1 in W. An n-bit RX word sits in
        q[d-1:d-n]; right-align with SHR (16 - n).
      PCFG p, reg, sub, ra -> CFG, f[1:0] = reg, f[8:2] = sub (blocks
        while busy: a wait for idle).
      PABORT p -> STOP.
-     PSTAT rd, p -> rd = {busy, rxv, txr, flags}; CLR of the flags read.
+     PSTAT rd, p -> rd = {late 7, busy 6, rxv 5, txr 4, flags[3:0]}; CLR
+       of the flags read (late included).
      pin_s, nets[] come synchronised from the chip (2 flops per pad, 4
        chip-wide nets), not per port.
      An item port instruction that saw txr in X but finds txr = 0 in W
@@ -207,7 +220,12 @@
    Events: E_change (a bit, or a segment, begins: the pin takes its new
    level and drive in the next cycle) and E_read (the bit is read). The
    counter fires at 1, so a count of c loaded at an event fires c cycles
-   later.
+   later; with the tick select (x8) at u cycles a count (u = 16 or 256;
+   1 in a raw segment), c u cycles later, exactly: a prescaler restarts at
+   every load of the counter (every event), and the counter steps once
+   every u cycles from there. So a phase is c u cycles (c <= 2^w: 4096 u),
+   on the same cycle grid as with u = 1 (lines whose phases exceed 4095
+   cycles: dali, cec, ir_nec).
    - Plain timer: E_change; E_read a cycles later; the next E_change b
      cycles after that. A segment's next E_change comes its count after
      its start. (Code table: section 7.)
@@ -283,10 +301,13 @@
      dropped, and the drive is released at the next E_change. The thread
      STOPs.
    - Reset and STOP: idle, nothing queued, no result. CFG only while ~busy.
+   - late: the barrel's AT (above) out of range or on a busy port sets
+     flag late; the pin then shows the wrong delay, as no promise holds.
    A late thread never corrupts bits; it only sets a flag. The proofs
-   (hw/src/tport_props.ml) check these rules: exact event times, no lost
-   or duplicated bits, the flags exactly, pins, oe and the clock, the code
-   table and the hunt.
+   (hw/src/tport_props.ml) check these rules: exact event times (with
+   the tick select and raw segments), no lost or duplicated bits, the
+   flags exactly (late included), pins, oe and the clock, the code table
+   and the hunt.
 
    ==== 4. Pins, sharing, groups ====
 
@@ -310,7 +331,9 @@
    ==== 5. Parameters and classes ====
 
    d: 16 (8 for lite ports; 4 only in the proofs). w: the counter, 12
-   (2^12 cycles = 68 us per phase; slower lines chain segments). nets:
+   (2^12 cycles = 68 us per phase; slower lines use the tick select: 1.1
+   ms at 16, 17.5 ms at 256). tick: the prescaler's width t (8 on every
+   class; 2 in the proofs). nets:
    0, 2 or 4. features: each mode is a generator flag; an absent mode's
    bits read 0 and cost nothing.
    Classes (bchip.ml; TT 8x4: ui in, uo out, uio bidir), all with rnet:
@@ -400,7 +423,10 @@
      hs 4.41, hs1 3.70, stuff 6.02, psel 4.37 (60 MHz: 16.7).
      As built: ui 10244 (2.60 ns, with hs), uo 9460 (4.43), uio 14986
      (4.58), lead 15648 (4.64). bchip 500.6k (was 424.7k), 7.35 ns, with
-     the rev-2 barrel; the clock nets and pin drivers +10.3k of it. *)
+     the rev-2 barrel; the clock nets and pin drivers +10.3k of it.
+     Version 2 (late, tick 8, raw segments; the table above is version 1):
+     ui 11452 (3.05 ns), uo 10603 (3.81), uio 15986 (4.79); about +1.0k
+     to +1.2k per port, almost all the tick select. bchip 522.7k, 6.86 ns. *)
 open! Base
 open Hardcaml
 open Signal
@@ -423,6 +449,9 @@ type features =
   ; hs : bool (* hunt of an RX word's start pattern (A/B) *)
   ; code_rx : bool (* the table's receive decode (else reads are raw) *)
   ; hs1 : bool (* hs on the last bit only (a 1-bit pattern) *)
+  ; tick : int
+    (* the tick select (x8): 0 none; t > 0: the timer counts every cycle,
+       every 2^(t/2)-th or every 2^t-th (chip: 8, /16 and /256) *)
   }
 
 type params =
@@ -433,7 +462,7 @@ type params =
   ; silicon : bool
   }
 
-let version = 1
+let version = 2
 
 let all =
   { drive = true
@@ -453,6 +482,7 @@ let all =
   ; hs = false
   ; code_rx = true
   ; hs1 = false
+  ; tick = 8
   }
 ;;
 
@@ -472,7 +502,9 @@ let f_rep = 7
 let f_seg = 8
 let f_mon = 9
 let f_arb = 10
-let f_width = 11
+let f_late = 11 (* the barrel's @T guard: set flag late when the item is accepted *)
+let f_raw = 12 (* a segment that counts cycles, not ticks (the barrel's AT and DRV) *)
+let f_width = 13
 
 (* config registers ([f] 1:0 of a CFG write) *)
 let r_mode = 0
@@ -517,6 +549,12 @@ let x_psel = 7
 let xp_on = 0
 let xp_net = 1
 let xp_sel = 2 (* 2 bits *)
+
+(* the tick select (feature tick): bits 1:0: 0 the timer counts every
+   cycle, 1 every 2^(tick/2)-th, 2 (and 3) every 2^tick-th *)
+let x_tick = 8
+
+let xk_sel = 0 (* 2 bits *)
 
 (* an entry's fields *)
 let e_pin = 0 (* 3 bits: v, rel, xs *)
@@ -698,6 +736,8 @@ let fl_under = 0
 let fl_over = 1
 let fl_mis = 2
 let fl_lost = 3
+let fl_late = 4
+let nflags = 5
 
 (* phases *)
 let ph_off = 0
@@ -785,6 +825,12 @@ type monitor =
   ; eprev : Signal.t
   ; ed : Signal.t
   ; ed_n : Signal.t
+  ; pre : Signal.t (* the prescaler: cycles since the timer's load, [tick] bits *)
+  ; xtick : Signal.t (* extended register 8, 2 bits *)
+  ; sraw : Signal.t (* the current segment counts cycles (f_raw) *)
+  ; k_raw : Signal.t
+  ; b_raw : Signal.t
+  ; late_now : Signal.t
   }
 
 module Make (P : sig
@@ -829,7 +875,7 @@ struct
       ; q : 'a [@bits d]
       ; txr : 'a
       ; rxv : 'a
-      ; flags : 'a [@bits 4]
+      ; flags : 'a [@bits nflags]
       ; busy : 'a
       }
     [@@deriving hardcaml]
@@ -875,6 +921,7 @@ struct
   let xcode_present k = ft.code && k < 6
   let xtab_present k = ft.code && k < 2 * e_width
   let xstuff_present k = ft.stuff && k < 5
+  let xtick_present k = ft.tick > 0 && k < 2
 
   let xpsel_present k =
     ft.psel && (k = 0 || (p.nets > 0 && (k = 1 || k = 2 || (k = 3 && p.nets > 2))))
@@ -948,6 +995,7 @@ struct
     let st_on = bit xstuff xs_on
     and st_eq = bit xstuff xs_eq
     and st_k = select xstuff 4 2 in
+    let xtick = creg ~en:(cfgx x_tick) ~width:2 xtick_present in
     let ps_on = bit xpsel xp_on
     and ps_net = bit xpsel xp_net
     and ps_sel = select xpsel 3 2 in
@@ -1002,7 +1050,10 @@ struct
     and lvl = wire lw
     and drv = wire 1
     and eprev = wire 1
-    and fl = wire 4 in
+    and k_raw = wire 1
+    and sraw = wire 1
+    and pre = wire (Int.max 1 ft.tick)
+    and fl = wire nflags in
     let is_ph k = ph ==:. k in
     let p_off = is_ph ph_off
     and p_ch = is_ph ph_ch
@@ -1025,8 +1076,20 @@ struct
     and fall = ~:esrc &: eprev in
     let ed = (er &: rise) |: (ef &: fall)
     and ed_n = (er &: fall) |: (ef &: rise) in
+    (* the prescaler: the timer counts at [wrap] (every cycle, or every
+       2^(tick/2)-th / 2^tick-th since its load, by x8; not in a raw
+       segment) *)
+    let wrap =
+      if ft.tick = 0
+      then vdd
+      else (
+        let s1 = ft.tick / 2 in
+        let ones_of k = if k = 0 then vdd else sel_bottom pre k ==:. (1 lsl k) - 1 in
+        let sel = mux2 (sg &: sraw) (zero 2) (select xtick 1 0) in
+        mux sel [ vdd; ones_of s1; ones_of ft.tick; ones_of ft.tick ])
+    in
     (* events *)
-    let tick = (p_ch |: p_rd) &: (cnt ==:. 1) in
+    let tick = (p_ch |: p_rd) &: (cnt ==:. 1) &: wrap in
     let lv0 = lsb lvl in
     let dom = drv &: ~:lv0 in
     let rs_ok = rsy_m &: ~:ck_m &: ~:sg &: ed &: ~:dom &: (p_ch |: p_rd) in
@@ -1121,6 +1184,7 @@ struct
     let f_idx = List.init lb ~f:Fn.id @ [ f_tx; f_keep; f_last; f_rep; f_seg ] in
     let f_idx = if ft.drive then f_idx else List.filter f_idx ~f:(fun k -> k <> f_tx) in
     let f_idx = if ft.mon then f_idx @ [ f_mon; f_arb ] else f_idx in
+    let f_idx = if ft.tick > 0 then f_idx @ [ f_raw ] else f_idx in
     let bk =
       let tbl = List.zip_exn f_idx (store ~en:item_ok ~src:i.f ~src_q:i.f_q f_idx) in
       fun k -> Option.value (List.Assoc.find tbl k ~equal:Int.equal) ~default:gnd
@@ -1150,7 +1214,8 @@ struct
     and b_rep = bk f_rep
     and b_seg = bk f_seg
     and b_mon = bk f_mon
-    and b_arb = bk f_arb in
+    and b_arb = bk f_arb
+    and b_raw = bk f_raw in
     let frees = lastrd |: seg_start in
     let take_buf = pend &: (frees |: ~:cv) &: ~:w_stop in
     let buf2 = if ft.psel then gr ~en:item_ok2 (sel_bottom i.wd d) else zero d in
@@ -1188,6 +1253,7 @@ struct
            ; mux2 (take_buf |: rpt) b_n (mux2 (skip |: (pend_stuff &: last)) left (left -:. 1))
            ; (if ft.mon then mux2 take_buf b_mon k_mon else gnd)
            ; (if ft.mon then mux2 take_buf b_arb k_arb else gnd)
+           ; (if ft.tick > 0 then mux2 take_buf b_raw k_raw else gnd)
            ])
     in
     k_tx <== bit kk 0;
@@ -1198,9 +1264,11 @@ struct
     left <== select kk (4 + lb) 5;
     k_mon <== (if ft.mon then bit kk (5 + lb) else gnd);
     k_arb <== (if ft.mon then bit kk (6 + lb) else gnd);
+    k_raw <== (if ft.tick > 0 then bit kk (7 + lb) else gnd);
     cv <== r (mux2 w_stop gnd (mux2 take_buf vdd (mux2 (tail |: seg_start) gnd cv)));
     cs <== r (mux2 take_buf gnd (mux2 rearm gnd (mux2 wbit vdd cs)));
     sg <== r (mux2 w_stop gnd (mux2 ech seg_start sg));
+    sraw <== (if ft.tick > 0 then r (mux2 ech (seg_start &: k_raw) sraw) else gnd);
     full <== r (mux2 w_stop gnd (mux2 item_ok vdd (mux2 (take_buf |: lost_now) gnd full)));
     (if ft.psel
      then full2 <== r (mux2 (w_stop |: take_buf |: lost_now) gnd (mux2 item_ok2 vdd full2))
@@ -1223,10 +1291,14 @@ struct
     let cev = wbit |: esub |: (erd &: ~:rearm) in
     let load_a = mux2 cm (cev &: ~:len_b) load_a
     and load_b = mux2 cm (cev &: len_b) load_b in
+    let load = seg_start |: load_a |: load_b in
     cnt
     <== gr
-          ~en:(seg_start |: load_a |: load_b |: p_ch |: p_rd)
+          ~en:(load |: ((p_ch |: p_rd) &: wrap))
           (mux2 seg_start (sel_bottom sr w) (mux2 load_a a (mux2 load_b b (cnt -:. 1))));
+    (if ft.tick > 0
+     then pre <== r (mux2 load (zero ft.tick) (mux2 (p_ch |: p_rd) (pre +:. 1) pre))
+     else pre <== gnd);
     let phc k = of_int ~width:3 k in
     ph
     <== r
@@ -1336,8 +1408,10 @@ struct
        hunt <== gnd;
        hh <== zero hw));
     eprev <== r esrc;
-    let set = concat_lsb [ idle_end &: ~:k_last &: ~:co_m; over_now; mis_now; lost_now ] in
-    let clr = mux2 w_clr (sel_bottom i.f 4) (zero 4) in
+    (* late: an item marked f_late (the barrel's @T guard) is accepted *)
+    let late_now = w_item &: txr &: ~:lost_now &: bit i.f f_late in
+    let set = concat_lsb [ idle_end &: ~:k_last &: ~:co_m; over_now; mis_now; lost_now; late_now ] in
+    let clr = mux2 w_clr (sel_bottom i.f nflags) (zero nflags) in
     fl <== r (set |: (fl &: ~:clr));
     let o =
       { O.pin_o = (if ft.od then lv0 &: ~:od_m else lv0)
@@ -1416,6 +1490,12 @@ struct
       ; eprev
       ; ed
       ; ed_n
+      ; pre
+      ; xtick
+      ; sraw
+      ; k_raw
+      ; b_raw
+      ; late_now
       }
     in
     o, m

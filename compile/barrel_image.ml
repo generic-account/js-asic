@@ -60,25 +60,48 @@ let chans_of (p : Ir.process) =
   Target.process_nodes p (fun n -> List.iter (Target.iter_expr (fun (x : Ir.expr) -> match x.e with Has_data (c, _) | Has_room (c, _) -> Hashtbl.replace tbl c.chan_id c | _ -> ())) (Target.node_exprs n));
   tbl
 
-(* the chip slot table: thread t gets [k] entries, spread (largest first) *)
+(* the chip slot table: thread t gets [k] entries. The timing models
+   (Barrel_model.slot_gap) count a thread at its evenly spaced part, m =
+   Barrel_model.even_slots k entries 8 / m apart (H6: {0, 1} is a gap of 8
+   under the interlock, not 4); so each thread first gets m entries exactly
+   8 / m apart (largest m first: a buddy placement, which always fits when
+   the counts add up to 8 or less), then its other k - m entries anywhere
+   free, each as far as it can be from the thread's others. *)
 let slot_table (want : (int * int) list) =
   let tbl = Array.make 8 (-1) in
-  let free () = List.filter (fun i -> tbl.(i) < 0) (List.init 8 Fun.id) in
+  let want = List.map (fun (t, k) -> (t, max 1 (min 8 k))) want in
+  let free i = tbl.(i) < 0 in
   List.iter
     (fun (t, k) ->
-      let k = max 1 (min 8 k) in
-      for j = 0 to k - 1 do
-        match free () with
+      let m = Protodsl.Barrel_model.even_slots k in
+      let step = 8 / m in
+      match List.find_opt (fun o -> List.for_all (fun j -> free (o + (j * step))) (List.init m Fun.id)) (List.init step Fun.id) with
+      | Some o -> List.iter (fun j -> tbl.(o + (j * step)) <- t) (List.init m Fun.id)
+      | None -> ())
+    (List.stable_sort (fun (_, a) (_, b) -> compare (Protodsl.Barrel_model.even_slots b) (Protodsl.Barrel_model.even_slots a)) want);
+  List.iter
+    (fun (t, k) ->
+      for _ = 1 to k - Protodsl.Barrel_model.even_slots k do
+        let mine = List.filter (fun i -> tbl.(i) = t) (List.init 8 Fun.id) in
+        let d i = List.fold_left (fun m j -> min m (min (abs (i - j)) (8 - abs (i - j)))) 8 mine in
+        match List.filter free (List.init 8 Fun.id) with
         | [] -> ()
-        | l ->
-            (* the free entry closest (cyclically) to the ideal position *)
-            let ideal = j * 8 / k in
-            let d i = min (abs (i - ideal)) (8 - abs (i - ideal)) in
-            let best = List.fold_left (fun b i -> if d i < d b then i else b) (List.hd l) l in
-            tbl.(best) <- t
+        | f :: l -> tbl.(List.fold_left (fun b i -> if d i > d b then i else b) f l) <- t
       done)
-    (List.sort (fun (_, a) (_, b) -> compare b a) want);
+    want;
   tbl
+
+(* H6, the check of the table loaded: thread t's worst issue gap after an
+   op of separation s (1..4), from each of its slots to its first slot at
+   least s later, is at most the model's (s rounded up to its slot gap g):
+   the bound Barrel_model's issue rule assumes *)
+let slot_gaps_ok tbl (t, k) =
+  let mine = List.filter (fun i -> tbl.(i) = t) (List.init 8 Fun.id) in
+  let g = 8 / Protodsl.Barrel_model.even_slots (max 1 (min 8 k)) in
+  (* the first cycle at or after x that is one of t's slots *)
+  let next x = List.fold_left (fun b i -> min b (x + ((((i - x) mod 8) + 8) mod 8))) max_int mine in
+  mine <> []
+  && List.for_all (fun s -> List.for_all (fun i -> next (i + s) - i <= (s + g - 1) / g * g) mine) [ 1; 2; 3; 4 ]
 
 (* the channel event sources (Bisa.src_chan): has data 24..31, has room 56..63 *)
 let chan_src s = if s >= 24 && s < 32 then Some (s - 24, 24) else if s >= 56 && s < 64 then Some (s - 56, 56) else None
@@ -358,12 +381,15 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
   let want = List.map (fun (t : H.thread) -> (t.tid, t.t_slots)) threads_img in
   let used = List.fold_left (fun s (_, k) -> s + k) 0 want in
   if used > 8 then problem "slot entries %d > 8" used;
+  let table = slot_table want in
+  if used <= 8 then
+    List.iter (fun (t, k) -> if not (slot_gaps_ok table (t, k)) then problem "slot table: thread %d's %d entries are not evenly spaced (H6)" t k) want;
   let image =
     {
       H.board;
       prog = words;
       data;
-      slot_table = slot_table want;
+      slot_table = table;
       threads = threads_img;
       chans = List.map (fun (_, _, _, _, c) -> c) rings;
       polys = !polys;

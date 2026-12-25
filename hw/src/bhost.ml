@@ -83,7 +83,8 @@
                  in the same cycle: the loader's order is load, start ..., go.
      stop        0x3012 + 4t <- 0
      status      read 0x3010 + 4t: bit 0 running, 1 done, 2 failed; 0x3011 +
-                 4t: the FAIL code
+                 4t: the FAIL code (255: an undefined opcode, Bisa.fail_undef;
+                 the program never FAILs with 255)
      write/read  a param / result / var word: data SRAM word 16 page + off
                  (0x2000 + 2w, 2 bytes)
      push        from_host FIFO: the channel window 0x4000 + 0x100 ch, 2

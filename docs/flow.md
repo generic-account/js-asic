@@ -56,8 +56,8 @@ version; readers reject a version they do not know.
 | interface | owner | version | consumers |
 |---|---|---|---|
 | IR | `dsl/src/ir.ml` | `Ir.version` 1 | interpreter, checker, both compilers, image builder, trace tolerances |
-| ISA encoding (A, B) | `hw/src/bisa.ml` | `Bisa.version` 1 (ISA A rev 2) | compiler (`compile/barrel_*`), image, ISA interpreter (`compile/barrel_check.ml`), the RTL decoder (`hw/src/bdecode.ml`) |
-| port interface | `hw/src/tport.ml` (spec §1-6) | `Tport.version` 1 | barrel.ml's W stage, bchip, the compiler's port model |
+| ISA encoding (A, B) | `hw/src/bisa.ml` | `Bisa.version` 2 (ISA A rev 2 + undefined-opcode fault) | compiler (`compile/barrel_*`), image, ISA interpreter (`compile/barrel_check.ml`), the RTL decoder (`hw/src/bdecode.ml`) |
+| port interface | `hw/src/tport.ml` (spec §1-6) | `Tport.version` 2 (late, x8 tick) | barrel.ml's W stage, bchip, the compiler's port model |
 | program image + host protocol | `hw/src/bhost.ml` | `Bhost.version` 3 | image builder (writer), e2e (reader, host), a board host driver |
 | trace format + comparator | `dsl/src/trace.ml` | `Trace.version` 1 | e2e (interpreter and RTL sides), `compile/barrel_trace.ml` (ISA interpreter, untimed) |
 

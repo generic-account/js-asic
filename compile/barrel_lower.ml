@@ -123,7 +123,13 @@ module Pm = struct
   let x_rnet = 0 (* bit 0 rn: reads from net rsel (bits 2:1) *)
   let x_co = 1 (* bit 0 co, 1 cpol (clock idle level), 2 cpha (read at the trailing edge), 3 cod (open-drain clock) *)
   let x_wait = Js_asic.Tport.x_none (* no register: PCFG to it only waits for the port's idle *)
+  let x_tick = Js_asic.Tport.x_tick (* bits 1:0: the timer counts 1, 16 or 256 cycles (Barrel_model.ticks) *)
 end
+
+module Rm = Protodsl.Barrel_model
+
+(* a port's tick (cycles a count of its timer) in its configuration here *)
+let tick_of_ext ext = match List.assoc_opt Pm.x_tick ext with Some k -> (match List.assoc_opt k Rm.ticks with Some u -> u | None -> 1) | None -> 1
 
 type home = Hreg of int | Hpage of int
 
@@ -454,7 +460,7 @@ let rec time_min = function Cycles n -> n | Cycles_of (_, Some t) -> time_min t 
 
 (* T := now + n (constant), as chunks if over 16 bits: returns the extra
    loop count register, if any *)
-let timer_const st n = emit st (Addt { b = I (min n 0xFFFF); base = 1 })
+let timer_const st n = emit st (Addt { b = I (min n Protodsl.Barrel_model.t_max); base = 1 })
 
 (* ---------------- Expressions ---------------- *)
 
@@ -3096,13 +3102,17 @@ and stream st fr ~sending (s : node) =
 
 let edge_to (p : pin) lvl = { e = (if lvl = Low then Falls p else Rises p); width = 1 }
 
+(* a port's tick (cycles a count, its configuration here) *)
+let port_tick st pn = match List.assoc_opt pn st.pconf with Some c -> tick_of_ext c.ext | None -> 1
+
 (* TX: per bit, the symbol's drives at T, T advancing *)
 let soft_pulses_tx ?src ?(check = None) st _fr ~(pin : pin) ~zero ~one =
   let key = Printf.sprintf "ptx %s %s" pin.pin_name (String.concat "," (List.map (fun (l, t) -> Printf.sprintf "%d:%d" (level_code l) (time_min t)) (zero @ one))) in
   let src = match src with Some r -> r | None -> alloc ~low:true st in
   let tr = alloc ~low:true st in
-  let key = key ^ string_of_int src ^ string_of_int tr ^ match check with Some (l, _) -> Printf.sprintf " check%d" l | None -> "" in
   let pn = pin_no st pin in
+  let u = port_tick st pn in
+  let key = key ^ string_of_int src ^ string_of_int tr ^ (match check with Some (l, _) -> Printf.sprintf " check%d" l | None -> "") ^ Printf.sprintf " u%d" u in
   (* readback (monitored, arbitration): the pin's level after the symbol is
      queued, compared with the bit sent (not at a defined time: open item) *)
   let readback : B.op list =
@@ -3112,8 +3122,8 @@ let soft_pulses_tx ?src ?(check = None) st _fr ~(pin : pin) ~zero ~one =
   in
   (* a segment item per segment: LDI its length, OUT seg (level, driven) *)
   let seg (lv, t) : B.op list =
-    let n = time_min t in
-    if n > 4095 then issue st "a pulse segment over 4095 cycles";
+    let n = Rm.in_ticks u (time_min t) in
+    if n > Rm.phase_max then issue st "a pulse segment over %d counts of its port's tick" Rm.phase_max;
     [ Ldi { rd = tr; imm = n land 0xFFF }; Out { p = pn; r = tr; n = N 1; f = { B.no_flags with seg = true; tx = lv <> Released; keep = lv = High }; msb = false } ]
   in
   let sym l = List.concat_map seg l @ readback in
@@ -3157,7 +3167,8 @@ let soft_pulses_rx st fr ~(pin : pin) ~zero ~one ~read ~answer =
   let pn = pin_no st pin in
   let b = alloc ~low:true st in
   let dacc = alloc ~low:true st in
-  let key = Printf.sprintf "prx %s %d %d %d %b" pin.pin_name w read b answer ^ string_of_int dacc in
+  let u = port_tick st pn in
+  let key = Printf.sprintf "prx %s %d %d %d %b u%d" pin.pin_name w read b answer u ^ string_of_int dacc in
   match List.find_opt (fun s -> s.s_key = key) st.softs with
   | Some s -> s
   | None ->
@@ -3167,7 +3178,7 @@ let soft_pulses_rx st fr ~(pin : pin) ~zero ~one ~read ~answer =
       let body : B.op list =
         if answer then
           (* the symbol's start seen (the pin low): hold it low to the read, release *)
-          [ Wait { src0 = B.src_pin_low pn; src1 = B.src_none; target = 0 }; Ldi { rd = b; imm = max 1 read land 0xFFF };
+          [ Wait { src0 = B.src_pin_low pn; src1 = B.src_none; target = 0 }; Ldi { rd = b; imm = Rm.in_ticks u (max 1 read) land 0xFFF };
             Out { p = pn; r = b; n = N 1; f = { B.no_flags with seg = true; tx = true }; msb = false }; Drv { p = pn; level = 2 };
             Alu { f = ADD; rd = dacc; ra = dacc; b = R dacc; aux = 0 } ]
         else
@@ -3200,7 +3211,8 @@ let soft_pulses_read st ~(pin : pin) ~one ~read =
   let pn = pin_no st pin in
   let b = alloc ~low:true st in
   let dacc = alloc ~low:true st in
-  let key = Printf.sprintf "prd %s %d %d %d" pin.pin_name read b dacc in
+  let u = port_tick st pn in
+  let key = Printf.sprintf "prd %s %d %d %d u%d" pin.pin_name read b dacc u in
   match List.find_opt (fun s -> s.s_key = key) st.softs with
   | Some s -> s
   | None ->
@@ -3210,7 +3222,7 @@ let soft_pulses_read st ~(pin : pin) ~one ~read =
       ignore len;
       (* the start segment, then a 1-bit RX word (the port's a = read - t0, b = len - read) *)
       let body : B.op list =
-        [ Ldi { rd = b; imm = time_min t0 land 0xFFF };
+        [ Ldi { rd = b; imm = Rm.in_ticks u (time_min t0) land 0xFFF };
           Out { p = pn; r = b; n = N 1; f = { B.no_flags with seg = true; tx = lv0 <> Released; keep = lv0 = High }; msb = false };
           Out { p = pn; r = 0; n = N 1; f = B.rx_flags; msb = false }; In { r = b; p = pn; n = N 1; al = Lsb };
           Alu { f = ADD; rd = dacc; ra = dacc; b = R dacc; aux = 0 }; Alu { f = OR; rd = dacc; ra = dacc; b = R b; aux = 0 } ]
@@ -3272,6 +3284,11 @@ let rec reads_back (l : node list) =
 let idle_mode (l : line) ~drives = if not drives then 0 else match l.idle with Low -> Pm.idle_drv | High -> Pm.idle_drv lor Pm.idle_lvl | Released -> 0
 let edge_bit = function Rise -> Pm.erise | Fall -> Pm.efall
 
+(* a period line with a run-time bit time or read point *)
+let runtime_period (l : line) =
+  let rt = function Cycles_of _ -> true | Cycles _ -> false in
+  match l.timing with Period { bit; sample; _ } -> rt bit || (match sample with Some s -> rt s | None -> false) | _ -> false
+
 (* The data port's configuration for a transfer, and (our clock without
    clock-out) the clock port's, with the clock word. *)
 let line_conf st (l : line) ~recv ~chars ~readback =
@@ -3288,7 +3305,18 @@ let line_conf st (l : line) ~recv ~chars ~readback =
       let a = match sample with Some s -> time_min s | None -> if l.coding = Manchester then if recv then 3 * p / 4 else p / 2 else p / 2 in
       let es = if chars then Pm.es lor (if l.idle = Low then Pm.erise else Pm.efall) else 0 in
       let rsy = if resync <> None then Pm.rsy lor Pm.efall else 0 in
-      ({ mode = base lor es lor rsy; pa = max 1 a; pb = max 1 (p - a); ext = rnet }, None)
+      (* phases over 4095 cycles: the port's tick select (x8), constant
+         lengths only (run-time ones are set in cycles) *)
+      let pa, pb, tick =
+        let a = max 1 a and b = max 1 (p - a) in
+        if runtime_period l then (a, b, [])
+        else
+          match Rm.tick_for [ a; b ] with
+          | Some (0, _) -> (a, b, [])
+          | Some (k, u) -> (Rm.in_ticks u a, Rm.in_ticks u b, [ (Pm.x_tick, k) ])
+          | None -> unsupported "a bit phase over %d x 256 cycles" Rm.phase_max
+      in
+      ({ mode = base lor es lor rsy; pa; pb; ext = rnet @ tick }, None)
   | Clocked { clock; sample; idle = cidle; t_low; t_high; t_hold } ->
       let tl = time_min t_low and th = time_min t_high in
       let idle_ph, act_ph = if cidle = High then (th, tl) else (tl, th) in
@@ -3421,14 +3449,16 @@ let line_setup st port ~cport (l : line) =
   | _ -> ()
 
 (* WAIT [src] or n cycles (T := now + n): src jumps to [ok], the timeout
-   falls through; over 16 bits a loop of chunks *)
+   falls through; over Barrel_model.t_max (T is a 16-bit compare: less than
+   2^15 ahead) a loop of chunks *)
 let long_timer st n ~src ~ok =
   let wait () = emit st (Wait { src0 = B.src_t; src1 = src; target = ok }) in
-  if n <= 0xFFFF then (
+  let tm = Rm.t_max in
+  if n <= tm then (
     emit st (Addt { b = I n; base = 1 });
     wait ())
   else
-    let k = (n + 0xFFFE) / 0xFFFF in
+    let k = (n + tm - 1) / tm in
     let c = alloc st in
     emit st (Ldi { rd = c; imm = k });
     let lp = label st in
@@ -3440,6 +3470,22 @@ let long_timer st n ~src ~ok =
       alu st SUB c c (I 1);
       emit st (B { cc = NZ; target = lp }));
     release st c
+
+(* WAIT [src] or r cycles (a run-time count in register r, clobbered when
+   [wide]): T := now + r; a 16-bit r in two halves (T := now + r/2, then T
+   += the rest: each at most 2^15 ahead of its ADDT, T's compare range) *)
+let runtime_wait st r ~wide ~src ~ok =
+  let wait () = emit st (Wait { src0 = B.src_t; src1 = src; target = ok }) in
+  if wide then (
+    let h = alloc st in
+    alu st SHR h r (I 1);
+    alu st SUB r r (R h);
+    emit st (Addt { b = R h; base = 1 });
+    wait ();
+    emit st (Addt { b = R r; base = 0 });
+    release st h)
+  else emit st (Addt { b = R r; base = 1 });
+  wait ()
 
 (* a receive left running on its port: STOP before the port's next use *)
 let stop_rx st port =
@@ -3658,7 +3704,8 @@ let fix_lead st x a at =
         let after = match after with Ev e :: r -> Ev { e with pre = pre @ e.pre } :: r | r -> (if pre <> [] then [ Ev { kind = Ev_out; bits = 0; pre } ] else []) @ r in
         x.x_trace <- List.rev (before @ after))
       else
-        let d = min 0xFFFF (((ops + 2) * 8) + 8) in
+        (* AT's guard: T - w <= 4098 (Barrel_model.at_max) *)
+        let d = min Rm.at_max (((ops + 2) * 8) + 8) in
         let a' = B.Addt { b = I d; base = 1 } in
         st.c.rev <- List.map (function C.Op o when o == a -> C.Op a' | i -> i) st.c.rev;
         st.attr <- (a', "transfer setup") :: st.attr;
@@ -3906,7 +3953,14 @@ and pulses_transfer st line ~recv ~continuing zero one read its =
   let mode = idle_mode line ~drives lor (if pin.kind = Open_drain then Pm.od else 0) lor if recv then Pm.es lor (if first = Low then Pm.efall else Pm.erise) else 0 in
   let pa, pb = if recv then (max 1 read, 1) else (max 1 (read - t0), max 1 (sym_len one - read)) in
   ignore lv0;
-  configure st pn { mode; pa; pb; ext = [] };
+  (* phases over 4095 cycles (cec, ir_nec's receiver): the tick select *)
+  let pa, pb, ext =
+    match Rm.tick_for (pa :: pb :: List.map (fun (_, t) -> time_min t) (zero @ one)) with
+    | Some (0, _) -> (pa, pb, [])
+    | Some (k, u) -> (Rm.in_ticks u pa, Rm.in_ticks u pb, [ (Pm.x_tick, k) ])
+    | None -> unsupported "a pulse phase over %d x 256 cycles" Rm.phase_max
+  in
+  configure st pn { mode; pa; pb; ext };
   let fr =
     { line; port = pn; recv; lsb = line.bit_order = Lsb_first; mon = false; arb = false; oe = not recv; crcs = []; pars = []; pending = []; pend_skip = 0; soft = None;
       soft_regs = []; chars = None; char_bits = []; nrzi = None; last_out = false; lost = None; stuff = None; preclk = 0; hunted = 0; cport = None; ckr = 0;
@@ -4115,8 +4169,7 @@ and step1 st (n : node) =
           let v = eval st x in
           let r = owned st (List.hd v.ws) in
           (match b with Some b -> clamp st r (time_min b) ~up:true | None -> ());
-          emit st (Addt { b = R r; base = 1 });
-          emit st (Wait { src0 = B.src_t; src1 = B.src_none; target = ok });
+          runtime_wait st r ~wide:(x.width >= 16) ~src:B.src_none ~ok;
           release st r;
           release_ws st (List.tl v.ws));
       pend_hold st (match t with Cycles n -> n | Cycles_of (_, Some b) -> time_min b | Cycles_of (_, None) -> 0);
@@ -4132,11 +4185,17 @@ and step1 st (n : node) =
       | Some (Cycles n) -> long_timer st n ~src ~ok
       | Some (Cycles_of (x, _)) ->
           let v = eval st x in
-          let r, own = reg_of st (List.hd v.ws) in
-          emit st (Addt { b = R r; base = 1 });
-          if own then release st r;
-          release_ws st v.ws;
-          emit st (Wait { src0 = B.src_t; src1 = src; target = ok }));
+          if x.width >= 16 then (
+            let r = owned st (List.hd v.ws) in
+            release_ws st (List.tl v.ws);
+            runtime_wait st r ~wide:true ~src ~ok;
+            release st r)
+          else (
+            let r, own = reg_of st (List.hd v.ws) in
+            emit st (Addt { b = R r; base = 1 });
+            if own then release st r;
+            release_ws st v.ws;
+            emit st (Wait { src0 = B.src_t; src1 = src; target = ok })));
       if t <> None && else_ <> [] then fork st (fun () -> steps st else_) (fun () -> ());
       place st ok;
       (match (el, t0) with

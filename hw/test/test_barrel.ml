@@ -1449,3 +1449,172 @@ let%expect_test "OUTC refused in W replays from the stash (no lost word)" =
     a 6: replays 0, read back 3: 0001 0002 0003; ch1 left 0
     |}]
 ;;
+
+(* ---------------- timing guards and faults (council-1 H3-H6, H9) ---------------- *)
+
+let first_fall t ~bit ~lo ~hi =
+  List.find (List.range (lo + 1) hi) ~f:(fun c -> pin_at t ~bit c = 0 && pin_at t ~bit (c - 1) = 1)
+;;
+
+(* AT on port 2 (idle high, a = b = 4) with T = now + [toff] (after an
+   optional 16-bit word that keeps the port busy), then an 8-bit word whose
+   first bit falls the pin; PSTAT after the port is idle again *)
+let at_case ~name ?(busy = false) toff =
+  let t = create () in
+  let prog =
+    port_cfg 2 ~mode:[ P.m_idle_lvl; P.m_idle_drv ] ~a:4 ~b:4
+    @ (if busy then A.[ ldi 2 0xffff; out ~f:(fl ~tx:true ~last:true ()) 2 2 16 ] else [])
+    @ A.
+        [ ldi 2 0xf0
+        ; time 0
+        ; addi 0 0 (toff land 0xffff)
+        ; sett 0
+        ; st 0 0
+        ; at 2
+        ; out ~f:(fl ~tx:true ~last:true ()) 2 2 8
+        ; pcfgi 2 P.r_mode (mode_bits [ P.m_idle_lvl; P.m_idle_drv ]) (* waits for idle *)
+        ; pstat 3 2
+        ; st 3 1
+        ; done_
+        ]
+  in
+  load t ~org:0 prog;
+  slots t [ 0; -1; -1; -1; -1; -1; -1; -1 ];
+  start t 0 0;
+  ignore (wait_done t 0 : int);
+  match mem t 0 2 with
+  | [ tt; st ] ->
+    let c_t = cycle_of t tt in
+    let e = first_fall t ~bit:2 ~lo:0 ~hi:t.cycles in
+    Stdio.printf
+      "%-26s T-w~%5d: PSTAT %02x (late %d, under %d), first fall %s\n"
+      name
+      toff
+      st
+      ((st lsr 7) land 1)
+      (st land 1)
+      (match e with Some c -> Printf.sprintf "T%+d" (c - c_t) | None -> "none")
+  | _ -> assert false
+;;
+
+let%expect_test "AT guard: in range exact; past saturates; too far, busy port: flag late" =
+  at_case ~name:"in range" 100;
+  at_case ~name:"past (T - 10)" (-10);
+  at_case ~name:"too far (T = now + 5000)" 5000;
+  at_case ~name:"busy port" ~busy:true 60;
+  [%expect {|
+    in range                   T-w~  100: PSTAT 10 (late 0, under 0), first fall T+0
+    past (T - 10)              T-w~  -10: PSTAT 91 (late 1, under 1), first fall T+54
+    too far (T = now + 5000)   T-w~ 5000: PSTAT 90 (late 1, under 0), first fall T-869
+    busy port                  T-w~   60: PSTAT 90 (late 1, under 0), first fall T+80
+    |}]
+;;
+
+(* T reached is sticky: a T reached 40000 cycles ago (> 2^15) still reads
+   reached; SETT clears it (a new T ahead waits) *)
+let%expect_test "T reached stays reached for > 32768 cycles, until T is written" =
+  let prog =
+    A.
+      [ time 0
+      ; sett 0 (* T = now: reached at once *)
+      ; ldi 1 5000
+      ; label "spin"
+      ; dbnz 1 "spin" (* 5000 x 8 = 40000 cycles *)
+      ; time 2
+      ; sub 3 2 0
+      ; st 3 0 (* the spin, ~40000 *)
+      ; time 2
+      ; wait B.src_t
+      ; time 3
+      ; sub 3 3 2
+      ; st 3 1 (* the WAIT: one issue (8) *)
+      ; time 2
+      ; addi 0 2 1000
+      ; sett 0
+      ; wait B.src_t
+      ; time 3
+      ; sub 3 3 2
+      ; st 3 2 (* a fresh T: ~1000 *)
+      ; done_
+      ]
+  in
+  let t = create () in
+  load t ~org:0 prog;
+  slots t [ 0; -1; -1; -1; -1; -1; -1; -1 ];
+  start t 0 0;
+  run t 45000;
+  ignore (wait_done t 0 : int);
+  rows (mem t 0 3);
+  [%expect {| 0: 9c58 0010 03f0 |}]
+;;
+
+(* the tick select (x8): a and b count 16 or 256 cycles; a segment's count
+   too; AT's delay stays in cycles *)
+let%expect_test "tick select: /16 and /256 bit times exact, segments scaled, AT exact" =
+  List.iter [ 0, 4; 1, 10; 2, 2 ] ~f:(fun (ksel, ab) ->
+    let t = create () in
+    let prog =
+      port_cfg 2 ~mode:[ P.m_idle_lvl; P.m_idle_drv ] ~a:ab ~b:ab
+      @ A.
+          [ ldi 1 ksel
+          ; pcfg ~sub:P.x_tick 2 P.r_ext 1
+          ; ldi 2 0x55
+          ; ldi 4 3 (* a low segment of 3 counts *)
+          ; time 0
+          ; addi 0 0 200
+          ; sett 0
+          ; st 0 0
+          ; at 2
+          ; out ~f:(fl ~tx:true ()) 2 2 8
+          ; out ~f:{ B.no_flags with seg = true; tx = true } 2 4 1
+          ; drv 2 1
+          ; pcfgi 2 P.r_mode (mode_bits [ P.m_idle_lvl; P.m_idle_drv ])
+          ; pstat 3 2
+          ; st 3 1
+          ; done_
+          ]
+    in
+    load t ~org:0 prog;
+    slots t [ 0; -1; -1; -1; -1; -1; -1; -1 ];
+    start t 0 0;
+    ignore (wait_done t 0 : int);
+    match mem t 0 2 with
+    | [ tt; st ] ->
+      let c_t = cycle_of t tt in
+      Stdio.printf
+        "x8 = %d, a = b = %d: PSTAT %02x, edges from T: %s\n"
+        ksel
+        ab
+        st
+        (edges t ~bit:2 ~c0:c_t ~lo:(c_t - 50) ~hi:t.cycles)
+    | _ -> assert false);
+  [%expect {|
+    x8 = 0, a = b = 4: PSTAT 11, edges from T: +8 +16 +24 +32 +40 +48 +56 +68
+    x8 = 1, a = b = 10: PSTAT 10, edges from T: +320 +640 +960 +1280 +1600 +1920 +2240 +2608
+    x8 = 2, a = b = 2: PSTAT 10, edges from T: +1024 +2048 +3072 +4096 +5120 +6144 +7168 +8960
+    |}]
+;;
+
+(* undefined opcodes: FAIL #255 (Bisa.fail_undef); the NOP word runs *)
+let%expect_test "an undefined opcode stops the thread: failed, code 255" =
+  List.iter [ "NOP (0)", 0; "opcode 31", 31 lsl 26; "opcode 63", 63 lsl 26; "opcode 0, bit 0", 1; "opcode 47", 47 lsl 26 ] ~f:(fun (name, bad) ->
+    let t = create () in
+    let pre = A.assemble ~org:0 A.[ ldi 0 1; st 0 0 ] in
+    let post = A.assemble ~org:3 A.[ ldi 0 2; st 0 0; done_ ] in
+    write t 0 (List.concat_map (pre @ [ bad ] @ post) ~f:le32);
+    slots t [ 0; -1; -1; -1; -1; -1; -1; -1 ];
+    start t 0 0;
+    run t 400;
+    let s = status t 0 in
+    let code = List.hd_exn (read t 0x3011 1) in
+    Stdio.printf "%-16s status %d (failed %d) code %d, word %d\n" name s ((s lsr 2) land 1) code (List.hd_exn (mem t 0 1)));
+  Stdio.printf "FAIL #255 encodes: %b\n" (try ignore (B.encode_a (B.Fail { e = 255 }) : int); true with Invalid_argument _ -> false);
+  [%expect {|
+    NOP (0)          status 2 (failed 0) code 0, word 2
+    opcode 31        status 4 (failed 1) code 255, word 1
+    opcode 63        status 4 (failed 1) code 255, word 1
+    opcode 0, bit 0  status 4 (failed 1) code 255, word 1
+    opcode 47        status 4 (failed 1) code 255, word 1
+    FAIL #255 encodes: false
+    |}]
+;;

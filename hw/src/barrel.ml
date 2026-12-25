@@ -46,11 +46,20 @@
      0x3008/9/A     read: running / done / failed, one bit per thread
      0x3010 + 4t    write: PC low byte (staging, shared)   read: {failed, done, running}
      0x3011 + 4t    write: start thread t at PC {wdata[3:0], low}   read: FAIL code
+                    (255: the thread hit an undefined opcode, Bisa.fail_undef)
      0x3012 + 4t    write: stop thread t                    read: PC low
      0x3013 + 4t    read: PC high
      0x3040 + t     data page of thread t (6 bits: LD/ST base = page * 16)
      0x3050 + 4k+j  CRC poly table entry k, byte j (little endian)
    Start sets running, clears done / failed / the ~on entries.
+
+   Timing guards (docs/studies/council-1.md H3, H4): T reached (event
+   source 88) is sticky per thread: the 16-bit compare ~msb(time - T) sets
+   it, and it holds until the thread writes T again (SETT, ADDT); a T
+   less than 2^15 cycles ahead is seen exactly. AT checks its delay's
+   range and the port's idle state in W and marks a broken promise with
+   the port's sticky flag late (tport.ml section 2). An undefined opcode
+   is FAIL #255 (bdecode.ml).
 
    Every flop and latch takes [reset] (asynchronous). On silicon
    (Sram.target = Silicon) the RF, the context fields written only by X
@@ -347,7 +356,7 @@ module I = struct
     ; p_txr : 'a [@bits ports] (* the ports' Tport outputs *)
     ; p_rxv : 'a [@bits ports]
     ; p_busy : 'a [@bits ports]
-    ; p_flags : 'a [@bits 4 * ports]
+    ; p_flags : 'a [@bits Tport.nflags * ports]
     ; p_q : 'a [@bits 16 * ports]
     ; p_lvl : 'a [@bits ports] (* pin_o, pin_oe: the hold level of a delay segment *)
     ; p_drv : 'a [@bits ports]
@@ -452,9 +461,20 @@ let create (i : _ I.t) : _ O.t =
   let pc_lo = r ~enable:(b.write &: ctrl &: (off >=:. 0x10) &: (off <:. 0x30) &: (sel_bottom off 2 ==:. 0)) b.wdata in
   let pick l t = mux t l in
   (* events *)
-  let treached = List.map tt ~f:(fun t -> ~:(msb (time -: t))) in
-  (* a port's event: any sticky flag set *)
-  let p_event = concat_lsb (List.map (split_lsb ~part_width:4 i.p_flags) ~f:(fun f -> f <>:. 0)) in
+  (* T reached, sticky (H4): the 16-bit compare ~msb(time - T) sets a
+     per-thread flop, which holds until the thread writes T again (SETT,
+     ADDT); so a T reached long ago (a stale T) still reads reached.
+     [t_wr] (thread t writes T at the end of this X) is driven below. *)
+  let t_wr = List.init threads ~f:(fun _ -> wire 1) in
+  let treached =
+    List.map2_exn tt t_wr ~f:(fun t wr_t ->
+      let now = ~:(msb (time -: t)) in
+      let st = wire 1 in
+      st <== r (~:wr_t &: (st |: now));
+      st |: now)
+  in
+  (* a port's event: any sticky flag set (late included) *)
+  let p_event = concat_lsb (List.map (split_lsb ~part_width:Tport.nflags i.p_flags) ~f:(fun f -> f <>:. 0)) in
   (* Bisa's 7-bit event sources; T is added per thread; watch slots
      (Bisa.src_watch) never fire (not in the RTL) *)
   let ev_bits =
@@ -751,6 +771,7 @@ let create (i : _ I.t) : _ O.t =
     let fl_t = List.nth_exn flags t in
     fl_t <== word fl_bank ~en:xg;
     List.nth_exn tt t <== word t_bank ~en:(xg &: (c.sett |: c.addt));
+    List.nth_exn t_wr t <== (xg &: (c.sett |: c.addt));
     List.nth_exn lr t <== word lr_bank ~en:(xg &: c.call);
     for k = 0 to on_entries - 1 do
       let armed = List.nth_exn (List.nth_exn on_armed k) t in
@@ -786,8 +807,8 @@ let create (i : _ I.t) : _ O.t =
        PABORT STOP
      IN / INC take the result with rd in W. An item that finds txr = 0 in
      W (it was 1 in X) is not accepted by the port; it replays. *)
-  let pflags = split_lsb ~part_width:4 i.p_flags in
-  let fl_x = pmux c.port pflags ~default:(zero 4) in
+  let pflags = split_lsb ~part_width:Tport.nflags i.p_flags in
+  let fl_x = pmux c.port pflags ~default:(zero Tport.nflags) in
   let p_cmd = go &: (c.p_op <>:. Bdecode.Pop.none) &: ~:(is_p Bdecode.Pop.in_) in
   let wp_v = r p_cmd
   and wp_port = r c.port
@@ -808,22 +829,36 @@ let create (i : _ I.t) : _ O.t =
   let wsel l = pmux wp_port (bits_lsb l) ~default:gnd in
   let fw = Tport.f_width in
   let fb k = of_int ~width:fw (1 lsl k) in
+  (* AT's and DRV's segments count cycles, whatever the port's tick (f_raw) *)
   let seg_f ~lvl ~drv ~last =
     fb Tport.f_seg
+    |: fb Tport.f_raw
     |: mux2 last (fb Tport.f_last) (zero fw)
     |: mux2 lvl (fb Tport.f_keep) (zero fw)
     |: mux2 drv (fb Tport.f_tx) (zero fw)
   in
+  (* the @T guard (H3): the delay d = T - w - 3 (w this cycle) is exact for
+     1 <= d <= 4095 (T - w in 4..4098) on an idle port. Otherwise the
+     segment is still written, marked f_late (the port sets its sticky
+     flag late): d <= 0 (T is past or too near) saturates to 1, the next
+     item starts as soon as it can; 4096 <= d < 2^15 saturates to 4095; a
+     busy port queues it as it is. *)
+  let delay = wp_t -: time -:. 3 in
+  let d_past = msb delay |: (delay ==:. 0) in
+  let d_far = ~:(msb delay) &: (select delay 14 Tport.default.w <>:. 0) in
+  let at_late = d_past |: d_far |: wsel i.p_busy in
+  let delay =
+    mux2 d_past (of_int ~width:16 1) (mux2 d_far (of_int ~width:16 ((1 lsl Tport.default.w) - 1)) delay)
+  in
   let item_f =
     mux2
       at_t
-      (seg_f ~lvl:(wsel i.p_lvl) ~drv:(wsel i.p_drv) ~last:gnd)
+      (seg_f ~lvl:(wsel i.p_lvl) ~drv:(wsel i.p_drv) ~last:gnd |: mux2 at_late (fb Tport.f_late) (zero fw))
       (mux2
          (is_w Bdecode.Pop.drive)
          (seg_f ~lvl:(bit wp_aux 0) ~drv:~:(bit wp_aux 1) ~last:vdd)
-         (wp_flags @: wp_n))
+         (uresize (wp_flags @: wp_n) fw))
   in
-  let delay = wp_t -: time -:. 3 in
   let word = mux2 wp_mem i.mem_dout wp_a in
   let wd_item = mux2 wp_msb (log_shift srl (reverse word) ~:wp_n) word in
   let p_wd = mux2 at_t delay (mux2 (is_w Bdecode.Pop.drive) (of_int ~width:16 1) wd_item) in
@@ -862,7 +897,10 @@ let create (i : _ I.t) : _ O.t =
      bits); narrow, rd alone, placed in the 32-bit engine MSB-aligned (msb)
      or LSB-aligned (lsb, reversed to the top), with the poly entry's low
      half cleared *)
-  let status = uresize (pbit i.p_busy @: rxv_x @: txr_x @: fl_x) 16 in
+  (* PSTAT: {late 7, busy 6, rxv 5, txr 4, flags 3:0} *)
+  let status =
+    uresize (bit fl_x Tport.fl_late @: pbit i.p_busy @: rxv_x @: txr_x @: sel_bottom fl_x 4) 16
+  in
   let res16 = mux c.res [ alu_res; time; status; alu_res ] in
   let lsbm = bit c.imm Bisa.F.c_lsb
   and nm1 = select c.imm 2 0 in
