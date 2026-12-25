@@ -30,6 +30,40 @@ the `barrel:` lines.
 - Pulse symbols: each later segment must be at least one issue gap.
 - Hunt (`~hunt`): tport has no hunt mode, so it is modelled as a software
   loop of 16-bit reads.
+- Between transfers (the junction check, both sides; compiler
+  `Barrel_time.junction`, checker `Barrel_model.late_junction`): a
+  transfer y that follows a transfer x0 on the same port with no wait
+  between (a `wait`, an `~else_` failure or a transaction's start breaks
+  the chain; a `hold` does not) must get its first item to the port
+  2 cycles before x0's last bit ends, plus the hold's least cycles. From
+  x0's last op, every op of the path to y's first item is charged at the
+  issue rule: the ops after x0 (the bookkeeping, a loop's branch back, a
+  machine state's goto: all paths through branches and machine states,
+  the longest from each x0), y's line setup and y's ops before its first
+  item. Waits on the port on the way: a PCFG waits until x0's port is
+  idle (x0's end), an item op (a DRV, or the next item) until x0's last
+  item is current (pulses: the start of its last segment). A send whose
+  first 16 bits are several items starts on an ADDT/AT delay
+  (`fix_lead`); y's first item is then due at the AT. The check runs at
+  each slot count; a late junction on a line we clock pauses the clock,
+  elsewhere the slot count fails. An instance whose transfers fit alone
+  but whose junctions fail at 8 slots is reported "slots > 8 (between
+  transfers)"; its image still builds, with an image gap, at the slots
+  its transfers need alone (`alone_a`).
+  - The checker has the IR only, so it bounds the lowering's setup: per
+    transfer 1 op, plus 5 if the port's configuration is not known on
+    the path (a different line, a run-time timing, pulses, a line we
+    clock, or a machine state entered from elsewhere: the configuration
+    `known` is kept per path and per state as the compiler pins it), plus
+    5 per run-time bit time; a setup that may configure waits for idle.
+    A send ends in a held item (DRV, `Jtxr`) unless it is a receive. A
+    soft (bit-subroutine) transfer's ops between subroutine calls are a
+    `Work` event (the compiler's `Ev_ops`); before this both sides
+    dropped them.
+  - The ADDT/AT term: the checker charges the AT delay unless the first
+    item is 16 bits and the lowering keeps it whole (`split_first`: an
+    MSB-first value wider than 16 bits and not a multiple may go short
+    word first) or packs a byte stream in twos (`packs_first`).
 - Per process: the slots needed at the line's `~min` (top) speed, the
   smallest k in 1..8 at which every check passes.
   - A miss at 8 slots is a build error, and the error gives the slowest bit
@@ -107,6 +141,84 @@ Status after the ISA/port revision (docs/studies/barrel-isa-ab.md §7):
     items, which bounds the table's cost too.
   - The receive split was already in the checker (the `steps` special
     case), with the same splits as the compiler's.
+
+## Slots with the junction check
+
+`xcheck -table` (checker) and `jsc -target barrel-a` (compiler) per
+variant; "before": the compiler without the junction check (round2 base).
+xcheck: 0 broken on A, B and C. Most looping instances now miss at any
+slot count, for reasons the slot count cannot fix (the lowering
+can):
+- a PCFG at each transfer's start inside the loop (pulse lines, lines
+  with a run-time bit time, lines we clock: the lowering does not pin
+  their configuration), which waits for the port to go idle, so the next
+  item cannot be queued ahead (ws2812, dshot, sent, cec, onewire, uart
+  tx, lin, modbus);
+- a send's trailing DRV (the held level), which takes the item-ahead slot;
+- a receive's restart each pass (PABORT, then a new RX item), so the next
+  word is not armed while the last one is read (uart and uart_proxy rx,
+  spi targets, i2s, hdlc, jtag, qspi);
+- after a continuing transfer, an ADDT/AT delay before the next first
+  item (i2s audio_tx).
+usb_ls goes from 2 to >8 on A (3 on B/C) for another reason: the ops
+between its bit-subroutine calls (CALL/RET/BREV; `Ev_ops`/`Work`) were
+dropped before. The checker stays above the compiler where it counts
+more setup ops than the lowering emits: eth_tx 2 against 1, dmx512's
+receiver >8/3/3 against 2.
+
+| board | instance | checker A/B/C | compiler A/B/C before | compiler A/B/C now |
+|---|---|---|---|---|
+| spi_pair | spi_target#1 | >8/>8/>8 | 1/1/1 | >8/>8/>8 |
+| spi_pair | spi_target#2 | >8/>8/>8 | 1/1/1 | >8/>8/>8 |
+| i2c_pair | i2c_node#1 | >8/>8/>8 | 1/1/1 | >8/>8/>8 |
+| i2c_pair | i2c_node#2 | >8/>8/>8 | 1/1/1 | >8/>8/>8 |
+| uart_proxy | receiver | >8/>8/>8 | 1/1/1 | >8/>8/>8 |
+| uart_proxy | glitcher | 1/1/1 | 1/1/1 | 1/1/1 |
+| probe_and_can | swd_host | 2/3/3 | >8/8/4 | >8/>8/>8 |
+| probe_and_can | can_node | >8/>8/>8 | >8/3/3 | >8/>8/>8 |
+| ethernet | eth_tx | 2/2/2 | 1/1/1 | 1/1/1 |
+| ethernet | eth_rx | 1/1/1 | 1/1/1 | 1/1/1 |
+| uart | transmitter | >8/>8/>8 | 1/1/1 | >8/>8/>8 |
+| uart | receiver | >8/>8/>8 | 1/1/1 | >8/>8/>8 |
+| biss | encoder_master | 2/3/3 | >8/>8/>8 | >8/>8/>8 |
+| can_fd | can_fd_node | >8/>8/>8 | 1/1/1 | >8/>8/>8 |
+| cec | cec_device | >8/>8/>8 | 1/1/1 | >8/>8/>8 |
+| dali | controller | 1/1/1 | 1/1/1 | 1/1/1 |
+| dali | monitor | 1/1/1 | 1/1/1 | 1/1/1 |
+| dmx512 | transmitter | 1/1/1 | 1/1/1 | 1/1/1 |
+| dmx512 | receiver | >8/3/3 | 1/1/1 | 2/2/2 |
+| dshot | esc_driver#1 | >8/>8/>8 | 1/1/1 | >8/>8/>8 |
+| dshot | esc_driver#2 | >8/>8/>8 | 1/1/1 | >8/>8/>8 |
+| dshot | esc_driver#3 | >8/>8/>8 | 1/1/1 | >8/>8/>8 |
+| dshot | esc_driver#4 | >8/>8/>8 | 1/1/1 | >8/>8/>8 |
+| dshot_bidir | esc_driver_bidir#1 | >8/>8/>8 | 1/1/1 | >8/>8/>8 |
+| dshot_bidir | esc_driver_bidir#2 | >8/>8/>8 | 1/1/1 | >8/>8/>8 |
+| dshot_bidir | esc_driver_bidir#3 | >8/>8/>8 | 1/1/1 | >8/>8/>8 |
+| dshot_bidir | esc_driver_bidir#4 | >8/>8/>8 | 1/1/1 | >8/>8/>8 |
+| hdlc | hdlc_transmitter | >8/>8/>8 | 2/2/2 | >8/>8/>8 |
+| hdlc | hdlc_receiver | >8/>8/>8 | 2/2/2 | >8/>8/>8 |
+| i2s_slave | audio_rx | >8/>8/>8 | 1/1/1 | >8/>8/>8 |
+| i2s_slave | audio_tx | >8/>8/>8 | 1/1/1 | >8/>8/>8 |
+| i2s_master | audio_clocks | 2/3/3 | 1/1/1 | >8/>8/>8 |
+| i2s_master | audio_rx | >8/>8/>8 | 1/1/1 | >8/>8/>8 |
+| i2s_master | audio_tx | >8/>8/>8 | 1/1/1 | >8/>8/>8 |
+| ir_nec | ir_tx | 1/1/1 | 1/1/1 | 1/1/1 |
+| ir_nec | ir_rx | 1/1/1 | 1/1/1 | 1/1/1 |
+| jtag | jtag_host | 2/3/3 | 1/1/1 | >8/>8/>8 |
+| lin | lin_node | >8/>8/>8 | 1/1/1 | >8/>8/>8 |
+| mdio | mdio_controller | 2/3/3 | >8/>8/>8 | >8/>8/>8 |
+| modbus | master | >8/>8/>8 | 1/1/1 | >8/>8/>8 |
+| onewire | onewire_master | >8/>8/>8 | 1/1/1 | >8/>8/>8 |
+| ps2 | keyboard_device | 2/3/3 | 1/1/1 | >8/>8/>8 |
+| qspi | flash_reader | 2/3/3 | 1/1/1 | >8/>8/>8 |
+| sd | sd_host | 2/3/3 | >8/>8/>8 | >8/>8/>8 |
+| sent | sent_transmitter | >8/>8/>8 | 1/1/1 | >8/>8/>8 |
+| usb_ls | usb_device | >8/3/3 | 2/2/2 | >8/3/3 |
+| wiegand | wiegand_reader | 1/1/1 | 1/1/1 | 1/1/1 |
+| ws2812 | strip#1 | >8/>8/>8 | 1/1/1 | >8/>8/>8 |
+| ws2812 | strip#2 | >8/>8/>8 | 1/1/1 | >8/>8/>8 |
+
+The table below predates the junction check.
 
 ## Per board, A / B / C
 

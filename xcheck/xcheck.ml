@@ -33,7 +33,7 @@ let so = function None -> ">8" | Some k -> string_of_int k
 let events_c ~crc_wide (x : L.xfer) =
   let evs = Tm.group_soft ~flush:(Tm.cost ~crc_wide Tm.A x.x_flush) (Tm.flat ~crc_wide Tm.A (List.rev x.x_trace)) in
   Printf.printf "    compiler %d P=%d s=%d %s:" (List.length evs) x.x_p x.x_sample (if x.x_recv then "rx" else "tx");
-  List.iter (fun (e : Tm.fev) -> Printf.printf " %s%d/%d" (match e.k with L.Ev_out -> "o" | Ev_in -> "i" | Ev_soft -> "s" | Ev_drv -> "d" | Ev_skip -> "k" | Ev_late -> "l" | Ev_cap -> "c" | Ev_item -> "r" | Ev_at -> "@" | Ev_rd -> "b") e.bits e.c) evs;
+  List.iter (fun (e : Tm.fev) -> Printf.printf " %s%d/%d" (Tm.ev_name e.k) e.bits e.c) evs;
   print_newline ()
 
 let events_k (x : M.xfer) =
@@ -41,7 +41,7 @@ let events_k (x : M.xfer) =
   Printf.printf "    checker  %d P=%s s=%d %s:" (List.length evs) (match x.p with Some p -> string_of_int p | None -> "-") x.sample (if x.recv then "rx" else "tx");
   List.iter
     (fun (e : M.fev) ->
-      Printf.printf " %s%d/%d%s" (match e.fk with M.Skip -> "k" | Late_read -> "l" | M.Out -> "o" | In -> if e.frx then "i" else "b" | Soft -> "s" | Drv -> "d") e.fbits e.fc (if e.fdec then "!" else ""))
+      Printf.printf " %s%d/%d%s" (match e.fk with M.Skip -> "k" | Late_read -> "l" | M.Out -> "o" | In -> if e.frx then "i" else "b" | Soft -> "s" | Drv -> "d" | Work -> "w") e.fbits e.fc (if e.fdec then "!" else ""))
     evs;
   print_newline ()
 

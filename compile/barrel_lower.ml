@@ -59,11 +59,18 @@ type ev_kind =
   | Ev_item (* a receive's RX item for a word of a new size (bits: that size) *)
   | Ev_at (* a send's start delay (ADDT now + bits, AT): its first item starts then *)
   | Ev_rd (* a send's IN: the oldest keep word's result (Ev_in: a receive's next word) *)
+  | Ev_ops (* no port item: ops on the path before the next event (a bit subroutine's call, between its calls) *)
 
 type ev = { kind : ev_kind; bits : int; pre : B.op list (* the worst path's ops since the event before, this one's included *) }
 type tl = Ev of ev | Loop of { body : tl list; iters : int option }
 
 type tmode = Tperiod | Tours | Ttheirs | Tsoft
+
+(* The work between two transfers on one port (Barrel_time's junction
+   check): the ops on the worst path from the earlier one's last event to
+   the later one's start, in order, with the holds among them (a hold's
+   least cycles: the DSL times it from the end of the transfer before). *)
+type gap = Gop of B.op | Ghold of int
 
 type xfer = {
   x_name : string;
@@ -73,7 +80,17 @@ type xfer = {
   x_recv : bool;
   mutable x_trace : tl list; (* reversed while building *)
   mutable x_flush : B.op list; (* a soft writer's flush (Ev_soft: every 16 bits) *)
+  mutable x_port : int; (* its data port (a receive's: the pin it reads) *)
+  mutable x_tail : int; (* a pulse send: the shortest last segment (its last item), cycles; else 0 *)
+  mutable x_from : (xfer * gap list) list;
+      (* the transfers on its port it may follow with no wait between (a
+         hold is no wait: it is timed from their end), each with the gap's
+         work; this one's setup is in its own trace, before its first item *)
+  mutable x_in : (jsrc * gap list) list; (* while lowering: x_from with machine states unresolved *)
 }
+
+(* where a gap starts: a transfer's last event, or a machine state's entry *)
+and jsrc = Jx of xfer | Jl of int
 
 (* ---------------- State ---------------- *)
 
@@ -145,6 +162,11 @@ type st = {
   mutable table_data : (int * int list) list; (* the image's: (offset, words), reversed *)
   (* timing *)
   mutable acc : B.op list; (* reversed *)
+  (* the junctions (Barrel_time): the open gaps (where each starts, its
+     work so far, newest first), the edges into machine states (state
+     label, gap) *)
+  mutable pend : (jsrc * gap list) list;
+  mutable jedges : (int * (jsrc * gap list)) list;
   mutable cur : xfer option;
   mutable last_line : (line * xfer) option;
   mutable xfers : xfer list;
@@ -203,7 +225,24 @@ let emit st o =
   C.emit st.c o;
   st.attr <- (o, st.cat) :: st.attr;
   if st.in_sub || st.cur <> None || st.last_line <> None then st.timed_ops <- o :: st.timed_ops;
-  st.acc <- o :: st.acc
+  st.acc <- o :: st.acc;
+  if st.pend <> [] && st.cur = None && not st.in_sub then st.pend <- List.map (fun (s, g) -> (s, Gop o :: g)) st.pend
+
+(* the junctions' gaps: after a branch, the gaps of both arms (one per
+   start, the longer); a jump to a state or a hold *)
+let merge_pend a b =
+  List.fold_left
+    (fun acc (s, g) ->
+      match List.partition (fun (s', _) -> s' == s) acc with
+      | [], _ -> acc @ [ (s, g) ]
+      | (_, g') :: _, rest -> if List.length g' >= List.length g then acc else rest @ [ (s, g) ])
+    a b
+
+let pend_jump st label =
+  List.iter (fun sg -> st.jedges <- (label, sg) :: st.jedges) st.pend;
+  st.pend <- []
+
+let pend_hold st d = st.pend <- List.map (fun (s, g) -> (s, Ghold d :: g)) st.pend
 
 (* [f ()] as code the timing model does not follow op by op *)
 let in_sub st f =
@@ -1236,14 +1275,17 @@ and split_flush st =
 let fork ?(dead = fun () -> false) st (f1 : unit -> unit) (f2 : unit -> unit) =
   let xo = match (st.cur, st.last_line) with Some x, _ -> Some x | None, Some (_, x) -> Some x | None, None -> None in
   let get () = match xo with Some x -> x.x_trace | None -> [] in
-  let acc0 = st.acc and tr0 = get () in
+  let acc0 = st.acc and tr0 = get () and pend0 = st.pend in
   let set_tr t = match xo with Some x -> x.x_trace <- t | None -> () in
   f1 ();
-  let acc1 = st.acc and tr1 = get () and dead1 = dead () in
+  let acc1 = st.acc and tr1 = get () and dead1 = dead () and pend1 = st.pend in
   st.acc <- acc0;
+  st.pend <- pend0;
   set_tr tr0;
   f2 ();
   let acc2 = st.acc and tr2 = get () and dead2 = dead () in
+  (* a dead arm (ends the path) leaves no gap after the fork *)
+  st.pend <- (if dead1 then st.pend else if dead2 then pend1 else merge_pend pend1 st.pend);
   let cost acc tr =
     let rec ev = function Ev e -> List.length e.pre | Loop { body; _ } -> List.fold_left (fun s t -> s + ev t) 0 body in
     (List.length tr, List.fold_left (fun s t -> s + ev t) (List.length acc) tr)
@@ -1298,14 +1340,20 @@ let branch_arms st (fa : unit -> unit) (fb : unit -> unit) l_else l_end =
   (st.last_line <- match !ends with [] -> None | e :: more -> if List.for_all (same e) more then e else None);
   place st l_end
 
-(* a loop: [f] lowers one pass; its events become a Loop *)
-let loop_trace st iters f =
+(* a loop: [f] lowers one pass; its events become a Loop. [lead]: a pass
+   that starts its path afresh (a bit subroutine's: [f] sets st.acc), so
+   the ops on the path before the loop (the call and what comes before it)
+   are an event of their own (Ev_ops) *)
+let loop_trace ?(lead = false) st iters f =
   flush_pack st;
   split_flush st;
   drain_flush st;
   match st.cur with
   | None -> f (); flush_pack st
   | Some x ->
+      if lead && st.acc <> [] then (
+        x.x_trace <- Ev { kind = Ev_ops; bits = 0; pre = List.rev st.acc } :: x.x_trace;
+        st.acc <- []);
       let before = x.x_trace in
       x.x_trace <- [];
       f ();
@@ -1541,7 +1589,7 @@ let rx_item st fr n =
       | Some x -> (
           (* the IN's event, past zero-bit events since *)
           let rec find seen = function
-            | Ev ({ kind = Ev_out; bits = 0; _ } as e) :: rest -> find (Ev e :: seen) rest
+            | Ev ({ kind = Ev_out | Ev_ops; bits = 0; _ } as e) :: rest -> find (Ev e :: seen) rest
             | Ev ({ kind = Ev_in; pre; _ } as ie) :: rest -> Some (List.rev seen, ie, pre, rest)
             | _ -> None
           in
@@ -1950,7 +1998,7 @@ let rec put_word st fr (w : w) n =
                     alux st BREV src r (R 0) (n - 1);
                     alu st OR src src (I (1 lsl n))));
               emit st (Call { target = s.s_label });
-              loop_trace st (Some n) (fun () ->
+              loop_trace ~lead:true st (Some n) (fun () ->
                   st.acc <- List.rev s.s_bit;
                   event_ev st s.s_kind 1);
               (* the subroutine's RET, on the path *)
@@ -2071,7 +2119,7 @@ let put_word_rt ?(after = fun () -> ()) st fr (w : w) c n =
       alu st OR src src (R t);
       release st t;
       emit st (Call { target = s.s_label });
-      loop_trace st (Some n) (fun () ->
+      loop_trace ~lead:true st (Some n) (fun () ->
           st.acc <- List.rev s.s_bit;
           event_ev st s.s_kind 1);
       st.acc <- B.Ret :: st.acc
@@ -2155,7 +2203,7 @@ let rec get_word ?into st fr n : int =
           emit st (Ldi { rd = dacc; imm = (1 lsl (16 - n)) land 0xFFFF });
           rx_item st fr 1;
           emit st (Call { target = s.s_label });
-          loop_trace st (Some n) (fun () ->
+          loop_trace ~lead:true st (Some n) (fun () ->
               st.acc <- List.rev s.s_bit;
               event_ev st s.s_kind 1);
           (* stuff error: run = 0xFF *)
@@ -3588,10 +3636,10 @@ let fix_lead st x a at =
         | Ev { kind = Ev_out | Ev_cap | Ev_drv | Ev_soft as k; bits = b; pre } :: rest when b > 0 ->
             let ops = ops + List.length pre + (if k = Ev_soft && (bits + b) mod 16 = 0 then List.length x.x_flush else 0) and bits = bits + b in
             if bits >= 16 then (ops, nout + 1) else walk ops bits (nout + 1) rest
-        | Ev { kind = Ev_out | Ev_soft; bits = 0; pre } :: rest -> walk (ops + List.length pre) bits nout rest
+        | Ev { kind = Ev_out | Ev_soft | Ev_ops; bits = 0; pre } :: rest -> walk (ops + List.length pre) bits nout rest
         | _ -> (ops, nout)
       in
-      let first16 = match after with Ev { kind = Ev_out | Ev_cap | Ev_drv; bits = b; _ } :: _ -> b >= 16 | _ -> false in
+      let first16 = match List.filter (function Ev { kind = Ev_ops; _ } -> false | _ -> true) after with Ev { kind = Ev_out | Ev_cap | Ev_drv; bits = b; _ } :: _ -> b >= 16 | _ -> false in
       (* loops as they run (Barrel_time.flat: a count up to 64, else 8 passes) *)
       let rec flat l =
         List.concat_map
@@ -3706,15 +3754,20 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
     | Some x -> x
     | None ->
         st.acc <- [];
-        let x = { x_name = name; x_mode = mode; x_p = p; x_sample = sample; x_recv = recv; x_trace = []; x_flush = [] } in
+        let x =
+          { x_name = name; x_mode = mode; x_p = p; x_sample = sample; x_recv = recv; x_trace = []; x_flush = []; x_port = -1; x_tail = 0; x_from = []; x_in = List.map (fun (s, g) -> (s, List.rev g)) st.pend }
+        in
         st.xfers <- x :: st.xfers;
         x
   in
+  (* a gap ends here (continuing: its work is in the trace) *)
+  st.pend <- [];
   st.cur <- Some x;
   (match line.timing with
   | Pulses { zero; one; read } -> pulses_transfer st line ~recv ~continuing:(continuing <> None) zero one read its
   | _ ->
       let port = port_of st line ~recv in
+      x.x_port <- port;
       let chars = recv && match first_item its with Some (Chars _) -> true | _ -> false in
       let conf, cconf = line_conf st line ~recv ~chars ~readback:((not recv) && reads_back its) in
       let conf = match tab with Some (a, b, ext) -> { conf with pa = a; pb = b; ext = conf.ext @ ext } | None -> conf in
@@ -3829,13 +3882,21 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
       (match nrzi with Some r -> release st r | None -> ()));
   st.cur <- None;
   st.last_line <- Some (line, x);
-  st.last_port <- (match line.timing with Pulses _ -> None | _ -> Some (port_of st line ~recv))
+  st.last_port <- (match line.timing with Pulses _ -> None | _ -> Some (port_of st line ~recv));
+  (* a gap starts: the ops since its last event (a held level) are its first *)
+  st.pend <- [ (Jx x, List.map (fun o -> Gop o) st.acc) ]
 
 and pulses_transfer st line ~recv ~continuing zero one read its =
   let read = match read with Some r -> time_min r | None -> first_diff zero one in
   let pin = if recv then (match line.rx with Some p -> p | None -> Option.get line.tx) else match line.tx with Some p -> p | None -> Option.get line.rx in
   let pn = pin_no st pin in
   note_port st line pn;
+  (match st.cur with
+  | Some x ->
+      x.x_port <- pn;
+      let last l = match List.rev l with (_, t) :: _ -> time_min t | [] -> 0 in
+      if not recv then x.x_tail <- min (last zero) (last one)
+  | None -> ());
   if not (recv && continuing) then stop_rx st pn;
   (* the port: a receive's 1-bit words start on the symbol's first edge (es) and read at [read];
      a send's reads (by_receiver) are 1-bit words after the start segment *)
@@ -4058,6 +4119,7 @@ and step1 st (n : node) =
           emit st (Wait { src0 = B.src_t; src1 = B.src_none; target = ok });
           release st r;
           release_ws st (List.tl v.ws));
+      pend_hold st (match t with Cycles n -> n | Cycles_of (_, Some b) -> time_min b | Cycles_of (_, None) -> 0);
       place st ok
   | Wait (c, t, el, else_) ->
       st.last_line <- None;
@@ -4086,11 +4148,17 @@ and step1 st (n : node) =
           release st t1;
           store_word st id 0 (Wr (r, true));
           release st r
-      | _ -> ())
-  | Fail e -> emit st (Fail { e })
+      | _ -> ());
+      (* after a wait for a condition: timed from it, not from a transfer *)
+      st.pend <- []
+  | Fail e ->
+      emit st (Fail { e });
+      st.pend <- []
   | Goto s -> (
       match List.assoc_opt s st.states with
-      | Some l -> emit st (Jmp { target = l })
+      | Some l ->
+          emit st (Jmp { target = l });
+          pend_jump st l
       | None -> unsupported "barrel: goto outside its machine")
   | Machine { start; states; on } ->
       st.last_line <- None;
@@ -4123,6 +4191,8 @@ and step1 st (n : node) =
         pins;
       st.pinned <- pins @ List.filter (fun (p, _) -> not (List.mem_assoc p pins)) outer_pinned;
       emit st (Jmp { target = List.assoc start labels });
+      pend_jump st (List.assoc start labels);
+      let exits = ref [] in
       (* a state is entered from anywhere: the ports' configuration unknown
          (but the pinned ones), receives maybe running *)
       let rx_all = ref st.rx_open in
@@ -4133,9 +4203,13 @@ and step1 st (n : node) =
           st.pconf <- st.pinned;
           st.rxq <- [];
           st.rx_open <- !rx_all;
+          let l = List.assoc s labels in
+          st.pend <- [ (Jl l, []) ];
           steps st body;
           rx_all := List.sort_uniq compare (!rx_all @ st.rx_open);
-          emit st (Jmp { target = exit }))
+          emit st (Jmp { target = exit });
+          exits := merge_pend !exits st.pend;
+          st.pend <- [])
         states;
       (* the ports the machine's lines use (known now) *)
       let lines = List.fold_left (fun acc (_, body) -> List.fold_left scope_lines acc body) [] states in
@@ -4143,10 +4217,13 @@ and step1 st (n : node) =
       List.iter
         (fun (h, target) ->
           place st h;
+          (* an ~on handler: timed from its condition *)
+          st.pend <- [];
           List.iter (fun p -> emit st (Pabort { p })) ports;
           emit st (Jmp { target = List.assoc target labels }))
         handlers;
       place st exit;
+      st.pend <- !exits;
       st.pconf <- st.pinned;
       st.pinned <- outer_pinned;
       st.rxq <- [];
@@ -4234,6 +4311,41 @@ let () = pulses_checked_ref := fun st fr ~src ~pin ~zero ~one ~check -> soft_pul
 
 (* ---------------- An instance ---------------- *)
 
+(* Each transfer's x_from: its x_in with the machine states' entries
+   followed back to the transfers before them (every path through states
+   with no transfer and no wait, each state once), kept to the transfers
+   on its own port, the longest gap from each. *)
+let resolve_junctions st =
+  let rec reach l seen =
+    List.concat_map
+      (fun (l', (src, g)) ->
+        if l' <> l then []
+        else
+          let g = List.rev g in
+          match src with
+          | Jx x0 -> [ (x0, g) ]
+          | Jl l2 -> if List.mem l2 seen then [] else List.map (fun (x0, g0) -> (x0, g0 @ g)) (reach l2 (l2 :: seen)))
+      st.jedges
+  in
+  List.iter
+    (fun x ->
+      let all =
+        List.concat_map (fun (src, g) -> match src with Jx x0 -> [ (x0, g) ] | Jl l -> List.map (fun (x0, g0) -> (x0, g0 @ g)) (reach l [ l ])) x.x_in
+      in
+      let best =
+        List.fold_left
+          (fun acc (x0, g) ->
+            if x0.x_port <> x.x_port || x.x_port < 0 then acc
+            else
+              match List.partition (fun (y, _) -> y == x0) acc with
+              | [], _ -> acc @ [ (x0, g) ]
+              | (_, g') :: _, rest -> if List.length g' >= List.length g then acc else rest @ [ (x0, g) ])
+          [] all
+      in
+      x.x_from <- best;
+      x.x_in <- [])
+    st.xfers
+
 (* the machine-level clean-up (Barrel_opt); off: the code as lowered *)
 let optimize = ref true
 
@@ -4287,7 +4399,7 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
     inst.pins;
   let st =
     { c = C.create (); inst; homes; promoted = regs; page = 0; free = List.filter (fun r -> not (List.mem r regs)) [ 0; 1; 2; 3; 4; 5; 6; 7 ]; in_use = []; pins; ports = []; used = []; nets = []; pconf = []; rx_open = []; rxq = [];
-      clocks = []; watches = []; sflags = []; chans = []; polys = []; ons = 0; max_ons = 0; tables = 0; table_data = []; acc = []; cur = None; last_line = None; xfers = []; softs = [];
+      clocks = []; watches = []; sflags = []; chans = []; polys = []; ons = 0; max_ons = 0; tables = 0; table_data = []; acc = []; pend = []; jedges = []; cur = None; last_line = None; xfers = []; softs = [];
       pending_subs = []; issues = []; states = []; machine_ports = []; fails = 0; cat = "state machines"; attr = []; elses = []; in_sub = false; timed_ops = []; split = None; drain = None; pack_flush = None; pack = None; pinned = []; boot = []; co_pins = [];
       unpaired = Protodsl.Barrel_model.unpaired_channels inst.process; drain_ins = [];
       ck_peers = ck_peers inst pins; last_port = None }
@@ -4303,8 +4415,10 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
         st.pconf <- [];
         st.rx_open <- [];
         st.rxq <- [];
+        st.pend <- [];
         steps st t.body;
         emit st Done;
+        st.pend <- [];
         (t.t_name, l))
       inst.process.transactions
   in
@@ -4313,10 +4427,14 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
     | [] -> ()
     | f :: rest ->
         st.pending_subs <- rest;
+        (* blocks off the main path (~else_ handlers, subroutines): no junction starts there *)
+        st.pend <- [];
         f ();
+        st.pend <- [];
         drain ()
   in
   drain ();
+  resolve_junctions st;
   let keep = List.map snd entries in
   let crc_wide i = match List.nth_opt st.polys i with Some (w, _) -> w > 16 | None -> false in
   let unopt =

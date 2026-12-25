@@ -228,7 +228,18 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
                 if H.port_of_phys i = None then problem "%s: pin %s is the host SPI's" bi.name (Trace.pin_name i))
               ii.pins;
             watches := !watches + r.watches;
-            let slots = match bi.slots_a with Some s -> s | None -> problem "%s: slots > 8" bi.name; 8 in
+            let slots =
+              match (bi.slots_a, bi.alone_a) with
+              | Some s, _ -> s
+              | None, Some s ->
+                  (* its transfers fit, the work between two of them does not
+                     at any slot count: it runs, late there *)
+                  gap "%s: late between transfers at any slot count (runs with %d, its transfers' own)" bi.name s;
+                  s
+              | None, None ->
+                  problem "%s: slots > 8" bi.name;
+                  8
+            in
             Some (tid, ii, bi, r, entries, regs, ports, slots))
       members
   in
