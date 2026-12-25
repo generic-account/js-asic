@@ -47,8 +47,9 @@ the `barrel:` lines.
 
 ## Bound against the compiler
 
-On the compiler's machine (32-bit FIFOs, the selected variant), xcheck
-requires the checker's estimate to be at least the compiler's for all 49
+On the real machine (tport, one port per pin, the selected variant:
+`Barrel_model.real`, which the compiler's `Barrel_time` simulates too),
+xcheck requires the checker's estimate to be at least the compiler's for all 49
 instances: slots per transfer and per instance, program words, ports,
 watches, soft flags and `~on` entries, and the same transfers with the same
 receive splits. It passes on A, B and C. (Transfers: as the lowering's
@@ -75,6 +76,37 @@ transfers than checker ones.)
    item, which costs one op per word.
 6. Pulses. The compiler uses DRV@T/TSMP. tport uses segment items.
 7. A run-time-length `put_word` is costed by the checker as n bits.
+
+Status after the ISA/port revision (docs/studies/barrel-isa-ab.md §7):
+- 2 to 6 are resolved on the compiler side:
+  - 2: the compiler simulates the real item-plus-one-ahead port;
+  - 3: one port per pin, plus a clock port only where the class has
+    no co;
+  - 4: tport has hs (a pattern hunt) on uio, lead and ui, and the
+    compiler uses it where the class has it, otherwise a software hunt;
+  - 5: co clocks a data port's own clock pin;
+  - 6: segment items, or the line-code table on uio and lead.
+- 1 belongs to the issue-rule job.
+- 1 stays: the checker has op counts only.
+- After the merge with the issue rule: xcheck bounds against `M.real`, 0
+  broken on A, B and C. What it took:
+  - the checker hunts in the port (mode hs) where the compiler does
+    (`hw_hunt_ok`, rule for rule; every class that reads a pin has hs),
+    else a software hunt: eth_rx's checker estimate goes from 2 slots
+    to 1;
+  - our clock: the data port drives it (co, every driving class), so no
+    clock port item per word;
+  - a pin read by RDP (`is`) counts as a port, as the compiler counts it
+    (wiegand: 0 against 1);
+  - usb: a compiler bug, not the checker: a send's start delay (ADDT,
+    AT) did not cover the soft writer's flush (16 ops a 16-bit word) or
+    the constant bits flushed after it, so the first item was late at 1
+    slot.
+  - The line-code table is placement-dependent (uio and lead only), and
+    the checker works on the unplaced process: it costs pulses as segment
+    items, which bounds the table's cost too.
+  - The receive split was already in the checker (the `steps` special
+    case), with the same splits as the compiler's.
 
 ## Per board, A / B / C
 

@@ -53,7 +53,50 @@ let () =
         let module C = Circuit.With_interface (T.I) (T.O) in
         let n = "tport_" ^ Js_asic.Bchip.cls_name c in
         write dir n (C.create_exn ~name:n T.create))
-      classes);
+      classes;
+    (* TPORT_VARIANTS=1: per class, the port with each feature of tport.ml
+       on top of a minimal set (tport_<class>_<variant>), for the area per
+       feature *)
+    if Sys.getenv_opt "TPORT_VARIANTS" = Some "1"
+    then
+      List.iter
+        (fun c ->
+          let p0 = Js_asic.Bchip.params ~silicon:true c in
+          let f0 = p0.feat in
+          let min =
+            { f0 with co = false; rnet = false; code = false; stuff = false; psel = false; hs = false }
+          in
+          let variants =
+            [ "min", min
+            ; "co", { min with co = true }
+            ; "rnet", { min with rnet = true }
+            ; "code", { min with code = true }
+            ; "code_nomanch", { min with code = true; manch = false }
+            ; "nomanch", { min with manch = false }
+            ; "stuff", { min with stuff = true }
+            ; "psel", { min with psel = true }
+            ; "hs", { min with hs = true }
+            ; "hs1", { min with hs = true; hs1 = true }
+            ; "codetx", { min with code = true; code_rx = false }
+            ; "all", { f0 with co = f0.drive; rnet = true; code = true; stuff = true; psel = f0.drive; hs = true }
+            ]
+          in
+          List.iter
+            (fun (v, feat) ->
+              let p = { p0 with feat } in
+              match Js_asic.Tport.check p with
+              | exception _ -> ()
+              | () ->
+                let module T =
+                  Js_asic.Tport.Make (struct
+                    let p = p
+                  end)
+                in
+                let module C = Circuit.With_interface (T.I) (T.O) in
+                let n = Printf.sprintf "tport_%s_%s" (Js_asic.Bchip.cls_name c) v in
+                write dir n (C.create_exn ~name:n T.create))
+            variants)
+        classes);
   (* the barrel with a flop RF, for comparison *)
   let module C = Circuit.With_interface (Js_asic.Barrel.I) (Js_asic.Barrel.O) in
   write dir "barrel_rf_flops" (C.create_exn ~name:"barrel_rf_flops" Js_asic.Barrel.create)

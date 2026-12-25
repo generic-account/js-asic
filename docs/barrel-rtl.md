@@ -34,8 +34,11 @@ alike (barrel.ml, the shared rule in dsl/src/barrel_model.ml).
   PC, which still holds the rejected instruction), else in its next slot.
   D rejects a read of a register word that an older instruction of the
   thread in X or W still has to write, and a port user (port op, channel
-  op, WAIT) right behind a port or channel op in X (port state is up to
-  date the cycle after W).
+  op, WAIT, EVT, RDP) right behind a port or channel op in X (port state
+  is up to date the cycle after W). The reads are the op's real ones
+  (`Bisa.effects`; the decoder's `rd_a` / `rd_b`): a field that holds no
+  register (PCFGI's reg and port, OUTC / INC's channel, an OUT that
+  neither drives nor sends a segment) is no read, so no false RAW.
 - **C, B plus forwarding.** W to D (any result, the CRC's and the data
   SRAM's included) and W to X (an X result, W's flopped `w_res`). D
   rejects only a read of a late result (LD, LDX, POP: the SRAM; CRC: steps
@@ -61,7 +64,7 @@ and issue(j) + sep(j, i) for each older op j:
 |---|---:|---:|---:|
 | any (the interlock) | 4 | – | – |
 | independent | – | 1 | 1 |
-| i reads a word j writes (CRC: the pair) | – | 3 | 1 |
+| i reads a word j writes (a wide CRC: the pair) | – | 3 | 1 |
 | … and j is LD/LDX/POP/CRC | – | 3 | 2 |
 | j is a control op or an ~on entry, taken or not | – | 3 | 3 |
 | j a port/channel op, i a port user | – | 2 | 2 |
@@ -117,29 +120,44 @@ runs clean, and VPWR/VGND are fully connected.
 Measured with yosys (abc area script) and OpenSTA, CMOS5L typ corner,
 ideal clocks, 60 MHz, clk path group. Run: hw/barrel_area.sh.
 
+Rev 2 (ISA A rev 2, ports with clock-out, line-code table, hunt):
+
 | block | cells | µm² | flops | latches | ns |
 |---|---|---|---|---|---|
-| sched | 539 | 8,854 | 112 | 0 | 1.67 |
-| bchan | 3,787 | 47,528 | 360 | 0 | 4.78 |
-| tport ui (1 port, standalone) | 552 | 8,213 | 66 | 50 + 8 gates | 2.81 |
-| tport uo | 593 | 8,696 | 70 | 54 + 8 | 3.51 |
-| tport uio | 617 | 9,041 | 70 | 56 + 8 | 4.26 |
-| tport lead (lanes) | 691 | 9,736 | 73 | 57 + 8 | 4.38 |
-| barrel (latch RF/contexts) | 15,302 | 208,529 | 842 | 2,240 + 176 gates | 6.71 |
-| bchip without ports | 18,727 | 260,420 | 1,350 | 2,240 + 176 | 6.63 |
-| bchip, 20 real ports | 28,899 | 424,706 | 2,733 | 3,317 + 336 | 7.00 |
+| sched (rev 1) | 539 | 8,854 | 112 | 0 | 1.67 |
+| bchan (rev 1) | 3,787 | 47,528 | 360 | 0 | 4.78 |
+| tport ui (1 port, standalone; hs) | 704 | 10,244 | 82 | 56 + 10 gates | 2.60 |
+| tport uo (co) | 649 | 9,460 | 73 | 63 + 10 | 4.43 |
+| tport uio (co, table, hs) | 1,068 | 14,986 | 94 | 119 + 15 | 4.58 |
+| tport lead (the same + lanes) | 1,121 | 15,648 | 97 | 120 + 15 | 4.64 |
+| barrel (latch RF/contexts) | 15,789 | 216,382 | 914 | 2,240 + 176 gates | 6.24 |
+| bchip, 20 ports | 34,488 | 500,613 | 3,165 | 3,914 + 416 | 7.35 |
 
-The 20 ports, with the pad synchronisers and nets, add 164k µm² (8.2k per
-pin). The earlier 20 stub ports added 207k. The standalone tport numbers
-include a few tie cells for constant outputs; these disappear in the
-chip. Each port's gates are dllrq + and2 (the PDK excludes lgcp_1), about
-+0.6k over the lgcp figures in tport.ml §6.
+Rev 1, for comparison: tport ui 8,213, uo 8,696, uio 9,041, lead 9,736;
+barrel 208,529 (6.71 ns); bchip 424,706 (7.00 ns). Rev 2 adds 75.9k:
+- barrel: +7.9k. That is DBNZ ≈0, OUTC/INC with the stash 2.6k, msb
+  reversal 1.5k, SET/PAR/SEL 0.8k, PCFGI ≈0.1k; the rest is synthesis noise.
+- ports: per-feature costs per class are in tport.ml §6. co is about
+  0.3–0.4k per driving port; the table 3.6k per uio/lead port; hs 1.8k
+  per port on uio, lead and ui; rnet 0.2k. The 4 clock nets and pin
+  drivers come to 10.3k.
 
-The macros add 140k + 155k µm². Cells + macros = 720k µm² = 59.6% of the
-1.208 mm² core (1718.4 × 703.08), with the placement unchanged.
-pdngen with src/pdn_cfg.tcl runs clean on this netlist, and VPWR/VGND are
-fully connected. All flop and latch resets come from the reset
-synchroniser. The tie cells (271) are on the SRAM BIST pins.
+The standalone tport numbers include a few tie cells for constant
+outputs; these disappear in the chip. Each port's gates are dllrq + and2
+(the PDK excludes lgcp_1).
+
+The macros add 140k + 155k µm². Cells + macros = 796k µm² = 65.9% of the
+1.208 mm² core (1718.4 × 703.08), against a ~65% budget at density 0.75.
+Options for trimming (owner's call):
+- drop hs on ui: −8.9k (eth_rx needs it: >8 slots without);
+- drop OUTC/INC: −2.6k (−11 words);
+- 2 nets instead of 4: ≈−5k;
+- the table on fewer uio ports: −3.6k each.
+
+Rev 1 note: pdngen with src/pdn_cfg.tcl ran clean on that netlist, and
+VPWR/VGND were fully connected. All flop and latch resets come from the
+reset synchroniser. The tie cells are on the SRAM BIST pins. This has not
+been rerun on rev 2.
 
 2048 instructions (`Barrel.prog_abits = 11`, 1P 2048x32, 416.64 × 626.7)
 would add 121k µm²: 841k = 69.6% of the core, over the ~65% budget at
@@ -154,10 +172,14 @@ Pin variants (`Bchip.cls`, tport.ml §5):
 
 | ports | pins | class | features |
 |---|---|---|---|
-| 0 | uio[0] | lead | everything + 4 lanes (qspi io0; io1..3 = uio[1..3]) |
-| 1..7 | uio[1..7] | uio | everything but lanes |
-| 8..14 | uo[0..6] | uo | no od, no stamp; the pad always drives pin_o (TT uo has no enable); the port reads back its own output |
-| 15..19 | ui[0..4] | ui | input only: no drive, od, mon |
+| 0 | uio[0] | lead | everything + 4 lanes (qspi io0; io1..3 = uio[1..3]); co, line-code table, hs |
+| 1..7 | uio[1..7] | uio | everything but lanes; co, line-code table, hs |
+| 8..14 | uo[0..6] | uo | no od, no stamp; the pad always drives pin_o (TT uo has no enable); the port reads back its own output; co |
+| 15..19 | ui[0..4] | ui | input only: no drive, od, mon, co; hs |
+
+Every class has rnet (receive from a net). The compiler reads the classes
+from `Bchip.params` (barrel_lower.ml `port_feat`), so a program uses the
+table, hs or co only on the ports that have them.
 
 TT leaves 20 pins after the host SPI (ui[5..7], uo[7]), not the spec's 24.
 uio[1..3] carry the leader's lane outputs while `lane_oe` is high, and
@@ -170,22 +192,31 @@ the host wrote to 0x3200 + k. Every port sees the same 4 nets and
 picks one with csel. The bus copy one cycle late (wd_q, f_q, for the
 silicon latches) is one register in bchip.
 
-Barrel side (barrel.ml, W stage; ISA fields in bdecode.ml):
-- OUT p, r, n, flags → ITEM, f = {flags, n-1}, wd = r. The flags are
-  `Bdecode.Pf` (tx, keep, last, rep, seg) = f[8:4].
-- PSTART → the same with keep. DRV p, r → a held segment (r[0] level,
-  r[1] drive).
-- `@T` (aux[0]; `Asm.at`) → only a delay segment that holds the pin's
-  current level and drive, with count T - w - 3. One subtractor in W
-  serves all ports. Write it to an idle port by T - 4 and the next item
-  by T - 3; the next item's first level is on the pin at exactly T.
-- PCFG → CFG; it blocks while the port is busy, so it doubles as a wait
-  for idle.
+Barrel side (barrel.ml, W stage). The encodings are in bisa.ml, the one
+source; bdecode.ml decodes them with `Bisa`'s field table into `Ctl`:
+- OUT p, r, n, flags → ITEM, f = {flags, n-1}, wd = r (low n bits,
+  LSB first; `msb` reverses them in W). The flags are tport's f[10:4]
+  (tx, keep, last, rep, seg, mon, arb).
+- AT p, r, n, flags → the same item, started at T: a delay segment that
+  holds the pin with count T - w - 3 goes first. One subtractor in W
+  serves all ports.
+- OUTC / INC (A/B: fused channel ops) → ITEM with wd = the bchan FIFO
+  word popped in W, or IN with the word pushed to the FIFO. A stash holds
+  a popped word over a W replay.
+- DRV p, r → a held segment (r[0] level, r[1] drive).
+- PCFG p, reg, sub, rb / PCFGI p, reg, sub, imm16 → CFG (f[1:0] = reg,
+  f[8:2] = the ext register for reg 3). Blocks while the port is busy,
+  so it doubles as a wait for idle.
 - PSTAT → r = {busy, rxv, txr, flags}, plus a CLR of exactly the flags it
   read.
-- PABORT → STOP.
-- IN → rd in W. The word sits in the top n bits.
+- PABORT → STOP (drops current, pending and the held result).
+- IN → rd in W: the word in the low n bits (`msb` reverses).
+- DBNZ ra, L: ra - 1, branch if non-zero, in X (no port side).
 - Event sources: txr (kind 0), rxv (1), any flag (2), pin low (3).
+
+PCFGI's rd bits hold reg; the hazard logic takes the real reads from the
+decoder's `rd_a` / `rd_b` (`Bisa.effects`), so it sees no read there
+(test_barrel: "PCFGI reads no register").
 
 X blocks an item on ~txr, IN on ~rxv, and PCFG on busy. txr can still
 fall between X and W, when a keep word reaches its last bit. The port then
@@ -198,11 +229,8 @@ ports, for the area numbers without them.
 
 ## ISA
 
-See bdecode.ml. Changes from the study's table:
-- 5-bit port field;
-- n stored as n-1;
-- 7-bit event sources;
-- a separate ON format.
-
-A new ISA (bisa.ml) needs only a new `decode` producing `Ctl`. A 64-bit
-two-op word would also need a second ALU/Ctl path in X: a pipeline change.
+ISA A rev 2, in bisa.ml's top comment (formats, opcodes, the port-op
+mapping above). bdecode.ml builds `Ctl` from `Bisa.F` field positions and
+`Bisa.op_*` codes, so there is no second encoding. The bisa round trip in
+test_barrel covers all 90 forms. A 64-bit two-op word (ISA B) would need
+a second ALU/Ctl path in X: a pipeline change.

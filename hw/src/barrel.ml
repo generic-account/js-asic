@@ -1,9 +1,9 @@
 (* The barrel engine: 8 threads on one 4-stage pipeline, issued by an
    8-entry slot table (docs/studies/barrel-study.md §1). Grown from the
    measurement prototype (proto/barrel/barrel.ml): same stages, latch RF,
-   CRC split across X/W; now with the study's ISA (decoded in bdecode.ml),
-   the slot table, per-thread contexts, waits, ~on vectors, timers, the
-   data SRAM, channels and ports.
+   CRC split across X/W; now with ISA A revision 2 (hw/src/bisa.ml, the
+   spec of record; decoded in bdecode.ml), the slot table, per-thread
+   contexts, waits, ~on vectors, timers, the data SRAM, channels and ports.
 
    The memories, channels and ports are outside (bchip.ml): this module
    drives their request signals and takes their outputs.
@@ -19,8 +19,10 @@
         writes (PC, flags, T, LR, ~on, running) land at the end of X; data
         SRAM and channel requests leave at the end of X.
      W  CRC steps 5-8; LD / POP data from the SRAM; the RF write; the port
-        command (tport.ml's bus: the "at T" delay computed here), and the
-        replay of an item the port refused (txr fell after X).
+        command (tport.ml's bus: the "at T" delay and OUT/OUTC msb's bit
+        reversal computed here; OUTC's word straight from the SRAM), and
+        the replay of an item the port refused (txr fell after X; a
+        refused OUTC keeps its popped word in a one-entry stash).
 
    Slot table and hazards. The table maps cycle (mod 8) to a thread or to
    nothing; a thread may own any number of entries, 0 to 8. Who issues
@@ -98,27 +100,20 @@ module Hz = struct
   let pair r = concat_msb (List.concat_map (bits_msb (binary_to_onehot (select r 2 1))) ~f:(fun x -> [ x; x ]))
   let en e m = mux2 e m (zero 8)
 
-  (* register words read: the A operand (pa's word; CRC the whole pair)
-     and the B operand (rb's word) when the instruction uses them *)
+  (* register words read: the A operand (pa's word; a wide CRC the whole
+     pair) and the B operand (rb's word), as Bisa.effects has them (the
+     decoder's [rd_a] / [rd_b]): no false RAW on a field that holds no
+     register (PCFGI's reg, OUTC / INC's channel) *)
   let reads (d : Signal.t Ctl.t) =
-    let alu = bit d.fl_we 2 |: d.par in
-    let port k = d.p_op ==:. k in
-    let ra =
-      (alu &: (d.alu <>:. Bdecode.Alu.mov))
-      |: d.mem_x |: d.sett
-      |: (d.ch_op ==:. Bdecode.Chop.push)
-      |: (d.cmpi <>:. Bdecode.Cmpi.none)
-      |: port Bdecode.Pop.out |: port Bdecode.Pop.start |: port Bdecode.Pop.cfg |: port Bdecode.Pop.drive
-    in
-    let rb =
-      d.mem_st |: d.crc
-      |: (~:(d.use_imm) &: (d.addt |: (alu &: (d.alu <>:. Bdecode.Alu.ext) &: (d.alu <>:. Bdecode.Alu.brev))))
-    in
-    en ra (words d.pa) |: en rb (words d.rb) |: en d.crc (pair d.pa)
+    let wide = d.crc &: d.crc_wide in
+    en (d.rd_a &: ~:wide) (words d.pa) |: en d.rd_b (words d.rb) |: en wide (pair d.pa)
   ;;
 
-  (* register words written (in W) *)
-  let writes (d : Signal.t Ctl.t) = en d.wr (words d.rd) |: en d.crc (pair d.pa)
+  (* register words written (in W): rd, or a wide CRC's pair *)
+  let writes (d : Signal.t Ctl.t) =
+    let wide = d.crc &: d.crc_wide in
+    en (d.wr |: (d.crc &: ~:(d.crc_wide))) (words d.rd) |: en wide (pair d.pa)
+  ;;
 
   (* the result is made in W (data SRAM, CRC steps 5-8): no W-to-X path *)
   let late (d : Signal.t Ctl.t) = (d.wsrc ==:. Bdecode.Wsrc.mem) |: d.crc
@@ -129,7 +124,13 @@ module Hz = struct
   ;;
 
   (* reads port or channel state in X *)
-  let port_user (d : Signal.t Ctl.t) = (d.p_op <>:. Bdecode.Pop.none) |: (d.ch_op <>:. Bdecode.Chop.none) |: d.wait
+  let port_user (d : Signal.t Ctl.t) =
+    (d.p_op <>:. Bdecode.Pop.none)
+    |: (d.ch_op <>:. Bdecode.Chop.none)
+    |: d.wait
+    (* EVT (an event source), RDP (a pin) *)
+    |: ((d.alu ==:. Bdecode.Alu.bit) &: (d.bsrc <>:. Bdecode.Bsrc.cc))
+  ;;
 
   (* holds the thread's next fetch until it has left X *)
   let control (d : Signal.t Ctl.t) =
@@ -375,7 +376,7 @@ module O = struct
     ; ch_sel : 'a [@bits 3]
     ; p_wr : 'a [@bits ports] (* the Tport bus, in W *)
     ; p_op : 'a [@bits 2]
-    ; p_f : 'a [@bits 9]
+    ; p_f : 'a [@bits Tport.f_width]
     ; p_wd : 'a [@bits 16]
     ; p_rd : 'a [@bits ports]
     ; tbase : 'a [@bits 16]
@@ -454,16 +455,24 @@ let create (i : _ I.t) : _ O.t =
   let treached = List.map tt ~f:(fun t -> ~:(msb (time -: t))) in
   (* a port's event: any sticky flag set *)
   let p_event = concat_lsb (List.map (split_lsb ~part_width:4 i.p_flags) ~f:(fun f -> f <>:. 0)) in
+  (* Bisa's 7-bit event sources; T is added per thread; watch slots
+     (Bisa.src_watch) never fire (not in the RTL) *)
   let ev_bits =
-    let pbit v k = if k < ports then bit v k else gnd in
-    List.concat
-      [ List.init 32 ~f:(fun k -> if k < max_ports then pbit i.p_txr k else bit i.ch_has_data (k - 24))
-      ; List.init 32 ~f:(fun k -> if k < max_ports then pbit i.p_rxv k else bit i.ch_has_room (k - 24))
-      ; List.init 32 ~f:(fun k -> if k < max_ports then pbit p_event k else if k = 25 then vdd else gnd)
-      ; List.init 32 ~f:(fun k -> if k < max_ports then pbit i.p_watch k else gnd)
-      ]
+    let a = Array.create ~len:128 gnd in
+    for p = 0 to ports - 1 do
+      a.(Bisa.src_port p 0) <- bit i.p_txr p;
+      a.(Bisa.src_port p 1) <- bit i.p_rxv p;
+      a.(Bisa.src_port p 2) <- bit p_event p;
+      a.(Bisa.src_pin_low p) <- bit i.p_watch p
+    done;
+    for c = 0 to Bchan.channels - 1 do
+      a.(Bisa.src_chan c 0) <- bit i.ch_has_data c;
+      a.(Bisa.src_chan c 1) <- bit i.ch_has_room c
+    done;
+    a.(Bisa.src_always) <- vdd;
+    Array.to_list a
   in
-  let ev src treach = mux src ev_bits |: ((src ==:. Bdecode.Src.t) &: treach) in
+  let ev src treach = mux src ev_bits |: ((src ==:. Bisa.src_t) &: treach) in
   (* ---- F ---- *)
   let tidf = s.tid in
   let tr_f = pick treached tidf in
@@ -561,12 +570,40 @@ let create (i : _ I.t) : _ O.t =
   and pf = bit fl 3 in
   let a = mux2 (lsb c.pa) (select a32x 31 16) (select a32x 15 0) in
   let bop = mux2 c.use_imm c.imm bx in
-  let b_in = mux2 c.sub ~:bop bop in
-  let cin = mux2 c.carry cf c.sub in
+  let pbit l = pmux c.port (bits_lsb l) ~default:gnd in
+  let pword l = pmux c.port (split_lsb ~part_width:16 l) ~default:(zero 16) in
+  let cond = mux c.cc [ vdd; z; ~:z; cf; ~:cf; nf; pf; ~:pf ] in
+  let tr_x = pick treached tidx in
+  let ev0 = ev c.src0 tr_x
+  and ev1 = ev c.src1 tr_x in
+  (* adder: SUB / CMP: a + ~b + 1, C = borrow; SUBC / CMPC: a + ~b + ~C *)
+  let b_in = mux2 c.sub ~:bop bop |: repeat c.dbnz 16 in
+  let cin = mux2 c.carry (cf ^: c.sub) c.sub in
   let sum = uresize a 17 +: uresize b_in 17 +: uresize cin 17 in
-  let shamt = select bop 3 0 in
-  let pos = select c.imm 3 0 in
-  let mask = log_shift srl (ones 16) (of_int ~width:4 15 -: select c.imm 7 4) in
+  let add_c = msb sum ^: c.sub in
+  (* shift amount and mask length: constants of the word, b, or rs (nr) *)
+  let nm1r = select bx 3 0 -:. 1 in
+  let shk = mux c.k_src [ c.sh_k; select bop 3 0; ~:nm1r; c.sh_k ] in
+  let lenm1 = mux2 c.len_nr nm1r c.sh_len in
+  let mask = log_shift srl (ones 16) ~:lenm1 in
+  (* right shifter (SHR SAR EXT BREV, IN's alignment): {x, 0} >> k, the
+     bit below the result is C (the last bit out) *)
+  let pq = pword i.p_q in
+  let xr = mux c.r_in [ a; reverse a; pq; reverse pq ] in
+  let r18 = log_shift sra ((c.sar &: msb xr) @: xr @: gnd) shk in
+  let right = select r18 16 1 &: mask
+  and right_c = lsb r18 in
+  (* left shifter (SHL, INS): {0, x} << k, the bit above is C *)
+  let l17 = log_shift sll (gnd @: (a &: mask)) shk in
+  let left16 = sel_bottom l17 16 in
+  let ins_rng =
+    let top = uresize shk 5 +: uresize lenm1 5 in
+    concat_lsb (List.init 16 ~f:(fun j -> (shk <=:. j) &: (top >=:. j)))
+  in
+  let left = mux2 c.ins (bx &: ~:ins_rng |: left16) left16 in
+  let pin_lvl = ~:(pbit i.p_watch) in
+  let bitv = mux c.bsrc [ cond; ev0; pin_lvl; gnd ] in
+  let parity = List.reduce_exn (bits_lsb a) ~f:( ^: ) in
   let alu_res =
     mux
       c.alu
@@ -575,46 +612,66 @@ let create (i : _ I.t) : _ O.t =
       ; a |: bop
       ; a ^: bop
       ; a &: ~:bop
-      ; log_shift sll a shamt
-      ; log_shift srl a shamt
-      ; log_shift sra a shamt
+      ; left
+      ; right
+      ; a
       ; bop
-      ; mux2 cf a bop
-      ; log_shift srl a pos &: mask
-      ; a &: ~:(log_shift sll mask pos) |: log_shift sll (bx &: mask) pos
-      ; log_shift srl (reverse a) (of_int ~width:4 15 -: select c.imm 3 0)
+      ; mux2 (mux2 c.sel_c cf z) a bop
+      ; uresize bitv 16
+      ; uresize parity 16
       ]
   in
-  let parity = List.reduce_exn (bits_lsb (a &: bop)) ~f:( ^: ) in
+  let alu_c =
+    mux2
+      (c.alu ==:. Bdecode.Alu.left)
+      (msb l17)
+      (mux2 (c.alu ==:. Bdecode.Alu.right) right_c add_c)
+  in
   let zres = alu_res ==:. 0 in
   let is_chk = c.fl_src ==:. Bdecode.Flsrc.chk in
   let hd = mux c.ch (bits_lsb i.ch_has_data)
   and hr = mux c.ch (bits_lsb i.ch_has_room) in
-  let pbit l = pmux c.port (bits_lsb l) ~default:gnd in
-  let pword l = pmux c.port (split_lsb ~part_width:16 l) ~default:(zero 16) in
   let new_flags =
     let we k = bit c.fl_we k in
     concat_lsb
       [ mux2 (we 0) (mux2 is_chk ~:hd (mux2 c.z_chain (z &: zres) zres)) z
-      ; mux2 (we 1) (mux2 is_chk hr (mux2 c.par parity (msb sum))) cf
+      ; mux2 (we 1) (mux2 is_chk hr alu_c) cf
       ; mux2 (we 2) (msb alu_res) nf
-      ; mux2 (we 3) (pbit p_event) pf
+      ; mux2 (we 3) (mux2 (c.fl_src ==:. Bdecode.Flsrc.pop) ~:(i.ch_t_ok) (pbit p_event)) pf
       ]
   in
-  let cond = mux c.cc [ vdd; z; ~:z; cf; ~:cf; nf; pf; ~:pf ] in
   let imm8 = uresize c.imm8 16 in
-  let taken = c.br &: mux c.cmpi [ cond; a ==: imm8; a <>: imm8; a <: imm8 ] in
-  let tr_x = pick treached tidx in
-  let ev0 = ev c.src0 tr_x
-  and ev1 = ev c.src1 tr_x in
+  let taken = c.br &: mux2 c.dbnz (a <>:. 1) (mux c.cmpi [ cond; a ==: imm8; a <>: imm8; a <: imm8 ]) in
   let is_p k = c.p_op ==:. k in
   let is_ch k = c.ch_op ==:. k in
-  let p_item = is_p Bdecode.Pop.out |: is_p Bdecode.Pop.start |: is_p Bdecode.Pop.drive in
+  let p_item = is_p Bdecode.Pop.out |: is_p Bdecode.Pop.at |: is_p Bdecode.Pop.drive in
+  let txr_x = pbit i.p_txr
+  and rxv_x = pbit i.p_rxv in
+  (* OUTC (POP + OUT): the pop leaves at the end of X, the item in W; if
+     the port refuses the item in W (replay), the popped word is kept in a
+     one-entry stash for its thread, whose replayed OUTC sends it without
+     popping. While the stash is taken (or being taken in this cycle by a
+     refusal in W), the other threads' OUTCs block. *)
+  let w_outc = wire 1 in
+  let stash_v = wire 1
+  and stash_tid = wire tbits
+  and stash_d = wire 16 in
+  let outc = is_p Bdecode.Pop.out &: c.fused in
+  let mine = stash_v &: (stash_tid ==: tidx) in
+  let stash_other = (stash_v &: ~:mine) |: (replay &: w_outc) in
+  let outc_pop_ok = txr_x &: ~:mine &: ~:stash_other in
+  (* the thread's channel request (to Bchan; t_ok comes back): a fused op
+     only asks when its port condition holds, so a refused port never
+     moves a pointer *)
+  let ch_pop_x = vx &: is_ch Bdecode.Chop.pop &: (~:(c.fused) |: outc_pop_ok) in
+  let ch_push_x = vx &: is_ch Bdecode.Chop.push &: (~:(c.fused) |: rxv_x) in
   let blocked =
-    (p_item &: ~:(pbit i.p_txr))
-    |: (is_p Bdecode.Pop.in_ &: ~:(pbit i.p_rxv))
+    (p_item &: ~:txr_x)
+    |: (is_p Bdecode.Pop.in_ &: ~:rxv_x)
     |: (is_p Bdecode.Pop.cfg &: pbit i.p_busy)
-    |: ((is_ch Bdecode.Chop.push |: is_ch Bdecode.Chop.pop) &: ~:(i.ch_t_ok))
+    |: (is_ch Bdecode.Chop.push &: ~:(i.ch_t_ok))
+    |: (is_ch Bdecode.Chop.pop &: ~:(c.nowait) &: ~:(c.fused &: mine) &: ~:(i.ch_t_ok))
+    |: (outc &: ~:mine &: stash_other)
     |: (c.wait &: ~:ev0 &: ~:ev1)
   in
   let go = vx &: ~:blocked in
@@ -632,7 +689,9 @@ let create (i : _ I.t) : _ O.t =
      sources / vectors are latch words, one bank (data flop) per field
      shared by the threads: only thread tidx writes them, at the end of X. *)
   let fl_bank = bank ~name:"ctx_flags_d" ~clock:i.clock ~reset:i.reset new_flags in
-  let t_bank = bank ~name:"ctx_t_d" ~clock:i.clock ~reset:i.reset (mux2 c.sett a (t_x +: bop)) in
+  let t_bank =
+    bank ~name:"ctx_t_d" ~clock:i.clock ~reset:i.reset (mux2 c.sett a (mux2 c.addt_now time t_x +: bop))
+  in
   let lr_bank = bank ~name:"ctx_lr_d" ~clock:i.clock ~reset:i.reset pc1 in
   let src_bank = bank ~name:"ctx_on_src_d" ~clock:i.clock ~reset:i.reset c.on_src in
   let vec_bank = bank ~name:"ctx_on_vec_d" ~clock:i.clock ~reset:i.reset c.target in
@@ -688,7 +747,7 @@ let create (i : _ I.t) : _ O.t =
     and e = List.nth_exn err t in
     d <== r (mux2 start gnd (d |: (xg &: c.done_)));
     f <== r (mux2 start gnd (f |: (xg &: c.fail)));
-    e <== r ~enable:(xg &: c.fail) (select c.imm 7 0);
+    e <== r ~enable:(xg &: c.fail) c.imm8;
     let fl_t = List.nth_exn flags t in
     fl_t <== word fl_bank ~en:xg;
     List.nth_exn tt t <== word t_bank ~en:(xg &: (c.sett |: c.addt));
@@ -709,42 +768,51 @@ let create (i : _ I.t) : _ O.t =
   let mem_addr = mux2 ch_req i.ch_t_addr direct in
   let mem_ren = go &: (c.mem_ld |: is_ch Bdecode.Chop.pop) in
   let mem_wen = go &: (c.mem_st |: is_ch Bdecode.Chop.push) in
-  let mem_din = mux2 (is_ch Bdecode.Chop.push) a bx in
+  (* PUSH: rd (the B read); INC: IN's aligned result *)
+  let mem_din = mux2 c.fused alu_res bx in
   (* ports: the instruction's fields are registered at the end of X; W
-     translates them into one Tport bus command (tport.ml, "Barrel side"):
-       OUT    ITEM, f = {flags, n - 1}, wd = ra
-       PSTART ITEM, the same with keep
-       DRV    ITEM segment, last, level ra[0], drive ra[1], count 1
-       @T (aux[0], on any of the three): only the delay segment, holding
-         the pin's level and drive, count T - w - 3 (w: this W cycle)
-       PCFG   CFG field aux[1:0], wd = ra
+     translates them into one Tport bus command (tport.ml section 2,
+     Bisa section 2):
+       OUT    ITEM, f = {pf, n - 1} (pf = f[10:4]), wd = r, or with msb
+              the low n bits of r reversed (here, in W); n - 1 from the
+              word or rs - 1 (nr, in X)
+       OUTC   the same, wd = the popped word (the data SRAM's output in
+              W), or the stash's
+       AT     only the delay segment, holding the pin's level and drive,
+              count T - w - 3 (w: this W cycle)
+       DRV    ITEM segment, last, count 1: level 0 low, 1 high, 2 released
+       PCFG   CFG, f = {sub, reg} (f[8:2], f[1:0]), wd = r
        PSTAT  CLR of the flags it read in X
        PABORT STOP
-     IN takes the result with rd in W. An item that finds txr = 0 in W
-     (it was 1 in X) is not accepted by the port; it replays. *)
+     IN / INC take the result with rd in W. An item that finds txr = 0 in
+     W (it was 1 in X) is not accepted by the port; it replays. *)
   let pflags = split_lsb ~part_width:4 i.p_flags in
   let fl_x = pmux c.port pflags ~default:(zero 4) in
   let p_cmd = go &: (c.p_op <>:. Bdecode.Pop.none) &: ~:(is_p Bdecode.Pop.in_) in
   let wp_v = r p_cmd
   and wp_port = r c.port
   and wp_op = r c.p_op
-  and wp_n = r c.p_n
+  and wp_n = r (mux2 c.p_nr nm1r c.p_n)
   and wp_flags = r c.p_flags
   and wp_aux = r c.p_aux
-  and wp_a = r a
+  and wp_msb = r c.p_msb
+  and wp_a = r (mux2 (outc &: mine) stash_d (mux2 (c.use_imm &: (c.p_op ==:. Bdecode.Pop.cfg)) c.imm a))
+  and wp_mem = r (outc &: ~:mine)
+  and wp_outc = r outc
   and wp_t = r t_x
   and wp_fl = r fl_x
   and wp_pc = r pcx in
   let is_w k = wp_op ==:. k in
-  let w_item = is_w Bdecode.Pop.out |: is_w Bdecode.Pop.start |: is_w Bdecode.Pop.drive in
-  let at_t = w_item &: lsb wp_aux in
+  let w_item = is_w Bdecode.Pop.out |: is_w Bdecode.Pop.at |: is_w Bdecode.Pop.drive in
+  let at_t = is_w Bdecode.Pop.at in
   let wsel l = pmux wp_port (bits_lsb l) ~default:gnd in
-  let fb k = of_int ~width:9 (1 lsl k) in
+  let fw = Tport.f_width in
+  let fb k = of_int ~width:fw (1 lsl k) in
   let seg_f ~lvl ~drv ~last =
     fb Tport.f_seg
-    |: mux2 last (fb Tport.f_last) (zero 9)
-    |: mux2 lvl (fb Tport.f_keep) (zero 9)
-    |: mux2 drv (fb Tport.f_tx) (zero 9)
+    |: mux2 last (fb Tport.f_last) (zero fw)
+    |: mux2 lvl (fb Tport.f_keep) (zero fw)
+    |: mux2 drv (fb Tport.f_tx) (zero fw)
   in
   let item_f =
     mux2
@@ -752,13 +820,13 @@ let create (i : _ I.t) : _ O.t =
       (seg_f ~lvl:(wsel i.p_lvl) ~drv:(wsel i.p_drv) ~last:gnd)
       (mux2
          (is_w Bdecode.Pop.drive)
-         (seg_f ~lvl:(bit wp_a 0) ~drv:(bit wp_a 1) ~last:vdd)
-         ((wp_flags @: wp_n) |: mux2 (is_w Bdecode.Pop.start) (fb Tport.f_keep) (zero 9)))
+         (seg_f ~lvl:(bit wp_aux 0) ~drv:~:(bit wp_aux 1) ~last:vdd)
+         (wp_flags @: wp_n))
   in
   let delay = wp_t -: time -:. 3 in
-  let p_wd =
-    mux2 at_t delay (mux2 (is_w Bdecode.Pop.drive) (of_int ~width:16 1) wp_a)
-  in
+  let word = mux2 wp_mem i.mem_dout wp_a in
+  let wd_item = mux2 wp_msb (log_shift srl (reverse word) ~:wp_n) word in
+  let p_wd = mux2 at_t delay (mux2 (is_w Bdecode.Pop.drive) (of_int ~width:16 1) wd_item) in
   let p_op =
     let k = of_int ~width:2 in
     mux2
@@ -769,30 +837,49 @@ let create (i : _ I.t) : _ O.t =
   let p_f =
     mux2
       (is_w Bdecode.Pop.cfg)
-      (uresize (sel_bottom wp_aux 2) 9)
-      (mux2 (is_w Bdecode.Pop.stat) (uresize wp_fl 9) item_f)
+      (uresize (wp_flags @: sel_bottom wp_n 2) fw)
+      (mux2 (is_w Bdecode.Pop.stat) (uresize wp_fl fw) item_f)
   in
   let p_wr = mux2 wp_v (sel_bottom (binary_to_onehot wp_port) ports) (zero ports) in
   replay <== ((wp_v &: w_item &: ~:(wsel i.p_txr)) -- "port_replay");
   replay_pc <== wp_pc;
-  let p_rd = r (mux2 (go &: is_p Bdecode.Pop.in_) (sel_bottom (binary_to_onehot c.port) ports) (zero ports)) in
-  (* X result and CRC steps 1-4 *)
-  let status =
-    uresize (pbit i.p_busy @: pbit i.p_rxv @: pbit i.p_txr @: fl_x) 16
+  w_outc <== (wp_v &: wp_outc);
+  (* the OUTC stash: taken by a refused OUTC in W, freed when its thread
+     next completes an op in X (the replayed OUTC, which sends it; or
+     whatever an ~on vector runs instead: the word is then dropped) or is
+     started / stopped by the host *)
+  let stash_set = replay &: w_outc in
+  let host_ss =
+    List.fold (List.init threads ~f:Fn.id) ~init:gnd ~f:(fun acc t ->
+      acc |: ((host_t 1 t |: host_t 2 t) &: (stash_tid ==:. t)))
   in
-  let res16 = mux c.res [ alu_res; time; pword i.p_q; status ] in
-  let lsbm = bit c.imm 3
+  let stash_clr = (vx &: go &: (tidx ==: stash_tid)) |: host_ss in
+  stash_v <== r (stash_set |: (stash_v &: ~:stash_clr));
+  stash_tid <== r ~enable:stash_set s.tidw;
+  stash_d <== r ~enable:stash_set word;
+  let p_rd = r (mux2 (go &: is_p Bdecode.Pop.in_) (sel_bottom (binary_to_onehot c.port) ports) (zero ports)) in
+  (* X result and CRC steps 1-4. CRC: wide, the state is rd:rd+1 (32
+     bits); narrow, rd alone, placed in the 32-bit engine MSB-aligned (msb)
+     or LSB-aligned (lsb, reversed to the top), with the poly entry's low
+     half cleared *)
+  let status = uresize (pbit i.p_busy @: rxv_x @: txr_x @: fl_x) 16 in
+  let res16 = mux c.res [ alu_res; time; status; alu_res ] in
+  let lsbm = bit c.imm Bisa.F.c_lsb
   and nm1 = select c.imm 2 0 in
   let poly = mux (select c.imm 6 5) polys in
-  let s0 = mux2 lsbm (reverse a32x) a32x in
-  let byte = mux2 (bit c.imm 4) (select bx 15 8) (select bx 7 0) in
+  let poly = mux2 c.crc_wide poly (select poly 31 16 @: zero 16) in
+  let s32 = mux2 c.crc_wide a32x (mux2 lsbm (zero 16 @: a) (a @: zero 16)) in
+  let s0 = mux2 lsbm (reverse s32) s32 in
+  let byte = mux2 (bit c.imm Bisa.F.c_hi) (select bx 15 8) (select bx 7 0) in
   let byte = mux2 lsbm (reverse byte) byte in
   let s4 = crc_steps ~from:1 ~to_:4 ~state:s0 ~poly ~byte ~nm1 in
   (* ---- W ---- *)
   let w_we = r (go &: (c.wr |: c.crc)) in
-  let w_crc = r c.crc in
-  let w_reg = r (mux2 c.crc c.pa c.rd) in
-  let w_src = r c.wsrc in
+  let w_pairw = r (c.crc &: c.crc_wide) in
+  let w_reg = r c.rd in
+  let w_src =
+    r (mux2 (c.nowait &: ~:(i.ch_t_ok)) (of_int ~width:2 Bdecode.Wsrc.zero) c.wsrc)
+  in
   let w_res = r res16 in
   w_res_fwd <== w_res;
   w_early <== ~:((w_src ==:. Bdecode.Wsrc.mem) |: (w_src ==:. Bdecode.Wsrc.crc));
@@ -803,14 +890,15 @@ let create (i : _ I.t) : _ O.t =
   and w_lsbm = r lsbm in
   let s8 = crc_steps ~from:5 ~to_:8 ~state:w_s4 ~poly:w_poly ~byte:w_byte ~nm1:w_nm1 in
   let crc_out = mux2 w_lsbm (reverse s8) s8 in
+  let crc16 = mux2 w_lsbm (select crc_out 15 0) (select crc_out 31 16) in
   let tidw = s.tidw in
-  w_lo <== (w_we &: (w_crc |: ~:(lsb w_reg)));
-  w_hi <== (w_we &: (w_crc |: lsb w_reg));
+  w_lo <== (w_we &: (w_pairw |: ~:(lsb w_reg)));
+  w_hi <== (w_we &: (w_pairw |: lsb w_reg));
   w_pair <== (tidw @: select w_reg 2 1);
   w_data
   <== mux
         w_src
-        [ w_res @: w_res; i.mem_dout @: i.mem_dout; crc_out; w_res @: w_res ];
+        [ w_res @: w_res; i.mem_dout @: i.mem_dout; mux2 w_pairw crc_out (crc16 @: crc16); zero 32 ];
   (* host read back (registered) *)
   let bits_of l = concat_lsb l in
   let tsel = select (off -:. 0x10) 4 2 in
@@ -850,8 +938,8 @@ let create (i : _ I.t) : _ O.t =
   ; mem_ren
   ; mem_wen
   ; mem_din
-  ; ch_push = vx &: is_ch Bdecode.Chop.push
-  ; ch_pop = vx &: is_ch Bdecode.Chop.pop
+  ; ch_push = ch_push_x
+  ; ch_pop = ch_pop_x
   ; ch_sel = c.ch
   ; p_wr
   ; p_op

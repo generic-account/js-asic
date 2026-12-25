@@ -1,69 +1,75 @@
 (* The barrel engine's instruction sets: ISA A (32-bit words, one op each)
    and ISA B (64-bit words, two ops each). The one source of truth for both
-   encodings: the RTL decoder (bdecode.ml) and the compiler (compile/
-   barrel_*.ml) take every field from here. Plain OCaml, like isa.ml.
+   encodings: the RTL decoder (bdecode.ml, from the opcode and field
+   constants here) and the compiler (compile/barrel_*.ml) take every field
+   from this file. Plain OCaml, like isa.ml. Revision 2: the port ops are
+   tport.ml's bus (ITEM, CFG, STOP, CLR), the formats and event sources are
+   the RTL's, and DBNZ and the fused port-channel ops are in.
 
    =====================================================================
-   1. Machine (docs/studies/barrel-study.md sections 1-2)
+   1. Machine (docs/barrel-rtl.md; docs/studies/barrel-study.md 1-2)
    =====================================================================
    8 threads share one 4-stage pipeline (F D X W) through an 8-entry slot
-   table; a thread owning k slots issues k ops (A) or words (B) per 8
-   cycles, at most ceil(8/k) cycles apart. Depth 4: no hazards between a
-   thread's own instructions when k <= 2; at k > 2 a result is visible to
-   the instruction 4 cycles later (bdecode's job: interlock or forward;
-   the compiler assumes it is visible to the next instruction).
+   table. A thread never has two ops in flight (barrel.ml's interlock), so
+   every op sees the writes of the one before; the issue rate is fixed by
+   the table (barrel.ml's top comment).
    Per thread: PC/LR (12 bits, one CALL level), flags Z C N P, the timer
    compare T (16 bits, against the 16-bit time base), r0..r7 (16 bits;
-   pairs r0:r1 .. r6:r7 for CRC-32), a data page (LD/ST [page + imm]), up
-   to 4 ~on entries, a 2-entry timed-drive queue, 8 watch slots, 8 soft
-   flags.
+   pairs r0:r1 .. r6:r7 for CRC-32, the odd register the high half), a data
+   page (LD/ST [page*16 + imm]), 4 ~on entries.
 
-   Event sources (6 bits), as one thread sees them:
-   | 0x00-0x1F | port p (0..7) x 4: 4p+0 tx room, +1 rx data, +2 event   |
-   |           | (sticky: bit error, lost arbitration, hunt timeout),    |
-   |           | +3 end (rx ended by its end condition)                  |
-   | 0x20-0x2F | channel c (0..7) x 2: 0x20+2c data >= threshold, +1 room|
-   | 0x30-0x37 | the thread's watch slot w (a LUT over <= 4 inputs: pin  |
-   |           | levels/edges, other slots, soft flags; optional "held   |
-   |           | for t cycles" counter on its output: the DSL's stable)  |
-   | 0x38      | T reached (time base == T)                              |
-   | 0x39      | host stop                                               |
-   | 0x3F      | none                                                    |
+   Event sources (7 bits: kind 6:5, index 4:0), as one thread sees them:
+   | 0..23    | port p's txr (an item is accepted)       | 24..31   | channel c has data |
+   | 32..55   | port p's rxv (a result is held)          | 56..63   | channel c has room |
+   | 64..87   | port p's event (a sticky flag is set)    | 88 T reached, 89 always, 95 never |
+   | 96..119  | pin p is low (its synchronised level)    | 120..127 | watch slot w [1]  |
+   [1] the thread's watch slots (a LUT over pin levels and edges, soft
+   flags, a "held for t" counter: the DSL's rises/falls/stable): in the
+   ISA, not yet in the RTL, where they never fire (docs/barrel-rtl.md, open
+   items).
+
+   Ports: one timed port per pin (tport.ml, the spec of record; its top
+   comment section 2 is the bus these ops write). Chip port numbers:
+   uio[k] = k (0..7), uo[k] = 8 + k (0..6), ui[k] = 15 + k (0..4)
+   ([port_of_pin]); ui[5..7] and uo[7] are the host SPI.
 
    =====================================================================
-   2. Ports (timed, one per line's pins; the minimal port)
+   2. The port ops (tport.ml section 2, "Barrel side")
    =====================================================================
-   Kept in the port only what an instruction cannot react to in time:
-   - timing: period (bit counter, sample point, hard sync, SJW resync),
-     clocked (one of 4 clock blocks: t_low, t_high, t_hold, idle; pauses
-     while it has no bits; open-drain stretch), clocked_by (synced pin,
-     sample edge, t_hold); up to 4 lanes;
-   - coding: NRZ or Manchester; MSB- or LSB-first (of the n bits of an
-     OUT/IN word); push-pull, open-drain, tri-state;
-   - readback: mon (compare each bit read with the bit sent: sticky bit
-     error) and arb (a 1 sent and a 0 read: lost; tx releases, rx keeps
-     going); the sample delay for our clock (round trip 3);
-   - hunt: a <= 16-bit pattern on the rx shift register, with a bit-count
-     limit (~within) that sets the event;
-   - end: rx ends on a watch slot (stream ~until) or an idle time; IN
-     then returns the partial word (P = 1, rd = bits, PSTAT = count).
-   Not in the port (software, more slots): bit stuffing, NRZI, character
-   framing (start, parity, stop), pulse symbols (timed drives / samples).
-   Buffers: a 32-bit TX bit FIFO (shift register + one word) and a 32-bit
-   RX bit FIFO. OUT p, ra, n appends n (1..16) bits (blocks while < n
-   free); IN rd, p, n takes n bits (blocks until n are there, or rx ends).
-   A send starts shifting once its TX FIFO holds 16 bits, or at an OUT
-   with last, or when the thread blocks on anything else (assumed: lets
-   software prefill before the first deadline).
-   The port shifts while it has bits; a period line that runs dry
-   releases tx (an underrun: the frame is broken: the checker's due rule),
-   our clock pauses. A port command (PSTART) queues one deep, so a
-   character receive re-arms on the next start bit without a gap.
-   Assumptions added to the study (marked (assumed) below): the bit FIFOs,
-   the queued PSTART, the cap flag (reads of sent bits go to the RX FIFO:
-   by_receiver slots and arbitration), IN's partial end word, per-thread
-   watch slots, the 2-entry drive queue, TSMP, soft flags, the send's
-   16-bit start threshold.
+   A port holds one item (a word of 1..16 bits, or a segment) and one item
+   ahead. An item op blocks in X until txr; if txr falls between X and W
+   (a keep word reached its last bit) the op replays.
+   - OUT p, r, n, f: one ITEM. f = tport's item flags: tx (drive the pin),
+     keep (return the word read: an RX word without tx, readback with tx),
+     last (nothing follows: no underrun), rep (repeat while nothing is
+     queued, with this n), seg (a segment: level keep, driven tx, count r),
+     mon (readback compare: sticky mis), arb (arbitration: a 1 sent and a 0
+     read is lost). The word: the low n bits of r, LSB first; with msb, the
+     low n bits MSB first (W reverses them on the way: wd = brev_n r). n
+     from the n field, or (nr) from register rs: n = rs (1..16; W sends
+     f[3:0] = rs[3:0] - 1).
+   - AT p: a delay segment holding the pin's level and drive until T: the
+     port's next item starts at exactly T (write AT by T - 4, the item by
+     T - 3).
+   - IN r, p, n: blocks until rxv; takes the result. The port's word sits
+     in q[15:16-n] (first bit at q[16-n]); IN returns it aligned: lsb
+     r = q >> (16 - n); msb r = the n bits MSB first (reverse q, masked to
+     n); raw r = q (lanes, which shift MSB first into the low nibbles).
+     P := the port's event flag.
+   - DRV p, level: a held segment: count 1, last, level 0 low, 1 high, 2
+     released (the DSL's drive).
+   - PCFG p, reg, r / #imm: CFG while the port is idle (blocks while busy:
+     a wait for idle): reg 0 mode, 1 a, 2 b, 3 the extended registers,
+     number sub (tport.ml section 2); wd = r, or (PCFGI) imm16 with sub
+     0..3 for reg 3.
+   - PSTAT r, p: r := {busy 6, rxv 5, txr 4, flags 3:0}; CLR of the flags
+     it read.
+   - PABORT p: STOP (current and pending items, a held result).
+   - OUTC p, ch, n, f: POP + OUT in one op: the channel's head word goes
+     from the data SRAM to the port in W, no register (blocks until the
+     channel has data and txr).
+   - INC ch, p, n: IN + PUSH: the aligned result goes to the channel's
+     tail word (blocks until rxv and room).
 
    =====================================================================
    3. ISA A: 32-bit words, one op
@@ -74,58 +80,61 @@
    | I   | op    | rd    | ra    | -     | 1  | imm16                    |
    | M   | op    | rd    | ra    | ch    | 0  | imm16 (offset / flags)   |
    | B   | op    | ra    | cc    | imm8 (19:12) | target (11:0)       |
-   | P   | op    | r     | port  | n (19:15) | flags (14:10) | rs (9:7) | aux (6:0) |
-   | W   | op    | src0 (25:20) | src1 (19:14) | entry (13:12) | target (11:0) |
+   | P   | op    | r/ch  | port (22:18) | n-1 (17:14) | f (13:7) | rs (6:4) | aux (3:0) |
+   | W   | op    | src0 (25:19) | src1 (18:12) | target (11:0)       |
+   | ON  | op    | k (25:24) | src (23:17) | - | target (11:0); OFF: mask 3:0 |
+   | CI  | op    | reg (25:24) | - | port (22:18) | sub (17:16) | imm16 (15:0) | (PCFGI)
+   P's f: tx 7, keep 8, last 9, rep 10, seg 11, mon 12, arb 13 (tport's
+   f[10:4]); PCFG: sub (f's 7 bits), reg = aux 1:0. aux: OUT 0 at (AT), 1
+   nr, 2 msb; IN 1 nr, 2 msb, 3 raw; DRV level = aux 1:0.
    ALU (R or I): rd := ra f b, b = rb (R) or imm16 (I). ADD ADDC SUB SUBC
-   set Z C N (C = carry; SUB: C = borrow); AND OR XOR ANDN MOV set Z N;
-   SHL SHR by b (0..16; C = the last bit out, Z N); CMP CMPC: flags of
-   ra - b (CMPC chains: Z only if Z was set); SEL rd := (aux0 ? C : Z) ?
-   ra : b; SET rd := cc(aux 2:0) ? 1 : 0; EXT rd := ra[pos +: len]; INS
-   rd[pos +: len] := ra[len-1:0] (aux: pos 3:0, len-1 7:4); BREV rd :=
-   ra's low n bits reversed (aux 3:0 = n-1); PAR rd := xor of ra's bits
-   (Z = even). LDI rd := imm16.
-   CRC (R): rd (rd:rd+1 if the poly's width > 16) steps over n = aux 2:0
-   + 1 bits of rb's low byte (aux 4: high byte), wire order lsb first if
-   aux 3, MSB-aligned register, poly = chip table entry aux 6:5.
+   set Z C N (C = carry; SUB: C = borrow); ADDC SUBC CMPC chain Z (Z only
+   if Z was set); AND OR XOR ANDN MOV set Z N; TST: the flags of AND only;
+   SHL SHR SAR by b (0..15, the low 4 bits; C = the last bit out, Z N);
+   CMP CMPC: the flags of ra - b; SEL rd := (aux0 ? C : Z) ? ra : b; SET
+   rd := cc(aux 2:0) ? 1 : 0; EXT rd := ra[pos +: len]; INS rd[pos +: len]
+   := ra[len-1:0] (aux: pos 3:0, len-1 7:4; Z N); BREV rd := ra's low n
+   bits reversed (aux 3:0 = n-1; Z N); PAR rd := xor of ra's bits (Z: even).
+   LDI rd := imm16.
+   CRC (R): rd (rd:rd+1, rd even, if wide: aux 7) steps over n = aux 2:0 +
+   1 bits of rb's low byte (aux 4: high byte); lsb (aux 3): the reflected
+   form (state LSB-aligned, the byte's low n bits LSB first), else the
+   state MSB-aligned in the register(s), the top n bits MSB first; poly =
+   chip table entry aux 6:5 (32 bits, MSB-aligned).
    Memory (M): LD rd, [page + imm]; ST rd, [page + imm]; LDX rd, [ra +
-   imm]. Channels: PUSH ch, rd (imm0: two bytes, low first; P := dropped);
-   POP rd, ch (imm0: two bytes; imm1: no wait, rd := 0 and P := 1 when
-   empty); CHK ch: Z := no data (from-host) / no room (to-host).
-   Ports (P): OUT p, r, n (n = 0: count from rs; flags: oe (drive; else
-   release), mon, arb, cap, last (release after these bits)); IN r, p, n
-   (P := ended, partial); PSTART p, aux (0 now, 1 at T, 2 on watch rs, 3
-   hunt; a receive); PCFG p, aux field, r (run-time period, hunt pattern,
-   within, select config set aux 6:4); PSTAT r, p, aux (0 stamp, 1 count
-   of the partial word, 2 events); PABORT p (a cut: drop both FIFOs,
-   release).
-   Time: TIME rd; SETT ra (T := ra); ADDT b (R/I; T := base + b, base
-   (rd field) 0 T, 1 now, 2 the stamp: the cycle the last WAIT's source
-   fired); DRV pin(19:15), level(14:13: 0 low, 1 high, 2 released), at-T(12)
-   (queues; blocks while 2 are pending); TSMP rd, pin (blocks until T,
-   rd := the pin); RDP rd, pin; EVT rd, src (rd := the source's level);
-   SFLG k, ra (soft flag k := ra != 0, for watch slots).
-   Control (B): B cc, L (cc 0 always, 1 Z, 2 NZ, 3 C, 4 NC, 5 N, 6 NP, 7
-   P); BEQI BNEI BLTUI ra, #imm8, L; JMP L; CALL L (LR := PC + 1; one
-   level); RET; DONE (ends the transaction: ports and drives rest); FAIL
-   #imm8. WAIT src0, src1 (blocks until either; Z := src1 fired); ON
-   entry, src, L (arm ~on entry: on a 0 -> 1 of src the thread jumps to
-   L, cutting the blocking op); OFF mask (target 3:0). NOP = all zeros.
+   imm]; STX rd, [ra + imm] (10-bit word addresses). Channels: PUSH ch, rd
+   (blocks while full); POP rd, ch (blocks while empty; imm1 nowait: rd :=
+   0 and P := 1 if empty, else P := 0; imm0 pair: the word holds two bytes,
+   low first: a hint, the same in hardware); CHK ch: Z := empty, C := has
+   room.
+   Ports (P): section 2.
+   Time: TIME rd; SETT ra (T := ra); ADDT b (R/I; T := base + b, base (rd
+   field) 0 T, 1 now); RDP rd, p (rd := pin p's synchronised level); EVT
+   rd, src (rd := the source's level); SFLG k, ra (soft flag k := ra <> 0,
+   for watch slots; not in the RTL yet).
+   Control (B): B cc, L (cc 0 always, 1 Z, 2 NZ, 3 C, 4 NC, 5 N, 6 P, 7
+   NP); BEQI BNEI BLTUI ra, #imm8, L; DBNZ ra, L (ra := ra - 1; jump if the
+   result is not 0; no flags); JMP L; CALL L (LR := PC + 1; one level);
+   RET; DONE (ends the transaction); FAIL #imm8. WAIT src0, src1, L (src0:
+   go on; else src1: jump to L; else wait); ON k, src, L (arm ~on entry k:
+   when src is 1 at an issue, the thread jumps to L, cutting the blocking
+   op); OFF mask. NOP = all zeros.
 
    =====================================================================
    4. ISA B: 64-bit words, two ops
    =====================================================================
    | 63:32: slot X, an A word of the compute class | 31:0: slot Y, any A word |
-   Compute class: ALU, LDI, SET, CRC, LD, ST, LDX, TIME, EVT, RDP, NOP.
+   Compute class: ALU, LDI, CRC, LD, ST, LDX, STX, TIME, EVT, RDP, NOP.
    Both slots read registers and flags as the word starts; rules:
    - X and Y write different registers;
    - Y reads no register X writes; a Y branch (B cc) may read the flags X
      sets (compare and branch in one word); otherwise Y sets the flags;
-   - at most one data-SRAM access (LD ST LDX PUSH POP) per word;
-   - only Y may block (port, channel, WAIT, DRV, TSMP) or jump; X
-     retires with Y (a blocked Y holds the whole word, X writes once).
-   Branch targets are B word addresses.
-   B's cost: 2 ALUs, an RF with 4 reads and 2 writes, a 64-bit program
-   macro. *)
+   - at most one data-SRAM access (LD ST LDX STX PUSH POP OUTC INC) per
+     word;
+   - only Y may block (port, channel, WAIT) or jump; X retires with Y.
+   Branch targets are B word addresses. B's cost: 2 ALUs, an RF with 4
+   reads and 2 writes, a 64-bit program macro (not built: A is the ISA;
+   docs/studies/barrel-isa-ab.md). *)
 
 (* Interface version (docs/flow.md): bump with any encoding change; the
    image (hw/src/bhost.ml) holds words of this encoding. *)
@@ -135,17 +144,23 @@ let version = 1
 
 type reg = int (* 0..7 *)
 
-type alu = ADD | ADDC | SUB | SUBC | AND | OR | XOR | ANDN | SHL | SHR | CMP | CMPC | MOV | SEL | SET | EXT | INS | BREV | PAR
+type alu = ADD | ADDC | SUB | SUBC | AND | OR | XOR | ANDN | SHL | SHR | SAR | CMP | CMPC | TST | MOV | SEL | SET | EXT | INS | BREV | PAR
 
 type src = R of reg | I of int (* imm16 *)
 
-type cc = Always | Z | NZ | C | NC | N | NP | P
+type cc = Always | Z | NZ | C | NC | N | P | NP
 
 type count = N of int (* 1..16 *) | Nr of reg
 
-type pflags = { oe : bool; mon : bool; arb : bool; cap : bool; last : bool }
+(* tport's item flags *)
+type pf = { tx : bool; keep : bool; last : bool; rep : bool; seg : bool; mon : bool; arb : bool }
 
-let no_flags = { oe = true; mon = false; arb = false; cap = false; last = false }
+let no_flags = { tx = false; keep = false; last = false; rep = false; seg = false; mon = false; arb = false }
+let tx_flags = { no_flags with tx = true }
+let rx_flags = { no_flags with keep = true }
+
+(* how IN returns the port's word *)
+type align = Lsb | Msb | Raw
 
 type bi = Beq | Bne | Bltu
 
@@ -153,286 +168,383 @@ type op =
   | Nop
   | Alu of { f : alu; rd : reg; ra : reg; b : src; aux : int }
   | Ldi of { rd : reg; imm : int }
-  | Crc of { rd : reg; rb : reg; n : int; lsb : bool; hi : bool; poly : int }
+  | Crc of { rd : reg; rb : reg; n : int; lsb : bool; hi : bool; poly : int; wide : bool }
   | Ld of { rd : reg; off : int }
   | St of { rd : reg; off : int }
   | Ldx of { rd : reg; ra : reg; off : int }
+  | Stx of { rd : reg; ra : reg; off : int }
   | Push of { ch : int; rd : reg; pair : bool }
   | Pop of { rd : reg; ch : int; pair : bool; nowait : bool }
   | Chk of { ch : int }
-  | Out of { p : int; r : reg; n : count; fl : pflags }
-  | In of { r : reg; p : int; n : count }
-  | Pstart of { p : int; mode : int; rs : reg }
-  | Pcfg of { p : int; field : int; r : reg }
-  | Pstat of { r : reg; p : int; what : int }
+  | Out of { p : int; r : reg; n : count; f : pf; msb : bool }
+  | At of { p : int }
+  | In of { r : reg; p : int; n : count; al : align }
+  | Drv of { p : int; level : int (* 0 low, 1 high, 2 released *) }
+  | Pcfg of { p : int; reg : int (* 0 mode, 1 a, 2 b, 3 extended *); sub : int; b : src (* I: PCFGI, sub < 4 *) }
+  | Pstat of { r : reg; p : int }
   | Pabort of { p : int }
+  | Outc of { p : int; ch : int; n : int; f : pf; msb : bool }
+  | Inc of { ch : int; p : int; n : int; al : align }
   | Time of { rd : reg }
   | Sett of { ra : reg }
-  | Addt of { b : src; base : int (* 0 T, 1 now, 2 stamp: the cycle the last WAIT's source fired *) }
-  | Drv of { pin : int; level : int; at_t : bool }
-  | Tsmp of { rd : reg; pin : int }
-  | Rdp of { rd : reg; pin : int }
+  | Addt of { b : src; base : int (* 0 T, 1 now *) }
+  | Rdp of { rd : reg; p : int }
   | Evt of { rd : reg; src : int }
   | Sflg of { k : int; ra : reg }
   | B of { cc : cc; target : int }
   | Bi of { kind : bi; ra : reg; imm : int; target : int }
+  | Dbnz of { ra : reg; target : int }
   | Jmp of { target : int }
   | Call of { target : int }
   | Ret
   | Done
   | Fail of { e : int }
-  | Wait of { src0 : int; src1 : int }
+  | Wait of { src0 : int; src1 : int; target : int }
   | On of { entry : int; src : int; target : int }
   | Off of { mask : int }
 
-let src_none = 0x3F
-let src_t = 0x38
-let src_stop = 0x39
-let src_port p k = (4 * p) + k
-let src_chan c k = 0x20 + (2 * c) + k
-let src_watch w = 0x30 + w
+(* event sources *)
+let src_port p k = (32 * k) + p (* k: 0 txr, 1 rxv, 2 event *)
+let src_chan c k = (32 * k) + 24 + c (* k: 0 has data, 1 has room *)
+let src_pin_low p = 96 + p
+let src_watch w = 120 + w
+let src_t = 88
+let src_always = 89
+let src_none = 95
+
+(* chip port of a pin: bank 0 ui, 1 uo, 2 uio *)
+let ports = 20
+let port_of_pin ~bank i =
+  match bank with
+  | 2 when i >= 0 && i < 8 -> i
+  | 1 when i >= 0 && i < 7 -> 8 + i
+  | 0 when i >= 0 && i < 5 -> 15 + i
+  | _ -> invalid_arg (Printf.sprintf "Bisa.port_of_pin: bank %d pin %d has no port" bank i)
 
 (* ---------------- Opcodes ---------------- *)
 
-let alu_ops = [ ADD; ADDC; SUB; SUBC; AND; OR; XOR; ANDN; SHL; SHR; CMP; CMPC; MOV; SEL; SET; EXT; INS; BREV; PAR ]
+let alu_ops = [ ADD; ADDC; SUB; SUBC; AND; OR; XOR; ANDN; SHL; SHR; SAR; CMP; CMPC; TST; MOV; SEL; SET; EXT; INS; BREV; PAR ]
 
 let alu_code f =
   let rec ix i = function [] -> assert false | g :: r -> if g = f then i else ix (i + 1) r in
   1 + ix 0 alu_ops
 
-(* 1..19 ALU; then the rest *)
-let op_ldi = 20
-and op_crc = 21
-and op_ld = 22
-and op_st = 23
-and op_ldx = 24
-and op_push = 25
-and op_pop = 26
-and op_chk = 27
-and op_out = 28
-and op_in = 29
-and op_pstart = 30
-and op_pcfg = 31
-and op_pstat = 32
-and op_pabort = 33
-and op_time = 34
-and op_sett = 35
-and op_addt = 36
-and op_drv = 37
-and op_tsmp = 38
-and op_rdp = 39
-and op_evt = 40
-and op_sflg = 41
-and op_b = 42
-and op_bi = 43 (* +0 eq, +1 ne, +2 ltu *)
-and op_jmp = 46
-and op_call = 47
-and op_ret = 48
-and op_done = 49
-and op_fail = 50
-and op_wait = 51
-and op_on = 52
-and op_off = 53
+let alu_of_code k = List.nth alu_ops (k - 1)
+let op_alu_last = List.length alu_ops (* 1..21 *)
 
-let cc_code = function Always -> 0 | Z -> 1 | NZ -> 2 | C -> 3 | NC -> 4 | N -> 5 | NP -> 6 | P -> 7
-let cc_of = function 0 -> Always | 1 -> Z | 2 -> NZ | 3 -> C | 4 -> NC | 5 -> N | 6 -> NP | _ -> P
+let op_ldi = 22
+and op_crc = 23
+and op_ld = 24
+and op_st = 25
+and op_ldx = 26
+and op_stx = 27
+and op_push = 28
+and op_pop = 29
+and op_chk = 30
+and op_out = 32
+and op_in = 33
+and op_pcfg = 34
+and op_pstat = 35
+and op_pabort = 36
+and op_drv = 37
+and op_outc = 38
+and op_inc = 39
+and op_time = 40
+and op_sett = 41
+and op_addt = 42
+and op_rdp = 43
+and op_evt = 44
+and op_sflg = 45
+and op_pcfgi = 46
+and op_b = 48
+and op_beqi = 49
+and op_bnei = 50
+and op_bltui = 51
+and op_dbnz = 52
+and op_jmp = 53
+and op_call = 54
+and op_ret = 55
+and op_done = 56
+and op_fail = 57
+and op_wait = 58
+and op_on = 59
+and op_off = 60
+
+(* field positions, for bdecode.ml *)
+module F = struct
+  let op = (31, 26)
+  let rd = (25, 23)
+  let ra = (22, 20)
+  let rb = (19, 17)
+  let imm_bit = 16
+  let imm = (15, 0)
+  let cc = (22, 20)
+  let imm8 = (19, 12)
+  let target = (11, 0)
+  let port = (22, 18)
+  let n = (17, 14)
+  let pf = (13, 7)
+  let rs = (6, 4)
+  let aux = (3, 0)
+  let src0 = (25, 19)
+  let src1 = (18, 12)
+  let on_k = (25, 24)
+  let on_src = (23, 17)
+  let off_mask = (3, 0)
+
+  (* PCFGI: reg 25:24, port, sub 17:16, imm16 *)
+  let ci_reg = (25, 24)
+  let ci_sub = (17, 16)
+
+  (* P aux bits *)
+  let a_at = 0
+  let a_nr = 1
+  let a_msb = 2
+  let a_raw = 3
+
+  (* M imm bits (POP) *)
+  let m_pair = 0
+  let m_nowait = 1
+
+  (* CRC aux bits *)
+  let c_lsb = 3
+  let c_hi = 4
+  let c_wide = 7
+end
+
+let cc_code = function Always -> 0 | Z -> 1 | NZ -> 2 | C -> 3 | NC -> 4 | N -> 5 | P -> 6 | NP -> 7
+let cc_of = function 0 -> Always | 1 -> Z | 2 -> NZ | 3 -> C | 4 -> NC | 5 -> N | 6 -> P | _ -> NP
 
 (* ---------------- A encoding ---------------- *)
 
 let bad fmt = Printf.ksprintf invalid_arg fmt
 let chk what v bits = if v < 0 || v >= 1 lsl bits then bad "Bisa: %s = %d does not fit %d bits" what v bits
-let fld v lo = v lsl lo
-let get w lo bits = (w lsr lo) land ((1 lsl bits) - 1)
+let fld v (hi, lo) = chk "field" v (hi - lo + 1); v lsl lo
+let get w (hi, lo) = (w lsr lo) land ((1 lsl (hi - lo + 1)) - 1)
+let bit w k = (w lsr k) land 1 = 1
+let b2i b = if b then 1 else 0
 
 let r_word op rd ra rb aux =
   chk "rd" rd 3;
   chk "ra" ra 3;
   chk "rb" rb 3;
   chk "aux" aux 16;
-  fld op 26 lor fld rd 23 lor fld ra 20 lor fld rb 17 lor aux
+  fld op F.op lor fld rd F.rd lor fld ra F.ra lor fld rb F.rb lor aux
 
 let i_word op rd ra imm =
   chk "rd" rd 3;
   chk "ra" ra 3;
   let imm = imm land 0xFFFF in
-  fld op 26 lor fld rd 23 lor fld ra 20 lor fld 1 16 lor imm
+  fld op F.op lor fld rd F.rd lor fld ra F.ra lor (1 lsl F.imm_bit) lor imm
 
 let m_word op rd ra ch imm =
   chk "ch" ch 3;
   chk "imm" imm 16;
-  fld op 26 lor fld rd 23 lor fld ra 20 lor fld ch 17 lor imm
+  fld op F.op lor fld rd F.rd lor fld ra F.ra lor fld ch F.rb lor imm
 
 let b_word op ra cc imm8 target =
   chk "ra" ra 3;
   chk "imm8" imm8 8;
   chk "target" target 12;
-  fld op 26 lor fld ra 23 lor fld cc 20 lor fld imm8 12 lor target
+  fld op F.op lor fld ra F.rd lor fld cc F.cc lor fld imm8 F.imm8 lor fld target F.target
 
-let p_word op r port n flags rs aux =
+let pf_bits f =
+  b2i f.tx lor (b2i f.keep lsl 1) lor (b2i f.last lsl 2) lor (b2i f.rep lsl 3) lor (b2i f.seg lsl 4) lor (b2i f.mon lsl 5) lor (b2i f.arb lsl 6)
+
+let pf_of b =
+  { tx = bit b 0; keep = bit b 1; last = bit b 2; rep = bit b 3; seg = bit b 4; mon = bit b 5; arb = bit b 6 }
+
+let p_word op ~r ~port ~n ~pf ~rs ~aux =
   chk "r" r 3;
-  chk "port" port 3;
-  chk "n" n 5;
-  chk "flags" flags 5;
+  chk "port" port 5;
+  if port >= ports then bad "Bisa: port %d (the chip has %d)" port ports;
+  chk "n-1" n 4;
   chk "rs" rs 3;
-  chk "aux" aux 7;
-  fld op 26 lor fld r 23 lor fld port 20 lor fld n 15 lor fld flags 10 lor fld rs 7 lor aux
+  chk "aux" aux 4;
+  fld op F.op lor fld r F.rd lor fld port F.port lor fld n F.n lor fld pf F.pf lor fld rs F.rs lor fld aux F.aux
 
-let w_word op src0 src1 entry target =
-  chk "src0" src0 6;
-  chk "src1" src1 6;
-  chk "entry" entry 2;
+let count_bits = function N n -> chk "n-1" (n - 1) 4; (n - 1, 0, false) | Nr r -> (0, r, true)
+let align_aux = function Lsb -> 0 | Msb -> 1 lsl F.a_msb | Raw -> 1 lsl F.a_raw
+
+let w_word op src0 src1 target =
+  chk "src0" src0 7;
+  chk "src1" src1 7;
   chk "target" target 12;
-  fld op 26 lor fld src0 20 lor fld src1 14 lor fld entry 12 lor target
+  fld op F.op lor fld src0 F.src0 lor fld src1 F.src1 lor fld target F.target
 
-let flags_bits f = (if f.oe then 1 else 0) lor (if f.mon then 2 else 0) lor (if f.arb then 4 else 0) lor (if f.cap then 8 else 0) lor if f.last then 16 else 0
-let flags_of b = { oe = b land 1 <> 0; mon = b land 2 <> 0; arb = b land 4 <> 0; cap = b land 8 <> 0; last = b land 16 <> 0 }
-let count_bits = function N n -> chk "n" (n - 1) 4; (n, 0) | Nr r -> (0, r)
-
-(* An ALU op's aux field for R; I takes imm16. *)
 let encode_a (o : op) =
   match o with
   | Nop -> 0
   | Alu { f; rd; ra; b = R rb; aux } -> r_word (alu_code f) rd ra rb aux
   | Alu { f; rd; ra; b = I imm; aux } ->
-      if aux <> 0 then bad "Bisa: %s with an immediate takes no aux" (match f with SEL -> "SEL" | SET -> "SET" | _ -> "ALU");
+      if aux <> 0 then bad "Bisa: an ALU op with an immediate takes no aux";
       i_word (alu_code f) rd ra imm
   | Ldi { rd; imm } -> i_word op_ldi rd 0 imm
-  | Crc { rd; rb; n; lsb; hi; poly } ->
+  | Crc { rd; rb; n; lsb; hi; poly; wide } ->
       chk "crc n" (n - 1) 3;
       chk "poly" poly 2;
-      r_word op_crc rd 0 rb ((n - 1) lor (if lsb then 8 else 0) lor (if hi then 16 else 0) lor (poly lsl 5))
+      if wide && rd land 1 = 1 then bad "Bisa: a wide CRC works on an even register";
+      r_word op_crc rd 0 rb ((n - 1) lor (b2i lsb lsl F.c_lsb) lor (b2i hi lsl F.c_hi) lor (poly lsl 5) lor (b2i wide lsl F.c_wide))
   | Ld { rd; off } -> m_word op_ld rd 0 0 off
   | St { rd; off } -> m_word op_st rd 0 0 off
   | Ldx { rd; ra; off } -> m_word op_ldx rd ra 0 off
-  | Push { ch; rd; pair } -> m_word op_push rd 0 ch (if pair then 1 else 0)
-  | Pop { rd; ch; pair; nowait } -> m_word op_pop rd 0 ch ((if pair then 1 else 0) lor if nowait then 2 else 0)
+  | Stx { rd; ra; off } -> m_word op_stx rd ra 0 off
+  | Push { ch; rd; pair } -> m_word op_push rd 0 ch (b2i pair lsl F.m_pair)
+  | Pop { rd; ch; pair; nowait } -> m_word op_pop rd 0 ch ((b2i pair lsl F.m_pair) lor (b2i nowait lsl F.m_nowait))
   | Chk { ch } -> m_word op_chk 0 0 ch 0
-  | Out { p; r; n; fl } ->
-      let n, rs = count_bits n in
-      p_word op_out r p n (flags_bits fl) rs 0
-  | In { r; p; n } ->
-      let n, rs = count_bits n in
-      p_word op_in r p n 0 rs 0
-  | Pstart { p; mode; rs } -> p_word op_pstart 0 p 0 0 rs mode
-  | Pcfg { p; field; r } -> p_word op_pcfg r p 0 0 0 field
-  | Pstat { r; p; what } -> p_word op_pstat r p 0 0 0 what
-  | Pabort { p } -> p_word op_pabort 0 p 0 0 0 0
+  | Out { p; r; n; f; msb } ->
+      let n, rs, nr = count_bits n in
+      p_word op_out ~r ~port:p ~n ~pf:(pf_bits f) ~rs ~aux:((b2i nr lsl F.a_nr) lor (b2i msb lsl F.a_msb))
+  | At { p } -> p_word op_out ~r:0 ~port:p ~n:0 ~pf:0 ~rs:0 ~aux:(1 lsl F.a_at)
+  | In { r; p; n; al } ->
+      let n, rs, nr = count_bits n in
+      p_word op_in ~r ~port:p ~n ~pf:0 ~rs ~aux:((b2i nr lsl F.a_nr) lor align_aux al)
+  | Drv { p; level } -> chk "level" level 2; p_word op_drv ~r:0 ~port:p ~n:0 ~pf:0 ~rs:0 ~aux:level
+  | Pcfg { p; reg; sub; b = R r } -> chk "reg" reg 2; p_word op_pcfg ~r ~port:p ~n:0 ~pf:sub ~rs:0 ~aux:reg
+  | Pcfg { p; reg; sub; b = I imm } ->
+      chk "reg" reg 2;
+      chk "port" p 5;
+      if p >= ports then bad "Bisa: port %d (the chip has %d)" p ports;
+      chk "PCFGI sub" (if reg = 3 then sub else 0) 2;
+      fld op_pcfgi F.op lor fld reg F.ci_reg lor fld p F.port lor fld (if reg = 3 then sub else 0) F.ci_sub lor (imm land 0xFFFF)
+  | Pstat { r; p } -> p_word op_pstat ~r ~port:p ~n:0 ~pf:0 ~rs:0 ~aux:0
+  | Pabort { p } -> p_word op_pabort ~r:0 ~port:p ~n:0 ~pf:0 ~rs:0 ~aux:0
+  | Outc { p; ch; n; f; msb } -> chk "n-1" (n - 1) 4; p_word op_outc ~r:ch ~port:p ~n:(n - 1) ~pf:(pf_bits f) ~rs:0 ~aux:(b2i msb lsl F.a_msb)
+  | Inc { ch; p; n; al } -> chk "n-1" (n - 1) 4; p_word op_inc ~r:ch ~port:p ~n:(n - 1) ~pf:0 ~rs:0 ~aux:(align_aux al)
   | Time { rd } -> r_word op_time rd 0 0 0
   | Sett { ra } -> r_word op_sett 0 ra 0 0
-  | Addt { b = R rb; base } -> r_word op_addt base 0 rb 0
-  | Addt { b = I imm; base } -> i_word op_addt base 0 imm
-  | Drv { pin; level; at_t } ->
-      chk "pin" pin 5;
-      chk "level" level 2;
-      fld op_drv 26 lor fld pin 15 lor fld level 13 lor if at_t then fld 1 12 else 0
-  | Tsmp { rd; pin } -> chk "pin" pin 5; fld op_tsmp 26 lor fld rd 23 lor fld pin 15
-  | Rdp { rd; pin } -> chk "pin" pin 5; fld op_rdp 26 lor fld rd 23 lor fld pin 15
-  | Evt { rd; src } -> r_word op_evt rd 0 0 src
+  | Addt { b = R rb; base } -> chk "base" base 1; r_word op_addt base 0 rb 0
+  | Addt { b = I imm; base } -> chk "base" base 1; i_word op_addt base 0 imm
+  | Rdp { rd; p } -> p_word op_rdp ~r:rd ~port:p ~n:0 ~pf:0 ~rs:0 ~aux:0
+  | Evt { rd; src } -> chk "src" src 7; r_word op_evt rd 0 0 src
   | Sflg { k; ra } -> r_word op_sflg k ra 0 0
   | B { cc; target } -> b_word op_b 0 (cc_code cc) 0 target
-  | Bi { kind; ra; imm; target } -> b_word (op_bi + match kind with Beq -> 0 | Bne -> 1 | Bltu -> 2) ra 0 imm target
+  | Bi { kind; ra; imm; target } -> b_word (match kind with Beq -> op_beqi | Bne -> op_bnei | Bltu -> op_bltui) ra 0 imm target
+  | Dbnz { ra; target } -> b_word op_dbnz ra 0 0 target
   | Jmp { target } -> b_word op_jmp 0 0 0 target
   | Call { target } -> b_word op_call 0 0 0 target
   | Ret -> b_word op_ret 0 0 0 0
   | Done -> b_word op_done 0 0 0 0
   | Fail { e } -> b_word op_fail 0 0 e 0
-  | Wait { src0; src1 } -> w_word op_wait src0 src1 0 0
-  | On { entry; src; target } -> w_word op_on src 0 entry target
-  | Off { mask } -> chk "mask" mask 4; w_word op_off 0 0 0 mask
+  | Wait { src0; src1; target } -> w_word op_wait src0 src1 target
+  | On { entry; src; target } ->
+      chk "entry" entry 2;
+      chk "src" src 7;
+      chk "target" target 12;
+      fld op_on F.op lor fld entry F.on_k lor fld src F.on_src lor fld target F.target
+  | Off { mask } -> chk "mask" mask 4; fld op_off F.op lor mask
 
 let decode_a w : op =
-  let op = get w 26 6 and rd = get w 23 3 and ra = get w 20 3 and rb = get w 17 3 and ib = get w 16 1 and lo = get w 0 16 in
-  let target = get w 0 12 in
+  let op = get w F.op and rd = get w F.rd and ra = get w F.ra and rb = get w F.rb and ib = get w (F.imm_bit, F.imm_bit) and lo = get w F.imm in
+  let target = get w F.target in
+  let port = get w F.port and pn = get w F.n + 1 and pf = pf_of (get w F.pf) and rs = get w F.rs and aux = get w F.aux in
+  let cnt = if bit aux F.a_nr then Nr rs else N pn in
+  let al = if bit aux F.a_raw then Raw else if bit aux F.a_msb then Msb else Lsb in
   if w = 0 then Nop
-  else if op >= 1 && op <= 19 then
-    let f = List.nth alu_ops (op - 1) in
+  else if op >= 1 && op <= op_alu_last then
+    let f = alu_of_code op in
     if ib = 1 then Alu { f; rd; ra; b = I lo; aux = 0 } else Alu { f; rd; ra; b = R rb; aux = lo }
   else if op = op_ldi then Ldi { rd; imm = lo }
-  else if op = op_crc then Crc { rd; rb; n = (lo land 7) + 1; lsb = lo land 8 <> 0; hi = lo land 16 <> 0; poly = (lo lsr 5) land 3 }
+  else if op = op_crc then
+    Crc { rd; rb; n = (lo land 7) + 1; lsb = bit lo F.c_lsb; hi = bit lo F.c_hi; poly = (lo lsr 5) land 3; wide = bit lo F.c_wide }
   else if op = op_ld then Ld { rd; off = lo }
   else if op = op_st then St { rd; off = lo }
   else if op = op_ldx then Ldx { rd; ra; off = lo }
-  else if op = op_push then Push { ch = rb; rd; pair = lo land 1 <> 0 }
-  else if op = op_pop then Pop { rd; ch = rb; pair = lo land 1 <> 0; nowait = lo land 2 <> 0 }
+  else if op = op_stx then Stx { rd; ra; off = lo }
+  else if op = op_push then Push { ch = rb; rd; pair = bit lo F.m_pair }
+  else if op = op_pop then Pop { rd; ch = rb; pair = bit lo F.m_pair; nowait = bit lo F.m_nowait }
   else if op = op_chk then Chk { ch = rb }
-  else
-    let pn = get w 15 5 and pf = get w 10 5 and prs = get w 7 3 and paux = get w 0 7 in
-    let cnt = if pn = 0 then Nr prs else N pn in
-    if op = op_out then Out { p = ra; r = rd; n = cnt; fl = flags_of pf }
-    else if op = op_in then In { r = rd; p = ra; n = cnt }
-    else if op = op_pstart then Pstart { p = ra; mode = paux; rs = prs }
-    else if op = op_pcfg then Pcfg { p = ra; field = paux; r = rd }
-    else if op = op_pstat then Pstat { r = rd; p = ra; what = paux }
-    else if op = op_pabort then Pabort { p = ra }
-    else if op = op_time then Time { rd }
-    else if op = op_sett then Sett { ra }
-    else if op = op_addt then Addt { b = (if ib = 1 then I lo else R rb); base = rd land 3 }
-    else if op = op_drv then Drv { pin = pn; level = get w 13 2; at_t = get w 12 1 = 1 }
-    else if op = op_tsmp then Tsmp { rd; pin = pn }
-    else if op = op_rdp then Rdp { rd; pin = pn }
-    else if op = op_evt then Evt { rd; src = lo }
-    else if op = op_sflg then Sflg { k = rd; ra }
-    else if op = op_b then B { cc = cc_of (get w 20 3); target }
-    else if op >= op_bi && op <= op_bi + 2 then
-      Bi { kind = (match op - op_bi with 0 -> Beq | 1 -> Bne | _ -> Bltu); ra = rd; imm = get w 12 8; target }
-    else if op = op_jmp then Jmp { target }
-    else if op = op_call then Call { target }
-    else if op = op_ret then Ret
-    else if op = op_done then Done
-    else if op = op_fail then Fail { e = get w 12 8 }
-    else if op = op_wait then Wait { src0 = get w 20 6; src1 = get w 14 6 }
-    else if op = op_on then On { entry = get w 12 2; src = get w 20 6; target }
-    else if op = op_off then Off { mask = get w 0 4 }
-    else bad "Bisa.decode_a: opcode %d" op
+  else if op = op_out then if bit aux F.a_at then At { p = port } else Out { p = port; r = rd; n = cnt; f = pf; msb = bit aux F.a_msb }
+  else if op = op_in then In { r = rd; p = port; n = cnt; al }
+  else if op = op_drv then Drv { p = port; level = aux land 3 }
+  else if op = op_pcfg then Pcfg { p = port; reg = aux land 3; sub = get w F.pf; b = R rd }
+  else if op = op_pcfgi then
+    let reg = get w F.ci_reg in
+    Pcfg { p = port; reg; sub = (if reg = 3 then get w F.ci_sub else 0); b = I lo }
+  else if op = op_pstat then Pstat { r = rd; p = port }
+  else if op = op_pabort then Pabort { p = port }
+  else if op = op_outc then Outc { p = port; ch = rd; n = pn; f = pf; msb = bit aux F.a_msb }
+  else if op = op_inc then Inc { ch = rd; p = port; n = pn; al }
+  else if op = op_time then Time { rd }
+  else if op = op_sett then Sett { ra }
+  else if op = op_addt then Addt { b = (if ib = 1 then I lo else R rb); base = rd land 1 }
+  else if op = op_rdp then Rdp { rd; p = port }
+  else if op = op_evt then Evt { rd; src = lo land 127 }
+  else if op = op_sflg then Sflg { k = rd; ra }
+  else if op = op_b then B { cc = cc_of (get w F.cc); target }
+  else if op = op_beqi || op = op_bnei || op = op_bltui then
+    Bi { kind = (if op = op_beqi then Beq else if op = op_bnei then Bne else Bltu); ra = rd; imm = get w F.imm8; target }
+  else if op = op_dbnz then Dbnz { ra = rd; target }
+  else if op = op_jmp then Jmp { target }
+  else if op = op_call then Call { target }
+  else if op = op_ret then Ret
+  else if op = op_done then Done
+  else if op = op_fail then Fail { e = get w F.imm8 }
+  else if op = op_wait then Wait { src0 = get w F.src0; src1 = get w F.src1; target }
+  else if op = op_on then On { entry = get w F.on_k; src = get w F.on_src; target }
+  else if op = op_off then Off { mask = get w F.off_mask }
+  else bad "Bisa.decode_a: opcode %d" op
 
 (* ---------------- Effects (pairing rules; the compiler's scheduler) ---------------- *)
 
 type cls = Compute | Control
 
 let cls = function
-  | Nop | Alu _ | Ldi _ | Crc _ | Ld _ | St _ | Ldx _ | Time _ | Evt _ | Rdp _ -> Compute
+  | Nop | Alu _ | Ldi _ | Crc _ | Ld _ | St _ | Ldx _ | Stx _ | Time _ | Evt _ | Rdp _ -> Compute
   | _ -> Control
 
-let blocks = function Pop { nowait = false; _ } | Out _ | In _ | Wait _ | Drv _ | Tsmp _ | Push _ -> true | _ -> false
-let jumps = function B _ | Bi _ | Jmp _ | Call _ | Ret | Done | Fail _ -> true | _ -> false
-let memory = function Ld _ | St _ | Ldx _ | Push _ | Pop _ -> true | _ -> false
+let blocks = function
+  | Pop { nowait = false; _ } | Push _ | Out _ | At _ | In _ | Drv _ | Pcfg _ | Outc _ | Inc _ | Wait _ -> true
+  | _ -> false
+
+let jumps = function
+  | B _ | Bi _ | Dbnz _ | Jmp _ | Call _ | Ret | Done | Fail _ -> true
+  | Wait { src1; _ } -> src1 <> src_none
+  | _ -> false
+let memory = function Ld _ | St _ | Ldx _ | Stx _ | Push _ | Pop _ | Outc _ | Inc _ -> true | _ -> false
+
+(* a port item (txr-gated, replayed if refused in W) *)
+let port_item = function Out _ | At _ | Drv _ | Outc _ -> true | _ -> false
 
 type effects = { r : reg list; w : reg list; rf : bool (* reads flags *); wf : bool (* writes flags *) }
 
 let none = { r = []; w = []; rf = false; wf = false }
 
 (* [crc_wide poly]: the chip's CRC table entry is over 16 bits wide (the
-   op then works on rd:rd+1). *)
+   op then works on rd:rd+1); the op's own [wide] says the same. *)
 let effects ?(crc_wide = fun (_ : int) -> false) (o : op) =
   match o with
   | Nop -> none
   | Alu { f; rd; ra; b; _ } ->
       let rb = match b with R r -> [ r ] | I _ -> [] in
       let carry = match f with ADDC | SUBC | CMPC | SEL | SET -> true | _ -> false in
-      let writes = match f with CMP | CMPC -> [] | _ -> [ rd ] in
+      let writes = match f with CMP | CMPC | TST -> [] | _ -> [ rd ] in
       let reads = match f with MOV -> [ ra ] | INS -> [ rd; ra ] | EXT | BREV | PAR -> [ ra ] | SET -> [] | _ -> ra :: rb in
       { r = reads; w = writes; rf = carry; wf = (match f with SEL | SET -> false | _ -> true) }
   | Ldi { rd; _ } -> { none with w = [ rd ] }
-  | Crc { rd; rb; poly; _ } ->
-      let acc = if crc_wide poly then [ rd; rd + 1 ] else [ rd ] in
+  | Crc { rd; rb; poly; wide; _ } ->
+      let acc = if wide || crc_wide poly then [ rd; rd + 1 ] else [ rd ] in
       { none with r = rb :: acc; w = acc }
   | Ld { rd; _ } -> { none with w = [ rd ] }
   | St { rd; _ } -> { none with r = [ rd ] }
   | Ldx { rd; ra; _ } -> { none with r = [ ra ]; w = [ rd ] }
-  | Push { rd; _ } -> { none with r = [ rd ]; wf = true }
-  | Pop { rd; _ } -> { none with w = [ rd ]; wf = true }
+  | Stx { rd; ra; _ } -> { none with r = [ rd; ra ] }
+  | Push { rd; _ } -> { none with r = [ rd ] }
+  | Pop { rd; nowait; _ } -> { none with w = [ rd ]; wf = nowait }
   | Chk _ -> { none with wf = true }
-  | Out { r; n; _ } -> { none with r = (r :: match n with Nr x -> [ x ] | N _ -> []) }
+  | Out { r; n; f; _ } -> { none with r = ((if f.seg || f.tx then [ r ] else []) @ match n with Nr x -> [ x ] | N _ -> []) }
   | In { r; n; _ } -> { r = (match n with Nr x -> [ x ] | N _ -> []); w = [ r ]; rf = false; wf = true }
-  | Pstart _ -> none
-  | Pcfg { r; _ } -> { none with r = [ r ] }
-  | Pstat { r; _ } | Time { rd = r } | Tsmp { rd = r; _ } | Rdp { rd = r; _ } | Evt { rd = r; _ } -> { none with w = [ r ] }
+  | Pcfg { b = R r; _ } -> { none with r = [ r ] }
+  | Pcfg { b = I _; _ } -> none
+  | Pstat { r; _ } | Time { rd = r } | Rdp { rd = r; _ } | Evt { rd = r; _ } -> { none with w = [ r ] }
   | Sett { ra } | Sflg { ra; _ } -> { none with r = [ ra ] }
   | Addt { b = R rb; _ } -> { none with r = [ rb ] }
-  | Addt _ | Drv _ | Pabort _ | Jmp _ | Call _ | Ret | Done | Fail _ | On _ | Off _ -> none
+  | Inc _ -> { none with wf = true }
+  | Addt _ | At _ | Drv _ | Outc _ | Pabort _ | Jmp _ | Call _ | Ret | Done | Fail _ | On _ | Off _ -> none
   | B { cc; _ } -> { none with rf = cc <> Always }
   | Bi { ra; _ } -> { none with r = [ ra ] }
-  | Wait _ -> { none with wf = true }
+  | Dbnz { ra; _ } -> { none with r = [ ra ]; w = [ ra ] }
+  | Wait _ -> none
 
 (* ---------------- B: pairing and encoding ---------------- *)
 
@@ -463,55 +575,65 @@ let decode_b (w : int64) =
 let alu_name f =
   match f with
   | ADD -> "ADD" | ADDC -> "ADDC" | SUB -> "SUB" | SUBC -> "SUBC" | AND -> "AND" | OR -> "OR" | XOR -> "XOR" | ANDN -> "ANDN"
-  | SHL -> "SHL" | SHR -> "SHR" | CMP -> "CMP" | CMPC -> "CMPC" | MOV -> "MOV" | SEL -> "SEL" | SET -> "SET" | EXT -> "EXT"
-  | INS -> "INS" | BREV -> "BREV" | PAR -> "PAR"
+  | SHL -> "SHL" | SHR -> "SHR" | SAR -> "SAR" | CMP -> "CMP" | CMPC -> "CMPC" | TST -> "TST" | MOV -> "MOV" | SEL -> "SEL"
+  | SET -> "SET" | EXT -> "EXT" | INS -> "INS" | BREV -> "BREV" | PAR -> "PAR"
 
 let cc_name = function Always -> "" | Z -> "Z" | NZ -> "NZ" | C -> "C" | NC -> "NC" | N -> "N" | NP -> "NP" | P -> "P"
 let sb = function R r -> Printf.sprintf "r%d" r | I i -> Printf.sprintf "#%d" i
 let sn = function N n -> string_of_int n | Nr r -> Printf.sprintf "r%d" r
 
+let show_pf f =
+  String.concat ""
+    (List.filter_map
+       (fun (b, s) -> if b then Some (" " ^ s) else None)
+       [ (f.tx, "tx"); (f.keep, "keep"); (f.last, "last"); (f.rep, "rep"); (f.seg, "seg"); (f.mon, "mon"); (f.arb, "arb") ])
+
+let show_al = function Lsb -> "" | Msb -> " msb" | Raw -> " raw"
+
 let show (o : op) =
   let p = Printf.sprintf in
   match o with
   | Nop -> "NOP"
-  | Alu { f = (CMP | CMPC) as f; ra; b; _ } -> p "%s r%d, %s" (alu_name f) ra (sb b)
+  | Alu { f = (CMP | CMPC | TST) as f; ra; b; _ } -> p "%s r%d, %s" (alu_name f) ra (sb b)
   | Alu { f = (MOV | PAR) as f; rd; ra; _ } -> p "%s r%d, r%d" (alu_name f) rd ra
   | Alu { f = SET; rd; aux; _ } -> p "SET%s r%d" (cc_name (cc_of aux)) rd
   | Alu { f = (EXT | INS) as f; rd; ra; aux; _ } -> p "%s r%d, r%d, %d, %d" (alu_name f) rd ra (aux land 15) ((aux lsr 4) + 1)
   | Alu { f = BREV; rd; ra; aux; _ } -> p "BREV r%d, r%d, %d" rd ra ((aux land 15) + 1)
   | Alu { f; rd; ra; b; aux } -> p "%s r%d, r%d, %s%s" (alu_name f) rd ra (sb b) (if aux <> 0 then p " [%d]" aux else "")
   | Ldi { rd; imm } -> p "LDI r%d, #%d" rd imm
-  | Crc { rd; rb; n; lsb; hi; poly } -> p "CRC r%d, r%d, %d%s%s, poly%d" rd rb n (if lsb then " lsb" else "") (if hi then " hi" else "") poly
+  | Crc { rd; rb; n; lsb; hi; poly; wide } ->
+      p "CRC r%d%s, r%d, %d%s%s, poly%d" rd (if wide then p ":r%d" (rd + 1) else "") rb n (if lsb then " lsb" else "") (if hi then " hi" else "") poly
   | Ld { rd; off } -> p "LD r%d, [%d]" rd off
   | St { rd; off } -> p "ST r%d, [%d]" rd off
   | Ldx { rd; ra; off } -> p "LDX r%d, [r%d+%d]" rd ra off
+  | Stx { rd; ra; off } -> p "STX r%d, [r%d+%d]" rd ra off
   | Push { ch; rd; pair } -> p "PUSH%s ch%d, r%d" (if pair then "2" else "") ch rd
   | Pop { rd; ch; pair; nowait } -> p "POP%s%s r%d, ch%d" (if pair then "2" else "") (if nowait then "?" else "") rd ch
   | Chk { ch } -> p "CHK ch%d" ch
-  | Out { p = pt; r; n; fl } ->
-      p "OUT p%d, r%d, %s%s%s%s%s%s" pt r (sn n) (if fl.oe then "" else " noe") (if fl.mon then " mon" else "") (if fl.arb then " arb" else "")
-        (if fl.cap then " cap" else "") (if fl.last then " last" else "")
-  | In { r; p = pt; n } -> p "IN r%d, p%d, %s" r pt (sn n)
-  | Pstart { p = pt; mode; rs } -> p "PSTART p%d, %s" pt (match mode with 0 -> "now" | 1 -> "@T" | 2 -> p "watch%d" rs | _ -> "hunt")
-  | Pcfg { p = pt; field; r } -> p "PCFG p%d, %d, r%d" pt field r
-  | Pstat { r; p = pt; what } -> p "PSTAT r%d, p%d, %d" r pt what
+  | Out { p = pt; r; n; f; msb } -> p "OUT p%d, r%d, %s%s%s" pt r (sn n) (show_pf f) (if msb then " msb" else "")
+  | At { p = pt } -> p "AT p%d" pt
+  | In { r; p = pt; n; al } -> p "IN r%d, p%d, %s%s" r pt (sn n) (show_al al)
+  | Drv { p = pt; level } -> p "DRV p%d, %s" pt (match level with 0 -> "low" | 1 -> "high" | _ -> "rel")
+  | Pcfg { p = pt; reg; sub; b } -> p "PCFG p%d, %s, %s" pt (match reg with 0 -> "mode" | 1 -> "a" | 2 -> "b" | _ -> p "x%d" sub) (sb b)
+  | Pstat { r; p = pt } -> p "PSTAT r%d, p%d" r pt
   | Pabort { p = pt } -> p "PABORT p%d" pt
+  | Outc { p = pt; ch; n; f; msb } -> p "OUTC p%d, ch%d, %d%s%s" pt ch n (show_pf f) (if msb then " msb" else "")
+  | Inc { ch; p = pt; n; al } -> p "INC ch%d, p%d, %d%s" ch pt n (show_al al)
   | Time { rd } -> p "TIME r%d" rd
   | Sett { ra } -> p "SETT r%d" ra
-  | Addt { b; base } -> p "ADDT %s%s" (match base with 0 -> "T+" | 1 -> "now+" | _ -> "stamp+") (sb b)
-  | Drv { pin; level; at_t } -> p "DRV pin%d, %s%s" pin (match level with 0 -> "low" | 1 -> "high" | _ -> "rel") (if at_t then " @T" else "")
-  | Tsmp { rd; pin } -> p "TSMP r%d, pin%d" rd pin
-  | Rdp { rd; pin } -> p "RDP r%d, pin%d" rd pin
+  | Addt { b; base } -> p "ADDT %s%s" (match base with 0 -> "T+" | _ -> "now+") (sb b)
+  | Rdp { rd; p = pt } -> p "RDP r%d, p%d" rd pt
   | Evt { rd; src } -> p "EVT r%d, %d" rd src
   | Sflg { k; ra } -> p "SFLG %d, r%d" k ra
   | B { cc; target } -> p "B%s %d" (cc_name cc) target
   | Bi { kind; ra; imm; target } -> p "%s r%d, #%d, %d" (match kind with Beq -> "BEQI" | Bne -> "BNEI" | Bltu -> "BLTUI") ra imm target
+  | Dbnz { ra; target } -> p "DBNZ r%d, %d" ra target
   | Jmp { target } -> p "JMP %d" target
   | Call { target } -> p "CALL %d" target
   | Ret -> "RET"
   | Done -> "DONE"
   | Fail { e } -> p "FAIL #%d" e
-  | Wait { src0; src1 } -> p "WAIT %d, %d" src0 src1
+  | Wait { src0; src1; target } -> p "WAIT %d, %d, %d" src0 src1 target
   | On { entry; src; target } -> p "ON %d, %d, %d" entry src target
   | Off { mask } -> p "OFF %d" mask
 

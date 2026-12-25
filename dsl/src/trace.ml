@@ -39,7 +39,9 @@
    - Faults: any Fault in [got] is a divergence.
    - Pins, per pin: the same sequence of states (level/released). Timing
      per pin, with [tol p] = { edge; gap; start }: the first change within
-     [start] cycles of the reference's; an interval between two changes
+     [start] cycles of the reference's (a state both sides have at cycle 0,
+     an idle level set up before it, is the pin's initial state: the change
+     after it counts as the first); an interval between two changes
      that the reference has shorter than [gap] (inside a frame: the port
      times these) within [edge] cycles of the reference's; a longer one (a
      gap between frames: run lengths differ by target) may be anything >= 1.
@@ -199,7 +201,10 @@ let compare_pin ~timed ~tol p want got =
         else
           let bad =
             match (prev_w, prev_g) with
-            | None, _ | _, None -> if abs (tg - tw) > tol.start then Some (Printf.sprintf "first change within %d cycles" tol.start) else None
+            (* the first change, or the first after the state both sides
+               have at cycle 0 (an idle level set before cycle 0) *)
+            | None, _ | _, None | Some 0, Some 0 ->
+                if abs (tg - tw) > tol.start then Some (Printf.sprintf "first change within %d cycles" tol.start) else None
             | Some pw, Some pg ->
                 let dw = tw - pw and dg = tg - pg in
                 if dw < tol.gap && abs (dg - dw) > tol.edge then Some (Printf.sprintf "interval %d +- %d" dw tol.edge) else if dg < 1 then Some "a later change" else None

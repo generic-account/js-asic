@@ -7,11 +7,14 @@ type home = Reg of int | Page of int
 type t = {
   homes : ((int * int) * home) list; (* (IR reg id, 16-bit word k) -> where it lives *)
   chans : int list; (* the code's channel index i -> the IR chan_id *)
-  ports : (int list * int list * int option) list; (* the code's port k -> (tx pins, rx pins, clock pin), IR pin indexes *)
+  ports : (int list * int list * int option) list; (* the code's line k -> (tx pins, rx pins, clock pin), chip ports (Bisa.port_of_pin) *)
   tables : (int * int list) list; (* LDX tables: offset from [table_base], the words *)
+  nets : int list; (* the code's chip net k (PCFG mode csel, rnet) -> the chip port of the pin it carries *)
+  co : (int * int) list; (* clock-out: (clock pin's chip port, the data port whose ck_o drives it) *)
+  boot : (int * int * (int * int) list) list; (* per port: its first mode's idle bits (idle_lvl, idle_drv, od) and its clock-out ext register (number, value) *)
 }
 
 (* LDX table words: [table_base + off] (Barrel_lower.mux) *)
 let table_base = 0x200
 
-let empty = { homes = []; chans = []; ports = []; tables = [] }
+let empty = { homes = []; chans = []; ports = []; tables = []; nets = []; co = []; boot = [] }

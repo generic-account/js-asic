@@ -103,7 +103,8 @@ let succs p i =
   let next = [ i + 1 ] in
   match p.ops.(i) with
   | Jmp { target } | B { cc = Always; target } -> [ target_ix p target ]
-  | B { target; _ } | Bi { target; _ } -> next @ [ target_ix p target ]
+  | B { target; _ } | Bi { target; _ } | Dbnz { target; _ } -> next @ [ target_ix p target ]
+  | Wait { src1; target; _ } when src1 <> B.src_none -> next @ [ target_ix p target ]
   | Ret | Done | Fail _ -> []
   | _ -> next
 
@@ -304,10 +305,11 @@ let rename_reads (o : B.op) (f : int -> int) : B.op =
   | Crc c -> Crc { c with rb = f c.rb }
   | St s -> St { s with rd = f s.rd }
   | Ldx l -> Ldx { l with ra = f l.ra }
+  | Stx s -> Stx { rd = f s.rd; ra = f s.ra; off = s.off }
   | Push p -> Push { p with rd = f p.rd }
   | Out x -> Out { x with r = f x.r; n = (match x.n with Nr c -> Nr (f c) | n -> n) }
   | In x -> In { x with n = (match x.n with Nr c -> Nr (f c) | n -> n) }
-  | Pcfg x -> Pcfg { x with r = f x.r }
+  | Pcfg ({ b = R r; _ } as x) -> Pcfg { x with b = R (f r) }
   | Sett { ra } -> Sett { ra = f ra }
   | Sflg x -> Sflg { x with ra = f x.ra }
   | Addt ({ b = R rb; _ } as a) -> Addt { a with b = R (f rb) }

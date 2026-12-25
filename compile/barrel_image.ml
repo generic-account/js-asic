@@ -1,5 +1,5 @@
 (* The image builder: a board's (or combo's) compiled barrel instances
-   (barrel.ml) into the chip's program image (hw/src/bhost.ml, version 1),
+   (barrel.ml) into the chip's program image (hw/src/bhost.ml, version 2),
    with the check that it fits.
 
    One thread per instance, in the board's order. Code: one copy per
@@ -9,8 +9,12 @@
    the code's channel indexes become chip channels (PUSH, POP, CHK and the
    channel event sources), its CRC table indexes the chip's (equal (width,
    poly) entries merged), its LDX table offsets the copy's own tables, and
-   its pin numbers (DRV, TSMP, RDP: the IR's pin index) chip ports
-   (Bhost.port_of_phys). Data SRAM: the pages from word 0 (16-word pages, each thread
+   its chip nets (PCFGI mode csel, extended rnet) the image's (one net per
+   watched pin, shared by the threads). Port numbers are chip ports already
+   (one port per pin, Bisa.port_of_pin). Clock-out: each data port that
+   drives a clock pin gets a clock net, and the clock pin's driver takes
+   it. Boot: a program after the threads' code that sets every port's
+   idle level (and clock-out's clock idle) before cycle 0. Data SRAM: the pages from word 0 (16-word pages, each thread
    ceil(page/16) of them, zeroed), then the LDX tables, then the channel
    rings (a FIFO of w <= 8 bits whose code moves pairs is packed: two
    values a ring word; otherwise one value per 16 bits of w). Slot table:
@@ -74,7 +78,10 @@ let slot_table (want : (int * int) list) =
     (List.sort (fun (_, a) (_, b) -> compare b a) want);
   tbl
 
-let is_chan_src s = s >= 0x20 && s < 0x30
+(* the channel event sources (Bisa.src_chan): has data 24..31, has room 56..63 *)
+let chan_src s = if s >= 24 && s < 32 then Some (s - 24, 24) else if s >= 56 && s < 64 then Some (s - 56, 56) else None
+let pm_ck = Barrel_lower.Pm.ck
+let x_rnet = Barrel_lower.Pm.x_rnet
 
 let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy list) =
   let problems = ref [] and gaps = ref [] in
@@ -94,7 +101,30 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
         i
   in
   let next_ch = ref 0 in
-  let watches = ref 0 and tports = ref 0 and multi = ref 0 in
+  let watches = ref 0 in
+  (* chip nets: the chip port of the pin each carries *)
+  let nets = ref [] in
+  let net_of port =
+    match List.find_index (( = ) port) !nets with
+    | Some k -> k
+    | None ->
+        nets := !nets @ [ port ];
+        let k = List.length !nets - 1 in
+        if k >= Js_asic.Bchip.nets then problem "chip nets %d > %d" (k + 1) Js_asic.Bchip.nets;
+        k land 3
+  in
+  (* clock nets (data ports driving a clock pin) and pin drivers *)
+  let cknets = ref [] and pindrv = ref [] in
+  let ck_of dp =
+    match List.find_index (( = ) dp) !cknets with
+    | Some k -> k
+    | None ->
+        cknets := !cknets @ [ dp ];
+        let k = List.length !cknets - 1 in
+        if k >= Js_asic.Bchip.ck_nets then problem "clock nets %d > %d" (k + 1) Js_asic.Bchip.ck_nets;
+        k land 3
+  in
+  let boot = ref [] (* (port, mode idle bits, co ext) *) in
   let chans = ref [] (* chip ch, Ir.channel *) in
   let code = ref [] (* reversed blocks *) and pc = ref 0 in
   let shared = Hashtbl.create 8 (* process -> (entries, chip chans) *) in
@@ -134,20 +164,29 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
                   let crc_wide = Barrel.crc_wide_of r in
                   ignore crc_wide;
                   let ch c = match List.nth_opt chmap c with Some x -> x land 7 | None -> problem "%s: channel index %d unmapped" bi.name c; 0 in
-                  let src s = if is_chan_src s then 0x20 + (2 * ch ((s - 0x20) / 2)) + (s land 1) else s in
-                  let chip_pin p = match H.port_of_phys p with Some c -> c | None -> problem "%s: pin %s is the host SPI's" bi.name (Trace.pin_name p); 0 in
+                  let src s = match chan_src s with Some (c, b) -> b + ch c | None -> s in
+                  (* the code's nets -> the image's *)
+                  let netmap = List.map (fun port -> if port < 0 then (problem "%s: a net on a pin with no port" bi.name; 0) else net_of port) lay.nets in
+                  let net k = match List.nth_opt netmap k with Some g -> g | None -> k in
+                  let ident = List.for_all (fun (k, g) -> k = g) (List.mapi (fun k g -> (k, g)) netmap) in
                   let reloc k (o : B.op) : B.op =
                     let o = Barrel_code.retarget (fun t -> t + base) o in
                     match o with
                     | Push x -> Push { x with ch = ch x.ch }
                     | Pop x -> Pop { x with ch = ch x.ch }
                     | Chk { ch = c } -> Chk { ch = ch c }
-                    | Wait { src0; src1 } -> Wait { src0 = src src0; src1 = src src1 }
+                    | Outc x -> Outc { x with ch = ch x.ch }
+                    | Inc x -> Inc { x with ch = ch x.ch }
+                    | Wait x -> Wait { x with src0 = src x.src0; src1 = src x.src1 }
                     | On x -> On { x with src = src x.src }
                     | Evt x -> Evt { x with src = src x.src }
-                    | Drv x -> Drv { x with pin = chip_pin x.pin }
-                    | Tsmp x -> Tsmp { x with pin = chip_pin x.pin }
-                    | Rdp x -> Rdp { x with pin = chip_pin x.pin }
+                    | Pcfg ({ reg = 0; b = I v; _ } as x) when v land pm_ck <> 0 ->
+                        Pcfg { x with b = I ((v land lnot 0xC0) lor (net ((v lsr 6) land 3) lsl 6)) }
+                    | Pcfg ({ reg = 3; sub; b = I v; _ } as x) when sub = x_rnet && v land 1 = 1 ->
+                        Pcfg { x with b = I ((v land lnot 6) lor (net ((v lsr 1) land 3) lsl 1)) }
+                    | Pcfg { reg; sub; b = R _; _ } when (reg = 0 || (reg = 3 && sub = x_rnet)) && not ident ->
+                        problem "%s: a register-form PCFG of a net field (the image cannot renumber its nets)" bi.name;
+                        o
                     | Crc x -> Crc { x with poly = (match List.nth_opt r.polys x.poly with Some wp -> poly_of wp land 3 | None -> x.poly) }
                     | Ldx x when x.off >= Lay.table_base ->
                         table_fix := (base + k, tbase + (x.off - Lay.table_base)) :: !table_fix;
@@ -174,40 +213,53 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
                   { H.r_name = name; r_kind = (match k with Ir.Param -> H.Param | Result -> Result | Var -> Var); r_width = w; r_offs = offs })
                 (regs_of ii.process)
             in
-            let ports =
-              List.mapi
-                (fun k (tx, rx, ck) ->
-                  let ps = List.sort_uniq compare (tx @ rx @ Option.to_list ck) in
-                  let chip =
-                    List.filter_map
-                      (fun p ->
-                        match H.port_of_phys p with
-                        | Some c -> Some c
-                        | None ->
-                            problem "%s: pin %s is the host SPI's" bi.name (Trace.pin_name p);
-                            None)
-                      ps
-                  in
-                  (k, chip))
-                lay.ports
-            in
+            (* the thread's line k -> its chip ports (one port per pin) *)
+            let ports = List.mapi (fun k (tx, rx, ck) -> (k, List.filter (fun p -> p >= 0) (List.sort_uniq compare (tx @ rx @ Option.to_list ck)))) lay.ports in
+            (* clock-out: the clock pin takes the data port's clock net. The
+               pin driver is loaded by the host, not switched by the
+               thread, so a clock pin that two lines' data ports clock
+               (JTAG's tap and scan, QSPI's spi and quad) is a problem. *)
+            List.iter
+              (fun (cp, dp) ->
+                if cp >= Js_asic.Bchip.drive_pins then problem "%s: clock pin %s cannot be driven" bi.name (Trace.pin_name (H.phys_of_port cp))
+                else
+                  let v = 4 + ck_of dp in
+                  match List.assoc_opt cp !pindrv with
+                  | Some v' when v' <> v -> problem "%s: clock pin %s driven by two ports" bi.name (Trace.pin_name (H.phys_of_port cp))
+                  | Some _ -> ()
+                  | None -> pindrv := !pindrv @ [ (cp, v) ])
+              lay.co;
+            List.iter (fun (p, m, x) -> if not (List.mem_assoc p !boot) then boot := !boot @ [ (p, (m, x)) ]) lay.boot;
             List.iter
               (fun ((_ : Ir.pin), ph) ->
                 let i = match ph with Ir.Ui i -> i | Uo i -> 8 + i | Uio i -> 16 + i in
                 if H.port_of_phys i = None then problem "%s: pin %s is the host SPI's" bi.name (Trace.pin_name i))
               ii.pins;
             watches := !watches + r.watches;
-            tports := !tports + List.length ports;
-            multi := !multi + List.length (List.filter (fun (_, ps) -> List.length ps > 1) ports);
             let slots = match bi.slots_a with Some s -> s | None -> problem "%s: slots > 8" bi.name; 8 in
             Some (tid, ii, bi, r, entries, regs, ports, slots))
       members
   in
   let threads = List.filter_map Fun.id threads in
   if !next_ch > max_chans then problem "channels %d > %d" !next_ch max_chans;
-  if !tports > 0 then
-    gap "port binding: %d thread ports (%d over several pins), no thread -> chip port map in chip v1" !tports !multi;
   if !watches > 0 then gap "watch slots: %d named by condition, no configuration emitted" !watches;
+  (* the boot program: each port's idle (mode idle bits; clock-out's ext
+     register; a STOP puts the pin there), then DONE; run by the host
+     before cycle 0 (Bhost section 2) *)
+  let boot_ops =
+    List.concat_map
+      (fun (p, (m, x)) ->
+        (* the mode, the clock-out register, then STOP: the port's level and
+           drive go to the idle ones only at an item's end or a STOP *)
+        if m = 0 && x = [] then []
+        else
+          (if m <> 0 then [ B.Pcfg { p; reg = 0; sub = 0; b = I m } ] else [])
+          @ List.map (fun (k, v) -> B.Pcfg { p; reg = 3; sub = k; b = I v }) x
+          @ [ B.Pabort { p } ])
+      !boot
+  in
+  let boot_pc = if boot_ops = [] then None else Some !pc in
+  if boot_ops <> [] then code := Array.of_list (boot_ops @ [ B.Done ]) :: !code;
   let prog = Array.concat (List.rev !code) in
   if Array.length prog > prog_words then problem "program %d words > %d" (Array.length prog) prog_words;
   (* data: pages, tables, rings *)
@@ -280,7 +332,10 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
       threads = threads_img;
       chans = List.map (fun (_, _, _, _, c) -> c) rings;
       polys = !polys;
-      nets = [];
+      nets = !nets;
+      cknets = !cknets;
+      pindrv = !pindrv;
+      boot = boot_pc;
       gaps = !gaps;
     }
   in

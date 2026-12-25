@@ -1,20 +1,23 @@
 (* The barrel chip (bchip.ml) end to end in Cyclesim: the host talks over
-   the SPI pins only; programs are hand-assembled (Bdecode.Asm). *)
+   the SPI pins only; programs are Bisa ops, assembled by Bdecode.Asm
+   (labels; Bisa.encode_a). *)
 open! Base
 open Hardcaml
 module Engine = Js_asic.Barrel
-module B = Js_asic.Bchip
-module Sim = Cyclesim.With_interface (B.I) (B.O)
+module Chip = Js_asic.Bchip
+module Sim = Cyclesim.With_interface (Chip.I) (Chip.O)
 module Spi = Js_asic.Host_spi_model
 module A = Js_asic.Bdecode.Asm
-module Src = Js_asic.Bdecode.Src
+module B = Js_asic.Bisa
 module P = Js_asic.Tport
-module Pf = Js_asic.Bdecode.Pf
+
+(* port item flags *)
+let fl ?(tx = false) ?(keep = false) ?(last = false) ?(rep = false) () = { B.no_flags with tx; keep; last; rep }
 
 type t =
   { sim : Sim.t
-  ; i : Bits.t ref B.I.t
-  ; o : Bits.t ref B.O.t
+  ; i : Bits.t ref Chip.I.t
+  ; o : Bits.t ref Chip.O.t
   ; mutable cycles : int
   ; mutable loop : int -> int -> int (* uio_out -> uio_oe -> uio_in *)
   ; mutable host_ui : int (* ui[7:5]: the host SPI pins *)
@@ -27,7 +30,7 @@ type t =
 let value x = Bits.to_int !x
 
 let create () =
-  let sim = Sim.create ~config:Cyclesim.Config.trace_all B.create in
+  let sim = Sim.create ~config:Cyclesim.Config.trace_all Chip.create in
   let t =
     { sim
     ; i = Cyclesim.inputs sim
@@ -177,7 +180,7 @@ let%expect_test "two programs over SPI, then the slot table" =
       ; ldi 2 0x0020
       ; ldi 3 0x0002
       ; add 0 0 2
-      ; alu Js_asic.Bdecode.Op.addc 1 1 3
+      ; alu B.ADDC 1 1 3
       ; xori 4 0 0x00ff
       ; ext 5 4 ~pos:4 ~len:4
       ; st 0 0
@@ -281,14 +284,14 @@ let%expect_test "CRC-32 check value, CRC-16 in nibbles" =
   let msg = List.map (String.to_list "123456789") ~f:Char.to_int in
   let crc32 =
     A.[ ldi 0 0xffff; ldi 1 0xffff ]
-    @ List.concat_map msg ~f:(fun c -> A.[ ldi 2 c; crc ~lsb:true ~poly:0 0 2 ])
+    @ List.concat_map msg ~f:(fun c -> A.[ ldi 2 c; crc ~wide:true ~lsb:true ~poly:0 0 2 ])
     @ A.[ xori 0 0 0xffff; xori 1 1 0xffff; st 0 0; st 1 1; done_ ]
   in
-  (* CRC-16/CCITT-FALSE, MSB first, the state in the high half (r3) *)
+  (* CRC-16/CCITT-FALSE, MSB first, narrow: the state in r3 alone *)
   let crc16 =
     A.[ ldi 2 0; ldi 3 0xffff ]
     @ List.concat_map msg ~f:(fun c ->
-      A.[ ldi 4 c; crc ~n:4 ~poly:1 2 4; shli 4 4 4; crc ~n:4 ~poly:1 2 4 ])
+      A.[ ldi 4 c; crc ~n:4 ~poly:1 3 4; shli 4 4 4; crc ~n:4 ~poly:1 3 4 ])
     @ A.[ st 3 2; done_ ]
   in
   load t ~org:0 crc32;
@@ -310,7 +313,11 @@ let mode_bits l = List.fold l ~init:0 ~f:(fun acc k -> acc lor (1 lsl k))
 
 (* configure port p (mode, a, b) through r1, then STOP: the pin takes its
    idle level and drive *)
-let port_cfg pt ~mode ~a ~b =
+let port_cfg ?(imm = false) pt ~mode ~a ~b =
+  if imm
+  then
+    [ A.pcfgi pt P.r_a a; A.pcfgi pt P.r_b b; A.pcfgi pt P.r_mode (mode_bits mode); A.pabort pt ]
+  else
   [ A.ldi 1 a
   ; A.pcfg pt P.r_a 1
   ; A.ldi 1 b
@@ -347,7 +354,8 @@ let edges t ~bit ~c0 ~lo ~hi =
 
 let bits_lsb v n = List.init n ~f:(fun k -> (v lsr k) land 1)
 
-let%expect_test "UART transmit at T, loopback receive (chars), cycle-exact" =
+let uart_loopback ~imm () =
+  let port_cfg = port_cfg ~imm in
   let t = create () in
   (* uio2 (port 2) drives uio3 (port 3); released pads read 1 *)
   t.loop <- (fun out oe -> if oe land 4 <> 0 then (0xff land lnot 8) lor (((out lsr 2) land 1) lsl 3) else 0xff);
@@ -371,10 +379,11 @@ let%expect_test "UART transmit at T, loopback receive (chars), cycle-exact" =
         ; pop 2 1
         ; shli 2 2 1
         ; ori 2 2 0x200
-        ; out ~flags:(Pf.tx lor Pf.last) 2 2 10
+        ; out ~f:(fl ~tx:true ~last:true ()) 2 2 10
         ; subi 5 5 1
         ; bnz "next"
-        ; pcfg 2 P.r_mode 1 (* blocks while busy: waits for the end *)
+        ; (if imm then pcfgi 2 P.r_mode (mode_bits [ P.m_idle_lvl; P.m_idle_drv ]) else pcfg 2 P.r_mode 1)
+          (* blocks while busy: waits for the end *)
         ; pstat 3 2
         ; st 3 1
         ; done_
@@ -382,15 +391,14 @@ let%expect_test "UART transmit at T, loopback receive (chars), cycle-exact" =
   in
   (* thread 1: RX on port 3: a repeating 10-bit receive word started by
      each seen fall (es), read in the middle of each bit (a = P / 2); the
-     word is in q[15:6] *)
+     word is in q[15:6]; IN aligns it *)
   let rx =
     port_cfg 3 ~mode:[ P.m_es; P.m_efall ] ~a:(p / 2) ~b:(p / 2)
     @ A.
         [ ldi 5 nbytes
-        ; pstart ~flags:Pf.rep 3 10
+        ; out ~f:(fl ~keep:true ~rep:true ()) 3 0 10
         ; label "next"
-        ; in_ 3 3
-        ; shri 3 3 6
+        ; in_ 3 3 10
         ; push 0 3
         ; subi 5 5 1
         ; bnz "next"
@@ -424,7 +432,23 @@ let%expect_test "UART transmit at T, loopback receive (chars), cycle-exact" =
   Stdio.printf "tx edges from T: %s\n" (edges t ~bit:2 ~c0:c_t ~lo:(c_t - 100) ~hi);
   let n = count t 0 in
   Stdio.printf "received %d: %s (sent %s)\n" n (hex (pop t 0 n)) (hex words);
-  Stdio.printf "status tx %02x rx %02x\n" (List.hd_exn (mem t 17 1)) (List.hd_exn (mem t 32 1));
+  Stdio.printf "status tx %02x rx %02x\n" (List.hd_exn (mem t 17 1)) (List.hd_exn (mem t 32 1))
+;;
+
+let%expect_test "UART transmit at T, loopback receive (chars), cycle-exact" =
+  uart_loopback ~imm:false ();
+  [%expect {|
+    tx pin exact, cycles T-100..T+849
+    tx oe exact, cycles T-100..T+849
+    tx edges from T: +0 +16 +32 +48 +64 +80 +96 +112 +128 +144 +160 +176 +208 +256 +272 +288 +320 +464 +480 +496 +640 +688 +752 +784
+    received 5: 02aa 0346 0200 03fe 0278 (sent 02aa 0346 0200 03fe 0278)
+    status tx 10 rx 50
+    |}]
+;;
+
+(* the same, every port configured by PCFGI (immediates) *)
+let%expect_test "UART loopback, ports configured by PCFGI" =
+  uart_loopback ~imm:true ();
   [%expect {|
     tx pin exact, cycles T-100..T+849
     tx oe exact, cycles T-100..T+849
@@ -462,11 +486,11 @@ let%expect_test "Manchester transmit, 3 cycles a half bit (10BASE-T style), a th
         ; subi 5 5 1
         ; label "loop"
         ; pop 2 0
-        ; out ~flags:Pf.tx 4 2 16
+        ; out ~f:(fl ~tx:true ()) 4 2 16
         ; subi 5 5 1
         ; bnz "loop"
         ; pop 2 0
-        ; out ~flags:(Pf.tx lor Pf.last) 4 2 16
+        ; out ~f:(fl ~tx:true ~last:true ()) 4 2 16
         ; pcfg 4 P.r_mode 1
         ; pstat 3 4
         ; st 3 1
@@ -504,11 +528,9 @@ let%expect_test "clocked_by receive (SPI target, mode 0) from pins: ui0 sck, ui1
     port_cfg 16 ~mode:[ P.m_ck; P.m_erise ] ~a:0 ~b:1
     @ A.
         [ ldi 5 3
-        ; pstart ~flags:Pf.rep 16 8
+        ; out ~f:(fl ~keep:true ~rep:true ()) 16 0 8
         ; label "next"
-        ; in_ 3 16
-        ; shri 3 3 8
-        ; brev 3 3 8 (* SPI is MSB first *)
+        ; in_ ~al:B.Msb 3 16 8 (* SPI is MSB first *)
         ; push 0 3
         ; subi 5 5 1
         ; bnz "next"
@@ -561,12 +583,12 @@ let%expect_test "an item refused in W replays (no lost item)" =
       @ A.
           [ ldi 2 0b01
           ; ldi 3 0b10
-          ; out ~flags:(Pf.tx lor Pf.keep) 5 2 2
-          ; out ~flags:(Pf.tx lor Pf.keep lor Pf.last) 5 3 2
+          ; out ~f:(fl ~tx:true ~keep:true ()) 5 2 2
+          ; out ~f:(fl ~tx:true ~keep:true ~last:true ()) 5 3 2
           ; done_
           ]
     in
-    let take = A.[ label "l"; in_ 4 5; shri 4 4 14; push 0 4; b "l" ] in
+    let take = A.[ label "l"; in_ ~al:B.Raw 4 5 16; shri 4 4 14; push 0 4; b "l" ] in
     load t ~org:0 send;
     load t ~org:0x40 take;
     slots t [ 0; -1; -1; -1; 1; -1; -1; -1 ];
@@ -592,7 +614,7 @@ let%expect_test "WAIT on T and an ~on vector" =
       [ time 0
       ; addi 1 0 200
       ; sett 1
-      ; wait Src.t
+      ; wait B.src_t
       ; time 2
       ; sub 2 2 1
       ; st 2 0
@@ -600,7 +622,7 @@ let%expect_test "WAIT on T and an ~on vector" =
       ; time 0
       ; addi 0 0 300
       ; sett 0
-      ; on 1 Src.t "handler"
+      ; on 1 B.src_t "handler"
       ; label "spin"
       ; addi 3 3 1
       ; b "spin"
@@ -747,11 +769,7 @@ let rand_op rng ~lbl =
     let d = r ()
     and a = r ()
     and b = r () in
-    let op =
-      List.nth_exn
-        Js_asic.Bdecode.Op.[ add; addc; sub; subc; and_; or_; xor; andn; shl; shr; sar; sel ]
-        (n 12)
-    in
+    let op = List.nth_exn B.[ ADD; ADDC; SUB; SUBC; AND; OR; XOR; ANDN; SHL; SHR; SAR; SEL ] (n 12) in
     A.alu op d a b, fact ~src:[ a; b ] ~dst:[ d ] ()
   | 2 ->
     let d = r ()
@@ -773,8 +791,10 @@ let rand_op rng ~lbl =
   | 8 | 9 ->
     let p = 2 * n 3
     and b = r () in
-    ( A.crc ~n:(1 + n 8) ~lsb:(n 2 = 0) ~hi:(n 2 = 0) ~poly:(n 4) p b
-    , fact ~src:[ p; p + 1; b ] ~dst:[ p; p + 1 ] ~late:true () )
+    let wide = n 2 = 0 in
+    let acc = if wide then [ p; p + 1 ] else [ p ] in
+    ( A.crc ~n:(1 + n 8) ~lsb:(n 2 = 0) ~hi:(n 2 = 0) ~poly:(n 4) ~wide p b
+    , fact ~src:(b :: acc) ~dst:acc ~late:true () )
   | 10 ->
     let d = r ()
     and a = r () in
@@ -794,7 +814,7 @@ let rand_op rng ~lbl =
   | 14 ->
     let a = r () in
     (if n 2 = 0 then A.beqi else A.bnei) a (n 4) lbl, fact ~src:[ a ] ~ctrl:true ()
-  | 15 -> A.b ~cc:(n 8) lbl, fact ~ctrl:true ()
+  | 15 -> A.b ~cc:(B.cc_of (n 8)) lbl, fact ~ctrl:true ()
   | 16 -> A.nop, fact ()
   | 17 -> A.chk (n 8), fact ~port_user:true ()
   | 18 ->
@@ -897,18 +917,18 @@ let%expect_test "random programs: the same results on A, B, C; every issue as th
   done;
   [%test_pred: int] (fun n -> n > 1000) !issues;
   [%expect {|
-    seed  1: 3 threads, pages 43f2cf39f28672aa7c5fe9c7aa5f476c
-    seed  2: 2 threads, pages e3e920406732e2f7249c6e36b3d34e0b
-    seed  3: 4 threads, pages 98601c0a9723769702602a2f61f06d2f
-    seed  4: 1 threads, pages e3e15ee18c64d283f059eaf2e3278a5b
-    seed  5: 4 threads, pages 955bb24a592b558418385aae2eb8a41e
-    seed  6: 1 threads, pages faa61e110aaeaaee6dd1a7ca3f21b326
-    seed  7: 4 threads, pages 16571a042402c2e6bf2c37b62b0b2240
-    seed  8: 1 threads, pages c4a5729d3233ba2c4235503a0c138ef0
-    seed  9: 1 threads, pages 1447029d3b1d7ea34c2c8d6a95af8792
-    seed 10: 4 threads, pages f0044b78c06cc9cf41f16f86d866ad2b
-    seed 11: 3 threads, pages b3c0f3a1a597e2b9d207273ca5063f11
-    seed 12: 3 threads, pages 266a813f12ee5c28f1c2f2ae04b08bf4
+    seed  1: 3 threads, pages 8bab1a5a0a318cd5eb2cf30a7b50213b
+    seed  2: 2 threads, pages 07965b3a3e04cb4765e917acb51206b1
+    seed  3: 4 threads, pages 7fa187dfba58166325c93670a4ced86e
+    seed  4: 1 threads, pages 29f68268b704c50c0cdb20c7cac87504
+    seed  5: 4 threads, pages 60b48e179c8cea138105e944e0084401
+    seed  6: 1 threads, pages 1a87bf6edec06958a98d994b5e49d5f1
+    seed  7: 4 threads, pages bb5d0b0403784f4458f8e6928adde1ed
+    seed  8: 1 threads, pages 5d1759c9913f6d9aad02587707f046a9
+    seed  9: 1 threads, pages 278544fc2eb18dc99824793e1135e3f6
+    seed 10: 4 threads, pages 8fa6c35b2f4cfe630133d44c25795f1e
+    seed 11: 3 threads, pages 9fc86f98fd39161c4842c129772e9844
+    seed 12: 3 threads, pages cdfcf646842168f31e88b5ba9d6bb054
     |}]
 ;;
 
@@ -947,7 +967,12 @@ let%expect_test "8 slots: independent code issues every cycle (B, C); dependent 
   check "load to store" A.[ ld 1 0; st 1 1 ] [ v 4 3 2 ];
   check "load over one" A.[ ld 1 0; nop; addi 2 1 1 ] (v [ 4; 4 ] [ 1; 2 ] [ 1; 1 ]);
   check "CRC chain" A.[ crc 0 4; crc 0 4; crc 0 5 ] (rep 2 (v 4 3 2));
-  check "CRC pair half" A.[ crc 2 4; mov 5 3 ] [ v 4 3 2 ];
+  check "CRC pair half" A.[ crc ~wide:true 2 4; mov 5 3 ] [ v 4 3 2 ];
+  check "narrow CRC: rd alone" A.[ crc 2 4; mov 5 3 ] [ v 4 1 1 ];
+  (* PCFGI's reg field (25:24) and port (22:18) hold no register; OUTC's
+     r field is its channel: no RAW on r6 / r7 / r0 *)
+  check "PCFGI reads no register" A.[ ldi 6 1; ldi 7 1; ldi 4 1; pcfgi 16 3 0x55 ] (v [ 4; 4; 4 ] [ 1; 1; 1 ] [ 1; 1; 1 ]);
+  check "PCFG reads its register" A.[ ldi 3 1; pcfg 16 1 3 ] [ v 4 3 1 ];
   check "branch untaken, taken" A.[ ldi 1 1; nop; nop; bnei 1 1 "x"; beqi 1 1 "x"; label "x"; nop ]
     (v [ 4; 4; 4; 4; 4 ] [ 1; 1; 1; 3; 3 ] [ 1; 1; 1; 3; 3 ]);
   check "ADDT" A.[ addt 5; nop; nop ] (v [ 4; 4 ] [ 3; 1 ] [ 3; 1 ]);
@@ -963,4 +988,343 @@ let%expect_test "fewer slots: each issue rounds up to the thread's next slot" =
   g [ 0; 1; 2 ] (List.init 7 ~f:(fun k -> A.ldi k k)) (v [ 8; 8; 8; 8; 8; 8 ] [ 1; 1; 6; 1; 1; 6 ] [ 1; 1; 6; 1; 1; 6 ]);
   g [ 0; 1; 2 ] (List.init 4 ~f:(fun _ -> A.add 1 1 1)) (v [ 8; 8; 8 ] [ 8; 8; 8 ] [ 1; 1; 6 ]);
   [%expect {| |}]
+
+(* ---------------- ISA A rev 2 (bisa.ml): encoding and new ops ---------------- *)
+
+(* every op form survives encode_a / decode_a *)
+let%expect_test "Bisa encode_a / decode_a round trip, every op form" =
+  let f = { B.tx = true; keep = false; last = true; rep = false; seg = true; mon = false; arb = true } in
+  let ops =
+    List.concat_map B.alu_ops ~f:(fun g ->
+      [ B.Alu { f = g; rd = 3; ra = 5; b = B.R 6; aux = 0x9a }; B.Alu { f = g; rd = 7; ra = 1; b = B.I 0xbeef; aux = 0 } ])
+    @ B.
+        [ Nop
+        ; Ldi { rd = 2; imm = 0xffff }
+        ; Crc { rd = 4; rb = 1; n = 5; lsb = true; hi = true; poly = 3; wide = true }
+        ; Crc { rd = 3; rb = 7; n = 8; lsb = false; hi = false; poly = 1; wide = false }
+        ; Ld { rd = 1; off = 1000 }
+        ; St { rd = 2; off = 7 }
+        ; Ldx { rd = 3; ra = 4; off = 12 }
+        ; Stx { rd = 5; ra = 6; off = 0x3ff }
+        ; Push { ch = 7; rd = 1; pair = true }
+        ; Pop { rd = 2; ch = 3; pair = false; nowait = true }
+        ; Pop { rd = 2; ch = 3; pair = true; nowait = false }
+        ; Chk { ch = 5 }
+        ; Out { p = 19; r = 3; n = N 16; f; msb = true }
+        ; Out { p = 0; r = 7; n = Nr 6; f = no_flags; msb = false }
+        ; At { p = 12 }
+        ; In { r = 1; p = 8; n = N 1; al = Lsb }
+        ; In { r = 1; p = 8; n = Nr 2; al = Msb }
+        ; In { r = 1; p = 8; n = N 9; al = Raw }
+        ; Drv { p = 3; level = 2 }
+        ; Pcfg { p = 4; reg = 3; sub = 0x55; b = R 6 }
+        ; Pcfg { p = 4; reg = 3; sub = 1; b = I 0xbeef }
+        ; Pcfg { p = 19; reg = 1; sub = 0; b = I 7 }
+        ; Pstat { r = 5; p = 18 }
+        ; Pabort { p = 9 }
+        ; Outc { p = 2; ch = 6; n = 12; f; msb = true }
+        ; Inc { ch = 1; p = 17; n = 3; al = Msb }
+        ; Time { rd = 4 }
+        ; Sett { ra = 3 }
+        ; Addt { b = R 5; base = 1 }
+        ; Addt { b = I 1234; base = 0 }
+        ; Rdp { rd = 2; p = 15 }
+        ; Evt { rd = 1; src = 127 }
+        ; Sflg { k = 3; ra = 2 }
+        ; B { cc = NP; target = 4095 }
+        ; B { cc = Always; target = 1 }
+        ; Bi { kind = Bltu; ra = 3; imm = 200; target = 77 }
+        ; Bi { kind = Beq; ra = 0; imm = 0; target = 0 }
+        ; Bi { kind = Bne; ra = 7; imm = 255; target = 9 }
+        ; Dbnz { ra = 6; target = 300 }
+        ; Jmp { target = 5 }
+        ; Call { target = 6 }
+        ; Ret
+        ; Done
+        ; Fail { e = 0xa5 }
+        ; Wait { src0 = src_t; src1 = src_none; target = 0 }
+        ; Wait { src0 = src_port 3 1; src1 = src_chan 2 1; target = 999 }
+        ; On { entry = 3; src = src_pin_low 4; target = 42 }
+        ; Off { mask = 9 }
+        ]
+  in
+  let bad = List.filter ops ~f:(fun o -> not (Poly.equal (B.decode_a (B.encode_a o)) o)) in
+  Stdio.printf "%d forms, %d bad\n" (List.length ops) (List.length bad);
+  List.iter bad ~f:(fun o -> Stdio.printf "  %s -> %s\n" (B.show o) (B.show (B.decode_a (B.encode_a o))));
+  [%expect {| 90 forms, 0 bad |}]
+;;
+
+let rows l =
+  List.iteri (List.chunks_of l ~length:8) ~f:(fun k r -> Stdio.printf "%2d: %s\n" (8 * k) (hex r))
+;;
+
+(* run [prog] on thread 0 (one slot) and dump [n] words of page 0 *)
+let run_prog ?(setup = fun _ -> ()) prog n =
+  let t = create () in
+  setup t;
+  load t ~org:0 prog;
+  slots t [ 0; -1; -1; -1; -1; -1; -1; -1 ];
+  start t 0 0;
+  ignore (wait_done t 0 : int);
+  t, mem t 0 n
+;;
+
+let%expect_test "ALU: shift carry, borrow, PAR, SEL, SET, chains, EXT INS BREV TST, EVT" =
+  let prog =
+    A.
+      [ ldi 0 0x8001
+      ; shli 1 0 1 (* 0002, C = 1 *)
+      ; set B.C 2
+      ; alui B.SHR 3 0 4 (* 0800, C = bit 3 = 0 *)
+      ; set B.C 4
+      ; alui B.SAR 5 0 1 (* c000, C = 1 *)
+      ; set B.C 6
+      ; st 1 0; st 2 1; st 3 2; st 4 3; st 5 4; st 6 5
+      ; shli 1 0 0 (* by 0: 8001, C = 0, N = 1 *)
+      ; set B.C 2
+      ; set B.N 3
+      ; ldi 4 3
+      ; alu B.SHL 5 0 4 (* by r4 = 3: 0008 *)
+      ; st 1 6; st 2 7; st 3 8; st 5 9
+      ; ldi 1 1
+      ; ldi 2 2
+      ; sub 3 1 2 (* ffff, C = borrow = 1, N = 1, Z = 0 *)
+      ; set B.C 4
+      ; set B.N 5
+      ; set B.Z 6
+      ; sub 7 2 1 (* 1, C = 0 *)
+      ; set B.C 0
+      ; st 3 10; st 4 11; st 5 12; st 6 13; st 7 14; st 0 15
+      ; ldi 0 0x8001
+      ; par 1 0 (* 0, Z = 1 *)
+      ; set B.Z 2
+      ; ldi 3 7
+      ; par 4 3 (* 1, Z = 0 *)
+      ; set B.Z 5
+      ; st 1 16; st 2 17; st 4 18; st 5 19
+      ; ldi 0 0x1111
+      ; ldi 1 0x2222
+      ; cmpi 0 0x1111 (* Z = 1, C = 0 *)
+      ; sel 2 0 1
+      ; sel ~on_c:true 3 0 1
+      ; cmpi 0 0x2000 (* Z = 0, C = 1 *)
+      ; sel 4 0 1
+      ; sel ~on_c:true 5 0 1
+      ; st 2 20; st 3 21; st 4 22; st 5 23
+      ; ldi 0 0xffff
+      ; ldi 1 1
+      ; ldi 2 1
+      ; ldi 3 0
+      ; add 0 0 2 (* 0, C = 1, Z = 1 *)
+      ; alu B.ADDC 1 1 3 (* 2, Z = 1 & 0 *)
+      ; set B.Z 4
+      ; cmp 0 0
+      ; alu B.CMPC 0 1 1 (* Z = 1 & 1 *)
+      ; set B.Z 5
+      ; ldi 6 0
+      ; cmp 6 6
+      ; alu B.CMPC 0 1 6 (* Z = 1 & 0 *)
+      ; set B.Z 7
+      ; st 0 24; st 1 25; st 4 26; st 5 27; st 7 28
+      ; ldi 0 0
+      ; ldi 1 1
+      ; ldi 2 1
+      ; ldi 3 0
+      ; sub 0 0 2 (* ffff, borrow *)
+      ; alu B.SUBC 1 1 3 (* 1 - 0 - 1 = 0 *)
+      ; st 0 29; st 1 30
+      ; ldi 0 0xabcd
+      ; ext 1 0 ~pos:4 ~len:8 (* bc *)
+      ; ldi 2 0xffff
+      ; ldi 3 0
+      ; ins 2 3 ~pos:4 ~len:4 (* ff0f *)
+      ; ldi 3 5
+      ; ins 0 3 ~pos:12 ~len:4 (* 5bcd *)
+      ; brev 4 1 8 (* 3d *)
+      ; alui B.TST 0 1 3 (* bc & 3 = 0: Z *)
+      ; set B.Z 5
+      ; ldi 6 0
+      ; ins 6 3 ~pos:14 ~len:4 (* 4000 *)
+      ; st 1 31; st 2 32; st 0 33; st 4 34; st 5 35; st 6 36
+      ; evt 0 B.src_always
+      ; evt 1 B.src_none
+      ; mov 2 0
+      ; st 0 37; st 1 38; st 2 39
+      ; done_
+      ]
+  in
+  let _, m = run_prog prog 40 in
+  rows m;
+  [%expect {|
+     0: 0002 0001 0800 0000 c000 0001 8001 0000
+     8: 0001 0008 ffff 0001 0001 0000 0001 0000
+    16: 0000 0001 0001 0000 1111 2222 2222 1111
+    24: 0000 0002 0000 0001 0000 ffff 0000 00bc
+    32: ff0f 5bcd 003d 0001 4000 0001 0000 0001
+    |}]
+;;
+
+let%expect_test "DBNZ loop, WAIT target, ADDT now, POP nowait, RDP" =
+  let prog =
+    A.
+      [ ldi 0 5
+      ; ldi 1 0
+      ; label "loop"
+      ; addi 1 1 3
+      ; dbnz 0 "loop"
+      ; st 1 0 (* 15 *)
+      ; st 0 1 (* 0 *)
+      ; ldi 2 0
+      ; wait ~src1:B.src_always ~l:"jumped" B.src_none
+      ; ldi 2 0xbad
+      ; label "jumped"
+      ; wait ~src1:B.src_always ~l:"bad" B.src_always (* src0: go on *)
+      ; addi 2 2 1
+      ; st 2 2 (* 1 *)
+      ; time 1
+      ; addt ~now:true 200
+      ; wait B.src_t
+      ; time 2
+      ; sub 3 2 1
+      ; st 3 3 (* 8 + 200 + 8 *)
+      ; pop ~nowait:true 4 0 (* the host's word, P = 0 *)
+      ; set B.P 5
+      ; pop ~nowait:true 6 0 (* empty: 0, P = 1 *)
+      ; set B.P 7
+      ; st 4 4; st 5 5; st 6 6; st 7 7
+      ; rdp 0 15 (* ui0 *)
+      ; rdp 1 16 (* ui1 *)
+      ; st 0 8; st 1 9
+      ; done_
+      ; label "bad"
+      ; fail 1
+      ]
+  in
+  let setup t =
+    chan t 0 ~base:0x100 ~size:4;
+    push t 0 [ 0x1234 ];
+    t.ext_ui <- (fun _ -> 0b01)
+  in
+  let _, m = run_prog ~setup prog 10 in
+  rows m;
+  [%expect {|
+     0: 000f 0000 0001 00d8 1234 0000 0000 0001
+     8: 0001 0000
+    |}]
+;;
+
+let%expect_test "CRC narrow / wide, msb / lsb: check values of 123456789" =
+  let t = create () in
+  (* poly entries, MSB-aligned: 0 CRC-32, 1 CCITT, 2 CRC-16 (ARC) *)
+  write t 0x3050 (le32 0x04C11DB7 @ le32 0x10210000 @ le32 0x80050000);
+  let msg = List.map (String.to_list "123456789") ~f:Char.to_int in
+  let run init per fin = A.(init @ List.concat_map msg ~f:(fun c -> ldi 7 c :: per) @ fin @ [ done_ ]) in
+  (* CRC-32/BZIP2: wide, msb, init and xorout ffffffff *)
+  let bzip2 =
+    run A.[ ldi 0 0xffff; ldi 1 0xffff ] A.[ crc ~wide:true ~poly:0 0 7 ] A.[ xori 0 0 0xffff; xori 1 1 0xffff; st 0 0; st 1 1 ]
+  in
+  (* CRC-16/ARC: narrow, lsb (reflected), init 0 *)
+  let arc = run A.[ ldi 3 0 ] A.[ crc ~lsb:true ~poly:2 3 7 ] A.[ st 3 2 ] in
+  (* CRC-16/XMODEM in 3 + 5 bits of the high byte: narrow, msb, init 0 *)
+  let xmodem =
+    run A.[ ldi 5 0 ] A.[ shli 7 7 8; crc ~n:3 ~hi:true ~poly:1 5 7; shli 7 7 3; crc ~n:5 ~hi:true ~poly:1 5 7 ] A.[ st 5 3 ]
+  in
+  load t ~org:0 bzip2;
+  load t ~org:0x80 arc;
+  load t ~org:0x100 xmodem;
+  slots t [ 0; 1; 2; -1; 0; 1; 2; -1 ];
+  start t 0 0;
+  start t 1 0x80;
+  start t 2 0x100;
+  List.iter [ 0; 1; 2 ] ~f:(fun k -> ignore (wait_done t k : int));
+  (match mem t 0 4 with
+   | [ lo; hi; a; x ] -> Stdio.printf "bzip2 %04x%04x arc %04x xmodem %04x\n" hi lo a x
+   | _ -> assert false);
+  [%expect {| bzip2 fc891918 arc bb3d xmodem 31c3 |}]
+;;
+
+(* uio5 loops back to itself (TX with readback: a keep word returns the
+   bits read; the read point a = 4 is past the pad synchroniser). OUTC sends channel 1's words, INC puts the read-back words
+   into channel 0; then OUT / IN with n from a register; alignments. *)
+let%expect_test "OUTC / INC round trip through a channel and a port; IN lsb / msb / raw, OUT msb, nr" =
+  let t = create () in
+  t.loop <- (fun out oe -> out land oe lor (lnot oe land 0xff));
+  chan t 0 ~base:0x100 ~size:32;
+  chan t 1 ~base:0x140 ~size:32;
+  let words = [ 0xa5; 0x13; 0xf0 ] in
+  let rb = fl ~tx:true ~keep:true () in
+  let pass k (msb, al) =
+    let l = "l" ^ Int.to_string k in
+    A.[ ldi 5 3; label l; outc ~f:rb ~msb 5 1 8; inc ~al 0 5 8; dbnz 5 l ]
+  in
+  let prog =
+    port_cfg 5 ~mode:[ P.m_idle_lvl; P.m_idle_drv ] ~a:4 ~b:4
+    @ List.concat_mapi [ false, B.Lsb; true, B.Lsb; false, B.Msb; true, B.Msb ] ~f:pass
+    @ A.
+        [ ldi 6 6
+        ; ldi 2 0x2c
+        ; out ~f:rb ~msb:true ~nr:6 5 2 0
+        ; in_ ~nr:6 3 5 0 (* lsb: 101100 sent MSB first, read LSB first: 001101 *)
+        ; out ~f:rb ~nr:6 5 2 0
+        ; in_ ~al:B.Msb ~nr:6 4 5 0 (* 101100 reversed *)
+        ; out ~f:rb 5 2 6
+        ; in_ ~al:B.Raw 6 5 6 (* q[15:10] *)
+        ; push 0 3
+        ; push 0 4
+        ; push 0 6
+        ; done_
+        ]
+  in
+  load t ~org:0 prog;
+  slots t [ 0; -1; -1; -1; 0; -1; -1; -1 ];
+  push t 1 (List.concat (List.init 4 ~f:(fun _ -> words)));
+  start t 0 0;
+  ignore (wait_done t 0 : int);
+  let k = count t 0 in
+  let got = pop t 0 k in
+  rows got;
+  Stdio.printf "left in ch1: %d\n" (count t 1);
+  [%expect {|
+     0: 00a5 0013 00f0 00a5 00c8 000f 00a5 00c8
+     8: 000f 00a5 0013 00f0 000d 000d b000
+    left in ch1: 0
+    |}]
+;;
+
+(* the replay test with OUTC: the refused item's popped word is kept (the
+   stash) and sent by the replayed OUTC, nothing lost or duplicated *)
+let%expect_test "OUTC refused in W replays from the stash (no lost word)" =
+  List.iter [ 4; 5; 6 ] ~f:(fun a ->
+    let t = create () in
+    chan t 0 ~base:0x100 ~size:16;
+    chan t 1 ~base:0x140 ~size:16;
+    push t 1 [ 0b01; 0b10; 0b11 ];
+    let replays = ref 0 in
+    let node = Option.value_exn (Cyclesim.lookup_node_by_name t.sim "port_replay") in
+    t.loop <- (fun out oe -> out land oe lor (lnot oe land 0xff));
+    t.probe <- (fun () -> replays := !replays + Cyclesim.Node.to_int node);
+    let send =
+      port_cfg 5 ~mode:[ P.m_idle_lvl; P.m_idle_drv ] ~a ~b:5
+      @ A.
+          [ outc ~f:(fl ~tx:true ~keep:true ()) 5 1 2
+          ; outc ~f:(fl ~tx:true ~keep:true ()) 5 1 2
+          ; outc ~f:(fl ~tx:true ~keep:true ~last:true ()) 5 1 2
+          ; done_
+          ]
+    in
+    let take = A.[ label "l"; in_ ~al:B.Raw 4 5 16; shri 4 4 14; push 0 4; b "l" ] in
+    load t ~org:0 send;
+    load t ~org:0x40 take;
+    slots t [ 0; -1; -1; -1; 1; -1; -1; -1 ];
+    start t 1 0x40;
+    start t 0 0;
+    ignore (wait_done t 0 : int);
+    run t 200;
+    let k = count t 0 in
+    Stdio.printf "a %d: replays %d, read back %d: %s; ch1 left %d\n" a !replays k (hex (pop t 0 k)) (count t 1));
+  [%expect {|
+    a 4: replays 0, read back 3: 0001 0002 0003; ch1 left 0
+    a 5: replays 2, read back 3: 0001 0002 0003; ch1 left 0
+    a 6: replays 0, read back 3: 0001 0002 0003; ch1 left 0
+    |}]
 ;;

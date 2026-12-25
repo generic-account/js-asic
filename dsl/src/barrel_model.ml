@@ -322,7 +322,17 @@ let rec watch_sub st (x : expr) =
   | Select (a, _, _) -> watch_sub st a
   | _ -> ()
 
-let eval st x = watch_sub st x; ops x
+(* a pin level read (RDP) names the pin's chip port: one port per pin *)
+let rec read_pins (x : expr) =
+  match x.e with
+  | Is (p, _) -> [ p ]
+  | Op (_, l) | Concat l -> List.concat_map read_pins l
+  | Mux (s, l) | Shift (s, l) -> List.concat_map read_pins (s :: l)
+  | Select (a, _, _) | Stable (a, _) -> read_pins a
+  | _ -> []
+
+let add_port_ref : (st -> pin -> unit) ref = ref (fun _ _ -> ())
+let eval st x = watch_sub st x; List.iter (!add_port_ref st) (read_pins x); ops x
 
 let rec reg_ids (x : expr) =
   match x.e with
@@ -342,6 +352,7 @@ let sflag st (d : expr) =
   List.iter (fun (p : expr) -> match p.e with Reg (_, _, id) when List.mem id st.sflags -> op st 2 | _ -> ()) (dest_parts d)
 
 let add_port st (p : pin) = List.iter (fun (q : pin) -> if not (List.mem q.pin_id st.ports) then st.ports <- st.ports @ [ q.pin_id ]) (members p)
+let () = add_port_ref := add_port
 
 (* ---------------- Frames ---------------- *)
 
@@ -967,6 +978,33 @@ let mk_frame line ~recv =
   { line; frecv = recv; lsb = line.bit_order = Lsb_first; oe = not recv; pend = []; skip = 0; fsoft = None; chars = None; have = 0; pieces = 0; crcs = []; pars = 0;
     nrzi = line.coding = Nrzi; ln = lanes line; lost = false }
 
+(* the port's hunt serves a receive whose first read takes at least the
+   pattern's width (compile/barrel_lower.ml's hw_hunt_ok, rule for rule):
+   a constant pattern of 1..16 bits, no NRZI, one lane, a bit time the
+   port's timer holds; the first item a field (or stream of words) that
+   wide, in every arm of a first branch *)
+let hw_hunt_ok (line : line) (h : hunt) its =
+  let w = h.pattern.width in
+  let rec first = function
+    | (Crc { over; _ } | Monitored { over; _ } | Arbitration { over; _ }) :: _ -> first over
+    | x :: _ -> Some x
+    | [] -> None
+  in
+  w >= 1 && w <= 16 && (match h.pattern.e with Const _ -> true | _ -> false) && line.coding <> Nrzi && lanes line = 1
+  && (match line.timing with Period { bit; _ } -> (match tmin bit with Some b -> b <= 4095 | None -> false) | Clocked _ | Clocked_by _ -> true | Pulses _ -> false)
+  &&
+  let rec ok its =
+    match first its with
+    | Some (Field { x; bits = None; _ }) -> x.width >= w
+    | Some (Reserved e) | Some (Expect (e, _)) -> e.width >= w
+    | Some (Stream { ch; _ }) ->
+        let cw = ch.chan_width in
+        (if cw <= 8 then 2 * cw else min 16 cw) = w
+    | Some (Branch (_, a, b)) -> ok a && ok b
+    | _ -> false
+  in
+  ok its
+
 let transfer st (line : line) ~recv (hunt : hunt option) (its : node list) =
   let mode, p, sample, segs = line_mode line in
   let continuing = match st.last with Some (l, x) when same_line l line && x.mode = mode -> Some x | _ -> None in
@@ -1008,10 +1046,20 @@ let transfer st (line : line) ~recv (hunt : hunt option) (its : node list) =
       if fr.nrzi then op st 1;
       if recv && continuing = None then (
         match (hunt, first_item its) with
+        | Some h, _ when hw_hunt_ok line h its ->
+            (* the port's hunt (tport mode hs: every class that reads a pin,
+               ui, uio, lead): LDI the pattern, OUT its RX item (rep); the
+               next read's item; ~within: a timer on rxv, PABORT, the else *)
+            op st 3;
+            (match h.within with
+            | Some wx ->
+                if const_int wx = None then op st (eval st wx + 14) else op st 7;
+                handler st h.else_
+            | None -> ())
         | Some h, _ ->
             (match h.within with Some wx when const_int wx = None -> op st (eval st wx + 1) | _ -> ());
             op st 1;
-            (* the real port has no hunt: shift and compare a word at a time *)
+            (* a software hunt: shift and compare a word at a time *)
             loop st None (fun () ->
                 op st 1;
                 event ~rx:true st In 16;
@@ -1300,8 +1348,14 @@ let sim_fifo cap (x : xfer) (evs : fev list) g =
      [accept] before its first bit: queued by an op just after the port
      event before it, unless a branch on bits this transfer read comes
      between (a decision): then after that branch.
-   - On a line we clock, each port word also writes the clock port's item
-     (1 op), and a late item pauses the clock instead of failing.
+   - On a line we clock, the data port drives the clock itself (tport
+     clock-out, on every class that drives: no clock port item), and a
+     late item pauses the clock instead of failing.
+   - A receive with a hunt: the port hunts (mode hs, on every class that
+     reads a pin) when hw_hunt_ok holds, else a software hunt.
+   - The line-code table (uio and lead only) depends on the placement,
+     which the checker (a process, unplaced) does not have: pulses are
+     costed as segment items, which bounds the table's cost too.
    - Pulse bits (pulses lines) are sends of one symbol each; for a receive,
      1-bit words started on the symbol's edge. *)
 let sim_tport (x : xfer) (evs : fev list) g =
@@ -1309,7 +1363,9 @@ let sim_tport (x : xfer) (evs : fev list) g =
   let p = max 1 (Option.value x.p ~default:1) in
   let a = Array.of_list evs in
   let n = Array.length a in
-  let clock = if x.mode = Tours then 1 else 0 in
+  (* our clock: the data port drives it (clock-out, every driving class):
+     no clock port item per word *)
+  let clock = 0 in
   let t = ref 0 and s0 = ref None and pos = ref 0 and pause = ref 0 and bad = ref None in
   let slack = ref max_int and tight = ref "" and decision = ref None in
   let last_start = ref min_int in (* the start of the item written last *)

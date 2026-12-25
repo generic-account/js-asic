@@ -62,14 +62,28 @@
      is no width capture.
    - 4 lanes (one leader per group): qspi P = 1..2; the leader shifts 4
      bits per read and drives 3 more pins.
+   - Clock out (co, prior-art #3): the port drives a clock (ck_o, routed
+     to a pin by the chip's clock nets) from its own a/b phases, idle
+     while it has no word: our-clock lines (jtag, swd, qspi, sd, mdio,
+     biss) need no clock-port item per word, and a late item is a pause.
+   - Reads from a net (rnet): a TX word with keep reads another pin (the
+     rx of a tx/rx pair) in lockstep: one item per word does both.
+   - The line-code table (code, section 7): NRZ, inversion, NRZI,
+     Manchester, biphase mark / space, differential Manchester, Miller,
+     pulse-width bits (ws2812, dshot, DCC, joybus) and pin pairs (ARINC
+     429, SpaceWire data-strobe, AMI) as table constants; receive decodes
+     by the same table (a violation sets mis).
+   - Pattern hunt (hs): an RX word first waits until the last n bits read
+     equal its data (eth SFD at P = 6, usb sync, biss / sd start bits on
+     our clock at P = 12..16, where the next item could not be queued in
+     time after a bit found by software).
 
    NOT in the port (software; slots as noted):
-   - NRZI and bit stuffing. usb_ls P = 40: about 5 instructions per bit
-     (k = 8 gives 5), so 2 slots. can P = 60/120: 1..2 slots. hdlc P = 30:
-     2 slots. These run on 1..8-bit words; the port's n lets a thread send
-     up to a stuff point and continue.
-   - Hunt (eth SFD, usb sync, biss start, sd response): word-wise
-     shifts and compares, ~10 instructions per 16-bit word.
+   - Bit stuffing (a generator flag, stuff, not built: section 8). usb_ls
+     P = 40: about 5 instructions per bit (k = 8 gives 5), so 2 slots. can
+     P = 60/120: 1..2 slots. hdlc P = 30: 2 slots. These run on 1..8-bit
+     words; the port's n lets a thread send up to a stuff point and
+     continue. NRZI is the code table's.
    - Chars framing and parity, CRC (the barrel's CRC step), idle and end
      detection (a WAIT with a timeout), watch conditions (the chip's LUT
      over synchronised pins: i2c START/STOP, usb SE0), unequal clock
@@ -84,13 +98,12 @@
    - pulses (2 symbols x <= 3 segments): one segment item per segment.
      by_receiver: a release segment, then a 1-bit RX word with a = the
      read time.
-   - clocked (our clock): a second port on the clock pin sends the clock
-     pattern (a TX word of alternating bits, or a repeating word for a
-     free-running clock). The data port is either timed with the same
-     a/b, started on the same cycle by start-at-T segments, or clocked by
-     the clock pin's net. In the second case the sample sees the pad
-     round trip, as qspi wants.
-   - open-drain clock: the same, with od on the clock port.
+   - clocked (our clock): the data port with co (extended register 1);
+     the chip routes its ck_o to the clock pin (bchip's clock nets). A
+     second data pin (jtag tdo) is a port clocked by the clock pin's net,
+     or the data port reads it with rnet (lockstep). A free-running clock
+     without data: a repeating word with co.
+   - open-drain clock: cod.
    - clocked_by: mode ck, csel = the clock's net, the edges, a = t_hold.
    - resync: rsy.
    - turnaround: per item. An RX word or a tx = 0 segment releases the
@@ -98,26 +111,33 @@
 
    ==== 2. Interface (port side; one command per cycle) ====
 
-   Inputs: wr, op[1:0], f[8:0], wd[15:0] (a command, when wr); rd (the
+   Inputs: wr, op[1:0], f[10:0], wd[15:0] (a command, when wr); rd (the
    result is taken); tbase[15:0] (+1 per cycle); pin_s, lane_s[2:0] (the
    pin and its 3 lane partners, synchronised); nets[nets-1:0]
    (synchronised signals chosen by the chip); wd_q, f_q (wd and f one
    cycle later: a chip-wide register, silicon only, see 6).
    Outputs: txr (an item is accepted this cycle), rxv (a result is held),
    q[d-1:0] (the result), flags[3:0] (sticky), busy, pin_o, pin_oe,
-   lane_o[2:0], lane_oe.
+   lane_o[2:0], lane_oe, ck_o, ck_oe (the clock out, or the code table's
+   aux pin; the chip routes it, bchip.ml's clock nets).
 
    op 0 ITEM (accepted only when txr)
      f[3:0] n - 1. f[4] tx: drive the pin. f[5] keep: return the word
      read, or, for a segment, its level. f[6] last: nothing follows (no
-     underrun). f[7] rep: repeat while nothing is queued. f[8] seg.
+     underrun). f[7] rep: repeat while nothing is queued. f[8] seg. f[9]
+     mon: readback compare on this word's driven bits. f[10] arb:
+     arbitration on this word (a CAN frame: arb on its arbitration words,
+     mon on the rest). mon / arb only in plain-timer modes (not manch,
+     ck, stamp; co is fine).
      wd[d-1:0]: the word, LSB sent first; a segment's count in wd[w-1:0]
-     (0 means 2^w).
+     (0 means 2^w); with hs, an RX word's data is its hunt pattern.
      The kinds: TX word (tx); RX word (keep); TX with readback (tx, keep);
      segment (seg; level = f[5], driven = f[4]).
-   op 1 CFG (only while ~busy). f[1:0]: 0 mode, 1 a, 2 b. wd: the value.
-   op 2 STOP: drop the current and pending items, go idle; the pin takes
-     its idle level and drive in the next cycle; a held result stays.
+   op 1 CFG (only while ~busy). f[1:0]: 0 mode, 1 a, 2 b, 3 extended
+     register number f[8:2] (f[10:9] = 0). wd: the value.
+   op 2 STOP: drop the current and pending items and a held result (rxv
+     := 0), go idle; the pin takes its idle level and drive (the clock
+     cpol) in the next cycle.
    op 3 CLR: clear flags f[3:0].
 
    mode bits:
@@ -131,21 +151,32 @@
        the other one, is the change edge).
      10 es: RX words start on a selected edge, and their repeats re-arm.
      11 rsy: resync on selected edges.
-     12 mon: readback compare on driven bits.
-     13 arb: arbitration (with mon).
+     12 hs: RX words from idle hunt their pattern (feature hs; section 3).
+     13 (free)
      14 stamp: timestamp each selected edge (no items).
      15 lanes: 4 lanes (leader).
-     Legal modes: at most one of manch, ck, stamp; rsy, es and mon only
-     with none of them; arb needs mon.
-   flags: 0 under, 1 over, 2 mis (readback mismatch), 3 lost
+   extended registers (CFG f[1:0] = 3, number x = f[8:2]; absent bits
+   read 0):
+     x0 rnet: bit 0 rn (reads from net[rsel]), 2:1 rsel.
+     x1 ck: bit 0 co (clock out), 1 cpol (the clock's idle level), 2 cpha
+       (1: data changes at the leading edge, read at the trailing), 3 cod
+       (open-drain clock). cpol / cod also apply to the code table's aux.
+     x2, x3, x4: the code table, phase 0, 1, 2 (section 7).
+     x5 code: bit 0 on, 1 k3 (3 phases a bit, else 2), 5:2 the state LUT.
+     x6 stuff, x7 psel: A/B features, not built (section 8).
+   Legal configs: at most one of manch, ck, stamp, co; rsy and es only
+   with none of them; code not with manch, ck, stamp, rsy or lanes; hs not
+   with es.
+   flags: 0 under, 1 over, 2 mis (readback mismatch; with the code table,
+     a code violation of a read word; with stuff, a stuff error), 3 lost
      (arbitration lost).
 
    Barrel side (as built: hw/src/barrel.ml's W stage translates the port
    instructions, bdecode.ml's P format; the chip, bchip.ml, wires one
    port per pin):
-     OUT p, ra, n, flags -> ITEM, wd = ra, f[3:0] = n - 1, f[8:4] = the
-       instruction's 5 flags (tx, keep, last, rep, seg) as they are. mon
-       and arb are mode bits, set by PCFG once per transfer, not per word.
+     OUT p, ra, n, flags -> ITEM, wd = ra, f[3:0] = n - 1, f[10:4] = the
+       instruction's 7 flags (tx, keep, last, rep, seg, mon, arb; bisa.ml
+       section 2). The chip zero-extends the barrel's f to 11 bits.
      OUT/PSTART/DRV with @T -> only a delay segment: ITEM seg, last = 0,
        holding the pin's present level and drive, wd = T - w - 3, where w
        is the cycle it is written (one subtractor in W for all ports).
@@ -158,7 +189,8 @@
        level holds after it).
      IN rd, p -> read q while rxv, rd = 1 in W. An n-bit RX word sits in
        q[d-1:d-n]; right-align with SHR (16 - n).
-     PCFG p, field, ra -> CFG (blocks while busy: a wait for idle).
+     PCFG p, reg, sub, ra -> CFG, f[1:0] = reg, f[8:2] = sub (blocks
+       while busy: a wait for idle).
      PABORT p -> STOP.
      PSTAT rd, p -> rd = {busy, rxv, txr, flags}; CLR of the flags read.
      pin_s, nets[] come synchronised from the chip (2 flops per pad, 4
@@ -175,7 +207,7 @@
    later.
    - Plain timer: E_change; E_read a cycles later; the next E_change b
      cycles after that. A segment's next E_change comes its count after
-     its start.
+     its start. (Code table: section 7.)
    - ck: E_read at each sample edge seen on the net; E_change at the
      change edge (a = 0) or a cycles after it. A TX word's first bit is
      driven at its start (preload).
@@ -187,6 +219,41 @@
      timing a segment) re-times the bit: in the read phase the read moves
      to a after the edge, in the change phase the change happens now.
    - Pins: pin_o = lvl & ~od, pin_oe = drv & ~(od & lvl).
+   - Clock out (co, x1; plain timer): ck = cpol while no word's bit is
+     current (idle, a segment, a pause, after STOP). In a word's bit, TX
+     or RX: cpha 0: cpol from E_change to E_read, ~cpol from E_read to the
+     next E_change (the edge leaving idle is at E_read: SPI mode 0/3, JTAG
+     TCK); cpha 1: the opposite (leading edge at E_change, the read at the
+     trailing edge). ck changes in the cycle after its event, as the pin
+     does, so data and clock change in the same cycle. ck_o = ck & ~cod,
+     ck_oe = co & ~(cod & ck). With co a late item is a pause: at the due
+     E_change the port goes idle (pin to idle, ck to cpol) and under is
+     not set; the next item starts as from idle (its E_change 2 cycles
+     after its write), so a pause only stretches the clock's cpol phase.
+     RX words clock too (their data pin released); lanes work with co.
+   - rnet (x0): every read (E_read of RX words and of TX words with keep,
+     mon / arb, the code table's samples, hs, psel's own bit) samples
+     net[rsel] instead of the pin; edges (es, rsy, ck) still come from the
+     pin or net[csel] (nsel).
+   - Latency (for choosing a): a pad's level in cycle t is in pin_s and in
+     every net (a mux of synchronised pins) in cycle t + 2: an E_read in
+     cycle r samples the pad (own pin, or the net's pin) as of r - 2. Our
+     own outputs: an event in cycle c puts the pin's (and ck's) new level
+     on the pad in c + 1. So a target that changes its data d cycles after
+     our clock edge from the event at c is read correctly by an E_read at
+     r >= c + 3 + d (cpha 0 jtag-like, tdo changing at our falling edge
+     at the E_change: a >= 3 + d). A uo port reads back its own pad
+     (pin_s = its output, synchronised): its change at c is seen from c + 3.
+   - hs (mode 12): an RX word (keep, no tx) that starts from idle or after
+     a segment first hunts: the timer (and co's clock) runs, and each read
+     is dropped until the last n reads, newest at bit 0 (wire order; before
+     the hunt the line counts as idle_lvl bits), equal wd[n-1:0] (the
+     item's data). The matching read is dropped too; the word's n bits are
+     the next n reads. Its repeats (rep) and the following items do not
+     hunt, until the port is idle again (STOP, an underrun). With n = 1 and
+     wd = ~idle_lvl: the start bit. txr is 1 while hunting (the keep
+     word's last-bit block starts when the hunt ends). hs1 (a generator
+     flag) compares the last read only (wd[0]).
 
    Contract (the thread's side; the compiler's checker must prove it):
    - Start: an item written to an idle port in cycle w has its E_change at
@@ -195,9 +262,10 @@
      must be written (accepted) by c - 2. It may be written once txr is
      1. txr is 1 from the cycle after the current item left the buffer
      (one cycle after it was written to an idle port), except while a
-     keep word is in its last bit, when the result needs the buffer. If it is late, at c the port goes idle (pin to idle, unless
-     the previous item was a segment, which holds), and flag under is set
-     unless the previous item had last = 1. A rep word repeats instead of
+     keep word is in its last bit, when the result needs the buffer. If
+     it is late, at c the port goes idle (pin to idle, unless the previous
+     item was a segment, which holds), and flag under is set unless the
+     previous item had last = 1 or co is on. A rep word repeats instead of
      underrunning; it repeats with the n of the last item written. An
      item written in the cycle of a repeating word's last read takes
      effect after the repeat.
@@ -211,26 +279,30 @@
      word (kept, so the thread reads what follows), the pending item is
      dropped, and the drive is released at the next E_change. The thread
      STOPs.
-   - Reset and STOP: idle, nothing queued. CFG only while ~busy.
+   - Reset and STOP: idle, nothing queued, no result. CFG only while ~busy.
    A late thread never corrupts bits; it only sets a flag. The proofs
    (hw/src/tport_props.ml) check these rules: exact event times, no lost
-   or duplicated bits, the flags exactly, pins and oe.
+   or duplicated bits, the flags exactly, pins, oe and the clock, the code
+   table and the hunt.
 
    ==== 4. Pins, sharing, groups ====
 
-   One port per pin (24). The chip (pin_share) synchronises every pad
-   once (2 flops). It gives each port its own pin as pin_s and up to 4
-   nets: other pins, chosen at config time. Nets are clock pins, partner
-   pins, or the CAN RX pin for a TX-only port. Plain reads use pin_s
-   (nsel: net). A clock-and-data pair is two ports: the data port clocked
-   by the clock pin's net, or both timed and started on the same cycle. A
-   qspi group is 4 pins: the leader (lanes) drives io0 itself and io1..3
-   through lane_o/lane_oe. pin_share selects the leader's lane outputs for
-   those pins, and their own ports stay idle. Lanes shift MSB first, 4
-   bits per read: io3 = sr[d-1] .. io0 = sr[d-4], reads into the low
-   nibble {lane_s, pin_s}; n counts nibbles. oe: pin_oe as above. A pin
-   with a TX word or a driven segment drives; RX words and tx = 0
-   segments release; between items idle_drv applies.
+   One port per pin (20 in bchip.ml). The chip synchronises every pad
+   once (2 flops). It gives each port its own pin as pin_s and 4 nets:
+   other pins, chosen at config time. Nets are clock pins, partner pins,
+   or the rx pin of a tx/rx pair (rnet). Plain reads use pin_s (nsel or
+   rnet: a net). A clock-and-data pair is one port with co, its ck_o
+   routed to the clock pin by one of the chip's 4 clock nets (bchip.ml:
+   0x3210 + k the source port, 0x3220 + p the pin's driver); or the data
+   port clocked by the clock pin's net. The code table's pin pairs use
+   the same route for their aux pin. A qspi group is 4 pins: the leader
+   (lanes) drives io0 itself and io1..3 through lane_o/lane_oe; the chip
+   selects the leader's lane outputs for those pins, and their own ports
+   stay idle. Lanes shift MSB first, 4 bits per read: io3 = sr[d-1] ..
+   io0 = sr[d-4], reads into the low nibble {lane_s, pin_s}; n counts
+   nibbles. oe: pin_oe as above. A pin with a TX word or a driven segment
+   drives; RX words and tx = 0 segments release; between items idle_drv
+   applies.
 
    ==== 5. Parameters and classes ====
 
@@ -238,38 +310,94 @@
    (2^12 cycles = 68 us per phase; slower lines chain segments). nets:
    0, 2 or 4. features: each mode is a generator flag; an absent mode's
    bits read 0 and cost nothing.
-   Classes for 24 pins (TT 8x4: ui in, uo out, uio bidir):
-     ui  (8): no drive, od or mon (the pin can't be driven): rx, ck,
-              manch rx, es, rsy, stamp.
-     uo  (8): no od, no stamp (mon via a net, e.g. CAN RX on a ui pin).
-     uio (8): all; one leader with lanes.
+   Classes (bchip.ml; TT 8x4: ui in, uo out, uio bidir), all with rnet:
+     ui   (5): no drive, od, mon, co: rx, ck, manch rx, es, rsy, stamp, hs.
+     uo   (7): no od, no stamp; co (mon via a net, e.g. CAN RX on a ui pin).
+     uio  (7): all but lanes, with the code table and hs.
+     lead (1): uio with lanes.
 
    ==== 6. Storage ====
 
    Every flop has the reset net as its asynchronous reset (no tie cells).
-   - Config (mode, a, b) and the pending item's command (bk) are latches
-     (sg13cmos5l_dlhrq_1, RESET_B from the reset net), each group opened
-     by a clock gate on its write enable. A gate is barrel.ml's: an
-     sg13cmos5l_dllrq_1 on the enable (low-transparent, reset) and an
-     and2 with the clock, the same timing as an lgcp (lgcp_1 is on the
-     PDK's synth / PnR exclude lists).
+   - Config (mode, a, b, the extended registers) and the pending item's
+     command (bk) are latches (sg13cmos5l_dlhrq_1, RESET_B from the reset
+     net), each group opened by a clock gate on its write enable. A gate
+     is barrel.ml's: an sg13cmos5l_dllrq_1 on the enable (low-transparent,
+     reset) and an and2 with the clock, the same timing as an lgcp (lgcp_1
+     is on the PDK's synth / PnR exclude lists).
    - The latches load wd_q/f_q (the bus one cycle late, so their D is
      stable while they are open, in the cycle after the write). They are
      safe as latches because nothing reads them in the cycle they are
-     written, and CFG only happens when the port is idle (mode, a, b), or
+     written, and CFG only happens when the port is idle (config), or
      the pending command is read the cycle after (bk).
-   - The shift register, buffer, counter and current-item flags are flops
-     behind such gates. The sim build (silicon = false) uses enabled flops
-     with the same timing.
+   - The shift register, buffer, counter, hunt history and current-item
+     flags are flops behind such gates. The sim build (silicon = false)
+     uses enabled flops with the same timing.
 
-   Area (yosys + abc, CMOS5L typ; OpenSTA longest path, no wires; um2):
-     base (TX/RX, segments, d16 w12)     6713   2.96 ns
-     + nets 4 +191, od +60, manch +432, ck +833 (with nets), mon +356,
-       rsy +367, es +368, stamp +555, lanes +695
-     uio full 8462 (4.35 ns); leader with lanes 9155; uo 8139; ui 7647
-     d16 w16 9161; d16 w8 7744; full d8 w8 6386; minimal d8 4850
-     24 pins: 8 ui + 8 uo + 7 uio + 1 leader = 194.7k um2 (lite d8 on
-     every pin: about 153k). *)
+   ==== 7. The line-code table (feature code; x2..x5) ====
+
+   With x5.on, a word's bit is 2 phases (k3 = 0) or 3 (k3 = 1). Phase j's
+   entry is register x2 + j, bits 6:0 for data bit d = 0, 13:7 for d = 1
+   (d: the bit being sent; an RX word uses d = 0's lengths and aux). An
+   entry: bits 2:0 the pin op, 5:3 the aux op, 6 len (the phase lasts b,
+   else a). An op (v, rel, xs) gives a level from the one before (cur)
+   and the state s: (rel & cur) ^ v ^ (xs & s): set 0 / set 1 / hold /
+   toggle, and s-dependent forms. Timing: the bit's E_change starts phase
+   0; with 3 phases phase 0's end is a sample (no read), phase 1 starts;
+   the last phase starts at the E_read (the bit is shifted there); the
+   next E_change ends it. Each phase's level (pin and aux) is set in the
+   cycle after its start, as pin and ck are. The aux level drives ck_o /
+   ck_oe (with cpol as its level outside words, cod as for co).
+   State s: 0 from idle; at each E_read s := lut[2 d + s] (d the bit sent,
+   or decoded). Receive (RX words and TX words with keep): the line is
+   sampled at each phase end before the read; the bit is the d for which
+   every sample equals the level its entry gives (from the line's level
+   before the bit: the sample before, or at a word's start from idle the
+   line then; after the read, the last phase's op on the read). If both
+   or neither d fit: the raw read; neither (a code violation) sets mis.
+   Ops on the pin apply only to TX words; RX words release the pin.
+   Constants (Tport.Code, the CFG writes: Code.regs t, a list of (x,
+   value); Code.off): nrz, nrz_inv, manchester (a = b = T/2),
+   manchester_rx = rx3 manchester (receive with both halves checked: a
+   = T/4, b = T/2), rx3 (any 2-phase half-bit code's receive form), nrzi
+   (usb / hdlc), nrzm, bmc (S/PDIF, USB-PD; receive: rx3 bmc), fm0,
+   diff_manchester, miller (s = the last bit), pwm3 (ws2812: a = 0.4 us, b
+   = 0.45 us; dshot: a = 3T/8, b = 2T/8), pwm2 (high a low b / high b low
+   a), pwm2_low (N64 / GameCube joybus, open drain: a = 1 us, b = 3 us),
+   dcc (a = 58 us, b = 100 us), arinc (pin pair: pin = A, aux = B, RZ),
+   spacewire (pin = D, aux = S = D ^ s), ami (pin pair, s alternates).
+   Pin pairs need the aux routed (bchip clock nets). Not covered: codes
+   needing more than 3 phases a bit or a lookahead; MLT-3 (3 levels);
+   Manchester receive that tracks drift per edge (eth10: the fixed manch
+   mode, kept).
+
+   ==== 8. A/B features, not built (generator flags; .hub/tmp/T_report.md) ====
+
+   - stuff (x6: bit 0 on, 1 eq, 4:2 k): after k equal bits (eq: CAN, the
+     complement) or k ones (usb k = 6, hdlc k = 5: a 0), the next bit is a
+     stuff bit: sent / checked (mis on a mismatch) and not counted in n; a
+     word whose last data bit completes a run gets its stuff bit before it
+     ends. The run spans the frame's words; it restarts from idle and at
+     segments. NRZI after it: the code table's nrzi.
+   - psel (x7: bit 0 on, 1 src net, 3:2 the net): two pending items; at the
+     current word's last read the port takes the second if the select bit
+     (that read's bit, or net[x7.3:2] in that cycle) is 1, else the first;
+     the other is dropped.
+
+   Area (yosys + abc, CMOS5L typ; OpenSTA longest path, no wires; um2;
+   silicon build as hw/bin/barrel_blocks.exe writes it, TPORT_VARIANTS=1
+   for the variants). min = each class without co, rnet, code, stuff,
+   psel, hs; then each feature alone on min:
+             min     +co   +rnet  +code +codetx  +hs   +hs1 +stuff  +psel  -manch
+     ui     8226      -    +241  +2428   +726  +1796  +259  +1261     -     -44
+     uo     8872    +303   +265  +3583  +2821  +1751  +227  +1203  +2121  -203
+     uio    9212    +377   +217  +3574  +2926  +1799  +210  +1128  +2121  -211
+     lead   9881    +370   +225  +3703  +2979  +1830  +203  +1188  +2201   -89
+     paths (uio): min 3.21 ns, co 3.58, rnet 3.14, code 4.53, codetx 3.46,
+     hs 4.41, hs1 3.70, stuff 6.02, psel 4.37 (60 MHz: 16.7).
+     As built: ui 10244 (2.60 ns, with hs), uo 9460 (4.43), uio 14986
+     (4.58), lead 15648 (4.64). bchip 500.6k (was 424.7k), 7.35 ns, with
+     the rev-2 barrel; the clock nets and pin drivers +10.3k of it. *)
 open! Base
 open Hardcaml
 open Signal
@@ -284,6 +412,14 @@ type features =
   ; es : bool
   ; stamp : bool
   ; lanes : bool
+  ; co : bool (* clock out *)
+  ; rnet : bool (* reads from net[rsel] *)
+  ; code : bool (* the line-code table *)
+  ; stuff : bool (* bit stuffing (A/B, T3a) *)
+  ; psel : bool (* port-side select of the next item (A/B, T3b) *)
+  ; hs : bool (* hunt of an RX word's start pattern (A/B) *)
+  ; code_rx : bool (* the table's receive decode (else reads are raw) *)
+  ; hs1 : bool (* hs on the last bit only (a 1-bit pattern) *)
   }
 
 type params =
@@ -306,6 +442,14 @@ let all =
   ; es = true
   ; stamp = true
   ; lanes = false
+  ; co = true
+  ; rnet = true
+  ; code = false
+  ; stuff = false
+  ; psel = false
+  ; hs = false
+  ; code_rx = true
+  ; hs1 = false
   }
 ;;
 
@@ -323,11 +467,211 @@ let f_keep = 5
 let f_last = 6
 let f_rep = 7
 let f_seg = 8
+let f_mon = 9
+let f_arb = 10
+let f_width = 11
 
 (* config registers ([f] 1:0 of a CFG write) *)
 let r_mode = 0
 let r_a = 1
 let r_b = 2
+let r_ext = 3 (* extended register number f[8:2] *)
+
+(* extended registers *)
+let x_rnet = 0 (* bit 0 rn, 2:1 rsel *)
+let x_ck = 1 (* bit 0 co, 1 cpol, 2 cpha, 3 cod *)
+
+let xr_rn = 0
+let xr_rsel = 1 (* 2 bits *)
+let xc_co = 0
+let xc_cpol = 1
+let xc_cpha = 2
+let xc_cod = 3
+
+(* the line-code table (feature code): phase k's entries in register
+   x_tab + k (k = 0..2), d = 0 in bits 6:0, d = 1 in bits 13:7; control in
+   x_code *)
+let x_tab = 2
+let x_code = 5 (* bit 0 on, 1 k3 (3 phases a bit, else 2), 5:2 next-state LUT *)
+
+let xt_on = 0
+let xt_k3 = 1
+let xt_lut = 2 (* 4 bits: s' = lut[2 d + s] *)
+
+(* bit stuffing (feature stuff): bit 0 on, 1 eq (after k equal bits the
+   complement: CAN; else after k ones a 0: usb k = 6, hdlc k = 5), 4:2 k *)
+let x_stuff = 6
+
+let xs_on = 0
+let xs_eq = 1
+let xs_k = 2 (* 3 bits *)
+
+(* port-side select (feature psel): bit 0 on, 1 src (0: the word's own
+   read bit, 1: net[nsel2]), 3:2 nsel2 *)
+let x_psel = 7
+
+let xp_on = 0
+let xp_net = 1
+let xp_sel = 2 (* 2 bits *)
+
+(* an entry's fields *)
+let e_pin = 0 (* 3 bits: v, rel, xs *)
+let e_aux = 3 (* 3 bits *)
+let e_len = 6 (* 0: a, 1: b *)
+let e_width = 7
+
+(* the f of a CFG write of extended register x *)
+let f_ext x = r_ext lor (x lsl 2)
+
+(* Line codes as table constants (section 7). An op gives a level from the
+   one before (cur) and the state s: (rel & cur) ^ v ^ (xs & s). *)
+module Code = struct
+  type op =
+    { v : bool
+    ; rel : bool
+    ; xs : bool
+    }
+
+  type entry =
+    { pin : op
+    ; aux : op
+    ; len_b : bool
+    }
+
+  type t =
+    { k3 : bool
+    ; ph : (entry * entry) list (* per phase: d = 0, d = 1 *)
+    ; lut : int (* s' = bit (2 d + s) *)
+    }
+
+  let set v = { v; rel = false; xs = false }
+  let hold = { v = false; rel = true; xs = false }
+  let toggle = { v = true; rel = true; xs = false }
+  let lvl0 = set false
+  let lvl1 = set true
+  let e ?(aux = hold) ?(b = false) pin = { pin; aux; len_b = b }
+
+  (* the same entry for both data values *)
+  let both x = x, x
+
+  (* entry for d = 0 and d = 1 from a function of d *)
+  let by f = f false, f true
+
+  let op_bits o = Bool.to_int o.v lor (Bool.to_int o.rel lsl 1) lor (Bool.to_int o.xs lsl 2)
+  let entry_bits e = op_bits e.pin lor (op_bits e.aux lsl e_aux) lor (Bool.to_int e.len_b lsl e_len)
+
+  (* the CFG writes: (extended register, value) *)
+  let regs t =
+    let nph = if t.k3 then 3 else 2 in
+    if List.length t.ph <> nph then invalid_arg "Tport.Code.regs: phases";
+    List.mapi t.ph ~f:(fun k (e0, e1) -> x_tab + k, entry_bits e0 lor (entry_bits e1 lsl e_width))
+    @ [ x_code, 1 lor (Bool.to_int t.k3 lsl xt_k3) lor ((t.lut land 0xf) lsl xt_lut) ]
+  ;;
+
+  let off = [ x_code, 0 ]
+
+  (* 2-phase codes: phase 0 from E_change (a), phase 1 from E_read (b) *)
+  let two p0 p1 = { k3 = false; ph = [ p0; p1 ]; lut = 0 }
+  let nrz = two (by (fun d -> e (set d))) (both (e ~b:true hold))
+  let nrz_inv = two (by (fun d -> e (set (not d)))) (both (e ~b:true hold))
+
+  (* IEEE 802.3: 1 = low then high; a = b = half a bit *)
+  let manchester = two (by (fun d -> e (set (not d)))) (by (fun d -> e ~b:true (set d)))
+
+  (* The receive form of a 2-phase half-bit code (a = T/4, b = T/2): a
+     sample at T/4 (in the first half) and the read at 3T/4 (in the
+     second), so both halves are checked (no d fits both: a violation, mis).
+     For receive only: as a send its transitions would be at T/4, 3T/4. *)
+  let rx3 t =
+    match t.ph with
+    | [ (p00, p01); (p10, p11) ] ->
+      let a x = { x with len_b = false }
+      and b x = { x with len_b = true } in
+      { t with
+        k3 = true
+      ; ph = [ a p00, a p01; b p10, b p11; both (e hold) ]
+      }
+    | _ -> invalid_arg "Tport.Code.rx3: a 2-phase code"
+  ;;
+
+  let manchester_rx = rx3 manchester
+
+  (* NRZI: usb / hdlc (0 = a transition), nrzm (1 = a transition) *)
+  let nrzi = two (by (fun d -> e (if d then hold else toggle))) (both (e ~b:true hold))
+  let nrzm = two (by (fun d -> e (if d then toggle else hold))) (both (e ~b:true hold))
+
+  (* biphase mark (S/PDIF, USB-PD BMC): a transition at each bit start, and
+     one mid-bit for a 1; a = b = half a bit *)
+  let bmc = two (both (e toggle)) (by (fun d -> e ~b:true (if d then toggle else hold)))
+
+  (* biphase space (FM0): mid-bit transition for a 0 *)
+  let fm0 = two (both (e toggle)) (by (fun d -> e ~b:true (if d then hold else toggle)))
+
+  (* differential Manchester: always mid-bit, at the start for a 0 *)
+  let diff_manchester =
+    two (by (fun d -> e (if d then hold else toggle))) (both (e ~b:true toggle))
+  ;;
+
+  (* pulse width, constant period, 3 phases: high a, then high (1) or low
+     (0) for a, then low b. ws2812 (a = 0.4 us, b = 0.45 us), dshot (a =
+     3T/8, b = 2T/8) *)
+  let pwm3 =
+    { k3 = true; ph = [ both (e lvl1); by (fun d -> e (set d)); both (e ~b:true lvl0) ]; lut = 0 }
+  ;;
+
+  (* pulse width, 2 phases, d picks the lengths: 0 = high a, low b; 1 =
+     high b, low a (N64 joybus inverted: use nrz_inv's levels, see
+     [pwm2_low]; ws2812 with a = 0.4, b = 0.85 us) *)
+  let pwm2 = two (by (fun d -> e ~b:d lvl1)) (by (fun d -> e ~b:(not d) lvl0))
+
+  (* low first (N64 / GameCube joybus, open drain: 0 = low 3 us high 1, 1 =
+     low 1 high 3: a = 1 us, b = 3 us) *)
+  let pwm2_low = two (by (fun d -> e ~b:(not d) lvl0)) (by (fun d -> e ~b:d lvl1))
+
+  (* DCC: 1 = high a low a (58 us), 0 = high b low b (100 us) *)
+  let dcc = two (by (fun d -> e ~b:(not d) lvl1)) (by (fun d -> e ~b:(not d) lvl0))
+
+  (* ARINC 429 on a pin pair (pin = A, aux = B): bipolar return to zero; a
+     = b = half a bit; aux idle level cpol = 0 *)
+  let arinc =
+    two (by (fun d -> e ~aux:(set (not d)) (set d))) (both (e ~aux:lvl0 ~b:true lvl0))
+  ;;
+
+  (* SpaceWire data-strobe (pin = D, aux = S): S = D ^ s, s toggles every
+     bit; one phase pair per bit *)
+  let spacewire =
+    { k3 = false
+    ; ph = [ by (fun d -> e ~aux:{ v = d; rel = false; xs = true } (set d)); both (e ~b:true hold) ]
+    ; lut = 0b0101 (* s' = ~s *)
+    }
+  ;;
+
+  (* AMI on a pin pair (pin = +, aux = -): a 1 is a half-bit pulse on +
+     or - in turn; s' = s ^ d *)
+  let ami =
+    { k3 = false
+    ; ph =
+        [ ( e ~aux:lvl0 lvl0
+          , e ~aux:{ v = false; rel = false; xs = true } { v = true; rel = false; xs = true } )
+        ; both (e ~aux:lvl0 ~b:true lvl0)
+        ]
+    ; lut = 0b0110 (* s' = s ^ d: index 2d+s: 1 -> 1, 2 -> 1 *)
+    }
+  ;;
+
+  (* Miller (delay modulation): a 1 has a mid-bit transition; a 0 after a 0
+     has one at its start; s = the previous bit *)
+  let miller =
+    { k3 = false
+    ; ph =
+        [ ( e { v = false; rel = true; xs = true } (* 0: toggle if the last was 0 (s = 1) *)
+          , e hold )
+        ; by (fun d -> e ~b:true (if d then toggle else hold))
+        ]
+    ; lut = 0b0011 (* s' = ~d: s = 1 after a 0 *)
+    }
+  ;;
+end
 
 (* mode bits *)
 let m_idle_lvl = 0
@@ -341,8 +685,7 @@ let m_erise = 8
 let m_efall = 9
 let m_es = 10
 let m_rsy = 11
-let m_mon = 12
-let m_arb = 13
+let m_hs = 12
 let m_stamp = 14
 let m_lanes = 15
 
@@ -368,7 +711,10 @@ let check p =
   if p.feat.ck && p.nets = 0 then raise_s [%message "Tport: ck needs nets"];
   if p.feat.mon && not p.feat.drive then raise_s [%message "Tport: mon needs drive"];
   if p.feat.od && not p.feat.drive then raise_s [%message "Tport: od needs drive"];
-  if p.feat.lanes && not p.feat.drive then raise_s [%message "Tport: lanes needs drive"]
+  if p.feat.lanes && not p.feat.drive then raise_s [%message "Tport: lanes needs drive"];
+  if p.feat.co && not p.feat.drive then raise_s [%message "Tport: co needs drive"];
+  if p.feat.rnet && p.nets = 0 then raise_s [%message "Tport: rnet needs nets"];
+  if p.feat.psel && not p.feat.drive then raise_s [%message "Tport: psel needs drive"]
 ;;
 
 (* Everything the proofs look at. *)
@@ -402,6 +748,23 @@ type monitor =
   ; k_last : Signal.t
   ; k_rep : Signal.t
   ; k_seg : Signal.t
+  ; k_mon : Signal.t
+  ; k_arb : Signal.t
+  ; b_mon : Signal.t
+  ; b_arb : Signal.t
+  ; cph : Signal.t (* the clock's phase: ck = cpol ^ cph *)
+  ; xrnet : Signal.t (* extended register 0, 3 bits, absent bits 0 *)
+  ; xck : Signal.t (* extended register 1, 4 bits *)
+  ; xtab : Signal.t list (* extended registers 2..4 *)
+  ; xcode : Signal.t (* extended register 5 *)
+  ; esub : Signal.t
+  ; sp : Signal.t
+  ; cst : Signal.t
+  ; rl : Signal.t
+  ; m0 : Signal.t
+  ; m1 : Signal.t
+  ; hunt : Signal.t
+  ; hh : Signal.t
   ; b_n : Signal.t
   ; b_tx : Signal.t
   ; b_keep : Signal.t
@@ -442,10 +805,10 @@ struct
       ; nets : 'a [@bits nets_w]
       ; wr : 'a
       ; op : 'a [@bits 2]
-      ; f : 'a [@bits 9]
+      ; f : 'a [@bits f_width]
       ; wd : 'a [@bits 16]
       ; wd_q : 'a [@bits 16]
-      ; f_q : 'a [@bits 9]
+      ; f_q : 'a [@bits f_width]
       ; rd : 'a
       }
     [@@deriving hardcaml]
@@ -457,6 +820,8 @@ struct
       ; pin_oe : 'a
       ; lane_o : 'a [@bits 3]
       ; lane_oe : 'a
+      ; ck_o : 'a
+      ; ck_oe : 'a
       ; q : 'a [@bits d]
       ; txr : 'a
       ; rxv : 'a
@@ -486,10 +851,29 @@ struct
     | 8 | 9 -> edges
     | 10 -> ft.es
     | 11 -> ft.rsy
-    | 12 | 13 -> ft.mon
+    | 12 -> ft.hs
     | 14 -> ft.stamp
     | 15 -> ft.lanes
     | _ -> false
+  ;;
+
+  (* which bits of extended registers 0 (rnet) and 1 (ck) exist *)
+  let xrnet_present k =
+    match k with
+    | 0 | 1 -> ft.rnet
+    | 2 -> ft.rnet && p.nets > 2
+    | _ -> false
+  ;;
+
+  (* the clock / aux output exists *)
+  let aux_out = ft.co || (ft.code && ft.drive)
+  let xck_present k = if k = 0 then ft.co else k < 4 && aux_out
+  let xcode_present k = ft.code && k < 6
+  let xtab_present k = ft.code && k < 2 * e_width
+  let xstuff_present k = ft.stuff && k < 5
+
+  let xpsel_present k =
+    ft.psel && (k = 0 || (p.nets > 0 && (k = 1 || k = 2 || (k = 3 && p.nets > 2))))
   ;;
 
   let build (i : Signal.t I.t) =
@@ -531,14 +915,38 @@ struct
     and w_stop = op_is op_stop
     and w_clr = op_is op_clr in
     let cfgw k = w_cfg &: (sel_bottom i.f 2 ==:. k) in
+    let cfgx x = cfgw r_ext &: (select i.f 8 2 ==:. x) in
     let cstore ~en idx = store ~en ~src:i.wd ~src_q:i.wd_q idx in
-    let mode =
-      let idx = List.filter (List.init 16 ~f:Fn.id) ~f:mode_present in
-      let tbl = List.zip_exn idx (cstore ~en:(cfgw r_mode) idx) in
+    (* a config word of [width] bits, only the [present] ones stored *)
+    let creg ~en ~width present =
+      let idx = List.filter (List.init width ~f:Fn.id) ~f:present in
+      let tbl = List.zip_exn idx (cstore ~en idx) in
       concat_lsb
-        (List.init 16 ~f:(fun k ->
+        (List.init width ~f:(fun k ->
            Option.value (List.Assoc.find tbl k ~equal:Int.equal) ~default:gnd))
     in
+    let mode = creg ~en:(cfgw r_mode) ~width:16 mode_present in
+    let xrnet = creg ~en:(cfgx x_rnet) ~width:3 xrnet_present in
+    let xck = creg ~en:(cfgx x_ck) ~width:4 xck_present in
+    let rn = bit xrnet xr_rn
+    and rsel = select xrnet 2 1
+    and co_m = bit xck xc_co
+    and cpol = bit xck xc_cpol
+    and cpha = bit xck xc_cpha
+    and cod = bit xck xc_cod in
+    let xtab = List.init 3 ~f:(fun k -> creg ~en:(cfgx (x_tab + k)) ~width:(2 * e_width) xtab_present) in
+    let xcode = creg ~en:(cfgx x_code) ~width:6 xcode_present in
+    let code_m = bit xcode xt_on
+    and k3 = bit xcode xt_k3
+    and lut = select xcode 5 2 in
+    let xstuff = creg ~en:(cfgx x_stuff) ~width:5 xstuff_present in
+    let xpsel = creg ~en:(cfgx x_psel) ~width:4 xpsel_present in
+    let st_on = bit xstuff xs_on
+    and st_eq = bit xstuff xs_eq
+    and st_k = select xstuff 4 2 in
+    let ps_on = bit xpsel xp_on
+    and ps_net = bit xpsel xp_net
+    and ps_sel = select xpsel 3 2 in
     let mb k = bit mode k in
     let idle_lvl = mb m_idle_lvl
     and idle_drv = mb m_idle_drv
@@ -550,9 +958,8 @@ struct
     and ef = mb m_efall
     and es_m = mb m_es
     and rsy_m = mb m_rsy
-    and mon_m = mb m_mon
-    and arb_m = mb m_arb
     and st_m = mb m_stamp
+    and hs_m = mb m_hs
     and ln_m = mb m_lanes in
     let csel = select mode 7 6 in
     let a = concat_lsb (cstore ~en:(cfgw r_a) (List.init w ~f:Fn.id))
@@ -570,6 +977,19 @@ struct
     and k_last = wire 1
     and k_rep = wire 1
     and k_seg = wire 1
+    and k_mon = wire 1
+    and k_arb = wire 1
+    and cph = wire 1
+    and sp = wire 1
+    and cst = wire 1
+    and rl = wire 1
+    and m0 = wire 1
+    and m1 = wire 1
+    and hunt = wire 1
+    and run = wire 3
+    and prv = wire 1
+    and stf = wire 1
+    and full2 = wire 1
     and left = wire lb
     and sr = wire d
     and buf = wire d
@@ -586,15 +1006,17 @@ struct
     and p_rw = is_ph ph_rw
     and p_cw = is_ph ph_cw in
     (* sources: rx is what reads take, esrc what edges are seen on *)
-    let net =
+    let net_at s =
       match p.nets with
       | 0 -> gnd
-      | 2 -> mux (lsb csel) (bits_lsb i.nets)
-      | _ -> mux csel (bits_lsb i.nets)
+      | 2 -> mux (lsb s) (bits_lsb i.nets)
+      | _ -> mux s (bits_lsb i.nets)
     in
+    let net = net_at csel in
     let netsel = nsel |: ck_m in
     let esrc = mux2 netsel net i.pin_s in
-    let rx = mux2 (netsel &: ~:ck_m) net i.pin_s in
+    let rx0 = mux2 (netsel &: ~:ck_m) net i.pin_s in
+    let rx = if ft.rnet then mux2 rn (net_at rsel) rx0 else rx0 in
     let rise = esrc &: ~:eprev
     and fall = ~:esrc &: eprev in
     let ed = (er &: rise) |: (ef &: fall)
@@ -607,7 +1029,9 @@ struct
     let start_wait = ~:k_seg &: ~:k_tx &: (es_m |: rsy_m) in
     let off_start = p_off &: cv &: ~:cs &: ~:st_m &: (~:start_wait |: ed) in
     let ech = (p_ch &: (tick |: rs_ok)) |: off_start |: (p_cw &: ed_n &: a_zero) in
-    let erd = (p_rd &: tick) |: (p_rw &: mux2 ck_m ed (rise |: fall)) in
+    (* the code table's sub-phase boundary: the end of phase 0 of 3 *)
+    let esub = if ft.code then code_m &: k3 &: p_rd &: tick &: ~:sp else gnd in
+    let erd = (p_rd &: tick &: ~:esub) |: (p_rw &: mux2 ck_m ed (rise |: fall)) in
     let c_start = ech &: cv &: ~:cs in
     let seg_start = c_start &: k_seg in
     let word_start = c_start &: ~:k_seg in
@@ -616,37 +1040,117 @@ struct
     let idle_end = ech &: ~:cv in
     let mrx = manch_m &: ~:k_tx in
     let last = left ==:. 0 in
-    let lastrd = erd &: last in
+    (* bit stuffing: the bit after k equal bits (eq) or k ones is a stuff
+       bit, the complement of the last (eq) or 0 *)
+    let stc = if ft.stuff then st_on else gnd in
+    let stf_now = stc &: (run ==: st_k) in
+    let stf_cur = if ft.stuff then mux2 wbit stf_now stf else gnd in
+    let sval = st_eq &: ~:prv in
+    let bcur = mux2 stf_cur sval (lsb sr) in
+    let hunt_v = if ft.hs then hunt else gnd in
+    (* a bit read that is not data: a stuff bit, or a hunted idle bit *)
+    let skip = stf_cur |: hunt_v in
+    (* the code table (section 7): the entry of the phase that begins (TX),
+       the levels expected in the phase that ends (RX) *)
+    let cm = if ft.code then code_m else gnd in
+    let tab k = List.nth_exn xtab k in
+    let half x dd = mux2 dd (select x ((2 * e_width) - 1) e_width) (sel_bottom x e_width) in
+    let op_of e k = select e (k + 2) k in
+    let cst_v = if ft.code then cst else gnd in
+    let apply op cur = (bit op 1 &: cur) ^: bit op 0 ^: (bit op 2 &: cst_v) in
+    let d_tx = k_tx &: bcur in
+    let ph_next = mux2 esub (tab 1) (mux2 erd (mux2 k3 (tab 2) (tab 1)) (tab 0)) in
+    let e_tx = half ph_next d_tx in
+    let lvl_code = apply (op_of e_tx e_pin) (lsb lvl) in
+    let ck_now = cpol ^: cph in
+    let aux_code = apply (op_of e_tx e_aux) ck_now ^: cpol in
+    let len_b = bit e_tx e_len in
+    let ph_cur = mux2 (esub |: ~:k3) (tab 0) (tab 1) in
+    let expect dd = apply (op_of (half ph_cur dd) e_pin) rl in
+    let m0n = m0 &: (rx ==: expect gnd)
+    and m1n = m1 &: (rx ==: expect vdd) in
+    let dec = if ft.code_rx then mux2 (m0n ^: m1n) m1n rx else rx in
+    let viol = if ft.code_rx then cm &: ~:m0n &: ~:m1n else gnd in
+    let rl_rd = apply (op_of (half ph_next dec) e_pin) rx in
+    let s_next = mux (mux2 k_tx bcur dec @: cst_v) (bits_lsb lut) in
+    let rxd = mux2 cm dec rx in
+    (* the bit of this read (sent or read), the run after it *)
+    let b_rd = mux2 k_tx bcur rxd in
+    let run_inc = mux2 (run ==:. 7) run (run +:. 1) in
+    let run_new = mux2 st_eq (mux2 (b_rd ==: prv) run_inc (of_int ~width:3 1)) (mux2 b_rd run_inc (zero 3)) in
+    let pend_stuff = stc &: ~:skip &: (run_new ==: st_k) in
+    (* the word ends at its last data bit's read, unless a stuff bit follows
+       (it ends at that one's read) *)
+    let lastrd = erd &: last &: ~:hunt_v &: ~:pend_stuff in
+    let erd_data = erd &: ~:skip in
+    let stuff_err = stc &: erd &: stf_cur &: ~:k_tx &: (rxd ^: sval) in
+    (* hunt: the last n bits read (newest at bit 0; before the hunt, idle
+       levels) against the item's data, n = left + 1 while hunting *)
+    let hw = if ft.hs1 then 1 else d in
+    let hh = wire hw in
+    let hh_new = if hw = 1 then rxd else select hh (d - 2) 0 @: rxd in
+    let hmask = concat_lsb (List.init hw ~f:(fun j -> of_int ~width:lb j <=: left)) in
+    let hunt_found = hunt_v &: erd &: ((hh_new ^: sel_bottom sr hw) &: hmask ==:. 0) in
     (* readback *)
-    let lost_now = if ft.mon then arb_m &: erd &: k_tx &: drv &: lv0 &: ~:rx else gnd in
+    let lost_now = if ft.mon then k_arb &: erd &: k_tx &: drv &: lv0 &: ~:rx else gnd in
     let mis_now =
       if ft.mon
-      then mon_m &: erd &: k_tx &: drv &: (rx ^: lv0) &: ~:(arb_m &: lv0 &: ~:rx)
+      then k_mon &: erd &: k_tx &: drv &: (rx ^: lv0) &: ~:(k_arb &: lv0 &: ~:rx)
       else gnd
     in
+    let mis_now = mis_now |: (erd &: k_keep &: viol) |: stuff_err in
     let tx' = k_tx &: ~:lost_now
     and keep' = k_keep |: lost_now
     and rep' = k_rep |: lost_now
     and last' = k_last &: ~:lost_now in
     let pend = full &: ~:lost_now in
     (* the bus: an item goes into buf; the pending item's command into bk *)
-    let blk = cv &: cs &: k_keep &: last in
-    let txr = ~:full &: ~:res &: ~:blk in
+    let blk = cv &: cs &: k_keep &: last &: ~:hunt_v in
+    (* psel: a second pending item (slot 2) *)
+    let psc = if ft.psel then ps_on else gnd in
+    let full2_v = if ft.psel then full2 else gnd in
+    let take_pre = full &: ~:lost_now &: (lastrd |: (c_start &: k_seg) |: ~:cv) &: ~:w_stop in
+    let txr = (~:full |: (psc &: ~:full2_v &: cv &: ~:take_pre)) &: ~:res &: ~:blk in
     let item_ok = w_item &: txr &: ~:lost_now in
+    let item_ok2 = item_ok &: full in
+    let item_ok = item_ok &: ~:full in
     let f_idx = List.init lb ~f:Fn.id @ [ f_tx; f_keep; f_last; f_rep; f_seg ] in
     let f_idx = if ft.drive then f_idx else List.filter f_idx ~f:(fun k -> k <> f_tx) in
+    let f_idx = if ft.mon then f_idx @ [ f_mon; f_arb ] else f_idx in
     let bk =
       let tbl = List.zip_exn f_idx (store ~en:item_ok ~src:i.f ~src_q:i.f_q f_idx) in
       fun k -> Option.value (List.Assoc.find tbl k ~equal:Int.equal) ~default:gnd
+    in
+    let bk1 = bk in
+    (* psel: slot 2, and the choice at the current word's last read: slot 2
+       if both are full and the select bit is 1 *)
+    let sel2 =
+      if ft.psel
+      then (
+        let sbit = mux2 ps_net (net_at ps_sel) rxd in
+        full2 &: sbit)
+      else gnd
+    in
+    let bk =
+      if ft.psel
+      then (
+        let tbl2 = List.zip_exn f_idx (store ~en:item_ok2 ~src:i.f ~src_q:i.f_q f_idx) in
+        let bk2 k = Option.value (List.Assoc.find tbl2 k ~equal:Int.equal) ~default:gnd in
+        fun k -> mux2 sel2 (bk2 k) (bk1 k))
+      else bk1
     in
     let b_n = concat_lsb (List.init lb ~f:bk)
     and b_tx = bk f_tx
     and b_keep = bk f_keep
     and b_last = bk f_last
     and b_rep = bk f_rep
-    and b_seg = bk f_seg in
+    and b_seg = bk f_seg
+    and b_mon = bk f_mon
+    and b_arb = bk f_arb in
     let frees = lastrd |: seg_start in
     let take_buf = pend &: (frees |: ~:cv) &: ~:w_stop in
+    let buf2 = if ft.psel then gr ~en:item_ok2 (sel_bottom i.wd d) else zero d in
+    let buf_t = if ft.psel then mux2 sel2 buf2 buf else buf in
     let rpt = lastrd &: ~:take_buf &: rep' in
     let rearm = rpt &: es_m &: ~:tx' in
     let tail = lastrd &: ~:take_buf &: ~:rep' in
@@ -657,7 +1161,7 @@ struct
     let dep_ok = deposit &: ~:over_now in
     (* the shift *)
     let rot = k_rep &: k_tx in
-    let sr_sh1 = mux2 rot (lsb sr) rx @: select sr (d - 1) 1 in
+    let sr_sh1 = mux2 rot (lsb sr) rxd @: select sr (d - 1) 1 in
     let sr_sh =
       if ft.lanes
       then
@@ -667,7 +1171,7 @@ struct
           sr_sh1
       else sr_sh1
     in
-    sr <== gr ~en:(take_buf |: erd) (mux2 take_buf buf sr_sh);
+    sr <== gr ~en:(take_buf |: erd_data) (mux2 take_buf buf_t sr_sh);
     let kk =
       gr
         ~en:(take_buf |: erd)
@@ -677,7 +1181,9 @@ struct
            ; mux2 take_buf b_last last'
            ; mux2 take_buf b_rep rep'
            ; mux2 take_buf b_seg k_seg
-           ; mux2 (take_buf |: rpt) b_n (left -:. 1)
+           ; mux2 (take_buf |: rpt) b_n (mux2 (skip |: (pend_stuff &: last)) left (left -:. 1))
+           ; (if ft.mon then mux2 take_buf b_mon k_mon else gnd)
+           ; (if ft.mon then mux2 take_buf b_arb k_arb else gnd)
            ])
     in
     k_tx <== bit kk 0;
@@ -686,14 +1192,21 @@ struct
     k_rep <== bit kk 3;
     k_seg <== bit kk 4;
     left <== select kk (4 + lb) 5;
+    k_mon <== (if ft.mon then bit kk (5 + lb) else gnd);
+    k_arb <== (if ft.mon then bit kk (6 + lb) else gnd);
     cv <== r (mux2 w_stop gnd (mux2 take_buf vdd (mux2 (tail |: seg_start) gnd cv)));
     cs <== r (mux2 take_buf gnd (mux2 rearm gnd (mux2 wbit vdd cs)));
     sg <== r (mux2 w_stop gnd (mux2 ech seg_start sg));
     full <== r (mux2 w_stop gnd (mux2 item_ok vdd (mux2 (take_buf |: lost_now) gnd full)));
+    (if ft.psel
+     then full2 <== r (mux2 (w_stop |: take_buf |: lost_now) gnd (mux2 item_ok2 vdd full2))
+     else full2 <== gnd);
     let wdd = sel_bottom i.wd d in
-    let dep_val = if ft.stamp then mux2 stamp_ev (sel_bottom i.tbase d) sr_sh else sr_sh in
+    (* a word that ends at a trailing stuff bit has its last data bit in sr *)
+    let sr_dep = if ft.stuff then mux2 skip sr sr_sh else sr_sh in
+    let dep_val = if ft.stamp then mux2 stamp_ev (sel_bottom i.tbase d) sr_dep else sr_dep in
     buf <== gr ~en:(item_ok |: dep_ok) (mux2 item_ok wdd dep_val);
-    res <== r (mux2 dep_ok vdd (mux2 i.rd gnd res));
+    res <== r (mux2 w_stop gnd (mux2 dep_ok vdd (mux2 i.rd gnd res)));
     (* the timer *)
     let load_a =
       (wbit &: ~:ck_m &: ~:mrx)
@@ -702,6 +1215,10 @@ struct
       |: (erd &: mrx &: ~:ck_m &: ~:rearm)
     in
     let load_b = erd &: ~:ck_m &: ~:mrx &: ~:rearm in
+    (* with the code table, each phase's length is its entry's (a or b) *)
+    let cev = wbit |: esub |: (erd &: ~:rearm) in
+    let load_a = mux2 cm (cev &: ~:len_b) load_a
+    and load_b = mux2 cm (cev &: len_b) load_b in
     cnt
     <== gr
           ~en:(seg_start |: load_a |: load_b |: p_ch |: p_rd)
@@ -722,7 +1239,7 @@ struct
              ]);
     (* the pin *)
     let rep4 x = if lw = 1 then x else repeat x lw in
-    let bit_now = lsb sr in
+    let bit_now = bcur in
     let lvl_word1 = mux2 k_tx (bit_now ^: manch_m) idle_lvl in
     let lvl_word =
       if ft.lanes
@@ -737,8 +1254,9 @@ struct
              ~default:lvl
              [ { With_valid.valid = idle_now; value = rep4 idle_lvl }
              ; { valid = seg_start; value = rep4 k_keep }
-             ; { valid = wbit; value = lvl_word }
+             ; { valid = wbit; value = mux2 (cm &: k_tx) (rep4 lvl_code) lvl_word }
              ; { valid = mid; value = rep4 bit_now }
+             ; { valid = cm &: k_tx &: (esub |: erd); value = rep4 lvl_code }
              ]);
     drv
     <== r
@@ -747,8 +1265,74 @@ struct
              [ { With_valid.valid = idle_now; value = idle_drv }
              ; { valid = seg_start |: wbit; value = k_tx }
              ]);
+    (* the clock out: cpol while no word bit is current; in a bit, cpha for
+       [E_change, E_read), ~cpha for [E_read, next E_change) *)
+    (if aux_out
+     then
+       cph
+       <== r
+             (priority_select_with_default
+                ~default:cph
+                [ { With_valid.valid = idle_now |: seg_start |: rearm; value = gnd }
+                ; { valid = cm &: (wbit |: esub |: erd); value = aux_code }
+                ; { valid = co_m &: wbit; value = cpha }
+                ; { valid = co_m &: erd; value = ~:cpha }
+                ])
+     else cph <== gnd);
+    (* the code table's registers: sub-phase, state, the receive's level
+       before the phase and its matches so far *)
+    (if ft.code
+     then (
+       sp <== r (mux2 (wbit |: erd |: w_stop) gnd (mux2 esub vdd sp));
+       cst <== r (mux2 idle_now gnd (mux2 (cm &: erd) s_next cst))));
+    (if ft.code && ft.code_rx
+     then (
+       rl
+       <== r
+             (priority_select_with_default
+                ~default:rl
+                [ { With_valid.valid = c_start &: ~:k_seg &: (p_off |: sg); value = rx }
+                ; { valid = esub; value = rx }
+                ; { valid = erd; value = rl_rd }
+                ]);
+       m0 <== r (mux2 wbit vdd (mux2 esub m0n m0));
+       m1 <== r (mux2 wbit vdd (mux2 esub m1n m1)))
+     else (
+       rl <== gnd;
+       m0 <== vdd;
+       m1 <== vdd));
+    if not ft.code
+    then (
+      sp <== gnd;
+      cst <== gnd);
+    (* stuffing: the run (from the frame's first word), the last bit, this
+       bit a stuff bit *)
+    (if ft.stuff
+     then (
+       run
+       <== r
+             (mux2
+                (idle_now |: seg_start)
+                (zero 3)
+                (mux2 (stc &: erd &: ~:hunt_v) run_new run));
+       prv <== r (mux2 (erd &: ~:hunt_v) b_rd prv);
+       stf <== r (mux2 (idle_now |: seg_start) gnd (mux2 wbit stf_now stf)))
+     else (
+       run <== zero 3;
+       prv <== gnd;
+       stf <== gnd));
+    (* hunt: an RX word starting from idle (or after a segment) with hs
+       drops its reads until the last n equal its data (the pattern) *)
+    let hunt_start = word_start &: hs_m &: ~:k_tx &: k_keep &: (p_off |: sg) in
+    (if ft.hs
+     then (
+       hunt <== r (mux2 (w_stop |: hunt_found) gnd (mux2 hunt_start vdd hunt));
+       hh <== gr ~en:(hunt_start |: (hunt_v &: erd)) (mux2 hunt_start (repeat idle_lvl hw) hh_new))
+     else (
+       hunt <== gnd;
+       hh <== zero hw));
     eprev <== r esrc;
-    let set = concat_lsb [ idle_end &: ~:k_last; over_now; mis_now; lost_now ] in
+    let set = concat_lsb [ idle_end &: ~:k_last &: ~:co_m; over_now; mis_now; lost_now ] in
     let clr = mux2 w_clr (sel_bottom i.f 4) (zero 4) in
     fl <== r (set |: (fl &: ~:clr));
     let o =
@@ -756,6 +1340,8 @@ struct
       ; pin_oe = (if ft.od then drv &: ~:(od_m &: lv0) else drv)
       ; lane_o = (if ft.lanes then select lvl 3 1 else zero 3)
       ; lane_oe = (if ft.lanes then drv &: ln_m else gnd)
+      ; ck_o = (if aux_out then ck_now &: ~:cod else gnd)
+      ; ck_oe = (if aux_out then (co_m |: cm) &: ~:(cod &: ck_now) else gnd)
       ; q = buf
       ; txr
       ; rxv = res
@@ -793,6 +1379,23 @@ struct
       ; k_last
       ; k_rep
       ; k_seg
+      ; k_mon
+      ; k_arb
+      ; b_mon
+      ; b_arb
+      ; cph
+      ; xrnet
+      ; xck
+      ; xtab
+      ; xcode
+      ; esub
+      ; sp
+      ; cst
+      ; rl
+      ; m0
+      ; m1
+      ; hunt
+      ; hh
       ; b_n
       ; b_tx
       ; b_keep

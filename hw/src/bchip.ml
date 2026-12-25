@@ -30,6 +30,13 @@
      0x2000-0x27FF  data SRAM words, byte 2w low, 2w+1 high (a write of
                     the low byte is staged, the high byte writes the word)
      0x3200 + k     net k's pin (0..19), k < 4
+     0x3210 + k     clock net k's source: the port (0..19) whose ck_o /
+                    ck_oe (clock out, or the code table's aux) drive it, k < 4
+     0x3220 + p     pin p's driver, p < 15 (uio[0..7] = 0..7, uo[0..6] =
+                    8..14; ui pins can't be driven): 0 its own port, 4 + k
+                    clock net k (out and oe; a uo pin takes the level only,
+                    TT uo has no enable). Reset: 0 (own port). A uo port
+                    reads back what its pad drives, so also the clock.
      0x4000 + 0x100 ch + j   channel ch's data window: even j = low byte of
                     the head word, odd j = high byte; a read of an odd byte
                     pops; a write of an even byte stages, of an odd byte
@@ -60,6 +67,10 @@ let win_base = 0x4000
 
 let net_base = 0x3200
 let nets = 4
+let ck_src_base = 0x3210
+let ck_nets = 4
+let pin_drv_base = 0x3220
+let drive_pins = 15 (* uio[0..7], uo[0..6]: ports 0..14 *)
 
 let silicon () =
   match !Sram.target with
@@ -67,13 +78,17 @@ let silicon () =
   | Simulation -> false
 ;;
 
-(* Port classes (tport.ml §5), d = 16, w = 12, 4 nets each:
-     ui    ports 15..19 (ui[0..4]): input only (no drive, od, mon, lanes)
+(* Port classes (tport.ml §5), d = 16, w = 12, 4 nets each; every class
+   has rnet, every driving class co:
+     ui    ports 15..19 (ui[0..4]): input only (no drive, od, mon, lanes, co),
+           with the pattern hunt (hs: ethernet's SFD hunt on ui 0 needs it)
      uo    ports 8..14  (uo[0..6]): no od, no stamp; the pad is always
            driven (TT uo has no enable), with pin_o
-     uio   ports 1..7   (uio[1..7]): everything but lanes
-     lead  port 0       (uio[0]): everything, with lanes (io1..3 =
-           uio[1..3], the qspi group) *)
+     uio   ports 1..7   (uio[1..7]): everything but lanes, with the
+           line-code table and the pattern hunt (hs)
+     lead  port 0       (uio[0]): the same, with lanes (io1..3 =
+           uio[1..3], the qspi group)
+   Not built (generator flags, A/B in .hub/tmp/T_report.md): stuff, psel. *)
 type cls =
   | Ui
   | Uo
@@ -103,10 +118,10 @@ let params ?(silicon = false) c =
   let all = Tport.all in
   let feat =
     match c with
-    | Ui -> { all with drive = false; od = false; mon = false; lanes = false }
+    | Ui -> { all with drive = false; od = false; mon = false; lanes = false; co = false; hs = true }
     | Uo -> { all with od = false; stamp = false; lanes = false }
-    | Uio -> { all with lanes = false }
-    | Lead -> { all with lanes = true }
+    | Uio -> { all with lanes = false; code = true; hs = true }
+    | Lead -> { all with lanes = true; code = true; hs = true }
   in
   { Tport.default with feat; nets; silicon }
 ;;
@@ -310,8 +325,9 @@ let create (i : _ I.t) : _ O.t =
   in
   (* ports: the barrel's bus in W, and its copy one cycle late (wd_q, f_q:
      the silicon latches' data) *)
+  let p_f = uresize bo.p_f (Tp.I.port_widths.f) in
   let wd_q = r bo.p_wd
-  and f_q = r bo.p_f in
+  and f_q = r p_f in
   let ps k = List.nth_exn pin_s k in
   let po =
     List.init ports ~f:(fun p ->
@@ -325,7 +341,7 @@ let create (i : _ I.t) : _ O.t =
         ; nets = net_v
         ; wr = bit bo.p_wr p
         ; op = bo.p_op
-        ; f = bo.p_f
+        ; f = p_f
         ; wd = bo.p_wd
         ; wd_q
         ; f_q
@@ -335,14 +351,30 @@ let create (i : _ I.t) : _ O.t =
   (* io1..3 of the qspi group: the leader's lane outputs while it drives
      them (lane_oe), else their own ports' *)
   let lead = List.hd_exn po in
+  (* the clock nets: clock net k is port ck_src[k]'s ck output *)
+  let hreg addr bits = r ~enable:(bus.write &: (bus.addr ==:. addr)) (sel_bottom bus.wdata bits) in
+  let ck_src = List.init ck_nets ~f:(fun k -> hreg (ck_src_base + k) 5) in
+  let ck_net f = List.map ck_src ~f:(fun s -> Barrel.pmux s (List.map po ~f) ~default:gnd) in
+  let ck_o = ck_net (fun (o : _ Tp.O.t) -> o.ck_o)
+  and ck_oe = ck_net (fun (o : _ Tp.O.t) -> o.ck_oe) in
+  (* each drivable pin's driver: 0 its own port, 4 + k clock net k *)
+  let pin_drv = List.init drive_pins ~f:(fun p -> hreg (pin_drv_base + p) 3) in
   List.iteri po ~f:(fun p (o : _ Tp.O.t) ->
-    if p >= 1 && p <= 3
-    then (
-      List.nth_exn pin_out p <== mux2 lead.lane_oe (bit lead.lane_o (p - 1)) o.pin_o;
-      List.nth_exn pin_oe p <== (lead.lane_oe |: o.pin_oe))
-    else (
-      List.nth_exn pin_out p <== o.pin_o;
-      List.nth_exn pin_oe p <== o.pin_oe));
+    let own_o, own_oe =
+      if p >= 1 && p <= 3
+      then mux2 lead.lane_oe (bit lead.lane_o (p - 1)) o.pin_o, lead.lane_oe |: o.pin_oe
+      else o.pin_o, o.pin_oe
+    in
+    let out, oe =
+      if p < drive_pins
+      then (
+        let s = List.nth_exn pin_drv p in
+        let k = sel_bottom s 2 in
+        mux2 (msb s) (mux k ck_o) own_o, mux2 (msb s) (mux k ck_oe) own_oe)
+      else own_o, own_oe
+    in
+    List.nth_exn pin_out p <== out;
+    List.nth_exn pin_oe p <== oe);
   let vec f = concat_lsb (List.map po ~f) in
   let bi : _ Barrel.I.t =
     { clock
@@ -370,10 +402,18 @@ let create (i : _ I.t) : _ O.t =
   let odd_d = r odd in
   let net_rd =
     r
-      (mux2
-         (in_ net_base (net_base + nets))
-         (uresize (mux (sel_bottom bus.addr 2) net_sel) 8)
-         (zero 8))
+      (priority_select_with_default
+         ~default:(zero 8)
+         [ { With_valid.valid = in_ net_base (net_base + nets)
+           ; value = uresize (mux (sel_bottom bus.addr 2) net_sel) 8
+           }
+         ; { valid = in_ ck_src_base (ck_src_base + ck_nets)
+           ; value = uresize (mux (sel_bottom bus.addr 2) ck_src) 8
+           }
+         ; { valid = in_ pin_drv_base (pin_drv_base + drive_pins)
+           ; value = uresize (Barrel.pmux (sel_bottom bus.addr 4) pin_drv ~default:(zero 3)) 8
+           }
+         ])
   in
   let sram_rd = mux2 sram_d (mux2 odd_d (select b_dout 15 8) (select b_dout 7 0)) (zero 8) in
   rdata <== (bo.rdata |: ch.rdata |: net_rd |: sram_rd);

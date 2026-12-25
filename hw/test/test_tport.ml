@@ -27,6 +27,7 @@ struct
     ; ours : (int, int * int) Hashtbl.t (* cycle -> pin_o, pin_oe *)
     ; fls : (int, int) Hashtbl.t (* cycle -> flags *)
     ; lanes_o : (int, int) Hashtbl.t (* cycle -> io3..io0 driven *)
+    ; cks : (int, int * int) Hashtbl.t (* cycle -> ck_o, ck_oe *)
     ; mutable other : int -> int (* the other side's level (1 = released) *)
     ; mutable od : bool (* wired-AND *)
     ; mutable nets : int -> int -> int (* net k at cycle t (before sync) *)
@@ -46,6 +47,7 @@ struct
       ; ours = Hashtbl.create (module Int)
       ; fls = Hashtbl.create (module Int)
       ; lanes_o = Hashtbl.create (module Int)
+      ; cks = Hashtbl.create (module Int)
       ; other = (fun _ -> 1)
       ; od = false
       ; nets = (fun _ _ -> 0)
@@ -78,6 +80,7 @@ struct
     Hashtbl.set h.ours ~key:t ~data:(po, oe);
     Hashtbl.set h.fls ~key:t ~data:(Bits.to_int !(h.o.flags));
     Hashtbl.set h.lanes_o ~key:t ~data:((Bits.to_int !(h.o.lane_o) lsl 1) lor po);
+    Hashtbl.set h.cks ~key:t ~data:(Bits.to_int !(h.o.ck_o), Bits.to_int !(h.o.ck_oe));
     let ot = h.other t in
     let v =
       if h.od then (if oe = 1 then 0 else 1) land ot else if oe = 1 then po else ot
@@ -99,11 +102,11 @@ struct
     <- (fun () ->
          h.i.wr := Bits.vdd;
          set h.i.op 2 op;
-         set h.i.f 9 f;
+         set h.i.f Tp.f_width f;
          set h.i.wd 16 wd);
     step h;
     (* the delayed copies (used by the silicon latches only) *)
-    set h.i.f_q 9 f;
+    set h.i.f_q Tp.f_width f;
     set h.i.wd_q 16 wd;
     t
   ;;
@@ -118,7 +121,21 @@ struct
   let stop h = write h ~op:Tp.op_stop ~f:0 ~wd:0
   let clr h = ignore (write h ~op:Tp.op_clr ~f:0xf ~wd:0 : int)
 
-  let item ?(tx = false) ?(keep = false) ?(last = false) ?(rep = false) ?(seg = false) h ~n data =
+  (* an extended register *)
+  let cfgx h x v = ignore (write h ~op:Tp.op_cfg ~f:(Tp.f_ext x) ~wd:v : int)
+
+  let item
+    ?(tx = false)
+    ?(keep = false)
+    ?(last = false)
+    ?(rep = false)
+    ?(seg = false)
+    ?(mon = false)
+    ?(arb = false)
+    h
+    ~n
+    data
+    =
     let b x k = if x then 1 lsl k else 0 in
     let f =
       ((n - 1) land 0xf)
@@ -127,6 +144,8 @@ struct
       lor b last Tp.f_last
       lor b rep Tp.f_rep
       lor b seg Tp.f_seg
+      lor b mon Tp.f_mon
+      lor b arb Tp.f_arb
     in
     write h ~op:Tp.op_item ~f ~wd:data
   ;;
@@ -170,6 +189,8 @@ struct
   let ours_o h t = fst (Hashtbl.find_exn h.ours t)
   let flags_at h t = Hashtbl.find_exn h.fls t
   let lanes_at h t = Hashtbl.find_exn h.lanes_o t
+  let ck_at h t = fst (Hashtbl.find_exn h.cks t)
+  let ckoe_at h t = snd (Hashtbl.find_exn h.cks t)
 
   (* the first cycle in [lo, hi) where f holds *)
   let first f ~lo ~hi = List.find (List.range lo hi) ~f
@@ -472,10 +493,10 @@ let%expect_test "readback: a mismatch sets the flag in the cycle after the read"
   let a = 4
   and b = 4 in
   let p = a + b in
-  B.cfg h ~mode:[ m_od, 1; m_mon, 1; m_idle_lvl, 1 ] ~a ~b;
+  B.cfg h ~mode:[ m_od, 1; m_idle_lvl, 1 ] ~a ~b;
   h.od <- true;
   ignore (B.stop h : int);
-  let w = B.item h ~tx:true ~last:true ~n:8 0xFF in
+  let w = B.item h ~tx:true ~mon:true ~last:true ~n:8 0xFF in
   let s = w + 3 in
   (* the other side pulls bit 3 low *)
   h.other <- (fun t -> if t >= s + (3 * p) && t < s + (4 * p) then 0 else 1);
@@ -500,12 +521,12 @@ let%expect_test "arbitration: a 1 sent and a 0 read loses: release at the next c
   let a = 4
   and b = 4 in
   let p = a + b in
-  B.cfg h ~mode:[ m_od, 1; m_mon, 1; m_arb, 1; m_idle_lvl, 1 ] ~a ~b;
+  B.cfg h ~mode:[ m_od, 1; m_idle_lvl, 1 ] ~a ~b;
   h.od <- true;
   ignore (B.stop h : int);
   let ours = 0b1101_0110
   and theirs = 0b1101_0010 in
-  let w = B.item h ~tx:true ~n:8 ours in
+  let w = B.item h ~tx:true ~mon:true ~arb:true ~n:8 ours in
   let s = w + 3 in
   h.other <- nrz ~o:s ~p (bytes_lsb [ theirs; 0x9C ]);
   B.when_ready h;
@@ -695,5 +716,372 @@ let%expect_test "lanes: 4 bits a read, io3 = the word's top bit" =
   [%expect {|
     a a b b c c d d
     read 1234, rxv from w + 17
+    |}]
+;;
+
+(* ---------------- clock out (co) ---------------- *)
+
+let ck_cfg ?(cpol = 0) ?(cpha = 0) ?(cod = 0) h =
+  B.cfgx h x_ck ((1 lsl xc_co) lor (cpol lsl xc_cpol) lor (cpha lsl xc_cpha) lor (cod lsl xc_cod))
+;;
+
+(* the cycles in [lo, hi) where the clock pad rises (from 0 to 1) *)
+let ck_edges h ~lo ~hi ~rise =
+  List.filter (List.range (lo + 1) hi) ~f:(fun t ->
+    let c = B.ck_at h t
+    and c0 = B.ck_at h (t - 1) in
+    if rise then c = 1 && c0 = 0 else c = 0 && c0 = 1)
+;;
+
+let%expect_test "co: a jtag/swd-like transfer: TX word then RX word, one port drives the clock" =
+  let h = B.create () in
+  let a = 3
+  and b = 3 in
+  B.cfg h ~mode:[ m_idle_lvl, 1; m_idle_drv, 1 ] ~a ~b;
+  ck_cfg h;
+  ignore (B.stop h : int);
+  (* the target: samples our data at each rising clock edge; after 8 of
+     them it drives 0x3C, a bit per falling edge (changes on the fall) *)
+  let rises t = List.length (ck_edges h ~lo:0 ~hi:(t + 1) ~rise:true)
+  and falls t = List.length (ck_edges h ~lo:0 ~hi:(t + 1) ~rise:false) in
+  h.other
+  <- (fun t ->
+       if rises t < 8
+       then 1
+       else (
+         let j = falls t - 8 in
+         if j >= 0 && j < 8 then (0x3C lsr j) land 1 else 1));
+  let w = B.item h ~tx:true ~n:8 0xA5 in
+  B.when_ready h;
+  ignore (B.item h ~keep:true ~last:true ~n:8 0 : int);
+  let _, v = B.next_result h in
+  B.steps h 10;
+  let r = ck_edges h ~lo:w ~hi:h.now ~rise:true in
+  let sent = List.mapi (List.take r 8) ~f:(fun k t -> B.pad h t lsl k) |> List.fold ~init:0 ~f:( lor ) in
+  Stdio.printf "target got %02x; we read %04x (want 3c in the top byte); flags %d\n" sent v (B.flags h);
+  Stdio.printf "clock rises at %s\n" (String.concat ~sep:" " (List.map r ~f:Int.to_string));
+  Stdio.printf
+    "clock low before w + 3 + a: %b; data released in the RX word: %b\n"
+    (List.for_all (List.range w (w + 3 + a)) ~f:(fun t -> B.ck_at h t = 0))
+    (List.for_all (List.range (List.nth_exn r 8 - a) (List.nth_exn r 15)) ~f:(fun t ->
+       B.ours_oe h t = 0));
+  [%expect {|
+    target got a5; we read 3c00 (want 3c in the top byte); flags 0
+    clock rises at 11 17 23 29 35 41 47 53 59 65 71 77 83 89 95 101
+    clock low before w + 3 + a: true; data released in the RX word: true
+    |}]
+;;
+
+let%expect_test "co: a late item is a pause: the clock idles at cpol, no underrun" =
+  let h = B.create () in
+  B.cfg h ~mode:[ m_idle_drv, 1 ] ~a:2 ~b:2;
+  ck_cfg h ~cpol:1;
+  ignore (B.stop h : int);
+  let w = B.item h ~tx:true ~n:2 0x1 in
+  B.steps h 20;
+  ignore (B.item h ~tx:true ~last:true ~n:2 0x2 : int);
+  B.steps h 12;
+  B.show_changes (B.changes (B.ck_at h) ~lo:(w - 1) ~hi:h.now);
+  B.show_changes (B.changes (B.ours_o h) ~lo:(w - 1) ~hi:h.now);
+  Stdio.printf "flags %d\n" (B.flags h);
+  [%expect {|
+    10:0 12:1 14:0 16:1 31:0 33:1 35:0 37:1
+    8:1 12:0 33:1 37:0
+    flags 0
+    |}]
+;;
+
+let%expect_test "co: cpha 1 (data changes at the leading edge, read at the trailing), open-drain clock" =
+  let h = B.create () in
+  B.cfg h ~mode:[ m_idle_drv, 1 ] ~a:2 ~b:3;
+  ck_cfg h ~cpha:1 ~cod:1;
+  ignore (B.stop h : int);
+  let w = B.item h ~tx:true ~last:true ~n:3 0x5 in
+  B.steps h 20;
+  (* open drain: ck_o is 0, ck_oe is the clock's inverse *)
+  B.show_changes (B.changes (B.ckoe_at h) ~lo:(w - 1) ~hi:h.now);
+  B.show_changes (B.changes (B.ours_o h) ~lo:(w - 1) ~hi:h.now);
+  Stdio.printf "ck_o always 0: %b\n" (List.for_all (List.range w h.now) ~f:(fun t -> B.ck_at h t = 0));
+  [%expect {|
+    8:0 10:1 13:0 15:1 18:0 20:1
+    8:1 13:0 18:1 23:0
+    ck_o always 0: true
+    |}]
+;;
+
+(* ---------------- reads from a net (rnet) ---------------- *)
+
+let%expect_test "rnet: a TX word with keep reads net 1 (a uart tx+rx pair in lockstep)" =
+  let h = B.create () in
+  let a = 4
+  and b = 4 in
+  let p = a + b in
+  B.cfg h ~mode:[ m_idle_lvl, 1; m_idle_drv, 1 ] ~a ~b;
+  B.cfgx h x_rnet ((1 lsl xr_rn) lor (1 lsl xr_rsel));
+  ignore (B.stop h : int);
+  let w = B.item h ~tx:true ~keep:true ~last:true ~n:8 0xFF in
+  (* the rx pin (net 1) carries 0x96 NRZ from our first change; net 0 and
+     our own pin carry other things *)
+  h.nets <- (fun k t -> if k = 1 then nrz ~o:(w + 3) ~p (bits_lsb 0x96 8) t else 0);
+  h.other <- (fun _ -> 0);
+  let _, v = B.next_result h in
+  Stdio.printf "read %04x (want 96 in the top byte)\n" v;
+  [%expect {| read 9600 (want 96 in the top byte) |}]
+;;
+
+(* ---------------- the line-code table ---------------- *)
+
+module C = Bench (struct
+    let p = { Tp.default with feat = { Tp.all with code = true } }
+  end)
+
+let code_cfg h c = List.iter (Code.regs c) ~f:(fun (x, v) -> C.cfgx h x v)
+
+(* a level per half bit (hb cycles each) from [o], [idle] outside *)
+let halves ~idle ~o ~hb l t =
+  if t < o then idle else (match List.nth l ((t - o) / hb) with Some v -> v | None -> idle)
+;;
+
+(* biphase mark, from the level before: 2 half-bit levels per bit *)
+let bmc_halves ~prev bits =
+  List.concat
+    (List.folding_map bits ~init:prev ~f:(fun p b ->
+       let l1 = 1 - p in
+       let l2 = if b = 1 then 1 - l1 else l1 in
+       l2, [ l1; l2 ]))
+;;
+
+let%expect_test "code: biphase mark (BMC) send, then receive it back" =
+  let h = C.create () in
+  let hb = 4 in
+  C.cfg h ~mode:[ m_idle_drv, 1 ] ~a:hb ~b:hb;
+  code_cfg h Code.bmc;
+  ignore (C.stop h : int);
+  let w = C.item h ~tx:true ~last:true ~n:8 0xB2 in
+  C.steps h 80;
+  let want = halves ~idle:0 ~o:(w + 3) ~hb (bmc_halves ~prev:0 (bits_lsb 0xB2 8)) in
+  (* after the last bit: the idle level (0) *)
+  C.expect_wave h ~name:"bmc tx" ~lo:w ~hi:h.now ~what:C.ours_o (fun t ->
+    if t >= w + 3 + (16 * hb) then 0 else want t);
+  (* receive (Code.rx3: a = T/4, b = T/2): the line carries BMC of 0x5A
+     0xC3 (T = 16) from o, idle 1 before; the word is written at o - 2 so
+     that its first change is at the first bit's start *)
+  let h = C.create () in
+  C.cfg h ~mode:[] ~a:4 ~b:8;
+  code_cfg h (Code.rx3 Code.bmc);
+  let o = 40 in
+  let line = bmc_halves ~prev:1 (bytes_lsb [ 0x5A; 0xC3 ]) in
+  h.other <- halves ~idle:1 ~o ~hb:8 line;
+  C.until h (o - 2);
+  ignore (C.item h ~keep:true ~rep:true ~n:8 0 : int);
+  let r1 = C.next_result h in
+  let r2 = C.next_result h in
+  show_results [ r1; r2 ];
+  Stdio.printf "flags %d\n" (C.flags h);
+  [%expect {|
+    bmc tx ok (cycles 7..87)
+    165:5a00 293:c35a
+    flags 0
+    |}]
+;;
+
+let%expect_test "code: ws2812 / dshot pulse widths (3 phases: high a, data a, low b)" =
+  let h = C.create () in
+  let a = 24
+  and b = 27 in
+  C.cfg h ~mode:[ m_idle_drv, 1 ] ~a ~b;
+  code_cfg h Code.pwm3;
+  ignore (C.stop h : int);
+  let w = C.item h ~tx:true ~last:true ~n:4 0b0110 in
+  C.steps h 320;
+  let p = (2 * a) + b in
+  let want t =
+    let s = w + 3 in
+    if t < s || t >= s + (4 * p)
+    then 0
+    else (
+      let j = (t - s) / p
+      and u = (t - s) % p in
+      let bit = (0b0110 lsr j) land 1 in
+      if u < a then 1 else if u < 2 * a then bit else 0)
+  in
+  C.expect_wave h ~name:"ws2812" ~lo:w ~hi:h.now ~what:C.ours_o want;
+  (* high times per bit *)
+  let rises = List.filter (C.changes (C.ours_o h) ~lo:w ~hi:h.now) ~f:(fun (_, v) -> v = 1) in
+  let falls = List.filter (C.changes (C.ours_o h) ~lo:w ~hi:h.now) ~f:(fun (_, v) -> v = 0) in
+  Stdio.printf
+    "high times %s; period %d\n"
+    (String.concat ~sep:" " (List.map2_exn rises falls ~f:(fun (r, _) (f, _) -> Int.to_string (f - r))))
+    p;
+  [%expect {|
+    ws2812 ok (cycles 8..328)
+    high times 24 48 48 24; period 75
+    |}]
+;;
+
+let%expect_test "code: Manchester receive (3 phases, samples at T/4 and 3T/4) with a code violation" =
+  let h = C.create () in
+  let t = 16 in
+  C.cfg h ~mode:[] ~a:(t / 4) ~b:(t / 2);
+  code_cfg h Code.manchester_rx;
+  let o = 40 in
+  (* IEEE: 1 = low, high. bits 1 0 1 1, then a violation (high high:
+     a MIL-STD-1553-like sync half), then 0 0 1 0 *)
+  let mh b = [ 1 - b; b ] in
+  let line = List.concat_map [ 1; 0; 1; 1 ] ~f:mh @ [ 1; 1 ] @ List.concat_map [ 0; 0; 1; 0 ] ~f:mh in
+  h.other <- halves ~idle:0 ~o ~hb:(t / 2) line;
+  (* the word's first change at o: written at o - 2 *)
+  C.until h (o - 2);
+  ignore (C.item h ~keep:true ~last:true ~n:9 0 : int);
+  let _, v = C.next_result h in
+  Stdio.printf "word %03x (bits lsb first: %s); flags %d (mis = violation)\n" (v lsr 7)
+    (String.concat (List.map (bits_lsb (v lsr 7) 9) ~f:Int.to_string))
+    (C.flags h);
+  (* the same line without the violation: no flag *)
+  let h = C.create () in
+  C.cfg h ~mode:[] ~a:(t / 4) ~b:(t / 2);
+  code_cfg h Code.manchester_rx;
+  h.other <- halves ~idle:0 ~o ~hb:(t / 2) (List.concat_map [ 1; 0; 1; 1; 0; 0; 0; 1; 0 ] ~f:mh);
+  C.until h (o - 2);
+  ignore (C.item h ~keep:true ~last:true ~n:9 0 : int);
+  let _, v = C.next_result h in
+  Stdio.printf "clean: %03x flags %d\n" (v lsr 7) (C.flags h);
+  [%expect {|
+    word 09d (bits lsb first: 101110010); flags 4 (mis = violation)
+    clean: 08d flags 0
+    |}]
+;;
+
+let%expect_test "code: pin pairs on aux (ARINC 429 bipolar RZ; SpaceWire data-strobe)" =
+  let h = C.create () in
+  C.cfg h ~mode:[ m_idle_drv, 1 ] ~a:3 ~b:3;
+  code_cfg h Code.arinc;
+  ignore (C.stop h : int);
+  let w = C.item h ~tx:true ~last:true ~n:4 0b1001 in
+  C.steps h 30;
+  let pair t = Printf.sprintf "%d%d" (C.ours_o h t) (C.ck_at h t) in
+  Stdio.printf "arinc A,B per half bit: %s\n"
+    (String.concat ~sep:" " (List.init 9 ~f:(fun k -> pair (w + 3 + (3 * k)))));
+  let h = C.create () in
+  C.cfg h ~mode:[ m_idle_drv, 1 ] ~a:2 ~b:2;
+  code_cfg h Code.spacewire;
+  ignore (C.stop h : int);
+  let w = C.item h ~tx:true ~last:true ~n:8 0b00111010 in
+  C.steps h 40;
+  let ds = List.init 8 ~f:(fun k -> C.ours_o h (w + 3 + (4 * k)), C.ck_at h (w + 3 + (4 * k))) in
+  Stdio.printf "spacewire D,S per bit: %s; exactly one of D, S changes per bit: %b\n"
+    (String.concat ~sep:" " (List.map ds ~f:(fun (a, b) -> Printf.sprintf "%d%d" a b)))
+    (List.for_all2_exn (List.drop_last_exn ds) (List.tl_exn ds) ~f:(fun (d0, s0) (d1, s1) ->
+       (d0 lxor d1) lxor (s0 lxor s1) = 1));
+  [%expect {|
+    arinc A,B per half bit: 10 00 01 00 01 00 10 00 00
+    spacewire D,S per bit: 00 10 00 10 11 10 00 01; exactly one of D, S changes per bit: true
+    |}]
+;;
+
+(* ---------------- A/B: bit stuffing, port-side select, 1-bit hunt ---------------- *)
+
+module X = Bench (struct
+    let p = { Tp.default with feat = { Tp.all with code = true; stuff = true; psel = true; hs = true } }
+  end)
+
+(* the pin's bit j (sampled mid-bit), bits sent from s at period p *)
+let pin_bits h ~s ~p k = List.init k ~f:(fun j -> X.ours_o h (s + (j * p) + (p / 2)))
+let show_bits l = String.concat (List.map l ~f:Int.to_string)
+
+let stuff_cfg h ~eq ~k = X.cfgx h x_stuff (1 lor (Bool.to_int eq lsl xs_eq) lor (k lsl xs_k))
+
+let%expect_test "stuff: usb (a 0 after six 1s), CAN (the complement after five equal), receive, errors" =
+  let p = 8 in
+  let h = X.create () in
+  X.cfg h ~mode:[ m_idle_drv, 1 ] ~a:4 ~b:4;
+  stuff_cfg h ~eq:false ~k:6;
+  ignore (X.stop h : int);
+  let w = X.item h ~tx:true ~last:true ~n:12 0xFFF in
+  X.steps h 140;
+  Stdio.printf "usb  sent 12 ones: %s\n" (show_bits (pin_bits h ~s:(w + 3) ~p 16));
+  let h = X.create () in
+  X.cfg h ~mode:[ m_idle_drv, 1; m_idle_lvl, 1 ] ~a:4 ~b:4;
+  stuff_cfg h ~eq:true ~k:5;
+  ignore (X.stop h : int);
+  (* data 0000011111 1 (lsb first) *)
+  let w = X.item h ~tx:true ~last:true ~n:11 0b11111100000 in
+  X.steps h 140;
+  Stdio.printf "can  sent 00000111111: %s\n" (show_bits (pin_bits h ~s:(w + 3) ~p 14));
+  (* receive the usb line back: 12 ones with the stuff bits, then a
+     stuff error (seven 1s) *)
+  let rx line ~n =
+    let h = X.create () in
+    X.cfg h ~mode:[] ~a:4 ~b:4;
+    stuff_cfg h ~eq:false ~k:6;
+    let o = 40 in
+    h.other <- nrz ~idle:0 ~o ~p line;
+    X.until h (o - 2);
+    ignore (X.item h ~keep:true ~last:true ~n 0 : int);
+    let _, v = X.next_result h in
+    Stdio.printf "recv %04x flags %d\n" (v lsr (16 - n)) (X.flags h)
+  in
+  rx [ 1; 1; 1; 1; 1; 1; 0; 1; 1; 1; 1; 1; 1; 0 ] ~n:12;
+  rx [ 1; 1; 1; 1; 1; 1; 1; 1; 1; 1; 1; 1; 1; 1 ] ~n:12;
+  [%expect {|
+    usb  sent 12 ones: 1111110111111000
+    can  sent 00000111111: 00000111110111
+    recv 0fff flags 0
+    recv 0fff flags 4
+    |}]
+;;
+
+let%expect_test "psel: two items queued; the bit read at the last read picks one" =
+  let run sel =
+    let h = X.create () in
+    let p = 8 in
+    X.cfg h ~mode:[ m_idle_drv, 1 ] ~a:4 ~b:4;
+    X.cfgx h x_psel (1 lor (1 lsl xp_net) lor (2 lsl xp_sel));
+    ignore (X.stop h : int);
+    h.nets <- (fun k _ -> if k = 2 then sel else 0);
+    let w = X.item h ~tx:true ~n:4 0x0 in
+    X.when_ready h;
+    ignore (X.item h ~tx:true ~last:true ~n:4 0x5 : int);
+    X.when_ready h;
+    ignore (X.item h ~tx:true ~last:true ~n:4 0xA : int);
+    Stdio.printf "txr after both: %d; " (Bits.to_int !(h.oa.txr));
+    X.steps h 80;
+    Stdio.printf "net %d: sent %s, flags %d\n" sel (show_bits (pin_bits h ~s:(w + 3) ~p 9)) (X.flags h)
+  in
+  run 0;
+  run 1;
+  [%expect {|
+    txr after both: 0; net 0: sent 000010100, flags 0
+    txr after both: 0; net 1: sent 000001010, flags 0
+    |}]
+;;
+
+let%expect_test "hs: an RX word hunts its pattern (its data, newest bit at bit 0), then n bits; rep follows" =
+  let p = 8 in
+  (* 1. eth-like SFD: preamble 0x55 0x55, SFD 0xD5 (wire order 1010 1011:
+     the last 8 bits read, newest at bit 0, are 0xAB), then 0x3C 0xA7 *)
+  let h = X.create () in
+  X.cfg h ~mode:[ m_hs, 1 ] ~a:4 ~b:4;
+  let w = X.item h ~keep:true ~rep:true ~n:8 0xAB in
+  h.other <- nrz ~idle:0 ~o:w ~p ([ 0; 0; 0 ] @ bytes_lsb [ 0x55; 0x55; 0xD5; 0x3C; 0xA7 ]);
+  let r1 = X.next_result h in
+  let r2 = X.next_result h in
+  show_results [ r1; r2 ];
+  (* 2. a 1-bit hunt: the start bit (pattern = not idle_lvl), then a byte
+     word queued behind it (the hunt word delivers the bit after the start) *)
+  let h = X.create () in
+  X.cfg h ~mode:[ m_hs, 1; m_idle_lvl, 1 ] ~a:4 ~b:4;
+  let w = X.item h ~keep:true ~n:1 0 in
+  X.when_ready h;
+  ignore (X.item h ~keep:true ~rep:true ~n:8 0 : int);
+  h.other <- nrz ~idle:1 ~o:w ~p ([ 1; 1; 1; 1; 1; 0; 1 ] @ bits_lsb 0x5A 8);
+  let r1 = X.next_result h in
+  let r2 = X.next_result h in
+  show_results [ r1; r2 ];
+  Stdio.printf "flags %d\n" (X.flags h);
+  [%expect {|
+    282:3c00 346:a73c
+    58:8000 122:5a00
+    flags 0
     |}]
 ;;

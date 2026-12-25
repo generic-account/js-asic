@@ -9,19 +9,10 @@
    write is late, LD/LDX/POP/CRC, else 1), 2 after a port op if it uses
    port state), from the ops' [facts] below; an op's effect reaches the
    port 4 cycles after it issues (the pipeline). An ISA B word issues as
-   one, with its two ops' facts together. The port's bit FIFOs hold 32 bits each
-   way (bisa.ml section 2):
-   - an OUT must reach the port before its first bit is due (else a period
-     or external-clock line underruns; our clock pauses instead), and
-     blocks while the FIFO has no room;
-   - an IN waits for its bits; it must take them before the FIFO is full
-     (32 more bits arrive);
-   - a timed pulse bit (DRV @T, 2 queued) must be queued before its
-     symbol starts;
-   - a send's IN reads the oldest captured bits (OUT cap); the receive
-     split's late read takes the bits skipped after its first.
-   Loops with no constant count, or long ones, are run 8 passes and must
-   also hold in steady state: a pass's work fits its bits' time. *)
+   one, with its two ops' facts together. The port is tport (one item and
+   one ahead; [simulate] below). Loops with no constant count, or long
+   ones, are run 8 passes and must also hold in steady state: a pass's
+   work fits its bits' time. *)
 module L = Barrel_lower
 module R = Protodsl.Barrel_model
 module Bi = Js_asic.Bisa
@@ -30,50 +21,25 @@ type isa = A | B
 
 let cost ?crc_wide isa ops = match isa with A -> List.length ops | B -> Barrel_code.b_count ?crc_wide ops
 
-(* An op's facts for the issue rule, from its meaning (bisa.ml section 3;
-   the RTL's Hz takes the same from its decode). A CRC's register pair is
-   read and written whole (the poly's width is the chip's). *)
+(* An op's facts for the issue rule, from its meaning: the registers
+   from Bisa.effects (the RTL's Hz takes the same from its decode:
+   Bdecode's rd_a / rd_b), the rest by class as barrel.ml's Hz has them. *)
 let facts (op : Bi.op) : R.facts =
-  let w r = 1 lsl r in
-  let pr r = w r lor w (r lxor 1) in
-  let b = function Bi.R r -> w r | I _ -> 0 in
-  let n = function Bi.Nr r -> w r | N _ -> 0 in
-  let p = R.plain in
-  let port ?(reads = 0) ?(writes = 0) () = { p with reads; writes; port_op = true; port_user = true } in
-  let ctl ?(reads = 0) () = { p with reads; control = true } in
+  let e = Bi.effects op in
+  let m l = List.fold_left (fun a r -> a lor (1 lsl r)) 0 l in
+  let p = { R.plain with reads = m e.r; writes = m e.w } in
+  let port = { p with port_op = true; port_user = true } in
+  let ctl = { p with control = true } in
   match op with
-  | Nop -> p
-  | Alu { f; rd; ra; b = bb; _ } -> (
-      match f with
-      | CMP | CMPC -> { p with reads = w ra lor b bb }
-      | MOV -> { p with reads = b bb; writes = w rd }
-      | SET -> { p with writes = w rd }
-      | EXT | BREV -> { p with reads = w ra; writes = w rd }
-      | INS -> { p with reads = w ra lor w rd; writes = w rd }
-      | _ -> { p with reads = w ra lor b bb; writes = w rd })
-  | Ldi { rd; _ } -> { p with writes = w rd }
-  | Crc { rd; rb; _ } -> { p with reads = pr rd lor w rb; writes = pr rd; late = true }
-  | Ld { rd; _ } -> { p with writes = w rd; late = true }
-  | St { rd; _ } -> { p with reads = w rd }
-  | Ldx { rd; ra; _ } -> { p with reads = w ra; writes = w rd; late = true }
-  | Push { rd; pair; _ } -> port ~reads:(if pair then pr rd else w rd) ()
-  | Pop { rd; pair; _ } -> { (port ~writes:(if pair then pr rd else w rd) ()) with late = true }
-  | Chk _ -> { p with port_user = true }
-  | Out { r; n = c; _ } -> port ~reads:(w r lor n c) ()
-  | In { r; n = c; _ } -> port ~reads:(n c) ~writes:(w r) ()
-  | Pstart { rs; _ } -> port ~reads:(w rs) ()
-  | Pcfg { r; _ } -> port ~reads:(w r) ()
-  | Pstat { r; _ } -> port ~writes:(w r) ()
-  | Pabort _ | Drv _ -> port ()
-  | Tsmp { rd; _ } -> port ~writes:(w rd) ()
-  | Rdp { rd; _ } | Evt { rd; _ } -> { p with writes = w rd; port_user = true }
-  | Time { rd } -> { p with writes = w rd }
-  | Sett { ra } -> ctl ~reads:(w ra) ()
-  | Addt { b = bb; _ } -> ctl ~reads:(b bb) ()
-  | Sflg { ra; _ } -> { p with reads = w ra; port_op = true }
-  | Bi { ra; _ } -> ctl ~reads:(w ra) ()
-  | B _ | Jmp _ | Call _ | Ret | Done | Fail _ | On _ | Off _ -> ctl ()
-  | Wait _ -> { (ctl ()) with port_user = true }
+  | Nop | Alu _ | Ldi _ | St _ | Stx _ | Time _ -> p
+  | Crc _ | Ld _ | Ldx _ -> { p with late = true }
+  | Pop _ -> { port with late = true }
+  | Push _ | Out _ | At _ | In _ | Drv _ | Pcfg _ | Pstat _ | Pabort _ | Outc _ | Inc _ -> port
+  | Chk _ | Rdp _ | Evt _ -> { p with port_user = true }
+  (* SFLG: a NOP in the RTL (watch slots); its read kept, conservatively *)
+  | Sflg _ -> p
+  | Sett _ | Addt _ | B _ | Bi _ | Dbnz _ | Jmp _ | Call _ | Ret | Done | Fail _ | On _ | Off _ -> ctl
+  | Wait _ -> { ctl with port_user = true }
 
 (* ISA B: a word issues as one: its two ops' facts together *)
 let union (a : R.facts) (b : R.facts) : R.facts =
@@ -119,7 +85,7 @@ let rec loops ?crc_wide isa (tl : L.tl list) =
           let long = match iters with Some n -> n > unroll_max | None -> true in
           if long then
             let b = flat ?crc_wide isa body in
-            (List.concat_map (fun e -> e.ops) b, List.fold_left (fun s e -> s + e.bits) 0 b) :: inner
+            (List.concat_map (fun e -> e.ops) b, List.fold_left (fun s e -> s + match e.k with L.Ev_rd | L.Ev_item | L.Ev_at | L.Ev_late -> 0 | _ -> e.bits) 0 b) :: inner
           else inner)
     tl
 
@@ -158,96 +124,120 @@ let group_soft ~flush ?(flush_ops = []) evs =
 type verdict = { ok : bool; pause : int; (* our clock: cycles paused *) why : string }
 
 let pipe = 4
-let cap = 32
-let start_bits = 16
+let accept = 2 (* an item written to an idle port starts this much later; a successor is due this much before its start *)
+let sync = 3 (* an IN's data: this long after its word's last read *)
+let cap = 32 (* the hottest window's bits *)
 
-(* run one transfer's events at k slots *)
+(* Run one transfer's events at k slots (the issue rule: R.issue, op by
+   op) against the real port
+   (hw/src/tport.ml section 3; the checker's sim_tport, dsl/src/barrel_model.ml):
+   - an item (a word, a keep word, a pulse symbol) reaches the port [pipe]
+     after its op issues; it is accepted once the item before it is
+     current (the thread waits), and must be accepted [accept] before its
+     start (else a period line underruns: a miss; our clock pauses);
+   - the first item starts [accept] after it is written;
+   - a receive's RX item (a new size) is due [accept] before the first
+     bit of the word it covers (the IN's after it when written before
+     the IN of the word before);
+   - an IN's data is there [sync] after its word's last read; it must be
+     taken before the next word's last read (one result is held). *)
 let simulate (x : L.xfer) (evs : fev list) k =
   let p = max 1 x.x_p in
   let st = R.issue_start R.variant k in
-  let t = ref 0 and s0 = ref None and pos = ref 0 and pause = ref 0 and bad = ref None and skipped = ref [] and capq = ref [] in
+  let a = Array.of_list evs in
+  let n = Array.length a in
+  let t = ref 0 and s0 = ref None and pos = ref 0 and pause = ref 0 and bad = ref None in
+  let last_start = ref min_int and capq = ref [] in
+  let pwhy = ref "" in
+  (* the issue of the op before the newest (Ev_at: the ADDT before AT) *)
+  let t_prev = ref 0 in
   (* the thread's newest op blocks until [v] *)
   let wait_until v = if v > !t then (t := v; R.issue_wait st v) in
-  let start () = match !s0 with Some s -> s | None -> let s = !t + pipe in s0 := Some s; s in
-  if x.x_recv then s0 := Some pipe;
-  let last = List.length evs - 1 in
-  List.iteri
+  let miss what late =
+    if x.x_mode = L.Tours then (
+      if !pwhy = "" then pwhy := what;
+      pause := !pause + late;
+      s0 := Option.map (fun s -> s + late) !s0)
+    else if !bad = None then bad := Some what
+  in
+  let is_in k = k = L.Ev_in in
+  let next_in i =
+    let rec go j = if j >= n then None else if is_in a.(j).k && a.(j).bits > 0 then Some a.(j).bits else if a.(j).k = L.Ev_item then go (j + 1) else None in
+    go (i + 1)
+  in
+  (* write an item due to start [bit] bits in *)
+  let write what bit =
+    let w0 = !t + pipe in
+    match !s0 with
+    | None ->
+        s0 := Some (w0 + accept);
+        last_start := w0 + accept
+    | Some s ->
+        let start = s + (bit * p) in
+        let w = max w0 (!last_start + 1) in
+        if w > w0 then wait_until (w - pipe);
+        let due = start - accept in
+        if w > due then miss (Printf.sprintf "%s is %d cycles late" what (w - due)) (w - due);
+        last_start := (match !s0 with Some s -> s | None -> s) + (bit * p)
+  in
+  Array.iteri
     (fun i e ->
       if !bad = None then (
-        List.iter (fun f -> t := R.issue st f) e.ops;
+        List.iter (fun f -> t_prev := !t; t := R.issue st f) e.ops;
         match e.k with
-        | L.Ev_cap when !s0 = None && !pos + e.bits < start_bits && i < last ->
+        | (L.Ev_out | L.Ev_soft) when e.bits = 0 -> ()
+        | L.Ev_out | L.Ev_soft | L.Ev_cap | L.Ev_drv ->
+            let what = if e.k = L.Ev_drv then Printf.sprintf "pulse bit %d" !pos else Printf.sprintf "word %d (%d bits)" i e.bits in
+            write what !pos;
+            if e.k = L.Ev_cap || (e.k = L.Ev_out && not x.x_recv && false) then capq := !capq @ [ (!pos, e.bits) ];
+            pos := !pos + e.bits
+        | L.Ev_item ->
+            let bit = match next_in i with Some nb when nb <> e.bits -> !pos + nb | _ -> !pos in
+            write (Printf.sprintf "the RX item of word %d (%d bits)" i e.bits) bit
+        | L.Ev_skip ->
+            (* the receive split: these bits are read later (Ev_late) *)
             capq := !capq @ [ (!pos, e.bits) ];
             pos := !pos + e.bits
-        | (L.Ev_out | L.Ev_soft) when !s0 = None && !pos + e.bits < start_bits && i < last ->
-            (* a send starts once its FIFO holds start_bits (or at its
-               last word, or when the thread reads) *)
-            pos := !pos + e.bits
-        | L.Ev_out | L.Ev_soft | L.Ev_cap ->
-            let s = start () in
-            if e.k = L.Ev_cap then capq := !capq @ [ (!pos, e.bits) ];
-            (* room *)
-            let shifted = if !t < s then 0 else ((!t - s) / p) + 1 in
-            let occ = !pos - shifted in
-            if occ + e.bits > cap then wait_until (s + ((!pos + e.bits - cap) * p));
-            if !pos > 0 then (
-              let due = s + (!pos * p) in
-              if !t + pipe > due then
-                if x.x_mode = L.Tours then (
-                  let d = !t + pipe - due in
-                  pause := !pause + d;
-                  s0 := Some (s + d))
-                else bad := Some (Printf.sprintf "word %d (%d bits) late by %d cycles" i e.bits (!t + pipe - due)));
-            pos := !pos + e.bits
+        | L.Ev_late ->
+            let s = match !s0 with Some s -> s | None -> !t in
+            (match !capq with
+            | (f, k) :: rest ->
+                capq := rest;
+                wait_until (s + ((f + k - 1) * p) + x.x_sample + sync)
+            | [] -> ())
+        | L.Ev_at ->
+            (* ADDT now + d one op before, then AT: the first item starts at T *)
+            if !s0 = None then (
+              s0 := Some (!t_prev + 2 + e.bits);
+              last_start := min_int)
         | L.Ev_in ->
-            let s = start () in
-            (* a send's IN: the oldest captured bits (else the last sent) *)
-            let take () =
-              let rec go need q =
-                match q with
-                | [] -> (None, [])
-                | (p0, n) :: more -> if n > need then (Some (p0 + need - 1), (p0 + need, n - need) :: more) else if n = need then (Some (p0 + n - 1), more) else go (need - n) more
-              in
-              match !capq with
-              | (p0, _) :: _ ->
-                  let l, q = go e.bits !capq in
-                  capq := q;
-                  (p0, match l with Some l -> l | None -> !pos - 1)
-              | [] -> let f = max 0 (!pos - e.bits) in (f, f + e.bits - 1)
-            in
-            let first, last = if x.x_recv then (!pos, !pos + e.bits - 1) else take () in
-            if x.x_recv && !t > s + ((first + cap) * p) + x.x_sample then
-              if x.x_mode = L.Tours then (
-                let d = !t - (s + ((first + cap) * p) + x.x_sample) in
-                pause := !pause + d;
-                s0 := Some (s + d))
-              else bad := Some (Printf.sprintf "read %d (%d bits) overruns by %d cycles" i e.bits (!t - (s + ((first + cap) * p) + x.x_sample)));
-            let s = match !s0 with Some s -> s | None -> s in
-            let avail = s + (last * p) + x.x_sample + 3 in
-            wait_until avail;
-            if x.x_recv then pos := !pos + e.bits
-        | L.Ev_skip ->
-            (* the split: these bits stay in the RX FIFO *)
-            ignore (start ());
-            skipped := !skipped @ [ (!pos, e.bits) ];
+            (* a receive's IN: the next word *)
+            if !s0 = None then (
+              s0 := Some (!t + pipe + accept);
+              last_start := !t + pipe + accept);
+            let s = Option.get !s0 in
+            let lst = !pos + e.bits - 1 in
+            (match next_in i with
+            | Some nb ->
+                let dl = s + ((lst + nb) * p) + x.x_sample + 1 in
+                if !t + pipe > dl then miss (Printf.sprintf "read %d (%d bits) overruns by %d cycles" i e.bits (!t + pipe - dl)) (!t + pipe - dl)
+            | None -> ());
+            let s = Option.get !s0 in
+            wait_until (s + (lst * p) + x.x_sample + sync);
             pos := !pos + e.bits
-        | L.Ev_late -> (
-            match !skipped with
-            | [] -> bad := Some "a late read with no skipped bits"
-            | (first, n) :: more ->
-                skipped := more;
-                let s = start () in
-                if !t > s + ((first + cap) * p) + x.x_sample then bad := Some (Printf.sprintf "late read %d (%d bits) overruns" i n);
-                wait_until (s + ((first + n - 1) * p) + x.x_sample + 3))
-        | L.Ev_drv ->
-            let s = start () in
-            let due = s + (!pos * p) in
-            if !pos > 0 && !t + pipe > due then bad := Some (Printf.sprintf "pulse bit %d late by %d cycles" !pos (!t + pipe - due));
-            (* the queue: at most one symbol ahead *)
-            wait_until (s + ((!pos - 1) * p));
-            pos := !pos + e.bits))
-    evs;
-  match !bad with Some why -> { ok = false; pause = !pause; why } | None -> { ok = true; pause = !pause; why = "" }
+        | L.Ev_rd ->
+            (* a send's IN: the oldest keep word's result *)
+            let s = match !s0 with Some s -> s | None -> let s = !t + pipe + accept in s0 := Some s; s in
+            let first, k =
+              match !capq with
+              | (f, k) :: rest ->
+                  capq := rest;
+                  (f, k)
+              | [] -> (max 0 (!pos - e.bits), e.bits)
+            in
+            wait_until (s + ((first + k - 1) * p) + x.x_sample + sync)))
+    a;
+  match !bad with Some why -> { ok = false; pause = !pause; why } | None -> { ok = true; pause = !pause; why = !pwhy }
 
 (* the cycles between a thread's slots at k slots (reports) *)
 let gap = R.slot_gap R.variant

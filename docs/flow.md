@@ -56,20 +56,29 @@ version; readers reject a version they do not know.
 | interface | owner | version | consumers |
 |---|---|---|---|
 | IR | `dsl/src/ir.ml` | `Ir.version` 1 | interpreter, checker, both compilers, image builder, trace tolerances |
-| ISA encoding (A, B) | `hw/src/bisa.ml` | `Bisa.version` 1 | compiler (`compile/barrel_*`), image, ISA interpreter (`compile/barrel_check.ml`), the RTL decoder (once it decodes ISA A; see 4) |
+| ISA encoding (A, B) | `hw/src/bisa.ml` | `Bisa.version` 1 (ISA A rev 2) | compiler (`compile/barrel_*`), image, ISA interpreter (`compile/barrel_check.ml`), the RTL decoder (`hw/src/bdecode.ml`) |
 | port interface | `hw/src/tport.ml` (spec §1-6) | `Tport.version` 1 | barrel.ml's W stage, bchip, the compiler's port model |
-| program image + host protocol | `hw/src/bhost.ml` | `Bhost.version` 1 | image builder (writer), e2e (reader, host), a board host driver |
+| program image + host protocol | `hw/src/bhost.ml` | `Bhost.version` 2 | image builder (writer), e2e (reader, host), a board host driver |
 | trace format + comparator | `dsl/src/trace.ml` | `Trace.version` 1 | e2e (interpreter and RTL sides), `compile/barrel_trace.ml` (ISA interpreter, untimed) |
 
 **Image** (`.img`, text): program words from address 0, data SRAM
-initial runs, the slot table, the CRC table, nets, channel rings, and per
-thread: instance, page, slots, entry PCs, host-visible words (each 16-bit
-word's page offset), FIFOs (chip channel, width, depth, direction,
-packed), and the port binding. `gap` lines record what chip v1 cannot
-take yet.
+initial runs, the slot table, the CRC table, nets, clock nets and pin
+drivers (clock-out: a clock pin driven by its data port), the boot
+program's PC, channel rings, and per thread: instance, page, slots,
+entry PCs, host-visible words (each 16-bit word's page offset), FIFOs
+(chip channel, width, depth, direction, packed), and the port binding
+(the thread's line -> its chip ports; the code names chip ports, one
+port per pin). The builder renumbers each thread's channels, CRC table
+entries, LDX tables and nets (PCFGI's csel / rnet fields) into the
+chip's. `gap` lines record what the chip cannot take yet.
 
 **Host protocol**: SPI frames on ui5-7/uo7, in this order:
-1. load: program, data, rings, CRC table, pages, nets;
+1. load: program, data, rings, CRC table, pages, nets, clock nets, pin
+   drivers;
+   then the boot, if the image has one: thread 0 runs the boot program
+   alone (each port's idle mode and clock-out register, then a STOP, so
+   every pin sits at its line's idle level), the host polls its status
+   until done, and an empty slot table goes in;
 2. start each thread at its entry PC;
 3. go: the slot table, then commit. The table applies whole at the next
    slot-0 cycle. Threads are started while the table is empty, so every
@@ -127,19 +136,38 @@ Run one test by hand: `_build/hand/bin/e2e uart` (dune:
 
 ## 4. State at this commit (what the summary shows)
 
-- The RTL decoder (`hw/src/bdecode.ml`) is the study's encoding, not
-  ISA A. The ISA probe fails and no compiled board runs on the RTL yet.
-  The bdecode-encoded probe passes, so the load and host path works.
-- The image gaps that chip v1 cannot take:
-  - **port binding**: an ISA A port is a thread's line (tx, rx and clock
-    pins), while a tport is a pin. No register maps one to the other.
+Not a revision: checker 24/29, image fits 20/29, e2e all-pass 0/29
+(test-local programs 3/45); formal 11 pass; the chip 796k um2 with
+SRAMs, 65.9% core use, longest path 7.87 ns.
+
+- The RTL decoder decodes ISA A: the ISA probe passes, and compiled
+  programs run on the RTL (push_pull, manchester tx, od_fall rx, sent
+  and sent_pause pass end to end).
+- Idle levels: the image's boot program puts each port at its line's
+  idle level and drive before the threads start (no break at power-up).
+- What the e2e failures come from, as far as traced (not yet traced
+  one by one: i2s_master, i2s_slave, idle_speed, monitored):
+  - **start latency**: a thread's first item starts after its line
+    setup (about 100-130 cycles at 1 slot), past the comparator's
+    64-cycle start tolerance; a receiver whose bench drives the line from
+    cycle 0 to 3 arms after the first bits (uart, uart_duplex, jtag,
+    frame_buffer, nrzi, lanes, manchester and od_fall rx, until, hunt,
+    stop_bit, cec, wiegand).
   - **watch slots**: the compiler names them by condition and emits no
-    configuration.
-  - **copies**: bchip has no copy path.
-- At reset, a uo pad is low until its port is set up. The interpreter
-  has an idle-high line (UART, CAN) high from cycle 0. This is the first
-  divergence of every such board, and it is real: the line shows a break
-  at power-up.
+    configuration, and the RTL never fires them, so a WAIT or ON on one
+    blocks for good (spi_pair, spi_read/write, spi_mode1, i2c, i2c_pair,
+    ps2, can_fd, modbus, usb_ls, ethernet, onewire, dali, ir_nec, ons).
+  - **steps between transfers**: the compiler's timing check is per
+    transfer (and per loop: throughput only), so the line setup and DRV
+    between two sends, or a receive's restart, are not counted against
+    the port's one item ahead. At 1 slot ws2812 (155 cycles between
+    pixels for 51), dshot, dshot_bidir and the uart_proxy receiver
+    (overrun) run late.
+- Images that do not fit: slots > 8 (biss, can, mdio, sd, swd), the
+  program or data SRAM (lin, dmx512, hdlc, probe_and_can), and a clock
+  pin that two lines' data ports clock (jtag: tap and scan; qspi: spi and
+  quad), which the host-loaded pin driver cannot switch.
+- Image gaps: **copies** (bchip has no copy path) and **watch slots**.
 - The chip has 8 channels, and one code copy per instance with channels.
   Most combos therefore overflow the channels and the program SRAM (see
   `fit.txt`). The study's combos assumed shared code.

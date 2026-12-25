@@ -21,13 +21,16 @@ let code c = List.rev c.rev
 
 let target (o : B.op) =
   match o with
-  | B { target; _ } | Bi { target; _ } | Jmp { target } | Call { target } | On { target; _ } -> Some target
+  | B { target; _ } | Bi { target; _ } | Dbnz { target; _ } | Jmp { target } | Call { target } | On { target; _ } -> Some target
+  | Wait { src1; target; _ } when src1 <> B.src_none -> Some target
   | _ -> None
 
 let retarget f (o : B.op) : B.op =
   match o with
   | B r -> B { r with target = f r.target }
   | Bi r -> Bi { r with target = f r.target }
+  | Dbnz r -> Dbnz { r with target = f r.target }
+  | Wait r when r.src1 <> B.src_none -> Wait { r with target = f r.target }
   | Jmp { target } -> Jmp { target = f target }
   | Call { target } -> Call { target = f target }
   | On r -> On { r with target = f r.target }

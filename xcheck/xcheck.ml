@@ -3,16 +3,18 @@
    instance of every board of dsl/examples and dsl/fanout. The two meet
    only through the IR.
 
-   On the compiler's own machine (the ISA study's: 32-bit port FIFOs, selected
-   issue variant; Barrel_model.study) the checker's estimate must be an upper
-   bound of the compiler's, as compile/test requires of the engine target:
+   On the real machine (tport, one port per pin, the hunt and clock-out
+   in the port, the selected issue variant: Barrel_model.real, what the
+   compiler's Barrel_time simulates) the checker's estimate must be an
+   upper bound of the compiler's, as compile/test requires of the engine
+   target:
    - slots, per transfer and per instance (more than 8: 9);
    - program words (the checker's, ISA A);
-   - ports (the checker: one per pin; the compiler: one per line), watches,
-     soft flags and ~on entries armed at once.
-   Then the real machine (tport, selected variant: Barrel_model.real, what the
-   barrel target checks): per instance its slots, its tightest check, and
-   for a transfer that misses, the speed it fits at.
+   - ports (both: one per pin, a pin read by RDP too), watches, soft
+     flags and ~on entries armed at once.
+   Then the barrel target's needs (Proto.Barrel, on the same model): per
+   instance its slots, its tightest check, and for a transfer that misses,
+   the speed it fits at.
    xcheck [-v] [-table]: -v every transfer's events, both sides; -table the
    real machine's table in markdown. Exits 1 on a bound broken. *)
 open Jscompile
@@ -31,7 +33,7 @@ let so = function None -> ">8" | Some k -> string_of_int k
 let events_c ~crc_wide (x : L.xfer) =
   let evs = Tm.group_soft ~flush:(Tm.cost ~crc_wide Tm.A x.x_flush) (Tm.flat ~crc_wide Tm.A (List.rev x.x_trace)) in
   Printf.printf "    compiler %d P=%d s=%d %s:" (List.length evs) x.x_p x.x_sample (if x.x_recv then "rx" else "tx");
-  List.iter (fun (e : Tm.fev) -> Printf.printf " %s%d/%d" (match e.k with L.Ev_out -> "o" | Ev_in -> "i" | Ev_soft -> "s" | Ev_drv -> "d" | Ev_skip -> "k" | Ev_late -> "l" | Ev_cap -> "c") e.bits e.c) evs;
+  List.iter (fun (e : Tm.fev) -> Printf.printf " %s%d/%d" (match e.k with L.Ev_out -> "o" | Ev_in -> "i" | Ev_soft -> "s" | Ev_drv -> "d" | Ev_skip -> "k" | Ev_late -> "l" | Ev_cap -> "c" | Ev_item -> "r" | Ev_at -> "@" | Ev_rd -> "b") e.bits e.c) evs;
   print_newline ()
 
 let events_k (x : M.xfer) =
@@ -61,7 +63,7 @@ let () =
           | Some r ->
               let before = !fails in
               let b = M.build inst.i_name inst.process in
-              let ks = List.map (M.analyse M.study) b.b_xfers in
+              let ks = List.map (M.analyse M.real) b.b_xfers in
               let need l = List.fold_left (fun a (x : M.xresult) -> match (a, x.slots) with Some a, Some s -> Some (max a s) | _ -> None) (Some 1) l in
               let crc_wide i = match List.nth_opt r.polys i with Some (w, _) -> w > 16 | None -> false in
               let cx = List.map (Tm.analyse ~crc_wide Tm.A) r.xfers in

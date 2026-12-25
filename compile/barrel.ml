@@ -165,6 +165,7 @@ let compile_program board (p : Ir.program) = List.map (compile_instance board) p
 
 let ports i = match i.lowered with Some r -> r.ports | None -> 0
 let clocks i = match i.lowered with Some r -> r.clocks | None -> 0
+let nets i = match i.lowered with Some r -> r.nets | None -> 0
 
 (* an instance alone: slots <= 8, ports <= 8, ~on <= 4, watches <= 8 *)
 let fit_problems isa i =
@@ -177,7 +178,8 @@ let fit_problems isa i =
           | Some h when h.x.x_mode = L.Tours -> [ "slots > 8 (our clock: runs, below top speed)" ]
           | _ -> [ "slots > 8" ])
       | Some _ -> [])
-      @ (if r.ports > 8 then [ "ports" ] else [])
+      @ (if r.ports > B.ports then [ "ports" ] else [])
+      @ (if r.nets > 4 then [ Printf.sprintf "nets %d > 4" r.nets ] else [])
       @ (if r.ons > 4 then [ Printf.sprintf "~on %d > 4" r.ons ] else [])
       @ (if r.watches > 8 then [ Printf.sprintf "watches %d > 8" r.watches ] else [])
       @ (if r.sflags > 8 then [ "soft flags" ] else [])
@@ -204,12 +206,12 @@ let group_fit isa g =
   let th = List.length g.members in
   let sl = group_slots isa g in
   let po = List.fold_left (fun s i -> s + ports i) 0 g.members in
-  let ck = List.fold_left (fun s i -> s + clocks i) 0 g.members in
+  let ck = List.fold_left (fun s i -> s + nets i) 0 g.members in
   let probs =
     (if th > 8 then [ Printf.sprintf "threads %d" th ] else [])
     @ (match sl with None -> [ "a thread > 8 slots" ] | Some s when s > 8 -> [ Printf.sprintf "slots %d" s ] | _ -> [])
-    @ (if po > 8 then [ Printf.sprintf "ports %d" po ] else [])
-    @ (if ck > 4 then [ Printf.sprintf "clock blocks %d" ck ] else [])
+    @ (if po > B.ports then [ Printf.sprintf "ports %d" po ] else [])
+    @ (if ck > 4 then [ Printf.sprintf "nets %d" ck ] else [])
     @ List.concat_map (fun i -> List.map (fun p -> i.name ^ ": " ^ p) (List.filter (fun p -> not (String.starts_with ~prefix:"slots > 8" p)) (fit_problems isa i))) g.members
   in
   (th, sl, po, ck, probs)
@@ -328,8 +330,8 @@ let details isa i =
   match i.lowered with
   | None -> ()
   | Some r ->
-      pr "%s %s (%s): %d words; ports %d, clock blocks %d, watches %d, soft flags %d, ~on %d, page %d words, tables %d, promoted %d, CRC polys %d\n" i.board i.name (isa_name isa)
-        (words i isa) r.ports r.clocks r.watches r.sflags r.ons r.page r.tables r.promoted (List.length r.polys);
+      pr "%s %s (%s): %d words; ports %d, nets %d, watches %d, soft flags %d, ~on %d, page %d words, tables %d, promoted %d, CRC polys %d\n" i.board i.name (isa_name isa)
+        (words i isa) r.ports r.nets r.watches r.sflags r.ons r.page r.tables r.promoted (List.length r.polys);
       List.iter (fun m -> pr "    ISSUE %s\n" m) r.issues;
       let crc_wide k = match List.nth_opt r.polys k with Some (w, _) -> w > 16 | None -> false in
       List.iteri
@@ -338,7 +340,7 @@ let details isa i =
           let evs = Tm.group_soft ~flush:(Tm.cost ~crc_wide isa x.x_flush) (Tm.flat ~crc_wide isa (List.rev x.x_trace)) in
           pr "    transfer %d: %s %s P=%d sample %d: slots %s; at 1 slot: %s%s; events:" n (line_name x) (if x.x_recv then "receive" else "send") x.x_p x.x_sample (so a.slots)
             (if a.why1 = "" then "ok" else a.why1) (if a.pause1 > 0 then Printf.sprintf " (pause %d)" a.pause1 else "");
-          List.iteri (fun j (e : Tm.fev) -> if j < 40 then pr " %s%d/%d" (match e.k with L.Ev_out -> "o" | Ev_in -> "i" | Ev_soft -> "s" | Ev_drv -> "d" | Ev_skip -> "k" | Ev_late -> "l" | Ev_cap -> "c") e.bits e.c) evs;
+          List.iteri (fun j (e : Tm.fev) -> if j < 40 then pr " %s%d/%d" (match e.k with L.Ev_out -> "o" | Ev_in -> "i" | Ev_soft -> "s" | Ev_drv -> "d" | Ev_skip -> "k" | Ev_late -> "l" | Ev_cap -> "c" | Ev_item -> "r" | Ev_at -> "@" | Ev_rd -> "b") e.bits e.c) evs;
           pr "\n")
         r.xfers;
       List.iter (fun m -> pr "    ENCODING %s\n" m) i.roundtrip

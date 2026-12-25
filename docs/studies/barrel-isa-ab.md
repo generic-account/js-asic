@@ -20,6 +20,13 @@ B also costs 2 ALUs and an RF with 4 reads and 2 writes. More slots are cheaper 
 - Every board fits 1024x32. At 2048x32, every combo fits except eth + 8 others (2438 words; it also needs 10 threads and 9 ports).
 - spi_target fits 1 slot at top speed (the receive split). jtag_host fits 1 slot at top speed. swd_host fits 4 slots (2 for reads) at top speed.
 
+**Rev 2 (§7):** the compiler now targets the real port (tport.ml: one
+16-bit item plus one ahead, no FIFO). The 49 instances come to 10,348
+words and 79 slots (>8 counted as 9). Of the rev-2 additions, DBNZ, PCFGI
+and clock-out are kept. The fused channel ops are measured but marginal.
+The line-code table is kept for coverage; it saves no words on the 49 as
+placed.
+
 ## 1. Encodings (bisa.ml)
 
 **A: one op per 32-bit word, 6-bit opcode in bits 31:26.**
@@ -341,3 +348,175 @@ The language does not change; only the cost model and the deadline rule do.
 - **The receive split is narrow:** a single-bit test of the first bit of a promoted field, with a following send of one host word. Wider tests (EXT of the first k bits) and unpromoted fields aren't done.
 - **A barrel ISA simulator** to run the generated code against the interpreter's board tests (the timing here is a model of the code, not a run of it). After that, integration with hw/src/bdecode.ml and tport.ml once those land.
 - **Soft flags** mirror `var != 0` of a watched var's low word. Conditions that need a var's value (`x == 3`) in a watch slot need SFLG of the computed condition. That is not done, and I have not checked which boards' watched conditions are more than a non-zero test.
+
+## 7. Rev 2: the real port, and the ISA/port additions
+
+### 7.1 Reconciled port interface
+
+bisa.ml is the one encoding. bdecode.ml decodes it with Bisa's field
+table, and the compiler emits it. Each port op maps to one tport bus
+command (barrel-rtl.md "Ports"):
+
+| op | tport | notes |
+|---|---|---|
+| OUT p, r, n, flags | ITEM, f = {flags[10:4], n-1}, wd = r | n ≤ 16; LSB first, `msb` reverses in W |
+| AT p, r, n, flags | ITEM after a hold to T | |
+| OUTC p, n, flags / INC p, n | ITEM from the FIFO word / IN to the FIFO | fused, A/B |
+| DRV p, r | ITEM seg (held level/drive) | |
+| PCFG p, reg, sub, rb / PCFGI p, reg, sub, imm16 | CFG reg (3: ext register sub) | blocks while busy |
+| PSTAT p, rd | read {busy, rxv, txr, flags} + CLR of what was read | |
+| PABORT p | STOP | drops current, pending and result |
+| IN rd, p, n | take the held result | blocks on ~rxv |
+| WAIT src0, src1 → L | txr / rxv / flags / pin low per port | |
+
+The compiler's machine model now matches the port:
+- a 16-bit item plus one ahead, with accept 2 and a successor due 2
+  before its start (barrel_time `simulate`, the checker's sim_tport);
+- one port per pin, and a separate clock port only where co is absent;
+- a hardware hunt (hs) where the pin's class has it, otherwise a
+  software hunt;
+- pulses as segment items, or table symbols where the class has the
+  table;
+- per-class features read from `Bchip.params`.
+
+Pre-existing compiler bugs found and fixed on the way:
+- 16-bit pairs on MSB-first lines sent the high byte first;
+- words over 16 bits (ws2812's 24) went out as 2×16 in the wrong order,
+  and the receive pushed one entry;
+- the lead fix-up stopped at loops.
+
+### 7.2 Additions, measured
+
+Totals over the 49 instances: words / sum of slots (>8 counted as 9).
+Each row turns one switch off (env `JS_BARREL_<X>=0`); "all" has every
+one on. Area is per bchip (barrel-rtl.md, tport.ml §6).
+
+| addition | off | Δ words | Δ slots | area | verdict |
+|---|---|---|---|---|---|
+| all on | | 10,348 | 79 | 500.6k bchip | |
+| DBNZ | 10,397 / 79 | −49 | 0 | ≈0 | keep |
+| fused OUTC/INC | 10,359 / 79 | −11 | 0 | 2.6k | marginal: drop unless the FIFO streams grow |
+| clock-out (co) | 10,640 / 87 | −292 | −8 (swd >8→4, mdio >8→8, i2c×2 2→1) | 0.3–0.4k × 15 driving ports ≈ 5.3k | keep |
+| PCFGI | 10,688 / 79 | −340 | 0 | ≈0.1k | keep |
+| port hunt (hs) | 10,358 / 87 | −10 | −8 (eth_rx >8→1) | 1.8k × 13 ports (uio, lead, ui) = 23k | keep on ui (eth's SFD) and uio/lead |
+| line-code table | 10,348 / 79 | 0 | 0 | 3.6k × 8 uio/lead = 28.6k | keep for coverage (below) |
+| compiler only: packing | 10,357 / 79 | −9 | 0 | – | keep |
+| compiler only: receive split | 10,336 / 95 | +12 | −16 (spi_target×2 >8→1) | – | keep |
+| compiler only: pinning | 10,506 / 79 | −158 | 0 | – | keep |
+| everything off | 11,428 / 111 | | | | |
+
+On the A/B-only port features, T's numbers per port are in tport.ml §6.
+- **NRZI + stuffing** (`stuff`): +1.1–1.3k per port, with a 6.02 ns path
+  (the longest in the port). The compiler lowering was not built:
+  - usb_device needs 2 slots on transfers 2–7, 10 and 11 from software
+    NRZI and stuffing (about 128 ops per 16 bits at P = 40);
+  - hdlc tx/rx need 2 slots.
+  Port stuffing would likely bring those to 1, but that is not measured.
+  Not kept (off by default).
+- **Port-side select** (`psel`): +2.1k per port. spi_target's decision is
+  on the first received bit. The receive split plus a released dummy
+  word gets it to 1 slot with no hardware. Dropped.
+
+The line-code table: the 2-segment pulse lines it could take are
+ws2812, dshot and onewire.
+- ws2812 is placed on uo, which has no table. On a uio pin it is 26
+  words instead of 43, per strip.
+- dshot and onewire have three distinct phase lengths, which the table's
+  a/b pair can't hold.
+
+The table's value is the codings with no fixed mode, each a table
+constant in tport.ml (`Code`), proven against the reference model in
+tport.sby:
+- bmc, fm0, diff_manchester, miller;
+- pwm2/pwm3/dcc;
+- arinc, spacewire and ami on a pin pair (aux on ck_o).
+
+The fixed modes have constants too (nrz, nrz_inv, manchester, nrzi,
+nrzm). Fixed Manchester stays, because rsy (drift tracking) is not
+allowed with the table; dropping it saves only 0.04–0.2k. The owner
+values programmability, and the held-out set will test new codings. To
+save area, put the table on fewer uio ports (−3.6k each).
+
+### 7.3 Per instance (words / slots; each column has one switch off)
+
+| instance | all | nodbnz | nofuse | noco | nopcfgi | nopack | nohs | nosplit | nopin | notable | none |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| spi_pair/spi_target#1 | 32 / 1 | 32 / 1 | 34 / 1 | 32 / 1 | 34 / 1 | 32 / 1 | 32 / 1 | 26 / >8 | 38 / 1 | 32 / 1 | 43 / >8 |
+| spi_pair/spi_target#2 | 32 / 1 | 32 / 1 | 34 / 1 | 32 / 1 | 34 / 1 | 32 / 1 | 32 / 1 | 26 / >8 | 38 / 1 | 32 / 1 | 43 / >8 |
+| i2c_pair/i2c_node#1 | 294 / 1 | 297 / 1 | 297 / 1 | 310 / 2 | 303 / 1 | 294 / 1 | 294 / 1 | 294 / 1 | 330 / 1 | 294 / 1 | 403 / 2 |
+| i2c_pair/i2c_node#2 | 294 / 1 | 297 / 1 | 297 / 1 | 310 / 2 | 303 / 1 | 294 / 1 | 294 / 1 | 294 / 1 | 330 / 1 | 294 / 1 | 403 / 2 |
+| uart_proxy/receiver | 29 / 1 | 29 / 1 | 29 / 1 | 29 / 1 | 30 / 1 | 29 / 1 | 29 / 1 | 29 / 1 | 29 / 1 | 29 / 1 | 30 / 1 |
+| probe_and_can/swd_host | 120 / 4 | 120 / 4 | 120 / 4 | 149 / >8 | 129 / 4 | 126 / 4 | 120 / 4 | 120 / 4 | 122 / 4 | 120 / 4 | 180 / >8 |
+| probe_and_can/can_node | 942 / 3 | 942 / 3 | 942 / 3 | 942 / 3 | 956 / 3 | 942 / 3 | 942 / 3 | 942 / 3 | 960 / 3 | 942 / 3 | 992 / 3 |
+| ethernet/eth_tx | 132 / 1 | 135 / 1 | 132 / 1 | 132 / 1 | 134 / 1 | 132 / 1 | 132 / 1 | 132 / 1 | 138 / 1 | 132 / 1 | 146 / 1 |
+| ethernet/eth_rx | 35 / 1 | 35 / 1 | 35 / 1 | 35 / 1 | 38 / 1 | 35 / 1 | 42 / >8 | 35 / 1 | 35 / 1 | 35 / 1 | 45 / >8 |
+| uart/transmitter | 17 / 1 | 17 / 1 | 17 / 1 | 17 / 1 | 18 / 1 | 17 / 1 | 17 / 1 | 17 / 1 | 17 / 1 | 17 / 1 | 18 / 1 |
+| uart/receiver | 29 / 1 | 29 / 1 | 29 / 1 | 29 / 1 | 30 / 1 | 29 / 1 | 29 / 1 | 29 / 1 | 29 / 1 | 29 / 1 | 30 / 1 |
+| biss/encoder_master | 299 / 8 | 301 / 8 | 299 / 8 | 299 / 8 | 311 / 8 | 299 / 8 | 299 / 8 | 299 / 8 | 299 / 8 | 299 / 8 | 313 / 8 |
+| can_fd/can_fd_node | 962 / 1 | 965 / 1 | 962 / 1 | 962 / 1 | 975 / 1 | 962 / 1 | 962 / 1 | 962 / 1 | 980 / 1 | 962 / 1 | 1014 / 1 |
+| cec/cec_device | 513 / 1 | 515 / 1 | 513 / 1 | 513 / 1 | 531 / 1 | 513 / 1 | 513 / 1 | 513 / 1 | 513 / 1 | 513 / 1 | 533 / 1 |
+| dali/controller | 134 / 1 | 139 / 1 | 134 / 1 | 134 / 1 | 140 / 1 | 134 / 1 | 134 / 1 | 134 / 1 | 134 / 1 | 134 / 1 | 145 / 1 |
+| dali/monitor | 16 / 1 | 16 / 1 | 17 / 1 | 16 / 1 | 19 / 1 | 16 / 1 | 16 / 1 | 16 / 1 | 16 / 1 | 16 / 1 | 20 / 1 |
+| dmx512/transmitter | 36 / 1 | 37 / 1 | 36 / 1 | 36 / 1 | 38 / 1 | 36 / 1 | 36 / 1 | 36 / 1 | 36 / 1 | 36 / 1 | 39 / 1 |
+| dmx512/receiver | 71 / 1 | 71 / 1 | 71 / 1 | 71 / 1 | 74 / 1 | 71 / 1 | 71 / 1 | 71 / 1 | 74 / 1 | 71 / 1 | 79 / 1 |
+| dshot/esc_driver (×4, each) | 44 / 1 | 44 / 1 | 44 / 1 | 44 / 1 | 47 / 1 | 44 / 1 | 44 / 1 | 44 / 1 | 44 / 1 | 44 / 1 | 47 / 1 |
+| dshot_bidir/esc_driver_bidir (×4, each) | 131 / 1 | 131 / 1 | 131 / 1 | 131 / 1 | 135 / 1 | 131 / 1 | 131 / 1 | 131 / 1 | 131 / 1 | 131 / 1 | 135 / 1 |
+| hdlc/hdlc_transmitter | 92 / 2 | 93 / 2 | 92 / 2 | 92 / 2 | 95 / 2 | 92 / 2 | 92 / 2 | 92 / 2 | 98 / 2 | 92 / 2 | 108 / 2 |
+| hdlc/hdlc_receiver | 96 / 2 | 96 / 2 | 96 / 2 | 96 / 2 | 103 / 2 | 96 / 2 | 96 / 2 | 96 / 2 | 96 / 2 | 96 / 2 | 103 / 2 |
+| i2s_slave/audio_rx | 50 / 1 | 50 / 1 | 50 / 1 | 50 / 1 | 52 / 1 | 50 / 1 | 50 / 1 | 50 / 1 | 53 / 1 | 50 / 1 | 57 / 1 |
+| i2s_slave/audio_tx | 79 / 1 | 79 / 1 | 79 / 1 | 79 / 1 | 82 / 1 | 79 / 1 | 79 / 1 | 79 / 1 | 85 / 1 | 79 / 1 | 93 / 1 |
+| i2s_master/audio_clocks | 65 / 1 | 65 / 1 | 65 / 1 | 75 / 1 | 67 / 1 | 65 / 1 | 65 / 1 | 65 / 1 | 65 / 1 | 65 / 1 | 77 / 1 |
+| i2s_master/audio_rx | 50 / 1 | 50 / 1 | 50 / 1 | 50 / 1 | 52 / 1 | 50 / 1 | 50 / 1 | 50 / 1 | 53 / 1 | 50 / 1 | 57 / 1 |
+| i2s_master/audio_tx | 79 / 1 | 79 / 1 | 79 / 1 | 79 / 1 | 82 / 1 | 79 / 1 | 79 / 1 | 79 / 1 | 85 / 1 | 79 / 1 | 93 / 1 |
+| ir_nec/ir_tx | 137 / 1 | 145 / 1 | 137 / 1 | 137 / 1 | 139 / 1 | 137 / 1 | 137 / 1 | 137 / 1 | 140 / 1 | 137 / 1 | 152 / 1 |
+| ir_nec/ir_rx | 134 / 1 | 137 / 1 | 134 / 1 | 134 / 1 | 137 / 1 | 134 / 1 | 134 / 1 | 134 / 1 | 134 / 1 | 134 / 1 | 140 / 1 |
+| jtag/jtag_host | 278 / 1 | 278 / 1 | 278 / 1 | 331 / 1 | 307 / 1 | 278 / 1 | 278 / 1 | 278 / 1 | 278 / 1 | 278 / 1 | 385 / 1 |
+| lin/lin_node | 1050 / 1 | 1050 / 1 | 1050 / 1 | 1050 / 1 | 1056 / 1 | 1050 / 1 | 1050 / 1 | 1050 / 1 | 1050 / 1 | 1050 / 1 | 1056 / 1 |
+| mdio/mdio_controller | 90 / 8 | 90 / 8 | 90 / 8 | 120 / >8 | 99 / 8 | 90 / 8 | 90 / 8 | 90 / 8 | 90 / 8 | 90 / 8 | 135 / >8 |
+| modbus/master | 280 / 1 | 283 / 1 | 280 / 1 | 280 / 1 | 282 / 1 | 280 / 1 | 280 / 1 | 280 / 1 | 280 / 1 | 280 / 1 | 285 / 1 |
+| onewire/onewire_master | 698 / 1 | 704 / 1 | 698 / 1 | 698 / 1 | 757 / 1 | 698 / 1 | 698 / 1 | 698 / 1 | 698 / 1 | 698 / 1 | 763 / 1 |
+| ps2/keyboard_device | 109 / 1 | 109 / 1 | 109 / 1 | 123 / 1 | 122 / 1 | 112 / 1 | 109 / 1 | 109 / 1 | 109 / 1 | 109 / 1 | 146 / 1 |
+| qspi/flash_reader | 82 / 1 | 82 / 1 | 82 / 1 | 97 / 1 | 92 / 1 | 82 / 1 | 82 / 1 | 82 / 1 | 82 / 1 | 82 / 1 | 112 / 1 |
+| sd/sd_host | 906 / >8 | 909 / >8 | 906 / >8 | 1015 / >8 | 923 / >8 | 906 / >8 | 909 / >8 | 906 / >8 | 906 / >8 | 906 / >8 | 1043 / >8 |
+| sent/sent_transmitter | 193 / 1 | 193 / 1 | 193 / 1 | 193 / 1 | 194 / 1 | 193 / 1 | 193 / 1 | 193 / 1 | 193 / 1 | 193 / 1 | 194 / 1 |
+| usb_ls/usb_device | 1002 / 2 | 1004 / 2 | 1002 / 2 | 1002 / 2 | 1025 / 2 | 1002 / 2 | 1002 / 2 | 1002 / 2 | 1002 / 2 | 1002 / 2 | 1027 / 2 |
+| wiegand/wiegand_reader | 96 / 1 | 97 / 1 | 96 / 1 | 96 / 1 | 96 / 1 | 96 / 1 | 96 / 1 | 96 / 1 | 96 / 1 | 96 / 1 | 97 / 1 |
+| ws2812/strip (×2, each) | 43 / 1 | 43 / 1 | 43 / 1 | 43 / 1 | 46 / 1 | 43 / 1 | 43 / 1 | 43 / 1 | 43 / 1 | 43 / 1 | 46 / 1 |
+| **total** | 10348 / 79 | 10397 / 79 | 10359 / 79 | 10640 / 87 | 10688 / 79 | 10357 / 79 | 10358 / 87 | 10336 / 95 | 10506 / 79 | 10348 / 79 | 11428 / 111 |
+
+Rev 1 (HEAD, a 32-bit FIFO port that the RTL never had) was 9,442 / 63.
+The rise is the real port's cost:
+- 16-bit items;
+- a released word per decision;
+- a clock item per word where the port has no co;
+- software hunts on classes without hs.
+
+Still over 1 slot:
+- sd_host (>8: the 4-lane block-read hunt is software; hs is not
+  allowed with lanes);
+- biss (8: the 2-bit start pattern follows a 1-bit field, so hs can't
+  take it);
+- mdio (8);
+- swd (4: the ACK decision, as at HEAD);
+- can_node (3);
+- usb, hdlc (2: software NRZI/stuffing).
+
+### 7.4 Model mismatches still open
+
+- xcheck bounds the compiler against the checker's study model (M.study:
+  32-bit FIFO), so 23 of its bounds are broken. Against M.real (the real
+  port), a copy in .hub/tmp/xreal gives 12 broken:
+  - usb transfers: checker 1 slot, compiler 2. The checker's
+    stuffing/NRZI cost is cheaper than the compiler's;
+  - wiegand: checker 0 ports, compiler 1;
+  - transfer-count differences (cec, jtag, onewire), where the compiler
+    splits a transfer the checker keeps whole.
+  xcheck is the issue-rule job's file. Switching it to M.real is theirs.
+- The timing model treats a receive entered by goto as a fresh start.
+- OUTC replay: an ~on that cuts a replayed OUTC drops the stashed word.
+- PCFGI's rd bits hold reg, a false hazard for the interlock (it costs
+  cycles, not correctness).
+- Watch slots and SFLG are in the compiler and the checker, not the RTL.
+- No test runs compiled code on the RTL. The lowered-vs-final check
+  can't see a bug that both share: the reversed hoisted region found
+  here was one.

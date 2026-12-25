@@ -217,10 +217,32 @@ let run_until_idle ?(limit = 2_000_000) t =
 (* the load, the calls before the first cycle, then go; cycle 0 is the
    first slot-0 cycle after the commit *)
 let go t =
-  submit_front t (H.load_ops t.img) (fun _ -> ());
+  let slot () = match t.slot with Some r -> Bits.to_int (Cs.Reg.to_bits r) | None -> 0 in
+  (* the calls made before cycle 0 wait behind the load and the boot *)
+  let pre = List.of_seq (Queue.to_seq t.jobs) in
+  Queue.clear t.jobs;
+  submit t (H.load_ops t.img) (fun _ -> ());
+  if not (run_until_idle t) then failwith "e2e: the load did not finish";
+  (match t.img.boot with
+  | None -> ()
+  | Some pc ->
+      (* thread 0 runs the boot (the ports' idle levels), alone *)
+      submit t (H.start_ops ~tid:0 ~pc @ H.go_ops (Array.make 8 0)) (fun _ -> ());
+      let fin = ref false and tries = ref 0 in
+      while not !fin do
+        submit t (H.status_ops ~tid:0) (fun res -> match res with [ b ] -> let _, d, f, _ = H.status_of b in fin := d || f | _ -> ());
+        if not (run_until_idle t) then failwith "e2e: the boot did not finish";
+        incr tries;
+        if !tries > 100 then failwith "e2e: the boot program did not end"
+      done;
+      submit t (H.go_ops (Array.make 8 (-1))) (fun _ -> ());
+      ignore (run_until_idle t);
+      for _ = 1 to 16 do
+        ignore (cycle t)
+      done);
+  List.iter (fun j -> Queue.add j t.jobs) pre;
   submit t (H.go_ops t.img.slot_table) (fun _ -> ());
   if not (run_until_idle t) then failwith "e2e: the load did not finish";
-  let slot () = match t.slot with Some r -> Bits.to_int (Cs.Reg.to_bits r) | None -> 0 in
   let n = ref 0 in
   while slot () <> 0 && !n < 16 do
     ignore (cycle t);
@@ -344,6 +366,9 @@ let probe prog =
       chans = [];
       polys = [];
       nets = [];
+      cknets = [];
+      pindrv = [];
+      boot = None;
       gaps = [];
     }
   in

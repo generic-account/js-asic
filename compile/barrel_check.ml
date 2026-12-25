@@ -91,17 +91,25 @@ let alu s (f : B.alu) rd ra b aux =
   | ANDN -> let v = a land lnot b land m16 in zn s v; set v
   | MOV -> zn s a; set a
   | SHL ->
-      let k = min 16 b in
+      let k = b land 15 in
       s.c <- k > 0 && (a lsr (16 - k)) land 1 = 1;
       let v = (a lsl k) land m16 in
       zn s v;
       set v
   | SHR ->
-      let k = min 16 b in
+      let k = b land 15 in
       s.c <- k > 0 && (a lsr (k - 1)) land 1 = 1;
       let v = a lsr k in
       zn s v;
       set v
+  | SAR ->
+      let k = b land 15 in
+      s.c <- k > 0 && (a lsr (k - 1)) land 1 = 1;
+      let sa = if a land 0x8000 <> 0 then a - 0x10000 else a in
+      let v = (sa asr k) land m16 in
+      zn s v;
+      set v
+  | TST -> zn s (a land b)
   | SEL -> set (if (if aux land 1 = 1 then s.c else s.z) then a else b)
   | SET -> set (if cc s (B.cc_of (aux land 7)) then 1 else 0)
   | EXT ->
@@ -131,7 +139,22 @@ let alu s (f : B.alu) rd ra b aux =
 
 exception Stop of string
 
-let blocking (o : B.op) = match o with Wait _ | In _ | Out _ | Pop { nowait = false; _ } | Push _ | Drv _ | Tsmp _ -> true | _ -> false
+let blocking (o : B.op) = B.blocks o
+
+let count s (n : B.count) = match n with N k -> k | Nr c -> ((s.r.(c) - 1) land 15) + 1
+
+let brev k v =
+  let r = ref 0 in
+  for i = 0 to k - 1 do
+    if (v lsr i) land 1 = 1 then r := !r lor (1 lsl (k - 1 - i))
+  done;
+  !r
+
+(* an OUT's word in wire order (LSB first) *)
+let wire ~msb k v = let v = v land mask k in if msb then brev k v else v
+
+(* IN: the port's word (wire order, first bit at bit 0) as the op returns it *)
+let align (al : B.align) k v = match al with Lsb -> v land mask k | Msb -> brev k (v land mask k) | Raw -> v
 
 let step s ~events =
   if s.pc < 0 || s.pc >= Array.length s.ops then raise (Stop "off the end");
@@ -158,8 +181,7 @@ let step s ~events =
     | Nop -> ()
     | Alu { f; rd; ra; b; aux } -> alu s f rd ra (match b with R r -> s.r.(r) | I i -> i land m16) aux
     | Ldi { rd; imm } -> s.r.(rd) <- imm land m16
-    | Crc { rd; rb; n; lsb; hi; poly } ->
-        let wide = s.crc_wide poly in
+    | Crc { rd; rb; n; lsb; hi; poly; wide } ->
         let h = Hashtbl.hash (s.r.(rd), (if wide then s.r.(rd + 1) else 0), s.r.(rb), n, lsb, hi, poly) in
         s.r.(rd) <- h land m16;
         if wide then s.r.(rd + 1) <- (h lsr 16) land m16
@@ -174,26 +196,40 @@ let step s ~events =
         if nowait && d mod 8 = 0 then (s.r.(rd) <- 0; s.p <- true) else (s.r.(rd) <- (d lsr 3) land m16; s.p <- false);
         ev s "pop%d%s" ch (if pair then "p" else "")
     | Chk { ch } -> s.z <- draw s mod 2 = 0; ev s "chk%d" ch
-    | Out { p; r; n; fl } ->
-        let k = match n with N k -> k | Nr c -> s.r.(c) land 31 in
-        ev s "out%d/%d=%d/%d" p k (s.r.(r) land mask k) (B.flags_bits fl)
-    | In { r; p; n } ->
-        let k = match n with N k -> k | Nr c -> s.r.(c) land 31 in
+    | Out { p; r; n; f; msb } ->
+        let k = count s n in
+        (* the word as it goes out (wire order), and what it carries *)
+        let v = if f.tx || f.seg then wire ~msb k s.r.(r) else 0 in
+        ev s "out%d/%d=%d/%d" p k v (B.pf_bits f)
+    | At { p } -> ev s "at%d" p
+    | Outc { p; ch; n; f; msb } ->
         let d = draw s in
-        s.r.(r) <- (d lsr 3) land mask k;
+        ev s "pop%d" ch;
+        ev s "out%d/%d=%d/%d" p n (wire ~msb n ((d lsr 3) land m16)) (B.pf_bits f)
+    | In { r; p; n; al } ->
+        let k = count s n in
+        let d = draw s in
+        s.r.(r) <- align al k ((d lsr 3) land m16);
         s.p <- d mod 8 = 0;
         ev s "in%d/%d" p k
-    | Pstart { p; mode; rs } -> ev s "pstart%d/%d/%d" p mode rs
-    | Pcfg { p; field; r } -> ev s "pcfg%d/%d=%d" p field s.r.(r)
-    | Pstat { r; p; what } -> s.r.(r) <- draw s land m16; ev s "pstat%d/%d" p what
+    | Inc { ch; p; n; al } ->
+        let d = draw s in
+        ev s "in%d/%d" p n;
+        ev s "push%d=%d" ch (align al n ((d lsr 3) land m16));
+        s.p <- d mod 8 = 0
+    | Pcfg { p; reg; sub; b } -> ev s "pcfg%d/%d/%d=%d" p reg sub (match b with R r -> s.r.(r) | I i -> i land m16)
+    | Pstat { r; p } -> s.r.(r) <- draw s land 0x7F; ev s "pstat%d" p
     | Pabort { p } -> ev s "pabort%d" p
     | Time { rd } -> s.r.(rd) <- draw s land m16
     | Sett { ra } -> ev s "sett=%d" s.r.(ra)
     | Addt { b; base } -> ev s "addt%d=%d" base (match b with R r -> s.r.(r) | I i -> i land m16)
-    | Drv { pin; level; at_t } -> ev s "drv%d/%d/%b" pin level at_t
-    | Tsmp { rd; pin } -> s.r.(rd) <- draw s land 1; ev s "tsmp%d" pin
-    | Rdp { rd; pin } -> s.r.(rd) <- draw s land 1; ignore pin
+    | Drv { p; level } -> ev s "drv%d/%d" p level
+    | Rdp { rd; p } -> s.r.(rd) <- draw s land 1; ignore p
     | Evt { rd; src } -> s.r.(rd) <- draw s land 1; ignore src
+    | Stx { rd; ra; off } -> Hashtbl.replace s.page (0x10000 + s.r.(ra) + off) s.r.(rd)
+    | Dbnz { ra; target } ->
+        s.r.(ra) <- (s.r.(ra) - 1) land m16;
+        if s.r.(ra) <> 0 then s.pc <- target
     | Sflg { k; ra } -> ev s "sflg%d=%b" k (s.r.(ra) <> 0)
     | B { cc = c; target } -> if cc s c then s.pc <- target
     | Bi { kind; ra; imm; target } ->
@@ -206,9 +242,11 @@ let step s ~events =
     | Ret -> s.pc <- s.lr
     | Done -> raise (Stop "done")
     | Fail { e } -> raise (Stop (Printf.sprintf "fail %d" e))
-    | Wait { src0; src1 } ->
-        s.z <- draw s mod 2 = 0;
-        ev s "wait%d/%d" src0 src1
+    | Wait { src0; src1; target } ->
+        (* src0 fired: on; else src1: to the target *)
+        let j = src1 <> B.src_none && (src0 = B.src_none || draw s mod 2 = 0) in
+        if j then s.pc <- target;
+        ev s "wait%d/%d%s" src0 src1 (if j then "j" else "")
     | On { entry; src; target } ->
         s.ons.(entry) <- Some (src, target);
         ev s "on%d/%d" entry src

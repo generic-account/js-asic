@@ -1,5 +1,7 @@
 (* Program image and host protocol of the barrel chip (bchip.ml).
-   Interface version [version] = 1. The owner of both: this file. Writers:
+   Interface version [version] = 2 (2: ISA A rev 2's port per pin: the
+   port binding is the thread line -> chip ports map; clock nets, pin
+   drivers and the boot program). The owner of both: this file. Writers:
    compile/barrel_image.ml (jsc -target barrel-a -emit DIR). Readers: the
    e2e harness (e2e/), a board-side host driver.
 
@@ -14,11 +16,16 @@
                  page), transaction entry PCs, host-visible words (params,
                  results, vars: each 16-bit word's page offset, low word
                  first), host FIFOs (chip channel, width, direction), and
-                 its port binding (the ISA's thread port k -> chip ports)
+                 its port binding (the thread's line k -> its chip ports;
+                 the code names chip ports itself, one port per pin)
      chans       the chip channels' rings: (channel, SRAM base, size)
      polys       the CRC table: entries 0..3, (width, poly MSB-aligned as
                  given by the IR)
      nets        net k -> chip port (the pin it watches)
+     cknets      clock net k -> the data port whose clock out drives it
+     pindrv      pin p -> its driver (bchip 0x3220 + p: 4 + k clock net k)
+     boot        the boot program's PC: each port's idle level (mode idle
+                 bits, clock-out's clock idle), then DONE
    Chip ports (bchip.ml): 0..7 = uio[0..7], 8..14 = uo[0..6], 15..19 =
    ui[0..4]; ui[5..7] and uo[7] are the host SPI. [port_of_phys] maps the
    IR's pin index (ui 0..7 = 0..7, uo = 8..15, uio = 16..23).
@@ -32,6 +39,9 @@
      slots <e0> .. <e7>               (- for none)
      poly <k> <width> <hex poly>
      net <k> <chip port>
+     cknet <k> <chip port>
+     pindrv <pin> <driver>
+     boot <pc>
      chan <ch> <base> <size>
      thread <tid> <instance> <process> <page> <slots>
      entry <tid> <transaction> <pc>
@@ -40,6 +50,7 @@
      port <tid> <k> <chip port>,...
      gap <text>                       (what the image lacks, see 3)
    Unknown record kinds are an error; a reader of version v accepts only v.
+   Version 1 images (thread ports, no boot) are not accepted.
 
    ==== 2. The host protocol (over the SPI of host_spi.ml) ====
    Frames: mode 0, [cmd, addr_hi, addr_lo] then bytes (host_spi.ml;
@@ -53,8 +64,14 @@
                  byte writes); rings: 0x3100 + 8ch (base, size, 16 bits
                  each, little endian: writing them empties the ring); CRC
                  table: 0x3050 + 4k (4 bytes, little endian); pages: 0x3040
-                 + t; nets: 0x3200 + k
-     start       0x3010 + 4t <- PC low, 0x3011 + 4t <- PC high: thread t
+                 + t; nets: 0x3200 + k; clock nets: 0x3210 + k; pin
+                 drivers: 0x3220 + p
+     boot        (if the image has one) thread 0 runs the boot program:
+                 start 0 at boot, the slot table all thread 0 and go;
+                 poll its status until done; then an empty slot table and
+                 go, and wait for it to apply (a slot-0 cycle). The ports
+                 now sit at their lines' idle levels; the boot is over
+                 before cycle 0 (the go below)     start       0x3010 + 4t <- PC low, 0x3011 + 4t <- PC high: thread t
                  runs from PC (sets running, clears done / failed / ~on)
      go          the slot table: 0x3000..0x3003 (entry = 8 | thread, two a
                  byte, low nibble first), then 0x3004 <- 1: applied whole at
@@ -79,17 +96,14 @@
    Times: a frame of n bytes takes 8 n + 3 SPI clocks + framing; the
    harness runs SPI at 4 chip cycles per clock (15 MHz at 60 MHz).
 
-   ==== 3. Gaps (version 1) ====
+   ==== 3. Gaps (version 2) ====
    The image records what the compiler gives; the builder adds a gap line
-   for what the chip v1 cannot take yet:
-   - port binding: ISA A's port field is a thread port (0..7) for a line
-     (tx, rx and clock pins together); bchip's decoder (bdecode.ml) takes a
-     chip port per pin. No register maps one to the other;
+   for what the chip cannot take yet:
    - watch slots: the compiler names them by condition; no configuration is
      emitted and the chip has none to load;
    - copies (Ir.copy): bchip has no copy path. *)
 
-let version = 1
+let version = 2
 
 (* ---------------- Image ---------------- *)
 
@@ -121,6 +135,9 @@ type image = {
   chans : chan list;
   polys : (int * int) list; (* entry k = List.nth *)
   nets : int list;
+  cknets : int list; (* clock net k -> data port *)
+  pindrv : (int * int) list; (* pin -> driver *)
+  boot : int option; (* the boot program's PC *)
   gaps : string list;
 }
 
@@ -157,6 +174,9 @@ let to_string img =
   pr "slots %s\n" (String.concat " " (Array.to_list (Array.map (fun e -> if e < 0 then "-" else string_of_int e) img.slot_table)));
   List.iteri (fun k (w, p) -> pr "poly %d %d %x\n" k w p) img.polys;
   List.iteri (fun k p -> pr "net %d %d\n" k p) img.nets;
+  List.iteri (fun k p -> pr "cknet %d %d\n" k p) img.cknets;
+  List.iter (fun (p, v) -> pr "pindrv %d %d\n" p v) img.pindrv;
+  Option.iter (fun pc -> pr "boot %d\n" pc) img.boot;
   List.iter (fun c -> pr "chan %d %d %d\n" c.ch c.base c.size) img.chans;
   List.iter
     (fun t ->
@@ -176,10 +196,11 @@ let of_string s =
   let csv s = if s = "" then [] else ints (String.split_on_char ',' s) in
   let hex h = int_of_string ("0x" ^ h) in
   (match lines with
-  | l :: _ -> (match words l with [ "js-asic-image"; v ] when int_of_string v = version -> () | _ -> failwith "Bhost.of_string: not a version-1 image")
+  | l :: _ -> (match words l with [ "js-asic-image"; v ] when int_of_string v = version -> () | _ -> failwith (Printf.sprintf "Bhost.of_string: not a version-%d image" version))
   | [] -> failwith "Bhost.of_string: empty");
   let board = ref "" and prog = Hashtbl.create 1024 and data = ref [] and slots = ref (Array.make 8 (-1)) in
   let polys = ref [] and nets = ref [] and chans = ref [] and threads = ref [] and gaps = ref [] in
+  let cknets = ref [] and pindrv = ref [] and boot = ref None in
   let upd tid f = threads := List.map (fun t -> if t.tid = tid then f t else t) !threads in
   List.iteri
     (fun i l ->
@@ -191,6 +212,9 @@ let of_string s =
         | "slots" :: es -> slots := Array.of_list (List.map (fun e -> if e = "-" then -1 else int_of_string e) es)
         | [ "poly"; _; w; p ] -> polys := (int_of_string w, hex p) :: !polys
         | [ "net"; _; p ] -> nets := int_of_string p :: !nets
+        | [ "cknet"; _; p ] -> cknets := int_of_string p :: !cknets
+        | [ "pindrv"; p; v ] -> pindrv := (int_of_string p, int_of_string v) :: !pindrv
+        | [ "boot"; pc ] -> boot := Some (int_of_string pc)
         | [ "chan"; c; b; z ] -> chans := { ch = int_of_string c; base = int_of_string b; size = int_of_string z } :: !chans
         | [ "thread"; t; inst; process; page; sl ] ->
             threads := !threads @ [ { tid = int_of_string t; inst; process; page = int_of_string page; t_slots = int_of_string sl; entries = []; regs = []; fifos = []; ports = [] } ]
@@ -214,6 +238,9 @@ let of_string s =
     chans = List.rev !chans;
     polys = List.rev !polys;
     nets = List.rev !nets;
+    cknets = List.rev !cknets;
+    pindrv = List.rev !pindrv;
+    boot = !boot;
     gaps = List.rev !gaps;
   }
 
@@ -231,6 +258,8 @@ let poly_addr k = 0x3050 + (4 * k)
 let chan_addr ch = 0x3100 + (8 * ch)
 let count_addr ch = chan_addr ch + 4
 let net_addr k = 0x3200 + k
+let cknet_addr k = 0x3210 + k
+let pindrv_addr p = 0x3220 + p
 let window ch = 0x4000 + (0x100 * ch)
 let le16 x = [ x land 255; (x lsr 8) land 255 ]
 let le32 x = le16 (x land 0xffff) @ le16 ((x lsr 16) land 0xffff)
@@ -261,7 +290,9 @@ let load_ops img =
   let polys = List.mapi (fun k (_, p) -> Write (poly_addr k, le32 p)) img.polys in
   let pages = List.map (fun t -> Write (page_addr t.tid, [ t.page ])) img.threads in
   let nets = List.mapi (fun k p -> Write (net_addr k, [ p ])) img.nets in
-  prog @ data @ chans @ polys @ pages @ nets
+  let cknets = List.mapi (fun k p -> Write (cknet_addr k, [ p ])) img.cknets in
+  let pindrv = List.map (fun (p, v) -> Write (pindrv_addr p, [ v ])) img.pindrv in
+  prog @ data @ chans @ polys @ pages @ nets @ cknets @ pindrv
 
 let start_ops ~tid ~pc = [ Write (thread_addr tid, [ pc land 255; (pc lsr 8) land 255 ]) ]
 let stop_ops ~tid = [ Write (thread_addr tid + 2, [ 0 ]) ]
