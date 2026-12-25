@@ -1,0 +1,277 @@
+(* Properties of [Cond] (the condition unit), on a small instance: 3
+   entries (2 sources, 16-bit LUT), 2 pins, 2 soft flags, 2 pads, 3-bit
+   counters and 4-bit stamps on entries 0-1, the full filter (N = 1..8) on
+   entries 0-1; entry 2 has neither (plain, N = 1). All inputs are free (config, CLR, SFLG,
+   pins, tbase, reads, at any time); [ok] must hold in every cycle after
+   the first ([clear], the unit's reset, is held in cycle 0).
+
+   A ghost written from cond.ml's spec (§1, §3) in its own terms: config as
+   written by the bus, source values from the ghost's own sources (the pins,
+   the ghost's flags, the ghost entries' outs: chaining is end to end, not
+   per entry), a history of each entry's L over the last 8 cycles (with
+   validity since reset), the filter as "flip when the last N L differ from
+   f", the counter recurrence per mode, fired and stamp from the ghost's
+   out and its previous value. [ok] says:
+   1. level, fired, flags and rdata equal the ghost's in every cycle: exact
+      fire timing (rise of out, the cycle after), stickiness (cleared only
+      by CLR, a rise in the CLR's cycle kept), stamp = tbase of the rise,
+      the filter, the counter in all modes, chaining, soft flags.
+   1b. Pads: pad_en, pad_o, pad_oe are the PAD-written entry's level
+      (push-pull, or open drain: low or released) one cycle later.
+   2. Held, declaratively: in held mode, at least thr cycles after the
+      last ctl write or CLR of cnt, out(t) = f(t-thr) & .. & f(t) (f's
+      history kept here).
+   3. Helpers for induction: the unit's f, cnt, out_prev, stamps, source
+      prevs equal the ghost's, and its filter count equals the run of the
+      last L's differing from f (< 8). *)
+open! Base
+open Hardcaml
+open Signal
+
+let name = "cond_props"
+
+let p =
+  { Cond.entries = 3
+  ; srcs = 2
+  ; pins = 2
+  ; flags = 2
+  ; cnt_bits = 3
+  ; cnt_entries = 2
+  ; stamp_entries = 2
+  ; tb = 4
+  ; filt_bits = 3
+  ; filt_entries = 2
+  ; pads = 2
+  ; silicon = false
+  }
+;;
+
+module U = Cond.Make (struct
+    let p = p
+  end)
+
+module I = struct
+  type 'a t =
+    { clock : 'a
+    ; clear : 'a
+    ; pin_s : 'a [@bits p.pins]
+    ; tbase : 'a [@bits p.tb]
+    ; wr : 'a
+    ; op : 'a [@bits 2]
+    ; k : 'a [@bits 3]
+    ; fld : 'a [@bits 3]
+    ; wd : 'a [@bits 16]
+    ; rsel : 'a [@bits 3]
+    ; rcnt : 'a
+    }
+  [@@deriving hardcaml]
+end
+
+module O = struct
+  type 'a t = { ok : 'a } [@@deriving hardcaml]
+end
+
+let all l = List.fold l ~init:vdd ~f:( &: )
+let ( ==> ) a b = ~:a |: b
+let depth = 8
+
+let create (i : _ I.t) : _ O.t =
+  let o, st, pcfg =
+    U.build
+      { U.I.clock = i.clock
+      ; reset = i.clear
+      ; pin_s = i.pin_s
+      ; tbase = i.tbase
+      ; wr = i.wr
+      ; op = i.op
+      ; k = i.k
+      ; fld = i.fld
+      ; wd = i.wd
+      ; wd_q = zero 16
+      ; rsel = i.rsel
+      ; rcnt = i.rcnt
+      }
+  in
+  let spec = Reg_spec.create ~clock:i.clock ~reset:i.clear () in
+  let r ?enable x = reg spec ?enable x in
+  let ne = p.entries
+  and cb = p.cnt_bits in
+  let maxc = (1 lsl cb) - 1 in
+  let wr_op k = i.wr &: (i.op ==:. k) in
+  let w_cfg = wr_op Cond.op_cfg
+  and w_clr = wr_op Cond.op_clr
+  and w_sflg = wr_op Cond.op_sflg in
+  let cfgw e f = w_cfg &: (i.k ==:. e) &: (i.fld ==:. f) in
+  let wd = i.wd in
+  let wb k = bit wd k in
+  (* ghost flags *)
+  let gflags =
+    List.init p.flags ~f:(fun j ->
+      let fl = wire 1 in
+      fl <== r (mux2 w_sflg (wb j |: (fl &: ~:(wb (8 + j)))) fl);
+      fl)
+  in
+  let gouts = List.init ne ~f:(fun _ -> wire 1) in
+  let source s =
+    (* the spec's source map, as a case per number *)
+    let cases =
+      List.init 64 ~f:(fun n ->
+        let v =
+          if n < 24
+          then if n < p.pins then bit i.pin_s n else gnd
+          else if n < 32
+          then if n - 24 < ne then List.nth_exn gouts (n - 24) else gnd
+          else if n < 40 && n - 32 < p.flags
+          then List.nth_exn gflags (n - 32)
+          else gnd
+        in
+        (s ==:. n) &: v)
+    in
+    List.fold cases ~init:gnd ~f:( |: )
+  in
+  let checks = ref [] in
+  let check c = checks := c :: !checks in
+  let gentry e =
+    let has_cnt = e < p.cnt_entries
+    and has_stamp = e < p.stamp_entries in
+    let ust = List.nth_exn st e in
+    (* config as written *)
+    let has_filt = e < p.filt_entries in
+    let gsrc = r ~enable:(cfgw e Cond.f_src) (select wd 11 0) in
+    let gsel = [ select gsrc 5 0; select gsrc 11 6 ] in
+    let glut = r ~enable:(cfgw e Cond.f_lut) wd in
+    let gmode = if has_cnt then r ~enable:(cfgw e Cond.f_ctl) (select wd 1 0) else zero 2 in
+    let gn =
+      if has_filt then uresize (r ~enable:(cfgw e Cond.f_ctl) (select wd 4 2)) 4 +:. 1 else of_int ~width:4 1
+    in
+    let gthr = if has_cnt then r ~enable:(cfgw e Cond.f_thr) (sel_bottom wd cb) else zero cb in
+    (* helpers: the unit's config is the ghost's *)
+    check (ust.src_cfg ==: gsrc);
+    check (ust.lut_cfg ==: glut);
+    if has_filt then check (uresize ust.nm1_cfg 4 +:. 1 ==: gn);
+    if has_cnt then check (ust.mode_cfg ==: gmode &: (ust.thr_cfg ==: gthr));
+    (* a, a', b, b' *)
+    let vals =
+      List.mapi gsel ~f:(fun j s ->
+        let v = source s in
+        let pv = r v in
+        check (List.nth_exn ust.pv j ==: pv);
+        v, pv)
+    in
+    let a, a' = List.nth_exn vals 0
+    and b, b' = List.nth_exn vals 1 in
+    (* L as a sum of minterms of the table *)
+    let l =
+      List.fold (List.init 16 ~f:Fn.id) ~init:gnd ~f:(fun acc n ->
+        let lit k x = if (n lsr k) land 1 = 1 then x else ~:x in
+        acc |: (bit glut n &: lit 0 a &: lit 1 a' &: lit 2 b &: lit 3 b'))
+    in
+    (* L history: hist.(k) = L(t-1-k), valid.(k) = that cycle was after reset *)
+    let hist = Array.init depth ~f:(fun _ -> wire 1) in
+    let valid = Array.init depth ~f:(fun _ -> wire 1) in
+    Array.iteri hist ~f:(fun k h -> h <== r (if k = 0 then l else hist.(k - 1)));
+    Array.iteri valid ~f:(fun k v -> v <== r (if k = 0 then vdd else valid.(k - 1)));
+    Array.iteri valid ~f:(fun k v -> if k > 0 then check (v ==> valid.(k - 1)));
+    (* filter *)
+    let f = wire 1 in
+    let differs k = valid.(k) &: (hist.(k) ^: f) in
+    let window_ok =
+      (* all of L(t-N+1) .. L(t-1) differ from f *)
+      all (List.init depth ~f:(fun k -> (gn >:. k + 1) ==> differs k))
+    in
+    let flip = (l ^: f) &: window_ok in
+    f <== r (mux2 flip l f);
+    check (ust.f ==: f);
+    (* the filter's count is the run of L's differing from f *)
+    let run =
+      List.fold (List.rev (List.init depth ~f:Fn.id)) ~init:(zero 4) ~f:(fun acc k ->
+        mux2 (differs k) (acc +:. 1) (zero 4))
+    in
+    check (run <:. depth);
+    if has_filt then check (uresize ust.cf 4 ==: run);
+    (* counter *)
+    let cnt = wire cb in
+    let zero_it = (w_clr &: wb (8 + e)) |: cfgw e Cond.f_ctl in
+    let f_c = uresize f cb in
+    let sat x = mux2 (x >:. maxc) (of_int ~width:(cb + 1) maxc) x in
+    let wide x = uresize x (cb + 1) in
+    let next =
+      mux
+        gmode
+        [ zero cb
+        ; mux2 f (sel_bottom (sat (wide cnt +:. 1)) cb) (zero cb)
+        ; cnt +: f_c
+        ; sel_bottom (sat (wide cnt +: wide f_c)) cb
+        ]
+    in
+    cnt <== r (mux2 zero_it (zero cb) next);
+    if has_cnt then check (ust.cnt ==: cnt);
+    let ge = cnt >=: gthr in
+    let out =
+      if has_cnt
+      then
+        (gmode ==:. Cond.m_plain &: f)
+        |: (gmode ==:. Cond.m_held &: f &: ge)
+        |: (gmode ==:. Cond.m_count &: f)
+        |: (gmode ==:. Cond.m_count_to &: ge)
+      else f
+    in
+    List.nth_exn gouts e <== out;
+    (* 2. held, declaratively: f's history and the age of the setting *)
+    if has_cnt
+    then (
+      let fh = Array.init maxc ~f:(fun _ -> wire 1) in
+      Array.iteri fh ~f:(fun k h -> h <== r (if k = 0 then f else fh.(k - 1)));
+      let changed = zero_it in
+      let age = wire 4 in
+      age <== r (mux2 changed (zero 4) (mux2 (age ==:. 15) age (age +:. 1)));
+      let held_all =
+        all (List.init maxc ~f:(fun k -> (gthr >:. k) ==> fh.(k))) &: f
+      in
+      check ((gmode ==:. Cond.m_held &: (age >=: uresize gthr 4)) ==> (out ==: held_all));
+      (* helper: in held mode cnt is f's run since the last zeroing *)
+      let hrun =
+        List.fold (List.rev (List.init maxc ~f:Fn.id)) ~init:(zero cb) ~f:(fun acc k ->
+          mux2 (fh.(k) &: (age >:. k)) (acc +:. 1) (zero cb))
+      in
+      check ((gmode ==:. Cond.m_held) ==> (cnt ==: hrun)));
+    (* fired, stamp *)
+    let out_prev = r out in
+    check (ust.out_prev ==: out_prev);
+    let rise = out &: ~:out_prev in
+    let fired = wire 1 in
+    fired <== r (rise |: (fired &: ~:(w_clr &: wb e)));
+    let stamp = r ~enable:rise i.tbase in
+    if has_stamp then check (ust.stamp ==: stamp);
+    let rd =
+      mux2
+        i.rcnt
+        (if has_cnt then uresize cnt 16 else zero 16)
+        (if has_stamp then uresize stamp 16 else zero 16)
+    in
+    fired, rd
+  in
+  let ge = List.init ne ~f:gentry in
+  check (o.level ==: concat_lsb gouts);
+  check (o.fired ==: concat_lsb (List.map ge ~f:fst));
+  check (o.flags ==: concat_lsb gflags);
+  let grd =
+    List.foldi ge ~init:(zero 16) ~f:(fun e acc (_, rd) -> mux2 (i.rsel ==:. e) rd acc)
+  in
+  check (o.rdata ==: grd);
+  (* pads: the written entry's level, a cycle later *)
+  List.iter (List.init p.pads ~f:Fn.id) ~f:(fun d ->
+    let en_w = wr_op Cond.op_pad &: (select wd 4 0 ==:. d) in
+    let ent = r ~enable:en_w (select wd 7 5)
+    and en = r ~enable:en_w (wb 8)
+    and od = r ~enable:en_w (wb 9) in
+    check (List.nth_exn pcfg d ==: (od @: en @: ent));
+    let lv = List.foldi gouts ~init:gnd ~f:(fun e acc x -> acc |: ((ent ==:. e) &: x)) in
+    let gpo = r (mux2 od gnd lv)
+    and gpoe = r (mux2 od (~:lv) vdd)
+    and gpen = r en in
+    check (bit o.pad_o d ==: gpo);
+    check (bit o.pad_oe d ==: gpoe);
+    check (bit o.pad_en d ==: gpen));
+  { ok = all !checks }
+;;
