@@ -4313,11 +4313,22 @@ and step1 st (n : node) =
       (* after a wait for a condition: timed from it, not from a transfer *)
       st.pend <- []
   | Fail e ->
+      (* r3-b2: the transaction ends: a receive left running stops *)
+      List.iter (fun p -> emit st (Pabort { p })) (List.sort_uniq compare st.rx_open);
+      (* /r3-b2 *)
       emit st (Fail { e });
       st.pend <- []
   | Goto s -> (
       match List.assoc_opt s st.states with
       | Some l ->
+          (* r3-b2: a state is entered afresh (no transfer goes on into it):
+             a receive left running here stops before the jump, not at its
+             port's next use, which may never come (a repeating RX item
+             overruns, or clocks our clock on) *)
+          List.iter (fun p -> emit st (Pabort { p })) (List.sort_uniq compare st.rx_open);
+          st.rx_open <- [];
+          st.rxq <- [];
+          (* /r3-b2 *)
           emit st (Jmp { target = l });
           pend_jump st l
       | None -> unsupported "barrel: goto outside its machine")
@@ -4390,6 +4401,11 @@ and step1 st (n : node) =
           let l = List.assoc s labels in
           st.pend <- [ (Jl l, []) ];
           steps st body;
+          (* r3-b2: the machine's end: as at a goto *)
+          List.iter (fun p -> emit st (Pabort { p })) (List.sort_uniq compare st.rx_open);
+          st.rx_open <- [];
+          st.rxq <- [];
+          (* /r3-b2 *)
           rx_all := List.sort_uniq compare (!rx_all @ st.rx_open);
           emit st (Jmp { target = exit });
           exits := merge_pend !exits st.pend;
@@ -4610,6 +4626,10 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
         st.rxq <- [];
         st.pend <- [];
         steps st t.body;
+        (* r3-b2: the transaction ends: a receive left running (a repeating
+           RX item) stops, as the interpreter's does, before it overruns *)
+        List.iter (fun p -> emit st (Pabort { p })) (List.sort_uniq compare st.rx_open);
+        (* /r3-b2 *)
         emit st Done;
         st.pend <- [];
         (t.t_name, l))
