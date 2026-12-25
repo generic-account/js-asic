@@ -3970,7 +3970,22 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
           let save = st.acc and cur = st.cur in
           st.cur <- None;
           place st l;
-          let fr2 = { fr with recv = true; oe = false; mon = false; arb = false; pending = []; pend_skip = 0; soft = None; chars = None; char_bits = []; crcs = []; pars = []; lost = None; rxn = None } in
+          (* r3-c: the lost word is already a repeating RX word (tport:
+             arbitration), so the first read takes it with no new item (a
+             new one could not be queued while that word is in its last
+             bit and its result held: the handler hung, the word repeated,
+             overrun); right when the loss is in the frame's first word *)
+          let first_n =
+            let rec go seen = function
+              | C.Op (On { target; _ }) :: _ when target = l -> seen
+              | C.Op (Out { p; n = N k; f; _ }) :: rest when p = port && f.arb -> go (Some k) rest
+              | _ :: rest -> go seen rest
+              | [] -> None
+            in
+            go None st.c.rev
+          in
+          (* /r3-c *)
+          let fr2 = { fr with recv = true; oe = false; mon = false; arb = false; pending = []; pend_skip = 0; soft = None; chars = None; char_bits = []; crcs = []; pars = []; lost = None; rxn = first_n } in
           let rec as_recv = function
             | Arbitration { won; over } -> Arbitration { won; over = List.map as_recv over }
             | Stream s -> Stream { s with words = s.words }

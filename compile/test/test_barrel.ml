@@ -305,6 +305,25 @@ let () =
     | [] -> true
   in
   check "jtag/jtag_host: a run-time count's read-back IN has the OUT's count" (rt_ok (ops "jtag" "jtag_host"));
+  (* r3-c: a lost-arbitration handler (an ~on on a port's event) reads the
+     lost word, already a repeating RX word, with no new item first *)
+  let lost_ok l =
+    let code = match (find "i2c_pair" "i2c_node#1").lowered with Some r -> r.unopt | None -> [] in
+    let rec after = function
+      | Barrel_code.Lab x :: rest when x = l -> (
+          match List.find_opt (function Barrel_code.Op (Js_asic.Bisa.Out _ | In _) -> true | _ -> false) rest with
+          | Some (Barrel_code.Op (In _)) -> true
+          | _ -> false)
+      | _ :: rest -> after rest
+      | [] -> false
+    in
+    after code
+  in
+  let lost_targets =
+    List.filter_map (function Js_asic.Bisa.On { src; target; _ } when src >= 64 && src < 84 -> Some target | _ -> None) (ops "i2c_pair" "i2c_node#1")
+  in
+  check "i2c_pair/i2c_node#1: lost-arbitration handlers" (lost_targets <> []);
+  List.iter (fun l -> check (Printf.sprintf "i2c_pair/i2c_node#1: the handler at L%d reads the lost word first" l) (lost_ok l)) lost_targets;
   check "jtag/jtag_host: a run-time count read back"
     (List.exists (function Js_asic.Bisa.In { n = Nr _; _ } -> true | _ -> false) (ops "jtag" "jtag_host"));
   if (find "dali" "controller").lowered <> None || not (List.mem "dali/controller" long_stable) then
