@@ -191,7 +191,19 @@ SRAMs, 65.9% core use, longest path 7.87 ns.
   first (section 2); the e2e holds the bench until the board's ready
   cycle.
 - What the e2e failures come from, as far as traced (not yet traced
-  one by one: i2s_master, i2s_slave, idle_speed, monitored):
+  one by one: monitored):
+  - **round 3, item f**: i2s's late @T was the send start delay on a
+    line its peer clocks (dropped there); its clock_stopped had fired
+    before it was armed (go now clears the cond counts, Bhost 6);
+    idle_speed's never-started thread read the boot's done (the boot now
+    leaves thread 0 idle); qspi is on the chip's lane group (uio 0..3,
+    the leader io0 on uio 0; a lanes line elsewhere is a build error, so
+    the two-lane lanes tests are image skips); the checker shares
+    condition entries between threads as the image does. Left: fb_tx
+    and ethernet_collision need a cut stream's words given back (bchan
+    has no take / rewind: a cut send's POPs are final), and ethernet's
+    1514-byte ring needs byte packing that its odd first stream and run
+    -time count do not allow on whole-word POPs.
   - **start latency** (fixed, round 2): a thread's first item came after
     its line setup (about 100-130 cycles at 1 slot), past the
     comparator's 64-cycle start tolerance, and a receiver whose bench
