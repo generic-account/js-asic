@@ -220,6 +220,20 @@ SRAMs, 65.9% core use, longest path 7.87 ns.
     pulse or run-time line inside the loop, a send's trailing DRV and a
     receive's restart need lowering changes, not slots. Their images
     still build at their transfers' own slots, with an image gap.
+  - **round 3, item b1** (spi_pair, spi_mode1, spi_target, ons,
+    timers, lanes, wiegand, copies): a machine's pinned port setup runs
+    before its ~on entries; an ~on handler clears every ~on fired bit;
+    unused slot entries go to the threads (1 -> 2 -> 4 -> 8); promoted
+    vars are stored to the page at DONE; pins rest at DONE / FAIL; a
+    receive split's first word is 3 bits (a 1-bit keep word blocked the
+    item behind it); our clock without clock-out sends a clock word per
+    received word, its first phase the one before the sample edge; a
+    transfer's setup goes before an event WAIT; long timers are exact
+    (chunks from T). Left: open-loop alignment of a receive after a hold
+    (WAIT exit and two OUTs, ~13 cycles: spi_mode1's controller), the
+    trailing release (item a), overruns (item c), lanes other than 4 on
+    uio0..3 rejected, ~elapsed values exact only to the issue slot
+    (timers), copies (no copy path).
 - Images that do not fit: slots > 8 (biss, can, mdio, sd, swd), the
   program or data SRAM (lin, dmx512, hdlc, probe_and_can). A clock pin
   that several data ports clock in turn (jtag: tap and scan; qspi: spi
