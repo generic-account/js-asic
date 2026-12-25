@@ -1174,7 +1174,7 @@ let rec reads_back (l : node list) =
 
 (* the pin of a line's port (compile/barrel_lower.ml's line_pin) *)
 let line_pin (l : line) ~recv =
-  let lead (p : pin) = match p.kind with Lanes (q :: _) -> q.pin_id | _ -> p.pin_id in
+  let lead (p : pin) = match p.kind with Lanes (_ :: _ as ms) -> (List.nth ms (List.length ms - 1)).pin_id | _ -> p.pin_id in
   match (recv, l.tx, l.rx) with true, _, Some p -> lead p | _, Some p, _ -> lead p | _, None, Some p -> lead p | _ -> -1
 
 (* a transfer's port configuration, as far as the lowering's depends on

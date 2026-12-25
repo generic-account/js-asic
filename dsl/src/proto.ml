@@ -3150,6 +3150,22 @@ module Barrel = struct
        chk "condition entries" (fun n -> n.watches) watches
        @ chk "condition entries with a counter or a net" (fun n -> n.low) low_entries
        @ chk "soft flags (vars in watched conditions)" (fun n -> n.flags) flags)
+    (* the chip's one lane group (compile/barrel_lower.ml port_of): a
+       lanes line's 4 pins on uio 3, 2, 1, 0, the leader (last listed) on uio 0 *)
+    @ List.concat_map
+        (fun ((i : instance), _) ->
+          List.filter_map
+            (fun (l : Ir.line) ->
+              List.find_map
+                (function
+                  | Some ({ kind = Lanes ms; _ } : Ir.pin) ->
+                      let at (q : Ir.pin) = List.find_map (fun ((p : Ir.pin), ph) -> if p.pin_id = q.pin_id then Some ph else None) i.pins in
+                      if List.map at ms = [ Some (Uio 3); Some (Uio 2); Some (Uio 1); Some (Uio 0) ] then None
+                      else Some (Printf.sprintf "program %s: %s: lanes [%s] must be the chip's lane group: 4 pins, the last listed (the leader) on uio 0, the others on uio 1, 2, 3" prog i.i_name (String.concat "; " (List.map (fun (q : Ir.pin) -> q.pin_name) ms)))
+                  | _ -> None)
+                [ l.tx; l.rx ])
+            (uses_of i.process).lines)
+        ns
     @ List.concat_map (fun (_, n) -> n.problems) ns
 
   let report ?(sram_words = default_sram_words) (p : Ir.program) =

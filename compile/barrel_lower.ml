@@ -383,7 +383,11 @@ let line_key (l : line) =
 
 (* the pin whose port carries a transfer's items: a receive's rx pin, else the tx pin *)
 let line_pin (l : line) ~recv =
-  let lead (p : pin) = match p.kind with Lanes (q :: _) -> q | _ -> p in
+  (* r3-f: a lanes line's port is its leader's, the lane of the nibble's
+     LSB (the last listed: lanes [io3; io2; io1; io0] -> io0), which the
+     chip's lane group has on uio 0 (bchip: io1..3 on uio 1..3) *)
+  let lead (p : pin) = match p.kind with Lanes (_ :: _ as ms) -> List.nth ms (List.length ms - 1) | _ -> p in
+  (* /r3-f *)
   match (recv, l.tx, l.rx) with
   | true, _, Some p -> lead p
   | _, Some p, _ -> lead p
@@ -399,6 +403,19 @@ let port_of st (l : line) ~recv =
   note_port st l p;
   (* lane partners: their ports are the leader's *)
   List.iter (function Some ({ kind = Lanes ms; _ } : pin) -> List.iter (fun q -> ignore (pin_no st q)) ms | _ -> ()) [ l.tx; l.rx ];
+  (* r3-f: the chip has one lane group, 4 lanes: the leader (port 0, uio
+     0) shifts a nibble a read, io0 itself, io1..3 on uio 1..3 (bchip.ml);
+     a lanes line elsewhere would run as one lane on its leader's port *)
+  List.iter
+    (function
+      | Some ({ kind = Lanes ms; _ } : pin) ->
+          let ports = List.rev_map (pin_no st) ms in
+          if ports <> [ 0; 1; 2; 3 ] then
+            unsupported "barrel: lanes [%s] must be the chip's lane group: 4 pins, the last listed (the leader) on uio 0, the others on uio 1, 2, 3 (here chip ports %s)"
+              (String.concat "; " (List.map (fun (q : pin) -> q.pin_name) ms)) (String.concat "," (List.map string_of_int (List.rev ports)))
+      | _ -> ())
+    [ l.tx; l.rx ];
+  (* /r3-f *)
   (match l.timing with Clocked { clock; _ } when not (List.mem clock.pin_id st.clocks) -> st.clocks <- st.clocks @ [ clock.pin_id ] | _ -> ());
   p
 

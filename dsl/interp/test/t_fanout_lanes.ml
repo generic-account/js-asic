@@ -110,11 +110,11 @@ let qspi_flash bn c ~mem ~status =
           let j = !n - 8 in
           ios.(1) := Some ((status (j / 8) lsr (7 - (j mod 8))) land 1 = 1)));
     let o = I.outputs c in
-    Array.iteri (fun k r -> if !r <> None && o.(I.index (uio (k + 1))).I.enable then f.conflicts <- f.conflicts + 1) ios
+    Array.iteri (fun k r -> if !r <> None && o.(I.index (uio k)).I.enable then f.conflicts <- f.conflicts + 1) ios
   in
   (f, tick)
 
-let qspi_nets = [ ("sck", [ (0, uo 0) ]); ("cs_n", [ (0, uio 0) ]); ("io0", [ (0, uio 1) ]); ("io1", [ (0, uio 2) ]); ("io2", [ (0, uio 3) ]); ("io3", [ (0, uio 4) ]) ]
+let qspi_nets = [ ("sck", [ (0, uo 0) ]); ("cs_n", [ (0, uio 4) ]); ("io0", [ (0, uio 0) ]); ("io1", [ (0, uio 1) ]); ("io2", [ (0, uio 2) ]); ("io3", [ (0, uio 3) ]) ]
 
 (* SCK: 4 cycles low, 4 high (7.5 MHz; fR for 6Bh is 104 MHz). A fresh
    clocked transfer starts its low phase as it starts, so the first rise
@@ -139,7 +139,7 @@ let qspi () =
     let o = I.outputs c in
     if (not (lvl bn "cs_n")) && f.reads = 0 && List.length (rises (edges bn "sck")) < 8 then (
       io23_seen := true;
-      List.iter (fun k -> let x = o.(I.index (uio k)) in if not (x.I.enable && x.I.value) then io23_high := false) [ 3; 4 ])
+      List.iter (fun k -> let x = o.(I.index (uio k)) in if not (x.I.enable && x.I.value) then io23_high := false) [ 2; 3 ])
   in
   let transact name params =
     List.iter (fun (n, w, v) -> I.write c m n (bits w v)) params;
