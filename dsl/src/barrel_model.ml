@@ -305,6 +305,9 @@ let op st n =
   st.words <- st.words + n;
   pend_ops st n
 
+(* sends under an armed ~on not through yet, on this path (their count) *)
+let open_sends = ref 0
+
 let jlen g = sum (function Jops n -> n | Jhold _ | Jidle | Jtxr -> 1) g
 
 (* after a branch: both arms' gaps, the longer one from each start *)
@@ -1359,6 +1362,9 @@ let transfer st (line : line) ~recv (hunt : hunt option) (its : node list) =
         st.acc <- save;
         st.cur <- cur);
       if not recv then op st 1);
+  (* a send under an armed ~on: the next state change waits for its end
+     (compile/barrel_lower.ml's open_sends) *)
+  open_sends := if (not recv) && st.ons > 0 && (match line.timing with Pulses _ -> false | _ -> true) then !open_sends + 1 else 0;
   st.cur <- None;
   st.last <- Some (line, x);
   (* a gap starts: the ops since the last event; a send ends with a held
@@ -1411,6 +1417,14 @@ let rec steps st = function
   | [] -> ()
 
 and step st (n : node) =
+  (match n with
+  | Assign _ | Push _ | Pop _ ->
+      (* a wait for each such send's port (PCFG to no register) *)
+      if !open_sends > 0 then (
+        op st !open_sends;
+        st.pend <- List.map (fun (s, g) -> (s, Jidle :: g)) st.pend)
+  | Branch _ -> ()
+  | _ -> open_sends := 0);
   match n with
   | Send (line, its) -> transfer st line ~recv:false None its
   | Receive (line, h, its) -> transfer st line ~recv:true h its
@@ -1464,12 +1478,14 @@ and step st (n : node) =
           (* a state is entered from anywhere: only the pinned ports' configuration known *)
           st.known <- pinned;
           st.pend <- [ (Jl (List.assoc s st.jstates), []) ];
+          open_sends := 0;
           steps st body;
           op st 1;
           exits := merge_pend !exits st.pend;
           st.pend <- [])
         states;
       st.pend <- !exits;
+      open_sends := 0;
       st.known <- [];
       st.jstates <- outer;
       (* each ~on's handler: CLR its fired bit, re-arm, abort the ports, go to its state *)

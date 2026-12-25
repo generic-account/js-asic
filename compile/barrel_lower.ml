@@ -3556,6 +3556,20 @@ let runtime_wait st r ~wide ~src ~ok =
   else emit st (Addt { b = R r; base = 1 });
   wait ()
 
+(* r3-c: a send ends when its frame is through (the DSL's step); the code
+   after it runs once its last item is queued. That is early only where an
+   armed ~on can cut the frame and the code changes state the handler
+   sees (a var, a FIFO): before such a step (Assign, Push, Pop) right
+   after the send (through branches, up to any other step; not into a
+   machine state), each such send's port is waited for (PCFG to no
+   register: blocks while busy; the ~on fires while it waits). The ports
+   of those sends: *)
+let open_sends : int list ref = ref []
+
+let wait_sends st =
+  List.iter (fun p -> emit st (Pcfg { p; reg = 3; sub = Pm.x_wait; b = R 0 })) (List.sort compare !open_sends)
+(* /r3-c *)
+
 (* a receive left running on its port: STOP before the port's next use *)
 let stop_rx st port =
   if List.mem port st.rx_open then (
@@ -3994,6 +4008,9 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
       else (
         if not (List.mem port st.rx_open) then st.rx_open <- port :: st.rx_open;
         st.rxq <- (match fr.rxn with Some n -> (port, n) :: List.remove_assoc port st.rxq | None -> List.remove_assoc port st.rxq));
+      (* r3-c: a send under an armed ~on: not through yet ([open_sends]) *)
+      if (not recv) && st.ons > 0 then open_sends := port :: List.filter (( <> ) port) !open_sends;
+      (* /r3-c *)
       if cport <> None then release st ckr;
       (match nrzi with Some r -> release st r | None -> ()));
   st.cur <- None;
@@ -4203,6 +4220,12 @@ and step1 st (n : node) =
   | Send (line, [ Stream { words = None | Some { e = Const "1"; _ }; until = None; count = None; into = None; else_ = None; _ } ]), Some s when T.same_line line s.sline -> ()
   | _, Some _ -> split_flush st
   | _ -> ());
+  (* r3-c *)
+  (match n with
+  | Assign _ | Push _ | Pop _ -> wait_sends st
+  | Branch _ -> ()
+  | _ -> open_sends := []);
+  (* /r3-c *)
   match n with
   | Branch (c, a, b) when split_point st c <> None ->
       let s = Option.get (split_point st c) in
@@ -4357,6 +4380,7 @@ and step1 st (n : node) =
           st.rx_open <- !rx_all;
           let l = List.assoc s labels in
           st.pend <- [ (Jl l, []) ];
+          open_sends := [] (* r3-c *);
           steps st body;
           rx_all := List.sort_uniq compare (!rx_all @ st.rx_open);
           emit st (Jmp { target = exit });
@@ -4381,6 +4405,7 @@ and step1 st (n : node) =
           emit st (Jmp { target = List.assoc target labels }))
         handlers;
       place st exit;
+      open_sends := [] (* r3-c *);
       st.pend <- !exits;
       st.pconf <- st.pinned;
       st.pinned <- outer_pinned;
