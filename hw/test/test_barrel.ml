@@ -1096,6 +1096,10 @@ let%expect_test "8 slots: independent code issues every cycle (B, C); dependent 
      r field is its channel: no RAW on r6 / r7 / r0 *)
   check "PCFGI reads no register" A.[ ldi 6 1; ldi 7 1; ldi 4 1; pcfgi 16 3 0x55 ] (v [ 4; 4; 4 ] [ 1; 1; 1 ] [ 1; 1; 1 ]);
   check "PCFG reads its register" A.[ ldi 3 1; pcfg 16 1 3 ] [ v 4 3 1 ];
+  (* an RX word's register is its hunt pattern under mode hs (Bisa 4):
+     a RAW like a TX word's *)
+  check "RX OUT reads its register" A.[ ldi 3 1; out ~f:B.rx_flags 16 3 8 ] [ v 4 3 1 ];
+  check "TX OUT reads its register" A.[ ldi 3 1; out 9 3 8 ] [ v 4 3 1 ];
   check "branch untaken, taken" A.[ ldi 1 1; nop; nop; bnei 1 1 "x"; beqi 1 1 "x"; label "x"; nop ]
     (v [ 4; 4; 4; 4; 4 ] [ 1; 1; 1; 3; 3 ] [ 1; 1; 1; 3; 3 ]);
   check "ADDT" A.[ addt 5; nop; nop ] (v [ 4; 4 ] [ 3; 1 ] [ 3; 1 ]);

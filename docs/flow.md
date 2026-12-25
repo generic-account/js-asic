@@ -56,7 +56,7 @@ version; readers reject a version they do not know.
 | interface | owner | version | consumers |
 |---|---|---|---|
 | IR | `dsl/src/ir.ml` | `Ir.version` 1 | interpreter, checker, both compilers, image builder, trace tolerances |
-| ISA encoding (A, B) | `hw/src/bisa.ml` | `Bisa.version` 3 (ISA A rev 2 + undefined-opcode fault + the condition unit; SFLG's opcode 45 undefined) | compiler (`compile/barrel_*`), image, ISA interpreter (`compile/barrel_check.ml`), the RTL decoder (`hw/src/bdecode.ml`) |
+| ISA encoding (A, B) | `hw/src/bisa.ml` | `Bisa.version` 4 (ISA A rev 2 + undefined-opcode fault + the condition unit; SFLG's opcode 45 undefined; 4: an RX OUT with keep reads its register, the hunt pattern: a RAW, no encoding change) | compiler (`compile/barrel_*`), image, ISA interpreter (`compile/barrel_check.ml`), the RTL decoder (`hw/src/bdecode.ml`) |
 | port interface | `hw/src/tport.ml` (spec §1-6) | `Tport.version` 2 (late, x8 tick) | barrel.ml's W stage, bchip, the compiler's port model |
 | program image + host protocol | `hw/src/bhost.ml` | `Bhost.version` 6 (shared clocks, first start, cond records, cond tick select, go clears the cond counts, the boot leaves thread 0 idle) | image builder (writer), e2e (reader, host), a board host driver |
 | trace format + comparator | `dsl/src/trace.ml` | `Trace.version` 1 | e2e (interpreter and RTL sides), `compile/barrel_trace.ml` (ISA interpreter, untimed) |
@@ -279,6 +279,17 @@ SRAMs, 65.9% core use, longest path 7.87 ns.
     trailing release (item a), overruns (item c), lanes other than 4 on
     uio0..3 rejected, ~elapsed values exact only to the issue slot
     (timers), copies (no copy path).
+  - **round 3, item b2** (hunts, receives after an edge wait, 1-Wire answers):
+    a hunt's pattern register is live (Bisa 4); a receive is stopped at
+    DONE, FAIL, goto (item a's armed ports stay) and a state's end (hunt,
+    manchester rx pass); a receive
+    right after a wait for its pin's edge is configured before the wait and
+    timed from the edge; a by_receiver pulse answer sends our symbols (each
+    ending marked last, its tail short by the wake) with no RX item armed
+    under them (ow_device's pins match). Left: the 1-Wire master's holds
+    drift (~20 cycles a hold step), ow_device's vars live in registers
+    (the host reads 0), can_fd's receiver arms after the SOF edge (its rsy
+    word hard-syncs on the next fall, 4 bits on).
 - Images that do not fit: slots > 8 (biss, can, mdio, sd, swd), the
   program or data SRAM (lin, dmx512, hdlc, probe_and_can). A clock pin
   that several data ports clock in turn (jtag: tap and scan; qspi: spi

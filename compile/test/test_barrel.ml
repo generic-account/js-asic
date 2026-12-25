@@ -286,6 +286,165 @@ let check what ok =
     incr fails;
     Printf.printf "FAIL %s\n" what)
 
+(* r3-b2: receives and their ends. A hunt within n bits whose else_ goes
+   on to the steps after the receive (proto.mli); a state machine that
+   receives and loops; a pulse-line receive that answers (by_receiver). *)
+module Hunter = struct
+  open Protodsl.Proto
+
+  let%pin rx = input
+  let plain_rx = line ~rx ~bit_order:Msb_first (Timing.period (cycles 20))
+  let%param within = bits 8
+  let%var r = bits 8
+  let%to_host got = bits 8
+
+  let%transaction hunt = [ receive plain_rx ~hunt:(of_int ~width:8 0x7E) ~within ~else_:[ r := ones 8 ] [ field r ]; push got r ]
+  let%process hunter = [ hunt ]
+  let%program board = chip [ place hunter [ rx => ui 0 ] ]
+end
+
+module Poller = struct
+  open Protodsl.Proto
+
+  let%pin rx = input
+  let l = line ~rx (Timing.period (cycles 20))
+  let%var r = bits 8
+  let%to_host got = bits 8
+
+  type state = Poll
+
+  let%transaction poll = [ machine Poll (function Poll -> [ receive l [ field r ]; push got r; hold (cycles 100); goto Poll ]) ]
+  let%process poller = [ poll ]
+  let%program board = chip [ place poller [ rx => ui 0 ] ]
+end
+
+module Answer = struct
+  open Protodsl.Proto
+
+  let%pin dq = open_drain
+  let slots = line ~tx:dq ~rx:dq ~bit_order:Lsb_first (Timing.pulses ~zero:[ (low, cycles 3600); (released, cycles 600) ] ~one:[ (low, cycles 360); (released, cycles 3840) ] ~read:(cycles 1800) ())
+  let%var cmd = bits 8
+  let%param d0 = bits 8
+
+  let%transaction serve = [ receive slots [ field cmd ]; receive slots [ by_receiver [ field d0 ] ] ]
+  let%process device = [ serve ]
+  let%program board = chip [ place device [ dq => uio 0 ] ]
+end
+
+(* wait (falls rx); receive (Manchester, 20 cycles a bit): the receive's
+   item must be in the port before bit 0's middle, 10 cycles after the
+   fall *)
+module Mrx = struct
+  open Protodsl.Proto
+
+  let%pin rx = input
+  let mrx = line ~rx ~coding:Manchester (Timing.period (cycles 20))
+  let%var r = bits 8
+  let%to_host got = bits 8
+
+  let%transaction m_receive = [ wait (falls rx); receive mrx [ field r ]; push got r ]
+  let%process m_receiver = [ m_receive ]
+  let%program board = chip [ place m_receiver [ rx => ui 0 ] ]
+end
+
+(* Every path of the code from each entry (CALLs followed): the ports
+   with a repeating RX item armed (OUT keep rep, until PABORT); [at_end]
+   sees them at each DONE / FAIL, and whether the path pushed, [on_op]
+   each op with them *)
+let paths ?(on_op = fun _ _ -> ()) (r : Barrel_lower.result) at_end =
+  let code = Array.of_list r.code in
+  let pc_of = Hashtbl.create 16 in
+  Array.iteri (fun i -> function Barrel_code.Lab l -> Hashtbl.replace pc_of l i | Barrel_code.Op _ -> ()) code;
+  let seen = Hashtbl.create 64 in
+  let rec go pc armed stack pushed =
+    let go pc armed stack = go pc armed stack (pushed || (pc < Array.length code && match code.(pc) with Barrel_code.Op (Push _) -> true | _ -> false)) in
+    if pc < Array.length code && not (Hashtbl.mem seen (pc, armed, stack, pushed)) then (
+      Hashtbl.replace seen (pc, armed, stack, pushed) ();
+      match code.(pc) with
+      | Barrel_code.Lab _ -> go (pc + 1) armed stack
+      | Barrel_code.Op o -> (
+          on_op o armed;
+          let tgt l = Hashtbl.find pc_of l in
+          let armed' =
+            match o with
+            | Out { p; f = { keep = true; rep = true; tx = false; _ }; _ } -> List.sort_uniq compare (p :: armed)
+            | Pabort { p } -> List.filter (( <> ) p) armed
+            | _ -> armed
+          in
+          match o with
+          | Done | Fail _ -> at_end o armed' pushed
+          | Ret -> (match stack with k :: rest -> go k armed' rest | [] -> ())
+          | Call { target } -> if List.length stack < 8 then go (tgt target) armed' ((pc + 1) :: stack)
+          | Jmp { target } | B { cc = Always; target } -> go (tgt target) armed' stack
+          | _ ->
+              (match Barrel_code.target o with Some l -> go (tgt l) armed' stack | None -> ());
+              go (pc + 1) armed' stack))
+  in
+  List.iter (fun (_, l) -> go (Hashtbl.find pc_of l) [] [] false) r.entries
+
+let r3_b2 () =
+  let lowered name p = match (one_inst name p).lowered with Some r -> r | None -> failwith name in
+  (* the hunt: its item reads the pattern's register (kept), no RX item
+     armed at DONE, and the else path pushes too *)
+  let h = lowered "hunter" Hunter.board in
+  let pat = ref false in
+  List.iter (function Barrel_code.Op (Ldi { imm = 0x7E; _ }) -> pat := true | _ -> ()) h.code;
+  check "hunter: the hunt item's pattern is loaded" !pat;
+  paths h (fun _ armed pushed ->
+      check "hunter: every end pushes (the else goes on to the push)" pushed;
+      check (Printf.sprintf "hunter: no RX item armed at the end (%s)" (String.concat "," (List.map string_of_int armed))) (armed = []));
+  (* the poller: its receive stops before the goto (no second item
+     queued behind a running one) *)
+  let pl = lowered "poller" Poller.board in
+  paths pl
+    ~on_op:(fun o armed ->
+      match o with
+      | Out { p; f = { keep = true; rep = true; _ }; _ } -> check (Printf.sprintf "poller: port %d armed twice" p) (not (List.mem p armed))
+      | _ -> ())
+    (fun _ _ _ -> ());
+  (* the answer: the RX item stops before our segment *)
+  let a = lowered "answer" Answer.board in
+  paths a
+    ~on_op:(fun o armed ->
+      match o with Out { p; f = { seg = true; _ }; _ } -> check (Printf.sprintf "answer: RX item armed under the answer on %d" p) (not (List.mem p armed)) | _ -> ())
+    (fun _ armed _ -> check "answer: no RX item armed at the end" (armed = []));
+  (* each answer symbol's last segment is marked last (the port idles after it: no underrun) *)
+  let ac = List.filter_map (function Barrel_code.Op o -> Some o | Lab _ -> None) a.code in
+  let rec lasts = function
+    | Js_asic.Bisa.Out { f = { seg = true; last; _ }; _ } :: (o :: _ as r) ->
+        (match o with Js_asic.Bisa.Ldi _ -> () | _ -> check "answer: a symbol's last segment is marked last" last);
+        lasts r
+    | _ :: r -> lasts r
+    | [] -> ()
+  in
+  lasts ac;
+  (* and its released tail ends early by the wake (the next WAIT is in
+     place before the master's next fall): 3600 + 600 - 56, 360 + 3840 - 56 *)
+  let rec tails cur acc = function
+    | Js_asic.Bisa.Ldi { imm; _ } :: r -> tails imm acc r
+    | Js_asic.Bisa.Out { f = { seg = true; last; _ }; _ } :: r -> if last then List.rev (cur :: acc) :: tails 0 [] r else tails cur (cur :: acc) r
+    | _ :: r -> tails cur acc r
+    | [] -> []
+  in
+  let syms = List.filter (fun l -> List.length l = 2) (tails 0 [] ac) in
+  check (Printf.sprintf "answer: symbols end 56 early (%s)" (String.concat "; " (List.map (fun l -> String.concat "+" (List.map string_of_int l)) syms)))
+    (syms <> [] && List.for_all (fun l -> List.fold_left ( + ) 0 l = 4200 - 56) syms);
+  (* the Manchester receive after its edge: configured before the wait
+     (the OUT is the op after it), and timed from the edge: 2 slots (1
+     slot: the item 13 cycles after the fall is seen, 9 at 2) *)
+  let m = one_inst "mrx" Mrx.board in
+  let mc = match m.lowered with Some r -> List.filter_map (function Barrel_code.Op o -> Some o | Lab _ -> None) r.code | None -> [] in
+  let rec after_wait = function Js_asic.Bisa.Wait _ :: o :: _ -> Some o | _ :: r -> after_wait r | [] -> None in
+  check "mrx: the RX item is the op after the wait" (match after_wait mc with Some (Out { f = { keep = true; _ }; _ }) -> true | _ -> false);
+  check "mrx: no PCFG of the port after the wait" (not (List.exists (function Js_asic.Bisa.Pcfg { p = 15; _ } -> true | _ -> false) (match List.find_index (function Js_asic.Bisa.Wait _ -> true | _ -> false) mc with Some i -> List.filteri (fun j _ -> j > i) mc | None -> [])));
+  check (Printf.sprintf "mrx: 2 slots (%s)" (match m.slots_a with Some k -> string_of_int k | None -> ">8")) (m.slots_a = Some 2);
+  (* it sends d0 (a param: read, never stored) *)
+  (* (round3 merge: cmd, a var, now lives in the page since r3-c's "no
+     gainless promotion": its ST is cmd's; d0's word is read, never written) *)
+  let lds = List.filter_map (function Js_asic.Bisa.Ld { off; _ } -> Some off | _ -> None) ac in
+  check "answer: d0 is sent, not stored" (lds <> [] && not (List.exists (function Js_asic.Bisa.St { off; _ } -> List.mem off lds | _ -> false) ac))
+(* /r3-b2 *)
+
 let junctions () =
   let xfer0 (i : Barrel.inst) = match i.lowered with Some { xfers = x :: _; _ } -> x | _ -> failwith i.name in
   (* ws-like: a junction from its own send, missing at any slot count; alone it needs 1 *)
@@ -404,6 +563,7 @@ let () =
   | [ i ] -> check (Printf.sprintf "lanes on the group: compiles (%s)" (Option.value i.error ~default:"ok")) (i.error = None)
   | _ -> check "lanes_on: one instance" false);
   receive_ends ();
+  r3_b2 () (* r3-b2 *);
   let insts = List.concat_map (fun (name, p) -> Barrel.compile_program name (Protodsl.Proto.ir p)) All_boards.all in
   check (Printf.sprintf "49 instances (%d)" (List.length insts)) (List.length insts = 49);
   (* no send that may follow a transfer on its port starts on a delay

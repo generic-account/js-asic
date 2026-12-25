@@ -178,11 +178,13 @@
 
 (* Interface version (docs/flow.md): bump with any encoding change; the
    image (hw/src/bhost.ml) holds words of this encoding. *)
-let version = 3
+let version = 4
 (* 2: undefined opcodes FAIL #255 (reserved); PSTAT bit 7 late; T reached
    sticky; AT guarded (flag late). 3: the condition unit (sources 84-87,
    116-127, pseudo-ports 24-31, CIN; cond counters' tick select), SFLG gone
-   (opcode 45 undefined) *)
+   (opcode 45 undefined). 4: an RX OUT (keep) reads its register (the
+   hunt pattern under the port's mode hs): a RAW for B / C's hazards and
+   the compiler's liveness; no encoding change *)
 
 (* ---------------- Ops ---------------- *)
 
@@ -617,7 +619,9 @@ let effects ?(crc_wide = fun (_ : int) -> false) (o : op) =
   | Push { rd; _ } -> { none with r = [ rd ] }
   | Pop { rd; nowait; _ } -> { none with w = [ rd ]; wf = nowait }
   | Chk _ -> { none with wf = true }
-  | Out { r; n; f; _ } -> { none with r = ((if f.seg || f.tx then [ r ] else []) @ match n with Nr x -> [ x ] | N _ -> []) }
+  (* an RX word (keep) reads its word too: with the port's hunt (mode hs)
+     it is the pattern (version 4) *)
+  | Out { r; n; f; _ } -> { none with r = ((if f.seg || f.tx || f.keep then [ r ] else []) @ match n with Nr x -> [ x ] | N _ -> []) }
   | In { r; n; _ } -> { r = (match n with Nr x -> [ x ] | N _ -> []); w = [ r ]; rf = false; wf = true }
   | Cin { r; _ } -> { r = []; w = [ r ]; rf = false; wf = true }
   | Pcfg { b = R r; _ } -> { none with r = [ r ] }
