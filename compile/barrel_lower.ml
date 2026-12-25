@@ -3767,7 +3767,13 @@ let fix_lead st x a at =
           l
       in
       let ops, nout = walk 0 0 0 (flat after) in
-      if first16 || nout <= 1 then (
+      (* r3-f: a line clocked by its peer (Ttheirs) starts at the peer's
+         next edge, wherever its first item is written: a delay there only
+         loses edges, and the port may still be busy with the send before
+         (the reserved bit of i2s), where an AT is late (tport's guard) *)
+      let theirs = x.x_mode = Ttheirs in
+      (* /r3-f *)
+      if first16 || nout <= 1 || theirs then (
         st.c.rev <- List.filter (function C.Op o -> o != a && o != at | _ -> true) st.c.rev;
         let pre = List.filter (fun o -> o != a && o != at) at_ev.pre in
         let after = match after with Ev e :: r -> Ev { e with pre = pre @ e.pre } :: r | r -> (if pre <> [] then [ Ev { kind = Ev_out; bits = 0; pre } ] else []) @ r in

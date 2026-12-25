@@ -193,6 +193,14 @@ let () =
   check "jtag/jtag_host: a run-time count's read-back IN has the OUT's count" (rt_ok (ops "jtag" "jtag_host"));
   check "jtag/jtag_host: a run-time count read back"
     (List.exists (function Js_asic.Bisa.In { n = Nr _; _ } -> true | _ -> false) (ops "jtag" "jtag_host"));
+  (* r3-f: a send on a line its peer clocks (i2s's transmitter) has no
+     start delay: an AT there lands on the port still busy with the send
+     before (the reserved bit), tport's guard sets late *)
+  List.iter
+    (fun b ->
+      check (b ^ "/audio_tx: no AT (their clock)")
+        (not (List.exists (function Js_asic.Bisa.At _ -> true | _ -> false) (ops b "audio_tx"))))
+    [ "i2s_slave"; "i2s_master" ];
   if (find "dali" "controller").lowered <> None || not (List.mem "dali/controller" long_stable) then
     check "dali/controller: the forward frame reads its rx pin (a chip net)" (Barrel.nets (find "dali" "controller") = 1);
   let slots_are b n isa s = check (Printf.sprintf "%s/%s slots (ISA %s)" b n (Barrel.isa_name isa)) (Barrel.slots (find b n) isa = s) in
