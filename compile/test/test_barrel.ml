@@ -206,6 +206,17 @@ let r3_b2 () =
     | [] -> ()
   in
   lasts ac;
+  (* and its released tail ends early by the wake (the next WAIT is in
+     place before the master's next fall): 3600 + 600 - 56, 360 + 3840 - 56 *)
+  let rec tails cur acc = function
+    | Js_asic.Bisa.Ldi { imm; _ } :: r -> tails imm acc r
+    | Js_asic.Bisa.Out { f = { seg = true; last; _ }; _ } :: r -> if last then List.rev (cur :: acc) :: tails 0 [] r else tails cur (cur :: acc) r
+    | _ :: r -> tails cur acc r
+    | [] -> []
+  in
+  let syms = List.filter (fun l -> List.length l = 2) (tails 0 [] ac) in
+  check (Printf.sprintf "answer: symbols end 56 early (%s)" (String.concat "; " (List.map (fun l -> String.concat "+" (List.map string_of_int l)) syms)))
+    (syms <> [] && List.for_all (fun l -> List.fold_left ( + ) 0 l = 4200 - 56) syms);
   (* the Manchester receive after its edge: configured before the wait
      (the OUT is the op after it), and timed from the edge: 2 slots (1
      slot: the item 13 cycles after the fall is seen, 9 at 2) *)

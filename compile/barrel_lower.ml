@@ -3246,6 +3246,13 @@ let soft_pulses_tx ?src ?(check = None) st _fr ~(pin : pin) ~zero ~one =
       st.softs <- s :: st.softs;
       s
 
+(* r3-b2: the cycles from an answer symbol's end (its port idle) to the next
+   symbol's first OUT, at 1 slot (8 cycles an op): PCFG, BNEI, SHR, BNC,
+   LDI, WAIT, and one for the edge's synchronisation *)
+let answer_wake = 7 * 8
+
+(* /r3-b2 *)
+
 (* r3-b2: our answer in a pulse receive (by_receiver on the receiving
    side, proto.mli: "the receiver [sends] its own symbol from the start it
    sees"; 1-Wire's read slots): per bit, the symbol's segments as a send's
@@ -3269,7 +3276,17 @@ let soft_pulses_answer st ~(pin : pin) ~zero ~one =
   (* the symbol's last segment is marked last: the port goes idle after it
      (no underrun), and the wait for idle below ends there *)
   let last_seg (ops : B.op list) = match List.rev ops with B.Out o :: r -> List.rev (B.Out { o with f = { o.f with last = true } } :: r) | _ -> ops in
-  let sym l = match last_seg (List.concat_map seg l) with ld :: rest -> ld :: B.Wait { src0 = B.src_pin_low pn; src1 = B.src_none; target = 0 } :: rest | [] -> [] in
+  (* the symbol's released tail only keeps the next bit's wait off this
+     one's low; the interpreter's next start is the first one a symbol
+     (min) after the start seen, and ours comes [answer_wake] later: the
+     tail ends that much early, so the next wait is in place before the
+     other side's next start (else each bit starts later, cumulatively) *)
+  let shorten l =
+    match List.rev l with
+    | (Released, t) :: r -> List.rev ((Released, Cycles (max 8 (time_min t - answer_wake))) :: r)
+    | _ -> l
+  in
+  let sym l = match last_seg (List.concat_map seg (shorten l)) with ld :: rest -> ld :: B.Wait { src0 = B.src_pin_low pn; src1 = B.src_none; target = 0 } :: rest | [] -> [] in
   let idle : B.op = Pcfg { p = pn; reg = 3; sub = Pm.x_wait; b = R 0 } in
   match List.find_opt (fun s -> s.s_key = key) st.softs with
   | Some s -> s
