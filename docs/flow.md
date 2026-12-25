@@ -153,10 +153,12 @@ SRAMs, 65.9% core use, longest path 7.87 ns.
     cycle 0 to 3 arms after the first bits (uart, uart_duplex, jtag,
     frame_buffer, nrzi, lanes, manchester and od_fall rx, until, hunt,
     stop_bit, cec, wiegand).
-  - **watch slots**: the compiler names them by condition and emits no
-    configuration, and the RTL never fires them, so a WAIT or ON on one
-    blocks for good (spi_pair, spi_read/write, spi_mode1, i2c, i2c_pair,
-    ps2, can_fd, modbus, usb_ls, ethernet, onewire, dali, ir_nec, ons).
+  - **watched conditions** (round 2, item cond): the condition unit
+    (cond.ml) is wired in; the image configures its entries and the code
+    waits on their level / fired bits. A [stable] longer than 4 chained
+    held entries (16k cycles) is rejected (cec, dali, dmx512, ir_nec,
+    lin, usb_ls, wiegand). The boards that blocked on a watch slot now
+    run on until their next divergence (start latency, slots).
   - **steps between transfers**: the compiler's timing check is per
     transfer (and per loop: throughput only), so the line setup and DRV
     between two sends, or a receive's restart, are not counted against
@@ -167,7 +169,7 @@ SRAMs, 65.9% core use, longest path 7.87 ns.
   program or data SRAM (lin, dmx512, hdlc, probe_and_can), and a clock
   pin that two lines' data ports clock (jtag: tap and scan; qspi: spi and
   quad), which the host-loaded pin driver cannot switch.
-- Image gaps: **copies** (bchip has no copy path) and **watch slots**.
+- Image gaps: **copies** (bchip has no copy path).
 - The chip has 8 channels, and one code copy per instance with channels.
   Most combos therefore overflow the channels and the program SRAM (see
   `fit.txt`). The study's combos assumed shared code.
