@@ -545,6 +545,7 @@ let rec use_src ?(clear = true) st (u : Cond_net.use) =
       B.src_fired k
 
 and write_thr st k (x : expr) =
+  if x.width > 12 then write_thr_ts st k x else
   let ws = !eval_ws_ref st x in
   let r = match List.hd ws with Wr (r, true) -> r | w -> let t = alloc st in (match w with Wi c -> emit st (Ldi { rd = t; imm = c land 0xFFFF }) | Wr (q, _) -> alu st MOV t q (R 0)); t in
   (* over 16 bits: a high word that is not 0 caps it *)
@@ -566,6 +567,81 @@ and write_thr st k (x : expr) =
   release st r;
   release_ws st (List.tl ws)
 
+(* r3-de: a run-time length over 12 bits takes the tick select (Cond_net:
+   h = len - 1 = thr * u, u the smallest of 1, 16, 256 with h / u <= 4095,
+   thr = h / u, capped at 4095: short by under u cycles, h mod u). The
+   entry's ts is a ctl write, which zeroes its counter (cond.ml 1), so it
+   is written only when it changes: the code keeps the ts it wrote in a
+   page word of its own (0, the image's, at the start). A thr write keeps
+   the count. *)
+and write_thr_ts st k (x : expr) =
+  let ws = !eval_ws_ref st x in
+  let lo, own_lo = reg_of st (List.hd ws) in
+  let his = List.tl ws in
+  (* the high word first: the SUBC follows the SUB with the flags kept *)
+  let h1 = match his with [] -> None | w :: _ -> Some (reg_of st w) in
+  let r = alloc st and s = alloc st and t = alloc st in
+  alu st SUB r lo (I 1);
+  (match h1 with
+  | None -> ()
+  | Some (h, own_h) ->
+      alu st SUBC t h (I 0);
+      if own_h then release st h;
+      (* words past the second: not 0 caps it *)
+      List.iter
+        (fun w ->
+          let q, own_q = reg_of st w in
+          let ok = label st in
+          alu st CMP 0 q (I 0);
+          emit st (B { cc = Z; target = ok });
+          emit st (Ldi { rd = t; imm = 16 });
+          place st ok;
+          if own_q then release st q)
+        (List.tl his));
+  if own_lo then release st lo;
+  let fin = label st in
+  (match h1 with
+  | None -> ()
+  | Some _ ->
+      let one = label st in
+      alu st CMP 0 t (I 0);
+      emit st (B { cc = Z; target = one });
+      (* u = 256: thr = min (h >> 8, 4095), h's high word in t *)
+      let c = alloc st in
+      alu st SHR r r (I 8);
+      alu st SHL c t (I 8);
+      alu st OR r r (R c);
+      alu st CMP 0 t (I 16);
+      emit st (Ldi { rd = c; imm = Cond_net.max_thr });
+      emit st (Alu { f = SEL; rd = r; ra = r; b = R c; aux = 1 });
+      release st c;
+      emit st (Ldi { rd = s; imm = 2 });
+      emit st (Jmp { target = fin });
+      place st one);
+  (* h < 65536: u = 1 below 4096, else 16 *)
+  alu st SHR t r (I 4);
+  alu st CMP 0 r (I (Cond_net.max_thr + 1));
+  emit st (Alu { f = SEL; rd = r; ra = r; b = R t; aux = 1 });
+  emit st (Alu { f = SET; rd = s; ra = 0; b = R 0; aux = B.cc_code NC });
+  place st fin;
+  (* the ctl (held, N 1, ts) only when ts changes *)
+  let same = label st in
+  let off = match home st (-1000 - k) 0 with Hpage o -> o | Hreg _ -> assert false in
+  emit st (Ld { rd = t; off });
+  alu st CMP 0 t (R s);
+  emit st (B { cc = Z; target = same });
+  alu st SHL t s (I 5);
+  alu st OR t t (I Js_asic.Cond.m_held);
+  emit st (Pcfg { p = B.cond_port k; reg = B.ca_ctl; sub = 0; b = R t });
+  emit st (St { rd = s; off });
+  place st same;
+  emit st (Pcfg { p = B.cond_port k; reg = B.ca_thr; sub = 0; b = R r });
+  release st t;
+  release st s;
+  release st r;
+  release_ws st ws
+(* /r3-de *)
+
 (* the event source of a watched condition (one source) *)
 and event ?fired st (x : expr) =
   match x.e with
@@ -581,6 +657,80 @@ and wait_srcs st (x : expr) =
   | [] -> [ B.src_none ]
   | l when List.length l > 2 -> unsupported "barrel: a watched condition over %d channels (a WAIT has 2 sources)" (List.length ch)
   | l -> l
+
+(* r3-de: the first start's part of the tick select: for each run-time
+   length over 12 bits that only params make (<= 32 bits), the ts, its page
+   word and thr, branch-free, as ops (local cond ports, page offsets) that
+   the image puts at the head of each pre-run (before go: the ctl write
+   zeroes the counter there, the ready copy's CLR at go again; the step's
+   own write then finds ts unchanged and keeps the count, so a [stable]
+   counts from the start, proto.mli). Not in the code: [] if it does not
+   apply or the temps run out. *)
+let cond_init_ops st =
+  let rec params_only (x : expr) = match x.e with Reg (Param, _, _) -> true | Reg _ -> false | _ -> List.for_all params_only (T.sub_exprs x) in
+  let rt =
+    List.concat
+      (List.mapi
+         (fun k (e : Cond_net.entry) -> match e.thr with Runtime x when x.width > 12 && x.width <= 32 && params_only x -> [ (k, x) ] | _ -> [])
+         st.cn.es)
+  in
+  if rt = [] then []
+  else
+    let saved = (st.c.rev, st.attr, st.timed_ops, st.acc, st.pend, st.free, st.in_use) in
+    let restore () =
+      let rev, attr, timed, acc, pend, free, in_use = saved in
+      st.c.rev <- rev; st.attr <- attr; st.timed_ops <- timed; st.acc <- acc; st.pend <- pend; st.free <- free; st.in_use <- in_use
+    in
+    st.c.rev <- [];
+    st.pend <- [];
+    match
+      List.iter
+        (fun (k, x) ->
+          let ws = !eval_ws_ref st x in
+          let lo, _ = reg_of st (List.hd ws) in
+          let h1 = match List.tl ws with [] -> None | w :: _ -> Some (fst (reg_of st w)) in
+          let r = alloc st and a = alloc st and s = alloc st in
+          alu st SUB r lo (I 1);
+          (match h1 with Some h -> alu st SUBC h h (I 0) | None -> ());
+          (* u = 1 or 16 *)
+          alu st SHR a r (I 4);
+          alu st CMP 0 r (I (Cond_net.max_thr + 1));
+          emit st (Alu { f = SEL; rd = a; ra = r; b = R a; aux = 1 });
+          emit st (Alu { f = SET; rd = s; ra = 0; b = R 0; aux = B.cc_code NC });
+          (match h1 with
+          | None -> ()
+          | Some h ->
+              (* u = 256 where h's high word is not 0 *)
+              let c = alloc st in
+              alu st SHR r r (I 8);
+              alu st SHL c h (I 8);
+              alu st OR r r (R c);
+              alu st CMP 0 h (I 16);
+              emit st (Ldi { rd = c; imm = Cond_net.max_thr });
+              emit st (Alu { f = SEL; rd = r; ra = r; b = R c; aux = 1 });
+              emit st (Ldi { rd = c; imm = 2 });
+              alu st CMP 0 h (I 0);
+              emit st (Alu { f = SEL; rd = a; ra = a; b = R r; aux = 0 });
+              emit st (Alu { f = SEL; rd = s; ra = s; b = R c; aux = 0 });
+              release st c);
+          let off = match home st (-1000 - k) 0 with Hpage o -> o | Hreg _ -> assert false in
+          emit st (St { rd = s; off });
+          alu st SHL s s (I 5);
+          alu st OR s s (I Js_asic.Cond.m_held);
+          emit st (Pcfg { p = B.cond_port k; reg = B.ca_ctl; sub = 0; b = R s });
+          emit st (Pcfg { p = B.cond_port k; reg = B.ca_thr; sub = 0; b = R a });
+          st.free <- [ 0; 1; 2; 3; 4; 5; 6; 7 ] |> List.filter (fun r -> not (List.mem r st.promoted));
+          st.in_use <- [])
+        rt
+    with
+    | () ->
+        let ops = C.ops_of (C.code st.c) in
+        restore ();
+        ops
+    | exception Out_of_regs _ ->
+        restore ();
+        []
+(* /r3-de *)
 
 let alux st f rd ra b aux = emit st (Alu { f; rd; ra; b; aux })
 let ext st rd ra pos len = alux st EXT rd ra (R 0) (pos lor ((len - 1) lsl 4))
@@ -1552,6 +1702,7 @@ type frame = {
   ckr : int; (* its register: the clock word (Manchester: all ones, idle low) *)
   mutable rxn : int option; (* a receive: the size of the repeating RX item queued *)
   mutable keep : bool; (* the words sent now are read back (a field's into) *)
+  (* r3-de *) mutable seg0 : int; (* a release segment (ticks) before the first RX item, 0: none (transfer) *) (* /r3-de *)
 }
 
 let lanes (l : line) = T.lanes_of l
@@ -1597,6 +1748,10 @@ let nrzi_rx st fr d n =
   match fr.nrzi with
   | None -> ()
   | Some lvl ->
+      (* r3-de: the level as nrzi_tx has it (0 or 0xFFFF, so a grid that
+         goes on carries it either way); the word is low-aligned (IN: msb
+         is the n bits MSB first, the first at n - 1): each bit's previous
+         one, the first's the level *)
       let t = alloc st in
       if fr.lsb then (
         alu st SHL t d (I 1);
@@ -1604,9 +1759,12 @@ let nrzi_rx st fr d n =
         alu st OR t t (R lvl))
       else (
         alu st SHR t d (I 1);
-        alu st AND lvl lvl (I 0x8000);
+        alu st AND lvl lvl (I (1 lsl (n - 1)));
         alu st OR t t (R lvl));
-      alu st SHR lvl d (I (if fr.lsb then n - 1 else 0));
+      (* the level: C := the last bit (LSB first n - 1, MSB first 0), lvl := -C *)
+      if fr.lsb && n > 1 then alu st SHL lvl d (I (17 - n)) else alu st SHR lvl d (I 1);
+      alu st SUBC lvl lvl (R lvl);
+      (* /r3-de *)
       alu st XOR d d (R t);
       alu st XOR d d (I (mask n));
       release st t
@@ -1614,16 +1772,26 @@ let nrzi_rx st fr d n =
 let crc_feed st fr r n =
   with_cat st "CRC and parity" @@ fun () ->
   (* data bits r[n-1:0] in line order: <= 8 per op *)
+  (* r3-de: MSB first, the op steps over the top n bits of the byte
+     (Bisa section 3): fewer than 8 (or 9 to 15 of the high byte) go there
+     shifted, once for all the CRCs *)
+  let al = if fr.crcs <> [] && (not fr.lsb) && n <> 8 && n < 16 then (
+      let t = alloc st in
+      alu st SHL t r (I (if n < 8 then 8 - n else 16 - n));
+      Some t) else None in
+  let ra = match al with Some t -> t | None -> r in
+  (* /r3-de *)
   List.iter
     (fun (cr, pi, wide) ->
-      if n <= 8 then emit st (Crc { rd = cr; rb = r; n; lsb = fr.lsb; hi = false; poly = pi; wide })
+      if n <= 8 then emit st (Crc { rd = cr; rb = ra; n; lsb = fr.lsb; hi = false; poly = pi; wide })
       else if fr.lsb then (
         emit st (Crc { rd = cr; rb = r; n = 8; lsb = true; hi = false; poly = pi; wide });
         emit st (Crc { rd = cr; rb = r; n = n - 8; lsb = true; hi = true; poly = pi; wide }))
       else (
-        emit st (Crc { rd = cr; rb = r; n = n - 8; lsb = false; hi = true; poly = pi; wide });
+        emit st (Crc { rd = cr; rb = ra; n = n - 8; lsb = false; hi = true; poly = pi; wide });
         emit st (Crc { rd = cr; rb = r; n = 8; lsb = false; hi = false; poly = pi; wide })))
     fr.crcs;
+  Option.iter (release st) al;
   List.iter
     (fun p ->
       let t = alloc st in
@@ -1772,6 +1940,14 @@ let rx_item st fr n =
       st.attr <- (o, st.cat) :: st.attr;
       st.timed_ops <- o :: st.timed_ops)
     else (
+      (* r3-de: a fresh resync receive's release segment (transfer) *)
+      if fr.seg0 > 0 then (
+        let t = alloc st in
+        emit st (Ldi { rd = t; imm = fr.seg0 });
+        emit st (Out { p = fr.port; r = t; n = N 1; f = { B.no_flags with seg = true }; msb = false });
+        release st t;
+        fr.seg0 <- 0);
+      (* /r3-de *)
       emit st o;
       event_ev st Ev_item n))
 
@@ -2960,15 +3136,38 @@ and item1 st fr ~sending (n : node) =
       else
         let wide = width > 16 in
         let pi = poly_ix st width poly in
-        let cr, cr2 = if wide then (let a, b = alloc_pair st in (a, Some b)) else (alloc st, None) in
-        emit st (Ldi { rd = cr; imm = (init lsr if wide then 16 else 0) land 0xFFFF });
-        (match cr2 with Some c2 -> emit st (Ldi { rd = c2; imm = init land 0xFFFF }) | None -> ());
+        (* r3-de: the CRC op's state (Bisa section 3): a pair rd:rd+1 has
+           its high half in rd + 1; MSB first, the state is MSB-aligned
+           (in the register, or the pair), so it sits [sh] bits up while
+           the frame runs, and comes down after it (LSB first it is
+           LSB-aligned) *)
+        let rd, hi = if wide then (let a, b = alloc_pair st in (a, Some b)) else (alloc st, None) in
+        let sh = if fr.lsb then 0 else (if wide then 32 else 16) - width in
+        let ini = (init lsl sh) land 0xFFFFFFFF in
+        (match hi with
+        | Some h ->
+            emit st (Ldi { rd = h; imm = (ini lsr 16) land 0xFFFF });
+            emit st (Ldi { rd; imm = ini land 0xFFFF })
+        | None -> emit st (Ldi { rd; imm = ini land 0xFFFF }));
+        let cr = rd in
         fr.crcs <- (cr, pi, wide) :: fr.crcs;
         let counted = List.exists (function Stream { count = Some _; _ } -> true | _ -> false) over in
         items st fr ~sending over;
         fr.crcs <- List.filter (fun (r, _, _) -> r <> cr) fr.crcs;
         flush_pending st fr;
-        let regs = cr :: Option.to_list cr2 in
+        (if sh > 0 then
+           match hi with
+           | None -> alu st SHR rd rd (I sh)
+           | Some h ->
+               let t = alloc st in
+               alu st SHR rd rd (I sh);
+               alu st SHL t h (I (16 - sh));
+               alu st OR rd rd (R t);
+               alu st SHR h h (I sh);
+               release st t);
+        (* high word first *)
+        let regs = Option.to_list hi @ [ rd ] in
+        (* /r3-de *)
         (* value: reg xor xor_out, x^(width-1) first: MSB-first words *)
         let xo k = if wide then if k = 0 then (xor_out lsr 16) land 0xFFFF else xor_out land 0xFFFF else xor_out land 0xFFFF in
         let wbits k = if wide then if k = 0 then width - 16 else 16 else width in
@@ -3564,6 +3763,15 @@ let runtime_period (l : line) =
   let rt = function Cycles_of _ -> true | Cycles _ -> false in
   match l.timing with Period { bit; sample; _ } -> rt bit || (match sample with Some s -> rt s | None -> false) | _ -> false
 
+(* r3-de: an open-drain clock's high phase starts where the clock reads
+   high (proto.mli timings): at least the release's drive and the
+   synchroniser after it, so t_high + 3 when no one stretches it. The port
+   counts its phase from the release (tport cod): it takes the 3. A
+   stretch or an early pull (clock synchronisation) the port does not
+   follow. *)
+let od_rise (clock : pin) = if clock.kind = Open_drain then Chip.latency_out + Chip.latency_in else 0
+(* /r3-de *)
+
 (* The data port's configuration for a transfer, and (our clock without
    clock-out) the clock port's, with the clock word. *)
 let line_conf st (l : line) ~recv ~chars ~readback =
@@ -3594,7 +3802,7 @@ let line_conf st (l : line) ~recv ~chars ~readback =
       in
       ({ mode = base lor es lor rsy; pa; pb; ext = rnet @ tick }, None)
   | Clocked { clock; sample; idle = cidle; t_low; t_high; t_hold } ->
-      let tl = time_min t_low and th = time_min t_high in
+      let tl = time_min t_low and th = time_min t_high + od_rise clock in
       let idle_ph, act_ph = if cidle = High then (th, tl) else (tl, th) in
       (* the leading edge leaves the idle level *)
       let lead = if cidle = High then Fall else Rise in
@@ -3704,16 +3912,19 @@ let line_setup st port ~cport (l : line) =
       cfg 2 t;
       release st t;
       release st s
-  | Clocked { t_low; t_high; _ } ->
+  | Clocked { t_low; t_high; clock; _ } ->
       (* runtime_regs lists t_low's register first when both are run-time *)
       let regs = ref (runtime_regs l ~port ~cport) in
-      List.iter
-        (fun t ->
+      List.iteri
+        (fun k t ->
           match t with
           | Cycles_of (x, b) ->
               let p, reg = List.hd !regs in
               regs := List.tl !regs;
               let r = value x b in
+              (* r3-de: t_high (k = 1) *)
+              if k = 1 && od_rise clock > 0 then alu st ADD r r (I (od_rise clock));
+              (* /r3-de *)
               emit st (Pcfg { p; reg; sub = 0; b = R r });
               release st r
           | Cycles _ -> ())
@@ -4173,6 +4384,15 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
       let nrzi =
         if line.coding = Nrzi then (
           let r = alloc ~low:true st in
+          (* r3-de: a fresh receive starts from the level read just before
+             its first bit (proto.mli coding; the interpreter's level at the
+             step's start): RDP *)
+          if recv && continuing = None then (
+            emit st (Rdp { rd = r; p = port });
+            (* 0 / 1 -> 0 / 0xFFFF: C := bit 0, r := 0 - 0 - C *)
+            emit st (Alu { f = SHR; rd = r; ra = r; b = I 1; aux = 0 });
+            emit st (Alu { f = SUBC; rd = r; ra = r; b = R r; aux = 0 }))
+          else (* /r3-de *)
           emit st (Ldi { rd = r; imm = (if line.idle = Low then 0 else 0xFFFF) });
           Some r)
         else None
@@ -4180,9 +4400,22 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
       let fr =
         { line; port; recv; lsb = line.bit_order = Lsb_first; mon = false; arb = false; oe = not recv; crcs = []; pars = []; pending = []; pend_skip = 0; soft = None;
           soft_regs = []; chars = None; char_bits = []; nrzi; last_out = false; lost = None; stuff = None; preclk = 0; hunted = 0; cport; ckr;
-          rxn = (if recv && (continuing <> None || armed_here (* r3-a *)) then List.assoc_opt port st.rxq else None); keep = false }
+          rxn = (if recv && (continuing <> None || armed_here (* r3-a *)) then List.assoc_opt port st.rxq else None); keep = false; seg0 = 0 (* r3-de *) }
       in
       (match hunt_ with Some h when recv && continuing = None -> if hw_hunt then hunt_hw st fr h ~p ~next_read:(next_read_after its h.pattern.width) else hunt st fr h | _ -> ());
+      (* r3-de: a fresh receive with resync starts at once, its first bit
+         from the step (proto.mli Grid; the interpreter's c_seen = now): the
+         port's rsy would hold an RX word from idle for the next edge (hard
+         sync; the edge a wait just took is gone), so a release
+         segment goes first, and the RX word follows it, not idle *)
+      (match line.timing with
+      | Period { resync = Some _; _ } when recv && continuing = None && hunt_ = None && not chars ->
+          (* next to the RX item (rx_item), as long as an op's distance
+             (8 cycles at 1 slot): the item must follow by its end *)
+          let u = port_tick st port in
+          fr.seg0 <- (8 + u - 1) / u
+      | _ -> ());
+      (* /r3-de *)
       (* a send's start: a delay (ADDT, AT) so the port starts once the
          first 16 bits are queued (fixed up below, or dropped) *)
       let lead =
@@ -4325,7 +4558,7 @@ and pulses_transfer st line ~recv ~continuing zero one read its =
   let fr =
     { line; port = pn; recv; lsb = line.bit_order = Lsb_first; mon = false; arb = false; oe = not recv; crcs = []; pars = []; pending = []; pend_skip = 0; soft = None;
       soft_regs = []; chars = None; char_bits = []; nrzi = None; last_out = false; lost = None; stuff = None; preclk = 0; hunted = 0; cport = None; ckr = 0;
-      rxn = (if recv && continuing then List.assoc_opt pn st.rxq else None); keep = false }
+      rxn = (if recv && continuing then List.assoc_opt pn st.rxq else None); keep = false; seg0 = 0 (* r3-de *) }
   in
   if recv then rx_item st fr 1;
   let s =
@@ -5045,6 +5278,9 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
   (* r3-a: no start delay on a send that may follow a transfer on its port *)
   if !use_lead_free then List.iter (fun (x, a, at) -> if x.x_from <> [] then drop_lead st x a at) st.leads;
   (* /r3-a *)
+  (* r3-de *)
+  let cond_init = cond_init_ops st in
+  (* /r3-de *)
   let keep = List.map snd entries in
   let crc_wide i = match List.nth_opt st.polys i with Some (w, _) -> w > 16 | None -> false in
   let unopt =
@@ -5122,5 +5358,6 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
              (fun (port, (c : pconf)) ->
                (port, c.mode land (Pm.idle_lvl lor Pm.idle_drv lor Pm.od), List.filter (fun (k, _) -> k = Pm.x_co) c.ext))
              st.boot;
+         cond_init (* r3-de *);
        });
   }

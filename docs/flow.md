@@ -224,6 +224,15 @@ SRAMs, 65.9% core use, longest path 7.87 ns.
     times), so a ms-long [stable] fits in one entry or a short chain.
     The boards that blocked on a watch slot now run on until their next
     divergence.
+  - **early changes** (round 3, items D/E): a held counter counts from
+    the instance's start (the first start zeroes it at the first timed
+    op; a run-time length over 12 bits sets its tick select, in the
+    pre-run when it is the params' alone): modbus's 121,879-cycle start
+    silence holds. The CRC op's alignment (dshot passes), a fresh Nrzi
+    receive's level and a resync receive's start (dshot_bidir), an
+    open-drain clock's high phase from the clock read high (+3: i2c,
+    od_fall). Left: clock stretching and t_hold in clock-out mode
+    (tport), and the steps between transfers below.
   - **steps between transfers**: the compiler's timing check is per
     transfer (and per loop: throughput only), so the line setup and DRV
     between two sends, or a receive's restart, are not counted against

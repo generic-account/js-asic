@@ -401,8 +401,15 @@ let () =
   List.iter
     (fun (name, p) ->
       let ir = Protodsl.Proto.ir p in
-      let b = Barrel_image.of_program ~board:name ir (Barrel.compile_program name ir) in
+      let cinsts = Barrel.compile_program name ir in
+      let b = Barrel_image.of_program ~board:name ir cinsts in
       let prog = Array.map B.decode_a b.image.prog in
+      (* r3-de: the held entries' counters (CLR cnt mask), and each thread's
+         run-time tick selects at the head of its pre-runs *)
+      let held = List.fold_left (fun m (j, (_, _, c, _)) -> if c land 3 = Js_asic.Cond.m_held then m lor (1 lsl (8 + j)) else m) 0 (List.mapi (fun j c -> (j, c)) b.image.conds) in
+      let is_clr (o : B.op) = match o with Pcfg { p; reg; b = I m; _ } -> B.is_cond_port p && reg = B.ca_clr && m = held | _ -> false in
+      let ci_len tid = match (List.nth cinsts tid).Barrel.lowered with Some r -> List.length r.layout.cond_init | None -> 0 in
+      (* /r3-de *)
       List.iter
         (fun (th : H.thread) ->
           List.iter
@@ -411,18 +418,27 @@ let () =
               let n = Printf.sprintf "%s/%s %s: first" name th.inst tr in
               let seg, _ = Barrel_image.setup_segment prog pc in
               let e = pc + Array.length seg in
+              (* r3-de: with held entries the ready copy always has their CLR *)
+              (* (unless the code leaves no 2 words for it) *)
+              if held <> 0 && Array.length prog <= 1022 then (
+                let near = Array.to_list (Array.sub prog f.ready_pc (min 80 (Array.length prog - f.ready_pc))) in
+                check (n ^ ": the ready copy zeroes the held counters") (List.exists is_clr near));
               (match f.pre with
-              | None -> check (n ^ ": no pre-run, ready at the entry") (f.ready_pc = pc)
+              | None -> check (n ^ ": no pre-run, ready at the entry or a ready copy") (f.ready_pc = pc || held <> 0)
               | Some pre ->
                   incr firsts;
                   let rec upto pc stop = if pc >= Array.length prog || stop prog.(pc) then [] else prog.(pc) :: upto (pc + 1) stop in
-                  let pre_ops = upto pre (function B.Done -> true | _ -> false) in
+                  let all_pre = upto pre (function B.Done -> true | _ -> false) in
+                  let ci = List.filteri (fun i _ -> i < ci_len th.tid) all_pre in
+                  let pre_ops = List.filteri (fun i _ -> i >= ci_len th.tid) all_pre in
+                  check (n ^ ": the tick selects' ctl writes") (ci_len th.tid = 0 || List.exists (function B.Pcfg { p; reg; _ } -> B.is_cond_port p && reg = B.ca_ctl | _ -> false) ci);
+                  let kept = Array.length seg - List.length pre_ops in
                   let ready_ops =
                     if f.ready_pc >= pc && f.ready_pc <= e then Array.to_list (Array.sub prog f.ready_pc (e - f.ready_pc))
                     else (
-                      let ops = upto f.ready_pc (function B.Jmp _ -> true | _ -> false) in
-                      check (n ^ ": the ready copy jumps to the segment's end") (prog.(f.ready_pc + List.length ops) = B.Jmp { target = e });
-                      ops)
+                      (* the kept ops (a CLR among them aside), then a JMP to the segment's end or the copied path *)
+                      let rec take pc k = if k = 0 || pc >= Array.length prog then [] else if is_clr prog.(pc) then take (pc + 1) k else prog.(pc) :: take (pc + 1) (k - 1) in
+                      take f.ready_pc kept)
                   in
                   check (n ^ ": pre-run ops are line setup") (List.for_all Barrel_image.movable pre_ops);
                   check (n ^ ": pre-run + ready = the entry's order") (sym (pre_ops @ ready_ops) = sym (Array.to_list seg)));
@@ -439,6 +455,67 @@ let () =
           b.image.threads)
     All_boards.all;
   check (Printf.sprintf "pre-runs on most boards (%d)" !firsts) (!firsts >= 20);
+  (* r3-de: the CRC table MSB-aligned in 32 bits (the CRC op's form);
+     modbus's run-time t3_5 (121,879 cycles: u = 256) has its tick select
+     in the pre-run *)
+  List.iter
+    (fun (bd, want) ->
+      let ir = Protodsl.Proto.ir (List.assoc bd All_boards.all) in
+      let b = Barrel_image.of_program ~board:bd ir (Barrel.compile_program bd ir) in
+      check (Printf.sprintf "%s polys %s" bd (String.concat "," (List.map (fun (w, p) -> Printf.sprintf "%d:%x" w p) b.image.polys))) (b.image.polys = want))
+    [ ("modbus", [ (16, 0x80050000) ]); ("dshot", [ (4, 0x10000000) ]) ];
+  let image_ops bd =
+    let ir = Protodsl.Proto.ir (List.assoc bd All_boards.all) in
+    let b = Barrel_image.of_program ~board:bd ir (Barrel.compile_program bd ir) in
+    Array.to_list (Array.map B.decode_a b.image.prog)
+  in
+  (* r3-de: dshot_bidir's reply (Nrzi, resync): the fresh receive reads its
+     level (RDP) and starts at once (a release segment before its
+     first RX word, not the port's hard sync to a later edge) *)
+  (let ops = image_ops "dshot_bidir" in
+   let rec after_rdp = function
+     | B.Rdp _ :: r -> r
+     | _ :: r -> after_rdp r
+     | [] -> []
+   in
+   let rest = after_rdp ops in
+   let rec seg_then_rx = function
+     | B.Out { f; _ } :: r when f.seg && not f.tx -> (match List.find_opt (function B.Out { f; _ } -> true && f.keep && f.rep | _ -> false) r with Some _ -> true | None -> false)
+     | B.Out { f; _ } :: _ when f.keep && f.rep -> false
+     | _ :: r -> seg_then_rx r
+     | [] -> false
+   in
+   check "dshot_bidir: RDP, then a release segment before the first RX word" (rest <> [] && seg_then_rx rest));
+  (* r3-de: such a segment is as long as an op's distance (8 cycles at 1
+     slot, tick 1 on these ports) and right before its RX item: the item
+     must be written by the segment's end, or the port underruns (can_fd's
+     receiver did, with 5 LDIs between) *)
+  List.iter
+    (fun bd ->
+      let ops = Array.of_list (image_ops bd) in
+      let port_of = function
+        | B.Out { p; _ } | B.In { p; _ } | B.Outc { p; _ } | B.Inc { p; _ } | B.Drv { p; _ } | B.At { p } | B.Pcfg { p; _ } | B.Pabort { p } -> Some p
+        | _ -> None
+      in
+      let rx_item = function B.Out { f; _ } -> f.keep && f.rep && (not f.tx) && not f.seg | _ -> false in
+      let n = ref 0 and bad = ref [] in
+      Array.iteri
+        (fun i o ->
+          match o with
+          | B.Out { p; r; f; _ } when f.seg && (not f.tx) && not f.keep ->
+              let rec next j = if j >= Array.length ops then None else if port_of ops.(j) = Some p then Some j else next (j + 1) in
+              (match next (i + 1) with
+              | Some j when rx_item ops.(j) ->
+                  incr n;
+                  let k = match ops.(i - 1) with B.Ldi { rd; imm } when rd = r -> imm | _ -> 0 in
+                  if j <> i + 1 || k < 8 then bad := i :: !bad
+              | _ -> ())
+          | _ -> ())
+        ops;
+      check (Printf.sprintf "%s: %d release segments before an RX item, >= 8 and adjacent (bad at %s)" bd !n (String.concat "," (List.map string_of_int !bad))) (!n > 0 && !bad = []))
+    [ "dshot_bidir"; "can_fd" ];
+  (* r3-de: i2c's open-drain SCL: its high phase t_high + 3 (72 + 3) *)
+  check "i2c_pair: SCL high 75" (List.exists (function B.Pcfg { reg = 2; b = I 75; _ } -> true | _ -> false) (image_ops "i2c_pair"));
   (* the condition unit: ethernet's entries, the held ones in 0-3:
      carrier_lost (rd unchanged for 12 samples: one held entry over a =
      a', LUT 9999, thr 10), quiet and busy on it (thr 575, 26), clear on

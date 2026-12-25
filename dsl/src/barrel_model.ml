@@ -407,7 +407,13 @@ let watch ?fired ?(level = false) st (x : expr) =
       match Cond_net.use ?fired st.cn x with
       | u ->
           (match u with Fired _ when not level -> op st 1 | _ -> ());
-          List.iter (fun (_, len) -> op st (ops len + 1 + (3 * (chunks len.width - 1)) + 5)) (Cond_net.runtime_of_use st.cn u)
+          (* r3-de: over 12 bits, the tick select (barrel_lower write_thr_ts):
+             h = len - 1 and its u and thr (both ways), the ctl if ts changed, thr *)
+          List.iter
+            (fun (_, len) ->
+              op st (if len.width > 12 then ops len + (3 * chunks len.width) + 22 else ops len + 1 + (3 * (chunks len.width - 1)) + 5))
+            (Cond_net.runtime_of_use st.cn u)
+          (* /r3-de *)
       | exception Cond_net.Unsupported m -> if not (List.mem m st.issues) then st.issues <- st.issues @ [ m ])
 
 (* an edge or stable read in an expression: an entry's level (EVT) *)
@@ -481,7 +487,9 @@ type frame = {
 }
 
 let lanes (l : line) = List.fold_left (fun m p -> max m (List.length (members p))) 1 (List.filter_map Fun.id [ l.tx; l.rx ])
-let crc_feed st fr n = op st ((List.length fr.crcs * if n <= 8 then 1 else 2) + (2 * fr.pars))
+(* r3-de: + 1, MSB first, the data shifted to the top of the byte (n <> 8, < 16) *)
+let crc_feed st fr n =
+  op st ((List.length fr.crcs * if n <= 8 then 1 else 2) + (2 * fr.pars) + if fr.crcs <> [] && (not fr.lsb) && n <> 8 && n < 16 then 1 else 0)
 
 let port_out st fr n =
   if fr.fsoft = None && fr.chars = None then (
@@ -922,6 +930,8 @@ and item st fr ~sending (n : node) =
         items st fr ~sending over;
         fr.crcs <- List.tl fr.crcs;
         flush_pending st fr;
+        (* r3-de: MSB first, the MSB-aligned state comes down *)
+        if (not fr.lsb) && width <> 16 && width <> 32 then op st (if wide then 4 else 1);
         let wbits k = if wide then if k = 0 then width - 16 else 16 else width in
         if sending then
           for k = 0 to regs - 1 do
@@ -1418,7 +1428,10 @@ let transfer st (line : line) ~recv (hunt : hunt option) (its : node list) =
       let hoisted = List.mem (jport, conf_key line ~recv hunt its) st.pinned_rt && List.mem (jport, conf_key line ~recv hunt its) st.known in
       if continuing = None && not hoisted then List.iter (function Cycles_of (e, _) -> op st (eval st e + 3) | Cycles _ -> ()) (timing_times line.timing);
       (* /r3-a *)
-      if fr.nrzi then op st 1;
+      (* r3-de: a fresh receive reads its level (RDP, SHR, SUBC) *)
+      if fr.nrzi then op st (if recv && continuing = None then 3 else 1);
+      (* r3-de: a fresh receive with resync: its release segment before the first RX item (LDI, OUT) *)
+      (match line.timing with Period { resync = Some _; _ } when recv && continuing = None && hunt = None -> op st 2 | _ -> ());
       if recv && continuing = None then (
         match (hunt, first_item its) with
         | Some h, _ when hw_hunt_ok line h its ->

@@ -25,9 +25,10 @@ type t = {
   flags : int; (* soft flags, local k (SFLG masks) *)
   co : (int * int) list; (* clock-out: (clock pin's chip port, the data port whose ck_o drives it) *)
   boot : (int * int * (int * int) list) list; (* per port: its first mode's idle bits (idle_lvl, idle_drv, od) and its clock-out ext register (number, value) *)
+  cond_init : Js_asic.Bisa.op list; (* r3-de: ops at the head of each pre-run: run-time tick selects (local cond ports, page offsets; Barrel_lower.cond_init_ops) *)
 }
 
 (* LDX table words: [table_base + off] (Barrel_lower.mux) *)
 let table_base = 0x200
 
-let empty = { homes = []; chans = []; ports = []; tables = []; nets = []; conds = []; flags = 0; co = []; boot = [] }
+let empty = { homes = []; chans = []; ports = []; tables = []; nets = []; conds = []; flags = 0; co = []; boot = []; cond_init = [] }

@@ -265,6 +265,7 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
      position; numbers after all threads: [cond_num]) *)
   let cents = ref [] and cflags = ref 0 in
   let cond_fix = ref [] (* (base, length, local entry -> position, local flag -> chip flag, local net -> local entry) *) in
+  let cond_init = Hashtbl.create 8 (* r3-de: tid -> its first start's cond ops (Lay.cond_init), its entry -> position map *) in
   let cond_pos (c : Lay.cond) key =
     let rec find i = function
       | [] -> None
@@ -350,6 +351,7 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
                   in
                   let ops = Array.mapi reloc la.a_ops in
                   cond_fix := (base, Array.length ops, emap, fmap, Array.of_list lay.nets, bi.name) :: !cond_fix;
+                  if lay.cond_init <> [] then Hashtbl.replace cond_init tid (lay.cond_init, emap) (* r3-de *);
                   code := ops :: !code;
                   pc := !pc + Array.length ops;
                   let entries = List.map (fun (n, l) -> (n, base + Barrel_code.resolve la.a_label l)) r.entries in
@@ -552,24 +554,115 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
     pc
   in
   let split = Hashtbl.create 8 in
-  List.iter
-    (fun (_, _, _, _, entries, _, _, _) ->
-      List.iter
-        (fun (_, pc) ->
-          if not (Hashtbl.mem split pc) then
-            let seg, p = setup_segment prog pc in
-            let n = Array.length seg in
-            let f =
-              if p = [] then (None, pc)
-              else
-                let pre = add (List.map (fun i -> seg.(i)) p @ [ B.Done ]) in
-                let kept = List.filter (fun i -> not (List.mem i p)) (List.init n Fun.id) in
-                if kept = List.init (List.length kept) (fun j -> List.length p + j) then (Some pre, pc + List.length p)
-                else (Some pre, add (List.map (fun i -> seg.(i)) kept @ [ B.Jmp { target = pc + n } ]))
-            in
-            Hashtbl.replace split pc f)
-        entries)
-    threads;
+  (* r3-de: the held entries count from the board's start. proto.mli's
+     stable counts from reset (the interpreter's cycle 0, the RTL's ready
+     cycle); a counter configured with the load has counted through it,
+     the boot and the pre-runs, so a [stable] would hold at once. The
+     ready copy zeroes every held entry's counter (CLR cnt mask) just
+     before its first timed op (the first item, a hold or a WAIT: where
+     its ready cycle is counted to, the RTL's cycle 0): the copy goes on
+     past the segment, every path up to its first timed op (or CALL), and
+     there a CLR, that op and a JMP back into the code after it; at most [max_trace] ops,
+     else the CLR ends the copy. *)
+  let held_mask = List.fold_left (fun m (j, (_, _, ctl, _)) -> if ctl land 3 = Js_asic.Cond.m_held then m lor (1 lsl (8 + j)) else m) 0 (List.mapi (fun j c -> (j, c)) conds_img) in
+  let with_clr (ops : B.op list) =
+    let clr = B.Pcfg { p = B.cond_port 0; reg = B.ca_clr; sub = 0; b = I held_mask } in
+    let rec ins = function [] -> [ clr ] | o :: r when first_item o -> clr :: o :: r | o :: r -> o :: ins r in
+    if held_mask = 0 then ops else ins ops
+  in
+  let max_trace = 48 in
+  (* the code from [from] up to each path's first timed op, copied to
+     [base]: branches between copied ops retargeted, the rest as they are *)
+  let trace_copy from base =
+    let clr = B.Pcfg { p = B.cond_port 0; reg = B.ca_clr; sub = 0; b = I held_mask } in
+    let idx = Hashtbl.create 16 and slots = ref [] and n = ref 0 and queue = Queue.create () in
+    let push x = slots := x :: !slots; incr n in
+    let rec chain pc =
+      if !n > max_trace || pc < 0 || pc >= Array.length prog then raise Exit
+      else if Hashtbl.mem idx pc then push (`Copy pc)
+      else (
+        Hashtbl.replace idx pc !n;
+        let o = prog.(pc) in
+        if first_item o || (match o with Call _ -> true | _ -> false) then (push (`Op clr); push (`Op o); push (`Op (B.Jmp { target = pc + 1 })))
+        else
+          match o with
+          | Done | Fail _ | Ret -> push (`Orig pc)
+          | Jmp { target } | B { cc = Always; target } -> push (`Orig pc); Queue.add target queue
+          | B { target; _ } | Bi { target; _ } | Dbnz { target; _ } -> push (`Orig pc); Queue.add target queue; chain (pc + 1)
+          | _ -> push (`Orig pc); chain (pc + 1))
+    in
+    match
+      chain from;
+      while not (Queue.is_empty queue) do
+        let t = Queue.pop queue in
+        if not (Hashtbl.mem idx t) then chain t
+      done
+    with
+    | exception Exit -> None
+    | () ->
+        let at t = base + Hashtbl.find idx t in
+        Some
+          (List.rev_map
+             (function
+               | `Op o -> o
+               | `Copy pc -> B.Jmp { target = at pc }
+               | `Orig pc -> (
+                   match prog.(pc) with
+                   | (B _ | Bi _ | Dbnz _ | Jmp _) as o -> Barrel_code.retarget at o
+                   | o -> o))
+             !slots)
+  in
+  (* /r3-de *)
+  (* r3-de: the copied paths first; without them if that does not fit;
+     then the CLR alone *)
+  let build_firsts ?(clr_only = false) ~trace () =
+    extra := [];
+    at := Array.length prog;
+    Hashtbl.reset split;
+    List.iter
+      (fun (tid, _, _, _, entries, _, _, _) ->
+        (* r3-de: the thread's run-time tick selects, renumbered, head each pre-run *)
+        let ci =
+          match Hashtbl.find_opt cond_init tid with
+          | None -> []
+          | Some (ops, emap) ->
+              List.map (fun (o : B.op) -> match o with Pcfg ({ p; _ } as x) when B.is_cond_port p -> B.Pcfg { x with p = B.cond_port cond_num.(emap.(p - 24)) } | o -> o) ops
+        in
+        (* /r3-de *)
+        List.iter
+          (fun (_, pc) ->
+            if not (Hashtbl.mem split pc) then
+              let seg, p = setup_segment prog pc in
+              let n = Array.length seg in
+              let f =
+                (* r3-de: with held entries, a ready copy always (its CLR) *)
+                if held_mask <> 0 && clr_only then (None, add (with_clr [] @ [ B.Jmp { target = pc } ]))
+                else if held_mask <> 0 then
+                  let pre = if p = [] && ci = [] then None else Some (add (ci @ List.map (fun i -> seg.(i)) p @ [ B.Done ])) in
+                  let kept = List.map (fun i -> seg.(i)) (List.filter (fun i -> not (List.mem i p)) (List.init n Fun.id)) in
+                  let tail = if (not trace) || List.exists first_item kept then None else trace_copy (pc + n) (!at + List.length kept) in
+                  match tail with
+                  | Some t -> (pre, add (kept @ t))
+                  | None when p = [] && not trace -> (pre, add (with_clr [] @ [ B.Jmp { target = pc } ]))
+                  | None -> (pre, add (with_clr kept @ [ B.Jmp { target = pc + n } ]))
+                else (* /r3-de *)
+                if p = [] then (None, pc)
+                else
+                  let pre = add (List.map (fun i -> seg.(i)) p @ [ B.Done ]) in
+                  let kept = List.filter (fun i -> not (List.mem i p)) (List.init n Fun.id) in
+                  if kept = List.init (List.length kept) (fun j -> List.length p + j) then (Some pre, pc + List.length p)
+                  else (Some pre, add (List.map (fun i -> seg.(i)) kept @ [ B.Jmp { target = pc + n } ]))
+              in
+              Hashtbl.replace split pc f)
+          entries)
+      threads
+  in
+  let over () = Array.length prog + List.length !extra > prog_words in
+  build_firsts ~trace:true ();
+  if over () then build_firsts ~trace:false ();
+  (* at last, no pre-runs: only the CLR *)
+  if over () && held_mask <> 0 then build_firsts ~clr_only:true ~trace:false ();
+  (* /r3-de *)
   let fits = Array.length prog + List.length !extra <= prog_words in
   let prog = if fits then Array.append prog (Array.of_list !extra) else prog in
   (* the slot table (as below): each thread's first entry *)
@@ -622,7 +715,9 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
       slot_table = table;
       threads = threads_img;
       chans = List.map (fun (_, _, _, _, c) -> c) rings;
-      polys = !polys;
+      (* r3-de: the CRC table holds each poly MSB-aligned in 32 bits (Bhost
+         polys; the CRC op's feedback is bit 31, Bisa section 3) *)
+      polys = List.map (fun (w, p) -> (w, (p lsl (32 - w)) land 0xFFFFFFFF)) !polys;
       conds = conds_img;
       cknets = !cknets;
       pindrv = !pindrv;
