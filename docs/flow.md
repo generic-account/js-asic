@@ -222,6 +222,18 @@ SRAMs, 65.9% core use, longest path 7.87 ns.
     pulse or run-time line inside the loop, a send's trailing DRV and a
     receive's restart need lowering changes, not slots. Their images
     still build at their transfers' own slots, with an image gap.
+- **receive overruns** (round 3, item c): a receive left running at
+  DONE / FAIL is stopped; a stream ~until into a byte channel reads a
+  byte a word (its count host-visible: no var promotion without a gain);
+  INC / OUTC pairs pack the image's FIFO; under an armed ~on, a state
+  change right after a send waits for the frame's end; on our clock a
+  receive's last RX item does not repeat and each 1-bit read is its own
+  item (tport takes nothing behind a 1-bit repeating word); a lost
+  arbitration's handler reads the lost word with no new item; go
+  restarts the condition unit (Bhost 6). Left: the uart receivers'
+  re-arm each character (item a), our clock's t_hold (ps2: data changes
+  at the clock edge, so the open-loop RTL sees the interpreter's frame
+  as a request to send), qspi's send start delay.
 - Images that do not fit: slots > 8 (biss, can, mdio, sd, swd), the
   program or data SRAM (lin, dmx512, hdlc, probe_and_can). A clock pin
   that several data ports clock in turn (jtag: tap and scan; qspi: spi
