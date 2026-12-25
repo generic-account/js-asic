@@ -122,6 +122,17 @@ module Ck_rx = struct
   let%program board = chip [ place p [ c => uo 0; d => ui 0 ] ]
 end
 
+(* r3-b1: pins rest when a transaction ends: a driven inout is released,
+   a driven output low (proto.mli, Pins) *)
+module Rest = struct
+  open Protodsl.Proto
+
+  let%pin io = inout and o = output
+  let%transaction t = [ drive io low; drive o high; hold (cycles 10) ]
+  let%process p = [ t ]
+  let%program board = chip [ place p [ io => uio 0; o => uo 0 ] ]
+end
+
 let one_inst name p = match Barrel.compile_program name (Protodsl.Proto.ir p) with [ i ] -> i | _ -> failwith name
 
 let fails = ref 0
@@ -287,6 +298,16 @@ let () =
       check "ck_rx: the clock port (uo0, port 8) gets a word"
         (List.exists (function Js_asic.Bisa.Out { p = 8; f; _ } -> f.tx | _ -> false) (Barrel_code.ops_of r.unopt))
   | None -> check "ck_rx: compiles" false);
+  (match (one_inst "rest" Rest.board).lowered with
+  | Some r ->
+      let rec before_done = function
+        | Js_asic.Bisa.Drv { p = 0; level = 2 } :: Drv { p = 8; level = 0 } :: Done :: _
+        | Drv { p = 8; level = 0 } :: Drv { p = 0; level = 2 } :: Done :: _ -> true
+        | _ :: r -> before_done r
+        | [] -> false
+      in
+      check "rest: uio0 released, uo0 low before DONE" (before_done (Barrel_code.ops_of r.unopt))
+  | None -> check "rest: compiles" false);
   (* r3-b1: a promoted var word's host home is a page word (its shadow,
      stored before each DONE), and a fired bit's CLR comes before the
      plain work after the op it waits behind (no ALU, LD, ST, TIME op

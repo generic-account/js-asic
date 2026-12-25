@@ -4231,6 +4231,32 @@ let split_apply st s =
         :: tr
   | _ -> assert false
 
+(* r3-b1: pins rest when a transaction ends, however it ends (proto.mli,
+   Pins; the reference's rest_all): a pin a [drive] moved that is no
+   line's tx and no clock we drive goes back to its rest level, an output
+   low, any other released. The DRVs for DONE and FAIL; set per
+   instance by [lower]. *)
+let rest_drvs : B.op list ref = ref []
+
+let rest_of (inst : instance) pin_no =
+  let lines = ref [] in
+  T.process_nodes inst.process (function Send (l, _) | Receive (l, _, _) -> lines := l :: !lines | _ -> ());
+  let ids (p : pin) = p.pin_id :: List.map (fun (q : pin) -> q.pin_id) (T.members p) in
+  let busy =
+    List.concat_map
+      (fun (l : line) ->
+        (match l.tx with Some t -> ids t | None -> []) @ match l.timing with Clocked { clock; _ } -> ids clock | _ -> [])
+      !lines
+  in
+  let driven = Hashtbl.create 4 in
+  T.process_nodes inst.process (function Drive (p, _) -> Hashtbl.replace driven p.pin_id p | _ -> ());
+  Hashtbl.fold (fun id (p : pin) acc -> if List.mem id busy then acc else (id, p) :: acc) driven []
+  |> List.sort compare
+  |> List.filter_map (fun (_, (p : pin)) ->
+         let port = pin_no p in
+         if port < 0 then None else Some (B.Drv { p = port; level = (if p.kind = Output then 0 else 2) }))
+(* /r3-b1 *)
+
 let rec steps st (l : node list) = List.iter (step st) l
 
 and step st (n : node) =
@@ -4335,6 +4361,8 @@ and step1 st (n : node) =
       (* after a wait for a condition: timed from it, not from a transfer *)
       st.pend <- []
   | Fail e ->
+      (* r3-b1 *)
+      List.iter (emit st) !rest_drvs;
       emit st (Fail { e });
       st.pend <- []
   | Goto s -> (
@@ -4637,6 +4665,8 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
   in
   (* the conditions first: a store anywhere knows its soft flag *)
   cond_net st (fun () -> Cond_net.prescan st.cn inst.process);
+  (* r3-b1 *)
+  rest_drvs := rest_of inst (fun p -> pin_no st p);
   (* r3-b1: each promoted var word also has a page word, its shadow: a
      transaction's end (DONE) stores the register there, so the host reads
      the var as the reference has it once the transaction is over (while
@@ -4664,8 +4694,9 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
         st.rxq <- [];
         st.pend <- [];
         steps st t.body;
-        (* r3-b1: the promoted words to their shadows *)
+        (* r3-b1: the promoted words to their shadows; driven pins rest *)
         List.iter (fun (r, off) -> emit st (St { rd = r; off })) shadows;
+        List.iter (emit st) !rest_drvs;
         (* /r3-b1 *)
         emit st Done;
         st.pend <- [];
