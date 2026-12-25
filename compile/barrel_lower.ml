@@ -4540,6 +4540,13 @@ let machine_armed st pins (body : node list) =
   if not (!use_armed && !ok) then []
   else Hashtbl.fold (fun p n acc -> match n with Some n when List.mem_assoc p pins -> (p, n) :: acc | _ -> acc) seen [] |> List.sort compare
 
+(* bug A (TV): a receive's repeating RX word left current is never idle
+   (a PCFG after it blocks for ever) and overruns when nothing reads it:
+   stopped before a goto (the state's entry knows no receive open), a
+   wait or hold, and the transaction's end (its ports idle); the
+   machine's armed ports stay *)
+let stop_open st = List.iter (fun p -> if not (List.mem_assoc p st.armed) then stop_rx st p) st.rx_open
+
 (* before a jump to a state: each armed port's item, as the states expect it *)
 let rearm st =
   List.iter
@@ -4604,6 +4611,7 @@ and step1 st (n : node) =
   | Assign (d, x) -> assign st d x
   | Hold t ->
       st.last_line <- None;
+      stop_open st (* r3-a *);
       let ok = label st in
       (match t with
       | Cycles n -> long_timer st n ~src:B.src_none ~ok
@@ -4618,6 +4626,7 @@ and step1 st (n : node) =
       place st ok
   | Wait (c, t, el, else_) ->
       st.last_line <- None;
+      stop_open st (* r3-a *);
       let t0 = match el with Some _ -> let r = alloc st in emit st (Time { rd = r }); Some r | None -> None in
       let srcs = match c.e with Const "1" -> [ (if t = None then B.src_always else B.src_none) ] | _ -> wait_srcs st c in
       let src = match srcs with [ s ] -> s | _ when t = None -> B.src_none | _ -> unsupported "barrel: a wait with a timeout on a condition and a channel (a WAIT has 2 sources)" in
@@ -4659,6 +4668,7 @@ and step1 st (n : node) =
   | Goto s -> (
       match List.assoc_opt s st.states with
       | Some l ->
+          stop_open st;
           rearm st (* r3-a *);
           emit st (Jmp { target = l });
           pend_jump st l
@@ -4971,6 +4981,7 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
         st.rxq <- [];
         st.pend <- [];
         steps st t.body;
+        stop_open st (* r3-a: bug A *);
         emit st Done;
         st.pend <- [];
         (t.t_name, l))
