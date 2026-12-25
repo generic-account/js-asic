@@ -422,6 +422,19 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
      reaction before a their-clock transfer, a hold between drives) runs
      closer to it. The fit report keeps the counts needed.
      JS_BARREL_SPARE=0: the counts needed only. *)
+  (* not a thread with a delay from an op's issue (ADDT now+): the
+     compiler sizes it for its own slot count (dshot's gap after a frame,
+     ADDT now+half: at more slots each frame starts earlier, and the
+     drift adds a frame), when it has port items *)
+  let now_timed (bi : Barrel.inst) =
+    match bi.lowered with
+    | Some r ->
+        (* with port items (a frame's end is the port's, the delay the op's:
+           sized for the slots); drives alone (ons) only gain *)
+        let ops = (Barrel_code.layout_a r.code).a_ops in
+        Array.exists (function B.Addt { base = 1; _ } -> true | _ -> false) ops && Array.exists (function B.Out _ -> true | _ -> false) ops
+    | None -> false
+  in
   let need = List.fold_left (fun s (_, _, _, _, _, _, _, k) -> s + k) 0 threads in
   let threads =
     if need > 8 || Sys.getenv_opt "JS_BARREL_SPARE" = Some "0" then threads
@@ -434,7 +447,7 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
         Array.iteri
           (fun i (tid, ii, bi, r, entries, regs, ports, k) ->
             let k' = if k < 2 then 2 else if k < 4 then 4 else 8 in
-            if k < 8 && total () - k + k' <= 8 then (
+            if k < 8 && total () - k + k' <= 8 && not (now_timed bi) then (
               a.(i) <- (tid, ii, bi, r, entries, regs, ports, k');
               bumped := true))
           a

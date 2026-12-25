@@ -1102,6 +1102,14 @@ let () =
     (Printf.sprintf "uart: spare slots to its threads (table %s, used %d of %d)"
        (String.concat " " (Array.to_list (Array.map string_of_int ub.image.slot_table))) ub.slots_used need)
     (Array.for_all (fun t -> t >= 0) ub.image.slot_table && ub.slots_used = need);
+  (* no spare slots for a thread with port items and a delay from an op's
+     issue (dshot's frame gap, ADDT now+: sized for its own count) *)
+  let db = Barrel_image.build ~board:"dshot" (image "dshot" []) ~copies:[] in
+  let dneed = List.filter_map (fun (i : Barrel.inst) -> if i.board = "dshot" then i.alone_a else None) insts in
+  let dgot = List.map (fun (t : Js_asic.Bhost.thread) -> t.t_slots) db.image.threads in
+  check
+    (Printf.sprintf "dshot: no spare slots (need %s, got %s)" (String.concat "," (List.map string_of_int dneed)) (String.concat "," (List.map string_of_int dgot)))
+    (List.sort compare dneed = List.sort compare dgot);
   (* more than 8 entries chip-wide: the image says so (ethernet's 8 and an i2c node's) *)
   let both = Barrel_image.build ~board:"x" (image "ethernet" [] @ image "i2c_pair" [ "i2c_node#1" ]) ~copies:[] in
   check
