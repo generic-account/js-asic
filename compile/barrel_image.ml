@@ -411,10 +411,11 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
      and the reference has no issue latency: a thread whose timing the
      checks do not bound (an ~on handler against the next edge, a wait's
      reaction before a their-clock transfer, a hold between drives) runs
-     closer to it. The fit report keeps the counts needed. *)
+     closer to it. The fit report keeps the counts needed.
+     JS_BARREL_SPARE=0: the counts needed only. *)
   let need = List.fold_left (fun s (_, _, _, _, _, _, _, k) -> s + k) 0 threads in
   let threads =
-    if need > 8 then threads
+    if need > 8 || Sys.getenv_opt "JS_BARREL_SPARE" = Some "0" then threads
     else
       let a = Array.of_list threads in
       let total () = Array.fold_left (fun s (_, _, _, _, _, _, _, k) -> s + k) 0 a in
