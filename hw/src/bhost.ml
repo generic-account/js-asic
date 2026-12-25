@@ -1,7 +1,8 @@
 (* Program image and host protocol of the barrel chip (bchip.ml).
-   Interface version [version] = 2 (2: ISA A rev 2's port per pin: the
+   Interface version [version] = 3 (2: ISA A rev 2's port per pin: the
    port binding is the thread line -> chip ports map; clock nets, pin
-   drivers and the boot program). The owner of both: this file. Writers:
+   drivers and the boot program. 3: pin drivers 1 + j, the shared clock of
+   clock nets 2j and 2j + 1, and 3, of all four). The owner of both: this file. Writers:
    compile/barrel_image.ml (jsc -target barrel-a -emit DIR). Readers: the
    e2e harness (e2e/), a board-side host driver.
 
@@ -23,7 +24,9 @@
                  given by the IR)
      nets        net k -> chip port (the pin it watches)
      cknets      clock net k -> the data port whose clock out drives it
-     pindrv      pin p -> its driver (bchip 0x3220 + p: 4 + k clock net k)
+     pindrv      pin p -> its driver (bchip 0x3220 + p: 4 + k clock net k;
+                 1 + j the shared clock of clock nets 2j and 2j + 1, 3
+                 of all four: a clock pin data ports clock in turn)
      boot        the boot program's PC: each port's idle level (mode idle
                  bits, clock-out's clock idle), then DONE
    Chip ports (bchip.ml): 0..7 = uio[0..7], 8..14 = uo[0..6], 15..19 =
@@ -96,14 +99,14 @@
    Times: a frame of n bytes takes 8 n + 3 SPI clocks + framing; the
    harness runs SPI at 4 chip cycles per clock (15 MHz at 60 MHz).
 
-   ==== 3. Gaps (version 2) ====
+   ==== 3. Gaps (version 3) ====
    The image records what the compiler gives; the builder adds a gap line
    for what the chip cannot take yet:
    - watch slots: the compiler names them by condition; no configuration is
      emitted and the chip has none to load;
    - copies (Ir.copy): bchip has no copy path. *)
 
-let version = 2
+let version = 3
 
 (* ---------------- Image ---------------- *)
 
