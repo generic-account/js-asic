@@ -279,8 +279,12 @@ let () =
      store, the next call): an overrun of the 1-bit reads at any count *)
   alone_is "usb_ls" "usb_device" None;
   (* the decision point after spi's command byte: the receive split
-     decides after the first bit *)
-  alone_is "spi_pair" "spi_target#1" (Some 1);
+     decides after the first bit. r3-b1: its rest's RX item goes after
+     the 1-bit IN (tport takes no item while a keep word is in its last
+     bit, and a 1-bit word is from its start: queued before the IN it
+     hung the thread), so it is due one bit after the IN's result: late
+     at min_period 10 at any count *)
+  alone_is "spi_pair" "spi_target#1" None;
   List.iter
     (fun isa ->
       (* between transfers: each of these reconfigures its port (a PCFG,

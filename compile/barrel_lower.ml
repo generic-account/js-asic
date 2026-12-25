@@ -4172,27 +4172,36 @@ let split_apply st s =
             ops
         | _ -> []
       in
-      let news = tx_ops @ [ i1; i2 ] in
+      (* r3-b1: the rest's item goes after the 1-bit IN, not before it:
+         tport takes no item while a keep word is in its last bit (the
+         result needs the buffer), and a 1-bit word is in its last bit
+         from its start, so an item queued behind it blocked until its
+         result was taken, by the IN after it: the thread hung and the
+         port underran (spi_read, spi_write, spi_pair) *)
+      let news = tx_ops @ [ i1 ] in
       let rec swap = function
         | C.Op o :: r when o == item -> List.rev_map (fun o -> C.Op o) news @ r
         | x :: r -> x :: swap r
         | [] -> assert false
       in
-      st.c.rev <- C.Op o1 :: swap rest;
+      st.c.rev <- C.Op i2 :: C.Op o1 :: swap rest;
+      (* /r3-b1 *)
       List.iter
         (fun o ->
           st.timed_ops <- o :: st.timed_ops;
           st.attr <- (o, (match List.assq_opt (if o == o1 then o0 else item) st.attr with Some c -> c | None -> st.cat)) :: st.attr)
-        (o1 :: news);
+        (o1 :: i2 :: news);
       st.rxq <- (s.sp, s.rest) :: List.remove_assoc s.sp st.rxq;
       let pre = List.rev (o1 :: List.tl (List.rev e.pre)) in
       let ipre = List.concat_map (fun o -> if o == item then tx_ops @ [ i1 ] else [ o ]) ie.pre in
+      (* r3-b1: program order item 1, IN 1, the rest's item *)
       s.sx.x_trace <-
         Ev { kind = Ev_skip; bits = s.rest; pre = [] }
-        :: Ev { e with bits = 1; pre }
         :: Ev { kind = Ev_item; bits = s.rest; pre = [ i2 ] }
+        :: Ev { e with bits = 1; pre }
         :: Ev { ie with bits = 1; pre = ipre }
         :: tr
+      (* /r3-b1 *)
   | _ -> assert false
 
 let rec steps st (l : node list) = List.iter (step st) l
