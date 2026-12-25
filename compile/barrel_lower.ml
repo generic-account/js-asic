@@ -4297,6 +4297,21 @@ and step1 st (n : node) =
       let e0 = st.ons in
       let lines = List.fold_left (fun acc (_, body) -> List.fold_left scope_lines acc body) [] states in
       let ports = List.concat_map (ports_of_key st) lines in
+      (* r3-b1: the pinned ports' setup goes before the ~on entries: a
+         handler taken at once (a level that holds as the machine starts)
+         jumps to its state past this point, so the setup must not follow
+         the check (spi_pair: CS high at the start skipped the PCFGs) *)
+      (* ports with one configuration in every transfer of the machine:
+         configured here, known at each state's entry *)
+      let outer_pinned = st.pinned in
+      let pins = machine_pins st (List.concat_map snd states) in
+      List.iter
+        (fun (p, c) ->
+          stop_rx st p;
+          configure st p c)
+        pins;
+      st.pinned <- pins @ List.filter (fun (p, _) -> not (List.mem_assoc p pins)) outer_pinned;
+      (* /r3-b1 *)
       (* an ~on acts on its condition's rises, and at once if it holds as
          the machine starts (the reference's): armed on the entry's fired
          bit (cleared first); a level condition that holds now jumps to its
@@ -4332,16 +4347,6 @@ and step1 st (n : node) =
       st.ons <- e0 + List.length on;
       st.max_ons <- max st.max_ons st.ons;
       let exit = label st in
-      (* ports with one configuration in every transfer of the machine:
-         configured here, known at each state's entry *)
-      let outer_pinned = st.pinned in
-      let pins = machine_pins st (List.concat_map snd states) in
-      List.iter
-        (fun (p, c) ->
-          stop_rx st p;
-          configure st p c)
-        pins;
-      st.pinned <- pins @ List.filter (fun (p, _) -> not (List.mem_assoc p pins)) outer_pinned;
       emit st (Jmp { target = List.assoc start labels });
       pend_jump st (List.assoc start labels);
       let exits = ref [] in

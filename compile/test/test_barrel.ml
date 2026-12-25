@@ -179,6 +179,31 @@ let () =
                   | _ -> ()))
             r.unopt)
     insts;
+  (* r3-b1: a machine's pinned port setup comes before its ~on entries: an
+     ~on taken at once (its level holds as the machine starts) jumps to
+     its state, past anything after the check (spi_pair skipped its
+     PCFGs). No port PCFG between an ON and the next label or jump
+     (a conditional branch goes on). *)
+  List.iter
+    (fun (i : Barrel.inst) ->
+      match i.lowered with
+      | None -> ()
+      | Some r ->
+          let armed = ref false in
+          List.iter
+            (function
+              | Barrel_code.Lab _ -> armed := false
+              | Barrel_code.Op (o : Js_asic.Bisa.op) -> (
+                  match o with
+                  | On _ -> armed := true
+                  | Pcfg { p; _ } when !armed && not (Js_asic.Bisa.is_cond_port p) ->
+                      check (i.board ^ "/" ^ i.name ^ ": a port PCFG after an ~on's check") false;
+                      armed := false
+                  | B _ | Bi _ -> () (* the level check's branch: the run goes on *)
+                  | o when Js_asic.Bisa.jumps o -> armed := false
+                  | _ -> ()))
+            r.unopt)
+    insts;
   let find b n = List.find (fun (i : Barrel.inst) -> i.board = b && i.name = n) insts in
   let ops b n = match (find b n).lowered with Some r -> Barrel_code.ops_of r.unopt | None -> [] in
   check "ethernet/eth_tx: no paired POP (its first stream is one word)"
