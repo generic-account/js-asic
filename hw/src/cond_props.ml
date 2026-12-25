@@ -12,7 +12,7 @@
    validity since reset), the filter as "flip when the last N L differ from
    f", the counter recurrence per mode, fired and stamp from the ghost's
    out and its previous value. [ok] says:
-   1. level, fired, flags and rdata equal the ghost's in every cycle: exact
+   1. level, lut (L), fired, flags and rdata equal the ghost's in every cycle: exact
       fire timing (rise of out, the cycle after), stickiness (cleared only
       by CLR, a rise in the CLR's cycle kept), stamp = tbase of the rise,
       the filter, the counter in all modes, chaining, soft flags.
@@ -249,11 +249,12 @@ let create (i : _ I.t) : _ O.t =
         (if has_cnt then uresize cnt 16 else zero 16)
         (if has_stamp then uresize stamp 16 else zero 16)
     in
-    fired, rd
+    (fired, l), rd
   in
   let ge = List.init ne ~f:gentry in
   check (o.level ==: concat_lsb gouts);
-  check (o.fired ==: concat_lsb (List.map ge ~f:fst));
+  check (o.fired ==: concat_lsb (List.map ge ~f:(fun ((f, _), _) -> f)));
+  check (o.lut ==: concat_lsb (List.map ge ~f:(fun ((_, l), _) -> l)));
   check (o.flags ==: concat_lsb gflags);
   let grd =
     List.foldi ge ~init:(zero 16) ~f:(fun e acc (_, rd) -> mux2 (i.rsel ==:. e) rd acc)

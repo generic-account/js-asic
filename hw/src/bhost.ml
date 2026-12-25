@@ -1,7 +1,8 @@
 (* Program image and host protocol of the barrel chip (bchip.ml).
-   Interface version [version] = 2 (2: ISA A rev 2's port per pin: the
+   Interface version [version] = 3 (2: ISA A rev 2's port per pin: the
    port binding is the thread line -> chip ports map; clock nets, pin
-   drivers and the boot program). The owner of both: this file. Writers:
+   drivers and the boot program; 3: the condition unit's entries replace
+   the nets). The owner of both: this file. Writers:
    compile/barrel_image.ml (jsc -target barrel-a -emit DIR). Readers: the
    e2e harness (e2e/), a board-side host driver.
 
@@ -21,7 +22,9 @@
      chans       the chip channels' rings: (channel, SRAM base, size)
      polys       the CRC table: entries 0..3, (width, poly MSB-aligned as
                  given by the IR)
-     nets        net k -> chip port (the pin it watches)
+     conds       the condition unit's entries (bchip.ml, cond.ml section
+                 3): entry k's src, lut, ctl and thr words, loaded by the
+                 host before the threads start (net k = entry k, k < 4)
      cknets      clock net k -> the data port whose clock out drives it
      pindrv      pin p -> its driver (bchip 0x3220 + p: 4 + k clock net k)
      boot        the boot program's PC: each port's idle level (mode idle
@@ -38,7 +41,7 @@
      data <addr> <hex16> ...
      slots <e0> .. <e7>               (- for none)
      poly <k> <width> <hex poly>
-     net <k> <chip port>
+     cond <k> <hex src> <hex lut> <hex ctl> <thr>
      cknet <k> <chip port>
      pindrv <pin> <driver>
      boot <pc>
@@ -64,7 +67,9 @@
                  byte writes); rings: 0x3100 + 8ch (base, size, 16 bits
                  each, little endian: writing them empties the ring); CRC
                  table: 0x3050 + 4k (4 bytes, little endian); pages: 0x3040
-                 + t; nets: 0x3200 + k; clock nets: 0x3210 + k; pin
+                 + t; cond entries: 0x3280 + 8k + 2f (field f: src, lut,
+                 ctl, thr; low byte then high, which commits; a field of 0
+                 is not written: reset is 0); clock nets: 0x3210 + k; pin
                  drivers: 0x3220 + p
      boot        (if the image has one) thread 0 runs the boot program:
                  start 0 at boot, the slot table all thread 0 and go;
@@ -96,14 +101,12 @@
    Times: a frame of n bytes takes 8 n + 3 SPI clocks + framing; the
    harness runs SPI at 4 chip cycles per clock (15 MHz at 60 MHz).
 
-   ==== 3. Gaps (version 2) ====
+   ==== 3. Gaps (version 3) ====
    The image records what the compiler gives; the builder adds a gap line
    for what the chip cannot take yet:
-   - watch slots: the compiler names them by condition; no configuration is
-     emitted and the chip has none to load;
    - copies (Ir.copy): bchip has no copy path. *)
 
-let version = 2
+let version = 3
 
 (* ---------------- Image ---------------- *)
 
@@ -134,7 +137,7 @@ type image = {
   threads : thread list;
   chans : chan list;
   polys : (int * int) list; (* entry k = List.nth *)
-  nets : int list;
+  conds : (int * int * int * int) list; (* entry k = List.nth: src, lut, ctl, thr *)
   cknets : int list; (* clock net k -> data port *)
   pindrv : (int * int) list; (* pin -> driver *)
   boot : int option; (* the boot program's PC *)
@@ -173,7 +176,7 @@ let to_string img =
   List.iter (fun (a, ws) -> runs "data" (Printf.sprintf "%04x") a ws) img.data;
   pr "slots %s\n" (String.concat " " (Array.to_list (Array.map (fun e -> if e < 0 then "-" else string_of_int e) img.slot_table)));
   List.iteri (fun k (w, p) -> pr "poly %d %d %x\n" k w p) img.polys;
-  List.iteri (fun k p -> pr "net %d %d\n" k p) img.nets;
+  List.iteri (fun k (a, l, c, t) -> pr "cond %d %x %x %x %d\n" k a l c t) img.conds;
   List.iteri (fun k p -> pr "cknet %d %d\n" k p) img.cknets;
   List.iter (fun (p, v) -> pr "pindrv %d %d\n" p v) img.pindrv;
   Option.iter (fun pc -> pr "boot %d\n" pc) img.boot;
@@ -199,7 +202,7 @@ let of_string s =
   | l :: _ -> (match words l with [ "js-asic-image"; v ] when int_of_string v = version -> () | _ -> failwith (Printf.sprintf "Bhost.of_string: not a version-%d image" version))
   | [] -> failwith "Bhost.of_string: empty");
   let board = ref "" and prog = Hashtbl.create 1024 and data = ref [] and slots = ref (Array.make 8 (-1)) in
-  let polys = ref [] and nets = ref [] and chans = ref [] and threads = ref [] and gaps = ref [] in
+  let polys = ref [] and conds = ref [] and chans = ref [] and threads = ref [] and gaps = ref [] in
   let cknets = ref [] and pindrv = ref [] and boot = ref None in
   let upd tid f = threads := List.map (fun t -> if t.tid = tid then f t else t) !threads in
   List.iteri
@@ -211,7 +214,7 @@ let of_string s =
         | "data" :: a :: ws -> data := (int_of_string a, Array.of_list (List.map hex ws)) :: !data
         | "slots" :: es -> slots := Array.of_list (List.map (fun e -> if e = "-" then -1 else int_of_string e) es)
         | [ "poly"; _; w; p ] -> polys := (int_of_string w, hex p) :: !polys
-        | [ "net"; _; p ] -> nets := int_of_string p :: !nets
+        | [ "cond"; _; a; l; c; t ] -> conds := (hex a, hex l, hex c, int_of_string t) :: !conds
         | [ "cknet"; _; p ] -> cknets := int_of_string p :: !cknets
         | [ "pindrv"; p; v ] -> pindrv := (int_of_string p, int_of_string v) :: !pindrv
         | [ "boot"; pc ] -> boot := Some (int_of_string pc)
@@ -237,7 +240,7 @@ let of_string s =
     threads = !threads;
     chans = List.rev !chans;
     polys = List.rev !polys;
-    nets = List.rev !nets;
+    conds = List.rev !conds;
     cknets = List.rev !cknets;
     pindrv = List.rev !pindrv;
     boot = !boot;
@@ -257,7 +260,8 @@ let page_addr t = 0x3040 + t
 let poly_addr k = 0x3050 + (4 * k)
 let chan_addr ch = 0x3100 + (8 * ch)
 let count_addr ch = chan_addr ch + 4
-let net_addr k = 0x3200 + k
+let cond_addr k f = 0x3280 + (8 * k) + (2 * f) (* bchip.ml: CFG entry k field f *)
+let cond_clr_addr = 0x32C0
 let cknet_addr k = 0x3210 + k
 let pindrv_addr p = 0x3220 + p
 let window ch = 0x4000 + (0x100 * ch)
@@ -289,10 +293,12 @@ let load_ops img =
   let chans = List.map (fun c -> Write (chan_addr c.ch, le16 c.base @ le16 c.size)) img.chans in
   let polys = List.mapi (fun k (_, p) -> Write (poly_addr k, le32 p)) img.polys in
   let pages = List.map (fun t -> Write (page_addr t.tid, [ t.page ])) img.threads in
-  let nets = List.mapi (fun k p -> Write (net_addr k, [ p ])) img.nets in
+  let conds =
+    List.concat (List.mapi (fun k (a, l, c, t) -> List.concat (List.mapi (fun f v -> if v = 0 then [] else [ Write (cond_addr k f, le16 v) ]) [ a; l; c; t ])) img.conds)
+  in
   let cknets = List.mapi (fun k p -> Write (cknet_addr k, [ p ])) img.cknets in
   let pindrv = List.map (fun (p, v) -> Write (pindrv_addr p, [ v ])) img.pindrv in
-  prog @ data @ chans @ polys @ pages @ nets @ cknets @ pindrv
+  prog @ data @ chans @ polys @ pages @ conds @ cknets @ pindrv
 
 let start_ops ~tid ~pc = [ Write (thread_addr tid, [ pc land 255; (pc lsr 8) land 255 ]) ]
 let stop_ops ~tid = [ Write (thread_addr tid + 2, [ 0 ]) ]

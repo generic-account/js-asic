@@ -94,6 +94,9 @@
        on the output pad from p + 3 + N (+ thr): 4 cycles for a plain copy.
    Outputs pad_en, pad_o, pad_oe [pads] (registered).
    Reads (combinational, from registers): level[E], fired[E], flags[F];
+   lut[E]: each entry's L (combinational from pin_s, the sources' flops
+   and the config: no register; bchip's nets, so a plain copy of a pin as
+   a net is pin_s itself, p + 2; version 2);
    rdata = rsel's stamp (rcnt = 0) or cnt (rcnt = 1), 0 if absent.
    Reset: every flop and latch 0 (all entries plain, LUT 0: out = 0).
 
@@ -124,7 +127,7 @@ open! Base
 open Hardcaml
 open Signal
 
-let version = 1
+let version = 2
 
 type params =
   { entries : int
@@ -224,6 +227,7 @@ struct
   module O = struct
     type 'a t =
       { level : 'a [@bits ne]
+      ; lut : 'a [@bits ne]
       ; fired : 'a [@bits ne]
       ; flags : 'a [@bits p.flags]
       ; rdata : 'a [@bits 16]
@@ -360,7 +364,7 @@ struct
       let fired = wire 1 in
       fired <== r (rise |: (fired &: ~:(w_clr &: bit i.wd e)));
       let stamp = if has_stamp e then gr ~en:rise i.tbase else gnd in
-      ( fired
+      ( (fired, l)
       , { pv = List.map sl ~f:snd
         ; f
         ; cf
@@ -397,7 +401,8 @@ struct
     let vec f = if p.pads = 0 then gnd else concat_lsb (List.map pads ~f) in
     let o =
       { O.level = concat_lsb outs
-      ; fired = concat_lsb (List.map es ~f:fst)
+      ; lut = concat_lsb (List.map es ~f:(fun ((_, l), _) -> l))
+      ; fired = concat_lsb (List.map es ~f:(fun ((f, _), _) -> f))
       ; flags = (if p.flags = 0 then empty else concat_lsb flags)
       ; rdata
       ; pad_en = vec (fun (a, _, _) -> a)

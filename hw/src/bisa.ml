@@ -19,14 +19,39 @@
    page (LD/ST [page*16 + imm]), 4 ~on entries.
 
    Event sources (7 bits: kind 6:5, index 4:0), as one thread sees them:
-   | 0..23    | port p's txr (an item is accepted)       | 24..31   | channel c has data |
-   | 32..55   | port p's rxv (a result is held)          | 56..63   | channel c has room |
-   | 64..87   | port p's event (a sticky flag is set)    | 88 T reached, 89 always, 95 never |
-   | 96..119  | pin p is low (its synchronised level)    | 120..127 | watch slot w [1]  |
-   [1] the thread's watch slots (a LUT over pin levels and edges, soft
-   flags, a "held for t" counter: the DSL's rises/falls/stable): in the
-   ISA, not yet in the RTL, where they never fire (docs/barrel-rtl.md, open
-   items).
+   | 0..19    | port p's txr (an item is accepted)       | 24..31   | channel c has data |
+   | 32..51   | port p's rxv (a result is held)          | 56..63   | channel c has room |
+   | 64..83   | port p's event (a sticky flag is set)    | 88 T reached, 89 always, 95 never |
+   | 84..87   | cond entry 0..3 fired [1]                | 116..119 | cond entry 4..7 fired [1] |
+   | 96..115  | pin p is low (its synchronised level)    | 120..127 | cond entry k's level [1] |
+   Free: 20..23 (kind 0 index 20-23: no such ports), 52..55, 90..94.
+   [1] the chip-wide condition unit (hw/src/cond.ml, the spec of record;
+   bchip.ml wires it): 8 entries of glue logic over the synchronised pins,
+   the 8 soft flags and each other's outputs. level k = entry k's out
+   (cond.ml section 2 for its exact latency), fired k = its sticky rise
+   (set the cycle after out rises, cleared by CLR: PSTAT, IN, PABORT and
+   PCFG CLR on pseudo-port 24 + k, below). Src_level / src_fired.
+
+   Pseudo-ports 24..31: cond entry k = port - 24 (the P format's port
+   field; no tport). The port ops on them:
+   - PCFG 24 + k, aux, r / PCFGI 24 + k, aux, #imm: a cond command with
+     wd = r (imm16): aux 0 src, 1 lut, 2 ctl, 3 thr (CFG of entry k's
+     field, cond.ml section 3), 7 SFLG (wd = set mask | clear mask << 8;
+     k ignored), 8 PAD (wd = the pad word), 9 CLR (wd = fired mask | cnt
+     mask << 8; k ignored). Other aux: nothing. Never blocks. Encoding:
+     P format aux 3:0 = aux; PCFGI reg 25:24 = aux 1:0, sub 17:16 = aux
+     3:2.
+   - PSTAT r, 24 + k: r := {busy 6 = 0, rxv 5 = fired k, txr 4 = level k,
+     flags 3:0 = 0}; a CLR of fired k if it read 1 (as a port's PSTAT
+     clears what it read: a rise in X's cycle or later is kept).
+   - CIN r, 24 + k (opcode IN, P format; pf keep bit 8 = cnt): blocks
+     until fired k, r := entry k's stamp (tbase of out's rise; 0 on
+     entries without a stamp), CLR of fired k in W. With cnt (keep): r :=
+     entry k's counter, no wait, no clear. P := 0.
+   - PABORT 24 + k: CLR of fired k and of counter k.
+   Every other port op on 24..31 (OUT, AT, DRV, IN, OUTC, INC, RDP) does
+   not encode. A command leaves in W (the cycle after X), so it is seen
+   from the cycle after W, as a port's.
 
    Ports: one timed port per pin (tport.ml, the spec of record; its top
    comment section 2 is the bus these ops write). Chip port numbers:
@@ -110,8 +135,8 @@
    Ports (P): section 2.
    Time: TIME rd; SETT ra (T := ra); ADDT b (R/I; T := base + b, base (rd
    field) 0 T, 1 now); RDP rd, p (rd := pin p's synchronised level); EVT
-   rd, src (rd := the source's level); SFLG k, ra (soft flag k := ra <> 0,
-   for watch slots; not in the RTL yet).
+   rd, src (rd := the source's level). Soft flags are the cond unit's
+   (PCFG 24, aux 7, above).
    Control (B): B cc, L (cc 0 always, 1 Z, 2 NZ, 3 C, 4 NC, 5 N, 6 P, 7
    NP); BEQI BNEI BLTUI ra, #imm8, L; DBNZ ra, L (ra := ra - 1; jump if the
    result is not 0; no flags); JMP L; CALL L (LR := PC + 1; one level);
@@ -137,8 +162,9 @@
    docs/studies/barrel-isa-ab.md). *)
 
 (* Interface version (docs/flow.md): bump with any encoding change; the
-   image (hw/src/bhost.ml) holds words of this encoding. *)
-let version = 1
+   image (hw/src/bhost.ml) holds words of this encoding. 2: the condition
+   unit (sources 84-87, 116-127, pseudo-ports 24-31, CIN), SFLG gone. *)
+let version = 2
 
 (* ---------------- Ops ---------------- *)
 
@@ -183,6 +209,7 @@ type op =
   | Pcfg of { p : int; reg : int (* 0 mode, 1 a, 2 b, 3 extended *); sub : int; b : src (* I: PCFGI, sub < 4 *) }
   | Pstat of { r : reg; p : int }
   | Pabort of { p : int }
+  | Cin of { r : reg; k : int (* cond entry *); cnt : bool (* the counter: no wait, no clear *) }
   | Outc of { p : int; ch : int; n : int; f : pf; msb : bool }
   | Inc of { ch : int; p : int; n : int; al : align }
   | Time of { rd : reg }
@@ -190,7 +217,6 @@ type op =
   | Addt of { b : src; base : int (* 0 T, 1 now *) }
   | Rdp of { rd : reg; p : int }
   | Evt of { rd : reg; src : int }
-  | Sflg of { k : int; ra : reg }
   | B of { cc : cc; target : int }
   | Bi of { kind : bi; ra : reg; imm : int; target : int }
   | Dbnz of { ra : reg; target : int }
@@ -207,13 +233,29 @@ type op =
 let src_port p k = (32 * k) + p (* k: 0 txr, 1 rxv, 2 event *)
 let src_chan c k = (32 * k) + 24 + c (* k: 0 has data, 1 has room *)
 let src_pin_low p = 96 + p
-let src_watch w = 120 + w
+let src_level k = 120 + k (* cond entry k's out *)
+let src_fired k = if k < 4 then 84 + k else 112 + k (* cond entry k's sticky rise *)
 let src_t = 88
 let src_always = 89
 let src_none = 95
 
 (* chip port of a pin: bank 0 ui, 1 uo, 2 uio *)
 let ports = 20
+
+(* the condition unit: pseudo-port 24 + k is entry k (section 1) *)
+let cond_entries = 8
+let cond_port k = 24 + k
+let is_cond_port p = p >= 24 && p < 32
+
+(* PCFG aux on a pseudo-port (cond.ml section 3's ops and fields) *)
+let ca_src = 0
+let ca_lut = 1
+let ca_ctl = 2
+let ca_thr = 3
+let ca_sflg = 7
+let ca_pad = 8
+let ca_clr = 9
+let ca_valid a = (a >= 0 && a <= 3) || a = ca_sflg || a = ca_pad || a = ca_clr
 let port_of_pin ~bank i =
   match bank with
   | 2 when i >= 0 && i < 8 -> i
@@ -254,7 +296,6 @@ and op_sett = 41
 and op_addt = 42
 and op_rdp = 43
 and op_evt = 44
-and op_sflg = 45
 and op_pcfgi = 46
 and op_b = 48
 and op_beqi = 49
@@ -354,10 +395,11 @@ let pf_bits f =
 let pf_of b =
   { tx = bit b 0; keep = bit b 1; last = bit b 2; rep = bit b 3; seg = bit b 4; mon = bit b 5; arb = bit b 6 }
 
-let p_word op ~r ~port ~n ~pf ~rs ~aux =
+let p_word ?(cond = false) op ~r ~port ~n ~pf ~rs ~aux =
   chk "r" r 3;
   chk "port" port 5;
-  if port >= ports then bad "Bisa: port %d (the chip has %d)" port ports;
+  if port >= ports && not (cond && is_cond_port port) then
+    bad "Bisa: port %d (the chip has %d%s)" port ports (if cond then " and pseudo-ports 24-31" else "; 24-31 take PCFG, PSTAT, CIN, PABORT only");
   chk "n-1" n 4;
   chk "rs" rs 3;
   chk "aux" aux 4;
@@ -400,6 +442,12 @@ let encode_a (o : op) =
       let n, rs, nr = count_bits n in
       p_word op_in ~r ~port:p ~n ~pf:0 ~rs ~aux:((b2i nr lsl F.a_nr) lor align_aux al)
   | Drv { p; level } -> chk "level" level 2; p_word op_drv ~r:0 ~port:p ~n:0 ~pf:0 ~rs:0 ~aux:level
+  | Pcfg { p; reg; sub; b } when is_cond_port p ->
+      if not (ca_valid reg) then bad "Bisa: cond aux %d" reg;
+      if sub <> 0 then bad "Bisa: a cond PCFG takes no sub";
+      (match b with
+      | R r -> p_word ~cond:true op_pcfg ~r ~port:p ~n:0 ~pf:0 ~rs:0 ~aux:reg
+      | I imm -> fld op_pcfgi F.op lor fld (reg land 3) F.ci_reg lor fld p F.port lor fld (reg lsr 2) F.ci_sub lor (imm land 0xFFFF))
   | Pcfg { p; reg; sub; b = R r } -> chk "reg" reg 2; p_word op_pcfg ~r ~port:p ~n:0 ~pf:sub ~rs:0 ~aux:reg
   | Pcfg { p; reg; sub; b = I imm } ->
       chk "reg" reg 2;
@@ -407,8 +455,11 @@ let encode_a (o : op) =
       if p >= ports then bad "Bisa: port %d (the chip has %d)" p ports;
       chk "PCFGI sub" (if reg = 3 then sub else 0) 2;
       fld op_pcfgi F.op lor fld reg F.ci_reg lor fld p F.port lor fld (if reg = 3 then sub else 0) F.ci_sub lor (imm land 0xFFFF)
-  | Pstat { r; p } -> p_word op_pstat ~r ~port:p ~n:0 ~pf:0 ~rs:0 ~aux:0
-  | Pabort { p } -> p_word op_pabort ~r:0 ~port:p ~n:0 ~pf:0 ~rs:0 ~aux:0
+  | Pstat { r; p } -> p_word ~cond:true op_pstat ~r ~port:p ~n:0 ~pf:0 ~rs:0 ~aux:0
+  | Pabort { p } -> p_word ~cond:true op_pabort ~r:0 ~port:p ~n:0 ~pf:0 ~rs:0 ~aux:0
+  | Cin { r; k; cnt } ->
+      chk "cond entry" k 3;
+      p_word ~cond:true op_in ~r ~port:(cond_port k) ~n:15 ~pf:(pf_bits { no_flags with keep = cnt }) ~rs:0 ~aux:(1 lsl F.a_raw)
   | Outc { p; ch; n; f; msb } -> chk "n-1" (n - 1) 4; p_word op_outc ~r:ch ~port:p ~n:(n - 1) ~pf:(pf_bits f) ~rs:0 ~aux:(b2i msb lsl F.a_msb)
   | Inc { ch; p; n; al } -> chk "n-1" (n - 1) 4; p_word op_inc ~r:ch ~port:p ~n:(n - 1) ~pf:0 ~rs:0 ~aux:(align_aux al)
   | Time { rd } -> r_word op_time rd 0 0 0
@@ -417,7 +468,6 @@ let encode_a (o : op) =
   | Addt { b = I imm; base } -> chk "base" base 1; i_word op_addt base 0 imm
   | Rdp { rd; p } -> p_word op_rdp ~r:rd ~port:p ~n:0 ~pf:0 ~rs:0 ~aux:0
   | Evt { rd; src } -> chk "src" src 7; r_word op_evt rd 0 0 src
-  | Sflg { k; ra } -> r_word op_sflg k ra 0 0
   | B { cc; target } -> b_word op_b 0 (cc_code cc) 0 target
   | Bi { kind; ra; imm; target } -> b_word (match kind with Beq -> op_beqi | Bne -> op_bnei | Bltu -> op_bltui) ra 0 imm target
   | Dbnz { ra; target } -> b_word op_dbnz ra 0 0 target
@@ -455,9 +505,12 @@ let decode_a w : op =
   else if op = op_pop then Pop { rd; ch = rb; pair = bit lo F.m_pair; nowait = bit lo F.m_nowait }
   else if op = op_chk then Chk { ch = rb }
   else if op = op_out then if bit aux F.a_at then At { p = port } else Out { p = port; r = rd; n = cnt; f = pf; msb = bit aux F.a_msb }
+  else if op = op_in && is_cond_port port then Cin { r = rd; k = port - 24; cnt = (pf_of (get w F.pf)).keep }
   else if op = op_in then In { r = rd; p = port; n = cnt; al }
   else if op = op_drv then Drv { p = port; level = aux land 3 }
+  else if op = op_pcfg && is_cond_port port then Pcfg { p = port; reg = aux; sub = 0; b = R rd }
   else if op = op_pcfg then Pcfg { p = port; reg = aux land 3; sub = get w F.pf; b = R rd }
+  else if op = op_pcfgi && is_cond_port port then Pcfg { p = port; reg = get w F.ci_reg lor (get w F.ci_sub lsl 2); sub = 0; b = I lo }
   else if op = op_pcfgi then
     let reg = get w F.ci_reg in
     Pcfg { p = port; reg; sub = (if reg = 3 then get w F.ci_sub else 0); b = I lo }
@@ -470,7 +523,6 @@ let decode_a w : op =
   else if op = op_addt then Addt { b = (if ib = 1 then I lo else R rb); base = rd land 1 }
   else if op = op_rdp then Rdp { rd; p = port }
   else if op = op_evt then Evt { rd; src = lo land 127 }
-  else if op = op_sflg then Sflg { k = rd; ra }
   else if op = op_b then B { cc = cc_of (get w F.cc); target }
   else if op = op_beqi || op = op_bnei || op = op_bltui then
     Bi { kind = (if op = op_beqi then Beq else if op = op_bnei then Bne else Bltu); ra = rd; imm = get w F.imm8; target }
@@ -494,7 +546,9 @@ let cls = function
   | _ -> Control
 
 let blocks = function
-  | Pop { nowait = false; _ } | Push _ | Out _ | At _ | In _ | Drv _ | Pcfg _ | Outc _ | Inc _ | Wait _ -> true
+  | Pop { nowait = false; _ } | Push _ | Out _ | At _ | In _ | Drv _ | Outc _ | Inc _ | Wait _ -> true
+  | Pcfg { p; _ } -> not (is_cond_port p)
+  | Cin { cnt; _ } -> not cnt
   | _ -> false
 
 let jumps = function
@@ -534,10 +588,11 @@ let effects ?(crc_wide = fun (_ : int) -> false) (o : op) =
   | Chk _ -> { none with wf = true }
   | Out { r; n; f; _ } -> { none with r = ((if f.seg || f.tx then [ r ] else []) @ match n with Nr x -> [ x ] | N _ -> []) }
   | In { r; n; _ } -> { r = (match n with Nr x -> [ x ] | N _ -> []); w = [ r ]; rf = false; wf = true }
+  | Cin { r; _ } -> { r = []; w = [ r ]; rf = false; wf = true }
   | Pcfg { b = R r; _ } -> { none with r = [ r ] }
   | Pcfg { b = I _; _ } -> none
   | Pstat { r; _ } | Time { rd = r } | Rdp { rd = r; _ } | Evt { rd = r; _ } -> { none with w = [ r ] }
-  | Sett { ra } | Sflg { ra; _ } -> { none with r = [ ra ] }
+  | Sett { ra } -> { none with r = [ ra ] }
   | Addt { b = R rb; _ } -> { none with r = [ rb ] }
   | Inc _ -> { none with wf = true }
   | Addt _ | At _ | Drv _ | Outc _ | Pabort _ | Jmp _ | Call _ | Ret | Done | Fail _ | On _ | Off _ -> none
@@ -617,6 +672,7 @@ let show (o : op) =
   | Pcfg { p = pt; reg; sub; b } -> p "PCFG p%d, %s, %s" pt (match reg with 0 -> "mode" | 1 -> "a" | 2 -> "b" | _ -> p "x%d" sub) (sb b)
   | Pstat { r; p = pt } -> p "PSTAT r%d, p%d" r pt
   | Pabort { p = pt } -> p "PABORT p%d" pt
+  | Cin { r; k; cnt } -> p "CIN r%d, c%d%s" r k (if cnt then " cnt" else "")
   | Outc { p = pt; ch; n; f; msb } -> p "OUTC p%d, ch%d, %d%s%s" pt ch n (show_pf f) (if msb then " msb" else "")
   | Inc { ch; p = pt; n; al } -> p "INC ch%d, p%d, %d%s" ch pt n (show_al al)
   | Time { rd } -> p "TIME r%d" rd
@@ -624,7 +680,6 @@ let show (o : op) =
   | Addt { b; base } -> p "ADDT %s%s" (match base with 0 -> "T+" | _ -> "now+") (sb b)
   | Rdp { rd; p = pt } -> p "RDP r%d, p%d" rd pt
   | Evt { rd; src } -> p "EVT r%d, %d" rd src
-  | Sflg { k; ra } -> p "SFLG %d, r%d" k ra
   | B { cc; target } -> p "B%s %d" (cc_name cc) target
   | Bi { kind; ra; imm; target } -> p "%s r%d, #%d, %d" (match kind with Beq -> "BEQI" | Bne -> "BNEI" | Bltu -> "BLTUI") ra imm target
   | Dbnz { ra; target } -> p "DBNZ r%d, %d" ra target

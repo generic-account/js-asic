@@ -169,6 +169,7 @@ let threads = 8
 let tbits = 3
 let ports = 20
 let max_ports = 24
+let cond_entries = Bisa.cond_entries
 let prog_abits = 10 (* 1024 words: RM_IHPSG13_1P_1024x32 (bchip.ml) *)
 let on_entries = 4
 let prog_host_end = 0x2000
@@ -352,6 +353,9 @@ module I = struct
     ; p_lvl : 'a [@bits ports] (* pin_o, pin_oe: the hold level of a delay segment *)
     ; p_drv : 'a [@bits ports]
     ; p_watch : 'a [@bits ports] (* the synchronised pin is low *)
+    ; c_level : 'a [@bits cond_entries] (* the condition unit (cond.ml): entry outs *)
+    ; c_fired : 'a [@bits cond_entries]
+    ; c_q : 'a [@bits 16] (* rdata: stamp / counter of entry c_rsel *)
     ; ch_has_data : 'a [@bits Bchan.channels]
     ; ch_has_room : 'a [@bits Bchan.channels]
     ; ch_t_ok : 'a
@@ -379,6 +383,13 @@ module O = struct
     ; p_f : 'a [@bits Tport.f_width]
     ; p_wd : 'a [@bits 16]
     ; p_rd : 'a [@bits ports]
+    ; c_wr : 'a (* the cond unit's command bus (cond.ml section 3), in W; wd = p_wd *)
+    ; c_op : 'a [@bits 2]
+    ; c_k : 'a [@bits 3]
+    ; c_fld : 'a [@bits 3]
+    ; c_rsel : 'a [@bits 3] (* its read select, from X *)
+    ; c_rcnt : 'a
+    ; c_rd : 'a (* X reads rdata (CIN) *)
     ; tbase : 'a [@bits 16]
     ; running : 'a [@bits threads]
     ; dbg_issue : 'a
@@ -455,8 +466,8 @@ let create (i : _ I.t) : _ O.t =
   let treached = List.map tt ~f:(fun t -> ~:(msb (time -: t))) in
   (* a port's event: any sticky flag set *)
   let p_event = concat_lsb (List.map (split_lsb ~part_width:4 i.p_flags) ~f:(fun f -> f <>:. 0)) in
-  (* Bisa's 7-bit event sources; T is added per thread; watch slots
-     (Bisa.src_watch) never fire (not in the RTL) *)
+  (* Bisa's 7-bit event sources; T is added per thread; the cond unit's
+     levels and fired bits (Bisa section 1) *)
   let ev_bits =
     let a = Array.create ~len:128 gnd in
     for p = 0 to ports - 1 do
@@ -468,6 +479,10 @@ let create (i : _ I.t) : _ O.t =
     for c = 0 to Bchan.channels - 1 do
       a.(Bisa.src_chan c 0) <- bit i.ch_has_data c;
       a.(Bisa.src_chan c 1) <- bit i.ch_has_room c
+    done;
+    for k = 0 to cond_entries - 1 do
+      a.(Bisa.src_level k) <- bit i.c_level k;
+      a.(Bisa.src_fired k) <- bit i.c_fired k
     done;
     a.(Bisa.src_always) <- vdd;
     Array.to_list a
@@ -572,6 +587,12 @@ let create (i : _ I.t) : _ O.t =
   let bop = mux2 c.use_imm c.imm bx in
   let pbit l = pmux c.port (bits_lsb l) ~default:gnd in
   let pword l = pmux c.port (split_lsb ~part_width:16 l) ~default:(zero 16) in
+  (* a pseudo-port 24 + k: cond entry k (Bisa section 1) *)
+  let is_c = select c.port 4 3 ==:. 3 in
+  let c_k = select c.port 2 0 in
+  let c_level_x = mux c_k (bits_lsb i.c_level)
+  and c_fired_x = mux c_k (bits_lsb i.c_fired) in
+  let cin_cnt = is_c &: bit c.p_flags 1 (* CIN cnt: the pf keep bit *) in
   let cond = mux c.cc [ vdd; z; ~:z; cf; ~:cf; nf; pf; ~:pf ] in
   let tr_x = pick treached tidx in
   let ev0 = ev c.src0 tr_x
@@ -588,7 +609,7 @@ let create (i : _ I.t) : _ O.t =
   let mask = log_shift srl (ones 16) ~:lenm1 in
   (* right shifter (SHR SAR EXT BREV, IN's alignment): {x, 0} >> k, the
      bit below the result is C (the last bit out) *)
-  let pq = pword i.p_q in
+  let pq = mux2 is_c i.c_q (pword i.p_q) in
   let xr = mux c.r_in [ a; reverse a; pq; reverse pq ] in
   let r18 = log_shift sra ((c.sar &: msb xr) @: xr @: gnd) shk in
   let right = select r18 16 1 &: mask
@@ -645,8 +666,8 @@ let create (i : _ I.t) : _ O.t =
   let is_p k = c.p_op ==:. k in
   let is_ch k = c.ch_op ==:. k in
   let p_item = is_p Bdecode.Pop.out |: is_p Bdecode.Pop.at |: is_p Bdecode.Pop.drive in
-  let txr_x = pbit i.p_txr
-  and rxv_x = pbit i.p_rxv in
+  let txr_x = is_c |: pbit i.p_txr
+  and rxv_x = mux2 is_c c_fired_x (pbit i.p_rxv) in
   (* OUTC (POP + OUT): the pop leaves at the end of X, the item in W; if
      the port refuses the item in W (replay), the popped word is kept in a
      one-entry stash for its thread, whose replayed OUTC sends it without
@@ -667,7 +688,7 @@ let create (i : _ I.t) : _ O.t =
   let ch_push_x = vx &: is_ch Bdecode.Chop.push &: (~:(c.fused) |: rxv_x) in
   let blocked =
     (p_item &: ~:txr_x)
-    |: (is_p Bdecode.Pop.in_ &: ~:rxv_x)
+    |: (is_p Bdecode.Pop.in_ &: ~:rxv_x &: ~:cin_cnt)
     |: (is_p Bdecode.Pop.cfg &: pbit i.p_busy)
     |: (is_ch Bdecode.Chop.push &: ~:(i.ch_t_ok))
     |: (is_ch Bdecode.Chop.pop &: ~:(c.nowait) &: ~:(c.fused &: mine) &: ~:(i.ch_t_ok))
@@ -788,7 +809,8 @@ let create (i : _ I.t) : _ O.t =
      W (it was 1 in X) is not accepted by the port; it replays. *)
   let pflags = split_lsb ~part_width:4 i.p_flags in
   let fl_x = pmux c.port pflags ~default:(zero 4) in
-  let p_cmd = go &: (c.p_op <>:. Bdecode.Pop.none) &: ~:(is_p Bdecode.Pop.in_) in
+  (* a port command in W; on a pseudo-port also CIN (its CLR) *)
+  let p_cmd = go &: (c.p_op <>:. Bdecode.Pop.none) &: (~:(is_p Bdecode.Pop.in_) |: (is_c &: ~:cin_cnt)) in
   let wp_v = r p_cmd
   and wp_port = r c.port
   and wp_op = r c.p_op
@@ -801,7 +823,9 @@ let create (i : _ I.t) : _ O.t =
   and wp_outc = r outc
   and wp_t = r t_x
   and wp_fl = r fl_x
-  and wp_pc = r pcx in
+  and wp_pc = r pcx
+  and wp_c = r is_c
+  and wp_fired = r c_fired_x in
   let is_w k = wp_op ==:. k in
   let w_item = is_w Bdecode.Pop.out |: is_w Bdecode.Pop.at |: is_w Bdecode.Pop.drive in
   let at_t = is_w Bdecode.Pop.at in
@@ -826,7 +850,28 @@ let create (i : _ I.t) : _ O.t =
   let delay = wp_t -: time -:. 3 in
   let word = mux2 wp_mem i.mem_dout wp_a in
   let wd_item = mux2 wp_msb (log_shift srl (reverse word) ~:wp_n) word in
-  let p_wd = mux2 at_t delay (mux2 (is_w Bdecode.Pop.drive) (of_int ~width:16 1) wd_item) in
+  (* the cond unit's command (Bisa section 1): PCFG aux -> CFG fld / SFLG
+     / PAD / CLR, wd = r; PSTAT: CLR of fired k if it read 1; CIN: CLR of
+     fired k; PABORT: CLR of fired k and counter k *)
+  let ck1 = binary_to_onehot (select wp_port 2 0) in
+  let aux_is k = wp_aux ==:. k in
+  let cfg_w = is_w Bdecode.Pop.cfg in
+  let c_valid =
+    mux2 cfg_w
+      ((wp_aux <:. 4) |: aux_is Bisa.ca_sflg |: aux_is Bisa.ca_pad |: aux_is Bisa.ca_clr)
+      (is_w Bdecode.Pop.stat |: is_w Bdecode.Pop.in_ |: is_w Bdecode.Pop.abort)
+  in
+  let c_op =
+    let k = of_int ~width:2 in
+    mux2 cfg_w
+      (mux2 (wp_aux <:. 4) (k Cond.op_cfg) (mux2 (aux_is Bisa.ca_sflg) (k Cond.op_sflg) (mux2 (aux_is Bisa.ca_pad) (k Cond.op_pad) (k Cond.op_clr))))
+      (k Cond.op_clr)
+  in
+  let c_wd =
+    mux2 cfg_w wp_a
+      (mux2 (is_w Bdecode.Pop.abort) (ck1 @: ck1) (zero 8 @: mux2 (is_w Bdecode.Pop.stat &: ~:wp_fired) (zero 8) ck1))
+  in
+  let p_wd = mux2 wp_c c_wd (mux2 at_t delay (mux2 (is_w Bdecode.Pop.drive) (of_int ~width:16 1) wd_item)) in
   let p_op =
     let k = of_int ~width:2 in
     mux2
@@ -840,8 +885,9 @@ let create (i : _ I.t) : _ O.t =
       (uresize (wp_flags @: sel_bottom wp_n 2) fw)
       (mux2 (is_w Bdecode.Pop.stat) (uresize wp_fl fw) item_f)
   in
-  let p_wr = mux2 wp_v (sel_bottom (binary_to_onehot wp_port) ports) (zero ports) in
-  replay <== ((wp_v &: w_item &: ~:(wsel i.p_txr)) -- "port_replay");
+  let p_wr = mux2 (wp_v &: ~:wp_c) (sel_bottom (binary_to_onehot wp_port) ports) (zero ports) in
+  let c_wr = wp_v &: wp_c &: c_valid in
+  replay <== ((wp_v &: ~:wp_c &: w_item &: ~:(wsel i.p_txr)) -- "port_replay");
   replay_pc <== wp_pc;
   w_outc <== (wp_v &: wp_outc);
   (* the OUTC stash: taken by a refused OUTC in W, freed when its thread
@@ -862,7 +908,8 @@ let create (i : _ I.t) : _ O.t =
      bits); narrow, rd alone, placed in the 32-bit engine MSB-aligned (msb)
      or LSB-aligned (lsb, reversed to the top), with the poly entry's low
      half cleared *)
-  let status = uresize (pbit i.p_busy @: rxv_x @: txr_x @: fl_x) 16 in
+  (* a pseudo-port's PSTAT: {0, fired, level, 0} (p_busy, p_flags read 0 past port 19) *)
+  let status = uresize (pbit i.p_busy @: rxv_x @: mux2 is_c c_level_x txr_x @: fl_x) 16 in
   let res16 = mux c.res [ alu_res; time; status; alu_res ] in
   let lsbm = bit c.imm Bisa.F.c_lsb
   and nm1 = select c.imm 2 0 in
@@ -946,6 +993,13 @@ let create (i : _ I.t) : _ O.t =
   ; p_f
   ; p_wd
   ; p_rd
+  ; c_wr
+  ; c_op
+  ; c_k = select wp_port 2 0
+  ; c_fld = select wp_aux 2 0
+  ; c_rsel = c_k
+  ; c_rcnt = cin_cnt
+  ; c_rd = vx &: is_c &: is_p Bdecode.Pop.in_
   ; tbase = time
   ; running = concat_lsb running
   ; dbg_issue = s.issue

@@ -18,8 +18,13 @@
    RDP) and PAR. Shift amounts and mask lengths come from [sh_k] / [sh_len]
    (constants of the word), from b's low 4 bits, or from rs - 1 (nr).
 
-   Ops the RTL does not implement decode as NOP: SFLG (watch slots, open),
-   and every unused opcode. Watch-slot event sources never fire. *)
+   Pseudo-ports 24-31 (the condition unit, Bisa section 1): the P-format
+   ops decode as for a port (Ctl.port >= 24); barrel.ml's X and W stages
+   send them to the cond unit instead of a tport. Ctl.p_aux is the cond
+   aux (P format: aux 3:0; PCFGI: {sub 17:16, reg 25:24}); CIN is IN raw,
+   its counter read the pf keep bit (Ctl.p_flags bit 1).
+
+   Every unused opcode (31, 45, 47, 61-63) decodes as NOP. *)
 open! Base
 open Hardcaml
 open Signal
@@ -157,6 +162,8 @@ module Src = struct
   let rx_valid p = Bisa.src_port p 1
   let event p = Bisa.src_port p 2
   let pin_low p = Bisa.src_pin_low p
+  let level k = Bisa.src_level k
+  let fired k = Bisa.src_fired k
   let has_data c = Bisa.src_chan c 0
   let has_room c = Bisa.src_chan c 1
   let t = Bisa.src_t
@@ -213,7 +220,7 @@ module Ctl = struct
     ; p_n : 'a [@bits 4] (* n - 1; PCFG: the register (f[1:0]) *)
     ; p_nr : 'a (* n from rs *)
     ; p_flags : 'a [@bits 7] (* f[10:4]: the item flags; PCFG: sub *)
-    ; p_aux : 'a [@bits 4] (* DRV: level 1:0 *)
+    ; p_aux : 'a [@bits 4] (* DRV: level 1:0; a pseudo-port's cond aux *)
     ; p_msb : 'a (* OUT / OUTC: the low n bits MSB first *)
     ; sett : 'a
     ; addt : 'a
@@ -416,7 +423,7 @@ let decode (w : Signal.t) : Signal.t Ctl.t =
   ; p_n = mux2 pcfgi (uresize (f Bisa.F.ci_reg) 4) (mux2 (is Op.pcfg) (uresize (select aux4 1 0) 4) pn)
   ; p_nr = nr &: any [ Op.out; Op.in_ ]
   ; p_flags = mux2 pcfgi (uresize (f Bisa.F.ci_sub) 7) (f Bisa.F.pf)
-  ; p_aux = aux4
+  ; p_aux = mux2 pcfgi (f Bisa.F.ci_sub @: f Bisa.F.ci_reg) aux4
   ; p_msb = any [ Op.out; Op.outc ] &: abit Bisa.F.a_msb
   ; sett = is Op.sett
   ; addt = is Op.addt
@@ -496,6 +503,11 @@ module Asm = struct
   let pabort p = k (B.Pabort { p })
   let outc ?(f = B.tx_flags) ?(msb = false) p ch n = k (B.Outc { p; ch; n; f; msb })
   let inc ?(al = B.Lsb) ch p n = k (B.Inc { ch; p; n; al })
+
+  (* the condition unit: CIN, and a cond command (PCFGI 24 + e, aux) *)
+  let cin ?(cnt = false) r e = k (B.Cin { r; k = e; cnt })
+  let ccmd e aux imm = k (B.Pcfg { p = B.cond_port e; reg = aux; sub = 0; b = B.I imm })
+  let ccmdr e aux r = k (B.Pcfg { p = B.cond_port e; reg = aux; sub = 0; b = B.R r })
 
   (* time *)
   let time rd = k (B.Time { rd })

@@ -522,8 +522,10 @@ let%expect_test "Manchester transmit, 3 cycles a half bit (10BASE-T style), a th
 let%expect_test "clocked_by receive (SPI target, mode 0) from pins: ui0 sck, ui1 mosi" =
   let t = create () in
   chan t 0 ~base:0x100 ~size:16;
-  (* net 0 = pin 15 (ui0, the clock); port 16 (ui1) is clocked by it *)
-  write t 0x3200 [ 15 ];
+  (* net 0 = cond entry 0 = pin 15 (ui0, the clock), a plain copy; port
+     16 (ui1) is clocked by it *)
+  write t 0x3280 (le16 15);
+  write t 0x3282 (le16 (Js_asic.Cond.lut (fun ~a ~a':_ ~b:_ ~b':_ -> a)));
   let prog =
     port_cfg 16 ~mode:[ P.m_ck; P.m_erise ] ~a:0 ~b:1
     @ A.
@@ -1030,7 +1032,17 @@ let%expect_test "Bisa encode_a / decode_a round trip, every op form" =
         ; Addt { b = I 1234; base = 0 }
         ; Rdp { rd = 2; p = 15 }
         ; Evt { rd = 1; src = 127 }
-        ; Sflg { k = 3; ra = 2 }
+        ; Pcfg { p = 24; reg = 0; sub = 0; b = R 2 }
+        ; Pcfg { p = 31; reg = 9; sub = 0; b = R 7 }
+        ; Pcfg { p = 27; reg = 3; sub = 0; b = I 0x0fff }
+        ; Pcfg { p = 24; reg = 7; sub = 0; b = I 0x0102 }
+        ; Pcfg { p = 25; reg = 8; sub = 0; b = I 0xabcd }
+        ; Pstat { r = 3; p = 29 }
+        ; Pabort { p = 30 }
+        ; Cin { r = 6; k = 2; cnt = false }
+        ; Cin { r = 1; k = 7; cnt = true }
+        ; Wait { src0 = src_fired 5; src1 = src_level 2; target = 3 }
+        ; On { entry = 1; src = src_fired 0; target = 2 }
         ; B { cc = NP; target = 4095 }
         ; B { cc = Always; target = 1 }
         ; Bi { kind = Bltu; ra = 3; imm = 200; target = 77 }
@@ -1051,7 +1063,7 @@ let%expect_test "Bisa encode_a / decode_a round trip, every op form" =
   let bad = List.filter ops ~f:(fun o -> not (Poly.equal (B.decode_a (B.encode_a o)) o)) in
   Stdio.printf "%d forms, %d bad\n" (List.length ops) (List.length bad);
   List.iter bad ~f:(fun o -> Stdio.printf "  %s -> %s\n" (B.show o) (B.show (B.decode_a (B.encode_a o))));
-  [%expect {| 90 forms, 0 bad |}]
+  [%expect {| 100 forms, 0 bad |}]
 ;;
 
 let rows l =

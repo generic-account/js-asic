@@ -21,15 +21,38 @@
      ports 8..14   uo[0..6]    (out; the port reads back its own output)
      ports 15..19  ui[0..4]    (in; input-only ports)
    Every pad is synchronised once (2 flops, pin_s); each port gets its own
-   pin_s and the 4 chip-wide nets: net k is the synchronised pin the host
-   chose (net_sel). No pin_share: with a port per pin there is nothing
-   left to share. Classes and features: [cls] below.
+   pin_s and the 4 chip-wide nets: net k is L, the LUT output, of
+   condition entry k (k < 4; cond.ml's lut: no register, so a net that is
+   a plain copy of a pin is that pin's pin_s, as the nets were before the
+   condition unit). No pin_share: with a port per pin there is nothing left to
+   share. Classes and features: [cls] below.
+
+   The condition unit (cond.ml, the spec of record): 8 entries over pin_s
+   (sources 0..19), the soft flags and each other (entries 0-3 with a
+   12-bit counter, a 16-bit stamp of tbase and the N-cycle filter; 4-7
+   plain; no pad outputs). Its command bus comes from the barrel's W stage
+   (pseudo-ports 24-31, Bisa section 1) or from the host (below); a host
+   command waits in a 1-deep register for a cycle with no barrel port or
+   cond command (so wd_q, the silicon latches' data one cycle late, is
+   the bus's: a port is never written in a host cycle). Its levels and
+   fired bits are barrel event sources, its rdata the CIN result.
 
    Host map (reg bus), besides barrel.ml's (0x0000-0x1FFF program,
    0x3000-0x30FF control) and bchan.ml's (0x3100-0x313F channel config):
      0x2000-0x27FF  data SRAM words, byte 2w low, 2w+1 high (a write of
                     the low byte is staged, the high byte writes the word)
-     0x3200 + k     net k's pin (0..19), k < 4
+     0x3280 + 8k + 2f   cond command CFG entry k field f (cond.ml section
+                    3; f < 4), wd low byte (staged); + 1: the high byte,
+                    which commits the command
+     0x32C0 / 0x32C2 / 0x32C4  CLR / SFLG / PAD, wd the same way (low,
+                    high: commits). Read 0x3280: bit 0 a host command
+                    pending. (0x3200-0x320F, the old nets, are free.)
+     0x3400 + k     read: entry k's {fired 1, level 0}, k < 8
+     0x3408/9/A     read: the level / fired / soft flag vectors
+     0x3410 + 2k    read: entry k's stamp, low byte then high (+1)
+     0x3420 + 2k    read: entry k's counter, low then high (the barrel's
+                    CIN has the read mux first: a host read in that cycle
+                    holds the byte it had)
      0x3210 + k     clock net k's source: the port (0..19) whose ck_o /
                     ck_oe (clock out, or the code table's aux) drive it, k < 4
      0x3220 + p     pin p's driver, p < 15 (uio[0..7] = 0..7, uo[0..6] =
@@ -65,7 +88,10 @@ let data_macro = "RM_IHPSG13_2P_1024x16_c2_bm_bist"
 let data_base = 0x2000
 let win_base = 0x4000
 
-let net_base = 0x3200
+let cond_base = 0x3280
+let cond_end = 0x32C6
+let cond_rd_base = 0x3400
+let cond_rd_end = 0x3430
 let nets = 4
 let ck_src_base = 0x3210
 let ck_nets = 4
@@ -125,6 +151,9 @@ let params ?(silicon = false) c =
   in
   { Tport.default with feat; nets; silicon }
 ;;
+
+(* the condition unit (docs/studies/cond-unit.md's recommended size) *)
+let cond_params () = { Cond.chip with silicon = silicon () }
 
 (* the port interface (the same for every class: absent features are
    constants inside) *)
@@ -279,12 +308,6 @@ let create (i : _ I.t) : _ O.t =
       else bit i.ui_in (k - 15))
   in
   let pin_s = List.mapi pad ~f:(fun k x -> r (r x) -- Printf.sprintf "pin_s%d" k) in
-  (* the chip-wide nets: net k is the synchronised pin net_sel[k] *)
-  let net_sel =
-    List.init nets ~f:(fun k ->
-      r ~enable:(bus.write &: (bus.addr ==:. net_base + k)) (sel_bottom bus.wdata 5))
-  in
-  let net_v = concat_lsb (List.map net_sel ~f:(fun s -> Barrel.pmux s pin_s ~default:gnd)) in
   (* channels and the data SRAM's host port *)
   let in_ lo hi = (bus.addr >=:. lo) &: (bus.addr <:. hi) in
   let data_r = in_ data_base (data_base + (2 * data_words)) in
@@ -326,8 +349,48 @@ let create (i : _ I.t) : _ O.t =
   (* ports: the barrel's bus in W, and its copy one cycle late (wd_q, f_q:
      the silicon latches' data) *)
   let p_f = uresize bo.p_f (Tp.I.port_widths.f) in
-  let wd_q = r bo.p_wd
+  (* the cond unit: the barrel's command (W) or the host's, which waits
+     for a cycle with neither a barrel cond command nor a port command *)
+  let c_cmd = in_ cond_base cond_end in
+  let h_lo = r ~enable:(bus.write &: c_cmd &: ~:odd) bus.wdata in
+  let h_set = bus.write &: c_cmd &: odd in
+  let barrel_cmd = bo.c_wr |: (bo.p_wr <>:. 0) in
+  let h_pend = wire 1 in
+  let h_go = h_pend &: ~:barrel_cmd in
+  h_pend <== r (h_set |: (h_pend &: ~:h_go));
+  (* op 7:6, entry 5:3, field 2:0 *)
+  let h_j =
+    let a = bus.addr in
+    let op = mux2 (bit a 6) (select a 2 1 +:. 1) (zero 2) in
+    r ~enable:h_set (op @: select a 5 3 @: gnd @: select a 2 1)
+  in
+  let h_wd = r ~enable:h_set (bus.wdata @: h_lo) in
+  let c_wd = mux2 h_go h_wd bo.p_wd in
+  let wd_q = r c_wd
   and f_q = r p_f in
+  let module Cu =
+    Cond.Make (struct
+      let p = cond_params ()
+    end)
+  in
+  let c_host_rd = in_ (cond_rd_base + 0x10) cond_rd_end in
+  let cu =
+    Cu.create
+      { clock
+      ; reset
+      ; pin_s = concat_lsb pin_s
+      ; tbase = bo.tbase
+      ; wr = bo.c_wr |: h_go
+      ; op = mux2 h_go (select h_j 7 6) bo.c_op
+      ; k = mux2 h_go (select h_j 5 3) bo.c_k
+      ; fld = mux2 h_go (select h_j 2 0) bo.c_fld
+      ; wd = c_wd
+      ; wd_q
+      ; rsel = mux2 bo.c_rd bo.c_rsel (select bus.addr 3 1)
+      ; rcnt = mux2 bo.c_rd bo.c_rcnt (bit bus.addr 5)
+      }
+  in
+  let net_v = sel_bottom cu.lut nets in
   let ps k = List.nth_exn pin_s k in
   let po =
     List.init ports ~f:(fun p ->
@@ -390,6 +453,9 @@ let create (i : _ I.t) : _ O.t =
     ; p_lvl = concat_lsb pin_out
     ; p_drv = concat_lsb pin_oe
     ; p_watch = concat_lsb (List.map pin_s ~f:( ~: ))
+    ; c_level = cu.level
+    ; c_fired = cu.fired
+    ; c_q = cu.rdata
     ; ch_has_data = ch.has_data
     ; ch_has_room = ch.has_room
     ; ch_t_ok = ch.t_ok
@@ -400,13 +466,21 @@ let create (i : _ I.t) : _ O.t =
   (* host read back *)
   let sram_d = r (data_r |: win_r) in
   let odd_d = r odd in
+  (* the cond unit's stamp / counter byte: held while the barrel reads *)
+  let c_byte = r ~enable:~:(bo.c_rd) (mux2 odd (select cu.rdata 15 8) (select cu.rdata 7 0)) in
+  let c_rd_d = r c_host_rd in
+  let k3 = select bus.addr 2 0 in
   let net_rd =
     r
       (priority_select_with_default
          ~default:(zero 8)
-         [ { With_valid.valid = in_ net_base (net_base + nets)
-           ; value = uresize (mux (sel_bottom bus.addr 2) net_sel) 8
+         [ { With_valid.valid = bus.addr ==:. cond_base; value = uresize h_pend 8 }
+         ; { valid = in_ cond_rd_base (cond_rd_base + 8)
+           ; value = uresize (mux k3 (bits_lsb cu.fired) @: mux k3 (bits_lsb cu.level)) 8
            }
+         ; { valid = bus.addr ==:. cond_rd_base + 8; value = cu.level }
+         ; { valid = bus.addr ==:. cond_rd_base + 9; value = cu.fired }
+         ; { valid = bus.addr ==:. cond_rd_base + 10; value = cu.flags }
          ; { valid = in_ ck_src_base (ck_src_base + ck_nets)
            ; value = uresize (mux (sel_bottom bus.addr 2) ck_src) 8
            }
@@ -416,7 +490,7 @@ let create (i : _ I.t) : _ O.t =
          ])
   in
   let sram_rd = mux2 sram_d (mux2 odd_d (select b_dout 15 8) (select b_dout 7 0)) (zero 8) in
-  rdata <== (bo.rdata |: ch.rdata |: net_rd |: sram_rd);
+  rdata <== (bo.rdata |: ch.rdata |: net_rd |: mux2 c_rd_d c_byte (zero 8) |: sram_rd);
   (* pins *)
   let uo =
     concat_lsb (List.init 8 ~f:(fun k -> if k < 7 then List.nth_exn pin_out (8 + k) else spi.miso))
