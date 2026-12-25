@@ -3377,6 +3377,14 @@ let runtime_period (l : line) =
    clock-out) the clock port's, with the clock word. *)
 let line_conf st (l : line) ~recv ~chars ~readback =
   let pin = line_pin l ~recv in
+  (* r3-b1: the chip's lanes are 4, on its lead port (uio0, the qspi
+     group: uio1..3 its partners); on any other port the lanes bit does
+     nothing and only the lead pin moves (lanes: uo2 never driven) *)
+  (if lanes l > 1 then
+     let ps = List.concat_map (fun (q : pin) -> match q.kind with Lanes ms -> List.map (pin_no st) ms | _ -> [ pin_no st q ]) (List.filter_map Fun.id [ l.tx; l.rx ]) in
+     if lanes l <> 4 || List.exists (fun p -> p < 0 || p >= 8) ps then
+       unsupported "barrel: %d lanes on %s: the chip's lanes are 4, led by uio0 (uio0..3)" (lanes l) pin.pin_name);
+  (* /r3-b1 *)
   (* the tx pin, or (lanes) its lead lane *)
   let drives = match l.tx with Some t -> t.pin_id = pin.pin_id || List.exists (fun (q : pin) -> q.pin_id = pin.pin_id) (T.members t) | None -> false in
   let base =

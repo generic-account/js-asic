@@ -97,6 +97,18 @@ module Two_ons = struct
   let%program board = chip [ place p [ a => ui 0; b => ui 1; o => uo 0 ] ]
 end
 
+(* r3-b1: 2 lanes on uo pins: the chip's lanes are 4, on uio0..3 only *)
+module Lanes2 = struct
+  open Protodsl.Proto
+
+  let%pin k = output and d1 = output and d0 = output
+  let ltx = line ~tx:(lanes [ d1; d0 ]) (Timing.clocked ~sample:Rise k ~t_low:(cycles 6) ~t_high:(cycles 6))
+  let%param b = bits 8
+  let%transaction t = [ send ltx [ field b ] ]
+  let%process p = [ t ]
+  let%program board = chip [ place p [ k => uo 0; d1 => uo 1; d0 => uo 2 ] ]
+end
+
 let one_inst name p = match Barrel.compile_program name (Protodsl.Proto.ir p) with [ i ] -> i | _ -> failwith name
 
 let fails = ref 0
@@ -254,6 +266,9 @@ let () =
       let pops = List.filter (fun m -> m land (m - 1) <> 0) clrs in
       check (Printf.sprintf "two_ons: both handlers clear both fired bits (CLRs %s)" (String.concat " " (List.map string_of_int clrs))) (List.length pops = 2)
   | None -> check "two_ons: compiles" false);
+  (match (one_inst "lanes2" Lanes2.board).error with
+  | Some m -> check ("lanes2: rejected: " ^ m) (contains m "lanes")
+  | None -> check "lanes2: 2 lanes on uo pins rejected" false);
   (* r3-b1: a promoted var word's host home is a page word (its shadow,
      stored before each DONE), and a fired bit's CLR comes before the
      plain work after the op it waits behind (no ALU, LD, ST, TIME op
