@@ -5,15 +5,21 @@
    The host runs its frames in real time (4 cycles an SPI clock, 15 MHz):
    one job at a time, each a list of frames and what to do with the bytes
    read. Before the bench's first cycle the chip is loaded (Bhost.load_ops),
-   the host calls made before it run (params, pushes, starts), and the slot
-   table goes in last, so every started thread begins in the same cycle:
-   that cycle is the RTL's cycle 0. Host calls made later run when the host
+   the boot runs, the host calls made before it run (params, pushes,
+   starts), each started thread's first start (pre-run, ready PC: Bhost
+   section 2), and the slot table goes in last, so every started thread
+   begins in the same cycle, go's: the cycle the table applies (seen at
+   the edge the active table changes). The RTL's cycle 0 is the board's
+   ready cycle after it; until then the bench's cycle-0 levels hold and
+   pins are stamped negative. Host calls made later run when the host
    gets to them; their trace events are stamped with the cycle their last
    frame ended.
 
    The trace (dsl/src/trace.ml): every protocol pin each cycle (uo[0..6],
    uio[0..7]; ui are inputs), host results, and a Fault when a port's
-   underrun or overrun flag (tport.ml flags 0, 1) rises. *)
+   underrun or overrun flag (tport.ml flags 0, 1) rises. The ready
+   measure: per started thread the cycle after go its first item (a port
+   item, WAIT or timer op: Barrel_image.first_item) was in X (sched_vx, sched_tidx, pcx). *)
 open Protodsl
 module H = Js_asic.Bhost
 module Bc = Js_asic.Bchip
@@ -42,9 +48,18 @@ type t = {
   slot : Cs.Reg.t option;
   mutable last_flags : Bits.t option;
   mutable faults : int;
+  mutable pre_started : (int * string) list; (* threads started before go: (tid, transaction) *)
+  mutable go_at : int; (* the sim cycle of go's slot-0 cycle *)
+  mutable ready : int; (* the board's ready cycle (Bhost "ready"): the hold *)
+  x_v : Cs.Reg.t option; (* X stage: valid, thread, PC (the ready measure) *)
+  x_t : Cs.Reg.t option;
+  x_pc : Cs.Reg.t option;
+  mutable seen : (int * int) list; (* thread -> the cycle after go its first item was in X *)
+  table : Cs.Reg.t option; (* the active slot table *)
+  mutable arm : int option; (* go is on its way: the hold, set at the cycle its table applies *)
 }
 
-let names = [ "port_flags"; "slot_ctr" ]
+let names = [ "port_flags"; "slot_ctr"; "slot_table"; "sched_vx"; "sched_tidx"; "pcx" ]
 
 let config = { Cs.Config.default with is_internal_port = Some (fun s -> List.exists (fun n -> List.mem n names) (Hardcaml.Signal.names s)) }
 
@@ -95,6 +110,15 @@ let create img =
       slot = Cs.lookup_reg_by_name sim "slot_ctr";
       last_flags = None;
       faults = 0;
+      pre_started = [];
+      go_at = 0;
+      ready = 0;
+      x_v = Cs.lookup_reg_by_name sim "sched_vx";
+      x_t = Cs.lookup_reg_by_name sim "sched_tidx";
+      x_pc = Cs.lookup_reg_by_name sim "pcx";
+      seen = [];
+      table = Cs.lookup_reg_by_name sim "slot_table";
+      arm = None;
     }
   in
   let t = { t with rec_ = Trace.pins t.trace } in
@@ -172,7 +196,17 @@ let cycle t =
   done;
   t.i.ui_in := Bits.of_int ~width:8 !ui;
   t.i.uio_in := Bits.of_int ~width:8 !uio;
+  let tbl () = match t.table with Some r -> Some (Cs.Reg.to_bits r) | None -> None in
+  let before = if t.arm <> None then tbl () else None in
   Cs.cycle t.sim;
+  (* go's table applied at this edge: the next cycle is go's slot-0 cycle *)
+  (match t.arm with
+  | Some ready when tbl () <> before ->
+      t.arm <- None;
+      t.go_at <- t.cycle + 1;
+      t.ready <- ready;
+      t.zero <- Some (t.cycle + 1 + ready)
+  | _ -> ());
   if sample then t.rx <- (value t.o.uo_out lsr 7 land 1 = 1) :: t.rx;
   (* the pins *)
   let uo = value t.o.uo_out and uo_ = value t.o.uio_out and oe = value t.o.uio_oe in
@@ -184,6 +218,15 @@ let cycle t =
         else ((uo_ lsr (p - 16)) land 1 = 1, (oe lsr (p - 16)) land 1 = 1))
   in
   if started t then Trace.sample t.rec_ (now t) outs;
+  (* the ready measure: each started thread's first item (Barrel_image.first_item) in X *)
+  (match (t.x_v, t.x_t, t.x_pc) with
+  | Some v, Some th, Some pc when started t && Bits.to_int (Cs.Reg.to_bits v) = 1 ->
+      let th = Bits.to_int (Cs.Reg.to_bits th) and pc = Bits.to_int (Cs.Reg.to_bits pc) in
+      if (not (List.mem_assoc th t.seen)) && pc < Array.length t.img.prog then (
+        match Jscompile.Barrel_image.first_item (Js_asic.Bisa.decode_a t.img.prog.(pc)) with
+        | true -> t.seen <- (th, t.cycle - t.go_at) :: t.seen
+        | false | (exception _) -> ())
+  | _ -> ());
   (* late ports *)
   (match t.flags with
   | Some n when started t ->
@@ -214,10 +257,28 @@ let run_until_idle ?(limit = 2_000_000) t =
   done;
   idle t
 
-(* the load, the calls before the first cycle, then go; cycle 0 is the
-   first slot-0 cycle after the commit *)
+(* the load, the boot, the calls before the first cycle, each started
+   thread's first start (its pre-run, then its ready PC: Bhost section 2),
+   then go. The board's ready cycle (the largest ready of the started
+   threads) after go's slot-0 cycle is the RTL's cycle 0: until then the
+   bench's levels hold (those of its cycle 0) and the pins are recorded at
+   negative cycles. *)
 let go t =
   let slot () = match t.slot with Some r -> Bits.to_int (Cs.Reg.to_bits r) | None -> 0 in
+  let poll_done tid what =
+    let fin = ref false and tries = ref 0 in
+    while not !fin do
+      submit t (H.status_ops ~tid) (fun res -> match res with [ b ] -> let _, d, f, _ = H.status_of b in fin := d || f | _ -> ());
+      if not (run_until_idle t) then failwith ("e2e: the " ^ what ^ " did not finish");
+      incr tries;
+      if !tries > 100 then failwith ("e2e: the " ^ what ^ " did not end")
+    done;
+    submit t (H.go_ops (Array.make 8 (-1))) (fun _ -> ());
+    ignore (run_until_idle t);
+    for _ = 1 to 16 do
+      ignore (cycle t)
+    done
+  in
   (* the calls made before cycle 0 wait behind the load and the boot *)
   let pre = List.of_seq (Queue.to_seq t.jobs) in
   Queue.clear t.jobs;
@@ -228,27 +289,67 @@ let go t =
   | Some pc ->
       (* thread 0 runs the boot (the ports' idle levels), alone *)
       submit t (H.start_ops ~tid:0 ~pc @ H.go_ops (Array.make 8 0)) (fun _ -> ());
-      let fin = ref false and tries = ref 0 in
-      while not !fin do
-        submit t (H.status_ops ~tid:0) (fun res -> match res with [ b ] -> let _, d, f, _ = H.status_of b in fin := d || f | _ -> ());
-        if not (run_until_idle t) then failwith "e2e: the boot did not finish";
-        incr tries;
-        if !tries > 100 then failwith "e2e: the boot program did not end"
-      done;
-      submit t (H.go_ops (Array.make 8 (-1))) (fun _ -> ());
-      ignore (run_until_idle t);
-      for _ = 1 to 16 do
-        ignore (cycle t)
-      done);
+      poll_done 0 "boot");
   List.iter (fun j -> Queue.add j t.jobs) pre;
+  if not (run_until_idle t) then failwith "e2e: the calls before go did not finish";
+  (* first starts (E2E_FIRST=0: none, no hold; the entries as started) *)
+  let use_first = Sys.getenv_opt "E2E_FIRST" <> Some "0" in
+  let ready =
+    if not use_first then 0
+    else
+    List.fold_left
+      (fun acc (tid, tr) ->
+        match List.find_opt (fun (th : H.thread) -> th.tid = tid) t.img.threads with
+        | None -> acc
+        | Some th -> (
+            match List.assoc_opt tr th.firsts with
+            | None -> acc
+            | Some f ->
+                (match f.pre with
+                | Some pc ->
+                    submit t (H.start_ops ~tid ~pc @ H.go_ops (Array.make 8 tid)) (fun _ -> ());
+                    poll_done tid ("pre-run of " ^ th.inst)
+                | None -> ());
+                submit t (H.start_ops ~tid ~pc:f.ready_pc) (fun _ -> ());
+                if not (run_until_idle t) then failwith "e2e: a first start did not finish";
+                max acc f.ready))
+      0 (List.rev t.pre_started)
+  in
+  (* go: the RTL's cycle 0 is [ready] after the cycle the table applies
+     (found at the edge it changes; without the probe, the next slot-0
+     cycle after the commit) *)
+  t.arm <- (if t.table <> None then Some ready else None);
   submit t (H.go_ops t.img.slot_table) (fun _ -> ());
   if not (run_until_idle t) then failwith "e2e: the load did not finish";
   let n = ref 0 in
-  while slot () <> 0 && !n < 16 do
+  while t.arm <> None && !n < 32 do
     ignore (cycle t);
     incr n
   done;
-  t.zero <- Some t.cycle
+  if t.zero = None then (
+    t.arm <- None;
+    let n = ref 0 in
+    while slot () <> 0 && !n < 16 do
+      ignore (cycle t);
+      incr n
+    done;
+    t.go_at <- t.cycle;
+    t.ready <- ready;
+    t.zero <- Some (t.cycle + ready));
+  (* the hold: the bench's cycle-0 levels until the board is ready *)
+  while now t < 0 do
+    ignore (cycle t)
+  done
+
+(* each started thread: (instance, its declared ready, the cycle after go
+   its first item was in X, if it was) *)
+let ready_report t =
+  List.filter_map
+    (fun (tid, tr) ->
+      match List.find_opt (fun (th : H.thread) -> th.tid = tid) t.img.threads with
+      | None -> None
+      | Some th -> Some (th.inst, Option.map (fun (f : H.first) -> f.ready) (List.assoc_opt tr th.firsts), List.assoc_opt tid t.seen))
+    (List.rev t.pre_started)
 
 (* ---------------- Host calls (queued) ---------------- *)
 
@@ -260,7 +361,9 @@ let start t inst tr =
   let th = thread t inst in
   match List.assoc_opt tr th.entries with
   | None -> failwith ("e2e: no entry " ^ tr)
-  | Some pc -> submit t (H.start_ops ~tid:th.tid ~pc) (fun _ -> host_ev t "start" inst tr "-")
+  | Some pc ->
+      if not (started t) then t.pre_started <- (th.tid, tr) :: List.remove_assoc th.tid t.pre_started;
+      submit t (H.start_ops ~tid:th.tid ~pc) (fun _ -> host_ev t "start" inst tr "-")
 
 let stop t inst =
   let th = thread t inst in
@@ -362,7 +465,7 @@ let probe prog =
       prog;
       data = [ (16, Array.make 16 0) ];
       slot_table = [| 0; -1; -1; -1; -1; -1; -1; -1 |];
-      threads = [ { tid = 0; inst = "probe"; process = "probe"; page = 1; t_slots = 1; entries = [ ("run", 0) ]; regs = [ { r_name = "w"; r_kind = Result; r_width = 16; r_offs = [ 3 ] } ]; fifos = []; ports = [] } ];
+      threads = [ { tid = 0; inst = "probe"; process = "probe"; page = 1; t_slots = 1; entries = [ ("run", 0) ]; firsts = []; regs = [ { r_name = "w"; r_kind = Result; r_width = 16; r_offs = [ 3 ] } ]; fifos = []; ports = [] } ];
       chans = [];
       polys = [];
       nets = [];

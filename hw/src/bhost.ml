@@ -1,7 +1,8 @@
 (* Program image and host protocol of the barrel chip (bchip.ml).
-   Interface version [version] = 2 (2: ISA A rev 2's port per pin: the
+   Interface version [version] = 3 (2: ISA A rev 2's port per pin: the
    port binding is the thread line -> chip ports map; clock nets, pin
-   drivers and the boot program). The owner of both: this file. Writers:
+   drivers and the boot program; 3: each entry's first start, its pre-run
+   and its ready cycle). The owner of both: this file. Writers:
    compile/barrel_image.ml (jsc -target barrel-a -emit DIR). Readers: the
    e2e harness (e2e/), a board-side host driver.
 
@@ -13,7 +14,8 @@
                  pages' initial values and the LDX tables
      slots       the slot table: 8 entries, a thread or -1
      threads     per thread: its instance, data page (LD/ST base = 16 x
-                 page), transaction entry PCs, host-visible words (params,
+                 page), transaction entry PCs, each entry's first start
+                 (below), host-visible words (params,
                  results, vars: each 16-bit word's page offset, low word
                  first), host FIFOs (chip channel, width, direction), and
                  its port binding (the thread's line k -> its chip ports;
@@ -26,6 +28,22 @@
      pindrv      pin p -> its driver (bchip 0x3220 + p: 4 + k clock net k)
      boot        the boot program's PC: each port's idle level (mode idle
                  bits, clock-out's clock idle), then DONE
+     first       per thread and entry, for a start before go (section 2):
+                 [pre] the PC of the pre-run (the entry's line setup up to
+                 its first port item: PCFG, LD, LDI, ALU ops that do not
+                 depend on the POPs, holds and other ops before them,
+                 then DONE) or none;
+                 [ready_pc] where the thread starts after it (the entry's
+                 other ops up to that item, then a JMP to it; or the
+                 entry itself); [ready] the cycles from cycle 0 by which
+                 the thread's first port item (OUT, IN, AT, DRV, OUTC,
+                 INC), WAIT or timer op (ADDT, SETT, TIME: what its
+                 timing counts from) has reached its port: the compiler's
+                 count (its first op in X one cycle after its first slot
+                 table entry, then the issue rule of variant A at the
+                 thread's slots, the latest path, plus the pipe: exact
+                 for A, an upper bound for B and C), given the thread's
+                 host data are there (pushes before go).
    Chip ports (bchip.ml): 0..7 = uio[0..7], 8..14 = uo[0..6], 15..19 =
    ui[0..4]; ui[5..7] and uo[7] are the host SPI. [port_of_phys] maps the
    IR's pin index (ui 0..7 = 0..7, uo = 8..15, uio = 16..23).
@@ -45,12 +63,14 @@
      chan <ch> <base> <size>
      thread <tid> <instance> <process> <page> <slots>
      entry <tid> <transaction> <pc>
+     first <tid> <transaction> <pre pc|-> <ready pc> <ready cycles>
      reg <tid> <param|result|var> <name> <width> <off0>,<off1>,...
      fifo <tid> <name> <ch> <width> <depth> <to_host|from_host> <packed|plain>
      port <tid> <k> <chip port>,...
      gap <text>                       (what the image lacks, see 3)
    Unknown record kinds are an error; a reader of version v accepts only v.
-   Version 1 images (thread ports, no boot) are not accepted.
+   Version 1 and 2 images (thread ports, no boot; no first) are not
+   accepted.
 
    ==== 2. The host protocol (over the SPI of host_spi.ml) ====
    Frames: mode 0, [cmd, addr_hi, addr_lo] then bytes (host_spi.ml;
@@ -72,12 +92,27 @@
                  go, and wait for it to apply (a slot-0 cycle). The ports
                  now sit at their lines' idle levels; the boot is over
                  before cycle 0 (the go below)     start       0x3010 + 4t <- PC low, 0x3011 + 4t <- PC high: thread t
-                 runs from PC (sets running, clears done / failed / ~on)
+                 runs from PC (sets running, clears done / failed / ~on;
+                 keeps its registers, flags and T)
+     first       for each thread started before go, after every host call
+                 made before go (params, pushes, starts): if its entry has
+                 a pre-run, the thread runs it alone (start at pre, the
+                 slot table all t and go, poll until done, an empty table
+                 and go, wait for it to apply); then start it at ready_pc.
+                 Its line setup is then done before cycle 0, and its
+                 first item reaches the port by its ready cycle. A start
+                 after go runs the entry itself (no pre-run).
      go          the slot table: 0x3000..0x3003 (entry = 8 | thread, two a
                  byte, low nibble first), then 0x3004 <- 1: applied whole at
                  the next slot-0 cycle. Threads started while the table is
                  empty do not issue, so start-all-then-go starts every thread
-                 in the same cycle: the loader's order is load, start ..., go.
+                 in the same cycle: the loader's order is load, boot,
+                 params / pushes / start ..., first, go.
+     ready       a board's ready cycle: the largest [ready] of the threads
+                 started before go. A bench must not drive a line its
+                 receiver must see before it (the e2e holds the bench's
+                 levels until then and takes it as the RTL's cycle 0:
+                 docs/flow.md section 3).
      stop        0x3012 + 4t <- 0
      status      read 0x3010 + 4t: bit 0 running, 1 done, 2 failed; 0x3011 +
                  4t: the FAIL code
@@ -103,7 +138,7 @@
      emitted and the chip has none to load;
    - copies (Ir.copy): bchip has no copy path. *)
 
-let version = 2
+let version = 3
 
 (* ---------------- Image ---------------- *)
 
@@ -112,6 +147,9 @@ type reg_kind = Param | Result | Var
 type reg = { r_name : string; r_kind : reg_kind; r_width : int; r_offs : int list (* page offset of each 16-bit word, low first *) }
 type fifo = { f_name : string; f_ch : int; f_width : int; f_depth : int; f_to_host : bool; f_packed : bool (* two values a ring word *) }
 
+(* an entry's first start (section 1 "first", section 2) *)
+type first = { pre : int option; ready_pc : int; ready : int }
+
 type thread = {
   tid : int;
   inst : string;
@@ -119,6 +157,7 @@ type thread = {
   page : int;
   t_slots : int;
   entries : (string * int) list;
+  firsts : (string * first) list; (* per entry *)
   regs : reg list;
   fifos : fifo list;
   ports : (int * int list) list; (* thread port k -> chip ports *)
@@ -182,6 +221,7 @@ let to_string img =
     (fun t ->
       pr "thread %d %s %s %d %d\n" t.tid t.inst t.process t.page t.t_slots;
       List.iter (fun (n, pc) -> pr "entry %d %s %d\n" t.tid n pc) t.entries;
+      List.iter (fun (n, f) -> pr "first %d %s %s %d %d\n" t.tid n (match f.pre with Some p -> string_of_int p | None -> "-") f.ready_pc f.ready) t.firsts;
       List.iter (fun r -> pr "reg %d %s %s %d %s\n" t.tid (kind_name r.r_kind) r.r_name r.r_width (String.concat "," (List.map string_of_int r.r_offs))) t.regs;
       List.iter (fun f -> pr "fifo %d %s %d %d %d %s %s\n" t.tid f.f_name f.f_ch f.f_width f.f_depth (if f.f_to_host then "to_host" else "from_host") (if f.f_packed then "packed" else "plain")) t.fifos;
       List.iter (fun (k, ps) -> pr "port %d %d %s\n" t.tid k (String.concat "," (List.map string_of_int ps))) t.ports)
@@ -217,8 +257,11 @@ let of_string s =
         | [ "boot"; pc ] -> boot := Some (int_of_string pc)
         | [ "chan"; c; b; z ] -> chans := { ch = int_of_string c; base = int_of_string b; size = int_of_string z } :: !chans
         | [ "thread"; t; inst; process; page; sl ] ->
-            threads := !threads @ [ { tid = int_of_string t; inst; process; page = int_of_string page; t_slots = int_of_string sl; entries = []; regs = []; fifos = []; ports = [] } ]
+            threads := !threads @ [ { tid = int_of_string t; inst; process; page = int_of_string page; t_slots = int_of_string sl; entries = []; firsts = []; regs = []; fifos = []; ports = [] } ]
         | [ "entry"; t; n; pc ] -> upd (int_of_string t) (fun x -> { x with entries = x.entries @ [ (n, int_of_string pc) ] })
+        | [ "first"; t; n; pre; rpc; rdy ] ->
+            let f = { pre = (if pre = "-" then None else Some (int_of_string pre)); ready_pc = int_of_string rpc; ready = int_of_string rdy } in
+            upd (int_of_string t) (fun x -> { x with firsts = x.firsts @ [ (n, f) ] })
         | [ "reg"; t; k; n; w; offs ] -> upd (int_of_string t) (fun x -> { x with regs = x.regs @ [ { r_name = n; r_kind = kind_of k; r_width = int_of_string w; r_offs = csv offs } ] })
         | [ "reg"; t; k; n; w ] -> upd (int_of_string t) (fun x -> { x with regs = x.regs @ [ { r_name = n; r_kind = kind_of k; r_width = int_of_string w; r_offs = [] } ] })
         | [ "fifo"; t; n; c; w; d; dir; pk ] ->

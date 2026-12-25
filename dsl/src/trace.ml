@@ -7,7 +7,11 @@
    ==== 1. Events ====
    A trace is a list of events in time order, each stamped with the cycle
    it happens in (60 MHz cycles from the chip's cycle 0; the RTL's cycle 0
-   is the cycle its slot table takes effect, see hw/src/bhost.ml "go"):
+   is its ready cycle: the board's ready cycles after the cycle its slot
+   table takes effect, see hw/src/bhost.ml "go", "first" and "ready"; the
+   bench holds its cycle-0 levels until then, so a bench never drives a
+   line before the chip's threads are ready. Pin changes the RTL makes
+   before its cycle 0 are stamped with negative cycles):
      Pin  (t, pin, level, oe)   pin p (the IR's index: ui 0..7, uo 8..15,
                                 uio 16..23) changes what the chip does to
                                 it in cycle t: drives [level] (oe) or
@@ -39,9 +43,13 @@
    - Faults: any Fault in [got] is a divergence.
    - Pins, per pin: the same sequence of states (level/released). Timing
      per pin, with [tol p] = { edge; gap; start }: the first change within
-     [start] cycles of the reference's (a state both sides have at cycle 0,
-     an idle level set up before it, is the pin's initial state: the change
-     after it counts as the first); an interval between two changes
+     [start] cycles of the reference's (a state both sides have at or
+     before cycle 0, an idle level set up before it, is the pin's initial
+     state: the change after it counts as the first; a change before cycle
+     0, one the RTL made before its ready cycle, counts at cycle 0); the
+     reference's cycle 0 and the RTL's are both the cycle every thread
+     started before it is ready, so [start] is the slack of the port's
+     first item only, not of a thread's setup; an interval between two changes
      that the reference has shorter than [gap] (inside a frame: the port
      times these) within [edge] cycles of the reference's; a longer one (a
      gap between frames: run lengths differ by target) may be anything >= 1.
@@ -191,6 +199,9 @@ let pin_events evs p = List.filter_map (function Pin x when x.pin = p -> Some (x
 
 let compare_pin ~timed ~tol p want got =
   let name = pin_name p in
+  (* the first change: within [start] of the reference's; a change the RTL
+     made before its cycle 0 (its ready cycle) counts at cycle 0 *)
+  let first tw tg = if abs (max 0 tg - tw) > tol.start then Some (Printf.sprintf "first change within %d cycles" tol.start) else None in
   let rec go i prev_w prev_g = function
     | [], [] -> None
     | (tw, sw) :: _, [] -> Some { where = name; index = i; want = Printf.sprintf "%c at %d" sw tw; got = "no more changes"; at = tw }
@@ -202,9 +213,10 @@ let compare_pin ~timed ~tol p want got =
           let bad =
             match (prev_w, prev_g) with
             (* the first change, or the first after the state both sides
-               have at cycle 0 (an idle level set before cycle 0) *)
-            | None, _ | _, None | Some 0, Some 0 ->
-                if abs (tg - tw) > tol.start then Some (Printf.sprintf "first change within %d cycles" tol.start) else None
+               have at cycle 0 (an idle level set before cycle 0, or a
+               state the RTL took before its ready cycle) *)
+            | None, _ | _, None -> first tw tg
+            | Some pw, Some pg when pw <= 0 && pg <= 0 -> first tw tg
             | Some pw, Some pg ->
                 let dw = tw - pw and dg = tg - pg in
                 if dw < tol.gap && abs (dg - dw) > tol.edge then Some (Printf.sprintf "interval %d +- %d" dw tol.edge) else if dg < 1 then Some "a later change" else None

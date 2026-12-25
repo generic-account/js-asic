@@ -17,7 +17,7 @@
    traces are compared with the program's tolerances (Trace.tolerances).
    The result per chip is printed and, with E2E_OUT=file, appended there as
    "e2e <test> <program> <PASS|FAIL|SKIP> <detail>". E2E_TRACES=dir writes
-   both traces of each chip. *)
+   both traces of each chip; E2E_IMAGES=dir each program's image (.img) and its disassembly (.dis). *)
 open Protodsl
 module R = Protointerp.Interp
 module B = Hardcaml.Bits
@@ -57,6 +57,12 @@ let image (prog : Ir.program) =
         try
           let insts = Jscompile.Barrel.compile_program prog.prog_name prog in
           let b = Jscompile.Barrel_image.of_program ~board:prog.prog_name prog insts in
+          (match Sys.getenv_opt "E2E_IMAGES" with
+          | Some dir ->
+              Out_channel.with_open_text (Filename.concat dir (prog.prog_name ^ ".img")) (fun oc -> output_string oc (Js_asic.Bhost.to_string b.image));
+              Out_channel.with_open_text (Filename.concat dir (prog.prog_name ^ ".dis")) (fun oc ->
+                  Array.iteri (fun k w -> Printf.fprintf oc "%4d %08x %s\n" k w (try Js_asic.Bisa.show (Js_asic.Bisa.decode_a w) with _ -> "?")) b.image.prog)
+          | None -> ());
           if b.problems = [] then Ok b.image else Error ("image: " ^ String.concat "; " b.problems)
         with e -> Error ("compile: " ^ Printexc.to_string e)
       in
@@ -219,6 +225,15 @@ let () =
           let v, d = result t in
           let d = String.map (fun c -> if c = '\n' then ' ' else c) d in
           Printf.printf "%-22s %-18s %s %s\n%!" t.test t.prog.prog_name v d;
+          (match t.rtl with
+          | Some r ->
+              List.iter
+                (fun (inst, decl, seen) ->
+                  Printf.printf "  ready %s: declared %s, first item in X at %s (cycles after go; the hold %d)\n%!" inst
+                    (match decl with Some d -> string_of_int d | None -> "-")
+                    (match seen with Some c -> string_of_int c | None -> "never") r.Rtl.ready)
+                (Rtl.ready_report r)
+          | None -> ());
           Option.iter (fun oc -> Printf.fprintf oc "e2e %s %s %s %s\n%!" t.test t.prog.prog_name v d) out)
         (List.rev !chips);
       Option.iter close_out out)

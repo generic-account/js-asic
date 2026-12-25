@@ -58,7 +58,7 @@ version; readers reject a version they do not know.
 | IR | `dsl/src/ir.ml` | `Ir.version` 1 | interpreter, checker, both compilers, image builder, trace tolerances |
 | ISA encoding (A, B) | `hw/src/bisa.ml` | `Bisa.version` 1 (ISA A rev 2) | compiler (`compile/barrel_*`), image, ISA interpreter (`compile/barrel_check.ml`), the RTL decoder (`hw/src/bdecode.ml`) |
 | port interface | `hw/src/tport.ml` (spec §1-6) | `Tport.version` 1 | barrel.ml's W stage, bchip, the compiler's port model |
-| program image + host protocol | `hw/src/bhost.ml` | `Bhost.version` 2 | image builder (writer), e2e (reader, host), a board host driver |
+| program image + host protocol | `hw/src/bhost.ml` | `Bhost.version` 3 | image builder (writer), e2e (reader, host), a board host driver |
 | trace format + comparator | `dsl/src/trace.ml` | `Trace.version` 1 | e2e (interpreter and RTL sides), `compile/barrel_trace.ml` (ISA interpreter, untimed) |
 
 **Image** (`.img`, text): program words from address 0, data SRAM
@@ -68,7 +68,8 @@ program's PC, channel rings, and per thread: instance, page, slots,
 entry PCs, host-visible words (each 16-bit word's page offset), FIFOs
 (chip channel, width, depth, direction, packed), and the port binding
 (the thread's line -> its chip ports; the code names chip ports, one
-port per pin). The builder renumbers each thread's channels, CRC table
+port per pin), and per entry its first start: a pre-run PC, a ready PC
+and a ready cycle (below). The builder renumbers each thread's channels, CRC table
 entries, LDX tables and nets (PCFGI's csel / rnet fields) into the
 chip's. `gap` lines record what the chip cannot take yet.
 
@@ -79,10 +80,33 @@ chip's. `gap` lines record what the chip cannot take yet.
    alone (each port's idle mode and clock-out register, then a STOP, so
    every pin sits at its line's idle level), the host polls its status
    until done, and an empty slot table goes in;
-2. start each thread at its entry PC;
-3. go: the slot table, then commit. The table applies whole at the next
+2. the params, pushes and starts made before go; start each thread at
+   its entry PC;
+3. first start: each thread started there runs its entry's pre-run
+   alone (the line setup: the PCFGs of its ports and what they are
+   computed from, params included, up to the first port item; the
+   compiler moves there every PCFG, LD, LDI and ALU op of the entry's
+   first straight run (up to its first port item, branch or event wait;
+   POPs, PUSHes and holds stay, in order) that does not depend on an op
+   that stays), polled until done, then is started at its ready PC (the rest of
+   that run, then the first item);
+4. go: the slot table, then commit. The table applies whole at the next
    slot-0 cycle. Threads are started while the table is empty, so every
-   thread begins in the same cycle, which is the RTL's cycle 0.
+   thread begins in the same cycle.
+
+**Ready**: each entry's ready cycle is the compiler's count (the
+thread's first op in X one cycle after its first slot table entry, then
+the issue rule of variant A at its slots along the latest path, plus the
+pipe: exact for variant A, an upper bound for B and C) of the cycles
+from go to the thread's first port item (OUT, IN, AT, DRV, OUTC, INC),
+WAIT or timer op (ADDT, SETT, TIME: a hold counts from there) reaching
+its port, given its host data are there. The board's
+ready cycle is the largest of its started threads'. **The rule: a bench
+does not drive a line before the board is ready.** The image declares
+when that is; the e2e (section 3) holds the bench until then, and that
+cycle is the RTL's cycle 0. The receivers whose benches drive from cycle
+0 to 3 therefore see the first bits, and the start tolerance below only
+covers the port's own first-item slack.
 
 After that, host calls work through the data SRAM:
 - write/read: params, results and vars in the thread's page;
@@ -99,7 +123,10 @@ The comparator takes the interpreter as the reference.
 - Pins: per pin, the same sequence of states. An interval inside a
   frame (shorter than 3 bit times) must match within max(2, bit/8)
   cycles. A gap between frames may differ. The first change must come
-  within the start tolerance.
+  within the start tolerance (max(64, 3 bit times)) of the reference's,
+  both counted from the board's ready cycle; a change the RTL makes
+  before it (a fast thread on a board whose other thread is slower)
+  counts at cycle 0.
 - Host calls: per call, the same values in the same order (push, pop,
   write, read, start, stop), plus each instance's final status.
 - Faults: any fault fails.
@@ -117,8 +144,17 @@ two sides: the interpreter itself, and one RTL chip per bench chip
   therefore sees the reference world (open loop), and the peers on other
   pins are the interpreter's.
 - The RTL is loaded over SPI before the bench's first cycle. The host
-  calls made before that cycle are queued behind the load: params,
-  pushes, starts, then go.
+  calls made before that cycle are queued behind the load and the boot:
+  params, pushes, starts, then each started thread's first start
+  (pre-run, ready PC), then go.
+- The RTL's cycle 0 is the board's ready cycle after go (section 2):
+  until then the RTL sees the bench's cycle-0 levels and its pins are
+  recorded at negative cycles. The interpreter stays the reference and
+  is not shifted. Each RTL chip has its own (a bench's chips are
+  separate RTLs). After each chip's line the harness prints, per started
+  thread, the declared ready cycle and the cycle after go its first item
+  was in X (`ready ...`); `E2E_FIRST=0` runs the entries as started, no
+  pre-run and no hold (the old timing, for comparison).
 - Later calls run on the RTL's SPI host in real time, at 4 cycles an SPI
   clock. Their results are stamped when their last frame ends. This is
   why the comparator checks host values in order, not by time.
@@ -144,15 +180,27 @@ SRAMs, 65.9% core use, longest path 7.87 ns.
   programs run on the RTL (push_pull, manchester tx, od_fall rx, sent
   and sent_pause pass end to end).
 - Idle levels: the image's boot program puts each port at its line's
-  idle level and drive before the threads start (no break at power-up).
+  idle level and drive before the threads start (no break at power-up);
+  a lanes line's too (its lead lane's port).
+- First start: each thread started before go runs its line setup alone
+  first (section 2); the e2e holds the bench until the board's ready
+  cycle.
 - What the e2e failures come from, as far as traced (not yet traced
   one by one: i2s_master, i2s_slave, idle_speed, monitored):
-  - **start latency**: a thread's first item starts after its line
-    setup (about 100-130 cycles at 1 slot), past the comparator's
-    64-cycle start tolerance; a receiver whose bench drives the line from
-    cycle 0 to 3 arms after the first bits (uart, uart_duplex, jtag,
-    frame_buffer, nrzi, lanes, manchester and od_fall rx, until, hunt,
-    stop_bit, cec, wiegand).
+  - **start latency** (fixed, round 2): a thread's first item came after
+    its line setup (about 100-130 cycles at 1 slot), past the
+    comparator's 64-cycle start tolerance, and a receiver whose bench
+    drives the line from cycle 0 to 3 armed after the first bits. Now the
+    setup runs before go (the pre-run, section 2), and the RTL's cycle 0
+    is the board's declared ready cycle (5 cycles at 1 slot for a thread
+    whose first op is its item; the uart transmitter 61, its POP and
+    character framing before the OUT). What remains on those boards is
+    other causes: the steps between transfers (uart, uart_duplex: the
+    second character), watch slots (frame_buffer, manchester rx, until,
+    cec, wiegand), the send start delay the compiler gives an NRZI word
+    (nrzi tx: ADDT now+264, AT), the lanes' second pin (lanes tx: uo2
+    never driven), a hunt left running after its word (hunt: overrun),
+    and the receivers that need > 8 slots (fb_rx, nrzi_rx).
   - **watch slots**: the compiler names them by condition and emits no
     configuration, and the RTL never fires them, so a WAIT or ON on one
     blocks for good (spi_pair, spi_read/write, spi_mode1, i2c, i2c_pair,
