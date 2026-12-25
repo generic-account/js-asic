@@ -4718,8 +4718,63 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
   resolve_junctions st;
   let keep = List.map snd entries in
   let crc_wide i = match List.nth_opt st.polys i with Some (w, _) -> w > 16 | None -> false in
+  let entry_labels = List.map snd entries in
   let unopt =
     let raw = C.code st.c in
+    (* r3-b1: a transfer's setup right after an event wait (its port's
+       PCFGs, the LD / LDI of its first word) goes before the WAIT: after
+       the wait only its first item remains, so the item is in the port
+       sooner (spi_mode1's target: CS falls, the first SCK edge 10 cycles
+       later). A var or param is then read as the wait starts, not as it
+       ends. Only a WAIT with no timeout (no branch) whose label nothing
+       else jumps to. *)
+    let raw =
+      let targeted = List.filter_map (function C.Op o -> C.target o | C.Lab _ -> None) raw in
+      let rec take acc = function
+        | C.Op (Pcfg { p; _ } as o) :: r when not (B.is_cond_port p) -> take (C.Op o :: acc) r
+        | C.Op ((Ldi _ | Ld _) as o) :: r -> take (C.Op o :: acc) r
+        | r -> (List.rev acc, r)
+      in
+      (* at a transaction's start (its entry label, then only DRVs of
+         other ports and timer ops before the WAIT: a drive and a hold)
+         the setup goes to the entry, where the first start's pre-run
+         takes it before go (spi_mode1's controller: CS low, hold 10, the
+         receive's 7 setup ops) *)
+      let port_of (o : B.op) = match o with Pcfg { p; _ } | Out { p; _ } | In { p; _ } | Drv { p; _ } | At { p } | Pabort { p } | Outc { p; _ } | Inc { p; _ } | Pstat { p; _ } -> Some p | _ -> None in
+      let to_entry moved out =
+        let mp = List.filter_map (function C.Op o -> port_of o | C.Lab _ -> None) moved in
+        let me = List.map (function C.Op o -> B.effects o | C.Lab _ -> B.effects Nop) moved in
+        let mw = List.concat_map (fun (e : B.effects) -> e.w) me and mr = List.concat_map (fun (e : B.effects) -> e.r) me in
+        let passable (o : B.op) =
+          let e = B.effects o in
+          (match o with
+           | Drv { p; _ } -> not (List.mem p mp)
+           | Addt _ | Sett _ | Ldi _ | Alu _ -> true
+           | Pcfg { p; _ } -> B.is_cond_port p
+           | _ -> false)
+          && not (List.exists (fun r -> List.mem r mw || List.mem r mr) e.w)
+          && not (List.exists (fun r -> List.mem r mw) e.r)
+        in
+        let rec seg acc = function
+          | C.Op o :: r when passable o -> seg (C.Op o :: acc) r
+          | C.Lab l :: r when List.mem l entry_labels -> Some (List.rev acc, C.Lab l :: r)
+          | _ -> None
+        in
+        match seg [] out with
+        | Some (between, rest) -> Some (between @ List.rev moved @ rest)
+        | None -> None
+      in
+      let rec hoist out = function
+        | (C.Op (Wait { src1; _ }) as w) :: (C.Lab l as lab) :: rest when src1 = B.src_none && not (List.mem l targeted) ->
+            let moved, r = take [] rest in
+            let out = if moved = [] then out else match to_entry moved out with Some o -> o | None -> List.rev_append moved out in
+            hoist (lab :: w :: out) r
+        | x :: r -> hoist (x :: out) r
+        | [] -> List.rev out
+      in
+      hoist [] raw
+    in
+    (* /r3-b1 *)
     let placed = List.filter_map (function C.Lab l -> Some l | C.Op _ -> None) raw in
     List.iter
       (function

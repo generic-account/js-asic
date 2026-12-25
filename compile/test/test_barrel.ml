@@ -133,6 +133,19 @@ module Rest = struct
   let%program board = chip [ place p [ io => uio 0; o => uo 0 ] ]
 end
 
+(* r3-b1: a send right after a wait: its setup (PCFGs, the LD of its
+   word) goes before the WAIT, only the OUT after it *)
+module Wait_send = struct
+  open Protodsl.Proto
+
+  let%pin sck = input and cs_n = input and miso = output
+  let l = line ~tx:miso (Timing.clocked_by ~min_period:(cycles 12) ~sample:Fall sck)
+  let%param tb = bits 8
+  let%transaction t = [ wait (falls cs_n); send l [ field tb ] ]
+  let%process p = [ t ]
+  let%program board = chip [ place p [ sck => ui 0; cs_n => ui 1; miso => uo 0 ] ]
+end
+
 let one_inst name p = match Barrel.compile_program name (Protodsl.Proto.ir p) with [ i ] -> i | _ -> failwith name
 
 let fails = ref 0
@@ -308,6 +321,15 @@ let () =
       in
       check "rest: uio0 released, uo0 low before DONE" (before_done (Barrel_code.ops_of r.unopt))
   | None -> check "rest: compiles" false);
+  (match (one_inst "wait_send" Wait_send.board).lowered with
+  | Some r ->
+      let rec after_wait = function
+        | Barrel_code.Op (Js_asic.Bisa.Wait _) :: (Barrel_code.Op (Js_asic.Bisa.Out _) | Barrel_code.Lab _) :: _ -> true
+        | _ :: r -> after_wait r
+        | [] -> false
+      in
+      check "wait_send: only the OUT after the WAIT" (after_wait r.unopt)
+  | None -> check "wait_send: compiles" false);
   (* r3-b1: a promoted var word's host home is a page word (its shadow,
      stored before each DONE), and a fired bit's CLR comes before the
      plain work after the op it waits behind (no ALU, LD, ST, TIME op
