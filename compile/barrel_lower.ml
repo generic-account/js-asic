@@ -217,6 +217,10 @@ type st = {
      size) stays armed across its passes: armed at its start and at each
      goto, so each state's receive starts with its IN *)
   mutable armed : (int * int) list;
+  (* the sends' kept start delays (ADDT, AT): dropped where the send
+     may follow another transfer on its port (an AT on a busy port is
+     late) *)
+  mutable leads : (xfer * B.op * B.op) list;
   (* /r3-a *)
   unpaired : int list; (* channels whose streams move one word a pass (Barrel_model.unpaired_channels) *)
   mutable drain_ins : B.op list; (* the INs drain_checked emits *)
@@ -3904,6 +3908,38 @@ let hunt st fr (h : hunt) =
 (* A send's start delay: d cycles cover, at one slot, the ops up to the
    first 16 bits queued (or the first read, or the end); dropped when the
    first item has 16 bits or is the only one before a read. *)
+(* r3-a: a send's start delay taken out (ADDT, AT): its ops and its
+   Ev_at, whose ops go to the next event (as fix_lead's drop) *)
+let use_lead_free = ref (flag "JS_BARREL_LEAD_FREE" true)
+
+(* the timing model's check (Barrel_time sets it): the send with its
+   delay [x] and without [x'] (traces): without fits wherever with does *)
+let lead_free_ref : (crc_wide:(int -> bool) -> xfer -> xfer -> bool) ref = ref (fun ~crc_wide:_ _ _ -> false)
+
+let without_lead x a at =
+  let rec split pre = function
+    | (Ev { kind = Ev_at; _ } as e) :: rest -> Some (List.rev pre, e, rest)
+    | e :: rest -> split (e :: pre) rest
+    | [] -> None
+  in
+  match split [] (List.rev x.x_trace) with
+  | Some (before, Ev at_ev, after) ->
+      let pre = List.filter (fun o -> o != a && o != at) at_ev.pre in
+      let after = match after with Ev e :: r -> Ev { e with pre = pre @ e.pre } :: r | r -> (if pre <> [] then [ Ev { kind = Ev_out; bits = 0; pre } ] else []) @ r in
+      Some (List.rev (before @ after))
+  | _ -> None
+
+let drop_lead st x a at =
+  match without_lead x a at with
+  | Some tr ->
+      st.c.rev <- List.filter (function C.Op o -> o != a && o != at | _ -> true) st.c.rev;
+      st.timed_ops <- List.filter (fun o -> o != a) st.timed_ops;
+      x.x_trace <- tr
+  | None -> ()
+
+let crc_wide_of st i = match List.nth_opt st.polys i with Some (w, _) -> w > 16 | None -> false
+(* /r3-a *)
+
 let fix_lead st x a at =
   let rec split pre = function
     | (Ev { kind = Ev_at; _ } as e) :: rest -> Some (List.rev pre, e, rest)
@@ -3946,7 +3982,15 @@ let fix_lead st x a at =
         st.c.rev <- List.map (function C.Op o when o == a -> C.Op a' | i -> i) st.c.rev;
         st.attr <- (a', "transfer setup") :: st.attr;
         st.timed_ops <- a' :: st.timed_ops;
-        x.x_trace <- List.rev (before @ [ Ev { at_ev with bits = d; pre = List.map (fun o -> if o == a then a' else o) at_ev.pre } ] @ after)
+        x.x_trace <- List.rev (before @ [ Ev { at_ev with bits = d; pre = List.map (fun o -> if o == a then a' else o) at_ev.pre } ] @ after);
+        (* r3-a: none where the timing model finds the send fits without
+           it at every slot count it fits with it (the items' one-ahead
+           waits keep them in time); else kept, unless the send follows
+           another transfer on its port (resolve_junctions) *)
+        let x' = { x with x_trace = x.x_trace } in
+        (match without_lead x a' at with Some tr -> x'.x_trace <- tr | None -> ());
+        if !use_lead_free && !lead_free_ref ~crc_wide:(crc_wide_of st) x x' then drop_lead st x a' at else st.leads <- (x, a', at) :: st.leads
+        (* /r3-a *)
   | _ -> ()
 
 (* A send on a pulse line (no read) as words through the port's line-code
@@ -4908,7 +4952,7 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
   let st =
     { c = C.create (); inst; homes; promoted = regs; page = 0; free = List.filter (fun r -> not (List.mem r regs)) [ 0; 1; 2; 3; 4; 5; 6; 7 ]; in_use = []; pins; ports = []; used = []; pconf = []; rx_open = []; rxq = [];
       clocks = []; cn = Cond_net.create (); chans = []; polys = []; ons = 0; max_ons = 0; tables = 0; table_data = []; acc = []; pend = []; jedges = []; cur = None; last_line = None; xfers = []; softs = [];
-      pending_subs = []; issues = []; states = []; machine_ports = []; fails = 0; cat = "state machines"; attr = []; elses = []; in_sub = false; timed_ops = []; split = None; drain = None; pack_flush = None; pack = None; pinned = []; pin_setup = []; held = None; keep_held = false; skip_loops = []; armed = [] (* r3-a *); boot = []; co_pins = [];
+      pending_subs = []; issues = []; states = []; machine_ports = []; fails = 0; cat = "state machines"; attr = []; elses = []; in_sub = false; timed_ops = []; split = None; drain = None; pack_flush = None; pack = None; pinned = []; pin_setup = []; held = None; keep_held = false; skip_loops = []; armed = []; leads = [] (* r3-a *); boot = []; co_pins = [];
       unpaired = Protodsl.Barrel_model.unpaired_channels inst.process; drain_ins = [];
       ck_peers = ck_peers inst pins; last_port = None }
   in
@@ -4945,6 +4989,9 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
   in
   drain ();
   resolve_junctions st;
+  (* r3-a: no start delay on a send that may follow a transfer on its port *)
+  if !use_lead_free then List.iter (fun (x, a, at) -> if x.x_from <> [] then drop_lead st x a at) st.leads;
+  (* /r3-a *)
   let keep = List.map snd entries in
   let crc_wide i = match List.nth_opt st.polys i with Some (w, _) -> w > 16 | None -> false in
   let unopt =

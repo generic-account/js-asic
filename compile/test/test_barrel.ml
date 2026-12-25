@@ -66,6 +66,22 @@ module Counter = struct
   let%program board = chip [ place counter [ tx => uo 0 ] ]
 end
 
+(* An NRZI send of two 8-bit words with the line code's work between: a
+   start delay (ADDT, AT) is not needed, the second word is queued one
+   item ahead in time at 1 slot; and the uart-like receive loop of a
+   machine, its RX item kept armed across passes (no re-arm before each
+   IN) *)
+module Nrzi_like = struct
+  open Protodsl.Proto
+
+  let%pin tx = output
+  let l = line ~tx ~coding:Nrzi ~bit_order:Lsb_first (Timing.period (cycles 20))
+  let%param b = bits 8
+  let%transaction send_it = [ send l [ reserved (of_int ~width:8 0x80); field b ] ]
+  let%process sender = [ send_it ]
+  let%program board = chip [ place sender [ tx => uo 0 ] ]
+end
+
 let one_inst name p = match Barrel.compile_program name (Protodsl.Proto.ir p) with [ i ] -> i | _ -> failwith name
 
 let fails = ref 0
@@ -123,7 +139,15 @@ let junctions () =
   check "counter: the send follows itself" (xc.x_from <> []);
   check (Printf.sprintf "counter: alone %s" (match rc.slots_alone with Some k -> string_of_int k | None -> ">8")) (rc.slots_alone = Some 1);
   check (Printf.sprintf "counter: more slots for the work between words (%s)" (match rc.slots with Some k -> string_of_int k | None -> ">8"))
-    (match rc.slots with Some k -> k > 1 | None -> false)
+    (match rc.slots with Some k -> k > 1 | None -> false);
+  (* nrzi-like: no start delay, 1 slot *)
+  let n = one_inst "nrzi_like" Nrzi_like.board in
+  (match n.lowered with
+  | Some lr ->
+      let ops = Array.to_list (Barrel_code.layout_a lr.code).a_ops in
+      check "nrzi_like: no start delay (AT)" (not (List.exists (function Js_asic.Bisa.At _ -> true | _ -> false) ops));
+      check "nrzi_like: 1 slot" (n.slots_a = Some 1)
+  | None -> check "nrzi_like: lowered" false)
 (* rejected by the condition unit's size: [stable]s past 4 chained held
    entries at the slowest tick (4 x 4095 x 256 cycles, 70 ms at 60 MHz):
    dali's 0.5 s, dmx512's 1 s, ir_nec's 108 ms, lin's 4 s *)
@@ -138,6 +162,21 @@ let () =
   junctions ();
   let insts = List.concat_map (fun (name, p) -> Barrel.compile_program name (Protodsl.Proto.ir p)) All_boards.all in
   check (Printf.sprintf "49 instances (%d)" (List.length insts)) (List.length insts = 49);
+  (* no send that may follow a transfer on its port starts on a delay
+     (an AT on a busy port is late); the uart receiver's receive armed *)
+  List.iter
+    (fun (i : Barrel.inst) ->
+      match i.lowered with
+      | Some lr ->
+          let rec has_at = function Barrel_lower.Ev { kind = Ev_at; _ } -> true | Ev _ -> false | Loop { body; _ } -> List.exists has_at body in
+          List.iter
+            (fun (x : Barrel_lower.xfer) ->
+              if x.x_from <> [] && not x.x_recv then check (Printf.sprintf "%s/%s: no AT on a send after a transfer" i.board i.name) (not (List.exists has_at x.x_trace)))
+            lr.xfers;
+          if i.board = "uart" && i.name = "receiver" then
+            check "uart/receiver: its receive armed (11 bits)" (List.exists (fun (x : Barrel_lower.xfer) -> x.x_armed = Some 11) lr.xfers)
+      | None -> ())
+    insts;
   List.iter
     (fun (i : Barrel.inst) ->
       let n = i.board ^ "/" ^ i.name in

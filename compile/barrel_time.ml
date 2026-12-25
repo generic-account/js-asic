@@ -470,3 +470,20 @@ let analyse ?crc_wide isa (x : L.xfer) =
   let r, wb, wc = hottest evs in
   let slots = first 1 in
   { x; slots; slots_alone = (if x.x_from = [] then slots else first ~alone:true 1); ops_bit = r; win_bits = wb; win_ops = wc; why1 = v1.why; pause1 = v1.pause }
+
+(* r3-a: the lowering's start-delay check (Barrel_lower.fix_lead): the
+   send without its delay [x'] fits (no miss, no pause) at every slot
+   count, ISA A and B, where it fits with it [x] *)
+let () =
+  L.lead_free_ref :=
+    fun ~crc_wide x x' ->
+      List.for_all
+        (fun isa ->
+          let e = events ~crc_wide isa x and e' = events ~crc_wide isa x' in
+          List.for_all
+            (fun k ->
+              let v, _ = simulate x e k and v', _ = simulate x' e' k in
+              (not (v.ok && v.pause = 0)) || (v'.ok && v'.pause = 0))
+            [ 1; 2; 3; 4; 5; 6; 7; 8 ])
+        [ A; B ]
+(* /r3-a *)
