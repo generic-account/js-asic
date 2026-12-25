@@ -4131,6 +4131,18 @@ let machine_pins st (body : node list) =
     List.iter walk body;
     Hashtbl.fold (fun p c acc -> match c with Some c -> (p, c) :: acc | None -> acc) seen [] |> List.sort compare)
 
+(* r3-b1: the split's first word is 3 bits, not 1: tport takes no item
+   while a keep word is in its last bit (the result needs the buffer),
+   and a 1-bit word is in it from its start, so the rest's item queued
+   behind a 1-bit word blocked until the IN after it took the result: the
+   thread hung and the port underran (spi_read, spi_write, spi_pair).
+   Behind a 3-bit word it goes in during the first two bits (behind 2,
+   by the end of bit 0: late after a wait at 16 cycles to the first
+   edge); the decision comes 2 bits later (the reply's first bit is n - 3
+   bits after it). *)
+let split_first = 3
+(* /r3-b1 *)
+
 let split_item p n (ipre : B.op list) =
   match List.rev ipre with
   | (B.Out { p = q; n = N k; f; _ } as o) :: _ when q = p && k = n && f.keep && f.rep && not f.tx -> Some o
@@ -4141,21 +4153,21 @@ let split_point st (c : expr) =
   else
     match (c.e, st.last_line, st.c.rev, st.split) with
     | Select ({ e = Reg (_, _, id); width }, h, l), Some (line, x), C.Op (In { r; p; n = N n; _ }) :: _, None
-      when h = l && h = n - 1 && n > 1 && width = n && line.bit_order = Msb_first && line.coding = Nrz && x.x_recv && x.x_mode = Ttheirs && st.acc = []
+      when h = l && h = n - 1 && n > split_first && width = n && line.bit_order = Msb_first && line.coding = Nrz && x.x_recv && x.x_mode = Ttheirs && st.acc = []
            && home st id 0 = Hreg r -> (
         match x.x_trace with
         | Ev { kind = Ev_in; bits; pre } :: Ev { kind = Ev_item; bits = ib; pre = ipre } :: _
           when bits = n && ib = n && (match List.rev pre with B.In i :: _ -> i.r = r | _ -> false) && split_item p n ipre <> None ->
-            Some { sx = x; sline = line; sp = p; sr = r; rest = n - 1 }
+            Some { sx = x; sline = line; sp = p; sr = r; rest = n - split_first }
         | _ -> None)
     | _ -> None
 
 let split_apply st s =
   match (st.c.rev, s.sx.x_trace) with
   | C.Op (In i as o0) :: rest, Ev e :: Ev ie :: tr ->
-      let item = Option.get (split_item s.sp (s.rest + 1) ie.pre) in
-      let o1 = B.In { i with n = N 1 } in
-      let i1 = B.Out { p = s.sp; r = 0; n = N 1; f = B.rx_flags; msb = false } in
+      let item = Option.get (split_item s.sp (s.rest + split_first) ie.pre) in
+      let o1 = B.In { i with n = N split_first } in
+      let i1 = B.Out { p = s.sp; r = 0; n = N split_first; f = B.rx_flags; msb = false } in
       let i2 = B.Out { p = s.sp; r = 0; n = N s.rest; f = { B.rx_flags with rep = true }; msb = false } in
       (* the tx port's released word, configured as the line's send *)
       let tx_ops =
@@ -4174,42 +4186,37 @@ let split_apply st s =
               (match List.assoc_opt tp st.pconf with
               | Some c when c = conf -> []
               | _ -> [ cfg 0 0 conf.mode; cfg 1 0 conf.pa; cfg 2 0 conf.pb ] @ List.map (fun (k, v) -> cfg 3 k v) conf.ext)
-              @ [ B.Out { p = tp; r = 0; n = N (s.rest + 1); f = { B.no_flags with last = true }; msb = false } ]
+              @ [ B.Out { p = tp; r = 0; n = N (s.rest + split_first); f = { B.no_flags with last = true }; msb = false } ]
             in
             st.pconf <- (tp, conf) :: List.remove_assoc tp st.pconf;
             ops
         | _ -> []
       in
-      (* r3-b1: the rest's item goes after the 1-bit IN, not before it:
-         tport takes no item while a keep word is in its last bit (the
-         result needs the buffer), and a 1-bit word is in its last bit
-         from its start, so an item queued behind it blocked until its
-         result was taken, by the IN after it: the thread hung and the
-         port underran (spi_read, spi_write, spi_pair) *)
-      let news = tx_ops @ [ i1 ] in
+      (* r3-b1: the RX word first: after a wait (CS) the first clock edge
+         may come soon (16 cycles in spi_read); the tx port's word next,
+         before that edge too; the rest's item by the end of bit 0 *)
+      let news = (i1 :: tx_ops) @ [ i2 ] in
+      (* /r3-b1 *)
       let rec swap = function
         | C.Op o :: r when o == item -> List.rev_map (fun o -> C.Op o) news @ r
         | x :: r -> x :: swap r
         | [] -> assert false
       in
-      st.c.rev <- C.Op i2 :: C.Op o1 :: swap rest;
-      (* /r3-b1 *)
+      st.c.rev <- C.Op o1 :: swap rest;
       List.iter
         (fun o ->
           st.timed_ops <- o :: st.timed_ops;
           st.attr <- (o, (match List.assq_opt (if o == o1 then o0 else item) st.attr with Some c -> c | None -> st.cat)) :: st.attr)
-        (o1 :: i2 :: news);
+        (o1 :: news);
       st.rxq <- (s.sp, s.rest) :: List.remove_assoc s.sp st.rxq;
       let pre = List.rev (o1 :: List.tl (List.rev e.pre)) in
-      let ipre = List.concat_map (fun o -> if o == item then tx_ops @ [ i1 ] else [ o ]) ie.pre in
-      (* r3-b1: program order item 1, IN 1, the rest's item *)
+      let ipre = List.concat_map (fun o -> if o == item then i1 :: tx_ops else [ o ]) ie.pre in
       s.sx.x_trace <-
         Ev { kind = Ev_skip; bits = s.rest; pre = [] }
+        :: Ev { e with bits = split_first; pre }
         :: Ev { kind = Ev_item; bits = s.rest; pre = [ i2 ] }
-        :: Ev { e with bits = 1; pre }
-        :: Ev { ie with bits = 1; pre = ipre }
+        :: Ev { ie with bits = split_first; pre = ipre }
         :: tr
-      (* /r3-b1 *)
   | _ -> assert false
 
 let rec steps st (l : node list) = List.iter (step st) l
@@ -4241,7 +4248,9 @@ and step1 st (n : node) =
       let s = Option.get (split_point st c) in
       split_apply st s;
       let l_else = label st and l_end = label st in
-      emit st (Bi { kind = Beq; ra = s.sr; imm = 0; target = l_else });
+      (* r3-b1: the first [split_first] bits read, the MSB their high bit *)
+      emit st (Bi { kind = Bltu; ra = s.sr; imm = 1 lsl (split_first - 1); target = l_else });
+      (* /r3-b1 *)
       branch_arms st
         (fun () ->
           st.split <- Some s;

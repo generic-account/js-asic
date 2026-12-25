@@ -320,12 +320,18 @@ let () =
      store, the next call): an overrun of the 1-bit reads at any count *)
   alone_is "usb_ls" "usb_device" None;
   (* the decision point after spi's command byte: the receive split
-     decides after the first bit. r3-b1: its rest's RX item goes after
-     the 1-bit IN (tport takes no item while a keep word is in its last
-     bit, and a 1-bit word is from its start: queued before the IN it
-     hung the thread), so it is due one bit after the IN's result: late
-     at min_period 10 at any count *)
-  alone_is "spi_pair" "spi_target#1" None;
+     decides after the first 3 bits (r3-b1: a 1-bit keep word blocks the
+     item behind it, tport) *)
+  alone_is "spi_pair" "spi_target#1" (Some 1);
+  (match (find "spi_pair" "spi_target#1").lowered with
+  | Some r ->
+      let rec two = function
+        | Js_asic.Bisa.Out { p; n = N 3; f; _ } :: Out _ :: Out { p = q; n = N 5; _ } :: In { p = p'; n = N 3; _ } :: _ when p = q && p = p' && f.keep && not f.rep -> true
+        | _ :: r -> two r
+        | [] -> false
+      in
+      check "spi_target: the split's 3-bit word, the tx port's word, the rest's item, then the IN" (two (Barrel_code.ops_of r.unopt))
+  | None -> ());
   List.iter
     (fun isa ->
       (* between transfers: each of these reconfigures its port (a PCFG,
