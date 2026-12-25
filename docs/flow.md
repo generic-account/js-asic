@@ -162,7 +162,12 @@ SRAMs, 65.9% core use, longest path 7.87 ns.
     between two sends, or a receive's restart, are not counted against
     the port's one item ahead. At 1 slot ws2812 (155 cycles between
     pixels for 51), dshot, dshot_bidir and the uart_proxy receiver
-    (overrun) run late.
+    (overrun) run late. The compiler and the checker now charge that
+    work (the junction check, docs/studies/barrel-checker.md) and report
+    those instances "slots > 8 (between transfers)": the PCFG of a
+    pulse or run-time line inside the loop, a send's trailing DRV and a
+    receive's restart need lowering changes, not slots. Their images
+    still build at their transfers' own slots, with an image gap.
 - Images that do not fit: slots > 8 (biss, can, mdio, sd, swd), the
   program or data SRAM (lin, dmx512, hdlc, probe_and_can), and a clock
   pin that two lines' data ports clock (jtag: tap and scan; qspi: spi and

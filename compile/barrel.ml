@@ -32,6 +32,7 @@ type inst = {
   b_words : int;
   slots_a : int option;
   slots_b : int option;
+  alone_a : int option; (* ISA A, each transfer alone (no junction): what an image runs with when slots_a is None *)
   hot_a : Tm.xresult option; (* the transfer that needs the most slots *)
   hot_b : Tm.xresult option;
   roundtrip : string list; (* words that do not decode to themselves *)
@@ -70,11 +71,13 @@ let max_promote = 6
 
 let crc_wide_of (r : L.result) i = match List.nth_opt r.polys i with Some (w, _) -> w > 16 | None -> false
 
-(* a lowering's cost: the slots ISA A needs (9: more than 8), then its A words *)
+(* a lowering's cost: the slots ISA A needs (9: more than 8), then the slots its transfers need alone, then its A words *)
 let score (r : L.result) =
   let crc_wide = crc_wide_of r in
-  let slots = List.fold_left (fun acc x -> match (Tm.analyse ~crc_wide A x).slots with Some s -> max acc s | None -> 9) 1 r.xfers in
-  (slots, List.length (Barrel_code.ops_of r.code))
+  let rs = List.map (Tm.analyse ~crc_wide A) r.xfers in
+  let need f = List.fold_left (fun acc (x : Tm.xresult) -> match f x with Some s -> max acc s | None -> 9) 1 rs in
+  (* then the transfers alone: the better lowering when junctions miss in both *)
+  (need (fun x -> x.slots), need (fun x -> x.slots_alone), List.length (Barrel_code.ops_of r.code))
 
 (* Which var words live in registers: greedy over the most used, a word
    kept if the program still lowers and its (slots, words) does not get
@@ -136,7 +139,7 @@ let compile_instance board (inst : Ir.instance) =
   in
   match best with
   | Error m ->
-      { board; name = inst.i_name; process = inst.process.p_name; lowered = None; error = Some m; a_words = 0; b_words = 0; slots_a = None; slots_b = None; hot_a = None;
+      { board; name = inst.i_name; process = inst.process.p_name; lowered = None; error = Some m; a_words = 0; b_words = 0; slots_a = None; slots_b = None; alone_a = None; hot_a = None;
         hot_b = None; roundtrip = [] }
   | Ok r ->
       let crc_wide i = match List.nth_opt r.polys i with Some (w, _) -> w > 16 | None -> false in
@@ -154,6 +157,7 @@ let compile_instance board (inst : Ir.instance) =
         b_words = Array.length lb.b_words;
         slots_a = need ra;
         slots_b = need rb;
+        alone_a = List.fold_left (fun acc (x : Tm.xresult) -> match (acc, x.slots_alone) with Some a, Some s -> Some (max a s) | _ -> None) (Some 1) ra;
         hot_a = worst ra;
         hot_b = worst rb;
         roundtrip = roundtrip_a la.a_ops @ roundtrip_b ~crc_wide lb.b_words;
@@ -176,6 +180,7 @@ let fit_problems isa i =
       | None -> (
           match (match isa with A -> i.hot_a | B -> i.hot_b) with
           | Some h when h.x.x_mode = L.Tours -> [ "slots > 8 (our clock: runs, below top speed)" ]
+          | Some h when h.slots_alone <> None -> [ "slots > 8 (between transfers)" ]
           | _ -> [ "slots > 8" ])
       | Some _ -> [])
       @ (if r.ports > B.ports then [ "ports" ] else [])
@@ -340,8 +345,15 @@ let details isa i =
           let evs = Tm.group_soft ~flush:(Tm.cost ~crc_wide isa x.x_flush) (Tm.flat ~crc_wide isa (List.rev x.x_trace)) in
           pr "    transfer %d: %s %s P=%d sample %d: slots %s; at 1 slot: %s%s; events:" n (line_name x) (if x.x_recv then "receive" else "send") x.x_p x.x_sample (so a.slots)
             (if a.why1 = "" then "ok" else a.why1) (if a.pause1 > 0 then Printf.sprintf " (pause %d)" a.pause1 else "");
-          List.iteri (fun j (e : Tm.fev) -> if j < 40 then pr " %s%d/%d" (match e.k with L.Ev_out -> "o" | Ev_in -> "i" | Ev_soft -> "s" | Ev_drv -> "d" | Ev_skip -> "k" | Ev_late -> "l" | Ev_cap -> "c" | Ev_item -> "r" | Ev_at -> "@" | Ev_rd -> "b") e.bits e.c) evs;
-          pr "\n")
+          List.iteri (fun j (e : Tm.fev) -> if j < 40 then pr " %s%d/%d" (Tm.ev_name e.k) e.bits e.c) evs;
+          pr "\n";
+          List.iter
+            (fun ((x0 : L.xfer), gap) ->
+              let n0 = match List.find_index (fun y -> y == x0) r.xfers with Some j -> j | None -> -1 in
+              let ops = List.length (List.filter (function L.Gop _ -> true | L.Ghold _ -> false) gap) in
+              let holds = List.filter_map (function L.Ghold d -> Some (string_of_int d) | L.Gop _ -> None) gap in
+              pr "      after transfer %d (same port): %d ops between%s\n" n0 ops (if holds = [] then "" else ", holds " ^ String.concat "," holds))
+            x.x_from)
         r.xfers;
       List.iter (fun m -> pr "    ENCODING %s\n" m) i.roundtrip
 

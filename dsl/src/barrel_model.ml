@@ -198,7 +198,7 @@ let stores d = match d.e with Concat l -> sum (fun p -> (3 * chunks p.width)) (L
 
 (* ---------------- Traces ---------------- *)
 
-type kind = Out | In | Skip | Late_read | Soft (* a bit into a software accumulator *) | Drv (* a pulse bit *)
+type kind = Out | In | Skip | Late_read | Soft (* a bit into a software accumulator *) | Drv (* a pulse bit *) | Work (* ops only: a bit subroutine's call and the work before it *)
 type ev = {
   k : kind;
   bits : int;
@@ -208,6 +208,13 @@ type ev = {
 }
 type tl = Ev of ev | Loop of { body : tl list; iters : int option }
 type mode = Tperiod | Tours (* we clock the line *) | Ttheirs | Tpulses
+
+(* The work between two transfers on one port (the junction check,
+   [late_junction]), newest first while building: ops, a hold's least
+   cycles, a wait until the port is idle (a PCFG of it: tport takes a CFG
+   only while idle), a wait until the transfer's last item is current (an
+   item op: the held level a send ends with) *)
+type jgap = Jops of int | Jhold of int | Jidle | Jtxr
 
 type xfer = {
   x_name : string;
@@ -219,7 +226,16 @@ type xfer = {
   segs : int list; (* pulses: the shortest segment at each position of a symbol *)
   mutable trace : tl list; (* reversed while building *)
   mutable flush : int; (* a soft writer's flush ops (every 16 bits) *)
+  mutable jport : int; (* the pin of its port *)
+  mutable setup : int; (* its port setup's ops that the trace does not count (timing only) *)
+  mutable setup_idle : bool; (* its setup may configure the port (a PCFG: waits until it is idle) *)
+  mutable split_first : bool; (* a send whose first value the lowering may send as a short word first (MSB first, wider than 16 bits, not a multiple) *)
+  mutable packs_first : bool; (* a send whose first item the lowering sends as a 16-bit word (a stream of bytes, packed in twos) *)
+  mutable from : (xfer * jgap list) list; (* the transfers on its port it may follow with no wait between, and the gap (in order) *)
+  mutable x_in : (jsrc * jgap list) list; (* while building: [from], machine states unresolved *)
 }
+
+and jsrc = Jx of xfer | Jl of int
 
 type soft = { s_key : string; s_bit : int; s_flush : int; s_kind : kind; s_size : int (* the subroutine's words *); s_rx : bool (* it reads the other side's bits *) }
 
@@ -241,11 +257,37 @@ type st = {
   mutable name : string;
   mutable dec : bool; (* a branch on bits read in this transfer since the last event *)
   mutable got : int list; (* registers holding bits read in the current transfer (or worked out from them) *)
+  (* junctions: the open gaps, the edges into machine states (label, gap),
+     the ports' configurations known on this path (pin, key), labels *)
+  mutable pend : (jsrc * jgap list) list;
+  mutable jedges : (int * (jsrc * jgap list)) list;
+  mutable known : (int * (line * bool * bool * bool * bool)) list;
+  mutable labels : int;
+  mutable jstates : (int * int) list; (* the nearest machine's states -> labels *)
 }
+
+let jadd n = function Jops m :: r -> Jops (m + n) :: r | g -> Jops n :: g
+let pend_ops st n = if st.cur = None && n > 0 then st.pend <- List.map (fun (s, g) -> (s, jadd n g)) st.pend
 
 let op st n =
   st.acc <- st.acc + n;
-  st.words <- st.words + n
+  st.words <- st.words + n;
+  pend_ops st n
+
+let jlen g = sum (function Jops n -> n | Jhold _ | Jidle | Jtxr -> 1) g
+
+(* after a branch: both arms' gaps, the longer one from each start *)
+let merge_pend a b =
+  List.fold_left
+    (fun acc (s, g) ->
+      match List.partition (fun (s', _) -> s' == s) acc with
+      | [], _ -> acc @ [ (s, g) ]
+      | (_, g') :: _, rest -> if jlen g' >= jlen g then acc else rest @ [ (s, g) ])
+    a b
+
+let pend_jump st l =
+  List.iter (fun sg -> st.jedges <- (l, sg) :: st.jedges) st.pend;
+  st.pend <- []
 
 let event ?(rx = false) st k bits =
   (match st.cur with Some x -> x.trace <- Ev { k; bits; c = st.acc; rx; dec = st.dec } :: x.trace | None -> ());
@@ -257,13 +299,19 @@ let rec cost_tl = function Ev e -> e.c | Loop { body; _ } -> sum cost_tl body
 (* the worse of two arms, as the compiler's fork: more events, then more ops *)
 let fork st f1 f2 =
   let acc0 = st.acc and tr0 = match st.cur with Some x -> x.trace | None -> [] in
+  let pend0 = st.pend and known0 = st.known in
   let cur = st.cur in
   let set t = match cur with Some x -> x.trace <- t | None -> () in
   f1 ();
   let acc1 = st.acc and tr1 = match cur with Some x -> x.trace | None -> [] in
+  let pend1 = st.pend and known1 = st.known in
   st.acc <- acc0;
+  st.pend <- pend0;
+  st.known <- known0;
   set tr0;
   f2 ();
+  st.pend <- merge_pend pend1 st.pend;
+  st.known <- List.filter (fun k -> List.mem k known1) st.known;
   let acc2 = st.acc and tr2 = match cur with Some x -> x.trace | None -> [] in
   let cost acc tr = (List.length tr, sum cost_tl tr + acc) in
   if cost acc1 tr1 >= cost acc2 tr2 then (st.acc <- acc1; set tr1) else (st.acc <- acc2; set tr2)
@@ -441,7 +489,9 @@ let wire_bits fr (c : expr) =
 
 let rec soft_bits st fr (s : soft) n =
   op st 1;
-  (* CALL; the subroutine's bits; RET *)
+  (* the work before the call (the call included): its own event, as the
+     lowering's Ev_ops; then the subroutine's bits; RET *)
+  if st.cur <> None && st.acc > 0 then event st Work 0;
   loop st (Some n) (fun () ->
       st.acc <- s.s_bit;
       event ~rx:(fr.frecv && s.s_rx) st s.s_kind 1);
@@ -1005,9 +1055,70 @@ let hw_hunt_ok (line : line) (h : hunt) its =
   in
   ok its
 
+(* compile/barrel_lower.ml's reads_back: a send that reads its words back *)
+let rec reads_back (l : node list) =
+  List.exists
+    (function
+      | Field { into = Some _; _ } | By_receiver _ | Arbitration _ -> true
+      | Stream { into = Some _; _ } -> true
+      | Crc { over; _ } | Stuffed { over; _ } | Monitored { over; _ } | Chars { over; _ } -> reads_back over
+      | Branch (_, a, b) -> reads_back a || reads_back b
+      | _ -> false)
+    l
+
+(* the pin of a line's port (compile/barrel_lower.ml's line_pin) *)
+let line_pin (l : line) ~recv =
+  let lead (p : pin) = match p.kind with Lanes (q :: _) -> q.pin_id | _ -> p.pin_id in
+  match (recv, l.tx, l.rx) with true, _, Some p -> lead p | _, Some p, _ -> lead p | _, None, Some p -> lead p | _ -> -1
+
+(* a transfer's port configuration, as far as the lowering's depends on
+   the IR: the line, the direction, characters, a hunt, a readback *)
+let conf_key (line : line) ~recv (hunt : hunt option) its =
+  let chars = recv && match first_item its with Some (Chars _) -> true | _ -> false in
+  (line, recv, chars, hunt <> None, (not recv) && reads_back its)
+
+(* compile/barrel_lower.ml's machine_pins: the ports every transfer of a
+   machine configures one way (no pulses, no hunt, no clock port, no
+   run-time lengths: here no line we clock), known at each state's entry *)
+let machine_pins (body : node list) =
+  let seen = Hashtbl.create 8 in
+  let rec walk (n : node) =
+    (match n with
+    | Send (line, its) | Receive (line, _, its) ->
+        let recv, hunt = match n with Receive (_, h, _) -> (true, h) | _ -> (false, None) in
+        let pin = line_pin line ~recv in
+        let rt = List.exists (function Cycles_of _ -> true | Cycles _ -> false) (timing_times line.timing) in
+        let bad = match line.timing with Pulses _ | Clocked _ -> true | _ -> hunt <> None || rt in
+        let k = conf_key line ~recv hunt its in
+        (match line.timing with Pulses _ -> List.iter (fun (p : pin) -> Hashtbl.replace seen p.pin_id None) (Option.to_list line.tx @ Option.to_list line.rx) | _ -> ());
+        (match (bad, Hashtbl.find_opt seen pin) with
+        | true, _ -> Hashtbl.replace seen pin None
+        | false, None -> Hashtbl.replace seen pin (Some k)
+        | false, Some (Some k') when k' = k -> ()
+        | false, Some _ -> Hashtbl.replace seen pin None)
+    | _ -> ());
+    let arms =
+      match n with
+      | Expect (_, l) | By_receiver l | Wait (_, _, _, l) | Crc { over = l; _ } -> [ l ]
+      | Stuffed { over; else_; _ } | Chars { over; else_; _ } -> over :: Option.to_list else_
+      | Stream { else_ = Some l; _ } -> [ l ]
+      | Receive (_, Some { else_; _ }, f) -> [ f; else_ ]
+      | Monitored { over; else_ } -> [ over; else_ ]
+      | Arbitration { over; _ } -> [ over ]
+      | Branch (_, a, b) -> [ a; b ]
+      | Send (_, f) | Receive (_, None, f) -> [ f ]
+      | Machine { states; _ } -> List.map snd states
+      | _ -> []
+    in
+    List.iter (List.iter walk) arms
+  in
+  List.iter walk body;
+  Hashtbl.fold (fun p k acc -> match k with Some k -> (p, k) :: acc | None -> acc) seen []
+
 let transfer st (line : line) ~recv (hunt : hunt option) (its : node list) =
   let mode, p, sample, segs = line_mode line in
   let continuing = match st.last with Some (l, x) when same_line l line && x.mode = mode -> Some x | _ -> None in
+  let jport = line_pin line ~recv in
   let x =
     match continuing with
     | Some x -> x
@@ -1015,10 +1126,32 @@ let transfer st (line : line) ~recv (hunt : hunt option) (its : node list) =
         st.acc <- 0;
         st.got <- [];
         st.dec <- false;
-        let x = { x_name = st.name; x_line = line; mode; p; sample; recv; segs; trace = []; flush = 0 } in
+        (* its setup, as the lowering's: the port's configuration (mode, a,
+           b, an extended register) unless this path set it the same way
+           (not across a machine state's entry), a clock port's, the
+           run-time lengths (clamp, split, PCFG a and b); a PCFG waits
+           for the port to be idle *)
+        let key = conf_key line ~recv hunt its in
+        let rt = List.filter (function Cycles_of _ -> true | Cycles _ -> false) (timing_times line.timing) in
+        let known = List.mem (jport, key) st.known in
+        let clocked = match line.timing with Clocked _ -> true | _ -> false in
+        let setup = 1 + (if known then 0 else 5) + (if clocked then 5 else 0) + (5 * List.length rt) in
+        let x =
+          { x_name = st.name; x_line = line; mode; p; sample; recv; segs; trace = []; flush = 0; jport; setup; setup_idle = (not known) || rt <> [] || clocked;
+            split_first =
+              line.bit_order = Msb_first
+              && (match first_item its with
+                 | Some (Field { x = e; _ } | Reserved e | Expect (e, _)) -> e.width > 16 && e.width mod 16 <> 0
+                 | Some (Stream { ch; _ }) -> ch.chan_width > 16 && ch.chan_width mod 16 <> 0
+                 | _ -> true);
+            packs_first = (match first_item its with Some (Stream { ch; _ }) -> ch.chan_width = 8 | _ -> false);
+            from = []; x_in = List.map (fun (s, g) -> (s, List.rev g)) st.pend }
+        in
+        st.known <- (jport, key) :: List.filter (fun (q, _) -> q <> jport) st.known;
         st.xfers <- x :: st.xfers;
         x
   in
+  st.pend <- [];
   st.cur <- Some x;
   List.iter (Option.iter (add_port st)) [ line.tx; line.rx ];
   (match line.timing with
@@ -1085,7 +1218,11 @@ let transfer st (line : line) ~recv (hunt : hunt option) (its : node list) =
         st.cur <- cur);
       if not recv then op st 1);
   st.cur <- None;
-  st.last <- Some (line, x)
+  st.last <- Some (line, x);
+  (* a gap starts: the ops since the last event; a send ends with a held
+     level (an item: it waits for the last item to be current) *)
+  let tail = st.acc + match (line.timing, recv) with Pulses _, false -> 1 | _ -> 0 in
+  st.pend <- [ (Jx x, if recv then [ Jops tail ] else [ Jtxr; Jops tail ]) ]
 
 (* a timer of n cycles: ADDT, WAIT; over 16 bits a loop of chunks (LDI,
    ADDT, WAIT, B, SUB, B) *)
@@ -1144,7 +1281,10 @@ and step st (n : node) =
       sflag st d
   | Hold t ->
       st.last <- None;
-      (match t with Cycles n -> op st (timer n) | Cycles_of (x, _) -> op st (eval st x + 4))
+      (match t with Cycles n -> op st (timer n) | Cycles_of (x, _) -> op st (eval st x + 4));
+      (* timed from the transfer before: its least cycles *)
+      let d = match t with Cycles n -> n | Cycles_of (_, b) -> Option.value (Option.bind b tmin) ~default:0 in
+      st.pend <- List.map (fun (s, g) -> (s, Jhold d :: g)) st.pend
   | Wait (c, t, el, else_) ->
       st.last <- None;
       if el <> None then op st 1;
@@ -1153,21 +1293,41 @@ and step st (n : node) =
       if el <> None then op st 6;
       if t <> None && else_ <> [] then (
         op st 1;
-        fork st (fun () -> steps st else_) (fun () -> ()))
-  | Fail _ | Goto _ -> op st 1
-  | Machine { states; on; _ } ->
+        fork st (fun () -> steps st else_) (fun () -> ()));
+      (* timed from the condition, not from a transfer *)
+      st.pend <- []
+  | Fail _ ->
+      op st 1;
+      st.pend <- []
+  | Goto s ->
+      op st 1;
+      (match List.assoc_opt s st.jstates with Some l -> pend_jump st l | None -> st.pend <- [])
+  | Machine { start; states; on } ->
       st.last <- None;
       let e0 = st.ons in
       List.iter (fun (c, _) -> watch st c; op st 1) on;
       st.ons <- e0 + List.length on;
       st.max_ons <- max st.max_ons st.ons;
       op st 1;
+      let outer = st.jstates in
+      st.jstates <- List.map (fun (s, _) -> st.labels <- st.labels + 1; (s, st.labels)) states;
+      (match List.assoc_opt start st.jstates with Some l -> pend_jump st l | None -> st.pend <- []);
+      let exits = ref [] in
+      let pinned = machine_pins (List.concat_map snd states) in
       List.iter
-        (fun (_, body) ->
+        (fun (s, body) ->
           st.last <- None;
+          (* a state is entered from anywhere: only the pinned ports' configuration known *)
+          st.known <- pinned;
+          st.pend <- [ (Jl (List.assoc s st.jstates), []) ];
           steps st body;
-          op st 1)
+          op st 1;
+          exits := merge_pend !exits st.pend;
+          st.pend <- [])
         states;
+      st.pend <- !exits;
+      st.known <- [];
+      st.jstates <- outer;
       (* each ~on's handler: abort the ports, go to its state *)
       st.words <- st.words + (List.length on * (2 + List.length st.ports));
       if on <> [] then op st 1;
@@ -1246,6 +1406,7 @@ let group_soft ~flush evs =
           incr pb;
           pc := !pc + e.fc;
           if !pb = 16 then (push (word 16 (!pc + flush)); pb := 0; pc := 0)
+      | Work when !pb > 0 -> pc := !pc + e.fc
       | Out when !pb > 0 ->
           push { e with fbits = !pb; fc = e.fc + !pc };
           pb := 0;
@@ -1264,6 +1425,7 @@ type verdict = {
   slack : int; (* the tightest check's slack, cycles (negative: missed) *)
   tight : string; (* what that check is *)
   decision : (int * int) option; (* a miss right after a read: the ops after it, the cycles from the data to the due *)
+  fin : int option * int * int; (* the end of its last bit time, the start of its last item, its last op's issue (the junction check) *)
 }
 
 (* The study machine: compile/barrel_time.ml's simulate, rule for rule. *)
@@ -1281,6 +1443,7 @@ let sim_fifo cap (x : xfer) (evs : fev list) g =
       if !bad = None then (
         t := !t + (e.fc * g);
         match e.fk with
+        | Work -> ()
         | Skip ->
             suffix := Some (!pos, e.fbits);
             pos := !pos + e.fbits
@@ -1332,8 +1495,8 @@ let sim_fifo cap (x : xfer) (evs : fev list) g =
             pos := !pos + e.fbits))
     evs;
   match !bad with
-  | Some why -> { ok = false; pause = !pause; why; slack = !slack; tight = !tight; decision = None }
-  | None -> { ok = true; pause = !pause; why = ""; slack = !slack; tight = !tight; decision = None }
+  | Some why -> { ok = false; pause = !pause; why; slack = !slack; tight = !tight; decision = None; fin = (None, 0, 0) }
+  | None -> { ok = true; pause = !pause; why = ""; slack = !slack; tight = !tight; decision = None; fin = (None, 0, 0) }
 
 (* The real port (tport.ml section 3).
    - A send item (a word of up to 16 bits, bits x P cycles; a pulse bit's
@@ -1381,7 +1544,7 @@ let sim_tport (x : xfer) (evs : fev list) g =
     else if !bad = None then bad := Some what
   in
   let next_in i =
-    let rec go j = if j >= n then None else if a.(j).frx then Some a.(j).fbits else if a.(j).fk = In then go (j + 1) else None in
+    let rec go j = if j >= n then None else if a.(j).frx then Some a.(j).fbits else if a.(j).fk = In || a.(j).fk = Work then go (j + 1) else None in
     go (i + 1)
   in
   (* write an item due to start at [pos'] bits in *)
@@ -1414,6 +1577,7 @@ let sim_tport (x : xfer) (evs : fev list) g =
         let c = e.fc + if (e.fk <> In || e.frx) && e.fbits > 0 then clock else 0 in
         t := !t + (c * g);
         match e.fk with
+        | Work -> ()
         | Skip ->
             suffix := Some (!pos, e.fbits);
             pos := !pos + e.fbits
@@ -1476,8 +1640,10 @@ let sim_tport (x : xfer) (evs : fev list) g =
     a;
   (* a send of fewer than 16 bits that never started: nothing is late *)
   match !bad with
-  | Some why -> { ok = false; pause = !pause; why; slack = !slack; tight = !tight; decision = !decision }
-  | None -> { ok = true; pause = !pause; why = ""; slack = !slack; tight = !tight; decision = !decision }
+  | Some why -> { ok = false; pause = !pause; why; slack = !slack; tight = !tight; decision = !decision; fin = (None, 0, 0) }
+  | None ->
+      let fin = (Option.map (fun s -> s + (!pos * p)) !s0, !last_start, !t) in
+      { ok = true; pause = !pause; why = ""; slack = !slack; tight = !tight; decision = !decision; fin }
 
 let simulate m x evs g = match m.port with Fifo cap -> sim_fifo cap x evs g | Tport -> sim_tport x evs g
 
@@ -1491,9 +1657,77 @@ type xresult = {
 
 let events (x : xfer) = group_soft ~flush:x.flush (flat (List.rev x.trace))
 
+(* The cycles from a transfer's start to its first item's write, at an
+   issue gap of [g]: its setup's ops the trace leaves out and its events'
+   ops up to the first item; a send (not pulses) may start on a delay
+   (the lowering's fix_lead, when its first 16 bits are several items:
+   ADDT, AT, a delay of 8 cycles an op of those items, and 3 ops more),
+   its first item then. *)
+let head (x : xfer) g =
+  let evs = events x in
+  let item e = e.fbits > 0 && match e.fk with Out | Soft -> not e.frx | Drv -> true | In -> e.frx | Skip | Late_read | Work -> false in
+  let rec pre c = function [] -> (c, []) | e :: r -> if item e then (c, e :: r) else pre (c + e.fc) r in
+  let c0, rest = pre x.setup evs in
+  match rest with
+  | [] -> None
+  | e :: _ when x.recv || x.mode = Tpulses -> Some ((c0 + e.fc) * g)
+  | e :: _ as rest ->
+      (* none if its first word is 16 bits and the lowering's is too (it
+         may split an MSB-first value wider than 16 bits short word
+         first); the delay's ops: up to 32 bits here *)
+      let rec walk ops bits = function
+        | e :: r -> let ops = ops + e.fc and bits = bits + e.fbits in if bits >= 32 then ops else walk ops bits r
+        | [] -> ops
+      in
+      let ops = walk 0 0 rest in
+      if (e.fbits >= 16 && not x.split_first) || x.packs_first then Some ((c0 + e.fc) * g)
+      else Some (max ((c0 + e.fc) * g) ((c0 * g) + 2 + (((ops + 2) * 8) + 8) + (3 * g)))
+
+(* The junctions into [x] at an issue gap of [g] (compile/barrel_time.ml's
+   [junction], in op counts): from each transfer [x0] it may follow on its
+   port with no wait between, x0's last op (its simulation), the gap
+   ([jgap]: a hold resumes its least cycles later and moves the due as
+   much), x's setup (after a wait for the port to be idle if it may
+   configure it) and its ops to its first item must get that item to the
+   port [accept] before x0's end: the latest such lateness, if any is
+   late. x0 missing at this gap counts as late. *)
+let late_junction m (x : xfer) g =
+  List.fold_left
+    (fun acc ((x0 : xfer), gl) ->
+      let v0 = simulate m x0 (events x0) g in
+      let late =
+        match (v0.fin, head x g) with
+        | _ when not v0.ok -> Some max_int
+        | (None, _, _), _ | _, None -> None
+        | (Some t_end, last_start, t_last), Some h ->
+            let cur = match (x0.mode, x0.recv, List.rev x0.segs) with Tpulses, false, s :: _ -> t_end - s | _ -> last_start in
+            let t = ref t_last and dead = ref t_end in
+            List.iter
+              (function
+                | Jops n -> t := !t + (n * g)
+                | Jtxr -> t := max !t (cur - pipe)
+                | Jidle -> t := max !t (t_end + 1 - pipe)
+                | Jhold d ->
+                    t := !t + 2 + d;
+                    dead := !dead + d)
+              gl;
+            if x.setup_idle then t := max !t (t_end + 1 - pipe);
+            Some (!t + h + pipe + accept - !dead)
+      in
+      match (late, acc) with Some l, None when l > 0 -> Some l | Some l, Some a when l > a -> Some l | _ -> acc)
+    None x.from
+
 let fits m x evs steady k =
   let g = gap m k in
   let v = simulate m x evs g in
+  let v =
+    match late_junction m x g with
+    | None -> v
+    | Some late ->
+        let what = "the first item after the transfer before on its port" in
+        if x.mode = Tours && late < max_int then { v with pause = v.pause + late; why = (if v.why = "" then what ^ " (a pause)" else v.why) }
+        else { v with ok = false; why = (if v.ok then Printf.sprintf "%s is %s late" what (if late = max_int then "(that one misses)" else string_of_int late ^ " cycles") else v.why); slack = min v.slack (if late = max_int then min_int else -late); tight = (if -late < v.slack then what else v.tight) }
+  in
   let p = max 1 (Option.value x.p ~default:1) in
   let bad_loop = List.find_opt (fun (c, b) -> b > 0 && c * g > b * p) steady in
   (v.ok && bad_loop = None && v.pause = 0, v, bad_loop)
@@ -1501,7 +1735,8 @@ let fits m x evs steady k =
 (* the line at a longer bit time [p'] (the read point scaled with it) *)
 let slower (x : xfer) p' =
   let p = max 1 (Option.value x.p ~default:1) in
-  { x with p = Some p'; sample = x.sample * p' / p; segs = List.map (fun s -> s * p' / p) x.segs }
+  let scale (y : xfer) = match y.p with Some q -> { y with p = Some (q * p' / p); sample = y.sample * p' / p; segs = List.map (fun s -> s * p' / p) y.segs; from = [] } | None -> y in
+  { x with p = Some p'; sample = x.sample * p' / p; segs = List.map (fun s -> s * p' / p) x.segs; from = List.map (fun (y, g) -> (scale y, g)) x.from }
 
 let analyse m (x : xfer) =
   let evs = events x in
@@ -1530,6 +1765,36 @@ let analyse m (x : xfer) =
 
 (* ---------------- A process ---------------- *)
 
+(* each transfer's [from]: its x_in with the machine states' entries
+   followed back to the transfers before them (each state once), kept to
+   the transfers on its port, the longest gap from each *)
+let resolve_junctions st =
+  let rec reach l seen =
+    List.concat_map
+      (fun (l', (src, g)) ->
+        if l' <> l then []
+        else
+          let g = List.rev g in
+          match src with
+          | Jx x0 -> [ (x0, g) ]
+          | Jl l2 -> if List.mem l2 seen then [] else List.map (fun (x0, g0) -> (x0, g0 @ g)) (reach l2 (l2 :: seen)))
+      st.jedges
+  in
+  List.iter
+    (fun x ->
+      let all = List.concat_map (fun (src, g) -> match src with Jx x0 -> [ (x0, g) ] | Jl l -> List.map (fun (x0, g0) -> (x0, g0 @ g)) (reach l [ l ])) x.x_in in
+      x.from <-
+        List.fold_left
+          (fun acc (x0, g) ->
+            if x0.jport <> x.jport || x.jport < 0 then acc
+            else
+              match List.partition (fun (y, _) -> y == x0) acc with
+              | [], _ -> acc @ [ (x0, g) ]
+              | (_, g') :: _, rest -> if jlen g' >= jlen g then acc else rest @ [ (x0, g) ])
+          [] all;
+      x.x_in <- [])
+    st.xfers
+
 type built = {
   b_xfers : xfer list;
   b_words : int; (* program words, ISA A *)
@@ -1543,16 +1808,20 @@ type built = {
 let build name (p : process) =
   let st =
     { acc = 0; words = 0; cur = None; last = None; xfers = []; softs = []; pending = []; watches = []; sflags = []; ons = 0; max_ons = 0; ports = []; clocks = [];
-      issues = []; name; dec = false; got = [] }
+      issues = []; name; dec = false; got = []; pend = []; jedges = []; known = []; labels = 0; jstates = [] }
   in
   List.iter
     (fun (t : transaction) ->
       st.last <- None;
+      st.pend <- [];
+      st.known <- [];
       steps st t.body;
-      st.words <- st.words + 1)
+      st.words <- st.words + 1;
+      st.pend <- [])
     p.transactions;
-  let rec drain () = match st.pending with [] -> () | f :: rest -> st.pending <- rest; f (); drain () in
+  let rec drain () = match st.pending with [] -> () | f :: rest -> st.pending <- rest; st.pend <- []; f (); st.pend <- []; drain () in
   drain ();
+  resolve_junctions st;
   { b_xfers = List.rev st.xfers; b_words = st.words; b_ports = List.length st.ports; b_clocks = List.length st.clocks; b_watches = List.length st.watches;
     b_sflags = List.length st.sflags; b_ons = st.max_ons }
 

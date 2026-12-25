@@ -12,7 +12,9 @@
    one, with its two ops' facts together. The port is tport (one item and
    one ahead; [simulate] below). Loops with no constant count, or long
    ones, are run 8 passes and must also hold in steady state: a pass's
-   work fits its bits' time. *)
+   work fits its bits' time. Between transfers ([junction] below): the
+   work from a transfer's last item to the next one's first item on the
+   same port, when nothing waits between, must fit the item ahead. *)
 module L = Barrel_lower
 module R = Protodsl.Barrel_model
 module Bi = Js_asic.Bisa
@@ -58,6 +60,10 @@ let facts_of ?crc_wide isa ops =
       List.concat_map
         (fun b -> List.map (fun ({ x; y } : Bi.pair) -> union (facts x) (facts y)) (Barrel_code.schedule ?crc_wide b))
         (split [] [] ops)
+
+(* an event kind's letter (reports) *)
+let ev_name : L.ev_kind -> string = function
+  | Ev_out -> "o" | Ev_in -> "i" | Ev_soft -> "s" | Ev_drv -> "d" | Ev_skip -> "k" | Ev_late -> "l" | Ev_cap -> "c" | Ev_item -> "r" | Ev_at -> "@" | Ev_rd -> "b" | Ev_ops -> "w"
 
 (* an event: its kind, bits, op count and ops' facts (in issue order) *)
 type fev = { k : L.ev_kind; bits : int; c : int; ops : R.facts list }
@@ -105,6 +111,10 @@ let group_soft ~flush ?(flush_ops = []) evs =
             pb := 0;
             pc := 0;
             po := [])
+      | L.Ev_ops when !pb > 0 ->
+          (* work between a soft word's bits: the word's *)
+          pc := !pc + e.c;
+          po := !po @ e.ops
       | L.Ev_out when !pb > 0 ->
           out := { e with bits = !pb; c = e.c + !pc; ops = !po @ e.ops } :: !out;
           pb := 0;
@@ -122,6 +132,11 @@ let group_soft ~flush ?(flush_ops = []) evs =
   List.rev !out
 
 type verdict = { ok : bool; pause : int; (* our clock: cycles paused *) why : string }
+
+(* where a transfer leaves its port and thread (our clock: absolute
+   cycles of the simulation): the end of its last bit time, the start of
+   its last item, the issue of its last op and that op's facts *)
+type fin = { t_end : int option; last_start : int; t_last : int; f_last : R.facts }
 
 let pipe = 4
 let accept = 2 (* an item written to an idle port starts this much later; a successor is due this much before its start *)
@@ -146,7 +161,7 @@ let simulate (x : L.xfer) (evs : fev list) k =
   let st = R.issue_start R.variant k in
   let a = Array.of_list evs in
   let n = Array.length a in
-  let t = ref 0 and s0 = ref None and pos = ref 0 and pause = ref 0 and bad = ref None in
+  let t = ref 0 and s0 = ref None and pos = ref 0 and pause = ref 0 and bad = ref None and f_last = ref R.plain in
   let last_start = ref min_int and capq = ref [] in
   let pwhy = ref "" in
   (* the issue of the op before the newest (Ev_at: the ADDT before AT) *)
@@ -162,7 +177,7 @@ let simulate (x : L.xfer) (evs : fev list) k =
   in
   let is_in k = k = L.Ev_in in
   let next_in i =
-    let rec go j = if j >= n then None else if is_in a.(j).k && a.(j).bits > 0 then Some a.(j).bits else if a.(j).k = L.Ev_item then go (j + 1) else None in
+    let rec go j = if j >= n then None else if is_in a.(j).k && a.(j).bits > 0 then Some a.(j).bits else if a.(j).k = L.Ev_item || a.(j).k = L.Ev_ops then go (j + 1) else None in
     go (i + 1)
   in
   (* write an item due to start [bit] bits in *)
@@ -183,8 +198,9 @@ let simulate (x : L.xfer) (evs : fev list) k =
   Array.iteri
     (fun i e ->
       if !bad = None then (
-        List.iter (fun f -> t_prev := !t; t := R.issue st f) e.ops;
+        List.iter (fun f -> t_prev := !t; t := R.issue st f; f_last := f) e.ops;
         match e.k with
+        | L.Ev_ops -> ()
         | (L.Ev_out | L.Ev_soft) when e.bits = 0 -> ()
         | L.Ev_out | L.Ev_soft | L.Ev_cap | L.Ev_drv ->
             let what = if e.k = L.Ev_drv then Printf.sprintf "pulse bit %d" !pos else Printf.sprintf "word %d (%d bits)" i e.bits in
@@ -237,7 +253,97 @@ let simulate (x : L.xfer) (evs : fev list) k =
             in
             wait_until (s + ((first + k - 1) * p) + x.x_sample + sync)))
     a;
-  match !bad with Some why -> { ok = false; pause = !pause; why } | None -> { ok = true; pause = !pause; why = !pwhy }
+  let fin = { t_end = Option.map (fun s -> s + (!pos * p)) !s0; last_start = !last_start; t_last = !t; f_last = !f_last } in
+  ((match !bad with Some why -> { ok = false; pause = !pause; why } | None -> { ok = true; pause = !pause; why = !pwhy }), fin)
+
+(* A transfer's ops up to its first item, and that item's event: the
+   events before it (setup, a bit subroutine's call), a loop's first
+   pass; a soft writer's first word (16 bits and the flush). None: it
+   reads before it writes an item (nothing to time from here). *)
+let head (y : L.xfer) =
+  let soft = ref 0 in
+  let rec go acc = function
+    | [] -> None
+    | L.Ev e :: rest -> (
+        match e.kind with
+        | L.Ev_soft ->
+            incr soft;
+            if !soft = 16 then Some (acc @ e.pre @ y.x_flush, e) else go (acc @ e.pre) rest
+        | (L.Ev_out | L.Ev_cap | L.Ev_drv | L.Ev_item) when e.bits > 0 -> Some (acc @ e.pre, e)
+        | L.Ev_at -> Some (acc @ e.pre, e)
+        | L.Ev_in | L.Ev_rd | L.Ev_skip | L.Ev_late -> if !soft > 0 then Some (acc @ y.x_flush, e) else None
+        | _ -> go (acc @ e.pre) rest)
+    | L.Loop { body; _ } :: rest -> go acc (body @ rest)
+  in
+  go [] (List.rev y.x_trace)
+
+(* The junction from [x0] to [y] (y in x0's x_from, with [gap]) at k
+   slots: how late y's first item is (<= 0: in time). From x0's last op
+   (its [fin]), the gap's ops and y's [head] issue by the rule, where:
+   - a PCFG of the port waits until it is idle (x0's end): tport takes a
+     CFG only while idle;
+   - an item op on the port (a DRV, the first item) waits until x0's last
+     item is current (the one ahead);
+   - a hold resumes its least cycles after its ADDT, and moves the due by
+     as much (the DSL times it from x0's end).
+   y's first item must reach the port [accept] before x0's end (the next
+   bit time; for a receive the next word's first bit, back to back); an AT
+   start, its T by then. *)
+let junction ?crc_wide isa (x0 : L.xfer) (fin : fin) (gap : L.gap list) (y : L.xfer) k =
+  match (fin.t_end, head y) with
+  | None, _ | _, None -> None
+  | Some t_end, Some (hops, ev) ->
+      let port = y.x_port in
+      let st = R.issue_start R.variant k in
+      st.last <- [ (0, fin.f_last) ];
+      let rel v = v - fin.t_last in
+      let idle = rel t_end and cur = rel (if x0.x_tail > 0 then t_end - x0.x_tail else fin.last_start) in
+      let t = ref 0 and dead = ref (rel t_end) and t_a = ref 0 in
+      let wait_until v = if v > !t then (t := v; R.issue_wait st v) in
+      let stop (o : Bi.op) =
+        match o with
+        | Pcfg { p; _ } when p = port -> true
+        | (Out { p; _ } | Outc { p; _ } | Drv { p; _ } | At { p }) when p = port -> true
+        | Addt _ -> true
+        | _ -> false
+      in
+      (* a run of ops: issued in segments that end at an op that blocks or is noted *)
+      let run ops =
+        let rec seg cur = function
+          | [] -> if cur <> [] then issue (List.rev cur) None
+          | o :: r -> if stop o then (issue (List.rev (o :: cur)) (Some o); seg [] r) else seg (o :: cur) r
+        and issue ops last =
+          List.iter (fun f -> t := R.issue st f) (facts_of ?crc_wide isa ops);
+          match last with
+          | Some (Pcfg _) -> wait_until (idle - pipe)
+          | Some (Addt _) -> t_a := !t
+          | Some _ -> wait_until (cur - pipe)
+          | None -> ()
+        in
+        seg [] ops
+      in
+      (* the gap: runs of ops (ISA B packs each run), holds between *)
+      let rec gaps cur = function
+        | [] -> run (List.rev cur)
+        | L.Gop o :: r -> gaps (o :: cur) r
+        | L.Ghold d :: r ->
+            run (List.rev cur);
+            wait_until (!t_a + 2 + d);
+            dead := !dead + d;
+            gaps [] r
+      in
+      gaps [] gap;
+      (* to the first item op on the port (a pulse bit's first segment) *)
+      let rec upto acc = function
+        | [] -> List.rev acc
+        | ((Bi.Out { p; _ } | Outc { p; _ } | At { p }) as o) :: _ when p = port -> List.rev (o :: acc)
+        | o :: r -> upto (o :: acc) r
+      in
+      run (upto [] hops);
+      Some
+        (match ev.kind with
+        | L.Ev_at -> !t_a + 2 + ev.bits - !dead
+        | _ -> !t + pipe - (!dead - accept))
 
 (* the cycles between a thread's slots at k slots (reports) *)
 let gap = R.slot_gap R.variant
@@ -245,6 +351,7 @@ let gap = R.slot_gap R.variant
 type xresult = {
   x : L.xfer;
   slots : int option; (* the fewest slots with no late word (our clock: no pause); None: > 8 *)
+  slots_alone : int option; (* the same, the transfer alone (no junction) *)
   ops_bit : float; (* the hottest window: work per bit time *)
   win_bits : int;
   win_ops : int;
@@ -271,17 +378,40 @@ let hottest evs =
   done;
   !best
 
-let analyse ?crc_wide isa (x : L.xfer) =
+let events ?crc_wide isa (x : L.xfer) =
   let flush = cost ?crc_wide isa x.x_flush in
   let flush_ops = facts_of ?crc_wide isa x.x_flush in
-  let evs = group_soft ~flush ~flush_ops (flat ?crc_wide isa (List.rev x.x_trace)) in
+  group_soft ~flush ~flush_ops (flat ?crc_wide isa (List.rev x.x_trace))
+
+(* the junctions into [x] at k slots: the latest (cycles late, from
+   which transfer), if any is late *)
+let late_junction ?crc_wide isa (x : L.xfer) k =
+  List.fold_left
+    (fun acc ((x0 : L.xfer), gap) ->
+      let _, fin = simulate x0 (events ?crc_wide isa x0) k in
+      match junction ?crc_wide isa x0 fin gap x k with
+      | Some late when late > 0 && (match acc with Some (l, _) -> late > l | None -> true) -> Some (late, x0)
+      | _ -> acc)
+    None x.x_from
+
+let analyse ?crc_wide isa (x : L.xfer) =
+  let evs = events ?crc_wide isa x in
   let steady = loops ?crc_wide isa (List.rev x.x_trace) in
-  let fits k =
-    let v = simulate x evs k in
+  let fits ?(alone = false) k =
+    let v, _ = simulate x evs k in
+    let v =
+      match if alone then None else late_junction ?crc_wide isa x k with
+      | None -> v
+      | Some (late, x0) ->
+          let why = Printf.sprintf "its first item after %s's last is %d cycles late" (if x0 == x then "its own" else x0.x_name) late in
+          if x.x_mode = L.Tours then { v with pause = v.pause + late; why = (if v.why = "" then why else v.why) }
+          else { v with ok = false; why = (if v.ok then why else v.why) }
+    in
     let st = List.for_all (fun (ops, b) -> b = 0 || R.pass_cycles R.variant k ops <= b * max 1 x.x_p) steady in
     (v.ok && st && v.pause = 0, v)
   in
-  let rec first k = if k > 8 then None else if fst (fits k) then Some k else first (k + 1) in
+  let rec first ?alone k = if k > 8 then None else if fst (fits ?alone k) then Some k else first ?alone (k + 1) in
   let _, v1 = fits 1 in
   let r, wb, wc = hottest evs in
-  { x; slots = first 1; ops_bit = r; win_bits = wb; win_ops = wc; why1 = v1.why; pause1 = v1.pause }
+  let slots = first 1 in
+  { x; slots; slots_alone = (if x.x_from = [] then slots else first ~alone:true 1); ops_bit = r; win_bits = wb; win_ops = wc; why1 = v1.why; pause1 = v1.pause }
