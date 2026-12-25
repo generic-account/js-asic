@@ -3241,6 +3241,63 @@ let soft_pulses_tx ?src ?(check = None) st _fr ~(pin : pin) ~zero ~one =
       st.softs <- s :: st.softs;
       s
 
+(* r3-b2: our answer in a pulse receive (by_receiver on the receiving
+   side, proto.mli: "the receiver [sends] its own symbol from the start it
+   sees"; 1-Wire's read slots): per bit, the symbol's segments as a send's
+   (src: data LSB first | sentinel), the first written once the start is
+   seen (WAIT pin low); then a wait until the port is idle (PCFG to no
+   register), so the next bit's wait sees the other side's next start, not
+   our own low *)
+let soft_pulses_answer st ~(pin : pin) ~zero ~one =
+  let src = alloc ~low:true st in
+  let tr = alloc ~low:true st in
+  let pn = pin_no st pin in
+  let u = port_tick st pn in
+  let key =
+    Printf.sprintf "pans %s %s %d %d u%d" pin.pin_name (String.concat "," (List.map (fun (l, t) -> Printf.sprintf "%d:%d" (level_code l) (time_min t)) (zero @ one))) src tr u
+  in
+  let seg (lv, t) : B.op list =
+    let n = Rm.in_ticks u (time_min t) in
+    if n > Rm.phase_max then issue st "a pulse segment over %d counts of its port's tick" Rm.phase_max;
+    [ Ldi { rd = tr; imm = n land 0xFFF }; Out { p = pn; r = tr; n = N 1; f = { B.no_flags with seg = true; tx = lv <> Released; keep = lv = High }; msb = false } ]
+  in
+  let sym l = match List.concat_map seg l with ld :: rest -> ld :: B.Wait { src0 = B.src_pin_low pn; src1 = B.src_none; target = 0 } :: rest | [] -> [] in
+  let idle : B.op = Pcfg { p = pn; reg = 3; sub = Pm.x_wait; b = R 0 } in
+  match List.find_opt (fun s -> s.s_key = key) st.softs with
+  | Some s -> s
+  | None ->
+      let l = label st in
+      let gen () =
+        in_sub st @@ fun () ->
+        with_cat st "bit subroutines (stuffing, NRZI, pulses)" @@ fun () ->
+        let save = st.acc and cur = st.cur in
+        st.cur <- None;
+        place st l;
+        let top = label st and z = label st and nx = label st in
+        place st top;
+        alu st SHR src src (I 1);
+        emit st (B { cc = NC; target = z });
+        List.iter (emit st) (sym one);
+        emit st (Jmp { target = nx });
+        place st z;
+        List.iter (emit st) (sym zero);
+        place st nx;
+        emit st idle;
+        emit st (Bi { kind = Bne; ra = src; imm = 1; target = top });
+        emit st Ret;
+        st.acc <- save;
+        st.cur <- cur
+      in
+      st.pending_subs <- st.pending_subs @ [ gen ];
+      let worst = if List.length zero >= List.length one then zero else one in
+      let bit : B.op list =
+        ((B.Alu { f = SHR; rd = src; ra = src; b = I 1; aux = 0 } :: B.B { cc = NC; target = 0 } :: sym worst) @ [ Jmp { target = 0 }; idle; Bi { kind = Bne; ra = src; imm = 1; target = 0 } ])
+      in
+      let s = { s_key = key; s_label = l; s_regs = [ src; tr ]; s_bit = bit; s_flush = []; s_kind = Ev_drv } in
+      st.softs <- s :: st.softs;
+      s
+(* /r3-b2 *)
+
 (* RX: per bit, wait for the symbol's start, sample at start + read *)
 let soft_pulses_rx st fr ~(pin : pin) ~zero ~one ~read ~answer =
   let first = match zero with (lv, _) :: _ -> lv | [] -> Low in
@@ -4058,12 +4115,28 @@ and pulses_transfer st line ~recv ~continuing zero one read its =
   pulses_byrx_ref :=
     (fun st fr l ->
       let s =
-        if fr.recv then soft_pulses_rx st fr ~pin:(Option.get (if txp <> None then txp else rxp)) ~zero ~one ~read ~answer:true
+        (* r3-b2: our answer sends our symbols (was: a read of them) *)
+        if fr.recv then soft_pulses_answer st ~pin:(Option.get (if txp <> None then txp else rxp)) ~zero ~one
         else soft_pulses_read st ~pin:(Option.get (if rxp <> None then rxp else txp)) ~one ~read
       in
       let outer = fr.soft in
       fr.soft <- Some s;
-      items st fr ~sending:false l;
+      (* r3-b2: our answer in a receive: the RX item (1-bit words on each
+         fall, mode es) stops first, else it takes the falls we answer
+         (overrun) and holds the answer's segment behind its word; re-armed
+         after, for the reads that may follow *)
+      let rearm = fr.recv && fr.rxn <> None in
+      if rearm then (
+        emit st (Pabort { p = fr.port });
+        fr.rxn <- None);
+      (* /r3-b2 *)
+      (* the receiver drives these bits (as By_receiver on other lines) *)
+      let oe = fr.oe in
+      if fr.recv then fr.oe <- true;
+      items st fr ~sending:fr.recv l;
+      fr.oe <- oe;
+      if rearm then rx_item st fr 1;
+      (* /r3-b2 *)
       fr.soft <- outer;
       List.iter (release st) (List.sort_uniq compare s.s_regs));
   items st fr ~sending:(not recv) its;

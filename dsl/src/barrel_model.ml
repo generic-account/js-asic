@@ -952,13 +952,22 @@ and item st fr ~sending (n : node) =
       fr.chars <- outer;
       if ok <> None && not sending then (op st 1; Option.iter (got st) ok)
   | By_receiver l when (match fr.line.timing with Pulses _ -> true | _ -> false) ->
+      (* r3-b2: our answer in a receive sends our symbols (the compiler's
+         soft_pulses_answer: SHR, BNC, per segment LDI and OUT, a WAIT
+         before the first, JMP, a wait for idle, BNE), after a PABORT of
+         the RX item and before its re-arm *)
+      let zl, ol = match fr.line.timing with Pulses { zero; one; _ } -> (List.length zero, List.length one) | _ -> (1, 1) in
       let s =
-        if fr.frecv then soft_pulses st (Printf.sprintf "pans %s" st.name) ~bit:7 ~size:10
+        if fr.frecv then soft_pulses st (Printf.sprintf "pans %s" st.name) ~bit:(6 + (2 * max zl ol)) ~size:(8 + (2 * (zl + ol)))
         else soft_pulses st (Printf.sprintf "prd %s" st.name) ~bit:9 ~size:11
       in
       let outer = fr.fsoft in
       fr.fsoft <- Some s;
-      items st fr ~sending:false l;
+      let oe = fr.oe in
+      if fr.frecv then (op st 2; fr.oe <- true);
+      items st fr ~sending:fr.frecv l;
+      fr.oe <- oe;
+      (* /r3-b2 *)
       fr.fsoft <- outer
   | By_receiver l ->
       flush_pending st fr;
