@@ -429,7 +429,11 @@ let line_key (l : line) =
 
 (* the pin whose port carries a transfer's items: a receive's rx pin, else the tx pin *)
 let line_pin (l : line) ~recv =
-  let lead (p : pin) = match p.kind with Lanes (q :: _) -> q | _ -> p in
+  (* r3-f: a lanes line's port is its leader's, the lane of the nibble's
+     LSB (the last listed: lanes [io3; io2; io1; io0] -> io0), which the
+     chip's lane group has on uio 0 (bchip: io1..3 on uio 1..3) *)
+  let lead (p : pin) = match p.kind with Lanes (_ :: _ as ms) -> List.nth ms (List.length ms - 1) | _ -> p in
+  (* /r3-f *)
   match (recv, l.tx, l.rx) with
   | true, _, Some p -> lead p
   | _, Some p, _ -> lead p
@@ -445,6 +449,19 @@ let port_of st (l : line) ~recv =
   note_port st l p;
   (* lane partners: their ports are the leader's *)
   List.iter (function Some ({ kind = Lanes ms; _ } : pin) -> List.iter (fun q -> ignore (pin_no st q)) ms | _ -> ()) [ l.tx; l.rx ];
+  (* r3-f: the chip has one lane group, 4 lanes: the leader (port 0, uio
+     0) shifts a nibble a read, io0 itself, io1..3 on uio 1..3 (bchip.ml);
+     a lanes line elsewhere would run as one lane on its leader's port *)
+  List.iter
+    (function
+      | Some ({ kind = Lanes ms; _ } : pin) ->
+          let ports = List.rev_map (pin_no st) ms in
+          if ports <> [ 0; 1; 2; 3 ] then
+            unsupported "barrel: lanes [%s] must be the chip's lane group: 4 pins, the last listed (the leader) on uio 0, the others on uio 1, 2, 3 (here chip ports %s)"
+              (String.concat "; " (List.map (fun (q : pin) -> q.pin_name) ms)) (String.concat "," (List.map string_of_int (List.rev ports)))
+      | _ -> ())
+    [ l.tx; l.rx ];
+  (* /r3-f *)
   (match l.timing with Clocked { clock; _ } when not (List.mem clock.pin_id st.clocks) -> st.clocks <- st.clocks @ [ clock.pin_id ] | _ -> ());
   p
 
@@ -3159,7 +3176,12 @@ and stream st fr ~sending (s : node) =
       let dn = label st in
       let one_pass () =
         let plain_words = !use_fused && fr.crcs = [] && fr.pars = [] && fr.soft = None && fr.chars = None && fr.nrzi = None && el = None && unit_bits <= 16 && lanes fr.line = 1 in
-        if sending && fr.oe && plain_words then (
+        (* r3-f (TV bug C): no OUTC for a send. OUTC blocks until its
+           word is there, where the DSL's underrun (no [~else_]) sends a
+           word of 0s; POP? (nowait: 0s when empty) and OUT do *)
+        let outc = false in
+        (* /r3-f *)
+        if sending && fr.oe && plain_words && outc then (
           (* OUTC: the channel's word straight to the port *)
           flush_pending st fr;
           emit st (Outc { p = fr.port; ch = ci; n = unit_bits; f = flags fr; msb = msb fr });
@@ -3181,7 +3203,21 @@ and stream st fr ~sending (s : node) =
           (match el with Some l -> emit st (B { cc = P; target = l }) | None -> ());
           (* a word over 16 bits: its entries (low first), sent in line
              order, each its own width *)
-          let rs = r :: List.init (if unit_bits > 16 then chunks w - 1 else 0) (fun _ -> let q = alloc st in emit st (Pop { rd = q; ch = ci; pair = false; nowait = true }); q) in
+          (* r3-f (TV bug D): the rest of a word over 16 bits only if its
+             first entry was there (one test: the first POP?'s P), else
+             0s: a word the host completes between two POP?s of an
+             underrun would put the stream out of step by an entry. With
+             [~else_] the P branch above has left already. *)
+          let extra = List.init (if unit_bits > 16 then chunks w - 1 else 0) (fun _ -> alloc st) in
+          (if extra <> [] then (
+             let skip = label st in
+             if el = None then (
+               List.iter (fun q -> emit st (Ldi { rd = q; imm = 0 })) extra;
+               emit st (B { cc = P; target = skip }));
+             List.iter (fun q -> emit st (Pop { rd = q; ch = ci; pair = false; nowait = true })) extra;
+             place st skip));
+          let rs = r :: extra in
+          (* /r3-f *)
           crc_value_feed st fr { ws = List.map (fun q -> Wr (q, false)) rs; width = unit_bits };
           let parts = List.mapi (fun k q -> (q, min 16 (unit_bits - (16 * k)))) rs in
           List.iter (fun (q, n) -> put_word st fr (Wr (q, false)) n) (if fr.lsb then parts else List.rev parts);
@@ -3970,7 +4006,13 @@ let fix_lead st x a at =
           l
       in
       let ops, nout = walk 0 0 0 (flat after) in
-      if first16 || nout <= 1 then (
+      (* r3-f: a line clocked by its peer (Ttheirs) starts at the peer's
+         next edge, wherever its first item is written: a delay there only
+         loses edges, and the port may still be busy with the send before
+         (the reserved bit of i2s), where an AT is late (tport's guard) *)
+      let theirs = x.x_mode = Ttheirs in
+      (* /r3-f *)
+      if first16 || nout <= 1 || theirs then (
         st.c.rev <- List.filter (function C.Op o -> o != a && o != at | _ -> true) st.c.rev;
         let pre = List.filter (fun o -> o != a && o != at) at_ev.pre in
         let after = match after with Ev e :: r -> Ev { e with pre = pre @ e.pre } :: r | r -> (if pre <> [] then [ Ev { kind = Ev_out; bits = 0; pre } ] else []) @ r in

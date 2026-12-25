@@ -1063,6 +1063,9 @@ and stream st fr ~sending (s : node) =
       let one_pass () =
         if sending && fr.oe then (
           op st (1 + if el then 1 else 0);
+          (* a word over 16 bits: its rest only if its first entry was
+             there (the lowering's LDI 0s and B P, without ~else_: TV bug D) *)
+          if unit_bits > 16 && not el then op st (chunks w);
           crc_feed st fr (min 16 unit_bits);
           put_word st fr (min 16 unit_bits);
           if unit_bits > 16 then
@@ -1186,7 +1189,7 @@ let rec reads_back (l : node list) =
 
 (* the pin of a line's port (compile/barrel_lower.ml's line_pin) *)
 let line_pin (l : line) ~recv =
-  let lead (p : pin) = match p.kind with Lanes (q :: _) -> q.pin_id | _ -> p.pin_id in
+  let lead (p : pin) = match p.kind with Lanes (_ :: _ as ms) -> (List.nth ms (List.length ms - 1)).pin_id | _ -> p.pin_id in
   match (recv, l.tx, l.rx) with true, _, Some p -> lead p | _, Some p, _ -> lead p | _, None, Some p -> lead p | _ -> -1
 
 (* a transfer's port configuration, as far as the lowering's depends on
@@ -1393,9 +1396,10 @@ let transfer st (line : line) ~recv (hunt : hunt option) (its : node list) =
       if not (List.mem clock.pin_id st.clocks) then st.clocks <- st.clocks @ [ clock.pin_id ]
   | Clocked_by { clock; _ } -> add_port st clock
   | _ -> ());
-  (* the nets (condition entries) the port may read: a clock pin, a separate rx pin *)
+  (* the nets (condition entries) the port may read: a clock pin, a
+     separate rx pin a send reads back (the lowering's rnet: line_conf) *)
   (match line.timing with Clocked { clock; _ } | Clocked_by { clock; _ } -> ignore (Cond_net.net st.cn clock) | _ -> ());
-  (match (line.tx, line.rx) with Some t, Some r when t.pin_id <> r.pin_id && not recv -> ignore (Cond_net.net st.cn r) | _ -> ());
+  (match (line.tx, line.rx) with Some t, Some r when t.pin_id <> r.pin_id && (not recv) && reads_back its -> ignore (Cond_net.net st.cn r) | _ -> ());
   (match line.timing with
   | Pulses { zero; one; _ } ->
       let fr = mk_frame line ~recv in
@@ -2095,6 +2099,11 @@ let resolve_junctions st =
       x.x_in <- [])
     st.xfers
 
+(* a condition entry as the image builder takes it (Barrel_layout.cond):
+   [c_low] needs entries 0-3; [c_owned] its thread clears its fired bit
+   or counter or writes its thr (never shared) *)
+type centry = { ce : Cond_net.entry; c_low : bool; c_owned : bool }
+
 type built = {
   b_xfers : xfer list;
   b_words : int; (* program words, ISA A *)
@@ -2105,7 +2114,44 @@ type built = {
   b_sflags : int;
   b_ons : int; (* ~on entries armed at once, at most *)
   b_issues : string list; (* the timing guards' rules a line breaks; conditions the condition unit cannot watch *)
+  b_conds : centry list; (* the condition entries, Cond_net's order *)
 }
+
+(* The image builder's sharing of condition entries over a board's
+   threads (compile/barrel_image.ml, cond_pos): an entry no thread owns is
+   shared by threads whose entries have the same sources (a pin by its
+   placement, [phys]; a soft flag is its thread's own; an entry source by
+   where that entry went), LUT, mode, thr and tick. Gives the chip's
+   entries and, of those, the ones needing 0-3. *)
+let shared_conds (threads : ((int -> string) * centry list) list) =
+  let all = ref [] (* (key option: None when owned, low) *) in
+  List.iteri
+    (fun ti (phys, cs) ->
+      let emap = Array.make (List.length cs) 0 in
+      List.iteri
+        (fun k c ->
+          let src = function
+            | Cond_net.Pin (p : pin) -> "p" ^ phys p.pin_id
+            | Flag v -> Printf.sprintf "f%d.%d" ti v
+            | Ent j -> Printf.sprintf "e%d" (if j < k then emap.(j) else -1 - j)
+            | Zero -> "z"
+          in
+          let e = c.ce in
+          let key =
+            if c.c_owned then None
+            else Some (src e.a, src e.b, e.lut, e.mode = Cond_net.Held, (match e.thr with Static n -> n | Runtime _ -> -1), e.tick)
+          in
+          let rec find i = function [] -> None | (k', _) :: r -> if key <> None && k' = key then Some i else find (i + 1) r in
+          match find 0 !all with
+          | Some i ->
+              all := List.mapi (fun j (k', l) -> if j = i then (k', l || c.c_low) else (k', l)) !all;
+              emap.(k) <- i
+          | None ->
+              all := !all @ [ (key, c.c_low) ];
+              emap.(k) <- List.length !all - 1)
+        cs)
+    threads;
+  (List.length !all, List.length (List.filter snd !all))
 
 let build name (p : process) =
   let st =
@@ -2126,7 +2172,12 @@ let build name (p : process) =
   drain ();
   resolve_junctions st;
   { b_xfers = List.rev st.xfers; b_words = st.words; b_ports = List.length st.ports; b_clocks = List.length st.clocks; b_watches = Cond_net.size st.cn;
-    b_low = List.length (Cond_net.lows st.cn); b_sflags = List.length st.cn.flags; b_ons = st.max_ons; b_issues = st.issues }
+    b_low = List.length (Cond_net.lows st.cn); b_sflags = List.length st.cn.flags; b_ons = st.max_ons; b_issues = st.issues;
+    b_conds =
+      List.mapi
+        (fun k (e : Cond_net.entry) ->
+          { ce = e; c_low = Cond_net.low st.cn k; c_owned = List.mem k st.cn.fired || e.restarts <> [] || (match e.thr with Runtime _ -> true | Static _ -> false) })
+        st.cn.es }
 
 let mode_name = function Tperiod -> "period" | Tours -> "our clock" | Ttheirs -> "their clock" | Tpulses -> "pulses"
 

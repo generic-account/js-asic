@@ -82,6 +82,22 @@ module Nrzi_like = struct
   let%program board = chip [ place sender [ tx => uo 0 ] ]
 end
 
+(* r3-f: a lanes line off the chip's lane group (uio 0..3, the leader
+   on uio 0): the old qspi placement, io0..io3 on uio 1..4 *)
+module Lanes_off = struct
+  open Protodsl.Proto
+
+  let%pin sck = output
+  let%pin io0 = inout and io1 = inout and io2 = inout and io3 = inout
+  let quad = line ~rx:(lanes [ io3; io2; io1; io0 ]) (Timing.clocked ~sample:Rise sck ~t_low:(cycles 4) ~t_high:(cycles 4) ~t_hold:(cycles 1))
+  let%to_host got = bits 8 ~depth:4
+  let%var v = bits 8
+  let%transaction read = [ receive quad [ field v ]; push got v ]
+  let%process reader = [ read ]
+  let%program off = chip [ place reader [ sck => uo 0; io0 => uio 1; io1 => uio 2; io2 => uio 3; io3 => uio 4 ] ]
+  let%program on = chip [ place reader [ sck => uo 0; io0 => uio 0; io1 => uio 1; io2 => uio 2; io3 => uio 3 ] ]
+end
+
 let one_inst name p = match Barrel.compile_program name (Protodsl.Proto.ir p) with [ i ] -> i | _ -> failwith name
 
 let fails = ref 0
@@ -160,6 +176,13 @@ let contains s sub =
 
 let () =
   junctions ();
+  (* r3-f: a lane leader without its lanes is a build error *)
+  (match Barrel.compile_program "lanes_off" (Protodsl.Proto.ir Lanes_off.off) with
+  | [ i ] -> check (Printf.sprintf "lanes off the group: an error (%s)" (Option.value i.error ~default:"none")) (match i.error with Some m -> contains m "lane group" | None -> false)
+  | _ -> check "lanes_off: one instance" false);
+  (match Barrel.compile_program "lanes_on" (Protodsl.Proto.ir Lanes_off.on) with
+  | [ i ] -> check (Printf.sprintf "lanes on the group: compiles (%s)" (Option.value i.error ~default:"ok")) (i.error = None)
+  | _ -> check "lanes_on: one instance" false);
   let insts = List.concat_map (fun (name, p) -> Barrel.compile_program name (Protodsl.Proto.ir p)) All_boards.all in
   check (Printf.sprintf "49 instances (%d)" (List.length insts)) (List.length insts = 49);
   (* no send that may follow a transfer on its port starts on a delay
@@ -243,6 +266,45 @@ let () =
   check "jtag/jtag_host: a run-time count's read-back IN has the OUT's count" (rt_ok (ops "jtag" "jtag_host"));
   check "jtag/jtag_host: a run-time count read back"
     (List.exists (function Js_asic.Bisa.In { n = Nr _; _ } -> true | _ -> false) (ops "jtag" "jtag_host"));
+  (* r3-f, TV bug C: no send streams by OUTC (it waits for its word; the
+     DSL's underrun sends 0s, as POP? does). TV bug D: a word over 16
+     bits takes its rest only past a test of the first POP?'s P (no POP?
+     right after a POP? of the same channel, LDIs aside) *)
+  List.iter
+    (fun (i : Barrel.inst) ->
+      let n = i.board ^ "/" ^ i.name in
+      match i.lowered with
+      | None -> ()
+      | Some r ->
+          let os = Barrel_code.ops_of r.unopt in
+          check (n ^ ": no OUTC (bug C)") (not (List.exists (function Js_asic.Bisa.Outc _ -> true | _ -> false) os));
+          let rec d = function
+            | Js_asic.Bisa.Pop { ch; nowait = true; _ } :: rest -> (
+                match List.filter (function Js_asic.Bisa.Ldi _ -> false | _ -> true) rest with
+                | Js_asic.Bisa.Pop { ch = c2; _ } :: _ when c2 = ch -> false
+                | _ -> d rest)
+            | _ :: rest -> d rest
+            | [] -> true
+          in
+          check (n ^ ": the rest of a wide word only past the first POP?'s P (bug D)") (d os))
+    insts;
+  check "i2s_slave/audio_tx: its 24-bit samples are tested (bug D)"
+    (let os = ops "i2s_slave" "audio_tx" in
+     let rec f = function Js_asic.Bisa.Pop { nowait = true; _ } :: Ldi _ :: B { cc = P; _ } :: Pop _ :: _ -> true | _ :: r -> f r | [] -> false in
+     f os);
+  (* r3-f: a send on a line its peer clocks (i2s's transmitter) has no
+     start delay: an AT there lands on the port still busy with the send
+     before (the reserved bit), tport's guard sets late *)
+  List.iter
+    (fun b ->
+      check (b ^ "/audio_tx: no AT (their clock)")
+        (not (List.exists (function Js_asic.Bisa.At _ -> true | _ -> false) (ops b "audio_tx"))))
+    [ "i2s_slave"; "i2s_master" ];
+  (* r3-f: the checker shares condition entries between threads as the
+     image does: ethernet's eth_tx and eth_rx both watch carrier_lost's
+     filtered copy (6 and 4 in 0-3 after sharing, not 6 + 2) *)
+  (let r = Protodsl.Proto.Barrel.report (List.assoc "ethernet" All_boards.all) in
+   check ("ethernet: the checker's condition entries fit: " ^ r) (not (contains r "condition entries")));
   if (find "dali" "controller").lowered <> None || not (List.mem "dali/controller" long_stable) then
     check "dali/controller: the forward frame reads its rx pin (a chip net)" (Barrel.nets (find "dali" "controller") = 1);
   let slots_are b n isa s = check (Printf.sprintf "%s/%s slots (ISA %s)" b n (Barrel.isa_name isa)) (Barrel.slots (find b n) isa = s) in
@@ -284,8 +346,8 @@ let () =
     [ Barrel.A; Barrel.B ];
   (* shared clock pins (bchip pin drivers 1 + j, 3): jtag's TCK (uo0, chip
      port 8) clocked by the tap (TMS, port 9) and scan (TDI, port 10)
-     ports, a pair; qspi's SCK by spi tx (io0), spi rx (io1) and quad
-     (lanes) ports, all four nets (the last repeated) *)
+     ports, a pair; qspi's SCK by spi tx (io0) and quad (lanes: its
+     leader io0, the same port 0) and spi rx (io1, port 1), a pair *)
   List.iter
     (fun (b, want_ck, want_drv) ->
       let p = List.assoc b All_boards.all in
@@ -293,9 +355,9 @@ let () =
       let members = List.filter (fun (i : Barrel.inst) -> i.board = b) insts in
       let bi = Barrel_image.of_program ~board:b ir members in
       check (Printf.sprintf "%s image fits (%s)" b (String.concat "; " bi.problems)) (bi.problems = []);
-      check (Printf.sprintf "%s clock nets" b) (bi.image.cknets = want_ck);
-      check (Printf.sprintf "%s pin drivers" b) (bi.image.pindrv = want_drv))
-    [ ("jtag", [ 9; 10 ], [ (8, 1) ]); ("qspi", [ 1; 4; 2; 2 ], [ (8, 3) ]) ];
+      check (Printf.sprintf "%s clock nets [%s]" b (String.concat "; " (List.map string_of_int bi.image.cknets))) (bi.image.cknets = want_ck);
+      check (Printf.sprintf "%s pin drivers [%s]" b (String.concat "; " (List.map (fun (p, d) -> Printf.sprintf "%d,%d" p d) bi.image.pindrv))) (bi.image.pindrv = want_drv))
+    [ ("jtag", [ 9; 10 ], [ (8, 1) ]); ("qspi", [ 0; 1 ], [ (8, 1) ]) ];
   (* the hand-over: the code waits for the peers (PCFG p, x127) of a shared
      clock pin, and only there *)
   List.iter
@@ -309,7 +371,7 @@ let () =
           in
           check (Printf.sprintf "%s/%s: waits on ports [%s]" b n (String.concat "; " (List.map string_of_int waits))) (waits = want)
       | None -> ())
-    [ ("jtag", "jtag_host", [ 9; 10 ]); ("qspi", "flash_reader", [ 1; 2; 4 ]); ("uart", "transmitter", []); ("spi_pair", "spi_target#1", []) ];
+    [ ("jtag", "jtag_host", [ 9; 10 ]); ("qspi", "flash_reader", [ 0; 1 ]); ("uart", "transmitter", []); ("spi_pair", "spi_target#1", []) ];
   (* the first start (Barrel_image's pre-run and ready copy, Bhost
      "first"): on every board's image, the pre-run then the ready path to
      the entry's segment end gives, symbolically, the registers, flags,

@@ -308,7 +308,10 @@ let go t =
   | Some pc ->
       (* thread 0 runs the boot (the ports' idle levels), alone *)
       submit t (H.start_ops ~tid:0 ~pc @ H.go_ops (Array.make 8 0)) (fun _ -> ());
-      poll_done 0 "boot");
+      poll_done 0 "boot";
+      (* its status idle again (Bhost 6) *)
+      submit t (H.unboot_ops ~pc) (fun _ -> ());
+      if not (run_until_idle t) then failwith "e2e: the boot's end did not finish");
   List.iter (fun j -> Queue.add j t.jobs) pre;
   if not (run_until_idle t) then failwith "e2e: the calls before go did not finish";
   (* first starts (E2E_FIRST=0: none, no hold; the entries as started) *)
@@ -338,7 +341,7 @@ let go t =
      (found at the edge it changes; without the probe, the next slot-0
      cycle after the commit) *)
   t.arm <- (if t.table <> None then Some ready else None);
-  submit t (H.go_ops t.img.slot_table) (fun _ -> ());
+  submit t (H.clear_conds_ops @ H.go_ops t.img.slot_table) (fun _ -> ());
   if not (run_until_idle t) then failwith "e2e: the load did not finish";
   let n = ref 0 in
   while t.arm <> None && !n < 32 do

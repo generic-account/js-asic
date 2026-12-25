@@ -58,7 +58,7 @@ version; readers reject a version they do not know.
 | IR | `dsl/src/ir.ml` | `Ir.version` 1 | interpreter, checker, both compilers, image builder, trace tolerances |
 | ISA encoding (A, B) | `hw/src/bisa.ml` | `Bisa.version` 3 (ISA A rev 2 + undefined-opcode fault + the condition unit; SFLG's opcode 45 undefined) | compiler (`compile/barrel_*`), image, ISA interpreter (`compile/barrel_check.ml`), the RTL decoder (`hw/src/bdecode.ml`) |
 | port interface | `hw/src/tport.ml` (spec §1-6) | `Tport.version` 2 (late, x8 tick) | barrel.ml's W stage, bchip, the compiler's port model |
-| program image + host protocol | `hw/src/bhost.ml` | `Bhost.version` 5 (shared clocks, first start, cond records, cond tick select) | image builder (writer), e2e (reader, host), a board host driver |
+| program image + host protocol | `hw/src/bhost.ml` | `Bhost.version` 6 (shared clocks, first start, cond records, cond tick select, go clears the cond counts, the boot leaves thread 0 idle) | image builder (writer), e2e (reader, host), a board host driver |
 | trace format + comparator | `dsl/src/trace.ml` | `Trace.version` 1 | e2e (interpreter and RTL sides), `compile/barrel_trace.ml` (ISA interpreter, untimed) |
 
 **Image** (`.img`, text): program words from address 0, data SRAM
@@ -79,7 +79,8 @@ chip's. `gap` lines record what the chip cannot take yet.
    then the boot, if the image has one: thread 0 runs the boot program
    alone (each port's idle mode and clock-out register, then a STOP, so
    every pin sits at its line's idle level), the host polls its status
-   until done, and an empty slot table goes in;
+   until done, and an empty slot table goes in; thread 0 is then started
+   and stopped, so its status reads idle again, not the boot's done;
 2. the params, pushes and starts made before go; start each thread at
    its entry PC;
 3. first start: each thread started there runs its entry's pre-run
@@ -90,7 +91,9 @@ chip's. `gap` lines record what the chip cannot take yet.
    POPs, PUSHes and holds stay, in order) that does not depend on an op
    that stays), polled until done, then is started at its ready PC (the rest of
    that run, then the first item);
-4. go: the slot table, then commit. The table applies whole at the next
+4. go: a CLR of the condition unit's counts and fired bits (so a
+   `stable` counts from go, as the interpreter's from its cycle 0), the
+   slot table, then commit. The table applies whole at the next
    slot-0 cycle. Threads are started while the table is empty, so every
    thread begins in the same cycle.
 
@@ -188,7 +191,19 @@ SRAMs, 65.9% core use, longest path 7.87 ns.
   first (section 2); the e2e holds the bench until the board's ready
   cycle.
 - What the e2e failures come from, as far as traced (not yet traced
-  one by one: i2s_master, i2s_slave, idle_speed, monitored):
+  one by one: monitored):
+  - **round 3, item f**: i2s's late @T was the send start delay on a
+    line its peer clocks (dropped there); its clock_stopped had fired
+    before it was armed (go now clears the cond counts, Bhost 6);
+    idle_speed's never-started thread read the boot's done (the boot now
+    leaves thread 0 idle); qspi is on the chip's lane group (uio 0..3,
+    the leader io0 on uio 0; a lanes line elsewhere is a build error, so
+    the two-lane lanes tests are image skips); the checker shares
+    condition entries between threads as the image does. Left: fb_tx
+    and ethernet_collision need a cut stream's words given back (bchan
+    has no take / rewind: a cut send's POPs are final), and ethernet's
+    1514-byte ring needs byte packing that its odd first stream and run
+    -time count do not allow on whole-word POPs.
   - **start latency** (fixed, round 2): a thread's first item came after
     its line setup (about 100-130 cycles at 1 slot), past the
     comparator's 64-cycle start tolerance, and a receiver whose bench

@@ -83,7 +83,8 @@ let%transaction wait_ready =
 
 let%process flash_reader = [ fast_read_quad; wait_ready ]
 
+(* IO0..IO3 on the chip's lane group uio 0..3 (io0 its leader, uio 0) *)
 let%program qspi_board =
   chip
     [ place flash_reader
-        [ sck => uo 0; cs_n => uio 0; io0 => uio 1; io1 => uio 2; io2 => uio 3; io3 => uio 4 ] ]
+        [ sck => uo 0; cs_n => uio 4; io0 => uio 0; io1 => uio 1; io2 => uio 2; io3 => uio 3 ] ]
