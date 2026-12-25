@@ -1,0 +1,474 @@
+(* Symbolic execution of an ISA A program (Bisa 3, ISA A revision 2) from a
+   block boundary to the next ones: paths of events in Irsem's vocabulary
+   (so they compare with the IR's), over the same named inputs. Data
+   semantics from Isa_sem; the ports (tport.ml section 2-3), channels,
+   pins, the condition unit and the waits here, at the level of order (no
+   timing: the timing contract, Barrel_check / Barrel_time, is assumed).
+
+   Port model (docs/verification.md, "ISA port model"):
+   - an item op (OUT, OUTC) is a word of n bits: n slots on its line, in
+     wire order, made when the op is accepted. tx: we drive (oe), else
+     released; keep: its n reads are a result, queued; mon / arb: each
+     driven bit is read and compared (sticky mis; lost: a 1 sent and a 0
+     read, after which the word's bits are released);
+   - rep: the word repeats while nothing follows; a repeat is made when an
+     IN needs a result and none is queued (the timing contract: the next
+     item or the STOP comes before a repeat nobody reads begins);
+   - a loss (arb) turns the word into a repeating RX word whose result is
+     queued (kept) and drops the next item op on the port (tport: "the
+     pending item is dropped"; or the ~on cuts it);
+   - IN takes the oldest result; PSTAT reads (and clears) lost and mis;
+     the flags under, over and late are 0 (the timing contract);
+   - PCFG waits for the port's idle: it blocks for ever on a repeating
+     word (busy while current);
+   - an armed ~on on a port's event fires where the thread is sure to see
+     the flag: an IN or a PCFG on that port, a WAIT, PSTAT (the handler
+     runs before the op).
+   Rx inputs: on a line with one port, the k-th slot reads rx[line]#k; on
+   a line with a tx and an rx pin (two ports, [env.split]), the k-th read
+   (rx port, or a tx word's readback through rnet). The condition unit:
+   entry k's level and fired bit are the IR's condition (canonical key
+   "cond<k>"): its value at a sample, its event at a wait. *)
+module S = Jsverif.Smt
+module E = Jsverif.Irsem
+module B = Js_asic.Bisa
+module IM = Map.Make (Int)
+module SM = Map.Make (String)
+open Isa_sem
+
+type word = { wn : int; wtx : S.t list; (* the bits we would drive, wire order *) wf : B.pf }
+
+type port = {
+  res : S.t list list; (* results not yet taken (each: its reads, wire order), oldest first *)
+  rep : word option; (* the current word repeats while nothing follows *)
+  lost : S.t;
+  mis : S.t;
+  idle : bool; (* no item since the port was stopped (a hunt word hunts) *)
+  drop : bool; (* lost: the next item op is dropped *)
+  mode : int option; (* the configured mode, if known *)
+}
+
+type st = {
+  r : S.t array;
+  fl : flags;
+  pc : int;
+  lr : int option;
+  page : S.t IM.t;
+  ons : (int * int) option array; (* src, target *)
+  ports : port IM.t;
+  sflags : S.t IM.t; (* soft flag k (1 bit) *)
+  evs : E.ev list;
+  cond : S.t list;
+  run : int;
+  samples : S.t SM.t;
+  pos : int SM.t;
+  fuel : int;
+  ns : string;
+  fired : bool; (* an ~on fired on this path *)
+}
+
+type fin = Done | Fail of int | At of int | Bound of string | Unsup of string | Stuck of string (* blocks for ever *)
+
+type path = { pc_cond : S.t list; evs : E.ev list; fin : fin; final : st }
+
+(* what the executor needs to know about the program's world *)
+type env = {
+  ops : B.op array;
+  cert : Cert.t;
+  line_of_port : int -> Protodsl.Ir.line; (* the IR line a port carries *)
+  chan_of : int -> Protodsl.Ir.channel;
+  cuts : int list; (* addresses where a path stops *)
+  page_init : int -> S.t; (* a data page word at the segment start *)
+  crc_wide : int -> bool;
+  split : string list; (* lines with a tx port and an rx port *)
+}
+
+let k16 = Isa_sem.k16
+
+(* JS_TV_LENIENT=1: a PCFG on a port with a repeating word stops it (to see past that finding) *)
+let lenient = ref (Sys.getenv_opt "JS_TV_LENIENT" = Some "1")
+let no_port = { res = []; rep = None; lost = S.fls; mis = S.fls; idle = true; drop = false; mode = None }
+
+exception Stuck_op of string
+exception Unsup_op of string
+
+let unsup fmt = Printf.ksprintf (fun s -> raise (Unsup_op s)) fmt
+let port st p = match IM.find_opt p st.ports with Some x -> x | None -> no_port
+let set_port st p x = { st with ports = IM.add p x st.ports }
+let setr st rd v = let r = Array.copy st.r in r.(rd) <- v; { st with r }
+
+let emit (st : st) e : st =
+  let st = { st with evs = e :: st.evs } in
+  if E.timed e then { st with run = st.run + 1; samples = SM.empty } else st
+
+let input st stream width =
+  let k = Option.value ~default:0 (SM.find_opt stream st.pos) in
+  (S.var (st.ns ^ stream ^ "#" ^ string_of_int k) width, { st with pos = SM.add stream (k + 1) st.pos })
+
+let sample st key =
+  match SM.find_opt key st.samples with
+  | Some v -> (v, st)
+  | None ->
+      let v = S.var (st.ns ^ E.Names.sample key st.run) 1 in
+      (v, emit { st with samples = SM.add key v st.samples } (E.Sample (key, v)))
+
+(* a value the model does not know (timing, stamps): fresh per use *)
+let junk st what width =
+  let k = Option.value ~default:0 (SM.find_opt "junk" st.pos) in
+  (S.var (Printf.sprintf "%sj.%s@%d#%d" st.ns what st.pc k) width, { st with pos = SM.add "junk" (k + 1) st.pos })
+
+let ld env st off = match IM.find_opt off st.page with Some v -> v | None -> env.page_init off
+let src_val st = function B.R r -> st.r.(r) | B.I i -> k16 (i land 0xFFFF)
+let chan_id env ix = match List.assoc_opt ix env.cert.chans with Some c -> c | None -> unsup "channel index %d not in the certificate" ix
+let pin_id env n = match List.assoc_opt n env.cert.pins with Some c -> c | None -> unsup "chip pin %d not in the certificate" n
+let line_key env p = match List.assoc_opt p env.cert.ports with Some k -> k | None -> unsup "port %d not in the certificate" p
+
+(* the key of an event source, as Irsem names conditions (canonical) *)
+let src_key env src =
+  if src = B.src_always then "true"
+  else if src >= 120 && src <= 127 then Printf.sprintf "cond%d" (src - 120)
+  else if src >= 84 && src <= 87 then Printf.sprintf "cond%d" (src - 84)
+  else if src >= 116 && src <= 119 then Printf.sprintf "cond%d" (src - 112)
+  else if src >= 96 && src <= 115 then Printf.sprintf "pinlow%d" (pin_id env (src - 96))
+  else if src >= 24 && src <= 31 then Printf.sprintf "data:%d" (chan_id env (src - 24))
+  else if src >= 56 && src <= 63 then Printf.sprintf "room:%d" (chan_id env (src - 56))
+  else unsup "event source %d" src
+
+let is_port_event src = src >= 64 && src < 64 + B.ports
+let wait_key keys = String.concat "|" (List.sort_uniq compare keys)
+
+(* one slot of port p: the bit we drive (if tx), read or not *)
+let slot env p st (pt : port) ~(f : B.pf) (b : S.t) =
+  let key = line_key env p in
+  let split = List.mem key env.split in
+  let oe = if f.tx then (if f.arb then S.bnot pt.lost else S.tru) else S.fls in
+  let reads = f.keep || ((f.mon || f.arb) && f.tx) in
+  (* rx: per slot on a one-port line; per read on a split line *)
+  let rx, st =
+    if (not split) || reads then input st ("rx[" ^ key ^ "]") 1 else (S.fls, st)
+  in
+  let st = emit st (E.Slot { line = key; oe; tx = (if f.tx then b else S.fls); rx }) in
+  let pt =
+    if f.arb && f.tx then { pt with lost = S.bor pt.lost (S.band oe (S.band b (S.bnot rx))) }
+    else if f.mon && f.tx then { pt with mis = S.bor pt.mis (S.neq b rx) }
+    else pt
+  in
+  (st, pt, rx)
+
+(* one instance of a word on port p: its slots, its result (keep) *)
+let shift env p st (pt : port) (w : word) =
+  let st, pt, reads =
+    List.fold_left (fun (st, pt, acc) b -> let st, pt, rx = slot env p st pt ~f:w.wf b in (st, pt, rx :: acc)) (st, pt, []) w.wtx
+  in
+  let reads = List.rev reads in
+  let pt = if w.wf.keep then { pt with res = pt.res @ [ reads ] } else pt in
+  (st, pt, reads)
+
+(* ~on entries armed on a port event (source 64 + p) of [ps] fire here: a
+   fork per entry; the fired branch jumps to the handler, consuming it *)
+let with_fire (st : st) ps (k : st -> (st, 'f) Either.t list) : (st, 'f) Either.t list =
+  let rec go e st =
+    if e >= Array.length st.ons then k st
+    else
+      match st.ons.(e) with
+      | Some (src, target) when is_port_event src && List.mem (src - 64) ps -> (
+          let pt = port st (src - 64) in
+          let f = S.bor pt.lost pt.mis in
+          let fire () =
+            let ons = Array.copy st.ons in
+            ons.(e) <- None;
+            Either.Left { st with ons; pc = target; cond = f :: st.cond; fired = true }
+          in
+          match S.to_bool f with
+          | Some false -> go (e + 1) st
+          | Some true -> [ fire () ]
+          | None -> fire () :: go (e + 1) { st with cond = S.bnot f :: st.cond })
+      | _ -> go (e + 1) st
+  in
+  go 0 st
+
+let count st = function B.N n -> n | Nr r -> (match S.to_int st.r.(r) with Some n -> ((n - 1) land 15) + 1 | None -> unsup "a run-time bit count (r%d)" r)
+
+(* the bits of value v, n of them, in wire order (OUT: LSB first, msb: the low n bits MSB first) *)
+let wire_bits v n ~msb = List.init n (fun i -> if msb then S.bit v (n - 1 - i) else S.bit v i)
+
+let hunting (pt : port) (w : word) = pt.idle && w.wf.keep && (not w.wf.tx) && match pt.mode with Some m -> m land 0x1000 <> 0 | None -> false
+
+(* an item op's word goes to port p: the slots of its first instance *)
+let put_word env p st (w : word) : (st, fin) Either.t list =
+  let pt = port st p in
+  if pt.drop then [ Either.Left (set_port st p { pt with drop = false }) ]
+  else
+    let st = if hunting pt w then emit st (E.Hunt (line_key env p)) else st in
+    let pt = { pt with rep = None; idle = false } in
+    let lost0 = pt.lost in
+    let st, pt, reads = shift env p st pt w in
+    let pt = { pt with rep = (if w.wf.rep then Some w else None) } in
+    if w.wf.arb && w.wf.tx && not (S.to_bool pt.lost = Some false) && lost0 != pt.lost then
+      (* lost in this word: it becomes a repeating RX word, its reads kept,
+         the next item dropped *)
+      let lost_st =
+        let pl = { pt with lost = S.tru; rep = Some { w with wtx = List.map (fun _ -> S.fls) w.wtx; wf = { B.rx_flags with rep = true } }; drop = true;
+                   res = (if w.wf.keep then pt.res else pt.res @ [ reads ]) } in
+        { (set_port st p pl) with cond = pt.lost :: st.cond }
+      in
+      let won_st = { (set_port st p { pt with lost = lost0 }) with cond = S.bnot pt.lost :: st.cond } in
+      (match S.to_bool pt.lost with Some true -> [ Either.Left lost_st ] | _ -> [ Either.Left lost_st; Either.Left won_st ])
+    else [ Either.Left (set_port st p pt) ]
+
+(* IN's result: the oldest, or a repeat of the current word *)
+let take env p st : st * S.t list =
+  let pt = port st p in
+  match pt.res with
+  | r :: rest -> (set_port st p { pt with res = rest }, r)
+  | [] -> (
+      match pt.rep with
+      | Some w when w.wf.keep ->
+          let st, pt, _ = shift env p st pt w in
+          (match pt.res with r :: rest -> (set_port st p { pt with res = rest }, r) | [] -> assert false)
+      | _ -> raise (Stuck_op (Printf.sprintf "IN p%d: no result will come (no keep word queued)" p)))
+
+(* IN's alignment of a result of m bits (tport q[15:16-m], first bit at q[16-m]) to n *)
+let align st (al : B.align) reads n =
+  let m = List.length reads in
+  let junk, st = if m < 16 then junk st "q" (16 - m) else (S.zero 1, st) in
+  let arr = Array.of_list reads in
+  (* q: bit 16 - m + i = read i *)
+  let q = S.concat_list (List.init 16 (fun j -> let i = 15 - j - (16 - m) in if i >= 0 then arr.(i) else S.bit junk (15 - j))) in
+  let mask v = S.and_ v (k16 (if n >= 16 then 0xFFFF else (1 lsl n) - 1)) in
+  let v =
+    match al with
+    | Lsb -> S.lshr q (k16 (16 - n))
+    | Msb -> mask (Isa_sem.rev q)
+    | Raw -> q
+  in
+  (v, st)
+
+let flags_ev pt = S.bor pt.lost pt.mis
+
+(* one op: the successor states (forks on symbolic branches and decisions) *)
+let step env st : (st, fin) Either.t list =
+  let o = env.ops.(st.pc) in
+  let st = { st with pc = st.pc + 1 } in
+  let ok s = [ Either.Left s ] in
+  let branch c target =
+    match S.to_bool c with
+    | Some true -> ok { st with pc = target }
+    | Some false -> ok st
+    | None -> [ Either.Left { st with pc = target; cond = c :: st.cond }; Either.Left { st with cond = S.bnot c :: st.cond } ]
+  in
+  let all_ports st = IM.fold (fun p _ l -> p :: l) st.ports [] in
+  match o with
+  | Nop -> ok st
+  | Alu { f; rd; ra; b; aux } ->
+      let v, fl = Sem.alu f ~rd:st.r.(rd) ~a:st.r.(ra) ~b:(src_val st b) ~aux st.fl in
+      let st = { st with fl } in
+      ok (match v with Some v -> setr st rd v | None -> st)
+  | Ldi { rd; imm } -> ok (setr st rd (k16 (imm land 0xFFFF)))
+  | Crc { rd; rb; n; lsb; hi; poly; wide } ->
+      let width, pv = match List.assoc_opt poly env.cert.polys with Some x -> x | None -> unsup "CRC poly %d not in the certificate" poly in
+      if wide || width > 16 then
+        let acc = S.concat st.r.(rd) st.r.(rd + 1) in
+        let v = Sem.crc ~width ~poly:pv ~acc ~rb:st.r.(rb) ~n ~lsb ~hi in
+        ok (setr (setr st rd (S.extract v 31 16)) (rd + 1) (S.extract v 15 0))
+      else ok (setr st rd (Sem.crc ~width ~poly:pv ~acc:st.r.(rd) ~rb:st.r.(rb) ~n ~lsb ~hi))
+  | Ld { rd; off } -> ok (setr st rd (ld env st off))
+  | St { rd; off } -> ok { st with page = IM.add off st.r.(rd) st.page }
+  | Ldx { rd; ra; off } -> (
+      (* a data-page table (Barrel_layout.tables: offset from table_base) *)
+      let base = off - Jscompile.Barrel_layout.table_base in
+      match List.find_opt (fun (o, ws) -> base >= o && base < o + List.length ws) env.cert.tables with
+      | None -> unsup "LDX at %d: no table in the certificate" off
+      | Some (o, ws) ->
+          let words = Array.of_list (List.filteri (fun i _ -> i >= base - o) ws) in
+          let n = Array.length words in
+          let ix = st.r.(ra) in
+          (* past the table: the last (a mux's index past its cases) *)
+          let rec build i = if i = n - 1 then k16 words.(i) else S.ite (S.eq ix (k16 i)) (k16 words.(i)) (build (i + 1)) in
+          ok (setr st rd (build 0)))
+  | Stx _ -> unsup "STX"
+  | Push { ch; rd; pair } ->
+      let c = chan_id env ch in
+      let st =
+        if pair then emit (emit st (E.Push (c, [ S.zext (S.extract st.r.(rd) 7 0) 16 ]))) (E.Push (c, [ S.zext (S.extract st.r.(rd) 15 8) 16 ]))
+        else emit st (E.Push (c, [ st.r.(rd) ]))
+      in
+      ok st
+  | Pop { rd; ch; pair; nowait } ->
+      let c = chan_id env ch in
+      let take st =
+        let v, st = input st (Printf.sprintf "host[%d]" c) 16 in
+        let st = emit st (E.Pop (c, [ v ])) in
+        (* a pair: two words of a byte FIFO, the first in the low byte *)
+        let v, st =
+          if pair then (
+            let v2, st = input st (Printf.sprintf "host[%d]" c) 16 in
+            let st = emit st (E.Pop (c, [ v2 ])) in
+            (S.concat (S.extract v2 7 0) (S.extract v 7 0), st))
+          else (v, st)
+        in
+        let st = setr st rd v in
+        if nowait then { st with fl = { st.fl with p = S.fls } } else st
+      in
+      if not nowait then ok (take st)
+      else [ Either.Left (take (emit st (E.Avail (c, true)))); Either.Left { (setr (emit st (E.Avail (c, false))) rd (k16 0)) with fl = { st.fl with p = S.tru } } ]
+  | Chk { ch } ->
+      let c = env.chan_of (chan_id env ch) in
+      let d, st = sample st (Printf.sprintf "data:%d" c.chan_id) in
+      let r, st = sample st (Printf.sprintf "room:%d" c.chan_id) in
+      ok { st with fl = { st.fl with z = S.bnot d; c = r } }
+  | Out { p; r; n; f; msb } ->
+      if f.seg then unsup "OUT seg (a segment: pulse lines)";
+      let n = count st n in
+      put_word env p st { wn = n; wtx = wire_bits st.r.(r) n ~msb; wf = f }
+  | Outc { p; ch; n; f; msb } ->
+      let c = chan_id env ch in
+      let pt = port st p in
+      if pt.drop then ok (set_port st p { pt with drop = false })
+      else
+        let v, st = input st (Printf.sprintf "host[%d]" c) 16 in
+        let st = emit st (E.Pop (c, [ v ])) in
+        put_word env p st { wn = n; wtx = wire_bits v n ~msb; wf = f }
+  | At { p } ->
+      (* a delay segment: no slot; an item (the repeat stops) *)
+      let pt = port st p in
+      if pt.drop then ok (set_port st p { pt with drop = false }) else ok (set_port st p { pt with rep = None; idle = false })
+  | Drv { p; level } ->
+      let pt = port st p in
+      if pt.drop then ok (set_port st p { pt with drop = false })
+      else
+        let lvl = match level with 0 -> Protodsl.Ir.Low | 1 -> High | _ -> Released in
+        ok (emit (set_port st p { pt with rep = None; idle = false }) (E.Drive (pin_id env p, lvl)))
+  | In { r; p; n; al } ->
+      with_fire st [ p ] @@ fun st ->
+      let n = count st n in
+      let st, reads = take env p st in
+      let v, st = align st al reads n in
+      ok { (setr st r v) with fl = { st.fl with p = flags_ev (port st p) } }
+  | Inc { ch; p; n; al } ->
+      with_fire st [ p ] @@ fun st ->
+      let st, reads = take env p st in
+      let v, st = align st al reads n in
+      ok { (emit st (E.Push (chan_id env ch, [ v ]))) with fl = { st.fl with p = flags_ev (port st p) } }
+  | Pcfg { p; reg; b; _ } when B.is_cond_port p ->
+      (* a cond command: configuration (the image's records), SFLG, CLR *)
+      if reg = B.ca_sflg then
+        match b with
+        | I m ->
+            let sf = ref st.sflags in
+            for k = 0 to 7 do
+              if m land (1 lsl k) <> 0 then sf := IM.add k S.tru !sf;
+              if m land (1 lsl (8 + k)) <> 0 then sf := IM.add k S.fls !sf
+            done;
+            ok { st with sflags = !sf }
+        | R _ -> unsup "SFLG from a register"
+      else ok st
+  | Pcfg { p; reg; sub; b } ->
+      (* CFG while idle: a wait for every item of the port *)
+      let pt = port st p in
+      if pt.rep <> None && not !lenient then raise (Stuck_op (Printf.sprintf "PCFG p%d waits for the port's idle, but a repeating word is current (no STOP before)" p));
+      let st = if pt.rep <> None then set_port st p { pt with rep = None } else st in
+      with_fire st [ p ] @@ fun st ->
+      let pt = port st p in
+      let mode = if reg = 0 then (match b with I m -> Some m | R r -> S.to_int st.r.(r)) else pt.mode in
+      ignore sub;
+      ok (set_port st p { pt with mode })
+  | Pstat { r; p } when B.is_cond_port p ->
+      let k = p - 24 in
+      let lv, st = sample st (Printf.sprintf "cond%d" k) in
+      let fi, st = junk st "fired" 1 in
+      ok (setr st r (S.concat_list [ S.zero 10; fi; lv; S.zero 4 ]))
+  | Pstat { r; p } ->
+      with_fire st [ p ] @@ fun st ->
+      let pt = port st p in
+      let t, st = junk st "pstat" 3 in
+      let v = S.concat_list [ S.zero 8; S.fls; t; pt.lost; pt.mis; S.fls; S.fls ] in
+      ok (set_port (setr st r v) p { pt with lost = S.fls; mis = S.fls })
+  | Pabort { p } when B.is_cond_port p -> ok st
+  | Pabort { p } -> ok (set_port st p { (port st p) with res = []; rep = None; idle = true; drop = false })
+  | Cin { r; k; cnt } ->
+      if cnt then let v, st = junk st "count" 16 in ok (setr st r v)
+      else
+        let st = emit st (E.Wait (Printf.sprintf "cond%d" k, true)) in
+        let v, st = junk st "stamp" 16 in
+        ok { (setr st r v) with fl = { st.fl with p = S.fls } }
+  | Time { rd } -> let v, st = junk st "time" 16 in ok (setr st rd v)
+  | Sett _ | Addt _ -> ok st
+  | Rdp { rd; p } ->
+      let v, st = sample st (Printf.sprintf "pin%d" (pin_id env p)) in
+      ok (setr st rd (S.zext v 16))
+  | Evt { rd; src } ->
+      if is_port_event src then ok (setr st rd (S.zext (flags_ev (port st (src - 64))) 16))
+      else
+        let v, st = sample st (src_key env src) in
+        let v = if src >= 96 && src <= 115 then S.bnot v else v in
+        ok (setr st rd (S.zext v 16))
+  | B { cc; target } -> branch (Sem.cc st.fl cc) target
+  | Bi { kind; ra; imm; target } ->
+      let v = st.r.(ra) and i = k16 imm in
+      branch (match kind with Beq -> S.eq v i | Bne -> S.neq v i | Bltu -> S.ult v i) target
+  | Dbnz { ra; target } ->
+      let v = S.sub st.r.(ra) (k16 1) in
+      let st = setr st ra v in
+      let c = S.neq v (k16 0) in
+      (match S.to_bool c with
+      | Some true -> ok { st with pc = target }
+      | Some false -> ok st
+      | None -> [ Either.Left { st with pc = target; cond = c :: st.cond }; Either.Left { st with cond = S.bnot c :: st.cond } ])
+  | Jmp { target } -> ok { st with pc = target }
+  | Call { target } -> ok { st with pc = target; lr = Some st.pc }
+  | Ret -> (match st.lr with Some a -> ok { st with pc = a } | None -> unsup "RET without CALL")
+  | Done -> [ Either.Right Done ]
+  | Fail { e } -> [ Either.Right (Fail e) ]
+  | Wait { src0; src1; target } ->
+      with_fire st (all_ports st) @@ fun st ->
+      let t = B.src_t and none = B.src_none in
+      let next = st.pc in
+      let go st pc e = Either.Left { (emit st e) with pc } in
+      let key s = src_key env s in
+      (* a chain of chunks of one wait (a long timer): a firing in a later
+         chunk is the first chunk's (norm merges them) *)
+      let chained k = match st.evs with E.Wait (k', false) :: _ when k' = k -> true | _ -> false in
+      if src0 = t && src1 = none then [ go st next E.Hold ]
+      else if src0 = none && src1 = t then [ go st target E.Hold ]
+      else if src0 = t then
+        let k = key src1 in
+        (if chained k then [] else [ go st target (E.Wait (k, true)) ]) @ [ go st next (E.Wait (k, false)) ]
+      else if src1 = t then
+        let k = key src0 in
+        (if chained k then [] else [ go st next (E.Wait (k, true)) ]) @ [ go st target (E.Wait (k, false)) ]
+      else if src1 = none then [ go st next (E.Wait (key src0, true)) ]
+      else if src0 = none then [ go st target (E.Wait (key src1, true)) ]
+      else
+        let k = wait_key [ key src0; key src1 ] in
+        if target = next then [ go st next (E.Wait (k, true)) ] else [ go st next (E.Wait (k, true)); go st target (E.Wait (k, true)) ]
+  | On { entry; src; target } ->
+      let ons = Array.copy st.ons in
+      ons.(entry) <- Some (src, target);
+      ok { st with ons }
+  | Off { mask } ->
+      let ons = Array.mapi (fun e x -> if mask land (1 lsl e) <> 0 then None else x) st.ons in
+      ok { st with ons }
+
+let max_paths = ref 20000
+
+(* every path from [st] to a cut, an end, or a bound *)
+let explore env (st0 : st) : path list =
+  let out = ref [] and n = ref 0 in
+  let fin st f =
+    incr n;
+    out := { pc_cond = List.rev st.cond; evs = List.rev st.evs; fin = f; final = st } :: !out
+  in
+  let rec go st first =
+    if !n > !max_paths then fin st (Bound "paths")
+    else if (not first) && List.mem st.pc env.cuts then fin st (At st.pc)
+    else if st.fuel <= 0 then fin st (Bound "steps")
+    else if st.pc < 0 || st.pc >= Array.length env.ops then fin st (Unsup "off the end of the program")
+    else
+      match step env { st with fuel = st.fuel - 1 } with
+      | exception Unsup_op m -> fin st (Unsup (Printf.sprintf "%d %s: %s" st.pc (B.show env.ops.(st.pc)) m))
+      | exception Stuck_op m -> fin st (Stuck (Printf.sprintf "%d %s: %s" st.pc (B.show env.ops.(st.pc)) m))
+      | succ -> List.iter (function Either.Left s -> go s false | Either.Right f -> fin st f) succ
+  in
+  go st0 true;
+  List.rev !out
