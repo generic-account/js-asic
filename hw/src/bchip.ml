@@ -35,8 +35,14 @@
      0x3220 + p     pin p's driver, p < 15 (uio[0..7] = 0..7, uo[0..6] =
                     8..14; ui pins can't be driven): 0 its own port, 4 + k
                     clock net k (out and oe; a uo pin takes the level only,
-                    TT uo has no enable). Reset: 0 (own port). A uo port
-                    reads back what its pad drives, so also the clock.
+                    TT uo has no enable), 1 + j (j < 2) a shared clock:
+                    clock nets 2j and 2j + 1 merged, 3 all four: the one
+                    away from the idle level they last all agreed on
+                    (data ports clocking one pin in turn: jtag's tap and
+                    scan, qspi's spi tx, spi rx and quad; their words must
+                    not overlap; a group's unused nets repeat a used one).
+                    Reset: 0 (own port). A uo port reads back what its pad
+                    drives, so also the clock.
      0x4000 + 0x100 ch + j   channel ch's data window: even j = low byte of
                     the head word, odd j = high byte; a read of an odd byte
                     pops; a write of an even byte stages, of an odd byte
@@ -357,7 +363,27 @@ let create (i : _ I.t) : _ O.t =
   let ck_net f = List.map ck_src ~f:(fun s -> Barrel.pmux s (List.map po ~f) ~default:gnd) in
   let ck_o = ck_net (fun (o : _ Tp.O.t) -> o.ck_o)
   and ck_oe = ck_net (fun (o : _ Tp.O.t) -> o.ck_oe) in
-  (* each drivable pin's driver: 0 its own port, 4 + k clock net k *)
+  (* shared clock pins: a group of clock nets merged, nets 2j and 2j + 1
+     (pin driver 1 + j) or all four (3). Each net's port sits at its
+     clock's idle level (cpol, or released) outside its words, so at most
+     one of a group is away from the level they last all agreed on
+     (agree, one flop per group for the level and one for the enable,
+     constant while the lines take turns); the merged net is the one away
+     from it: agree ? AND : OR, written as AND | (OR & ~agree). No select,
+     no added latency, one input changing per cycle (hazard-free). *)
+  let merged x =
+    List.map [ [ 0; 1 ]; [ 2; 3 ]; [ 0; 1; 2; 3 ] ] ~f:(fun g ->
+      let x = List.map g ~f:(List.nth_exn x) in
+      let all_ = reduce ~f:( &: ) x
+      and any = reduce ~f:( |: ) x in
+      let agree = wire 1 in
+      agree <== r ~enable:(all_ |: ~:any) all_;
+      all_ |: (any &: ~:agree))
+  in
+  let ck_m = merged ck_o
+  and ck_moe = merged ck_oe in
+  (* each drivable pin's driver: 0 its own port, 4 + k clock net k, 1 + j
+     the shared clock of nets 2j and 2j + 1, 3 of all four *)
   let pin_drv = List.init drive_pins ~f:(fun p -> hreg (pin_drv_base + p) 3) in
   List.iteri po ~f:(fun p (o : _ Tp.O.t) ->
     let own_o, own_oe =
@@ -370,7 +396,8 @@ let create (i : _ I.t) : _ O.t =
       then (
         let s = List.nth_exn pin_drv p in
         let k = sel_bottom s 2 in
-        mux2 (msb s) (mux k ck_o) own_o, mux2 (msb s) (mux k ck_oe) own_oe)
+        let drv ck m own = mux2 (msb s) (mux k ck) (mux k (own :: m)) in
+        drv ck_o ck_m own_o, drv ck_oe ck_moe own_oe)
       else own_o, own_oe
     in
     List.nth_exn pin_out p <== out;

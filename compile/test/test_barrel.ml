@@ -59,6 +59,34 @@ let () =
       let g8 = List.find (fun (g : Barrel.group) -> g.g_name = "8 uart tx") combos in
       check "8 uart tx: one copy" (Barrel.program_bits isa g8 = Barrel.bits isa (Barrel.words (find "uart" "transmitter") isa)))
     [ Barrel.A; Barrel.B ];
+  (* shared clock pins (bchip pin drivers 1 + j, 3): jtag's TCK (uo0, chip
+     port 8) clocked by the tap (TMS, port 9) and scan (TDI, port 10)
+     ports, a pair; qspi's SCK by spi tx (io0), spi rx (io1) and quad
+     (lanes) ports, all four nets (the last repeated) *)
+  List.iter
+    (fun (b, want_ck, want_drv) ->
+      let p = List.assoc b All_boards.all in
+      let ir = Protodsl.Proto.ir p in
+      let members = List.filter (fun (i : Barrel.inst) -> i.board = b) insts in
+      let bi = Barrel_image.of_program ~board:b ir members in
+      check (Printf.sprintf "%s image fits (%s)" b (String.concat "; " bi.problems)) (bi.problems = []);
+      check (Printf.sprintf "%s clock nets" b) (bi.image.cknets = want_ck);
+      check (Printf.sprintf "%s pin drivers" b) (bi.image.pindrv = want_drv))
+    [ ("jtag", [ 9; 10 ], [ (8, 1) ]); ("qspi", [ 1; 4; 2; 2 ], [ (8, 3) ]) ];
+  (* the hand-over: the code waits for the peers (PCFG p, x127) of a shared
+     clock pin, and only there *)
+  List.iter
+    (fun (b, n, want) ->
+      match (find b n).lowered with
+      | Some r ->
+          let waits =
+            Array.to_list (Barrel_code.layout_a r.code).a_ops
+            |> List.filter_map (function Js_asic.Bisa.Pcfg { p; reg = 3; sub; _ } when sub = Js_asic.Tport.x_none -> Some p | _ -> None)
+            |> List.sort_uniq compare
+          in
+          check (Printf.sprintf "%s/%s: waits on ports [%s]" b n (String.concat "; " (List.map string_of_int waits))) (waits = want)
+      | None -> ())
+    [ ("jtag", "jtag_host", [ 9; 10 ]); ("qspi", "flash_reader", [ 1; 2; 4 ]); ("uart", "transmitter", []); ("spi_pair", "spi_target#1", []) ];
   if !fails > 0 then (
     Printf.printf "%d failures\n" !fails;
     exit 1)

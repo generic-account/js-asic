@@ -140,7 +140,8 @@ barrel 208,529 (6.71 ns); bchip 424,706 (7.00 ns). Rev 2 adds 75.9k:
 - ports: per-feature costs per class are in tport.ml §6. co is about
   0.3–0.4k per driving port; the table 3.6k per uio/lead port; hs 1.8k
   per port on uio, lead and ui; rnet 0.2k. The 4 clock nets and pin
-  drivers come to 10.3k.
+  drivers come to 10.3k; the shared-clock merge (pin drivers 1, 2, 3:
+  6 flops and a few gates) about 0.1k (round 2).
 
 The standalone tport numbers include a few tie cells for constant
 outputs; these disappear in the chip. Each port's gates are dllrq + and2

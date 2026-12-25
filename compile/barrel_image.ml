@@ -1,5 +1,5 @@
 (* The image builder: a board's (or combo's) compiled barrel instances
-   (barrel.ml) into the chip's program image (hw/src/bhost.ml, version 2),
+   (barrel.ml) into the chip's program image (hw/src/bhost.ml, version 3),
    with the check that it fits.
 
    One thread per instance, in the board's order. Code: one copy per
@@ -13,7 +13,9 @@
    watched pin, shared by the threads). Port numbers are chip ports already
    (one port per pin, Bisa.port_of_pin). Clock-out: each data port that
    drives a clock pin gets a clock net, and the clock pin's driver takes
-   it. Boot: a program after the threads' code that sets every port's
+   it; a clock pin two or more data ports clock in turn (jtag: tap, scan;
+   qspi: spi tx, spi rx, quad) takes a pair of clock nets or all four,
+   merged (a shared clock, bchip's pin driver 1 + j or 3). Boot: a program after the threads' code that sets every port's
    idle level (and clock-out's clock idle) before cycle 0. Data SRAM: the pages from word 0 (16-word pages, each thread
    ceil(page/16) of them, zeroed), then the LDX tables, then the channel
    rings (a FIFO of w <= 8 bits whose code moves pairs is packed: two
@@ -113,17 +115,9 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
         if k >= Js_asic.Bchip.nets then problem "chip nets %d > %d" (k + 1) Js_asic.Bchip.nets;
         k land 3
   in
-  (* clock nets (data ports driving a clock pin) and pin drivers *)
-  let cknets = ref [] and pindrv = ref [] in
-  let ck_of dp =
-    match List.find_index (( = ) dp) !cknets with
-    | Some k -> k
-    | None ->
-        cknets := !cknets @ [ dp ];
-        let k = List.length !cknets - 1 in
-        if k >= Js_asic.Bchip.ck_nets then problem "clock nets %d > %d" (k + 1) Js_asic.Bchip.ck_nets;
-        k land 3
-  in
+  (* clock nets (data ports driving a clock pin) and pin drivers: each
+     clock pin's data ports, collected over the threads, allocated after *)
+  let ckuse = ref [] (* (clock pin, its data ports, instance) *) in
   let boot = ref [] (* (port, mode idle bits, co ext) *) in
   let chans = ref [] (* chip ch, Ir.channel *) in
   let code = ref [] (* reversed blocks *) and pc = ref 0 in
@@ -215,19 +209,17 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
             in
             (* the thread's line k -> its chip ports (one port per pin) *)
             let ports = List.mapi (fun k (tx, rx, ck) -> (k, List.filter (fun p -> p >= 0) (List.sort_uniq compare (tx @ rx @ Option.to_list ck)))) lay.ports in
-            (* clock-out: the clock pin takes the data port's clock net. The
-               pin driver is loaded by the host, not switched by the
-               thread, so a clock pin that two lines' data ports clock
-               (JTAG's tap and scan, QSPI's spi and quad) is a problem. *)
+            (* clock-out: the clock pin takes the data port's clock net, or,
+               when several data ports clock it in turn (JTAG's tap and
+               scan, QSPI's spi and quad), a shared clock (allocated below) *)
             List.iter
               (fun (cp, dp) ->
                 if cp >= Js_asic.Bchip.drive_pins then problem "%s: clock pin %s cannot be driven" bi.name (Trace.pin_name (H.phys_of_port cp))
                 else
-                  let v = 4 + ck_of dp in
-                  match List.assoc_opt cp !pindrv with
-                  | Some v' when v' <> v -> problem "%s: clock pin %s driven by two ports" bi.name (Trace.pin_name (H.phys_of_port cp))
-                  | Some _ -> ()
-                  | None -> pindrv := !pindrv @ [ (cp, v) ])
+                  match List.find_opt (fun (c, _, _) -> c = cp) !ckuse with
+                  | Some (_, dps, _) when List.mem dp dps -> ()
+                  | Some (_, dps, n) -> ckuse := List.map (fun ((c, _, _) as u) -> if c = cp then (cp, dps @ [ dp ], n) else u) !ckuse
+                  | None -> ckuse := !ckuse @ [ (cp, [ dp ], bi.name) ])
               lay.co;
             List.iter (fun (p, m, x) -> if not (List.mem_assoc p !boot) then boot := !boot @ [ (p, (m, x)) ]) lay.boot;
             List.iter
@@ -241,6 +233,38 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
       members
   in
   let threads = List.filter_map Fun.id threads in
+  (* the clock nets: a shared clock pin of 3 or 4 data ports takes all 4
+     (pin driver 3; a missing one repeats the last), shared pins of 2 a
+     pair each (nets 0-1, 2-3: driver 1 + j), then the single ones *)
+  let cknets = ref [] and pindrv = ref [] in
+  let shared, single = List.partition (fun (_, dps, _) -> List.length dps > 1) !ckuse in
+  let wide, pairs = List.partition (fun (_, dps, _) -> List.length dps > 2) shared in
+  let nck = Js_asic.Bchip.ck_nets in
+  (match wide with
+  | [] -> ()
+  | (cp, dps, name) :: rest ->
+      if List.length dps > nck then problem "%s: clock pin %s driven by %d ports (a shared clock takes %d)" name (Trace.pin_name (H.phys_of_port cp)) (List.length dps) nck
+      else if rest <> [] || pairs <> [] || single <> [] then problem "%s: a clock pin of %d ports takes all %d clock nets" name (List.length dps) nck
+      else (
+        cknets := List.init nck (fun k -> List.nth dps (min k (List.length dps - 1)));
+        pindrv := [ (cp, 3) ]));
+  if wide = [] then
+    List.iteri
+      (fun j (cp, dps, name) ->
+        if j < nck / 2 then (
+          cknets := !cknets @ dps;
+          pindrv := !pindrv @ [ (cp, 1 + j) ])
+        else problem "%s: shared clock pins %d > %d" name (j + 1) (nck / 2))
+      pairs;
+  List.iter
+    (fun (cp, dps, _) ->
+      let k = List.length !cknets in
+      if wide <> [] then ()
+      else if k >= Js_asic.Bchip.ck_nets then problem "clock nets %d > %d" (k + 1) Js_asic.Bchip.ck_nets
+      else (
+        cknets := !cknets @ dps;
+        pindrv := !pindrv @ [ (cp, 4 + k) ]))
+    single;
   if !next_ch > max_chans then problem "channels %d > %d" !next_ch max_chans;
   if !watches > 0 then gap "watch slots: %d named by condition, no configuration emitted" !watches;
   (* the boot program: each port's idle (mode idle bits; clock-out's ext

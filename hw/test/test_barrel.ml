@@ -564,6 +564,127 @@ let%expect_test "clocked_by receive (SPI target, mode 0) from pins: ui0 sck, ui1
   [%expect {| received 3: 00c3 005e 00a5; status 50 |}]
 ;;
 
+(* A shared clock pin (bchip's pin driver 1 + j / 3): uio1 and uio2 are
+   two lines' data ports, each with clock out (x1 co, cpha 0), on clock
+   nets 0 and 1; uio0's driver merges them. One thread sends a 4-bit word
+   on uio1 at T, then on uio2, then on uio1 again, back to back (each
+   word's T the previous one's end): at each hand-over the old port's
+   clock returns to cpol in the same cycle the new one's bit starts, so
+   the pin must show one clock of 12 cycles with no extra edge or pulse.
+   uio3 and uio4 show the two clock nets alone (drivers 4, 5). Driver 3
+   (all four nets, nets 2 and 3 repeating port 2) gives the same, and so
+   does an open-drain clock (cod: the enable carries it). Before the third
+   word the thread waits for uio1 to be idle (a PCFG): AT is for an idle
+   port. *)
+let shared_clock ?(cod = false) ~cpol ~drv () =
+  let t = create () in
+  let a = 4
+  and b = 4
+  and n = 4 in
+  let w = n * (a + b) in
+  write t 0x3210 [ 1; 2; 2; 2 ];
+  write t 0x3220 [ drv; 0; 0; 4; 5 ];
+  let cfg pt =
+    [ A.pcfgi pt P.r_a a
+    ; A.pcfgi pt P.r_b b
+    ; A.pcfgi pt P.r_mode (mode_bits [ P.m_idle_drv ])
+    ; A.pcfgi ~sub:P.x_ck pt 3 (1 lor (cpol lsl 1) lor if cod then 8 else 0) (* co, cpol, cod *)
+    ; A.pabort pt
+    ]
+  in
+  let prog =
+    cfg 1
+    @ cfg 2
+    @ A.
+        [ ldi 2 0b1011
+        ; ldi 3 0b0110
+        ; time 0
+        ; addi 0 0 200
+        ; st 0 0
+        ; sett 0
+        ; at 1
+        ; out ~f:(fl ~tx:true ~last:true ()) 1 2 n
+        ; addi 0 0 w
+        ; sett 0
+        ; at 2
+        ; out ~f:(fl ~tx:true ~last:true ()) 2 3 n
+        ; pcfgi 1 P.r_a a (* blocks while busy: AT is for an idle port *)
+        ; addi 0 0 w
+        ; sett 0
+        ; at 1
+        ; out ~f:(fl ~tx:true ~last:true ()) 1 3 n
+        ; done_
+        ]
+  in
+  load t ~org:0 prog;
+  page t 0 1;
+  slots t [ 0; 0; 0; 0; 0; 0; 0; 0 ] (* every port op written well before its T *);
+  start t 0 0;
+  ignore (wait_done t 0 : int);
+  run t 200;
+  let c_t = cycle_of t (List.hd_exn (mem t 16 1)) in
+  (* the clock: cpol, then per bit a cycles cpol and b cycles ~cpol, for 3
+     words back to back from T *)
+  let ck ~words c =
+    let d = c - c_t in
+    let wk = if d < 0 then -1 else d / w in
+    if d < 0 || not (List.mem words wk ~equal:Int.equal) then cpol else if d % (a + b) < a then cpol else 1 - cpol
+  in
+  let lo = c_t - 60
+  and hi = c_t + (3 * w) + 60 in
+  if cod
+  then (
+    (* open drain: low while driven, released (oe 0) for high *)
+    check_pin t ~name:"shared clock uio0 (oe)" ~what:oe_at ~bit:0 ~c0:c_t ~lo ~hi (fun c -> 1 - ck ~words:[ 0; 1; 2 ] c);
+    check_pin t ~name:"uio0 level" ~bit:0 ~c0:c_t ~lo ~hi (fun _ -> 0))
+  else (
+    check_pin t ~name:"shared clock uio0" ~bit:0 ~c0:c_t ~lo ~hi (ck ~words:[ 0; 1; 2 ]);
+    check_pin t ~name:"uio0 oe" ~what:oe_at ~bit:0 ~c0:c_t ~lo ~hi (fun _ -> 1));
+  let what = if cod then fun t ~bit c -> 1 - oe_at t ~bit c else pin_at in
+  check_pin t ~what ~name:"net 0 alone (uio3)" ~bit:3 ~c0:c_t ~lo ~hi (ck ~words:[ 0; 2 ]);
+  check_pin t ~what ~name:"net 1 alone (uio4)" ~bit:4 ~c0:c_t ~lo ~hi (ck ~words:[ 1 ]);
+  if not cod then Stdio.printf "uio0 edges from T: %s\n" (edges t ~bit:0 ~c0:c_t ~lo ~hi)
+;;
+
+let%expect_test "shared clock pin: two ports clock uio0 in turn, back to back" =
+  List.iter [ 0, 1; 1, 1; 0, 3; 1, 3 ] ~f:(fun (cpol, drv) ->
+    Stdio.printf "cpol %d, driver %d\n" cpol drv;
+    shared_clock ~cpol ~drv ());
+  Stdio.printf "open-drain clock (cod), cpol 1, driver 1\n";
+  shared_clock ~cod:true ~cpol:1 ~drv:1 ();
+  [%expect {|
+    cpol 0, driver 1
+    shared clock uio0 exact, cycles T-60..T+155
+    uio0 oe exact, cycles T-60..T+155
+    net 0 alone (uio3) exact, cycles T-60..T+155
+    net 1 alone (uio4) exact, cycles T-60..T+155
+    uio0 edges from T: +4 +8 +12 +16 +20 +24 +28 +32 +36 +40 +44 +48 +52 +56 +60 +64 +68 +72 +76 +80 +84 +88 +92 +96
+    cpol 1, driver 1
+    shared clock uio0 exact, cycles T-60..T+155
+    uio0 oe exact, cycles T-60..T+155
+    net 0 alone (uio3) exact, cycles T-60..T+155
+    net 1 alone (uio4) exact, cycles T-60..T+155
+    uio0 edges from T: +4 +8 +12 +16 +20 +24 +28 +32 +36 +40 +44 +48 +52 +56 +60 +64 +68 +72 +76 +80 +84 +88 +92 +96
+    cpol 0, driver 3
+    shared clock uio0 exact, cycles T-60..T+155
+    uio0 oe exact, cycles T-60..T+155
+    net 0 alone (uio3) exact, cycles T-60..T+155
+    net 1 alone (uio4) exact, cycles T-60..T+155
+    uio0 edges from T: +4 +8 +12 +16 +20 +24 +28 +32 +36 +40 +44 +48 +52 +56 +60 +64 +68 +72 +76 +80 +84 +88 +92 +96
+    cpol 1, driver 3
+    shared clock uio0 exact, cycles T-60..T+155
+    uio0 oe exact, cycles T-60..T+155
+    net 0 alone (uio3) exact, cycles T-60..T+155
+    net 1 alone (uio4) exact, cycles T-60..T+155
+    uio0 edges from T: +4 +8 +12 +16 +20 +24 +28 +32 +36 +40 +44 +48 +52 +56 +60 +64 +68 +72 +76 +80 +84 +88 +92 +96
+    open-drain clock (cod), cpol 1, driver 1
+    shared clock uio0 (oe) exact, cycles T-60..T+155
+    uio0 level exact, cycles T-60..T+155
+    net 0 alone (uio3) exact, cycles T-60..T+155
+    net 1 alone (uio4) exact, cycles T-60..T+155
+    |}]
+;;
+
 (* An item that sees txr in X can find txr = 0 in W: a keep word reaches
    its last bit in between (here: A, 2 bits with readback, read a after
    its start; the thread's next OUT is in X 7 cycles after A's W). The

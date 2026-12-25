@@ -58,7 +58,7 @@ version; readers reject a version they do not know.
 | IR | `dsl/src/ir.ml` | `Ir.version` 1 | interpreter, checker, both compilers, image builder, trace tolerances |
 | ISA encoding (A, B) | `hw/src/bisa.ml` | `Bisa.version` 1 (ISA A rev 2) | compiler (`compile/barrel_*`), image, ISA interpreter (`compile/barrel_check.ml`), the RTL decoder (`hw/src/bdecode.ml`) |
 | port interface | `hw/src/tport.ml` (spec §1-6) | `Tport.version` 1 | barrel.ml's W stage, bchip, the compiler's port model |
-| program image + host protocol | `hw/src/bhost.ml` | `Bhost.version` 2 | image builder (writer), e2e (reader, host), a board host driver |
+| program image + host protocol | `hw/src/bhost.ml` | `Bhost.version` 3 | image builder (writer), e2e (reader, host), a board host driver |
 | trace format + comparator | `dsl/src/trace.ml` | `Trace.version` 1 | e2e (interpreter and RTL sides), `compile/barrel_trace.ml` (ISA interpreter, untimed) |
 
 **Image** (`.img`, text): program words from address 0, data SRAM
@@ -164,9 +164,10 @@ SRAMs, 65.9% core use, longest path 7.87 ns.
     pixels for 51), dshot, dshot_bidir and the uart_proxy receiver
     (overrun) run late.
 - Images that do not fit: slots > 8 (biss, can, mdio, sd, swd), the
-  program or data SRAM (lin, dmx512, hdlc, probe_and_can), and a clock
-  pin that two lines' data ports clock (jtag: tap and scan; qspi: spi and
-  quad), which the host-loaded pin driver cannot switch.
+  program or data SRAM (lin, dmx512, hdlc, probe_and_can). A clock pin
+  that several data ports clock in turn (jtag: tap and scan; qspi: spi
+  tx, spi rx and quad) fits since round 2: bchip's shared-clock pin
+  drivers (1 + j: clock nets 2j and 2j + 1 merged; 3: all four).
 - Image gaps: **copies** (bchip has no copy path) and **watch slots**.
 - The chip has 8 channels, and one code copy per instance with channels.
   Most combos therefore overflow the channels and the program SRAM (see
