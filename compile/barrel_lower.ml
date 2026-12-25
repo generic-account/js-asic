@@ -4404,7 +4404,20 @@ and step1 st (n : node) =
           (match src with
           | s when s >= 120 || (s >= 84 && s < 88) || (s >= 116 && s < 120) ->
               let k = if s >= 120 then s - 120 else if s < 88 then s - 84 else s - 112 in
-              clr_fired st k;
+              (* r3-b1: a cut drops every pending ~on (the reference's
+                 after_cut): the handler clears the fired bits of all the
+                 machine's ~on entries, not only its own (ons: a and b
+                 rising together, A ran and then B cut it) *)
+              let mask =
+                List.fold_left
+                  (fun m (_, _, _, s, _) ->
+                    if s >= 120 || (s >= 84 && s < 88) || (s >= 116 && s < 120) then
+                      m lor (1 lsl (if s >= 120 then s - 120 else if s < 88 then s - 84 else s - 112))
+                    else m)
+                  (1 lsl k) handlers
+              in
+              emit st (Pcfg { p = B.cond_port 0; reg = B.ca_clr; sub = 0; b = I mask });
+              (* /r3-b1 *)
               emit st (On { entry; src = B.src_fired k; target = h })
           | _ -> () (* a channel's: fires once, as before *));
           List.iter (fun p -> emit st (Pabort { p })) ports;

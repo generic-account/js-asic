@@ -78,6 +78,25 @@ module Edges = struct
   let%program board = chip [ place p [ a => ui 0 ] ]
 end
 
+(* r3-b1: two ~ons: a cut drops every pending one (the reference's
+   after_cut), so each handler clears both fired bits *)
+module Two_ons = struct
+  open Protodsl.Proto
+
+  let%pin a = input and b = input and o = output
+
+  type state = Idle | A | B
+
+  let%transaction t =
+    [ machine Idle ~on:[ (is a high, A); (is b high, B) ] (function
+        | Idle -> [ hold (cycles 100); goto Idle ]
+        | A -> [ drive o high; goto Idle ]
+        | B -> [ drive o low; goto Idle ]) ]
+
+  let%process p = [ t ]
+  let%program board = chip [ place p [ a => ui 0; b => ui 1; o => uo 0 ] ]
+end
+
 let one_inst name p = match Barrel.compile_program name (Protodsl.Proto.ir p) with [ i ] -> i | _ -> failwith name
 
 let fails = ref 0
@@ -228,6 +247,13 @@ let () =
       in
       check "edges: the falls wait's CLR right after the rises WAIT" (after_wait r.unopt)
   | None -> check "edges: compiles" false);
+  (match (one_inst "two_ons" Two_ons.board).lowered with
+  | Some r ->
+      (* the handlers' CLRs: a mask of more than one entry each *)
+      let clrs = List.filter_map (function Barrel_code.Op (Js_asic.Bisa.Pcfg { p; reg; b = I m; _ }) when Js_asic.Bisa.is_cond_port p && reg = Js_asic.Bisa.ca_clr -> Some m | _ -> None) r.unopt in
+      let pops = List.filter (fun m -> m land (m - 1) <> 0) clrs in
+      check (Printf.sprintf "two_ons: both handlers clear both fired bits (CLRs %s)" (String.concat " " (List.map string_of_int clrs))) (List.length pops = 2)
+  | None -> check "two_ons: compiles" false);
   (* r3-b1: a promoted var word's host home is a page word (its shadow,
      stored before each DONE), and a fired bit's CLR comes before the
      plain work after the op it waits behind (no ALU, LD, ST, TIME op
