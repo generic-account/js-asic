@@ -1,10 +1,12 @@
 (* Program image and host protocol of the barrel chip (bchip.ml).
-   Interface version [version] = 5 (2: ISA A rev 2's port per pin: the
+   Interface version [version] = 6 (2: ISA A rev 2's port per pin: the
    port binding is the thread line -> chip ports map; clock nets, pin
    drivers and the boot program. 3: pin drivers 1 + j, the shared clock of
    clock nets 2j and 2j + 1, and 3, of all four; 4: each entry's first
    start, its pre-run and its ready cycle; 5: the condition unit's entries
-   replace the nets, ISA A rev 3 (Bisa 3), cond ctl's tick select). The
+   replace the nets, ISA A rev 3 (Bisa 3), cond ctl's tick select; 6: go
+   first clears the condition unit's counts and fired bits; the boot
+   leaves thread 0 idle). The
    owner of both: this file. Writers:
    compile/barrel_image.ml (jsc -target barrel-a -emit DIR). Readers: the
    e2e harness (e2e/), a board-side host driver.
@@ -101,7 +103,12 @@
                  poll its status until done; then an empty slot table and
                  go, and wait for it to apply (a slot-0 cycle). The ports
                  now sit at their lines' idle levels; the boot is over
-                 before cycle 0 (the go below)     start       0x3010 + 4t <- PC low, 0x3011 + 4t <- PC high: thread t
+                 before cycle 0 (the go below). Then thread 0 is started
+                 and stopped ([unboot_ops]; version 6): no thread issues
+                 under the empty table, and its status reads idle again,
+                 not the boot's done (an instance on thread 0 that is
+                 never started reads idle, as in the interpreter)
+     start       0x3010 + 4t <- PC low, 0x3011 + 4t <- PC high: thread t
                  runs from PC (sets running, clears done / failed / ~on;
                  keeps its registers, flags and T)
      first       for each thread started before go, after every host call
@@ -117,7 +124,17 @@
                  the next slot-0 cycle. Threads started while the table is
                  empty do not issue, so start-all-then-go starts every thread
                  in the same cycle: the loader's order is load, boot,
-                 params / pushes / start ..., first, go.
+                 params / pushes / start ..., first, go. Before the
+                 table, go clears every cond entry's fired bit and count
+                 (CLR 0xFFFF at 0x32C0, [clear_conds_ops]; version 6):
+                 the condition unit counts from the cycles before go
+                 otherwise (the load, the boot, the first starts), and a
+                 [stable] whose pin held its level there (a clock that
+                 starts with the board: i2s's clock_stopped) has already
+                 fired when its thread arms it. The interpreter's
+                 [stable]s count from its cycle 0, when its processes
+                 start; the chip's from go (the board's ready cycle
+                 earlier).
      ready       a board's ready cycle: the largest [ready] of the threads
                  started before go. A bench must not drive a line its
                  receiver must see before it (the e2e holds the bench's
@@ -142,12 +159,12 @@
    Times: a frame of n bytes takes 8 n + 3 SPI clocks + framing; the
    harness runs SPI at 4 chip cycles per clock (15 MHz at 60 MHz).
 
-   ==== 3. Gaps (version 5) ====
+   ==== 3. Gaps (version 6) ====
    The image records what the compiler gives; the builder adds a gap line
    for what the chip cannot take yet:
    - copies (Ir.copy): bchip has no copy path. *)
 
-let version = 5
+let version = 6
 
 (* ---------------- Image ---------------- *)
 
@@ -352,10 +369,16 @@ let load_ops img =
 let start_ops ~tid ~pc = [ Write (thread_addr tid, [ pc land 255; (pc lsr 8) land 255 ]) ]
 let stop_ops ~tid = [ Write (thread_addr tid + 2, [ 0 ]) ]
 
+(* section 2, boot: thread 0's status back to idle (start clears done) *)
+let unboot_ops ~pc = start_ops ~tid:0 ~pc @ stop_ops ~tid:0
+
 let go_ops table =
   let nib e = if e < 0 then 0 else 8 lor e in
   let bytes = List.init 4 (fun k -> nib table.(2 * k) lor (nib table.((2 * k) + 1) lsl 4)) in
   [ Write (slots_addr, bytes); Write (commit_addr, [ 1 ]) ]
+
+(* section 2, go: every entry's fired bit (wd[7:0]) and count (wd[15:8]) *)
+let clear_conds_ops = [ Write (cond_clr_addr, le16 0xffff) ]
 
 let status_ops ~tid = [ Read (thread_addr tid, 2) ]
 
