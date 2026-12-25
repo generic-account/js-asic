@@ -216,10 +216,20 @@ SRAMs, 65.9% core use, longest path 7.87 ns.
     pixels for 51), dshot, dshot_bidir and the uart_proxy receiver
     (overrun) run late. The compiler and the checker now charge that
     work (the junction check, docs/studies/barrel-checker.md) and report
-    those instances "slots > 8 (between transfers)": the PCFG of a
-    pulse or run-time line inside the loop, a send's trailing DRV and a
-    receive's restart need lowering changes, not slots. Their images
-    still build at their transfers' own slots, with an image gap.
+    those instances "slots > 8 (between transfers)". Round 3 (item A)
+    changed the lowering: a machine pins pulse, pulse-table and
+    run-time-period lines (params only) and configures them once at its
+    start; a pulse send ends on its last segment marked last (no
+    trailing DRV taking the item ahead); a machine's same-size plain
+    receives keep their RX item armed across passes; a send's start
+    delay (ADDT, AT) is kept only where the timing model needs it and
+    never on a send that may follow a transfer on its port; an open
+    repeating RX word is stopped before a goto, wait, hold and DONE (TV
+    bug A). uart transmitter and receiver, uart_proxy receiver and sent
+    now take 1 slot, ws2812 2; dshot and dshot_bidir still report
+    "between transfers" (the hold after a frame, timed from its ADDT
+    before the frame's end), and spi_target (its 8-bit receive on their
+    clock re-armed each pass, not an armed shape).
 - Images that do not fit: slots > 8 (biss, can, mdio, sd, swd), the
   program or data SRAM (lin, dmx512, hdlc, probe_and_can). A clock pin
   that several data ports clock in turn (jtag: tap and scan; qspi: spi
