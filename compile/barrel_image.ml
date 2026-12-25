@@ -16,7 +16,10 @@
    it; a clock pin two or more data ports clock in turn (jtag: tap, scan;
    qspi: spi tx, spi rx, quad) takes a pair of clock nets or all four,
    merged (a shared clock, bchip's pin driver 1 + j or 3). Boot: a program after the threads' code that sets every port's
-   idle level (and clock-out's clock idle) before cycle 0. Data SRAM: the pages from word 0 (16-word pages, each thread
+   idle level (and clock-out's clock idle) before cycle 0. First start
+   (Bhost "first"): per entry PC a pre-run (its line setup, run before go)
+   and a ready copy after the code and the boot, and per thread entry its
+   ready cycle (section below). Data SRAM: the pages from word 0 (16-word pages, each thread
    ceil(page/16) of them, zeroed), then the LDX tables, then the channel
    rings (a FIFO of w <= 8 bits whose code moves pairs is packed: two
    values a ring word; otherwise one value per 16 bits of w). Slot table:
@@ -32,6 +35,7 @@ module B = Js_asic.Bisa
 module H = Js_asic.Bhost
 module L = Barrel_lower
 module Lay = Barrel_layout
+module R = Protodsl.Barrel_model
 
 type built = { image : H.image; problems : string list; words : int; data_words : int; slots_used : int }
 
@@ -107,6 +111,126 @@ let slot_gaps_ok tbl (t, k) =
 let chan_src s = if s >= 24 && s < 32 then Some (s - 24, 24) else if s >= 56 && s < 64 then Some (s - 56, 56) else None
 let pm_ck = Barrel_lower.Pm.ck
 let x_rnet = Barrel_lower.Pm.x_rnet
+
+(* ---------------- First start: pre-run and ready cycle ---------------- *)
+
+(* A thread started before go (Bhost section 2 "first") runs its entry's
+   line setup before cycle 0. From the entry, the segment: the ops up to
+   the first that is not one of PCFG, LD, LDX, LDI, ALU, NOP (movable) or
+   POP, PUSH, CHK, TIME, SFLG, ADDT, SETT, a WAIT for T alone (kept: they
+   run after go, in order). Of the movable
+   ones, those that read nothing a kept op before them writes, and write
+   nothing a kept op before them reads or writes, flags included, go to
+   the pre-run (P ops then DONE); every read must see the same writer and
+   every register and the flags end with the same one as in the entry's
+   order. The kept ones stay for after go: the ready copy (the kept ops,
+   then a JMP to the segment's end), or none when the pre-run is the
+   segment's head (ready_pc = entry + |P|). A PCFG is safe before go: the
+   boot stopped every port, none is running, so it neither blocks nor
+   moves a pin. *)
+let movable (o : B.op) = match o with Pcfg _ | Ld _ | Ldx _ | Ldi _ | Alu _ | Nop -> true | _ -> false
+let keepable (o : B.op) =
+  match o with
+  | Pop _ | Push _ | Chk _ | Time _ | Sflg _ | Addt _ | Sett _ -> true
+  (* a wait for T (a hold): no branch, no port it could see configured *)
+  | Wait { src0; src1; _ } -> (src0 = B.src_t || src0 = B.src_always) && src1 = B.src_none
+  | _ -> false
+
+(* resources: registers 0..7, the flags 8 *)
+let reads (o : B.op) = let e = B.effects o in e.r @ if e.rf then [ 8 ] else []
+let writes (o : B.op) = let e = B.effects o in e.w @ if e.wf then [ 8 ] else []
+
+(* [order]: indexes into [seg]; per op its reads' writers (-1: the entry's),
+   and each resource's last writer *)
+let producers (seg : B.op array) order =
+  let last = Array.make 9 (-1) in
+  let rd = Array.make (Array.length seg) [] in
+  List.iter
+    (fun i ->
+      rd.(i) <- List.map (fun x -> (x, last.(x))) (reads seg.(i));
+      List.iter (fun x -> last.(x) <- i) (writes seg.(i)))
+    order;
+  (rd, last)
+
+let split_setup (seg : B.op array) =
+  let n = Array.length seg in
+  let all = List.init n Fun.id in
+  let want_rd, want_last = producers seg all in
+  let rec fix p =
+    let order = List.filter (fun i -> List.mem i p) all @ List.filter (fun i -> not (List.mem i p)) all in
+    let rd, last = producers seg order in
+    (* a culprit: an op of P whose move changes what some op reads or a
+       resource's last writer *)
+    let culprit =
+      List.find_map
+        (fun i ->
+          if rd.(i) = want_rd.(i) then None
+          else if List.mem i p then Some i
+          else
+            (* a kept op now sees a P op after it: that op stays *)
+            List.find_map (fun (x, w) -> if w <> List.assoc x want_rd.(i) && List.mem w p then Some w else None) rd.(i))
+        all
+    in
+    let culprit =
+      match culprit with
+      | Some _ -> culprit
+      | None -> List.find_map (fun x -> if last.(x) <> want_last.(x) && List.mem last.(x) p then Some last.(x) else None) (List.init 9 Fun.id)
+    in
+    match culprit with Some c -> fix (List.filter (( <> ) c) p) | None -> p
+  in
+  fix (List.filter (fun i -> movable seg.(i)) all)
+
+(* the segment from [pc]: (its ops, the pre-run's indexes) *)
+let max_seg = 64
+
+let setup_segment (prog : B.op array) pc =
+  let rec go i = if i < Array.length prog && i - pc < max_seg && (movable prog.(i) || keepable prog.(i)) then go (i + 1) else i in
+  let e = go pc in
+  let seg = Array.sub prog pc (e - pc) in
+  (seg, split_setup seg)
+
+(* what a thread's timing starts from: its first port item (OUT, IN, AT,
+   DRV, OUTC, INC), WAIT, or timer op (ADDT, SETT, TIME: a hold counts
+   from there) *)
+let first_item (o : B.op) = match o with Out _ | In _ | At _ | Drv _ | Outc _ | Inc _ | Wait _ | Addt _ | Sett _ | Time _ -> true | _ -> false
+
+(* The cycles from go's slot-0 cycle (cycle 0 of the slot table) to the
+   first item's reaching its port, from [pc], for a thread with [k] slots
+   whose first slot table entry is [first]: its first op is in X at
+   [first] + 1, each later one at the issue rule of variant A (exact for A
+   at 1, 2, 4, 8 slots; B and C issue sooner: an upper bound), along every
+   path (both ways of a branch, JMP and CALL followed, [max_seg] ops at
+   most a path; the latest), then the pipe. *)
+let ready_cycles ?(first = 0) (prog : B.op array) pc k =
+  let best = ref 0 and steps = ref 0 in
+  let rec walk pc st n =
+    incr steps;
+    let at = if pc >= 0 && pc < Array.length prog && !steps < 4096 then Some prog.(pc) else None in
+    match at with
+    | None -> best := max !best (R.issue_now st)
+    | Some o ->
+        let st = { st with R.last = st.R.last } in
+        let f = Barrel_time.facts o in
+        let t =
+          if n = 0 then (
+            st.R.base <- first + 1;
+            st.R.last <- [ (first + 1, f) ];
+            first + 1)
+          else R.issue st f
+        in
+        if first_item o || n >= max_seg then best := max !best t
+        else (
+          match o with
+          | Jmp { target } | Call { target } -> walk target st (n + 1)
+          | B { cc = Always; target } -> walk target st (n + 1)
+          | B { target; _ } | Bi { target; _ } | Dbnz { target; _ } ->
+              walk target { st with R.last = st.R.last } (n + 1);
+              walk (pc + 1) st (n + 1)
+          | Ret | Done | Fail _ -> best := max !best t
+          | _ -> walk (pc + 1) st (n + 1))
+  in
+  walk pc (R.issue_start R.A k) 0;
+  !best + R.pipe
 
 let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy list) =
   let problems = ref [] and gaps = ref [] in
@@ -350,6 +474,43 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
   if !next > data_words then problem "data SRAM %d words > %d (pages %d, tables %d, rings %d)" !next data_words tables_at !table_words (!next - tables_at - !table_words);
   (* the LDX offsets, now that the table region is placed *)
   List.iter (fun (k, off) -> match prog.(k) with Ldx x -> prog.(k) <- Ldx { x with off = tables_at + off } | _ -> ()) !table_fix;
+  (* each entry's first start: its pre-run and ready copy after the code
+     (one per entry PC; dropped, whole, if they do not fit) *)
+  let extra = ref [] and at = ref (Array.length prog) in
+  let add ops =
+    let pc = !at in
+    extra := !extra @ ops;
+    at := !at + List.length ops;
+    pc
+  in
+  let split = Hashtbl.create 8 in
+  List.iter
+    (fun (_, _, _, _, entries, _, _, _) ->
+      List.iter
+        (fun (_, pc) ->
+          if not (Hashtbl.mem split pc) then
+            let seg, p = setup_segment prog pc in
+            let n = Array.length seg in
+            let f =
+              if p = [] then (None, pc)
+              else
+                let pre = add (List.map (fun i -> seg.(i)) p @ [ B.Done ]) in
+                let kept = List.filter (fun i -> not (List.mem i p)) (List.init n Fun.id) in
+                if kept = List.init (List.length kept) (fun j -> List.length p + j) then (Some pre, pc + List.length p)
+                else (Some pre, add (List.map (fun i -> seg.(i)) kept @ [ B.Jmp { target = pc + n } ]))
+            in
+            Hashtbl.replace split pc f)
+        entries)
+    threads;
+  let fits = Array.length prog + List.length !extra <= prog_words in
+  let prog = if fits then Array.append prog (Array.of_list !extra) else prog in
+  (* the slot table (as below): each thread's first entry *)
+  let table = slot_table (List.map (fun (tid, _, _, _, _, _, _, slots) -> (tid, slots)) threads) in
+  let first_slot tid = match List.find_opt (fun i -> table.(i) = tid) (List.init 8 Fun.id) with Some i -> i | None -> 0 in
+  let first_of tid pc slots =
+    let pre, ready_pc = match Hashtbl.find_opt split pc with Some f when fits -> f | _ -> (None, pc) in
+    { H.pre; ready_pc; ready = ready_cycles ~first:(first_slot tid) prog ready_pc slots }
+  in
   let words =
     Array.mapi
       (fun k o ->
@@ -375,7 +536,8 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
             rings
         in
         ignore ii;
-        { H.tid; inst = bi.name; process = bi.process; page; t_slots = slots; entries; regs; fifos; ports })
+        let firsts = List.map (fun (n, pc) -> (n, first_of tid pc slots)) entries in
+        { H.tid; inst = bi.name; process = bi.process; page; t_slots = slots; entries; firsts; regs; fifos; ports })
       threads
   in
   let want = List.map (fun (t : H.thread) -> (t.tid, t.t_slots)) threads_img in

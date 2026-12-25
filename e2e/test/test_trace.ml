@@ -36,6 +36,12 @@ let () =
   | None -> check "edge off by 5 found" false);
   (match T.compare ~tol (tr a) (tr (frame 10)) with Some d -> check ("missing frame: " ^ T.show_div d) (d.index = 4) | None -> check "missing frame found" false);
   check "start too late" (not (same a (frame 200 @ frame 500)));
+  (* the RTL's cycle 0 is its ready cycle: what it did before is stamped
+     negative; its idle level then is the initial state, and a change
+     before 0 counts at 0 *)
+  check "idle level before the ready cycle is the initial state" (same ([ pin 0 8 true ] @ a) ([ pin (-80) 8 true ] @ a));
+  check "a first change before the ready cycle counts at 0" (same ([ pin 0 8 true ] @ a) ([ pin (-80) 8 true ] @ frame (-5) @ frame 285));
+  check "after the ready cycle, a late start still fails" (not (same ([ pin 0 8 true ] @ a) ([ pin (-80) 8 true ] @ frame 200 @ frame 500)));
   check "host pops equal" (same [ host 5 "pop" "5a" ] [ host 900 "pop" "5a" ]);
   check "host pop differs" (not (same [ host 5 "pop" "5a" ] [ host 900 "pop" "5b" ]));
   check "a fault fails" (not (same a (a @ [ T.Fault { t = 3; what = "port 8 underrun" } ])));

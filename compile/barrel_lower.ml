@@ -3293,7 +3293,8 @@ let runtime_period (l : line) =
    clock-out) the clock port's, with the clock word. *)
 let line_conf st (l : line) ~recv ~chars ~readback =
   let pin = line_pin l ~recv in
-  let drives = match l.tx with Some t -> t.pin_id = pin.pin_id | None -> false in
+  (* the tx pin, or (lanes) its lead lane *)
+  let drives = match l.tx with Some t -> t.pin_id = pin.pin_id || List.exists (fun (q : pin) -> q.pin_id = pin.pin_id) (T.members t) | None -> false in
   let base =
     idle_mode l ~drives lor (if pin.kind = Open_drain then Pm.od else 0) lor (if l.coding = Manchester then Pm.manch else 0) lor if lanes l > 1 then Pm.lanes else 0
   in
