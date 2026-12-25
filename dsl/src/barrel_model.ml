@@ -317,6 +317,9 @@ let op st n =
   st.words <- st.words + n;
   pend_ops st n
 
+(* sends under an armed ~on not through yet, on this path (their count) *)
+let open_sends = ref 0
+
 let jlen g = sum (function Jops n -> n | Jhold _ | Jidle | Jtxr | Jdrv _ -> 1) g
 
 (* after a branch: both arms' gaps, the longer one from each start *)
@@ -501,6 +504,8 @@ let port_in st fr n =
   if (not fr.frecv) && not fr.oe then (
     op st 2;
     event st Out (max 1 (n / fr.ln)));
+  (* a 1-bit read on our clock: its own item (compile/barrel_lower.ml's ours_co) *)
+  if fr.frecv && n = 1 && (match fr.line.timing with Clocked _ -> true | _ -> false) then op st 1;
   op st 1;
   event ~rx:fr.frecv st In (max 1 (n / fr.ln));
   if fr.nrzi then op st 7
@@ -658,12 +663,40 @@ let const_int (x : expr) = match x.e with Const b when String.length b < 62 -> S
    even count of words, and no push or pop step of it. A stream of one
    word (the default), or of an odd or a run-time count, would take or
    leave half a ring word: then none of the channel's streams pairs. A
-   stream until a condition (and no count) pairs: a word in progress at
-   the condition is dropped, so an odd last word is lost (an open item).
+   stream until a condition (and no count) does not pair either: the
+   condition may come after an odd number of words, and only the word in
+   progress is dropped (a pair pass would drop a whole word before it);
+   but for one that is the first read after a 16-bit pattern hunt (the
+   port's hunt word is the pattern's width: eth10's SFD), where an odd
+   last byte is lost (an open item).
    The channels (ids) that may not pair: *)
 let unpaired_channels (p : process) =
   let bad = Hashtbl.create 8 in
   let no (c : channel) = Hashtbl.replace bad c.chan_id () in
+  (* the streams first after a hunt as wide as a pair *)
+  let hunted = ref [] in
+  let rec first_stream = function
+    | (Crc { over; _ } | Monitored { over; _ } | Arbitration { over; _ }) :: _ -> first_stream over
+    | (Stream { ch; _ } as s) :: _ when ch.chan_width = 8 -> Some s
+    | _ -> None
+  in
+  let rec scan n =
+    (match n with
+    | Receive (_, Some h, f) when h.pattern.width = 16 -> Option.iter (fun s -> hunted := s :: !hunted) (first_stream f)
+    | _ -> ());
+    List.iter (List.iter scan) (match n with
+      | Expect (_, l) | By_receiver l | Wait (_, _, _, l) | Crc { over = l; _ } -> [ l ]
+      | Stuffed { over; else_; _ } | Chars { over; else_; _ } -> over :: Option.to_list else_
+      | Stream { else_ = Some l; _ } -> [ l ]
+      | Receive (_, Some { else_; _ }, f) -> [ f; else_ ]
+      | Monitored { over; else_ } -> [ over; else_ ]
+      | Arbitration { over; _ } -> [ over ]
+      | Branch (_, a, b) -> [ a; b ]
+      | Send (_, f) | Receive (_, None, f) -> [ f ]
+      | Machine { states; _ } -> List.map snd states
+      | _ -> [])
+  in
+  List.iter (fun (t : transaction) -> List.iter scan t.body) p.transactions;
   let arms = function
     | Expect (_, l) | By_receiver l | Wait (_, _, _, l) | Crc { over = l; _ } -> [ l ]
     | Stuffed { over; else_; _ } | Chars { over; else_; _ } -> over :: Option.to_list else_
@@ -678,8 +711,8 @@ let unpaired_channels (p : process) =
   in
   let rec walk n =
     (match n with
-    | Stream { ch; words; until; into; _ } ->
-        let even = match Option.bind words const_int with Some k -> k mod 2 = 0 | None -> words = None && until <> None in
+    | Stream { ch; words; into; until; _ } as s ->
+        let even = match Option.bind words const_int with Some k -> k mod 2 = 0 | None -> words = None && until <> None && List.memq s !hunted in
         if not even then (no ch; Option.iter no into)
     | Pop (ch, _) | Push (ch, _) -> no ch
     | _ -> ());
@@ -690,7 +723,8 @@ let unpaired_channels (p : process) =
 
 (* a stream over [ch] (pushing a lost frame [into]) moves pairs *)
 let pairable unpaired (ch : channel) (into : channel option) =
-  ch.chan_width <= 8 && (not (List.mem ch.chan_id unpaired)) && match into with Some c -> not (List.mem c.chan_id unpaired) | None -> true
+  (* bytes only: the host packs two values a word by byte (Bhost) *)
+  ch.chan_width = 8 && (not (List.mem ch.chan_id unpaired)) && match into with Some c -> not (List.mem c.chan_id unpaired) | None -> true
 
 (* a checked region's end (monitored, arbitration): its last word read
    back (keep) and an IN that waits for its last read, before the OFF *)
@@ -1472,6 +1506,9 @@ let transfer st (line : line) ~recv (hunt : hunt option) (its : node list) =
         st.acc <- save;
         st.cur <- cur);
       if not recv then op st 1);
+  (* a send under an armed ~on: the next state change waits for its end
+     (compile/barrel_lower.ml's open_sends) *)
+  open_sends := if (not recv) && st.ons > 0 && (match line.timing with Pulses _ -> false | _ -> true) then !open_sends + 1 else 0;
   st.cur <- None;
   st.last <- Some (line, x);
   (* a gap starts: the ops since the last event; a send ends with a held
@@ -1535,6 +1572,14 @@ let rec steps st = function
   | [] -> ()
 
 and step st (n : node) =
+  (match n with
+  | Assign _ | Push _ | Pop _ ->
+      (* a wait for each such send's port (PCFG to no register) *)
+      if !open_sends > 0 then (
+        op st !open_sends;
+        st.pend <- List.map (fun (s, g) -> (s, Jidle :: g)) st.pend)
+  | Branch _ -> ()
+  | _ -> open_sends := 0);
   match n with
   | Send (line, its) -> transfer st line ~recv:false None its
   | Receive (line, h, its) -> transfer st line ~recv:true h its
@@ -1567,7 +1612,8 @@ and step st (n : node) =
       (* timed from the condition, not from a transfer *)
       st.pend <- []
   | Fail _ ->
-      op st 1;
+      (* the FAIL and a PABORT of each receive left running (at most every port) *)
+      op st (1 + List.length st.ports);
       st.pend <- []
   | Goto s ->
       op st 1;
@@ -1612,12 +1658,14 @@ and step st (n : node) =
           (* a state is entered from anywhere: only the pinned ports' configuration known *)
           st.known <- pinned;
           st.pend <- [ (Jl (List.assoc s st.jstates), []) ];
+          open_sends := 0;
           steps st body;
           op st 1;
           exits := merge_pend !exits st.pend;
           st.pend <- [])
         states;
       st.pend <- !exits;
+      open_sends := 0;
       st.known <- [];
       st.pinned_rt <- outer_rt (* r3-a *);
       st.armed_pins <- outer_armed (* r3-a *);
@@ -2177,8 +2225,10 @@ let build name (p : process) =
       st.last <- None;
       st.pend <- [];
       st.known <- [];
+      open_sends := 0;
       steps st t.body;
-      st.words <- st.words + 1;
+      (* the DONE, after a PABORT of each receive left running *)
+      st.words <- st.words + 1 + List.length st.ports;
       st.pend <- [])
     p.transactions;
   let rec drain () = match st.pending with [] -> () | f :: rest -> st.pending <- rest; st.pend <- []; f (); st.pend <- []; drain () in

@@ -529,7 +529,15 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
   next := !next + !table_words;
   (* packing: a byte FIFO whose code moves pairs *)
   let packed = Hashtbl.create 8 in
-  Array.iter (fun (o : B.op) -> match o with Push { ch; pair = true; _ } | Pop { ch; pair = true; _ } -> Hashtbl.replace packed ch () | _ -> ()) prog;
+  (* a pair also moves as one 16-bit port word (INC, OUTC of a byte channel) *)
+  let width_of c = List.find_map (fun (c', (ch : Ir.channel), _) -> if c' = c then Some ch.chan_width else None) !chans in
+  Array.iter
+    (fun (o : B.op) ->
+      match o with
+      | Push { ch; pair = true; _ } | Pop { ch; pair = true; _ } -> Hashtbl.replace packed ch ()
+      | (Inc { ch; n; _ } | Outc { ch; n; _ }) when n > 8 && width_of ch = Some 8 -> Hashtbl.replace packed ch ()
+      | _ -> ())
+    prog;
   let rings =
     List.map
       (fun (c, (ch : Ir.channel), tid) ->

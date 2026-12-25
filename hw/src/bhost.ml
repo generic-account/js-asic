@@ -119,7 +119,10 @@
                  Its line setup is then done before cycle 0, and its
                  first item reaches the port by its ready cycle. A start
                  after go runs the entry itself (no pre-run).
-     go          the slot table: 0x3000..0x3003 (entry = 8 | thread, two a
+     go          a CLR of every cond entry's fired bit and counter (0x32C0
+                 <- 0xFFFF: a [stable] counts from here, as the
+                 interpreter's from reset, not from the load), the slot
+                 table: 0x3000..0x3003 (entry = 8 | thread, two a
                  byte, low nibble first), then 0x3004 <- 1: applied whole at
                  the next slot-0 cycle. Threads started while the table is
                  empty do not issue, so start-all-then-go starts every thread
@@ -379,6 +382,9 @@ let go_ops table =
 
 (* section 2, go: every entry's fired bit (wd[7:0]) and count (wd[15:8]) *)
 let clear_conds_ops = [ Write (cond_clr_addr, le16 0xffff) ]
+(* r3-c's name for the board's go: the conditions' restart, then the slot table *)
+let restart_conds_ops = clear_conds_ops
+let board_go_ops table = restart_conds_ops @ go_ops table
 
 let status_ops ~tid = [ Read (thread_addr tid, 2) ]
 

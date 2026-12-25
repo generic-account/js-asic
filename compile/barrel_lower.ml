@@ -1864,10 +1864,23 @@ let plain (o : B.op) = match o with Alu _ | Ldi _ | Ld _ | St _ | Ldx _ | Crc _ 
    queued has that size. It goes before the IN of the word before, with
    only register ops between (the port then switches size at that word's
    end); else here. *)
+(* r3-c: a 1-bit word on our clock (clock-out). tport takes no item while a
+   keep word is in its last bit, which is all of a 1-bit word, and a
+   repeating one repeats at once: nothing could follow it. So each 1-bit
+   read is its own item, not repeating, written after the IN before it (a
+   pause of our clock, no underrun); and no item goes before a 1-bit IN.
+   Only in a receive with bits the receiver drives (by_receiver: ps2's
+   ACK), where an item of another kind follows the 1-bit reads; elsewhere
+   the repeating item serves them at full speed. *)
+let co_byrx = ref false (* the receive being lowered has bits the receiver drives (by_receiver) *)
+let ours_co st fr = !co_byrx && fr.recv && fr.cport = None && match st.cur with Some x -> x.x_mode = Tours | None -> false
+(* /r3-c *)
+
 let rx_item st fr n =
   if fr.recv && fr.rxn <> Some n then (
     fr.rxn <- Some n;
-    let o = B.Out { p = fr.port; r = 0; n = N n; f = { B.rx_flags with rep = true }; msb = false } in
+    let co1 = ours_co st fr && n = 1 (* r3-c *) in
+    let o = B.Out { p = fr.port; r = 0; n = N n; f = { B.rx_flags with rep = not co1 }; msb = false } in
     (* ops the item may move before: no port op of this port, no call, no
        join (a label stops the strip below); a branch out (an ~else_) is
        fine: that path aborts the port *)
@@ -1925,6 +1938,7 @@ let rx_item st fr n =
           match find [] x.x_trace with
           | Some (seen, ie, pre, rest) -> (
               match List.rev pre with
+              | B.In { n = N 1; _ } :: _ when ours_co st fr -> false (* r3-c *)
               | (B.In { p = ip; _ } as inop) :: before when ip = fr.port -> (
                   match region inop with
                   | Some (since, r) ->
@@ -1979,6 +1993,7 @@ let port_in ?into st fr n =
     rx_item st fr n';
     let r = match into with Some r when early = None -> r | _ -> alloc st in
     emit st (In { r; p = fr.port; n = N n'; al = al fr });
+    if n' = 1 && ours_co st fr then fr.rxn <- None (* r3-c: the next read, its own item *);
     event_ev st (if fr.recv then Ev_in else Ev_rd) (max 1 (n' / lanes fr.line));
     let r =
       match early with
@@ -3974,6 +3989,20 @@ let runtime_wait st r ~wide ~src ~ok =
   else emit st (Addt { b = R r; base = 1 });
   wait ()
 
+(* r3-c: a send ends when its frame is through (the DSL's step); the code
+   after it runs once its last item is queued. That is early only where an
+   armed ~on can cut the frame and the code changes state the handler
+   sees (a var, a FIFO): before such a step (Assign, Push, Pop) right
+   after the send (through branches, up to any other step; not into a
+   machine state), each such send's port is waited for (PCFG to no
+   register: blocks while busy; the ~on fires while it waits). The ports
+   of those sends: *)
+let open_sends : int list ref = ref []
+
+let wait_sends st =
+  List.iter (fun p -> emit st (Pcfg { p; reg = 3; sub = Pm.x_wait; b = R 0 })) (List.sort compare !open_sends)
+(* /r3-c *)
+
 (* a receive left running on its port: STOP before the port's next use *)
 let stop_rx st port =
   if List.mem port st.rx_open then (
@@ -4427,7 +4456,9 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
           Some (a, at))
         else None
       in
+      co_byrx := recv && List.exists (function By_receiver _ -> true | _ -> false) its (* r3-c *);
       items st fr ~sending:(not recv) its;
+      co_byrx := false (* r3-c *);
       flush_pack st;
       flush_pending st fr;
       flush_skip st fr;
@@ -4442,7 +4473,22 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
           let save = st.acc and cur = st.cur in
           st.cur <- None;
           place st l;
-          let fr2 = { fr with recv = true; oe = false; mon = false; arb = false; pending = []; pend_skip = 0; soft = None; chars = None; char_bits = []; crcs = []; pars = []; lost = None; rxn = None } in
+          (* r3-c: the lost word is already a repeating RX word (tport:
+             arbitration), so the first read takes it with no new item (a
+             new one could not be queued while that word is in its last
+             bit and its result held: the handler hung, the word repeated,
+             overrun); right when the loss is in the frame's first word *)
+          let first_n =
+            let rec go seen = function
+              | C.Op (On { target; _ }) :: _ when target = l -> seen
+              | C.Op (Out { p; n = N k; f; _ }) :: rest when p = port && f.arb -> go (Some k) rest
+              | _ :: rest -> go seen rest
+              | [] -> None
+            in
+            go None st.c.rev
+          in
+          (* /r3-c *)
+          let fr2 = { fr with recv = true; oe = false; mon = false; arb = false; pending = []; pend_skip = 0; soft = None; chars = None; char_bits = []; crcs = []; pars = []; lost = None; rxn = first_n } in
           let rec as_recv = function
             | Arbitration { won; over } -> Arbitration { won; over = List.map as_recv over }
             | Stream s -> Stream { s with words = s.words }
@@ -4518,7 +4564,32 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
         | None -> emit st (Drv { p = port; level = (if line.tx = None then 2 else level_code line.idle) }))
       else (
         if not (List.mem port st.rx_open) then st.rx_open <- port :: st.rx_open;
-        st.rxq <- (match fr.rxn with Some n -> (port, n) :: List.remove_assoc port st.rxq | None -> List.remove_assoc port st.rxq));
+        st.rxq <- (match fr.rxn with Some n -> (port, n) :: List.remove_assoc port st.rxq | None -> List.remove_assoc port st.rxq);
+        (* r3-c: on our clock the receive's clock stops at its end (a late
+           next item is a pause, tport section 3): its last RX item, read by
+           one IN after it in straight code, does not repeat (a repeat would
+           clock a word nobody reads: an overrun while the thread is slow;
+           a label between them may be a loop's) *)
+        if x.x_mode = Tours && cport = None then (
+          let rec find ins = function
+            | C.Op (Out { p; r; n; f; msb } as o0) :: _ when p = port && f.keep && f.rep && (not f.tx) && ins = 1 -> Some (B.Out { p; r; n; f = { f with rep = false }; msb }, o0)
+            | C.Op (In { p; _ } | Inc { p; _ }) :: rest when p = port -> find (ins + 1) rest
+            | C.Op o :: rest when plain o || (match o with Push _ | Pop _ -> true | _ -> false) -> find ins rest
+            | C.Op (Out { p; _ } | Pcfg { p; _ }) :: rest when p <> port -> find ins rest
+            | C.Lab _ :: rest when ins = 0 -> find ins rest (* the stream's end, after its read *)
+            | _ -> None
+          in
+          match find 0 st.c.rev with
+          | Some (o1, o0) ->
+              st.c.rev <- List.map (function C.Op o' when o' == o0 -> C.Op o1 | i -> i) st.c.rev;
+              if List.memq o0 st.timed_ops then st.timed_ops <- o1 :: st.timed_ops;
+              st.attr <- (o1, (match List.assq_opt o0 st.attr with Some c -> c | None -> st.cat)) :: st.attr;
+              st.rxq <- List.remove_assoc port st.rxq
+          | None -> ())
+        (* /r3-c *));
+      (* r3-c: a send under an armed ~on: not through yet ([open_sends]) *)
+      if (not recv) && st.ons > 0 then open_sends := port :: List.filter (( <> ) port) !open_sends;
+      (* /r3-c *)
       if cport <> None then release st ckr;
       (match nrzi with Some r -> release st r | None -> ()));
   st.cur <- None;
@@ -4858,6 +4929,12 @@ and step1 st (n : node) =
   | Send (line, [ Stream { words = None | Some { e = Const "1"; _ }; until = None; count = None; into = None; else_ = None; _ } ]), Some s when T.same_line line s.sline -> ()
   | _, Some _ -> split_flush st
   | _ -> ());
+  (* r3-c *)
+  (match n with
+  | Assign _ | Push _ | Pop _ -> wait_sends st
+  | Branch _ -> ()
+  | _ -> open_sends := []);
+  (* /r3-c *)
   match n with
   | Branch (c, a, b) when split_point st c <> None ->
       let s = Option.get (split_point st c) in
@@ -4938,6 +5015,10 @@ and step1 st (n : node) =
       (* after a wait for a condition: timed from it, not from a transfer *)
       st.pend <- []
   | Fail e ->
+      (* r3-c: the transaction ends: a receive left running stops (its
+         repeating RX item would overrun) *)
+      List.iter (fun p -> emit st (Pabort { p })) (List.sort compare st.rx_open);
+      (* /r3-c *)
       emit st (Fail { e });
       st.pend <- []
   | Goto s -> (
@@ -5028,6 +5109,7 @@ and step1 st (n : node) =
           List.iter (fun (p, _) -> if not (List.mem p st.rx_open) then st.rx_open <- p :: st.rx_open) st.armed (* r3-a *);
           let l = List.assoc s labels in
           st.pend <- [ (Jl l, []) ];
+          open_sends := [] (* r3-c *);
           steps st body;
           rx_all := List.sort_uniq compare (!rx_all @ st.rx_open);
           emit st (Jmp { target = exit });
@@ -5052,6 +5134,7 @@ and step1 st (n : node) =
           emit st (Jmp { target = List.assoc target labels }))
         handlers;
       place st exit;
+      open_sends := [] (* r3-c *);
       st.pend <- !exits;
       st.pconf <- st.pinned;
       st.pinned <- outer_pinned;
@@ -5255,8 +5338,11 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
         st.rx_open <- [];
         st.rxq <- [];
         st.pend <- [];
+        open_sends := [] (* r3-c *);
         steps st t.body;
-        stop_open st (* r3-a: bug A *);
+        (* r3-c: as at a FAIL, the receives left running stop *)
+        List.iter (fun p -> emit st (Pabort { p })) (List.sort compare st.rx_open);
+        (* /r3-c *)
         emit st Done;
         st.pend <- [];
         (t.t_name, l))

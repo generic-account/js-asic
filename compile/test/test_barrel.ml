@@ -96,6 +96,79 @@ module Lanes_off = struct
   let%process reader = [ read ]
   let%program off = chip [ place reader [ sck => uo 0; io0 => uio 1; io1 => uio 2; io2 => uio 3; io3 => uio 4 ] ]
   let%program on = chip [ place reader [ sck => uo 0; io0 => uio 0; io1 => uio 1; io2 => uio 2; io3 => uio 3 ] ]
+
+end
+
+(* r3-c: how a receive ends. A stream until a condition into a byte
+   channel (one byte a word: an odd count may come before the condition),
+   its port stopped at the transaction's end; a send under an armed ~on
+   (its end is the frame's: the code after it waits for the port's idle);
+   a receive on our clock (its last RX item does not repeat: a late next
+   item pauses the clock); a two-word stream of a byte channel through
+   INC (one 16-bit word: the image packs the channel). *)
+module Until_rx = struct
+  open Protodsl.Proto
+
+  let%pin rx = input and stop = input
+  let l = line ~rx ~bit_order:Lsb_first (Timing.period (cycles 20))
+  let%to_host got = bits 8
+  let%var n = bits 4
+  let%transaction read = [ receive l [ stream got ~until:(is stop high) ~count:n ] ]
+  let%process reader = [ read ]
+  let%program board = chip [ place reader [ rx => ui 0; stop => ui 1 ] ]
+end
+
+module Pair_rx = struct
+  open Protodsl.Proto
+
+  let%pin rx = input
+  let l = line ~rx ~bit_order:Lsb_first (Timing.period (cycles 20))
+  let%to_host got = bits 8
+  let%transaction read = [ receive l [ stream got ~words:(of_int ~width:4 2) ] ]
+  let%process reader = [ read ]
+  let%program board = chip [ place reader [ rx => ui 0 ] ]
+end
+
+module On_send = struct
+  open Protodsl.Proto
+
+  let%pin tx = output and cut = input
+  let l = line ~tx ~idle:high (Timing.period (cycles 40))
+  let%var v = bits 8 and sent = bits 1
+
+  type state = S
+
+  let%transaction run = [ machine S ~on:[ (is cut high, S) ] (function S -> [ send l [ field v ]; sent := vdd; wait (is cut low); goto S ]) ]
+  let%process sender = [ run ]
+  let%program board = chip [ place sender [ tx => uo 0; cut => ui 0 ] ]
+end
+
+module Ours_rx = struct
+  open Protodsl.Proto
+
+  let%pin sck = output and miso = input
+  let l = line ~rx:miso ~bit_order:Msb_first (Timing.clocked ~sample:Rise sck ~t_low:(cycles 8) ~t_high:(cycles 8))
+  let%to_host got = bits 8
+
+  type state = B
+
+  let%transaction read = [ machine B (function B -> [ wait (has_room got); receive l [ stream got ]; goto B ]) ]
+  let%process reader = [ read ]
+  let%program board = chip [ place reader [ sck => uo 0; miso => uio 0 ] ]
+end
+
+(* our clock, 1-bit reads, then a bit the receiver drives (ps2's parity,
+   stop and ACK) *)
+module Ours_bits = struct
+  open Protodsl.Proto
+
+  let%pin sck = output and dat = open_drain
+  let l = line ~tx:dat ~rx:dat ~bit_order:Lsb_first (Timing.clocked ~sample:Rise ~idle:high sck ~t_low:(cycles 40) ~t_high:(cycles 40))
+  let%var a = bits 1 and b = bits 1
+
+  let%transaction read = [ receive l [ field a; field b; by_receiver [ reserved gnd ] ] ]
+  let%process reader = [ read ]
+  let%program board = chip [ place reader [ sck => uo 0; dat => uio 0 ] ]
 end
 
 let one_inst name p = match Barrel.compile_program name (Protodsl.Proto.ir p) with [ i ] -> i | _ -> failwith name
@@ -174,6 +247,47 @@ let contains s sub =
   let rec go i = i + n <= String.length s && (String.sub s i n = sub || go (i + 1)) in
   go 0
 
+let receive_ends () =
+  let module B = Js_asic.Bisa in
+  let ops (i : Barrel.inst) = match i.lowered with Some r -> Barrel_code.ops_of r.unopt | None -> failwith (i.name ^ ": no code") in
+  let u = one_inst "until_rx" Until_rx.board in
+  let uo = ops u in
+  check "until_rx: one byte a word (INC 8)" (List.exists (function B.Inc { n = 8; _ } -> true | _ -> false) uo);
+  check "until_rx: no 16-bit INC" (not (List.exists (function B.Inc { n; _ } -> n > 8 | _ -> false) uo));
+  let rec before_done = function B.Pabort _ :: B.Done :: _ -> true | _ :: r -> before_done r | [] -> false in
+  check "until_rx: the receive left running stops before DONE" (before_done uo);
+  let ir = Protodsl.Proto.ir Until_rx.board in
+  let b = Barrel_image.of_program ~board:"until_rx" ir (Barrel.compile_program "until_rx" ir) in
+  check "until_rx: its FIFO is plain" (List.for_all (fun (t : Js_asic.Bhost.thread) -> List.for_all (fun (f : Js_asic.Bhost.fifo) -> not f.f_packed) t.fifos) b.image.threads);
+  check "until_rx: the count is host-visible (not promoted)"
+    (List.for_all (fun (t : Js_asic.Bhost.thread) -> List.for_all (fun (r : Js_asic.Bhost.reg) -> List.for_all (fun o -> o >= 0) r.r_offs) t.regs) b.image.threads);
+  let ir = Protodsl.Proto.ir Pair_rx.board in
+  let pi = Barrel.compile_program "pair_rx" ir in
+  check "pair_rx: the two bytes one 16-bit INC" (List.exists (function B.Inc { n = 16; _ } -> true | _ -> false) (ops (List.hd pi)));
+  let b = Barrel_image.of_program ~board:"pair_rx" ir pi in
+  check "pair_rx: its FIFO is packed" (List.exists (fun (t : Js_asic.Bhost.thread) -> List.exists (fun (f : Js_asic.Bhost.fifo) -> f.f_packed) t.fifos) b.image.threads);
+  let so = ops (one_inst "on_send" On_send.board) in
+  let rec waits = function
+    | B.Out { f; _ } :: rest when f.last -> (
+        match List.filter (function B.Alu _ | B.Ldi _ -> false | _ -> true) rest with B.Pcfg { sub; _ } :: _ -> sub = Js_asic.Tport.x_none | _ -> false)
+    | _ :: r -> waits r
+    | [] -> false
+  in
+  check "on_send: under an armed ~on the send waits for its port's idle" (waits so);
+  let oo = ops (one_inst "ours_rx" Ours_rx.board) in
+  check "ours_rx: an RX item" (List.exists (function B.Out { f; _ } -> f.keep && not f.tx | _ -> false) oo);
+  check "ours_rx: on our clock no RX item repeats" (not (List.exists (function B.Out { f; _ } -> f.keep && f.rep && not f.tx | _ -> false) oo));
+  let po = ops (one_inst "ours_bits" Ours_bits.board) in
+  let rec own = function
+    | B.In { n = N 1; _ } :: rest -> (match rest with B.Out { n = N 1; f; _ } :: _ -> f.keep && not f.rep | _ -> true) && own rest
+    | B.Out { f; n = N 1; _ } :: _ when f.keep && f.rep -> false
+    | _ :: rest -> own rest
+    | [] -> true
+  in
+  check "ours_bits: each 1-bit read its own item, after the IN before it" (own po && List.length (List.filter (function B.In _ -> true | _ -> false) po) >= 2);
+  check "bhost: the board's go restarts the conditions first"
+    (match Js_asic.Bhost.board_go_ops [| 0; -1; -1; -1; -1; -1; -1; -1 |] with Js_asic.Bhost.Write (a, _) :: _ -> a = Js_asic.Bhost.cond_clr_addr | _ -> false)
+
 let () =
   junctions ();
   (* r3-f: a lane leader without its lanes is a build error *)
@@ -183,6 +297,7 @@ let () =
   (match Barrel.compile_program "lanes_on" (Protodsl.Proto.ir Lanes_off.on) with
   | [ i ] -> check (Printf.sprintf "lanes on the group: compiles (%s)" (Option.value i.error ~default:"ok")) (i.error = None)
   | _ -> check "lanes_on: one instance" false);
+  receive_ends ();
   let insts = List.concat_map (fun (name, p) -> Barrel.compile_program name (Protodsl.Proto.ir p)) All_boards.all in
   check (Printf.sprintf "49 instances (%d)" (List.length insts)) (List.length insts = 49);
   (* no send that may follow a transfer on its port starts on a delay
@@ -264,6 +379,25 @@ let () =
     | [] -> true
   in
   check "jtag/jtag_host: a run-time count's read-back IN has the OUT's count" (rt_ok (ops "jtag" "jtag_host"));
+  (* r3-c: a lost-arbitration handler (an ~on on a port's event) reads the
+     lost word, already a repeating RX word, with no new item first *)
+  let lost_ok l =
+    let code = match (find "i2c_pair" "i2c_node#1").lowered with Some r -> r.unopt | None -> [] in
+    let rec after = function
+      | Barrel_code.Lab x :: rest when x = l -> (
+          match List.find_opt (function Barrel_code.Op (Js_asic.Bisa.Out _ | In _) -> true | _ -> false) rest with
+          | Some (Barrel_code.Op (In _)) -> true
+          | _ -> false)
+      | _ :: rest -> after rest
+      | [] -> false
+    in
+    after code
+  in
+  let lost_targets =
+    List.filter_map (function Js_asic.Bisa.On { src; target; _ } when src >= 64 && src < 84 -> Some target | _ -> None) (ops "i2c_pair" "i2c_node#1")
+  in
+  check "i2c_pair/i2c_node#1: lost-arbitration handlers" (lost_targets <> []);
+  List.iter (fun l -> check (Printf.sprintf "i2c_pair/i2c_node#1: the handler at L%d reads the lost word first" l) (lost_ok l)) lost_targets;
   check "jtag/jtag_host: a run-time count read back"
     (List.exists (function Js_asic.Bisa.In { n = Nr _; _ } -> true | _ -> false) (ops "jtag" "jtag_host"));
   (* r3-f, TV bug C: no send streams by OUTC (it waits for its word; the
