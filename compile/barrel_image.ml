@@ -210,11 +210,14 @@ let first_item (o : B.op) = match o with Out _ | In _ | At _ | Drv _ | Outc _ | 
    whose first slot table entry is [first]: its first op is in X at
    [first] + 1, each later one at the issue rule of variant A (exact for A
    at 1, 2, 4, 8 slots; B and C issue sooner: an upper bound), along every
-   path (both ways of a branch, JMP and CALL followed, [max_seg] ops at
+   path (both ways of a branch, JMP and CALL followed, RET back to the
+   CALL (r3-b2), [max_seg] ops at
    most a path; the latest), then the pipe. *)
 let ready_cycles ?(first = 0) (prog : B.op array) pc k =
   let best = ref 0 and steps = ref 0 in
-  let rec walk pc st n =
+  (* r3-b2: [ret]: the return PCs of the CALLs followed (a RET goes back
+     there; a path ends at a RET only at the entry's own level) *)
+  let rec walk ?(ret = []) pc st n =
     incr steps;
     let at = if pc >= 0 && pc < Array.length prog && !steps < 4096 then Some prog.(pc) else None in
     match at with
@@ -232,13 +235,16 @@ let ready_cycles ?(first = 0) (prog : B.op array) pc k =
         if first_item o || n >= max_seg then best := max !best t
         else (
           match o with
-          | Jmp { target } | Call { target } -> walk target st (n + 1)
-          | B { cc = Always; target } -> walk target st (n + 1)
+          | Jmp { target } -> walk ~ret target st (n + 1)
+          | Call { target } -> walk ~ret:((pc + 1) :: ret) target st (n + 1)
+          | B { cc = Always; target } -> walk ~ret target st (n + 1)
           | B { target; _ } | Bi { target; _ } | Dbnz { target; _ } ->
-              walk target { st with R.last = st.R.last } (n + 1);
-              walk (pc + 1) st (n + 1)
+              walk ~ret target { st with R.last = st.R.last } (n + 1);
+              walk ~ret (pc + 1) st (n + 1)
+          | Ret when ret <> [] -> walk ~ret:(List.tl ret) (List.hd ret) st (n + 1)
           | Ret | Done | Fail _ -> best := max !best t
-          | _ -> walk (pc + 1) st (n + 1))
+          | _ -> walk ~ret (pc + 1) st (n + 1))
+  (* /r3-b2 *)
   in
   walk pc (R.issue_start R.A k) 0;
   !best + R.pipe
