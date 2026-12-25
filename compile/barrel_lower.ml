@@ -105,6 +105,7 @@ module Pm = struct
   (* extended registers (CFG reg 3, number) *)
   let x_rnet = 0 (* bit 0 rn: reads from net rsel (bits 2:1) *)
   let x_co = 1 (* bit 0 co, 1 cpol (clock idle level), 2 cpha (read at the trailing edge), 3 cod (open-drain clock) *)
+  let x_wait = Js_asic.Tport.x_none (* no register: PCFG to it only waits for the port's idle *)
 end
 
 type home = Hreg of int | Hpage of int
@@ -175,6 +176,10 @@ type st = {
   mutable pinned : (int * pconf) list;
   mutable boot : (int * pconf) list; (* each port's first configuration (the image's boot: idle levels before cycle 0) *)
   mutable co_pins : (int * int) list; (* clock-out: (the clock pin's chip pin, the data port driving it) *)
+  (* shared clocks: a clock-out data port -> the other data ports of the
+     process clocking the same pin (bchip's shared-clock pin drivers) *)
+  ck_peers : (int * int list) list;
+  mutable last_port : int option; (* the data port of the transfer just lowered *)
 }
 
 and split = { sx : xfer; sline : line; sp : int; sr : int (* the var's register *); rest : int }
@@ -3568,6 +3573,42 @@ let pulse_table (line : line) =
       | _ -> None)
   | _ -> None
 
+(* Shared clocks: the process's clock-out data ports by clock pin; each
+   port's peers are the others on its pin (jtag: tap and scan; qspi: spi
+   tx, spi rx, quad). The chip merges their clock nets (bchip's pin driver
+   1 + j or 3), which is right only while one of them clocks at a time. *)
+let ck_peers (inst : instance) pins =
+  let port (p : pin) = match Hashtbl.find_opt pins p.pin_id with Some n when n >= 0 -> Some n | _ -> None in
+  let by = Hashtbl.create 4 in
+  let add (l : line) ~recv =
+    match l.timing with
+    | Clocked { clock; _ } when !clock_out -> (
+        match (port clock, (try port (line_pin l ~recv) with T.Unsupported _ -> None)) with
+        | Some cp, Some dp when (port_feat dp).co ->
+            let ds = Option.value ~default:[] (Hashtbl.find_opt by cp) in
+            if not (List.mem dp ds) then Hashtbl.replace by cp (ds @ [ dp ])
+        | _ -> ())
+    | _ -> ()
+  in
+  T.process_nodes inst.process (function Send (l, _) -> add l ~recv:false | Receive (l, _, _) -> add l ~recv:true | _ -> ());
+  Hashtbl.fold (fun _ ds acc -> List.map (fun d -> (d, List.filter (( <> ) d) ds)) ds @ acc) by []
+  |> List.filter (fun (_, o) -> o <> [])
+
+(* A transfer on [port] whose clock pin other data ports share: unless it
+   goes on from a transfer on the same port, each peer is stopped (a
+   receive it may have left running) and waited for (PCFG to no register
+   blocks while the port is busy), so the pin's clock is the new port's
+   alone from its first edge. *)
+let hand_over st port ~continuing =
+  match List.assoc_opt port st.ck_peers with
+  | Some peers when not (continuing && st.last_port = Some port) ->
+      List.iter
+        (fun q ->
+          stop_rx st q;
+          emit st (Pcfg { p = q; reg = 3; sub = Pm.x_wait; b = R 0 }))
+        peers
+  | _ -> ()
+
 let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : node list) =
   let mode, p, sample = line_mode line in
   let continuing = match st.last_line with Some (l, x) when T.same_line l line && x.x_mode = mode -> Some x | _ -> None in
@@ -3597,6 +3638,8 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
       configure ~skip st port conf;
       (match (cport, cconf) with Some cp, Some (c, _) -> configure ~skip st cp c | _ -> ());
       if continuing = None then line_setup st port ~cport line;
+      (* after the new port's own configuration, which the peer's tail overlaps *)
+      hand_over st port ~continuing:(continuing <> None);
       let ckr =
         match cconf with
         | Some (_, w) ->
@@ -3690,7 +3733,8 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
       if cport <> None then release st ckr;
       (match nrzi with Some r -> release st r | None -> ()));
   st.cur <- None;
-  st.last_line <- Some (line, x)
+  st.last_line <- Some (line, x);
+  st.last_port <- (match line.timing with Pulses _ -> None | _ -> Some (port_of st line ~recv))
 
 and pulses_transfer st line ~recv ~continuing zero one read its =
   let read = match read with Some r -> time_min r | None -> first_diff zero one in
@@ -4149,7 +4193,8 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
   let st =
     { c = C.create (); inst; homes; promoted = regs; page = 0; free = List.filter (fun r -> not (List.mem r regs)) [ 0; 1; 2; 3; 4; 5; 6; 7 ]; in_use = []; pins; ports = []; used = []; nets = []; pconf = []; rx_open = []; rxq = [];
       clocks = []; watches = []; sflags = []; chans = []; polys = []; ons = 0; max_ons = 0; tables = 0; table_data = []; acc = []; cur = None; last_line = None; xfers = []; softs = [];
-      pending_subs = []; issues = []; states = []; machine_ports = []; fails = 0; cat = "state machines"; attr = []; elses = []; in_sub = false; timed_ops = []; split = None; drain = None; pack_flush = None; pack = None; pinned = []; boot = []; co_pins = [] }
+      pending_subs = []; issues = []; states = []; machine_ports = []; fails = 0; cat = "state machines"; attr = []; elses = []; in_sub = false; timed_ops = []; split = None; drain = None; pack_flush = None; pack = None; pinned = []; boot = []; co_pins = [];
+      ck_peers = ck_peers inst pins; last_port = None }
   in
   let entries =
     List.map
@@ -4157,6 +4202,7 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
         let l = label st in
         place st l;
         st.last_line <- None;
+        st.last_port <- None;
         (* a transaction starts with its ports idle, their configuration unknown *)
         st.pconf <- [];
         st.rx_open <- [];

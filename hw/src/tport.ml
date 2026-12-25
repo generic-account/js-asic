@@ -164,6 +164,9 @@
      x2, x3, x4: the code table, phase 0, 1, 2 (section 7).
      x5 code: bit 0 on, 1 k3 (3 phases a bit, else 2), 5:2 the state LUT.
      x6 stuff, x7 psel: A/B features, not built (section 8).
+     x127 (x_none): no register; a CFG to it changes nothing, so the
+       barrel's PCFG p, x127 is only a wait for p's idle (the compiler's
+       hand-over of a shared clock pin, bchip.ml).
    Legal configs: at most one of manch, ck, stamp, co; rsy and es only
    with none of them; code not with manch, ck, stamp, rsy or lanes; hs not
    with es.
@@ -480,6 +483,7 @@ let r_ext = 3 (* extended register number f[8:2] *)
 (* extended registers *)
 let x_rnet = 0 (* bit 0 rn, 2:1 rsel *)
 let x_ck = 1 (* bit 0 co, 1 cpol, 2 cpha, 3 cod *)
+let x_none = 127 (* no register: a CFG to it only waits (PCFG blocks while busy) *)
 
 let xr_rn = 0
 let xr_rsel = 1 (* 2 bits *)
