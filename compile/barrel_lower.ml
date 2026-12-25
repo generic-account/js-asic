@@ -174,6 +174,8 @@ type st = {
   (* a machine's ports with one configuration in all its states: set at
      its start, known at every state's entry *)
   mutable pinned : (int * pconf) list;
+  unpaired : int list; (* channels whose streams move one word a pass (Barrel_model.unpaired_channels) *)
+  mutable drain_ins : B.op list; (* the INs drain_checked emits *)
   mutable boot : (int * pconf) list; (* each port's first configuration (the image's boot: idle levels before cycle 0) *)
   mutable co_pins : (int * int) list; (* clock-out: (the clock pin's chip pin, the data port driving it) *)
   (* shared clocks: a clock-out data port -> the other data ports of the
@@ -1231,22 +1233,28 @@ and split_flush st =
 
 (* worst of two arms: the trace and path of each (the transfer's, or
    between transfers the one the arms may continue) *)
-let fork st (f1 : unit -> unit) (f2 : unit -> unit) =
+let fork ?(dead = fun () -> false) st (f1 : unit -> unit) (f2 : unit -> unit) =
   let xo = match (st.cur, st.last_line) with Some x, _ -> Some x | None, Some (_, x) -> Some x | None, None -> None in
   let get () = match xo with Some x -> x.x_trace | None -> [] in
   let acc0 = st.acc and tr0 = get () in
   let set_tr t = match xo with Some x -> x.x_trace <- t | None -> () in
   f1 ();
-  let acc1 = st.acc and tr1 = get () in
+  let acc1 = st.acc and tr1 = get () and dead1 = dead () in
   st.acc <- acc0;
   set_tr tr0;
   f2 ();
-  let acc2 = st.acc and tr2 = get () in
+  let acc2 = st.acc and tr2 = get () and dead2 = dead () in
   let cost acc tr =
     let rec ev = function Ev e -> List.length e.pre | Loop { body; _ } -> List.fold_left (fun s t -> s + ev t) 0 body in
     (List.length tr, List.fold_left (fun s t -> s + ev t) (List.length acc) tr)
   in
-  if cost acc1 tr1 >= cost acc2 tr2 then (
+  (* an arm that ends the path ([dead]: a FAIL, a goto) with no port event
+     of its own: its ops come before no later item, so the other arm is the
+     path the next items follow *)
+  let quiet tr = List.length tr = List.length tr0 in
+  if dead1 && quiet tr1 && not dead2 then (st.acc <- acc2; set_tr tr2)
+  else if dead2 && quiet tr2 && not dead1 then (st.acc <- acc1; set_tr tr1)
+  else if cost acc1 tr1 >= cost acc2 tr2 then (
     st.acc <- acc1;
     set_tr tr1)
   else (
@@ -1264,10 +1272,13 @@ let branch_arms st (fa : unit -> unit) (fb : unit -> unit) l_else l_end =
   let p0 = (st.pconf, st.rx_open, st.rxq) in
   let outs = ref [] in
   let save () = if not (terminal ()) then outs := (st.pconf, st.rx_open, st.rxq) :: !outs in
-  fork st
+  (* arm a's end is checked before its JMP to the join *)
+  let a_dead = ref false in
+  fork st ~dead:(let k = ref 0 in fun () -> incr k; if !k = 1 then !a_dead else terminal ())
     (fun () ->
       fa ();
       save ();
+      a_dead := terminal ();
       if not (terminal ()) then ends := st.last_line :: !ends;
       emit st (Jmp { target = l_end }))
     (fun () ->
@@ -2026,7 +2037,7 @@ and emit_char ?(borrowed = false) st fr =
       release st ch
 
 (* the first c (a register, 0..n) of a word's n bits *)
-let put_word_rt st fr (w : w) c n =
+let put_word_rt ?(after = fun () -> ()) st fr (w : w) c n =
   let skip = label st in
   emit st (Bi { kind = Beq; ra = c; imm = 0; target = skip });
   (match (fr.chars, fr.soft) with
@@ -2069,7 +2080,8 @@ let put_word_rt st fr (w : w) c n =
       if fr.crcs <> [] then crc_feed st fr r n;
       out_item st fr r (Nr c);
       event_ev st Ev_out n;
-      if own then release st r);
+      if own then release st r;
+      after ());
   place st skip
 
 let put_const st fr (c : expr) =
@@ -2445,6 +2457,63 @@ and item st fr ~sending (n : node) =
   try item1 st fr ~sending n with Out_of_regs m when not (String.contains m '@') ->
     raise (Out_of_regs (Printf.sprintf "%s [soft %s] @ item %s" m (match fr.soft with Some s -> s.s_key | None -> "-") (String.trim (List.hd (String.split_on_char '\n' (Irshow.node 0 n))))))
 
+(* The end of a checked region (monitored, arbitration) in a send: wait
+   until its last bit has been read back before the OFF that disarms its
+   handler. The OUTs only queue their words (an item op returns when the
+   port takes the item, before it shifts a bit), so an OFF right after them
+   would disarm the handler before any readback compare: the port's mis or
+   lost flag would never reach it. The region's last word becomes a keep
+   word (tx, keep: its readback is returned) and an IN takes it: the IN
+   blocks until the word's last read, and the armed ~on cuts it if a
+   compare failed. A region whose last port op is already an IN (a
+   field's ~into) is drained by it. *)
+and drain_checked st fr =
+  flush_pack st;
+  let port = fr.port in
+  let targets = lazy (List.filter_map (function C.Op o -> C.target o | C.Lab _ -> None) st.c.rev) in
+  let touches (o : B.op) =
+    match o with
+    | Out { p; _ } | In { p; _ } | At { p } | Drv { p; _ } | Pcfg { p; _ } | Pabort { p } | Outc { p; _ } | Inc { p; _ } | Pstat { p; _ } | Rdp { p; _ } -> p = port
+    | Call _ | Ret | Done | Fail _ | On _ | Off _ -> true
+    | _ -> false
+  in
+  let keep o0 o1 n =
+    st.timed_ops <- o1 :: st.timed_ops;
+    st.attr <- (o1, (match List.assq_opt o0 st.attr with Some c -> c | None -> st.cat)) :: st.attr;
+    `Keep n
+  in
+  let rec find = function
+    | C.Op (In { p; _ }) :: _ when p = port -> (`Drained, None)
+    | C.Op (Out o as o0) :: rest when o.p = port && not o.f.seg ->
+        if o.f.keep then (`Drained, None)
+        else
+          let o1 = B.Out { o with f = { o.f with keep = true } } in
+          (keep o0 o1 o.n, Some (C.Op o1 :: rest))
+    | C.Op (Outc o as o0) :: rest when o.p = port ->
+        if o.f.keep then (`Drained, None)
+        else
+          let o1 = B.Outc { o with f = { o.f with keep = true } } in
+          (keep o0 o1 (B.N o.n), Some (C.Op o1 :: rest))
+    | (C.Op (Out o) as c) :: rest when Some o.p = fr.cport -> let r, l = find rest in (r, Option.map (fun l -> c :: l) l)
+    | (C.Op o as c) :: rest when (not (B.jumps o)) && not (touches o) -> let r, l = find rest in (r, Option.map (fun l -> c :: l) l)
+    | (C.Lab lb as c) :: rest when not (List.mem lb (Lazy.force targets)) -> let r, l = find rest in (r, Option.map (fun l -> c :: l) l)
+    | _ -> (`None, None)
+  in
+  match find st.c.rev with
+  | `Drained, _ -> ()
+  | `Keep n, Some rev ->
+      st.c.rev <- rev;
+      let r = alloc st in
+      let i = B.In { r; p = port; n; al = al fr } in
+      st.drain_ins <- i :: st.drain_ins;
+      emit st i;
+      event_ev st Ev_rd (match n with N k -> max 1 (k / lanes fr.line) | Nr _ -> 1);
+      release st r
+  | _ ->
+      (* the last word comes from a bit subroutine or a branch (stuffing):
+         not drained *)
+      issue st "a monitored or arbitration region whose last word is not found (a stuffed frame's): its end does not wait for the readback, so a difference in its last bits reaches the next armed ~on of the port, if any"
+
 and item1 st fr ~sending (n : node) =
   let c =
     match n with
@@ -2506,13 +2575,28 @@ and item1 st fr ~sending (n : node) =
                   release st z);
                 clamp st c n ~up:false;
                 let w = word k in
-                put_word_rt st fr w c n;
+                (match into with
+                | None -> put_word_rt st fr w c n
+                | Some d ->
+                    (* the read-back of a run-time count: the IN takes the
+                       OUT's count (c bits, right-aligned), 0 when none *)
+                    if fr.soft <> None || fr.chars <> None then unsupported "barrel: a read-back (~into) of a run-time count of stuffed or character bits";
+                    let id = match dest_parts d with [ { e = Reg (_, _, id); _ } ] -> id | _ -> unsupported "barrel: ~into a part of a var" in
+                    let r = alloc st in
+                    emit st (Ldi { rd = r; imm = 0 });
+                    put_word_rt st fr w c n ~after:(fun () ->
+                        drain_flush st;
+                        emit st (In { r; p = fr.port; n = Nr c; al = al fr });
+                        event_ev st Ev_rd n);
+                    store_word st id k (Wr (r, true));
+                    release st r);
                 release st c;
                 done_ w)
               order);
         (match whole with Some v -> release_ws st v.ws | None -> ());
         if into <> None then (flush_pending st fr; fr.keep <- false);
         match into with
+        | Some _ when bits <> None -> () (* read back word by word above *)
         | Some d ->
             (* read back what was sent (cap): IN the same bits *)
             (match dest_parts d with
@@ -2790,6 +2874,7 @@ and item1 st fr ~sending (n : node) =
         items st fr ~sending over;
         flush_pending st fr;
         soft_switch st fr (fun () -> fr.mon <- m);
+        drain_checked st fr;
         emit st (Off { mask = 1 lsl min 3 e });
         st.ons <- st.ons - 1)
       else items st fr ~sending over
@@ -2809,6 +2894,7 @@ and item1 st fr ~sending (n : node) =
         items st fr ~sending over;
         flush_pending st fr;
         soft_switch st fr (fun () -> fr.arb <- a);
+        drain_checked st fr;
         emit st (Off { mask = 1 lsl min 3 e });
         st.ons <- st.ons - 1)
       else (
@@ -2853,7 +2939,10 @@ and stream st fr ~sending (s : node) =
       let w = ch.chan_width in
       (* two bytes a channel word, low first: the line's first byte low, so
          not MSB first (a 16-bit msb item would send the high byte first) *)
-      let pair = w <= 8 && fr.soft = None && fr.chars = None && (fr.lsb || lanes fr.line > 1) in
+      (* only on a packed channel: every stream over it a known even count
+         (Barrel_model.unpaired_channels; a pair pass of a one-word stream
+         would take two host words and send 16 bits) *)
+      let pair = Protodsl.Barrel_model.pairable st.unpaired ch into && fr.soft = None && fr.chars = None && (fr.lsb || lanes fr.line > 1) in
       let el = match else_ with Some steps -> Some (else_label st fr steps) | None -> None in
       let iters, cnt =
         match words with
@@ -2867,7 +2956,7 @@ and stream st fr ~sending (s : node) =
       let counter = match count with Some _ -> Some (let r = alloc st in emit st (Ldi { rd = r; imm = 0 }); r) | None -> None in
       let usrc = match until with Some u -> event st u | None -> B.src_none in
       let unit_bits = if pair then 2 * w else w in
-      let iters = match iters with Some n when pair -> Some ((n + 1) / 2) | i -> i in
+      let iters = match iters with Some n when pair -> Some (n / 2) | i -> i in
       let dn = label st in
       let one_pass () =
         let plain_words = !use_fused && fr.crcs = [] && fr.pars = [] && fr.soft = None && fr.chars = None && fr.nrzi = None && el = None && unit_bits <= 16 && lanes fr.line = 1 in
@@ -2920,9 +3009,7 @@ and stream st fr ~sending (s : node) =
           let lp = label st in
           let c =
             match cnt with
-            | Some c ->
-                if pair then (alu st ADD c c (I 1); alu st SHR c c (I 1));
-                Some c
+            | Some c -> Some c
             | None -> (
                 match iters with
                 | Some n ->
@@ -3125,9 +3212,11 @@ let rec first_item = function
 let rec reads_back (l : node list) =
   List.exists
     (function
-      | Field { into = Some _; _ } | By_receiver _ | Arbitration _ -> true
+      (* a monitored region compares with the rx pin's level (rnet when
+         the rx pin is not the tx pin), as arbitration does *)
+      | Field { into = Some _; _ } | By_receiver _ | Arbitration _ | Monitored _ -> true
       | Stream { into = Some _; _ } -> true
-      | Crc { over; _ } | Stuffed { over; _ } | Monitored { over; _ } | Chars { over; _ } -> reads_back over
+      | Crc { over; _ } | Stuffed { over; _ } | Chars { over; _ } -> reads_back over
       | Branch (_, a, b) -> reads_back a || reads_back b
       | _ -> false)
     l
@@ -3714,6 +3803,12 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
               st.attr <- (o1, (match List.assq_opt o0 st.attr with Some c -> c | None -> st.cat)) :: st.attr;
               Some (C.Op o1 :: rest)
           | (C.Op (Out o) as c) :: rest when Some o.p = cport -> Option.map (fun r -> c :: r) (mark rest)
+          (* a checked region's end (drain_checked): its IN and OFF; the
+             word before them may be the last (else, on a timer line, the
+             port would underrun after it, and the sticky flag would set
+             off a handler still armed) *)
+          | (C.Op (In _ as o) as c) :: rest when List.memq o st.drain_ins -> Option.map (fun r -> c :: r) (mark rest)
+          | (C.Op (Off _) as c) :: rest -> Option.map (fun r -> c :: r) (mark rest)
           (* past ops of other ports and labels nothing jumps to *)
           | (C.Op o as c) :: rest when (not (B.jumps o)) && not (touches o) -> Option.map (fun r -> c :: r) (mark rest)
           | (C.Lab l as c) :: rest when not (List.mem l (Lazy.force targets)) -> Option.map (fun r -> c :: r) (mark rest)
@@ -4194,6 +4289,7 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
     { c = C.create (); inst; homes; promoted = regs; page = 0; free = List.filter (fun r -> not (List.mem r regs)) [ 0; 1; 2; 3; 4; 5; 6; 7 ]; in_use = []; pins; ports = []; used = []; nets = []; pconf = []; rx_open = []; rxq = [];
       clocks = []; watches = []; sflags = []; chans = []; polys = []; ons = 0; max_ons = 0; tables = 0; table_data = []; acc = []; cur = None; last_line = None; xfers = []; softs = [];
       pending_subs = []; issues = []; states = []; machine_ports = []; fails = 0; cat = "state machines"; attr = []; elses = []; in_sub = false; timed_ops = []; split = None; drain = None; pack_flush = None; pack = None; pinned = []; boot = []; co_pins = [];
+      unpaired = Protodsl.Barrel_model.unpaired_channels inst.process; drain_ins = [];
       ck_peers = ck_peers inst pins; last_port = None }
   in
   let entries =

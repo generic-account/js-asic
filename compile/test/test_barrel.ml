@@ -36,7 +36,47 @@ let () =
         let k = function None -> 9 | Some s -> s in
         check (n ^ ": B slots <= A slots") (k i.slots_b <= k i.slots_a)))
     insts;
+  (* round 2 bugs (translation validation, docs/verification.md): a
+     checked region's OFF waits for its last readback (an IN of the port
+     between a mon/arb word and the OFF, in straight-line code), and a
+     one-word stream of a byte channel moves one word (no paired POP or
+     PUSH on such a channel) *)
+  List.iter
+    (fun (i : Barrel.inst) ->
+      match i.lowered with
+      | None -> ()
+      | Some r ->
+          let n = i.board ^ "/" ^ i.name in
+          let pending = ref [] in
+          List.iter
+            (function
+              | Barrel_code.Lab _ -> pending := []
+              | Barrel_code.Op (o : Js_asic.Bisa.op) -> (
+                  match o with
+                  | Out { p; f; _ } when f.mon || f.arb -> if not (List.mem p !pending) then pending := p :: !pending
+                  | In { p; _ } -> pending := List.filter (( <> ) p) !pending
+                  | Off _ ->
+                      if !pending <> [] then check (n ^ ": an OFF before the readback of a monitored or arbitration word") false;
+                      pending := []
+                  | o when Js_asic.Bisa.jumps o -> pending := []
+                  | _ -> ()))
+            r.unopt)
+    insts;
   let find b n = List.find (fun (i : Barrel.inst) -> i.board = b && i.name = n) insts in
+  let ops b n = match (find b n).lowered with Some r -> Barrel_code.ops_of r.unopt | None -> [] in
+  check "ethernet/eth_tx: no paired POP (its first stream is one word)"
+    (not (List.exists (function Js_asic.Bisa.Pop { pair = true; _ } -> true | _ -> false) (ops "ethernet" "eth_tx")));
+  (* a run-time count's read-back (jtag's final byte, ~bits ~into): the IN
+     takes the OUT's count register, not the field's width *)
+  let rec rt_ok = function
+    | Js_asic.Bisa.Out { p; n = Nr c; f; _ } :: In { p = q; n; _ } :: rest when f.keep && p = q -> n = Nr c && rt_ok rest
+    | _ :: rest -> rt_ok rest
+    | [] -> true
+  in
+  check "jtag/jtag_host: a run-time count's read-back IN has the OUT's count" (rt_ok (ops "jtag" "jtag_host"));
+  check "jtag/jtag_host: a run-time count read back"
+    (List.exists (function Js_asic.Bisa.In { n = Nr _; _ } -> true | _ -> false) (ops "jtag" "jtag_host"));
+  check "dali/controller: the forward frame reads its rx pin (a chip net)" (Barrel.nets (find "dali" "controller") = 1);
   let slots_are b n isa s = check (Printf.sprintf "%s/%s slots (ISA %s)" b n (Barrel.isa_name isa)) (Barrel.slots (find b n) isa = s) in
   List.iter
     (fun isa ->

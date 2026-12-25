@@ -8,7 +8,9 @@
 
    A controller that loses arbitration in an address byte becomes a target
    at once, as the winner may be addressing it (UM10204 3.1.8); after the
-   winner's STOP it reports Arbitration_lost. *)
+   winner's STOP it reports Arbitration_lost. One that loses in the
+   register byte (both address the same device) releases SDA at that bit,
+   releases SCL after the byte and reports Arbitration_lost. *)
 open Protodsl.Proto
 
 type error = Bus_busy | Nack | Arbitration_lost | Stretch_timeout
@@ -110,7 +112,14 @@ let%transaction read_register =
   [ wait (stable (is scl high &: is sda high) ~for_:t_buf) ~timeout:(ms 1) ~else_:[ fail Bus_busy ];
     start_condition;
     address_byte gnd (* W *);
-    send i2c [ monitored ~else_:[ fail Arbitration_lost ] [ field register ]; ack ];
+    (* another controller writing a lower register of the same device wins
+       here: we switch our output off at the bit we lose (UM10204 3.1.8),
+       clock out the rest of the byte as a reader (into reg, the target
+       side's var: free here), and give the bus up *)
+    reg := register;
+    send i2c [ arbitration ~won [ field reg ] ];
+    branch (~:won) [ drive scl released; fail Arbitration_lost ];
+    send i2c [ ack ];
     repeated_start;
     address_byte vdd (* R *);
     receive i2c [ field value; by_receiver [ reserved vdd (* NACK: the last byte *) ] ];
