@@ -484,4 +484,35 @@ Solvers: z3 is the default. bitwuzla, cvc5, yices-smt2 and boolector
 also work through the same incremental pipe (verif/lib/smt.ml), from
 ~/.local/opt/oss-cad-suite/bin.
 
-LINES_SECTION
+## Line lemmas (this run)
+
+`spec lines` (verif/spec/lines.ml, Line_uart), from `make prove`. Each
+lemma is at the cycle level against an adversarial waveform; "teeth"
+rows check a bound just past the claimed limit fails. The whole layer
+takes about 21 minutes, almost all of it uart/g4 and g6 (the pad
+filters); `JS_LINES=uart/rx,uart/tx` runs a subset.
+
+| lemma | result | claim | time |
+|---|---|---|---|
+| uart/rx | PROVED | every char's sampled bits = sent; stop read < next fall | 1.5 s |
+| uart/rxbmc | PROVED | sampled start/data/parity/stop = sent bits | 9.3 s |
+| uart/rx64 | PROVED | every char's sampled bits = sent; stop read < next fall | 1.3 s |
+| uart/rxlim | PROVED | tolerance at +/-2.8% (the limit) | 12.0 s |
+| uart/rxlim | PROVED | teeth: fails at +/-2.9% (2 chars misread) | 3.7 s |
+| uart/rxlim64 | PROVED | tolerance at +/-4.1% (the limit) | 14.5 s |
+| uart/rxlim64 | PROVED | teeth: fails at +/-4.2% (2 chars misread) | 9.4 s |
+| uart/tx | PROVED | 16550-style receiver decodes exactly our bits | 0.2 s |
+| uart/txbmc | PROVED | 16550-style receiver decodes exactly our bits | 13.0 s |
+| uart/tx64 | PROVED | 16550-style receiver decodes exactly our bits | 0.2 s |
+| uart/txlim | PROVED | 16550-style rx, tolerance at +/-2.9% (the limit) | 1.7 s |
+| uart/txlim | PROVED | teeth: fails at +/-3% (rx in stop at next start) | 0.2 s |
+| uart/cyc | PROVED | per-cycle and positional samplers agree | 6.4 s |
+| uart/g1 | PROVED | finding: 1-cycle glitch in a char flips a read bit | 0.2 s |
+| uart/g2 | PROVED | finding: 1-cycle glitch in idle = false start | 0.1 s |
+| uart/g3 | PROVED | no filter: glitches off every place rx looks | 4.4 s |
+| uart/g4 | PROVED | maj3 pad filter, 1-cyc glitches anywhere: tol at +/-1.7% (the limit) | 422.5 s |
+| uart/g4 | PROVED | teeth: fails at +/-1.8% | 5.6 s |
+| uart/g5 | PROVED | teeth: maj3 filter, a 2-cycle glitch breaks rx | 1.0 s |
+| uart/g6 | PROVED | maj5 pad filter, glitches<=2 anywhere: tol at +/-0.5% (the limit) | 780.6 s |
+| uart/g6 | PROVED | teeth: fails at +/-0.6% | 10.7 s |
+
