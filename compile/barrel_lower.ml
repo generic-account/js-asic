@@ -3126,7 +3126,21 @@ and stream st fr ~sending (s : node) =
           (match el with Some l -> emit st (B { cc = P; target = l }) | None -> ());
           (* a word over 16 bits: its entries (low first), sent in line
              order, each its own width *)
-          let rs = r :: List.init (if unit_bits > 16 then chunks w - 1 else 0) (fun _ -> let q = alloc st in emit st (Pop { rd = q; ch = ci; pair = false; nowait = true }); q) in
+          (* r3-f (TV bug D): the rest of a word over 16 bits only if its
+             first entry was there (one test: the first POP?'s P), else
+             0s: a word the host completes between two POP?s of an
+             underrun would put the stream out of step by an entry. With
+             [~else_] the P branch above has left already. *)
+          let extra = List.init (if unit_bits > 16 then chunks w - 1 else 0) (fun _ -> alloc st) in
+          (if extra <> [] then (
+             let skip = label st in
+             if el = None then (
+               List.iter (fun q -> emit st (Ldi { rd = q; imm = 0 })) extra;
+               emit st (B { cc = P; target = skip }));
+             List.iter (fun q -> emit st (Pop { rd = q; ch = ci; pair = false; nowait = true })) extra;
+             place st skip));
+          let rs = r :: extra in
+          (* /r3-f *)
           crc_value_feed st fr { ws = List.map (fun q -> Wr (q, false)) rs; width = unit_bits };
           let parts = List.mapi (fun k q -> (q, min 16 (unit_bits - (16 * k)))) rs in
           List.iter (fun (q, n) -> put_word st fr (Wr (q, false)) n) (if fr.lsb then parts else List.rev parts);

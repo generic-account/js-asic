@@ -217,7 +217,9 @@ let () =
   check "jtag/jtag_host: a run-time count read back"
     (List.exists (function Js_asic.Bisa.In { n = Nr _; _ } -> true | _ -> false) (ops "jtag" "jtag_host"));
   (* r3-f, TV bug C: no send streams by OUTC (it waits for its word; the
-     DSL's underrun sends 0s, as POP? does) *)
+     DSL's underrun sends 0s, as POP? does). TV bug D: a word over 16
+     bits takes its rest only past a test of the first POP?'s P (no POP?
+     right after a POP? of the same channel, LDIs aside) *)
   List.iter
     (fun (i : Barrel.inst) ->
       let n = i.board ^ "/" ^ i.name in
@@ -225,8 +227,21 @@ let () =
       | None -> ()
       | Some r ->
           let os = Barrel_code.ops_of r.unopt in
-          check (n ^ ": no OUTC (bug C)") (not (List.exists (function Js_asic.Bisa.Outc _ -> true | _ -> false) os)))
+          check (n ^ ": no OUTC (bug C)") (not (List.exists (function Js_asic.Bisa.Outc _ -> true | _ -> false) os));
+          let rec d = function
+            | Js_asic.Bisa.Pop { ch; nowait = true; _ } :: rest -> (
+                match List.filter (function Js_asic.Bisa.Ldi _ -> false | _ -> true) rest with
+                | Js_asic.Bisa.Pop { ch = c2; _ } :: _ when c2 = ch -> false
+                | _ -> d rest)
+            | _ :: rest -> d rest
+            | [] -> true
+          in
+          check (n ^ ": the rest of a wide word only past the first POP?'s P (bug D)") (d os))
     insts;
+  check "i2s_slave/audio_tx: its 24-bit samples are tested (bug D)"
+    (let os = ops "i2s_slave" "audio_tx" in
+     let rec f = function Js_asic.Bisa.Pop { nowait = true; _ } :: Ldi _ :: B { cc = P; _ } :: Pop _ :: _ -> true | _ :: r -> f r | [] -> false in
+     f os);
   (* r3-f: a send on a line its peer clocks (i2s's transmitter) has no
      start delay: an AT there lands on the port still busy with the send
      before (the reserved bit), tport's guard sets late *)

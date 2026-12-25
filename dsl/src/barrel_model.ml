@@ -1051,6 +1051,9 @@ and stream st fr ~sending (s : node) =
       let one_pass () =
         if sending && fr.oe then (
           op st (1 + if el then 1 else 0);
+          (* a word over 16 bits: its rest only if its first entry was
+             there (the lowering's LDI 0s and B P, without ~else_: TV bug D) *)
+          if unit_bits > 16 && not el then op st (chunks w);
           crc_feed st fr (min 16 unit_bits);
           put_word st fr (min 16 unit_bits);
           if unit_bits > 16 then
