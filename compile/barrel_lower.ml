@@ -1615,6 +1615,7 @@ type frame = {
   ckr : int; (* its register: the clock word (Manchester: all ones, idle low) *)
   mutable rxn : int option; (* a receive: the size of the repeating RX item queued *)
   mutable keep : bool; (* the words sent now are read back (a field's into) *)
+  (* r3-de *) mutable seg0 : int; (* a release segment (ticks) before the first RX item, 0: none (transfer) *) (* /r3-de *)
 }
 
 let lanes (l : line) = T.lanes_of l
@@ -1852,6 +1853,14 @@ let rx_item st fr n =
       st.attr <- (o, st.cat) :: st.attr;
       st.timed_ops <- o :: st.timed_ops)
     else (
+      (* r3-de: a fresh resync receive's release segment (transfer) *)
+      if fr.seg0 > 0 then (
+        let t = alloc st in
+        emit st (Ldi { rd = t; imm = fr.seg0 });
+        emit st (Out { p = fr.port; r = t; n = N 1; f = { B.no_flags with seg = true }; msb = false });
+        release st t;
+        fr.seg0 <- 0);
+      (* /r3-de *)
       emit st o;
       event_ev st Ev_item n))
 
@@ -4127,20 +4136,20 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
       let fr =
         { line; port; recv; lsb = line.bit_order = Lsb_first; mon = false; arb = false; oe = not recv; crcs = []; pars = []; pending = []; pend_skip = 0; soft = None;
           soft_regs = []; chars = None; char_bits = []; nrzi; last_out = false; lost = None; stuff = None; preclk = 0; hunted = 0; cport; ckr;
-          rxn = (if recv && continuing <> None then List.assoc_opt port st.rxq else None); keep = false }
+          rxn = (if recv && continuing <> None then List.assoc_opt port st.rxq else None); keep = false; seg0 = 0 (* r3-de *) }
       in
       (match hunt_ with Some h when recv && continuing = None -> if hw_hunt then hunt_hw st fr h ~p ~next_read:(next_read_after its h.pattern.width) else hunt st fr h | _ -> ());
       (* r3-de: a fresh receive with resync starts at once, its first bit
          from the step (proto.mli Grid; the interpreter's c_seen = now): the
          port's rsy would hold an RX word from idle for the next edge (hard
-         sync; the edge a wait just took is gone), so a 1-cycle release
+         sync; the edge a wait just took is gone), so a release
          segment goes first, and the RX word follows it, not idle *)
       (match line.timing with
       | Period { resync = Some _; _ } when recv && continuing = None && hunt_ = None && not chars ->
-          let t = alloc st in
-          emit st (Ldi { rd = t; imm = 1 });
-          emit st (Out { p = port; r = t; n = N 1; f = { B.no_flags with seg = true }; msb = false });
-          release st t
+          (* next to the RX item (rx_item), as long as an op's distance
+             (8 cycles at 1 slot): the item must follow by its end *)
+          let u = port_tick st port in
+          fr.seg0 <- (8 + u - 1) / u
       | _ -> ());
       (* /r3-de *)
       (* a send's start: a delay (ADDT, AT) so the port starts once the
@@ -4257,7 +4266,7 @@ and pulses_transfer st line ~recv ~continuing zero one read its =
   let fr =
     { line; port = pn; recv; lsb = line.bit_order = Lsb_first; mon = false; arb = false; oe = not recv; crcs = []; pars = []; pending = []; pend_skip = 0; soft = None;
       soft_regs = []; chars = None; char_bits = []; nrzi = None; last_out = false; lost = None; stuff = None; preclk = 0; hunted = 0; cport = None; ckr = 0;
-      rxn = (if recv && continuing then List.assoc_opt pn st.rxq else None); keep = false }
+      rxn = (if recv && continuing then List.assoc_opt pn st.rxq else None); keep = false; seg0 = 0 (* r3-de *) }
   in
   if recv then rx_item st fr 1;
   let s =

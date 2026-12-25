@@ -356,7 +356,7 @@ let () =
     Array.to_list (Array.map B.decode_a b.image.prog)
   in
   (* r3-de: dshot_bidir's reply (Nrzi, resync): the fresh receive reads its
-     level (RDP) and starts at once (a 1-cycle release segment before its
+     level (RDP) and starts at once (a release segment before its
      first RX word, not the port's hard sync to a later edge) *)
   (let ops = image_ops "dshot_bidir" in
    let rec after_rdp = function
@@ -372,6 +372,34 @@ let () =
      | [] -> false
    in
    check "dshot_bidir: RDP, then a release segment before the first RX word" (rest <> [] && seg_then_rx rest));
+  (* r3-de: such a segment is as long as an op's distance (8 cycles at 1
+     slot, tick 1 on these ports) and right before its RX item: the item
+     must be written by the segment's end, or the port underruns (can_fd's
+     receiver did, with 5 LDIs between) *)
+  List.iter
+    (fun bd ->
+      let ops = Array.of_list (image_ops bd) in
+      let port_of = function
+        | B.Out { p; _ } | B.In { p; _ } | B.Outc { p; _ } | B.Inc { p; _ } | B.Drv { p; _ } | B.At { p } | B.Pcfg { p; _ } | B.Pabort { p } -> Some p
+        | _ -> None
+      in
+      let rx_item = function B.Out { f; _ } -> f.keep && f.rep && (not f.tx) && not f.seg | _ -> false in
+      let n = ref 0 and bad = ref [] in
+      Array.iteri
+        (fun i o ->
+          match o with
+          | B.Out { p; r; f; _ } when f.seg && (not f.tx) && not f.keep ->
+              let rec next j = if j >= Array.length ops then None else if port_of ops.(j) = Some p then Some j else next (j + 1) in
+              (match next (i + 1) with
+              | Some j when rx_item ops.(j) ->
+                  incr n;
+                  let k = match ops.(i - 1) with B.Ldi { rd; imm } when rd = r -> imm | _ -> 0 in
+                  if j <> i + 1 || k < 8 then bad := i :: !bad
+              | _ -> ())
+          | _ -> ())
+        ops;
+      check (Printf.sprintf "%s: %d release segments before an RX item, >= 8 and adjacent (bad at %s)" bd !n (String.concat "," (List.map string_of_int !bad))) (!n > 0 && !bad = []))
+    [ "dshot_bidir"; "can_fd" ];
   (* r3-de: i2c's open-drain SCL: its high phase t_high + 3 (72 + 3) *)
   check "i2c_pair: SCL high 75" (List.exists (function B.Pcfg { reg = 2; b = I 75; _ } -> true | _ -> false) (image_ops "i2c_pair"));
   (* the condition unit: ethernet's entries, the held ones in 0-3:
