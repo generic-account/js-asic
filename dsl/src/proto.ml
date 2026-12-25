@@ -3140,16 +3140,36 @@ module Barrel = struct
          [ Printf.sprintf "program %s: about %d program words (one copy per process: %s); the program SRAM holds %d" prog words (who (fun n -> string_of_int n.words)) sram_words ]
        else [])
     (* the condition unit is the chip's: its entries and soft flags are
-       shared by the threads (the image allocates them; a thread's are
-       counted apart, an upper bound of the image's) *)
+       the threads' together; the image shares an entry no thread owns
+       between threads with the same one (M.shared_conds, as
+       compile/barrel_image.ml does), soft flags are each thread's *)
     @ (let sum f = List.fold_left (fun a (_, n) -> a + f n) 0 ns in
-       let chk what f limit =
-         let n = sum f in
-         if n > limit then [ Printf.sprintf "program %s: %d %s (%s); the condition unit has %d" prog n what (who (fun m -> string_of_int (f m))) limit ] else []
+       let entries, lows =
+         let built = Hashtbl.create 4 in
+         M.shared_conds
+           (List.map
+              (fun ((i : instance), _) ->
+                let b =
+                  match Hashtbl.find_opt built i.process.p_name with
+                  | Some b -> b
+                  | None -> let b = M.build i.process.p_name i.process in Hashtbl.replace built i.process.p_name b; b
+                in
+                let phys id =
+                  match List.find_opt (fun ((p : Ir.pin), _) -> p.pin_id = id) i.pins with
+                  | Some (_, Ir.Ui k) -> Printf.sprintf "ui%d" k
+                  | Some (_, Ir.Uo k) -> Printf.sprintf "uo%d" k
+                  | Some (_, Ir.Uio k) -> Printf.sprintf "uio%d" k
+                  | None -> Printf.sprintf "%s.%d" i.i_name id
+                in
+                (phys, b.M.b_conds))
+              ns)
        in
-       chk "condition entries" (fun n -> n.watches) watches
-       @ chk "condition entries with a counter or a net" (fun n -> n.low) low_entries
-       @ chk "soft flags (vars in watched conditions)" (fun n -> n.flags) flags)
+       let chk what n f limit =
+         if n > limit then [ Printf.sprintf "program %s: %d %s (%s, before sharing); the condition unit has %d" prog n what (who (fun m -> string_of_int (f m))) limit ] else []
+       in
+       chk "condition entries" entries (fun n -> n.watches) watches
+       @ chk "condition entries with a counter or a net" lows (fun n -> n.low) low_entries
+       @ chk "soft flags (vars in watched conditions)" (sum (fun n -> n.flags)) (fun n -> n.flags) flags)
     (* the chip's one lane group (compile/barrel_lower.ml port_of): a
        lanes line's 4 pins on uio 3, 2, 1, 0, the leader (last listed) on uio 0 *)
     @ List.concat_map

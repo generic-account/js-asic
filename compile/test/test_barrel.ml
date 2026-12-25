@@ -224,6 +224,11 @@ let () =
       check (b ^ "/audio_tx: no AT (their clock)")
         (not (List.exists (function Js_asic.Bisa.At _ -> true | _ -> false) (ops b "audio_tx"))))
     [ "i2s_slave"; "i2s_master" ];
+  (* r3-f: the checker shares condition entries between threads as the
+     image does: ethernet's eth_tx and eth_rx both watch carrier_lost's
+     filtered copy (6 and 4 in 0-3 after sharing, not 6 + 2) *)
+  (let r = Protodsl.Proto.Barrel.report (List.assoc "ethernet" All_boards.all) in
+   check ("ethernet: the checker's condition entries fit: " ^ r) (not (contains r "condition entries")));
   if (find "dali" "controller").lowered <> None || not (List.mem "dali/controller" long_stable) then
     check "dali/controller: the forward frame reads its rx pin (a chip net)" (Barrel.nets (find "dali" "controller") = 1);
   let slots_are b n isa s = check (Printf.sprintf "%s/%s slots (ISA %s)" b n (Barrel.isa_name isa)) (Barrel.slots (find b n) isa = s) in
