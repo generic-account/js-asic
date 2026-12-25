@@ -209,6 +209,23 @@ SRAMs, 65.9% core use, longest path 7.87 ns.
     times), so a ms-long [stable] fits in one entry or a short chain.
     The boards that blocked on a watch slot now run on until their next
     divergence.
+  - **long stables** (round 3, item g): a wait's [stable] longer than
+    the condition unit holds is counted in software, exact (Cond_net
+    long_stable, barrel_lower soft_stable): over vars (ir_nec's 108 ms)
+    a pulse entry and a count-to of its pulses, read with the stamp;
+    over pins past a chain of 4 held entries (lin's 4 s) one held entry,
+    its stamp and counter, re-checked after each 16384-cycle chunk on T
+    (late only if the run as the wait starts is past 17.5 ms). ir_nec now
+    fits (328 words): at E2E_MAX_CYCLES=7300000 (the test's length; the
+    default 400k stops inside the first frame) its tx pins match, the
+    repeat 6480040 cycles after the frame (the interpreter 6480005: the
+    ops after the wait at 1 slot), but ir_rx reports nothing (not
+    traced). lin lowers but does not fit (counters 7 > 4, program 1155
+    words, late between transfers). An ~on's long stable
+    (dali's 0.5 s bus down, dmx512's 1 s timeout) is still refused: the
+    thread cannot count it while running the state, and the unit's
+    counters cannot reset a count of pulses on a break (a hardware tick
+    cascade would).
   - **steps between transfers**: the compiler's timing check is per
     transfer (and per loop: throughput only), so the line setup and DRV
     between two sends, or a receive's restart, are not counted against
