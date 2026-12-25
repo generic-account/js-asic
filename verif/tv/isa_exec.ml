@@ -467,7 +467,8 @@ let step env st : (st, fin) Either.t list =
       let ons = Array.mapi (fun e x -> if mask land (1 lsl e) <> 0 then None else x) st.ons in
       ok { st with ons }
 
-let max_paths = ref 20000
+(* JS_TV_MAX_PATHS: ISA paths explored per cut before the rest are cut (bounded) *)
+let max_paths = ref (match Sys.getenv_opt "JS_TV_MAX_PATHS" with Some n -> int_of_string n | None -> 20000)
 
 (* every path from [st] to a cut, an end, or a bound *)
 let explore env (st0 : st) : path list =

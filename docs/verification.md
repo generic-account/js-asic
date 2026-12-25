@@ -30,8 +30,9 @@ to the rest is the module signature `Isa_sem.SEM` (verif/tv/isa_sem.ml):
 the data semantics (ALU, condition codes, CRC step) that TV uses. Today
 the implementation is `Barrel_check_sem`, a symbolic copy of
 `compile/barrel_check.ml`'s interpreter. A differential self-test checks
-it against that interpreter on every run (19 ops x 400 random operand
-sets). When bisa_spec lands, it replaces `Barrel_check_sem` behind the
+it against that interpreter on every run (every op of `Bisa.alu_ops`,
+21 today, x 400 random operand sets; the CRC step follows the RTL's
+crc_steps: a 32-bit engine, narrow CRCs MSB-aligned). When bisa_spec lands, it replaces `Barrel_check_sem` behind the
 same signature, and layers 1 and 2 then share one ISA semantics.
 
 ### (2) Each compiled program equals its DSL source (verif/tv)
@@ -44,13 +45,24 @@ certificate holds:
 - each transaction's entry address;
 - where each DSL var word lives at every block boundary (a register or a
   data-page word);
-- the port, channel, pin, watch and CRC tables;
+- the port, channel, pin and CRC tables, and the LDX tables;
+- the condition unit's entries (`cent`: sources, LUT, held, threshold,
+  tick select) and the soft flags' vars;
 - the block correspondence: the address of each machine state and ~on
   handler;
-- the receive split's late INs.
+- the receive split's late INs;
+- per entry, the image's pre-run (Barrel_image.setup_segment: which ops
+  of the setup segment run before go).
 
 The checker trusts none of it. A wrong home or state address makes a
-proof fail; it can't make one pass.
+proof fail; it can't make one pass. The condition entries are recomputed
+from the IR (Cond_net.prescan, the same numbering the lowering uses) and
+a difference refutes; TV names a WAIT's or EVT's source by the
+condition it stands for (cond k, pin low, data / room of a channel), as
+Irsem names the IR's conditions, so a wrong source number is a
+different wait. The pre-run is checked by running the segment both ways
+from one symbolic state: registers, flags, the page, each port
+register's last PCFG and the steps must end equal.
 
 The checker `tv` (verif/tv/tv.ml) cuts both programs at these points: the
 transaction entries, the certificate's state addresses and the handlers.
@@ -75,9 +87,15 @@ holds when that is unsat:
 Inputs are named by stream and position: rx[line]#k, host[ch]#k,
 smp[pin]@run, param#id, and v<id>.<k> for var words at a cut. Both sides
 read the same symbol when they read the same input, which is what "for
-all inputs" means here. Constants that registers and flags hold at a cut
-are found by a Houdini fixpoint: a candidate is kept only if every path
-into the cut re-establishes it. Each cut is therefore an inductive
+all inputs" means here. Constants that registers, flags, port flags
+(lost, mis) and soft flags hold at a cut are found by a Houdini
+fixpoint: a candidate is kept only if every path into the cut
+re-establishes it. A second fixpoint, on the IR side, finds relations
+var = param and var = var (same width) at IR cuts: kept when every IR
+path into the cut ends with them, assuming the source cut's (none at an
+entry or a handler target, and none at all when an IR path is
+unexplored). They are assumed at the cut, so a lowering that keeps
+`clk_tdm` in place of `tdm` is proved. Each cut is therefore an inductive
 invariant, and the result is not bounded: TV covers the whole program,
 every iteration.
 
@@ -186,26 +204,54 @@ IR semantics (Irsem, where the DSL leaves room):
 - A stream underrun sends 0s, as the host-FIFO rule says.
 - ~on cuts happen at timed events only: slots, waits, holds, pops.
 
-ISA port model (isa_exec.ml):
+- A stream without ~else_ that the lowering sends with OUTC (a plain
+  word of at most 16 bits) waits for its word: TV's IR side takes the
+  word there (no underrun). Its 0s-on-underrun rule is then the timing
+  layer's (the port's late / under flags), not TV's. Streams sent with
+  POP? (wider words, CRC, chars) keep the 0s rule and TV checks it.
 
-- An OUT's bits are slots in wire order. An IN takes the oldest captured
-  (cap) bits, or the next bits on the line in a receive.
-- In a receive, an OUT's bits are pending until a non-late IN, a WAIT, a
-  drain or the end. A late IN (certificate `late`) reads the bits
-  received before the pending ones.
-- A port event (lost ∨ bit error) can fire an armed ~on only where the
-  thread can see it: an IN, a WAIT or PCFG 7 on that port. The handler
-  runs before that op.
-- **PCFG p, 7 (the "drain" after arbitration) is assumed to mean: drop
-  the captured bits nobody read.** Neither bisa.ml nor tport.ml defines a
-  CFG field 7: barrel.ml passes aux[1:0] = 3, which is undefined. The
-  arbitration lowering needs this meaning, because its won path never
-  reads the frame's captured bits. Without it, the following ACK's IN
-  reads the address's first bit. **The ISA should define it.**
+ISA port model (isa_exec.ml, Bisa 3 / tport rev 2):
+
+- An OUT / OUTC / AT / DRV is an item. Its bits are slots in wire order
+  (msb: the register's high bits first); an RX word (no tx) reads the
+  line in its slots. A word with keep leaves a result; an IN takes the
+  oldest result and aligns it (Lsb / Msb / Raw, as tport's q). With rep,
+  the word repeats while no item follows: an IN with no result takes a
+  new instance of it. An IN with no result and no repeating word
+  blocks for ever (refuted as "the ISA blocks").
+- PCFG on a port waits for idle. A repeating word is never idle, so a
+  PCFG while one is current blocks for ever (refuted). `JS_TV_LENIENT=1`
+  instead lets the PCFG stop it (to see what else a board has).
+- Arbitration (arb word): a driven 1 read as 0 sets lost; the word goes
+  on as a repeating RX word (kept); the pending item is dropped. Bit
+  error (mon): mis. A port event (lost or mis, source 64 + p) fires an
+  armed ~on at the thread's next IN, INC, PCFG, PSTAT or WAIT on any
+  port; the handler runs before that op. PSTAT returns lost and mis, the
+  rest of its bits as the timing contract has them (over, under, late
+  0; busy, rxv, txr as the port model knows them).
+- A hunt word (mode bit 12) on an idle port hunts: a Hunt step.
+- Lines on two ports (tx and rx pins on different ports): the tx port's
+  driven slots in order; the rx port's reads named per read; released
+  slots are not compared (where they fall is timing). Lines sharing one
+  port (a send-only and a two-way line on one pin) are one line.
+- Host channels: a word over 16 bits is its entries popped back to back
+  (one step); the host writes a word's entries together, so a POP?
+  after a word's first answers as the first did. A pair POP takes two
+  bytes, the first low.
+- Condition unit (cond.ml's observable semantics, assumed): a WAIT, ON
+  or EVT on a fired or level source (84-87, 116-127) is the condition
+  that entry stands for, by name, as Irsem names it; entries chained
+  through E sources are the IR's and/or. The held-time counters, ticks
+  and thresholds are timing (not checked); a CIN is a wait for the
+  entry's condition plus a value TV does not know (its stamp / count).
+  SFLG writes a soft flag that a later source reads. The cert's entries
+  are checked against the IR's prescan, not against the RTL.
 - Line physics, applied to both sides of every TV pair: a line whose tx
   and rx are the same pin reads its own level when push-pull, and low
   when it pulls low open-drain (wired-AND).
-- TIME, TSMP, LDX and PSTAT are not modelled (see stubs).
+- TIME, the cond stamps and counts are values TV does not know (fresh
+  per use); LDX reads the certificate's table (an index past it reads
+  the last word, as the mux it lowers does).
 
 Spec layer:
 
@@ -215,61 +261,80 @@ Spec layer:
 
 ## Results (this run)
 
-Layer 2 (tv), certificates from `jsc -target barrel-a -cert`:
+Layer 2 (tv), certificates from `jsc -target barrel-a -cert` (Bisa 3,
+dsl-v4 at 22d094f):
 
 | instance | result | cuts | ISA+IR paths | pairs | SMT | time |
 |---|---|---|---|---|---|---|
-| uart/transmitter | PROVED | 2 | 2+2 | 2 | 0 | <0.01 s |
-| uart/receiver | PROVED | 3 | 9+9 | 27 | 21 | 0.05 s |
-| spi_ctrl/spi_controller | REFUTED (bug 1) | 1 | 1+1 | 0 | 1 | 0.01 s |
-| spi_pair/spi_target#1,#2 | REFUTED (bug 2) | 8 | 14+14 | 13 | 11 | 0.03 s |
-| i2c_pair/i2c_node#1,#2 | REFUTED (bug 3) | 71 | 163+166 | 121 | 102 | 0.5 s |
+| uart/transmitter | PROVED | 2 | 2+2 | 2 | 1 | 0.03 s |
+| uart/receiver | REFUTED (bug A); PROVED with `JS_TV_LENIENT=1` | 3 | 7+9 | 18 | 15 | 0.04 s |
+| spi_ctrl/spi_controller | PROVED (was bug 1) | 1 | 1+1 | 1 | 0 | <0.01 s |
+| spi_pair/spi_target#1,#2 | PROVED (was bug 2) | 6 | 8+7 | 9 | 5 | 0.05 s |
+| i2c_pair/i2c_node#1,#2 | REFUTED (bug B) | 37 | 88+87 | 256 | 190 | 0.15 s |
 
-The isa_sem self-test PROVED each run (0.3 s). For the run over every
-board, see "All boards" below.
+The isa_sem self-test PROVED each run (21 ops x 400, 0.2 s). `make
+prove` lists uart/receiver and the two i2c nodes in `TV_XFAIL` (shown,
+not failing the gate; tv prints XPASS when one proves, and the entry
+should then go).
 
-Layer 3a (frames): all five subjects above, plus their teeth checks.
-Everything is PROVED except i2c read_register's "never pull SDA low
-after losing" claim (bug 4) and the advisory false-start claim.
+Layer 3a (frames): all five subjects PROVED with their teeth checks
+(i2c's register byte is an `arbitration` now, so old bug 4's claim
+holds); the advisory false-start claim is still refuted.
 
 ### Bugs found
 
-1. **Compiler** (barrel_lower, `field ~into` in a send): the OUT has no
-   cap flag (cap = arb ∨ ¬oe), but the read-back IN expects the captured
-   bits. The IN blocks for ever. Seen in spi_ctrl's
-   `send spi [field out_byte ~into:in_byte]`. TV: "the ISA blocks for
-   ever: IN p0, 8: a send's port has 0 captured bits".
-2. **Compiler** (barrel_lower `stream`): for a channel at most 8 bits
-   wide, `pair` mode rounds the word count up to pairs: iters = (n+1)/2,
-   with 16 bits per pass. A stream of one word (the default, no
-   ~words/~until) therefore pops 2 host bytes and sends 16 bits. In
-   spi_target, each Read state takes two host bytes per byte slot, and a
-   CS rise after one byte loses a host byte. The same applies to
-   i2c_node's Reading. TV: "steps differ: ISA pop, pop / IR pop".
-3. **Compiler** (barrel_lower `Monitored`): the lowering emits ON, then
-   OUT mon, then OFF, with nothing in between that waits for the bits.
-   OFF disarms the handler before the port has shifted anything, so the
-   monitored ~else_ can never fire. In i2c, the register byte's bit
-   error is ignored, the ACK is read and the transaction goes on. The
-   arbitration lowering has a drain before its OFF; the monitored one
-   needs one too. TV: the IR fails Arbitration_lost where the ISA reads
-   the ACK. The same bug hits dali/controller: its forward frame's
-   collision detection (`monitored ~else_:[goto Collision]`) never fires.
-   TV: "ISA reaches 84, IR state Collision".
-4. **DSL program** (dsl/examples/i2c.ml, read_register): the register
-   byte is `monitored`, not `arbitration`. After a bit we released reads
-   low (another controller writing a different register of the same
-   device), we keep driving the rest of the byte and pull SDA low, which
-   corrupts the winner's byte. UM10204 3.1.8 says a controller that
-   loses switches its output off. Fix: `arbitration ~won` for the
-   register byte too, or a monitored that releases at the bit.
-5. **ISA gap**: PCFG field 7 is undefined (see Assumptions).
+Old ones, re-checked on the rev-2 lowering:
 
-Not bugs: the UART false start (advisory, above).
+1. send `field ~into` read-back (spi_ctrl): **fixed**, PROVED.
+2. stream pairing of a one-word stream (spi_target, i2c Reading):
+   **fixed** (Barrel_model.unpaired_channels), PROVED.
+3. monitored OFF before the bits are read: **fixed** (drain_checked:
+   an IN of the checked word before the OFF; compile/test checks it).
+4. i2c register byte monitored, not arbitration: **fixed** in
+   dsl/examples/i2c.ml.
+5. PCFG field 7 (drain) undefined: **gone** (rev 2 drains by IN).
+
+New:
+
+A. **Compiler** (barrel_lower, a receive loop on a `keep rep` word):
+   uart/receiver, uart_proxy/receiver, biss/encoder_master. The machine
+   loops back (JMP 0) to the line setup (PCFG mode, a, b) while the
+   frame's repeating RX word (OUT keep rep) is still current. PCFG waits
+   for idle and a repeating word is never idle, so the thread blocks at
+   the second character. TV: "the ISA blocks for ever: 0 PCFG p15,
+   mode: ... a repeating word is current (no STOP before)". The e2e
+   agrees: uart_duplex FAILs with a port 15 (ui0) overrun fault. Fix: a
+   PABORT (STOP) before the loop's PCFGs, or the setup outside the loop.
+B. **Compiler** (barrel_lower ~3940, the lost-arbitration handler "the
+   frame again as a receive"), i2c_node: after a loss the port already
+   goes on with the arbitration word as a repeating RX word (tport: kept,
+   pending item dropped). The handler queues fresh RX items for the
+   whole frame (OUT 7 keep rep, OUT 1 keep rep) behind it, so it reads
+   7 + 7 + 1 slots where the frame has 8, and its IN of the R/W bit
+   takes the second 7-bit word's result. TV: "line 55/55/56: 15 slots
+   (ISA) vs 8 (IR)". This rests on tport section 3's rule as written;
+   no e2e test loses arbitration. Fix: the handler should read the
+   converted word's result and stop the repeat after the frame's
+   remaining bits, not re-send the frame.
+C. **Compiler, timing** (a deviation TV assumes away): a stream without
+   ~else_ lowered to OUTC waits for its host word where the DSL's rule
+   says an underrun sends 0s; streams lowered to POP? send 0s. On a
+   slow host an OUTC line stops for a word (the port flags under / late)
+   instead of sending a 0 word.
+D. **Race, assumption-dependent** (POP? of a word over 16 bits, i2s
+   audio_tx): the word's entries are popped with two POP?s. The channel
+   counts whole words (channel_props: a word is held once whole), so
+   when the first POP? finds a word the second gets its rest. But when
+   the first finds none (an underrun: 0s) and the host completes a word
+   before the second, the second takes that word's first entry, and the
+   stream is out of step by one entry from then on. TV assumes a POP?
+   after a word's first answers as the first did. Fix: one test (CHK or
+   the first POP?'s P) and a branch around the second POP.
 
 ### All boards (TV coverage survey)
 
-`.hub/tmp/tvall.sh` runs TV on every certificate jsc writes. Per
+`verif/tvall.sh CERTS [TIMEOUT] [JOBS]` runs TV on every certificate jsc
+writes (`jsc -target barrel-a -cert CERTS`, no board names: all). Per
 instance, the result is one of:
 
 - PROVED;
@@ -278,31 +343,93 @@ instance, the result is one of:
   unchecked (the report lists which);
 - timeout.
 
-ALLBOARDS_TABLE
+Survey of this run: `JS_TV_MAX_PATHS=2000 verif/tvall.sh _build/certs
+300 6` (6 at a time on 8 cores, so the times are loaded ones). 45
+instances: 12 PROVED, 5 REFUTED (all compiler bugs A and B), 23 STUB, 5
+timeouts. Four instances jsc does not compile, so they have no
+certificate: dali/controller, dmx512/receiver, ir_nec/ir_tx,
+lin/lin_node (held condition entries chained more than 4 deep).
+"bounded paths": some ISA paths were cut by the path bound (loops over a
+run-time count), so those are unchecked as well.
+
+| board | instance | result | time |
+|---|---|---|---|
+| biss | encoder_master | REFUTED: bug A (PCFG on a repeating word: the thread blocks); bounded paths | 11.4 s |
+| can_fd | can_fd_node | timeout (300 s; path explosion) | >300 s |
+| cec | cec_device | STUB: pulses lines, wait ~elapsed, ISA OUT seg; bounded paths | 6.6 s |
+| dali | monitor | STUB: stream with ~until / ~count / ~into, ISA WAIT on a port rxv (source 47); bounded paths | 3.4 s |
+| dmx512 | transmitter | STUB: stream ~words run-time; bounded paths | 135.7 s |
+| dshot | esc_driver#1 | STUB: pulses lines, ISA OUT seg | 0.7 s |
+| dshot | esc_driver#2 | STUB: pulses lines, ISA OUT seg | 0.5 s |
+| dshot | esc_driver#3 | STUB: pulses lines, ISA OUT seg | 0.4 s |
+| dshot | esc_driver#4 | STUB: pulses lines, ISA OUT seg | 0.6 s |
+| dshot_bidir | esc_driver_bidir#1 | STUB: pulses lines, ISA OUT seg | 0.6 s |
+| dshot_bidir | esc_driver_bidir#2 | STUB: pulses lines, ISA OUT seg | 0.4 s |
+| dshot_bidir | esc_driver_bidir#3 | STUB: pulses lines, ISA OUT seg | 0.5 s |
+| dshot_bidir | esc_driver_bidir#4 | STUB: pulses lines, ISA OUT seg | 0.6 s |
+| ethernet | eth_rx | STUB: stream with ~until / ~count / ~into, ISA WAIT on a port rxv (source 47) | 0.4 s |
+| ethernet | eth_tx | STUB: stream ~words run-time; bounded paths | 170.2 s |
+| hdlc | hdlc_receiver | STUB: stream with ~until / ~count / ~into; bounded paths | 6.5 s |
+| hdlc | hdlc_transmitter | timeout (300 s; path explosion) | >300 s |
+| i2c_pair | i2c_node#1 | REFUTED: bug B (lost-arbitration handler reads 15 slots, the frame has 8) | 0.8 s |
+| i2c_pair | i2c_node#2 | REFUTED: bug B (lost-arbitration handler reads 15 slots, the frame has 8) | 0.6 s |
+| i2s_master | audio_clocks | PROVED | 0.6 s |
+| i2s_master | audio_rx | PROVED | 0.4 s |
+| i2s_master | audio_tx | PROVED | 0.6 s |
+| i2s_slave | audio_rx | PROVED | 0.4 s |
+| i2s_slave | audio_tx | PROVED | 0.7 s |
+| ir_nec | ir_rx | STUB: wait ~elapsed | 0.4 s |
+| jtag | jtag_host | STUB: field ~bits run-time, skip of a run-time count, ISA a run-time bit count; bounded paths | 104.6 s |
+| mdio | mdio_controller | PROVED | 1.1 s |
+| modbus | master | STUB: stream ~words run-time; bounded paths | 35.0 s |
+| onewire | onewire_master | STUB: pulses lines, ISA OUT seg | 0.5 s |
+| probe_and_can | can_node | timeout (300 s; path explosion) | >300 s |
+| probe_and_can | swd_host | PROVED | 0.6 s |
+| ps2 | keyboard_device | PROVED | 0.5 s |
+| qspi | flash_reader | STUB: skip of a run-time count; bounded paths | 26.7 s |
+| sd | sd_host | timeout (300 s; path explosion) | >300 s |
+| sent | sent_transmitter | STUB: skip of a run-time count; bounded paths | 1.1 s |
+| spi_pair | spi_target#1 | PROVED | 0.4 s |
+| spi_pair | spi_target#2 | PROVED | 0.2 s |
+| uart | receiver | REFUTED: bug A (PCFG on a repeating word: the thread blocks) | 0.4 s |
+| uart | transmitter | PROVED | 0.3 s |
+| uart_proxy | glitcher | PROVED | 0.3 s |
+| uart_proxy | receiver | REFUTED: bug A (PCFG on a repeating word: the thread blocks) | 0.4 s |
+| usb_ls | usb_device | timeout (300 s; path explosion) | >300 s |
+| wiegand | wiegand_reader | STUB: wait ~elapsed | 0.4 s |
+| ws2812 | strip#1 | STUB: pulses lines, ISA OUT seg | 0.4 s |
+| ws2812 | strip#2 | STUB: pulses lines, ISA OUT seg | 0.3 s |
+
 
 ## Known TV incompleteness (false alarms; a refutation is not always a bug)
 
-- **Relational invariants.** Houdini only finds constants. If the
-  compiler keeps a var in the register that holds a param it always
-  equals, a cut doesn't know var = param. i2s_master/audio_clocks:
-  `clk_tdm := tdm` shares r6 with `tdm`, so a cut gives "values differ".
-  Fix: add var=param and var=var equality candidates to the Houdini
-  fixpoint.
-- **Wide words popped in pieces.** The ISA pops a >16-bit word's second
-  entry later, with its own availability test. The IR pops the word at
-  once (i2s audio_tx). This needs the assumption that the host FIFO holds
-  whole words, or a TV normalisation that merges the entries.
-- **Path explosion.** can_fd, dmx512 tx, eth tx and hdlc time out at 40 s
-  per instance. TV explores all ISA paths of a block, and these have
-  many branches per bit. Fix: merge paths at join points, or use
-  smaller cuts (the certificate can name more block boundaries).
+Fixed in this round: relational invariants (var = param / var = var, the
+IR-side Houdini above: i2s_master/audio_clocks PROVED), wide words
+popped in pieces (one step, i2s audio_tx PROVED), lines sharing a port
+(ps2 PROVED), WAIT / EVT sources named by condition.
+
+Left:
+
+- **Path explosion.** A loop over a run-time count (a stream of
+  `~words:n`, a CRC'd byte loop, a stuffed frame) forks per iteration on
+  both sides; TV unrolls it until the path bound (`JS_TV_MAX_PATHS`,
+  default 20000; the survey uses 2000) and the paths past it are
+  reported as bounded. No refutation comes from this, only coverage
+  lost. Fix: summarise such loops (a loop invariant at the loop head:
+  the certificate could name loop heads as cuts, with the IR's loop
+  node as their partner).
+- **Timing-shaped differences** are not compared: when a released slot
+  falls on a split line, when a held time ends, a cond entry's
+  threshold. The barrel checker owns them.
 
 ## Stubs: what is not modelled yet
 
-- IR: pulse lines, `wait ~elapsed`, streams with ~until/~count/~into,
-  run-time field widths.
-- ISA: TIME, TSMP, LDX (data tables), PSTAT, PUSH of a pair, WAIT on two
-  sources.
+- IR: pulse lines (and the ISA's OUT seg), `wait ~elapsed`, streams with
+  ~until / ~count / ~into, run-time field widths and skips, a stream's
+  run-time word count (bounded, not stubbed).
+- ISA: OUT of a run-time bit count, STX, WAIT on a port's rxv source
+  (32-51; only the IR's ~until streams use it), PSTAT's timing bits
+  (fixed at the contract's values).
 - A path that uses any of these reports STUB with the list. The rest of
   the instance is still checked.
 - TV ~on cuts: TV cuts at handler addresses, but on the IR side ~on
