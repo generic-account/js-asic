@@ -223,7 +223,7 @@ and stable t c len : src =
      after each). Both restart at a store into c's vars (a CLR of their
      counters, and of P's fired). A wait reads P's stamp (CIN: the latest
      pulse) and Y: the run at that pulse is Y x 4096 - 2.
-   - otherwise (pins): H, held over c (u = 256, thr [long_thr]): H rises at
+   - otherwise (pins, past a chain of 4 held entries: [soft_pins_from]): H, held over c (u = 256, thr [long_thr]): H rises at
      run [long_thr] x 256; its stamp is when, its counter the run / 256
      (saturating at 4095: a run longer than 4095 x 256 + 255 cycles as the
      wait starts counts as that long); a break restarts H, and the wait
@@ -245,9 +245,14 @@ let rec has_pin (x : expr) =
 
 let long_of t (x : expr) = List.assoc_opt x t.longs
 
+(* over pins, the software's only past what a chain of held entries can
+   hold (a chain is exact whatever the run as the wait starts; software
+   past 4095 x 256 + 255 of it is late); a test lowers it *)
+let soft_pins_from = ref (low_entries * one_max)
+
 let long_stable t (x : expr) =
   match x.e with
-  | Stable (c, Cycles n) when n - 1 > one_max -> (
+  | Stable (c, Cycles n) when n - 1 > one_max && (not (has_pin c) || n - 1 > !soft_pins_from) -> (
       match long_of t x with
       | Some l -> Some l
       | None ->

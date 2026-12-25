@@ -669,7 +669,11 @@ let timers () =
 let long_stable () =
   print_endline "stable past one condition entry (vars: after a long hold; pins: a break, a start low)";
   let p = program "long_timer" [ place P.long_timer P.[ la => ui 0; lq => uo 0 ] ] in
-  let bn = bench [ p ] [ ("la", [ (0, ui 0) ]); ("lq", [ (0, uo 0) ]) ] in
+  (* the barrel (e2e): count the pins' 1100000 in software too (past one
+     entry, not only past a chain of 4), as its image is built here *)
+  let keep = !Protodsl.Cond_net.soft_pins_from in
+  Protodsl.Cond_net.soft_pins_from := 1_048_320;
+  let bn = Fun.protect ~finally:(fun () -> Protodsl.Cond_net.soft_pins_from := keep) (fun () -> bench [ p ] [ ("la", [ (0, ui 0) ]); ("lq", [ (0, uo 0) ]) ]) in
   let c = chip bn 0 in
   drive bn "la" (fun cy ->
       if (cy >= 1_900_000 && cy < 2_500_000) || (cy >= 2_500_010 && cy < 3_700_000) || cy >= 3_700_100 then high_ else low_);
