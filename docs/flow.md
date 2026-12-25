@@ -56,9 +56,9 @@ version; readers reject a version they do not know.
 | interface | owner | version | consumers |
 |---|---|---|---|
 | IR | `dsl/src/ir.ml` | `Ir.version` 1 | interpreter, checker, both compilers, image builder, trace tolerances |
-| ISA encoding (A, B) | `hw/src/bisa.ml` | `Bisa.version` 2 (ISA A rev 2 + undefined-opcode fault) | compiler (`compile/barrel_*`), image, ISA interpreter (`compile/barrel_check.ml`), the RTL decoder (`hw/src/bdecode.ml`) |
+| ISA encoding (A, B) | `hw/src/bisa.ml` | `Bisa.version` 3 (ISA A rev 2 + undefined-opcode fault + the condition unit; SFLG's opcode 45 undefined) | compiler (`compile/barrel_*`), image, ISA interpreter (`compile/barrel_check.ml`), the RTL decoder (`hw/src/bdecode.ml`) |
 | port interface | `hw/src/tport.ml` (spec §1-6) | `Tport.version` 2 (late, x8 tick) | barrel.ml's W stage, bchip, the compiler's port model |
-| program image + host protocol | `hw/src/bhost.ml` | `Bhost.version` 4 (shared clocks, first start) | image builder (writer), e2e (reader, host), a board host driver |
+| program image + host protocol | `hw/src/bhost.ml` | `Bhost.version` 5 (shared clocks, first start, cond records, cond tick select) | image builder (writer), e2e (reader, host), a board host driver |
 | trace format + comparator | `dsl/src/trace.ml` | `Trace.version` 1 | e2e (interpreter and RTL sides), `compile/barrel_trace.ml` (ISA interpreter, untimed) |
 
 **Image** (`.img`, text): program words from address 0, data SRAM
@@ -196,15 +196,17 @@ SRAMs, 65.9% core use, longest path 7.87 ns.
     whose first op is its item; the uart transmitter 61, its POP and
     character framing before the OUT). What remains on those boards is
     other causes: the steps between transfers (uart, uart_duplex: the
-    second character), watch slots (frame_buffer, manchester rx, until,
-    cec, wiegand), the send start delay the compiler gives an NRZI word
-    (nrzi tx: ADDT now+264, AT), the lanes' second pin (lanes tx: uo2
+    second character), the send start delay the compiler gives an NRZI
+    word (nrzi tx: ADDT now+264, AT), the lanes' second pin (lanes tx: uo2
     never driven), a hunt left running after its word (hunt: overrun),
     and the receivers that need > 8 slots (fb_rx, nrzi_rx).
-  - **watch slots**: the compiler names them by condition and emits no
-    configuration, and the RTL never fires them, so a WAIT or ON on one
-    blocks for good (spi_pair, spi_read/write, spi_mode1, i2c, i2c_pair,
-    ps2, can_fd, modbus, usb_ls, ethernet, onewire, dali, ir_nec, ons).
+  - **watched conditions** (round 2, item cond): the condition unit
+    (cond.ml) is wired in; the image configures its entries and the code
+    waits on their level / fired bits. Its counters (entries 0-3) count
+    every cycle, every 16 or every 256 (the ctl tick select, exact held
+    times), so a ms-long [stable] fits in one entry or a short chain.
+    The boards that blocked on a watch slot now run on until their next
+    divergence.
   - **steps between transfers**: the compiler's timing check is per
     transfer (and per loop: throughput only), so the line setup and DRV
     between two sends, or a receive's restart, are not counted against
@@ -221,7 +223,7 @@ SRAMs, 65.9% core use, longest path 7.87 ns.
   that several data ports clock in turn (jtag: tap and scan; qspi: spi
   tx, spi rx and quad) fits since round 2: bchip's shared-clock pin
   drivers (1 + j: clock nets 2j and 2j + 1 merged; 3: all four).
-- Image gaps: **copies** (bchip has no copy path) and **watch slots**.
+- Image gaps: **copies** (bchip has no copy path).
 - The chip has 8 channels, and one code copy per instance with channels.
   Most combos therefore overflow the channels and the program SRAM (see
   `fit.txt`). The study's combos assumed shared code.

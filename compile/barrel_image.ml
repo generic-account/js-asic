@@ -9,8 +9,15 @@
    the code's channel indexes become chip channels (PUSH, POP, CHK and the
    channel event sources), its CRC table indexes the chip's (equal (width,
    poly) entries merged), its LDX table offsets the copy's own tables, and
-   its chip nets (PCFGI mode csel, extended rnet) the image's (one net per
-   watched pin, shared by the threads). Port numbers are chip ports already
+   its condition entries (pseudo-ports 24-31, the level / fired sources,
+   SFLG and CLR masks) and soft flags the image's, and its nets (PCFGI
+   mode csel, extended rnet: net k = cond entry k < 4) with them.
+   Condition entries: chip-wide (8, Cond_net), each thread's in its
+   order; one that no thread owns (clears its fired bit or counter,
+   writes its thr) is shared by threads with the same configuration;
+   those with a counter or a net take 0-3. Their configuration is host
+   writes in the image (Bhost: cond records), loaded before the threads
+   start: no setup code. Soft flags: chip-wide, each thread's own. Port numbers are chip ports already
    (one port per pin, Bisa.port_of_pin). Clock-out: each data port that
    drives a clock pin gets a clock net, and the clock pin's driver takes
    it; a clock pin two or more data ports clock in turn (jtag: tap, scan;
@@ -117,8 +124,11 @@ let x_rnet = Barrel_lower.Pm.x_rnet
 (* A thread started before go (Bhost section 2 "first") runs its entry's
    line setup before cycle 0. From the entry, the segment: the ops up to
    the first that is not one of PCFG, LD, LDX, LDI, ALU, NOP (movable) or
-   POP, PUSH, CHK, TIME, SFLG, ADDT, SETT, a WAIT for T alone (kept: they
-   run after go, in order). Of the movable
+   POP, PUSH, CHK, TIME, ADDT, SETT, a PCFG of a cond pseudo-port (24-31:
+   a CLR, SFLG, PAD or run-time thr; the image's cond records are host
+   writes before go, load_ops), a WAIT for T alone (kept: they run after
+   go, in order: a cond command acts on fired bits and flags that the
+   pins move, so it stays where the entry has it). Of the movable
    ones, those that read nothing a kept op before them writes, and write
    nothing a kept op before them reads or writes, flags included, go to
    the pre-run (P ops then DONE); every read must see the same writer and
@@ -128,10 +138,11 @@ let x_rnet = Barrel_lower.Pm.x_rnet
    segment's head (ready_pc = entry + |P|). A PCFG is safe before go: the
    boot stopped every port, none is running, so it neither blocks nor
    moves a pin. *)
-let movable (o : B.op) = match o with Pcfg _ | Ld _ | Ldx _ | Ldi _ | Alu _ | Nop -> true | _ -> false
+let movable (o : B.op) = match o with Pcfg { p; _ } when B.is_cond_port p -> false | Pcfg _ | Ld _ | Ldx _ | Ldi _ | Alu _ | Nop -> true | _ -> false
 let keepable (o : B.op) =
   match o with
-  | Pop _ | Push _ | Chk _ | Time _ | Sflg _ | Addt _ | Sett _ -> true
+  | Pop _ | Push _ | Chk _ | Time _ | Addt _ | Sett _ -> true
+  | Pcfg { p; _ } -> B.is_cond_port p
   (* a wait for T (a hold): no branch, no port it could see configured *)
   | Wait { src0; src1; _ } -> (src0 = B.src_t || src0 = B.src_always) && src1 = B.src_none
   | _ -> false
@@ -250,17 +261,22 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
         i
   in
   let next_ch = ref 0 in
-  let watches = ref 0 in
-  (* chip nets: the chip port of the pin each carries *)
-  let nets = ref [] in
-  let net_of port =
-    match List.find_index (( = ) port) !nets with
-    | Some k -> k
+  (* condition entries: (key, low, owned), in allocation order (a
+     position; numbers after all threads: [cond_num]) *)
+  let cents = ref [] and cflags = ref 0 in
+  let cond_fix = ref [] (* (base, length, local entry -> position, local flag -> chip flag, local net -> local entry) *) in
+  let cond_pos (c : Lay.cond) key =
+    let rec find i = function
+      | [] -> None
+      | (k, _, owned) :: r -> if k = key && (not owned) && not c.owned then Some i else find (i + 1) r
+    in
+    match find 0 !cents with
+    | Some i ->
+        cents := List.mapi (fun j (k, l, o) -> if j = i then (k, l || c.low, o) else (k, l, o)) !cents;
+        i
     | None ->
-        nets := !nets @ [ port ];
-        let k = List.length !nets - 1 in
-        if k >= Js_asic.Bchip.nets then problem "chip nets %d > %d" (k + 1) Js_asic.Bchip.nets;
-        k land 3
+        cents := !cents @ [ (key, c.low, c.owned) ];
+        List.length !cents - 1
   in
   (* clock nets (data ports driving a clock pin) and pin drivers: each
      clock pin's data ports, collected over the threads, allocated after *)
@@ -285,7 +301,7 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
             let key = bi.process in
             let entries, chmap =
               match Hashtbl.find_opt shared key with
-              | Some x when not has_chans -> x
+              | Some x when (not has_chans) && lay.conds = [] -> x
               | _ ->
                   (* a new copy of the code *)
                   let chmap =
@@ -306,10 +322,15 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
                   ignore crc_wide;
                   let ch c = match List.nth_opt chmap c with Some x -> x land 7 | None -> problem "%s: channel index %d unmapped" bi.name c; 0 in
                   let src s = match chan_src s with Some (c, b) -> b + ch c | None -> s in
-                  (* the code's nets -> the image's *)
-                  let netmap = List.map (fun port -> if port < 0 then (problem "%s: a net on a pin with no port" bi.name; 0) else net_of port) lay.nets in
-                  let net k = match List.nth_opt netmap k with Some g -> g | None -> k in
-                  let ident = List.for_all (fun (k, g) -> k = g) (List.mapi (fun k g -> (k, g)) netmap) in
+                  (* the code's condition entries and soft flags -> the image's *)
+                  let fmap = Array.init lay.flags (fun j -> !cflags + j) in
+                  cflags := !cflags + lay.flags;
+                  let emap = Array.make (List.length lay.conds) 0 in
+                  List.iteri
+                    (fun k (c : Lay.cond) ->
+                      let src : Lay.csrc -> _ = function Cpin p -> `P p | Cflag j -> `F fmap.(j) | Cent j -> `E emap.(j) | Czero -> `Z in
+                      emap.(k) <- cond_pos c (src c.a, src c.b, c.lut, c.held, c.thr))
+                    lay.conds;
                   let reloc k (o : B.op) : B.op =
                     let o = Barrel_code.retarget (fun t -> t + base) o in
                     match o with
@@ -321,13 +342,6 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
                     | Wait x -> Wait { x with src0 = src x.src0; src1 = src x.src1 }
                     | On x -> On { x with src = src x.src }
                     | Evt x -> Evt { x with src = src x.src }
-                    | Pcfg ({ reg = 0; b = I v; _ } as x) when v land pm_ck <> 0 ->
-                        Pcfg { x with b = I ((v land lnot 0xC0) lor (net ((v lsr 6) land 3) lsl 6)) }
-                    | Pcfg ({ reg = 3; sub; b = I v; _ } as x) when sub = x_rnet && v land 1 = 1 ->
-                        Pcfg { x with b = I ((v land lnot 6) lor (net ((v lsr 1) land 3) lsl 1)) }
-                    | Pcfg { reg; sub; b = R _; _ } when (reg = 0 || (reg = 3 && sub = x_rnet)) && not ident ->
-                        problem "%s: a register-form PCFG of a net field (the image cannot renumber its nets)" bi.name;
-                        o
                     | Crc x -> Crc { x with poly = (match List.nth_opt r.polys x.poly with Some wp -> poly_of wp land 3 | None -> x.poly) }
                     | Ldx x when x.off >= Lay.table_base ->
                         table_fix := (base + k, tbase + (x.off - Lay.table_base)) :: !table_fix;
@@ -335,6 +349,7 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
                     | o -> o
                   in
                   let ops = Array.mapi reloc la.a_ops in
+                  cond_fix := (base, Array.length ops, emap, fmap, Array.of_list lay.nets, bi.name) :: !cond_fix;
                   code := ops :: !code;
                   pc := !pc + Array.length ops;
                   let entries = List.map (fun (n, l) -> (n, base + Barrel_code.resolve la.a_label l)) r.entries in
@@ -374,7 +389,6 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
                 let i = match ph with Ir.Ui i -> i | Uo i -> 8 + i | Uio i -> 16 + i in
                 if H.port_of_phys i = None then problem "%s: pin %s is the host SPI's" bi.name (Trace.pin_name i))
               ii.pins;
-            watches := !watches + r.watches;
             let slots =
               match (bi.slots_a, bi.alone_a) with
               | Some s, _ -> s
@@ -424,7 +438,24 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
         pindrv := !pindrv @ [ (cp, 4 + k) ]))
     single;
   if !next_ch > max_chans then problem "channels %d > %d" !next_ch max_chans;
-  if !watches > 0 then gap "watch slots: %d named by condition, no configuration emitted" !watches;
+  (* condition entries: those needing a counter or a net in 0-3 *)
+  let ne = List.length !cents in
+  let lows = List.filter (fun i -> let _, l, _ = List.nth !cents i in l) (List.init ne Fun.id) in
+  let rest = List.filter (fun i -> not (List.mem i lows)) (List.init ne Fun.id) in
+  if ne > Cond_net.entries then problem "condition entries %d > %d" ne Cond_net.entries;
+  if List.length lows > Cond_net.low_entries then problem "condition entries with a counter or a net %d > %d" (List.length lows) Cond_net.low_entries;
+  if !cflags > 8 then problem "soft flags %d > 8" !cflags;
+  let cond_num = Array.make ne 0 in
+  List.iteri (fun n i -> cond_num.(i) <- n land 7) (lows @ rest);
+  let conds_img =
+    let by_num = List.sort compare (List.mapi (fun i _ -> (cond_num.(i), i)) !cents) in
+    List.map
+      (fun (_, i) ->
+        let (a, b, lut, held, thr), _, _ = List.nth !cents i in
+        let s = function `P p -> p | `F f -> Js_asic.Cond.src_flag + (f land 7) | `E j -> Js_asic.Cond.src_entry + cond_num.(j) | `Z -> 40 in
+        (Js_asic.Cond.src_word (s a) (s b), lut, (if held then Js_asic.Cond.ctl_word ~mode:Js_asic.Cond.m_held ~n:1 else 0), thr))
+      by_num
+  in
   (* the boot program: each port's idle (mode idle bits; clock-out's ext
      register; a STOP puts the pin there), then DONE; run by the host
      before cycle 0 (Bhost section 2) *)
@@ -443,6 +474,43 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
   let boot_pc = if boot_ops = [] then None else Some !pc in
   if boot_ops <> [] then code := Array.of_list (boot_ops @ [ B.Done ]) :: !code;
   let prog = Array.concat (List.rev !code) in
+  (* the code's entries, soft flags and nets, numbered *)
+  List.iter
+    (fun (base, len, emap, fmap, nets, name) ->
+      let e k = if k < Array.length emap then cond_num.(emap.(k)) else (problem "%s: condition entry %d unmapped" name k; k) in
+      let f j = if j < Array.length fmap then fmap.(j) land 7 else (problem "%s: soft flag %d unmapped" name j; j) in
+      let net k = if k < Array.length nets then (let g = e nets.(k) in if g >= 4 then problem "%s: net %d in entry %d" name k g; g land 3) else k in
+      let masks m g = List.fold_left (fun acc j -> if m land (1 lsl j) <> 0 then acc lor (1 lsl g j) else acc) 0 (List.init 8 Fun.id) in
+      let src s =
+        if s >= 120 then B.src_level (e (s - 120))
+        else if s >= 84 && s < 88 then B.src_fired (e (s - 84))
+        else if s >= 116 && s < 120 then B.src_fired (e (s - 112))
+        else s
+      in
+      let cp p = B.cond_port (e (p - 24)) in
+      for k = base to base + len - 1 do
+        prog.(k) <-
+          (match prog.(k) with
+          | Wait x -> Wait { x with src0 = src x.src0; src1 = src x.src1 }
+          | On x -> On { x with src = src x.src }
+          | Evt x -> Evt { x with src = src x.src }
+          | Pcfg ({ p; reg; b = I m; _ } as x) when B.is_cond_port p && reg = B.ca_sflg -> Pcfg { x with b = I (masks m f lor (masks (m lsr 8) f lsl 8)) }
+          | Pcfg ({ p; reg; b = I m; _ } as x) when B.is_cond_port p && reg = B.ca_clr -> Pcfg { x with b = I (masks m e lor (masks (m lsr 8) e lsl 8)) }
+          | Pcfg { p; reg; b = R _; _ } when B.is_cond_port p && (reg = B.ca_sflg || reg = B.ca_clr) ->
+              problem "%s: a register-form SFLG / CLR (the image cannot renumber its masks)" name;
+              prog.(k)
+          | Pcfg ({ p; _ } as x) when B.is_cond_port p -> Pcfg { x with p = cp p }
+          | Pstat ({ p; _ } as x) when B.is_cond_port p -> Pstat { x with p = cp p }
+          | Pabort { p } when B.is_cond_port p -> Pabort { p = cp p }
+          | Cin x -> Cin { x with k = e x.k }
+          | Pcfg ({ reg = 0; b = I v; _ } as x) when v land pm_ck <> 0 -> Pcfg { x with b = I ((v land lnot 0xC0) lor (net ((v lsr 6) land 3) lsl 6)) }
+          | Pcfg ({ reg = 3; sub; b = I v; _ } as x) when sub = x_rnet && v land 1 = 1 -> Pcfg { x with b = I ((v land lnot 6) lor (net ((v lsr 1) land 3) lsl 1)) }
+          | Pcfg { reg; sub; b = R _; _ } when (reg = 0 || (reg = 3 && sub = x_rnet)) && Array.length nets > 0 ->
+              problem "%s: a register-form PCFG of a net field (the image cannot renumber its nets)" name;
+              prog.(k)
+          | o -> o)
+      done)
+    !cond_fix;
   if Array.length prog > prog_words then problem "program %d words > %d" (Array.length prog) prog_words;
   (* data: pages, tables, rings *)
   let next = ref 0 in
@@ -555,7 +623,7 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
       threads = threads_img;
       chans = List.map (fun (_, _, _, _, c) -> c) rings;
       polys = !polys;
-      nets = !nets;
+      conds = conds_img;
       cknets = !cknets;
       pindrv = !pindrv;
       boot = boot_pc;

@@ -36,10 +36,8 @@ let facts (op : Bi.op) : R.facts =
   | Nop | Alu _ | Ldi _ | St _ | Stx _ | Time _ -> p
   | Crc _ | Ld _ | Ldx _ -> { p with late = true }
   | Pop _ -> { port with late = true }
-  | Push _ | Out _ | At _ | In _ | Drv _ | Pcfg _ | Pstat _ | Pabort _ | Outc _ | Inc _ -> port
+  | Push _ | Out _ | At _ | In _ | Cin _ | Drv _ | Pcfg _ | Pstat _ | Pabort _ | Outc _ | Inc _ -> port
   | Chk _ | Rdp _ | Evt _ -> { p with port_user = true }
-  (* SFLG: a NOP in the RTL (watch slots); its read kept, conservatively *)
-  | Sflg _ -> p
   | Sett _ | Addt _ | B _ | Bi _ | Dbnz _ | Jmp _ | Call _ | Ret | Done | Fail _ | On _ | Off _ -> ctl
   | Wait _ -> { ctl with port_user = true }
 

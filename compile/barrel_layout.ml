@@ -4,12 +4,24 @@
 
 type home = Reg of int | Page of int
 
+(* a condition entry's source (Cond_net.src): a chip port's pin_s, the
+   instance's soft flag k, its entry k, 0 *)
+type csrc = Cpin of int | Cflag of int | Cent of int | Czero
+
+(* a condition entry as the instance has it (local numbers): sources,
+   LUT, held (else plain), thr; [low]: needs entries 0-3 (a counter, a
+   net); [owned]: its thread clears its fired bit or counter or writes
+   its thr (not shared with another thread's) *)
+type cond = { a : csrc; b : csrc; lut : int; held : bool; thr : int; low : bool; owned : bool }
+
 type t = {
   homes : ((int * int) * home) list; (* (IR reg id, 16-bit word k) -> where it lives *)
   chans : int list; (* the code's channel index i -> the IR chan_id *)
   ports : (int list * int list * int option) list; (* the code's line k -> (tx pins, rx pins, clock pin), chip ports (Bisa.port_of_pin) *)
   tables : (int * int list) list; (* LDX tables: offset from [table_base], the words *)
-  nets : int list; (* the code's chip net k (PCFG mode csel, rnet) -> the chip port of the pin it carries *)
+  nets : int list; (* the code's chip net k (PCFG mode csel, rnet) -> its condition entry (a plain copy of the pin) *)
+  conds : cond list; (* the condition entries, local entry k (the code's pseudo-port 24 + k, sources 120 + k ...) *)
+  flags : int; (* soft flags, local k (SFLG masks) *)
   co : (int * int) list; (* clock-out: (clock pin's chip port, the data port whose ck_o drives it) *)
   boot : (int * int * (int * int) list) list; (* per port: its first mode's idle bits (idle_lvl, idle_drv, od) and its clock-out ext register (number, value) *)
 }
@@ -17,4 +29,4 @@ type t = {
 (* LDX table words: [table_base + off] (Barrel_lower.mux) *)
 let table_base = 0x200
 
-let empty = { homes = []; chans = []; ports = []; tables = []; nets = []; co = []; boot = [] }
+let empty = { homes = []; chans = []; ports = []; tables = []; nets = []; conds = []; flags = 0; co = []; boot = [] }

@@ -186,7 +186,8 @@ let fit_problems isa i =
       @ (if r.ports > B.ports then [ "ports" ] else [])
       @ (if r.nets > 4 then [ Printf.sprintf "nets %d > 4" r.nets ] else [])
       @ (if r.ons > 4 then [ Printf.sprintf "~on %d > 4" r.ons ] else [])
-      @ (if r.watches > 8 then [ Printf.sprintf "watches %d > 8" r.watches ] else [])
+      @ (if r.watches > 8 then [ Printf.sprintf "condition entries %d > 8" r.watches ] else [])
+      @ (if r.lows > 4 then [ Printf.sprintf "condition entries with a counter or a net %d > 4" r.lows ] else [])
       @ (if r.sflags > 8 then [ "soft flags" ] else [])
       @ if i.roundtrip <> [] then [ "encoding" ] else []
 
@@ -207,6 +208,38 @@ let program_bits isa (g : group) =
 
 let group_slots isa g = List.fold_left (fun acc i -> match (acc, slots i isa) with Some a, Some s -> Some (a + s) | _ -> None) (Some 0) g.members
 
+(* The condition entries a group of threads takes chip-wide, as
+   barrel_image.ml allocates them (equal entries no thread owns are
+   shared; soft flags are each thread's): (entries, of those in 0-3,
+   soft flags). *)
+let group_conds (members : inst list) =
+  let cents = ref [] and flags = ref 0 in
+  List.iter
+    (fun i ->
+      match i.lowered with
+      | None -> ()
+      | Some r ->
+          let lay = r.L.layout in
+          let f0 = !flags in
+          flags := !flags + lay.flags;
+          let emap = Array.make (List.length lay.conds) 0 in
+          List.iteri
+            (fun k (c : Barrel_layout.cond) ->
+              let src : Barrel_layout.csrc -> _ = function Cpin p -> `P p | Cflag j -> `F (f0 + j) | Cent j -> `E emap.(j) | Czero -> `Z in
+              let key = (src c.a, src c.b, c.lut, c.held, c.thr) in
+              let rec find j = function [] -> None | (k', _, o) :: rest -> if k' = key && (not o) && not c.owned then Some j else find (j + 1) rest in
+              emap.(k) <-
+                (match find 0 !cents with
+                | Some j ->
+                    cents := List.mapi (fun j' (k', l, o) -> if j' = j then (k', l || c.low, o) else (k', l, o)) !cents;
+                    j
+                | None ->
+                    cents := !cents @ [ (key, c.low, c.owned) ];
+                    List.length !cents - 1))
+            lay.conds)
+    members;
+  (List.length !cents, List.length (List.filter (fun (_, l, _) -> l) !cents), !flags)
+
 let group_fit isa g =
   let th = List.length g.members in
   let sl = group_slots isa g in
@@ -217,6 +250,10 @@ let group_fit isa g =
     @ (match sl with None -> [ "a thread > 8 slots" ] | Some s when s > 8 -> [ Printf.sprintf "slots %d" s ] | _ -> [])
     @ (if po > B.ports then [ Printf.sprintf "ports %d" po ] else [])
     @ (if ck > 4 then [ Printf.sprintf "nets %d" ck ] else [])
+    (* the condition unit is the chip's *)
+    @ (let ne, nl, nf = group_conds g.members in
+       let over what n lim = if n > lim then [ Printf.sprintf "%s %d > %d" what n lim ] else [] in
+       over "condition entries" ne 8 @ over "condition entries with a counter or a net" nl 4 @ over "soft flags" nf 8)
     @ List.concat_map (fun i -> List.map (fun p -> i.name ^ ": " ^ p) (List.filter (fun p -> not (String.starts_with ~prefix:"slots > 8" p)) (fit_problems isa i))) g.members
   in
   (th, sl, po, ck, probs)

@@ -219,6 +219,10 @@ let step s ~events =
         s.p <- d mod 8 = 0
     | Pcfg { p; reg; sub; b } -> ev s "pcfg%d/%d/%d=%d" p reg sub (match b with R r -> s.r.(r) | I i -> i land m16)
     | Pstat { r; p } -> s.r.(r) <- draw s land 0xFF; ev s "pstat%d" p
+    | Cin { r; k; cnt } ->
+        s.r.(r) <- (draw s lsr 3) land m16;
+        s.p <- false;
+        ev s "cin%d%s" k (if cnt then "c" else "")
     | Pabort { p } -> ev s "pabort%d" p
     | Time { rd } -> s.r.(rd) <- draw s land m16
     | Sett { ra } -> ev s "sett=%d" s.r.(ra)
@@ -230,7 +234,6 @@ let step s ~events =
     | Dbnz { ra; target } ->
         s.r.(ra) <- (s.r.(ra) - 1) land m16;
         if s.r.(ra) <> 0 then s.pc <- target
-    | Sflg { k; ra } -> ev s "sflg%d=%b" k (s.r.(ra) <> 0)
     | B { cc = c; target } -> if cc s c then s.pc <- target
     | Bi { kind; ra; imm; target } ->
         let v = s.r.(ra) in

@@ -3000,7 +3000,8 @@ module Barrel = struct
   let threads = 8
   let slots = 8
   let ports = 24
-  let watches = 8
+  let watches = Cond_net.entries (* the chip's condition entries *)
+  let low_entries = Cond_net.low_entries (* those with a counter, stamp, filter, net *)
   let flags = 8
   let ons = 4
 
@@ -3024,6 +3025,7 @@ module Barrel = struct
     ports : int;
     clocks : int;
     watches : int;
+    low : int;
     flags : int;
     ons : int;
     words : int;
@@ -3093,13 +3095,12 @@ module Barrel = struct
     let over what n limit = if n > limit then [ Printf.sprintf "process %s: %d %s; a thread has %d" p.p_name n what limit ] else [] in
     let problems =
       List.filter_map (fun (x : xfer) -> Option.map (fun m -> "process " ^ p.p_name ^ ": " ^ m) x.problem) xs
-      @ over "watched conditions" b.b_watches watches
-      @ over "vars in watched conditions (soft flags)" b.b_sflags flags
+      @ List.map (fun m -> Printf.sprintf "process %s: %s" p.p_name m) b.b_issues
       @ over "machine ~on entries armed at once" b.b_ons ons
       @ List.map (fun m -> "process " ^ m) b.b_issues
       @ (if b.b_words > sram_words then [ Printf.sprintf "process %s: about %d program words; the program SRAM holds %d" p.p_name b.b_words sram_words ] else [])
     in
-    { process = p.p_name; slots; pauses; xfers = xs; ports = b.b_ports; clocks = b.b_clocks; watches = b.b_watches; flags = b.b_sflags; ons = b.b_ons; words = b.b_words; problems }
+    { process = p.p_name; slots; pauses; xfers = xs; ports = b.b_ports; clocks = b.b_clocks; watches = b.b_watches; low = b.b_low; flags = b.b_sflags; ons = b.b_ons; words = b.b_words; problems }
 
   let of_ir = needs
   let sram () = match !target with Barrel { sram_words } -> sram_words | Engine -> default_sram_words
@@ -3138,6 +3139,17 @@ module Barrel = struct
     @ (if words > sram_words then
          [ Printf.sprintf "program %s: about %d program words (one copy per process: %s); the program SRAM holds %d" prog words (who (fun n -> string_of_int n.words)) sram_words ]
        else [])
+    (* the condition unit is the chip's: its entries and soft flags are
+       shared by the threads (the image allocates them; a thread's are
+       counted apart, an upper bound of the image's) *)
+    @ (let sum f = List.fold_left (fun a (_, n) -> a + f n) 0 ns in
+       let chk what f limit =
+         let n = sum f in
+         if n > limit then [ Printf.sprintf "program %s: %d %s (%s); the condition unit has %d" prog n what (who (fun m -> string_of_int (f m))) limit ] else []
+       in
+       chk "condition entries" (fun n -> n.watches) watches
+       @ chk "condition entries with a counter or a net" (fun n -> n.low) low_entries
+       @ chk "soft flags (vars in watched conditions)" (fun n -> n.flags) flags)
     @ List.concat_map (fun (_, n) -> n.problems) ns
 
   let report ?(sram_words = default_sram_words) (p : Ir.program) =

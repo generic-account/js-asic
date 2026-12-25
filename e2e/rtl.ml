@@ -470,7 +470,7 @@ let probe prog =
       threads = [ { tid = 0; inst = "probe"; process = "probe"; page = 1; t_slots = 1; entries = [ ("run", 0) ]; firsts = []; regs = [ { r_name = "w"; r_kind = Result; r_width = 16; r_offs = [ 3 ] } ]; fifos = []; ports = [] } ];
       chans = [];
       polys = [];
-      nets = [];
+      conds = [];
       cknets = [];
       pindrv = [];
       boot = None;

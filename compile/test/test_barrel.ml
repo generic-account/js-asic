@@ -1,5 +1,6 @@
 (* The barrel targets: every instance of every board compiles on ISA A and
-   ISA B, every word encodes and decodes to itself, and the size and fit
+   ISA B (but those with a [stable] longer than the condition unit's 4
+   chained held entries, 16k cycles: [long_stable]), every word encodes and decodes to itself, and the size and fit
    report holds together (B packs A's ops two a word; a few slot counts
    and fits the study relies on). Then the timing model between
    transfers (Barrel_time's junction) on three small programs. *)
@@ -112,6 +113,14 @@ let junctions () =
   check (Printf.sprintf "counter: alone %s" (match rc.slots_alone with Some k -> string_of_int k | None -> ">8")) (rc.slots_alone = Some 1);
   check (Printf.sprintf "counter: more slots for the work between words (%s)" (match rc.slots with Some k -> string_of_int k | None -> ">8"))
     (match rc.slots with Some k -> k > 1 | None -> false)
+(* rejected by the condition unit's size: ms-long [stable]s *)
+let long_stable =
+  [ "cec/cec_device"; "dali/controller"; "dali/monitor"; "dmx512/transmitter"; "dmx512/receiver"; "ir_nec/ir_tx"; "ir_nec/ir_rx"; "lin/lin_node"; "usb_ls/usb_device"; "wiegand/wiegand_reader" ]
+
+let contains s sub =
+  let n = String.length sub in
+  let rec go i = i + n <= String.length s && (String.sub s i n = sub || go (i + 1)) in
+  go 0
 
 let () =
   junctions ();
@@ -120,7 +129,10 @@ let () =
   List.iter
     (fun (i : Barrel.inst) ->
       let n = i.board ^ "/" ^ i.name in
-      (match i.error with Some m -> check (n ^ ": " ^ m) false | None -> ());
+      (match i.error with
+      | Some m when List.mem n long_stable -> check (n ^ ": rejected for a long stable: " ^ m) (contains m "held entries chained")
+      | Some m -> check (n ^ ": " ^ m) false
+      | None -> check (n ^ ": compiles, expected a long-stable reject") (not (List.mem n long_stable)));
       List.iter (fun w -> check (n ^ ": round trip " ^ w) false) i.roundtrip;
       (* the code transforms (Barrel_opt, Barrel_outline) against the code as lowered *)
       (match i.lowered with
@@ -210,7 +222,7 @@ let () =
       check "13 combos" (List.length combos = 13);
       let fits name = let _, _, _, _, p = Barrel.group_fit isa (List.find (fun (g : Barrel.group) -> g.g_name = name) (boards @ combos)) in p = [] in
       List.iter (fun g -> check (g ^ " fits") (fits g)) [ "ethernet" ];
-      List.iter (fun g -> check (g ^ " does not fit") (not (fits g))) [ "uart"; "dshot"; "8 x usb"; "qspi + 8 slow"; "eth + 8 others" ];
+      List.iter (fun g -> check (g ^ " does not fit") (not (fits g))) [ "uart"; "dshot"; "i2s_slave + can_fd + usb + ws2812 x2"; "8 x usb"; "qspi + 8 slow"; "eth + 8 others" ];
       (* one program copy per process *)
       let g8 = List.find (fun (g : Barrel.group) -> g.g_name = "8 uart tx") combos in
       check "8 uart tx: one copy" (Barrel.program_bits isa g8 = Barrel.bits isa (Barrel.words (find "uart" "transmitter") isa)))
@@ -310,6 +322,29 @@ let () =
           b.image.threads)
     All_boards.all;
   check (Printf.sprintf "pre-runs on most boards (%d)" !firsts) (!firsts >= 20);
+  (* the condition unit: ethernet's entries, the held ones in 0-3:
+     carrier_lost (rd unchanged for 12 samples: one held entry over a =
+     a', LUT 9999, thr 10), quiet and busy on it (thr 575, 26), clear on
+     busy (383); plain: ~busy & a soft flag, ~carrier_lost *)
+  let image b names =
+    let ir = Protodsl.Proto.ir (List.assoc b All_boards.all) in
+    let insts = List.filter (fun (i : Barrel.inst) -> i.board = b) insts in
+    List.filter (fun ((ii : Protodsl.Ir.instance), _) -> names = [] || List.mem ii.i_name names) (List.combine ir.instances insts)
+  in
+  let eth = Barrel_image.build ~board:"ethernet" (image "ethernet" []) ~copies:[] in
+  (* the data SRAM aside: eth_tx's 1514-byte ring is unpacked since its
+     first stream moves one word (round 2 item 2), 1586 words > 1024 *)
+  check (Printf.sprintf "ethernet image loads but for its rings (%s)" (String.concat "; " eth.problems)) (List.for_all (fun m -> contains m "data SRAM") eth.problems);
+  let show (a, l, c, t) = Printf.sprintf "%x %x %x %d" a l c t in
+  let want = [ "a0f 9999 1 10"; "a18 aaaa 1 575"; "a18 5555 1 26"; "a1a 5555 1 383"; "81a a0a 0 0"; "a18 5555 0 0" ] in
+  check
+    (Printf.sprintf "ethernet cond records: %s" (String.concat "; " (List.map show eth.image.conds)))
+    (List.map show eth.image.conds = want);
+  (* more than 8 entries chip-wide: the image says so (ethernet's 8 and an i2c node's) *)
+  let both = Barrel_image.build ~board:"x" (image "ethernet" [] @ image "i2c_pair" [ "i2c_node#1" ]) ~copies:[] in
+  check
+    (Printf.sprintf "ethernet + i2c: too many entries (%s)" (String.concat "; " both.problems))
+    (List.exists (fun m -> contains m "condition entries") both.problems);
   if !fails > 0 then (
     Printf.printf "%d failures\n" !fails;
     exit 1)
