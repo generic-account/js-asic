@@ -3631,9 +3631,8 @@ let soft_stable st (l : Cond_net.long) (c : expr) =
     | Some h ->
         let r = alloc st in
         emit st (Evt { rd = r; src = B.src_level h });
-        alu st CMP 0 r (I 0);
-        release st r;
-        emit st (B { cc = Z; target = top })
+        emit st (Bi { kind = Beq; ra = r; imm = 0; target = top });
+        release st r
     | None -> ());
     dec_branch st kc more;
     release st kc

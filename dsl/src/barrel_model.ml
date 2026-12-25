@@ -1406,13 +1406,13 @@ and step st (n : node) =
      soft_stable): over vars, the test of c, WAIT, the reads (5), rem (6)
      and the chunks' setup and WAIT (17); over pins, the reads, both
      paths and the rem (29), the chunks (17); after the last WAIT the
-     check (3, pins) and the count (2) *)
+     check (2, pins: EVT, BEQI) and the count (2) *)
   | Wait (c, None, None, _) when Cond_net.long_of st.cn c <> None ->
       st.last <- None;
       let pin = match Cond_net.long_of st.cn c with Some (Lpin _) -> true | _ -> false in
       (match c.e with Stable (x, _) when not pin -> op st (test st x + 1 + 5 + 6 + 17) | _ -> op st (29 + 17));
       st.pend <- [];
-      op st ((if pin then 3 else 0) + 2)
+      op st ((if pin then 2 else 0) + 2)
   (* /r3-g *)
   | Wait (c, t, el, else_) ->
       st.last <- None;
