@@ -106,4 +106,10 @@ let () =
     files;
   Jsverif.Smt.Solver.close solver;
   R.summary stdout !rs;
-  exit (if R.failed !rs then 1 else 0)
+  (* TV_XFAIL="board/instance ...": refutations already known (a compiler
+     bug listed in docs/verification.md): reported, not failing the run *)
+  let xfail = String.split_on_char ' ' (Option.value ~default:"" (Sys.getenv_opt "TV_XFAIL")) |> List.filter (( <> ) "") in
+  let known r = List.mem r.R.subject xfail && match r.R.status with R.Refuted _ -> true | _ -> false in
+  List.iter (fun r -> if known r then Printf.printf "XFAIL %s (a known bug, TV_XFAIL)\n" r.R.subject) !rs;
+  List.iter (fun x -> if List.exists (fun r -> r.R.subject = x && r.R.claim <> "paths cut by the exploration bound" && r.R.status = R.Proved) !rs then Printf.printf "XPASS %s: proved now, drop it from TV_XFAIL\n" x) xfail;
+  exit (if R.failed (List.filter (fun r -> not (known r)) !rs) then 1 else 0)

@@ -645,6 +645,56 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
             irn)
         isaps)
     !cuts;
+  (* the image's first start (Barrel_image.setup_segment): an entry's
+     segment with its pre-run ops first must end as the entry's order
+     does: registers, flags, page, each port register's last PCFG value,
+     and the same steps *)
+  let prerun_issues = ref [] and prerun_n = ref 0 in
+  List.iter
+    (fun (addr, (pre, n)) ->
+      incr prerun_n;
+      let order = pre @ List.filter (fun i -> not (List.mem i pre)) (List.init n Fun.id) in
+      let env = { (env (List.hd !cuts)) with X.page_init = env_page_init "pre" } in
+      let st0 =
+        { X.r = Array.init 8 (fun i -> S.var (Printf.sprintf "j.pre.r%d" i) 16); fl = { z = S.var "j.pre.Z" 1; c = S.var "j.pre.C" 1; n = S.var "j.pre.N" 1; p = S.var "j.pre.P" 1 };
+          pc = addr; lr = None; page = E.IM.empty; ons = Array.make 4 None; ports = E.IM.empty; sflags = E.IM.empty; evs = []; cond = []; run = 0; samples = E.SM.empty;
+          pos = E.SM.empty; fuel = 100; ns = ""; fired = false; cph = E.IM.empty }
+      in
+      let run order =
+        List.fold_left
+          (fun acc i ->
+            match acc with
+            | None -> None
+            | Some (st, cfg) -> (
+                let a = addr + i in
+                match cert.ops.(a) with
+                | Js_asic.Bisa.Pcfg { p; reg; sub; b } when not (Js_asic.Bisa.is_cond_port p) ->
+                    let v = match b with R r -> st.X.r.(r) | I k -> S.of_int ~width:16 (k land 0xFFFF) in
+                    Some (st, ((p, reg, sub), v) :: List.remove_assoc (p, reg, sub) cfg)
+                | _ -> (
+                    match X.step env { st with X.pc = a } with
+                    | [ Either.Left st' ] -> Some (st', cfg)
+                    | _ | (exception _) -> None)))
+          (Some (st0, [])) order
+      in
+      match (run (List.init n Fun.id), run order) with
+      | Some (a, ca), Some (b, cb) ->
+          let evs_ok = List.length a.evs = List.length b.evs && List.for_all2 (fun x y -> E.show_ev x = E.show_ev y) a.evs b.evs in
+          let keys = List.sort_uniq compare (List.map fst ca @ List.map fst cb) in
+          let pages = List.sort_uniq compare (List.map fst (E.IM.bindings a.page) @ List.map fst (E.IM.bindings b.page)) in
+          let pg (st : X.st) o = match E.IM.find_opt o st.page with Some v -> v | None -> env.page_init o in
+          let eqs =
+            List.init 8 (fun i -> S.eq a.r.(i) b.r.(i))
+            @ [ S.eq a.fl.z b.fl.z; S.eq a.fl.c b.fl.c; S.eq a.fl.n b.fl.n; S.eq a.fl.p b.fl.p ]
+            @ List.map (fun o -> S.eq (pg a o) (pg b o)) pages
+            @ List.map (fun k -> match (List.assoc_opt k ca, List.assoc_opt k cb) with Some x, Some y -> S.eq x y | _ -> S.fls) keys
+          in
+          incr nq;
+          let same = evs_ok && match S.Solver.check solver (S.bnot (S.ands eqs)) with S.Solver.Unsat -> true | _ -> S.to_bool (S.ands eqs) = Some true in
+          if not same then prerun_issues := Printf.sprintf "the pre-run of the entry at %d (ops %s first) ends unlike the entry's order" addr (String.concat "," (List.map string_of_int pre)) :: !prerun_issues
+      | _ -> unsup := Printf.sprintf "the pre-run at %d: an op TV cannot run straight" addr :: !unsup)
+    (if !cuts = [] then [] else cert.prerun);
+  if !prerun_issues <> [] then refuted := !refuted @ [ String.concat "; " !prerun_issues ];
   let dt = Unix.gettimeofday () -. t0 in
   let subject = cert.board ^ "/" ^ cert.instance in
   let n_isa = List.fold_left (fun s c -> s + List.length (explore_isa c)) 0 !cuts in
