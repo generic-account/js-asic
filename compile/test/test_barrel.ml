@@ -432,6 +432,14 @@ let () =
         (Printf.sprintf "held %d: %s" h (String.concat " + " (List.map (fun (t, ts) -> Printf.sprintf "%dx%d" t (List.assoc ts CN.ticks)) got)))
         (got = want && List.fold_left (fun a (t, ts) -> a + (t * List.assoc ts CN.ticks)) 0 got = h))
     [ (4095, [ (4095, 0) ]); (4096, [ (256, 1) ]); (50000, [ (3125, 1) ]); (50001, [ (3125, 1); (1, 0) ]); (1048320, [ (4095, 2) ]); (1048575, [ (4095, 2); (255, 0) ]); (2000000, [ (4095, 2); (3717, 2); (128, 0) ]) ];
+  (* r3-b1: the spare slot entries go to the threads (each to the next
+     even count while they fit); the fit report keeps the count needed *)
+  let ub = Barrel_image.build ~board:"uart" (image "uart" []) ~copies:[] in
+  let need = List.fold_left (fun s (i : Barrel.inst) -> s + match i.alone_a with Some k -> k | None -> 0) 0 (List.filter (fun (i : Barrel.inst) -> i.board = "uart") insts) in
+  check
+    (Printf.sprintf "uart: spare slots to its threads (table %s, used %d of %d)"
+       (String.concat " " (Array.to_list (Array.map string_of_int ub.image.slot_table))) ub.slots_used need)
+    (Array.for_all (fun t -> t >= 0) ub.image.slot_table && ub.slots_used = need);
   (* more than 8 entries chip-wide: the image says so (ethernet's 8 and an i2c node's) *)
   let both = Barrel_image.build ~board:"x" (image "ethernet" [] @ image "i2c_pair" [ "i2c_node#1" ]) ~copies:[] in
   check
