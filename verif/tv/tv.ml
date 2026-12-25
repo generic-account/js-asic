@@ -61,7 +61,7 @@ let norm (evs : E.ev list) =
    frame on the line (the barrel's held level at a send's end): the line
    idles there either way *)
 let drop_idle_drives (lines : (string * line) list) evs =
-  let idle_of pin = List.find_map (fun (k, (l : line)) -> match l.tx with Some p when p.pin_id = pin -> Some (k, l.idle) | _ -> None) lines in
+  let idle_of pin = List.find_map (fun (k, (l : line)) -> match l.tx with Some p when p.pin_id = pin -> Some (!E.line_alias k, l.idle) | _ -> None) lines in
   let rec go after acc = function
     | [] -> List.rev acc
     | (E.Slot { line; _ } as e) :: r -> go (if List.mem line after then after else line :: after) (e :: acc) r
@@ -145,6 +145,12 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
   (* lines on two ports (a tx pin and an rx pin) *)
   let split = List.sort_uniq compare (List.filter_map (fun (pt, k) -> if List.exists (fun (q, k') -> q <> pt && k' = k) cert.ports then Some k else None) cert.ports) in
   E.split_lines := split;
+  (* channels an OUTC sends from: it waits for a word (the host keeps
+     ahead of it), it does not send 0s *)
+  let outc_chans = Array.to_list cert.ops |> List.filter_map (function Js_asic.Bisa.Outc { ch; _ } -> List.assoc_opt ch cert.chans | _ -> None) in
+  (* lines sharing a port (a send-only and a two-way line on one pin):
+     the port's first key, as the ISA names its slots *)
+  (E.line_alias := fun k -> match List.find_opt (fun (_, k') -> k' = k) cert.ports with Some (pt, _) -> (match List.assoc_opt pt cert.ports with Some k0 -> k0 | None -> k) | None -> k);
   let line_of_port pt =
     match List.assoc_opt pt cert.ports with
     | Some k -> (match List.assoc_opt k lines with Some l -> l | None -> failwith ("tv: no IR line " ^ k))
@@ -202,7 +208,7 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
      ISA is already there (the entry and the start state at one address) *)
   let self_addrs c = match c.kont with [ E.Steps _ ] -> List.filter_map (fun (t, a) -> if t = c.tx then Some a else None) cert.entries | _ -> c.addrs in
   let oracle c =
-    { E.default_oracle with underrun = false; on_state = (fun st k -> let a = addrs_of c.tx k in a <> [] && not (st.evs = [] && List.exists (fun x -> List.mem x (self_addrs c)) a)) }
+    { E.default_oracle with underrun = (fun id -> not (List.mem id outc_chans)); on_state = (fun st k -> let a = addrs_of c.tx k in a <> [] && not (st.evs = [] && List.exists (fun x -> List.mem x (self_addrs c)) a)) }
   in
   let rec explore_ir (c : ircut) =
     if not (Hashtbl.mem ir_paths c.cid) then (
@@ -277,6 +283,70 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
     (* a handler's cut has its target's *)
     ()
   done;
+  (* ---- relations at IR cuts (Houdini): var = param, var = var ----
+     A var the lowering keeps in place of a param or of another var
+     (clk_tdm := tdm, then tdm's uses read clk_tdm's home). Candidates:
+     every same-width pair; a cut keeps those that hold after every IR
+     path into it, assuming its sources' relations. Entry cuts and
+     handler targets (entered at any point of a machine) have none, and
+     an unexplored IR path (bound, stub) turns them all off. *)
+  let rel_subst (r : (int * [ `P of int | `V of int ]) list) =
+    if r = [] then Fun.id
+    else
+      let target v =
+        match List.find_map (fun (v', t) -> match t with `P pid when v' = v -> Some (`P pid) | _ -> None) r with
+        | Some t -> Some t
+        | None -> List.find_map (fun (v', t) -> match t with `V u when v' = v && not (List.mem_assoc u r) -> Some (`V u) | _ -> None) r
+      in
+      let f name =
+        match Scanf.sscanf_opt name "v%d.%d%!" (fun id k -> (id, k)) with
+        | None -> None
+        | Some (id, k) -> (
+            match target id with
+            | Some (`P pid) ->
+                let w = List.assoc pid params in
+                Some (S.extract (S.var (E.Names.param pid) w) (min (w - 1) ((16 * k) + 15)) (16 * k))
+            | Some (`V u) -> Some (S.var (E.var_name u k) (min 16 (width_of u - (16 * k))))
+            | None -> None)
+      in
+      S.subst f
+  in
+  let rel_of : (int, (int * [ `P of int | `V of int ]) list) Hashtbl.t = Hashtbl.create 16 in
+  (let all_ok =
+     Hashtbl.fold (fun _ ps ok -> ok && List.for_all (fun (pa : E.path) -> match pa.p_fin with E.Bound _ | E.Unsup _ -> false | _ -> true) ps) ir_paths true
+   in
+   let handler_targets = List.map (fun (tc, _, _) -> tc.cid) handler_cuts in
+   let entry_ids = List.map (fun (c, _) -> c.cid) entry_cuts in
+   let cands =
+     List.concat_map
+       (fun (v, w) ->
+         List.filter_map (fun (pid, pw) -> if pw = w then Some (v, `P pid) else None) params
+         @ List.filter_map (fun (u, uw) -> if uw = w && u < v then Some (v, `V u) else None) vars)
+       vars
+   in
+   if all_ok then (
+     List.iter (fun c -> Hashtbl.replace rel_of c.cid (if List.mem c.cid entry_ids || List.mem c.cid handler_targets then [] else cands)) !ircuts;
+     let changed = ref true in
+     while !changed do
+       changed := false;
+       List.iter
+         (fun c ->
+           let r = Option.value ~default:[] (Hashtbl.find_opt rel_of c.cid) in
+           let sub = rel_subst r in
+           List.iter
+             (fun (pa : E.path) ->
+               match pa.p_fin with
+               | E.At_state k ->
+                   let tc = find_ircut c.tx k in
+                   let rt = Option.value ~default:[] (Hashtbl.find_opt rel_of tc.cid) in
+                   let fv id = sub (E.IM.find id pa.p_vars) in
+                   let keep = List.filter (fun (v, t) -> fv v == (match t with `P pid -> S.var (E.Names.param pid) (List.assoc pid params) | `V u -> fv u)) rt in
+                   if List.length keep <> List.length rt then (Hashtbl.replace rel_of tc.cid keep; changed := true)
+               | _ -> ())
+             (Option.value ~default:[] (Hashtbl.find_opt ir_paths c.cid)))
+         !ircuts
+     done));
+  let rels c = Option.value ~default:[] (Hashtbl.find_opt rel_of c.cid) in
   (* ---- ISA side ---- *)
   let env_page_init cutname off = S.var (Printf.sprintf "j.%s.pg%d" cutname off) 16 in
   let cuts : cut list ref = ref [] in
@@ -321,7 +391,7 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
     in
     let sflags = List.fold_left (fun m (k, v) -> E.IM.add k (match List.assoc_opt v vars with Some _ when List.mem (v, 0) lv -> S.bit (wv (v, 0)) 0 | _ -> fl (Printf.sprintf "sf%d" k)) m) E.IM.empty cert.flags in
     { X.r; fl = { z = fl "Z"; c = fl "C"; n = fl "N"; p = fl "P" }; pc = c.addr; lr = c.key.lr; page = !page; ons = Array.of_list c.key.ons; ports; sflags; evs = []; cond = []; run = 0;
-      samples = E.SM.empty; pos = E.SM.empty; fuel = 6000; ns = ""; fired = false }
+      samples = E.SM.empty; pos = E.SM.empty; fuel = 6000; ns = ""; fired = false; cph = E.IM.empty }
   in
   let env c = { X.ops = cert.ops; cert; line_of_port; chan_of; cuts = cut_addrs; page_init = env_page_init (cut_name c); crc_wide = (fun i -> match List.assoc_opt i cert.polys with Some (w, _) -> w > 16 | None -> false); split } in
   (* the value of a location in a final state *)
@@ -426,6 +496,8 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
       let more () = List.length !refuted = n_before && n_before < 4 in
       let irps = Option.value ~default:[] (Hashtbl.find_opt ir_paths c.ir.cid) in
       let isaps = explore_isa c in
+      (* the IR's relations at the cut, as assumptions *)
+      let sub = rel_subst (rels c.ir) in
       let irn = List.map (fun (pa : E.path) -> (pa, norm (drop_idle_drives lines pa.p_evs))) irps in
       List.iter
         (fun (xp : X.path) ->
@@ -434,7 +506,7 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
           | X.Unsup m -> unsup := ("ISA " ^ m) :: !unsup
           | X.Stuck m when more () -> (
               incr nq;
-              match S.Solver.check solver (S.ands xp.pc_cond) with
+              match S.Solver.check solver (sub (S.ands xp.pc_cond)) with
               | S.Solver.Sat _ -> refuted := Printf.sprintf "cut %s @%d: the ISA blocks for ever: %s\n ISA events: %s" c.ir.label c.addr m (String.concat "; " (List.map E.show_ev xp.evs)) :: !refuted
               | _ -> ())
           | _ -> ());
@@ -555,7 +627,7 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
                     (xe @ ie)
                 in
                 let pcs = S.ands (xp.pc_cond @ ip.p_pc @ phys) in
-                let q = match obl with Some o -> S.band pcs (S.bnot o) | None -> pcs in
+                let q = sub (match obl with Some o -> S.band pcs (S.bnot o) | None -> pcs) in
                 if not (S.to_bool q = Some false) then (
                   incr nq;
                   match S.Solver.check solver q with
@@ -582,6 +654,7 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
   let uniq l = List.sort_uniq compare l in
   let status =
     if !refuted <> [] then R.Refuted (List.hd (List.rev !refuted))
+    else if !cond_issues <> [] then R.Refuted (String.concat "; " (List.rev !cond_issues))
     else if !unsup <> [] then R.Stubbed ("unsupported (those paths unchecked): " ^ String.concat "; " (List.filteri (fun i _ -> i < 6) (uniq !unsup)))
     else R.Proved
   in

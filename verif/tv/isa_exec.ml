@@ -65,6 +65,7 @@ type st = {
   fuel : int;
   ns : string;
   fired : bool; (* an ~on fired on this path *)
+  cph : (bool * int) IM.t; (* a wide channel word's POP?s: its first found it empty, entries still to pop *)
 }
 
 type fin = Done | Fail of int | At of int | Bound of string | Unsup of string | Stuck of string (* blocks for ever *)
@@ -298,7 +299,12 @@ let step env st : (st, fin) Either.t list =
       let c = chan_id env ch in
       let take st =
         let v, st = input st (Printf.sprintf "host[%d]" c) 16 in
-        let st = emit st (E.Pop (c, [ v ])) in
+        (* a wide word's later entry: the same pop as its first *)
+        let st =
+          match st.evs with
+          | E.Pop (c', l) :: r when c' = c && List.length l < E.chunks (env.chan_of c).chan_width -> { st with evs = E.Pop (c, l @ [ v ]) :: r }
+          | _ -> emit st (E.Pop (c, [ v ]))
+        in
         (* a pair: two words of a byte FIFO, the first in the low byte *)
         let v, st =
           if pair then (
@@ -310,8 +316,19 @@ let step env st : (st, fin) Either.t list =
         let st = setr st rd v in
         if nowait then { st with fl = { st.fl with p = S.fls } } else st
       in
+      (* a wide word's entries are there together (the host writes the
+         word's entries before the engine pops it): a POP? after the
+         word's first answers as the first did, with no decision *)
+      let chunks = E.chunks (env.chan_of c).chan_width in
+      let phase st empty = if chunks > 1 then { st with cph = IM.add c (empty, (if pair then chunks - 2 else chunks - 1)) st.cph } else st in
+      let none st = { (setr st rd (k16 0)) with fl = { st.fl with p = S.tru } } in
       if not nowait then ok (take st)
-      else [ Either.Left (take (emit st (E.Avail (c, true)))); Either.Left { (setr (emit st (E.Avail (c, false))) rd (k16 0)) with fl = { st.fl with p = S.tru } } ]
+      else (
+        match IM.find_opt c st.cph with
+        | Some (empty, n) when n > 0 ->
+            let st = { st with cph = IM.add c (empty, n - (if pair then 2 else 1)) st.cph } in
+            ok (if empty then none st else take st)
+        | _ -> [ Either.Left (take (phase (emit st (E.Avail (c, true))) false)); Either.Left (none (phase (emit st (E.Avail (c, false))) true)) ])
   | Chk { ch } ->
       let c = env.chan_of (chan_id env ch) in
       let d, st = sample st (Printf.sprintf "data:%d" c.chan_id) in

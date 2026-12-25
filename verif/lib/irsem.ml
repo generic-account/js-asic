@@ -118,7 +118,7 @@ type path = { p_pc : S.t list; p_evs : ev list (* in order *); p_vars : S.t IM.t
    ~on firings at timed events (the spec layer: yes; TV: not yet). *)
 type oracle = {
   cuts : bool;
-  underrun : bool; (* a stream without ~else_ may find no word (it sends 0s) *)
+  underrun : int -> bool; (* channel id: a stream without ~else_ may find no word (it sends 0s) *)
   wait : st -> string -> bool list; (* outcomes of a wait with a timeout *)
   avail : st -> int -> bool list;
   on_state : st -> frame list -> bool; (* true: end the path here (At_state) *)
@@ -126,7 +126,7 @@ type oracle = {
 }
 
 let default_oracle =
-  { cuts = false; underrun = true; wait = (fun _ _ -> [ true; false ]); avail = (fun _ _ -> [ true; false ]); on_state = (fun _ _ -> false); fire = (fun _ _ -> true) }
+  { cuts = false; underrun = (fun _ -> true); wait = (fun _ _ -> [ true; false ]); avail = (fun _ _ -> [ true; false ]); on_state = (fun _ _ -> false); fire = (fun _ _ -> true) }
 
 let input st stream width =
   let k = Option.value ~default:0 (SM.find_opt stream st.pos) in
@@ -174,6 +174,9 @@ let canon : (expr -> string) option ref = ref None
 (* lines whose tx and rx pins are separate ports (verif/tv): there the
    k-th rx input is the k-th bit read, not the k-th slot *)
 let split_lines : string list ref = ref []
+
+(* the name of a line's port (lines sharing a port: one name) *)
+let line_alias : (string -> string) ref = ref Fun.id
 
 let rec eval st (x : expr) : S.t * st =
   let w = x.width in
@@ -517,7 +520,7 @@ and item c st fs ~recv (n : node) (k : st -> fs -> (st * fout) list) =
           (* a take: there or not *)
           List.concat_map
             (fun there ->
-              let st = if else_ = None && not c.o.underrun then st else emit st (Avail (ch.chan_id, there)) in
+              let st = if else_ = None && not (c.o.underrun ch.chan_id) then st else emit st (Avail (ch.chan_id, there)) in
               if there then (
                 let entries, st =
                   List.fold_left (fun (acc, st) _ -> let e, st = input st (Printf.sprintf "host[%d]" ch.chan_id) 16 in (acc @ [ e ], st)) ([], st)
@@ -530,7 +533,7 @@ and item c st fs ~recv (n : node) (k : st -> fs -> (st * fout) list) =
                 match else_ with
                 | Some e -> [ (st, Felse e) ]
                 | None -> send_bits c st fs (wire_bits fs (S.zero width) width) (fun st fs _ -> word (i + 1) st fs))
-            (if else_ = None && not c.o.underrun then [ true ] else c.o.avail st ch.chan_id)
+            (if else_ = None && not (c.o.underrun ch.chan_id) then [ true ] else c.o.avail st ch.chan_id)
         else
           recv_bits c st fs width (fun st fs got ->
               let v = value_of_bits fs got width in
@@ -592,7 +595,7 @@ and item c st fs ~recv (n : node) (k : st -> fs -> (st * fout) list) =
   | _ -> unsupported "item %s" (String.trim (List.hd (String.split_on_char '\n' (Jscompile.Irshow.node 0 n))))
 
 let new_fs (line : line) ~recv =
-  { line; lkey = Names.line_key line; lsb = line.bit_order = Lsb_first; ours = not recv; arb = false; lost = S.fls; mon = false; mon_err = S.fls; crcs = []; chars = None;
+  { line; lkey = !line_alias (Names.line_key line); lsb = line.bit_order = Lsb_first; ours = not recv; arb = false; lost = S.fls; mon = false; mon_err = S.fls; crcs = []; chars = None;
     char_cfg = None; char_ok = S.tru; char_bad_stop = S.fls; stuff = None; run_bit = None; run_len = 0; run_sym = S.zero 8; stuff_err = S.fls;
     nrzi = (if line.coding = Nrzi then Some (S.of_bool (line.idle <> Low)) else None); last_rx = S.fls; readback = false }
 
