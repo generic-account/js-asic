@@ -73,6 +73,20 @@ let () =
       check (Printf.sprintf "%s clock nets" b) (bi.image.cknets = want_ck);
       check (Printf.sprintf "%s pin drivers" b) (bi.image.pindrv = want_drv))
     [ ("jtag", [ 9; 10 ], [ (8, 1) ]); ("qspi", [ 1; 4; 2; 2 ], [ (8, 3) ]) ];
+  (* the hand-over: the code waits for the peers (PCFG p, x127) of a shared
+     clock pin, and only there *)
+  List.iter
+    (fun (b, n, want) ->
+      match (find b n).lowered with
+      | Some r ->
+          let waits =
+            Array.to_list (Barrel_code.layout_a r.code).a_ops
+            |> List.filter_map (function Js_asic.Bisa.Pcfg { p; reg = 3; sub; _ } when sub = Js_asic.Tport.x_none -> Some p | _ -> None)
+            |> List.sort_uniq compare
+          in
+          check (Printf.sprintf "%s/%s: waits on ports [%s]" b n (String.concat "; " (List.map string_of_int waits))) (waits = want)
+      | None -> ())
+    [ ("jtag", "jtag_host", [ 9; 10 ]); ("qspi", "flash_reader", [ 1; 2; 4 ]); ("uart", "transmitter", []); ("spi_pair", "spi_target#1", []) ];
   if !fails > 0 then (
     Printf.printf "%d failures\n" !fails;
     exit 1)
