@@ -638,12 +638,40 @@ let const_int (x : expr) = match x.e with Const b when String.length b < 62 -> S
    even count of words, and no push or pop step of it. A stream of one
    word (the default), or of an odd or a run-time count, would take or
    leave half a ring word: then none of the channel's streams pairs. A
-   stream until a condition (and no count) pairs: a word in progress at
-   the condition is dropped, so an odd last word is lost (an open item).
+   stream until a condition (and no count) does not pair either: the
+   condition may come after an odd number of words, and only the word in
+   progress is dropped (a pair pass would drop a whole word before it);
+   but for one that is the first read after a 16-bit pattern hunt (the
+   port's hunt word is the pattern's width: eth10's SFD), where an odd
+   last byte is lost (an open item).
    The channels (ids) that may not pair: *)
 let unpaired_channels (p : process) =
   let bad = Hashtbl.create 8 in
   let no (c : channel) = Hashtbl.replace bad c.chan_id () in
+  (* the streams first after a hunt as wide as a pair *)
+  let hunted = ref [] in
+  let rec first_stream = function
+    | (Crc { over; _ } | Monitored { over; _ } | Arbitration { over; _ }) :: _ -> first_stream over
+    | (Stream { ch; _ } as s) :: _ when ch.chan_width = 8 -> Some s
+    | _ -> None
+  in
+  let rec scan n =
+    (match n with
+    | Receive (_, Some h, f) when h.pattern.width = 16 -> Option.iter (fun s -> hunted := s :: !hunted) (first_stream f)
+    | _ -> ());
+    List.iter (List.iter scan) (match n with
+      | Expect (_, l) | By_receiver l | Wait (_, _, _, l) | Crc { over = l; _ } -> [ l ]
+      | Stuffed { over; else_; _ } | Chars { over; else_; _ } -> over :: Option.to_list else_
+      | Stream { else_ = Some l; _ } -> [ l ]
+      | Receive (_, Some { else_; _ }, f) -> [ f; else_ ]
+      | Monitored { over; else_ } -> [ over; else_ ]
+      | Arbitration { over; _ } -> [ over ]
+      | Branch (_, a, b) -> [ a; b ]
+      | Send (_, f) | Receive (_, None, f) -> [ f ]
+      | Machine { states; _ } -> List.map snd states
+      | _ -> [])
+  in
+  List.iter (fun (t : transaction) -> List.iter scan t.body) p.transactions;
   let arms = function
     | Expect (_, l) | By_receiver l | Wait (_, _, _, l) | Crc { over = l; _ } -> [ l ]
     | Stuffed { over; else_; _ } | Chars { over; else_; _ } -> over :: Option.to_list else_
@@ -658,8 +686,8 @@ let unpaired_channels (p : process) =
   in
   let rec walk n =
     (match n with
-    | Stream { ch; words; until; into; _ } ->
-        let even = match Option.bind words const_int with Some k -> k mod 2 = 0 | None -> words = None && until <> None in
+    | Stream { ch; words; into; until; _ } as s ->
+        let even = match Option.bind words const_int with Some k -> k mod 2 = 0 | None -> words = None && until <> None && List.memq s !hunted in
         if not even then (no ch; Option.iter no into)
     | Pop (ch, _) | Push (ch, _) -> no ch
     | _ -> ());
@@ -670,7 +698,8 @@ let unpaired_channels (p : process) =
 
 (* a stream over [ch] (pushing a lost frame [into]) moves pairs *)
 let pairable unpaired (ch : channel) (into : channel option) =
-  ch.chan_width <= 8 && (not (List.mem ch.chan_id unpaired)) && match into with Some c -> not (List.mem c.chan_id unpaired) | None -> true
+  (* bytes only: the host packs two values a word by byte (Bhost) *)
+  ch.chan_width = 8 && (not (List.mem ch.chan_id unpaired)) && match into with Some c -> not (List.mem c.chan_id unpaired) | None -> true
 
 (* a checked region's end (monitored, arbitration): its last word read
    back (keep) and an IN that waits for its last read, before the OFF *)
