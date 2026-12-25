@@ -27,7 +27,8 @@
      polys       the CRC table: entries 0..3, (width, poly MSB-aligned as
                  given by the IR)
      conds       the condition unit's entries (bchip.ml, cond.ml section
-                 3): entry k's src, lut, ctl and thr words, loaded by the
+                 3; version 3: ctl's tick select ts 6:5): entry k's
+                 src, lut, ctl and thr words, loaded by the
                  host before the threads start (net k = entry k, k < 4)
      cknets      clock net k -> the data port whose clock out drives it
      pindrv      pin p -> its driver (bchip 0x3220 + p: 4 + k clock net k;

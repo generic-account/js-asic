@@ -1,6 +1,7 @@
 (* Properties of [Cond] (the condition unit), on a small instance: 3
    entries (2 sources, 16-bit LUT), 2 pins, 2 soft flags, 2 pads, 3-bit
-   counters and 4-bit stamps on entries 0-1, the full filter (N = 1..8) on
+   counters with a 2-bit prescaler (tick select u = 1, 2, 4) and 4-bit
+   stamps on entries 0-1, the full filter (N = 1..8) on
    entries 0-1; entry 2 has neither (plain, N = 1). All inputs are free (config, CLR, SFLG,
    pins, tbase, reads, at any time); [ok] must hold in every cycle after
    the first ([clear], the unit's reset, is held in cycle 0).
@@ -19,8 +20,11 @@
    1b. Pads: pad_en, pad_o, pad_oe are the PAD-written entry's level
       (push-pull, or open drain: low or released) one cycle later.
    2. Held, declaratively: in held mode, at least thr cycles after the
-      last ctl write or CLR of cnt, out(t) = f(t-thr) & .. & f(t) (f's
-      history kept here).
+      last ctl write or CLR of cnt, with tick select 0, out(t) =
+      f(t-thr) & .. & f(t) (f's history kept here); with any tick u,
+      out(t) = f(t) & (run(t) >= thr * u), run(t) the cycles before t
+      since the last zeroing that f was 1 without a break (cond.ml
+      section 1: the held time is exact, thr * u).
    3. Helpers for induction: the unit's f, cnt, out_prev, stamps, source
       prevs equal the ghost's, and its filter count equals the run of the
       last L's differing from f (< 8). *)
@@ -37,6 +41,7 @@ let p =
   ; flags = 2
   ; cnt_bits = 3
   ; cnt_entries = 2
+  ; tick = 2
   ; stamp_entries = 2
   ; tb = 4
   ; filt_bits = 3
@@ -145,11 +150,12 @@ let create (i : _ I.t) : _ O.t =
       if has_filt then uresize (r ~enable:(cfgw e Cond.f_ctl) (select wd 4 2)) 4 +:. 1 else of_int ~width:4 1
     in
     let gthr = if has_cnt then r ~enable:(cfgw e Cond.f_thr) (sel_bottom wd cb) else zero cb in
+    let gts = if has_cnt then r ~enable:(cfgw e Cond.f_ctl) (select wd 6 5) else zero 2 in
     (* helpers: the unit's config is the ghost's *)
     check (ust.src_cfg ==: gsrc);
     check (ust.lut_cfg ==: glut);
     if has_filt then check (uresize ust.nm1_cfg 4 +:. 1 ==: gn);
-    if has_cnt then check (ust.mode_cfg ==: gmode &: (ust.thr_cfg ==: gthr));
+    if has_cnt then check (ust.mode_cfg ==: gmode &: (ust.thr_cfg ==: gthr) &: (ust.ts_cfg ==: gts));
     (* a, a', b, b' *)
     let vals =
       List.mapi gsel ~f:(fun j s ->
@@ -192,14 +198,20 @@ let create (i : _ I.t) : _ O.t =
     (* counter *)
     let cnt = wire cb in
     let zero_it = (w_clr &: wb (8 + e)) |: cfgw e Cond.f_ctl in
-    let f_c = uresize f cb in
+    (* the tick: u = 1, 2, 4 (ts 0, 1, 2-3); the u-th cycle of each u of
+       f's run since its start (gpre: that run mod 4) *)
+    let gpre = wire 2 in
+    gpre <== r (mux2 (zero_it |: ~:f) (zero 2) (gpre +:. 1));
+    if has_cnt then check (ust.pre ==: gpre);
+    let tk = (gts ==:. 0) |: ((gts ==:. 1) &: bit gpre 0) |: ((gts >=:. 2) &: (gpre ==:. 3)) in
+    let f_c = uresize (f &: tk) cb in
     let sat x = mux2 (x >:. maxc) (of_int ~width:(cb + 1) maxc) x in
     let wide x = uresize x (cb + 1) in
     let next =
       mux
         gmode
         [ zero cb
-        ; mux2 f (sel_bottom (sat (wide cnt +:. 1)) cb) (zero cb)
+        ; mux2 f (sel_bottom (sat (wide cnt +: uresize tk (cb + 1))) cb) (zero cb)
         ; cnt +: f_c
         ; sel_bottom (sat (wide cnt +: wide f_c)) cb
         ]
@@ -228,13 +240,24 @@ let create (i : _ I.t) : _ O.t =
       let held_all =
         all (List.init maxc ~f:(fun k -> (gthr >:. k) ==> fh.(k))) &: f
       in
-      check ((gmode ==:. Cond.m_held &: (age >=: uresize gthr 4)) ==> (out ==: held_all));
+      check ((gmode ==:. Cond.m_held &: (gts ==:. 0) &: (age >=: uresize gthr 4)) ==> (out ==: held_all));
+      (* any tick: f's unbroken run since the last zeroing (saturating at
+         63 > max thr * u = 28), the held time exact *)
+      let run = wire 6 in
+      run <== r (mux2 (zero_it |: ~:f) (zero 6) (mux2 (run ==:. 63) run (run +:. 1)));
+      let thr_u = mux gts [ uresize gthr 6; uresize (gthr @: gnd) 6; uresize (gthr @: zero 2) 6; uresize (gthr @: zero 2) 6 ] in
+      check ((gmode ==:. Cond.m_held) ==> (out ==: (f &: (run >=: thr_u))));
+      (* helpers: the prescaler is the run mod 4; in held mode cnt is
+         min(run / u, max) *)
+      check ((run <>:. 63) ==> (gpre ==: sel_bottom run 2));
+      let run_u = mux gts [ run; srl run 1; srl run 2; srl run 2 ] in
+      check ((gmode ==:. Cond.m_held) ==> (uresize cnt 6 ==: mux2 (run_u >:. maxc) (of_int ~width:6 maxc) run_u));
       (* helper: in held mode cnt is f's run since the last zeroing *)
       let hrun =
         List.fold (List.rev (List.init maxc ~f:Fn.id)) ~init:(zero cb) ~f:(fun acc k ->
           mux2 (fh.(k) &: (age >:. k)) (acc +:. 1) (zero cb))
       in
-      check ((gmode ==:. Cond.m_held) ==> (cnt ==: hrun)));
+      check ((gmode ==:. Cond.m_held &: (gts ==:. 0)) ==> (cnt ==: hrun)));
     (* fired, stamp *)
     let out_prev = r out in
     check (ust.out_prev ==: out_prev);

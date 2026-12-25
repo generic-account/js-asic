@@ -4661,6 +4661,7 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
                  lut = e.lut;
                  held = e.mode = Held;
                  thr = (match e.thr with Static n -> n | Runtime _ -> 0);
+                 ts = e.tick;
                  low = Cond_net.low st.cn k;
                  owned = List.mem k st.cn.fired || e.restarts <> [] || (match e.thr with Runtime _ -> true | Static _ -> false);
                })

@@ -9,10 +9,11 @@ type home = Reg of int | Page of int
 type csrc = Cpin of int | Cflag of int | Cent of int | Czero
 
 (* a condition entry as the instance has it (local numbers): sources,
-   LUT, held (else plain), thr; [low]: needs entries 0-3 (a counter, a
+   LUT, held (else plain), thr, ts (the counter's tick select: u = 1,
+   16, 256, Cond.tick_unit); [low]: needs entries 0-3 (a counter, a
    net); [owned]: its thread clears its fired bit or counter or writes
    its thr (not shared with another thread's) *)
-type cond = { a : csrc; b : csrc; lut : int; held : bool; thr : int; low : bool; owned : bool }
+type cond = { a : csrc; b : csrc; lut : int; held : bool; thr : int; ts : int; low : bool; owned : bool }
 
 type t = {
   homes : ((int * int) * home) list; (* (IR reg id, 16-bit word k) -> where it lives *)

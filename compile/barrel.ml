@@ -226,7 +226,7 @@ let group_conds (members : inst list) =
           List.iteri
             (fun k (c : Barrel_layout.cond) ->
               let src : Barrel_layout.csrc -> _ = function Cpin p -> `P p | Cflag j -> `F (f0 + j) | Cent j -> `E emap.(j) | Czero -> `Z in
-              let key = (src c.a, src c.b, c.lut, c.held, c.thr) in
+              let key = (src c.a, src c.b, c.lut, c.held, c.thr, c.ts) in
               let rec find j = function [] -> None | (k', _, o) :: rest -> if k' = key && (not o) && not c.owned then Some j else find (j + 1) rest in
               emap.(k) <-
                 (match find 0 !cents with

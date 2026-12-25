@@ -329,7 +329,7 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
                   List.iteri
                     (fun k (c : Lay.cond) ->
                       let src : Lay.csrc -> _ = function Cpin p -> `P p | Cflag j -> `F fmap.(j) | Cent j -> `E emap.(j) | Czero -> `Z in
-                      emap.(k) <- cond_pos c (src c.a, src c.b, c.lut, c.held, c.thr))
+                      emap.(k) <- cond_pos c (src c.a, src c.b, c.lut, c.held, c.thr, c.ts))
                     lay.conds;
                   let reloc k (o : B.op) : B.op =
                     let o = Barrel_code.retarget (fun t -> t + base) o in
@@ -451,9 +451,9 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
     let by_num = List.sort compare (List.mapi (fun i _ -> (cond_num.(i), i)) !cents) in
     List.map
       (fun (_, i) ->
-        let (a, b, lut, held, thr), _, _ = List.nth !cents i in
+        let (a, b, lut, held, thr, ts), _, _ = List.nth !cents i in
         let s = function `P p -> p | `F f -> Js_asic.Cond.src_flag + (f land 7) | `E j -> Js_asic.Cond.src_entry + cond_num.(j) | `Z -> 40 in
-        (Js_asic.Cond.src_word (s a) (s b), lut, (if held then Js_asic.Cond.ctl_word ~mode:Js_asic.Cond.m_held ~n:1 else 0), thr))
+        (Js_asic.Cond.src_word (s a) (s b), lut, (if held then Js_asic.Cond.ctl_word ~ts ~mode:Js_asic.Cond.m_held ~n:1 () else 0), thr))
       by_num
   in
   (* the boot program: each port's idle (mode idle bits; clock-out's ext

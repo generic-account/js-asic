@@ -42,14 +42,35 @@
 
    Modes (ctl field mode; entries without a counter: always plain):
      0 plain     out = f; cnt = 0
-     1 held      out = f & (cnt >= thr); cnt(t+1) = f(t) ? min(cnt+1, max) : 0
-                 so out(t) = f(t-thr) & .. & f(t): "f stable for thr+1 cycles"
-     2 count     out = f; cnt(t+1) = cnt(t) + f(t) (mod 2^C): counts the
-                 cycles f is 1 (with an edge-qualified L, the edges)
-     3 count-to  out = (cnt >= thr); cnt(t+1) = min(cnt(t) + f(t), max):
+     1 held      out = f & (cnt >= thr); cnt(t+1) = f(t) ? min(cnt+tk, max) : 0
+                 so (u = 1) out(t) = f(t-thr) & .. & f(t): "f stable for
+                 thr+1 cycles"; with a tick u, "f stable for thr*u + 1
+                 cycles", exactly (below)
+     2 count     out = f; cnt(t+1) = cnt(t) + (f(t) & tk(t)) (mod 2^C):
+                 counts the cycles f is 1 (with an edge-qualified L, the
+                 edges; u = 1)
+     3 count-to  out = (cnt >= thr); cnt(t+1) = min(cnt(t) + (f(t) & tk(t)), max):
                  "thr edges seen", stays until a CLR of the counter
-   max = 2^C - 1, C = counter bits. A ctl write (mode, N) zeroes cnt; a
-   thr write keeps it.
+   max = 2^C - 1, C = counter bits. A ctl write (mode, N, tick) zeroes cnt
+   and pre; a thr write keeps them.
+
+   Tick select (counter entries, tick > 0; ctl field ts): the counter
+   counts every u-th cycle of a run of f, u = 1 (ts 0), 2^(tick/2) (ts 1)
+   or 2^tick (ts 2, 3): on the chip (tick 8) 1, 16 or 256, as a port's x8
+   (tport.ml). A tap of the chip's time base would leave a held time
+   short by up to u - 1 cycles (the run starts anywhere in a tick), so
+   each counter entry has its own prescaler, restarted as f's run starts:
+     pre(t+1) = (~f(t) | zero(t)) ? 0 : pre(t) + 1 (mod 2^tick)
+     tk(t) = 1 (ts 0); pre(t)[tick/2-1:0] all ones (ts 1); pre(t) all
+             ones (ts 2, 3)
+   (zero: a ctl write of the entry or a CLR of its cnt). So, run(t) = the
+   cycles before t since the last zero in which f was 1 without a break
+   (0 if f(t-1) = 0), cnt(t) = min(run(t) / u, max) in held mode, and
+     held: out(t) = f(t) & (run(t) >= thr * u)
+   exactly: f stable for thr*u + 1 cycles (cond_props, 2). Held up to
+   4095 x 256 = 1,048,320 cycles (17.5 ms at 60 MHz) in one entry. In the
+   count modes a tick u > 1 counts each u cycles of a run of f (an edge
+   L, 1-cycle runs, then counts nothing).
 
    fired(t+1) = (fired(t) & ~clr(t)) | rise(t), rise(t) = out(t) & ~out(t-1)
      (a rise in the cycle of its CLR is kept).
@@ -61,11 +82,11 @@
      pin_s changes at p + 2 (the chip's synchroniser), and so does L of
        an entry that reads it;
      f at p + 2 + N if L holds for N cycles (N = 1: p + 3);
-     out: plain / count p + 2 + N; held p + 2 + N + thr;
+     out: plain / count p + 2 + N; held p + 2 + N + thr * u;
      the level source and nets show out in the same cycle (pads: next);
-     fired is 1 from the cycle after out rises (p + 3 + N [+ thr]);
-     stamp = tbase(p + 2 + N [+ thr]): the pad cycle is
-       stamp - 2 - N [- thr] (tport's stamp mode returns tbase(p + 2)).
+     fired is 1 from the cycle after out rises (p + 3 + N [+ thr * u]);
+     stamp = tbase(p + 2 + N [+ thr * u]): the pad cycle is
+       stamp - 2 - N [- thr * u] (tport's stamp mode returns tbase(p + 2)).
    A chained entry reading out of entry j at cycle t sees it in cycle t
    (out is a function of registers), so each hop adds its own N
    (and thr): the stable-in-stable of eth10 is exact if the compiler
@@ -82,7 +103,8 @@
    op 0 CFG entry k, field fld:
        0     src: wd[5:0] a, wd[11:6] b
        1     lut: wd[15:0]
-       2     ctl: wd[1:0] mode, wd[4:2] nf = N - 1
+       2     ctl: wd[1:0] mode, wd[4:2] nf = N - 1, wd[6:5] ts (tick
+             select; version 3)
        3     thr: wd[C-1:0]
        4..7: nothing
    op 1 CLR: wd[7:0] clear fired of entries (mask), wd[15:8] zero cnt
@@ -118,6 +140,7 @@
    ==== 5. Parameters ====
    entries E (<= 8), srcs (1 or 2: LUT of 4^srcs bits), pins (<= 24),
    flags F (<= 8), counter bits C on entries < cnt_entries (0: none),
+   their prescaler's bits tick (0: no tick select, u = 1),
    stamps (tb bits) on entries < stamp_entries, filter field bits fb on
    entries < filt_entries (fb = 0: N = 1 only), pads (pad
    outputs 0..pads-1: the chip's uio 0-7 and uo 0-6 ports), silicon (config in
@@ -127,7 +150,7 @@ open! Base
 open Hardcaml
 open Signal
 
-let version = 2
+let version = 3 (* 3: the counters' tick select (ctl ts), restarted prescaler *)
 
 type params =
   { entries : int
@@ -136,6 +159,7 @@ type params =
   ; flags : int
   ; cnt_bits : int
   ; cnt_entries : int
+  ; tick : int
   ; stamp_entries : int
   ; tb : int
   ; filt_bits : int
@@ -152,6 +176,7 @@ let chip =
   ; flags = 8
   ; cnt_bits = 12
   ; cnt_entries = 4
+  ; tick = 8
   ; stamp_entries = 4
   ; tb = 16
   ; filt_bits = 3
@@ -185,7 +210,10 @@ let f_thr = 3
 
 (* software side: field words *)
 let src_word a b = a lor (b lsl 6)
-let ctl_word ~mode ~n = mode lor ((n - 1) lsl 2)
+let ctl_word ?(ts = 0) ~mode ~n () = mode lor ((n - 1) lsl 2) lor (ts lsl 5)
+
+(* the cycles a count of tick select ts is, on a unit of prescaler bits tick *)
+let tick_unit ~tick ts = if ts = 0 || tick = 0 then 1 else if ts = 1 then 1 lsl (tick / 2) else 1 lsl tick
 
 (* The LUT of a function of a, a', b, b'. *)
 let lut f =
@@ -203,6 +231,7 @@ struct
   let cb = p.cnt_bits
   let tb = p.tb
   let has_cnt e = cb > 0 && e < p.cnt_entries
+  let has_tick e = has_cnt e && p.tick > 0
   let has_stamp e = e < p.stamp_entries
   let has_filt e = p.filt_bits > 0 && e < p.filt_entries
 
@@ -244,6 +273,7 @@ struct
     ; f : Signal.t
     ; cf : Signal.t (* the filter's run of mismatches *)
     ; cnt : Signal.t
+    ; pre : Signal.t (* the prescaler; gnd without a tick select *)
     ; out_prev : Signal.t
     ; stamp : Signal.t
     ; src_cfg : Signal.t (* a 5:0, b 11:6 *)
@@ -251,6 +281,7 @@ struct
     ; mode_cfg : Signal.t (* empty without a counter *)
     ; nm1_cfg : Signal.t (* empty without a filter *)
     ; thr_cfg : Signal.t (* gnd without a counter *)
+    ; ts_cfg : Signal.t (* empty without a tick select *)
     }
 
   let cell name inputs out =
@@ -320,6 +351,7 @@ struct
       (* ctl: mode (counter entries only), nf *)
       let mode = if has_cnt e then store ~en:(cfgw e f_ctl) 2 else empty in
       let nm1 = if has_filt e then store ~lo:2 ~en:(cfgw e f_ctl) p.filt_bits else empty in
+      let ts = if has_tick e then store ~lo:5 ~en:(cfgw e f_ctl) 2 else empty in
       (* filter *)
       let f = wire 1 in
       let cf =
@@ -337,6 +369,17 @@ struct
       in
       (* modes and the counter *)
       let thr = if has_cnt e then store ~en:(cfgw e f_thr) cb else gnd in
+      let zero_it = (w_clr &: bit i.wd (8 + e)) |: cfgw e f_ctl in
+      (* the tick: a prescaler restarted as f's run starts *)
+      let tk, pre =
+        if not (has_tick e)
+        then vdd, gnd
+        else (
+          let pre = wire p.tick in
+          pre <== r (mux2 (zero_it |: ~:f) (zero p.tick) (pre +:. 1));
+          let s1 = Int.max 1 (p.tick / 2) in
+          mux ts [ vdd; sel_bottom pre s1 ==:. -1; pre ==:. -1; pre ==:. -1 ], pre)
+      in
       let out, cnt =
         if not (has_cnt e)
         then f, gnd
@@ -345,16 +388,16 @@ struct
           let all1 = cnt ==:. -1 in
           let inc = cnt +:. 1 in
           let ge = cnt >=: thr in
+          let ftk = f &: tk in
           let next =
             mux
               mode
               [ zero cb
-              ; mux2 f (mux2 all1 cnt inc) (zero cb)
-              ; mux2 f inc cnt
-              ; mux2 (f &: ~:all1) inc cnt
+              ; mux2 f (mux2 (all1 |: ~:tk) cnt inc) (zero cb)
+              ; mux2 ftk inc cnt
+              ; mux2 (ftk &: ~:all1) inc cnt
               ]
           in
-          let zero_it = (w_clr &: bit i.wd (8 + e)) |: cfgw e f_ctl in
           cnt <== r (mux2 zero_it (zero cb) next);
           mux mode [ f; f &: ge; f; ge ], cnt)
       in
@@ -369,6 +412,7 @@ struct
         ; f
         ; cf
         ; cnt
+        ; pre
         ; out_prev
         ; stamp
         ; src_cfg = sc
@@ -376,6 +420,7 @@ struct
         ; mode_cfg = mode
         ; nm1_cfg = nm1
         ; thr_cfg = thr
+        ; ts_cfg = ts
         } )
     in
     let es = List.init ne ~f:entry in

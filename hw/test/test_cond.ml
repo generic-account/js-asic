@@ -12,7 +12,9 @@
    2. Protocols: I2C START/STOP with the 50 ns (3-cycle) filter and spike
       rejection; CAN bus idle (11 recessive bits, held); eth10 carrier
       sense with nested stables; SPI CS edges with stamps; quadrature x4
-      counting; count-to; soft flags; a self-holding entry. *)
+      counting; count-to; soft flags; a self-holding entry; long held
+      times with the tick select (16, 256), exact wherever the run
+      starts. *)
 open! Base
 open Hardcaml
 module C = Js_asic.Cond
@@ -94,10 +96,10 @@ let stamp b e = read b e ~cnt:false
 let cnt b e = read b e ~cnt:true
 
 (* configure entry e *)
-let entry ?(mode = C.m_plain) ?(n = 1) ?(thr = 0) ?(b_src = 63) b e a_src f =
+let entry ?(mode = C.m_plain) ?(n = 1) ?(ts = 0) ?(thr = 0) ?(b_src = 63) b e a_src f =
   cfg b e C.f_src (C.src_word a_src b_src);
   cfg b e C.f_lut (C.lut f);
-  cfg b e C.f_ctl (C.ctl_word ~mode ~n);
+  cfg b e C.f_ctl (C.ctl_word ~ts ~mode ~n ());
   cfg b e C.f_thr thr
 ;;
 
@@ -115,6 +117,8 @@ module Ref = struct
     ; mutable mode : int
     ; mutable nm1 : int
     ; mutable thr : int
+    ; mutable ts : int
+    ; mutable pre : int (* the prescaler: f's run since its start, mod 2^tick *)
     ; mutable pv : int array
     ; mutable f : int
     ; mutable hist : int list (* L(t-1), L(t-2), .. since reset *)
@@ -137,6 +141,8 @@ module Ref = struct
           ; mode = 0
           ; nm1 = 0
           ; thr = 0
+          ; ts = 0
+          ; pre = 0
           ; pv = Array.create ~len:2 0
           ; f = 0
           ; hist = []
@@ -194,22 +200,27 @@ module Ref = struct
       let f' =
         if List.length window = n && List.for_all window ~f:(fun y -> y <> x.f) then l else x.f
       in
+      (* the tick: every u-th cycle of f's run (u = 1, 16, 256) *)
+      let u = C.tick_unit ~tick:p.tick x.ts in
+      let tk = if x.pre % u = u - 1 then 1 else 0 in
       let cnt' =
         if not (has_cnt e)
         then 0
         else (
           match x.mode with
           | 0 -> 0
-          | 1 -> if x.f = 1 then min (x.cnt + 1) maxc else 0
-          | 2 -> (x.cnt + x.f) land maxc
-          | _ -> min (x.cnt + x.f) maxc)
+          | 1 -> if x.f = 1 then min (x.cnt + tk) maxc else 0
+          | 2 -> (x.cnt + (x.f land tk)) land maxc
+          | _ -> min (x.cnt + (x.f land tk)) maxc)
       in
       let ctlw =
         match cmd with
         | Some (0, k, fld, _) -> k = e && fld = C.f_ctl
         | _ -> false
       in
-      let cnt' = if bit clr_c e = 1 || ctlw then 0 else cnt' in
+      let zero = bit clr_c e = 1 || ctlw in
+      let cnt' = if zero then 0 else cnt' in
+      x.pre <- (if zero || x.f = 0 then 0 else (x.pre + 1) % (1 lsl p.tick));
       let rise = outs.(e) land (1 - x.out_prev) in
       x.fired <- rise lor (x.fired land (1 - bit clr_f e));
       if rise = 1 then x.stamp <- tbase;
@@ -230,6 +241,7 @@ module Ref = struct
        else if fld = 2
        then (
          if has_cnt k then x.mode <- wd land 3;
+         if has_cnt k then x.ts <- (wd lsr 5) land 3;
          x.nm1 <- (wd lsr 2) land 7)
        else if fld = 3 && has_cnt k
        then x.thr <- wd land maxc
@@ -549,5 +561,33 @@ let%expect_test "soft flags as sources; a toggle (self-feedback): pin 0 divided 
     flag 3 cleared, flag 0 set: flags 1, e6 1, e7 0
     e6 off: flags 1, e6 0, e7 0
     e7 rises (one per 2 pin rises): 8 28 48
+    |}]
+;;
+
+let%expect_test "held with the tick select: exact thr * u, wherever the run starts" =
+  (* e0: held over pin 2, u = 16, thr 10 (160 cycles); e1: u = 256, thr 4
+     (1024); e2: u = 1, thr 160 (the same held time as e0). Runs of the pin
+     start at pads 37, 1301 (a restart: the pin falls at 1200), so both
+     prescaler phases are arbitrary; out = pad + 2 + 1 + thr * u *)
+  let b = create () in
+  entry b 0 ~mode:C.m_held ~ts:1 ~thr:10 (pin 2) (fun ~a ~a':_ ~b:_ ~b':_ -> a);
+  entry b 1 ~mode:C.m_held ~ts:2 ~thr:4 (pin 2) (fun ~a ~a':_ ~b:_ ~b':_ -> a);
+  entry b 2 ~mode:C.m_held ~thr:160 (pin 2) (fun ~a ~a':_ ~b:_ ~b':_ -> a);
+  let pads t = (if (t >= 37 && t < 1200) || t >= 1301 then 1 else 0) lsl 2 in
+  let tr = run b ~cycles:2600 pads in
+  show "u 16 thr 10" (rises tr 0);
+  show "u 256 thr 4" (rises tr 1);
+  show "u 1 thr 160" (rises tr 2);
+  Stdio.printf "cnt e0 %d e1 %d\n" (cnt b 0) (cnt b 1);
+  (* the run restarts on a CLR of the counter while f stays 1 *)
+  clr b ~fired:0 ~cnt:1;
+  let tr = run b ~cycles:200 (fun _ -> 1 lsl 2) in
+  show "u 16 after a CLR (its cycle is -1)" (rises tr 0);
+  [%expect {|
+    u 16 thr 10: 200 1464
+    u 256 thr 4: 1064 2328
+    u 1 thr 160: 200 1464
+    cnt e0 81 e1 5
+    u 16 after a CLR (its cycle is -1): 160
     |}]
 ;;

@@ -34,7 +34,7 @@ let%expect_test "host: configure entries, read level / fired / stamp / counter, 
   cfg t 0 C.f_lut lut_a;
   cfg t 1 C.f_src 15;
   cfg t 1 C.f_lut lut_rise;
-  cfg t 1 C.f_ctl (C.ctl_word ~mode:C.m_count ~n:1);
+  cfg t 1 C.f_ctl (C.ctl_word ~mode:C.m_count ~n:1 ());
   Stdio.printf "pending %d, levels %02x fired %02x\n" (rd8 t 0x3280) (rd8 t 0x3408) (rd8 t 0x3409);
   let p = t.cycles + 10 in
   set_ui t ~bit:0 ~at:p 1;

@@ -6,8 +6,10 @@
 
    An entry: 2 sources (a pin's synchronised level, a soft flag, another
    entry's out), a 16-bit LUT over (a, a', b, b') (a' the previous
-   cycle's), a mode (plain; held: f stable for thr + 1 cycles) and a
-   12-bit threshold. Entries 0-3 have the counter (and the stamp and the
+   cycle's), a mode (plain; held: f stable for thr * u + 1 cycles) and a
+   12-bit threshold counted in ticks of u = 1, 16 or 256 cycles (the tick
+   select, cond.ml section 1: exact, the prescaler restarts with the
+   run). Entries 0-3 have the counter (and the stamp and the
    filter, unused here), so a held entry, and a net (a port's clock or
    rnet: bchip's nets are the L of entries 0-3, no lag), must be one of them.
 
@@ -15,10 +17,13 @@
    1-bit vars and [&:] [|:] [^:] [~:]) becomes a tree of entries:
    - a sub-expression over at most 2 sources is one LUT; over more, its
      operands are entries of their own (one cycle a hop);
-   - [stable c ~for_:n] is a held entry with L = c, thr = n - 1 (n <=
-     4096); longer, a chain of held entries (stable (stable c 4096) m =
-     stable c (4095 + m)); a run-time length is one held entry whose thr
-     the code writes as the watching step starts (capped at 4095);
+   - [stable c ~for_:n] is a held entry with L = c and a held time h = n
+     - 1 = thr * u: the smallest u of 1, 16, 256 with h / u <= 4095, thr =
+     h / u; a remainder (h mod u, or past 4095 x 256) is a chained held
+     entry of its own ([pieces]; stable (stable c a) b = stable c (a + b -
+     1)), at most 4 entries a [stable]; a run-time length is one held
+     entry (u = 1) whose thr the code writes as the watching step starts
+     (capped at 4095);
    - [stable (is p high) n |: stable (is p low) n] (p unchanged for n
      samples) is one held entry over a = a', thr = n - 2;
    - a 1-bit var is a soft flag (the code mirrors every store into it; a
@@ -45,13 +50,24 @@ type entry = {
   lut : int;
   mode : mode;
   thr : thr;
+  tick : int; (* the tick select ts: u = 1, 16, 256 (cond.ml) *)
   restarts : int list; (* vars whose store zeroes this entry's counter *)
 }
 
 let entries = 8
 let low_entries = 4 (* with counter, stamp and filter; the nets *)
 let max_thr = 4095
-let max_len = max_thr + 1 (* one held entry *)
+let max_len = max_thr + 1 (* one held entry, u = 1 *)
+let ticks = [ (0, 1); (1, 16); (2, 256) ] (* ts, u: the chip's tick 8 (Cond.tick_unit) *)
+
+(* a held time h (cycles) as chained held entries' (thr, ts), exact: the
+   smallest tick whose thr fits, the rest after it *)
+let rec pieces h =
+  if h <= 0 then []
+  else
+    let ts, u = match List.find_opt (fun (_, u) -> h / u <= max_thr) ticks with Some t -> t | None -> List.nth ticks (List.length ticks - 1) in
+    let thr = min max_thr (h / u) in
+    (thr, ts) :: pieces (h - (thr * u))
 
 type t = {
   mutable es : entry list; (* index order *)
@@ -65,7 +81,7 @@ let size t = List.length t.es
 let entry t i = List.nth t.es i
 
 let src_key = function Pin p -> `P p.pin_id | Flag v -> `F v | Ent e -> `E e | Zero -> `Z
-let key e = (src_key e.a, src_key e.b, e.lut, e.mode, e.thr, List.sort compare e.restarts)
+let key e = (src_key e.a, src_key e.b, e.lut, e.mode, e.thr, e.tick, List.sort compare e.restarts)
 
 let add t e =
   let k = key e in
@@ -104,7 +120,7 @@ let lut_of (x : fn) =
 
 let plain t (x : fn) =
   let a, b, lut = lut_of x in
-  add t { a; b; lut; mode = Plain; thr = Static 0; restarts = [] }
+  add t { a; b; lut; mode = Plain; thr = Static 0; tick = 0; restarts = [] }
 
 (* x as an entry's out *)
 let as_ent t (x : fn) =
@@ -134,11 +150,11 @@ let rec comb t (x : expr) : fn =
   | Const "1" -> const true
   | Const "0" -> const false
   | Op ("|:", [ { e = Stable ({ e = Is (p, l1); _ }, Cycles n1); _ }; { e = Stable ({ e = Is (q, l2); _ }, Cycles n2); _ } ])
-    when p.pin_id = q.pin_id && n1 = n2 && n1 >= 2 && n1 - 1 <= max_len && (l1 = High) <> (l2 = High) ->
+    when p.pin_id = q.pin_id && n1 = n2 && n1 >= 2 && (l1 = High) <> (l2 = High) ->
       (* stable (is p high) n |: stable (is p low) n: p unchanged over n
-         samples, one held entry over "a = a'" (n - 1 cycles of it) *)
-      let a, b, lut = lut_of (lift2 ( = ) (leaf (Pin p)) (leaf ~prev:true (Pin p))) in
-      leaf (Ent (add t { a; b; lut; mode = Held; thr = Static (n1 - 2); restarts = [] }))
+         samples, a held entry over "a = a'" (n - 1 cycles of it; held
+         time n - 2) *)
+      leaf (held_chain t (lift2 ( = ) (leaf (Pin p)) (leaf ~prev:true (Pin p))) (n1 - 2) [] ~what:(Printf.sprintf "unchanged for %d cycles" n1))
   | Op ("~:", [ y ]) when x.width = 1 -> fnot (comb t y)
   | Op (("&:" | "|:" | "^:") as o, l) when x.width = 1 && l <> [] ->
       let op = match o with "&:" -> ( && ) | "|:" -> ( || ) | _ -> ( <> ) in
@@ -158,24 +174,33 @@ and join t op x y =
     else if n (ex ()) y <= 2 then lift2 op (ex ()) y
     else lift2 op (ex ()) (ey ())
 
-(* [stable c ~for_:len]: a held entry (a chain past 4096 cycles) *)
+(* x held for h cycles (out = x stable for h + 1): [pieces] chained, the
+   first entry restarted by a store into [restarts] (a later one's input
+   falls with it) *)
+and held_chain t (x : fn) h restarts ~what : src =
+  let ps = pieces h in
+  if List.length ps > low_entries then
+    unsupported "%s: %d held entries chained (at most %d x %d cycles each); the condition unit has %d with a counter" what (List.length ps) max_thr
+      (snd (List.nth ticks (List.length ticks - 1))) low_entries;
+  let held restarts (x : fn) (thr, tick) =
+    let a, b, lut = lut_of x in
+    Ent (add t { a; b; lut; mode = Held; thr = Static thr; tick; restarts })
+  in
+  match ps with
+  | [] -> as_ent t x
+  | p0 :: rest -> List.fold_left (fun e p -> held [] (leaf e) p) (held restarts x p0) rest
+
+(* [stable c ~for_:len]: a held entry (chained: a remainder, or past 4095 x 256) *)
 and stable t c len : src =
   let fc = comb t c in
   let base = if List.length fc.srcs <= 2 then fc else leaf (as_ent t fc) in
   let restarts = vars c in
-  let held ?(restarts = []) (x : fn) thr =
-    let a, b, lut = lut_of x in
-    Ent (add t { a; b; lut; mode = Held; thr; restarts })
-  in
   match len with
   | Cycles n when n <= 1 -> as_ent t base
-  | Cycles n when (n - 2) / max_thr + 1 > low_entries ->
-      unsupported "stable for %d cycles: %d held entries chained (4096 cycles each); the condition unit has %d with a counter" n ((n - 2) / max_thr + 1) low_entries
-  | Cycles n ->
-      (* stable (stable c 4096) m = stable c (4095 + m) *)
-      let rec chain x n restarts = if n <= max_len then held ~restarts x (Static (n - 1)) else chain (leaf (held ~restarts x (Static max_thr))) (n - max_thr) [] in
-      chain base n restarts
-  | Cycles_of (e, _) -> held ~restarts base (Runtime e)
+  | Cycles n -> held_chain t base (n - 1) restarts ~what:(Printf.sprintf "stable for %d cycles" n)
+  | Cycles_of (e, _) ->
+      let a, b, lut = lut_of base in
+      Ent (add t { a; b; lut; mode = Held; thr = Runtime e; tick = 0; restarts })
 
 (* ---------------- Uses ---------------- *)
 

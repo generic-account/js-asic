@@ -1,6 +1,6 @@
 (* The barrel targets: every instance of every board compiles on ISA A and
    ISA B (but those with a [stable] longer than the condition unit's 4
-   chained held entries, 16k cycles: [long_stable]), every word encodes and decodes to itself, and the size and fit
+   chained held entries at tick 256, 4.2M cycles: [long_stable]), every word encodes and decodes to itself, and the size and fit
    report holds together (B packs A's ops two a word; a few slot counts
    and fits the study relies on). Then the timing model between
    transfers (Barrel_time's junction) on three small programs. *)
@@ -113,9 +113,10 @@ let junctions () =
   check (Printf.sprintf "counter: alone %s" (match rc.slots_alone with Some k -> string_of_int k | None -> ">8")) (rc.slots_alone = Some 1);
   check (Printf.sprintf "counter: more slots for the work between words (%s)" (match rc.slots with Some k -> string_of_int k | None -> ">8"))
     (match rc.slots with Some k -> k > 1 | None -> false)
-(* rejected by the condition unit's size: ms-long [stable]s *)
-let long_stable =
-  [ "cec/cec_device"; "dali/controller"; "dali/monitor"; "dmx512/transmitter"; "dmx512/receiver"; "ir_nec/ir_tx"; "ir_nec/ir_rx"; "lin/lin_node"; "usb_ls/usb_device"; "wiegand/wiegand_reader" ]
+(* rejected by the condition unit's size: [stable]s past 4 chained held
+   entries at the slowest tick (4 x 4095 x 256 cycles, 70 ms at 60 MHz):
+   dali's 0.5 s, dmx512's 1 s, ir_nec's 108 ms, lin's 4 s *)
+let long_stable = [ "dali/controller"; "dmx512/receiver"; "ir_nec/ir_tx"; "lin/lin_node" ]
 
 let contains s sub =
   let n = String.length sub in
@@ -131,6 +132,7 @@ let () =
       let n = i.board ^ "/" ^ i.name in
       (match i.error with
       | Some m when List.mem n long_stable -> check (n ^ ": rejected for a long stable: " ^ m) (contains m "held entries chained")
+      | Some m when contains m "held entries chained" -> check (n ^ ": " ^ m) false
       | Some m -> check (n ^ ": " ^ m) false
       | None -> check (n ^ ": compiles, expected a long-stable reject") (not (List.mem n long_stable)));
       List.iter (fun w -> check (n ^ ": round trip " ^ w) false) i.roundtrip;
@@ -191,7 +193,8 @@ let () =
   check "jtag/jtag_host: a run-time count's read-back IN has the OUT's count" (rt_ok (ops "jtag" "jtag_host"));
   check "jtag/jtag_host: a run-time count read back"
     (List.exists (function Js_asic.Bisa.In { n = Nr _; _ } -> true | _ -> false) (ops "jtag" "jtag_host"));
-  check "dali/controller: the forward frame reads its rx pin (a chip net)" (Barrel.nets (find "dali" "controller") = 1);
+  if (find "dali" "controller").lowered <> None || not (List.mem "dali/controller" long_stable) then
+    check "dali/controller: the forward frame reads its rx pin (a chip net)" (Barrel.nets (find "dali" "controller") = 1);
   let slots_are b n isa s = check (Printf.sprintf "%s/%s slots (ISA %s)" b n (Barrel.isa_name isa)) (Barrel.slots (find b n) isa = s) in
   (* each transfer alone (ISA A) *)
   let so = function Some k -> string_of_int k | None -> ">8" in
@@ -340,6 +343,18 @@ let () =
   check
     (Printf.sprintf "ethernet cond records: %s" (String.concat "; " (List.map show eth.image.conds)))
     (List.map show eth.image.conds = want);
+  (* long held times (Cond_net.pieces): the smallest tick whose thr fits,
+     a remainder chained, exact (thr x u summed); the ticks are the
+     chip's (Cond.tick_unit at Cond.chip.tick) *)
+  let module CN = Protodsl.Cond_net in
+  check "cond ticks = Cond.tick_unit" (List.for_all (fun (ts, u) -> Js_asic.Cond.tick_unit ~tick:Js_asic.Cond.chip.tick ts = u) CN.ticks);
+  List.iter
+    (fun (h, want) ->
+      let got = CN.pieces h in
+      check
+        (Printf.sprintf "held %d: %s" h (String.concat " + " (List.map (fun (t, ts) -> Printf.sprintf "%dx%d" t (List.assoc ts CN.ticks)) got)))
+        (got = want && List.fold_left (fun a (t, ts) -> a + (t * List.assoc ts CN.ticks)) 0 got = h))
+    [ (4095, [ (4095, 0) ]); (4096, [ (256, 1) ]); (50000, [ (3125, 1) ]); (50001, [ (3125, 1); (1, 0) ]); (1048320, [ (4095, 2) ]); (1048575, [ (4095, 2); (255, 0) ]); (2000000, [ (4095, 2); (3717, 2); (128, 0) ]) ];
   (* more than 8 entries chip-wide: the image says so (ethernet's 8 and an i2c node's) *)
   let both = Barrel_image.build ~board:"x" (image "ethernet" [] @ image "i2c_pair" [ "i2c_node#1" ]) ~copies:[] in
   check

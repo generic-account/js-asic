@@ -42,8 +42,9 @@
    Pseudo-ports 24..31: cond entry k = port - 24 (the P format's port
    field; no tport). The port ops on them:
    - PCFG 24 + k, aux, r / PCFGI 24 + k, aux, #imm: a cond command with
-     wd = r (imm16): aux 0 src, 1 lut, 2 ctl, 3 thr (CFG of entry k's
-     field, cond.ml section 3), 7 SFLG (wd = set mask | clear mask << 8;
+     wd = r (imm16): aux 0 src, 1 lut, 2 ctl (mode, filter, the
+     counter's tick select ts 6:5: u = 1, 16, 256), 3 thr (CFG of entry
+     k's field, cond.ml section 3), 7 SFLG (wd = set mask | clear mask << 8;
      k ignored), 8 PAD (wd = the pad word), 9 CLR (wd = fired mask | cnt
      mask << 8; k ignored). Other aux: nothing. Never blocks. Encoding:
      P format aux 3:0 = aux; PCFGI reg 25:24 = aux 1:0, sub 17:16 = aux
