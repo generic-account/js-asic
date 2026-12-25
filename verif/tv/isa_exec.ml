@@ -46,6 +46,7 @@ type port = {
   idle : bool; (* no item since the port was stopped (a hunt word hunts) *)
   drop : bool; (* lost: the next item op is dropped *)
   mode : int option; (* the configured mode, if known *)
+  armed : bool; (* rep is an armed RX word whose first instance is not made yet *)
 }
 
 type st = {
@@ -88,7 +89,7 @@ let k16 = Isa_sem.k16
 
 (* JS_TV_LENIENT=1: a PCFG on a port with a repeating word stops it (to see past that finding) *)
 let lenient = ref (Sys.getenv_opt "JS_TV_LENIENT" = Some "1")
-let no_port = { res = []; rep = None; lost = S.fls; mis = S.fls; idle = true; drop = false; mode = None }
+let no_port = { res = []; rep = None; lost = S.fls; mis = S.fls; idle = true; drop = false; mode = None; armed = false }
 
 exception Stuck_op of string
 exception Unsup_op of string
@@ -165,6 +166,16 @@ let shift env p st (pt : port) (w : word) =
   let pt = if w.wf.keep then { pt with res = pt.res @ [ reads ] } else pt in
   (st, pt, reads)
 
+(* an item follows an armed word: the word's first instance is made (it
+   goes out once, then the item) *)
+let made env p st =
+  let pt = port st p in
+  match pt.rep with
+  | Some w when pt.armed ->
+      let st, pt, _ = shift env p st { pt with armed = false } w in
+      (set_port st p pt, pt)
+  | _ -> (st, pt)
+
 (* ~on entries armed on a port event (source 64 + p) of [ps] fire here: a
    fork per entry; the fired branch jumps to the handler, consuming it *)
 let with_fire (st : st) ps (k : st -> (st, 'f) Either.t list) : (st, 'f) Either.t list =
@@ -197,11 +208,19 @@ let hunting (pt : port) (w : word) = pt.idle && w.wf.keep && (not w.wf.tx) && ma
 
 (* an item op's word goes to port p: the slots of its first instance *)
 let put_word env p st (w : word) : (st, fin) Either.t list =
-  let pt = port st p in
+  let st, pt = made env p st in
   if pt.drop then [ Either.Left (set_port st p { pt with drop = false }) ]
   else
-    let st = if hunting pt w then emit st (E.Hunt (line_key env p)) else st in
+    let hunt = hunting pt w in
+    let st = if hunt then emit st (E.Hunt (line_key env p)) else st in
     let pt = { pt with rep = None; idle = false } in
+    (* an armed receive (Barrel_lower r3-a, JS_BARREL_ARMED): a repeating
+       RX word drives nothing, so its slots are its reads; each instance,
+       the first too, is made when an IN needs its result. The machine
+       arms it ahead of the receive and keeps it across passes; a PABORT
+       (stop_open, rearm) stops it with no slots *)
+    if w.wf.rep && w.wf.keep && (not w.wf.tx) && not hunt then [ Either.Left (set_port st p { pt with rep = Some w; armed = true }) ]
+    else
     let lost0 = pt.lost in
     let st, pt, reads = shift env p st pt w in
     let pt = { pt with rep = (if w.wf.rep then Some w else None) } in
@@ -225,7 +244,7 @@ let take env p st : st * S.t list =
   | [] -> (
       match pt.rep with
       | Some w when w.wf.keep ->
-          let st, pt, _ = shift env p st pt w in
+          let st, pt, _ = shift env p st { pt with armed = false } w in
           (match pt.res with r :: rest -> (set_port st p { pt with res = rest }, r) | [] -> assert false)
       | _ -> raise (Stuck_op (Printf.sprintf "IN p%d: no result will come (no keep word queued)" p)))
 
@@ -348,10 +367,10 @@ let step env st : (st, fin) Either.t list =
         put_word env p st { wn = n; wtx = wire_bits v n ~msb; wf = f }
   | At { p } ->
       (* a delay segment: no slot; an item (the repeat stops) *)
-      let pt = port st p in
+      let st, pt = made env p st in
       if pt.drop then ok (set_port st p { pt with drop = false }) else ok (set_port st p { pt with rep = None; idle = false })
   | Drv { p; level } ->
-      let pt = port st p in
+      let st, pt = made env p st in
       if pt.drop then ok (set_port st p { pt with drop = false })
       else
         let lvl = match level with 0 -> Protodsl.Ir.Low | 1 -> High | _ -> Released in
@@ -384,7 +403,7 @@ let step env st : (st, fin) Either.t list =
       (* CFG while idle: a wait for every item of the port *)
       let pt = port st p in
       if pt.rep <> None && not !lenient then raise (Stuck_op (Printf.sprintf "PCFG p%d waits for the port's idle, but a repeating word is current (no STOP before)" p));
-      let st = if pt.rep <> None then set_port st p { pt with rep = None } else st in
+      let st = if pt.rep <> None then set_port st p { pt with rep = None; armed = false } else st in
       with_fire st [ p ] @@ fun st ->
       let pt = port st p in
       let mode = if reg = 0 then (match b with I m -> Some m | R r -> S.to_int st.r.(r)) else pt.mode in
@@ -402,7 +421,7 @@ let step env st : (st, fin) Either.t list =
       let v = S.concat_list [ S.zero 8; S.fls; t; pt.lost; pt.mis; S.fls; S.fls ] in
       ok (set_port (setr st r v) p { pt with lost = S.fls; mis = S.fls })
   | Pabort { p } when B.is_cond_port p -> ok st
-  | Pabort { p } -> ok (set_port st p { (port st p) with res = []; rep = None; idle = true; drop = false })
+  | Pabort { p } -> ok (set_port st p { (port st p) with res = []; rep = None; idle = true; drop = false; armed = false })
   | Cin { r; k; cnt } ->
       if cnt then let v, st = junk st "count" 16 in ok (setr st r v)
       else

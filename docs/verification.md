@@ -219,6 +219,18 @@ ISA port model (isa_exec.ml, Bisa 3 / tport rev 2):
   the word repeats while no item follows: an IN with no result takes a
   new instance of it. An IN with no result and no repeating word
   blocks for ever (refuted as "the ISA blocks").
+- An armed receive (barrel_lower r3-a, `JS_BARREL_ARMED`): a repeating
+  RX word (keep rep, no tx) drives nothing, so its slots are its reads,
+  made when an IN needs its result, or once when an item follows it on
+  the port (OUT, AT, DRV: it goes out once, then the item); the first
+  instance too, not at the OUT. The machine arms it ahead of the receive (at its start, at each
+  goto) and keeps it across passes; a PABORT (stop_open, rearm) stops
+  it with no slots. A hunt word is still made at its OUT.
+- Pins rest when a transaction ends (proto.mli Pins, the reference's
+  rest_all): on the IR side a done or failed path ends with a drive of
+  each pin a `drive` moves that is no line's tx or clock, to its rest
+  (an output low, else released), as barrel_lower's DRVs before DONE /
+  FAIL (r3-b1). A line's tx and clock pins rest at its idle (the port).
 - PCFG on a port waits for idle. A repeating word is never idle, so a
   PCFG while one is current blocks for ever (refuted). `JS_TV_LENIENT=1`
   instead lets the PCFG stop it (to see what else a board has).
@@ -267,13 +279,13 @@ dsl-v4 at 22d094f):
 | instance | result | cuts | ISA+IR paths | pairs | SMT | time |
 |---|---|---|---|---|---|---|
 | uart/transmitter | PROVED | 2 | 2+2 | 2 | 1 | 0.03 s |
-| uart/receiver | REFUTED (bug A); PROVED with `JS_TV_LENIENT=1` | 3 | 7+9 | 18 | 15 | 0.04 s |
-| spi_ctrl/spi_controller | PROVED (was bug 1) | 1 | 1+1 | 1 | 0 | <0.01 s |
+| uart/receiver | REFUTED (bug A); PROVED with `JS_TV_LENIENT=1`; round 3: bug A fixed, PROVED with the armed receive modelled | 2 | 4+4 | 10 | 8 | 0.01 s |
+| spi_ctrl/spi_controller | PROVED (was bug 1; after round 3 refuted until TV modelled the pins' rest at DONE: the ISA's DRV cs_n low after the PUSH is r3-b1's rest, a TV false alarm) | 1 | 1+1 | 1 | 0 | <0.01 s |
 | spi_pair/spi_target#1,#2 | PROVED (was bug 2) | 6 | 8+7 | 9 | 5 | 0.05 s |
 | i2c_pair/i2c_node#1,#2 | REFUTED (bug B) | 37 | 88+87 | 256 | 190 | 0.15 s |
 
 The isa_sem self-test PROVED each run (21 ops x 400, 0.2 s). `make
-prove` lists uart/receiver and the two i2c nodes in `TV_XFAIL` (shown,
+prove` lists the two i2c nodes in `TV_XFAIL` (uart/receiver left it in round 3) (shown,
 not failing the gate; tv prints XPASS when one proves, and the entry
 should then go).
 
@@ -332,6 +344,15 @@ D. **Race, assumption-dependent** (POP? of a word over 16 bits, i2s
    the first POP?'s P) and a branch around the second POP.
 
 ### All boards (TV coverage survey)
+
+Round-3 re-survey (tv-fix, `JS_TV_MAX_PATHS=2000 verif/tvall.sh CERTS 60
+6`, 48 certificates): 16 PROVED, 3 REFUTED (i2c_node#1/#2 bug B,
+jtag_host bounded), 23 STUB, 6 timeouts. Against TV before the fix on
+the same certificates (12 / 10 / 20 / 6): the pins' rest at DONE / FAIL
+turns spi_ctrl/spi_controller and uart_proxy/glitcher PROVED and
+modbus/master, onewire/onewire_master, qspi/flash_reader from REFUTED to
+STUB; the armed receive turns uart/receiver and uart_proxy/receiver
+PROVED; none got worse. The table below is the older run's.
 
 `verif/tvall.sh CERTS [TIMEOUT] [JOBS]` runs TV on every certificate jsc
 writes (`jsc -target barrel-a -cert CERTS`, no board names: all). Per

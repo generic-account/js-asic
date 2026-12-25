@@ -67,7 +67,7 @@ pnr: gen-barrel
 PROVE_BOARDS ?= uart spi_pair i2c_pair
 # refutations of known compiler bugs (docs/verification.md, Bugs): shown,
 # not failing; tv prints XPASS once one proves (then drop it here)
-export TV_XFAIL ?= uart/receiver i2c_pair/i2c_node\#1 i2c_pair/i2c_node\#2
+export TV_XFAIL ?= i2c_pair/i2c_node\#1 i2c_pair/i2c_node\#2
 CERTS := _build/prove-certs
 define prove_run
 	rm -rf $(CERTS) && mkdir -p $(CERTS)

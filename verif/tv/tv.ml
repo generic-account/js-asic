@@ -86,7 +86,7 @@ type ircut = { cid : int; kont : E.frame list; tx : int; label : string (* t.m.s
 
 (* a port's shape at a cut: its queued results' sizes, the repeating
    word (size, flags), idle, drop, mode *)
-type pkey = { kres : int list; krep : (int * B.pf) option; kidle : bool; kdrop : bool; kmode : int option }
+type pkey = { kres : int list; krep : (int * B.pf) option; kidle : bool; kdrop : bool; kmode : int option; karmed : bool }
 
 type key = { ons : (int * int) option list; lr : int option; fresh : (int * pkey) list }
 
@@ -210,10 +210,24 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
   let oracle c =
     { E.default_oracle with underrun = (fun id -> not (List.mem id outc_chans)); on_state = (fun st k -> let a = addrs_of c.tx k in a <> [] && not (st.evs = [] && List.exists (fun x -> List.mem x (self_addrs c)) a)) }
   in
+  (* pins rest when a transaction ends, however it ends (proto.mli,
+     Pins; the reference's rest_all): a pin a [drive] moves that is no
+     line's tx and no line's clock goes to its rest, an output low, any
+     other released (a line's tx and clock pins rest at the line's idle,
+     which its port holds) *)
+  let rest_drives =
+    let ids (q : pin) = q.pin_id :: List.map (fun (m : pin) -> m.pin_id) (Jscompile.Target.members q) in
+    let busy = List.concat_map (fun (_, (l : line)) -> (match l.tx with Some t -> ids t | None -> []) @ match l.timing with Clocked { clock; _ } -> ids clock | _ -> []) lines in
+    let driven = ref [] in
+    Jscompile.Target.process_nodes p (function Drive (q, _) -> if not (List.mem_assoc q.pin_id !driven) then driven := (q.pin_id, q) :: !driven | _ -> ());
+    List.sort compare !driven
+    |> List.filter_map (fun (id, (q : pin)) -> if List.mem id busy then None else Some (E.Drive (id, if q.kind = Output then Low else Released)))
+  in
+  let at_end (pa : E.path) = match pa.p_fin with E.Done | E.Failed _ -> { pa with p_evs = pa.p_evs @ rest_drives } | _ -> pa in
   let rec explore_ir (c : ircut) =
     if not (Hashtbl.mem ir_paths c.cid) then (
       let st = E.init ~fuel:3000 p in
-      let paths = E.run_from (oracle c) st c.kont in
+      let paths = List.map at_end (E.run_from (oracle c) st c.kont) in
       Hashtbl.replace ir_paths c.cid paths;
       List.iter (fun (pa : E.path) -> match pa.p_fin with E.At_state k -> explore_ir (find_ircut c.tx k) | _ -> ()) paths)
   in
@@ -352,7 +366,7 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
   let cuts : cut list ref = ref [] in
   let key_of (st : X.st) =
     { ons = Array.to_list st.ons; lr = st.lr;
-      fresh = E.IM.bindings st.ports |> List.map (fun (p, (x : X.port)) -> (p, { kres = List.map List.length x.res; krep = Option.map (fun (w : X.word) -> (w.wn, w.wf)) x.rep; kidle = x.idle; kdrop = x.drop; kmode = x.mode })) }
+      fresh = E.IM.bindings st.ports |> List.map (fun (p, (x : X.port)) -> (p, { kres = List.map List.length x.res; krep = Option.map (fun (w : X.word) -> (w.wn, w.wf)) x.rep; kidle = x.idle; kdrop = x.drop; kmode = x.mode; karmed = x.armed })) }
   in
   let find_cut ir addr key = List.find_opt (fun c -> c.ir.cid = ir.cid && c.addr = addr && c.key = key) !cuts in
   let cut_name c = Printf.sprintf "c%d_%d" c.ir.cid c.addr in
@@ -386,7 +400,7 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
         (fun m (pt, (k : pkey)) ->
           let res = List.mapi (fun i w -> List.init w (fun b -> S.var (Printf.sprintf "j.%s.res%d.%d.%d" n pt i b) 1)) k.kres in
           let rep = Option.map (fun (wn, (wf : B.pf)) -> { X.wn; wf; wtx = List.init wn (fun b -> if wf.tx then S.var (Printf.sprintf "j.%s.rep%d.%d" n pt b) 1 else S.fls) }) k.krep in
-          E.IM.add pt { X.res; rep; lost = fl (Printf.sprintf "lost%d" pt); mis = fl (Printf.sprintf "mis%d" pt); idle = k.kidle; drop = k.kdrop; mode = k.kmode } m)
+          E.IM.add pt { X.res; rep; lost = fl (Printf.sprintf "lost%d" pt); mis = fl (Printf.sprintf "mis%d" pt); idle = k.kidle; drop = k.kdrop; mode = k.kmode; armed = k.karmed } m)
         E.IM.empty c.key.fresh
     in
     let sflags = List.fold_left (fun m (k, v) -> E.IM.add k (match List.assoc_opt v vars with Some _ when List.mem (v, 0) lv -> S.bit (wv (v, 0)) 0 | _ -> fl (Printf.sprintf "sf%d" k)) m) E.IM.empty cert.flags in
