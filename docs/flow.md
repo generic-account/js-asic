@@ -177,9 +177,10 @@ Run one test by hand: `_build/hand/bin/e2e uart` (dune:
 
 ## 4. State at this commit (what the summary shows)
 
-Not a revision: checker 24/29, image fits 20/29, e2e all-pass 0/29
-(test-local programs 3/45); formal 11 pass; the chip 796k um2 with
-SRAMs, 65.9% core use, longest path 7.87 ns.
+Not a revision (round 3): checker 10/29, image fits 18/29, e2e all-pass
+3/29 (test-local programs 26/55); e2e tests 34 pass / 58 fail / 36 skip
+of 128 (round 2: 16 / 76 / 35); formal 12 pass; the chip 867k um2 with
+SRAMs, 71.8% core use, longest path 8.69 ns.
 
 - The RTL decoder decodes ISA A: the ISA probe passes, and compiled
   programs run on the RTL (push_pull, manchester tx, od_fall rx, sent
