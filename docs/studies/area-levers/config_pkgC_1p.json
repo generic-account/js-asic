@@ -1,0 +1,127 @@
+{
+  "PL_TARGET_DENSITY_PCT": 40,
+  "CLOCK_PERIOD": 16.667,
+  "MACROS": {
+    "RM_IHPSG13_1P_1024x32_c2_bm_bist": {
+      "gds": [
+        "pdk_dir::libs.ref/sg13cmos5l_sram/gds/RM_IHPSG13_1P_1024x32_c2_bm_bist.gds"
+      ],
+      "lef": [
+        "pdk_dir::libs.ref/sg13cmos5l_sram/lef/RM_IHPSG13_1P_1024x32_c2_bm_bist.lef"
+      ],
+      "vh": [
+        "dir::RM_IHPSG13_1P_1024x32_c2_bm_bist.bb.v"
+      ],
+      "lib": {
+        "*_typ_*": [
+          "pdk_dir::libs.ref/sg13cmos5l_sram/lib/RM_IHPSG13_1P_1024x32_c2_bm_bist_typ_1p20V_25C.lib"
+        ],
+        "*_slow_*": [
+          "pdk_dir::libs.ref/sg13cmos5l_sram/lib/RM_IHPSG13_1P_1024x32_c2_bm_bist_slow_1p08V_125C.lib"
+        ],
+        "*_fast_*": [
+          "pdk_dir::libs.ref/sg13cmos5l_sram/lib/RM_IHPSG13_1P_1024x32_c2_bm_bist_fast_1p32V_m55C.lib"
+        ]
+      },
+      "instances": {
+        "prog_sram": {
+          "location": [
+            1294.56,
+            359.1
+          ],
+          "orientation": "N"
+        }
+      }
+    },
+    "RM_IHPSG13_1P_1024x16_c2_bm_bist": {
+      "gds": [
+        "pdk_dir::libs.ref/sg13cmos5l_sram/gds/RM_IHPSG13_1P_1024x16_c2_bm_bist.gds"
+      ],
+      "lef": [
+        "pdk_dir::libs.ref/sg13cmos5l_sram/lef/RM_IHPSG13_1P_1024x16_c2_bm_bist.lef"
+      ],
+      "vh": [
+        "dir::RM_IHPSG13_1P_1024x16_c2_bm_bist.bb.v"
+      ],
+      "lib": {
+        "*_typ_*": [
+          "pdk_dir::libs.ref/sg13cmos5l_sram/lib/RM_IHPSG13_1P_1024x16_c2_bm_bist_typ_1p20V_25C.lib"
+        ],
+        "*_slow_*": [
+          "pdk_dir::libs.ref/sg13cmos5l_sram/lib/RM_IHPSG13_1P_1024x16_c2_bm_bist_slow_1p08V_125C.lib"
+        ],
+        "*_fast_*": [
+          "pdk_dir::libs.ref/sg13cmos5l_sram/lib/RM_IHPSG13_1P_1024x16_c2_bm_bist_fast_1p32V_m55C.lib"
+        ]
+      },
+      "instances": {
+        "data_sram": {
+          "location": [
+            933.6,
+            359.1
+          ],
+          "orientation": "N"
+        }
+      }
+    }
+  },
+  "PDN_MACRO_CONNECTIONS": [
+    "prog_sram VPWR VGND ^VDD! ^VSS!",
+    "prog_sram VPWR VGND ^VDDARRAY! ^VSS!",
+    "data_sram VPWR VGND ^VDD! ^VSS!",
+    "data_sram VPWR VGND ^VDDARRAY! ^VSS!"
+  ],
+  "FP_MACRO_HORIZONTAL_HALO": 10,
+  "FP_MACRO_VERTICAL_HALO": 10,
+  "PDN_CFG": "dir::pdn_cfg.tcl",
+  "SYNTH_EXCLUDED_CELL_FILE": "dir::synth_exclude_cmos5l.cells",
+  "SYNTH_STRATEGY": "AREA 0",
+  "PL_RESIZER_HOLD_SLACK_MARGIN": 0.05,
+  "GRT_RESIZER_HOLD_SLACK_MARGIN": 0.0,
+  "RUN_LINTER": 1,
+  "LINTER_INCLUDE_PDK_MODELS": 1,
+  "CLOCK_PORT": "clk",
+  "RUN_KLAYOUT_XOR": 0,
+  "RUN_KLAYOUT_DRC": 0,
+  "DESIGN_REPAIR_BUFFER_OUTPUT_PORTS": 0,
+  "TOP_MARGIN_MULT": 1,
+  "BOTTOM_MARGIN_MULT": 1,
+  "LEFT_MARGIN_MULT": 6,
+  "RIGHT_MARGIN_MULT": 6,
+  "FP_SIZING": "absolute",
+  "GRT_ALLOW_CONGESTION": 1,
+  "IO_PIN_H_LENGTH": 2,
+  "IO_PIN_V_LENGTH": 2,
+  "PDN_VPITCH": 50.0,
+  "PDN_VWIDTH": 2.1,
+  "RUN_CTS": 1,
+  "PDN_MULTILAYER": 0,
+  "MAGIC_DEF_LABELS": 0,
+  "MAGIC_WRITE_LEF_PINONLY": 1,
+  "DESIGN_NAME": "tt_um_generic_account_js_asic",
+  "VERILOG_FILES": [
+    "dir::tt_um_generic_account_js_asic.v"
+  ],
+  "DIE_AREA": "0 0 1724.16 710.64",
+  "FP_DEF_TEMPLATE": "dir::../tt/tech/ihp-sg13cmos5l/def/tt_block_8x4_pgvdd.def",
+  "VDD_PIN": "VPWR",
+  "GND_PIN": "VGND",
+  "RT_MAX_LAYER": "Metal4",
+  "PL_RESIZER_SETUP_SLACK_MARGIN": 0,
+  "GRT_RESIZER_SETUP_SLACK_MARGIN": 0,
+  "PNR_SDC_FILE": "dir::pnr.sdc",
+  "SIGNOFF_SDC_FILE": "dir::pnr.sdc",
+  "CTS_ROOT_BUFFER": "sg13cmos5l_buf_4",
+  "CTS_CLK_BUFFERS": [
+    "sg13cmos5l_buf_4",
+    "sg13cmos5l_buf_2"
+  ],
+  "CTS_APPLY_NDR": "none",
+  "GRT_LAYER_ADJUSTMENTS": [
+    0,
+    0.45,
+    0.3,
+    0.12,
+    0
+  ]
+}

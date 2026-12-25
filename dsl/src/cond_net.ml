@@ -54,8 +54,9 @@ type entry = {
   restarts : int list; (* vars whose store zeroes this entry's counter *)
 }
 
-let entries = 8
-let low_entries = 4 (* with counter, stamp and filter; the nets *)
+let env_i n d = match Sys.getenv_opt n with Some v when v <> "" -> int_of_string v | _ -> d
+let entries = env_i "CN_ENTRIES" 8
+let low_entries = env_i "CN_LOW" 4 (* with counter, stamp and filter; the nets *)
 let max_thr = 4095
 let max_len = max_thr + 1 (* one held entry, u = 1 *)
 let ticks = [ (0, 1); (1, 16); (2, 256) ] (* ts, u: the chip's tick 8 (Cond.tick_unit) *)

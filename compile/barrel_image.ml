@@ -48,7 +48,7 @@ type built = { image : H.image; problems : string list; words : int; data_words 
 
 let prog_words = 1 lsl Js_asic.Barrel.prog_abits
 let data_words = Js_asic.Bchip.data_words
-let max_threads = 8
+let max_threads = Js_asic.Barrel.threads
 let max_chans = Js_asic.Bchan.channels
 let max_polys = 4
 
@@ -281,6 +281,7 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
   (* clock nets (data ports driving a clock pin) and pin drivers: each
      clock pin's data ports, collected over the threads, allocated after *)
   let ckuse = ref [] (* (clock pin, its data ports, instance) *) in
+  let used_pins = ref [] in
   let boot = ref [] (* (port, mode idle bits, co ext) *) in
   let chans = ref [] (* chip ch, Ir.channel *) in
   let code = ref [] (* reversed blocks *) and pc = ref 0 in
@@ -387,7 +388,10 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
             List.iter
               (fun ((_ : Ir.pin), ph) ->
                 let i = match ph with Ir.Ui i -> i | Uo i -> 8 + i | Uio i -> 16 + i in
-                if H.port_of_phys i = None then problem "%s: pin %s is the host SPI's" bi.name (Trace.pin_name i))
+                if H.port_of_phys i = None then problem "%s: pin %s is the host SPI's" bi.name (Trace.pin_name i)
+                else (
+                  (match H.port_of_phys i with Some p -> if not (List.mem p !used_pins) then used_pins := p :: !used_pins | None -> ());
+                  match H.port_of_phys i with Some p when p >= Js_asic.Barrel.ports && Option.is_none Js_asic.Bchip.mux_cls -> problem "%s: pin %s has no port" bi.name (Trace.pin_name i) | _ -> ()))
               ii.pins;
             let slots =
               match (bi.slots_a, bi.alone_a) with
@@ -438,6 +442,10 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
         pindrv := !pindrv @ [ (cp, 4 + k) ]))
     single;
   if !next_ch > max_chans then problem "channels %d > %d" !next_ch max_chans;
+  (if Option.is_some Js_asic.Bchip.mux_cls then
+     let ck = List.map (fun (c, _, _) -> c) !ckuse in
+     let n = List.length (List.filter (fun p -> not (List.mem p ck)) !used_pins) in
+     if n > Js_asic.Barrel.ports then problem "ports %d > %d (pin mux)" n Js_asic.Barrel.ports);
   (* condition entries: those needing a counter or a net in 0-3 *)
   let ne = List.length !cents in
   let lows = List.filter (fun i -> let _, l, _ = List.nth !cents i in l) (List.init ne Fun.id) in

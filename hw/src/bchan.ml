@@ -31,7 +31,7 @@ open! Base
 open Hardcaml
 open Signal
 
-let channels = 8
+let channels = match Stdlib.Sys.getenv_opt "BC_CH" with Some v when String.(v <> "") -> Int.of_string v | _ -> 8
 let base_addr = 0x3100
 
 module I = struct
@@ -51,8 +51,8 @@ end
 
 module O = struct
   type 'a t =
-    { has_data : 'a [@bits 8]
-    ; has_room : 'a [@bits 8]
+    { has_data : 'a [@bits channels]
+    ; has_room : 'a [@bits channels]
     ; t_ok : 'a (* the thread's push / pop is taken *)
     ; t_addr : 'a [@bits 10]
     ; h_ok : 'a
@@ -97,7 +97,8 @@ let create_with_monitor (i : _ I.t) =
   let bases = List.map chans ~f:(fun (_, b, _, _) -> b) in
   (* occupancy: head = tail is empty or, with [full], size words *)
   let count_of hd tl f size =
-    mux2 f size (mux2 (tl >=: hd) (tl -: hd) (tl +: size -: hd))
+    if Option.is_some (Stdlib.Sys.getenv_opt "BC_POW2") then mux2 f size ((tl -: hd) &: (size -:. 1))
+    else mux2 f size (mux2 (tl >=: hd) (tl -: hd) (tl +: size -: hd))
   in
   let has_data = List.map3_exn head tail full ~f:(fun hd tl f -> f |: (hd <>: tl)) in
   let has_room = List.map2_exn full sizes ~f:(fun f s -> ~:f &: (s <>:. 0)) in
@@ -117,7 +118,9 @@ let create_with_monitor (i : _ I.t) =
     let size = pick sizes ch in
     let p = mux2 push (pick tail ch) (pick head ch) in
     let p1 = p +:. 1 in
-    let next = mux2 (p1 ==: size) (zero 11) p1 in
+    let next =
+      if Option.is_some (Stdlib.Sys.getenv_opt "BC_POW2") then p1 &: (size -:. 1) else mux2 (p1 ==: size) (zero 11) p1
+    in
     next, next ==: pick head ch
   in
   let t_next, t_meet = side i.t_ch i.t_push

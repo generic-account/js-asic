@@ -174,13 +174,14 @@ module Hz = struct
   ;;
 end
 
-let threads = 8
+let env_int n d = match Stdlib.Sys.getenv_opt n with Some v when String.(v <> "") -> Int.of_string v | _ -> d
+let threads = env_int "BR_THREADS" 8
 let tbits = 3
-let ports = 20
+let ports = env_int "BR_PORTS" 20
 let max_ports = 24
 let cond_entries = Bisa.cond_entries
 let prog_abits = 10 (* 1024 words: RM_IHPSG13_1P_1024x32 (bchip.ml) *)
-let on_entries = 4
+let on_entries = env_int "BR_ON" 4
 let prog_host_end = 0x2000
 let ctrl_base = 0x3000
 
@@ -957,7 +958,8 @@ let create (i : _ I.t) : _ O.t =
   let s0 = mux2 lsbm (reverse s32) s32 in
   let byte = mux2 (bit c.imm Bisa.F.c_hi) (select bx 15 8) (select bx 7 0) in
   let byte = mux2 lsbm (reverse byte) byte in
-  let s4 = crc_steps ~from:1 ~to_:4 ~state:s0 ~poly ~byte ~nm1 in
+  let nocrc = Option.is_some (Stdlib.Sys.getenv_opt "BR_NOCRC") in
+  let s4 = if nocrc then zero 32 else crc_steps ~from:1 ~to_:4 ~state:s0 ~poly ~byte ~nm1 in
   (* ---- W ---- *)
   let w_we = r (go &: (c.wr |: c.crc)) in
   let w_pairw = r (c.crc &: c.crc_wide) in
@@ -973,7 +975,7 @@ let create (i : _ I.t) : _ O.t =
   and w_byte = r byte
   and w_nm1 = r nm1
   and w_lsbm = r lsbm in
-  let s8 = crc_steps ~from:5 ~to_:8 ~state:w_s4 ~poly:w_poly ~byte:w_byte ~nm1:w_nm1 in
+  let s8 = if nocrc then zero 32 else crc_steps ~from:5 ~to_:8 ~state:w_s4 ~poly:w_poly ~byte:w_byte ~nm1:w_nm1 in
   let crc_out = mux2 w_lsbm (reverse s8) s8 in
   let crc16 = mux2 w_lsbm (select crc_out 15 0) (select crc_out 31 16) in
   let tidw = s.tidw in
@@ -985,7 +987,7 @@ let create (i : _ I.t) : _ O.t =
         w_src
         [ w_res @: w_res; i.mem_dout @: i.mem_dout; mux2 w_pairw crc_out (crc16 @: crc16); zero 32 ];
   (* host read back (registered) *)
-  let bits_of l = concat_lsb l in
+  let bits_of l = uresize (concat_lsb l) 8 in
   let tsel = select (off -:. 0x10) 4 2 in
   let thread_reg =
     mux

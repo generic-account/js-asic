@@ -3327,7 +3327,7 @@ let line_mode (l : line) =
       (Tsoft, min (sym_len zero) (sym_len one), match read with Some r -> time_min r | None -> first_diff zero one)
 
 (* the chip's port classes (bchip.ml): co on driving classes; the table and hs on uio and lead *)
-let port_feat p = (Js_asic.Bchip.params (Js_asic.Bchip.cls_of p)).feat
+let port_feat p = (Js_asic.Bchip.params (if Option.is_some Js_asic.Bchip.mux_cls then (if p = 0 then Js_asic.Bchip.Lead else Js_asic.Bchip.Uio) else Js_asic.Bchip.cls_of p)).feat
 
 let rec first_item = function
   | (Crc { over; _ } | Stuffed { over; _ } | Monitored { over; _ } | Arbitration { over; _ }) :: _ -> first_item over

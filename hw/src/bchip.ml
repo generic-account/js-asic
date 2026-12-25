@@ -87,6 +87,7 @@ module I = Top.I
 module O = Top.O
 
 let ports = Barrel.ports
+
 let prog_words = 1 lsl Barrel.prog_abits
 let data_words = 1024
 let prog_macro = Printf.sprintf "RM_IHPSG13_1P_%dx32_c2_bm_bist" prog_words
@@ -102,7 +103,7 @@ let nets = 4
 let ck_src_base = 0x3210
 let ck_nets = 4
 let pin_drv_base = 0x3220
-let drive_pins = 15 (* uio[0..7], uo[0..6]: ports 0..14 *)
+let drive_pins = (match Stdlib.Sys.getenv_opt "BP_MUX" with Some v when String.(v <> "") -> 15 | _ -> min 15 Barrel.ports) (* uio[0..7], uo[0..6]: ports 0..14 *)
 
 let silicon () =
   match !Sram.target with
@@ -128,6 +129,20 @@ type cls =
   | Lead
 
 let cls_of p = if p = 0 then Lead else if p < 8 then Uio else if p < 15 then Uo else Ui
+
+(* area study: BP_MUX=cls,cls,... (lead first): that many ports, port 0 the
+   lead on uio[0..3], each other port on any of the 20 pins (a 5-bit pin
+   select), each drivable pin from any port (a port select) *)
+let mux_cls =
+  match Stdlib.Sys.getenv_opt "BP_MUX" with
+  | None | Some "" -> None
+  | Some v ->
+    Some
+      (List.map (String.split ~on:',' v) ~f:(function
+         | "lead" -> Lead | "uio" -> Uio | "uo" -> Uo | "ui" -> Ui | x -> failwith x))
+
+let npins = match mux_cls with Some _ -> 20 | None -> ports
+let cls_of p = match mux_cls with Some l -> List.nth_exn l p | None -> cls_of p
 
 let cls_name = function
   | Ui -> "ui"
@@ -155,11 +170,49 @@ let params ?(silicon = false) c =
     | Uio -> { all with lanes = false; code = true; hs = true }
     | Lead -> { all with lanes = true; code = true; hs = true }
   in
-  { Tport.default with feat; nets; silicon }
+  (* area study: BP_<CLS>=tok,tok (+f / -f feature on/off, tick=N, d=N, w=N) *)
+  let env = Stdlib.Sys.getenv_opt ("BP_" ^ String.uppercase (cls_name c)) |> Option.value ~default:"" in
+  let envall = Stdlib.Sys.getenv_opt "BP_ALL" |> Option.value ~default:"" in
+  let toks = List.filter ~f:(fun t -> not (String.is_empty t)) (String.split ~on:',' envall @ String.split ~on:',' env) in
+  let p = { Tport.default with feat; nets; silicon } in
+  List.fold toks ~init:p ~f:(fun (p : Tport.params) t ->
+    let on = Char.( <> ) t.[0] '-' in
+    let n = if Char.( = ) t.[0] '-' || Char.( = ) t.[0] '+' then String.drop_prefix t 1 else t in
+    let f = p.feat in
+    match String.lsplit2 n ~on:'=' with
+    | Some ("tick", v) -> { p with feat = { f with tick = Int.of_string v } }
+    | Some ("d", v) -> { p with d = Int.of_string v }
+    | Some ("w", v) -> { p with w = Int.of_string v }
+    | Some _ -> failwith t
+    | None ->
+      let feat =
+        match n with
+        | "drive" -> { f with drive = on } | "od" -> { f with od = on } | "manch" -> { f with manch = on }
+        | "ck" -> { f with ck = on } | "mon" -> { f with mon = on } | "rsy" -> { f with rsy = on }
+        | "es" -> { f with es = on } | "stamp" -> { f with stamp = on } | "lanes" -> { f with lanes = on }
+        | "co" -> { f with co = on } | "rnet" -> { f with rnet = on } | "code" -> { f with code = on }
+        | "hs" -> { f with hs = on } | "code_rx" -> { f with code_rx = on } | "hs1" -> { f with hs1 = on }
+        | _ -> failwith t
+      in
+      { p with feat })
 ;;
 
 (* the condition unit (docs/studies/cond-unit.md's recommended size) *)
-let cond_params () = { Cond.chip with silicon = silicon () }
+let cond_params () =
+  let c = { Cond.chip with silicon = silicon (); pins = npins } in
+  let c = { c with silicon = c.silicon } in
+  let env = Stdlib.Sys.getenv_opt "BP_COND" |> Option.value ~default:"" in
+  List.fold (String.split ~on:',' env) ~init:c ~f:(fun (c : Cond.params) t ->
+    match String.lsplit2 t ~on:'=' with
+    | None -> c
+    | Some (k, v) ->
+      let v = Int.of_string v in
+      (match k with
+       | "entries" -> { c with entries = v } | "cnt_bits" -> { c with cnt_bits = v }
+       | "cnt_entries" -> { c with cnt_entries = v } | "stamp_entries" -> { c with stamp_entries = v }
+       | "filt_entries" -> { c with filt_entries = v } | "filt_bits" -> { c with filt_bits = v }
+       | "srcs" -> { c with srcs = v } | "pins" -> { c with pins = v }
+       | _ -> failwith t))
 
 (* the port interface (the same for every class: absent features are
    constants inside) *)
@@ -255,7 +308,23 @@ let prog_mem ~clock (a : port) =
 
 (* 2P data memory *)
 let data_mem ~clock (a : port) (b : port) =
-  if silicon ()
+  if silicon () && Option.is_some (Stdlib.Sys.getenv_opt "BP_DATA1P")
+  then (
+    (* area study: one 1P macro; the host's port B takes cycles the threads
+       leave free (functionally incomplete: the host is not held off) *)
+    let use_a = a.ren |: a.wen in
+    let x = { addr = mux2 use_a a.addr b.addr; ren = mux2 use_a a.ren b.ren; wen = mux2 use_a a.wen b.wen; din = mux2 use_a a.din b.din } in
+    let m =
+      Instantiation.create
+        ()
+        ~name:"RM_IHPSG13_1P_1024x16_c2_bm_bist"
+        ~instance:"data_sram"
+        ~inputs:(pins "A" x ~clock @ bist_ties "A" ~aw:10 ~w:16)
+        ~outputs:[ "A_DOUT", 16 ]
+    in
+    let q = Map.find_exn m "A_DOUT" in
+    q, q)
+  else if silicon ()
   then (
     let m =
       Instantiation.create
@@ -303,10 +372,10 @@ let create (i : _ I.t) : _ O.t =
   let bus = spi.bus in
   (* pins seen by the ports: every pad synchronised once (2 flops); a uo
      port sees its own output *)
-  let pin_out = List.init ports ~f:(fun _ -> wire 1)
-  and pin_oe = List.init ports ~f:(fun _ -> wire 1) in
+  let pin_out = List.init npins ~f:(fun _ -> wire 1)
+  and pin_oe = List.init npins ~f:(fun _ -> wire 1) in
   let pad =
-    List.init ports ~f:(fun k ->
+    List.init npins ~f:(fun k ->
       if k < 8
       then bit i.uio_in k
       else if k < 15
@@ -398,6 +467,10 @@ let create (i : _ I.t) : _ O.t =
   in
   let net_v = sel_bottom cu.lut nets in
   let ps k = List.nth_exn pin_s k in
+  let hreg0 addr bits = r ~enable:(bus.write &: (bus.addr ==:. addr)) (sel_bottom bus.wdata bits) in
+  (* mux mode: port p's pin (p > 0), from a 5-bit select *)
+  let psel = List.init ports ~f:(fun p -> if Option.is_some mux_cls && p > 0 then Some (hreg0 (0x3240 + p) 5) else None) in
+  let port_pin p = match List.nth_exn psel p with Some s -> Barrel.pmux s pin_s ~default:gnd | None -> ps p in
   let po =
     List.init ports ~f:(fun p ->
       port
@@ -405,7 +478,7 @@ let create (i : _ I.t) : _ O.t =
         { clock
         ; reset
         ; tbase = bo.tbase
-        ; pin_s = ps p
+        ; pin_s = port_pin p
         ; lane_s = (if p = 0 then concat_lsb [ ps 1; ps 2; ps 3 ] else zero 3)
         ; nets = net_v
         ; wr = bit bo.p_wr p
@@ -448,7 +521,17 @@ let create (i : _ I.t) : _ O.t =
   (* each drivable pin's driver: 0 its own port, 4 + k clock net k, 1 + j
      the shared clock of nets 2j and 2j + 1, 3 of all four *)
   let pin_drv = List.init drive_pins ~f:(fun p -> hreg (pin_drv_base + p) 3) in
-  List.iteri po ~f:(fun p (o : _ Tp.O.t) ->
+  let pin_src p =
+    match mux_cls with
+    | None -> List.nth_exn po p
+    | Some _ ->
+      if p = 0 then lead
+      else (
+        let s = hreg0 (0x3260 + p) 4 in
+        let pk f = Barrel.pmux s (List.map po ~f) ~default:gnd in
+        { lead with pin_o = pk (fun (o : _ Tp.O.t) -> o.pin_o); pin_oe = pk (fun (o : _ Tp.O.t) -> o.pin_oe) })
+  in
+  List.iteri (List.init npins ~f:pin_src) ~f:(fun p (o : _ Tp.O.t) ->
     let own_o, own_oe =
       if p >= 1 && p <= 3
       then mux2 lead.lane_oe (bit lead.lane_o (p - 1)) o.pin_o, lead.lane_oe |: o.pin_oe
@@ -477,11 +560,11 @@ let create (i : _ I.t) : _ O.t =
     ; p_busy = vec (fun o -> o.busy)
     ; p_flags = vec (fun o -> o.flags) -- "port_flags" (* named for the e2e's late-port check *)
     ; p_q = vec (fun o -> o.q)
-    ; p_lvl = concat_lsb pin_out
-    ; p_drv = concat_lsb pin_oe
-    ; p_watch = concat_lsb (List.map pin_s ~f:( ~: ))
-    ; c_level = cu.level
-    ; c_fired = cu.fired
+    ; p_lvl = (match mux_cls with None -> concat_lsb pin_out | Some _ -> vec (fun o -> o.pin_o))
+    ; p_drv = (match mux_cls with None -> concat_lsb pin_oe | Some _ -> vec (fun o -> o.pin_oe))
+    ; p_watch = concat_lsb (List.init ports ~f:(fun p -> ~:(port_pin p)))
+    ; c_level = uresize cu.level Barrel.cond_entries
+    ; c_fired = uresize cu.fired Barrel.cond_entries
     ; c_q = cu.rdata
     ; ch_has_data = ch.has_data
     ; ch_has_room = ch.has_room
@@ -505,8 +588,8 @@ let create (i : _ I.t) : _ O.t =
          ; { valid = in_ cond_rd_base (cond_rd_base + 8)
            ; value = uresize (mux k3 (bits_lsb cu.fired) @: mux k3 (bits_lsb cu.level)) 8
            }
-         ; { valid = bus.addr ==:. cond_rd_base + 8; value = cu.level }
-         ; { valid = bus.addr ==:. cond_rd_base + 9; value = cu.fired }
+         ; { valid = bus.addr ==:. cond_rd_base + 8; value = uresize cu.level 8 }
+         ; { valid = bus.addr ==:. cond_rd_base + 9; value = uresize cu.fired 8 }
          ; { valid = bus.addr ==:. cond_rd_base + 10; value = cu.flags }
          ; { valid = in_ ck_src_base (ck_src_base + ck_nets)
            ; value = uresize (mux (sel_bottom bus.addr 2) ck_src) 8
@@ -520,7 +603,7 @@ let create (i : _ I.t) : _ O.t =
   rdata <== (bo.rdata |: ch.rdata |: net_rd |: mux2 c_rd_d c_byte (zero 8) |: sram_rd);
   (* pins *)
   let uo =
-    concat_lsb (List.init 8 ~f:(fun k -> if k < 7 then List.nth_exn pin_out (8 + k) else spi.miso))
+    concat_lsb (List.init 8 ~f:(fun k -> if k < 7 && 8 + k < npins then List.nth_exn pin_out (8 + k) else if k < 7 then gnd else spi.miso))
   in
   { uo_out = uo
   ; uio_out = concat_lsb (List.sub pin_out ~pos:0 ~len:8)
