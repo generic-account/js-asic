@@ -392,6 +392,26 @@ let late_junction ?crc_wide isa (x : L.xfer) k =
       | _ -> acc)
     None x.x_from
 
+(* r3-b2: a receive after the wait for its pin's edge (x_wake: its budget,
+   Barrel_model.wake_budget): 1 (the condition unit) + its first item op's
+   issue after the wait leaves X (as an op issued at 0) + the pipe; how
+   late, if late *)
+let wake_late ?crc_wide isa (x : L.xfer) k =
+  match (x.x_wake, head x) with
+  | Some d, Some (hops, _) ->
+      let rec upto acc = function
+        | [] -> List.rev acc
+        | ((Bi.Out { p; _ } | Outc { p; _ } | At { p }) as o) :: _ when p = x.x_port -> List.rev (o :: acc)
+        | o :: r -> upto (o :: acc) r
+      in
+      let st = R.issue_start R.variant k in
+      st.last <- [ (0, facts (Bi.Wait { src0 = Bi.src_t; src1 = Bi.src_none; target = 0 })) ];
+      let t = List.fold_left (fun _ f -> R.issue st f) 0 (facts_of ?crc_wide isa (upto [] hops)) in
+      let l = 1 + t + pipe in
+      if l > d then Some (l - d) else None
+  | _ -> None
+(* /r3-b2 *)
+
 let analyse ?crc_wide isa (x : L.xfer) =
   let evs = events ?crc_wide isa x in
   let steady = loops ?crc_wide isa (List.rev x.x_trace) in
@@ -405,6 +425,13 @@ let analyse ?crc_wide isa (x : L.xfer) =
           if x.x_mode = L.Tours then { v with pause = v.pause + late; why = (if v.why = "" then why else v.why) }
           else { v with ok = false; why = (if v.ok then why else v.why) }
     in
+    (* r3-b2 *)
+    let v =
+      match wake_late ?crc_wide isa x k with
+      | Some late -> { v with ok = false; why = (if v.ok then Printf.sprintf "its first item after the wait for its edge is %d cycles late" late else v.why) }
+      | None -> v
+    in
+    (* /r3-b2 *)
     let st = List.for_all (fun (ops, b) -> b = 0 || R.pass_cycles R.variant k ops <= b * max 1 x.x_p) steady in
     (v.ok && st && v.pause = 0, v)
   in

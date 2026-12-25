@@ -87,6 +87,7 @@ type xfer = {
          hold is no wait: it is timed from their end), each with the gap's
          work; this one's setup is in its own trace, before its first item *)
   mutable x_in : (jsrc * gap list) list; (* while lowering: x_from with machine states unresolved *)
+  mutable x_wake : int option; (* r3-b2: after a wait for its pin's edge: the cycles its first item has (Barrel_model.wake_budget) *)
 }
 
 (* where a gap starts: a transfer's last event, or a machine state's entry *)
@@ -2413,6 +2414,10 @@ let steps_ref : (st -> node list -> unit) ref = ref (fun _ _ -> ())
    "then the steps after the receive unless it jumps"): the label after
    the receive being lowered, for its hunt's else block *)
 let within_cont : int option ref = ref None
+
+(* a receive right after a wait for its pin's edge (Barrel_model.wake_budget):
+   its budget, for the transfer *)
+let wake_next : int option ref = ref None
 (* /r3-b2 *)
 
 (* the frame's leaf for a ~else_: run the steps (they end in fail/goto) *)
@@ -3941,8 +3946,12 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
     | None ->
         st.acc <- [];
         let x =
-          { x_name = name; x_mode = mode; x_p = p; x_sample = sample; x_recv = recv; x_trace = []; x_flush = []; x_port = -1; x_tail = 0; x_from = []; x_in = List.map (fun (s, g) -> (s, List.rev g)) st.pend }
+          { x_name = name; x_mode = mode; x_p = p; x_sample = sample; x_recv = recv; x_trace = []; x_flush = []; x_port = -1; x_tail = 0; x_from = []; x_in = List.map (fun (s, g) -> (s, List.rev g)) st.pend; x_wake = None }
         in
+        (* r3-b2: configured before the wait for its edge *)
+        (match !wake_next with Some d when recv -> x.x_wake <- Some d | _ -> ());
+        wake_next := None;
+        (* /r3-b2 *)
         st.xfers <- x :: st.xfers;
         x
   in
@@ -4265,7 +4274,27 @@ let split_apply st s =
         :: tr
   | _ -> assert false
 
-let rec steps st (l : node list) = List.iter (step st) l
+let rec steps st (l : node list) =
+  match l with
+  (* r3-b2: a wait for the edge that starts a receive (wait (falls rx);
+     receive l ..): the receive's port is configured before the wait (its
+     pin is an input: nothing else uses the port), so its first item is
+     the first op after the wait; Barrel_time times it from the edge *)
+  | (Wait (c, None, None, []) as w) :: (Receive (line, None, its) as rx) :: tail when Rm.wake_budget c line its <> None ->
+      let port = port_of st line ~recv:true in
+      let conf, _ = line_conf st line ~recv:true ~chars:false ~readback:false in
+      stop_rx st port;
+      configure st port conf;
+      step st w;
+      wake_next := Rm.wake_budget c line its;
+      step st rx;
+      wake_next := None;
+      steps st tail
+  (* /r3-b2 *)
+  | n :: rest ->
+      step st n;
+      steps st rest
+  | [] -> ()
 
 and step st (n : node) =
   try step1 st n with Out_of_regs m when not (String.contains m '@') ->

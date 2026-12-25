@@ -264,6 +264,7 @@ type xfer = {
   mutable packs_first : bool; (* a send whose first item the lowering sends as a 16-bit word (a stream of bytes, packed in twos) *)
   mutable from : (xfer * jgap list) list; (* the transfers on its port it may follow with no wait between, and the gap (in order) *)
   mutable x_in : (jsrc * jgap list) list; (* while building: [from], machine states unresolved *)
+  mutable wake : int option; (* r3-b2: after a wait for its pin's edge: the cycles its first item has ([wake_budget]) *)
 }
 
 and jsrc = Jx of xfer | Jl of int
@@ -1192,6 +1193,25 @@ let conf_key (line : line) ~recv (hunt : hunt option) its =
   let chars = recv && match first_item its with Some (Chars _) -> true | _ -> false in
   (line, recv, chars, hunt <> None, (not recv) && reads_back its)
 
+(* r3-b2: a receive right after a wait for an edge of its own pin (wait
+   (falls rx); receive l ..., no hunt, no characters, a constant period
+   line on an input pin): the lowering configures its port before the
+   wait, and its first item must be in the port [d] cycles after the edge
+   is seen, counted as 1 (the condition unit) + the wait's leaving to the
+   item's issue + the pipe: a Manchester word before the bit's middle
+   (half a bit later), any other before its read point leaves the bit
+   (p - read point). The budget [d], if this is such a pair. *)
+let wake_budget (c : expr) (line : line) (its : node list) =
+  match (line.rx, line.timing, c.e) with
+  | Some p, Period { bit = Cycles pb; sample = None | Some (Cycles _); resync = None }, (Falls q | Rises q)
+    when p.pin_id = q.pin_id && p.kind = Input && lanes line = 1 && (match first_item its with Some (Chars _) | None -> false | Some _ -> true) ->
+      let sample = match line.timing with Period { sample = Some (Cycles s); _ } -> s | _ -> if line.coding = Manchester then 3 * pb / 4 else pb / 2 in
+      Some (if line.coding = Manchester then (pb / 2) - 1 else pb - sample - 1)
+  | _ -> None
+
+let wake_next : int option ref = ref None
+(* /r3-b2 *)
+
 (* compile/barrel_lower.ml's machine_pins: the ports every transfer of a
    machine configures one way (no pulses, no hunt, no clock port, no
    run-time lengths: here no line we clock), known at each state's entry *)
@@ -1265,8 +1285,12 @@ let transfer st (line : line) ~recv (hunt : hunt option) (its : node list) =
                  | Some (Stream { ch; _ }) -> ch.chan_width > 16 && ch.chan_width mod 16 <> 0
                  | _ -> true);
             packs_first = (match first_item its with Some (Stream { ch; _ }) -> ch.chan_width = 8 | _ -> false);
-            from = []; x_in = List.map (fun (s, g) -> (s, List.rev g)) st.pend }
+            from = []; x_in = List.map (fun (s, g) -> (s, List.rev g)) st.pend; wake = None }
         in
+        (* r3-b2: configured before the wait (no setup here) *)
+        (match !wake_next with Some d when recv -> x.wake <- Some d; x.setup <- 0 | _ -> ());
+        wake_next := None;
+        (* /r3-b2 *)
         st.known <- (jport, key) :: List.filter (fun (q, _) -> q <> jport) st.known;
         st.xfers <- x :: st.xfers;
         x
@@ -1387,6 +1411,19 @@ let rec steps st = function
       fork st (fun () -> arm a; op st 1) (fun () -> arm b);
       st.cur <- None;
       steps st tail
+  (* r3-b2: a wait for the edge that starts a receive: the port is
+     configured before the wait (the lowering's), the receive timed from it *)
+  | (Wait (c, None, None, []) as w) :: (Receive (line, None, its) as rx) :: tail when wake_budget c line its <> None ->
+      let key = conf_key line ~recv:true None its and jport = line_pin line ~recv:true in
+      if not (List.mem (jport, key) st.known) then (
+        op st 5;
+        st.known <- (jport, key) :: List.filter (fun (q, _) -> q <> jport) st.known);
+      step st w;
+      wake_next := wake_budget c line its;
+      step st rx;
+      wake_next := None;
+      steps st tail
+  (* /r3-b2 *)
   | n :: tail -> step st n; steps st tail
   | [] -> ()
 
@@ -1852,6 +1889,16 @@ let fits m x evs steady k =
         if x.mode = Tours && late < max_int then { v with pause = v.pause + late; why = (if v.why = "" then what ^ " (a pause)" else v.why) }
         else { v with ok = false; why = (if v.ok then Printf.sprintf "%s is %s late" what (if late = max_int then "(that one misses)" else string_of_int late ^ " cycles") else v.why); slack = min v.slack (if late = max_int then min_int else -late); tight = (if -late < v.slack then what else v.tight) }
   in
+  (* r3-b2: after the wait for its edge: 1 + the cycles to its first item's write + the pipe *)
+  let v =
+    match (x.wake, head x g) with
+    | Some d, Some h when 1 + h + pipe > d ->
+        let late = 1 + h + pipe - d in
+        let what = "its first item after the wait for its edge" in
+        { v with ok = false; why = (if v.ok then Printf.sprintf "%s is %d cycles late" what late else v.why); slack = min v.slack (-late); tight = (if -late < v.slack then what else v.tight) }
+    | _ -> v
+  in
+  (* /r3-b2 *)
   let p = max 1 (Option.value x.p ~default:1) in
   let bad_loop = List.find_opt (fun (c, b) -> b > 0 && c * g > b * p) steady in
   (v.ok && bad_loop = None && v.pause = 0, v, bad_loop)
