@@ -365,6 +365,7 @@ let arms = function
   | Branch (_, a, b) -> [ a; b ]
   | Send (_, f) | Receive (_, None, f) -> [ f ]
   | Machine { states; _ } -> List.map snd states
+  | Timed { step; else_; _ } -> [ [ step ]; else_ ] (* lx-timing *)
   | _ -> []
 
 let plain_exprs = function

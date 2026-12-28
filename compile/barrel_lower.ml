@@ -253,6 +253,17 @@ let flush_pack st =
       st.pack <- None
   | None -> ()
 
+(* lx-timing: one-shot hooks around a port op (F1 anchored timing,
+   lx_timed below): [`Before] / [`After] the first op that matches, each
+   fires once (removed before it runs: its own ops do not match it again) *)
+let lx_hooks : ([ `Before | `After ] * (B.op -> bool) * (unit -> unit)) list ref = ref []
+
+let lx_fire w (o : B.op) =
+  let hit, rest = List.partition (fun (w', m, _) -> w' = w && m o) !lx_hooks in
+  lx_hooks := rest;
+  List.iter (fun (_, _, f) -> f ()) hit
+(* /lx-timing *)
+
 (* r3-a *)
 let use_defer_held = ref (flag "JS_BARREL_DEFER_HELD" true)
 
@@ -264,6 +275,7 @@ let rec flush_held st =
   | None -> ()
 
 and emit st o =
+  lx_fire `Before o (* lx-timing *);
   (match (st.held, o) with
   | Some _, (B.Alu _ | Ldi _ | Ld _ | St _ | Ldx _ | Stx _ | Crc _ | Evt _ | Time _) -> ()
   | Some _, (B _ | Bi _ | Jmp _) when st.keep_held -> ()
@@ -274,7 +286,8 @@ and emit st o =
   (match st.held with
   | Some (p, lv, x, n) -> if ((n + 2) * 8) + 4 + 2 > x.x_p then flush_held st else st.held <- Some (p, lv, x, n + 1)
   | None -> ());
-  emit0 st o
+  emit0 st o;
+  lx_fire `After o (* lx-timing *)
 (* /r3-a *)
 
 and emit0 st o =
@@ -3934,6 +3947,14 @@ let runtime_period (l : line) =
 let od_rise (clock : pin) = if clock.kind = Open_drain then Chip.latency_out + Chip.latency_in else 0
 (* /r3-de *)
 
+(* lx-timing: the anchors' page words, of the lowering [st] *)
+let lx_pages : (Obj.t * (int, int) Hashtbl.t) option ref = ref None
+(* lx-timing: a receive ~on_edge's edge (Pm.erise / Pm.efall) while it is lowered *)
+let lx_es : int option ref = ref None
+(* lx-timing: a transfer whose start lx_timed times (an AT of its own): no start delay *)
+let lx_no_lead = ref false
+(* /lx-timing *)
+
 (* The data port's configuration for a transfer, and (our clock without
    clock-out) the clock port's, with the clock word. *)
 let line_conf st (l : line) ~recv ~chars ~readback =
@@ -3958,6 +3979,9 @@ let line_conf st (l : line) ~recv ~chars ~readback =
       let p = time_min bit in
       let a = match sample with Some s -> time_min s | None -> if l.coding = Manchester then if recv then 3 * p / 4 else p / 2 else p / 2 in
       let es = if chars then Pm.es lor (if l.idle = Low then Pm.erise else Pm.efall) else 0 in
+      (* lx-timing: receive ~on_edge: its RX word starts on that edge *)
+      let es = match !lx_es with Some e when recv && not chars -> Pm.es lor e | _ -> es in
+      (* /lx-timing *)
       let rsy = if resync <> None then Pm.rsy lor Pm.efall else 0 in
       (* phases over 4095 cycles: the port's tick select (x8), constant
          lengths only (run-time ones are set in cycles) *)
@@ -4121,9 +4145,19 @@ let line_setup st port ~cport (l : line) =
 (* WAIT [src] or n cycles (T := now + n): src jumps to [ok], the timeout
    falls through; over Barrel_model.t_max (T is a 16-bit compare: less than
    2^15 ahead) a loop of chunks *)
+(* lx-timing: T set from an anchor (lx_timed) in place of now + n *)
+let lx_tset : (unit -> unit) option ref = ref None
+(* /lx-timing *)
+
 let long_timer st n ~src ~ok =
   let wait () = emit st (Wait { src0 = B.src_t; src1 = src; target = ok }) in
   let tm = Rm.t_max in
+  match !lx_tset with
+  | Some f (* lx-timing *) ->
+      lx_tset := None;
+      f ();
+      wait ()
+  | None ->
   if n <= tm then (
     emit st (Addt { b = I n; base = 1 });
     wait ())
@@ -4771,7 +4805,7 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
       (* a send's start: a delay (ADDT, AT) so the port starts once the
          first 16 bits are queued (fixed up below, or dropped) *)
       let lead =
-        if (not recv) && continuing = None then (
+        if (not recv) && continuing = None && not !lx_no_lead (* lx-timing *) then (
           let a = B.Addt { b = I 0; base = 1 } and at = B.At { p = port } in
           emit st a;
           emit st at;
@@ -5311,6 +5345,231 @@ let rec steps st (l : node list) =
       steps st rest
   | [] -> ()
 
+(* lx-timing: F1 anchored timing (docs/studies/lang-ext-timing.md,
+   "Lowered (r4)"). An anchor is a data page word: the cycle (mod 2^16)
+   it marks. *)
+and lx_word st (a : anchor) =
+  let tbl = match !lx_pages with Some (s, t) when s == Obj.repr st -> t | _ -> let t = Hashtbl.create 4 in lx_pages := Some (Obj.repr st, t); t in
+  match Hashtbl.find_opt tbl a.anc_id with
+  | Some off -> off
+  | None ->
+      let off = st.page in
+      st.page <- st.page + 1;
+      Hashtbl.replace tbl a.anc_id off;
+      off
+
+and lx_load st (a : anchor) =
+  let r = alloc st in
+  emit st (Ld { rd = r; off = lx_word st a });
+  r
+
+and lx_timed st (n : node) =
+  match n with
+  | Timed { step = inner; mark; from; at; on_edge; else_ } -> (
+      let store_mark r = Option.iter (fun m -> emit st (St { rd = r; off = lx_word st m })) mark in
+      match inner with
+      | Hold _ | Wait _ ->
+          (* T is the hold's end just before: the last op the hold's WAIT *)
+          let after_hold = match st.c.rev with C.Op (Wait { src0; src1; _ }) :: _ -> src0 = B.src_t && src1 = B.src_none | _ -> false in
+          (* the mark: the step's first cycle, TIME as it starts *)
+          (match mark with
+          | Some _ ->
+              let r = alloc st in
+              emit st (Time { rd = r });
+              store_mark r;
+              release st r
+          | None -> ());
+          (match (from, inner) with
+          | None, _ -> step st inner
+          | Some a, (Hold (Cycles t) | Wait (_, Some (Cycles t), _, _)) ->
+              if t > Rm.t_max then unsupported "barrel: ~from:%s with %d cycles: an anchor is 16 bits, T at most %d ahead of it" a.anc_name t Rm.t_max;
+              if a.anc_id = 0 && not after_hold then
+                unsupported "barrel: ~from:previous here: the barrel knows the end of the step before only after a hold (T); mark the step and use ~from";
+              lx_tset :=
+                Some
+                  (fun () ->
+                    if a.anc_id = 0 then emit st (Addt { b = I t; base = 0 })
+                    else
+                      let r = lx_load st a in
+                      alu st ADD r r (I t);
+                      emit st (Sett { ra = r });
+                      release st r);
+              step st inner;
+              if !lx_tset <> None then (
+                lx_tset := None;
+                unsupported "barrel: ~from on this %s (lx-timing: not through a timer)" (match inner with Hold _ -> "hold" | _ -> "wait"));
+              (* the junction's gap: an anchored hold may end sooner than its length *)
+              st.pend <- List.map (fun (s, g) -> (s, match g with Ghold _ :: r -> Ghold 0 :: r | g -> g)) st.pend
+          | Some a, _ -> unsupported "barrel: ~from:%s on a hold or wait ~timeout of a run-time length (lx-timing: constant lengths)" a.anc_name)
+      | Send (line, its) | Receive (line, _, its) -> lx_xfer st inner line its ~mark ~from ~at ~on_edge ~else_
+      | _ -> unsupported "barrel: an anchoring on this step")
+  | _ -> assert false
+
+and lx_xfer st inner (line : line) its ~mark ~from ~at ~on_edge ~else_ =
+  let recv = match inner with Receive _ -> true | _ -> false in
+  let store_mark r = Option.iter (fun m -> emit st (St { rd = r; off = lx_word st m })) mark in
+  let what = if recv then "receive" else "send" in
+  let no what' = unsupported "barrel: %s %s: %s (lx-timing)" what (String.concat " " (List.filter (( <> ) "") [ (if mark <> None then "~mark" else ""); (if at <> None then "~at" else ""); (if on_edge <> None then "~on_edge" else "") ])) what' in
+  (match line.timing with Period { bit = Cycles _; _ } -> () | Period _ -> no "a run-time bit time" | _ -> no "on a line that is not Timing.period");
+  if line.inverted then no "on an inverted line";
+  (match inner with Receive (_, Some _, _) -> no "with ~hunt" | _ -> ());
+  let mode, p, sample = line_mode line in
+  (match st.last_line with Some (l, x) when T.same_line l line && x.x_mode = mode -> no "the transfer continues the grid of the one before" | _ -> ());
+  let port = pin_no st (line_pin line ~recv) in
+  let chars = match first_item its with Some (Chars _) -> true | _ -> false in
+  let theirs = recv && (on_edge <> None || chars || line.coding = Manchester) in
+  if theirs && at <> None && line.coding = Manchester then no "on a Manchester line (its start is its first transition, either way: a port start event, hardware ask 6)";
+  let is_item (o : B.op) = match o with Out { p; _ } | Outc { p; _ } -> p = port | _ -> false in
+  let is_in (o : B.op) = match o with In { p; _ } | Inc { p; _ } -> p = port | _ -> false in
+  let pending = ref [] in
+  let hook w m f =
+    let tag = ref false in
+    pending := tag :: !pending;
+    lx_hooks := !lx_hooks @ [ (w, m, fun () -> tag := true; f ()) ]
+  in
+  let after = lazy (label st) in
+  if not theirs then (
+    (* our start: an AT of its own, its T set at the first item (after the
+       transfer's setup and the first word's work), exact:
+       ~at from a: T := a + lo. Before it a WAIT until a + lo - M, if the
+       run gets there by a + lo - M - margin (TIME, SUB, B N); else (or no
+       ~at: a ~mark only) T := max (a + lo, now + D0), after a wait for the
+       port's idle. Either way the AT is written >= Rm.lx_g cycles before T
+       (its guard: 4 <= T - w <= 4098 on an idle port), the first item by
+       T - 3 (Barrel_model.lx_*: the constants assume an op every 8
+       cycles at the most). The mark is T: the first bit's change. *)
+    let lo = match (at, from) with Some (lo, _), Some a when a.anc_id <> 0 -> Some (time_min lo, a) | Some _, _ -> no "~at needs ~from a marked anchor (the barrel keeps no end of the step before)" | None, _ -> None in
+    (match lo with Some (l, _) when l > Rm.t_max -> no "~at over 2^15 cycles from its anchor" | _ -> ());
+    lx_no_lead := true;
+    hook `Before is_item (fun () ->
+        let r = alloc st and c = alloc st in
+        let l_set = label st in
+        (match lo with
+        | Some (lo, a) ->
+            let l_late = label st in
+            emit st (Ld { rd = r; off = lx_word st a });
+            alu st ADD r r (I ((lo - Rm.lx_m - Rm.lx_margin) land 0xFFFF));
+            emit st (Time { rd = c });
+            alu st SUB c r (R c);
+            emit st (B { cc = N; target = l_late });
+            alu st ADD r r (I Rm.lx_margin);
+            emit st (Sett { ra = r });
+            emit st (Wait { src0 = B.src_t; src1 = B.src_none; target = 0 });
+            alu st ADD r r (I Rm.lx_m);
+            (* the late path: out of line, back at the SETT *)
+            let p0 = port in
+            st.pending_subs <-
+              st.pending_subs
+              @ [ (fun () ->
+                    with_cat st "transfer setup" @@ fun () ->
+                    let cur = st.cur and ll = st.last_line and acc = st.acc in
+                    st.cur <- None;
+                    st.last_line <- None;
+                    place st l_late;
+                    alu st ADD r r (I (Rm.lx_m + Rm.lx_margin));
+                    emit st (Pcfg { p = p0; reg = 3; sub = Pm.x_wait; b = R 0 });
+                    emit st (Time { rd = c });
+                    alu st ADD c c (I Rm.lx_d0);
+                    alu st SUB c c (R r);
+                    emit st (B { cc = N; target = l_set });
+                    alu st ADD r r (R c);
+                    emit st (Jmp { target = l_set });
+                    st.cur <- cur;
+                    st.last_line <- ll;
+                    st.acc <- acc) ]
+        | None ->
+            emit st (Pcfg { p = port; reg = 3; sub = Pm.x_wait; b = R 0 });
+            emit st (Time { rd = r });
+            alu st ADD r r (I Rm.lx_d0));
+        place st l_set;
+        emit st (Sett { ra = r });
+        store_mark r;
+        release st c;
+        release st r;
+        emit st (At { p = port });
+        event_ev st Ev_at Rm.lx_at_bits);
+    Fun.protect ~finally:(fun () -> lx_no_lead := false) (fun () -> step st inner))
+  else (
+    (* the other side's start *)
+    (match on_edge with
+    | Some c -> (
+        if chars then no "a chars start bit syncs the grid already";
+        match (c.e, line.rx) with
+        | (Rises q | Falls q), Some rx when q.pin_id = rx.pin_id -> lx_es := Some (match c.e with Rises _ -> Pm.erise | _ -> Pm.efall)
+        | _ -> no "the edge of a condition other than rises / falls of the line's rx pin (needs a port start on a watch slot: PSTART p, 2, rs)")
+    | None -> ());
+    (* the window: from a + lo the RX item and a clear of the start watch; a
+       start (the watch's fired) by a + hi, else the ~else_ block *)
+    (match at with
+    | Some (lo, hi) ->
+        let a = match from with Some a when a.anc_id <> 0 -> a | _ -> no "~at needs ~from a marked anchor (the barrel keeps no end of the step before)" in
+        let lo = time_min lo and hi = time_min hi in
+        if hi > Rm.t_max then no "~at over 2^15 cycles from its anchor";
+        let rx = match line.rx with Some r -> r | None -> no "a line with no rx pin" in
+        let idle_low = line.idle = Low in
+        let start = { e = (if on_edge <> None then (Option.get on_edge).e else if idle_low then Rises rx else Falls rx); width = 1 } in
+        let k = match cond_net st (fun () -> Cond_net.use ~fired:true st.cn start) with Cond_net.Fired k -> k | _ -> no "its start watch" in
+        hook `Before is_item (fun () ->
+            let r = lx_load st a in
+            alu st ADD r r (I lo);
+            emit st (Sett { ra = r });
+            release st r;
+            emit st (Wait { src0 = B.src_t; src1 = B.src_none; target = 0 }));
+        hook `After is_item (fun () -> clr_fired st k);
+        let l_else = label st in
+        hook `Before is_in (fun () ->
+            let r = lx_load st a in
+            alu st ADD r r (I hi);
+            emit st (Sett { ra = r });
+            release st r;
+            emit st (Wait { src0 = B.src_fired k; src1 = B.src_t; target = l_else });
+            (* the ~else_ block: out of line, then after the receive *)
+            let rxo = List.filter (( <> ) port) st.rx_open and states = st.states and ons = st.ons and armed = st.armed in
+            let after = Lazy.force after in
+            st.pending_subs <-
+              st.pending_subs
+              @ [ (fun () ->
+                    with_cat st "error paths (~else_)" @@ fun () ->
+                    let save = st.acc and cur = st.cur and states0 = st.states and ons0 = st.ons and ll = st.last_line and armed0 = st.armed in
+                    st.armed <- armed;
+                    st.pconf <- [];
+                    st.rx_open <- rxo;
+                    st.rxq <- [];
+                    st.cur <- None;
+                    st.states <- states;
+                    st.ons <- ons;
+                    st.last_line <- None;
+                    place st l_else;
+                    emit st (Pabort { p = port });
+                    steps st else_;
+                    if not (match st.c.rev with C.Op (Jmp _ | Fail _ | Done | Ret | B { cc = Always; _ }) :: _ -> true | _ -> false) then emit st (Jmp { target = after });
+                    st.acc <- save;
+                    st.cur <- cur;
+                    st.states <- states0;
+                    st.ons <- ons0;
+                    st.armed <- armed0;
+                    st.last_line <- ll) ])
+    | None -> if else_ <> [] then no "~else_ without ~at");
+    (* the mark: the first bit's change as the port saw it, from the first
+       IN's issue: its word's last read + the result's sync, + an op *)
+    (match mark with
+    | Some _ ->
+        hook `After is_in (fun () ->
+            let bits = match List.find_opt is_in st.acc with Some (In { n = N b; _ }) -> b | Some (Inc { n; _ }) -> n | _ -> no "a mark on a receive whose first word has a run-time size" in
+            let k = ((bits - 1) * p) + sample + Rm.sync + Rm.lx_in_lag in
+            let r = alloc st in
+            emit st (Time { rd = r });
+            alu st SUB r r (I k);
+            store_mark r;
+            release st r)
+    | None -> ());
+    Fun.protect ~finally:(fun () -> lx_es := None) (fun () -> step st inner));
+  if List.exists (fun t -> not !t) !pending then (
+    lx_hooks := [];
+    no "its first port item or read is not its own (an RX item the machine keeps armed, or none)");
+  if Lazy.is_val after then place st (Lazy.force after)
+(* /lx-timing *)
+
 and step st (n : node) =
   try step1 st n with Out_of_regs m when not (String.contains m '@') ->
     raise (Out_of_regs (Printf.sprintf "%s @ %s" m (String.trim (List.hd (String.split_on_char '\n' (Irshow.node 0 n))))))
@@ -5340,6 +5599,7 @@ and step1 st (n : node) =
   | _ -> open_sends := []);
   (* /r3-c *)
   match n with
+  | Timed _ -> lx_timed st n (* lx-timing *)
   | Branch (c, a, b) when split_point st c <> None ->
       let s = Option.get (split_point st c) in
       split_apply st s;

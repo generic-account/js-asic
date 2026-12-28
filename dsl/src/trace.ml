@@ -176,6 +176,7 @@ let bit_times (prog : Ir.program) =
         | Wait (_, _, _, l) -> List.iter node l
         | Machine { states; _ } -> List.iter (fun (_, l) -> List.iter node l) states
         | Stream { else_; _ } -> Option.iter (List.iter node) else_
+        | Timed { step; else_; _ } -> node step; List.iter node else_ (* lx-timing *)
         | _ -> ()
       in
       List.iter (fun (t : Ir.transaction) -> List.iter node t.body) inst.process.transactions)
@@ -240,7 +241,17 @@ let compare ?(tol = fun _ -> default_tol) (want : t) (got : t) =
       (* pins, in the order of each pin's first reference change *)
       let pins = List.sort_uniq compare (List.filter_map (function Pin { pin; _ } -> Some pin | _ -> None) (we @ ge)) in
       let pin_divs =
-        List.filter_map (fun p -> compare_pin ~timed ~tol:(tol p) p (pin_events we p) (pin_events ge p)) pins
+        (* lx-timing: a reference that ends with an instance still busy (a
+           forever loop) stops there; the RTL runs on while its host
+           finishes (~200 cycles): its pins after the reference's last
+           cycle are past the horizon, not compared *)
+        let horizon =
+          let busy = List.exists (function Host { op = "status"; value = "busy"; _ } -> true | _ -> false) we in
+          if timed && busy then Some (List.fold_left (fun m e -> max m (stamp e)) 0 we) else None
+        in
+        let upto p evs = match horizon with Some h -> List.filter (fun (t, _) -> t <= h + (tol p).edge) evs | None -> evs in
+        (* /lx-timing *)
+        List.filter_map (fun p -> compare_pin ~timed ~tol:(tol p) p (pin_events we p) (upto p (pin_events ge p))) pins
         |> List.sort (fun a b -> compare (if a.at < 0 then max_int else a.at) (if b.at < 0 then max_int else b.at))
       in
       (* host calls *)

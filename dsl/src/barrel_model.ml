@@ -50,7 +50,7 @@ let sum f l = List.fold_left (fun s x -> s + f x) 0 l
    refuse, naming them. A construct goes into its group's list once both
    this model and the lowering handle it; until then its IR nodes reach
    [lx_refuse] here and in the lowering. *)
-let lx_timing : string list = []
+let lx_timing : string list = [ "~mark"; "~from"; "~at"; "~on_edge"; "pin ~min_gap" ]
 let lx_alpha : string list = []
 let lx_data : string list = []
 let lx_clock : string list = []
@@ -59,6 +59,45 @@ let unlowered (p : process) = List.filter (fun e -> not (List.exists (fun pre ->
 
 exception Lx_unmodelled of string
 let lx_refuse what = raise (Lx_unmodelled ("Barrel_model: " ^ what ^ " is not modelled yet (lang-ext)"))
+
+(* lx-timing: F1 anchored timing (docs/studies/lang-ext-timing.md,
+   "Lowered (r4)"). The lowering's constants for a start it times with
+   its own AT (compile/barrel_lower.ml lx_xfer), each for an op at most
+   every 8 cycles (A at 1 slot, the slowest): *)
+let lx_m = 72 (* the WAIT until a + lo - lx_m (it wakes <= 9 late), then ADD, SETT, ST, AT: the AT >= 31 before T *)
+let lx_margin = 40 (* the check's TIME by a + lo - lx_m - lx_margin: the WAIT issues by its T *)
+let lx_d0 = 96 (* the late path: T >= its TIME + lx_d0 (8 ops to the AT): the AT >= 31 before T *)
+let lx_at_bits = 30 (* the trace's Ev_at: the first item starts >= 2 + this after the op before the AT (>= 1 before it) *)
+let lx_in_lag = 4 (* a receive's mark: the TIME's issue after the first IN's, at the least (A's interlock) *)
+
+(* The time since an anchor on the worst path: [lf] fixed cycles (holds,
+   bit times) + [ln] ops (each the issue gap at k slots), counted from
+   the anchor ([lo] None) or from the entry of a machine state (Some its
+   label, resolved at the machine's end). [lf] >= lx_unb: no bound (a
+   wait for a condition, a channel, the other side). *)
+type lx_av = { lo : int option; lf : int; ln : int }
+
+let lx_unb = 1 lsl 40
+let lx_gap_key (p : pin) = -1 - p.pin_id
+
+(* the keys a process's anchors and min_gap watches use *)
+let lx_keys_of (p : process) =
+  let rec pins (x : expr) = match x.e with Rises q | Falls q -> if q.min_gap <> None then [ lx_gap_key q ] else [] | Op (_, l) -> List.concat_map pins l | _ -> [] in
+  let rec node (n : node) =
+    (match n with
+    | Timed { mark = Some m; _ } -> [ m.anc_id ]
+    | Wait (c, _, _, _) -> pins c
+    | _ -> [])
+    @ List.concat_map (List.concat_map node) (Cond_net.arms n)
+  in
+  List.sort_uniq compare (List.concat_map (fun (t : transaction) -> List.concat_map node t.body) p.transactions)
+let lx_alt l (a : lx_av) =
+  match List.partition (fun b -> b.lo = a.lo) l with
+  | [], _ -> l @ [ a ]
+  | b :: _, rest -> rest @ [ { a with lf = min lx_unb (max a.lf b.lf); ln = max a.ln b.ln } ]
+let lx_merge x y =
+  List.fold_left (fun acc (k, l) -> match List.assoc_opt k acc with None -> acc @ [ (k, l) ] | Some l0 -> List.remove_assoc k acc @ [ (k, List.fold_left lx_alt l0 l) ]) x y
+(* /lx-timing *)
 
 (* ---------------- The machine ---------------- *)
 
@@ -326,14 +365,33 @@ type st = {
   (* /r3-a *)
   mutable labels : int;
   mutable jstates : (int * int) list; (* the nearest machine's states -> labels *)
+  (* lx-timing: the live anchors (and min_gap watches: [lx_gap_key]) with
+     the time since each; per machine state label, the anchors at its
+     gotos; checks waiting for a state's entry; the slots the checks need;
+     anchors that are a receive's first IN, not its start (up to 2 gaps late) *)
+  mutable lx_anc : (int * lx_av list) list;
+  mutable lx_gotos : (int * (int * lx_av list) list) list;
+  mutable lx_defer : (int * int * lx_av * (lx_av -> unit)) list; (* label, key, the alternative, the check *)
+  mutable lx_aslots : int;
+  mutable lx_late : int list;
+  mutable lx_keys : int list; (* every anchor's and min_gap watch's key in the process *)
+  (* /lx-timing *)
 }
 
 let jadd n = function Jops m :: r -> Jops (m + n) :: r | g -> Jops n :: g
 let pend_ops st n = if st.cur = None && n > 0 then st.pend <- List.map (fun (s, g) -> (s, jadd n g)) st.pend
 
+(* lx-timing *)
+let lx_map st f = st.lx_anc <- List.map (fun (k, l) -> (k, List.map f l)) st.lx_anc
+let lx_ops st n = if n > 0 then lx_map st (fun a -> { a with ln = a.ln + n })
+let lx_fixed st d = lx_map st (fun a -> { a with lf = min lx_unb (a.lf + d) })
+let lx_unbound st = lx_map st (fun a -> { a with lf = lx_unb })
+(* /lx-timing *)
+
 let op st n =
   st.acc <- st.acc + n;
   st.words <- st.words + n;
+  if st.cur = None then lx_ops st n (* lx-timing *);
   pend_ops st n
 
 (* sends under an armed ~on not through yet, on this path (their count) *)
@@ -365,16 +423,20 @@ let rec cost_tl = function Ev e -> e.c | Loop { body; _ } -> sum cost_tl body
 let fork st f1 f2 =
   let acc0 = st.acc and tr0 = match st.cur with Some x -> x.trace | None -> [] in
   let pend0 = st.pend and known0 = st.known in
+  let anc0 = st.lx_anc (* lx-timing *) in
   let cur = st.cur in
   let set t = match cur with Some x -> x.trace <- t | None -> () in
   f1 ();
   let acc1 = st.acc and tr1 = match cur with Some x -> x.trace | None -> [] in
   let pend1 = st.pend and known1 = st.known in
+  let anc1 = st.lx_anc (* lx-timing *) in
   st.acc <- acc0;
   st.pend <- pend0;
   st.known <- known0;
+  st.lx_anc <- anc0 (* lx-timing *);
   set tr0;
   f2 ();
+  st.lx_anc <- lx_merge anc1 st.lx_anc (* lx-timing *);
   st.pend <- merge_pend pend1 st.pend;
   st.known <- List.filter (fun k -> List.mem k known1) st.known;
   let acc2 = st.acc and tr2 = match cur with Some x -> x.trace | None -> [] in
@@ -1468,6 +1530,10 @@ let transfer st (line : line) ~recv (hunt : hunt option) (its : node list) =
         let rt = if known && List.mem (jport, key) st.pinned_rt then [] else rt in
         (* /r3-a *)
         let setup = 1 + (if known then 0 else 5) + (if clocked then 5 else 0) + (5 * List.length rt) in
+        (* lx-timing: its words too (setup is timing only): the port's PCFG
+           mode, a, b (a lone receive's were not counted: edge_rx, r4) *)
+        if not known then st.words <- st.words + 3;
+        (* /lx-timing *)
         let x =
           { x_name = st.name; x_line = line; mode; p; sample; recv; segs; trace = []; flush = 0; jport; setup; setup_idle = (not known) || rt <> [] || clocked;
             split_first =
@@ -1655,8 +1721,10 @@ and step st (n : node) =
   | Branch _ -> ()
   | _ -> open_sends := 0);
   match n with
-  | Send (line, its) -> transfer st line ~recv:false None its
-  | Receive (line, h, its) -> transfer st line ~recv:true h its
+  | Send (line, its) -> transfer st line ~recv:false None its; lx_after_xfer st line ~recv:false its ~theirs:false (* lx-timing *)
+  | Receive (line, h, its) ->
+      transfer st line ~recv:true h its;
+      lx_after_xfer st line ~recv:true its ~theirs:(lx_theirs line ~recv:true its ~on_edge:false || h <> None) (* lx-timing *)
   | Drive (p, _) ->
       add_port st p;
       (* r3-a: a DRV: an item of the pin after it waits until it is current *)
@@ -1673,6 +1741,7 @@ and step st (n : node) =
       (match t with Cycles n -> op st (timer n) | Cycles_of (x, _) -> op st (eval st x + 4 + if x.width >= 16 then 4 else 0));
       (* timed from the transfer before: its least cycles *)
       let d = match t with Cycles n -> n | Cycles_of (_, b) -> Option.value (Option.bind b tmin) ~default:0 in
+      (match t with Cycles n -> lx_fixed st (n + 2) | Cycles_of _ -> lx_unbound st) (* lx-timing *);
       st.pend <- List.map (fun (s, g) -> (s, Jhold d :: g)) st.pend
   (* r3-g: a long stable alone, counted in software (barrel_lower
      soft_stable): over vars, the test of c, WAIT, the reads (5), rem (6)
@@ -1683,15 +1752,21 @@ and step st (n : node) =
       st.last <- None;
       let pin = match Cond_net.long_of st.cn c with Some (Lpin _) -> true | _ -> false in
       (match c.e with Stable (x, _) when not pin -> op st (test st x + 1 + 5 + 6 + 17) | _ -> op st (29 + 17));
+      lx_unbound st (* lx-timing *);
       st.pend <- [];
       op st ((if pin then 2 else 0) + 2)
   (* /r3-g *)
   | Wait (c, t, el, else_) ->
       st.last <- None;
+      lx_gap_wait st c (* lx-timing *);
       if el <> None then op st 1;
       Option.iter (watch st) (Cond_net.wait_cond c);
       (match t with None -> op st 1 | Some (Cycles n) -> op st (timer n) | Some (Cycles_of (x, _)) -> op st (eval st x + 2 + if x.width >= 16 then 4 else 0));
       if el <> None then op st 6;
+      (* lx-timing: the condition: no bound; a timeout: its length *)
+      (match t with Some (Cycles n) -> lx_fixed st (n + 2) | _ -> if c.e <> Const "1" || t <> None then lx_unbound st);
+      lx_gap_mark st c;
+      (* /lx-timing *)
       if t <> None && else_ <> [] then (
         op st 1;
         fork st (fun () -> steps st else_) (fun () -> ()));
@@ -1703,6 +1778,11 @@ and step st (n : node) =
       st.pend <- []
   | Goto s ->
       op st 1;
+      (* lx-timing *)
+      (match List.assoc_opt s st.jstates with
+      | Some l -> st.lx_gotos <- (match List.assoc_opt l st.lx_gotos with Some a -> List.remove_assoc l st.lx_gotos @ [ (l, lx_merge a st.lx_anc) ] | None -> st.lx_gotos @ [ (l, st.lx_anc) ])
+      | None -> ());
+      (* /lx-timing *)
       (match List.assoc_opt s st.jstates with Some l -> pend_jump st l | None -> st.pend <- [])
   | Machine { start; states; on } ->
       st.last <- None;
@@ -1738,8 +1818,13 @@ and step st (n : node) =
         pinned;
       (match List.assoc_opt start st.jstates with Some l -> pend_jump st l | None -> st.pend <- []);
       (* /r3-a *)
+      let lx_a0 = st.lx_anc and lx_exits = ref [] (* lx-timing *) in
       List.iter
         (fun (s, body) ->
+          (* lx-timing: a state's entry *)
+          let l = List.assoc s st.jstates in
+          st.lx_anc <- List.map (fun k -> (k, [ { lo = Some l; lf = 0; ln = 0 } ])) (List.sort_uniq compare (List.map fst lx_a0 @ st.lx_keys));
+          (* /lx-timing *)
           st.last <- None;
           (* a state is entered from anywhere: only the pinned ports' configuration known *)
           st.known <- pinned;
@@ -1747,10 +1832,12 @@ and step st (n : node) =
           open_sends := 0;
           steps st body;
           op st 1;
+          lx_exits := st.lx_anc :: !lx_exits (* lx-timing *);
           exits := merge_pend !exits st.pend;
           st.pend <- [])
         states;
       st.pend <- !exits;
+      lx_machine_end st (List.map snd st.jstates) lx_a0 !lx_exits (* lx-timing *);
       open_sends := 0;
       st.known <- [];
       st.pinned_rt <- outer_rt (* r3-a *);
@@ -1762,12 +1849,13 @@ and step st (n : node) =
       st.ons <- e0
   | Pop (ch, x) ->
       st.last <- None;
+      lx_unbound st (* lx-timing: it waits for the host *);
       let parts = dest_parts x in
       for _ = 1 to chunks ch.chan_width do
         op st (1 + sum (fun (p : expr) -> 4 * chunks p.width) parts)
       done;
       List.iter (sflag st) parts
-  | Push (_, x) -> op st (eval st x + chunks x.width)
+  | Push (_, x) -> op st (eval st x + chunks x.width); lx_unbound st (* lx-timing: it may wait for room *)
   | Branch (c, a, b) ->
       op st (test st c);
       decides st c;
@@ -1788,7 +1876,213 @@ and step st (n : node) =
           if not (terminal b) then ends := st.last :: !ends);
       let same a b = match (a, b) with Some (_, x), Some (_, y) -> x == y | None, None -> true | _ -> false in
       st.last <- (match !ends with [] -> None | e :: more -> if List.for_all (same e) more then e else None)
+  | Timed { step = inner; mark; from; at; on_edge; else_ } -> lx_step st inner ~mark ~from ~at ~on_edge ~else_ (* lx-timing *)
   | _ -> ()
+
+(* lx-timing *)
+(* A requirement at k slots (the issue gap g at k): the fewest slots that
+   meet it go into lx_aslots; none: a problem. *)
+and lx_need st what ok =
+  let rec first k = if k > 8 then None else if ok k then Some k else first (k + 1) in
+  match first 1 with
+  | Some k ->
+      st.lx_aslots <- max st.lx_aslots k
+  | None ->
+      st.lx_aslots <- 9;
+      if not (List.mem what st.issues) then st.issues <- st.issues @ [ what ]
+
+(* a check of the time since anchor [key]: now on the alternatives from
+   the anchor, at the machine's end on those from a state's entry; a
+   bound over lx_unb is no check (the run waits for something: as the
+   reference, a late step is the run's) *)
+and lx_check st key (f : lx_av -> unit) =
+  List.iter
+    (fun (a : lx_av) ->
+      match a.lo with
+      | None -> if a.lf < lx_unb then f a
+      | Some l -> st.lx_defer <- st.lx_defer @ [ (l, key, a, f) ])
+    (Option.value (List.assoc_opt key st.lx_anc) ~default:[])
+
+and lx_g k = gap real k
+and lx_at (a : lx_av) k = a.lf + (a.ln * lx_g k)
+and lx_set st key v = st.lx_anc <- List.remove_assoc key st.lx_anc @ [ (key, [ v ]) ]
+
+(* a transfer just modelled ([st.last]): its frame's bits (total, the last
+   item's), None if a loop has no count *)
+and lx_frame (x : xfer) =
+  let rec go (tot, last) = function
+    | [] -> Some (tot, last)
+    | Ev e :: r -> (match e.k with Out | In | Skip | Drv when e.bits > 0 -> go (tot + e.bits, e.bits) r | _ -> go (tot, last) r)
+    | Loop { body; iters = Some n } :: r -> (match go (0, 0) body with Some (b, l) -> go (tot + (n * b), if b > 0 then l else last) r | None -> None)
+    | Loop { iters = None; _ } :: _ -> None
+  in
+  go (0, 0) (List.rev x.trace)
+
+and lx_first_ops (x : xfer) = match List.rev x.trace with Ev e :: _ -> e.c | _ -> 0
+and lx_pmax (l : line) = match l.timing with Period { bit = Cycles n; _ } -> Some n | _ -> None
+and lx_theirs (l : line) ~recv its ~on_edge = recv && (on_edge || (match first_item its with Some (Chars _) -> true | _ -> false) || l.coding = Manchester)
+
+(* after a transfer: each anchor's time passes its start and its frame (a
+   send: to its last item, then the thread goes on; a receive: to its
+   last read + sync); the other side's start has no bound *)
+and lx_after_xfer st (line : line) ~recv _its ~theirs =
+  match st.last with
+  | None -> ()
+  | Some (_, x) -> (
+      let trailing = st.acc in
+      match (lx_frame x, lx_pmax line) with
+      | Some (tot, last), Some p when not theirs ->
+          let c1 = x.setup + lx_first_ops x in
+          let lead = if recv then 0 else ((c1 + 2) * 8) + 8 + accept in
+          let body = if recv then ((tot - 1) * p) + x.sample + sync + 8 else (tot - last) * p in
+          lx_fixed st (lead + body);
+          lx_ops st (c1 + trailing)
+      | _ -> lx_unbound st)
+
+and lx_step st inner ~mark ~from ~at ~on_edge ~else_ =
+  let key (a : anchor) = a.anc_id in
+  let name = Option.fold ~none:"previous" ~some:(fun (a : anchor) -> a.anc_name) from in
+  let late what limit = Printf.sprintf "%s: %s ~from:%s: the run since the anchor may pass %s at any slot count (barrel costs: an op every %d cycles at the most, and the holds and bit times between); move work out of it or widen it" st.name what name limit (lx_g 8) in
+  match inner with
+  | Hold _ | Wait _ ->
+      let t = match inner with Hold (Cycles t) | Wait (_, Some (Cycles t), _, _) -> Some t | _ -> None in
+      (match (from, t) with
+      | Some a, Some t when a.anc_id <> 0 ->
+          if t > t_max then st.issues <- st.issues @ [ Printf.sprintf "%s: ~from:%s %d cycles: an anchor is 16 bits (at most %d)" st.name a.anc_name t t_max ];
+          (* LD, ADD, SETT (for ADDT): its T set before a + t *)
+          st.words <- st.words + 2;
+          lx_check st (key a) (fun v -> lx_need st (late (match inner with Hold _ -> "hold" | _ -> "wait ~timeout") (Printf.sprintf "its end (%d)" t)) (fun k -> lx_at v k + (3 * lx_g k) + 1 < t))
+      | _ -> ());
+      (match mark with
+      | Some m ->
+          st.words <- st.words + 2 (* TIME, ST *);
+          lx_set st (key m) { lo = None; lf = 0; ln = 2 };
+          st.lx_late <- List.filter (( <> ) (key m)) st.lx_late
+      | None -> ());
+      step st inner;
+      (match (from, t) with Some a, Some t when a.anc_id <> 0 && Some a <> mark -> lx_set st (key a) { lo = None; lf = t + 2; ln = 0 } | _ -> ())
+  | Send (line, its) | Receive (line, _, its) ->
+      let recv = match inner with Receive _ -> true | _ -> false in
+      let theirs = lx_theirs line ~recv its ~on_edge:(on_edge <> None) in
+      let snap = st.lx_anc in
+      (if theirs then (
+         (match at with
+         | Some _ when line.coding = Manchester ->
+             st.issues <- st.issues @ [ Printf.sprintf "%s: receive ~at on a Manchester line: its start is its first transition, either way (needs a port start event: hardware ask 6)" st.name ]
+         | Some _ ->
+             (* the window's WAITs (LD ADD SETT WAIT twice), the CLR, its
+                start's watch; the ~else_ block (PABORT, its steps, JMP) *)
+             st.words <- st.words + 9;
+             (match line.rx with
+             | Some rx -> watch ~fired:true st { e = (match on_edge with Some c -> c.e | None -> if line.idle = Low then Rises rx else Falls rx); width = 1 }
+             | None -> ());
+             handler st else_;
+             st.words <- st.words + 1
+         | None -> ());
+         if mark <> None then st.words <- st.words + 3 (* TIME SUB ST *);
+         step st inner;
+         lx_unbound st (* the other side's start *))
+       else (
+         st.words <- st.words + (match at with Some _ -> 22 | None -> 6);
+         step st inner;
+         (* the start's checks: its TIME 4 ops into the setup's end *)
+         match (at, from, st.last) with
+         | Some (lo, hi), Some a, Some (_, x) when a.anc_id <> 0 -> (
+             match (tmin lo, tmin hi) with
+             | Some lo, Some hi ->
+                 if hi > t_max then st.issues <- st.issues @ [ Printf.sprintf "%s: ~at ~from:%s up to %d cycles: an anchor is 16 bits (at most %d)" st.name a.anc_name hi t_max ];
+                 let c1 = x.setup + lx_first_ops x in
+                 let inexact = List.mem (key a) st.lx_late in
+                 if inexact && lo = hi then
+                   st.issues <-
+                     st.issues
+                     @ [ Printf.sprintf "%s: %s ~at:(exactly %d) ~from:%s: %s marks a receive whose start is the other side's; the barrel's anchor is its first read's time, up to 2 op gaps late (an exact start needs the port's start stamp: hardware ask 6)" st.name (if recv then "receive" else "send") lo a.anc_name a.anc_name ];
+                 let ok v k =
+                   let b = lx_at v k + ((c1 + 4) * lx_g k) in
+                   let err = if inexact then 2 * lx_g k else 0 in
+                   let exact = b <= lo - lx_m - lx_margin && lo + err <= hi in
+                   let late = max (lo + err) (b + (4 * lx_g k) + lx_d0) <= hi in
+                   exact || ((lo < hi) && late)
+                 in
+                 st.lx_anc <- snap;
+                 lx_check st (key a) (fun v -> lx_need st (late (if recv then "receive ~at" else "send ~at") (Printf.sprintf "its start's set-up (%d cycles before its window, %d)" (lx_m + lx_margin) lo)) (ok v));
+                 (* the others: as the transfer, from a start up to lo later *)
+                 st.lx_anc <- snap;
+                 lx_after_xfer st line ~recv its ~theirs:false;
+                 lx_fixed st (lo + lx_d0)
+             | _ -> ())
+         | _ -> ()));
+      (* the mark: the first bit's change; the thread then passes its frame *)
+      (match (mark, st.last) with
+      | Some m, Some (_, x) -> (
+          let trailing = st.acc in
+          st.lx_late <- List.filter (( <> ) (key m)) st.lx_late;
+          match (lx_frame x, lx_pmax line) with
+          | Some (tot, last), Some p ->
+              let body = if recv then ((tot - 1) * p) + x.sample + sync + 8 else (tot - last) * p in
+              lx_set st (key m) { lo = None; lf = body; ln = trailing + if theirs then 3 else 0 };
+              if theirs then st.lx_late <- key m :: st.lx_late
+          | _ -> st.lx_anc <- List.remove_assoc (key m) st.lx_anc)
+      | _ -> ())
+  | _ -> step st inner
+
+(* min_gap (rule 3): from a wait that takes an edge of a pin with a
+   ~min_gap to the next wait on its edges (its CLR): the edge after may
+   come min_gap after the one taken, which the wait saw <= 3 + g later *)
+and lx_gap_wait st (c : expr) =
+  let rec edge_pins (x : expr) = match x.e with Rises p | Falls p -> [ p ] | Op (_, l) -> List.concat_map edge_pins l | _ -> [] in
+  List.iter
+    (fun (p : pin) ->
+      match p.min_gap with
+      | None -> ()
+      | Some g ->
+          let what = Printf.sprintf "%s: wait on an edge of %s (~min_gap %d cycles): the loop back to the next wait on its edges may take longer at any slot count (an op every %d cycles at the most); the next edge may come first" st.name p.pin_name g (lx_g 8) in
+          lx_check st (lx_gap_key p) (fun v -> lx_need st what (fun k -> 2 + lx_at v k + (2 * lx_g k) < g)))
+    (List.sort_uniq compare (edge_pins c))
+
+and lx_gap_mark st (c : expr) =
+  let rec edge_pins (x : expr) = match x.e with Rises p | Falls p -> [ p ] | Op (_, l) -> List.concat_map edge_pins l | _ -> [] in
+  List.iter (fun (p : pin) -> if p.min_gap <> None then lx_set st (lx_gap_key p) { lo = None; lf = 0; ln = 0 }) (edge_pins c)
+
+(* a machine's end: each state's entry (the anchors as the machine
+   starts, and at the gotos to it, to a fixpoint), the waiting checks *)
+and lx_machine_end st labels a0 exits =
+  let ent = Hashtbl.create 8 in
+  List.iter (fun l -> Hashtbl.replace ent l a0) labels;
+  let subst (k : int) (v : lx_av) =
+    match v.lo with
+    | Some l when List.mem l labels -> List.map (fun (e : lx_av) -> { e with lf = min lx_unb (e.lf + v.lf); ln = e.ln + v.ln }) (Option.value (List.assoc_opt k (Hashtbl.find ent l)) ~default:[])
+    | _ -> [ v ]
+  in
+  let resolve anc = List.map (fun (k, alts) -> (k, List.fold_left lx_alt [] (List.concat_map (subst k) alts))) anc in
+  let gotos = List.filter (fun (l, _) -> List.mem l labels) st.lx_gotos in
+  let rec fix n =
+    let changed = ref false in
+    List.iter
+      (fun (l, anc) ->
+        let old = Hashtbl.find ent l in
+        let nw = lx_merge old (resolve anc) in
+        if nw <> old then (changed := true; Hashtbl.replace ent l nw))
+      gotos;
+    if !changed then
+      if n > 16 then List.iter (fun l -> Hashtbl.replace ent l (List.map (fun (k, alts) -> (k, List.map (fun a -> { a with lf = lx_unb }) alts)) (Hashtbl.find ent l))) labels
+      else fix (n + 1)
+  in
+  fix 0;
+  st.lx_gotos <- List.filter (fun (l, _) -> not (List.mem l labels)) st.lx_gotos;
+  let mine, rest = List.partition (fun (l, _, _, _) -> List.mem l labels) st.lx_defer in
+  st.lx_defer <- rest;
+  List.iter
+    (fun (_, k, v, f) ->
+      List.iter
+        (fun (e : lx_av) ->
+          match e.lo with
+          | None -> if e.lf < lx_unb then f e
+          | Some l' -> st.lx_defer <- st.lx_defer @ [ (l', k, e, f) ])
+        (subst k v))
+    mine;
+  st.lx_anc <- List.fold_left (fun acc a -> lx_merge acc (resolve a)) [] exits
+(* /lx-timing *)
 
 let () = steps_ref := steps
 
@@ -2272,6 +2566,7 @@ type built = {
   b_ons : int; (* ~on entries armed at once, at most *)
   b_issues : string list; (* the timing guards' rules a line breaks; conditions the condition unit cannot watch *)
   b_conds : centry list; (* the condition entries, Cond_net's order *)
+  b_aslots : int; (* lx-timing: the slots the anchors' and min_gap checks need *)
 }
 
 (* The image builder's sharing of condition entries over a board's
@@ -2313,7 +2608,8 @@ let shared_conds (threads : ((int -> string) * centry list) list) =
 let build name (p : process) =
   let st =
     { acc = 0; words = 0; cur = None; last = None; xfers = []; softs = []; pending = []; cn = Cond_net.create (); ons = 0; max_ons = 0; ports = []; clocks = [];
-      issues = []; name; dec = false; got = []; unpaired = unpaired_channels p; pend = []; jedges = []; known = []; pinned_rt = []; armed_pins = [] (* r3-a *); labels = 0; jstates = [] }
+      issues = []; name; dec = false; got = []; unpaired = unpaired_channels p; pend = []; jedges = []; known = []; pinned_rt = []; armed_pins = [] (* r3-a *); labels = 0; jstates = [];
+      lx_anc = []; lx_gotos = []; lx_defer = []; lx_aslots = 1; lx_late = []; lx_keys = lx_keys_of p (* lx-timing *) }
   in
   (try Cond_net.prescan st.cn p with Cond_net.Unsupported m -> st.issues <- st.issues @ [ m ]);
   List.iter
@@ -2327,10 +2623,11 @@ let build name (p : process) =
       st.words <- st.words + 1 + List.length st.ports;
       st.pend <- [])
     p.transactions;
-  let rec drain () = match st.pending with [] -> () | f :: rest -> st.pending <- rest; st.pend <- []; f (); st.pend <- []; drain () in
+  let rec drain () = match st.pending with [] -> () | f :: rest -> st.pending <- rest; st.pend <- []; st.lx_anc <- [] (* lx-timing *); f (); st.pend <- []; drain () in
   drain ();
   resolve_junctions st;
   { b_xfers = List.rev st.xfers; b_words = st.words; b_ports = List.length st.ports; b_clocks = List.length st.clocks; b_watches = Cond_net.size st.cn;
+    b_aslots = st.lx_aslots (* lx-timing *);
     b_low = List.length (Cond_net.lows st.cn); b_sflags = List.length st.cn.flags; b_ons = st.max_ons; b_issues = st.issues;
     b_conds =
       List.mapi

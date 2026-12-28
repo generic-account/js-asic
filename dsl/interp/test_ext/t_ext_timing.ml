@@ -40,6 +40,21 @@ module P = struct
         hold (cycles 2) ]
 
     let%process hold_from = [ go ]
+
+    (* r4: the same with 100 cycles: the run between (about 13 ops, 4
+       cycles each at the most slots on ISA A, + the holds) fits on the
+       barrel; 40 does not (Barrel_model: lx_need) *)
+    let%transaction go100 =
+      [ hold ~mark:a (cycles 2);
+        drive p high;
+        n := n +: of_int ~width:8 1;
+        n := n +: of_int ~width:8 1;
+        hold (cycles 3);
+        hold ~from:a (cycles 100);
+        drive q high;
+        hold (cycles 2) ]
+
+    let%process hold_from100 = [ go100 ]
   end
 
   (* wait ~from: the timeout counts from the mark. [w] never rises. *)
@@ -62,6 +77,16 @@ module P = struct
         hold (cycles 2) ]
 
     let%process wait_from = [ go; plain ]
+
+    (* r4: 100 cycles, as Hold_from.go100 *)
+    let%transaction go100 =
+      [ hold ~mark:a (cycles 2);
+        drive p high;
+        hold (cycles 10);
+        wait ~from:a ~timeout:(cycles 100) ~else_:[ drive q high ] (is w high);
+        hold (cycles 2) ]
+
+    let%process wait_from100 = [ go100 ]
   end
 
   (* A request and its answer: the answer's start bit 400 to 450 cycles
@@ -158,6 +183,14 @@ module P = struct
     let%transaction count = [ forever [ wait (falls e); n := n +: of_int ~width:8 1 ] ]
     let%process gap = [ count ]
   end
+
+  (* min_gap with a pin to show it (r4): q toggles at each fall of e *)
+  module Gap_q = struct
+    let%pin e = min_gap (cycles 50) input and q = output
+
+    let%transaction toggle = [ forever [ wait (falls e); drive q high; wait (falls e); drive q low ] ]
+    let%process gap_q = [ toggle ]
+  end
 end
 
 (* ---------------- hold ~from ---------------- *)
@@ -189,6 +222,14 @@ let hold_from () =
   I.start (chip bn 0) "hold_from" "go";
   check "jitter 1:40: Timing_violation (the run passes mark + 40)" (raises_violation (fun () -> run bn 300) <> None)
 
+let hold_from100 () =
+  print_endline "hold ~from 100 (r4: within the barrel's costs): q rises 100 after the mark";
+  let bn = bench [ program "hf100" [ Proto.place P.Hold_from.hold_from100 P.Hold_from.[ p => uo 0; q => uo 1 ] ] ] [ ("p", [ (0, uo 0) ]); ("q", [ (0, uo 1) ]) ] in
+  I.start (chip bn 0) "hold_from100" "go100";
+  run bn 200;
+  check_eq "p rises" show_ints [ 8 ] (rises_of (edges bn "p"));
+  check_eq "q rises at mark + 100 + 1" show_ints [ 102 ] (rises_of (edges bn "q"))
+
 (* ---------------- wait ~from ---------------- *)
 
 let wait_from () =
@@ -205,6 +246,14 @@ let wait_from () =
   check_eq "anchored: q - p = 50 - 2 (the mark is 2 before p's hold ends)" show_int 48 (q1 - p1);
   (* plain: p at 4, the hold 10 and the wait's setup, the timeout 50 *)
   check_eq "plain: q - p" show_int 61 (q2 - p2)
+
+let wait_from100 () =
+  print_endline "wait ~from ~timeout 100 (r4: within the barrel's costs)";
+  let bn = bench [ program "wf100" [ Proto.place P.Wait_from.wait_from100 P.Wait_from.[ p => uo 0; q => uo 1; w => ui 0 ] ] ] [ ("p", [ (0, uo 0) ]); ("q", [ (0, uo 1) ]); ("w", [ (0, ui 0) ]) ] in
+  drive bn "w" (fun _ -> Some { I.enable = true; value = false });
+  I.start (chip bn 0) "wait_from100" "go100";
+  run bn 300;
+  check_eq "q - p = 100 - 2" show_int 98 (List.hd (rises_of (edges bn "q")) - List.hd (rises_of (edges bn "p")))
 
 (* ---------------- send ~from ~at (mark on a receive) ---------------- *)
 
@@ -289,7 +338,10 @@ let slots () =
     let bn = bench [ p ] [ ("tx", [ (0, uo 0) ]) ] in
     Option.iter (fun (s, x) -> jittered bn 0 s x p) jit;
     I.start (chip bn 0) "slots" tr;
-    run bn 3000;
+    (* r4: 3400, not 3000: past the last frame (due just after 3000);
+       e2e runs the RTL to its end, so a frame the reference had not
+       reached would be in the RTL's trace only *)
+    run bn 3400;
     diffs (falls_of (edges bn "tx"))
   in
   let all_eq n l = l <> [] && List.for_all (( = ) n) l in
@@ -319,6 +371,17 @@ let min_gap () =
    | Error m -> check ("no violation: " ^ m) false);
   match go 40 with Ok _ -> check "edges 20 apart: violation" false | Error m -> check ("edges 20 apart: " ^ m) true
 
+let min_gap_q () =
+  print_endline "min_gap 50, a pin per fall: q toggles at falls 60 apart";
+  let p = program "gq" [ Proto.place P.Gap_q.gap_q P.Gap_q.[ e => ui 0; q => uo 0 ] ] in
+  let bn = bench [ p ] [ ("e", [ (0, ui 0) ]); ("q", [ (0, uo 0) ]) ] in
+  drive bn "e" (fun c -> Some { I.enable = true; value = c < 10 || (c - 10) / 60 mod 2 = 1 });
+  I.start (chip bn 0) "gap_q" "toggle";
+  run bn 400;
+  (* falls at 10, 130, 250, 370: seen 2 later, the drive issued 1 after, on the wire 1 later *)
+  check_eq "q rises" show_ints [ 16; 256 ] (rises_of (edges bn "q"));
+  check_eq "q falls" show_ints [ 137; 377 ] (falls_of (edges bn "q"))
+
 (* ---------------- lint ---------------- *)
 
 let lint () =
@@ -328,5 +391,5 @@ let lint () =
   List.iter (fun m -> print_endline ("  (" ^ m ^ ")")) l
 
 let tests : (string * (unit -> unit)) list =
-  [ ("hold_from", hold_from); ("wait_from", wait_from); ("answer", answer); ("window_rx", window_rx);
-    ("on_edge", on_edge); ("slots", slots); ("min_gap", min_gap); ("lint", lint) ]
+  [ ("hold_from", hold_from); ("hold_from100", hold_from100); ("wait_from", wait_from); ("wait_from100", wait_from100); ("answer", answer); ("window_rx", window_rx);
+    ("on_edge", on_edge); ("slots", slots); ("min_gap", min_gap); ("min_gap_q", min_gap_q); ("lint", lint) ]
