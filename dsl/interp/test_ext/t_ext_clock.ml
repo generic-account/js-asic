@@ -93,6 +93,16 @@ module P = struct
   let%process order_sender = [ order_send ]
   let%process order_receiver = [ order_plain; order_both ]
 
+  (* the same for the RTL (e2e/test_ext): both sides started at cycle 0
+     (the RTL host's start after it is late by its own latency), a 4-bit
+     preamble (a fresh receive's 1-bit first word overruns on the barrel) *)
+  let pre4 = of_int ~width:4 0b0101
+  let%transaction order_send0 = [ send o_tx [ reserved pre4; field ~order:Lsb_first a8; field b8 ] ]
+  let%transaction order_plain0 = [ wait (falls orx); receive o_rx [ reserved pre4; field r16 ] ]
+  let%transaction order_both0 = [ wait (falls orx); receive o_rx [ reserved pre4; field ~order:Lsb_first ra; field rb ] ]
+  let%process order_sender0 = [ order_send0 ]
+  let%process order_receiver0 = [ order_plain0; order_both0 ]
+
   (* ---- line ~de: RS-485 ---- *)
   let%pin rs_tx = output and rs_rx = input and rs_de = output
   let%var ack = bits 1
@@ -289,6 +299,30 @@ let order () =
   check_eq "read back in its own order" show_hex 0x01 (int (I.read cb "order_receiver" "ra"));
   check_eq "and the next" show_hex 0x80 (int (I.read cb "order_receiver" "rb"))
 
+(* The same, the RTL's form (P.order_send0): the preamble 0101 from wire
+   1, a8 LSB first from 81, b8 from 241. *)
+let order_rtl () =
+  print_endline "field ~order: the same, both sides from cycle 0";
+  let a = program "o_tx0" [ place P.order_sender0 P.[ otx => uo 0 ] ] in
+  let b = program "o_rx0" [ place P.order_receiver0 P.[ orx => ui 0 ] ] in
+  let run_one rx =
+    let bn = bench [ a; b ] [ ("o", [ (0, uo 0); (1, ui 0) ]) ] in
+    let ca = chip bn 0 and cb = chip bn 1 in
+    I.write ca "order_sender0" "a8" (bits 8 0x01);
+    I.write ca "order_sender0" "b8" (bits 8 0x80);
+    I.start cb "order_receiver0" rx;
+    I.start ca "order_sender0" "order_send0";
+    run bn 500;
+    check_eq (rx ^ ": sender done") show_status I.Done (I.status ca "order_sender0");
+    (bn, cb)
+  in
+  let bn, cb = run_one "order_plain0" in
+  check_eq "wire" show_edges [ (1, false); (21, true); (41, false); (61, true); (101, false); (241, true); (261, false); (401, true) ] (edges bn "o");
+  check_eq "read as one MSB-first word" show_hex 0x8080 (int (I.read cb "order_receiver0" "r16"));
+  let _, cb = run_one "order_both0" in
+  check_eq "read back in its own order" show_hex 0x01 (int (I.read cb "order_receiver0" "ra"));
+  check_eq "and the next" show_hex 0x80 (int (I.read cb "order_receiver0" "rb"))
+
 (* ---------------- line ~de ----------------
 
    A period line of 20: bit k changes on the wire at 1 + 20k. 0x0F: tx
@@ -343,4 +377,4 @@ let smbus () =
 
 let tests : (string * (unit -> unit)) list =
   [ ("strobe_read", strobe_read); ("park", park_test); ("park_period", park_period); ("ddr", ddr); ("ps2_preload", ps2);
-    ("field_order", order); ("rs485_de", rs485); ("release_at_edge", smbus) ]
+    ("field_order", order); ("field_order_rtl", order_rtl); ("rs485_de", rs485); ("release_at_edge", smbus) ]

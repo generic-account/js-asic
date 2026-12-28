@@ -1720,7 +1720,7 @@ type frame = {
   line : line;
   port : int;
   recv : bool; (* a receive *)
-  lsb : bool;
+  mutable lsb : bool; (* lx-clock: mutable: a field ~order's own (item) *)
   mutable mon : bool;
   mutable arb : bool;
   mutable oe : bool; (* this side drives the current items *)
@@ -2998,7 +2998,25 @@ and item1 st fr ~sending (n : node) =
   in
   with_cat st c @@ fun () ->
   match n with
-  | Field { x; bits; into; order = _ (* lx-clock: field ~order *) } ->
+  (* lx-clock: field ~order: the field in its own bit order, its words
+     their own items (the constant bits and a packed word before it go
+     out first, in the line's order; the OUT / IN alignment then BREVs
+     in the port's W stage at no op) *)
+  | Field ({ order = Some o; _ } as f) when (o = Lsb_first) <> fr.lsb ->
+      if fr.soft <> None || fr.chars <> None || lanes fr.line > 1 then
+        unsupported "barrel: field ~order inside stuffed or chars, or on lanes (their bit builders keep the line's order)";
+      flush_pending st fr;
+      flush_pack st;
+      let save = fr.lsb and pack = !use_pack in
+      fr.lsb <- o = Lsb_first;
+      (* not packed: its words are its own items anyway *)
+      use_pack := false;
+      Fun.protect ~finally:(fun () -> fr.lsb <- save; use_pack := pack) (fun () ->
+          item st fr ~sending (Field { f with order = None });
+          flush_pending st fr;
+          flush_pack st)
+  (* /lx-clock *)
+  | Field { x; bits; into; order = _ } ->
       if sending then (
         flush_skip st fr;
         (* read back: these words are keep items (their results are the IN's below) *)

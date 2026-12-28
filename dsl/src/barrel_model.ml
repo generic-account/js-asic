@@ -53,7 +53,7 @@ let sum f l = List.fold_left (fun s x -> s + f x) 0 l
 let lx_timing : string list = []
 let lx_alpha : string list = []
 let lx_data : string list = []
-let lx_clock : string list = []
+let lx_clock : string list = [ "field ~order" ]
 let lowered_exts = lx_timing @ lx_alpha @ lx_data @ lx_clock
 let unlowered (p : process) = List.filter (fun e -> not (List.exists (fun pre -> String.starts_with ~prefix:pre e) lowered_exts)) (Ir.extensions p)
 
@@ -326,6 +326,7 @@ type st = {
   (* /r3-a *)
   mutable labels : int;
   mutable jstates : (int * int) list; (* the nearest machine's states -> labels *)
+  mutable conf_words : (int * (line * bool * bool * bool * bool)) list; (* lx-clock: the configurations whose words are counted (port, conf_key) *)
 }
 
 let jadd n = function Jops m :: r -> Jops (m + n) :: r | g -> Jops n :: g
@@ -497,7 +498,7 @@ let () = add_port_ref := add_port
 type frame = {
   line : line;
   frecv : bool; (* a receive *)
-  lsb : bool;
+  mutable lsb : bool; (* lx-clock: mutable: a field ~order's own *)
   mutable oe : bool; (* this side drives the current items *)
   mutable pend : bool list; (* constant bits to send, wire order, last first *)
   mutable skip : int; (* bits to read and drop *)
@@ -853,7 +854,17 @@ let rec items st fr ~sending l =
 
 and item st fr ~sending (n : node) =
   match n with
-  | Field { x; bits; into; order = _ (* lx-clock: field ~order *) } ->
+  (* lx-clock: field ~order: its own order, its own words (the lowering's) *)
+  | Field ({ order = Some o; _ } as f) when (o = Lsb_first) <> fr.lsb ->
+      if fr.fsoft <> None || fr.chars <> None || fr.ln > 1 then lx_refuse "field ~order inside stuffed or chars, or on lanes";
+      flush_pending st fr;
+      let save = fr.lsb in
+      fr.lsb <- o = Lsb_first;
+      Fun.protect ~finally:(fun () -> fr.lsb <- save) (fun () ->
+          item st fr ~sending (Field { f with order = None });
+          flush_pending st fr)
+  (* /lx-clock *)
+  | Field { x; bits; into; order = _ } ->
       if sending then (
         flush_skip st fr;
         let nw = chunks x.width in
@@ -1464,6 +1475,19 @@ let transfer st (line : line) ~recv (hunt : hunt option) (its : node list) =
         let rt = List.filter (function Cycles_of _ -> true | Cycles _ -> false) (timing_times line.timing) in
         let known = List.mem (jport, key) st.known in
         let clocked = match line.timing with Clocked _ -> true | _ -> false in
+        (* lx-clock: the configuration's program words (the lowering's
+           configure: PCFG mode, a, b; an extended register: rnet, co or a
+           clock port's three, the tick select's LDI + PCFG); the setup
+           above is its cycles only. The process's first only (the other
+           overcounts cover the rest: every fresh one would push onewire's
+           estimate over the SRAM); a small send had no slack for them
+           (xcheck_ext o_tx: 9 < 10) *)
+        (if (not known) && st.conf_words = [] then
+           let () = st.conf_words <- (jport, key) :: st.conf_words in
+           let rnet = match (line.tx, line.rx) with Some t, Some r -> (not recv) && t.pin_id <> r.pin_id && reads_back its | _ -> false in
+           let tick = List.exists (fun n -> n > 4095) (List.filter_map (function Cycles n -> Some n | Cycles_of _ -> None) (timing_times line.timing)) in
+           st.words <- st.words + 3 + (if rnet then 1 else 0) + (if clocked then 3 else 0) + if tick then 2 else 0);
+        (* /lx-clock *)
         (* r3-a: the machine's start set the run-time lengths *)
         let rt = if known && List.mem (jport, key) st.pinned_rt then [] else rt in
         (* /r3-a *)
@@ -2313,7 +2337,7 @@ let shared_conds (threads : ((int -> string) * centry list) list) =
 let build name (p : process) =
   let st =
     { acc = 0; words = 0; cur = None; last = None; xfers = []; softs = []; pending = []; cn = Cond_net.create (); ons = 0; max_ons = 0; ports = []; clocks = [];
-      issues = []; name; dec = false; got = []; unpaired = unpaired_channels p; pend = []; jedges = []; known = []; pinned_rt = []; armed_pins = [] (* r3-a *); labels = 0; jstates = [] }
+      issues = []; name; dec = false; got = []; unpaired = unpaired_channels p; pend = []; jedges = []; known = []; pinned_rt = []; armed_pins = [] (* r3-a *); labels = 0; jstates = []; conf_words = [] (* lx-clock *) }
   in
   (try Cond_net.prescan st.cn p with Cond_net.Unsupported m -> st.issues <- st.issues @ [ m ]);
   List.iter
