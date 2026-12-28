@@ -130,7 +130,55 @@ be refuted. This "teeth" check shows the claims aren't vacuous.
 | uart/receiver | each 11 bits read give one rx_data word: 0@byte if parity and stop are good, 1@1 on parity error, 1@2 on framing error (framing first); never drives | 2 characters, all 2^22 waveforms | 9 / 9 / 0.03 s |
 | spi_pair/spi_target | no bit before CS falls. Command byte: MISO released. Write: one (cmd, byte) word per whole data byte, none for a partial byte, MISO released. Read: one host word per data byte begun (at most one ahead), driven MSB first, 0s on underrun; no writes | 3 messages, CS rises at any timed point | 79 / 163 / 0.09 s |
 | spi_ctrl/spi_controller | CS low before the first bit and high after the last; 8 bits MSB first = the popped word; the pushed word = MISO's byte | the transaction | 1 / 0 / <0.01 s |
-| i2c_pair/i2c_node read_register | Done: exactly S, dev+W, A, reg, A, Sr, dev+R, A, 8 bits released, NACK, P, with all ACKs low and `value` = the bits read. Nack: the last byte's ACK read high, then STOP. Arbitration_lost: a released bit read low, a monitored mismatch, SDA low before Sr, or SDA stuck at STOP. Bus_busy: nothing on the bus. Stretch_timeout: SCL held low. Target role entered only after a loss in an address byte. Always: whole 9-bit transfers, and **never pull SDA low after losing within a byte** | the transaction; the target role up to its first state | 18 / 23 / 0.4 s |
+| i2c_pair/i2c_node read_register | Done: exactly S, dev+W, A, reg, A, Sr, dev+R, A, 8 bits released, NACK, P, with all ACKs low and `value` = the bits read. Nack: the last byte's ACK read high, then STOP. Arbitration_lost: a released bit read low, a monitored mismatch, SDA low before Sr, or SDA stuck at STOP. Bus_busy: nothing on the bus. Stretch_timeout: SCL held low. Target role entered only after a loss in an address byte. Always: whole 9-bit transfers, and **never pull SDA low after losing within a byte** | the transaction; the target role up to its first state | 18 / 26 / 0.1 s |
+| i2c_pair/i2c_node target (UM10204 rev 7) | No bit before a START. The address byte read with SDA released (3.1.10); the ACK slot pulled low iff the address is `my_addr` (3.1.6); another address: nothing more until a START. Write (R/W 0): the register byte and each data byte ACKed low, each data byte to the host as (register + k, byte). Read (R/W 1): each byte a host word (0 on underrun), driven MSB first (a 1 released), the 9th clock released and the controller's ACK read; its NACK ends the read. START / STOP (3.1.4) at any timed point. The register pointer is the device's convention, not UM10204's. No controller-side register *write* transaction exists in dsl/examples/i2c.ml (only `read_register`); writes are covered from the target side | 2 host words; START / STOP at any timed point | 198 / 588 / 0.2 s |
+| probe_and_can/can_node, receiver (ISO 11898-1:2015) | The bus carries F's encoding (SOF, ID, RTR, IDE, r0, DLC, data, CRC-15 0x4599 over SOF..data, stuffing after 5 equal bits SOF..CRC (10.5), CRC del, ACK, ACK del, EOF 7 recessive), from the standard, not from the program. No flip: F delivered once (the compared fields), then intermission; the ACK slot driven dominant and no other bit (10.4.2.7). Any one bit flipped: nothing but F is ever delivered; no delivery => an error flag follows (error detection, 10.9); never a dominant bit outside the ACK slot | one base data frame (ID 07F, DLC 1, data 00); every single bit flip or none, each run with all inputs fixed (57 runs) | 58 / 0 / 0.3 s |
+| probe_and_can/can_node, receiver, extended | as above for an extended remote frame (SRR, IDE, 18-bit ID, r1 r0, RTR 1: no data) | ID 400 / 3FFFF, DLC 2, RTR; every flip or none (71 runs) | 72 / 0 / 0.3 s |
+| probe_and_can/can_node, transmitter | One host frame taken. Alone on the bus (rx = the wired-AND of what we drive and recessive), no flip, ACK dominant: the wire SOF..EOF is F's encoding with stuffing (incl. a stuff bit in the CRC), all driven but the ACK slot; pending cleared. ACK recessive: an ACK error flag (10.9.6). Any flipped bit outside the ACK slot: an error flag (bit monitoring 10.9.2, also a dominant bit read recessive in the arbitration field; a recessive read dominant there is a loss, then a stuff error). A loss in the arbitration field (recessive sent, dominant read): no dominant bit after it | one base data frame; ACK either way x every single flip or none (114 runs) | 114 / 0 / 0.4 s |
+| probe_and_can/can_node, transmitter, extended DLC 9 | as above; DLC 9 sends 8 data bytes (10.4.2.4: DLC 9..15 = 8 in a classical frame) | ID 155 / 0F0F0, DLC 9; 276 runs | 276 / 0 / 1.6 s |
+| probe_and_can/can_node, arbitration | We send ID 123, another node ID 122 (bus: the wired-AND): we lose at the first bit where we send recessive and read dominant (in the arbitration field); up to it our frame, driven; after it no dominant bit but the ACK slot (now a receiver, the winner's CRC good); the winner's frame delivered; our frame still pending | one pair of frames | 1 / 0 / 0.2 s |
+| onewire/onewire_master command (Maxim AN126, AN27; DS18B20, DS2431) | Reset (AN126 "Reset"): dq sampled high, driven low, released, the presence sample; Bus_short iff dq low before the reset or after the presence pulse; No_presence iff no presence pulse; no slot after a failed reset. Done: the ROM command byte (CC Skip, 55 Match, 3C Overdrive Skip, 69 Overdrive Match) LSB first, driven; Match: the 64-bit ROM id LSB first; [writes] host bytes LSB first (0s on underrun); [reads] read slots undriven, their bytes to the host LSB first (crc_last: all but the last, and crc_ok = (AN27 CRC-8, reflected 0x8C, of the bytes = the last byte)); pullup: after the write slots the bus is seen high, spu on, then off, before the read slots (DS18B20 strong pullup); pullup 0: spu never driven. The speed (standard / overdrive) and slot shapes are line timing (3b), not claimed | writes <= 1, reads <= 2; every ROM command, crc_last, pullup; standard speed at the start | 123 / 844 / 0.6 s |
+| onewire/onewire_master search_first (AN187) | Reset as above; F0 (EC with alarm) LSB first, driven; per id bit: two read slots undriven; both 1 => No_devices and nothing more; else the direction written: the bit where they differ, 0 at a discrepancy (first pass: LastDiscrepancy 0). `search_next` (LastDiscrepancy, the previous id) and the id's CRC-8 / family-code check at the end are not claimed | the command and the first 4 of 64 id bits; either speed | 67 / 255 / 0.2 s |
+| qspi/flash_reader fast_read_quad (JESD216 1-1-4; W25Q128JV 6Bh) | length 0: Bad_length, nothing on the bus. Done: CS# low before the first clock, high after the last; 6Bh then the 24-bit address MSB first, driven on IO0; [dummy] clocks with IO0 undriven; IO2 (WP#) high from before CS# falls until after the address, released before the data; [length] bytes read (8 slots each, undriven), each pushed MSB first | length <= 2, dummy <= 8 | 19 / 37 / 0.2 s |
+| qspi/flash_reader wait_ready (W25Q128JV 05h) | CS# frames it; 05h MSB first, driven; whole status bytes, undriven; done: the last status has WIP (bit 0) = 0 and the ones before 1; Busy_timeout: max(1, max_polls) bytes, all WIP | max_polls <= 2 | 4 / 4 / 0.1 s |
+| dmx512/transmitter (ANSI E1.11-2008) | The RS-485 driver enabled first. Length > 512: refused (Bad_length), nothing sent. Else: at most 512 slots; BREAK (low) then MAB (high), then the slots; START code + [length] slots, each 11 bits: 0, data LSB first, 1, 1, driven, = the host's bytes in order (0s on underrun; the program waits for the whole packet first, which Irsem does not track). BREAK / MAB / break-to-break times are Table 6 timing (3b) | one packet; length <= 2 or > 512 | 15 / 29 / 0.2 s |
+| dmx512/receiver (ANSI E1.11-2008) | Never drives. Host words, in order: a MAB shorter than the minimum => Short_mab; the START code other than `start_code` => Other_code(code); slot k of the packet in [first_slot, first_slot + footprint) => its byte, LSB first; a stop bit read 0 => Framing_error(slots so far); a BREAK or the 1 s timeout at any timed point (the tail may then be missing). Slot 512's report and Packet at the next BREAK are past the bound | a packet to its 2nd slot; BREAK / timeout at any timed point; first_slot, footprint <= 512 | 201 / 104 / 0.2 s |
+
+Times of the new rows are the process's CPU seconds for the claim and
+its teeth run, start-up included (the report's column is wall time,
+3-5x more on the loaded machine of this run). The whole layer (34
+obligations with the teeth) took 2.5 s of CPU, 9.6 s wall.
+
+Bounds beyond "n messages": a subject may cut a run-time count or width
+by a condition on a var or param (`restrict`, e.g. DLC, writes, length;
+an SMT check per fork drops the other side), fix vars at the start
+(`start`), end paths at given states (`stop_states`, `stop_at`), and
+model the environment: `env` (conditions on the tokens so far, assumed
+and used to prune) and, for CAN, `bus` / `inputs`: an rx slot's value
+from its index and what we drive (a wired-AND with the other nodes'
+bits), run once per `variant` (each bit flip). With fixed inputs a run
+has no forks, which is how a stuffed frame (a fork per bit when
+symbolic) stays small. The CAN rows are therefore checks of the frames
+named in the bound against every single-bit error, not proofs over all
+frames: a symbolic 11-bit ID alone gives thousands of stuffing paths.
+
+Not claimed for CAN: error flags' content and delimiters, overload
+frames, the error counters and fault confinement (error passive, bus
+off, recovery), intermission and suspend timing, two-or-more-bit
+errors, remote/data frames with symbolic content, CAN FD
+(dsl/fanout/can_fd.ml). Resynchronisation and the sample point are line
+lemmas (3b).
+
+SPI modes: at the slot level a mode is only the bit order, framing and
+word size, which spi_target, spi_ctrl and the qspi rows claim. The
+clock phase and polarity (CPOL/CPHA) are a line-timing fact (3b): every
+SPI program here is mode 0 (CPOL 0, sample on the rise):
+`Timing.clocked_by ~sample:Rise sck` (dsl/examples/spi.ml), `Timing.clocked
+~sample:Rise ~t_low:(cycles 10) ~t_high:(cycles 10) sck`
+(verif/protocols/spi_ctrl.ml) and `Timing.clocked ~sample:Rise sck
+~t_low:t_half ~t_high:t_half` (dsl/fanout/qspi.ml). No board has a mode
+1-3 SPI program (only dsl/interp tests do), so those modes have no
+subject.
 
 Depth: `JS_FRAMES_DEPTH=n` gives n messages per path (the default is 2,
 which is what `make prove` runs).
@@ -202,6 +250,11 @@ IR semantics (Irsem, where the DSL leaves room):
 - One run of steps sees a pin once: between two timed events, all
   samples of one pin are one value.
 - A stream underrun sends 0s, as the host-FIFO rule says.
+- After a lost arbitration the rest of the frame is a receive: its
+  fields, crc, stuffing checks and by_receiver slots are a receiver's
+  (Proto.arbitration; Irsem forks on the loss at the arbitration's end).
+  Inside a monitored arbitration, a 0 sent and a 1 read is a bit error
+  (the interpreter's `checked`); a 1 sent and a 0 read is the loss.
 - ~on cuts happen at timed events only: slots, waits, holds, pops.
 
 - A stream without ~else_ that the lowering sends with OUTC (a plain
@@ -289,9 +342,9 @@ prove` lists the two i2c nodes in `TV_XFAIL` (uart/receiver left it in round 3) 
 not failing the gate; tv prints XPASS when one proves, and the entry
 should then go).
 
-Layer 3a (frames): all five subjects PROVED with their teeth checks
-(i2c's register byte is an `arbitration` now, so old bug 4's claim
-holds); the advisory false-start claim is still refuted.
+Layer 3a (frames): all 17 subjects PROVED with their teeth checks
+(34 obligations; i2c's register byte is an `arbitration` now, so old
+bug 4's claim holds); the advisory false-start claim is still refuted.
 
 ### Bugs found
 
@@ -458,16 +511,21 @@ Left:
   arbitrary point is checked by the spec layer only.
 - Layer 1 is the other job's; TV's `SEM` is barrel_check's semantics
   until bisa_spec replaces it.
-- CAN: no frame monitor yet (follow-up).
+- CAN: frame monitors check named frames against every single-bit
+  error (the bound column), not all frames: symbolic stuffing forks per
+  bit. A summary of a stuffed region (its run state as a loop
+  invariant) would lift this.
 
 ## How to add a protocol monitor
 
 1. Write the program (dsl/examples, dsl/fanout, or verif/protocols for a
    board only the proofs use; verif/protocols/verif_boards.ml lists
    those).
-2. Add a subject to `Frames.subjects`: board, instance, transaction, the
-   bound in words, fuel, whether ~on cuts are explored, and after how
-   many host words a path ends at a state entry.
+2. Add a subject to `Frames.subjects` (`Frame_kit.subject`): board,
+   instance, transaction, the bound in words, fuel, whether ~on cuts are
+   explored, and after how many host words a path ends at a state entry;
+   optionally `stop_states` / `stop_at`, `restrict` (a run-time count's
+   bound), `start`, `env`, `bus` / `inputs` / `variants` (see 3a).
 3. Write the monitor in frames.ml from the standard, not from the DSL
    program. It is a function `path -> (claim name, 1-bit term) list`
    over `Frame_kit` tokens: `bits_of line`, `pops ch`, `pushes ch`,
