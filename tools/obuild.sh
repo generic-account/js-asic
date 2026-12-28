@@ -136,7 +136,7 @@ exe xcheck "$RT" "$PPX_PROTO" "protodsl js_asic jscompile" $BOARDS_EX $BOARDS_FO
 exe test_barrel_c "$RT" "$PPX_PROTO" "protodsl js_asic jscompile" $BOARDS_EX $BOARDS_FO "$ROOT/compile/bin/all_boards.ml" "$ROOT/compile/test/test_barrel.ml"
 
 # the e2e: the interpreter's board tests with Protointerp's Interp replaced
-# by E2e's (as cosim/test/dune does)
+# by E2e's (as e2e/test/dune does)
 if want e2e && [ -d "$ROOT/e2e" ]; then
   T=$OUT/exe/e2e_src; rm -rf "$T"; mkdir -p "$T"
   TF=""

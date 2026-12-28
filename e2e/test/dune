@@ -1,6 +1,6 @@
 ; The interpreter's board tests (dsl/interp/test) against the barrel chip:
-; each file copied with Protointerp's Interp replaced by E2e's (as
-; cosim/test/dune does). E2E_OUT=file, E2E_MAX_CYCLES=n, E2E_TRACES=dir
+; each file copied with Protointerp's Interp replaced by E2e's.
+; E2E_OUT=file, E2E_MAX_CYCLES=n, E2E_TRACES=dir
 ; (e2e/interp.ml). make rev runs it per test (tools/rev/e2e.sh) from the
 ; hand build (tools/obuild.sh names the executable e2e).
 (copy_files# ../../dsl/examples/{boards,can,eth10,glitch,i2c,spi,swd,uart}.ml)
