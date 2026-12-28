@@ -103,6 +103,6 @@ let run () =
   (match decode (edges bn "s1") (List.hd syncs) with
   | Some (m0, _) -> off := m0 - 240 - List.hd syncs + (7 * 480) (* S1 S2 d0..d4, then d5 *)
   | None -> ());
-  run bn 30_000;
+  run bn 16_800 (* ends 2.5 k cycles after the 4th period's last frame, 8 k before the 5th sync: the RTL runs on a little past the bench (e2e) *);
   check_eq "4th period: sensor 1's frame with d5 flipped: CRC error (0x8xx: crc_ok 0), sensor 2 good" show_hexes
     [ 0x400 lor (0x2AA lxor 0x20); ok 0x3FF ] (drain c "psi5_ecu" "frames")

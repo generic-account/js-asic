@@ -14,7 +14,7 @@ Engine needs (dsl-v4): sensor rf_words 6, flags 2, 48 program words; ECU rf_word
 
 Bench (interpreter, both checkers; same bench for the ext variant): the ECU sends a sync every 500 us; sensor 1 (slot 50 us) and sensor 2 (slot 200 us) answer; the bus model ORs their currents into the ECU. ECU frames: 155, 001, 2AA, 3FF, 2AA, 3FF (a sensor repeats its last value when the host pushed none), all CRC good. Each sensor's wire, decoded in the bench by the spec's edge rule and CRC worked out there: 00 + data LSB first + CRC3, every frame; edges on the 240-cycle half-bit grid; slot start = slot + 5 cycles (dsl-v4; +6..7 in the ext variant); sync pulse 1500 cycles (25 us), period 30 002. A corrupted data bit (the bus model inverts sensor 1's d5 for one bit time in the 4th period): ECU reports that frame with crc_ok 0, sensor 2's good. PASS (dsl-v4 and ext).
 
-e2e (RTL): copy variant FAIL `uio2 #0 (cycle 0): want 0 at 0, got no more changes` (the ECU's input copy is never driven: compile/barrel_image.ml records "copies: N pin copies (bchip has no copy path)"). Software-CRC variant (psi5.ml): see the hand-back.
+e2e (RTL): copy variant FAIL `uio2 #0 (cycle 0): want 0 at 0, got no more changes` (the ECU's input copy is never driven: compile/barrel_image.ml records "copies: N pin copies (bchip has no copy path)"). Software-CRC variant (psi5.ml): PASS (112 000 cycles, 188 pin changes). The bench ends 8 k cycles before the 5th sync: the RTL runs on a little past the bench's end, and two earlier runs that ended mid-period failed only on the RTL's next frame edge after the interpreter's last cycle ("want no more changes"), every change before it matching.
 
 ## Gaps
 
