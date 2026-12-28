@@ -123,7 +123,9 @@ let create (i : _ I.t) : _ O.t =
   in
   let p6 = i.t_req ==> ~:(o.service) in
   (* helpers for induction: a fill in flight is not valid yet, and its
-     word is what the macro outputs now unless written since *)
+     word is what the macro outputs now unless written since; the
+     arbiter's latched write is the ghosts' *)
   let h = (o.qf ==> (~:(o.qv) &: (dout ==: at o.qa))) &: (o.qf ==: fetched) in
-  { ok = p1 &: p2 &: p3 &: p4 &: p5 &: p6 &: h; legal }
+  let h2 = (o.wp ==: g_push) &: (o.wa ==: g_addr) &: (o.wd ==: g_data) in
+  { ok = p1 &: p2 &: p3 &: p4 &: p5 &: p6 &: h &: h2; legal }
 ;;

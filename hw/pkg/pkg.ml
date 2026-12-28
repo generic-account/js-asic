@@ -29,8 +29,8 @@
    Port classes ([classes], one per port) and their features
    (hw/src/tport.ml's features; bchip.ml [params] starts from the class's
    default set and applies [feat]'s tokens, "+f" / "-f"). In the mux
-   packages: port 0 the lead (lanes and the hunt; its lanes work on uio 0
-   only), port 1 a uio port (the hunt), the rest uo ports with od and
+   packages: port 0 the lead (lanes and the hunt; its lanes drive uio 1..3
+   wherever its own pin is), port 1 a uio port (the hunt), the rest uo ports with od and
    stamp added (a uo port can sit on a uio pin); no line-code table. *)
 
 type cls =

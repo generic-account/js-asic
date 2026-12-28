@@ -70,6 +70,9 @@ struct
       ; qv : 'a
       ; qf : 'a (* the buffer fills from the SRAM's output this cycle *)
       ; hit : 'a (* q is the word at ra *)
+      ; wp : 'a (* the pending write as latched: a push, *)
+      ; wa : 'a [@bits aw] (* its word (not a push), *)
+      ; wd : 'a [@bits dw] (* its data (for the proof's invariant) *)
       }
     [@@deriving hardcaml]
   end
@@ -98,6 +101,6 @@ struct
     qf <== r fetch;
     qv <== r (~:fetch &: (qv |: qf));
     q <== r (mux2 snoop din (mux2 qf i.dout q));
-    { addr; ren; wen; din; service; push = service &: w_push; pend; q; qa; qv; qf; hit }
+    { addr; ren; wen; din; service; push = service &: w_push; pend; q; qa; qv; qf; hit; wp = w_push; wa = w_addr; wd = w_data }
   ;;
 end
