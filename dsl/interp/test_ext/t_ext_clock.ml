@@ -50,6 +50,11 @@ module P = struct
   let%transaction park_period = [ send pline [ reserved vdd; park gnd; reserved vdd ] ]
   let%process period_parker = [ park_period ]
 
+  (* the same on a 40-cycle line (the barrel: each part 16 cycles or more) *)
+  let pline40 = line ~tx:pio (Timing.period (cycles 40))
+  let%transaction park_period40 = [ send pline40 [ reserved vdd; park gnd; reserved vdd ] ]
+  let%process period_parker40 = [ park_period40 ]
+
   (* ---- ~sample:Both: DDR, our clock to their clock and back ---- *)
   let%pin dck = output and dout = output and din = input
   let%pin cki = input and dxo = output and dxi = input
@@ -221,6 +226,17 @@ let park_period () =
   I.start c "period_parker" "park_period";
   run bn 100;
   check_eq "pio edges" show_edges [ (21, false); (31, true) ] (edges bn "pio")
+
+(* The same at 40 cycles a bit: bit 1 changes at 41, released at 61. *)
+let park_period40 () =
+  print_endline "park: period line of 40, released at the read point";
+  let a = program "pp40" [ place P.period_parker40 P.[ pio => uio 0 ] ] in
+  let bn = bench [ a ] [ ("pio", [ (0, uio 0) ]) ] in
+  let c = chip bn 0 in
+  I.start c "period_parker40" "park_period40";
+  run bn 200;
+  check_eq "pio edges" show_edges [ (41, false); (61, true) ] (edges bn "pio");
+  check_eq "status" show_status I.Done (I.status c "period_parker40")
 
 (* ---------------- ~sample:Both ----------------
 
@@ -415,5 +431,5 @@ let smbus () =
   check_eq "~release_at_edge: at the next fall" show_edges [ (340, true); (343, false); (383, true) ] (one "ack_at_edge")
 
 let tests : (string * (unit -> unit)) list =
-  [ ("strobe_read", strobe_read); ("strobe_read_rtl", strobe_read_rtl); ("park", park_test); ("park_period", park_period); ("ddr", ddr); ("ps2_preload", ps2);
+  [ ("strobe_read", strobe_read); ("strobe_read_rtl", strobe_read_rtl); ("park", park_test); ("park_period", park_period); ("park_period40", park_period40); ("ddr", ddr); ("ps2_preload", ps2);
     ("field_order", order); ("field_order_rtl", order_rtl); ("rs485_de", rs485); ("rs485_de_lead", rs485_lead); ("release_at_edge", smbus) ]

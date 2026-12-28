@@ -3473,6 +3473,45 @@ and item1 st fr ~sending (n : node) =
           if fr.hunted > 0 then unsupported "barrel: the hunt's word not read in a branch arm");
       if !ra <> fr.rxn then fr.rxn <- None;
       place st l_end
+  (* lx-clock: park on a period line (a send): per bit a driven segment at
+     its level to the read point (a), then a released one to the bit's end
+     (b), from the port's configured a / b. The released one is queued as
+     the driven one starts (the OUT replays until then) and the next item
+     as it starts: in time at any slot count when a and b are 16 cycles or
+     more (a slot's 8-cycle gap, the pipeline, the 2 before due) *)
+  | Park c -> (
+      let why m = unsupported "barrel: park %s (not lowered; docs/studies/lang-ext-clock.md)" m in
+      (match fr.line.timing with
+      | Period { resync = None; _ } -> ()
+      | Clocked _ -> why "on our clock: a segment does not clock (clock-out holds the clock at its idle level in segments); hardware: a segment item that clocks, or a release at E_read"
+      | Clocked_by _ -> why "on their clock: the release at the sample edge needs an item that starts at E_read (hardware: a release-at-E_read item flag)"
+      | _ -> why "on this line (period lines only)");
+      if not (sending && fr.oe) then why "in a receive or a by_receiver part";
+      let rt = match fr.line.timing with Period { bit = Cycles_of _; _ } | Period { sample = Some (Cycles_of _); _ } -> true | _ -> false in
+      if rt || fr.line.coding <> Nrz || lanes fr.line > 1 || fr.soft <> None || fr.chars <> None || fr.crcs <> [] || fr.pars <> [] || fr.mon || fr.arb || fr.keep || !de_cur <> None then
+        why "with a run-time bit, a line code, lanes, stuffing, chars, a CRC, readback, arbitration or ~de";
+      match List.assoc_opt fr.port st.pconf with
+      | Some pc ->
+          let u = tick_of_ext pc.ext in
+          if pc.pa * u < 16 || pc.pb * u < 16 then why (Printf.sprintf "on a line whose read point (%d) or rest of the bit (%d) is under 16 cycles (the release segment must be queued inside the driven part at one slot)" (pc.pa * u) (pc.pb * u));
+          flush_pending st fr;
+          flush_skip st fr;
+          flush_pack st;
+          let ra = alloc st and rb = alloc st in
+          emit st (Ldi { rd = ra; imm = pc.pa });
+          emit st (Ldi { rd = rb; imm = pc.pb });
+          List.iter
+            (fun b ->
+              emit st (Out { p = fr.port; r = ra; n = N 1; f = { B.no_flags with seg = true; tx = true; keep = b }; msb = false });
+              emit st (Out { p = fr.port; r = rb; n = N 1; f = { B.no_flags with seg = true }; msb = false });
+              (* the pair one bit (Barrel_time: due at the bit's start) *)
+              event_ev st Ev_out 1;
+              fr.last_out <- true)
+            (const_bits fr c);
+          release st ra;
+          release st rb
+      | None -> unsupported "barrel: internal: park: the port's configuration")
+  (* /lx-clock *)
   | _ -> unsupported "barrel: a step inside a frame"
 
 and flush_soft_partial_if st fr = if fr.soft <> None then flush_soft_partial st fr

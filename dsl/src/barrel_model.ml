@@ -53,7 +53,7 @@ let sum f l = List.fold_left (fun s x -> s + f x) 0 l
 let lx_timing : string list = []
 let lx_alpha : string list = []
 let lx_data : string list = []
-let lx_clock : string list = [ "field ~order"; "line ~de"; "Timing.clocked_by ~release_at_edge"; "Timing.clocked ~read" ]
+let lx_clock : string list = [ "field ~order"; "line ~de"; "Timing.clocked_by ~release_at_edge"; "Timing.clocked ~read"; "park" ]
 let lowered_exts = lx_timing @ lx_alpha @ lx_data @ lx_clock
 let unlowered (p : process) = List.filter (fun e -> not (List.exists (fun pre -> String.starts_with ~prefix:pre e) lowered_exts)) (Ir.extensions p)
 
@@ -1133,6 +1133,27 @@ and item st fr ~sending (n : node) =
           items st fr ~sending b;
           flush_pending st fr;
           flush_skip st fr)
+  (* lx-clock: park (compile/barrel_lower.ml's): a period send's bit as a
+     driven and a released segment, both 16 cycles or more; LDI of the two
+     counts, two OUTs a bit, the pair one 1-bit word *)
+  | Park c ->
+      let ok =
+        match (fr.line.timing, st.cur) with
+        | Period { resync = None; bit = Cycles _; sample = None | Some (Cycles _); _ }, Some x ->
+            sending && fr.oe && fr.fsoft = None && fr.chars = None && fr.crcs = [] && fr.pars = 0 && fr.ln = 1 && fr.line.coding = Nrz && (not !de_on)
+            && (match x.p with Some p -> x.sample >= 16 && p - x.sample >= 16 | None -> false)
+        | _ -> false
+      in
+      if not ok then
+        lx_issue st "park: on the barrel only in a period line's send (no reads, codes, stuffing, chars, CRC, ~de), the read point and the rest of the bit 16 cycles or more; on our clock a segment does not clock, on their clock the release at the sample edge needs an item that starts at E_read (hardware)";
+      flush_pending st fr;
+      flush_skip st fr;
+      op st 2;
+      for _ = 1 to const_bits c do
+        op st 2;
+        event st Out 1
+      done
+  (* /lx-clock *)
   | _ -> ()
 
 and stream st fr ~sending (s : node) =
