@@ -116,4 +116,6 @@ let drain c inst ch =
 (* The edges of a net from cycle [from] on. *)
 let edges_from b name from = List.filter (fun (c, _) -> c >= from) (edges b name)
 
-let program name instances = Proto.ir (Proto.Declare.program name (Proto.chip instances))
+(* [~engines]: the engine classes (the engine target's check of the chip;
+   the held-out benches' programs need [full]) *)
+let program ?engines name instances = Proto.ir (Proto.Declare.program name (Proto.chip ?engines instances))

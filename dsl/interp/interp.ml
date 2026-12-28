@@ -1121,7 +1121,11 @@ let symbol_match xf ~tol cands =
   let rec first_change t = if t > now e then (tick_t xf; first_change t) else if at t <> at (t - 1) then t else first_change (t + 1) in
   let s = if g.fresh then first_change (max (now e) (g.scan + 1)) else g.next in
   note_start xf s;
-  (* `Match (end, at a change), `Fail, or `More (history short) *)
+  (* `Match (end, at a change), `Fail, or `More (history short). [resume]:
+     where a segment's scan (from pos, n long) stopped for want of history,
+     so each tick scans only the new cycle (else a symbol of L cycles
+     costs L^2/2). *)
+  let resume = Hashtbl.create 8 in
   let status sym =
     let rec seg pos = function
       | [] -> `Match (pos, true)
@@ -1131,12 +1135,12 @@ let symbol_match xf ~tol cands =
           else if at pos <> lv then `Fail
           else
             let rec scan x =
-              if x > now e then `More
+              if x > now e then (Hashtbl.replace resume (pos, n) x; `More)
               else if at x <> at (x - 1) then if x < pos + n - tol then `Fail else `Change x
               else if x >= pos + n + tol then `Held
               else scan (x + 1)
             in
-            match scan (pos + 1), rest with
+            match scan (Option.value (Hashtbl.find_opt resume (pos, n)) ~default:(pos + 1)), rest with
             | `More, _ -> `More
             | `Fail, _ -> `Fail
             | `Change x, _ -> seg x rest
