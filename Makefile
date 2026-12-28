@@ -92,6 +92,6 @@ FORMAL_CHIP_TO ?= 3600
 FORMAL_CHIP_PAR ?= 1
 .PHONY: formal-chip
 formal-chip:
-	dune build ./verif/e2e_hw/gen.exe
-	bash verif/e2e_hw/all.sh runs/formal-chip $(FORMAL_CHIP_TO) $(FORMAL_CHIP_PAR)
+	BARREL_VARIANT=C dune build ./verif/e2e_hw/gen.exe
+	BARREL_VARIANT=C bash verif/e2e_hw/all.sh runs/formal-chip $(FORMAL_CHIP_TO) $(FORMAL_CHIP_PAR)
 	@echo; cat runs/formal-chip/results.txt

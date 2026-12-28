@@ -16,7 +16,7 @@ _build/default/verif/e2e_hw/repro.exe BOARD INST TR [P=V|push:F=V ...] -- pin:cy
                                      # replay a counterexample's pins: interpreter vs RTL (the e2e verdict)
 ```
 
-Burst (Colab): `burst sweep verif/e2e_hw/grid.toml --workers 2 --parallel 2`.
+Burst: `burst sweep verif/e2e_hw/grid.toml --backend gce --workers 4 --parallel 2` (variant C).
 
 ## How a miter is built (gen.ml, env.ml, scen.ml)
 
