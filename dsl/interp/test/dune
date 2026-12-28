@@ -5,7 +5,7 @@
 (copy_files# ../../examples/{boards,can,eth10,glitch,i2c,spi,swd,uart}.ml)
 
 (copy_files#
- ../../fanout/{biss,can_fd,cec,dali,dmx512,dshot,hdlc,i2s,ir_nec,jtag,lin,mdio,modbus,onewire,ps2,qspi,sd,sent,usb_ls,wiegand,ws2812}.ml)
+ ../../fanout/{biss,can_fd,cec,dali,dmx512,dshot,hdlc,i2s,ir_nec,jtag,lin,mdio,modbus,onewire,ps2,qspi,sd,sent,usb_fs,usb_ls,wiegand,ws2812}.ml)
 
 (executable
  (name test_interp)

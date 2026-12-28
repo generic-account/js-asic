@@ -120,7 +120,9 @@ let silicon () =
            line-code table and the pattern hunt (hs)
      lead  port 0       (uio[0]): the same, with lanes (io1..3 =
            uio[1..3], the qspi group)
-   Not built (generator flags, A/B in .hub/tmp/T_report.md): stuff, psel. *)
+   Generator flag TPORT_LINE=1 (environment; off by default): uio and
+   lead also get tport's line features (section 9: stuff, nrzi, lend,
+   pair; USB full speed, docs/studies/usb-fs.md). Not built: psel. *)
 type cls =
   | Ui
   | Uo
@@ -146,14 +148,17 @@ let pinout () =
   @ List.init 8 ~f:(fun k -> Printf.sprintf "uio[%d]" k, port k)
 ;;
 
+let line_ports = match Stdlib.Sys.getenv_opt "TPORT_LINE" with Some ("1" | "true" | "yes") -> true | _ -> false
+
 let params ?(silicon = false) c =
   let all = Tport.all in
+  let line = line_ports in
   let feat =
     match c with
     | Ui -> { all with drive = false; od = false; mon = false; lanes = false; co = false; hs = true }
     | Uo -> { all with od = false; stamp = false; lanes = false }
-    | Uio -> { all with lanes = false; code = true; hs = true }
-    | Lead -> { all with lanes = true; code = true; hs = true }
+    | Uio -> { all with lanes = false; code = true; hs = true; stuff = line; nrzi = line; lend = line; pair = line }
+    | Lead -> { all with lanes = true; code = true; hs = true; stuff = line; nrzi = line; lend = line; pair = line }
   in
   { Tport.default with feat; nets; silicon }
 ;;
