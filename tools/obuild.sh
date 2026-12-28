@@ -135,17 +135,10 @@ exe check "$RT" "$PPX_PROTO" "protodsl" $BOARDS "$EX/check.ml"
 exe xcheck "$RT" "$PPX_PROTO" "protodsl js_asic jscompile" $BOARDS "$ROOT/xcheck/xcheck.ml"
 exe test_barrel_c "$RT" "$PPX_PROTO" "protodsl js_asic jscompile" $BOARDS "$ROOT/compile/test/test_barrel.ml"
 
-# the e2e: the interpreter's board tests with Protointerp's Interp replaced
-# by E2e's (as e2e/test/dune does)
+# the e2e: the interpreter's board tests on Dut = e2e/dut/dut.ml (the RTL),
+# as e2e/test/dune links them
 if want e2e && [ -d "$ROOT/e2e" ]; then
-  T=$OUT/exe/e2e_src; rm -rf "$T"; mkdir -p "$T"
-  TF=""
-  for f in "$ROOT"/dsl/interp/test/*.ml; do
-    b=$(basename "$f")
-    sed -e 's/open Protointerp/open E2e/' -e 's/Protointerp\.Interp/E2e.Interp/' -e 's/try f () with ex ->/try Interp.begin_test n; f () with ex ->/' "$f" > "$T/$b"
-    TF="$TF $T/$b"
-  done
-  exe e2e "$RT" "$PPX_PROTO" "protodsl protointerp js_asic jscompile e2e" $BOARDS $TF
+  exe e2e "$RT" "$PPX_PROTO" "protodsl protointerp js_asic jscompile e2e" $BOARDS "$ROOT/e2e/dut/dut.ml" "$ROOT"/dsl/interp/test/*.ml
 fi
 exe test_trace "$RT" "" "protodsl js_asic jscompile" "$ROOT/e2e/test/test_trace.ml"
 echo "obuild: done ($OUT/bin)"

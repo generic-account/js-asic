@@ -6,7 +6,7 @@
    change at S + 20k (wire + 1); a reader that starts fresh at S reads bit k
    at S + 10 + 20k (seen), the wire of 2 cycles before. *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 

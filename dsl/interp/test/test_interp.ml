@@ -3,7 +3,7 @@
    what an engine issues in cycle n is on the wire in n + 1, and it sees
    the wire of n - 2 in n. *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 
@@ -430,7 +430,7 @@ let () =
   List.iter
     (fun (n, f) ->
       if only = [] || List.mem n only then
-        try f () with ex ->
+        try begin_test n; f () with ex ->
           incr failures;
           Printf.printf "  FAIL %s raised %s\n" n (Printexc.to_string ex))
     tests;
