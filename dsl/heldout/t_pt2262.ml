@@ -57,7 +57,9 @@ let pt2262 () =
   let c = chip bn 0 and cs = chip bn 1 and ca = chip bn 2 in
   let st = fast_stepper bn in
   let run n = for _ = 1 to n do st () done in
-  let sym_mode m = I.stop cs "sym_decoder"; run 2; I.write cs "sym_decoder" "pt_mode" (bits 1 m); I.start cs "sym_decoder" "sym_decode" in
+  (* a stop takes effect at the engine's next step: wait for it (jitter delays it) *)
+  let settle c p = let k = ref 0 in while I.status c p = I.Busy && !k < 100_000 do st (); incr k done in
+  let sym_mode m = I.stop cs "sym_decoder"; run 2; settle cs "sym_decoder"; I.write cs "sym_decoder" "pt_mode" (bits 1 m); I.start cs "sym_decoder" "sym_decode" in
   (* PT2262 at u = 350 us: "01F0F110FF01", 4 repeats (5 words) *)
   let code1 = "01F0F110FF01" in
   let r1 = pt_raw code1 in
@@ -89,6 +91,7 @@ let pt2262 () =
   sym_mode 0;
   I.stop c "encoder_rf_a";
   run 2;
+  settle c "encoder_rf_a";
   I.write c "encoder_rf_a" "rf_a_ev1527" (bits 1 1);
   noise_until := bn.now + 1_200_000;
   nz_next := bn.now;
