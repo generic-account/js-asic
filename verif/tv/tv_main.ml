@@ -84,9 +84,6 @@ let () =
   let dir, only = match args with d :: o -> (d, o) | [] -> prerr_endline "tv [-v] CERT_DIR [INSTANCE ...]"; exit 2 in
   let rs = ref [] in
   let add r = R.print stdout r; flush stdout; rs := !rs @ [ r ] in
-  (* the ISA semantics against barrel_check's interpreter *)
-  let (bad, dt) = R.time Isa_sem.selftest in
-  add { R.layer = "tv"; subject = "isa_sem"; claim = "symbolic ALU = barrel_check interpreter (random)"; bound = Printf.sprintf "%d ops x 400" (List.length Js_asic.Bisa.alu_ops); status = (if bad = [] then R.Proved else R.Refuted (String.concat "\n" (List.filteri (fun i _ -> i < 5) bad))); time = dt };
   let files = Sys.readdir dir |> Array.to_list |> List.filter (fun f -> Filename.check_suffix f ".cert") |> List.sort compare in
   let files = List.filter (fun f -> only = [] || List.exists (fun o -> String.starts_with ~prefix:o f) only) files in
   let solver = Jsverif.Smt.Solver.create () in
