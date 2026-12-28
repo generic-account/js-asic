@@ -1,10 +1,10 @@
 (* The IR that [Proto] builds: plain data, for the backends (IR -> Hardcaml
-   reference circuit, IR -> engine microcode). Times are in 60 MHz cycles;
+   reference circuit, IR -> barrel image). Times are in 60 MHz cycles;
    errors and machine states are numbers (their constructor's index).
    Interface version [version] (docs/flow.md): bump it with any change a
    backend must follow (a node, a field, a meaning). *)
 
-let version = 1
+let version = 2
 
 type pin_kind = Input | Output | Open_drain | Inout | Lanes of pin list (* first wire first *)
 and pin = { pin_name : string; pin_id : int; kind : pin_kind }
@@ -94,7 +94,7 @@ and hunt = { pattern : expr; within : expr option; else_ : node list }
 
 type transaction = { t_name : string; body : node list }
 type process = { p_name : string; transactions : transaction list }
-type instance = { i_name : string; process : process; pins : (pin * phys) list; on : string option (* the engine class asked for *) }
+type instance = { i_name : string; process : process; pins : (pin * phys) list }
 
 (* [pin] drives what [from] does (inverted if asked) wherever no engine drives [pin]:
    the chip's drive of [from] if an engine can drive it there, else its level. *)
@@ -103,6 +103,4 @@ type program = {
   prog_name : string;
   instances : instance list;
   copies : copy list;
-  engines : Chip.chip;
-  placed : (string * string) list; (* each instance's name, and the class of the engine it runs on *)
 }

@@ -213,4 +213,4 @@ let%transaction node =
 
 let%process can_fd_node = [ node ]
 (* about 290 program words: a full engine *)
-let%program can_fd_board = chip ~engines:Chip.[ full ] [ place can_fd_node [ can_tx => uo 0; can_rx => ui 0 ] ]
+let%program can_fd_board = chip [ place can_fd_node [ can_tx => uo 0; can_rx => ui 0 ] ]
