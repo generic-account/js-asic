@@ -82,3 +82,19 @@ prove:
 prove-hand:
 	python3 verif/handbuild.py jsc tv spec
 	$(call prove_run,_build/hand,_build/hand/tv.exe,_build/hand/spec.exe)
+
+# ---- hardware layers of the proof chain (docs/verification.md layer 1, composition)
+# formal-isa: the barrel RTL (issue variant C) refines ISA A per instruction
+# (hw/src/barrel_isa_props.ml, verif/hw/barrel_isa.sby): one k-induction task
+# per instruction class; results in $(ISA_DIR)/results.md. ISA_TASKS picks
+# classes (default: all), ISA_JOBS the tasks at once, ISA_DEPTH the depth.
+ISA_DIR := _build/formal-isa
+ISA_JOBS ?= 2
+ISA_TASKS ?=
+.PHONY: formal-isa
+formal-isa:
+	dune build hw/bin/gen.exe
+	mkdir -p $(ISA_DIR)/src
+	BARREL_VARIANT=C _build/default/hw/bin/gen.exe $(ISA_DIR)/src $(ISA_DIR) > /dev/null
+	verif/hw/isa.sh $(ISA_DIR) $(ISA_JOBS) $(ISA_TASKS)
+	@! grep -q "FAILED\|ERROR" $(ISA_DIR)/results.md

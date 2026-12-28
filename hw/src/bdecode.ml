@@ -299,7 +299,9 @@ let decode (w : Signal.t) : Signal.t Ctl.t =
   (* IN's alignment: lsb q >> (16 - n), msb reverse q masked to n, raw q *)
   let in_raw = abit Bisa.F.a_raw
   and in_msb = abit Bisa.F.a_msb &: ~:(abit Bisa.F.a_raw)
-  and nr = abit Bisa.F.a_nr in
+  (* nr (n from rs) is OUT's and IN's only (Bisa.decode_a): INC, OUTC
+     and CIN ignore aux bit 1 *)
+  and nr = abit Bisa.F.a_nr &: any [ Op.out; Op.in_ ] in
   let pn = f Bisa.F.n in
   let r_in =
     mux2 is_in (mux2 in_msb (c2 Rin.rev_q) (c2 Rin.q)) (mux2 (is (Op.alu Bisa.BREV)) (c2 Rin.rev_a) (c2 Rin.a))

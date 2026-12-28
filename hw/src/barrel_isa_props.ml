@@ -22,8 +22,10 @@
    by T. Lemmas: T reached is the ISA's sticky (a ghost), the time base
    steps by 1, a cancelled op in W does nothing.
 
-   Assumptions: the host starts / stops T only with nothing of T in D, X
-   or W; T's words are encodable (Bisa_step.encodable); t_ok only answers
+   Assumptions: the host starts / stops T only with nothing of T in F,
+   D, X or W, and starts T only when it is not running (a restart of a
+   running thread races its issue in that cycle: the old pc's word would
+   still run); T's words are encodable (Bisa_step.encodable); t_ok only answers
    a request (bchan). Outputs: ok_<class> per instruction class, ok_infra
    for the rest; the harness asserts ok_infra and the classes picked by
    CHECK_<class> defines. *)
@@ -216,17 +218,19 @@ let create (i : _ I.t) : _ O.t =
       (pr.pr_pcx ==: g_next_eff)
   in
   let eqm m a b = (a &: m) ==: (b &: m) in
+  let n name c = c -- ("h_" ^ name) in
   let x_ok =
-    (o.mem_ren ==: x.mem_ren)
+    n "x_mem" ((o.mem_ren ==: x.mem_ren)
     &: (o.mem_wen ==: x.mem_wen)
     &: implies (x.mem_ren |: x.mem_wen) (o.mem_addr ==: x.mem_addr)
-    &: implies x.mem_wen (o.mem_din ==: x.mem_din)
-    &: (o.ch_push ==: x.ch_push)
+    &: implies x.mem_wen (o.mem_din ==: x.mem_din))
+    &: n "x_ch" ((o.ch_push ==: x.ch_push)
     &: (o.ch_pop ==: x.ch_pop)
-    &: implies (x.ch_push |: x.ch_pop) (o.ch_sel ==: x.ch_sel)
-    &: (o.c_rd ==: x.c_rd)
-    &: implies x.c_rd ((o.c_rsel ==: x.c_rsel) &: (o.c_rcnt ==: x.c_rcnt))
+    &: implies (x.ch_push |: x.ch_pop) (o.ch_sel ==: x.ch_sel))
+    &: n "x_c" ((o.c_rd ==: x.c_rd)
+    &: implies x.c_rd ((o.c_rsel ==: x.c_rsel) &: (o.c_rcnt ==: x.c_rcnt)))
   in
+  ignore (n "mine_x" mine_x, n "word_x" word_x, n "spec_blocked" x.blocked, n "pcx" pr.pr_pcx, n "g_next" g_next_eff, n "firex" firex);
   (* ---- X+1 (W) *)
   let v1 = r mine_x in
   let x1 = S.zip_x (fun a _ -> r a) x x in
@@ -243,25 +247,28 @@ let create (i : _ I.t) : _ O.t =
     &: implies a.failed (a.err ==: b.err)
   in
   let w_ok =
-    (o.p_wr ==: p_wr_spec)
-    &: implies (o.p_wr <>:. 0)
-         ((o.p_op ==: x1.p_op) &: eqm x1.p_fmask o.p_f fin.f &: implies x1.p_wd_care (o.p_wd ==: fin.wd))
-    &: (o.p_rd ==: x1.p_rd)
-    &: (o.c_wr ==: x1.c_cmd)
+    n "w_pwr" (o.p_wr ==: p_wr_spec)
+    &: n "w_pcmd" (implies (o.p_wr <>:. 0)
+         ((o.p_op ==: x1.p_op) &: eqm x1.p_fmask o.p_f fin.f &: implies x1.p_wd_care (o.p_wd ==: fin.wd)))
+    &: n "w_prd" (o.p_rd ==: x1.p_rd)
+    &: n "w_c" ((o.c_wr ==: x1.c_cmd)
     &: implies o.c_wr
-         ((o.c_op ==: x1.c_op) &: (o.c_k ==: x1.c_k) &: (o.p_wd ==: x1.c_wd) &: implies x1.c_fld_care (o.c_fld ==: x1.c_fld))
-    &: (pr.pr_replay ==: fin.retry)
-    &: ctx_eq (arch rf) x1.st'
+         ((o.c_op ==: x1.c_op) &: (o.c_k ==: x1.c_k) &: (o.p_wd ==: x1.c_wd) &: implies x1.c_fld_care (o.c_fld ==: x1.c_fld)))
+    &: n "w_replay" (pr.pr_replay ==: fin.retry)
+    &: n "w_ctx" (ctx_eq (arch rf) x1.st')
   in
+  ignore (n "v1" v1, n "word1" word1, n "spec_wd" fin.wd, n "spec_f" fin.f, n "spec_retry" fin.retry);
   (* ---- X+2: registers and stash *)
   let v2 = r v1 in
   let fin2 = S.zip_st (fun a _ -> r a) fin.st_f fin.st_f in
   let word2 = r word1 in
   let r_ok =
-    List.fold2_exn rf fin2.regs ~init:vdd ~f:(fun acc a b -> acc &: (a ==: b))
-    &: (stash_mine ==: fin2.stash_v)
-    &: implies stash_mine (pr.pr_stash_d ==: fin2.stash_d)
+    n "r_regs" (List.fold2_exn rf fin2.regs ~init:vdd ~f:(fun acc a b -> acc &: (a ==: b)))
+    &: n "r_stash" ((stash_mine ==: fin2.stash_v)
+    &: implies stash_mine (pr.pr_stash_d ==: fin2.stash_d))
   in
+  List.iteri fin2.regs ~f:(fun j v -> ignore (n (Printf.sprintf "spec_r%d" j) v, n (Printf.sprintf "rtl_r%d" j) (List.nth_exn rf j)));
+  ignore (n "v2" v2, n "word2" word2);
   (* ghosts *)
   let writes_t = mine_x &: ~:(x.blocked) &: (select word_x 31 26 ==:. B.op_sett |: (select word_x 31 26 ==:. B.op_addt)) in
   g_tr <== r (~:writes_t &: treached);
@@ -290,16 +297,29 @@ let create (i : _ I.t) : _ O.t =
   let after_reset = r vdd in
   let time_ok = implies after_reset (pr.pr_time ==: r pr.pr_time +:. 1) in
   let tr_ok = sel pr.pr_treached ==: treached in
-  let infra = frame &: quiet_w &: quiet_x &: time_ok &: tr_ok &: implies mine_x addr_ok in
+  (* the ghost pc against the RTL's: with nothing of T in D or X, the
+     thread's pc register is its next instruction; a D op of T not from a
+     vector (and nothing of T in X) is it *)
+  let pc_inv =
+    implies (~:mine_d &: ~:mine_x_any) (g_next_eff ==: sel pr.pr_pc)
+    &: implies (mine_d &: ~:mine_x_any &: ~:(pr.pr_fired_d)) (pr.pr_pcd ==: g_next_eff)
+  in
+  ignore
+    ( n "pc_t" (sel pr.pr_pc), n "mine_d" mine_d, n "mine_f" mine_f, n "mine_w" mine_w_any, n "mine_x_any" mine_x_any
+    , n "pcd" pr.pr_pcd, n "fired_d" pr.pr_fired_d, n "after_start" after_start, n "host_start" host_start
+    , n "retry1" (v1 &: fin.retry), n "replay" pr.pr_replay, n "running_t" (sel pr.pr_running) );
+  let infra = n "i_pc" pc_inv &: n "i_frame" frame &: n "i_quiet_w" quiet_w &: n "i_quiet_x" quiet_x &: n "i_time" time_ok &: n "i_tr" tr_ok &: n "i_addr" (implies mine_x addr_ok) in
+  let _infra = frame &: quiet_w &: quiet_x &: time_ok &: tr_ok &: implies mine_x addr_ok in
   (* per class *)
   let ok_cls =
     List.map classes ~f:(fun (_, inc) ->
       implies (mine_x &: inc word_x) x_ok &: implies (v1 &: inc word1) w_ok &: implies (v2 &: inc word2) r_ok)
   in
   (* assumptions *)
-  let busy_t = mine_d |: mine_x_any |: mine_w_any in
+  let busy_t = mine_f |: mine_d |: mine_x_any |: mine_w_any in
   let legal =
     implies (host_start |: host_stop) ~:busy_t
+    &: implies host_start ~:(sel pr.pr_running)
     &: implies mine_x (S.encodable word_x)
     &: implies bi.ch_t_ok (o.ch_push |: o.ch_pop)
   in

@@ -270,7 +270,7 @@ module Make (C : Comb.S) = struct
     let cases =
       (* ALU, R and I *)
       List.map B.alu_ops ~f:(fun f ->
-        let auxv = mux2 ib (zero 16) imm in
+        let auxv = imm (* aux = word 15:0 in both forms (bisa.ml, r4-single) *) in
         let v, fl = D.alu f ~rd:(reg rd) ~a:(reg ra) ~b:(src_val rb) ~aux:auxv st.fl in
         ( is (B.alu_code f)
         , let x = flags fl base in

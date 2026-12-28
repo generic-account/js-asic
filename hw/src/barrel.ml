@@ -457,6 +457,8 @@ type probe =
   ; pr_w_pair : Signal.t
   ; pr_w_data : Signal.t
   ; pr_replay : Signal.t
+  ; pr_pcd : Signal.t
+  ; pr_fired_d : Signal.t
   }
 
 let create_probed (i : _ I.t) : _ O.t * probe =
@@ -1134,6 +1136,8 @@ let create_probed (i : _ I.t) : _ O.t * probe =
     ; pr_w_pair = w_pair
     ; pr_w_data = w_data
     ; pr_replay = replay
+    ; pr_pcd = pcd
+    ; pr_fired_d = fired
     } )
 ;;
 

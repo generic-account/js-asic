@@ -1,0 +1,195 @@
+# The barrel RTL refines ISA A per instruction (hw/src/barrel_isa_props.ml,
+# docs/verification.md layer 1). One task per instruction class (k-induction:
+# prove; the infra task proves the frame / ghost lemmas the classes rely on),
+# plus bmc_<class> bounded runs from reset. Variant C (BARREL_VARIANT=C):
+# barrel_isa_props.v and harness_barrel_isa.sv are written by
+# `make formal-isa` (gen.exe with BARREL_VARIANT=C).
+[tasks]
+infra
+ADD_r
+ADD_i
+ADDC_r
+ADDC_i
+SUB_r
+SUB_i
+SUBC_r
+SUBC_i
+AND_r
+AND_i
+OR_r
+OR_i
+XOR_r
+XOR_i
+ANDN_r
+ANDN_i
+SHL_r
+SHL_i
+SHR_r
+SHR_i
+SAR_r
+SAR_i
+CMP_r
+CMP_i
+CMPC_r
+CMPC_i
+TST_r
+TST_i
+MOV_r
+MOV_i
+SEL_r
+SEL_i
+SET_r
+SET_i
+EXT_r
+EXT_i
+INS_r
+INS_i
+BREV_r
+BREV_i
+PAR_r
+PAR_i
+LDI
+CRC
+LD
+ST
+LDX
+STX
+PUSH
+POP
+CHK
+OUT
+AT
+DRV
+IN
+CIN
+PCFG
+PCFGI
+PCFG_C
+PSTAT
+PSTAT_C
+PABORT
+PABORT_C
+OUTC
+INC
+TIME
+SETT
+ADDT
+RDP
+EVT
+B
+BEQI
+BNEI
+BLTUI
+DBNZ
+JMP
+CALL
+RET
+DONE
+FAIL
+WAIT
+ON
+OFF
+NOP
+UNDEF
+
+[options]
+mode prove
+depth 6
+multiclock off
+
+[engines]
+smtbmc yices
+
+[script]
+ADD_r: read -define CHECK_ADD_r
+ADD_i: read -define CHECK_ADD_i
+ADDC_r: read -define CHECK_ADDC_r
+ADDC_i: read -define CHECK_ADDC_i
+SUB_r: read -define CHECK_SUB_r
+SUB_i: read -define CHECK_SUB_i
+SUBC_r: read -define CHECK_SUBC_r
+SUBC_i: read -define CHECK_SUBC_i
+AND_r: read -define CHECK_AND_r
+AND_i: read -define CHECK_AND_i
+OR_r: read -define CHECK_OR_r
+OR_i: read -define CHECK_OR_i
+XOR_r: read -define CHECK_XOR_r
+XOR_i: read -define CHECK_XOR_i
+ANDN_r: read -define CHECK_ANDN_r
+ANDN_i: read -define CHECK_ANDN_i
+SHL_r: read -define CHECK_SHL_r
+SHL_i: read -define CHECK_SHL_i
+SHR_r: read -define CHECK_SHR_r
+SHR_i: read -define CHECK_SHR_i
+SAR_r: read -define CHECK_SAR_r
+SAR_i: read -define CHECK_SAR_i
+CMP_r: read -define CHECK_CMP_r
+CMP_i: read -define CHECK_CMP_i
+CMPC_r: read -define CHECK_CMPC_r
+CMPC_i: read -define CHECK_CMPC_i
+TST_r: read -define CHECK_TST_r
+TST_i: read -define CHECK_TST_i
+MOV_r: read -define CHECK_MOV_r
+MOV_i: read -define CHECK_MOV_i
+SEL_r: read -define CHECK_SEL_r
+SEL_i: read -define CHECK_SEL_i
+SET_r: read -define CHECK_SET_r
+SET_i: read -define CHECK_SET_i
+EXT_r: read -define CHECK_EXT_r
+EXT_i: read -define CHECK_EXT_i
+INS_r: read -define CHECK_INS_r
+INS_i: read -define CHECK_INS_i
+BREV_r: read -define CHECK_BREV_r
+BREV_i: read -define CHECK_BREV_i
+PAR_r: read -define CHECK_PAR_r
+PAR_i: read -define CHECK_PAR_i
+LDI: read -define CHECK_LDI
+CRC: read -define CHECK_CRC
+LD: read -define CHECK_LD
+ST: read -define CHECK_ST
+LDX: read -define CHECK_LDX
+STX: read -define CHECK_STX
+PUSH: read -define CHECK_PUSH
+POP: read -define CHECK_POP
+CHK: read -define CHECK_CHK
+OUT: read -define CHECK_OUT
+AT: read -define CHECK_AT
+DRV: read -define CHECK_DRV
+IN: read -define CHECK_IN
+CIN: read -define CHECK_CIN
+PCFG: read -define CHECK_PCFG
+PCFGI: read -define CHECK_PCFGI
+PCFG_C: read -define CHECK_PCFG_C
+PSTAT: read -define CHECK_PSTAT
+PSTAT_C: read -define CHECK_PSTAT_C
+PABORT: read -define CHECK_PABORT
+PABORT_C: read -define CHECK_PABORT_C
+OUTC: read -define CHECK_OUTC
+INC: read -define CHECK_INC
+TIME: read -define CHECK_TIME
+SETT: read -define CHECK_SETT
+ADDT: read -define CHECK_ADDT
+RDP: read -define CHECK_RDP
+EVT: read -define CHECK_EVT
+B: read -define CHECK_B
+BEQI: read -define CHECK_BEQI
+BNEI: read -define CHECK_BNEI
+BLTUI: read -define CHECK_BLTUI
+DBNZ: read -define CHECK_DBNZ
+JMP: read -define CHECK_JMP
+CALL: read -define CHECK_CALL
+RET: read -define CHECK_RET
+DONE: read -define CHECK_DONE
+FAIL: read -define CHECK_FAIL
+WAIT: read -define CHECK_WAIT
+ON: read -define CHECK_ON
+OFF: read -define CHECK_OFF
+NOP: read -define CHECK_NOP
+UNDEF: read -define CHECK_UNDEF
+read -formal barrel_isa_props.v
+read -formal harness_barrel_isa.sv
+prep -top harness_barrel_isa
+
+[files]
+barrel_isa_props.v
+harness_barrel_isa.sv
