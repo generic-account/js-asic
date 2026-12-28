@@ -1749,6 +1749,7 @@ let hw_lend : (int * expr) option ref = ref None (* this port's lend (x9 end) en
 let hw_stuff_else : int option ref = ref None (* the stuffed region's ~else_ block (a stuff error: flag mis) *)
 let hw_lend_done = ref false (* the lend stream's exit read the flags (PSTAT) *)
 let item_cont : node list ref = ref [] (* the frame's items after the one being lowered (items) *)
+let hw_line_on = ref false (* the transfer being lowered uses a line feature (only then the branch's early RX item) *)
 (* /r4-usbfs *)
 
 let flags fr = { B.no_flags with tx = fr.oe; keep = fr.keep || not fr.oe; mon = fr.mon && fr.oe; arb = fr.arb && fr.oe }
@@ -3434,7 +3435,7 @@ and item1 st fr ~sending (n : node) =
          (usb's token after its PID): the arm's first RX item queued
          before the test, so it can follow the word in progress (the
          test's ops would make it late); the other arm leaves it running *)
-      (if fr.recv && fr.soft = None && fr.chars = None && fr.hunted = 0 && lanes fr.line = 1 then
+      (if !hw_line_on && fr.recv && fr.soft = None && fr.chars = None && fr.hunted = 0 && lanes fr.line = 1 then
          let rec first (its : node list) =
            match its with
            | [] -> `None
@@ -4992,7 +4993,8 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
       hw_stuff_port := if lf.l_stuff then Some port else None;
       hw_lend := Option.map (fun u -> (port, u)) lf.l_lend;
       item_cont := [];
-      Fun.protect ~finally:(fun () -> hw_stuff_port := None; hw_lend := None) @@ fun () ->
+      hw_line_on := lf.l_ext <> [] || lf.l_mode <> 0;
+      Fun.protect ~finally:(fun () -> hw_stuff_port := None; hw_lend := None; hw_line_on := false) @@ fun () ->
       (* /r4-usbfs *)
       items st fr ~sending:(not recv) its;
       co_byrx := false (* r3-c *);
