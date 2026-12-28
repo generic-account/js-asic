@@ -2752,6 +2752,16 @@ let wake_next : int option ref = ref None
 (* /r3-b2 *)
 
 (* the frame's leaf for a ~else_: run the steps (they end in fail/goto) *)
+(* r4-usbfs: a receive's consecutive plain fields that fit one port word
+   (usb's ADDR and ENDP: 7 + 4 bits), read as one (one RX item, LSB first:
+   the first field the low bits); in a transfer with line features *)
+let coalesce_run (l : node list) =
+  let rec go acc n = function
+    | Field { x = { e = Reg (_, _, id); width; _ }; bits = None; into = None } :: rest when width <= 16 && n + width <= 16 -> go ((id, width) :: acc) (n + width) rest
+    | rest -> (List.rev acc, n, rest)
+  in
+  match go [] 0 l with (_ :: _ :: _ as fs), n, rest -> Some (fs, n, rest) | _ -> None
+
 let rec items st fr ~sending (l : node list) =
   (* a run of branches on consecutive bits of one word with the same arms
      (NEC's 32 data bits): one loop over a shifted copy *)
@@ -2814,6 +2824,27 @@ let rec items st fr ~sending (l : node list) =
   in
   let rec go = function
     | [] -> ()
+    (* r4-usbfs *)
+    | l when !hw_line_on && (not sending) && fr.recv && fr.lsb && fr.soft = None && fr.chars = None && fr.hunted = 0 && lanes fr.line = 1 && coalesce_run l <> None ->
+        let fs, n, rest = Option.get (coalesce_run l) in
+        flush_pending st fr;
+        flush_skip st fr;
+        with_cat st "frame fields (receive)" (fun () ->
+            let r = get_word st fr n in
+            crc_feed st fr r n;
+            ignore
+              (List.fold_left
+                 (fun off (id, w) ->
+                   let t = alloc st in
+                   ext st t r off w;
+                   store_word st id 0 (Wr (t, true));
+                   release st t;
+                   sflag_update st id;
+                   off + w)
+                 0 fs);
+            release st r);
+        go rest
+    (* /r4-usbfs *)
     | n :: rest when early n rest <> None ->
         let c, a, b, rest = Option.get (early n rest) in
         early_branch (c, a, b);
@@ -3440,6 +3471,7 @@ and item1 st fr ~sending (n : node) =
            match its with
            | [] -> `None
            | (Crc { over; _ } | Monitored { over; _ }) :: rest -> (match first over with `None -> first rest | r -> r)
+           | l when coalesce_run l <> None -> (match coalesce_run l with Some (_, n, _) -> `Read n | None -> `Other)
            | (Field { x = e; bits = None; into = None; _ } | Reserved e | Expect (e, _)) :: _ -> `Read (min 16 e.width)
            | (Assign _ | Push _ | Goto _ | Fail _) :: rest -> first rest
            | _ -> `Other
