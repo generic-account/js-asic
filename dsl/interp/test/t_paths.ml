@@ -226,6 +226,13 @@ module P = struct
     [ drive s_cs low; hold (cycles 10); send slow_spi [ field b ~into:rb ]; hold (cycles 10); drive s_cs released; hold (cycles 10) ]
 
   let%process spi_exchanger = [ exchange ]
+
+  (* ---- r4-h3fix: a transfer on another port after a send ---- *)
+  let%pin aout = output and bin = input
+  let a_line = line ~tx:aout ~idle:low (Timing.period ~sample:(cycles 399) (cycles 400))
+  let b_line = line ~rx:bin ~bit_order:Lsb_first (Timing.period (cycles 20))
+  let%transaction after_send = [ send a_line [ reserved vdd ]; receive b_line [ field r ]; push got r ]
+  let%process after_sender = [ after_send ]
 end
 
 (* ---------------- Manchester ---------------- *)
@@ -560,6 +567,25 @@ let stop_bit () =
   run bn 800;
   check_eq "rx_data" show_hexes [ 0x102; 0x033 ] (drain c "receiver" "rx_data")
 
+(* ---------------- after a send ---------------- *)
+
+(* r4-h3fix: the steps after a send start after its last bit's read
+   (proto.mli, End), on any port. aout is high for one 400-cycle bit (S =
+   0: wire 1 .. 400, read at 399); the receive on bin starts fresh at 400
+   and reads bit k at 410 + 20k (the wire 2 cycles before). bin is low
+   until 300, then high: all 8 bits read 1. A receive started before the
+   send's end (the RTL once: as the send's item was queued) reads 0s. *)
+let after_send () =
+  print_endline "after a send: a receive on another pin starts at its end";
+  let p = program "after_send" [ place P.after_sender P.[ aout => uo 0; bin => ui 0 ] ] in
+  let bn = bench [ p ] [ ("a", [ (0, uo 0) ]); ("b", [ (0, ui 0) ]) ] in
+  let c = chip bn 0 in
+  drive bn "b" (fun cy -> if cy >= 300 then high_ else low_);
+  I.start c "after_sender" "after_send";
+  run bn 700;
+  check_eq "a edges" show_edges [ (1, true); (401, false) ] (edges bn "a");
+  check_eq "got (read after the send)" show_hexes [ 0xFF ] (drain c "after_sender" "got")
+
 (* ---------------- push-pull conflict ---------------- *)
 
 (* pp_a drives high from 1 (wire 2), releases at 102 (wire 103); pp_b
@@ -750,4 +776,4 @@ let tests =
     ("send_into", send_into); ("stuffing", stuffing);
     ("stop_bit", stop_bit); ("push_pull", push_pull); ("frame_buffer", frame_buffer); ("timers", timers); ("long_stable", long_stable);
     ("spi_mode1", spi_mode1); ("manchester", manchester); ("lanes", lanes);
-    ("od_fall", od_fall) ]
+    ("od_fall", od_fall); ("after_send", after_send) ]

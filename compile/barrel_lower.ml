@@ -4663,6 +4663,23 @@ let hand_over st port ~continuing =
         peers
   | _ -> ()
 
+(* r4-h3fix: the steps after a send start after its last bit's read
+   (proto.mli, End), but the thread goes on once the send's last item is
+   queued, up to two items before that. A fresh transfer on another port,
+   or a drive of another pin, right after a send (only a run between) so
+   waits for the send's port to go idle (PCFG to no register), once per
+   send: its first edge then comes after the send's end, not during it
+   (the port's last phase after the read, b, late: SNES's latch, b = 1). *)
+let send_waited : xfer option ref = ref None
+
+let wait_send_end st ~port ~cport =
+  match (st.last_line, st.last_port) with
+  | Some (_, x0), Some p0 when (not x0.x_recv) && p0 <> port && Some p0 <> cport && not (match !send_waited with Some x -> x == x0 | None -> false) ->
+      send_waited := Some x0;
+      emit st (Pcfg { p = p0; reg = 3; sub = Pm.x_wait; b = R 0 })
+  | _ -> ()
+(* /r4-h3fix *)
+
 let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : node list) =
   let mode, p, sample = line_mode line in
   let continuing = match st.last_line with Some (l, x) when T.same_line l line && x.x_mode = mode -> Some x | _ -> None in
@@ -4714,6 +4731,9 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
       (* /r3-a *)
       (* after the new port's own configuration, which the peer's tail overlaps *)
       hand_over st port ~continuing:(continuing <> None);
+      (* r4-h3fix: a fresh transfer on another port starts after the send before it *)
+      if continuing = None then wait_send_end st ~port ~cport;
+      (* /r4-h3fix *)
       let ckr =
         match cconf with
         | Some (_, w) ->
@@ -5373,6 +5393,7 @@ and step1 st (n : node) =
   | Drive (p, lvl) ->
       let pn = pin_no st p in
       stop_rx st pn;
+      wait_send_end st ~port:pn ~cport:None (* r4-h3fix *);
       emit st (Drv { p = pn; level = level_code lvl })
   | Assign (d, x) -> assign st d x
   | Hold t ->

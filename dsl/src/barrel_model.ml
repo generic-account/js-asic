@@ -1418,6 +1418,19 @@ let no_held (line : line) (its : node list) =
   | _ -> plain its
 (* /r3-a *)
 
+(* r4-h3fix: a fresh transfer on another port, or a drive of another
+   pin, right after a send waits for the send's end (one PCFG; once per
+   send, barrel_lower wait_send_end): its op, counted here *)
+let send_waited : xfer option ref = ref None
+
+let after_send st jport =
+  match st.last with
+  | Some (_, x0) when (not x0.recv) && x0.jport >= 0 && x0.jport <> jport && not (match !send_waited with Some x -> x == x0 | None -> false) ->
+      send_waited := Some x0;
+      1
+  | _ -> 0
+(* /r4-h3fix *)
+
 let transfer st (line : line) ~recv (hunt : hunt option) (its : node list) =
   (* a port phase must fit 4095 counts of the coarsest tick (256 cycles) *)
   let consts = List.filter_map (function Cycles n -> Some n | Cycles_of _ -> None) (timing_times line.timing) in
@@ -1447,6 +1460,9 @@ let transfer st (line : line) ~recv (hunt : hunt option) (its : node list) =
         let rt = if known && List.mem (jport, key) st.pinned_rt then [] else rt in
         (* /r3-a *)
         let setup = 1 + (if known then 0 else 5) + (if clocked then 5 else 0) + (5 * List.length rt) in
+        (* r4-h3fix: after a send on another port, a wait for its end (barrel_lower wait_send_end) *)
+        let setup = let w = after_send st jport in st.words <- st.words + w; setup + w in
+        (* /r4-h3fix *)
         let x =
           { x_name = st.name; x_line = line; mode; p; sample; recv; segs; trace = []; flush = 0; jport; setup; setup_idle = (not known) || rt <> [] || clocked;
             split_first =
@@ -1638,6 +1654,7 @@ and step st (n : node) =
   | Receive (line, h, its) -> transfer st line ~recv:true h its
   | Drive (p, _) ->
       add_port st p;
+      op st (after_send st p.pin_id) (* r4-h3fix *);
       (* r3-a: a DRV: an item of the pin after it waits until it is current *)
       st.pend <- List.map (fun (s, g) -> (s, Jdrv p.pin_id :: g)) st.pend;
       (* /r3-a *)

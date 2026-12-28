@@ -167,6 +167,12 @@ let compile_instance board (inst : Ir.instance) =
 
 let compile_program board (p : Ir.program) = List.map (compile_instance board) p.instances
 
+(* r4-h3fix: the checker's words over the SRAM: the compiled count *)
+let () =
+  Protodsl.Proto.Barrel.compiled_words :=
+    Some (fun inst -> match compile_instance "checker" inst with { error = None; a_words; _ } -> Some a_words | _ -> None | exception _ -> None)
+(* /r4-h3fix *)
+
 (* ---------------- Fit ---------------- *)
 
 let ports i = match i.lowered with Some r -> r.ports | None -> 0
