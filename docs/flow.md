@@ -3,7 +3,7 @@
 One command takes every DSL board down to a simulated, synthesized barrel
 chip. The rule: **at any commit where `make rev` ends with "a revision can
 be cut", we can tape out that commit.** Layout is a separate step
-(`make pnr`, below).
+(`make gen` writes its inputs to `src/`, below).
 
 ```
 make rev                      # everything: about 20-30 min on 8 CPUs
@@ -32,9 +32,9 @@ Output goes to `_build/rev/`. The page to read is `summary.md`.
 | check | the checker with the barrel target, one executable per board. A process's checks raise when it is declared, so one board's failure cannot hide another's. | `tools/rev/check.sh` | `check.txt` |
 | image | the barrel back end (ISA A) for every board, then the image builder for every board and every combo, with the fit check. Also the interfaces' self-test. | `jsc -target barrel-a -emit DIR`, `test_trace` | `images/`, `jsc.txt`, `interfaces.txt` |
 | e2e | every board test of `dsl/interp/test` runs against the RTL chip, one process per test (section 3) | `tools/rev/e2e.sh` | `e2e/e2e.txt`, `e2e/<test>.log` |
-| formal | `gen --top barrel` writes the props, then `make formal` (11 SBY proofs) | sby | `formal.log` |
+| formal | `gen` writes the props, then `make formal` (5 SBY proofs: barrel, bchan, cond, host_spi, tport) | sby | `formal.log` |
 | synth | bchip: cell area (yosys, abc area script), longest path to a flop (OpenSTA, typ corner, 60 MHz) | `hw/barrel_area.sh` | `area.txt` |
-| src | the LibreLane inputs for the barrel top: the generated Verilog, `config_barrel.json` as `config.json`, macro blackboxes, PDN script, cell excludes, `pinout_barrel.yaml` | `gen --top barrel` | `src/` |
+| src | the LibreLane inputs for the barrel top: the generated Verilog, `src/config.json`, macro blackboxes, PDN script, cell excludes (what `make gen` writes to the committed `src/`) | `gen` | `src/` |
 | summary | one page: per board the checker, words, data, slots, image fit, e2e result and first divergence; the combos; the chip's area, utilisation and path; formal; the verdict | `tools/rev/summary.py` | `summary.md` |
 
 Every step runs even if an earlier one failed. The verdict says a
@@ -141,7 +141,7 @@ The comparator takes the interpreter as the reference.
 `e2e/interp.ml` implements the interpreter's interface (`Interp`) over
 two sides: the interpreter itself, and one RTL chip per bench chip
 (`e2e/rtl.ml`). The board tests of `dsl/interp/test` are copied in with
-`Protointerp.Interp` replaced, as `cosim/` does for the old engine.
+`Protointerp.Interp` replaced.
 
 - The interpreter answers every call and drives the bench. The RTL
   therefore sees the reference world (open loop), and the peers on other
@@ -326,7 +326,7 @@ SRAMs, 71.8% core use, longest path 8.69 ns.
    `tools/rev/check.sh` (one `fo_board` line). Add the file to the copy
    lists:
    - `compile/bin/dune`, `compile/test/dune`, `xcheck/dune`,
-     `cosim/test/dune`, `e2e/test/dune`;
+     `e2e/test/dune`;
    - `BOARDS_FO` in `tools/obuild.sh`;
    - `dsl/fanout/run.ml`.
 3. Write its board test in `dsl/interp/test/t_*.ml` against a partner:
@@ -345,16 +345,15 @@ SRAMs, 71.8% core use, longest path 8.69 ns.
    "(with uncommitted changes)" if any).
 2. The verdict must read "a revision can be cut at this commit". Archive
    `_build/rev/summary.md` and `_build/rev/images/` with the tag.
-3. `make pnr`:
-   - writes the barrel top to `src/` (`make gen-barrel`) and copies
-     `src/config_barrel.json` over `src/config.json`;
-   - copy `src/pinout_barrel.yaml` into `info.yaml`'s pinout by hand;
-   - commit and push. `.github/workflows/gds.yaml` (tt-gds-action) runs
-     LibreLane, about 70 Actions minutes.
+3. `make gen`:
+   - writes the barrel top to `src/` (its LibreLane config is
+     `src/config.json`), `info.yaml`'s pinout (`Bchip.pinout`) and the
+     cocotb smoke test's stimulus `test/smoke.txt`; CI fails if these
+     differ from what is committed;
+   - commit and push. `.github/workflows/gds.yaml` (tt-gds-action,
+     workflow_dispatch only) runs LibreLane, about 70 Actions minutes.
 
    The same inputs, unstaged, are in `_build/rev/src/`.
 4. Check the GDS run: precheck, gate-level test, timing. Then tag the
    commit.
 
-`make pnr` replaces the engine top in `src/`. `make gen` brings the
-engine top back.

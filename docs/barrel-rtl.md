@@ -1,9 +1,9 @@
 # Barrel engine RTL (hw/src/barrel.ml, bchip.ml)
 
-The product version of docs/studies/barrel-study.md, grown from
-proto/barrel/. Build the chip with `make gen-barrel` (the default
-`make gen` still emits the std engine). Its LibreLane config is
-`src/config_barrel.json`.
+The product version of docs/studies/barrel-study.md, grown from its
+measurement prototype (proto/barrel/, since deleted). `make gen` writes
+the chip to `src/` as the TT top; its LibreLane config is
+`src/config.json`.
 
 ## Files
 
@@ -17,7 +17,7 @@ proto/barrel/. Build the chip with `make gen-barrel` (the default
 | hw/src/barrel_props.ml, bchan_props.ml | SBY properties (formal/barrel.sby, formal/bchan.sby) |
 | hw/test/test_barrel.ml | chip tests over the SPI pins (port tests: UART, Manchester, SPI target, replay) |
 | hw/bin/barrel_blocks.ml, hw/barrel_area.sh | area / timing measurement |
-| src/config_barrel.json, src/*.bb.v, src/synth_exclude_cmos5l.cells, src/pdn_cfg.tcl | LibreLane inputs |
+| src/config.json, src/*.bb.v, src/synth_exclude_cmos5l.cells, src/pdn_cfg.tcl | LibreLane inputs |
 
 ## Slots and hazards
 
@@ -109,7 +109,7 @@ next slot-0 cycle (barrel.sby).
 
 Host program writes take a cycle with no issue.
 
-Placement (config_barrel.json): prog_sram is at (297.6, 359.1) and
+Placement (src/config.json): prog_sram is at (297.6, 359.1) and
 data_sram at (1308.48, 309.96), both N. data_sram's halo reaches the
 right core edge. In the OpenROAD floorplan check with the real ports,
 core utilisation is 59.6% (cells + macros), pdngen with src/pdn_cfg.tcl

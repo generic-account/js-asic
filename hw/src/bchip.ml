@@ -1,4 +1,4 @@
-(* The barrel chip (Tiny Tapeout top, same pins as top.ml): the barrel
+(* The barrel chip (the Tiny Tapeout top, [name]): the barrel
    engine (barrel.ml), its program SRAM, the data SRAM with the channels'
    ring buffers (bchan.ml), one timed port per pin (tport.ml), and the
    host SPI (host_spi.ml) on the reg bus.
@@ -15,7 +15,8 @@
                 for the threads and never delays them.
 
    Pins (TT):
-     ui[5] SPI sclk, ui[6] mosi, ui[7] cs_n; uo[7] miso (as top.ml).
+     ui[5] SPI sclk, ui[6] mosi, ui[7] cs_n; uo[7] miso (always driven:
+     uo has no enable; [sclk_pin] .. [miso_pin] below).
      ports 0..7    uio[0..7]   (in, out, oe; port 0 the qspi leader,
                                driving uio[1..3] while its lanes drive)
      ports 8..14   uo[0..6]    (out; the port reads back its own output)
@@ -81,10 +82,33 @@ open! Base
 open Hardcaml
 open Signal
 
-let name = Top.name
+let name = "tt_um_generic_account_js_asic"
 
-module I = Top.I
-module O = Top.O
+module I = struct
+  type 'a t =
+    { ui_in : 'a [@bits 8]
+    ; uio_in : 'a [@bits 8]
+    ; ena : 'a
+    ; clk : 'a
+    ; rst_n : 'a
+    }
+  [@@deriving hardcaml]
+end
+
+module O = struct
+  type 'a t =
+    { uo_out : 'a [@bits 8]
+    ; uio_out : 'a [@bits 8]
+    ; uio_oe : 'a [@bits 8]
+    }
+  [@@deriving hardcaml]
+end
+
+(* The host SPI pins (ui bits, uo bit). *)
+let sclk_pin = 5
+let mosi_pin = 6
+let cs_n_pin = 7
+let miso_pin = 7
 
 let ports = Barrel.ports
 let prog_words = 1 lsl Barrel.prog_abits
@@ -137,12 +161,12 @@ let cls_name = function
 ;;
 
 (* The pin plan of the TT top, pad by pad (info.yaml's pinout keys): what
-   gen.ml writes next to the Verilog (pinout_barrel.yaml). *)
+   gen.ml --info writes into info.yaml (make gen). *)
 let pinout () =
   let port p = Printf.sprintf "port %d (%s)" p (match cls_of p with Ui -> "in" | Uo -> "out" | Uio -> "in/out" | Lead -> "in/out, qspi lead") in
   List.init 8 ~f:(fun k ->
-    Printf.sprintf "ui[%d]" k, if k = Top.sclk_pin then "SPI SCLK" else if k = Top.mosi_pin then "SPI MOSI" else if k = Top.cs_n_pin then "SPI CS_N" else port (15 + k))
-  @ List.init 8 ~f:(fun k -> Printf.sprintf "uo[%d]" k, if k = Top.miso_pin then "SPI MISO" else port (8 + k))
+    Printf.sprintf "ui[%d]" k, if k = sclk_pin then "SPI SCLK" else if k = mosi_pin then "SPI MOSI" else if k = cs_n_pin then "SPI CS_N" else port (15 + k))
+  @ List.init 8 ~f:(fun k -> Printf.sprintf "uo[%d]" k, if k = miso_pin then "SPI MISO" else port (8 + k))
   @ List.init 8 ~f:(fun k -> Printf.sprintf "uio[%d]" k, port k)
 ;;
 
@@ -294,9 +318,9 @@ let create (i : _ I.t) : _ O.t =
       ~reset
       { Host_spi.I.clock
       ; clear = gnd
-      ; sclk = bit i.ui_in Top.sclk_pin
-      ; cs_n = bit i.ui_in Top.cs_n_pin
-      ; mosi = bit i.ui_in Top.mosi_pin
+      ; sclk = bit i.ui_in sclk_pin
+      ; cs_n = bit i.ui_in cs_n_pin
+      ; mosi = bit i.ui_in mosi_pin
       ; slave = { rdata }
       }
   in

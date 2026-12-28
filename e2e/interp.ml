@@ -1,7 +1,7 @@
 (* The reference interpreter's interface (dsl/interp/interp.mli) over the
    interpreter and the barrel chip's RTL (rtl.ml), for the interpreter's
    board tests (dsl/interp/test, copied in with Protointerp's Interp
-   replaced by this one, as cosim/ does for the engine chip).
+   replaced by this one).
 
    Every call goes to the interpreter, whose answer is returned (it is the
    reference and drives the bench); the same call is queued for the RTL's
