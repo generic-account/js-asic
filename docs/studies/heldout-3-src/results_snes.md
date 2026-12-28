@@ -12,7 +12,7 @@ Engine needs: host rf_words 3, 1 stable (20 bits), 2 lines, 6 program words; pad
 
 Bench (interpreter, both checkers): (1) the reader against a behavioural 4021 pad (written in the bench): 4 polls read 0019, 0A81, 0FFF, 0000; (2) reader against the chip's pad, the host pushing states between polls: 0019, 0A81, 0A81 (pad keeps its last state), 0F00. Every poll: latch high 720 cycles (12 us), first clock fall 360 after the latch fall, 16 falls 720 apart, low 360; poll period 1 000 003 cycles (16.667 ms + 50 ns); every DATA change within 10 cycles of a clock rise or the latch fall. PASS (0 failures).
 
-e2e (RTL): see the hand-back (long run: 6.7 M interpreter cycles, the RTL compared over its first 400 000).
+e2e (RTL): a first run, on the drive/hold latch (before the 1-bit-frame latch), 400 000-cycle cap: FAIL `uo0 #0 (cycle 103): want 1 at 103 (first change within 64 cycles), got 1 at 290`: in bench (2) (pad started, 100 cycles, then the host's poll started) the RTL's first latch rise is 187 cycles after the interpreter's; bench (1) (host started at 0) failed only on `host pop snes_host.pads #1: want a81, got nothing` (the cap: the 2nd poll is at 1 M cycles). Not chased. A rerun on the final source with E2E_MAX_CYCLES=1100000 was still running at hand-back.
 
 ## Gaps
 

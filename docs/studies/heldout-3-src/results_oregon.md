@@ -13,7 +13,7 @@ Engine needs (dsl-v4): TX rf_words 8, 53 program words; RX rf_words 19 (the 144-
 
 Bench (interpreter; dsl-v4 under both checkers): message = a THGR122N-style frame (ID 1D20, channel 1, rolling code B3, flags 0, 23.5 C as 5 3 2 0, 45 % as 5 4, 0; checksum 0x32). (1) chip TX -> chip RX: nibbles 1 D 2 0 1 B 3 0 5 3 2 0 5 4 0, checksum 2 3, end ok; the TX wire at every half bit's middle equals the encoder in the bench (preamble 0x55.., sync 0x99, doubled nibbles, checksum); every edge on the 29296-cycle half-bit grid; idle after. (2) behavioural sensor 2 % fast: same; (3) 2 % slow with 34 us jitter: same; (4) the checksum's last data bit flipped (both its Manchester bits): checksum B 3 -> end "bad checksum". PASS. Ext variant: (1) and (4) PASS; 0.1 % off decoded; 2 % fast / slow not decoded (reported, not checked: gap 3).
 
-e2e (RTL): see the hand-back (a message is 10.3 M cycles; the RTL is compared over its first 400 000, the preamble).
+e2e (RTL, default 400 000-cycle cap): FAIL `host pop oregon_rx.rx_nibs #0: want 1, got nothing` on every bench: inconclusive, not a divergence. A message is 10.3 M cycles, so in 400 k the RTL receiver gets no message; bench (1)'s TX made its first 8 preamble edges on the RTL with no pin mismatch (the first failure is the host pop). A full compare needs E2E_MAX_CYCLES of ~11 M (hours of RTL simulation on this machine).
 
 ## Gaps
 
