@@ -14,7 +14,7 @@ No lang-ext variant: lang-ext's `crc_acc` is fed in wire order too (G-CRCORDER s
 
 Bench (interpreter, two-pin variant, 0 failures): RC frame `EE 18 16 <22 bytes> <crc>` -> the 22 payload bytes and `16 @ crc` to the host, the host's CRC check passes; the answer `EA 0C 14 <10 bytes LINK_STATISTICS> <crc>` on the wire, starting 19.98 us after the RC frame's last stop bit, ending 353.6 us after it (well inside the 4 ms period); no answer queued: silence, No_reply; another type (2D) to EE: payload to the host, silence; a frame to C8: ignored; the next RC frame gets the queued answer.
 
-e2e (barrel RTL): see below (`e2e crsf`).
+e2e (barrel RTL, E2E_MAX_CYCLES=300000): FAIL host pop crsf_module.frames #1: want 16b6 (type @ CRC), got nothing [RTL: 69 pin changes, 62 host results]; the payload pops before it match, so the first divergence is the `push frames (typ @: b)` after the receive (a 16-bit concatenation of two byte vars) missing on the RTL (not chased).
 
 Gaps:
 - **G-CRCORDER** (language / CRC unit): `crc` takes a frame's bits in wire order; CRSF's CRC-8/DVB-S2 (poly D5) is MSB first over each byte's value while the UART sends LSB first, so the unit cannot compute it. In software (9 steps a byte) the per-byte receive is late at 420k on both targets. Workaround: the host checks the received CRC and supplies the answer's CRC. Smallest fix: a `crc ~order:Msb_first` (per-byte bit reflection of the CRC unit's input, i.e. a reflect-in flag: a mux on the unit's input bit by bit index; the CRC unit config gains one bit). lang-ext: no (`crc_acc` is wire order; a table + `loop` could do it only after the frame, from vars).

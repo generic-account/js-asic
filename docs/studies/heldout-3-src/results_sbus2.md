@@ -11,7 +11,7 @@ No public Futaba spec: the slot numbers (2000 us, 660 us, the ID table, end byte
 
 Bench (interpreter, both 0 failures): end 04 -> slot 3 answers `C3 12 34`, parity good, back to back (3 x 120 us), first start bit 3980.8 us after the frame's end (dsl-v4: +48 cycles, the run before the hold; ext: +4); end 14 -> slot 13 (`B3 BE EF`) at 5300 us; end 24 and a plain S.BUS end 00: silence; a new value from the host FIFO is used in the next slot; events Frame/Answered/Bad_end as expected.
 
-e2e (barrel RTL): see below (`e2e sbus2`).
+e2e (barrel RTL, E2E_MAX_CYCLES=600000): FAIL fault #0 (cycle 120916): port 15 (ui0) overrun, 0 pin changes: the RTL's rx port overruns on the frame's first character (the raw receive started by `wait (rises sb_rx)`), so the sensor never syncs. The barrel checker passed it: a checker/RTL mismatch for an edge-started raw receive at 600 cycles a bit (not chased).
 
 Gaps:
 - **G-INV** (language/port): no inverted line: S.BUS idles low with a high start bit, so `chars` (start = fall) cannot be used. Workaround: raw NRZ frames on an idle-low line, `wait (rises rx)` before each receive, data/parity inverted in expressions, parity in software (a reduce per byte). Smallest fix: `line ~inverted` (a per-port tx/rx XOR, 2 flops a port, or a compiler mapping). lang-ext closes it (`line ~inverted:true`; hardware ask 9 or the compiler fallback).
