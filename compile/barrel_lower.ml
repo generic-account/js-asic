@@ -1749,7 +1749,24 @@ let hw_lend : (int * expr) option ref = ref None (* this port's lend (x9 end) en
 let hw_stuff_else : int option ref = ref None (* the stuffed region's ~else_ block (a stuff error: flag mis) *)
 let hw_lend_done = ref false (* the lend stream's exit read the flags (PSTAT) *)
 let item_cont : node list ref = ref [] (* the frame's items after the one being lowered (items) *)
+(* a CRC's check bits read with its last fields (a lend line: the read
+   is waiting when they come, before the EOP's lend; feed and stores
+   after it): the CRC's [over], its bits, the register read *)
+let crc_tail : (node list * int * int option ref) option ref = ref None
 let hw_line_on = ref false (* the transfer being lowered uses a line feature (only then the branch's early RX item) *)
+
+(* The EOP latch: on a line whose receives end on a lend net (USB's
+   se0_seen), the port's flag lost (an RX word ended on the net) records
+   the EOP while the program is still on the frame's last fields. A wait
+   for that net reads it (and the flags a receive's end PSTAT took, kept
+   in a page word): a wait reached after the net was true and is again
+   false (an op's issue latency against a 2-bit SE0) goes on at once,
+   where the reference (no issue latency) waits from before it. *)
+let eop_latch : (int * expr) option ref = ref None
+let latch_id p = -1000 - p
+
+(* a receive's end PSTAT: its flags, kept for the wait *)
+let latch_save st p t = match !eop_latch with Some (q, _) when q = p -> store_word st (latch_id p) 0 (Wr (t, false)) | _ -> ()
 (* /r4-usbfs *)
 
 let flags fr = { B.no_flags with tx = fr.oe; keep = fr.keep || not fr.oe; mon = fr.mon && fr.oe; arb = fr.arb && fr.oe }
@@ -2831,6 +2848,9 @@ let rec items st fr ~sending (l : node list) =
         flush_skip st fr;
         with_cat st "frame fields (receive)" (fun () ->
             let r = get_word st fr n in
+            (match !crc_tail with
+            | Some (over, nb, cell) when over == l && rest = [] -> cell := Some (get_word st fr nb)
+            | _ -> ());
             crc_feed st fr r n;
             ignore
               (List.fold_left
@@ -3272,7 +3292,10 @@ and item1 st fr ~sending (n : node) =
         let cr = rd in
         fr.crcs <- (cr, pi, wide) :: fr.crcs;
         let counted = List.exists (function Stream { count = Some _; _ } -> true | _ -> false) over in
-        items st fr ~sending over;
+        let cell = ref None in
+        let saved_tail = !crc_tail in
+        crc_tail := (if (not sending) && (not wide) && (not counted) && fr.lsb && !hw_line_on && (match !eop_latch with Some (p, _) -> p = fr.port | None -> false) then Some (over, width, cell) else None);
+        Fun.protect ~finally:(fun () -> crc_tail := saved_tail) (fun () -> items st fr ~sending over);
         fr.crcs <- List.filter (fun (r, _, _) -> r <> cr) fr.crcs;
         flush_pending st fr;
         (if sh > 0 then
@@ -3316,7 +3339,7 @@ and item1 st fr ~sending (n : node) =
           List.iteri
             (fun k r ->
               let nb = wbits k in
-              let g = get_word st fr nb in
+              let g = match !cell with Some g -> g | None -> get_word st fr nb in
               if fr.lsb then alux st BREV g g (R 0) (nb - 1);
               if xo k <> 0 then alu st XOR r r (I (xo k));
               alu st (if k = 0 then CMP else CMPC) 0 g (R r);
@@ -3345,6 +3368,7 @@ and item1 st fr ~sending (n : node) =
           flush_skip st fr;
           let t = alloc st in
           emit st (Pstat { r = t; p = fr.port });
+          latch_save st fr.port t;
           (* C := bit 2 (mis) *)
           alu st SHR t t (I 3);
           emit st (B { cc = C; target = l });
@@ -3631,6 +3655,7 @@ and stream st fr ~sending (s : node) =
             let r = !held in
             let t = alloc st and t2 = alloc st in
             emit st (Pstat { r = t; p = fr.port });
+            latch_save st fr.port t;
             (match !hw_stuff_else with
             | Some l ->
                 alu st SHR t2 t (I 3);
@@ -4803,9 +4828,9 @@ let rec plain_items (its : node list) =
       | _ -> true)
     its
 
-type lfeat = { l_mode : int; l_ext : (int * int) list; l_nrzi : bool; l_stuff : bool; l_lend : expr option }
+type lfeat = { l_mode : int; l_ext : (int * int) list; l_nrzi : bool; l_stuff : bool; l_lend : expr option; l_eop : expr option (* a receive's port ends words on this net (lend) *) }
 
-let no_lfeat = { l_mode = 0; l_ext = []; l_nrzi = false; l_stuff = false; l_lend = None }
+let no_lfeat = { l_mode = 0; l_ext = []; l_nrzi = false; l_stuff = false; l_lend = None; l_eop = None }
 
 (* the transfers on a line: (receive, hunt, items) *)
 let line_uses st (line : line) =
@@ -4911,6 +4936,7 @@ let line_feats st (line : line) ~recv ~continuing its port =
     l_nrzi = nrzi;
     l_stuff = stuff <> None;
     l_lend;
+    l_eop = (match lend with Some (u, _) when recv -> Some u | _ -> None);
   }
 (* /r4-usbfs *)
 
@@ -5020,7 +5046,8 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
       if recv && (lf.l_stuff || lf.l_lend <> None) && continuing = None then (
         let t = alloc st in
         emit st (Pstat { r = t; p = port });
-        release st t);
+        release st t;
+        match lf.l_eop with Some u -> eop_latch := Some (port, u) | None -> ());
       (* /r4-usbfs *)
       let nrzi =
         if line.coding = Nrzi && not lf.l_nrzi then (
@@ -5044,6 +5071,9 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
           rxn = (if recv && (continuing <> None || armed_here (* r3-a *)) then List.assoc_opt port st.rxq else None); keep = false; seg0 = 0 (* r3-de *) }
       in
       (match hunt_ with Some h when recv && continuing = None -> if hw_hunt then hunt_hw st fr h ~p ~next_read:(next_read_after hits h.pattern.width) else hunt st fr h | _ -> ());
+      (* r4-usbfs: a new frame: an EOP flagged before it is another's (after
+         the hunt's items: they are due by the SYNC's end) *)
+      (match lf.l_eop with Some _ when recv && continuing = None -> store_word st (latch_id port) 0 (Wi 0) | _ -> ());
       (* r3-de: a fresh receive with resync starts at once, its first bit
          from the step (proto.mli Grid; the interpreter's c_seen = now): the
          port's rsy would hold an RX word from idle for the next edge (hard
@@ -5816,6 +5846,26 @@ and step1 st (n : node) =
       let t0 = match el with Some _ -> let r = alloc st in emit st (Time { rd = r }); Some r | None -> None in
       let srcs = match c.e with Const "1" -> [ (if t = None then B.src_always else B.src_none) ] | _ -> wait_srcs st c in
       let src = match srcs with [ s ] -> s | _ when t = None -> B.src_none | _ -> unsupported "barrel: a wait with a timeout on a condition and a channel (a WAIT has 2 sources)" in
+      (* r4-usbfs: the EOP latch (eop_latch) *)
+      let latched =
+        match !eop_latch with
+        | Some (p, u) when u == c || (try u = c with Invalid_argument _ -> false) ->
+            let seen = label st in
+            with_cat st "line end (lend)" (fun () ->
+                let w = load_word st (latch_id p) 0 in
+                let s, _ = reg_of st w in
+                let f = alloc st in
+                emit st (Pstat { r = f; p });
+                alu st OR f f (R s);
+                release_w st w;
+                (* C := bit 3 (lost) *)
+                alu st SHR f f (I 4);
+                release st f;
+                emit st (B { cc = C; target = seen }));
+            Some (p, seen)
+        | _ -> None
+      in
+      (* /r4-usbfs *)
       (* the condition jumps to ok; a timeout falls through to the else *)
       let ok = label st in
       (match t with
@@ -5836,6 +5886,16 @@ and step1 st (n : node) =
             emit st (Wait { src0 = B.src_t; src1 = src; target = ok })));
       if t <> None && else_ <> [] then fork st (fun () -> steps st else_) (fun () -> ());
       place st ok;
+      (match latched with
+      | Some (p, seen) ->
+          with_cat st "line end (lend)" (fun () ->
+              (* the net was seen here: its lost flag (set with it) is this EOP's *)
+              let f = alloc st in
+              emit st (Pstat { r = f; p });
+              release st f;
+              place st seen;
+              store_word st (latch_id p) 0 (Wi 0))
+      | None -> ());
       (match (el, t0) with
       | Some { e = Reg (_, _, id); width }, Some r ->
           let t1 = alloc st in

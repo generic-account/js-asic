@@ -168,7 +168,7 @@ let compile_instance board (inst : Ir.instance) =
 let compile_program board (p : Ir.program) =
   (* r4-usbfs: the pin copies (a pair port drives an inverted one) *)
   L.copies := p.copies;
-  Fun.protect ~finally:(fun () -> L.copies := []) (fun () -> List.map (compile_instance board) p.instances)
+  Fun.protect ~finally:(fun () -> L.copies := []; L.eop_latch := None) (fun () -> List.map (fun i -> L.eop_latch := None; compile_instance board i) p.instances)
 
 (* ---------------- Fit ---------------- *)
 
