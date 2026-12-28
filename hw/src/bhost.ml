@@ -6,7 +6,11 @@
    start, its pre-run and its ready cycle; 5: the condition unit's entries
    replace the nets, ISA A rev 3 (Bisa 3), cond ctl's tick select; 6: go
    first clears the condition unit's counts and fired bits; the boot
-   leaves thread 0 idle). The
+   leaves thread 0 idle; 7: chip packages (hw/pkg/pkg.ml): the image
+   names its package (pkg), and in a pin mux package each port's pin
+   (pinmux, loaded into bchip's mux registers); a 1P package's host keeps
+   [host_gap] (section 2). An image of the default package is still a
+   version 6 image, unchanged: [version] is 6 there). The
    owner of both: this file. Writers:
    compile/barrel_image.ml (jsc -target barrel-a -emit DIR). Readers: the
    e2e harness (e2e/), a board-side host driver.
@@ -36,6 +40,16 @@
      pindrv      pin p -> its driver (bchip 0x3220 + p: 4 + k clock net k;
                  1 + j the shared clock of clock nets 2j and 2j + 1, 3
                  of all four: a clock pin data ports clock in turn)
+     pkg         (version 7) the chip package the image is for (CHIP_PKG);
+                 a reader refuses an image of another package
+     pinmux      (version 7, pin mux packages) port k -> its pin (chip
+                 pin numbers, as the default chip's ports: uio[k] = k,
+                 uo[k] = 8 + k, ui[k] = 15 + k). The image builder
+                 allocates a port to every pin the code uses as one (its
+                 port ops, RDP, port and pin event sources, boot, clock
+                 out); the code, cknets and ports below are in port
+                 numbers, pindrv and conds in pins. A pin with no port
+                 (or clocked by a clock net alone) has none.
      boot        the boot program's PC: each port's idle level (mode idle
                  bits, clock-out's clock idle), then DONE
      first       per thread and entry, for a start before go (section 2):
@@ -69,6 +83,8 @@
      cond <k> <hex src> <hex lut> <hex ctl> <thr>
      cknet <k> <chip port>
      pindrv <pin> <driver>
+     pkg <name>                       (version 7)
+     pinmux <port> <pin>              (version 7)
      boot <pc>
      chan <ch> <base> <size>
      thread <tid> <instance> <process> <page> <slots>
@@ -97,7 +113,10 @@
                  + t; cond entries: 0x3280 + 8k + 2f (field f: src, lut,
                  ctl, thr; low byte then high, which commits; a field of 0
                  is not written: reset is 0); clock nets: 0x3210 + k; pin
-                 drivers: 0x3220 + p
+                 drivers: 0x3220 + p; pin mux (version 7): port k's pin at
+                 0x3240 + k, and each drivable pin q (q < 15) with a port
+                 0x3260 + q <- 1 + its port (0, the reset: no port, the pin
+                 released and low)
      boot        (if the image has one) thread 0 runs the boot program:
                  start 0 at boot, the slot table all thread 0 and go;
                  poll its status until done; then an empty slot table and
@@ -161,13 +180,25 @@
                  pops)
    Times: a frame of n bytes takes 8 n + 3 SPI clocks + framing; the
    harness runs SPI at 4 chip cycles per clock (15 MHz at 60 MHz).
+   1P packages (one-port data SRAM, bchip.ml "1P"): the host's data SRAM
+   and channel window accesses take cycles the threads leave free, and
+   the image keeps a slot table entry empty, so one comes every 8 cycles
+   at the latest. The host waits for them: after each byte of a frame it
+   holds sclk low [host_gap] chip cycles (16) more before the next byte.
+   A word write then lands, and a read's next word is buffered, before the
+   host's next byte (a read byte of a word not yet buffered shows the
+   word buffered before).
 
    ==== 3. Gaps (version 6) ====
    The image records what the compiler gives; the builder adds a gap line
    for what the chip cannot take yet:
    - copies (Ir.copy): bchip has no copy path. *)
 
-let version = 6
+let pkg = Chip_pkg.Pkg.current
+let version = if Chip_pkg.Pkg.is_default then 6 else 7
+
+(* section 2: the host's extra sclk-low cycles after each byte (1P packages) *)
+let host_gap = match pkg.data_sram with Chip_pkg.Pkg.One_port -> 16 | Two_port -> 0
 
 (* ---------------- Image ---------------- *)
 
@@ -206,6 +237,7 @@ type image = {
   cknets : int list; (* clock net k -> data port *)
   pindrv : (int * int) list; (* pin -> driver *)
   boot : int option; (* the boot program's PC *)
+  pinmux : (int * int) list; (* version 7, pin mux packages: port -> its pin *)
   gaps : string list;
 }
 
@@ -244,6 +276,8 @@ let to_string img =
   List.iteri (fun k (a, l, c, t) -> pr "cond %d %x %x %x %d\n" k a l c t) img.conds;
   List.iteri (fun k p -> pr "cknet %d %d\n" k p) img.cknets;
   List.iter (fun (p, v) -> pr "pindrv %d %d\n" p v) img.pindrv;
+  if version >= 7 then pr "pkg %s\n" pkg.name;
+  List.iter (fun (p, q) -> pr "pinmux %d %d\n" p q) img.pinmux;
   Option.iter (fun pc -> pr "boot %d\n" pc) img.boot;
   List.iter (fun c -> pr "chan %d %d %d\n" c.ch c.base c.size) img.chans;
   List.iter
@@ -269,7 +303,7 @@ let of_string s =
   | [] -> failwith "Bhost.of_string: empty");
   let board = ref "" and prog = Hashtbl.create 1024 and data = ref [] and slots = ref (Array.make 8 (-1)) in
   let polys = ref [] and conds = ref [] and chans = ref [] and threads = ref [] and gaps = ref [] in
-  let cknets = ref [] and pindrv = ref [] and boot = ref None in
+  let cknets = ref [] and pindrv = ref [] and boot = ref None and pinmux = ref [] in
   let upd tid f = threads := List.map (fun t -> if t.tid = tid then f t else t) !threads in
   List.iteri
     (fun i l ->
@@ -284,6 +318,9 @@ let of_string s =
         | [ "cknet"; _; p ] -> cknets := int_of_string p :: !cknets
         | [ "pindrv"; p; v ] -> pindrv := (int_of_string p, int_of_string v) :: !pindrv
         | [ "boot"; pc ] -> boot := Some (int_of_string pc)
+        | [ "pkg"; n ] when version >= 7 ->
+            if n <> pkg.name then failwith (Printf.sprintf "Bhost.of_string: an image for package %s; this chip is %s (CHIP_PKG)" n pkg.name)
+        | [ "pinmux"; p; q ] when version >= 7 -> pinmux := (int_of_string p, int_of_string q) :: !pinmux
         | [ "chan"; c; b; z ] -> chans := { ch = int_of_string c; base = int_of_string b; size = int_of_string z } :: !chans
         | [ "thread"; t; inst; process; page; sl ] ->
             threads := !threads @ [ { tid = int_of_string t; inst; process; page = int_of_string page; t_slots = int_of_string sl; entries = []; firsts = []; regs = []; fifos = []; ports = [] } ]
@@ -313,6 +350,7 @@ let of_string s =
     cknets = List.rev !cknets;
     pindrv = List.rev !pindrv;
     boot = !boot;
+    pinmux = List.rev !pinmux;
     gaps = List.rev !gaps;
   }
 
@@ -333,6 +371,8 @@ let cond_addr k f = 0x3280 + (8 * k) + (2 * f) (* bchip.ml: CFG entry k field f 
 let cond_clr_addr = 0x32C0
 let cknet_addr k = 0x3210 + k
 let pindrv_addr p = 0x3220 + p
+let mux_in_addr p = 0x3240 + p (* bchip.ml mux_in_base *)
+let mux_out_addr q = 0x3260 + q (* bchip.ml mux_out_base *)
 let window ch = 0x4000 + (0x100 * ch)
 let le16 x = [ x land 255; (x lsr 8) land 255 ]
 let le32 x = le16 (x land 0xffff) @ le16 ((x lsr 16) land 0xffff)
@@ -367,7 +407,10 @@ let load_ops img =
   in
   let cknets = List.mapi (fun k p -> Write (cknet_addr k, [ p ])) img.cknets in
   let pindrv = List.map (fun (p, v) -> Write (pindrv_addr p, [ v ])) img.pindrv in
-  prog @ data @ chans @ polys @ pages @ conds @ cknets @ pindrv
+  let pinmux =
+    List.concat_map (fun (p, q) -> Write (mux_in_addr p, [ q ]) :: (if q < Chip_pkg.Pkg.drive_pins then [ Write (mux_out_addr q, [ p + 1 ]) ] else [])) img.pinmux
+  in
+  prog @ data @ chans @ polys @ pages @ conds @ cknets @ pindrv @ pinmux
 
 let start_ops ~tid ~pc = [ Write (thread_addr tid, [ pc land 255; (pc lsr 8) land 255 ]) ]
 let stop_ops ~tid = [ Write (thread_addr tid + 2, [ 0 ]) ]

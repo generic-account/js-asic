@@ -48,7 +48,10 @@ type built = { image : H.image; problems : string list; words : int; data_words 
 
 let prog_words = 1 lsl Js_asic.Barrel.prog_abits
 let data_words = Js_asic.Bchip.data_words
-let max_threads = 8
+let pkg = Chip_pkg.Pkg.current
+let max_threads = Js_asic.Barrel.threads
+(* 1P packages: one slot entry stays empty, the host's data SRAM cycle (Bhost section 2) *)
+let max_slots = match pkg.data_sram with Chip_pkg.Pkg.One_port -> 7 | Two_port -> 8
 let max_chans = Js_asic.Bchan.channels
 let max_polys = 4
 
@@ -118,6 +121,97 @@ let slot_gaps_ok tbl (t, k) =
 let chan_src s = if s >= 24 && s < 32 then Some (s - 24, 24) else if s >= 56 && s < 64 then Some (s - 56, 56) else None
 let pm_ck = Barrel_lower.Pm.ck
 let x_rnet = Barrel_lower.Pm.x_rnet
+
+(* ---------------- The pin mux (pin mux packages) ---------------- *)
+
+(* The code names pins (Bisa's chip port numbers, one per pin); with the
+   mux the image gives each pin the code uses as a port a port of the
+   package (Chip_pkg), whose class has the features the pin's
+   configuration uses, and renumbers the code. *)
+
+(* the pins an op uses as ports: its port field (not a cond pseudo-port),
+   its port and pin event sources (Bisa section 1) *)
+let src_pin s = if s < 20 then Some s else if s >= 32 && s < 52 then Some (s - 32) else if s >= 64 && s < 84 then Some (s - 64) else if s >= 96 && s < 116 then Some (s - 96) else None
+let map_src f s = if s < 20 then f s else if s >= 32 && s < 52 then 32 + f (s - 32) else if s >= 64 && s < 84 then 64 + f (s - 64) else if s >= 96 && s < 116 then 96 + f (s - 96) else s
+
+let op_pins (o : B.op) =
+  match o with
+  | Pcfg { p; _ } | Pstat { p; _ } | Pabort { p } when B.is_cond_port p -> []
+  | Pcfg { p; _ } | Out { p; _ } | In { p; _ } | Drv { p; _ } | At { p } | Pabort { p } | Outc { p; _ } | Inc { p; _ } | Pstat { p; _ } | Rdp { p; _ } -> [ p ]
+  | Wait { src0; src1; _ } -> List.filter_map src_pin [ src0; src1 ]
+  | On { src; _ } | Evt { src; _ } -> Option.to_list (src_pin src)
+  | _ -> []
+
+(* the op with its pins renumbered to ports *)
+let map_op f (o : B.op) : B.op =
+  match o with
+  | (Pcfg { p; _ } | Pstat { p; _ } | Pabort { p }) when B.is_cond_port p -> o
+  | Pcfg x -> Pcfg { x with p = f x.p }
+  | Out x -> Out { x with p = f x.p }
+  | In x -> In { x with p = f x.p }
+  | Drv x -> Drv { x with p = f x.p }
+  | At { p } -> At { p = f p }
+  | Pabort { p } -> Pabort { p = f p }
+  | Outc x -> Outc { x with p = f x.p }
+  | Inc x -> Inc { x with p = f x.p }
+  | Pstat x -> Pstat { x with p = f x.p }
+  | Rdp x -> Rdp { x with p = f x.p }
+  | Wait x -> Wait { x with src0 = map_src f x.src0; src1 = map_src f x.src1 }
+  | On x -> On { x with src = map_src f x.src }
+  | Evt x -> Evt { x with src = map_src f x.src }
+  | o -> o
+
+(* the port features a pin's configuration uses: its modes' bits and the
+   extended registers it sets (Barrel_layout.pneeds) *)
+let needs_of (m, x) =
+  let module P = Barrel_lower.Pm in
+  List.filter_map (fun (bit, n) -> if m land bit <> 0 then Some n else None)
+    [ (P.od, "od"); (P.manch, "manch"); (P.ck, "ck"); (P.es, "es"); (P.rsy, "rsy"); (P.hs, "hs"); (P.lanes, "lanes") ]
+  @ List.filter_map (fun (k, n) -> if List.mem k x then Some n else None) [ (P.x_rnet, "rnet"); (P.x_co, "co"); (P.x_tick, "tick") ]
+
+let has (f : Js_asic.Tport.features) = function
+  | "od" -> f.od | "manch" -> f.manch | "ck" -> f.ck | "es" -> f.es | "rsy" -> f.rsy | "hs" -> f.hs | "lanes" -> f.lanes
+  | "rnet" -> f.rnet | "co" -> f.co | "tick" -> f.tick > 0 | _ -> true
+
+(* [uses]: pin -> the features its configuration uses. A matching of
+   pins to ports (augmenting paths): pin 0 takes port 0 (the lead, whose
+   lanes are uio 1..3) when it can, the others the least capable port that
+   has what they use. Ok (pin -> port) or the problems. *)
+let allocate_pins (uses : (int * string list) list) =
+  let n = Js_asic.Bchip.ports in
+  let feat = Array.init n Js_asic.Bchip.port_feat in
+  let ok p (q, need) = List.for_all (has feat.(p)) need && ((not (List.mem "lanes" need)) || (p = 0 && q = 0)) in
+  let rank p = List.length (List.filter (has feat.(p)) [ "od"; "manch"; "ck"; "es"; "rsy"; "hs"; "lanes"; "rnet"; "co"; "tick" ]) in
+  let order (q, need) =
+    let c = List.filter (fun p -> ok p (q, need)) (List.init n Fun.id) in
+    let c = List.stable_sort (fun a b -> compare (rank a) (rank b)) c in
+    if q = 0 && List.mem 0 c then 0 :: List.filter (( <> ) 0) c else c
+  in
+  let owner = Array.make n (-1) (* port -> index into uses *) in
+  let uses_a = Array.of_list uses in
+  let rec try_ i seen =
+    List.exists
+      (fun p ->
+        if List.mem p !seen then false
+        else (
+          seen := p :: !seen;
+          if owner.(p) < 0 || try_ owner.(p) seen then (owner.(p) <- i; true) else false))
+      (order uses_a.(i))
+  in
+  let failed = List.filter (fun i -> not (try_ i (ref []))) (List.init (Array.length uses_a) Fun.id) in
+  let pin_name q = Trace.pin_name (H.phys_of_port q) in
+  if failed = [] then Ok (List.filter_map (fun p -> if owner.(p) >= 0 then Some (fst uses_a.(owner.(p)), p) else None) (List.init n Fun.id))
+  else if List.length uses > n then
+    Error [ Printf.sprintf "pin mux: the threads use %d pins as ports (%s); package %s has %d ports" (List.length uses) (String.concat " " (List.map (fun (q, _) -> pin_name q) uses)) pkg.name n ]
+  else
+    Error
+      (List.map
+         (fun i ->
+           let q, need = uses_a.(i) in
+           let cap = List.filter (fun p -> ok p (q, need)) (List.init n Fun.id) in
+           Printf.sprintf "pin mux: pin %s uses %s; package %s's ports with it (%s) are taken by other pins" (pin_name q) (String.concat "+" need) pkg.name
+             (String.concat " " (List.map string_of_int cap)))
+         failed)
 
 (* ---------------- First start: pre-run and ready cycle ---------------- *)
 
@@ -294,6 +388,35 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
   let shared = Hashtbl.create 8 (* process -> (entries, chip chans) *) in
   let tables = ref [] (* (copy's table base placeholder id, words) *) and table_words = ref 0 in
   let table_fix = ref [] (* (pc of an LDX, offset into the table region) *) in
+  (* the pin mux: pin -> port (identity without it) *)
+  let pmap, pinmux =
+    if not pkg.mux then (Fun.id, [])
+    else (
+      let used = Hashtbl.create 16 in
+      let use q (m, x) =
+        if q >= 0 && q < Chip_pkg.Pkg.pins then (
+          let m0, x0 = Option.value ~default:(0, []) (Hashtbl.find_opt used q) in
+          Hashtbl.replace used q (m0 lor m, List.sort_uniq compare (x0 @ x)))
+      in
+      List.iter
+        (fun (_, (bi : Barrel.inst)) ->
+          match bi.lowered with
+          | None -> ()
+          | Some r ->
+              Array.iter (fun o -> List.iter (fun q -> use q (0, [])) (op_pins o)) (Barrel_code.layout_a r.code).a_ops;
+              List.iter (fun (q, m, x) -> use q (m, x)) r.layout.pneeds;
+              List.iter (fun (q, _, _) -> use q (0, [])) r.layout.boot;
+              List.iter (fun (_, dp) -> use dp (0, [])) r.layout.co)
+        members;
+      let uses = List.sort compare (Hashtbl.fold (fun q mx acc -> (q, needs_of mx) :: acc) used []) in
+      match allocate_pins uses with
+      | Ok m ->
+          let f q = match List.assoc_opt q m with Some p -> p | None -> q in
+          (f, List.sort compare (List.map (fun (q, p) -> (p, q)) m))
+      | Error l ->
+          List.iter (fun m -> problem "%s" m) l;
+          (Fun.id, []))
+  in
   let threads =
     List.mapi
       (fun tid ((ii : Ir.instance), (bi : Barrel.inst)) ->
@@ -341,6 +464,7 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
                     lay.conds;
                   let reloc k (o : B.op) : B.op =
                     let o = Barrel_code.retarget (fun t -> t + base) o in
+                    let o = if pkg.mux then map_op pmap o else o in
                     match o with
                     | Push x -> Push { x with ch = ch x.ch }
                     | Pop x -> Pop { x with ch = ch x.ch }
@@ -380,6 +504,8 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
             in
             (* the thread's line k -> its chip ports (one port per pin) *)
             let ports = List.mapi (fun k (tx, rx, ck) -> (k, List.filter (fun p -> p >= 0) (List.sort_uniq compare (tx @ rx @ Option.to_list ck)))) lay.ports in
+            let ports = if pkg.mux then List.map (fun (k, ps) -> (k, List.sort_uniq compare (List.map pmap ps))) ports else ports in
+            if r.ons > Js_asic.Barrel.on_entries then problem "%s: %d ~on entries; package %s has %d a thread" bi.name r.ons pkg.name Js_asic.Barrel.on_entries;
             (* clock-out: the clock pin takes the data port's clock net, or,
                when several data ports clock it in turn (JTAG's tap and
                scan, QSPI's spi and quad), a shared clock (allocated below) *)
@@ -391,8 +517,8 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
                   | Some (_, dps, _) when List.mem dp dps -> ()
                   | Some (_, dps, n) -> ckuse := List.map (fun ((c, _, _) as u) -> if c = cp then (cp, dps @ [ dp ], n) else u) !ckuse
                   | None -> ckuse := !ckuse @ [ (cp, [ dp ], bi.name) ])
-              lay.co;
-            List.iter (fun (p, m, x) -> if not (List.mem_assoc p !boot) then boot := !boot @ [ (p, (m, x)) ]) lay.boot;
+              (if pkg.mux then List.map (fun (cp, dp) -> (cp, pmap dp)) lay.co else lay.co);
+            List.iter (fun (p, m, x) -> let p = if pkg.mux then pmap p else p in if not (List.mem_assoc p !boot) then boot := !boot @ [ (p, (m, x)) ]) lay.boot;
             List.iter
               (fun ((_ : Ir.pin), ph) ->
                 let i = match ph with Ir.Ui i -> i | Uo i -> 8 + i | Uio i -> 16 + i in
@@ -437,7 +563,7 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
   in
   let need = List.fold_left (fun s (_, _, _, _, _, _, _, k) -> s + k) 0 threads in
   let threads =
-    if need > 8 || Sys.getenv_opt "JS_BARREL_SPARE" = Some "0" then threads
+    if need > max_slots || Sys.getenv_opt "JS_BARREL_SPARE" = Some "0" then threads
     else
       let a = Array.of_list threads in
       let total () = Array.fold_left (fun s (_, _, _, _, _, _, _, k) -> s + k) 0 a in
@@ -447,7 +573,7 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
         Array.iteri
           (fun i (tid, ii, bi, r, entries, regs, ports, k) ->
             let k' = if k < 2 then 2 else if k < 4 then 4 else 8 in
-            if k < 8 && total () - k + k' <= 8 && not (now_timed bi) then (
+            if k < 8 && total () - k + k' <= max_slots && not (now_timed bi) then (
               a.(i) <- (tid, ii, bi, r, entries, regs, ports, k');
               bumped := true))
           a
@@ -761,12 +887,14 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
   in
   let want = List.map (fun (t : H.thread) -> (t.tid, t.t_slots)) threads_img in
   let used = List.fold_left (fun s (_, k) -> s + k) 0 want in
-  if used > 8 then problem "slot entries %d > 8" used;
+  if used > max_slots then
+    (if max_slots < 8 then problem "slot entries %d > %d (a 1P package keeps one empty: the host's data SRAM cycles)" used max_slots
+     else problem "slot entries %d > 8" used);
   (* r3-b1: the fit report's count: the entries needed (spares aside) *)
-  let used = if used <= 8 then need else used in
+  let used = if used <= max_slots then need else used in
   (* /r3-b1 *)
   let table = slot_table want in
-  if used <= 8 then
+  if used <= max_slots then
     List.iter (fun (t, k) -> if not (slot_gaps_ok table (t, k)) then problem "slot table: thread %d's %d entries are not evenly spaced (H6)" t k) want;
   let image =
     {
@@ -783,6 +911,7 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
       cknets = !cknets;
       pindrv = !pindrv;
       boot = boot_pc;
+      pinmux;
       gaps = !gaps;
     }
   in
@@ -817,7 +946,8 @@ let emit_all ~dir (compiled : (string * Ir.program * Barrel.inst list) list) =
       Barrel.combos
   in
   let fit = Buffer.create 4096 in
-  Printf.bprintf fit "--- images (hw/src/bhost.ml v%d): words <= %d, data SRAM <= %d, threads <= %d, slot entries <= 8\n" Js_asic.Bhost.version prog_words data_words max_threads;
+  Printf.bprintf fit "--- images (hw/src/bhost.ml v%d): words <= %d, data SRAM <= %d, threads <= %d, slot entries <= %d%s\n" Js_asic.Bhost.version prog_words data_words max_threads max_slots
+    (if Chip_pkg.Pkg.is_default then "" else ", package " ^ Chip_pkg.Pkg.describe pkg);
   List.iter
     (fun (name, b) ->
       let f = file_name name in
