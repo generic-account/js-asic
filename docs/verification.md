@@ -256,6 +256,29 @@ IR semantics (Irsem, where the DSL leaves room):
   Inside a monitored arbitration, a 0 sent and a 1 read is a bit error
   (the interpreter's `checked`); a 1 sent and a 0 read is the loss.
 - ~on cuts happen at timed events only: slots, waits, holds, pops.
+- Pulse lines (`Pulses` timing; ws2812, dshot, onewire, cec, sent): a
+  bit is its segments. Driving bit b emits segments of b's lengths
+  (cycles, ite(b, t1, t0)); on the ISA side OUT seg (tx: driven at its
+  level, keep = high) with its length in port ticks, compared after
+  `Barrel_model.in_ticks` of the line's tick. A released segment (no
+  tx) is timing: not compared, and it does not start a new run. A read
+  bit is its first segment (when we initiate) then a slot whose rx is
+  the bit. In the spec layer a pulse bit stays one slot.
+- NRZI (usb_ls, dshot_bidir): the level grid goes on across items of
+  one line in one run; a fresh receive starts from the rx pin's sample,
+  a fresh send from idle. Receives decode levels, they do not encode.
+- `wait ~elapsed:v`: v := the time since the wait began, `time@run`
+  (one symbol per run, TIME reads it on the ISA side), clamped to v's
+  width (all ones past it). Time is 16 bits and wraps at 2^16 cycles.
+- Streams with ~until / ~count (dali, eth_rx, hdlc_receiver): per word,
+  first the condition (a wait outcome, the same key as the ISA's WAIT
+  on the port's rxv source with the condition as its second source):
+  fired ends the stream and sets the count; else a word is read and
+  pushed while count < max (the count saturates). ~into is still a
+  stub.
+- Run-time field widths (~bits:v) fork per value of v (1..16); skips
+  and streams of a run-time count are counted loops (zero test per
+  pass).
 
 - A stream without ~else_ that the lowering sends with OUTC (a plain
   word of at most 16 bits) waits for its word: TV's IR side takes the
@@ -311,11 +334,32 @@ ISA port model (isa_exec.ml, Bisa 3 / tport rev 2):
   entry's condition plus a value TV does not know (its stamp / count).
   SFLG writes a soft flag that a later source reads. The cert's entries
   are checked against the IR's prescan, not against the RTL.
+- A line's tx pin rests at its idle at a transaction entry and after
+  a frame; a DRV to the level the pin already has is dropped on the
+  ISA side (jtag's run_test with 0 clocks drives TMS to its idle).
+- Loop-head cuts (the certificate's `loop` lines, written through
+  Barrel_lower.on_loop): at a run-time skip or stream loop the IR's loop
+  state (frame state, passes left) is generalised to fresh symbols, and
+  the ISA's registers / page words are related to them by candidates
+  (zero-extended, MSB-aligned, a flag of the count) kept by a
+  model-based Houdini: a relation stays only if every path into the cut
+  re-establishes it. Constants of the IR loop state are found the same
+  way. A loop cut is then an inductive invariant like a state cut.
+- Path merging: ISA paths that reach the same pc with the same event
+  shape (same steps, slots and port queue shape) are merged into one,
+  values as ite on the branch condition (`JS_TV_MERGE=0` turns it off).
+  Sound: the merged path stands for both; only the solver work changes.
 - Line physics, applied to both sides of every TV pair: a line whose tx
   and rx are the same pin reads its own level when push-pull, and low
   when it pulls low open-drain (wired-AND).
-- TIME, the cond stamps and counts are values TV does not know (fresh
-  per use); LDX reads the certificate's table (an index past it reads
+- TIME is `time@run` (the run's time, the IR's elapsed source); the
+  cond stamps and counts are values TV does not know (fresh per use).
+  OUT / IN of a run-time bit count fork over 1..16 (the field's width).
+  STX of a constant index writes the table word; a run-time index is
+  unsupported (the lowering emits none). WAIT with a port's rxv source
+  (Bisa.decode_src S_rxv) and no second source is no event (the IN
+  after it takes the word); with a condition second, falling through
+  is "not fired", the target "fired" (a stream ~until). LDX reads the certificate's table (an index past it reads
   the last word, as the mux it lowers does).
 
 Spec layer:
@@ -381,6 +425,22 @@ B. **Compiler** (barrel_lower ~3940, the lost-arbitration handler "the
    no e2e test loses arbitration. Fix: the handler should read the
    converted word's result and stop the repeat after the frame's
    remaining bits, not re-send the frame.
+B2. **Compiler** (round 4, the same handler), i2c_node#1/#2: a loss in
+   the arbitration's *last* word. The address is two words (OUT 7 tx
+   arb, OUT 1 tx keep arb); the handler (`IN r6, p0, 7; OUT p0, r0, 1
+   keep rep; IN r5, p0, 1`, @145 and @23) assumes the loss is in the
+   7-bit word. When the R/W bit is the one lost (two controllers
+   address one device, we read, it writes), the 1-bit word is the one
+   converted: `IN r6, 7` takes the R/W bit's result as the address, and
+   `IN r5, 1` makes the repeating word read a 9th slot (the ACK slot)
+   before SCL is released. TV: "cut t0 @0: line 55/55/56: 27 slots
+   (ISA) vs 26 (IR)", inputs param#65 (address) = 0011000, param#66
+   (register) = 02, every read bit equal to ours except the 8th of the
+   repeated-start address (sent 1, read 0). The DSL serves the winner
+   from Address_ack with addr = the 7 bits read; the ISA compares the
+   R/W bit instead and has clocked one extra slot. Fix: the handler
+   should branch on which word lost (or read the converted word's
+   result at its own width and only the words after it).
 C. **Compiler, timing** (a deviation TV assumes away): a stream without
    ~else_ lowered to OUTC waits for its host word where the DSL's rule
    says an underrun sends 0s; streams lowered to POP? send 0s. On a
@@ -484,7 +544,8 @@ popped in pieces (one step, i2s audio_tx PROVED), lines sharing a port
 
 Left:
 
-- **Path explosion.** A loop over a run-time count (a stream of
+- **Path explosion** (partly fixed: loop-head cuts and merging, above).
+  A loop over a run-time count (a stream of
   `~words:n`, a CRC'd byte loop, a stuffed frame) forks per iteration on
   both sides; TV unrolls it until the path bound (`JS_TV_MAX_PATHS`,
   default 20000; the survey uses 2000) and the paths past it are
@@ -498,12 +559,16 @@ Left:
 
 ## Stubs: what is not modelled yet
 
-- IR: pulse lines (and the ISA's OUT seg), `wait ~elapsed`, streams with
-  ~until / ~count / ~into, run-time field widths and skips, a stream's
-  run-time word count (bounded, not stubbed).
-- ISA: OUT of a run-time bit count, STX, WAIT on a port's rxv source
-  (32-51; only the IR's ~until streams use it), PSTAT's timing bits
-  (fixed at the contract's values).
+- Modelled in round 4 (above): pulse lines and OUT seg, `wait
+  ~elapsed`, streams with ~until / ~count, run-time field widths, skips
+  and word counts, OUT / IN of a run-time count, STX (constant index),
+  WAIT on a port's rxv source.
+- IR: streams with ~into.
+- ISA: STX with a run-time index, PSTAT's timing bits (fixed at the
+  contract's values).
+- A mutant that never terminates (ws2812 `SHR r0, r0, #1 -> #0`: the bit
+  loop never ends) is STUB (bounded paths), not refuted: TV checks
+  paths that reach a cut; it is not a termination proof.
 - A path that uses any of these reports STUB with the list. The rest of
   the instance is still checked.
 - TV ~on cuts: TV cuts at handler addresses, but on the IR side ~on
