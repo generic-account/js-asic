@@ -244,6 +244,11 @@ type mem_models =
   }
 
 let mem_models : mem_models option ref = ref None
+
+(* [port_models p]: Some [mk] replaces port p's logic by outputs
+   [mk name width] (the formal miter's cut of the ports a scenario does
+   not use: free outputs) *)
+let port_models : (int -> (string -> int -> Signal.t) option) option ref = ref None
 let probes : (string * Signal.t) list ref = ref []
 
 (* 1P program memory: registered read, holds when not read *)
@@ -419,6 +424,9 @@ let create (i : _ I.t) : _ O.t =
   let ps k = List.nth_exn pin_s k in
   let po =
     List.init ports ~f:(fun p ->
+      match Option.bind !port_models ~f:(fun f -> f p) with
+      | Some mk -> Tp.O.map Tp.O.port_names_and_widths ~f:(fun (n, w) -> mk n w)
+      | None ->
       port
         (cls_of p)
         { clock

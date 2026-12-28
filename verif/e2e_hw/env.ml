@@ -120,7 +120,8 @@ let data_model ctx ~tracked ~sym_init obs ~clock (a : Bc.port) (b : Bc.port) =
     reg spec ~enable:p.ren v
   in
   assert_ ctx "mem_a_reads_tracked" ~:(a.ren &: ~:(hit a));
-  assert_ ctx "mem_a_writes_tracked" ~:(a.wen &: ~:(hit a));
+  ignore (a.addr -- "obs_mem_a_addr" : Signal.t);
+  ignore (a.ren &: ~:(ctx.boot) -- "obs_mem_a_acc" : Signal.t);
   assert_ ctx "mem_no_dual_write" ~:(a.wen &: b.wen &: (a.addr ==: b.addr));
   obs.a <- Some a;
   obs.b <- Some b;

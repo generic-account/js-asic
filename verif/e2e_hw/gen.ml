@@ -50,7 +50,7 @@ let write file s = Stdio.Out_channel.with_file file ~f:(fun oc -> Stdio.Out_chan
    its end becomes its Verilog initial value (but the symbolic ones'),
    appended to e2e.v as an initial block *)
 let replay (b : Env.built) rec_ =
-  let config = { Cs.Config.default with is_internal_port = Some (fun s -> Signal.Type.is_reg s || List.exists (Signal.names s) ~f:(String.is_prefix ~prefix:"dbg_")) } in
+  let config = { Cs.Config.default with is_internal_port = Some (fun s -> Signal.Type.is_reg s || List.exists (Signal.names s) ~f:(fun n -> String.is_prefix n ~prefix:"dbg_" || String.is_prefix n ~prefix:"obs_")) } in
   let sim = Cs.create ~config b.circuit in
   let port nm = try Some (Cs.in_port sim nm) with _ -> None in
   let set nm v = Option.iter (port nm) ~f:(fun p -> p := Bits.of_int ~width:(Bits.width !p) v) in
@@ -82,7 +82,10 @@ let initial_block sim (b : Env.built) =
   in
   String.concat ~sep:"\n" ([ "  // the folded setup (verif/e2e_hw/gen.ml)"; "  initial begin" ] @ lines @ [ "  end" ])
 
+let accessed = Hash_set.create (module Int)
+
 let smoke (b : Env.built) (sim, set) n seed =
+  let obs nm = Cs.lookup_node_by_name sim nm in
   let rng = Random.State.make [| seed |] in
   let ins = Env.live_inputs b in
   let consts = List.filter_map ins ~f:(fun (nm, w, k) -> match k with `Const -> Some (nm, Random.State.int rng (1 lsl Int.min w 30)) | `Seq -> None) in
@@ -112,6 +115,9 @@ let smoke (b : Env.built) (sim, set) n seed =
     else (
       List.iter asserts ~f:(fun a -> if get a = 0 && Option.is_none !failed then failed := Some (Printf.sprintf "%s fails at cycle %d" a !cyc));
       List.iter covers ~f:(fun c -> if get c = 1 && not (Hashtbl.mem hit c) then Hashtbl.set hit ~key:c ~data:!cyc);
+      (match obs "obs_mem_a_acc", obs "obs_mem_a_addr" with
+       | Some acc, Some adr when Bits.to_int (Cs.Node.to_bits acc) = 1 -> Hash_set.add accessed (Bits.to_int (Cs.Node.to_bits adr))
+       | _ -> ());
       Cs.cycle_at_clock_edge sim;
       Cs.cycle_after_clock_edge sim;
       if Option.is_some (Sys.getenv "E2E_HW_TRACE") then (
@@ -140,6 +146,11 @@ let () =
     let img = image s in
     let rec_ = record s img in
     Env.mutant := mut;
+    (* first build: every word of the pages, rings and data runs tracked;
+       its simulations find the words the threads use *)
+    let b0 = s.build img in
+    List.iter [ 1; 2; 3; 4 ] ~f:(fun sd -> ignore (smoke b0 (replay b0 rec_) simn sd));
+    Scen.tracked_only := Some (Hash_set.to_list accessed);
     let b = s.build img in
     (try Unix.mkdir dir 0o755 with _ -> ());
     let f n = dir ^ "/" ^ n in

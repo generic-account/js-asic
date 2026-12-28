@@ -18,13 +18,21 @@ type chip =
 
 (* the data words the threads use: the image's data runs, the pages, the
    channel rings *)
-let tracked (img : H.image) =
+(* gen.ml's second build: only the words the threads read in its first
+   build's simulations (a word only written need not be kept); a read of
+   any other word fails mem_a_reads_tracked, so the claims stay sound *)
+let tracked_only : int list option ref = ref None
+
+let tracked (img : H.image) ~sym_init =
   let l =
     List.concat_map img.data ~f:(fun (a, ws) -> List.init (Array.length ws) ~f:(fun i -> a + i))
     @ List.concat_map img.threads ~f:(fun t -> List.init H.page_words ~f:(fun i -> (H.page_words * t.page) + i))
     @ List.concat_map img.chans ~f:(fun c -> List.init c.size ~f:(fun i -> c.base + i))
   in
-  List.dedup_and_sort l ~compare:Int.compare
+  let l = List.dedup_and_sort l ~compare:Int.compare in
+  match !tracked_only with
+  | None -> l
+  | Some keep -> List.filter l ~f:(fun a -> sym_init a || List.mem keep a ~equal:Int.equal)
 ;;
 
 (* The chip in the miter. [ui_ports] the pads ui[0..4] after the setup,
@@ -33,8 +41,18 @@ let tracked (img : H.image) =
    high) unless [host] gives (cs_n, sclk, mosi). *)
 let chip ctx (img : H.image) ~sym_init ~ui_ports ~uio_ext ?host () =
   let obs = { a = None; b = None; cells = [] } in
+  (* the ports no thread of the image binds: cut, their outputs free (an
+     over-approximation: sound for every claim here; no program op
+     selects them) *)
+  let used = List.concat_map img.threads ~f:(fun t -> List.concat_map t.ports ~f:snd) in
+  Bc.port_models
+  := Some
+       (fun p ->
+         if List.mem used p ~equal:Int.equal
+         then None
+         else Some (fun n w -> free ctx (Printf.sprintf "port%d_%s" p n) w));
   Bc.mem_models
-  := Some { prog = prog_rom ~ctx img.prog; data = data_model ctx ~tracked:(tracked img) ~sym_init obs };
+  := Some { prog = prog_rom ~ctx img.prog; data = data_model ctx ~tracked:(tracked img ~sym_init) ~sym_init obs };
   let b_rst_n = input "b_rst_n" 1
   and b_ui = input "b_ui" 8
   and b_uio = input "b_uio" 8 in
@@ -44,6 +62,7 @@ let chip ctx (img : H.image) ~sym_init ~ui_ports ~uio_ext ?host () =
   let rst_n = mux2 ctx.boot b_rst_n vdd in
   let o = Bc.create { ui_in; uio_in; ena = vdd; clk = ctx.clock; rst_n } in
   Bc.mem_models := None;
+  Bc.port_models := None;
   let probes = !Bc.probes in
   uio_in <== mux2 ctx.boot b_uio ((o.uio_oe &: o.uio_out) |: (~:(o.uio_oe) &: uio_ext));
   let probe n = List.Assoc.find_exn probes n ~equal:String.equal in
@@ -293,7 +312,7 @@ let spi_target ?(tag = "") ?(reads_only = false) ?(rel = 12) ~hmin ~csetup ~setu
     let since_rise = reg_fb s ~width:8 ~f:(fun x -> mux2 m.cs_fall (zero 8) (mux2 (m.cs_rise |: (x <>:. 0 &: (x <>:. 255))) (x +:. 1) x)) in
     assert_ ctx (Printf.sprintf "spi_miso_released_%d_after_cs" rel) ~:(m.cs_n &: (since_rise >=:. rel) &: oe);
     List.iter [ "sck", m.pad_sck; "mosi", m.pad_mosi; "csn", m.pad_cs_n; "oe", oe; "miso", miso; "rise", m.rise; "pop", pop; "push", push; "din", a.din ] ~f:(fun (n, x) -> ignore (x -- ("dbg_" ^ n) : Signal.t));
-    List.iter [ 0; 15; 16; 17 ] ~f:(fun pt -> assert_ ctx (Printf.sprintf "spi_port%d_no_fault" pt) ~:(fault_flags c pt));
+    List.iter [ 0; 15; 16 ] ~f:(fun pt -> assert_ ctx (Printf.sprintf "spi_port%d_no_fault" pt) ~:(fault_flags c pt));
     assert_ ctx "spi_thread_running" (lsb (c.probe "running"));
     cover ctx "spi_write_word" (np ==:. 2);
     cover ctx "spi_read_2_bytes" (rd_bit &: first_tr &: (k ==:. 1) &: (pos ==:. 7));
