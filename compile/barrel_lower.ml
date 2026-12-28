@@ -89,6 +89,7 @@ type xfer = {
   mutable x_in : (jsrc * gap list) list; (* while lowering: x_from with machine states unresolved *)
   mutable x_armed : int option; (* r3-a: a receive whose RX item (this size) its machine keeps armed: no item before its first IN *)
   mutable x_wake : int option; (* r3-b2: after a wait for its pin's edge: the cycles its first item has (Barrel_model.wake_budget) *)
+  mutable x_soft_first : int; (* r4-slots: a soft writer's first word after each start or partial flush (soft_prime), else 16 *)
 }
 
 (* where a gap starts: a transfer's last event, or a machine state's entry *)
@@ -141,6 +142,7 @@ type soft = {
   s_regs : int list; (* reserved while a frame uses it *)
   s_bit : B.op list; (* the worst path of one bit *)
   s_flush : B.op list;
+  s_cnt : int option; (* r4-slots: a soft writer's flush count register (soft_prime) *)
   s_kind : ev_kind; (* the event of one bit *)
 }
 
@@ -1840,6 +1842,7 @@ type frame = {
          result's IN and the next bit's start: the IN's data comes 3 after
          the read, and the item is due 2 before the next bit), so the
          receive's reads go on with it, a bit a read (port_in) *)
+  mutable ck_ahead : int; (* r4-slots: our clock without clock-out: clock bits queued for the reads to come *)
   cport : int option; (* our clock without clock-out: the clock pin's port, one item per word *)
   ckr : int; (* its register: the clock word (Manchester: all ones, idle low) *)
   mutable rxn : int option; (* a receive: the size of the repeating RX item queued *)
@@ -2085,6 +2088,10 @@ let rx_item st fr n =
           | Some (seen, ie, pre, rest) -> (
               match List.rev pre with
               | B.In { n = N 1; _ } :: _ when ours_co st fr -> false (* r3-c *)
+              (* r4-slots: our clock without clock-out: nothing goes behind a
+                 1-bit keep word once its clock started (SSI's expect bit:
+                 the position's item hung behind it) *)
+              | B.In { n = N 1; _ } :: _ when fr.cport <> None -> false
               | (B.In { p = ip; _ } as inop) :: before when ip = fr.port -> (
                   match region inop with
                   | Some (since, r) ->
@@ -2115,11 +2122,19 @@ let port_in ?into st fr n =
   (* the oldest result first *)
   drain_flush st;
   (* r4-slots: after a software hunt, a bit a read (frame's bitwise) *)
-  if fr.recv && fr.bitwise && fr.rxn = Some 1 && fr.hunted = 0 && n > 1 && lanes fr.line = 1 then (
+  if fr.recv && fr.bitwise && fr.rxn = Some 1 && fr.hunted = 0 && n >= 1 && lanes fr.line = 1 then (
     let r = match into with Some r -> r | None -> alloc st in
     let t = alloc st in
     for i = 0 to n - 1 do
       let pos = if fr.lsb then i else n - 1 - i in
+      (* our clock without clock-out: this bit's clock and the next one's
+         queued (one ahead) before its IN *)
+      if fr.cport <> None then
+        while fr.ck_ahead < (if i + 1 < n then 2 else 1) do
+          clock_item st fr (N 1);
+          fr.ck_ahead <- fr.ck_ahead + 1
+        done;
+      if fr.cport <> None then fr.ck_ahead <- fr.ck_ahead - 1;
       if i = 0 && pos = 0 then emit st (In { r; p = fr.port; n = N 1; al = Lsb })
       else (
         if i = 0 then emit st (Ldi { rd = r; imm = 0 });
@@ -2158,7 +2173,12 @@ let port_in ?into st fr n =
     (* r3-b1: a receive on our clock without clock-out (the data port
        cannot drive it: a ui pin): the clock port's word for this one, as
        a send's out_item has (spi_mode1's controller: SCK never moved) *)
-    if fr.recv then clock_item st fr (N (max 1 (n' / lanes fr.line)));
+    if fr.recv then (
+      let c = max 1 (n' / lanes fr.line) in
+      (* r4-slots: a clock bit the hunt queued ahead is this read's first *)
+      let c' = if fr.ck_ahead > 0 then c - 1 else c in
+      fr.ck_ahead <- 0;
+      if c' > 0 then clock_item st fr (N c'));
     (* /r3-b1 *)
     let r = match into with Some r when early = None -> r | _ -> alloc st in
     emit st (In { r; p = fr.port; n = N n'; al = al fr });
@@ -2178,6 +2198,22 @@ let port_in ?into st fr n =
 
 (* ---- soft subroutines (stuffing) ---- *)
 
+(* r4-slots: a stuffed send's first word (and the first after a partial
+   flush) is [soft_prime] bits, the accumulator's sentinel that far up and
+   the flush's count in a register (OUT nr), then 16: the first word of
+   stuffed bits is due by the end of what goes before it (HDLC's opening
+   flag: 8 bits for 16 bits of bit-by-bit stuffing). Not with NRZI (its
+   flush codes 16 bits). *)
+let soft_prime = 8
+
+let soft_init st (s : soft) =
+  let acc = List.nth s.s_regs 1 in
+  match s.s_cnt with
+  | Some c ->
+      emit st (Ldi { rd = acc; imm = 1 lsl (16 - soft_prime) });
+      emit st (Ldi { rd = c; imm = soft_prime })
+  | None -> emit st (Ldi { rd = acc; imm = 1 })
+
 (* TX putbits: src = data | 1 << n (LSB first, the sentinel above);
    acc: output, a sentinel bit; run: equal bits; last (complement mode). *)
 let soft_tx ?regs st fr ~after ~value =
@@ -2187,12 +2223,14 @@ let soft_tx ?regs st fr ~after ~value =
     Printf.sprintf "tx p%d a%d v%s nrzi%b mon%b arb%b" fr.port after (match value with None -> "c" | Some b -> if b then "1" else "0") (fr.nrzi <> None) fr.mon
       fr.arb
   in
-  let nregs = 3 + (if comp then 1 else 0) in
+  let prime = fr.nrzi = None (* r4-slots: soft_prime *) in
+  let nregs = 3 + (if comp then 1 else 0) + if prime then 1 else 0 in
   let regs = match regs with Some r -> r | None -> List.init nregs (fun _ -> alloc ~low:true st) in
   let src = List.nth regs 0 and acc = List.nth regs 1 and run = List.nth regs 2 in
   let last = if comp then List.nth regs 3 else 0 in
+  let cnt = if prime then Some (List.nth regs (nregs - 1)) else None in
   let key = key ^ " " ^ String.concat "," (List.map string_of_int regs) ^ (match fr.nrzi with Some l -> Printf.sprintf " l%d" l | None -> "") in
-  let set_flush s = (match st.cur with Some x -> x.x_flush <- s.s_flush | None -> ()); s in
+  let set_flush s = (match st.cur with Some x -> x.x_flush <- s.s_flush; if prime then x.x_soft_first <- soft_prime | None -> ()); s in
   match List.find_opt (fun s -> s.s_key = key) st.softs with
   | Some s -> set_flush s
   | None ->
@@ -2222,8 +2260,9 @@ let soft_tx ?regs st fr ~after ~value =
                 nrzi_tx st { fr with lsb = false } t 16;
                 out_item st fr ~f:fl ~msb:true t (N 16);
                 release st t
-            | None -> out_item st fr ~f:fl ~msb:true acc (N 16));
+            | None -> out_item st fr ~f:fl ~msb:true acc (match cnt with Some c -> Nr c | None -> N 16));
             emit st (Ldi { rd = acc; imm = 1 });
+            (match cnt with Some c -> emit st (Ldi { rd = c; imm = 16 }) | None -> ());
             emit st (Jmp { target = back })
           in
           (f, body, ops0)
@@ -2308,10 +2347,12 @@ let soft_tx ?regs st fr ~after ~value =
       in
       flush_ops :=
         (match fr.nrzi with Some _ -> List.init 13 (fun _ -> B.Alu { f = XOR; rd = acc; ra = acc; b = I 1; aux = 0 }) | None -> [])
-        @ [ B.Out { p = fr.port; r = acc; n = N 16; f = fl; msb = true }; Ldi { rd = acc; imm = 1 }; Jmp { target = 0 } ]
+        @ [ B.Out { p = fr.port; r = acc; n = (match cnt with Some c -> Nr c | None -> N 16); f = fl; msb = true }; Ldi { rd = acc; imm = 1 } ]
+        @ (match cnt with Some c -> [ B.Ldi { rd = c; imm = 16 } ] | None -> [])
+        @ [ B.Jmp { target = 0 } ]
         @ (match fr.cport with Some cp -> [ B.Out { p = cp; r = fr.ckr; n = N 16; f = B.tx_flags; msb = false } ] | None -> []);
       st.pending_subs <- st.pending_subs @ [ gen ];
-      let s = { s_key = key; s_label = l; s_regs = regs; s_bit = bit_ops; s_flush = !flush_ops; s_kind = Ev_soft } in
+      let s = { s_key = key; s_label = l; s_regs = regs; s_bit = bit_ops; s_flush = !flush_ops; s_cnt = cnt; s_kind = Ev_soft } in
       st.softs <- s :: st.softs;
       set_flush s
 
@@ -2414,7 +2455,7 @@ let soft_rx st fr ~after ~value =
             Alu { f = OR; rd = dacc; ra = dacc; b = R b; aux = 0 }; B { cc = NC; target = 0 } ]
       in
       st.pending_subs <- st.pending_subs @ [ gen ];
-      let s = { s_key = key; s_label = l; s_regs = regs; s_bit = bit_ops; s_flush = []; s_kind = Ev_in } in
+      let s = { s_key = key; s_label = l; s_regs = regs; s_bit = bit_ops; s_flush = []; s_cnt = None; s_kind = Ev_in } in
       st.softs <- s :: st.softs;
       s
 
@@ -2707,7 +2748,7 @@ let flush_soft_partial st fr =
       out_item st fr ~msb:true acc (Nr n);
       event_ev st Ev_out 1;
       place st skip;
-      emit st (Ldi { rd = acc; imm = 1 });
+      soft_init st s (* r4-slots *);
       release st n
 
 (* ---------------- Receiving bits ---------------- *)
@@ -3417,7 +3458,8 @@ and item1 st fr ~sending (n : node) =
       let s = if sending && fr.oe then soft_tx st fr ~after ~value else soft_rx st fr ~after ~value in
       (* init: acc := sentinel, run := 0, last := idle *)
       let acc = List.nth s.s_regs 1 and run = List.nth s.s_regs 2 in
-      if sending && fr.oe then emit st (Ldi { rd = acc; imm = 1 });
+      ignore acc;
+      if sending && fr.oe then soft_init st s (* r4-slots *);
       emit st (Ldi { rd = run; imm = 0 });
       if value = None then emit st (Ldi { rd = List.nth s.s_regs 3; imm = 1 });
       let outer = fr.soft and outer_stuff = fr.stuff in
@@ -3740,7 +3782,7 @@ let soft_pulses_tx ?src ?(check = None) st _fr ~(pin : pin) ~zero ~one =
       let bit : B.op list =
         ((B.Alu { f = SHR; rd = src; ra = src; b = I 1; aux = 0 } :: B.B { cc = NC; target = 0 } :: sym worst) @ [ Jmp { target = 0 }; Bi { kind = Bne; ra = src; imm = 1; target = 0 } ])
       in
-      let s = { s_key = key; s_label = l; s_regs = [ src; tr ]; s_bit = bit; s_flush = []; s_kind = Ev_drv } in
+      let s = { s_key = key; s_label = l; s_regs = [ src; tr ]; s_bit = bit; s_flush = []; s_cnt = None; s_kind = Ev_drv } in
       st.softs <- s :: st.softs;
       s
 
@@ -3910,7 +3952,7 @@ let soft_pulses_answer st ~(pin : pin) ~zero ~one =
       let bit : B.op list =
         ((B.Alu { f = SHR; rd = src; ra = src; b = I 1; aux = 0 } :: B.B { cc = NC; target = 0 } :: sym worst) @ [ Jmp { target = 0 }; idle; Bi { kind = Bne; ra = src; imm = 1; target = 0 } ])
       in
-      let s = { s_key = key; s_label = l; s_regs = [ src; tr ]; s_bit = bit; s_flush = []; s_kind = Ev_drv } in
+      let s = { s_key = key; s_label = l; s_regs = [ src; tr ]; s_bit = bit; s_flush = []; s_cnt = None; s_kind = Ev_drv } in
       st.softs <- s :: st.softs;
       s
 (* /r3-b2 *)
@@ -3957,7 +3999,7 @@ let soft_pulses_rx st fr ~(pin : pin) ~zero ~one ~read ~answer =
       st.pending_subs <- st.pending_subs @ [ gen ];
       ignore fr;
       ignore one;
-      let s = { s_key = key; s_label = l; s_regs = [ b; dacc; b ]; s_bit = body @ [ B { cc = NC; target = 0 } ]; s_flush = []; s_kind = (if answer then Ev_drv else Ev_in) } in
+      let s = { s_key = key; s_label = l; s_regs = [ b; dacc; b ]; s_bit = body @ [ B { cc = NC; target = 0 } ]; s_flush = []; s_cnt = None; s_kind = (if answer then Ev_drv else Ev_in) } in
       st.softs <- s :: st.softs;
       s
 
@@ -3997,7 +4039,7 @@ let soft_pulses_read st ~(pin : pin) ~one ~read =
         st.cur <- cur
       in
       st.pending_subs <- st.pending_subs @ [ gen ];
-      let s = { s_key = key; s_label = l; s_regs = [ b; dacc; b ]; s_bit = body @ [ B { cc = NC; target = 0 } ]; s_flush = []; s_kind = Ev_drv } in
+      let s = { s_key = key; s_label = l; s_regs = [ b; dacc; b ]; s_bit = body @ [ B { cc = NC; target = 0 } ]; s_flush = []; s_cnt = None; s_kind = Ev_drv } in
       st.softs <- s :: st.softs;
       s
 
@@ -4596,7 +4638,11 @@ let hunt st fr (h : hunt) =
      interpreter's: 1 = no change): each raw bit's change from the level,
      compared against the pattern's complement; the level follows *)
   let wire = match fr.nrzi with Some _ -> lnot wire land mask w | None -> wire in
+  (* our clock without clock-out: a clock bit a hunted bit, one ahead (the
+     last pass leaves the next bit's queued: ck_ahead) *)
+  if fr.cport <> None then clock_item st fr (N 1);
   loop_trace st None (fun () ->
+      if fr.cport <> None then clock_item st fr (N 1);
       emit st (In { r = b; p = fr.port; n = N 1; al = Lsb });
       event_ev st Ev_in 1;
       (match fr.nrzi with
@@ -4628,6 +4674,7 @@ let hunt st fr (h : hunt) =
   (match el with Some l -> emit st (Jmp { target = l }) | None -> ());
   place st found;
   fr.bitwise <- true (* r4-slots *);
+  if fr.cport <> None then fr.ck_ahead <- 1;
   release st b;
   (match acc with Some a -> release st a | None -> ());
   match cnt with Some c -> release st c | None -> ()
@@ -4820,7 +4867,7 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
     | None ->
         st.acc <- [];
         let x =
-          { x_name = name; x_mode = mode; x_p = p; x_sample = sample; x_recv = recv; x_trace = []; x_flush = []; x_port = -1; x_tail = 0; x_from = []; x_in = List.map (fun (s, g) -> (s, List.rev g)) st.pend; x_armed = None (* r3-a *); x_wake = None (* r3-b2 *) }
+          { x_name = name; x_mode = mode; x_p = p; x_sample = sample; x_recv = recv; x_trace = []; x_flush = []; x_port = -1; x_tail = 0; x_from = []; x_in = List.map (fun (s, g) -> (s, List.rev g)) st.pend; x_armed = None (* r3-a *); x_wake = None (* r3-b2 *); x_soft_first = 16 }
         in
         (* r3-b2: configured before the wait for its edge *)
         (match !wake_next with Some d when recv -> x.x_wake <- Some d | _ -> ());
@@ -4883,7 +4930,7 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
       in
       let fr =
         { line; port; recv; lsb = line.bit_order = Lsb_first; mon = false; arb = false; oe = not recv; crcs = []; pars = []; pending = []; pend_skip = 0; soft = None;
-          soft_regs = []; chars = None; char_bits = []; nrzi; last_out = false; lost = None; stuff = None; preclk = 0; hunted = 0; bitwise = false; cport; ckr;
+          soft_regs = []; chars = None; char_bits = []; nrzi; last_out = false; lost = None; stuff = None; preclk = 0; hunted = 0; bitwise = false; ck_ahead = 0; cport; ckr;
           rxn = (if recv && (continuing <> None || armed_here (* r3-a *)) then List.assoc_opt port st.rxq else None); keep = false; seg0 = 0 (* r3-de *) }
       in
       (match hunt_ with Some h when recv && continuing = None -> if hw_hunt then hunt_hw st fr h ~p ~next_read:(next_read_after its h.pattern.width) else hunt st fr h | _ -> ());
@@ -5083,7 +5130,7 @@ and pulses_transfer st line ~recv ~continuing zero one read its =
   configure st pn { mode; pa; pb; ext };
   let fr =
     { line; port = pn; recv; lsb = line.bit_order = Lsb_first; mon = false; arb = false; oe = not recv; crcs = []; pars = []; pending = []; pend_skip = 0; soft = None;
-      soft_regs = []; chars = None; char_bits = []; nrzi = None; last_out = false; lost = None; stuff = None; preclk = 0; hunted = 0; bitwise = false; cport = None; ckr = 0;
+      soft_regs = []; chars = None; char_bits = []; nrzi = None; last_out = false; lost = None; stuff = None; preclk = 0; hunted = 0; bitwise = false; ck_ahead = 0; cport = None; ckr = 0;
       rxn = (if recv && continuing then List.assoc_opt pn st.rxq else None); keep = false; seg0 = 0 (* r3-de *) }
   in
   if recv then rx_item st fr 1;

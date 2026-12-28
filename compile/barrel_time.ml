@@ -94,8 +94,11 @@ let rec loops ?crc_wide isa (tl : L.tl list) =
     tl
 
 (* soft bits gather into 16-bit OUT words, each with the flush's work *)
-let group_soft ~flush ?(flush_ops = []) evs =
+let group_soft ~flush ?(flush_ops = []) ?(first = 16) evs =
   let out = ref [] and pb = ref 0 and pc = ref 0 and po = ref [] in
+  (* r4-slots: the first word after a start or a partial flush has
+     [first] bits (Barrel_lower.soft_prime), then 16 *)
+  let lim = ref first in
   let word bits c ops = { k = L.Ev_out; bits; c; ops } in
   List.iter
     (fun e ->
@@ -104,8 +107,9 @@ let group_soft ~flush ?(flush_ops = []) evs =
           pb := !pb + 1;
           pc := !pc + e.c;
           po := !po @ e.ops;
-          if !pb = 16 then (
-            out := word 16 (!pc + flush) (!po @ flush_ops) :: !out;
+          if !pb = !lim then (
+            out := word !lim (!pc + flush) (!po @ flush_ops) :: !out;
+            lim := 16;
             pb := 0;
             pc := 0;
             po := [])
@@ -114,11 +118,13 @@ let group_soft ~flush ?(flush_ops = []) evs =
           pc := !pc + e.c;
           po := !po @ e.ops
       | L.Ev_out when !pb > 0 ->
+          lim := first;
           out := { e with bits = !pb; c = e.c + !pc; ops = !po @ e.ops } :: !out;
           pb := 0;
           pc := 0;
           po := []
       | _ ->
+          if e.k <> L.Ev_ops then lim := first;
           if !pb > 0 then (
             out := word !pb (!pc + flush) (!po @ flush_ops) :: !out;
             pb := 0;
@@ -436,7 +442,7 @@ let hottest evs =
 let events ?crc_wide isa (x : L.xfer) =
   let flush = cost ?crc_wide isa x.x_flush in
   let flush_ops = facts_of ?crc_wide isa x.x_flush in
-  group_soft ~flush ~flush_ops (flat ?crc_wide isa (List.rev x.x_trace))
+  group_soft ~flush ~flush_ops ~first:x.x_soft_first (flat ?crc_wide isa (List.rev x.x_trace))
 
 (* the junctions into [x] at k slots: the latest (cycles late, from
    which transfer), if any is late *)
@@ -496,8 +502,9 @@ let analyse ?crc_wide isa (x : L.xfer) =
   let rec first ?alone k = if k > 8 then None else if fst (fits ?alone k) then Some k else first ?alone (k + 1) in
   let _, v1 = fits 1 in
   let why8 =
-    let _, va = fits ~alone:true 8 and _, v8 = fits 8 in
-    let st = List.filter_map (fun (ops, b) -> let c = R.pass_cycles R.variant 8 ops in if b > 0 && c > b * max 1 x.x_p then Some (Printf.sprintf "steady %d/%d" c (b * max 1 x.x_p)) else None) steady in
+    let kw = match Sys.getenv_opt "JS_WHY_K" with Some k -> int_of_string k | None -> 8 in
+    let _, va = fits ~alone:true kw and _, v8 = fits kw in
+    let st = List.filter_map (fun (ops, b) -> let c = R.pass_cycles R.variant kw ops in if b > 0 && c > b * max 1 x.x_p then Some (Printf.sprintf "steady %d/%d" c (b * max 1 x.x_p)) else None) steady in
     String.concat "; " (List.filter (( <> ) "") ([ (if va.why <> "" then "alone: " ^ va.why else ""); (if v8.why <> va.why then v8.why else "") ] @ st))
   in
   let r, wb, wc = hottest evs in

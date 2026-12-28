@@ -381,12 +381,12 @@ let details isa i =
       List.iteri
         (fun n (x : L.xfer) ->
           let a = Tm.analyse ~crc_wide isa x in
-          let evs = Tm.group_soft ~flush:(Tm.cost ~crc_wide isa x.x_flush) (Tm.flat ~crc_wide isa (List.rev x.x_trace)) in
+          let evs = Tm.group_soft ~flush:(Tm.cost ~crc_wide isa x.x_flush) ~first:x.x_soft_first (Tm.flat ~crc_wide isa (List.rev x.x_trace)) in
           pr "    transfer %d: %s %s P=%d sample %d: slots %s; at 1 slot: %s%s; events:" n (line_name x) (if x.x_recv then "receive" else "send") x.x_p x.x_sample (so a.slots)
             (if a.why1 = "" then "ok" else a.why1) (if a.pause1 > 0 then Printf.sprintf " (pause %d)" a.pause1 else "");
           List.iteri (fun j (e : Tm.fev) -> if j < 40 then pr " %s%d/%d" (Tm.ev_name e.k) e.bits e.c) evs;
           pr "\n";
-          if a.slots = None then pr "      at 8 slots: %s\n" (if a.why8 = "" then "ok" else a.why8);
+          if a.slots = None then pr "      at 8 slots: %s; alone: slots %s\n" (if a.why8 = "" then "ok" else a.why8) (so a.slots_alone);
           List.iter
             (fun ((x0 : L.xfer), gap) ->
               let n0 = match List.find_index (fun y -> y == x0) r.xfers with Some j -> j | None -> -1 in
