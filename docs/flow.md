@@ -308,7 +308,41 @@ SRAMs, 71.8% core use, longest path 8.69 ns.
     drift (~20 cycles a hold step), ow_device's vars live in registers
     (the host reads 0), can_fd's receiver arms after the SOF edge (its rsy
     word hard-syncs on the next fall, 4 bits on).
-- Images that do not fit: slots > 8 (biss, can, mdio, sd, swd), the
+- **round 4, slots** (r4-e2e-slots; issue variant C): the instances an
+  image refused with "slots > 8" (a transfer alone over 8 slots). tport
+  takes no item behind a 1-bit keep word once it started (all of it is its
+  last bit) and, behind any keep word, only between its result's IN and
+  the next bit's start; the lowering kept items there. Now:
+  - a software hunt's receive reads on with the hunt's 1-bit repeating
+    item, a bit a read (IN, INS; port_in's bitwise), and decodes NRZI per
+    bit (the interpreter hunts the decoded bits; the compiled hunt
+    compared raw ones); on our clock without clock-out it sends a clock
+    bit a bit, one ahead (nrzi_rx: >8 -> 4 slots, PASS);
+  - the setup the r3-b1 hoist moves before an event WAIT leaves the
+    transfer's timing trace (srx: >8 -> 8); soft_rx's complement path no
+    longer XORs into r0 (it was b when b was r0: srx PASS; CAN's receive
+    had it too);
+  - a send's data keep word (~into) goes before the IN of the one before,
+    its LD with it, the IN's ST after (spi_controller: >8 -> 1, spi_write
+    PASS; spi_read fails on the open-loop start, below);
+  - a send's released OUT after an IN its tests branch on (to an ~else_)
+    goes right after the IN (mdio: >8 -> 4; fails on the host's start of
+    the second transaction, 167 cycles late);
+  - a stuffed send's first word (and the first after a partial flush) is 8
+    bits (OUT nr, the count in a register; not under NRZI or complement
+    stuffing: registers), so it is ready by the end of the opening flag
+    (hdlc_transmitter: alone >8 -> 8; the image still needs the data SRAM,
+    1104 > 1024, and 12 slot entries);
+  - no RX item before a 1-bit IN on our clock without clock-out (it hung
+    the port: SSI); biss/ssi's encoder_master is refused again, honestly.
+  Left (> 8 alone): encoder_master (SSI's expect bit, then a run-time
+  width field: bitwise reads of a run-time width would do), sd_host's
+  block read (a 4-lane stream after a software hunt), fb_rx (an 8-bit item
+  behind the reserved 1-bit word, with the count's test between),
+  audio_clocks (8 alone, the image's sum is 10: 14 ops in the frame's
+  first bit). jsc -v prints why at 8 slots (JS_WHY_K=k: at k) and the
+  slots alone; E2E_DETAILS=1 the same and the listing per e2e program.
+- Images that do not fit: slots > 8 (biss, sd, fb_rx), the
   program or data SRAM (lin, dmx512, hdlc, probe_and_can). A clock pin
   that several data ports clock in turn (jtag: tap and scan; qspi: spi
   tx, spi rx and quad) fits since round 2: bchip's shared-clock pin
