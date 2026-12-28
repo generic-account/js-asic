@@ -53,7 +53,7 @@ let sum f l = List.fold_left (fun s x -> s + f x) 0 l
 let lx_timing : string list = []
 let lx_alpha : string list = []
 let lx_data : string list = []
-let lx_clock : string list = [ "field ~order"; "line ~de" ]
+let lx_clock : string list = [ "field ~order"; "line ~de"; "Timing.clocked_by ~release_at_edge" ]
 let lowered_exts = lx_timing @ lx_alpha @ lx_data @ lx_clock
 let unlowered (p : process) = List.filter (fun e -> not (List.exists (fun pre -> String.starts_with ~prefix:pre e) lowered_exts)) (Ir.extensions p)
 
@@ -1648,7 +1648,15 @@ let transfer st (line : line) ~recv (hunt : hunt option) (its : node list) =
         st.words <- st.words + 2 + sum (fun l -> (2 * List.length l) + 5) [ zero; one ])
   | _ -> ());
   let tail = st.acc + match (line.timing, recv) with Pulses _, false when held -> 1 | _ -> 0 in
-  st.pend <- [ (Jx x, if not held then [ Jops tail ] else [ Jtxr; Jops tail ]) ]
+  st.pend <- [ (Jx x, if not held then [ Jops tail ] else [ Jtxr; Jops tail ]) ];
+  (* lx-clock: ~release_at_edge (compile/barrel_lower.ml's rae_wait): a
+     driven last bit; the next step that is not a transfer on the line
+     waits for the port's idle (a PCFG). The gap stays as it is (strict:
+     a transfer that goes on with the line has no wait) *)
+  (match line.timing with
+  | Clocked_by { release_at_edge = true; _ } when (match List.rev its with By_receiver _ :: _ -> recv | _ :: _ -> not recv | [] -> false) -> op st 1
+  | _ -> ())
+  (* /lx-clock *)
   (* /r3-a *)
 
 (* a timer of n cycles: ADDT, WAIT; over [t_max] a loop of chunks (LDI,

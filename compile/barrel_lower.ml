@@ -1770,6 +1770,19 @@ let de_cur : (int * int * int) option ref = ref None
 let de_ats : (B.op * B.op) list ref = ref []
 let not_lead a at o = o != a && o != at && not (List.exists (fun (k, d) -> k == at && d == o) !de_ats)
 
+(* lx-clock: clocked_by ~release_at_edge: the port whose last driven bit
+   releases at its next change edge (the ck port goes idle there by
+   itself), waited for (PCFG to no register: until idle) before the next
+   timed step, a step that is not a transfer, or the transaction's end;
+   a transfer that goes on with the line drops it *)
+let rae_wait : int option ref = ref None
+let rae_flush st =
+  match !rae_wait with
+  | Some p ->
+      rae_wait := None;
+      emit st (Pcfg { p; reg = 3; sub = Pm.x_wait; b = R 0 })
+  | None -> ()
+
 let de_item st (f : B.pf) (n : B.count) =
   match !de_cur with
   | Some (p, ones, zeros) ->
@@ -4723,6 +4736,9 @@ let hand_over st port ~continuing =
 let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : node list) =
   let mode, p, sample = line_mode line in
   let continuing = match st.last_line with Some (l, x) when T.same_line l line && x.x_mode = mode -> Some x | _ -> None in
+  (* lx-clock: ~release_at_edge: a transfer that goes on with the line takes the edge as its own *)
+  (match !rae_wait with Some p when continuing <> None && st.last_port = Some p -> rae_wait := None | Some _ -> rae_flush st | None -> ());
+  (* /lx-clock *)
   (* r3-a: the held level of the send this one continues: not needed *)
   (match (st.held, continuing) with
   | Some (_, _, x0, _), Some x' when x0 == x' && not recv -> st.held <- None
@@ -5011,6 +5027,53 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
       if (not recv) && st.ons > 0 then open_sends := port :: List.filter (( <> ) port) !open_sends;
       (* /r3-c *)
       if cport <> None then release st ckr;
+      (* lx-clock: ~release_at_edge: the last bit driven by this side *)
+      (match line.timing with
+      | Clocked_by { release_at_edge = true; _ } ->
+          let last_driven = match List.rev its with By_receiver _ :: _ -> recv | _ :: _ -> not recv | [] -> false in
+          if last_driven then (
+            (if recv then
+               (* the driven word behind the last RX word, before its IN (a
+                  pending item is taken at the word's last read, and starts at
+                  the change edge after it); that RX word not repeating (a
+                  repeat would take the edge) *)
+               (* [ack OUT; its LDI rd; plain ops; the IN; ...]: the LDI and
+                  the OUT go before the IN; the ops between, after it, see
+                  what they saw if they do not read rd, or the IN wrote rd *)
+               let rec mid rd acc = function
+                 | C.Op (In { p = pi; r = ir; _ } as o_in) :: rest when pi = port ->
+                     let ok o = ir = rd || not (List.mem rd (B.effects o).r) in
+                     if List.for_all (function C.Op o -> ok o | C.Lab _ -> false) acc then Some (List.rev acc, o_in, rest) else None
+                 | C.Op o :: rest when plain o -> mid rd (C.Op o :: acc) rest
+                 | _ -> None
+               in
+               let rec fix = function
+                 | C.Op (Out { p = q; r = rr; n = rn; f = g; msb } as o0) :: r when q = port && g.keep && not g.tx ->
+                     let o1 = B.Out { p = q; r = rr; n = rn; f = { g with rep = false }; msb } in
+                     if List.memq o0 st.timed_ops then st.timed_ops <- o1 :: st.timed_ops;
+                     st.attr <- (o1, (match List.assq_opt o0 st.attr with Some c -> c | None -> st.cat)) :: st.attr;
+                     Some (C.Op o1 :: r)
+                 | (C.Op o as c) :: r when plain o || (match o with Out { p = q; _ } | Pcfg { p = q; _ } -> q <> port | _ -> false) -> Option.map (fun r -> c :: r) (fix r)
+                 | _ -> None
+               in
+               let refuse () = unsupported "barrel: ~release_at_edge: the driven last bits must be one constant word right after one RX word of their own (not lowered)" in
+               match st.c.rev with
+               | C.Op (Out { p; f; _ } as o_ack) :: C.Op (Ldi { rd; _ } as ldi) :: rest when p = port && f.tx && not f.keep -> (
+                   match mid rd [] rest with
+                   | Some (between, o_in, rest) -> (
+                       match fix rest with
+                       | Some rest' ->
+                           (* last: it ends the port's run (no underrun at the edge) *)
+                           let o_ack1 = match o_ack with B.Out o -> B.Out { o with f = { o.f with last = true } } | o -> o in
+                           if List.memq o_ack st.timed_ops then st.timed_ops <- o_ack1 :: st.timed_ops;
+                           st.attr <- (o_ack1, (match List.assq_opt o_ack st.attr with Some c -> c | None -> st.cat)) :: st.attr;
+                           st.c.rev <- between @ (C.Op o_in :: C.Op o_ack1 :: C.Op ldi :: rest');
+                           st.rxq <- List.remove_assoc port st.rxq
+                       | None -> refuse ())
+                   | None -> refuse ())
+               | _ -> refuse ());
+            rae_wait := Some port)
+      | _ -> ());
       (* lx-clock *)
       (match !de_cur with
       | Some (_, ones, zeros) ->
@@ -5444,6 +5507,9 @@ and step1 st (n : node) =
   | Branch _ -> ()
   | _ -> open_sends := []);
   (* /r3-c *)
+  (* lx-clock: ~release_at_edge: a step that is not a transfer waits for the edge *)
+  (match n with Send _ | Receive _ | Assign _ | Push _ | Pop _ -> () | _ -> rae_flush st);
+  (* /lx-clock *)
   match n with
   | Branch (c, a, b) when split_point st c <> None ->
       let s = Option.get (split_point st c) in
@@ -5925,6 +5991,7 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
         st.pend <- [];
         open_sends := [] (* r3-c *);
         steps st t.body;
+        rae_flush st (* lx-clock *);
         (* r3-c: as at a FAIL, the receives left running stop *)
         List.iter (fun p -> emit st (Pabort { p })) (List.sort_uniq compare st.rx_open);
         (* /r3-c *)
