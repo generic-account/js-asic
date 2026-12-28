@@ -82,7 +82,7 @@ let tokens nm (evs : E.ev list) =
       | E.Sample (k, v) ->
           let k = if String.starts_with ~prefix:"pin" k then (match int_of_string_opt (String.sub k 3 (String.length k - 3)) with Some id -> nm.pin id | None -> k) else k in
           [ Sampled (k, v) ]
-      | E.Hold -> [])
+      | E.Hold | E.Seg _ -> [])
     evs
 
 let show_tok = function

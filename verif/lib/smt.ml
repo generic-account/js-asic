@@ -107,6 +107,7 @@ let tru = of_int ~width:1 1
 let fls = of_int ~width:1 0
 let of_bool b = if b then tru else fls
 let is_const t = match t.node with Const _ -> true | _ -> false
+let ite_parts t = match t.node with Ite (c, a, b) -> Some (c, a, b) | _ -> None
 let const_string t = match t.node with Const s -> Some s | _ -> None
 
 (* the value of a constant of at most 62 bits *)
@@ -127,7 +128,28 @@ let same a b = if a.width <> b.width then invalid_arg (Printf.sprintf "Smt: widt
 let map2 f a b = String.init (String.length a) (fun i -> f a.[i] b.[i])
 let bitop f a b = map2 (fun x y -> if f (x = '1') (y = '1') then '1' else '0') a b
 
-let not_ a =
+(* forward: extract and concat (defined below), for splitting bitwise ops
+   over concatenations (bit-level facts stay visible: a sentinel shifted
+   down, a byte zero-extended) *)
+let extract_f : (t -> int -> int -> t) ref = ref (fun _ _ _ -> assert false)
+let concat_f : (t -> t -> t) ref = ref (fun _ _ -> assert false)
+
+(* the width of the low part to split [a] and [b] at: a concat (or a
+   constant beside one) on either side *)
+let split_at a b =
+  let lo t = match t.node with Concat (_, l) -> Some l.width | _ -> None in
+  let is_c t = match t.node with Const _ | Concat _ -> true | _ -> false in
+  if not (is_c a && is_c b) then None
+  else match (lo a, lo b) with Some w, _ | None, Some w -> Some w | None, None -> None
+
+let split2 f a b =
+  match split_at a b with
+  | Some w when w > 0 && w < a.width ->
+      let hi t = !extract_f t (t.width - 1) w and lo t = !extract_f t (w - 1) 0 in
+      Some (f (hi a) (hi b), f (lo a) (lo b))
+  | _ -> None
+
+let rec not_ a =
   match a.node with
   | Const s -> const_bits (String.map (fun c -> if c = '1' then '0' else '1') s)
   | Not x -> x
@@ -140,7 +162,10 @@ and and_ a b =
   | _ when is_zero a || is_ones b -> a
   | _ when is_zero b || is_ones a -> b
   | _ when a == b -> a
-  | _ -> mk (if a.id < b.id then And (a, b) else And (b, a)) a.width
+  | _ -> (
+      match split2 and_ a b with
+      | Some (h, l) -> !concat_f h l
+      | None -> mk (if a.id < b.id then And (a, b) else And (b, a)) a.width)
 
 and or_ a b =
   same a b;
@@ -149,9 +174,12 @@ and or_ a b =
   | _ when is_zero a || is_ones b -> b
   | _ when is_zero b || is_ones a -> a
   | _ when a == b -> a
-  | _ -> mk (if a.id < b.id then Or (a, b) else Or (b, a)) a.width
+  | _ -> (
+      match split2 or_ a b with
+      | Some (h, l) -> !concat_f h l
+      | None -> mk (if a.id < b.id then Or (a, b) else Or (b, a)) a.width)
 
-let xor a b =
+let rec xor a b =
   same a b;
   match (a.node, b.node) with
   | Const x, Const y -> const_bits (bitop ( <> ) x y)
@@ -160,7 +188,10 @@ let xor a b =
   | _ when a == b -> zero a.width
   | _ when is_ones a -> not_ b
   | _ when is_ones b -> not_ a
-  | _ -> mk (if a.id < b.id then Xor (a, b) else Xor (b, a)) a.width
+  | _ -> (
+      match split2 xor a b with
+      | Some (h, l) -> !concat_f h l
+      | None -> mk (if a.id < b.id then Xor (a, b) else Xor (b, a)) a.width)
 
 (* arithmetic on constant strings of any width *)
 let add_bits ?(carry = false) x y =
@@ -193,7 +224,7 @@ let sub a b =
   | _ when a == b -> zero a.width
   | _ -> mk (Sub (a, b)) a.width
 
-let eq a b =
+let rec eq a b =
   same a b;
   match (a.node, b.node) with
   | Const x, Const y -> of_bool (x = y)
@@ -202,7 +233,10 @@ let eq a b =
   | _ when a.width = 1 && is_ones a -> b
   | _ when a.width = 1 && is_zero b -> not_ a
   | _ when a.width = 1 && is_zero a -> not_ b
-  | _ -> mk (if a.id < b.id then Eq (a, b) else Eq (b, a)) 1
+  | _ -> (
+      match split2 eq a b with
+      | Some (h, l) -> and_ h l
+      | None -> mk (if a.id < b.id then Eq (a, b) else Eq (b, a)) 1)
 
 let ult a b =
   same a b;
@@ -255,6 +289,7 @@ and ite c a b =
       else if a.width = 1 && is_zero a && is_ones b then not_ c
       else mk (Ite (c, a, b)) a.width
 
+let () = extract_f := extract; concat_f := concat
 let concat_list = function [] -> invalid_arg "Smt.concat_list" | x :: r -> List.fold_left concat x r
 let zext a w = if w = a.width then a else if w < a.width then extract a (w - 1) 0 else concat (zero (w - a.width)) a
 let resize a w = zext a w

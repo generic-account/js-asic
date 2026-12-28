@@ -12,6 +12,7 @@ type t = {
   homes : ((int * int) * home) list; (* (var id, word) *)
   persist : int;
   ports : (int * string) list; (* port, line key *)
+  ticks : (int * int) list; (* port, cycles a count *)
   chans : (int * int) list; (* index, channel id *)
   pins : (int * int) list; (* chip pin, pin id *)
   conds : (int * (string * string * int * bool * int * int)) list; (* k -> a, b, lut, held, thr (-1 run-time), ts *)
@@ -27,7 +28,7 @@ type t = {
 let read file =
   let ic = open_in file in
   let words = ref [] and entries = ref [] and homes = ref [] and persist = ref 0 and ports = ref [] and chans = ref [] and pins = ref [] and conds = ref [] and flags = ref [] and tables = ref [] and prerun = ref [] and segs = ref []
-  and polys = ref [] and states = ref [] and handlers = ref [] and late = ref [] and who = ref ("", "", "") in
+  and polys = ref [] and ticks = ref [] and states = ref [] and handlers = ref [] and late = ref [] and who = ref ("", "", "") in
   (try
      while true do
        let l = input_line ic in
@@ -42,6 +43,7 @@ let read file =
        | [ "home"; id; k; "r"; r ] -> homes := ((int_of_string id, int_of_string k), Reg (int_of_string r)) :: !homes
        | [ "home"; id; k; "p"; o ] -> homes := ((int_of_string id, int_of_string k), Page (int_of_string o)) :: !homes
        | [ "persist"; m ] -> persist := int_of_string m
+       | [ "tick"; p; u ] -> ticks := (int_of_string p, int_of_string u) :: !ticks
        | "port" :: p :: _ -> ports := (int_of_string p, rest 2) :: !ports
        | [ "chan"; ix; id ] -> chans := (int_of_string ix, int_of_string id) :: !chans
        | [ "pin"; n; id ] -> pins := (int_of_string n, int_of_string id) :: !pins
@@ -61,6 +63,6 @@ let read file =
   let words = List.sort compare !words in
   let ops = Array.of_list (List.map (fun (_, w) -> B.decode_a w) words) in
   let b, i, p = !who in
-  { board = b; instance = i; process = p; ops; entries = List.rev !entries; homes = List.rev !homes; persist = !persist; ports = List.rev !ports; chans = List.rev !chans;
+  { board = b; instance = i; process = p; ops; entries = List.rev !entries; homes = List.rev !homes; persist = !persist; ports = List.rev !ports; ticks = List.rev !ticks; chans = List.rev !chans;
     pins = List.rev !pins; conds = List.rev !conds; flags = List.rev !flags; tables = List.rev !tables; polys = List.rev !polys; states = List.rev !states; handlers = List.rev !handlers; late = !late;
     prerun = List.map (fun (a, ix) -> (a, (ix, Option.value ~default:0 (List.assoc_opt a !segs)))) !prerun }

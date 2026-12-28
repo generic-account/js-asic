@@ -10,6 +10,8 @@
      home <var id> <word> p <offset>        block boundary (all of them)
      persist <mask>                       registers that outlive a transaction
      port <p> <line key>                  port p carries this line
+     tick <p> <u>                         port p's count is u cycles (pulse
+                                          segments, AT)
      chan <index> <channel id>            CHK/POP/PUSH channel numbers
      pin <chip pin> <pin id>              DRV/RDP/pin-low chip ports
      cent <k> <a> <b> <lut> <held> <thr> <ts>
@@ -52,6 +54,7 @@ type info = {
   conds : Cond_net.entry list;
   flags : int list;
   polys : (int * int) list;
+  ticks : (int * int) list; (* port, cycles a count *)
   machines : (Ir.node * (int * int) list * int list) list; (* node, state labels, handler labels *)
 }
 
@@ -72,7 +75,8 @@ let () =
         pending := List.filter (fun (s, _) -> s != st) !pending;
         let info =
           { homes = Hashtbl.fold (fun k h acc -> (k, h) :: acc) st.L.homes [] |> List.sort compare; ports = st.L.ports; chans = st.L.chans;
-            pins = Hashtbl.fold (fun id n acc -> (id, n) :: acc) st.L.pins [] |> List.sort compare; conds = st.L.cn.es; flags = st.L.cn.flags; polys = st.L.polys; machines = ms }
+            pins = Hashtbl.fold (fun id n acc -> (id, n) :: acc) st.L.pins [] |> List.sort compare; conds = st.L.cn.es; flags = st.L.cn.flags; polys = st.L.polys;
+            ticks = List.map (fun (_, port) -> (port, L.port_tick st port)) st.L.ports |> List.sort_uniq compare; machines = ms }
         in
         infos := (r.unopt, info) :: !infos)
 
@@ -107,6 +111,7 @@ let write ~dir (inst : Ir.instance) (i : Barrel.inst) =
           List.iter (fun ((id, k), h) -> match h with L.Hreg reg -> p "home %d %d r %d\n" id k reg | Hpage off -> p "home %d %d p %d\n" id k off) info.homes;
           p "persist %d\n" r.persist;
           List.iter (fun (k, port) -> p "port %d %s\n" port k) info.ports;
+          List.iter (fun (port, u) -> p "tick %d %d\n" port u) info.ticks;
           List.iteri (fun ix c -> p "chan %d %d\n" ix c) info.chans;
           List.iter (fun (id, n) -> p "pin %d %d\n" n id) info.pins;
           let src : Cond_net.src -> string = function Pin q -> Printf.sprintf "P%d" q.pin_id | Flag v -> Printf.sprintf "F%d" v | Ent e -> Printf.sprintf "E%d" e | Zero -> "Z" in

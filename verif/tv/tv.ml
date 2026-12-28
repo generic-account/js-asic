@@ -57,22 +57,40 @@ let norm (evs : E.ev list) =
   in
   merge flat
 
-(* a drive of a line's tx pin to the line's idle level right after a
-   frame on the line (the barrel's held level at a send's end): the line
-   idles there either way *)
-let drop_idle_drives (lines : (string * line) list) evs =
-  let idle_of pin = List.find_map (fun (k, (l : line)) -> match l.tx with Some p when p.pin_id = pin -> Some (!E.line_alias k, l.idle) | _ -> None) lines in
-  let rec go after acc = function
-    | [] -> List.rev acc
-    | (E.Slot { line; _ } as e) :: r -> go (if List.mem line after then after else line :: after) (e :: acc) r
-    | (E.Drive (pin, lvl) as e) :: r -> (
-        match idle_of pin with
-        | Some (k, idle) when lvl = idle && List.mem k after -> go after acc r
-        | Some (k, _) -> go (List.filter (( <> ) k) after) (e :: acc) r
-        | None -> go after (e :: acc) r)
-    | e :: r -> go after (e :: acc) r
+(* a drive of a line's tx pin to the level the pin is known to have
+   (a no-op on the wire): its line's idle right after a frame on the line
+   (the barrel's held level at a send's end), at a transaction's start
+   (pins rest when a transaction ends: a line's tx at its idle, when the
+   lines on the pin agree), or the level of the drive before; and a
+   released pulse segment where the pin is released (a delay) *)
+let drop_idle_drives ?(at_rest = false) (lines : (string * line) list) evs =
+  (* each line's tx pin and idle, by the line's (port) name *)
+  let tx_of = List.filter_map (fun (k, (l : line)) -> match l.tx with Some p -> Some (!E.line_alias k, (p.pin_id, l.idle)) | None -> None) lines in
+  let is_tx pin = List.exists (fun (_, (p, _)) -> p = pin) tx_of in
+  (* the level a tx pin is known to have *)
+  let rest =
+    if not at_rest then []
+    else
+      List.sort_uniq compare (List.map (fun (_, (p, _)) -> p) tx_of)
+      |> List.filter_map (fun p -> match List.sort_uniq compare (List.filter_map (fun (_, (q, i)) -> if q = p then Some i else None) tx_of) with [ i ] -> Some (p, i) | _ -> None)
   in
-  go [] [] evs
+  let after_frame known line = match List.assoc_opt line tx_of with Some (p, idle) -> (p, idle) :: List.remove_assoc p known | None -> known in
+  let rec go known acc = function
+    | [] -> List.rev acc
+    | (E.Slot { line; _ } as e) :: r -> go (after_frame known line) (e :: acc) r
+    | (E.Seg { sline; level; _ } as e) :: r -> (
+        (* a segment holds its level; the pin idles once the line's
+           segments end. A released one where the pin is released is a
+           delay (timing) and no drive: dropped *)
+        let pin = Option.map fst (List.assoc_opt sline tx_of) in
+        let known' = match r with E.Seg { sline = l'; _ } :: _ when l' = sline -> (match pin with Some p -> (p, level) :: List.remove_assoc p known | None -> known) | _ -> after_frame known sline in
+        match pin with
+        | Some p when level = Released && List.assoc_opt p known = Some Released -> go known' acc r
+        | _ -> go known' (e :: acc) r)
+    | (E.Drive (pin, lvl) as e) :: r when is_tx pin -> if List.assoc_opt pin known = Some lvl then go known acc r else go ((pin, lvl) :: List.remove_assoc pin known) (e :: acc) r
+    | e :: r -> go known (e :: acc) r
+  in
+  go rest [] evs
 
 let decisions evs = List.filter_map (function E.Wait (k, b) -> Some (k, b) | E.Avail (c, b) -> Some (string_of_int c, b) | _ -> None) evs
 let globals evs = List.filter (function E.Slot _ | E.Sample _ -> false | _ -> true) evs
@@ -145,6 +163,17 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
   (* lines on two ports (a tx pin and an rx pin) *)
   let split = List.sort_uniq compare (List.filter_map (fun (pt, k) -> if List.exists (fun (q, k') -> q <> pt && k' = k) cert.ports then Some k else None) cert.ports) in
   E.split_lines := split;
+  (* pulse lines made of segments (OUT seg on their port) *)
+  let soft = Array.to_list cert.ops |> List.filter_map (function B.Out { p; f; _ } when f.seg -> List.assoc_opt p cert.ports | _ -> None) |> List.sort_uniq compare in
+  E.soft_lines := soft;
+  (* a segment length in its port's counts: the IR's cycles, rounded as
+     the timing model does (Barrel_model.in_ticks), 12 bits *)
+  let tick_of_line l = match List.find_opt (fun (_, k) -> k = l) cert.ports with Some (pt, _) -> Option.value ~default:1 (List.assoc_opt pt cert.ticks) | None -> 1 in
+  let rec in_ticks u (t : S.t) =
+    match S.to_int t with
+    | Some c -> S.of_int ~width:16 (Protodsl.Barrel_model.in_ticks u c land 0xFFF)
+    | None -> (match S.ite_parts t with Some (c, a, b) -> S.ite c (in_ticks u a) (in_ticks u b) | None -> failwith "tv: a run-time segment length")
+  in
   (* channels an OUTC sends from: it waits for a word (the host keeps
      ahead of it), it does not send 0s *)
   let outc_chans = Array.to_list cert.ops |> List.filter_map (function Js_asic.Bisa.Outc { ch; _ } -> List.assoc_opt ch cert.chans | _ -> None) in
@@ -278,7 +307,7 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
         let uses =
           List.concat_map
             (fun (pa : E.path) ->
-              let evs = List.concat_map (function E.Slot { oe; tx; _ } -> var_syms oe @ var_syms tx | E.Pop _ -> [] | E.Push (_, l) -> List.concat_map var_syms l | _ -> []) pa.p_evs in
+              let evs = List.concat_map (function E.Slot { oe; tx; _ } -> var_syms oe @ var_syms tx | E.Seg { len; _ } -> var_syms len | E.Pop _ -> [] | E.Push (_, l) -> List.concat_map var_syms l | _ -> []) pa.p_evs in
               let pcs = List.concat_map var_syms pa.p_pc in
               let fin =
                 match pa.p_fin with
@@ -512,7 +541,8 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
       let isaps = explore_isa c in
       (* the IR's relations at the cut, as assumptions *)
       let sub = rel_subst (rels c.ir) in
-      let irn = List.map (fun (pa : E.path) -> (pa, norm (drop_idle_drives lines pa.p_evs))) irps in
+      let at_rest = List.exists (fun (ec, a) -> ec.cid = c.ir.cid && a = c.addr) entry_cuts in
+      let irn = List.map (fun (pa : E.path) -> (pa, norm (drop_idle_drives ~at_rest lines pa.p_evs))) irps in
       List.iter
         (fun (xp : X.path) ->
           (match xp.fin with
@@ -524,7 +554,7 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
               | S.Solver.Sat _ -> refuted := Printf.sprintf "cut %s @%d: the ISA blocks for ever: %s\n ISA events: %s" c.ir.label c.addr m (String.concat "; " (List.map E.show_ev xp.evs)) :: !refuted
               | _ -> ())
           | _ -> ());
-          let xe = norm (drop_idle_drives lines xp.evs) in
+          let xe = norm (drop_idle_drives ~at_rest lines xp.evs) in
           let xd = decisions xe in
           List.iter
             (fun ((ip : E.path), ie) ->
@@ -552,11 +582,18 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
                            | E.Avail (ch, f), E.Avail (ch', f') -> ch = ch' && f = f'
                            | E.Push (ch, _), E.Push (ch', _) -> ch = ch'
                            | E.Fired i, E.Fired j -> i = j
+                           | E.Seg a, E.Seg b -> a.sline = b.sline && a.level = b.level
                            | _ -> false)
                          ge gi
                   in
                   if not shape_ok then (
-                    why := Printf.sprintf "steps differ:\n ISA: %s\n IR:  %s" (String.concat "; " (List.map E.show_ev ge)) (String.concat "; " (List.map E.show_ev gi));
+                    (* the first step that differs, and a few around it *)
+                    let a = Array.of_list ge and b = Array.of_list gi in
+                    let same x y = E.show_ev x = E.show_ev y in
+                    let i = ref 0 in
+                    while !i < Array.length a && !i < Array.length b && same a.(!i) b.(!i) do incr i done;
+                    let win arr = let lo = max 0 (!i - 2) in String.concat "; " (List.map E.show_ev (Array.to_list (Array.sub arr lo (min (Array.length arr - lo) 6)))) in
+                    why := Printf.sprintf "steps differ at step %d (ISA %d steps, IR %d):\n ISA: ... %s\n IR:  ... %s" !i (Array.length a) (Array.length b) (win a) (win b);
                     None)
                   else
                     let pushes =
@@ -570,6 +607,9 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
                                  Hashtbl.replace cnt ch (e + 1);
                                  let nb = mask_entry ch (e mod E.chunks (chan_of ch).chan_width) in
                                  if nb = 0 then [] else [ S.eq (S.extract x (nb - 1) 0) (S.extract y (nb - 1) 0) ]
+                             | E.Seg a, E.Seg b when a.level <> Released ->
+                                 (* a released segment drives nothing: its length is timing *)
+                                 [ S.eq a.len (in_ticks (tick_of_line a.sline) b.len) ]
                              | _ -> [])
                            ge gi)
                     in

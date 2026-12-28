@@ -67,6 +67,9 @@ type ev =
   | Push of int * S.t list
   | Sample of string * S.t (* a pin / watched condition read for a test *)
   | Fired of int (* an ~on fired: its index in the armed list *)
+  | Seg of { sline : string; level : level; len : S.t (* 16 bits *) }
+    (* a pulse-line segment (verif/tv's soft lines only): the IR's length
+       in cycles, the ISA's in its port's ticks *)
 
 let show_ev = function
   | Slot { line; oe; tx; rx } -> Printf.sprintf "slot %s oe=%s tx=%s rx=%s" line (S.show oe) (S.show tx) (S.show rx)
@@ -79,17 +82,22 @@ let show_ev = function
   | Push (c, l) -> Printf.sprintf "push ch%d %s" c (String.concat "," (List.map S.show l))
   | Sample (k, v) -> Printf.sprintf "sample %s %s" k (S.show v)
   | Fired i -> Printf.sprintf "~on %d fired" i
+  | Seg { sline; level; len } -> Printf.sprintf "seg %s %s %s" sline (match level with Low -> "low" | High -> "high" | Released -> "released") (S.show len)
 
 (* timed events: they separate runs (the sample naming) *)
-let timed = function Slot _ | Wait _ | Hold | Pop _ -> true | _ -> false
+let timed = function Slot _ | Wait _ | Hold | Pop _ | Seg _ -> true | _ -> false
 
 (* does [e] after [prev] (the newest event so far) start a new run? A
    hold after a hold, or a wait after a timed-out wait on the same
    condition, continues one timed step (a long timer in chunks: TV's norm
-   merges them), so the run (sample and time naming) does not advance *)
+   merges them), so the run (sample and time naming) does not advance;
+   nor does a released pulse segment *)
 let advances prev e =
   timed e
   && match (prev, e) with
+     (* a released segment drives nothing: a delay before what follows,
+        whose length is timing (it does not separate runs) *)
+     | _, Seg { level = Released; _ } -> false
      | Hold :: _, Hold -> false
      | Wait (k, false) :: _, Wait (k', _) when k = k' -> false
      | _ -> true
@@ -115,6 +123,7 @@ type st = {
   run : int; (* timed events so far *)
   fuel : int; (* slots + steps left *)
   samples : S.t SM.t; (* this run's samples *)
+  nrzi_end : (string * int * S.t) option; (* the last Nrzi frame: its line, the run it ended in, its level *)
 }
 
 
@@ -184,6 +193,14 @@ let canon : (expr -> string) option ref = ref None
 (* lines whose tx and rx pins are separate ports (verif/tv): there the
    k-th rx input is the k-th bit read, not the k-th slot *)
 let split_lines : string list ref = ref []
+
+(* pulse lines whose bits the ISA makes as segments (verif/tv; the
+   spec layer leaves it empty: a bit is a slot there). On these a sent
+   bit is its symbol's segments, a reply (by_receiver in a receive) waits
+   for the other side's start first, a read slot we start is the 1's
+   first segment and then the read (a slot), and a readback is a sample
+   of the pin after the segments *)
+let soft_lines : string list ref = ref []
 
 (* the name of a line's port (lines sharing a port: one name) *)
 let line_alias : (string -> string) ref = ref Fun.id
@@ -298,6 +315,7 @@ type fs = {
   nrzi : S.t option;
   last_rx : S.t; (* the last data bit's read value *)
   readback : bool; (* a send's field ~into: its bits are read *)
+  initiator : bool; (* a send (not a receive) *)
 }
 
 type fout =
@@ -309,13 +327,40 @@ type fout =
      the frame state, and how to go on from there *)
   | Floop of { item : node; anc : node list; rem : S.t; fs : fs; resume : st -> fs -> S.t -> (st * fout) list }
 
-let slot st fs ~drive (b : S.t) : S.t * st =
+let rec slot st fs ~drive (b : S.t) : S.t * st =
+  if List.mem fs.lkey !soft_lines && (match fs.line.timing with Pulses _ -> true | _ -> false) then soft_slot st fs ~drive b else
   let reads = (not drive) || fs.arb || fs.mon || fs.readback in
   let rx, st = if reads || not (List.mem fs.lkey !split_lines) then input st ("rx[" ^ fs.lkey ^ "]") 1 else (S.fls, st) in
   let oe = if drive then S.bnot fs.lost else S.fls in
   let tx = if drive then b else S.fls in
   let st = emit st (Slot { line = fs.lkey; oe; tx; rx }) in
   (rx, st)
+
+and soft_slot st fs ~drive b =
+  match fs.line.timing with
+  | Pulses { zero; one; _ } ->
+      let pin = match (fs.line.tx, fs.line.rx) with Some p, _ | None, Some p -> p | None, None -> unsupported "a pulse line without pins" in
+      let cyc t = match t with Cycles n -> n | Cycles_of _ -> unsupported "a run-time pulse segment" in
+      let seg st (lv, len) = emit st (Seg { sline = fs.lkey; level = lv; len }) in
+      if drive then (
+        if List.length zero <> List.length one || List.exists2 (fun (a, _) (b, _) -> a <> b) zero one then unsupported "pulse symbols of different shapes";
+        (* our reply in a receive: from the other side's start *)
+        let st = if fs.initiator then st else emit st (Wait (Printf.sprintf "pinlow%d" pin.pin_id, true)) in
+        let st = List.fold_left2 (fun st (lv, t0) (_, t1) -> seg st (lv, S.ite b (S.of_int ~width:16 (cyc t1)) (S.of_int ~width:16 (cyc t0)))) st zero one in
+        if fs.arb || fs.mon || fs.readback then
+          let key = Names.pin_key pin in
+          match SM.find_opt key st.samples with
+          | Some v -> (v, st)
+          | None ->
+              let v = S.var (st.ns ^ Names.sample key st.run) 1 in
+              (v, emit { st with samples = SM.add key v st.samples } (Sample (key, v)))
+        else (S.fls, st))
+      else
+        (* a read slot: we start it (a send's by_receiver) with a 1's first segment *)
+        let st = if fs.initiator then (match one with (lv, t) :: _ -> seg st (lv, S.of_int ~width:16 (cyc t)) | [] -> st) else st in
+        let rx, st = input st ("rx[" ^ fs.lkey ^ "]") 1 in
+        (rx, emit st (Slot { line = fs.lkey; oe = S.fls; tx = S.fls; rx }))
+  | _ -> unsupported "a soft line that is not a pulse line"
 
 (* ~on cuts at a timed point: the armed entries (outer machine first) *)
 let armed kont = List.concat_map (function Mach { ons; _ } -> ons | _ -> []) (List.rev kont)
@@ -388,8 +433,9 @@ let stuff_due fs =
 
 (* a bit below chars: stuffing, then coding, then the slot *)
 let rec port_bit c st fs ~drive b (k : st -> fs -> S.t -> (st * fout) list) =
-  (* send b (coded), read back *)
-  let cb, fs = code_bit fs b in
+  (* send b (coded), read back; a reader codes nothing (decode_bit
+     follows the level read) *)
+  let cb, fs = if drive then code_bit fs b else (S.fls, fs) in
   line_bit c st fs ~drive cb (fun st fs rx ->
       let rb, fs = decode_bit fs rx in
       let fs = { fs with last_rx = rb } in
@@ -404,7 +450,7 @@ let rec port_bit c st fs ~drive b (k : st -> fs -> S.t -> (st * fout) list) =
             (* the complement bit; it starts the next run *)
             let last = Option.get fs.run_bit in
             let sb = S.bnot last in
-            let cb, fs = code_bit fs sb in
+            let cb, fs = if drive then code_bit fs sb else (S.fls, fs) in
             line_bit c st fs ~drive cb (fun st fs rx ->
                 let rb, fs = decode_bit fs rx in
                 (* a reader: a stuff bit equal to the run is an error *)
@@ -680,7 +726,27 @@ and item c st fs ~recv (n : node) (k : st -> fs -> (st * fout) list) =
 let new_fs (line : line) ~recv =
   { line; lkey = !line_alias (Names.line_key line); lsb = line.bit_order = Lsb_first; ours = not recv; arb = false; lost = S.fls; mon = false; mon_err = S.fls; crcs = []; chars = None;
     char_cfg = None; char_ok = S.tru; char_bad_stop = S.fls; stuff = None; run_bit = None; run_len = 0; run_sym = S.zero 8; stuff_err = S.fls;
-    nrzi = (if line.coding = Nrzi then Some (S.of_bool (line.idle <> Low)) else None); last_rx = S.fls; readback = false }
+    nrzi = (if line.coding = Nrzi then Some (S.of_bool (line.idle <> Low)) else None); last_rx = S.fls; readback = false; initiator = not recv }
+
+(* Nrzi's start (proto.mli coding, Grid): a transfer that continues the
+   grid of the one before (the same line, nothing timed between) goes on
+   from its level; a fresh send from tx's (its idle), a fresh receive
+   from the level read just before its first bit (a sample of rx) *)
+let nrzi_start st fs ~recv =
+  match fs.nrzi with
+  | None -> (fs, st)
+  | Some idle -> (
+      match st.nrzi_end with
+      | Some (k, run, lvl) when k = fs.lkey && run = st.run -> ({ fs with nrzi = Some lvl }, st)
+      | _ when recv -> (
+          match fs.line.rx with
+          | Some p ->
+              let v, st = sample st (Names.pin_key p) in
+              ({ fs with nrzi = Some v }, st)
+          | None -> (fs, st))
+      | _ -> ({ fs with nrzi = Some idle }, st))
+
+let nrzi_finish st fs = match fs.nrzi with Some lvl -> { st with nrzi_end = Some (fs.lkey, st.run, lvl) } | None -> st
 
 (* ---------------- Steps ---------------- *)
 
@@ -749,12 +815,13 @@ and step o st kont (n : node) : path list =
     | Send (line, its) | Receive (line, None, its) ->
         let recv = match n with Receive _ -> true | _ -> false in
         let c = { o; kont; anc = [ n ] } in
-        frame_end o kont (items c st (new_fs line ~recv) ~recv its (fun st _ -> [ (st, Fnormal) ]))
+        let fs, st = nrzi_start st (new_fs line ~recv) ~recv in
+        frame_end o kont (items c st fs ~recv its (fun st fs -> [ (nrzi_finish st fs, Fnormal) ]))
     | Receive (line, Some h, its) ->
         let c = { o; kont; anc = [ n ] } in
-        let fs = new_fs line ~recv:true in
+        let fs, st = nrzi_start st (new_fs line ~recv:true) ~recv:true in
         let st = emit st (Hunt fs.lkey) in
-        let body st = items c st fs ~recv:true its (fun st _ -> [ (st, Fnormal) ]) in
+        let body st = items c st fs ~recv:true its (fun st fs -> [ (nrzi_finish st fs, Fnormal) ]) in
         let outs =
           match h.within with
           | None -> body st
@@ -844,7 +911,7 @@ let init ?(ns = "") ?(fuel = 2000) ?vals (p : process) =
         IM.add id v m)
       IM.empty vs
   in
-  { vars; widths = List.fold_left (fun m (id, w) -> IM.add id w m) IM.empty vs; pos = SM.empty; ns; evs = []; pc = []; run = 0; fuel; samples = SM.empty }
+  { vars; widths = List.fold_left (fun m (id, w) -> IM.add id w m) IM.empty vs; pos = SM.empty; ns; evs = []; pc = []; run = 0; fuel; samples = SM.empty; nrzi_end = None }
 
 let run_from o st kont = try run o st kont with Unsupported m -> [ finish st (Unsup m) ]
 let run_transaction o st (t : transaction) = run_from o st [ Steps t.body ]
