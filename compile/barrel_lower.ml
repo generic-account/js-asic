@@ -230,6 +230,8 @@ type st = {
   (* shared clocks: a clock-out data port -> the other data ports of the
      process clocking the same pin (bchip's shared-clock pin drivers) *)
   ck_peers : (int * int list) list;
+  co_ports : int list; (* r4-i2c: the data ports some line drives our clock from (clock-out) *)
+  co_clocks : (int * (int * int)) list; (* r4-i2c: an open-drain clock pin (id) -> its clock-out data port, x1 value *)
   mutable last_port : int option; (* the data port of the transfer just lowered *)
 }
 
@@ -4096,7 +4098,9 @@ let configure ?(skip = []) st port (c : pconf) =
     (match old with Some o when o.pb = c.pb -> () | _ -> set 2 0 c.pb);
     List.iter (fun (k, v) -> match old with Some o when List.assoc_opt k o.ext = Some v -> () | _ -> set 3 k v) c.ext;
     (* an extended register the old configuration set and this one does not: back to 0 *)
-    (match old with Some o -> List.iter (fun (k, _) -> if not (List.mem_assoc k c.ext) then set 3 k 0) o.ext | None -> ());
+    (match old with
+    | Some o -> List.iter (fun (k, _) -> if not (List.mem_assoc k c.ext) then set 3 k 0) o.ext
+    | None -> if List.mem port st.co_ports && not (List.mem_assoc Pm.x_co c.ext) then set 3 Pm.x_co 0 (* r4-i2c *));
     st.pconf <- (port, c) :: List.remove_assoc port st.pconf)
 
 let merge_conf a b = List.filter (fun (p, c) -> List.assoc_opt p b = Some c) a
@@ -4702,6 +4706,48 @@ let ck_peers (inst : instance) pins =
   Hashtbl.fold (fun _ ds acc -> List.map (fun d -> (d, List.filter (( <> ) d) ds)) ds @ acc) by []
   |> List.filter (fun (_, o) -> o <> [])
 
+(* r4-i2c: the data ports with clock-out somewhere in the process. A
+   configuration of one at an unknown state (a transaction's start) sets
+   co (x1) even when it does not use it: else the boot's (the first
+   configuration's) co stays on, and a target on the same port drives
+   SCL (i2c: the controller's line first, then the target's clocked_by). *)
+let co_ports (inst : instance) pins =
+  let port (p : pin) = match Hashtbl.find_opt pins p.pin_id with Some n when n >= 0 -> Some n | _ -> None in
+  let acc = ref [] in
+  let add (l : line) ~recv =
+    match l.timing with
+    | Clocked { clock; _ } when !clock_out -> (
+        match (port clock, (try port (line_pin l ~recv) with T.Unsupported _ -> None)) with
+        | Some _, Some dp when (port_feat dp).co -> if not (List.mem dp !acc) then acc := dp :: !acc
+        | _ -> ())
+    | _ -> ()
+  in
+  T.process_nodes inst.process (function Send (l, _) -> add l ~recv:false | Receive (l, _, _) -> add l ~recv:true | _ -> ());
+  !acc
+
+(* An open-drain clock pin with clock-out is driven by the clock net from
+   its data port (bchip's pin driver), not by its own port: a [drive] of
+   it is that port's co (x1): low = co on (the clock rests low), released
+   = co off. Only where the clock rests low (cpol 0). *)
+let co_clocks (inst : instance) pins =
+  let port (p : pin) = match Hashtbl.find_opt pins p.pin_id with Some n when n >= 0 -> Some n | _ -> None in
+  let acc = ref [] in
+  let add (l : line) ~recv =
+    match l.timing with
+    | Clocked { clock; sample; idle = cidle; _ } when !clock_out && clock.kind = Open_drain && cidle = Low -> (
+        match (port clock, (try port (line_pin l ~recv) with T.Unsupported _ -> None)) with
+        | Some _, Some dp when (port_feat dp).co && not (List.mem_assoc clock.pin_id !acc) ->
+            let cpha = sample <> Rise in
+            acc := (clock.pin_id, (dp, 1 lor (if cpha then 4 else 0) lor 8)) :: !acc
+        | _ -> ())
+    | _ -> ()
+  in
+  T.process_nodes inst.process (function Send (l, _) -> add l ~recv:false | Receive (l, _, _) -> add l ~recv:true | _ -> ());
+  !acc
+
+let drive_pcfgs : B.op list ref = ref [] (* the co PCFGs of drives: they stay in place (the setup hoist) *)
+(* /r4-i2c *)
+
 (* A transfer on [port] whose clock pin other data ports share: unless it
    goes on from a transfer on the same port, each peer is stopped (a
    receive it may have left running) and waited for (PCFG to no register
@@ -4718,6 +4764,7 @@ let hand_over st port ~continuing =
   | _ -> ()
 
 let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : node list) =
+  let code0 = List.length st.c.rev (* r4-i2c *) in
   let mode, p, sample = line_mode line in
   let continuing = match st.last_line with Some (l, x) when T.same_line l line && x.x_mode = mode -> Some x | _ -> None in
   (* r3-a: the held level of the send this one continues: not needed *)
@@ -4944,8 +4991,38 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
         (* /r3-a *)
         | None -> emit st (Drv { p = port; level = (if line.tx = None then 2 else level_code line.idle) }))
       else (
+        (* r4-ps2: a receive whose last item is ours (by_receiver: ps2's
+           ACK) leaves no RX word open: the port idles after it; a STOP at
+           the next wait would cut the ACK off before its bit *)
+        let rec last_ours = function
+          | C.Op (Out { p; f; _ }) :: _ when p = port -> f.tx && (not f.rep) && not f.keep
+          | C.Op (In { p; _ } | Pabort { p } | Pcfg { p; _ } | Drv { p; _ } | At { p } | Outc { p; _ } | Inc { p; _ }) :: _ when p = port -> false
+          | C.Op o :: rest when not (B.jumps o) -> last_ours rest
+          | _ -> false
+        in
+        let ends_ours = match List.rev its with By_receiver _ :: _ -> true | _ -> false in
+        if ends_ours || last_ours st.c.rev then (
+          st.rx_open <- List.filter (( <> ) port) st.rx_open;
+          st.rxq <- List.remove_assoc port st.rxq;
+          (* its last items (one per branch arm: i2c's ACK or NACK) have
+             last: the port idles after them with no underrun *)
+          let n = List.length st.c.rev - code0 in
+          let rec mark k = function
+            | rest when k <= 0 -> rest
+            | C.Op (Out ({ p; f; _ } as o) as o0) :: rest when p = port && f.tx && (not f.keep) && not f.rep ->
+                let o1 = B.Out { o with f = { f with last = true } } in
+                st.timed_ops <- o1 :: st.timed_ops;
+                st.attr <- (o1, (match List.assq_opt o0 st.attr with Some c -> c | None -> st.cat)) :: st.attr;
+                C.Op o1 :: mark (k - 1) rest
+            | C.Op (Out { p; _ } | In { p; _ } | Pabort { p } | Pcfg { p; _ } | Drv { p; _ } | At { p } | Outc { p; _ } | Inc { p; _ }) :: _ as rest when p = port -> rest
+            | x :: rest -> x :: mark (k - 1) rest
+            | [] -> []
+          in
+          st.c.rev <- mark n st.c.rev)
+        else (
         if not (List.mem port st.rx_open) then st.rx_open <- port :: st.rx_open;
-        st.rxq <- (match fr.rxn with Some n -> (port, n) :: List.remove_assoc port st.rxq | None -> List.remove_assoc port st.rxq);
+        st.rxq <- (match fr.rxn with Some n -> (port, n) :: List.remove_assoc port st.rxq | None -> List.remove_assoc port st.rxq));
+        (* /r4-ps2 *)
         (* r3-c: on our clock the receive's clock stops at its end (a late
            next item is a pause, tport section 3): its last RX item, read by
            one IN after it in straight code, does not repeat (a repeat would
@@ -5439,6 +5516,18 @@ and step1 st (n : node) =
       else place st after
   (* /r3-b2 *)
   | Receive (line, h, its) -> transfer st st.inst.i_name line ~recv:true h its
+  | Drive (p, lvl) when List.mem_assoc p.pin_id st.co_clocks && lvl <> High ->
+      (* r4-i2c: our open-drain clock's pin: its data port's co *)
+      let dp, co = List.assoc p.pin_id st.co_clocks in
+      (* bit 4 (no x1 bit): marks the write as a drive for TV (isa_exec) *)
+      let v = (if lvl = Low then co else 0) lor 16 in
+      stop_rx st dp;
+      let o = B.Pcfg { p = dp; reg = 3; sub = Pm.x_co; b = I v } in
+      drive_pcfgs := o :: !drive_pcfgs;
+      emit st o;
+      (match List.assoc_opt dp st.pconf with
+      | Some c -> st.pconf <- (dp, { c with ext = (Pm.x_co, v land 15) :: List.remove_assoc Pm.x_co c.ext }) :: List.remove_assoc dp st.pconf
+      | None -> ())
   | Drive (p, lvl) ->
       let pn = pin_no st p in
       stop_rx st pn;
@@ -5841,7 +5930,7 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
       clocks = []; cn = Cond_net.create (); chans = []; polys = []; ons = 0; max_ons = 0; tables = 0; table_data = []; acc = []; pend = []; jedges = []; cur = None; last_line = None; xfers = []; softs = [];
       pending_subs = []; issues = []; states = []; machine_ports = []; fails = 0; cat = "state machines"; attr = []; elses = []; in_sub = false; timed_ops = []; split = None; drain = None; pack_flush = None; pack = None; pinned = []; pin_setup = []; held = None; keep_held = false; skip_loops = []; armed = []; leads = [] (* r3-a *); boot = []; co_pins = [];
       unpaired = Protodsl.Barrel_model.unpaired_channels inst.process; drain_ins = [];
-      ck_peers = ck_peers inst pins; last_port = None }
+      ck_peers = ck_peers inst pins; co_ports = co_ports inst pins; co_clocks = co_clocks inst pins; last_port = None }
   in
   (* the conditions first: a store anywhere knows its soft flag *)
   cond_net st (fun () -> Cond_net.prescan st.cn inst.process);
@@ -5954,10 +6043,50 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
         | Some (between, rest) -> Some (between @ List.rev moved @ rest)
         | None -> None
       in
+      (* r4-i2c: DRVs of other ports between the WAIT and the setup stay
+         after the WAIT (i2c's START: SDA low, hold, SCL low, then the
+         address byte's setup) *)
+      let take acc rest =
+        let rec go drvs acc = function
+          | C.Op (Drv _ as o) :: r -> go (C.Op o :: drvs) acc r
+          | C.Op o :: r when List.memq o !drive_pcfgs -> go (C.Op o :: drvs) acc r
+          | C.Op (Pcfg { p; _ } as o) :: r when not (B.is_cond_port p) -> go drvs (C.Op o :: acc) r
+          | C.Op ((Ldi _ | Ld _) as o) :: r -> go drvs (C.Op o :: acc) r
+          | r -> (List.rev drvs, List.rev acc, r)
+        in
+        let drvs, moved, r = go [] acc rest in
+        (* a setup's co write that a drive just before it made already *)
+        let moved =
+          List.filter
+            (function
+              | C.Op (Pcfg { p; reg = 3; sub; b }) when sub = Pm.x_co ->
+                  let v15 = function B.I v -> Some (v land 15) | R _ -> None in
+                  not (List.exists (function C.Op (Pcfg { p = q; reg = 3; sub = s'; b = b' }) -> q = p && s' = sub && v15 b' = v15 b && v15 b <> None | _ -> false) drvs)
+              | _ -> true)
+            moved
+        in
+        let pcfg_ports = List.filter_map (function C.Op (Pcfg { p; _ }) -> Some p | _ -> None) moved in
+        let x_co_moved p = List.exists (function C.Op (Pcfg { p = q; reg = 3; sub; _ }) -> q = p && sub = Pm.x_co | _ -> false) moved in
+        let ok = List.for_all (function C.Op (Drv { p; _ }) -> not (List.mem p pcfg_ports) | C.Op (Pcfg { p; _ }) -> not (x_co_moved p) | _ -> false) drvs in
+        if drvs = [] then take acc rest else if ok && moved <> [] then (moved, drvs @ r) else ([], rest)
+      in
+      (* /r4-i2c *)
       let rec hoist out = function
         | (C.Op (Wait { src1; _ }) as w) :: (C.Lab l as lab) :: rest when src1 = B.src_none && not (List.mem l targeted) ->
             let moved, r = take [] rest in
-            let out = if moved = [] then out else match to_entry moved out with Some o -> o | None -> List.rev_append moved out in
+            let out =
+              if moved = [] then out
+              else
+                match to_entry moved out with
+                | Some o -> o
+                | None -> (
+                    (* r4-i2c: a hold after a drive (START: SDA low, hold
+                       t_hd_sta): the setup goes before the drive, so the
+                       hold and what follows it keep their times *)
+                    match out with
+                    | (C.Op (Addt { b = I _; base = 1 }) as a) :: (C.Op (Drv _) as d) :: rest' -> a :: d :: List.rev_append moved rest'
+                    | _ -> List.rev_append moved out)
+            in
             hoist (lab :: w :: out) r
         | x :: r -> hoist (x :: out) r
         | [] -> List.rev out
@@ -6047,7 +6176,11 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
          boot =
            List.rev_map
              (fun (port, (c : pconf)) ->
-               (port, c.mode land (Pm.idle_lvl lor Pm.idle_drv lor Pm.od), List.filter (fun (k, _) -> k = Pm.x_co) c.ext))
+               (* r4-i2c: an open-drain clock resting low (i2c's SCL) is
+                  released at reset, as the reference's pins are: no co
+                  at boot (its transfer's configuration sets it) *)
+               let od_low (k, v) = k = Pm.x_co && v land 8 <> 0 && v land 2 = 0 in
+               (port, c.mode land (Pm.idle_lvl lor Pm.idle_drv lor Pm.od), List.filter (fun ((k, _) as x) -> k = Pm.x_co && not (od_low x)) c.ext))
              st.boot;
          cond_init (* r3-de *);
        });
