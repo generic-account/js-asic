@@ -4775,62 +4775,110 @@ type lfeat = { l_mode : int; l_ext : (int * int) list; l_nrzi : bool; l_stuff : 
 
 let no_lfeat = { l_mode = 0; l_ext = []; l_nrzi = false; l_stuff = false; l_lend = None }
 
+(* the transfers on a line: (receive, hunt, items) *)
+let line_uses st (line : line) =
+  let l = ref [] in
+  T.process_nodes st.inst.process (function
+    | Send (l', its) when T.same_line l' line -> l := (false, None, its) :: !l
+    | Receive (l', h, its) when T.same_line l' line -> l := (true, h, its) :: !l
+    | _ -> ());
+  List.rev !l
+
+(* the stuff register of a frame that is one plain stuffed region *)
+let stuff_reg (its : node list) =
+  match its with
+  | [ Stuffed { after; value; over; _ } ] when after >= 1 && after <= 7 && plain_items over -> (
+      match value with
+      | None -> Some Js_asic.Tport.(1 lor (1 lsl xs_eq) lor (after lsl xs_k))
+      | Some { e = Const "1"; _ } -> Some (1 lor (after lsl Js_asic.Tport.xs_k))
+      | Some _ -> None)
+  | _ -> None
+
+(* the net a stream's ~until ends on (the lend's esel): a stable's own
+   held entry when its LUT is the base condition (one piece; bchip's net
+   k is entry k's LUT, whatever its mode), else a plain entry; None past
+   4 nets *)
+let lend_net st (u : expr) =
+  let base = match u.e with Stable (c, _) -> c | _ -> u in
+  let ent () =
+    let f = Cond_net.comb st.cn base in
+    let a, b, lut = Cond_net.lut_of f in
+    let own =
+      match u.e with
+      | Stable (c, len) -> (
+          match Cond_net.stable st.cn c len with
+          | Cond_net.Ent e ->
+              let x = Cond_net.entry st.cn e in
+              if x.lut = lut && Cond_net.same x.a a && Cond_net.same x.b b then Some e else None
+          | _ -> None)
+      | _ -> None
+    in
+    match own with Some e -> e | None -> Cond_net.plain st.cn f
+  in
+  match (try Some (ent ()) with Cond_net.Unsupported _ -> None) with
+  | None -> None
+  | Some e ->
+      if (not (List.mem e st.cn.net)) && List.length st.cn.net < 4 then st.cn.net <- st.cn.net @ [ e ];
+      (match List.find_index (( = ) e) st.cn.net with Some k when k < 4 -> Some k | _ -> None)
+
+(* A line whose every transfer can take one configuration (USB: each
+   frame one stuffed region, each receive a port hunt, one ~until): its
+   features the same in all of them (a send's mode has the receive's rsy
+   and hs, a receive without the stream the lend), so a machine pins the
+   port (machine_pins) and no transfer reconfigures it. A receive without
+   the stream that a short packet ends early waits for the next hunt. *)
+type uline = { u_stuff : int option; u_lend : (expr * int) option; u_hs : bool }
+
+let uniform st (line : line) port =
+  let ft = port_feat port in
+  let uses = line_uses st line in
+  let nrzi = line.coding = Nrzi && ft.nrzi in
+  let stuffs = List.map (fun (_, _, its) -> stuff_reg its) uses in
+  let u_stuff = match stuffs with Some v :: rest when ft.stuff && List.for_all (( = ) (Some v)) rest -> Some v | _ -> None in
+  let inner its = match its with [ Stuffed { over; _ } ] when u_stuff <> None -> over | _ -> its in
+  let recvs = List.filter (fun (r, _, _) -> r) uses in
+  let untils = List.filter_map (fun (_, _, its) -> find_until its) recvs in
+  let u_lend =
+    match untils with
+    | u :: rest when ft.lend && List.for_all (fun u' -> u' == u || (try u' = u with Invalid_argument _ -> false)) rest -> Option.map (fun k -> (u, k)) (lend_net st u)
+    | _ -> None
+  in
+  let u_hs =
+    ft.hs && !use_hs && recvs <> []
+    && List.for_all (fun (_, h, its) -> match h with Some h -> (match first_item its with Some (Chars _) -> false | _ -> true) && hw_hunt_ok ~nrzi line h (inner its) | None -> false) recvs
+  in
+  if uses = [] || u_stuff = None then None else Some { u_stuff; u_lend; u_hs }
+
 let line_feats st (line : line) ~recv ~continuing its port =
   let ft = port_feat port in
   let period = match line.timing with Period _ -> true | _ -> false in
   let one = period && lanes line = 1 in
   let nrzi = one && line.coding = Nrzi && ft.nrzi in
-  let stuff =
-    match its with
-    | [ Stuffed { after; value; over; _ } ] when one && ft.stuff && (not continuing) && after >= 1 && after <= 7 && plain_items over -> (
-        match value with None -> Some (Js_asic.Tport.(1 lor (1 lsl xs_eq) lor (after lsl xs_k))) | Some { e = Const "1"; _ } -> Some (1 lor (after lsl Js_asic.Tport.xs_k)) | Some _ -> None)
-    | _ -> None
-  in
-  let lend =
-    if not (recv && one && ft.lend) then None
-    else
-      match find_until its with
-      | None -> None
-      | Some u -> (
-          let base = match u.e with Stable (c, _) -> c | _ -> u in
-          (* a stable's own held entry when its LUT is the base (one
-             piece; bchip's net k is entry k's LUT, whatever its mode),
-             else a plain entry *)
-          let ent () =
-            let f = Cond_net.comb st.cn base in
-            let a, b, lut = Cond_net.lut_of f in
-            let own =
-              match u.e with
-              | Stable (c, len) -> (
-                  match Cond_net.stable st.cn c len with
-                  | Cond_net.Ent e ->
-                      let x = Cond_net.entry st.cn e in
-                      if x.lut = lut && Cond_net.same x.a a && Cond_net.same x.b b then Some e else None
-                  | _ -> None)
-              | _ -> None
-            in
-            match own with Some e -> e | None -> Cond_net.plain st.cn f
-          in
-          match (try Some (ent ()) with Cond_net.Unsupported _ -> None) with
-          | None -> None
-          | Some e ->
-              if not (List.mem e st.cn.net) then (if List.length st.cn.net < 4 then st.cn.net <- st.cn.net @ [ e ]);
-              (match List.find_index (( = ) e) st.cn.net with Some k when k < 4 -> Some (u, k) | _ -> None))
-  in
-  (* every transfer of the line (a receive does not drive the pin, nor so
-     the aux): a drive between transfers has the pair too *)
   let pair = one && ft.pair && pair_copied st line in
+  let un = if one && (nrzi || pair || ft.stuff) then uniform st line port else None in
+  let stuff = match un with Some u -> u.u_stuff | None -> if ft.stuff && one && not continuing then stuff_reg its else None in
+  let lend =
+    match un with
+    | Some u -> u.u_lend
+    | None -> if not (recv && one && ft.lend) then None else Option.bind (find_until its) (fun u -> Option.map (fun k -> (u, k)) (lend_net st u))
+  in
+  (* the stream this transfer's lend ends: its own ~until only *)
+  let l_lend = match (lend, find_until its) with Some (u, _), Some u' when recv && (u == u' || (try u = u' with Invalid_argument _ -> false)) -> Some u' | _ -> None in
   let xl =
     (if nrzi then 3 else 0)
     lor (match lend with Some (_, k) -> (1 lsl Js_asic.Tport.xl_end) lor (k lsl Js_asic.Tport.xl_esel) | None -> 0)
     lor if pair then 1 lsl Js_asic.Tport.xl_pair else 0
   in
+  let rsy = nrzi && (recv || un <> None) in
   {
-    l_mode = (if nrzi && line.idle <> Low then Pm.idle_lvl else 0) lor (if nrzi && recv then Pm.rsy lor Pm.erise lor Pm.efall else 0);
+    l_mode =
+      (if nrzi && line.idle <> Low then Pm.idle_lvl else 0)
+      lor (if rsy then Pm.rsy lor Pm.erise lor Pm.efall else 0)
+      lor (match un with Some { u_hs = true; _ } -> Pm.hs | _ -> 0);
     l_ext = (match stuff with Some v -> [ (Pm.x_stuff, v) ] | None -> []) @ if xl <> 0 then [ (Pm.x_line, xl) ] else [];
     l_nrzi = nrzi;
     l_stuff = stuff <> None;
-    l_lend = Option.map fst lend;
+    l_lend;
   }
 (* /r4-usbfs *)
 
@@ -5315,6 +5363,12 @@ let machine_pins st (body : node list) =
             let conf = if rt_ok then { conf with pa = (if List.mem (port, 1) rt then -1 else conf.pa); pb = (if List.mem (port, 2) rt then -1 else conf.pb) } else conf in
             if rt = [] && Hashtbl.mem rt_line port then bad port;
             (* /r3-a *)
+            (* r4-usbfs: the line features, as transfer adds them; a line
+               of one configuration (uniform) pins with its hunts *)
+            let lf = if tab = None then line_feats st line ~recv ~continuing:false its port else no_lfeat in
+            let conf = { conf with mode = conf.mode lor lf.l_mode; ext = conf.ext @ lf.l_ext } in
+            let hunt = if lf.l_mode land Pm.hs <> 0 then None else hunt in
+            (* /r4-usbfs *)
             if hunt <> None || cconf <> None || (rt <> [] && not rt_ok) then bad port else note port conf)
     | _ -> ());
     List.iter (List.iter walk) (T.arms n)
