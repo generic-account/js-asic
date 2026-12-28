@@ -1541,7 +1541,49 @@ and drain_flush st =
    between: the port keeps clocking while the thread waits for the IN's
    word and works on it (the item ahead). Only the IN's own word may be
    unread when it is hoisted (the port holds one result). *)
-and hoist_out st x kind bits =
+and hoist_out st x kind bits = hoist_out0 st x kind bits || hoist_after_in st x kind bits
+
+(* r4-slots: a send's released OUT that cannot go before the IN before it
+   (its tests branch to the ~else_ between: MDIO's TA bit, expect gnd,
+   then the value; or the IN's word is 1 bit, a keep word in its last bit
+   all the time, so tport takes nothing behind it) goes right after the
+   IN, ahead of the IN's tests: the item is in the port by the next bit
+   (the else path aborts the port). *)
+and hoist_after_in st x _kind _bits =
+  match (st.acc, x.x_trace) with
+  | (B.Out { p; r = outr; f = { tx = false; seg = false; mon = false; arb = false; _ }; _ } as out) :: between, Ev { kind = Ev_rd; pre = ipre; _ } :: _
+    when (not x.x_recv) && between <> [] -> (
+      match List.rev ipre with
+      | B.In { p = ip; _ } :: _ when ip = p ->
+          let abort l = List.exists (fun (p', _, _, _, l') -> p' = p && l' = l) st.elses in
+          let ok (o : B.op) =
+            (match o with
+             | Alu _ | Ldi _ | Ld _ | St _ -> true
+             | B { cc; target } -> cc <> B.Always && abort target
+             | Bi { target; _ } -> abort target
+             | _ -> false)
+            && not (List.mem outr (B.effects o).w)
+          in
+          let rec strip ops rev =
+            match (ops, rev) with
+            | [], (C.Op (B.In _ as o) :: _ as r) when List.memq o ipre -> Some r
+            | o :: os, C.Op o' :: r when o == o' -> strip os r
+            | _ -> None
+          in
+          if not (List.for_all ok between) then false
+          else (
+            match strip (out :: between) st.c.rev with
+            | Some r ->
+                st.c.rev <- List.map (fun o -> C.Op o) between @ [ C.Op out ] @ r;
+                x.x_trace <- Ev { kind = _kind; bits = _bits; pre = [ out ] } :: x.x_trace;
+                st.acc <- between;
+                true
+            | None -> false)
+      | _ -> false)
+  | _ -> false
+(* /r4-slots *)
+
+and hoist_out0 st x kind bits =
   let plain (o : B.op) = match o with Alu _ | Ldi _ | Ld _ | St _ | Ldx _ | Crc _ -> true | _ -> false in
   match (st.acc, x.x_trace) with
   | (B.Out { p; f = { tx = false; seg = false; mon = false; arb = false; _ }; _ } as out) :: between, Ev ({ kind = Ev_rd; pre = ipre; bits = ibits } as ie) :: rest
