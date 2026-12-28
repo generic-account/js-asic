@@ -461,7 +461,7 @@
      read is no bit of it. Its bits so far are deposited (as a word's,
      newest at q[d-1]; the bits below them are what the shift register
      held), flag lost is set, the current item and the one pending are
-     dropped (an item accepted in that cycle is kept) and the port is
+     dropped (an item written in that cycle too) and the port is
      idle as after STOP. USB: net = cond entry SE0 = ~D+ & ~D- (bchip's
      nets are the cond LUTs), the stream's bytes then a last partial word
      with P set (IN's P: a port flag): the end of a packet of any length
@@ -510,7 +510,7 @@ type params =
   ; silicon : bool
   }
 
-let version = 2
+let version = 3
 
 let all =
   { drive = true
@@ -900,6 +900,9 @@ type monitor =
   ; run : Signal.t (* stuff: the run of equal bits / ones *)
   ; stf : Signal.t (* stuff: the current bit is a stuff bit *)
   ; same : Signal.t (* pair: the current segment drives aux = level *)
+  ; trl : Signal.t (* stuff: the current stuff bit follows the word's last data bit *)
+  ; prv : Signal.t (* stuff: the last bit *)
+  ; xstuff : Signal.t (* extended register 6, 5 bits, absent bits 0 *)
   }
 
 module Make (P : sig
@@ -1277,7 +1280,8 @@ struct
     let full2_v = if ft.psel then full2 else gnd in
     let take_pre = full &: ~:lost_now &: (lastrd |: (c_start &: k_seg) |: ~:cv) &: ~:w_stop in
     let txr = (~:full |: (psc &: ~:full2_v &: cv &: ~:take_pre)) &: ~:res &: ~:blk in
-    let item_ok = w_item &: txr &: ~:lost_now in
+    (* lend drops the queue, an item written in the same cycle too *)
+    let item_ok = w_item &: txr &: ~:lost_now &: ~:lend_now in
     let item_ok2 = item_ok &: full in
     let item_ok = item_ok &: ~:full in
     let f_idx = List.init lb ~f:Fn.id @ [ f_tx; f_keep; f_last; f_rep; f_seg ] in
@@ -1488,7 +1492,7 @@ struct
        bit a stuff bit *)
     (if ft.stuff
      then (
-       trl <== r (mux2 erd (erd_data &: last &: pend_stuff) (mux2 (idle_now |: take_buf) gnd trl));
+       trl <== r (mux2 idle_now gnd (mux2 erd (erd_data &: last &: pend_stuff) (mux2 take_buf gnd trl)));
        run
        <== r
              (mux2
@@ -1517,7 +1521,7 @@ struct
        hh <== zero hw));
     eprev <== r esrc;
     (* late: an item marked f_late (the barrel's @T guard) is accepted *)
-    let late_now = w_item &: txr &: ~:lost_now &: bit i.f f_late in
+    let late_now = w_item &: txr &: ~:lost_now &: ~:lend_now &: bit i.f f_late in
     (if ft.nrzi
      then rprev <== r (mux2 erd rx (mux2 p_off idle_lvl (mux2 seg_start k_keep rprev)))
      else rprev <== gnd);
@@ -1623,6 +1627,9 @@ struct
       ; run
       ; stf
       ; same
+      ; trl
+      ; prv
+      ; xstuff
       }
     in
     o, m

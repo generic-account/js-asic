@@ -29,6 +29,7 @@ let props : (string * (module Props)) list =
   ; "barrel", (module Js_asic.Barrel_props)
   ; "bchan", (module Js_asic.Bchan_props)
   ; "tport", (module Js_asic.Tport_props)
+  ; "tport_line", (module Js_asic.Tport_props.Line)
   ; "cond", (module Js_asic.Cond_props)
   ]
 ;;
