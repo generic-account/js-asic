@@ -51,7 +51,7 @@ let sum f l = List.fold_left (fun s x -> s + f x) 0 l
    this model and the lowering handle it; until then its IR nodes reach
    [lx_refuse] here and in the lowering. *)
 let lx_timing : string list = []
-let lx_alpha : string list = [ "chars ~data"; "line ~inverted" ]
+let lx_alpha : string list = [ "chars ~data"; "line ~inverted"; "Timing.pulses symbols"; "sym"; "cells" ]
 let lx_data : string list = []
 let lx_clock : string list = []
 let lowered_exts = lx_timing @ lx_alpha @ lx_data @ lx_clock
@@ -59,6 +59,131 @@ let unlowered (p : process) = List.filter (fun e -> not (List.exists (fun pre ->
 
 exception Lx_unmodelled of string
 let lx_refuse what = raise (Lx_unmodelled ("Barrel_model: " ^ what ^ " is not modelled yet (lang-ext)"))
+
+(* lx-alpha: alphabets (Timing.pulses symbols) on the barrel. A send on
+   an alphabet line is a pulses send (the same segment items per data
+   bit: Ir.Symbols' sender is Pulses'), so the lowering and this model
+   take it as one: [lx_symbols] rewrites each such send's line to
+   Pulses. A [sym] sent is its segments, inline; [syms ~into:v] a BNEI
+   chain on v over its symbols (v past the last: the last, as the
+   interpreter), the worst arm's ops and the shortest arm's bits (the
+   next items' due times are then never later than on any path). Receives on alphabet lines (the ~tol reader,
+   sym/syms read) are refused: [lx_symbols_refusal]. *)
+let as_pulses (l : line) =
+  match l.timing with Symbols { zero; one; read; tol; _ } -> { l with timing = Pulses { zero; one; read = (if tol = None then read else None) } } | _ -> l
+
+(* Raw cells on a line with no cell coding (NRZ, a period or clocked
+   line): constant wire bits that bypass CRC, framing and stuffing; outside
+   those regions an expect of them (reserved without ~else_), the
+   constant in the line's bit order *)
+let raw_line (l : line) = l.coding = Nrz && match l.timing with Period _ | Clocked _ | Clocked_by _ -> true | _ -> false
+
+let rec lx_raw (l : line) (n : node) : node =
+  let m = List.map (lx_raw l) in
+  match n with
+  | Raw { cells; else_ } ->
+      let b = List.map (fun c -> if c then '1' else '0') (if l.bit_order = Lsb_first then List.rev cells else cells) in
+      let c = { e = Const (String.of_seq (List.to_seq b)); width = List.length cells } in
+      (match else_ with Some el -> Expect (c, el) | None -> Reserved c)
+  | Expect (c, el) -> Expect (c, el)
+  | Monitored x -> Monitored { x with over = m x.over }
+  | Arbitration x -> Arbitration { x with over = m x.over }
+  | By_receiver b -> By_receiver (m b)
+  | Branch (c, a, b) -> Branch (c, m a, m b)
+  | n -> n (* Crc, Stuffed, Chars, Feed, Coded: kept (refused) *)
+
+let rec lx_symbols_node (n : node) : node =
+  let m = List.map lx_symbols_node in
+  let mo = Option.map m in
+  match n with
+  | Send (l, its) when (match l.timing with Symbols _ -> true | _ -> false) -> Send (as_pulses l, its)
+  | Send (l, its) when raw_line l -> Send (l, List.map (lx_raw l) its)
+  | Receive (l, h, its) when raw_line l -> Receive (l, h, List.map (lx_raw l) its)
+  | Send _ | Receive _ -> n
+  | Branch (c, a, b) -> Branch (c, m a, m b)
+  | Wait (c, t, el, s) -> Wait (c, t, el, m s)
+  | Machine x -> Machine { x with states = List.map (fun (k, b) -> (k, m b)) x.states }
+  | Timed x -> Timed { x with step = lx_symbols_node x.step; else_ = m x.else_ }
+  | Repeat x -> Repeat { x with body = m x.body }
+  | Expect (c, l) -> Expect (c, m l)
+  | Stream x -> Stream { x with else_ = mo x.else_ }
+  | n -> n
+
+let lx_symbols (p : process) =
+  if List.exists (fun e -> e = "Timing.pulses symbols (other levels, ~others, ~tol)" || e = "sym" || e = "cells") (Ir.extensions p) then
+    { p with transactions = List.map (fun (t : transaction) -> { t with body = List.map lx_symbols_node t.body }) p.transactions }
+  else p
+
+(* the syms in items, and whether there are any *)
+let rec lx_syms (l : node list) =
+  List.concat_map
+    (fun (i : node) ->
+      match i with
+      | Sym { syms; _ } -> syms
+      | Expect (_, l) | By_receiver l -> lx_syms l
+      | Crc { over; _ } | Arbitration { over; _ } | Feed { over; _ } -> lx_syms over
+      | Stuffed { over; else_; _ } | Chars { over; else_; _ } -> lx_syms over @ lx_syms (Option.value else_ ~default:[])
+      | Monitored { over; else_ } | Coded { over; else_ } -> lx_syms over @ lx_syms else_
+      | Branch (_, a, b) -> lx_syms a @ lx_syms b
+      | _ -> [])
+    l
+
+let lx_has_sym l = lx_syms l <> []
+
+(* why the barrel refuses a process's alphabet use, if it does (after [lx_symbols]) *)
+let lx_symbols_refusal (p : process) =
+  let found = ref None in
+  let rec walk (n : node) =
+    (match n with
+    | Receive ({ timing = Symbols { tol; _ }; _ }, _, _) ->
+        if !found = None then
+          found :=
+            Some
+              (if tol <> None then "a receive on a Timing.pulses ~tol line (the length reader: edge stamps and a compare per segment, not lowered yet)"
+               else "a receive on an alphabet line (Timing.pulses symbols: not lowered yet)")
+    | Receive (ln, _, its) | Send (ln, its) ->
+        let rcv = match n with Receive _ -> true | _ -> false in
+        let raw_why (l : line) =
+          match l.coding with
+          | Cells _ -> "raw cells on a Coding.cells line (no port cell table: ask 8; the table bypass: ask 4)"
+          | _ when raw_line l -> "raw cells inside a crc, stuffed, chars, feed or coded region (they bypass it: not lowered)"
+          | _ -> "raw cells on this line (lowered on NRZ period and clocked lines)"
+        in
+        let pulses = match ln.timing with Pulses _ -> true | _ -> false in
+        let say m = if !found = None then found := Some m in
+        let rec items ~mon l =
+          List.iter
+            (fun (i : node) ->
+              (match i with
+              | Sym _ when rcv -> say "a sym read (only sent syms are lowered)"
+              | Sym _ when not pulses -> say "a sym on a line that is not an alphabet"
+              | Sym _ when mon -> say "a sym sent in a monitored or arbitration region (no readback per symbol: not lowered)"
+              | Raw _ -> say (raw_why ln)
+              | _ -> ());
+              let mon = mon || match i with Monitored _ | Arbitration _ -> true | _ -> false in
+              List.iter (items ~mon) (sub i))
+            l
+        and sub (i : node) = match i with
+          | Expect (_, l) | By_receiver l -> [ l ]
+          | Crc { over; _ } | Arbitration { over; _ } | Feed { over; _ } -> [ over ]
+          | Stuffed { over; else_; _ } | Chars { over; else_; _ } -> over :: Option.to_list else_
+          | Monitored { over; else_ } | Coded { over; else_ } -> [ over; else_ ]
+          | Branch (_, a, b) -> [ a; b ]
+          | _ -> []
+        in
+        items ~mon:false its
+    | _ -> ());
+    match n with
+    | Branch (_, a, b) -> List.iter walk a; List.iter walk b
+    | Wait (_, _, _, s) -> List.iter walk s
+    | Machine { states; _ } -> List.iter (fun (_, b) -> List.iter walk b) states
+    | Timed { step; else_; _ } -> walk step; List.iter walk else_
+    | Repeat { body; _ } -> List.iter walk body
+    | _ -> ()
+  in
+  List.iter (fun (t : transaction) -> List.iter walk t.body) p.transactions;
+  !found
+(* /lx-alpha *)
 
 (* ---------------- The machine ---------------- *)
 
@@ -1137,6 +1262,25 @@ and item st fr ~sending (n : node) =
           items st fr ~sending b;
           flush_pending st fr;
           flush_skip st fr)
+  (* lx-alpha: a sym sent (lx_symbols: one symbol, on a pulses line): LDI
+     and OUT seg a segment, one pulse-bit event of its length in shortest
+     data symbols (as the lowering's) *)
+  | Sym { syms = sym0 :: _ as syms; into; _ } when sending && fr.oe -> (
+      flush_pending st fr;
+      match fr.line.timing with
+      | Pulses { zero; one; _ } ->
+          let len l = sum (fun (_, t) -> Option.value (tmin t) ~default:0) l in
+          let syms = match into with Some _ -> syms | None -> [ sym0 ] in
+          let k = List.length syms in
+          (* the value, BNEI a candidate before the last, JMP out of an arm *)
+          (match into with Some v when k > 1 -> op st (eval st v + (k - 1) + 1) | _ -> ());
+          let maxl = List.fold_left (fun m s -> max m (List.length s)) 0 syms in
+          op st (2 * maxl);
+          (* the other arms' code: words, not on the path *)
+          if k > 1 then st.words <- st.words + (k - 2) + (2 * (sum List.length syms - maxl));
+          event st Drv (List.fold_left (fun m s -> min m (max 1 (len s / max 1 (min (len zero) (len one))))) max_int syms)
+      | _ -> ())
+  (* /lx-alpha *)
   | _ -> ()
 
 and stream st fr ~sending (s : node) =
@@ -1358,6 +1502,7 @@ let machine_pins (body : node list) =
           else
             hunt <> None
             || rt && ((match line.timing with Pulses _ -> true | _ -> false) || not (List.for_all param_only (List.concat_map time_exprs (timing_times line.timing))))
+            || ((not recv) && lx_has_sym its) (* lx-alpha: the lowering does not pin a send with syms *)
         in
         (* /r3-a *)
         let k = conf_key line ~recv hunt its in
@@ -1465,7 +1610,7 @@ let no_held (line : line) (its : node list) =
 
 let transfer st (line : line) ~recv (hunt : hunt option) (its : node list) =
   (* a port phase must fit 4095 counts of the coarsest tick (256 cycles) *)
-  let consts = List.filter_map (function Cycles n -> Some n | Cycles_of _ -> None) (timing_times line.timing) in
+  let consts = List.filter_map (function Cycles n -> Some n | Cycles_of _ -> None) (timing_times line.timing @ List.map snd (List.concat (lx_syms its)) (* lx-alpha *)) in
   if tick_for consts = None then (
     let m = Printf.sprintf "%s: a phase of the line is over %d x 256 cycles (the port's timer at its slowest tick)" st.name phase_max in
     if not (List.mem m st.issues) then st.issues <- st.issues @ [ m ]);
@@ -2348,11 +2493,16 @@ let shared_conds (threads : ((int -> string) * centry list) list) =
   (List.length !all, List.length (List.filter snd !all))
 
 let build name (p : process) =
+  (* lx-alpha *)
+  let p = lx_symbols p in
+  let refusal = lx_symbols_refusal p in
+  (* /lx-alpha *)
   let st =
     { acc = 0; words = 0; cur = None; last = None; xfers = []; softs = []; pending = []; cn = Cond_net.create (); ons = 0; max_ons = 0; ports = []; clocks = [];
       issues = []; name; dec = false; got = []; unpaired = unpaired_channels p; pend = []; jedges = []; known = []; pinned_rt = []; armed_pins = [] (* r3-a *); labels = 0; jstates = [] }
   in
   (try Cond_net.prescan st.cn p with Cond_net.Unsupported m -> st.issues <- st.issues @ [ m ]);
+  Option.iter (fun m -> st.issues <- st.issues @ [ name ^ ": " ^ m ]) refusal (* lx-alpha *);
   List.iter
     (fun (t : transaction) ->
       st.last <- None;

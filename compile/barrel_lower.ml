@@ -3465,6 +3465,55 @@ and item1 st fr ~sending (n : node) =
           if fr.hunted > 0 then unsupported "barrel: the hunt's word not read in a branch arm");
       if !ra <> fr.rxn then fr.rxn <- None;
       place st l_end
+  (* lx-alpha: a symbol sent on a pulses line (Barrel_model.lx_symbols):
+     its segments inline (LDI, OUT seg each, as the bit subroutine's), one
+     pulse-bit event of its length in shortest data symbols *)
+  | Sym { syms = sym0 :: _ as syms; into; _ } when sending && fr.oe -> (
+      flush_pending st fr;
+      match (fr.soft, fr.line.timing) with
+      | Some { s_kind = Ev_drv; s_regs = [ _; tr ]; _ }, Pulses { zero; one; _ } ->
+          let u = match List.assoc_opt fr.port st.pconf with Some c -> tick_of_ext c.ext | None -> 1 in
+          let segs sym =
+            List.iter
+              (fun (lv, t) ->
+                let n = Rm.in_ticks u (time_min t) in
+                if n > Rm.phase_max then issue st "a pulse segment over %d counts of its port's tick" Rm.phase_max;
+                emit st (Ldi { rd = tr; imm = n land 0xFFF });
+                emit st (Out { p = fr.port; r = tr; n = N 1; f = { B.no_flags with seg = true; tx = lv <> Released; keep = lv = High }; msb = false }))
+              sym
+          in
+          let syms = match into with Some _ -> syms | None -> [ sym0 ] in
+          (match (into, syms) with
+          | Some v, _ :: _ :: _ ->
+              (* syms ~into:v: a BNEI chain, v past the last: the last; the
+                 arms' ops only (fork keeps the worst), one event after *)
+              let x = eval st v in
+              let r, own = reg_of st (List.hd x.ws) in
+              let l_end = label st in
+              let rec chain i = function
+                | [ s ] -> segs s
+                | s :: rest ->
+                    let l_next = label st in
+                    emit st (Bi { kind = Bne; ra = r; imm = i; target = l_next });
+                    fork st
+                      (fun () ->
+                        segs s;
+                        emit st (Jmp { target = l_end }))
+                      (fun () ->
+                        place st l_next;
+                        chain (i + 1) rest)
+                | [] -> ()
+              in
+              chain 0 syms;
+              place st l_end;
+              if own then release st r;
+              release_ws st x.ws
+          | _ -> segs sym0);
+          let p = max 1 (min (sym_len zero) (sym_len one)) in
+          event_ev st Ev_drv (List.fold_left (fun m s -> min m (max 1 (sym_len s / p))) max_int syms)
+      | _ -> unsupported "barrel: a sym outside a pulses send (monitored or arbitration: not lowered)")
+  | Sym _ -> unsupported "barrel: a sym read (only sent syms are lowered)"
+  (* /lx-alpha *)
   | _ -> unsupported "barrel: a step inside a frame"
 
 and flush_soft_partial_if st fr = if fr.soft <> None then flush_soft_partial st fr
@@ -4644,6 +4693,10 @@ let fix_lead st x a at =
    then the line as a period line, its a / b and table registers. *)
 let use_table = ref (flag "JS_BARREL_TABLE" true)
 
+(* lx-alpha: items with a sym (inline segments: not through the table, not pinned) *)
+let has_sym its = let f = ref false in List.iter (T.iter_node (function Sym _ -> f := true | _ -> ())) its; !f
+(* /lx-alpha *)
+
 let pulse_table (line : line) =
   let module K = Js_asic.Tport.Code in
   match line.timing with
@@ -4986,8 +5039,11 @@ and pulses_transfer st line ~recv ~continuing zero one read its =
   let pa, pb = if recv then (max 1 read, 1) else (max 1 (read - t0), max 1 (sym_len one - read)) in
   ignore lv0;
   (* phases over 4095 cycles (cec, ir_nec's receiver): the tick select *)
+  (* lx-alpha: and the segments of the syms it sends *)
+  let sym_segs = ref [] in
+  List.iter (T.iter_node (function Sym { syms; _ } -> sym_segs := List.concat syms @ !sym_segs | _ -> ())) its;
   let pa, pb, ext =
-    match Rm.tick_for (pa :: pb :: List.map (fun (_, t) -> time_min t) (zero @ one)) with
+    match Rm.tick_for (pa :: pb :: List.map (fun (_, t) -> time_min t) (zero @ one @ !sym_segs)) with
     | Some (0, _) -> (pa, pb, [])
     | Some (k, u) -> (Rm.in_ticks u pa, Rm.in_ticks u pb, [ (Pm.x_tick, k) ])
     | None -> unsupported "a pulse phase over %d x 256 cycles" Rm.phase_max
@@ -5112,7 +5168,7 @@ let machine_pins st (body : node list) =
         (* r3-a: a pulse send through the line-code table: its period line *)
         let line, tab =
           match (n, pulse_table line) with
-          | Send _, Some (l, tab) when !use_pin_more && (match line.tx with Some p -> (port_feat (pin_no st p)).code | None -> false) -> (l, Some tab)
+          | Send (_, its), Some (l, tab) when !use_pin_more && (match line.tx with Some p -> (port_feat (pin_no st p)).code | None -> false) && not (has_sym its) (* lx-alpha *) -> (l, Some tab)
           | _ -> (line, None)
         in
         (* /r3-a *)
@@ -5121,7 +5177,7 @@ let machine_pins st (body : node list) =
         | Pulses { zero; one; read } when !use_pin_more -> (
             let used = if recv then (match line.rx with Some p -> p | None -> Option.get line.tx) else match line.tx with Some p -> p | None -> Option.get line.rx in
             List.iter (fun (pin : pin) -> if pin.pin_id <> used.pin_id then bad (pin_no st pin)) (Option.to_list line.tx @ Option.to_list line.rx);
-            match pulse_conf st line ~recv zero one read with Some (pn, c) -> note pn c | None -> bad (pin_no st used))
+            match pulse_conf st line ~recv zero one read with Some (pn, c) when not (match n with Send (_, its) -> has_sym its | _ -> false) (* lx-alpha *) -> note pn c | _ -> bad (pin_no st used))
         (* /r3-a *)
         | Pulses _ -> List.iter (fun (pin : pin) -> bad (pin_no st pin)) (Option.to_list line.tx @ Option.to_list line.rx)
         | _ ->
@@ -5403,7 +5459,7 @@ and step1 st (n : node) =
         l_else l_end
   | Send (line, its) -> (
       match pulse_table line with
-      | Some (l, tab) when (match line.tx with Some p -> (port_feat (pin_no st p)).code | None -> false) -> transfer ~tab st st.inst.i_name l ~recv:false None its
+      | Some (l, tab) when (match line.tx with Some p -> (port_feat (pin_no st p)).code | None -> false) && not (has_sym its) (* lx-alpha *) -> transfer ~tab st st.inst.i_name l ~recv:false None its
       | _ -> transfer st st.inst.i_name line ~recv:false None its)
   (* r3-b2: a ~within: its else block goes on after the receive; when it
      can fall through, the line is not left open there (that path stopped
@@ -5816,6 +5872,10 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
   (match Protodsl.Barrel_model.unlowered inst.process with
   | [] -> ()
   | l -> unsupported "barrel: not lowered yet (docs/studies/lang-ext.md): %s" (String.concat ", " l));
+  (* lx-alpha: alphabet sends as pulses sends (Barrel_model.lx_symbols) *)
+  let inst = { inst with process = Protodsl.Barrel_model.lx_symbols inst.process } in
+  (match Protodsl.Barrel_model.lx_symbols_refusal inst.process with Some m -> unsupported "barrel: %s" m | None -> ());
+  (* /lx-alpha *)
   let homes = Hashtbl.create 32 in
   let chosen = match chosen with Some c -> c | None -> List.filteri (fun i _ -> i < promote) (candidates inst) in
   let regs = List.mapi (fun i (id, k, _) -> Hashtbl.replace homes (id, k) (Hreg (7 - i)); 7 - i) chosen in
