@@ -203,7 +203,7 @@ let count st = function B.N n -> n | Nr r -> (match S.to_int st.r.(r) with Some 
 (* the bits of value v, n of them, in wire order (OUT: LSB first, msb: the low n bits MSB first) *)
 let wire_bits v n ~msb = let w = Sem.out_word ~msb:(Sem.b1 msb) ~n:(Sem.k 5 n) v in List.init n (fun i -> S.bit w i)
 
-let hunting (pt : port) (w : word) = pt.idle && w.wf.keep && (not w.wf.tx) && match pt.mode with Some m -> m land 0x1000 <> 0 | None -> false
+let hunting (pt : port) (w : word) = pt.idle && w.wf.keep && (not w.wf.tx) && match pt.mode with Some m -> m land (1 lsl Js_asic.Tport.m_hs) <> 0 | None -> false
 
 (* an item op's word goes to port p: the slots of its first instance *)
 let put_word env p st (w : word) : (st, fin) Either.t list =

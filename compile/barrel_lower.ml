@@ -107,23 +107,26 @@ let use_dbnz = ref (flag "JS_BARREL_DBNZ" true) (* DBNZ for counted loops *)
 let use_fused = ref (flag "JS_BARREL_FUSE" true) (* OUTC / INC: a channel word straight to / from a port *)
 let use_pcfgi = ref (flag "JS_BARREL_PCFGI" true) (* PCFGI: a configuration register from an immediate *)
 
-(* tport mode bits (hw/src/tport.ml section 2) *)
+(* tport mode bits and extended registers: Tport's (hw/src/tport.ml section 2), as masks *)
 module Pm = struct
-  let idle_lvl = 1
-  let idle_drv = 2
-  let od = 4
-  let manch = 8
-  let ck = 16
-  let csel k = (k land 3) lsl 6
-  let erise = 0x100
-  let efall = 0x200
-  let es = 0x400
-  let rsy = 0x800
-  let hs = 0x1000 (* the hunt: an RX item from idle first finds its data (the pattern) *)
-  let lanes = 0x8000
+  module T = Js_asic.Tport
+
+  let m b = 1 lsl b
+  let idle_lvl = m T.m_idle_lvl
+  let idle_drv = m T.m_idle_drv
+  let od = m T.m_od
+  let manch = m T.m_manch
+  let ck = m T.m_ck
+  let csel k = (k land 3) lsl T.m_csel
+  let erise = m T.m_erise
+  let efall = m T.m_efall
+  let es = m T.m_es
+  let rsy = m T.m_rsy
+  let hs = m T.m_hs (* the hunt: an RX item from idle first finds its data (the pattern) *)
+  let lanes = m T.m_lanes
   (* extended registers (CFG reg 3, number) *)
-  let x_rnet = 0 (* bit 0 rn: reads from net rsel (bits 2:1) *)
-  let x_co = 1 (* bit 0 co, 1 cpol (clock idle level), 2 cpha (read at the trailing edge), 3 cod (open-drain clock) *)
+  let x_rnet = T.x_rnet (* bit 0 rn: reads from net rsel (bits 2:1) *)
+  let x_co = T.x_ck (* bit 0 co, 1 cpol (clock idle level), 2 cpha (read at the trailing edge), 3 cod (open-drain clock) *)
   let x_wait = Js_asic.Tport.x_none (* no register: PCFG to it only waits for the port's idle *)
   let x_tick = Js_asic.Tport.x_tick (* bits 1:0: the timer counts 1, 16 or 256 cycles (Barrel_model.ticks) *)
 end
