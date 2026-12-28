@@ -51,7 +51,7 @@ let sum f l = List.fold_left (fun s x -> s + f x) 0 l
    this model and the lowering handle it; until then its IR nodes reach
    [lx_refuse] here and in the lowering. *)
 let lx_timing : string list = []
-let lx_alpha : string list = []
+let lx_alpha : string list = [ "chars ~data"; "line ~inverted" ]
 let lx_data : string list = []
 let lx_clock : string list = []
 let lowered_exts = lx_timing @ lx_alpha @ lx_data @ lx_clock
@@ -520,6 +520,7 @@ let crc_feed st fr n =
 let port_out st fr n =
   if fr.fsoft = None && fr.chars = None then (
     if fr.nrzi then op st 13;
+    if fr.line.inverted then op st 1 (* lx-alpha: the XOR *);
     op st 1;
     event st Out (max 1 (n / fr.ln)))
 
@@ -531,6 +532,7 @@ let port_in st fr n =
   if fr.frecv && n = 1 && (match fr.line.timing with Clocked _ -> true | _ -> false) then op st 1;
   op st 1;
   event ~rx:fr.frecv st In (max 1 (n / fr.ln));
+  if fr.line.inverted then op st 1 (* lx-alpha: the XOR *);
   if fr.nrzi then op st 7
 
 (* Constant bits: 16-bit words, LDI + OUT each; a block of 1..3 words
@@ -581,6 +583,14 @@ let wire_bits fr (c : expr) =
       if fr.lsb then List.rev msb else msb
   | _ -> List.init c.width (fun _ -> false)
 
+(* lx-alpha: chars ~data: the data bits a character of the Chars region
+   being costed (set around it; 8 outside) *)
+let char_data = ref 8
+
+(* a construct the lowering refuses: a problem of the process *)
+let lx_issue st m = let m = st.name ^ ": " ^ m in if not (List.mem m st.issues) then st.issues <- st.issues @ [ m ]
+(* /lx-alpha *)
+
 let rec soft_bits st fr (s : soft) n =
   op st 1;
   (* the work before the call (the call included): its own event, as the
@@ -609,15 +619,16 @@ and put_word st fr n =
         | None -> port_out st fr n)
 
 and put_char_bits st fr n =
-  let take = min n (8 - fr.have) in
-  if fr.have = 0 && n = 8 then (
+  let d = !char_data (* lx-alpha *) in
+  let take = min n (d - fr.have) in
+  if fr.have = 0 && n = d then (
     fr.pieces <- 0;
     emit_char st fr)
   else (
     op st 1;
     fr.have <- fr.have + take;
     fr.pieces <- fr.pieces + 1;
-    if fr.have = 8 then emit_char st fr;
+    if fr.have = d then emit_char st fr;
     if take < n then (
       op st 1;
       put_char_bits st fr (n - take)))
@@ -631,9 +642,9 @@ and emit_char st fr =
       fr.pieces <- 0;
       let save = fr.chars in
       fr.chars <- None;
-      crc_feed st fr 8;
+      crc_feed st fr !char_data (* lx-alpha *);
       fr.chars <- save;
-      op st (3 + if parity then 4 else 0);
+      op st (3 + (if parity then 4 else 0) + if fr.line.inverted then 1 else 0 (* lx-alpha *));
       event st Out nbits
 
 let get_char_bits st fr n =
@@ -641,14 +652,16 @@ let get_char_bits st fr n =
   | None -> ()
   | Some (nbits, parity, el) ->
       op st 1;
-      for _ = 1 to (n + 7) / 8 do
+      let d = !char_data (* lx-alpha *) in
+      if d <> 8 && n mod d <> 0 then lx_issue st (Printf.sprintf "chars ~data:%d: a read of %d bits is not whole characters (the lowering reads whole characters)" d n);
+      for _ = 1 to (n + d - 1) / d do
         op st 2;
         event ~rx:fr.frecv st In nbits;
-        op st (1 + (if el then 1 else 0) + if parity then 7 else 0);
+        op st (1 + (if el then 1 else 0) + (if parity then 7 else 0) + if fr.line.inverted then 1 else 0 (* lx-alpha *));
         op st 1;
         let save = fr.chars in
         fr.chars <- None;
-        crc_feed st fr 8;
+        crc_feed st fr d;
         fr.chars <- save;
         op st 2
       done
@@ -874,6 +887,7 @@ and item st fr ~sending (n : node) =
             done
         | Some nb ->
             flush_pending st fr;
+            if into <> None && fr.line.inverted then lx_issue st "a read-back (~into) of a run-time count on a line ~inverted" (* lx-alpha *);
             for k = 0 to nw - 1 do
               let n = min 16 (x.width - (16 * k)) in
               op st (eval st nb + (if k > 0 then 3 else 0) + 2);
@@ -1003,6 +1017,10 @@ and item st fr ~sending (n : node) =
           done;
           if ok <> None then op st 2);
         if not sending then Option.iter (got st) ok
+  (* lx-alpha *)
+  | (Stuffed _ | Monitored _ | Arbitration _) when fr.line.inverted ->
+      lx_issue st "stuffed, monitored or arbitration items on a line ~inverted (the port has no invert bit: docs/studies/lang-ext.md, ask 9)"
+  (* /lx-alpha *)
   | Stuffed { after; value; over; else_ } ->
       flush_pending st fr;
       flush_skip st fr;
@@ -1020,14 +1038,19 @@ and item st fr ~sending (n : node) =
         op st 1)
       else (match else_ with Some steps -> handler st steps; op st 1 | None -> ());
       fr.fsoft <- outer
-  | Chars { parity; stop; ok; over; else_; data = _ (* lx-alpha: chars ~data *) } ->
+  | Chars { parity; stop; ok; over; else_; data } ->
       flush_pending st fr;
       flush_skip st fr;
       if ok <> None && not sending then op st 1;
       let el = match else_ with Some steps when not sending -> handler st steps; true | _ -> false in
       let outer = fr.chars in
-      fr.chars <- Some (1 + 8 + (if parity <> None then 1 else 0) + stop, parity <> None, el);
-      items st fr ~sending over;
+      (* lx-alpha: ~data bits a character *)
+      if data < 5 || data > 9 then lx_issue st (Printf.sprintf "chars ~data:%d (5 to 9 lowered)" data);
+      fr.chars <- Some (1 + data + (if parity <> None then 1 else 0) + stop, parity <> None, el);
+      let outer_data = !char_data in
+      char_data := data;
+      Fun.protect ~finally:(fun () -> char_data := outer_data) (fun () -> items st fr ~sending over);
+      (* /lx-alpha *)
       fr.chars <- outer;
       if ok <> None && not sending then (op st 1; Option.iter (got st) ok)
   | By_receiver l when (match fr.line.timing with Pulses _ -> true | _ -> false) ->
@@ -1210,6 +1233,7 @@ let line_mode (l : line) =
 let same_line (a : line) (b : line) =
   let wires = Option.map (fun p -> List.map (fun (q : pin) -> q.pin_id) (members p)) in
   wires a.tx = wires b.tx && wires a.rx = wires b.rx && a.timing = b.timing && a.idle = b.idle && a.bit_order = b.bit_order && a.coding = b.coding
+  && a.inverted = b.inverted (* lx-alpha *)
 
 let timing_times = function
   | Period { bit; sample; resync } -> bit :: (Option.to_list sample @ Option.to_list resync)
@@ -1446,6 +1470,14 @@ let transfer st (line : line) ~recv (hunt : hunt option) (its : node list) =
     let m = Printf.sprintf "%s: a phase of the line is over %d x 256 cycles (the port's timer at its slowest tick)" st.name phase_max in
     if not (List.mem m st.issues) then st.issues <- st.issues @ [ m ]);
   let mode, p, sample, segs = line_mode line in
+  (* lx-alpha: line ~inverted, as the lowering's (inverted_ok) *)
+  if line.inverted then (
+    let no what = lx_issue st (Printf.sprintf "line ~inverted with %s: the port has no invert bit (docs/studies/lang-ext.md, ask 9); lowered on NRZ period lines only" what) in
+    (match line.timing with Period { resync = None; _ } -> () | Period _ -> no "~resync" | _ -> no "this timing");
+    if line.coding <> Nrz then no "a line coding";
+    if lanes line > 1 then no "lanes";
+    if hunt <> None then no "a hunt (the port matches wire bits)");
+  (* /lx-alpha *)
   let continuing = match st.last with Some (l, x) when same_line l line && x.mode = mode -> Some x | _ -> None in
   let jport = line_pin line ~recv in
   let x =
@@ -1468,6 +1500,9 @@ let transfer st (line : line) ~recv (hunt : hunt option) (its : node list) =
         let rt = if known && List.mem (jport, key) st.pinned_rt then [] else rt in
         (* /r3-a *)
         let setup = 1 + (if known then 0 else 5) + (if clocked then 5 else 0) + (5 * List.length rt) in
+        (* lx-alpha: the setup's words too (PCFG mode, a, b, an extended
+           register): a one-character send (c9_a) has no other slack *)
+        if not known then st.words <- st.words + 5;
         let x =
           { x_name = st.name; x_line = line; mode; p; sample; recv; segs; trace = []; flush = 0; jport; setup; setup_idle = (not known) || rt <> [] || clocked;
             split_first =
@@ -2020,7 +2055,9 @@ let sim_tport (x : xfer) (evs : fev list) g =
             (match !s0 with
             | None ->
                 let next_reads = i + 1 < n && a.(i + 1).fk = In in
-                if !pos + e.fbits < fifo_start && i < n - 1 && not next_reads then held := (!pos, e.fbits, what) :: !held
+                (* lx-alpha: not a pulse bit (Drv): its segment items go one
+                   ahead each, the lowering holds none (pr_a/p_sender) *)
+                if e.fk <> Drv && !pos + e.fbits < fifo_start && i < n - 1 && not next_reads then held := (!pos, e.fbits, what) :: !held
                 else (
                   s0 := Some (!t + pipe + accept);
                   match List.rev ((!pos, e.fbits, what) :: !held) with

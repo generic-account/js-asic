@@ -96,7 +96,7 @@ let members (p : pin) = match p.kind with Lanes pins -> pins | _ -> [ p ]
 
 let same_line (a : line) (b : line) =
   let wires = Option.map (fun p -> List.map (fun (q : pin) -> q.pin_id) (members p)) in
-  wires a.tx = wires b.tx && wires a.rx = wires b.rx && a.timing = b.timing && a.idle = b.idle && a.bit_order = b.bit_order
+  wires a.tx = wires b.tx && wires a.rx = wires b.rx && a.timing = b.timing && a.idle = b.idle && a.bit_order = b.bit_order && a.inverted = b.inverted (* lx-alpha *)
   && a.coding = b.coding
 
 let lanes_of (l : line) = List.fold_left (fun m p -> max m (List.length (members p))) 1 (List.filter_map Fun.id [ l.tx; l.rx ])
