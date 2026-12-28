@@ -1730,6 +1730,13 @@ type frame = {
   mutable stuff : (int * bool option) option; (* the stuffed region's after, value *)
   mutable preclk : int; (* released clocks already sent and captured, ahead of a branch (items) *)
   mutable hunted : int; (* the port's hunt word (bits), the first read's first bits *)
+  mutable bitwise : bool;
+      (* r4-slots: after a software hunt: the port's item is the hunt's 1-bit
+         repeating word, and no item of another size can follow it in time
+         (tport takes an item behind a 1-bit keep word only between its
+         result's IN and the next bit's start: the IN's data comes 3 after
+         the read, and the item is due 2 before the next bit), so the
+         receive's reads go on with it, a bit a read (port_in) *)
   cport : int option; (* our clock without clock-out: the clock pin's port, one item per word *)
   ckr : int; (* its register: the clock word (Manchester: all ones, idle low) *)
   mutable rxn : int option; (* a receive: the size of the repeating RX item queued *)
@@ -2004,6 +2011,24 @@ let rx_item st fr n =
 let port_in ?into st fr n =
   (* the oldest result first *)
   drain_flush st;
+  (* r4-slots: after a software hunt, a bit a read (frame's bitwise) *)
+  if fr.recv && fr.bitwise && fr.rxn = Some 1 && fr.hunted = 0 && n > 1 && lanes fr.line = 1 then (
+    let r = match into with Some r -> r | None -> alloc st in
+    let t = alloc st in
+    for i = 0 to n - 1 do
+      let pos = if fr.lsb then i else n - 1 - i in
+      if i = 0 && pos = 0 then emit st (In { r; p = fr.port; n = N 1; al = Lsb })
+      else (
+        if i = 0 then emit st (Ldi { rd = r; imm = 0 });
+        emit st (In { r = t; p = fr.port; n = N 1; al = Lsb });
+        ins st r t pos 1);
+      event_ev st Ev_in 1
+    done;
+    release st t;
+    nrzi_rx st fr r n;
+    r)
+  else
+  (* /r4-slots *)
   (* clocks sent ahead (before a branch) are this read's first bits: a
      word of their own, read first and merged *)
   (* the hunt's word: read on its own (its item is the hunt's), merged *)
@@ -2230,7 +2255,7 @@ let soft_rx st fr ~after ~value =
           emit st (Ldi { rd = run; imm = 1 });
           emit st (Jmp { target = top });
           place st norm;
-          alu st XOR 0 b (R last);
+          (* r4-slots: no XOR into r0 here (it overwrote b when b was r0) *)
           alu st CMP 0 b (R last);
           emit st (B { cc = Z; target = same });
           alu st MOV last b (R 0);
@@ -2276,7 +2301,7 @@ let soft_rx st fr ~after ~value =
         (B.In { r = b; p = fr.port; n = N 1; al = Lsb } :: List.init nr (fun _ -> B.Alu { f = XOR; rd = b; ra = b; b = I 1; aux = 0 }))
         @
         if comp then
-          [ Bi { kind = Bne; ra = run; imm = after; target = 0 }; Alu { f = XOR; rd = 0; ra = b; b = R last; aux = 0 };
+          [ Bi { kind = Bne; ra = run; imm = after; target = 0 };
             Alu { f = CMP; rd = 0; ra = b; b = R last; aux = 0 }; B { cc = Z; target = 0 }; Alu { f = MOV; rd = last; ra = b; b = R 0; aux = 0 };
             Ldi { rd = run; imm = 1 }; Jmp { target = 0 }; Alu { f = ADD; rd = dacc; ra = dacc; b = R dacc; aux = 0 };
             Alu { f = OR; rd = dacc; ra = dacc; b = R b; aux = 0 }; B { cc = NC; target = 0 } ]
@@ -4464,9 +4489,23 @@ let hunt st fr (h : hunt) =
   let top = label st and found = label st in
   if st.acc <> [] then event_ev st Ev_out 0;
   place st top;
+  (* r4-slots: on an NRZI line the hunt is over the decoded bits (the
+     interpreter's: 1 = no change): each raw bit's change from the level,
+     compared against the pattern's complement; the level follows *)
+  let wire = match fr.nrzi with Some _ -> lnot wire land mask w | None -> wire in
   loop_trace st None (fun () ->
       emit st (In { r = b; p = fr.port; n = N 1; al = Lsb });
       event_ev st Ev_in 1;
+      (match fr.nrzi with
+      | Some lv ->
+          let t2 = alloc st in
+          alu st XOR t2 b (R lv);
+          alu st SHR b b (I 1);
+          alu st SUBC lv lv (R lv);
+          alu st AND b t2 (I 1);
+          release st t2
+      | None -> ());
+      (* /r4-slots *)
       (match acc with
       | None -> emit st (Bi { kind = (if wire = 1 then Bne else Beq); ra = b; imm = 0; target = found })
       | Some a ->
@@ -4485,6 +4524,7 @@ let hunt st fr (h : hunt) =
       | None -> emit st (Jmp { target = top }));
   (match el with Some l -> emit st (Jmp { target = l }) | None -> ());
   place st found;
+  fr.bitwise <- true (* r4-slots *);
   release st b;
   (match acc with Some a -> release st a | None -> ());
   match cnt with Some c -> release st c | None -> ()
@@ -4740,7 +4780,7 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
       in
       let fr =
         { line; port; recv; lsb = line.bit_order = Lsb_first; mon = false; arb = false; oe = not recv; crcs = []; pars = []; pending = []; pend_skip = 0; soft = None;
-          soft_regs = []; chars = None; char_bits = []; nrzi; last_out = false; lost = None; stuff = None; preclk = 0; hunted = 0; cport; ckr;
+          soft_regs = []; chars = None; char_bits = []; nrzi; last_out = false; lost = None; stuff = None; preclk = 0; hunted = 0; bitwise = false; cport; ckr;
           rxn = (if recv && (continuing <> None || armed_here (* r3-a *)) then List.assoc_opt port st.rxq else None); keep = false; seg0 = 0 (* r3-de *) }
       in
       (match hunt_ with Some h when recv && continuing = None -> if hw_hunt then hunt_hw st fr h ~p ~next_read:(next_read_after its h.pattern.width) else hunt st fr h | _ -> ());
@@ -4940,7 +4980,7 @@ and pulses_transfer st line ~recv ~continuing zero one read its =
   configure st pn { mode; pa; pb; ext };
   let fr =
     { line; port = pn; recv; lsb = line.bit_order = Lsb_first; mon = false; arb = false; oe = not recv; crcs = []; pars = []; pending = []; pend_skip = 0; soft = None;
-      soft_regs = []; chars = None; char_bits = []; nrzi = None; last_out = false; lost = None; stuff = None; preclk = 0; hunted = 0; cport = None; ckr = 0;
+      soft_regs = []; chars = None; char_bits = []; nrzi = None; last_out = false; lost = None; stuff = None; preclk = 0; hunted = 0; bitwise = false; cport = None; ckr = 0;
       rxn = (if recv && continuing then List.assoc_opt pn st.rxq else None); keep = false; seg0 = 0 (* r3-de *) }
   in
   if recv then rx_item st fr 1;
@@ -5849,6 +5889,7 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
        later). A var or param is then read as the wait starts, not as it
        ends. Only a WAIT with no timeout (no branch) whose label nothing
        else jumps to. *)
+    let hoisted = ref [] (* r4-slots *) in
     let raw =
       let targeted = List.filter_map (function C.Op o -> C.target o | C.Lab _ -> None) raw in
       let rec take acc = function
@@ -5888,6 +5929,7 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
       let rec hoist out = function
         | (C.Op (Wait { src1; _ }) as w) :: (C.Lab l as lab) :: rest when src1 = B.src_none && not (List.mem l targeted) ->
             let moved, r = take [] rest in
+            List.iter (function C.Op o -> hoisted := o :: !hoisted | C.Lab _ -> ()) moved (* r4-slots *);
             let out = if moved = [] then out else match to_entry moved out with Some o -> o | None -> List.rev_append moved out in
             hoist (lab :: w :: out) r
         | x :: r -> hoist (x :: out) r
@@ -5895,6 +5937,18 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
       in
       hoist [] raw
     in
+    (* r4-slots: the ops moved before the WAIT run before the transfer
+       starts: out of its timing trace (they were its first item's: a
+       receive after the wait for its edge, the stuffed srx, was late by
+       its setup) *)
+    if !hoisted <> [] then (
+      let moved o = List.exists (fun m -> m == o) !hoisted in
+      let rec strip = function
+        | Ev e -> Ev { e with pre = List.filter (fun o -> not (moved o)) e.pre }
+        | Loop { body; iters } -> Loop { body = List.map strip body; iters }
+      in
+      List.iter (fun x -> x.x_trace <- List.map strip x.x_trace) st.xfers);
+    (* /r4-slots *)
     (* /r3-b1 *)
     let placed = List.filter_map (function C.Lab l -> Some l | C.Op _ -> None) raw in
     List.iter

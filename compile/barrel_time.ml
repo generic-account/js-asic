@@ -410,6 +410,7 @@ type xresult = {
   win_bits : int;
   win_ops : int;
   why1 : string; (* at 1 slot *)
+  why8 : string; (* at 8 slots (alone: the transfer without its junctions; steady: a long loop's pass over its bits' time) *)
   pause1 : int;
 }
 
@@ -494,9 +495,14 @@ let analyse ?crc_wide isa (x : L.xfer) =
   in
   let rec first ?alone k = if k > 8 then None else if fst (fits ?alone k) then Some k else first ?alone (k + 1) in
   let _, v1 = fits 1 in
+  let why8 =
+    let _, va = fits ~alone:true 8 and _, v8 = fits 8 in
+    let st = List.filter_map (fun (ops, b) -> let c = R.pass_cycles R.variant 8 ops in if b > 0 && c > b * max 1 x.x_p then Some (Printf.sprintf "steady %d/%d" c (b * max 1 x.x_p)) else None) steady in
+    String.concat "; " (List.filter (( <> ) "") ([ (if va.why <> "" then "alone: " ^ va.why else ""); (if v8.why <> va.why then v8.why else "") ] @ st))
+  in
   let r, wb, wc = hottest evs in
   let slots = first 1 in
-  { x; slots; slots_alone = (if x.x_from = [] then slots else first ~alone:true 1); ops_bit = r; win_bits = wb; win_ops = wc; why1 = v1.why; pause1 = v1.pause }
+  { x; slots; slots_alone = (if x.x_from = [] then slots else first ~alone:true 1); ops_bit = r; win_bits = wb; win_ops = wc; why1 = v1.why; why8; pause1 = v1.pause }
 
 (* r3-a: the lowering's start-delay check (Barrel_lower.fix_lead): the
    send without its delay [x'] fits (no miss, no pause) at every slot

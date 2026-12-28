@@ -386,6 +386,7 @@ let details isa i =
             (if a.why1 = "" then "ok" else a.why1) (if a.pause1 > 0 then Printf.sprintf " (pause %d)" a.pause1 else "");
           List.iteri (fun j (e : Tm.fev) -> if j < 40 then pr " %s%d/%d" (Tm.ev_name e.k) e.bits e.c) evs;
           pr "\n";
+          if a.slots = None then pr "      at 8 slots: %s\n" (if a.why8 = "" then "ok" else a.why8);
           List.iter
             (fun ((x0 : L.xfer), gap) ->
               let n0 = match List.find_index (fun y -> y == x0) r.xfers with Some j -> j | None -> -1 in
