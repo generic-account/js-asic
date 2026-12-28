@@ -18,16 +18,22 @@ jobs:
 
       - run: opam install . --deps-only --with-test -y
 
-      - name: Generated Verilog is up to date
+      - name: Generated files are up to date (src/, info.yaml's pinout, test/smoke.txt)
         run: |
           opam exec -- make gen
-          git status --porcelain -- src
-          test -z "$(git status --porcelain -- src)"
+          git status --porcelain -- src info.yaml test/smoke.txt
+          test -z "$(git status --porcelain -- src info.yaml test/smoke.txt)"
 
       # cocotb needs an iverilog/vvp without OSS CAD Suite's bundled-Python env, so test before adding it to PATH
       - run: sudo apt-get update && sudo apt-get install -y iverilog
 
       - uses: astral-sh/setup-uv@v10.4.2
+
+      # the cocotb test simulates the PDK's SRAM macro and standard cell models (test/Makefile)
+      - name: IHP PDK
+        run: |
+          uvx --from ciel ciel enable --pdk-root "$HOME/pdk" --pdk-family ihp-sg13 e73adb4045731ddec21634146d536380057f6a26
+          echo "PDK_ROOT=$HOME/pdk" >> "$GITHUB_ENV"
 
       - run: opam exec -- make test
 
@@ -50,4 +56,4 @@ jobs:
           path: |
             test/tb.fst
             test/results.xml
-            formal/js_asic/logfile.txt
+            formal/*/logfile.txt

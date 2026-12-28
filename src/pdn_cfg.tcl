@@ -13,14 +13,14 @@
 # Needs: the macro placed (MACROS), R0 or MX orientation, a vertical halo of
 # at least [expr $bar_far] um (FP_MACRO_VERTICAL_HALO: rows cut there), and
 # PDN_MACRO_CONNECTIONS for its pins (the stubs take their nets from it).
-# Several macros (the barrel chip, src/config_barrel.json: prog_sram and
+# Several macros (the barrel chip, src/config.json: prog_sram and
 # data_sram) each get their own hookup; their bars must not reach each
 # other (checked below: more than 2 * (PDN_VPITCH + 10) um apart in x, or
 # clear of each other's bands in y).
 # Leave no narrow sliver of rows (one strap pair wide) between a macro's
 # halo and the core edge: the bars block that strap's Via3s and pdngen
 # fails with PDN-0179. Either reach the core edge with the halo or leave
-# more than one strap pitch. (Checked in OpenROAD with config_barrel.json's
+# more than one strap pitch. (Checked in OpenROAD with config.json's
 # placements: pdngen clean, check_power_grid VPWR/VGND all connected.)
 
 source $::env(SCRIPTS_DIR)/openroad/common/set_global_connections.tcl

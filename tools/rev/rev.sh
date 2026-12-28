@@ -41,7 +41,7 @@ if has e2e; then
 fi
 if has formal; then
   echo "== formal"
-  mkdir -p "$R/src"; prlimit --data=3000000000 -- "$H/bin/gen" --top barrel "$R/src" "$ROOT/formal" > "$R/gen.log" 2>&1
+  mkdir -p "$R/src"; prlimit --data=3000000000 -- "$H/bin/gen" "$R/src" "$ROOT/formal" > "$R/gen.log" 2>&1
   make -C "$ROOT" formal > "$R/formal.log" 2>&1; echo "formal rc=$?" >> "$R/formal.log"
   tail -1 "$R/formal.log"; stamp formal
 fi
@@ -54,10 +54,9 @@ fi
 if has src; then
   echo "== src"
   rm -rf "$R/src"; mkdir -p "$R/src" "$R/props"
-  prlimit --data=3000000000 -- "$H/bin/gen" --top barrel "$R/src" "$R/props" > "$R/gen.log" 2>&1
-  cp "$ROOT/src/config_barrel.json" "$R/src/config.json"
-  cp "$ROOT"/src/*.bb.v "$ROOT/src/pdn_cfg.tcl" "$ROOT/src/synth_exclude_cmos5l.cells" "$R/src/"
-  # config_barrel.json against the Verilog: every macro instance it places
+  prlimit --data=3000000000 -- "$H/bin/gen" "$R/src" "$R/props" > "$R/gen.log" 2>&1
+  cp "$ROOT"/src/config.json "$ROOT"/src/*.bb.v "$ROOT/src/pdn_cfg.tcl" "$ROOT/src/synth_exclude_cmos5l.cells" "$R/src/"
+  # config.json against the Verilog: every macro instance it places
   # is in the netlist, under its macro
   python3 -I - "$R/src" > "$R/src_check.txt" 2>&1 <<'EOF'
 import json, re, sys, os

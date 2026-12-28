@@ -2,17 +2,17 @@ VENV := test/.venv
 # OSS CAD Suite goes last: its vvp wrapper forces its own Python, which breaks the cocotb venv
 export PATH := $(CURDIR)/$(VENV)/bin:$(PATH):$(HOME)/.local/opt/oss-cad-suite/bin
 
-.PHONY: gen gen-barrel test formal check hand rev pnr
+.PHONY: gen test formal check hand rev
 
+# the TT deliverable: the barrel chip (hw/src/bchip.ml) as src/<top>.v (with
+# src/config.json and the macro blackboxes, the LibreLane inputs that
+# .github/workflows/gds.yaml builds), info.yaml's pinout, the formal props
+# and the cocotb smoke test's stimulus (test/smoke.txt). Commit what changes.
+GENERATED := src info.yaml test/smoke.txt
 gen:
 	dune build
-	_build/default/hw/bin/gen.exe src formal
-
-# the barrel chip (hw/src/bchip.ml) as the TT top instead of the engine;
-# its LibreLane config is src/config_barrel.json
-gen-barrel:
-	dune build
-	_build/default/hw/bin/gen.exe --top barrel src formal
+	_build/default/hw/bin/gen.exe --info info.yaml src formal
+	_build/default/hw/bin/smoke.exe test/smoke.txt
 
 $(VENV): test/requirements.txt
 	uv venv -q --allow-existing $(VENV)
@@ -29,7 +29,7 @@ formal:
 	cd formal && for f in *.sby; do sby -f $$f || exit 1; done
 
 check: gen
-	@test -z "$$(git status --porcelain -- src)" || { git status --short -- src; echo "src/ is stale: run make gen and commit"; exit 1; }
+	@test -z "$$(git status --porcelain -- $(GENERATED))" || { git status --short -- $(GENERATED); echo "$(GENERATED) are stale: run make gen and commit"; exit 1; }
 	$(MAKE) test formal
 
 # ---- the revision pipeline (docs/flow.md)
@@ -47,14 +47,6 @@ hand:
 # STEPS="check image ..." runs a subset; E2E_JOBS=n the e2e parallelism.
 rev: hand
 	tools/rev/rev.sh $(HAND) $(REV)
-
-# pnr (not part of rev): the barrel top into src/ as the TT GDS action
-# builds it (src/<top>.v, src/config.json from config_barrel.json); commit
-# and push, and .github/workflows/gds.yaml runs LibreLane (~70 Actions
-# minutes). Overwrites the engine top in src/: see docs/flow.md.
-pnr: gen-barrel
-	cp src/config_barrel.json src/config.json
-	@echo "src/ holds the barrel top and its config: commit and push to run the gds workflow"
 
 # docs/verification.md: translation validation of the barrel ISA A programs
 # (certificates from jsc -cert) and the spec layer (frame monitors, line

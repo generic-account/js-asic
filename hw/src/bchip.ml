@@ -161,7 +161,7 @@ let cls_name = function
 ;;
 
 (* The pin plan of the TT top, pad by pad (info.yaml's pinout keys): what
-   gen.ml writes next to the Verilog (pinout_barrel.yaml). *)
+   gen.ml --info writes into info.yaml (make gen). *)
 let pinout () =
   let port p = Printf.sprintf "port %d (%s)" p (match cls_of p with Ui -> "in" | Uo -> "out" | Uio -> "in/out" | Lead -> "in/out, qspi lead") in
   List.init 8 ~f:(fun k ->
