@@ -65,7 +65,7 @@ let () =
     | [] -> ()
   in
   args (List.tl (Array.to_list Sys.argv));
-  let selected = List.filter (fun (n, _) -> !boards = [] || List.mem n !boards) All_boards.all in
+  let selected = if !boards = [] then All_boards.all else List.filter (fun (n, _) -> List.mem n !boards) All_boards.by_name in
   (match !target with
   | "engine" -> ()
   | ("barrel-a" | "barrel-b") as t ->

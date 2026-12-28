@@ -254,6 +254,20 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
   let problem fmt = Printf.ksprintf (fun s -> if not (List.mem s !problems) then problems := !problems @ [ s ]) fmt in
   let gap fmt = Printf.ksprintf (fun s -> if not (List.mem s !gaps) then gaps := !gaps @ [ s ]) fmt in
   if List.length members > max_threads then problem "threads %d > %d" (List.length members) max_threads;
+  (* r4-usbfs: an inverted copy of a pin whose port has the pair (tport
+     section 9, x9 pair: aux = ~pin, with the pin) takes that port's aux
+     through a clock net (bchip 0x3210 + k: the port, 0x3220 + pin: 4 +
+     k); the lowering drives the copy only as the pair (Barrel_lower
+     pair_chain) *)
+  let phys_ix = function Ir.Ui i -> i | Uo i -> 8 + i | Uio i -> 16 + i in
+  let paired, copies =
+    List.partition
+      (fun (c : Ir.copy) ->
+        match (H.port_of_phys (phys_ix c.from), H.port_of_phys (phys_ix c.pin)) with
+        | Some sp, Some cp -> c.inverted && cp < Js_asic.Bchip.drive_pins && (Js_asic.Bchip.params (Js_asic.Bchip.cls_of sp)).feat.pair
+        | _ -> false)
+      copies
+  in
   if copies <> [] then gap "copies: %d pin copies (bchip has no copy path)" (List.length copies);
   let polys = ref [] in
   let poly_of wp =
@@ -459,6 +473,16 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
      (pin driver 3; a missing one repeats the last), shared pins of 2 a
      pair each (nets 0-1, 2-3: driver 1 + j), then the single ones *)
   let cknets = ref [] and pindrv = ref [] in
+  (* r4-usbfs *)
+  List.iter
+    (fun (c : Ir.copy) ->
+      match (H.port_of_phys (phys_ix c.from), H.port_of_phys (phys_ix c.pin)) with
+      | Some sp, Some cp ->
+          if List.exists (fun (c', _, _) -> c' = cp) !ckuse then problem "copy: pin %s is also a clock pin" (Trace.pin_name (phys_ix c.pin))
+          else ckuse := !ckuse @ [ (cp, [ sp ], "copy") ]
+      | _ -> ())
+    paired;
+  (* /r4-usbfs *)
   let shared, single = List.partition (fun (_, dps, _) -> List.length dps > 1) !ckuse in
   let wide, pairs = List.partition (fun (_, dps, _) -> List.length dps > 2) shared in
   let nck = Js_asic.Bchip.ck_nets in
