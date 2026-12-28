@@ -77,4 +77,58 @@ Burst: `burst sweep verif/e2e_hw/grid.toml --backend gce --workers 4 --parallel 
   setup before and hold after each rise; each pad 0/1 cycle late,
   independently.
 
-RESULTS
+## Results (issue variant C: BARREL_VARIANT=C at build and run)
+
+RESULTS_TABLE
+
+## Assumptions (what a PASS does not cover)
+
+- **Setup concrete**: one host sequence (the e2e harness's), one image per
+  board; only the scenario's message words are symbolic. Board cycle 0 is
+  the end of that setup; the bounds count cycles from it.
+- **Other threads**: only the threads the scenario starts run; the others
+  stay unstarted (the e2e setup's state). Their ports are cut (free).
+- **Memory**: exact only for the data words the threads read in gen's
+  simulations (plus the symbolic words); every other read is asserted
+  absent (`mem_a_reads_tracked`), so a PASS includes that no other word is
+  read. The program SRAM is the image as ROM.
+- **Host**: idle after the setup, except uart_tx (one SPI write frame at
+  a free time, symbolic bytes, the e2e host's frame shape and 4-cycle
+  bit time). Received words are checked as the chip writes them to its
+  ring, not as the host reads them.
+- **uart_rx**: at least `brk` idle cycles after a 0 stop bit before the
+  next start (32 in the main scenarios; finding 1). A word must appear in
+  the ring at most lmax = 96 cycles after its stop bit starts (the RTL
+  takes up to ~85). Glitches are 1 cycle, outside the read window.
+- **spi_target**: CS fall to first SCK rise >= 20 cycles, SCK levels >= 6,
+  MOSI setup/hold 2, CS high >= 40; MISO release checked 40 cycles after
+  CS rises (12 in the _r12 scenario); read data checked for the first
+  transfer only; the order of read_data pops is not checked.
+- **Bounds**: bmc3 to the scenario depth, so n = 2 messages each; a
+  PROVED from pdr covers any number of cycles but still only the
+  scenario's adversary (n messages; after them the line idles).
+
+## Findings
+
+1. **uart receiver misses a start bit after a framing error** (both
+   variants). A stop bit read as 0, then the line idle for 8-19 cycles,
+   then a character: the RTL decodes the wrong word (the interpreter is
+   right on the same image). The root cause (the RTL, or the compiled
+   program's timing that the interpreter does not model) is not isolated,
+   so nothing is fixed here:
+   ```
+   # variant C, from the brk8 miter's smoke (seed 4): want 102, got 101
+   BARREL_VARIANT=C repro.exe uart receiver receive_bytes baud_divisor=16 -- \
+     0:8:0 0:25:1 0:88:0 0:120:1 0:136:0 0:153:1 0:168:0 0:185:1 0:193:0 \
+     0:257:1 0:274:0 0:306:1 0:353:0 0:369:1 0:700:1
+   # variant A: 0x00 with a 0 stop, 12 idle, 0x55: want 55, got 101
+   BARREL_VARIANT=A repro.exe uart receiver receive_bytes baud_divisor=16 -- \
+     $(python3 mkw.py 0x00,ok,0 g12 0x55,ok,1 g100)   # (variant C: PASS)
+   ```
+   (`mkw.py`: 8E1 waveform, p = 16, first start at cycle 10.) With 32
+   idle cycles (or a valid stop bit) every scenario holds.
+2. **spi target timing** (docs/flow.md, known): the chip needs >= ~16
+   cycles from CS fall to the first SCK rise (the interpreter 6), and it
+   releases MISO ~11 cycles after CS rises later than the interpreter
+   (the trailing release, item a). e2e's spi_write fails in this tree
+   (`want 1234, got 12d1`).
