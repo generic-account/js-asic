@@ -136,11 +136,13 @@ type oracle = {
   avail : st -> int -> bool list;
   on_state : st -> frame list -> bool; (* true: end the path here (At_state) *)
   fire : st -> int -> bool; (* may ~on [i] fire here? *)
-  loop : st -> node -> bool; (* cut at this counted loop's head (a pass's start)? *)
+  loop : st -> node -> [ `No | `Head | `Body ];
+      (* cut a counted loop at its head: before its zero test (Head), or
+         past it, at a pass's start (Body) *)
 }
 
 let default_oracle =
-  { cuts = false; underrun = (fun _ -> true); wait = (fun _ _ -> [ true; false ]); avail = (fun _ _ -> [ true; false ]); on_state = (fun _ _ -> false); fire = (fun _ _ -> true); loop = (fun _ _ -> false) }
+  { cuts = false; underrun = (fun _ -> true); wait = (fun _ _ -> [ true; false ]); avail = (fun _ _ -> [ true; false ]); on_state = (fun _ _ -> false); fire = (fun _ _ -> true); loop = (fun _ _ -> `No) }
 
 let input st stream width =
   let k = Option.value ~default:0 (SM.find_opt stream st.pos) in
@@ -546,12 +548,19 @@ let entry_list (v : S.t) =
    loop's item is the innermost of [c.anc] *)
 let counted (c : ctx) st fs (nv : S.t) (pass : st -> fs -> (st -> fs -> (st * fout) list) -> (st * fout) list) k =
   let one = S.of_int ~width:nv.width 1 in
-  let rec go rem st fs =
-    split st (S.eq rem (S.zero rem.width))
-      (fun st -> k st fs)
-      (fun st ->
-        if c.o.loop st (List.hd c.anc) then [ (st, Floop { item = List.hd c.anc; anc = List.tl c.anc; rem; fs; resume = (fun st fs rem -> go rem st fs) }) ]
-        else pass st fs (fun st fs -> go (S.sub rem one) st fs))
+  let item = List.hd c.anc in
+  let mode = c.o.loop st item in
+  let rec go ?(first = false) rem st fs =
+    if mode = `Head && not first then cut st fs rem
+    else
+      split st (S.eq rem (S.zero rem.width))
+        (fun st -> k st fs)
+        (fun st -> if mode = `Body && not first then cut st fs rem else body rem st fs)
+  and body rem st fs = pass st fs (fun st fs -> go (S.sub rem one) st fs)
+  and cut st fs rem =
+    (* a Body head is past the zero test: its resume does a pass *)
+    let resume st fs rem = if mode = `Body then body rem st fs else go ~first:true rem st fs in
+    [ (st, Floop { item; anc = List.tl c.anc; rem; fs; resume }) ]
   in
   go nv st fs
 
@@ -651,11 +660,15 @@ and item c st fs ~recv (n : node) (k : st -> fs -> (st * fout) list) =
       let key = cond_key u in
       let cw = match count with Some d -> d.width | None -> 16 in
       let full = S.ones cw in
-      let rec word cnt st fs =
+      let item = List.hd c.anc in
+      let mode = c.o.loop st item in
+      let rec word ?(first = false) cnt st fs =
         let stop st =
           let st = match count with Some d -> assign st d cnt | None -> st in
           k st fs
         in
+        if mode <> `No && not first then [ (st, Floop { item; anc = List.tl c.anc; rem = cnt; fs; resume = (fun st fs cnt -> word ~first:true cnt st fs) }) ]
+        else
         List.concat_map
           (fun fired ->
             let st = emit st (Wait (key, fired)) in
@@ -914,4 +927,8 @@ let init ?(ns = "") ?(fuel = 2000) ?vals (p : process) =
   { vars; widths = List.fold_left (fun m (id, w) -> IM.add id w m) IM.empty vs; pos = SM.empty; ns; evs = []; pc = []; run = 0; fuel; samples = SM.empty; nrzi_end = None }
 
 let run_from o st kont = try run o st kont with Unsupported m -> [ finish st (Unsup m) ]
+
+(* from a loop head (an At_loop's resume, with a frame state and passes
+   left), on to the end of its frame and the steps after it *)
+let run_loop o st resume fs rem lkont = try frame_end o lkont (resume st fs rem) with Unsupported m -> [ finish st (Unsup m) ]
 let run_transaction o st (t : transaction) = run_from o st [ Steps t.body ]
