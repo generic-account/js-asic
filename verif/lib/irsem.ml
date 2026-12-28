@@ -232,6 +232,15 @@ let rec eval st (x : expr) : S.t * st =
       let v, st = sample st (Names.pin_key p) in
       ((if lvl = Low then S.bnot v else v), st)
   | Rises _ | Falls _ | Stable _ | Has_data _ | Has_room _ -> sample st (cond_key x)
+  | Index ({ tkind = `Const elts; elt; _ }, i) ->
+      (* lx: a constant table; an index past the end reads 0 *)
+      let iv, st = eval st i in
+      let rec build k = function
+        | [] -> S.zero elt
+        | b :: rest -> if iv.width < 62 && k >= 1 lsl iv.width then S.zero elt else S.ite (S.eq iv (S.of_int ~width:iv.width k)) (S.const_bits b) (build (k + 1) rest)
+      in
+      (build 0 elts, st)
+  | Index (t, _) -> unsupported "table %s (a var or host array)" t.tbl_name
 
 and eval_list st l =
   let vs, st = List.fold_left (fun (acc, st) x -> let v, st = eval st x in (v :: acc, st)) ([], st) l in
@@ -277,7 +286,7 @@ type fs = {
   mon_err : S.t;
   crcs : crc list; (* innermost first *)
   chars : (int * S.t) option; (* data bits of the current character so far, its parity so far *)
-  char_cfg : ([ `Even | `Odd ] option * int) option;
+  char_cfg : ([ `Even | `Odd ] option * int * int) option; (* parity, stop bits, data bits *)
   char_ok : S.t; (* every character's parity and stop good so far *)
   char_bad_stop : S.t;
   stuff : (int * bool option) option; (* after, value *)
@@ -401,7 +410,7 @@ and data_bit c st fs ~drive (b : S.t) (k : st -> fs -> S.t -> (st * fout) list) 
   in
   match fs.char_cfg with
   | None -> port_bit c st fs ~drive b (fun st fs seen -> k st (feed fs seen) seen)
-  | Some (parity, stop) ->
+  | Some (parity, stop, data) ->
       let n, par = match fs.chars with Some x -> x | None -> (0, S.fls) in
       let start k' = if n = 0 then port_bit c st fs ~drive S.fls (fun st fs _ -> k' st fs) else k' st fs in
       start (fun st fs ->
@@ -409,7 +418,7 @@ and data_bit c st fs ~drive (b : S.t) (k : st -> fs -> S.t -> (st * fout) list) 
               let data_rx = fs.last_rx in
               let fs = feed fs seen in
               let par = S.xor par seen in
-              if n + 1 < 8 then k st { fs with chars = Some (n + 1, par) } seen
+              if n + 1 < data then k st { fs with chars = Some (n + 1, par) } seen
               else
                 (* parity, then the stop bits *)
                 let fs = { fs with chars = None } in
@@ -470,7 +479,11 @@ and item c st fs ~recv (n : node) (k : st -> fs -> (st * fout) list) =
   (* we drive these items: a send's (not by_receiver), a receive's by_receiver *)
   let drive = fs.ours in
   match n with
-  | Field { x; bits; into } -> (
+  | Field { x; bits; into; order = Some o } when (o = Lsb_first) <> fs.lsb ->
+      (* lx (IR v2): the field's own bit order *)
+      let lsb = fs.lsb in
+      item c st { fs with lsb = o = Lsb_first } ~recv (Field { x; bits; into; order = None }) (fun st fs -> k st { fs with lsb })
+  | Field { x; bits; into; order = _ } -> (
       let nb = match bits with None -> x.width | Some b -> (match const_int b with Some n -> min n x.width | None -> unsupported "field ~bits run-time") in
       if drive then (
         let v, st = eval st x in
@@ -511,7 +524,7 @@ and item c st fs ~recv (n : node) (k : st -> fs -> (st * fout) list) =
       | Some n ->
           let rec go i st fs = if i = n then k st fs else line_bit c st fs ~drive:false S.fls (fun st fs _ -> go (i + 1) st fs) in
           go 0 st fs)
-  | Stream { ch; words; until = None; count = None; into = None; else_ } -> (
+  | Stream { ch; words; until = None; count = None; into = None; else_; keep = false } -> (
       let nw = match words with None -> 1 | Some w -> (match const_int w with Some n -> n | None -> unsupported "stream ~words run-time") in
       let width = ch.chan_width in
       let rec word i st fs =
@@ -541,6 +554,7 @@ and item c st fs ~recv (n : node) (k : st -> fs -> (st * fout) list) =
               word (i + 1) (emit st (Push (ch.chan_id, entries))) fs)
       in
       word 0 st fs)
+  | Stream { keep = true; _ } -> unsupported "stream ~keep"
   | Stream _ -> unsupported "stream with ~until / ~count / ~into"
   | Crc { width; poly; init; xor_out; ok; over } ->
       let cr = { c_width = width; c_poly = poly land ((1 lsl width) - 1); c_reg = S.of_int ~width init } in
@@ -564,9 +578,9 @@ and item c st fs ~recv (n : node) (k : st -> fs -> (st * fout) list) =
           let fs = { fs with stuff = fs0.stuff; run_bit = fs0.run_bit; run_sym = fs0.run_sym; stuff_err = fs0.stuff_err } in
           if drive then k st fs
           else match else_ with None -> k st fs | Some e -> split st (S.bnot err) (fun st -> k st fs) (fun st -> [ (st, Felse e) ]))
-  | Chars { parity; stop; ok; over; else_ } ->
+  | Chars { parity; stop; ok; over; else_; data } ->
       let fs0 = fs in
-      items c st { fs with char_cfg = Some (parity, stop); chars = None; char_ok = S.tru; char_bad_stop = S.fls } ~recv over (fun st fs ->
+      items c st { fs with char_cfg = Some (parity, stop, data); chars = None; char_ok = S.tru; char_bad_stop = S.fls } ~recv over (fun st fs ->
           let good = fs.char_ok and bad_stop = fs.char_bad_stop in
           let fs = { fs with char_cfg = fs0.char_cfg; chars = fs0.chars; char_ok = fs0.char_ok; char_bad_stop = fs0.char_bad_stop } in
           if drive then k st fs
@@ -592,6 +606,28 @@ and item c st fs ~recv (n : node) (k : st -> fs -> (st * fout) list) =
   | Branch (cnd, a, b) ->
       let v, st = eval st cnd in
       split st v (fun st -> items c st fs ~recv a k) (fun st -> items c st fs ~recv b k)
+  (* ---- lx (IR version 2): the cheap ones; the rest are STUBs ---- *)
+  | Park cst ->
+      (* order level: as a reserved constant (the release at the read is timing) *)
+      item c st fs ~recv (Reserved cst) k
+  | Feed { acc = { reg; akind = Crc_acc { width; poly; _ }; _ }; over } ->
+      (* a CRC over the items, from the accumulator's state; the state after *)
+      let v, st = eval st reg in
+      let cr = { c_width = width; c_poly = poly land ((1 lsl width) - 1); c_reg = v } in
+      items c st { fs with crcs = cr :: fs.crcs } ~recv over (fun st fs ->
+          let cr, rest = match fs.crcs with x :: r -> (x, r) | [] -> assert false in
+          k (assign st reg cr.c_reg) { fs with crcs = rest })
+  | Acc_check { acc = { reg; akind = Crc_acc { width; xor_out; _ }; _ }; ok; else_ } ->
+      let v, st = eval st reg in
+      let sent = S.xor v (S.of_int ~width xor_out) in
+      let bits = List.init width (fun i -> S.bit sent (width - 1 - i)) in
+      if drive then send_bits c st fs bits (fun st fs _ -> k st fs)
+      else
+        recv_bits c st fs width (fun st fs got ->
+            let m = S.ands (List.map2 S.eq got bits) in
+            let st = match ok with Some d -> assign st d m | None -> st in
+            match else_ with None -> k st fs | Some e -> split st m (fun st -> k st fs) (fun st -> [ (st, Felse e) ]))
+  | Feed { acc = { akind = Sum_acc _; _ }; _ } | Acc_check { acc = { akind = Sum_acc _; _ }; _ } -> unsupported "sum accumulators"
   | _ -> unsupported "item %s" (String.trim (List.hd (String.split_on_char '\n' (Jscompile.Irshow.node 0 n))))
 
 let new_fs (line : line) ~recv =
@@ -602,6 +638,13 @@ let new_fs (line : line) ~recv =
 (* ---------------- Steps ---------------- *)
 
 let finish st fin = { p_pc = List.rev st.pc; p_evs = List.rev st.evs; p_vars = st.vars; p_fin = fin; p_pos = st.pos }
+
+(* lx: line properties this semantics does not model (STUB) *)
+let lx_line (l : line) =
+  (match l.coding with Cells _ -> unsupported "Coding.cells lines" | _ -> ());
+  (match l.timing with Symbols _ -> unsupported "symbol lines" | Clocked { sample = Both; _ } | Clocked_by { sample = Both; _ } -> unsupported "~sample:Both" | _ -> ());
+  if l.inverted then unsupported "line ~inverted";
+  if l.de <> None then unsupported "line ~de"
 
 (* goto [s] of the nearest machine *)
 let rec goto o st kont s =
@@ -666,9 +709,11 @@ and step o st kont (n : node) : path list =
         let recv = match n with Receive _ -> true | _ -> false in
         let c = { o; kont } in
         if (match line.timing with Pulses _ -> true | _ -> false) then unsupported "pulses lines";
+        lx_line line;
         frame_end o kont (items c st (new_fs line ~recv) ~recv its (fun st _ -> [ (st, Fnormal) ]))
     | Receive (line, Some h, its) ->
         let c = { o; kont } in
+        lx_line line;
         let fs = new_fs line ~recv:true in
         let st = emit st (Hunt fs.lkey) in
         let body st = items c st fs ~recv:true its (fun st _ -> [ (st, Fnormal) ]) in
@@ -719,6 +764,21 @@ and step o st kont (n : node) : path list =
     | Branch (cnd, a, b) ->
         let v, st = eval st cnd in
         split st v (fun st -> run o st (Steps a :: kont)) (fun st -> run o st (Steps b :: kont))
+    (* ---- lx (IR version 2) ---- *)
+    (* time is order here: an anchored step is its step; a receive's
+       window with ~else_ is a decision (the start came in it or not) *)
+    | Timed { step = s; else_ = []; _ } -> step o st kont s
+    | Timed { step = s; else_; _ } ->
+        timed_point o st kont (fun st ->
+            List.concat_map
+              (fun inside -> if inside then step o (emit st (Wait ("window", true))) kont s else run o (emit st (Wait ("window", false))) (Steps else_ :: kont))
+              (o.wait st "window"))
+    | Repeat { count; index; body } -> (
+        match const_int count with
+        | None -> unsupported "loop with a run-time count"
+        | Some n ->
+            let pass k = (match index with Some i -> [ Assign (i, { e = Const (String.init i.width (fun b -> if (k lsr (i.width - 1 - b)) land 1 = 1 then '1' else '0')); width = i.width }) ] | None -> []) @ body in
+            run o st (Steps (List.concat (List.init n pass)) :: kont))
     | _ -> unsupported "step %s" (String.trim (List.hd (String.split_on_char '\n' (Jscompile.Irshow.node 0 n))))
   with Unsupported m -> [ finish st (Unsup m) ]
 
@@ -728,7 +788,7 @@ and step o st kont (n : node) : path list =
 let process_vars (p : process) =
   let tbl = Hashtbl.create 16 in
   let rec ex (x : expr) =
-    (match x.e with Reg ((Var | Result), _, id) -> Hashtbl.replace tbl id x.width | _ -> ());
+    (match x.e with Reg ((Var | Result | Shared), _, id) -> Hashtbl.replace tbl id x.width | _ -> ());
     List.iter ex (Jscompile.Target.sub_exprs x)
   in
   Jscompile.Target.process_nodes p (fun n -> List.iter ex (Jscompile.Target.node_exprs n));
