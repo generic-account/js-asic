@@ -34,7 +34,7 @@ end in ok, out of 42 (29 boards and 13 combos).
 | package | chip um2 | vs default | flops | latches | path ns | images fit (of 42) |
 |---|---|---|---|---|---|---|
 | default | 577,883 | | 3652 | 4330 | 9.05 | 20 |
-| A | AREA_A | | | | | 19 |
+| A | 435,370 | -24.7% | 2696 | 2915 | 9.41 | 19 |
 | A8 | 411,736 | -28.8% | 2516 | 2777 | 9.20 | 19 |
 | B | 356,234 | -38.4% | 2269 | 2199 | 8.85 | 19 |
 | B8 | 384,079 | -33.5% | 2464 | 2337 | 8.86 | 19 |
@@ -42,7 +42,8 @@ end in ok, out of 42 (29 boards and 13 combos).
 
 The study measured B at 339.5k and C at 315.3k. Real RTL adds the 1P
 arbiter, the host read buffer, the mux readback and the per-pin hold
-level. That costs about 16k.
+level. That costs 15-17k. The study's numbers may also come from
+another issue variant.
 
 Images: under C, the default chip fits 20 images. Every package fits 19.
 Each package loses `combo_8_uart_tx`. It needs 8 threads (A and A8 have
@@ -53,9 +54,28 @@ does not fit on any chip: on the packages it needs 3 ~on entries (only 2
 exist), and on every chip it has 7 condition entries with a counter or a
 net (only 4 exist).
 
-e2e (`make rev` steps check, image, e2e, `CHIP_PKG=B BARREL_VARIANT=C`):
-E2E_B. Default under C: E2E_DEF. The dsl-v4 baseline is 34 pass / 58 fail
-/ 36 skip of 128.
+e2e results come from `make rev` steps check, image and e2e on GCE, with
+`BARREL_VARIANT=C`. Of 128 cases:
+
+| chip | pass | fail | skip |
+|---|---|---|---|
+| default | 32 | 64 | 32 |
+| B | 32 | 60 | 36 |
+
+The dsl-v4 baseline, 34 / 58 / 36, was measured under another variant.
+B differs from the default in three ways:
+
+- can and can_arbitration (4 cases) go from FAIL to SKIP: they need 8
+  slot entries, and a package allows 7.
+- One onewire_pullup case goes from FAIL to PASS.
+- stuffing/stx goes from PASS to FAIL. Its thread gets 4 slot entries
+  instead of 8 (the spares stop at 7), and its first bit is 123 cycles
+  late. This is not a package problem: the default chip fails the same
+  way with `JS_BARREL_SPARE=0` (1 entry, 473 cycles late). The compiler's
+  ready cycle does not bound the bit-stuffing work before the first OUT.
+
+Every other case matches the default, including the host results: reads
+and writes work through the arbiter and the 16-cycle host wait.
 
 ## 2. What is functional
 
@@ -119,9 +139,23 @@ All of it is RTL, with no stubs:
   threads, cond with its stamps and filters (each capped at 2 in the
   props), one tport prop per port class (`tport_lead`, `tport_uio`,
   `tport_uo`, from `Tport_props.Make` with the class's features), and
-  data1p. FORMAL_RESULTS
-- The existing suites (hw/test, xcheck, compile/test, dsl) run at default
-  and at `CHIP_PKG=B`. GATE_RESULTS
+  data1p. All 13 default proofs pass, data1p included. All 16 of B's pass:
+the 13 plus tport_lead, tport_uio and tport_uo.
+- The existing suites (verify_fp.sh: build, hw/test, xcheck, compile/test,
+  dsl) all pass at the default package under variant C. xcheck ("49
+  instances: the checker's barrel estimates bound the compiler's") also
+  passes at `CHIP_PKG=B`.
+
+  Other suites at B fail only where they test the default chip's sizes:
+  - hw/test writes no pin mux, so ports beyond the pin plan read pin 0.
+    It also assumes cond stamps and thread 6/7.
+  - compile/test expects the default's clock-net and port numbers and 8
+    slot entries.
+  - dsl/neg's "barrel: 8 threads", "24 ports" and "4 threads of 2 slots"
+    are now refused, with the package's messages.
+
+  hw/test's SPI driver now waits host_gap (0 at default), which fixed its
+  data reads at B.
 
 ## 4. LibreLane inputs
 
