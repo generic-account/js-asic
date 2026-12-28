@@ -53,7 +53,7 @@ let sum f l = List.fold_left (fun s x -> s + f x) 0 l
 let lx_timing : string list = []
 let lx_alpha : string list = []
 let lx_data : string list = []
-let lx_clock : string list = [ "field ~order"; "line ~de"; "Timing.clocked_by ~release_at_edge" ]
+let lx_clock : string list = [ "field ~order"; "line ~de"; "Timing.clocked_by ~release_at_edge"; "Timing.clocked ~read" ]
 let lowered_exts = lx_timing @ lx_alpha @ lx_data @ lx_clock
 let unlowered (p : process) = List.filter (fun e -> not (List.exists (fun pre -> String.starts_with ~prefix:pre e) lowered_exts)) (Ir.extensions p)
 
@@ -1549,6 +1549,29 @@ let transfer st (line : line) ~recv (hunt : hunt option) (its : node list) =
       items st fr ~sending:(not recv) its
   | _ ->
       let fr = mk_frame line ~recv in
+      (* lx-clock: clocked ~read (compile/barrel_lower.ml's line_conf): a
+         receive of one port word through the clock port; the data port
+         reads the data pin's net (a chip net). Its words: the data port's
+         PCFGs (mode, a, b, rnet), the clock port's (3), the clock word's
+         LDI and OUT (the v1 accounting has none of them); refused as the
+         lowering refuses *)
+      (match line.timing with
+      | Clocked { read = Some t; clock; sample; t_low; t_high; _ } when recv ->
+          let rt = function Cycles_of _ -> true | Cycles _ -> false in
+          let bits = function
+            | Field { x; bits = None; into = None; _ } | Reserved x | Expect (x, []) -> Some x.width
+            | _ -> None
+          in
+          let one = match its with [ i ] -> (match bits i with Some w -> w <= 16 | None -> false) | _ -> false in
+          let per = (match t_low with Cycles n -> n | Cycles_of _ -> 0) + match t_high with Cycles n -> n | Cycles_of _ -> 0 in
+          let t = match t with Cycles n -> n | Cycles_of _ -> max_int in
+          if rt t_low || rt t_high || clock.kind = Open_drain || sample = Both || t + 3 >= per || continuing <> None || hunt <> None || not one then lx_issue st "clocked ~read: on the barrel only a fresh receive of one straight port word, constant phases, not open drain or ~sample:Both, the read inside the bit";
+          (match line.rx with Some r -> ignore (Cond_net.net st.cn r) | None -> ());
+          op st 1;
+          st.words <- st.words + 8
+      | Clocked { read = Some _; _ } when reads_back its -> lx_issue st "clocked ~read: a send that reads (into, by_receiver, monitored) is not on the barrel (its reads would be at the sample edge)"
+      | _ -> ());
+      (* /lx-clock *)
       (* lx-clock: line ~de (compile/barrel_lower.ml's de_port): a send's
          DE port, configured (3), its AT in the lead (1), its registers
          (LDI ones, zeros when it reads); a word per port word (port_out) *)

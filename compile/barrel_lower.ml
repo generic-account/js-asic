@@ -4022,12 +4022,31 @@ let line_conf st (l : line) ~recv ~chars ~readback =
           | None -> unsupported "a bit phase over %d x 256 cycles" Rm.phase_max
       in
       ({ mode = base lor es lor rsy; pa; pb; ext = rnet @ tick }, None)
-  | Clocked { clock; sample; idle = cidle; t_low; t_high; t_hold; read = _ (* lx-clock: clocked ~read *) } ->
+  | Clocked { clock; sample; idle = cidle; t_low; t_high; t_hold; read } ->
       let tl = time_min t_low and th = time_min t_high + od_rise clock in
       let idle_ph, act_ph = if cidle = High then (th, tl) else (tl, th) in
       (* the leading edge leaves the idle level *)
       let lead = if cidle = High then Fall else Rise in
-      if !clock_out && (port_feat (pin_no st pin)).co then
+      (* lx-clock: clocked ~read, a receive: the clock port's words, and the
+         data port a plain timer whose RX word starts on the clock's first
+         edge (es; edges from the clock pin's net: nsel, csel) and reads
+         the data pin's net (rnet): an edge on the wire at c is seen at
+         c + 2, the word's E_read a later samples the net as of c + a, so
+         a = t from the bit's first edge (less the first phase when that
+         phase is at the clock's idle level: its first edge is then the
+         one after it). Exact whatever the two items' write times. *)
+      let read_t = match read with Some t when recv -> Some (time_min t) | _ -> None in
+      if read <> None && (not recv) && readback then unsupported "barrel: clocked ~read: a send that reads (into, by_receiver, monitored) (not lowered: its reads would be at the sample edge)";
+      (match read_t with
+      | Some t ->
+          let rt = function Cycles_of _ -> true | Cycles _ -> false in
+          if rt t_low || rt t_high then unsupported "barrel: clocked ~read with a run-time t_low / t_high (not lowered)";
+          if clock.kind = Open_drain then unsupported "barrel: clocked ~read on an open-drain clock (the high phase starts where the clock reads high: the data port's timer cannot follow it)";
+          if sample = Both then unsupported "barrel: clocked ~read on ~sample:Both (not lowered)";
+          if t + 3 >= tl + th || t + 3 > 4095 then unsupported "barrel: clocked ~read:%d: the read (3 + t into the bit) must be inside the bit (%d cycles)" t (tl + th)
+      | None -> ());
+      (* /lx-clock *)
+      if !clock_out && (port_feat (pin_no st pin)).co && read_t = None then
         let dp = pin_no st pin in
         (match Hashtbl.find_opt st.pins clock.pin_id with
         | Some cp when cp >= 0 -> if not (List.mem (cp, dp) st.co_pins) then st.co_pins <- st.co_pins @ [ (cp, dp) ]
@@ -4040,6 +4059,22 @@ let line_conf st (l : line) ~recv ~chars ~readback =
         (* clocked by the clock pin's net; the clock port sends a Manchester word per data word *)
         let k = net_of st clock in
         let data = { mode = base lor Pm.ck lor Pm.csel k lor edge_bit sample; pa = time_min t_hold; pb = 1; ext = rnet } in
+        (* lx-clock *)
+        let data =
+          match read_t with
+          | Some t ->
+              let fp, first_high = if sample = Rise then (tl, false) else (th, true) in
+              let at_start = first_high <> (cidle = High) in
+              let a, eb =
+                if at_start then (t, if first_high then Pm.erise else Pm.efall)
+                else (t - fp, if first_high then Pm.efall else Pm.erise)
+              in
+              if a < 1 then unsupported "barrel: clocked ~read:%d at or before the clock's first edge (%d cycles into the bit: the first phase is at the idle level) (not lowered)" t fp;
+              let nsel = 0x20 in
+              { mode = base lor Pm.es lor nsel lor Pm.csel k lor eb; pa = a; pb = tl + th - a; ext = [ (Pm.x_rnet, 1 lor (net_of st pin lsl 1)) ] }
+          | None -> data
+        in
+        (* /lx-clock *)
         let cmode = Pm.manch lor Pm.idle_drv lor (if cidle = High then Pm.idle_lvl else 0) lor if clock.kind = Open_drain then Pm.od else 0 in
         (* r3-b1: a bit is the phase before its sample edge, then the one
            after (proto.mli), whatever the idle level: Rise low then high
@@ -4829,6 +4864,15 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
             r
         | None -> 0
       in
+      (* lx-clock: clocked ~read (a receive): its code from here *)
+      let rd_lead =
+        match (line.timing, cport) with
+        | Clocked { read = Some _; _ }, Some _ when recv ->
+            if continuing <> None || armed_here || hunt_ <> None || List.exists (function By_receiver _ -> true | _ -> false) its then unsupported "barrel: clocked ~read: a receive that goes on with the line, is armed, hunts or has bits this side drives (not lowered)";
+            Some st.c.rev
+        | _ -> None
+      in
+      (* /lx-clock *)
       (* lx-clock: line ~de: its registers *)
       (match de_port with
       | Some pde ->
@@ -4880,7 +4924,9 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
           let a = B.Addt { b = I 0; base = 1 } and at = B.At { p = port } in
           emit st a;
           emit st at;
-          (* lx-clock: line ~de: its first word at the same T *)
+          event_ev st Ev_at 0;
+          (* lx-clock: line ~de: its first word at the same T (after the
+             event: Barrel_time takes the op before the AT as the ADDT) *)
           (match de_port with
           | Some pde ->
               let dat = B.At { p = pde } in
@@ -4888,7 +4934,6 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
               de_ats := (at, dat) :: !de_ats
           | None -> ());
           (* /lx-clock *)
-          event_ev st Ev_at 0;
           Some (a, at))
         else None
       in
@@ -4901,6 +4946,25 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
       flush_pack st;
       (* after the flushes: the delay covers the ops they add too *)
       (match lead with Some (a, at) -> fix_lead st x a at | None -> ());
+      (* lx-clock: clocked ~read: its one RX word (one IN) not repeating and
+         last (on its own timer a repeat would re-arm on the next edge of
+         the clock's next words; no underrun at its end) *)
+      (match rd_lead with
+      | Some mark ->
+          let rec since acc l = if l == mark then acc else match l with i :: r -> since (i :: acc) r | [] -> acc in
+          let prog = since [] st.c.rev in
+          let rxs = List.filter_map (function C.Op (Out { p; f; _ } as o) when p = port && f.keep && not f.tx -> Some o | _ -> None) prog in
+          let ins = List.filter (function C.Op (In { p; _ }) -> p = port | _ -> false) prog in
+          (match rxs with
+          | [ (Out { p; r; n; f; msb } as o0) ] when List.length ins = 1 ->
+              let o1 = B.Out { p; r; n; f = { f with rep = false; last = true }; msb } in
+              if List.memq o0 st.timed_ops then st.timed_ops <- o1 :: st.timed_ops;
+              st.attr <- (o1, (match List.assq_opt o0 st.attr with Some c -> c | None -> st.cat)) :: st.attr;
+              st.c.rev <- List.map (function C.Op o when o == o0 -> C.Op o1 | i -> i) st.c.rev;
+              st.rxq <- List.remove_assoc port st.rxq
+          | _ -> unsupported "barrel: clocked ~read: a receive of one port word (16 bits) only (not lowered)")
+      | None -> ());
+      (* /lx-clock *)
       (* the lost-arbitration handler: the frame as a receive *)
       (match fr.lost with
       | Some l ->

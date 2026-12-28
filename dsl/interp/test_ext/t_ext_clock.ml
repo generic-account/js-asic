@@ -158,6 +158,26 @@ let strobe_read () =
   run bn 500;
   check_eq "read at the fall: released" show_hex 0xFF (int (I.read c "strobe_reader" "got"))
 
+(* The ~read transaction alone, from cycle 0 (the RTL's form: e2e/test_ext;
+   the RTL host's later start is late by its own latency). *)
+let strobe_read_rtl () =
+  print_endline "clocked ~read: the read window alone";
+  let a = program "strobe1" [ place P.strobe_reader P.[ e => uo 0; db => ui 0 ] ] in
+  let bn = bench [ a ] [ ("e", [ (0, uo 0) ]); ("db", [ (0, ui 0) ]) ] in
+  let c = chip bn 0 in
+  let value = 0x96 in
+  drive bn "db" (fun t ->
+      let ups = rises (List.filter (fun (x, _) -> x < t) (edges bn "e")) in
+      match List.rev ups with
+      | r :: _ when t >= r + 10 && t < r + 25 ->
+          let k = (List.length ups - 1) mod 8 in
+          if (value lsr (7 - k)) land 1 = 1 then high_ else low_
+      | _ -> None);
+  I.start c "strobe_reader" "read_at";
+  run bn 450;
+  check_eq "read at rise + 20" show_hex value (int (I.read c "strobe_reader" "got"));
+  check_eq "status" show_status I.Done (I.status c "strobe_reader")
+
 (* ---------------- park ----------------
 
    SCLK, 10 + 10, sample Fall: bit k's high phase from wire 1 + 20k, its
@@ -395,5 +415,5 @@ let smbus () =
   check_eq "~release_at_edge: at the next fall" show_edges [ (340, true); (343, false); (383, true) ] (one "ack_at_edge")
 
 let tests : (string * (unit -> unit)) list =
-  [ ("strobe_read", strobe_read); ("park", park_test); ("park_period", park_period); ("ddr", ddr); ("ps2_preload", ps2);
+  [ ("strobe_read", strobe_read); ("strobe_read_rtl", strobe_read_rtl); ("park", park_test); ("park_period", park_period); ("ddr", ddr); ("ps2_preload", ps2);
     ("field_order", order); ("field_order_rtl", order_rtl); ("rs485_de", rs485); ("rs485_de_lead", rs485_lead); ("release_at_edge", smbus) ]
