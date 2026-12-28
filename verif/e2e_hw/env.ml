@@ -121,7 +121,7 @@ let data_model ctx ~tracked ~sym_init obs ~clock (a : Bc.port) (b : Bc.port) =
   in
   assert_ ctx "mem_a_reads_tracked" ~:(a.ren &: ~:(hit a));
   ignore (a.addr -- "obs_mem_a_addr" : Signal.t);
-  ignore (a.ren &: ~:(ctx.boot) -- "obs_mem_a_acc" : Signal.t);
+  ignore (a.ren -- "obs_mem_a_acc" : Signal.t);
   assert_ ctx "mem_no_dual_write" ~:(a.wen &: b.wen &: (a.addr ==: b.addr));
   obs.a <- Some a;
   obs.b <- Some b;
@@ -231,4 +231,40 @@ let witness (rec_ : (int * int * int) list) =
     "{\"format\": \"Yosys Witness Trace\", \"clocks\": [{\"path\": [\"\\\\clock\"], \"edge\": \"posedge\", \"offset\": 0}], \"signals\": [%s], \"steps\": [\n%s\n]}\n"
     (String.concat ~sep:", " [ sg "b_rst_n" 1; sg "b_ui" 8; sg "b_uio" 8; sg "b_end" 1 ])
     (String.concat ~sep:",\n" steps)
+;;
+
+(* ------------------------------------------------------------------ *)
+(* The host after the setup: one SPI write frame (hw/src/host_spi_model.ml,
+   e2e/rtl.ml's waveform: cs low 2 cycles, each bit 2 cycles with sclk low
+   then 2 high, cs low 2 more, then high), to [addr], its data bytes
+   [data] (signals: symbolic), starting at any cycle the free input
+   [<name>_go] picks (the host's timing). Returns (cs_n, sclk, mosi,
+   started, finished). *)
+let host_write ctx ~name ~addr (data : Signal.t list) =
+  let s = espec ctx in
+  let hdr = Js_asic.Host_spi_model.write addr [] in
+  let bits = List.map hdr ~f:(fun b -> if b then vdd else gnd) @ List.concat_map data ~f:(fun d -> List.rev (bits_lsb d)) in
+  let nb = List.length bits in
+  (* per cycle: (cs, sclk, bit index or -1) *)
+  let wave =
+    List.init 2 ~f:(fun _ -> true, false, -1)
+    @ List.concat (List.init nb ~f:(fun k -> [ true, false, k; true, false, k; true, true, k; true, true, k ]))
+    @ List.init 2 ~f:(fun _ -> true, false, -1)
+    @ List.init 3 ~f:(fun _ -> false, false, -1)
+  in
+  let n = List.length wave in
+  let w = Int.ceil_log2 (n + 2) in
+  let go = free ctx (name ^ "_go") 1 in
+  let idx = wire w in
+  (* idx 0: waiting; 1..n: in the frame; n + 1: done *)
+  let started = (idx ==:. 0) &: go in
+  idx <== reg s (mux2 started (one w) (mux2 ((idx ==:. 0) |: (idx ==:. n + 1)) idx (idx +:. 1)));
+  let at f = List.mapi wave ~f:(fun k x -> idx ==:. k + 1, f x) in
+  let any l = List.fold l ~init:gnd ~f:(fun acc (c, b) -> if b then acc |: c else acc) in
+  let cs = any (at (fun (c, _, _) -> c))
+  and sclk = any (at (fun (_, k, _) -> k)) in
+  let mosi =
+    List.foldi wave ~init:gnd ~f:(fun k acc (_, _, b) -> if b < 0 then acc else acc |: ((idx ==:. k + 1) &: List.nth_exn bits b))
+  in
+  ~:cs, sclk, mosi, started, idx ==:. n
 ;;

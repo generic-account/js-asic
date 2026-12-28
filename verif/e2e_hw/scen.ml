@@ -109,37 +109,42 @@ let uart_prog = Protodsl.Proto.ir Boards.uart
 let tx_port = 8 (* uo[0] *)
 let rx_port = 15 (* ui[0] *)
 
-(* UART TX: [n] bytes in the transmitter's tx_data ring, symbolic (any
-   16-bit words: the program must take the low byte), baud_divisor p.
-   Claims: the line is n 8E1 characters (monitor: start, parity, stop,
-   exact bit edges, idle high between), character j's byte the low byte of
-   ring word j, the first start edge within [first] cycles of cycle 0, each
-   next one exactly 11p after the previous (back to back: the DSL's grid),
-   no character after the n-th, no port fault, the thread running. *)
+(* UART TX, the whole path from the host pins: after cycle 0 the host
+   writes one SPI frame pushing [n] symbolic bytes into the transmitter's
+   tx_data channel (its window, 2 bytes a word: Bhost push_ops), starting
+   at any cycle; the transmitter (baud_divisor p, set in the setup, its
+   POP already waiting) sends them. Claims: the line is n 8E1 characters
+   (monitor: start, parity, stop, exact bit edges, idle high between),
+   character j's byte the j-th byte pushed, none before the frame
+   starts, the first start edge within [first] cycles of its start, each next one exactly 11p after the
+   previous (back to back: the DSL's grid), no character before the frame
+   ends nor after the n-th, no port fault, the thread running. *)
 let uart_tx ~p ~n ~first =
   let tail = 3 * p in
+  let frame = 2 + (4 * (24 + (16 * n))) + 5 in
   let build (img : H.image) =
     let ctx = new_ctx () in
     let ring = fifo_of img "transmitter" "tx_data" in
-    let words = List.init n ~f:(fun j -> ring.base + j) in
+    let bytes = List.init n ~f:(fun j -> sym ctx (Printf.sprintf "byte%d" j) 8) in
+    let cs_n, sclk, mosi, started, _finished =
+      host_write ctx ~name:"host" ~addr:(H.window ring.ch) (List.concat_map bytes ~f:(fun b -> [ b; zero 8 ]))
+    in
     let c =
-      chip
-        ctx
-        img
-        ~sym_init:(List.mem words ~equal:Int.equal)
-        ~ui_ports:(free ctx "ui" 5)
-        ~uio_ext:(free ctx "uio" 8)
-        ()
+      chip ctx img ~sym_init:(fun _ -> false) ~ui_ports:(free ctx "ui" 5) ~uio_ext:(free ctx "uio" 8)
+        ~host:(cs_n, sclk, mosi) ()
     in
     let line = bit c.o.uo_out 0 in
     let valid, byte, start = Uart_mon.monitor ctx ~name:"tx" ~p ~line in
     let nf = counter ctx ~w:4 valid in
     let ns = counter ctx ~w:4 start in
-    let expect = muxl nf (List.map words ~f:(fun a -> select (cell c.obs a) 7 0)) in
+    let expect = muxl nf bytes in
     assert_ ctx "tx_byte_exact" ~:(valid &: (byte <>: mutate expect));
     assert_ ctx "tx_no_extra_char" ~:(start &: (ns >=:. n));
-    let cyc = cycles ctx in
-    assert_ ctx (Printf.sprintf "tx_first_start_by_%d" first) ~:((cyc ==:. first + 1) &: (ns ==:. 0));
+    let fin = wire 1 in
+    fin <== reg (espec ctx) (fin |: started);
+    assert_ ctx "tx_no_char_before_frame" ~:(start &: ~:fin);
+    let since_fin = reg_fb (espec ctx) ~width:12 ~f:(fun x -> mux2 (fin &: (x <>:. 4095)) (x +:. 1) x) in
+    assert_ ctx (Printf.sprintf "tx_first_start_by_%d" first) ~:((since_fin ==:. first + 1) &: (ns ==:. 0));
     (* back to back: from one start edge to the next exactly 11p *)
     let since = reg_fb (espec ctx) ~width:12 ~f:(fun x -> mux2 start (one 12) (mux2 (x ==:. 4095) x (x +:. 1))) in
     assert_ ctx "tx_back_to_back"
@@ -151,20 +156,18 @@ let uart_tx ~p ~n ~first =
   in
   let setup t =
     E2e.Rtl.write t "transmitter" "baud_divisor" p;
-    for j = 0 to n - 1 do
-      E2e.Rtl.push t "transmitter" "tx_data" (0x5A + j)
-    done;
     E2e.Rtl.start t "transmitter" "send_bytes"
   in
   { name = Printf.sprintf "uart_tx_p%d_n%d" p n
-  ; doc = Printf.sprintf "uart board, transmitter: %d symbolic bytes, 8E1 at %d cycles a bit" n p
+  ; doc = Printf.sprintf "uart board, transmitter: host SPI frame pushing %d symbolic bytes at any time, 8E1 at %d cycles a bit" n p
   ; board = "uart"
   ; prog = uart_prog
   ; setup
-  ; depth = first + (n * 11 * p) + tail
-  ; covers = Printf.sprintf "all %d characters and %d idle cycles after" n tail
+  ; depth = 0
+  ; covers = Printf.sprintf "the frame at cycles 0..%d, all %d characters and %d idle cycles after" frame n tail
   ; build
   }
+  |> fun t -> { t with depth = first + (n * 11 * p) + tail }
 ;;
 
 (* UART RX: an adversarial 8E1 transmitter on ui[0] (Uart_mon.adversary: up
@@ -339,7 +342,7 @@ let spi_target ?(tag = "") ?(reads_only = false) ?(rel = 12) ~hmin ~csetup ~setu
 ;;
 
 let all =
-  [ uart_tx ~p:16 ~n:2 ~first:40
+  [ uart_tx ~p:16 ~n:2 ~first:200
   ; uart_rx ~p:16 ~n:2 ~dmax:2 ~glitches:false ~lmax:96 ~gap:16 ()
   ; uart_rx ~p:16 ~n:2 ~dmax:2 ~glitches:true ~lmax:96 ~gap:16 ()
     (* expected to FAIL: README finding 1 *)

@@ -84,9 +84,19 @@ let initial_block sim (b : Env.built) =
 
 let accessed = Hash_set.create (module Int)
 
-let smoke (b : Env.built) (sim, set) n seed =
+let smoke ?(stop = true) (b : Env.built) (sim, set) n seed =
   let obs nm = Cs.lookup_node_by_name sim nm in
   let rng = Random.State.make [| seed |] in
+  (* the symbolic registers: random values (seed 0: the setup's own) *)
+  let symv =
+    if seed = 0 then []
+    else
+      List.map (Env.strip_regs b) ~f:(fun n ->
+        let r = Option.value_exn (Cs.lookup_reg_by_name sim n) in
+        let v = Random.State.int rng (1 lsl Int.min 30 (Bits.width (Cs.Reg.to_bits r))) in
+        Cs.Reg.of_int r v;
+        Printf.sprintf "%s=%x" n v)
+  in
   let ins = Env.live_inputs b in
   let consts = List.filter_map ins ~f:(fun (nm, w, k) -> match k with `Const -> Some (nm, Random.State.int rng (1 lsl Int.min w 30)) | `Seq -> None) in
   let out_names = List.map (Circuit.outputs b.circuit) ~f:(fun s -> List.hd_exn (Signal.names s)) in
@@ -98,7 +108,7 @@ let smoke (b : Env.built) (sim, set) n seed =
   let hit = Hashtbl.create (module String) in
   let failed = ref None in
   let cyc = ref 0 in
-  while Option.is_none !failed && !cyc < n do
+  while (Option.is_none !failed || not stop) && !cyc < n do
     let rec draw tries =
       List.iter ins ~f:(fun (nm, w, k) ->
         match k with
@@ -111,7 +121,11 @@ let smoke (b : Env.built) (sim, set) n seed =
       Cs.cycle_before_clock_edge sim;
       if List.for_all assumes ~f:(fun a -> get a = 1) then true else if tries > 200 then false else draw (tries + 1)
     in
-    if not (draw 0) then failed := Some (Printf.sprintf "no input satisfies the assumptions at cycle %d" !cyc)
+    if not (draw 0) then (
+      if Option.is_none !failed then failed := Some (Printf.sprintf "no input satisfies the assumptions at cycle %d" !cyc);
+      Cs.cycle_at_clock_edge sim;
+      Cs.cycle_after_clock_edge sim;
+      Int.incr cyc)
     else (
       List.iter asserts ~f:(fun a -> if get a = 0 && Option.is_none !failed then failed := Some (Printf.sprintf "%s fails at cycle %d" a !cyc));
       List.iter covers ~f:(fun c -> if get c = 1 && not (Hashtbl.mem hit c) then Hashtbl.set hit ~key:c ~data:!cyc);
@@ -126,7 +140,7 @@ let smoke (b : Env.built) (sim, set) n seed =
       Int.incr cyc)
   done;
   let cov = List.map covers ~f:(fun c -> match Hashtbl.find hit c with Some k -> Printf.sprintf "%s@%d" c k | None -> c ^ ":never") in
-  !failed, cov
+  Option.map !failed ~f:(fun f -> if List.is_empty symv then f else f ^ " (symbolic " ^ String.concat ~sep:" " symv ^ ")"), cov
 ;;
 
 let () =
@@ -149,7 +163,7 @@ let () =
     (* first build: every word of the pages, rings and data runs tracked;
        its simulations find the words the threads use *)
     let b0 = s.build img in
-    List.iter [ 1; 2; 3; 4 ] ~f:(fun sd -> ignore (smoke b0 (replay b0 rec_) simn sd));
+    List.iter [ 1; 2; 3; 4 ] ~f:(fun sd -> ignore (smoke ~stop:false b0 (replay b0 rec_) (simn + 400) sd));
     Scen.tracked_only := Some (Hash_set.to_list accessed);
     let b = s.build img in
     (try Unix.mkdir dir 0o755 with _ -> ());

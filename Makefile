@@ -82,3 +82,16 @@ prove:
 prove-hand:
 	python3 verif/handbuild.py jsc tv spec
 	$(call prove_run,_build/hand,_build/hand/tv.exe,_build/hand/spec.exe)
+
+# Chip-level formal (verif/e2e_hw/README.md): every scenario's miter (the
+# barrel chip running a board's jsc image against a protocol monitor and
+# an adversary) and its mutant; FORMAL_CHIP_TO seconds per engine run
+# (default 3600), FORMAL_CHIP_PAR scenarios at once (default 1: each runs
+# 3 solver jobs), results in runs/formal-chip/results.txt.
+FORMAL_CHIP_TO ?= 3600
+FORMAL_CHIP_PAR ?= 1
+.PHONY: formal-chip
+formal-chip:
+	dune build ./verif/e2e_hw/gen.exe
+	bash verif/e2e_hw/all.sh runs/formal-chip $(FORMAL_CHIP_TO) $(FORMAL_CHIP_PAR)
+	@echo; cat runs/formal-chip/results.txt
