@@ -1,13 +1,12 @@
 (* Slots a barrel thread needs: each transfer's trace (Barrel_lower) is run
    against its port at the line's top speed (the shortest bit time).
 
-   Issue (Protodsl.Barrel_model's rule, the RTL's: hw/src/barrel.ml, set
-   by BARREL_VARIANT): a thread with k of the 8 slots has one every
-   ceil(8/k) cycles; each op issues at the first of them at or after the
-   previous op + 1 and every older op + [separation] (A: 4 after any op;
-   B/C: 3 after a control op, after a write the op reads (C: 2 if the
-   write is late, LD/LDX/POP/CRC, else 1), 2 after a port op if it uses
-   port state), from the ops' [facts] below; an op's effect reaches the
+   Issue (Protodsl.Barrel_model's rule, the RTL's: hw/src/barrel.ml): a
+   thread with k of the 8 slots has one every ceil(8/k) cycles; each op
+   issues at the first of them at or after the previous op + 1 and every
+   older op + [separation] (3 after a control op, after a write the op
+   reads 2 if the write is late, LD/LDX/POP/CRC, else 1, 2 after a port
+   op if it uses port state), from the ops' [facts] below; an op's effect reaches the
    port 4 cycles after it issues (the pipeline). An ISA B word issues as
    one, with its two ops' facts together. The port is tport (one item and
    one ahead; [simulate] below). Loops with no constant count, or long
@@ -156,7 +155,7 @@ let cap = 32 (* the hottest window's bits *)
      taken before the next word's last read (one result is held). *)
 let simulate (x : L.xfer) (evs : fev list) k =
   let p = max 1 x.x_p in
-  let st = R.issue_start R.variant k in
+  let st = R.issue_start k in
   let a = Array.of_list evs in
   let n = Array.length a in
   let t = ref 0 and s0 = ref None and pos = ref 0 and pause = ref 0 and bad = ref None and f_last = ref R.plain in
@@ -311,7 +310,7 @@ let armed_junction ?crc_wide isa (x0 : L.xfer) (fin : fin) (gap : L.gap list) (y
   | None, _ | _, None -> None
   | _ when rearms || not x0.x_recv || x0.x_port <> port -> None
   | Some t_end, Some (hops, ev) ->
-      let st = R.issue_start R.variant k in
+      let st = R.issue_start k in
       st.last <- [ (0, fin.f_last) ];
       let rel v = v - fin.t_last in
       let t = ref 0 and t_a = ref 0 in
@@ -342,7 +341,7 @@ let junction ?crc_wide isa (x0 : L.xfer) (fin : fin) (gap : L.gap list) (y : L.x
       let fin = if x0.x_tail > 0 && not x0.x_recv then { fin with t_last = max fin.t_last (fin.last_start + 1 - pipe) } else fin in
       (* /r3-a *)
       let port = y.x_port in
-      let st = R.issue_start R.variant k in
+      let st = R.issue_start k in
       st.last <- [ (0, fin.f_last) ];
       let rel v = v - fin.t_last in
       let idle = rel t_end and cur = rel (if x0.x_tail > 0 then t_end - x0.x_tail else fin.last_start) in
@@ -400,7 +399,7 @@ let junction ?crc_wide isa (x0 : L.xfer) (fin : fin) (gap : L.gap list) (y : L.x
         | _ -> !t + pipe - (!dead - accept))
 
 (* the cycles between a thread's slots at k slots (reports) *)
-let gap = R.slot_gap R.variant
+let gap = R.slot_gap
 
 type xresult = {
   x : L.xfer;
@@ -461,7 +460,7 @@ let wake_late ?crc_wide isa (x : L.xfer) k =
         | ((Bi.Out { p; _ } | Outc { p; _ } | At { p }) as o) :: _ when p = x.x_port -> List.rev (o :: acc)
         | o :: r -> upto (o :: acc) r
       in
-      let st = R.issue_start R.variant k in
+      let st = R.issue_start k in
       st.last <- [ (0, facts (Bi.Wait { src0 = Bi.src_t; src1 = Bi.src_none; target = 0 })) ];
       let t = List.fold_left (fun _ f -> R.issue st f) 0 (facts_of ?crc_wide isa (upto [] hops)) in
       let l = 1 + t + pipe in
@@ -489,7 +488,7 @@ let analyse ?crc_wide isa (x : L.xfer) =
       | None -> v
     in
     (* /r3-b2 *)
-    let st = List.for_all (fun (ops, b) -> b = 0 || R.pass_cycles R.variant k ops <= b * max 1 x.x_p) steady in
+    let st = List.for_all (fun (ops, b) -> b = 0 || R.pass_cycles k ops <= b * max 1 x.x_p) steady in
     (v.ok && st && v.pause = 0, v)
   in
   let rec first ?alone k = if k > 8 then None else if fst (fits ?alone k) then Some k else first ?alone (k + 1) in

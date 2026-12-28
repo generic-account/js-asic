@@ -1,12 +1,13 @@
 (* Program image and host protocol of the barrel chip (bchip.ml).
-   Interface version [version] = 6 (2: ISA A rev 2's port per pin: the
+   Interface version [version] = 7 (2: ISA A rev 2's port per pin: the
    port binding is the thread line -> chip ports map; clock nets, pin
    drivers and the boot program. 3: pin drivers 1 + j, the shared clock of
    clock nets 2j and 2j + 1, and 3, of all four; 4: each entry's first
    start, its pre-run and its ready cycle; 5: the condition unit's entries
    replace the nets, ISA A rev 3 (Bisa 3), cond ctl's tick select; 6: go
    first clears the condition unit's counts and fired bits; the boot
-   leaves thread 0 idle). The
+   leaves thread 0 idle; 7: the ready cycle is counted at the chip's one
+   issue rule, round 3's variant C, A and B deleted; it was A's). The
    owner of both: this file. Writers:
    compile/barrel_image.ml (jsc -target barrel-a -emit DIR). Readers: the
    e2e harness (e2e/), a board-side host driver.
@@ -50,9 +51,9 @@
                  INC), WAIT or timer op (ADDT, SETT, TIME: what its
                  timing counts from) has reached its port: the compiler's
                  count (its first op in X one cycle after its first slot
-                 table entry, then the issue rule of variant A at the
-                 thread's slots, the latest path, plus the pipe: exact
-                 for A, an upper bound for B and C), given the thread's
+                 table entry, then the issue rule at the thread's
+                 slots, the latest path, plus the pipe: exact at 1, 2,
+                 4, 8 slots, an upper bound at others), given the thread's
                  host data are there (pushes before go).
    Chip ports (bchip.ml): 0..7 = uio[0..7], 8..14 = uo[0..6], 15..19 =
    ui[0..4]; ui[5..7] and uo[7] are the host SPI. [port_of_phys] maps the
@@ -167,7 +168,7 @@
    for what the chip cannot take yet:
    - copies (Ir.copy): bchip has no copy path. *)
 
-let version = 6
+let version = 7
 
 (* ---------------- Image ---------------- *)
 

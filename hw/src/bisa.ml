@@ -10,8 +10,8 @@
    1. Machine (docs/barrel-rtl.md; docs/studies/barrel-study.md 1-2)
    =====================================================================
    8 threads share one 4-stage pipeline (F D X W) through an 8-entry slot
-   table. A thread never has two ops in flight (barrel.ml's interlock), so
-   every op sees the writes of the one before; the issue rate is fixed by
+   table. Every op sees the writes of the ones before (barrel.ml's hazard
+   checks and forwarding); the issue rate is fixed by
    the table (barrel.ml's top comment).
    Per thread: PC/LR (12 bits, one CALL level), flags Z C N P, the timer
    compare T (16 bits, against the 16-bit time base), r0..r7 (16 bits;

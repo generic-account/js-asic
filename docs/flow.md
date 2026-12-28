@@ -58,7 +58,7 @@ version; readers reject a version they do not know.
 | IR | `dsl/src/ir.ml` | `Ir.version` 1 | interpreter, checker, both compilers, image builder, trace tolerances |
 | ISA encoding (A, B) | `hw/src/bisa.ml` | `Bisa.version` 4 (ISA A rev 2 + undefined-opcode fault + the condition unit; SFLG's opcode 45 undefined; 4: an RX OUT with keep reads its register, the hunt pattern: a RAW, no encoding change) | compiler (`compile/barrel_*`), image, ISA interpreter (`compile/barrel_check.ml`), the RTL decoder (`hw/src/bdecode.ml`) |
 | port interface | `hw/src/tport.ml` (spec §1-6) | `Tport.version` 2 (late, x8 tick) | barrel.ml's W stage, bchip, the compiler's port model |
-| program image + host protocol | `hw/src/bhost.ml` | `Bhost.version` 6 (shared clocks, first start, cond records, cond tick select, go clears the cond counts, the boot leaves thread 0 idle) | image builder (writer), e2e (reader, host), a board host driver |
+| program image + host protocol | `hw/src/bhost.ml` | `Bhost.version` 7 (shared clocks, first start, cond records, cond tick select, go clears the cond counts, the boot leaves thread 0 idle; 7: the RTL's issue policy is C only (round 4: the default was A, A and B deleted), so every entry's ready cycle is counted at C's rule) | image builder (writer), e2e (reader, host), a board host driver |
 | trace format + comparator | `dsl/src/trace.ml` | `Trace.version` 1 | e2e (interpreter and RTL sides), `compile/barrel_trace.ml` (ISA interpreter, untimed) |
 
 **Image** (`.img`, text): program words from address 0, data SRAM
@@ -99,8 +99,8 @@ chip's. `gap` lines record what the chip cannot take yet.
 
 **Ready**: each entry's ready cycle is the compiler's count (the
 thread's first op in X one cycle after its first slot table entry, then
-the issue rule of variant A at its slots along the latest path, plus the
-pipe: exact for variant A, an upper bound for B and C) of the cycles
+the issue rule at its slots along the latest path, plus the pipe: exact
+at 1, 2, 4 or 8 slots, an upper bound at others) of the cycles
 from go to the thread's first port item (OUT, IN, AT, DRV, OUTC, INC),
 WAIT or timer op (ADDT, SETT, TIME: a hold counts from there) reaching
 its port, given its host data are there. The board's

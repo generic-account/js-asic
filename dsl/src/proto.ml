@@ -3064,7 +3064,7 @@ module Barrel = struct
               in
               let need =
                 match M.slots_for ~ops ~room with
-                | Some k -> Printf.sprintf "; that needs an op every %d cycles (%d slots), but a thread issues at most every %d (the interlock)" (room / ops) k g
+                | Some k -> Printf.sprintf "; that needs an op every %d cycles (%d slots), but a thread issues at most every %d (the issue rule)" (room / ops) k g
                 | None -> "; no slot count makes it"
               in
               Some
