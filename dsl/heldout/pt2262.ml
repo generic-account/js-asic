@@ -79,6 +79,16 @@ module E2 = Encoder (struct
   let sync_low = 16000
 end)
 
+(* a fast one (u = 100 us), for a short bench of the software decoder *)
+module E3 = Encoder (struct
+  let pin_name = "rf_c"
+  let hs = 100
+  let ls = 300
+  let hl = 300
+  let ll = 100
+  let sync_low = 3100
+end)
+
 (* ---------------- Decoder by symbols (u = 350 us, +-120 us a segment) ---------------- *)
 
 (* A PT2272-like decoder for remotes at the nominal unit: the sync, then a

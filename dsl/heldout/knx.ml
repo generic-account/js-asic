@@ -90,7 +90,7 @@ let%anchor tm = anchor (* the start bit of our check octet *)
 let%var len = bits 6 and k = bits 6 and j = bits 6 and rp = bits 6 and gi = bits 5
 let%var byte = bits 8 and rpar = bits 1 and lostb = bits 8 and pok = bits 1 and won = bits 1
 let%var pending = bits 1 and tries = bits 3 and free_len = bits 20 and last = bits 2
-let%var replay = bits 1 and hit = bits 1 and lost_ok = bits 1
+let%var replay = bits 1 and hit = bits 1 and lost_ok = bits 1 and cur = bits 8 and cur_ok = bits 1
 let%var n = bits 9 and total = bits 9 and ext = bits 1 and daf = bits 1 and dst = bits 16
 let%var bad_par = bits 1 and rxing = bits 1 and for_us = bits 1 and repeated = bits 1
 
@@ -110,8 +110,23 @@ let ack_window = window (bits_t 24) (bits_t 28)
    one fresh. *)
 let fresh = hold (cycles 1)
 
+(* an octet on the bus (in [byte]; [ok]: its parity): to the host, and the
+   header's fields *)
+let octet ok =
+  [ branch (~:ok) [ bad_par := vdd ];
+    push rx_bytes byte;
+    branch (n ==:. 0) [ ext := ~:(msb byte) ];
+    branch (ext &: (n ==:. 1)) [ daf := msb byte ];
+    branch (~:ext &: (n ==:. 3)) [ dst := byte @: zero 8 ];
+    branch (~:ext &: (n ==:. 4)) [ dst := dst.:[15, 8] @: byte ];
+    branch (~:ext &: (n ==:. 5)) [ daf := msb byte; total := zero 5 @: (byte.:[3, 0] +:. 8) ];
+    branch (ext &: (n ==:. 4)) [ dst := byte @: zero 8 ];
+    branch (ext &: (n ==:. 5)) [ dst := dst.:[15, 8] @: byte ];
+    branch (ext &: (n ==:. 6)) [ total := (gnd @: byte) +:. 9 ];
+    n := n +:. 1 ]
+
 type state =
-  | Listen | Rx_first | Rx_char | Got | Rx_end | Replay
+  | Listen | Rx_first | Rx_char | Got | Rx_end
   | Tx | Tx_char | Tx_check | Lost | Ack | Retry | Broken | Bit_error | Done_frame
 
 let byte_ = of_int ~width:8
@@ -134,19 +149,21 @@ let%transaction device =
       | Rx_first -> [ fresh; receive ~mark:rm rx_line rx_octet; rxing := vdd; goto Got ]
       | Rx_char -> [ fresh; receive ~from:rm ~mark:rm ~at:next_octet ~else_:[ goto Broken ] rx_line rx_octet; goto Got ]
       | Got ->
-          [ branch (~:pok) [ bad_par := vdd ];
-            push rx_bytes byte;
-            branch (n ==:. 0) [ ext := ~:(msb byte) ];
-            branch (ext &: (n ==:. 1)) [ daf := msb byte ];
-            branch (~:ext &: (n ==:. 3)) [ dst := byte @: zero 8 ];
-            branch (~:ext &: (n ==:. 4)) [ dst := dst.:[15, 8] @: byte ];
-            branch (~:ext &: (n ==:. 5)) [ daf := msb byte; total := zero 5 @: (byte.:[3, 0] +:. 8) ];
-            branch (ext &: (n ==:. 4)) [ dst := byte @: zero 8 ];
-            branch (ext &: (n ==:. 5)) [ dst := dst.:[15, 8] @: byte ];
-            branch (ext &: (n ==:. 6)) [ total := (gnd @: byte) +:. 9 ];
-            n := n +:. 1;
+          [ branch replay
+              [ (* lost in octet rp: the octets before it were ours (from the
+                   FIFO), then the one read; parsed now, in the 2.5 bits
+                   before the next start bit, not between the lost octet
+                   and this one (half a bit; a jittered run misses it) *)
+                cur := byte;
+                cur_ok := pok;
+                loop ~index:j rp ([ peek ~at:j tx_oct ~into:byte; branch (j ==:. 0) [ byte := ctrl_of byte ] ] @ octet vdd);
+                byte := lostb;
+                seq (octet lost_ok);
+                byte := cur;
+                pok := cur_ok;
+                replay := gnd ];
+            seq (octet pok);
             branch (n ==: total) [ goto Rx_end ];
-            branch replay [ goto Replay ];
             goto Rx_char ]
       | Rx_end ->
           [ rxing := gnd;
@@ -204,15 +221,9 @@ let%transaction device =
           [ lostb := byte;
             lost_ok := rpar ==: parity8 byte;
             rp := k;
-            j := zero 6;
             rxing := vdd;
             n := zero 9; total := ones 9; bad_par := gnd; ext := gnd; daf := gnd;
             replay := vdd;
-            goto Replay ]
-      | Replay ->
-          [ branch (j ==: rp) [ byte := lostb; pok := lost_ok; replay := gnd ]
-              ~else_:[ pok := vdd; peek ~at:j tx_oct ~into:byte; branch (j ==:. 0) [ byte := ctrl_of byte ]; j := j +:. 1 ];
-            hold (cycles 1) (* a machine loop must take time *);
-            goto Got ]) ]
+            goto Rx_char ]) ]
 
 let%process knx_device = [ device ]

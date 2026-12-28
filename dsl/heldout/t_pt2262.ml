@@ -36,7 +36,8 @@ let diffs = function [] -> [] | x :: rest -> List.rev (fst (List.fold_left (fun 
 (* tri-state symbols to pulse pairs: '0' -> 00, '1' -> 11, 'F' -> 01, A0 first *)
 let pt_raw s = String.fold_left (fun acc ch -> (acc lsl 2) lor match ch with '0' -> 0 | '1' -> 3 | _ -> 1) 0 s
 
-let pe () = program ~engines:Proto.Chip.[ times 2 full ] "pt2262_enc" Proto.(Pt2262.[ place E1.proc [ E1.rf_out => uo 0 ]; place E2.proc [ E2.rf_out => uo 1 ] ])
+let pe () =
+  program ~engines:Proto.Chip.[ times 3 full ] "pt2262_enc" Proto.(Pt2262.[ place E1.proc [ E1.rf_out => uo 0 ]; place E2.proc [ E2.rf_out => uo 1 ]; place E3.proc [ E3.rf_out => uo 2 ] ])
 let ps () = program "pt2262_sym" Proto.(Pt2262.[ place sym_decoder [ rf_sym => ui 0 ] ])
 let pa () = program ~engines:Proto.Chip.[ full ] "pt2262_soft" Proto.(Pt2262.[ place decoder [ rf_in => ui 0 ] ])
 
@@ -114,4 +115,20 @@ let pt2262 () =
   Printf.printf "  (unit measured %d cycles; sync 16600 us / 32 = 31125)\n" (int (I.read ca "decoder" "unit_cycles"));
   check_eq "EV1527 skewed: beyond the symbol decoder's ~tol (G-TOL-ABS): nothing" show_hexes [] (drain cs "sym_decoder" "sym_codes")
 
-let tests = [ ("pt2262", pt2262) ]
+(* A short one for the software decoder (e2e: its chip compiles): the
+   fast encoder (u = 100 us), PT2262, 3 words, no noise. *)
+let fast () =
+  print_endline "pt2262_fast: u = 100 us, PT2262 \"F01F0F110F10\" x3 -> software decoder";
+  let bn = bench [ pe (); pa () ] [ ("c", [ (0, uo 2); (1, ui 0) ]) ] in
+  let c = chip bn 0 and ca = chip bn 1 in
+  let r = pt_raw "F01F0F110F10" in
+  I.write c "encoder_rf_c" "rf_c_ev1527" (bits 1 0);
+  I.start ca "decoder" "decode";
+  run bn 1000;
+  ignore (I.push c "encoder_rf_c" "rf_c_words" (bits 32 ((2 lsl 24) lor r)));
+  I.start c "encoder_rf_c" "send_code";
+  run bn 2_400_000;
+  check_eq "one confirmed code, pt_valid" show_hexes [ (1 lsl 25) lor (r lsl 1) lor 1 ] (drain ca "decoder" "codes");
+  check_eq "unit measured (6000 nominal)" show_int 6000 (int (I.read ca "decoder" "unit_cycles"))
+
+let tests = [ ("pt2262", pt2262); ("pt2262_fast", fast) ]
