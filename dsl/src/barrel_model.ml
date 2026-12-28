@@ -53,9 +53,47 @@ let sum f l = List.fold_left (fun s x -> s + f x) 0 l
 let lx_timing : string list = [ "~mark"; "~from"; "~at"; "~on_edge"; "pin ~min_gap" ]
 let lx_alpha : string list = [ "chars ~data"; "line ~inverted"; "Timing.pulses symbols"; "sym"; "cells" ]
 let lx_data : string list = []
-let lx_clock : string list = []
+let lx_clock : string list = [ "field ~order"; "line ~de"; "Timing.clocked_by ~release_at_edge"; "Timing.clocked ~read"; "park" ]
 let lowered_exts = lx_timing @ lx_alpha @ lx_data @ lx_clock
-let unlowered (p : process) = List.filter (fun e -> not (List.exists (fun pre -> String.starts_with ~prefix:pre e) lowered_exts)) (Ir.extensions p)
+
+(* lx-clock: Timing.clocked_by ~preload, for the barrel only (the checker's
+   [build] and Barrel_lower.lower both take the process through this; the
+   interpreter keeps the original). A fresh send whose first item is a
+   1-bit constant becomes: drive that bit on tx, wait for the clock's first
+   change edge, then the rest as a plain clocked_by send. On the barrel a
+   fresh ck-mode TX word drives its first bit at once and changes at the
+   change edge after a read, so the rest's first bit is on the pin from the
+   change edge on and its next change is the next change edge, as
+   ~preload's second bit and on. Anything else keeps ~preload (refused,
+   lx_clock_hw). *)
+let lx_preload (p : process) =
+  let rewrite prev = function
+    | Send (({ timing = Clocked_by ({ preload = true; sample = (Rise | Fall) as sample; clock; _ } as c); tx = Some q; _ } as ln), Reserved { e = Const b; width = 1 } :: rest)
+      when rest <> [] && (match prev with Some (Send _ | Receive _ | Timed _) -> false | _ -> true) ->
+        let lv = if b = "1" then (if q.kind = Open_drain then Released else High) else Low in
+        let edge = { e = (if sample = Rise then Falls clock else Rises clock); width = 1 } in
+        Some [ Drive (q, lv); Wait (edge, None, None, []); Send ({ ln with timing = Clocked_by { c with preload = false } }, rest) ]
+    | _ -> None
+  in
+  let rec steps prev = function
+    | [] -> []
+    | n :: tl -> (match rewrite prev n with Some l -> l | None -> [ n ]) @ steps (Some n) tl
+  in
+  { p with transactions = List.map (fun (t : transaction) -> { t with body = steps None t.body }) p.transactions }
+(* /lx-clock *)
+
+let unlowered (p : process) = List.filter (fun e -> not (List.exists (fun pre -> String.starts_with ~prefix:pre e) lowered_exts)) (Ir.extensions (lx_preload p) (* lx-clock *))
+
+(* lx-clock: constructs the barrel refuses for lack of hardware, with the
+   ask (docs/studies/lang-ext-clock.md, "Lowered (r4)"); [lx_why e] is
+   the name the gate messages show *)
+let lx_clock_hw =
+  [ ( "Timing.clocked_by ~preload",
+      "lowered only for a fresh send on a Rise/Fall line whose first item is a 1-bit constant (lx_preload); else needs hardware: tport ck mode takes a fresh TX word's first change at the change edge after a read, so a first bit from a field cannot be followed by a change at the first change edge; ask: a preload mode bit (Pm bit 13 is free) that starts a TX word in ph_cw, ~1 flop + 2 muxes" );
+    ( "~sample:Both",
+      "needs hardware on their clock: tport ck reads on one edge and changes on the next, so with erise|efall it moves a bit per two edges; ask: in ck mode with both edges, E_read and E_change on every edge (change at edge + a), a few gates in the edge logic, no flop; on our clock: not lowered (r4)" ) ]
+let lx_why e = match List.assoc_opt e lx_clock_hw with Some why -> e ^ " (" ^ why ^ ")" | None -> e
+(* /lx-clock *)
 
 exception Lx_unmodelled of string
 let lx_refuse what = raise (Lx_unmodelled ("Barrel_model: " ^ what ^ " is not modelled yet (lang-ext)"))
@@ -500,6 +538,7 @@ type st = {
   mutable lx_late : int list;
   mutable lx_keys : int list; (* every anchor's and min_gap watch's key in the process *)
   (* /lx-timing *)
+  mutable conf_words : (int * (line * bool * bool * bool * bool)) list; (* lx-clock: the configurations whose words are counted (port, conf_key) *)
 }
 
 let jadd n = function Jops m :: r -> Jops (m + n) :: r | g -> Jops n :: g
@@ -678,12 +717,17 @@ let sflag ?(x : expr option) st (d : expr) =
 let add_port st (p : pin) = List.iter (fun (q : pin) -> if not (List.mem q.pin_id st.ports) then st.ports <- st.ports @ [ q.pin_id ]) (members p)
 let () = add_port_ref := add_port
 
+
+(* lx-clock: line ~de: a send's DE word for each port word (the lowering's de_item) *)
+let de_on = ref false
+(* /lx-clock *)
+
 (* ---------------- Frames ---------------- *)
 
 type frame = {
   line : line;
   frecv : bool; (* a receive *)
-  lsb : bool;
+  mutable lsb : bool; (* lx-clock: mutable: a field ~order's own *)
   mutable oe : bool; (* this side drives the current items *)
   mutable pend : bool list; (* constant bits to send, wire order, last first *)
   mutable skip : int; (* bits to read and drop *)
@@ -707,12 +751,13 @@ let port_out st fr n =
   if fr.fsoft = None && fr.chars = None then (
     if fr.nrzi then op st 13;
     if fr.line.inverted then op st 1 (* lx-alpha: the XOR *);
+    if !de_on && not fr.frecv then op st 1 (* lx-clock *);
     op st 1;
     event st Out (max 1 (n / fr.ln)))
 
 let port_in st fr n =
   if (not fr.frecv) && not fr.oe then (
-    op st 2;
+    op st (if !de_on then 3 else 2) (* lx-clock: + the DE word *);
     event st Out (max 1 (n / fr.ln)));
   (* a 1-bit read on our clock: its own item (compile/barrel_lower.ml's ours_co) *)
   if fr.frecv && n = 1 && (match fr.line.timing with Clocked _ -> true | _ -> false) then op st 1;
@@ -1052,7 +1097,17 @@ let rec items st fr ~sending l =
 
 and item st fr ~sending (n : node) =
   match n with
-  | Field { x; bits; into; order = _ (* lx-clock: field ~order *) } ->
+  (* lx-clock: field ~order: its own order, its own words (the lowering's) *)
+  | Field ({ order = Some o; _ } as f) when (o = Lsb_first) <> fr.lsb ->
+      if fr.fsoft <> None || fr.chars <> None || fr.ln > 1 then lx_issue st "field ~order inside stuffed or chars, or on lanes: not on the barrel (their bit builders keep the line's order)";
+      flush_pending st fr;
+      let save = fr.lsb in
+      fr.lsb <- o = Lsb_first;
+      Fun.protect ~finally:(fun () -> fr.lsb <- save) (fun () ->
+          item st fr ~sending (Field { f with order = None });
+          flush_pending st fr)
+  (* /lx-clock *)
+  | Field { x; bits; into; order = _ } ->
       if sending then (
         flush_skip st fr;
         let nw = chunks x.width in
@@ -1342,6 +1397,27 @@ and item st fr ~sending (n : node) =
           event st Drv (List.fold_left (fun m s -> min m (max 1 (len s / max 1 (min (len zero) (len one))))) max_int syms)
       | _ -> ())
   (* /lx-alpha *)
+  (* lx-clock: park (compile/barrel_lower.ml's): a period send's bit as a
+     driven and a released segment, both 16 cycles or more; LDI of the two
+     counts, two OUTs a bit, the pair one 1-bit word *)
+  | Park c ->
+      let ok =
+        match (fr.line.timing, st.cur) with
+        | Period { resync = None; bit = Cycles _; sample = None | Some (Cycles _); _ }, Some x ->
+            sending && fr.oe && fr.fsoft = None && fr.chars = None && fr.crcs = [] && fr.pars = 0 && fr.ln = 1 && fr.line.coding = Nrz && (not !de_on)
+            && (match x.p with Some p -> x.sample >= 16 && p - x.sample >= 16 | None -> false)
+        | _ -> false
+      in
+      if not ok then
+        lx_issue st "park: on the barrel only in a period line's send (no reads, codes, stuffing, chars, CRC, ~de), the read point and the rest of the bit 16 cycles or more; on our clock a segment does not clock, on their clock the release at the sample edge needs an item that starts at E_read (hardware)";
+      flush_pending st fr;
+      flush_skip st fr;
+      op st 2;
+      for _ = 1 to const_bits c do
+        op st 2;
+        event st Out 1
+      done
+  (* /lx-clock *)
   | _ -> ()
 
 and stream st fr ~sending (s : node) =
@@ -1702,6 +1778,19 @@ let transfer st (line : line) ~recv (hunt : hunt option) (its : node list) =
         let rt = List.filter (function Cycles_of _ -> true | Cycles _ -> false) (timing_times line.timing) in
         let known = List.mem (jport, key) st.known in
         let clocked = match line.timing with Clocked _ -> true | _ -> false in
+        (* lx-clock: the configuration's program words (the lowering's
+           configure: PCFG mode, a, b; an extended register: rnet, co or a
+           clock port's three, the tick select's LDI + PCFG); the setup
+           above is its cycles only. The process's first only (the other
+           overcounts cover the rest: every fresh one would push onewire's
+           estimate over the SRAM); a small send had no slack for them
+           (xcheck_ext o_tx: 9 < 10) *)
+        (if (not known) && st.conf_words = [] then
+           let () = st.conf_words <- (jport, key) :: st.conf_words in
+           let rnet = match (line.tx, line.rx) with Some t, Some r -> (not recv) && t.pin_id <> r.pin_id && reads_back its | _ -> false in
+           let tick = List.exists (fun n -> n > 4095) (List.filter_map (function Cycles n -> Some n | Cycles_of _ -> None) (timing_times line.timing)) in
+           st.words <- st.words + 3 + (if rnet then 1 else 0) + (if clocked then 3 else 0) + if tick then 2 else 0);
+        (* /lx-clock *)
         (* r3-a: the machine's start set the run-time lengths *)
         let rt = if known && List.mem (jport, key) st.pinned_rt then [] else rt in
         (* /r3-a *)
@@ -1758,6 +1847,61 @@ let transfer st (line : line) ~recv (hunt : hunt option) (its : node list) =
       items st fr ~sending:(not recv) its
   | _ ->
       let fr = mk_frame line ~recv in
+      (* lx-clock: clocked ~read (compile/barrel_lower.ml's line_conf): a
+         receive of one port word through the clock port; the data port
+         reads the data pin's net (a chip net). Its words: the data port's
+         PCFGs (mode, a, b, rnet), the clock port's (3), the clock word's
+         LDI and OUT (the v1 accounting has none of them); refused as the
+         lowering refuses *)
+      (match line.timing with
+      | Clocked { read = Some t; clock; sample; t_low; t_high; _ } when recv ->
+          let rt = function Cycles_of _ -> true | Cycles _ -> false in
+          let bits = function
+            | Field { x; bits = None; into = None; _ } | Reserved x | Expect (x, []) -> Some x.width
+            | _ -> None
+          in
+          let one = match its with [ i ] -> (match bits i with Some w -> w <= 16 | None -> false) | _ -> false in
+          let per = (match t_low with Cycles n -> n | Cycles_of _ -> 0) + match t_high with Cycles n -> n | Cycles_of _ -> 0 in
+          let t = match t with Cycles n -> n | Cycles_of _ -> max_int in
+          if rt t_low || rt t_high || clock.kind = Open_drain || sample = Both || t + 3 >= per || continuing <> None || hunt <> None || not one then lx_issue st "clocked ~read: on the barrel only a fresh receive of one straight port word, constant phases, not open drain or ~sample:Both, the read inside the bit";
+          (match line.rx with Some r -> ignore (Cond_net.net st.cn r) | None -> ());
+          op st 1;
+          st.words <- st.words + 8
+      | Clocked { read = Some _; _ } when reads_back its -> lx_issue st "clocked ~read: a send that reads (into, by_receiver, monitored) is not on the barrel (its reads would be at the sample edge)"
+      | _ -> ());
+      (* /lx-clock *)
+      (* lx-clock: line ~de (compile/barrel_lower.ml's de_port): a send's
+         DE port, configured (3), its AT in the lead (1), its registers
+         (LDI ones, zeros when it reads); a word per port word (port_out) *)
+      (match line.de with
+      | None -> ()
+      | Some _ when recv ->
+          let rec drives = function
+            | By_receiver _ :: _ -> true
+            | (Crc { over; _ } | Stuffed { over; _ } | Chars { over; _ } | Monitored { over; _ } | Arbitration { over; _ } | Feed { over; _ } | Coded { over; _ }) :: r -> drives over || drives r
+            | Branch (_, a, b) :: r -> drives a || drives b || drives r
+            | _ :: r -> drives r
+            | [] -> false
+          in
+          if drives its then lx_issue st "line ~de: a receive with bits this side drives (by_receiver) is not on the barrel (the DE port would have to follow the receive's words)"
+      | Some dp ->
+          let rec bad = function
+            | (Stuffed _ | Arbitration _ | Raw _ | Sym _ | Coded _) :: _ -> true
+            | (Crc { over; _ } | Chars { over; _ } | Monitored { over; _ } | Feed { over; _ } | By_receiver over) :: r -> bad over || bad r
+            | Branch (_, a, b) :: r -> bad a || bad b || bad r
+            | _ :: r -> bad r
+            | [] -> false
+          in
+          let rt = List.exists (function Cycles_of _ -> true | Cycles _ -> false) (timing_times line.timing) in
+          (match line.timing with
+          | Period _ when not rt -> ()
+          | _ -> lx_issue st "line ~de on a line not timed by a constant period is not on the barrel (the DE port mirrors the data port's words on its own timer: period lines only)");
+          if bad its || fr.ln > 1 || line.coding <> Nrz then
+            lx_issue st "line ~de with stuffing, arbitration, cells, symbols, a line code or lanes is not on the barrel (their words are not the port items the DE port mirrors)";
+          add_port st dp;
+          op st (4 + if reads_back its then 2 else 1);
+          de_on := true);
+      (* /lx-clock *)
       (* r3-a: not when the machine's start set them *)
       let hoisted = List.mem (jport, conf_key line ~recv hunt its) st.pinned_rt && List.mem (jport, conf_key line ~recv hunt its) st.known in
       if continuing = None && not hoisted then List.iter (function Cycles_of (e, _) -> op st (eval st e + 3) | Cycles _ -> ()) (timing_times line.timing);
@@ -1805,7 +1949,8 @@ let transfer st (line : line) ~recv (hunt : hunt option) (its : node list) =
         flush_skip st fr2;
         st.acc <- save;
         st.cur <- cur);
-      if not recv then op st 1);
+      if not recv then op st 1;
+      de_on := false (* lx-clock *));
   (* a send under an armed ~on: the next state change waits for its end
      (compile/barrel_lower.ml's open_sends) *)
   open_sends := if (not recv) && st.ons > 0 && (match line.timing with Pulses _ -> false | _ -> true) then !open_sends + 1 else 0;
@@ -1824,7 +1969,15 @@ let transfer st (line : line) ~recv (hunt : hunt option) (its : node list) =
         st.words <- st.words + 2 + sum (fun l -> (2 * List.length l) + 5) [ zero; one ])
   | _ -> ());
   let tail = st.acc + match (line.timing, recv) with Pulses _, false when held -> 1 | _ -> 0 in
-  st.pend <- [ (Jx x, if not held then [ Jops tail ] else [ Jtxr; Jops tail ]) ]
+  st.pend <- [ (Jx x, if not held then [ Jops tail ] else [ Jtxr; Jops tail ]) ];
+  (* lx-clock: ~release_at_edge (compile/barrel_lower.ml's rae_wait): a
+     driven last bit; the next step that is not a transfer on the line
+     waits for the port's idle (a PCFG). The gap stays as it is (strict:
+     a transfer that goes on with the line has no wait) *)
+  (match line.timing with
+  | Clocked_by { release_at_edge = true; _ } when (match List.rev its with By_receiver _ :: _ -> recv | _ :: _ -> not recv | [] -> false) -> op st 1
+  | _ -> ())
+  (* /lx-clock *)
   (* /r3-a *)
 
 (* a timer of n cycles: ADDT, WAIT; over [t_max] a loop of chunks (LDI,
@@ -2784,13 +2937,14 @@ let shared_conds (threads : ((int -> string) * centry list) list) =
 
 let build name (p : process) =
   (* lx-alpha *)
+  let p = lx_preload p (* lx-clock *) in
   let p = lx_symbols p in
   let refusal = lx_symbols_refusal p in
   (* /lx-alpha *)
   let st =
     { acc = 0; words = 0; cur = None; last = None; xfers = []; softs = []; pending = []; cn = Cond_net.create (); ons = 0; max_ons = 0; ports = []; clocks = [];
       issues = []; name; dec = false; got = []; unpaired = unpaired_channels p; pend = []; jedges = []; known = []; pinned_rt = []; armed_pins = [] (* r3-a *); labels = 0; jstates = [];
-      lx_anc = []; lx_gotos = []; lx_defer = []; lx_aslots = 1; lx_late = []; lx_keys = lx_keys_of p (* lx-timing *) }
+      lx_anc = []; lx_gotos = []; lx_defer = []; lx_aslots = 1; lx_late = []; lx_keys = lx_keys_of p (* lx-timing *); conf_words = [] (* lx-clock *) }
   in
   (try Cond_net.prescan st.cn p with Cond_net.Unsupported m -> st.issues <- st.issues @ [ m ]);
   Option.iter (fun m -> st.issues <- st.issues @ [ name ^ ": " ^ m ]) refusal (* lx-alpha *);

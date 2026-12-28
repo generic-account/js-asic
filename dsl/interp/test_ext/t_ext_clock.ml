@@ -50,6 +50,11 @@ module P = struct
   let%transaction park_period = [ send pline [ reserved vdd; park gnd; reserved vdd ] ]
   let%process period_parker = [ park_period ]
 
+  (* the same on a 40-cycle line (the barrel: each part 16 cycles or more) *)
+  let pline40 = line ~tx:pio (Timing.period (cycles 40))
+  let%transaction park_period40 = [ send pline40 [ reserved vdd; park gnd; reserved vdd ] ]
+  let%process period_parker40 = [ park_period40 ]
+
   (* ---- ~sample:Both: DDR, our clock to their clock and back ---- *)
   let%pin dck = output and dout = output and din = input
   let%pin cki = input and dxo = output and dxi = input
@@ -79,6 +84,11 @@ module P = struct
   let%transaction host_send = request ~preload:true
   let%transaction host_send_late = request ~preload:false
   let%process ps2_host = [ host_send; host_send_late ]
+  (* the preloaded send alone (the RTL: the request's hold above is v1's
+     ADDT now+, ~20 cycles long on a 1-thread barrel, outside kclk's
+     5-cycle edge tolerance); the device starts clocking on the start bit *)
+  let%transaction host_send_pre = [ send (ps2 ~preload:true) [ reserved gnd; field byte; reserved vdd ] ]
+  let%process ps2_host_pre = [ host_send_pre ]
 
   (* ---- field ~order ---- *)
   let%pin otx = output and orx = input
@@ -93,6 +103,16 @@ module P = struct
   let%process order_sender = [ order_send ]
   let%process order_receiver = [ order_plain; order_both ]
 
+  (* the same for the RTL (e2e/test_ext): both sides started at cycle 0
+     (the RTL host's start after it is late by its own latency), a 4-bit
+     preamble (a fresh receive's 1-bit first word overruns on the barrel) *)
+  let pre4 = of_int ~width:4 0b0101
+  let%transaction order_send0 = [ send o_tx [ reserved pre4; field ~order:Lsb_first a8; field b8 ] ]
+  let%transaction order_plain0 = [ wait (falls orx); receive o_rx [ reserved pre4; field r16 ] ]
+  let%transaction order_both0 = [ wait (falls orx); receive o_rx [ reserved pre4; field ~order:Lsb_first ra; field rb ] ]
+  let%process order_sender0 = [ order_send0 ]
+  let%process order_receiver0 = [ order_plain0; order_both0 ]
+
   (* ---- line ~de: RS-485 ---- *)
   let%pin rs_tx = output and rs_rx = input and rs_de = output
   let%var ack = bits 1
@@ -101,6 +121,11 @@ module P = struct
   let%transaction rs_send = [ send rs485 [ field b8 ] ]
   let%transaction rs_send_ack = [ send rs485 [ field b8; by_receiver [ field ack ] ] ]
   let%process rs_node = [ rs_send; rs_send_ack ]
+
+  (* three items (a start delay on the barrel: DE and tx from one @T) *)
+  let rs485s = line ~tx:rs_tx ~de:rs_de (Timing.period (cycles 40))
+  let%transaction rs_send2 = [ send rs485s [ reserved gnd; field b8; field b8 ] ]
+  let%process rs_node2 = [ rs_send2 ]
 
   (* ---- clocked_by ~release_at_edge: an SMBus-like target's ACK ---- *)
   let%pin scl = input and sda = open_drain
@@ -142,6 +167,26 @@ let strobe_read () =
   I.start c "strobe_reader" "read_edge";
   run bn 500;
   check_eq "read at the fall: released" show_hex 0xFF (int (I.read c "strobe_reader" "got"))
+
+(* The ~read transaction alone, from cycle 0 (the RTL's form: e2e/test_ext;
+   the RTL host's later start is late by its own latency). *)
+let strobe_read_rtl () =
+  print_endline "clocked ~read: the read window alone";
+  let a = program "strobe1" [ place P.strobe_reader P.[ e => uo 0; db => ui 0 ] ] in
+  let bn = bench [ a ] [ ("e", [ (0, uo 0) ]); ("db", [ (0, ui 0) ]) ] in
+  let c = chip bn 0 in
+  let value = 0x96 in
+  drive bn "db" (fun t ->
+      let ups = rises (List.filter (fun (x, _) -> x < t) (edges bn "e")) in
+      match List.rev ups with
+      | r :: _ when t >= r + 10 && t < r + 25 ->
+          let k = (List.length ups - 1) mod 8 in
+          if (value lsr (7 - k)) land 1 = 1 then high_ else low_
+      | _ -> None);
+  I.start c "strobe_reader" "read_at";
+  run bn 450;
+  check_eq "read at rise + 20" show_hex value (int (I.read c "strobe_reader" "got"));
+  check_eq "status" show_status I.Done (I.status c "strobe_reader")
 
 (* ---------------- park ----------------
 
@@ -186,6 +231,17 @@ let park_period () =
   I.start c "period_parker" "park_period";
   run bn 100;
   check_eq "pio edges" show_edges [ (21, false); (31, true) ] (edges bn "pio")
+
+(* The same at 40 cycles a bit: bit 1 changes at 41, released at 61. *)
+let park_period40 () =
+  print_endline "park: period line of 40, released at the read point";
+  let a = program "pp40" [ place P.period_parker40 P.[ pio => uio 0 ] ] in
+  let bn = bench [ a ] [ ("pio", [ (0, uio 0) ]) ] in
+  let c = chip bn 0 in
+  I.start c "period_parker40" "park_period40";
+  run bn 200;
+  check_eq "pio edges" show_edges [ (41, false); (61, true) ] (edges bn "pio");
+  check_eq "status" show_status I.Done (I.status c "period_parker40")
 
 (* ---------------- ~sample:Both ----------------
 
@@ -264,6 +320,26 @@ let ps2 () =
   check "no preload: no start bit" (!c0' = None);
   check_eq "no preload: still waiting" show_status I.Busy (I.status c2 "ps2_host")
 
+(* ~preload alone (the RTL: e2e/test_ext; ps2_host's second transaction
+   waits forever by design) *)
+let ps2_pre () =
+  print_endline "clocked_by ~preload: a PS/2-like host, the preloaded send alone";
+  let a = program "ps2p" [ place P.ps2_host_pre P.[ kclk => uio 0; kdat => uio 1 ] ] in
+  let bn = bench [ a ] [ ("kclk", [ (0, uio 0) ]); ("kdat", [ (0, uio 1) ]) ] in
+  let c = chip bn 0 in
+  let c0 = ref None in
+  drive bn "kclk" (ps2_device bn c0);
+  I.write c "ps2_host_pre" "byte" (bits 8 0x5A);
+  I.start c "ps2_host_pre" "host_send_pre";
+  run bn 600;
+  let s = Option.value !c0 ~default:0 in
+  let got = List.init 9 (fun k -> level_at bn "kdat" (s + 30 + (40 * k))) in
+  check "device saw the start bit" (!c0 <> None);
+  check_eq "bits read (0x5A LSB first, stop)" show_ints
+    (List.map Bool.to_int (List.init 8 (fun i -> (0x5A lsr i) land 1 = 1) @ [ true ]))
+    (List.map Bool.to_int got);
+  check_eq "host done" show_status I.Done (I.status c "ps2_host_pre")
+
 (* ---------------- field ~order ----------------
 
    a8 = 0x01 sent LSB first on an MSB-first line, then b8 = 0x80: the wire
@@ -289,6 +365,30 @@ let order () =
   check_eq "read back in its own order" show_hex 0x01 (int (I.read cb "order_receiver" "ra"));
   check_eq "and the next" show_hex 0x80 (int (I.read cb "order_receiver" "rb"))
 
+(* The same, the RTL's form (P.order_send0): the preamble 0101 from wire
+   1, a8 LSB first from 81, b8 from 241. *)
+let order_rtl () =
+  print_endline "field ~order: the same, both sides from cycle 0";
+  let a = program "o_tx0" [ place P.order_sender0 P.[ otx => uo 0 ] ] in
+  let b = program "o_rx0" [ place P.order_receiver0 P.[ orx => ui 0 ] ] in
+  let run_one rx =
+    let bn = bench [ a; b ] [ ("o", [ (0, uo 0); (1, ui 0) ]) ] in
+    let ca = chip bn 0 and cb = chip bn 1 in
+    I.write ca "order_sender0" "a8" (bits 8 0x01);
+    I.write ca "order_sender0" "b8" (bits 8 0x80);
+    I.start cb "order_receiver0" rx;
+    I.start ca "order_sender0" "order_send0";
+    run bn 500;
+    check_eq (rx ^ ": sender done") show_status I.Done (I.status ca "order_sender0");
+    (bn, cb)
+  in
+  let bn, cb = run_one "order_plain0" in
+  check_eq "wire" show_edges [ (1, false); (21, true); (41, false); (61, true); (101, false); (241, true); (261, false); (401, true) ] (edges bn "o");
+  check_eq "read as one MSB-first word" show_hex 0x8080 (int (I.read cb "order_receiver0" "r16"));
+  let _, cb = run_one "order_both0" in
+  check_eq "read back in its own order" show_hex 0x01 (int (I.read cb "order_receiver0" "ra"));
+  check_eq "and the next" show_hex 0x80 (int (I.read cb "order_receiver0" "rb"))
+
 (* ---------------- line ~de ----------------
 
    A period line of 20: bit k changes on the wire at 1 + 20k. 0x0F: tx
@@ -312,6 +412,20 @@ let rs485 () =
   check_eq "de: from the first bit to the release" show_edges [ (1, true); (161, false) ] (edges bn "de");
   let bn = one "rs_send_ack" in
   check_eq "de: low in the other side's bit" show_edges [ (1, true); (161, false) ] (edges bn "de")
+
+(* Three items on a 40-cycle line: the start bit and 0x0F 0x0F, 17 bits
+   from wire 1; tx at idle (high) after its last bit, at 681, as DE falls. *)
+let rs485_lead () =
+  print_endline "line ~de: three items";
+  let a = program "rs2" [ place P.rs_node2 P.[ rs_tx => uo 0; rs_de => uo 1 ] ] in
+  let bn = bench [ a ] [ ("tx", [ (0, uo 0) ]); ("de", [ (0, uo 1) ]) ] in
+  let c = chip bn 0 in
+  I.write c "rs_node2" "b8" (bits 8 0x0F);
+  I.start c "rs_node2" "rs_send2";
+  run bn 800;
+  check_eq "status" show_status I.Done (I.status c "rs_node2");
+  check_eq "tx" show_edges [ (1, false); (201, true); (361, false); (521, true) ] (edges bn "tx");
+  check_eq "de" show_edges [ (1, true); (681, false) ] (edges bn "de")
 
 (* ---------------- clocked_by ~release_at_edge ----------------
 
@@ -342,5 +456,5 @@ let smbus () =
   check_eq "~release_at_edge: at the next fall" show_edges [ (340, true); (343, false); (383, true) ] (one "ack_at_edge")
 
 let tests : (string * (unit -> unit)) list =
-  [ ("strobe_read", strobe_read); ("park", park_test); ("park_period", park_period); ("ddr", ddr); ("ps2_preload", ps2);
-    ("field_order", order); ("rs485_de", rs485); ("release_at_edge", smbus) ]
+  [ ("strobe_read", strobe_read); ("strobe_read_rtl", strobe_read_rtl); ("park", park_test); ("park_period", park_period); ("park_period40", park_period40); ("ddr", ddr); ("ps2_preload", ps2); ("ps2_pre", ps2_pre);
+    ("field_order", order); ("field_order_rtl", order_rtl); ("rs485_de", rs485); ("rs485_de_lead", rs485_lead); ("release_at_edge", smbus) ]
