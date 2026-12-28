@@ -6,13 +6,16 @@
 (copy_files# ../xcore.ml)
 
 (rule
- (targets harness.ml t_ext_alpha.ml t_ext_clock.ml t_ext_data.ml t_ext_timing.ml test_ext.ml)
+ (targets harness.ml t_ext_alpha.ml t_ext_clock.ml t_ext_data.ml t_ext_timing.ml test_ext.ml
+  ; the held-out protocols (dsl/heldout): their programs (Heldout.programs)
+  heldout.ml mdb.ml t_mdb.ml sdi12.ml t_sdi12.ml dht22.ml t_dht22.ml pt2262.ml t_pt2262.ml knx.ml t_knx.ml)
  (deps
   (glob_files %{project_root}/dsl/interp/test_ext/*.ml)
+  (glob_files %{project_root}/dsl/heldout/*.ml)
   %{project_root}/dsl/interp/test/harness.ml)
  (action
   (bash
-   "for t in %{targets}; do f=%{project_root}/dsl/interp/test_ext/$t; [ -f $f ] || f=%{project_root}/dsl/interp/test/$t; sed -e 's/^let program name instances = \\(.*\\)$/let programs = ref [] let program name instances = let p = \\1 in programs := (name, p) :: !programs; p/' -e 's/^let () =$/let run () =/' $f > $t; done")))
+   "for t in %{targets}; do f=%{project_root}/dsl/interp/test_ext/$t; [ -f $f ] || f=%{project_root}/dsl/heldout/$t; [ -f $f ] || f=%{project_root}/dsl/interp/test/$t; sed -e 's/^let program ?engines name instances = \\(.*\\)$/let programs = ref [] let program ?engines name instances = let p = \\1 in programs := (name, p) :: !programs; p/' -e 's/^let () =$/let run () =/' $f > $t; done")))
 
 (executable
  (name xcheck_ext)
