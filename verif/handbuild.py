@@ -2,7 +2,7 @@
 """Build the OCaml pieces the verification pipeline needs without dune
 (dune cannot run inside the job sandbox: it needs socket()). Mimics dune's
 wrapped libraries: module M of library L compiles to L__M, plus an alias
-module L. Output in _hbuild/. Outside a sandbox, use dune instead
+module L. Output in _build/hand/. Outside a sandbox, use dune instead
 (make prove does).
 
   python3 verif/handbuild.py [target ...]   targets: tv spec jsc all
@@ -179,7 +179,10 @@ def main(targets):
     if "tv" in targets or "all" in targets:
         executable("tv", boards + verif_srcs("verif/protocols") + verif_srcs("verif/tv"), pk, libs + ["jsverif"], ppx=proto_ppx)
     if "spec" in targets or "all" in targets:
-        executable("spec", boards + verif_srcs("verif/protocols") + verif_srcs("verif/spec"), pk, libs + ["jsverif"], ppx=proto_ppx)
+        # spec_main only: frames_main is its own executable (as in verif/spec/dune);
+        # linked in, it ran first and exited before the lines layer
+        sp = [f for f in verif_srcs("verif/spec") if os.path.basename(f) != "frames_main.ml"]
+        executable("spec", boards + verif_srcs("verif/protocols") + sp, pk, libs + ["jsverif"], ppx=proto_ppx)
 
 if __name__ == "__main__":
     main(sys.argv[1:] or ["jsc"])
