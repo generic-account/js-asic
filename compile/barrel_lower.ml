@@ -3947,7 +3947,13 @@ let line_conf st (l : line) ~recv ~chars ~readback =
   match l.timing with
   | Period { bit; sample; resync } ->
       let p = time_min bit in
-      let a = match sample with Some s -> time_min s | None -> if l.coding = Manchester then if recv then 3 * p / 4 else p / 2 else p / 2 in
+      (* r4-oracles: a Manchester receive's middle threshold, "at least 3/4
+         bit" after the last middle, rounds up as the interpreter's
+         (manchester_gap): 5 of 6 cycles at eth10, not 4, or a bit
+         boundary's transition one sample late is taken for a middle
+         (docs/verification-oracles.md) *)
+      let a = match sample with Some s -> time_min s | None -> if l.coding = Manchester then if recv then ((3 * p) + 3) / 4 else p / 2 else p / 2 in
+      (* /r4-oracles *)
       let es = if chars then Pm.es lor (if l.idle = Low then Pm.erise else Pm.efall) else 0 in
       let rsy = if resync <> None then Pm.rsy lor Pm.efall else 0 in
       (* phases over 4095 cycles: the port's tick select (x8), constant

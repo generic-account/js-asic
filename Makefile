@@ -2,7 +2,7 @@ VENV := test/.venv
 # OSS CAD Suite goes last: its vvp wrapper forces its own Python, which breaks the cocotb venv
 export PATH := $(CURDIR)/$(VENV)/bin:$(PATH):$(HOME)/.local/opt/oss-cad-suite/bin
 
-.PHONY: gen gen-barrel test formal check area hand rev pnr
+.PHONY: gen gen-barrel test formal check area hand rev pnr oracles
 
 gen:
 	dune build
@@ -82,3 +82,16 @@ prove:
 prove-hand:
 	python3 verif/handbuild.py jsc tv spec
 	$(call prove_run,_build/hand,_build/hand/tv.exe,_build/hand/spec.exe)
+
+# Independent protocol oracles (docs/verification-oracles.md): sigrok's
+# decoders and cocotbext models against the interpreter and the barrel
+# chip's RTL; mutants; receiver tolerance sweeps. Needs the verifvenv and
+# ~/build-cache/libsigrokdecode. ORACLE_ARGS e.g. "--n 10 --only uart".
+ORACLE_PY ?= $(HOME)/build-cache/verifvenv/bin/python
+ORACLE_TARGETS ?= interp,rtl
+oracles:
+	dune build ./verif/oracle/bin/oracle_main.exe ./verif/oracle/bin_rtl/oracle_main.exe
+	$(ORACLE_PY) verif/oracle/test_shim.py
+	$(ORACLE_PY) verif/oracle/run.py --target $(ORACLE_TARGETS) $(ORACLE_ARGS)
+	$(ORACLE_PY) verif/oracle/test_mutants.py --target interp
+	$(ORACLE_PY) verif/oracle/sweep.py --target interp

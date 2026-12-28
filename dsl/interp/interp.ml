@@ -625,11 +625,17 @@ let resync_scan xf =
 
 (* Manchester, a reader (proto.mli: coding): the first transition from the
    receive's start, then each one at least 3/4 bit after the last taken, is
-   a bit's middle; the bit is the level 1/4 bit after it. *)
+   a bit's middle; the bit is the level 1/4 bit after it. "At least 3/4
+   bit" rounds up (without a ~sample): at 6 cycles a bit (eth10) the
+   middle threshold is 5, not 4, so a bit boundary's transition one
+   sample late (edge jitter) is not taken for a middle
+   (docs/verification-oracles.md: the oracle found this at +-2 ns). *)
+let manchester_gap xf = match xf.line.timing with Period { sample = None; _ } -> ((3 * xf.p_bit) + 3) / 4 | _ -> xf.p_sample
+
 let manchester_read xf =
   let g = xf.g and e = xf.e in
   let rx = List.hd (wires (rx_pin xf)) in
-  let from = if g.fresh then g.scan + 1 else g.mid + xf.p_sample in
+  let from = if g.fresh then g.scan + 1 else g.mid + manchester_gap xf in
   let moved t = seen_at e rx t <> seen_at e rx (t - 1) in
   let rec past t = if t > now e then None else if moved t then Some t else past (t + 1) in
   let m =

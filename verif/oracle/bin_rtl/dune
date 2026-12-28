@@ -1,0 +1,37 @@
+; oracle_main.exe: the board tests (dsl/interp/test) and the oracle's scenarios
+; (../ocaml) on the barrel chip RTL, closed loop, with Interp ../rtltap; traces for
+; the Python checks (../run.py). docs/verification-oracles.md.
+(copy_files# ../../../dsl/examples/{boards,can,eth10,glitch,i2c,spi,swd,uart}.ml)
+
+(copy_files#
+ ../../../dsl/fanout/{biss,can_fd,cec,dali,dmx512,dshot,hdlc,i2s,ir_nec,jtag,lin,mdio,modbus,onewire,ps2,qspi,sd,sent,usb_ls,wiegand,ws2812}.ml)
+
+(copy_files# ../ocaml/*.ml)
+
+(rule
+ (targets harness0.ml protos.ml t_examples.ml t_fanout_async.ml t_fanout_bus.ml t_fanout_lanes.ml t_fanout_misc.ml t_fanout_pulse.ml
+  t_fanout_sync.ml t_paths.ml test_basic.ml)
+ (deps
+  (:tests (glob_files %{project_root}/dsl/interp/test/*.ml))
+  %{project_root}/verif/oracle/prep_tests.sh)
+ (action
+  (run bash %{project_root}/verif/oracle/prep_tests.sh %{project_root}/dsl/interp/test)))
+
+; the scenarios register themselves at init: scens.ml names them all, so
+; they are linked
+(rule
+ (targets scens.ml)
+ (deps
+  (glob_files %{project_root}/verif/oracle/ocaml/scen_*.ml))
+ (action
+  (with-stdout-to
+   scens.ml
+   (bash
+    "echo 'module type E = sig end'; for f in %{deps}; do m=$(basename $f .ml); echo \"let _ = (module ${m^} : E)\"; done"))))
+
+(executable
+ (name oracle_main)
+ (flags (:standard -w -a -open Oracle_rtltap))
+ (libraries protodsl protointerp oracle_rtltap e2e hardcaml unix)
+ (preprocess
+  (pps ppx_proto)))
