@@ -199,10 +199,10 @@ let with_fire (st : st) ps (k : st -> (st, 'f) Either.t list) : (st, 'f) Either.
   in
   go 0 st
 
-let count st = function B.N n -> n | Nr r -> (match S.to_int st.r.(r) with Some n -> ((n - 1) land 15) + 1 | None -> unsup "a run-time bit count (r%d)" r)
+let count st = function B.N n -> n | Nr r -> (match S.to_int st.r.(r) with Some n -> Js_asic.Bisa_sem.count_of_reg n | None -> unsup "a run-time bit count (r%d)" r)
 
 (* the bits of value v, n of them, in wire order (OUT: LSB first, msb: the low n bits MSB first) *)
-let wire_bits v n ~msb = List.init n (fun i -> if msb then S.bit v (n - 1 - i) else S.bit v i)
+let wire_bits v n ~msb = let w = Sem.out_word ~msb ~n v in List.init n (fun i -> S.bit w i)
 
 let hunting (pt : port) (w : word) = pt.idle && w.wf.keep && (not w.wf.tx) && match pt.mode with Some m -> m land 0x1000 <> 0 | None -> false
 
@@ -255,14 +255,7 @@ let align st (al : B.align) reads n =
   let arr = Array.of_list reads in
   (* q: bit 16 - m + i = read i *)
   let q = S.concat_list (List.init 16 (fun j -> let i = 15 - j - (16 - m) in if i >= 0 then arr.(i) else S.bit junk (15 - j))) in
-  let mask v = S.and_ v (k16 (if n >= 16 then 0xFFFF else (1 lsl n) - 1)) in
-  let v =
-    match al with
-    | Lsb -> S.lshr q (k16 (16 - n))
-    | Msb -> mask (Isa_sem.rev q)
-    | Raw -> q
-  in
-  (v, st)
+  (Sem.align al ~n q, st)
 
 let flags_ev pt = S.bor pt.lost pt.mis
 
@@ -287,11 +280,11 @@ let step env st : (st, fin) Either.t list =
   | Ldi { rd; imm } -> ok (setr st rd (k16 (imm land 0xFFFF)))
   | Crc { rd; rb; n; lsb; hi; poly; wide } ->
       let width, pv = match List.assoc_opt poly env.cert.polys with Some x -> x | None -> unsup "CRC poly %d not in the certificate" poly in
-      if wide || width > 16 then
-        let acc = S.concat st.r.(rd) st.r.(rd + 1) in
-        let v = Sem.crc ~width ~poly:pv ~acc ~rb:st.r.(rb) ~n ~lsb ~hi in
-        ok (setr (setr st rd (S.extract v 31 16)) (rd + 1) (S.extract v 15 0))
-      else ok (setr st rd (Sem.crc ~width ~poly:pv ~acc:st.r.(rd) ~rb:st.r.(rb) ~n ~lsb ~hi))
+      let wide = wide || width > 16 in
+      let poly32 = (pv lsl (32 - width)) land 0xFFFFFFFF in
+      let rd1 = if wide then st.r.(rd + 1) else st.r.(rd) in
+      let lo, hi1 = Sem.crc ~wide ~poly32 ~rd:st.r.(rd) ~rd1 ~rb:st.r.(rb) ~n ~lsb ~hi in
+      ok (if wide then setr (setr st rd lo) (rd + 1) hi1 else setr st rd lo)
   | Ld { rd; off } -> ok (setr st rd (ld env st off))
   | St { rd; off } -> ok { st with page = IM.add off st.r.(rd) st.page }
   | Ldx { rd; ra; off } -> (
@@ -441,12 +434,10 @@ let step env st : (st, fin) Either.t list =
         ok (setr st rd (S.zext v 16))
   | B { cc; target } -> branch (Sem.cc st.fl cc) target
   | Bi { kind; ra; imm; target } ->
-      let v = st.r.(ra) and i = k16 imm in
-      branch (match kind with Beq -> S.eq v i | Bne -> S.neq v i | Bltu -> S.ult v i) target
+      branch (Sem.bi kind st.r.(ra) imm) target
   | Dbnz { ra; target } ->
-      let v = S.sub st.r.(ra) (k16 1) in
+      let v, c = Sem.dbnz st.r.(ra) in
       let st = setr st ra v in
-      let c = S.neq v (k16 0) in
       (match S.to_bool c with
       | Some true -> ok { st with pc = target }
       | Some false -> ok st
