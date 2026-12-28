@@ -102,3 +102,85 @@ cost per step as the barrel's interval).
   lowering needs a cap or a wide anchor.
 - A send's first change under `~mark` with no `~at` is as issued (interp);
   the barrel's replay case needs `PSTAT` (above).
+
+## Lowered (r4)
+
+All five names are in `Barrel_model.lx_timing`. Code: `(* lx-timing *)`
+blocks in compile/barrel_lower.ml (`lx_timed`, `lx_xfer`, the `lx_hooks`
+before/after an op, `lx_tset` in `long_timer`, `lx_es` in `line_conf`)
+and dsl/src/barrel_model.ml (`lx_step`, `lx_after_xfer`, `lx_gap_wait`,
+`lx_machine_end`, `lx_need`). Anchors are data-page words (TIME, ST at
+the mark; LD at the use; Barrel_opt forwards ST/LD).
+
+Model: each anchor carries its time since the mark as `lf` fixed cycles
+(holds, bit times) + `ln` ops (each `gap real k`); a run-time hold, a
+host wait, a cond wait, the other side's start make it unbounded. Machines
+seed each state's entry from the gotos to it (fixpoint). A check that
+fails at every slot count is an issue (refusal); otherwise its least slot
+count joins the instance's slots (`b_aslots`; the compiler takes it too,
+compile/barrel.ml). So rule 1 (run overrun) is a slot floor.
+
+| construct | lowering (ops) | model cost | e2e bench |
+|---|---|---|---|
+| `hold/wait ~mark` | TIME r; ST [a] | +2 words | hold_from100, wait_from100 |
+| `hold ~from:a t`, `wait ~from:a ~timeout:t` (const t <= 2^15) | LD r; ADD r,#t; SETT r; then the timer's WAIT src_t (`long_timer`) | +2 words; `lf+ln*g + 3g + 1 < t` | hold_from100, wait_from100 |
+| `send ~from:a ~at:(lo,hi)` (period line, const bit) | before its first OUT: LD; ADD lo-M-margin; TIME c; SUB; B N late; ADD margin; SETT; WAIT src_t; ADD M; SETT; ST; AT p. Late (out of line): PCFG p idle; TIME c; ADD D0; SETT now+D0 (if later than a+lo); AT p | +22 words; exact if `b <= lo-112`, else late `b+4g+96 <= hi` (b = run to the check) | answer (answerer), slots (anchored) |
+| `send/receive ~mark` (ours, period) | PCFG p idle; TIME r; ADD D0; SETT; ST; AT p (the start at a known T) | +6 words | answer, slots |
+| `receive ~mark` (theirs: chars / on_edge) | after the first IN: TIME r; SUB (bits-1)p+sample+sync+4; ST | +3 words; the anchor is inexact by 2g | answer (asker side: answerer) |
+| `receive ~from ~at ~else_` (theirs, chars or on_edge) | LD; ADD lo; SETT; WAIT src_t; CLR fired k (k: a cond-unit fired watch of the start edge); LD; ADD hi; SETT; WAIT fired k, src_t -> else; else: PABORT p, its steps, JMP after | +10 words, a fired watch, the handler | window_rx |
+| `receive ~on_edge:(rises/falls rx)` | the line's es bit in PSTART's config (the start edge) | none | on_edge (erx) |
+| `pin ~min_gap` | none: a checker promise (rule 3) | from the edge wait to the next CLR of its watch: `2 + lf + ln*g + 2g < min_gap` | min_gap_q, min_gap |
+
+Refused (the compiler `unsupported`, the model an issue, naming the
+construct):
+- `receive ~at` on a Manchester line, and `~at:(exactly n)` from a theirs
+  receive's mark: the start is the other side's, the barrel sees it only
+  as its first read (up to 2 op gaps late). Needs hardware ask 6 (a port
+  start event / start stamp: PSTAT bit or a cond source "started", with
+  the TIME of the start latched; ~16 flops a port for the stamp + 1 bit).
+  The PSTAT-poll fallback is not bounded (a poll loop of >= 3 ops misses
+  the start by up to 3g + the pipe), so it is not used.
+- `~on_edge` of a condition other than rises/falls of the line's rx: needs
+  a port start from a watch slot (PSTART p,2,rs; part of ask 6).
+- `~from:previous` except after a hold (`ADDT T`); `~at` without a marked
+  anchor; `~from` with run-time lengths; distances >= 2^15 (16-bit
+  anchors); `~mark/~at` with ~hunt, on inverted lines, run-time bit times,
+  or continuing the grid of the transfer before.
+- Checks no slot count meets (e.g. `hold ~from:a 40`, `wait ~from:a
+  ~timeout:50` in hold_from/wait_from: ~13 ops at 4 cycles pass 40/50):
+  the model's issue "the run since the anchor may pass its end".
+
+Ask 7 (the port's @T delay when T is past): no wrap. barrel.ml's AT guard
+takes d = T - w - 3 signed; d <= 0 saturates to 1 and flags late, d >= 4096
+to 4095 with late, a busy port queues it with late; e2e counts late as a
+fault. The compiler never issues a late AT: the exact path checks the
+time before its SETT (TIME/SUB/B N), the late path waits for the port to
+be idle and sets T = now + D0 (D0 = 96 covers the ops to the AT).
+
+e2e (test_ext, r4): PASS hold_from100, wait_from100, wait_from (x2),
+hold_from (x2), answer/answerer (x2), window_rx (x3), on_edge/erx (x2),
+slots/anchored (x2), min_gap_q, min_gap (1 of 2). FAIL as on r4-lang or
+by design: hold_from's jitter case, answer/asker and on_edge/etx (first
+change > 64 cycles: their plain send's start latency), slots/fixed (the
+drift the bench shows), min_gap's counter read (a var promoted in a
+forever loop is written back only at DONE). trace.ml (lx-timing block):
+when the reference ends with an instance busy, the RTL's pin changes
+after its last cycle are not compared (the RTL runs ~200 cycles on while
+its host finishes).
+
+Also: the v1 model now counts a transfer's PCFG words (+3 when its config
+is not known); this raises checker word estimates only (boards' images
+unchanged).
+
+Open:
+- Rule 1 comes from the IR model in both compiler and checker (the
+  compiler does not measure its own code), so a compiler change that adds
+  ops inside an anchored run must be matched in the model by hand.
+- The exact @T path assumes the port idle at the AT (the transfer before
+  done); not statically bounded, the late flag would show it (a fault).
+- The theirs window opens ~1 op late (CLR after the WAIT on T): a start
+  in that op is still seen (fired is a latch), one before a + lo too.
+- Rule 3's "an edge wait in a loop without ~min_gap" is not an error yet.
+- e2e start-latency FAILs on the asker/etx sides (first change > 64
+  cycles; the same on r4-lang without this work); hold_from's jitter case
+  and slots' "fixed" variant fail by design (they show the problem).

@@ -105,6 +105,7 @@ let check_all (boards : (string * Protodsl.Ir.program) list) =
                 Printf.printf "%-14s %-20s %8s %8s %6s | %6d %6d | %d/%d/%d/%d : %d/%d/%d/%d\n" board ci.name (so ci.slots_a) (so (need ks)) (so real.slots) ci.a_words b.b_words
                   r.ports r.watches r.sflags r.ons b.b_ports b.b_watches b.b_sflags b.b_ons;
               rows := (board, ci.name, real) :: !rows;
+              let need ks = match need ks with Some s when b.b_aslots <= 8 -> Some (max s b.b_aslots) | _ -> None (* lx-timing *) in
               if k9 (need ks) < k9 ci.slots_a then fail "%s: slots: checker %s < compiler %s" name (so (need ks)) (so ci.slots_a);
               if b.b_words < ci.a_words then fail "%s: program words: checker %d < compiler %d" name b.b_words ci.a_words;
               if b.b_ports < r.ports then fail "%s: ports: checker %d < compiler %d" name b.b_ports r.ports;

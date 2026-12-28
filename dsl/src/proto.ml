@@ -3812,6 +3812,7 @@ module Barrel = struct
           | _ -> None)
         (Some 1) xs
     in
+    let slots = match slots with Some s when b.b_aslots <= 8 -> Some (max s b.b_aslots) | _ -> None (* lx-timing *) in
     let over what n limit = if n > limit then [ Printf.sprintf "process %s: %d %s; a thread has %d" p.p_name n what limit ] else [] in
     let problems =
       List.filter_map (fun (x : xfer) -> Option.map (fun m -> "process " ^ p.p_name ^ ": " ^ m) x.problem) xs
