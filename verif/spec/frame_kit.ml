@@ -148,6 +148,7 @@ let paths (s : subject) : path list * string list (* not covered *) =
           | E.At_state _ -> Some (Again "state")
           | E.Bound m -> not_covered := ("bound: " ^ m) :: !not_covered; None
           | E.Unsup m -> not_covered := ("unsupported: " ^ m) :: !not_covered; None
+          | E.At_loop _ -> not_covered := "a loop cut" :: !not_covered; None
         in
         Option.map (fun ending -> { pc = p.p_pc; toks = tokens nm p.p_evs; ending; vars = List.filter_map (fun (n, id) -> Option.map (fun v -> (n, v)) (E.IM.find_opt id p.p_vars)) var_ids }) ending)
       ps

@@ -456,8 +456,11 @@ module Solver = struct
 
   let create ?(name = default ()) ?(log = false) () =
     let exe, argv = command name in
-    let i_r, i_w = Unix.pipe () and o_r, o_w = Unix.pipe () in
-    let _pid = Unix.create_process exe argv i_r o_w Unix.stderr in
+    (* close-on-exec: a solver must not hold another's pipe (or its own
+       stdin's write end), or it outlives this process *)
+    let i_r, i_w = Unix.pipe ~cloexec:true () and o_r, o_w = Unix.pipe ~cloexec:true () in
+    let pid = Unix.create_process exe argv i_r o_w Unix.stderr in
+    at_exit (fun () -> try Unix.kill pid Sys.sigkill with _ -> ());
     Unix.close i_r;
     Unix.close o_w;
     let s =

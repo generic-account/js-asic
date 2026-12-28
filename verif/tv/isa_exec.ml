@@ -100,8 +100,9 @@ let set_port st p x = { st with ports = IM.add p x st.ports }
 let setr st rd v = let r = Array.copy st.r in r.(rd) <- v; { st with r }
 
 let emit (st : st) e : st =
+  let adv = E.advances st.evs e in
   let st = { st with evs = e :: st.evs } in
-  if E.timed e then { st with run = st.run + 1; samples = SM.empty } else st
+  if adv then { st with run = st.run + 1; samples = SM.empty } else st
 
 let input st stream width =
   let k = Option.value ~default:0 (SM.find_opt stream st.pos) in
@@ -428,7 +429,7 @@ let step env st : (st, fin) Either.t list =
         let st = emit st (E.Wait (Printf.sprintf "cond%d" k, true)) in
         let v, st = junk st "stamp" 16 in
         ok { (setr st r v) with fl = { st.fl with p = S.fls } }
-  | Time { rd } -> let v, st = junk st "time" 16 in ok (setr st rd v)
+  | Time { rd } -> ok (setr st rd (S.var (st.ns ^ Printf.sprintf "time@%d" st.run) 16))
   | Sett _ | Addt _ -> ok st
   | Rdp { rd; p } ->
       let v, st = sample st (Printf.sprintf "pin%d" (pin_id env p)) in
