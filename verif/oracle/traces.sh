@@ -5,7 +5,7 @@
 # can run on a burst worker (the RTL's traces are slow):
 #   burst run --backend gce -- bash -c '. burst/env.sh && verif/oracle/traces.sh rtl $BURST_OUT "uart_tx:40 ..."'
 # then, here: run.py --target rtl --out OUT --no-capture --no-gen.
-#   traces.sh TARGET OUT "SCEN:N ..." [TEST ...]   (no TEST: every board test)
+#   traces.sh TARGET OUT "SCEN:N ..." [TEST ...]   (no TEST: every board test); NO_TESTS=1: none
 set -uo pipefail
 target=$1 out=$2 scens=$3
 shift 3
@@ -18,7 +18,7 @@ export E2E_MAX_CYCLES=${E2E_MAX_CYCLES:-20000000}
 jobs=${JOBS:-$(nproc)}
 mkdir -p "$out/$target/capture"
 tests=("$@")
-[ ${#tests[@]} -gt 0 ] || mapfile -t tests < <("$exe" list | awk '$1=="test"{print $2}')
+[ ${#tests[@]} -gt 0 ] || [ -n "${NO_TESTS:-}" ] || mapfile -t tests < <("$exe" list | awk '$1=="test"{print $2}')
 {
   for t in "${tests[@]}"; do echo "capture $out/$target/capture $t"; done
   for sn in $scens; do
