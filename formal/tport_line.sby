@@ -1,0 +1,16 @@
+# Properties of hw/src/tport.ml with the line features (section 9; module Line of hw/src/tport_props.ml).
+# tport_line_props.v and harness_tport_line.sv are written by hw/bin/gen.ml (make gen).
+[options]
+mode prove
+
+[engines]
+smtbmc bitwuzla
+
+[script]
+read -formal tport_line_props.v
+read -formal harness_tport_line.sv
+prep -top harness_tport_line
+
+[files]
+tport_line_props.v
+harness_tport_line.sv
