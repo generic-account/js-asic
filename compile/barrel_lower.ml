@@ -1727,6 +1727,7 @@ type frame = {
   nrzi : int option; (* level register *)
   mutable last_out : bool;
   mutable lost : int option; (* the lost-arbitration handler label *)
+  (* r4-B *) mutable lost2 : (int * int * node) list; (* a later word's handler: label, its first word's bits, the region's first item (dropped there) *) (* /r4-B *)
   mutable stuff : (int * bool option) option; (* the stuffed region's after, value *)
   mutable preclk : int; (* released clocks already sent and captured, ahead of a branch (items) *)
   mutable hunted : int; (* the port's hunt word (bits), the first read's first bits *)
@@ -2976,6 +2977,58 @@ and drain_checked st fr =
          not drained *)
       issue st "a monitored or arbitration region whose last word is not found (a stuffed frame's): its end does not wait for the readback, so a difference in its last bits reaches the next armed ~on of the port, if any"
 
+(* r4-B (TV bug B): an arbitration region of two words (i2c's address
+   byte: 7 bits, then R/W). After a loss the port goes on with the lost
+   word as a repeating RX word and drops the pending one, so the handler's
+   first read is the lost word's: the first word's (the handler [l]) or the
+   second's. Both words become keep words; an IN takes the first word's
+   readback and re-arms the ~on to a second handler, which reads the frame
+   from the second word on (the first's bits as sent: no loss in them). The
+   re-arm is due before the second word's first read: two ops after the
+   first word's end (its IN, the ON), at the thread's slot rate, inside
+   the second word's first phase (i2c: t_hold + t_low). Regions of other
+   shapes keep the one handler (a loss in a later word is read as the
+   first's). *)
+and arb_split st fr l e over =
+  let port = fr.port in
+  let rec scan acc = function
+    | C.Op (On { target; _ }) :: _ when target = l -> Some acc
+    | C.Op (Out { p; f; n = N k; _ } as o) :: rest when p = port && f.arb && not f.seg -> scan ((o, k) :: acc) rest
+    | C.Op (Out { p; _ } | In { p; _ } | At { p } | Drv { p; _ } | Pcfg { p; _ } | Pabort { p } | Outc { p; _ } | Inc { p; _ } | Pstat { p; _ } | Rdp { p; _ }) :: _
+      when p = port -> None
+    | C.Op o :: rest when (not (B.jumps o)) && (match o with Call _ | Ret | Done | Fail _ | On _ | Off _ -> false | _ -> true) -> scan acc rest
+    | _ -> None
+  in
+  let width = function Field { x; bits = None; into = None } -> Some x.width | _ -> None in
+  match (scan [] st.c.rev, over) with
+  | Some [ (w0, n0); (w1, n1) ], first :: _ :: _ when width first = Some n0 && fr.cport = None ->
+      let keep_ (o : B.op) = match o with Out x -> B.Out { x with f = { x.f with keep = true } } | o -> o in
+      st.c.rev <-
+        List.map
+          (function
+            | C.Op o0 when o0 == w0 || o0 == w1 ->
+                let o1 = keep_ o0 in
+                st.timed_ops <- o1 :: st.timed_ops;
+                st.attr <- (o1, (match List.assq_opt o0 st.attr with Some c -> c | None -> st.cat)) :: st.attr;
+                C.Op o1
+            | c -> c)
+          st.c.rev;
+      let l1 = label st in
+      fr.lost2 <- (l1, n1, first) :: fr.lost2;
+      let r = alloc st in
+      emit st (In { r; p = port; n = N n0; al = al fr });
+      event_ev st Ev_rd n0;
+      let on = B.On { entry = min 3 e; src = B.src_port port 2; target = l1 } in
+      st.drain_ins <- on :: st.drain_ins;
+      emit st on;
+      let i = B.In { r; p = port; n = N n1; al = al fr } in
+      st.drain_ins <- i :: st.drain_ins;
+      emit st i;
+      event_ev st Ev_rd n1;
+      release st r
+  | _ -> ()
+(* /r4-B *)
+
 and item1 st fr ~sending (n : node) =
   let c =
     match n with
@@ -3382,6 +3435,7 @@ and item1 st fr ~sending (n : node) =
         items st fr ~sending over;
         flush_pending st fr;
         soft_switch st fr (fun () -> fr.arb <- a);
+        arb_split st fr l e over (* r4-B *);
         drain_checked st fr;
         emit st (Off { mask = 1 lsl min 3 e });
         st.ons <- st.ons - 1)
@@ -4740,7 +4794,7 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
       in
       let fr =
         { line; port; recv; lsb = line.bit_order = Lsb_first; mon = false; arb = false; oe = not recv; crcs = []; pars = []; pending = []; pend_skip = 0; soft = None;
-          soft_regs = []; chars = None; char_bits = []; nrzi; last_out = false; lost = None; stuff = None; preclk = 0; hunted = 0; cport; ckr;
+          soft_regs = []; chars = None; char_bits = []; nrzi; last_out = false; lost = None; lost2 = []; stuff = None; preclk = 0; hunted = 0; cport; ckr;
           rxn = (if recv && (continuing <> None || armed_here (* r3-a *)) then List.assoc_opt port st.rxq else None); keep = false; seg0 = 0 (* r3-de *) }
       in
       (match hunt_ with Some h when recv && continuing = None -> if hw_hunt then hunt_hw st fr h ~p ~next_read:(next_read_after its h.pattern.width) else hunt st fr h | _ -> ());
@@ -4800,15 +4854,29 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
             go None st.c.rev
           in
           (* /r3-c *)
-          let fr2 = { fr with recv = true; oe = false; mon = false; arb = false; pending = []; pend_skip = 0; soft = None; chars = None; char_bits = []; crcs = []; pars = []; lost = None; rxn = first_n } in
-          let rec as_recv = function
-            | Arbitration { won; over } -> Arbitration { won; over = List.map as_recv over }
-            | Stream s -> Stream { s with words = s.words }
-            | n -> n
+          let handler first_n drop =
+            let fr2 = { fr with recv = true; oe = false; mon = false; arb = false; pending = []; pend_skip = 0; soft = None; chars = None; char_bits = []; crcs = []; pars = []; lost = None; lost2 = []; rxn = first_n } in
+            let rec as_recv = function
+              | Arbitration { won; over } ->
+                  (* r4-B: from the region's second word: its first item's bits as sent *)
+                  let over = match (drop, over) with Some d, x :: rest when x == d -> rest | _ -> over in
+                  Arbitration { won; over = List.map as_recv over }
+              | Stream s -> Stream { s with words = s.words }
+              | n -> n
+            in
+            in_sub st (fun () -> with_cat st "lost arbitration (the frame again as a receive)" (fun () -> items st fr2 ~sending:false (List.map as_recv its)));
+            flush_skip st fr2;
+            emit st (Pabort { p = port })
           in
-          in_sub st (fun () -> with_cat st "lost arbitration (the frame again as a receive)" (fun () -> items st fr2 ~sending:false (List.map as_recv its)));
-          flush_skip st fr2;
-          emit st (Pabort { p = port });
+          handler first_n None;
+          (* r4-B: the handlers of a loss in a later word *)
+          List.iter
+            (fun (l1, n1, first) ->
+              emit st (Jmp { target = after });
+              place st l1;
+              handler (Some n1) (Some first))
+            fr.lost2;
+          (* /r4-B *)
           st.acc <- save;
           st.cur <- cur;
           place st after
@@ -4832,6 +4900,7 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
              port would underrun after it, and the sticky flag would set
              off a handler still armed) *)
           | (C.Op (In _ as o) as c) :: rest when List.memq o st.drain_ins -> Option.map (fun r -> c :: r) (mark rest)
+          | (C.Op (On _ as o) as c) :: rest when List.memq o st.drain_ins -> Option.map (fun r -> c :: r) (mark rest) (* r4-B *)
           (* r3-a: the send's reads of its own words (keep): the last OUT
              before them may be the last; else a held level (DRV) would
              take the item ahead from the next send's first item *)
@@ -4940,7 +5009,7 @@ and pulses_transfer st line ~recv ~continuing zero one read its =
   configure st pn { mode; pa; pb; ext };
   let fr =
     { line; port = pn; recv; lsb = line.bit_order = Lsb_first; mon = false; arb = false; oe = not recv; crcs = []; pars = []; pending = []; pend_skip = 0; soft = None;
-      soft_regs = []; chars = None; char_bits = []; nrzi = None; last_out = false; lost = None; stuff = None; preclk = 0; hunted = 0; cport = None; ckr = 0;
+      soft_regs = []; chars = None; char_bits = []; nrzi = None; last_out = false; lost = None; lost2 = []; stuff = None; preclk = 0; hunted = 0; cport = None; ckr = 0;
       rxn = (if recv && continuing then List.assoc_opt pn st.rxq else None); keep = false; seg0 = 0 (* r3-de *) }
   in
   if recv then rx_item st fr 1;
