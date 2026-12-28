@@ -1524,6 +1524,23 @@ let transfer st (line : line) ~recv (hunt : hunt option) (its : node list) =
                 op st 1;
                 event ~rx:true st In 16;
                 op st 10);
+            (* r4-slots: the compiler then reads the frame a bit a read with
+               the hunt's item (IN, INS, a clock word on our clock without
+               clock-out), and decodes NRZI and sends clocks in the hunt:
+               program words only *)
+            (let rec bits l =
+               List.fold_left
+                 (fun a (n : node) ->
+                   a
+                   + match n with
+                     | Field { x; _ } -> x.width
+                     | Reserved e | Expect (e, _) -> e.width
+                     | Crc { over; _ } | Monitored { over; _ } -> bits over
+                     | Branch (_, a, b) -> bits a + bits b
+                     | _ -> 0)
+                 0 l
+             in
+             st.words <- st.words + (3 * bits its) + 8);
             if h.within <> None then (
               handler st h.else_;
               op st 1;
