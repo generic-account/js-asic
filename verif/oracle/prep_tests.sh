@@ -7,6 +7,7 @@
 set -euo pipefail
 d=$1
 for f in $d/protos.ml $d/t_*.ml $d/harness.ml; do
+  case $f in *.pp.ml) continue;; esac  # dune's preprocessed copies, when DIR is built
   b=$(basename $f); [ $b = harness.ml ] && b=harness0.ml
   sed -e '/^open Protointerp$/d' -e 's/Protointerp\.Interp/Interp/g' $f > $b
 done
