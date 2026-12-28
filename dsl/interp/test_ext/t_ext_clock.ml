@@ -84,6 +84,11 @@ module P = struct
   let%transaction host_send = request ~preload:true
   let%transaction host_send_late = request ~preload:false
   let%process ps2_host = [ host_send; host_send_late ]
+  (* the preloaded send alone (the RTL: the request's hold above is v1's
+     ADDT now+, ~20 cycles long on a 1-thread barrel, outside kclk's
+     5-cycle edge tolerance); the device starts clocking on the start bit *)
+  let%transaction host_send_pre = [ send (ps2 ~preload:true) [ reserved gnd; field byte; reserved vdd ] ]
+  let%process ps2_host_pre = [ host_send_pre ]
 
   (* ---- field ~order ---- *)
   let%pin otx = output and orx = input
@@ -315,6 +320,26 @@ let ps2 () =
   check "no preload: no start bit" (!c0' = None);
   check_eq "no preload: still waiting" show_status I.Busy (I.status c2 "ps2_host")
 
+(* ~preload alone (the RTL: e2e/test_ext; ps2_host's second transaction
+   waits forever by design) *)
+let ps2_pre () =
+  print_endline "clocked_by ~preload: a PS/2-like host, the preloaded send alone";
+  let a = program "ps2p" [ place P.ps2_host_pre P.[ kclk => uio 0; kdat => uio 1 ] ] in
+  let bn = bench [ a ] [ ("kclk", [ (0, uio 0) ]); ("kdat", [ (0, uio 1) ]) ] in
+  let c = chip bn 0 in
+  let c0 = ref None in
+  drive bn "kclk" (ps2_device bn c0);
+  I.write c "ps2_host_pre" "byte" (bits 8 0x5A);
+  I.start c "ps2_host_pre" "host_send_pre";
+  run bn 600;
+  let s = Option.value !c0 ~default:0 in
+  let got = List.init 9 (fun k -> level_at bn "kdat" (s + 30 + (40 * k))) in
+  check "device saw the start bit" (!c0 <> None);
+  check_eq "bits read (0x5A LSB first, stop)" show_ints
+    (List.map Bool.to_int (List.init 8 (fun i -> (0x5A lsr i) land 1 = 1) @ [ true ]))
+    (List.map Bool.to_int got);
+  check_eq "host done" show_status I.Done (I.status c "ps2_host_pre")
+
 (* ---------------- field ~order ----------------
 
    a8 = 0x01 sent LSB first on an MSB-first line, then b8 = 0x80: the wire
@@ -431,5 +456,5 @@ let smbus () =
   check_eq "~release_at_edge: at the next fall" show_edges [ (340, true); (343, false); (383, true) ] (one "ack_at_edge")
 
 let tests : (string * (unit -> unit)) list =
-  [ ("strobe_read", strobe_read); ("strobe_read_rtl", strobe_read_rtl); ("park", park_test); ("park_period", park_period); ("park_period40", park_period40); ("ddr", ddr); ("ps2_preload", ps2);
+  [ ("strobe_read", strobe_read); ("strobe_read_rtl", strobe_read_rtl); ("park", park_test); ("park_period", park_period); ("park_period40", park_period40); ("ddr", ddr); ("ps2_preload", ps2); ("ps2_pre", ps2_pre);
     ("field_order", order); ("field_order_rtl", order_rtl); ("rs485_de", rs485); ("rs485_de_lead", rs485_lead); ("release_at_edge", smbus) ]

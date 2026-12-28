@@ -55,7 +55,45 @@ let lx_alpha : string list = []
 let lx_data : string list = []
 let lx_clock : string list = [ "field ~order"; "line ~de"; "Timing.clocked_by ~release_at_edge"; "Timing.clocked ~read"; "park" ]
 let lowered_exts = lx_timing @ lx_alpha @ lx_data @ lx_clock
-let unlowered (p : process) = List.filter (fun e -> not (List.exists (fun pre -> String.starts_with ~prefix:pre e) lowered_exts)) (Ir.extensions p)
+
+(* lx-clock: Timing.clocked_by ~preload, for the barrel only (the checker's
+   [build] and Barrel_lower.lower both take the process through this; the
+   interpreter keeps the original). A fresh send whose first item is a
+   1-bit constant becomes: drive that bit on tx, wait for the clock's first
+   change edge, then the rest as a plain clocked_by send. On the barrel a
+   fresh ck-mode TX word drives its first bit at once and changes at the
+   change edge after a read, so the rest's first bit is on the pin from the
+   change edge on and its next change is the next change edge, as
+   ~preload's second bit and on. Anything else keeps ~preload (refused,
+   lx_clock_hw). *)
+let lx_preload (p : process) =
+  let rewrite prev = function
+    | Send (({ timing = Clocked_by ({ preload = true; sample = (Rise | Fall) as sample; clock; _ } as c); tx = Some q; _ } as ln), Reserved { e = Const b; width = 1 } :: rest)
+      when rest <> [] && (match prev with Some (Send _ | Receive _ | Timed _) -> false | _ -> true) ->
+        let lv = if b = "1" then (if q.kind = Open_drain then Released else High) else Low in
+        let edge = { e = (if sample = Rise then Falls clock else Rises clock); width = 1 } in
+        Some [ Drive (q, lv); Wait (edge, None, None, []); Send ({ ln with timing = Clocked_by { c with preload = false } }, rest) ]
+    | _ -> None
+  in
+  let rec steps prev = function
+    | [] -> []
+    | n :: tl -> (match rewrite prev n with Some l -> l | None -> [ n ]) @ steps (Some n) tl
+  in
+  { p with transactions = List.map (fun (t : transaction) -> { t with body = steps None t.body }) p.transactions }
+(* /lx-clock *)
+
+let unlowered (p : process) = List.filter (fun e -> not (List.exists (fun pre -> String.starts_with ~prefix:pre e) lowered_exts)) (Ir.extensions (lx_preload p) (* lx-clock *))
+
+(* lx-clock: constructs the barrel refuses for lack of hardware, with the
+   ask (docs/studies/lang-ext-clock.md, "Lowered (r4)"); [lx_why e] is
+   the name the gate messages show *)
+let lx_clock_hw =
+  [ ( "Timing.clocked_by ~preload",
+      "lowered only for a fresh send on a Rise/Fall line whose first item is a 1-bit constant (lx_preload); else needs hardware: tport ck mode takes a fresh TX word's first change at the change edge after a read, so a first bit from a field cannot be followed by a change at the first change edge; ask: a preload mode bit (Pm bit 13 is free) that starts a TX word in ph_cw, ~1 flop + 2 muxes" );
+    ( "~sample:Both",
+      "needs hardware on their clock: tport ck reads on one edge and changes on the next, so with erise|efall it moves a bit per two edges; ask: in ck mode with both edges, E_read and E_change on every edge (change at edge + a), a few gates in the edge logic, no flop; on our clock: not lowered (r4)" ) ]
+let lx_why e = match List.assoc_opt e lx_clock_hw with Some why -> e ^ " (" ^ why ^ ")" | None -> e
+(* /lx-clock *)
 
 exception Lx_unmodelled of string
 let lx_refuse what = raise (Lx_unmodelled ("Barrel_model: " ^ what ^ " is not modelled yet (lang-ext)"))
@@ -2428,6 +2466,7 @@ let shared_conds (threads : ((int -> string) * centry list) list) =
   (List.length !all, List.length (List.filter snd !all))
 
 let build name (p : process) =
+  let p = lx_preload p (* lx-clock *) in
   let st =
     { acc = 0; words = 0; cur = None; last = None; xfers = []; softs = []; pending = []; cn = Cond_net.create (); ons = 0; max_ons = 0; ports = []; clocks = [];
       issues = []; name; dec = false; got = []; unpaired = unpaired_channels p; pend = []; jedges = []; known = []; pinned_rt = []; armed_pins = [] (* r3-a *); labels = 0; jstates = []; conf_words = [] (* lx-clock *) }

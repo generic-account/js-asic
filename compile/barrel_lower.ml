@@ -6043,9 +6043,10 @@ let candidates (inst : instance) = List.concat_map (fun (id, w, n) -> List.init 
 (* [chosen]: the var words promoted (to r7, r6, ...); default: the
    [promote] most used *)
 let lower ?chosen ?(promote = 0) (inst : instance) =
+  let inst = { inst with process = Protodsl.Barrel_model.lx_preload inst.process } (* lx-clock: ~preload *) in
   (match Protodsl.Barrel_model.unlowered inst.process with
   | [] -> ()
-  | l -> unsupported "barrel: not lowered yet (docs/studies/lang-ext.md): %s" (String.concat ", " l));
+  | l -> unsupported "barrel: not lowered yet (docs/studies/lang-ext.md): %s" (String.concat ", " (List.map Protodsl.Barrel_model.lx_why l)) (* lx-clock: lx_why *));
   let homes = Hashtbl.create 32 in
   let chosen = match chosen with Some c -> c | None -> List.filteri (fun i _ -> i < promote) (candidates inst) in
   let regs = List.mapi (fun i (id, k, _) -> Hashtbl.replace homes (id, k) (Hreg (7 - i)); 7 - i) chosen in
