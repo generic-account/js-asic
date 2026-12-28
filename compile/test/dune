@@ -20,5 +20,6 @@
 
 (rule
  (alias runtest)
+ (deps %{project_root}/docs/flow.md)
  (action
   (run ./test_single.exe)))

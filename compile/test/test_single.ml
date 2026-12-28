@@ -25,4 +25,19 @@ let () =
   check "tport ticks" (List.for_all (fun (x8, u) -> J.Cond.tick_unit ~tick:t x8 = u) R.ticks && List.length R.ticks = 3);
   check "tport phase_max" (R.phase_max = (1 lsl J.Tport.default.w) - 1)
 
+(* docs/flow.md's interface table states each version: it must be the code's *)
+let () =
+  let doc = In_channel.with_open_text "../../docs/flow.md" In_channel.input_all in
+  List.iter
+    (fun (m, v) ->
+      let key = Printf.sprintf "`%s.version` %d" m v in
+      let found = ref false in
+      String.split_on_char '\n' doc
+      |> List.iter (fun l ->
+             let rec scan i = i + String.length key <= String.length l && (String.sub l i (String.length key) = key || scan (i + 1)) in
+             if scan 0 then found := true);
+      check (Printf.sprintf "docs/flow.md states %s" key) !found)
+    [ ("Ir", Protodsl.Ir.version); ("Bisa", J.Bisa.version); ("Tport", J.Tport.version); ("Cond", J.Cond.version);
+      ("Bhost", J.Bhost.version); ("Trace", Protodsl.Trace.version) ]
+
 let () = if !fails = 0 then print_endline "test_single: ok" else (Printf.printf "test_single: %d failures\n" !fails; exit 1)

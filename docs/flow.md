@@ -58,6 +58,7 @@ version; readers reject a version they do not know.
 | IR | `dsl/src/ir.ml` | `Ir.version` 1 | interpreter, checker, both compilers, image builder, trace tolerances |
 | ISA encoding (A, B) | `hw/src/bisa.ml` | `Bisa.version` 4 (ISA A rev 2 + undefined-opcode fault + the condition unit; SFLG's opcode 45 undefined; 4: an RX OUT with keep reads its register, the hunt pattern: a RAW, no encoding change) | compiler (`compile/barrel_*`), image, ISA interpreter (`compile/barrel_check.ml`), the RTL decoder (`hw/src/bdecode.ml`) |
 | port interface | `hw/src/tport.ml` (spec §1-6) | `Tport.version` 2 (late, x8 tick) | barrel.ml's W stage, bchip, the compiler's port model |
+| condition unit | `hw/src/cond.ml` | `Cond.version` 3 (the counters' tick select, restarted prescaler) | bchip, the compiler's cond net (`dsl/src/cond_net.ml`), TV |
 | program image + host protocol | `hw/src/bhost.ml` | `Bhost.version` 6 (shared clocks, first start, cond records, cond tick select, go clears the cond counts, the boot leaves thread 0 idle) | image builder (writer), e2e (reader, host), a board host driver |
 | trace format + comparator | `dsl/src/trace.ml` | `Trace.version` 1 | e2e (interpreter and RTL sides), `compile/barrel_trace.ml` (ISA interpreter, untimed) |
 

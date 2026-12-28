@@ -258,8 +258,9 @@ ports, for the area numbers without them.
 
 ## ISA
 
-ISA A rev 2 (`Bisa.version` 2, `Tport.version` 2 since the freeze:
-undefined opcodes fault, AT guard and flag late, tick select x8), in bisa.ml's top comment (formats, opcodes, the port-op
+ISA A rev 2 (versions: docs/flow.md's interface table, the one place
+they are written down; since the freeze: undefined opcodes fault, AT
+guard and flag late, tick select x8), in bisa.ml's top comment (formats, opcodes, the port-op
 mapping above). bdecode.ml builds `Ctl` from `Bisa.F` field positions and
 `Bisa.op_*` codes, so there is no second encoding. The bisa round trip in
 test_barrel covers all 90 forms. A 64-bit two-op word (ISA B) would need

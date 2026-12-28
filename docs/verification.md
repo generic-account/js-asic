@@ -210,7 +210,7 @@ IR semantics (Irsem, where the DSL leaves room):
   layer's (the port's late / under flags), not TV's. Streams sent with
   POP? (wider words, CRC, chars) keep the 0s rule and TV checks it.
 
-ISA port model (isa_exec.ml, Bisa 3 / tport rev 2):
+ISA port model (isa_exec.ml; versions in docs/flow.md's interface table):
 
 - An OUT / OUTC / AT / DRV is an item. Its bits are slots in wire order
   (msb: the register's high bits first); an RX word (no tx) reads the
