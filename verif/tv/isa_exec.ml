@@ -482,7 +482,7 @@ let step env st : (st, fin) Either.t list =
       (* a chain of chunks of one wait (a long timer): a firing in a later
          chunk is the first chunk's (norm merges them) *)
       let chained k = match st.evs with E.Wait (k', false) :: _ when k' = k -> true | _ -> false in
-      let rxv s = s >= 32 && s < 32 + B.ports in
+      let rxv s = match B.decode_src s with S_rxv _ -> true | _ -> false in
       if rxv src0 && src1 = none then [ Either.Left st ] (* a word: the IN after it takes it *)
       else if rxv src0 then
         (* a word, or the condition first (a stream ~until: then out) *)
