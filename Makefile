@@ -82,3 +82,15 @@ prove:
 prove-hand:
 	python3 verif/handbuild.py jsc tv spec
 	$(call prove_run,_build/hand,_build/hand/tv.exe,_build/hand/spec.exe)
+
+# gates vs RTL (verif/eqy/README.md): eqy per block (hw/bin/barrel_blocks)
+# and for the chip top, each against its LibreLane-style synthesis
+# (verif/eqy/synth.sh), plus the pad synchroniser check. NETLIST=<a
+# LibreLane runs/*/final/nl/*.nl.v or final/pnl/*.pnl.v>: the top only,
+# against that netlist. MUTANT=1: also the one-gate mutant (must fail).
+# EQY_BLOCKS picks blocks (none: top only). Results: $(EQY_OUT)/results.txt.
+EQY_OUT ?= _eqy
+.PHONY: eqy
+eqy:
+	dune build hw/bin/gen.exe hw/bin/barrel_blocks.exe
+	BLOCKS="$(EQY_BLOCKS)" MUTANT=$(MUTANT) verif/eqy/all.sh $(EQY_OUT) $(NETLIST)
