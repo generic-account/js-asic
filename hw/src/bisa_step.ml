@@ -2,7 +2,7 @@
    barrel's bus: the reference the RTL is proven against per instruction
    (barrel_isa_props.ml, formal/barrel_isa.sby, docs/verification.md
    layer 1). The data semantics (ALU, cc, CRC, event sources) are
-   Bisa_spec's, the one copy; this file adds the decode (Bisa.F's fields,
+   Bisa_sem's, the one copy; this file adds the decode (Bisa.F's fields,
    Bisa's opcodes) and what each op does to the thread and asks of the
    outside: the data SRAM, the channels (bchan's request / t_ok), the
    ports (tport.ml section 2's bus) and the condition unit (cond.ml
@@ -33,7 +33,7 @@ module B = Bisa
 
 module Make (C : Comb.S) = struct
   open C
-  module D = Bisa_spec.Make (C)
+  module D = Bisa_sem.Make (C)
 
   type flags = D.flags =
     { z : t
@@ -99,7 +99,7 @@ module Make (C : Comb.S) = struct
   let event e = concat_lsb (List.map e.pflags ~f:(fun f -> f <>:. 0))
 
   let source e src =
-    D.source ~txr:e.txr ~rxv:e.rxv ~event:(event e) ~pin_low:e.pin_low ~data:e.data ~room:e.room ~level:e.level
+    D.event_src ~txr:e.txr ~rxv:e.rxv ~event:(event e) ~pin_low:e.pin_low ~data:e.data ~room:e.room ~level:e.level
       ~fired:e.fired ~treached:e.treached src
   ;;
 
@@ -142,6 +142,7 @@ module Make (C : Comb.S) = struct
     ; p_fmask : t
     ; p_wd : t
     ; p_wd_care : t
+    ; p_wdmask : t (* the bits of wd the port reads (an item: the low n) *)
     ; p_rd : t
     ; outc : t (* the word is the popped one: OUTC *)
     ; outc_mine : t
@@ -163,7 +164,7 @@ module Make (C : Comb.S) = struct
   let onehot5 p = sel_bottom (binary_to_onehot p) nports
 
   (* the low n bits of v reversed (n 5 bits, 1..16) *)
-  let brev_n v n = (D.alu BREV ~rd:v ~a:v ~b:v ~aux:(uresize (n -:. 1) 16) { z = gnd; c = gnd; n = gnd; p = gnd } |> fst |> Option.value_exn)
+  let brev_n v n = D.out_word ~msb:vdd ~n v
 
   (* [encodable w]: the words the spec covers (see the top) *)
   let encodable w =
@@ -208,7 +209,7 @@ module Make (C : Comb.S) = struct
     ; mem_din = m a.mem_din b.mem_din; ch_push = m a.ch_push b.ch_push; ch_pop = m a.ch_pop b.ch_pop; ch_sel = m a.ch_sel b.ch_sel
     ; c_rd = m a.c_rd b.c_rd; c_rsel = m a.c_rsel b.c_rsel; c_rcnt = m a.c_rcnt b.c_rcnt; p_cmd = m a.p_cmd b.p_cmd
     ; p_port = m a.p_port b.p_port; p_op = m a.p_op b.p_op; p_f = m a.p_f b.p_f; p_fmask = m a.p_fmask b.p_fmask
-    ; p_wd = m a.p_wd b.p_wd; p_wd_care = m a.p_wd_care b.p_wd_care; p_rd = m a.p_rd b.p_rd; outc = m a.outc b.outc
+    ; p_wd = m a.p_wd b.p_wd; p_wd_care = m a.p_wd_care b.p_wd_care; p_wdmask = m a.p_wdmask b.p_wdmask; p_rd = m a.p_rd b.p_rd; outc = m a.outc b.outc
     ; outc_mine = m a.outc_mine b.outc_mine; msb_n = m a.msb_n b.msb_n; at = m a.at b.at; c_cmd = m a.c_cmd b.c_cmd
     ; c_op = m a.c_op b.c_op; c_k = m a.c_k b.c_k; c_fld = m a.c_fld b.c_fld; c_fld_care = m a.c_fld_care b.c_fld_care
     ; c_wd = m a.c_wd b.c_wd; addr = m a.addr b.addr; tt_x = m a.tt_x b.tt_x; stash_take = m a.stash_take b.stash_take }
@@ -249,7 +250,7 @@ module Make (C : Comb.S) = struct
       { blocked = gnd; item = gnd; next_pc = pc1; st' = { st with stash_v = gnd }; ld = gnd; ld_rd = rd; nowait_empty = gnd
       ; mem_ren = gnd; mem_wen = gnd; mem_addr = zero 10; mem_din = zero 16; ch_push = gnd; ch_pop = gnd; ch_sel = zero 3
       ; c_rd = gnd; c_rsel = zero 3; c_rcnt = gnd; p_cmd = gnd; p_port = port; p_op = zero 2; p_f = zero fw; p_fmask = ones fw
-      ; p_wd = zero 16; p_wd_care = gnd; p_rd = zero nports; outc = gnd; outc_mine = gnd; msb_n = zero 5; at = gnd
+      ; p_wd = zero 16; p_wd_care = gnd; p_wdmask = ones 16; p_rd = zero nports; outc = gnd; outc_mine = gnd; msb_n = zero 5; at = gnd
       ; c_cmd = gnd; c_op = zero 2; c_k = ck; c_fld = zero 3; c_fld_care = gnd; c_wd = zero 16; addr; tt_x = st.tt
       ; stash_take = gnd }
     in
@@ -261,11 +262,7 @@ module Make (C : Comb.S) = struct
     in
     (* the count of OUT / IN: n field, or (nr) rs's register: 1..16 *)
     let count ~nr = mux2 nr (uresize (sel_bottom (reg rs) 4 -:. 1) 5 +:. 1) (uresize pn 5 +:. 1) in
-    (* IN's q: the first bit at q[16-n]: lsb q >> (16 - n); msb the n bits
-       MSB first, i.e. reverse(q) masked; raw q *)
-    let align al_raw al_msb n qv =
-      mux2 al_raw qv (mux2 al_msb (reverse qv &: D.mask n) (log_shift srl qv (sel_bottom (of_int ~width:5 16 -: n) 4)))
-    in
+    let align al_raw al_msb n qv = D.align ~msb:al_msb ~raw:al_raw ~n qv in
     let abit k = bit aux k in
     let cases =
       (* ALU, R and I *)
@@ -284,8 +281,8 @@ module Make (C : Comb.S) = struct
             let lo = reg (mux2 wide (pr @: gnd) rd)
             and hi = reg (pr @: vdd) in
             let l', h' =
-              D.crc_op ~wide ~lo ~hi ~rb:(reg rb) ~entry:(mux (select imm 6 5) e.polys) ~nm1:(select imm 2 0)
-                ~lsb:(bit imm B.F.c_lsb) ~hi_byte:(bit imm B.F.c_hi)
+              D.crc ~wide ~poly32:(mux (select imm 6 5) e.polys) ~rd:lo ~rd1:hi ~rb:(reg rb) ~nm1:(select imm 2 0)
+                ~lsb:(bit imm B.F.c_lsb) ~hi:(bit imm B.F.c_hi)
             in
             let x = wr (mux2 wide (pr @: gnd) rd) l' base in
             { x with st' = { x.st' with regs = List.mapi x.st'.regs ~f:(fun j r -> mux2 (wide &: ((pr @: vdd) ==:. j)) h' r) } } )
@@ -320,8 +317,9 @@ module Make (C : Comb.S) = struct
             { base with
               p_op = of_int ~width:2 Tport.op_item
             ; p_f = uresize (pf @: sel_bottom (n -:. 1) 4) fw
-            ; p_wd = mux2 msb (brev_n v n) v
+            ; p_wd = D.out_word ~msb ~n v
             ; p_wd_care = vdd
+            ; p_wdmask = D.mask16 n
             } )
       ; ( is B.op_out &: abit B.F.a_at
         , item vdd { base with p_op = of_int ~width:2 Tport.op_item; at = vdd; p_wd_care = vdd } )
@@ -399,6 +397,7 @@ module Make (C : Comb.S) = struct
               p_op = of_int ~width:2 Tport.op_item
             ; p_f = uresize (pf @: pn) fw
             ; p_wd_care = vdd
+            ; p_wdmask = D.mask16 n
             ; outc = vdd
             ; outc_mine = mine
             ; msb_n = mux2 (abit B.F.a_msb) n (zero 5)
@@ -490,7 +489,7 @@ module Make (C : Comb.S) = struct
     let retry = x.item &: x.p_cmd &: ~:(pbit e.txr_w) in
     (* the word: OUTC's popped (or held) one *)
     let word = mux2 x.outc_mine st0.stash_d e.mem_dout in
-    let wd_outc = mux2 (x.msb_n ==:. 0) word (brev_n word x.msb_n) in
+    let wd_outc = D.out_word ~msb:(x.msb_n <>:. 0) ~n:(mux2 (x.msb_n ==:. 0) (of_int ~width:5 16) x.msb_n) word in
     (* AT: d = T - w - 3 (w the W cycle), guarded *)
     let d = x.tt_x -: e.time_w -:. 3 in
     let past = msb d |: (d ==:. 0) in

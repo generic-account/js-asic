@@ -2,7 +2,7 @@
    verification.md layer 1; formal/barrel_isa.sby). Barrel.create_probed
    with every input free; a symbolic thread [c_tid] (anyconst in the
    harness: the proof holds for every thread). The reference is
-   Bisa_step over Signal (its data semantics Bisa_spec's).
+   Bisa_step over Signal (its data semantics Bisa_sem's).
 
    Per instruction of thread T in X (live: not cancelled by a replay):
    - its address: if it came from an ~on vector (the RTL's fired bit),
@@ -249,7 +249,7 @@ let create (i : _ I.t) : _ O.t =
   let w_ok =
     n "w_pwr" (o.p_wr ==: p_wr_spec)
     &: n "w_pcmd" (implies (o.p_wr <>:. 0)
-         ((o.p_op ==: x1.p_op) &: eqm x1.p_fmask o.p_f fin.f &: implies x1.p_wd_care (o.p_wd ==: fin.wd)))
+         ((o.p_op ==: x1.p_op) &: eqm x1.p_fmask o.p_f fin.f &: implies x1.p_wd_care (eqm x1.p_wdmask o.p_wd fin.wd)))
     &: n "w_prd" (o.p_rd ==: x1.p_rd)
     &: n "w_c" ((o.c_wr ==: x1.c_cmd)
     &: implies o.c_wr
