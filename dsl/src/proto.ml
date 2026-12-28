@@ -1297,7 +1297,7 @@ let room ~ours (l : line) =
          next read may come 3/4 bit after the last; a resync may shorten
          a bit by sjw *)
       let manchester = l.coding = Manchester in
-      let read p = match sample with Some s -> constant "~sample" s | None -> if manchester then p * 3 / 4 else p / 2 in
+      let read p = match sample with Some s -> constant "~sample" s | None -> Ir.read_point l.coding p in
       let sjw = Option.fold ~none:0 ~some:(constant "~resync") resync in
       let room p = (if ours then p - read p else if manchester then read p else p) - sjw in
       Option.map room (shortest 4 bit)
@@ -1758,7 +1758,7 @@ let read_back what (l : line) f ~sending ~timed =
   | _ -> ());
   match l.timing with
   | Period { bit; sample; _ } when answer -> (
-      let read p = match sample with Some s -> constant "~sample" s | None -> if l.coding = Manchester then p * 3 / 4 else p / 2 in
+      let read p = match sample with Some s -> constant "~sample" s | None -> Ir.read_point l.coding p in
       match shortest 4 bit with
       | Some p when read p < round_trip ->
           err "%s: a by_receiver bit is read %d cycles after its change; the answer reaches the pin %d cycles after it" what (read p)

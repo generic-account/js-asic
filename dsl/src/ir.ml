@@ -45,6 +45,11 @@ type bit_order = Msb_first | Lsb_first
 type coding = Nrz | Nrzi | Manchester
 type line = { tx : pin option; rx : pin option; idle : level; bit_order : bit_order; coding : coding; timing : line_timing }
 
+(* Where a Period line reads its bit, [p] cycles long, with no ~sample:
+   half way, Manchester 3/4 (in its second half). The one definition:
+   the checker, the interpreter, the compiler and the spec layer read it. *)
+let read_point coding p = if coding = Manchester then p * 3 / 4 else p / 2
+
 (* Frame items and steps share one type, so [branch] serves both. *)
 type node =
   (* items *)

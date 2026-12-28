@@ -3882,7 +3882,7 @@ let line_mode (l : line) =
   match l.timing with
   | Period { bit; sample; _ } ->
       let p = time_min bit in
-      (Tperiod, p, match sample with Some s -> time_min s | None -> if l.coding = Manchester then 3 * p / 4 else p / 2)
+      (Tperiod, p, match sample with Some s -> time_min s | None -> Ir.read_point l.coding p)
   | Clocked { t_low; t_high; _ } -> (Tours, time_min t_low + time_min t_high, time_min t_low)
   | Clocked_by { min_period; _ } -> (Ttheirs, time_min min_period, time_min min_period / 2)
   | Pulses { zero; one; read } ->
@@ -3950,7 +3950,7 @@ let line_conf st (l : line) ~recv ~chars ~readback =
   match l.timing with
   | Period { bit; sample; resync } ->
       let p = time_min bit in
-      let a = match sample with Some s -> time_min s | None -> if l.coding = Manchester then if recv then 3 * p / 4 else p / 2 else p / 2 in
+      let a = match sample with Some s -> time_min s | None -> if recv then Ir.read_point l.coding p else p / 2 (* a send reads back half way *) in
       let es = if chars then Pm.es lor (if l.idle = Low then Pm.erise else Pm.efall) else 0 in
       let rsy = if resync <> None then Pm.rsy lor Pm.efall else 0 in
       (* phases over 4095 cycles: the port's tick select (x8), constant

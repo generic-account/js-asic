@@ -1215,7 +1215,7 @@ let line_lengths e (l : Ir.line) =
       let s =
         match sample with
         | Some s -> cycles e s
-        | None -> if l.coding = Manchester then p * 3 / 4 else p / 2
+        | None -> Ir.read_point l.coding p
       in
       (p, s)
   | Clocked { sample; t_low; t_high; _ } ->

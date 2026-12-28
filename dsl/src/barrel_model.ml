@@ -1166,7 +1166,7 @@ let line_mode (l : line) =
   match l.timing with
   | Period { bit; sample; _ } ->
       let p = tmin bit in
-      let s = match sample with Some s -> Option.value (tmin s) ~default:0 | None -> ( match p with Some p -> if l.coding = Manchester then 3 * p / 4 else p / 2 | None -> 0) in
+      let s = match sample with Some s -> Option.value (tmin s) ~default:0 | None -> ( match p with Some p -> Ir.read_point l.coding p | None -> 0) in
       let const = (match bit with Cycles _ -> true | _ -> false) && match sample with Some (Cycles_of _) -> false | _ -> true in
       (match p with
       | Some p when const ->
