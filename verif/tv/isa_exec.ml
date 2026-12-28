@@ -127,16 +127,15 @@ let line_key env p = match List.assoc_opt p env.cert.ports with Some k -> k | No
 
 (* the key of an event source, as Irsem names conditions (canonical) *)
 let src_key env src =
-  if src = B.src_always then "true"
-  else if src >= 120 && src <= 127 then Printf.sprintf "cond%d" (src - 120)
-  else if src >= 84 && src <= 87 then Printf.sprintf "cond%d" (src - 84)
-  else if src >= 116 && src <= 119 then Printf.sprintf "cond%d" (src - 112)
-  else if src >= 96 && src <= 115 then Printf.sprintf "pinlow%d" (pin_id env (src - 96))
-  else if src >= 24 && src <= 31 then Printf.sprintf "data:%d" (chan_id env (src - 24))
-  else if src >= 56 && src <= 63 then Printf.sprintf "room:%d" (chan_id env (src - 56))
-  else unsup "event source %d" src
+  match B.decode_src src with
+  | S_always -> "true"
+  | S_level k | S_fired k -> Printf.sprintf "cond%d" k
+  | S_pin_low p -> Printf.sprintf "pinlow%d" (pin_id env p)
+  | S_data c -> Printf.sprintf "data:%d" (chan_id env c)
+  | S_room c -> Printf.sprintf "room:%d" (chan_id env c)
+  | _ -> unsup "event source %d" src
 
-let is_port_event src = src >= 64 && src < 64 + B.ports
+let is_port_event src = match B.decode_src src with S_event _ -> true | _ -> false
 let wait_key keys = String.concat "|" (List.sort_uniq compare keys)
 
 (* one slot of port p: the bit we drive (if tx), read or not *)
@@ -202,7 +201,7 @@ let with_fire (st : st) ps (k : st -> (st, 'f) Either.t list) : (st, 'f) Either.
 let count st = function B.N n -> n | Nr r -> (match S.to_int st.r.(r) with Some n -> Js_asic.Bisa_sem.count_of_reg n | None -> unsup "a run-time bit count (r%d)" r)
 
 (* the bits of value v, n of them, in wire order (OUT: LSB first, msb: the low n bits MSB first) *)
-let wire_bits v n ~msb = let w = Sem.out_word ~msb ~n v in List.init n (fun i -> S.bit w i)
+let wire_bits v n ~msb = let w = Sem.out_word ~msb:(Sem.b1 msb) ~n:(Sem.k 5 n) v in List.init n (fun i -> S.bit w i)
 
 let hunting (pt : port) (w : word) = pt.idle && w.wf.keep && (not w.wf.tx) && match pt.mode with Some m -> m land 0x1000 <> 0 | None -> false
 
@@ -255,7 +254,7 @@ let align st (al : B.align) reads n =
   let arr = Array.of_list reads in
   (* q: bit 16 - m + i = read i *)
   let q = S.concat_list (List.init 16 (fun j -> let i = 15 - j - (16 - m) in if i >= 0 then arr.(i) else S.bit junk (15 - j))) in
-  (Sem.align al ~n q, st)
+  (Sem.align_of al ~n:(Sem.k 5 n) q, st)
 
 let flags_ev pt = S.bor pt.lost pt.mis
 
@@ -274,7 +273,7 @@ let step env st : (st, fin) Either.t list =
   match o with
   | Nop -> ok st
   | Alu { f; rd; ra; b; aux } ->
-      let v, fl = Sem.alu f ~rd:st.r.(rd) ~a:st.r.(ra) ~b:(src_val st b) ~aux st.fl in
+      let v, fl = Sem.alu f ~rd:st.r.(rd) ~a:st.r.(ra) ~b:(src_val st b) ~aux:(k16 aux) st.fl in
       let st = { st with fl } in
       ok (match v with Some v -> setr st rd v | None -> st)
   | Ldi { rd; imm } -> ok (setr st rd (k16 (imm land 0xFFFF)))
@@ -283,7 +282,7 @@ let step env st : (st, fin) Either.t list =
       let wide = wide || width > 16 in
       let poly32 = (pv lsl (32 - width)) land 0xFFFFFFFF in
       let rd1 = if wide then st.r.(rd + 1) else st.r.(rd) in
-      let lo, hi1 = Sem.crc ~wide ~poly32 ~rd:st.r.(rd) ~rd1 ~rb:st.r.(rb) ~n ~lsb ~hi in
+      let lo, hi1 = Sem.crc ~wide:(Sem.b1 wide) ~poly32:(Sem.k 32 poly32) ~rd:st.r.(rd) ~rd1 ~rb:st.r.(rb) ~nm1:(Sem.k 3 (n - 1)) ~lsb:(Sem.b1 lsb) ~hi:(Sem.b1 hi) in
       ok (if wide then setr (setr st rd lo) (rd + 1) hi1 else setr st rd lo)
   | Ld { rd; off } -> ok (setr st rd (ld env st off))
   | St { rd; off } -> ok { st with page = IM.add off st.r.(rd) st.page }
@@ -430,11 +429,11 @@ let step env st : (st, fin) Either.t list =
       if is_port_event src then ok (setr st rd (S.zext (flags_ev (port st (src - 64))) 16))
       else
         let v, st = sample st (src_key env src) in
-        let v = if src >= 96 && src <= 115 then S.bnot v else v in
+        let v = match B.decode_src src with S_pin_low _ -> S.bnot v | _ -> v in
         ok (setr st rd (S.zext v 16))
   | B { cc; target } -> branch (Sem.cc st.fl cc) target
   | Bi { kind; ra; imm; target } ->
-      branch (Sem.bi kind st.r.(ra) imm) target
+      branch (Sem.bi kind st.r.(ra) ~imm:(Sem.k 8 imm)) target
   | Dbnz { ra; target } ->
       let v, c = Sem.dbnz st.r.(ra) in
       let st = setr st ra v in

@@ -70,7 +70,7 @@ let set_flags s (fl : Sem.flags) =
 let cc s c = Bt.to_bool (Sem.cc (flags s) c)
 
 let alu s (f : B.alu) rd ra b aux =
-  let v, fl = Sem.alu f ~rd:(w16 s.r.(rd)) ~a:(w16 s.r.(ra)) ~b:(w16 b) ~aux (flags s) in
+  let v, fl = Sem.alu f ~rd:(w16 s.r.(rd)) ~a:(w16 s.r.(ra)) ~b:(w16 b) ~aux:(w16 aux) (flags s) in
   set_flags s fl;
   Option.iter (fun v -> s.r.(rd) <- i16 v) v
 
@@ -81,10 +81,10 @@ let blocking (o : B.op) = B.blocks o
 let count s (n : B.count) = match n with N k -> k | Nr c -> Js_asic.Bisa_sem.count_of_reg s.r.(c)
 
 (* an OUT's word in wire order (LSB first) *)
-let wire ~msb k v = i16 (Sem.out_word ~msb ~n:k (w16 v))
+let wire ~msb k v = i16 (Sem.out_word ~msb:(Sem.b1 msb) ~n:(Sem.k 5 k) (w16 v))
 
 (* IN: the port's q (a draw) as the op returns it *)
-let align (al : B.align) k q = i16 (Sem.align al ~n:k (w16 q))
+let align (al : B.align) k q = i16 (Sem.align_of al ~n:(Sem.k 5 k) (w16 q))
 
 let step s ~events =
   if s.pc < 0 || s.pc >= Array.length s.ops then raise (Stop "off the end");
@@ -116,7 +116,7 @@ let step s ~events =
         let wide = wide || s.crc_wide poly in
         let poly32 = (table s.seed (0x10000 + poly) lsl 16) lor table s.seed (0x20000 + poly) in
         let rd1 = if wide then s.r.(rd + 1) else 0 in
-        let lo, hi1 = Sem.crc ~wide ~poly32 ~rd:(w16 s.r.(rd)) ~rd1:(w16 rd1) ~rb:(w16 s.r.(rb)) ~n ~lsb ~hi in
+        let lo, hi1 = Sem.crc ~wide:(Sem.b1 wide) ~poly32:(Sem.k 32 poly32) ~rd:(w16 s.r.(rd)) ~rd1:(w16 rd1) ~rb:(w16 s.r.(rb)) ~nm1:(Sem.k 3 (n - 1)) ~lsb:(Sem.b1 lsb) ~hi:(Sem.b1 hi) in
         s.r.(rd) <- i16 lo;
         if wide then s.r.(rd + 1) <- i16 hi1
     | Ld { rd; off } -> s.r.(rd) <- ld s off
@@ -170,7 +170,7 @@ let step s ~events =
         s.r.(ra) <- i16 v;
         if Bt.to_bool taken then s.pc <- target
     | B { cc = c; target } -> if cc s c then s.pc <- target
-    | Bi { kind; ra; imm; target } -> if Bt.to_bool (Sem.bi kind (w16 s.r.(ra)) imm) then s.pc <- target
+    | Bi { kind; ra; imm; target } -> if Bt.to_bool (Sem.bi kind (w16 s.r.(ra)) ~imm:(Sem.k 8 imm)) then s.pc <- target
     | Jmp { target } -> s.pc <- target
     | Call { target } ->
         s.lr <- next;

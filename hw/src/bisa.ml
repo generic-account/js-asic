@@ -264,6 +264,34 @@ let src_t = 88
 let src_always = 89
 let src_none = 95
 
+(* the inverse of the src_* encoders above: what a 7-bit source is *)
+type source =
+  | S_txr of int (* port *)
+  | S_rxv of int
+  | S_event of int
+  | S_data of int (* channel *)
+  | S_room of int
+  | S_pin_low of int (* port *)
+  | S_level of int (* cond entry *)
+  | S_fired of int
+  | S_t
+  | S_always
+  | S_never
+  | S_free (* no source: reads 0 *)
+
+let decode_src s =
+  let k = s lsr 5 and i = s land 31 in
+  if s = src_t then S_t
+  else if s = src_always then S_always
+  else if s = src_none then S_never
+  else if s >= 120 && s < 128 then S_level (s - 120)
+  else if s >= 84 && s < 88 then S_fired (s - 84)
+  else if s >= 116 && s < 120 then S_fired (s - 112)
+  else if s >= 96 && s < 96 + 20 then S_pin_low (s - 96)
+  else if k <= 2 && i >= 24 then (if k = 0 then S_data (i - 24) else if k = 1 then S_room (i - 24) else S_free)
+  else if k <= 2 && i < 20 then (match k with 0 -> S_txr i | 1 -> S_rxv i | _ -> S_event i)
+  else S_free
+
 (* chip port of a pin: bank 0 ui, 1 uo, 2 uio *)
 let ports = 20
 

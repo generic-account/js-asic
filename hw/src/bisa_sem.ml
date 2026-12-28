@@ -23,32 +23,34 @@
    - the aux of an op that takes one (SEL SET EXT INS BREV) is word bits
      15:0 in both forms (Bisa.decode_a gives it as [aux]);
    - a wide CRC's state is rd+1 (high) : rd (low) (section 1: the odd
-     register the high half). *)
+     register the high half).
+
+   Every operand is a domain value, the instruction's fields included
+   (aux, counts, flags of the op, the CRC table entry): in the RTL proof
+   the word is symbolic. Callers with concrete fields pass constants
+   ([k], [b1]); Bits and Smt fold them. *)
 
 module Make (C : Hardcaml.Comb.S) = struct
   type t = C.t
   type flags = { z : t; c : t; n : t; p : t }
 
-  let k16 v = C.of_int ~width:16 (v land 0xFFFF)
-  let mask n = if n >= 16 then 0xFFFF else (1 lsl n) - 1
+  let k w v = C.of_int ~width:w (v land ((1 lsl w) - 1))
+  let k16 v = k 16 v
+  let b1 b = C.of_bool b
   let zn fl v = { fl with z = C.(v ==:. 0); n = C.msb v }
 
-  let cc fl (c : Bisa.cc) =
-    match c with
-    | Always -> C.vdd
-    | Z -> fl.z
-    | NZ -> C.( ~: ) fl.z
-    | C -> fl.c
-    | NC -> C.( ~: ) fl.c
-    | N -> fl.n
-    | P -> fl.p
-    | NP -> C.( ~: ) fl.p
+  (* the 16-bit mask of the low n bits, n (any width) 0..16 *)
+  let mask16 n = C.(select (log_shift sll (one 32) (uresize n 5) -:. 1) 15 0)
 
-  (* the low n bits of v reversed, as 16 bits *)
-  let brev n v = C.uresize (C.reverse (C.select v (n - 1) 0)) 16
+  (* cc by its 3-bit code (Bisa.cc_code) *)
+  let cc_code fl code = C.(mux code [ vdd; fl.z; ~:(fl.z); fl.c; ~:(fl.c); fl.n; fl.p; ~:(fl.p) ])
+  let cc fl (c : Bisa.cc) = cc_code fl (k 3 (Bisa.cc_code c))
+
+  (* the low n bits of v (16 bits) reversed, n (5 bits) 1..16 *)
+  let brev ~n v = C.(log_shift srl (reverse v) (k 5 16 -: uresize n 5))
 
   (* rd's new value (None: not written) and the flags; [b] is rb's value
-     or the immediate, [rd] rd's old value (INS) *)
+     or the immediate, [rd] rd's old value (INS), [aux] word bits 15:0 *)
   let alu (f : Bisa.alu) ~rd ~a ~b ~aux fl : t option * flags =
     let open C in
     let z17 x = uresize x 17 in
@@ -62,6 +64,7 @@ module Make (C : Hardcaml.Comb.S) = struct
     let logic v = (Some v, zn fl v) in
     let shift_amount = select b 3 0 in
     let nz_amount = shift_amount <>:. 0 in
+    let pos = select aux 3 0 and len = uresize (select aux 7 4) 5 +:. 1 in
     match f with
     | ADD -> let r, fl = arith ~sub:false ~cin:false ~chain:false in (Some r, fl)
     | ADDC -> let r, fl = arith ~sub:false ~cin:true ~chain:true in (Some r, fl)
@@ -85,50 +88,47 @@ module Make (C : Hardcaml.Comb.S) = struct
         let sh = log_shift srl a33 shift_amount in
         let v = select sh 16 1 in
         (Some v, zn { fl with c = nz_amount &: bit sh 0 } v)
-    | SEL -> (Some (mux2 (if aux land 1 = 1 then fl.c else fl.z) a b), fl)
-    | SET -> (Some (uresize (cc fl (Bisa.cc_of (aux land 7))) 16), fl)
-    | EXT ->
-        let pos = aux land 15 and len = ((aux lsr 4) land 15) + 1 in
-        logic (srl a pos &: k16 (mask len))
+    | SEL -> (Some (mux2 (mux2 (bit aux 0) fl.c fl.z) a b), fl)
+    | SET -> (Some (uresize (cc_code fl (select aux 2 0)) 16), fl)
+    | EXT -> logic (log_shift srl a pos &: mask16 len)
     | INS ->
-        let pos = aux land 15 and len = ((aux lsr 4) land 15) + 1 in
-        let m = (mask len lsl pos) land 0xFFFF in
-        logic ((rd &: k16 (lnot m)) |: (sll a pos &: k16 m))
-    | BREV -> logic (brev ((aux land 15) + 1) a)
+        let m = log_shift sll (mask16 len) pos in
+        logic ((rd &: ~:m) |: (log_shift sll a pos &: m))
+    | BREV -> logic (brev ~n:(uresize (select aux 3 0) 5 +:. 1) a)
     | PAR ->
         let v = uresize (reduce ~f:( ^: ) (bits_lsb a)) 16 in
         (Some v, { fl with z = v ==:. 0 })
 
-  (* CRC rd (wide: rd+1 high : rd low) over n bits of rb's low (hi: high)
-     byte with the chip table entry [poly32] (32 bits, MSB-aligned; a
-     narrow op uses its high half). The RTL's form (barrel.ml crc_steps):
-     a 32-bit engine, the narrow state at the top (msb) or reversed at the
-     top (lsb); step k = 1..n feeds byte bit 8 - k (lsb: of the reversed
-     byte, so its low n bits LSB first): c = s xor b << 31; s = c << 1
-     xor (c[31] ? poly : 0); lsb reverses the state back. Returns rd's
-     and rd+1's new values (rd+1 unchanged when narrow). *)
-  let crc ~wide ~poly32 ~rd ~rd1 ~rb ~n ~lsb ~hi =
+  (* CRC rd (wide: rd+1 high : rd low) over nm1 + 1 bits (nm1: 3 bits) of
+     rb's low (hi: high) byte with the chip table entry [poly32] (32 bits,
+     MSB-aligned; a narrow op uses its high half); wide, lsb, hi: 1 bit.
+     The RTL's form (barrel.ml crc_steps): a 32-bit engine, the narrow
+     state at the top (msb) or reversed at the top (lsb); step k = 1..n
+     feeds byte bit 8 - k (lsb: of the reversed byte, so its low n bits
+     LSB first): c = s xor b << 31; s = c << 1 xor (c[31] ? poly : 0); lsb
+     reverses the state back. Returns rd's and rd+1's new values (rd+1
+     unchanged when narrow). *)
+  let crc ~wide ~poly32 ~rd ~rd1 ~rb ~nm1 ~lsb ~hi =
     let reflect = lsb and high = hi in
     let open C in
-    let pv = of_int ~width:32 (if wide then poly32 land 0xFFFFFFFF else poly32 land 0xFFFF0000) in
-    let s32 = if wide then rd1 @: rd else if reflect then zero 16 @: rd else rd @: zero 16 in
-    let s0 = if reflect then reverse s32 else s32 in
-    let byte = if high then select rb 15 8 else select rb 7 0 in
-    let byte = if reflect then reverse byte else byte in
+    let pv = mux2 wide poly32 (poly32 &: of_int ~width:32 0xFFFF0000) in
+    let s32 = mux2 wide (rd1 @: rd) (mux2 reflect (zero 16 @: rd) (rd @: zero 16)) in
+    let s0 = mux2 reflect (reverse s32) s32 in
+    let byte = mux2 high (select rb 15 8) (select rb 7 0) in
+    let byte = mux2 reflect (reverse byte) byte in
     let s = ref s0 in
-    for k = 1 to n do
+    for k = 1 to 8 do
       let c = !s ^: (bit byte (8 - k) @: zero 31) in
       let sh = sll c 1 in
-      s := mux2 (msb c) (sh ^: pv) sh
+      s := mux2 (nm1 >=:. k - 1) (mux2 (msb c) (sh ^: pv) sh) !s
     done;
-    let out = if reflect then reverse !s else !s in
-    if wide then (select out 15 0, select out 31 16)
-    else ((if reflect then select out 15 0 else select out 31 16), rd1)
+    let out = mux2 reflect (reverse !s) !s in
+    (mux2 wide (select out 15 0) (mux2 reflect (select out 15 0) (select out 31 16)), mux2 wide (select out 31 16) rd1)
 
-  (* BEQI BNEI BLTUI: taken *)
-  let bi (kind : Bisa.bi) a imm =
+  (* BEQI BNEI BLTUI: taken; imm the 8-bit field *)
+  let bi (kind : Bisa.bi) a ~imm =
     let open C in
-    let i = k16 imm in
+    let i = uresize imm 16 in
     match kind with Beq -> a ==: i | Bne -> a <>: i | Bltu -> a <: i
 
   (* DBNZ: ra's new value, taken *)
@@ -137,12 +137,18 @@ module Make (C : Hardcaml.Comb.S) = struct
     (v, C.(v <>:. 0))
 
   (* OUT / OUTC: the word as the port gets it, wire order (LSB first):
-     the low n bits of r, reversed with msb *)
-  let out_word ~msb ~n r = if msb then brev n r else C.(r &: k16 (mask n))
+     the low n bits of r (n: 5 bits, 1..16), reversed with msb (1 bit) *)
+  let out_word ~msb ~n r = C.mux2 msb (brev ~n r) C.(r &: mask16 n)
 
-  (* IN / INC: the port's q (first bit at q[16 - n]) as the op returns it *)
-  let align (al : Bisa.align) ~n q =
-    match al with Lsb -> C.srl q (16 - n) | Msb -> C.(brev 16 q &: k16 (mask n)) | Raw -> q
+  (* IN / INC: the port's q (first bit at q[16 - n]) as the op returns it:
+     lsb q >> (16 - n); msb: q reversed, the low n bits; raw: q *)
+  let align ~msb ~raw ~n q =
+    C.mux2 raw q (C.mux2 msb C.(reverse q &: mask16 n) C.(log_shift srl q (k 5 16 -: uresize n 5)))
+
+  let align_of (al : Bisa.align) ~n q = align ~msb:(b1 (al = Msb)) ~raw:(b1 (al = Raw)) ~n q
+
+  (* reserved: [event_src], the 7-bit event source -> its level
+     (bisa.ml section 1's table), r4-hwformal *)
 end
 
 (* the bit count of OUT / IN with n from register rs: rs[3:0] - 1 is what
