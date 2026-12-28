@@ -470,7 +470,7 @@ module Solver = struct
     mutable time : float;
   }
 
-  let bin_dir = Filename.concat (Sys.getenv "HOME") ".local/opt/oss-cad-suite/bin"
+  let bin_dir = Filename.concat (Option.value (Sys.getenv_opt "HOME") ~default:"/nonexistent") ".local/opt/oss-cad-suite/bin"
 
   let command name =
     let exe x = if Sys.file_exists (Filename.concat bin_dir x) then Filename.concat bin_dir x else x in
