@@ -581,6 +581,14 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
           | Cin x -> Cin { x with k = e x.k }
           | Pcfg ({ reg = 0; b = I v; _ } as x) when v land pm_ck <> 0 -> Pcfg { x with b = I ((v land lnot 0xC0) lor (net ((v lsr 6) land 3) lsl 6)) }
           | Pcfg ({ reg = 3; sub; b = I v; _ } as x) when sub = x_rnet && v land 1 = 1 -> Pcfg { x with b = I ((v land lnot 6) lor (net ((v lsr 1) land 3) lsl 1)) }
+          (* r4-usbfs: the line register's esel (x9 bits 4:3, with end
+             bit 2), set from the LDI just before (configure's form) *)
+          | Pcfg { reg = 3; sub; b = R r; _ } when sub = Barrel_lower.Pm.x_line && k > base -> (
+              (match prog.(k - 1) with
+              | Ldi ({ rd; imm } as l) when rd = r ->
+                  if imm land 4 <> 0 then prog.(k - 1) <- Ldi { l with imm = (imm land lnot 0x18) lor (net ((imm lsr 3) land 3) lsl 3) }
+              | _ -> problem "%s: a line register (x9) not set by the LDI before it (the image cannot renumber its net)" name);
+              prog.(k))
           | Pcfg { reg; sub; b = R _; _ } when (reg = 0 || (reg = 3 && sub = x_rnet)) && Array.length nets > 0 ->
               problem "%s: a register-form PCFG of a net field (the image cannot renumber its nets)" name;
               prog.(k)
