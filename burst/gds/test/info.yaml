@@ -1,0 +1,56 @@
+# Tiny Tapeout project information
+project:
+  title:        "js-asic"      # Project title
+  author:       "generic-account"      # Your name
+  discord:      ""      # Your discord username, for communication and automatically assigning you a Tapeout role (optional)
+  description:  "Protocol engine: one microcoded engine with its SRAM program store, loaded over SPI"      # One line description of what your project does
+  language:     "Hardcaml" # other examples include SystemVerilog, Amaranth, VHDL, etc
+  clock_hz:     60000000       # Clock frequency in Hz (or 0 if not applicable)
+
+  # How many tiles your design occupies? A single tile is about 202x155 uM.
+  tiles: "1x1"          # Valid values: 1x1, 1x2, 2x2, 3x2, 4x2, 6x2, 8x2, 3x4, 4x4, 5x4, 6x4 or 8x4
+
+  # Your top module name must start with "tt_um_". Make it unique by including your github username:
+  top_module:  "tt_um_gds_test"
+
+  # List your project's source files here.
+  # Source files must be in ./src and you must list each source file separately, one per line.
+  # Don't forget to also update `PROJECT_SOURCES` in test/Makefile.
+  source_files:
+    - "tt_um_gds_test.v"
+
+# The pinout of your project. Leave unused pins blank. DO NOT delete or add any pins.
+# This section is for the datasheet/website. Use descriptive names (e.g., RX, TX, MOSI, SCL, SEG_A, etc.).
+pinout:
+  # Inputs
+  ui[0]: "IN0 (engine pin)"
+  ui[1]: "IN1 (engine pin)"
+  ui[2]: "IN2 (engine pin)"
+  ui[3]: "IN3 (engine pin)"
+  ui[4]: "IN4 (engine pin)"
+  ui[5]: "SPI SCLK"
+  ui[6]: "SPI MOSI"
+  ui[7]: "SPI CS_N"
+
+  # Outputs
+  uo[0]: "OUT0 (engine pin)"
+  uo[1]: "OUT1 (engine pin)"
+  uo[2]: "OUT2 (engine pin)"
+  uo[3]: "OUT3 (engine pin)"
+  uo[4]: "OUT4 (engine pin)"
+  uo[5]: "OUT5 (engine pin)"
+  uo[6]: "OUT6 (engine pin)"
+  uo[7]: "SPI MISO"
+
+  # Bidirectional pins
+  uio[0]: "IO0 (engine pin)"
+  uio[1]: "IO1 (engine pin)"
+  uio[2]: "IO2 (engine pin)"
+  uio[3]: "IO3 (engine pin)"
+  uio[4]: "IO4 (engine pin)"
+  uio[5]: "IO5 (engine pin)"
+  uio[6]: "IO6 (engine pin)"
+  uio[7]: "IO7 (engine pin)"
+
+# Do not change!
+yaml_version: 6

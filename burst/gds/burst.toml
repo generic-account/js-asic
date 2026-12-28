@@ -1,0 +1,14 @@
+# LibreLane (TT IHP sg13cmos5l flow) on GCE. Not the repo's burst.toml: tools/gds/stage.sh copies this
+# directory into a separate staging repository with the designs, and burst runs from there.
+# Sweep: cd <stage> && burst sweep grid.toml --backend gce --workers N --parallel 1 --max-hours H
+[env]
+setup = "bash setup.sh"
+files = ["setup.sh", "env.sh"]
+
+[run]
+command = "bash task.sh {name}"
+timeout = 43200
+
+[gce]
+machine = "c2d-standard-16"
+boot_disk_gb = 80
