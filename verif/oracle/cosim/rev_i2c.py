@@ -99,10 +99,11 @@ async def master_to_target(dut):
             got = chip.final(NODE, "writes")
         if got != want_writes:
             mm.append({"t": -1, "what": f"host popped {[hex(x) for x in got]}, expected (reg, byte) {[hex(x) for x in want_writes]}"})
-        left = chip.level(NODE, "read_data")
+        rtl = chip.mode == "rtl"
+        left = 0 if rtl else chip.level(NODE, "read_data")  # (the RTL's level: not read)
         if left:
             mm.append({"t": -1, "what": f"{left} pushed read byte(s) not read by the master"})
-        st = chip.status(NODE)
+        st = chip.status_now(NODE) if rtl else chip.status(NODE)
         if st not in ("busy",):
             mm.append({"t": -1, "what": f"target status {st}, expected busy (still serving)"})
         info = f"addr={my:#x} speed={speed/1e3:.0f}k " + "; ".join(log)
@@ -158,15 +159,23 @@ async def controller_to_memory(dut):
         chip.write(NODE, "register", reg)
         await br.run(200)
         chip.start(NODE, "read_register")
-        await br.run_until(lambda: chip.status(NODE) not in ("busy",), limit=600_000)
+        rtl = chip.mode == "rtl"
+        stat = (lambda: chip.status_now(NODE)) if rtl else (lambda: chip.status(NODE))
+        if rtl:  # the RTL's status, polled over its host every 2000 cycles
+            while stat() in ("busy", "idle"):
+                await br.run(2000)
+                if chip.cycle > 600_000:
+                    break
+        else:
+            await br.run_until(lambda: stat() not in ("busy",), limit=600_000)
         await br.run(200)
-        st = chip.status(NODE)
+        st = stat()
         mm = []
         if absent:
             if st != f"failed {ERR_NACK}":
                 mm.append({"t": chip.cycle, "what": f"absent device {dev:#x}: status {st}, expected failed {ERR_NACK} (Nack)"})
         else:
-            v = chip.read(NODE, "value")
+            v = chip.final_read(NODE, "value") if rtl else chip.read(NODE, "value")
             if st != "done":
                 mm.append({"t": chip.cycle, "what": f"status {st}, expected done"})
             elif v != contents[reg]:

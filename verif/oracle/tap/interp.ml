@@ -94,3 +94,8 @@ let final_pops t inst ch =
   let rec go acc = match pop t inst ch with Some v -> go (v :: acc) | None -> List.rev acc in
   go []
 let rtl_note (_ : t) = "the interpreter"
+
+(* The status and a read as the host sees them now (the RTL's in ../rtltap). *)
+let show_status = function Idle -> "idle" | Busy -> "busy" | Done -> "done" | Failed k -> Printf.sprintf "failed %d" k | Stopped -> "stopped"
+let status_now t inst = show_status (status t inst)
+let final_read t inst name = read t inst name

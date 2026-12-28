@@ -102,6 +102,14 @@ class Chip:
         RTL's (its host's pops), not the interpreter twin's."""
         return [int(x, 16) for x in self._req(f"final {inst} {fifo}").split()[1:]]
 
+    def status_now(self, inst):
+        """The status: on the RTL the RTL's (as its host last read it)."""
+        return self._req(f"status_now {inst}")
+
+    def final_read(self, inst, name):
+        """A read: on the RTL from the RTL, now."""
+        return int(self._req(f"final_read {inst} {name}").split()[1], 16)
+
     def not_on_rtl(self):
         """On the RTL target: why the chip is not the RTL's ('' if it is)."""
         r = self._req("onrtl").split(" ", 2)

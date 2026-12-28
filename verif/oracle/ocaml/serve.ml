@@ -22,6 +22,9 @@
                                receiver has delivered (on the RTL: the
                                RTL's pops, then the rest; Interp.final_pops)
      mode                      -> "v interp" | "v rtl"
+     status_now INST           -> as status (on the RTL: the RTL's, as its
+                               host last read it; polls)
+     final_read INST NAME      -> "v HEX" (on the RTL: read from the RTL now)
      onrtl                     -> "v 1" | "v 0 WHY" (on the RTL target: is
                                the chip the RTL's, or why not)
    Errors reply "err MESSAGE". *)
@@ -121,6 +124,8 @@ let main prog =
            | [ "cycle" ] -> reply ("v " ^ string_of_int (I.cycle t))
            | [ "final"; inst; ch ] -> reply (String.concat " " ("v" :: List.map hex (I.final_pops t inst ch)))
            | [ "mode" ] -> reply ("v " ^ I.mode)
+           | [ "status_now"; inst ] -> reply (I.status_now t inst)
+           | [ "final_read"; inst; name ] -> reply ("v " ^ hex (I.final_read t inst name))
            | [ "onrtl" ] -> reply (match I.rtl_note t with "" -> "v 1" | why -> "v 0 " ^ String.map (function '\n' -> ' ' | c -> c) why)
            | _ -> reply ("err bad request: " ^ line)
          with ex -> reply ("err " ^ String.map (function '\n' -> ' ' | c -> c) (Printexc.to_string ex)));

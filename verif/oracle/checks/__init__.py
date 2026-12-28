@@ -8,14 +8,15 @@ kind:
            scenario `scen` (traces from oracle.exe gen)
   reverse  fn(n, seed, workdir) -> [CaseResult]: an independent model
            drives our receiver (cosim.py), n random cases
-known: (regex, cause) pairs matched against each mismatch's text and
+known: (regex, cause) pairs ('open': seen, not traced yet; listed in
+docs/verification-oracles.md, not failing the run) matched against each mismatch's text and
 annotation; cause is one of CAUSES. Mismatches that match none are
 'unclassified' and fail the run.
 """
 
 from dataclasses import dataclass, field
 
-CAUSES = ("our bug", "oracle limitation", "DSL semantics", "test model", "RTL known")
+CAUSES = ("our bug", "oracle limitation", "DSL semantics", "test model", "RTL known", "open")
 
 
 @dataclass

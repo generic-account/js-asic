@@ -86,6 +86,9 @@ async def run_cases(dut, jitter):
                     if feed:
                         if not chip.push("spi_target", "read_data", 8, feed.pop(0)):
                             raise RuntimeError("read_data full")
+                if chip.mode == "rtl":
+                    # the RTL's host pushes over SPI (~200 cycles a word): let them land first
+                    await br.run(300 * len(x) + 200)
             master.write_nowait(x, burst=True)
             await br.run_until(lambda: master._idle.is_set() and master.empty_tx(), limit=400 * 10 * len(x) + 200000)
             await br.run(rng.randint(10, 200))

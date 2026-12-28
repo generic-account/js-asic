@@ -205,3 +205,31 @@ let final_pops t inst ch =
 
 (* why the chip is not on the RTL ("" if it is) *)
 let rtl_note t = if t.E.rtl <> None then "" else if t.E.note = "" then "no RTL" else t.E.note
+
+let show_status = function Idle -> "idle" | Busy -> "busy" | Done -> "done" | Failed k -> Printf.sprintf "failed %d" k | Stopped -> "stopped"
+
+let last_host r op inst name =
+  List.fold_left
+    (fun acc e -> match e with Protodsl.Trace.Host { op = o; inst = i; name = n; value; _ } when o = op && i = inst && (name = "" || n = name) -> Some value | _ -> acc)
+    None (Protodsl.Trace.events r.Rtl.trace)
+
+(* The RTL's status as its host last read it (a new read queued; "busy"
+   until the first answer): for polling while the bench runs. *)
+let status_now t inst =
+  match t.E.rtl with
+  | None -> show_status (E.status t inst)
+  | Some r ->
+      let seen = last_host r "status" inst "" in
+      if Rtl.idle r then Rtl.status r inst ~stopped:(List.mem inst t.E.stopped) ();
+      Option.value seen ~default:"busy"
+
+(* A param / result / var read from the RTL now (its host's queue run out,
+   the RTL running on with its levels held). *)
+let final_read t inst name =
+  match t.E.rtl with
+  | None -> E.read t inst name
+  | Some r ->
+      ignore (Rtl.run_until_idle ~limit:200_000 r);
+      Rtl.read r inst name;
+      ignore (Rtl.run_until_idle ~limit:200_000 r);
+      Hardcaml.Bits.of_hex ~signedness:Unsigned ~width:64 (Option.value (last_host r "read" inst name) ~default:"0")

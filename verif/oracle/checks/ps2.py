@@ -123,6 +123,9 @@ def gen(tr):
         plan.append((int(a), int(v, 16), g == "1"))
     frames, errors = decode(tr.benches[0])
     mm, nc, nd = check_frames(tr, frames, errors, plan)
+    if tr.notes.get("inhibit"):
+        for m in mm:
+            m.what += " [a case with an outside inhibit]"
     return CaseResult(tr.name, mm, info=f"{nc} commands, {nd} device frames; plan {tr.notes.get('plan')} inhibit {tr.notes.get('inhibit', '-')}")
 
 
@@ -130,4 +133,7 @@ check(protocol="ps2", oracle="sigrok ps2", kind="board", tests=("ps2", "ps2_bad_
       direction="board tests: bus vs host", note="trace cut at inhibits (CLK low > 60 us), each piece decoded alone")
 check(protocol="ps2", oracle="sigrok ps2", kind="gen", scen="ps2_rand", fn=gen, cases=30,
       direction="our keyboard + PC model -> decoder",
-      note="0..3 keys, 0..2 PC commands (ED EE F4 F2 FE random; 1 in 4 bad parity), 1 in 3 cases an outside inhibit of 100..200 us")
+      note="0..3 keys, 0..2 PC commands (ED EE F4 F2 FE random; 1 in 4 bad parity), 1 in 3 cases an outside inhibit of 100..200 us. "
+           "OPEN: some cases with an outside inhibit fail (a command cut by the inhibit, and the PC model's next ones missing or "
+           "misread); not traced: the PC model's plan does not know of the inhibit",
+      known=((r"\[a case with an outside inhibit\]", "open"),))

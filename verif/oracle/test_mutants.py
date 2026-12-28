@@ -9,7 +9,7 @@ traffic, then run the check again: it should now report a mismatch.
 Prints the detection rate per check and mutation and writes
 OUT/<target>/mutants.json; run after run.py (it reads OUT/<target>/gen
 and OUT/<target>/capture). Exits 1 if a check with mutants catches fewer
-than half of them.
+than half of them (gen checks; board checks are reported only).
 
   python test_mutants.py [--target interp|rtl] [--out DIR] [--per N]
 """
@@ -132,7 +132,10 @@ def main():
                   + (f"  missed e.g. {missed[:1]}" if missed else ""), flush=True)
     os.makedirs(out, exist_ok=True)
     json.dump(rows, open(os.path.join(out, "mutants.json"), "w"), indent=1)
-    bad = [r for r in rows if r["tried"] and r["caught"] < (r["tried"] + 1) // 2]
+    # the gate: gen checks (randomised, one protocol net each); a board
+    # test's busiest net may be one its check does not decode (listed,
+    # docs/verification-oracles.md)
+    bad = [r for r in rows if r["kind"] == "gen" and r["tried"] and r["caught"] < (r["tried"] + 1) // 2]
     for r in bad:
         print(f"WEAK: {r['protocol']} {r['check']} {r['mutation']}: {r['caught']}/{r['tried']}")
     sys.exit(1 if bad else 0)
