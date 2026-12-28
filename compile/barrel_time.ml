@@ -136,9 +136,10 @@ type verdict = { ok : bool; pause : int; (* our clock: cycles paused *) why : st
    its last item, the issue of its last op and that op's facts *)
 type fin = { t_end : int option; last_start : int; t_last : int; f_last : R.facts }
 
-let pipe = 4
-let accept = 2 (* an item written to an idle port starts this much later; a successor is due this much before its start *)
-let sync = 3 (* an IN's data: this long after its word's last read *)
+(* the port contract's figures: the checker's (Barrel_model), defined once *)
+let pipe = R.pipe
+let accept = R.accept (* an item written to an idle port starts this much later; a successor is due this much before its start *)
+let sync = R.sync (* an IN's data: this long after its word's last read *)
 let cap = 32 (* the hottest window's bits *)
 
 (* Run one transfer's events at k slots (the issue rule: R.issue, op by

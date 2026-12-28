@@ -2999,7 +2999,7 @@ module Barrel = struct
 
   let threads = 8
   let slots = 8
-  let ports = 24
+  let ports = 20 (* TT leaves 20 pins after the host SPI (Barrel.ports; compile/test/test_single.ml) *)
   let watches = Cond_net.entries (* the chip's condition entries *)
   let low_entries = Cond_net.low_entries (* those with a counter, stamp, filter, net *)
   let flags = 8
