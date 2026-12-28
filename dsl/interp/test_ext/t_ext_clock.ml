@@ -112,6 +112,11 @@ module P = struct
   let%transaction rs_send_ack = [ send rs485 [ field b8; by_receiver [ field ack ] ] ]
   let%process rs_node = [ rs_send; rs_send_ack ]
 
+  (* three items (a start delay on the barrel: DE and tx from one @T) *)
+  let rs485s = line ~tx:rs_tx ~de:rs_de (Timing.period (cycles 40))
+  let%transaction rs_send2 = [ send rs485s [ reserved gnd; field b8; field b8 ] ]
+  let%process rs_node2 = [ rs_send2 ]
+
   (* ---- clocked_by ~release_at_edge: an SMBus-like target's ACK ---- *)
   let%pin scl = input and sda = open_drain
   let%var tb = bits 8
@@ -347,6 +352,20 @@ let rs485 () =
   let bn = one "rs_send_ack" in
   check_eq "de: low in the other side's bit" show_edges [ (1, true); (161, false) ] (edges bn "de")
 
+(* Three items on a 40-cycle line: the start bit and 0x0F 0x0F, 17 bits
+   from wire 1; tx at idle (high) after its last bit, at 681, as DE falls. *)
+let rs485_lead () =
+  print_endline "line ~de: three items";
+  let a = program "rs2" [ place P.rs_node2 P.[ rs_tx => uo 0; rs_de => uo 1 ] ] in
+  let bn = bench [ a ] [ ("tx", [ (0, uo 0) ]); ("de", [ (0, uo 1) ]) ] in
+  let c = chip bn 0 in
+  I.write c "rs_node2" "b8" (bits 8 0x0F);
+  I.start c "rs_node2" "rs_send2";
+  run bn 800;
+  check_eq "status" show_status I.Done (I.status c "rs_node2");
+  check_eq "tx" show_edges [ (1, false); (201, true); (361, false); (521, true) ] (edges bn "tx");
+  check_eq "de" show_edges [ (1, true); (681, false) ] (edges bn "de")
+
 (* ---------------- clocked_by ~release_at_edge ----------------
 
    The controller (a model) clocks 9 bits, SCL low 20, high 20, from 0: it
@@ -377,4 +396,4 @@ let smbus () =
 
 let tests : (string * (unit -> unit)) list =
   [ ("strobe_read", strobe_read); ("park", park_test); ("park_period", park_period); ("ddr", ddr); ("ps2_preload", ps2);
-    ("field_order", order); ("field_order_rtl", order_rtl); ("rs485_de", rs485); ("release_at_edge", smbus) ]
+    ("field_order", order); ("field_order_rtl", order_rtl); ("rs485_de", rs485); ("rs485_de_lead", rs485_lead); ("release_at_edge", smbus) ]

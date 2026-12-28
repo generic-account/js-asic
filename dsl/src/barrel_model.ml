@@ -53,7 +53,7 @@ let sum f l = List.fold_left (fun s x -> s + f x) 0 l
 let lx_timing : string list = []
 let lx_alpha : string list = []
 let lx_data : string list = []
-let lx_clock : string list = [ "field ~order" ]
+let lx_clock : string list = [ "field ~order"; "line ~de" ]
 let lowered_exts = lx_timing @ lx_alpha @ lx_data @ lx_clock
 let unlowered (p : process) = List.filter (fun e -> not (List.exists (fun pre -> String.starts_with ~prefix:pre e) lowered_exts)) (Ir.extensions p)
 
@@ -493,6 +493,13 @@ let sflag ?(x : expr option) st (d : expr) =
 let add_port st (p : pin) = List.iter (fun (q : pin) -> if not (List.mem q.pin_id st.ports) then st.ports <- st.ports @ [ q.pin_id ]) (members p)
 let () = add_port_ref := add_port
 
+(* lx-clock: a construct the barrel lowering refuses (a checker problem, once) *)
+let lx_issue st m = if not (List.mem m st.issues) then st.issues <- st.issues @ [ m ]
+
+(* lx-clock: line ~de: a send's DE word for each port word (the lowering's de_item) *)
+let de_on = ref false
+(* /lx-clock *)
+
 (* ---------------- Frames ---------------- *)
 
 type frame = {
@@ -521,12 +528,13 @@ let crc_feed st fr n =
 let port_out st fr n =
   if fr.fsoft = None && fr.chars = None then (
     if fr.nrzi then op st 13;
+    if !de_on && not fr.frecv then op st 1 (* lx-clock *);
     op st 1;
     event st Out (max 1 (n / fr.ln)))
 
 let port_in st fr n =
   if (not fr.frecv) && not fr.oe then (
-    op st 2;
+    op st (if !de_on then 3 else 2) (* lx-clock: + the DE word *);
     event st Out (max 1 (n / fr.ln)));
   (* a 1-bit read on our clock: its own item (compile/barrel_lower.ml's ours_co) *)
   if fr.frecv && n = 1 && (match fr.line.timing with Clocked _ -> true | _ -> false) then op st 1;
@@ -856,7 +864,7 @@ and item st fr ~sending (n : node) =
   match n with
   (* lx-clock: field ~order: its own order, its own words (the lowering's) *)
   | Field ({ order = Some o; _ } as f) when (o = Lsb_first) <> fr.lsb ->
-      if fr.fsoft <> None || fr.chars <> None || fr.ln > 1 then lx_refuse "field ~order inside stuffed or chars, or on lanes";
+      if fr.fsoft <> None || fr.chars <> None || fr.ln > 1 then lx_issue st "field ~order inside stuffed or chars, or on lanes: not on the barrel (their bit builders keep the line's order)";
       flush_pending st fr;
       let save = fr.lsb in
       fr.lsb <- o = Lsb_first;
@@ -1541,6 +1549,38 @@ let transfer st (line : line) ~recv (hunt : hunt option) (its : node list) =
       items st fr ~sending:(not recv) its
   | _ ->
       let fr = mk_frame line ~recv in
+      (* lx-clock: line ~de (compile/barrel_lower.ml's de_port): a send's
+         DE port, configured (3), its AT in the lead (1), its registers
+         (LDI ones, zeros when it reads); a word per port word (port_out) *)
+      (match line.de with
+      | None -> ()
+      | Some _ when recv ->
+          let rec drives = function
+            | By_receiver _ :: _ -> true
+            | (Crc { over; _ } | Stuffed { over; _ } | Chars { over; _ } | Monitored { over; _ } | Arbitration { over; _ } | Feed { over; _ } | Coded { over; _ }) :: r -> drives over || drives r
+            | Branch (_, a, b) :: r -> drives a || drives b || drives r
+            | _ :: r -> drives r
+            | [] -> false
+          in
+          if drives its then lx_issue st "line ~de: a receive with bits this side drives (by_receiver) is not on the barrel (the DE port would have to follow the receive's words)"
+      | Some dp ->
+          let rec bad = function
+            | (Stuffed _ | Arbitration _ | Raw _ | Sym _ | Coded _) :: _ -> true
+            | (Crc { over; _ } | Chars { over; _ } | Monitored { over; _ } | Feed { over; _ } | By_receiver over) :: r -> bad over || bad r
+            | Branch (_, a, b) :: r -> bad a || bad b || bad r
+            | _ :: r -> bad r
+            | [] -> false
+          in
+          let rt = List.exists (function Cycles_of _ -> true | Cycles _ -> false) (timing_times line.timing) in
+          (match line.timing with
+          | Period _ when not rt -> ()
+          | _ -> lx_issue st "line ~de on a line not timed by a constant period is not on the barrel (the DE port mirrors the data port's words on its own timer: period lines only)");
+          if bad its || fr.ln > 1 || line.coding <> Nrz then
+            lx_issue st "line ~de with stuffing, arbitration, cells, symbols, a line code or lanes is not on the barrel (their words are not the port items the DE port mirrors)";
+          add_port st dp;
+          op st (4 + if reads_back its then 2 else 1);
+          de_on := true);
+      (* /lx-clock *)
       (* r3-a: not when the machine's start set them *)
       let hoisted = List.mem (jport, conf_key line ~recv hunt its) st.pinned_rt && List.mem (jport, conf_key line ~recv hunt its) st.known in
       if continuing = None && not hoisted then List.iter (function Cycles_of (e, _) -> op st (eval st e + 3) | Cycles _ -> ()) (timing_times line.timing);
@@ -1588,7 +1628,8 @@ let transfer st (line : line) ~recv (hunt : hunt option) (its : node list) =
         flush_skip st fr2;
         st.acc <- save;
         st.cur <- cur);
-      if not recv then op st 1);
+      if not recv then op st 1;
+      de_on := false (* lx-clock *));
   (* a send under an armed ~on: the next state change waits for its end
      (compile/barrel_lower.ml's open_sends) *)
   open_sends := if (not recv) && st.ons > 0 && (match line.timing with Pulses _ -> false | _ -> true) then !open_sends + 1 else 0;

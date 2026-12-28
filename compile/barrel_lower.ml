@@ -1759,7 +1759,27 @@ let clock_item st fr (n : B.count) =
 (* /r3-b1 *)
 
 (* an item of a frame's port, with its clock *)
+(* lx-clock: line ~de: the send's DE port, its registers (all ones, all
+   zeros: -1 none), and the lead's AT of the DE port by the data port's
+   AT (the lead's removal takes it too). The DE port mirrors the data
+   port: the same a/b, a word of n ones for each driven data word (zeros
+   for one this side reads, by_receiver), written just before it, every
+   one last: DE is high exactly while tx drives, and the port's idle (low)
+   at once after the last driven bit (no DRV, no underrun). *)
+let de_cur : (int * int * int) option ref = ref None
+let de_ats : (B.op * B.op) list ref = ref []
+let not_lead a at o = o != a && o != at && not (List.exists (fun (k, d) -> k == at && d == o) !de_ats)
+
+let de_item st (f : B.pf) (n : B.count) =
+  match !de_cur with
+  | Some (p, ones, zeros) ->
+      let r = if f.tx then ones else if zeros >= 0 then zeros else unsupported "barrel: internal: line ~de: no zeros register" in
+      emit st (Out { p; r; n; f = { B.tx_flags with last = true }; msb = false })
+  | None -> ()
+(* /lx-clock *)
+
 let out_item st fr ?(f = flags fr) ?(msb = msb fr) r (n : B.count) =
+  if not fr.recv then de_item st f n (* lx-clock *);
   emit st (Out { p = fr.port; r; n; f; msb });
   clock_item st fr (match n with N k when lanes fr.line > 1 -> N (max 1 (k / lanes fr.line)) | n -> n)
 
@@ -4537,7 +4557,7 @@ let without_lead x a at =
   in
   match split [] (List.rev x.x_trace) with
   | Some (before, Ev at_ev, after) ->
-      let pre = List.filter (fun o -> o != a && o != at) at_ev.pre in
+      let pre = List.filter (fun o -> not_lead a at o) at_ev.pre in
       let after = match after with Ev e :: r -> Ev { e with pre = pre @ e.pre } :: r | r -> (if pre <> [] then [ Ev { kind = Ev_out; bits = 0; pre } ] else []) @ r in
       Some (List.rev (before @ after))
   | _ -> None
@@ -4545,7 +4565,7 @@ let without_lead x a at =
 let drop_lead st x a at =
   match without_lead x a at with
   | Some tr ->
-      st.c.rev <- List.filter (function C.Op o -> o != a && o != at | _ -> true) st.c.rev;
+      st.c.rev <- List.filter (function C.Op o -> not_lead a at o | _ -> true) st.c.rev;
       st.timed_ops <- List.filter (fun o -> o != a) st.timed_ops;
       x.x_trace <- tr
   | None -> ()
@@ -4589,9 +4609,17 @@ let fix_lead st x a at =
          (the reserved bit of i2s), where an AT is late (tport's guard) *)
       let theirs = x.x_mode = Ttheirs in
       (* /r3-f *)
+      (* lx-clock: line ~de: the DE port's AT counts in the delay; where
+         the delay goes (or resolve_junctions drops it), its AT goes too,
+         and DE leads tx by one issue (<= 8 cycles at one slot) at both
+         ends. Keeping it for DE alone would delay the first bit by ~50
+         cycles (e2e's start slack is 3 bits). *)
+      let has_de = List.exists (fun (k, _) -> k == at) !de_ats in
+      let ops = if has_de then ops + 1 else ops in
+      (* /lx-clock *)
       if first16 || nout <= 1 || theirs then (
-        st.c.rev <- List.filter (function C.Op o -> o != a && o != at | _ -> true) st.c.rev;
-        let pre = List.filter (fun o -> o != a && o != at) at_ev.pre in
+        st.c.rev <- List.filter (function C.Op o -> not_lead a at o | _ -> true) st.c.rev;
+        let pre = List.filter (fun o -> not_lead a at o) at_ev.pre in
         let after = match after with Ev e :: r -> Ev { e with pre = pre @ e.pre } :: r | r -> (if pre <> [] then [ Ev { kind = Ev_out; bits = 0; pre } ] else []) @ r in
         x.x_trace <- List.rev (before @ after))
       else
@@ -4738,6 +4766,40 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
       let skip = runtime_regs line ~port ~cport in
       configure ~skip st port conf;
       (match (cport, cconf) with Some cp, Some (c, _) -> configure ~skip st cp c | _ -> ());
+      (* lx-clock: line ~de: the DE port, as the data port's timer (idle low) *)
+      let de_port =
+        match line.de with
+        | None -> None
+        | Some _ when recv ->
+            let rec drives = function
+              | By_receiver _ :: _ -> true
+              | (Crc { over; _ } | Stuffed { over; _ } | Chars { over; _ } | Monitored { over; _ } | Arbitration { over; _ } | Feed { over; _ } | Coded { over; _ }) :: r -> drives over || drives r
+              | Branch (_, a, b) :: r -> drives a || drives b || drives r
+              | _ :: r -> drives r
+              | [] -> false
+            in
+            if drives its then unsupported "barrel: line ~de: a receive with bits this side drives (by_receiver): the DE port would have to follow the receive's words (not lowered)";
+            None
+        | Some dp ->
+            (match line.timing with
+            | Period _ when not (runtime_period line) -> ()
+            | _ -> unsupported "barrel: line ~de on a line not timed by a constant period: the DE port mirrors the data port's words on its own timer (period lines only)");
+            let rec bad = function
+              | (Stuffed _ | Arbitration _ | Raw _ | Sym _ | Coded _) :: _ -> true
+              | (Crc { over; _ } | Chars { over; _ } | Monitored { over; _ } | Feed { over; _ } | By_receiver over) :: r -> bad over || bad r
+              | Branch (_, a, b) :: r -> bad a || bad b || bad r
+              | _ :: r -> bad r
+              | [] -> false
+            in
+            if bad its || lanes line > 1 || line.coding <> Nrz then
+              unsupported "barrel: line ~de with stuffing, arbitration, cells, symbols, a line code or lanes (their words are not the port items the DE port mirrors)";
+            let pde = pin_no st dp in
+            note_port st line pde;
+            if pde = port then unsupported "barrel: line ~de on the tx pin";
+            configure st pde { mode = Pm.idle_drv; pa = conf.pa; pb = conf.pb; ext = List.filter (fun (k, _) -> k = Pm.x_tick) conf.ext };
+            Some pde
+      in
+      (* /lx-clock *)
       (* r3-a: not when the machine's start set them (pinned) *)
       if continuing = None && not (match List.assoc_opt port st.pin_setup with Some l -> T.same_line l line && cport = None | None -> false) then line_setup st port ~cport line;
       (* /r3-a *)
@@ -4751,6 +4813,15 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
             r
         | None -> 0
       in
+      (* lx-clock: line ~de: its registers *)
+      (match de_port with
+      | Some pde ->
+          let ones = alloc st in
+          emit st (Ldi { rd = ones; imm = 0xFFFF });
+          let zeros = if reads_back its then (let z = alloc st in emit st (Ldi { rd = z; imm = 0 }); z) else -1 in
+          de_cur := Some (pde, ones, zeros)
+      | None -> de_cur := None);
+      (* /lx-clock *)
       let nrzi =
         if line.coding = Nrzi then (
           let r = alloc ~low:true st in
@@ -4793,6 +4864,14 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
           let a = B.Addt { b = I 0; base = 1 } and at = B.At { p = port } in
           emit st a;
           emit st at;
+          (* lx-clock: line ~de: its first word at the same T *)
+          (match de_port with
+          | Some pde ->
+              let dat = B.At { p = pde } in
+              emit st dat;
+              de_ats := (at, dat) :: !de_ats
+          | None -> ());
+          (* /lx-clock *)
           event_ev st Ev_at 0;
           Some (a, at))
         else None
@@ -4932,6 +5011,14 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
       if (not recv) && st.ons > 0 then open_sends := port :: List.filter (( <> ) port) !open_sends;
       (* /r3-c *)
       if cport <> None then release st ckr;
+      (* lx-clock *)
+      (match !de_cur with
+      | Some (_, ones, zeros) ->
+          release st ones;
+          if zeros >= 0 then release st zeros;
+          de_cur := None
+      | None -> ());
+      (* /lx-clock *)
       (match nrzi with Some r -> release st r | None -> ()));
   st.cur <- None;
   st.last_line <- Some (line, x);
