@@ -839,6 +839,10 @@ let handler st steps =
 
 (* A run of 4 or more branches on consecutive bits of one word with the
    same arms is one loop over a shifted copy (as the lowering's). *)
+(* lx-data: items of a by_receiver that holds only reserved bits *)
+let lx_rsv_only = ref false
+(* /lx-data *)
+
 let rec items st fr ~sending l =
   let bit_of = function Branch ({ e = Select (v, h, l); _ }, a, b) when h = l -> Some (v, h, a, b) | _ -> None in
   let same x y = try x = y with Invalid_argument _ -> false in
@@ -958,6 +962,19 @@ and item st fr ~sending (n : node) =
         done)
   | Reserved c ->
       if sending then put_const st fr c
+      (* lx-data: in our send, receiver-driven bits nothing reads: released items (as a skip) *)
+      else if !lx_rsv_only && (not fr.frecv) && (not fr.oe) && fr.crcs = [] && fr.pars = 0 && fr.fsoft = None && fr.chars = None && fr.ln = 1 then (
+        flush_pending st fr;
+        flush_skip st fr;
+        let rec go n =
+          if n > 0 then (
+            let k = min 16 n in
+            op st 2;
+            event st Out k;
+            go (n - k))
+        in
+        go c.width)
+      (* /lx-data *)
       else if fr.crcs = [] && fr.pars = 0 && fr.fsoft = None && fr.chars = None then fr.skip <- fr.skip + c.width
       else (
         flush_skip st fr;
@@ -1085,7 +1102,11 @@ and item st fr ~sending (n : node) =
         items st fr ~sending:true l)
       else (
         fr.oe <- false;
-        items st fr ~sending:false l);
+        (* lx-data *)
+        lx_rsv_only := List.for_all (function Reserved _ -> true | _ -> false) l;
+        Fun.protect ~finally:(fun () -> lx_rsv_only := false) (fun () ->
+        (* /lx-data *)
+        items st fr ~sending:false l));
       flush_pending st fr;
       fr.oe <- oe
   | (Monitored { over; _ } | Arbitration { over; _ }) when sending && fr.oe && (match fr.line.timing with Pulses _ -> true | _ -> false) ->

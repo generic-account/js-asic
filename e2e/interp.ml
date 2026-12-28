@@ -136,10 +136,14 @@ let write t inst name v =
   host t "write" inst name (hex v);
   on_rtl t (fun r -> Rtl.write r inst name (B.to_int v))
 
+(* lx-data: a read after the reference's transaction ended waits for the
+   RTL's to end too (Rtl.wait_done) *)
+let after_done t inst r = match R.status t.i inst with Done | Failed _ -> Rtl.wait_done r inst | _ -> ()
+
 let read t inst name =
   let v = R.read t.i inst name in
   host t "read" inst name (hex v);
-  on_rtl t (fun r -> Rtl.read r inst name);
+  on_rtl t (fun r -> after_done t inst r; Rtl.read r inst name);
   v
 
 (* lx-data: array elements: each is a host reg [name[i]] of the image
@@ -154,7 +158,7 @@ let read_elt t inst name i =
   let v = R.read_elt t.i inst name i in
   let n = Printf.sprintf "%s[%d]" name i in
   host t "read" inst n (hex v);
-  on_rtl t (fun r -> Rtl.read r inst n);
+  on_rtl t (fun r -> after_done t inst r; Rtl.read r inst n);
   v
 (* /lx-data *)
 

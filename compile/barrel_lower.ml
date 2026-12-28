@@ -1802,6 +1802,10 @@ let loop_trace ?(lead = false) st iters f =
 
 (* ---------------- Frames ---------------- *)
 
+(* lx-data: items of a by_receiver that holds only reserved bits *)
+let lx_rsv_only = ref false
+(* /lx-data *)
+
 type region = { crc : (int * int * int) option (* reg, width, poly ix *); par : int option (* parity reg *) }
 
 type frame = {
@@ -3253,6 +3257,21 @@ and item1 st fr ~sending (n : node) =
         go 0)
   | Reserved c ->
       if sending then put_const st fr c
+      (* lx-data: in our send, bits the receiver drives that nothing reads
+         (an ACK slot): released items, as a send's skip (the read of them
+         had no item: its IN never returned) *)
+      else if !lx_rsv_only && (not fr.recv) && (not fr.oe) && fr.crcs = [] && fr.pars = [] && fr.soft = None && fr.chars = None && fr.preclk = 0 && lanes fr.line = 1 then (
+        flush_pending st fr;
+        flush_skip st fr;
+        let rec go n =
+          if n > 0 then (
+            let k = min 16 n in
+            out_item st fr ~f:B.no_flags 0 (N k);
+            event_ev st Ev_out k;
+            go (n - k))
+        in
+        go c.width)
+      (* /lx-data *)
       else if fr.crcs = [] && fr.pars = [] && fr.soft = None && fr.chars = None then fr.pend_skip <- fr.pend_skip + c.width
       else (
         flush_skip st fr;
@@ -3467,7 +3486,12 @@ and item1 st fr ~sending (n : node) =
       else (
         fr.oe <- false;
         (* release and read: OUT noe cap, then IN *)
-        items st fr ~sending:false l);
+        (* lx-data *)
+        let only = List.for_all (function Reserved _ -> true | _ -> false) l in
+        lx_rsv_only := only;
+        Fun.protect ~finally:(fun () -> lx_rsv_only := false) (fun () ->
+        (* /lx-data *)
+        items st fr ~sending:false l));
       flush_pending st fr;
       fr.oe <- oe
   (* lx-data: an accumulator's state, from its var, in a register for the
