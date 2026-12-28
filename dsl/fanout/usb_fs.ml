@@ -32,7 +32,10 @@ let p = 5
 
 let%pin dp = inout and dm = inout
 
-let usb = line ~tx:dp ~rx:dp ~coding:Nrzi ~bit_order:Lsb_first (Timing.period (cycles p))
+(* Read 2 cycles into a bit; the host's clock is 12 Mb/s +-0.25% (7.1.11),
+   0.3 bit over a 120-bit packet, so we resync by up to 1 cycle on D+'s
+   falls (J to K; one at least every 14 bits, 7.1.9). *)
+let usb = line ~tx:dp ~rx:dp ~coding:Nrzi ~bit_order:Lsb_first (Timing.period ~resync:(cycles 1) (cycles p))
 let bit_times n = cycles (p * n)
 
 let se0 = is dp low &: is dm low
@@ -55,9 +58,19 @@ let data0 = 0x3 and data1 = 0xB
 let setup = 0xD and out_ = 0x1 and in_ = 0x9
 
 let sync = reserved (of_int ~width:8 0x80)
-let sync_end = of_int ~width:4 0b1000
+(* 8.2: SYNC's last two bits (KK, read 0 then 1) mark the PID; a
+   receive that starts late in SYNC still finds them. *)
+let sync_end = of_int ~width:2 0b10
 
-let rx_packet items = receive usb ~hunt:sync_end items
+(* SOP: J to K, a fall of D+. A fresh receive's grid starts as the
+   receive does, so each one starts a fixed time after a fall of D+ (the
+   SOP, or a later one in SYNC if the work before was long): [pad] cycles
+   of hold put its reads 2 cycles into each bit (a packet_head receive and
+   the data receive, with its counted stream, take different set-up
+   times). The resync then follows the host's clock. *)
+let sop = falls dp
+let rx_packet ~pad items = seq [ hold (cycles pad); receive usb ~hunt:sync_end items ]
+let pad_head = 3 and pad_data = 2
 
 let%from_host commands = bits 9
 let%from_host ep0_in = bits 68 ~depth:2 and ep1_in = bits 68 ~depth:2
@@ -70,6 +83,7 @@ let%var stall0 = bits 1 and halt1 = bits 1 and was_setup = bits 1 and good = bit
 let%var ep0_out_toggle = bits 1 and ep0_in_toggle = bits 1 and ep1_toggle = bits 1
 let%var ep0_ready = bits 1 and ep0_len = bits 4 and ep0_data = bits 64
 let%var ep1_ready = bits 1 and ep1_len = bits 4 and ep1_data = bits 64
+let%var data_bits = bits 7
 
 let pid_ok = pid.:[7, 4] ==: ~:(pid.:[3, 0])
 let pid_is p = pid.:[3, 0] ==:. p
@@ -89,11 +103,13 @@ let packet_head =
 
 let handshake p = [ stuffing [ sync; reserved (pid_byte p) ] ]
 
-let data_packet toggle len data =
+(* [data_bits]: the length in bits, worked out before the send (inside
+   the frame it would be due in a bit cut short by a resync). *)
+let data_packet toggle data =
   [ stuffing
       [ sync;
         branch toggle [ reserved (pid_byte data1) ] ~else_:[ reserved (pid_byte data0) ];
-        crc16 [ field data ~bits:(len @: zero 3) ] ] ]
+        crc16 [ field data ~bits:data_bits ] ] ]
 
 (* EOP: SE0 2 bits, J 1 bit, then release (7.1.13.2). *)
 let eop =
@@ -111,8 +127,12 @@ let eop =
 
 let send_packet frame = seq [ send usb frame; eop ]
 
-(* 7.1.18.1: a device answers 2 to 6.5 bit times after the EOP. *)
-let respond p = seq [ hold (bit_times 2); send_packet (handshake p); goto Idle ]
+(* 7.1.18.1: a device answers 2 to 6.5 bit times after the EOP (its
+   SE0-to-J). The work since the EOP takes more than 2 (a hold of 2 after
+   it overran 6.5), except in Busy, which holds; [gap]: a timed step, so
+   the send does not continue the receive's grid. *)
+let gap = hold (cycles 1)
+let respond p = seq [ gap; send_packet (handshake p); goto Idle ]
 
 let end_of_packet =
   seq
@@ -121,16 +141,17 @@ let end_of_packet =
 
 (* 7.1.19.1: a host's next packet within 16..18 bit times. SOP: J to K
    (D+ falls). *)
-let next_packet = wait (is dp low) ~timeout:(bit_times 18) ~else_:[ goto Idle ]
+let next_packet = wait sop ~timeout:(bit_times 18) ~else_:[ goto Idle ]
 
 let serve_in ~halted ~queue ~ready ~len ~data ~toggle ~ep =
   [ branch halted [ respond stall ];
     branch (~:ready &: ~:(has_data queue)) [ respond nak ];
-    hold (bit_times 2);
     branch (~:ready) [ pop queue ~into:(len @: data); ready := vdd ];
-    send_packet (data_packet toggle len data);
+    data_bits := len @: zero 3;
+    gap;
+    send_packet (data_packet toggle data);
     next_packet;
-    rx_packet packet_head;
+    rx_packet ~pad:pad_head packet_head;
     end_of_packet;
     branch (pid_ok &: pid_is ack)
       [ toggle := ~:toggle; ready := gnd; report 4 (of_int ~width:8 ep) ];
@@ -145,24 +166,24 @@ let apply_command =
 let device = function
   | Idle ->
       [ branch (has_data commands) [ goto Command ];
-        wait (is dp low) ~timeout:(us 100) ~else_:[ goto Idle ] (* SOP: J to K *);
+        wait sop ~timeout:(us 100) ~else_:[ goto Idle ];
+        rx_packet ~pad:pad_head packet_head;
         goto Packet ]
   | Command -> [ pop commands ~into:(op @: arg); apply_command; goto Idle ]
   | Packet ->
-      [ rx_packet packet_head;
-        branch (~:pid_ok |: ~:is_token) [ goto Ignore ];
+      [ branch (~:pid_ok |: ~:is_token) [ goto Ignore ];
         end_of_packet;
         branch (~:crc_ok |: (addr <>: my_addr)) [ goto Idle ];
+        branch (pid_is in_) [ goto In ] (* first: its answer is due in 6.5 bit times *);
         was_setup := pid_is setup;
         branch (pid_is setup &: (endp ==:. 0)) [ goto Data ];
         branch (pid_is out_ &: (endp ==:. 0) &: ~:(has_room out_bytes ~words:(of_int ~width:4 10))) [ goto Busy ];
         branch (pid_is out_ &: (endp ==:. 0)) [ goto Data ];
-        branch (pid_is in_) [ goto In ];
-        goto Ignore ]
+        goto Idle (* SOF, or another endpoint: its EOP is past *) ]
   | Ignore -> [ wait se0_seen ~timeout:(us 100) ~else_:[ goto Idle ]; wait (~:se0); goto Idle ]
   | Data ->
       [ next_packet;
-        rx_packet
+        rx_packet ~pad:pad_data
           [ stuffing ~else_:[ good := gnd; goto Data_end ]
               [ field pid; crc16 ~ok:crc_ok [ stream out_bytes ~until:se0_seen ~count:out_count ] ] ];
         good := crc_ok &: pid_ok &: is_data;
@@ -183,7 +204,7 @@ let device = function
         branch stall0 [ respond stall ];
         branch (toggle_bit ==: ep0_out_toggle) [ ep0_out_toggle := ~:ep0_out_toggle ];
         respond ack ]
-  | Busy -> [ next_packet; wait se0_seen ~timeout:(us 100) ~else_:[ goto Idle ]; wait (~:se0); respond nak ]
+  | Busy -> [ next_packet; wait se0_seen ~timeout:(us 100) ~else_:[ goto Idle ]; wait (~:se0); hold (cycles 6); respond nak ]
   | In ->
       [ branch (endp ==:. 0) [ goto In0 ];
         branch (endp ==:. 1) [ goto In1 ];
