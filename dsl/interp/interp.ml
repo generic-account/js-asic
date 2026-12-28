@@ -231,36 +231,22 @@ let fifo e (ch : Ir.channel) =
 
 let to_int e_val = B.to_int e_val
 
+(* An expression's value: Ir_eval's (the one definition, shared with
+   verif/lib/irsem.ml) over Bits; the leaves are this machine's. *)
+module Ev = Protodsl.Ir_eval.Make (B)
+
 let rec eval e (x : Ir.expr) : B.t =
+  try Ev.eval ~leaf:(leaf e) x with Protodsl.Ir_eval.Unsupported m -> unsupported "%s" m
+
+and leaf e (x : Ir.expr) : B.t =
   match x.e with
   | Reg (Shared, _, id) -> shared_get e id x.width
   | Reg (_, _, id) -> get_reg e id x.width
-  | Const s -> B.of_bit_string s
-  | Op ("&:", [ a; b ]) -> B.( &: ) (eval e a) (eval e b)
-  | Op ("|:", [ a; b ]) -> B.( |: ) (eval e a) (eval e b)
-  | Op ("^:", [ a; b ]) -> B.( ^: ) (eval e a) (eval e b)
-  | Op ("~:", [ a ]) -> B.( ~: ) (eval e a)
-  | Op ("+:", [ a; b ]) -> B.( +: ) (eval e a) (eval e b)
-  | Op ("-:", [ a; b ]) -> B.( -: ) (eval e a) (eval e b)
-  | Op ("==:", [ a; b ]) -> B.( ==: ) (eval e a) (eval e b)
-  | Op ("<:", [ a; b ]) -> B.( <: ) (eval e a) (eval e b)
-  | Op (op, _) -> unsupported "operator %s" op
-  | Mux (s, l) ->
-      let n = List.length l in
-      let s = eval e s in
-      let i = if B.width s > 30 then n - 1 else min (to_int s) (n - 1) in
-      eval e (List.nth l i)
-  | Select (a, hi, lo) -> B.select (eval e a) hi lo
-  | Concat l -> B.concat_msb (List.map (eval e) l)
-  | Shift (by, l) ->
-      let k = eval e by in
-      let k = if B.width k > 30 then max_int else to_int k in
-      if k < List.length l then eval e (List.nth l k) else B.zero x.width
   | Is (p, lv) -> B.of_bool (seen e p = (lv = High))
   | Rises p -> B.of_bool (seen e p && not (seen_at e p (now e - 1)))
   | Falls p -> B.of_bool ((not (seen e p)) && seen_at e p (now e - 1))
   | Stable _ -> (
-      match List.find_opt (fun s -> s.sx = x) e.stables with
+      match List.find_opt (fun s -> s.sx == x || s.sx = x) e.stables with
       | Some s -> B.of_bool (s.cnt >= max s.sl 1)
       | None -> B.gnd)
   | Has_data (ch, w) ->
@@ -269,27 +255,13 @@ let rec eval e (x : Ir.expr) : B.t =
   | Has_room (ch, w) ->
       let f = fifo e ch in
       B.of_bool (f.ch.chan_depth - Queue.length f.q >= to_int (eval e w))
+  (* a var or host array (constant tables are Ir_eval's) *)
   | Index (t, i) -> ( match slot t (eval e i) with -1 -> B.zero t.elt | k -> (table e t).(k))
+  | _ -> eval e x
 
-(* A 1-bit condition, without building Bits for the common cases (watched
-   conditions are worked out every cycle); the same value as [eval]. *)
-let rec cond e (c : Ir.expr) =
-  match c.e with
-  | Is (p, lv) -> seen e p = (lv = High)
-  | Rises p -> seen e p && not (seen_at e p (now e - 1))
-  | Falls p -> (not (seen e p)) && seen_at e p (now e - 1)
-  | Op ("&:", [ a; b ]) when c.width = 1 -> cond e a && cond e b
-  | Op ("|:", [ a; b ]) when c.width = 1 -> cond e a || cond e b
-  | Op ("^:", [ a; b ]) when c.width = 1 -> cond e a <> cond e b
-  | Op ("~:", [ a ]) when c.width = 1 -> not (cond e a)
-  | Reg (Shared, _, id) -> bool_of (shared_get e id 1)
-  | Reg (_, _, id) when c.width = 1 -> ( match Hashtbl.find_opt e.regs id with Some v -> bool_of v | None -> false)
-  | Stable _ -> (
-      match List.find_opt (fun s -> s.sx == c) e.stables with
-      | Some s -> s.cnt >= max s.sl 1
-      | None -> bool_of (eval e c))
-  | Has_data (ch, { e = Const s; _ }) -> Queue.length (fifo e ch).q >= B.to_int (B.of_bit_string s)
-  | _ -> bool_of (eval e c)
+(* A 1-bit condition: [eval]'s value (watched conditions are worked out
+   every cycle; Ir_eval is the one definition, so no fast path of its own). *)
+let cond e (c : Ir.expr) = bool_of (eval e c)
 
 (* Store into a var, a result or a concatenation of them (MSB first). *)
 let rec write_dst e (d : Ir.expr) v =

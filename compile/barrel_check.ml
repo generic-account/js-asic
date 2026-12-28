@@ -15,10 +15,10 @@
    (not register numbers or addresses), then at the end the data page and
    the registers.
 
-   The ALU follows section 3; where the section leaves a detail open the
-   interpreter picks one (EXT, INS, BREV set Z N; the CRC op is a mix of
-   its operands), the same for both runs. Not a model of the port's
-   timing. *)
+   The data semantics (ALU, cc, CRC, branches, OUT's word, IN's
+   alignment) are hw/src/bisa_sem.ml's, over Bits: the one definition TV
+   and the RTL proofs use too. The CRC poly table and IN's port word are
+   draws. Not a model of the port's timing. *)
 module B = Js_asic.Bisa
 module C = Barrel_code
 
@@ -53,108 +53,38 @@ let table seed a = Hashtbl.hash (seed, a, 0x7ab1e) land m16
 let ld s off = match Hashtbl.find_opt s.page off with Some v -> v | None -> init_page s.seed off
 let ev s fmt = Printf.ksprintf (fun x -> Buffer.add_string s.log x; Buffer.add_char s.log ';') fmt
 
-let cc s (c : B.cc) = match c with Always -> true | Z -> s.z | NZ -> not s.z | C -> s.c | NC -> not s.c | N -> s.n | NP -> not s.p | P -> s.p
+(* the data semantics: the one definition (hw/src/bisa_sem.ml) over Bits *)
+module Sem = Js_asic.Bisa_sem.Make (Hardcaml.Bits)
+module Bt = Hardcaml.Bits
 
-let zn s v =
-  s.z <- v land m16 = 0;
-  s.n <- v land 0x8000 <> 0
+let w16 v = Sem.k16 v
+let i16 b = Bt.to_int b land m16
+let flags s : Sem.flags = { z = Bt.of_bool s.z; c = Bt.of_bool s.c; n = Bt.of_bool s.n; p = Bt.of_bool s.p }
 
-let mask n = if n >= 16 then m16 else (1 lsl n) - 1
+let set_flags s (fl : Sem.flags) =
+  s.z <- Bt.to_bool fl.z;
+  s.c <- Bt.to_bool fl.c;
+  s.n <- Bt.to_bool fl.n;
+  s.p <- Bt.to_bool fl.p
+
+let cc s c = Bt.to_bool (Sem.cc (flags s) c)
 
 let alu s (f : B.alu) rd ra b aux =
-  let a = s.r.(ra) in
-  let set v = s.r.(rd) <- v land m16 in
-  match f with
-  | ADD | ADDC ->
-      let v = a + b + if f = ADDC && s.c then 1 else 0 in
-      s.c <- v > m16;
-      zn s v;
-      set v
-  | SUB | SUBC ->
-      let v = a - b - if f = SUBC && s.c then 1 else 0 in
-      s.c <- v < 0;
-      zn s v;
-      set v
-  | CMP ->
-      let v = a - b in
-      s.c <- v < 0;
-      zn s v
-  | CMPC ->
-      let z0 = s.z in
-      let v = a - b - if s.c then 1 else 0 in
-      s.c <- v < 0;
-      zn s v;
-      s.z <- z0 && s.z
-  | AND -> let v = a land b in zn s v; set v
-  | OR -> let v = a lor b in zn s v; set v
-  | XOR -> let v = a lxor b in zn s v; set v
-  | ANDN -> let v = a land lnot b land m16 in zn s v; set v
-  | MOV -> zn s a; set a
-  | SHL ->
-      let k = b land 15 in
-      s.c <- k > 0 && (a lsr (16 - k)) land 1 = 1;
-      let v = (a lsl k) land m16 in
-      zn s v;
-      set v
-  | SHR ->
-      let k = b land 15 in
-      s.c <- k > 0 && (a lsr (k - 1)) land 1 = 1;
-      let v = a lsr k in
-      zn s v;
-      set v
-  | SAR ->
-      let k = b land 15 in
-      s.c <- k > 0 && (a lsr (k - 1)) land 1 = 1;
-      let sa = if a land 0x8000 <> 0 then a - 0x10000 else a in
-      let v = (sa asr k) land m16 in
-      zn s v;
-      set v
-  | TST -> zn s (a land b)
-  | SEL -> set (if (if aux land 1 = 1 then s.c else s.z) then a else b)
-  | SET -> set (if cc s (B.cc_of (aux land 7)) then 1 else 0)
-  | EXT ->
-      let pos = aux land 15 and len = (aux lsr 4) + 1 in
-      let v = (a lsr pos) land mask len in
-      zn s v;
-      set v
-  | INS ->
-      let pos = aux land 15 and len = (aux lsr 4) + 1 in
-      let m = (mask len lsl pos) land m16 in
-      let v = (s.r.(rd) land lnot m) lor ((a lsl pos) land m) in
-      zn s v;
-      set v
-  | BREV ->
-      let n = (aux land 15) + 1 in
-      let v = ref 0 in
-      for i = 0 to n - 1 do
-        if (a lsr i) land 1 = 1 then v := !v lor (1 lsl (n - 1 - i))
-      done;
-      zn s !v;
-      set !v
-  | PAR ->
-      let rec pc x = if x = 0 then 0 else (x land 1) lxor pc (x lsr 1) in
-      let v = pc a in
-      s.z <- v = 0;
-      set v
+  let v, fl = Sem.alu f ~rd:(w16 s.r.(rd)) ~a:(w16 s.r.(ra)) ~b:(w16 b) ~aux:(w16 aux) (flags s) in
+  set_flags s fl;
+  Option.iter (fun v -> s.r.(rd) <- i16 v) v
 
 exception Stop of string
 
 let blocking (o : B.op) = B.blocks o
 
-let count s (n : B.count) = match n with N k -> k | Nr c -> ((s.r.(c) - 1) land 15) + 1
-
-let brev k v =
-  let r = ref 0 in
-  for i = 0 to k - 1 do
-    if (v lsr i) land 1 = 1 then r := !r lor (1 lsl (k - 1 - i))
-  done;
-  !r
+let count s (n : B.count) = match n with N k -> k | Nr c -> Js_asic.Bisa_sem.count_of_reg s.r.(c)
 
 (* an OUT's word in wire order (LSB first) *)
-let wire ~msb k v = let v = v land mask k in if msb then brev k v else v
+let wire ~msb k v = i16 (Sem.out_word ~msb:(Sem.b1 msb) ~n:(Sem.k 5 k) (w16 v))
 
-(* IN: the port's word (wire order, first bit at bit 0) as the op returns it *)
-let align (al : B.align) k v = match al with Lsb -> v land mask k | Msb -> brev k (v land mask k) | Raw -> v
+(* IN: the port's q (a draw) as the op returns it *)
+let align (al : B.align) k q = i16 (Sem.align_of al ~n:(Sem.k 5 k) (w16 q))
 
 let step s ~events =
   if s.pc < 0 || s.pc >= Array.length s.ops then raise (Stop "off the end");
@@ -182,9 +112,13 @@ let step s ~events =
     | Alu { f; rd; ra; b; aux } -> alu s f rd ra (match b with R r -> s.r.(r) | I i -> i land m16) aux
     | Ldi { rd; imm } -> s.r.(rd) <- imm land m16
     | Crc { rd; rb; n; lsb; hi; poly; wide } ->
-        let h = Hashtbl.hash (s.r.(rd), (if wide then s.r.(rd + 1) else 0), s.r.(rb), n, lsb, hi, poly) in
-        s.r.(rd) <- h land m16;
-        if wide then s.r.(rd + 1) <- (h lsr 16) land m16
+        (* the chip's poly table: a draw per entry (the same for both runs) *)
+        let wide = wide || s.crc_wide poly in
+        let poly32 = (table s.seed (0x10000 + poly) lsl 16) lor table s.seed (0x20000 + poly) in
+        let rd1 = if wide then s.r.(rd + 1) else 0 in
+        let lo, hi1 = Sem.crc ~wide:(Sem.b1 wide) ~poly32:(Sem.k 32 poly32) ~rd:(w16 s.r.(rd)) ~rd1:(w16 rd1) ~rb:(w16 s.r.(rb)) ~nm1:(Sem.k 3 (n - 1)) ~lsb:(Sem.b1 lsb) ~hi:(Sem.b1 hi) in
+        s.r.(rd) <- i16 lo;
+        if wide then s.r.(rd + 1) <- i16 hi1
     | Ld { rd; off } -> s.r.(rd) <- ld s off
     | St { rd; off } -> Hashtbl.replace s.page off s.r.(rd)
     | Ldx { rd; ra; off } -> s.r.(rd) <- table s.seed (s.r.(ra) + off)
@@ -232,12 +166,11 @@ let step s ~events =
     | Evt { rd; src } -> s.r.(rd) <- draw s land 1; ignore src
     | Stx { rd; ra; off } -> Hashtbl.replace s.page (0x10000 + s.r.(ra) + off) s.r.(rd)
     | Dbnz { ra; target } ->
-        s.r.(ra) <- (s.r.(ra) - 1) land m16;
-        if s.r.(ra) <> 0 then s.pc <- target
+        let v, taken = Sem.dbnz (w16 s.r.(ra)) in
+        s.r.(ra) <- i16 v;
+        if Bt.to_bool taken then s.pc <- target
     | B { cc = c; target } -> if cc s c then s.pc <- target
-    | Bi { kind; ra; imm; target } ->
-        let v = s.r.(ra) in
-        if (match kind with Beq -> v = imm | Bne -> v <> imm | Bltu -> v < imm) then s.pc <- target
+    | Bi { kind; ra; imm; target } -> if Bt.to_bool (Sem.bi kind (w16 s.r.(ra)) ~imm:(Sem.k 8 imm)) then s.pc <- target
     | Jmp { target } -> s.pc <- target
     | Call { target } ->
         s.lr <- next;

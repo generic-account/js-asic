@@ -1,0 +1,127 @@
+# Single source (round 4)
+
+The rule: nothing is defined in more than one place with room to
+diverge. Each semantics has one executable definition, and every other
+copy is one of three things:
+
+- **generated** from that definition;
+- **proved** equal to it, or proved to refine it (formal, not sampled);
+- **deleted**.
+
+A differential test is not an end state. Here it is only a smoke check
+on top of one of the three.
+
+The table lists every duplicated definition found in the audit at
+dsl-v4 13bd8af (file:line refer to that commit). For each copy it gives
+how the copies are linked today, the risk, the chosen single source, the
+mechanism, and the state on branch r4-single.
+
+Link today:
+
+- `shared` — one module is imported;
+- `gen` — generated;
+- `proved` — formal;
+- `test` — a sampled differential or unit test;
+- `none` — nothing links them.
+
+## Findings: bugs the duplication hid
+
+Each was a place where two copies disagreed and nothing noticed. All are
+fixed in r4-single by collapsing the copies into hw/src/bisa_sem.ml.
+compile/test/test_bisa_sem.ml has a regression test for each.
+
+1. **Wide CRC halves swapped in TV.** verif/tv/isa_exec.ml:290 built a
+   wide CRC's state as `r(rd) : r(rd+1)`, so rd was the high half. The
+   RTL, Bisa section 1 ("the odd register the high half") and
+   barrel_lower all put the high half in rd+1. The proved boards have no
+   wide CRC, so no proof result changed.
+2. **ADDC and SUBC did not chain Z in barrel_check** (or in TV's copy,
+   which was translated from it case for case). The ISA text and the RTL
+   chain Z for ADDC, SUBC and CMPC. Both copies agreed, and the random
+   selftest between them passed, so the selftest proved nothing.
+3. **The I form of SEL, SET, EXT, INS and BREV.** `Bisa.decode_a` gave
+   aux = 0, but the RTL takes imm16 as the aux. The encoder refused an
+   I-form aux, and the compiler only emits the R form. The rule is now
+   written into bisa.ml section 3 (`Bisa.takes_aux`): aux is word bits
+   15:0 in both forms, decode_a gives aux = imm16, and encode_a requires
+   it. The RTL was right; decode_a was the bug.
+4. **Interp's mux on a wide selector.** dsl/interp/interp.ml:199 picked
+   the last case for any selector wider than 30 bits, whatever its
+   value. Irsem picked the case by value. Ir_eval now has one rule:
+   Hardcaml's mux.
+5. **`make prove-hand` never ran the spec lines layer.**
+   verif/handbuild.py:182 linked frames_main.ml and spec_main.ml into one
+   spec.exe, and frames_main exits first. Dune builds them as two
+   executables. Not fixed yet; see B4.
+
+## A. Semantics
+
+| # | item | copies (file:line) | link today | risk | single source | mechanism | state |
+|---|---|---|---|---|---|---|---|
+| A1 | ISA A data semantics (ALU, flags, cc, CRC, B*I, DBNZ, OUT word, IN alignment) | RTL hw/src/barrel.ml (ALU/CRC datapath, crc_steps); compile/barrel_check.ml:57-150 (interpreter); verif/tv/isa_sem.ml:37-130 (symbolic); verif/tv/isa_exec.ml:202-265,442-450 (count, wire, align, B*I, DBNZ) | test (isa_sem selftest vs barrel_check, random); none to the RTL | high (findings 1-3) | **hw/src/bisa_sem.ml**: `Make (C : Comb.S)`; every operand is a domain value, so the instruction word can be symbolic | **gen** (instances): barrel_check = Make(Bits); TV = Make(Smt_comb) (verif/lib/smt_comb.ml); RTL: **prove** barrel.ml refines Make(Signal), per instruction (branch r4-hwformal) | done for barrel_check and TV; the selftest is deleted; the RTL proof is r4-hwformal's |
+| A2 | ISA A encoding | hw/src/bisa.ml encode_a/decode_a; hw/src/bdecode.ml (RTL decoder, from Bisa.F fields) | shared (field constants); round-trip test in compile/barrel.ml | med (finding 3) | bisa.ml | bdecode takes every field from Bisa.F (shared); decode_a vs bdecode: **prove** in r4-hwformal's per-instruction proof (its decode is the word's); round trip of every ALU form: test_bisa_sem | decode_a fixed; the proof is r4-hwformal's |
+| A3 | ISA B (64-bit pairs, a study) | bisa.ml:153-175,641-664; compile/barrel_code.ml layout_b; barrel_time `B`; compile/barrel.ml roundtrip_b; test_barrel "on A and B"; xcheck; barrel_model | none (not built in hardware) | med (a second ISA kept in step by hand) | ISA A only | **delete** | open (after the variant merge; it touches the same files) |
+| A4 | IR expression semantics | dsl/interp/interp.ml:184-239 (eval, plus a second `cond` fast path for 1-bit conditions); verif/lib/irsem.ml:181-240 (eval over Smt) | none | med (finding 4) | **dsl/src/ir_eval.ml**: `Make (C : Comb.S)`; the leaves (vars, pins, stables, channel levels) belong to each instance | **gen** (instances): interp = Make(Bits), Irsem = Make(Smt_comb); interp's `cond` fast path deleted (cond = eval) | done |
+| A5 | IR frame / line semantics (bit slots, NRZI, stuffing, chars, CRC feed, monitors, arbitration) | interp.ml:557-1300 (cycle-accurate); irsem.ml:267-600 (order-level, symbolic); verif/spec/line_kit.ml:213-270 (period receiver again in SMT) | none (e2e compares the RTL with interp; TV compares ISA with Irsem) | **high** | interp is the reference (common.md) | an intentional abstraction (time → order), so it must be a **proved refinement**: Irsem's event paths ⊒ interp's traces with timing erased. Proposal: write interp's per-bit layer (crc_step, stuff_after, char_end, code/decode bit) as an Ir_eval-style functor shared by both. The cycle layer stays interp's. Then only the order abstraction needs a proof | open: needs a design (interp is 1.8k lines; r4-lang and r4-tv are editing both files) |
+| A6 | Timed port semantics | RTL hw/src/tport.ml:836-1505; ghost tport_props.ml; TV's port model isa_exec.ml:143-265,400-437 (rep, drop after a loss, PCFG blocking, PSTAT layout); compile/barrel_time.ml:139-400 (timing: pipe 4, accept 2, sync 3); barrel_model.ml:147-173,1908-2055 (checker's) | ghost: **proved** vs RTL (small instance; lanes, stuff, psel, hs1 by sim only); TV model: none; timing: xcheck (bound, sampled over 49 instances) | **high**: TV assumes under/over/late = 0, which nothing proves | tport.ml, with tport_props as the proved spec | TV's order model: **prove** it is an abstraction of the ghost (an SBY property: with no under/over/late the result sequence equals the order-level model). Timing contract: **prove** barrel_time.simulate's acceptance bound against the ghost's timing machine | open |
+| A7 | Port timing constants (pipe, accept, sync, tick table, at_max, phase_max) | barrel_time.ml:139-141; barrel_model.ml:147-172; cond_net.ml:61-65 (ticks) | none (equal today) | med | barrel_model (protodsl), until a dependency-free constants library exists | **delete** barrel_time's copies (use R.pipe etc.); ticks from one table | open |
+| A8 | Issue rule (variants A, B, C) | hw/src/barrel.ml (Sched/Hz per variant), barrel_props.ml; dsl/src/barrel_model.ml separation/slot_gap; barrel_time facts; hw/test/test_barrel.ml's own model | shared (Barrel_model.separation used by the compiler and checker); RTL vs rule: test (test_barrel random programs) | med | variant C only (owner decision) | **delete** A and B, and BARREL_VARIANT. RTL vs rule: **prove** (barrel.sby has the scheduler; the per-op issue rule is r4-hwformal's) | branch r4-single-c |
+| A9 | Checker bound vs compiler cost (slots, words, ports, ...) | dsl/src/barrel_model.ml (checker, IR op counts) vs compile/barrel*.ml (real) | test: xcheck, an upper bound on 49 instances | med | the compiler's cost table | see section C below | open |
+| A10 | Condition unit | RTL cond.ml:219-464; ghost cond_props.ml (proved); hw/test/test_cond.ml:111-256 (a third full model, `Ref`); dsl/src/cond_net.ml (entry builder: lut_of, entries, ticks, latency claims re-typed); TV axiom tv.ml:111-139 (entry k = the IR condition) | ghost proved; Ref: random test; cond_net: none; TV: assumed | high (TV axiom), med (cond_net constants) | cond.ml + cond_props | **delete** test_cond's Ref (the ghost is the model). Make cond_net's constants **shared** (a dependency-free table). The TV axiom becomes a **proof**: each entry's mode is compared, not just `held`, and Cond_net's latency claim is checked against Cond §2 | open |
+| A11 | Sample-point rule ("~sample, else p/2; Manchester 3p/4") | dsl/src/proto.ml:1300,1761; interp.ml:1246; barrel_model.ml:1169; barrel_lower.ml:3882,3950; compile/tables.ml:63; verif/spec/line_uart.ml:73,199-231 | none | med-high | one function in protodsl (`Proto.read_point`) | **shared** | open |
+
+## B. Build
+
+| # | item | copies | link today | risk | single source | mechanism | state |
+|---|---|---|---|---|---|---|---|
+| B1 | Board file list (29 protocol files) | `copy_files#` in compile/bin, compile/test, cosim/test, dsl/interp/test, e2e/test, verif/spec, verif/tv, xcheck dune files; obuild.sh:126-128; handbuild.py:142-143 | none | med | a `protoboards` library (dsl/examples + dsl/fanout as one library; check.exe and run.exe in their own dirs) | **delete** the copies | open |
+| B2 | Board name lists | compile/bin/all_boards.ml; dsl/examples/check.ml; dsl/fanout/run.ml; tools/rev/check.sh:122-156; verif/protocols/verif_boards.ml | none | med | all_boards.ml (in the library above) | check.ml, run.ml, check.sh **generated** from it (check.sh asks jsc for the list) | open |
+| B3 | dsl/interp/test copied with sed into cosim/test and e2e/test | cosim/test/dune:10-29, e2e/test/dune:11-29, obuild.sh:140-149 | three copies of the same sed | med (a reworded line silently skips begin_test) | a functor: the tests over an `Interp` module argument | **delete** the sed | open (cosim goes with the engine) |
+| B4 | tools/obuild.sh and verif/handbuild.py mirror dune | library sets, ppx runtime package lists (differ), executables (finding 5) | none | med | dune | handbuild: **delete** (obuild covers it) or split spec/frames; obuild: **generate** library deps from `dune describe` where dune runs | open |
+| B5 | Gate scripts | verify_fp.sh, $S/r2/verify.sh, Makefile test/check, tools/rev/rev.sh, ci.yaml | none | med | the Makefile | verify.sh becomes `make gate`; rev and CI call make targets | open |
+
+## C. The checker's bound (A9): can xcheck be a proof?
+
+Today xcheck runs the checker (barrel_model, on IR op counts) and the
+compiler (barrel_lower + barrel_time, on the real code) on all 49
+instances and requires checker ≥ compiler. That is a test over 49
+inputs. A new board can break the bound, and a heldout protocol can be
+accepted by the checker and rejected by the compiler.
+
+Two parts can be made sound by construction:
+
+- **Issue cost per op.** Both already take the rule from
+  `Barrel_model.separation` (shared). The checker charges each op the
+  worst separation; the compiler applies the rule op by op. Worst ≥ any
+  holds by the rule's definition (`worst_separation = separation any any`).
+  That is a lemma about one function and can be checked exhaustively
+  over its finite fact domain.
+- **Port timing constants:** one table (A7).
+
+The op counts themselves are a different matter: the checker's count of
+the ISA ops a node lowers to, against barrel_lower's actual lowering. The
+lowering is 6k lines and the checker's count is a separate estimate. A
+bound by construction would need the checker to run the lowering (then
+it is no longer an estimate: delete the estimate and call the
+compiler), or a per-node cost table that the lowering is checked
+against as it emits (an assertion in `emit`: each node's emitted ops ≤
+its table entry, so a violation fails at compile time for every board,
+not just the 49). The second keeps the checker fast and makes the bound
+a checked invariant of the compiler, not a sampled test. That is the
+proposal. It touches barrel_lower.ml, which other agents are editing,
+so it is left as a design here.
+
+## D. Legacy and constants
+
+| # | item | state |
+|---|---|---|
+| D1 | Old engine target: hw/src engine modules, compile/compile.ml etc., cosim/, engine formal, cocotb test/, src/ engine top, the checker's Engine target | branch r4-single-legacy (list of what goes in its commit) |
+| D2 | proto/barrel/ (throwaway prototype) | deleted with D1 |
+| D3 | barrel_model.ml `study` model and `sim_fifo` (unused) | **delete** (after the variant merge) |
+| D4 | Versions: Bisa.version in docs/barrel-rtl.md:261 ("2") and verification.md:213 ("Bisa 3"), stale; Cond.version missing from flow.md's table; nothing reads Bisa/Tport/Cond versions | docs **generated**: gen.exe prints the version table, flow.md quotes it; the image header carries Bisa.version (open) |
+| D5 | Ports: proto.ml:3002 says 24, the chip has 20 (Bisa.ports, Barrel.ports, Cond.pins) | the checker can't import hw: a dependency-free `Chipdef` library (ports, threads, slots, channels, SRAM sizes, cond entries, clock) used by hw/, compile/, dsl/ (open) |
+| D6 | Host address map: bhost.ml:322-336 (writer) vs bchip.ml:40-104, barrel.ml:43-53,184, bchan.ml:35 (decoders), test_bchip_cond.ml:17-22 | one map in bhost (or Hostmap), **shared** (open) |
+| D7 | Host SPI waveform: e2e/rtl.ml:67-83, test_barrel.ml:88-106, test_top.ml:68-86 | one `frame_wave` next to Host_spi_model, **shared** (open) |
+| D8 | Packed-FIFO host protocol only in e2e/rtl.ml:419-467 | move to Bhost (open) |
+| D9 | barrel_lower's tport mode masks `Pm` (barrel_lower.ml:110-129) re-typed; isa_exec's event-source ranges and PSTAT layout re-typed | **shared**: from Tport.m_* and Bisa.src_* (open; barrel_lower is being edited elsewhere) |
+| D10 | Clock 60 MHz in ~7 places; SRAM sizes; info.yaml pinout copied by hand from pinout_barrel.yaml | Chipdef (D5); info.yaml **generated** by make gen (D1) |

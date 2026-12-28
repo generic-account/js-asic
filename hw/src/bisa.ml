@@ -132,8 +132,13 @@
    rd := cc(aux 2:0) ? 1 : 0; EXT rd := ra[pos +: len]; INS rd[pos +: len]
    := ra[len-1:0] (aux: pos 3:0, len-1 7:4; Z N); BREV rd := ra's low n
    bits reversed (aux 3:0 = n-1; Z N); PAR rd := xor of ra's bits (Z: even).
-   LDI rd := imm16.
-   CRC (R): rd (rd:rd+1, rd even, if wide: aux 7) steps over n = aux 2:0 +
+   SEL SET write no flags. aux is bits 15:0 in both forms: in the I form
+   of SEL SET EXT INS BREV it is imm16 itself ([takes_aux]; decode_a
+   gives aux = imm there, encode_a requires it). LDI rd := imm16.
+   The executable form of this paragraph and of CRC, B cc, BxxI, DBNZ,
+   OUT's word and IN's alignment is bisa_sem.ml (one definition for the
+   interpreters, TV and the RTL proofs).
+   CRC (R): rd (rd+1:rd, rd even, rd+1 the high half, if wide: aux 7) steps over n = aux 2:0 +
    1 bits of rb's low byte (aux 4: high byte); lsb (aux 3): the reflected
    form (state LSB-aligned, the byte's low n bits LSB first), else the
    state MSB-aligned in the register(s), the top n bits MSB first; poly =
@@ -259,6 +264,34 @@ let src_t = 88
 let src_always = 89
 let src_none = 95
 
+(* the inverse of the src_* encoders above: what a 7-bit source is *)
+type source =
+  | S_txr of int (* port *)
+  | S_rxv of int
+  | S_event of int
+  | S_data of int (* channel *)
+  | S_room of int
+  | S_pin_low of int (* port *)
+  | S_level of int (* cond entry *)
+  | S_fired of int
+  | S_t
+  | S_always
+  | S_never
+  | S_free (* no source: reads 0 *)
+
+let decode_src s =
+  let k = s lsr 5 and i = s land 31 in
+  if s = src_t then S_t
+  else if s = src_always then S_always
+  else if s = src_none then S_never
+  else if s >= 120 && s < 128 then S_level (s - 120)
+  else if s >= 84 && s < 88 then S_fired (s - 84)
+  else if s >= 116 && s < 120 then S_fired (s - 112)
+  else if s >= 96 && s < 96 + 20 then S_pin_low (s - 96)
+  else if k <= 2 && i >= 24 then (if k = 0 then S_data (i - 24) else if k = 1 then S_room (i - 24) else S_free)
+  else if k <= 2 && i < 20 then (match k with 0 -> S_txr i | 1 -> S_rxv i | _ -> S_event i)
+  else S_free
+
 (* chip port of a pin: bank 0 ui, 1 uo, 2 uio *)
 let ports = 20
 
@@ -284,6 +317,11 @@ let port_of_pin ~bank i =
   | _ -> invalid_arg (Printf.sprintf "Bisa.port_of_pin: bank %d pin %d has no port" bank i)
 
 (* ---------------- Opcodes ---------------- *)
+
+(* the ALU ops that read aux (bits 15:0): in the I form it is the same
+   field as imm16, so [aux] = the immediate there (the RTL's reading:
+   Bdecode's imm is "imm16, or aux"); the other ops' aux is 0 *)
+let takes_aux = function SEL | SET | EXT | INS | BREV -> true | _ -> false
 
 let alu_ops = [ ADD; ADDC; SUB; SUBC; AND; OR; XOR; ANDN; SHL; SHR; SAR; CMP; CMPC; TST; MOV; SEL; SET; EXT; INS; BREV; PAR ]
 
@@ -452,7 +490,8 @@ let encode_a (o : op) =
   | Nop -> 0
   | Alu { f; rd; ra; b = R rb; aux } -> r_word (alu_code f) rd ra rb aux
   | Alu { f; rd; ra; b = I imm; aux } ->
-      if aux <> 0 then bad "Bisa: an ALU op with an immediate takes no aux";
+      if aux <> (if takes_aux f then imm land 0xFFFF else 0) then
+        bad "Bisa: an ALU op with an immediate: aux is the immediate (bits 15:0) for SEL SET EXT INS BREV, else 0";
       i_word (alu_code f) rd ra imm
   | Ldi { rd; imm } -> i_word op_ldi rd 0 imm
   | Crc { rd; rb; n; lsb; hi; poly; wide } ->
@@ -526,7 +565,7 @@ let decode_a w : op =
   if w = 0 then Nop
   else if op >= 1 && op <= op_alu_last then
     let f = alu_of_code op in
-    if ib = 1 then Alu { f; rd; ra; b = I lo; aux = 0 } else Alu { f; rd; ra; b = R rb; aux = lo }
+    if ib = 1 then Alu { f; rd; ra; b = I lo; aux = (if takes_aux f then lo else 0) } else Alu { f; rd; ra; b = R rb; aux = lo }
   else if op = op_ldi then Ldi { rd; imm = lo }
   else if op = op_crc then
     Crc { rd; rb; n = (lo land 7) + 1; lsb = bit lo F.c_lsb; hi = bit lo F.c_hi; poly = (lo lsr 5) land 3; wide = bit lo F.c_wide }

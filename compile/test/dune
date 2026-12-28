@@ -6,7 +6,7 @@
 (copy_files# ../bin/all_boards.ml)
 
 (executables
- (names test_compile test_barrel)
+ (names test_compile test_barrel test_bisa_sem)
  (libraries protodsl js_asic jscompile)
  (preprocess
   (pps ppx_proto)))
@@ -20,3 +20,8 @@
  (alias runtest)
  (action
   (run ./test_barrel.exe)))
+
+(rule
+ (alias runtest)
+ (action
+  (run ./test_bisa_sem.exe)))
