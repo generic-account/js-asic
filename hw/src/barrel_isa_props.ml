@@ -220,7 +220,9 @@ let create (i : _ I.t) : _ O.t =
   let eqm m a b = (a &: m) ==: (b &: m) in
   let n name c = c -- ("h_" ^ name) in
   let x_ok =
-    n "x_mem" ((o.mem_ren ==: x.mem_ren)
+    (* a read the spec does not make has no effect (POP? on empty reads
+       and drops the word): only the spec's reads are required *)
+    n "x_mem" (implies x.mem_ren o.mem_ren
     &: (o.mem_wen ==: x.mem_wen)
     &: implies (x.mem_ren |: x.mem_wen) (o.mem_addr ==: x.mem_addr)
     &: implies x.mem_wen (o.mem_din ==: x.mem_din))

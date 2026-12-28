@@ -177,7 +177,7 @@ module Make (C : Comb.S) = struct
     let cond_ok = any [ B.op_pcfg; B.op_pcfgi; B.op_pstat; B.op_pabort; B.op_in ] in
     let port_op = any [ B.op_out; B.op_in; B.op_pcfg; B.op_pcfgi; B.op_pstat; B.op_pabort; B.op_drv; B.op_outc; B.op_inc; B.op_rdp ] in
     let crc_ok = ~:(is B.op_crc &: bit w B.F.c_wide &: bit w (snd B.F.rd)) in
-    let drv_ok = ~:(is B.op_drv &: (fld w B.F.aux ==:. 3)) in
+    let drv_ok = ~:(is B.op_drv &: (sel_bottom (fld w B.F.aux) 2 ==:. 3)) (* level = aux 1:0; 3 undefined *) in
     (~:port_op |: real |: (cond &: cond_ok)) &: crc_ok &: drv_ok
   ;;
 
@@ -277,7 +277,7 @@ module Make (C : Comb.S) = struct
       @ [ (is B.op_ldi, wr rd imm base)
         ; ( is B.op_crc
           , let wide = bit imm B.F.c_wide in
-            let pr = sel_bottom rd 2 in
+            let pr = select rd 2 1 (* the pair rd = 2pr, 2pr+1 *) in
             let lo = reg (mux2 wide (pr @: gnd) rd)
             and hi = reg (pr @: vdd) in
             let l', h' =
@@ -318,7 +318,8 @@ module Make (C : Comb.S) = struct
               p_op = of_int ~width:2 Tport.op_item
             ; p_f = uresize (pf @: sel_bottom (n -:. 1) 4) fw
             ; p_wd = D.out_word ~msb ~n v
-            ; p_wd_care = vdd
+              (* the word is used only by a tx, keep or seg item (Bisa.effects) *)
+            ; p_wd_care = bit pf 0 |: bit pf 1 |: bit pf 4
             ; p_wdmask = D.mask16 n
             } )
       ; ( is B.op_out &: abit B.F.a_at
