@@ -43,6 +43,23 @@ let rec tmin = function Cycles n -> Some n | Cycles_of (_, b) -> Option.bind b t
 let members (p : pin) = match p.kind with Lanes l -> l | _ -> [ p ]
 let sum f l = List.fold_left (fun s x -> s + f x) 0 l
 
+(* ---------------- IR version 2 (docs/studies/lang-ext.md) ----------------
+   The lang-ext constructs the barrel lowers, by group, as prefixes of
+   [Ir.extensions]' names; [unlowered p] is the rest, which both this
+   checker (Proto.Barrel.needs) and the compiler (Barrel_lower.lower)
+   refuse, naming them. A construct goes into its group's list once both
+   this model and the lowering handle it; until then its IR nodes reach
+   [lx_refuse] here and in the lowering. *)
+let lx_timing : string list = []
+let lx_alpha : string list = []
+let lx_data : string list = []
+let lx_clock : string list = []
+let lowered_exts = lx_timing @ lx_alpha @ lx_data @ lx_clock
+let unlowered (p : process) = List.filter (fun e -> not (List.exists (fun pre -> String.starts_with ~prefix:pre e) lowered_exts)) (Ir.extensions p)
+
+exception Lx_unmodelled of string
+let lx_refuse what = raise (Lx_unmodelled ("Barrel_model: " ^ what ^ " is not modelled yet (lang-ext)"))
+
 (* ---------------- The machine ---------------- *)
 
 type port = Tport | Fifo of int (* the study's bit FIFOs, this many bits *)
@@ -221,6 +238,7 @@ let rec ops x =
           (List.rev l)
   | Is _ | Rises _ | Falls _ -> 2
   | Stable _ | Has_data _ | Has_room _ -> 2
+  | Index _ -> lx_refuse "table index"
 
 let rec dest_parts d = match d.e with Concat l -> List.concat_map dest_parts l | _ -> [ d ]
 
@@ -388,6 +406,7 @@ let rec show_cond (x : expr) =
   | Select (a, h, l) -> Printf.sprintf "%s[%d:%d]" (show_cond a) h l
   | Concat l -> "{" ^ String.concat "," (List.map show_cond l) ^ "}"
   | Shift (a, l) -> "shift(" ^ String.concat "," (List.map show_cond (a :: l)) ^ ")"
+  | Index (t, i) -> Printf.sprintf "%s[%s]" t.tbl_name (show_cond i)
 
 let rec cond_vars (x : expr) =
   match x.e with
@@ -834,7 +853,7 @@ let rec items st fr ~sending l =
 
 and item st fr ~sending (n : node) =
   match n with
-  | Field { x; bits; into } ->
+  | Field { x; bits; into; order = _ (* lx-clock: field ~order *) } ->
       if sending then (
         flush_skip st fr;
         let nw = chunks x.width in
@@ -1001,7 +1020,7 @@ and item st fr ~sending (n : node) =
         op st 1)
       else (match else_ with Some steps -> handler st steps; op st 1 | None -> ());
       fr.fsoft <- outer
-  | Chars { parity; stop; ok; over; else_ } ->
+  | Chars { parity; stop; ok; over; else_; data = _ (* lx-alpha: chars ~data *) } ->
       flush_pending st fr;
       flush_skip st fr;
       if ok <> None && not sending then op st 1;
@@ -1099,7 +1118,7 @@ and item st fr ~sending (n : node) =
 
 and stream st fr ~sending (s : node) =
   match s with
-  | Stream { ch; words; until; count; into; else_ } ->
+  | Stream { ch; words; until; count; into; else_; keep = _ (* lx-data: stream ~keep *) } ->
       flush_pending st fr;
       flush_skip st fr;
       let w = ch.chan_width in
@@ -1186,6 +1205,7 @@ let line_mode (l : line) =
       let segs = List.init n (fun i -> match (seg i zero, seg i one) with Some a, Some b -> min a b | Some a, None | None, Some a -> a | None, None -> 1) in
       let ph = phase_cycles (r :: List.filter_map (fun (_, t) -> tmin t) (zero @ one)) in
       (Tpulses, Option.map (fun p -> max p 1) p, ph r, List.map ph segs)
+  | Symbols _ -> lx_refuse "Timing.pulses symbols"
 
 let same_line (a : line) (b : line) =
   let wires = Option.map (fun p -> List.map (fun (q : pin) -> q.pin_id) (members p)) in
@@ -1196,6 +1216,7 @@ let timing_times = function
   | Clocked { t_low; t_high; t_hold; _ } -> [ t_low; t_high; t_hold ]
   | Clocked_by { t_hold; _ } -> [ t_hold ]
   | Pulses { zero; one; read } -> Option.to_list read @ List.map snd (zero @ one)
+  | Symbols { zero; one; others; read; _ } -> Option.to_list read @ List.map snd (zero @ one @ List.concat others)
 
 let rec first_item = function
   | (Crc { over; _ } | Stuffed { over; _ } | Monitored { over; _ } | Arbitration { over; _ }) :: _ -> first_item over
@@ -1219,7 +1240,7 @@ let hw_hunt_ok (line : line) (h : hunt) its =
     | [] -> None
   in
   w >= 1 && w <= 16 && (match h.pattern.e with Const _ -> true | _ -> false) && line.coding <> Nrzi && lanes line = 1
-  && (match line.timing with Period { bit; _ } -> (match tmin bit with Some b -> b <= 4095 | None -> false) | Clocked _ | Clocked_by _ -> true | Pulses _ -> false)
+  && (match line.timing with Period { bit; _ } -> (match tmin bit with Some b -> b <= 4095 | None -> false) | Clocked _ | Clocked_by _ -> true | Pulses _ | Symbols _ -> false)
   &&
   let rec ok its =
     match first its with
@@ -1354,8 +1375,8 @@ let armed_size (line : line) (its : node list) =
   | _ when line.coding <> Nrz || lanes line > 1 -> None
   | _ -> (
       match its with
-      | [ Chars { parity; stop; over = [ Field { x; bits = None; into = None } ]; _ } ] when x.width = 8 || x.width = 16 -> Some (1 + 8 + (if parity <> None then 1 else 0) + stop)
-      | [ Field { x; bits = None; into = None } ] when x.width <= 16 -> Some x.width
+      | [ Chars { parity; stop; data = 8; over = [ Field { x; bits = None; into = None; order = None } ]; _ } ] when x.width = 8 || x.width = 16 -> Some (1 + 8 + (if parity <> None then 1 else 0) + stop)
+      | [ Field { x; bits = None; into = None; order = None } ] when x.width <= 16 -> Some x.width
       | _ -> None)
 
 let machine_armed pinned (body : node list) =
@@ -1572,7 +1593,7 @@ let timer n = if n <= t_max then 2 else 7
 (* A branch on the first wire bit can queue a reply before reading
    the suffix. Only match a directly adjacent, single-register field. *)
 let rec steps st = function
-  | (Receive (line, None, [Field {x = {e = Reg (_, _, id); width}; bits = None; into = None}]) as rx)
+  | (Receive (line, None, [Field {x = {e = Reg (_, _, id); width}; bits = None; into = None; order = None}]) as rx)
     :: Branch ({e = Select ({e = Reg (_, _, rid); _}, h, l); _}, a, b) :: tail
     when id = rid && width > 3 && width <= 16 && h = l && h = width - 1
       && line.bit_order = Msb_first && line.coding = Nrz && lanes line = 1

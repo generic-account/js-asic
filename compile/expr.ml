@@ -233,6 +233,7 @@ and eval s ?(inv = false) x : v =
     | Mux (sel, l) -> mux s ~inv sel l x.width
     | Shift (by, l) -> shift s ~inv by l x.width
     | Op (o, _) -> unsupported "operator %s" o
+    | Index _ -> unsupported "IR version 2: a table index (engine target)"
   in
   if r.w <> x.width then unsupported "width %d for %s (%d)" r.w (Irshow.expr x) x.width;
   r

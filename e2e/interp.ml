@@ -25,6 +25,7 @@ module B = Hardcaml.Bits
 type out = R.out = { value : bool; enable : bool }
 
 exception Unsupported = R.Unsupported
+exception Timing_violation = R.Timing_violation
 
 type status = R.status = Idle | Busy | Done | Failed of int | Stopped
 
@@ -73,8 +74,9 @@ let pins = R.pins
 let index = R.index
 let resolve = R.resolve
 
-let create (prog : Ir.program) =
-  let i = R.create prog in
+(* [~jitter] is the interpreter's (the RTL has its own costs) *)
+let create ?jitter (prog : Ir.program) =
+  let i = R.create ?jitter prog in
   let itrace = Trace.create () in
   let t = { i; rtl = None; prog; test = !current_test; note = ""; itrace; irec = Trace.pins itrace; stopped = []; limit_hit = false } in
   (match image prog with
@@ -139,6 +141,22 @@ let read t inst name =
   host t "read" inst name (hex v);
   on_rtl t (fun r -> Rtl.read r inst name);
   v
+
+(* lx-data: table and array elements; the RTL's host has no element
+   access yet, so a bench that uses them ends its RTL (SKIP) *)
+let no_elt t what = on_rtl t (fun _ -> failwith ("no host " ^ what ^ " on the RTL host yet (lang-ext arrays)"))
+
+let write_elt t inst name i v =
+  R.write_elt t.i inst name i v;
+  host t "write_elt" inst (Printf.sprintf "%s[%d]" name i) (hex v);
+  no_elt t "write_elt"
+
+let read_elt t inst name i =
+  let v = R.read_elt t.i inst name i in
+  host t "read_elt" inst (Printf.sprintf "%s[%d]" name i) (hex v);
+  no_elt t "read_elt";
+  v
+(* /lx-data *)
 
 let push t inst name v =
   let ok = R.push t.i inst name v in

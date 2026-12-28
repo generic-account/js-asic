@@ -368,7 +368,7 @@ let arms = function
   | _ -> []
 
 let plain_exprs = function
-  | Field { x; bits; into } -> (x :: Option.to_list bits) @ Option.to_list into
+  | Field { x; bits; into; _ } -> (x :: Option.to_list bits) @ Option.to_list into
   | Expect (c, _) | Reserved c | Skip c -> [ c ]
   | Stream { words; count; _ } -> Option.to_list words @ Option.to_list count
   | Crc { ok; _ } | Chars { ok; _ } -> Option.to_list ok

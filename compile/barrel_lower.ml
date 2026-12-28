@@ -46,6 +46,12 @@ exception Out_of_regs of string
 
 let unsupported = T.unsupported
 
+(* IR version 2 (docs/studies/lang-ext.md): a construct not lowered yet.
+   [lower] refuses a process with any construct outside
+   Barrel_model.lowered_exts first (Barrel_model.unlowered); these are the
+   nodes' places in the lowering, each group's to fill. *)
+let lx_refuse what = unsupported "barrel: %s is not lowered yet (docs/studies/lang-ext.md)" what
+
 (* ---------------- Timing trace ---------------- *)
 
 type ev_kind =
@@ -481,6 +487,7 @@ let rec show_cond (x : expr) =
   | Select (a, h, l) -> Printf.sprintf "%s[%d:%d]" (show_cond a) h l
   | Concat l -> "{" ^ String.concat "," (List.map show_cond l) ^ "}"
   | Shift (a, l) -> "shift(" ^ String.concat "," (List.map show_cond (a :: l)) ^ ")"
+  | Index (t, i) -> Printf.sprintf "%s[%s]" t.tbl_name (show_cond i)
 
 let chan_ix st (ch : channel) =
   let rec ix i = function [] -> None | c :: r -> if c = ch.chan_id then Some i else ix (i + 1) r in
@@ -912,6 +919,7 @@ and evalc st ?dst (x : expr) : cv =
       in
       emit st (Evt { rd = d; src });
       Val { ws = [ Wr (d, dst = None) ]; width = 1 }
+  | Index _ -> lx_refuse "a table index"
 
 (* a 1-bit test into the flags: Z set when [x] is 0, unless a Flag *)
 and test st (x : expr) : B.cc =
@@ -2990,7 +2998,7 @@ and item1 st fr ~sending (n : node) =
   in
   with_cat st c @@ fun () ->
   match n with
-  | Field { x; bits; into } ->
+  | Field { x; bits; into; order = _ (* lx-clock: field ~order *) } ->
       if sending then (
         flush_skip st fr;
         (* read back: these words are keep items (their results are the IN's below) *)
@@ -3307,7 +3315,7 @@ and item1 st fr ~sending (n : node) =
         | None -> ());
       fr.soft <- outer;
       List.iter (release st) s.s_regs
-  | Chars { parity; stop; ok; over; else_ } ->
+  | Chars { parity; stop; ok; over; else_; data = _ (* lx-alpha: chars ~data *) } ->
       flush_pending st fr;
       flush_skip st fr;
       let okr = match ok with Some _ when not sending -> let r = alloc st in emit st (Ldi { rd = r; imm = 1 }); Some r | _ -> None in
@@ -3420,7 +3428,7 @@ and flush_soft_partial_if st fr = if fr.soft <> None then flush_soft_partial st 
 
 and stream st fr ~sending (s : node) =
   match s with
-  | Stream { ch; words; until; count; into; else_ } ->
+  | Stream { ch; words; until; count; into; else_; keep = _ (* lx-data: stream ~keep *) } ->
       flush_pending st fr;
       flush_skip st fr;
       let ci = chan_ix st ch in
@@ -3884,6 +3892,7 @@ let line_mode (l : line) =
   | Clocked_by { min_period; _ } -> (Ttheirs, time_min min_period, time_min min_period / 2)
   | Pulses { zero; one; read } ->
       (Tsoft, min (sym_len zero) (sym_len one), match read with Some r -> time_min r | None -> first_diff zero one)
+  | Symbols _ -> lx_refuse "Timing.pulses symbols"
 
 (* the chip's port classes (bchip.ml): co on driving classes; the table and hs on uio and lead *)
 let port_feat p = (Js_asic.Bchip.params (Js_asic.Bchip.cls_of p)).feat
@@ -3909,7 +3918,7 @@ let rec reads_back (l : node list) =
     l
 
 let idle_mode (l : line) ~drives = if not drives then 0 else match l.idle with Low -> Pm.idle_drv | High -> Pm.idle_drv lor Pm.idle_lvl | Released -> 0
-let edge_bit = function Rise -> Pm.erise | Fall -> Pm.efall
+let edge_bit = function Rise -> Pm.erise | Fall -> Pm.efall | Both -> lx_refuse "~sample:Both"
 
 (* a period line with a run-time bit time or read point *)
 let runtime_period (l : line) =
@@ -3962,7 +3971,7 @@ let line_conf st (l : line) ~recv ~chars ~readback =
           | None -> unsupported "a bit phase over %d x 256 cycles" Rm.phase_max
       in
       ({ mode = base lor es lor rsy; pa; pb; ext = rnet @ tick }, None)
-  | Clocked { clock; sample; idle = cidle; t_low; t_high; t_hold } ->
+  | Clocked { clock; sample; idle = cidle; t_low; t_high; t_hold; read = _ (* lx-clock: clocked ~read *) } ->
       let tl = time_min t_low and th = time_min t_high + od_rise clock in
       let idle_ph, act_ph = if cidle = High then (th, tl) else (tl, th) in
       (* the leading edge leaves the idle level *)
@@ -3994,6 +4003,7 @@ let line_conf st (l : line) ~recv ~chars ~readback =
       let k = net_of st clock in
       ({ mode = base lor Pm.ck lor Pm.csel k lor edge_bit sample; pa = time_min t_hold; pb = 1; ext = rnet }, None)
   | Pulses _ -> assert false
+  | Symbols _ -> lx_refuse "Timing.pulses symbols"
 
 (* The registers a line sets at run time (after its configuration):
    (length, port, register 1 = a / 2 = b). *)
@@ -4016,6 +4026,7 @@ let runtime_regs (l : line) ~port ~cport =
       (if rt t_low then [ (p, low_r) ] else []) @ if rt t_high then [ (p, high_r) ] else []
   | Clocked_by { t_hold; _ } -> if rt t_hold then [ (port, 1) ] else []
   | Pulses _ -> []
+  | Symbols _ -> lx_refuse "Timing.pulses symbols"
 
 (* PCFG each register (LDI, PCFG), unless the port has this configuration
    on every path here; [skip]: registers set at run time just after *)
@@ -4333,7 +4344,7 @@ let hw_hunt_ok (line : line) (h : hunt) its =
     | [] -> None
   in
   !use_hs && w >= 1 && w <= 16 && const h.pattern && line.coding <> Nrzi && lanes line = 1
-  && (match line.timing with Period { bit; _ } -> time_min bit <= 4095 | Clocked _ | Clocked_by _ -> true | Pulses _ -> false)
+  && (match line.timing with Period { bit; _ } -> time_min bit <= 4095 | Clocked _ | Clocked_by _ -> true | Pulses _ | Symbols _ -> false)
   &&
   let rec ok its =
     match first its with
@@ -5206,8 +5217,8 @@ let armed_size (line : line) (its : node list) =
   | _ when line.coding <> Nrz || lanes line > 1 -> None
   | _ -> (
       match its with
-      | [ Chars { parity; stop; over = [ Field { x; bits = None; into = None } ]; _ } ] when x.width = 8 || x.width = 16 -> Some (1 + 8 + (if parity <> None then 1 else 0) + stop)
-      | [ Field { x; bits = None; into = None } ] when x.width <= 16 -> Some x.width
+      | [ Chars { parity; stop; data = 8; over = [ Field { x; bits = None; into = None; order = None } ]; _ } ] when x.width = 8 || x.width = 16 -> Some (1 + 8 + (if parity <> None then 1 else 0) + stop)
+      | [ Field { x; bits = None; into = None; order = None } ] when x.width <= 16 -> Some x.width
       | _ -> None)
 
 let machine_armed st pins (body : node list) =
@@ -5758,6 +5769,9 @@ let candidates (inst : instance) = List.concat_map (fun (id, w, n) -> List.init 
 (* [chosen]: the var words promoted (to r7, r6, ...); default: the
    [promote] most used *)
 let lower ?chosen ?(promote = 0) (inst : instance) =
+  (match Protodsl.Barrel_model.unlowered inst.process with
+  | [] -> ()
+  | l -> unsupported "barrel: not lowered yet (docs/studies/lang-ext.md): %s" (String.concat ", " l));
   let homes = Hashtbl.create 32 in
   let chosen = match chosen with Some c -> c | None -> List.filteri (fun i _ -> i < promote) (candidates inst) in
   let regs = List.mapi (fun i (id, k, _) -> Hashtbl.replace homes (id, k) (Hreg (7 - i)); 7 - i) chosen in

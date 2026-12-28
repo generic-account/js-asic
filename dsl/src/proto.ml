@@ -2670,7 +2670,7 @@ let rec check u c n =
       err "%s %s: tests a var this side reads later in the frame" what (show x)
   in
   match n with
-  | Field { x; bits; into } ->
+  | Field { x; bits; into; _ } ->
       Option.iter (uses "field ~bits" ~later:(stored ~reads:c.reads n @ c.later)) bits;
       due ~own:(own_work ~sending:(not c.reads) n) ("field " ^ show x ^ Option.fold ~none:"" ~some:(fun b -> " ~bits:" ^ show b) bits) n;
       let rec storable x = match x.e with Reg ((Var | Result), _, _) -> true | Concat l -> List.for_all storable l | _ -> false in
@@ -2692,7 +2692,7 @@ let rec check u c n =
       due ~ours:false ~own:(own_work ~sending:(not c.reads) n) ("skip " ^ show k) n;
       uses "skip" ~later:c.later k;
       temps_of "skip" k
-  | Stream { ch; words; until; count; into; else_ } ->
+  | Stream { ch; words; until; count; into; else_; _ } ->
       (* a sender that has lost arbitration reads, into [into] *)
       let ch = match into with Some d when c.reads -> d | _ -> ch in
       add_chan u ch;
@@ -2888,6 +2888,7 @@ let rec check u c n =
       expr u x;
       if ops x > 0 then
         check_temps ("push " ^ show x) x (if x.width = 1 then (0, 1) else (1, 0)) (0, 0)
+  | Timed _ -> assert false (* core_process removed it *)
 
 let uses_of (p : process) =
   let p = core_process p in
@@ -3395,6 +3396,7 @@ let program_words ?(share = true) (p : process) =
     | Commit _ -> 1
     | Store (t, i, v) -> ops i + ops v + (t.len * (1 + chunks t.elt))
     | Repeat { count; index; _ } -> 1 + ops count + repeat_pass index
+    | Timed _ -> assert false (* core_process removed it *)
   in
   (* the shared end words of errors, and the handlers (the compiler keeps
      one copy of each, per machine if it has a goto or a machine with ~on) *)
@@ -3561,7 +3563,8 @@ let program_words ?(share = true) (p : process) =
           | Wait _ -> leaf ~site:false ~ret:false ()
           | Acc_check _ -> leaf ~site:false ~ret:false ()
           | Peek _ | Commit _ | Store _ -> leaf ()
-          | Repeat _ -> leaf ~site:false ())
+          | Repeat _ -> leaf ~site:false ()
+          | Timed _ -> assert false (* core_process removed it *))
         l
     in
     go ctx l;
@@ -3791,9 +3794,9 @@ module Barrel = struct
     { line; recv = x.recv; p = x.p; slots = r.slots; pause = r.at_top.pause; tightest = r.at_top.tight; slack = r.at_top.slack; max_p = r.max_p; problem }
 
   let needs ?(sram_words = default_sram_words) (p : process) =
-    match Ir.extensions p with
+    match M.unlowered p with
     | _ :: _ as l ->
-        (* Barrel_model does not know IR version 2 yet (docs/studies/lang-ext.md) *)
+        (* the IR version 2 constructs the barrel does not lower yet (Barrel_model.lowered_exts) *)
         { process = p.p_name; slots = None; pauses = false; xfers = []; ports = 0; clocks = 0; watches = 0; low = 0; flags = 0; ons = 0; words = 0;
           problems = [ Printf.sprintf "process %s: not on the barrel target yet (no barrel lowering; docs/studies/lang-ext.md): %s" p.p_name (String.concat ", " l) ] }
     | [] ->

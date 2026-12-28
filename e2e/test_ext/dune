@@ -1,0 +1,19 @@
+; The language extensions' benches (dsl/interp/test_ext, docs/studies/
+; lang-ext.md) against the barrel chip, as e2e/test does for the board
+; tests: each file copied with Protointerp's Interp replaced by E2e's. A
+; bench whose program the barrel refuses (a construct not lowered) is a
+; SKIP with the compiler's reason. test_ext.exe [TEST ...]; E2E_OUT=file.
+(rule
+ (targets harness.ml t_ext_alpha.ml t_ext_clock.ml t_ext_data.ml t_ext_timing.ml test_ext.ml)
+ (deps
+  (glob_files %{project_root}/dsl/interp/test_ext/*.ml)
+  %{project_root}/dsl/interp/test/harness.ml)
+ (action
+  (bash
+   "for t in %{targets}; do f=%{project_root}/dsl/interp/test_ext/$t; [ -f $f ] || f=%{project_root}/dsl/interp/test/$t; sed -e 's/open Protointerp/open E2e/' -e 's/Protointerp\\.Interp/E2e.Interp/' -e 's/try f () with ex ->/try E2e.Interp.begin_test n; f () with ex ->/' $f > $t; done")))
+
+(executable
+ (name test_ext)
+ (libraries protodsl protointerp jscompile js_asic e2e hardcaml)
+ (preprocess
+  (pps ppx_proto)))

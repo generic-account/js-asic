@@ -375,7 +375,7 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
                     List.init (H.words_of_width w) (fun j ->
                         match List.assoc_opt (id, j) homes with Some (Lay.Page o) -> o | Some (Reg _) -> -2 | None -> -1)
                   in
-                  { H.r_name = name; r_kind = (match k with Ir.Param -> H.Param | Result -> Result | Var -> Var); r_width = w; r_offs = offs })
+                  { H.r_name = name; r_kind = (match k with Ir.Param -> H.Param | Result -> Result | Var -> Var | Shared -> Var (* lx-data: shared vars *)); r_width = w; r_offs = offs })
                 (regs_of ii.process)
             in
             (* the thread's line k -> its chip ports (one port per pin) *)

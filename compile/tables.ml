@@ -63,9 +63,9 @@ let line_entry env (p : I.params) (l : line) =
         let smp = match sample with Some _ -> `L1 | None -> if l.coding = Manchester then `Three_quarters else `Half in
         let sjw = match resync with None -> 0 | Some t -> const_time "~resync" t in
         (Bc.Period { smp; sjw }, None, Some bit, sample)
-    | Clocked { clock; sample; idle; t_low; t_high; t_hold } ->
+    | Clocked { clock; sample; idle; t_low; t_high; t_hold; read = _ } ->
         (Bc.Clocked { fall = sample = Fall; cki = isa_level idle; hold = const_time "t_hold" t_hold }, Some clock, Some t_low, Some t_high)
-    | Clocked_by { clock; sample; t_hold; min_period = _ } ->
+    | Clocked_by { clock; sample; t_hold; min_period = _; _ } ->
         (* min_period is the checker's: the slot does not hold it *)
         (Bc.Clocked_by { fall = sample = Fall; hold = const_time "t_hold" t_hold }, Some clock, None, None)
     | Pulses { zero; one; read } ->
@@ -77,6 +77,7 @@ let line_entry env (p : I.params) (l : line) =
           | _ -> unsupported "an empty pulse symbol"
         in
         (Bc.Pulses { zero = sym zero; one = sym one }, None, read, None)
+    | Symbols _ -> unsupported "IR version 2: symbols (engine target)"
   in
   let l0, r0 = slot_time env l0 and l1, r1 = slot_time env l1 in
   Bc.line_bytes p
@@ -88,7 +89,7 @@ let line_entry env (p : I.params) (l : line) =
       lanes = lanes_of l;
       idle = isa_level l.idle;
       lsb_first = l.bit_order = Lsb_first;
-      coding = (match l.coding with Nrz -> Bc.Nrz | Nrzi -> Bc.Nrzi | Manchester -> Bc.Manchester);
+      coding = (match l.coding with Nrz -> Bc.Nrz | Nrzi -> Bc.Nrzi | Manchester -> Bc.Manchester | Cells _ -> unsupported "IR version 2: Coding.cells (engine target)");
       l0;
       l1;
       r0;

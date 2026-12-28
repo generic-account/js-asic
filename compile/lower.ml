@@ -476,7 +476,7 @@ let field_payloads st s (fr : frame) x bits into =
 (* An item's words, with their leaf events. *)
 let payloads st s fr n : (I.payload * leaf option) list =
   match n with
-  | Field { x; bits; into } -> List.map (fun p -> (p, None)) (field_payloads st s fr x bits into)
+  | Field { x; bits; into; _ } -> List.map (fun p -> (p, None)) (field_payloads st s fr x bits into)
   | Expect (c, e) -> List.map (fun p -> (p, if e = [] then None else Some (Memo e))) (consts fr c ~expect:(e <> []))
   | Reserved c -> List.map (fun p -> (p, None)) (consts fr c ~expect:false)
   | Skip x -> [ (I.Skip (amount s x), None) ]
@@ -762,6 +762,7 @@ and transfer st sc n k =
     | Clocked { t_low; t_high; t_hold; _ } -> [ t_low; t_high; t_hold ]
     | Clocked_by { t_hold; _ } -> [ t_hold ]
     | Pulses { zero; one; read } -> Option.to_list read @ List.map snd (zero @ one)
+    | Symbols _ -> unsupported "IR version 2: symbols (engine target)"
   in
   ignore
     (C.record st.c ~what:(st.tr ^ ": " ^ what ^ " setup") ~kind:C.Setup ~expect:common (fun () ->
@@ -984,7 +985,7 @@ and frame_item st sc fr n k =
       let v = Option.map (fun v -> const_value v = Some 1) value in
       let h = Option.map (handler st sc) (match else_ with Some (_ :: _ as e) -> Some e | _ -> None) in
       with_region (Rstf (after, v, h)) (fun () -> frame_items st sc fr over k)
-  | Chars { parity; stop; ok; over; else_ } ->
+  | Chars { parity; stop; ok; over; else_; _ } ->
       let ok = Option.map (fun o -> match o.e with Reg (_, _, id) -> flag_of env id | _ -> unsupported "chars ~ok") ok in
       let h = Option.map (handler st sc) (match else_ with Some (_ :: _ as e) -> Some e | _ -> None) in
       with_region (Rchr (parity, stop, ok, h)) (fun () -> frame_items st sc fr over k)
