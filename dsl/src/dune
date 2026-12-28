@@ -1,3 +1,7 @@
+; barrel_model.ml (the barrel checker, owned by the ISA/compiler work) does
+; not handle IR version 2's constructs yet: proto.ml rejects them before it
+; runs (Ir.extensions), so its incomplete matches are warnings, not errors.
 (library
  (name protodsl)
+ (flags (:standard -warn-error -8-9))
  (libraries hardcaml))

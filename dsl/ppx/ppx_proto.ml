@@ -4,7 +4,7 @@
 open Ppxlib
 
 let kinds =
-  [ "pin"; "param"; "result"; "var"; "from_host"; "to_host"; "transaction"; "process"; "program" ]
+  [ "pin"; "param"; "result"; "var"; "from_host"; "to_host"; "transaction"; "process"; "program"; "anchor"; "shared"; "acc"; "table" ]
 
 let declare ~loc kind name e =
   let fn = Ast_builder.Default.evar ~loc ("Protodsl.Proto.Declare." ^ kind) in

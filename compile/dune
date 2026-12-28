@@ -1,5 +1,9 @@
 ; The microcode compiler: a built protocol program's IR (dsl/src/ir.ml)
 ; into engine programs of hw/src/isa.ml, their configuration and host image.
+; IR version 2's constructs are not lowered yet (compile.ml rejects a
+; process that uses them, Ir.extensions), so incomplete matches over them
+; are warnings, not errors.
 (library
  (name jscompile)
+ (flags (:standard -warn-error -8-9))
  (libraries protodsl js_asic))

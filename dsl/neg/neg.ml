@@ -124,7 +124,8 @@ let () =
       Timing.pulses ~zero:[ (high, cycles 10); (low, cycles 10) ] ~one:[ (high, cycles 20); (low, cycles 5) ] ~read:(cycles 2) ());
   expect_error "empty zero" (fun () -> pulses [] pulse 1);
   expect_error "empty one" (fun () -> pulses pulse [] 1);
-  expect_error "different pulse starts" (fun () -> pulses pulse [ low, cycles 5 ] 1);
+  (* symbols may start at other levels (lang-ext F2); a point reader may not *)
+  expect_error "different pulse starts" (fun () -> proc "dps" [ receive (line ~rx (pulses pulse [ low, cycles 5 ] 1)) [ field v ] ]);
   expect_error "read at shorter symbol end" (fun () -> pulses pulse [ high, cycles 3 ] 3);
   expect_error "zero duration pulse" (fun () -> pulses pulse [ high, cycles 0; low, cycles 3 ] 1);
   expect_error "release output in pulse" (fun () -> line ~tx (pulses pulse [ high, cycles 3; released, cycles 2 ] 2));
@@ -1061,4 +1062,8 @@ let () =
     (proc "hg" [ machine 0 (function 0 -> [ stf 1 ] | _ -> []); v := w; machine 0 (function 0 -> [ stf 1; hold (cycles 1) ] | _ -> []) ]);
   need "a handler's goto, one machine" "contexts" 1 (proc "hg1" [ machine 0 (function 0 -> [ stf 1; stf 1 ] | _ -> []) ]);
   barrel_cases ();
-  if !failures > 0 then exit 1
+  Neg_timing.cases ();
+  Neg_alpha.cases ();
+  Neg_data.cases ();
+  Neg_clock.cases ();
+  if !failures + !Neg_util.failures > 0 then exit 1
