@@ -64,22 +64,7 @@ let names = [ "port_flags"; "slot_ctr"; "slot_table"; "sched_vx"; "sched_tidx"; 
 
 let config = { Cs.Config.default with is_internal_port = Some (fun s -> List.exists (fun n -> List.mem n names) (Hardcaml.Signal.names s)) }
 
-(* the SPI waveform of a frame: cs low 2, then per bit: mosi with sclk low
-   2 cycles, sclk high 2 (miso sampled in its first), then sclk low 2, cs
-   high 3 (hw/test/test_barrel.ml's [transfer]) *)
-let wave bits =
-  let a = ref [] in
-  let add n st = for _ = 1 to n do a := st :: !a done in
-  add 2 (true, false, false, false);
-  List.iter
-    (fun b ->
-      add 2 (true, false, b, false);
-      add 1 (true, true, b, true);
-      add 1 (true, true, b, false))
-    bits;
-  add 2 (true, false, false, false);
-  add 3 (false, false, false, false);
-  Array.of_list (List.rev !a)
+let wave = Js_asic.Host_spi_model.wave
 
 let value x = Bits.to_int !x
 let now t = match t.zero with Some z -> t.cycle - z | None -> -1

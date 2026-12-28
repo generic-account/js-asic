@@ -84,24 +84,19 @@ let pins t ~cs ~sclk ~mosi =
   t.host_ui <- b (not cs) 7 lor b sclk 5 lor b mosi 6
 ;;
 
-(* one SPI frame (mode 0, 2 cycles per half bit); the bytes read back *)
+(* one SPI frame (Host_spi_model.wave); the bytes read back *)
 let transfer t bits =
-  pins t ~cs:true ~sclk:false ~mosi:false;
-  run t 2;
   let byte = ref 0 in
+  let n = ref 0 in
   let got = ref [] in
-  List.iteri bits ~f:(fun n bit ->
-    pins t ~cs:true ~sclk:false ~mosi:bit;
-    run t 2;
-    pins t ~cs:true ~sclk:true ~mosi:bit;
+  Array.iter (Spi.wave bits) ~f:(fun (cs, sclk, mosi, sample) ->
+    pins t ~cs ~sclk ~mosi;
     cycle t;
-    byte := ((!byte lsl 1) lor (value t.o.uo_out lsr 7)) land 255;
-    if n >= 32 && n % 8 = 7 then got := !byte :: !got;
-    cycle t);
-  pins t ~cs:true ~sclk:false ~mosi:false;
-  run t 2;
-  pins t ~cs:false ~sclk:false ~mosi:false;
-  run t 3;
+    if sample
+    then (
+      byte := ((!byte lsl 1) lor (value t.o.uo_out lsr 7)) land 255;
+      if !n >= 32 && !n % 8 = 7 then got := !byte :: !got;
+      Int.incr n));
   List.rev !got
 ;;
 

@@ -17,3 +17,22 @@ let read ?(fixed = false) addr n =
   if n < 0 then invalid_arg "SPI length";
   bits (header fixed 128 addr @ [ 0 ] @ List.init n (fun _ -> 0))
 ;;
+
+(* The waveform of a frame, one (cs, sclk, mosi, sample) per clock (the
+   one definition; hw/test/test_barrel.ml and e2e/rtl.ml drive it): cs
+   low 2, then per bit mosi with sclk low 2, sclk high 2 (miso sampled in
+   its first), then sclk low 2, cs high 3. Mode 0, 2 clocks per half bit. *)
+let wave bits =
+  let a = ref [] in
+  let add n st = for _ = 1 to n do a := st :: !a done in
+  add 2 (true, false, false, false);
+  List.iter
+    (fun b ->
+      add 2 (true, false, b, false);
+      add 1 (true, true, b, true);
+      add 1 (true, true, b, false))
+    bits;
+  add 2 (true, false, false, false);
+  add 3 (false, false, false, false);
+  Array.of_list (List.rev !a)
+;;
