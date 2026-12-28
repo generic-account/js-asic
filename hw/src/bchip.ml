@@ -74,6 +74,27 @@
                     the stale head and do not pop; pushes into a full one are
                     dropped: the host checks count (bchan +4) first.
 
+   Chip packages (hw/pkg/pkg.ml, CHIP_PKG; the above is the default):
+   the barrel's threads, ports and ~on entries, the ports' classes and
+   features ([params]: the class's set, then the package's tokens), the
+   cond unit's stamps and filters, and two structures:
+   - Pin mux (mux packages): [ports] ports for the 20 pins. Port p reads
+     the pin of its input select (host 0x3240 + p, 5 bits: pin numbers as
+     the default chip's ports; reset 0) for its pin_s, RDP and pin event
+     sources, and its AT hold level (the pin's level and drive). Drivable
+     pin q (q < 15) is driven by the port of its output select (0x3260 +
+     q, 1 + port; 0, the reset: none, released and low), then the pin
+     driver above (clock nets) and, on uio 1..3, the lead's lanes (port 0;
+     its lanes are uio 1..3 wherever its own pin is). Read back at the
+     same addresses. The image (Bhost "pinmux") writes both; the cond
+     unit, the clock nets' pins and the pin drivers stay per pin.
+   - 1P data SRAM (One_port packages): one RM_IHPSG13_1P_1024x16, its port
+     arbitrated by data1p.ml: the threads' requests always go (cycle for
+     cycle as the 2P chip); the host's word writes and its read buffer
+     take the free cycles (the image keeps a slot entry empty, so one comes
+     every 8 cycles); a host channel push reaches bchan in the cycle its
+     word is written; the host waits Bhost.host_gap cycles after each byte.
+
    Reset: rst_n through a two-flop synchroniser (asynchronous assert,
    synchronous release), whose output is the reset of every flop and latch
    (host_spi's too, through its [?reset]). *)
@@ -409,27 +430,16 @@ let create (i : _ I.t) : _ O.t =
   and h_pop = bus.read &: odd &: win_r in
   let b_wire = Barrel.I.map Barrel.I.port_widths ~f:wire in
   let bo = Barrel.create { b_wire with clock; reset; bus } in
-  (* 1P: the host's word write (a data word or a channel push) waits in a
-     1-deep register for a cycle the threads leave the SRAM free and the
-     host pops nothing; a push reaches the channel in that cycle *)
-  let arb =
-    if not one_port
-    then None
-    else (
-      let a_req = bo.mem_req in
-      let hw_v = wire 1 in
-      let hw_push = r ~enable:(bus.write &: odd &: (data_r |: win_r)) win_r
-      and hw_ch = r ~enable:(bus.write &: odd &: win_r) bus_ch
-      and hw_addr = r ~enable:(bus.write &: odd &: data_r) (select bus.addr 10 1)
-      and hw_data = r ~enable:(bus.write &: odd &: (data_r |: win_r)) (bus.wdata @: stage_lo) in
-      let service = hw_v &: ~:a_req &: ~:h_pop in
-      hw_v <== r ((bus.write &: odd &: (data_r |: win_r)) |: (hw_v &: ~:service));
-      Some (a_req, hw_v, hw_push, hw_ch, hw_addr, hw_data, service))
-  in
+  (* 1P packages: the data SRAM's arbiter (data1p.ml); its push goes to
+     the channels in the cycle it writes the ring word *)
+  let module D1 = Data1p.Make (struct let aw = 10 let dw = 16 end) in
+  let d1_in = if one_port then Some (D1.I.map D1.I.port_widths ~f:wire) else None in
+  let d1 = Option.map d1_in ~f:D1.create in
+  let hw_ch = if one_port then Some (r ~enable:bus_push bus_ch) else None in
   let h_push, h_ch =
-    match arb with
-    | Some (_, _, hw_push, hw_ch, _, _, service) -> service &: hw_push, mux2 (service &: hw_push) hw_ch bus_ch
-    | None -> bus_push, bus_ch
+    match d1, hw_ch with
+    | Some d, Some c -> d.push, mux2 d.push c bus_ch
+    | _ -> bus_push, bus_ch
   in
   let ch =
     Bchan.create
@@ -445,7 +455,7 @@ let create (i : _ I.t) : _ O.t =
       }
   in
   let a_dout, host_word =
-    match arb with
+    match d1 with
     | None ->
       let b_port =
         let wen = (bus.write &: odd &: data_r) |: (h_push &: ch.h_ok) in
@@ -459,39 +469,31 @@ let create (i : _ I.t) : _ O.t =
         data_mem ~clock { addr = bo.mem_addr; ren = bo.mem_ren; wen = bo.mem_wen; din = bo.mem_din } b_port
       in
       a_dout, `Registered b_dout
-    | Some (a_req, hw_v, hw_push, _, hw_addr, hw_data, service) ->
-      (* 1P: one port. The threads' request (from X) always goes; the host
-         takes only cycles with none. Its reads go through a one-word
-         buffer (rb): the word the host's address previews (the data word
-         of the address, or the head of its channel window) is fetched
-         in a free cycle with no host write pending (so a read sees the
-         host's own writes), and every SRAM write to the buffered word
-         also writes the buffer (it stays the SRAM's word: the preview of
-         the 2P chip). The host waits (Bhost.host_gap): a read byte of a
-         word not yet buffered shows the old word. With an empty slot
-         entry (the image builder keeps one) a free cycle comes every 8
-         cycles at the latest. *)
-      let ra = mux2 data_r (select bus.addr 10 1) ch.h_addr in
-      let rb_v = wire 1
-      and rb_f = wire 1
-      and rb_a = wire 10
-      and rb_q = wire 16 in
-      let hit = rb_v &: (rb_a ==: ra) in
-      let fetch = (data_r |: win_r) &: ~:hit &: ~:rb_f &: ~:a_req &: ~:hw_v in
-      let x =
-        { addr = mux2 a_req bo.mem_addr (mux2 service (mux2 hw_push ch.h_addr hw_addr) ra)
-        ; ren = mux2 a_req bo.mem_ren fetch
-        ; wen = mux2 a_req bo.mem_wen (service &: (~:hw_push |: ch.h_ok))
-        ; din = mux2 a_req bo.mem_din hw_data
-        }
-      in
+    | Some d ->
+      let x = { addr = d.addr; ren = d.ren; wen = d.wen; din = d.din } in
       let dout = data_mem_1p ~clock x in
-      let snoop = x.wen &: (x.addr ==: rb_a) &: (rb_v |: rb_f) in
-      rb_a <== r ~enable:fetch ra;
-      rb_f <== r fetch;
-      rb_v <== r (~:fetch &: (rb_v |: rb_f));
-      rb_q <== r (mux2 snoop x.din (mux2 rb_f dout rb_q));
-      dout, `Buffered rb_q
+      let w = bus.write &: odd &: (data_r |: win_r) in
+      D1.I.iter2 (Option.value_exn d1_in)
+        { D1.I.clock
+        ; reset
+        ; t_req = bo.mem_req
+        ; t_addr = bo.mem_addr
+        ; t_ren = bo.mem_ren
+        ; t_wen = bo.mem_wen
+        ; t_din = bo.mem_din
+        ; h_wr = w
+        ; h_push = win_r
+        ; h_waddr = select bus.addr 10 1
+        ; h_wdata = bus.wdata @: stage_lo
+        ; h_pop
+        ; want = data_r |: win_r
+        ; ra = mux2 data_r (select bus.addr 10 1) ch.h_addr
+        ; ch_addr = ch.h_addr
+        ; ch_ok = ch.h_ok
+        ; dout
+        }
+        ~f:( <== );
+      dout, `Buffered d.q
   in
   let instr =
     prog_mem ~clock { addr = bo.prog_addr; ren = bo.prog_ren; wen = bo.prog_wen; din = bo.prog_din }
