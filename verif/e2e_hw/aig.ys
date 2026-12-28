@@ -1,0 +1,38 @@
+# The miter as an AIG, by the steps of SBY's model generation for its abc
+# engines (sby_core.py: design, design_prep, design_aiger), run in the
+# scenario directory (prove.sh). e2e.v carries the folded setup as its
+# initial values; registers without one (the symbolic words) start free.
+read_verilog -sv e2e.v
+read_verilog -formal harness.sv
+prep -top harness
+hierarchy -smtcheck
+scc -select; simplemap; select -clear
+memory_nordff
+async2sync
+chformal -assume -early
+opt_clean
+formalff -setundef -clk2ff -ff2anyinit -hierarchy
+chformal -live -fair -cover -remove
+opt_clean
+check
+setundef -undriven -anyseq
+opt -fast
+opt_clean
+delete */t:$print
+hierarchy -simcheck
+formalff -assume
+flatten
+setundef -undriven -anyseq
+setattr -unset keep
+delete -output
+opt -full
+techmap
+opt -fast
+memory_map -formal
+formalff -clk2ff -ff2anyinit
+simplemap
+dffunmap
+aigmap
+opt_clean
+stat
+write_aiger -I -B -zinit -no-startoffset -map design.aim -ywmap design.ywa design.aig

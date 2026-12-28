@@ -64,6 +64,15 @@ let names = [ "port_flags"; "slot_ctr"; "slot_table"; "sched_vx"; "sched_tidx"; 
 
 let config = { Cs.Config.default with is_internal_port = Some (fun s -> List.exists (fun n -> List.mem n names) (Hardcaml.Signal.names s)) }
 
+(* verif/e2e_hw (the chip-level formal): when set, each simulated cycle's
+   inputs (rst_n, ui_in, uio_in) are prepended to the list, so a run's
+   setup (load, boot, starts, go) can be replayed into the formal model *)
+let record : (int * int * int) list ref option ref = ref None
+
+let sim_cycle sim (i : Bits.t ref Bc.I.t) =
+  (match !record with Some r -> r := (Bits.to_int !(i.rst_n), Bits.to_int !(i.ui_in), Bits.to_int !(i.uio_in)) :: !r | None -> ());
+  Cs.cycle sim
+
 (* the SPI waveform of a frame: cs low 2, then per bit: mosi with sclk low
    2 cycles, sclk high 2 (miso sampled in its first), then sclk low 2, cs
    high 3 (hw/test/test_barrel.ml's [transfer]) *)
@@ -143,11 +152,11 @@ let create img =
   t.i.rst_n := Bits.gnd;
   t.i.ui_in := Bits.of_int ~width:8 0x80;
   t.i.ena := Bits.vdd;
-  Cs.cycle sim;
-  Cs.cycle sim;
+  sim_cycle sim t.i;
+  sim_cycle sim t.i;
   t.i.rst_n := Bits.vdd;
   for _ = 1 to 4 do
-    Cs.cycle sim
+    sim_cycle sim t.i
   done;
   t
 
@@ -216,7 +225,7 @@ let cycle t =
   t.i.uio_in := Bits.of_int ~width:8 !uio;
   let tbl () = match t.table with Some r -> Some (Cs.Reg.to_bits r) | None -> None in
   let before = if t.arm <> None then tbl () else None in
-  Cs.cycle t.sim;
+  sim_cycle t.sim t.i;
   (* go's table applied at this edge: the next cycle is go's slot-0 cycle *)
   (match t.arm with
   | Some ready when tbl () <> before ->
