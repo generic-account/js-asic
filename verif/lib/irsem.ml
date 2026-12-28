@@ -133,9 +133,14 @@ type oracle = {
 let default_oracle =
   { cuts = false; underrun = (fun _ -> true); wait = (fun _ _ -> [ true; false ]); avail = (fun _ _ -> [ true; false ]); on_state = (fun _ _ -> false); fire = (fun _ _ -> true); loop = (fun _ _ -> false) }
 
+(* the spec layer's fixed inputs (verif/spec/frame_kit.ml: a bus that
+   carries a given frame): an input's value by its name, else a symbol *)
+let input_value : (string -> int -> S.t option) ref = ref (fun _ _ -> None)
+
 let input st stream width =
   let k = Option.value ~default:0 (SM.find_opt stream st.pos) in
-  (S.var (st.ns ^ stream ^ "#" ^ string_of_int k) width, { st with pos = SM.add stream (k + 1) st.pos })
+  let name = st.ns ^ stream ^ "#" ^ string_of_int k in
+  ((match !input_value name width with Some v -> v | None -> S.var name width), { st with pos = SM.add stream (k + 1) st.pos })
 
 let emit st e =
   let adv = advances st.evs e in
@@ -148,12 +153,18 @@ let time_now st = S.var (st.ns ^ Printf.sprintf "time@%d" st.run) 16
 
 let assume st c = match S.to_bool c with Some true -> Some st | Some false -> None | None -> Some { st with pc = c :: st.pc }
 
+(* a pruning hook (the spec layer's bounds, verif/spec/frame_kit.ml): may
+   a fork's side (the state, its new path condition) be taken? Default: yes *)
+let feasible : (st -> S.t list -> bool) ref = ref (fun _ _ -> true)
+
 (* fork on a 1-bit condition: the states where it holds and where not *)
 let split st c f_true f_false =
   match S.to_bool c with
   | Some true -> f_true st
   | Some false -> f_false st
-  | None -> f_true { st with pc = c :: st.pc } @ f_false { st with pc = S.bnot c :: st.pc }
+  | None ->
+      let side c f = let pc = c :: st.pc in if !feasible st pc then f { st with pc } else [] in
+      side c f_true @ side (S.bnot c) f_false
 
 let burn st n = if st.fuel < n then None else Some { st with fuel = st.fuel - n }
 
@@ -309,11 +320,21 @@ type fout =
      the frame state, and how to go on from there *)
   | Floop of { item : node; anc : node list; rem : S.t; fs : fs; resume : st -> fs -> S.t -> (st * fout) list }
 
+(* the spec layer's bus (verif/spec/frame_kit.ml): a slot's rx from its
+   line, its index on the line, and what this side drives (oe, tx) *)
+let bus : (string -> int -> S.t -> S.t -> S.t option) ref = ref (fun _ _ _ _ -> None)
+
 let slot st fs ~drive (b : S.t) : S.t * st =
   let reads = (not drive) || fs.arb || fs.mon || fs.readback in
-  let rx, st = if reads || not (List.mem fs.lkey !split_lines) then input st ("rx[" ^ fs.lkey ^ "]") 1 else (S.fls, st) in
   let oe = if drive then S.bnot fs.lost else S.fls in
   let tx = if drive then b else S.fls in
+  let stream = "rx[" ^ fs.lkey ^ "]" in
+  let rx, st =
+    if reads || not (List.mem fs.lkey !split_lines) then
+      let rx, st = input st stream 1 in
+      match !bus fs.lkey (SM.find stream st.pos - 1) oe tx with Some v -> (v, st) | None -> (rx, st)
+    else (S.fls, st)
+  in
   let st = emit st (Slot { line = fs.lkey; oe; tx; rx }) in
   (rx, st)
 
@@ -362,8 +383,12 @@ let line_bit c st fs ~drive b (k : st -> fs -> S.t -> (st * fout) list) =
       | Some st ->
           let rx, st = slot st fs ~drive b in
           (* arbitration: a 1 sent and a 0 read is a loss *)
+          (* inside a monitored one too, a 0 sent and a 1 read (before a
+             loss) is a bit error (the interpreter's [checked]) *)
           let fs =
-            if fs.arb && drive then { fs with lost = S.bor fs.lost (S.band b (S.bnot rx)) }
+            if fs.arb && drive then
+              let fs = if fs.mon then { fs with mon_err = S.bor fs.mon_err (S.band (S.bnot fs.lost) (S.band (S.bnot b) rx)) } else fs in
+              { fs with lost = S.bor fs.lost (S.band b (S.bnot rx)) }
             else if fs.mon && drive then { fs with mon_err = S.bor fs.mon_err (S.neq b rx) }
             else fs
           in
@@ -633,7 +658,8 @@ and item c st fs ~recv (n : node) (k : st -> fs -> (st * fout) list) =
           let sent = S.xor cr.c_reg (S.of_int ~width xor_out) in
           (* x^(width-1) first, whatever the line's order *)
           let bits = List.init width (fun i -> S.bit sent (width - 1 - i)) in
-          if drive then send_bits c st fs bits (fun st fs _ -> k st fs)
+          (* fs.ours: a sender that lost arbitration inside reads it *)
+          if fs.ours then send_bits c st fs bits (fun st fs _ -> k st fs)
           else
             recv_bits c st fs width (fun st fs got ->
                 let m = S.ands (List.map2 S.eq got bits) in
@@ -645,14 +671,14 @@ and item c st fs ~recv (n : node) (k : st -> fs -> (st * fout) list) =
           (* the region's last bit may be followed by a stuff bit: port_bit did it *)
           let err = fs.stuff_err in
           let fs = { fs with stuff = fs0.stuff; run_bit = fs0.run_bit; run_sym = fs0.run_sym; stuff_err = fs0.stuff_err } in
-          if drive then k st fs
+          if fs.ours then k st fs
           else match else_ with None -> k st fs | Some e -> split st (S.bnot err) (fun st -> k st fs) (fun st -> [ (st, Felse e) ]))
   | Chars { parity; stop; ok; over; else_ } ->
       let fs0 = fs in
       items c st { fs with char_cfg = Some (parity, stop); chars = None; char_ok = S.tru; char_bad_stop = S.fls } ~recv over (fun st fs ->
           let good = fs.char_ok and bad_stop = fs.char_bad_stop in
           let fs = { fs with char_cfg = fs0.char_cfg; chars = fs0.chars; char_ok = fs0.char_ok; char_bad_stop = fs0.char_bad_stop } in
-          if drive then k st fs
+          if fs.ours then k st fs
           else
             (* a stop read as 0 runs else_; a wrong parity too without ok *)
             let st = match ok with Some d -> assign st d (S.band good (S.bnot bad_stop)) | None -> st in
@@ -665,13 +691,16 @@ and item c st fs ~recv (n : node) (k : st -> fs -> (st * fout) list) =
       items c st { fs with mon = true; mon_err = S.fls } ~recv over (fun st fs' ->
           let err = fs'.mon_err in
           let fs' = { fs' with mon = fs.mon; mon_err = fs.mon_err } in
-          if not drive then k st fs' else split st (S.bnot err) (fun st -> k st fs') (fun st -> [ (st, Felse else_) ]))
+          if not fs'.ours then k st fs' else split st (S.bnot err) (fun st -> k st fs') (fun st -> [ (st, Felse else_) ]))
   | Arbitration { won; over } ->
       let st = assign st won (if drive then S.tru else S.fls) in
       items c st { fs with arb = true; lost = S.fls } ~recv over (fun st fs' ->
           let st = if drive then assign st won (S.bnot fs'.lost) else st in
-          (* the rest of the frame is a receive once lost *)
-          k st { fs' with arb = false })
+          (* the rest of the frame is a receive once lost (Proto.arbitration;
+             the interpreter's [ours]): its fields, crc, stuffing and
+             by_receiver slots as a receiver's *)
+          if not drive then k st { fs' with arb = false }
+          else split st fs'.lost (fun st -> k st { fs' with arb = false; ours = false; lost = S.fls }) (fun st -> k st { fs' with arb = false; lost = S.fls }))
   | Branch (cnd, a, b) ->
       let v, st = eval st cnd in
       split st v (fun st -> items c st fs ~recv a k) (fun st -> items c st fs ~recv b k)
