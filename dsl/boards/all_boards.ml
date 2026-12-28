@@ -1,5 +1,5 @@
-(* Every board of dsl/examples and dsl/fanout, by name (the lists of
-   dsl/examples/check.ml and dsl/fanout/run.ml). *)
+(* Every board of dsl/examples and dsl/fanout, by name: the one list
+   (jsc, check.exe, the tests, xcheck, verif). *)
 let examples =
   Boards.
     [
