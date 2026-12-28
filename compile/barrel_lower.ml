@@ -1758,9 +1758,30 @@ let clock_item st fr (n : B.count) =
   match fr.cport with Some cp -> emit st (Out { p = cp; r = fr.ckr; n; f = { B.tx_flags with last = true }; msb = false }) | None -> ()
 (* /r3-b1 *)
 
+(* lx-alpha: line ~inverted. The port has no invert bit (lang-ext ask 9):
+   each data word is complemented in software, an XOR before its OUT (a tx
+   item) and after its IN; the idle and rest levels and a character
+   reader's start edge are the wire's (the logical idle's other level).
+   Lowered on NRZ period lines of one wire; the rest is refused. *)
+let wire_lv (l : line) lv = if not l.inverted then lv else match lv with Low -> High | High -> Low | Released -> Released
+let wire_idle (l : line) = wire_lv l l.idle
+
+let inverted_ok (l : line) ~hunt =
+  if l.inverted then (
+    let no what = unsupported "barrel: line ~inverted with %s: the port has no invert bit (docs/studies/lang-ext.md, ask 9); lowered on NRZ period lines only" what in
+    (match l.timing with Period { resync = None; _ } -> () | Period _ -> no "~resync" | _ -> no "this timing");
+    if l.coding <> Nrz then no "a line coding";
+    if T.lanes_of l > 1 then no "lanes";
+    if hunt then no "a hunt (the port matches wire bits)")
+(* /lx-alpha *)
+
 (* an item of a frame's port, with its clock *)
 let out_item st fr ?(f = flags fr) ?(msb = msb fr) r (n : B.count) =
+  (* lx-alpha: ~inverted: the word complemented (all 16: the port takes its n) *)
+  let r, inv = if fr.line.inverted && f.tx && not f.seg then (let t = alloc st in alu st XOR t r (I 0xFFFF); (t, Some t)) else (r, None) in
   emit st (Out { p = fr.port; r; n; f; msb });
+  Option.iter (release st) inv;
+  (* /lx-alpha *)
   clock_item st fr (match n with N k when lanes fr.line > 1 -> N (max 1 (k / lanes fr.line)) | n -> n)
 
 (* NRZI of an n-bit word in place (register d), the level in [lvl] (0 or 0xFFFF) *)
@@ -2053,6 +2074,7 @@ let port_in ?into st fr n =
           release st t;
           (match into with Some d -> alu st MOV d r (R 0); release st r; d | None -> r)
     in
+    if fr.line.inverted then alu st XOR r r (I (mask n)) (* lx-alpha *);
     nrzi_rx st fr r n;
     r)
 
@@ -2366,6 +2388,11 @@ let const_bits fr (c : expr) =
       if fr.lsb then List.rev msb else msb
   | _ -> unsupported "barrel: a constant item is not constant"
 
+(* lx-alpha: chars ~data: the data bits a character of the Chars region
+   being lowered (set around it; 8 outside) *)
+let char_data = ref 8
+(* /lx-alpha *)
+
 (* a value word of n bits, through the region's sink *)
 let rec put_word st fr (w : w) n =
   if n > 0 then
@@ -2411,11 +2438,12 @@ let rec put_word st fr (w : w) n =
 
 (* chars: data bits gather into characters of 8 *)
 and put_char_bits st fr w n =
+  let d = !char_data (* lx-alpha *) in
   let have = List.fold_left (fun s (_, k) -> s + k) 0 fr.char_bits in
-  let take = min n (8 - have) in
-  if have = 0 && n = 8 then (
+  let take = min n (d - have) in
+  if have = 0 && n = d then (
     (* a whole character: straight from the caller's word *)
-    fr.char_bits <- [ (w, 8) ];
+    fr.char_bits <- [ (w, d) ];
     emit_char ~borrowed:true st fr)
   else
     (* pieces gather in temps of their own *)
@@ -2429,7 +2457,7 @@ and put_char_bits st fr w n =
     in
     let first = if fr.lsb then piece 0 take else piece (n - take) take in
     fr.char_bits <- fr.char_bits @ [ (first, take) ];
-    if have + take = 8 then emit_char st fr;
+    if have + take = d then emit_char st fr;
     if take < n then
       let rest = if fr.lsb then piece take (n - take) else piece 0 (n - take) in
       put_char_bits_owned st fr rest (n - take)
@@ -2443,12 +2471,13 @@ and emit_char ?(borrowed = false) st fr =
   match fr.chars with
   | None -> ()
   | Some (parity, stop, _, _) ->
+      let d = !char_data (* lx-alpha *) in
       let pieces = fr.char_bits in
       fr.char_bits <- [];
       (* the byte, then start/parity/stop around it *)
       let byte =
         match pieces with
-        | [ (w, 8) ] -> w
+        | [ (w, k) ] when k = d -> w
         | _ ->
             let t = alloc st in
             emit st (Ldi { rd = t; imm = 0 });
@@ -2456,7 +2485,7 @@ and emit_char ?(borrowed = false) st fr =
               List.fold_left
                 (fun pos (w, k) ->
                   let r, own = reg_of st w in
-                  ins st t r (if fr.lsb then pos else 8 - pos - k) k;
+                  ins st t r (if fr.lsb then pos else d - pos - k) k;
                   if own then release st r;
                   release_w st w;
                   pos + k)
@@ -2465,17 +2494,17 @@ and emit_char ?(borrowed = false) st fr =
             Wr (t, true)
       in
       let br, bown = reg_of st byte in
-      crc_feed st { fr with chars = None } br 8;
+      crc_feed st { fr with chars = None } br d;
       let ch = alloc st in
-      (* LSB first: start bit 0 at bit 0, data 1..8, parity 9, stop above *)
+      (* LSB first: start bit 0 at bit 0, data 1..d, parity d + 1, stop above *)
       alu st SHL ch br (I 1);
-      let nbits = 1 + 8 + (if parity <> None then 1 else 0) + stop in
+      let nbits = 1 + d + (if parity <> None then 1 else 0) + stop in
       (match parity with
       | Some p ->
           let q = alloc st in
           alu st PAR q br (R 0);
           if p = `Odd then alu st XOR q q (I 1);
-          ins st ch q 9 1;
+          ins st ch q (d + 1) 1;
           release st q
       | None -> ());
       alu st OR ch ch (I (mask stop lsl (nbits - stop)));
@@ -2491,14 +2520,15 @@ let put_word_rt ?(after = fun () -> ()) st fr (w : w) c n =
   emit st (Bi { kind = Beq; ra = c; imm = 0; target = skip });
   (match (fr.chars, fr.soft) with
   | Some _, _ ->
-      (* whole characters: one per 8 counted bits *)
+      (* whole characters: one per d counted bits *)
+      let d = !char_data (* lx-alpha *) in
       let r, own = reg_of st w in
-      for j = 0 to (n / 8) - 1 do
+      for j = 0 to (n / d) - 1 do
         let nb = label st in
-        emit st (Bi { kind = Bltu; ra = c; imm = (8 * j) + 1; target = nb });
+        emit st (Bi { kind = Bltu; ra = c; imm = (d * j) + 1; target = nb });
         let t = alloc st in
-        ext st t r (if fr.lsb then 8 * j else n - (8 * (j + 1))) 8;
-        fork st (fun () -> put_char_bits st fr (Wr (t, true)) 8) (fun () -> ());
+        ext st t r (if fr.lsb then d * j else n - (d * (j + 1))) d;
+        fork st (fun () -> put_char_bits st fr (Wr (t, true)) d) (fun () -> ());
         release st t;
         place st nb
       done;
@@ -2621,23 +2651,26 @@ and get_char_bits st fr n =
   match fr.chars with
   | None -> assert false
   | Some (parity, stop, okr, el) ->
-      let nchars = (n + 7) / 8 in
+      let d = !char_data (* lx-alpha *) in
+      if d <> 8 && n mod d <> 0 then unsupported "barrel: chars ~data:%d: a read of %d bits is not whole characters" d n;
+      let nchars = (n + d - 1) / d in
       let res = alloc st in
       emit st (Ldi { rd = res; imm = 0 });
       for i = 0 to nchars - 1 do
-        let nbits = 1 + 8 + (if parity <> None then 1 else 0) + stop in
+        let nbits = 1 + d + (if parity <> None then 1 else 0) + stop in
         (* the RX item repeats, each word re-armed on its start edge (mode es) *)
         rx_item st fr nbits;
         let t = alloc st in
         emit st (In { r = t; p = fr.port; n = N nbits; al = Lsb });
         event_ev st Ev_in nbits;
+        if fr.line.inverted then alu st XOR t t (I (mask nbits)) (* lx-alpha *);
         (* stop bits *)
         let s = alloc st in
         ext st s t (nbits - stop) stop;
         (match el with Some l -> emit st (Bi { kind = Bne; ra = s; imm = mask stop; target = l }) | None -> ());
         (match parity with
         | Some p ->
-            ext st s t 1 9;
+            ext st s t 1 (d + 1);
             alu st PAR s s (R 0);
             if p = `Odd then alu st XOR s s (I 1);
             (match okr with
@@ -2648,9 +2681,9 @@ and get_char_bits st fr n =
             | None -> ( match el with Some l -> emit st (Bi { kind = Bne; ra = s; imm = 0; target = l }) | None -> ()))
         | None -> ());
         release st s;
-        ext st t t 1 8;
-        crc_feed st { fr with chars = None } t 8;
-        if nchars = 1 then (alu st MOV res t (R 0)) else ins st res t (if fr.lsb then 8 * i else 8 * (nchars - 1 - i)) 8;
+        ext st t t 1 d;
+        crc_feed st { fr with chars = None } t d;
+        if nchars = 1 then (alu st MOV res t (R 0)) else ins st res t (if fr.lsb then d * i else d * (nchars - 1 - i)) d;
         release st t
       done;
       res
@@ -3051,6 +3084,7 @@ and item1 st fr ~sending (n : node) =
                     (* the read-back of a run-time count: the IN takes the
                        OUT's count (c bits, right-aligned), 0 when none *)
                     if fr.soft <> None || fr.chars <> None then unsupported "barrel: a read-back (~into) of a run-time count of stuffed or character bits";
+                    if fr.line.inverted then unsupported "barrel: a read-back (~into) of a run-time count on a line ~inverted" (* lx-alpha *);
                     let id = match dest_parts d with [ { e = Reg (_, _, id); _ } ] -> id | _ -> unsupported "barrel: ~into a part of a var" in
                     let r = alloc st in
                     emit st (Ldi { rd = r; imm = 0 });
@@ -3290,6 +3324,10 @@ and item1 st fr ~sending (n : node) =
           | _ -> ());
           release st t);
         List.iter (release st) regs
+  (* lx-alpha *)
+  | (Stuffed _ | Monitored _ | Arbitration _) when fr.line.inverted ->
+      unsupported "barrel: stuffed, monitored or arbitration items on a line ~inverted (the port has no invert bit: docs/studies/lang-ext.md, ask 9)"
+  (* /lx-alpha *)
   | Stuffed { after; value; over; else_ } ->
       flush_pending st fr;
       flush_skip st fr;
@@ -3315,14 +3353,19 @@ and item1 st fr ~sending (n : node) =
         | None -> ());
       fr.soft <- outer;
       List.iter (release st) s.s_regs
-  | Chars { parity; stop; ok; over; else_; data = _ (* lx-alpha: chars ~data *) } ->
+  | Chars { parity; stop; ok; over; else_; data } ->
       flush_pending st fr;
       flush_skip st fr;
+      (* lx-alpha *)
+      if data < 5 || data > 9 then unsupported "barrel: chars ~data:%d (5 to 9 lowered)" data;
+      let outer_data = !char_data in
+      char_data := data;
+      (* /lx-alpha *)
       let okr = match ok with Some _ when not sending -> let r = alloc st in emit st (Ldi { rd = r; imm = 1 }); Some r | _ -> None in
       let el = match else_ with Some steps when not sending -> Some (else_label st fr steps) | _ -> None in
       let outer = fr.chars in
       fr.chars <- Some (parity, stop, okr, el);
-      items st fr ~sending over;
+      Fun.protect ~finally:(fun () -> char_data := outer_data (* lx-alpha *)) (fun () -> items st fr ~sending over);
       fr.chars <- outer;
       (match (ok, okr) with
       | Some { e = Reg (_, _, id); _ }, Some r ->
@@ -3422,6 +3465,55 @@ and item1 st fr ~sending (n : node) =
           if fr.hunted > 0 then unsupported "barrel: the hunt's word not read in a branch arm");
       if !ra <> fr.rxn then fr.rxn <- None;
       place st l_end
+  (* lx-alpha: a symbol sent on a pulses line (Barrel_model.lx_symbols):
+     its segments inline (LDI, OUT seg each, as the bit subroutine's), one
+     pulse-bit event of its length in shortest data symbols *)
+  | Sym { syms = sym0 :: _ as syms; into; _ } when sending && fr.oe -> (
+      flush_pending st fr;
+      match (fr.soft, fr.line.timing) with
+      | Some { s_kind = Ev_drv; s_regs = [ _; tr ]; _ }, Pulses { zero; one; _ } ->
+          let u = match List.assoc_opt fr.port st.pconf with Some c -> tick_of_ext c.ext | None -> 1 in
+          let segs sym =
+            List.iter
+              (fun (lv, t) ->
+                let n = Rm.in_ticks u (time_min t) in
+                if n > Rm.phase_max then issue st "a pulse segment over %d counts of its port's tick" Rm.phase_max;
+                emit st (Ldi { rd = tr; imm = n land 0xFFF });
+                emit st (Out { p = fr.port; r = tr; n = N 1; f = { B.no_flags with seg = true; tx = lv <> Released; keep = lv = High }; msb = false }))
+              sym
+          in
+          let syms = match into with Some _ -> syms | None -> [ sym0 ] in
+          (match (into, syms) with
+          | Some v, _ :: _ :: _ ->
+              (* syms ~into:v: a BNEI chain, v past the last: the last; the
+                 arms' ops only (fork keeps the worst), one event after *)
+              let x = eval st v in
+              let r, own = reg_of st (List.hd x.ws) in
+              let l_end = label st in
+              let rec chain i = function
+                | [ s ] -> segs s
+                | s :: rest ->
+                    let l_next = label st in
+                    emit st (Bi { kind = Bne; ra = r; imm = i; target = l_next });
+                    fork st
+                      (fun () ->
+                        segs s;
+                        emit st (Jmp { target = l_end }))
+                      (fun () ->
+                        place st l_next;
+                        chain (i + 1) rest)
+                | [] -> ()
+              in
+              chain 0 syms;
+              place st l_end;
+              if own then release st r;
+              release_ws st x.ws
+          | _ -> segs sym0);
+          let p = max 1 (min (sym_len zero) (sym_len one)) in
+          event_ev st Ev_drv (List.fold_left (fun m s -> min m (max 1 (sym_len s / p))) max_int syms)
+      | _ -> unsupported "barrel: a sym outside a pulses send (monitored or arbitration: not lowered)")
+  | Sym _ -> unsupported "barrel: a sym read (only sent syms are lowered)"
+  (* /lx-alpha *)
   | _ -> unsupported "barrel: a step inside a frame"
 
 and flush_soft_partial_if st fr = if fr.soft <> None then flush_soft_partial st fr
@@ -3455,7 +3547,7 @@ and stream st fr ~sending (s : node) =
       let iters = match iters with Some n when pair -> Some (n / 2) | i -> i in
       let dn = label st in
       let one_pass () =
-        let plain_words = !use_fused && fr.crcs = [] && fr.pars = [] && fr.soft = None && fr.chars = None && fr.nrzi = None && el = None && unit_bits <= 16 && lanes fr.line = 1 in
+        let plain_words = !use_fused && fr.crcs = [] && fr.pars = [] && fr.soft = None && fr.chars = None && fr.nrzi = None && el = None && unit_bits <= 16 && lanes fr.line = 1 && not fr.line.inverted (* lx-alpha *) in
         (* r3-f (TV bug C): no OUTC for a send. OUTC blocks until its
            word is there, where the DSL's underrun (no [~else_]) sends a
            word of 0s; POP? (nowait: 0s when empty) and OUT do *)
@@ -3917,7 +4009,7 @@ let rec reads_back (l : node list) =
       | _ -> false)
     l
 
-let idle_mode (l : line) ~drives = if not drives then 0 else match l.idle with Low -> Pm.idle_drv | High -> Pm.idle_drv lor Pm.idle_lvl | Released -> 0
+let idle_mode (l : line) ~drives = if not drives then 0 else match wire_idle l (* lx-alpha *) with Low -> Pm.idle_drv | High -> Pm.idle_drv lor Pm.idle_lvl | Released -> 0
 let edge_bit = function Rise -> Pm.erise | Fall -> Pm.efall | Both -> lx_refuse "~sample:Both"
 
 (* a period line with a run-time bit time or read point *)
@@ -3957,7 +4049,7 @@ let line_conf st (l : line) ~recv ~chars ~readback =
   | Period { bit; sample; resync } ->
       let p = time_min bit in
       let a = match sample with Some s -> time_min s | None -> if l.coding = Manchester then if recv then 3 * p / 4 else p / 2 else p / 2 in
-      let es = if chars then Pm.es lor (if l.idle = Low then Pm.erise else Pm.efall) else 0 in
+      let es = if chars then Pm.es lor (if wire_idle l (* lx-alpha *) = Low then Pm.erise else Pm.efall) else 0 in
       let rsy = if resync <> None then Pm.rsy lor Pm.efall else 0 in
       (* phases over 4095 cycles: the port's tick select (x8), constant
          lengths only (run-time ones are set in cycles) *)
@@ -4601,6 +4693,10 @@ let fix_lead st x a at =
    then the line as a period line, its a / b and table registers. *)
 let use_table = ref (flag "JS_BARREL_TABLE" true)
 
+(* lx-alpha: items with a sym (inline segments: not through the table, not pinned) *)
+let has_sym its = let f = ref false in List.iter (T.iter_node (function Sym _ -> f := true | _ -> ())) its; !f
+(* /lx-alpha *)
+
 let pulse_table (line : line) =
   let module K = Js_asic.Tport.Code in
   match line.timing with
@@ -4705,6 +4801,7 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
   | _ ->
       let port = port_of st line ~recv in
       x.x_port <- port;
+      inverted_ok line ~hunt:(hunt_ <> None) (* lx-alpha *);
       let chars = recv && match first_item its with Some (Chars _) -> true | _ -> false in
       let conf, cconf = line_conf st line ~recv ~chars ~readback:((not recv) && reads_back its) in
       let conf = match tab with Some (a, b, ext) -> { conf with pa = a; pb = b; ext = conf.ext @ ext } | None -> conf in
@@ -4882,9 +4979,9 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
         match mark st.c.rev with
         | Some rev -> st.c.rev <- rev
         (* r3-a: held until the next step shows whether the line goes on *)
-        | None when !use_defer_held -> st.held <- Some (port, (if line.tx = None then 2 else level_code line.idle), x, 0)
+        | None when !use_defer_held -> st.held <- Some (port, (if line.tx = None then 2 else level_code (wire_idle line) (* lx-alpha *)), x, 0)
         (* /r3-a *)
-        | None -> emit st (Drv { p = port; level = (if line.tx = None then 2 else level_code line.idle) }))
+        | None -> emit st (Drv { p = port; level = (if line.tx = None then 2 else level_code (wire_idle line) (* lx-alpha *)) }))
       else (
         if not (List.mem port st.rx_open) then st.rx_open <- port :: st.rx_open;
         st.rxq <- (match fr.rxn with Some n -> (port, n) :: List.remove_assoc port st.rxq | None -> List.remove_assoc port st.rxq);
@@ -4942,8 +5039,11 @@ and pulses_transfer st line ~recv ~continuing zero one read its =
   let pa, pb = if recv then (max 1 read, 1) else (max 1 (read - t0), max 1 (sym_len one - read)) in
   ignore lv0;
   (* phases over 4095 cycles (cec, ir_nec's receiver): the tick select *)
+  (* lx-alpha: and the segments of the syms it sends *)
+  let sym_segs = ref [] in
+  List.iter (T.iter_node (function Sym { syms; _ } -> sym_segs := List.concat syms @ !sym_segs | _ -> ())) its;
   let pa, pb, ext =
-    match Rm.tick_for (pa :: pb :: List.map (fun (_, t) -> time_min t) (zero @ one)) with
+    match Rm.tick_for (pa :: pb :: List.map (fun (_, t) -> time_min t) (zero @ one @ !sym_segs)) with
     | Some (0, _) -> (pa, pb, [])
     | Some (k, u) -> (Rm.in_ticks u pa, Rm.in_ticks u pb, [ (Pm.x_tick, k) ])
     | None -> unsupported "a pulse phase over %d x 256 cycles" Rm.phase_max
@@ -5068,7 +5168,7 @@ let machine_pins st (body : node list) =
         (* r3-a: a pulse send through the line-code table: its period line *)
         let line, tab =
           match (n, pulse_table line) with
-          | Send _, Some (l, tab) when !use_pin_more && (match line.tx with Some p -> (port_feat (pin_no st p)).code | None -> false) -> (l, Some tab)
+          | Send (_, its), Some (l, tab) when !use_pin_more && (match line.tx with Some p -> (port_feat (pin_no st p)).code | None -> false) && not (has_sym its) (* lx-alpha *) -> (l, Some tab)
           | _ -> (line, None)
         in
         (* /r3-a *)
@@ -5077,7 +5177,7 @@ let machine_pins st (body : node list) =
         | Pulses { zero; one; read } when !use_pin_more -> (
             let used = if recv then (match line.rx with Some p -> p | None -> Option.get line.tx) else match line.tx with Some p -> p | None -> Option.get line.rx in
             List.iter (fun (pin : pin) -> if pin.pin_id <> used.pin_id then bad (pin_no st pin)) (Option.to_list line.tx @ Option.to_list line.rx);
-            match pulse_conf st line ~recv zero one read with Some (pn, c) -> note pn c | None -> bad (pin_no st used))
+            match pulse_conf st line ~recv zero one read with Some (pn, c) when not (match n with Send (_, its) -> has_sym its | _ -> false) (* lx-alpha *) -> note pn c | _ -> bad (pin_no st used))
         (* /r3-a *)
         | Pulses _ -> List.iter (fun (pin : pin) -> bad (pin_no st pin)) (Option.to_list line.tx @ Option.to_list line.rx)
         | _ ->
@@ -5359,7 +5459,7 @@ and step1 st (n : node) =
         l_else l_end
   | Send (line, its) -> (
       match pulse_table line with
-      | Some (l, tab) when (match line.tx with Some p -> (port_feat (pin_no st p)).code | None -> false) -> transfer ~tab st st.inst.i_name l ~recv:false None its
+      | Some (l, tab) when (match line.tx with Some p -> (port_feat (pin_no st p)).code | None -> false) && not (has_sym its) (* lx-alpha *) -> transfer ~tab st st.inst.i_name l ~recv:false None its
       | _ -> transfer st st.inst.i_name line ~recv:false None its)
   (* r3-b2: a ~within: its else block goes on after the receive; when it
      can fall through, the line is not left open there (that path stopped
@@ -5772,6 +5872,10 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
   (match Protodsl.Barrel_model.unlowered inst.process with
   | [] -> ()
   | l -> unsupported "barrel: not lowered yet (docs/studies/lang-ext.md): %s" (String.concat ", " l));
+  (* lx-alpha: alphabet sends as pulses sends (Barrel_model.lx_symbols) *)
+  let inst = { inst with process = Protodsl.Barrel_model.lx_symbols inst.process } in
+  (match Protodsl.Barrel_model.lx_symbols_refusal inst.process with Some m -> unsupported "barrel: %s" m | None -> ());
+  (* /lx-alpha *)
   let homes = Hashtbl.create 32 in
   let chosen = match chosen with Some c -> c | None -> List.filteri (fun i _ -> i < promote) (candidates inst) in
   let regs = List.mapi (fun i (id, k, _) -> Hashtbl.replace homes (id, k) (Hreg (7 - i)); 7 - i) chosen in
