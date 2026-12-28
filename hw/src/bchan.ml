@@ -32,7 +32,7 @@ open Hardcaml
 open Signal
 
 let channels = 8
-let base_addr = 0x3100
+let base_addr = Hostmap.chan_base
 
 module I = struct
   type 'a t =
@@ -76,7 +76,7 @@ let create_with_monitor (i : _ I.t) =
   let spec = Reg_spec.create ~clock:i.clock ~reset:i.reset () in
   let r ?enable d = reg spec ?enable d in
   let b = i.bus in
-  let in_range = (b.addr >=:. base_addr) &: (b.addr <:. base_addr + (8 * channels)) in
+  let in_range = (b.addr >=:. base_addr) &: (b.addr <:. base_addr + (Hostmap.chan_stride * channels)) in
   let reg_ch = select b.addr 5 3
   and reg_k = select b.addr 2 0 in
   let wr k c = b.write &: in_range &: (reg_k ==:. k) &: (reg_ch ==:. c) in

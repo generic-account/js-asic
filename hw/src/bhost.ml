@@ -320,20 +320,23 @@ let of_string s =
 
 type op = Write of int * int list | Read of int * int
 
+(* addresses: Hostmap, the map the RTL decodes *)
+module M = Hostmap
+
 let prog_base = 0x0000
-let data_base = 0x2000
-let slots_addr = 0x3000
-let commit_addr = 0x3004
-let thread_addr t = 0x3010 + (4 * t)
-let page_addr t = 0x3040 + t
-let poly_addr k = 0x3050 + (4 * k)
-let chan_addr ch = 0x3100 + (8 * ch)
+let data_base = M.data_base
+let slots_addr = M.ctrl_base + M.off_slots
+let commit_addr = M.ctrl_base + M.off_commit
+let thread_addr t = M.ctrl_base + M.off_thread t
+let page_addr t = M.ctrl_base + M.off_page t
+let poly_addr k = M.ctrl_base + M.off_poly k
+let chan_addr ch = M.chan_base + (M.chan_stride * ch)
 let count_addr ch = chan_addr ch + 4
-let cond_addr k f = 0x3280 + (8 * k) + (2 * f) (* bchip.ml: CFG entry k field f *)
-let cond_clr_addr = 0x32C0
-let cknet_addr k = 0x3210 + k
-let pindrv_addr p = 0x3220 + p
-let window ch = 0x4000 + (0x100 * ch)
+let cond_addr k f = M.cond_base + (8 * k) + (2 * f) (* bchip.ml: CFG entry k field f *)
+let cond_clr_addr = M.cond_clr
+let cknet_addr k = M.ck_src_base + k
+let pindrv_addr p = M.pin_drv_base + p
+let window ch = M.win_base + (M.win_stride * ch)
 let le16 x = [ x land 255; (x lsr 8) land 255 ]
 let le32 x = le16 (x land 0xffff) @ le16 ((x lsr 16) land 0xffff)
 

@@ -181,8 +181,8 @@ let max_ports = 24
 let cond_entries = Bisa.cond_entries
 let prog_abits = 10 (* 1024 words: RM_IHPSG13_1P_1024x32 (bchip.ml) *)
 let on_entries = 4
-let prog_host_end = 0x2000
-let ctrl_base = 0x3000
+let prog_host_end = Hostmap.prog_end
+let ctrl_base = Hostmap.ctrl_base
 
 (* [sel] over [l], padded to 2^width sel with [default] *)
 let pmux sel l ~default =
@@ -419,7 +419,7 @@ let create (i : _ I.t) : _ O.t =
   let b = i.bus in
   let time = reg_fb spec ~width:16 ~f:(fun x -> x +:. 1) -- "time_base" in
   (* host decode *)
-  let ctrl = (b.addr >=:. ctrl_base) &: (b.addr <:. ctrl_base + 0x100) in
+  let ctrl = (b.addr >=:. ctrl_base) &: (b.addr <:. ctrl_base + Hostmap.ctrl_size) in
   let off = sel_bottom b.addr 8 in
   let hw k = b.write &: ctrl &: (off ==:. k) in
   let prog_w = b.write &: (b.addr <:. prog_host_end) in
@@ -441,7 +441,7 @@ let create (i : _ I.t) : _ O.t =
       ; st_we = b.write &: ctrl &: (off <:. 4)
       ; st_idx = sel_bottom off 2
       ; st_data = b.wdata
-      ; commit = hw 4
+      ; commit = hw Hostmap.off_commit
       }
   in
   (* B/C: the SRAM is read for any running slot thread ([cand]), so that
@@ -461,13 +461,13 @@ let create (i : _ I.t) : _ O.t =
   let on_armed = List.init on_entries ~f:(fun _ -> ws 1)
   and on_src = List.init on_entries ~f:(fun _ -> ws 7)
   and on_vec = List.init on_entries ~f:(fun _ -> ws 12) in
-  let host_t k t = hw (0x10 + (4 * t) + k) in
+  let host_t k t = hw (Hostmap.off_thread t + k) in
   (* host-written tables: latch words on the bus data *)
   let hbank = bank ~name:"host_wdata" ~clock:i.clock ~reset:i.reset b.wdata in
-  let pages = List.init threads ~f:(fun t -> word hbank ~en:(hw (0x40 + t)) ~f:(fun d -> sel_bottom d 6)) in
+  let pages = List.init threads ~f:(fun t -> word hbank ~en:(hw (Hostmap.off_page t)) ~f:(fun d -> sel_bottom d 6)) in
   let polys =
     List.init 4 ~f:(fun k ->
-      concat_lsb (List.init 4 ~f:(fun j -> word hbank ~en:(hw (0x50 + (4 * k) + j)))))
+      concat_lsb (List.init 4 ~f:(fun j -> word hbank ~en:(hw (Hostmap.off_poly k + j)))))
   in
   let pc_lo = r ~enable:(b.write &: ctrl &: (off >=:. 0x10) &: (off <:. 0x30) &: (sel_bottom off 2 ==:. 0)) b.wdata in
   let pick l t = mux t l in

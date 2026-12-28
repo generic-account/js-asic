@@ -115,17 +115,17 @@ let prog_words = 1 lsl Barrel.prog_abits
 let data_words = 1024
 let prog_macro = Printf.sprintf "RM_IHPSG13_1P_%dx32_c2_bm_bist" prog_words
 let data_macro = "RM_IHPSG13_2P_1024x16_c2_bm_bist"
-let data_base = 0x2000
-let win_base = 0x4000
+let data_base = Hostmap.data_base
+let win_base = Hostmap.win_base
 
-let cond_base = 0x3280
-let cond_end = 0x32C6
-let cond_rd_base = 0x3400
-let cond_rd_end = 0x3430
+let cond_base = Hostmap.cond_base
+let cond_end = Hostmap.cond_end
+let cond_rd_base = Hostmap.cond_rd_base
+let cond_rd_end = Hostmap.cond_rd_end
 let nets = 4
-let ck_src_base = 0x3210
+let ck_src_base = Hostmap.ck_src_base
 let ck_nets = 4
-let pin_drv_base = 0x3220
+let pin_drv_base = Hostmap.pin_drv_base
 let drive_pins = 15 (* uio[0..7], uo[0..6]: ports 0..14 *)
 
 let silicon () =
@@ -341,7 +341,7 @@ let create (i : _ I.t) : _ O.t =
   (* channels and the data SRAM's host port *)
   let in_ lo hi = (bus.addr >=:. lo) &: (bus.addr <:. hi) in
   let data_r = in_ data_base (data_base + (2 * data_words)) in
-  let win_r = in_ win_base (win_base + (0x100 * Bchan.channels)) in
+  let win_r = in_ win_base (win_base + (Hostmap.win_stride * Bchan.channels)) in
   let odd = lsb bus.addr in
   let stage_lo = r ~enable:(bus.write &: ~:odd &: (data_r |: win_r)) bus.wdata in
   let h_ch = select bus.addr 10 8 in
