@@ -2223,7 +2223,7 @@ let soft_tx ?regs st fr ~after ~value =
     Printf.sprintf "tx p%d a%d v%s nrzi%b mon%b arb%b" fr.port after (match value with None -> "c" | Some b -> if b then "1" else "0") (fr.nrzi <> None) fr.mon
       fr.arb
   in
-  let prime = fr.nrzi = None (* r4-slots: soft_prime *) in
+  let prime = fr.nrzi = None && not comp (* r4-slots: soft_prime (not CAN's complement: registers) *) in
   let nregs = 3 + (if comp then 1 else 0) + if prime then 1 else 0 in
   let regs = match regs with Some r -> r | None -> List.init nregs (fun _ -> alloc ~low:true st) in
   let src = List.nth regs 0 and acc = List.nth regs 1 and run = List.nth regs 2 in
