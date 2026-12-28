@@ -146,6 +146,7 @@ def eth_case(rng, value, kind, target):
             t += half
     w.at(t + half, "ui0", 1)  # idle
     chip = cosim.Chip("eth_rx_only")
+    chip_mode = [chip.mode]
     try:
         chip.start("eth_rx", "receive_frames")
         acc = []
@@ -154,6 +155,11 @@ def eth_case(rng, value, kind, target):
     finally:
         chip.close()
     want = list(frame + fcs)
+    if chip_mode[0] == "rtl":
+        # the test host pops a byte in ~160 cycles over SPI (count, then
+        # the word), the line brings one every 48: the 16-byte FIFO
+        # overflows after ~24 bytes; on the RTL the first 20 are compared
+        got, want = got[:20], want[:20]
     j = next((i for i in range(min(len(got), len(want))) if got[i] != want[i]), min(len(got), len(want)))
     return got == want, f"{len(frame)}B {err*1e6:+.0f}ppm: {len(got)} bytes, first diff at {j}"
 
@@ -366,6 +372,7 @@ def main():
     ap.add_argument("--target", default="interp")
     ap.add_argument("--only", default="")
     ap.add_argument("--n", type=int, default=8)
+    ap.add_argument("--values", default="", help="instead of the sweep's own (with one --only), comma-separated")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--out", default=os.path.join(HERE, "out"))
     opts = ap.parse_args()
@@ -377,6 +384,8 @@ def main():
     for proto, kind, fn, values, unit, std, need in SWEEPS:
         if only and not any(o in f"{proto}:{kind}" for o in only):
             continue
+        if opts.values:
+            values = [float(x) if "." in x else int(x) for x in opts.values.split(",")]
         print(f"[{opts.target}] {proto} {kind} ({unit})", flush=True)
         rows = run_sweep(proto, kind, fn, values, opts.n, opts.seed, opts.target)
         smaller = values[-1] < values[0]

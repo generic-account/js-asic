@@ -22,6 +22,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 import traceback
 
@@ -103,12 +104,16 @@ def run_check(c, opts, target):
         n = opts.n or (c.cases if target == "interp" else max(1, c.cases // opts.rtl_div))
         d = os.path.join(out_dir, "gen", c.scen)
         os.makedirs(d, exist_ok=True)
-        for f in glob.glob(os.path.join(d, "*.json")):
-            os.remove(f)
-        try:
-            out = run_oracle(exe, ["gen", d, c.scen, str(n), str(opts.seed)], env=oracle_env(target))
-        except Exception as ex:
-            out = str(ex)
+        if opts.no_gen:  # traces made elsewhere (traces.sh)
+            out = "(--no-gen)"
+            n = len(glob.glob(os.path.join(d, "*.json"))) or n
+        else:
+            for f in glob.glob(os.path.join(d, "*.json")):
+                os.remove(f)
+            try:
+                out = run_oracle(exe, ["gen", d, c.scen, str(n), str(opts.seed)], env=oracle_env(target))
+            except Exception as ex:
+                out = str(ex)
         results = [check_trace(c, p, target) for p in sorted(glob.glob(os.path.join(d, "*.json")))]
         if len(results) < n:
             results.append(otrace.CaseResult(c.scen, skipped=f"only {len(results)} of {n} traces: {out[-500:]}"))
@@ -196,6 +201,8 @@ def main():
     ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) // 2))
     ap.add_argument("--out", default=os.path.join(HERE, "out"))
     ap.add_argument("--no-capture", action="store_true", help="reuse OUT/<target>/capture")
+    ap.add_argument("--no-gen", action="store_true", help="check the gen traces in OUT/<target>/gen (traces.sh)")
+    ap.add_argument("--print-scens", action="store_true", help="print traces.sh's SCEN:N list for --target and exit")
     ap.add_argument("--merge", action="store_true", help="keep OUT/results.json rows of the checks not run")
     opts = ap.parse_args()
     opts.out = os.path.abspath(opts.out)
@@ -204,6 +211,10 @@ def main():
     targets = opts.target.split(",")
     only = [s for s in opts.only.split(",") if s]
     sel = [c for c in CHECKS if c.kind in kinds and (not only or any(o in c.protocol for o in only))]
+    if opts.print_scens:
+        t = targets[0]
+        print(" ".join(sorted({f"{c.scen}:{opts.n or (c.cases if t == 'interp' else max(1, c.cases // opts.rtl_div))}" for c in sel if c.kind == "gen"})))
+        return
     os.makedirs(opts.out, exist_ok=True)
     for target in targets:
         if not os.path.exists(EXES[target]):
@@ -212,6 +223,33 @@ def main():
         if tests and not opts.no_capture:
             capture(target, tests, opts)
     rows, details = [], []
+    key = lambda r: (r["protocol"], r.get("target", "interp"), ["board", "gen", "reverse"].index(r["kind"]), r["direction"], r["oracle"])  # noqa: E731
+    prev = os.path.join(opts.out, "results.json")
+    kept = json.load(open(prev)) if opts.merge and os.path.exists(prev) else []
+    lock = threading.Lock()
+
+    def write():
+        """results.json / results.md so far (after each check: a run
+        stopped midway keeps what it did)"""
+        with lock:
+            fresh = {key(d["check"]) for d in details}
+            ds = sorted(details + [d for d in kept if key(d["check"]) not in fresh], key=lambda d: key(d["check"]))
+            with open(prev + ".tmp", "w") as f:
+                json.dump(ds, f, indent=1)
+            os.replace(prev + ".tmp", prev)
+            with open(os.path.join(opts.out, "results.md"), "w") as f:
+                f.write(table([d["check"] for d in ds]) + "\n\n")
+                for d in ds:
+                    s = d["check"]
+                    if s["examples"] or s["skip_reasons"] or s["note"]:
+                        f.write(f"- **{s['protocol']}** ({s.get('target', 'interp')}, {s['kind']}, {s['direction']}, {s['oracle']}): {s['note']}\n")
+                        for cause, ex in s["examples"].items():
+                            for e in ex:
+                                f.write(f"  - {cause}: {e}\n")
+                        for r in s["skip_reasons"]:
+                            f.write(f"  - not run: {r}\n")
+            return [d["check"] for d in ds]
+
     with cf.ThreadPoolExecutor(max_workers=opts.jobs) as ex:
         futs = [ex.submit(run_check, c, opts, target) for target in targets for c in sel]
         for f in cf.as_completed(futs):
@@ -221,31 +259,9 @@ def main():
             details.append({"check": s, "cases": [{"name": r.name, "ok": r.ok, "skipped": r.skipped, "info": r.info,
                                                      "mismatches": [vars(m) for m in r.mismatches]} for r in results]})
             print(f"  [{target}] {c.protocol} [{c.kind}] {c.oracle}: {s['passed']}/{s['cases']} pass ({secs:.0f}s)", flush=True)
-    key = lambda r: (r["protocol"], r.get("target", "interp"), ["board", "gen", "reverse"].index(r["kind"]), r["direction"], r["oracle"])  # noqa: E731
-    prev = os.path.join(opts.out, "results.json")
-    if opts.merge and os.path.exists(prev):
-        # keep the rows of checks not run this time
-        fresh = {key(d["check"]) for d in details}
-        for d in json.load(open(prev)):
-            if key(d["check"]) not in fresh:
-                details.append(d)
-                rows.append(d["check"])
-    rows.sort(key=key)
-    details.sort(key=lambda d: key(d["check"]))
-    with open(os.path.join(opts.out, "results.json"), "w") as f:
-        json.dump(details, f, indent=1)
+            write()
+    rows = write()
     md = table(rows)
-    with open(os.path.join(opts.out, "results.md"), "w") as f:
-        f.write(md + "\n\n")
-        for d in details:
-            s = d["check"]
-            if s["examples"] or s["skip_reasons"] or s["note"]:
-                f.write(f"- **{s['protocol']}** ({s.get('target', 'interp')}, {s['kind']}, {s['direction']}, {s['oracle']}): {s['note']}\n")
-                for cause, ex in s["examples"].items():
-                    for e in ex:
-                        f.write(f"  - {cause}: {e}\n")
-                for r in s["skip_reasons"]:
-                    f.write(f"  - not run: {r}\n")
     print(md)
     # the gate: unclassified mismatches and checks that could not run, on
     # the interpreter; on the RTL, unclassified mismatches only (its

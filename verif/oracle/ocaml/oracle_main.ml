@@ -2,6 +2,7 @@
 
      oracle.exe capture DIR [TEST..]      run the interpreter's board tests, a trace each
      oracle.exe gen DIR SCEN N SEED       N randomised cases of scenario SCEN
+     oracle.exe gencase DIR SCEN K SEED   case K alone
      oracle.exe serve PROGRAM             the cosim server (Serve), stdin/stdout
      oracle.exe list                      the board tests, scenarios and serve programs *)
 
@@ -40,6 +41,15 @@ let () =
             if status <> "ok" then Printf.printf "%s case %d: %s\n%!" name case status;
             ignore fails
           done)
+  | [ "gencase"; dir; name; case; seed ] -> (
+      (* case k alone (as gen's k-th: the same random state), for parallel runs (traces.sh) *)
+      match List.assoc_opt name !Scen.all with
+      | None -> prerr_endline ("no scenario " ^ name); exit 2
+      | Some g ->
+          let case = int_of_string case in
+          let st = Random.State.make [| int_of_string seed; case; Hashtbl.hash name |] in
+          let status, _ = quiet (fun () -> Tap.run ~dir ~test:name ~case (fun () -> g st)) in
+          if status <> "ok" then Printf.printf "%s case %d: %s\n%!" name case status)
   | [ "serve"; prog ] -> Serve.main prog
   | [ "list" ] ->
       List.iter (fun (n, _) -> Printf.printf "test %s\n" n) board_tests;
