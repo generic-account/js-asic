@@ -29,7 +29,7 @@ type tok =
 
 type ending = Done | Failed of string | Again of string (* back at a machine state: the path's message is complete *) | Other of string
 
-type path = { pc : S.t list; toks : tok list; ending : ending; vars : (string * S.t) list }
+type path = { variant : int; pc : S.t list; toks : tok list; ending : ending; vars : (string * S.t) list; env : S.t list (* the subject's bounds, assumed *) }
 
 type subject = {
   board : string;
@@ -39,7 +39,30 @@ type subject = {
   fuel : int;
   cuts : bool; (* explore ~on firings *)
   stop_after : int; (* end a path at a state entry once it has this many host words *)
+  stop_states : int list; (* also end a path at an entry to one of these states (the innermost machine's, by index) *)
+  stop_at : (string * int) list; (* also end a path at a state entry where this var holds this value (a constant) *)
+  restrict : (string * (S.t -> S.t)) list;
+      (* the bound on values: var name -> a condition on its value; a fork's
+         side where one is false at that point is not explored (an SMT
+         check per fork: use it only to cut a run-time count or width) *)
+  init : (string * (S.t -> S.t)) list;
+  start : (string * int) list; (* vars with a known value when the transaction starts *) (* the bound on a var's value when the transaction starts *)
+  env : (tok list -> S.t list) option;
+      (* the bound on the environment: conditions on the tokens so far (a
+         bus model: what the other nodes send). Prunes forks, and is
+         assumed of every path *)
+  inputs : (int -> string -> int -> S.t option) option;
+      (* fixed inputs, by variant: an input's value by its name ("rx[..]#k",
+         "host[..]#k") and width; the subject runs once per variant *)
+  bus : (int -> int -> S.t -> S.t -> S.t option) option;
+      (* a bus, by variant: a line slot's rx from its index on the line and
+         what we drive (oe, tx); one line per subject *)
+  variants : int;
+  prune : bool; (* drop infeasible fork sides (implied by [restrict], [init] or [env]) *)
 }
+
+let subject ?(stop_states = []) ?(stop_at = []) ?(restrict = []) ?(init = []) ?(start = []) ?env ?inputs ?bus ?(variants = 1) ?(prune = false) ?(cuts = false) ~board ~inst ~tx ~bound ~fuel ~stop_after () =
+  { board; inst; tx; bound; fuel; cuts; stop_after; stop_states; stop_at; restrict; init; start; env; inputs; bus; variants; prune = prune || restrict <> [] || init <> [] || env <> None }
 
 let boards : (string * Protodsl.Proto.program) list ref = ref []
 
@@ -103,6 +126,12 @@ let last_params : (string * S.t) list ref = ref []
 let param n = match List.assoc_opt n !last_params with Some v -> v | None -> failwith ("frames: no param " ^ n)
 let var (p : path) n = match List.assoc_opt n p.vars with Some v -> v | None -> failwith ("frames: no var " ^ n)
 
+(* the solver, shared *)
+let solver = lazy (S.Solver.create ())
+
+let debug = Sys.getenv_opt "JS_FRAMES_DEBUG" <> None
+let nfeas = ref 0
+
 (* the paths of a subject's transaction *)
 let paths (s : subject) : path list * string list (* not covered *) =
   let params = ref [] in
@@ -124,9 +153,6 @@ let paths (s : subject) : path list * string list (* not covered *) =
       on_state = (fun st _ -> st.E.evs <> [] && (host_words st + pushes st >= s.stop_after || List.exists (function E.Fired _ -> true | _ -> false) st.E.evs)) }
   in
   (* params: symbolic, named after the IR *)
-  let st = E.init ~fuel:s.fuel inst.process in
-  let ps = E.run_transaction o st t in
-  let not_covered = ref [] in
   (* var and result names (params are inputs: param#id) *)
   let var_ids =
     let tbl = Hashtbl.create 8 in
@@ -137,26 +163,88 @@ let paths (s : subject) : path list * string list (* not covered *) =
     Jscompile.Target.process_nodes inst.process (fun n -> List.iter ex (Jscompile.Target.node_exprs n));
     Hashtbl.fold (fun n id acc -> (n, id) :: acc) tbl []
   in
-  last_params := !params;
+  last_params := List.sort_uniq compare !params;
+  let in_states k = match k with E.Steps body :: E.Mach { states; _ } :: _ -> List.exists (fun (i, b) -> b == body && List.mem i s.stop_states) states | _ -> false in
+  let at_value st =
+    List.exists
+      (fun (n, v) -> match Option.bind (List.assoc_opt n var_ids) (fun id -> E.IM.find_opt id st.E.vars) with Some x -> S.to_int x = Some v | None -> false)
+      s.stop_at
+  in
+  let o = { o with on_state = (fun st k -> o.on_state st k || (st.E.evs <> [] && (in_states k || at_value st))) } in
+  let restr st =
+    List.map
+      (fun (n, f) ->
+        match List.assoc_opt n var_ids with
+        | Some id -> (match E.IM.find_opt id st.E.vars with Some v -> f v | None -> S.tru)
+        | None -> (match List.assoc_opt n !params with Some v -> f v | None -> failwith ("frames: restrict: no var or param " ^ n)))
+      s.restrict
+  in
+  let sv = Lazy.force solver in
+  let st0 =
+    let ids = List.filter_map (fun (n, v) -> Option.map (fun id -> (id, v)) (List.assoc_opt n var_ids)) s.start in
+    if List.length ids <> List.length s.start then failwith "frames: start: no such var";
+    let st = E.init ~fuel:s.fuel inst.process in
+    { st with E.vars = List.fold_left (fun m (id, v) -> E.IM.add id (S.of_int ~width:(E.IM.find id st.E.widths) v) m) st.E.vars ids }
+  in
+  let init_c =
+    List.map
+      (fun (n, f) -> match Option.bind (List.assoc_opt n var_ids) (fun id -> E.IM.find_opt id st0.E.vars) with Some v -> f v | None -> failwith ("frames: init: no var " ^ n))
+      s.init
+  in
+  let env_c evs = match s.env with None -> [] | Some f -> f (tokens nm evs) in
+  (* restrictions of params hold of the whole path *)
+  let init_c = init_c @ List.filter_map (fun (n, f) -> if List.mem_assoc n var_ids then None else Option.map f (List.assoc_opt n !last_params)) s.restrict in
+  let memo = Hashtbl.create 64 in
+  (* a side whose condition (or its negation) is already on the path needs no solver *)
+  let feasible st = function
+    | c :: rest when List.memq c rest -> true
+    | c :: rest when List.exists (fun d -> d == S.bnot c || S.bnot d == c) rest -> false
+    | pc -> (
+        incr nfeas;
+        if debug && !nfeas mod 50 = 0 then Printf.eprintf "[frames] %d fork checks, %d events, pc %d\n%!" !nfeas (List.length st.E.evs) (List.length pc);
+        let q = pc @ restr st @ init_c @ env_c (List.rev st.E.evs) in
+        let key = List.sort_uniq compare (List.map (fun (t : S.t) -> t.id) q) in
+        match Hashtbl.find_opt memo key with
+        | Some r -> r
+        | None ->
+            let r = match S.Solver.check sv (S.ands q) with S.Solver.Unsat -> false | _ -> true in
+            Hashtbl.replace memo key r;
+            r)
+  in
+  if s.prune then E.feasible := feasible;
+  let st = st0 in
+  let ps =
+    Fun.protect
+      ~finally:(fun () -> E.feasible := (fun _ _ -> true); E.input_value := (fun _ _ -> None); E.bus := fun _ _ _ _ -> None)
+      (fun () ->
+        List.concat_map
+          (fun v ->
+            (match s.inputs with Some f -> E.input_value := f v | None -> ());
+            (match s.bus with Some f -> E.bus := (fun _ k oe tx -> f v k oe tx) | None -> ());
+            List.map (fun p -> (v, p)) (E.run_transaction o st t))
+          (List.init s.variants Fun.id))
+  in
+  let not_covered = ref [] in
   let out =
     List.filter_map
-      (fun (p : E.path) ->
+      (fun (variant, (p : E.path)) ->
         let ending =
           match p.p_fin with
           | E.Done -> Some Done
           | E.Failed e -> Some (Failed (nm.error e))
+          | E.At_state (E.Steps body :: E.Mach { states; _ } :: _) -> (
+              (* the state's index (its constructor's), as a string *)
+              match List.find_opt (fun (_, b) -> b == body) states with Some (i, _) -> Some (Again (string_of_int i)) | None -> Some (Again "state"))
           | E.At_state _ -> Some (Again "state")
           | E.Bound m -> not_covered := ("bound: " ^ m) :: !not_covered; None
           | E.Unsup m -> not_covered := ("unsupported: " ^ m) :: !not_covered; None
           | E.At_loop _ -> not_covered := "a loop cut" :: !not_covered; None
         in
-        Option.map (fun ending -> { pc = p.p_pc; toks = tokens nm p.p_evs; ending; vars = List.filter_map (fun (n, id) -> Option.map (fun v -> (n, v)) (E.IM.find_opt id p.p_vars)) var_ids }) ending)
+        Option.map (fun ending -> { variant; pc = p.p_pc; toks = tokens nm p.p_evs; env = init_c @ env_c p.p_evs; ending; vars = List.filter_map (fun (n, id) -> Option.map (fun v -> (n, v)) (E.IM.find_opt id p.p_vars)) var_ids }) ending)
       ps
   in
   (out, List.sort_uniq compare !not_covered)
 
-(* the solver, shared *)
-let solver = lazy (S.Solver.create ())
 
 (* every claim of the monitor on every path: pc => claim valid *)
 let check ?(assume = fun (_ : path) -> []) (s : subject) ~(claim : string) (monitor : path -> (string * S.t) list) : R.t =
@@ -172,7 +260,7 @@ let check ?(assume = fun (_ : path) -> []) (s : subject) ~(claim : string) (moni
                 (fun (what, c) ->
                   if (not (Hashtbl.mem failed what)) && S.to_bool c <> Some true then (
                     incr nq;
-                    match S.Solver.check sv (S.ands (p.pc @ assume p @ [ S.bnot c ])) with
+                    match S.Solver.check sv (S.ands (p.pc @ p.env @ assume p @ [ S.bnot c ])) with
                     | S.Solver.Unsat -> ()
                     | S.Solver.Sat m ->
                         let env = S.env_of m in
@@ -184,7 +272,10 @@ let check ?(assume = fun (_ : path) -> []) (s : subject) ~(claim : string) (moni
                         in
                         Hashtbl.replace failed what ();
                         bad :=
-                          !bad @ [ Printf.sprintf "%s fails on a path ending %s:\n   %s" what (show_ending p.ending) (String.concat "; " (List.map show_tok' p.toks)) ]
+                          !bad
+                          @ [ Printf.sprintf "%s fails on a path ending %s%s:\n   %s" what (show_ending p.ending)
+                                (match !last_params with [] -> "" | ps -> " (" ^ String.concat ", " (List.map (fun (n, v) -> n ^ "=" ^ S.show (S.eval env v)) ps) ^ ")")
+                                (String.concat "; " (List.map show_tok' p.toks)) ]
                     | S.Solver.Unknown x -> Hashtbl.replace failed what (); bad := !bad @ [ "solver: " ^ x ]))
                 (monitor p))
           ps;
@@ -199,11 +290,17 @@ let dump (s : subject) =
   let ps, nc = paths s in
   List.iteri
     (fun i (p : path) ->
-      Printf.printf "path %d (%s) pc: %s\n  %s\n" i (show_ending p.ending) (String.concat " & " (List.map S.show p.pc)) (String.concat "\n  " (List.map show_tok p.toks)))
+      Printf.printf "path %d (%s; variant %d) pc: %s\n  %s\n" i (show_ending p.ending) p.variant (String.concat " & " (List.map S.show p.pc)) (String.concat "\n  " (List.map show_tok p.toks)))
     ps;
   List.iter (Printf.printf "not covered: %s\n") nc
 
 (* ---------------- Helpers for monitors ---------------- *)
+
+(* an input name's stream ("rx", "host") and index *)
+let input_index name =
+  match (String.index_opt name '[', String.rindex_opt name '#') with
+  | Some i, Some j -> Some (String.sub name 0 i, int_of_string (String.sub name (j + 1) (String.length name - j - 1)))
+  | _ -> None
 
 type bit = { oe : S.t; tx : S.t; rx : S.t }
 let bits_of l toks = List.filter_map (function Bit { line; oe; tx; rx } when line = l -> Some { oe; tx; rx } | _ -> None) toks
