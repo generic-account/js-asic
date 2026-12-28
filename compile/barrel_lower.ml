@@ -218,6 +218,11 @@ type st = {
      size) stays armed across its passes: armed at its start and at each
      goto, so each state's receive starts with its IN *)
   mutable armed : (int * int) list;
+  (* r4-arm: the state being lowered whose receive's RX item stays armed
+     across its own passes (its goto to itself: to the label after the
+     arm), with those ports *)
+  mutable self_arm : (int * int * (int * int) list) option; (* state, the label after the arm, (port, size) *)
+  mutable self_tbl : (int * (int * (int * int) list)) list; (* the machine's such states: state -> (the label after the arm, ports) *)
   (* the sends' kept start delays (ADDT, AT): dropped where the send
      may follow another transfer on its port (an AT on a busy port is
      late) *)
@@ -4496,6 +4501,9 @@ let hunt st fr (h : hunt) =
    Ev_at, whose ops go to the next event (as fix_lead's drop) *)
 let use_lead_free = ref (flag "JS_BARREL_LEAD_FREE" true)
 
+(* r4-arm: the setup hoisted over a wait takes ALU ops, and goes up to an untimed start *)
+let use_hoist_alu = ref (flag "JS_BARREL_HOIST_ALU" true)
+
 (* the timing model's check (Barrel_time sets it): the send with its
    delay [x] and without [x'] (traces): without fits wherever with does *)
 let lead_free_ref : (crc_wide:(int -> bool) -> xfer -> xfer -> bool) ref = ref (fun ~crc_wide:_ _ _ -> false)
@@ -5234,6 +5242,41 @@ let machine_armed st pins (body : node list) =
   if not (!use_armed && !ok) then []
   else Hashtbl.fold (fun p n acc -> match n with Some n when List.mem_assoc p pins -> (p, n) :: acc | _ -> acc) seen [] |> List.sort compare
 
+(* r4-arm: a state's own armed shape (spi_target's Write: receive 8 bits,
+   push, goto Write): one plain same-size receive on a pinned port, no
+   other transfer on that port, no wait or hold, and a goto to itself.
+   Its RX item is armed at the state's entry and stays armed through the
+   passes (its goto to itself jumps past the arm, the receive starts with
+   its IN); a goto elsewhere stops it. Only where the machine-wide armed
+   ports (machine_armed: none under an ~on) do not take the port. *)
+let use_self_arm = ref (flag "JS_BARREL_SELF_ARM" true)
+
+let state_self_armed st s (body : node list) =
+  let rx = Hashtbl.create 4 and tx = ref [] and ok = ref true and self = ref false in
+  let pin_no st (p : pin) = match Hashtbl.find_opt st.pins p.pin_id with Some n when n >= 0 -> n | _ -> raise (T.Unsupported "no port") in
+  let rec walk (n : node) =
+    (match n with
+    | Wait _ | Hold _ | Machine _ -> ok := false
+    | Goto s' when s' = s -> self := true
+    | Send (line, _) -> List.iter (fun (q : pin) -> match pin_no st q with p -> tx := p :: !tx | exception T.Unsupported _ -> ()) (Option.to_list line.tx @ Option.to_list line.rx)
+    | Receive (line, h, its) -> (
+        match (try Some (pin_no st (line_pin line ~recv:true)) with T.Unsupported _ -> None) with
+        | Some p -> Hashtbl.replace rx p ((if h = None then armed_size line its else None) :: Option.value ~default:[] (Hashtbl.find_opt rx p))
+        | None -> ())
+    | _ -> ());
+    List.iter (List.iter walk) (T.arms n)
+  in
+  List.iter walk body;
+  if not (!ok && !self) then []
+  else
+    Hashtbl.fold
+      (fun p l acc ->
+        match l with
+        | [ Some n ] when List.mem_assoc p st.pinned && (not (List.mem p !tx)) && not (List.mem_assoc p st.armed) -> (p, n) :: acc
+        | _ -> acc)
+      rx []
+    |> List.sort compare
+
 (* bug A (TV): a receive's repeating RX word left current is never idle
    (a PCFG after it blocks for ever) and overruns when nothing reads it:
    stopped before a goto (the state's entry knows no receive open), a
@@ -5447,8 +5490,33 @@ and step1 st (n : node) =
   | Goto s -> (
       match List.assoc_opt s st.states with
       | Some l ->
-          stop_open st;
-          rearm st (* r3-a *);
+          (* r4-arm: to itself, past its arm; elsewhere its armed ports
+             stop, and a state with its own armed ports is armed here and
+             entered past its arm (spi_target's Command -> Write: the JMP's
+             3 cycles before the item) *)
+          let l =
+            match st.self_arm with
+            | Some (s0, l', _) when s0 = s ->
+                stop_open st;
+                rearm st;
+                l'
+            | cur -> (
+                let a0 = st.armed in
+                (match cur with Some (_, _, ps) -> st.armed <- List.filter (fun x -> not (List.mem x ps)) a0 | None -> ());
+                stop_open st;
+                rearm st (* r3-a *);
+                match List.assoc_opt s st.self_tbl with
+                | Some (l', ps') ->
+                    let a1 = st.armed in
+                    st.armed <- ps';
+                    rearm st;
+                    st.armed <- a1;
+                    st.armed <- a0;
+                    l'
+                | None ->
+                    st.armed <- a0;
+                    l)
+          in
           emit st (Jmp { target = l });
           pend_jump st l
       | None -> unsupported "barrel: goto outside its machine")
@@ -5483,6 +5551,10 @@ and step1 st (n : node) =
       st.armed <- (if on = [] then machine_armed st pins (List.concat_map snd states) else []);
       List.iter (fun (p, l) -> line_setup st p ~cport:None l) setups;
       rearm st;
+      (* r4-arm *)
+      let outer_self = st.self_tbl in
+      st.self_tbl <-
+        (if !use_self_arm then List.filter_map (fun (s, body) -> match state_self_armed st s body with [] -> None | ps -> Some (s, (label st, ps))) states else []);
       st.pin_setup <- setups @ List.filter (fun (p, _) -> not (List.mem_assoc p pins)) outer_setup;
       (* /r3-a *)
       (* /r3-b1 *)
@@ -5539,7 +5611,20 @@ and step1 st (n : node) =
           let l = List.assoc s labels in
           st.pend <- [ (Jl l, []) ];
           open_sends := [] (* r3-c *);
+          (* r4-arm *)
+          let armed0 = st.armed in
+          (match List.assoc_opt s st.self_tbl with
+          | Some (l', self) ->
+            st.armed <- self @ armed0;
+            rearm st;
+            place st l';
+            st.pend <- (Jl l', []) :: st.pend;
+            st.self_arm <- Some (s, l', self)
+          | None -> ());
           steps st body;
+          st.armed <- armed0;
+          st.self_arm <- None;
+          (* /r4-arm *)
           (* r3-b2: the machine's end: as at a goto *)
           List.iter (fun p -> emit st (Pabort { p })) (List.sort_uniq compare st.rx_open);
           st.rx_open <- [];
@@ -5587,6 +5672,7 @@ and step1 st (n : node) =
       st.pinned <- outer_pinned;
       st.pin_setup <- outer_setup (* r3-a *);
       st.armed <- outer_armed (* r3-a *);
+      st.self_tbl <- outer_self (* r4-arm *);
       st.rxq <- [];
       st.rx_open <- !rx_all;
       if on <> [] then emit st (Off { mask = (((1 lsl List.length on) - 1) lsl min 3 e0) land 15 });
@@ -5772,7 +5858,7 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
       clocks = []; cn = Cond_net.create (); chans = []; polys = []; ons = 0; max_ons = 0; tables = 0; table_data = []; acc = []; pend = []; jedges = []; cur = None; last_line = None; xfers = []; softs = [];
       pending_subs = []; issues = []; states = []; machine_ports = []; fails = 0; cat = "state machines"; attr = []; elses = []; in_sub = false; timed_ops = []; split = None; drain = None; pack_flush = None; pack = None; pinned = []; pin_setup = []; held = None; keep_held = false; skip_loops = []; armed = []; leads = [] (* r3-a *); boot = []; co_pins = [];
       unpaired = Protodsl.Barrel_model.unpaired_channels inst.process; drain_ins = [];
-      ck_peers = ck_peers inst pins; last_port = None }
+      ck_peers = ck_peers inst pins; last_port = None; self_arm = None; self_tbl = [] }
   in
   (* the conditions first: a store anywhere knows its soft flag *)
   cond_net st (fun () -> Cond_net.prescan st.cn inst.process);
@@ -5854,6 +5940,10 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
       let rec take acc = function
         | C.Op (Pcfg { p; _ } as o) :: r when not (B.is_cond_port p) -> take (C.Op o :: acc) r
         | C.Op ((Ldi _ | Ld _) as o) :: r -> take (C.Op o :: acc) r
+        (* r4-arm: the setup's register work too (jtag's walk: the
+           clamps of its run-time half period, CMP / SEL, between its
+           PCFGs: 11 ops after the hold at 1 slot, 88 cycles) *)
+        | C.Op (Alu _ as o) :: r when !use_hoist_alu -> take (C.Op o :: acc) r
         | r -> (List.rev acc, r)
       in
       (* at a transaction's start (its entry label, then only DRVs of
@@ -5866,19 +5956,68 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
         let mp = List.filter_map (function C.Op o -> port_of o | C.Lab _ -> None) moved in
         let me = List.map (function C.Op o -> B.effects o | C.Lab _ -> B.effects Nop) moved in
         let mw = List.concat_map (fun (e : B.effects) -> e.w) me and mr = List.concat_map (fun (e : B.effects) -> e.r) me in
+        (* r4-arm: the flags as a resource (8) *)
+        let mw = if List.exists (fun (e : B.effects) -> e.wf) me then 8 :: mw else mw
+        and mr = if List.exists (fun (e : B.effects) -> e.rf) me then 8 :: mr else mr in
         let passable (o : B.op) =
           let e = B.effects o in
+          let ew = if e.wf then 8 :: e.w else e.w and er = if e.rf then 8 :: e.r else e.r in
           (match o with
            | Drv { p; _ } -> not (List.mem p mp)
            | Addt _ | Sett _ | Ldi _ | Alu _ -> true
+           (* r4-arm: a page read (qspi: the length's copy) *)
+           | Ld _ -> !use_hoist_alu
            | Pcfg { p; _ } -> B.is_cond_port p
            | _ -> false)
-          && not (List.exists (fun r -> List.mem r mw || List.mem r mr) e.w)
-          && not (List.exists (fun r -> List.mem r mw) e.r)
+          && not (List.exists (fun r -> List.mem r mw || List.mem r mr) ew)
+          && not (List.exists (fun r -> List.mem r mw) er)
+        in
+        (* r4-arm: a label that only the transaction's untimed start
+           reaches: from its entry label, no port item, wait or timer op
+           and no other label on the way, and every jump to it from
+           there (qspi: the length guard, BNEI to the drives). The setup
+           placed there runs before the first timed op, so the ready
+           cycle takes it, as the pre-run's *)
+        let untimed_start l before =
+          let timed (o : B.op) =
+            match o with Out _ | In _ | At _ | Drv _ | Outc _ | Inc _ | Wait _ | Addt _ | Sett _ | Time _ | On _ | Off _ | Call _ | Ret -> true | _ -> false
+          in
+          (* the code from the nearest entry label to l, in order *)
+          let rec back acc = function
+            | C.Lab e :: _ when List.mem e entry_labels -> Some acc
+            | x :: r -> back (x :: acc) r
+            | [] -> None
+          in
+          match back [] before with
+          | None -> false
+          | Some segc ->
+              let labs = l :: List.filter_map (function C.Lab x -> Some x | C.Op _ -> None) segc in
+              let inside = List.filter_map (function C.Op o -> C.target o | C.Lab _ -> None) segc in
+              (* no jump into the stretch from elsewhere *)
+              let from_out = List.exists (fun x -> List.length (List.filter (( = ) x) targeted) <> List.length (List.filter (( = ) x) inside)) labs in
+              if from_out then false
+              else
+                (* forward: each point reached clean (no timed op on any path from the entry), dirty, or not reached *)
+                let join a b = match (a, b) with None, x | x, None -> x | Some x, Some y -> Some (x && y) in
+                let mark = Hashtbl.create 8 in
+                let get x = Option.value ~default:None (Hashtbl.find_opt mark x) in
+                let cur =
+                  List.fold_left
+                    (fun cur x ->
+                      match x with
+                      | C.Lab x -> join cur (get x)
+                      | C.Op o -> (
+                          let cur = match cur with Some _ when timed o -> Some false | c -> c in
+                          (match C.target o with Some t -> Hashtbl.replace mark t (join (get t) cur) | None -> ());
+                          match o with B { cc = Always; _ } | Jmp _ | Done | Fail _ | Ret -> None | _ -> cur))
+                    (Some true) segc
+                in
+                join cur (get l) = Some true
         in
         let rec seg acc = function
           | C.Op o :: r when passable o -> seg (C.Op o :: acc) r
           | C.Lab l :: r when List.mem l entry_labels -> Some (List.rev acc, C.Lab l :: r)
+          | C.Lab l :: r when !use_hoist_alu && untimed_start l r -> Some (List.rev acc, C.Lab l :: r)
           | _ -> None
         in
         match seg [] out with

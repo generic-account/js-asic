@@ -308,6 +308,46 @@ SRAMs, 71.8% core use, longest path 8.69 ns.
     drift (~20 cycles a hold step), ow_device's vars live in registers
     (the host reads 0), can_fd's receiver arms after the SOF edge (its rsy
     word hard-syncs on the next fall, 4 bits on).
+  - **round 4, item arm** (start delays, first changes, arming; variant
+    C; each a flag, default on): the setup after a wait (r3-b1's hoist)
+    takes the ALU ops between its PCFGs (jtag's half-period clamps), and
+    goes up to the transaction's untimed start, a label that only the
+    entry reaches with no port item, wait or timer op on the way (qspi:
+    the length guard's join; the ready cycle takes it, as the pre-run's)
+    (JS_BARREL_HOIST_ALU); a state with one plain receive on a
+    pinned port, no wait or hold and a goto to itself keeps its RX item
+    armed across its passes: armed at the state's entry, or at a goto into
+    it (before the JMP), the goto to itself jumps past the arm, a goto
+    elsewhere stops it (spi_target's Write, under the machine's ~on where
+    machine_armed takes none; spi_write's target passes)
+    (JS_BARREL_SELF_ARM); a first item that is a send's start delay (ADDT
+    now+d, AT) declares its ready cycle at T, where the reference's send
+    starts (fb_tx: d = 104) (JS_BARREL_LEAD_READY); spare slot entries
+    are kept from a thread only where an ADDT now+ may issue behind a
+    frame (back along every path, through register work and branches, an
+    OUT / OUTC / AT / CALL before any drive, port stop, PCFG or wait:
+    dshot's gap, ws2812's reset), not for holds after a drive or a wait
+    (jtag, qspi, can_fd, modbus, ps2, cec, lin, dmx512 now take 8 slots,
+    dshot_bidir 2, i2c_pair, ir_nec and ethernet 4) (JS_BARREL_NOW_AFTER_FRAME).
+    The comparator (Trace.compare) takes an interval across a host start
+    the reference makes after cycle 0 as a gap: the RTL's host makes later
+    calls in real time over SPI (jtag's scan_ir after reset: ~500 cycles).
+    Left: jtag and jtag_stuck run 3 cycles late between the TMS walk and
+    the shift (interval 22 for 19 +- 2: steps between transfers); qspi's
+    bytes have 12-16 cycles between them for 4-6 (the Bytes loop: IN,
+    PUSH, the count, the branch, the has_room WAIT, the next arm; its
+    receive is on our clock, so it cannot stay armed); fb_tx needs the
+    cut stream's words back (above); spi_pair's third transfer reads the
+    bytes the bench pushes at 900 (the RTL's host pushes them at 1863 and
+    2030, after the transfer started: open-loop host latency); can_fd at 8
+    slots: the receiver overruns at 25350 inside the frame, the sender
+    stops after its third change (not traced further).
+    dshot_bidir at 2 slots: its reply receive no longer overruns (99 pin
+    changes match); each later frame's reply wait wakes ~390 cycles after
+    our frame ends with no reply driven (Bad_code where the reference
+    times out: No_answer), so the next frame comes ~1500 cycles early. Not
+    our frame's own edges: a port wait (PCFG x_wait) and up to 64 cycles
+    before the wait's CLR change nothing (tried, not kept).
 - Images that do not fit: slots > 8 (biss, can, mdio, sd, swd), the
   program or data SRAM (lin, dmx512, hdlc, probe_and_can). A clock pin
   that several data ports clock in turn (jtag: tap and scan; qspi: spi

@@ -213,6 +213,9 @@ let first_item (o : B.op) = match o with Out _ | In _ | At _ | Drv _ | Outc _ | 
    path (both ways of a branch, JMP and CALL followed, RET back to the
    CALL (r3-b2), [max_seg] ops at
    most a path; the latest), then the pipe. *)
+let use_now_after_frame = ref (Sys.getenv_opt "JS_BARREL_NOW_AFTER_FRAME" <> Some "0")
+let use_lead_ready = ref (Sys.getenv_opt "JS_BARREL_LEAD_READY" <> Some "0")
+
 let ready_cycles ?(first = 0) (prog : B.op array) pc k =
   let best = ref 0 and steps = ref 0 in
   (* r3-b2: [ret]: the return PCs of the CALLs followed (a RET goes back
@@ -232,7 +235,17 @@ let ready_cycles ?(first = 0) (prog : B.op array) pc k =
             first + 1)
           else R.issue st f
         in
-        if first_item o || n >= max_seg then best := max !best t
+        (* r4-arm: a send's start delay (ADDT now+d, then its AT): the
+           send starts at T, where the reference's starts (fb_tx: d = 104,
+           its first bit 104 cycles after the ADDT) *)
+        let lead =
+          match o with
+          | Addt { b = I d; base = 1 } when !use_lead_ready ->
+              let rec at i = if i >= Array.length prog || i > pc + 8 then false else match prog.(i) with At _ -> true | o' when first_item o' || B.jumps o' -> false | _ -> at (i + 1) in
+              if at (pc + 1) then d else 0
+          | _ -> 0
+        in
+        if first_item o || n >= max_seg then best := max !best (t + lead)
         else (
           match o with
           | Jmp { target } -> walk ~ret target st (n + 1)
@@ -432,7 +445,45 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
         (* with port items (a frame's end is the port's, the delay the op's:
            sized for the slots); drives alone (ons) only gain *)
         let ops = (Barrel_code.layout_a r.code).a_ops in
-        Array.exists (function B.Addt { base = 1; _ } -> true | _ -> false) ops && Array.exists (function B.Out _ -> true | _ -> false) ops
+        if not !use_now_after_frame then
+          Array.exists (function B.Addt { base = 1; _ } -> true | _ -> false) ops && Array.exists (function B.Out _ -> true | _ -> false) ops
+        else
+          (* r4-arm: only where such a delay may be issued behind a
+             frame: back from the ADDT along every path (fall-through and
+             jumps to it, through register work and branches) an OUT,
+             OUTC, AT or CALL comes before any drive, port stop, PCFG or
+             wait (dshot's gap behind its frame's CALL, ws2812's reset
+             after its pixel loop: sized for their slots). A hold after a
+             drive or a wait (jtag's TRST pulse, qspi's CS setup, can_fd's
+             timeouts) is timed from its op at any slot count *)
+          let n = Array.length ops in
+          let preds = Array.make n [] in
+          Array.iteri
+            (fun i o ->
+              let falls = match o with B.Jmp _ | Ret | Done | Fail _ | B { cc = Always; _ } -> false | _ -> true in
+              if falls && i + 1 < n then preds.(i + 1) <- i :: preds.(i + 1);
+              match Barrel_code.target o with Some t when t >= 0 && t < n -> preds.(t) <- i :: preds.(t) | _ -> ())
+            ops;
+          let seen = Hashtbl.create 64 in
+          let rec behind depth i =
+            if depth > 48 || Hashtbl.mem seen i then false
+            else (
+              Hashtbl.replace seen i ();
+              match ops.(i) with
+              | B.Out _ | Outc _ | At _ | Call _ -> true
+              | Alu _ | Ld _ | Ldi _ | Ldx _ | St _ | Stx _ | Nop | B _ | Bi _ | Jmp _ | Dbnz _ -> List.exists (behind (depth + 1)) preds.(i)
+              | _ -> false)
+          in
+          let found = ref false in
+          Array.iteri
+            (fun i o ->
+              match o with
+              | B.Addt { base = 1; _ } ->
+                  Hashtbl.reset seen;
+                  if List.exists (behind 0) preds.(i) then found := true
+              | _ -> ())
+            ops;
+          !found && Array.exists (function B.Out _ -> true | _ -> false) ops
     | None -> false
   in
   let need = List.fold_left (fun s (_, _, _, _, _, _, _, k) -> s + k) 0 threads in

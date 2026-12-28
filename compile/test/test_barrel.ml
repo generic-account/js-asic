@@ -870,11 +870,12 @@ let () =
   | None -> ());
   List.iter
     (fun isa ->
-      (* between transfers: each of these reconfigures its port (a PCFG,
-         which waits for idle) or re-arms its receive before the next
-         transfer on it, with nothing waiting between: late at any slot
-         count *)
-      slots_are "spi_pair" "spi_target#1" isa None;
+      (* r4-arm: spi_target's Write keeps its RX item armed across its
+         passes (a state's own armed shape): no re-arm between its
+         receives, so it fits at a slot count (was: late between
+         transfers at any) *)
+      check (Printf.sprintf "spi_pair/spi_target#1 slots (ISA %s): fits" (Barrel.isa_name isa))
+        (Barrel.slots (find "spi_pair" "spi_target#1") isa <> None || not !Barrel_lower.use_self_arm);
       (* the uart's: the transmitter's line configured once, at its
          machine's start (its run-time bit time from a param); the
          receiver's RX item armed across passes *)
