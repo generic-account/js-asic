@@ -443,8 +443,11 @@ let flush_pushes t =
 
 let pending_pop : (string, int list) Hashtbl.t = Hashtbl.create 4
 
-(* a pop: the count, then the window if a whole value is there *)
-let pop t inst name =
+(* a pop: the count, then the window if a whole value is there; if it is
+   not, the count again (first in the queue) while the RTL's cycle is
+   before [until] (the reference's pop cycle plus the comparator's slack:
+   e2e/interp.ml pop_slack); past it the pop gives nothing *)
+let pop t ?(until = min_int) inst name =
   let f = fifo t inst name in
   let key = inst ^ "." ^ name in
   match Hashtbl.find_opt pending_pop key with
@@ -452,10 +455,12 @@ let pop t inst name =
       (* the high byte of a packed word read earlier *)
       submit t [] (fun _ -> Hashtbl.replace pending_pop key rest; host_ev t "pop" inst name (Printf.sprintf "%x" v))
   | _ ->
-      submit t (H.count_ops f) (fun res ->
+      let rec count_job () =
+        (H.count_ops f, fun res ->
           let count = match res with [ b ] -> List.hd (H.words16 b) | _ -> 0 in
           let need = if f.f_packed then 1 else H.words_of_width f.f_width in
-          if count >= need then
+          if count < need && now t < until then (let fr, k = count_job () in submit_front t fr k)
+          else if count >= need then
             submit_front t (H.pop_ops { f with f_width = (if f.f_packed then 16 else f.f_width) }) (fun res ->
                 let ws = match res with [ b ] -> H.words16 b | _ -> [] in
                 if f.f_packed then (
@@ -465,6 +470,9 @@ let pop t inst name =
                       host_ev t "pop" inst name (Printf.sprintf "%x" (w land 255))
                   | _ -> ())
                 else host_ev t "pop" inst name (Printf.sprintf "%x" (H.join ws land if f.f_width >= 62 then -1 else (1 lsl f.f_width) - 1))))
+      in
+      let fr, k = count_job () in
+      submit t fr k
 
 let show_status (running, done_, failed, code) = if failed then Printf.sprintf "failed %d" code else if running then "busy" else if done_ then "done" else "idle"
 
