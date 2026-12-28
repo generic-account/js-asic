@@ -4745,6 +4745,7 @@ let co_clocks (inst : instance) pins =
   T.process_nodes inst.process (function Send (l, _) -> add l ~recv:false | Receive (l, _, _) -> add l ~recv:true | _ -> ());
   !acc
 
+let ours_tail : int option ref = ref None (* r4-ps2: the port of a receive just lowered that ends in our bits *)
 let drive_pcfgs : B.op list ref = ref [] (* the co PCFGs of drives: they stay in place (the setup hoist) *)
 (* /r4-i2c *)
 
@@ -5018,7 +5019,8 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
             | x :: rest -> x :: mark (k - 1) rest
             | [] -> []
           in
-          st.c.rev <- mark n st.c.rev)
+          st.c.rev <- mark n st.c.rev;
+          ours_tail := Some port)
         else (
         if not (List.mem port st.rx_open) then st.rx_open <- port :: st.rx_open;
         st.rxq <- (match fr.rxn with Some n -> (port, n) :: List.remove_assoc port st.rxq | None -> List.remove_assoc port st.rxq));
@@ -5462,6 +5464,15 @@ and step1 st (n : node) =
     | _ -> "other steps"
   in
   with_cat st c @@ fun () ->
+  (* r4-ps2: a wait right after a receive that ends in our bits (ps2's
+     ACK, then [wait (is data high)]) starts once those bits are through,
+     as the reference's step does: the port is waited for (PCFG to no
+     register); else the wait sees our line before our ACK *)
+  (match (n, !ours_tail) with
+  | Wait _, Some p -> emit st (Pcfg { p; reg = 3; sub = Pm.x_wait; b = R 0 })
+  | _ -> ());
+  ours_tail := None;
+  (* /r4-ps2 *)
   (* a pending split read waits only through a send of one host word on
      its line (it reads the bits after that word is queued) *)
   (match (n, st.split) with

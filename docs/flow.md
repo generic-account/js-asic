@@ -308,6 +308,20 @@ SRAMs, 71.8% core use, longest path 8.69 ns.
     drift (~20 cycles a hold step), ow_device's vars live in registers
     (the host reads 0), can_fd's receiver arms after the SOF edge (its rsy
     word hard-syncs on the next fall, 4 bits on).
+  - **round 4, r4-e2e-clk** (our clock, i2c): a lost arbitration in a
+    two-word region's second word has its own handler (TV bug B; i2c
+    PROVED, TV_XFAIL empty); a drive of our open-drain co clock is its
+    data port's co (PCFG x1, bit 4 marks it for TV), no co at boot for a
+    low-resting one, the START's setup before its drive; a receive ending
+    in our bits (ACK) leaves no RX open and its last items have last; a
+    wait right after it waits for the port first (ps2's `acked`). Left:
+    co data changes at the clock's change edge, not t_hold after it (ps2's
+    reply start bit 1203 early after idle; needs t_hold in co, a tport
+    change); od_fall tx (the reference times the end release from the
+    clock's release, the bits from its high; pulled early needs
+    stretching); spi_mode1 m1c (a timed DRV/ADDT/AT chain, delta 29 > ~6);
+    i2c_pair (one pin, two threads' ports: hw); i2c_b's ACK from the
+    port's preload after the PABORT (36 early).
 - Images that do not fit: slots > 8 (biss, can, mdio, sd, swd), the
   program or data SRAM (lin, dmx512, hdlc, probe_and_can). A clock pin
   that several data ports clock in turn (jtag: tap and scan; qspi: spi
