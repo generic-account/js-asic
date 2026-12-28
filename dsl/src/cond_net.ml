@@ -387,8 +387,35 @@ let rec reads (x : expr) =
   | Select (a, _, _) -> reads a
   | _ -> []
 
+(* r4-h3e1: a FIFO threshold (has_data / has_room ~words other than 1) in
+   a test. The chip's channels (hw/src/bchan.ml) flag only has data (not
+   empty) and has room (not full), and a thread cannot read a count, so
+   such a test would be answered as ~words:1 (uart_flow's RTS never went
+   high at 4 free). A wait on one is kept (it ends at the first word, the
+   pops or pushes after it block: timing only). Hardware would need a
+   per-channel count compare with a threshold the thread sets. *)
+let rec thresholds (x : expr) =
+  let one (w : expr) = match w.e with Const b -> (try int_of_string ("0b" ^ b) = 1 with _ -> false) | _ -> false in
+  match x.e with
+  | Has_data (_, w) | Has_room (_, w) -> if one w then [] else [ x ]
+  | Op (_, l) | Concat l -> List.concat_map thresholds l
+  | Mux (s, l) | Shift (s, l) -> List.concat_map thresholds (s :: l)
+  | Select (a, _, _) -> thresholds a
+  | _ -> []
+
+let refuse_thresholds xs =
+  match List.concat_map thresholds xs with
+  | [] -> ()
+  | x :: _ ->
+      let name = match x.e with Has_data (c, _) -> "has_data " ^ c.chan_name | Has_room (c, _) -> "has_room " ^ c.chan_name | _ -> "?" in
+      unsupported "%s ~words other than 1 in a test (a branch, an expression or an ~on): the chip's channels flag only empty and full (bchan has no count threshold)" name
+(* /r4-h3e1 *)
+
 let prescan t (p : process) =
   let rec node n =
+    (* r4-h3e1 *)
+    refuse_thresholds (plain_exprs n @ match n with Machine { on; _ } -> List.map fst on | Stream { until = Some u; _ } -> [ u ] | _ -> []);
+    (* /r4-h3e1 *)
     (match n with
     (* r3-g: a long stable alone, no timeout or ~elapsed: in software *)
     | Wait (c, None, None, _) when long_stable t c <> None -> ()

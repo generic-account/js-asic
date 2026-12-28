@@ -598,7 +598,8 @@ let after_send () =
    by the field and again by the character: x^8 + 1 came out as its
    init); (2) a hold right after a send on a period line waits for the
    send's port to idle, then holds the rest (it was timed from the last
-   OUT, up to two words before the wire is through). *)
+   OUT, up to two words before the wire is through); (3) a FIFO threshold
+   in a test is refused (the channels flag only empty and full). *)
 module Chars_crc = struct
   open Protodsl.Proto
 
@@ -627,6 +628,19 @@ module Hold_send = struct
   let%program board = chip [ place p [ tx => uo 0; de => uo 1 ] ]
 end
 
+module Room_test = struct
+  open Protodsl.Proto
+
+  let%pin rx = input and rts = output
+  let l = line ~rx (Timing.period (cycles 100))
+  let%to_host got = bits 8 ~depth:16
+  let%var r = bits 8
+
+  let%transaction t = [ receive l [ field r ]; push got r; branch (has_room got ~words:(of_int ~width:8 4)) [ drive rts low ] ~else_:[ drive rts high ] ]
+  let%process p = [ t ]
+  let%program board = chip [ place p [ rx => ui 0; rts => uo 0 ] ]
+end
+
 let r4_h3e1 () =
   let module B = Js_asic.Bisa in
   let ops (i : Barrel.inst) = match i.lowered with Some r -> Barrel_code.ops_of r.unopt | None -> failwith (i.name ^ ": no code") in
@@ -643,7 +657,12 @@ let r4_h3e1 () =
   check
     (Printf.sprintf "hold_send: the hold waits for the send's port, then 20 - (24 - 10) (%s)"
        (match after_send ho with Some (w, n) -> Printf.sprintf "wait %b, %d" w n | None -> "none"))
-    (after_send ho = Some (true, 6))
+    (after_send ho = Some (true, 6));
+  (match Barrel.compile_program "room" (Protodsl.Proto.ir Room_test.board) with
+  | [ i ] -> check (Printf.sprintf "room: a FIFO threshold in a branch is refused (%s)" (Option.value i.error ~default:"compiled")) (match i.error with Some m -> contains m "threshold" | None -> false)
+  | _ -> check "room: one instance" false);
+  let issues = Protodsl.Barrel_model.((build "p" (List.hd (Protodsl.Proto.ir Room_test.board).instances).process).b_issues) in
+  check "room: the barrel checker refuses it too" (List.exists (fun m -> contains m "threshold") issues)
 (* /r4-h3e1 *)
 
 let () =
@@ -681,6 +700,8 @@ let () =
       let n = i.board ^ "/" ^ i.name in
       (match i.error with
       | Some m when List.mem n long_stable -> check (n ^ ": rejected for a long stable: " ^ m) (contains m "held entries chained")
+      (* r4-h3e1: usb_ls NAKs on has_room ~words:10 (a FIFO threshold in a branch) *)
+      | Some m when n = "usb_ls/usb_device" -> check (n ^ ": rejected for a FIFO threshold: " ^ m) (contains m "threshold")
       | Some m when contains m "held entries chained" -> check (n ^ ": " ^ m) false
       | Some m -> check (n ^ ": " ^ m) false
       | None -> check (n ^ ": compiles, expected a long-stable reject") (not (List.mem n long_stable)));
