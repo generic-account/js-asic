@@ -142,19 +142,19 @@ let read t inst name =
   on_rtl t (fun r -> Rtl.read r inst name);
   v
 
-(* lx-data: table and array elements; the RTL's host has no element
-   access yet, so a bench that uses them ends its RTL (SKIP) *)
-let no_elt t what = on_rtl t (fun _ -> failwith ("no host " ^ what ^ " on the RTL host yet (lang-ext arrays)"))
-
+(* lx-data: array elements: each is a host reg [name[i]] of the image
+   (barrel_image.ml), written and read as a reg is *)
 let write_elt t inst name i v =
   R.write_elt t.i inst name i v;
-  host t "write_elt" inst (Printf.sprintf "%s[%d]" name i) (hex v);
-  no_elt t "write_elt"
+  let n = Printf.sprintf "%s[%d]" name i in
+  host t "write" inst n (hex v);
+  on_rtl t (fun r -> Rtl.write r inst n (B.to_int v))
 
 let read_elt t inst name i =
   let v = R.read_elt t.i inst name i in
-  host t "read_elt" inst (Printf.sprintf "%s[%d]" name i) (hex v);
-  no_elt t "read_elt";
+  let n = Printf.sprintf "%s[%d]" name i in
+  host t "read" inst n (hex v);
+  on_rtl t (fun r -> Rtl.read r inst n);
   v
 (* /lx-data *)
 

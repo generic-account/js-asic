@@ -52,10 +52,25 @@ let sum f l = List.fold_left (fun s x -> s + f x) 0 l
    [lx_refuse] here and in the lowering. *)
 let lx_timing : string list = []
 let lx_alpha : string list = []
-let lx_data : string list = []
+(* lx-data: feed and checksum (accumulators), repeat, tables and arrays
+   (reads, stores, host arrays), shared vars; peek, stream ~keep and
+   commit need channel hardware ([lx_asks]) *)
+let lx_data : string list = [ "feed"; "checksum"; "repeat"; "table "; "shared var " ]
+(* /lx-data *)
 let lx_clock : string list = []
 let lowered_exts = lx_timing @ lx_alpha @ lx_data @ lx_clock
 let unlowered (p : process) = List.filter (fun e -> not (List.exists (fun pre -> String.starts_with ~prefix:pre e) lowered_exts)) (Ir.extensions p)
+
+(* lx-data: the constructs the chip cannot lower without new hardware,
+   with what each needs (docs/studies/lang-ext-data.md, "Lowered (r4)") *)
+let lx_asks =
+  [ ("peek", "hardware: a channel read at head + i without removing it (a POP flag peek with an index register, waiting for i + 1 words; bchan/ISA)");
+    ("stream ~keep", "hardware: a per-channel read cursor (kept words) apart from the head, POPs of a kept stream at it (bchan/ISA)");
+    ("commit", "hardware: a channel op that removes the kept words (CCOMMIT ch: head += kept; bchan/ISA)") ]
+
+(* the unlowered constructs, each with the hardware it waits for if any *)
+let unlowered_why p = List.map (fun e -> match List.assoc_opt e lx_asks with Some h -> Printf.sprintf "%s (%s)" e h | None -> e) (unlowered p)
+(* /lx-data *)
 
 exception Lx_unmodelled of string
 let lx_refuse what = raise (Lx_unmodelled ("Barrel_model: " ^ what ^ " is not modelled yet (lang-ext)"))
@@ -238,7 +253,9 @@ let rec ops x =
           (List.rev l)
   | Is _ | Rises _ | Falls _ -> 2
   | Stable _ | Has_data _ | Has_room _ -> 2
-  | Index _ -> lx_refuse "table index"
+  (* lx-data: LDI, CMP, SEL (the clamp to a zero pad), ADD (two-word
+     elements), an LDX a word *)
+  | Index (t, i) -> ops i + 4 + chunks t.elt
 
 let rec dest_parts d = match d.e with Concat l -> List.concat_map dest_parts l | _ -> [ d ]
 
@@ -489,6 +506,10 @@ let sflag ?(x : expr option) st (d : expr) =
       | _ -> ())
     (dest_parts d)
 
+(* lx-data *)
+let lx_issue st m = if not (List.mem m st.issues) then st.issues <- st.issues @ [ m ]
+(* /lx-data *)
+
 let add_port st (p : pin) = List.iter (fun (q : pin) -> if not (List.mem q.pin_id st.ports) then st.ports <- st.ports @ [ q.pin_id ]) (members p)
 let () = add_port_ref := add_port
 
@@ -514,8 +535,15 @@ type frame = {
 
 let lanes (l : line) = List.fold_left (fun m p -> max m (List.length (members p))) 1 (List.filter_map Fun.id [ l.tx; l.rx ])
 (* r3-de: + 1, MSB first, the data shifted to the top of the byte (n <> 8, < 16) *)
+(* lx-data: a sum accumulator's entry is -(its word's bits): per word an
+   EXT / AND and at most 4 ALU ops (Add_carry under 16 bits) *)
 let crc_feed st fr n =
-  op st ((List.length fr.crcs * if n <= 8 then 1 else 2) + (2 * fr.pars) + if fr.crcs <> [] && (not fr.lsb) && n <> 8 && n < 16 then 1 else 0)
+  (* inside chars: fed per character (emit_char, get_char_bits), as the lowering's *)
+  if fr.chars = None then (
+  op st (sum (fun c -> if c < 0 then 5 * max 1 (n / -c) else 0) fr.crcs);
+  let fr = { fr with crcs = List.filter (fun c -> c >= 0) fr.crcs } in
+  op st ((List.length fr.crcs * if n <= 8 then 1 else 2) + (2 * fr.pars) + if fr.crcs <> [] && (not fr.lsb) && n <> 8 && n < 16 then 1 else 0))
+(* /lx-data *)
 
 let port_out st fr n =
   if fr.fsoft = None && fr.chars = None then (
@@ -1114,6 +1142,48 @@ and item st fr ~sending (n : node) =
           items st fr ~sending b;
           flush_pending st fr;
           flush_skip st fr)
+  (* lx-data: an accumulator's state into a register for the feed (LD or
+     MOV a word; MSB first, shifted to the top: 1, a pair 4) and back
+     after it (as much again) *)
+  | Feed { acc; over } ->
+      flush_pending st fr;
+      flush_skip st fr;
+      (match acc.akind with
+      | Crc_acc { width; _ } ->
+          op st (if width > 16 then 6 else 2);
+          fr.crcs <- 1 :: fr.crcs;
+          items st fr ~sending over;
+          fr.crcs <- List.tl fr.crcs
+      | Sum_acc { unit; _ } ->
+          op st 1;
+          fr.crcs <- -unit :: fr.crcs;
+          items st fr ~sending over;
+          fr.crcs <- List.tl fr.crcs);
+      flush_pending st fr;
+      op st (match acc.akind with Crc_acc { width; _ } when width > 16 -> 6 | _ -> 2)
+  (* the value a word (a CRC's high word first): LD, XOR, BREV, then sent
+     (fed to the other accumulators); read: IN, fed, BREV, LD, XOR, CMP;
+     then ok (SET, ST) or else_ (B) *)
+  | Acc_check { acc; ok; else_ } ->
+      flush_pending st fr;
+      flush_skip st fr;
+      let width = match acc.akind with Crc_acc { width; _ } | Sum_acc { width; _ } -> width in
+      let wbits k = if width > 16 then if k = 0 then width - 16 else 16 else width in
+      for k = 0 to chunks width - 1 do
+        if sending then (
+          op st 3;
+          crc_feed st fr (wbits k);
+          put_word st fr (wbits k))
+        else (
+          get_word st fr (wbits k);
+          crc_feed st fr (wbits k);
+          op st 4)
+      done;
+      if not sending then (
+        if ok <> None then op st 2;
+        (match else_ with Some steps -> handler st steps; op st 1 | None -> ());
+        Option.iter (fun o -> got st o; sflag st o) ok)
+  (* /lx-data *)
   | _ -> ()
 
 and stream st fr ~sending (s : node) =
@@ -1788,6 +1858,34 @@ and step st (n : node) =
           if not (terminal b) then ends := st.last :: !ends);
       let same a b = match (a, b) with Some (_, x), Some (_, y) -> x == y | None, None -> true | _ -> false in
       st.last <- (match !ends with [] -> None | e :: more -> if List.for_all (same e) more then e else None)
+  (* lx-data: a counted loop (barrel_lower's): the count into a register
+     (LDI, LD or MOV), BEQI on 0, the index to all ones, a pass's body,
+     the index + 1, DBNZ. Its words once; its time each pass the count
+     allows, on the path and in the open gaps *)
+  | Repeat { count; index; body } ->
+      let passes = match const_int count with Some k -> k | None -> (1 lsl count.width) - 1 in
+      if passes > 0xFFFF then lx_issue st (Printf.sprintf "loop %s: a count over 16 bits (DBNZ counts a register)" (show_cond count));
+      let st_i = match index with Some i -> stores i | None -> 0 in
+      op st (eval st count + 1 + (match index with Some _ -> 1 + st_i | None -> 0));
+      (match index with Some i -> sflag st i | None -> ());
+      let acc0 = st.acc and pend0 = st.pend in
+      let jops g = sum (function Jops n -> n | _ -> 0) g in
+      steps st body;
+      (match index with Some i -> op st (2 + chunks i.width + st_i); sflag st i | None -> ());
+      op st 1;
+      let more = max 0 (passes - 1) in
+      st.acc <- st.acc + (more * (st.acc - acc0));
+      if st.cur = None then
+        st.pend <-
+          List.map
+            (fun (s, g) -> match List.find_opt (fun (s', _) -> s' == s) pend0 with Some (_, g0) -> (s, jadd (more * (jops g - jops g0)) g) | None -> (s, g))
+            st.pend
+  (* a store: the index's clamp to the trash element (LDI, CMP, SEL), ADD
+     (two-word elements), an STX a word *)
+  | Store (t, i, v) ->
+      if i.width > 16 then lx_issue st (Printf.sprintf "%s: an index over 16 bits" t.tbl_name);
+      op st (eval st i + eval st v + 4 + chunks t.elt)
+  (* /lx-data *)
   | _ -> ()
 
 let () = steps_ref := steps

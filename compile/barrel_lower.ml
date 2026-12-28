@@ -150,6 +150,12 @@ type soft = {
   s_kind : ev_kind; (* the event of one bit *)
 }
 
+(* lx-data: the instance's arrays in its page (table id -> the table,
+   the page offset of element 0) and its shared words (j -> IR reg id,
+   word k: at Barrel_layout.shared_base + j) *)
+type lx_st = { mutable arrs : (int * (table * int)) list; mutable sh : (int * int) list }
+(* /lx-data *)
+
 type st = {
   c : C.t;
   inst : instance;
@@ -237,6 +243,7 @@ type st = {
      process clocking the same pin (bchip's shared-clock pin drivers) *)
   ck_peers : (int * int list) list;
   mutable last_port : int option; (* the data port of the transfer just lowered *)
+  lxd : lx_st; (* lx-data *)
 }
 
 and split = { sx : xfer; sline : line; sp : int; sr : int (* the var's register *); rest : int }
@@ -919,7 +926,9 @@ and evalc st ?dst (x : expr) : cv =
       in
       emit st (Evt { rd = d; src });
       Val { ws = [ Wr (d, dst = None) ]; width = 1 }
-  | Index _ -> lx_refuse "a table index"
+  (* lx-data *)
+  | Index (t, i) -> Val (index st ?dst t i)
+  (* /lx-data *)
 
 (* a 1-bit test into the flags: Z set when [x] is 0, unless a Flag *)
 and test st (x : expr) : B.cc =
@@ -992,6 +1001,85 @@ and mux st ?dst s cases width =
     if sown then release st sr;
     release_ws st vs.ws;
     { ws = List.map (fun r -> Wr (r, true)) accs; width }
+
+(* lx-data: a table element. A constant table is in the LDX table region
+   (Barrel_layout.table_base), a var or host array in the page (LDX at
+   Barrel_layout.page_rel + its offset); each has a zero element after its
+   last, so an index past the end is clamped to it (CMP, SEL: no branch)
+   unless the index's range is inside the table. A constant index is
+   folded. *)
+and lx_table_at st (t : table) =
+  match t.tkind with
+  | `Const vs -> (
+      match List.assoc_opt t.tbl_id st.lxd.arrs with
+      | Some (_, off) -> off
+      | None ->
+          let ne = chunks t.elt in
+          let words = List.concat_map (fun b -> List.map (function Wi c -> c land 0xFFFF | Wr _ -> 0) (const_words b t.elt)) vs @ List.init ne (fun _ -> 0) in
+          let off = Barrel_layout.table_base + st.tables in
+          st.table_data <- (st.tables, words) :: st.table_data;
+          st.tables <- st.tables + List.length words;
+          st.lxd.arrs <- (t.tbl_id, (t, off)) :: st.lxd.arrs;
+          off)
+  | `Var | `Param -> (
+      match List.assoc_opt t.tbl_id st.lxd.arrs with
+      | Some (_, off) -> off
+      | None ->
+          (* the elements, the zero pad, the trash element a store past the end writes *)
+          let ne = chunks t.elt in
+          let off = Barrel_layout.page_rel + st.page in
+          st.page <- st.page + ((t.len + 2) * ne);
+          st.lxd.arrs <- (t.tbl_id, (t, off)) :: st.lxd.arrs;
+          off)
+
+(* the element's address register (owned): the index clamped to [last] (LDI, CMP, SEL)
+   (the pad: len, or the trash: len + 1) and scaled by the words an element *)
+and lx_addr st (t : table) (i : expr) ~last =
+  if i.width > 16 then unsupported "barrel: %s: an index over 16 bits" t.tbl_name;
+  let ne = chunks t.elt in
+  if ne > 2 then unsupported "barrel: %s: elements over 32 bits" t.tbl_name;
+  let vi = eval st i in
+  let a =
+    match List.hd vi.ws with
+    | Wi c ->
+        let a = alloc st in
+        emit st (Ldi { rd = a; imm = ne * min c last });
+        a
+    | Wr (r, own) ->
+        let a =
+          if (1 lsl i.width) <= t.len then if own then r else owned st (Wr (r, false))
+          else (
+            let a = alloc st in
+            emit st (Ldi { rd = a; imm = last });
+            emit st (Alu { f = CMP; rd = 0; ra = r; b = I t.len; aux = 0 });
+            (* C (the borrow): r < len; SEL on C takes a register *)
+            alux st SEL a r (R a) 1;
+            if own then release st r;
+            a)
+        in
+        if ne = 2 then alu st ADD a a (R a);
+        a
+  in
+  a
+
+and index st ?dst (t : table) (i : expr) : v =
+  let ne = chunks t.elt in
+  match (t.tkind, match i.e with Const b -> Some b | _ -> None) with
+  | `Const vs, Some b ->
+      let k = int_of_string ("0b" ^ b) in
+      if k >= t.len then { ws = List.init ne (fun _ -> Wi 0); width = t.elt } else { ws = const_words (List.nth vs k) t.elt; width = t.elt }
+  | _ ->
+      let base = lx_table_at st t in
+      let a = lx_addr st t i ~last:t.len in
+      let ws =
+        List.init ne (fun k ->
+            let d = if ne = 1 then dst_or_alloc st dst else alloc st in
+            emit st (Ldx { rd = d; ra = a; off = base + k });
+            Wr (d, not (ne = 1 && dst <> None)))
+      in
+      release st a;
+      { ws; width = t.elt }
+(* /lx-data *)
 
 and select st ?dst a hi lo =
   let width = hi - lo + 1 in
@@ -1813,8 +1901,45 @@ let nrzi_rx st fr d n =
       alu st XOR d d (I (mask n));
       release st t
 
+(* lx-data: a sum accumulator rides in fr.crcs with a negative poly index
+   (its op, word and width): every word of [unit] bits fed is added in *)
+let sum_code ~width ~unit (op : [ `Add | `Add_carry | `Xor ]) = -(1 + (match op with `Add -> 0 | `Add_carry -> 1 | `Xor -> 2) + (3 * ((unit - 1) + (32 * (width - 1)))))
+
+let sum_of_code c =
+  let c = -c - 1 in
+  ((match c mod 3 with 0 -> `Add | 1 -> `Add_carry | _ -> `Xor), (c / 3 mod 32) + 1, (c / 96) + 1)
+
+let sum_feed st acc code r n =
+  let op, unit, width = sum_of_code code in
+  if n mod unit <> 0 then unsupported "barrel: a sum fed %d bits at once (its word is %d bits; the lowering adds whole words only)" n unit;
+  for j = 0 to (n / unit) - 1 do
+    let t = alloc st in
+    if j = 0 then alu st AND t r (I (mask unit)) else ext st t r (j * unit) unit;
+    (match op with
+    | `Xor -> alu st XOR acc acc (R t)
+    | `Add ->
+        alu st ADD acc acc (R t);
+        if width < 16 then alu st AND acc acc (I (mask width))
+    | `Add_carry ->
+        alu st ADD acc acc (R t);
+        if width = 16 then alu st ADDC acc acc (I 0)
+        else (
+          (* the carry out of [width] bits added back in *)
+          alu st SHR t acc (I width);
+          alu st AND acc acc (I (mask width));
+          alu st ADD acc acc (R t)));
+    release st t
+  done
+(* /lx-data *)
+
 let crc_feed st fr r n =
   with_cat st "CRC and parity" @@ fun () ->
+  (* lx-data: inside chars the bits are fed per character (emit_char,
+     get_char_bits: with chars = None), not again per item *)
+  if fr.chars = None then (
+  List.iter (fun (acc, code, _) -> if code < 0 then sum_feed st acc code r n) fr.crcs;
+  let fr = { fr with crcs = List.filter (fun (_, code, _) -> code >= 0) fr.crcs } in
+  (* /lx-data *)
   (* data bits r[n-1:0] in line order: <= 8 per op *)
   (* r3-de: MSB first, the op steps over the top n bits of the byte
      (Bisa section 3): fewer than 8 (or 9 to 15 of the high byte) go there
@@ -1842,7 +1967,8 @@ let crc_feed st fr r n =
       alu st PAR t r (R 0);
       alu st XOR p p (R t);
       release st t)
-    fr.pars
+    fr.pars)
+(* /lx-data *)
 
 (* ---- the port: one OUT / IN ---- *)
 
@@ -3344,6 +3470,115 @@ and item1 st fr ~sending (n : node) =
         items st fr ~sending:false l);
       flush_pending st fr;
       fr.oe <- oe
+  (* lx-data: an accumulator's state, from its var, in a register for the
+     feed (a CRC's as the crc region has it: MSB first, at the top of its
+     register or pair), back into its var after it *)
+  | Feed { acc; over } ->
+      flush_pending st fr;
+      flush_skip st fr;
+      let id = match acc.reg.e with Reg (_, _, id) -> id | _ -> unsupported "barrel: accumulator %s: not a var" acc.acc_name in
+      let load_into k rd = match home st id k with Hreg h -> alu st MOV rd h (R 0) | Hpage off -> emit st (Ld { rd; off }) in
+      (match acc.akind with
+      | Crc_acc { width; poly; _ } ->
+          let wide = width > 16 in
+          let pi = poly_ix st width poly in
+          let rd, hi = if wide then (let a, b = alloc_pair st in (a, Some b)) else (alloc st, None) in
+          let sh = if fr.lsb then 0 else (if wide then 32 else 16) - width in
+          load_into 0 rd;
+          Option.iter (load_into 1) hi;
+          (if sh > 0 then
+             match hi with
+             | None -> alu st SHL rd rd (I sh)
+             | Some h ->
+                 let t = alloc st in
+                 alu st SHR t rd (I (16 - sh));
+                 alu st SHL h h (I sh);
+                 alu st OR h h (R t);
+                 alu st SHL rd rd (I sh);
+                 release st t);
+          fr.crcs <- (rd, pi, wide) :: fr.crcs;
+          items st fr ~sending over;
+          fr.crcs <- List.filter (fun (r, _, _) -> r <> rd) fr.crcs;
+          flush_pending st fr;
+          (if sh > 0 then
+             match hi with
+             | None -> alu st SHR rd rd (I sh)
+             | Some h ->
+                 let t = alloc st in
+                 alu st SHR rd rd (I sh);
+                 alu st SHL t h (I (16 - sh));
+                 alu st OR rd rd (R t);
+                 alu st SHR h h (I sh);
+                 release st t);
+          store_word st id 0 (Wr (rd, false));
+          Option.iter (fun h -> store_word st id 1 (Wr (h, false))) hi;
+          release st rd;
+          Option.iter (release st) hi
+      | Sum_acc { width; unit; op; _ } ->
+          if width > 16 then unsupported "barrel: sum accumulator %s: over 16 bits" acc.acc_name;
+          let rd = alloc st in
+          load_into 0 rd;
+          fr.crcs <- (rd, sum_code ~width ~unit op, false) :: fr.crcs;
+          items st fr ~sending over;
+          fr.crcs <- List.filter (fun (r, _, _) -> r <> rd) fr.crcs;
+          flush_pending st fr;
+          store_word st id 0 (Wr (rd, false));
+          release st rd);
+      sflag_update st id
+  (* the value (a CRC's x^(w-1) first: MSB-first words, high word first;
+     a sum's as a field), sent (and fed to the accumulators the check is
+     inside), or read, fed and compared: ok := equal, else_ after its last
+     bit *)
+  | Acc_check { acc; ok; else_ } ->
+      flush_pending st fr;
+      flush_skip st fr;
+      let id = match acc.reg.e with Reg (_, _, id) -> id | _ -> unsupported "barrel: accumulator %s: not a var" acc.acc_name in
+      let width, xor_out, crc = match acc.akind with Crc_acc { width; xor_out; _ } -> (width, xor_out, true) | Sum_acc { width; _ } -> (width, 0, false) in
+      if (not crc) && width > 16 then unsupported "barrel: sum accumulator %s: over 16 bits" acc.acc_name;
+      let ks = if width > 16 then [ 1; 0 ] else [ 0 ] in
+      let wbits k = if width > 16 then if k = 1 then width - 16 else 16 else width in
+      let xo k = (xor_out lsr (16 * k)) land 0xFFFF in
+      let value k =
+        let w = load_word st id k in
+        let r = owned st w in
+        release_w st w;
+        if xo k <> 0 then alu st XOR r r (I (xo k));
+        r
+      in
+      if sending then
+        List.iter
+          (fun k ->
+            let r = value k and nb = wbits k in
+            (* a CRC's MSB first: BREV on an LSB-first line *)
+            if crc && fr.lsb then alux st BREV r r (R 0) (nb - 1);
+            crc_feed st fr r nb;
+            put_word st fr (Wr (r, false)) nb;
+            release st r)
+          ks
+      else (
+        let el = match else_ with Some steps -> Some (else_label st fr steps) | None -> None in
+        List.iteri
+          (fun j k ->
+            let nb = wbits k in
+            let g = get_word st fr nb in
+            crc_feed st fr g nb;
+            if crc && fr.lsb then alux st BREV g g (R 0) (nb - 1);
+            let r = value k in
+            alu st (if j = 0 then CMP else CMPC) 0 g (R r);
+            release st r;
+            release st g)
+          (if crc || fr.lsb then ks else List.rev ks);
+        (* the match into a register first: the ok store may set flags *)
+        let t = alloc st in
+        set_cc st t Z;
+        (match ok with
+        | Some { e = Reg (_, _, oid); _ } ->
+            store_word st oid 0 (Wr (t, false));
+            sflag_update st oid
+        | _ -> ());
+        (match el with Some l -> emit st (Bi { kind = Beq; ra = t; imm = 0; target = l }) | None -> ());
+        release st t)
+  (* /lx-data *)
   | (Monitored { over; _ } | Arbitration { over; _ }) when sending && fr.oe && (match fr.line.timing with Pulses _ -> true | _ -> false) ->
       (* software readback per bit: the checked pulse writer *)
       let handler = match n with Monitored { else_; _ } -> else_label st fr else_ | _ -> else_label st fr [ Fail 0 ] in
@@ -5671,6 +5906,59 @@ and step1 st (n : node) =
           if own then release st r)
         v.ws;
       release_ws st v.ws
+  (* lx-data: a counted loop: the count into a register (read as the loop
+     starts), 0 passes past it (BEQI), the index (if any) to all ones and
+     + 1 as each pass starts, DBNZ back. No transfer inside; its time on
+     the path (and in the gaps a transfer after it may close) is each pass
+     the count allows *)
+  | Repeat { count; index; body } ->
+      flush_pack st;
+      let passes = match count.e with Const b -> int_of_string ("0b" ^ b) | _ -> (1 lsl count.width) - 1 in
+      if passes > 0xFFFF then unsupported "barrel: loop: a count over 16 bits (DBNZ counts one register)";
+      if passes > 0 then (
+        let dn = label st and lp = label st in
+        let vc = eval st count in
+        let c = owned st (List.hd vc.ws) in
+        release_ws st vc.ws;
+        (match count.e with Const _ -> () | _ -> emit st (Bi { kind = Beq; ra = c; imm = 0; target = dn }));
+        Option.iter (fun (i : expr) -> assign st i { e = Const (String.make i.width '1'); width = i.width }) index;
+        let acc0 = st.acc and pend0 = st.pend in
+        place st lp;
+        Option.iter (fun (i : expr) -> assign st i { e = Op ("+:", [ i; { e = Const (String.make (i.width - 1) '0' ^ "1"); width = i.width } ]); width = i.width }) index;
+        steps st body;
+        flush_pack st;
+        dec_branch st c lp;
+        place st dn;
+        release st c;
+        (* the other passes' time *)
+        let more = passes - 1 in
+        let added l l0 = List.filteri (fun j _ -> j < List.length l - List.length l0) l in
+        let rep l = List.concat (List.init more (fun _ -> l)) in
+        if st.last_line <> None || st.pend <> [] then (
+          if more * List.length (added st.acc acc0) > 20_000 then
+            unsupported "barrel: loop: up to %d passes between transfers that may follow on, too long to time" passes;
+          st.acc <- rep (added st.acc acc0) @ st.acc;
+          st.pend <-
+            List.map
+              (fun (s, g) ->
+                match List.find_opt (fun (s', _) -> s' == s) pend0 with
+                | Some (_, g0) when List.length g >= List.length g0 -> (s, rep (added g g0) @ g)
+                | _ -> (s, g))
+              st.pend))
+  (* a store into a var array: past its end into the trash element *)
+  | Store (t, i, v) ->
+      let base = lx_table_at st t in
+      let vv = eval st v in
+      let a = lx_addr st t i ~last:(t.len + 1) in
+      List.iteri
+        (fun k w ->
+          let r, own = reg_of st w in
+          emit st (Stx { rd = r; ra = a; off = base + k });
+          if own then release st r)
+        vv.ws;
+      release_ws st vv.ws;
+      release st a
+  (* /lx-data *)
   | Branch (c, a, b) ->
       let l_else = label st and l_end = label st in
       (* r3-a: the test is register work and a branch: the held level goes into the arms *)
@@ -5771,7 +6059,7 @@ let candidates (inst : instance) = List.concat_map (fun (id, w, n) -> List.init 
 let lower ?chosen ?(promote = 0) (inst : instance) =
   (match Protodsl.Barrel_model.unlowered inst.process with
   | [] -> ()
-  | l -> unsupported "barrel: not lowered yet (docs/studies/lang-ext.md): %s" (String.concat ", " l));
+  | _ -> unsupported "barrel: not lowered yet (docs/studies/lang-ext.md): %s" (String.concat ", " (Protodsl.Barrel_model.unlowered_why inst.process (* lx-data *))));
   let homes = Hashtbl.create 32 in
   let chosen = match chosen with Some c -> c | None -> List.filteri (fun i _ -> i < promote) (candidates inst) in
   let regs = List.mapi (fun i (id, k, _) -> Hashtbl.replace homes (id, k) (Hreg (7 - i)); 7 - i) chosen in
@@ -5786,8 +6074,22 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
       clocks = []; cn = Cond_net.create (); chans = []; polys = []; ons = 0; max_ons = 0; tables = 0; table_data = []; acc = []; pend = []; jedges = []; cur = None; last_line = None; xfers = []; softs = [];
       pending_subs = []; issues = []; states = []; machine_ports = []; fails = 0; cat = "state machines"; attr = []; elses = []; in_sub = false; timed_ops = []; split = None; drain = None; pack_flush = None; pack = None; pinned = []; pin_setup = []; held = None; keep_held = false; skip_loops = []; armed = []; leads = [] (* r3-a *); boot = []; co_pins = [];
       unpaired = Protodsl.Barrel_model.unpaired_channels inst.process; drain_ins = [];
-      ck_peers = ck_peers inst pins; last_port = None }
+      ck_peers = ck_peers inst pins; last_port = None; lxd = { arrs = []; sh = [] } (* lx-data *) }
   in
+  (* lx-data: a shared var's words at the program's (the image's) *)
+  T.process_nodes inst.process (fun n ->
+      List.iter
+        (T.iter_expr (fun (x : expr) ->
+             match x.e with
+             | Reg (Shared, _, id) ->
+                 for k = 0 to chunks x.width - 1 do
+                   if not (Hashtbl.mem st.homes (id, k)) then (
+                     Hashtbl.replace st.homes (id, k) (Hpage (Barrel_layout.shared_base + List.length st.lxd.sh));
+                     st.lxd.sh <- (id, k) :: st.lxd.sh)
+                 done
+             | _ -> ()))
+        (T.node_exprs n));
+  (* /lx-data *)
   (* the conditions first: a store anywhere knows its soft flag *)
   cond_net st (fun () -> Cond_net.prescan st.cn inst.process);
   (* r3-b1 *)
@@ -5867,6 +6169,7 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
       let targeted = List.filter_map (function C.Op o -> C.target o | C.Lab _ -> None) raw in
       let rec take acc = function
         | C.Op (Pcfg { p; _ } as o) :: r when not (B.is_cond_port p) -> take (C.Op o :: acc) r
+        | (C.Op (Ld { off; _ }) :: _) as r when Barrel_layout.is_shared off -> (List.rev acc, r) (* lx-data: another thread's store: read after the wait *)
         | C.Op ((Ldi _ | Ld _) as o) :: r -> take (C.Op o :: acc) r
         | r -> (List.rev acc, r)
       in
@@ -5995,6 +6298,20 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
                (port, c.mode land (Pm.idle_lvl lor Pm.idle_drv lor Pm.od), List.filter (fun (k, _) -> k = Pm.x_co) c.ext))
              st.boot;
          cond_init (* r3-de *);
+         lx =
+           (* lx-data *)
+           {
+             Barrel_layout.arrays =
+               List.filter_map
+                 (fun (_, ((t : table), off)) ->
+                   match t.tkind with
+                   | `Const _ -> None
+                   | `Var | `Param -> Some (t.tbl_name, t.elt, t.len, off - Barrel_layout.page_rel, t.tkind = `Param))
+                 (List.rev st.lxd.arrs);
+             shared = List.rev st.lxd.sh;
+             flag_ids = st.cn.flags;
+           }
+           (* /lx-data *);
        });
   } in
   !on_lowered st r;

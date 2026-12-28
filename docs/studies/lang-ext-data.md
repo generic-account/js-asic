@@ -141,3 +141,40 @@ of each process using it.
 | optional: a chip-wide soft-flag bank | exact `wait` on a 1-bit shared var |
 | host image (bhost.ml): constant tables in data SRAM; host-array base/width/length per thread; shared-var addresses | tables, arrays, shared |
 | Barrel_model: costs for feed (per word CRC/ALU op), peek, LDX/STX, loop passes, shared LD and poll waits | all |
+
+## Lowered (r4)
+
+Branch r4-lx-data. `Barrel_model.lx_data` = `feed`, `checksum`, `repeat`,
+`table ...` (reads, `table store`), `shared var ...`. No ISA, port, cond
+or channel RTL change; boards' images unchanged (dsl/examples, dsl/fanout:
+`jsc -target barrel-a -emit` identical .img files).
+
+| construct | lowering (compile/barrel_lower.ml) | ops | Barrel_model cost (upper bound) | e2e bench |
+|---|---|---|---|---|
+| `feed` crc_acc | the state from its var into a register (a pair over 16 bits), shifted to the top on an MSB-first line, pushed on the frame's CRC list (the crc region's `crc_feed`: data bits only, before chars framing, stuffing, coding); after the items shifted down and stored back into its var | LD/MOV, SHL/SHR (pair: SHR SHL OR SHL), CRC per data word, ST | 2 (pair 6) before, 2 (pair 6) after, the CRC's per word | pec (`write_byte`, `checked`, `checked_else`) |
+| `feed` sum_acc | the state in a register on the same list (a negative poly index: op, word, width); per fed port word of n bits, each `word`-bit piece added | AND/EXT, ADD (+AND under 16 bits), ADD+ADDC #0 (16 bits) or ADD SHR AND ADD (end-around under 16 bits), XOR | 1 before, 2 after, 5 a piece | sums |
+| `checksum` | the value from the var (XOR xor_out), a CRC's MSB first (BREV on an LSB-first line), sent through put_word (fed to the accumulators around it); read: IN, fed, BREV, CMP / CMPC with the value, SET into a register, `~ok` stored from it, `~else_` by BEQI | LD XOR BREV OUT / IN BREV LD XOR CMP SET ST BEQI | 3 a word sent; 4 a word read, + 2 (ok) + 1 (else) | sums, pec |
+| `reset` / `value` | plain assignments / expressions over the accumulator's var (proto.ml) | - | - | sums, pec |
+| `repeat` | the count into a register (read once), BEQI over 0 passes, the index to all ones then `+1` at each pass's start (so it ends at n - 1), the body, DBNZ. Timing: the body's ops on the path and in the open junction gaps once per pass the count allows (refused past 20000 ops there) | LDI/LD, BEQI, (LDI ST), LD ADD AND ST, DBNZ | 1 + count + (2 + index store), per pass body + 3 + chunks + index store, x passes on the path | groups |
+| `table` (constant) | in the LDX table region (Barrel_layout.table_base, the image's tables), one zero element after the last; the index clamped to it (LDI, CMP, SEL on C) unless its range is inside the table; a constant index folded | LDI CMP SEL (ADD) LDX | ops i + 4 + chunks elt | groups (`flags`) |
+| `array` (var) | in the thread's page: elements, a zero pad, a trash element; LDX / STX at `Barrel_layout.page_rel` + offset (the image makes it absolute: page * 16 + offset), reads clamped to the pad, stores past the end to the trash (no branch) | LDI CMP SEL (ADD) LDX / STX | read as a table; store ops i + ops v + 4 + chunks elt | groups (`seen`) |
+| `array ~host` | as a var array; each element a host reg `name[i]` of the image (kind param), so the host's write_elt / read_elt are reg writes / reads (no bhost change; e2e/interp.ml uses them) | - | - | groups (`groups`) |
+| `shared var` | its words at the program's data-SRAM words (after the tables), LD / ST at `Barrel_layout.shared_base` + j (the image makes them page-relative, 10 bits); never promoted; volatile in Barrel_opt (no forwarding, not hoisted before a WAIT); a 1-bit shared var's stores are mirrored into a soft flag (Cond_net.prescan) that the image shares between all the program's threads, so `wait` on it is a condition-unit wait (exact; no poll loop) | LD / ST, PCFGI SFLG | as a var | shared |
+
+Refused (both the compiler and the checker, naming the hardware:
+`Barrel_model.lx_asks`, `unlowered_why`):
+
+| construct | why not in software | hardware ask | estimate |
+|---|---|---|---|
+| `peek` | the ring's head pointer is the channel unit's (bchan.ml); a software copy of the words (POP into the page) would change the host's `level` / room and the FIFO's capacity, which the reference counts | a POP flag `peek` with an index register: read ring word head + i without removing it, blocking until count > i (M format: ra free) | one 10-bit adder + an 11-bit compare on the thread pop path, ~40-60 cells (~1.5k um2) |
+| `stream ~keep`, `commit` | the same: kept words must stay counted in the FIFO (host `level`, `has_room`) until `commit` | per channel a kept counter (read cursor) apart from the head: a kept stream's POPs read at head + kept and count it up, a frame end keeps max(kept, taken), `CCOMMIT ch` moves the head by kept and clears it; a plain POP removes from the head (kept -= 1) | 8 x 11 flops + muxes, ~150 cells (~5-7k um2) |
+
+Open issues:
+- pec's `write_byte` / `bad_pec` / `checked*` need > 8 slots at 20 cycles a bit: an ACK slot between two
+  fed bytes (`feed; by_receiver [reserved]; feed`) is read by the sender (IN, blocking)
+  before the next byte's OUT: the v1 lowering of a mid-frame `by_receiver
+  [reserved]` (the same without feeds); changing it changes boards' images.
+- barrel_check (TV) and barrel_cert do not model page-relative LDX / STX or
+  shared words; `make prove` does not cover the ext programs.
+- a sum fed a port word that is not a whole number of its words (e.g. 4-bit
+  fields into an 8-bit word) is refused by the lowering, not by the checker.

@@ -3798,7 +3798,7 @@ module Barrel = struct
     | _ :: _ as l ->
         (* the IR version 2 constructs the barrel does not lower yet (Barrel_model.lowered_exts) *)
         { process = p.p_name; slots = None; pauses = false; xfers = []; ports = 0; clocks = 0; watches = 0; low = 0; flags = 0; ons = 0; words = 0;
-          problems = [ Printf.sprintf "process %s: not on the barrel target yet (no barrel lowering; docs/studies/lang-ext.md): %s" p.p_name (String.concat ", " l) ] }
+          problems = [ Printf.sprintf "process %s: not on the barrel target yet (no barrel lowering; docs/studies/lang-ext.md): %s" p.p_name (String.concat ", " (ignore l; M.unlowered_why p (* lx-data *))) ] }
     | [] ->
     let b = M.build p.p_name p in
     let xs = List.map (fun x -> xfer_of (M.analyse M.real x)) b.b_xfers in
