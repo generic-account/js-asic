@@ -3,11 +3,6 @@
 ; E2E_OUT=file, E2E_MAX_CYCLES=n, E2E_TRACES=dir
 ; (e2e/interp.ml). make rev runs it per test (tools/rev/e2e.sh) from the
 ; hand build (tools/obuild.sh names the executable e2e).
-(copy_files# ../../dsl/examples/{boards,can,eth10,glitch,i2c,spi,swd,uart}.ml)
-
-(copy_files#
- ../../dsl/fanout/{biss,can_fd,cec,dali,dmx512,dshot,hdlc,i2s,ir_nec,jtag,lin,mdio,modbus,onewire,ps2,qspi,sd,sent,usb_ls,wiegand,ws2812}.ml)
-
 (rule
  (targets
   harness.ml
@@ -31,7 +26,7 @@
 (executable
  (name test_interp)
  (modules :standard \ test_trace)
- (libraries protodsl protointerp jscompile js_asic e2e hardcaml)
+ (libraries protodsl protointerp jscompile js_asic e2e hardcaml protoboards)
  (preprocess
   (pps ppx_proto)))
 

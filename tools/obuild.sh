@@ -2,9 +2,9 @@
 # obuild.sh [OUT] [TARGET...] -- build the tree with ocamlfind alone (no
 # dune: for sandboxes where dune cannot open its socket). Mirrors the dune
 # files: libraries wrapped as dune wraps them (Lib__Mod + an alias module),
-# the same ppx sets, the board copies of the dune copy_files rules.
+# the same ppx sets, the protocol files of dsl/boards (by the same globs).
 # Executables land in OUT/bin (default _build/hand):
-#   gen barrel_blocks jsc check run xcheck test_barrel_c e2e
+#   gen barrel_blocks jsc check xcheck test_barrel_c e2e test_trace
 # TARGET restricts the executables built (libraries always build, cached by
 # file time). Native code, -O default.
 set -e
@@ -123,17 +123,17 @@ exe() {
 }
 
 EX="$ROOT/dsl/examples"; FO="$ROOT/dsl/fanout"
-BOARDS_EX="$EX/glitch.ml $EX/uart.ml $EX/spi.ml $EX/i2c.ml $EX/can.ml $EX/swd.ml $EX/eth10.ml $EX/boards.ml"
-BOARDS_FO=""
-for b in biss can_fd cec dali dmx512 dshot hdlc i2s ir_nec jtag lin mdio modbus onewire ps2 qspi sd sent usb_ls wiegand ws2812; do BOARDS_FO="$BOARDS_FO $FO/$b.ml"; done
+# every protocol file (dsl/boards/dune's globs) and the board list
+# (boards.ml, which places the examples, after them: ocamldep does not see
+# inside let%program)
+BOARDS="$(ls "$EX"/*.ml | grep -v '/check\.ml$\|/boards\.ml$') $EX/boards.ml $(ls "$FO"/*.ml) $ROOT/dsl/boards/all_boards.ml"
 
 exe gen "$RT" "" "js_asic" "$ROOT/hw/bin/gen.ml"
 exe barrel_blocks "$RT" "" "js_asic" "$ROOT/hw/bin/barrel_blocks.ml"
-exe jsc "$RT" "$PPX_PROTO" "protodsl js_asic jscompile" $BOARDS_EX $BOARDS_FO "$ROOT/compile/bin/all_boards.ml" "$ROOT/compile/bin/jsc.ml"
-exe check "$RT" "$PPX_PROTO" "protodsl" $BOARDS_EX "$EX/check.ml"
-exe run "$RT" "$PPX_PROTO" "protodsl" $BOARDS_FO "$FO/run.ml"
-exe xcheck "$RT" "$PPX_PROTO" "protodsl js_asic jscompile" $BOARDS_EX $BOARDS_FO "$ROOT/compile/bin/all_boards.ml" "$ROOT/xcheck/xcheck.ml"
-exe test_barrel_c "$RT" "$PPX_PROTO" "protodsl js_asic jscompile" $BOARDS_EX $BOARDS_FO "$ROOT/compile/bin/all_boards.ml" "$ROOT/compile/test/test_barrel.ml"
+exe jsc "$RT" "$PPX_PROTO" "protodsl js_asic jscompile" $BOARDS "$ROOT/compile/bin/jsc.ml"
+exe check "$RT" "$PPX_PROTO" "protodsl" $BOARDS "$EX/check.ml"
+exe xcheck "$RT" "$PPX_PROTO" "protodsl js_asic jscompile" $BOARDS "$ROOT/xcheck/xcheck.ml"
+exe test_barrel_c "$RT" "$PPX_PROTO" "protodsl js_asic jscompile" $BOARDS "$ROOT/compile/test/test_barrel.ml"
 
 # the e2e: the interpreter's board tests with Protointerp's Interp replaced
 # by E2e's (as e2e/test/dune does)
@@ -145,7 +145,7 @@ if want e2e && [ -d "$ROOT/e2e" ]; then
     sed -e 's/open Protointerp/open E2e/' -e 's/Protointerp\.Interp/E2e.Interp/' -e 's/try f () with ex ->/try Interp.begin_test n; f () with ex ->/' "$f" > "$T/$b"
     TF="$TF $T/$b"
   done
-  exe e2e "$RT" "$PPX_PROTO" "protodsl protointerp js_asic jscompile e2e" $BOARDS_EX $BOARDS_FO $TF
+  exe e2e "$RT" "$PPX_PROTO" "protodsl protointerp js_asic jscompile e2e" $BOARDS $TF
 fi
 exe test_trace "$RT" "" "protodsl js_asic jscompile" "$ROOT/e2e/test/test_trace.ml"
 echo "obuild: done ($OUT/bin)"

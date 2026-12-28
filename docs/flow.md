@@ -322,13 +322,12 @@ SRAMs, 71.8% core use, longest path 8.69 ns.
 
 1. Write the process in `dsl/fanout/<name>.ml` (or `dsl/examples`), with
    a `let%program <name>_board` that places it.
-2. Add the board to `compile/bin/all_boards.ml` and to
-   `tools/rev/check.sh` (one `fo_board` line). Add the file to the copy
-   lists:
-   - `compile/bin/dune`, `compile/test/dune`, `xcheck/dune`,
-     `e2e/test/dune`;
-   - `BOARDS_FO` in `tools/obuild.sh`;
-   - `dsl/fanout/run.ml`.
+2. Add the board to `dsl/boards/all_boards.ml` (the one list) and to
+   `tools/rev/check.sh` (one `fo_board` line). The file itself is picked
+   up by glob: dsl/boards/dune builds every `.ml` of dsl/examples and
+   dsl/fanout into the `protoboards` library that jsc, the tests, xcheck,
+   e2e and verif link; tools/obuild.sh and verif/handbuild.py use the
+   same globs.
 3. Write its board test in `dsl/interp/test/t_*.ml` against a partner:
    cycles worked out by hand, checks against the standard. Add it to the
    file's `tests` list. The e2e picks it up by name.
