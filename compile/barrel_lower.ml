@@ -1571,6 +1571,67 @@ and hoist_out st x kind bits =
               true
           | _ -> false)
       | _ -> false)
+  (* r4-slots: a send's data keep word (a field read back, ~into: SPI's
+     full duplex) goes before the IN of the keep word before it, as the
+     released OUT above: tport takes no item while a keep word is in its
+     last bit, and once its result is taken the next bit's start is
+     closer than an IN, the OUT and the pipe (spi_controller's 3 bytes
+     ~into: SCK paused at each byte). The ops between that do not use
+     the IN's word (the next word's LD) go before the OUT; those that do
+     (its ST) stay after the IN. *)
+  | (B.Out { p; r = outr; f = { tx = true; keep = true; seg = false; mon = false; arb = false; _ }; _ } as out) :: between, Ev ({ kind = Ev_rd; pre = ipre; bits = ibits } as ie) :: rest
+    when (not x.x_recv) && kind = Ev_cap && List.for_all plain between -> (
+      match List.rev ipre with
+      | (B.In { p = ip; r = inr; _ } as inop) :: before when ip = p -> (
+          let rec strip ops rev =
+            match (ops, rev) with
+            | [], C.Op o :: r when o == inop -> Some r
+            | o :: os, C.Op o' :: r when o == o' -> strip os r
+            | _ -> None
+          in
+          let rec occ acc = function
+            | [] -> Some acc
+            | Ev { kind = Ev_cap; bits; _ } :: t -> occ (acc + bits) t
+            | Ev { kind = Ev_rd; bits; _ } :: t -> occ (acc - bits) t
+            | Ev _ :: t -> occ acc t
+            | Loop _ :: _ -> None
+          in
+          (* program order: each op depends on the IN's word or not *)
+          let dregs = ref [ inr ] and dep = ref [] and indep = ref [] and ok = ref true in
+          let addr (o : B.op) = match o with Ld { off; _ } | St { off; _ } -> Some off | _ -> None in
+          List.iter
+            (fun (o : B.op) ->
+              let e = B.effects o in
+              if e.rf then ok := false;
+              (match o with Ldx _ | Stx _ -> ok := false | _ -> ());
+              if List.exists (fun r -> List.mem r !dregs) e.r then (
+                dep := o :: !dep;
+                dregs := e.w @ !dregs)
+              else (
+                (* it goes before the IN and the dependent ops before it *)
+                if List.exists (fun r -> List.mem r !dregs) e.w then ok := false;
+                List.iter
+                  (fun d ->
+                    let de = B.effects d in
+                    if List.exists (fun r -> List.mem r de.r) e.w then ok := false;
+                    match (addr o, addr d, o, d) with
+                    | Some a, Some b, _, _ when a = b -> ok := false
+                    | _, _, St _, _ | _, _, _, St _ -> ( match (addr o, addr d) with Some a, Some b when a <> b -> () | _ -> ok := false)
+                    | _ -> ())
+                  !dep;
+                indep := o :: !indep))
+            (List.rev between);
+          if List.mem outr !dregs then ok := false;
+          match (!ok, strip (out :: between) st.c.rev, occ 0 (List.rev rest)) with
+          | true, Some r, Some o when o = ibits ->
+              (* newest first: the dependent ops, the IN, the OUT, the others *)
+              st.c.rev <- List.map (fun o -> C.Op o) !dep @ [ C.Op inop; C.Op out ] @ List.map (fun o -> C.Op o) !indep @ r;
+              x.x_trace <- Ev { ie with pre = [ inop ] } :: Ev { kind; bits; pre = List.rev before @ List.rev !indep @ [ out ] } :: rest;
+              st.acc <- !dep;
+              true
+          | _ -> false)
+      | _ -> false)
+  (* /r4-slots *)
   | _ -> false
 
 (* the receive split's late read: IN t, rest; var := var << rest | t *)
