@@ -5,7 +5,7 @@
 (copy_files# ../../dsl/examples/{boards,can,eth10,glitch,i2c,spi,swd,uart}.ml)
 
 (copy_files#
- ../../dsl/fanout/{biss,can_fd,cec,dali,dmx512,dshot,hdlc,i2s,ir_nec,jtag,lin,mdio,modbus,onewire,ps2,qspi,sd,sent,usb_ls,wiegand,ws2812}.ml)
+ ../../dsl/fanout/{biss,can_fd,cec,dali,dmx512,dshot,hdlc,i2s,ir_nec,jtag,lin,mdio,modbus,onewire,ps2,qspi,sd,sent,usb_fs,usb_ls,wiegand,ws2812}.ml)
 
 (rule
  (targets
@@ -18,6 +18,7 @@
   t_fanout_misc.ml
   t_fanout_pulse.ml
   t_fanout_sync.ml
+  t_usb_fs.ml
   t_paths.ml
   test_interp.ml)
  (deps
