@@ -11,7 +11,7 @@
    the reader's own characters, N = TC1; 16 etu after a card character).
    A second run: the inverse convention (TS 3F). *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 

@@ -4,7 +4,7 @@
    carrier lasts). 12-bit x3 (a held key), 15-bit, 20-bit; the cells form
    checked to make the same waveform. *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 

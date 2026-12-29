@@ -8,7 +8,7 @@
    end), native read DEFER, and an address-only I2C request with no
    reply: the 400 us timeout. *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 

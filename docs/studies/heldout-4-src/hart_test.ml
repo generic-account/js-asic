@@ -5,7 +5,7 @@
    receiver fed by an ideal phase-continuous Bell 202 source at 1200 baud,
    and at +1 % and -1 % (tones and baud), the spec's tolerance. *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 
