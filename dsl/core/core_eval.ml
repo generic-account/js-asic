@@ -84,33 +84,21 @@ module Make (C : Hardcaml.Comb.S) = struct
   (* a register's new value: the low r_width bits *)
   let set (r : reg) v = C.uresize (C.sel_bottom v r.r_width) 16
 
-  (* the CRC step (Crc r spec e n): the state r over the low n bits of e,
-     fed first to last in the spec's order (lsb: bit 0 first; else bit
-     n - 1 first), width <= 16. The barrel's CRC op (Bisa_sem.crc), byte
-     by byte (n up to 16: the low byte's n bits then the rest, or MSB
-     first: the high part first) *)
+  (* the CRC step (Crc r spec e n), width <= 16: the barrel's CRC op
+     (Bisa_sem.crc, narrow) on the register as it is, with the chip
+     table's entry (the poly MSB-aligned in 32 bits); n <= 8 one step on
+     e's low byte, n > 8 two (the low byte's 8 bits, then the high byte's
+     n - 8). So the register holds the barrel's form of the state: lsb,
+     reflected in its low [width] bits; msb, in its top [width] bits. And
+     the bits fed are the op's: lsb, the low n bits of the byte from bit
+     0; msb, the byte's bits from 7 down (n < 8: its top n bits). *)
   let crc (c : crc) ~state v n =
     if n < 1 || n > 16 then invalid_arg "Core_eval: Crc n";
     if c.width < 1 || c.width > 16 then invalid_arg "Core_eval: Crc width (> 16: C11, open)";
-    (* the chip table entry: the poly MSB-aligned in 32 bits (narrow: the high half) *)
     let poly32 = C.of_int ~width:32 ((c.poly lsl (32 - c.width)) land 0xFFFFFFFF) in
-    (* the narrow state: MSB-aligned (msb) or as is (lsb, reflected) in 16 bits *)
-    let st = if c.lsb then state else C.(log_shift sll state (of_int ~width:5 (16 - c.width))) in
-    let step st ~byte ~bits =
-      let rb = C.uresize byte 16 in
-      let nm1 = C.of_int ~width:3 (bits - 1) in
-      fst (S.crc ~wide:C.gnd ~poly32 ~rd:st ~rd1:(k16 0) ~rb ~nm1 ~lsb:(C.of_bool c.lsb) ~hi:C.gnd)
-    in
-    (* the barrel's CRC feeds the byte's bits: lsb from bit 0 up; msb from
-       bit nm1 down (its byte's low bits+1, MSB first) *)
-    let chunks =
-      (* (lsb of the chunk, bits) in feed order *)
-      if c.lsb then if n <= 8 then [ (0, n) ] else [ (0, 8); (8, n - 8) ]
-      else if n <= 8 then [ (0, n) ]
-      else [ (8, n - 8); (0, 8) ]
-    in
-    let st =
-      List.fold_left (fun st (lo, bits) -> step st ~byte:(C.select (C.log_shift C.srl v (C.of_int ~width:4 lo)) 7 0) ~bits) st chunks
-    in
-    if c.lsb then C.(st &: k16 ((1 lsl c.width) - 1)) else C.(log_shift srl st (of_int ~width:5 (16 - c.width)))
+    let steps = if n <= 8 then [ (false, n) ] else [ (false, 8); (true, n - 8) ] in
+    List.fold_left
+      (fun st (hi, bits) ->
+        fst (S.crc ~wide:C.gnd ~poly32 ~rd:st ~rd1:(k16 0) ~rb:v ~nm1:(C.of_int ~width:3 (bits - 1)) ~lsb:(C.of_bool c.lsb) ~hi:(C.of_bool hi)))
+      state steps
 end

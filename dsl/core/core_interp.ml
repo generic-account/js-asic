@@ -28,7 +28,8 @@
    - a port's timer is 16 bits (Port_spec w = 16, no tick), so a Rate's
      a and b and a Seg's len are exact up to 65536 cycles (the chip's
      12-bit timer and tick are the target's matter);
-   - Config sets the port's registers at once (it blocks while busy).
+   - Config sets the port's registers at once (it blocks while busy),
+     and the pin takes the idle level and drive;
      Nets: 0 the Clock_in clock pin, 1 the read_from pin, 2 the until
      entry's level, 3 a following segment's entry level;
    - Put: one bus command; with At t, the barrel's delay segment
@@ -101,6 +102,7 @@ type chan = { ch : Core.chan; q : int Queue.t; mutable overflow : bool; mutable 
 type thread = {
   mutable pc : Core.stmt list;
   mutable blocks : Core.block list;
+  mutable cur : Core.label; (* the block the pc is in (for the fall through) *)
   mutable status : status;
   mutable armed : (Core.event * Core.label) list;
   mutable wait_from : int option; (* the head Wait's start cycle *)
@@ -237,7 +239,12 @@ let configure t inst pt (c : Core.coder) =
   pt.bank <- bank;
   pt.coder <- Some c;
   pt.st <- { st with mode = bi 16 mode; xr = bi 3 xr; xc = bi 4 xc; xu = bi 3 xu; xcd = bi 11 xcd; a = (if a = 0 then B.zero 16 else w16 a); b = w16 b;
-             cs = B.uresize st.cs pp.sb }
+             cs = B.uresize st.cs pp.sb;
+             (* the pin takes the coder's idle level and drive at once (the
+                port is idle: Config blocks while busy). tport's mode write
+                does not move the pin (it moves at the next event): the
+                compiler adds what makes it so *)
+             glvl = b1 (c.idle = High); gdrv = b1 (c.idle <> Released) }
 
 (* ---- port commands ---- *)
 
@@ -370,6 +377,30 @@ let exec t inst th (s : Core.stmt) : res =
 
 let max_steps = 100_000
 
+(* CORE_DEBUG=1: each statement run, to stderr *)
+let debug = Sys.getenv_opt "CORE_DEBUG" <> None
+let debug_regs = match Sys.getenv_opt "CORE_DEBUG_REGS" with Some l -> String.split_on_char ',' l | None -> []
+
+let show_stmt (s : Core.stmt) =
+  match s with
+  | Set (r, _) -> "Set " ^ r.r_name
+  | Store (tb, _, _) -> "Store " ^ tb.t_name
+  | Crc (r, _, _, _) -> "Crc " ^ r.r_name
+  | If _ -> "If"
+  | Goto l -> "Goto " ^ l
+  | Config (p, _) -> "Config " ^ p.p_name
+  | Put (p, Word _, at) -> "Put word " ^ p.p_name ^ if at <> None then " at" else ""
+  | Put (p, Seg _, at) -> "Put seg " ^ p.p_name ^ if at <> None then " at" else ""
+  | Get (p, r, n) -> Printf.sprintf "Get %s %s %d" p.p_name r.r_name n
+  | Abort (`Port p) -> "Abort " ^ p.p_name
+  | Abort (`Cond c) -> Printf.sprintf "Abort cond %d" c.k
+  | Wait _ -> "Wait"
+  | On l -> Printf.sprintf "On %d" (List.length l)
+  | Push (c, _) -> "Push " ^ c.c_name
+  | Pop (c, r) -> "Pop " ^ c.c_name ^ " " ^ r.r_name
+  | Stamp r -> "Stamp " ^ r.r_name
+  | End _ -> "End"
+
 let run_thread t inst =
   let th = inst.th in
   (match th.pending with
@@ -380,10 +411,12 @@ let run_thread t inst =
       th.status <- Busy;
       th.wait_from <- None;
       th.at_phase <- false;
-      th.pc <- (match tr.blocks with b :: _ -> b.body | [] -> [])
+      th.pc <- (match tr.blocks with b :: _ -> b.body | [] -> []);
+      th.cur <- (match tr.blocks with b :: _ -> b.name | [] -> "")
   | None -> ());
   let n = ref 0 in
-  let cur = ref (match th.blocks with b :: _ -> b.name | [] -> "") in
+  let cur = { contents = th.cur } in
+  let set_cur l = cur := l; th.cur <- l in
   let rec go () =
     incr n;
     if !n > max_steps then raise (Timing_violation (Printf.sprintf "%s: %d statements in cycle %d (a loop with no blocking statement)" inst.name max_steps t.cycle));
@@ -391,20 +424,25 @@ let run_thread t inst =
     | Some ((e, l) as a) ->
         ignore e;
         th.armed <- List.filter (fun x -> x != a) th.armed;
-        cur := l;
+        set_cur l;
         jump inst th l;
         go ()
     | None -> (
         match th.pc with
         | [] -> (
             match after inst th !cur with
-            | Some b -> cur := b.name; th.pc <- b.body; go ()
+            | Some b -> set_cur b.name; th.pc <- b.body; go ()
             | None -> th.status <- Done)
         | s :: rest -> (
-            match exec t inst th s with
+            let r = exec t inst th s in
+            if debug then
+              Printf.eprintf "%d %s %s: %s%s\n" t.cycle inst.name (show_stmt s)
+                (match r with Next -> "next" | Block -> "block" | Jump l -> "-> " ^ l | Ended _ -> "end")
+                (String.concat "" (List.map (fun (r : Core.reg) -> if List.mem r.r_name debug_regs then Printf.sprintf " %s=%x" r.r_name (reg_get inst r) else "") inst.pr.regs));
+            match r with
             | Next -> (match s with If _ -> () | _ -> th.pc <- rest); go ()
             | Block -> ()
-            | Jump l -> cur := l; jump inst th l; go ()
+            | Jump l -> set_cur l; jump inst th l; go ()
             | Ended st -> th.status <- st; th.pc <- []; th.armed <- []))
   in
   if th.status = Busy then go ()
@@ -438,7 +476,7 @@ let create ?jitter ?(lookup = lookup_default) (prog : Ir.program) =
           regs = Hashtbl.create 16;
           tables = Hashtbl.create 4;
           chans = List.map (fun c -> { ch = c; q = Queue.create (); overflow = false; underrun = false }) pr.chans;
-          th = { pc = []; blocks = []; status = Idle; armed = []; wait_from = None; at_phase = false; pending = None };
+          th = { pc = []; blocks = []; cur = ""; status = Idle; armed = []; wait_from = None; at_phase = false; pending = None };
         })
       prog.instances
   in
@@ -449,7 +487,7 @@ let cycle t = t.cycle
 (* ---- the pads ---- *)
 
 let outputs t =
-  let o = Array.make pins { value = true; enable = false } in
+  let o = Array.make pins { value = false; enable = false } in
   List.iter
     (fun inst ->
       List.iter
@@ -471,11 +509,15 @@ let outputs t =
   List.iter
     (fun (c : Ir.copy) ->
       let p = index c.pin and f = index c.from in
+      (* as the old interpreter: [from]'s drive if a port of the chip is
+         on it (none while it does not drive), else its level *)
+      let driven = List.exists (fun i -> List.exists (fun pt -> pt.phys = f) i.ports) t.insts in
       if not o.(p).enable then
-        let v = if o.(f).enable then o.(f).value else t.wire1.(f) in
-        o.(p) <- { value = v <> c.inverted; enable = true })
+        if driven then (if o.(f).enable then o.(p) <- { value = o.(f).value <> c.inverted; enable = true })
+        else o.(p) <- { value = t.wire2.(f) <> c.inverted; enable = true })
     t.prog.copies;
-  o
+  (* a uo pin is always driven (interp.mli) *)
+  Array.mapi (fun i (x : out) -> if i >= 8 && i < 16 then { x with enable = true } else x) o
 
 (* ---- one cycle ---- *)
 

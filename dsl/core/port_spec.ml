@@ -244,7 +244,8 @@ module Make (C : Hardcaml.Comb.S) = struct
     (* a word's first cell on a fresh line: the base state, the line's level *)
     let fresh_now = s.cfresh &: word_ev in
     let cs_e = mux2 fresh_now base s.cs in
-    let pl_e = mux2 fresh_now (s.glvl ^: bit s.xcd Linecoder.xc_inv) s.cpl in
+    (* the line's level as read (a released idle line: what the other side holds) *)
+    let pl_e = mux2 fresh_now (rx ^: bit s.xcd Linecoder.xc_inv) s.cpl in
     let row k = mux k (List.filteri (fun j _ -> j < 1 lsl p.sb) i.bank) in
     let bit0 = mux s.gk (bits_lsb s.q0dat) in
     let cell =
