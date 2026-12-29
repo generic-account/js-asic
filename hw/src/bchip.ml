@@ -184,7 +184,9 @@ let silicon () =
            line-code table and the pattern hunt (hs)
      lead  port 0       (uio[0]): the same, with lanes (io1..3 =
            uio[1..3], the qspi group)
-   Not built (generator flags, A/B in .hub/tmp/T_report.md): stuff, psel. *)
+   The line features (tport.ml section 9: stuff, nrzi, lend, pair) are
+   package tokens (Chip_pkg's feat: "+stuff" etc.; the mux packages give
+   them to port 1, the uio class). Not built: psel. *)
 type cls = Chip_pkg.Pkg.cls =
   | Ui
   | Uo
@@ -233,6 +235,11 @@ let params ?(silicon = false) c =
       | "es" -> { f with es = on } | "stamp" -> { f with stamp = on } | "lanes" -> { f with lanes = on }
       | "co" -> { f with co = on } | "rnet" -> { f with rnet = on } | "code" -> { f with code = on }
       | "hs" -> { f with hs = on }
+      (* ---- F2 line ---- *)
+      | "stuff" -> { f with stuff = on } | "nrzi" -> { f with nrzi = on } | "lend" -> { f with lend = on }
+      | "pair" -> { f with pair = on }
+      (* ---- end F2 ---- *)
+      | "odr" -> { f with odr = on } (* R6' *)
       | x -> invalid_arg ("Bchip.params: feature " ^ x))
   in
   { Tport.default with feat; nets; silicon }
@@ -268,6 +275,10 @@ let pin_feat q =
     ; hs = any (fun f -> f.hs)
     ; code_rx = any (fun f -> f.code_rx)
     ; hs1 = any (fun f -> f.hs1)
+    ; nrzi = any (fun f -> f.nrzi)
+    ; lend = any (fun f -> f.lend)
+    ; pair = any (fun f -> f.pair)
+    ; odr = any (fun f -> f.odr)
     ; tick = List.fold fs ~init:0 ~f:(fun m f -> max m f.tick)
     })
 ;;

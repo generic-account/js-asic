@@ -64,7 +64,7 @@ let () =
           let p0 = Js_asic.Bchip.params ~silicon:true c in
           let f0 = p0.feat in
           let min =
-            { f0 with co = false; rnet = false; code = false; stuff = false; psel = false; hs = false }
+            { f0 with co = false; rnet = false; code = false; stuff = false; psel = false; hs = false; nrzi = false; lend = false; pair = false }
           in
           let variants =
             [ "min", min
@@ -78,6 +78,17 @@ let () =
             ; "hs", { min with hs = true }
             ; "hs1", { min with hs = true; hs1 = true }
             ; "codetx", { min with code = true; code_rx = false }
+            ; "nrzi", { min with nrzi = true }
+            ; "lend", { min with lend = true }
+            ; "pair", { min with pair = f0.drive && f0.mon }
+            ; "usb", { min with stuff = true; nrzi = true; lend = true; pair = f0.drive && f0.mon }
+            ; "usbhs", { min with stuff = true; nrzi = true; lend = true; pair = f0.drive && f0.mon; hs = true }
+            ; "codestuff", { min with code = true; stuff = true }
+            ; "codeusb", { min with code = true; stuff = true; lend = true; pair = f0.drive && f0.mon }
+            ; "asbuilt", f0
+            ; "asbuilt_usb", { f0 with stuff = true; nrzi = true; lend = true; pair = f0.drive && f0.mon }
+            ; "pkgb", { f0 with code = false }
+            ; "pkgb_usb", { f0 with code = false; stuff = true; nrzi = true; lend = true; pair = f0.drive && f0.mon }
             ; "all", { f0 with co = f0.drive; rnet = true; code = true; stuff = true; psel = f0.drive; hs = true }
             ]
           in

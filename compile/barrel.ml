@@ -146,7 +146,10 @@ let compile_instance board (inst : Ir.instance) =
         roundtrip = roundtrip_a la.a_ops;
       }
 
-let compile_program board (p : Ir.program) = List.map (compile_instance board) p.instances
+let compile_program board (p : Ir.program) =
+  (* r4-usbfs: the pin copies (a pair port drives an inverted one) *)
+  L.copies := p.copies;
+  Fun.protect ~finally:(fun () -> L.copies := []; L.eop_latch := None) (fun () -> List.map (fun i -> L.eop_latch := None; compile_instance board i) p.instances)
 
 (* r4-h3fix: the checker's words over the SRAM: the compiled count *)
 let () =

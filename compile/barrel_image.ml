@@ -171,11 +171,15 @@ let needs_of (m, x) =
   let module P = Barrel_lower.Pm in
   List.filter_map (fun (bit, n) -> if m land bit <> 0 then Some n else None)
     [ (P.od, "od"); (P.manch, "manch"); (P.ck, "ck"); (P.es, "es"); (P.rsy, "rsy"); (P.hs, "hs"); (P.lanes, "lanes") ]
-  @ List.filter_map (fun (k, n) -> if List.mem k x then Some n else None) [ (P.x_rnet, "rnet"); (P.x_co, "co"); (P.x_tick, "tick") ]
+  @ List.filter_map (fun (k, n) -> if List.mem k x then Some n else None)
+      [ (P.x_rnet, "rnet"); (P.x_co, "co"); (P.x_tick, "tick"); (P.x_stuff, "stuff"); (P.xl_need Js_asic.Tport.xl_rel, "nrzi"); (P.xl_need Js_asic.Tport.xl_inv, "nrzi");
+        (P.xl_need Js_asic.Tport.xl_end, "lend"); (P.xl_need Js_asic.Tport.xl_pair, "pair") ]
+  |> List.sort_uniq compare
 
 let has (f : Js_asic.Tport.features) = function
   | "od" -> f.od | "manch" -> f.manch | "ck" -> f.ck | "es" -> f.es | "rsy" -> f.rsy | "hs" -> f.hs | "lanes" -> f.lanes
-  | "rnet" -> f.rnet | "co" -> f.co | "tick" -> f.tick > 0 | _ -> true
+  | "rnet" -> f.rnet | "co" -> f.co | "tick" -> f.tick > 0
+  | "stuff" -> f.stuff | "nrzi" -> f.nrzi | "lend" -> f.lend | "pair" -> f.pair | _ -> true
 
 (* [uses]: pin -> the features its configuration uses. A matching of
    pins to ports (augmenting paths): pin 0 takes port 0 (the lead, whose
@@ -185,7 +189,7 @@ let allocate_pins (uses : (int * string list) list) =
   let n = Js_asic.Bchip.ports in
   let feat = Array.init n Js_asic.Bchip.port_feat in
   let ok p (q, need) = List.for_all (has feat.(p)) need && ((not (List.mem "lanes" need)) || (p = 0 && q = 0)) in
-  let rank p = List.length (List.filter (has feat.(p)) [ "od"; "manch"; "ck"; "es"; "rsy"; "hs"; "lanes"; "rnet"; "co"; "tick" ]) in
+  let rank p = List.length (List.filter (has feat.(p)) [ "od"; "manch"; "ck"; "es"; "rsy"; "hs"; "lanes"; "rnet"; "co"; "tick"; "stuff"; "nrzi"; "lend"; "pair" ]) in
   let order (q, need) =
     let c = List.filter (fun p -> ok p (q, need)) (List.init n Fun.id) in
     let c = List.stable_sort (fun a b -> compare (rank a) (rank b)) c in
@@ -466,6 +470,20 @@ let build ?(caps = Barrel_caps.current ()) ?(asks = []) ~board (members : (Ir.in
   let problem fmt = Printf.ksprintf (fun s -> if not (List.mem s !problems) then problems := !problems @ [ s ]) fmt in
   let gap fmt = Printf.ksprintf (fun s -> if not (List.mem s !gaps) then gaps := !gaps @ [ s ]) fmt in
   if List.length members > max_threads then problem "threads %d > %d" (List.length members) max_threads;
+  (* r4-usbfs: an inverted copy of a pin whose port has the pair (tport
+     section 9, x9 pair: aux = ~pin, with the pin) takes that port's aux
+     through a clock net (bchip 0x3210 + k: the port, 0x3220 + pin: 4 +
+     k); the lowering drives the copy only as the pair (Barrel_lower
+     pair_chain) *)
+  let phys_ix = function Ir.Ui i -> i | Uo i -> 8 + i | Uio i -> 16 + i in
+  let paired, copies =
+    List.partition
+      (fun (c : Ir.copy) ->
+        match (H.port_of_phys (phys_ix c.from), H.port_of_phys (phys_ix c.pin)) with
+        | Some sp, Some cp -> c.inverted && cp < Js_asic.Bchip.drive_pins && (Js_asic.Bchip.pin_feat sp).pair
+        | _ -> false)
+      copies
+  in
   if copies <> [] && not caps.Barrel_caps.copy then gap "copies: %d pin copies (bchip has no copy path)" (List.length copies);
   let polys = ref [] in
   let poly_of wp =
@@ -736,6 +754,9 @@ let build ?(caps = Barrel_caps.current ()) ?(asks = []) ~board (members : (Ir.in
     | None -> false
   in
   let need = List.fold_left (fun s (_, _, _, _, _, _, _, k) -> s + k) 0 threads in
+  (* JS_BARREL_SPARE=all: bump now-timed threads too (a measurement knob:
+     their delays are sized for the compiled slot count) *)
+  let spare_all = Sys.getenv_opt "JS_BARREL_SPARE" = Some "all" in
   let threads =
     if need > max_slots || Sys.getenv_opt "JS_BARREL_SPARE" = Some "0" then threads
     else
@@ -747,7 +768,7 @@ let build ?(caps = Barrel_caps.current ()) ?(asks = []) ~board (members : (Ir.in
         Array.iteri
           (fun i (tid, ii, bi, r, entries, regs, ports, k) ->
             let k' = if k < 2 then 2 else if k < 4 then 4 else 8 in
-            if k < 8 && total () - k + k' <= max_slots && not (now_timed bi) then (
+            if k < 8 && total () - k + k' <= max_slots && (spare_all || not (now_timed bi)) then (
               a.(i) <- (tid, ii, bi, r, entries, regs, ports, k');
               bumped := true))
           a
@@ -759,6 +780,16 @@ let build ?(caps = Barrel_caps.current ()) ?(asks = []) ~board (members : (Ir.in
      (pin driver 3; a missing one repeats the last), shared pins of 2 a
      pair each (nets 0-1, 2-3: driver 1 + j), then the single ones *)
   let cknets = ref [] and pindrv = ref [] in
+  (* r4-usbfs *)
+  List.iter
+    (fun (c : Ir.copy) ->
+      match (H.port_of_phys (phys_ix c.from), H.port_of_phys (phys_ix c.pin)) with
+      | Some sp, Some cp ->
+          if List.exists (fun (c', _, _) -> c' = cp) !ckuse then problem "copy: pin %s is also a clock pin" (Trace.pin_name (phys_ix c.pin))
+          else ckuse := !ckuse @ [ (cp, [ (if pkg.mux then pmap sp else sp) ], "copy") ]
+      | _ -> ())
+    paired;
+  (* /r4-usbfs *)
   let shared, single = List.partition (fun (_, dps, _) -> List.length dps > 1) !ckuse in
   let wide, pairs = List.partition (fun (_, dps, _) -> List.length dps > 2) shared in
   let nck = Js_asic.Bchip.ck_nets in
@@ -864,6 +895,14 @@ let build ?(caps = Barrel_caps.current ()) ?(asks = []) ~board (members : (Ir.in
           | Cin x -> Cin { x with k = e x.k }
           | Pcfg ({ reg = 0; b = I v; _ } as x) when v land pm_ck <> 0 -> Pcfg { x with b = I ((v land lnot 0xC0) lor (net ((v lsr 6) land 3) lsl 6)) }
           | Pcfg ({ reg = 3; sub; b = I v; _ } as x) when sub = x_rnet && v land 1 = 1 -> Pcfg { x with b = I ((v land lnot 6) lor (net ((v lsr 1) land 3) lsl 1)) }
+          (* r4-usbfs: the line register's esel (x9 bits 4:3, with end
+             bit 2), set from the LDI just before (configure's form) *)
+          | Pcfg { reg = 3; sub; b = R r; _ } when sub = Barrel_lower.Pm.x_line && k > base -> (
+              (match prog.(k - 1) with
+              | Ldi ({ rd; imm } as l) when rd = r ->
+                  if imm land 4 <> 0 then prog.(k - 1) <- Ldi { l with imm = (imm land lnot 0x18) lor (net ((imm lsr 3) land 3) lsl 3) }
+              | _ -> problem "%s: a line register (x9) not set by the LDI before it (the image cannot renumber its net)" name);
+              prog.(k))
           | Pcfg { reg; sub; b = R _; _ } when (reg = 0 || (reg = 3 && sub = x_rnet)) && Array.length nets > 0 ->
               problem "%s: a register-form PCFG of a net field (the image cannot renumber its nets)" name;
               prog.(k)

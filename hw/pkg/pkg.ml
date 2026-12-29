@@ -30,8 +30,10 @@
    (hw/src/tport.ml's features; bchip.ml [params] starts from the class's
    default set and applies [feat]'s tokens, "+f" / "-f"). In the mux
    packages: port 0 the lead (lanes and the hunt; its lanes drive uio 1..3
-   wherever its own pin is), port 1 a uio port (the hunt), the rest uo ports with od and
-   stamp added (a uo port can sit on a uio pin); no line-code table. *)
+   wherever its own pin is), port 1 a uio port (the hunt, and the line
+   coding: tokens +stuff +nrzi +lend +pair, tport.ml section 9), the rest
+   uo ports with od and stamp added (a uo port can sit on a uio pin); no
+   line-code table. *)
 
 type cls =
   | Ui
@@ -96,7 +98,13 @@ let mux_pkg name ~threads ~ports =
   ; ports
   ; mux = true
   ; classes = Lead :: Uio :: List.init (ports - 2) (fun _ -> Uo)
-  ; feat = [ (Lead, [ "-code" ]); (Uio, [ "-code" ]); (Uo, [ "+od"; "+stamp" ]) ]
+  ; feat =
+      [ (Lead, [ "-code"; "+odr" ])
+      ; (* F2 (freeze.md): port 1's line coding (tport.ml section 9); pair
+           is its own token (USB's D-; owner decision 2) *)
+        (Uio, [ "-code"; "+odr"; "+stuff"; "+nrzi"; "+lend"; "+pair" ])
+      ; (Uo, [ "+od"; "+stamp"; "+odr" ])
+      ]
   ; on_entries = 2
   ; cond_stamps = 0
   ; cond_filters = 0

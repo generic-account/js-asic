@@ -201,6 +201,16 @@ Every class has rnet (receive from a net). The compiler reads the classes
 from `Bchip.params` (barrel_lower.ml `port_feat`), so a program uses the
 table, hs or co only on the ports that have them.
 
+In the mux packages (hw/pkg/pkg.ml, the any-pin mux) the classes are port
+0 lead, port 1 uio, the rest uo (with od and stamp), none with the table;
+the package's tokens add features per class. Port 1 has the line coding
+(tport.ml §9; tokens +stuff +nrzi +lend +pair: bit stuffing, NRZI / NRZ-M /
+inverted NRZ, the end of an RX word on a net, and D- as the complement of
+D+), so any one stuffed / NRZI line goes on it: the image builder gives
+that pin port 1 or refuses. Every od class has +odr: pin_oe is a flop of
+the next state's drv & ~(od & lvl), the same value in every cycle without
+the static hazard on an open-drain line (rev-chip #6).
+
 TT leaves 20 pins after the host SPI (ui[5..7], uo[7]), not the spec's 24.
 uio[1..3] carry the leader's lane outputs while `lane_oe` is high, and
 their own ports otherwise.
