@@ -1,0 +1,47 @@
+
+12. Printing statistics.
+
+=== barrel_base ===
+
+        +----------Local Count, excluding submodules.
+        |        +-Local Area, excluding submodules.
+        |        | 
+    10569        - wires
+    11834        - wire bits
+     1609        - public wires
+     2874        - public wire bits
+       58        - ports
+      504        - port bits
+    11444 1.51E+05 cells
+       99 1.26E+03   sg13cmos5l_a21o_1
+      673 6.11E+03   sg13cmos5l_a21oi_1
+      215 3.12E+03   sg13cmos5l_a221oi_1
+      653 7.08E+03   sg13cmos5l_a22oi_1
+      229 2.08E+03   sg13cmos5l_and2_1
+       20  254.016   sg13cmos5l_and3_1
+       22  359.251   sg13cmos5l_and4_2
+      809 5.87E+03   sg13cmos5l_buf_1
+      809 3.96E+04   sg13cmos5l_dfrbpq_1
+      944 2.57E+04   sg13cmos5l_dlhrq_1
+       80 2.32E+03   sg13cmos5l_dllrq_1
+      931 5.07E+03   sg13cmos5l_inv_1
+       59 1.18E+03   sg13cmos5l_mux2_2
+     2174 1.58E+04   sg13cmos5l_nand2_1
+      155  1406.16   sg13cmos5l_nand2b_1
+      333 3.02E+03   sg13cmos5l_nand3_1
+       21  266.717   sg13cmos5l_nand3b_1
+      263 2.86E+03   sg13cmos5l_nand4_1
+     1109 8.05E+03   sg13cmos5l_nor2_1
+       90   816.48   sg13cmos5l_nor2b_1
+      261 2.37E+03   sg13cmos5l_nor3_1
+       94 1.02E+03   sg13cmos5l_nor4_1
+      968 8.78E+03   sg13cmos5l_o21ai_1
+       14   152.41   sg13cmos5l_or2_2
+        3   48.989   sg13cmos5l_or4_2
+        2   14.515   sg13cmos5l_tielo
+      228 3.31E+03   sg13cmos5l_xnor2_1
+      186  2.7E+03   sg13cmos5l_xor2_1
+
+   Chip area for module '\barrel_base': 150619.505400
+     of which used for sequential elements: 39631.939200 (26.31%)
+

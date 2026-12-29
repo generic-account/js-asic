@@ -1,0 +1,43 @@
+
+12. Printing statistics.
+
+=== bchan4_mod ===
+
+        +----------Local Count, excluding submodules.
+        |        +-Local Area, excluding submodules.
+        |        | 
+     2122        - wires
+     2336        - wire bits
+       56        - public wires
+      270        - public wire bits
+       19        - ports
+       74        - port bits
+     2292 2.72E+04 cells
+       25   317.52   sg13cmos5l_a21o_1
+      118 1.07E+03   sg13cmos5l_a21oi_1
+       27   391.91   sg13cmos5l_a221oi_1
+       72  781.099   sg13cmos5l_a22oi_1
+       22  199.584   sg13cmos5l_and2_1
+        6   97.978   sg13cmos5l_and4_2
+      183 1.33E+03   sg13cmos5l_buf_1
+      184 9.01E+03   sg13cmos5l_dfrbpq_1
+      236 1.28E+03   sg13cmos5l_inv_1
+        5   99.792   sg13cmos5l_mux2_2
+      463 3.36E+03   sg13cmos5l_nand2_1
+       16  145.152   sg13cmos5l_nand2b_1
+       67  607.824   sg13cmos5l_nand3_1
+        2   25.402   sg13cmos5l_nand3b_1
+       53  576.979   sg13cmos5l_nand4_1
+      250   1814.4   sg13cmos5l_nor2_1
+       23  208.656   sg13cmos5l_nor2b_1
+       19  172.368   sg13cmos5l_nor3_1
+       59  642.298   sg13cmos5l_nor4_1
+      308 2.79E+03   sg13cmos5l_o21ai_1
+        4   43.546   sg13cmos5l_or2_2
+        2    29.03   sg13cmos5l_or3_2
+       88 1.28E+03   sg13cmos5l_xnor2_1
+       60  870.912   sg13cmos5l_xor2_1
+
+   Chip area for module '\bchan4_mod': 27153.403200
+     of which used for sequential elements: 9013.939200 (33.20%)
+

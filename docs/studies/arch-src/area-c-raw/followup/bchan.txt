@@ -1,0 +1,19 @@
+design            cells      um2  ties  flops  latch gates     ns  longest path to a register: flop or latch D (start -> end, cells)
+bchan4_mod         2292    27153     0    184      0     0   4.34  t_ch[0] -> _4919_, 31 cells
+bchan4_mod_nord    1861    22963    58    176      0     0   3.83  t_ch[0] -> _3989_, 28 cells
+bchan4_pow2        2085    23566   131    152      0     0   3.67  _4217_ -> _4190_, 37 cells
+bchan4_pow2_nord   1947    22005   189    144      0     0   3.83  _3871_ -> _3916_, 38 cells
+bchan6_mod         3003    37233     0    272      0     0   4.98  t_ch[0] -> _6654_, 26 cells
+bchan6_mod_nord    2537    32390    58    264      0     0   5.06  t_ch[0] -> _5703_, 23 cells
+bchan6_pow2        2851    34077   261    224      0     0   3.78  h_ch[1] -> _5773_, 19 cells
+bchan6_pow2_nord   2725    32032   319    216      0     0   3.80  _5485_ -> _5429_, 37 cells
+bchan8_mod         3787    47528     0    360      0     0   4.78  t_ch[1] -> _8415_, 28 cells
+bchan8_mod_nord    3188    41790    58    352      0     0   4.89  h_ch[2] -> _7204_, 24 cells
+bchan8_pow2        3852    44782   392    296      0     0   4.07  h_ch[2] -> _8297_, 19 cells
+bchan8_pow2_nord   3571    42081   581    288      0     0   4.21  h_ch[2] -> _7768_, 22 cells
+(rerun, xor empty/full) bchan4_pow2        2088    23479   131    152      0     0   2.82  _4243_ -> _4155_, 27 cells
+(rerun, xor empty/full) bchan4_pow2_nord   1761    20452   189    144      0     0   3.16  _3492_ -> _3605_, 22 cells
+(rerun, xor empty/full) bchan6_pow2        2796    33262   261    224      0     0   3.67  t_ch[1] -> _5570_, 28 cells
+(rerun, xor empty/full) bchan6_pow2_nord   2507    30039   319    216      0     0   3.74  h_ch[0] -> _4996_, 22 cells
+(rerun, xor empty/full) bchan8_pow2        3698    43933   392    296      0     0   4.09  h_ch[2] -> _8005_, 23 cells
+(rerun, xor empty/full) bchan8_pow2_nord   3225    39480   581    288      0     0   3.84  h_ch[2] -> _7012_, 24 cells

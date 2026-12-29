@@ -1,0 +1,43 @@
+
+12. Printing statistics.
+
+=== cond_strobe ===
+
+        +----------Local Count, excluding submodules.
+        |        +-Local Area, excluding submodules.
+        |        | 
+     2488        - wires
+     2646        - wire bits
+      485        - public wires
+      643        - public wire bits
+       20        - ports
+      134        - port bits
+     2524 3.11E+04 cells
+        8  101.606   sg13cmos5l_a21o_1
+       80   725.76   sg13cmos5l_a21oi_1
+       46  667.699   sg13cmos5l_a221oi_1
+      104 1.13E+03   sg13cmos5l_a22oi_1
+       73  662.256   sg13cmos5l_and2_1
+        3   38.102   sg13cmos5l_and3_1
+        5   81.648   sg13cmos5l_and4_2
+       96   696.73   sg13cmos5l_buf_1
+       96  4.7E+03   sg13cmos5l_dfrbpq_1
+      288 7.84E+03   sg13cmos5l_dlhrq_1
+       28  812.851   sg13cmos5l_dllrq_1
+      305 1.66E+03   sg13cmos5l_inv_1
+      345  2.5E+03   sg13cmos5l_nand2_1
+       26  235.872   sg13cmos5l_nand2b_1
+      191 1.73E+03   sg13cmos5l_nand3_1
+       17  215.914   sg13cmos5l_nand3b_1
+      142 1.55E+03   sg13cmos5l_nand4_1
+      277 2.01E+03   sg13cmos5l_nor2_1
+       21  190.512   sg13cmos5l_nor2b_1
+      122 1.11E+03   sg13cmos5l_nor3_1
+       88  958.003   sg13cmos5l_nor4_1
+      155  1406.16   sg13cmos5l_o21ai_1
+        7   50.803   sg13cmos5l_tielo
+        1   14.515   sg13cmos5l_xnor2_1
+
+   Chip area for module '\cond_strobe': 31087.627200
+     of which used for sequential elements: 4702.924800 (15.13%)
+

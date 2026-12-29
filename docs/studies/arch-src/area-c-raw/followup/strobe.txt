@@ -1,0 +1,5 @@
+design            cells      um2  ties  flops  latch gates     ns  longest path to a register: flop or latch D (start -> end, cells)
+cond_strobe        2524    31088    51     96    316    28   2.22  _6422_ -> _6361_, 28 cells
+tport_lead_strobe    928    12898     0     95     72    12   3.74  the_sg13cmos5l_dlhrq_1_50 -> _2416_, 34 cells
+tport_uio_strobe    865    12225    29     92     71    12   4.17  the_sg13cmos5l_dlhrq_1_48 -> _2218_, 33 cells
+tport_uo_strobe     734    10445    29     76     69    11   4.30  the_sg13cmos5l_dlhrq_1_50 -> _1907_, 30 cells
