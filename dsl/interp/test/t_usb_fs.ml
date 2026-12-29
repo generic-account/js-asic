@@ -450,5 +450,5 @@ let self_test () =
     [ 0.; 0.0025; -0.0025; 0.01 ]
 
 let tests =
-  [ ("usb_fs_host", self_test); ("usb_fs", fun () -> enumerate 0.); ("usb_fs_fast", fun () -> enumerate (-0.0025));
+  [ ("usb_fs_host", fun () -> self_test ()) (* not an e2e test (no chip): tools/rev/e2e.sh lists only (name, ident) pairs *); ("usb_fs", fun () -> enumerate 0.); ("usb_fs_fast", fun () -> enumerate (-0.0025));
     ("usb_fs_slow", fun () -> enumerate 0.0025) ]
