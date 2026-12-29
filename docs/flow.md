@@ -249,6 +249,32 @@ Not a revision (round 3): checker 10/29, image fits 18/29, e2e all-pass
 of 128 (round 2: 16 / 76 / 35); formal 12 pass; the chip 867k um2 with
 SRAMs, 71.8% core use, longest path 8.69 ns.
 
+- **round 4, r4-intC: the chip is package C** (owner decision
+  2026-12-29): Tier 1 (F2 line coding, R6' odr, F3 yield, R5 hsnap, F4
+  cascade, F10 netf) and Tier 2 (F8 + F9 ahead; F5-F7 cursor, bytes,
+  thresh) merged, every token on in C; CHIP_PKG unset is C (gen, make
+  tt / pnr / rev, CI, e2e); `default` stays as the 8-thread study package.
+  Versions: Bisa 6, Tport 5, Cond 5, Bhost 11 (Tier 2's own Cond 4 /
+  Bhost 10 renumbered after Tier 1's). Area (hw/pkg_area.sh C): 356.8k
+  um2, longest path 9.56 ns. e2e at C: 89 pass, 66 fail, 21 skip, 2
+  crash (the default package at f894300: 97 / 61 / 21); per test against
+  the default run: PASS -> non-PASS dshot (r4-size's greedy fallback gives
+  4 + 1 + 1 + 1 entries, yield shows no free cycle, so 7 entries),
+  flag_holds and flag_self_arm (7 threads / 8 ports asked), long_stable,
+  oc_answer, table_nrzi (C-specific, docs/studies/fit.md on r4-fit),
+  fuzz_nrzi_stuffed (3 cycles late on port 1's hardware stuffing, F2;
+  passes at default), stuffing srx x2 (internal: port 15 pinned to
+  another configuration, as on r4-tier1); dshot_bidir x4 FAIL/PASS ->
+  SKIP (8 entries, no free cycle shown); newly running: ethernet (bytes:
+  1 PASS, 1 FAIL), ethernet_collision x2 FAIL, usb_ls FAIL (first change
+  289 late); non-PASS -> PASS: mdio, spi_mode1 m1c. Suites whose
+  expectations are the study package's run at CHIP_PKG=default: hw/test,
+  compile/test test_barrel, dsl/neg, dsl/interp/test (at C they differ:
+  ports, thread counts, cond stamps); hw/test_pkg and test_single run at
+  C. `make formal-isa` runs at the study package: Bisa_step models 20
+  ports and no CHK sub-ops (open). TV stubs the port's line coding (x6 /
+  x9). Fixed in the merge: hsnap's high byte on a bytes channel (0, as
+  the window read), Barrel_cert on an instance that does not encode.
 - **round 4, r4-hwformal** (layer 1, docs/verification.md): the barrel
   refines ISA A per instruction (`make formal-isa`: 86 classes PROVED by
   k-induction, each reached from reset). Five decoder fixes (bdecode.ml,
