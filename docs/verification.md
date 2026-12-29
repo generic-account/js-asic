@@ -824,6 +824,34 @@ O. probe_and_can/can_node, a received frame's ACK: 187/190 `OUT p15,
    deadline 420): STUB, no refutation (the paths it reached PROVED,
    20820 + 6, 268 s; IR forks and ISA heap bound at t0.m0.s2/s3); out
    of TV_XFAIL.
+P. **Open** (r4-tvfix, on dsl-v4 4f56c9f), sd/sd_host: "cut t0 @0:
+   steps differ at step 2 ... IR: hold; hold; hunt 79/79/78" at CMD8's
+   response (`receive sd_cmd ~hunt:gnd ~within:n_cr ~else_:[hcs :=
+   gnd] r7`): the ISA reads the start bit as one slot (`OUT p0, 1 keep
+   rep; OUT p0, 6 keep rep; IN r1, p0, 1; BNEI r1, #0, FAIL`, port mode
+   0, no hs), the IR hunts for it within N_CR. The same with
+   JS_BARREL_RX1_SINGLE=0 (not D2) and without the r4-tvfix fixes; the
+   5462b7e image's hunt code is the same, so its TV likely bounded this
+   path out. Not traced: a compiler bug (a ~within hunt on our clock
+   lowered as one bit) or a TV model gap. sd is > 8 slots on 4f56c9f
+   (does not fit). TV_XFAIL again.
+
+r4-tvfix all boards (GCE c2d-standard-16, TV_TIMEOUT 600, 48 instances;
+r4-tv2's own run: 31 PROVED, 7 REFUTED, 10 STUB):
+
+| step | PROVED | REFUTED (XFAIL) | REFUTED new | STUB | TIMEOUT / MEMORY |
+|---|---|---|---|---|---|
+| merge r4-tv2 into dsl-v4 5462b7e | 30 | 5 (eth_rx, dali, mdio, sd, cec) | 1 (sent, TV limit I) | 9 | 1 (can_node) / 2 (biss, hdlc_receiver) |
+| + J-O fixes, dsl-v4 4f56c9f, level-first TV rule | 32 | 3 (eth_rx, sent, cec N2) | 1 (sd, P) | 12 | 0 / 0 |
+
+Per board, merge -> final: dali, mdio PROVED (K, L); can_node TIMEOUT
+-> STUB (O); biss MEMORY -> STUB (J was fixed by 1e3d81e; on r4-tv2's
+biss image this TV still refutes J); hdlc_receiver MEMORY -> STUB; sd
+XFAIL (M) -> REFUTED (P); cec XFAIL on N, then on 4f56c9f at t0.m0.s0
+@4 (D8's level-first read, a TV rule now), now on N2. The sent
+refutation is the lowering's (this TV proves r4-tv2's sent image). On
+c2d-standard-8 (8 jobs) biss and hdlc_receiver are still killed
+(MEMORY: the heap bound is checked too late).
 
 Gaps (TV claims nothing there): an ISA path with no IR partner is not
 reported; a software hunt is summarised from its shape (acc init 0
