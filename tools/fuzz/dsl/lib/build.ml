@@ -65,6 +65,7 @@ let rec item env (i : item) : (unit, unit) P.item =
   | Stuffed { after; selse; sover } -> stuffed ~after ?else_:(Option.map (steps env) selse) (items env sover)
   | Skip k -> skip (of_int ~width:8 k)
   | Stream (c, k) -> stream ~words:(of_int ~width:8 k) (m (env.chan c))
+  | Monitored (o, e) -> monitored ~else_:(steps env e) (items env o)
 
 and items env l = List.map (item env) l
 
@@ -82,6 +83,7 @@ and step env (s : step) : (unit, unit) P.step =
   | Wait (c, Some (t, l)) -> wait ~timeout:(cycles t) ~else_:(steps env l) (ex env c)
   | Send (l, it) -> send (env.line l) (items env it)
   | Receive (l, it) -> receive (env.line l) (items env it)
+  | Hunt (l, h, it) -> receive ~hunt:(ex env h) (env.line l) (items env it)
   | Fail k -> fail (m k : unit)
   | Goto k -> goto (m k : unit)
   | Machine { start; states; on } ->

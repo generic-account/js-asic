@@ -54,6 +54,7 @@ and item n = function
       sp "stuffed ~after:%d%s %s" after (match selse with Some l -> " ~else_:" ^ steps n l | None -> "") (items n sover)
   | Skip k -> sp "skip (of_int ~width:8 %d)" k
   | Stream (c, k) -> sp "stream %s ~words:(of_int ~width:8 %d)" c k
+  | Monitored (o, e) -> sp "monitored ~else_:%s %s" (steps n e) (items n o)
 
 and steps n l = if l = [] then "[]" else sp "[ %s ]" (String.concat ";\n" (List.mapi (fun i x -> (if i = 0 then "" else ind (n + 1)) ^ step (n + 1) x) l))
 
@@ -71,6 +72,7 @@ and step n = function
   | Wait (c, Some (t, l)) -> sp "wait ~timeout:(cycles %d) ~else_:%s %s" t (steps n l) (ex c)
   | Send (l, it) -> sp "send %s %s" l (items n it)
   | Receive (l, it) -> sp "receive %s %s" l (items n it)
+  | Hunt (l, h, it) -> sp "receive ~hunt:%s %s %s" (ex h) l (items n it)
   | Fail k -> sp "fail %s" (err k)
   | Goto k -> sp "goto %s" (state k)
   | Machine { start; states; on } ->

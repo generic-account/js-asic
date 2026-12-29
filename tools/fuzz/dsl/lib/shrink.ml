@@ -39,7 +39,31 @@ and step (s : step) : step list list =
       @ List.map (fun b' -> [ Branch (c, a, b') ]) (steps b)
       @ List.map (fun c' -> [ Branch (c', a, b) ]) (ex c)
   | Machine { start; states; on } ->
-      let strip l = List.filter (function Goto _ -> false | _ -> true) l in
+      (* its start state's steps, without the gotos (to this machine: those
+         in inner machines stay) *)
+      let rec strip l =
+        List.filter_map
+          (function
+            | Goto _ -> None
+            | Branch (c, a, b) -> Some (Branch (c, strip a, strip b))
+            | Wait (c, Some (t, l)) -> Some (Wait (c, Some (t, strip l)))
+            | Send (l, it) -> Some (Send (l, strip_items it))
+            | Receive (l, it) -> Some (Receive (l, strip_items it))
+            | Hunt (l, h, it) -> Some (Hunt (l, h, strip_items it))
+            | s -> Some s)
+          l
+      and strip_items it =
+        List.map
+          (function
+            | Expect (e, l) -> Expect (e, (match strip l with [] -> [ Fail 1 ] | l -> l))
+            | Ibranch (c, a, b) -> Ibranch (c, strip_items a, strip_items b)
+            | Crc c -> Crc { c with over = strip_items c.over }
+            | Chars c -> Chars { c with cover = strip_items c.cover; celse = Option.map (fun l -> match strip l with [] -> [ Fail 1 ] | l -> l) c.celse }
+            | Stuffed s -> Stuffed { s with sover = strip_items s.sover; selse = Option.map (fun l -> match strip l with [] -> [ Fail 1 ] | l -> l) s.selse }
+            | Monitored (o, e) -> Monitored (strip_items o, match strip e with [] -> [ Fail 1 ] | l -> l)
+            | i -> i)
+          it
+      in
       (match List.assoc_opt start states with Some l -> [ strip l ] | None -> [])
       @ (if on <> [] then [ [ Machine { start; states; on = [] } ] ] else [])
       @ List.concat_map
@@ -55,6 +79,7 @@ and step (s : step) : step list list =
   | Hold n -> if n > 1 then [ [ Hold 1 ]; [ Hold (n / 2) ] ] else []
   | Send (l, it) -> List.map (fun it' -> [ Send (l, it') ]) (items it)
   | Receive (l, it) -> List.map (fun it' -> [ Receive (l, it') ]) (items it)
+  | Hunt (l, h, it) -> List.map (fun it' -> [ Hunt (l, h, it') ]) (items it)
   | _ -> []
 
 and items (l : item list) : item list list = List.filter (fun x -> x <> []) (each (fun i -> [] :: item i) l)
@@ -70,6 +95,7 @@ and item (i : item) : item list list =
   | Stuffed s -> [ s.sover ]
   | Skip k -> if k > 1 then [ [ Skip 1 ] ] else []
   | Stream (c, k) -> if k > 1 then [ [ Stream (c, 1) ] ] else []
+  | Monitored (o, _) -> [ o ]
   | Field (_, None) -> []
 
 (* in pair mode the receiver mirrors the sender's frame: shrink them

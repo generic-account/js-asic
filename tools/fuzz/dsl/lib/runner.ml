@@ -39,6 +39,7 @@ let run ?(trace_dir : string option) name (p : Ast.prog) =
   match Build.program name p with
   | exception Invalid_argument m -> Refused_checker m
   | exception Failure m -> Refused_checker m
+  | exception e -> Crash ("checker: " ^ Printexc.to_string e)
   | ir -> (
       EI.begin_test name;
       let cleanup () =

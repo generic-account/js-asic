@@ -34,6 +34,7 @@ type item =
   | Stuffed of { after : int; selse : step list option; sover : item list }
   | Skip of int
   | Stream of string * int (* channel, words *)
+  | Monitored of item list * step list (* read back; else_ *)
 
 and step =
   | Assign of string list * ex (* one destination, or a concatenation (MSB first) *)
@@ -45,6 +46,7 @@ and step =
   | Wait of ex * (int * step list) option (* condition; timeout and its steps *)
   | Send of string * item list
   | Receive of string * item list
+  | Hunt of string * ex * item list (* receive ~hunt:pattern *)
   | Fail of int
   | Goto of int
   | Machine of { start : int; states : (int * step list) list; on : (ex * int) list }
@@ -105,6 +107,7 @@ let rec item_bits = function
   | Stuffed { sover; _ } -> items_bits sover
   | Skip k -> Some k
   | Stream (c, k) -> Some (k * List.assoc c (List.map (fun (n, _, w) -> (n, w)) chans))
+  | Monitored (l, _) -> items_bits l
 
 and items_bits l = List.fold_left (fun acc i -> match (acc, item_bits i) with Some a, Some b -> Some (a + b) | _ -> None) (Some 0) l
 
@@ -126,7 +129,7 @@ let rec step_pins lines s =
   | Drive (p, _) -> [ p ]
   | Branch (c, a, b) -> ex_pins c @ steps_pins lines a @ steps_pins lines b
   | Wait (c, t) -> ex_pins c @ (match t with Some (_, l) -> steps_pins lines l | None -> [])
-  | Send (l, items) | Receive (l, items) -> line l @ items_pins lines items
+  | Send (l, items) | Receive (l, items) | Hunt (l, _, items) -> line l @ items_pins lines items
   | Machine { states; on; _ } -> List.concat_map (fun (_, l) -> steps_pins lines l) states @ List.concat_map (fun (c, _) -> ex_pins c) on
 
 and steps_pins lines l = List.concat_map (step_pins lines) l
@@ -139,6 +142,7 @@ and items_pins lines l =
       | Crc { over; _ } -> items_pins lines over
       | Chars { cover; celse; _ } -> items_pins lines cover @ (match celse with Some l -> steps_pins lines l | None -> [])
       | Stuffed { sover; selse; _ } -> items_pins lines sover @ (match selse with Some l -> steps_pins lines l | None -> [])
+      | Monitored (o, e) -> items_pins lines o @ steps_pins lines e
       | _ -> [])
     l
 
@@ -153,7 +157,7 @@ let rec count_steps l =
       | Branch (_, a, b) -> count_steps a + count_steps b
       | Wait (_, Some (_, l)) -> count_steps l
       | Machine { states; _ } -> List.fold_left (fun m (_, l) -> m + count_steps l) 0 states
-      | Send (_, it) | Receive (_, it) -> List.length it
+      | Send (_, it) | Receive (_, it) | Hunt (_, _, it) -> List.length it
       | _ -> 0)
     0 l
 
@@ -167,7 +171,7 @@ let rec gotos l =
       | Goto k -> [ k ]
       | Branch (_, a, b) -> gotos a @ gotos b
       | Wait (_, Some (_, l)) -> gotos l
-      | Send (_, it) | Receive (_, it) -> item_gotos it
+      | Send (_, it) | Receive (_, it) | Hunt (_, _, it) -> item_gotos it
       | _ -> [])
     l
 
@@ -179,6 +183,7 @@ and item_gotos l =
       | Crc { over; _ } -> item_gotos over
       | Chars { cover; celse; _ } -> item_gotos cover @ (match celse with Some l -> gotos l | None -> [])
       | Stuffed { sover; selse; _ } -> item_gotos sover @ (match selse with Some l -> gotos l | None -> [])
+      | Monitored (o, e) -> item_gotos o @ gotos e
       | _ -> [])
     l
 

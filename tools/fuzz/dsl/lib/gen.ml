@@ -35,6 +35,7 @@ type ctx = {
   rx : string option;
   inq : bool;
   drives : bool;
+  od : bool; (* an open-drain line l3 on uio0 (tx and rx: read back) *)
 }
 
 let int ctx n = Random.State.int ctx.rs n
@@ -167,6 +168,11 @@ and gen_step ctx d =
          else [ Wait (c, Some (pick ctx [ 1; 5; 20; 100; 300 ], if chance ctx 0.5 then gen_steps ctx (d - 1) 1 else [])) ]) ]
     @ (if ctx.inq then [ (1, fun () -> [ Pop ("inq", pick ctx (List.filter (fun n -> reg_width n = 8) ctx.writable)) ]) ] else [])
     @ (match ctx.tx with Some l -> [ (3, fun () -> [ Send (l, gen_frame ctx ~pair:false) ]) ] | None -> [])
+    @ (if ctx.od then
+         [ (1, fun () ->
+             let f = gen_frame ctx ~pair:false in
+             [ Send ("l3", if chance ctx 0.5 then [ Monitored (f, fail_or_goto ctx) ] else f) ]) ]
+       else [])
     @ (match ctx.rx with
       | Some l ->
           [ (1, fun () ->
@@ -208,7 +214,7 @@ let sender_scope = [ "a"; "b"; "c"; "d"; "f"; "g"; "n"; "p"; "q"; "r" ]
 let sender_writable = [ "a"; "b"; "c"; "d"; "f"; "g"; "r" ]
 
 let base rs =
-  { rs; readable = sender_scope; writable = sender_writable; loopv = "n"; out = "out"; watch_pins = [ "i1"; "io" ]; states = 0; cur = 0; tx = None; rx = None; inq = true; drives = true }
+  { rs; readable = sender_scope; writable = sender_writable; loopv = "n"; out = "out"; watch_pins = [ "i1"; "io" ]; states = 0; cur = 0; tx = None; rx = None; inq = true; drives = true; od = false }
 
 let line_ctx ctx ~codings =
   let period = pick ctx [ 8; 16; 24; 32; 40; 64; 64; 100; 100; 160; 240 ] in
@@ -218,9 +224,10 @@ let single rs =
   let ctx = base rs in
   let l0 = line_ctx ctx ~codings:[ `Nrz; `Nrz; `Nrz; `Nrzi; `Manchester ] in
   let l2 = { lname = "l2"; tx = None; rx = Some "i1"; period = pick ctx [ 16; 20; 40 ]; lsb = chance ctx 0.5; coding = `Nrz; clk = None } in
-  let ctx = { ctx with tx = Some "l0"; rx = (if chance ctx 0.3 then Some "l2" else None) } in
+  let l3 = { l0 with lname = "l3"; tx = Some "io"; rx = Some "io"; coding = `Nrz; lsb = chance ctx 0.5 } in
+  let ctx = { ctx with tx = Some "l0"; rx = (if chance ctx 0.3 then Some "l2" else None); od = chance ctx 0.25 } in
   let body = gen_steps ctx 2 (2 + int ctx 6) in
-  let lines = l0 :: (if ctx.rx <> None then [ l2 ] else []) in
+  let lines = l0 :: (if ctx.rx <> None then [ l2 ] else []) @ if ctx.od then [ l3 ] else [] in
   { procs = [ { pname = "pa"; body } ]; lines; host = host ctx }
 
 (* the receiver's twin of a sender's register, by width *)
@@ -242,6 +249,7 @@ let rec mirror k = function
   | Ibranch _ as i -> i
   | Skip k -> Skip k
   | Stream (_, k) -> Stream ("rin", k)
+  | Monitored (o, e) -> Monitored (List.mapi (fun j i -> mirror (k + j) i) o, e)
 
 let rec frame_regs = function
   | Field (x, _) -> [ x ]
@@ -263,6 +271,10 @@ let pair rs =
   let chars = match frame with [ Chars _ ] -> true | _ -> false in
   (* the start bit's fall, then a 1 (a first item of 1 bit is a known bug: rx1first) *)
   let frame = if chars then frame else Reserved (if avoids "rx1first" then K (2, if l0.lsb then 2 else 1) else K (1, 0)) :: frame in
+  (* a hunt: the sender's frame has a 4-bit pattern after its start bits; the receiver hunts for it after the fall *)
+  let hunt = if (not chars) && (not clocked) && chance ctx 0.3 then Some (K (4, 1 + int ctx 14)) else None in
+  let body_items = match frame with s :: rest when not chars -> (Some s, rest) | _ -> (None, frame) in
+  let frame = match (hunt, body_items) with Some h, (Some s, rest) -> s :: Reserved h :: rest | _ -> frame in
   let k = 1 + int ctx 3 in
   let bits = match items_bits frame with Some b -> b | None -> 40 in
   let gap = 400 + int ctx 400 in
@@ -281,9 +293,15 @@ let pair rs =
     { ctx with readable = [ "ra"; "rb"; "rc"; "rd"; "rf"; "rg"; "rn"; "rk"; "rh"; "rr" ]; writable = [ "rr"; "rd"; "rg" ]; loopv = "rn"; out = "rout"; watch_pins = []; inq = false; drives = false; states = 3; cur = 0 }
   in
   let rframe = List.mapi mirror frame in
+  let rframe_h = List.mapi mirror (snd body_items) in
   let got = List.sort_uniq compare (List.concat_map frame_regs rframe) in
   let again = Branch (Cmp ("<:", R "rn", K (3, k)), [ Assign ([ "rn" ], Op2 ("+:", R "rn", K (3, 1))); Goto 0 ], []) in
-  let recv = if chars || clocked then [ Receive ("l1", rframe) ] else [ Wait (Falls "i0", Some ((bits * l0.period) + gap + 2000, [ Goto 2 ])); Receive ("l1", rframe) ] in
+  let recv =
+    if chars || clocked then [ Receive ("l1", rframe) ]
+    else
+      [ Wait (Falls "i0", Some ((bits * l0.period) + gap + 2000, [ Goto 2 ])) ]
+      @ match hunt with Some h -> [ Hunt ("l1", h, rframe_h) ] | None -> [ Receive ("l1", rframe) ]
+  in
   let receiver =
     [ Machine
         { start = 0;
