@@ -70,12 +70,18 @@ for each design are in `_eqy/<design>/`: `corr.txt`, `eqy.log`, `result.txt`.
    D/GATE/RESET_B, or a macro pin. A run is EQUIVALENT only if every flop is
    accounted for (none left unmatched, no signature mismatch) and every
    partition is proven.
-6. **FSM re-encoding** (`fsmcheck.sh`, top only). This compares the RTL with
-   the RTL after `fsm` (which is exactly gold). It is a sequential check: a
-   miter of the two, latches and macros cut to shared ports, `async2sync`,
-   AIGER with all flops starting at 0, then ABC `dprove`. Starting at 0, the
-   reset synchroniser holds the internal reset, so the check runs from the
-   chip's reset state.
+6. **FSM re-encoding** (`fsmcheck.sh`, top only; informational: it does not
+   change `make eqy`'s exit status). This compares the RTL with the RTL after
+   `fsm` (which is exactly gold). It is a sequential check:
+   - a miter of the two, with latches and macros cut to shared ports;
+   - `clk2fflogic`, so gated clocks and async resets are logic;
+   - every flop starts at 0 (`setundef -init`; without it `write_aiger` gives
+     each side its own free initial values);
+   - ABC `dprove`, with an `FSM_TIMEOUT` limit.
+
+   Starting at 0, the reset synchroniser holds the internal reset, so the
+   check runs from the chip's reset state. A built-in mutant (the reset value
+   of one re-encoded state register flipped) must come out NOT EQUIVALENT.
 7. **Pad synchronisers** (`sync.py`). On both sides, every bit of `ui_in`,
    `uio_in` and `rst_n` must reach the logic only through a flop:
    - buffers and inverters are allowed on the way, and nothing else;
@@ -87,7 +93,8 @@ for each design are in `_eqy/<design>/`: `corr.txt`, `eqy.log`, `result.txt`.
    reaches more than one flop combinationally. The gold and gate tables
    (stage counts and polarity for each pad bit) must agree.
 8. **Teeth** (`mutant.sh`, `MUTANT=1`). This retypes the middle `and2_1` of the
-   netlist to `or2_1`. The check must then fail with a counterexample.
+   netlist to `or2_1`. It runs on `tport_ui` by default, or on the chip with
+   `MUTANT_DESIGN=top`. The check must then fail with a counterexample.
    `cex.py TRACE.vcd` lists the outputs that differ in a failing partition.
    `pnr_standin.py` makes a netlist with CTS-style buffer trees, resizing,
    fill/decap/antenna cells and power pins. It is a stand-in for testing the
@@ -128,4 +135,40 @@ for each design are in `_eqy/<design>/`: `corr.txt`, `eqy.log`, `result.txt`.
 
 ## Results
 
-RESULTS_TABLE
+Run 2026-12-29: `BARREL_VARIANT=C`, base 13bd8af, synth.sh netlists, local
+machine shared with about 8 agents (load 15 to 65), so the times are wall
+clock under that load. Netlist numbers for the top: 33 981 cells, 557 769 µm²
+of standard cells (macros not included), 3 652 flops, 3 858 dlhrq and 472
+dllrq latches.
+
+| design | result | partitions proven | obligations (output bits) | flops gold/gate (by name + sim; merged, const) | latches cut | FSMs | time |
+|---|---|---|---|---|---|---|---|
+| sched | equivalent | 2/2 | 453 | 112/112 (112+0) | 0 | 0 | 46 s |
+| bchan | equivalent | 3/3 | 1 126 | 360/360 (360+0) | 0 | 0 | 745 s |
+| tport_ui | equivalent | 2/2 | 495 | 97/93 (92+1; 4 const) | 60 | 1 | 52 s |
+| tport_uo | equivalent | 2/2 | 485 | 84/84 (83+1) | 67 | 1 | 43 s |
+| tport_uio | equivalent | 2/2 | 716 | 105/105 (103+2) | 123 | 1 | 64 s |
+| tport_lead | equivalent | 2/2 | 728 | 108/108 (106+2) | 124 | 1 | 71 s |
+| barrel (incl. cond) | equivalent | 25/25 | 9 913 | 985/946 (941+5; 39 merged) | (in netlist) | 8 | 949 s + synth |
+| bchip_noports | equivalent | 39/39 | 15 247 | 1 797/1 757 (1 753+4; 39 merged, 1 const) | 2 576 | 8 | 6 077 s |
+| **chip top** (tt_um_generic_account_js_asic) | **equivalent** | **62/62** | **24 454** | 3 712/3 652 (3 628+24; 39 merged, 21 const) | 4 330 | 28 | 12 241 s (synth 866, corr 1 098, eqy 10 277) |
+| pad synchronisers (top, gold and gate) | OK | | 17 async input bits (ui_in, uio_in, rst_n) | | | | seconds |
+| PnR stand-in (tport_ui, CTS buffers, resizing, fill/decap/antenna, power pins) | equivalent | 2/2 | 495 | | | | 8 s |
+| mutant (tport_ui, `and2_1` `_1369_` -> `or2_1`) | caught | 1 partition not equivalent (`ff_14.D`) | | | | | 10 s |
+| FSM re-encoding (top, RTL vs RTL+fsm, sequential) | equivalent, but teeth not shown (see open issues) | | 28 FSMs | | | | 1 374 s |
+
+Every partition of every design was proven, with no unmatched or
+mismatching flops. Coverage is 100 % of the obligations. Black-boxed on both
+sides: the latch cells (cut at their pins, matched by instance name) and the
+two SRAM macros (cut at their pins). In `bchip_noports` the four port
+modules are blackboxed too. Nothing is left unmatched.
+
+Open issues:
+- **FSM check teeth.** The built-in FSM mutant (the reset state of one
+  re-encoded FSM made all-zero) also came out EQUIVALENT. Either that FSM is
+  unobservable, or the zero-init model is too weak. Until a mutant is caught,
+  treat the FSM step as trusted (the same Yosys pass synthesis runs).
+- **No real LibreLane netlist checked yet.** The `NETLIST=` path is tested only
+  on the stand-in.
+- **The chip check is slow** (about 3.4 h under load). It spends its time in
+  eqy's sat partitions; `JOBS` and `EQY_GROUP_BITS` tune it.

@@ -10,8 +10,12 @@
 #   A = RTL: proc, flatten, opt (the front end run.sh's gold uses), no fsm
 #   B = the same plus fsm and opt -keepdc (exactly run.sh's gold)
 # Latch cells and SRAM macros are cut to ports (expose -evert), shared by
-# A and B; miter -equiv on every output and cut-port input; async2sync;
-# AIGER with zero init; ABC dprove (signal correspondence + induction).
+# A and B; miter -equiv on every output and cut-port input (its trigger
+# output); clk2fflogic (the gated clocks and async resets as logic, the clock
+# a free input); every flop initialised to 0 (setundef -init: else
+# write_aiger gives each side its own free initial values); ABC dprove
+# proves the trigger is never 1 (signal correspondence + induction) within
+# FSM_TIMEOUT s (default 1800), else UNDECIDED. Informational in make eqy.
 # Only meaningful for the chip top (a block's reset is a free input).
 set -e
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -32,13 +36,30 @@ $LIM yosys -q -l $OUT/b.log -p "$FRONT; tee -q -o $OUT/b.fsm fsm; opt -keepdc; $
 p2=$!
 wait $p1; wait $p2
 nfsm=$(grep -c '^Recoding FSM' $OUT/b.fsm || true)
-$LIM yosys -q -l $OUT/miter.log -p "read_rtlil $OUT/a.il; read_rtlil $OUT/b.il; miter -equiv -flatten -make_assert A B miter; hierarchy -top miter; async2sync; dffunmap; opt_clean; stat; write_aiger -zinit $OUT/miter.aig" >/dev/null
-set +e
-$LIM yosys-abc -c "read_aiger $OUT/miter.aig; print_stats; strash; dprove -v" > $OUT/abc.log 2>&1
-set -e
+MITER="miter -equiv -flatten A B miter; hierarchy -top miter; clk2fflogic; techmap; opt -fast; dffunmap; setundef -zero -init; aigmap; opt_clean"
+verdict() {
+  if grep -q "Networks are equivalent" $1; then echo EQUIVALENT
+  elif grep -qi "Networks are not equivalent" $1; then echo "NOT EQUIVALENT"
+  else echo UNDECIDED; fi
+}
+$LIM yosys -q -l $OUT/miter.log -p "read_rtlil $OUT/a.il; read_rtlil $OUT/b.il; $MITER; stat; write_aiger -zinit $OUT/miter.aig" >/dev/null
+$LIM timeout ${FSM_TIMEOUT:-1800} yosys-abc -c "read_aiger $OUT/miter.aig; print_stats; strash; dprove -v" > $OUT/abc.log 2>&1 || true
+r=$(verdict $OUT/abc.log)
+# teeth: the reset value of the first re-encoded FSM state register flipped
+# in B must be found
+python3 -I - $OUT/b.il $OUT/bmut.il > $OUT/mutant.txt <<'PY'
+import re, sys
+s = open(sys.argv[1]).read()
+m = re.search(r"cell \$adff \S+  # \$auto\$fsm_map[^\n]*\n(.*?)\n\s*end", s, re.S)
+blk = m.group(0)
+v = re.search(r"parameter \\ARST_VALUE (\d+)'([01]+)", blk)
+bits = v.group(2); nb = bits[:-1] + ("1" if bits[-1] == "0" else "0")
+print("mutant: ARST_VALUE", bits, "->", nb, "in", blk.split("\n")[0].strip())
+open(sys.argv[2], "w").write(s.replace(blk, blk.replace(v.group(0), f"parameter \\ARST_VALUE {v.group(1)}'{nb}")))
+PY
+$LIM yosys -q -p "read_rtlil $OUT/a.il; read_rtlil $OUT/bmut.il; $MITER; write_aiger -zinit $OUT/mutant.aig" >/dev/null
+$LIM timeout ${FSM_TIMEOUT:-1800} yosys-abc -c "read_aiger $OUT/mutant.aig; strash; dprove -v" > $OUT/mutant_abc.log 2>&1 || true
+rm=$(verdict $OUT/mutant_abc.log)
 t1=$(date +%s)
-if grep -q "Networks are equivalent" $OUT/abc.log; then r=EQUIVALENT
-elif grep -q "Networks are NOT EQUIVALENT" $OUT/abc.log; then r="NOT EQUIVALENT"
-else r=UNDECIDED; fi
-echo "RESULT fsm_recode $r: $nfsm FSMs re-encoded; RTL vs RTL+fsm sequential (abc dprove); time $((t1-t0)) s" | tee $OUT/result.txt
-[ "$r" = EQUIVALENT ]
+echo "RESULT fsm_recode $r: $nfsm FSMs re-encoded; RTL vs RTL+fsm sequential (abc dprove); mutant (FSM reset value): $rm (must be NOT EQUIVALENT); time $((t1-t0)) s" | tee $OUT/result.txt
+[ "$r" = EQUIVALENT ] && [ "$rm" = "NOT EQUIVALENT" ]

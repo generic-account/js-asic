@@ -97,7 +97,7 @@ fi
 } > $OUT/eqy.eqy
 cd $OUT
 set +e
-$LIM eqy -f -k -j $JOBS -d eqy eqy.eqy > eqy.log 2>&1
+$LIM eqy -f $([ "${EQY_KEEP_GOING:-1}" = 1 ] && echo -k) -j $JOBS -d eqy eqy.eqy > eqy.log 2>&1
 rc=$?
 set -e
 t3=$(date +%s)

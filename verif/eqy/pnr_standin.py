@@ -57,7 +57,7 @@ cnt = {"buf": 0, "clkbuf": 0, "resize": 0, "fill": 0, "antenna": 0}
 def wire(n):
     new_wires.append(n); return n
 def add(ct, nm, conns):
-    new_stmts.append(f"\n  {ct} {nm} (" + ", ".join(f".{p}({n})" for p, n in conns) + ")")
+    new_stmts.append(f"\n  {ct} {nm} (" + ", ".join(f".{p}({n} )" if n.startswith("\\") else f".{p}({n})" for p, n in conns) + ")")
 def set_net(k, j, n):
     p, _ = insts[k][3][j]; insts[k][3][j] = (p, n)
 
@@ -112,7 +112,7 @@ for z, n in enumerate(rnd.sample(sorted(drivers), 50)):
 # rebuild
 for (i, ct, nm, conns) in insts:
     ind = inst_re.match(stmts[i]).group(1)
-    stmts[i] = f"{ind}{ct} {nm} (" + ", ".join(f".{p}({n})" for p, n in conns) + ")"
+    stmts[i] = f"{ind}{ct} {nm} (" + ", ".join(f".{p}({n} )" if n.startswith("\\") else f".{p}({n})" for p, n in conns) + ")"
 end = max(i for i, s in enumerate(stmts) if "endmodule" in s)
 decl = "".join(f"\n  wire {w}" + ";" for w in new_wires)
 body = ";".join(new_stmts) + ";\n"

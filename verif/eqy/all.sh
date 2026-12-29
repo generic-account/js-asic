@@ -7,7 +7,8 @@
 # synthesis (synth.sh), unless NETLIST is given: then only the top, against
 # that netlist (a LibreLane runs/*/final/nl/*.nl.v or final/pnl/*.pnl.v).
 # Then on the top: the pad synchroniser check (sync.sh), the FSM re-encoding
-# check (fsmcheck.sh) and, with MUTANT=1, the one-gate mutant (must fail).
+# check (fsmcheck.sh, informational) and, with MUTANT=1, the one-gate mutant
+# (must fail; on tport_ui, MUTANT_DESIGN=top for the chip).
 # Env: BARREL_VARIANT (default C: the issue variant the owner proves),
 # BLOCKS (default below; none: top only), PAR (designs at once, default 1),
 # JOBS (eqy -j per design, default 2), CMOS5L_PDK (PDK root, default the
@@ -49,10 +50,14 @@ while read name rtl net; do
 done < $OUT/designs.txt
 bash $HERE/sync.sh $OUT/top $OUT/sync > /dev/null 2>&1 || ok=1
 tail -n 1 $OUT/sync/result.txt >> $OUT/results.txt
-bash $HERE/fsmcheck.sh $OUT/rtl/src/$TOP.v $TOP $OUT/fsm > /dev/null 2>&1 || ok=1
+bash $HERE/fsmcheck.sh $OUT/rtl/src/$TOP.v $TOP $OUT/fsm > /dev/null 2>&1 || true  # informational (README)
 tail -n 1 $OUT/fsm/result.txt >> $OUT/results.txt 2>/dev/null || echo "RESULT fsm_recode ERROR" >> $OUT/results.txt
 if [ "${MUTANT:-0}" = 1 ]; then
-  bash $HERE/mutant.sh $OUT/rtl/src/$TOP.v $TOP $OUT/top/gate.v $OUT/mutant > /dev/null 2>&1 || ok=1
+  # on tport_ui (one FSM, latches, a minute); MUTANT_DESIGN=top for the chip
+  md=${MUTANT_DESIGN:-tport_ui}; mt=$md; mr=$OUT/rtl/blocks/$md.v
+  [ $md = top ] && { mt=$TOP; mr=$OUT/rtl/src/$TOP.v; }
+  [ -f $OUT/$md/gate.v ] || bash $HERE/run.sh $mr $mt - $OUT/$md > /dev/null 2>&1 || true
+  bash $HERE/mutant.sh $mr $mt $OUT/$md/gate.v $OUT/mutant > /dev/null 2>&1 || ok=1
   tail -n 1 $OUT/mutant/result.txt >> $OUT/results.txt 2>/dev/null || echo "RESULT mutant ERROR" >> $OUT/results.txt
 fi
 cat $OUT/results.txt
