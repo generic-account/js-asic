@@ -161,6 +161,28 @@ module P = struct
   type st = S0
   let%transaction on_at_start = [ machine ~on:[ (has_data inq, S0) ] S0 (function S0 -> [ push log (of_int ~width:16 1) ]) ]
   let%process on_starter = [ on_at_start ]
+
+  (* r4-fuzz3-c3a (held-out 4 PSX, HART; F6, F8): pins rest at reset and
+     at a transaction's end, however it ends; tx is idle in a skip *)
+  let%pin u = output
+  let%pin io = open_drain
+  let l50 = line ~tx:o (Timing.period (cycles 50))
+  let%transaction tx_rest_fail = [ send l50 [ reserved (of_int ~width:2 1) ]; drive o low; hold (cycles 50); fail 1 ]
+  let%transaction tx_rest_end = [ send l50 [ reserved (of_int ~width:2 1) ]; drive o low; hold (cycles 50) ]
+  let%process tx_rester = [ tx_rest_fail; tx_rest_end ]
+  let%transaction boot_low = [ hold (cycles 100); drive u high; hold (cycles 100) ]
+  let%process booter = [ boot_low ]
+  let lio = line ~tx:io ~rx:io ~bit_order:Lsb_first (Timing.period (cycles 20))
+  let%transaction skip_drive = [ drive io low; hold (cycles 20); send lio [ skip (of_int ~width:8 2); reserved (zero 2) ] ]
+  let%transaction dead_drive = [ drive io low; send lio [ skip (of_int ~width:8 2); reserved (zero 2) ]; drive u high ]
+  let%process skipper = [ skip_drive; dead_drive ]
+
+  (* r4-fuzz3-c3a (held-out 4 x10_wa): a long constant on a Manchester
+     line, the send marked *)
+  let%anchor zm = anchor
+  let m20 = line ~tx:o ~idle:low ~coding:Manchester (Timing.period (cycles 20))
+  let%transaction long_const = [ hold (cycles 10); send ~mark:zm m20 [ reserved (ones 64) ]; hold (cycles 50) ]
+  let%process long_conster = [ long_const ]
 end
 
 (* an SPI controller, mode 0, SCK period 20: three bytes out *)
@@ -465,9 +487,87 @@ let fz_on_start () =
   check_eq "onstart: done" show_status I.Done (I.status c inst);
   check_eq "onstart: log" show_ints [ 1 ] (drain c inst "log")
 
+(* r4-fuzz3-c3a (held-out 4 PSX): o is l50's tx (an output: idle high).
+   2'b01 from 1 (low, high at 51), the drive low as the run after it
+   ends, at the send's release (101: proto.mli Timed steps), the hold of
+   50 to the end, where o rests at its line's idle (high), for a FAIL as
+   for a DONE. The RTL left o low: the rest DRVs
+   left out every line's tx *)
+let fz_tx_rest () =
+  print_endline "fuzz C3 (PSX /SEL): a line's tx a drive moved rests at its idle, at a FAIL and at the end";
+  let pa = barrel_program "txrest" [ place P.tx_rester P.[ o => uo 0 ] ] in
+  let bn = bench [ pa ] [ ("o", [ (0, uo 0) ]) ] in
+  let c = chip bn 0 in
+  let inst = (List.hd pa.instances).i_name in
+  I.start c inst "tx_rest_fail";
+  run bn 400;
+  check_eq "txrest: failed" show_status (I.Failed 1) (I.status c inst);
+  I.start c inst "tx_rest_end";
+  run bn 400;
+  check_eq "txrest: done" show_status I.Done (I.status c inst);
+  check_eq "txrest: o edges" show_edges [ (1, false); (51, true); (101, false); (151, true); (401, false); (451, true); (501, false); (551, true) ] (edges bn "o")
+
+(* r4-fuzz3-c3a (held-out 4 HART): u, an output only [drive] moves, on
+   a uio pin, rests low from reset (driven): started at 5, high from 107
+   to its rest at the end (207). The RTL's port came up released (the pull-up's high)
+   until its first DRV, and showed no rise *)
+let fz_boot_low () =
+  print_endline "fuzz C3 (HART demod): an output rests low (driven) from reset";
+  let pa = barrel_program "bootlow" [ place P.booter P.[ u => uio 0 ] ] in
+  let bn = bench [ pa ] [ ("u", [ (0, uio 0) ]) ] in
+  let c = chip bn 0 in
+  let inst = (List.hd pa.instances).i_name in
+  run bn 5;
+  I.start c inst "boot_low";
+  run bn 1000;
+  check_eq "bootlow: done" show_status I.Done (I.status c inst);
+  check_eq "bootlow: u edges" show_edges [ (107, true); (207, false) ] (edges bn "u")
+
+(* r4-fuzz3-c3a (F6): open drain, Lsb: io low from 2 (the drive), the
+   skip's 2 bits from 22 released (neither side drives: proto.mli skip,
+   Lines), 2'b00 low from 62, released at 102. The reference kept the
+   drive's low through the skip (low 2 to 102). Then a drive right before
+   the send (it lands as the send starts, whose skip releases io in that
+   cycle) and one as the last step (it lands as the transaction ends,
+   where u rests low): no level of theirs on the wire; io low from 342 to
+   382. The RTL pulsed both for the cycles to the next item on the port *)
+let fz_skip_drive () =
+  print_endline "fuzz F6: a skip after a drive of tx: tx idle in the skip";
+  let pa = barrel_program "skipdrive" [ place P.skipper P.[ io => uio 0; u => uio 1 ] ] in
+  let bn = bench [ pa ] [ ("io", [ (0, uio 0) ]); ("u", [ (0, uio 1) ]) ] in
+  let c = chip bn 0 in
+  let inst = (List.hd pa.instances).i_name in
+  I.start c inst "skip_drive";
+  run bn 300;
+  check_eq "skipdrive: done" show_status I.Done (I.status c inst);
+  check_eq "skipdrive: io edges" show_edges [ (2, false); (22, true); (62, false); (102, true) ] (edges bn "io");
+  I.start c inst "dead_drive";
+  run bn 300;
+  check_eq "deaddrive: done" show_status I.Done (I.status c inst);
+  check_eq "deaddrive: io edges" show_edges [ (342, false); (382, true) ] (edges_from bn "io" 300);
+  check_eq "deaddrive: u edges" show_edges [] (edges bn "u")
+
+(* r4-fuzz3-c3a (held-out 4 x10_wa): 64 ones, Manchester (a 1 low then
+   high), idle low, from 11: high at 21 + 20 k, low at 31 + 20 k, the
+   last high at 1281 and idle (low) from 1291. The RTL's loop over the
+   constant's 16-bit words took the send's first-item work (the mark's
+   TIME, an AT, a wait for the port's idle) into every pass: the port
+   underran at the second word *)
+let fz_long_const () =
+  print_endline "fuzz C3 (x10_wa): a long constant on a Manchester line, marked";
+  let pa = barrel_program "longconst" [ place P.long_conster P.[ o => uo 0 ] ] in
+  let bn = bench [ pa ] [ ("o", [ (0, uo 0) ]) ] in
+  let c = chip bn 0 in
+  let inst = (List.hd pa.instances).i_name in
+  I.start c inst "long_const";
+  run bn 1500;
+  check_eq "longconst: done" show_status I.Done (I.status c inst);
+  check_eq "longconst: o edges" show_edges (List.concat (List.init 64 (fun k -> [ (21 + (20 * k), true); (31 + (20 * k), false) ]))) (edges bn "o")
+
 let tests =
   [ ("flag_fuzz_hold", fz_hold); ("fuzz_rx1", fz_rx1); ("fuzz_chars_msb", fz_chars_msb); ("fuzz_chars_nrzi", fz_chars_nrzi); ("fuzz_bits_msb", fz_bits_msb);
     ("fuzz_nrzi_bits", fz_nrzi_bits); ("fuzz_crc_const", fz_crc_const); ("fuzz_neg_edge", fz_neg_edge); ("tt_spi", tt_spi);
     ("fuzz_nrzi_grid", fz_nrzi_grid); ("fuzz_nrzi_stuffed", fz_nrzi_stuffed); ("fuzz_rx_stop", fz_rx_stop); ("flag_fuzz_clocked_hold", fz_clocked_hold);
     ("fuzz_has_data", fz_has_data); ("fuzz_rx_bits", fz_rx_bits); ("fuzz_stream_bit", fz_stream_bit); ("fuzz_manch_skip", fz_manch_skip); ("fuzz_on_start", fz_on_start);
-    ("flag_fuzz_wait_lead", fz_wait_lead); ("fuzz_lead_refused", fz_lead_refused) ]
+    ("flag_fuzz_wait_lead", fz_wait_lead); ("fuzz_lead_refused", fz_lead_refused); ("fuzz_tx_rest", fz_tx_rest); ("fuzz_boot_low", fz_boot_low);
+    ("fuzz_skip_drive", fz_skip_drive); ("fuzz_long_const", fz_long_const) ]

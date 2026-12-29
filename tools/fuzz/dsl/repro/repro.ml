@@ -171,6 +171,37 @@ let cases =
     ( "f6_drive_then_send",
       "open drain, Lsb: drive io low, send [2'b00; skip 2; 2'b00]: low 2-42 and 82-122; the RTL's first bit 11 cycles after the DRV (3 PCFGs between), low 1-52",
       { (single [ Drive ("io", Lo); Send ("l3", [ Reserved (K (2, 0)); Skip 2; Reserved (K (2, 0)) ]) ]) with lines = [ { (l0 ~lsb:true ~period:20 ()) with lname = "l3"; tx = Some "io"; rx = Some "io" } ] } );
+    (* r4-fuzz3-c3a: pins rest at a transaction's end, however it ends (F8, held-out 4 PSX) *)
+    ( "c3_tx_rest_at_fail",
+      "PSX /SEL: o0 is l0's tx (an output: idle high); send 2'b01, drive o0 low, hold 50, fail: o0 back high at the FAIL (cycle ~252); the RTL kept it low",
+      single ~period:50 [ Send ("l0", [ Reserved (K (2, 1)) ]); Drive ("o0", Lo); Hold 50; Fail 1 ] );
+    ( "c3_tx_rest_at_end",
+      "as c3_tx_rest_at_fail, the transaction ending (DONE): o0 back high 50 after its fall; the RTL kept it low",
+      single ~period:50 [ Send ("l0", [ Reserved (K (2, 1)) ]); Drive ("o0", Lo); Hold 50 ] );
+    ( "c3_skip_after_hold",
+      "open drain, Lsb: drive io low, hold 20, send [skip 2; 2'b00]: io low 2-22, released 22-62 (the skip: neither side drives), low 62-102",
+      { (single [ Drive ("io", Lo); Hold 20; Send ("l3", [ Skip 2; Reserved (K (2, 0)) ]) ]) with lines = [ { (l0 ~lsb:true ~period:20 ()) with lname = "l3"; tx = Some "io"; rx = Some "io" } ] } );
+    ( "f8_drive_alone",
+      "F8's minimal form: drive o1 high as the whole program: no change (o1 rests low in the cycle it rises); the RTL pulsed it high",
+      single [ Drive ("o1", Hi) ] );
+    ( "f8_drive_before_fail",
+      "drive o1 high; fail 1: no change (the FAIL rests o1 at once); the RTL pulsed it high",
+      single [ Drive ("o1", Hi); Fail 1 ] );
+    ( "s14_83",
+      "drive io low as the whole program (open drain): no change (it lands as the transaction ends, where io rests released); the RTL pulsed it low",
+      { (single [ Drive ("io", Lo) ]) with lines = [ { (l0 ~lsb:true ~period:20 ()) with lname = "l3"; tx = Some "io"; rx = Some "io" } ] } );
+    ( "s13_261",
+      "drive o1 high, hold 4, wait ~timeout:150 ~else_:[send l0 a] (g |: is i1 high), i1 looped from o1: the wait ends at once, o1 back low at the end (7); the RTL never rested it",
+      { (single ~period:100 [ Drive ("o1", Hi); Hold 4; Wait (Op2 ("|:", R "g", Is ("i1", true)), Some (150, [ Send ("l0", [ Field ("a", None) ]) ])) ]) with
+        host = { writes = [ ("p", 0); ("q", 0) ]; pushes = [] } } );
+    ( "s14_193",
+      "drive o1 high, hold 4, wait (is i1 low), i1 looped from o1: the reference waits for ever (i1 high from 3); the RTL's wait saw i1 low and ended at 14",
+      { (single [ Drive ("o1", Hi); Hold 4; Wait (Is ("i1", false), None) ]) with host = { writes = [ ("p", 0); ("q", 0) ]; pushes = [] } } );
+    ( "f8_rest_after_wait",
+      "s11_19: drive o1 low, hold 20, drive o1 high, hold 1, send l0 (Manchester) [skip 3], wait ~timeout:300 has_data inq: o1 back low at the end (94); the RTL kept it high",
+      { (single ~period:24 [ Drive ("o1", Lo); Hold 20; Drive ("o1", Hi); Hold 1; Send ("l0", [ Skip 3 ]); Wait (Has_data "inq", Some (300, [])) ]) with
+        lines = [ { (l0 ~period:24 ()) with coding = `Manchester } ];
+        host = { writes = [ ("p", 0xbc); ("q", 0xca4d) ]; pushes = [ ("inq", [ 0x4e; 0x7b ]) ] } } );
     ( "f11_drive_after_send_wait",
       "Lsb, Nrzi, period 64: wait ~timeout:1 (~: is io high), send r, skip 1, drive io low: io low at 1061; the RTL 65 later (s11_295)",
       { (single ~lsb:true ~period:64 [ Wait (Not (Is ("io", true)), Some (1, [])); Send ("l0", [ Field ("r", None); Skip 1 ]); Branch (K (1, 0), [ Hold 1 ], []); Drive ("io", Lo); Hold 1;

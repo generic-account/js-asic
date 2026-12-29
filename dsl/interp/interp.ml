@@ -1979,7 +1979,10 @@ and transfer ?anch e ~send (l : Ir.line) hunt frame n =
           resynced = false;
           dominant = false;
           hi = now e;
-          tx_driven = false;
+          (* r4-fuzz3-c3a (F6): tx is idle in the bits this side does not
+             send (proto.mli Lines; [skip]: neither side drives), so a
+             level a [drive] left on tx goes idle at the first such bit *)
+          tx_driven = (match l.tx with Some tx -> List.exists (fun w -> out_level e w <> wire_level l l.idle) (wires tx) | None -> false);
           mid = now e;
           on_edge = Option.bind anch (fun a -> a.a_edge);
           cst = 0;

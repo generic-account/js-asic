@@ -3040,6 +3040,18 @@ let flush_pending st fr =
   in
   List.iter
     (fun (blk, k) ->
+      (* r4-fuzz3-c3a (held-out 4 x10_wa): the frame's first block once
+         before the loop: what goes before a transfer's first item (a wait
+         for the port's idle, a ~mark's TIME, a ~from / ~at AT) went in
+         before its first OUT, inside the loop, and each pass waited for the
+         port's idle again (uo0 underran at the second word of a 120-bit
+         constant) *)
+      let k =
+        if k >= 2 && fr.soft = None && fr.chars = None && not fr.last_out then (
+          List.iter (fun (v, n) -> port_put st fr (Wi v) n) blk;
+          k - 1)
+        else k
+      in
       if k >= 2 && fr.soft = None && fr.chars = None then (
         (* a loop: L: OUT x m; SUB; B NZ L *)
         let rs = List.map (fun (v, _) -> let r = alloc st in emit st (Ldi { rd = r; imm = v }); r) blk in
@@ -3201,8 +3213,17 @@ and emit_char ?(borrowed = false) st fr =
       (* r4-fuzzfix (fuzz D7): on an NRZI line the whole character
          (start, data, parity, stop) is coded, sent LSB first *)
       nrzi_tx st { fr with lsb = true } ch nbits;
-      out_item st fr ~msb:false ch (N nbits);
-      event_ev st Ev_out nbits;
+      (match (fr.line.timing, fr.soft) with
+      | Pulses _, Some _ when not fr.recv ->
+          (* r4-fuzz3-c3a (held-out 4 IrDA): on a pulses line each bit of
+             the character is a symbol, through the line's symbol sender
+             (the character LSB first); it went out as one NRZ word (each
+             symbol its first level for the whole bit: a 0's 98-cycle
+             pulse high for the bit, 7 bits high in a row) *)
+          put_word st { fr with chars = None; lsb = true } (Wr (ch, false)) nbits
+      | _ ->
+          out_item st fr ~msb:false ch (N nbits);
+          event_ev st Ev_out nbits);
       release st ch
 
 (* the first c (a register, 0..n) of a word's n bits *)
@@ -6606,7 +6627,12 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
   st.pend <- [];
   st.cur <- Some x;
   (match line.timing with
-  | Pulses { zero; one; read } -> pulses_transfer st line ~recv ~continuing:(continuing <> None) zero one read its
+  | Pulses { zero; one; read } ->
+      (* r4-fuzz3-c3a (held-out 4 IrDA): refused as the checker refuses it
+         (Barrel_model: lowered on NRZ period lines only); the symbols went
+         out at their logical levels *)
+      inverted_ok line ~hunt:false;
+      pulses_transfer st line ~recv ~continuing:(continuing <> None) zero one read its
   | _ ->
       let port = port_of st line ~recv:(recv && not rx_tx) (* r4-h3e2 *) in
       x.x_port <- port;
@@ -7458,22 +7484,14 @@ let rearm st =
 let rest_drvs : B.op list ref = ref []
 
 let rest_of (inst : instance) pin_no =
-  let lines = ref [] in
-  T.process_nodes inst.process (function Send (l, _) | Receive (l, _, _) -> lines := l :: !lines | _ -> ());
-  let ids (p : pin) = p.pin_id :: List.map (fun (q : pin) -> q.pin_id) (T.members p) in
-  let busy =
-    List.concat_map
-      (fun (l : line) ->
-        (match l.tx with Some t -> ids t | None -> []) @ match l.timing with Clocked { clock; _ } -> ids clock | _ -> [])
-      !lines
-  in
-  let driven = Hashtbl.create 4 in
-  T.process_nodes inst.process (function Drive (p, _) -> Hashtbl.replace driven p.pin_id p | _ -> ());
-  Hashtbl.fold (fun id (p : pin) acc -> if List.mem id busy then acc else (id, p) :: acc) driven []
-  |> List.sort compare
-  |> List.filter_map (fun (_, (p : pin)) ->
-         let port = pin_no p in
-         if port < 0 then None else Some (B.Drv { p = port; level = (if p.kind = Output then 0 else 2) }))
+  (* r4-fuzz3-c3a: the pins and levels from Rm.rest_sets (the checker
+     counts the same DRVs): the FAILs' set, and each transaction's end's;
+     a line's tx a drive moved rests too, at its line's idle (PSX /SEL:
+     it stayed low after a FAIL), and a pin back at rest is not moved
+     again *)
+  let drvs = List.filter_map (fun ((p : pin), lv) -> let port = pin_no p in if port < 0 then None else Some (B.Drv { p = port; level = level_code lv })) in
+  let fails, ends = Rm.rest_sets inst.process in
+  (drvs fails, List.map (fun (t, l) -> (t, drvs l)) ends)
 (* /r3-b1 *)
 
 (* r4-lowerfix: the transaction's end right after a send rests its other
@@ -7482,7 +7500,7 @@ let rest_of (inst : instance) pin_no =
    frame's last item was queued, ~190 cycles early on a 200-cycle frame) *)
 let rest_after_send st =
   match !prev_send with
-  | Some sp when sp >= 0 && !rest_drvs <> [] ->
+  | Some sp when sp >= 0 (* the callers: when there are rest DRVs *) ->
       flush_held st;
       emit st (Pcfg { p = sp; reg = 3; sub = Pm.x_wait; b = R 0 });
       prev_send := None
@@ -7540,7 +7558,7 @@ let split_code n rev =
   let rec go n acc l = if n = 0 then (acc, l) else match l with a :: r -> go (n - 1) (a :: acc) r | [] -> (acc, []) in
   go n [] rev
 
-let hoist_lead st (x : xfer) ~w0 ~w1 ~busy =
+let hoist_lead ?(hold = false) st (x : xfer) ~w0 ~w1 ~busy =
   let all = List.rev st.c.rev in
   let rec split n l = if n = 0 then ([], l) else match l with a :: r -> let p, q = split (n - 1) r in (a :: p, q) | [] -> ([], []) in
   let before, rest = split w0 all in
@@ -7582,7 +7600,18 @@ let hoist_lead st (x : xfer) ~w0 ~w1 ~busy =
   let rec take acc = function C.Op o :: r when movable o -> take (o :: acc) r | r -> (List.rev acc, r) in
   let moved, s_rest = take [] s in
   if moved <> [] then (
-    st.c.rev <- List.rev (before @ List.map (fun o -> C.Op o) moved @ w @ s_rest);
+    (* r4-fuzz3-c3a: a hold's T is set by its ADDT: the moved ops go after
+       it, inside the hold (before it they delayed the hold's start by
+       their cycles: F6's drive; hold 20; send, the skip 13 late) *)
+    let w_pre, w_post =
+      let rec cut acc = function
+        | (C.Op (Addt _) as a) :: r -> Some (List.rev (a :: acc), r)
+        | (C.Op (Pcfg { reg = 3; sub; _ }) as c) :: r when sub = Pm.x_wait -> cut (c :: acc) r
+        | _ -> None
+      in
+      match (hold, cut [] w) with true, Some (p, q) when List.for_all (function C.Op (Wait _) | C.Lab _ -> true | _ -> false) q -> (p, q) | _ -> ([], w)
+    in
+    st.c.rev <- List.rev (before @ w_pre @ List.map (fun o -> C.Op o) moved @ w_post @ s_rest);
     (* the moved ops leave the send's trace: the first ones, in order *)
     let left = ref moved in
     let drop pre = List.filter (fun o -> match !left with m :: r when m == o -> left := r; false | _ -> true) pre in
@@ -7609,11 +7638,30 @@ let hold_tail st n =
 (* r4-fuzz3: the wait being lowered comes before a fresh send (lead pattern in steps) *)
 let wait_as_hold = ref false
 
+(* r4-fuzz3-c3a: the transaction's body (dead drives below) *)
+let tr_body : node list ref = ref []
+
+(* the steps after the assignments of a run *)
+let rec past_assigns = function Assign _ :: r -> past_assigns r | r -> r
+
 let rec steps st (l : node list) =
   match l with
-  (* r4-fuzz3: a fresh send right after a wait (no else steps, no
-     ~elapsed), a hold or a drive: its plain work before the step
-     (hoist_lead), its lead bounded (Barrel_model.lead_budget) *)
+  (* r4-fuzz3-c3a (F6, F8): a drive the reference undoes in the cycle it
+     lands in is no level on the wire. A run's drives land as it ends
+     (proto.mli Timed steps), and in that cycle the next step takes the
+     pin: a fresh send on a period line whose tx it is (its first bit sets
+     tx at once: its level, or idle in a skip), or the rest of every pin
+     at a FAIL or at the transaction's end (with only assignments between
+     on the transaction's own list). On the barrel the DRV's level showed
+     until the next item on its port (a 5-cycle pulse, F8's whole-program
+     drive). The rest DRVs (Rm.rest_sets) still count the pin moved. *)
+  | Drive (p, _) :: tail
+    when match past_assigns tail with
+         | Send ({ tx = Some { kind = Output | Open_drain | Inout; pin_id; _ }; timing = Period _; coding = Nrz | Nrzi | Manchester; _ }, _) :: _ -> pin_id = p.pin_id
+         | Fail _ :: _ -> true
+         | [] -> let rec suffix b = l == b || match b with _ :: r -> suffix r | [] -> false in suffix !tr_body
+         | _ -> false ->
+      steps st tail
   | ((Wait (_, (None | Some (Cycles _)), None, []) | Hold (Cycles _) | Drive _) as w) :: (Send (line, its) as s) :: tail when Rm.lead_budget line its <> None ->
       let w0 = List.length st.c.rev in
       let busy = !open_tx @ st.rx_open @ Option.to_list st.last_port in
@@ -7626,7 +7674,7 @@ let rec steps st (l : node list) =
       (match w with Drive _ -> () | _ -> lead_next := Rm.lead_budget line its);
       reserving st wregs (fun () -> step st s);
       lead_next := None;
-      (match st.xfers with x :: _ when xs != st.xfers && not x.x_recv -> hoist_lead st x ~w0 ~w1 ~busy | _ -> ());
+      (match st.xfers with x :: _ when xs != st.xfers && not x.x_recv -> hoist_lead ~hold:(match w with Hold _ -> true | _ -> false) st x ~w0 ~w1 ~busy | _ -> ());
       steps st tail
   (* /r4-fuzz3 *)
   (* r3-b2: a wait for the edge that starts a receive (wait (falls rx);
@@ -8245,8 +8293,9 @@ and step1 st ?(anchor = None) (n : node) =
       List.iter (fun p -> emit st (Pabort { p })) (List.sort_uniq compare st.rx_open);
       (* /r3-c *)
       (* r3-b1 *)
-      rest_after_send st;
-      List.iter (emit st) !rest_drvs;
+      if !rest_drvs <> [] then (
+        rest_after_send st;
+        List.iter (emit st) !rest_drvs);
       emit st (Fail { e });
       st.pend <- []
   | Goto s -> (
@@ -8785,7 +8834,11 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
   (* the conditions first: a store anywhere knows its soft flag *)
   cond_net st (fun () -> Cond_net.prescan st.cn inst.process);
   (* r3-b1 *)
-  rest_drvs := rest_of inst (fun p -> pin_no st p);
+  let rest_ends =
+    let fails, ends = rest_of inst (fun p -> pin_no st p) in
+    rest_drvs := fails;
+    ends
+  in
   (* r3-b1: each promoted var word also has a page word, its shadow: a
      transaction's end (DONE) stores the register there, so the host reads
      the var as the reference has it once the transaction is over (while
@@ -8816,6 +8869,7 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
         prev_send := None;
         open_tx := [] (* r4-h3e2 *);
         rx_self_end := [] (* r4-h3e2 *);
+        tr_body := t.body;
         steps st t.body;
         tx_done st (* r4-h3e2: the transaction ends after its last frame *);
         rae_flush st (* lx-clock *);
@@ -8825,8 +8879,10 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
         (* /r3-c *)
         (* r3-b1: the promoted words to their shadows; driven pins rest *)
         List.iter (fun (r, off) -> emit st (St { rd = r; off })) shadows;
-        rest_after_send st;
-        List.iter (emit st) !rest_drvs;
+        let rest = Option.value ~default:[] (List.assoc_opt t.t_name rest_ends) (* r4-fuzz3-c3a *) in
+        if rest <> [] then (
+          rest_after_send st;
+          List.iter (emit st) rest);
         (* /r3-b1 *)
         emit st Done;
         st.pend <- [];
@@ -8846,6 +8902,17 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
   in
   drain ();
   resolve_junctions st;
+  (* r4-fuzz3-c3a (held-out 4 HART): pins rest at reset (proto.mli Pins):
+     an output low and driven. A port no transfer configures (an output
+     only [drive] moves) boots driven low; a uio pin's port otherwise
+     came up released (HART's demod output: z until its first DRV high,
+     the reference low from cycle 0) *)
+  List.iter
+    (fun ((p : pin), _) ->
+      match Hashtbl.find_opt st.pins p.pin_id with
+      | Some port when port >= 0 && p.kind = Output && not (List.mem_assoc port st.boot) -> st.boot <- (port, { mode = Pm.idle_drv; pa = -1; pb = -1; ext = [] }) :: st.boot
+      | _ -> ())
+    inst.pins;
   (* r3-a: no start delay on a send that may follow a transfer on its port *)
   List.iter (fun (x, a, at) -> if x.x_from <> [] then drop_lead st x a at) st.leads;
   (* /r3-a *)

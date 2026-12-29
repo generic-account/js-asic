@@ -527,6 +527,97 @@ and jsrc = Jx of xfer | Jl of int
 
 type soft = { s_key : string; s_bit : int; s_flush : int; s_kind : kind; s_size : int (* the subroutine's words *); s_rx : bool (* it reads the other side's bits *) }
 
+(* r4-fuzz3-c3a (held-out 4 PSX, fuzz F8): pins rest whenever a
+   transaction ends, however it ends (proto.mli Pins; the reference's
+   rest_all). [rest_pins]: the pins a [drive] moves, each with its rest
+   level: a line's tx its line's [~idle] on the wire, a driver enable
+   low, any other output low, other pins released; a clock we drive is
+   left out (its port's clock rests at the clock's idle by itself).
+
+   On the barrel a DRV holds its level until the port's next item, so the
+   compiler rests a pin with a DRV wherever a drive may still hold it
+   ([rest_sets]): a pin is {e moved} after a drive to another level than
+   its rest, and back at rest after a drive to its rest level or a
+   transfer that drives it (a send on a line it is tx or ~de of; a receive
+   whose rx is the same pin: its RX words release it), and goes back to
+   rest when the transfer releases. A machine's states, a loop's body and
+   an else block start with every pin a drive inside them may move.
+   [rest_sets p] is (the DRVs before every FAIL: the pins moved at any
+   FAIL of the process, one set, as subroutines are shared; per
+   transaction, the pins moved at its end). The compiler emits them
+   (barrel_lower rest_of) after waiting for the last send's port (one
+   PCFG), and [build] counts the same ops at each FAIL and DONE. *)
+let rest_pins (p : process) =
+  let arms = function
+    | Raw { else_ = Some l; _ } | Sym { else_ = Some l; _ } -> [ l ]
+    | Coded { over; else_ } -> [ over; else_ ]
+    | n -> Cond_net.arms n
+  in
+  let lines = ref [] and driven = ref [] in
+  let rec walk n =
+    (match n with
+    | Send (l, _) | Receive (l, _, _) -> lines := l :: !lines
+    | Drive (q, _) -> if not (List.exists (fun (r : pin) -> r.pin_id = q.pin_id) !driven) then driven := q :: !driven
+    | _ -> ());
+    List.iter (List.iter walk) (arms n)
+  in
+  List.iter (fun (t : transaction) -> List.iter walk t.body) p.transactions;
+  let ids (q : pin) = q.pin_id :: List.map (fun (r : pin) -> r.pin_id) (members q) in
+  let wire (l : line) lv = if not l.inverted then lv else match lv with High -> Low | Low -> High | Released -> Released in
+  let rest =
+    List.sort (fun (a : pin) (b : pin) -> compare a.pin_id b.pin_id) !driven
+    |> List.filter_map (fun (q : pin) ->
+           let is_clock = List.exists (fun (l : line) -> match l.timing with Clocked { clock; _ } -> List.mem q.pin_id (ids clock) | _ -> false) !lines in
+           let as_de = List.exists (fun (l : line) -> match l.de with Some d -> d.pin_id = q.pin_id | None -> false) !lines in
+           let as_tx = List.find_opt (fun (l : line) -> match l.tx with Some t -> List.mem q.pin_id (ids t) | None -> false) !lines in
+           if as_de then Some (q, Low)
+           else
+             match as_tx with
+             | Some l -> Some (q, wire l l.idle)
+             | None when is_clock -> None
+             | None -> Some (q, if q.kind = Output then Low else Released))
+  in
+  (rest, arms)
+
+let rest_sets (p : process) =
+  let rest, arms = rest_pins p in
+  let module S = Set.Make (Int) in
+  let tracked id = List.exists (fun ((q : pin), _) -> q.pin_id = id) rest in
+  let rec drives acc n =
+    let acc = match n with Drive (q, _) when tracked q.pin_id -> S.add q.pin_id acc | _ -> acc in
+    List.fold_left (List.fold_left drives) acc (arms n)
+  in
+  let ids (q : pin) = q.pin_id :: List.map (fun (r : pin) -> r.pin_id) (members q) in
+  let fails = ref S.empty in
+  let rec seq m l = List.fold_left node m l
+  and node m n =
+    match n with
+    | Drive (q, lv) when tracked q.pin_id -> if List.exists (fun ((r : pin), rl) -> r.pin_id = q.pin_id && rl = lv) rest then S.remove q.pin_id m else S.add q.pin_id m
+    | Fail _ ->
+        fails := S.union !fails m;
+        S.empty
+    | Goto _ -> S.empty
+    | Send (l, _) | Receive (l, _, _) ->
+        let tx = match l.tx with Some t -> ids t | None -> [] in
+        let de = match l.de with Some d -> [ d.pin_id ] | None -> [] in
+        let clean =
+          match n with
+          | Send _ -> tx @ de
+          | _ -> ( match l.rx with Some r when List.exists (fun i -> List.mem i tx) (ids r) -> tx | _ -> [])
+        in
+        let m = List.fold_left (fun m i -> S.remove i m) m clean in
+        arms_of m n
+    | Branch (_, a, b) -> S.union (seq m a) (seq m b)
+    | _ -> arms_of m n
+  (* each arm starts with what the drives inside it may move (loops,
+     machine states, else blocks), and may fall through *)
+  and arms_of m n =
+    List.fold_left (fun acc arm -> S.union acc (seq (List.fold_left drives m arm) arm)) m (arms n)
+  in
+  let pick s = List.filter (fun ((q : pin), _) -> S.mem q.pin_id s) rest in
+  let ends = List.map (fun (t : transaction) -> (t.t_name, pick (seq S.empty t.body))) p.transactions in
+  (pick !fails, ends)
+
 type st = {
   mutable acc : int; (* ops on the worst path since the last event *)
   mutable words : int; (* program words (ISA A), static *)
@@ -571,6 +662,7 @@ type st = {
   mutable lx_keys : int list; (* every anchor's and min_gap watch's key in the process *)
   (* /lx-timing *)
   mutable conf_words : (int * (line * bool * bool * bool * bool)) list; (* lx-clock: the configurations whose words are counted (port, conf_key) *)
+  rest_fail : int; (* r4-fuzz3-c3a: at each FAIL, the rest DRVs ([rest_sets]) and the wait for the last send's port before them *)
 }
 
 let jadd n = function Jops m :: r -> Jops (m + n) :: r | g -> Jops n :: g
@@ -2409,8 +2501,9 @@ and step st (n : node) =
       (* timed from the condition, not from a transfer *)
       st.pend <- []
   | Fail _ ->
-      (* the FAIL and a PABORT of each receive left running (at most every port) *)
-      op st (1 + List.length st.ports);
+      (* the FAIL and a PABORT of each receive left running (at most every
+         port), and the pins' rest (r4-fuzz3-c3a) *)
+      op st (1 + List.length st.ports + st.rest_fail);
       st.pend <- []
   | Goto s ->
       op st 1;
@@ -3236,7 +3329,8 @@ let build name (p : process) =
   let st =
     { acc = 0; words = 0; cur = None; last = None; xfers = []; softs = []; pending = []; cn = Cond_net.create (); ons = 0; max_ons = 0; ports = []; clocks = [];
       issues = []; name; dec = false; got = []; unpaired = unpaired_channels p; pend = []; jedges = []; known = []; pinned_rt = []; armed_pins = [] (* r3-a *); labels = 0; jstates = [];
-      lx_anc = []; lx_gotos = []; lx_defer = []; lx_aslots = 1; lx_late = []; lx_keys = lx_keys_of p (* lx-timing *); conf_words = [] (* lx-clock *) }
+      lx_anc = []; lx_gotos = []; lx_defer = []; lx_aslots = 1; lx_late = []; lx_keys = lx_keys_of p (* lx-timing *); conf_words = [] (* lx-clock *);
+      rest_fail = (match fst (rest_sets p) with [] -> 0 | l -> 1 + List.length l) (* r4-fuzz3-c3a *) }
   in
   (try Cond_net.prescan st.cn p with Cond_net.Unsupported m -> st.issues <- st.issues @ [ m ]);
   Option.iter (fun m -> st.issues <- st.issues @ [ name ^ ": " ^ m ]) refusal (* lx-alpha *);
@@ -3247,8 +3341,10 @@ let build name (p : process) =
       st.known <- [];
       open_sends := 0;
       steps st t.body;
-      (* the DONE, after a PABORT of each receive left running *)
-      st.words <- st.words + 1 + List.length st.ports;
+      (* the DONE, after a PABORT of each receive left running and the
+         pins' rest (r4-fuzz3-c3a) *)
+      let rest = match List.assoc_opt t.t_name (snd (rest_sets p)) with Some (_ :: _ as l) -> 1 + List.length l | _ -> 0 in
+      st.words <- st.words + 1 + List.length st.ports + rest;
       st.pend <- [])
     p.transactions;
   let rec drain () = match st.pending with [] -> () | f :: rest -> st.pending <- rest; st.pend <- []; st.lx_anc <- [] (* lx-timing *); f (); st.pend <- []; drain () in
