@@ -3381,6 +3381,14 @@ let wake_next : int option ref = ref None
    before it (false) *)
 let on_loop : (st -> int -> node -> bool -> unit) ref = ref (fun _ _ _ _ -> ())
 
+(* a bit loop's run (items' bit_loop): its first branch, the run's
+   length and bit step *)
+let on_bitrun : (st -> node -> int -> int -> unit) ref = ref (fun _ _ _ _ -> ())
+
+(* a software hunt's loop (hunt, no ~within, NRZ, no clock): its top and
+   found labels, port, pattern width and wire-order pattern *)
+let on_shunt : (st -> int -> int -> int -> int -> int -> unit) ref = ref (fun _ _ _ _ _ _ -> ())
+
 let rec has_reads (l : node list) =
   List.exists
     (function
@@ -3505,7 +3513,7 @@ let rec items st fr ~sending (l : node list) =
             let up = run 1 1 rest and down = run 1 (-1) rest in
             let len, step = if up >= down then (up, 1) else (down, -1) in
             if len >= 4 then (
-              bit_loop st fr ~sending v j0 step len a b;
+              bit_loop st fr ~sending ~head:n v j0 step len a b;
               go (List.filteri (fun i _ -> i >= len) l))
             else (
               item st fr ~sending n;
@@ -3517,7 +3525,7 @@ let rec items st fr ~sending (l : node list) =
   go l;
   reads_follow := outer_follow (* r4-skip *)
 
-and bit_loop st fr ~sending v j0 step len a b =
+and bit_loop st fr ~sending ~head v j0 step len a b =
   flush_pending st fr;
   flush_skip st fr;
   let vv = eval st v in
@@ -3531,6 +3539,8 @@ and bit_loop st fr ~sending v j0 step len a b =
   emit st (Ldi { rd = c; imm = len });
   let top = label st in
   place st top;
+  !on_loop st top head true;
+  !on_bitrun st head len step;
   if st.acc <> [] then event_ev st Ev_out 0;
   let shift : B.alu = if up then SHR else SHL in
   loop_trace st (Some len) (fun () ->
@@ -5918,6 +5928,7 @@ let hunt st fr (h : hunt) =
       | None -> emit st (Jmp { target = top }));
   (match el with Some l -> emit st (Jmp { target = l }) | None -> ());
   place st found;
+  if h.within = None && fr.nrzi = None && fr.cport = None then !on_shunt st top found fr.port w wire;
   fr.bitwise <- true (* r4-slots *);
   if fr.cport <> None then fr.ck_ahead <- 1;
   release st b;

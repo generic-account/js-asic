@@ -70,6 +70,11 @@ let mutants file =
   Printf.printf "%s/%s: %d of %d mutants refuted\n" cert.board cert.instance !killed !total
 
 let () =
+  if Sys.getenv_opt "JS_TV_BREAK" = Some "1" then (
+    Sys.catch_break true;
+    Printexc.record_backtrace true;
+    at_exit (fun () -> ());
+    Printexc.set_uncaught_exception_handler (fun e bt -> prerr_endline (Printexc.to_string e); Printexc.print_raw_backtrace stderr bt));
   (match List.tl (Array.to_list Sys.argv) with
   | "-gen" :: dir :: names -> gen dir names; exit 0
   | [ "-mutants"; file ] -> mutants file; exit 0
@@ -100,7 +105,9 @@ let () =
               let log s = if verbose then prerr_endline s in
               (match Tv.run_instance ~log solver cert inst with
               | l -> List.iter add l
-              | exception e -> add { R.layer = "tv"; subject = cert.board ^ "/" ^ cert.instance; claim = "checker ran"; bound = ""; status = R.Unknown (Printexc.to_string e); time = 0. })))
+              | exception e ->
+                  if Sys.getenv_opt "JS_TV_BREAK" = Some "1" then Printexc.print_backtrace stderr;
+                  add { R.layer = "tv"; subject = cert.board ^ "/" ^ cert.instance; claim = "checker ran"; bound = ""; status = R.Unknown (Printexc.to_string e); time = 0. })))
     files;
   Jsverif.Smt.Solver.close solver;
   R.summary stdout !rs;

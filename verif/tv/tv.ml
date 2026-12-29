@@ -142,13 +142,14 @@ let loop_comps (fs : E.fs) (rem : S.t) =
   @ [ ("lost", fs.lost); ("mon_err", fs.mon_err); ("char_ok", fs.char_ok); ("char_bad_stop", fs.char_bad_stop); ("stuff_err", fs.stuff_err); ("last_rx", fs.last_rx); ("run_sym", fs.run_sym) ]
   @ (match fs.run_bit with Some b -> [ ("run_bit", b) ] | None -> [])
   @ (match fs.nrzi with Some b -> [ ("nrzi", b) ] | None -> [])
+  @ (match fs.bsh with Some b -> [ ("bsh", b) ] | None -> [])
   @ (match fs.chars with Some (_, par) -> [ ("par", par) ] | None -> [])
   @ List.concat (List.mapi (fun i (c : E.crc) -> pieces (Printf.sprintf "crc%d" i) c.c_reg) fs.crcs)
 
 (* what must be the same at every arrival *)
 let loop_shape (fs : E.fs) =
   ( (fs.lkey, fs.lsb, fs.ours, fs.arb, fs.mon, fs.readback, fs.initiator),
-    (fs.stuff, fs.char_cfg, Option.map fst fs.chars, fs.run_bit <> None, fs.nrzi <> None),
+    (fs.stuff, fs.char_cfg, Option.map fst fs.chars, fs.run_bit <> None, fs.nrzi <> None, fs.bsh <> None),
     List.map (fun (c : E.crc) -> (c.c_width, c.c_poly)) fs.crcs )
 
 let loop_sym cid name width = S.var (Printf.sprintf "L%d.%s" cid name) width
@@ -166,7 +167,7 @@ let loop_gen cid (lp : lp) =
     { fs0 with
       lost = g "lost" fs0.lost; mon_err = g "mon_err" fs0.mon_err; char_ok = g "char_ok" fs0.char_ok; char_bad_stop = g "char_bad_stop" fs0.char_bad_stop;
       stuff_err = g "stuff_err" fs0.stuff_err; last_rx = g "last_rx" fs0.last_rx; run_sym = g "run_sym" fs0.run_sym;
-      run_bit = Option.map (g "run_bit") fs0.run_bit; nrzi = Option.map (g "nrzi") fs0.nrzi;
+      run_bit = Option.map (g "run_bit") fs0.run_bit; nrzi = Option.map (g "nrzi") fs0.nrzi; bsh = Option.map (g "bsh") fs0.bsh;
       chars = Option.map (fun (n, par) -> (n, g "par" par)) fs0.chars;
       crcs = List.mapi (fun i (c : E.crc) -> { c with c_reg = g (Printf.sprintf "crc%d" i) c.c_reg }) fs0.crcs }
   in
@@ -202,10 +203,15 @@ type result = {
   reports : R.t list;
 }
 
+let trace = Sys.getenv_opt "JS_TV_TRACE" = Some "1"
+
 let loc_names = List.init 8 (fun i -> Printf.sprintf "r%d" i) @ [ "Z"; "C"; "N"; "P" ]
 
 let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : Cert.t) (inst : instance) : R.t list =
   let t0 = Unix.gettimeofday () in
+  (* JS_TV_DEADLINE: seconds for the explorations (both sides); past it
+     they end their paths as bounded, so a run still gives a verdict *)
+  (match Sys.getenv_opt "JS_TV_DEADLINE" with Some d -> E.deadline := t0 +. float_of_string d | None -> ());
   let p = inst.process in
   let lines = lines_of p and chans = chans_of p in
   (idle_only :=
@@ -301,6 +307,21 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
   let home w = List.assoc_opt w cert.homes in
   let handler_addrs = List.map snd cert.handlers and state_addrs = List.map snd cert.states @ List.map snd cert.entries in
   let cert = if Sys.getenv_opt "JS_TV_LOOPS" = Some "0" then { cert with Cert.loops = [] } else cert in
+  (* software hunts: kept where the IR hunts that pattern on that line *)
+  let cert =
+    let hunts = ref [] in
+    Jscompile.Target.process_nodes p (function
+      | Receive (l, Some h, _) -> (
+          match E.const_int h.pattern with
+          | Some pat ->
+              let w = h.pattern.width in
+              let rev v = List.fold_left (fun a i -> if v land (1 lsl i) <> 0 then a lor (1 lsl (w - 1 - i)) else a) 0 (List.init w Fun.id) in
+              hunts := (!E.line_alias (E.Names.line_key l), w, if l.bit_order = Lsb_first then rev pat else pat) :: !hunts
+          | None -> ())
+      | _ -> ());
+    let port_key pt = match List.assoc_opt pt cert.ports with Some k -> !E.line_alias k | None -> "" in
+    { cert with shunts = List.filter (fun (_, (_, pt, w, wire)) -> List.mem (port_key pt, w, wire) !hunts) cert.shunts }
+  in
   (* the ISA stops at every cut address: entries, states, handlers and loop heads *)
   let cut_addrs = List.map snd cert.entries @ List.map snd cert.states @ List.map snd cert.handlers @ List.map (fun (_, (a, _)) -> a) cert.loops |> List.sort_uniq compare in
   (* the IR cut of a machine-state kont *)
@@ -383,7 +404,9 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
     { E.default_oracle with
       underrun = (fun id -> not (List.mem id outc_chans));
       on_state = (fun st k -> let a = addrs_of c.tx k in a <> [] && not (st.evs = [] && List.exists (fun x -> List.mem x (self_addrs c)) a));
-      loop = (fun _ n -> match loop_of c.tx n with (_, true) :: _ -> `Body | (_, false) :: _ -> `Head | [] -> `No) }
+      loop = (fun _ n -> match loop_of c.tx n with (_, true) :: _ -> `Body | (_, false) :: _ -> `Head | [] -> `No);
+      merge = Sys.getenv_opt "JS_TV_IR_MERGE" <> Some "0";
+      bitrun = (fun n -> match Jscompile.Barrel_cert.index_q n tx_nodes.(c.tx) with Some k -> List.assoc_opt (c.tx, k) cert.bitruns | None -> None) }
   in
   (* pins rest when a transaction ends, however it ends (proto.mli,
      Pins; the reference's rest_all): a pin a [drive] moves that is no
@@ -400,6 +423,7 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
   in
   let at_end (pa : E.path) = match pa.p_fin with E.Done | E.Failed _ -> { pa with p_evs = pa.p_evs @ rest_drives } | _ -> pa in
   let ir_paths_of (c : ircut) =
+    E.forks := 0;
     let st = E.init ~fuel:3000 p in
     match c.lp with
     | None -> List.map at_end (E.run_from (oracle c) st c.kont)
@@ -410,7 +434,9 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
   in
   let rec explore_ir ?(again = false) (c : ircut) =
     if again || not (Hashtbl.mem ir_paths c.cid) then (
+      let t1 = Unix.gettimeofday () in
       let paths = ir_paths_of c in
+      if trace then Printf.eprintf "tv: IR cut %d %s: %d paths, %.1fs\n%!" c.cid c.label (List.length paths) (Unix.gettimeofday () -. t1);
       Hashtbl.replace ir_paths c.cid paths;
       List.iter (fun (pa : E.path) -> match target_of c.tx pa.p_fin with Some tc -> explore_ir tc | None -> ()) paths)
   in
@@ -713,7 +739,9 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
     match Hashtbl.find_opt isa_paths k with
     | Some ps -> ps
     | None ->
+        let t1 = Unix.gettimeofday () in
         let ps = X.explore (env c) (start_state c) in
+        if trace then Printf.eprintf "tv: ISA cut %s@%d: %d paths, %.1fs\n%!" c.ir.label c.addr (List.length ps) (Unix.gettimeofday () -. t1);
         Hashtbl.replace isa_paths k ps;
         ps
   in
@@ -758,6 +786,8 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
       (Option.value ~default:[] (Hashtbl.find_opt ir_paths c.ir.cid))
   in
   let refine_lrel c (pa : X.path) (tc : ircut) cands =
+    (* past the deadline: no relations (sound: fewer facts assumed) *)
+    if Unix.gettimeofday () > !E.deadline then [] else
     let sub = rel_subst (rels c.ir) in
     List.fold_left
       (fun cands (pc, comps) ->
@@ -833,6 +863,7 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
       handler_cuts
   done;
   (* ---- obligations ---- *)
+  if trace then Printf.eprintf "tv: %d cuts, Houdini done at %.1fs\n%!" (List.length !cuts) (Unix.gettimeofday () -. t0);
   let reports = ref [] in
   let nq = ref 0 and npairs = ref 0 and bounded = ref [] and unsup = ref [] and refuted = ref [] in
   let mask_entry ch e = (* the bits of entry [e] the channel has *)
@@ -870,7 +901,10 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
               (* an ~on taken (the machine's start found its condition
                  true): the handler's own cut checks what follows *)
               let skip = skip || match xp.fin with X.At a -> List.mem a handler_addrs && not (List.mem a state_addrs) | _ -> false in
-              if (not skip) && prefix xd (decisions ie) && more () then (
+              (* the obligations' own deadline (15% after the explorations'): the pairs left are bounded *)
+              let late = (not skip) && Unix.gettimeofday () > t0 +. ((!E.deadline -. t0) *. 1.15) in
+              if late then bounded := Printf.sprintf "%s@%d obligations past the deadline" c.ir.label c.addr :: !bounded;
+              if (not skip) && (not late) && prefix xd (decisions ie) && more () then (
                 incr npairs;
                 (* the obligation; None: the shapes differ *)
                 let why = ref "" in
