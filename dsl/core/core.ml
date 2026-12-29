@@ -1,0 +1,206 @@
+(* The core: what a protocol program is (docs/arch.md section 2). Types
+   here; the semantics is executable and has one definition each:
+
+   - expressions: [Core_eval.Make (C : Comb.S)]: 16-bit words, the ALU's
+     operators (hw/src/bisa_sem.ml's), used over Bits by the interpreter,
+     over Smt_comb by the validator;
+   - a port (one pin under a coder): [Port_spec.Make (C)], the timed port's
+     contract (hw/src/tport.ml sections 2-3) as a pure next-state function:
+     the item queue, the timer (a, b, tick), the clock in / out, the coder
+     step ([Linecoder.Step], hw/coder), the flags, the pin. The RTL port
+     is proved to refine it (formal); the interpreter steps it over Bits;
+   - a condition entry: [Cond_spec.Make (C)] (hw/src/cond.ml's contract);
+   - a thread (the statements below) and the chip (threads, ports, conds,
+     channels, host): [Core_interp], cycle by cycle;
+   - the timing freedom the target has: [Window] (this file, below): the
+     one definition the interpreter (it takes the earliest point), the
+     certifying validator (it proves the target lands inside) and the e2e
+     comparator (it checks the RTL's pins against it) all use.
+
+   ==== Semantics ====
+
+   Time is in chip cycles (60 MHz). Each thread runs its statements in
+   ZERO time, except the blocking ones, which end in the cycle their event
+   happens: Put on a port whose queue is full, Get with no result, Wait,
+   Pop on an empty / Push on a full channel, Config on a busy port. [now]
+   is the cycle the last blocking statement ended.
+
+   Pins change only through ports, and are seen only through ports and
+   condition entries, with the chip's fixed pin delays (Port_spec: an
+   event in cycle c is on the pad at c + 1; a read in cycle r sees the pad
+   at r - 2). A port is a queue of items (one running, one queued) on one
+   pin under its coder (Config). Each item starts:
+   - [queue]: at the end of the item before it, if that one has not ended
+     when this one is put. An item queued behind a repeating read word
+     with an [until] end starts at that end (the gated-segment rule).
+   - from idle: at the window [now + 2, +inf) (Window.start); exactly at
+     t with [Put ... (Some t)]; or at the coder's start event ([start_on]
+     edge, [hunt] pattern) after it.
+   - on a [Clock_out] line, an item that comes after the one before it
+     ended (not [last]) pauses the clock: it starts in
+     [end, end + stretch] (Window.paused); [stretch = None] is unbounded.
+     On any other line that is an underrun (flag under), unless [last].
+   A Word ends after its n bits (and the constant cells its code adds); a
+   repeating Word ([rep]) at its [until] end or when something is queued;
+   a Seg after [len] cycles ([len = 0]: when the next item starts; its
+   level holds). A read Word's bits are the port's result; Get takes
+   results in order; one not taken before the next is deposited is an
+   overrun (flag over; the new one is dropped). Port flags: under, over,
+   mis (readback, or a code violation), lost (arbitration lost: the word
+   goes on as a read, the queued item is dropped), late (an [At] the port
+   could not meet). End does not reset ports: their last levels hold.
+
+   Condition entries are configured with the program (like code): two
+   sources (pin, another entry, a soft flag) and their previous values
+   through a LUT, then a mode (plain, held for t cycles, count, count to
+   n). [Fired c] is its rise, sticky until [Abort (Cond c)]; [Level c] its
+   value.
+
+   Wait blocks until one of its events holds; a deadline ends it on the
+   timeout path: [Within d] is the window [now + d, +inf), [At_t r] the
+   exact cycle in r (mod 2^16). On arms preemption (at most the package's
+   [on_entries]; [On []] disarms): when an armed event happens, the entry
+   disarms, the running statement is cut off in that cycle (items already
+   put stay, unless the handler aborts them; a result already deposited
+   stays for the handler's Get) and control goes to the label. Goto is the
+   only loop; each loop passes a blocking statement. End ends the
+   transaction (Done, or Fail e).
+
+   Time values are 16 bits, mod 2^16 ([Stamp], [At_t]). [Stamp r] is a
+   cycle >= now (a window: the target takes its own; what is timed from
+   it with [At_t] is exact). Exact times of edges the chip sees come from
+   a port in [Edges] timing: its results are the edges' cycles.
+
+   What is NOT in the semantics: costs, slots, registers, ISA, which port
+   a pin uses. The target's only freedom is the windows (Window); the
+   validator proves the compiled program lands inside them. *)
+
+type level = Low | High | Released
+type edge = Rise | Fall | Both
+
+type reg = { r_name : string; r_id : int; r_width : int (* 1..16 *); r_kind : [ `Var | `Param | `Result | `Flag ] (* Flag: 1 bit, also a cond source *) }
+type chan = { c_name : string; c_id : int; to_host : bool; depth : int (* 16-bit words *) }
+type pin = { p_name : string; p_id : int }
+type table = { t_name : string; t_id : int; t_len : int; t_init : int array option }
+
+(* ---- condition entries ---- *)
+type src = Spin of pin | Sentry of int | Sflag of reg
+type cmode = Plain | Held of int (* cycles high before it is *) | Count (* rises counted *) | Count_to of int
+type cond = { k : int; a : src; b : src option; lut : int (* 16 bits over b' b a' a *); mode : cmode }
+
+type event =
+  | Fired of cond (* its rise (sticky) *)
+  | Level of cond (* it is high *)
+  | Taken of pin (* the port took the queued item: there is room *)
+  | Result of pin (* the port holds a result *)
+  | Flag of pin (* a sticky port flag is set *)
+  | Data of chan
+  | Room of chan
+
+(* ---- expressions: 16-bit words ---- *)
+type op2 = Add | Sub | And | Or | Xor | Andn | Shl | Shr | Eq | Ne | Ltu | Geu
+
+type expr =
+  | K of int
+  | R of reg
+  | Op of op2 * expr * expr
+  | Ext of expr * int * int (* value, lsb, length *)
+  | Par of expr (* xor of the bits *)
+  | Rev of expr * int (* the low n bits reversed *)
+  | Idx of table * expr
+  | Pin of pin (* its level as a port reads it *)
+  | Ev of event (* an event's level now *)
+
+(* ---- the coder: a port's configuration ---- *)
+type timing =
+  | Rate of { a : expr; b : expr } (* a bit: change, read a later, the next change b later *)
+  | Clock_in of { clock : pin; sample : edge; hold : int (* the change comes hold after the other edge *) }
+  | Clock_out of { clock : pin; a : int; b : int; cpol : bool; cpha : bool; od_clock : bool; stretch : int option (* the most a pause may add; None: any *) }
+  | Edges of edge (* no items: each selected edge's cycle is a result *)
+
+type coder = {
+  timing : timing;
+  code : Linecoder.t; (* the bits' cells and back (hw/coder): nrz, manchester, usb, can, ... *)
+  od : bool;
+  idle : level;
+  msb : bool; (* words go MSB first *)
+  start_on : edge option; (* a read word (and each repeat) from idle starts at this edge *)
+  resync : edge option; (* these edges re-time the bit *)
+  hunt : bool; (* a read word from idle first finds its own value *)
+  read_from : pin option; (* reads sample this pin (a tx / rx pair in lockstep) *)
+  until : cond option; (* a repeating read word ends when the entry is high *)
+  lanes : pin list; (* [] or 3 more pins: 4 bits a cell *)
+}
+
+(* ---- port items ---- *)
+type item =
+  | Word of {
+      v : expr; (* sent; a hunting read word's pattern *)
+      n : expr; (* 1..16 bits *)
+      drive : bool;
+      read : bool;
+      check : [ `No | `Mon | `Arb ];
+      rep : bool;
+      last : bool; (* the port may go idle after it *)
+      raw : bool; (* cells, not bits: the code is bypassed (flags, violations) *)
+    }
+  | Seg of { level : [ `Low | `High | `Released | `Follow of cond ]; len : expr (* 0: until the next item *) }
+
+type time = At_t of reg | Within of int
+type label = string
+
+type stmt =
+  | Set of reg * expr
+  | Store of table * expr * expr
+  | Crc of reg * crc * expr * int (* reg := the CRC step over the low n bits *)
+  | If of expr * stmt list * stmt list
+  | Goto of label
+  | Config of pin * coder (* blocks while the port is busy *)
+  | Put of pin * item * reg option (* Some t: starts exactly at t *)
+  | Get of pin * reg * int (* the oldest result, an n-bit read *)
+  | Abort of [ `Port of pin | `Cond of cond ] (* a port: drops its items, result and flags *)
+  | Wait of (event * label option) list * (time * label option) option
+  | On of (event * label) list
+  | Push of chan * expr
+  | Pop of chan * reg
+  | Stamp of reg (* a cycle >= now *)
+  | End of int option
+
+and crc = { width : int; poly : int; lsb : bool }
+
+type block = { name : label; body : stmt list }
+type transaction = { tr_name : string; blocks : block list (* the first is the entry *) }
+
+type process = {
+  pr_name : string;
+  regs : reg list;
+  chans : chan list;
+  pins : (pin * [ `In | `Out | `Od | `Io ]) list;
+  conds : cond list;
+  tables : table list;
+  transactions : transaction list;
+}
+
+let version = 1
+
+(* ==== Window: the target's timing freedom (the one definition) ==== *)
+module Window = struct
+  (* where an item put at [now] on an idle port may start: [now + lat, +inf) *)
+  let start_lat = 2
+  let start ~now = (now + start_lat, max_int)
+
+  (* a paused clock's next item, the one before ended at [fin] *)
+  let paused ~fin ~stretch = (fin, match stretch with None -> max_int | Some m -> fin + m)
+
+  (* a deadline [Within d] *)
+  let within ~now d = (now + d, max_int)
+  let inside (lo, hi) t = lo <= t && t <= hi
+
+  (* the e2e check of a clock we drive: each interval of the RTL [got]
+     against the reference [want] may only stretch, by at most [stretch]
+     ([edge] cycles of slack either way); the stretch is returned *)
+  let interval ~edge ~stretch ~want ~got =
+    let s = got - want in
+    if s < -edge then Error (Printf.sprintf "interval %d < %d" got want)
+    else match stretch with Some m when s > m + edge -> Error (Printf.sprintf "stretch %d > %d" s m) | _ -> Ok (max 0 s)
+end

@@ -1,0 +1,6 @@
+; The core (docs/arch.md section 2): types (core.ml), the executable
+; semantics (core_eval, port_spec, cond_spec, core_interp) and the
+; protocol library (lib.ml).
+(library
+ (name jscore)
+ (libraries hardcaml chip_pkg linecoder))
