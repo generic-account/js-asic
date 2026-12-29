@@ -74,7 +74,7 @@ let chans_of (p : Ir.process) =
 (* the chip slot table: thread t gets [k] entries. The timing models
    (Barrel_model.slot_gap) count a thread at its evenly spaced part, m =
    Barrel_model.even_slots k entries 8 / m apart (H6: {0, 1} is a gap of 8
-   under the interlock, not 4); so each thread first gets m entries exactly
+   after an op of separation 3, not 4); so each thread first gets m entries exactly
    8 / m apart (largest m first: a buddy placement, which always fits when
    the counts add up to 8 or less), then its other k - m entries anywhere
    free, each as far as it can be from the thread's others. *)
@@ -208,8 +208,8 @@ let first_item (o : B.op) = match o with Out _ | In _ | At _ | Drv _ | Outc _ | 
 (* The cycles from go's slot-0 cycle (cycle 0 of the slot table) to the
    first item's reaching its port, from [pc], for a thread with [k] slots
    whose first slot table entry is [first]: its first op is in X at
-   [first] + 1, each later one at the issue rule of variant A (exact for A
-   at 1, 2, 4, 8 slots; B and C issue sooner: an upper bound), along every
+   [first] + 1, each later one at the issue rule (Barrel_model.issue:
+   exact at 1, 2, 4, 8 slots, an upper bound at others), along every
    path (both ways of a branch, JMP and CALL followed, RET back to the
    CALL (r3-b2), [max_seg] ops at
    most a path; the latest), then the pipe. *)
@@ -246,7 +246,7 @@ let ready_cycles ?(first = 0) (prog : B.op array) pc k =
           | _ -> walk ~ret (pc + 1) st (n + 1))
   (* /r3-b2 *)
   in
-  walk pc (R.issue_start R.A k) 0;
+  walk pc (R.issue_start k) 0;
   !best + R.pipe
 
 let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy list) =

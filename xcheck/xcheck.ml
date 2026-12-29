@@ -4,7 +4,7 @@
    only through the IR.
 
    On the real machine (tport, one port per pin, the hunt and clock-out
-   in the port, the selected issue variant: Barrel_model.real, what the
+   in the port, the RTL's issue rule: Barrel_model.real, what the
    compiler's Barrel_time simulates) the checker's estimate must be an
    upper bound of the compiler's, as compile/test requires of the engine
    target:
@@ -130,9 +130,7 @@ let () =
         cis ir.instances)
     All_boards.all;
   if table then (
-    Printf.printf "Variant %s%s\n\n"
-      (match M.variant with A -> "A" | B -> "B" | C -> "C")
-      (match M.variant with A -> "" | B | C -> " (the checker costs each op at the rule's worst separation, 3)");
+    print_endline "Issue rule C (the checker costs each op at the rule's worst separation, 3)\n";
     print_endline "| board | instance | slots | tightest check (cycles to spare at those slots) | barrel | top speed it fits |";
     print_endline "|---|---|---|---|---|---|";
     List.iter

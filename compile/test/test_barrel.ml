@@ -853,8 +853,9 @@ let () =
   alone_is "uart" "receiver" (Some 1);
   alone_is "dshot" "esc_driver#1" (Some 1);
   (* the bit subroutine's call and the work between two calls (a byte's
-     store, the next call): an overrun of the 1-bit reads at any count *)
-  alone_is "usb_ls" "usb_device" None;
+     store, the next call): 4 slots (under the deleted interlock A, an
+     overrun of the 1-bit reads at any count) *)
+  alone_is "usb_ls" "usb_device" (Some 4);
   (* the decision point after spi's command byte: the receive split
      decides after the first 3 bits (r3-b1: a 1-bit keep word blocks the
      item behind it, tport) *)
@@ -1105,7 +1106,9 @@ let () =
   (* no spare slots for a thread with port items and a delay from an op's
      issue (dshot's frame gap, ADDT now+: sized for its own count) *)
   let db = Barrel_image.build ~board:"dshot" (image "dshot" []) ~copies:[] in
-  let dneed = List.filter_map (fun (i : Barrel.inst) -> if i.board = "dshot" then i.alone_a else None) insts in
+  let dneed =
+    List.filter_map (fun (i : Barrel.inst) -> if i.board = "dshot" then (match i.slots_a with Some s -> Some s | None -> i.alone_a) else None) insts
+  in
   let dgot = List.map (fun (t : Js_asic.Bhost.thread) -> t.t_slots) db.image.threads in
   check
     (Printf.sprintf "dshot: no spare slots (need %s, got %s)" (String.concat "," (List.map string_of_int dneed)) (String.concat "," (List.map string_of_int dgot)))

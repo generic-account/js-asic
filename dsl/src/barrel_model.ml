@@ -6,12 +6,11 @@
 
    The machine (docs/barrel-rtl.md, hw/src/tport.ml section 3):
    - 8 threads share a 4-stage pipeline through an 8-entry slot table,
-     with the issue rule of BARREL_VARIANT (A, the default: the
-     interlock; B: a scoreboard; C: B with forwarding; [separation]
-     below). The compiler applies the rule op by op to its code; this
-     model has op counts only and costs each op at the rule's worst
-     separation ([issue_gap]: A one op every max 4 (ceil (8 / k)) cycles
-     at k slots, B and C every 3 rounded up to the slots). An op's effect
+     with the issue rule of the RTL (a scoreboard with forwarding:
+     [separation] below; the round-3 variant C, the only one since round
+     4). The compiler applies the rule op by op to its code; this model
+     has op counts only and costs each op at the rule's worst separation
+     ([issue_gap]: every 3 cycles rounded up to the slots). An op's effect
      reaches its port [pipe] = 4 cycles after it issues.
    - One timed port per pin. Its shift register holds the current item
      (a word of 1..16 bits, or a segment) and one item ahead. An item
@@ -25,7 +24,7 @@
      except on a line we clock ourselves: there the clock waits (a pause).
    - The ISA study (bisa.ml section 2; compile/barrel_time.ml) assumed
      instead 32-bit bit FIFOs each way. [study] uses those FIFOs with
-     the selected issue variant for comparison with the compiler.
+     the same issue rule for comparison with the compiler.
 
    Costs: the ops a program issues per port word, worked out from the IR
    with the lowering's table (docs/studies/barrel-isa-ab.md section 5): a
@@ -46,14 +45,9 @@ let sum f l = List.fold_left (fun s x -> s + f x) 0 l
 (* ---------------- The machine ---------------- *)
 
 type port = Tport | Fifo of int (* the study's bit FIFOs, this many bits *)
-type variant = A | B | C
-let variant = match Sys.getenv_opt "BARREL_VARIANT" with
-  | None | Some "A" -> A | Some "B" -> B | Some "C" -> C
-  | _ -> invalid_arg "BARREL_VARIANT must be A, B or C"
-
-type model = { port : port; variant : variant }
-let real = { port = Tport; variant }
-let study = { port = Fifo 32; variant }
+type model = { port : port }
+let real = { port = Tport }
+let study = { port = Fifo 32 }
 
 (* The issue rule (hw/src/barrel.ml's Hz; docs/barrel-rtl.md "Slots and
    hazards"), shared with the compiler's timing (compile/barrel_time.ml),
@@ -73,46 +67,40 @@ let plain = { reads = 0; writes = 0; late = false; port_op = false; port_user = 
 let any = { reads = 0xFF; writes = 0xFF; late = true; port_op = true; port_user = true; control = true }
 
 (* the fewest cycles from the issue of op [j] to that of a later op [i]
-   of the same thread (A: the interlock; B/C: the D-stage check) *)
-let separation variant (j : facts) (i : facts) =
-  match variant with
-  | A -> 4
-  | B | C ->
-      let raw = j.writes land i.reads <> 0 in
-      List.fold_left max 1
-        [ (if j.control then 3 else 1);
-          (if not raw then 1 else match variant with C when not j.late -> 1 | C -> 2 | _ -> 3);
-          (if j.port_op && i.port_user then 2 else 1) ]
+   of the same thread (the D-stage check) *)
+let separation (j : facts) (i : facts) =
+  let raw = j.writes land i.reads <> 0 in
+  List.fold_left max 1
+    [ (if j.control then 3 else 1);
+      (if not raw then 1 else if j.late then 2 else 1);
+      (if j.port_op && i.port_user then 2 else 1) ]
 
 (* the worst separation after any op *)
-let worst_separation variant = separation variant any any
+let worst_separation = separation any any
 
 (* A thread with k slots is counted at its evenly spaced part: the
    largest power of two m <= k, one slot every 8 / m cycles (H6: k = 3
    slots can't be evenly spaced in 8, and its worst gap is not 8/3; the
    rest of its slots only make it earlier). The image's slot table
    (compile/barrel_image.ml) gives every thread m entries exactly 8 / m
-   apart, so this is a bound of the real table: exact for k = 1, 2, 4, 8.
-   A issues at most every 4 cycles. *)
+   apart, so this is a bound of the real table: exact for k = 1, 2, 4, 8. *)
 let even_slots k =
   if k < 1 || k > 8 then invalid_arg "slot count";
   if k >= 8 then 8 else if k >= 4 then 4 else if k >= 2 then 2 else 1
 
-let slot_gap variant k =
-  let g = 8 / even_slots k in
-  match variant with A -> max 4 g | B | C -> g
+let slot_gap k = 8 / even_slots k
 
 (* The issue cycles of a thread's ops, one after the other: each at its
    thread's first slot (every [g] cycles from [base]) at or after the
    previous op's + 1 and every older op's + its separation. Starts as if
    an op had issued at 0. *)
-type issue = { rule : variant; g : int; mutable base : int; mutable last : (int * facts) list (* newest first *) }
+type issue = { g : int; mutable base : int; mutable last : (int * facts) list (* newest first *) }
 
-let issue_start variant k = { rule = variant; g = slot_gap variant k; base = 0; last = [ (0, plain) ] }
+let issue_start k = { g = slot_gap k; base = 0; last = [ (0, plain) ] }
 let issue_now st = match st.last with (t, _) :: _ -> t | [] -> 0
 
 let issue st f =
-  let lower = List.fold_left (fun m (t, j) -> max m (t + separation st.rule j f)) (issue_now st + 1) st.last in
+  let lower = List.fold_left (fun m (t, j) -> max m (t + separation j f)) (issue_now st + 1) st.last in
   let t = st.base + ((lower - st.base + st.g - 1) / st.g * st.g) in
   st.last <- (t, f) :: (match st.last with a :: b :: _ -> [ a; b ] | l -> l);
   t
@@ -127,21 +115,21 @@ let issue_wait st t =
   | _ -> ()
 
 (* the cycles a pass of a loop body takes in steady state *)
-let pass_cycles variant k body =
+let pass_cycles k body =
   if body = [] then 0
   else
-    let st = issue_start variant k in
+    let st = issue_start k in
     List.iter (fun f -> ignore (issue st f)) body;
     let t1 = issue_now st in
     List.iter (fun f -> ignore (issue st f)) body;
     issue_now st - t1
 
 (* The checker has op counts, not ops: each op is costed at the worst
-   separation (A 4, B and C 3), rounded up to the thread's slots: an upper
-   bound of the rule for any code. *)
-let issue_gap variant k =
-  let g = slot_gap variant k in
-  let w = worst_separation variant in
+   separation (3), rounded up to the thread's slots: an upper bound of the
+   rule for any code. *)
+let issue_gap k =
+  let g = slot_gap k in
+  let w = worst_separation in
   (w + g - 1) / g * g
 
 let pipe = 4
@@ -171,12 +159,12 @@ let in_ticks u c = max 1 ((c + (u / 2)) / u)
 let phase_cycles phases c = match tick_for phases with Some (_, u) -> u * in_ticks u c | None -> c
 let sync = 3 (* an IN's data is seen this long after the bit's read: the compiler's figure *)
 let fifo_start = 16 (* study: a send starts once its FIFO holds this many bits *)
-let gap m k = issue_gap m.variant k
+let gap (_ : model) k = issue_gap k
 
 (* the fewest slots at which a thread issues as fast as at 8: more do
-   not help (A 2, B and C 3) *)
+   not help (8: the worst separation, 3, rounds up to 4 at fewer) *)
 let best_slots =
-  let rec first k = if issue_gap variant k = issue_gap variant 8 then k else first (k + 1) in
+  let rec first k = if issue_gap k = issue_gap 8 then k else first (k + 1) in
   first 1
 let top_gap m = gap m 8
 
@@ -2325,5 +2313,5 @@ let slots_for ~ops ~room =
   if ops <= 0 then None
   else
     let g = room / ops in
-    let rec first k = if k > 8 then None else if issue_gap variant k <= g then Some k else first (k + 1) in
+    let rec first k = if k > 8 then None else if issue_gap k <= g then Some k else first (k + 1) in
     first 1

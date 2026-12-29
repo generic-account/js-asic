@@ -85,7 +85,7 @@ let barrel_cases () =
   barrel_error "barrel: a decision too fast" (fun () -> answer 10);
   barrel_ok "barrel: the same decision, slower line" (fun () -> answer 200);
   (* a receive's word read after the next one is deposited: work between the reads *)
-  let heavy = (long +: long) ==: (long ^: (long +: long)) in
+  let heavy = ((long +: long) ^: long) ==: (long ^: ((long +: long) +: long)) in
   let reader c = proc "reader" [ receive (period 6) [ field a16; branch c []; field b16; field c16 ] ] in
   barrel_error "barrel: a receive read too late" (fun () -> reader heavy);
   barrel_ok "barrel: the same, a light test" (fun () -> reader (w ==: p));

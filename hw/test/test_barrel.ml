@@ -234,10 +234,7 @@ let%expect_test "a thread owning all 8 slots" =
   slots t (List.init 8 ~f:(fun _ -> 0));
   start t 0 0;
   ignore (wait_done t 0 : int);
-  (* B waits one extra cycle for the first ADD (LDI two slots
-     earlier), then two extra cycles on each of seven RAW edges. *)
-  let delta = match Engine.variant with A -> 36 | B -> 24 | C -> 9 in
-  [%test_result: int list] (mem t 0 6) ~expect:[16;21;37;16;16;delta];
+  [%test_result: int list] (mem t 0 6) ~expect:[16;21;37;16;16;9];
   [%expect {| |}]
 ;;
 
@@ -784,7 +781,7 @@ let%expect_test "issue timing follows the slot rule for any table" =
       let rec next c last n =
         if n = 0
         then last
-        else if c - last >= (match Engine.variant with A -> 4 | B | C -> 1) && List.mem owned (c % 8) ~equal:Int.equal
+        else if c - last >= 1 && List.mem owned (c % 8) ~equal:Int.equal
         then next (c + 1) c (n - 1)
         else next (c + 1) last n
       in
@@ -801,11 +798,10 @@ let%expect_test "issue timing follows the slot rule for any table" =
    from barrel.ml's Hz. A probe records every instruction that reaches X
    (its thread, PC, cycle); the model predicts each issue (F = X - 2) from
    the ones before and the thread's slots:
-     A    the next owned slot >= the previous issue + 4;
-     B/C  the next owned slot >= the previous issue + 1 and >= issue(j) +
-          sep(j, i) for each older j: 3 after a control op; a read of a
-          word j writes: B 3, C 2 if j's result is late (LD, LDX, POP,
-          CRC) else 1; a port user after a port op: 2. *)
+     the next owned slot >= the previous issue + 1 and >= issue(j) +
+     sep(j, i) for each older j: 3 after a control op; a read of a word j
+     writes: 2 if j's result is late (LD, LDX, POP, CRC) else 1; a port
+     user after a port op: 2. *)
 
 type fact =
   { src : int list
@@ -826,12 +822,7 @@ let sep (j : fact) (i : fact) =
     ~f:Int.max
     [ 1
     ; (if j.ctrl then 3 else 1)
-    ; (if raw
-       then (
-         match Engine.variant with
-         | A | B -> 3
-         | C -> if j.late then 2 else 1)
-       else 1)
+    ; (if raw then if j.late then 2 else 1 else 1)
     ; (if j.port_op && i.port_user then 2 else 1)
     ]
 ;;
@@ -845,14 +836,11 @@ let predict ~owned (seq : fact list) first =
   let iss = Array.create ~len:(Array.length a) first in
   for i = 1 to Array.length a - 1 do
     let lower =
-      match Engine.variant with
-      | A -> iss.(i - 1) + 4
-      | B | C ->
-        let m = ref (iss.(i - 1) + 1) in
-        for j = Int.max 0 (i - 3) to i - 1 do
-          m := Int.max !m (iss.(j) + sep a.(j) a.(i))
-        done;
-        !m
+      let m = ref (iss.(i - 1) + 1) in
+      for j = Int.max 0 (i - 3) to i - 1 do
+        m := Int.max !m (iss.(j) + sep a.(j) a.(i))
+      done;
+      !m
     in
     iss.(i) <- slot lower
   done;
@@ -983,7 +971,7 @@ let rand_prog rng ~org ~len =
 ;;
 
 (* 1..4 threads with random programs and a random slot table: the pages
-   afterwards (the same for A, B and C) and every issue against [predict] *)
+   afterwards and every issue against [predict] *)
 let scenario seed =
   let rng = Random.State.make [| seed |] in
   let k = 1 + Random.State.int rng 4 in
@@ -1024,7 +1012,7 @@ let scenario seed =
   k, !n, !bad, pages
 ;;
 
-let%expect_test "random programs: the same results on A, B, C; every issue as the rule" =
+let%expect_test "random programs: the same results; every issue as the rule" =
   let issues = ref 0 in
   let seeds = Option.value_map (Stdlib.Sys.getenv_opt "BARREL_SEEDS") ~default:12 ~f:Int.of_string in
   for seed = 1 to seeds do
@@ -1066,40 +1054,32 @@ let gaps ?(owned = List.init 8 ~f:Fn.id) prog =
   List.drop_last_exn (d cs)
 ;;
 
-let v a b c =
-  match Engine.variant with
-  | A -> a
-  | B -> b
-  | C -> c
-;;
-
-let%expect_test "8 slots: independent code issues every cycle (B, C); dependent code stalls exactly" =
+let%expect_test "8 slots: independent code issues every cycle; dependent code stalls exactly" =
   let check name prog want = [%test_result: int list] ~message:name (gaps prog) ~expect:want in
   let rep n x = List.init n ~f:(fun _ -> x) in
-  check "independent LDI" (List.init 16 ~f:(fun k -> A.ldi (k % 8) k)) (rep 15 (v 4 1 1));
-  check "independent ALU" (List.init 12 ~f:(fun k -> A.addi (k % 4) (4 + (k % 4)) 1)) (rep 11 (v 4 1 1));
-  check "RAW chain" (rep 8 (A.add 1 1 1)) (rep 7 (v 4 3 1));
-  (* B checks W too: one independent op between writer and reader *)
-  check "RAW over one" A.[ ldi 1 5; ldi 2 6; add 3 1 1 ] (v [ 4; 4 ] [ 1; 2 ] [ 1; 1 ]);
-  check "load use" A.[ ld 1 0; addi 2 1 1 ] [ v 4 3 2 ];
-  check "load to store" A.[ ld 1 0; st 1 1 ] [ v 4 3 2 ];
-  check "load over one" A.[ ld 1 0; nop; addi 2 1 1 ] (v [ 4; 4 ] [ 1; 2 ] [ 1; 1 ]);
-  check "CRC chain" A.[ crc 0 4; crc 0 4; crc 0 5 ] (rep 2 (v 4 3 2));
-  check "CRC pair half" A.[ crc ~wide:true 2 4; mov 5 3 ] [ v 4 3 2 ];
-  check "narrow CRC: rd alone" A.[ crc 2 4; mov 5 3 ] [ v 4 1 1 ];
+  check "independent LDI" (List.init 16 ~f:(fun k -> A.ldi (k % 8) k)) (rep 15 1);
+  check "independent ALU" (List.init 12 ~f:(fun k -> A.addi (k % 4) (4 + (k % 4)) 1)) (rep 11 1);
+  check "RAW chain" (rep 8 (A.add 1 1 1)) (rep 7 1);
+  check "RAW over one" A.[ ldi 1 5; ldi 2 6; add 3 1 1 ] [ 1; 1 ];
+  check "load use" A.[ ld 1 0; addi 2 1 1 ] [ 2 ];
+  check "load to store" A.[ ld 1 0; st 1 1 ] [ 2 ];
+  check "load over one" A.[ ld 1 0; nop; addi 2 1 1 ] [ 1; 1 ];
+  check "CRC chain" A.[ crc 0 4; crc 0 4; crc 0 5 ] (rep 2 2);
+  check "CRC pair half" A.[ crc ~wide:true 2 4; mov 5 3 ] [ 2 ];
+  check "narrow CRC: rd alone" A.[ crc 2 4; mov 5 3 ] [ 1 ];
   (* PCFGI's reg field (25:24) and port (22:18) hold no register; OUTC's
      r field is its channel: no RAW on r6 / r7 / r0 *)
-  check "PCFGI reads no register" A.[ ldi 6 1; ldi 7 1; ldi 4 1; pcfgi 16 3 0x55 ] (v [ 4; 4; 4 ] [ 1; 1; 1 ] [ 1; 1; 1 ]);
-  check "PCFG reads its register" A.[ ldi 3 1; pcfg 16 1 3 ] [ v 4 3 1 ];
+  check "PCFGI reads no register" A.[ ldi 6 1; ldi 7 1; ldi 4 1; pcfgi 16 3 0x55 ] [ 1; 1; 1 ];
+  check "PCFG reads its register" A.[ ldi 3 1; pcfg 16 1 3 ] [ 1 ];
   (* an RX word's register is its hunt pattern under mode hs (Bisa 4):
      a RAW like a TX word's *)
-  check "RX OUT reads its register" A.[ ldi 3 1; out ~f:B.rx_flags 16 3 8 ] [ v 4 3 1 ];
-  check "TX OUT reads its register" A.[ ldi 3 1; out 9 3 8 ] [ v 4 3 1 ];
+  check "RX OUT reads its register" A.[ ldi 3 1; out ~f:B.rx_flags 16 3 8 ] [ 1 ];
+  check "TX OUT reads its register" A.[ ldi 3 1; out 9 3 8 ] [ 1 ];
   check "branch untaken, taken" A.[ ldi 1 1; nop; nop; bnei 1 1 "x"; beqi 1 1 "x"; label "x"; nop ]
-    (v [ 4; 4; 4; 4; 4 ] [ 1; 1; 1; 3; 3 ] [ 1; 1; 1; 3; 3 ]);
-  check "ADDT" A.[ addt 5; nop; nop ] (v [ 4; 4 ] [ 3; 1 ] [ 3; 1 ]);
-  check "port op, port user" A.[ pstat 1 3; pstat 2 3; nop; chk 0 ] (v [ 4; 4; 4 ] [ 2; 1; 1 ] [ 2; 1; 1 ]);
-  check "port op, other work" A.[ pstat 1 3; ldi 2 0; chk 0 ] (v [ 4; 4 ] [ 1; 1 ] [ 1; 1 ]);
+    [ 1; 1; 1; 3; 3 ];
+  check "ADDT" A.[ addt 5; nop; nop ] [ 3; 1 ];
+  check "port op, port user" A.[ pstat 1 3; pstat 2 3; nop; chk 0 ] [ 2; 1; 1 ];
+  check "port op, other work" A.[ pstat 1 3; ldi 2 0; chk 0 ] [ 1; 1 ];
   [%expect {| |}]
 ;;
 
@@ -1107,8 +1087,8 @@ let%expect_test "fewer slots: each issue rounds up to the thread's next slot" =
   let g owned prog want = [%test_result: int list] (gaps ~owned prog) ~expect:want in
   g [ 0; 4 ] (List.init 6 ~f:(fun k -> A.ldi k k)) [ 4; 4; 4; 4; 4 ];
   g [ 0; 4 ] (List.init 6 ~f:(fun _ -> A.add 1 1 1)) [ 4; 4; 4; 4; 4 ];
-  g [ 0; 1; 2 ] (List.init 7 ~f:(fun k -> A.ldi k k)) (v [ 8; 8; 8; 8; 8; 8 ] [ 1; 1; 6; 1; 1; 6 ] [ 1; 1; 6; 1; 1; 6 ]);
-  g [ 0; 1; 2 ] (List.init 4 ~f:(fun _ -> A.add 1 1 1)) (v [ 8; 8; 8 ] [ 8; 8; 8 ] [ 1; 1; 6 ]);
+  g [ 0; 1; 2 ] (List.init 7 ~f:(fun k -> A.ldi k k)) [ 1; 1; 6; 1; 1; 6 ];
+  g [ 0; 1; 2 ] (List.init 4 ~f:(fun _ -> A.add 1 1 1)) [ 1; 1; 6 ];
   [%expect {| |}]
 
 (* ---------------- ISA A rev 2 (bisa.ml): encoding and new ops ---------------- *)
