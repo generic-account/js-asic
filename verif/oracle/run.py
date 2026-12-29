@@ -84,7 +84,21 @@ def check_trace(c, path, target):
         if tr.notes.get("rtl_faults"):
             res.info = (res.info + "; " if res.info else "") + "RTL faults: " + tr.notes["rtl_faults"][:160]
     otrace.classify(res.mismatches, c.known + (c.known_rtl if target == "rtl" else ()))
+    if target == "rtl":
+        rtl_residue(res.mismatches, tr.notes.get("rtl_faults"))
     return res
+
+
+def rtl_residue(mismatches, faults=None):
+    """On the RTL, what no known pattern explains: the chip disagrees with
+    the standard where the interpreter (the reference) does not, since the
+    interpreter's run of the same check is all classified. 'RTL known' if
+    the RTL flags itself (a late port: the e2e fails the same way), else
+    'RTL divergence': a finding for the compiler (docs/verification-oracles.md)."""
+    for m in mismatches:
+        if m.cause == "unclassified":
+            # a run that raised is the harness's (open), not the chip's
+            m.cause = "open" if "run failed" in m.what else "RTL known" if faults else "RTL divergence"
 
 
 def run_check(c, opts, target):
@@ -130,6 +144,8 @@ def run_check(c, opts, target):
             results = [otrace.CaseResult(c.protocol, skipped="reverse run raised: " + traceback.format_exc(limit=4).replace("\n", " | "))]
         for r in results:
             otrace.classify(r.mismatches, c.known + (c.known_rtl if target == "rtl" else ()))
+            if target == "rtl":
+                rtl_residue(r.mismatches)
     return c, target, results, time.time() - t0
 
 

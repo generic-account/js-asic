@@ -50,6 +50,15 @@ class Wave:
         listed in `idle` is driven 'z' when its level is 1 (open drain)."""
         idx = cosim.PIN_INDEX
         lv = dict(self.init)
+        if chip.mode == "rtl":
+            # the setup (writes, start) goes over the test host's SPI and
+            # takes some hundred cycles a call: hold the idle levels until
+            # it is done, or the wave's first bits reach a stopped engine
+            ext = ["z"] * 24
+            for p in pins:
+                v = lv.get(p, 1)
+                ext[idx[p]] = "z" if (idle and p in idle and v) else str(v)
+            chip.step("".join(ext), RTL_LEAD)
         ev = sorted(self.ev, key=lambda e: e[0])
         end = (ev[-1][0] / T_PS if ev else 0) + tail_cycles
         i, c, since = 0, 0, 0
@@ -69,6 +78,9 @@ class Wave:
             if poll and since >= poll_every:
                 poll()
                 since = 0
+
+
+RTL_LEAD = 4000  # cycles
 
 
 class NoRtl(Exception):

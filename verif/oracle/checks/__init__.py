@@ -16,7 +16,7 @@ annotation; cause is one of CAUSES. Mismatches that match none are
 
 from dataclasses import dataclass, field
 
-CAUSES = ("our bug", "oracle limitation", "DSL semantics", "test model", "RTL known", "open")
+CAUSES = ("our bug", "oracle limitation", "DSL semantics", "test model", "RTL known", "RTL divergence", "open")
 
 
 @dataclass

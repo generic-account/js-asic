@@ -52,7 +52,10 @@ let dali st =
   done;
   I.start c "controller" "control";
   I.start c "monitor" "listen";
-  T_fanout_pulse.run_fast bn (n * 2_900_000);
+  (* a command at priority 4 takes about 3.04M cycles: 20.3 ms settle, a
+     17-bit forward frame, the gear's 7 ms, a 9-bit answer, the 1.7 ms
+     stop condition (2.9M cut dali#6 and #7 before the controller's report) *)
+  T_fanout_pulse.run_fast bn (n * 3_400_000);
   ignore (drain c "controller" "answers");
   ignore (drain c "monitor" "heard");
   ignore (drain c "monitor" "heard_sizes")
