@@ -1,0 +1,7 @@
+; the line coder (docs/studies/linecode.md, linecode-2.md): the one
+; definition of the coder step (a functor over Hardcaml.Comb.S: tport.ml
+; over Signal, the bool reference over Bits), its codes, checks and the
+; bank packing
+(library
+ (name linecoder)
+ (libraries hardcaml))
