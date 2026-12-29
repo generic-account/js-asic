@@ -113,11 +113,14 @@ let tdiv t k =
       let s = lg k in
       if s = 0 then t else S.zext (S.extract t (tw - 1) s) tw
 
-let tlt = S.ult
-let tle = S.ule
+(* signed, as the concrete domain's ints (a fresh grid's scan is the
+   cycle before its start: -1 at cycle 0) *)
+let bias t = S.add t (S.of_int ~width:tw (1 lsl (tw - 1)))
+let tlt a b = S.ult (bias a) (bias b)
+let tle a b = S.ule (bias a) (bias b)
 let teq = S.eq
-let tmax a b = S.ite (S.ult a b) b a
-let tmin a b = S.ite (S.ult a b) a b
+let tmax a b = S.ite (tlt a b) b a
+let tmin a b = S.ite (tlt a b) a b
 let time_of_v (v : S.t) = if v.width <= 24 then S.zext v tw else unsup "a run-time length of %d bits" v.width
 let v_of_time w t = if w <= tw then S.extract t (w - 1) 0 else S.zext t w
 
