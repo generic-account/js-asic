@@ -1107,19 +1107,39 @@ and shift st amt l width =
     let va = eval st amt in
     let ar, aown = reg_of st (List.hd va.ws) in
     let lo = owned st (List.nth vb.ws 0) and hi = owned st (List.nth vb.ws 1) in
-    let t = alloc st and m = alloc st in
-    emit st (Ldi { rd = m; imm = 16 });
-    alu st SUB m m (R ar);
+    (* r4-skip: by s = a mod 16 (the ALU shifts by the amount's low 4
+       bits), the crossing bits by (x >> 1) >> (15 - s) (0 at s = 0), then
+       a word over at a >= 16, and 0 at a >= 32 (was: hi or lo at a = 0, and
+       a mod 16 for a >= 16) *)
+    let t = alloc st and m = alloc st and s = alloc st in
+    alu st AND s ar (I 15);
+    alu st XOR m s (I 15);
+    if left then alu st SHR t lo (I 1) else alu st SHL t hi (I 1);
     if left then (
-      alu st SHR t lo (R m);
-      alu st SHL hi hi (R ar);
+      alu st SHR t t (R m);
+      alu st SHL hi hi (R s);
       alu st OR hi hi (R t);
-      alu st SHL lo lo (R ar))
+      alu st SHL lo lo (R s))
     else (
-      alu st SHL t hi (R m);
-      alu st SHR lo lo (R ar);
+      alu st SHL t t (R m);
+      alu st SHR lo lo (R s);
       alu st OR lo lo (R t);
-      alu st SHR hi hi (R ar));
+      alu st SHR hi hi (R s));
+    release st s;
+    (* a >= 16: a word over (C: a < 16) *)
+    emit st (Ldi { rd = t; imm = 0 });
+    emit st (Alu { f = CMP; rd = 0; ra = ar; b = I 16; aux = 0 });
+    if left then (
+      alux st SEL hi hi (R lo) 1;
+      alux st SEL lo lo (R t) 1)
+    else (
+      alux st SEL lo lo (R hi) 1;
+      alux st SEL hi hi (R t) 1);
+    if 1 lsl amt.width > 32 then (
+      emit st (Alu { f = CMP; rd = 0; ra = ar; b = I 32; aux = 0 });
+      alux st SEL hi hi (R t) 1;
+      alux st SEL lo lo (R t) 1);
+    if left && width < 32 then alu st AND hi hi (I (mask (width - 16)));
     release st t;
     release st m;
     if aown then release st ar;
@@ -1132,6 +1152,13 @@ and shift st amt l width =
     let ar, aown = reg_of st (List.hd va.ws) in
     let d = alloc st in
     alu st (if left then SHL else SHR) d r (R ar);
+    (* r4-skip: a >= 16 is 0 (the ALU shifts by a mod 16) *)
+    if 1 lsl amt.width > 16 then (
+      let z = alloc st in
+      emit st (Ldi { rd = z; imm = 0 });
+      emit st (Alu { f = CMP; rd = 0; ra = ar; b = I 16; aux = 0 });
+      alux st SEL d d (R z) 1;
+      release st z);
     if left && width < 16 then alu st AND d d (I (mask width));
     if own then release st r;
     if aown then release st ar;
@@ -2025,6 +2052,18 @@ let co_byrx = ref false (* the receive being lowered has bits the receiver drive
 let ours_co st fr = !co_byrx && fr.recv && fr.cport = None && match st.cur with Some x -> x.x_mode = Tours | None -> false
 (* /r3-c *)
 
+(* r4-skip: a send's field values worked out before its first item
+   (presend_prepare): (the field's expression, its words), held to the
+   frame's end *)
+let presend : (expr * v) list ref = ref []
+
+let presend_find (x : expr) = List.find_opt (fun (y, _) -> y == x || (try y = x with Invalid_argument _ -> false)) !presend
+
+(* r4-skip: the frame reads more bits after the item being lowered (the
+   rest of its list, or of a list around it): a bitwise read on our clock
+   without clock-out then queues its last bit's next clock too *)
+let reads_follow = ref false
+
 let rx_item st fr n =
   if fr.recv && fr.rxn <> Some n then (
     fr.rxn <- Some n;
@@ -2118,11 +2157,53 @@ let rx_item st fr n =
       emit st o;
       event_ev st Ev_item n))
 
+let bit_loop_min = 8 (* r4-skip *)
+
 let port_in ?into st fr n =
   (* the oldest result first *)
   drain_flush st;
   (* r4-slots: after a software hunt, a bit a read (frame's bitwise) *)
-  if fr.recv && fr.bitwise && fr.rxn = Some 1 && fr.hunted = 0 && n >= 1 && lanes fr.line = 1 then (
+  if fr.recv && fr.bitwise && fr.rxn = Some 1 && fr.hunted = 0 && n >= bit_loop_min && lanes fr.line = 1 then (
+    (* r4-skip: 8 bits or more a counted loop (sd's block: 512 bytes and
+       the CRC16 unrolled overran the program SRAM): IN, shift in, the next
+       bit's clock ahead (always when more of the frame is read, else while
+       bits remain) *)
+    let r = match into with Some r -> r | None -> alloc st in
+    let t = alloc st and c = alloc st in
+    emit st (Ldi { rd = c; imm = n });
+    emit st (Ldi { rd = r; imm = 0 });
+    let more = !reads_follow in
+    if fr.cport <> None && fr.ck_ahead = 0 then (
+      clock_item st fr (N 1);
+      fr.ck_ahead <- 1);
+    let lp = label st in
+    if st.acc <> [] then event_ev st Ev_out 0;
+    place st lp;
+    loop_trace st (Some n) (fun () ->
+        (if fr.cport <> None then
+           if more then clock_item st fr (N 1)
+           else
+             let skip = label st in
+             emit st (Bi { kind = Beq; ra = c; imm = 1; target = skip });
+             clock_item st fr (N 1);
+             place st skip);
+        emit st (In { r = t; p = fr.port; n = N 1; al = Lsb });
+        event_ev st Ev_in 1;
+        if fr.lsb then (
+          alu st SHR r r (I 1);
+          ins st r t 15 1)
+        else (
+          alu st ADD r r (R r);
+          alu st OR r r (R t));
+        dec_branch st c lp;
+        if st.acc <> [] then event_ev st Ev_out 0);
+    if fr.lsb && n < 16 then alu st SHR r r (I (16 - n));
+    if fr.cport <> None then fr.ck_ahead <- (if more then 1 else 0);
+    release st t;
+    release st c;
+    nrzi_rx st fr r n;
+    r)
+  else if fr.recv && fr.bitwise && fr.rxn = Some 1 && fr.hunted = 0 && n >= 1 && lanes fr.line = 1 then (
     let r = match into with Some r -> r | None -> alloc st in
     let t = alloc st in
     for i = 0 to n - 1 do
@@ -2130,7 +2211,7 @@ let port_in ?into st fr n =
       (* our clock without clock-out: this bit's clock and the next one's
          queued (one ahead) before its IN *)
       if fr.cport <> None then
-        while fr.ck_ahead < (if i + 1 < n then 2 else 1) do
+        while fr.ck_ahead < (if i + 1 < n || !reads_follow (* r4-skip *) then 2 else 1) do
           clock_item st fr (N 1);
           fr.ck_ahead <- fr.ck_ahead + 1
         done;
@@ -2908,7 +2989,50 @@ let wake_next : int option ref = ref None
 (* /r3-b2 *)
 
 (* the frame's leaf for a ~else_: run the steps (they end in fail/goto) *)
+
+let rec has_reads (l : node list) =
+  List.exists
+    (function
+      | Field _ | Expect _ | Reserved _ | Skip _ | Stream _ | Crc _ | Stuffed _ | Chars _ | By_receiver _ | Monitored _ | Arbitration _ -> true
+      | Branch (_, a, b) -> has_reads a && has_reads b (* both: else a clock too many *)
+      | _ -> false)
+    l
+
+(* r4-skip: a run-time count's per-word registers (count, shift), worked
+   out before the frame starts (rt_prepare), by the field node *)
+let rt_pre : (node * (int * int) list) list ref = ref []
+
+(* the vars a frame's items write *)
+let rec frame_writes (l : node list) =
+  List.concat_map
+    (function
+      | Field { x; into; _ } -> Rm.reg_ids x @ (match into with Some y -> Rm.reg_ids y | None -> [])
+      | Crc { ok; over; _ } -> (match ok with Some y -> Rm.reg_ids y | None -> []) @ frame_writes over
+      | Chars { ok; over; else_; _ } -> (match ok with Some y -> Rm.reg_ids y | None -> []) @ frame_writes over @ frame_writes (Option.value else_ ~default:[])
+      | Stream { count; else_; _ } -> (match count with Some y -> Rm.reg_ids y | None -> []) @ frame_writes (Option.value else_ ~default:[])
+      | Arbitration { won; over } -> Rm.reg_ids won @ frame_writes over
+      | Assign (d, _) -> Rm.reg_ids d
+      | Expect (_, l) | By_receiver l -> frame_writes l
+      | Stuffed { over; else_; _ } -> frame_writes over @ frame_writes (Option.value else_ ~default:[])
+      | Monitored { over; else_ } -> frame_writes over @ frame_writes else_
+      | Branch (_, a, b) -> frame_writes a @ frame_writes b
+      | Machine _ -> [ -1 ]
+      | _ -> [])
+    l
+
+(* a plain receive's field with a run-time count (read bit by bit) *)
+let rec has_rt_field (l : node list) =
+  List.exists
+    (function
+      | Field { bits = Some nb; _ } -> const_value nb = None
+      | Crc { over; _ } | By_receiver over | Monitored { over; _ } | Arbitration { over; _ } -> has_rt_field over
+      | Branch (_, a, b) -> has_rt_field a || has_rt_field b
+      | _ -> false)
+    l
+(* /r4-skip *)
+
 let rec items st fr ~sending (l : node list) =
+  let outer_follow = !reads_follow (* r4-skip *) in
   (* a run of branches on consecutive bits of one word with the same arms
      (NEC's 32 data bits): one loop over a shifted copy *)
   let bit_of (n : node) =
@@ -2968,7 +3092,10 @@ let rec items st fr ~sending (l : node list) =
         arm b);
     place st l_end
   in
-  let rec go = function
+  let rec go l =
+    (match l with _ :: rest -> reads_follow := outer_follow || has_reads rest | [] -> reads_follow := outer_follow) (* r4-skip *);
+    go1 l
+  and go1 = function
     | [] -> ()
     | n :: rest when early n rest <> None ->
         let c, a, b, rest = Option.get (early n rest) in
@@ -2996,7 +3123,8 @@ let rec items st fr ~sending (l : node list) =
             item st fr ~sending n;
             go rest)
   in
-  go l
+  go l;
+  reads_follow := outer_follow (* r4-skip *)
 
 and bit_loop st fr ~sending v j0 step len a b =
   flush_pending st fr;
@@ -3145,6 +3273,196 @@ and drain_checked st fr =
          not drained *)
       issue st "a monitored or arbitration region whose last word is not found (a stuffed frame's): its end does not wait for the readback, so a difference in its last bits reaches the next armed ~on of the port, if any"
 
+(* r4-skip: a receive's field with a run-time count c (<= its width): the
+   first c bits in wire order (MSB first: the top ones), the rest 0, as the
+   interpreter reads it. Bit by bit with the 1-bit repeating RX item
+   (bitwise, as after a software hunt: no item of another size can follow
+   a 1-bit keep word in time, and an item queued before its IN hangs the
+   port: tport takes none while a 1-bit keep word is current or its result
+   held), a counted loop a word: IN, shift in, the CRC's step; then the
+   word moves up by its missing bits. On our clock without clock-out a
+   clock bit a read, one ahead: the next bit's (when more of the frame
+   is read, always; else while bits remain) before each IN. Plain lines
+   only (no stuffing, characters, NRZI, lanes: those read the whole width,
+   a gap). *)
+and rt_plain fr = fr.recv && fr.soft = None && fr.chars = None && fr.nrzi = None && lanes fr.line = 1 && fr.hunted = 0
+
+and rt_field_rx st fr node (x : expr) nb =
+  flush_pending st fr;
+  flush_skip st fr;
+  drain_flush st;
+  let id = match x.e with Reg (_, _, id) -> id | _ -> unsupported "barrel: a run-time count read into %s (a var)" (show_cond x) in
+  if fr.rxn <> Some 1 then rx_item st fr 1;
+  fr.bitwise <- true;
+  let more = !reads_follow in
+  let cp = fr.cport <> None in
+  let pre = List.assq_opt node !rt_pre in
+  let c =
+    match pre with
+    | Some _ -> -1
+    | None ->
+        let vn = eval st nb in
+        let c = owned st (List.hd vn.ws) in
+        release_ws st (List.tl vn.ws);
+        clamp st c x.width ~up:false;
+        c
+  in
+  (* the first word's first clock, unless one is queued: when more is
+     read, before the zero test (the next read's then, if c = 0) *)
+  if cp && more && fr.ck_ahead = 0 then (
+    clock_item st fr (N 1);
+    fr.ck_ahead <- 1);
+  let nw = chunks x.width in
+  let order = List.init nw (fun k -> if fr.lsb then k else nw - 1 - k) in
+  let t = alloc st in
+  List.iteri
+    (fun i k ->
+      let n = top_bits x.width k in
+      let last_word = i = nw - 1 in
+      let ck, sh =
+        match pre with
+        | Some l -> (
+            match List.nth l i with
+            | ck, -1 -> (ck, rt_shift st fr ck n)
+            | p -> p)
+        | None -> rt_word st fr c n ~last_word
+      in
+      let acc = alloc st in
+      emit st (Ldi { rd = acc; imm = 0 });
+      let dn = label st and lp = label st in
+      emit st (Bi { kind = Beq; ra = ck; imm = 0; target = dn });
+      (* a later word runs only after a full one, whose last pass queued its clock *)
+      if cp && i = 0 && fr.ck_ahead = 0 then clock_item st fr (N 1);
+      if st.acc <> [] then event_ev st Ev_out 0;
+      place st lp;
+      loop_trace st None (fun () ->
+          (if cp then
+             if more then clock_item st fr (N 1)
+             else
+               let q = label st and skip = label st in
+               if last_word then emit st (Bi { kind = Beq; ra = ck; imm = 1; target = skip })
+               else (
+                 (* the next word's count: c (inline), or its register *)
+                 let cn = match pre with Some l -> fst (List.nth l (i + 1)) | None -> c in
+                 emit st (Bi { kind = Bne; ra = ck; imm = 1; target = q });
+                 emit st (Bi { kind = Beq; ra = cn; imm = 0; target = skip }));
+               place st q;
+               clock_item st fr (N 1);
+               place st skip);
+          emit st (In { r = t; p = fr.port; n = N 1; al = Lsb });
+          event_ev st Ev_in 1;
+          if fr.lsb then (
+            alu st SHR acc acc (I 1);
+            ins st acc t 15 1)
+          else (
+            alu st ADD acc acc (R acc);
+            alu st OR acc acc (R t));
+          crc_feed st fr t 1;
+          dec_branch st ck lp;
+          (* the pass's work after its IN is the pass's (not the next event's) *)
+          if st.acc <> [] then event_ev st Ev_out 0);
+      place st dn;
+      alu st (if fr.lsb then SHR else SHL) acc acc (R sh);
+      store_word st id k (Wr (acc, true));
+      release st acc;
+      release st sh;
+      release st ck)
+    order;
+  if cp then fr.ck_ahead <- (if more then 1 else 0);
+  release st t;
+  if c >= 0 then release st c;
+  rt_pre := List.filter (fun (n, _) -> n != node) !rt_pre;
+  sflag_update st id
+
+(* a word's count ck := min (c, n), c -= ck (but the last word), and its
+   shift sh := (16 or n) - ck *)
+and rt_word st fr c n ~last_word =
+  let ck = alloc st in
+  alu st MOV ck c (R 0);
+  clamp st ck n ~up:false;
+  if not last_word then alu st SUB c c (R ck);
+  (ck, rt_shift st fr ck n)
+
+and rt_shift st fr ck n =
+  let sh = alloc st in
+  emit st (Ldi { rd = sh; imm = (if fr.lsb then 16 else n) });
+  alu st SUB sh sh (R ck);
+  sh
+
+(* ck only (the shift with the word): fewer registers held over a hunt *)
+and rt_count st c n ~last_word =
+  let ck = alloc st in
+  alu st MOV ck c (R 0);
+  clamp st ck n ~up:false;
+  if not last_word then alu st SUB c c (R ck);
+  (ck, -1)
+
+(* r4-skip: a send whose first item is short (under 16 bits) and whose
+   later fields are expressions: their words are worked out before the
+   first item, so only OUTs follow it (i2s's clocks: WS's first bit, then
+   23 bits worked out from k and tdm in that bit). The frame reads nothing
+   and assigns nothing, so the values are those at its start. In order, as
+   long as 3 registers stay free; an equal expression once. *)
+and presend_prepare st fr (its : node list) =
+  let rec plain = function
+    | Field { into = None; _ } | Reserved _ | Expect _ | Skip _ -> true
+    | Branch (_, a, b) -> List.for_all plain a && List.for_all plain b
+    | _ -> false
+  in
+  let short = function
+    | Field { x; bits = None; into = None } -> x.width < 16
+    | Reserved c | Expect (c, _) -> c.width < 16
+    | _ -> false
+  in
+  let rec fields = function
+    | Field { x; bits = None; into = None } -> (match x.e with Reg _ | Const _ -> [] | _ -> [ x ])
+    | Branch (_, a, b) -> List.concat_map fields a @ List.concat_map fields b
+    | _ -> []
+  in
+  match its with
+  | first :: rest when (not fr.recv) && fr.soft = None && fr.chars = None && List.for_all plain its && short first ->
+      List.iter
+        (fun (x : expr) ->
+          if presend_find x = None && List.length st.free >= chunks x.width + 3 then presend := (x, eval st x) :: !presend)
+        (List.concat_map fields rest)
+  | _ -> ()
+
+and presend_release st =
+  List.iter (fun (_, (v : v)) -> release_ws st v.ws) !presend;
+  presend := []
+
+(* before the frame: the counts of its run-time count fields that the
+   frame does not write (rt_field_rx then has only the loops between its
+   bits) *)
+and rt_prepare st fr its =
+  let written = frame_writes its in
+  let rec walk l =
+    List.iter
+      (fun (n : node) ->
+        match n with
+        | Field { x; bits = Some nb; _ } when const_value nb = None && not (List.exists (fun i -> List.mem i written) (Rm.reg_ids nb)) ->
+            let vn = eval st nb in
+            let c = owned st (List.hd vn.ws) in
+            release_ws st (List.tl vn.ws);
+            clamp st c x.width ~up:false;
+            let nw = chunks x.width in
+            let order = List.init nw (fun k -> if fr.lsb then k else nw - 1 - k) in
+            (* c <= the width: the last word's count is what is left (c) *)
+            let regs = List.mapi (fun i k -> if i = nw - 1 then (c, -1) else rt_count st c (top_bits x.width k) ~last_word:false) order in
+            rt_pre := (n, regs) :: !rt_pre
+        | Crc { over; _ } | By_receiver over | Monitored { over; _ } | Arbitration { over; _ } -> walk over
+        | _ -> () (* not in a branch's arms: a path that skips the field would keep its registers *))
+      l
+  in
+  walk its
+
+(* r4-skip: a CRC's bits are read after what it covers *)
+and crc_items st fr ~sending over =
+  let rf = !reads_follow in
+  if not sending then reads_follow := true;
+  items st fr ~sending over;
+  reads_follow := rf
+
 and item1 st fr ~sending (n : node) =
   let c =
     match n with
@@ -3167,7 +3485,8 @@ and item1 st fr ~sending (n : node) =
         let nw = chunks x.width in
         let order = List.init nw (fun k -> if fr.lsb then k else nw - 1 - k) in
         (* a var's words load one at a time; an expression is worked out whole *)
-        let whole = match x.e with Reg _ -> None | _ -> Some (eval st x) in
+        let pre = presend_find x (* r4-skip *) in
+        let whole = match pre with Some (_, v) -> Some v | None -> (match x.e with Reg _ -> None | _ -> Some (eval st x)) in
         let word k = match (whole, x.e) with Some v, _ -> List.nth v.ws k | None, Reg (_, _, id) -> load_word st id k | _ -> assert false in
         let done_ w = if whole = None then release_w st w in
         (match bits with
@@ -3224,7 +3543,7 @@ and item1 st fr ~sending (n : node) =
                 release st c;
                 done_ w)
               order);
-        (match whole with Some v -> release_ws st v.ws | None -> ());
+        (match whole with Some v when pre = None -> release_ws st v.ws | _ -> ());
         if into <> None then (flush_pending st fr; fr.keep <- false);
         match into with
         | Some _ when bits <> None -> () (* read back word by word above *)
@@ -3240,6 +3559,7 @@ and item1 st fr ~sending (n : node) =
                   order
             | _ -> ())
         | None -> ())
+      else if (match bits with Some nb -> const_value nb = None && rt_plain fr | None -> false) then rt_field_rx st fr n x (Option.get bits)
       else (
         flush_pending st fr;
         flush_skip st fr;
@@ -3361,7 +3681,7 @@ and item1 st fr ~sending (n : node) =
         let p = alloc st in
         emit st (Ldi { rd = p; imm = init land 1 });
         fr.pars <- p :: fr.pars;
-        items st fr ~sending over;
+        crc_items st fr ~sending over;
         fr.pars <- List.filter (( <> ) p) fr.pars;
         if xor_out land 1 = 1 then alu st XOR p p (I 1);
         if sending then put_word st fr (Wr (p, false)) 1
@@ -3394,7 +3714,7 @@ and item1 st fr ~sending (n : node) =
         let cr = rd in
         fr.crcs <- (cr, pi, wide) :: fr.crcs;
         let counted = List.exists (function Stream { count = Some _; _ } -> true | _ -> false) over in
-        items st fr ~sending over;
+        crc_items st fr ~sending over;
         fr.crcs <- List.filter (fun (r, _, _) -> r <> cr) fr.crcs;
         flush_pending st fr;
         (if sh > 0 then
@@ -3590,6 +3910,64 @@ and flush_soft_partial_if st fr = if fr.soft <> None then flush_soft_partial st 
 
 and stream st fr ~sending (s : node) =
   match s with
+  (* r4-skip: a receive's counted stream right after bits it drops (a
+     reserved prefix, fb_rx's 1-bit keep word): the prefix and the first
+     word are one item (k + w bits), the stream's repeating item queued
+     behind it at once (tport takes no item behind a 1-bit keep word, and
+     the count's test between left too little time after its IN); the
+     prefix dropped from the word. No words: the prefix alone. *)
+  | Stream { ch; words = Some wx; until = None; count = None; into; else_ = None }
+    when (not sending) && fr.recv && fr.pend_skip > 0 && fr.pend_skip + ch.chan_width <= 16 && !use_fused && fr.crcs = [] && fr.pars = []
+         && fr.soft = None && fr.chars = None && fr.nrzi = None && lanes fr.line = 1 && (not fr.keep) && fr.preclk = 0 && fr.cport = None
+         && fr.hunted = 0 && (not fr.bitwise)
+         && not (Protodsl.Barrel_model.pairable st.unpaired ch into && fr.lsb) ->
+      flush_pending st fr;
+      let k = fr.pend_skip in
+      fr.pend_skip <- 0;
+      let w = ch.chan_width in
+      let dst = match into with Some c -> chan_ix st c | None -> chan_ix st ch in
+      let c =
+        match const_value wx with
+        | Some b ->
+            let r = alloc st in
+            emit st (Ldi { rd = r; imm = int_of_string ("0b" ^ b) });
+            r
+        | None ->
+            let v = eval st wx in
+            let r = owned st (List.hd v.ws) in
+            release_ws st (List.tl v.ws);
+            r
+      in
+      let zp = label st and dn = label st in
+      emit st (Bi { kind = Beq; ra = c; imm = 0; target = zp });
+      fork st
+        (fun () ->
+          rx_item st fr (k + w);
+          rx_item st fr w;
+          let r = alloc st in
+          emit st (In { r; p = fr.port; n = N (k + w); al = al fr });
+          event_ev st Ev_in (k + w);
+          if fr.lsb then alu st SHR r r (I k) else alu st AND r r (I (mask w));
+          emit st (Push { ch = dst; rd = r; pair = false });
+          release st r;
+          alu st SUB c c (I 1);
+          emit st (Bi { kind = Beq; ra = c; imm = 0; target = dn });
+          let lp = label st in
+          place st lp;
+          loop_trace st None (fun () ->
+              emit st (Inc { ch = dst; p = fr.port; n = w; al = al fr });
+              event_ev st Ev_in w;
+              dec_branch st c lp);
+          emit st (Jmp { target = dn }))
+        (fun () ->
+          place st zp;
+          fr.pend_skip <- k;
+          flush_skip st fr);
+      place st dn;
+      (* the paths leave items of two sizes *)
+      fr.rxn <- None;
+      release st c
+  (* /r4-skip *)
   | Stream { ch; words; until; count; into; else_ } ->
       flush_pending st fr;
       flush_skip st fr;
@@ -3630,7 +4008,7 @@ and stream st fr ~sending (s : node) =
           clock_item st fr (N unit_bits);
           event_ev st Ev_out unit_bits;
           fr.last_out <- true)
-        else if (not (sending && fr.oe)) && plain_words && (not fr.keep) && fr.recv && fr.preclk = 0 then (
+        else if (not (sending && fr.oe)) && plain_words && (not fr.keep) && fr.recv && fr.preclk = 0 && not (fr.bitwise && fr.cport <> None) (* r4-skip *) then (
           let dst = match into with Some c -> chan_ix st c | None -> ci in
           if until <> None then emit st (Wait { src0 = B.src_port fr.port 1; src1 = usrc; target = dn });
           (* INC: the port's word straight to the channel *)
@@ -3699,8 +4077,18 @@ and stream st fr ~sending (s : node) =
                 | None -> None)
           in
           (match c with Some c -> emit st (Bi { kind = Beq; ra = c; imm = 0; target = dn }) | None -> ());
-          (* a receive's RX item before the loop (each pass reads the same size) *)
-          if fr.recv then
+          (* a receive's RX item before the loop (each pass reads the same
+             size); r4-skip: not after a software hunt on our clock
+             without clock-out (bitwise: the hunt's 1-bit item reads on, a
+             bit a read: sd's block after its start bit; the 1-bit word
+             waits for our clock in its last bit, so no item can follow
+             it), where each pass leaves the next bit's clock queued, as it
+             found it *)
+          let rf = !reads_follow in
+          if fr.bitwise && fr.cport <> None then (
+            if not rf then unsupported "barrel: a stream read bit by bit (after a software hunt) that ends its frame, on our clock without clock-out";
+            reads_follow := true);
+          if fr.recv && not (fr.bitwise && fr.cport <> None) then
             rx_item st fr
               (match (fr.soft, fr.chars) with
               | Some _, _ -> 1
@@ -3715,7 +4103,8 @@ and stream st fr ~sending (s : node) =
                   (* until: out above (the WAIT) *)
                   emit st (Jmp { target = lp }));
               ());
-          (match c with Some c -> release st c | None -> ()));
+          (match c with Some c -> release st c | None -> ());
+          reads_follow := rf);
       place st dn;
       (match (count, counter) with
       | Some { e = Reg (_, _, id); _ }, Some r ->
@@ -4933,7 +5322,21 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
           soft_regs = []; chars = None; char_bits = []; nrzi; last_out = false; lost = None; stuff = None; preclk = 0; hunted = 0; bitwise = false; ck_ahead = 0; cport; ckr;
           rxn = (if recv && (continuing <> None || armed_here (* r3-a *)) then List.assoc_opt port st.rxq else None); keep = false; seg0 = 0 (* r3-de *) }
       in
+      (* r4-skip: run-time counts worked out before the frame (on our clock
+         without clock-out and no hunt: after its first clock, below) *)
+      let rt_here = recv && continuing = None && rt_plain fr && has_rt_field its && not (hunt_ <> None && hw_hunt) in
+      let rt_after = rt_here && hunt_ = None && cport <> None in
+      if rt_here && not rt_after then rt_prepare st fr its;
       (match hunt_ with Some h when recv && continuing = None -> if hw_hunt then hunt_hw st fr h ~p ~next_read:(next_read_after its h.pattern.width) else hunt st fr h | _ -> ());
+      (* r4-skip: a run-time count read on our clock without clock-out: the
+         whole frame bit by bit from its first read (rt_field_rx) *)
+      if rt_after then (
+        rx_item st fr 1;
+        fr.bitwise <- true;
+        (* the first bit's clock, then the counts during that bit *)
+        clock_item st fr (N 1);
+        fr.ck_ahead <- 1;
+        rt_prepare st fr its);
       (* r3-de: a fresh receive with resync starts at once, its first bit
          from the step (proto.mli Grid; the interpreter's c_seen = now): the
          port's rsy would hold an RX word from idle for the next edge (hard
@@ -4959,7 +5362,10 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
         else None
       in
       co_byrx := recv && List.exists (function By_receiver _ -> true | _ -> false) its (* r3-c *);
+      reads_follow := false (* r4-skip *);
+      if (not recv) && continuing = None then presend_prepare st fr its;
       items st fr ~sending:(not recv) its;
+      presend_release st (* r4-skip *);
       co_byrx := false (* r3-c *);
       flush_pack st;
       flush_pending st fr;
@@ -6076,16 +6482,30 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
         | Some (between, rest) -> Some (between @ List.rev moved @ rest)
         | None -> None
       in
+      let tails = ref [] (* r4-skip *) in
       let rec hoist out = function
-        | (C.Op (Wait { src1; _ }) as w) :: (C.Lab l as lab) :: rest when src1 = B.src_none && not (List.mem l targeted) ->
+        | (C.Op (Wait ({ src1; _ } as wo)) as w) :: (C.Lab l as lab) :: rest when src1 = B.src_none && not (List.mem l targeted) ->
             let moved, r = take [] rest in
             List.iter (function C.Op o -> hoisted := o :: !hoisted | C.Lab _ -> ()) moved (* r4-slots *);
             let out = if moved = [] then out else match to_entry moved out with Some o -> o | None -> List.rev_append moved out in
-            hoist (lab :: w :: out) r
+            (* r4-skip: a register test right after (on a value set
+               before the wait, or by the setup moved) with a transfer's
+               first item behind it: before the WAIT, the WAIT on both paths (the taken one's copy jumps on to its
+               target; fb_rx: the stream's count, so the first item
+               follows the edge at once) *)
+            (match r with
+            | C.Op (Bi ({ target = z; _ } as bo) as bi) :: (C.Op (Out _) :: _ as r') ->
+                let z' = label st in
+                hoisted := bi :: !hoisted;
+                tails := [ C.Lab z'; C.Op (Wait wo); C.Op (Jmp { target = z }) ] @ !tails;
+                hoist (lab :: w :: C.Op (Bi { bo with target = z' }) :: out) r'
+            | _ -> hoist (lab :: w :: out) r)
+            (* /r4-skip *)
         | x :: r -> hoist (x :: out) r
         | [] -> List.rev out
       in
-      hoist [] raw
+      let h = hoist [] raw in
+      h @ !tails
     in
     (* r4-slots: the ops moved before the WAIT run before the transfer
        starts: out of its timing trace (they were its first item's: a
