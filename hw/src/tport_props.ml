@@ -669,6 +669,8 @@ let create (i : _ I.t) =
     ; g_cw ==> ck
     ; g_rw ==> (ck |: mrx)
     ; g_rd ==> ~:(ck |: mrx)
+    ; (* the coder is off (assumed: stage 2) *)
+      ~:(bit m.xcoder Linecoder.xc_on)
     ]
   in
   (* ghost and monitor state, named for reading counterexample traces *)
