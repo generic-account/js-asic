@@ -76,7 +76,10 @@ type tmode = Tperiod | Tours | Ttheirs | Tsoft
    check): the ops on the worst path from the earlier one's last event to
    the later one's start, in order, with the holds among them (a hold's
    least cycles: the DSL times it from the end of the transfer before). *)
-type gap = Gop of B.op | Ghold of int
+type gap =
+  | Gop of B.op
+  | Ghold of int
+  | Gdue of int (* r4-fuzzfix: the next step's due this much later, no wait (a hold after a send: the lag its ADDT left out) *)
 
 type xfer = {
   x_name : string;
@@ -297,6 +300,10 @@ let t_dirty = ref false
 let use_el_anchor = ref (flag "JS_BARREL_ELAPSED_ANCHOR" true)
 let use_wide_elapsed = ref (flag "JS_BARREL_WIDE_ELAPSED" true)
 let el_next : int option ref = ref None
+
+(* r4-fuzzfix (fuzz D1): a hold after a send on a period line: the cycles
+   from the port's idle (its release) to the timer's start (Hold) *)
+let hold_release_lag = 8
 
 (* r4-t: a drive after a send, before any other timed step, commits at
    the send's release in the interpreter (timed_begin's S2): a DRV of
@@ -829,6 +836,21 @@ and event ?fired st (x : expr) =
   | Has_data (ch, _) -> B.src_chan (chan_ix st ch) 0
   | Has_room (ch, _) -> B.src_chan (chan_ix st ch) 1
   | _ -> use_src st (cond_net st (fun () -> Cond_net.use ?fired st.cn x))
+
+(* r4-fuzzfix (fuzz D8): a waited condition with an edge that may hold as
+   the wait starts (Cond_net.level_first: [~: rises i]): its fired bit
+   (cleared at the start, a rise of the entry's out) never sets then, so
+   its level is read first, past the WAIT to [ok] if it holds *)
+and level_first st (x : expr) (srcs : int list) ok =
+  match (Cond_net.wait_cond x, srcs) with
+  | Some c, s :: _ when Cond_net.level_first c ->
+      let k = if s >= 84 && s < 88 then s - 84 else if s >= 116 && s < 120 then s - 112 else assert false in
+      assert (B.src_fired k = s);
+      let r = alloc st in
+      emit st (Evt { rd = r; src = B.src_level k });
+      emit st (Bi { kind = Bne; ra = r; imm = 0; target = ok });
+      release st r
+  | _ -> ()
 
 (* a WAIT's sources: the condition unit's part, and a channel's *)
 and wait_srcs st (x : expr) =
@@ -2224,7 +2246,7 @@ let out_item st fr ?(f = flags fr) ?(msb = msb fr) r (n : B.count) =
   clock_item st fr (match n with N k when lanes fr.line > 1 -> N (max 1 (k / lanes fr.line)) | n -> n)
 
 (* NRZI of an n-bit word in place (register d), the level in [lvl] (0 or 0xFFFF) *)
-let nrzi_tx st fr d n =
+let nrzi_tx ?last st fr d n =
   with_cat st "NRZI (inline)" @@ fun () ->
   match fr.nrzi with
   | None -> ()
@@ -2242,8 +2264,11 @@ let nrzi_tx st fr d n =
           alu st XOR d d (R t))
         [ 1; 2; 4; 8 ];
       alu st XOR d d (R lvl);
-      (* C := the last bit sent (shifts are by 0..15) *)
-      if fr.lsb && n > 1 then alu st SHL t d (I (17 - n)) else alu st SHR t d (I 1);
+      (* C := the last bit sent (shifts are by 0..15); [last]: a run-time
+         count's (put_word_rt), into C through t *)
+      (match last with
+      | Some f -> f t
+      | None -> if fr.lsb && n > 1 then alu st SHL t d (I (17 - n)) else alu st SHR t d (I 1));
       alu st SUBC lvl lvl (R lvl);
       release st t
 
@@ -2351,6 +2376,7 @@ and crc_feed1 st fr r n =
 
 (* ---- the port: one OUT / IN ---- *)
 
+let use_else_junction = Rm.else_junction (* r4-fuzzfix: an ~else_ block's junction (else_label); the flag is the checker's *)
 let use_pack = ref (flag "JS_BARREL_PACK" true) (* consecutive send items packed into one word *)
 
 (* an item of n bits: register r or (Wi) a constant *)
@@ -2425,6 +2451,8 @@ let co_byrx = ref false (* the receive being lowered has bits the receiver drive
 let ours_co st fr = !co_byrx && fr.recv && fr.cport = None && match st.cur with Some x -> x.x_mode = Tours | None -> false
 (* /r3-c *)
 
+let use_rx1_single = Rm.rx1_single (* r4-fuzzfix D2; the flag is the checker's *)
+
 (* r4-skip: a send's field values worked out before its first item
    (presend_prepare): (the field's expression, its words), held to the
    frame's end *)
@@ -2439,6 +2467,7 @@ let reads_follow = ref false
 
 let rx_item st fr n =
   if fr.recv && fr.rxn <> Some n then (
+    let prev = fr.rxn in
     fr.rxn <- Some n;
     let co1 = ours_co st fr && n = 1 (* r3-c *) in
     let o = B.Out { p = fr.port; r = 0; n = N n; f = { B.rx_flags with rep = not co1 }; msb = false } in
@@ -2504,6 +2533,33 @@ let rx_item st fr n =
                  1-bit keep word once its clock started (SSI's expect bit:
                  the position's item hung behind it) *)
               | B.In { n = N 1; _ } :: _ when fr.cport <> None -> false
+              (* r4-fuzzfix (fuzz D2): nothing goes behind a repeating
+                 1-bit RX word (a keep word in its last bit: txr = 0, the
+                 OUT stalls and the port overruns). Its item becomes one
+                 word (not repeating), and this one goes right after its
+                 IN, before the register ops since (due by the next
+                 bit's change - 2: the timing check sees it there) *)
+              | (B.In { p = ip; n = N 1; _ } as inop) :: _ when !use_rx1_single && ip = fr.port && prev = Some 1 && n <> 1 -> (
+                  (* the 1-bit item: the latest RX OUT of the port before
+                     the IN, with no other 1-bit IN of it between *)
+                  let rec one_bit past = function
+                    | C.Op o :: r when (not past) && o == inop -> one_bit true r
+                    | C.Op (B.In { p; n = N 1; _ }) :: _ when past && p = fr.port -> None
+                    | C.Op (B.Out { p; n = N 1; f; r; msb } as o0) :: _ when past && p = fr.port && f = { B.rx_flags with rep = true } ->
+                        Some (o0, B.Out { p; n = N 1; f = B.rx_flags; r; msb })
+                    | (C.Op (B.Call _) | C.Op B.Ret) :: _ when past -> None
+                    | _ :: r -> one_bit past r
+                    | [] -> None
+                  in
+                  match (region inop, one_bit false st.c.rev) with
+                  | Some (since, r), Some (o0, o1) ->
+                      st.timed_ops <- o1 :: st.timed_ops;
+                      st.attr <- (o1, (match List.assq_opt o0 st.attr with Some c -> c | None -> st.cat)) :: st.attr;
+                      let r = List.map (function C.Op o when o == o0 -> C.Op o1 | c -> c) r in
+                      st.c.rev <- since @ [ C.Op o; C.Op inop ] @ r;
+                      x.x_trace <- seen @ (Ev { kind = Ev_item; bits = n; pre = [ o ] } :: Ev ie :: rest);
+                      true
+                  | _ -> false)
               | (B.In { p = ip; _ } as inop) :: before when ip = fr.port -> (
                   match region inop with
                   | Some (since, r) ->
@@ -2920,6 +2976,27 @@ let flush_pending st fr =
   with_cat st "constant bits" @@ fun () ->
   let bits = List.rev fr.pending in
   fr.pending <- [];
+  (* r4-fuzzfix (fuzz D6): inside a crc or parity (not chars: emit_char
+     feeds its characters) the constant bits are fed, a word at a time
+     (<= 16 bits, 15 through a soft sink), in line order; a region's start
+     flushes the bits before it, and its end flushes its own before it
+     drops the CRC *)
+  if (fr.crcs <> [] || fr.pars <> []) && fr.chars = None then (
+    let wmax = if fr.soft = None then 16 else 15 in
+    let rec go l =
+      if l <> [] then (
+        let n = min wmax (List.length l) in
+        let now = List.filteri (fun i _ -> i < n) l and rest = List.filteri (fun i _ -> i >= n) l in
+        let v = List.fold_left (fun (acc, i) b -> ((if b then acc lor (1 lsl if fr.lsb then i else n - 1 - i) else acc), i + 1)) (0, 0) now |> fst in
+        let r = alloc st in
+        emit st (Ldi { rd = r; imm = v });
+        crc_feed st fr r n;
+        port_put st fr (Wr (r, false)) n;
+        release st r;
+        go rest)
+    in
+    go bits)
+  else
   (* 16-bit words (value, bits) in line order *)
   let rec words acc l =
     if l = [] then List.rev acc
@@ -3091,7 +3168,12 @@ and emit_char ?(borrowed = false) st fr =
       crc_feed st { fr with chars = None } br d;
       let ch = alloc st in
       (* LSB first: start bit 0 at bit 0, data 1..d, parity d + 1, stop above *)
-      alu st SHL ch br (I 1);
+      (* r4-fuzzfix (fuzz D4): the data is in line order (MSB first: its
+         first bit at bit d - 1), the character goes out LSB first *)
+      if fr.lsb then alu st SHL ch br (I 1)
+      else (
+        alux st BREV ch br (R 0) (d - 1);
+        alu st SHL ch ch (I 1));
       let nbits = 1 + d + (if parity <> None then 1 else 0) + stop in
       (match parity with
       | Some p ->
@@ -3104,6 +3186,9 @@ and emit_char ?(borrowed = false) st fr =
       alu st OR ch ch (I (mask stop lsl (nbits - stop)));
       if bown then release st br;
       if not borrowed then release_w st byte;
+      (* r4-fuzzfix (fuzz D7): on an NRZI line the whole character
+         (start, data, parity, stop) is coded, sent LSB first *)
+      nrzi_tx st { fr with lsb = true } ch nbits;
       out_item st fr ~msb:false ch (N nbits);
       event_ev st Ev_out nbits;
       release st ch
@@ -3151,7 +3236,37 @@ let put_word_rt ?(after = fun () -> ()) st fr (w : w) c n =
   | None, None ->
       let r, own = reg_of st w in
       if fr.crcs <> [] then crc_feed st fr r n;
-      out_item st fr r (Nr c);
+      (* r4-fuzzfix (fuzz D5): MSB first, the first c bits in wire order
+         are the word's top c: down by s = n - c. (fuzz D9) NRZI: the
+         word coded in line order, the level from its c-th bit (bit c - 1
+         LSB first, n - c MSB first; it was not coded, and the next word
+         went on from a stale level) *)
+      let d = if fr.lsb && fr.nrzi = None then r else (let d = alloc st in alu st MOV d r (R 0); d) in
+      let sh =
+        if fr.lsb then None
+        else (
+          let s = alloc st in
+          emit st (Ldi { rd = s; imm = n });
+          alu st SUB s s (R c);
+          Some s)
+      in
+      (if fr.nrzi <> None then
+         let last t =
+           (match sh with
+           | None ->
+               alu st SUB t c (I 1);
+               alu st SHR t d (R t)
+           | Some s -> alu st SHR t d (R s));
+           alu st SHR t t (I 1)
+         in
+         nrzi_tx ~last st fr d n);
+      (match sh with
+      | Some s ->
+          alu st SHR d d (R s);
+          release st s
+      | None -> ());
+      out_item st fr d (Nr c);
+      if d <> r then release st d;
       event_ev st Ev_out n;
       if own then release st r;
       after ());
@@ -3160,15 +3275,24 @@ let put_word_rt ?(after = fun () -> ()) st fr (w : w) c n =
 let put_const st fr (c : expr) =
   let bits = const_bits fr c in
   match (fr.soft, fr.chars) with
-  | None, None -> fr.pending <- List.rev_append bits fr.pending
+  | None, None -> fr.pending <- List.rev_append bits fr.pending (* r4-fuzzfix D6: fed at the flush, inside a crc or parity *)
   | _ ->
-      (* through the sink, <= 15 bits a word *)
+      (* through the sink, <= 15 bits a word (16 to the port) *)
+      let fed = (fr.crcs <> [] || fr.pars <> []) && fr.chars = None in
+      if fed then flush_pending st fr;
+      let wmax = if fr.soft = None && fr.chars = None then 16 else 15 in
       let rec go l =
         if l <> [] then (
-          let n = min 15 (List.length l) in
+          let n = min wmax (List.length l) in
           let now = List.filteri (fun i _ -> i < n) l and rest = List.filteri (fun i _ -> i >= n) l in
           let v = List.fold_left (fun (acc, i) b -> ((if b then acc lor (1 lsl if fr.lsb then i else n - 1 - i) else acc), i + 1)) (0, 0) now |> fst in
-          put_word st fr (Wi v) n;
+          (if fed then (
+             let r = alloc st in
+             emit st (Ldi { rd = r; imm = v });
+             crc_feed st fr r n;
+             put_word st fr (Wr (r, false)) n;
+             release st r)
+           else put_word st fr (Wi v) n);
           go rest)
       in
       go bits
@@ -3258,6 +3382,7 @@ and get_char_bits st fr n =
         emit st (In { r = t; p = fr.port; n = N nbits; al = Lsb });
         event_ev st Ev_in nbits;
         if fr.line.inverted then alu st XOR t t (I (mask nbits)) (* lx-alpha *);
+        nrzi_rx st { fr with lsb = true } t nbits (* r4-fuzzfix D7 (an inverted line is NRZ: inverted_ok) *);
         (* stop bits *)
         let s = alloc st in
         ext st s t (nbits - stop) stop;
@@ -3276,6 +3401,7 @@ and get_char_bits st fr n =
         | None -> ());
         release st s;
         ext st t t 1 d;
+        if not fr.lsb then alux st BREV t t (R 0) (d - 1) (* r4-fuzzfix D4: the data in line order *);
         crc_feed st { fr with chars = None } t d;
         if nchars = 1 then (alu st MOV res t (R 0)) else ins st res t (if fr.lsb then d * i else d * (nchars - 1 - i)) d;
         release st t
@@ -3589,11 +3715,16 @@ and else_label ?cont ?(keep = false) st fr (steps : node list) =
   let keep = keep && cont = None && (match fr.rxn with Some n -> fr.recv && List.assoc_opt fr.port st.armed = Some n && List.mem fr.port st.rx_open | None -> false) in
   let tbl = if keep then st.kept_elses else st.elses in
   (* r3-b2: a block that goes on at [cont] is its receive's own *)
+  (* r4-fuzzfix: the block's junction: from the transfer each ~else_
+     leaves (st.cur), through the block's label, so a shared block gets
+     every source (resolve_junctions); the block's ops and holds count *)
+  let from l = if !use_else_junction then match st.cur with Some x -> st.jedges <- (l, (Jx x, [])) :: st.jedges | None -> () in
   match (if cont = None then List.find_opt same tbl else None) with
   (* /r3-b2 *)
-  | Some (_, _, _, _, l) -> l
+  | Some (_, _, _, _, l) -> from l; l
   | None ->
   let l = label st in
+  from l;
   if cont = None then (if keep then st.kept_elses <- (fr.port, steps, states, ons, l) :: st.kept_elses else st.elses <- (fr.port, steps, states, ons, l) :: st.elses);
   let rxo = List.filter (( <> ) fr.port) st.rx_open in
   let rxo = if keep then fr.port :: rxo else rxo and rxq0 = if keep then [ (fr.port, Option.get fr.rxn) ] else [] in
@@ -3614,6 +3745,12 @@ and else_label ?cont ?(keep = false) st fr (steps : node list) =
           (* after the cut, no transfer goes on *)
           st.last_line <- None;
           place st l;
+          (* r4-fuzzfix: a junction goes on here (it was a cut, so the
+             time from an ~else_ to the next transfer on the port, a goto's
+             or one in the block, was never checked). Its sources are the
+             transfers the ~else_s leave, timed from their ends as on the
+             ok path; JS_BARREL_ELSE_JUNCTION=0 restores the cut *)
+          if !use_else_junction then st.pend <- [ (Jl l, []) ] (* r4-fuzzfix *);
           (* r4-tvfix (bug L): a word queued ahead of the tests that
              branch here (hoist_after_in) is behind the tested bit: wait
              until it is current (txr: the tested bit is through, as the
@@ -4203,6 +4340,7 @@ and item1 st fr ~sending (n : node) =
         emit st (Ldi { rd = p; imm = init land 1 });
         fr.pars <- p :: fr.pars;
         crc_items st fr ~sending over;
+        flush_pending st fr (* r4-fuzzfix D6: its own bits, fed, before it *);
         fr.pars <- List.filter (( <> ) p) fr.pars;
         if xor_out land 1 = 1 then alu st XOR p p (I 1);
         if sending then put_word st fr (Wr (p, false)) 1
@@ -4241,8 +4379,8 @@ and item1 st fr ~sending (n : node) =
         fr.crcs <- (cr, pi, wide) :: fr.crcs;
         let counted = List.exists (function Stream { count = Some _; _ } -> true | _ -> false) over in
         crc_items st fr ~sending over;
+        flush_pending st fr (* r4-fuzzfix D6: its own bits, fed, before it *);
         fr.crcs <- List.filter (fun (r, _, _) -> r <> cr) fr.crcs;
-        flush_pending st fr;
         (if sh > 0 then
            match hi with
            | None -> alu st SHR rd rd (I sh)
@@ -7507,6 +7645,7 @@ and step1 st ?(anchor = None) (n : node) =
      its line (it reads the bits after that word is queued) *)
   (match (n, st.split) with
   | Send (line, [ Stream { words = None | Some { e = Const "1"; _ }; until = None; count = None; into = None; else_ = None; _ } ]), Some s when T.same_line line s.sline -> ()
+  | Goto _, Some _ -> () (* r4-fuzzfix: the goto flushes it, after a state's item it queues *)
   | _, Some _ -> split_flush st
   | _ -> ());
   (* r3-c *)
@@ -7616,13 +7755,22 @@ and step1 st ?(anchor = None) (n : node) =
          (tamagawa). On a constant period line: wait for the port's idle
          (the last bit's end, [tail] = its b phase after the read), then
          hold the rest. *)
+      (* r4-fuzzfix (fuzz D1): the interpreter times it from the send's
+         release (timed_begin's S2: the change of the bit that would
+         follow, the port's idle), not its last read: the rest was n - (p -
+         a), and a hold under p - a was not waited for at all (send; hold
+         30; send went out back to back). Every hold after such a send
+         waits for the idle, then holds n less the cycles from the idle to
+         the timer's ADDT and the next step's first change
+         ([hold_release_lag], measured at 1 slot, variant C: 6 with no
+         timer, 8 with one) *)
       let tail =
         match (st.last_line, t) with
         | Some (l, x), Cycles n when (not x.x_recv) && x.x_mode = Tperiod && x.x_port >= 0 -> (
             match l.timing with
             | Period { bit = Cycles p; sample = None | Some (Cycles _); _ } ->
-                let _, _, a = line_mode l in
-                if n >= p - a then Some (x.x_port, p - a) else None
+                ignore p;
+                Some (x.x_port, min n hold_release_lag)
             | _ -> None)
         | _ -> None
       in
@@ -7646,7 +7794,13 @@ and step1 st ?(anchor = None) (n : node) =
           runtime_wait st r ~wide:(x.width >= 16) ~src:B.src_none ~ok;
           release st r;
           release_ws st (List.tl v.ws));
-      pend_hold st (match t0 (* r4-h3e1: was t *) with Cycles n -> n | Cycles_of (_, Some b) -> time_min b | Cycles_of (_, None) -> 0);
+      (* r4-fuzzfix D1: after the send's idle, the ADDT's own (n - lag)
+         is waited, the due the whole hold's from the idle *)
+      (match (tail, t0, t) with
+      | Some (_, k), Cycles n, Cycles m when n - m = k ->
+          pend_hold st m;
+          st.pend <- List.map (fun (s, g) -> (s, Gdue k :: g)) st.pend
+      | _ -> pend_hold st (match t0 (* r4-h3e1: was t *) with Cycles n -> n | Cycles_of (_, Some b) -> time_min b | Cycles_of (_, None) -> 0));
       place st ok;
       (* r4-t: T is this hold's deadline *)
       el_store st;
@@ -7669,6 +7823,7 @@ and step1 st ?(anchor = None) (n : node) =
     when !use_wide_elapsed && width > 16 && (match t with None | Some (Cycles _) -> true | Some (Cycles_of _) -> false) && (match c.e with Const _ -> false | _ -> true) ->
       st.last_line <- None;
       stop_open st;
+      cond_net st (fun () -> Cond_net.check_wait ~timer:true c) (* r4-fuzzfix D10 *);
       let src = match wait_srcs st c with [ s ] -> s | _ -> unsupported "barrel: a wide ~elapsed wait on a condition and a channel (a WAIT has 2 sources)" in
       let n = match t with Some (Cycles n) -> Some n | _ -> None in
       let q = soft_chunk in
@@ -7680,6 +7835,7 @@ and step1 st ?(anchor = None) (n : node) =
       emit st (Ldi { rd = lo; imm = first });
       emit st (Ldi { rd = hi; imm = 0 });
       let lp = label st and ok = label st and tmo = label st in
+      level_first st c [ src ] ok;
       place st lp;
       emit st (Wait { src0 = B.src_t; src1 = src; target = ok });
       (match n with
@@ -7743,11 +7899,13 @@ and step1 st ?(anchor = None) (n : node) =
   | Wait (c, t, el, else_) ->
       st.last_line <- None;
       stop_open st (* r3-a *);
+      (match c.e with Const _ -> () | _ -> cond_net st (fun () -> Cond_net.check_wait ~timer:(t <> None) c)) (* r4-fuzzfix D10 *);
       let t0 = match el with Some { e = Reg (_, _, id); _ } -> Some (el_start st id) | Some _ -> let r = alloc st in emit st (Time { rd = r }); Some r | None -> None in
       let srcs = match c.e with Const "1" -> [ (if t = None then B.src_always else B.src_none) ] | _ -> wait_srcs st c in
       let src = match srcs with [ s ] -> s | _ when t = None -> B.src_none | _ -> unsupported "barrel: a wait with a timeout on a condition and a channel (a WAIT has 2 sources)" in
       (* the condition jumps to ok; a timeout falls through to the else *)
       let ok = label st in
+      level_first st c srcs ok;
       (match t with
       | None -> emit st (Wait { src0 = List.hd srcs; src1 = (match srcs with [ _; s1 ] -> s1 | _ -> B.src_none); target = ok })
       | Some (Cycles n) -> long_timer st n ~src ~ok
@@ -7816,13 +7974,49 @@ and step1 st ?(anchor = None) (n : node) =
           let l =
             match st.self_arm with
             | Some (s0, l', _) when s0 = s ->
+                split_flush st;
                 stop_open st;
                 rearm st;
                 l'
             | cur -> (
                 let a0 = st.armed in
                 (match cur with Some (_, _, ps) -> st.armed <- List.filter (fun x -> not (List.mem x ps)) a0 | None -> ());
+                (* r4-fuzzfix (the TT board's SPI target): into a self-armed
+                   state, a receive on their clock running on its port goes
+                   on (the state's receive continues the grid): its RX
+                   item is queued behind the current word, before the
+                   word's IN (split_flush's: the port switches size at the
+                   word's end; one of the right size already repeating
+                   stays), not stopped and re-armed after it. The PABORT
+                   dropped the next word, already started, and the fresh
+                   item waited for the next edge: Command -> Write lost the
+                   data byte's first bit at an SCK period of 22 or less
+                   beside two other threads (nothing bounded that gap:
+                   barrel_time sees a re-arm as a start from idle) *)
+                let kept =
+                  match (List.assoc_opt s st.self_tbl, st.last_line) with
+                  | Some (_, ps'), Some (_, x) when x.x_mode = Ttheirs && x.x_recv ->
+                      List.filter_map
+                        (fun (p, n) ->
+                          if not (List.mem p st.rx_open) then None
+                          else if List.assoc_opt p st.rxq = Some n then Some (p, n)
+                          else
+                            match st.split with
+                            | Some sp when sp.sp = p ->
+                                emit st (Out { p; r = 0; n = N n; f = { B.rx_flags with rep = true }; msb = false });
+                                split_flush st;
+                                st.rxq <- (p, n) :: List.remove_assoc p st.rxq;
+                                Some (p, n)
+                            | _ -> None)
+                        ps'
+                  | _ -> []
+                in
+                split_flush st;
+                let a1 = st.armed in
+                st.armed <- kept @ a1;
                 stop_open st;
+                st.armed <- a1;
+                (* /r4-fuzzfix *)
                 rearm st (* r3-a *);
                 match List.assoc_opt s st.self_tbl with
                 | Some (l', ps') ->
@@ -7895,7 +8089,7 @@ and step1 st ?(anchor = None) (n : node) =
               let u = cond_net st (fun () -> Cond_net.use ~fired:true st.cn cnd) in
               let src = use_src st u in
               emit st (On { entry; src; target = h });
-              (h, target, entry, src, (match (u, Cond_net.has_edge cnd) with Fired k, false -> Some k | _ -> None)))
+              (h, target, entry, src, (match (u, Cond_net.pulse cnd) with Fired k, false -> Some k | _ -> None)) (* r4-fuzzfix D8: was has_edge *))
           on
       in
       List.iter

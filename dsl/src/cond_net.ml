@@ -172,7 +172,7 @@ let rec comb t (x : expr) : fn =
       let op = match o with "&:" -> ( && ) | "|:" -> ( || ) | _ -> ( <> ) in
       List.fold_left (fun acc y -> join t op acc (comb t y)) (comb t (List.hd l)) (List.tl l)
   | Stable (c, len) -> leaf (stable t c len)
-  | Has_data _ | Has_room _ -> unsupported "a has_data / has_room combined with other inputs by & or ^ (the condition unit has no channel sources)"
+  | Has_data _ | Has_room _ -> unsupported "a has_data / has_room under ~:, or combined with other inputs by &: or ^: (the condition unit has no channel sources: a watched channel term is one |: term of the condition; ~: has_data q is not has_room q)"
   | _ -> unsupported "a watched condition over %s (store it into a 1-bit var first)" (match x.e with Op (o, _) -> o | Mux _ -> "mux" | Select _ -> "a bit select" | _ -> "a wide value")
 
 (* two operands into at most 2 sources: the wider ones become entries *)
@@ -298,6 +298,22 @@ let rec has_edge (x : expr) =
   | Op (_, l) -> List.exists has_edge l
   | _ -> false
 
+(* r4-fuzzfix (fuzz D8): false whenever no edge holds (edges under &: and
+   |: only, each |: arm a pulse): its fired bit alone is exact. A
+   condition with an edge that is not a pulse ([~: rises i], [rises i |:
+   is j high]) may hold as its step starts, where the fired bit (a rise of
+   the entry's out) never sets: the code reads its level first. *)
+let rec pulse (x : expr) =
+  match x.e with
+  | Rises _ | Falls _ -> true
+  | Op ("&:", l) -> List.exists pulse l
+  | Op ("|:", l) -> List.for_all pulse l
+  | _ -> false
+
+(* a waited condition whose code reads its level before the fired bit
+   (barrel_lower's wait: EVT, BNEI; barrel_model counts the 2 ops) *)
+let level_first (x : expr) = has_edge x && not (pulse x)
+
 (* how the barrel sees a condition *)
 type use =
   | Always
@@ -347,6 +363,19 @@ let lows t = List.filter (low t) (List.init (size t) Fun.id)
    not channel sources) *)
 let wait_cond (x : expr) =
   match List.filter (fun y -> not (is_chan y)) (or_terms x) with [] -> None | [ c ] -> Some c | c :: _ as l -> Some { c with e = Op ("|:", l) }
+
+(* r4-fuzzfix (fuzz D10): a WAIT has 2 sources; a timer (a timeout, a
+   wide ~elapsed's chunks) takes one. The condition unit's part of a
+   waited condition is one, each channel term one. The limit's one
+   definition: the compiler (barrel_lower's wait) and the checker
+   (barrel_model) call it. *)
+let wait_sources (x : expr) = (match wait_cond x with Some _ -> 1 | None -> 0) + List.length (List.filter is_chan (or_terms x))
+
+let check_wait ~timer (x : expr) =
+  let n = wait_sources x and room = if timer then 1 else 2 in
+  if n > room then
+    unsupported "a wait%s on %d sources (a condition and channel terms); a WAIT has 2%s" (if timer then " with a timeout (or an ~elapsed over 16 bits)" else "") n
+      (if timer then ", and its timer takes one" else "")
 
 (* ---------------- A process's conditions, before its code ---------------- *)
 

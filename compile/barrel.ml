@@ -153,9 +153,21 @@ let compile_instance board (inst : Ir.instance) =
 let compile_program board (p : Ir.program) = List.map (compile_instance board) p.instances
 
 (* r4-h3fix: the checker's words over the SRAM: the compiled count *)
+(* r4-fuzzfix (fuzz D10): and its slots (the image's check, fit_problems);
+   one compile an instance for both (the last few, by the instance) *)
+let checked : (Ir.instance * inst option) list ref = ref []
+
+let checker_compile (i : Ir.instance) =
+  match List.assq_opt i !checked with
+  | Some r -> r
+  | None ->
+      let r = match compile_instance "checker" i with { error = None; _ } as c -> Some c | _ -> None | exception _ -> None in
+      checked := (i, r) :: List.filteri (fun k _ -> k < 15) !checked;
+      r
+
 let () =
-  Protodsl.Proto.Barrel.compiled_words :=
-    Some (fun inst -> match compile_instance "checker" inst with { error = None; a_words; _ } -> Some a_words | _ -> None | exception _ -> None)
+  Protodsl.Proto.Barrel.compiled_words := Some (fun inst -> Option.map (fun c -> c.a_words) (checker_compile inst));
+  Protodsl.Proto.Barrel.compiled_slots := Some (fun inst -> Option.map (fun c -> c.slots_a) (checker_compile inst))
 (* /r4-h3fix *)
 
 (* ---------------- Fit ---------------- *)
@@ -394,8 +406,8 @@ let details i =
           List.iter
             (fun ((x0 : L.xfer), gap) ->
               let n0 = match List.find_index (fun y -> y == x0) r.xfers with Some j -> j | None -> -1 in
-              let ops = List.length (List.filter (function L.Gop _ -> true | L.Ghold _ -> false) gap) in
-              let holds = List.filter_map (function L.Ghold d -> Some (string_of_int d) | L.Gop _ -> None) gap in
+              let ops = List.length (List.filter (function L.Gop _ -> true | L.Ghold _ | L.Gdue _ -> false) gap) in
+              let holds = List.filter_map (function L.Ghold d -> Some (string_of_int d) | L.Gdue d -> Some ("+" ^ string_of_int d) | L.Gop _ -> None) gap in
               pr "      after transfer %d (same port): %d ops between%s\n" n0 ops (if holds = [] then "" else ", holds " ^ String.concat "," holds))
             x.x_from)
         r.xfers;

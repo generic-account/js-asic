@@ -49,9 +49,99 @@ tools/fuzz/dsl/repro/repro.ml, and each one is verified to reproduce.
 | D9 | med | NRZI after a 1-bit word continues from a stale level (variant C). The root is not pinned. It passes under `E2E_DETAILS=1`, which also suggests that that flag changes global compile state (a harness hazard). | `nrzi_after_1bit` | ? (related to D2?) | - |
 | D10 | low | In-language programs are refused late. `wait ~timeout (has_data q \|: is i1 high)` passes the checker but the compiler refuses it ("a WAIT has 2 sources"). `~: has_data` gets a misleading message. About 0.4% of accepted programs fail at the image with "slots > 8". | `wait_channel_or_pin`, `stuffed_after_parity` | checker/compiler disagree | The checker should refuse them, or the compiler should fit them. |
 
+#### Status after r4-fuzzfix
+
+All of D1, D2 and D4-D10 are fixed, each in the compiler
+(compile/barrel_lower.ml unless noted), with the checker's cost model
+(dsl/src/barrel_model.ml) counting the ops each fix adds. Each repro is a
+regression test in dsl/interp/test/t_fuzz.ml. Those tests run on the
+interpreter against hand-worked values (`@dsl/runtest`) and on the RTL
+(the e2e, `make rev`). `tools/fuzz/dsl/repro/repro.exe` passes every
+case, and the two refusals now come from the checker.
+
+| # | fix | test | why TV and xcheck missed it |
+|---|-----|------|-----------------------------|
+| D1 | Every hold right after a send on a constant-period line waits for the port's idle (the send's release, which is where the interpreter's timed_begin starts it). It then holds n less `hold_release_lag` (8: the cycles from the idle to the timer, measured on the RTL). The old rest was n - (p - a), and a hold under p - a was not waited for at all. The junction model gets the ADDT's value as the wait and the whole hold as the due (`Gdue`, barrel_time). RTL: exact at holds of 30 and 60, +1/+2 at 49/50. | `flag_fuzz_hold` (strict) | Timing. TV proves order and content only. xcheck compares two cost models and never runs the code. |
+| D2 | A repeating 1-bit RX item never has another item queued behind it: tport holds txr = 0 while a keep word is in its last bit, which for a 1-bit word is always. When a wider read follows, that item becomes a single word, and the next item goes right after the 1-bit IN (rx_item). | `fuzz_rx1` | TV's port model accepts an item behind a repeating word ("once when an item follows it") and does not have tport's last-bit rule. No board has a 1-bit first read on a period line. xcheck does not run code. |
+| D4 | `emit_char` BREV8s the byte on Msb_first lines, and the chars receive BREV8s each read byte back to line order. | `fuzz_chars_msb` | TV proves only the boards in dsl/examples and dsl/fanout, and none uses chars on an Msb_first line. |
+| D5 | put_word_rt shifts the word down by n - c on Msb_first lines. | `fuzz_bits_msb` | No board has a partial `~bits` field on an Msb_first line (TV's set). |
+| D6 | Constants inside a crc or parity stay pending, and flush_pending feeds them a word at a time (adjacent constants are one word: LDI, the feed, OUT). A region's start flushes the bits before it, and its end flushes its own before it drops the CRC | `fuzz_crc_const` | No board has a constant inside a crc or parity. |
+| D7 | `emit_char` NRZI-codes the whole character (nrzi_tx, LSB first). The receive decodes it (nrzi_rx). | `fuzz_chars_nrzi` | No board has chars on an Nrzi line. |
+| D9 | Root cause: put_word_rt (a field with `~bits`) neither coded its word nor moved the NRZI level, so the next word started from a stale level. It now codes the word and takes the level from its c-th bit (`nrzi_tx ~last`). The E2E_DETAILS observation was not rechecked (details runs after the image is built and changes nothing in it). | `fuzz_nrzi_bits` | The NRZI boards (usb_ls, dshot) have no `~bits` field. |
+| D8 | `Cond_net.pulse`: a condition with an edge that is not a pulse (`~: rises i`, `rises i \|: is j high`) can hold as its wait starts, and the fired bit (a rise of the entry's out) never sets then. The wait now reads the entry's level first (EVT, BNEI to its exit; `Cond_net.level_first`, which barrel_model also uses). A machine's `~on` uses `pulse` where it used `has_edge`. | `fuzz_neg_edge` | TV assumes that a WAIT on a fired source is "the condition that entry stands for, by name". The fired-versus-level difference (a sticky rise) is assumed away. |
+| D10 | `Cond_net.check_wait` holds the WAIT-sources limit (2, with one taken by a timer) in one place, and both the compiler and the checker call it. The checker also takes the compiler's own slot count when one is linked (`Proto.Barrel.compiled_slots`, registered by compile/barrel.ml, the same pattern as compiled_words): an instance the image would refuse with "slots > 8" is refused at the checker. The `~: has_data` message now names `~:`. proto.ml listed b_issues twice; it now lists them once. | `fuzz_refused`, repro `stuffed_after_parity` | xcheck checks "the compiler rejects, so the checker rejects" only on the existing boards, and none has these shapes. |
+
+The TT demo board (r4-ttcontent, docs/flow.md section 4) had a related
+bug. The SPI target lost the data byte's first bit when it shared slots.
+On Command -> Write the code read the command's last 5 bits, then did
+PABORT and a fresh 8-bit item. The PABORT dropped the data word, which had
+already started, and the new item waited for the next SCK edge. Nothing
+bounded that gap, for two reasons:
+- the command receive and the send that continues its grid share one
+  xfer, whose x_port is the send's (miso), so the Write receive (on the
+  mosi port) got no junction from it;
+- barrel_time's armed junction treats a re-arm as a start from idle.
+
+The fix is in the lowering (Goto into a self-armed state, on their
+clock). The state's item is queued behind the running word, before the
+word's last IN, and the word is not aborted. The port switches size at
+the word's end, as rx_item's hoisting does. With the fix, test `tt_spi`
+(the 3-thread board at an SCK period of 20) passes on the RTL. The
+junction model's port filter (one port per xfer) is still a gap.
+
 DSL comparator weakness: `Trace.compare` accepts any interval longer than
 the gap tolerance. Because of that, a frame 1584 cycles early (D1) passed
 the e2e. Long holds and gaps need an upper bound.
+Not changed here: r4-e2e-start reworked trace.ml (it is now in dsl-v4).
+The strict `flag_` tests compare every interval, so `flag_fuzz_hold` pins D1.
+
+`~else_` blocks were timing cuts. The lowering (else_label) cleared the
+junction, so the time from an `~else_` to the next transfer on its port
+was never checked: a goto out of the block, or a transfer in it. Each
+`~else_` now adds a junction edge from the transfer it leaves to the
+block's label, so a shared block gets every source (resolve_junctions).
+The checker's model does the same in its handler, with the machine's
+states, so the block's gotos join them. One flag in Barrel_model turns
+it off for both: `JS_BARREL_ELSE_JUNCTION=0`. `JS_BARREL_RX1_SINGLE`
+(D2) also lives there now, and the model times D2's item after the
+1-bit word's IN, as the lowering places it.
+
+What the else junction flags (jsc -v, xcheck):
+
+| board / instance | before | after | the path |
+|---|---|---|---|
+| usb_ls / usb_device | 8 | >8 | Data's stuffing `~else_` goes to Data_end, then Setup/Out, then `respond`. That is 2 bit times of hold, then the send, timed from the receive's end: 26-30 ops and hold 80, 90 cycles late at 8 slots. On that path good = 0, so Setup/Out go to Idle and the send is not reachable; the check is path-insensitive. The board was already an image SKIP (program > 1024 words). |
+| hdlc / hdlc_receiver, transfer 1 | 1 | >8 | Zero insertion's `~else_` goes to Closing, whose receive goes on in the same bit stream (their clock). This is real. The instance was already >8. |
+| hdlc / hdlc_transmitter, transfer 2 | 1 | 2 | The stream's `~else_` goes to Aborting. The instance was already >8. |
+| ps2 / keyboard_device, transfers 1-2 | | >8 | The instance was already >8. |
+| probe_and_can / can_node, transfer 5 | 1 | 2 | The instance was already >8 and was an image SKIP. |
+
+No e2e result changes. The minimized forms of the 7 fuzz mismatches
+left after the fixes have no `~else_`, so none of them comes from this
+gap.
+
+Gate on 4f744de (dsl-v4 5462b7e merged; GCE c2d-standard-8, base =
+origin/dsl-v4 5462b7e):
+
+- build, `@hw/test`, `@compile/test` and `@dsl/runtest` pass. `@xcheck`
+  passes: all 49 instances are bounded. It had 12 broken bounds before
+  the model followed the else junction and D2.
+- e2e (`make rev STEPS=e2e`): 89 pass, 63 fail, 20 skip, against base's
+  78 pass, 67 fail, 16 skip. No case that passes at base is lost. The
+  11 new passes are the t_fuzz tests and `tt_spi`.
+- sd and sd_errors go from FAIL to SKIP (image: sd_host slots > 8).
+  D2's item after the start bit's IN is due 9 cycles before it can be
+  queued on the response's 6-bit index word. At base, sd_errors showed
+  the D2 symptom (port overrun on uio0).
+- fuzz-dsl SEED=1 N=200: 109 pass, 6 mismatch, 79 refused by the
+  checker, 6 crash ("no FIFO inq", a harness gap). The 6 mismatches
+  (s1_62, 64, 99, 108, 147, 173) are new findings, not in D1-D10, and
+  not investigated here.
+- make prove (local, prlimit 3 GB): 55/55 spec obligations proved. TV:
+  30 PROVED, 0 REFUTED, 2 STUB, 10 TIMEOUT, 3 XFAIL, 3 UNKNOWN. The
+  UNKNOWNs are hdlc_transmitter, can_node and usb_device: TV runs out of
+  memory ("allocation failure during minor GC", also at 6 GB), which
+  makes `make prove` exit 2.
 
 ### ISA level
 

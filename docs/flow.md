@@ -278,6 +278,11 @@ SRAMs, 71.8% core use, longest path 8.69 ns.
     interpreter takes it at 12, and the line allows 10. A guess: the compiler's
     timing does not bound the re-arm of the receive after a push when
     the thread shares the slots. The TT test runs SCK at 32 cycles.
+    **Fixed in r4-fuzzfix.** Command -> Write did PABORT and re-armed the
+    receive after the command's last IN, which dropped the data word that
+    had already started. Nothing bounded that gap (docs/reviews/fuzz.md,
+    the TT note). The state's item is now queued behind the running word.
+    dsl/interp/test/t_fuzz.ml `tt_spi` (SCK period 20) passes on the RTL.
   - **round 3, item f**: i2s's late @T was the send start delay on a
     line its peer clocks (dropped there); its clock_stopped had fired
     before it was armed (go now clears the cond counts, Bhost 6);

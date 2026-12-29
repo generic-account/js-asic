@@ -1,0 +1,238 @@
+(* r4-fuzzfix: the DSL fuzzer's compiler findings (docs/reviews/fuzz.md
+   D1-D10; tools/fuzz/dsl/repro/repro.ml has the shrunk programs), each a
+   small board whose RTL run (e2e) differed from the interpreter's; and
+   the 3-thread SPI target of the TT demo board (r4-ttcontent). In the
+   interpreter these check hand-worked values; in the e2e the RTL's pins
+   and host values are compared with them (flag_: strictly, every
+   interval). What an engine issues in cycle n is on the wire in n + 1. *)
+open Protodsl
+open Dut
+open Harness
+module I = Interp
+
+let ( => ) = Proto.( => )
+let place = Proto.place
+let ui = Proto.ui and uo = Proto.uo and uio = Proto.uio
+let low_ = Some { I.value = false; enable = true }
+
+(* the edges of a frame of [bits] (wire order) on a pin idle high: bit k
+   from [s + k p], the release (high) after the last *)
+let wave s p bits =
+  let rec go k lvl = function
+    | [] -> if lvl then [] else [ (s + (k * p), true) ]
+    | b :: r -> (if b <> lvl then [ (s + (k * p), b) ] else []) @ go (k + 1) b r
+  in
+  go 0 true bits
+
+let msb n v = List.init n (fun i -> (v lsr (n - 1 - i)) land 1 = 1)
+
+(* CRC over wire-order bits (proto.mli crc) *)
+let crc_bits ~width ~poly bits =
+  let m = (1 lsl width) - 1 in
+  let r = List.fold_left (fun r b -> let f = b <> ((r lsr (width - 1)) land 1 = 1) in ((r lsl 1) land m) lxor if f then poly else 0) 0 bits in
+  msb width r
+
+module P = struct
+  open Protodsl.Proto
+
+  let%pin o = output and i = input and a = input
+  let%param p8 = bits 8 and q16 = bits 16 and d4 = bits 4
+  let%var r8 = bits 8 and w16 = bits 16
+  let%to_host log = bits 16
+  let%from_host inq = bits 16
+  let l20 = line ~tx:o (Timing.period (cycles 20))
+  let r20 = line ~rx:i (Timing.period (cycles 20))
+  let l40 = line ~tx:o (Timing.period (cycles 40))
+  let r40 = line ~rx:i (Timing.period (cycles 40))
+  let n20 = line ~tx:o ~coding:Nrzi ~bit_order:Lsb_first (Timing.period (cycles 20))
+  let nr20 = line ~rx:i ~coding:Nrzi ~bit_order:Lsb_first (Timing.period (cycles 20))
+
+  (* D1: a hold under the bit's tail after a send *)
+  let%transaction hold_between = [ send l20 [ field p8 ]; hold (cycles 30); send l20 [ reserved (zero 7) ] ]
+  let%process holder = [ hold_between ]
+
+  (* D2: a receive's first item 1 bit, then a byte *)
+  let%transaction rx1_send = [ hold (cycles 50); send l40 [ reserved gnd; field p8 ]; hold (cycles 200) ]
+  let%transaction rx1_recv = [ wait (falls i) ~timeout:(cycles 5000) ~else_:[ fail 2 ]; receive r40 [ reserved gnd; field r8 ]; push log (zero 8 @: r8) ]
+  let%process rx1_sender = [ rx1_send ]
+  let%process rx1_receiver = [ rx1_recv ]
+
+  (* D4: chars on an Msb_first line; D7: on an Nrzi line *)
+  let%transaction chars_send = [ hold (cycles 50); send l20 [ chars ~stop:2 [ field q16 ] ]; hold (cycles 100) ]
+  let%transaction chars_recv = [ receive r20 [ chars ~stop:2 ~else_:[ fail 3 ] [ field w16 ] ]; push log w16 ]
+  let%process chars_sender = [ chars_send ]
+  let%process chars_receiver = [ chars_recv ]
+  let%transaction nchars_send = [ hold (cycles 50); send n20 [ chars ~stop:2 [ field p8 ] ]; hold (cycles 100) ]
+  let%transaction nchars_recv = [ receive nr20 [ chars ~stop:2 ~else_:[ fail 3 ] [ field r8 ] ]; push log (zero 8 @: r8) ]
+  let%process nchars_sender = [ nchars_send ]
+  let%process nchars_receiver = [ nchars_recv ]
+
+  (* D5: field ~bits on an Msb_first line; D9: on an Nrzi line, then a word *)
+  let%transaction bits_send = [ send l20 [ field ~bits:(of_int ~width:8 5) q16 ] ]
+  let%process bits_sender = [ bits_send ]
+  let%transaction nbits_send = [ send n20 [ field ~bits:(of_int ~width:8 1) d4; field d4 ] ]
+  let%process nbits_sender = [ nbits_send ]
+
+  (* D6: constants inside a crc and a parity *)
+  let%transaction crc_const = [ send l20 [ crc ~width:8 ~poly:7 [ reserved (of_int ~width:7 5) ] ] ]
+  let%transaction par_const = [ send l20 [ crc ~width:1 ~poly:1 [ reserved (of_int ~width:3 1) ] ] ]
+  let%process crc_sender = [ crc_const ]
+  let%process par_sender = [ par_const ]
+
+  (* D8: a negated edge, true as the wait starts *)
+  let%transaction neg_edge = [ wait (~:(rises a)); push log (of_int ~width:16 1) ]
+  let%transaction neg_edge_tmo = [ wait (~:(falls a)) ~timeout:(cycles 50) ~else_:[ push log (of_int ~width:16 2) ]; push log (of_int ~width:16 1) ]
+  let%process neg_edger = [ neg_edge; neg_edge_tmo ]
+
+  (* D10: a timeout and two sources (refused by the checker) *)
+  let%transaction chan_or_pin = [ wait (has_data inq |: is a high) ~timeout:(cycles 100); push log (of_int ~width:16 1) ]
+  let%process chan_or_pinner = [ chan_or_pin ]
+end
+
+(* an SPI controller, mode 0, SCK period 20: three bytes out *)
+module Ctl20 = struct
+  open Protodsl.Proto
+
+  let%pin sck = output and mosi = output
+  let%pin cs_n = inout
+  let%param b0 = bits 8 and b1 = bits 8 and b2 = bits 8
+  let spi = line ~tx:mosi (Timing.clocked ~sample:Rise sck ~t_low:(cycles 10) ~t_high:(cycles 10))
+  let%transaction transfer = [ hold (cycles 200); drive cs_n low; hold (cycles 20); send spi [ field b0; field b1; field b2 ]; hold (cycles 20); drive cs_n high; hold (cycles 20) ]
+  let%process ctl20 = [ transfer ]
+end
+
+let barrel_program name insts =
+  let t = !Proto.target in
+  Proto.target := Proto.Barrel { sram_words = Proto.default_sram_words };
+  Fun.protect ~finally:(fun () -> Proto.target := t) (fun () -> program name insts)
+
+let one_tx name proc tr ?(setup = fun _ -> ()) cycles want =
+  let pa = barrel_program name [ place proc P.[ o => uo 0 ] ] in
+  let bn = bench [ pa ] [ ("o", [ (0, uo 0) ]) ] in
+  let c = chip bn 0 in
+  let inst = (List.hd pa.instances).i_name in
+  setup (fun n v -> I.write c inst n v);
+  I.start c inst tr;
+  run bn cycles;
+  check_eq (name ^ ": done") show_status I.Done (I.status c inst);
+  check_eq (name ^ ": o edges") show_edges want (edges bn "o")
+
+(* D1: 8 zeros from 1, released at 161; the hold of 30 from the release
+   (timed_begin's S2), the 7 zeros from 191 (the RTL sent them at 161) *)
+let fz_hold () =
+  print_endline "fuzz D1: a hold of 30 between two sends (bit 20)";
+  one_tx "hold" P.holder "hold_between" ~setup:(fun w -> w "p8" (bits 8 0)) 500 [ (1, false); (161, true); (191, false); (331, true) ]
+
+(* a sender on uo 0 and a receiver on ui 0, one wire *)
+let pair name ps pr ~tx ~rx ?(setup = fun _ -> ()) cycles =
+  let pa = barrel_program name [ place ps P.[ o => uo 0 ]; place pr P.[ i => ui 0 ] ] in
+  let bn = bench [ pa ] [ ("w", [ (0, uo 0); (0, ui 0) ]) ] in
+  let c = chip bn 0 in
+  let si = (List.nth pa.instances 0).i_name and ri = (List.nth pa.instances 1).i_name in
+  setup (fun n v -> I.write c si n v);
+  I.start c ri rx;
+  I.start c si tx;
+  run bn cycles;
+  check_eq (name ^ ": sender done") show_status I.Done (I.status c si);
+  check_eq (name ^ ": receiver done") show_status I.Done (I.status c ri);
+  (bn, drain c ri "log")
+
+(* D2: the receiver's 1-bit RX word ahead of the byte's (the port took no
+   item behind it: overrun, never done) *)
+let fz_rx1 () =
+  print_endline "fuzz D2: a receive's first item 1 bit, then a byte (bit 40)";
+  let _, got = pair "rx1" P.rx1_sender P.rx1_receiver ~tx:"rx1_send" ~rx:"rx1_recv" ~setup:(fun w -> w "p8" (bits 8 0xa5)) 800 in
+  check_eq "rx1: pushed" show_hexes [ 0xa5 ] got
+
+(* D4: 0x12 then 0x34, each character start, bit 7 .. bit 0, 2 stops, from
+   51 (the hold of 50) *)
+let fz_chars_msb () =
+  print_endline "fuzz D4: chars on an Msb_first line (bit 20)";
+  let bn, got = pair "chars" P.chars_sender P.chars_receiver ~tx:"chars_send" ~rx:"chars_recv" ~setup:(fun w -> w "q16" (bits 16 0x1234)) 800 in
+  check_eq "chars: pushed" show_hexes [ 0x1234 ] got;
+  let ch v = (false :: msb 8 v) @ [ true; true ] in
+  check_eq "chars: w edges" show_edges (wave 51 20 (ch 0x12 @ ch 0x34)) (edges bn "w")
+
+(* D7: the character NRZI-coded (a 0 toggles), LSB first: 0xa5 *)
+let fz_chars_nrzi () =
+  print_endline "fuzz D7: chars on an Nrzi line (bit 20)";
+  let bn, got = pair "nchars" P.nchars_sender P.nchars_receiver ~tx:"nchars_send" ~rx:"nchars_recv" ~setup:(fun w -> w "p8" (bits 8 0xa5)) 800 in
+  check_eq "nchars: pushed" show_hexes [ 0xa5 ] got;
+  let data = false :: List.init 8 (fun k -> (0xa5 lsr k) land 1 = 1) @ [ true; true ] in
+  let lv = ref true in
+  let coded = List.map (fun b -> if not b then lv := not !lv; !lv) data in
+  check_eq "nchars: w edges" show_edges (wave 51 20 coded) (edges bn "w")
+
+(* D5: the first 5 bits of 0x1234 in wire order (MSB first): 00010 *)
+let fz_bits_msb () =
+  print_endline "fuzz D5: field ~bits:5 on an Msb_first line";
+  one_tx "bits" P.bits_sender "bits_send" ~setup:(fun w -> w "q16" (bits 16 0x1234)) 300 (wave 1 20 (List.filteri (fun k _ -> k < 5) (msb 16 0x1234)))
+
+(* D9: d4 = 0: 1 + 4 zeros NRZI from idle high, a toggle each bit (the
+   second word went on from a stale level) *)
+let fz_nrzi_bits () =
+  print_endline "fuzz D9: Nrzi, a 1-bit ~bits field then a word";
+  one_tx "nbits" P.nbits_sender "nbits_send" ~setup:(fun w -> w "d4" (bits 4 0)) 300 [ (1, false); (21, true); (41, false); (61, true); (81, false); (101, true) ]
+
+(* D6: the CRC-8 (poly 7) of 0000101, and the even parity of 001 *)
+let fz_crc_const () =
+  print_endline "fuzz D6: constants inside a crc and a parity";
+  let b7 = msb 7 5 in
+  one_tx "crc" P.crc_sender "crc_const" 600 (wave 1 20 (b7 @ crc_bits ~width:8 ~poly:7 b7));
+  one_tx "parity" P.par_sender "par_const" 300 (wave 1 20 [ false; false; true; true ])
+
+(* D8: a stays low: ~: rises a holds at once.  D10 (no chip, so here
+   rather than its own e2e test): a wait with a timeout on a channel and
+   a pin is refused by the checker, as by the compiler *)
+let fz_neg_edge () =
+  print_endline "fuzz D10: a wait with a timeout on a channel and a pin";
+  check "refused" (match barrel_program "chanpin" [ place P.chan_or_pinner P.[ a => ui 1 ] ] with _ -> false | exception _ -> true);
+  print_endline "fuzz D8: a negated edge in a wait";
+  let pa = barrel_program "negedge" [ place P.neg_edger P.[ a => ui 1 ] ] in
+  let bn = bench [ pa ] [ ("a", [ (0, ui 1) ]) ] in
+  drive bn "a" (fun _ -> low_);
+  let c = chip bn 0 in
+  let inst = (List.hd pa.instances).i_name in
+  I.start c inst "neg_edge";
+  run bn 100;
+  check_eq "no timeout: done" show_status I.Done (I.status c inst);
+  I.start c inst "neg_edge_tmo";
+  run bn 200;
+  check_eq "timeout: done" show_status I.Done (I.status c inst);
+  check_eq "pushed" show_ints [ 1; 1 ] (drain c inst "log")
+
+(* The TT demo board (e2e/tt/tt_script.ml): UART transmitter and receiver
+   and the SPI target, three threads; the controller writes register 5 <-
+   0xab, 0xcd at an SCK period of 20 (the RTL lost the data byte's first
+   bit at 22 or less: it pushed 0x0557) *)
+let tt_spi () =
+  print_endline "TT demo board: the SPI target beside the UART's threads, SCK period 20";
+  let ctl = program "ctl20" [ place Ctl20.ctl20 Ctl20.[ sck => uo 0; mosi => uo 1; cs_n => uio 0 ] ] in
+  let tt =
+    program "tt_demo"
+      [ Uart.(place transmitter [ tx => uo 0 ]); Uart.(place receiver [ rx => ui 0 ]);
+        Spi.(place spi_target [ sck => ui 1; mosi => ui 2; cs_n => ui 3; miso => uio 0 ]) ]
+  in
+  let bn =
+    bench [ ctl; tt ]
+      [ ("sck", [ (0, uo 0); (1, ui 1) ]); ("mosi", [ (0, uo 1); (1, ui 2) ]); ("miso", [ (1, uio 0) ]); ("cs_n", [ (0, uio 0); (1, ui 3) ]);
+        ("utx", [ (1, uo 0) ]); ("urx", [ (1, ui 0) ]) ]
+  in
+  drive bn "urx" (fun _ -> Some { I.value = true; enable = true });
+  let ca = chip bn 0 and cb = chip bn 1 in
+  let names = List.map (fun (i : Ir.instance) -> i.i_name) tt.instances in
+  let tx = List.nth names 0 and rx = List.nth names 1 and spi = List.nth names 2 in
+  List.iter2 (fun n v -> I.write ca "ctl20" n (bits 8 v)) [ "b0"; "b1"; "b2" ] [ 0x05; 0xab; 0xcd ];
+  I.write cb tx "baud_divisor" (bits 16 32);
+  I.write cb rx "baud_divisor" (bits 16 32);
+  I.start cb tx "send_bytes";
+  I.start cb rx "receive_bytes";
+  I.start cb spi "serve";
+  I.start ca "ctl20" "transfer";
+  run bn 1000;
+  check_eq "controller done" show_status I.Done (I.status ca "ctl20");
+  check_eq "writes" show_hexes [ 0x05ab; 0x05cd ] (drain cb spi "writes")
+
+let tests =
+  [ ("flag_fuzz_hold", fz_hold); ("fuzz_rx1", fz_rx1); ("fuzz_chars_msb", fz_chars_msb); ("fuzz_chars_nrzi", fz_chars_nrzi); ("fuzz_bits_msb", fz_bits_msb);
+    ("fuzz_nrzi_bits", fz_nrzi_bits); ("fuzz_crc_const", fz_crc_const); ("fuzz_neg_edge", fz_neg_edge); ("tt_spi", tt_spi) ]

@@ -55,8 +55,8 @@ let divisor = 32 (* UART: cycles a bit *)
    the chip (every package) this board's target, sharing the slots with
    the UART's two threads, misses the first bit of the data byte after the
    command at a period of 22 or less (the interpreter takes it at 12): an
-   open e2e divergence (docs/flow.md section 4, r4-ttcontent). 32 has
-   margin. *)
+   e2e divergence (docs/flow.md section 4, r4-ttcontent), fixed in
+   r4-fuzzfix (the e2e test tt_spi passes at 20). 32 has margin. *)
 let half = 16
 let tx_bytes = [ 0x4a; 0x53; 0x00; 0xff ]
 let rx_bytes = [ 0x54; 0x54; 0xa5 ]
