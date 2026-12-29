@@ -54,8 +54,8 @@ let decode_tx bn =
       let rec gaps = function a :: (b :: _ as r) -> (b - a) :: gaps r | _ -> [] in
       (chars [] bits, gaps e)
 
-let mk ?(loop = true) () =
-  bench [ Proto.ir Hart.board ] ((if loop then [ ("fsk", [ (0, uo 0); (0, ui 0) ]) ] else [ ("fsk", [ (0, ui 0) ]); ("tx", [ (0, uo 0) ]) ]) @ [ ("demod", [ (0, uio 0) ]) ])
+let mk ?(loop = true) ?(prog = Hart.board) () =
+  bench [ Proto.ir prog ] ((if loop then [ ("fsk", [ (0, uo 0); (0, ui 0) ]) ] else [ ("fsk", [ (0, ui 0) ]); ("tx", [ (0, uo 0) ]) ]) @ [ ("demod", [ (0, uio 0) ]) ])
 
 let run () =
   print_endline "hart: TX looped into the demodulator and receiver";
@@ -86,6 +86,27 @@ let run () =
   check_eq "receiver: the message after the preamble, parity good" show_hexes (List.map (fun b -> 0x100 lor b) msg)
     (List.filteri (fun i _ -> i >= n - 3) got);
   check "receiver: at least 3 preamble characters 0xFF good" (List.length (List.filter (( = ) 0x1FF) got) >= 3);
+  let wire = List.map fst (edges bn "fsk") in
+  if Hart.neutral then begin
+    print_endline "hart: the direct form (Coding.cells ~n:66 ~states:6) makes the same wire";
+    let bn2 = mk ~prog:(Lazy.force Hart.board_cells) () in
+    let c2 = chip bn2 0 in
+    List.iter (fun b -> ignore (I.push c2 "hart_tx_cells" "tx_bytes" (bits 8 b))) msg;
+    I.write c2 "hart_tx_cells" "n_bytes" (bits 6 (List.length msg));
+    I.write c2 "hart_tx_cells" "preamble" (bits 5 5);
+    I.start c2 "hart_demod" "demodulate";
+    I.start c2 "hart_rx" "receive_bytes";
+    run bn2 40_000;
+    I.start c2 "hart_tx_cells" "send_message_c";
+    run_until ~limit:10_000_000 bn2 (fun () -> I.status c2 "hart_tx_cells" = I.Done);
+    run bn2 200_000;
+    let w2 = List.map fst (edges bn2 "fsk") in
+    let rel l = match l with [] -> [] | h :: _ -> List.map (fun t -> t - h) l in
+    check_eq "cells form: the same crossings (relative to the first)" show_int (List.length wire) (List.length w2);
+    check "cells form: every crossing at the same offset" (rel wire = rel w2);
+    let got2 = drain c2 "hart_rx" "rx_bytes" in
+    check_eq "cells form: received message" show_hexes (List.map (fun b -> 0x100 lor b) msg) (List.filteri (fun i _ -> i >= List.length got2 - 3) got2)
+  end;
   List.iter
     (fun scale ->
       Printf.printf "hart: receiver from an ideal Bell 202 source, x%.2f\n" scale;

@@ -76,18 +76,25 @@ let%from_host tx_data = bits 8 ~depth:16
 let rx_line = line ~rx:aux ~coding:Manchester (Timing.period (cycles bit))
 let%to_host reply = bits 8 ~depth:20 (* the reply command byte, then the data *)
 let%result rcount = bits 5 (* bytes in the reply *)
-let%var h = bits 8 and tb = bits 8 and nd = bits 5
+let%var h = bits 8 and tb = bits 8 and nd = bits 5 and di = bits 5
+let%table buf = array ~len:16 (bits 8) (* the write data, popped before the request *)
 
 type err = Timeout | No_sync
-type st = Data | Stop | Hunt | Got
+type st = Stop | Hunt | Got
+
+(* each data byte's cells are worked out in the cell before it: a
+   separate send per byte (pop + encode in the run between) continues the
+   grid with 15 cycles for its run, and is late (Timing_violation "a
+   transfer continuing a bit grid starts 27 cycles late") *)
+let data_items = List.init 16 (fun k -> branch (nd >:. k) [ field (man8 buf.%(of_int ~width:4 k)) ])
 
 let%transaction transact =
   [ nd := n_data;
-    send tx_line [ sync; field (man8 (comm @: addr.:[19, 16])); field (man8 addr.:[15, 8]); field (man8 addr.:[7, 0]); branch (~:addr_only) [ field (man8 len) ] ];
-    machine Data (function
-      | Data -> [ branch (nd ==:. 0) [ goto Stop ] ~else_:[ pop tx_data ~into:tb; nd := nd -:. 1; send tx_line [ field (man8 tb) ]; goto Data ] ]
+    loop ~index:di nd [ pop tx_data ~into:tb; buf.%(di) <- tb ];
+    send tx_line ([ sync; field (man8 (comm @: addr.:[19, 16])); field (man8 addr.:[15, 8]); field (man8 addr.:[7, 0]); branch (~:addr_only) [ field (man8 len) ] ] @ data_items @ [ stop ]);
+    machine Stop (function
       | Stop ->
-          [ send tx_line [ stop ];
+          [
             (* the reply: its first transition within 400 us of the STOP *)
             wait (falls aux) ~timeout:(us 400) ~else_:[ fail Timeout ];
             goto Hunt ]
@@ -98,7 +105,7 @@ let%transaction transact =
       | Got ->
           [ (* the sync end's fall: data from 2 UI; start inside the first bit's first half *)
             hold (cycles_of ~min:(cycles 4) ((gnd @: h) +: (gnd @: srl h 2)));
-            receive rx_line [ stream ~count:rcount ~until:(stable (is aux high) ~for_:(us 3)) ~into:reply ] ]) ]
+            receive rx_line [ stream ~count:rcount ~until:(stable (is aux high) ~for_:(us 3)) reply ] ]) ]
 
 let%process dp_source = [ transact ]
 let%program board = chip [ place dp_source [ aux => uio 0 ] ]

@@ -105,8 +105,9 @@ let run () =
     [ c12; c12; c12; (1 lsl 22) lor c15; (2 lsl 22) lor c20 ]
     (drain c "sirc_rx" "codes");
   check_eq "receiver: no frames of another length" show_ints [] (drain c "sirc_rx" "bad");
+  if Sirc.neutral then begin
   print_endline "sirc: the cells form (Coding.cells carrier) makes the same LED waveform";
-  let bn2 = mk Sirc.board_cells in
+  let bn2 = mk (Lazy.force Sirc.board_cells) in
   let c2 = chip bn2 0 in
   I.start c2 "sirc_rx" "receive_codes";
   run bn2 1000;
@@ -121,3 +122,4 @@ let run () =
     (List.map (fun (_, v, n, _, _) -> (n, v)) fr2);
   check "cells form: carrier and timing" (List.for_all (fun (_, _, _, c, ok) -> c && ok) fr2);
   check_eq "cells form: receiver" show_hexes [ (2 lsl 22) lor c20 ] (drain c2 "sirc_rx" "codes")
+  end

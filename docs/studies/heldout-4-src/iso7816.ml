@@ -78,24 +78,55 @@ type err = No_atr | Bad_ts | Timeout | Parity | Bad_tck | Bad_proc
 let%var inv = bits 1 and rb = bits 8 and tb = bits 8 and pok = bits 1
 let%var y = bits 4 and k = bits 4 and tck = bits 1 and x = bits 8 and ph = bits 4 and lvl = bits 3
 let%var nx = bits 8 and xg = bits 22 and tries = bits 3 and card_last = bits 1
-let%var dir = bits 1 and hc = bits 3 and ins = bits 8 and rem = bits 9 and one = bits 1 and tp = bits 1
+let%var dir = bits 1 and hc = bits 3 and ins = bits 8 and rem = bits 9 and one = bits 1 and tp = bits 1 and sig_seen = bits 1
 let%anchor rr = anchor (* RST's rise *)
 let%anchor cs = anchor (* the leading edge of the last character, either way *)
 
 let wt = window (cycles 0) (e 9600)
-let char_even = chars ~parity:`Even ~ok:pok ~stop:1 [ field rb ]
-let char_odd = chars ~parity:`Odd ~ok:pok ~stop:1 [ field rb ]
+let char_even () = chars ~parity:`Even ~ok:pok ~stop:1 [ field rb ]
+let char_odd () = chars ~parity:`Odd ~ok:pok ~stop:1 [ field rb ]
 
 (* ph: 1 T0, 2 TA, 3 TB, 4 TC, 5 TD, 6 historical, 7 TCK, 8 procedure, 9 data from the card, 10 SW2 *)
 type st = Rx | Got | Next | Atr_done | Cmd | Tx_next | Tx | Send | Tx_done
+type wst = Wait | Late
 
-let%transaction session =
+(* Two forms of the timing:
+   - anchored (the direct form, interpreter only): the answer window from
+     RST's rise ([receive ~from:rr ~at:(window 400 40000 clocks)]), WT
+     from the last leading edge ([~from:cs ~at:(window 0 WT)]), the error
+     signal's end, the guard times ([hold ~from:cs]). The barrel refuses
+     anchors over 2^15 cycles (32 704; 12 etu is 71 424): "~at over 2^15
+     cycles from its anchor".
+   - chip form: the answer window's upper end as a [machine ~on] on
+     [stable (is io high)] (from reset, so the activation's time is
+     added; the 400-clock lower limit is not checked); WT not bounded
+     (past the condition unit's reach, below); the
+     guard times and the error signal as plain holds after the transfer
+     (they are "at least" times: the run only adds). *)
+let session_steps ~anchored =
+  let rx_char ln invert =
+    let ch () = if invert then char_odd () else char_even () in
+    if anchored then [ receive ~mark:cs ~from:cs ~at:wt ~else_:[ fail Timeout ] ln [ ch () ] ] @ (if invert then [ rb := ~:rb ] else [])
+    else
+      (* WT is not bounded on the chip form: 9600 etu (57 139 200 cycles,
+         952 ms) is past the condition unit's [stable] reach ("56 held
+         entries chained (at most 4095 x 256 cycles each); the condition
+         unit has 4 with a counter"); the host's stop (deactivation) is the
+         timeout *)
+      [ receive ln [ ch () ] ] @ (if invert then [ rb := ~:rb ] else [])
+  in
+  let after_rx t = if anchored then hold ~from:cs (e t) else hold (cycles ((t * etu) - (21 * etu / 2))) in
+  let after_tx t = if anchored then hold ~from:cs (e t) else hold (cycles ((t - 11) * etu)) in
   [ drive vcc high;
     hold (us 100) (* VCC up; the host starts CLK in this time *);
     hold (cycles (512 * clk_div)) (* RST low for 512 clocks (>= 400) *);
     drive rst high;
-    hold ~mark:rr (cycles 1);
-    receive ~from:rr ~at:(window (cycles (400 * clk_div)) (cycles (40_000 * clk_div))) ~else_:[ fail No_atr ] ~mark:cs dir_line [ char_even ];
+    (if anchored then hold ~mark:rr (cycles 1) else hold (cycles 1));
+    (if anchored then receive ~from:rr ~at:(window (cycles (400 * clk_div)) (cycles (40_000 * clk_div))) ~else_:[ fail No_atr ] ~mark:cs dir_line [ char_even () ]
+     else
+       machine Wait ~on:[ (stable (is io high) ~for_:(cycles ((40_000 * clk_div) + 6000 + (512 * clk_div))), Late) ] (function
+         | Wait -> [ receive dir_line [ char_even () ] ]
+         | Late -> [ fail No_atr ]));
     branch (rb ==:. 0x3B) [] ~else_:[ branch (rb ==:. 0x03) [ inv := vdd ] ~else_:[ fail Bad_ts ] ];
     push atr (mux2 inv (of_int ~width:8 0x3F) (of_int ~width:8 0x3B));
     ph := of_int ~width:4 1;
@@ -105,12 +136,12 @@ let%transaction session =
       | Rx ->
           [ hold (cycles 1) (* a fresh receive: ~at is for a transfer that does not continue the grid *);
             branch inv
-              [ receive ~mark:cs ~from:cs ~at:wt ~else_:[ fail Timeout ] inv_line [ char_odd ]; rb := ~:rb ]
-              ~else_:[ receive ~mark:cs ~from:cs ~at:wt ~else_:[ fail Timeout ] dir_line [ char_even ] ];
+              (rx_char inv_line true)
+              ~else_:(rx_char dir_line false);
             branch (~:pok)
               [ (* error signal: from 10.5 etu (the stop bit's read) to 12 etu *)
                 drive io low;
-                hold ~from:cs (e 12);
+                after_rx 12;
                 drive io released;
                 tries := tries +:. 1;
                 branch (tries ==:. 4) [ fail Parity ];
@@ -165,21 +196,26 @@ let%transaction session =
                   goto Tx ] ]
       | Tx ->
           [ (* guard time: 16 etu after the card's character, 12 + N after ours *)
-            branch card_last [ hold ~from:cs (e 16) ] ~else_:[ hold ~from:cs (e 12) ];
+            branch card_last [ after_rx 16 ] ~else_:[ after_tx 12 ];
             hold (cycles_of xg);
             goto Send ]
       | Send ->
           [ branch inv
-              [ send ~mark:cs inv_line [ chars ~parity:`Odd ~stop:1 [ field (~:tb) ] ] ]
-              ~else_:[ send ~mark:cs dir_line [ chars ~parity:`Even ~stop:1 [ field tb ] ] ];
-            (* the send ends at 11 etu (its stop bit's end, as the
-               interpreter times a chars send): the error signal is read
-               there, 11 +- 0.2 etu; [hold ~from:cs (e 11)] here is a
-               Timing_violation (it starts a cycle after its end) *)
-            branch (is io low)
-              [ (* the card's error signal: repeat 2 etu after it ends *)
+              [ (if anchored then send ~mark:cs inv_line else send inv_line) [ chars ~parity:`Odd ~stop:1 [ field (~:tb) ] ] ]
+              ~else_:[ (if anchored then send ~mark:cs dir_line else send dir_line) [ chars ~parity:`Even ~stop:1 [ field tb ] ] ];
+            (* the card's error signal. Read at 11 etu ([hold ~from:cs (e 11);
+               branch (is io low)]) it was a Timing_violation, and the
+               branch right after the send (which ends at 11 etu, the stop
+               bit's end) read I/O high although the card held it low from
+               10.5 etu. Workaround: wait for I/O low up to half an etu
+               after the send (to 11.5 etu). *)
+            sig_seen := vdd;
+            wait (is io low) ~timeout:(cycles (etu / 2)) ~else_:[ sig_seen := gnd ];
+            branch sig_seen
+              [ (* the card's error signal: repeat 2 etu after it ends (+ N) *)
                 wait (is io high);
                 hold (e 2);
+                hold (cycles_of xg) (* and the guard time: 14 + N etu from the rejected one's start *);
                 tries := tries +:. 1;
                 branch (tries ==:. 4) [ fail Parity ];
                 goto Send ];
@@ -191,9 +227,19 @@ let%transaction session =
               [ branch (one |: (rem ==:. 0)) [ ph := of_int ~width:4 8; goto Rx ] ~else_:[ goto Tx_next ] ]
               ~else_:[ branch (hc ==:. 5) [ ph := of_int ~width:4 8; goto Rx ] ~else_:[ goto Tx_next ] ] ]) ]
 
+let%transaction session = session_steps ~anchored:false
 let%process reader = [ session ]
 
 let%program board =
   chip [ place card_clock [ clk => uo 0 ]; place reader [ rst => uo 1; vcc => uo 2; io => uio 0 ] ]
 
-let programs = [ ("board", board) ]
+(* the anchored form, declared on the neutral target only (the barrel
+   checker refuses it as it is declared) *)
+let neutral = match !target with Neutral -> true | Barrel _ -> false
+let board_anchored =
+  lazy
+    (let session = Declare.transaction "session" (session_steps ~anchored:true) in
+     let reader = Declare.process "reader" [ session ] in
+     Declare.program "board_anchored" (chip [ place card_clock [ clk => uo 0 ]; place reader [ rst => uo 1; vcc => uo 2; io => uio 0 ] ]))
+
+let programs = ("board", board) :: (if neutral then [ ("board_anchored", Lazy.force board_anchored) ] else [])

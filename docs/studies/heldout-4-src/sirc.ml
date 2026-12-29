@@ -100,8 +100,6 @@ let cells_line = line ~tx:ir_led ~idle:low ~coding:carrier_coding (Timing.period
 let burst_c k = reserved (ones (per_t * k))
 let dark_c = reserved (zero per_t)
 
-let%transaction transmit_c = prologue @ [ frame_steps ~anchored:true ~burst:burst_c ~space:dark_c cells_line ]
-let%process sirc_tx_cells = [ transmit_c ]
 
 (* ---------------- receiver ---------------- *)
 
@@ -145,6 +143,15 @@ let%transaction receive_codes =
 let%process sirc_rx = [ receive_codes ]
 
 let%program board = chip [ place sirc_tx [ ir_led => uo 0 ]; place sirc_rx [ ir_in => ui 0 ] ]
-let%program board_cells = chip [ place sirc_tx_cells [ ir_led => uo 0 ]; place sirc_rx [ ir_in => ui 0 ] ]
+(* The cells form is declared only on the neutral target: the barrel
+   checker refuses a Coding.cells process as it is declared
+   (Proto.Declare.process raises "not on the barrel target yet"), which
+   would abort the whole module, the chip form's report included. *)
+let board_cells =
+  lazy
+    (let transmit_c = Declare.transaction "transmit_c" (prologue @ [ frame_steps ~anchored:true ~burst:burst_c ~space:dark_c cells_line ]) in
+     let sirc_tx_cells = Declare.process "sirc_tx_cells" [ transmit_c ] in
+     Declare.program "board_cells" (chip [ place sirc_tx_cells [ ir_led => uo 0 ]; place sirc_rx [ ir_in => ui 0 ] ]))
 
-let programs = [ ("board", board); ("board_cells", board_cells) ]
+let neutral = match !target with Neutral -> true | Barrel _ -> false
+let programs = ("board", board) :: (if neutral then [ ("board_cells", Lazy.force board_cells) ] else [])

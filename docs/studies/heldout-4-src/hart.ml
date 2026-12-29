@@ -79,8 +79,6 @@ let fsk_coding = Coding.cells ~n:ncell ~states:6 (fun ~bit ~state -> wave ~bit ~
 let cells_line = line ~tx:fsk_out ~idle:low ~bit_order:Lsb_first ~coding:fsk_coding (Timing.period (cycles bit_tx))
 let char_c () = [ send cells_line [ reserved gnd; crc ~width:1 ~poly:1 ~xor_out:1 [ field tb ]; reserved vdd ] ]
 
-let%transaction send_message_c = message char_c
-let%process hart_tx_cells = [ send_message_c ]
 
 (* chip form: 66 NRZ cells a bit, MSB (the first cell) first *)
 let nrz_line = line ~tx:fsk_out ~idle:low (Timing.period (cycles cell))
@@ -151,7 +149,16 @@ let%process hart_rx = [ receive_bytes ]
 let%program board =
   chip [ place hart_tx [ fsk_out => uo 0 ]; place hart_demod [ fsk_in => ui 0; demod_out => uio 0 ]; place hart_rx [ demod_in => uio 0 ] ]
 
-let%program board_cells =
-  chip [ place hart_tx_cells [ fsk_out => uo 0 ]; place hart_demod [ fsk_in => ui 0; demod_out => uio 0 ]; place hart_rx [ demod_in => uio 0 ] ]
+(* The cells form is declared only on the neutral target: the barrel
+   checker refuses a Coding.cells process as it is declared
+   (Proto.Declare.process raises "not on the barrel target yet"), which
+   would abort the whole module, the chip form's report included. *)
+let board_cells =
+  lazy
+    (let send_message_c = Declare.transaction "send_message_c" (message char_c) in
+     let hart_tx_cells = Declare.process "hart_tx_cells" [ send_message_c ] in
+     Declare.program "board_cells"
+       (chip [ place hart_tx_cells [ fsk_out => uo 0 ]; place hart_demod [ fsk_in => ui 0; demod_out => uio 0 ]; place hart_rx [ demod_in => uio 0 ] ]))
 
-let programs = [ ("board", board); ("board_cells", board_cells) ]
+let neutral = match !target with Neutral -> true | Barrel _ -> false
+let programs = ("board", board) :: (if neutral then [ ("board_cells", Lazy.force board_cells) ] else [])

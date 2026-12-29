@@ -137,8 +137,8 @@ let on_data cd ins left =
 
 let tck l = List.fold_left ( lxor ) 0 l
 
-let session ~inv ~atr ~corrupt_atr ~cmds =
-  let bn = bench [ Proto.ir Iso7816.board ] [ ("clk", [ (0, uo 0) ]); ("rst", [ (0, uo 1) ]); ("vcc", [ (0, uo 2) ]); ("io", [ (0, uio 0) ]) ] in
+let session ?(prog = Iso7816.board) ~inv ~atr ~corrupt_atr ~cmds () =
+  let bn = bench [ Proto.ir prog ] [ ("clk", [ (0, uo 0) ]); ("rst", [ (0, uo 1) ]); ("vcc", [ (0, uo 2) ]); ("io", [ (0, uio 0) ]) ] in
   let c = chip bn 0 in
   let cd = new_card inv in
   drive bn "io" (card_drive bn cd ~atr ~corrupt_atr ~on_hdr ~on_data);
@@ -228,7 +228,7 @@ let run () =
   let body = [ 0xF3; 0x11; 0x00; 0x02; 0x80; 0x31; 0xFE; 0x45; 0x41; 0x42; 0x43 ] in
   let atr = (0x3B :: body) @ [ tck body ] in
   let cmds = [ (1, [ 0x00; 0xB0; 0x00; 0x00; 0x04 ], []); (0, [ 0x00; 0xD6; 0x00; 0x10; 0x03 ], [ 0x11; 0x22; 0x33 ]) ] in
-  let bn, c, cd = session ~inv:false ~atr ~corrupt_atr:3 ~cmds in
+  let bn, c, cd = session ~inv:false ~atr ~corrupt_atr:3 ~cmds () in
   check_eq "reader status" show_status I.Busy (I.status c "reader");
   check_eq "ATR" show_hexes atr (drain c "reader" "atr");
   check_eq "card got (headers and data; the INS repeated once)" show_hexes [ 0x00; 0xB0; 0x00; 0x00; 0x04; 0x00; 0xD6; 0x00; 0x10; 0x03; 0x11; 0x22; 0x33 ] cd.got;
@@ -236,11 +236,19 @@ let run () =
   check_eq "SW1 SW2 x2" show_hexes [ 0x90; 0x00; 0x90; 0x00 ] (drain c "reader" "sw");
   check_timing bn c cd ~n_extra:2;
   print_endline "iso7816: inverse convention (TS 3F), TB1 TC1(N=5), one READ BINARY";
-  let atr = [ 0x3F; 0x60; 0x00; 0x05 ] in
-  let bn, c, cd = session ~inv:true ~atr ~corrupt_atr:2 ~cmds:[ (1, [ 0x00; 0xB0; 0x00; 0x00; 0x02 ], []) ] in
+  let atr_inv = [ 0x3F; 0x60; 0x00; 0x05 ] in
+  let bn, c, cd = session ~inv:true ~atr:atr_inv ~corrupt_atr:2 ~cmds:[ (1, [ 0x00; 0xB0; 0x00; 0x00; 0x02 ], []) ] () in
   check_eq "reader status" show_status I.Busy (I.status c "reader");
-  check_eq "ATR (inverse)" show_hexes atr (drain c "reader" "atr");
+  check_eq "ATR (inverse)" show_hexes atr_inv (drain c "reader" "atr");
   check_eq "card got" show_hexes [ 0x00; 0xB0; 0x00; 0x00; 0x02 ] cd.got;
   check_eq "data" show_hexes [ 0xDE; 0xAD ] (drain c "reader" "resp");
   check_eq "SW" show_hexes [ 0x90; 0x00 ] (drain c "reader" "sw");
-  check_timing bn c cd ~n_extra:5
+  check_timing bn c cd ~n_extra:5;
+  if Iso7816.neutral then begin
+    print_endline "iso7816: the anchored form (windows and guards from anchors), direct convention";
+    let bn, c, cd = session ~prog:(Lazy.force Iso7816.board_anchored) ~inv:false ~atr ~corrupt_atr:3 ~cmds () in
+    check_eq "anchored: ATR" show_hexes atr (drain c "reader" "atr");
+    check_eq "anchored: card got" show_hexes [ 0x00; 0xB0; 0x00; 0x00; 0x04; 0x00; 0xD6; 0x00; 0x10; 0x03; 0x11; 0x22; 0x33 ] cd.got;
+    check_eq "anchored: SW" show_hexes [ 0x90; 0x00; 0x90; 0x00 ] (drain c "reader" "sw");
+    check_timing bn c cd ~n_extra:2
+  end
