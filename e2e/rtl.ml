@@ -467,8 +467,7 @@ let pending_pop : (string, int list) Hashtbl.t = Hashtbl.create 4
    when the pop's turn comes in the host's queue, not when it is asked
    (two pops asked before the first's word was read both read a word,
    and the first word's high byte was lost) *)
-(* r4-e2e: if no whole value is there, the count again, if it is
-   not, the count again (first in the queue) while the RTL's cycle is
+(* r4-e2e: if no whole value is there, the count again (first in the queue) while the RTL's cycle is
    before [until] (the reference's pop cycle plus the comparator's slack:
    e2e/interp.ml pop_slack); past it the pop gives nothing *)
 let pop t ?(until = min_int) inst name =
