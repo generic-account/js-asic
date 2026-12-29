@@ -138,7 +138,8 @@ exe gen "$RT" "" "$(DL link hw/bin/dune)" "$ROOT/hw/bin/gen.ml"
 exe barrel_blocks "$RT" "" "$(DL link hw/bin/dune)" "$ROOT/hw/bin/barrel_blocks.ml"
 exe jsc "$RT" "$PPX_PROTO" "$(DL link compile/bin/dune)" $BOARDS "$ROOT/compile/bin/jsc.ml"
 exe check "$RT" "$PPX_PROTO" "$(DL link dsl/examples/dune)" $BOARDS "$EX/check.ml"
-exe xcheck "$RT" "$PPX_PROTO" "$(DL link xcheck/dune)" $BOARDS "$ROOT/xcheck/xcheck.ml"
+# xcheck/dune's executable: every module of its directory
+exe xcheck "$RT" "$PPX_PROTO" "$(DL link xcheck/dune)" $BOARDS "$ROOT"/xcheck/*.ml
 exe test_barrel_c "$RT" "$PPX_PROTO" "$(DL link compile/test/dune)" $BOARDS "$ROOT/compile/test/test_barrel.ml"
 
 # the e2e: the interpreter's board tests on Dut = e2e/dut/dut.ml (the RTL),
