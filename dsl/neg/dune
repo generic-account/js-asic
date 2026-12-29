@@ -4,7 +4,12 @@
  (preprocess
   (pps ppx_proto)))
 
+; the barrel's capacity refusals are written for the 8-thread study
+; package (CHIP_PKG=default: 8 threads, 20 ports); at C, 5 of them differ
 (rule
  (alias runtest)
  (action
-  (run ./neg.exe)))
+  (setenv
+   CHIP_PKG
+   default
+   (run ./neg.exe))))

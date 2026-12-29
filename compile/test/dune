@@ -8,10 +8,16 @@
  (preprocess
   (pps ppx_proto)))
 
+; test_barrel's expectations are the 8-thread study package's
+; (CHIP_PKG=default: port numbers, clock nets, the caps it lacks); at C
+; 6 differ (open: docs/flow.md)
 (rule
  (alias runtest)
  (action
-  (run ./test_barrel.exe)))
+  (setenv
+   CHIP_PKG
+   default
+   (run ./test_barrel.exe))))
 
 (rule
  (alias runtest)

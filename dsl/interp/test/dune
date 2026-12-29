@@ -9,7 +9,13 @@
  (preprocess
   (pps ppx_proto)))
 
+; at the 8-thread study package (CHIP_PKG=default): flag_holds and
+; flag_self_arm ask 7 threads / 8 ports, more than package C has (e2e
+; runs these tests on the chip, C)
 (rule
  (alias runtest)
  (action
-  (run ./test_interp.exe)))
+  (setenv
+   CHIP_PKG
+   default
+   (run ./test_interp.exe))))

@@ -856,16 +856,19 @@ let create (i : _ I.t) : _ O.t =
            }
          ]))
   in
-  let sram_rd =
+  (* the byte a host read of the data SRAM / a window gets ([odd]: address
+     bit 0); a window read of a bytes channel: the head byte (even), 0
+     (odd). hsnap's high byte is the [~odd:vdd] one *)
+  let host_byte =
     match host_word with
-    | `Registered b_dout -> mux2 sram_d (mux2 odd_d (select b_dout 15 8) (select b_dout 7 0)) (zero 8)
+    | `Registered b_dout -> fun odd -> mux2 odd (select b_dout 15 8) (select b_dout 7 0)
     | `Buffered q when Bchan.bytes ->
-      (* a window read of a bytes channel: the head byte (even), 0 (odd) *)
       let by = r (win_r &: mux bus_ch (bits_lsb ch.bytes_v))
       and lane = r (mux bus_ch (bits_lsb ch.lane_v)) in
-      mux2 sram_d (Sem.ring_host_read ~bytes:by ~lane ~odd:odd_d q) (zero 8)
-    | `Buffered q -> mux2 sram_d (mux2 odd_d (select q 15 8) (select q 7 0)) (zero 8)
+      fun odd -> Sem.ring_host_read ~bytes:by ~lane ~odd q
+    | `Buffered q -> fun odd -> mux2 odd (select q 15 8) (select q 7 0)
   in
+  let sram_rd = mux2 sram_d (host_byte odd_d) (zero 8) in
   rdata <== (bo.rdata |: ch.rdata |: net_rd |: mux2 c_rd_d c_byte (zero 8) |: sram_rd);
   probes
   := [ "p_flags", bi.p_flags
@@ -888,7 +891,7 @@ let create (i : _ I.t) : _ O.t =
     let ch_v = r (in_ Hostmap.chan_base (Hostmap.chan_base + (Hostmap.chan_stride * Bchan.channels)) &: (select bus.addr 2 0 ==:. 4)) in
     let c_v = c_rd_d &: ~:odd_d
     and s_v = sram_d &: ~:odd_d in
-    let s_hi = match host_word with `Registered w | `Buffered w -> select w 15 8 in
+    let s_hi = host_byte vdd in
     snap_hi <== (chm.rdata_hi |: mux2 c_v c_hi (zero 8) |: mux2 s_v s_hi (zero 8));
     snap_v <== (ch_v |: c_v |: s_v));
   (* pins *)
