@@ -350,8 +350,29 @@ let wr_port ~clock (x : port) =
   { Write_port.write_clock = clock; write_address = x.addr; write_data = x.din; write_enable = x.wen }
 ;;
 
+(* Formal hooks (verif/e2e_hw, the chip-level miter); unset in every
+   build, so the netlist is unchanged. [mem_models]: the program and data
+   memories replaced by the given models (the program port; the data
+   ports A, B) in place of the macros or Ram models. [probes]: set by
+   [create] to internal signals the miter observes (read only). *)
+type mem_models =
+  { prog : clock:Signal.t -> port -> Signal.t
+  ; data : clock:Signal.t -> port -> port -> Signal.t * Signal.t
+  }
+
+let mem_models : mem_models option ref = ref None
+
+(* [port_models p]: Some [mk] replaces port p's logic by outputs
+   [mk name width] (the formal miter's cut of the ports a scenario does
+   not use: free outputs) *)
+let port_models : (int -> (string -> int -> Signal.t) option) option ref = ref None
+let probes : (string * Signal.t) list ref = ref []
+
 (* 1P program memory: registered read, holds when not read *)
 let prog_mem ~clock (a : port) =
+  match !mem_models with
+  | Some m -> m.prog ~clock a
+  | None ->
   if silicon ()
   then
     Instantiation.create
@@ -392,6 +413,9 @@ let data_mem_1p ~clock (a : port) =
 
 (* 2P data memory *)
 let data_mem ~clock (a : port) (b : port) =
+  match !mem_models with
+  | Some m -> m.data ~clock a b
+  | None ->
   if silicon ()
   then (
     let m =
@@ -590,6 +614,9 @@ let create (i : _ I.t) : _ O.t =
   let port_pin p = if mux_mode then Barrel.pmux (List.nth_exn mux_in p) pin_s ~default:gnd else ps p in
   let po =
     List.init ports ~f:(fun p ->
+      match Option.bind !port_models ~f:(fun f -> f p) with
+      | Some mk -> Tp.O.map Tp.O.port_names_and_widths ~f:(fun (n, w) -> mk n w)
+      | None ->
       port
         (cls_of p)
         { clock
@@ -743,6 +770,18 @@ let create (i : _ I.t) : _ O.t =
     | `Buffered q -> mux2 sram_d (mux2 odd_d (select q 15 8) (select q 7 0)) (zero 8)
   in
   rdata <== (bo.rdata |: ch.rdata |: net_rd |: mux2 c_rd_d c_byte (zero 8) |: sram_rd);
+  probes
+  := [ "p_flags", bi.p_flags
+     ; "p_busy", bi.p_busy
+     ; "running", bo.running
+     ; "ch_has_data", ch.has_data
+     ; "ch_has_room", ch.has_room
+     ; "pin_s", concat_lsb pin_s
+     ; "tbase", bo.tbase
+     ; "t_pop", bo.ch_pop &: ch.t_ok
+     ; "t_push", bo.ch_push &: ch.t_ok
+     ; "t_ch", bo.ch_sel
+     ];
   (* pins *)
   let uo =
     concat_lsb (List.init 8 ~f:(fun k -> if k < 7 then List.nth_exn pin_out (8 + k) else spi.miso))

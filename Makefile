@@ -184,6 +184,19 @@ oracles:
 	$(ORACLE_PY) verif/oracle/test_mutants.py --target interp
 	$(ORACLE_PY) verif/oracle/sweep.py --target interp
 
+# Chip-level formal (verif/e2e_hw/README.md): every scenario's miter (the
+# barrel chip running a board's jsc image against a protocol monitor and
+# an adversary) and its mutant; FORMAL_CHIP_TO seconds per engine run
+# (default 3600), FORMAL_CHIP_PAR scenarios at once (default 1: each runs
+# 3 solver jobs), results in runs/formal-chip/results.txt.
+FORMAL_CHIP_TO ?= 3600
+FORMAL_CHIP_PAR ?= 1
+.PHONY: formal-chip
+formal-chip:
+	dune build ./verif/e2e_hw/gen.exe
+	bash verif/e2e_hw/all.sh runs/formal-chip $(FORMAL_CHIP_TO) $(FORMAL_CHIP_PAR)
+	@echo; cat runs/formal-chip/results.txt
+
 # The DSL-level differential fuzzer (tools/fuzz/dsl): N random programs of
 # seed SEED through the checker, the compiler and both the interpreter and
 # the barrel chip's RTL; each mismatch shrunk. Deterministic per (SEED,

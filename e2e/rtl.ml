@@ -70,6 +70,15 @@ let names = [ "port_flags"; "slot_ctr"; "slot_table"; "sched_vx"; "sched_tidx"; 
 
 let config = { Cs.Config.default with is_internal_port = Some (fun s -> List.exists (fun n -> List.mem n names) (Hardcaml.Signal.names s)) }
 
+(* verif/e2e_hw (the chip-level formal): when set, each simulated cycle's
+   inputs (rst_n, ui_in, uio_in) are prepended to the list, so a run's
+   setup (load, boot, starts, go) can be replayed into the formal model *)
+let record : (int * int * int) list ref option ref = ref None
+
+let sim_cycle sim (i : Bits.t ref Bc.I.t) =
+  (match !record with Some r -> r := (Bits.to_int !(i.rst_n), Bits.to_int !(i.ui_in), Bits.to_int !(i.uio_in)) :: !r | None -> ());
+  Cs.cycle sim
+
 let wave = Js_asic.Host_spi_model.wave
 
 let value x = Bits.to_int !x
@@ -140,7 +149,14 @@ let create img =
      released, uo low (MISO 0, cs_n high) *)
   Js_asic.Reset_model.pulse (Js_asic.Reset_model.create ()) sim t.i.rst_n ~during:(fun () ->
       if value t.o.uio_oe <> 0 || value t.o.uo_out <> 0 then
-        failwith (Printf.sprintf "e2e: in reset uio_oe %02x uo %02x (want 0 0)" (value t.o.uio_oe) (value t.o.uo_out)));
+        failwith (Printf.sprintf "e2e: in reset uio_oe %02x uo %02x (want 0 0)" (value t.o.uio_oe) (value t.o.uo_out)))
+    ~after:0;
+  (* the free cycles after it through [sim_cycle]: [record] (verif/e2e_hw)
+     starts here, where every register is at its reset value, Cyclesim's
+     initial state, which the formal fold starts from *)
+  for _ = 1 to Js_asic.Reset_model.free_after do
+    sim_cycle sim t.i
+  done;
   t
 
 let submit t frames k = Queue.add { frames; k } t.jobs
@@ -209,7 +225,7 @@ let cycle t =
   let tbl () = match t.table with Some r -> Some (Cs.Reg.to_bits r) | None -> None in
   let before = if t.arm <> None then tbl () else None in
   if started t && now t >= 0 then t.on_cycle (now t) t.levels;
-  Cs.cycle t.sim;
+  sim_cycle t.sim t.i;
   (* go's table applied at this edge: the next cycle is go's slot-0 cycle *)
   (match t.arm with
   | Some ready when tbl () <> before ->

@@ -1,0 +1,12 @@
+; The chip-level formal (README.md): gen builds each scenario's miter
+; (the barrel chip running a board's jsc image, set up by e2e/rtl.ml's
+; host sequence, against a protocol monitor and an adversary).
+(copy_files# ../../dsl/examples/{glitch,uart,spi,i2c,can,swd,eth10,boards}.ml)
+
+(executables
+ (names gen repro)
+ (modules gen repro env scen uart_mon spi_mon boards glitch uart spi i2c can swd eth10)
+ (flags (:standard -w -32-26-27))
+ (libraries base stdio unix protodsl jscompile js_asic e2e hardcaml)
+ (preprocess
+  (pps ppx_proto)))
