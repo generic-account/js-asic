@@ -93,13 +93,13 @@ let barrel_cases () =
   let idle = proc "idle" [ hold (cycles 10) ] in
   barrel_error "barrel: too many threads" (fun () -> Declare.program "t9" (chip (List.init 9 (fun _ -> place idle []))));
   barrel_ok "barrel: 8 threads" (fun () -> Declare.program "t8" (chip (List.init 8 (fun _ -> place idle []))));
-  (* ports: one a pin each thread uses; 7 threads of 4 pins *)
+  (* ports: one a pin each thread uses; threads of 4 pins on the chip's 20 *)
   let l pin = line ~rx:pin (Timing.period (cycles 60)) in
   (* four lines *)
   let listener () = proc "listener" [ receive (l in1) [ field v ]; receive (l in2) [ field v ]; receive (l in3) [ field v ]; receive (l in4) [ field v ] ] in
   let listeners n = let lp = listener () in List.init n (fun _ -> place lp [ in1 => ui 0; in2 => ui 1; in3 => ui 2; in4 => ui 3 ]) in
-  barrel_error "barrel: too many ports" (fun () -> Declare.program "p28" (chip (listeners 7)));
-  barrel_ok "barrel: 24 ports" (fun () -> Declare.program "p24" (chip (listeners 6)));
+  barrel_error "barrel: too many ports" (fun () -> Declare.program "p24" (chip (listeners 6)));
+  barrel_ok "barrel: 20 ports" (fun () -> Declare.program "p20" (chip (listeners 5)));
   (* program words, one copy per process, against the SRAM chosen *)
   let words = on_barrel (fun () -> (Barrel.needs (stuffer 40)).words) in
   barrel_error ~sram_words:(words - 1) "barrel: a process too big" (fun () -> stuffer 40);
