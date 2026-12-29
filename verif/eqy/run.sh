@@ -79,31 +79,52 @@ wait $p1 || { echo "gold prep failed: $OUT/gold.log"; exit 2; }
 wait $p2 || { echo "gate prep failed: $OUT/gate.log"; exit 2; }
 nfsm=$(grep -c '^Recoding FSM' $OUT/gold.fsm || true)
 
-# 3. register correspondence, cut to combinational designs
-$LIM python3 -I -u $HERE/corr.py $OUT > $OUT/corr.log || { cat $OUT/corr.log; echo "corr.py failed"; exit 2; }
-$LIM yosys -q -p "read_json $OUT/gold_cut.json; hierarchy -top $TOP; write_rtlil $OUT/gold.il" >/dev/null || exit 2
-$LIM yosys -q -p "read_json $OUT/gate_cut.json; hierarchy -top $TOP; write_rtlil $OUT/gate.il" >/dev/null || exit 2
-t2=$(date +%s)
+rm -f $OUT/retract.txt $OUT/refine.log
 fi
+# 3. register correspondence, cut to combinational designs
+cut() {
+  $LIM python3 -I -u $HERE/corr.py $OUT > $OUT/corr.log || { cat $OUT/corr.log; echo "corr.py failed"; exit 2; }
+  $LIM yosys -q -p "read_json $OUT/gold_cut.json; hierarchy -top $TOP; write_rtlil $OUT/gold.il" >/dev/null || exit 2
+  $LIM yosys -q -p "read_json $OUT/gate_cut.json; hierarchy -top $TOP; write_rtlil $OUT/gate.il" >/dev/null || exit 2
+}
+[ "${EQY_ONLY:-0}" != 1 ] && { cut; t2=$(date +%s); }
 
 # 4. eqy on the cut designs: matched by port name only (the cut designs
 # have no other names); the outputs grouped into partitions (groups.py:
 # EQY_GROUP_BITS output bits each, at least JOBS); every partition is
 # combinational, so sat depth 1 is a complete proof.
-{
-  printf '[options]\n\n[gold]\nread_rtlil %s\n\n[gate]\nread_rtlil %s\n\n[partition *]\n' $OUT/gold.il $OUT/gate.il
-  python3 -I $HERE/groups.py $OUT/gold_cut.json ${EQY_GROUP_BITS:-400} $JOBS 2> $OUT/groups.log
-  printf '\n[strategy sat]\nuse sat\ndepth 1\n'
-} > $OUT/eqy.eqy
-cd $OUT
+prove() {
+  {
+    printf '[options]\n\n[gold]\nread_rtlil %s\n\n[gate]\nread_rtlil %s\n\n[partition *]\n' $OUT/gold.il $OUT/gate.il
+    python3 -I $HERE/groups.py $OUT/gold_cut.json ${EQY_GROUP_BITS:-400} $JOBS 2> $OUT/groups.log
+    printf '\n[strategy sat]\nuse sat\ndepth 1\n'
+  } > $OUT/eqy.eqy
+  (cd $OUT && $LIM eqy -f $([ "${EQY_KEEP_GOING:-1}" = 1 ] && echo -k) -j $JOBS -d eqy eqy.eqy > eqy.log 2>&1)
+}
 set +e
-$LIM eqy -f $([ "${EQY_KEEP_GOING:-1}" = 1 ] && echo -k) -j $JOBS -d eqy eqy.eqy > eqy.log 2>&1
-rc=$?
+prove; rc=$?
+# refinement: a merged / constant / duplicate register (corr.py's hints
+# ffm_ ffc_ ffd_) whose obligation a counterexample refutes was a wrong
+# hint (simulation never enabled the register, say): retract it, redo the
+# correspondence and the proof (EQY_REFINE rounds, default 3)
+for round in $(seq 1 ${EQY_REFINE:-3}); do
+  [ $rc -eq 0 ] && break
+  new=$(for v in $OUT/eqy/strategies/*/sat/trace.vcd; do [ -f $v ] && python3 -I $HERE/cex.py $v; done | grep -oE '^ff[mdc]_[0-9]+' | sort -u | while read h; do grep -oP "^hint $h \K.*" $OUT/corr.txt; done)
+  [ -z "$new" ] && break
+  echo "$new" >> $OUT/retract.txt
+  echo "refinement $round: retracted $(echo "$new" | wc -l) hint(s)" >> $OUT/refine.log
+  cut; prove; rc=$?
+done
 set -e
+cd $OUT
 t3=$(date +%s)
 np=$(ls eqy/partitions 2>/dev/null | grep -c '\.il$')
 pass=$(grep -c "Successfully proved equivalence of partition" eqy.log)
-unm=$(grep -oP '^UNMATCHED gold \K\d+, gate \d+; signature mismatches \d+' corr.txt | grep -oE '[0-9]+' | awk '{s+=$1} END{print s+0}')
+# unmatched flops fail the run; a signature mismatch (a pairing hint the
+# final random round contradicts, e.g. on FSM codes no reachable state
+# has) is reported only: the pair's D/C/R are eqy obligations
+unm=$(grep -oP '^UNMATCHED gold \K\d+, gate \d+' corr.txt | grep -oE '[0-9]+' | awk '{s+=$1} END{print s+0}')
+smm=$(grep -oP 'signature mismatches \K\d+' corr.txt)
 nff=$(head -1 corr.txt)
 lat=$(grep -E 'sg13cmos5l_dl' gate.stat | awk '{s+=$1} END{print s+0}')
 mac=$(echo $MACROS | wc -w)
@@ -114,8 +135,10 @@ res="NOT PROVEN"
   grep -E "partitions not equivalent|equivalence unknown|encountered an error" eqy.log | sed 's/.*partition //' | head -n 20
   echo "$nff; FSMs re-encoded in gold: $nfsm; latch cells cut: $lat; macros: $mac"
   grep -E '^matched|^gold reg|^gate reg|^UNMATCHED gold' corr.txt | head -n 6
+  grep -E '^fsm ' corr.txt
+  cat refine.log 2>/dev/null
   echo "times: netlist $((t1-t0)) s, prep+correspondence $((t2-t1)) s, eqy $((t3-t2)) s"
-  echo "RESULT $TOP $res partitions $pass/$np obligations $obl unmatched $unm eqy_rc $rc time $((t3-t0)) s"
+  echo "RESULT $TOP $res partitions $pass/$np obligations $obl unmatched $unm (signature mismatches $smm) eqy_rc $rc time $((t3-t0)) s"
 } > result.txt
 cat result.txt
 [ "$res" = EQUIVALENT ] && exit 0
