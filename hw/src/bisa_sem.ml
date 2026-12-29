@@ -147,8 +147,26 @@ module Make (C : Hardcaml.Comb.S) = struct
 
   let align_of (al : Bisa.align) ~n q = align ~msb:(b1 (al = Msb)) ~raw:(b1 (al = Raw)) ~n q
 
-  (* reserved: [event_src], the 7-bit event source -> its level
-     (bisa.ml section 1's table), r4-hwformal *)
+  (* [event_src]: a 7-bit event source's level (bisa.ml section 1's
+     table, decoded by Bisa.decode_src): [txr] [rxv] [event] [pin_low] one
+     bit per port, [data] [room] per channel, [level] [fired] per cond
+     entry, [treached] the thread's T reached *)
+  let event_src ~txr ~rxv ~event ~pin_low ~data ~room ~level ~fired ~treached src =
+    let b v i = if i < C.width v then C.bit v i else C.gnd in
+    C.mux src
+      (List.init 128 (fun s ->
+         match Bisa.decode_src s with
+         | S_txr p -> b txr p
+         | S_rxv p -> b rxv p
+         | S_event p -> b event p
+         | S_data c -> b data c
+         | S_room c -> b room c
+         | S_pin_low p -> b pin_low p
+         | S_level k -> b level k
+         | S_fired k -> b fired k
+         | S_t -> treached
+         | S_always -> C.vdd
+         | S_never | S_free -> C.gnd))
 end
 
 (* the bit count of OUT / IN with n from register rs: rs[3:0] - 1 is what

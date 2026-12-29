@@ -1,7 +1,7 @@
-(* The barrel targets: every instance of every board compiles on ISA A and
-   ISA B (but those with a [stable] longer than the condition unit's 4
+(* The barrel target: every instance of every board compiles on ISA A
+   (but those with a [stable] longer than the condition unit's 4
    chained held entries at tick 256, 4.2M cycles: [long_stable]), every word encodes and decodes to itself, and the size and fit
-   report holds together (B packs A's ops two a word; a few slot counts
+   report holds together (a few slot counts
    and fits the study relies on). Then the timing model between
    transfers (Barrel_time's junction) on three small programs. *)
 open Jscompile
@@ -98,6 +98,23 @@ module Lanes_off = struct
   let%program on = chip [ place reader [ sck => uo 0; io0 => uio 0; io1 => uio 1; io2 => uio 2; io3 => uio 3 ] ]
 
 end
+
+(* r4-h3fix: a receive on our clock (its clock on its own port) after a
+   send on another pin (SNES's latch then its clock): the receive's first
+   item waits for the send's end; a drive of a third pin after a send too. *)
+module After_send = struct
+  open Protodsl.Proto
+
+  let%pin latch = output and clk = output and data = input and led = output
+  let pulse = line ~tx:latch ~idle:low (Timing.period ~sample:(cycles 719) (cycles 720))
+  let rx = line ~rx:data ~bit_order:Lsb_first (Timing.clocked ~sample:Fall ~idle:high clk ~t_low:(cycles 360) ~t_high:(cycles 360))
+  let%to_host got = bits 16
+  let%var v = bits 16
+  let%transaction poll = [ send pulse [ reserved vdd ]; receive rx [ field v ]; push got v; send pulse [ reserved vdd ]; drive led high ]
+  let%process reader = [ poll ]
+  let%program board = chip [ place reader [ latch => uo 0; clk => uo 1; data => ui 0; led => uo 2 ] ]
+end
+(* /r4-h3fix *)
 
 (* r3-c: how a receive ends. A stream until a condition into a byte
    channel (one byte a word: an odd count may come before the condition),
@@ -451,7 +468,7 @@ let junctions () =
   let w = one_inst "ws_like" Ws_like.board in
   let x = xfer0 w in
   check "ws_like: the send follows itself" (List.exists (fun ((y : Barrel_lower.xfer), _) -> y == x) x.x_from);
-  let r = Barrel_time.analyse Barrel_time.A x in
+  let r = Barrel_time.analyse x in
   check "ws_like: alone 1 slot" (r.slots_alone = Some 1);
   check (Printf.sprintf "ws_like: between pixels in time at 2 slots (%s)" (match r.slots with Some k -> string_of_int k | None -> ">8")) (r.slots = Some 2);
   check "ws_like: the instance meets timing at 2" (w.slots_a = Some 2 && w.alone_a = Some 1);
@@ -471,8 +488,8 @@ let junctions () =
   let lateness_of (x : Barrel_lower.xfer) k =
     List.filter_map
       (fun ((y : Barrel_lower.xfer), gap) ->
-        let _, fin = Barrel_time.simulate y (Barrel_time.events Barrel_time.A y) k in
-        Barrel_time.junction Barrel_time.A y fin gap x k)
+        let _, fin = Barrel_time.simulate y (Barrel_time.events y) k in
+        Barrel_time.junction y fin gap x k)
       x.x_from
   in
   let lateness = lateness_of x in
@@ -489,7 +506,7 @@ let junctions () =
   (* the pinned counter: alone 1 slot, more for the work between words *)
   let c = one_inst "counter" Counter.board in
   let xc = xfer0 c in
-  let rc = Barrel_time.analyse Barrel_time.A xc in
+  let rc = Barrel_time.analyse xc in
   check "counter: the send follows itself" (xc.x_from <> []);
   check (Printf.sprintf "counter: alone %s" (match rc.slots_alone with Some k -> string_of_int k | None -> ">8")) (rc.slots_alone = Some 1);
   check (Printf.sprintf "counter: more slots for the work between words (%s)" (match rc.slots with Some k -> string_of_int k | None -> ">8"))
@@ -555,8 +572,113 @@ let receive_ends () =
   check "bhost: the board's go restarts the conditions first"
     (match Js_asic.Bhost.board_go_ops [| 0; -1; -1; -1; -1; -1; -1; -1 |] with Js_asic.Bhost.Write (a, _) :: _ -> a = Js_asic.Bhost.cond_clr_addr | _ -> false)
 
+(* r4-lowerfix: rev-lower 4 (a 24-bit ~elapsed saturates: its clamp was
+   skipped at 24 bits, 2^24 cycles is too long for the e2e) and rev-lower
+   6 (the first start's pre-run must not reorder a kept op's write after
+   a moved one: POP r2; LDI r2, #7 ended with the POP's word) *)
+module El24 = struct
+  open Protodsl.Proto
+
+  let%pin a = input
+  let%var e = bits 24
+  let%to_host log = bits 24
+  let%transaction t = [ wait (rises a) ~elapsed:e; push log e ]
+  let%process p = [ t ]
+  let%program board = chip [ place p [ a => ui 0 ] ]
+end
+
+let lowerfix () =
+  (match Barrel.compile_program "el24" (Protodsl.Proto.ir El24.board) with
+  | [ { lowered = Some r; _ } ] ->
+      let ops = List.filter_map (function Barrel_code.Op o -> Some o | Lab _ -> None) r.code in
+      check "el24: elapsed clamps its high word to 0xFF" (List.exists (function Js_asic.Bisa.Ldi { imm = 0xFF; _ } -> true | _ -> false) ops)
+  | _ -> check "el24: compiles" false);
+  let module B = Js_asic.Bisa in
+  let seg = [| B.Pop { rd = 2; ch = 0; pair = false; nowait = false }; B.Ldi { rd = 2; imm = 7 } |] in
+  check "first start: LDI r2 after a kept POP r2 stays after it" (not (List.mem 1 (Barrel_image.split_setup seg)));
+  let seg = [| B.Ldi { rd = 2; imm = 7 }; B.Pop { rd = 3; ch = 0; pair = false; nowait = false } |] in
+  check "first start: an independent LDI moves" (List.mem 0 (Barrel_image.split_setup seg))
+
+(* r4-h3fix *)
+let after_send () =
+  let i = one_inst "after_send" After_send.board in
+  let ops = match i.lowered with Some r -> Barrel_code.ops_of r.code | None -> [] in
+  let module B = Js_asic.Bisa in
+  (* the latch's port is uo 0 (p8); its wait (PCFG to no register) comes before the clock's word, and before the drive *)
+  let rec before_first pred = function o :: r -> if pred o then [] else o :: before_first pred r | [] -> [] in
+  let waits l = List.length (List.filter (function B.Pcfg { p = 8; reg = 3; sub; _ } -> sub = Js_asic.Tport.x_none | _ -> false) l) in
+  check (Printf.sprintf "after_send: compiles (%s)" (Option.value i.error ~default:"ok")) (i.error = None);
+  check "after_send: the latch's end waited for before the clock's word" (waits (before_first (function B.Out { p = 9; _ } -> true | _ -> false) ops) = 1);
+  check "after_send: and before the drive" (waits (before_first (function B.Drv { p = 10; _ } -> true | _ -> false) ops) = 2);
+  (* the checker: not refused on its words estimate when the compiled count fits *)
+  let ir = Protodsl.Proto.ir Ws_like.board in
+  let inst = List.hd ir.instances in
+  let est = (Protodsl.Proto.Barrel.of_ir inst.process).words and w = (one_inst "ws_like" Ws_like.board).a_words in
+  check (Printf.sprintf "words: the estimate (%d) bounds the compiled count (%d)" est w) (est > w);
+  let rep n = Protodsl.Proto.Barrel.report ~sram_words:n Ws_like.board in
+  check "words: the chip fits at the compiled count" (contains (rep w) "fits the barrel chip");
+  check "words: and not one below" (contains (rep (w - 1)) "compiled,");
+  check "words: no process problem over the estimate" ((Protodsl.Proto.Barrel.of_ir ~sram_words:w inst.process).problems = [])
+(* /r4-h3fix *)
+
+(* r4-h3e1: (1) a CRC inside chars is fed once per character (it was fed
+   by the field and again by the character: x^8 + 1 came out as its
+   init); (2) a hold right after a send on a period line waits for the
+   send's port to idle, then holds the rest (it was timed from the last
+   OUT, up to two words before the wire is through). *)
+module Chars_crc = struct
+  open Protodsl.Proto
+
+  let%pin tx = output and rx = input
+  let l = line ~tx ~rx ~bit_order:Lsb_first (Timing.period (cycles 24))
+  let%param a = bits 8 and b = bits 8
+  let%var x = bits 8 and y = bits 8 and ok = bits 1 and cok = bits 1
+
+  let%transaction t =
+    [ send l [ chars ~stop:1 [ crc ~width:8 ~poly:0x07 [ field a; field b ] ] ];
+      receive l [ chars ~stop:1 ~ok:cok [ crc ~ok ~width:8 ~poly:0x07 [ field x; field y ] ] ] ]
+
+  let%process p = [ t ]
+  let%program board = chip [ place p [ tx => uo 0; rx => ui 0 ] ]
+end
+
+module Hold_send = struct
+  open Protodsl.Proto
+
+  let%pin tx = output and de = output
+  let l = line ~tx ~bit_order:Lsb_first (Timing.period ~sample:(cycles 10) (cycles 24))
+  let%param a = bits 8
+
+  let%transaction t = [ drive de high; send l [ chars ~stop:1 [ field a ] ]; hold (cycles 20); drive de low ]
+  let%process p = [ t ]
+  let%program board = chip [ place p [ tx => uo 0; de => uo 1 ] ]
+end
+
+let r4_h3e1 () =
+  let module B = Js_asic.Bisa in
+  let ops (i : Barrel.inst) = match i.lowered with Some r -> Barrel_code.ops_of r.unopt | None -> failwith (i.name ^ ": no code") in
+  let co = ops (one_inst "chars_crc" Chars_crc.board) in
+  let ncrc = List.length (List.filter (function B.Crc _ -> true | _ -> false) co) in
+  check (Printf.sprintf "chars_crc: one CRC op per data byte (4, got %d)" ncrc) (ncrc = 4);
+  let ho = ops (one_inst "hold_send" Hold_send.board) in
+  let tx_port = List.find_map (function B.Out { p; f; _ } when f.tx -> Some p | _ -> None) ho in
+  let rec after_send = function
+    | B.Pcfg { p; sub; _ } :: B.Addt { b = I n; _ } :: _ when sub = Js_asic.Tport.x_none -> Some (Some p = tx_port, n)
+    | _ :: r -> after_send r
+    | [] -> None
+  in
+  check
+    (Printf.sprintf "hold_send: the hold waits for the send's port, then 20 - (24 - 10) (%s)"
+       (match after_send ho with Some (w, n) -> Printf.sprintf "wait %b, %d" w n | None -> "none"))
+    (after_send ho = Some (true, 6))
+(* /r4-h3e1 *)
+
 let () =
+  after_send () (* r4-h3fix *);
   junctions ();
+  lowerfix ();
+
+  r4_h3e1 () (* r4-h3e1 *);
   (* r3-f: a lane leader without its lanes is a build error *)
   (match Barrel.compile_program "lanes_off" (Protodsl.Proto.ir Lanes_off.off) with
   | [ i ] -> check (Printf.sprintf "lanes off the group: an error (%s)" (Option.value i.error ~default:"none")) (match i.error with Some m -> contains m "lane group" | None -> false)
@@ -601,13 +723,8 @@ let () =
           | None -> ())
       | None -> ());
       if i.error = None then (
-        check (n ^ ": words") (i.a_words > 0 && i.b_words > 0);
-        (* B: at most A's words, at least half *)
-        check (Printf.sprintf "%s: B words %d of A %d" n i.b_words i.a_words) (i.b_words <= i.a_words && 2 * i.b_words >= i.a_words);
-        check (n ^ ": bits") (Barrel.bits A i.a_words = 32 * i.a_words && Barrel.bits B i.b_words = 64 * i.b_words);
-        (* two ops a word never needs more slots *)
-        let k = function None -> 9 | Some s -> s in
-        check (n ^ ": B slots <= A slots") (k i.slots_b <= k i.slots_a)))
+        check (n ^ ": words") (i.a_words > 0);
+        check (n ^ ": bits") (Barrel.bits i.a_words = 32 * i.a_words)))
     insts;
   (* round 2 bugs (translation validation, docs/verification.md): a
      checked region's OFF waits for its last readback (an IN of the port
@@ -845,7 +962,7 @@ let () =
   (* /r3-g *)
   if (find "dali" "controller").lowered <> None || not (List.mem "dali/controller" long_stable) then
     check "dali/controller: the forward frame reads its rx pin (a chip net)" (Barrel.nets (find "dali" "controller") = 1);
-  let slots_are b n isa s = check (Printf.sprintf "%s/%s slots (ISA %s)" b n (Barrel.isa_name isa)) (Barrel.slots (find b n) isa = s) in
+  let slots_are b n s = check (Printf.sprintf "%s/%s slots" b n) (Barrel.slots (find b n) = s) in
   (* each transfer alone (ISA A) *)
   let so = function Some k -> string_of_int k | None -> ">8" in
   let alone_is b n s = check (Printf.sprintf "%s/%s slots alone %s" b n (so (find b n).alone_a)) ((find b n).alone_a = s) in
@@ -853,8 +970,9 @@ let () =
   alone_is "uart" "receiver" (Some 1);
   alone_is "dshot" "esc_driver#1" (Some 1);
   (* the bit subroutine's call and the work between two calls (a byte's
-     store, the next call): an overrun of the 1-bit reads at any count *)
-  alone_is "usb_ls" "usb_device" None;
+     store, the next call): 4 slots (under the deleted interlock A, an
+     overrun of the 1-bit reads at any count) *)
+  alone_is "usb_ls" "usb_device" (Some 4);
   (* the decision point after spi's command byte: the receive split
      decides after the first 3 bits (r3-b1: a 1-bit keep word blocks the
      item behind it, tport) *)
@@ -868,30 +986,35 @@ let () =
       in
       check "spi_target: the split's 3-bit word, the tx port's word, the rest's item, then the IN" (two (Barrel_code.ops_of r.unopt))
   | None -> ());
-  List.iter
-    (fun isa ->
-      (* between transfers: each of these reconfigures its port (a PCFG,
-         which waits for idle) or re-arms its receive before the next
-         transfer on it, with nothing waiting between: late at any slot
-         count *)
-      slots_are "spi_pair" "spi_target#1" isa None;
-      (* the uart's: the transmitter's line configured once, at its
-         machine's start (its run-time bit time from a param); the
-         receiver's RX item armed across passes *)
-      slots_are "uart" "transmitter" isa (Some 1);
-      slots_are "uart" "receiver" isa (Some 1);
-      (* boards and combos *)
-      let boards = Barrel.board_groups insts |> List.filter (fun (g : Barrel.group) -> List.length g.members > 1) in
-      check "15 multi-process boards" (List.length boards = 15);
-      let combos = Barrel.combo_groups insts in
-      check "13 combos" (List.length combos = 13);
-      let fits name = let _, _, _, _, p = Barrel.group_fit isa (List.find (fun (g : Barrel.group) -> g.g_name = name) (boards @ combos)) in p = [] in
-      List.iter (fun g -> check (g ^ " fits") (fits g)) [ "ethernet"; "uart" ];
-      List.iter (fun g -> check (g ^ " does not fit") (not (fits g))) [ "i2s_slave + can_fd + usb + ws2812 x2"; "8 x usb"; "qspi + 8 slow"; "eth + 8 others" ];
-      (* one program copy per process *)
-      let g8 = List.find (fun (g : Barrel.group) -> g.g_name = "8 uart tx") combos in
-      check "8 uart tx: one copy" (Barrel.program_bits isa g8 = Barrel.bits isa (Barrel.words (find "uart" "transmitter") isa)))
-    [ Barrel.A; Barrel.B ];
+  (
+    (* r4-arm: spi_target's Write keeps its RX item armed across its
+       passes (a state's own armed shape): no re-arm between its
+       receives, so it fits at a slot count (was: late between
+       transfers at any) *)
+    check "spi_pair/spi_target#1 slots: fits"
+      (Barrel.slots (find "spi_pair" "spi_target#1") <> None || not !Barrel_lower.use_self_arm);
+    (* the uart's: the transmitter's line configured once, at its
+       machine's start (its run-time bit time from a param); the
+       receiver's RX item armed across passes *)
+    slots_are "uart" "transmitter" (Some 1);
+    slots_are "uart" "receiver" (Some 1);
+    (* boards and combos *)
+    let boards = Barrel.board_groups insts |> List.filter (fun (g : Barrel.group) -> List.length g.members > 1) in
+    check "15 multi-process boards" (List.length boards = 15);
+    let combos = Barrel.combo_groups insts in
+    check "13 combos" (List.length combos = 13);
+    let fits name = let _, _, _, _, p = Barrel.group_fit (List.find (fun (g : Barrel.group) -> g.g_name = name) (boards @ combos)) in p = [] in
+    List.iter (fun g -> check (g ^ " fits") (fits g)) [ "ethernet"; "uart" ];
+    List.iter (fun g -> check (g ^ " does not fit") (not (fits g))) [ "i2s_slave + can_fd + usb + ws2812 x2"; "8 x usb"; "qspi + 8 slow"; "eth + 8 others" ];
+    (* program copies by the image's rule (Barrel.code_key): the uart
+       transmitter has a host channel (its number is in the code), so 8
+       instances are 8 copies; equal code with none of those is one *)
+    let g8 = List.find (fun (g : Barrel.group) -> g.g_name = "8 uart tx") combos in
+    let tx = find "uart" "transmitter" in
+    check "8 uart tx: a copy each (a host channel)" (Barrel.code_key tx = None && Barrel.program_bits g8 = 8 * Barrel.bits (Barrel.words tx));
+    (match List.find_opt (fun i -> Barrel.code_key i <> None) insts with
+    | Some i -> check ("twice " ^ i.name ^ ": one copy (no channels, entries or flags)") (Barrel.program_bits { Barrel.g_name = "x"; members = [ i; i ] } = Barrel.bits (Barrel.words i))
+    | None -> ()));
   (* shared clock pins (bchip pin drivers 1 + j, 3): jtag's TCK (uo0, chip
      port 8) clocked by the tap (TMS, port 9) and scan (TDI, port 10)
      ports, a pair; qspi's SCK by spi tx (io0) and quad (lanes: its
@@ -955,7 +1078,7 @@ let () =
       (* r3-de: the held entries' counters (CLR cnt mask), and each thread's
          run-time tick selects at the head of its pre-runs *)
       let held = List.fold_left (fun m (j, (_, _, c, _)) -> if c land 3 = Js_asic.Cond.m_held then m lor (1 lsl (8 + j)) else m) 0 (List.mapi (fun j c -> (j, c)) b.image.conds) in
-      let is_clr (o : B.op) = match o with Pcfg { p; reg; b = I m; _ } -> B.is_cond_port p && reg = B.ca_clr && m = held | _ -> false in
+      let is_clr (o : B.op) = match o with Pcfg { p; reg; b = I m; _ } -> B.is_cond_port p && reg = B.ca_clr && m land 0xFF00 = held (* r4-t: with their fired bits *) | _ -> false in
       let ci_len tid = match (List.nth cinsts tid).Barrel.lowered with Some r -> List.length r.layout.cond_init | None -> 0 in
       (* /r3-de *)
       List.iter
@@ -1077,6 +1200,22 @@ let () =
   (* the data SRAM aside: eth_tx's 1514-byte ring is unpacked since its
      first stream moves one word (round 2 item 2), 1586 words > 1024 *)
   check (Printf.sprintf "ethernet image loads but for its rings (%s)" (String.concat "; " eth.problems)) (List.for_all (fun m -> contains m "data SRAM") eth.problems);
+  (* r4 item 9: the capabilities the chip lacks (Barrel_caps; off: the
+     image above). Byte rings: ethernet's data fits (tx_bytes 757 words);
+     the copy path: uart_proxy's copy an entry, no gap; rewind: eth_tx's
+     tx_bytes stream, cut by its collision ~on *)
+  let module Caps = Barrel_caps in
+  let ethb = Barrel_image.build ~caps:{ Caps.none with bytes = true } ~board:"ethernet" (image "ethernet" []) ~copies:[] in
+  check (Printf.sprintf "ethernet with byte rings: data %d words, problems [%s], asks [%s]" ethb.data_words (String.concat "; " ethb.problems) (String.concat "; " ethb.asks))
+    (ethb.problems = [] && ethb.data_words <= 1024 && List.exists (fun a -> contains a "tx_bytes, 1514 bytes in 757 words") ethb.asks);
+  check "ethernet: no asks with the chip's capabilities" (eth.asks = []);
+  let pir = Protodsl.Proto.ir (List.assoc "uart_proxy" All_boards.all) in
+  let tbl, errs = Caps.copy_table pir in
+  check (Printf.sprintf "uart_proxy copy table: %s" (String.concat ", " (List.map Caps.show_copy tbl))) (List.map Caps.show_copy tbl = [ "uo0 <- ui0" ] && errs = []);
+  let pb caps = Barrel_image.build ~caps ~board:"uart_proxy" (image "uart_proxy" []) ~copies:pir.copies in
+  check "uart_proxy: a copy gap without the copy path, none with it" (List.exists (fun g -> contains g "copies") (pb Caps.none).image.gaps && not (List.exists (fun g -> contains g "copies") (pb { Caps.none with copy = true }).image.gaps));
+  let sites = Caps.rewind_sites (Protodsl.Proto.ir (List.assoc "ethernet" All_boards.all)) in
+  check (Printf.sprintf "ethernet rewind sites: %s" (String.concat ", " (List.map (fun (i, c, w) -> i ^ "." ^ c ^ " (" ^ w ^ ")") sites))) (List.exists (fun (i, c, _) -> i = "eth_tx" && c = "tx_bytes") sites);
   let show (a, l, c, t) = Printf.sprintf "%x %x %x %d" a l c t in
   let want = [ "a0f 9999 1 10"; "a18 aaaa 1 575"; "a18 5555 1 26"; "a1a 5555 1 383"; "81a a0a 0 0"; "a18 5555 0 0" ] in
   check
@@ -1102,10 +1241,31 @@ let () =
     (Printf.sprintf "uart: spare slots to its threads (table %s, used %d of %d)"
        (String.concat " " (Array.to_list (Array.map string_of_int ub.image.slot_table))) ub.slots_used need)
     (Array.for_all (fun t -> t >= 0) ub.image.slot_table && ub.slots_used = need);
+  (* Bhost 9: an image records the chip ID it is for (its text form too);
+     the host refuses another chip's *)
+  let ui = ub.image in
+  check "image: chip ID" (ui.chip_id = Js_asic.Bhost.chip_id && (Js_asic.Bhost.of_string (Js_asic.Bhost.to_string ui)).chip_id = ui.chip_id);
+  check "check_id: the image's ID loads" (match Js_asic.Bhost.check_id ui Js_asic.Bhost.chip_id with () -> true | exception Failure _ -> false);
+  List.iteri
+    (fun k _ ->
+      let other = List.mapi (fun j b -> if j = k then b + 1 else b) Js_asic.Bhost.chip_id in
+      check (Printf.sprintf "check_id: ID byte %d differs, refused" k) (match Js_asic.Bhost.check_id ui other with () -> false | exception Failure _ -> true))
+    Js_asic.Bhost.chip_id;
   (* no spare slots for a thread with port items and a delay from an op's
-     issue (dshot's frame gap, ADDT now+: sized for its own count) *)
+     issue (dshot's frame gap, ADDT now+: sized for its own count). r4
+     (owner decision): the counts that also fit the work between transfers
+     (4 x 4) add up past the table, so each thread falls back to its
+     transfers' own count (4 x 1), late between transfers *)
   let db = Barrel_image.build ~board:"dshot" (image "dshot" []) ~copies:[] in
-  let dneed = List.filter_map (fun (i : Barrel.inst) -> if i.board = "dshot" then i.alone_a else None) insts in
+  let dinsts = List.filter (fun (i : Barrel.inst) -> i.board = "dshot") insts in
+  let full = List.filter_map (fun (i : Barrel.inst) -> match i.slots_a with Some s -> Some s | None -> i.alone_a) dinsts in
+  let dneed =
+    if List.fold_left ( + ) 0 full <= Barrel_image.max_slots then full else List.filter_map (fun (i : Barrel.inst) -> i.alone_a) dinsts
+  in
+  check
+    (Printf.sprintf "dshot: falls back to its transfers' own slot counts (%s)" (String.concat "," (List.map string_of_int full)))
+    (List.fold_left ( + ) 0 full > Barrel_image.max_slots
+    && List.exists (fun g -> contains g "late between transfers") db.image.gaps);
   let dgot = List.map (fun (t : Js_asic.Bhost.thread) -> t.t_slots) db.image.threads in
   check
     (Printf.sprintf "dshot: no spare slots (need %s, got %s)" (String.concat "," (List.map string_of_int dneed)) (String.concat "," (List.map string_of_int dgot)))
@@ -1118,4 +1278,4 @@ let () =
   if !fails > 0 then (
     Printf.printf "%d failures\n" !fails;
     exit 1)
-  else Printf.printf "barrel: %d instances on A and B: ok\n" (List.length insts)
+  else Printf.printf "barrel: %d instances: ok\n" (List.length insts)

@@ -6,7 +6,7 @@
    issues in n is on the wire in n + 1, and it sees the wire of n - 2. *)
 open Protodsl
 open Harness
-module I = Protointerp.Interp
+module I = Dut.Interp
 module B = Hardcaml.Bits
 
 let uo = Proto.uo and ui = Proto.ui and uio = Proto.uio

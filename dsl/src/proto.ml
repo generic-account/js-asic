@@ -2,17 +2,17 @@ open Ir
 
 let err fmt = Printf.ksprintf invalid_arg fmt
 
-(* ---------------- Engine limits: chip.ml (proto.mli: Engine limits) ---------------- *)
+(* ---------------- The language's limits: limits.ml ---------------- *)
 
-module Chip = Chip
+module Limits = Limits
 
-let max_inputs = Chip.inputs
-let latency_in = Chip.latency_in
-let latency_out = Chip.latency_out
+let max_inputs = Limits.inputs
+let latency_in = Limits.latency_in
+let latency_out = Limits.latency_out
 
 (* ---------------- The target (proto.mli: Targets) ---------------- *)
 
-type target = Engine | Barrel of { sram_words : int }
+type target = Neutral | Barrel of { sram_words : int }
 
 let default_sram_words = 1024
 
@@ -26,10 +26,8 @@ let target =
         match int_of_string_opt (String.sub s 7 (String.length s - 7)) with
         | Some n when n > 0 -> Barrel { sram_words = n }
         | _ -> invalid_arg ("JS_ASIC_TARGET=" ^ s ^ ": barrel:WORDS, WORDS > 0"))
-    | None | Some "" | Some "engine" -> Engine
-    | Some s -> invalid_arg ("JS_ASIC_TARGET=" ^ s ^ ": engine, barrel or barrel:WORDS"))
-
-let on_barrel () = match !target with Barrel _ -> true | Engine -> false
+    | None | Some "" -> Neutral
+    | Some s -> invalid_arg ("JS_ASIC_TARGET=" ^ s ^ ": barrel or barrel:WORDS (unset: no target)"))
 
 (* ---------------- Expressions: Hardcaml's Comb.Make over the IR ---------------- *)
 
@@ -100,12 +98,12 @@ include (Hardcaml.Comb.Make (Prims) : Hardcaml.Comb.S with type t := t)
 (* A run-time shift is one IR node (it costs as one, see [ops]): the value
    shifted by each amount, as Hardcaml's chain of mux2s would give it. The
    engine shifts right or left with 0s in (isa.ml FSHP): srl or sll, of at
-   most Chip.shift_bits, by at most Chip.shift_amount_bits; the IR lists
+   most Limits.shift_bits, by at most Limits.shift_amount_bits; the IR lists
    the amounts below the width (more gives 0s). *)
 let log_shift op a by =
-  if width a > Chip.shift_bits then err "log_shift of %d bits: at most %d" (width a) Chip.shift_bits;
-  if width by > Chip.shift_amount_bits then
-    err "log_shift by %d bits: the amount has at most %d (select its low bits)" (width by) Chip.shift_amount_bits;
+  if width a > Limits.shift_bits then err "log_shift of %d bits: at most %d" (width a) Limits.shift_bits;
+  if width by > Limits.shift_amount_bits then
+    err "log_shift by %d bits: the amount has at most %d (select its low bits)" (width by) Limits.shift_amount_bits;
   let stages = List.filter (fun i -> 1 lsl i <= width a) (List.init (width by) Fun.id) in
   let is f = List.for_all (fun i -> op a (1 lsl i) = f a (1 lsl i)) stages in
   if not (is srl || is sll) then err "log_shift: srl or sll only (the engine shifts in 0s, one way)";
@@ -201,7 +199,7 @@ let members p = match p.kind with Lanes pins -> pins | _ -> [ p ]
 let lanes pins =
   match List.concat_map members pins with
   | [] -> err "lanes: no pins"
-  | pins when List.length pins > Chip.lanes -> err "lanes: %d pins; at most %d (isa.ml's LN)" (List.length pins) Chip.lanes
+  | pins when List.length pins > Limits.lanes -> err "lanes: %d pins; at most %d" (List.length pins) Limits.lanes
   | pins when List.length (List.sort_uniq compare (List.map (fun p -> p.pin_id) pins)) < List.length pins ->
       err "lanes: a pin listed twice (each lane is its own pin)"
   | pins -> incr id; { pin_name = "lanes"; pin_id = !id; kind = Lanes pins }
@@ -237,8 +235,8 @@ let stable c ~for_ =
   (* a stable compares its count with its length itself (isa.ml: cnt >= max(L, 1)): no floor *)
   (match for_ with Cycles_of (x, Some _) -> err "stable ~for_:(cycles_of ~min %s): a stable's run-time length has no ~min" (show x) | _ -> ());
   (match for_ with
-  | Cycles_of (x, _) when width x > Chip.length_bits ->
-      err "stable ~for_:(cycles_of %s): %d bits; at most %d" (show x) (width x) Chip.length_bits
+  | Cycles_of (x, _) when width x > Limits.length_bits ->
+      err "stable ~for_:(cycles_of %s): %d bits; at most %d" (show x) (width x) Limits.length_bits
   | _ -> ());
   mk (Stable (c, for_)) 1
 
@@ -247,19 +245,19 @@ type 'dir channel = Ir.channel
 let chunks w = (w + 15) / 16
 
 (* A FIFO's depth counts words; the 16-bit entries it takes: a flop FIFO
-   (at most Chip.fifo_entries) gives a word whole entries, the frame buffer
+   (at most Limits.fifo_entries) gives a word whole entries, the frame buffer
    (deeper) packs two words of at most 8 bits into one. *)
 let entries ch =
   let whole = ch.chan_depth * chunks ch.chan_width in
-  if whole <= Chip.fifo_entries || ch.chan_width > 8 then whole else (ch.chan_depth + 1) / 2
+  if whole <= Limits.fifo_entries || ch.chan_width > 8 then whole else (ch.chan_depth + 1) / 2
 
-(* A FIFO of more than Chip.fifo_entries whole entries, or of one word, is a
+(* A FIFO of more than Limits.fifo_entries whole entries, or of one word, is a
    frame buffer (isa.ml channel FB), else a flop FIFO (fifo.ml: 2 to 16
    words). *)
-let frame_buffer ch = ch.chan_depth * chunks ch.chan_width > Chip.fifo_entries || ch.chan_depth < 2
+let frame_buffer ch = ch.chan_depth * chunks ch.chan_width > Limits.fifo_entries || ch.chan_depth < 2
 
 (* Without ~depth: the words that fit a flop FIFO (at least one). *)
-let default_depth w = max 1 (Chip.fifo_entries / chunks w)
+let default_depth w = max 1 (Limits.fifo_entries / chunks w)
 
 (* At least [words] words, or room for them: more than the FIFO holds is never. *)
 let fill what ch words =
@@ -269,8 +267,8 @@ let fill what ch words =
   | Some _ -> ()
   | None ->
       register_operand (what ^ " ~words") words;
-      if width words > Chip.threshold_bits then
-        err "%s %s ~words:%s: a run-time threshold of %d bits; at most %d" what ch.chan_name (show words) (width words) Chip.threshold_bits
+      if width words > Limits.threshold_bits then
+        err "%s %s ~words:%s: a run-time threshold of %d bits; at most %d" what ch.chan_name (show words) (width words) Limits.threshold_bits
 
 let has_room ?(words = vdd) ch = fill "has_room" ch words; mk (Has_room (ch, words)) 1
 let has_data ?(words = vdd) ch = fill "has_data" ch words; mk (Has_data (ch, words)) 1
@@ -361,7 +359,7 @@ module Timing = struct
     | Some p, s, Some j ->
         let s = Option.value s ~default:(p / 2) in
         if j < 1 || j > s - 1 || j > p - s then err "Timing.period ~resync: %d cycles is not 1..%d" j (min (s - 1) (p - s));
-        if j > Chip.resync_max then err "Timing.period ~resync: %d cycles; at most %d (isa.ml's SJW)" j Chip.resync_max
+        if j > Limits.resync_max then err "Timing.period ~resync: %d cycles; at most %d" j Limits.resync_max
     | _ -> ());
     Period { bit; sample; resync }
 
@@ -373,7 +371,7 @@ module Timing = struct
     at_least 2 "Timing.clocked ~t_high" t_high;
     single "Timing.clocked" clock;
     let h = constant "Timing.clocked ~t_hold:" t_hold in
-    if h >= 1 lsl Chip.hold_bits then err "Timing.clocked ~t_hold: %d cycles; less than 2^%d (isa.ml's HOLD)" h Chip.hold_bits;
+    if h >= 1 lsl Limits.hold_bits then err "Timing.clocked ~t_hold: %d cycles; less than 2^%d" h Limits.hold_bits;
     (* against the first phase's shortest (a run-time one: its ~min) *)
     (match shortest 2 (fst (phases ~sample ~t_low ~t_high)) with
     | Some l when h >= l -> err "Timing.clocked: t_hold (%d cycles) is not inside the first phase (%d cycles at least)" h l
@@ -388,7 +386,7 @@ module Timing = struct
   let clocked_by ?(t_hold = Cycles 0) ~min_period ~sample clock =
     single "Timing.clocked_by" clock;
     let h = constant "Timing.clocked_by ~t_hold:" t_hold in
-    if h >= 1 lsl Chip.hold_bits then err "Timing.clocked_by ~t_hold: %d cycles; less than 2^%d (isa.ml's HOLD)" h Chip.hold_bits;
+    if h >= 1 lsl Limits.hold_bits then err "Timing.clocked_by ~t_hold: %d cycles; less than 2^%d" h Limits.hold_bits;
     let p = constant "Timing.clocked_by ~min_period:" min_period in
     let settle = latency_in + h + latency_out in
     if not (settle < (p / 2) - 1) then
@@ -404,12 +402,12 @@ module Timing = struct
     let check symbol =
       List.iter (fun (_, t) -> at_least 1 "pulse" t) symbol;
       (* the line slot holds each symbol (isa.ml SYM) *)
-      if List.length symbol > Chip.symbol_segments then
-        err "Timing.pulses: a symbol of %d levels; at most %d" (List.length symbol) Chip.symbol_segments;
+      if List.length symbol > Limits.symbol_segments then
+        err "Timing.pulses: a symbol of %d levels; at most %d" (List.length symbol) Limits.symbol_segments;
       List.iter
         (fun (_, t) ->
           let k = constant "Timing.pulses: a pulse of" t in
-          if k >= 1 lsl Chip.symbol_bits then err "Timing.pulses: a pulse of %d cycles; less than 2^%d" k Chip.symbol_bits)
+          if k >= 1 lsl Limits.symbol_bits then err "Timing.pulses: a pulse of %d cycles; less than 2^%d" k Limits.symbol_bits)
         symbol;
       match r, symbol_length symbol with
       | Some r, Some n when r >= n -> err "Timing.pulses: read outside symbol"
@@ -437,7 +435,7 @@ let line ?tx ?rx ?idle ?(bit_order = Msb_first) ?(coding = Nrz) timing =
   let pins = Option.fold ~none:[] ~some:members tx in
   (match tx, rx with
   | Some t, Some r when List.length (members t) <> List.length (members r) ->
-      err "line: tx has %d lanes, rx %d; a line's lanes are the same on both (isa.ml LN)" (List.length (members t)) (List.length (members r))
+      err "line: tx has %d lanes, rx %d; a line's lanes are the same on both" (List.length (members t)) (List.length (members r))
   | _ -> ());
   let fixed = List.exists (fun p -> p.kind = Output) pins in
   let idle = Option.value idle ~default:(if fixed then High else Released) in
@@ -453,8 +451,8 @@ let line ?tx ?rx ?idle ?(bit_order = Msb_first) ?(coding = Nrz) timing =
      registers (isa.ml CP), each one register or a pair *)
   List.iter
     (fun x ->
-      if width x > Chip.length_bits then
-        err "line: a run-time length of %d bits (%s); at most %d" (width x) (show x) Chip.length_bits)
+      if width x > Limits.length_bits then
+        err "line: a run-time length of %d bits (%s); at most %d" (width x) (show x) Limits.length_bits)
     (line_lengths timing);
   (match (coding, timing) with
   | Manchester, (Pulses _ | Clocked _ | Clocked_by _) -> err "line: Manchester needs a Timing.period line"
@@ -469,10 +467,10 @@ let line ?tx ?rx ?idle ?(bit_order = Msb_first) ?(coding = Nrz) timing =
    constant of 16 bits (isa.ml DATA X, STREAM / SKIP X and N). *)
 let bit_count what n =
   match const_value n with
-  | Some k -> if k >= 1 lsl Chip.word_bits then err "%s %d: less than 2^%d" what k Chip.word_bits
+  | Some k -> if k >= 1 lsl Limits.word_bits then err "%s %d: less than 2^%d" what k Limits.word_bits
   | None ->
       register_operand what n;
-      if width n > Chip.word_bits then err "%s %s: a run-time count of %d bits; at most %d (one register)" what (show n) (width n) Chip.word_bits
+      if width n > Limits.word_bits then err "%s %s: a run-time count of %d bits; at most %d (one register)" what (show n) (width n) Limits.word_bits
 
 (* A concatenation's parts, an expression as one. *)
 let parts x = match x.e with Concat l -> l | _ -> [ x ]
@@ -488,9 +486,9 @@ let field ?bits ?into x =
       | None -> bit_count "field ~bits" n
       | Some k ->
           (* a constant count goes in the first DATA piece (isa.ml N) *)
-          if k < width x && k >= min 255 (if width x <= 255 then width x else Chip.constant_count) then
-            err "field ~bits:%d of a %d-bit field: a constant count under %d (isa.ml DATA N, in its first piece)" k (width x)
-              Chip.constant_count)
+          if k < width x && k >= min 255 (if width x <= 255 then width x else Limits.constant_count) then
+            err "field ~bits:%d of a %d-bit field: a constant count under %d (in the first piece)" k (width x)
+              Limits.constant_count)
     bits;
   (* checked here, as a receive drops ~into *)
   Option.iter
@@ -520,14 +518,14 @@ let stream ?words ?until ?count ?into ?else_ ch =
   | _, Some _, None -> err "%s ~until: give ~count, for the number of words" what
   | _ -> ());
   (* a pushed word is one entry (isa.ml section 6: a reader pushes one entry) *)
-  if ch.to_host && ch.chan_width > Chip.pushed_bits then
+  if ch.to_host && ch.chan_width > Limits.pushed_bits then
     err "%s: %d-bit words; a stream pushes words of at most %d bits (one entry; push wider ones from a var)" what ch.chan_width
-      Chip.pushed_bits;
+      Limits.pushed_bits;
   Option.iter
     (fun (d : Ir.channel) ->
       if ch.to_host then err "%s ~into:%s: ~into is for a sender, which streams from a from_host FIFO" what d.chan_name;
-      if d.chan_width > Chip.pushed_bits then
-        err "%s ~into:%s: %d-bit words; a stream pushes words of at most %d bits" what d.chan_name d.chan_width Chip.pushed_bits;
+      if d.chan_width > Limits.pushed_bits then
+        err "%s ~into:%s: %d-bit words; a stream pushes words of at most %d bits" what d.chan_name d.chan_width Limits.pushed_bits;
       if d.chan_width <> ch.chan_width then
         err "%s ~into:%s: %d-bit words into a %d-bit FIFO" what d.chan_name ch.chan_width d.chan_width)
     into;
@@ -536,10 +534,10 @@ let stream ?words ?until ?count ?into ?else_ ch =
   Option.iter
     (fun n ->
       match n.e with
-      | Reg ((Var | Result), _, _) when n.width > 1 && n.width <= Chip.count_bits -> ()
+      | Reg ((Var | Result), _, _) when n.width > 1 && n.width <= Limits.count_bits -> ()
       | _ ->
           err "%s ~count:%s: one var or result of 2 to %d bits (the words are counted into one register)" what (show n)
-            Chip.count_bits)
+            Limits.count_bits)
     count;
   let words = if count = None then Some (Option.value words ~default:vdd) else None in
   Option.iter
@@ -556,8 +554,7 @@ let has_skip = exists_item (function Skip _ -> true | _ -> false)
 
 let crc ?(init = 0) ?(xor_out = 0) ?ok ~width ~poly over =
   let over = flat over in
-  let widest = Chip.largest (fun c -> c.Chip.crc_bits) in
-  if width < 1 || width > widest then err "crc ~width:%d: 1..%d" width widest;
+  if width < 1 || width > Limits.crc_bits then err "crc ~width:%d: 1..%d" width Limits.crc_bits;
   if poly = 0 then err "crc ~poly:0";
   (* the residue check of a stream ~count's CRC is exact only then (isa.ml OKW) *)
   if poly land 1 = 0 && List.exists (exists_item (function Stream { count = Some _; _ } -> true | _ -> false)) over then
@@ -579,7 +576,7 @@ let crc ?(init = 0) ?(xor_out = 0) ?ok ~width ~poly over =
 let stuffed ?value ?else_ ~after over =
   Option.iter (fun v -> one_bit "stuffed ~value" v; const "stuffed ~value" v) value;
   let over = flat over in
-  if after < 1 || after > Chip.stuff_after then err "stuffed ~after:%d: 1..%d (isa.ml's STF)" after Chip.stuff_after;
+  if after < 1 || after > Limits.stuff_after then err "stuffed ~after:%d: 1..%d" after Limits.stuff_after;
   if over = [] then err "stuffed over nothing";
   if List.exists (exists_item (function Stuffed _ -> true | _ -> false)) over then err "stuffed inside stuffed";
   if List.exists has_skip over then err "stuffed over a skip: nobody drives those bits";
@@ -646,7 +643,7 @@ let rec lengths ?(m = 8) ?(from = [ 0 ]) items =
 
 let chars ?parity ?ok ?else_ ~stop over =
   let over = flat over in
-  if stop < 1 || stop > Chip.stop_bits then err "chars ~stop:%d: 1..%d stop bits (isa.ml's CHR)" stop Chip.stop_bits;
+  if stop < 1 || stop > Limits.stop_bits then err "chars ~stop:%d: 1..%d stop bits" stop Limits.stop_bits;
   if List.exists (exists_item (function Stuffed _ -> true | _ -> false)) over then err "chars around stuffed";
   (match lengths over with
   | Some l when List.for_all (( = ) 0) l -> ()
@@ -753,14 +750,14 @@ let receive ?hunt ?within ?(else_ = []) l f =
       [ Receive (l, None, frame "receive" ~reads:true f) ]
   | Some pattern ->
       const "receive ~hunt" pattern;
-      if width pattern > Chip.hunt_bits then err "receive ~hunt: %d bits; at most %d" (width pattern) Chip.hunt_bits;
+      if width pattern > Limits.hunt_bits then err "receive ~hunt: %d bits; at most %d" (width pattern) Limits.hunt_bits;
       if within = None && else_ <> [] then err "receive ~else_ needs ~within";
-      (* the bound is a constant up to Chip.within_constant, else one register or a pair *)
+      (* the bound is a constant up to Limits.within_constant, else one register or a pair *)
       Option.iter
         (fun n ->
           if width n = 0 then err "receive ~within: 0 bits";
           register_operand "receive ~within" n;
-          if width n > Chip.length_bits then err "receive ~within: %d bits; at most %d" (width n) Chip.length_bits)
+          if width n > Limits.length_bits then err "receive ~within: %d bits; at most %d" (width n) Limits.length_bits)
         within;
       let f = if flat f = [] then [] else frame "receive" ~reads:true f (* the hunt alone *) in
       [ Receive (l, Some { pattern; within; else_ = flat else_ }, f) ]
@@ -871,8 +868,8 @@ let pop ch ~into =
          if x.width > 1 then
            List.iter
              (fun i ->
-               let a = lo + (Chip.word_bits * i) and b = lo + min x.width (Chip.word_bits * (i + 1)) - 1 in
-               if a / Chip.word_bits <> b / Chip.word_bits then
+               let a = lo + (Limits.word_bits * i) and b = lo + min x.width (Limits.word_bits * (i + 1)) - 1 in
+               if a / Limits.word_bits <> b / Limits.word_bits then
                  err "pop %s ~into:%s: %s's bits %d..%d of the word span two of the FIFO's 16-bit entries; put a var's 16-bit words inside entries (split it, or pop into one var and select)"
                    ch.chan_name (show into) (show x) a b)
              (List.init (chunks x.width) Fun.id);
@@ -955,11 +952,11 @@ and ops x =
   | Op (_, l) -> chunks (widest l) + sum l
   | Concat l -> pieces l + sum l
   | Mux (s, l) ->
-      if (not (is_flag s)) && width s > Chip.selector_bits then
-        err "%s: a mux selector of %d bits; at most %d (or a 1-bit var)" (show x) (width s) Chip.selector_bits;
+      if (not (is_flag s)) && width s > Limits.selector_bits then
+        err "%s: a mux selector of %d bits; at most %d (or a 1-bit var)" (show x) (width s) Limits.selector_bits;
       if x.width = 1 && width s > 1 then
         err "%s: a mux of 1-bit values on a %d-bit selector (select the bit with log_shift srl, then lsb)" (show x) (width s);
-      if List.length l > Chip.mux_cases then err "%s: a mux of %d cases; at most %d (isa.ml MUX's PR >= k)" (show x) (List.length l) Chip.mux_cases;
+      if List.length l > Limits.mux_cases then err "%s: a mux of %d cases; at most %d" (show x) (List.length l) Limits.mux_cases;
       ((List.length l - 1) * chunks (widest l)) + (if is_flag s then 0 else 1) + loads x + inverted_arm x + sum (s :: l)
   | Shift (by, l) ->
       (* isa.ml FSHP takes the amount from any register (B), the operand
@@ -1014,11 +1011,11 @@ and store_ops x = in_place x
 let assign_ops d x = ops x - match d.e with Concat _ -> 0 | _ -> loads x
 
 
-(* A [~within]: a constant up to Chip.within_constant goes in the item, a
+(* A [~within]: a constant up to Limits.within_constant goes in the item, a
    larger one is loaded into a register (1 per 16 bits). *)
 let within_ops n =
   match const_value n with
-  | Some k -> if k <= Chip.within_constant then 0 else if k < 1 lsl Chip.word_bits then 1 else 2
+  | Some k -> if k <= Limits.within_constant then 0 else if k < 1 lsl Limits.word_bits then 1 else 2
   | None -> in_place n
 
 (* Cycles to store into [d]: per register, 1 per 16 bits. *)
@@ -1128,26 +1125,6 @@ let underrun_starts items =
        [ (frame_start, false) ] items);
   fun e -> List.fold_left (fun m (e', k) -> if e' == e then max m k else m) 0 !starts
 
-(* Whether a frame's first bit is due at its change (this side drives it)
-   rather than its read; None if it is never due (a chars start bit we
-   send). A chars start bit we read is due at its change: we must be
-   waiting for its fall. Where branches differ, the change: it is sooner. *)
-let either a b =
-  match a, b with
-  | Some x, Some y -> Some (x || y)
-  | Some x, None | None, Some x -> Some x
-  | None, None -> None
-
-let rec first_ours ~sending items =
-  match items with
-  | Chars _ :: _ -> if sending then None else Some true
-  | Branch (_, a, b) :: rest -> either (first_ours ~sending (a @ rest)) (first_ours ~sending (b @ rest))
-  | (Crc { over; _ } | Stuffed { over; _ } | Monitored { over; _ } | Arbitration { over; _ }) :: _ ->
-      first_ours ~sending over
-  | By_receiver l :: _ -> first_ours ~sending:(not sending) l
-  | Skip _ :: _ -> Some false (* nobody drives it *)
-  | _ -> Some sending
-
 (* Cycles to work out what a timed step needs as it starts: its run-time
    lengths, those of the [stable]s it watches, and its first bit's. *)
 let setup t =
@@ -1183,7 +1160,7 @@ let fb_entries (ch : Ir.channel) = chunks ch.chan_width
    run's words go in order, a bit when due): a take (a stream word, a pop's
    last word) and a pop's read come k cycles or more after the take before;
    busy (a take and its k - 1 cycles after, a push's entry) at most
-   Chip.fb_busy cycles running. [fb]: per frame buffer, its last take and
+   Limits.fb_busy cycles running. [fb]: per frame buffer, its last take and
    its busy streak, in the run's cycles (-1: the cycle before it starts). *)
 type fb_state = { take : int option; busy : (int * int) option }
 
@@ -1204,8 +1181,8 @@ let access ~take ~read ~busy fb (ch : Ir.channel) t =
         match st.busy with Some (a, e) when t <= e + 1 -> Some (a, max e e') | _ -> Some (t, e')
     in
     (match busy with
-    | Some (a, e) when e - a + 1 > Chip.fb_busy ->
-        err "%s: a frame-buffer FIFO busy %d cycles running; at most %d (put a step between)" ch.chan_name (e - a + 1) Chip.fb_busy
+    | Some (a, e) when e - a + 1 > Limits.fb_busy ->
+        err "%s: a frame-buffer FIFO busy %d cycles running; at most %d (put a step between)" ch.chan_name (e - a + 1) Limits.fb_busy
     | _ -> ());
     (ch.chan_id, { take = (if take then Some t else st.take); busy }) :: List.remove_assoc ch.chan_id fb
 
@@ -1297,7 +1274,7 @@ let room ~ours (l : line) =
          next read may come 3/4 bit after the last; a resync may shorten
          a bit by sjw *)
       let manchester = l.coding = Manchester in
-      let read p = match sample with Some s -> constant "~sample" s | None -> if manchester then p * 3 / 4 else p / 2 in
+      let read p = match sample with Some s -> constant "~sample" s | None -> Ir.read_point l.coding p in
       let sjw = Option.fold ~none:0 ~some:(constant "~resync") resync in
       let room p = (if ours then p - read p else if manchester then read p else p) - sjw in
       Option.map room (shortest 4 bit)
@@ -1338,40 +1315,6 @@ let room_after ~timed ~read ~ours l =
   let issued = ours || match l.timing with Clocked _ -> true | _ -> false in
   Option.map (fun s -> if timed && read && issued then s - round_trip else s) (room ~ours l)
 
-(* Whether this side reads the last bit of [n] ([prev] if it has none):
-   [reads], the receiver's side; [back], the sender's in a [monitored] or
-   [arbitration]. Where branches differ, it does. *)
-let rec read_last ~reads ~back prev n =
-  let all ~reads ~back l = List.fold_left (read_last ~reads ~back) prev l in
-  match n with
-  | Field { into = Some _; _ } -> true
-  | Field _ | Expect _ | Reserved _ | Stream _ | Crc _ | Chars _ -> reads || back
-  | Skip _ -> false (* nobody drives it *)
-  | Stuffed { over; _ } -> reads || back || all ~reads ~back over
-  | By_receiver l -> all ~reads:(not reads) ~back:false l
-  | Monitored { over; _ } | Arbitration { over; _ } -> all ~reads ~back:(back || not reads) over
-  | Branch (_, a, b) -> all ~reads ~back a || all ~reads ~back b
-  | _ -> prev
-
-(* Whether this side reads the last bit of transfer [x]; after losing an
-   arbitration, a sender reads. *)
-let reads_end x =
-  let arbitrated f = List.exists (exists_item (function Arbitration _ -> true | _ -> false)) f in
-  match x with
-  | Send (_, f) -> arbitrated f || List.fold_left (read_last ~reads:false ~back:false) false f
-  | Receive (_, _, f) -> List.fold_left (read_last ~reads:true ~back:false) true f
-  | _ -> false
-
-(* A bit's work, [cost] cycles, must end before the bit is due. (The
-   engine's rule; the barrel target checks its own deadlines per process,
-   with Barrel_model.) *)
-let in_time ?(before = "") what cost room =
-  match room with
-  | _ when on_barrel () -> ()
-  | None when cost > 0 -> err "%s: costs %d cycles%s, but a length of the line has no ~min to check it against" what cost before
-  | Some s when cost >= s -> err "%s: costs %d cycles%s; the bit is due in %d" what cost before s
-  | _ -> ()
-
 (* The ~else_ step lists in a frame. *)
 let rec elses n =
   let here =
@@ -1387,23 +1330,14 @@ let same_line (a : line) (b : line) =
   wires a.tx = wires b.tx && wires a.rx = wires b.rx && a.timing = b.timing
   && a.idle = b.idle && a.bit_order = b.bit_order && a.coding = b.coding
 
-(* A run [cost] cycles long (its drives [drove]) from transfer [x] to the
-   timed step [next]: where [next] continues [x]'s grid, a build error if
-   it drives the line, or if its work is not done before its first bit is
-   due. *)
-let grid x cost drove next =
+(* A run (its drives [drove]) from transfer [x] to the timed step [next]:
+   where [next] continues [x]'s grid, a build error if it drives the line. *)
+let grid x drove next =
   match (x, next) with
-  | (Send (a, _) | Receive (a, _, _)), Some ((Send (b, f) | Receive (b, _, f)) as n) when same_line a b -> (
-      let sending = match n with Send _ -> true | _ -> false in
-      let what = if sending then "a send" else "a receive" in
+  | (Send (a, _) | Receive (a, _, _)), Some ((Send (b, _) | Receive (b, _, _)) as n) when same_line a b ->
+      let what = match n with Send _ -> "a send" | _ -> "a receive" in
       if List.exists (fun p -> List.mem p (line_pins a)) drove then
-        err "%s continues a bit grid, but a drive comes before it, while the line is busy" what;
-      let timed = times_reads ~send:(match x with Send _ -> true | _ -> false) a in
-      match first_ours ~sending f with
-      | Some ours ->
-          in_time (what ^ " continues a bit grid; the steps before it and its first bit's work") cost
-            (room_after ~timed ~read:(reads_end x) ~ours a)
-      | None -> ())
+        err "%s continues a bit grid, but a drive comes before it, while the line is busy" what
   | _ -> ()
 
 (* Whether condition [c] can end a wait on a fall of pin [p] ([falls p],
@@ -1436,17 +1370,17 @@ let took_start c next =
   | _ -> ()
 
 (* The longest run of steps between two timed steps, and the costliest
-   step; a build error where a transfer continuing a grid would start
-   late. *)
+   step; a build error where a run drives the line of a transfer
+   continuing its grid. *)
 let longest body =
   let open Stdlib in
   let run = ref 0 and step = ref 0 in
   let count ((r, s), _, _) = run := max !run r; step := max !step s in
   let from ?(start = 0) ?(fb = []) ctx x l =
     List.iter
-      (fun (((r, _), drove, next) as path) ->
+      (fun ((_, drove, next) as path) ->
         count path;
-        grid x r drove next)
+        grid x drove next)
       (runs ~fb ctx (start, start) [] l)
   in
   (* a frame's trailing work delays the run after it (a sender that may
@@ -1507,18 +1441,8 @@ type uses = {
   mutable chans : Ir.channel list;
   mutable errors : int; (* distinct errors that can reach the host *)
   mutable fails : Errors.t; (* those of the transaction being checked *)
-  mutable timers : Ir.expr list; (* distinct stable conditions *)
-  mutable steps : time list; (* hold and wait ~timeout lengths: the step timer's *)
-  mutable elapsed : int; (* the widest wait ~elapsed *)
-  mutable slots : Ir.expr list; (* distinct watched conditions that combine inputs *)
-  mutable ons : Ir.node list; (* distinct machines with an ~on *)
   mutable lines : line list;
-  mutable crcs : (int * int * int * int) list; (* CRC configurations wider than 1 bit *)
   mutable thresholds : (Ir.channel * Ir.expr) list; (* has_data / has_room ~words other than 1 *)
-  mutable lengths : Ir.expr list; (* distinct run-time line lengths: the bit unit's copies *)
-  mutable own : Ir.expr list; (* run-time lengths and ~within that take their own register words *)
-  mutable contexts : (line * Ir.node list * Ir.expr option option * Ir.node option) list; (* distinct item contexts *)
-  mutable scope : Ir.node option; (* the machine around the node being checked *)
 }
 
 let add_wire u (p : Ir.pin) = if not (List.exists (fun (q : Ir.pin) -> q.pin_id = p.pin_id) u.pins) then u.pins <- p :: u.pins
@@ -1529,15 +1453,8 @@ let add_read u p =
 let add_chan u (c : Ir.channel) = if not (List.exists (fun (d : Ir.channel) -> d.chan_id = c.chan_id) u.chans) then u.chans <- c :: u.chans
 let add_new l x = if List.mem x l then l else x :: l
 
-(* A watched condition takes a slot of the condition unit unless it is one
-   input (or its [~:]). *)
-let add_condition u c =
-  match (uninverted c).e with
-  | Op (("&:" | "|:" | "^:"), _) -> u.slots <- add_new u.slots c
-  | _ -> ()
-
 (* isa.ml: ops read registers, so a value an op works out for another op
-   waits in a temp (Chip.temps words, Chip.flag_temps flags) until it is
+   waits in a temp (Limits.temps words, Limits.flag_temps flags) until it is
    read. [scratch x]: the most temps (words, flags) in use at once while x
    is worked out into its destination. As the compiler does it
    (compile/expr.ml), a computed operand of an op is worked out whole
@@ -1554,7 +1471,7 @@ let rec moves x =
   ops x = 0 || match (uninverted x).e with Concat l -> List.for_all moves l | Select (a, _, _) -> moves a | _ -> false
 
 let whole x =
-  x.width > Chip.word_bits
+  x.width > Limits.word_bits
   && match (uninverted x).e with Op (("+:" | "-:"), _) -> true | Mux (s, _) -> not (is_flag s) | _ -> false
 
 (* The words of a value that are not known 0 (a concatenation's words of
@@ -1606,15 +1523,9 @@ let rec scratch ?(host = 0) x =
 let check_temps ?host what x (rw, rf) (dw, df) =
   let sw, sf = scratch ?host x in
   let w = max sw rw + dw and f = max sf rf + df in
-  if w > Chip.temps || f > Chip.flag_temps then
+  if w > Limits.temps || f > Limits.flag_temps then
     err "%s: works out %d register words and %d flags at once; the engine keeps %d and %d temps (split it into steps)" what w f
-      Chip.temps Chip.flag_temps
-
-(* A run-time length, stable length or threshold: the engine works from a
-   copy of its register (isa.ml CP), an expression's own register words. *)
-let copied u x =
-  u.lengths <- add_new u.lengths x;
-  match x.e with Reg _ -> () | _ -> u.own <- add_new u.own x
+      Limits.temps Limits.flag_temps
 
 (* A value worked out into a register the bit unit or a timer reads. *)
 let temps_of what x = if ops x > 0 then check_temps (what ^ " " ^ show x) x (chunks x.width, 0) (0, 0)
@@ -1626,14 +1537,11 @@ let rec expr u x =
   | Has_data (c, w) | Has_room (c, w) ->
       add_chan u c;
       if const_value w <> Some 1 then u.thresholds <- add_new u.thresholds (c, w);
-      if not (is_const w) then copied u w;
       expr u w
   | Stable (c, t) ->
-      u.timers <- add_new u.timers x;
-      add_condition u c;
       expr u c;
       ignore (ops x) (* its run-time length: no multiply *);
-      List.iter (fun y -> copied u y; temps_of "stable ~for_" y) (time_exprs t);
+      List.iter (temps_of "stable ~for_") (time_exprs t);
       List.iter (expr u) (time_exprs t)
   | Op (_, l) | Concat l -> List.iter (expr u) l
   | Mux (s, l) | Shift (s, l) -> List.iter (expr u) (s :: l)
@@ -1723,24 +1631,17 @@ let rec until_last = function
 type ctx = {
   reads : bool; (* in a frame: this side reads the current item *)
   later : int list; (* in a frame: registers this side stores into later *)
-  line : line option; (* in a frame: its line, whose room its work must fit *)
-  at : int list option; (* in a chars: where the item starts in its character (mod 8) *)
-  back : bool; (* in a frame: the sender reads back the current item *)
-  timed : bool; (* in a frame: this side's own edges time its reads (Lines: pin time) *)
-  read : bool; (* in a frame: this side reads the bit before the current item *)
-  gap : gap ref; (* in a frame: the gap before the next bit (Lines: due) *)
+  line : line option; (* in a frame: its line *)
 }
 
-let outside = { reads = false; later = []; line = None; at = None; back = false; timed = false; read = false; gap = ref frame_start }
+let outside = { reads = false; later = []; line = None }
 
-(* Each item sees what the rest of the list stores later, where it starts
-   in a character, and whether this side reads the bit before it. *)
+(* Each item sees what the rest of the list stores later. *)
 let rec items check u c = function
   | [] -> ()
   | x :: rest ->
       check u { c with later = List.concat_map (stored ~reads:c.reads) rest @ c.later } x;
-      let at = Option.bind c.at (fun from -> lengths ~from [ x ]) in
-      items check u { c with at; read = read_last ~reads:c.reads ~back:c.back c.read x } rest
+      items check u c rest
 
 (* Lines: pin time. A bit this side reads back on its own timing must be
    seen before the next bit's change is issued. A [by_receiver] answer
@@ -1758,7 +1659,7 @@ let read_back what (l : line) f ~sending ~timed =
   | _ -> ());
   match l.timing with
   | Period { bit; sample; _ } when answer -> (
-      let read p = match sample with Some s -> constant "~sample" s | None -> if l.coding = Manchester then p * 3 / 4 else p / 2 in
+      let read p = match sample with Some s -> constant "~sample" s | None -> Ir.read_point l.coding p in
       match shortest 4 bit with
       | Some p when read p < round_trip ->
           err "%s: a by_receiver bit is read %d cycles after its change; the answer reaches the pin %d cycles after it" what (read p)
@@ -1786,99 +1687,9 @@ let bit_floor (l : line) =
 let lanes_of (l : line) =
   List.fold_left (fun m p -> max m (List.length (members p))) 1 (List.filter_map Fun.id [ l.tx; l.rx ])
 
-(* The contexts (isa.ml section 6) a frame's items take: its line, the
-   regions around each item (their parameters and handlers), for a START
-   (an item that may be first, on any path) its won flag (Some None: none;
-   None: not a START, so any), and the machine its handlers' gotos go to
-   ([scope], if any has one). *)
-let contexts ?scope (l : line) ~hunt f =
-  let rec won_of = function Arbitration { won; _ } -> Some won | n -> List.find_map won_of (sub_items n) in
-  let won = List.find_map won_of f in
-  let keys = ref [] in
-  let handlers = function
-    | Stuffed { else_; _ } | Chars { else_; _ } -> Option.value else_ ~default:[]
-    | Monitored { else_; _ } -> else_
-    | _ -> []
-  in
-  let add ~first regions =
-    let scope = if List.exists (fun r -> List.concat_map gotos (handlers r) <> []) regions then scope else None in
-    let k = (l, regions, (if first then Some won else None), scope) in
-    if not (List.mem k !keys) then keys.contents <- k :: !keys
-  in
-  let kind = function
-    | Crc { width; _ } -> Some (if width > 1 then 0 else 1)
-    | Stuffed _ -> Some 2
-    | Chars _ -> Some 3
-    | Monitored _ -> Some 4
-    | Arbitration _ -> Some 5
-    | _ -> None
-  in
-  let region = function
-    | Crc r -> Crc { r with ok = None; over = [] }
-    | Stuffed r -> Stuffed { r with over = [] }
-    | Chars r -> Chars { r with over = [] }
-    | Monitored r -> Monitored { r with over = [] }
-    | Arbitration r -> Arbitration { r with over = [] }
-    | n -> n
-  in
-  (* [first]: no item word before on some path; gives it after [items] *)
-  let rec go regions first items =
-    List.fold_left
-      (fun first n ->
-        let inner = region n :: regions in
-        match n with
-        | Crc { over; _ } -> ignore (go inner first over); add ~first:false inner (* its CRC bits *); false
-        | Stuffed { over; _ } | Chars { over; _ } | Monitored { over; _ } | Arbitration { over; _ } -> go inner first over
-        | By_receiver l -> go regions first l
-        | Branch (_, a, b) -> let fa = go regions first a in let fb = go regions first b in fa || fb
-        | Field _ | Expect _ | Reserved _ | Skip _ | Stream _ -> add ~first regions; false
-        | _ -> first)
-      first items
-  in
-  ignore kind;
-  if hunt then add ~first:true [];
-  ignore (go [] (not hunt) f);
-  !keys
-
-(* Contexts alike but for a handler, ~ok or won flag one of them leaves
-   unused (the side that does not read the region's bits; an item not a
-   START) are one. *)
-let add_context l ((line, regions, won, scope) as k) =
-  let either a b = if a = b || a = None || b = None then Some (if a = None then b else a) else None in
-  let region a b =
-    match a, b with
-    | Monitored x, Monitored y ->
-        if x.else_ = y.else_ || x.else_ = [] || y.else_ = [] then
-          Some (Monitored { x with else_ = (if x.else_ = [] then y.else_ else x.else_) })
-        else None
-    | Stuffed x, Stuffed y when x.after = y.after && x.value = y.value ->
-        Option.map (fun e -> Stuffed { x with else_ = e }) (either x.else_ y.else_)
-    | Chars x, Chars y when x.parity = y.parity && x.stop = y.stop -> (
-        match either x.else_ y.else_, either x.ok y.ok with
-        | Some e, Some ok -> Some (Chars { x with else_ = e; ok })
-        | _ -> None)
-    | a, b -> if a = b then Some a else None
-  in
-  let merge (line', regions', won', scope') =
-    if line' <> line || List.length regions' <> List.length regions then None
-    else
-      let m = List.map2 region regions regions' in
-      match either won won', either scope scope' with
-      | Some w, Some sc when List.for_all Option.is_some m -> Some (line, List.map Option.get m, w, sc)
-      | _ -> None
-  in
-  let rec go = function
-    | [] -> [ k ]
-    | x :: rest -> ( match merge x with Some y -> y :: rest | None -> x :: go rest)
-  in
-  go l
-
 let transfer check u (l : line) f ~sending ~timed =
   let what = if sending then "send" else "receive" in
   u.lines <- add_new u.lines l;
-  (* run-time lengths come from copies of registers (isa.ml CP), an
-     expression's from its own *)
-  List.iter (copied u) (line_lengths l.timing);
   let written = List.concat_map (stored ~reads:(not sending)) f in
   List.iter
     (fun x ->
@@ -1894,7 +1705,7 @@ let transfer check u (l : line) f ~sending ~timed =
   (* a bit time carries a bit of each lane, all of one item (isa.ml LN) *)
   let ln = lanes_of l in
   (* and each var word's last bit ends a bit time: one write a bit time *)
-  let aligned w = w mod ln = 0 && (w <= Chip.word_bits || Chip.word_bits mod ln = 0) in
+  let aligned w = w mod ln = 0 && (w <= Limits.word_bits || Limits.word_bits mod ln = 0) in
   let rec whole = function
     | Crc { width; over; _ } ->
         if width = 1 then err "%s: a parity on a line of %d lanes (a bit time has %d bits)" what ln ln;
@@ -1917,10 +1728,6 @@ let transfer check u (l : line) f ~sending ~timed =
     | i -> List.iter whole (sub_items i)
   in
   if ln > 1 then List.iter whole f;
-  (* a CRC unit steps once in Chip.crc_cycles (the engine's; the barrel's
-     CRC op is in its cost model) *)
-  if (not (on_barrel ())) && List.exists (exists_item (function Crc _ -> true | _ -> false)) f && bit_floor l < Chip.crc_cycles * lanes_of l then
-    err "%s: a crc on a line of %d cycles a bit (%d lanes); a crc needs %d a bit per lane" what (bit_floor l) (lanes_of l) Chip.crc_cycles;
   read_back what l f ~sending ~timed;
   let own, other = if sending then (l.tx, l.rx) else (l.rx, l.tx) in
   (match own with
@@ -1937,7 +1744,7 @@ let transfer check u (l : line) f ~sending ~timed =
   | _ -> ());
   timing u l.timing;
   until_last f;
-  items check u { outside with reads = not sending; line = Some l; timed; gap = ref frame_start } f
+  items check u { outside with reads = not sending; line = Some l } f
 
 (* isa.ml section 9: [x := e] computes e's 16-bit words one after another,
    the last op of each writing x's words there; a word of x that an op for
@@ -1988,7 +1795,7 @@ let temps_needed d x =
   in
   let rec chained y =
     match y.e with
-    | Op (("+:" | "-:" | "==:" | "<:"), l) when widest l > Chip.word_bits -> true
+    | Op (("+:" | "-:" | "==:" | "<:"), l) when widest l > Limits.word_bits -> true
     | Op (_, l) | Concat l -> List.exists chained l
     | Mux (s, l) | Shift (s, l) -> List.exists chained (s :: l)
     | Select (a, _, _) -> chained a
@@ -2007,39 +1814,6 @@ let rec check u c n =
       if not (jumps l) then err "%s ~else_ ends the transfer: end it with fail or goto" what;
       steps l)
   in
-  (* Worked out in a frame, inside the bit before, as in a step: done
-     before the bit is due (Lines: due). An item's first bit: the work in
-     the gap before it ([c.gap]: the tests and items with no bits since
-     the bit before) and its own, [own]. After it the gap starts again; an
-     item that may have no bits leaves its work and its word in the gap.
-     The bit is ours if we do not read it (nobody drives a skip). An item
-     that starts a character is worked out before its start bit: never
-     due for its sender, due at its fall for its reader. *)
-  let due ?(c = c) ?(ours = not c.reads) ?(own = 0) what n =
-    let g = !(c.gap) in
-    let k = gap_cost g own in
-    let in_time l ~ours =
-      let room = room_after ~timed:c.timed ~read:c.read ~ours l in
-      if k > 0 then
-        let before =
-          if k > own then Printf.sprintf " (%d of them for the tests and item words before it there)" (k - own) else ""
-        in
-        in_time (Printf.sprintf "%s, worked out inside the bit before" what) ~before k room
-      else
-        (* with no work the item is current as the bit before is read
-           (isa.ml section 9: r <= D) *)
-        match room with
-        | Some s when s < 0 && not (on_barrel ()) ->
-            err "%s: due %d cycles before the engine sees the bit before read (Lines: pin time); lengthen the phase after the read"
-              what (-s)
-        | _ -> ()
-    in
-    (match c.line with
-    | Some l when c.at <> Some [ 0 ] -> in_time l ~ours
-    | Some l when c.reads -> in_time l ~ours:true
-    | _ -> ());
-    c.gap.contents <- after_item g n own
-  in
   let uses what ~later x =
     expr u x;
     if List.exists (fun i -> List.mem i later) (reg_ids x) then
@@ -2048,7 +1822,6 @@ let rec check u c n =
   match n with
   | Field { x; bits; into } ->
       Option.iter (uses "field ~bits" ~later:(stored ~reads:c.reads n @ c.later)) bits;
-      due ~own:(own_work ~sending:(not c.reads) n) ("field " ^ show x ^ Option.fold ~none:"" ~some:(fun b -> " ~bits:" ^ show b) bits) n;
       let rec storable x = match x.e with Reg ((Var | Result), _, _) -> true | Concat l -> List.for_all storable l | _ -> false in
       if c.reads && not (storable x) then
         err "field %s is read here, but it is a param or an expression; receive into a var, then compare with branch"
@@ -2061,10 +1834,9 @@ let rec check u c n =
         if ops x > 0 then
           check_temps ("field " ^ show x) x (if x.width = 1 then (0, 1) else (chunks x.width, 0)) (count, 0);
         Option.iter (write u "field ~into") into)
-  | Expect (x, e) -> due ("expect " ^ show x) n; between ~runs:c.reads "expect" e
-  | Reserved x -> due ("reserved " ^ show x) n
+  | Expect (_, e) -> between ~runs:c.reads "expect" e
+  | Reserved _ -> ()
   | Skip k ->
-      due ~ours:false ~own:(own_work ~sending:(not c.reads) n) ("skip " ^ show k) n;
       uses "skip" ~later:c.later k;
       temps_of "skip" k
   | Stream { ch; words; until; count; into; else_ } ->
@@ -2074,14 +1846,11 @@ let rec check u c n =
       if ch.to_host <> c.reads then err "stream %s: the reader pushes a to_host FIFO, the sender pops a from_host one" ch.chan_name;
       Option.iter (uses "stream ~words" ~later:c.later) words;
       Option.iter (temps_of "stream ~words") words;
-      due ~own:(own_work ~sending:(not c.reads) n)
-        ("stream " ^ ch.chan_name ^ Option.fold ~none:"" ~some:(fun w -> " ~words:" ^ show w) words) n;
       Option.iter
         (fun count ->
           if not c.reads then err "stream %s ~count: only a reader counts words" ch.chan_name;
           (* watched, not computed: its stable lengths cost as the receive starts *)
           Option.iter (uses "stream ~until" ~later:(reg_ids count @ c.later)) until;
-          Option.iter (add_condition u) until;
           write u "stream ~count" count)
         count;
       (* a frame buffer takes a word of k entries in k cycles, and must not stay busy (channel.ml) *)
@@ -2093,16 +1862,11 @@ let rec check u c n =
               (fb_entries ch) (fb_entries ch + 1))
         c.line;
       Option.iter (between ~runs:true "stream") else_
-  | Crc { width; poly; init; xor_out; ok; over } ->
-      if width > 1 then u.crcs <- add_new u.crcs (width, poly, init, xor_out);
+  | Crc { ok; over; _ } ->
       if c.reads && ok = None then err "crc is read here: give ~ok to store whether it matched";
       let ok = if c.reads then ok else None in
       Option.iter (write u "crc ~ok") ok;
-      items { c with later = opt_ids ok @ c.later } over;
-      (* then the CRC's bits, after the items *)
-      let at = Option.bind c.at (fun from -> lengths ~from over) in
-      let read = List.fold_left (read_last ~reads:c.reads ~back:c.back) c.read over in
-      due ~c:{ c with at; read } "the crc's bits" n
+      items { c with later = opt_ids ok @ c.later } over
   | Stuffed { over; else_; value; _ } ->
       Option.iter (expr u) value;
       items c over;
@@ -2112,41 +1876,29 @@ let rec check u c n =
       if c.reads && ok = None && else_ = None then err "chars is read here: give ~ok or ~else_";
       let ok = if c.reads then ok else None in
       Option.iter (write u "chars ~ok") ok;
-      items { c with later = opt_ids ok @ c.later; at = Some [ 0 ] } over;
+      items { c with later = opt_ids ok @ c.later } over;
       Option.iter (between ~runs:c.reads "chars") else_
   | By_receiver l ->
       if List.exists (exists_item (function Monitored _ | Arbitration _ -> true | _ -> false)) l then
         err "by_receiver: monitored and arbitration are for the transmitter's bits";
-      items { c with reads = not c.reads; back = false } l
+      items { c with reads = not c.reads } l
   | Monitored { over; else_ } ->
-      items { c with back = c.back || not c.reads } over;
+      items c over;
       between ~runs:(not c.reads) "monitored" else_
-  | Arbitration { won; over } -> write u "arbitration ~won" won; items { c with back = c.back || not c.reads } over
+  | Arbitration { won; over } -> write u "arbitration ~won" won; items c over
   | Branch (x, a, b) ->
       uses "branch" ~later:(stored ~reads:c.reads n @ c.later) x;
       if ops x > 0 then check_temps ("branch " ^ show x) x (0, 1) (0, 0);
-      (* its test, then either arm's items: the gap goes on with the longer *)
-      let before = after_test !(c.gap) x in
-      c.gap.contents <- before;
       items c a;
-      let a = !(c.gap) in
-      c.gap.contents <- before;
-      items c b;
-      let b = !(c.gap) in
-      c.gap.contents <- { work = max a.work b.work; words = max a.words b.words; queued = a.queued && b.queued }
+      items c b
   | Send (l, f) ->
-      List.iter (fun k -> u.contexts <- add_context u.contexts k) (contexts ?scope:u.scope l ~hunt:false f);
       let timed = times_reads ~send:true l in
       transfer l f ~sending:true ~timed;
       (* after losing arbitration the sender reads the rest as a receiver *)
       if List.exists arbitrates f then transfer l f ~sending:false ~timed
   | Receive (l, h, f) ->
       if h <> None && lanes_of l > 1 then err "receive ~hunt on a line of %d lanes (a hunt reads single bits)" (lanes_of l);
-      List.iter (fun k -> u.contexts <- add_context u.contexts k) (contexts ?scope:u.scope l ~hunt:(h <> None) f);
       Option.iter (fun h -> Option.iter (temps_of "receive ~within") h.within) h;
-      Option.iter
-        (fun n -> if (match const_value n with Some k -> k > Chip.within_constant | None -> not (is_bare n)) then u.own <- add_new u.own n)
-        (Option.bind h (fun h -> h.within));
       transfer l f ~sending:false ~timed:(times_reads ~send:false l);
       Option.iter (fun h -> Option.iter (expr u) h.within; steps h.else_) h
   | Drive (p, _) -> add_pin u p
@@ -2158,27 +1910,20 @@ let rec check u c n =
       let words, flags = temps_needed dst x in
       let reads = List.exists (fun i -> List.mem i (reg_ids x)) (List.concat_map (fun p -> if p.width > 1 then reg_ids p else []) (parts dst)) in
       let kept = match dst.e with Concat _ when reads -> chunks (width x) | _ -> if words > 0 || flags > 0 then chunks (width x) else 0 in
-      if kept > Chip.temps then
+      if kept > Limits.temps then
         err "%s := %s: %d register words and %d flags of it are read after they are written, so its %d words are kept in temps until stored; the engine keeps %d (split it)"
-          (show dst) (show x) words flags kept Chip.temps;
+          (show dst) (show x) words flags kept Limits.temps;
       let host = if List.exists (fun i -> List.mem i (reg_ids x)) (reg_ids dst) then 0 else chunks (width dst) in
       check_temps ~host (show dst ^ " := " ^ show x) x (kept, 0) (0, 0)
-  | Hold t -> u.steps <- t :: u.steps; time u t
+  | Hold t -> time u t
   | Wait (x, t, elapsed, e) ->
-      add_condition u x;
       expr u x;
-      Option.iter (fun t -> u.steps <- t :: u.steps; time u t) t;
-      Option.iter
-        (fun d ->
-          u.elapsed <- max u.elapsed (width d);
-          write u "wait ~elapsed" d)
-        elapsed;
+      Option.iter (time u) t;
+      Option.iter (write u "wait ~elapsed") elapsed;
       steps e
   | Fail e -> u.fails <- Errors.add e u.fails
   | Goto _ -> ()
   | Machine { states; on; _ } ->
-      (* one machine built twice is one piece of shared code *)
-      if on <> [] then u.ons <- add_new u.ons n;
       (* an ~on's stable length or threshold that is an expression is worked
          out into its own register as the machine starts (isa.ml section 9):
          a store into what it reads, inside, would not be seen *)
@@ -2192,11 +1937,8 @@ let rec check u c n =
                   (show y))
             (watched_lengths x))
         on;
-      List.iter (fun (x, _) -> add_condition u x; expr u x) on;
-      let outer = u.scope in
-      u.scope <- Some n;
-      List.iter (fun (_, body) -> List.iter (check u c) body) states;
-      u.scope <- outer
+      List.iter (fun (x, _) -> expr u x) on;
+      List.iter (fun (_, body) -> List.iter (check u c) body) states
   | Pop (ch, into) -> add_chan u ch; write u "pop ~into" into
   | Push (ch, x) ->
       add_chan u ch;
@@ -2205,8 +1947,8 @@ let rec check u c n =
         check_temps ("push " ^ show x) x (if x.width = 1 then (0, 1) else (1, 0)) (0, 0)
 
 let uses_of (p : process) =
-  let u = { pins = []; reads = []; regs = []; chans = []; errors = 0; fails = Errors.empty; timers = []; steps = []; elapsed = 0; slots = []; ons = []; lines = []; crcs = [];
-            thresholds = []; lengths = []; own = []; contexts = []; scope = None } in
+  let u = { pins = []; reads = []; regs = []; chans = []; errors = 0; fails = Errors.empty; lines = [];
+            thresholds = [] } in
   List.iter
     (fun (t : transaction) ->
       u.fails <- Errors.empty;
@@ -2233,7 +1975,7 @@ let uses_of (p : process) =
     List.exists (fun (a, _) -> reaches [] a a) edges
   in
   if conflict then
-    err "process %s: its lanes groups share pins in orders no one row of consecutive local pins gives (isa.ml LN)" p.p_name;
+    err "process %s: its lanes groups share pins in orders no one row of consecutive local pins gives" p.p_name;
   (* a pin rests at its lines' idle (proto.mli Pins): one level for all *)
   let idles =
     List.concat_map
@@ -2250,744 +1992,17 @@ let uses_of (p : process) =
   List.iter
     (fun ((ch : Ir.channel), _) ->
       let mine = List.sort_uniq compare (List.filter_map (fun ((d : Ir.channel), w) -> if d.chan_id = ch.chan_id then Some w else None) u.thresholds) in
-      if List.length mine > Chip.thresholds then
+      if List.length mine > Limits.thresholds then
         err "process %s: %s has ~words thresholds %s; a FIFO has %d (other than 1) in a process" p.p_name ch.chan_name
-          (String.concat " and " (List.map show mine)) Chip.thresholds)
+          (String.concat " and " (List.map show mine)) Limits.thresholds)
     u.thresholds;
   u
 
 (* 16-bit register words (multi-bit params, results and vars, each whole
-   words), and flags (1-bit ones: isa.ml's FL). *)
+   words), and flags (1-bit ones). *)
 let registers u =
   let flags, words = List.partition (fun (_, _, _, w) -> w = 1) u.regs in
   (List.fold_left (fun s (_, _, _, w) -> s + chunks w) 0 words, List.length flags)
-
-(* The distinct sets of armed ~on entries (isa.ml's set table): those of
-   the machines with ~on around a step, the empty one included. *)
-let armed_sets (p : process) =
-  let sets = ref [ [] ] in
-  let rec go chain n =
-    match n with
-    | Machine { on; states; _ } ->
-        let chain = if on = [] then chain else List.sort_uniq compare (n :: chain) in
-        if not (List.mem chain !sets) then sets.contents <- chain :: !sets;
-        List.iter (fun (_, b) -> List.iter (go chain) b) states
-    | n -> List.iter (go chain) (inside n)
-  in
-  List.iter (fun (t : transaction) -> List.iter (go []) t.body) p.transactions;
-  List.length !sets
-
-(* ---------------- Needs: what a process asks of an engine ---------------- *)
-
-(* Bits to count to [k]. *)
-let rec bits_for k = if k <= 0 then 0 else 1 + bits_for (k lsr 1)
-
-(* Bits to count a length: a constant's, or a run-time one's width (or its ~min's). *)
-let rec time_bits = function
-  | Cycles k -> bits_for k
-  | Cycles_of (x, bound) -> max (width x) (Option.fold ~none:0 ~some:time_bits bound)
-
-let time_ops t = List.fold_left (fun k x -> k + ops x) 0 (time_exprs t)
-
-(* A line slot's L0 and L1 (isa.ml section 10), timer_bits each. *)
-let slot_times = function
-  | Period { bit; sample; _ } -> bit :: Option.to_list sample
-  | Clocked { t_low; t_high; _ } -> [ t_low; t_high ]
-  | Clocked_by { min_period; _ } -> [ min_period ]
-  | Pulses { read; _ } -> Option.to_list read
-
-(* Program words for an expected or reserved constant (isa.ml CONST: a
-   value of at most 16 bits, REPS times, at most 256): from the first bit,
-   each word takes the most whole repeats of a pattern there. *)
-let constant_words x =
-  let words b =
-    let n = String.length b in
-    let rec go i =
-      if i >= n then 0
-      else
-        let reps p =
-          (* whole repeats of b[i, i + p) from i *)
-          let rec k r = if r < 256 && i + ((r + 1) * p) <= n && String.sub b (i + (r * p)) p = String.sub b i p then k (r + 1) else r in
-          k 1
-        in
-        let best = List.fold_left (fun m p -> if i + p <= n then max m (p * reps p) else m) 0 (List.init 16 succ) in
-        1 + go (i + max 1 best)
-    in
-    go 0
-  in
-  match x.e with Const b -> words b | _ -> chunks (width x)
-
-(* TIMED words for a step length: a constant longer than one TO chains
-   words (isa.ml CONT), Chip.timed_bits each; a run-time one, 1. *)
-let timed_words = function
-  | Cycles k -> max 1 ((k + (1 lsl Chip.timed_bits) - 2) / ((1 lsl Chip.timed_bits) - 1))
-  | Cycles_of _ -> 1
-
-(* Words to work out an expression, as the microcode compiler lowers it
-   (compile/expr.ml; its cycles are [ops], padded with DL where they are
-   more): a value is in registers from bit 0 ([Regs], complemented or not),
-   at an offset ([Shifted]: FSH words to use it in an op), a constant, a
-   flag or condition ([Fl]: [fresh] if an op wrote it into a temp flag), or
-   a fresh group of temps ([Group], [zeros] of its words known 0). [fold]:
-   the last word is a RUN CMP or a BTST (a BR folds into it). *)
-type xk = Regs of bool | Shifted | Konst of string | Fl of { fresh : bool; inv : bool; flag : bool } | Group of int
-type xv = { w : int; k : xk; fold : bool }
-
-let rec xw x : xv =
-  let n = chunks x.width in
-  let mk ?(fold = false) w k = { w; k; fold } in
-  (* into whole registers from bit 0 *)
-  let mat ?(inv_ok = false) v w = match v.k with Regs inv -> if inv && not inv_ok then chunks w else 0 | Shifted | Konst _ -> chunks w | Fl _ -> 1 | Group _ -> 0 in
-  (* a 1-bit value as a condition: BTST from a register *)
-  let bit v = match v.k with Fl _ | Konst _ -> 0 | _ -> 1 in
-  let fop a b = let va = xw a and vb = xw b in mk (va.w + vb.w + bit va + bit vb + 1) (Fl { fresh = true; inv = false; flag = true }) in
-  let konst v = match v.k with Konst _ -> true | _ -> false in
-  match x.e with
-  | Op ("~:", [ a ]) ->
-      let v = xw a in
-      { v with k = (match v.k with Regs i -> Regs (not i) | Fl f -> Fl { f with inv = not f.inv } | k -> k) }
-  | Reg _ -> if x.width = 1 then mk 0 (Fl { fresh = false; inv = false; flag = true }) else mk 0 (Regs false)
-  | Const b -> mk 0 (Konst b)
-  | Is _ | Rises _ | Falls _ | Stable _ | Has_data _ | Has_room _ -> mk (timer_ops x) (Fl { fresh = false; inv = false; flag = false })
-  | Op (("&:" | "|:" | "^:" | "+:" | "-:"), [ a; b ]) when x.width = 1 -> fop a b
-  | Op (("&:" | "|:" | "^:" | "+:" | "-:"), [ a; b ]) ->
-      let va = xw a and vb = xw b in
-      if konst va && konst vb then mk 0 (Konst (String.make x.width '0'))
-      else
-        let va, vb = if konst va then (vb, va) else (va, vb) in
-        mk (va.w + vb.w + mat ~inv_ok:true va x.width + (if konst vb then 0 else mat ~inv_ok:true vb x.width) + n) (Group 0)
-  | Op (("==:" | "<:"), [ a; b ]) when width a = 1 -> fop a b
-  | Op (("==:" | "<:"), [ a; b ]) ->
-      let va = xw a and vb = xw b in
-      let fl = Fl { fresh = true; inv = false; flag = true } in
-      if konst va && konst vb then mk 1 fl
-      else
-        let (r, rx), o = if konst va then ((vb, b), va) else ((va, a), vb) in
-        (* IMM CMP compares whole words: a low slice of a wider value
-           (not whole words) is moved into a temp first, masked *)
-        let rec narrowed y = match y.e with Op ("~:", [ y ]) -> narrowed y | Select (y, hi, 0) -> hi + 1 < y.width | _ -> false in
-        let mask = if konst o && narrowed rx && width a mod 16 <> 0 then chunks (width a) else 0 in
-        let m = mat ~inv_ok:true r (width a) + if konst o then 0 else mat ~inv_ok:true o (width a) in
-        mk ~fold:(not (konst o)) (va.w + vb.w + m + mask + chunks (width a)) fl
-  | Concat l ->
-      let rec flat l = List.concat_map (fun p -> match p.e with Concat l -> flat l | _ -> [ p ]) l in
-      let l = flat l in
-      if List.for_all (fun p -> konst (xw p)) l then mk 0 (Konst (String.make x.width '0'))
-      else
-        let work, per = concat_words x l in
-        let words = List.fold_left (fun s (others, ones) -> s + others + if ones then 1 else 0) 0 per in
-        mk (work + words) (Group (List.length (List.filter (fun (o, c) -> o = 0 && not c) per)))
-  | Select (a, _, lo) -> (
-      let v = xw a in
-      match v.k with
-      | Konst _ -> mk 0 (Konst (String.make x.width '0'))
-      | Fl _ -> v
-      | Regs i -> { v with k = (if lo = 0 then Regs i else Shifted) }
-      | Group z -> { v with k = (if lo = 0 then Group z else Shifted) }
-      | Shifted -> v)
-  | Mux (s, l) when x.width = 1 ->
-      let vs = xw s and v0 = xw (List.nth l 0) and v1 = xw (List.nth l (min 1 (List.length l - 1))) in
-      mk (vs.w + v0.w + v1.w + bit vs + bit v0 + bit v1 + 1) (Fl { fresh = true; inv = false; flag = true })
-  | Mux (s, l) when width s = 1 ->
-      let vs = xw s and v0 = xw (List.nth l 0) and v1 = xw (List.nth l (min 1 (List.length l - 1))) in
-      let per_word =
-        match v0.k, v1.k with
-        | Konst _, Konst _ -> 2
-        | _, Konst _ -> mat v0 x.width + 1
-        | Konst _, _ -> mat v1 x.width + 1
-        | _ -> 1
-      in
-      let both = match v0.k, v1.k with Konst _, _ | _, Konst _ -> 0 | _ -> mat ~inv_ok:true v0 x.width + mat ~inv_ok:true v1 x.width in
-      mk (vs.w + v0.w + v1.w + bit vs + both + (n * per_word)) (Group 0)
-  | Mux (s, l) ->
-      let vs = xw s in
-      let cs = List.map xw l in
-      let cases = List.fold_left (fun s v -> s + v.w) 0 cs + List.fold_left (fun s v -> s + if konst v then 0 else mat ~inv_ok:true v x.width) 0 cs in
-      mk (vs.w + mat ~inv_ok:true vs (width s) + cases + n + (n * (List.length l - 1))) (Group 0)
-  | Shift (by, l) ->
-      let va = xw (List.hd l) and vb = xw by in
-      let amount = match vb.k, by.e with Regs false, Select _ -> 1 | Regs false, _ -> 0 | Group _, _ -> 0 | _ -> 1 in
-      mk (va.w + mat va (width (List.hd l)) + vb.w + amount + n) (Group 0)
-  | Op _ -> mk (ops x) (Group 0)
-
-(* A concatenation's parts' own words, and per result word: its parts that
-   are not constant (an FSH per register part, a BSET per 1-bit one) and
-   whether it has constant 1s (one IMM LOGIC). A 1-bit part worked out is
-   BTST into a flag first. *)
-and concat_words x l =
-  let placed = snd (List.fold_left (fun (lo, acc) p -> (lo + p.width, (lo, p, xw p) :: acc)) (0, []) (List.rev l)) in
-  let konst v = match v.k with Konst _ -> true | _ -> false in
-  let late p = p.width = 1 && ops p > 0 && match p.e with Select _ -> false | _ -> true in
-  let bit v = match v.k with Fl _ | Konst _ -> 0 | _ -> 1 in
-  let work = List.fold_left (fun s (_, p, v) -> s + v.w + if late p then bit v else 0) 0 placed in
-  let per =
-    List.init (chunks x.width) (fun k ->
-        let base = 16 * k and top = min x.width (16 * (k + 1)) in
-        let here = List.filter (fun (lo, p, _) -> lo < top && lo + p.width > base) placed in
-        let ones = List.exists (fun (_, _, v) -> match v.k with Konst b -> String.contains b '1' | _ -> false) here in
-        (List.length (List.filter (fun (_, _, v) -> not (konst v)) here), ones))
-  in
-  (work, per)
-
-(* [x := e]'s words: e's, then into x (a fresh group is x itself, its
-   words of 0s loaded; else a move per word), into a concatenation one
-   FSH or BTST per var word or flag. *)
-let assign_words d x =
-  let v = xw x in
-  let rec reads id y =
-    match y.e with
-    | Reg (_, _, i) -> i = id
-    | Op (_, l) | Concat l -> List.exists (reads id) l
-    | Mux (s, l) | Shift (s, l) -> List.exists (reads id) (s :: l)
-    | Select (a, _, _) | Stable (a, _) | Has_data (_, a) | Has_room (_, a) -> reads id a
-    | Const _ | Is _ | Rises _ | Falls _ -> false
-  in
-  (* the result is built in x's registers unless x is read after its
-     first word is written: a concatenation's parts after the first (from
-     bit 0) taken from x, a shift or a many-way choice of several words *)
-  let rec unsafe id y =
-    match y.e with
-    | Concat l -> ( match List.rev l with _ :: later -> List.exists (fun p -> match (uninverted p).e with Reg _ | Select _ -> reads id p | _ -> false) later | [] -> false)
-    | Shift _ -> chunks y.width > 1 && reads id y
-    | Mux (_, l) -> List.length l > 2 && chunks y.width > 1 && reads id y
-    | Select (a, _, _) -> unsafe id a
-    | _ -> false
-  in
-  match d.e with
-  | Reg _ when d.width = 1 -> v.w + (match v.k with Fl _ | Konst _ -> 0 | _ -> 1) + (match v.k with Fl { fresh = true; inv = false; _ } -> 0 | _ -> 1)
-  | Reg (_, _, id) -> v.w + (match v.k, x.e with Group z, e when (match e with Op ("~:", _) -> false | _ -> true) && not (unsafe id x) -> z | _ -> chunks d.width)
-  | Concat l -> v.w + List.fold_left (fun s p -> s + chunks p.width) 0 l
-  | _ -> v.w + stores d
-
-(* [push ch e]'s words: e's and a PUSH per entry; a concatenation of
-   several words a word at a time (a constant word: IMM PUSH). *)
-let push_words e =
-  let v = xw e in
-  let n = chunks e.width in
-  match e.e, v.k with
-  | Concat _, Group z when n > 1 -> v.w - z + n
-  | _, Shifted -> v.w + (2 * n)
-  | _, Fl { flag = false; _ } -> v.w + 1 + n
-  | _ -> v.w + n
-
-(* ... and the NOP words that pad it to its cycles (chunks + [ops]): the
-   compiler pads with DL (at most 7 a word) on its words but the last
-   PUSH (the host sees it in the step's last cycle), then NOPs of up to 8
-   cycles each. *)
-let push_words e =
-  let w = push_words e in
-  let need = chunks e.width + ops e - w - (7 * (w - 1)) in
-  w + if need > 0 then (need + 7) / 8 else 0
-
-(* A sent field's words for its value: none for vars (a DATA each), else
-   its ops into registers of its own. *)
-let operand_words x =
-  if List.for_all (fun p -> match (uninverted p).e with Reg _ | Const _ -> true | _ -> false) (parts x) then 0
-  else
-    let v = xw x in
-    v.w + match v.k with Shifted -> chunks x.width | Group z -> z | Fl { flag = false; _ } -> 1 | _ -> 0
-
-(* DATA items for a field (isa.ml section 9): per part (a computed value:
-   one), pieces of whole register words of at most 240 bits, then one of at
-   most 255, in wire order (MSB first from the top, whose word may be a
-   part one: the more of the two cuts); a constant part of a concatenation
-   is CONST words. *)
-let data_items x =
-  let pieces w =
-    let bottom = if w <= 255 then 1 else 1 + ((w - 255 + 239) / 240) in
-    let rec top hi = if hi <= 255 then 1 else 1 + top (16 * ((hi - 240 + 15) / 16)) in
-    max bottom (top w)
-  in
-  if operand_words x > 0 || (match x.e with Concat _ -> false | _ -> ops x > 0) then pieces x.width
-  else List.fold_left (fun k p -> k + match p.e with Const _ -> constant_words p | _ -> pieces p.width) 0 (parts x)
-
-(* A branch's words (isa.ml section 9): its condition's words, BR on the
-   last if that is a RUN CMP (a compare of registers: an IMM CMP has no C
-   for the BR, nor has a FOP or MUX, whose C is their input) or a BTST;
-   else a NOP (a register value: BTST, BR on it). *)
-let branch_words c =
-  let v = xw c in
-  match v.k with
-  | Regs _ | Shifted | Group _ -> v.w + 1
-  | _ -> v.w + if v.fold then 0 else 1
-
-(* A test at a frame's first item (inside regions and by_receiver too:
-   lifted around them) is a test before the transfer, each arm with the
-   rest of the frame (isa.ml: the START is the frame's first item word, so
-   the rest is lowered once per arm). *)
-let rec lift_test items =
-  match items with
-  | n :: rest -> (
-      let wrap over =
-        match n with
-        | By_receiver _ -> By_receiver over
-        | Crc r -> Crc { r with over }
-        | Stuffed r -> Stuffed { r with over }
-        | Chars r -> Chars { r with over }
-        | Monitored r -> Monitored { r with over }
-        | Arbitration r -> Arbitration { r with over }
-        | n -> n
-      in
-      match n with
-      | By_receiver over | Crc { over; _ } | Stuffed { over; _ } | Chars { over; _ } | Monitored { over; _ } | Arbitration { over; _ } -> (
-          match lift_test over with Branch (c, a, b) :: more -> Branch (c, [ wrap (a @ more) ], [ wrap (b @ more) ]) :: rest | _ -> items)
-      | _ -> items)
-  | [] -> []
-
-(* Every frame that starts with a test, split into a test around one
-   transfer per arm (for the word estimate only). *)
-let rec split_tests l = List.map split_node l
-
-and split_node n =
-  let l = split_tests in
-  match n with
-  | Send (ln, f) -> (
-      match lift_test f with
-      | Branch (c, a, b) :: rest -> Branch (c, [ split_node (Send (ln, a @ rest)) ], [ split_node (Send (ln, b @ rest)) ])
-      | f -> Send (ln, l f))
-  | Receive (ln, None, f) -> (
-      match lift_test f with
-      | Branch (c, a, b) :: rest -> Branch (c, [ split_node (Receive (ln, None, a @ rest)) ], [ split_node (Receive (ln, None, b @ rest)) ])
-      | f -> Receive (ln, None, l f))
-  | Receive (ln, Some h, f) -> Receive (ln, Some { h with else_ = l h.else_ }, l f)
-  | Expect (c, e) -> Expect (c, l e)
-  | By_receiver x -> By_receiver (l x)
-  | Wait (c, t, el, e) -> Wait (c, t, el, l e)
-  | Crc r -> Crc { r with over = l r.over }
-  | Stuffed r -> Stuffed { r with over = l r.over; else_ = Option.map l r.else_ }
-  | Chars r -> Chars { r with over = l r.over; else_ = Option.map l r.else_ }
-  | Stream ({ else_ = Some e; _ } as r) -> Stream { r with else_ = Some (l e) }
-  | Monitored r -> Monitored { over = l r.over; else_ = l r.else_ }
-  | Arbitration r -> Arbitration { r with over = l r.over }
-  | Branch (c, a, b) -> Branch (c, l a, l b)
-  | Machine m -> Machine { m with states = List.map (fun (s, b) -> (s, l b)) m.states }
-  | n -> n
-
-(* Whether a step's last word is a RUN or IMM word that ends it (NX NEXT):
-   a fail folds into it, a CALL can. *)
-let ends_in_run = function Assign _ | Push _ | Pop _ | Drive _ | Branch (_, [], []) -> true | _ -> false
-
-(* Whether a step's last word can take a CALL for what follows (isa.ml
-   section 9): a RUN or IMM word, a hold, a wait with no timeout, a
-   transfer's last item (with no leaf event or test after it); not a
-   join (a branch's, a machine's exit, a frame-start test's). *)
-let site_ok = function
-  | Hold _ | Wait (_, None, _, _) -> true
-  | Send (_, f) | Receive (_, _, f) ->
-      let rec last_ok l =
-        match List.rev l with
-        | (Expect (_, _ :: _) | Stream { else_ = Some _; _ } | Branch _ | Crc _) :: _ | [] -> false
-        | (By_receiver l | Stuffed { over = l; _ } | Chars { over = l; _ } | Monitored { over = l; _ } | Arbitration { over = l; _ }) :: _ ->
-            last_ok l
-        | _ :: _ -> true
-      in
-      lift_test f = f && last_ok f
-  | n -> ends_in_run n
-
-(* Whether called code can end with a step: its last word falls out of it
-   or jumps (a RET then), or it does not go on (a goto, a fail); not a BR
-   to what follows (a branch's, a leaf event's or a frame test's). At its
-   list's end ([last]) it must not go on: what follows there (the
-   continuation, folded into its last word) is not the same elsewhere. *)
-let ends_ok ~last n =
-  let rec jumps l =
-    match List.rev l with
-    | (Goto _ | Fail _) :: _ -> true
-    | Branch (_, a, b) :: _ -> jumps a && jumps b
-    | (Machine _ as m) :: _ -> not (exits m)
-    | _ -> false
-  and exits = function Machine { states; _ } -> List.exists (fun (_, b) -> not (jumps b)) states | _ -> true in
-  match n with
-  | Goto _ | Fail _ -> true
-  | Branch (_, a, b) -> jumps a && jumps b || ((not last) && a = [] && b = [])
-  | Machine _ -> not (exits n)
-  | Wait (_, Some _, _, []) -> not last
-  | n -> (not last) && site_ok n
-
-(* Whether code ends the transaction with a word that cannot take DONE (a
-   TIMED or ITEM word, a join): the end is then a word of its own, once. *)
-let needs_done body =
-  let rec ends l =
-    match List.rev l with
-    | [] -> true
-    | n :: _ -> (
-        match n with
-        | Goto _ | Fail _ -> false
-        | Machine { states; _ } -> List.exists (fun (_, b) -> ends b) states
-        | n -> not (ends_in_run n))
-  in
-  ends body
-
-(* Program words: an ESTIMATE from the IR (the sizing study's method,
-   section 1), after isa.ml section 9's lowering as the microcode compiler
-   (compile/) does it, and meant to be at least its real count (the
-   compiler checks the real one against the class, compile/test that it is
-   at most this): an expression's words as compile/expr.ml lowers it
-   ([xw]: an op word per 16 bits, FSH words for a shifted operand, a move
-   per word into a var unless the value is built in it; a branch's BR on
-   its last word if that is a RUN CMP or BTST), per DATA item, CONST word,
-   other item (regions are contexts), timed step (a long constant one
-   chains TIMED words), drive and goto, a NOP for a frame's first-bit work
-   with no word of its own. A fail folds into a RUN or IMM word before it;
-   else it is a word, but a branch arm or handler that only fails goes to
-   the error's own end word (one per error), unless it is the last step's
-   then-arm with no else (or an item's handler on its frame's last item:
-   copied after it). One DONE word if a transaction ends in a word that
-   cannot take it. A frame that starts with a test is one frame per arm,
-   each with the rest. Called code as compile.ml's share finds it, on the
-   words as tokens ([wtok]: a node's words, a transfer's setup and items
-   one by one through its regions, a branch or machine whole with its
-   lists as tokens of their own): the longest piece of 3 to 64 words met
-   twice or more after a word that can take the CALL (not a join), with no
-   table pointing into it and its last word able to RET, is called; each
-   other copy goes. Gotos are absolute (the same code only in the same
-   machine), items take their context (frame regions, the START), and a
-   list's last word takes what follows it (the same only at a
-   transaction's end). *)
-
-type wctx = { machine : Ir.node option; frame : Ir.node list; start : bool }
-
-(* A run of words, for CALL sharing: what they are (a node, in the machine
-   its gotos go to, the frame regions its items are in, whether it is the
-   frame's first item), how many, whether the last can take a CALL
-   ([site]), whether it can end called code ([ret]: it falls out as a RUN,
-   TIMED or ITEM word can, or does not fall), whether it falls, whether a
-   table points into it, and the tokens inside it, [ix, hi). [joined]: a
-   branch or machine before it jumps to it. *)
-type wtok = {
-  id : string * Ir.node list * Ir.node option * Ir.node list * bool;
-  tw : int;
-  site : bool;
-  ret : bool;
-  falls : bool;
-  ext : bool;
-  joined : bool;
-  ix : int;
-  mutable hi : int;
-}
-
-let program_words ?(share = true) (p : process) =
-  let opt f = Option.fold ~none:0 ~some:f in
-  let line_ops (l : line) = List.fold_left (fun k t -> k + time_ops t) 0 (timing_times l.timing) in
-  (* the cycles to work out a frame's first bit are a step of their own: a
-     word (a NOP if the first item needs none) *)
-  let lead_pad ~sending f =
-    let rec first ~sending = function
-      | (By_receiver l) :: _ -> first ~sending:(not sending) l
-      | (Crc { over; _ } | Stuffed { over; _ } | Chars { over; _ } | Monitored { over; _ } | Arbitration { over; _ }) :: _ -> first ~sending over
-      | Field { x; bits; _ } :: _ -> (if sending then operand_words x else 0) + opt ops bits
-      | Skip n :: _ -> ops n
-      | Stream { words; _ } :: _ -> opt ops words
-      | _ -> 0
-    in
-    if lead ~sending f > 0 && first ~sending f = 0 then 1 else 0
-  in
-  let own = function
-    | Field { x; bits; _ } -> data_items x + operand_words x + opt ops bits
-    | Expect (x, _) | Reserved x -> constant_words x
-    | Skip n -> 1 + ops n
-    | Stream { words; count; _ } -> 1 + opt ops words + opt (fun _ -> 1) count (* its UNTIL header *)
-    | Crc _ -> 1 (* its CHECK *)
-    | Stuffed _ | Chars _ | Monitored _ | Arbitration _ -> 0 (* contexts *)
-    | Branch (c, _, _) -> branch_words c
-    | Send (l, f) -> line_ops l + lead_pad ~sending:true f
-    | Receive (l, h, f) -> line_ops l + opt (fun h -> 1 + opt ops h.within) h + if h = None then lead_pad ~sending:false f else 0
-    | Assign (d, x) -> assign_words d x
-    | Hold t -> timed_words t + time_ops t
-    | Wait (c, t, _, _) -> opt timed_words t + (if t = None then 1 else 0) + timer_ops c + opt time_ops t
-    | Pop (_, d) -> stores d
-    | Push (_, x) -> push_words x
-    | Drive _ | Goto _ -> 1
-    | By_receiver _ | Fail _ | Machine _ -> 0
-  in
-  (* the shared end words of errors, and the handlers (the compiler keeps
-     one copy of each, per machine if it has a goto or a machine with ~on) *)
-  let shared_fails = Hashtbl.create 8 and handlers = Hashtbl.create 8 in
-  let rec scoped e = List.exists (fun n -> match n with Goto _ | Machine { on = _ :: _; _ } -> true | n -> List.exists scoped (arms n)) e in
-  (* node [n] of a list ([prev] before it, [last] in it, [scope] the
-     machine around it): its own words and those of its lists ([sub]) *)
-  let node ~sub ~scope ~prev ~last n =
-    let handler ~copied e =
-      match e with
-      | [ Fail x ] when not copied -> Hashtbl.replace shared_fails x (); 0
-      | [] -> 0
-      | e when not copied -> Hashtbl.replace handlers (e, if scoped e then scope else None) (); 0
-      | e -> sub e
-    in
-    let arm a ~other = match a with [ Fail x ] when other <> [] || not last -> Hashtbl.replace shared_fails x (); 0 | a -> sub a in
-    (match n with Fail _ -> (match prev with Some x when ends_in_run x -> 0 | _ -> 1) | n -> own n)
-    +
-    match n with
-    | Branch (_, a, b) -> arm a ~other:b + arm b ~other:a
-    | Expect (_, e) | Stream { else_ = Some e; _ } -> handler ~copied:last e
-    | Stuffed { over; else_; _ } | Chars { over; else_; _ } -> sub over + opt (handler ~copied:false) else_
-    | Monitored { over; else_ } -> sub over + handler ~copied:false else_
-    | Receive (_, Some { within = Some _; else_ = [ Fail _ ] as e; _ }, f) -> handler ~copied:(f = [] && last) e + sub f
-    | Wait (_, Some _, _, ([ Fail _ ] as e)) when not last -> handler ~copied:false e
-    | n -> List.fold_left (fun s a -> s + sub a) 0 (arms n)
-  in
-  (* the words of [l]'s nodes [i, i + n) *)
-  let rec cost_run ~sub ~scope l i n =
-    let len = List.length l in
-    let rec go k prev = function
-      | [] -> 0
-      | x :: rest ->
-          (if k >= i && k < i + n then node ~sub:(sub k x) ~scope ~prev ~last:(k = len - 1) x else 0) + go (k + 1) (Some x) rest
-    in
-    go 0 None l
-  and full_list ~scope l =
-    cost_run ~scope ~sub:(fun _ x -> full_list ~scope:(match x with Machine _ -> Some x | _ -> scope)) l 0 (List.length l)
-  in
-  let transactions = List.map (fun (t : transaction) -> { t with body = split_tests t.body }) p.transactions in
-  let done_word = if List.exists (fun (t : transaction) -> needs_done t.body) transactions then 1 else 0 in
-  (* the handlers' words, once each (a handler met in one may be new) *)
-  let handler_words () =
-    let counted = Hashtbl.create 8 in
-    let rec go total =
-      let fresh = Hashtbl.fold (fun k () acc -> if Hashtbl.mem counted k then acc else k :: acc) handlers [] in
-      if fresh = [] then total
-      else
-        go
-          (List.fold_left
-             (fun s ((e, scope) as k) ->
-               Hashtbl.replace counted k ();
-               s + full_list ~scope e)
-             total fresh)
-    in
-    go 0
-  in
-  let total words = words + handler_words () + done_word + Hashtbl.length shared_fails in
-  let unshared = List.fold_left (fun s (t : transaction) -> s + full_list ~scope:None t.body) 0 transactions in
-  if not share then total unshared
-  else
-  let rec on_inside n = (match n with Machine { on = _ :: _; _ } -> true | _ -> false) || List.exists on_inside (inside n) in
-  let stripped n =
-    match n with
-    | Send (l, _) -> Send (l, [])
-    | Receive (l, _, _) -> Receive (l, None, [])
-    | Crc r -> Crc { r with over = [] }
-    | Stuffed r -> Stuffed { r with over = []; else_ = None }
-    | Chars r -> Chars { r with over = []; else_ = None }
-    | Monitored _ -> Monitored { over = []; else_ = [] }
-    | Arbitration r -> Arbitration { r with over = [] }
-    | By_receiver _ -> By_receiver []
-    | n -> n
-  in
-  (* the words as tokens, list by list (a transfer's setup and items, a
-     region's items, in line; a branch or machine one token, its lists
-     streams of their own) *)
-  let ( := ) = Stdlib.( := ) in
-  let count = ref 0 and streams = ref [] in
-  let add s = streams := s :: !streams in
-  let tok ?(site = true) ?(ret = true) ?(falls = true) ?(ext = false) ~joined id tw =
-    let t = { id; tw; site; ret; falls; ext; joined; ix = !count; hi = !count + 1 } in
-    incr count;
-    t
-  in
-  let rec jumps l = match List.rev l with (Goto _ | Fail _) :: _ -> true | Branch (_, a, b) :: _ -> jumps a && jumps b | _ -> false in
-  (* [mid]: the machine's occurrence (its gotos are absolute); [ends]: the
-     continuation after the stream's last word, folded into it (the
-     transaction's end is the same everywhere; else none alike) *)
-  let occurrence = ref 0 in
-  let fresh () =
-    incr occurrence;
-    !occurrence
-  in
-  let rec stream ?(ends = "") ~mid ctx l =
-    let out = ref [] and join = ref false in
-    let push t =
-      out := t :: !out;
-      join := false
-    in
-    let rec go ctx l =
-      let len = List.length l in
-      List.iteri
-        (fun k x ->
-          let prev = if k = 0 then None else Some (List.nth l (k - 1)) in
-          let last = k = len - 1 in
-          let start = ctx.start && k = 0 in
-          let id tag nodes = ((if List.concat_map gotos nodes <> [] then tag ^ "@" ^ string_of_int mid else tag), nodes, None, ctx.frame, start) in
-          let words ?(skip = []) () =
-            node ~scope:ctx.machine ~prev ~last x ~sub:(fun y ->
-                if List.exists (fun s -> s == y) skip then 0 else full_list ~scope:(match x with Machine _ -> Some x | _ -> ctx.machine) y)
-          in
-          let leaf ?site ?ret ?falls () =
-            let w = words () in
-            if w > 0 then push (tok ?site ?ret ?falls ~joined:!join (id "n" [ x ]) w)
-          in
-          let inner over = go { ctx with frame = stripped x :: ctx.frame; start } over in
-          match x with
-          | Fail _ when words () = 0 -> (
-              (* folded into the word before *)
-              match !out with
-              | t :: rest ->
-                  let tag, ns, m, f, s = t.id in
-                  out := { t with id = (tag, ns @ [ x ], m, f, s); site = false; falls = false } :: rest
-              | [] -> ())
-          | Send (_, f) | Receive (_, _, f) ->
-              let hunt = match x with Receive (_, h, _) -> h | _ -> None in
-              let site = match hunt with Some { within = Some _; _ } -> false | _ -> true in
-              let ret = match hunt with Some { else_ = _ :: _; _ } -> not (f = [] && last) | _ -> true in
-              let w = words ~skip:[ f ] () in
-              let shape = match x with Receive (ln, h, _) -> Receive (ln, h, []) | x -> stripped x in
-              if w > 0 then push (tok ~site ~ret ~joined:!join (id "setup" [ shape ]) w);
-              go { ctx with frame = [ stripped x ]; start = hunt = None } f
-          | Crc { over; _ } ->
-              inner over;
-              push (tok ~joined:!join (id "check" [ stripped x ]) (words ~skip:[ over ] ()))
-          | Stuffed { over; _ } | Chars { over; _ } | Monitored { over; _ } | Arbitration { over; _ } | By_receiver over ->
-              let w = words ~skip:[ over ] () in
-              if w > 0 then push (tok ~site:false ~ret:false ~joined:!join (id "region" [ stripped x ]) w);
-              inner over
-          | Branch (_, [], []) -> leaf ()
-          | Branch (_, a, b) ->
-              let t = tok ~site:false ~ret:(ends_ok ~last:false x) ~falls:(not (jumps a && jumps b)) ~joined:!join (id "n" [ x ]) (words ()) in
-              let ctx' = { ctx with start = false } in
-              add (stream ~mid ctx' a);
-              add (stream ~mid ctx' b);
-              t.hi <- !count;
-              push t;
-              join := true
-          | Machine { states; _ } ->
-              let t = tok ~site:false ~ret:(ends_ok ~last:false x) ~ext:(on_inside x) ~joined:!join (id "n" [ x ]) (words ()) in
-              let mid = fresh () in
-              List.iter (fun (_, b) -> add (stream ~mid { machine = Some x; frame = []; start = false } b)) states;
-              t.hi <- !count;
-              push t;
-              join := true
-          | Goto _ | Fail _ -> leaf ~site:false ~falls:false ()
-          | Hold _ | Wait (_, None, _, _) | Assign _ | Push _ | Pop _ | Drive _ | Field _ | Reserved _ | Skip _ -> leaf ()
-          | Stream { count = Some _; _ } -> leaf ~site:false ~ret:false ()
-          | Expect (_, e) | Stream { else_ = Some e; _ } -> leaf ~site:false ~ret:(not (last && e <> [])) ()
-          | Stream _ -> leaf ()
-          | Wait _ -> leaf ~site:false ~ret:false ())
-        l
-    in
-    go ctx l;
-    (match !out with
-    | t :: rest when t.falls ->
-        let tag, ns, m, f, s = t.id in
-        let ends = if ends = "" then "#" ^ string_of_int (fresh ()) else ends in
-        out := { t with id = (tag ^ ends, ns, m, f, s) } :: rest
-    | _ -> ());
-    Array.of_list (List.rev !out)
-  in
-  let top = { machine = None; frame = []; start = false } in
-  List.iter (fun (t : transaction) -> add (stream ~ends:"#done" ~mid:(fresh ()) top t.body)) transactions;
-  Hashtbl.iter (fun (e, scope) () -> add (stream ~mid:(fresh ()) { top with machine = scope } e)) (Hashtbl.copy handlers);
-  (* compile.ml's share: the longest pieces first (3 to 64 words), met
-     twice or more where the word before takes the CALL, nothing in them
-     called or a site, no table pointing in, no join at their start, the
-     last word falling out as a RET may; each other copy goes *)
-  let chosen = Array.make !count false and used = Array.make !count false in
-  let free t =
-    let ok = ref (not t.ext) in
-    for i = t.ix to t.hi - 1 do
-      if chosen.(i) || used.(i) then ok := false
-    done;
-    !ok
-  in
-  let valid s a b =
-    let before = s.(a - 1) and fin = s.(b - 1) in
-    before.site && (not chosen.(before.ix)) && (not used.(before.ix)) && (not s.(a).joined)
-    && ((not fin.falls) || fin.ret)
-    &&
-    let ok = ref true in
-    for x = a to b - 1 do
-      if not (free s.(x)) then ok := false
-    done;
-    !ok
-  in
-  let cands = ref [] in
-  List.iter
-    (fun s ->
-      for a = 1 to Array.length s - 1 do
-        let w = ref 0 and b = ref a in
-        while !b < Array.length s && !w + s.(!b).tw <= 64 do
-          w := !w + s.(!b).tw;
-          incr b;
-          if !w >= 3 then cands := (!w, s, a, !b) :: !cands
-        done
-      done)
-    !streams;
-  let saved = ref 0 in
-  for len = 64 downto 3 do
-    let tbl = Hashtbl.create 16 and keys = ref [] in
-    List.iter
-      (fun (w, s, a, b) ->
-        if w = len && valid s a b then (
-          let key = List.init (b - a) (fun j -> s.(a + j).id) in
-          if not (Hashtbl.mem tbl key) then keys := key :: !keys;
-          Hashtbl.add tbl key (s, a, b)))
-      (List.rev !cands);
-    List.iter
-      (fun key ->
-        let mark v (s, a, b) =
-          used.(s.(a - 1).ix) <- v;
-          for x = a to b - 1 do
-            for i = s.(x).ix to s.(x).hi - 1 do
-              chosen.(i) <- v
-            done
-          done
-        in
-        let picked = List.filter (fun ((s, a, b) as o) -> valid s a b && (mark true o; true)) (List.rev (Hashtbl.find_all tbl key)) in
-        match picked with
-        | _ :: _ :: _ -> saved := !saved + ((List.length picked - 1) * len)
-        | [ o ] -> mark false o
-        | [] -> ())
-      (List.rev !keys)
-  done;
-  total (unshared - !saved)
-
-(* A process's needs, in an engine class's terms (named for the process). *)
-type needs = Chip.engine_class
-
-let needs (p : process) : needs =
-  let u = uses_of p in
-  let words, flags = registers u in
-  let most f l = List.fold_left (fun m x -> max m (f x)) 0 l in
-  let stable x = match x.e with Stable (_, t) -> time_bits t | _ -> 0 in
-  let on_entries n = match n with Machine { on; _ } -> List.length on | _ -> 0 in
-  {
-    Chip.name = p.p_name;
-    count = 1;
-    rf_words = words + Chip.temps + List.fold_left (fun s x -> s + chunks (width x)) 0 u.own;
-    flags = flags + Chip.flag_temps;
-    stables = List.length u.timers;
-    stable_bits = most stable u.timers;
-    slots = List.length u.slots;
-    on_entries = List.fold_left (fun s n -> s + on_entries n) 0 u.ons;
-    on_sets = armed_sets p;
-    lines = List.length u.lines;
-    timer_bits = max (most time_bits u.steps) (most time_bits (List.concat_map (fun (l : line) -> slot_times l.timing) u.lines));
-    elapsed_bits = u.elapsed;
-    crc_bits = most (fun (w, _, _, _) -> w) u.crcs;
-    crc_configs = List.length u.crcs;
-    channels = List.length u.chans;
-    channel_entries = List.fold_left (fun s (c : Ir.channel) -> s + entries c) 0 u.chans;
-    program_words = program_words p;
-    local_pins = List.length u.pins;
-    copies = List.fold_left (fun s x -> s + chunks (width x)) 0 u.lengths;
-    contexts = List.length u.contexts;
-    transactions = List.length p.transactions;
-  }
-
-(* Each limit of [c] that [n] breaks. *)
-let fits (c : Chip.engine_class) (n : needs) =
-  List.filter_map
-    (fun ((what, limit), (_, need)) -> if need > limit then Some (Printf.sprintf "%s %d > %d" what need limit) else None)
-    (List.combine (Chip.limits c) (Chip.limits n))
-
-(* Per class that [n] does not fit, the limits it breaks. *)
-let broken (classes : Chip.chip) n =
-  String.concat "; "
-    (List.filter_map
-       (fun (c : Chip.engine_class) ->
-         match fits c n with [] -> None | l -> Some (c.Chip.name ^ ": " ^ String.concat ", " l))
-       classes)
-
-let show_needs (n : needs) =
-  String.concat ", " (List.map (fun (what, k) -> Printf.sprintf "%s %d" what k) (Chip.limits n))
 
 (* ---------------- The barrel target: needs and deadlines ---------------- *)
 
@@ -2997,13 +2012,20 @@ module Barrel = struct
 
   type instance = Ir.instance
 
-  let threads = 8
-  let slots = 8
-  let ports = 24
+  (* the chip package's (hw/pkg/pkg.ml, CHIP_PKG; the default: 8 threads,
+     8 slot entries, 20 ports, 4 ~on). A pin mux package has [ports]
+     ports for the pins a program uses (its clock pins included: an
+     estimate, the image builder allocates them); a 1P package keeps one
+     slot entry empty for the host. compile/test/test_single.ml pins each
+     to hw/src's *)
+  let pkg = Chip_pkg.Pkg.current
+  let threads = pkg.threads
+  let slots = Chip_pkg.Pkg.slot_entries pkg
+  let ports = pkg.ports
   let watches = Cond_net.entries (* the chip's condition entries *)
   let low_entries = Cond_net.low_entries (* those with a counter, stamp, filter, net *)
   let flags = 8
-  let ons = 4
+  let ons = pkg.on_entries
 
   type xfer = {
     line : string;
@@ -3047,7 +2069,7 @@ module Barrel = struct
   let xfer_of (r : M.xresult) =
     let x = r.x in
     let line = describe x in
-    let g = M.top_gap M.real in
+    let g = M.top_gap in
     let problem =
       match r.slots with
       | Some _ -> None
@@ -3064,7 +2086,7 @@ module Barrel = struct
               in
               let need =
                 match M.slots_for ~ops ~room with
-                | Some k -> Printf.sprintf "; that needs an op every %d cycles (%d slots), but a thread issues at most every %d (the interlock)" (room / ops) k g
+                | Some k -> Printf.sprintf "; that needs an op every %d cycles (%d slots), but a thread issues at most every %d (the issue rule)" (room / ops) k g
                 | None -> "; no slot count makes it"
               in
               Some
@@ -3079,9 +2101,17 @@ module Barrel = struct
     in
     { line; recv = x.recv; p = x.p; slots = r.slots; pause = r.at_top.pause; tightest = r.at_top.tight; slack = r.at_top.slack; max_p = r.max_p; problem }
 
+  (* r4-h3fix: the compiler's program words for an instance, when a
+     backend links one (compile/barrel.ml registers it). The estimate
+     ([b_words], op counts) is an upper bound, up to 2.2x the compiled
+     count (RDM: 2127 vs 957); over the SRAM, the chip's check takes the
+     compiled count, and a process is not refused on the estimate alone. *)
+  let compiled_words : (instance -> int option) option ref = ref None
+  (* /r4-h3fix *)
+
   let needs ?(sram_words = default_sram_words) (p : process) =
     let b = M.build p.p_name p in
-    let xs = List.map (fun x -> xfer_of (M.analyse M.real x)) b.b_xfers in
+    let xs = List.map (fun x -> xfer_of (M.analyse x)) b.b_xfers in
     let pauses = List.exists (fun (x : xfer) -> x.slots = None && x.problem = None) xs in
     let slots =
       List.fold_left
@@ -3098,12 +2128,12 @@ module Barrel = struct
       @ List.map (fun m -> Printf.sprintf "process %s: %s" p.p_name m) b.b_issues
       @ over "machine ~on entries armed at once" b.b_ons ons
       @ List.map (fun m -> "process " ^ m) b.b_issues
-      @ (if b.b_words > sram_words then [ Printf.sprintf "process %s: about %d program words; the program SRAM holds %d" p.p_name b.b_words sram_words ] else [])
+      @ (if b.b_words > sram_words && !compiled_words = None then [ Printf.sprintf "process %s: about %d program words; the program SRAM holds %d" p.p_name b.b_words sram_words ] else [])
     in
     { process = p.p_name; slots; pauses; xfers = xs; ports = b.b_ports; clocks = b.b_clocks; watches = b.b_watches; low = b.b_low; flags = b.b_sflags; ons = b.b_ons; words = b.b_words; problems }
 
   let of_ir = needs
-  let sram () = match !target with Barrel { sram_words } -> sram_words | Engine -> default_sram_words
+  let sram () = match !target with Barrel { sram_words } -> sram_words | Neutral -> default_sram_words
 
   let check_process (p : process) =
     let n = needs ~sram_words:(sram ()) p in
@@ -3123,21 +2153,33 @@ module Barrel = struct
     let ns = List.map (fun (i : instance) -> (i, needs ~sram_words i.process)) instances in
     let th = List.length instances in
     let sl = List.fold_left (fun a (_, n) -> match (a, n.slots) with Some a, Some s -> Some (a + s) | _ -> None) (Some 0) ns in
-    let po = List.fold_left (fun a (_, n) -> a + n.ports) 0 ns in
-    let seen = Hashtbl.create 8 in
-    let words =
-      List.fold_left
-        (fun a ((i : instance), n) -> if Hashtbl.mem seen i.process.p_name then a else (Hashtbl.replace seen i.process.p_name (); a + n.words))
-        0 ns
+    (* with the pin mux a pin we clock through a clock net needs no port *)
+    let po = List.fold_left (fun a (_, n) -> a + n.ports - if pkg.mux then n.clocks else 0) 0 ns in
+    let total w =
+      let seen = Hashtbl.create 8 in
+      List.fold_left (fun a ((i : instance), n) -> if Hashtbl.mem seen i.process.p_name then a else (Hashtbl.replace seen i.process.p_name (); a + w i n)) 0 ns
     in
+    let words = total (fun _ n -> n.words) in
+    (* r4-h3fix: over the SRAM on the estimate: the compiled counts *)
+    let compiled, words =
+      match !compiled_words with
+      | Some f when words > sram_words ->
+          let ws = List.map (fun ((i : instance), n) -> (i.i_name, match f i with Some w -> w | None -> n.words)) ns in
+          (true, total (fun i _ -> List.assoc i.i_name ws))
+      | _ -> (false, words)
+    in
+    (* /r4-h3fix *)
     let who f = String.concat ", " (List.map (fun ((i : instance), n) -> Printf.sprintf "%s %s" i.i_name (f n)) ns) in
     (if th > threads then [ Printf.sprintf "program %s: %d threads; the barrel has %d" prog th threads ] else [])
     @ (match sl with
       | Some s when s > slots -> [ Printf.sprintf "program %s: its threads need %d slots (%s); the slot table has %d" prog s (who (fun n -> so n.slots)) slots ]
       | _ -> [])
-    @ (if po > ports then [ Printf.sprintf "program %s: %d ports (one per pin each thread uses: %s); the chip has %d" prog po (who (fun n -> string_of_int n.ports)) ports ] else [])
+    @ (if po > ports then
+         [ (if pkg.mux then Printf.sprintf "program %s: %d pins used as ports (each thread's: %s); package %s has %d ports (pin mux)" prog po (who (fun n -> string_of_int n.ports)) pkg.name ports
+            else Printf.sprintf "program %s: %d ports (one per pin each thread uses: %s); the chip has %d" prog po (who (fun n -> string_of_int n.ports)) ports) ]
+       else [])
     @ (if words > sram_words then
-         [ Printf.sprintf "program %s: about %d program words (one copy per process: %s); the program SRAM holds %d" prog words (who (fun n -> string_of_int n.words)) sram_words ]
+         [ Printf.sprintf "program %s: %s %d program words (one copy per process%s); the program SRAM holds %d" prog (if compiled then "compiled," else "about") words (if compiled then "" else ": " ^ who (fun n -> string_of_int n.words)) sram_words ]
        else [])
     (* the condition unit is the chip's: its entries and soft flags are
        the threads' together; the image shares an entry no thread owns
@@ -3233,9 +2275,9 @@ type copy = Ir.copy
 
 let copy ?(inverted = false) ~from pin = { pin; from; inverted }
 
-type chip = { instances : instance list; copies : copy list; engines : Chip.chip }
+type chip = { instances : instance list; copies : copy list }
 
-let chip ?(engines = Chip.default) ?(copies = []) instances = { instances; copies; engines }
+let chip ?(copies = []) instances = { instances; copies }
 let same_pin (p : Ir.pin) (q : Ir.pin) = p.pin_id = q.pin_id
 
 let kind_name = function
@@ -3245,7 +2287,7 @@ let kind_name = function
   | Inout -> "inout"
   | Lanes _ -> "lanes"
 
-let place ?on (p : process) pins =
+let place (p : process) pins =
   let u = uses_of p in
   List.iter
     (fun pn ->
@@ -3267,7 +2309,7 @@ let place ?on (p : process) pins =
       | (Open_drain | Inout), Uo _ -> () (* only where the pin copies another: see program *)
       | _ -> err "place %s: %s (%s) cannot go on %s, an input" p.p_name pn.pin_name (kind_name pn.kind) (phys_name x))
     pins;
-  { i_name = p.p_name; process = p; pins; on }
+  { i_name = p.p_name; process = p; pins }
 
 (* Things a process owns, by id: no other process may use them. *)
 let owned what (items : instance -> (int * string) list) instances =
@@ -3331,49 +2373,7 @@ let check_copy who instances copies (c : copy) =
           (who [ d ]))
     (drivers instances c.pin)
 
-let chip_name (engines : Chip.chip) =
-  String.concat " + " (List.map (fun (c : Chip.engine_class) -> Printf.sprintf "%d %s" c.count c.name) engines)
-
-(* Each instance goes on an engine: of the class [place ~on] names, else of
-   the first class in the chip's order that it fits and has one free. Pinned
-   instances go first, so the others do not take their engines. Gives each
-   instance's name with its class's. *)
-let assign prog (engines : Chip.chip) (instances : instance list) =
-  let names = List.map (fun (c : Chip.engine_class) -> c.name) engines in
-  if List.length (List.sort_uniq compare names) <> List.length names then
-    err "program %s: two engine classes named alike in %s" prog (chip_name engines);
-  let taken = Hashtbl.create 8 in (* class name -> the instances on its engines *)
-  let on_it (c : Chip.engine_class) = List.rev (Hashtbl.find_all taken c.name) in
-  let free (c : Chip.engine_class) = List.length (on_it c) < c.count in
-  let why n (c : Chip.engine_class) =
-    match fits c n with
-    | [] -> Printf.sprintf "%s: its %d taken (%s)" c.name c.count (String.concat ", " (on_it c))
-    | l -> c.name ^ ": " ^ String.concat ", " l
-  in
-  let put (i : instance) =
-    let n = needs i.process in
-    let classes =
-      match i.on with
-      | None -> engines
-      | Some k -> (
-          match List.filter (fun (c : Chip.engine_class) -> c.name = k) engines with
-          | [] -> err "program %s: %s is placed ~on:%S, and the chip (%s) has none" prog i.i_name k (chip_name engines)
-          | l -> l)
-    in
-    match List.find_opt (fun c -> free c && fits c n = []) classes with
-    | Some c ->
-        Hashtbl.add taken c.name i.i_name;
-        (i.i_name, c.name)
-    | None ->
-        err "program %s: %s fits no free engine of the chip (%s): %s" prog i.i_name (chip_name engines)
-          (String.concat "; " (List.map (why n) classes))
-  in
-  let pinned, others = List.partition (fun (i : instance) -> i.on <> None) instances in
-  let first = List.map put pinned in
-  let placed = first @ List.map put others in
-  List.map (fun (i : instance) -> (i.i_name, List.assoc i.i_name placed)) instances
-
-let program name { instances; copies; engines } =
+let program name { instances; copies } =
   List.iteri
     (fun k (i : instance) ->
       if List.exists (fun j -> j == i) (List.filteri (fun j _ -> j < k) instances) then
@@ -3404,16 +2404,11 @@ let program name { instances; copies; engines } =
     all_phys;
   List.iter (check_copy who instances copies) copies;
   let instances = List.map (fun (i : instance) -> { i with i_name = name_of i }) instances in
-  let placed =
-    match !target with
-    | Engine -> assign name engines instances
-    | Barrel { sram_words } -> (
-        (* threads, not engine classes: each instance is one *)
-        match Barrel.chip_problems ~sram_words name instances with
-        | [] -> List.mapi (fun k (i : instance) -> (i.i_name, Printf.sprintf "thread %d" k)) instances
-        | l -> err "%s" (String.concat "\n" l))
-  in
-  { prog_name = name; instances; copies; engines; placed }
+  (match !target with
+  | Neutral -> ()
+  | Barrel { sram_words } -> (
+      match Barrel.chip_problems ~sram_words name instances with [] -> () | l -> err "%s" (String.concat "\n" l)));
+  { prog_name = name; instances; copies }
 
 (* ---------------- Declarations ---------------- *)
 
@@ -3430,9 +2425,9 @@ module Declare = struct
   let var = register Var
   let chan to_host name w =
     let ch = { chan_name = name; chan_id = fresh (); chan_width = w.n; chan_depth = Option.value w.depth ~default:(default_depth w.n); to_host } in
-    if frame_buffer ch && w.n > Chip.fb_word_bits then
+    if frame_buffer ch && w.n > Limits.fb_word_bits then
       err "%s: %d-bit words, %d deep, is a frame buffer (more than %d entries), whose words have at most %d bits"
-        name w.n ch.chan_depth Chip.fifo_entries Chip.fb_word_bits;
+        name w.n ch.chan_depth Limits.fifo_entries Limits.fb_word_bits;
     ch
   let from_host = chan false
   let to_host = chan true
@@ -3444,10 +2439,8 @@ module Declare = struct
 
   let process name ts =
     let p = { p_name = name; transactions = ts } in
-    (if on_barrel () then Barrel.check_process p
-     else
-       let n = needs p in
-       if List.for_all (fun c -> fits c n <> []) Chip.classes then err "process %s fits no engine class: %s" name (broken Chip.classes n));
+    (* the language's rules (as [place] runs them too); the barrel target's own *)
+    (match !target with Barrel _ -> Barrel.check_process p | Neutral -> ignore (uses_of p));
     p
 
   let program = program
@@ -3458,15 +2451,15 @@ let ir p = p
 let summary (p : program) =
   let b = Buffer.create 256 in
   let pr fmt = Printf.bprintf b fmt in
-  pr "program %s: %d engine(s), on a chip of %s\n" p.prog_name (List.length p.instances) (chip_name p.engines);
-  List.iter
-    (fun (i : instance) ->
+  pr "program %s: %d instance(s)\n" p.prog_name (List.length p.instances);
+  List.iteri
+    (fun k (i : instance) ->
       let u = uses_of i.process in
       let regs k = List.rev (List.filter_map (fun (k', n, _, _) -> if k = k' then Some n else None) u.regs) in
-      pr "  %s (on %s%s): %s\n" i.i_name (List.assoc i.i_name p.placed) (if i.on <> None then ", as placed" else "")
+      pr "  %s%s: %s\n" i.i_name (match !target with Barrel _ -> Printf.sprintf " (on thread %d)" k | Neutral -> "")
         (String.concat ", " (List.map (fun ((p : Ir.pin), x) -> p.pin_name ^ " => " ^ phys_name x) i.pins));
       (match !target with
-      | Engine -> pr "    needs: %s\n" (show_needs (needs i.process))
+      | Neutral -> ()
       | Barrel { sram_words } -> pr "    barrel needs: %s\n" (Barrel.show_needs (Barrel.needs ~sram_words i.process)));
       pr "    transactions: %s\n" (String.concat ", " (List.map (fun (t : transaction) -> t.t_name) i.process.transactions));
       let list name l = if l <> [] then pr "    %s: %s\n" name (String.concat ", " l) in
@@ -3516,6 +2509,4 @@ module Cost = struct
   let gap_cost = gap_cost
   let after_item = after_item
   let after_test = after_test
-  let needs = needs
-  let program_words = program_words
 end

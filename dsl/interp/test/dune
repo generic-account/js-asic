@@ -1,15 +1,11 @@
 ; The interpreter's tests: loopback pairs and every board of dsl/examples
 ; and dsl/fanout against a test partner, checked against hand-worked
-; cycles and the protocols' standards. The protocols are copied in (the
-; examples and fanout directories are executables).
-(copy_files# ../../examples/{boards,can,eth10,glitch,i2c,spi,swd,uart}.ml)
-
-(copy_files#
- ../../fanout/{biss,can_fd,cec,dali,dmx512,dshot,hdlc,i2s,ir_nec,jtag,lin,mdio,modbus,onewire,ps2,qspi,sd,sent,usb_ls,wiegand,ws2812}.ml)
-
+; cycles and the protocols' standards. The protocols: dsl/boards. The
+; machine: Dut (dut/dut.ml: the interpreter; e2e/test links the same files
+; against e2e/dut/dut.ml, the RTL).
 (executable
  (name test_interp)
- (libraries protodsl protointerp hardcaml)
+ (libraries protodsl protointerp hardcaml protoboards dut_interp)
  (preprocess
   (pps ppx_proto)))
 

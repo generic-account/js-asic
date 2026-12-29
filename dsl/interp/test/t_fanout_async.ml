@@ -2,7 +2,7 @@
    dali, dmx512, dshot, ir_nec, lin, modbus), each against a partner: a
    second chip, a loopback or a behavioural model written here. *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 

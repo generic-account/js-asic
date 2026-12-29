@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# OSS CAD Suite's vvp with the system's libexpat preloaded: the suite's
+# own wrapper puts its lib/ (an older libexpat) first, and the venv's
+# libpython3.12 (loaded by cocotb's VPI module) then fails to load
+# (undefined symbol XML_SetHashSalt16Bytes).
+oss=${OSS_CAD_SUITE:-$HOME/.local/opt/oss-cad-suite}
+exec "$oss"/lib/ld-linux-x86-64.so.2 --inhibit-cache --inhibit-rpath "" --library-path "$oss/lib" \
+  --preload /usr/lib/x86_64-linux-gnu/libexpat.so.1 "$oss"/libexec/vvp "$@"

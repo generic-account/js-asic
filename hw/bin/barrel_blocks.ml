@@ -29,7 +29,7 @@ let tport_blackbox () =
 let () =
   let dir = Sys.argv.(1) in
   Js_asic.Sram.silicon (fun () ->
-    let module C = Circuit.With_interface (Js_asic.Top.I) (Js_asic.Top.O) in
+    let module C = Circuit.With_interface (Js_asic.Bchip.I) (Js_asic.Bchip.O) in
     write dir "bchip" (C.create_exn ~name:"bchip" Js_asic.Bchip.create);
     Js_asic.Bchip.ports_blackbox := true;
     write dir "bchip_noports" (C.create_exn ~name:"bchip_noports" Js_asic.Bchip.create);

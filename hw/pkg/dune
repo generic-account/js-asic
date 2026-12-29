@@ -1,0 +1,3 @@
+; the chip package record (pkg.ml), shared by hw/src, dsl/src and compile/
+(library
+ (name chip_pkg))

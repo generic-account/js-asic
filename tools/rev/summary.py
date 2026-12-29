@@ -14,7 +14,7 @@ def lines(path):
     return open(p).read().splitlines() if os.path.exists(p) else None
 
 
-# macro areas (um2) and the core (config_barrel.json; docs/barrel-rtl.md)
+# macro areas (um2) and the core (src/config.json; docs/barrel-rtl.md)
 PROG_SRAM = 416.64 * 336.46
 DATA_SRAM = 402.61 * 385.37
 CORE = 1718.4 * 703.08
@@ -132,7 +132,7 @@ else:
 srcd = os.path.join(R, "src")
 if os.path.isdir(srcd):
     sc = " ".join(lines("src_check.txt") or ["src: not checked"])
-    pr(f"LibreLane inputs: {R}/src ({', '.join(sorted(os.listdir(srcd)))}); {sc}; layout: make pnr (docs/flow.md), not run here.")
+    pr(f"LibreLane inputs: {R}/src ({', '.join(sorted(os.listdir(srcd)))}); {sc}; layout: make gen into src/, then the gds workflow (docs/flow.md section 6), not run here.")
 itf = lines("interfaces.txt")
 if itf is not None:
     bad = [l.strip() for l in itf if l.strip().startswith("FAIL")]

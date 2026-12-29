@@ -139,8 +139,10 @@ def executable(name, main_srcs, packages, libs, ppx=None, outname=None):
         run(["ocamlfind", "ocamlopt", "-g", "-w", "-a", "-thread", "-linkpkg"] + pk + incl + pp + cmxas + order + ["-o", exe], cwd=d)
     return exe
 
-EXAMPLES = ["dsl/examples/" + f + ".ml" for f in "glitch uart spi i2c can swd eth10 boards".split()]
-FANOUT = ["dsl/fanout/" + f + ".ml" for f in "biss can_fd cec dali dmx512 dshot hdlc i2s ir_nec jtag lin mdio modbus onewire ps2 qspi sd sent usb_ls wiegand ws2812".split()]
+# every protocol file (dsl/boards/dune's globs)
+# (boards.ml, which places the examples, last: ocamldep does not see inside let%program)
+EXAMPLES = sorted("dsl/examples/" + f for f in os.listdir(os.path.join(ROOT, "dsl/examples")) if f.endswith(".ml") and f not in ("check.ml", "boards.ml")) + ["dsl/examples/boards.ml"]
+FANOUT = sorted("dsl/fanout/" + f for f in os.listdir(os.path.join(ROOT, "dsl/fanout")) if f.endswith(".ml"))
 
 HW_PK = ["hardcaml", "ppx_hardcaml.runtime", "ppx_jane.runtime-lib" if False else "ppx_sexp_conv.runtime-lib", "sexplib0",
          "ppx_compare.runtime-lib", "ppx_hash.runtime-lib", "ppx_enumerate.runtime-lib", "ppx_expect.runtime", "ppx_inline_test.runtime-lib",
@@ -153,9 +155,10 @@ def base_libs():
     hw_ppx = ppx_driver("hw", ["ppx_hardcaml", "ppx_jane"])
     ppx_driver("metaquot", ["ppxlib.metaquot"])
     proto_ppx = ppx_driver("proto", [], ["dsl/ppx/ppx_proto.ml"])
-    library("js_asic", "hw/src", HW_PK, [], ppx=hw_ppx)
-    library("protodsl", "dsl/src", ["hardcaml"], [])
-    library("jscompile", "compile", ["hardcaml"], ["protodsl", "js_asic"])
+    library("chip_pkg", "hw/pkg", [], [])
+    library("js_asic", "hw/src", HW_PK, ["chip_pkg"], ppx=hw_ppx)
+    library("protodsl", "dsl/src", ["hardcaml"], ["chip_pkg"])
+    library("jscompile", "compile", ["hardcaml"], ["chip_pkg", "protodsl", "js_asic"])
     return proto_ppx
 
 def verif_srcs(d):
@@ -165,9 +168,9 @@ def verif_srcs(d):
 
 def main(targets):
     proto_ppx = base_libs()
-    libs = ["js_asic", "protodsl", "jscompile"]
+    libs = ["chip_pkg", "js_asic", "protodsl", "jscompile"]
     pk = HW_PK + ["str", "unix"]
-    boards = EXAMPLES + FANOUT + ["compile/bin/all_boards.ml"]
+    boards = EXAMPLES + FANOUT + ["dsl/boards/all_boards.ml"]
     if "jsc" in targets or "all" in targets:
         executable("jsc", boards + ["compile/bin/jsc.ml"], pk, libs, ppx=proto_ppx)
     if "frames" in targets:  # the frame layer alone (frames_main.ml)

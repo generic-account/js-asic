@@ -1,0 +1,35 @@
+; oracle_main.exe: the board tests (dsl/interp/test) and the oracle's scenarios
+; (../ocaml) on the barrel chip RTL, closed loop, with Interp ../rtltap; traces for
+; the Python checks (../run.py). docs/verification-oracles.md.
+; the protocols: dsl/boards (protoboards)
+
+(copy_files# ../ocaml/*.ml)
+
+; the board tests (dsl/interp/test, the same files) on Dut = dut.ml:
+; the barrel chip RTL in the bench, closed loop (../rtltap). harness0.ml is dsl/interp/test's harness.ml, which
+; ../ocaml/harness.ml extends
+(copy_files#
+ (files ../../../dsl/interp/test/{protos,t_*}.ml)
+ (only_sources true))
+
+(rule
+ (copy %{project_root}/dsl/interp/test/harness.ml harness0.ml))
+
+; the scenarios register themselves at init: scens.ml names them all, so
+; they are linked
+(rule
+ (targets scens.ml)
+ (deps
+  (glob_files %{project_root}/verif/oracle/ocaml/scen_*.ml))
+ (action
+  (with-stdout-to
+   scens.ml
+   (bash
+    "echo 'module type E = sig end'; for f in %{deps}; do m=$(basename $f .ml); echo \"let _ = (module ${m^} : E)\"; done"))))
+
+(executable
+ (name oracle_main)
+ (flags (:standard -w -a -open Oracle_rtltap))
+ (libraries protodsl protoboards protointerp oracle_rtltap e2e hardcaml unix)
+ (preprocess
+  (pps ppx_proto)))

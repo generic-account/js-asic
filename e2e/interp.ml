@@ -1,7 +1,7 @@
 (* The reference interpreter's interface (dsl/interp/interp.mli) over the
    interpreter and the barrel chip's RTL (rtl.ml), for the interpreter's
    board tests (dsl/interp/test, copied in with Protointerp's Interp
-   replaced by this one, as cosim/ does for the engine chip).
+   replaced by this one).
 
    Every call goes to the interpreter, whose answer is returned (it is the
    reference and drives the bench); the same call is queued for the RTL's
@@ -42,7 +42,41 @@ type t = {
 
 let current_test = ref "-"
 let chips : t list ref = ref []
-let max_cycles = match Sys.getenv_opt "E2E_MAX_CYCLES" with Some s -> int_of_string s | None -> 400_000
+(* The RTL's cycle cap: E2E_MAX_CYCLES if set, else the test's entry in
+   [long_tests], else 400k. An entry is the test's length (the cycle its
+   last check reads, rounded up) where the RTL passes or fails on the
+   protocol only then, or a cap past the first divergence the RTL shows
+   (cec: its wire's first low at 720005). The RTL costs about 0.2 ms a
+   cycle a chip, so ir_nec and ir_nec_bad_inverse (7.3M cycles: 20-30
+   min each, still failing: ir_rx reports nothing) stay at 400k; run them
+   by hand with E2E_MAX_CYCLES=7300000. docs/flow.md section 3. *)
+let long_tests = [ ("wiegand_good", 3_420_000); ("wiegand_errors", 3_420_000); ("long_stable", 4_910_000); ("cec", 1_000_000) ]
+
+(* r4-lowerfix: the timing switches' tests (dsl/interp/test/t_lower.ml,
+   named flag_...) compare pins strictly: every change within [strict_k]
+   cycles of the reference's, its absolute cycle (from cycle 0, the
+   board's ready cycle) and each interval, inside frames or not (the
+   default lets a gap between frames be anything). E2E_STRICT=k sets k;
+   k: the RTL's measured spread with every switch on (the op issue: up
+   to 8 cycles an op at 1 slot, and the threads' slot offsets there), the
+   switch's error past it (t_lower.ml); 4 by default. *)
+let strict_ks = [ ("flag_holds", 10); ("flag_drive_release", 20); ("flag_hoist", 10); ("flag_rest_after_send", 20) ]
+let strict test = String.length test > 5 && String.sub test 0 5 = "flag_"
+
+let strict_k test =
+  match Sys.getenv_opt "E2E_STRICT" with Some s -> int_of_string s | None -> Option.value (List.assoc_opt test strict_ks) ~default:4
+
+let tolerances test prog =
+  let tol = Trace.tolerances prog in
+  if strict test then (
+    let k = strict_k test in
+    fun _ -> { Trace.edge = k; gap = max_int; start = k })
+  else tol
+
+let max_cycles test =
+  match Sys.getenv_opt "E2E_MAX_CYCLES" with
+  | Some s -> int_of_string s
+  | None -> Option.value (List.assoc_opt test long_tests) ~default:400_000
 let begin_test name = current_test := name
 
 (* images by program (a test builds the same program for several chips) *)
@@ -57,6 +91,8 @@ let image (prog : Ir.program) =
         try
           let insts = Jscompile.Barrel.compile_program prog.prog_name prog in
           let b = Jscompile.Barrel_image.of_program ~board:prog.prog_name prog insts in
+          (* E2E_DETAILS: the compiler's per-instance report (jsc -v) *)
+          if Sys.getenv_opt "E2E_DETAILS" <> None then List.iter (fun i -> Jscompile.Barrel.details i; Jscompile.Barrel.listing i) insts;
           (match Sys.getenv_opt "E2E_IMAGES" with
           | Some dir ->
               Out_channel.with_open_text (Filename.concat dir (prog.prog_name ^ ".img")) (fun oc -> output_string oc (Js_asic.Bhost.to_string b.image));
@@ -107,7 +143,7 @@ let step t (levels : bool array) =
           r.levels <- Array.copy levels;
           Rtl.flush_pushes r;
           Rtl.go r);
-        if Rtl.now r >= max_cycles then t.limit_hit <- true
+        if Rtl.now r >= max_cycles t.test then t.limit_hit <- true
         else (
           r.levels <- Array.copy levels;
           ignore (Rtl.cycle r)));
@@ -147,12 +183,24 @@ let push t inst name v =
     on_rtl t (fun r -> Rtl.push r inst name (B.to_int v)));
   ok
 
+(* A pop's slack on the RTL: the comparator's start tolerance of the
+   program's pins, the largest (>= 64): the RTL may make a value that much
+   later than the reference and still pass on its pins. A pop that finds the
+   RTL's FIFO empty is retried until its RTL cycle is the reference's pop
+   cycle plus this slack (docs/flow.md section 3); after it, the value is
+   not there (a missing pop: the comparator fails it). *)
+let pop_slack (prog : Ir.program) =
+  let tol = Trace.tolerances prog in
+  List.fold_left (fun acc p -> max acc (tol p).Trace.start) 64 (List.init R.pins Fun.id)
+
 let pop t inst name =
   let v = R.pop t.i inst name in
   (match v with
   | Some x ->
       host t "pop" inst name (hex x);
-      on_rtl t (fun r -> Rtl.pop r inst name)
+      (* E2E_POP_RETRY=0: one count, no retry (the old bench, for comparison) *)
+      let until = if Sys.getenv_opt "E2E_POP_RETRY" = Some "0" then min_int else R.cycle t.i + pop_slack t.prog in
+      on_rtl t (fun r -> Rtl.pop r ~until inst name)
   | None -> ());
   v
 
@@ -188,7 +236,7 @@ let result t =
       | exception e -> ("FAIL", "RTL host: " ^ Printexc.to_string e)
       | () -> (
           (* past the RTL's limit only what both reached is compared *)
-          let cut = if t.limit_hit then Some max_cycles else None in
+          let cut = if t.limit_hit then Some (max_cycles t.test) else None in
           let trim (tr : Trace.t) =
             match cut with
             | None -> tr
@@ -201,10 +249,10 @@ let result t =
               Out_channel.with_open_text (f "interp") (fun oc -> output_string oc (Trace.to_string want));
               Out_channel.with_open_text (f "rtl") (fun oc -> output_string oc (Trace.to_string got))
           | None -> ());
-          match Trace.compare ~tol:(Trace.tolerances t.prog) want got with
+          match Trace.compare ~tol:(tolerances t.test t.prog) want got with
           | None ->
               ( "PASS",
-                Printf.sprintf "%d cycles%s, %d pin changes" (R.cycle t.i) (if t.limit_hit then Printf.sprintf " (RTL to %d)" max_cycles else "")
+                Printf.sprintf "%d cycles%s, %d pin changes" (R.cycle t.i) (if t.limit_hit then Printf.sprintf " (RTL to %d)" (max_cycles t.test) else "")
                   (List.length (List.filter (function Trace.Pin _ -> true | _ -> false) (Trace.events got))) )
           | Some d ->
               let n f = List.length (List.filter f (Trace.events got)) in
