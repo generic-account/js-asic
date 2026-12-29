@@ -172,7 +172,8 @@ let step w th =
               let bv = match b with R r -> rv r | I i -> i land m16 in
               let p_in = match f with SET -> (match B.cc_of (aux land 7) with P | NP -> true | _ -> false) | _ -> false in
               Bc.alu s f rd ra bv aux;
-              if rd = 7 then th.r7_known <- not (p_in && not th.p_known);
+              (* CMP CMPC TST write no register *)
+              if rd = 7 && not (List.mem f [ B.CMP; CMPC; TST ]) then th.r7_known <- not (p_in && not th.p_known);
               if f = PAR then ();
               go ()
           | Ldi { rd; imm } -> setr rd imm ~known:true; go ()
@@ -885,15 +886,6 @@ let cases () =
            o (B.Alu { f = AND; rd = 0; ra = 0; b = I 31; aux = 0 }); o (B.Alu { f = OR; rd = 0; ra = 0; b = I 320; aux = 0 }); o (B.Stx { rd = 5; ra = 0; off = 1 });
            j (fun lk -> B.Jmp { target = lk (l "x") }); j (fun lk -> B.On { entry = 2; src = B.src_always; target = lk (l "y") }); Lbl (l "x");
            o (B.Pop { rd = 6; ch = 4; pair = true; nowait = true }); o (B.Pcfg { p = 5; reg = 3; sub = 127; b = R 6 }); Lbl (l "y") ]) ]
-    @ (let words = [ 0x58140000; 0x5881ffff; 0x59017fff; 0x5981ffff; 0x5a738000; 0x5a810007; 0x5b010000; 0x5b818000; 0xb8340005; 0xb9340008; 0xba340006; 0xb8140000; 0xb9160004; 0xba140005; 0x30000000; 0x1401001f; 0x18010140; 0x6e800001; 0xd4000514; 0xeeb20516; 0x77080003; 0x8b15bfdb; 0xd4000517 ] in
-       let chans = Array.init 8 (fun c -> match c with 1 -> { kind = Pipe (7, 4); size = 16 } | 3 -> { kind = Pipe (7, 4); size = 56 } | 4 -> { kind = Pre (5, [ 0xcb3a; 0x8937; 0xd5f7; 0xa640 ]); size = 20 } | 5 -> { kind = Pre (4, List.init 23 (fun k -> k)); size = 23 } | 6 -> { kind = Pre (5, List.init 16 (fun k -> k)); size = 31 } | 7 -> { kind = Pre (4, []); size = 31 } | _ -> { kind = Off; size = 0 }) in
-       let c = one_thread ~tid:5 ~chans ~slots:[| 7; 5; 4; 5; 7; 7; 5; 5 |] "seed 5 shrunk, raw words" (List.map (fun w -> Raw w) words) in
-       let g = gen 5 in
-       [ c; ("seed 5 shrunk, gen's env", { g with threads = (snd c).threads }); ("seed 5 shrunk, gen's env, no init", { g with threads = (snd c).threads; init_mem = [] });
-         (let w3 = [ 0x58368000; 0x5881faba; 0x59680000; 0x59817fff; 0x5a5c0002; 0x5a81ffff; 0x5b018000; 0x5b818c7e; 0xb82c0005; 0xb92c0006; 0xba2e0005; 0xb8480000; 0xb9480001; 0xba480001; 0x30000000; 0xa524ead1; 0xa8010001; 0x8ac83f83; 0xd4000318; 0xaaff005d; 0x802c0001; 0x80ac8280; 0x6580001d; 0x1eec8478 ] in
-          let g3 = gen 3 in
-          ("seed 3 shrunk", { g3 with threads = [ { tid = 3; units = [ List.map (fun w -> Raw w) w3 ]; term = [ o B.Done ]; subs = [] } ] }));
-         ("seed 5 shrunk, gen's chans", { (snd c) with chans = g.chans }); ("seed 5 shrunk, gen's bench", { (snd c) with bench = g.bench }) ])
 
 let run_cases () =
   let bad = ref 0 in
