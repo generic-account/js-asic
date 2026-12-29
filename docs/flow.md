@@ -170,8 +170,34 @@ two sides: the interpreter itself, and one RTL chip per bench chip
   chip goes to `E2E_OUT`. `E2E_TRACES=dir` keeps both traces.
 - `E2E_VCD=dir` writes each RTL chip's waveform (its named signals) to
   `dir/<n>.vcd`, in creation order (slow: for tracing one test).
-- The RTL is cut at `E2E_MAX_CYCLES` (400k by default). Both traces are
-  compared up to that cycle.
+- The RTL is cut at a cycle cap. Both traces are compared up to that
+  cycle. The cap is `E2E_MAX_CYCLES` if set; otherwise the test's entry
+  in `long_tests`; otherwise 400k. An entry is either the test's own
+  length, where the verdict needs it (wiegand_good and wiegand_errors
+  3.42M, long_stable 4.91M), or a cap just past the first divergence
+  the RTL shows (cec 1M; its wire's first low is at 720005). ir_nec and
+  ir_nec_bad_inverse need 7.3M cycles (20-30 min each) and still fail
+  there (ir_rx reports nothing), so they stay at 400k; run them by hand
+  with `E2E_MAX_CYCLES=7300000`. The RTL costs about 0.2 ms a cycle a
+  chip. The table adds about 17-31 CPU-minutes to make rev's e2e step,
+  about 2-4 minutes of wall time on 8 CPUs. Measured on Colab (8 vCPU):
+  the sum of test seconds went from 5307 to 6334 on a faster worker, and
+  the longest test is still modbus_errors, not a long one. With the
+  whole table, cec 8.51M and ir_nec 7.3M, the step took 4262 s against
+  1163 s, with cec alone at 3959 s. `tools/rev/e2e.sh` writes each
+  test's wall seconds to `times.txt`.
+- A host pop the reference made, but that finds the RTL's FIFO without a
+  whole value, is retried. The rule: the RTL host reads the count again
+  (first in its queue) until its RTL cycle is the reference's pop cycle
+  plus the pop slack. The slack is the comparator's start tolerance,
+  the largest over the program's pins, and at least 64
+  (`pop_slack`, the same slack the comparator gives a port's first
+  change). Past that cycle the pop gives nothing, and the comparator
+  fails the missing value. A value the RTL makes later than the
+  reference by more than the slack it would also fail on a pin. The
+  retry only waits; it never takes a value the reference did not pop,
+  and values are still compared in order. `E2E_POP_RETRY=0` turns it
+  off (one count, as before round 4).
 - An ISA probe runs first. It loads a 3-word ISA A program (LDI, ST,
   DONE) and checks that it ran. The same program in bdecode's encoding
   checks the harness itself (load, start, go, read, status).
@@ -209,6 +235,17 @@ SRAMs, 71.8% core use, longest path 8.69 ns.
     has no take / rewind: a cut send's POPs are final), and ethernet's
     1514-byte ring needs byte packing that its odd first stream and run
     -time count do not allow on whole-word POPs.
+  - **bench limits** (round 4, item 8; section 3): the per-test cycle
+    caps and the pop retry. wiegand_good, wiegand_errors and long_stable
+    now pass (on C: 32 -> 35 pass of 128, nothing else changed). They
+    were cut at 400k and never reached their reports. cec now shows its
+    real divergence, the RTL never drives the wire (uio0, the first
+    low at 720005), where before its pops found nothing at the cut.
+    ir_nec stays at 400k (see section 3). The caps alone do it:
+    wiegand_good and wiegand_errors also pass with `E2E_POP_RETRY=0`.
+    Their "value not there" came from the cut, not from RTL lateness. No
+    test changes verdict on the retry today. It stays for a value made
+    within the slack after the reference pops.
   - **start latency** (fixed, round 2): a thread's first item came after
     its line setup (about 100-130 cycles at 1 slot), past the
     comparator's 64-cycle start tolerance, and a receiver whose bench
@@ -448,6 +485,59 @@ SRAMs, 71.8% core use, longest path 8.69 ns.
   tx, spi rx and quad) fits since round 2: bchip's shared-clock pin
   drivers (1 + j: clock nets 2j and 2j + 1 merged; 3: all four).
 - Image gaps: **copies** (bchip has no copy path).
+- **Hardware asks** (round 4, item 9: not built; the owner's call). Each
+  has its compiler side behind a target capability
+  (`compile/barrel_caps.ml`), off for the chip as built, so its images
+  are unchanged (checked: every image byte-identical with the caps off).
+  `JS_BARREL_CAPS=copy,rewind,bytes` (or `all`) turns them on for jsc.
+  The fit report then adds an `ask <image>: ...` line per need. An image
+  built that way needs the hardware: it does not load on the current
+  chip. Areas: the added logic alone, as a Verilog sketch synthesized
+  with hw/barrel_area.sh's yosys flow (abc area script, CMOS5L typ). No
+  wires, no integration into bchip/bchan and no proof, so read them as
+  ±30%. The core is 1.208 mm². The sketches and the script that sizes
+  them are in `docs/studies/asks/` (`area.sh`).
+  - **Copy path** (uart_proxy, copies: 2 tests). The ask: a copy table
+    in bchip's pin muxes. Each entry is {en, inv, dst port, src pin}, 12
+    flops, written by the host before go. The source is the pin's
+    synchronised input (or, for a pin the program drives, the port's
+    drive), plus one register, which gives the DSL's 3-cycle copy. A
+    destination pin shows the entry's value wherever its port does not
+    drive (oe low). Compiler: `copy_table` turns each Ir.copy into an
+    entry and refuses an input or SPI pin as the destination and an SPI
+    pin as the source. The `copies` image gap goes. uart_proxy asks for
+    one entry (uo0 <- ui0). Area: 1 entry 3.0k µm², 2 entries 5.4k µm²
+    (0.25% / 0.45% of the core).
+  - **Channel take / rewind** (frame_buffer's fb_tx, ethernet_collision;
+    the DSL's stream takes words and removes them only at the frame's
+    end, but bchan's pop is final). The ask: per channel a take cursor
+    beside head, plus three channel ops for a thread. MARK starts taking
+    (rd := head). A POP in take mode reads base + rd and moves rd, and the
+    thread's has_data counts from rd. COMMIT (head := rd) runs at the
+    frame's end; REWIND (rd := head) runs on the cut path. Room still
+    counts from head, so the host cannot overwrite taken words. The ops
+    need an encoding: a CHK / channel-op subfield, which is an ISA change
+    and is not made here. Compiler: `rewind_sites` finds each stream of a
+    host channel inside a send that an ~on of its machine, or a
+    monitored or arbitrated frame, can cut. Each such site gets MARK
+    before the stream, COMMIT at the frame's end and REWIND on the cut.
+    The sites found: ethernet eth_tx.tx_bytes (its collision ~on),
+    can_fd tx_data (arbitration), spi_target and i2c_node read_data (an
+    ~on; the tests do not cut there), and the test-local fb_sender.
+    Area: 8 channels 20.2k µm² (1.7%; 96 flops: an 11-bit cursor and a
+    take bit each); on 2 channels only, 5.1k µm².
+  - **Byte rings** (ethernet, ethernet_collision: data SRAM 1586 > 1024).
+    eth_tx's first stream moves one byte and its count is set at run
+    time, so whole-word pair POPs cannot pack its 1514-byte ring. The
+    ask: a bytes bit per channel. Head and tail then count bytes (one more
+    bit each), the SRAM word is base + ptr >> 1, a read selects the byte
+    lane by ptr[0] (thread and host sides), and a write uses the data
+    macro's bit mask (the 2P 1024x16 is a `_bm_` macro). Compiler: with
+    `bytes`, every FIFO of w <= 8 that is not already packed gets
+    ceil(depth / 2) ring words, and its code is unchanged (a POP still
+    gets one value). ethernet then fits: data 829 words (757 for
+    tx_bytes). Area: +3.4k µm² (0.28%) over today's pointers (bytes.v
+    27.7k against the same logic with word pointers, 24.3k).
 - The chip has 8 channels, and one code copy per instance with channels.
   Most combos therefore overflow the channels and the program SRAM (see
   `fit.txt`). The study's combos assumed shared code.

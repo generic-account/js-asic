@@ -1078,6 +1078,22 @@ let () =
   (* the data SRAM aside: eth_tx's 1514-byte ring is unpacked since its
      first stream moves one word (round 2 item 2), 1586 words > 1024 *)
   check (Printf.sprintf "ethernet image loads but for its rings (%s)" (String.concat "; " eth.problems)) (List.for_all (fun m -> contains m "data SRAM") eth.problems);
+  (* r4 item 9: the capabilities the chip lacks (Barrel_caps; off: the
+     image above). Byte rings: ethernet's data fits (tx_bytes 757 words);
+     the copy path: uart_proxy's copy an entry, no gap; rewind: eth_tx's
+     tx_bytes stream, cut by its collision ~on *)
+  let module Caps = Barrel_caps in
+  let ethb = Barrel_image.build ~caps:{ Caps.none with bytes = true } ~board:"ethernet" (image "ethernet" []) ~copies:[] in
+  check (Printf.sprintf "ethernet with byte rings: data %d words, problems [%s], asks [%s]" ethb.data_words (String.concat "; " ethb.problems) (String.concat "; " ethb.asks))
+    (ethb.problems = [] && ethb.data_words <= 1024 && List.exists (fun a -> contains a "tx_bytes, 1514 bytes in 757 words") ethb.asks);
+  check "ethernet: no asks with the chip's capabilities" (eth.asks = []);
+  let pir = Protodsl.Proto.ir (List.assoc "uart_proxy" All_boards.all) in
+  let tbl, errs = Caps.copy_table pir in
+  check (Printf.sprintf "uart_proxy copy table: %s" (String.concat ", " (List.map Caps.show_copy tbl))) (List.map Caps.show_copy tbl = [ "uo0 <- ui0" ] && errs = []);
+  let pb caps = Barrel_image.build ~caps ~board:"uart_proxy" (image "uart_proxy" []) ~copies:pir.copies in
+  check "uart_proxy: a copy gap without the copy path, none with it" (List.exists (fun g -> contains g "copies") (pb Caps.none).image.gaps && not (List.exists (fun g -> contains g "copies") (pb { Caps.none with copy = true }).image.gaps));
+  let sites = Caps.rewind_sites (Protodsl.Proto.ir (List.assoc "ethernet" All_boards.all)) in
+  check (Printf.sprintf "ethernet rewind sites: %s" (String.concat ", " (List.map (fun (i, c, w) -> i ^ "." ^ c ^ " (" ^ w ^ ")") sites))) (List.exists (fun (i, c, _) -> i = "eth_tx" && c = "tx_bytes") sites);
   let show (a, l, c, t) = Printf.sprintf "%x %x %x %d" a l c t in
   let want = [ "a0f 9999 1 10"; "a18 aaaa 1 575"; "a18 5555 1 26"; "a1a 5555 1 383"; "81a a0a 0 0"; "a18 5555 0 0" ] in
   check

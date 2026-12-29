@@ -44,7 +44,10 @@ module L = Barrel_lower
 module Lay = Barrel_layout
 module R = Protodsl.Barrel_model
 
-type built = { image : H.image; problems : string list; words : int; data_words : int; slots_used : int }
+(* [asks]: with target capabilities the chip lacks turned on
+   (Barrel_caps, JS_BARREL_CAPS; none by default), the hardware each one
+   this image uses needs; empty for the chip as built *)
+type built = { image : H.image; problems : string list; words : int; data_words : int; slots_used : int; asks : string list }
 
 let prog_words = 1 lsl Js_asic.Barrel.prog_abits
 let data_words = Js_asic.Bchip.data_words
@@ -355,12 +358,12 @@ let trim_holds (prog : B.op array) ~lo ~hi ~k =
   done
 (* /r4-t *)
 
-let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy list) =
-  let problems = ref [] and gaps = ref [] in
+let build ?(caps = Barrel_caps.current ()) ?(asks = []) ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy list) =
+  let problems = ref [] and gaps = ref [] and asks = ref asks in
   let problem fmt = Printf.ksprintf (fun s -> if not (List.mem s !problems) then problems := !problems @ [ s ]) fmt in
   let gap fmt = Printf.ksprintf (fun s -> if not (List.mem s !gaps) then gaps := !gaps @ [ s ]) fmt in
   if List.length members > max_threads then problem "threads %d > %d" (List.length members) max_threads;
-  if copies <> [] then gap "copies: %d pin copies (bchip has no copy path)" (List.length copies);
+  if copies <> [] && not caps.Barrel_caps.copy then gap "copies: %d pin copies (bchip has no copy path)" (List.length copies);
   let polys = ref [] in
   let poly_of wp =
     let rec ix i = function [] -> None | x :: r -> if x = wp then Some i else ix (i + 1) r in
@@ -739,17 +742,27 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
       | (Inc { ch; n; _ } | Outc { ch; n; _ }) when n > 8 && width_of ch = Some 8 -> Hashtbl.replace packed ch ()
       | _ -> ())
     prog;
+  let byte_rings = ref [] in
   let rings =
     List.map
       (fun (c, (ch : Ir.channel), tid) ->
         let pk = Hashtbl.mem packed c && ch.chan_width <= 8 in
-        let size = if pk then (ch.chan_depth + 1) / 2 else ch.chan_depth * H.words_of_width ch.chan_width in
+        (* the bytes capability: every byte FIFO two a ring word, whatever its code moves *)
+        let bytes = caps.Barrel_caps.bytes && (not pk) && ch.chan_width <= 8 && ch.chan_depth > 1 in
+        if bytes then byte_rings := (ch.chan_name, ch.chan_depth) :: !byte_rings;
+        let size = if pk || bytes then (ch.chan_depth + 1) / 2 else ch.chan_depth * H.words_of_width ch.chan_width in
         let size = max 1 size in
         let base = !next in
         next := !next + size;
         (c, ch, tid, pk, { H.ch = c; base = base land 1023; size }))
       !chans
   in
+  (if !byte_rings <> [] then
+     let saved = List.fold_left (fun a (_, d) -> a + d - ((d + 1) / 2)) 0 !byte_rings in
+     asks :=
+       !asks
+       @ [ Printf.sprintf "byte rings: %d FIFOs (data SRAM %d words, %d without; the largest %s)" (List.length !byte_rings) !next (!next + saved)
+             (let n, d = List.fold_left (fun (n, d) (n', d') -> if d' > d then (n', d') else (n, d)) ("", 0) !byte_rings in Printf.sprintf "%s, %d bytes in %d words" n d ((d + 1) / 2)) ]);
   if !next > data_words then problem "data SRAM %d words > %d (pages %d, tables %d, rings %d)" !next data_words tables_at !table_words (!next - tables_at - !table_words);
   (* the LDX offsets, now that the table region is placed *)
   List.iter (fun (k, off) -> match prog.(k) with Ldx x -> prog.(k) <- Ldx { x with off = tables_at + off } | _ -> ()) !table_fix;
@@ -959,10 +972,12 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
       gaps = !gaps;
     }
   in
-  { image; problems = !problems; words = Array.length words; data_words = !next; slots_used = used }
+  { image; problems = !problems; words = Array.length words; data_words = !next; slots_used = used; asks = !asks }
 
 (* a whole board: its program compiled (Barrel.compile_program) *)
-let of_program ~board (p : Ir.program) (insts : Barrel.inst list) = build ~board (List.combine p.instances insts) ~copies:p.copies
+let of_program ~board (p : Ir.program) (insts : Barrel.inst list) =
+  let caps = Barrel_caps.current () in
+  build ~caps ~asks:(Barrel_caps.asks caps p) ~board (List.combine p.instances insts) ~copies:p.copies
 
 
 (* ---------------- jsc -emit ---------------- *)
@@ -976,7 +991,8 @@ let file_name s = String.map (fun c -> match c with 'a' .. 'z' | 'A' .. 'Z' | '0
 let emit_all ~dir (compiled : (string * Ir.program * Barrel.inst list) list) =
   (try Sys.mkdir dir 0o755 with Sys_error _ -> ());
   let pairs = List.concat_map (fun (b, (p : Ir.program), l) -> List.map (fun (ii, bi) -> (b, ii, bi)) (List.combine p.instances l)) compiled in
-  let boards = List.map (fun (b, (p : Ir.program), l) -> (b, build ~board:b (List.combine p.instances l) ~copies:p.copies)) compiled in
+  let caps = Barrel_caps.current () in
+  let boards = List.map (fun (b, (p : Ir.program), l) -> (b, build ~caps ~asks:(Barrel_caps.asks caps p) ~board:b (List.combine p.instances l) ~copies:p.copies)) compiled in
   let combos =
     List.map
       (fun (name, parts) ->
@@ -996,7 +1012,9 @@ let emit_all ~dir (compiled : (string * Ir.program * Barrel.inst list) list) =
       let f = file_name name in
       Out_channel.with_open_text (Filename.concat dir (f ^ ".img")) (fun oc -> output_string oc (Js_asic.Bhost.to_string b.image));
       Printf.bprintf fit "fit %s %s words %d data %d threads %d slots %d | %s | %s\n" f (if b.problems = [] then "ok" else "NO") b.words b.data_words
-        (List.length b.image.threads) b.slots_used (String.concat "; " b.problems) (String.concat "; " b.image.gaps))
+        (List.length b.image.threads) b.slots_used (String.concat "; " b.problems) (String.concat "; " b.image.gaps);
+      (* with a capability on (Barrel_caps): what this image asks of the hardware *)
+      List.iter (fun a -> Printf.bprintf fit "  ask %s: %s\n" f a) b.asks)
     (boards @ combos);
   List.iter (fun (b, (p : Ir.program), _) -> Printf.bprintf fit "program %s %s\n" b p.prog_name) compiled;
   Out_channel.with_open_text (Filename.concat dir "fit.txt") (fun oc -> Buffer.output_buffer oc fit);
