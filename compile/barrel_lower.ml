@@ -4993,7 +4993,7 @@ and stream st fr ~sending (s : node) =
           clock_item st fr (N unit_bits);
           event_ev st Ev_out unit_bits;
           fr.last_out <- true)
-        else if (not (sending && fr.oe)) && plain_words && (not fr.keep) && fr.recv && fr.preclk = 0 && not (fr.bitwise && fr.cport <> None) (* r4-skip *) then (
+        else if (not (sending && fr.oe)) && plain_words && (not fr.keep) && fr.recv && fr.preclk = 0 && not fr.bitwise (* r4-skip; r4-fuzz2: any clock (dali's monitor) *) then (
           let dst = match into with Some c -> chan_ix st c | None -> ci in
           if until <> None then emit st (Wait { src0 = B.src_port fr.port 1; src1 = usrc; target = dn });
           (* INC: the port's word straight to the channel *)
@@ -5087,7 +5087,11 @@ and stream st fr ~sending (s : node) =
           if fr.bitwise && fr.cport <> None then (
             if not rf then unsupported "barrel: a stream read bit by bit (after a software hunt) that ends its frame, on our clock without clock-out";
             reads_follow := true);
-          if fr.recv && not (fr.bitwise && fr.cport <> None) then
+          (* r4-fuzz2 (dali_long): after a software hunt on any line, not
+             only ours: an item of another size behind the hunt's
+             repeating 1-bit word never went in (the port overran); the
+             stream reads on bit by bit (port_in's bitwise) *)
+          if fr.recv && not fr.bitwise then
             rx_item st fr
               (match (fr.soft, fr.chars) with
               | Some _, _ -> 1

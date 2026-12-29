@@ -143,6 +143,51 @@ origin/dsl-v4 5462b7e):
   memory ("allocation failure during minor GC", also at 6 GB), which
   makes `make prove` exit 2.
 
+#### r4-fuzz2: the SEED=1 findings
+
+The 6 crashes were in the interpreter, not the harness. `make_engine`
+made a FIFO only for a channel that a step pops or pushes. A channel that
+is only tested (`has_data inq`) and filled by the host had none, so the
+host push raised `Invalid_argument("no FIFO inq")`. The interpreter now
+makes one for every channel in a `has_data` / `has_room`
+(dsl/interp/interp.ml). The shrinker drifted to other bugs: s1_62 shrank
+to a 0-cycle drive pulse. It now keeps the divergence's place and kind
+(count, time or other; tools/fuzz/dsl/lib/runner.ml).
+
+| # | what | root and fix | test | why TV and xcheck missed it |
+|---|------|--------------|------|-----------------------------|
+| s1_99 | Nrzi: a send that continues another's grid (`send a; send b`, 1-bit field) started from the idle level, not the last bit's. | The level register was reloaded (LDI idle) at each transfer. Each Nrzi port now has a page word: a transfer that continues a grid loads it, and every Nrzi transfer stores it at its end (barrel_lower `nrzi_word`). The model counts the ST. | `fuzz_nrzi_grid` | TV proves order and content, but the level is a register the spec layer does not track across transfers. The Nrzi boards (usb_ls, dshot) start each frame from idle. xcheck does not run code. |
+| s1_64 | Nrzi with stuffing: the last partial word went out uncoded, and the stuffing subroutine's temps overwrote the level, src, run and last registers. | flush_soft_partial codes the n bits below the sentinel (15 ops). The soft tx/rx subroutines take their frame's registers out of the free list while they are generated (`reserving`). The model counts the 15 ops. | `fuzz_nrzi_stuffed` | No board has stuffing on an Nrzi line (usb_ls stuffs in its own code). The subroutines are generated late (pending_subs), after the frame's registers are freed, and TV treats the subroutine as its spec, not the caller's registers. |
+| s1_108 | A receive whose repeating RX word was left running (its frame ended without a stop) overran its port during a long send on another port. | A fresh transfer stops every open receive on another port that no state has armed (`stop_rx`). The model adds the op. | `fuzz_rx_stop` | TV checks one transfer at a time. The overrun is a port fault in time (the D2 class: tport takes no item behind a repeating keep word). |
+| s1_173 | `hold n` after a send on our clock (`clk o2`) was timed from the OUT, not from the release (D1 on a Tours port). | The hold-tail rule now covers our-clock sends on a real port (x_mode Tours, the min of n and hold_release_lag). | `flag_fuzz_clocked_hold` (strict) | Timing, as D1. The original program is now refused by the checker (slots > 8). |
+| dshot_bidir | The telemetry word read 0x2000 (Bad_code) on the RTL, 0x4fa wanted. | The resync Nrzi receive after `wait (falls esc) ~timeout ~else_` set up its port after the wait. At 1-2 slots the grid began more than 40 cycles after the fall, and the RTL sampled the wrong bits. The r3-b2 wake budget (the port configured before an edge wait that a receive follows) now also covers waits with a timeout, a resync receive (Rm.resync_seg) and inout pins. Both the lowering and the model use it, so the checker asks 2 slots. It passed at 8 slots (JS_BARREL_SPARE) and failed at 0, which pins the cause. | e2e `dshot_bidir` | No timing proof. TV proves the receive's content against the spec's bit grid, not where the grid starts. |
+| dali_long | The monitor's 1-bit software hunt left its repeating RX word running, and the stream's next item (8 bits) was queued behind it. The port overran. | After any software hunt (not only on our clock), the stream reads bit by bit (`fr.bitwise`, port_in) and queues no item of another size. | e2e `dali_long` (1.75M cycles, long_tests) | The D2 class again. TV's port model accepts an item behind a repeating word. |
+
+Open (no fix; owner decisions):
+
+- s1_147 and s1_99's second shape: the latency of a fresh transfer right
+  after a wait. `send a; wait ~timeout:1 (is io low); send d` (Nrzi) puts
+  the second send's first bit 25 cycles late. A stuffed send right after
+  a wait is about 700 cycles late, because the first word runs every bit
+  through the stuffing subroutine before the first OUT. Nothing bounds
+  the work between a wait and its transfer's first OUT: barrel_time's
+  junctions start at the previous transfer, and the checker's slot count
+  does not cover this lead. The options are a checker bound (refuse it,
+  or count it in slots) or hoisting the setup before the wait (as the
+  wake budget does for receives). A hoist of the timeout-wait setup was
+  tried and did not help: the ops land after the x_wait and ADDT. Repros:
+  `s99_nrzi_after_timeout`, `s147_stuffed_after_wait`.
+- s1_62: a stuffed Manchester send and then a drive. The RTL's trace is
+  shifted by about 270 cycles from the start. barrel_image's ready_cycles
+  walk takes every loop path up to max_walk (256 ops), so it declares the
+  thread ready at 525 while the first item goes at about 270. The e2e
+  aligns on that estimate. This is a harness and estimate gap, not a
+  wrong wire.
+- dshot_bidir's Bad_crc and Bad_code sub-runs: the host values match
+  now, but the last frame comes about 400 cycles late (uio1 #124, near
+  cycle 31900). That is the known gap between transfers at slots > 8. It
+  failed at base too.
+
 ### ISA level
 
 | # | sev | what | minimal repro | root | fix |

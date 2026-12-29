@@ -99,6 +99,10 @@ let cases =
     ( "has_data_only_push",
       "inq only tested (has_data), the host pushes 2 words: pa pushes 1 at once (the harness crashed: no FIFO inq in the interpreter)",
       { (single [ Wait (Has_data "inq", Some (20, [ Push ("out", K (16, 2)) ])); Push ("out", K (16, 1)) ]) with host = { host with pushes = [ ("inq", [ 1; 2 ]) ] } } );
+    ( "s99_nrzi_after_timeout",
+      "Nrzi: send a, a wait that times out at once (timeout 1), send d fresh: its first bit 1 after the release (interval 21); the RTL's 25 later (the first word coded after the wait)",
+      { (single ~period:20 [ Send ("l0", [ Field ("a", None) ]); Wait (Is ("io", false), Some (1, [])); Send ("l0", [ Field ("d", None) ]) ]) with
+        lines = [ { (l0 ~period:20 ()) with coding = `Nrzi } ] } );
     ( "field_bits_msb",
       "field ~bits:5 q (q = 0x1234, Msb_first): the first 5 bits in wire order, 00010; the RTL sends the low 5 bits, 10100",
       single ~period:20 [ Send ("l0", [ Field ("q", Some 5) ]) ] ) ]

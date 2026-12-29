@@ -1229,7 +1229,10 @@ let () =
   (* r4-tvfix (TV bug K): dali's monitor, [stream heard ~until ~count:size]
      with a 2-bit size: the count saturates at 3 and the words past it are
      read, not pushed (proto.mli stream): a BEQI on the count's top (3)
-     right before the INC, and an 8-bit IN for the dropped words *)
+     right before the INC, and an 8-bit IN for the dropped words.
+     r4-fuzz2 (dali_long): after the monitor's software hunt the stream
+     reads bit by bit (no INC behind the hunt's repeating 1-bit word), so
+     the guarded op is the PUSH of the word read *)
   (let mon = List.find (fun (i : Barrel.inst) -> i.name = "monitor") (Barrel.compile_program "dali" (Protodsl.Proto.ir (List.assoc "dali" All_boards.all))) in
    let ops = match mon.lowered with Some r -> Array.of_list (Barrel_code.ops_of r.code) | None -> [||] in
    let guarded = ref 0 and bare = ref 0 in
@@ -1237,6 +1240,7 @@ let () =
      (fun i o ->
        match o with
        | B.Inc _ -> (match if i > 0 then Some ops.(i - 1) else None with Some (B.Bi { kind = Beq; imm = 3; _ }) when Array.exists (function B.In { n = N 8; _ } -> true | _ -> false) ops -> incr guarded | _ -> incr bare)
+       | B.Push _ -> (match if i > 0 then Some ops.(i - 1) else None with Some (B.Bi { kind = Beq; imm = 3; _ }) -> incr guarded | _ -> ())
        | _ -> ())
      ops;
    check (Printf.sprintf "dali monitor: the stream's INC behind the saturated count's test (%d guarded, %d not)" !guarded !bare) (!guarded = 1 && !bare = 0));
