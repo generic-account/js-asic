@@ -1,5 +1,5 @@
 (* Program image and host protocol of the barrel chip (bchip.ml).
-   Interface version [version] = 9 (2: ISA A rev 2's port per pin: the
+   Interface version [version] = 10 (2: ISA A rev 2's port per pin: the
    port binding is the thread line -> chip ports map; clock nets, pin
    drivers and the boot program. 3: pin drivers 1 + j, the shared clock of
    clock nets 2j and 2j + 1, and 3, of all four; 4: each entry's first
@@ -15,7 +15,8 @@
    default package's image has no pinmux record; 9: the chip ID, a
    read-only register (bchip 0x32E0: the package and the interface
    versions), recorded in the image (id) and checked by the host before
-   it loads). The
+   it loads); 10: the line coder's bank (bank, packages with coder
+   ports), loaded at 0x3300 + 2r). The
    owner of both: this file. Writers:
    compile/barrel_image.ml (jsc -target barrel-a -emit DIR). Readers: the
    e2e harness (e2e/), a board-side host driver.
@@ -58,6 +59,12 @@
                  out); the code, cknets and ports below are in port
                  numbers, pindrv and conds in pins. A pin with no port
                  (or clocked by a clock net alone) has none.
+     bank        (version 10, packages with coder ports) the line coder's
+                 bank: row r's word (Linecoder.row_word ~sb, 13 bits at R =
+                 8; Linecoder.pack and bank_words give them); rows not
+                 listed are 0. A port's coder config is not here: it is
+                 its x15 (tport.ml section 7), a PCFG in the thread's line
+                 setup, as every other port register
      boot        the boot program's PC: each port's idle level (mode idle
                  bits, clock-out's clock idle), then DONE
      first       per thread and entry, for a start before go (section 2):
@@ -94,6 +101,7 @@
      pkg <name>                       (version 8)
      id <b0>,<b1>,...                 (version 9: the chip ID, section 2)
      pinmux <port> <pin>              (version 8)
+     bank <r> <hex row>               (version 10)
      boot <pc>
      chan <ch> <base> <size>
      thread <tid> <instance> <process> <page> <slots>
@@ -127,6 +135,9 @@
                  is not written: reset is 0); clock nets: 0x3210 + k; pin
                  drivers: 0x3220 + p; pin mux (version 8): port k's pin at
                  0x3240 + k, and each drivable pin q (q < 15) with a port
+                 0x3260 + q <- 1 + its port (bank, version 10: row r at
+                 0x3300 + 2r, low byte then high, which commits; rows of 0
+                 not written);
                  0x3260 + q <- 1 + its port (0, the reset: no port, the pin
                  released and low)
      boot        (if the image has one) thread 0 runs the boot program:
@@ -207,7 +218,7 @@
    - copies (Ir.copy): bchip has no copy path. *)
 
 let pkg = Chip_pkg.Pkg.current
-let version = 9
+let version = 10
 
 (* section 2, the chip ID (version 9): what bchip's read-only ID register
    answers at [id_addr] + k, byte k: the package (Chip_pkg.Pkg.id), then
@@ -259,6 +270,7 @@ type image = {
   boot : int option; (* the boot program's PC *)
   pinmux : (int * int) list; (* version 8, pin mux packages: port -> its pin *)
   chip_id : int list; (* version 9: the chip ID the image is for ([chip_id] when built) *)
+  bank : int list; (* version 10: the coder bank, row r = List.nth (Linecoder.bank_words) *)
   gaps : string list;
 }
 
@@ -300,6 +312,7 @@ let to_string img =
   pr "pkg %s\n" pkg.name;
   pr "id %s\n" (String.concat "," (List.map string_of_int img.chip_id));
   List.iter (fun (p, q) -> pr "pinmux %d %d\n" p q) img.pinmux;
+  List.iteri (fun r w -> if w <> 0 then pr "bank %d %x\n" r w) img.bank;
   Option.iter (fun pc -> pr "boot %d\n" pc) img.boot;
   List.iter (fun c -> pr "chan %d %d %d\n" c.ch c.base c.size) img.chans;
   List.iter
@@ -325,7 +338,7 @@ let of_string s =
   | [] -> failwith "Bhost.of_string: empty");
   let board = ref "" and prog = Hashtbl.create 1024 and data = ref [] and slots = ref (Array.make 8 (-1)) in
   let polys = ref [] and conds = ref [] and chans = ref [] and threads = ref [] and gaps = ref [] in
-  let cknets = ref [] and pindrv = ref [] and boot = ref None and pinmux = ref [] and chip_id = ref None in
+  let cknets = ref [] and pindrv = ref [] and boot = ref None and pinmux = ref [] and chip_id = ref None and bank = ref [] in
   let upd tid f = threads := List.map (fun t -> if t.tid = tid then f t else t) !threads in
   List.iteri
     (fun i l ->
@@ -344,6 +357,7 @@ let of_string s =
         | [ "pkg"; n ] ->
             if n <> pkg.name then failwith (Printf.sprintf "Bhost.of_string: an image for package %s; this chip is %s (CHIP_PKG)" n pkg.name)
         | [ "pinmux"; p; q ] -> pinmux := (int_of_string p, int_of_string q) :: !pinmux
+        | [ "bank"; r; w ] -> bank := (int_of_string r, hex w) :: !bank
         | [ "chan"; c; b; z ] -> chans := { ch = int_of_string c; base = int_of_string b; size = int_of_string z } :: !chans
         | [ "thread"; t; inst; process; page; sl ] ->
             threads := !threads @ [ { tid = int_of_string t; inst; process; page = int_of_string page; t_slots = int_of_string sl; entries = []; firsts = []; regs = []; fifos = []; ports = [] } ]
@@ -375,6 +389,8 @@ let of_string s =
     boot = !boot;
     pinmux = List.rev !pinmux;
     chip_id = (match !chip_id with Some l -> l | None -> failwith "Bhost.of_string: no id record");
+    bank = (let n = List.fold_left (fun m (r, _) -> max m (r + 1)) 0 !bank in
+            List.init n (fun r -> Option.value ~default:0 (List.assoc_opt r !bank)));
     gaps = List.rev !gaps;
   }
 
@@ -403,6 +419,7 @@ let pindrv_addr p = M.pin_drv_base + p
 let mux_in_addr p = M.mux_in_base + p
 let mux_out_addr q = M.mux_out_base + q
 let id_addr = M.id_base
+let bank_addr r = M.bank_base + (2 * r)
 
 (* section 2, id: the chip's ID, read before the load; [check_id] fails
    unless it is the image's (package, then the interface versions) *)
@@ -450,7 +467,8 @@ let load_ops img =
   let pinmux =
     List.concat_map (fun (p, q) -> Write (mux_in_addr p, [ q ]) :: (if q < Chip_pkg.Pkg.drive_pins then [ Write (mux_out_addr q, [ p + 1 ]) ] else [])) img.pinmux
   in
-  prog @ data @ chans @ polys @ pages @ conds @ cknets @ pindrv @ pinmux
+  let bank = List.concat (List.mapi (fun r w -> if w = 0 then [] else [ Write (bank_addr r, le16 w) ]) img.bank) in
+  prog @ data @ chans @ polys @ pages @ conds @ cknets @ pindrv @ pinmux @ bank
 
 let start_ops ~tid ~pc = [ Write (thread_addr tid, [ pc land 255; (pc lsr 8) land 255 ]) ]
 let stop_ops ~tid = [ Write (thread_addr tid + 2, [ 0 ]) ]

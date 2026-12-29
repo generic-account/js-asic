@@ -61,7 +61,9 @@
    Manchester, clocked, stamp; no items in stamp mode; a repeating TX
    word of n = d, without keep or arb; clocked: no sample edge within
    the hold (from a change edge to its E_change). Not covered (A/B
-   flags, not built): stuff, psel, hs1; code_rx = false. *)
+   flags, not built): stuff, psel, hs1; code_rx = false; the line coder
+   (x15.on assumed 0: stage 2). The resync rule is version 4's (an edge in
+   the read's own cycle re-times it). *)
 open! Base
 open Hardcaml
 open Signal
@@ -88,6 +90,7 @@ let p =
   ; nets = 2
   ; feat = { F.feat with lanes = false; tick = (if F.feat.tick > 0 then tk else 0) }
   ; silicon = false
+  ; rows = 8
   }
 ;;
 
@@ -127,6 +130,7 @@ let create (i : _ I.t) =
     ; pin_s = i.pin_s
     ; lane_s = zero 3
     ; nets = i.nets
+    ; bank = zero (p.rows * T.row_w)
     ; wr = i.wr
     ; op = i.op
     ; f = i.f
@@ -293,7 +297,9 @@ let create (i : _ I.t) =
   in
   (* the table: 3 phases a bit: phase 0's end is a sample, not the read *)
   let gsub = code &: k3 &: g_rd &: fire &: ~:gsp in
-  let perd = (g_rd &: fire &: ~:gsub) |: (g_rw &: mux2 ck ed (rise |: fall)) in
+  (* rsy (version 4): an edge in the read phase re-times the read, in its
+     own cycle too (the read is a after the latest edge) *)
+  let perd = (g_rd &: fire &: ~:gsub &: ~:rs) |: (g_rw &: mux2 ck ed (rise |: fall)) in
   let start = pech &: elig in
   let startseg = start &: q0seg
   and startword = start &: ~:q0seg in
@@ -447,7 +453,7 @@ let create (i : _ I.t) =
   let one = of_int ~width:(w + 1 + tk) 1 in
   let ab e = mux2 (len e) gb ga in
   let cw_load = g_cw &: ed_n &: ~:(ga ==:. 0) in
-  let rd_restart = g_rd &: rs &: ~:fire in
+  let rd_restart = g_rd &: rs in
   gph
   <== reg
         spec
@@ -663,6 +669,8 @@ let create (i : _ I.t) =
     ; g_cw ==> ck
     ; g_rw ==> (ck |: mrx)
     ; g_rd ==> ~:(ck |: mrx)
+    ; (* the coder is off (assumed: stage 2) *)
+      ~:(bit m.xcoder Linecoder.xc_on)
     ]
   in
   (* ghost and monitor state, named for reading counterexample traces *)
@@ -699,6 +707,9 @@ let create (i : _ I.t) =
        edge to its E_change *)
     &: ((ck &: g_ch &: ~:gseg) ==> ~:ed)
     &: ((w_item &: (f_mon |: f_arb)) ==> ~:(manch |: ck |: st))
+    (* the line coder (feature coder, tport section 7) is not in this
+       ghost yet (stage 2, tport.ml section 7): x15.on stays 0 *)
+    &: (cfgx Tport.x_coder ==> ~:(bit i.wd 0))
   in
   { O.ok; legal }
 ;;

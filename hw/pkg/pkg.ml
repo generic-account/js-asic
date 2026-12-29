@@ -17,6 +17,7 @@
    | B       | 6       | 6     | yes      | 2   | 0 / 0               | 1P |
    | B8      | 6       | 8     | yes      | 2   | 0 / 0               | 1P |
    | C       | 4       | 6     | yes      | 2   | 0 / 0               | 1P |
+   | R5      | 4       | 6     | yes      | 2   | 0 / 0               | 1P | (C, line coder on every port)
 
    Pins: always the 20 port pins of the TT top, numbered as the default
    chip's ports: uio[k] = k (0..7), uo[k] = 8 + k (0..6), ui[k] = 15 + k
@@ -92,7 +93,20 @@ let a8 = mux_pkg "A8" ~threads:8 ~ports:8
 let b = mux_pkg "B" ~threads:6 ~ports:6
 let b8 = mux_pkg "B8" ~threads:6 ~ports:8
 let c = mux_pkg "C" ~threads:4 ~ports:6
-let all = [ default; a; a8; b; b8; c ]
+(* R5: C with the line coder (docs/studies/linecode-2.md design S) on all
+   6 ports: token +coder (tport.ml section 7: x15 and a row mux from the
+   chip's bank, bchip 0x3300), and the old line hardware off (-manch,
+   -code: Manchester mode and the code table are retired with the coder) *)
+let r5 =
+  { (mux_pkg "R5" ~threads:4 ~ports:6) with
+    feat =
+      [ (Lead, [ "-code"; "-manch"; "+coder" ])
+      ; (Uio, [ "-code"; "-manch"; "+coder" ])
+      ; (Uo, [ "+od"; "+stamp"; "-manch"; "+coder" ])
+      ]
+  }
+
+let all = [ default; a; a8; b; b8; c; r5 ]
 
 (* a package's number in the chip ID (bchip's ID register, Bhost
    [chip_id]): its place in [all]. Append new packages; never reorder *)
