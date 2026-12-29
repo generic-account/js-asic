@@ -27,46 +27,10 @@ type t =
   ; mutable probe : unit -> unit
   ; d1 : (string -> bool) option (* 1P: the arbiter's named nodes (bchip.ml) *)
   ; mutable hit_due : int (* cycles left in which the host's SRAM read must hit *)
+  ; rm : Js_asic.Reset_model.t (* the async reset, modelled *)
   }
 
 let value x = Bits.to_int !x
-
-let create () =
-  let sim = Sim.create ~config:Cyclesim.Config.trace_all Chip.create in
-  let t =
-    { sim
-    ; i = Cyclesim.inputs sim
-    ; o = Cyclesim.outputs ~clock_edge:Before sim
-    ; cycles = 0
-    ; host_ui = 0x80
-    ; ext_ui = 0
-    ; ext_uio = 0
-    ; probe = (fun () -> ())
-    ; d1 =
-        (match Cyclesim.lookup_node_by_name sim "d1_hit" with
-         | None -> None
-         | Some _ ->
-           Some
-             (fun n ->
-               let b =
-                 match Cyclesim.lookup_node_by_name sim n with
-                 | Some x -> Cyclesim.Node.to_bits x
-                 | None -> Cyclesim.Reg.to_bits (Option.value_exn (Cyclesim.lookup_reg_by_name sim n))
-               in
-               Bits.to_int b = 1))
-    ; hit_due = 0
-    }
-  in
-  t.i.rst_n := Bits.gnd;
-  t.i.ui_in := Bits.of_int ~width:8 0x80;
-  Cyclesim.cycle sim;
-  Cyclesim.cycle sim;
-  t.i.rst_n := Bits.vdd;
-  for _ = 1 to 4 do
-    Cyclesim.cycle sim
-  done;
-  t
-;;
 
 (* The 1P contract at the chip (data1p.ml; the image's free slot entry,
    Bhost.host_gap), checked in every cycle of every test: no host word
@@ -92,13 +56,60 @@ let check_1p t =
 let cycle t =
   t.i.uio_in := Bits.of_int ~width:8 t.ext_uio;
   t.i.ui_in := Bits.of_int ~width:8 (t.host_ui lor (t.ext_ui land 0x1f));
-  Cyclesim.cycle_check t.sim;
-  Cyclesim.cycle_before_clock_edge t.sim;
-  check_1p t;
-  Cyclesim.cycle_at_clock_edge t.sim;
-  Cyclesim.cycle_after_clock_edge t.sim;
+  Js_asic.Reset_model.cycle ~before_edge:(fun () -> check_1p t) t.rm t.sim ~rst_n:(value t.i.rst_n = 1);
   t.probe ();
   t.cycles <- t.cycles + 1
+;;
+
+(* a reset pulse on rst_n (Reset_model.pulse, through [cycle]: the pads
+   as the test drives them); in reset every uio is released and uo is low *)
+let reset t =
+  let step v =
+    t.i.rst_n := if v then Bits.vdd else Bits.gnd;
+    let r = Js_asic.Reset_model.in_reset t.rm ~rst_n:v in
+    cycle t;
+    if r && (value t.o.uio_oe <> 0 || value t.o.uo_out <> 0)
+    then failwith (Printf.sprintf "in reset: uio_oe %02x uo %02x (want 0 0)" (value t.o.uio_oe) (value t.o.uo_out))
+  in
+  step true;
+  step false;
+  step false;
+  for _ = 1 to Js_asic.Reset_model.release_edges + Js_asic.Reset_model.free_after do
+    step true
+  done
+;;
+
+let create () =
+  let sim = Sim.create ~config:Cyclesim.Config.trace_all Chip.create in
+  let t =
+    { sim
+    ; i = Cyclesim.inputs sim
+    ; o = Cyclesim.outputs ~clock_edge:Before sim
+    ; cycles = 0
+    ; host_ui = 0x80
+    ; ext_ui = 0
+    ; ext_uio = 0
+    ; probe = (fun () -> ())
+    ; d1 =
+        (match Cyclesim.lookup_node_by_name sim "d1_hit" with
+         | None -> None
+         | Some _ ->
+           Some
+             (fun n ->
+               let b =
+                 match Cyclesim.lookup_node_by_name sim n with
+                 | Some x -> Cyclesim.Node.to_bits x
+                 | None -> Cyclesim.Reg.to_bits (Option.value_exn (Cyclesim.lookup_reg_by_name sim n))
+               in
+               Bits.to_int b = 1))
+    ; hit_due = 0
+    ; rm = Js_asic.Reset_model.create ()
+    }
+  in
+  t.i.ui_in := Bits.of_int ~width:8 0x80;
+  reset t;
+  t.cycles <- 0;
+  t
 ;;
 
 let run t n =
