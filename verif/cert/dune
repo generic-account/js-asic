@@ -7,4 +7,4 @@
 (executable
  (name cv)
  (flags (:standard -w -26-27-32-33-35-37-39-69))
- (libraries protodsl js_asic jscompile jsverif unix protoboards))
+ (libraries protodsl protointerp js_asic jscompile jsverif unix protoboards))

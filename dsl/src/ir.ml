@@ -104,7 +104,9 @@ type anchor = { anc_name : string; anc_id : int (* 0: the end of the timed step 
 (* Where a Period line reads its bit, [p] cycles long, with no ~sample:
    half way, Manchester 3/4 (in its second half). The one definition:
    the checker, the interpreter, the compiler and the spec layer read it. *)
-let read_point coding p = if coding = Manchester then p * 3 / 4 else p / 2
+(* a period line's read point, as the fraction of its bit time (n, d): p * n / d *)
+let read_point_frac coding = if coding = Manchester then (3, 4) else (1, 2)
+let read_point coding p = let n, d = read_point_frac coding in p * n / d
 
 (* Frame items and steps share one type, so [branch] serves both. *)
 type node =
