@@ -450,6 +450,9 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
     | None -> false
   in
   let need = List.fold_left (fun s (_, _, _, _, _, _, _, k) -> s + k) 0 threads in
+  (* JS_BARREL_SPARE=all: bump now-timed threads too (a measurement knob:
+     their delays are sized for the compiled slot count) *)
+  let spare_all = Sys.getenv_opt "JS_BARREL_SPARE" = Some "all" in
   let threads =
     if need > 8 || Sys.getenv_opt "JS_BARREL_SPARE" = Some "0" then threads
     else
@@ -461,7 +464,7 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
         Array.iteri
           (fun i (tid, ii, bi, r, entries, regs, ports, k) ->
             let k' = if k < 2 then 2 else if k < 4 then 4 else 8 in
-            if k < 8 && total () - k + k' <= 8 && not (now_timed bi) then (
+            if k < 8 && total () - k + k' <= 8 && (spare_all || not (now_timed bi)) then (
               a.(i) <- (tid, ii, bi, r, entries, regs, ports, k');
               bumped := true))
           a

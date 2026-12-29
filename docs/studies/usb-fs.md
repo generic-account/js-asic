@@ -226,12 +226,39 @@ path. It also brings usb_ls, CAN (stuffing) and HDLC into 1-2 slots.
   clock offsets 0, -0.25%, +0.25% (41 / 39 / 40 transactions, 0 retries,
   device turnaround 3.8..6.0 bits, EOP SE0 always 10 cycles). It found
   four bugs in the device program (fixed).
-- RTL (e2e, TPORT_LINE=1): the SOF is received and checked, then the
-  device misses the next token: from the SOF's CRC5 back to Idle's wait
-  for the next SOP is ~40 ops, 160 cycles at issue variant A's 1 op per 4
-  cycles, and the host's next token comes 40 cycles after. More slots do
-  not help (one thread's rate). The 2-bit token-to-DATA0 gap of SETUP / OUT
-  (10 cycles) is tighter still.
+- RTL (e2e, TPORT_LINE=1), first run: the device never answered. Cause:
+  a compiler bug, not the port. The CRC op's LSB-first state is the
+  reflected register (Bisa section 3: bit 0 is x^(w-1)), but the lowering
+  BREV'd the received check bits (and the sent ones) as if it were not:
+  the token CRC5 read right (2, the wire value), BREV made it 8, the check
+  failed. Fixed in barrel_lower (init, xor_out and the residue go in
+  reflected; no BREV). Only usb_fs has an LSB-first CRC check on RTL
+  (hdlc's send path needs > 8 slots, untested on RTL). The port test "usb
+  fs token: the last field bits right before SE0" (test_tport.ml) shows
+  the port right: the 2/6/11/5-bit reads of a SETUP token at host clock
+  x1.0, x1.0025, x0.9975 and SE0 seen up to 2 cycles early all read right;
+  3 cycles early cuts the CRC5 short (lost). So the formal ghost model had
+  nothing to catch here.
+- RTL after the fix, variant C, host idle 64 bits, host gap 16 bits (the
+  defaults, 8 and 2, are missed at once). Measured on the VCD, cycles from
+  the host's SE0-to-J (bits at 5 cycles):
+
+  | | 2 slots (compiled) | 8 slots (JS_BARREL_SPARE=all) | spec / host |
+  |---|---|---|---|
+  | SOF -> back at the SOP wait | 191..239 (38..48 bits) | 77..99 | next token 2 bits later (10) |
+  | SETUP token -> DATA0 SYNC hunt armed | 245 (49 bits) | 107 (21 bits) | DATA0 SYNC ends 2 + 8 bits later (50) |
+  | IN token -> device answers (NAK / DATA) | 226 | 101..137 | 10..32; host times out at 80..90 |
+  | host DATA0 -> device ACK | (never: missed DATA0) | 74..76 | 10..32 |
+
+  At 2 slots the hunt is armed mid-DATA0 and matches inside the data, so
+  SETUP is never ACKed (the device NAKs every IN). At 8 slots SETUP is
+  ACKed and descriptors go out, but every answer is 3-4x past the 6.5-bit
+  turnaround and past the host's timeout; the e2e fails on the first
+  answer's timing against the interpreter. A gap sweep cannot pass either:
+  the interpreter's device times out past 18 bits of gap, the RTL needs
+  ~49 (2 slots) or ~21 (8 slots) before it listens. The answer path
+  (token check to first bit out) is the second blocker next to
+  receive-ahead: ~100 cycles after the EOP even at 8 slots.
 
 ## 5. What it would take to ship
 

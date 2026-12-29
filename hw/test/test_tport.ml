@@ -1203,3 +1203,57 @@ let%expect_test "usb fs receive: hunt SYNC, NRZI decode, destuff, resync on ever
     pb 5.0000: 2 bytes BAD, end at 205 flags 12 busy 0
     |}]
 ;;
+
+(* A token as usb_fs receives it (the e2e image's config and items): the
+   hunt (KK, 2 bits) and the PID's 6 bits queued as the receive starts,
+   late in SYNC; then the 11-bit field and the CRC5 each queued after the
+   word before is read. The CRC5's last bit is the last before SE0: it must
+   be read (5 bits, no lost) before the SE0 ends the line. *)
+let%expect_test "usb fs token: the last field bits right before SE0" =
+  let run ?(lead = 0) ~pb ~start () =
+    let h = U.create () in
+    U.cfg h ~mode:[ m_idle_lvl, 1; m_rsy, 1; m_erise, 1; m_efall, 1; m_hs, 1 ] ~a:2 ~b:3;
+    line_cfg ~end_:true h;
+    ignore (U.stop h : int);
+    U.steps h 3;
+    let o = 40 in
+    let bits = bytes_lsb [ 0x80; 0x2D ] @ bits_lsb 0 11 @ bits_lsb 0x08 5 in
+    let wave = host_wave ~o ~pb bits in
+    h.other <- (fun t -> fst (wave t));
+    (* [lead]: the net sees the SE0 this many cycles before the pin does *)
+    h.nets <- (fun k t -> if k = 0 && Poly.(wave (t + lead) = (0, 0)) then 1 else 0);
+    while h.now < o + start do U.step h done;
+    ignore (U.item h ~keep:true ~rep:true ~n:2 0b01 : int);
+    U.when_ready h;
+    ignore (U.item h ~keep:true ~rep:true ~n:6 0 : int);
+    let got = ref [] in
+    let queue = ref [ 11; 5 ] in
+    while List.length !got < 4 && h.now < 1_000 do
+      if U.rxv h = 1
+      then (
+        let t, v = U.read h in
+        got := (t, v, U.flags h) :: !got;
+        match !queue with
+        | n :: rest -> U.when_ready h; ignore (U.item h ~keep:true ~rep:true ~n 0 : int); queue := rest
+        | [] -> ())
+      else U.step h
+    done;
+    Stdio.printf "pb %.4f start %2d lead %d:" pb start lead;
+    List.iter (List.rev !got) ~f:(fun (t, v, fl) -> Stdio.printf " %d:%x/%d" t v fl);
+    Stdio.printf " (SE0 at %d)\n" (o + Float.to_int (Float.round_up (pb *. Float.of_int (List.length bits))))
+  in
+  List.iter [ 3; 10; 27 ] ~f:(fun start -> run ~pb:5.0 ~start ());
+  run ~pb:(5.0 *. 1.0025) ~start:27 ();
+  run ~pb:(5.0 *. 0.9975) ~start:27 ();
+  List.iter [ 1; 2; 3 ] ~f:(fun lead -> run ~lead ~pb:5.0 ~start:27 ());
+  [%expect {|
+    pb 5.0000 start  3 lead 0: 90:4000/0 120:2c00/0 175:0/0 200:4000/0 (SE0 at 200)
+    pb 5.0000 start 10 lead 0: 90:4000/0 120:2c00/0 175:0/0 200:4000/0 (SE0 at 200)
+    pb 5.0000 start 27 lead 0: 90:4000/0 120:2c00/0 175:0/0 200:4000/0 (SE0 at 200)
+    pb 5.0125 start 27 lead 0: 91:4000/0 121:2c00/0 176:0/0 201:4000/0 (SE0 at 201)
+    pb 4.9875 start 27 lead 0: 90:4000/0 120:2c00/0 175:0/0 200:4000/0 (SE0 at 200)
+    pb 5.0000 start 27 lead 1: 90:4000/0 120:2c00/0 175:0/0 200:4000/0 (SE0 at 200)
+    pb 5.0000 start 27 lead 2: 90:4000/0 120:2c00/0 175:0/0 200:4000/0 (SE0 at 200)
+    pb 5.0000 start 27 lead 3: 90:4000/0 120:2c00/0 175:0/0 200:8000/8 (SE0 at 200)
+    |}]
+;;
