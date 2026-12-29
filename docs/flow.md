@@ -361,7 +361,38 @@ SRAMs, 71.8% core use, longest path 8.69 ns.
   swd_host 4; hdlc_transmitter 8 + hdlc_receiver 4) and hdlc's data SRAM
   (1104 > 1024: two 512-byte rings at a word a byte; packing them needs
   odd-length streams on a packed ring, a host convention).
-- Images that do not fit: slots > 8 (biss, sd, fb_rx), the
+- **round 4, skips** (r4-e2e-skip; variant C): the "slots > 8" refusals
+  left by round 4 slots, in barrel_lower:
+  - a field received with a run-time width was read at its full width (a
+    bug): now a counted bit loop per 16-bit word (bitwise, one clock bit
+    ahead on our clock), the counts computed before the frame when the
+    width is known there; bitwise reads of 8 bits or more loop too. A
+    run-time shift was wrong at 0 and at 16 or more (fixed). The SSI
+    hang: tport takes nothing behind a 1-bit keep word, so an OUT hoisted
+    before its IN blocks the thread for good. encoder_master >8 -> 8 (fits;
+    ssi's first frame is right, the second late by the host's start;
+    biss overruns: the frame starts ~300 cycles late, open loop);
+  - a send frame evaluates its later fields before its first item
+    (presend): audio_clocks alone 8 -> 2, the image fits (e2e fails on the
+    start: WS's first change 56 cycles, interpreter 1);
+  - a counted receive stream right after skip bits takes the skip bits
+    in its first item (fb_rx >8 -> 2; e2e fails on the open-loop start,
+    the RTL catches a later edge);
+  - a stream after a software hunt on our clock reads bitwise, a clock bit
+    a bit (sd_host's block read >8 -> 4); sd_host's other > 8 verdicts are
+    junctions (alone fits). sd needs ~830k cycles (the e2e cap is 400k:
+    overrun at the cap); at 1M it fails at the first response (the CMD
+    line released ~1060 cycles late: the send -> receive junction).
+  - the r3-b1 WAIT hoist also moves a Bi (its target keeps a WAIT copy)
+    before the WAIT when an OUT follows.
+  - a var the process only writes (a received field's, an assign's or a
+    pop's destination) is not promoted: its register would reach its
+    shadow only at a DONE, never in a forever machine, and with round 4
+    size's CALL liveness its MOV went (ow_device's cmd: e2e FAIL after the
+    size merge, PASS again; no jsc board changes).
+  Left: the open-loop start latency (host ~167 cycles plus thread start)
+  behind every new FAIL above, and sd's junctions on our clock.
+- Images that do not fit: slots > 8 (biss, sd, fb_rx; round 4 skips: biss, fb_rx and i2s_master now fit), the
   program or data SRAM (lin, dmx512, hdlc), slot entries (hdlc,
   probe_and_can). A clock pin
   that several data ports clock in turn (jtag: tap and scan; qspi: spi

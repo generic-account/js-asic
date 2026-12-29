@@ -6348,8 +6348,39 @@ let var_uses (p : process) =
   T.process_nodes p (fun n -> List.iter ex (T.node_exprs n));
   Hashtbl.fold (fun (id, w) n acc -> (id, w, n) :: acc) tbl [] |> List.sort (fun (_, _, a) (_, _, b) -> compare b a)
 
+(* r4-skip: the vars the process reads (not only writes: a received
+   field's, an assign's or a pop's destination). A var it only writes is
+   seen by the host alone, through its page word: promoted, its register
+   would reach the shadow only at a DONE, never in a machine that does not
+   end (forever: ow_device's cmd), and its writes are dead to the code *)
+let var_reads (p : process) =
+  let tbl = Hashtbl.create 16 in
+  let rec ex (x : expr) =
+    (match x.e with Reg (Var, _, id) -> Hashtbl.replace tbl id () | _ -> ());
+    List.iter ex (T.sub_exprs x)
+  in
+  let dest (x : expr) = match x.e with Reg (Var, _, _) -> List.iter ex (T.sub_exprs x) | _ -> ex x in
+  let rec node recv (n : node) =
+    (match n with
+    | Field { x; bits; into } ->
+        if recv then dest x else ex x;
+        Option.iter ex bits;
+        Option.iter ex into
+    | Assign (d, x) -> dest d; ex x
+    | Pop (_, x) -> dest x
+    | n -> List.iter ex (T.node_exprs n));
+    match n with
+    | Receive (_, h, f) -> List.iter (node true) f; Option.iter (fun (h : hunt) -> List.iter (node false) h.else_) h
+    | Send (_, f) | By_receiver f -> List.iter (node false) f
+    | n -> List.iter (List.iter (node recv)) (T.arms n)
+  in
+  List.iter (fun (t : transaction) -> List.iter (node false) t.body) p.transactions;
+  tbl
+
 (* var words that may live in registers, most used first: (id, word, uses) *)
-let candidates (inst : instance) = List.concat_map (fun (id, w, n) -> List.init (chunks w) (fun k -> (id, k, n))) (var_uses inst.process)
+let candidates (inst : instance) =
+  let reads = var_reads inst.process in
+  List.concat_map (fun (id, w, n) -> if Hashtbl.mem reads id then List.init (chunks w) (fun k -> (id, k, n)) else []) (var_uses inst.process)
 
 (* [chosen]: the var words promoted (to r7, r6, ...); default: the
    [promote] most used *)
