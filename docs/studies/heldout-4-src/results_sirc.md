@@ -16,7 +16,7 @@ Image, package C: `image board: fits (words 215, data words 56, slots used 2)`; 
 
 Bench (interpreter, 0 failures; barrel checker on board, 0 failures): 12-bit code 0x095 (TV power) x3 as a held key, then a 15-bit and a 20-bit code. The LED decoded: every carrier period 1500 cycles with 500 high in every burst; header 4T, bits T / 2T, spaces T exact; frames 12:95 12:95 12:95 15:522a 20:b7d3d; frame starts 2 700 000 cycles (45 ms) apart. Receiver: 0x000095 x3, 0x40522a, 0x8b7d3d (kind @ 00 @ code), none of another length. The cells form: the same frame, carrier and timing, and the same receiver result.
 
-e2e (RTL, CHIP_PKG=C): see below.
+e2e (RTL, CHIP_PKG=C, E2E_MAX_CYCLES=1450000, local): board **FAIL at the cap only**: `host start sirc_tx.transmit #1: want nothing, got -` ("the RTL cut at 1450000 before the bench's results"), i.e. the bench's second transmission starts after the cut; 960 RTL pin changes before it with no pin difference reported (the first 12-bit frame and the start of its 45 ms gap match). board_cells **SKIP** (Coding.cells not compiled). The full bench needs E2E_MAX_CYCLES=10300000 (3 held frames, the 15- and 20-bit frames, the receiver's end timeout): left to the orchestrator's GCE sweep.
 
 ## Gaps
 

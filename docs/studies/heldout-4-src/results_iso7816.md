@@ -19,7 +19,7 @@ Bench (interpreter, 0 failures, all three runs):
 - Inverse convention (TS 3F; TB1, TC1 = N 5): the ATR, one READ BINARY, the same checks with N = 5.
 - The anchored form: the direct-convention run, all checks.
 
-e2e (RTL, CHIP_PKG=C): see below.
+e2e (RTL, CHIP_PKG=C): not run locally (stopped for the orchestrator's GCE sweep). The image fits (2 slots) although the checker refuses the reader, so e2e runs. Needs E2E_MAX_CYCLES=3500000 (the direct-convention session: ATR ~1.0M cycles, both commands to ~3.1M); board_anchored will SKIP (not compiled).
 
 ## Gaps
 

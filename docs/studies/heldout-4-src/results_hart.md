@@ -18,7 +18,7 @@ Bench (interpreter, 0 failures; barrel checker, 0 failures):
 - (2) the receiver from an ideal phase-continuous Bell 202 source (float phase, 1200 baud exact), x1.00, x1.01 and x0.99 (tones and baud): FF FF FF 86 26 B4, parity good, all three.
 - Fixed in the probe: a demodulator deciding at the end of each half period put a mark up to one 1200 Hz half period (25 000 cycles) late; at x0.99 the UART then read bit 7 of the last byte as 0. It now decides a mark as soon as 19 318 cycles pass without a crossing.
 
-e2e (RTL, CHIP_PKG=C): see below.
+e2e (RTL, CHIP_PKG=C): not run locally (stopped for the orchestrator's GCE sweep). Needs E2E_MAX_CYCLES=4700000 (each bench is its own chip: the loopback is ~4.64M cycles, each ideal-source run ~3.6M); board_cells will SKIP (Coding.cells).
 
 ## Gaps
 
