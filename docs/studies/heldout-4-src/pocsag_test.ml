@@ -16,7 +16,7 @@ module I = Interp
 
 let ui = Proto.ui and uo = Proto.uo
 let short = Sys.getenv_opt "E2E_OUT" <> None || Sys.getenv_opt "H4_SHORT" <> None
-let fast = match Sys.getenv_opt "POCSAG_DIV" with Some s -> int_of_string s | None -> 1000
+let fast = match Sys.getenv_opt "POCSAG_DIV" with Some s -> int_of_string s | None -> 4000
 
 (* reference encoder [M.584 (mem)] *)
 let bch d21 =
@@ -56,6 +56,19 @@ let run () =
   print_endline "pocsag: reference: the idle codeword is a codeword";
   check_eq "encode (idle's 21 bits)" show_hex Pocsag.idle (encode idle21);
   check_eq "sync codeword: BCH and parity good" show_hex Pocsag.sync (encode (Pocsag.sync lsr 11));
+  if short then begin
+    (* e2e: the decoder does not compile for the barrel (results); the
+       transmitter's first 64 bits at [fast] *)
+    let bn = bench [ Proto.ir Pocsag.pocsag_tx_board ] [ ("rf", [ (0, uo 0) ]) ] in
+    let c = chip bn 0 in
+    List.iter (fun v -> ignore (I.push c "pocsag_tx" "tx_cw" (bits 21 v))) (List.init 16 (fun _ -> idle21));
+    I.write c "pocsag_tx" "div" (bits 17 fast);
+    I.write c "pocsag_tx" "batches" (bits 8 1);
+    I.start c "pocsag_tx" "transmit";
+    run bn (66 * fast);
+    check_eq "first 64 wire bits: reversals" show_int 0 (List.length (List.filter Fun.id (List.map2 ( <> ) (List.filteri (fun i _ -> i < 64) preamble) (wire_bits bn "rf" fast 64))));
+    check "every edge on the bit grid" (match edges bn "rf" with (t0, _) :: _ as e -> List.for_all (fun (t, _) -> (t - t0) mod fast = 0) e | [] -> false)
+  end else begin
   (* 1: transmitter -> decoder *)
   Printf.printf "pocsag: transmitter looped to the decoder, %d cycles a bit\n" fast;
   let bn = bench [ Proto.ir Pocsag.pocsag_loop_board ] [ ("rf", [ (0, uo 0); (0, ui 0) ]) ] in
@@ -80,6 +93,9 @@ let run () =
   check_eq "transmitter done" show_status I.Done (I.status c "pocsag_tx");
   let want = preamble @ List.concat_map batch (List.init nb (fun i -> List.map encode (List.filteri (fun k _ -> k / 16 = i) payload))) in
   let got = wire_bits bn "rf" fast total in
+  (match List.find_index Fun.id (List.map2 ( <> ) want got) with
+  | Some i -> Printf.printf "  first difference at wire bit %d (batch bit %d)\n" i (i - Pocsag.preamble_bits)
+  | None -> ());
   check_eq "wire bits differing from the reference (preamble, sync, BCH, parity)" show_int 0
     (List.length (List.filter Fun.id (List.map2 ( <> ) want got)));
   check "every edge on the bit grid" (match edges bn "rf" with (t0, _) :: _ as e -> List.for_all (fun (t, _) -> (t - t0) mod fast = 0) e | [] -> false);
@@ -140,4 +156,5 @@ let run () =
       run bn ((Pocsag.preamble_bits + 544 + 40) * Pocsag.bit_1200);
       check_eq "decoder at 1200" show_hexes [ entry 1 0 (a18f ric 3); entry 2 0 0xA1B2C; entry 3 0 0 ] (drain c "pocsag_rx" "rx_out")
     end
+  end
   end

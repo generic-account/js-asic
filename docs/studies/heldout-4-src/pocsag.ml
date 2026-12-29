@@ -41,30 +41,33 @@ let gpoly = 0x769 (* x^10 + x^9 + x^8 + x^6 + x^5 + x^3 + 1 [M.584 (mem)] *)
 let bit_1200 = 50_000
 let bit_512 = 117_187
 let preamble_bits = 576 (* at least [M.584 (mem)] *)
+let min_div = (match Sys.getenv_opt "POCSAG_MIN" with Some s -> int_of_string s | None -> 4000) (* the shortest bit time the build checks *)
 
 (* ---------------- transmitter ---------------- *)
 
 let%pin pg_out = output
 let%param div = bits 17 (* bit time, cycles *)
 let%param batches = bits 8
-let tx_line = line ~tx:pg_out ~idle:low (Timing.period (cycles_of ~min:(cycles 400) div))
+let tx_line = line ~tx:pg_out ~idle:low (Timing.period (cycles_of ~min:(cycles min_div) div))
 
 (* per codeword: flag @ 20 bits (the idle codeword is its own 21 bits) *)
-let%from_host tx_cw = bits 21 ~depth:16
-let%var nb = bits 8
+let%from_host tx_cw = bits 21 ~depth:32
 
 let codeword = crc ~width:1 ~poly:1 [ crc ~width:10 ~poly:(gpoly land 0x3FF) [ stream tx_cw ] ]
 
-type tst = Pre | Batch
+let max_batches = 2 (* 4 is 1254 program words, over the 1024-word SRAM *)
+
+(* One send: a run between two sends on the barrel is late at any bit
+   time (results, gap: junction), so the preamble and up to
+   [max_batches] batches are one frame, each batch after the first
+   behind an in-frame test of [batches] *)
+let batch_items = reserved (of_int ~width:32 sync) :: List.init 16 (fun _ -> codeword)
 
 let%transaction transmit =
-  [ nb := batches;
-    machine Pre (function
-      | Pre -> [ send tx_line (List.init (preamble_bits / 16) (fun _ -> reserved (of_int ~width:16 0xAAAA))); goto Batch ]
-      | Batch ->
-          [ send tx_line (reserved (of_int ~width:32 sync) :: List.init 16 (fun _ -> codeword));
-            nb := nb -:. 1;
-            branch (nb <>:. 0) [ goto Batch ] ]) ]
+  [ send tx_line
+      (List.init (preamble_bits / 16) (fun _ -> reserved (of_int ~width:16 0xAAAA))
+      @ batch_items
+      @ List.init (max_batches - 1) (fun i -> branch (batches >=:. i + 2) batch_items)) ]
 
 let%process pocsag_tx = [ transmit ]
 let%program pocsag_tx_board = chip [ place pocsag_tx [ pg_out => uo 0 ] ]
@@ -73,7 +76,7 @@ let%program pocsag_tx_board = chip [ place pocsag_tx [ pg_out => uo 0 ] ]
 
 let%pin pg_in = input
 let%param addr = bits 21 (* the pager's address (RIC) *)
-let rx_line = line ~rx:pg_in (Timing.period (cycles_of ~min:(cycles 400) div))
+let rx_line = line ~rx:pg_in (Timing.period (cycles_of ~min:(cycles min_div) div))
 
 (* kind(2) @ status(2) @ data(20): kind 1 our address (data: the 18
    address bits @ the function bits), 2 a message codeword (its 20 bits),
@@ -89,7 +92,7 @@ let single_syndromes =
   List.init 31 (fun j -> rem (1 lsl j))
 
 let%table syn_t = table ~width:10 single_syndromes
-let%var j = bits 5
+let%var j = bits 5 and pos = bits 5 and mask = bits 32
 
 let out kind data = push rx_out (of_int ~width:2 kind @: st @: data)
 let end_msg = branch inmsg [ inmsg := gnd; out 3 (zero 20) ]
@@ -120,7 +123,8 @@ let%transaction decode =
             branch (s.:[30, 21] <>:. 0)
               [ fixed := gnd;
                 loop ~index:j (of_int ~width:5 31)
-                  [ branch (s.:[30, 21] ==: syn_t.%(j)) [ cw := cw ^: log_shift sll (of_int ~width:32 2) j; fixed := vdd ] ];
+                  [ branch (s.:[30, 21] ==: syn_t.%(j)) [ pos := j; fixed := vdd ] ];
+                branch fixed [ mask := log_shift sll (of_int ~width:32 2) pos; cw := cw ^: mask ];
                 (* a single error flips the parity too *)
                 st := mux2 (fixed &: (par.:(1) ^: par.:(0))) (of_int ~width:2 1) (of_int ~width:2 2) ]
               ~else_:[ branch (par.:(1) ^: par.:(0)) [ st := of_int ~width:2 1 (* the parity bit *) ] ];
@@ -133,7 +137,9 @@ let%transaction decode =
                           [ branch inmsg [ out 2 cw.:[30, 11] ] ]
                           ~else_:
                             [ end_msg;
-                              branch ((cw.:[30, 13] ==: addr.:[20, 3]) &: (k.:[3, 1] ==: addr.:[2, 0])) [ inmsg := vdd; out 1 cw.:[30, 11] ] ] ] ];
+                              fixed := cw.:[30, 15] ==: addr.:[20, 5];
+                              fixed := fixed &: (cw.:[14, 13] ==: addr.:[4, 3]);
+                              branch (fixed &: (k.:[3, 1] ==: addr.:[2, 0])) [ inmsg := vdd; out 1 cw.:[30, 11] ] ] ] ];
             k := k +:. 1;
             branch (k ==:. 0) [ goto Sync ];
             goto Word ]

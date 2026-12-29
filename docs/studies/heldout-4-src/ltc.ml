@@ -92,7 +92,19 @@ let%program ltc_read_board = chip [ place ltc_reader [ ltc_in => ui 0 ] ]
 
 (* At 1x, 30 fps, from the host's frames (bits 0..63, bit 27 set here). *)
 let%pin ltc_out = output
-let gen_line = line ~tx:ltc_out ~idle:low ~bit_order:Lsb_first ~coding:Coding.biphase_mark (Timing.period (cycles bit_1x))
+(* Direct form: [~coding:Coding.biphase_mark] on a [bit_1x] period line
+   and [send gen_line [ field d; reserved (of_int ~width:16 sync) ]]; it
+   runs on the interpreter (an earlier version of this file passed the
+   loop bench with it) but the barrel has no lowering for cell codings
+   (Coding.cells), and a refused process stops the whole module from
+   building for the barrel checker. Workaround: NRZI on half-bit cells, a
+   bit b as the cells [0; not b] (a 0 cell changes the level), each data
+   bit a 2-bit field. *)
+let gen_line = line ~tx:ltc_out ~idle:low ~bit_order:Lsb_first ~coding:Nrzi (Timing.period (cycles (bit_1x / 2)))
+let cells_of_byte v = List.fold_left (fun acc k -> acc lor ((1 - ((v lsr k) land 1)) lsl ((2 * k) + 1))) 0 (List.init 8 Fun.id)
+let%table cells_t = table ~width:16 (List.init 256 cells_of_byte) (* a byte's 16 cells, LSB first: 0, not b *)
+let cw = Array.init 8 (fun k -> Declare.var (Printf.sprintf "cw%d" k) (bits 16))
+let sync_cells = List.fold_left (fun acc k -> acc lor ((1 - ((sync lsr k) land 1)) lsl ((2 * k) + 1))) 0 (List.init 16 Fun.id)
 let%from_host tc = bits 64 ~depth:4
 let%var d = bits 64 and x = bits 32
 
@@ -107,7 +119,9 @@ let%transaction generate =
         x := zero 28 @: (x.:[7, 4] ^: x.:[3, 0]);
         x := zero 30 @: (x.:[3, 2] ^: x.:[1, 0]);
         d := d.:[63, 28] @: ~:(x.:(1) ^: x.:(0)) @: d.:[26, 0];
-        send gen_line [ field d; reserved (of_int ~width:16 sync) ] ] ]
+        (* the 128 cells of the 64 data bits, a byte at a time by a table *)
+        seq (List.init 8 (fun k -> cw.(k) := cells_t.%(d.:[(8 * k) + 7, 8 * k])));
+        send gen_line (Array.to_list (Array.map field cw) @ [ reserved (of_int ~width:32 sync_cells) ]) ] ]
 
 let%process ltc_generator = [ generate ]
 

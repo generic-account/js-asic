@@ -93,11 +93,11 @@ let run () =
     print_endline "ltc: generator looped to the reader, 1x 30 fps";
     let bn = bench [ Proto.ir Ltc.ltc_loop_board ] [ ("ltc", [ (0, uo 0); (0, ui 0) ]) ] in
     let c = chip bn 0 in
-    let tcs = [ tc_bits 10 59 59 28; tc_bits 10 59 59 29; tc_bits ~ub:0x5 11 0 0 0 ] in
+    let tcs = [ tc_bits 10 59 59 28; tc_bits 10 59 59 29; tc_bits ~ub:0x5 11 0 0 0; tc_bits 11 0 0 1 ] in
     List.iter (fun d -> ignore (I.push c "ltc_generator" "tc" (Hardcaml.Bits.of_int ~width:64 d))) tcs;
     I.start c "ltc_reader" "read_ltc";
     I.start c "ltc_generator" "generate";
-    run bn ((3 * 80 * bit) + 5000);
+    run bn ((4 * 80 * bit) + 5000);
     let e = List.map fst (edges bn "ltc") in
     (* reference decode of the wire: intervals of half and whole bits *)
     let rec ivals = function a :: (b :: _ as r) -> (b - a) :: ivals r | _ -> [] in
@@ -106,14 +106,14 @@ let run () =
     let rec dec acc = function d :: r when d = bit -> dec (false :: acc) r | d :: d' :: r when d = bit / 2 && d' = bit / 2 -> dec (true :: acc) r | _ -> List.rev acc in
     let wire = dec [] iv in
     let want = List.concat_map (fun d -> frame80 (with_polarity d)) tcs in
-    (* the first edge is bit 0's start; the last bit's end has no edge, so the wire decodes 239 of 240 *)
+    (* the first edge is bit 0's start; the last bit's end has no edge, so the wire decodes 319 of 320 *)
     let n = List.length wire in
     check_eq "wire bits (biphase mark, sync word, bit 27)" show_int 0
       (List.length (List.filteri (fun i b -> i < n && b <> List.nth want i) wire));
-    check "decoded at least 239 bits" (n >= 239);
+    check "decoded at least 319 bits" (n >= 319);
     List.iteri (fun j d -> check_eq (Printf.sprintf "frame %d: zeros in 80 bits even" j) show_int 0 ((80 - popcount d - popcount Ltc.sync) mod 2)) (List.map with_polarity tcs);
-    (* frames 2 and 3: each follows a sync word; frame 3's sync word is the last *)
-    check_eq "frames read" show_hexes (List.map with_polarity (List.tl tcs)) (frames c);
+    (* frames 2 and 3: each follows a sync word (a frame is complete at the next frame's first edge) *)
+    check_eq "frames read" show_hexes (List.map with_polarity [ List.nth tcs 1; List.nth tcs 2 ]) (frames c);
     check_eq "info: forward, 25000 cycles a bit" show_ints [ bit; bit ] (List.map (fun v -> v land 0x3FFFF) (infos c))
   end;
   let tcs = [ tc_bits 1 2 3 4; tc_bits 1 2 3 5 ] in
