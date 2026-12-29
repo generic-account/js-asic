@@ -173,7 +173,8 @@ let step w th =
               let p_in = match f with SET -> (match B.cc_of (aux land 7) with P | NP -> true | _ -> false) | _ -> false in
               Bc.alu s f rd ra bv aux;
               (* CMP CMPC TST write no register *)
-              if rd = 7 && not (List.mem f [ B.CMP; CMPC; TST ]) then th.r7_known <- not (p_in && not th.p_known);
+              (* INS reads rd: an unknown r7 stays unknown *)
+              if rd = 7 && not (List.mem f [ B.CMP; CMPC; TST ]) then th.r7_known <- (not (p_in && not th.p_known)) && (f <> INS || th.r7_known);
               if f = PAR then ();
               go ()
           | Ldi { rd; imm } -> setr rd imm ~known:true; go ()
