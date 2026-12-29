@@ -129,7 +129,9 @@ let step s ~events =
         let d = draw s in
         if nowait && d mod 8 = 0 then (s.r.(rd) <- 0; s.p <- true) else (s.r.(rd) <- (d lsr 3) land m16; s.p <- false);
         ev s "pop%d%s" ch (if pair then "p" else "")
-    | Chk { ch } -> s.z <- draw s mod 2 = 0; ev s "chk%d" ch
+    | Chk { ch; sub } ->
+        s.z <- draw s mod 2 = 0;
+        ev s "%s%d" (match sub with Check -> "chk" | Mark -> "mark" | Commit -> "commit" | Rewind -> "rewind") ch
     | Out { p; r; n; f; msb } ->
         let k = count s n in
         (* the word as it goes out (wire order), and what it carries *)

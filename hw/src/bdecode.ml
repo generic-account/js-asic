@@ -503,7 +503,7 @@ module Asm = struct
   let stx rd ra off = k (B.Stx { rd; ra; off })
   let push ch rd = k (B.Push { ch; rd; pair = false })
   let pop ?(nowait = false) rd ch = k (B.Pop { rd; ch; pair = false; nowait })
-  let chk ch = k (B.Chk { ch })
+  let chk ?(sub = B.Check) ch = k (B.Chk { ch; sub })
 
   (* ports *)
   let out ?(f = B.tx_flags) ?(msb = false) ?nr p r n =

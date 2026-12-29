@@ -68,8 +68,18 @@ type t =
    cascade  cond: tick select 3 counts the next entry's wraps (F4)
    hsnap    host SPI: a multi-byte read is snapshotted at its first byte (R5)
    netf     cond: the nets carry a filtered entry's filtered level f, not
-            its LUT output L (F10, with cond_filters) *)
-let hw_tokens = [ "yield"; "cascade"; "hsnap"; "netf" ]
+            its LUT output L (F10, with cond_filters)
+   Tier 2, channels (bchan.ml, bisa.ml version 6; package C only, owner
+   decision 2026-12-29):
+   cursor   channels 0 and 1: a take cursor; CHK's MARK / COMMIT / REWIND
+            (take / rewind, stream ~keep / commit, peek) (F6)
+   bytes    every channel: the bytes bit (size high bit 7), a ring of
+            bytes, two to a data SRAM word; 1P packages (the macro's bit
+            mask through data1p) (F7)
+   thresh   channels 2 and 3: a room threshold (host 0x3140 + 2j), its
+            flag count < thr an event source (20 + j) and a cond source
+            (40 + j) (F5) *)
+let hw_tokens = [ "yield"; "cascade"; "hsnap"; "netf"; "cursor"; "bytes"; "thresh" ]
 
 let has p tok = List.mem tok p.hw
 
@@ -116,11 +126,12 @@ let a = mux_pkg "A" ~threads:8 ~ports:10
 let a8 = mux_pkg "A8" ~threads:8 ~ports:8
 let b = mux_pkg "B" ~threads:6 ~ports:6
 let b8 = mux_pkg "B8" ~threads:6 ~ports:8
-(* C: Tier 2 (freeze.md); F8 + F9, port 1's lookahead: token +ahead on
-   the uio class (tport.ml section 10) *)
+(* C: Tier 1 + Tier 2 (freeze.md): F8 + F9, port 1's lookahead: token
+   +ahead on the uio class (tport.ml section 10); the channel tokens
+   cursor / bytes / thresh (F5-F7) *)
 let c =
   let p = mux_pkg "C" ~threads:4 ~ports:6 in
-  { p with feat = List.map (fun (k, t) -> if k = Uio then (k, t @ [ "+ahead" ]) else (k, t)) p.feat }
+  { p with feat = List.map (fun (k, t) -> if k = Uio then (k, t @ [ "+ahead" ]) else (k, t)) p.feat; hw = p.hw @ [ "cursor"; "bytes"; "thresh" ] }
 ;;
 let all = [ default; a; a8; b; b8; c ]
 
@@ -140,6 +151,7 @@ let check p =
   if p.mux && List.hd p.classes <> Lead then bad "port 0 is the lead";
   List.iter (fun t -> if not (List.mem t hw_tokens) then bad "hw token %s (%s)" t (String.concat ", " hw_tokens)) p.hw;
   if (has p "yield") && p.data_sram <> One_port then bad "yield is a 1P token";
+  if (has p "bytes") && p.data_sram <> One_port then bad "bytes is a 1P token (the 1P macro's bit mask, through data1p)";
   if p.on_entries < 1 || p.on_entries > 4 then bad "on_entries %d (1..4)" p.on_entries;
   if p.cond_stamps < 0 || p.cond_stamps > 4 || p.cond_filters < 0 || p.cond_filters > 4 then bad "cond stamps / filters 0..4";
   p
@@ -155,8 +167,29 @@ let find n =
   | None -> invalid_arg (Printf.sprintf "CHIP_PKG=%s: no such package (%s)" n (String.concat ", " (List.map (fun p -> p.name) all)))
 
 (* the package of this process *)
+(* CHIP_HW="-tok +tok ..." edits the package's hw tokens (an area
+   measurement of one item, a GDS run without it); unset: the package's *)
+let edit_hw p =
+  match Sys.getenv_opt "CHIP_HW" with
+  | None | Some "" -> p
+  | Some s ->
+      let hw =
+        List.fold_left
+          (fun hw w ->
+            let n = String.length w in
+            if n < 2 then hw
+            else
+              let t = String.sub w 1 (n - 1) in
+              match w.[0] with
+              | '+' -> if List.mem t hw then hw else hw @ [ t ]
+              | '-' -> List.filter (fun x -> x <> t) hw
+              | _ -> invalid_arg ("CHIP_HW: " ^ w ^ " (+tok or -tok)"))
+          p.hw (String.split_on_char ' ' s)
+      in
+      { p with hw }
+
 let current =
-  check (match Sys.getenv_opt "CHIP_PKG" with None | Some "" -> default | Some n -> find n)
+  check (edit_hw (match Sys.getenv_opt "CHIP_PKG" with None | Some "" -> default | Some n -> find n))
 
 let is_default = current == default || current.name = "default"
 

@@ -146,6 +146,9 @@ let src_key env src =
   | S_pin_low p -> Printf.sprintf "pinlow%d" (pin_id env p)
   | S_data c -> Printf.sprintf "data:%d" (chan_id env c)
   | S_room c -> Printf.sprintf "room:%d" (chan_id env c)
+  (* Bisa 6's thresholds (has_room ~words:k): the certificate does not
+     name their channels yet, so a program with one is not validated *)
+  | S_thr j -> unsup "event source %d (threshold %d: has_room ~words, the thresh token)" src j
   | _ -> unsup "event source %d" src
 
 let is_port_event src = match B.decode_src src with S_event _ -> true | _ -> false
@@ -400,11 +403,16 @@ let step_op env st : (st, fin) Either.t list =
             let st = { st with cph = IM.add c (empty, n - (if pair then 2 else 1)) st.cph } in
             ok (if empty then none st else take st)
         | _ -> [ Either.Left (take (phase (emit st (E.Avail (c, true))) false)); Either.Left (none (phase (emit st (E.Avail (c, false))) true)) ])
-  | Chk { ch } ->
+  | Chk { ch; sub = _ } ->
+      (* every sub-op sets CHK's flags (Bisa_sem.chk_flags). MARK, COMMIT
+         and REWIND move the channel's take cursor (Bisa 6): at this
+         level a POP is a take whether or not a cursor is set (as
+         Irsem's stream), and a REWIND's words come again as new host
+         inputs on both sides, so they have no event *)
       let c = env.chan_of (chan_id env ch) in
       let d, st = sample st (Printf.sprintf "data:%d" c.chan_id) in
       let r, st = sample st (Printf.sprintf "room:%d" c.chan_id) in
-      ok { st with fl = { st.fl with z = S.bnot d; c = r } }
+      ok { st with fl = Isa_sem.Sem.chk_flags st.fl ~data:d ~room:r }
   | Out { p; r; f; _ } when f.seg ->
       (* a segment (pulse lines): a level (tx: driven, keep: high) for r
          counts of the port's tick; an item *)

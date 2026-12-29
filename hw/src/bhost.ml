@@ -18,7 +18,9 @@
    it loads; 10: the 1P host's [host_gap] is 8 (data1p's proven read
    bound), with chip token yield no slot entry is kept empty, and with
    hsnap a 16-bit value read low byte then high in one frame is untorn
-   (section 2)). The
+   (section 2); 11: a chan's bytes bit and room threshold, the package
+   tokens bytes and thresh (Bisa 6, bchan.ml): [chan] with two more
+   fields, written only when either is set). The
    owner of both: this file. Writers:
    compile/barrel_image.ml (jsc -target barrel-a -emit DIR). Readers: the
    e2e harness (e2e/), a board-side host driver.
@@ -37,7 +39,11 @@
                  first), host FIFOs (chip channel, width, direction), and
                  its port binding (the thread's line k -> its chip ports;
                  the code names chip ports itself, one port per pin)
-     chans       the chip channels' rings: (channel, SRAM base, size)
+     chans       the chip channels' rings: (channel, SRAM base, size; version
+                 10: the bytes bit, written as size bit 15 (bchan size high
+                 bit 7: a ring of bytes, two a word), and the room
+                 threshold thr, 0 for none (channels 2, 3 with the thresh
+                 token: Hostmap.chan_thr_base + 2 (ch - 2)))
      polys       the CRC table: entries 0..3, (width, poly MSB-aligned in
                  32 bits: the IR's poly << (32 - width), the CRC op's form)
      conds       the condition unit's entries (bchip.ml, cond.ml section
@@ -98,7 +104,8 @@
      id <b0>,<b1>,...                 (version 9: the chip ID, section 2)
      pinmux <port> <pin>              (version 8)
      boot <pc>
-     chan <ch> <base> <size>
+     chan <ch> <base> <size> [<bytes 0|1> <thr>]   (version 11: the two
+                                      only when either is set)
      thread <tid> <instance> <process> <page> <slots>
      entry <tid> <transaction> <pc>
      first <tid> <transaction> <pre pc|-> <ready pc> <ready cycles>
@@ -221,7 +228,7 @@
    - copies (Ir.copy): bchip has no copy path. *)
 
 let pkg = Chip_pkg.Pkg.current
-let version = 10
+let version = 11
 
 (* section 2, the chip ID (version 9): what bchip's read-only ID register
    answers at [id_addr] + k, byte k: the package (Chip_pkg.Pkg.id), then
@@ -257,7 +264,7 @@ type thread = {
   ports : (int * int list) list; (* thread port k -> chip ports *)
 }
 
-type chan = { ch : int; base : int; size : int }
+type chan = { ch : int; base : int; size : int; bytes : bool; thr : int (* version 11; thr 0: none *) }
 
 type image = {
   board : string;
@@ -315,7 +322,11 @@ let to_string img =
   pr "id %s\n" (String.concat "," (List.map string_of_int img.chip_id));
   List.iter (fun (p, q) -> pr "pinmux %d %d\n" p q) img.pinmux;
   Option.iter (fun pc -> pr "boot %d\n" pc) img.boot;
-  List.iter (fun c -> pr "chan %d %d %d\n" c.ch c.base c.size) img.chans;
+  List.iter
+    (fun c ->
+      if c.bytes || c.thr <> 0 then pr "chan %d %d %d %d %d\n" c.ch c.base c.size (if c.bytes then 1 else 0) c.thr
+      else pr "chan %d %d %d\n" c.ch c.base c.size)
+    img.chans;
   List.iter
     (fun t ->
       pr "thread %d %s %s %d %d\n" t.tid t.inst t.process t.page t.t_slots;
@@ -358,7 +369,9 @@ let of_string s =
         | [ "pkg"; n ] ->
             if n <> pkg.name then failwith (Printf.sprintf "Bhost.of_string: an image for package %s; this chip is %s (CHIP_PKG)" n pkg.name)
         | [ "pinmux"; p; q ] -> pinmux := (int_of_string p, int_of_string q) :: !pinmux
-        | [ "chan"; c; b; z ] -> chans := { ch = int_of_string c; base = int_of_string b; size = int_of_string z } :: !chans
+        | [ "chan"; c; b; z ] -> chans := { ch = int_of_string c; base = int_of_string b; size = int_of_string z; bytes = false; thr = 0 } :: !chans
+        | [ "chan"; c; b; z; by; t ] ->
+            chans := { ch = int_of_string c; base = int_of_string b; size = int_of_string z; bytes = by = "1"; thr = int_of_string t } :: !chans
         | [ "thread"; t; inst; process; page; sl ] ->
             threads := !threads @ [ { tid = int_of_string t; inst; process; page = int_of_string page; t_slots = int_of_string sl; entries = []; firsts = []; regs = []; fifos = []; ports = [] } ]
         | [ "entry"; t; n; pc ] -> upd (int_of_string t) (fun x -> { x with entries = x.entries @ [ (n, int_of_string pc) ] })
@@ -453,7 +466,13 @@ let load_ops img =
         |> List.map (function (a, _) :: _ as ws -> Write (data_base + (2 * a), List.concat_map (fun (_, w) -> le16 w) ws) | [] -> assert false))
       img.data
   in
-  let chans = List.map (fun c -> Write (chan_addr c.ch, le16 c.base @ le16 c.size)) img.chans in
+  let chans =
+    List.concat_map
+      (fun c ->
+        Write (chan_addr c.ch, le16 c.base @ le16 (c.size lor if c.bytes then 0x8000 else 0))
+        :: (if c.thr <> 0 then [ Write (M.chan_thr_base + (2 * (c.ch - Bisa.thr_first)), le16 c.thr) ] else []))
+      img.chans
+  in
   let polys = List.mapi (fun k (_, p) -> Write (poly_addr k, le32 p)) img.polys in
   let pages = List.map (fun t -> Write (page_addr t.tid, [ t.page ])) img.threads in
   let conds =

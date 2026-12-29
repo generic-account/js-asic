@@ -28,7 +28,12 @@
    from the code (barrel_image.ml [free_cycle]). Under that contract a
    pending write goes within 8 cycles and a read is buffered within
    [read_bound] (data1p_props.ml 9, 10). With yield t_req is late (it
-   follows the channels' t_ok), and so are service and push. *)
+   follows the channels' t_ok), and so are service and push.
+   With [bm] (the bytes token, bchan.ml's byte rings) a write has a bit
+   mask ([bm], 1: written; the macro's BM pins): the threads' [t_bm], a
+   host push's [ch_bm] (its ring byte's lane, from bchan in the push's
+   cycle), a host data word all ones; the buffer's snoop writes the same
+   bits. Without it the mask is all ones and nothing reads the inputs. *)
 open! Base
 open Hardcaml
 open Signal
@@ -44,6 +49,7 @@ let read_bound = 10
 module Make (P : sig
     val aw : int (* word address bits *)
     val dw : int (* word bits *)
+    val bm : bool (* write bit masks (bytes token) *)
   end) =
 struct
   open P
@@ -57,6 +63,7 @@ struct
       ; t_ren : 'a
       ; t_wen : 'a
       ; t_din : 'a [@bits dw]
+      ; t_bm : 'a [@bits dw] (* bm: the threads' write mask *)
       ; h_wr : 'a (* a host word write: latch it *)
       ; h_push : 'a (* with h_wr: it is a channel push *)
       ; h_waddr : 'a [@bits aw] (* with h_wr, not a push: its word *)
@@ -66,6 +73,7 @@ struct
       ; ra : 'a [@bits aw] (* ... at this word *)
       ; ch_addr : 'a [@bits aw] (* bchan's h_addr: the ring word of the host push in [push]'s cycle *)
       ; ch_ok : 'a (* bchan's h_ok *)
+      ; ch_bm : 'a [@bits dw] (* bm: the host push's mask in [push]'s cycle *)
       ; dout : 'a [@bits dw] (* the SRAM's output (registered read, held) *)
       }
     [@@deriving hardcaml]
@@ -77,6 +85,7 @@ struct
       ; ren : 'a
       ; wen : 'a
       ; din : 'a [@bits dw]
+      ; bm : 'a [@bits dw] (* the write's bit mask (all ones without [bm]) *)
       ; service : 'a (* the pending host write goes now *)
       ; push : 'a (* ... and is a channel push: bchan's h_push *)
       ; pend : 'a (* a host write is pending *)
@@ -115,7 +124,14 @@ struct
     qa <== r ~enable:fetch i.ra;
     qf <== r fetch;
     qv <== r (~:fetch &: (qv |: qf));
-    q <== r (mux2 snoop din (mux2 qf i.dout q));
-    { addr; ren; wen; din; service; push = service &: w_push; pend; q; qa; qv; qf; hit; wp = w_push; wa = w_addr; wd = w_data }
+    let bm =
+      if P.bm then mux2 i.t_req i.t_bm (mux2 w_push i.ch_bm (ones dw)) else ones dw
+    in
+    (if P.bm
+     then (
+       let old = mux2 qf i.dout q in
+       q <== r (mux2 snoop ((din &: bm) |: (old &: ~:bm)) old))
+     else q <== r (mux2 snoop din (mux2 qf i.dout q)));
+    { addr; ren; wen; din; bm; service; push = service &: w_push; pend; q; qa; qv; qf; hit; wp = w_push; wa = w_addr; wd = w_data }
   ;;
 end

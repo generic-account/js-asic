@@ -20,12 +20,13 @@
    page (LD/ST [page*16 + imm]), 4 ~on entries.
 
    Event sources (7 bits: kind 6:5, index 4:0), as one thread sees them:
-   | 0..19    | port p's txr (an item is accepted)       | 24..31   | channel c has data |
+   | 0..19    | port p's txr (an item is accepted)       | 24..31   | channel c has data [3] |
    | 32..51   | port p's rxv (a result is held)          | 56..63   | channel c has room |
    | 64..83   | port p's event (a sticky flag is set)    | 88 T reached [2], 89 always, 95 never |
    | 84..87   | cond entry 0..3 fired [1]                | 116..119 | cond entry 4..7 fired [1] |
    | 96..115  | pin p is low (its synchronised level)    | 120..127 | cond entry k's level [1] |
-   Free: 20..23 (kind 0 index 20-23: no such ports), 52..55, 90..94.
+   | 20..21   | channel 2 + j's room threshold [4]       |          |                         |
+   Free: 22..23 (kind 0 index 22-23: no such ports), 52..55, 90..94.
    [1] the chip-wide condition unit (hw/src/cond.ml, the spec of record;
    bchip.ml wires it): 8 entries of glue logic over the synchronised pins,
    the 8 soft flags and each other's outputs. level k = entry k's out
@@ -39,6 +40,13 @@
    A port's sticky flags (tport.ml): under, over, mis, lost and late (the
    AT guard below); the port event (64 + p), IN's P flag and PSTAT see all
    five.
+   [3] the thread's view: on a channel in take mode (section 3, CHK) the
+   words after the take cursor; else count > 0.
+   [4] version 6, the chip's thresh token (hw/pkg/pkg.ml; bchan.ml, the
+   spec of record): channel 2 + j's count < thr_j, thr_j host-written
+   (Hostmap.chan_thr_base + 2j; the image builder writes depth - words
+   + 1 entries for [has_room ~words]); 0 without the token. Also cond
+   sources 40 + j (cond.ml).
 
    Pseudo-ports 24..31: cond entry k = port - 24 (the P format's port
    field; no tport). The port ops on them:
@@ -148,8 +156,35 @@
    imm]; STX rd, [ra + imm] (10-bit word addresses). Channels: PUSH ch, rd
    (blocks while full); POP rd, ch (blocks while empty; imm1 nowait: rd :=
    0 and P := 1 if empty, else P := 0; imm0 pair: the word holds two bytes,
-   low first: a hint, the same in hardware); CHK ch: Z := empty, C := has
-   room.
+   low first: a hint, the same in hardware); CHK ch: Z := empty (the
+   thread's view, [3]), C := has room, before the op.
+   Channel cursor (version 6; the chip's cursor token: channels 0 and 1;
+   bchan.ml the spec of record). CHK's imm 1:0 is a sub-op [chk_sub]:
+   0 CHK, 1 MARK, 2 COMMIT, 3 REWIND (imm 15:2 ignored); each sets the
+   flags as CHK, then, on a channel with a cursor:
+   - MARK: take mode on, cursor := head (nothing taken);
+   - in take mode a thread POP (POP?, OUTC) reads the word at the cursor
+     and moves the cursor, not the head: the word stays in the ring
+     (room counts from the head; the host cannot pop it: a host pop of a
+     channel in take mode, or in MARK's cycle, is refused); the thread's
+     has data ([3], CHK's Z, POP's block / P) counts the words after the
+     cursor;
+   - COMMIT: in take mode, head := cursor (the taken words go), take
+     mode off; else nothing;
+   - REWIND: take mode off, cursor := head (the taken words are there
+     again, in order).
+   A write of base, size or the channel's reset register ends take mode.
+   On a channel without a cursor the three are CHK. So take / rewind is
+   MARK, POPs, then COMMIT (sent) or REWIND (cut); peek i is MARK, i + 1
+   POPs, REWIND (the last POP's word).
+   Byte rings (version 6; the bytes token, 1P packages): a channel whose
+   bytes bit is set (host size high, bit 7) holds bytes, two to a data
+   SRAM word (the even one low): head, tail and count count bytes, the
+   ring holds 2 * size. A thread POP (OUTC) of it gets the byte (the
+   word's high bits 0), a PUSH (INC) puts rd's low byte (through the
+   SRAM's bit mask); the host window's even byte reads the head byte, the
+   odd one 0 (and pops one byte), a write pushes the even byte. So the
+   host's words of an 8-bit FIFO are unchanged, and so is the code.
    Ports (P): section 2.
    Time: TIME rd; SETT ra (T := ra); ADDT b (R/I; T := base + b, base (rd
    field) 0 T, 1 now); RDP rd, p (rd := pin p's synchronised level); EVT
@@ -168,7 +203,7 @@
 
 (* Interface version (docs/flow.md): bump with any encoding change; the
    image (hw/src/bhost.ml) holds words of this encoding. *)
-let version = 5
+let version = 6
 (* 2: undefined opcodes FAIL #255 (reserved); PSTAT bit 7 late; T reached
    sticky; AT guarded (flag late). 3: the condition unit (sources 84-87,
    116-127, pseudo-ports 24-31, CIN; cond counters' tick select), SFLG gone
@@ -176,7 +211,11 @@ let version = 5
    hunt pattern under the port's mode hs): a RAW for B / C's hazards and
    the compiler's liveness; no encoding change. Round 4: ISA B deleted
    (never built), A unchanged, so no bump. 5: AT's exact window starts at
-   T - w = 5 (4 is late: rev-tport 5); no encoding change *)
+   T - w = 5 (4 is late: rev-tport 5); no encoding change. 6 (the package
+   tokens cursor, bytes, thresh; package C): CHK's sub-ops MARK, COMMIT,
+   REWIND (imm 1:0; 0 is CHK, the only encoding before), the take mode
+   of POP / OUTC, byte rings, sources 20..21 (room thresholds); a chip
+   without the tokens runs every version-5 word as before *)
 
 (* ---------------- Ops ---------------- *)
 
@@ -197,6 +236,12 @@ let no_flags = { tx = false; keep = false; last = false; rep = false; seg = fals
 let tx_flags = { no_flags with tx = true }
 let rx_flags = { no_flags with keep = true }
 
+(* CHK's sub-op (imm 1:0; section 3, "Channel cursor") *)
+type chk_sub = Check | Mark | Commit | Rewind
+
+let chk_sub_code = function Check -> 0 | Mark -> 1 | Commit -> 2 | Rewind -> 3
+let chk_sub_of k = match k land 3 with 0 -> Check | 1 -> Mark | 2 -> Commit | _ -> Rewind
+
 (* how IN returns the port's word *)
 type align = Lsb | Msb | Raw
 
@@ -213,7 +258,7 @@ type op =
   | Stx of { rd : reg; ra : reg; off : int }
   | Push of { ch : int; rd : reg; pair : bool }
   | Pop of { rd : reg; ch : int; pair : bool; nowait : bool }
-  | Chk of { ch : int }
+  | Chk of { ch : int; sub : chk_sub }
   | Out of { p : int; r : reg; n : count; f : pf; msb : bool }
   | At of { p : int }
   | In of { r : reg; p : int; n : count; al : align }
@@ -247,6 +292,10 @@ let src_chan c k = (32 * k) + 24 + c (* k: 0 has data, 1 has room *)
 let src_pin_low p = 96 + p
 let src_level k = 120 + k (* cond entry k's out *)
 let src_fired k = if k < 4 then 84 + k else 112 + k (* cond entry k's sticky rise *)
+let src_thr j = 20 + j (* channel thr_first + j's room threshold (thresh token) *)
+let thr_first = 2 (* the threshold channels: thr_first, thr_first + 1 *)
+let thr_channels = 2
+let cursor_channels = 2 (* the cursor channels: 0, 1 (cursor token) *)
 let src_t = 88
 let src_always = 89
 let src_none = 95
@@ -258,6 +307,7 @@ type source =
   | S_event of int
   | S_data of int (* channel *)
   | S_room of int
+  | S_thr of int (* threshold j: channel thr_first + j *)
   | S_pin_low of int (* port *)
   | S_level of int (* cond entry *)
   | S_fired of int
@@ -275,6 +325,7 @@ let decode_src s =
   else if s >= 84 && s < 88 then S_fired (s - 84)
   else if s >= 116 && s < 120 then S_fired (s - 112)
   else if s >= 96 && s < 96 + 20 then S_pin_low (s - 96)
+  else if s >= src_thr 0 && s < src_thr thr_channels then S_thr (s - src_thr 0)
   else if k <= 2 && i >= 24 then (if k = 0 then S_data (i - 24) else if k = 1 then S_room (i - 24) else S_free)
   else if k <= 2 && i < 20 then (match k with 0 -> S_txr i | 1 -> S_rxv i | _ -> S_event i)
   else S_free
@@ -494,7 +545,7 @@ let encode_a (o : op) =
   | Stx { rd; ra; off } -> m_word op_stx rd ra 0 off
   | Push { ch; rd; pair } -> m_word op_push rd 0 ch (b2i pair lsl F.m_pair)
   | Pop { rd; ch; pair; nowait } -> m_word op_pop rd 0 ch ((b2i pair lsl F.m_pair) lor (b2i nowait lsl F.m_nowait))
-  | Chk { ch } -> m_word op_chk 0 0 ch 0
+  | Chk { ch; sub } -> m_word op_chk 0 0 ch (chk_sub_code sub)
   | Out { p; r; n; f; msb } ->
       let n, rs, nr = count_bits n in
       p_word op_out ~r ~port:p ~n ~pf:(pf_bits f) ~rs ~aux:((b2i nr lsl F.a_nr) lor (b2i msb lsl F.a_msb))
@@ -567,7 +618,7 @@ let decode_a w : op =
   else if op = op_stx then Stx { rd; ra; off = lo }
   else if op = op_push then Push { ch = rb; rd; pair = bit lo F.m_pair }
   else if op = op_pop then Pop { rd; ch = rb; pair = bit lo F.m_pair; nowait = bit lo F.m_nowait }
-  else if op = op_chk then Chk { ch = rb }
+  else if op = op_chk then Chk { ch = rb; sub = chk_sub_of lo }
   else if op = op_out then if bit aux F.a_at then At { p = port } else Out { p = port; r = rd; n = cnt; f = pf; msb = bit aux F.a_msb }
   else if op = op_in && is_cond_port port then Cin { r = rd; k = port - 24; cnt = (pf_of (get w F.pf)).keep }
   else if op = op_in then In { r = rd; p = port; n = cnt; al }
@@ -699,7 +750,7 @@ let show (o : op) =
   | Stx { rd; ra; off } -> p "STX r%d, [r%d+%d]" rd ra off
   | Push { ch; rd; pair } -> p "PUSH%s ch%d, r%d" (if pair then "2" else "") ch rd
   | Pop { rd; ch; pair; nowait } -> p "POP%s%s r%d, ch%d" (if pair then "2" else "") (if nowait then "?" else "") rd ch
-  | Chk { ch } -> p "CHK ch%d" ch
+  | Chk { ch; sub } -> p "%s ch%d" (match sub with Check -> "CHK" | Mark -> "MARK" | Commit -> "COMMIT" | Rewind -> "REWIND") ch
   | Out { p = pt; r; n; f; msb } -> p "OUT p%d, r%d, %s%s%s" pt r (sn n) (show_pf f) (if msb then " msb" else "")
   | At { p = pt } -> p "AT p%d" pt
   | In { r; p = pt; n; al } -> p "IN r%d, p%d, %s%s" r pt (sn n) (show_al al)

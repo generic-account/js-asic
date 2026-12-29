@@ -116,7 +116,10 @@ module Hz = struct
 
   (* changes port or channel state (seen from the cycle after W) *)
   let port_op (d : Signal.t Ctl.t) =
-    (d.p_op <>:. Bdecode.Pop.none) |: (d.ch_op ==:. Bdecode.Chop.push) |: (d.ch_op ==:. Bdecode.Chop.pop)
+    let x = (d.p_op <>:. Bdecode.Pop.none) |: (d.ch_op ==:. Bdecode.Chop.push) |: (d.ch_op ==:. Bdecode.Chop.pop) in
+    (* the cursor token: CHK's MARK / COMMIT / REWIND (imm 1:0) move a
+       channel's cursor or head *)
+    if Bchan.cursor then x |: ((d.ch_op ==:. Bdecode.Chop.chk) &: (select d.imm 1 0 <>:. 0)) else x
   ;;
 
   (* reads port or channel state in X *)
@@ -356,6 +359,7 @@ module I = struct
     ; ch_has_room : 'a [@bits Bchan.channels]
     ; ch_t_ok : 'a
     ; ch_t_addr : 'a [@bits 10]
+    ; ch_thr : 'a [@bits Bisa.thr_channels] (* thresh: the room thresholds' flags (Bisa.src_thr) *)
     }
   [@@deriving hardcaml]
 end
@@ -375,6 +379,7 @@ module O = struct
     ; ch_push : 'a
     ; ch_pop : 'a
     ; ch_sel : 'a [@bits 3]
+    ; ch_cur : 'a [@bits 2] (* cursor: CHK's sub-op in X (Bisa.chk_sub_code), with go; else 0 *)
     ; p_wr : 'a [@bits ports] (* the Tport bus, in W *)
     ; p_op : 'a [@bits 2]
     ; p_f : 'a [@bits Tport.f_width]
@@ -536,6 +541,7 @@ let create_probed (i : _ I.t) : _ O.t * probe =
       a.(Bisa.src_chan c 0) <- bit i.ch_has_data c;
       a.(Bisa.src_chan c 1) <- bit i.ch_has_room c
     done;
+    if Bchan.thresh then for j = 0 to Bisa.thr_channels - 1 do a.(Bisa.src_thr j) <- bit i.ch_thr j done;
     for k = 0 to cond_entries - 1 do
       a.(Bisa.src_level k) <- bit i.c_level k;
       a.(Bisa.src_fired k) <- bit i.c_fired k
@@ -1060,6 +1066,7 @@ let create_probed (i : _ I.t) : _ O.t * probe =
   ; ch_push = ch_push_x
   ; ch_pop = ch_pop_x
   ; ch_sel = c.ch
+  ; ch_cur = (if Bchan.cursor then mux2 (go &: is_ch Bdecode.Chop.chk) (select c.imm 1 0) (zero 2) else zero 2)
   ; p_wr
   ; p_op
   ; p_f

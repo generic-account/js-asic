@@ -260,6 +260,17 @@ type st = {
   mutable leads : (xfer * B.op * B.op) list;
   (* /r3-a *)
   unpaired : int list; (* channels whose streams move one word a pass (Barrel_model.unpaired_channels) *)
+  rw : channel list;
+      (* the cursor token (Barrel_caps.rewind): the instance's channels a
+         cut send streams from (Barrel_caps.rewind_chans). Each send of
+         one: MARK before, COMMIT at its end; REWIND on every cut (an ~on
+         handler, a send's ~else_ block, a lost arbitration). No other
+         path leaves a send between its MARK and COMMIT (a FAIL is a
+         statement, after the transfer); a host stop in the middle of one
+         leaves the cursor taking until the channel's next MARK *)
+  mutable thrs : (int * int) list;
+      (* the thresh token: local threshold j (Bisa.src_thr j) -> (chan_id,
+         thr: depth - words + 1 entries, in ring units) *)
   mutable drain_ins : B.op list; (* the INs drain_checked emits *)
   mutable boot : (int * pconf) list; (* each port's first configuration (the image's boot: idle levels before cycle 0) *)
   mutable co_pins : (int * int) list; (* clock-out: (the clock pin's chip pin, the data port driving it) *)
@@ -689,6 +700,24 @@ let chan_ix st (ch : channel) =
       st.chans <- st.chans @ [ ch.chan_id ];
       List.length st.chans - 1
 
+(* the cursor token's ops (st.rw): REWIND of each, MARK / COMMIT of a send's *)
+let rewinds st = List.iter (fun ch -> emit st (Chk { ch = chan_ix st ch; sub = Rewind })) st.rw
+(* the thresh token: [has_room ~words:k]'s threshold j (st.thrs, at most
+   Bisa.thr_channels; one k per channel, Limits.thresholds), or None *)
+let room_words (w : expr) = match T.const_value w with Some k -> k | None -> 0
+let room_thr st (ch : channel) k =
+  match List.find_index (fun (c, k') -> c = ch.chan_id && k' = k) st.thrs with
+  | Some j -> Some j
+  | None
+    when List.length st.thrs < B.thr_channels
+         && (not (List.exists (fun (c, _) -> c = ch.chan_id) st.thrs))
+         && not (List.exists (fun (r : channel) -> r.chan_id = ch.chan_id) st.rw) (* a cursor channel is a chip channel 0-1, a threshold one 2-3 *) ->
+      st.thrs <- st.thrs @ [ (ch.chan_id, k) ];
+      Some (List.length st.thrs - 1)
+  | None -> None
+
+let takes st (items : node list) = List.filter (fun (c : channel) -> List.exists (fun (r : channel) -> r.chan_id = c.chan_id) st.rw) (Barrel_caps.stream_chans items)
+
 let poly_ix st width poly =
   let rec ix i = function [] -> None | c :: r -> if c = (width, poly) then Some i else ix (i + 1) r in
   match ix 0 st.polys with
@@ -862,6 +891,9 @@ and write_thr_ts st k (x : expr) =
 and event ?fired st (x : expr) =
   match x.e with
   | Has_data (ch, _) -> B.src_chan (chan_ix st ch) 0
+  | Has_room (ch, w) when (Barrel_caps.current ()).thresh && room_words w > 1 && room_thr st ch (room_words w) <> None ->
+      ignore (chan_ix st ch);
+      B.src_thr (Option.get (room_thr st ch (room_words w)))
   | Has_room (ch, _) -> B.src_chan (chan_ix st ch) 1
   | _ -> use_src st (cond_net st (fun () -> Cond_net.use ?fired st.cn x))
 
@@ -3935,6 +3967,7 @@ and else_label ?cont ?(keep = false) st fr (steps : node list) =
           if (not keep) && List.exists (fun (s, l') -> s == st && l' = l) !ahead_aborts then
             emit st (Wait { src0 = B.src_port fr.port 0; src1 = B.src_none; target = 0 });
           if not keep then emit st (Pabort { p = fr.port });
+          rewinds st (* a cut send's (a block may serve a receive too: harmless there) *);
           !steps_ref st steps;
           (* r3-b2: then the steps after the receive, unless it jumped *)
           (match cont with
@@ -6908,6 +6941,8 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
   (* a gap ends here (continuing: its work is in the trace) *)
   st.pend <- [];
   st.cur <- Some x;
+  let taking = if recv then [] else takes st its in
+  List.iter (fun ch -> emit st (Chk { ch = chan_ix st ch; sub = Mark })) taking;
   (match line.timing with
   | Pulses { zero; one; read } -> pulses_transfer st line ~recv ~continuing:(continuing <> None) zero one read its
   | _ ->
@@ -7152,6 +7187,7 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
           let save = st.acc and cur = st.cur in
           st.cur <- None;
           place st l;
+          rewinds st;
           (* r3-c: the lost word is already a repeating RX word (tport:
              arbitration), so the first read takes it with no new item (a
              new one could not be queued while that word is in its last
@@ -7187,6 +7223,7 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
             (fun (l1, n1, first) ->
               emit st (Jmp { target = after });
               place st l1;
+              rewinds st;
               handler (Some n1) (Some first))
             fr.lost2;
           (* /r4-B *)
@@ -7384,6 +7421,7 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
       (* /lx-clock *)
       (* r4-fuzz2: the level kept for a transfer that continues the grid *)
       (match nrzi with Some r -> emit st (St { rd = r; off = nrzi_word st port }); release st r | None -> ()));
+  List.iter (fun ch -> emit st (Chk { ch = chan_ix st ch; sub = Commit })) taking;
   st.cur <- None;
   (* r4-h3e2: a send's frame may still run (open_tx) *)
   (if not recv then match Hashtbl.find_opt st.pins (line_pin line ~recv:false).pin_id with Some p when p >= 0 -> open_tx := p :: List.filter (( <> ) p) !open_tx | _ -> ());
@@ -9080,6 +9118,7 @@ and step1 st ?(anchor = None) (n : node) =
               emit st (On { entry; src = B.src_fired k; target = h })
           | _ -> () (* a channel's: fires once, as before *));
           List.iter (fun p -> emit st (Pabort { p })) ports;
+          rewinds st;
           emit st (Jmp { target = List.assoc target labels }))
         handlers;
       place st exit;
@@ -9273,6 +9312,10 @@ let resolve_junctions st =
 (* the machine-level clean-up (Barrel_opt); off: the code as lowered *)
 let optimize = ref true
 
+(* the cursor token's fallback (Barrel.compile_instance): lower without
+   MARK / COMMIT / REWIND, the code of a chip without it *)
+let no_cursor = ref false
+
 type result = {
   code : C.ins list;
   unopt : C.ins list; (* before Barrel_opt (and the outliner): the reference for the checks *)
@@ -9370,6 +9413,8 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
       clocks = []; cn = Cond_net.create (); chans = []; polys = []; ons = 0; max_ons = 0; tables = 0; table_data = []; acc = []; pend = []; jedges = []; cur = None; last_line = None; xfers = []; softs = [];
       pending_subs = []; issues = []; states = []; machine_ports = []; fails = 0; cat = "state machines"; attr = []; elses = []; kept_elses = [] (* r4-chip2 *); in_sub = false; timed_ops = []; split = None; drain = None; pack_flush = None; pack = None; pinned = []; pin_setup = []; held = None; keep_held = false; skip_loops = []; armed = []; leads = [] (* r3-a *); boot = []; co_pins = []; pneeds = [];
       unpaired = Protodsl.Barrel_model.unpaired_channels inst.process; drain_ins = [];
+      rw = (if (Barrel_caps.current ()).rewind && not !no_cursor then List.sort_uniq (fun (a : channel) b -> compare a.chan_id b.chan_id) (List.map fst (Barrel_caps.rewind_chans inst)) else []);
+      thrs = [];
       ck_peers = ck_peers inst pins; co_ports = co_ports inst pins; co_clocks = co_clocks inst pins; last_port = None; self_arm = None; self_tbl = []; lxd = { arrs = []; sh = [] } (* lx-data *) }
   in
   (* lx-data: a shared var's words at the program's (the image's) *)
@@ -9743,6 +9788,8 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
              flag_ids = st.cn.flags;
            }
            (* /lx-data *);
+         cursor = List.map (fun (c : channel) -> c.chan_id) st.rw;
+         thrs = st.thrs;
        });
   } in
   !on_lowered st r;

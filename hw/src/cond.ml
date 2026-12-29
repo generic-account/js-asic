@@ -18,7 +18,10 @@
              pins (s >= pins) read 0
      24..31  out of entry s - 24 (itself included; absent entries read 0)
      32..39  soft flag s - 32
-     40..63  0
+     40..47  external flag s - 40 (ext; version 5: bchip's room
+             thresholds, the thresh token, Bchan's thr j at 40 + j);
+             absent ones read 0
+     48..63  0
    a' (b') is the selected value in the previous cycle (the source's own
    flop: after a select change, the old source's value; after reset, 0).
    LUT: L(t) = lut[{b'(t), b(t), a'(t), a(t)}] (bit 0 = a). Any function of
@@ -161,16 +164,19 @@
    netf (above),
    stamps (tb bits) on entries < stamp_entries, filter field bits fb on
    entries < filt_entries (fb = 0: N = 1 only), pads (pad
-   outputs 0..pads-1: the chip's uio 0-7 and uo 0-6 ports), silicon (config in
+   outputs 0..pads-1: the chip's uio 0-7 and uo 0-6 ports), ext external
+   flags (<= 8, sources 40..), silicon (config in
    latches, stamps in gated flops, as tport.ml §6). Area / path: see
    docs/studies/cond-unit.md. *)
 open! Base
 open Hardcaml
 open Signal
 
-let version = 4
+let version = 5
 (* 3: the counters' tick select (ctl ts), restarted prescaler; 4: the
-   counter cascade (ts 3) and the filtered nets, behind [cascade] / [netf] *)
+   counter cascade (ts 3) and the filtered nets, behind [cascade] / [netf];
+   5: sources 40..47, the external flags (ext; 0 of them on a chip without
+   the thresh token, which runs every version-4 config as before) *)
 
 type params =
   { entries : int
@@ -185,6 +191,7 @@ type params =
   ; filt_bits : int
   ; filt_entries : int
   ; pads : int
+  ; ext : int
   ; silicon : bool
   ; cascade : bool (* tick select 3 counts the previous entry's wraps (version 4) *)
   ; netf : bool (* lut: a filtered entry's f when N > 1 (version 4) *)
@@ -204,6 +211,7 @@ let chip =
   ; filt_bits = 3
   ; filt_entries = 4
   ; pads = 0
+  ; ext = 0
   ; silicon = false
   ; cascade = false
   ; netf = false
@@ -214,6 +222,7 @@ let chip =
 let src_pin = 0
 let src_entry = 24
 let src_flag = 32
+let src_ext = 40
 let sel_bits = 6
 
 (* modes *)
@@ -276,6 +285,7 @@ struct
       ; wd_q : 'a [@bits 16]
       ; rsel : 'a [@bits 3]
       ; rcnt : 'a
+      ; ext : 'a [@bits max 1 p.ext] (* sources 40..: external flags (none: 1 bit, unread) *)
       }
     [@@deriving hardcaml]
   end
@@ -367,6 +377,8 @@ struct
         then if s - src_entry < ne then List.nth_exn outs (s - src_entry) else gnd
         else if s - src_flag < p.flags
         then List.nth_exn flags (s - src_flag)
+        else if s >= src_ext && s - src_ext < p.ext
+        then bit i.ext (s - src_ext)
         else gnd)
     in
     let entry e =

@@ -1178,7 +1178,7 @@ let%expect_test "Bisa encode_a / decode_a round trip, every op form" =
         ; Push { ch = 7; rd = 1; pair = true }
         ; Pop { rd = 2; ch = 3; pair = false; nowait = true }
         ; Pop { rd = 2; ch = 3; pair = true; nowait = false }
-        ; Chk { ch = 5 }
+        ; Chk { ch = 5; sub = Check }
         ; Out { p = 19; r = 3; n = N 16; f; msb = true }
         ; Out { p = 0; r = 7; n = Nr 6; f = no_flags; msb = false }
         ; At { p = 12 }

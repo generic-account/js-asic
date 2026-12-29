@@ -100,6 +100,13 @@ table.
     on B and C today; set it to 2), plus a select that puts the filtered f
     on the port nets instead of L. With that, a port that reads SDA or SCL
     through a net is filtered.
+- **Built (r4-tier2-chan, package C tokens `cursor`, `bytes`, `thresh`;
+  in the chip since r4-intC, owner decision 2026-12-29).** F5-F7 as one bchan revision, Bisa 6 (not 5:
+  the encoding is CHK's imm sub-op), Bhost 11, Cond 5 (renumbered at r4-intC: Tier 1 took Bhost 10 and Cond 4); flow.md §4 has the
+  details and limits. Package C area (hw/pkg_area.sh C): 332.8k -> 350.8k
+  µm² (+18.0k, 5.4%; the sketches summed to 10.6k), longest path 8.64 ->
+  8.88 ns. One token at a time: cursor +1.9k, bytes +6.5k, thresh +4.3k. The default
+  package's logic is unchanged (583.4k -> 581.8k, synthesis noise).
 - **FIFO threshold (F5).** It also gives heldout-3 gap 20, a watch on
   `has_room & stable`. The threshold flags go on the cond unit's free
   source codes 40-47.

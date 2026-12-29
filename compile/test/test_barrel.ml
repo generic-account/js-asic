@@ -1107,7 +1107,7 @@ let () =
         (* per port its configuration, per channel its ops, in order *)
         (match o with
         | Pcfg { p; _ } -> log := (Printf.sprintf "p%d" p, v) :: !log
-        | Push { ch; _ } | Pop { ch; _ } | Chk { ch } -> log := (Printf.sprintf "ch%d" ch, v) :: !log
+        | Push { ch; _ } | Pop { ch; _ } | Chk { ch; _ } -> log := (Printf.sprintf "ch%d" ch, v) :: !log
         | _ -> ());
         List.iter (fun r -> regs.(r) <- v) e.w;
         if e.wf then regs.(8) <- v)

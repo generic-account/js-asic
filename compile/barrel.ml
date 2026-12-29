@@ -111,7 +111,20 @@ let outline (r : L.result) =
     let timed o = PH.mem tset (match PH.find_opt orig o with Some x -> x | None -> o) in
     { r with code = Barrel_code.optimize ~keep:(List.map snd r.entries) (Barrel_outline.run ~timed r.code) }
 
-let compile_instance board (inst : Ir.instance) =
+let rec compile_instance board (inst : Ir.instance) =
+  (* the cursor token: an instance whose code with the cursor ops does not
+     fit the program SRAM and fits without them is compiled without (its
+     cuts keep the words taken, as on a chip without the token) *)
+  let r = compile_instance1 board inst in
+  match r.lowered with
+  | Some l when l.layout.cursor <> [] && r.a_words > 1 lsl Js_asic.Barrel.prog_abits && not !L.no_cursor ->
+      let o = !L.no_cursor in
+      L.no_cursor := true;
+      let r' = Fun.protect ~finally:(fun () -> L.no_cursor := o) (fun () -> compile_instance board inst) in
+      if r'.error = None && r'.a_words < r.a_words then r' else r
+  | _ -> r
+
+and compile_instance1 board (inst : Ir.instance) =
   (* both temp orders (Barrel_lower.lowest_first), each promotion-searched
      and outlined: the better *)
   let with_order lo =
