@@ -690,6 +690,42 @@ let () =
   r3_b2 () (* r3-b2 *);
   let insts = List.concat_map (fun (name, p) -> Barrel.compile_program name (Protodsl.Proto.ir p)) All_boards.all in
   check (Printf.sprintf "49 instances (%d)" (List.length insts)) (List.length insts = 49);
+  (* r4-tvfix bug N: a monitored / arbitration pulse bit's readback (RDP,
+     then CMP; BNZ, which the peephole folds to BNEI) compares the pin
+     with the bit sent (0 or 1), not with a register (it was src, the
+     word left after the bit's SHR) *)
+  (match List.find_opt (fun (i : Barrel.inst) -> i.board = "cec" && i.name = "cec_device") insts with
+  | Some { lowered = Some r; _ } ->
+      let module B = Js_asic.Bisa in
+      let rec rb = function
+        | B.Rdp { rd; _ } :: (B.Alu { ra; b = R _; _ } as o) :: rest when ra = rd -> `Reg o :: rb rest
+        | B.Rdp { rd; _ } :: B.Bi { ra; imm; _ } :: rest when ra = rd -> `Bit imm :: rb rest
+        | _ :: rest -> rb rest
+        | [] -> []
+      in
+      let bs = rb (Barrel_code.ops_of r.code) in
+      check
+        (Printf.sprintf "cec: the pulse readbacks compare with the bit sent (%s)"
+           (String.concat ", " (List.map (function `Reg o -> B.show o | `Bit i -> Printf.sprintf "#%d" i) bs)))
+        (List.mem (`Bit 0) bs && List.mem (`Bit 1) bs && not (List.exists (function `Reg _ -> true | `Bit _ -> false) bs))
+  | _ -> check "cec: cec_device lowered" false);
+  (* r4-tvfix bug O: a receive's by_receiver bits (CAN's ACK) are TX
+     items, which end the repeating RX item: the read after them (the ACK
+     delimiter) queues its own RX item (it was an IN with none: blocked) *)
+  List.iter
+    (fun (b, n) ->
+      match List.find_opt (fun (i : Barrel.inst) -> i.board = b && i.name = n) insts with
+      | Some { lowered = Some r; _ } ->
+          let module B = Js_asic.Bisa in
+          let rec bare = function
+            | B.Out { p; f = { tx = true; keep = false; seg = false; _ }; _ } :: B.In { p = p'; _ } :: rest when p = p' -> 1 + bare rest
+            | _ :: rest -> bare rest
+            | [] -> 0
+          in
+          let k = bare (Barrel_code.ops_of r.code) in
+          check (Printf.sprintf "%s/%s: no IN right after a TX item with no RX item between (%d)" b n k) (k = 0)
+      | _ -> check (Printf.sprintf "%s/%s lowered" b n) false)
+    [ ("probe_and_can", "can_node"); ("can_fd", "can_fd_node") ];
   (* no send that may follow a transfer on its port starts on a delay
      (an AT on a busy port is late); the uart receiver's receive armed *)
   List.iter
