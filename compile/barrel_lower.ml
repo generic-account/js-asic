@@ -3605,6 +3605,8 @@ let within_cont : int option ref = ref None
 (* a receive right after a wait for its pin's edge (Barrel_model.wake_budget):
    its budget, for the transfer *)
 let wake_next : int option ref = ref None
+(* r4-fuzz3: a send right after a wait or a hold (Barrel_model.lead_budget) *)
+let lead_next : int option ref = ref None
 (* /r3-b2 *)
 
 (* the frame's leaf for a ~else_: run the steps (they end in fail/goto) *)
@@ -6594,6 +6596,8 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
         (* r3-b2: configured before the wait for its edge *)
         (match !wake_next with Some d when recv -> x.x_wake <- Some d | _ -> ());
         wake_next := None;
+        (match !lead_next with Some d when not recv -> x.x_wake <- Some d | _ -> ());
+        lead_next := None;
         (* /r3-b2 *)
         st.xfers <- x :: st.xfers;
         x
@@ -7518,8 +7522,113 @@ let el_start st id =
       r
 (* /r4-t *)
 
+(* r4-fuzz3 (fuzz s1_99, s1_147, F11): a fresh send right after a wait
+   or a hold starts, in the interpreter, as the step ends (proto.mli
+   Grid: at once). The send's work before its first port op (its fields
+   worked out, NRZI coded) ran after the step's WAIT, and nothing bounded
+   it (Barrel_time's junctions start at the transfer before). The step
+   [w] (code [w0, w1)) and the send (code from [w1]) are lowered in
+   order, then the send's leading run of plain ops (ALU, LDI, LD, ST,
+   CRC: no port, timer, channel or control op, no label) moves before
+   the step's code where it reads and writes nothing the step's code
+   does (registers, flags, the data page). The ops left between the
+   step's end and the send's first item are its lead, bounded as a
+   receive's wake (Barrel_model.lead_budget: x_wake). The moved ops leave
+   the send's trace (they run before the step). *)
+(* the newest [n] items of a reversed code list (in order), and the rest *)
+let split_code n rev =
+  let rec go n acc l = if n = 0 then (acc, l) else match l with a :: r -> go (n - 1) (a :: acc) r | [] -> (acc, []) in
+  go n [] rev
+
+let hoist_lead st (x : xfer) ~w0 ~w1 ~busy =
+  let all = List.rev st.c.rev in
+  let rec split n l = if n = 0 then ([], l) else match l with a :: r -> let p, q = split (n - 1) r in (a :: p, q) | [] -> ([], []) in
+  let before, rest = split w0 all in
+  let w, s = split (w1 - w0) rest in
+  let eff (o : B.op) =
+    match o with
+    | Pcfg { reg = 3; sub; _ } when sub = Pm.x_wait -> B.none (* only a wait for the idle: its value unused *)
+    | Crc { rd; rb; _ } -> { B.r = [ rb; rd; rd + 1 ]; w = [ rd; rd + 1 ]; rf = false; wf = false } (* wide or not *)
+    | o -> B.effects o
+  in
+  let wops = C.ops_of w in
+  let we = List.map eff wops in
+  let any f = List.exists f we in
+  let w_w = List.concat_map (fun (e : B.effects) -> e.w) we and w_r = List.concat_map (fun (e : B.effects) -> e.r) we in
+  let w_rf = any (fun e -> e.rf) and w_wf = any (fun e -> e.wf) in
+  let w_ld = List.exists (function B.Ld _ | Ldx _ -> true | _ -> false) wops and w_st = List.exists (function B.St _ | Stx _ -> true | _ -> false) wops in
+  (* the send's port configuration (PCFG of its port) too, where the
+     port is idle as the step starts, or the step itself waits for it
+     first, and the step has no other op on it *)
+  let port = x.x_port in
+  let on_port (o : B.op) = match o with Out { p; _ } | At { p } | In { p; _ } | Drv { p; _ } | Pcfg { p; _ } | Pstat { p; _ } | Pabort { p } | Outc { p; _ } | Inc { p; _ } | Rdp { p; _ } -> p = port | _ -> false in
+  let waits_idle = List.exists (function B.Pcfg { p; reg = 3; sub; _ } -> p = port && sub = Pm.x_wait | _ -> false) wops in
+  let others = List.exists (fun o -> on_port o && not (match o with B.Pcfg { reg = 3; sub; _ } -> sub = Pm.x_wait | Drv _ -> true | _ -> false)) wops in
+  (* a monitored send's ON (its ~else_ on the port's mismatch) arms before
+     the step where the step arms or drops no entry: nothing fires it
+     before the send's first item *)
+  let w_ons = List.exists (function B.On _ | Off _ -> true | _ -> false) wops in
+  let conf_ok = port >= 0 && (not others) && (waits_idle || not (List.mem port busy)) in
+  let movable (o : B.op) =
+    let e = eff o in
+    let plain = match o with Alu _ | Ldi _ | Ld _ | Ldx _ | St _ | Stx _ | Crc _ -> true | Pcfg { p; _ } -> p = port && conf_ok | On _ -> not w_ons | _ -> false in
+    plain
+    && (not (List.exists (fun r -> List.mem r w_w || List.mem r w_r) e.w))
+    && (not (List.exists (fun r -> List.mem r w_w) e.r))
+    && (not (e.wf && (w_rf || w_wf)))
+    && (not (e.rf && w_wf))
+    && (match o with St _ | Stx _ -> not (w_ld || w_st) | Ld _ | Ldx _ -> not w_st | _ -> true)
+  in
+  let rec take acc = function C.Op o :: r when movable o -> take (o :: acc) r | r -> (List.rev acc, r) in
+  let moved, s_rest = take [] s in
+  if moved <> [] then (
+    st.c.rev <- List.rev (before @ List.map (fun o -> C.Op o) moved @ w @ s_rest);
+    (* the moved ops leave the send's trace: the first ones, in order *)
+    let left = ref moved in
+    let drop pre = List.filter (fun o -> match !left with m :: r when m == o -> left := r; false | _ -> true) pre in
+    let rec go = function
+      | Ev e :: r -> let e' = Ev { e with pre = drop e.pre } in e' :: (if !left = [] then r else go r)
+      | Loop _ :: _ as l -> l
+      | [] -> []
+    in
+    x.x_trace <- List.rev (go (List.rev x.x_trace)))
+
+(* r4-fuzzfix D1 (r4-fuzz3: also a wait's timeout before a fresh send):
+   a hold of [n] right after a send on a constant period line or our
+   clock: that send's port (its idle the hold's start) and the cycles of
+   the hold the timer leaves out (Barrel_lower.hold_release_lag) *)
+let hold_tail st n =
+  match st.last_line with
+  | Some (l, x) when (not x.x_recv) && x.x_mode = Tperiod && x.x_port >= 0 -> (
+      match l.timing with Period { bit = Cycles _; sample = None | Some (Cycles _); _ } -> Some (x.x_port, min n hold_release_lag) | _ -> None)
+  (* r4-fuzz2: on a line we clock too (the send's release: its data
+     port's idle, the clock's last edge with it) *)
+  | Some (_, x) when (not x.x_recv) && x.x_mode = Tours && x.x_port >= 0 -> Some (x.x_port, min n hold_release_lag)
+  | _ -> None
+
+(* r4-fuzz3: the wait being lowered comes before a fresh send (lead pattern in steps) *)
+let wait_as_hold = ref false
+
 let rec steps st (l : node list) =
   match l with
+  (* r4-fuzz3: a fresh send right after a wait (no else steps, no
+     ~elapsed), a hold or a drive: its plain work before the step
+     (hoist_lead), its lead bounded (Barrel_model.lead_budget) *)
+  | ((Wait (_, (None | Some (Cycles _)), None, []) | Hold (Cycles _) | Drive _) as w) :: (Send (line, its) as s) :: tail when Rm.lead_budget line its <> None ->
+      let w0 = List.length st.c.rev in
+      let busy = !open_tx @ st.rx_open @ Option.to_list st.last_port in
+      (match w with Wait (_, Some _, _, _) -> wait_as_hold := true | _ -> ());
+      Fun.protect ~finally:(fun () -> wait_as_hold := false) (fun () -> step st w);
+      let w1 = List.length st.c.rev in
+      (* the step's registers stay out of the send's (its ops move across them) *)
+      let wregs = List.concat_map (function C.Op o -> let e = B.effects o in e.r @ e.w | C.Lab _ -> []) (fst (split_code (w1 - w0) st.c.rev)) in
+      let xs = st.xfers in
+      (match w with Drive _ -> () | _ -> lead_next := Rm.lead_budget line its);
+      reserving st wregs (fun () -> step st s);
+      lead_next := None;
+      (match st.xfers with x :: _ when xs != st.xfers && not x.x_recv -> hoist_lead st x ~w0 ~w1 ~busy | _ -> ());
+      steps st tail
+  (* /r4-fuzz3 *)
   (* r3-b2: a wait for the edge that starts a receive (wait (falls rx);
      receive l ..): the receive's port is configured before the wait (its
      pin is an input: nothing else uses the port), so its first item is
@@ -7937,19 +8046,7 @@ and step1 st ?(anchor = None) (n : node) =
          the timer's ADDT and the next step's first change
          ([hold_release_lag], measured at 1 slot, variant C: 6 with no
          timer, 8 with one) *)
-      let tail =
-        match (st.last_line, t) with
-        | Some (l, x), Cycles n when (not x.x_recv) && x.x_mode = Tperiod && x.x_port >= 0 -> (
-            match l.timing with
-            | Period { bit = Cycles p; sample = None | Some (Cycles _); _ } ->
-                ignore p;
-                Some (x.x_port, min n hold_release_lag)
-            | _ -> None)
-        (* r4-fuzz2: on a line we clock too (the send's release: its data
-           port's idle, the clock's last edge with it) *)
-        | Some (_, x), Cycles n when (not x.x_recv) && x.x_mode = Tours && x.x_port >= 0 -> Some (x.x_port, min n hold_release_lag)
-        | _ -> None
-      in
+      let tail = match t with Cycles n -> hold_tail st n | Cycles_of _ -> None in
       let t0 = t in
       let t = match (tail, t) with Some (p, k), Cycles n -> emit st (Pcfg { p; reg = 3; sub = Pm.x_wait; b = R 0 }); Cycles (n - k) | _ -> t in
       (* /r4-h3e1 *)
@@ -8073,6 +8170,12 @@ and step1 st ?(anchor = None) (n : node) =
       st.pend <- []
   (* /r4-t *)
   | Wait (c, t, el, else_) ->
+      (* r4-fuzz3: a wait with a timeout before a fresh send (the lead
+         pattern in steps): right after a send on a period line or our
+         clock, its timeout is a hold's (D1): from the port's idle (tx_done
+         waited for it, step1) less [hold_release_lag], the send's junction
+         keeping the whole timeout as its due *)
+      let tail = match t with Some (Cycles n) when !wait_as_hold -> hold_tail st n | _ -> None in
       st.last_line <- None;
       stop_open st (* r3-a *);
       (match c.e with Const _ -> () | _ -> cond_net st (fun () -> Cond_net.check_wait ~timer:(t <> None) c)) (* r4-fuzzfix D10 *);
@@ -8084,6 +8187,7 @@ and step1 st ?(anchor = None) (n : node) =
       level_first st c srcs ok;
       (match t with
       | None -> emit st (Wait { src0 = List.hd srcs; src1 = (match srcs with [ _; s1 ] -> s1 | _ -> B.src_none); target = ok })
+      | Some (Cycles n) when tail <> None -> long_timer st (n - snd (Option.get tail)) ~src ~ok
       | Some (Cycles n) -> long_timer st n ~src ~ok
       | Some (Cycles_of (x, _)) ->
           let v = eval st x in
@@ -8128,7 +8232,12 @@ and step1 st ?(anchor = None) (n : node) =
       Option.iter (place st) fin_end;
       Option.iter (release st) t0;
       (* after a wait for a condition: timed from it, not from a transfer *)
-      st.pend <- []
+      (* r4-fuzz3: a timeout before a fresh send: the send's junction goes
+         on through it, as through a hold (its timeout path, the latest) *)
+      (match (tail, t) with
+      | Some (_, k), Some (Cycles n) -> pend_hold st (n - k); st.pend <- List.map (fun (s, g) -> (s, Gdue k :: g)) st.pend
+      | _, Some (Cycles n) when !wait_as_hold -> pend_hold st n
+      | _ -> st.pend <- [])
   | Fail e ->
       (* r4-h3e2: tx_done ran above (step1) *)
       (* r3-c: the transaction ends: a receive left running stops (its

@@ -109,6 +109,12 @@ module P = struct
   let%transaction clocked_hold = [ send c20 [ field r8 ]; hold (cycles 154); send c20 [ field r8 ] ]
   let%process clocked_holder = [ clocked_hold ]
 
+  (* r4-fuzz3 (s1_99, s1_147, F11): a fresh send right after a wait *)
+  let%transaction wait_lead = [ send l20 [ field p8 ]; wait (is a low) ~timeout:(cycles 30); send l20 [ reserved (zero 7) ] ]
+  let%process wait_leader = [ wait_lead ]
+  let%transaction stuffed_after_wait = [ wait (falls a) ~timeout:(cycles 1); send l20 [ stuffed ~after:4 [ field r8 ] ] ]
+  let%process stuffed_waiter = [ stuffed_after_wait ]
+
   (* r4-fuzz2: a FIFO only tested (has_data), which the host fills *)
   let%transaction has_data_only = [ wait (has_data inq) ~timeout:(cycles 20) ~else_:[ push log (of_int ~width:16 2) ]; push log (of_int ~width:16 1) ]
   let%process has_dater = [ has_data_only ]
@@ -348,6 +354,36 @@ let fz_clocked_hold () =
   check_eq "ckhold: done" show_status I.Done (I.status c inst);
   check_eq "ckhold: o edges" show_edges [ (1, false); (161, true); (315, false); (475, true) ] (edges bn "o")
 
+(* r4-fuzz3 (s1_99's shape, NRZ): p8 = 0, 8 zeros from 1, released at
+   161; o stays high, so the wait times out 30 after the release (from
+   the port's idle, its timer [hold_release_lag] short, as D1's hold; a
+   held high),
+   and the 7 zeros start at 191. The second send's field work ran after
+   the wait (moved before it now: hoist_lead) *)
+let fz_wait_lead () =
+  print_endline "fuzz s1_99: a wait ~timeout:30 between two sends (bit 20)";
+  let pa = barrel_program "waitlead" [ place P.wait_leader P.[ o => uo 0; a => ui 1 ] ] in
+  let bn = bench [ pa ] [ ("o", [ (0, uo 0) ]); ("a", [ (0, ui 1) ]) ] in
+  drive bn "a" (fun _ -> Some { I.value = true; enable = true });
+  let c = chip bn 0 in
+  let inst = (List.hd pa.instances).i_name in
+  I.write c inst "p8" (bits 8 0);
+  I.start c inst "wait_lead";
+  run bn 500;
+  check_eq "waitlead: done" show_status I.Done (I.status c inst);
+  check_eq "waitlead: o edges" show_edges [ (1, false); (161, true); (191, false); (331, true) ] (edges bn "o")
+
+(* r4-fuzz3 (s1_147): a stuffed byte right after a wait is refused by the
+   checker: its first word's bits run through the stuffing subroutine
+   before the first OUT, a lead over 3 bit times (64 cycles here). (A
+   timeout under the engine's turnaround between two frames, s1_99, is
+   refused by the compiled code's junction, Proto.Barrel.compiled_slots:
+   not linked here) *)
+let fz_lead_refused () =
+  print_endline "fuzz s1_147: a stuffed send right after a wait: refused";
+  let refused name f = check name (match f () with _ -> false | exception Invalid_argument m -> print_endline ("  " ^ m); true | exception _ -> true) in
+  refused "stuffed after a wait" (fun () -> barrel_program "stuffwait" [ place P.stuffed_waiter P.[ o => uo 0; a => ui 1 ] ])
+
 (* r4-fuzz2: the host pushes into a FIFO the code only tests (the
    interpreter made it at its first pop or push: none, so the host's push
    failed, "no FIFO") *)
@@ -433,4 +469,5 @@ let tests =
   [ ("flag_fuzz_hold", fz_hold); ("fuzz_rx1", fz_rx1); ("fuzz_chars_msb", fz_chars_msb); ("fuzz_chars_nrzi", fz_chars_nrzi); ("fuzz_bits_msb", fz_bits_msb);
     ("fuzz_nrzi_bits", fz_nrzi_bits); ("fuzz_crc_const", fz_crc_const); ("fuzz_neg_edge", fz_neg_edge); ("tt_spi", tt_spi);
     ("fuzz_nrzi_grid", fz_nrzi_grid); ("fuzz_nrzi_stuffed", fz_nrzi_stuffed); ("fuzz_rx_stop", fz_rx_stop); ("flag_fuzz_clocked_hold", fz_clocked_hold);
-    ("fuzz_has_data", fz_has_data); ("fuzz_rx_bits", fz_rx_bits); ("fuzz_stream_bit", fz_stream_bit); ("fuzz_manch_skip", fz_manch_skip); ("fuzz_on_start", fz_on_start) ]
+    ("fuzz_has_data", fz_has_data); ("fuzz_rx_bits", fz_rx_bits); ("fuzz_stream_bit", fz_stream_bit); ("fuzz_manch_skip", fz_manch_skip); ("fuzz_on_start", fz_on_start);
+    ("flag_fuzz_wait_lead", fz_wait_lead); ("fuzz_lead_refused", fz_lead_refused) ]

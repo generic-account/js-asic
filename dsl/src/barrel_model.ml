@@ -1817,6 +1817,26 @@ let wake_budget (c : expr) (line : line) (its : node list) =
 
 let wake_next : int option ref = ref None
 (* /r3-b2 *)
+let lead_next : int option ref = ref None (* r4-fuzz3: a send's lead budget, for its xfer *)
+
+(* r4-fuzz3 (fuzz s1_99, s1_147, s1_64, F11): a fresh send right after
+   a wait, a hold or a drive (no else steps, no ~elapsed) on a constant
+   period line: the interpreter starts it as the step ends (proto.mli
+   Grid: at once). The lowering moves the send's plain work (fields, NRZI
+   coding, CRC init, its port's configuration where the port is idle)
+   before the step (barrel_lower hoist_lead); what is left (the first
+   item's op, a bit subroutine's first word, a POP) is its lead. Its
+   first item must be in the port [lead_budget] cycles after the step's
+   end, counted as the wake's (1 + the cycles to the item's write + the
+   pipe): its first bit then starts within 3 bit times of the step's end
+   (at least 64 cycles), the frame's shift the target allows (the e2e's
+   start slack, Trace.tolerances, is the same 3 bit times). After a send
+   on the same port a hold or a wait's timeout is the junction's (D1),
+   not this. *)
+let lead_budget (line : line) (_its : node list) =
+  match (line.tx, line.timing) with
+  | Some _, Period { bit = Cycles p; _ } when lanes line = 1 -> Some (max 64 (3 * p) - 2 (* accept *))
+  | _ -> None
 
 (* compile/barrel_lower.ml's machine_pins: the ports every transfer of a
    machine configures one way (no pulses, no hunt, no clock port, no
@@ -2041,6 +2061,8 @@ let transfer st (line : line) ~recv (hunt : hunt option) (its : node list) =
         (* r3-b2: configured before the wait (no setup here) *)
         (match !wake_next with Some d when recv -> x.wake <- Some d; x.setup <- 0 | _ -> ());
         wake_next := None;
+        (match !lead_next with Some d when not recv -> x.wake <- Some d | _ -> ());
+        lead_next := None;
         (* /r3-b2 *)
         st.known <- (jport, key) :: List.filter (fun (q, _) -> q <> jport) st.known;
         (* r3-a *)
@@ -2299,6 +2321,21 @@ let rec steps st = function
       wake_next := None;
       steps st tail
   (* /r3-b2 *)
+  (* r4-fuzz3: a fresh send right after a wait, a hold or a drive (the
+     lowering's lead pattern): the send's lead from the step's end
+     ([lead_budget], as a receive's wake); a wait's timeout before it is
+     a hold for the junction (the lowering's wait_as_hold) *)
+  | ((Wait (_, (None | Some (Cycles _)), None, []) | Hold (Cycles _) | Drive _) as w) :: (Send (line, its) as s) :: tail when lead_budget line its <> None ->
+      let p0 = st.pend in
+      step st w;
+      (* a wait's timeout: as a hold (the step above: its least cycles) *)
+      (match w with Wait (_, Some (Cycles n), _, _) -> st.pend <- List.map (fun (s, g) -> (s, Jhold n :: Jops 2 :: g)) p0 | _ -> ());
+      (* a drive: the plain work moves, its lead is not bounded here *)
+      (match w with Drive _ -> () | _ -> lead_next := lead_budget line its);
+      step st s;
+      lead_next := None;
+      steps st tail
+  (* /r4-fuzz3 *)
   | n :: tail -> step st n; steps st tail
   | [] -> ()
 
@@ -2957,14 +2994,27 @@ let events (x : xfer) = group_soft ~flush:x.flush (flat (List.rev x.trace))
    (the lowering's fix_lead, when its first 16 bits are several items:
    ADDT, AT, a delay of 8 cycles an op of those items, and 3 ops more),
    its first item then. *)
-let head (x : xfer) g =
+let head ?(to_delay = false) (x : xfer) g =
   let evs = events x in
   let item e = e.fbits > 0 && match e.fk with Out | Soft -> not e.frx | Drv -> true | In -> e.frx | Skip | Late_read | Work -> false in
   let rec pre c = function [] -> (c, []) | e :: r -> if item e then (c, e :: r) else pre (c + e.fc) r in
-  let c0, rest = pre x.setup evs in
+  (* r4-fuzz3: after a wait, a hold or a drive (lead_budget) the lowering
+     moves the send's plain work before the step: its setup's plain op
+     (the port's configuration stays: it may not be idle) and the first
+     item's work; its op is left *)
+  (* (not a soft writer's first word: its bits' work runs in the bit
+     subroutine, after the step) *)
+  let soft = match List.find_opt (fun e -> e.fbits > 0) (flat (List.rev x.trace)) with Some e -> e.fk = Soft | None -> false in
+  let lead = x.wake <> None && (not x.recv) && not soft in
+  let s0 = if lead then x.setup - 1 else x.setup in
+  let c0, rest = pre s0 evs in
+  let rest = match rest with e :: r when lead && e.fk = Out && c0 = s0 -> { e with fc = min e.fc 1 } :: r | r -> r in
   match rest with
   | [] -> None
   | e :: _ when x.recv || x.mode = Tpulses -> Some ((c0 + e.fc) * g)
+  (* r4-fuzz3: up to the start delay's ADDT/AT if the lowering has one
+     (the lead: Barrel_time.wake_late's [upto], the same op) *)
+  | e :: _ when to_delay -> Some ((c0 + e.fc) * g)
   | e :: _ as rest ->
       (* none if its first word is 16 bits and the lowering's is too (it
          may split an MSB-first value wider than 16 bits short word
@@ -2974,7 +3024,7 @@ let head (x : xfer) g =
         | [] -> ops
       in
       let ops = walk 0 0 rest in
-      if (e.fbits >= 16 && not x.split_first) || x.packs_first then Some ((c0 + e.fc) * g)
+      if (e.fbits >= 16 && not x.split_first) || x.packs_first || List.for_all (fun e' -> e'.fbits = 0) (List.tl rest) then Some ((c0 + e.fc) * g)
       else Some (max ((c0 + e.fc) * g) ((c0 * g) + 2 + (((ops + 2) * 8) + 8) + (3 * g)))
 
 (* The junctions into [x] at an issue gap of [g] (compile/barrel_time.ml's
@@ -3047,10 +3097,10 @@ let fits x evs steady k =
   in
   (* r3-b2: after the wait for its edge: 1 + the cycles to its first item's write + the pipe *)
   let v =
-    match (x.wake, head x g) with
+    match (x.wake, head ~to_delay:true x g) with
     | Some d, Some h when 1 + h + pipe > d ->
         let late = 1 + h + pipe - d in
-        let what = "its first item after the wait for its edge" in
+        let what = if x.recv then "its first item after the wait for its edge" else "its first item after the wait, hold or drive before it (the send starts as that step ends: within 3 bit times, at least 64 cycles)" in
         { v with ok = false; why = (if v.ok then Printf.sprintf "%s is %d cycles late" what late else v.why); slack = min v.slack (-late); tight = (if -late < v.slack then what else v.tight) }
     | _ -> v
   in

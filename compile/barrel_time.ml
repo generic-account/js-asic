@@ -455,8 +455,15 @@ let wake_late (x : L.xfer) k =
       in
       let st = R.issue_start k in
       st.last <- [ (0, facts (Bi.Wait { src0 = Bi.src_t; src1 = Bi.src_none; target = 0 })) ];
-      let t = List.fold_left (fun _ f -> R.issue st f) 0 (facts_of (upto [] hops)) in
-      let l = 1 + t + pipe in
+      (* r4-fuzz3: a send's start delay (ADDT now+n; AT) after the step
+         counts: its item leaves n cycles after the ADDT *)
+      let l =
+        List.fold_left
+          (fun l o ->
+            let t = R.issue st (facts o) in
+            match o with Bi.Addt { b = I n; base = 1 } when not x.x_recv -> max l (t + n) | _ -> max l (1 + t + pipe))
+          0 (upto [] hops)
+      in
       if l > d then Some (l - d) else None
   | _ -> None
 (* /r3-b2 *)
@@ -477,7 +484,7 @@ let analyse (x : L.xfer) =
     (* r3-b2 *)
     let v =
       match wake_late x k with
-      | Some late -> { v with ok = false; why = (if v.ok then Printf.sprintf "its first item after the wait for its edge is %d cycles late" late else v.why) }
+      | Some late -> { v with ok = false; why = (if v.ok then Printf.sprintf "its first item after the %s is %d cycles late" (if x.x_recv then "wait for its edge" else "wait, hold or drive before it") late else v.why) }
       | None -> v
     in
     (* /r3-b2 *)
