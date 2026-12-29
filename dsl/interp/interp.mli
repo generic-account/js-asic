@@ -98,3 +98,115 @@ val clear_fifo_flags : t -> string -> string -> unit
 val conflict : t -> Ir.phys -> bool (** a push-pull bus conflict on the pin (sticky) *)
 
 val clear_conflict : t -> Ir.phys -> unit
+
+(** {1 The interpreter over a domain}
+
+    The interpreter is one definition, [Make], over a domain of values,
+    bits, times and pin levels; the functions above are [Make (Concrete)],
+    the cycle-accurate simulation. A symbolic domain (verif/cert) runs the
+    same code with terms: a branch on a term is a fork of the path, a wait
+    a jump to its cycle, and the wire, the other side's edges, the host's
+    words and a run's length are inputs (docs/studies/certify.md). *)
+
+(** What a run shows the outside: a pin's level issued at [t] ([bit]: by
+    the bit layer, a bit's own), a bit read at [t], a hunt for the other
+    side's start edge (from [from], found at [at]), a word pushed to the
+    host ([dropped]: the FIFO was full), a word popped. *)
+type ('bit, 'time, 'v, 'level) obs =
+  | O_drive of { pin : Ir.pin; lv : 'level; t : 'time; bit : bool }
+  | O_read of { pin : Ir.pin; v : 'bit; t : 'time }
+  | O_hunt of { pin : Ir.pin; from : 'time; at : 'time }
+  | O_push of { ch : Ir.channel; v : 'v; dropped : 'bit }
+  | O_pop of { ch : Ir.channel; v : 'v; t : 'time }
+
+module type DOMAIN = sig
+  val symbolic : bool
+
+  module V : Hardcaml.Comb.S
+
+  type bit
+
+  val of_bool : bool -> bit
+  val bnot : bit -> bit
+  val band : bit -> bit -> bit
+  val bor : bit -> bit -> bit
+  val bxor : bit -> bit -> bit
+  val decide : bit -> bool
+  val bit_of_v : V.t -> bit
+  val v_of_bit : bit -> V.t
+  val int_of_v : V.t -> int
+
+  type time
+
+  val tc : int -> time
+  val int_of_time : time -> int
+  val tadd : time -> time -> time
+  val tsub : time -> time -> time
+  val tmul : time -> int -> time
+  val tdiv : time -> int -> time
+  val tlt : time -> time -> bit
+  val tle : time -> time -> bit
+  val teq : time -> time -> bit
+  val tmax : time -> time -> time
+  val tmin : time -> time -> time
+  val time_of_v : V.t -> time
+  val v_of_time : int -> time -> V.t
+
+  type level
+
+  val lv : Ir.level -> level
+  val lv_bit : bit -> level
+  val lv_is : level -> Ir.level -> bit
+  val lv_flip : level -> level
+  val lv_od : level -> level
+  val lv_ir : level -> Ir.level
+  val log : (bit, time, V.t, level) obs -> unit
+  val read : Ir.pin -> time -> bit
+  val edge : Ir.pin -> [ `Fall | `Rise ] -> from:time -> time
+  val host_word : Ir.channel -> int -> V.t * time
+  val delay : unit -> time
+end
+
+module Make (D : DOMAIN) : sig
+  type engine
+
+  type grid = {
+    gline : Ir.line;
+    mutable fresh : bool;
+    mutable next : D.time;
+    mutable scan : D.time;
+    mutable nrzi : D.bit;
+    mutable last_read : D.bit;
+    mutable c_seen : D.time;
+    mutable r_seen : D.time;
+    mutable resynced : bool;
+    mutable dominant : D.bit;
+    mutable hi : D.time;
+    mutable tx_driven : bool;
+    mutable mid : D.time;
+    mutable on_edge : Ir.expr option;
+    mutable cst : int;
+  }
+
+  type release = Rel_at of D.time | Rel_by of (D.time -> bool)
+  type seg_end = S_state of int | S_done | S_fail of int | S_violation of string
+
+  val segment :
+    Ir.program -> Ir.instance -> from:[ `Entry of int | `State of int * int ] -> now:D.time -> init:(engine -> unit) -> engine * seg_end
+
+  val engine_now : engine -> D.time
+  val reg_exprs : engine -> Ir.expr list
+  val get_var : engine -> int -> int -> D.V.t
+  val set_var : engine -> int -> D.V.t -> unit
+  val get_grid : engine -> grid option
+  val set_grid : engine -> grid option -> unit
+  val get_release : engine -> (release * (Ir.pin * Ir.level) list) option
+  val set_release : engine -> (release * (Ir.pin * Ir.level) list) option -> unit
+  val get_line_out : engine -> (Ir.pin * Ir.level) list
+  val set_line_out : engine -> (Ir.pin * Ir.level) list -> unit
+  val out_levels : engine -> (int * D.level) list
+  val set_out : engine -> int -> D.level -> unit
+  val fifo_levels : engine -> (int * int * int) list (** channel id, words, taken *)
+
+  val line_times : engine -> Ir.line -> D.time * D.time (** a line's bit time and read point (period) *)
+end

@@ -7,6 +7,7 @@
 # `make formal-isa` (gen.exe).
 [tasks]
 infra
+ISSUE
 ADD_r
 ADD_i
 ADDC_r
@@ -177,6 +178,7 @@ c_ON cover
 c_OFF cover
 c_NOP cover
 c_UNDEF cover
+c_ISSUE cover
 
 [options]
 mode prove
@@ -274,6 +276,7 @@ c_ON: read -define COVER -define NO_INFRA -define COVER_ON
 c_OFF: read -define COVER -define NO_INFRA -define COVER_OFF
 c_NOP: read -define COVER -define NO_INFRA -define COVER_NOP
 c_UNDEF: read -define COVER -define NO_INFRA -define COVER_UNDEF
+c_ISSUE: read -define COVER -define NO_INFRA -define COVER_ISSUE
 ADD_r: read -define CHECK_ADD_r
 ADD_i: read -define CHECK_ADD_i
 ADDC_r: read -define CHECK_ADDC_r
@@ -359,6 +362,7 @@ ON: read -define CHECK_ON
 OFF: read -define CHECK_OFF
 NOP: read -define CHECK_NOP
 UNDEF: read -define CHECK_UNDEF
+ISSUE: read -define CHECK_ISSUE
 read -formal barrel_isa_props.v
 read -formal harness_barrel_isa.sv
 prep -top harness_barrel_isa

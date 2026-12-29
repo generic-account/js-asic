@@ -278,7 +278,7 @@ let lx_merge x y =
 (* The issue rule (hw/src/barrel.ml's Hz; docs/barrel-rtl.md "Slots and
    hazards"), shared with the compiler's timing (compile/barrel_time.ml),
    which takes each op's facts from its compiled code. *)
-type facts = {
+type facts = Chip_pkg.Issue_rule.Int.facts = {
   reads : int; (* register words read: bit k for rk *)
   writes : int; (* register words written *)
   late : bool; (* the result is made in W: LD, LDX, POP, CRC *)
@@ -293,13 +293,9 @@ let plain = { reads = 0; writes = 0; late = false; port_op = false; port_user = 
 let any = { reads = 0xFF; writes = 0xFF; late = true; port_op = true; port_user = true; control = true }
 
 (* the fewest cycles from the issue of op [j] to that of a later op [i]
-   of the same thread (the D-stage check) *)
-let separation (j : facts) (i : facts) =
-  let raw = j.writes land i.reads <> 0 in
-  List.fold_left max 1
-    [ (if j.control then 3 else 1);
-      (if not raw then 1 else if j.late then 2 else 1);
-      (if j.port_op && i.port_user then 2 else 1) ]
+   of the same thread (the D-stage check): hw/pkg/issue_rule.ml, the one
+   definition, proved against the RTL (make formal-isa, task ISSUE) *)
+let separation = Chip_pkg.Issue_rule.Int.separation
 
 (* the worst separation after any op *)
 let worst_separation = separation any any
@@ -359,7 +355,7 @@ let issue_gap k =
   (w + g - 1) / g * g
 
 let pipe = 4
-let accept = 2
+let accept = Chip_pkg.Pkg.port_accept (* the port's start delay: hw/pkg/pkg.ml, proved by tport_props *)
 
 (* The timing guards (hw/src/barrel.ml, tport.ml section 2; council-1
    H3-H5):

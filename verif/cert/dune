@@ -1,0 +1,10 @@
+; cv: the certifying validator (docs/studies/certify.md): per pair of
+; consecutive cuts, loop-free symbolic execution of the ISA program and of
+; the IR, functional and timing obligations, unbounded by induction over
+; the cut graph.
+(copy_files# ../tv/cert.ml)
+
+(executable
+ (name cv)
+ (flags (:standard -w -26-27-32-33-35-37-39-69))
+ (libraries protodsl protointerp js_asic jscompile jsverif unix protoboards))

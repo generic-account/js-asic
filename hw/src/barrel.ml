@@ -447,6 +447,10 @@ type probe =
   ; pr_replay : Signal.t
   ; pr_pcd : Signal.t
   ; pr_fired_d : Signal.t
+  ; pr_cand : Signal.t (* F: the slot's thread runs (Sched.cand) *)
+  ; pr_accept_d : Signal.t (* D accepts its instruction *)
+  ; pr_fire_f : Signal.t (* F issues an ~on vector *)
+  ; pr_blocked_x : Signal.t (* X's live instruction is blocked (retried) *)
   }
 
 let create_probed (i : _ I.t) : _ O.t * probe =
@@ -1117,6 +1121,10 @@ let create_probed (i : _ I.t) : _ O.t * probe =
     ; pr_replay = replay
     ; pr_pcd = pcd
     ; pr_fired_d = fired
+    ; pr_cand = s.cand
+    ; pr_accept_d = accept_d
+    ; pr_fire_f = s.issue &: fire
+    ; pr_blocked_x = vx &: blocked
     } )
 ;;
 
