@@ -39,6 +39,8 @@
      (the gated rule), and that item starts at the end as an item written
      to the idle port in the cycle of that read (its E_change 2 later);
      with nothing queued the port goes idle (pin to idle, as STOP);
+   - a segment that follows net 3 (f[13], core Seg `Follow: net 3 is
+     the entry's level): its level is the net's each cycle (a cycle later);
    - the coder (x15, Linecoder.Step: the one step): each E_change steps
      a cell (the pin's level, the aux on ck), each E_read takes or emits
      a bit; a word owns its constant cells after its last bit up to the
@@ -80,6 +82,10 @@ let xu_esel = 1
 (* the coder's port word (Linecoder.port_word) *)
 let x_coder = 15
 
+(* f[13], beyond the RTL's bus: a segment's level follows net 3 (core
+   Seg `Follow) while it is current, and holds its last value after *)
+let f_follow = 13
+
 (* phases (tport.ml) *)
 let ph_off = 0
 let ph_ch = 1
@@ -100,8 +106,8 @@ module Make (C : Hardcaml.Comb.S) = struct
     a : t; (* w *)
     b : t; (* w *)
     (* the queue: head (0), pending (1) *)
-    q0v : t; q0s : t; q0dat : t; q0n : t; q0tx : t; q0keep : t; q0last : t; q0rep : t; q0seg : t; q0mon : t; q0arb : t; q0raw : t;
-    q1v : t; q1dat : t; q1n : t; q1tx : t; q1keep : t; q1last : t; q1rep : t; q1seg : t; q1mon : t; q1arb : t; q1raw : t;
+    q0v : t; q0s : t; q0dat : t; q0n : t; q0tx : t; q0keep : t; q0last : t; q0rep : t; q0seg : t; q0mon : t; q0arb : t; q0raw : t; q0fol : t;
+    q1v : t; q1dat : t; q1n : t; q1tx : t; q1keep : t; q1last : t; q1rep : t; q1seg : t; q1mon : t; q1arb : t; q1raw : t; q1fol : t;
     gy : t; (* an item was accepted last cycle *)
     gk : t; (* the bits taken by the current word *)
     gfull : t; (* the current word has taken its n bits (its constant cells run) *)
@@ -115,7 +121,7 @@ module Make (C : Hardcaml.Comb.S) = struct
     gph : t; (* 3 *)
     gcnt : t; (* w + 1 + tk *)
     gtgt : t; (* w *)
-    gseg : t; gsraw : t;
+    gseg : t; gsraw : t; gfol : t; (* the current segment follows net 3 *)
     ghunt : t; ghist : t;
     (* the coder: state, the previous cell's level, the aux, fresh *)
     cs : t; cpl : t; caux : t; cfresh : t;
@@ -137,10 +143,10 @@ module Make (C : Hardcaml.Comb.S) = struct
     let z n = zero n in
     let lb = lb p in
     { mode = z 16; xr = z 3; xc = z 4; xt = z 2; xu = z 3; xcd = z 11; a = z p.w; b = z p.w;
-      q0v = gnd; q0s = gnd; q0dat = z p.d; q0n = z lb; q0tx = gnd; q0keep = gnd; q0last = gnd; q0rep = gnd; q0seg = gnd; q0mon = gnd; q0arb = gnd; q0raw = gnd;
-      q1v = gnd; q1dat = z p.d; q1n = z lb; q1tx = gnd; q1keep = gnd; q1last = gnd; q1rep = gnd; q1seg = gnd; q1mon = gnd; q1arb = gnd; q1raw = gnd;
+      q0v = gnd; q0s = gnd; q0dat = z p.d; q0n = z lb; q0tx = gnd; q0keep = gnd; q0last = gnd; q0rep = gnd; q0seg = gnd; q0mon = gnd; q0arb = gnd; q0raw = gnd; q0fol = gnd;
+      q1v = gnd; q1dat = z p.d; q1n = z lb; q1tx = gnd; q1keep = gnd; q1last = gnd; q1rep = gnd; q1seg = gnd; q1mon = gnd; q1arb = gnd; q1raw = gnd; q1fol = gnd;
       gy = gnd; gk = z lb; gfull = gnd; gacc = z p.d; gres = gnd; gbuf = z p.d; gn = z lb; glast = gnd; gfl = z 5; glvl = gnd; gdrv = gnd;
-      gph = z 3; gcnt = z (p.w + 1 + p.tk); gtgt = z p.w; gseg = gnd; gsraw = gnd; ghunt = gnd; ghist = z p.d;
+      gph = z 3; gcnt = z (p.w + 1 + p.tk); gtgt = z p.w; gseg = gnd; gsraw = gnd; gfol = gnd; ghunt = gnd; ghist = z p.d;
       cs = z p.sb; cpl = gnd; caux = gnd; cfresh = vdd; pin1 = gnd; nets1 = z 4 }
 
   (* the first valid value, else [default] *)
@@ -283,6 +289,8 @@ module Make (C : Hardcaml.Comb.S) = struct
     let fb k = bit i.f k in
     let f_tx = fb Tport.f_tx and f_keep = fb Tport.f_keep and f_last = fb Tport.f_last and f_rep = fb Tport.f_rep and f_seg = fb Tport.f_seg in
     let f_mon = fb Tport.f_mon and f_arb = fb Tport.f_arb and f_raw = fb Tport.f_raw in
+    (* f[13] (not on the RTL's bus): a segment whose level follows net 3 *)
+    let f_fol = if width i.f > f_follow then fb f_follow else gnd in
     let f_dat = sel_bottom i.wd d in
     (* the queue after this cycle *)
     let pop0 = startseg |: take |: tail |: lend in
@@ -328,9 +336,10 @@ module Make (C : Hardcaml.Comb.S) = struct
       q0mon = hsel ~q1:s.q1mon ~bus:f_mon ~cur:s.q0mon;
       q0arb = hsel ~q1:s.q1arb ~bus:f_arb ~cur:s.q0arb;
       q0raw = hsel ~q1:s.q1raw ~bus:f_raw ~cur:s.q0raw;
+      q0fol = hsel ~q1:s.q1fol ~bus:f_fol ~cur:s.q0fol;
       q0s = mux2 (head_from_q1 |: push0) gnd (mux2 rearm gnd (mux2 startword vdd s.q0s));
       q1dat = p1 s.q1dat f_dat; q1n = p1 s.q1n f_n; q1tx = p1 s.q1tx f_tx; q1keep = p1 s.q1keep f_keep; q1last = p1 s.q1last f_last;
-      q1rep = p1 s.q1rep f_rep; q1seg = p1 s.q1seg f_seg; q1mon = p1 s.q1mon f_mon; q1arb = p1 s.q1arb f_arb; q1raw = p1 s.q1raw f_raw;
+      q1rep = p1 s.q1rep f_rep; q1seg = p1 s.q1seg f_seg; q1mon = p1 s.q1mon f_mon; q1arb = p1 s.q1arb f_arb; q1raw = p1 s.q1raw f_raw; q1fol = p1 s.q1fol f_fol;
       gk = mux2 (head_from_q1 |: push0 |: rpt |: lend) (zero lb) (mux2 (bit_in &: ~:(s.gk ==: s.q0n)) (s.gk +:. 1) s.gk);
       gfull = mux2 (head_from_q1 |: push0 |: rpt |: lend |: w_stop) gnd (mux2 (perd_d &: full_after) vdd s.gfull);
       gacc = mux2 head_from_q1 s.q1dat (mux2 push0 f_dat (mux2 bit_in acc_sh s.gacc));
@@ -342,8 +351,8 @@ module Make (C : Hardcaml.Comb.S) = struct
       gres = mux2 w_stop gnd (mux2 (deposit &: ~:over) vdd (mux2 i.rd gnd s.gres));
       gfl = set |: (s.gfl &: ~:clr);
       glvl =
-        prio ~default:s.glvl
-          [ (stop_like |: (idle &: ~:(s.gseg)) |: gpark, idle_lvl); (startseg, s.q0keep); (word_ev, word_lvl) ];
+        prio ~default:(mux2 (s.gseg &: s.gfol &: g_ch) (bit i.nets 3) s.glvl)
+          [ (stop_like |: (idle &: ~:(s.gseg)) |: gpark, idle_lvl); (startseg, mux2 s.q0fol (bit i.nets 3) s.q0keep); (word_ev, word_lvl) ];
       gdrv = prio ~default:s.gdrv [ (stop_like |: (idle &: ~:(s.gseg)), idle_drv); (gpark, gnd); (start |: nextb, s.q0tx) ];
       gph =
         prio ~default:s.gph
@@ -353,6 +362,7 @@ module Make (C : Hardcaml.Comb.S) = struct
       gtgt = prio ~default:s.gtgt [ (startseg, sel_bottom s.q0dat w); (word_ev, s.a); (cw_load |: rd_restart, s.a); (perd, s.b) ];
       gseg = mux2 (stop_like |: gpark) gnd (mux2 pech startseg s.gseg);
       gsraw = mux2 pech (startseg &: s.q0raw) s.gsraw;
+      gfol = mux2 (stop_like |: gpark) gnd (mux2 pech (startseg &: s.q0fol) s.gfol);
       (* the coder's state: stepped at each read; fresh after idle, a
          segment, a raw word *)
       cs = prio ~default:s.cs [ (perd, mux2 s.q0raw base cell.nxt); (fresh_now, base) ];
