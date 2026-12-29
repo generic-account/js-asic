@@ -420,9 +420,24 @@ let fifo t inst name =
 (* packed FIFOs: the host keeps half a ring word *)
 let half : (string, int) Hashtbl.t = Hashtbl.create 4
 
+(* r4-oracles: the host's half words are per chip (a bench of two chips
+   with the same instance and FIFO names shared them) *)
+let uids : (t * int) list ref = ref []
+
+let uid t =
+  match List.assq_opt t !uids with
+  | Some k -> k
+  | None ->
+      let k = List.length !uids in
+      uids := (t, k) :: !uids;
+      k
+
+let key_of t inst name = Printf.sprintf "%d:%s.%s" (uid t) inst name
+(* /r4-oracles *)
+
 let push t inst name v =
   let f = fifo t inst name in
-  let key = inst ^ "." ^ name in
+  let key = key_of t inst name in
   if f.f_packed then (
     match Hashtbl.find_opt half key with
     | Some lo ->
@@ -433,28 +448,35 @@ let push t inst name v =
 
 (* a packed FIFO's lone last byte goes as a word of its own *)
 let flush_pushes t =
-  Hashtbl.iter
-    (fun key lo ->
-      match String.split_on_char '.' key with
+  let mine = Printf.sprintf "%d:" (uid t) in
+  let keys = Hashtbl.fold (fun key lo acc -> if String.starts_with ~prefix:mine key then (key, lo) :: acc else acc) half [] in
+  List.iter
+    (fun (key, lo) ->
+      Hashtbl.remove half key;
+      match String.split_on_char '.' (String.sub key (String.length mine) (String.length key - String.length mine)) with
       | [ inst; name ] ->
           let f = fifo t inst name in
           submit t [ H.Write (H.window f.f_ch, [ lo; 0 ]) ] (fun _ -> host_ev t "push" inst name (Printf.sprintf "%x" lo))
       | _ -> ())
-    half;
-  Hashtbl.reset half
+    keys
 
 let pending_pop : (string, int list) Hashtbl.t = Hashtbl.create 4
 
-(* a pop: the count, then the window if a whole value is there *)
+(* a pop: the count, then the window if a whole value is there.
+   r4-oracles: whether a packed word's high byte is waiting is decided
+   when the pop's turn comes in the host's queue, not when it is asked
+   (two pops asked before the first's word was read both read a word,
+   and the first word's high byte was lost) *)
 let pop t inst name =
   let f = fifo t inst name in
-  let key = inst ^ "." ^ name in
+  let key = key_of t inst name in
+  submit t [] (fun _ ->
   match Hashtbl.find_opt pending_pop key with
   | Some (v :: rest) ->
       (* the high byte of a packed word read earlier *)
-      submit t [] (fun _ -> Hashtbl.replace pending_pop key rest; host_ev t "pop" inst name (Printf.sprintf "%x" v))
+      Hashtbl.replace pending_pop key rest; host_ev t "pop" inst name (Printf.sprintf "%x" v)
   | _ ->
-      submit t (H.count_ops f) (fun res ->
+      submit_front t (H.count_ops f) (fun res ->
           let count = match res with [ b ] -> List.hd (H.words16 b) | _ -> 0 in
           let need = if f.f_packed then 1 else H.words_of_width f.f_width in
           if count >= need then
@@ -466,7 +488,7 @@ let pop t inst name =
                       Hashtbl.replace pending_pop key [ w lsr 8 ];
                       host_ev t "pop" inst name (Printf.sprintf "%x" (w land 255))
                   | _ -> ())
-                else host_ev t "pop" inst name (Printf.sprintf "%x" (H.join ws land if f.f_width >= 62 then -1 else (1 lsl f.f_width) - 1))))
+                else host_ev t "pop" inst name (Printf.sprintf "%x" (H.join ws land if f.f_width >= 62 then -1 else (1 lsl f.f_width) - 1)))))
 
 let show_status (running, done_, failed, code) = if failed then Printf.sprintf "failed %d" code else if running then "busy" else if done_ then "done" else "idle"
 

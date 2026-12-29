@@ -3948,7 +3948,17 @@ let line_conf st (l : line) ~recv ~chars ~readback =
   match l.timing with
   | Period { bit; sample; resync } ->
       let p = time_min bit in
+      (* r4-oracles: a Manchester receive's a = 3p/4, floored, stays: the
+         port takes the first edge MORE than a cycles after the last
+         middle (edges at +1..+a are ignored), so its threshold is
+         3p/4 + 1, = the interpreter's (3p+3)/4 (manchester_gap) at
+         eth10's 6 cycles (5); measured on the RTL with the oracle's
+         jitter sweep (docs/verification-oracles.md: a = 5 made it fail
+         from +-4 ns). At p = 4k+0 the port's threshold is one cycle
+         later than the interpreter's (3k + 1 vs 3k): both separate a
+         boundary (+2k) from a middle (+4k). *)
       let a = match sample with Some s -> time_min s | None -> if l.coding = Manchester then if recv then 3 * p / 4 else p / 2 else p / 2 in
+      (* /r4-oracles *)
       let es = if chars then Pm.es lor (if l.idle = Low then Pm.erise else Pm.efall) else 0 in
       let rsy = if resync <> None then Pm.rsy lor Pm.efall else 0 in
       (* phases over 4095 cycles: the port's tick select (x8), constant
