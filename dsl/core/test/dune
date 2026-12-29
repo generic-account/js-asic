@@ -2,9 +2,9 @@
 ; and Cond_spec against the cond unit (hw/src/cond.ml), in Cyclesim:
 ; random legal command streams, every output each cycle.
 (executables
- (names test_port_spec test_cond_spec)
- (modules test_port_spec test_cond_spec)
- (libraries jscore js_asic hardcaml linecoder))
+ (names test_port_spec test_cond_spec test_core_interp)
+ (modules test_port_spec test_cond_spec test_core_interp)
+ (libraries jscore js_asic hardcaml linecoder protodsl))
 
 (rule
  (alias runtest)
