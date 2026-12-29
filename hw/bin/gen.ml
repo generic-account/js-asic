@@ -25,6 +25,7 @@ let props : (string * (module Props)) list =
   ; "bchan", (module Js_asic.Bchan_props)
   ; "tport", (module Js_asic.Tport_props)
   ; "tport_line", (module Js_asic.Tport_props.Line)
+  ; "tport_ahead", (module Js_asic.Tport_props.Ahead)
   ; "cond", (module Js_asic.Cond_props)
   ; "data1p", (module Js_asic.Data1p_props)
   ]

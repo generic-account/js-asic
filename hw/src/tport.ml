@@ -180,7 +180,8 @@
        0 one cycle, 1 2^(t/2) cycles (16), 2 and 3 2^t cycles (256). It
        scales a, b and segment counts (not raw segments); see section 3.
      x9 line (features nrzi, lend, pair; section 9): bit 0 rel, 1 inv,
-       2 end, 4:3 esel, 5 pair.
+       2 end, 4:3 esel, 5 pair; 6 keep (feature ahead with lend, section
+       10).
      x127 (x_none): no register; a CFG to it changes nothing, so the
        barrel's PCFG p, x127 is only a wait for p's idle (the compiler's
        hand-over of a shared clock pin, bchip.ml).
@@ -300,7 +301,8 @@
      must be written (accepted) by c - 2. It may be written once txr is
      1. txr is 1 from the cycle after the current item left the buffer
      (one cycle after it was written to an idle port), except while a
-     keep word is in its last bit, when the result needs the buffer. If
+     keep word is in its last bit, when the result needs the buffer
+     (not with feature ahead, section 10). If
      it is late, at c the port goes idle (pin to idle, unless the previous
      item was a segment, which holds), and flag under is set unless the
      previous item had last = 1 or co is on. A rep word repeats instead of
@@ -310,7 +312,8 @@
    - Results: a result is valid (rxv) from the cycle after the word's last
      read. It must be taken (rd while rxv) by the next deposit cycle; rd
      in that same cycle counts. Otherwise flag over is set and the new
-     word is dropped (the old one stays). While a result is held, txr = 0.
+     word is dropped (the old one stays). While a result is held, txr = 0
+     (not with feature ahead: the result has its own register).
    - Readback: at each E_read of a driven TX word with mon, mis is set if
      the read level differs from the driven one. With arb, a driven 1 read
      as 0 is not a mismatch: it sets lost, the word becomes a repeating RX
@@ -490,7 +493,42 @@
    run-to-run spread is 1-2k): B +3.1k, C +3.0k; longest path B 8.44,
    C 8.50 ns (60 MHz: 16.7). odr (section 4): one flop a port, lead
    +138, uio +91, uo +36 um2: about +0.37k on B or C (1 lead, 1 uio,
-   4 uo). *)
+   4 uo).
+
+   ==== 10. Lookahead (feature ahead; package token +ahead, F8 + F9) ====
+
+   Package C's port 1 (hw/pkg/pkg.ml). One cause behind several asks
+   (docs/studies/freeze.md, F8 + F9): the port's one item buffer also held
+   the result, so nothing could be queued behind a keep word in its last
+   bit or while a result was unread (a repeating 1-bit RX word blocked the
+   port for good), and lend had to drop the queue.
+   - Result register (F8): a result (a word's deposit, a stamp, a lend
+     end) goes to a d-bit register of its own; q shows it while rxv. txr
+     is then 1 whenever the buffer is free: neither a keep word's last
+     bit nor a held result makes it 0. The result rules are as in section
+     3 (valid from the cycle after the last read, taken by the next
+     deposit, else over and the new word dropped).
+   - x9 keep (bit 6, with lend; F9), two rules:
+     - lend keeps the queue: an RX word that a read seeing net[esel]
+       ends deposits its bits so far and sets lost as in section 9, and
+       the port goes idle as after STOP (the pin to its idle level and
+       drive), but the pending item stays, and an item written in that
+       cycle is accepted. The pending item (or the one accepted) then
+       starts as an item written to the idle port in the cycle of that
+       read: its E_change 2 cycles later, as from idle (a hunt hunts, es
+       / rsy wait for their edge, the stuff run and the NRZI line start
+       from idle). So a reply queued behind a receive starts as the
+       receive ends: USB's turnaround segment and then the answer, after
+       the EOP's first SE0 read; a receive queued behind it hunts the
+       next packet.
+     - the hunt restarts at the net: a read of a hunting RX word that
+       sees net[esel] does not end it; it is dropped, and the hunt starts
+       again as from idle (its history the idle line's bits, NRZI's line
+       before the next read idle_lvl). USB: a hunt that starts in the
+       EOP's SE0 finds no SYNC in it nor in its SE0-to-J change.
+     Without keep, lend is as in section 9 (with ahead the result still
+     goes to the register).
+   Not with psel. Area and path: docs/studies/freeze.md (F8 + F9). *)
 open! Base
 open Hardcaml
 open Signal
@@ -518,6 +556,12 @@ type features =
   ; lend : bool (* x9 end: an RX word ends at a read that sees net[esel] high *)
   ; pair : bool (* x9 pair: aux = the pin's complement, a segment with mon: the pin's level *)
   (* ---- end F2 ---- *)
+  (* ---- F8 + F9 ahead ---- *)
+  ; ahead : bool
+    (* the result register apart from the item buffer (F8); with lend:
+       the hunt restarts at a read that sees the net, and a lend end keeps
+       the queued item (F9); section 10 *)
+  (* ---- end F8 + F9 ---- *)
   (* ---- R6' odr ---- *)
   ; odr : bool
     (* with od: pin_oe is a flop, loaded with drv & ~(od & lvl) of the next
@@ -537,7 +581,7 @@ type params =
   ; silicon : bool
   }
 
-let version = 4
+let version = 5
 
 let all =
   { drive = true
@@ -560,6 +604,7 @@ let all =
   ; nrzi = false
   ; lend = false
   ; pair = false
+  ; ahead = false
   ; odr = false
   ; tick = 8
   }
@@ -644,6 +689,7 @@ let xl_inv = 1
 let xl_end = 2
 let xl_esel = 3 (* 2 bits *)
 let xl_pair = 5
+let xl_keep = 6 (* feature ahead (F9): a lend end keeps the queue; the hunt restarts at the net *)
 
 (* an entry's fields *)
 let e_pin = 0 (* 3 bits: v, rel, xs *)
@@ -850,7 +896,8 @@ let check p =
   if p.feat.psel && not p.feat.drive then raise_s [%message "Tport: psel needs drive"];
   if p.feat.pair && not (p.feat.drive && p.feat.mon) then raise_s [%message "Tport: pair needs drive and mon"];
   if p.feat.lend && p.nets = 0 then raise_s [%message "Tport: lend needs nets"];
-  if p.feat.odr && not p.feat.od then raise_s [%message "Tport: odr needs od"]
+  if p.feat.odr && not p.feat.od then raise_s [%message "Tport: odr needs od"];
+  if p.feat.ahead && p.feat.psel then raise_s [%message "Tport: ahead not with psel"]
 ;;
 
 (* Everything the proofs look at. *)
@@ -923,7 +970,7 @@ type monitor =
   ; k_raw : Signal.t
   ; b_raw : Signal.t
   ; late_now : Signal.t
-  ; xline : Signal.t (* extended register 9, 6 bits, absent bits 0 *)
+  ; xline : Signal.t (* extended register 9, 7 bits, absent bits 0 *)
   ; rprev : Signal.t (* nrzi: the line's level before the read *)
   ; lend_now : Signal.t (* lend: the RX word ends at this read *)
   ; run : Signal.t (* stuff: the run of equal bits / ones *)
@@ -932,6 +979,8 @@ type monitor =
   ; trl : Signal.t (* stuff: the current stuff bit follows the word's last data bit *)
   ; prv : Signal.t (* stuff: the last bit *)
   ; xstuff : Signal.t (* extended register 6, 5 bits, absent bits 0 *)
+  ; qr : Signal.t (* ahead: the result register (else the buffer holds the result) *)
+  ; hrst : Signal.t (* ahead: a hunting read sees the lend net: the hunt restarts *)
   }
 
 module Make (P : sig
@@ -1030,6 +1079,7 @@ struct
     | 2 | 3 -> ft.lend
     | 4 -> ft.lend && p.nets > 2
     | 5 -> ft.pair
+    | 6 -> ft.lend && ft.ahead
     | _ -> false
   ;;
 
@@ -1106,12 +1156,13 @@ struct
     and st_eq = bit xstuff xs_eq
     and st_k = select xstuff 4 2 in
     let xtick = creg ~en:(cfgx x_tick) ~width:2 xtick_present in
-    let xline = creg ~en:(cfgx x_line) ~width:6 xline_present in
+    let xline = creg ~en:(cfgx x_line) ~width:7 xline_present in
     let rel_m = bit xline xl_rel
     and inv_m = bit xline xl_inv
     and end_m = bit xline xl_end
     and esel = select xline 4 3
-    and pair_m = bit xline xl_pair in
+    and pair_m = bit xline xl_pair
+    and keep_m = bit xline xl_keep in
     let ps_on = bit xpsel xp_on
     and ps_net = bit xpsel xp_net
     and ps_sel = select xpsel 3 2 in
@@ -1274,6 +1325,10 @@ struct
        the word there (that read is not a bit of it): its bits so far are
        deposited, the items queued are dropped, flag lost is set *)
     let lend_now = if ft.lend then end_m &: erd &: ~:k_tx &: k_keep &: net_at esel else gnd in
+    (* ahead (F9): a hunting read that sees the net does not end the word;
+       the hunt restarts there, as from idle *)
+    let hrst = if ft.lend && ft.ahead && ft.hs then keep_m &: lend_now &: hunt_v else gnd in
+    let lend_now = if ft.ahead then lend_now &: ~:hrst else lend_now in
     (* the word ends at its last data bit's read, unless a stuff bit follows
        (it ends at that one's read) *)
     (* trl: the stuff bit after the word's last data bit is current (a
@@ -1288,7 +1343,7 @@ struct
     let hh = wire hw in
     let hh_new = if hw = 1 then rxd else select hh (d - 2) 0 @: rxd in
     let hmask = concat_lsb (List.init hw ~f:(fun j -> of_int ~width:lb j <=: left)) in
-    let hunt_found = hunt_v &: erd &: ((hh_new ^: sel_bottom sr hw) &: hmask ==:. 0) &: ~:lend_now in
+    let hunt_found = hunt_v &: erd &: ((hh_new ^: sel_bottom sr hw) &: hmask ==:. 0) &: ~:lend_now &: ~:hrst in
     (* readback *)
     let lost_now = if ft.mon then k_arb &: erd &: k_tx &: drv &: lv0 &: ~:rx else gnd in
     let mis_now =
@@ -1308,9 +1363,14 @@ struct
     let psc = if ft.psel then ps_on else gnd in
     let full2_v = if ft.psel then full2 else gnd in
     let take_pre = full &: ~:lost_now &: (lastrd |: (c_start &: k_seg) |: ~:cv) &: ~:w_stop in
-    let txr = (~:full |: (psc &: ~:full2_v &: cv &: ~:take_pre)) &: ~:res &: ~:blk in
-    (* lend drops the queue, an item written in the same cycle too *)
-    let item_ok = w_item &: txr &: ~:lost_now &: ~:lend_now in
+    (* ahead (F8): the result has its own register; neither a held result
+       nor a keep word's last bit holds the buffer *)
+    let res_blk = if ft.ahead then gnd else res |: blk in
+    let txr = (~:full |: (psc &: ~:full2_v &: cv &: ~:take_pre)) &: ~:res_blk in
+    (* lend drops the queue, an item written in the same cycle too (ahead:
+       the queue stays) *)
+    let lend_drop = if ft.ahead then lend_now &: ~:keep_m else lend_now in
+    let item_ok = w_item &: txr &: ~:lost_now &: ~:lend_drop in
     let item_ok2 = item_ok &: full in
     let item_ok = item_ok &: ~:full in
     let f_idx = List.init lb ~f:Fn.id @ [ f_tx; f_keep; f_last; f_rep; f_seg ] in
@@ -1404,7 +1464,7 @@ struct
     (* pair: the current segment drives aux = level (it had mon; the item
        flags are the next item's once a segment starts) *)
     same <== (if ft.pair then r (mux2 (w_stop |: lend_now) gnd (mux2 ech (seg_start &: k_mon) same)) else gnd);
-    full <== r (mux2 w_stop gnd (mux2 item_ok vdd (mux2 (take_buf |: lost_now |: lend_now) gnd full)));
+    full <== r (mux2 w_stop gnd (mux2 item_ok vdd (mux2 (take_buf |: lost_now |: lend_drop) gnd full)));
     (if ft.psel
      then full2 <== r (mux2 (w_stop |: take_buf |: lost_now) gnd (mux2 item_ok2 vdd full2))
      else full2 <== gnd);
@@ -1412,7 +1472,15 @@ struct
     (* a word that ends at a trailing stuff bit has its last data bit in sr *)
     let sr_dep = if ft.stuff || ft.lend then mux2 (skip |: lend_now) sr sr_sh else sr_sh in
     let dep_val = if ft.stamp then mux2 stamp_ev (sel_bottom i.tbase d) sr_dep else sr_dep in
-    buf <== gr ~en:(item_ok |: dep_ok) (mux2 item_ok wdd dep_val);
+    let qr =
+      if ft.ahead
+      then (
+        buf <== gr ~en:item_ok wdd;
+        gr ~en:dep_ok dep_val)
+      else (
+        buf <== gr ~en:(item_ok |: dep_ok) (mux2 item_ok wdd dep_val);
+        buf)
+    in
     res <== r (mux2 w_stop gnd (mux2 dep_ok vdd (mux2 i.rd gnd res)));
     (* the timer *)
     let load_a =
@@ -1559,15 +1627,15 @@ struct
        (* the line before the hunt: idle_lvl bits, as decoded (nrzi: no
           change, so inv with rel) *)
        let hidle = if ft.nrzi then mux2 rel_m inv_m (idle_lvl ^: inv_m) else idle_lvl in
-       hh <== gr ~en:(hunt_start |: (hunt_v &: erd)) (mux2 hunt_start (repeat hidle hw) hh_new))
+       hh <== gr ~en:(hunt_start |: (hunt_v &: erd)) (mux2 (hunt_start |: hrst) (repeat hidle hw) hh_new))
      else (
        hunt <== gnd;
        hh <== zero hw));
     eprev <== r esrc;
     (* late: an item marked f_late (the barrel's @T guard) is accepted *)
-    let late_now = w_item &: txr &: ~:lost_now &: ~:lend_now &: bit i.f f_late in
+    let late_now = w_item &: txr &: ~:lost_now &: ~:lend_drop &: bit i.f f_late in
     (if ft.nrzi
-     then rprev <== r (mux2 erd rx (mux2 p_off idle_lvl (mux2 seg_start k_keep rprev)))
+     then rprev <== r (mux2 hrst idle_lvl (mux2 erd rx (mux2 p_off idle_lvl (mux2 seg_start k_keep rprev))))
      else rprev <== gnd);
     let set = concat_lsb [ idle_end &: ~:k_last &: ~:co_m; over_now; mis_now; lost_now |: lend_now; late_now ] in
     let clr = mux2 w_clr (sel_bottom i.f nflags) (zero nflags) in
@@ -1589,7 +1657,7 @@ struct
            else if aux_out
            then (co_m |: cm) &: ~:(cod &: ck_now)
            else gnd)
-      ; q = buf
+      ; q = qr
       ; txr
       ; rxv = res
       ; flags = fl
@@ -1674,6 +1742,8 @@ struct
       ; trl
       ; prv
       ; xstuff
+      ; qr
+      ; hrst
       }
     in
     o, m

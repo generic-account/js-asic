@@ -1310,3 +1310,169 @@ let%expect_test "odr: pin_oe a flop, equal cycle by cycle to the combinational o
     |}]
 ;;
 (* ---- end R6' ---- *)
+
+(* ---- F8 + F9 ahead ---- *)
+(* section 10: the result register, x9 keep (lend keeps the queue; the
+   hunt restarts at the net) *)
+module UA = Bench (struct
+    let p =
+      { Tp.default with
+        feat = { Tp.all with stuff = true; nrzi = true; lend = true; pair = true; hs = true; ahead = true }
+      }
+  end)
+
+let line_cfg_a ?(keep = true) h =
+  UA.cfgx h x_stuff (1 lor (6 lsl xs_k));
+  UA.cfgx h x_line ((1 lsl xl_rel) lor (1 lsl xl_inv) lor (1 lsl xl_end) lor (Bool.to_int keep lsl xl_keep))
+
+let%expect_test "ahead: an item queued behind a 1-bit repeating RX word and while a result is held" =
+  let h = B.create () in
+  B.cfg h ~mode:[] ~a:2 ~b:2;
+  ignore (B.item h ~keep:true ~rep:true ~n:1 0 : int);
+  B.steps h 20;
+  Stdio.printf "without: rxv %d txr %d\n" (B.rxv h) (Bits.to_int !(h.oa.txr));
+  let h = UA.create () in
+  UA.cfg h ~mode:[] ~a:2 ~b:2;
+  ignore (UA.item h ~keep:true ~rep:true ~n:1 0 : int);
+  UA.steps h 20;
+  Stdio.printf "ahead: rxv %d txr %d\n" (UA.rxv h) (Bits.to_int !(h.oa.txr));
+  [%expect {|
+    without: rxv 1 txr 0
+    ahead: rxv 1 txr 1
+    |}]
+;;
+
+(* An IN token, then the reply queued behind it: the EOP's RX word (ended
+   by lend at the first SE0 read, its queue kept), a released J segment
+   of [c] cycles, then SYNC + NAK, SE0, J. Measured: the reply's SYNC
+   start (its first K) after the host's SE0-to-J (USB 7.1.18.1: 2 .. 6.5
+   bit times, 10 .. 32 cycles). Then the next packet is hunted by an RX
+   word queued behind the reply's last segment (its PID read). *)
+let%expect_test "ahead: reply at the EOP (USB turnaround) and the next packet hunted" =
+  let run ~pb ~c =
+    let h = UA.create () in
+    UA.cfg h ~mode:[ m_idle_lvl, 1; m_rsy, 1; m_erise, 1; m_efall, 1; m_hs, 1 ] ~a:2 ~b:3;
+    line_cfg_a h;
+    UA.cfgx h x_line ((1 lsl xl_rel) lor (1 lsl xl_inv) lor (1 lsl xl_end) lor (1 lsl xl_keep) lor (1 lsl xl_pair));
+    ignore (UA.stop h : int);
+    UA.steps h 3;
+    let o = 40 in
+    let bits = bytes_lsb [ 0x80; 0x69 ] @ bits_lsb 0x15 11 @ bits_lsb 0x0B 5 in
+    let wave = host_wave ~o ~pb bits in
+    let nb = List.length (usb_stuff bits) in
+    let se0 = o + Float.to_int (Float.round_up (pb *. Float.of_int nb)) in
+    let j = o + Float.to_int (Float.round_up (pb *. Float.of_int (nb + 2))) in
+    (* the host's next token, 3 bit times after the device's EOP: set below *)
+    let next = ref (fun _ -> 1, 0) in
+    h.other <- (fun t -> if t < j + 200 then fst (wave t) else fst (!next t));
+    h.nets <- (fun k t -> if k = 0 && Poly.((if t < j + 200 then wave t else !next t) = (0, 0)) then 1 else 0);
+    ignore (UA.item h ~keep:true ~rep:true ~n:8 0x01 : int) (* SYNC hunt *);
+    let got = ref [] in
+    let queue = ref [ `Rx 11; `Rx 5; `Rx 16; `Seg c; `Tx 0x80; `Tx 0x5A; `Se0; `J; `Rel; `Hunt ] in
+    let push () =
+      match !queue with
+      | [] -> ()
+      | x :: rest ->
+        if Bits.to_int !(h.oa.txr) = 1
+        then (
+          queue := rest;
+          ignore
+            (match x with
+             | `Rx n -> UA.item h ~keep:true ~n 0
+             | `Seg c -> UA.item h ~seg:true ~keep:true ~n:1 c
+             | `Tx v -> UA.item h ~tx:true ~n:8 v
+             | `Se0 -> UA.item h ~seg:true ~tx:true ~mon:true ~n:1 10
+             | `J -> UA.item h ~seg:true ~tx:true ~keep:true ~n:1 5
+             | `Rel -> UA.item h ~seg:true ~keep:true ~n:1 1
+             | `Hunt -> UA.item h ~keep:true ~n:8 0x01
+              : int))
+    in
+    while h.now < 1200 do
+      if UA.rxv h = 1 then got := (snd (UA.read h), UA.flags h) :: !got
+      else if List.is_empty !queue || Bits.to_int !(h.oa.txr) = 0 then UA.step h
+      else push ();
+      (* the host's next packet *)
+      if h.now = j + 200 then (
+        next := host_wave ~o:(j + 205) ~pb (bytes_lsb [ 0x80; 0xA5 ]))
+    done;
+    let k = UA.first (fun t -> UA.ours_oe h t = 1) ~lo:j ~hi:900 in
+    let rel = UA.first (fun t -> UA.ours_oe h t = 1 && UA.ours_oe h (t + 1) = 0) ~lo:j ~hi:899 in
+    Stdio.printf "pb %.4f c %d: SE0 %d J %d reply at %s, released %s;" pb c se0 j
+      (match k with Some t -> Printf.sprintf "%d (+%d)" t (t - j) | None -> "-")
+      (match rel with Some t -> Int.to_string (t + 1) | None -> "-");
+    List.iter (List.rev !got) ~f:(fun (v, fl) -> Stdio.printf " %x/%d" v fl);
+    Stdio.printf "\n"
+  in
+  List.iter [ 5.0; 5.0 *. 1.0025; 5.0 *. 0.9975 ] ~f:(fun pb -> run ~pb ~c:16);
+  [%expect {|
+    pb 5.0000 c 16: SE0 200 J 210 reply at 223 (+13), released 318; 6900/0 2a0/0 5800/0 0/8 a500/8
+    pb 5.0125 c 16: SE0 201 J 211 reply at 224 (+13), released 319; 6900/0 2a0/0 5800/0 0/8 a500/8
+    pb 4.9875 c 16: SE0 200 J 210 reply at 223 (+13), released 318; 6900/0 2a0/0 5800/0 0/8 a500/8
+    |}]
+;;
+(* Receive-ahead: a SETUP token, then the host's DATA0 [gap] bit times
+   after the token's EOP (7.1.18: 2 bits at least). The DATA0's hunt is
+   queued behind the token's EOP RX word before the EOP; it starts at the
+   lend, in the SE0, where its reads restart the hunt (x9 keep), so it
+   finds the DATA0's SYNC and no false one in the EOP (the hunt pattern is
+   SYNC's last 2 bits, KK, as usb_fs's). Without keep the lend drops it:
+   nothing is read. With resync the queued hunt waits for the SOP's edge
+   (an RX word from idle under rsy); without it, it hunts from the SE0. *)
+let%expect_test "ahead: receive-ahead, the next packet's hunt queued behind the EOP" =
+  let run ?(rsy = 1) ~keep ~pb ~gap () =
+    let h = UA.create () in
+    UA.cfg h ~mode:[ m_idle_lvl, 1; m_rsy, rsy; m_erise, 1; m_efall, 1; m_hs, 1 ] ~a:2 ~b:3;
+    line_cfg_a ~keep h;
+    ignore (UA.stop h : int);
+    UA.steps h 3;
+    let o = 40 in
+    let tok = bytes_lsb [ 0x80; 0x2D ] @ bits_lsb 0x15 11 @ bits_lsb 0x0B 5 in
+    let nb = List.length (usb_stuff tok) in
+    let o2 = o + Float.to_int (Float.round_up (pb *. Float.of_int (nb + 3 + gap))) in
+    let data = [ 0xC3; 0x80; 0x06; 0x00; 0x01; 0x00; 0x00; 0x40; 0x00 ] in
+    let w1 = host_wave ~o ~pb tok and w2 = host_wave ~o:o2 ~pb (bytes_lsb (0x80 :: data)) in
+    let wave t = if t < o2 then w1 t else w2 t in
+    h.other <- (fun t -> fst (wave t));
+    h.nets <- (fun k t -> if k = 0 && Poly.(wave t = (0, 0)) then 1 else 0);
+    ignore (UA.item h ~keep:true ~n:2 0b01 : int) (* KK *);
+    let queue = ref ([ 6; 11; 5; 16; -2; 6 ] @ List.init (List.length data - 1) ~f:(fun _ -> 8)) in
+    let got = ref [] in
+    while h.now < 1400 do
+      if UA.rxv h = 1 then got := (snd (UA.read h), UA.flags h) :: !got
+      else (
+        match !queue with
+        | n :: rest when Bits.to_int !(h.oa.txr) = 1 ->
+          queue := rest;
+          ignore (if n = -2 then UA.item h ~keep:true ~n:2 0b01 else UA.item h ~keep:true ~n 0 : int)
+        | _ -> UA.step h)
+    done;
+    let r = List.rev !got in
+    (* the PID from its 2 + 6 bits, then the bytes *)
+    let bytes =
+      match List.drop r 5 with
+      | (k, _) :: (p6, _) :: rest -> ((k lsr 14) lor ((p6 lsr 10) lsl 2)) :: List.map rest ~f:(fun (v, _) -> v lsr 8)
+      | _ -> []
+    in
+    Stdio.printf "keep %b rsy %d pb %.4f gap %d: token %s; data %s\n" keep rsy pb gap
+      (String.concat ~sep:" " (List.map (List.take r 4) ~f:(fun (v, fl) -> Printf.sprintf "%x/%d" v fl)))
+      (if List.equal Int.equal bytes data then "ok" else String.concat ~sep:" " (List.map bytes ~f:(Printf.sprintf "%02x")))
+  in
+  List.iter [ 2; 3; 6 ] ~f:(fun gap -> run ~keep:true ~pb:5.0 ~gap ());
+  run ~keep:true ~pb:(5.0 *. 1.0025) ~gap:2 ();
+  run ~keep:true ~pb:(5.0 *. 0.9975) ~gap:2 ();
+  run ~keep:false ~pb:5.0 ~gap:2 ();
+  (* without resync the hunt starts in the SE0 (no edge to wait for):
+     the restart at the net keeps the EOP out of it *)
+  List.iter [ 2; 3 ] ~f:(fun gap -> run ~rsy:0 ~keep:true ~pb:5.0 ~gap ());
+  [%expect {|
+    keep true rsy 1 pb 5.0000 gap 2: token 4000/0 2c00/0 2a0/0 5800/0; data ok
+    keep true rsy 1 pb 5.0000 gap 3: token 4000/0 2c00/0 2a0/0 5800/0; data ok
+    keep true rsy 1 pb 5.0000 gap 6: token 4000/0 2c00/0 2a0/0 5800/0; data ok
+    keep true rsy 1 pb 5.0125 gap 2: token 4000/0 2c00/0 2a0/0 5800/0; data ok
+    keep true rsy 1 pb 4.9875 gap 2: token 4000/0 2c00/0 2a0/0 5800/0; data ok
+    keep false rsy 1 pb 5.0000 gap 2: token 4000/0 2c00/0 2a0/0 5800/0; data 0c 68 00 10 00 00 00 04
+    keep true rsy 0 pb 5.0000 gap 2: token 4000/0 2c00/0 2a0/0 5800/0; data ok
+    keep true rsy 0 pb 5.0000 gap 3: token 4000/0 2c00/0 2a0/0 5800/0; data ok
+    |}]
+;;
+(* ---- end F8 + F9 ---- *)

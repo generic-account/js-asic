@@ -240,6 +240,7 @@ let params ?(silicon = false) c =
       | "pair" -> { f with pair = on }
       (* ---- end F2 ---- *)
       | "odr" -> { f with odr = on } (* R6' *)
+      | "ahead" -> { f with ahead = on } (* F8 + F9 *)
       | x -> invalid_arg ("Bchip.params: feature " ^ x))
   in
   { Tport.default with feat; nets; silicon }
@@ -278,6 +279,7 @@ let pin_feat q =
     ; nrzi = any (fun f -> f.nrzi)
     ; lend = any (fun f -> f.lend)
     ; pair = any (fun f -> f.pair)
+    ; ahead = any (fun f -> f.ahead)
     ; odr = any (fun f -> f.odr)
     ; tick = List.fold fs ~init:0 ~f:(fun m f -> max m f.tick)
     })
