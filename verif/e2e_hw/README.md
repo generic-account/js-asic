@@ -90,14 +90,16 @@ oss-cad-suite of 2026-12-14; one scenario per VM, each engine capped
 (`FORMAL_CHIP_TO`; here 3000-7200 s). "frames" count cycles from board
 cycle 0 (the end of the folded setup). No engine proved any scenario
 unbounded (pdr, `scorr; pdr`, rIC3 ic3: timeout or out of memory at 9 GB),
-so every result is a bound.
+so every result is a bound (one of them, uart_rx_p16_n1_d0, to its full depth).
 
 | scenario | image / board | adversary | result | engine | time | mutant (one expected bit flipped) |
 |---|---|---|---|---|---|---|
 | uart_tx_p16_n2 | uart: transmitter.send_bytes, baud_divisor 16 | host SPI write frame (2 symbolic bytes) at a free time | BOUNDED 251 (no complete character: the frame ends at 231; the first character's start bit and first data bits, each checked as read) | bmc3 after scorr | 7062 s (cap) | FAIL tx_bit_exact, frame 205, 1554 s |
 | uart_rx_p16_n2_d2 | uart: receiver.receive_bytes, 16 | 8E1, free byte/parity/stop, drift +-2, late pads, 32 idle after a bad stop | BOUNDED 192 (the first word, when the RTL writes it by cycle 192) | bmc3 | 3000 s (cap) | FAIL rx_word_exact, frame 185, 662 s |
 | uart_rx_p16_n2_d2_g | same | + 1-cycle glitches outside the read window | BOUNDED 196 (as above) | bmc3 | 3000 s (cap) | FAIL rx_word_exact, frame 185, 701 s |
-| uart_rx_p16_n2_d0_brk8 | same | drift 0, only 8 idle after a bad stop | BOUNDED 240 (finding 1 needs 2 characters, >= ~380 frames: not reached; smoke seed 4 hits it at cycle 449) | bmc3 | 3000 s (cap) | FAIL rx_word_exact, frame 185, 300 s |
+| uart_rx_p16_n2_d0_brk8 | same | drift 0, only 8 idle after a bad stop | before the fix: BOUNDED 240 (smoke seed 4 hit finding 1 at cycle 449). After it (r4-chip2): BOUNDED 346 (the second word is written at ~386: not reached); smoke all seeds hold, seed 4 to 600 cycles covers both words | bmc3 | 7150 s (task cut at 2 h) | FAIL rx_word_exact, frame 187, 346 s |
+| **uart_rx_p16_n1_d0** (r4-chip2) | same | one character, drift 0, free byte/parity/stop, late pads | **PASS to the full depth, frames 0..295** (the character, its word in the ring, and no phantom word to the end); pdr: no proof (frame 181 at 7170 s) | bmc3 | 2043 s | FAIL rx_word_exact, frame 187, 132 s |
+| uart_rx_p16_n1_d2 (r4-chip2) | same | one character, drift +-2 | BOUNDED 274 of 300 (the word is written by ~206: covered) | bmc3 | 7124 s (task cut at 2 h) | FAIL rx_word_exact, frame 187, 274 s |
 | spi_target_rd_h6_c20_s2_h2_g40_r40 | spi_pair: target 1 alone, 8 symbolic read words | mode-0 controller, reads only, SCK levels >= 6, CS->SCK >= 20, late pads | BOUNDED 140 (the command byte and the first read bits of the first transfer) | bmc3 after scorr | 6928 s (cap) | FAIL spi_miso_read_bit, frame 134, 4853 s |
 | spi_target_rd_h6_c20_s2_h2_g40_r12 | same | same, MISO released 12 after CS rises | BOUNDED 139 (no transfer ends in the bound: finding 2's late release not reached) | bmc3 after scorr | 7112 s (cap) | FAIL spi_miso_read_bit, frame 134, 4814 s |
 | spi_target_h6_c20_s2_h2_g40_r40 | same | reads and writes | BOUNDED 140 (no write byte completes: >= ~212) | bmc3 after scorr | 6925 s (cap) | FAIL spi_miso_read_bit, frame 134, 5782 s |
