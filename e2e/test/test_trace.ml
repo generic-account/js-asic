@@ -42,6 +42,22 @@ let () =
   check "idle level before the ready cycle is the initial state" (same ([ pin 0 8 true ] @ a) ([ pin (-80) 8 true ] @ a));
   check "a first change before the ready cycle counts at 0" (same ([ pin 0 8 true ] @ a) ([ pin (-80) 8 true ] @ frame (-5) @ frame 285));
   check "after the ready cycle, a late start still fails" (not (same ([ pin 0 8 true ] @ a) ([ pin (-80) 8 true ] @ frame 200 @ frame 500)));
+  (* r4-e2e-start: a later start (closed loop: both sides start in the
+     same cycle): the first change after it within [-edge, bound] of the
+     reference's, then the frame's intervals as before *)
+  let st t = T.Host { t; op = "start"; inst = "x"; name = "go"; value = "-" } in
+  let late _ _ = Some { T.l_pins = [ 8 ]; bound = 30 } in
+  let ref_ = a @ [ st 280 ] in
+  let got at = frame 10 @ [ st 280 ] @ frame at in
+  let sl at = T.compare ~tol ~late (tr ref_) (tr (got at)) = None in
+  check "later start: latency within the bound" (sl 325);
+  check "later start: latency past the bound fails" (not (sl 340));
+  check "later start: earlier than the reference fails" (not (sl 290));
+  (match T.compare_report ~tol ~late (tr ref_) (tr (got 325)) with
+  | None, [ l ] -> check "later start: latency reported" (l.ref_lat = 20 && l.rtl_lat = 45 && l.s_at = 280)
+  | _ -> check "later start: latency reported" false);
+  check "cut: the RTL's changes past it beyond the reference's are not compared" (T.compare ~tol ~cut:200 (tr (frame 10)) (tr (frame 10 @ [ pin 205 8 false ])) = None);
+  check "cut: the reference's past it are not compared" (T.compare ~tol ~cut:200 (tr a) (tr (frame 10)) = None);
   check "host pops equal" (same [ host 5 "pop" "5a" ] [ host 900 "pop" "5a" ]);
   check "host pop differs" (not (same [ host 5 "pop" "5a" ] [ host 900 "pop" "5b" ]));
   check "a fault fails" (not (same a (a @ [ T.Fault { t = 3; what = "port 8 underrun" } ])));
