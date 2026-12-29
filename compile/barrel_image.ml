@@ -287,7 +287,17 @@ let split_setup (seg : B.op array) =
     let culprit =
       match culprit with
       | Some _ -> culprit
-      | None -> List.find_map (fun x -> if last.(x) <> want_last.(x) && List.mem last.(x) p then Some last.(x) else None) (List.init 9 Fun.id)
+      | None ->
+          (* r4-lowerfix (rev-lower 6): the entry's last writer moved ahead
+             of a kept one (POP r2; LDI r2: the LDI to the pre-run, the POP
+             last): that move is the culprit, not the kept op *)
+          List.find_map
+            (fun x ->
+              if last.(x) = want_last.(x) then None
+              else if List.mem want_last.(x) p then Some want_last.(x)
+              else if List.mem last.(x) p then Some last.(x)
+              else None)
+            (List.init 9 Fun.id)
     in
     match culprit with Some c -> fix (List.filter (( <> ) c) p) | None -> p
   in
@@ -713,7 +723,7 @@ let build ?(caps = Barrel_caps.current ()) ?(asks = []) ~board (members : (Ir.in
            sized for the slots); drives alone (ons) only gain *)
         let ops = (Barrel_code.layout_a r.code).a_ops in
         if not !use_now_after_frame then
-          Array.exists (function B.Addt { base = 1; _ } -> true | _ -> false) ops && Array.exists (function B.Out _ -> true | _ -> false) ops
+          Array.exists (function B.Addt { base = 1; _ } -> true | _ -> false) ops && Array.exists (function B.Out _ | B.Outc _ -> true | _ -> false) ops
         else
           (* r4-arm: only where such a delay may be issued behind a
              frame: back from the ADDT along every path (fall-through and
@@ -750,7 +760,8 @@ let build ?(caps = Barrel_caps.current ()) ?(asks = []) ~board (members : (Ir.in
                   if List.exists (behind 0) preds.(i) then found := true
               | _ -> ())
             ops;
-          !found && Array.exists (function B.Out _ -> true | _ -> false) ops
+          (* r4-lowerfix (rev-lower 7): an OUTC frame too *)
+          !found && Array.exists (function B.Out _ | B.Outc _ -> true | _ -> false) ops
     | None -> false
   in
   let need = List.fold_left (fun s (_, _, _, _, _, _, _, k) -> s + k) 0 threads in
@@ -1108,6 +1119,15 @@ let build ?(caps = Barrel_caps.current ()) ?(asks = []) ~board (members : (Ir.in
     let pre, ready_pc = match Hashtbl.find_opt split pc with Some f when fits -> f | _ -> (None, pc) in
     { H.pre; ready_pc; ready = ready_cycles ~first:(first_slot tid) prog ready_pc slots }
   in
+  (* rev-tport 1: a repeating TX word rotates the port's whole register
+     (tport section 2's legal items): 16 bits, no keep, no arb *)
+  Array.iteri
+    (fun k (o : B.op) ->
+      match o with
+      | (Out { f; n = _; _ } | Outc { f; _ }) when f.tx && f.rep && (not f.seg) && (f.keep || f.arb || (match o with Out { n = N 16; _ } | Outc { n = 16; _ } -> false | _ -> true)) ->
+          problem "word %d (%s): a repeating TX word must be 16 bits, without keep or arb (tport: it rotates the whole register)" k (B.show o)
+      | _ -> ())
+    prog;
   let words =
     Array.mapi
       (fun k o ->

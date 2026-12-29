@@ -572,6 +572,33 @@ let receive_ends () =
   check "bhost: the board's go restarts the conditions first"
     (match Js_asic.Bhost.board_go_ops [| 0; -1; -1; -1; -1; -1; -1; -1 |] with Js_asic.Bhost.Write (a, _) :: _ -> a = Js_asic.Bhost.cond_clr_addr | _ -> false)
 
+(* r4-lowerfix: rev-lower 4 (a 24-bit ~elapsed saturates: its clamp was
+   skipped at 24 bits, 2^24 cycles is too long for the e2e) and rev-lower
+   6 (the first start's pre-run must not reorder a kept op's write after
+   a moved one: POP r2; LDI r2, #7 ended with the POP's word) *)
+module El24 = struct
+  open Protodsl.Proto
+
+  let%pin a = input
+  let%var e = bits 24
+  let%to_host log = bits 24
+  let%transaction t = [ wait (rises a) ~elapsed:e; push log e ]
+  let%process p = [ t ]
+  let%program board = chip [ place p [ a => ui 0 ] ]
+end
+
+let lowerfix () =
+  (match Barrel.compile_program "el24" (Protodsl.Proto.ir El24.board) with
+  | [ { lowered = Some r; _ } ] ->
+      let ops = List.filter_map (function Barrel_code.Op o -> Some o | Lab _ -> None) r.code in
+      check "el24: elapsed clamps its high word to 0xFF" (List.exists (function Js_asic.Bisa.Ldi { imm = 0xFF; _ } -> true | _ -> false) ops)
+  | _ -> check "el24: compiles" false);
+  let module B = Js_asic.Bisa in
+  let seg = [| B.Pop { rd = 2; ch = 0; pair = false; nowait = false }; B.Ldi { rd = 2; imm = 7 } |] in
+  check "first start: LDI r2 after a kept POP r2 stays after it" (not (List.mem 1 (Barrel_image.split_setup seg)));
+  let seg = [| B.Ldi { rd = 2; imm = 7 }; B.Pop { rd = 3; ch = 0; pair = false; nowait = false } |] in
+  check "first start: an independent LDI moves" (List.mem 0 (Barrel_image.split_setup seg))
+
 (* r4-h3fix *)
 let after_send () =
   let i = one_inst "after_send" After_send.board in
@@ -649,6 +676,8 @@ let r4_h3e1 () =
 let () =
   after_send () (* r4-h3fix *);
   junctions ();
+  lowerfix ();
+
   r4_h3e1 () (* r4-h3e1 *);
   (* r3-f: a lane leader without its lanes is a build error *)
   (match Barrel.compile_program "lanes_off" (Protodsl.Proto.ir Lanes_off.off) with
