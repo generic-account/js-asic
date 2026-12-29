@@ -84,6 +84,11 @@ let cases =
       "Lsb, Nrzi, b = 0, stuffed after 4: toggles at 1, 21, 41, 61, the stuffed bit, then 101 .. 161; the RTL sends during the pre-run",
       { (single ~lsb:true ~period:20 [ Send ("l0", [ Stuffed { after = 4; selse = None; sover = [ Field ("b", None) ] } ]) ]) with
         lines = [ { (l0 ~lsb:true ~period:20 ()) with coding = `Nrzi } ] } );
+    ( "s64_stuffed_after_hold",
+      "Lsb, Nrzi, period 240: hold 20, then s1_64's second send (stuffed ~after:5 [g], stuffed ~after:4 [b], reserved 6'h16): its first change at 21; the RTL's at 1237 (the stuffed words' lead after a hold, as s147; without the hold it passes)",
+      { (single ~lsb:true ~period:240
+           [ Hold 20; Send ("l0", [ Stuffed { after = 5; selse = None; sover = [ Field ("g", None) ] }; Stuffed { after = 4; selse = None; sover = [ Field ("b", None) ] }; Reserved (K (6, 0x16)) ]) ]) with
+        lines = [ { (l0 ~lsb:true ~period:240 ()) with coding = `Nrzi } ] } );
     ( "s108_rx_then_slow_send",
       "receive 8 bits on ui1 (period 20, idle line), then send 8 zero bits at period 240: no fault; the RTL's ui1 port overruns",
       { (single [ Receive ("l2", [ Field ("b", None) ]); Send ("l0", [ Reserved (K (8, 0)) ]) ]) with

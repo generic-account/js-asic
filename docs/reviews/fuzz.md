@@ -176,7 +176,12 @@ Open (no fix; owner decisions):
   or count it in slots) or hoisting the setup before the wait (as the
   wake budget does for receives). A hoist of the timeout-wait setup was
   tried and did not help: the ops land after the x_wait and ADDT. Repros:
-  `s99_nrzi_after_timeout`, `s147_stuffed_after_wait`.
+  `s99_nrzi_after_timeout`, `s147_stuffed_after_wait`. The original
+  s1_64 (after its two fixes) is this class too: its second send
+  (stuffed, Nrzi, period 240) comes after a wait and a machine, and the
+  RTL's uo0 underruns at cycle 6069. Its shrink ran out of memory, but
+  `s64_stuffed_after_hold` (a hold of 20, then the same send) puts the
+  first change 1216 cycles late, and the same send alone passes.
 - s1_62: a stuffed Manchester send and then a drive. The RTL's trace is
   shifted by about 270 cycles from the start. barrel_image's ready_cycles
   walk takes every loop path up to max_walk (256 ops), so it declares the
