@@ -25,6 +25,31 @@ let () =
   check "tport ticks" (List.for_all (fun (x8, u) -> J.Cond.tick_unit ~tick:t x8 = u) R.ticks && List.length R.ticks = 3);
   check "tport phase_max" (R.phase_max = (1 lsl J.Tport.default.w) - 1)
 
+(* The checker charges each op [worst_separation] (docs/single-source.md
+   C): it must bound [separation] for every pair of ops. Every field the
+   rule can read is enumerated: all 16 flag combinations of each op, the
+   register masks it compares (the earlier op's writes, the later op's
+   reads) over all 256 x 256, the other two masks at 0 and 0xFF. *)
+let () =
+  let w = R.worst_separation in
+  let ok = ref true in
+  let bools k = (k land 1 <> 0, k land 2 <> 0, k land 4 <> 0, k land 8 <> 0) in
+  for fj = 0 to 15 do
+    for fi = 0 to 15 do
+      let late, port_op, port_user, control = bools fj and late', port_op', port_user', control' = bools fi in
+      for writes = 0 to 255 do
+        for reads = 0 to 255 do
+          for other = 0 to 3 do
+            let j : R.facts = { reads = (if other land 1 = 0 then 0 else 0xFF); writes; late; port_op; port_user; control }
+            and i : R.facts = { reads; writes = (if other land 2 = 0 then 0 else 0xFF); late = late'; port_op = port_op'; port_user = port_user'; control = control' } in
+            if R.separation j i > w then ok := false
+          done
+        done
+      done
+    done
+  done;
+  check "worst_separation bounds separation (exhaustive)" !ok
+
 (* docs/flow.md's interface table states each version: it must be the code's *)
 let () =
   let doc = In_channel.with_open_text "../../docs/flow.md" In_channel.input_all in
