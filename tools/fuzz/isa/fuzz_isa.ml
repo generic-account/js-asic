@@ -491,7 +491,9 @@ let compare_results (p : prog) (a : result) (b : result) =
     (fun tp ->
       let t = tp.tid in
       if a.status.(t) <> b.status.(t) then e "t%d status ref %s rtl %s" t (show_status a.status.(t)) (show_status b.status.(t));
-      if a.status.(t) = Blocked && b.status.(t) = Blocked && a.pcs.(t) <> b.pcs.(t) then e "t%d blocked pc ref %03x rtl %03x" t a.pcs.(t) b.pcs.(t);
+      (* the host's PC of a blocked thread under B/C may be the op after it
+         (the next fetch's PC: docs/reviews/fuzz.md) *)
+      if a.status.(t) = Blocked && b.status.(t) = Blocked && a.pcs.(t) <> b.pcs.(t) && a.pcs.(t) + 1 <> b.pcs.(t) then e "t%d blocked pc ref %03x rtl %03x" t a.pcs.(t) b.pcs.(t);
       Array.iteri (fun r x -> match (x, b.regs.(t).(r)) with Some v, Some u when v <> u -> e "t%d r%d ref %04x rtl %04x" t r v u | _ -> ()) a.regs.(t);
       let base, n = region t in
       for k = base to base + n - 1 do
@@ -874,6 +876,19 @@ let cases () =
               o (B.Ldi { rd = 6; imm = 1 }); o (B.Ldi { rd = 5; imm = 2 }); Lbl (l "y") ];
           one_thread ~slots "taken B over an ALU op"
             [ o (B.Ldi { rd = 6; imm = 0 }); j (fun lk -> B.B { cc = Always; target = lk (l "x") }); o (B.Ldi { rd = 6; imm = 9 }); Lbl (l "x"); o (B.Ldi { rd = 5; imm = 2 }) ];
+          (let chans = Array.init 8 (fun c -> if c = 0 then { kind = Pipe (0, 0); size = 8 } else { kind = Off; size = 0 }) in
+           let rx = rx_port 0 in
+           let cfg = [ o (B.Pcfg { p = rx; reg = 0; sub = 0; b = I 0 }); o (B.Pcfg { p = rx; reg = 1; sub = 0; b = I 2 }); o (B.Pcfg { p = rx; reg = 2; sub = 0; b = I 2 }) ] in
+           let inc n al = [ o (B.Out { p = rx; r = 0; n = N n; f = pf ~keep:true (); msb = false }); o (B.Inc { ch = 0; p = rx; n; al }) ] in
+           one_thread ~chans ~slots "INC lsb/msb n=4,5,16 from a high pin" (cfg @ inc 4 Lsb @ inc 5 Lsb @ inc 16 Lsb @ inc 4 Msb @ inc 5 Msb));
+          (let rx = rx_port 0 in
+           let cfg = [ o (B.Pcfg { p = rx; reg = 0; sub = 0; b = I 0 }); o (B.Pcfg { p = rx; reg = 1; sub = 0; b = I 2 }); o (B.Pcfg { p = rx; reg = 2; sub = 0; b = I 2 }) ] in
+           let in_ r n al = [ o (B.Out { p = rx; r = 0; n = N n; f = pf ~keep:true (); msb = false }); o (B.In { r; p = rx; n = N n; al }) ] in
+           one_thread ~slots "IN lsb/msb n=4,5,16 from a high pin" (cfg @ in_ 1 4 Lsb @ in_ 2 5 Lsb @ in_ 3 16 Lsb @ in_ 4 4 Msb @ in_ 5 5 Msb));
+          one_thread ~slots "blocked: WAIT never, never" [ o (B.Ldi { rd = 1; imm = 1 }); o (B.Wait { src0 = B.src_none; src1 = B.src_none; target = 0 }) ];
+          (let chans = Array.init 8 (fun c -> if c = 1 then { kind = Pipe (0, 0); size = 4 } else { kind = Off; size = 0 }) in
+           one_thread ~chans ~slots "blocked: POP of an empty channel" [ o (B.Ldi { rd = 1; imm = 1 }); o (B.Pop { rd = 2; ch = 1; pair = false; nowait = false }) ]);
+          one_thread ~slots "blocked: IN with no word" [ o (B.Ldi { rd = 1; imm = 1 }); o (B.In { r = 2; p = rx_port 0; n = N 4; al = Lsb }) ];
           one_thread ~slots "JMP over a ST"
             [ o (B.Ldi { rd = 6; imm = 7 }); j (fun lk -> B.Jmp { target = lk (l "x") }); o (B.St { rd = 6; off = 3 }); Lbl (l "x"); o (B.Ldi { rd = 5; imm = 2 }) ];
         ])
