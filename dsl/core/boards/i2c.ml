@@ -39,7 +39,6 @@ let node () =
       let addr = var "addr" 7 and reg = var "reg" 8 and data = var "data" 8 and w = var "w" 8 and nack = var "nack" 1 in
       let read_data = chan ~to_host:false "read_data" and writes = chan ~to_host:true "writes" in
       let started = edge_while sda ~rising:false scl ~level:true and stopped = edge_while sda ~rising:true scl ~level:true in
-      let sda_high = is_high sda in
       let free = entry ~b:(Spin sda) (Spin scl) ~mode:(Held (t_buf - 1)) (fun a _ b _ -> a && b) in
       let target_c = coder ~od:true ~msb:true (Clock_in { clock = scl; sample = Rise; hold = t_hd_dat }) in
       let scl_c = coder ~od:true (rate (K t_low) (K t_high)) in
@@ -76,8 +75,11 @@ let node () =
       (* after the fall at t: the release is on the pad at t + t_low, read
          from 3 cycles later (pad, synchroniser): wait to then, then for SCL
          read high (stretched while the bus holds it low) *)
-      let released ?(low = t_low) () =
-        [ Set (t, Op (Add, R t, K (low + 3))); Wait ([], Some (At_t t, None)); Wait ([ (Level scl_high, None) ], Some (Within stretch_max, Some "c:stretch")) ]
+      (* [check]: statements run half way through the low phase (their
+         latency absorbed by the wait for the release) *)
+      let released ?(low = t_low) ?check () =
+        (match check with Some c -> [ Set (t, Op (Add, R t, K (low / 2))); Wait ([], Some (At_t t, None)) ] @ c @ [ Set (t, Op (Add, R t, K (low - (low / 2) + 3))) ] | None -> [ Set (t, Op (Add, R t, K (low + 3))) ])
+        @ [ Wait ([], Some (At_t t, None)); Wait ([ (Level scl_high, None) ], Some (Within stretch_max, Some "c:stretch")) ]
       in
       (* t := the rise: the release's own read cycle when SCL rose then (a
          window's worth: the stamp is a few cycles later), else the stamp
@@ -133,10 +135,25 @@ let node () =
       (* STOP, after a slot's rise: SDA low t_hd_dat after the fall (queued
          behind the slot's word), SCL released t_low after that, t_su_sto,
          SDA released; it must read high within t_rise *)
+      (* SCL low stop_low: t_hd_dat (SDA's fall) + t_low and some of the
+         old board model's op time (its stop measures 116 on the old
+         interpreter; the e2e bus resolves the other side from it); SDA's
+         release su_sto after the rise: t_su_sto and room for the ops from
+         the rise to the Put (an At must be written 2 cycles ahead, else
+         the port underruns after a segment); SDA's fall 8 after the ACK
+         bit's hold (the old model's op time again) *)
+      (* lost in a byte: the byte's closing fall (due at t, as the winner's)
+         and SCL given up shortly after, as the old model's lost path *)
+      let give_up = [ Put (scl, Seg { level = `Low; len = K t_hd_dat }, Some t); Put (scl, Seg { level = `Released; len = K 0 }, None) ] in
+      let stop_low = t_hd_dat + t_low + 4 and su_sto = t_su_sto + 10 in
       let stop =
-        [ Put (sda, Seg { level = `Low; len = K 0 }, None); Put (scl, Seg { level = `Low; len = K (t_hd_dat + 1 + t_low) }, Some t); Put (scl, Seg { level = `Released; len = K 0 }, None) ]
-        @ released ~low:(t_hd_dat + 1 + t_low) ()
-        @ [ delay t_su_sto; Put (sda, Seg { level = `Released; len = K 0 }, None); Wait ([ (Level sda_high, None) ], Some (Within t_rise, Some "c:lost")) ]
+        [ Put (sda, Seg { level = `Released; len = K 8 }, None); Put (sda, Seg { level = `Low; len = K 0 }, None); Put (scl, Seg { level = `Low; len = K stop_low }, Some t); Put (scl, Seg { level = `Released; len = K 0 }, None) ]
+        @ released ~low:stop_low ()
+        @ rise
+        (* from the rise, At-timed: SDA released su_sto after it, read
+           high t_rise later (else another controller holds it: lost) *)
+        @ [ Set (t, Op (Add, R t, K su_sto)); Put (sda, Seg { level = `Released; len = K 0 }, Some t); Set (t, Op (Add, R t, K (t_rise + 3))); Wait ([], Some (At_t t, None));
+            If (Op (Eq, Pin sda, K 0), [ End (Some arb_lost) ], []) ]
       in
       emit [ Wait ([ (Level free, None) ], Some (Within (ms 1), Some "c:busy")) ];
       emit start_condition;
@@ -144,16 +161,19 @@ let node () =
       byte_arb (Op (Shl, R addr, K 1)) ~lost:"c:addr_lost";
       emit [ Set (reg, R register) ];
       byte_arb (R reg) ~lost:"c:reg_lost";
-      (* Sr: SCL's fall, low t_low (SDA released after the ACK), released,
-         t_su_sta; SDA must still be high (read half way) *)
+      (* Sr: SCL's fall, low t_hd_dat + 1 + t_low (SDA released after the
+         ACK; the old model's Sr low phase), released, t_su_sta, START *)
       let sr_low = t_hd_dat + 1 + t_low in
       emit [ Put (scl, Seg { level = `Low; len = K sr_low }, Some t); Put (scl, Seg { level = `Released; len = K 0 }, None) ];
-      emit (released ~low:sr_low () @ rise);
-      (* from the rise, all At-timed (no op latency): SDA read high at
-         t + 8, SDA's fall at t + 39 (t_su_sta), SCL's fall t_hd_sta after it *)
+      (* SDA must read high half way through the low phase (after the
+         ACK's hold; held low by another controller: lost); read before the
+         rise, so before any controller's own Sr START, and costing no time
+         after the rise *)
+      emit (released ~low:sr_low ~check:[ If (Op (Eq, Pin sda, K 0), [ End (Some arb_lost) ], []) ] () @ rise);
+      (* from the rise, At-timed (no op latency): SDA's fall at t + 39
+         (t_su_sta), SCL's fall t_hd_sta after it *)
       emit
-        [ Set (t, Op (Add, R t, K 8)); Wait ([], Some (At_t t, None)); If (Op (Eq, Pin sda, K 0), [ End (Some arb_lost) ], []);
-          Set (t, Op (Add, R t, K 31)); Put (sda, Seg { level = `Low; len = K (t_hd_sta + 3 + t_hd_dat) }, Some t);
+        [ Set (t, Op (Add, R t, K 39)); Put (sda, Seg { level = `Low; len = K (t_hd_sta + 3 + t_hd_dat) }, Some t);
           Set (t, Op (Add, R t, K (t_hd_sta + 3))) ];
       byte_arb (Op (Or, Op (Shl, R addr, K 1), K 1)) ~lost:"c:addr_lost";
       emit [ Put (sda, Word { v = K 0; n = K 8; drive = false; read = true; check = `No; rep = false; last = true; raw = false }, None) ];
@@ -168,14 +188,13 @@ let node () =
         @ [ { name = "c:nack"; body = stop @ [ End (Some nack_err) ] };
             { name = "c:busy"; body = [ End (Some bus_busy) ] };
             { name = "c:stretch"; body = [ End (Some stretch_timeout) ] };
-            { name = "c:lost"; body = [ End (Some arb_lost) ] };
-            { name = "c:reg_lost"; body = [ Abort (`Port sda); End (Some arb_lost) ] };
+            { name = "c:reg_lost"; body = give_up @ [ Abort (`Port sda); End (Some arb_lost) ] };
             (* lost in an address byte: the rest of the winner's address was
                read into w (the word went on as a read, its tail waits for
                the winner's fall); serve it as a target, the ACK queued
                behind that tail *)
             { name = "c:addr_lost";
-              body = [ Set (addr, Op (Shr, R w, K 1)); Abort (`Cond stopped); Abort (`Cond started); On [ (Fired stopped, "l:Stop"); (Fired started, "l:Start") ]; Goto "l:Address_ack" ] };
+              body = give_up @ [ Set (addr, Op (Shr, R w, K 1)); Abort (`Cond stopped); Abort (`Cond started); On [ (Fired stopped, "l:Stop"); (Fired started, "l:Start") ]; Goto "l:Address_ack" ] };
             { name = "l:Lost"; body = [ End (Some arb_lost) ] } ]
         @ serve ~pre:"l:" ~on_stop:"Lost"
       in
