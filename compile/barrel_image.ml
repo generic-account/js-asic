@@ -647,6 +647,24 @@ let build ?(caps = Barrel_caps.current ()) ?(asks = []) ~board (members : (Ir.in
       members
   in
   let threads = List.filter_map Fun.id threads in
+  (* r4: the counts that fit the work between transfers too add up past the
+     table: every thread falls back to its transfers' own count (runs, late
+     between transfers there), the board runs as before variant C
+     (dshot/quad: 4 x 4 > 8, 4 x 1 fit) *)
+  let threads =
+    let sum l = List.fold_left (fun s (_, _, _, _, _, _, _, k) -> s + k) 0 l in
+    let own = List.map (fun ((_, _, (bi : Barrel.inst), _, _, _, _, _) as t) -> (t, bi.alone_a)) threads in
+    let alone =
+      List.map (fun ((tid, ii, bi, r, entries, regs, ports, k), a) -> match a with Some a when a < k -> (tid, ii, bi, r, entries, regs, ports, a) | _ -> (tid, ii, bi, r, entries, regs, ports, k)) own
+    in
+    if sum threads <= max_slots || sum alone > max_slots then threads
+    else (
+      List.iter2
+        (fun (_, _, (bi : Barrel.inst), _, _, _, _, k) (_, _, _, _, _, _, _, a) ->
+          if a < k then gap "%s: late between transfers: runs with %d slots, its transfers' own (%d fit between them; the table has %d)" bi.name a k max_slots)
+        threads alone;
+      alone)
+  in
   (* r3-b1: the slot entries no thread needs go to the threads: each, in
      order, to the next even count (1 -> 2 -> 4 -> 8) while the table has
      room. The timing checks hold at more slots (an op issues no later),
