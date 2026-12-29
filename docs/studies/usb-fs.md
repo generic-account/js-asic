@@ -280,3 +280,81 @@ path. It also brings usb_ls, CAN (stuffing) and HDLC into 1-2 slots.
 4. Owner decisions: the gap rule in item 1; whether pair (USB only, 377
    um2) is worth it over a second port; the A/B verdict (fixed modes +
    rel/inv, no table).
+
+## 6. Receive-ahead on RTL (r4-t2a-cc, 2026-12-29)
+
+The compiler now uses package C's port 1 lookahead (feature ahead,
+tport.ml section 10: x9 keep, F8 + F9) for a machine whose receives all
+hunt one pattern on one uniform line (barrel_lower.ml, r4-ahead; only
+usb_fs uses it: no other board of any package changes, `jsc -emit` images
+identical with JS_BARREL_AHEAD=0 and 1 on A, B, C). One mechanism:
+
+- At a receive's frame end (the last read: the token's CRC5 check, or an
+  arm that ends the frame, a handshake's PID) the next packet's hunt item
+  H (2 bits, KK) is queued behind the EOP's RX word, that word's result
+  taken (IN: else H's result would overrun it), then H's next RX item N1
+  (6 bits, the PID's rest). The lend end keeps H, and a hunt that reads
+  SE0 restarts, so the port hunts the next SYNC while the thread still
+  checks the token. After our own packet, H and N1 are queued behind our
+  EOP (its last, released segment at J, so NRZI's history is the idle
+  line; a DRV would leave level 0 and the first J read a false 0).
+- A state entered with the hunt queued (every path reaches a hunt site,
+  `wait sop; hold; receive ~hunt`) lowers that site as a wait for H's
+  result (rxv; its timeout later by 16 bits), no hold (the port's hunt
+  times the grid), and the receive starts with its IN. A state entered
+  only right after the token receive (Packet) knows the EOP's word taken:
+  its EOP wait (`wait se0_seen`) is the lost flag's check. Gotos convert:
+  to an idle state the port stops, to an armed one from idle it is armed.
+- The thread then has until N1's end to take H's result and queue the
+  item after N1: KK + 6 bits (the port holds one result and one item).
+  That is the remaining deadline: host gap x 5 + 40 + 30 cycles after
+  the token's SE0-to-J.
+
+Measured on the RTL VCD (E2E_VCD, CHIP_PKG=C), cycles from the host's
+SE0-to-J (E); host idle 40 bits, host gap 17 bits unless said:
+
+| | 2 slots, before / after | 8 slots, before / after | spec / deadline |
+|---|---|---|---|
+| SETUP / OUT / SOF -> next hunt armed | 210..259 / 39..41 | 167..223 / 14..17 | the next SYNC's end: idle or gap x 5 + 40 |
+| SETUP -> thread at the DATA0 receive (takes H) | - / 205..217 | - / 110..127 | gap x 5 + 70 (80 at gap 2, 155 at 17) |
+| SOF -> thread at Idle's receive | - / 227 | - / 108..143 | idle x 5 + 70 (110 at idle 8) |
+| IN token -> device answers (NAK / DATA) | 227..229 / 247..249 | 156..157 / 161..165 | 10..32 (USB 7.1.18.1) |
+| host DATA0 -> device ACK | never / never | never / 138..140 | 10..32 |
+
+(before: the same build with JS_BARREL_AHEAD=0; "never": the DATA0 was
+missed.) The hunt is now armed before the next packet at either slot
+count; at 8 slots, gap 17, the host's DATA packets are received and
+ACKed 138..140 cycles after their E (2 of the 4 before the first fault;
+before: none). The ahead costs the IN path 5..8 cycles at 8 slots
+(the hunt queued and the EOP word taken at the token's end, the port
+stopped at the goto to In).
+
+The e2e still fails, at every host setting tried (8 slots: idle/gap 8/2,
+16/2, 16/6, 40/6, 40/10, 40/14, 40/16, 40/17; 2 slots: 8/2, 40/17; gap
+over 17.9 breaks the interpreter's own run, its device timing out after
+18 bits): first fault a port 1 overrun.
+- Defaults (8/2): the thread is at the DATA0's receive 110..127 cycles
+  after a SETUP's E (8 slots), past the 80 the gap allows; after an SOF
+  the next token's site 108..143 against 110.
+- The answer paths: 161..165 cycles (8 slots) / 247..249 (2 slots) to the
+  first bit of a NAK or DATA, 5..8x USB's 32. The e2e bench is open loop:
+  the RTL chip sees the bench's bus, the reference device's answers
+  included, at the reference's timing. An RTL answer that late overlaps
+  the reference's on that bus and ends after the host's handshake has
+  begun, and the queued hunt then finds the reference's packet or the
+  handshake's tail (gap 17, 8 slots: cycle 5810, the hunt armed behind
+  our late NAK finds the end of the reference's DATA1). So the e2e can
+  pass only once the answer path is within about gap x 5 + 30 cycles of
+  the reference's (115 at gap 17): ~50 cycles faster at 8 slots.
+- The answer is the thread's work (CRC5 check, PID and address checks,
+  the Packet -> In -> In0 dispatch, serve_in's tests, the send's setup:
+  ~70 ops at ~2.4 cycles an op at 8 slots, branches 3). Queueing the
+  reply behind the EOP word (F9's second use, as the port test does at +13
+  cycles) needs the reply decided before the EOP: the CRC5 is read about
+  5 cycles before the lend, so the decision cannot be made in time; it
+  would have to be queued speculatively and stopped (PABORT) when the
+  checks fail, which the compiler cannot derive from the program. Not
+  done.
+
+Open: the answer path (above) is the blocker for RTL enumeration; at 2
+slots also the receive deadline (205..217 against 80..155).
