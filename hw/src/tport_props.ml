@@ -57,7 +57,17 @@ open! Base
 open Hardcaml
 open Signal
 
-let name = "tport_props"
+(* Parametric in the features (Make): the props of the chip package's
+   ports (hw/pkg/pkg.ml) are this module at its classes' features
+   (gen.ml: tport for the default chip's uio class, and per package class
+   tport_<cls> when the package's classes differ), scaled to d = 4, w = 3,
+   2 nets, tick 2; lanes are not covered. *)
+module Make (F : sig
+    val name : string
+    val feat : Tport.features
+  end) =
+struct
+let name = F.name
 let d = 4
 let w = 3
 let lb = 2
@@ -67,7 +77,7 @@ let p =
   { Tport.d
   ; w
   ; nets = 2
-  ; feat = { Tport.all with lanes = false; code = true; hs = true; tick = tk }
+  ; feat = { F.feat with lanes = false; tick = (if F.feat.tick > 0 then tk else 0) }
   ; silicon = false
   }
 ;;
@@ -632,3 +642,9 @@ let create (i : _ I.t) =
   in
   { O.ok; legal }
 ;;
+end
+
+include Make (struct
+    let name = "tport_props"
+    let feat = { Tport.all with code = true; hs = true }
+  end)

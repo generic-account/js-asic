@@ -71,8 +71,10 @@ let wave bits =
   let a = ref [] in
   let add n st = for _ = 1 to n do a := st :: !a done in
   add 2 (true, false, false, false);
-  List.iter
-    (fun b ->
+  List.iteri
+    (fun k b ->
+      (* a 1P package's host waits after each byte (Bhost.host_gap) *)
+      if k > 0 && k mod 8 = 0 then add H.host_gap (true, false, false, false);
       add 2 (true, false, b, false);
       add 1 (true, true, b, true);
       add 1 (true, true, b, false))
@@ -256,7 +258,7 @@ let cycle t =
               (fun (k, what) ->
                 let nf = Js_asic.Tport.nflags in
                 if Bits.to_int (Bits.select f ((nf * p) + k) ((nf * p) + k)) = 1 && Bits.to_int (Bits.select l ((nf * p) + k) ((nf * p) + k)) = 0 then
-                  fault t (Printf.sprintf "port %d (%s) %s" p (Trace.pin_name (H.phys_of_port p)) what))
+                  fault t (Printf.sprintf "port %d (%s) %s" p (Trace.pin_name (H.phys_of_port (match List.assoc_opt p t.img.pinmux with Some q -> q | None -> p))) what))
               [ (Js_asic.Tport.fl_under, "underrun"); (Js_asic.Tport.fl_over, "overrun"); (Js_asic.Tport.fl_late, "late @T") ]
           done
       | _ -> ());
@@ -418,9 +420,24 @@ let fifo t inst name =
 (* packed FIFOs: the host keeps half a ring word *)
 let half : (string, int) Hashtbl.t = Hashtbl.create 4
 
+(* r4-oracles: the host's half words are per chip (a bench of two chips
+   with the same instance and FIFO names shared them) *)
+let uids : (t * int) list ref = ref []
+
+let uid t =
+  match List.assq_opt t !uids with
+  | Some k -> k
+  | None ->
+      let k = List.length !uids in
+      uids := (t, k) :: !uids;
+      k
+
+let key_of t inst name = Printf.sprintf "%d:%s.%s" (uid t) inst name
+(* /r4-oracles *)
+
 let push t inst name v =
   let f = fifo t inst name in
-  let key = inst ^ "." ^ name in
+  let key = key_of t inst name in
   if f.f_packed then (
     match Hashtbl.find_opt half key with
     | Some lo ->
@@ -431,31 +448,43 @@ let push t inst name v =
 
 (* a packed FIFO's lone last byte goes as a word of its own *)
 let flush_pushes t =
-  Hashtbl.iter
-    (fun key lo ->
-      match String.split_on_char '.' key with
+  let mine = Printf.sprintf "%d:" (uid t) in
+  let keys = Hashtbl.fold (fun key lo acc -> if String.starts_with ~prefix:mine key then (key, lo) :: acc else acc) half [] in
+  List.iter
+    (fun (key, lo) ->
+      Hashtbl.remove half key;
+      match String.split_on_char '.' (String.sub key (String.length mine) (String.length key - String.length mine)) with
       | [ inst; name ] ->
           let f = fifo t inst name in
           submit t [ H.Write (H.window f.f_ch, [ lo; 0 ]) ] (fun _ -> host_ev t "push" inst name (Printf.sprintf "%x" lo))
       | _ -> ())
-    half;
-  Hashtbl.reset half
+    keys
 
 let pending_pop : (string, int list) Hashtbl.t = Hashtbl.create 4
 
-(* a pop: the count, then the window if a whole value is there *)
-let pop t inst name =
+(* a pop: the count, then the window if a whole value is there.
+   r4-oracles: whether a packed word's high byte is waiting is decided
+   when the pop's turn comes in the host's queue, not when it is asked
+   (two pops asked before the first's word was read both read a word,
+   and the first word's high byte was lost) *)
+(* r4-e2e: if no whole value is there, the count again (first in the queue) while the RTL's cycle is
+   before [until] (the reference's pop cycle plus the comparator's slack:
+   e2e/interp.ml pop_slack); past it the pop gives nothing *)
+let pop t ?(until = min_int) inst name =
   let f = fifo t inst name in
-  let key = inst ^ "." ^ name in
+  let key = key_of t inst name in
+  submit t [] (fun _ ->
   match Hashtbl.find_opt pending_pop key with
   | Some (v :: rest) ->
       (* the high byte of a packed word read earlier *)
-      submit t [] (fun _ -> Hashtbl.replace pending_pop key rest; host_ev t "pop" inst name (Printf.sprintf "%x" v))
+      Hashtbl.replace pending_pop key rest; host_ev t "pop" inst name (Printf.sprintf "%x" v)
   | _ ->
-      submit t (H.count_ops f) (fun res ->
+      let rec count_job () =
+        (H.count_ops f, fun res ->
           let count = match res with [ b ] -> List.hd (H.words16 b) | _ -> 0 in
           let need = if f.f_packed then 1 else H.words_of_width f.f_width in
-          if count >= need then
+          if count < need && now t < until then (let fr, k = count_job () in submit_front t fr k)
+          else if count >= need then
             submit_front t (H.pop_ops { f with f_width = (if f.f_packed then 16 else f.f_width) }) (fun res ->
                 let ws = match res with [ b ] -> H.words16 b | _ -> [] in
                 if f.f_packed then (
@@ -465,6 +494,9 @@ let pop t inst name =
                       host_ev t "pop" inst name (Printf.sprintf "%x" (w land 255))
                   | _ -> ())
                 else host_ev t "pop" inst name (Printf.sprintf "%x" (H.join ws land if f.f_width >= 62 then -1 else (1 lsl f.f_width) - 1))))
+      in
+      let fr, k = count_job () in
+      submit_front t fr k)
 
 let show_status (running, done_, failed, code) = if failed then Printf.sprintf "failed %d" code else if running then "busy" else if done_ then "done" else "idle"
 
@@ -493,6 +525,7 @@ let probe prog =
       conds = [];
       cknets = [];
       pindrv = [];
+      pinmux = [];
       boot = None;
       gaps = [];
     }

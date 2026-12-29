@@ -282,10 +282,10 @@ dsl-v4 at 22d094f):
 | uart/receiver | REFUTED (bug A); PROVED with `JS_TV_LENIENT=1`; round 3: bug A fixed, PROVED with the armed receive modelled | 2 | 4+4 | 10 | 8 | 0.01 s |
 | spi_ctrl/spi_controller | PROVED (was bug 1; after round 3 refuted until TV modelled the pins' rest at DONE: the ISA's DRV cs_n low after the PUSH is r3-b1's rest, a TV false alarm) | 1 | 1+1 | 1 | 0 | <0.01 s |
 | spi_pair/spi_target#1,#2 | PROVED (was bug 2) | 6 | 8+7 | 9 | 5 | 0.05 s |
-| i2c_pair/i2c_node#1,#2 | REFUTED (bug B) | 37 | 88+87 | 256 | 190 | 0.15 s |
+| i2c_pair/i2c_node#1,#2 | REFUTED (bug B); round 4: bug B fixed, PROVED | 37 | 88+87 | 256 | 190 | 0.15 s |
 
 The isa_sem self-test PROVED each run (21 ops x 400, 0.2 s). `make
-prove` lists the two i2c nodes in `TV_XFAIL` (uart/receiver left it in round 3) (shown,
+prove` listed the two i2c nodes in `TV_XFAIL` until round 4 (now empty; uart/receiver left it in round 3) (shown,
 not failing the gate; tv prints XPASS when one proves, and the entry
 should then go).
 
@@ -327,7 +327,12 @@ B. **Compiler** (barrel_lower ~3940, the lost-arbitration handler "the
    (ISA) vs 8 (IR)". This rests on tport section 3's rule as written;
    no e2e test loses arbitration. Fix: the handler should read the
    converted word's result and stop the repeat after the frame's
-   remaining bits, not re-send the frame.
+   remaining bits, not re-send the frame. Round 3 (r3-c) made the
+   handler take the lost word with no new item, right for a loss in the
+   first word only (TV: 27 slots vs 26, a loss in R/W). **Fixed** in
+   round 4 (barrel_lower arb_split): a two-word region's words are both
+   keep words, an IN takes the first's readback and re-arms the ~on to a
+   second handler that reads from the second word on; PROVED.
 C. **Compiler, timing** (a deviation TV assumes away): a stream without
    ~else_ lowered to OUTC waits for its host word where the DSL's rule
    says an underrun sends 0s; streams lowered to POP? send 0s. On a

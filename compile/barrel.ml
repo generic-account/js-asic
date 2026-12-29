@@ -193,7 +193,7 @@ let fit_problems isa i =
       | Some _ -> [])
       @ (if r.ports > B.ports then [ "ports" ] else [])
       @ (if r.nets > 4 then [ Printf.sprintf "nets %d > 4" r.nets ] else [])
-      @ (if r.ons > 4 then [ Printf.sprintf "~on %d > 4" r.ons ] else [])
+      @ (if r.ons > Js_asic.Barrel.on_entries then [ Printf.sprintf "~on %d > %d" r.ons Js_asic.Barrel.on_entries ] else [])
       @ (if r.watches > 8 then [ Printf.sprintf "condition entries %d > 8" r.watches ] else [])
       @ (if r.lows > 4 then [ Printf.sprintf "condition entries with a counter or a net %d > 4" r.lows ] else [])
       @ (if r.sflags > 8 then [ "soft flags" ] else [])
@@ -254,8 +254,8 @@ let group_fit isa g =
   let po = List.fold_left (fun s i -> s + ports i) 0 g.members in
   let ck = List.fold_left (fun s i -> s + nets i) 0 g.members in
   let probs =
-    (if th > 8 then [ Printf.sprintf "threads %d" th ] else [])
-    @ (match sl with None -> [ "a thread > 8 slots" ] | Some s when s > 8 -> [ Printf.sprintf "slots %d" s ] | _ -> [])
+    (if th > Js_asic.Barrel.threads then [ Printf.sprintf "threads %d" th ] else [])
+    @ (match sl with None -> [ "a thread > 8 slots" ] | Some s when s > (match Chip_pkg.Pkg.current.data_sram with One_port -> 7 | Two_port -> 8) -> [ Printf.sprintf "slots %d" s ] | _ -> [])
     @ (if po > B.ports then [ Printf.sprintf "ports %d" po ] else [])
     @ (if ck > 4 then [ Printf.sprintf "nets %d" ck ] else [])
     (* the condition unit is the chip's *)
@@ -387,11 +387,12 @@ let details isa i =
       List.iteri
         (fun n (x : L.xfer) ->
           let a = Tm.analyse ~crc_wide isa x in
-          let evs = Tm.group_soft ~flush:(Tm.cost ~crc_wide isa x.x_flush) (Tm.flat ~crc_wide isa (List.rev x.x_trace)) in
+          let evs = Tm.group_soft ~flush:(Tm.cost ~crc_wide isa x.x_flush) ~first:x.x_soft_first (Tm.flat ~crc_wide isa (List.rev x.x_trace)) in
           pr "    transfer %d: %s %s P=%d sample %d: slots %s; at 1 slot: %s%s; events:" n (line_name x) (if x.x_recv then "receive" else "send") x.x_p x.x_sample (so a.slots)
             (if a.why1 = "" then "ok" else a.why1) (if a.pause1 > 0 then Printf.sprintf " (pause %d)" a.pause1 else "");
           List.iteri (fun j (e : Tm.fev) -> if j < 40 then pr " %s%d/%d" (Tm.ev_name e.k) e.bits e.c) evs;
           pr "\n";
+          if a.slots = None then pr "      at 8 slots: %s; alone: slots %s\n" (if a.why8 = "" then "ok" else a.why8) (so a.slots_alone);
           List.iter
             (fun ((x0 : L.xfer), gap) ->
               let n0 = match List.find_index (fun y -> y == x0) r.xfers with Some j -> j | None -> -1 in

@@ -99,11 +99,12 @@ lib() {
 
 # what ppx_jane + ppx_hardcaml expansions call at run time
 RT=hardcaml,ppx_hardcaml.runtime,ppx_compare.runtime-lib,ppx_hash.runtime-lib,ppx_here.runtime-lib,ppx_sexp_conv.runtime-lib,sexplib0,base,ppx_enumerate.runtime-lib,ppx_inline_test.config,ppx_inline_test.runtime-lib,ppx_assert.runtime-lib,ppx_expect.config,ppx_expect.runtime,ppx_module_timer.runtime,ppx_string.runtime,fieldslib,variantslib,bin_prot,typerep,ppx_stable_witness.runtime,ppx_bench.runtime-lib,stdio
-lib js_asic hw/src "$RT" "$PPX_JANE" ""
-lib protodsl dsl/src "hardcaml" "" ""
-lib protointerp dsl/interp "hardcaml" "" "protodsl"
-lib jscompile compile "hardcaml" "" "protodsl js_asic"
-lib e2e e2e "hardcaml" "" "protodsl protointerp js_asic jscompile"
+lib chip_pkg hw/pkg "" "" ""
+lib js_asic hw/src "$RT" "$PPX_JANE" "chip_pkg"
+lib protodsl dsl/src "hardcaml" "" "chip_pkg"
+lib protointerp dsl/interp "hardcaml" "" "chip_pkg protodsl"
+lib jscompile compile "hardcaml" "" "chip_pkg protodsl js_asic"
+lib e2e e2e "hardcaml" "" "chip_pkg protodsl protointerp js_asic jscompile"
 
 # ---- executables
 # exe NAME "PACKAGES" "PPX" "LIBS" FILES... (in link order; copies into a build dir)
@@ -127,13 +128,13 @@ BOARDS_EX="$EX/glitch.ml $EX/uart.ml $EX/spi.ml $EX/i2c.ml $EX/can.ml $EX/swd.ml
 BOARDS_FO=""
 for b in biss can_fd cec dali dmx512 dshot hdlc i2s ir_nec jtag lin mdio modbus onewire ps2 qspi sd sent usb_ls wiegand ws2812; do BOARDS_FO="$BOARDS_FO $FO/$b.ml"; done
 
-exe gen "$RT" "" "js_asic" "$ROOT/hw/bin/gen.ml"
-exe barrel_blocks "$RT" "" "js_asic" "$ROOT/hw/bin/barrel_blocks.ml"
-exe jsc "$RT" "$PPX_PROTO" "protodsl js_asic jscompile" $BOARDS_EX $BOARDS_FO "$ROOT/compile/bin/all_boards.ml" "$ROOT/compile/bin/jsc.ml"
-exe check "$RT" "$PPX_PROTO" "protodsl" $BOARDS_EX "$EX/check.ml"
-exe run "$RT" "$PPX_PROTO" "protodsl" $BOARDS_FO "$FO/run.ml"
-exe xcheck "$RT" "$PPX_PROTO" "protodsl js_asic jscompile" $BOARDS_EX $BOARDS_FO "$ROOT/compile/bin/all_boards.ml" "$ROOT/xcheck/xcheck.ml"
-exe test_barrel_c "$RT" "$PPX_PROTO" "protodsl js_asic jscompile" $BOARDS_EX $BOARDS_FO "$ROOT/compile/bin/all_boards.ml" "$ROOT/compile/test/test_barrel.ml"
+exe gen "$RT" "" "chip_pkg js_asic" "$ROOT/hw/bin/gen.ml"
+exe barrel_blocks "$RT" "" "chip_pkg js_asic" "$ROOT/hw/bin/barrel_blocks.ml"
+exe jsc "$RT" "$PPX_PROTO" "chip_pkg protodsl js_asic jscompile" $BOARDS_EX $BOARDS_FO "$ROOT/compile/bin/all_boards.ml" "$ROOT/compile/bin/jsc.ml"
+exe check "$RT" "$PPX_PROTO" "chip_pkg protodsl" $BOARDS_EX "$EX/check.ml"
+exe run "$RT" "$PPX_PROTO" "chip_pkg protodsl" $BOARDS_FO "$FO/run.ml"
+exe xcheck "$RT" "$PPX_PROTO" "chip_pkg protodsl js_asic jscompile" $BOARDS_EX $BOARDS_FO "$ROOT/compile/bin/all_boards.ml" "$ROOT/xcheck/xcheck.ml"
+exe test_barrel_c "$RT" "$PPX_PROTO" "chip_pkg protodsl js_asic jscompile" $BOARDS_EX $BOARDS_FO "$ROOT/compile/bin/all_boards.ml" "$ROOT/compile/test/test_barrel.ml"
 
 # the e2e: the interpreter's board tests with Protointerp's Interp replaced
 # by E2e's (as cosim/test/dune does)
@@ -145,7 +146,7 @@ if want e2e && [ -d "$ROOT/e2e" ]; then
     sed -e 's/open Protointerp/open E2e/' -e 's/Protointerp\.Interp/E2e.Interp/' -e 's/try f () with ex ->/try Interp.begin_test n; f () with ex ->/' "$f" > "$T/$b"
     TF="$TF $T/$b"
   done
-  exe e2e "$RT" "$PPX_PROTO" "protodsl protointerp js_asic jscompile e2e" $BOARDS_EX $BOARDS_FO $TF
+  exe e2e "$RT" "$PPX_PROTO" "chip_pkg protodsl protointerp js_asic jscompile e2e" $BOARDS_EX $BOARDS_FO $TF
 fi
-exe test_trace "$RT" "" "protodsl js_asic jscompile" "$ROOT/e2e/test/test_trace.ml"
+exe test_trace "$RT" "" "chip_pkg protodsl js_asic jscompile" "$ROOT/e2e/test/test_trace.ml"
 echo "obuild: done ($OUT/bin)"

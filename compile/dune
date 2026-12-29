@@ -2,4 +2,4 @@
 ; into engine programs of hw/src/isa.ml, their configuration and host image.
 (library
  (name jscompile)
- (libraries protodsl js_asic))
+ (libraries chip_pkg protodsl js_asic))

@@ -19,7 +19,9 @@
       round start. The model re-derives the staged and committed tables
       from the host writes.
    3. issue: F issues only for a valid entry of the active table, in the
-      slot the counter shows, for a running thread.
+      slot the counter shows, for a running thread of the package (a
+      package with fewer than 8 threads, hw/pkg/pkg.ml: never for an entry
+      naming a thread >= Barrel.threads).
    Helpers, for induction: the design's staged / pending / pending flag
    equal the model's; the slot counter steps by 1. *)
 open! Base
@@ -74,6 +76,9 @@ let create (i : _ I.t) : _ O.t =
   let r ?enable d = reg spec ?enable d in
   let implies a b = ~:a |: b in
   let entry = mux o.slot (List.init 8 ~f:(fun k -> select o.active ((4 * k) + 3) (4 * k))) in
+  (* the package's threads (hw/pkg/pkg.ml): an entry naming a thread >=
+     Barrel.threads never issues *)
+  let in_pkg t = if Barrel.threads = 8 then vdd else t <:. Barrel.threads in
   (* 1 *)
   let stages = [ o.issue, o.tid; o.vd, o.tidd; o.vx, o.tidx; o.vw, o.tidw ] in
   let rec pairs = function
@@ -93,7 +98,7 @@ let create (i : _ I.t) : _ O.t =
   let safe =
     match Barrel.variant with
     | A -> no_overlap
-    | B | C -> ordered &: implies o.issue (i.allow_f &: o.cand) &: (o.cand ==: (bit entry 3 &: mux o.tid (bits_lsb i.running)))
+    | B | C -> ordered &: implies o.issue (i.allow_f &: o.cand) &: (o.cand ==: (bit entry 3 &: in_pkg o.tid &: mux o.tid (bits_lsb i.running)))
   in
   (* Check word freshness independently of the pair mux implementation.
      A W write can affect either half, both halves, or neither. *)
@@ -141,7 +146,7 @@ let create (i : _ I.t) : _ O.t =
   let issue_ok =
     implies
       o.issue
-      (bit entry 3 &: (sel_bottom entry 3 ==: o.tid) &: mux o.tid (bits_lsb i.running))
+      (bit entry 3 &: (sel_bottom entry 3 ==: o.tid) &: in_pkg o.tid &: mux o.tid (bits_lsb i.running))
   in
   let helpers =
     (o.staged ==: m_staged)
