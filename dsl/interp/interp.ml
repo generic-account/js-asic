@@ -1914,14 +1914,17 @@ and exec_machine e n =
       let entries = List.map (fun (c, s) -> { cond = c; target = s; uid; bf = false; last = false }) on in
       arm e entries;
       let rec go s = match exec_list e (List.assoc s states) with Jump s' -> go s' | Next -> () in
-      let rec guarded s =
-        match go s with
+      (* r4-fuzz3 F4: an entry that holds as the machine starts acts at
+         once (proto.mli), before the start state's first step: that step
+         ran first when it was untimed (a run's step ends before a cut) *)
+      let rec guarded ~first s =
+        match (if first then cut_point e); go s with
         | () -> ()
         | exception Cut (On (u, s')) when u = uid ->
             after_cut e;
-            guarded s'
+            guarded ~first:false s'
       in
-      Fun.protect ~finally:(fun () -> disarm e entries) (fun () -> guarded start);
+      Fun.protect ~finally:(fun () -> disarm e entries) (fun () -> guarded ~first:true start);
       Next
   | _ -> assert false
 
