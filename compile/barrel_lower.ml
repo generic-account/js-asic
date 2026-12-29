@@ -5842,6 +5842,17 @@ let wait_sends st =
      run Y x 4096 - 2: anchor = the stamp, rem = n + 1 - Y x 4096. *)
 let soft_chunk = 16384
 
+(* r4-fit: a package whose condition entries have no stamp (C: CIN reads
+   0; long_stable ran 14-19k late, the anchor 0 mod 2^16). There, the
+   anchor is TIME as the thread takes the rise (CIN blocks until it),
+   less [stampless_lag], the cycles from the entry's rise to that TIME
+   (measured, 1 slot); H high as the wait starts: E from H's counter
+   alone (the run's 256-cycle tick: up to 255 late); vars: the next pulse
+   of P taken (a fired one cleared first: up to a run of 4096 late if the
+   wait starts within one of its end) *)
+let stampless () = Protodsl.Proto.Barrel.stamps < Cond_net.low_entries
+let stampless_lag = 0
+
 let soft_stable st (l : Cond_net.long) (c : expr) =
   let top = label st and fin = label st in
   (* rem = hi:lo from anchor a, then the chunks; [h]: H's level checked after each *)
@@ -5893,7 +5904,7 @@ let soft_stable st (l : Cond_net.long) (c : expr) =
       alu st CMP 0 r (I 0);
       emit st (B { cc = Z; target = nof });
       emit st (Cin { r; k = h; cnt = false });
-      emit st (St { rd = r; off = sv });
+      if not (stampless ()) then emit st (St { rd = r; off = sv });
       place st nof;
       emit st (Evt { rd = r; src = B.src_level h });
       alu st CMP 0 r (I 0);
@@ -5902,7 +5913,10 @@ let soft_stable st (l : Cond_net.long) (c : expr) =
       (* H low: its next rise *)
       let a = alloc st in
       emit st (Cin { r = a; k = h; cnt = false });
-      emit st (St { rd = a; off = sv });
+      if stampless () then (
+        emit st (Time { rd = a });
+        if stampless_lag > 0 then alu st SUB a a (I stampless_lag))
+      else emit st (St { rd = a; off = sv });
       let hi = alloc st and lo = alloc st in
       emit st (Ldi { rd = hi; imm = r0 lsr 16 });
       emit st (Ldi { rd = lo; imm = r0 land 0xFFFF });
@@ -5910,10 +5924,18 @@ let soft_stable st (l : Cond_net.long) (c : expr) =
       (* H high: the cycles since its rise *)
       place st high;
       emit st (Time { rd = a });
+      let t = alloc st in
+      if stampless () then (
+        (* r4-fit: E = cnt x 256 - hh, a lower bound *)
+        emit st (Cin { r = hi; k = h; cnt = true });
+        alu st SHL t hi (I 8);
+        alu st SHR hi hi (I 8);
+        alu st SUB t t (I (Cond_net.long_thr * 256));
+        alu st SUBC hi hi (I 0))
+      else (
       emit st (Ld { rd = lo; off = sv });
       alu st SUB lo a (R lo) (* d = (now - stamp) mod 2^16 *);
       emit st (Cin { r = hi; k = h; cnt = true });
-      let t = alloc st in
       alu st SHL t hi (I 8);
       alu st SHR hi hi (I 8);
       let k0 = (Cond_net.long_thr * 256) + 1024 in
@@ -5921,7 +5943,7 @@ let soft_stable st (l : Cond_net.long) (c : expr) =
       alu st SUBC hi hi (I 0) (* base = cnt x 256 - k0: hi:t *);
       alu st SUB lo lo (R t);
       alu st ADD t t (R lo);
-      alu st ADDC hi hi (I 0) (* E = base + ((d - base) mod 2^16) *);
+      alu st ADDC hi hi (I 0) (* E = base + ((d - base) mod 2^16) *));
       emit st (Ldi { rd = lo; imm = r0 land 0xFFFF });
       alu st SUB lo lo (R t);
       emit st (Ldi { rd = t; imm = r0 lsr 16 });
@@ -5938,7 +5960,17 @@ let soft_stable st (l : Cond_net.long) (c : expr) =
       place st go;
       place st top;
       let a = alloc st and yv = alloc st in
-      emit st (Cin { r = a; k = p; cnt = false });
+      if stampless () then (
+        (* r4-fit: a fired P cleared, then the next pulse, TIME *)
+        let nx = label st in
+        emit st (Evt { rd = a; src = B.src_fired p });
+        emit st (Bi { kind = Beq; ra = a; imm = 0; target = nx });
+        emit st (Cin { r = a; k = p; cnt = false });
+        place st nx;
+        emit st (Cin { r = a; k = p; cnt = false });
+        emit st (Time { rd = a });
+        if stampless_lag > 0 then alu st SUB a a (I stampless_lag))
+      else emit st (Cin { r = a; k = p; cnt = false });
       emit st (Cin { r = yv; k = y; cnt = true });
       let r = alloc st in
       emit st (Evt { rd = r; src = B.src_fired p });
