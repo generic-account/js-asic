@@ -334,9 +334,21 @@ ISA port model (isa_exec.ml, Bisa 3 / tport rev 2):
   entry's condition plus a value TV does not know (its stamp / count).
   SFLG writes a soft flag that a later source reads. The cert's entries
   are checked against the IR's prescan, not against the RTL.
-- A line's tx pin rests at its idle at a transaction entry and after
-  a frame; a DRV to the level the pin already has is dropped on the
-  ISA side (jtag's run_test with 0 clocks drives TMS to its idle).
+- Tx pin levels: a line's tx pin is at its idle at a transaction entry
+  and after a frame; a DRV to the level the pin is known to have is
+  dropped, on both sides (jtag's run_test with 0 clocks drives TMS to
+  its idle). At the other cuts the known levels are a fixpoint over the
+  IR paths into the cut (start: every tx pin at idle; a level stays
+  while every IR path into the cut ends with it); handler targets know
+  none. A pin the ISA program only ever DRVs to its line's idle is at
+  idle at every cut (between items the port drives idle): jtag's TDI.
+- A lanes port (mode bit 15, qspi's data phase): IN raw returns the
+  reads MSB first in the low bits (Bisa: "lanes shift MSB first into the
+  low nibbles"); the lane split of the slots is not modelled (a
+  4-lane read is its bits in order on one line).
+- A repeating hunt word (OUT keep rep on a hunting port, eth_rx): the
+  Hunt step stands for the pattern; the words after it are made when an
+  IN needs them, as an armed receive's.
 - Loop-head cuts (the certificate's `loop` lines, written through
   Barrel_lower.on_loop): at a run-time skip or stream loop the IR's loop
   state (frame state, passes left) is generalised to fresh symbols, and
@@ -441,6 +453,26 @@ B2. **Compiler** (round 4, the same handler), i2c_node#1/#2: a loss in
    R/W bit instead and has clocked one extra slot. Fix: the handler
    should branch on which word lost (or read the converted word's
    result at its own width and only the words after it).
+E. **Compiler** (round 4; barrel_lower crc_feed under `chars`),
+   modbus/master: every byte goes into the CRC twice (two identical
+   `CRC r0, r1, 8 lsb, poly0` per byte: @55/56, 61/62, 72/73, 90/91,
+   98/99, ...), and the result is BREV'd before it is sent. TV: "cut t0
+   @0: values differ", request address 00, function F2 (host[315]#0/#1),
+   8N2 (param#309 = 1): the DSL (and Modbus over serial line 6.2.2)
+   sends CRC 0x3580 (80 35 on the wire); the ISA sends 0x2383 (83 23).
+   Replaying the ops through Bisa_sem: one CRC op per byte gives 0x3580;
+   two give 0xC1C4, BREV'd 0x2383. No e2e test covers modbus. Fix: feed
+   each character's data once (the chars path and the field path both
+   call crc_feed), and check the BREV against Bisa_sem's reflected state.
+F. **Compiler, likely** (round 4), ethernet/eth_rx: the ~until stream
+   (`stream rx_bytes ~until:carrier_lost`) is lowered 2 bytes a pass (`IN
+   r3, p15, 16; PUSH2`; the WAIT on rxv / carrier_lost per 16 bits). The
+   DSL tests ~until after every byte. For a frame of odd length the last
+   byte's word never completes, carrier_lost fires, and the ISA delivers
+   one byte fewer (and the FCS misses it). TV: "cut t0.loop4 @9: steps
+   differ at step 2": the ISA pushes 2 bytes a pass, the IR 1. This is
+   also a TV limit: a loop cut pairs one IR pass with one ISA pass. Not
+   confirmed by e2e.
 C. **Compiler, timing** (a deviation TV assumes away): a stream without
    ~else_ lowered to OUTC waits for its host word where the DSL's rule
    says an underrun sends 0s; streams lowered to POP? send 0s. On a
