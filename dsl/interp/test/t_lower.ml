@@ -461,7 +461,7 @@ let flag_hoist () =
   let bn = bench [ pa ] [ ("a", [ (0, ui 0) ]); ("tx", [ (0, uo 4) ]) ] in
   drive bn "a" (pulse_at 300 max_int);
   let c = chip bn 0 in
-  List.iter (fun (n, v) -> I.write c "hoister" n (bits 8 v)) [ ("x1", 0x12); ("x2", 0x34); ("x3", 0x56); ("x4", 0x78) ];
+  List.iteri (fun i v -> I.write c "hoister" (Printf.sprintf "x%d" (i + 1)) (bits 8 v)) [ 0x12; 0x34; 0x56; 0x78 ];
   I.start c "hoister" "hoisted";
   run bn 600;
   check_eq "done" show_status I.Done (I.status c "hoister");
