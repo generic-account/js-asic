@@ -209,6 +209,7 @@ by_name = len(pair)
 gmerge, sdup, gconst = {}, {}, {}
 ginv = set()   # gold registers merged into the complement of their partner
 how = {}
+banned = set()  # (gold, gate) pairs found by simulation and later contradicted
 
 # 2. simulation rounds
 def run_round(seed):
@@ -246,6 +247,20 @@ def run_round(seed):
         return gate_q(key[1]) if key[0] == "ff" else rv(key)
     return G.eval(gval), S.eval(sval)
 
+def decidable(g, s):
+    """a contradicted pair is only evidence once neither cone reads a
+    register that is not resolved yet (paired, merged, constant)"""
+    for side, bit, ok in ((G, G.ffs[g]["d"], lambda k: k in pair or k in gmerge or k in gconst),
+                          (S, S.ffs[s]["d"], lambda k: k in rpair or k in sdup)):
+        for k in side.cone([bit]):
+            for i in side.order[k][1]:
+                if isinstance(i, int) and i not in side.drv:
+                    src = side.src.get(i)
+                    if src and src[0] == "ff" and not ok(src[1]):
+                        return False
+    return True
+
+
 quiet = 0
 for rnd_i in range(40):
     gs, ss = run_round(1000 + rnd_i)
@@ -264,6 +279,16 @@ for rnd_i in range(40):
     for s, s2 in list(sdup.items()):
         if ss[s] != ss[s2]:
             del sdup[s]; new += 1
+    # simulation pairs found early (some inputs still unmatched) that this
+    # round contradicts: retract and never retry them
+    for g, (s, pol) in list(pair.items()):
+        if s not in how:
+            continue
+        d, c, r = ss[s]
+        if pol:
+            d = ~d & MASK
+        if (d, c, r) != gs[g] and decidable(g, s):
+            del pair[g]; del rpair[s]; del how[s]; banned.add((g, s)); new += 1
     if new:
         print(f"corr: round {rnd_i}: retracted {new}")
         continue
@@ -287,8 +312,8 @@ for rnd_i in range(40):
         if s in rpair or s in sdup:
             continue
         d, c, r = ss[s]; srv = S.ffs[s]["rv"]
-        hits = [(g, 0) for g in free_g.get((d, c, r), []) if g not in pair and G.ffs[g]["rv"] == srv]
-        hits += [(g, 1) for g in free_g.get((~d & MASK, c, r), []) if g not in pair and G.ffs[g]["rv"] != srv]
+        hits = [(g, 0) for g in free_g.get((d, c, r), []) if g not in pair and G.ffs[g]["rv"] == srv and (g, s) not in banned]
+        hits += [(g, 1) for g in free_g.get((~d & MASK, c, r), []) if g not in pair and G.ffs[g]["rv"] != srv and (g, s) not in banned]
         if len(hits) == 1:
             g, pol = hits[0]
             pair[g] = (s, pol); rpair[s] = g; how[s] = "sim" + ("-inverted" if pol else ""); new += 1
@@ -307,7 +332,7 @@ for rnd_i in range(40):
             d0, c, r = ss[s]; srv = S.ffs[s]["rv"]
             hits = []
             for g in ug:
-                if g in pair or gs[g][1:] != (c, r):
+                if g in pair or gs[g][1:] != (c, r) or (g, s) in banned:
                     continue
                 pol = G.ffs[g]["rv"] ^ srv
                 ok = True
@@ -349,6 +374,40 @@ for rnd_i in range(40):
             C = keep
         for g in C:
             gconst[g] = G.ffs[g]["rv"]; new += 1
+    if not new:
+        # guesses: registers that only match together (a gate register and
+        # a gold register whose cones each depend on the other's unmatched
+        # partner) never show equal signatures one at a time. Pair each
+        # unmatched gate register with the unmatched gold register on the
+        # same clock and reset whose next-state cone reads the most similar
+        # set of (matched) sources; a wrong guess is contradicted and banned
+        # in a later round, and the proof checks every pairing anyway.
+        def supp(side, bit, tog):
+            out = set()
+            for k in side.cone([bit]):
+                for i in side.order[k][1]:
+                    if isinstance(i, int) and i not in side.drv and i in side.src:
+                        out.add(tog(side.src[i]))
+            return out
+        def gkey_s(k):
+            return ("ff", pair[k[1]][0]) if k[0] == "ff" and k[1] in pair else k
+        ug = [g for g in sorted(G.ffs) if g not in pair and g not in gmerge and g not in gconst]
+        us = [x for x in sorted(S.ffs) if x not in rpair and x not in sdup]
+        gsup = {g: supp(G, G.ffs[g]["d"], gkey_s) for g in ug}
+        for x in us:
+            ssup = supp(S, S.ffs[x]["d"], lambda k: k)
+            d0, c, r = ss[x]
+            best = []
+            for g in ug:
+                if g in pair or gs[g][1:] != (c, r) or any((g, x) == b for b in banned):
+                    continue
+                u = len(gsup[g] | ssup) or 1
+                best.append((len(gsup[g] & ssup) / u, g))
+            best.sort(reverse=True)
+            if best and best[0][0] > 0.5 and (len(best) == 1 or best[1][0] < best[0][0]):
+                g = best[0][1]
+                pol = G.ffs[g]["rv"] ^ S.ffs[x]["rv"]
+                pair[g] = (x, pol); rpair[x] = g; how[x] = "guess" + ("-inverted" if pol else ""); new += 1
     print(f"corr: round {rnd_i}: {new} new")
     quiet = 0 if new else quiet + 1
     if quiet == 3:

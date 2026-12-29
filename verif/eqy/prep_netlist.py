@@ -11,7 +11,7 @@ for the equivalence check, without touching logic:
     a module defined in the netlist.
 Statements are split at ';' (identifiers with ';' are not supported).
 """
-import re, sys
+import os, re, sys
 from collections import Counter
 
 src, dst, libs = sys.argv[1], sys.argv[2], sys.argv[3:]
@@ -27,6 +27,9 @@ for lib in libs:
     for m in re.finditer(r'\bcell\s*\(\s*"?([A-Za-z0-9_]+)"?\s*\)(.*?)(?=\bcell\s*\(|\Z)', text, re.S):
         if re.search(r'direction\s*:\s*"?output', m.group(2)):
             logical.add(m.group(1))
+# blackbox modules of the design itself (bchip_noports' ports), from run.sh
+extra = set(os.environ.get("PREP_EXTRA_CELLS", "").split())
+known |= extra; logical |= extra
 physical = known - logical
 
 text = open(src).read()

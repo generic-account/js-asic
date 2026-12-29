@@ -50,7 +50,7 @@ if [ "$NETLIST" = "-" ]; then
   $LIM bash $HERE/synth.sh $RTL $TOP $NETLIST || { echo "synthesis failed: $OUT/synth.log"; exit 2; }
 fi
 NETLIST=$(realpath "$NETLIST")
-python3 -I $HERE/prep_netlist.py $NETLIST $OUT/gate.v $L $MLIBS > $OUT/prep_netlist.log || { cat $OUT/prep_netlist.log; exit 2; }
+PREP_EXTRA_CELLS="$BBMODS" python3 -I $HERE/prep_netlist.py $NETLIST $OUT/gate.v $L $MLIBS > $OUT/prep_netlist.log 2>&1 || { cat $OUT/prep_netlist.log; exit 2; }
 if [ -n "$BBMODS" ]; then
   # blackbox module declarations for the gate side
   awk '/\(\* blackbox \*\)/{p=1} p{print} /endmodule/{p=0}' $RTL > $OUT/bbmods.v
