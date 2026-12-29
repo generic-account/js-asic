@@ -185,6 +185,22 @@ module P = struct
     [ v1 := n1 +: of_int ~width:16 3; v2 := v1 ^: n1; v3 := v2 +: v1; wait (stable (is a high) ~for_:(cycles 600)); drive q high; hold (cycles 10); push log v3 ]
 
   let%process steadier = [ steady ]
+
+  (* ---- TV F: eth_rx's ~until stream, an odd byte count ---- *)
+  let%pin erd = input
+  let eml = line ~rx:erd ~coding:Manchester ~bit_order:Lsb_first (Timing.period (cycles 20))
+  let elost = stable (is erd high) ~for_:(cycles 40) |: stable (is erd low) ~for_:(cycles 40)
+  let%var elen = bits 16 and eok = bits 1
+  let%to_host ebytes = bits 8
+  let%to_host elog = bits 16
+
+  let%transaction eth_like =
+    [ wait elost; wait (~:elost);
+      receive eml ~hunt:(of_int ~width:16 0xD555)
+        [ crc ~width:32 ~poly:0x04C11DB7 ~init:0xFFFFFFFF ~xor_out:0xFFFFFFFF ~ok:eok [ stream ebytes ~until:elost ~count:elen ] ];
+      push elog elen ]
+
+  let%process eth_reader = [ eth_like ]
 end
 
 (* ---------------- rev-lower 1: ELAPSED_ANCHOR alias ---------------- *)
@@ -551,9 +567,88 @@ let flag_stable_start () =
   check_eq "done" show_status I.Done (I.status c "steadier");
   check_eq "q" show_edges [ (603, true); (614, false) ] (edges bn "q")
 
+(* ---------------- TV F: an ~until stream of an odd byte count ---------------- *)
+
+(* eth10's receive, small: a Manchester line of 20 cycles a bit (1 = low
+   then high), a preamble of 7 x 0x55 and the SFD 0xD5 (hunted), then 5
+   bytes LSB first and the line left at its level: carrier lost 40 cycles
+   on. The DSL tests ~until after every byte: 5 bytes, count 5. TV
+   (r4-tv, F) found the stream lowered 2 bytes a pass (IN 16, PUSH2).
+   The e2e confirms it: the RTL pushes 4 bytes and count 4 (the odd last
+   byte is in the 16-bit word STOP drops). Open: the port has no read of
+   a partial word, and after a 16-bit hunt the port's word is 16 bits
+   (Barrel_model.unpaired_channels, the hunt exemption); the transaction
+   starts on a line already quiet (wait elost first: a stable counts from
+   the transaction's start). *)
+let until_odd () =
+  print_endline "an ~until stream on a Manchester line: 5 bytes (odd)";
+  let pa = program "until_odd" [ place P.eth_reader P.[ erd => ui 0 ] ] in
+  let bn = bench [ pa ] [ ("rd", [ (0, ui 0) ]) ] in
+  let data = [ 0x11; 0x22; 0x33; 0x44; 0x55 ] in
+  let bitl = List.concat_map (fun v -> List.init 8 (fun i -> (v lsr i) land 1 = 1)) (List.init 7 (fun _ -> 0x55) @ [ 0xD5 ] @ data) in
+  let n = List.length bitl and t0 = 200 in
+  let last = List.nth bitl (n - 1) in
+  drive bn "rd" (fun c ->
+      if c < t0 then high_
+      else
+        let k = (c - t0) / 20 in
+        if k >= n then (if last then high_ else low_)
+        else
+          let b = List.nth bitl k in
+          if (c - t0) mod 20 >= 10 = b then high_ else low_);
+  let c = chip bn 0 in
+  I.start c "eth_reader" "eth_like";
+  run bn (t0 + (20 * n) + 300);
+  check_eq "done" show_status I.Done (I.status c "eth_reader");
+  check_eq "bytes" show_hexes data (drain c "eth_reader" "ebytes");
+  check_eq "count" show_ints [ 5 ] (drain c "eth_reader" "elog")
+
+(* TV bug B2 (r4-tv docs/verification.md): i2c_node's read_register loses
+   arbitration on the R/W bit of the repeated-start address (it sends 1,
+   another controller 0: that one writes). The bench is the winner and the
+   target: it pulls SDA low in the ACK slots of the first address and the
+   register byte and in the 8th bit after Sr, then (once SCL is released)
+   clocks the ACK slot and sends STOP. The DSL: the loser releases SCL
+   after the byte, serves the winner from Address_ack with the 7 bits read
+   (0x18, not ours: no ACK, Idle), and at the STOP fails with
+   Arbitration_lost (2). The lowering has a second handler for a loss in
+   the region's second word (r4-B, a63921a: arb_split), which r4-tv's
+   lowering lacked; the e2e of this (and of every i2c test, already in
+   the dsl-v4 baseline) departs earlier, at the Sr (SCL), so it does not
+   reach the loss. *)
+let arb_rw () =
+  print_endline "i2c: arbitration lost on the R/W bit of the repeated-start address";
+  let pa = program "arb_rw" [ place I2c.i2c_node I2c.[ sda => uio 0; scl => uio 1 ] ] in
+  let bn = bench [ pa ] [ ("sda", [ (0, uio 0) ]); ("scl", [ (0, uio 1) ]) ] in
+  let c = chip bn 0 in
+  I.write c "i2c_node" "device" (bits 7 0x18);
+  I.write c "i2c_node" "register" (bits 8 0x02);
+  I.write c "i2c_node" "my_addr" (bits 7 0x50);
+  let falls () = List.filter (fun (_, v) -> not v) (edges bn "scl") in
+  let nth_fall k = match List.nth_opt (falls ()) (k - 1) with Some (t, _) -> Some t | None -> None in
+  (* low from 5 cycles after fall k to 5 after fall k + 1 *)
+  let low_after k cy = match (nth_fall k, nth_fall (k + 1)) with Some a, b -> cy >= a + 5 && (match b with Some b -> cy < b + 5 | None -> true) | _ -> false in
+  (* from F, the 28th fall (the R/W bit's end): the winner holds SCL low
+     200 cycles, clocks the ACK slot (high 100), holds it low 100 and lets
+     it go; its target ACKs (SDA low from F + 50) and SDA rises at F + 500
+     with SCL high: STOP *)
+  let fixed = ref None in
+  let f28 () = match !fixed with Some f -> Some f | None -> (fixed := nth_fall 28; !fixed) in
+  let in_ a b cy = match f28 () with Some f -> cy >= f + a && cy < f + b | None -> false in
+  drive bn "scl" (fun cy -> if in_ 0 200 cy || in_ 300 400 cy then low_ else None);
+  drive bn "sda" (fun cy -> if low_after 9 cy || low_after 18 cy || low_after 27 cy || in_ 50 500 cy then low_ else None);
+  I.start c "i2c_node" "read_register";
+  run_until ~limit:20_000 bn (fun () -> I.status c "i2c_node" <> I.Busy);
+  run bn 500;
+  let f = Option.get (f28 ()) in
+  check_eq "F" show_int 4277 f;
+  check_eq "status: Arbitration_lost" show_status (I.Failed 2) (I.status c "i2c_node");
+  check_eq "after F: the winner's SCL" show_edges [ (f + 200, true); (f + 300, false); (f + 400, true) ] (List.filter (fun (t, _) -> t > f) (edges bn "scl"));
+  check_eq "after F: SDA" show_edges [ (f + 5, true); (f + 50, false); (f + 500, true) ] (List.filter (fun (t, _) -> t > f) (edges bn "sda"))
+
 let tests =
   [ ("el_alias", el_alias); ("el_timeout", el_timeout); ("el_saturate", el_saturate); ("self_arm_co", self_arm_co);
-    ("table_nrzi", table_nrzi); ("table_three", table_three); ("two_placements", two_placements);
+    ("table_nrzi", table_nrzi); ("table_three", table_three); ("two_placements", two_placements); ("until_odd", until_odd); ("arb_rw", arb_rw);
     ("flag_holds", flag_holds); ("flag_drive_release", flag_drive_release); ("flag_anchor", flag_anchor); ("flag_wide", flag_wide);
     ("flag_hoist", flag_hoist); ("flag_hold_after_frame", flag_hold_after_frame); ("flag_now_after_frame", flag_now_after_frame);
     ("flag_rest_after_send", flag_rest_after_send); ("flag_lead", flag_lead);
