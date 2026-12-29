@@ -802,13 +802,14 @@ let build ?(caps = Barrel_caps.current ()) ?(asks = []) ~board (members : (Ir.in
   let cond_num = Array.make ne 0 in
   List.iteri (fun n i -> cond_num.(i) <- n land 7) (lows @ rest);
   (* r4-casc: a cascade's high entry (ts 3) right after its low (the same
-     pair code), both with a counter *)
+     pair code); both are lows, so both have a counter *)
   List.iteri
     (fun i ((_, _, _, (_, _, pair, _), _, ts), _, _) ->
       if ts = 3 then
         let lo = List.find_opt (fun j -> cond_num.(j) = cond_num.(i) - 1) (List.init ne Fun.id) in
         match lo with
-        | Some j when (let (_, _, _, (_, _, pj, _), _, tj), _, _ = List.nth !cents j in pj = pair && tj <> 3) && cond_num.(i) < Cond_net.low_entries -> ()
+        | Some j when let (_, _, _, (_, _, pj, _), _, tj), _, _ = List.nth !cents j in pj = pair && tj <> 3 -> ()
+        | _ when List.length lows > Cond_net.low_entries -> () (* reported above *)
         | _ -> problem "condition entry %d: a cascade's high entry not right after its low" cond_num.(i))
     !cents;
   let conds_img =
