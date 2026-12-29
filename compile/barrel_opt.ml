@@ -271,6 +271,10 @@ let step tm ~crc_wide i (o : B.op) (s : state) clock =
             (* commutative ops: one order *)
             let a, b = match f with ADD | AND | OR | XOR when t ra > tb -> (tb, t ra) | _ -> (t ra, tb) in
             def_term s rd (intern tm (A (f, aux, a, b)) [ a; b ]))
+  (* lx-data: a shared var's word (another thread stores it): never known *)
+  | Ld { rd; off } when Barrel_layout.is_shared off -> def_opaque s rd 0
+  | St _ when (match o with St { off; _ } -> Barrel_layout.is_shared off | _ -> false) -> s
+  (* /lx-data *)
   | Ld { rd; off } -> (
       match IM.find_opt off s.mem with
       | Some v -> set s rd v

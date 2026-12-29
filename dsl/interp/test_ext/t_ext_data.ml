@@ -202,6 +202,73 @@ let pec () =
   let cb = go ~tx:"bad_pec" ~rx:"checked_else" in
   check_eq "a wrong PEC: checksum ~else_ (the transaction failed, nothing after it ran)" show_int 1 (int (I.read cb "target" "pec_ok") lxor 1)
 
+(* lx-data: the same PEC accumulator at 100 cycles a bit (the barrel's
+   sender reads each ACK slot before it queues the next byte: at 20 cycles
+   a bit it cannot; see docs/studies/lang-ext-data.md, Lowered (r4)) *)
+module Pec_slow = struct
+  open Proto
+
+  let%pin sda = open_drain
+  let%param addr = bits 8 and cmd = bits 8 and dat = bits 8
+  let%acc pec = crc_acc ~width:8 ~poly:0x07 ()
+  let%var b = bits 8 and ok1 = bits 1
+  let%result pec_ok = bits 1 and pec_val = bits 8
+
+  let smb = line ~tx:sda ~rx:sda (Timing.period (cycles 100))
+  let ack = by_receiver [ reserved gnd ]
+
+  let%transaction write_byte =
+    [ reset pec;
+      send smb [ feed pec [ field addr ]; ack ];
+      send smb [ feed pec [ field cmd ]; ack; feed pec [ field dat ]; ack; checksum pec; ack ] ]
+
+  let%transaction bad_pec =
+    [ reset pec;
+      send smb [ feed pec [ field addr ]; ack ];
+      send smb [ feed pec [ field cmd ]; ack; feed pec [ field dat ]; ack; field (value pec ^: of_int ~width:8 1); ack ] ]
+
+  let%transaction checked =
+    [ reset pec;
+      receive smb [ feed pec [ field b ]; ack ];
+      receive smb [ feed pec [ field b ]; ack; feed pec [ field b ]; ack; checksum pec ~ok:ok1; ack ];
+      pec_ok := ok1;
+      pec_val := value pec ]
+
+  let%transaction checked_else =
+    [ reset pec;
+      receive smb [ feed pec [ field b ]; ack ];
+      receive smb [ feed pec [ field b ]; ack; feed pec [ field b ]; ack; checksum pec ~else_:[ fail () ]; ack ];
+      pec_ok := vdd ]
+
+  let%process host = [ write_byte; bad_pec ]
+  let%process target = [ checked; checked_else ]
+end
+
+let pec_slow () =
+  print_endline "pec_slow: the CRC-8 accumulator at 100 cycles a bit, checked by the target";
+  let pa = program "smb_host_slow" Proto.(Pec_slow.[ place host [ sda => uio 0 ] ]) in
+  let pb = program "smb_target_slow" Proto.(Pec_slow.[ place target [ sda => uio 0 ] ]) in
+  let bytes = [ 0xA4; 0x3C; 0x5A ] in
+  let want = crc8 0x07 bytes in
+  let go ~tx ~rx =
+    let bn = bench [ pa; pb ] [ ("sda", [ (0, uio 0); (1, uio 0) ]) ] in
+    let ca = chip bn 0 and cb = chip bn 1 in
+    List.iter2 (fun n v -> I.write ca "host" n (bits 8 v)) [ "addr"; "cmd"; "dat" ] bytes;
+    I.start cb "target" rx;
+    I.start ca "host" tx;
+    run_until ~limit:200_000 bn (fun () -> I.status cb "target" <> Busy && I.status ca "host" <> Busy);
+    check_eq (tx ^ " -> " ^ rx ^ ": both end") (fun (a, b) -> show_status a ^ ", " ^ show_status b)
+      (Done, if tx = "bad_pec" then Failed 0 else Done)
+      (I.status ca "host", I.status cb "target");
+    cb
+  in
+  let cb = go ~tx:"write_byte" ~rx:"checked" in
+  check_eq "the target's checksum matched" show_int 1 (int (I.read cb "target" "pec_ok"));
+  check_eq "its accumulator's value" show_hex want (int (I.read cb "target" "pec_val"));
+  let cb = go ~tx:"bad_pec" ~rx:"checked_else" in
+  check_eq "a wrong PEC: checksum ~else_" show_int 1 (int (I.read cb "target" "pec_ok") lxor 1)
+(* /lx-data *)
+
 (* ---------------- peek: the checksum before the data ---------------- *)
 
 (* An IO-Link-like message whose check byte comes first: the sender peeks
@@ -445,4 +512,25 @@ let shared () =
   check_eq "two presses seen" show_int 2 (int (I.read c "reader" "presses"));
   check_eq "the host reads the shared var" show_int 0 (int (I.read c "writer" "link"))
 
-let tests = [ ("sums", sums); ("pec", pec); ("peek_first", peek_first); ("retry", retry); ("groups", groups); ("shared", shared) ]
+(* lx-data: the same with presses of 200 cycles: on the barrel the
+   reader's [branch link] reads the var some ops after its wait (as a pin
+   read would be), so a 20-cycle press is gone by then *)
+let shared_slow () =
+  print_endline "shared_slow: the shared var, presses the barrel's reader can follow";
+  let p =
+    Proto.(ir (Declare.program "share_slow" (chip ~engines:[ { Chip.std with count = 3 } ]
+      Share.[ place writer [ btn => ui 0 ]; place reader [ led => uo 0 ]; place direct_p [ btn => ui 0; led2 => uo 1 ] ])))
+  in
+  let bn = bench [ p ] [ ("btn", [ (0, ui 0) ]); ("led", [ (0, uo 0) ]); ("led2", [ (0, uo 1) ]) ] in
+  let c = chip bn 0 in
+  drive bn "btn" (fun t -> Some { I.value = (t >= 100 && t < 300) || (t >= 500 && t < 700); enable = true });
+  I.start c "writer" "follow";
+  I.start c "reader" "show";
+  I.start c "direct_p" "direct";
+  run bn 1000;
+  check_eq "the reader's LED: 3 cycles after the direct one" show_edges (List.map (fun (t, v) -> (t + 3, v)) (edges bn "led2")) (edges bn "led");
+  check_eq "two presses seen" show_int 2 (int (I.read c "reader" "presses"));
+  check_eq "the host reads the shared var" show_int 0 (int (I.read c "writer" "link"))
+(* /lx-data *)
+
+let tests = [ ("sums", sums); ("pec", pec); ("pec_slow", pec_slow); ("peek_first", peek_first); ("retry", retry); ("groups", groups); ("shared", shared); ("shared_slow", shared_slow) ]

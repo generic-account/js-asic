@@ -125,10 +125,11 @@ let check_all (boards : (string * Protodsl.Ir.program) list) =
                       |> List.filter_map (fun (e : M.fev) -> if e.fk = M.Skip then Some e.fbits else None)
                     in
                     if compiler_skips <> checker_skips then fail "%s: transfer %d: receive split mismatch" name j;
-                    if k9 k.slots < k9 c.slots then fail "%s: transfer %d: slots: checker %s < compiler %s" name j (so k.slots) (so c.slots))
+                    if k9 k.slots < k9 c.slots then fail "%s: transfer %d: slots: checker %s < compiler %s (compiler alone %s; at 1 slot: %s)" name j (so k.slots) (so c.slots) (so c.slots_alone) c.why1)
                   (List.combine cx ks);
               if (verbose || !fails > before) && not table then (
                 List.iter (events_c ~crc_wide) r.xfers;
+                List.iter (fun (c : Tm.xresult) -> Printf.printf "    compiler slots %s alone %s; at 1 slot: %s\n" (so c.slots) (so c.slots_alone) c.why1) cx;
                 List.iter events_k b.b_xfers))
         cis ir.instances)
     boards;
