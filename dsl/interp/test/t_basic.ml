@@ -424,4 +424,4 @@ let tests =
   [ ("uart", uart); ("spi_write", spi_write); ("spi_read", spi_read); ("i2c", i2c); ("i2c_register_arbitration", i2c_register_arbitration); ("can", can);
     ("can_arbitration", can_arbitration); ("onewire", onewire); ("ons", ons); ("copies", copies) ]
   @ T_paths.tests @ T_examples.tests @ T_fanout_sync.tests @ T_fanout_async.tests @ T_fanout_misc.tests
-  @ T_fanout_bus.tests @ T_fanout_pulse.tests @ T_fanout_lanes.tests
+  @ T_fanout_bus.tests @ T_fanout_pulse.tests @ T_fanout_lanes.tests @ T_usb_fs.tests

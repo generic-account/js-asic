@@ -90,7 +90,8 @@ let () =
             ; "noline", { f0 with stuff = false; nrzi = false; lend = false; pair = false }
             ; "nopair", { f0 with pair = false }
             ; "noodr", { f0 with odr = false }
-            ; "all", { f0 with co = f0.drive; rnet = true; code = true; stuff = true; psel = f0.drive; hs = true }
+            ; "noahead", { f0 with ahead = false } (* F8 + F9 *)
+            ; "all", { f0 with co = f0.drive; rnet = true; code = true; stuff = true; psel = f0.drive && not f0.ahead; hs = true }
             ]
           in
           List.iter

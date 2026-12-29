@@ -39,3 +39,8 @@ let fanout =
   ]
 
 let all = examples @ fanout
+
+(* r4-usbfs: by name only, not in [all]: its line features are package
+   tokens (+stuff +nrzi +lend +pair on the mux packages' port 1;
+   docs/studies/usb-fs.md) *)
+let by_name = all @ [ ("usb_fs", Usb_fs.usb_fs_board) ]
