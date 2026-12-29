@@ -1,0 +1,46 @@
+
+12. Printing statistics.
+
+=== bchan6_pow2_nord ===
+
+        +----------Local Count, excluding submodules.
+        |        +-Local Area, excluding submodules.
+        |        | 
+     2546        - wires
+     2833        - wire bits
+       71        - public wires
+      358        - public wire bits
+       19        - ports
+       80        - port bits
+     2725  3.2E+04 cells
+       11  139.709   sg13cmos5l_a21o_1
+      129 1.17E+03   sg13cmos5l_a21oi_1
+       67  972.518   sg13cmos5l_a221oi_1
+      128 1.39E+03   sg13cmos5l_a22oi_1
+       29  263.088   sg13cmos5l_and2_1
+        5   63.504   sg13cmos5l_and3_1
+        2   32.659   sg13cmos5l_and4_2
+      215 1.56E+03   sg13cmos5l_buf_1
+      216 1.06E+04   sg13cmos5l_dfrbpq_1
+      270 1.47E+03   sg13cmos5l_inv_1
+        1   19.958   sg13cmos5l_mux2_2
+      582 4.22E+03   sg13cmos5l_nand2_1
+       31  281.232   sg13cmos5l_nand2b_1
+       65   589.68   sg13cmos5l_nand3_1
+        7   88.906   sg13cmos5l_nand3b_1
+       60  653.184   sg13cmos5l_nand4_1
+      206  1.5E+03   sg13cmos5l_nor2_1
+       22  199.584   sg13cmos5l_nor2b_1
+       47  426.384   sg13cmos5l_nor3_1
+       26  283.046   sg13cmos5l_nor4_1
+      430  3900.96   sg13cmos5l_o21ai_1
+        2   21.773   sg13cmos5l_or2_2
+        2    29.03   sg13cmos5l_or3_2
+       36  261.274   sg13cmos5l_tiehi
+        8   58.061   sg13cmos5l_tielo
+       78 1.13E+03   sg13cmos5l_xnor2_1
+       50   725.76   sg13cmos5l_xor2_1
+
+   Chip area for module '\bchan6_pow2_nord': 32032.022400
+     of which used for sequential elements: 10581.580800 (33.03%)
+

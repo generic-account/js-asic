@@ -1,0 +1,3 @@
+design            cells      um2  ties  flops  latch gates     ns  longest path to a register: flop or latch D (start -> end, cells)
+barrel            12858   174888    15    861   1464   112   6.81  _30957_ -> _31109_, 33 cells
+sched               524     8687     0    112      0     0   1.67  _1041_ -> _0953_, 7 cells

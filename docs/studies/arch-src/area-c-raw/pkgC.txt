@@ -1,0 +1,2 @@
+design            cells      um2  ties  flops  latch gates     ns  longest path to a register: flop or latch D (start -> end, cells)
+tt_um_generic_account_js_asic  24517   332834  1435   2216   1759   176   8.64  _59121_ -> _58111_, 50 cells

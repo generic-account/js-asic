@@ -2,7 +2,8 @@
    program that shows it, run as the fuzzer runs a program (Runner: the
    checker, the compiler and image, the interpreter against the barrel
    chip's RTL on the loopback bench). With a case name: that case only;
-   DRY=1: the checker and compiler only. REPRO_OUT=dir: both traces of
+   DRY=1: the checker and compiler only; LIST=1: the compiler's listing
+   of each first (as jsc -words). REPRO_OUT=dir: both traces of
    each (default _build/fuzz-repro). Prints each case's outcome and what
    the interpreter (the reference) expects. *)
 open Fuzz_dsl_lib
@@ -108,6 +109,78 @@ let cases =
       "Nrzi: send a, a wait that times out at once (timeout 1), send d fresh: its first bit 1 after the release (interval 21); the RTL's 25 later (the first word coded after the wait)",
       { (single ~period:20 [ Send ("l0", [ Field ("a", None) ]); Wait (Is ("io", false), Some (1, [])); Send ("l0", [ Field ("d", None) ]) ]) with
         lines = [ { (l0 ~period:20 ()) with coding = `Nrzi } ] } );
+    (* r4-fuzz3: seeds 11 and 12 (docs/reviews/fuzz.md F1-F7, F11) *)
+    ( "f1_manchester_skip",
+      "Manchester, a skip of 1 bit then d = 0: idle high to 21, then 4 zeros (high, low halves) from 21; the RTL sends 1 change and then nothing (s11_140, s12_74)",
+      { (single ~period:20 [ Send ("l0", [ Skip 1; Field ("d", None) ]) ]) with lines = [ { (l0 ~period:20 ()) with coding = `Manchester } ] } );
+    ( "f2_hunt_short_read",
+      "period 24: pa sends d = 0 (4 bits); pb hunts 4'h1 then reads 3 bits (~bits:3 of 4): rd = 0xe (111 from the idle, the top 3); the RTL read the whole width, 0xf (s12_70)",
+      { procs = [ { pname = "pa"; body = [ Send ("l0", [ Field ("d", None) ]) ] }; { pname = "pb"; body = [ Hunt ("l1", K (4, 1), [ Field ("rd", Some 3) ]); Push ("rout", Ures (R "rd", 16)) ] } ];
+        lines = [ l0 ~period:24 (); { (l0 ~period:24 ()) with lname = "l1"; tx = None; rx = Some "i0" } ]; host = { writes = [ ("p", 0); ("q", 0) ]; pushes = [] } } );
+    ( "f2_bits_msb_receive",
+      "no hunt, Msb, period 40: after a 0 bit, field ~bits:3 ra of p = 0xa5: ra = 0xa0; the RTL read all 8 bits, 0xa5",
+      pair [ Reserved (K (1, 0)); Field ("p", None) ] [ wait_fall; Receive ("l1", [ Reserved (K (1, 0)); Field ("ra", Some 3) ]); push "ra" ] );
+    ( "f2_hunt_idle_overrun",
+      "checker refuses: pb hunts 4'hb on an idle line at period 8 (a pass: IN, shift, compare, loop, 6 ops); the RTL's ui0 overran at 29, the pass timed as its IN alone (s12_47)",
+      { procs = [ { pname = "pa"; body = [] }; { pname = "pb"; body = [ Hunt ("l1", K (4, 0xb), [ Field ("rf", None) ]) ] } ];
+        lines = [ l0 ~period:8 (); { (l0 ~period:8 ()) with lname = "l1"; tx = None; rx = Some "i0" } ]; host = { writes = [ ("p", 0); ("q", 0) ]; pushes = [] } } );
+    ( "f2_hunt_stuffed_bit",
+      "checker refuses: hunt 4'h1, then stuffed ~after:5 [field rf], period 16 (as above); the RTL's ui0 overran at 105 (s11_213; at 24 it passes)",
+      { procs = [ { pname = "pa"; body = [ Send ("l0", [ Reserved (K (3, 0)) ]) ] }; { pname = "pb"; body = [ Hunt ("l1", K (4, 1), [ Stuffed { after = 5; selse = Some [ Fail 1 ]; sover = [ Field ("rf", None) ] } ]) ] } ];
+        lines = [ l0 ~period:16 (); { (l0 ~period:16 ()) with lname = "l1"; tx = None; rx = Some "i0" } ]; host = { writes = [ ("p", 0); ("q", 0) ]; pushes = [] } } );
+    ( "f3_stream_then_bit",
+      "Lsb, period 40: pa sends a word of inq (none: 0) then g = 0; pb reads a stream word into rin then rg: pushes rg = 0; the RTL 1 (s11_224: the 1-bit item queued after the INC, behind the 8-bit word's repeat)",
+      { procs = [ { pname = "pa"; body = [ Send ("l0", [ Stream ("inq", 1); Field ("g", None) ]) ] }; { pname = "pb"; body = [ Receive ("l1", [ Stream ("rin", 1); Field ("rg", None) ]); Push ("rout", Ures (R "rg", 16)) ] } ];
+        lines = [ l0 ~lsb:true ~period:40 (); { (l0 ~lsb:true ~period:40 ()) with lname = "l1"; tx = None; rx = Some "i0" } ]; host = { writes = [ ("p", 0); ("q", 0) ]; pushes = [] } } );
+    ( "f3_stream3_then_bit",
+      "as f3_stream_then_bit with 3 words (a loop): rg = 0; the RTL 1 (the item after the loop's last INC)",
+      { procs = [ { pname = "pa"; body = [ Send ("l0", [ Stream ("inq", 3); Field ("g", None) ]) ] }; { pname = "pb"; body = [ Receive ("l1", [ Stream ("rin", 3); Field ("rg", None) ]); Push ("rout", Ures (R "rg", 16)) ] } ];
+        lines = [ l0 ~lsb:true ~period:40 (); { (l0 ~lsb:true ~period:40 ()) with lname = "l1"; tx = None; rx = Some "i0" } ]; host = { writes = [ ("p", 0); ("q", 0) ]; pushes = [] } } );
+    ( "f3_skip_stream_then_bit",
+      "Lsb, period 40: a 0 bit, 3 stream words, g = 0; pb after the fall: reserved 1, the stream (its first word one item with the bit), rg: rg = 0; the RTL 1",
+      pair ~lsb:true [ Reserved (K (1, 0)); Stream ("inq", 3); Field ("g", None) ] [ wait_fall; Receive ("l1", [ Reserved (K (1, 0)); Stream ("rin", 3); Field ("rg", None) ]); push "rg" ] );
+    ( "f4_on_has_data",
+      "machine ~on:[has_data inq, S0] S0 (S0 -> push out 0); the host pushes 8: pa pushes 0; the RTL pushes nothing (s11_270)",
+      { (single [ Machine { start = 0; on = [ (Has_data "inq", 0) ]; states = [ (0, [ Push ("out", K (16, 0)) ]) ] } ]) with host = { writes = [ ("p", 0); ("q", 0) ]; pushes = [ ("inq", [ 8 ]) ] } } );
+    ( "f5_monitored_parity",
+      "open drain, Msb: hold 1, then monitored [parity of q = 0xe3f0; 2'b0; skip 3]: io low at 62 (q's bits from 2); the RTL drives nothing (s12_92)",
+      { procs = [ { pname = "pa"; body = [ Hold 1; Send ("l3", [ Monitored ([ Crc { cw = 1; poly = 1; init = 0; ok = None; over = [ Field ("q", None) ] }; Reserved (K (2, 0)); Skip 3 ], [ Fail 1 ]) ]) ] } ];
+        lines = [ { (l0 ~period:20 ()) with lname = "l3"; tx = Some "io"; rx = Some "io" } ]; host = { writes = [ ("p", 0); ("q", 0xe3f0) ]; pushes = [] } } );
+    ( "f6_skip_after_drive",
+      "open drain, Lsb: drive io low, then a send of skip 2: io released at 33 (the skip's 2 bits from the drive's end); the RTL at 12 (s12_223)",
+      { (single [ Drive ("io", Lo); Send ("l3", [ Skip 2 ]) ]) with lines = [ { (l0 ~lsb:true ~period:20 ()) with lname = "l3"; tx = Some "io"; rx = Some "io" } ] } );
+    ( "f7_drive_after_stuffed_bits",
+      "Nrzi: stuffed ~after:3 [field ~bits:6 a], drive o1 high, hold 1: o1 rises at 161 (the frame's end); the RTL at -122 (s11_193)",
+      { (single ~period:20 [ Send ("l0", [ Stuffed { after = 3; selse = None; sover = [ Field ("a", Some 6) ] } ]); Drive ("o1", Hi); Hold 1 ]) with
+        lines = [ { (l0 ~period:20 ()) with coding = `Nrzi } ] } );
+    (* r4-fuzz3-tx: F5 and F6 with one cause each (fuzz.md) *)
+    ( "f5_readback_lag",
+      "F5 with q = 0xffff: io low at 322 (the parity, after 16 released bits); the RTL lags 13 cycles after the hold, its readback of bit 15 sees the reference's low on the shared wire: mis, FAIL 1",
+      { procs = [ { pname = "pa"; body = [ Hold 1; Send ("l3", [ Monitored ([ Crc { cw = 1; poly = 1; init = 0; ok = None; over = [ Field ("q", None) ] }; Reserved (K (2, 0)); Skip 3 ], [ Fail 1 ]) ]) ] } ];
+        lines = [ { (l0 ~period:20 ()) with lname = "l3"; tx = Some "io"; rx = Some "io" } ]; host = { writes = [ ("p", 0); ("q", 0xffff) ]; pushes = [] } } );
+    ( "f5_period40",
+      "F5 at period 40 (control): the same 13-cycle lag, the reads 20 cycles before the reference's next change; PASS",
+      { procs = [ { pname = "pa"; body = [ Hold 1; Send ("l3", [ Monitored ([ Crc { cw = 1; poly = 1; init = 0; ok = None; over = [ Field ("q", None) ] }; Reserved (K (2, 0)); Skip 3 ], [ Fail 1 ]) ]) ] } ];
+        lines = [ { (l0 ~period:40 ()) with lname = "l3"; tx = Some "io"; rx = Some "io" } ]; host = { writes = [ ("p", 0); ("q", 0xe3f0) ]; pushes = [] } } );
+    ( "f6_skip_keeps_drive",
+      "open drain, Lsb: drive io low, send [skip 2; 2'b00]: io low from 2 to 82 (the skip leaves the drive's low); the RTL releases it for the skip (12 to 52)",
+      { (single [ Drive ("io", Lo); Send ("l3", [ Skip 2; Reserved (K (2, 0)) ]) ]) with lines = [ { (l0 ~lsb:true ~period:20 ()) with lname = "l3"; tx = Some "io"; rx = Some "io" } ] } );
+    ( "f6_rest_control",
+      "F6 then a hold of 100 (control): io released at 133, the transaction's end (the interpreter's rest, F8); the RTL at 12, a gap the comparator does not time; PASS",
+      { (single [ Drive ("io", Lo); Send ("l3", [ Skip 2 ]); Hold 100 ]) with lines = [ { (l0 ~lsb:true ~period:20 ()) with lname = "l3"; tx = Some "io"; rx = Some "io" } ] } );
+    ( "f6_drive_then_send",
+      "open drain, Lsb: drive io low, send [2'b00; skip 2; 2'b00]: low 2-42 and 82-122; the RTL's first bit 11 cycles after the DRV (3 PCFGs between), low 1-52",
+      { (single [ Drive ("io", Lo); Send ("l3", [ Reserved (K (2, 0)); Skip 2; Reserved (K (2, 0)) ]) ]) with lines = [ { (l0 ~lsb:true ~period:20 ()) with lname = "l3"; tx = Some "io"; rx = Some "io" } ] } );
+    ( "f11_drive_after_send_wait",
+      "Lsb, Nrzi, period 64: wait ~timeout:1 (~: is io high), send r, skip 1, drive io low: io low at 1061; the RTL 65 later (s11_295)",
+      { (single ~lsb:true ~period:64 [ Wait (Not (Is ("io", true)), Some (1, [])); Send ("l0", [ Field ("r", None); Skip 1 ]); Branch (K (1, 0), [ Hold 1 ], []); Drive ("io", Lo); Hold 1;
+             Push ("out", Ures (Mux2 (K (1, 0), R "g", R "f"), 16)) ]) with
+        host = { writes = [ ("p", 0xae); ("q", 0x644f) ]; pushes = [] };
+        lines = [ { (l0 ~lsb:true ~period:64 ()) with coding = `Nrzi } ] } );
+    ( "f11_machine_after_crc_send",
+      "period 240: send [crc8 [f]], then machine ~on (~: falls i1) S0 (drive o1 high): o1 at 2043 (2161 - ...); the RTL 126 later (s12_190)",
+      { procs = [ { pname = "pa"; body = [ Send ("l0", [ crc [ Field ("f", None) ] ]); Machine { start = 0; on = [ (Not (Falls "i1"), 0) ]; states = [ (0, [ Drive ("o1", Hi) ]) ] } ] } ];
+        lines = [ l0 ~period:240 () ]; host } );
     ( "field_bits_msb",
       "field ~bits:5 q (q = 0x1234, Msb_first): the first 5 bits in wire order, 00010; the RTL sends the low 5 bits, 10100",
       single ~period:20 [ Send ("l0", [ Field ("q", Some 5) ]) ] ) ]
@@ -119,6 +192,12 @@ let () =
   List.iter
     (fun (n, want, p) ->
       if only = None || only = Some n then (
+        (if Sys.getenv_opt "LIST" <> None then
+           match Build.program ("re_" ^ n) p with
+           | ir ->
+               let insts = Jscompile.Barrel.compile_program ir.prog_name ir in
+               Jscompile.Barrel.report ~words_of:(List.map (fun (i : Jscompile.Barrel.inst) -> i.name) insts) insts
+           | exception e -> print_endline ("checker: " ^ Printexc.to_string e));
         let o = if Sys.getenv_opt "DRY" <> None then Runner.dry ("re_" ^ n) p else Runner.run ~trace_dir:dir ("re_" ^ n) p in
         let s =
           match o with

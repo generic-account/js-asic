@@ -1,0 +1,11 @@
+design            cells      um2  ties  flops  latch gates     ns  longest path to a register: flop or latch D (start -> end, cells)
+barrel            11444   150620    15    809   1024    80   6.67  _26982_ -> _27131_, 32 cells
+barrel_rf_flops   13847   187797    15   1672      0     0   6.41  _28168_ -> _28289_, 35 cells
+bchan              3787    47528     0    360      0     0   4.78  t_ch[1] -> _8415_, 28 cells
+bchip             24517   332834  1435   2216   1759   176   8.64  _59121_ -> _58111_, 50 cells
+bchip_noports     19807   266031  1435   1678   1340   108   8.70  _46694_ -> _45769_, 46 cells
+sched               515     8616     0    112      0     0   1.70  _1021_ -> _0933_, 7 cells
+tport_lead          972    13538     0    103     72    12   4.58  _2575_ -> _2575_, 34 cells
+tport_ui            818    11623   102     93     60    11   4.22  the_sg13cmos5l_dlhrq_1_41 -> _2077_, 27 cells
+tport_uio           928    12907    29    100     71    12   4.59  the_sg13cmos5l_dlhrq_1_50 -> _2412_, 34 cells
+tport_uo            770    11024    29     84     69    11   4.35  the_sg13cmos5l_dlhrq_1_50 -> _2023_, 30 cells
