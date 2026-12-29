@@ -193,6 +193,41 @@ Open (no fix; owner decisions):
   cycle 31900). That is the known gap between transfers at slots > 8. It
   failed at base too.
 
+Gate on a0fdb76 (GCE c2d-standard-8, base = origin/dsl-v4 eecbe23): build,
+`@hw/test` (A/B/C), `@compile/test` and `@dsl/runtest` pass. `@xcheck`
+(A/B/C) passes: all 49 instances are bounded. e2e (`make rev STEPS=e2e`):
+97 pass, 61 fail, 21 skip, against base's 90 pass, 64 fail, 20 skip. No
+case that passes at base is lost. The new passes are the 5 t_fuzz
+tests, dali_long and dshot_bidir's Good run. usb_ls goes from FAIL to
+SKIP: its image is 1167 words, over 1024.
+
+#### r4-fuzz2: seeds 11 and 12 (GCE, N=300, on a0fdb76)
+
+Seed 11: 300 programs, 169 pass, 11 mismatch, 120 refused by the
+checker, 0 crash. Seed 12 stopped after 235 programs (11 mismatches up to
+there): the VM's memory peaked at 31 GB. The fuzzer's memory grows while
+it shrinks (a local shrink of s1_64 also died with "allocation failure
+during minor GC" at 3 GB). Not triaged further. Minimal forms, by class
+(the shrunk programs and traces are in the burst run 36ebf339's outputs):
+
+| class | cases | minimal shape | divergence |
+|---|---|---|---|
+| F1 skip on Manchester | s11_140, s12_74 | `send l0 [skip 8'h1; field d]`, Manchester | The RTL sends 1 change and then nothing. Content is wrong. |
+| F2 hunt, then a short read | s12_70, s11_213, s12_47 | `receive ~hunt:4'h1 l1 [field ~bits:3 rd]`: rd reads f, want e. `receive ~hunt:4'hb l1 [field rf]` on an idle line: ui0 overruns at cycle 29 (the D2 class after a hunt). | content / port fault |
+| F3 stream, then a 1-bit field (receive) | s11_224 | `receive l1 [stream rin ~words:1; field rg]` | rg reads 1, want 0 |
+| F4 `~on has_data` machine | s11_270 | `machine ~on:[has_data inq, S0] S0 (S0 -> push out 0)`, host pushes 8 | The RTL pushes nothing. |
+| F5 monitored send with a 1-bit crc | s12_92 | `hold 1; send l3 [monitored ~else_ [crc ~width:1 [field q]; reserved 2'b0; skip 8'h3]]` (open drain) | The RTL drives nothing. |
+| F6 skip after a drive (open drain) | s12_223 | `drive io low; send l3 [skip 8'h2]` | The RTL releases at 12, want 33 (the skip is not timed). |
+| F7 a drive after a stuffed `~bits` field, Nrzi | s11_193 | `send l0 [stuffed ~after:3 [field ~bits:6 a]]; drive o1 high; hold 1` | o1 rises 283 cycles early (before the send ends) |
+| F8 end-of-instance pin | s11_19, s11_208, s12_26 | `drive o1 high` as the whole program | The interpreter shows no change and the RTL drives at 1. The originals: the interpreter's pin goes back at the end (o1 at 94, io z at 171/486) and the RTL's stays. Interpreter or comparator rule to settle. |
+| F9 wait ~timeout:1 race | s11_99 | `wait ~timeout:1 ~else_:[send ...] (is io high)` (io pulled up) | The RTL takes the timeout. The interpreter sees the condition hold at once. |
+| F10 start alignment (harness) | s11_128, s11_243, s12_89, s12_112, s12_201 | `hold 1; send ...` (Nrzi or stuffed) | The trace is shifted by 259-273 from the start: s1_62's ready_cycles over-estimate. |
+| F11 between-transfer latency | s11_295, s12_190, s12_235 | `wait ~timeout:1; send; ...; drive io low`; `send [crc]; machine ~on (drive o1)` | 65-170 cycles late after a send, past the 64-cycle first-change bound (the s1_147 class: no bound on the lead after a transfer or wait). |
+
+F1-F7 are compiler bugs (content or a fault on the wire), and none is
+fixed here. F8 and F9 need a semantic ruling (interpreter versus RTL at
+the edges of time). F10 and F11 are the open items above.
+
 ### ISA level
 
 | # | sev | what | minimal repro | root | fix |
