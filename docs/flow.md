@@ -546,7 +546,7 @@ SRAMs, 71.8% core use, longest path 8.69 ns.
   tx, spi rx and quad) fits since round 2: bchip's shared-clock pin
   drivers (1 + j: clock nets 2j and 2j + 1 merged; 3: all four).
 - Image gaps: **copies** (bchip has no copy path).
-- **Hardware asks** (round 4, item 9: not built; the owner's call). Each
+- **Hardware asks** (round 4, item 9: not built; the owner's call; every open ask, ranked, with the recommended frozen set: docs/studies/freeze.md). Each
   has its compiler side behind a target capability
   (`compile/barrel_caps.ml`), off for the chip as built, so its images
   are unchanged (checked: every image byte-identical with the caps off).
