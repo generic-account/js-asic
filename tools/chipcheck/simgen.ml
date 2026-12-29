@@ -5,6 +5,6 @@
 open Hardcaml
 
 let () =
-  let module C = Circuit.With_interface (Js_asic.Top.I) (Js_asic.Top.O) in
+  let module C = Circuit.With_interface (Js_asic.Bchip.I) (Js_asic.Bchip.O) in
   Out_channel.with_open_text Sys.argv.(1) (fun oc ->
-    Rtl.output ~output_mode:(To_channel oc) Verilog (C.create_exn ~name:Js_asic.Top.name Js_asic.Bchip.create))
+    Rtl.output ~output_mode:(To_channel oc) Verilog (C.create_exn ~name:Js_asic.Bchip.name Js_asic.Bchip.create))
