@@ -2943,6 +2943,13 @@ let soft_switch st fr (set : unit -> unit) =
 
 (* the register after a codeword with its CRC (as sent): the check of a
    CRC over whole words that include it *)
+let reflect ~width v =
+  let r = ref 0 in
+  for k = 0 to width - 1 do
+    if (v lsr k) land 1 = 1 then r := !r lor (1 lsl (width - 1 - k))
+  done;
+  !r
+
 let residue ~width ~poly ~init ~xor_out =
   let m = if width >= 62 then -1 else (1 lsl width) - 1 in
   let step reg b =
@@ -3505,7 +3512,12 @@ and item1 st fr ~sending (n : node) =
            LSB-aligned) *)
         let rd, hi = if wide then (let a, b = alloc_pair st in (a, Some b)) else (alloc st, None) in
         let sh = if fr.lsb then 0 else (if wide then 32 else 16) - width in
-        let ini = (init lsl sh) land 0xFFFFFFFF in
+        (* r4-usbfs: LSB first the op's state is the reflected form (Bisa
+           section 3: bit 0 is x^(width-1), the bit sent first), so init,
+           xor_out and the residue go in reflected, and the check bits are
+           sent / compared as they are on the wire (no BREV) *)
+        let rf v = if fr.lsb then reflect ~width v else v in
+        let ini = (rf init lsl sh) land 0xFFFFFFFF in
         (match hi with
         | Some h ->
             emit st (Ldi { rd = h; imm = (ini lsr 16) land 0xFFFF });
@@ -3527,27 +3539,27 @@ and item1 st fr ~sending (n : node) =
                alu st OR rd rd (R t);
                alu st SHR h h (I sh);
                release st t);
-        (* high word first *)
-        let regs = Option.to_list hi @ [ rd ] in
+        (* high word first (LSB first: low word first, bit 0 goes first) *)
+        let regs = if fr.lsb then rd :: Option.to_list hi else Option.to_list hi @ [ rd ] in
         (* /r3-de *)
         (* value: reg xor xor_out, x^(width-1) first: MSB-first words *)
-        let xo k = if wide then if k = 0 then (xor_out lsr 16) land 0xFFFF else xor_out land 0xFFFF else xor_out land 0xFFFF in
-        let wbits k = if wide then if k = 0 then width - 16 else 16 else width in
+        let xr = rf xor_out in
+        let hi_first = not fr.lsb in
+        let xo k = if wide then if (k = 0) = hi_first then (xr lsr 16) land 0xFFFF else xr land 0xFFFF else xr land 0xFFFF in
+        let wbits k = if wide then if (k = 0) = hi_first then width - 16 else 16 else width in
         if sending then
           List.iteri
             (fun k r ->
               if xo k <> 0 then alu st XOR r r (I (xo k));
               let nb = wbits k in
-              (* MSB first: BREV on an LSB-first line *)
-              if fr.lsb then alux st BREV r r (R 0) (nb - 1);
               put_word st fr (Wr (r, false)) nb)
             regs
         else if counted then (
           (* the residue over the whole words read *)
           (match ok with
           | Some { e = Reg (_, _, id); _ } ->
-              let res = residue ~width ~poly ~init ~xor_out in
-              List.iteri (fun k r -> alu st (if k = 0 then CMP else CMPC) 0 r (I (if wide && k = 0 then res lsr 16 else res land 0xFFFF))) regs;
+              let res = rf (residue ~width ~poly ~init ~xor_out) in
+              List.iteri (fun k r -> alu st (if k = 0 then CMP else CMPC) 0 r (I (if wide && (k = 0) = hi_first then res lsr 16 else res land 0xFFFF))) regs;
               let t = alloc st in
               set_cc st t Z;
               store_word st id 0 (Wr (t, true));
@@ -3559,7 +3571,6 @@ and item1 st fr ~sending (n : node) =
             (fun k r ->
               let nb = wbits k in
               let g = get_word st fr nb in
-              if fr.lsb then alux st BREV g g (R 0) (nb - 1);
               if xo k <> 0 then alu st XOR r r (I (xo k));
               alu st (if k = 0 then CMP else CMPC) 0 g (R r);
               release st g)
