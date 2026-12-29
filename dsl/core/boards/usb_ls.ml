@@ -124,6 +124,11 @@ let device () =
         [ Wait ([ (Level se0_seen, None) ], Some (Within (bt 3), Some fail)); Abort (`Port dm);
           Wait ([ (Level not_se0, None) ], Some (Within (bt 3), Some fail)); Stamp t0 ]
       in
+      (* a token's EOP in two halves, its checks between: the SE0 seen (the
+         stamp: the J's start is 2 bit times after the SE0's, which se0_seen
+         sees 13 cycles in, both through the same synchroniser), then the J *)
+      let eop_seen ~fail = [ Wait ([ (Level se0_seen, None) ], Some (Within (bt 3), Some fail)); Stamp t0; Set (t0, Op (Add, R t0, K (bt 2 - 13))); Abort (`Port dm) ] in
+      let eop_done = [ Wait ([ (Level not_se0, None) ], Some (Within (bt 3), Some "Idle")) ] in
       let next_packet ~fail = Wait ([ (Level dp_high, None) ], Some (Within (bt 16), Some fail)) in
       let byte_of data = Op (And, Op (Shr, Idx (data, Op (Shr, R i, K 1)), Op (Shl, Op (And, R i, K 1), K 3)), K 0xFF) in
       let serve_in ~ep ~halted ~queue ~ready ~len ~data ~toggle =
@@ -133,13 +138,15 @@ let device () =
               [ If (R halted, respond stall, []);
                 If (Op (And, Op (Xor, R ready, K 1), Op (Xor, Ev (Data queue), K 1)), respond nak, []);
                 (* a new packet: its 4 data words, then its length *)
-                If (Op (Eq, R ready, K 0),
-                    List.concat (List.init 4 (fun k -> [ Pop (queue, txv); Store (data, K k, R txv) ])) @ [ Pop (queue, len); Set (ready, K 1) ], []) ] };
+] };
           { name = l "send";
             body =
               (let w0, r0 = head_word data0 and w1, r1 = head_word data1 in
                [ Set (t0, Op (Add, R t0, K (bt 2)));
                  If (R toggle, put2 ~at:t0 (tx_word (K w1) 16) @ [ Set (run, K r1) ], put2 ~at:t0 (tx_word (K w0) 16) @ [ Set (run, K r0) ]);
+                 (* a new packet: its 4 data words, then its length (after the head is queued: it is due 80 cycles after the stamp) *)
+                 If (Op (Eq, R ready, K 0),
+                     List.concat (List.init 4 (fun k -> [ Pop (queue, txv); Store (data, K k, R txv) ])) @ [ Pop (queue, len); Set (ready, K 1) ], []);
                  Set (crc, K 0xFFFF); Set (i, K 0) ]) };
           { name = l "byte";
             body =
@@ -176,14 +183,15 @@ let device () =
               [ If (Op (Xor, pid_ok, K 1), [ Goto "Ignore" ], []); If (Op (Ne, Ext (R pid, 0, 2), K 1), [ Goto "Ignore" ], []);
                 Set (addr, Op (And, R acc, K 0x7F)); Set (endp, Ext (R acc, 7, 4)); Set (crc, K 0x1F);
                 Crc (crc, crc5, R acc, 8); Crc (crc, crc5, Op (Shr, R acc, K 8), 3); Crc (crc, crc5, Op (Shr, R acc, K 11), 5) ]
-              @ end_of_packet ~fail:"Ignore"
+              (* the checks and the dispatch between the EOP's halves (the answer is due 80 cycles after the J's start) *)
+              @ eop_seen ~fail:"Ignore"
               @ [ (* the CRC5 residue, reflected (LSB first: bit 0 is x^4): 01100 -> 0x06 *)
-                  If (Op (Ne, R crc, K 0x06), [ Goto "Idle" ], []); If (Op (Ne, R addr, R my_addr), [ Goto "Idle" ], []);
+                  If (Op (Ne, R crc, K 0x06), [ Goto "Idle_eop" ], []); If (Op (Ne, R addr, R my_addr), [ Goto "Idle_eop" ], []);
                   Set (was_setup, pid_is setup);
-                  If (Op (And, pid_is setup, Op (Eq, R endp, K 0)), [ Goto "Data" ], []);
-                  If (Op (And, pid_is out_, Op (Eq, R endp, K 0)), [ If (Ev (Room out_bytes), [ Goto "Data" ], [ Goto "Busy" ]) ], []);
-                  If (pid_is in_, [ Goto "In" ], []);
-                  Goto "Ignore" ] };
+                  If (Op (Eq, R endp, K 0), [ If (Op (Or, pid_is setup, pid_is out_), eop_done @ [ If (Op (Or, R was_setup, Ev (Room out_bytes)), [ Goto "Data" ], [ Goto "Busy" ]) ], []) ], []);
+                  If (pid_is in_, [ If (Op (Eq, R endp, K 0), eop_done @ [ Goto "In0_go" ], []); If (Op (Eq, R endp, K 1), eop_done @ [ Goto "In1_go" ], []) ], []);
+                  Goto "Idle_eop" ] };
+          { name = "Idle_eop"; body = eop_done @ [ Goto "Idle" ] };
           { name = "Ignore"; body = [ Abort (`Port dm); Wait ([ (Level se0_seen, None) ], Some (Within 6000, Some "Idle")); Wait ([ (Level not_se0, None) ], None); Goto "Idle" ] };
           { name = "Data"; body = [ Set (crc, K 0xFFFF); Set (out_count, K 0) ] @ hunt_put @ [ next_packet ~fail:"Idle_t" ] @ head_get };
           (* the first byte's bit 0 came with the head *)
@@ -214,7 +222,7 @@ let device () =
                @ respond ack
                    ~after:[ ev; If (Op (Eq, Ext (R pid, 3, 1), R ep0_out_toggle), [ Set (ep0_out_toggle, Op (Xor, R ep0_out_toggle, K 1)) ], []) ]) };
           { name = "Busy"; body = [ next_packet ~fail:"Idle"; Wait ([ (Level se0_seen, None) ], Some (Within 6000, Some "Idle")); Wait ([ (Level not_se0, None) ], None); Stamp t0 ] @ respond nak };
-          { name = "In"; body = [ If (Op (Eq, R endp, K 0), [ Goto "In0_go" ], []); If (Op (Eq, R endp, K 1), [ Goto "In1_go" ], []); Goto "Idle" ] } ]
+          ]
         @ serve_in ~ep:0 ~halted:stall0 ~queue:ep0_in ~ready:ep0_ready ~len:ep0_len ~data:ep0_data ~toggle:ep0_in_toggle
         @ serve_in ~ep:1 ~halted:halt1 ~queue:ep1_in ~ready:ep1_ready ~len:ep1_len ~data:ep1_data ~toggle:ep1_toggle
         @ [ { name = "Reset";
