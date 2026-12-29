@@ -105,6 +105,11 @@ let index_q x l =
   let rec go i = function [] -> None | y :: r -> if y == x then Some i else go (i + 1) r in
   go 0 l
 
+(* the [k]-th (from 0) index of [x] in [l] *)
+let index_qk k x l =
+  let rec go i k = function [] -> None | y :: r -> if y == x then if k = 0 then Some i else go (i + 1) (k - 1) r else go (i + 1) k r in
+  go 0 k l
+
 let write ~dir (inst : Ir.instance) (i : Barrel.inst) =
   match i.lowered with
   | None -> ()
@@ -169,8 +174,18 @@ let write ~dir (inst : Ir.instance) (i : Barrel.inst) =
               let nodes = ref [] in
               List.iter (Target.iter_node (fun n -> nodes := n :: !nodes)) t.body;
               let nodes = List.rev !nodes in
+              (* a node the program holds twice (one OCaml value in both
+                 arms of a branch: modbus's char items under 8N2 and 8E1)
+                 has a loop per copy: the j-th loop the lowering reports
+                 for it is its j-th place in pre-order (both lower arms in
+                 order; a wrong pairing only refutes) *)
+              let seen = ref [] in
               List.iter
-                (fun (l, n, tested) -> match (index_q n nodes, addr l) with Some k, Some a -> p "loop %d %d %d %d\n" ti k a (if tested then 1 else 0) | _ -> ())
+                (fun (l, n, tested) ->
+                  let j = List.length (List.filter (fun m -> m == n) !seen) in
+                  seen := n :: !seen;
+                  let k = match index_qk j n nodes with Some k -> Some k | None -> index_q n nodes in
+                  match (k, addr l) with Some k, Some a -> p "loop %d %d %d %d\n" ti k a (if tested then 1 else 0) | _ -> ())
                 info.loops)
             txs;
           List.iter
