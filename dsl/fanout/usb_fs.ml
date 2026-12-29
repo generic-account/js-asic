@@ -114,8 +114,10 @@ let data_packet toggle data =
 (* EOP: SE0 2 bits, J 1 bit, then release (7.1.13.2). *)
 let eop =
   seq
-    [ drive dp low;
+    [ (* D- first: from J (D- low) or K (D+ low) the line goes straight
+         to SE0, with no cycle of the other state between the two drives *)
       drive dm low;
+      drive dp low;
       (* 2 bit times less the 2 cycles the two drives after it take (the
          engine's run cost; T_FEOPT is 160..175 ns, so 12 cycles = 200 ns
          is out of spec): workaround that depends on step costs (M1) *)

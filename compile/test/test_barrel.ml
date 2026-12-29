@@ -853,8 +853,10 @@ let () =
   alone_is "uart" "receiver" (Some 1);
   alone_is "dshot" "esc_driver#1" (Some 1);
   (* the bit subroutine's call and the work between two calls (a byte's
-     store, the next call): an overrun of the 1-bit reads at any count *)
-  alone_is "usb_ls" "usb_device" None;
+     store, the next call): an overrun of the 1-bit reads at any count
+     (r4-usbfs: with the port's line features (TPORT_LINE=1) the port
+     stuffs, decodes NRZI and hunts: 1 slot) *)
+  alone_is "usb_ls" "usb_device" (if Js_asic.Bchip.line_ports then Some 1 else None);
   (* the decision point after spi's command byte: the receive split
      decides after the first 3 bits (r3-b1: a 1-bit keep word blocks the
      item behind it, tport) *)
@@ -1020,6 +1022,9 @@ let () =
   (* r3-de: dshot_bidir's reply (Nrzi, resync): the fresh receive reads its
      level (RDP) and starts at once (a release segment before its
      first RX word, not the port's hard sync to a later edge) *)
+  (* r4-usbfs: with the line features (TPORT_LINE=1) the port decodes
+     NRZI (x9 rel/inv): no RDP *)
+  if not Js_asic.Bchip.line_ports then
   (let ops = image_ops "dshot_bidir" in
    let rec after_rdp = function
      | B.Rdp _ :: r -> r

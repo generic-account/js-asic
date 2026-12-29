@@ -39,3 +39,7 @@ let fanout =
   ]
 
 let all = examples @ fanout
+
+(* r4-usbfs: by name only (jsc), not in [all] (its line features need
+   TPORT_LINE=1; docs/studies/usb-fs.md) *)
+let by_name = all @ [ ("usb_fs", Usb_fs.usb_fs_board) ]
