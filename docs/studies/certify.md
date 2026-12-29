@@ -291,7 +291,7 @@ Outside the subset `cv` says `unsupported: ...` (not PROVED).
 | piece | single-source status |
 |---|---|
 | `Bisa_step` / `Bisa_sem` (ISA) | one definition, = RTL by make formal-isa |
-| issue rule (`Barrel_model`) | one definition; not proved against the RTL (single-source.md A8) |
+| issue rule (`Barrel_model`) | one definition (hw/pkg/issue_rule.ml, `separation`), proved against the RTL: make formal-isa task ISSUE (k-induction; cover c_ISSUE). Op facts: Hz's decode (RTL) vs barrel_time.facts (ops) not yet linked |
 | port contract (tport section 3) | transcribed in cv (as isa_exec does: A6); to be read from `tport_props` (the ghost) |
 | `Ir_eval` (expressions) | one definition (functor) |
 | IR walker in cv (timed steps) | second reading; to go (section 3(4)) |
