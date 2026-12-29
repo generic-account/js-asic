@@ -198,6 +198,7 @@ type st = {
   mutable last_line : (line * xfer) option;
   mutable xfers : xfer list;
   mutable softs : soft list;
+  mutable partials : (string * int) list; (* r4-fuzz3: the NRZI partial flush subroutines (key -> label) *)
   mutable pending_subs : (unit -> unit) list;
   mutable issues : string list;
   mutable states : (int * int) list; (* the nearest machine's states -> labels *)
@@ -3334,9 +3335,78 @@ let crc_value_feed st fr (v : v) =
         if own then release st r)
       (wire_words fr v)
 
+(* r4-fuzz3: an NRZI stuffed send's partial flush (below) as a
+   subroutine, one per soft subroutine, count register and flags: the
+   same ops as inline, the accumulator coded in place (soft_init resets it
+   next), the source register (dead between the soft subroutine's calls)
+   the count loop's copy and the mask; only [n] needs a free register at
+   the call site. CALL before, RET after: Barrel_model's Stuffed counts
+   them. Not inside code a CALL reaches (one level), nor with a DE or
+   clock item or ~inverted (out_item's other ops). *)
+let nrzi_partial_ops ~src ~acc ~n ~lvl ~p ~f ~skip ~lp ~done_ : B.op list =
+  [ B.Ldi { rd = n; imm = 0 }; Alu { f = MOV; rd = src; ra = acc; b = R 0; aux = 0 }; Bi { kind = Beq; ra = src; imm = 1; target = done_ };
+    Alu { f = SHR; rd = src; ra = src; b = I 1; aux = 0 }; Alu { f = ADD; rd = n; ra = n; b = I 1; aux = 0 }; Jmp { target = lp };
+    Bi { kind = Beq; ra = n; imm = 0; target = skip }; Ldi { rd = src; imm = 2 }; Alu { f = SHL; rd = src; ra = src; b = R n; aux = 0 };
+    Alu { f = SUB; rd = src; ra = src; b = I 1; aux = 0 }; Alu { f = XOR; rd = acc; ra = acc; b = R src; aux = 0 } ]
+  @ List.concat_map (fun k -> [ B.Alu { f = SHR; rd = src; ra = acc; b = I k; aux = 0 }; Alu { f = XOR; rd = acc; ra = acc; b = R src; aux = 0 } ]) [ 1; 2; 4; 8 ]
+  @ [ Alu { f = XOR; rd = acc; ra = acc; b = R lvl; aux = 0 }; Alu { f = SHR; rd = src; ra = acc; b = I 1; aux = 0 };
+      Alu { f = SUBC; rd = lvl; ra = lvl; b = R lvl; aux = 0 }; Out { p; r = acc; n = Nr n; f; msb = true } ]
+
+let nrzi_partial_sub st fr (s : soft) lvl =
+  let src = List.nth s.s_regs 0 and acc = List.nth s.s_regs 1 in
+  let f = flags fr in
+  let ok_reg r = List.mem r st.free && (not (List.mem r s.s_regs)) && r <> lvl in
+  let key n = Printf.sprintf "%s n%d f%b%b%b%b" s.s_key n f.tx f.keep f.mon f.arb in
+  let usable = (not st.in_sub) && fr.cport = None && (not fr.line.inverted) && !de_cur = None && s.s_cnt = None in
+  let n =
+    if not usable then None
+    else
+      match List.find_opt (fun r -> ok_reg r && List.mem_assoc (key r) st.partials) [ 0; 1; 2; 3; 4; 5; 6; 7 ] with
+      | Some r -> Some r
+      | None -> List.find_opt ok_reg st.free
+  in
+  match n with
+  | None -> false
+  | Some n ->
+      let l =
+        match List.assoc_opt (key n) st.partials with
+        | Some l -> l
+        | None ->
+            let l = label st in
+            st.partials <- (key n, l) :: st.partials;
+            let gen () =
+              in_sub st @@ fun () ->
+              with_cat st "bit subroutines (stuffing, NRZI, pulses)" @@ fun () ->
+              let save = st.acc and saved_cur = st.cur in
+              st.cur <- None;
+              place st l;
+              let skip = label st and lp = label st and done_ = label st in
+              List.iteri
+                (fun i o ->
+                  if i = 2 then place st lp;
+                  if i = 6 then place st done_;
+                  emit st o)
+                (nrzi_partial_ops ~src ~acc ~n ~lvl ~p:fr.port ~f ~skip ~lp ~done_);
+              place st skip;
+              soft_init st s;
+              emit st Ret;
+              st.acc <- save;
+              st.cur <- saved_cur
+            in
+            st.pending_subs <- st.pending_subs @ [ gen ];
+            l
+      in
+      emit st (Call { target = l });
+      (* the path, as inline: the loop's pass once, the NRZI, the OUT; then soft_init, RET *)
+      st.acc <- List.rev (nrzi_partial_ops ~src ~acc ~n ~lvl ~p:fr.port ~f ~skip:0 ~lp:0 ~done_:0) @ st.acc;
+      event_ev st Ev_out 1;
+      st.acc <- B.Ret :: B.Ldi { rd = acc; imm = 1 } :: st.acc;
+      true
+
 let flush_soft_partial st fr =
   match fr.soft with
   | None -> ()
+  | Some s when (match fr.nrzi with Some lvl -> nrzi_partial_sub st fr s lvl | None -> false) -> ()
   | Some s ->
       (* the bits below the accumulator's sentinel: FLS-free count *)
       let acc = List.nth s.s_regs 1 in
@@ -8547,7 +8617,7 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
     inst.pins;
   let st =
     { c = C.create (); inst; homes; promoted = regs; page = 0; nrzi_words = []; free = List.filter (fun r -> not (List.mem r regs)) [ 0; 1; 2; 3; 4; 5; 6; 7 ]; in_use = []; pins; ports = []; used = []; pconf = []; rx_open = []; rxq = [];
-      clocks = []; cn = Cond_net.create (); chans = []; polys = []; ons = 0; max_ons = 0; tables = 0; table_data = []; acc = []; pend = []; jedges = []; cur = None; last_line = None; xfers = []; softs = [];
+      clocks = []; cn = Cond_net.create (); chans = []; polys = []; ons = 0; max_ons = 0; tables = 0; table_data = []; acc = []; pend = []; jedges = []; cur = None; last_line = None; xfers = []; softs = []; partials = [];
       pending_subs = []; issues = []; states = []; machine_ports = []; fails = 0; cat = "state machines"; attr = []; elses = []; kept_elses = [] (* r4-chip2 *); in_sub = false; timed_ops = []; split = None; drain = None; pack_flush = None; pack = None; pinned = []; pin_setup = []; held = None; keep_held = false; skip_loops = []; armed = []; leads = [] (* r3-a *); boot = []; co_pins = []; pneeds = [];
       unpaired = Protodsl.Barrel_model.unpaired_channels inst.process; drain_ins = [];
       ck_peers = ck_peers inst pins; co_ports = co_ports inst pins; co_clocks = co_clocks inst pins; last_port = None; self_arm = None; self_tbl = []; lxd = { arrs = []; sh = [] } (* lx-data *) }
