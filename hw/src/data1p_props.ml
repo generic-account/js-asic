@@ -34,9 +34,14 @@ let name = "data1p_props"
 let aw = 3
 let dw = 4
 
+(* the package's: write masks with the bytes token (the model's macro
+   then writes the masked bits) *)
+let bm = Bchan.bytes
+
 module D = Data1p.Make (struct
     let aw = aw
     let dw = dw
+    let bm = bm
   end)
 
 module I = struct
@@ -48,6 +53,7 @@ module I = struct
     ; t_ren : 'a
     ; t_wen : 'a
     ; t_din : 'a [@bits dw]
+    ; t_bm : 'a [@bits dw]
     ; h_wr : 'a
     ; h_push : 'a
     ; h_waddr : 'a [@bits aw]
@@ -57,6 +63,7 @@ module I = struct
     ; ra : 'a [@bits aw]
     ; ch_addr : 'a [@bits aw]
     ; ch_ok : 'a
+    ; ch_bm : 'a [@bits dw]
     }
   [@@deriving hardcaml]
 end
@@ -84,6 +91,7 @@ let create (i : _ I.t) : _ O.t =
       ; t_ren = i.t_ren
       ; t_wen = i.t_wen
       ; t_din = i.t_din
+      ; t_bm = i.t_bm
       ; h_wr = i.h_wr
       ; h_push = i.h_push
       ; h_waddr = i.h_waddr
@@ -93,12 +101,18 @@ let create (i : _ I.t) : _ O.t =
       ; ra = i.ra
       ; ch_addr = i.ch_addr
       ; ch_ok = i.ch_ok
+      ; ch_bm = i.ch_bm
       ; dout
       }
   in
   (* the macro: words, registered read *)
   let n = 1 lsl aw in
-  let mem = List.init n ~f:(fun k -> r ~enable:(o.wen &: (o.addr ==:. k)) o.din) in
+  let mem =
+    List.init n ~f:(fun k ->
+      let m = wire dw in
+      m <== r ~enable:(o.wen &: (o.addr ==:. k)) ((o.din &: o.bm) |: (m &: ~:(o.bm)));
+      m)
+  in
   let at a = mux a mem in
   dout <== r ~enable:o.ren (at o.addr);
   let legal = ~:(i.t_ren &: i.t_wen) &: ((i.t_ren |: i.t_wen) ==> i.t_req) in
@@ -113,7 +127,9 @@ let create (i : _ I.t) : _ O.t =
   (* the data write that went last cycle (its word) *)
   let wrote = r (o.service &: ~:g_push) in
   let p1 =
-    i.t_req ==> ((o.addr ==: i.t_addr) &: (o.ren ==: i.t_ren) &: (o.wen ==: i.t_wen) &: (o.din ==: i.t_din))
+    i.t_req
+    ==> ((o.addr ==: i.t_addr) &: (o.ren ==: i.t_ren) &: (o.wen ==: i.t_wen) &: (o.din ==: i.t_din)
+         &: (o.bm ==: if bm then i.t_bm else ones dw))
   in
   let p2 = ~:(o.ren &: o.wen) in
   let p3 = (o.qv ==> (o.q ==: at o.qa)) &: (o.hit ==> (o.q ==: at i.ra)) in
@@ -121,7 +137,10 @@ let create (i : _ I.t) : _ O.t =
     (o.pend ==: g_pend)
     &: (o.service ==: (o.pend &: ~:(i.t_req) &: ~:(i.h_pop)))
     &: ((o.service &: ~:g_push) ==> (o.wen &: (o.addr ==: g_addr) &: (o.din ==: g_data)))
-    &: ((o.service &: g_push) ==> ((o.addr ==: i.ch_addr) &: (o.wen ==: i.ch_ok) &: (o.din ==: g_data) &: o.push))
+    &: ((o.service &: g_push)
+        ==> ((o.addr ==: i.ch_addr) &: (o.wen ==: i.ch_ok) &: (o.din ==: g_data) &: o.push
+             &: (o.bm ==: if bm then i.ch_bm else ones dw)))
+    &: ((o.service &: ~:g_push) ==> (o.bm ==: ones dw))
     &: (wrote ==> (at (r g_addr) ==: r g_data))
   in
   let p5 =

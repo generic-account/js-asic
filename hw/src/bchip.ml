@@ -136,6 +136,8 @@ let cs_n_pin = 7
 let miso_pin = 7
 
 let pkg = Chip_pkg.Pkg.current
+
+module Sem = Bisa_sem.Make (Signal)
 let ports = Barrel.ports
 let npins = Chip_pkg.Pkg.pins (* the port pins; = ports without the mux *)
 let mux_mode = pkg.mux
@@ -276,7 +278,13 @@ let pin_feat q =
    package's stamps and filters) *)
 let cond_params () =
   if Chip_pkg.Pkg.is_default then { Cond.chip with silicon = silicon () }
-  else { Cond.chip with silicon = silicon (); stamp_entries = pkg.cond_stamps; filt_entries = pkg.cond_filters }
+  else
+    { Cond.chip with
+      silicon = silicon ()
+    ; stamp_entries = pkg.cond_stamps
+    ; filt_entries = pkg.cond_filters
+    ; ext = (if Bchan.thresh then Bisa.thr_channels else 0)
+    }
 
 (* the port interface (the same for every class: absent features are
    constants inside) *)
@@ -334,14 +342,14 @@ type port =
   ; din : Signal.t
   }
 
-let pins p (x : port) ~clock =
+let pins ?bm p (x : port) ~clock =
   [ p ^ "_CLK", clock
   ; p ^ "_MEN", vdd
   ; p ^ "_WEN", x.wen
   ; p ^ "_REN", x.ren
   ; p ^ "_ADDR", x.addr
   ; p ^ "_DIN", x.din
-  ; p ^ "_BM", ones (width x.din)
+  ; p ^ "_BM", (match bm with Some m -> m | None -> ones (width x.din))
   ]
 ;;
 
@@ -370,17 +378,34 @@ let prog_mem ~clock (a : port) =
        ()).(0)
 ;;
 
-(* 1P data memory (the 1P packages): registered read, holds when not read *)
-let data_mem_1p ~clock (a : port) =
+(* 1P data memory (the 1P packages): registered read, holds when not read;
+   [bm] the write's bit mask (the bytes token: the macro's BM pins; the
+   model, two byte-wide RAMs) *)
+let data_mem_1p ?bm ~clock (a : port) =
   if silicon ()
   then
     Instantiation.create
       ()
       ~name:data_macro
       ~instance:"data_sram"
-      ~inputs:(pins "A" a ~clock @ bist_ties "A" ~aw:10 ~w:16)
+      ~inputs:(pins ?bm "A" a ~clock @ bist_ties "A" ~aw:10 ~w:16)
       ~outputs:[ "A_DOUT", 16 ]
     |> fun m -> Map.find_exn m "A_DOUT"
+  else if Option.is_some bm
+  then (
+    let m = Option.value_exn bm in
+    let half k =
+      let lane = { a with wen = a.wen &: bit m (8 * k); din = select a.din ((8 * k) + 7) (8 * k) } in
+      (Ram.create
+         ~collision_mode:Read_before_write
+         ~size:data_words
+         ~write_ports:[| wr_port ~clock lane |]
+         ~read_ports:[| rd_port ~clock lane |]
+         ()).(0)
+    in
+    let lo = half 0 in
+    let hi = half 1 in
+    hi @: lo)
   else
     (Ram.create
        ~collision_mode:Read_before_write
@@ -464,7 +489,7 @@ let create (i : _ I.t) : _ O.t =
   let bo = Barrel.create { b_wire with clock; reset; bus } in
   (* 1P packages: the data SRAM's arbiter (data1p.ml); its push goes to
      the channels in the cycle it writes the ring word *)
-  let module D1 = Data1p.Make (struct let aw = 10 let dw = 16 end) in
+  let module D1 = Data1p.Make (struct let aw = 10 let dw = 16 let bm = Bchan.bytes end) in
   let d1_in = if one_port then Some (D1.I.map D1.I.port_widths ~f:wire) else None in
   let d1 = Option.map d1_in ~f:D1.create in
   (* names for the chip-level checks of the 1P contract (hw/test_pkg:
@@ -488,6 +513,7 @@ let create (i : _ I.t) : _ O.t =
       ; t_push = bo.ch_push
       ; t_pop = bo.ch_pop
       ; t_ch = bo.ch_sel
+      ; t_cur = bo.ch_cur
       ; h_push
       ; h_pop
       ; h_ch
@@ -510,8 +536,25 @@ let create (i : _ I.t) : _ O.t =
       a_dout, `Registered b_dout
     | Some d ->
       let x = { addr = d.addr; ren = d.ren; wen = d.wen; din = d.din } in
-      let dout = data_mem_1p ~clock x in
+      let dout = data_mem_1p ?bm:(if Bchan.bytes then Some d.bm else None) ~clock x in
       let w = bus.write &: odd &: (data_r |: win_r) in
+      (* bytes: a thread push's byte in its lane; a host window push of a
+         bytes channel, its staged (even) byte *)
+      let t_din, t_bm =
+        if Bchan.bytes
+        then (
+          let by = bo.ch_push &: ch.t_bytes in
+          Sem.ring_push ~bytes:by bo.mem_din, Sem.ring_mask ~bytes:by ~lane:ch.t_lane)
+        else bo.mem_din, ones 16
+      in
+      let h_wdata =
+        if Bchan.bytes
+        then Sem.ring_host_push ~bytes:(win_r &: mux bus_ch (bits_lsb ch.bytes_v)) ~staged:stage_lo ~byte:bus.wdata
+        else bus.wdata @: stage_lo
+      in
+      let ch_bm =
+        if Bchan.bytes then Sem.ring_mask ~bytes:(mux h_ch (bits_lsb ch.bytes_v)) ~lane:ch.h_lane else ones 16
+      in
       D1.I.iter2 (Option.value_exn d1_in)
         { D1.I.clock
         ; reset
@@ -519,16 +562,18 @@ let create (i : _ I.t) : _ O.t =
         ; t_addr = bo.mem_addr
         ; t_ren = bo.mem_ren
         ; t_wen = bo.mem_wen
-        ; t_din = bo.mem_din
+        ; t_din
+        ; t_bm
         ; h_wr = w
         ; h_push = win_r
         ; h_waddr = select bus.addr 10 1
-        ; h_wdata = bus.wdata @: stage_lo
+        ; h_wdata
         ; h_pop
         ; want = data_r |: win_r
         ; ra = mux2 data_r (select bus.addr 10 1) ch.h_addr
         ; ch_addr = ch.h_addr
         ; ch_ok = ch.h_ok
+        ; ch_bm
         ; dout
         }
         ~f:( <== );
@@ -579,6 +624,7 @@ let create (i : _ I.t) : _ O.t =
       ; wd_q
       ; rsel = mux2 bo.c_rd bo.c_rsel (select bus.addr 3 1)
       ; rcnt = mux2 bo.c_rd bo.c_rcnt (bit bus.addr 5)
+      ; ext = (if Bchan.thresh then ch.thr else gnd)
       }
   in
   let net_v = sel_bottom cu.lut nets in
@@ -677,7 +723,15 @@ let create (i : _ I.t) : _ O.t =
     ; reset
     ; bus
     ; instr
-    ; mem_dout = a_dout
+    ; mem_dout =
+        (if Bchan.bytes
+         then (
+           (* a thread pop of a bytes channel: its byte (X's lane, held
+              with the SRAM's output) *)
+           let by = r ~enable:bo.mem_ren (bo.ch_pop &: ch.t_bytes)
+           and lane = r ~enable:bo.mem_ren ch.t_lane in
+           Sem.ring_pop ~bytes:by ~lane a_dout)
+         else a_dout)
     ; p_txr = vec (fun o -> o.txr)
     ; p_rxv = vec (fun o -> o.rxv)
     ; p_busy = vec (fun o -> o.busy)
@@ -693,6 +747,7 @@ let create (i : _ I.t) : _ O.t =
     ; ch_has_room = ch.has_room
     ; ch_t_ok = ch.t_ok
     ; ch_t_addr = ch.t_addr
+    ; ch_thr = ch.thr
     }
   in
   Barrel.I.iter2 b_wire bi ~f:(fun w s -> if not (phys_equal w s) then w <== s);
@@ -740,6 +795,11 @@ let create (i : _ I.t) : _ O.t =
   let sram_rd =
     match host_word with
     | `Registered b_dout -> mux2 sram_d (mux2 odd_d (select b_dout 15 8) (select b_dout 7 0)) (zero 8)
+    | `Buffered q when Bchan.bytes ->
+      (* a window read of a bytes channel: the head byte (even), 0 (odd) *)
+      let by = r (win_r &: mux bus_ch (bits_lsb ch.bytes_v))
+      and lane = r (mux bus_ch (bits_lsb ch.lane_v)) in
+      mux2 sram_d (Sem.ring_host_read ~bytes:by ~lane ~odd:odd_d q) (zero 8)
     | `Buffered q -> mux2 sram_d (mux2 odd_d (select q 15 8) (select q 7 0)) (zero 8)
   in
   rdata <== (bo.rdata |: ch.rdata |: net_rd |: mux2 c_rd_d c_byte (zero 8) |: sram_rd);

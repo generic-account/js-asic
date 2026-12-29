@@ -21,6 +21,10 @@ let off_poly k = 0x50 + (4 * k)
 let chan_base = 0x3100
 let chan_stride = 8
 
+(* room thresholds (the thresh token, bchan.ml): channel 2 + j's at
+   [chan_thr_base] + 2j (low byte, then bits 11:8), j < 2; write only *)
+let chan_thr_base = 0x3140
+
 let ck_src_base = 0x3210
 
 (* the chip ID (read-only; Bhost [chip_id], bchip "ID"): [id_base] + k *)

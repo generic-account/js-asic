@@ -26,7 +26,7 @@ cat > "$D/i/dune" <<EOD
 (copy_files# ../../../dsl/interp/test/harness.ml)
 (copy_files# ../../jscrep.ml)
 (executable (name main) (modules harness jscrep $N ${N}_test main)
- (libraries protodsl protointerp jscompile hardcaml) (preprocess (pps ppx_proto)))
+ (libraries protodsl protointerp jscompile hardcaml dut_interp) (preprocess (pps ppx_proto)))
 EOD
 cat > "$D/i/main.ml" <<EOD
 let () =
@@ -45,7 +45,7 @@ cat > "$D/e/dune" <<EOD
  (action (progn
   (bash "for f in %{deps}; do sed -e 's/open Protointerp/open E2e/' -e 's/Protointerp\\\\.Interp/E2e.Interp/' \$f > \$(basename \$f); done"))))
 (executable (name main) (modules harness $N ${N}_test main)
- (libraries protodsl protointerp jscompile js_asic e2e hardcaml) (preprocess (pps ppx_proto)))
+ (libraries protodsl protointerp jscompile js_asic e2e hardcaml dut_e2e) (preprocess (pps ppx_proto)))
 EOD
 cat > "$D/e/main.ml" <<EOD
 let () = E2e.Interp.begin_test "$N"; ${N^}_test.run (); Printf.printf "%s (bench on interp side): %d failures\n" "$N" !Harness.failures

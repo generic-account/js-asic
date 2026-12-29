@@ -489,6 +489,29 @@ let build ?(caps = Barrel_caps.current ()) ?(asks = []) ~board (members : (Ir.in
         i
   in
   let next_ch = ref 0 in
+  (* the chip channels: with the cursor / thresh tokens a channel the code
+     MARKs takes chip channel 0-1 (Bchan.has_cursor), one with a threshold
+     2-3 (Bchan.has_thr), others 4-7 first, then 3 down to 0; without them
+     in order *)
+  let used = Array.make max_chans false in
+  let alloc_ch kind =
+    let order = match kind with `Cur -> [ 0; 1 ] | `Thr -> [ 2; 3 ] | `Any -> [ 4; 5; 6; 7; 3; 2; 1; 0 ] in
+    if not (caps.Barrel_caps.rewind || caps.thresh) then (
+      let c = !next_ch in
+      incr next_ch;
+      c)
+    else
+      match List.find_opt (fun c -> c < max_chans && not used.(c)) order with
+      | Some c ->
+          used.(c) <- true;
+          incr next_ch;
+          c
+      | None ->
+          problem "channels: no free chip channel %s" (match kind with `Cur -> "0-1 (take cursor)" | `Thr -> "2-3 (threshold)" | `Any -> "");
+          incr next_ch;
+          !next_ch + max_chans
+  in
+  let chan_thr = Hashtbl.create 4 (* chip channel -> has_room ~words *) in
   (* condition entries: (key, low, owned), in allocation order (a
      position; numbers after all threads: [cond_num]) *)
   let cents = ref [] and cflags = ref 0 in
@@ -567,8 +590,10 @@ let build ?(caps = Barrel_caps.current ()) ?(asks = []) ~board (members : (Ir.in
                   let chmap =
                     List.map
                       (fun id ->
-                        let c = !next_ch in
-                        incr next_ch;
+                        let c =
+                          alloc_ch
+                            (if List.mem id lay.cursor then `Cur else if List.exists (fun (c, _) -> c = id) lay.thrs then `Thr else `Any)
+                        in
                         (match Hashtbl.find_opt pchans id with Some ch -> chans := !chans @ [ (c, ch, tid) ] | None -> ());
                         c)
                       lay.chans
@@ -579,7 +604,28 @@ let build ?(caps = Barrel_caps.current ()) ?(asks = []) ~board (members : (Ir.in
                   List.iter (fun (off, ws) -> tables := (tbase + off, ws) :: !tables) lay.tables;
                   table_words := !table_words + r.tables;
                   let ch c = match List.nth_opt chmap c with Some x -> x land 7 | None -> problem "%s: channel index %d unmapped" bi.name c; 0 in
-                  let src s = match chan_src s with Some (c, b) -> b + ch c | None -> s in
+                  (* the code's threshold j -> chip channel c's (2-3), source 20 + c - 2 *)
+                  let thr_src j =
+                    match List.nth_opt lay.thrs j with
+                    | None ->
+                        problem "%s: threshold %d unmapped" bi.name j;
+                        0
+                    | Some (id, k) -> (
+                        match List.find_index (( = ) id) lay.chans with
+                        | Some i when i < List.length chmap ->
+                            let c = List.nth chmap i in
+                            if c < B.thr_first || c >= B.thr_first + B.thr_channels then problem "%s: threshold channel at chip channel %d" bi.name c;
+                            Hashtbl.replace chan_thr c k;
+                            B.src_thr ((c - B.thr_first) land 1)
+                        | _ ->
+                            problem "%s: threshold channel %d unmapped" bi.name id;
+                            0)
+                  in
+                  let src s =
+                    match chan_src s with
+                    | Some (c, b) -> b + ch c
+                    | None -> if s >= B.src_thr 0 && s < B.src_thr B.thr_channels then thr_src (s - B.src_thr 0) else s
+                  in
                   (* the code's condition entries and soft flags -> the image's *)
                   let fmap = Array.init lay.flags (fun j -> !cflags + j) in
                   cflags := !cflags + lay.flags;
@@ -596,7 +642,10 @@ let build ?(caps = Barrel_caps.current ()) ?(asks = []) ~board (members : (Ir.in
                     match o with
                     | Push x -> Push { x with ch = ch x.ch }
                     | Pop x -> Pop { x with ch = ch x.ch }
-                    | Chk { ch = c } -> Chk { ch = ch c }
+                    | Chk x ->
+                        let c = ch x.ch in
+                        if x.sub <> B.Check && c >= B.cursor_channels then problem "%s: take cursor op on chip channel %d" bi.name c;
+                        Chk { x with ch = c }
                     | Outc x -> Outc { x with ch = ch x.ch }
                     | Inc x -> Inc { x with ch = ch x.ch }
                     | Wait x -> Wait { x with src0 = src x.src0; src1 = src x.src1 }
@@ -918,10 +967,22 @@ let build ?(caps = Barrel_caps.current ()) ?(asks = []) ~board (members : (Ir.in
         let size = max 1 size in
         let base = !next in
         next := !next + size;
-        (c, ch, tid, pk, { H.ch = c; base = base land 1023; size }))
+        (* the threshold: flag = count < thr, count in ring entries (a byte
+           of a byte ring, a word else), so "room >= k items" *)
+        let thr =
+          match Hashtbl.find_opt chan_thr c with
+          | None -> 0
+          | Some k ->
+              if pk then problem "%s: has_room ~words:%d on a packed byte FIFO (no threshold)" ch.chan_name k;
+              let u = if bytes then 1 else H.words_of_width ch.chan_width in
+              let t = ((ch.chan_depth - k) * u) + 1 in
+              if t < 1 || t > 0xfff then problem "%s: threshold %d out of range" ch.chan_name t;
+              t
+        in
+        (c, ch, tid, pk, { H.ch = c; base = base land 1023; size; bytes; thr }))
       !chans
   in
-  (if !byte_rings <> [] then
+  (if !byte_rings <> [] && not Barrel_caps.chip.bytes then
      let saved = List.fold_left (fun a (_, d) -> a + d - ((d + 1) / 2)) 0 !byte_rings in
      asks :=
        !asks

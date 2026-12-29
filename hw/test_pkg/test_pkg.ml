@@ -364,3 +364,114 @@ let%expect_test "package: the 1P contract checks: a free slot entry keeps it, no
   Stdio.printf "ok\n";
   [%expect {| ok |}]
 ;;
+
+(* Bisa 6's channel tokens (package C), each checked when the package has
+   it (else "ok" with nothing run): the take cursor (MARK, REWIND, COMMIT
+   on channel 0), byte rings (the bytes bit), room thresholds (channel 2's
+   flag, Bisa.src_thr 0) *)
+let thread_on t =
+  let tid = if pkg.threads > 5 then 5 else 0 in
+  page t tid 0x30;
+  slots t [ -1; -1; -1; tid; -1; -1; -1; -1 ];
+  start t tid 0x40;
+  tid
+;;
+
+let%expect_test "package: the take cursor: MARK, POPs, REWIND, POPs again, COMMIT" =
+  if Pkg.has pkg "cursor"
+  then (
+    let t = create () in
+    chan t 0 ~base:0x100 ~size:8;
+    let ws = [ 0x1111; 0x2222; 0x3333; 0x4444; 0x5555 ] in
+    push t 0 ws;
+    load
+      t
+      ~org:0x40
+      A.
+        [ chk ~sub:B.Mark 0
+        ; pop 0 0
+        ; pop 1 0
+        ; pop 2 0
+        ; chk ~sub:B.Rewind 0
+        ; pop 3 0
+        ; pop 4 0
+        ; chk 0 (* Z: empty in the take *)
+        ; chk ~sub:B.Commit 0
+        ; st 0 0
+        ; st 1 1
+        ; st 2 2
+        ; st 3 3
+        ; st 4 4
+        ; done_
+        ]
+    ;
+    let _tid = thread_on t in
+    run t 300;
+    check "popped, rewound, popped" (Poly.( = ) (mem t 0x300 5) [ 0x1111; 0x2222; 0x3333; 0x1111; 0x2222 ]);
+    check "committed two" (count t 0 = 3);
+    check "the rest" (Poly.( = ) (pop t 0 3) [ 0x3333; 0x4444; 0x5555 ]);
+    check "empty" (count t 0 = 0);
+    (* a take of a full ring: all popped, then REWIND gives it all back *)
+    let t = create () in
+    chan t 0 ~base:0x100 ~size:3;
+    push t 0 [ 1; 2; 3 ];
+    load
+      t
+      ~org:0x40
+      A.[ chk ~sub:B.Mark 0; pop 0 0; pop 1 0; pop 2 0; pop ~nowait:true 3 0; chk ~sub:B.Rewind 0; pop 4 0; st 4 0; done_ ];
+    let _tid = thread_on t in
+    run t 300;
+    check "full ring rewound" (Poly.( = ) (mem t 0x300 1) [ 1 ]);
+    check "all back, one popped after" (count t 0 = 2));
+  Stdio.printf "ok\n";
+  [%expect {| ok |}]
+;;
+
+let%expect_test "package: byte rings: a byte an entry, host words unchanged, wrap" =
+  if Pkg.has pkg "bytes"
+  then (
+    let t = create () in
+    chan t 2 ~base:0x100 ~size:(2 lor 0x8000);
+    chan t 3 ~base:0x200 ~size:(2 lor 0x8000);
+    load t ~org:0x40 A.[ label "loop"; pop 0 2; addi 0 0 0x101; push 3 0; b "loop" ];
+    push t 2 [ 0x11; 0x22; 0x33; 0x44 ];
+    check "four bytes in two words" (count t 2 = 4 && Poly.( = ) (mem t 0x100 2) [ 0x2211; 0x4433 ]);
+    let _tid = thread_on t in
+    let sent = List.init 13 ~f:(fun k -> (k * 0x13) + 0x40) in
+    let got = ref [] in
+    run t 200;
+    got := pop t 3 (count t 3);
+    List.iter (List.chunks_of sent ~length:3) ~f:(fun ws ->
+      push t 2 ws;
+      run t 200;
+      got := !got @ pop t 3 (count t 3));
+    check
+      "bytes round trip"
+      (Poly.( = ) !got (List.map ([ 0x11; 0x22; 0x33; 0x44 ] @ sent) ~f:(fun x -> (x + 1) land 0xff))));
+  Stdio.printf "ok\n";
+  [%expect {| ok |}]
+;;
+
+let%expect_test "package: room thresholds: channel 2's flag is count < thr" =
+  if Pkg.has pkg "thresh"
+  then (
+    let t = create () in
+    chan t 2 ~base:0x100 ~size:8;
+    write t Js_asic.Hostmap.chan_thr_base (le16 3);
+    load t ~org:0x40 A.[ label "loop"; evt 0 (B.src_thr 0); st 0 0; b "loop" ];
+    let _tid = thread_on t in
+    let flag () =
+      run t 50;
+      List.hd_exn (mem t 0x300 1)
+    in
+    let f0 = flag () in
+    push t 2 [ 1; 2 ];
+    let f2 = flag () in
+    push t 2 [ 3 ];
+    let f3 = flag () in
+    ignore (pop t 2 1 : int list);
+    let f2' = flag () in
+    check (Printf.sprintf "flags %d %d %d %d" f0 f2 f3 f2') (f0 = 1 && f2 = 1 && f3 = 0 && f2' = 1));
+  Stdio.printf "ok\n";
+  [%expect {| ok |}]
+;;

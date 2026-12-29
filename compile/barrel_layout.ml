@@ -27,9 +27,11 @@ type t = {
   boot : (int * int * (int * int) list) list; (* per port: its first mode's idle bits (idle_lvl, idle_drv, od) and its clock-out ext register (number, value) *)
   cond_init : Js_asic.Bisa.op list; (* r3-de: ops at the head of each pre-run: run-time tick selects (local cond ports, page offsets; Barrel_lower.cond_init_ops) *)
   pneeds : (int * int * int list) list; (* per pin the code configures: the OR of its modes (Barrel_lower.Pm bits), the extended registers it sets: what its port needs (Barrel_image's pin allocation, pin mux packages) *)
+  cursor : int list; (* the cursor token: IR chan_ids the code MARKs (a chip channel with a take cursor, Bisa.cursor_channels) *)
+  thrs : (int * int) list; (* the thresh token: the code's threshold j (Bisa.src_thr j), the j-th: (IR chan_id, words: has_room ~words) *)
 }
 
 (* LDX table words: [table_base + off] (Barrel_lower.mux) *)
 let table_base = 0x200
 
-let empty = { homes = []; chans = []; ports = []; tables = []; nets = []; conds = []; flags = 0; co = []; boot = []; cond_init = []; pneeds = [] }
+let empty = { homes = []; chans = []; ports = []; tables = []; nets = []; conds = []; flags = 0; co = []; boot = []; cond_init = []; pneeds = []; cursor = []; thrs = [] }

@@ -47,6 +47,7 @@ let p =
   ; filt_bits = 3
   ; filt_entries = min 2 Chip_pkg.Pkg.current.cond_filters
   ; pads = 2
+  ; ext = 2 (* sources 40, 41 (the chip's room thresholds), free inputs here *)
   ; silicon = false
   }
 ;;
@@ -68,6 +69,7 @@ module I = struct
     ; wd : 'a [@bits 16]
     ; rsel : 'a [@bits 3]
     ; rcnt : 'a
+    ; ext : 'a [@bits p.ext]
     }
   [@@deriving hardcaml]
 end
@@ -95,6 +97,7 @@ let create (i : _ I.t) : _ O.t =
       ; wd_q = zero 16
       ; rsel = i.rsel
       ; rcnt = i.rcnt
+      ; ext = i.ext
       }
   in
   let spec = Reg_spec.create ~clock:i.clock ~reset:i.clear () in
@@ -128,6 +131,8 @@ let create (i : _ I.t) : _ O.t =
           then if n - 24 < ne then List.nth_exn gouts (n - 24) else gnd
           else if n < 40 && n - 32 < p.flags
           then List.nth_exn gflags (n - 32)
+          else if n >= 40 && n < 48 && n - 40 < p.ext
+          then bit i.ext (n - 40)
           else gnd
         in
         (s ==:. n) &: v)

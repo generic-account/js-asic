@@ -151,7 +151,7 @@ module Make (C : Hardcaml.Comb.S) = struct
      table, decoded by Bisa.decode_src): [txr] [rxv] [event] [pin_low] one
      bit per port, [data] [room] per channel, [level] [fired] per cond
      entry, [treached] the thread's T reached *)
-  let event_src ~txr ~rxv ~event ~pin_low ~data ~room ~level ~fired ~treached src =
+  let event_src ?(thr = C.zero Bisa.thr_channels) ~txr ~rxv ~event ~pin_low ~data ~room ~level ~fired ~treached src =
     let b v i = if i < C.width v then C.bit v i else C.gnd in
     C.mux src
       (List.init 128 (fun s ->
@@ -161,12 +161,37 @@ module Make (C : Hardcaml.Comb.S) = struct
          | S_event p -> b event p
          | S_data c -> b data c
          | S_room c -> b room c
+         | S_thr j -> b thr j
          | S_pin_low p -> b pin_low p
          | S_level k -> b level k
          | S_fired k -> b fired k
          | S_t -> treached
          | S_always -> C.vdd
          | S_never | S_free -> C.gnd))
+
+  (* Channels (bisa.ml section 3, "Memory", "Channel cursor", "Byte
+     rings"; version 6). The ring state is bchan.ml's (the spec of record
+     for the pointers, the take cursor and the thresholds); these are the
+     op's data: *)
+  (* CHK, every sub-op: Z := the thread's empty, C := has room, before
+     the op ([data]: the thread's view) *)
+  let chk_flags fl ~data ~room = { fl with z = C.( ~: ) data; c = room }
+
+  (* a byte ring ([bytes]: the channel's bytes bit, [lane]: the byte's
+     pointer bit 0): the word a thread POP (OUTC) gets from the ring word
+     [w] *)
+  let ring_pop ~bytes ~lane w = C.(mux2 bytes (uresize (mux2 lane (select w 15 8) (select w 7 0)) 16) w)
+
+  (* the word a PUSH (INC) of [v] writes, and its bit mask (1: written) *)
+  let ring_push ~bytes v = C.(mux2 bytes (select v 7 0 @: select v 7 0) v)
+  let ring_mask ~bytes ~lane = C.(mux2 bytes (mux2 lane (of_int ~width:16 0xFF00) (of_int ~width:16 0x00FF)) (ones 16))
+
+  (* the host window: the byte a read gets from the head word [w] ([odd]:
+     address bit 0), and the word a push writes from the staged even byte
+     and the odd byte *)
+  let ring_host_read ~bytes ~lane ~odd w =
+    C.(mux2 (mux2 bytes lane odd) (select w 15 8) (select w 7 0) &: repeat (~:(bytes &: odd)) 8)
+  let ring_host_push ~bytes ~staged ~byte = C.(mux2 bytes (staged @: staged) (byte @: staged))
 end
 
 (* the bit count of OUT / IN with n from register rs: rs[3:0] - 1 is what

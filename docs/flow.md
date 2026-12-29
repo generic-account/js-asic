@@ -56,10 +56,10 @@ version; readers reject a version they do not know.
 | interface | owner | version | consumers |
 |---|---|---|---|
 | IR | `dsl/src/ir.ml` | `Ir.version` 2 | interpreter, checker, both compilers, image builder, trace tolerances |
-| ISA encoding (A; B deleted in round 4, never built) | `hw/src/bisa.ml` | `Bisa.version` 5 (ISA A rev 2 + undefined-opcode fault + the condition unit; SFLG's opcode 45 undefined; 4: an RX OUT with keep reads its register, the hunt pattern: a RAW, no encoding change; 5: AT exact for 5 <= T - w <= 4098, T - w = 4 marked late) | compiler (`compile/barrel_*`), image, ISA interpreter (`compile/barrel_check.ml`), the RTL decoder (`hw/src/bdecode.ml`) |
+| ISA encoding (A; B deleted in round 4, never built) | `hw/src/bisa.ml` | `Bisa.version` 6 (ISA A rev 2 + undefined-opcode fault + the condition unit; SFLG's opcode 45 undefined; 4: an RX OUT with keep reads its register, the hunt pattern: a RAW, no encoding change; 5: AT exact for 5 <= T - w <= 4098, T - w = 4 marked late; 6, the package tokens cursor / bytes / thresh (package C, owner approval pending): CHK's sub-ops MARK / COMMIT / REWIND on channels 0-1, the bytes bit of a ring, the threshold sources 20-21 of channels 2-3; the default package's ops and sources unchanged) | compiler (`compile/barrel_*`), image, ISA interpreter (`compile/barrel_check.ml`), the RTL decoder (`hw/src/bdecode.ml`) |
 | port interface | `hw/src/tport.ml` (spec §1-6) | `Tport.version` 3 (2: late, x8 tick; 3, rev-tport: lanes released under od, an es RX word after any item waits for its edge, no phantom edge after a mode write, AT exact from T - w = 5; a repeating TX word is legal at n = 16 only, no keep / arb) | barrel.ml's W stage, bchip, the compiler's port model |
-| condition unit | `hw/src/cond.ml` | `Cond.version` 3 (the counters' tick select, restarted prescaler) | bchip, the compiler's cond net (`dsl/src/cond_net.ml`), TV |
-| program image + host protocol | `hw/src/bhost.ml` | `Bhost.version` 9 (shared clocks, first start, cond records, cond tick select, go clears the cond counts, the boot leaves thread 0 idle; 8 merges round 4's two 7s: every entry's ready cycle is counted at C's rule, the RTL's only issue policy, and the chip packages' `pkg` and `pinmux` records and the 1P host's `host_gap`, in the non-default packages; 9: the chip ID, a read-only register at 0x32E0 (bchip): the package's number and the Bhost, Bisa, Tport and Cond versions; the image records it (`id`) and the host checks it before the load) | image builder (writer), e2e (reader, host), a board host driver |
+| condition unit | `hw/src/cond.ml` | `Cond.version` 4 (3: the counters' tick select, restarted prescaler; 4: sources 40-47, external flags: the room thresholds of channels 2-3 in package C, 0 elsewhere) | bchip, the compiler's cond net (`dsl/src/cond_net.ml`), TV |
+| program image + host protocol | `hw/src/bhost.ml` | `Bhost.version` 10 (shared clocks, first start, cond records, cond tick select, go clears the cond counts, the boot leaves thread 0 idle; 8 merges round 4's two 7s: every entry's ready cycle is counted at C's rule, the RTL's only issue policy, and the chip packages' `pkg` and `pinmux` records and the 1P host's `host_gap`, in the non-default packages; 9: the chip ID, a read-only register at 0x32E0 (bchip): the package's number and the Bhost, Bisa, Tport and Cond versions; the image records it (`id`) and the host checks it before the load; 10: a ring's `chan` record may carry `bytes` (size bit 15) and `thr` (the threshold register at 0x3140 + 2j), the thresh / bytes tokens) | image builder (writer), e2e (reader, host), a board host driver |
 | chip package | `hw/pkg/pkg.ml` (`CHIP_PKG`) | packages `default` (today's chip), `A`, `A8`, `B`, `B8`, `C` (docs/studies/packages.md): threads, ports, any-pin mux, port classes, ~on entries, cond stamps / filters, 1P data SRAM | the RTL (barrel, bchip, bhost, data1p), the checker (`Proto.Barrel`), the compiler and image builder, the props, e2e, `make rev`, `make pnr PKG=`, `make formal-pkg PKG=` |
 | trace format + comparator | `dsl/src/trace.ml` | `Trace.version` 1 | e2e (interpreter and RTL sides), `compile/barrel_trace.ml` (ISA interpreter, untimed) |
 
@@ -548,6 +548,23 @@ SRAMs, 71.8% core use, longest path 8.69 ns.
     gets one value). ethernet then fits: data 829 words (757 for
     tx_bytes). Area: +3.4k µm² (0.28%) over today's pointers (bytes.v
     27.7k against the same logic with word pointers, 24.3k).
+- **Built in package C (r4-tier2-chan, owner approval pending; freeze.md
+  F5-F7).** The hw tokens `cursor`, `bytes` and `thresh` (hw/pkg/pkg.ml)
+  give package C the take cursor on channels 0-1 (CHK's sub-ops MARK /
+  COMMIT / REWIND, Bisa 6), byte rings on all 8 channels, and room
+  thresholds on channels 2-3 (event sources 20-21, cond sources 40-41;
+  host registers 0x3140 + 2j, Bhost 10); bchan_props, data1p_props and
+  cond_props prove them. The compiler uses them when the package has the
+  token (Barrel_caps.chip): the image builder puts a MARKed channel on
+  chip channel 0-1 and a threshold one on 2-3, and an instance whose
+  cursor ops overflow the program SRAM is compiled without them
+  (can_fd: 1032 words with, 1024 without). ethernet then fits (data 829
+  words); uart_flow's `has_room ~words:4` is exact (RTS at 67596; the
+  RTL never raised it before). Limits: a COMMIT is issued with the send's
+  last item, so a cut in its last word keeps the words removed; a host
+  stop in a send leaves the cursor taking until the channel's next MARK;
+  TV refuses the threshold sources. lang-ext's `peek` / `stream ~keep` /
+  `commit` map onto MARK / REWIND / COMMIT but are on r4-lang, not here.
 - The chip has 8 channels, and one code copy per instance with channels.
   Most combos therefore overflow the channels and the program SRAM (see
   `fit.txt`). The study's combos assumed shared code.
