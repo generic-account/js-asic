@@ -19,7 +19,7 @@
 # Run from the worktree to build in. Build: dune build ./h3build/NAME/i/main.exe (from the worktree root).
 set -e
 N=$1; SRC=${2:-docs/studies/heldout-4-src}
-P=$(cd "$(dirname "$0")" && pwd); ROOT=$(git rev-parse --show-toplevel) # the worktree of the cwd
+P=$(cd "$(dirname "$0")" && pwd); ROOT=$(git rev-parse --show-toplevel 2>/dev/null || pwd) # the worktree of the cwd (the cwd off git, e.g. on burst)
 H=$ROOT/h3build; mkdir -p "$H"; cp "$P/jscrep.ml" "$H/"
 D=$H/$N; mkdir -p "$D/i" "$D/e"
 REL=../../../$SRC

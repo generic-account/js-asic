@@ -10,7 +10,7 @@ OUT=${BURST_OUT:-h3build/e2e}; mkdir -p "$OUT"
 NAMES=$(awk '!/^#/ && NF {print $1}' "$CAPS")
 for n in $NAMES; do bash "$P/mk.sh" "$n" > /dev/null; done
 dune build $(for n in $NAMES; do echo ./h3build/$n/e/main.exe; done) 2>&1 | tail -30
-git rev-parse --short HEAD > "$OUT/base.txt"
+echo "${BASE:-$(git rev-parse --short HEAD 2>/dev/null)}" > "$OUT/base.txt"
 awk '!/^#/ && NF' "$CAPS" | xargs -P "${JOBS:-$(nproc)}" -L 1 bash -c \
   'n=$0; c=$1; shift; s=$(date +%s); env "$@" CHIP_PKG=C E2E_OUT=/dev/stdout E2E_MAX_CYCLES=$c timeout ${E2E_TIMEOUT:-6000} ./_build/default/h3build/$n/e/main.exe > "'"$OUT"'/$n.e2e" 2>&1; echo "exit $? secs $(( $(date +%s) - s ))" >> "'"$OUT"'/$n.e2e"'
 for n in $NAMES; do echo "== $n"; grep -E "^e2e |exit " "$OUT/$n.e2e" | cut -c1-300; done | tee "$OUT/summary.txt"
