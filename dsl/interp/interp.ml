@@ -158,7 +158,7 @@ let phys_of e (p : Ir.pin) =
   | _ -> ( try Hashtbl.find e.phys p.pin_id with Not_found -> invalid_arg ("pin not placed: " ^ p.pin_name))
 
 let now e = e.chip.now
-let seen_at e p c = wire e.chip (phys_of e p) (c - Chip.latency_in)
+let seen_at e p c = wire e.chip (phys_of e p) (c - Limits.latency_in)
 let seen e p = seen_at e p (now e)
 
 (* ---------------- Values ---------------- *)
@@ -597,11 +597,17 @@ let resync_scan xf =
 
 (* Manchester, a reader (proto.mli: coding): the first transition from the
    receive's start, then each one at least 3/4 bit after the last taken, is
-   a bit's middle; the bit is the level 1/4 bit after it. *)
+   a bit's middle; the bit is the level 1/4 bit after it. "At least 3/4
+   bit" rounds up (without a ~sample): at 6 cycles a bit (eth10) the
+   middle threshold is 5, not 4, so a bit boundary's transition one
+   sample late (edge jitter) is not taken for a middle
+   (docs/verification-oracles.md: the oracle found this at +-2 ns). *)
+let manchester_gap xf = match xf.line.timing with Period { sample = None; _ } -> ((3 * xf.p_bit) + 3) / 4 | _ -> xf.p_sample
+
 let manchester_read xf =
   let g = xf.g and e = xf.e in
   let rx = List.hd (wires (rx_pin xf)) in
-  let from = if g.fresh then g.scan + 1 else g.mid + xf.p_sample in
+  let from = if g.fresh then g.scan + 1 else g.mid + manchester_gap xf in
   let moved t = seen_at e rx t <> seen_at e rx (t - 1) in
   let rec past t = if t > now e then None else if moved t then Some t else past (t + 1) in
   let m =
@@ -624,7 +630,7 @@ let manchester_read xf =
 
 let period_bit xf ~send ~read ~start =
   let g = xf.g and e = xf.e in
-  let off = if xf.is_send then Chip.latency_in + Chip.latency_out else 0 in
+  let off = if xf.is_send then Limits.latency_in + Limits.latency_out else 0 in
   if xf.line.coding = Manchester && send = None && read then manchester_read xf else
   let reader_start = start && send = None in
   let c_seen =
@@ -727,7 +733,7 @@ let clocked_bit xf ~send ~read =
         (* our edge is read where the wire sees it; one someone else made
            early is seen already *)
         g.next <- f2 + xf.p_sample;
-        if read && not early then wait_until xf (f2 + Chip.latency_out + Chip.latency_in));
+        if read && not early then wait_until xf (f2 + Limits.latency_out + Limits.latency_in));
       let v = if read then seen_rx xf else Option.value send ~default:false in
       finish_bit xf ~drove:true;
       v
@@ -829,7 +835,7 @@ let pulses_bit xf ~send ~read =
                 schedule c [ (l, d) ];
                 Option.iter (fun tx -> e.sched <- (c + cycles e ~floor:1 d, tx, xf.line.idle) :: e.sched) xf.line.tx
             | [] -> ()));
-        let r = if read then c + rd + Chip.latency_in + Chip.latency_out else c + rd in
+        let r = if read then c + rd + Limits.latency_in + Limits.latency_out else c + rd in
         wait_until xf r;
         let v = if read then seen_rx xf else Option.value send ~default:false in
         g.next <- c + symbol_len e (symbol v);
@@ -1215,7 +1221,7 @@ let line_lengths e (l : Ir.line) =
       let s =
         match sample with
         | Some s -> cycles e s
-        | None -> if l.coding = Manchester then p * 3 / 4 else p / 2
+        | None -> Ir.read_point l.coding p
       in
       (p, s)
   | Clocked { sample; t_low; t_high; _ } ->
@@ -1465,7 +1471,7 @@ and transfer e ~send (l : Ir.line) hunt frame n =
         let due =
           match l.timing with
           | Period _ ->
-              let off = if send then Chip.latency_in + Chip.latency_out else 0 in
+              let off = if send then Limits.latency_in + Limits.latency_out else 0 in
               let c = g.next - off in
               fun t -> t >= c
           | Pulses _ ->

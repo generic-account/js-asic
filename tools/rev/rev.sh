@@ -13,6 +13,9 @@
 #   src      the LibreLane inputs for the barrel top          (src/)
 # STEPS (environment) picks a subset, e.g. STEPS="check image".
 # E2E_JOBS: parallel e2e tests (default: the CPUs).
+# CHIP_PKG: the chip package (hw/pkg/pkg.ml; every step builds and runs
+# for it; formal proves its props in REV_DIR/formal, src takes
+# src/config_<PKG>.json).
 H=$1; R=$2
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 mkdir -p "$R"
@@ -41,8 +44,14 @@ if has e2e; then
 fi
 if has formal; then
   echo "== formal"
-  mkdir -p "$R/src"; prlimit --data=3000000000 -- "$H/bin/gen" --top barrel "$R/src" "$ROOT/formal" > "$R/gen.log" 2>&1
-  make -C "$ROOT" formal > "$R/formal.log" 2>&1; echo "formal rc=$?" >> "$R/formal.log"
+  if [ -z "$CHIP_PKG" ]; then
+    mkdir -p "$R/src"; prlimit --data=3000000000 -- "$H/bin/gen" "$R/src" "$ROOT/formal" > "$R/gen.log" 2>&1
+    make -C "$ROOT" formal > "$R/formal.log" 2>&1; echo "formal rc=$?" >> "$R/formal.log"
+  else
+    rm -rf "$R/formal"; mkdir -p "$R/src" "$R/formal"; cp "$ROOT"/formal/*.sby "$R/formal/"
+    prlimit --data=3000000000 -- "$H/bin/gen" "$R/src" "$R/formal" > "$R/gen.log" 2>&1
+    (cd "$R/formal" && for f in *.sby; do sby -f $f || exit 1; done) > "$R/formal.log" 2>&1; echo "formal rc=$?" >> "$R/formal.log"
+  fi
   tail -1 "$R/formal.log"; stamp formal
 fi
 if has synth; then
@@ -54,10 +63,10 @@ fi
 if has src; then
   echo "== src"
   rm -rf "$R/src"; mkdir -p "$R/src" "$R/props"
-  prlimit --data=3000000000 -- "$H/bin/gen" --top barrel "$R/src" "$R/props" > "$R/gen.log" 2>&1
-  cp "$ROOT/src/config_barrel.json" "$R/src/config.json"
-  cp "$ROOT"/src/*.bb.v "$ROOT/src/pdn_cfg.tcl" "$ROOT/src/synth_exclude_cmos5l.cells" "$R/src/"
-  # config_barrel.json against the Verilog: every macro instance it places
+  prlimit --data=3000000000 -- "$H/bin/gen" "$R/src" "$R/props" > "$R/gen.log" 2>&1
+  if [ -z "$CHIP_PKG" ]; then cp "$ROOT/src/config.json" "$R/src/config.json"; else cp "$ROOT/src/config_$CHIP_PKG.json" "$R/src/config.json"; fi
+  cp "$ROOT"/src/*.bb.v "$ROOT/src/pdn_cfg.tcl" "$ROOT/src/synth_exclude_cmos5l.cells" "$ROOT/src/pnr.sdc" "$R/src/"
+  # config.json against the Verilog: every macro instance it places
   # is in the netlist, under its macro
   python3 -I - "$R/src" > "$R/src_check.txt" 2>&1 <<'EOF'
 import json, re, sys, os

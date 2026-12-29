@@ -2,17 +2,17 @@ VENV := test/.venv
 # OSS CAD Suite goes last: its vvp wrapper forces its own Python, which breaks the cocotb venv
 export PATH := $(CURDIR)/$(VENV)/bin:$(PATH):$(HOME)/.local/opt/oss-cad-suite/bin
 
-.PHONY: gen gen-barrel test formal check area hand rev pnr
+.PHONY: gen test formal formal-pkg check hand rev pnr oracles
 
+# the TT deliverable: the barrel chip (hw/src/bchip.ml) as src/<top>.v (with
+# src/config.json and the macro blackboxes, the LibreLane inputs that
+# .github/workflows/gds.yaml builds), info.yaml's pinout, the formal props
+# and the cocotb smoke test's stimulus (test/smoke.txt). Commit what changes.
+GENERATED := src info.yaml test/smoke.txt
 gen:
 	dune build
-	_build/default/hw/bin/gen.exe src formal
-
-# the barrel chip (hw/src/bchip.ml) as the TT top instead of the engine;
-# its LibreLane config is src/config_barrel.json
-gen-barrel:
-	dune build
-	_build/default/hw/bin/gen.exe --top barrel src formal
+	_build/default/hw/bin/gen.exe --info info.yaml src formal
+	_build/default/hw/bin/smoke.exe test/smoke.txt
 
 $(VENV): test/requirements.txt
 	uv venv -q --allow-existing $(VENV)
@@ -28,13 +28,19 @@ test: $(VENV)
 formal:
 	cd formal && for f in *.sby; do sby -f $$f || exit 1; done
 
-check: gen
-	@test -z "$$(git status --porcelain -- src)" || { git status --short -- src; echo "src/ is stale: run make gen and commit"; exit 1; }
-	$(MAKE) test formal
+# the proofs of a chip package (hw/pkg/pkg.ml): PKG=B make formal-pkg.
+# The props at the package's parameters (barrel: its threads; cond: its
+# stamps / filters; tport per port class; data1p) in _build/formal_$(PKG)
+formal-pkg:
+	dune build hw/bin/gen.exe
+	rm -rf _build/formal_$(PKG) && mkdir -p _build/formal_$(PKG)/src _build/formal_$(PKG)/f
+	CHIP_PKG=$(PKG) _build/default/hw/bin/gen.exe _build/formal_$(PKG)/src _build/formal_$(PKG)/f
+	cp formal/*.sby _build/formal_$(PKG)/f/
+	cd _build/formal_$(PKG)/f && for f in *.sby; do sby -f $$f || exit 1; done
 
-area:
-	dune build
-	hw/area.sh
+check: gen
+	@test -z "$$(git status --porcelain -- $(GENERATED))" || { git status --short -- $(GENERATED); echo "$(GENERATED) are stale: run make gen and commit"; exit 1; }
+	$(MAKE) test formal
 
 # ---- the revision pipeline (docs/flow.md)
 # hand: the whole tree with ocamlfind alone (tools/obuild.sh), where dune
@@ -52,12 +58,17 @@ hand:
 rev: hand
 	tools/rev/rev.sh $(HAND) $(REV)
 
-# pnr (not part of rev): the barrel top into src/ as the TT GDS action
-# builds it (src/<top>.v, src/config.json from config_barrel.json); commit
-# and push, and .github/workflows/gds.yaml runs LibreLane (~70 Actions
-# minutes). Overwrites the engine top in src/: see docs/flow.md.
-pnr: gen-barrel
-	cp src/config_barrel.json src/config.json
+# pnr (not part of rev): src/ as the TT GDS action builds it (make gen's
+# src/<top>.v and src/config.json); commit and push, and
+# .github/workflows/gds.yaml runs LibreLane (~70 Actions minutes).
+# PKG=<package> (hw/pkg/pkg.ml): that package's chip and
+# src/config_<PKG>.json (tools/pnr_pkg.py: the PnR study's config, the 1P
+# floorplan) instead.
+pnr: gen
+ifneq ($(PKG),)
+	CHIP_PKG=$(PKG) _build/default/hw/bin/gen.exe src formal
+	cp src/config_$(PKG).json src/config.json
+endif
 	@echo "src/ holds the barrel top and its config: commit and push to run the gds workflow"
 
 # docs/verification.md: translation validation of the barrel ISA A programs
@@ -67,7 +78,7 @@ pnr: gen-barrel
 PROVE_BOARDS ?= uart spi_pair i2c_pair
 # refutations of known compiler bugs (docs/verification.md, Bugs): shown,
 # not failing; tv prints XPASS once one proves (then drop it here)
-export TV_XFAIL ?= i2c_pair/i2c_node\#1 i2c_pair/i2c_node\#2
+export TV_XFAIL ?=
 CERTS := _build/prove-certs
 define prove_run
 	rm -rf $(CERTS) && mkdir -p $(CERTS)
@@ -84,7 +95,7 @@ prove-hand:
 	$(call prove_run,_build/hand,_build/hand/tv.exe,_build/hand/spec.exe)
 
 # ---- hardware layers of the proof chain (docs/verification.md layer 1, composition)
-# formal-isa: the barrel RTL (issue variant C) refines ISA A per instruction
+# formal-isa: the barrel RTL refines ISA A per instruction
 # (hw/src/barrel_isa_props.ml, verif/hw/barrel_isa.sby): one k-induction task
 # per instruction class, and a cover task c_<class> each (reached from reset:
 # not vacuous); results in $(ISA_DIR)/results.md. ISA_TASKS picks
@@ -96,7 +107,7 @@ ISA_TASKS ?=
 formal-isa:
 	dune build hw/bin/gen.exe
 	mkdir -p $(ISA_DIR)/src
-	BARREL_VARIANT=C _build/default/hw/bin/gen.exe $(ISA_DIR)/src $(ISA_DIR) > /dev/null
+	_build/default/hw/bin/gen.exe $(ISA_DIR)/src $(ISA_DIR) > /dev/null
 	verif/hw/isa.sh $(ISA_DIR) $(ISA_JOBS) $(ISA_TASKS)
 	@! grep -q "FAILED\|ERROR\|UNKNOWN\|TIMEOUT\|UNREACHED" $(ISA_DIR)/results.md
 
@@ -111,3 +122,16 @@ EQY_OUT ?= _eqy
 eqy:
 	dune build hw/bin/gen.exe hw/bin/barrel_blocks.exe
 	BLOCKS="$(EQY_BLOCKS)" MUTANT=$(MUTANT) verif/eqy/all.sh $(EQY_OUT) $(NETLIST)
+
+# Independent protocol oracles (docs/verification-oracles.md): sigrok's
+# decoders and cocotbext models against the interpreter and the barrel
+# chip's RTL; mutants; receiver tolerance sweeps. Needs the verifvenv and
+# ~/build-cache/libsigrokdecode. ORACLE_ARGS e.g. "--n 10 --only uart".
+ORACLE_PY ?= $(HOME)/build-cache/verifvenv/bin/python
+ORACLE_TARGETS ?= interp,rtl
+oracles:
+	dune build ./verif/oracle/bin/oracle_main.exe ./verif/oracle/bin_rtl/oracle_main.exe
+	$(ORACLE_PY) verif/oracle/test_shim.py
+	$(ORACLE_PY) verif/oracle/run.py --target $(ORACLE_TARGETS) $(ORACLE_ARGS)
+	$(ORACLE_PY) verif/oracle/test_mutants.py --target interp
+	$(ORACLE_PY) verif/oracle/sweep.py --target interp

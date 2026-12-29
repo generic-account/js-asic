@@ -1,0 +1,4 @@
+(library
+ (name dut_interp)
+ (wrapped false)
+ (libraries protointerp))

@@ -5,7 +5,7 @@
    it answers an edge on the wire 1 cycle later. Expected values come from
    the standard each protocol cites (in the comments). *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 

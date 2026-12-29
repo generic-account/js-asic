@@ -18,3 +18,4 @@ formal/*/
 formal/*_props.v
 formal/harness_*.sv
 _eqy*
+/h3build/

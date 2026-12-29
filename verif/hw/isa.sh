@@ -1,7 +1,7 @@
 #!/bin/bash
 # isa.sh DIR [JOBS] [TASK...] -- the per-instruction proofs (verif/hw/barrel_isa.sby)
 # in DIR (barrel_isa_props.v, harness_barrel_isa.sv written there by gen.exe with
-# BARREL_VARIANT=C), JOBS tasks at once; then DIR/results.md: one line per task,
+# make formal-isa), JOBS tasks at once; then DIR/results.md: one line per task,
 # PROVED (k-induction: basecase and induction pass), FAILED (basecase: a real
 # counterexample from reset, step given), UNKNOWN (induction failed: not
 # inductive at this depth) or TIMEOUT. ISA_TIMEOUT (s, default 3600), ISA_DEPTH,

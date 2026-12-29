@@ -1,0 +1,17 @@
+# Properties of the 1P packages' data SRAM arbiter, hw/src/data1p.ml (see hw/src/data1p_props.ml).
+# data1p_props.v and harness_data1p.sv are written by hw/bin/gen.ml (make gen).
+[options]
+mode prove
+depth 8
+
+[engines]
+smtbmc bitwuzla
+
+[script]
+read -formal data1p_props.v
+read -formal harness_data1p.sv
+prep -top harness_data1p
+
+[files]
+data1p_props.v
+harness_data1p.sv

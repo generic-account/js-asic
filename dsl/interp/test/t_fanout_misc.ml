@@ -4,7 +4,7 @@
    and the key edges are checked against the standard the protocol cites.
    Cycles are 60 MHz; what an engine issues in n is on the wire in n + 1. *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 module B = Hardcaml.Bits

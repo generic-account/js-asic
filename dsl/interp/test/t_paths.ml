@@ -6,7 +6,7 @@
    change at S + 20k (wire + 1); a reader that starts fresh at S reads bit k
    at S + 10 + 20k (seen), the wire of 2 cycles before. *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 
@@ -66,6 +66,11 @@ module P = struct
   let plain_tx = line ~tx ~rx ~bit_order:Msb_first (Timing.period (cycles 20))
   let%transaction mon_send = [ send plain_tx [ monitored ~else_:[ fail Collision ] [ field b ] ] ]
   let%process mon_sender = [ mon_send ]
+
+  (* its last word read back (~into): the region ends in its own IN *)
+  let%result mrb = bits 8
+  let%transaction mon_into = [ send plain_tx [ monitored ~else_:[ fail Collision ] [ field b ~into:mrb ] ] ]
+  let%process mon_into_sender = [ mon_into ]
 
   (* ---- stuffing ---- *)
   let stx = line ~tx ~bit_order:Msb_first (Timing.period (cycles 20))
@@ -473,6 +478,25 @@ let monitored_held () =
   check_eq "0xF0: the first bit differs" show_status (I.Failed 0) (case 0xF0);
   check_eq "0x00: no difference" show_status I.Done (case 0x00)
 
+(* The same with the word read back (~into): the region's last port op is
+   already its IN (barrel: drain_checked's other branch, no IN added; the
+   OFF of no entry still comes before the OFF that disarms the ~else_). *)
+let monitored_into () =
+  print_endline "monitored ~into: the line held low; a difference in the last bit, the first, none";
+  let case v =
+    let p = program "mon" [ place P.mon_into_sender P.[ tx => uo 0; rx => ui 0 ] ] in
+    let bn = bench [ p ] [ ("line", [ (0, uo 0); (0, ui 0) ]) ] in
+    let c = chip bn 0 in
+    drive bn "line" (fun _ -> low_);
+    I.write c "mon_into_sender" "b" (bits 8 v);
+    I.start c "mon_into_sender" "mon_into";
+    run bn 1000;
+    I.status c "mon_into_sender"
+  in
+  check_eq "0x01: the last bit differs" show_status (I.Failed 0) (case 0x01);
+  check_eq "0xF0: the first bit differs" show_status (I.Failed 0) (case 0xF0);
+  check_eq "0x00: no difference" show_status I.Done (case 0x00)
+
 (* A stream with no ~words moves one word: one byte of the two the host
    pushed goes out (8 bits LSB first from S = 0: bit k issued at 20k,
    wire 20k + 1; the last bit's end at 160), the other stays queued. 0x5A
@@ -746,7 +770,7 @@ let spi_mode1 () =
   check_eq "reply_on: done" show_status I.Done (I.status cb "mode1_target")
 
 let tests =
-  [ ("nrzi", nrzi); ("hunt", hunt); ("until", until); ("monitored", monitored); ("monitored_held", monitored_held); ("stream_one", stream_one);
+  [ ("nrzi", nrzi); ("hunt", hunt); ("until", until); ("monitored", monitored); ("monitored_held", monitored_held); ("monitored_into", monitored_into); ("stream_one", stream_one);
     ("send_into", send_into); ("stuffing", stuffing);
     ("stop_bit", stop_bit); ("push_pull", push_pull); ("frame_buffer", frame_buffer); ("timers", timers); ("long_stable", long_stable);
     ("spi_mode1", spi_mode1); ("manchester", manchester); ("lanes", lanes);

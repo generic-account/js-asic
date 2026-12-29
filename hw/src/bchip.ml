@@ -1,4 +1,4 @@
-(* The barrel chip (Tiny Tapeout top, same pins as top.ml): the barrel
+(* The barrel chip (the Tiny Tapeout top, [name]): the barrel
    engine (barrel.ml), its program SRAM, the data SRAM with the channels'
    ring buffers (bchan.ml), one timed port per pin (tport.ml), and the
    host SPI (host_spi.ml) on the reg bus.
@@ -15,7 +15,8 @@
                 for the threads and never delays them.
 
    Pins (TT):
-     ui[5] SPI sclk, ui[6] mosi, ui[7] cs_n; uo[7] miso (as top.ml).
+     ui[5] SPI sclk, ui[6] mosi, ui[7] cs_n; uo[7] miso (always driven:
+     uo has no enable; [sclk_pin] .. [miso_pin] below).
      ports 0..7    uio[0..7]   (in, out, oe; port 0 the qspi leader,
                                driving uio[1..3] while its lanes drive)
      ports 8..14   uo[0..6]    (out; the port reads back its own output)
@@ -74,6 +75,27 @@
                     the stale head and do not pop; pushes into a full one are
                     dropped: the host checks count (bchan +4) first.
 
+   Chip packages (hw/pkg/pkg.ml, CHIP_PKG; the above is the default):
+   the barrel's threads, ports and ~on entries, the ports' classes and
+   features ([params]: the class's set, then the package's tokens), the
+   cond unit's stamps and filters, and two structures:
+   - Pin mux (mux packages): [ports] ports for the 20 pins. Port p reads
+     the pin of its input select (host 0x3240 + p, 5 bits: pin numbers as
+     the default chip's ports; reset 0) for its pin_s, RDP and pin event
+     sources, and its AT hold level (the pin's level and drive). Drivable
+     pin q (q < 15) is driven by the port of its output select (0x3260 +
+     q, 1 + port; 0, the reset: none, released and low), then the pin
+     driver above (clock nets) and, on uio 1..3, the lead's lanes (port 0;
+     its lanes are uio 1..3 wherever its own pin is). Read back at the
+     same addresses. The image (Bhost "pinmux") writes both; the cond
+     unit, the clock nets' pins and the pin drivers stay per pin.
+   - 1P data SRAM (One_port packages): one RM_IHPSG13_1P_1024x16, its port
+     arbitrated by data1p.ml: the threads' requests always go (cycle for
+     cycle as the 2P chip); the host's word writes and its read buffer
+     take the free cycles (the image keeps a slot entry empty, so one comes
+     every 8 cycles); a host channel push reaches bchan in the cycle its
+     word is written; the host waits Bhost.host_gap cycles after each byte.
+
    Reset: rst_n through a two-flop synchroniser (asynchronous assert,
    synchronous release), whose output is the reset of every flop and latch
    (host_spi's too, through its [?reset]). *)
@@ -81,28 +103,62 @@ open! Base
 open Hardcaml
 open Signal
 
-let name = Top.name
+let name = "tt_um_generic_account_js_asic"
 
-module I = Top.I
-module O = Top.O
+module I = struct
+  type 'a t =
+    { ui_in : 'a [@bits 8]
+    ; uio_in : 'a [@bits 8]
+    ; ena : 'a
+    ; clk : 'a
+    ; rst_n : 'a
+    }
+  [@@deriving hardcaml]
+end
 
+module O = struct
+  type 'a t =
+    { uo_out : 'a [@bits 8]
+    ; uio_out : 'a [@bits 8]
+    ; uio_oe : 'a [@bits 8]
+    }
+  [@@deriving hardcaml]
+end
+
+(* The host SPI pins (ui bits, uo bit). *)
+let sclk_pin = 5
+let mosi_pin = 6
+let cs_n_pin = 7
+let miso_pin = 7
+
+let pkg = Chip_pkg.Pkg.current
 let ports = Barrel.ports
+let npins = Chip_pkg.Pkg.pins (* the port pins; = ports without the mux *)
+let mux_mode = pkg.mux
+let one_port = Poly.(pkg.data_sram = Chip_pkg.Pkg.One_port)
 let prog_words = 1 lsl Barrel.prog_abits
 let data_words = 1024
 let prog_macro = Printf.sprintf "RM_IHPSG13_1P_%dx32_c2_bm_bist" prog_words
-let data_macro = "RM_IHPSG13_2P_1024x16_c2_bm_bist"
-let data_base = 0x2000
-let win_base = 0x4000
+let data_macro = if one_port then "RM_IHPSG13_1P_1024x16_c2_bm_bist" else "RM_IHPSG13_2P_1024x16_c2_bm_bist"
+let data_base = Hostmap.data_base
+let win_base = Hostmap.win_base
 
-let cond_base = 0x3280
-let cond_end = 0x32C6
-let cond_rd_base = 0x3400
-let cond_rd_end = 0x3430
+let cond_base = Hostmap.cond_base
+let cond_end = Hostmap.cond_end
+let cond_rd_base = Hostmap.cond_rd_base
+let cond_rd_end = Hostmap.cond_rd_end
 let nets = 4
-let ck_src_base = 0x3210
+let ck_src_base = Hostmap.ck_src_base
 let ck_nets = 4
-let pin_drv_base = 0x3220
+let pin_drv_base = Hostmap.pin_drv_base
 let drive_pins = 15 (* uio[0..7], uo[0..6]: ports 0..14 *)
+
+(* the pin mux's host registers (mux packages): port p's input pin
+   (5 bits, p < ports), and drivable pin q's port (q < 15; 0 none, 1 + k
+   port k) *)
+let mux_in_base = Hostmap.mux_in_base
+let mux_out_base = Hostmap.mux_out_base
+let port_bits = Chip_pkg.Pkg.port_bits pkg
 
 let silicon () =
   match !Sram.target with
@@ -121,13 +177,14 @@ let silicon () =
      lead  port 0       (uio[0]): the same, with lanes (io1..3 =
            uio[1..3], the qspi group)
    Not built (generator flags, A/B in .hub/tmp/T_report.md): stuff, psel. *)
-type cls =
+type cls = Chip_pkg.Pkg.cls =
   | Ui
   | Uo
   | Uio
   | Lead
 
-let cls_of p = if p = 0 then Lead else if p < 8 then Uio else if p < 15 then Uo else Ui
+(* the package's class of port p (default: the pin plan above) *)
+let cls_of p = List.nth_exn pkg.classes p
 
 let cls_name = function
   | Ui -> "ui"
@@ -137,12 +194,14 @@ let cls_name = function
 ;;
 
 (* The pin plan of the TT top, pad by pad (info.yaml's pinout keys): what
-   gen.ml writes next to the Verilog (pinout_barrel.yaml). *)
+   gen.ml --info writes into info.yaml (make gen). *)
 let pinout () =
-  let port p = Printf.sprintf "port %d (%s)" p (match cls_of p with Ui -> "in" | Uo -> "out" | Uio -> "in/out" | Lead -> "in/out, qspi lead") in
+  let port p =
+    if mux_mode then Printf.sprintf "pin %d (%s; any port, pin mux)" p (if p < 8 then "in/out" else if p < 15 then "out" else "in")
+    else Printf.sprintf "port %d (%s)" p (match cls_of p with Ui -> "in" | Uo -> "out" | Uio -> "in/out" | Lead -> "in/out, qspi lead") in
   List.init 8 ~f:(fun k ->
-    Printf.sprintf "ui[%d]" k, if k = Top.sclk_pin then "SPI SCLK" else if k = Top.mosi_pin then "SPI MOSI" else if k = Top.cs_n_pin then "SPI CS_N" else port (15 + k))
-  @ List.init 8 ~f:(fun k -> Printf.sprintf "uo[%d]" k, if k = Top.miso_pin then "SPI MISO" else port (8 + k))
+    Printf.sprintf "ui[%d]" k, if k = sclk_pin then "SPI SCLK" else if k = mosi_pin then "SPI MOSI" else if k = cs_n_pin then "SPI CS_N" else port (15 + k))
+  @ List.init 8 ~f:(fun k -> Printf.sprintf "uo[%d]" k, if k = miso_pin then "SPI MISO" else port (8 + k))
   @ List.init 8 ~f:(fun k -> Printf.sprintf "uio[%d]" k, port k)
 ;;
 
@@ -155,11 +214,61 @@ let params ?(silicon = false) c =
     | Uio -> { all with lanes = false; code = true; hs = true }
     | Lead -> { all with lanes = true; code = true; hs = true }
   in
+  (* the package's feature tokens for this class (Chip_pkg: +f / -f) *)
+  let toks = Option.value ~default:[] (List.Assoc.find pkg.feat c ~equal:Poly.( = )) in
+  let feat =
+    List.fold toks ~init:feat ~f:(fun f t ->
+      let on = Char.( = ) t.[0] '+' in
+      match String.drop_prefix t 1 with
+      | "drive" -> { f with drive = on } | "od" -> { f with od = on } | "manch" -> { f with manch = on }
+      | "ck" -> { f with ck = on } | "mon" -> { f with mon = on } | "rsy" -> { f with rsy = on }
+      | "es" -> { f with es = on } | "stamp" -> { f with stamp = on } | "lanes" -> { f with lanes = on }
+      | "co" -> { f with co = on } | "rnet" -> { f with rnet = on } | "code" -> { f with code = on }
+      | "hs" -> { f with hs = on }
+      | x -> invalid_arg ("Bchip.params: feature " ^ x))
+  in
   { Tport.default with feat; nets; silicon }
 ;;
 
-(* the condition unit (docs/studies/cond-unit.md's recommended size) *)
-let cond_params () = { Cond.chip with silicon = silicon () }
+(* the features of port p *)
+let port_feat p = (params (cls_of p)).feat
+
+(* what the compiler may use on pin q (its code names pins: Bisa's port
+   numbers): without the mux the pin's port's features; with it any
+   port's (the image builder then gives the pin a port that has what its
+   configuration uses, Barrel_image's pin allocation, or refuses) *)
+let pin_feat q =
+  if not mux_mode
+  then port_feat q
+  else (
+    let fs = List.init ports ~f:port_feat in
+    let any f = List.exists fs ~f in
+    { Tport.drive = any (fun f -> f.drive)
+    ; od = any (fun f -> f.od)
+    ; manch = any (fun f -> f.manch)
+    ; ck = any (fun f -> f.ck)
+    ; mon = any (fun f -> f.mon)
+    ; rsy = any (fun f -> f.rsy)
+    ; es = any (fun f -> f.es)
+    ; stamp = any (fun f -> f.stamp)
+    ; lanes = q = 0 && (port_feat 0).lanes
+    ; co = any (fun f -> f.co)
+    ; rnet = any (fun f -> f.rnet)
+    ; code = any (fun f -> f.code)
+    ; stuff = any (fun f -> f.stuff)
+    ; psel = any (fun f -> f.psel)
+    ; hs = any (fun f -> f.hs)
+    ; code_rx = any (fun f -> f.code_rx)
+    ; hs1 = any (fun f -> f.hs1)
+    ; tick = List.fold fs ~init:0 ~f:(fun m f -> max m f.tick)
+    })
+;;
+
+(* the condition unit (docs/studies/cond-unit.md's recommended size; the
+   package's stamps and filters) *)
+let cond_params () =
+  if Chip_pkg.Pkg.is_default then { Cond.chip with silicon = silicon () }
+  else { Cond.chip with silicon = silicon (); stamp_entries = pkg.cond_stamps; filt_entries = pkg.cond_filters }
 
 (* the port interface (the same for every class: absent features are
    constants inside) *)
@@ -253,6 +362,26 @@ let prog_mem ~clock (a : port) =
        ()).(0)
 ;;
 
+(* 1P data memory (the 1P packages): registered read, holds when not read *)
+let data_mem_1p ~clock (a : port) =
+  if silicon ()
+  then
+    Instantiation.create
+      ()
+      ~name:data_macro
+      ~instance:"data_sram"
+      ~inputs:(pins "A" a ~clock @ bist_ties "A" ~aw:10 ~w:16)
+      ~outputs:[ "A_DOUT", 16 ]
+    |> fun m -> Map.find_exn m "A_DOUT"
+  else
+    (Ram.create
+       ~collision_mode:Read_before_write
+       ~size:data_words
+       ~write_ports:[| wr_port ~clock a |]
+       ~read_ports:[| rd_port ~clock a |]
+       ()).(0)
+;;
+
 (* 2P data memory *)
 let data_mem ~clock (a : port) (b : port) =
   if silicon ()
@@ -294,19 +423,19 @@ let create (i : _ I.t) : _ O.t =
       ~reset
       { Host_spi.I.clock
       ; clear = gnd
-      ; sclk = bit i.ui_in Top.sclk_pin
-      ; cs_n = bit i.ui_in Top.cs_n_pin
-      ; mosi = bit i.ui_in Top.mosi_pin
+      ; sclk = bit i.ui_in sclk_pin
+      ; cs_n = bit i.ui_in cs_n_pin
+      ; mosi = bit i.ui_in mosi_pin
       ; slave = { rdata }
       }
   in
   let bus = spi.bus in
   (* pins seen by the ports: every pad synchronised once (2 flops); a uo
      port sees its own output *)
-  let pin_out = List.init ports ~f:(fun _ -> wire 1)
-  and pin_oe = List.init ports ~f:(fun _ -> wire 1) in
+  let pin_out = List.init npins ~f:(fun _ -> wire 1)
+  and pin_oe = List.init npins ~f:(fun _ -> wire 1) in
   let pad =
-    List.init ports ~f:(fun k ->
+    List.init npins ~f:(fun k ->
       if k < 8
       then bit i.uio_in k
       else if k < 15
@@ -317,14 +446,25 @@ let create (i : _ I.t) : _ O.t =
   (* channels and the data SRAM's host port *)
   let in_ lo hi = (bus.addr >=:. lo) &: (bus.addr <:. hi) in
   let data_r = in_ data_base (data_base + (2 * data_words)) in
-  let win_r = in_ win_base (win_base + (0x100 * Bchan.channels)) in
+  let win_r = in_ win_base (win_base + (Hostmap.win_stride * Bchan.channels)) in
   let odd = lsb bus.addr in
   let stage_lo = r ~enable:(bus.write &: ~:odd &: (data_r |: win_r)) bus.wdata in
-  let h_ch = select bus.addr 10 8 in
-  let h_push = bus.write &: odd &: win_r
+  let bus_ch = select bus.addr 10 8 in
+  let bus_push = bus.write &: odd &: win_r
   and h_pop = bus.read &: odd &: win_r in
   let b_wire = Barrel.I.map Barrel.I.port_widths ~f:wire in
   let bo = Barrel.create { b_wire with clock; reset; bus } in
+  (* 1P packages: the data SRAM's arbiter (data1p.ml); its push goes to
+     the channels in the cycle it writes the ring word *)
+  let module D1 = Data1p.Make (struct let aw = 10 let dw = 16 end) in
+  let d1_in = if one_port then Some (D1.I.map D1.I.port_widths ~f:wire) else None in
+  let d1 = Option.map d1_in ~f:D1.create in
+  let hw_ch = if one_port then Some (r ~enable:bus_push bus_ch) else None in
+  let h_push, h_ch =
+    match d1, hw_ch with
+    | Some d, Some c -> d.push, mux2 d.push c bus_ch
+    | _ -> bus_push, bus_ch
+  in
   let ch =
     Bchan.create
       { clock
@@ -338,16 +478,46 @@ let create (i : _ I.t) : _ O.t =
       ; h_ch
       }
   in
-  let b_port =
-    let wen = (bus.write &: odd &: data_r) |: (h_push &: ch.h_ok) in
-    { addr = mux2 data_r (select bus.addr 10 1) ch.h_addr
-    ; wen
-    ; ren = ~:wen
-    ; din = bus.wdata @: stage_lo
-    }
-  in
-  let a_dout, b_dout =
-    data_mem ~clock { addr = bo.mem_addr; ren = bo.mem_ren; wen = bo.mem_wen; din = bo.mem_din } b_port
+  let a_dout, host_word =
+    match d1 with
+    | None ->
+      let b_port =
+        let wen = (bus.write &: odd &: data_r) |: (h_push &: ch.h_ok) in
+        { addr = mux2 data_r (select bus.addr 10 1) ch.h_addr
+        ; wen
+        ; ren = ~:wen
+        ; din = bus.wdata @: stage_lo
+        }
+      in
+      let a_dout, b_dout =
+        data_mem ~clock { addr = bo.mem_addr; ren = bo.mem_ren; wen = bo.mem_wen; din = bo.mem_din } b_port
+      in
+      a_dout, `Registered b_dout
+    | Some d ->
+      let x = { addr = d.addr; ren = d.ren; wen = d.wen; din = d.din } in
+      let dout = data_mem_1p ~clock x in
+      let w = bus.write &: odd &: (data_r |: win_r) in
+      D1.I.iter2 (Option.value_exn d1_in)
+        { D1.I.clock
+        ; reset
+        ; t_req = bo.mem_req
+        ; t_addr = bo.mem_addr
+        ; t_ren = bo.mem_ren
+        ; t_wen = bo.mem_wen
+        ; t_din = bo.mem_din
+        ; h_wr = w
+        ; h_push = win_r
+        ; h_waddr = select bus.addr 10 1
+        ; h_wdata = bus.wdata @: stage_lo
+        ; h_pop
+        ; want = data_r |: win_r
+        ; ra = mux2 data_r (select bus.addr 10 1) ch.h_addr
+        ; ch_addr = ch.h_addr
+        ; ch_ok = ch.h_ok
+        ; dout
+        }
+        ~f:( <== );
+      dout, `Buffered d.q
   in
   let instr =
     prog_mem ~clock { addr = bo.prog_addr; ren = bo.prog_ren; wen = bo.prog_wen; din = bo.prog_din }
@@ -398,6 +568,11 @@ let create (i : _ I.t) : _ O.t =
   in
   let net_v = sel_bottom cu.lut nets in
   let ps k = List.nth_exn pin_s k in
+  (* the pin mux (mux packages): port p's pin, a 5-bit select written by
+     the host (Bhost "pinmux"; reset 0, uio 0) *)
+  let mux_reg addr bits = r ~enable:(bus.write &: (bus.addr ==:. addr)) (sel_bottom bus.wdata bits) in
+  let mux_in = if mux_mode then List.init ports ~f:(fun p -> mux_reg (mux_in_base + p) 5) else [] in
+  let port_pin p = if mux_mode then Barrel.pmux (List.nth_exn mux_in p) pin_s ~default:gnd else ps p in
   let po =
     List.init ports ~f:(fun p ->
       port
@@ -405,7 +580,7 @@ let create (i : _ I.t) : _ O.t =
         { clock
         ; reset
         ; tbase = bo.tbase
-        ; pin_s = ps p
+        ; pin_s = port_pin p
         ; lane_s = (if p = 0 then concat_lsb [ ps 1; ps 2; ps 3 ] else zero 3)
         ; nets = net_v
         ; wr = bit bo.p_wr p
@@ -448,7 +623,23 @@ let create (i : _ I.t) : _ O.t =
   (* each drivable pin's driver: 0 its own port, 4 + k clock net k, 1 + j
      the shared clock of nets 2j and 2j + 1, 3 of all four *)
   let pin_drv = List.init drive_pins ~f:(fun p -> hreg (pin_drv_base + p) 3) in
-  List.iteri po ~f:(fun p (o : _ Tp.O.t) ->
+  (* mux packages: drivable pin q's port, from its output select (0 none:
+     low and released; 1 + k port k) *)
+  let mux_out = if mux_mode then List.init drive_pins ~f:(fun q -> mux_reg (mux_out_base + q) port_bits) else [] in
+  let pin_src =
+    if not mux_mode
+    then po
+    else (
+      let none = { lead with pin_o = gnd; pin_oe = gnd } in
+      List.init npins ~f:(fun q ->
+        if q >= drive_pins
+        then none
+        else (
+          let s = List.nth_exn mux_out q in
+          let pk f = Barrel.pmux s (gnd :: List.map po ~f) ~default:gnd in
+          { lead with pin_o = pk (fun (o : _ Tp.O.t) -> o.pin_o); pin_oe = pk (fun (o : _ Tp.O.t) -> o.pin_oe) })))
+  in
+  List.iteri pin_src ~f:(fun p (o : _ Tp.O.t) ->
     let own_o, own_oe =
       if p >= 1 && p <= 3
       then mux2 lead.lane_oe (bit lead.lane_o (p - 1)) o.pin_o, lead.lane_oe |: o.pin_oe
@@ -477,9 +668,9 @@ let create (i : _ I.t) : _ O.t =
     ; p_busy = vec (fun o -> o.busy)
     ; p_flags = vec (fun o -> o.flags) -- "port_flags" (* named for the e2e's late-port check *)
     ; p_q = vec (fun o -> o.q)
-    ; p_lvl = concat_lsb pin_out
-    ; p_drv = concat_lsb pin_oe
-    ; p_watch = concat_lsb (List.map pin_s ~f:( ~: ))
+    ; p_lvl = (if mux_mode then concat_lsb (List.map mux_in ~f:(fun s -> Barrel.pmux s pin_out ~default:gnd)) else concat_lsb pin_out)
+    ; p_drv = (if mux_mode then concat_lsb (List.map mux_in ~f:(fun s -> Barrel.pmux s pin_oe ~default:gnd)) else concat_lsb pin_oe)
+    ; p_watch = (if mux_mode then concat_lsb (List.init ports ~f:(fun p -> ~:(port_pin p))) else concat_lsb (List.map pin_s ~f:( ~: )))
     ; c_level = cu.level
     ; c_fired = cu.fired
     ; c_q = cu.rdata
@@ -501,7 +692,7 @@ let create (i : _ I.t) : _ O.t =
     r
       (priority_select_with_default
          ~default:(zero 8)
-         [ { With_valid.valid = bus.addr ==:. cond_base; value = uresize h_pend 8 }
+         ([ { With_valid.valid = bus.addr ==:. cond_base; value = uresize h_pend 8 }
          ; { valid = in_ cond_rd_base (cond_rd_base + 8)
            ; value = uresize (mux k3 (bits_lsb cu.fired) @: mux k3 (bits_lsb cu.level)) 8
            }
@@ -514,9 +705,24 @@ let create (i : _ I.t) : _ O.t =
          ; { valid = in_ pin_drv_base (pin_drv_base + drive_pins)
            ; value = uresize (Barrel.pmux (sel_bottom bus.addr 4) pin_drv ~default:(zero 3)) 8
            }
-         ])
+         ]
+       @
+       if not mux_mode
+       then []
+       else
+         [ { With_valid.valid = in_ mux_in_base (mux_in_base + ports)
+           ; value = uresize (Barrel.pmux (sel_bottom bus.addr 5) mux_in ~default:(zero 5)) 8
+           }
+         ; { valid = in_ mux_out_base (mux_out_base + drive_pins)
+           ; value = uresize (Barrel.pmux (sel_bottom bus.addr 4) mux_out ~default:(zero port_bits)) 8
+           }
+         ]))
   in
-  let sram_rd = mux2 sram_d (mux2 odd_d (select b_dout 15 8) (select b_dout 7 0)) (zero 8) in
+  let sram_rd =
+    match host_word with
+    | `Registered b_dout -> mux2 sram_d (mux2 odd_d (select b_dout 15 8) (select b_dout 7 0)) (zero 8)
+    | `Buffered q -> mux2 sram_d (mux2 odd_d (select q 15 8) (select q 7 0)) (zero 8)
+  in
   rdata <== (bo.rdata |: ch.rdata |: net_rd |: mux2 c_rd_d c_byte (zero 8) |: sram_rd);
   (* pins *)
   let uo =

@@ -2,9 +2,9 @@
 # docs/verification.md layer 1). One task per instruction class (k-induction:
 # prove; the infra task proves the frame / ghost lemmas the classes rely on),
 # and c_<class> (group cover): the class's step reaches its X+2 check from
-# reset within 12 cycles (the proof is not vacuous). Variant C (BARREL_VARIANT=C):
+# reset within 12 cycles (the proof is not vacuous).:
 # barrel_isa_props.v and harness_barrel_isa.sv are written by
-# `make formal-isa` (gen.exe with BARREL_VARIANT=C).
+# `make formal-isa` (gen.exe).
 [tasks]
 infra
 ADD_r
