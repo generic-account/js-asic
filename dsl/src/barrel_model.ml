@@ -1033,7 +1033,7 @@ let soft_tx st fr ~after ~value =
   let comp = value = None in
   (* a copy per stuffed region (the lowering's copies differ in their registers) *)
   let key = Printf.sprintf "tx %s a%d c%b n%b #%d" st.name after comp fr.nrzi (List.length st.softs) in
-  let s = { s_key = key; s_bit = (if comp then 8 else 7); s_flush = (if fr.nrzi then 13 else 0) + 3; s_kind = Soft; s_size = (40 + if fr.nrzi then 13 else 0); s_rx = false } in
+  let s = { s_key = key; s_bit = (if comp then 8 else 7); s_flush = (if fr.nrzi then 13 else 0) + 3; s_kind = Soft; s_size = (40 + if fr.nrzi then 13 + 25 (* r4-fuzz3: the partial flush *) else 0); s_rx = false } in
   (match st.cur with Some x -> x.flush <- s.s_flush | None -> ());
   if not (List.exists (fun t -> t.s_key = key) st.softs) then (st.softs <- s :: st.softs; st.words <- st.words + s.s_size);
   ignore after;
@@ -1325,10 +1325,18 @@ and item st fr ~sending (n : node) =
       items st fr ~sending over;
       if tx then (
         (* the bits below the sentinel: a count loop, then OUT; NRZI codes
-           them (r4-fuzz2: 15 ops) *)
-        op st (8 + if fr.nrzi then 15 else 0);
-        event st Out 1;
-        op st 1)
+           them (r4-fuzz2: 15 ops). r4-fuzz3: with NRZI a subroutine (the
+           lowering's nrzi_partial_sub): CALL here, the same 23 ops on the
+           path, then soft_init and RET; its words once per soft subroutine *)
+        if fr.nrzi then (
+          op st 1;
+          st.acc <- st.acc + 8 + 15;
+          event st Out 1;
+          st.acc <- st.acc + 2)
+        else (
+          op st 8;
+          event st Out 1;
+          op st 1))
       else (match else_ with Some steps -> handler st steps; op st 1 | None -> ());
       fr.fsoft <- outer
   | Chars { parity; stop; ok; over; else_; data } ->
