@@ -76,7 +76,7 @@ let jitter_of_string = R.jitter_of_string
 (* ---- the registry: process name -> its core version ---- *)
 let registry : (string, Core.process) Hashtbl.t = Hashtbl.create 16
 let register (p : Core.process) = Hashtbl.replace registry p.pr_name p
-let lookup_default name = Hashtbl.find_opt registry name
+let lookup_default (ii : Ir.instance) = Hashtbl.find_opt registry ii.process.p_name
 
 (* ---- state ---- *)
 
@@ -416,7 +416,7 @@ let create ?jitter ?(lookup = lookup_default) (prog : Ir.program) =
   let insts =
     List.map
       (fun (ii : Ir.instance) ->
-        let pr = match lookup ii.process.p_name with Some p -> p | None -> unsupported "process %s has no core version" ii.process.p_name in
+        let pr = match lookup ii with Some p -> p | None -> unsupported "process %s has no core version" ii.process.p_name in
         let ports =
           List.map
             (fun ((p : Core.pin), _dir) ->
@@ -598,4 +598,4 @@ let conflict t x = t.conflicts.(index x)
 let clear_conflict t x = t.conflicts.(index x) <- false
 
 (* every process of the program has a core version *)
-let covers ?(lookup = lookup_default) (prog : Ir.program) = List.for_all (fun (i : Ir.instance) -> lookup i.process.p_name <> None) prog.instances
+let covers ?(lookup = lookup_default) (prog : Ir.program) = List.for_all (fun (i : Ir.instance) -> lookup i <> None) prog.instances

@@ -1,0 +1,736 @@
+(* The core (dsl/core/core.ml) into ISA A (hw/src/bisa.ml): one fixed op
+   pattern per statement, no pattern recognition across statements. Based
+   on the study's prototype (docs/studies/dsl-core-src/lower.ml). What is
+   left is ordinary compiler work: expressions into ops with two temps
+   (r0, r1), the most used vars in r2..r7 (the rest, and every param and
+   result, in the data page), labels, and dropping a JMP to the next op.
+
+   The output is what the image builder (compile/barrel_image.ml) takes
+   from the old lowering: a Barrel_lower.result whose code names chip
+   ports (one per pin, Bisa.port_of_pin), local channel indexes, local
+   condition entries (pseudo-ports 24 + k, sources 84 / 116 / 120 + k) and
+   local soft flags, with its Barrel_layout (homes of the host-visible
+   regs by the OLD process's IR reg ids, the channels by its IR channel
+   ids, the condition entries, nets, clock-outs, boot idle levels, pin
+   needs). Each op also carries [meta] for the schedule check
+   (core_time.ml): what a port op does on its port's timeline.
+
+   Patterns (statement -> ops):
+   - Set r e: e into r's register (or r0, then ST); a Flag reg also
+     PCFGI 24, SFLG (immediate masks: a constant, or a branch on e).
+   - Store t i e: STX (a written table is page-relative: the image places it).
+   - Crc r s e n: CRC (n > 8, lsb: two steps, low byte then high).
+   - If / Goto: B / BxxI / JMP.
+   - Config p c: PCFGI mode, a, b (PCFG from a register for a run-time
+     rate), the extended registers (clock out, rnet, code table).
+   - Put p item t: [SETT t; AT p]; OUT (a Word, a Seg with a length) or
+     DRV (a Seg of length 0).
+   - Get p r n: IN (msb aligned if the coder is MSB first).
+   - Abort (Port p): PABORT p (+ PSTAT r0, p: the flags, if the program
+     reads them); Abort (Cond c): PCFGI 24, CLR, the fired bit.
+   - Wait: [ADDT now+d | SETT r]; WAIT src0, src1, L (+ JMP); more than
+     two sources: an EVT poll loop.
+   - On: [OFF the rest]; ON k, src, L. On []: OFF all.
+   - Push / Pop: PUSH / POP. Stamp: TIME. End: DONE / FAIL. *)
+open Jscore
+open Core
+module B = Js_asic.Bisa
+module Tp = Js_asic.Tport
+module L = Jscompile.Barrel_lower
+module Lay = Jscompile.Barrel_layout
+module C = Jscompile.Barrel_code
+
+(* the schedule check's view of a port's timing *)
+type pinfo = { p : int; p_top : int; (* cycles a bit at top speed *) sample : int; ours_clock : bool; pause : bool }
+
+type meta =
+  | Mnone
+  | Mcfg of int * pinfo (* the first PCFG of a Config: the port's new timing *)
+  | Mword of { n : int; read : bool; rep : bool; last : bool }
+  | Mseg of int (* cycles; 0 = held until the next item (DRV) *)
+  | Mwait_ext (* a WAIT / POP whose event comes from outside (a pin, a cond entry, a channel) *)
+
+type ins = I of B.op * meta | L of string | J of (int -> B.op) * string * meta (* a jump to a label *)
+
+exception Unsupported of string
+
+let unsup fmt = Printf.ksprintf (fun s -> raise (Unsupported s)) fmt
+
+(* what the compiler needs from the placement and the old process *)
+type place = {
+  port : pin -> int; (* chip port (Bisa.port_of_pin) *)
+  reg_id : string -> int option; (* the old process's IR reg id of a host-visible name *)
+  chan_id : string -> int option; (* the old process's IR channel id *)
+  min_period : string -> int option; (* hint: a Clock_in clock pin's shortest period (the core does not say) *)
+}
+
+type env = {
+  pl : place;
+  home : (int, [ `R of int | `M of int ]) Hashtbl.t; (* reg id -> register or page word *)
+  coders : (int, coder) Hashtbl.t; (* pin id -> its coder at this point (program order: msb, hunt) *)
+  mutable out : ins list;
+  mutable fresh : int;
+  mutable polys : (int * int) list; (* the CRC table (width, poly), local index order *)
+  checked : (int, unit) Hashtbl.t; (* pins whose flags the program reads or sets: Abort also clears them *)
+  mutable cache : (int * int) option; (* (page word, register): the register holds that word (until a label or a write) *)
+  centry : (int, int) Hashtbl.t; (* core cond k -> local entry (its last piece) *)
+  chans : (int, int) Hashtbl.t; (* core chan id -> the code's channel index *)
+  tables : (int, [ `Const of int | `Page of int ]) Hashtbl.t; (* table id -> table region offset, or page-relative offset *)
+  flags : (int, int) Hashtbl.t; (* Flag reg id -> local soft flag *)
+  nets : (int, int) Hashtbl.t; (* chip port -> net index (a plain copy entry of the pin) *)
+  mutable lconds : Lay.cond list; (* reversed *)
+  mutable netl : int list; (* reversed: net k -> local entry *)
+  mutable pneeds : (int * (int * int list)) list;
+  mutable boot : (int * (int * (int * int) list)) list;
+  mutable co : (int * int) list;
+  max_on : int;
+}
+
+let emit e ?(m = Mnone) o =
+  (match e.cache with Some (_, r) when List.mem r (B.effects o).w -> e.cache <- None | _ -> ());
+  (match o with B.St { rd; off } | B.Ld { rd; off } -> e.cache <- Some (off, rd) | _ -> ());
+  e.out <- I (o, m) :: e.out
+
+let label e l = e.cache <- None; e.out <- L l :: e.out
+let jump e ?(m = Mnone) f l = e.out <- J (f, l, m) :: e.out
+
+let gensym e s =
+  e.fresh <- e.fresh + 1;
+  Printf.sprintf "%s.%d" s e.fresh
+
+let port e (p : pin) = e.pl.port p
+let home e (r : reg) = match Hashtbl.find_opt e.home r.r_id with Some h -> h | None -> unsup "reg %s has no home" r.r_name
+let centry e (c : cond) = match Hashtbl.find_opt e.centry c.k with Some j -> j | None -> unsup "cond %d not declared" c.k
+let chan e (c : chan) = match Hashtbl.find_opt e.chans c.c_id with Some i -> i | None -> unsup "channel %s not declared" c.c_name
+
+let src e = function
+  | Fired c -> B.src_fired (centry e c)
+  | Level c -> B.src_level (centry e c)
+  | Taken p -> B.src_port (port e p) 0
+  | Result p -> B.src_port (port e p) 1
+  | Flag p -> B.src_port (port e p) 2
+  | Data ch -> B.src_chan (chan e ch) 0
+  | Room ch -> B.src_chan (chan e ch) 1
+
+(* ---- condition entries (local; the image numbers them chip-wide) ---- *)
+
+let add_entry e (c : Lay.cond) =
+  e.lconds <- c :: e.lconds;
+  List.length e.lconds - 1
+
+let lut_copy = 0xAAAA (* L = a *)
+
+(* the net of a chip port: a plain copy entry of its pin (entries 0-3) *)
+let net e q =
+  match Hashtbl.find_opt e.nets q with
+  | Some k -> k
+  | None ->
+      (* an entry that is already a plain copy of the pin serves (marked low) *)
+      let plain (c : Lay.cond) = c.a = Cpin q && c.b = Czero && c.lut = lut_copy && (not c.held) && not c.count_to in
+      let n = List.length e.lconds in
+      let j =
+        match List.find_index plain (List.rev e.lconds) with
+        | Some j ->
+            e.lconds <- List.mapi (fun i (c : Lay.cond) -> if n - 1 - i = j then { c with low = true } else c) e.lconds;
+            j
+        | None -> add_entry e { Lay.a = Cpin q; b = Czero; lut = lut_copy; held = false; thr = 0; ts = 0; low = true; owned = false; count_to = false }
+      in
+      let k = List.length e.netl in
+      e.netl <- j :: e.netl;
+      Hashtbl.replace e.nets q k;
+      k
+
+(* the core's conds, in k order; [owned]: the code clears or waits on their fired bit *)
+let declare_conds e (pr : process) ~owned =
+  let by_k = Hashtbl.create 8 in
+  List.iter (fun (c : cond) -> Hashtbl.replace by_k c.k c) pr.conds;
+  let rec ent (c : cond) =
+    match Hashtbl.find_opt e.centry c.k with
+    | Some j -> j
+    | None ->
+        let s = function
+          | Spin p -> Lay.Cpin (port e p)
+          | Sentry j -> (match Hashtbl.find_opt by_k j with Some c' -> Lay.Cent (ent c') | None -> unsup "cond %d reads entry %d (not declared)" c.k j)
+          | Sflag r -> (match Hashtbl.find_opt e.flags r.r_id with Some j -> Lay.Cflag j | None -> unsup "cond %d reads %s (not a Flag)" c.k r.r_name)
+        in
+        let a = s c.a and b = match c.b with Some b -> s b | None -> Lay.Czero in
+        let own = owned c.k in
+        let base = { Lay.a; b; lut = c.lut; held = false; thr = 0; ts = 0; low = false; owned = own; count_to = false } in
+        let j =
+          match c.mode with
+          | Plain -> add_entry e base
+          | Held h when h <= 0 -> add_entry e base
+          | Held h -> (
+              (* exact: chained held entries, the smallest tick that fits each (Cond_net, the one rule) *)
+              match Protodsl.Cond_net.pieces h with
+              | [] -> add_entry e base
+              | (thr, ts) :: rest ->
+                  let first = add_entry e { base with held = true; thr; ts; low = true; owned = own && rest = [] } in
+                  List.fold_left
+                    (fun prev (thr, ts) -> add_entry e { Lay.a = Cent prev; b = Czero; lut = lut_copy; held = true; thr; ts; low = true; owned = own; count_to = false })
+                    first rest)
+          | Count_to n -> add_entry e { base with count_to = true; thr = n; low = true }
+          | Count -> unsup "cond %d: Count mode (the image's entries are plain, held or count-to)" c.k
+        in
+        Hashtbl.replace e.centry c.k j;
+        j
+  in
+  List.iter (fun c -> ignore (ent c)) (List.sort (fun (a : cond) b -> compare a.k b.k) pr.conds)
+
+(* ---- expressions ---- *)
+
+let rec reads r = function
+  | K _ | Pin _ | Ev _ -> false
+  | R x -> x.r_id = r.r_id
+  | Op (_, a, b) -> reads r a || reads r b
+  | Ext (a, _, _) | Par a | Rev (a, _) | Idx (_, a) -> reads r a
+
+let alu_of = function
+  | Add -> B.ADD | Sub -> SUB | And -> AND | Or -> OR | Xor -> XOR | Andn -> ANDN | Shl -> SHL | Shr -> SHR
+  | Eq | Ne | Ltu | Geu -> CMP
+
+let cc_of = function Eq -> B.Z | Ne -> NZ | Ltu -> C | Geu -> NC | _ -> NZ
+let neg_cc = function B.Z -> B.NZ | NZ -> Z | C -> NC | NC -> C | N -> P | P -> N | NP -> P | Always -> Always
+let cc_code = function B.Always -> 0 | Z -> 1 | NZ -> 2 | C -> 3 | NC -> 4 | N -> 5 | P -> 6 | NP -> 7
+
+let table_off e (t : table) = match Hashtbl.find_opt e.tables t.t_id with Some x -> x | None -> unsup "table %s not declared" t.t_name
+let k16 n = n land 0xFFFF
+
+(* a register holding x's value: a var in a register as is, else x worked out into [tmp] *)
+let rec opnd e tmp (x : expr) =
+  match x with
+  | R r -> (
+      match home e r with
+      | `R k -> k
+      | `M off when e.cache = Some (off, tmp) -> tmp
+      | `M off -> emit e (B.Ld { rd = tmp; off }); tmp)
+  | _ -> into e tmp x; tmp
+
+and into e d (x : expr) =
+  let other = if d = 0 then 1 else 0 in
+  match x with
+  | K n -> emit e (B.Ldi { rd = d; imm = k16 n })
+  | R r -> (
+      match home e r with
+      | `R k -> if k <> d then emit e (B.Alu { f = MOV; rd = d; ra = k; b = R k; aux = 0 })
+      | `M off when e.cache = Some (off, d) -> ()
+      | `M off -> emit e (B.Ld { rd = d; off }))
+  | Pin p -> emit e (B.Rdp { rd = d; p = port e p })
+  | Ev ev -> emit e (B.Evt { rd = d; src = src e ev })
+  | Par a -> let ra = opnd e d a in emit e (B.Alu { f = PAR; rd = d; ra; b = R ra; aux = 0 })
+  | Rev (a, n) -> let ra = opnd e d a in emit e (B.Alu { f = BREV; rd = d; ra; b = I (n - 1); aux = n - 1 })
+  | Ext (a, lsb, len) ->
+      let ra = opnd e d a in
+      if lsb + len >= 16 then emit e (B.Alu { f = SHR; rd = d; ra; b = I lsb; aux = 0 })
+      else
+        let aux = lsb lor ((len - 1) lsl 4) in
+        emit e (B.Alu { f = EXT; rd = d; ra; b = I aux; aux })
+  | Idx (t, i) -> (
+      let ri = opnd e d i in
+      match table_off e t with
+      | `Const o -> emit e (B.Ldx { rd = d; ra = ri; off = Lay.table_base + o })
+      | `Page o -> emit e (B.Ldx { rd = d; ra = ri; off = Lay.page_rel + o }))
+  | Op (((Eq | Ne | Ltu | Geu) as f), a, b) ->
+      cmp e d a b;
+      emit e (B.Alu { f = SET; rd = d; ra = 0; b = I (cc_code (cc_of f)); aux = cc_code (cc_of f) })
+  | Op (f, a, K n) ->
+      let ra = opnd e d a in
+      emit e (B.Alu { f = alu_of f; rd = d; ra; b = I (k16 n); aux = 0 })
+  | Op (f, a, b) when need a >= need b ->
+      let ra = opnd e d a in
+      if need b > 1 then unsup "an expression needing more than 2 temps";
+      let rb = opnd e (if ra = d then other else d) b in
+      emit e (B.Alu { f = alu_of f; rd = d; ra; b = R rb; aux = 0 })
+  | Op (f, a, b) ->
+      let rb = opnd e d b in
+      if need a > 1 then unsup "an expression needing more than 2 temps";
+      let ra = opnd e (if rb = d then other else d) a in
+      emit e (B.Alu { f = alu_of f; rd = d; ra; b = R rb; aux = 0 })
+
+(* temps an expression needs (Sethi-Ullman; a var in a register: 0) *)
+and need = function
+  | K _ | Pin _ | Ev _ -> 1
+  | R _ -> 0
+  | Ext (a, _, _) | Par a | Rev (a, _) | Idx (_, a) -> max 1 (need a)
+  | Op (_, a, K _) -> max 1 (need a)
+  | Op (_, a, b) -> let x = need a and y = need b in if x = y then max 1 (x + 1) else max 1 (max x y)
+
+and cmp e d a b =
+  match b with
+  | K n -> let ra = opnd e d a in emit e (B.Alu { f = CMP; rd = 0; ra; b = I (k16 n); aux = 0 })
+  | _ ->
+      let other = if d = 0 then 1 else 0 in
+      let ra = opnd e d a in
+      let rb = opnd e (if ra = d then other else d) b in
+      emit e (B.Alu { f = CMP; rd = 0; ra; b = R rb; aux = 0 })
+
+(* a branch to [l] when c is false / true *)
+let branch e ~when_true (c : expr) l =
+  match c with
+  | Op (((Eq | Ne) as f), a, K n) when n >= 0 && n < 256 ->
+      let ra = opnd e 0 a in
+      let kind = match (f, when_true) with Eq, true | Ne, false -> B.Beq | _ -> Bne in
+      jump e (fun t -> B.Bi { kind; ra; imm = n; target = t }) l
+  | Op (Ltu, a, K n) when n >= 0 && n < 256 && when_true ->
+      let ra = opnd e 0 a in
+      jump e (fun t -> B.Bi { kind = Bltu; ra; imm = n; target = t }) l
+  | Op (((Eq | Ne | Ltu | Geu) as f), a, b) ->
+      cmp e 0 a b;
+      let cc = cc_of f in
+      jump e (fun t -> B.B { cc = (if when_true then cc else neg_cc cc); target = t }) l
+  | _ ->
+      let r = opnd e 0 c in
+      jump e (fun t -> B.Bi { kind = (if when_true then Bne else Beq); ra = r; imm = 0; target = t }) l
+
+(* ---- ports ---- *)
+
+let bit b c = if c then 1 lsl b else 0
+
+let edge_bits = function Some Rise -> bit Tp.m_erise true | Some Fall -> bit Tp.m_efall true | Some Both -> bit Tp.m_erise true lor bit Tp.m_efall true | None -> 0
+
+let tinfo_of e k (pn : pin) (c : coder) =
+  (* a run-time a or b: 8 cycles (the core states no bound; the schedule check needs one) *)
+  let cv = function K n -> n | _ -> 8 in
+  match c.timing with
+  | Rate { a; b } -> { p = k; p_top = cv a + cv b; sample = cv a; ours_clock = false; pause = false }
+  | Clock_in { clock; _ } ->
+      let mp = match e.pl.min_period clock.p_name with Some m -> m | None -> 10 in
+      ignore pn;
+      { p = k; p_top = mp; sample = mp / 2; ours_clock = false; pause = false }
+  | Clock_out { a; b; stretch; _ } -> { p = k; p_top = a + b; sample = a; ours_clock = true; pause = stretch <> None }
+  | Edges _ -> { p = k; p_top = 1; sample = 0; ours_clock = false; pause = false }
+
+let need_pin e k m x =
+  let m0, x0 = Option.value ~default:(0, []) (List.assoc_opt k e.pneeds) in
+  e.pneeds <- (k, (m0 lor m, List.sort_uniq compare (x0 @ x))) :: List.remove_assoc k e.pneeds
+
+(* the code's registers of the line code (today's port: nrz, manchester, the old code table's nrzi) *)
+let code_regs (c : coder) =
+  if c.code = Linecoder.nrz then (0, [])
+  else if c.code = Linecoder.manchester then (bit Tp.m_manch true, [])
+  else if c.code = Linecoder.nrzi then (0, Tp.Code.regs Tp.Code.nrzi)
+  else unsup "code %s: needs the coder bank (r5-coder)" c.code.Linecoder.name
+
+let config e (pn : pin) (c : coder) =
+  let k = port e pn in
+  Hashtbl.replace e.coders pn.p_id c;
+  if c.lanes <> [] then unsup "lanes";
+  (match c.until with Some _ -> unsup "coder.until: needs the coder bank's violation end (r5-coder)" | None -> ());
+  let cm, cx = code_regs c in
+  let idle = match c.idle with Low -> bit Tp.m_idle_drv true | High -> bit Tp.m_idle_drv true lor bit Tp.m_idle_lvl true | Released -> 0 in
+  let edges = match (c.start_on, c.resync) with Some a, Some b when a <> b -> unsup "start_on and resync on different edges" | Some a, _ | None, Some a -> edge_bits (Some a) | None, None -> 0 in
+  let tm =
+    match c.timing with
+    | Clock_in { clock; sample; _ } -> bit Tp.m_ck true lor ((net e (port e clock) land 3) lsl Tp.m_csel) lor edge_bits (Some sample)
+    | Edges ed -> bit Tp.m_stamp true lor edge_bits (Some ed)
+    | Rate _ | Clock_out _ -> 0
+  in
+  let mode =
+    idle lor bit Tp.m_od c.od lor cm lor tm lor bit Tp.m_es (c.start_on <> None) lor bit Tp.m_rsy (c.resync <> None) lor bit Tp.m_hs c.hunt
+    lor (if c.start_on <> None || c.resync <> None then edges else 0)
+  in
+  let ext =
+    (match c.timing with Clock_out { cpol; cpha; od_clock; _ } -> [ (Tp.x_ck, 1 lor bit 1 cpol lor bit 2 cpha lor bit 3 od_clock) ] | _ -> [])
+    @ (match c.read_from with Some q -> [ (Tp.x_rnet, 1 lor ((net e (port e q) land 3) lsl 1)) ] | None -> [])
+    @ cx
+  in
+  (match c.timing with
+  | Clock_out { clock; _ } -> if not (List.mem (port e clock, k) e.co) then e.co <- e.co @ [ (port e clock, k) ]
+  | _ -> ());
+  need_pin e k mode (List.map fst ext);
+  if not (List.mem_assoc k e.boot) then begin
+    (* the idle before cycle 0: the port's first mode's idle bits; a clock out's
+       register, unless an open-drain clock resting low (released at reset) *)
+    let od_low (x, v) = x = Tp.x_ck && v land 8 <> 0 && v land 2 = 0 in
+    e.boot <- e.boot @ [ (k, (mode land (bit Tp.m_idle_lvl true lor bit Tp.m_idle_drv true lor bit Tp.m_od true), List.filter (fun ((x, _) as xv) -> x = Tp.x_ck && not (od_low xv)) ext)) ]
+  end;
+  let m = Mcfg (k, tinfo_of e k pn c) in
+  let pcfgi ?(m = Mnone) reg sub v =
+    if reg = 3 && sub >= 4 then (emit e (B.Ldi { rd = 0; imm = v }); emit e ~m (B.Pcfg { p = k; reg; sub; b = R 0 }))
+    else emit e ~m (B.Pcfg { p = k; reg; sub; b = I v })
+  in
+  pcfgi ~m 0 0 mode;
+  let ab reg = function K n -> pcfgi reg 0 n | x -> let r = opnd e 0 x in emit e (B.Pcfg { p = k; reg; sub = 0; b = R r }) in
+  (match c.timing with
+  | Rate { a; b } -> ab 1 a; ab 2 b
+  | Clock_in { hold; _ } -> pcfgi 1 0 hold; pcfgi 2 0 1
+  | Clock_out { a; b; od_clock; _ } ->
+      (* an open-drain clock's high phase counts from the release, the
+         semantics' from the clock read high: 3 cycles later (the pad and
+         the synchroniser) *)
+      pcfgi 1 0 a; pcfgi 2 0 (if od_clock then b + 3 else b)
+  | Edges _ -> ());
+  List.iter (fun (x, v) -> pcfgi 3 x v) ext
+
+let coder_of e (pn : pin) = Hashtbl.find_opt e.coders pn.p_id
+let msb_of e pn = match coder_of e pn with Some c -> c.msb | None -> false
+
+let put e (pn : pin) (it : item) (at : reg option) =
+  let k = port e pn in
+  (match at with
+  | Some t ->
+      let r = opnd e 1 (R t) in
+      emit e (B.Sett { ra = r });
+      emit e (B.At { p = k })
+  | None -> ());
+  match it with
+  | Word { v; n; drive; read; check; rep; last; raw } ->
+      if raw then unsup "Word raw: needs the coder bank (r5-coder)";
+      let hunting = match coder_of e pn with Some c -> c.hunt | None -> false in
+      let r = match v with K 0 when (not drive) && not hunting -> 0 | _ -> opnd e 0 v in
+      let f = { B.no_flags with tx = drive; keep = read; last; rep; mon = check = `Mon; arb = check = `Arb } in
+      let cnt, nb = match n with K n -> (B.N n, n) | x -> (B.Nr (opnd e 1 x), 1 (* the schedule check takes the shortest *)) in
+      emit e ~m:(Mword { n = nb; read; rep; last }) (B.Out { p = k; r; n = cnt; f; msb = msb_of e pn })
+  | Seg { level = `Follow _; _ } -> unsup "Seg Follow: a cond-driven level (needs the cond PAD path)"
+  | Seg { level; len = K 0 } -> emit e ~m:(Mseg 0) (B.Drv { p = k; level = (match level with `Low -> 0 | `High -> 1 | _ -> 2) })
+  | Seg { level; len } ->
+      let c = match len with K n -> n | _ -> 1 in
+      (match len with K n when n > 4095 -> unsup "Seg of %d cycles (the port's timer has 12 bits)" n | _ -> ());
+      let r = opnd e 0 len in
+      let f = { B.no_flags with seg = true; keep = level = `High; tx = level <> `Released } in
+      emit e ~m:(Mseg c) (B.Out { p = k; r; n = N 1; f; msb = false })
+
+(* ---- events ---- *)
+
+let external_ev = function Fired _ | Level _ | Data _ | Room _ -> true | Taken _ | Result _ | Flag _ -> false
+
+(* a deadline past what T holds (2^15): chunks of at most [chunk], counted in r1 *)
+let chunk = 30000
+
+let rec wait e evs dl =
+  match dl with
+  | Some (Within d, l) when d > chunk ->
+      let k = (d + chunk - 1) / chunk in
+      let c = (d + k - 1) / k in
+      let top = gensym e "lw" and tl = gensym e "lwt" and again = gensym e "lwa" and go = gensym e "lwgo" in
+      emit e (B.Ldi { rd = 1; imm = k });
+      emit e (B.Addt { b = I c; base = 1 });
+      label e top;
+      wait1 e evs (Some (`Set, Some tl));
+      jump e (fun t -> B.Jmp { target = t }) go;
+      label e tl;
+      jump e (fun t -> B.Dbnz { ra = 1; target = t }) again;
+      jump e (fun t -> B.Jmp { target = t }) (Option.value l ~default:go);
+      label e again;
+      emit e (B.Addt { b = I c; base = 0 });
+      jump e (fun t -> B.Jmp { target = t }) top;
+      label e go
+  | Some (t, l) -> wait1 e evs (Some (`T t, l))
+  | None -> wait1 e evs None
+
+and wait1 e evs dl =
+  let mm = if List.exists (fun (ev, _) -> external_ev ev) evs then Mwait_ext else Mnone in
+  let srcs = List.map (fun (ev, l) -> (src e ev, l)) evs in
+  let srcs =
+    match dl with
+    | Some (t, l) ->
+        (match t with
+        | `T (At_t r) -> let x = opnd e 1 (R r) in emit e (B.Sett { ra = x })
+        | `T (Within d) -> emit e (B.Addt { b = I d; base = 1 })
+        | `Set -> ());
+        srcs @ [ (B.src_t, l) ]
+    | None -> srcs
+  in
+  match srcs with
+  | [] -> ()
+  | [ (s, None) ] -> emit e ~m:mm (B.Wait { src0 = s; src1 = B.src_none; target = 0 })
+  | [ (s, Some l) ] -> emit e ~m:mm (B.Wait { src0 = s; src1 = B.src_none; target = 0 }); jump e (fun t -> B.Jmp { target = t }) l
+  | [ (s0, None); (s1, Some l) ] -> jump e ~m:mm (fun t -> B.Wait { src0 = s0; src1 = s1; target = t }) l
+  | [ (s0, Some l0); (s1, l1) ] ->
+      let go = gensym e "go" in
+      jump e ~m:mm (fun t -> B.Wait { src0 = s0; src1 = s1; target = t }) (Option.value l1 ~default:go);
+      jump e (fun t -> B.Jmp { target = t }) l0;
+      label e go
+  | [ (s0, None); (s1, None) ] ->
+      let go = gensym e "go" in
+      jump e ~m:mm (fun t -> B.Wait { src0 = s0; src1 = s1; target = t }) go;
+      label e go
+  | _ ->
+      (* more than two sources: poll them (EVT) in order; the first that holds goes on *)
+      let top = gensym e "poll" and go = gensym e "go" in
+      label e top;
+      List.iter
+        (fun (s, l) ->
+          emit e (B.Evt { rd = 0; src = s });
+          jump e ~m:mm (fun t -> B.Bi { kind = Bne; ra = 0; imm = 0; target = t }) (match l with Some l -> l | None -> go))
+        srcs;
+      jump e (fun t -> B.Jmp { target = t }) top;
+      label e go
+
+(* ---- statements ---- *)
+
+let crc_poly e (c : crc) =
+  let key = (c.width, c.poly) in
+  match List.find_index (( = ) key) e.polys with
+  | Some i -> i
+  | None ->
+      e.polys <- e.polys @ [ key ];
+      let i = List.length e.polys - 1 in
+      if i >= 4 then unsup "more than 4 CRC polynomials";
+      i
+
+let ends_flow l = match List.rev l with (Goto _ | End _) :: _ -> true | _ -> false
+
+let sflg e j v = emit e (B.Pcfg { p = B.cond_port 0; reg = B.ca_sflg; sub = 0; b = I (if v then 1 lsl j else 1 lsl (8 + j)) })
+
+let rec stmt e (s : stmt) =
+  match s with
+  | Set (r, x) -> (
+      (match home e r with
+      | `R k when not (reads r x) || (match x with Op (_, _, b) -> not (reads r b) | _ -> true) -> into e k x
+      | `R k -> into e 0 x; emit e (B.Alu { f = MOV; rd = k; ra = 0; b = R 0; aux = 0 })
+      | `M off -> into e 0 x; emit e (B.St { rd = 0; off }));
+      match Hashtbl.find_opt e.flags r.r_id with
+      | None -> ()
+      | Some j -> (
+          (* the soft flag mirrors the reg's bit 0: immediate masks (the image renumbers them) *)
+          match x with
+          | K c -> sflg e j (c land 1 = 1)
+          | _ ->
+              let lc = gensym e "clr" and lend = gensym e "sf" in
+              let v = opnd e 0 (R r) in
+              emit e (B.Alu { f = AND; rd = 0; ra = v; b = I 1; aux = 0 });
+              jump e (fun t -> B.Bi { kind = Beq; ra = 0; imm = 0; target = t }) lc;
+              sflg e j true;
+              jump e (fun t -> B.Jmp { target = t }) lend;
+              label e lc;
+              sflg e j false;
+              label e lend))
+  | Store (t, i, v) -> (
+      let rv = opnd e 0 v in
+      let ri = opnd e 1 i in
+      match table_off e t with
+      | `Page o -> emit e (B.Stx { rd = rv; ra = ri; off = Lay.page_rel + o })
+      | `Const _ -> unsup "Store into constant table %s" t.t_name)
+  | Crc (st, c, x, n) -> (
+      let poly = crc_poly e c in
+      if n > 8 && not c.lsb then unsup "Crc over %d bits MSB first" n;
+      let rb = opnd e 1 x in
+      let steps = if n <= 8 then [ (false, n) ] else [ (false, 8); (true, n - 8) ] in
+      let ops d = List.iter (fun (hi, n) -> emit e (B.Crc { rd = d; rb; n; lsb = c.lsb; hi; poly; wide = false })) steps in
+      match home e st with
+      | `R k -> ops k
+      | `M off -> emit e (B.Ld { rd = 0; off }); ops 0; emit e (B.St { rd = 0; off }))
+  | If (c, [ Goto l ], b) -> branch e ~when_true:true c l; List.iter (stmt e) b
+  | If (c, a, [ Goto l ]) -> branch e ~when_true:false c l; List.iter (stmt e) a
+  | If (c, a, b) ->
+      let le = gensym e "else" and lend = gensym e "fi" in
+      branch e ~when_true:false c (if b = [] then lend else le);
+      List.iter (stmt e) a;
+      if b <> [] then (
+        if not (ends_flow a) then jump e (fun t -> B.Jmp { target = t }) lend;
+        label e le;
+        List.iter (stmt e) b);
+      label e lend
+  | Goto l -> jump e (fun t -> B.Jmp { target = t }) l
+  | Config (p, c) -> config e p c
+  | Put (p, it, at) -> put e p it at
+  | Get (p, r, n) -> (
+      let k = port e p in
+      let al = if msb_of e p then B.Msb else B.Lsb in
+      match home e r with
+      | `R d -> emit e (B.In { r = d; p = k; n = N n; al })
+      | `M off -> emit e (B.In { r = 0; p = k; n = N n; al }); emit e (B.St { rd = 0; off }))
+  | Abort (`Port p) ->
+      emit e (B.Pabort { p = port e p });
+      if Hashtbl.mem e.checked p.p_id then emit e (B.Pstat { r = 0; p = port e p })
+  | Abort (`Cond c) -> emit e (B.Pcfg { p = B.cond_port 0; reg = B.ca_clr; sub = 0; b = I (1 lsl centry e c) })
+  | Wait (evs, dl) -> wait e evs dl
+  | On [] -> emit e (B.Off { mask = (1 lsl e.max_on) - 1 })
+  | On hs ->
+      let n = List.length hs in
+      if n > Js_asic.Barrel.on_entries then unsup "On with %d entries (the package has %d)" n Js_asic.Barrel.on_entries;
+      (* On replaces the armed set: the entries it does not name are disarmed *)
+      if e.max_on > n then emit e (B.Off { mask = ((1 lsl e.max_on) - 1) land lnot ((1 lsl n) - 1) });
+      List.iteri (fun i (ev, l) -> jump e (fun t -> B.On { entry = i; src = src e ev; target = t }) l) hs
+  | Push (ch, x) -> let r = opnd e 0 x in emit e (B.Push { ch = chan e ch; rd = r; pair = false })
+  | Pop (ch, r) -> (
+      match home e r with
+      | `R d -> emit e ~m:Mwait_ext (B.Pop { rd = d; ch = chan e ch; pair = false; nowait = false })
+      | `M off -> emit e ~m:Mwait_ext (B.Pop { rd = 0; ch = chan e ch; pair = false; nowait = false }); emit e (B.St { rd = 0; off }))
+  | Stamp r -> (
+      match home e r with
+      | `R d -> emit e (B.Time { rd = d })
+      | `M off -> emit e (B.Time { rd = 0 }); emit e (B.St { rd = 0; off }))
+  | End None -> emit e B.Done
+  | End (Some x) -> emit e (B.Fail { e = x })
+
+(* ---- a process ---- *)
+
+let rec uses acc = function
+  | Set (r, x) -> ex (bump acc r) x
+  | Store (_, i, v) -> ex (ex acc i) v
+  | Crc (r, _, x, _) -> ex (bump (bump acc r) r) x
+  | If (c, a, b) -> List.fold_left uses (List.fold_left uses (ex acc c) a) b
+  | Put (_, Word { v; n; _ }, t) -> ex (ex (match t with Some r -> bump acc r | None -> acc) v) n
+  | Put (_, Seg { len; _ }, t) -> ex (match t with Some r -> bump acc r | None -> acc) len
+  | Get (_, r, _) | Pop (_, r) | Stamp r -> bump acc r
+  | Push (_, x) -> ex acc x
+  | Wait (_, Some (At_t r, _)) -> bump acc r
+  | Config (_, { timing = Rate { a; b }; _ }) -> ex (ex acc a) b
+  | _ -> acc
+
+and bump acc r = (r, 1) :: acc
+
+and ex acc = function
+  | R r -> bump acc r
+  | K _ | Pin _ | Ev _ -> acc
+  | Op (_, a, b) -> ex (ex acc a) b
+  | Ext (a, _, _) | Par a | Rev (a, _) | Idx (_, a) -> ex acc a
+
+let rec iter_stmts f l = List.iter (fun s -> f s; match s with If (_, a, b) -> iter_stmts f a; iter_stmts f b | _ -> ()) l
+let all_stmts (pr : process) f = List.iter (fun t -> List.iter (fun b -> iter_stmts f b.body) t.blocks) pr.transactions
+
+type program = {
+  ops : B.op array;
+  meta : meta array;
+  entries : (string * int) list; (* transaction -> pc *)
+  homes : (string * string) list; (* reg -> r<k> / [off] *)
+  result : L.result;
+}
+
+let lower ?(nregs = 6) (pl : place) (pr : process) =
+  (* register allocation: vars (and flags) by weighted use (a block that
+     loops on itself counts 16 times), the most used in r2..r7 *)
+  let counts = Hashtbl.create 16 in
+  List.iter
+    (fun t ->
+      List.iter
+        (fun b ->
+          let rec self = function Goto l -> l = b.name | If (_, x, y) -> List.exists self x || List.exists self y | _ -> false in
+          let w = if List.exists self b.body then 16 else 1 in
+          List.iter (fun (r, n) -> Hashtbl.replace counts r.r_id ((try Hashtbl.find counts r.r_id with Not_found -> 0) + (w * n))) (List.fold_left uses [] b.body))
+        t.blocks)
+    pr.transactions;
+  let cnt r = try Hashtbl.find counts r.r_id with Not_found -> 0 in
+  (* a var the old process has by name is the host's (I.read): its home is the page *)
+  let vars = List.filter (fun r -> (r.r_kind = `Var || r.r_kind = `Flag) && cnt r > 0 && pl.reg_id r.r_name = None) pr.regs in
+  let sorted = List.stable_sort (fun a b -> compare (cnt b) (cnt a)) vars in
+  let max_on =
+    let m = ref 0 in
+    all_stmts pr (function On l -> m := max !m (List.length l) | _ -> ());
+    !m
+  in
+  let e =
+    { pl; home = Hashtbl.create 16; coders = Hashtbl.create 8; out = []; fresh = 0; polys = []; checked = Hashtbl.create 4; cache = None; centry = Hashtbl.create 8;
+      chans = Hashtbl.create 8; tables = Hashtbl.create 4; flags = Hashtbl.create 4; nets = Hashtbl.create 4; lconds = []; netl = []; pneeds = []; boot = []; co = []; max_on }
+  in
+  (* pins whose flags the program reads or sets *)
+  let rec ev_pins = function Flag p -> [ p ] | _ -> [] and exp_pins = function
+    | Ev ev -> ev_pins ev
+    | Op (_, a, b) -> exp_pins a @ exp_pins b
+    | Ext (a, _, _) | Par a | Rev (a, _) | Idx (_, a) -> exp_pins a
+    | _ -> []
+  in
+  let owned = Hashtbl.create 8 in
+  let ev_conds = function Fired c -> [ c.k ] | _ -> [] in
+  all_stmts pr (fun s ->
+      let ps =
+        match s with
+        | Put (p, Word { check = `Arb | `Mon; _ }, _) -> [ p ]
+        | If (c, _, _) | Set (_, c) -> exp_pins c
+        | Wait (evs, _) -> List.concat_map (fun (ev, _) -> ev_pins ev) evs
+        | On l -> List.concat_map (fun (ev, _) -> ev_pins ev) l
+        | _ -> []
+      in
+      List.iter (fun (p : pin) -> Hashtbl.replace e.checked p.p_id ()) ps;
+      let ks = match s with Abort (`Cond c) -> [ c.k ] | Wait (evs, _) -> List.concat_map (fun (ev, _) -> ev_conds ev) evs | On l -> List.concat_map (fun (ev, _) -> ev_conds ev) l | _ -> [] in
+      List.iter (fun k -> Hashtbl.replace owned k ()) ks);
+  (* homes *)
+  let page = ref 0 in
+  let promoted = ref 0 in
+  List.iteri
+    (fun i r ->
+      if i < nregs then (Hashtbl.replace e.home r.r_id (`R (2 + i)); incr promoted)
+      else (Hashtbl.replace e.home r.r_id (`M !page); incr page))
+    sorted;
+  List.iter (fun r -> if not (Hashtbl.mem e.home r.r_id) then (Hashtbl.replace e.home r.r_id (`M !page); incr page)) pr.regs;
+  List.iteri (fun j r -> Hashtbl.replace e.flags r.r_id j) (List.filter (fun r -> r.r_kind = `Flag) pr.regs);
+  (* channels: the code's index i -> the old process's IR channel id *)
+  let chans = List.sort (fun a b -> compare a.c_id b.c_id) pr.chans in
+  List.iteri (fun i c -> Hashtbl.replace e.chans c.c_id i) chans;
+  let lay_chans = List.map (fun c -> match pl.chan_id c.c_name with Some id -> id | None -> unsup "channel %s: not in the old process" c.c_name) chans in
+  (* tables: written ones in the page (page-relative), the others in the table region *)
+  let written = Hashtbl.create 4 in
+  all_stmts pr (function Store (t, _, _) -> Hashtbl.replace written t.t_id () | _ -> ());
+  let tdata = ref [] and twords = ref 0 in
+  List.iter
+    (fun t ->
+      if Hashtbl.mem written t.t_id then (
+        (match t.t_init with Some a when Array.exists (( <> ) 0) a -> unsup "table %s: written, with a nonzero initial value (the page starts zeroed)" t.t_name | _ -> ());
+        Hashtbl.replace e.tables t.t_id (`Page !page);
+        page := !page + t.t_len)
+      else (
+        Hashtbl.replace e.tables t.t_id (`Const !twords);
+        let init = match t.t_init with Some a -> Array.to_list a | None -> List.init t.t_len (fun _ -> 0) in
+        tdata := (!twords, List.map k16 init) :: !tdata;
+        twords := !twords + t.t_len))
+    pr.tables;
+  declare_conds e pr ~owned:(Hashtbl.mem owned);
+  (* the code *)
+  let entries = ref [] in
+  List.iter
+    (fun t ->
+      entries := t.tr_name :: !entries;
+      label e ("tr:" ^ t.tr_name);
+      List.iteri
+        (fun i b ->
+          label e b.name;
+          List.iter (stmt e) b.body;
+          if i = List.length t.blocks - 1 && not (ends_flow b.body) then emit e B.Done)
+        t.blocks)
+    pr.transactions;
+  (* drop a JMP to a label right after it; then resolve *)
+  let rec peep = function
+    | (J (f, t, _) as j) :: rest -> (
+        let rec next_labels = function L x :: r -> x :: next_labels r | _ -> [] in
+        match f 0 with B.Jmp _ when List.mem t (next_labels rest) -> peep rest | _ -> j :: peep rest)
+    | x :: rest -> x :: peep rest
+    | [] -> []
+  in
+  let l = peep (List.rev e.out) in
+  let labels = Hashtbl.create 64 and lab_ids = Hashtbl.create 64 in
+  let pc = ref 0 in
+  List.iter (function L x -> Hashtbl.replace labels x !pc; if not (Hashtbl.mem lab_ids x) then Hashtbl.replace lab_ids x (Hashtbl.length lab_ids + 1) | _ -> incr pc) l;
+  let tgt x = match Hashtbl.find_opt labels x with Some a -> a | None -> unsup "label %s" x in
+  let lid x = match Hashtbl.find_opt lab_ids x with Some a -> a | None -> unsup "label %s" x in
+  let ops = List.filter_map (function I (o, _) -> Some o | J (f, x, _) -> Some (f (tgt x)) | L _ -> None) l in
+  let meta = List.filter_map (function I (_, m) | J (_, _, m) -> Some m | L _ -> None) l in
+  List.iter (fun o -> match B.encode_a o with _ -> () | exception Invalid_argument m -> unsup "%s does not encode: %s" (B.show o) m) ops;
+  (* the same code with label targets, as Barrel_code has it *)
+  let code = List.map (function I (o, _) -> C.Op o | J (f, x, _) -> C.Op (f (lid x)) | L x -> C.Lab (lid x)) l in
+  let homes =
+    List.filter_map
+      (fun r ->
+        match pl.reg_id r.r_name with
+        | None -> None
+        | Some id -> Some ((id, 0), match Hashtbl.find e.home r.r_id with `R k -> Lay.Reg k | `M o -> Lay.Page o))
+      pr.regs
+  in
+  let lconds = List.rev e.lconds in
+  let layout =
+    { Lay.empty with
+      homes;
+      chans = lay_chans;
+      ports = List.map (fun (p, _) -> ([ pl.port p ], [], None)) pr.pins;
+      tables = List.rev !tdata;
+      nets = List.rev e.netl;
+      conds = lconds;
+      flags = Hashtbl.length e.flags;
+      co = e.co;
+      boot = List.map (fun (p, (m, x)) -> (p, m, x)) e.boot;
+      pneeds = List.sort compare (List.map (fun (p, (m, x)) -> (p, m, x)) e.pneeds) }
+  in
+  let result =
+    { L.code; unopt = code; persist = 0; origin = []; attr = []; timed_ops = []; entries = List.rev_map (fun n -> (n, lid ("tr:" ^ n))) !entries; xfers = [];
+      ports = List.length pr.pins; nets = List.length e.netl; clocks = List.length e.co; watches = List.length lconds;
+      lows = List.length (List.filter (fun (c : Lay.cond) -> c.low) lconds); sflags = Hashtbl.length e.flags; ons = max_on; page = !page; tables = !twords;
+      polys = e.polys; promoted = !promoted; issues = []; layout }
+  in
+  let homes_s = List.map (fun r -> (r.r_name, match Hashtbl.find e.home r.r_id with `R k -> Printf.sprintf "r%d" k | `M o -> Printf.sprintf "[%d]" o)) pr.regs in
+  { ops = Array.of_list ops; meta = Array.of_list meta; entries = List.rev_map (fun n -> (n, tgt ("tr:" ^ n))) !entries; homes = homes_s; result }
+
+let count_stmts (pr : process) =
+  let n = ref 0 in
+  all_stmts pr (fun _ -> incr n);
+  !n
