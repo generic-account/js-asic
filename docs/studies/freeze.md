@@ -89,7 +89,7 @@ table.
   the encoding is CHK's imm sub-op), Bhost 10, Cond 4; flow.md §4 has the
   details and limits. Package C area (hw/pkg_area.sh C): 332.8k -> 350.8k
   µm² (+18.0k, 5.4%; the sketches summed to 10.6k), longest path 8.64 ->
-  8.88 ns. One token at a time: cursor +1.9k, bytes +6.5k. The default
+  8.88 ns. One token at a time: cursor +1.9k, bytes +6.5k, thresh +4.3k. The default
   package's logic is unchanged (583.4k -> 581.8k, synthesis noise).
 - **FIFO threshold (F5).** It also gives heldout-3 gap 20, a watch on
   `has_room & stable`. The threshold flags go on the cond unit's free
