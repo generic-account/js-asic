@@ -308,6 +308,12 @@ let hold_release_lag = 8
    that port, through drives and assignments. *)
 let prev_send : int option ref = ref None
 let el_pre : int option ref = ref None
+(* held-out set 4 C3: the loop wait ~elapsed being lowered (Rm.el_loop) and its var *)
+let el_loop_w : (node * int) option ref = ref None
+(* the loops whose first pass's start TIME the transaction's entry stored
+   (only untimed steps before the loop: the interpreter's ~elapsed counts
+   from the transaction's start) *)
+let el_loop_pre : node list ref = ref []
 
 let mentions id (n : node) =
   let hit = ref false in
@@ -880,11 +886,12 @@ and wait_srcs st (x : expr) =
    counts from the start, proto.mli). Not in the code: [] if it does not
    apply or the temps run out. *)
 let cond_init_ops st =
-  let rec params_only (x : expr) = match x.e with Reg (Param, _, _) -> true | Reg _ -> false | _ -> List.for_all params_only (T.sub_exprs x) in
+  (* held-out set 4 C3: params only, or a var's sole params-only store (Rm.tick_guess) *)
   let rt =
     List.concat
       (List.mapi
-         (fun k (e : Cond_net.entry) -> match e.thr with Runtime x when x.width > 12 && x.width <= 32 && params_only x -> [ (k, x) ] | _ -> [])
+         (fun k (e : Cond_net.entry) ->
+           match e.thr with Runtime x when x.width > 12 && x.width <= 32 -> (match Rm.tick_guess st.inst.process x with Some g -> [ (k, g) ] | None -> []) | _ -> [])
          st.cn.es)
   in
   if rt = [] then []
@@ -6520,7 +6527,50 @@ let co_clocks (inst : instance) pins =
     | _ -> ()
   in
   T.process_nodes inst.process (function Send (l, _) -> add l ~recv:false | Receive (l, _, _) -> add l ~recv:true | _ -> ());
+  (* held-out set 4 C3 (HX711): a driven push-pull clock pin
+     (Rm.co_driven_clocks) whose lines all clock it from one data port
+     with co: the chip routes the pin from that port's clock-out, so a
+     DRV of the pin's own port never showed (hx711's power-down: PD_SCK
+     high for 60 us). A drive of it is that port's co with cpol at the
+     level, and the clock rests at its idle at each end ([co_rest]) *)
+  let pp = Rm.co_driven_clocks inst.process in
+  List.iter
+    (fun id ->
+      let cos = ref [] in
+      T.process_nodes inst.process (function
+        | Send (l, _) | Receive (l, _, _) as n -> (
+            match l.timing with
+            | Clocked { clock; sample; idle = cidle; read; _ } when clock.pin_id = id ->
+                let recv = match n with Receive _ -> true | _ -> false in
+                let dp = if read <> None || port clock = None then None else try port (line_pin l ~recv) with T.Unsupported _ -> None in
+                let lead = if cidle = High then Fall else Rise in
+                let co = 1 lor (if cidle = High then 2 else 0) lor if sample <> lead then 4 else 0 in
+                cos := (match dp with Some dp when (port_feat dp).co -> Some (dp, co) | _ -> None) :: !cos
+            | _ -> ())
+        | _ -> ());
+      match List.sort_uniq compare !cos with [ Some x ] when not (List.mem_assoc id !acc) -> acc := (id, x) :: !acc | _ -> ())
+    pp;
+  (* /held-out set 4 C3 *)
   !acc
+
+(* held-out set 4 C3: a driven push-pull clock's rest at a DONE or FAIL
+   (Rm.co_driven_clocks; the interpreter rests a clock at its idle): on
+   co, its line's co (cpol = the idle) marked a drive (bit 4, as a
+   drive's); else (its own clock port) a DRV at the idle *)
+let co_rest (inst : instance) co_clocks pin_no =
+  List.filter_map
+    (fun id ->
+      match List.assoc_opt id co_clocks with
+      | Some (dp, co) -> Some (B.Pcfg { p = dp; reg = 3; sub = Pm.x_co; b = I (co lor 16) })
+      | None ->
+          let idle = ref None in
+          T.process_nodes inst.process (function
+            | Send ({ timing = Clocked { clock; idle = i; _ }; _ }, _) | Receive ({ timing = Clocked { clock; idle = i; _ }; _ }, _, _) when clock.pin_id = id && !idle = None -> idle := Some (clock, i)
+            | _ -> ());
+          match !idle with
+          | Some (clock, i) when pin_no clock >= 0 -> Some (B.Drv { p = pin_no clock; level = level_code i })
+          | _ -> None)
+    (Rm.co_driven_clocks inst.process)
 
 let ours_tail : int option ref = ref None (* r4-ps2: the port of a receive just lowered that ends in our bits *)
 let drive_pcfgs : B.op list ref = ref [] (* the co PCFGs of drives: they stay in place (the setup hoist) *)
@@ -7510,7 +7560,12 @@ let el_store ?r st =
           release st r)
   | None -> ()
 
-let el_start st id =
+let el_start ?w st id =
+  match (!el_loop_w, w) with
+  | Some (lw, i), Some w when lw == w && i = id ->
+      el_pre := None;
+      owned st (load_word st anchor_id 0)
+  | _ ->
   match !el_pre with
   | Some i when i = id ->
       el_pre := None;
@@ -7622,6 +7677,15 @@ let rec steps st (l : node list) =
       let w1 = List.length st.c.rev in
       (* the step's registers stay out of the send's (its ops move across them) *)
       let wregs = List.concat_map (function C.Op o -> let e = B.effects o in e.r @ e.w | C.Lab _ -> []) (fst (split_code (w1 - w0) st.c.rev)) in
+      (* held-out set 4 (LocoNet): at most so many that 4 stay free for the
+         send (a wait on a run-time stable's tick select holds 4: the send
+         ran out, "registers in use"); hoist_lead moves only ops that touch
+         none of the step's anyway *)
+      let wregs =
+        let mine = List.sort_uniq compare (List.filter (fun r -> List.mem r st.free) wregs) in
+        let room = max 0 (List.length st.free - 4) in
+        List.filteri (fun i _ -> i < room) mine
+      in
       let xs = st.xfers in
       (match w with Drive _ -> () | _ -> lead_next := Rm.lead_budget line its);
       reserving st wregs (fun () -> step st s);
@@ -8002,11 +8066,22 @@ and step1 st ?(anchor = None) (n : node) =
       else place st after
   (* /r3-b2 *)
   | Receive (line, h, its) -> transfer st st.inst.i_name line ~recv:true h its
-  | Drive (p, lvl) when List.mem_assoc p.pin_id st.co_clocks && lvl <> High ->
+  | Drive (p, lvl) when List.mem_assoc p.pin_id st.co_clocks && (if p.kind = Open_drain then lvl <> High else lvl <> Released) ->
       (* r4-i2c: our open-drain clock's pin: its data port's co *)
       let dp, co = List.assoc p.pin_id st.co_clocks in
       (* bit 4 (no x1 bit): marks the write as a drive for TV (isa_exec) *)
-      let v = (if lvl = Low then co else 0) lor 16 in
+      let v = (if p.kind <> Open_drain then (co land lnot 2) lor (if lvl = High then 2 else 0) else if lvl = Low then co else 0) lor 16 in
+      (* held-out set 4 C3: a push-pull one (co on, cpol the level) waits
+         as a DRV does for a send on another port (the PCFG itself waits
+         for its own port's idle) *)
+      (if p.kind <> Open_drain then
+         let waited = wait_send_end st ~port:dp ~cport:None in
+         match !prev_send with
+         | Some sp when sp <> dp && sp >= 0 && waited <> Some sp ->
+             flush_held st;
+             emit st (Pcfg { p = sp; reg = 3; sub = Pm.x_wait; b = R 0 });
+             prev_send := None
+         | _ -> if waited <> None then prev_send := None);
       stop_rx st dp;
       let o = B.Pcfg { p = dp; reg = 3; sub = Pm.x_co; b = I v } in
       drive_pcfgs := o :: !drive_pcfgs;
@@ -8094,6 +8169,8 @@ and step1 st ?(anchor = None) (n : node) =
      be past the deadline), i.e. now - t0 in 32 bits. *)
   | Wait (c, t, Some { e = Reg (_, _, id); width }, else_)
     when width > 16 && (match t with None | Some (Cycles _) -> true | Some (Cycles_of _) -> false) && (match c.e with Const _ -> false | _ -> true) ->
+      let w_node = n in
+      let loop_w = match !el_loop_w with Some (w, _) -> w == n | None -> false in
       st.last_line <- None;
       stop_open st;
       cond_net st (fun () -> Cond_net.check_wait ~timer:true c) (* r4-fuzzfix D10 *);
@@ -8101,7 +8178,7 @@ and step1 st ?(anchor = None) (n : node) =
       let n = match t with Some (Cycles n) -> Some n | _ -> None in
       let q = soft_chunk in
       let first = match n with Some n -> ((max n 1 - 1) mod q) + 1 | None -> q in
-      let t0 = el_start st id in
+      let t0 = el_start ~w:w_node st id in
       let lo = alloc st and hi = alloc st in
       alu st ADD lo t0 (I first);
       emit st (Sett { ra = lo });
@@ -8128,6 +8205,7 @@ and step1 st ?(anchor = None) (n : node) =
         let tn = alloc st in
         emit st (Time { rd = tn });
         if last then el_store ~r:tn st;
+        if loop_w then store_word st anchor_id 0 (Wr (tn, false)) (* held-out set 4 C3 *);
         alu st ADD t0 t0 (R lo);
         alu st SUB t0 t0 (R tn);
         alu st SAR tn t0 (I 15);
@@ -8170,6 +8248,8 @@ and step1 st ?(anchor = None) (n : node) =
       st.pend <- []
   (* /r4-t *)
   | Wait (c, t, el, else_) ->
+      let w_node = n in
+      let loop_w = match !el_loop_w with Some (w, _) -> w == n | None -> false in
       (* r4-fuzz3: a wait with a timeout before a fresh send (the lead
          pattern in steps): right after a send on a period line or our
          clock, its timeout is a hold's (D1): from the port's idle (tx_done
@@ -8179,7 +8259,7 @@ and step1 st ?(anchor = None) (n : node) =
       st.last_line <- None;
       stop_open st (* r3-a *);
       (match c.e with Const _ -> () | _ -> cond_net st (fun () -> Cond_net.check_wait ~timer:(t <> None) c)) (* r4-fuzzfix D10 *);
-      let t0 = match el with Some { e = Reg (_, _, id); _ } -> Some (el_start st id) | Some _ -> let r = alloc st in emit st (Time { rd = r }); Some r | None -> None in
+      let t0 = match el with Some { e = Reg (_, _, id); _ } -> Some (el_start ~w:w_node st id) | Some _ -> let r = alloc st in emit st (Time { rd = r }); Some r | None -> None in
       let srcs = match c.e with Const "1" -> [ (if t = None then B.src_always else B.src_none) ] | _ -> wait_srcs st c in
       let src = match srcs with [ s ] -> s | _ when t = None -> B.src_none | _ -> unsupported "barrel: a wait with a timeout on a condition and a channel (a WAIT has 2 sources)" in
       (* the condition jumps to ok; a timeout falls through to the else *)
@@ -8210,6 +8290,7 @@ and step1 st ?(anchor = None) (n : node) =
             let t1 = alloc st in
             emit st (Time { rd = t1 });
             if last then el_store ~r:t1 st;
+            if loop_w then store_word st anchor_id 0 (Wr (t1, false)) (* held-out set 4 C3 *);
             alu st SUB t1 t1 (R r);
             if width < 16 then clamp st t1 (mask width) ~up:false;
             store_word st id 0 (Wr (t1, false));
@@ -8392,6 +8473,18 @@ and step1 st ?(anchor = None) (n : node) =
       st.ons <- e0 + List.length on;
       st.max_ons <- max st.max_ons st.ons;
       let exit = label st in
+      (* held-out set 4 C3 (Rm.el_loop): a loop's wait ~elapsed counts from
+         its own exit a pass before; the first pass from here *)
+      let el_outer = !el_loop_w in
+      (match Rm.el_loop n with
+      | Some (Wait (_, _, Some { e = Reg (_, _, id); _ }, _) as w) ->
+          if not (List.memq n !el_loop_pre) then (
+            let r = alloc st in
+            emit st (Time { rd = r });
+            store_word st anchor_id 0 (Wr (r, true));
+            release st r);
+          el_loop_w := Some (w, id)
+      | _ -> el_loop_w := None);
       emit st (Jmp { target = List.assoc start labels });
       pend_jump st (List.assoc start labels);
       let exits = ref [] in
@@ -8492,7 +8585,8 @@ and step1 st ?(anchor = None) (n : node) =
       st.rx_open <- !rx_all;
       if on <> [] then emit st (Off { mask = (((1 lsl List.length on) - 1) lsl min 3 e0) land 15 });
       st.ons <- e0;
-      st.states <- outer
+      st.states <- outer;
+      el_loop_w := el_outer
 
   | Pop (ch, x) ->
       st.last_line <- None;
@@ -8785,7 +8879,10 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
   (* the conditions first: a store anywhere knows its soft flag *)
   cond_net st (fun () -> Cond_net.prescan st.cn inst.process);
   (* r3-b1 *)
-  rest_drvs := rest_of inst (fun p -> pin_no st p);
+  (* held-out set 4 C3: and the co clocks' rest, which stays in place as a drive's co does *)
+  (let cr = co_rest inst st.co_clocks (fun p -> pin_no st p) in
+   drive_pcfgs := cr @ !drive_pcfgs;
+   rest_drvs := rest_of inst (fun p -> pin_no st p) @ cr);
   (* r3-b1: each promoted var word also has a page word, its shadow: a
      transaction's end (DONE) stores the register there, so the host reads
      the var as the reference has it once the transaction is over (while
@@ -8816,6 +8913,20 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
         prev_send := None;
         open_tx := [] (* r4-h3e2 *);
         rx_self_end := [] (* r4-h3e2 *);
+        (* held-out set 4 C3: a loop wait ~elapsed after untimed steps only *)
+        (let rec pre = function
+           | (Machine _ as m) :: _ when Rm.el_loop m <> None -> Some m
+           | x :: r when Rm.el_plain x -> pre r
+           | _ -> None
+         in
+         match pre t.body with
+         | Some m ->
+             let r = alloc st in
+             emit st (Time { rd = r });
+             store_word st anchor_id 0 (Wr (r, true));
+             release st r;
+             el_loop_pre := m :: !el_loop_pre
+         | None -> ());
         steps st t.body;
         tx_done st (* r4-h3e2: the transaction ends after its last frame *);
         rae_flush st (* lx-clock *);

@@ -545,6 +545,7 @@ type st = {
   mutable dec : bool; (* a branch on bits read in this transfer since the last event *)
   mutable got : int list; (* registers holding bits read in the current transfer (or worked out from them) *)
   unpaired : int list; (* channels whose streams move one word a pass ([unpaired_channels]) *)
+  co_rest : int; (* held-out set 4 C3: [co_driven_clocks]' count: a PCFG each at a DONE or FAIL *)
   (* junctions: the open gaps, the edges into machine states (label, gap),
      the ports' configurations known on this path (pin, key), labels *)
   mutable pend : (jsrc * jgap list) list;
@@ -1063,6 +1064,112 @@ let unpaired_channels (p : process) =
   in
   List.iter (fun (t : transaction) -> List.iter walk t.body) p.transactions;
   Hashtbl.fold (fun k () acc -> k :: acc) bad []
+
+(* held-out set 4 C3 (HX711): the push-pull pins a [drive] drives that
+   are also a clocked line's clock (no ~read). The chip routes such a
+   clock pin from its line's data port (clock-out, co) where that port has
+   one, so a DRV of the pin's own port never shows: barrel_lower lowers
+   the drive as the data port's co at the level (cpol), and rests it at
+   the clock's idle at each transaction's end and FAIL (one PCFG each,
+   counted there by [build] and [Fail]) *)
+let co_driven_clocks (p : process) =
+  let clocks = ref [] and driven = ref [] in
+  let arms = function
+    | Expect (_, l) | By_receiver l | Wait (_, _, _, l) | Crc { over = l; _ } -> [ l ]
+    | Stuffed { over; else_; _ } | Chars { over; else_; _ } -> over :: Option.to_list else_
+    | Stream { else_ = Some l; _ } -> [ l ]
+    | Receive (_, Some { else_; _ }, f) -> [ f; else_ ]
+    | Monitored { over; else_ } -> [ over; else_ ]
+    | Arbitration { over; _ } -> [ over ]
+    | Branch (_, a, b) -> [ a; b ]
+    | Send (_, f) | Receive (_, None, f) -> [ f ]
+    | Machine { states; _ } -> List.map snd states
+    | Timed { step; else_; _ } -> [ [ step ]; else_ ]
+    | Repeat { body; _ } -> [ body ]
+    | _ -> []
+  in
+  let rec walk n =
+    (match n with
+    | Send ({ timing = Clocked { clock; read = None; _ }; _ }, _) | Receive ({ timing = Clocked { clock; read = None; _ }; _ }, _, _) ->
+        if clock.kind <> Open_drain then clocks := clock.pin_id :: !clocks
+    | Drive (q, (High | Low)) when q.kind <> Open_drain -> driven := q.pin_id :: !driven
+    | _ -> ());
+    List.iter (List.iter walk) (arms n)
+  in
+  List.iter (fun (t : transaction) -> List.iter walk t.body) p.transactions;
+  List.sort_uniq compare (List.filter (fun id -> List.mem id !clocks) !driven)
+
+(* held-out set 4 C3 (LocoNet): the first start's tick select of a
+   run-time [stable] length over 12 bits (barrel_lower cond_init_ops, run
+   in each pre-run before go): the length itself when only params make it;
+   for a var, the one params-only expression every store into it is (bk
+   := backoff). The step's own write then finds the ts unchanged and
+   keeps the count, so the [stable] counts from reset (proto.mli). With
+   none, its first write changed the ts, a ctl write that zeroes the
+   counter: LocoNet's CSMA backoff counted from the tx thread's first
+   arming, 12,499 cycles late. A guess: the step writes the ts again if it
+   differs (a store of another value, a host write). *)
+let rec params_only (x : expr) =
+  match x.e with
+  | Reg (Param, _, _) -> true
+  | Reg _ -> false
+  | Op (_, l) | Concat l -> List.for_all params_only l
+  | Mux (s, l) | Shift (s, l) -> List.for_all params_only (s :: l)
+  | Select (a, _, _) | Index (_, a) | Has_data (_, a) | Has_room (_, a) -> params_only a
+  | Stable (c, t) -> params_only c && (match t with Cycles _ -> true | Cycles_of (y, _) -> params_only y)
+  | _ -> true
+
+let tick_guess (p : process) (x : expr) =
+  if params_only x then Some x
+  else
+    match x.e with
+    | Reg (Var, _, id) -> (
+        let rhs = ref [] in
+        let rec arms = function
+          | Branch (_, a, b) -> [ a; b ]
+          | Wait (_, _, _, l) -> [ l ]
+          | Machine { states; _ } -> List.map snd states
+          | Timed { step; else_; _ } -> [ [ step ]; else_ ]
+          | Repeat { body; _ } -> [ body ]
+          | Send (_, f) | Receive (_, None, f) -> [ f ]
+          | Receive (_, Some { else_; _ }, f) -> [ f; else_ ]
+          | Expect (_, l) | By_receiver l | Crc { over = l; _ } -> [ l ]
+          | Stuffed { over; else_; _ } | Chars { over; else_; _ } -> over :: Option.to_list else_
+          | Monitored { over; else_ } -> [ over; else_ ]
+          | Arbitration { over; _ } | Coded { over; _ } | Feed { over; _ } -> [ over ]
+          | _ -> []
+        and walk n =
+          (match n with Assign ({ e = Reg (_, _, i); _ }, r) when i = id -> if not (List.mem r !rhs) then rhs := r :: !rhs | _ -> ());
+          List.iter (List.iter walk) (arms n)
+        in
+        List.iter (fun (t : transaction) -> List.iter walk t.body) p.transactions;
+        match !rhs with [ r ] when params_only r && r.width = x.width -> Some r | _ -> None)
+    | _ -> None
+
+(* held-out set 4 C3 (LTC): a loop whose first step is a wait ~elapsed and
+   the rest of it untimed ([forever [ wait ~elapsed:dt c; decode ]]): the
+   timed step before the wait is the wait itself, a pass before (or the
+   loop's start), so ~elapsed counts from that wait's end, the decode's run
+   included (proto.mli wait). barrel_lower stores the wait's exit TIME
+   (each exit) into its anchor word and the wait starts from it, and the
+   loop's start stores TIME there first; before, the wait took TIME at
+   its own start and left the run out (LTC's bit length 2212 for 2500).
+   Some the wait node, when the machine is such a loop. *)
+let rec el_plain (n : node) =
+  match n with
+  | Assign _ | Push _ -> true
+  | Branch (_, a, b) -> List.for_all el_plain a && List.for_all el_plain b
+  | _ -> false
+
+let el_loop (m : node) =
+  match m with
+  | Machine { on = []; states = [ (s, (Wait (_, _, Some { e = Reg (_, _, _); _ }, else_) as w) :: rest) ]; _ } -> (
+      match List.rev rest with
+      | Goto g :: body when g = s && List.for_all el_plain body && List.for_all el_plain else_ -> Some w
+      | _ -> None)
+  | _ -> None
+
+let el_head : node option ref = ref None (* the loop's wait while its machine is costed *)
 
 (* a stream over [ch] (pushing a lost frame [into]) moves pairs *)
 let pairable unpaired (ch : channel) (into : channel option) =
@@ -2389,6 +2496,8 @@ and step st (n : node) =
       st.last <- None;
       lx_gap_wait st c (* lx-timing *);
       if el <> None then op st 1;
+      (* held-out set 4 C3: a loop's wait (el_loop): its exit TIME's ST *)
+      (match !el_head with Some w when w == n -> op st 1 | _ -> ());
       Option.iter (watch st) (Cond_net.wait_cond c);
       Option.iter (fun x -> if Cond_net.level_first x then op st 2) (Cond_net.wait_cond c) (* r4-fuzzfix D8 *);
       (* r4-fuzzfix D10: the WAIT's sources (Cond_net's limit, as the compiler) *)
@@ -2409,8 +2518,9 @@ and step st (n : node) =
       (* timed from the condition, not from a transfer *)
       st.pend <- []
   | Fail _ ->
-      (* the FAIL and a PABORT of each receive left running (at most every port) *)
-      op st (1 + List.length st.ports);
+      (* the FAIL and a PABORT of each receive left running (at most every
+         port); the co clocks' rest (held-out set 4 C3) *)
+      op st (1 + List.length st.ports + st.co_rest);
       st.pend <- []
   | Goto s ->
       op st 1;
@@ -2422,6 +2532,9 @@ and step st (n : node) =
       (match List.assoc_opt s st.jstates with Some l -> pend_jump st l | None -> st.pend <- [])
   | Machine { start; states; on } ->
       st.last <- None;
+      (* held-out set 4 C3: a loop's wait ~elapsed (el_loop): TIME, ST at the start *)
+      let el_outer = !el_head in
+      (match el_loop n with Some w -> op st 2; el_head := Some w | None -> ());
       let e0 = st.ons in
       (* each ~on: (a CLR,) ON; a level that holds now: EVT, CMP, B to its handler *)
       List.iter (fun (c, _) -> watch ~fired:true st c; op st 4) on;
@@ -2479,6 +2592,7 @@ and step st (n : node) =
       st.pinned_rt <- outer_rt (* r3-a *);
       st.armed_pins <- outer_armed (* r3-a *);
       st.jstates <- outer;
+      el_head := el_outer (* held-out set 4 C3 *);
       (* each ~on's handler: CLR its fired bit, re-arm, abort the ports, go to its state *)
       st.words <- st.words + (List.length on * (3 + List.length st.ports));
       if on <> [] then op st 1;
@@ -3235,11 +3349,21 @@ let build name (p : process) =
   (* /lx-alpha *)
   let st =
     { acc = 0; words = 0; cur = None; last = None; xfers = []; softs = []; pending = []; cn = Cond_net.create (); ons = 0; max_ons = 0; ports = []; clocks = [];
-      issues = []; name; dec = false; got = []; unpaired = unpaired_channels p; pend = []; jedges = []; known = []; pinned_rt = []; armed_pins = [] (* r3-a *); labels = 0; jstates = [];
+      issues = []; name; dec = false; got = []; unpaired = unpaired_channels p; co_rest = List.length (co_driven_clocks p); pend = []; jedges = []; known = []; pinned_rt = []; armed_pins = [] (* r3-a *); labels = 0; jstates = [];
       lx_anc = []; lx_gotos = []; lx_defer = []; lx_aslots = 1; lx_late = []; lx_keys = lx_keys_of p (* lx-timing *); conf_words = [] (* lx-clock *) }
   in
   (try Cond_net.prescan st.cn p with Cond_net.Unsupported m -> st.issues <- st.issues @ [ m ]);
   Option.iter (fun m -> st.issues <- st.issues @ [ name ^ ": " ^ m ]) refusal (* lx-alpha *);
+  (* held-out set 4 C3: a var length's first-start tick select ([tick_guess],
+     barrel_lower cond_init_ops): its ops in the pre-run (the expression's,
+     h = len - 1, u and thr both ways, ST, the ctl and thr PCFGs) *)
+  List.iter
+    (fun (e : Cond_net.entry) ->
+      match e.thr with
+      | Runtime x when x.width > 12 && x.width <= 32 && not (params_only x) -> (
+          match tick_guess p x with Some r -> st.words <- st.words + ops r + (3 * chunks r.width) + 22 | None -> ())
+      | _ -> ())
+    st.cn.es;
   List.iter
     (fun (t : transaction) ->
       st.last <- None;
@@ -3247,8 +3371,9 @@ let build name (p : process) =
       st.known <- [];
       open_sends := 0;
       steps st t.body;
-      (* the DONE, after a PABORT of each receive left running *)
-      st.words <- st.words + 1 + List.length st.ports;
+      (* the DONE, after a PABORT of each receive left running and the co
+         clocks' rest (held-out set 4 C3) *)
+      st.words <- st.words + 1 + List.length st.ports + st.co_rest;
       st.pend <- [])
     p.transactions;
   let rec drain () = match st.pending with [] -> () | f :: rest -> st.pending <- rest; st.pend <- []; st.lx_anc <- [] (* lx-timing *); f (); st.pend <- []; drain () in

@@ -236,7 +236,12 @@ let allocate_pins (uses : (int * string list) list) =
    segment's head (ready_pc = entry + |P|). A PCFG is safe before go: the
    boot stopped every port, none is running, so it neither blocks nor
    moves a pin. *)
-let movable (o : B.op) = match o with Pcfg { p; _ } when B.is_cond_port p -> false | Pcfg _ | Ld _ | Ldx _ | Ldi _ | Alu _ | Nop -> true | _ -> false
+(* held-out set 4 C3: a drive lowered as a clock-out PCFG (x1 with bit 4,
+   barrel_lower's Drive of a co clock) changes a pin: it stays in place,
+   a first item as a DRV is (a push-pull clock's drive and its rest at
+   the DONE both went to the pre-run, and the pin never moved) *)
+let drive_pcfg (o : B.op) = match o with Pcfg { reg = 3; sub = 1; b = I v; _ } -> v land 16 <> 0 | _ -> false
+let movable (o : B.op) = match o with Pcfg { p; _ } when B.is_cond_port p -> false | Pcfg _ when drive_pcfg o -> false | Pcfg _ | Ld _ | Ldx _ | Ldi _ | Alu _ | Nop -> true | _ -> false
 let keepable (o : B.op) =
   match o with
   | Pop _ | Push _ | Chk _ | Time _ | Addt _ | Sett _ -> true
@@ -318,7 +323,7 @@ let setup_segment (prog : B.op array) pc =
 (* what a thread's timing starts from: its first port item (OUT, IN, AT,
    DRV, OUTC, INC), WAIT, or timer op (ADDT, SETT, TIME: a hold counts
    from there) *)
-let first_item (o : B.op) = match o with Out _ | In _ | At _ | Drv _ | Outc _ | Inc _ | Wait _ | Addt _ | Sett _ | Time _ -> true | _ -> false
+let first_item (o : B.op) = drive_pcfg o || match o with Out _ | In _ | At _ | Drv _ | Outc _ | Inc _ | Wait _ | Addt _ | Sett _ | Time _ -> true | _ -> false
 
 (* The cycles from go's slot-0 cycle (cycle 0 of the slot table) to the
    first item's reaching its port, from [pc], for a thread with [k] slots
@@ -397,6 +402,8 @@ let ready_cycles ?(first = 0) (prog : B.op array) pc k =
    thread's slot gap (holds after the T chain's first one count from T:
    Barrel_lower's hold chain). JS_BARREL_HOLD_TRIM=0: off. *)
 let hold_effect (o : B.op) =
+  drive_pcfg o (* held-out set 4 C3: a clock-out drive *)
+  ||
   match o with
   | Drv _ | Rdp _ | Out _ | In _ | At _ | Outc _ | Inc _ | Time _ | Evt _ | Cin _ | Sett _ | Addt _ | Pstat _ | Push _ | Pop _ | Chk _ | Done | Fail _ -> true
   | _ -> false
@@ -443,7 +450,7 @@ let trim_holds (prog : B.op array) ~lo ~hi ~k =
   in
   for pc = lo + 1 to hi - 1 do
     match (prog.(pc - 1), prog.(pc)) with
-    | Drv _, Addt { b = I n; base = 1 } when not (Hashtbl.mem targeted pc) && n > 0 -> (
+    | (Drv _ | Pcfg _) as d, Addt { b = I n; base = 1 } when (match d with Drv _ -> true | d -> drive_pcfg d (* held-out set 4 C3 *)) && (not (Hashtbl.mem targeted pc)) && n > 0 -> (
         (* the subroutine the pair is in: the nearest CALL target at or
            before the DRV with straight ops up to it *)
         let call_target e = Hashtbl.mem targeted e && List.for_all (fun c -> match prog.(c) with Call _ -> true | _ -> false) (targeters e) in

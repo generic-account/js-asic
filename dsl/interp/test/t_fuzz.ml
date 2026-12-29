@@ -161,6 +161,37 @@ module P = struct
   type st = S0
   let%transaction on_at_start = [ machine ~on:[ (has_data inq, S0) ] S0 (function S0 -> [ push log (of_int ~width:16 1) ]) ]
   let%process on_starter = [ on_at_start ]
+
+  (* held-out set 4 C3 (HX711): a drive of the clock pin of a clocked
+     receive (push-pull, our clock), then the receive *)
+  let ck_rx = line ~rx:i (Timing.clocked ~sample:Fall ~idle:low k ~t_low:(cycles 20) ~t_high:(cycles 20))
+  let%transaction ck_read = [ wait (is i low); receive ck_rx [ field r8 ]; push log (zero 8 @: r8) ]
+  let%transaction ck_high = [ drive k high; hold (cycles 100) ]
+  let%process ck_reader = [ ck_read; ck_high ]
+
+  (* held-out set 4 C3 (LocoNet): a run-time stable length in a var set
+     from a param *)
+  let%param p20 = bits 20
+  let%var len20 = bits 20
+  let%transaction rt_stable = [ len20 := p20; hold (cycles 1000); wait (stable (is a high) ~for_:(cycles_of len20)); drive o high; hold (cycles 10) ]
+  let%process rt_stabler = [ rt_stable ]
+
+  (* held-out set 4 C3 (LTC): a loop of a wait ~elapsed and a run *)
+  let%var dt18 = bits 18 and acc18 = bits 18 and dt16 = bits 16 and acc16 = bits 16
+  let%to_host lg = bits 16 ~depth:8
+  let%transaction el_loop18 =
+    [ acc18 := zero 18;
+      forever
+        [ wait ~elapsed:dt18 (rises a |: falls a);
+          acc18 := acc18 +: dt18; acc18 := acc18 +: dt18; acc18 := acc18 -: dt18; acc18 := acc18 -: dt18;
+          branch ((dt18 >:. 100) &: (dt18 <:. 900)) [ push lg (zero 3 @: dt18.:[15, 3]) ] ] ]
+  let%transaction el_loop16 =
+    [ acc16 := zero 16;
+      forever
+        [ wait ~elapsed:dt16 ~timeout:(cycles 2000) ~else_:[ acc16 := zero 16 ] (rises a |: falls a);
+          acc16 := acc16 +: dt16; acc16 := acc16 +: dt16; acc16 := acc16 -: dt16; acc16 := acc16 -: dt16;
+          branch ((dt16 >:. 100) &: (dt16 <:. 900)) [ push lg (zero 3 @: dt16.:[15, 3]) ] ] ]
+  let%process el_looper = [ el_loop18; el_loop16 ]
 end
 
 (* an SPI controller, mode 0, SCK period 20: three bytes out *)
@@ -465,9 +496,75 @@ let fz_on_start () =
   check_eq "onstart: done" show_status I.Done (I.status c inst);
   check_eq "onstart: log" show_ints [ 1 ] (drain c inst "log")
 
+(* held-out set 4 C3 (HX711): ck_high (from 0) drives k high (issued in
+   1: high from 2), holds 100 and ends: k rests low (its idle) at 102.
+   Then ck_read (from 200; i low from 300, seen at 303, the wait's end
+   304): a byte of 0s on 8 clock pulses from 305, high 20 low 20. The chip routes k from the receive's data
+   port (co), and the DRV of k's own port never showed (hx711: PD_SCK
+   never went high for the power-down) *)
+let fz_co_drive () =
+  print_endline "fuzz C3: a drive of a clocked receive's clock pin";
+  let pa = barrel_program "codrive" [ place P.ck_reader P.[ i => ui 0; k => uo 1 ] ] in
+  let bn = bench [ pa ] [ ("k", [ (0, uo 1) ]); ("i", [ (0, ui 0) ]) ] in
+  drive bn "i" (fun c -> if c >= 300 then low_ else None);
+  let c = chip bn 0 in
+  let inst = (List.hd pa.instances).i_name in
+  I.start c inst "ck_high";
+  run bn 200;
+  check_eq "codrive: high done" show_status I.Done (I.status c inst);
+  I.start c inst "ck_read";
+  run bn 1500;
+  check_eq "codrive: read done" show_status I.Done (I.status c inst);
+  check_eq "codrive: log" show_ints [ 0 ] (drain c inst "log");
+  check_eq "codrive: k edges" show_edges [ (2, true); (102, false) ] (List.filter (fun (t, _) -> t < 200) (edges bn "k"));
+  check_eq "codrive: k pulses" show_edges (List.concat (List.init 8 (fun j -> [ (305 + (40 * j), true); (325 + (40 * j), false) ]))) (edges_from bn "k" 200)
+
+(* held-out set 4 C3 (LocoNet): a high since reset; started at 0 with
+   len20 = p20 = 5000, the wait from 1000: stable (is a high) 5000 holds
+   in 5000 (since reset, not since the wait), the wait acts in the cycle
+   after (5001), the drive is issued in 5002: o is high from 5003 to 5013
+   (rests low). The RTL wrote the entry's tick select as the wait first
+   armed, a ctl write that zeroes its count: o rose at about 6000 *)
+let fz_rt_stable () =
+  print_endline "fuzz C3: a run-time stable length in a var";
+  let pa = barrel_program "rtstable" [ place P.rt_stabler P.[ a => ui 0; o => uo 0 ] ] in
+  let bn = bench [ pa ] [ ("o", [ (0, uo 0) ]); ("a", [ (0, ui 0) ]) ] in
+  drive bn "a" (fun _ -> Some { I.value = true; enable = true });
+  let c = chip bn 0 in
+  let inst = (List.hd pa.instances).i_name in
+  I.write c inst "p20" (bits 20 5000);
+  I.start c inst "rt_stable";
+  run bn 7000;
+  check_eq "rtstable: done" show_status I.Done (I.status c inst);
+  check_eq "rtstable: o edges" show_edges [ (5003, true); (5013, false) ] (edges bn "o")
+
+(* held-out set 4 C3 (LTC): a toggles at 1000, 1500, 2000, 2500 (seen 3
+   later). The wait's ~elapsed counts from the end of the timed step
+   before it, the same wait a pass before (the run after it included):
+   500 between edges, pushed / 8 (62: the chip's wake is a slot's
+   cycles off the edge, +- 2; a run left out is 20 or more) (the first, from the transaction's start,
+   1004, is not: the chip's cycle 0 is its ready cycle, a few cycles off
+   a TIME at the entry).
+   el_loop16 adds a timeout whose else steps run in the pass. The RTL
+   counted from the wait's own start, after the run: each value short by
+   the run's cycles *)
+let fz_el_loop () =
+  print_endline "fuzz C3: a loop's wait ~elapsed after a run";
+  let pa = barrel_program "elloop" [ place P.el_looper P.[ a => ui 0 ] ] in
+  List.iter
+    (fun tr ->
+      let bn = bench [ pa ] [ ("a", [ (0, ui 0) ]) ] in
+      drive bn "a" (fun c -> Some { I.value = (c >= 1000 && c < 1500) || (c >= 2000 && c < 2500); enable = true });
+      let c = chip bn 0 in
+      let inst = (List.hd pa.instances).i_name in
+      I.start c inst tr;
+      run bn 3000;
+      check_eq (tr ^ ": elapsed") show_ints [ 62; 62; 62 ] (drain c inst "lg"))
+    [ "el_loop18"; "el_loop16" ]
+
 let tests =
   [ ("flag_fuzz_hold", fz_hold); ("fuzz_rx1", fz_rx1); ("fuzz_chars_msb", fz_chars_msb); ("fuzz_chars_nrzi", fz_chars_nrzi); ("fuzz_bits_msb", fz_bits_msb);
     ("fuzz_nrzi_bits", fz_nrzi_bits); ("fuzz_crc_const", fz_crc_const); ("fuzz_neg_edge", fz_neg_edge); ("tt_spi", tt_spi);
     ("fuzz_nrzi_grid", fz_nrzi_grid); ("fuzz_nrzi_stuffed", fz_nrzi_stuffed); ("fuzz_rx_stop", fz_rx_stop); ("flag_fuzz_clocked_hold", fz_clocked_hold);
     ("fuzz_has_data", fz_has_data); ("fuzz_rx_bits", fz_rx_bits); ("fuzz_stream_bit", fz_stream_bit); ("fuzz_manch_skip", fz_manch_skip); ("fuzz_on_start", fz_on_start);
-    ("flag_fuzz_wait_lead", fz_wait_lead); ("fuzz_lead_refused", fz_lead_refused) ]
+    ("flag_fuzz_wait_lead", fz_wait_lead); ("fuzz_lead_refused", fz_lead_refused); ("fuzz_co_drive", fz_co_drive); ("fuzz_rt_stable", fz_rt_stable); ("fuzz_el_loop", fz_el_loop) ]

@@ -477,7 +477,8 @@ let step_op env st : (st, fin) Either.t list =
             | None -> None
           in
           match ck with
-          | Some c -> ok (emit st (E.Drive (c, if v land 1 <> 0 && v land 2 = 0 then Protodsl.Ir.Low else Released)))
+          (* held-out set 4 C3: a push-pull clock's: co on with cpol 1 drives it high *)
+          | Some c -> ok (emit st (E.Drive (c, if v land 1 = 0 then Protodsl.Ir.Released else if v land 2 = 0 then Low else High)))
           | None -> unsup "a clock drive (PCFG p%d x1) on a port with no clock in the certificate" p)
       | _ -> ok st)
   | Pstat { r; p } when B.is_cond_port p ->
