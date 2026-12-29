@@ -65,7 +65,10 @@
      [tolerances] derives them from the program's lines: gap = 3 bit
      times, edge = max 2 (bit/8) (the DSL's timing is exact for the port's
      edges; the slack is the synchroniser's and the run's phase), start =
-     the gap.
+     the gap. On the pins of a clock we drive with ~stretch:m (r4-fit,
+     proto.mli Timing.clocked), each phase lasts its nominal to m cycles,
+     so an interval may only grow: from the reference's less edge up to
+     its m / (the shortest phase) times plus edge.
    - Host: per (op, inst, name), the same sequence of values for push, pop
      (successful ones), write, read of results, start and stop; status
      and level are time-dependent and only the last status of each
@@ -140,16 +143,22 @@ let sample r t (outs : (bool * bool) array) =
 
 (* ---------------- Tolerances ---------------- *)
 
-type tol = { edge : int; gap : int; start : int }
+type tol = { edge : int; gap : int; start : int; stretch : (int * int) option (* r4-fit: (m, the shortest phase) *) }
 
-let default_tol = { edge = 2; gap = 0; start = 64 }
+let default_tol = { edge = 2; gap = 0; start = 64; stretch = None }
 
 let rec time_cycles (x : Ir.time) = match x with Ir.Cycles n -> Some n | Cycles_of (_, Some lo) -> time_cycles lo | Cycles_of (_, None) -> None
 
-(* each pin's longest bit time over the lines on it (None: none known) *)
-let bit_times (prog : Ir.program) =
+(* each pin's longest bit time over the lines on it (None: none known);
+   [stretch]: each pin's loosest (m, shortest phase) over its ~stretch lines *)
+let bit_times ?(stretch = Hashtbl.create 1) (prog : Ir.program) =
   let tbl = Hashtbl.create 16 in
   let add pin c = match c with Some c -> Hashtbl.replace tbl pin (max c (Option.value ~default:0 (Hashtbl.find_opt tbl pin))) | None -> () in
+  let add_stretch pin (m, ph) =
+    match Hashtbl.find_opt stretch pin with
+    | Some (m', ph') when m' * ph >= m * ph' -> ()
+    | _ -> Hashtbl.replace stretch pin (m, ph)
+  in
   List.iter
     (fun (inst : Ir.instance) ->
       let phys = Hashtbl.create 8 in
@@ -172,7 +181,13 @@ let bit_times (prog : Ir.program) =
         in
         let pins_of = function None -> [] | Some (p : Ir.pin) -> ( match p.kind with Lanes l -> p :: l | _ -> [ p ]) in
         let clk = match l.timing with Clocked { clock; _ } | Clocked_by { clock; _ } -> [ clock ] | _ -> [] in
-        List.iter (fun p -> Option.iter (fun i -> add i bit) (pin_of p)) (pins_of l.tx @ pins_of l.rx @ clk)
+        List.iter (fun p -> Option.iter (fun i -> add i bit) (pin_of p)) (pins_of l.tx @ pins_of l.rx @ clk);
+        (match l.timing with
+        | Clocked { stretch = Some m; t_low; t_high; _ } -> (
+            match (time_cycles t_low, time_cycles t_high) with
+            | Some a, Some b -> List.iter (fun p -> Option.iter (fun i -> add_stretch i (m, max 1 (min a b))) (pin_of p)) (pins_of l.tx @ pins_of l.rx @ clk)
+            | _ -> ())
+        | _ -> ())
       in
       let rec node (n : Ir.node) =
         match n with
@@ -193,10 +208,11 @@ let bit_times (prog : Ir.program) =
   tbl
 
 let tolerances (prog : Ir.program) =
-  let bt = bit_times prog in
+  let stretch = Hashtbl.create 4 in
+  let bt = bit_times ~stretch prog in
   fun pin ->
     match Hashtbl.find_opt bt pin with
-    | Some b when b > 0 -> { edge = max 2 (b / 8); gap = 3 * b; start = max 64 (3 * b) }
+    | Some b when b > 0 -> { edge = max 2 (b / 8); gap = 3 * b; start = max 64 (3 * b); stretch = Hashtbl.find_opt stretch pin }
     | _ -> default_tol
 
 (* ---------------- Comparing ---------------- *)
@@ -246,7 +262,18 @@ let compare_pin ?(starts = []) ?cut ?(lat = ref []) ~timed ~tol p want got =
             | None, Some pw, Some pg when pw <= 0 && pg <= 0 -> first tw tg
             | None, Some pw, Some pg ->
                 let dw = tw - pw and dg = tg - pg in
-                if dw < tol.gap && abs (dg - dw) > tol.edge then Some (Printf.sprintf "interval %d +- %d" dw tol.edge) else if dg < 1 then Some "a later change" else None
+                let out =
+                  match tol.stretch with
+                  | None -> abs (dg - dw) > tol.edge
+                  | Some (m, ph) -> dg < dw - tol.edge || dg > ((dw * m) + ph - 1) / ph + tol.edge
+                in
+                if dw < tol.gap && out then
+                  Some
+                    (match tol.stretch with
+                    | None -> Printf.sprintf "interval %d +- %d" dw tol.edge
+                    | Some (m, ph) -> Printf.sprintf "interval %d - %d .. x %d/%d + %d (stretch)" dw tol.edge m ph tol.edge)
+                else if dg < 1 then Some "a later change"
+                else None
           in
           match bad with
           | Some m ->

@@ -24,7 +24,11 @@ let t_slch = ns 5 (* CS# low to the first SCK rise *)
 let t_chsh = ns 5 (* the last SCK rise to CS# high *)
 let t_shsl = ns 50 (* CS# high between commands *)
 
-let clock = Timing.clocked ~sample:Rise sck ~t_low:t_half ~t_high:t_half ~t_hold:(cycles 1)
+(* ~stretch (r4-fit): a serial NOR flash is a static device; its data
+   sheets give SCK a maximum frequency and minimum high / low times but no
+   minimum frequency, so the controller may hold SCK between bits. The
+   board accepts a phase up to 100 us *)
+let clock = Timing.clocked ~sample:Rise sck ~t_low:t_half ~t_high:t_half ~t_hold:(cycles 1) ~stretch:(us 100)
 let spi = line ~tx:io0 ~rx:io1 clock
 let quad = line ~rx:(lanes [ io3; io2; io1; io0 ]) clock
 

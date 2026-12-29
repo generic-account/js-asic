@@ -81,7 +81,7 @@ let chips : t list ref = ref []
    cycle a chip, so ir_nec and ir_nec_bad_inverse (7.3M cycles: 20-30
    min each, still failing: ir_rx reports nothing) stay at 400k; run them
    by hand with E2E_MAX_CYCLES=7300000. docs/flow.md section 3. *)
-let long_tests = [ ("wiegand_good", 3_420_000); ("wiegand_errors", 3_420_000); ("long_stable", 4_910_000); ("cec", 1_000_000); ("dali_long", 1_750_000) (* r4-fuzz2: the frame at Te 25000 *) ]
+let long_tests = [ ("wiegand_good", 3_420_000); ("wiegand_errors", 3_420_000); ("long_stable", 4_910_000); ("cec", 1_000_000); ("dali_long", 1_750_000) (* r4-fuzz2: the frame at Te 25000 *); ("modbus", 1_000_000) (* r4-fit: done at 976651 (19200 baud, t3.5 121874) *); ("modbus_start_bits", 1_200_000) (* r4-fit: two frames and a response timeout *) ]
 
 (* r4-lowerfix: the timing switches' tests (dsl/interp/test/t_lower.ml,
    named flag_...) compare pins strictly: every change within [strict_k]
@@ -99,7 +99,7 @@ let tolerances test prog =
   let tol = Trace.tolerances prog in
   if strict test then (
     let k = strict_k test in
-    fun _ -> { Trace.edge = k; gap = max_int; start = max k 4 })
+    fun _ -> { Trace.edge = k; gap = max_int; start = max k 4; stretch = None })
   else tol
 
 let max_cycles test =

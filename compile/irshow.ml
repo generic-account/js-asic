@@ -36,10 +36,11 @@ let timing = function
       sp "period %s%s%s" (time bit)
         (Option.fold ~none:"" ~some:(fun t -> " ~sample:" ^ time t) sample)
         (Option.fold ~none:"" ~some:(fun t -> " ~resync:" ^ time t) resync)
-  | Clocked { clock; sample; idle; t_low; t_high; t_hold; read } ->
-      sp "clocked %s %s idle %s low %s high %s hold %s%s" clock.pin_name (edge sample)
+  | Clocked { clock; sample; idle; t_low; t_high; t_hold; read; stretch } ->
+      sp "clocked %s %s idle %s low %s high %s hold %s%s%s" clock.pin_name (edge sample)
         (level idle) (time t_low) (time t_high) (time t_hold)
         (Option.fold ~none:"" ~some:(fun t -> " read " ^ time t) read)
+        (Option.fold ~none:"" ~some:(fun s -> Printf.sprintf " stretch %d" s) stretch)
   | Clocked_by { clock; sample; t_hold; min_period; preload; release_at_edge } ->
       sp "clocked_by %s %s hold %s min %s%s%s" clock.pin_name (edge sample) (time t_hold) (time min_period)
         (if preload then " preload" else "") (if release_at_edge then " release_at_edge" else "")

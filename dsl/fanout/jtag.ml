@@ -36,7 +36,10 @@ let%var last = bits 3 and last_bit = bits 1 and last_out = bits 1 and capture_ok
    sends (see [final_byte]), so the high phase is at least 5 cycles and
    TCK at most 7.5 MHz. *)
 let half = cycles_of ~min:(cycles 3) half_period
-let clock = Timing.clocked ~sample:Rise tck ~t_low:half ~t_high:(cycles_of ~min:(cycles 5) half_period) ~t_hold:(cycles 2)
+(* ~stretch (r4-fit): IEEE 1149.1 4.2.1 lets TCK stop indefinitely (the
+   test logic keeps its state), so the controller may hold TCK between
+   bits. The board accepts a phase up to 100 us *)
+let clock = Timing.clocked ~sample:Rise tck ~t_low:half ~t_high:(cycles_of ~min:(cycles 5) half_period) ~t_hold:(cycles 2) ~stretch:(us 100)
 let tap = line ~tx:tms ~idle:low clock
 let scan = line ~tx:tdi ~rx:tdo ~bit_order:Lsb_first clock
 

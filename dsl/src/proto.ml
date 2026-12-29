@@ -404,7 +404,7 @@ module Timing = struct
   (* A bit's first phase, before the read edge, and its second. *)
   let phases ~sample ~t_low ~t_high = if sample = Rise then (t_low, t_high) else (t_high, t_low)
 
-  let clocked ~sample ?idle ~t_low ~t_high ?(t_hold = Cycles 0) ?read clock =
+  let clocked ~sample ?idle ~t_low ~t_high ?(t_hold = Cycles 0) ?read ?stretch clock =
     at_least 2 "Timing.clocked ~t_low" t_low;
     at_least 2 "Timing.clocked ~t_high" t_high;
     single "Timing.clocked" clock;
@@ -443,7 +443,22 @@ module Timing = struct
           bits)
       read;
     let idle = Option.value idle ~default:(if sample = Fall then High else Low) in
-    Clocked { clock; sample; idle; t_low; t_high; t_hold; read }
+    (* r4-fit: ~stretch: a constant, at least each phase's longest *)
+    let stretch =
+      Option.map
+        (fun s ->
+          let s = constant "Timing.clocked ~stretch:" s in
+          List.iter
+            (fun (name, t) ->
+              match t with
+              | Cycles n when n > s -> err "Timing.clocked ~stretch:%d: shorter than ~%s (%d cycles)" s name n
+              | Cycles_of (_, Some (Cycles lo)) when lo > s -> err "Timing.clocked ~stretch:%d: shorter than ~%s's ~min (%d cycles)" s name lo
+              | _ -> ())
+            [ ("t_low", t_low); ("t_high", t_high) ];
+          s)
+        stretch
+    in
+    Clocked { clock; sample; idle; t_low; t_high; t_hold; read; stretch }
 
   (* The settle check: each phase is at least p/2 - 1 cycles, and tx must
      have changed on the pin within it: the change edge is seen 2 cycles

@@ -51,7 +51,10 @@ type edge = Rise | Fall | Both (* Both: a bit per clock edge *)
 type line_timing =
   | Period of { bit : time; sample : time option; resync : time option (* CAN's, by at most this *) }
   (* [read]: rx is read this long after the bit's first edge (None: at its sample edge) *)
-  | Clocked of { clock : pin; sample : edge; idle : level; t_low : time; t_high : time; t_hold : time; read : time option }
+  | Clocked of { clock : pin; sample : edge; idle : level; t_low : time; t_high : time; t_hold : time; read : time option; stretch : int option }
+  (* [stretch] (r4-fit): cycles; each phase of the clock lasts at least its
+     t_low / t_high and may last up to this when the engine is not ready
+     (proto.mli Timing.clocked ~stretch); None: exactly *)
   (* [preload]: a fresh send drives its first bit as it starts, to the first change edge; [release_at_edge]:
      tx driven in a transfer's last bit releases only at the next change edge *)
   | Clocked_by of { clock : pin; sample : edge; t_hold : time; min_period : time; preload : bool; release_at_edge : bool }

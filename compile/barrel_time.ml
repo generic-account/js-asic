@@ -115,7 +115,7 @@ let group_soft ~flush ?(flush_ops = []) ?(first = 16) evs =
   if !pb > 0 then out := word !pb (!pc + flush) (!po @ flush_ops) :: !out;
   List.rev !out
 
-type verdict = { ok : bool; pause : int; (* our clock: cycles paused *) why : string }
+type verdict = { ok : bool; pause : int; (* our clock: cycles paused *) pmax : int; (* r4-fit: the longest single pause *) why : string }
 
 (* where a transfer leaves its port and thread (our clock: absolute
    cycles of the simulation): the end of its last bit time, the start of
@@ -146,7 +146,7 @@ let simulate (x : L.xfer) (evs : fev list) k =
   let st = R.issue_start k in
   let a = Array.of_list evs in
   let n = Array.length a in
-  let t = ref 0 and s0 = ref None and pos = ref 0 and pause = ref 0 and bad = ref None and f_last = ref R.plain in
+  let t = ref 0 and s0 = ref None and pos = ref 0 and pause = ref 0 and pmax = ref 0 and bad = ref None and f_last = ref R.plain in
   let last_start = ref min_int and capq = ref [] in
   let pwhy = ref "" in
   (* the issue of the op before the newest (Ev_at: the ADDT before AT) *)
@@ -157,6 +157,7 @@ let simulate (x : L.xfer) (evs : fev list) k =
     if x.x_mode = L.Tours then (
       if !pwhy = "" then pwhy := what;
       pause := !pause + late;
+      pmax := max !pmax late;
       s0 := Option.map (fun s -> s + late) !s0)
     else if !bad = None then bad := Some what
   in
@@ -239,7 +240,7 @@ let simulate (x : L.xfer) (evs : fev list) k =
             wait_until (s + ((first + k - 1) * p) + x.x_sample + sync)))
     a;
   let fin = { t_end = Option.map (fun s -> s + (!pos * p)) !s0; last_start = !last_start; t_last = !t; f_last = !f_last } in
-  ((match !bad with Some why -> { ok = false; pause = !pause; why } | None -> { ok = true; pause = !pause; why = !pwhy }), fin)
+  ((match !bad with Some why -> { ok = false; pause = !pause; pmax = !pmax; why } | None -> { ok = true; pause = !pause; pmax = !pmax; why = !pwhy }), fin)
 
 (* A transfer's ops up to its first item, and that item's event: the
    events before it (setup, a bit subroutine's call), a loop's first
@@ -471,7 +472,7 @@ let analyse (x : L.xfer) =
       | None -> v
       | Some (late, x0) ->
           let why = Printf.sprintf "its first item after %s's last is %d cycles late" (if x0 == x then "its own" else x0.x_name) late in
-          if x.x_mode = L.Tours then { v with pause = v.pause + late; why = (if v.why = "" then why else v.why) }
+          if x.x_mode = L.Tours then { v with pause = v.pause + late; pmax = max v.pmax late; why = (if v.why = "" then why else v.why) }
           else { v with ok = false; why = (if v.ok then why else v.why) }
     in
     (* r3-b2 *)
@@ -482,7 +483,7 @@ let analyse (x : L.xfer) =
     in
     (* /r3-b2 *)
     let st = List.for_all (fun (ops, b) -> b = 0 || R.pass_cycles k ops <= b * max 1 x.x_p) steady in
-    (v.ok && st && v.pause = 0, v)
+    (v.ok && st && R.pause_ok ~allow:x.x_stretch ~pause:v.pause ~pmax:v.pmax, v)
   in
   let rec first ?alone k = if k > 8 then None else if fst (fits ?alone k) then Some k else first ?alone (k + 1) in
   let _, v1 = fits 1 in

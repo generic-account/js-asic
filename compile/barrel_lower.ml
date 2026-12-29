@@ -99,6 +99,7 @@ type xfer = {
   mutable x_armed : int option; (* r3-a: a receive whose RX item (this size) its machine keeps armed: no item before its first IN *)
   mutable x_wake : int option; (* r3-b2: after a wait for its pin's edge: the cycles its first item has (Barrel_model.wake_budget) *)
   mutable x_soft_first : int; (* r4-slots: a soft writer's first word after each start or partial flush (soft_prime), else 16 *)
+  x_stretch : int; (* r4-fit: the cycles a pause may add to a phase (Barrel_model.stretch_allow); 0: exact *)
 }
 
 (* where a gap starts: a transfer's last event, or a machine state's entry *)
@@ -5561,7 +5562,7 @@ let line_conf st (l : line) ~recv ~chars ~readback =
           | None -> unsupported "a bit phase over %d x 256 cycles" Rm.phase_max
       in
       ({ mode = base lor es lor rsy; pa; pb; ext = rnet @ tick }, None)
-  | Clocked { clock; sample; idle = cidle; t_low; t_high; t_hold; read } ->
+  | Clocked { clock; sample; idle = cidle; t_low; t_high; t_hold; read; stretch = _ } ->
       let tl = time_min t_low and th = time_min t_high + od_rise clock in
       let idle_ph, act_ph = if cidle = High then (th, tl) else (tl, th) in
       (* the leading edge leaves the idle level *)
@@ -6435,7 +6436,7 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
     | None ->
         st.acc <- [];
         let x =
-          { x_name = name; x_mode = mode; x_p = p; x_sample = sample; x_recv = recv; x_trace = []; x_flush = []; x_port = -1; x_tail = 0; x_from = []; x_in = List.map (fun (s, g) -> (s, List.rev g)) st.pend; x_armed = None (* r3-a *); x_wake = None (* r3-b2 *); x_soft_first = 16 }
+          { x_name = name; x_mode = mode; x_p = p; x_sample = sample; x_recv = recv; x_trace = []; x_flush = []; x_port = -1; x_tail = 0; x_from = []; x_in = List.map (fun (s, g) -> (s, List.rev g)) st.pend; x_armed = None (* r3-a *); x_wake = None (* r3-b2 *); x_soft_first = 16; x_stretch = Rm.stretch_allow line }
         in
         (* r3-b2: configured before the wait for its edge *)
         (match !wake_next with Some d when recv -> x.x_wake <- Some d | _ -> ());

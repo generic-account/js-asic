@@ -36,6 +36,22 @@ open Ir
 
 let chunks w = (w + 15) / 16
 let rec tmin = function Cycles n -> Some n | Cycles_of (_, b) -> Option.bind b tmin
+
+(* r4-fit: a clock we drive with ~stretch (proto.mli Timing.clocked): the
+   cycles one pause may add to a phase, its longest nominal (a run-time
+   phase's ~min) up to the stretch; 0: exact (any pause is a miss). The
+   checker's and the compiler's timing (compile/barrel_time.ml) both read
+   this one *)
+let stretch_allow (l : line) =
+  match l.timing with
+  | Clocked { stretch = Some s; t_low; t_high; _ } ->
+      let ph t = Option.value (tmin t) ~default:0 in
+      max 0 (s - max (ph t_low) (ph t_high))
+  | _ -> 0
+
+(* a transfer's pauses (their sum, the longest one) are within its line's
+   stretch: none, or each at most [allow] *)
+let pause_ok ~allow ~pause ~pmax = pause = 0 || (allow > 0 && pmax <= allow)
 let members (p : pin) = match p.kind with Lanes l -> l | _ -> [ p ]
 let sum f l = List.fold_left (fun s x -> s + f x) 0 l
 
@@ -2666,6 +2682,7 @@ let group_soft ~flush evs =
 type verdict = {
   ok : bool;
   pause : int; (* our clock: cycles paused *)
+  pmax : int; (* r4-fit: the longest single pause *)
   why : string; (* the first miss *)
   slack : int; (* the tightest check's slack, cycles (negative: missed) *)
   tight : string; (* what that check is *)
@@ -2704,7 +2721,7 @@ let sim_tport (x : xfer) (evs : fev list) g =
   (* our clock: the data port drives it (clock-out, every driving class):
      no clock port item per word *)
   let clock = 0 in
-  let t = ref 0 and s0 = ref None and pos = ref 0 and pause = ref 0 and bad = ref None in
+  let t = ref 0 and s0 = ref None and pos = ref 0 and pause = ref 0 and pmax = ref 0 and bad = ref None in
   let slack = ref max_int and tight = ref "" and decision = ref None in
   let last_start = ref min_int in (* the start of the item written last *)
   let prev_in = ref None in (* Some 0: after this side's bits; Some b: after b-bit receive words *)
@@ -2715,6 +2732,7 @@ let sim_tport (x : xfer) (evs : fev list) g =
   let miss what late =
     if x.mode = Tours then (
       pause := !pause + late;
+      pmax := max !pmax late;
       s0 := Option.map (fun s -> s + late) !s0)
     else if !bad = None then bad := Some what
   in
@@ -2823,10 +2841,10 @@ let sim_tport (x : xfer) (evs : fev list) g =
     a;
   (* a send of fewer than 16 bits that never started: nothing is late *)
   match !bad with
-  | Some why -> { ok = false; pause = !pause; why; slack = !slack; tight = !tight; decision = !decision; fin = (None, 0, 0) }
+  | Some why -> { ok = false; pause = !pause; pmax = !pmax; why; slack = !slack; tight = !tight; decision = !decision; fin = (None, 0, 0) }
   | None ->
       let fin = (Option.map (fun s -> s + (!pos * p)) !s0, !last_start, !t) in
-      { ok = true; pause = !pause; why = ""; slack = !slack; tight = !tight; decision = !decision; fin }
+      { ok = true; pause = !pause; pmax = !pmax; why = ""; slack = !slack; tight = !tight; decision = !decision; fin }
 
 let simulate x evs g = sim_tport x evs g
 
@@ -2931,7 +2949,7 @@ let fits x evs steady k =
     | None -> v
     | Some late ->
         let what = "the first item after the transfer before on its port" in
-        if x.mode = Tours && late < max_int then { v with pause = v.pause + late; why = (if v.why = "" then what ^ " (a pause)" else v.why) }
+        if x.mode = Tours && late < max_int then { v with pause = v.pause + late; pmax = max v.pmax late; why = (if v.why = "" then what ^ " (a pause)" else v.why) }
         else { v with ok = false; why = (if v.ok then Printf.sprintf "%s is %s late" what (if late = max_int then "(that one misses)" else string_of_int late ^ " cycles") else v.why); slack = min v.slack (if late = max_int then min_int else -late); tight = (if -late < v.slack then what else v.tight) }
   in
   (* r3-b2: after the wait for its edge: 1 + the cycles to its first item's write + the pipe *)
@@ -2946,7 +2964,7 @@ let fits x evs steady k =
   (* /r3-b2 *)
   let p = max 1 (Option.value x.p ~default:1) in
   let bad_loop = List.find_opt (fun (c, b) -> b > 0 && c * g > b * p) steady in
-  (v.ok && bad_loop = None && v.pause = 0, v, bad_loop)
+  (v.ok && bad_loop = None && pause_ok ~allow:(stretch_allow x.x_line) ~pause:v.pause ~pmax:v.pmax, v, bad_loop)
 
 (* the line at a longer bit time [p'] (the read point scaled with it) *)
 let slower (x : xfer) p' =

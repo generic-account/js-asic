@@ -20,7 +20,7 @@ let tr ?(timed = true) evs =
   x
 
 (* a UART-like line on uo0 (pin 8): bit time 20 *)
-let tol _ = { T.edge = 2; gap = 60; start = 64 }
+let tol _ = { T.edge = 2; gap = 60; start = 64; stretch = None }
 let frame at = [ pin at 8 false; pin (at + 20) 8 true; pin (at + 60) 8 false; pin (at + 80) 8 true ]
 let same a b = T.compare ~tol (tr a) (tr b) = None
 

@@ -42,7 +42,11 @@ let%pin cmd = inout (* pulled up on the board *)
 let%pin dat0 = input (* reads only; writing blocks would make it inout *)
 
 let%param clk_half = bits 9
-let sd_timing = Timing.clocked ~sample:Rise clk ~t_low:(cycles_of ~min:(cycles 8) clk_half) ~t_high:(cycles_of ~min:(cycles 8) clk_half) ~t_hold:(cycles 1)
+(* ~stretch (r4-fit): the SD Physical Layer spec runs CLK from 0 Hz
+   (identification up to 400 kHz, then up to 25 MHz) and lets the host
+   stop it (e.g. to hold off a block it cannot take). The board accepts a
+   phase up to 100 us *)
+let sd_timing = Timing.clocked ~sample:Rise clk ~t_low:(cycles_of ~min:(cycles 8) clk_half) ~t_high:(cycles_of ~min:(cycles 8) clk_half) ~t_hold:(cycles 1) ~stretch:(us 100)
 let sd_cmd = line ~tx:cmd ~rx:cmd sd_timing
 let sd_dat = line ~rx:dat0 sd_timing
 

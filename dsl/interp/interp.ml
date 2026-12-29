@@ -833,7 +833,7 @@ let period_bit xf ~send ~read ~start =
 let clocked_bit xf ~send ~read =
   let g = xf.g and e = xf.e in
   match xf.line.timing with
-  | Clocked { clock; sample = Both; t_hold; idle; t_low; t_high; read = rd } ->
+  | Clocked { clock; sample = Both; t_hold; idle; t_low; t_high; read = rd; stretch = _ (* r4-fit: the reference runs each phase at its nominal length *) } ->
       (* a bit a phase, from the edge that starts it *)
       let h = cycles e t_hold in
       take_line e clock idle;

@@ -398,7 +398,7 @@ module Timing : sig
       [period ~sample:(ns 1500) ~resync:(ns 100) (us 2)]. *)
 
   val clocked :
-    sample:edge -> ?idle:[< `Low | `High ] level -> t_low:time -> t_high:time -> ?t_hold:time -> ?read:time -> [> `Low ] pin -> timing
+    sample:edge -> ?idle:[< `Low | `High ] level -> t_low:time -> t_high:time -> ?t_hold:time -> ?read:time -> ?stretch:time -> [> `Low ] pin -> timing
   (** [t_hold] defaults to 0, and is a constant, less than the first
       phase's shortest (a run-time one's [~min]; on [Both], each phase's)
       and 2^[Limits.hold_bits]. [~read:t] (a constant): rx is read where the
@@ -408,7 +408,20 @@ module Timing : sig
       a strobe-high read window). The work after a bit read so starts at
       the later of that and the sample edge. On [Both], [t] is from the
       phase's edge, and [3 + t] is at most the shortest phase. Not
-      [Both] on an open-drain clock. *)
+      [Both] on an open-drain clock.
+
+      [~stretch:m] (a constant, at least each phase's length; r4-fit, the
+      owner's option C): the clock may stretch. Each phase lasts at least
+      its [t_low] / [t_high] and at most [m]: a phase is held longer only
+      while the engine is not ready with the next bit (the clock waits;
+      data and the sample edge move with it). Use it where the protocol
+      allows a slower or stopped clock (JTAG TCK, SPI SCK, MDC, SD CLK)
+      and give the spec's limit, or the limit the board accepts. The
+      interpreter (the reference) is always ready, so it runs each phase
+      at its nominal length; a chip conforms when each phase is in
+      [nominal, m]. Without [~stretch] the clock is exact: a phase the
+      engine cannot keep is a miss (the barrel checker: the transfer does
+      not fit at that slot count). *)
 
   val clocked_by :
     ?t_hold:time -> ?preload:bool -> ?release_at_edge:bool -> min_period:time -> sample:edge -> [> `Read ] pin -> timing
