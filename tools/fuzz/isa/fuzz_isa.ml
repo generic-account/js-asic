@@ -42,7 +42,10 @@ let tx_port t = if t < 7 then 8 + t else 0
 let rx_port t = if t < 5 then 15 + t else t (* ui0..4, uio5..7 *)
 let page_of t = 4 * t
 let region t = (64 * t, 64)
-let prog_base t = 256 * t
+(* the program SRAM is Bchip.prog_words (1024) words: 128 per thread *)
+let prog_words = Bchip.prog_words
+let prog_per = prog_words / 8
+let prog_base t = prog_per * t
 let ring_base c = 512 + (64 * c)
 
 (* the bench: ui[4:0] and uio[7:5] constants *)
@@ -78,7 +81,7 @@ let assemble (tp : thread_prog) =
   let _ = List.fold_left (fun a it -> match it with Lbl s -> Hashtbl.replace tbl s a; a | _ -> a + 1) org items in
   let look s = match Hashtbl.find_opt tbl s with Some a -> a | None -> failwith ("label " ^ s) in
   let words = List.filter_map (function Lbl _ -> None | Op f -> Some (B.encode_a (f look)) | Raw w -> Some w | Noisy (n, o) -> Some (B.encode_a o lxor n)) items in
-  if List.length words > 256 then failwith "thread program too long";
+  if List.length words > prog_per then failwith "thread program too long";
   words
 
 (* ------------------------------------------------------------------ *)
@@ -153,7 +156,7 @@ let step w th =
       s.pc <- tg;
       true
   | None -> (
-      let word = w.prog_mem.(s.pc land 2047) in
+      let word = w.prog_mem.(s.pc land (prog_words - 1)) in
       if !trace then Printf.printf "ref t%d %03x %s\n" th.t s.pc (match B.decode_a word with o -> B.show o | exception _ -> "undef");
       match B.decode_a word with
       | exception Invalid_argument _ -> th.st <- Failed B.fail_undef; true
@@ -294,7 +297,7 @@ type result = {
 
 let reference (p : prog) words_of =
   let w =
-    { prog_mem = Array.make 2048 0; mem = Array.make 1024 0; q = Array.init 8 (fun _ -> Queue.create ()); csize = Array.map (fun c -> c.size) p.chans;
+    { prog_mem = Array.make prog_words 0; mem = Array.make 1024 0; q = Array.init 8 (fun _ -> Queue.create ()); csize = Array.map (fun c -> c.size) p.chans;
       cmds = Array.init 20 (fun _ -> ref []); res = Array.init 32 (fun _ -> Queue.create ()); bench = p.bench }
   in
   List.iter (fun (a, v) -> w.mem.(a) <- v) p.init_mem;
@@ -713,7 +716,7 @@ let gen_thread rng t ~produce ~consume ~pre =
         op g (B.Pcfg { p = rx; reg = 2; sub = 0; b = I (rint rng 1 8) });
         op g (B.Alu { f = CMP; rd = 0; ra = 0; b = R 0; aux = 0 }) ]
   in
-  let n = rint rng 3 30 in
+  let n = rint rng 3 20 in
   let nsubs = Random.State.int rng 3 in
   let units = List.init n (fun i -> unit_ g i n nsubs) in
   let term =
