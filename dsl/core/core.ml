@@ -89,7 +89,8 @@
    - a Rate phase or Seg length is exact up to 4095 cycles, or a
      multiple of 16 up to 65520, or of 256 up to 1048320 (the port's
      tick); others are refused, not rounded;
-   - a coder starts each item from idle with the line's level as read;
+   - a coder starts each item from idle with its line's idle level
+     (coder.idle; Released is High, the pull-up), as tport 4 does;
    - blocks fall through to the next; in one cycle a Wait's event wins
      over its deadline; port flags clear only by Abort;
    - open: a word ended by [until] deposits its bits so far (top
