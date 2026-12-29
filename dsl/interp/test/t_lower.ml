@@ -369,11 +369,12 @@ let two_placements () =
    | LEAD_READY      | flag_lead            | pass      | pass: no AT reached    |
    | SELF_ARM        | flag_self_arm        | pass      | pass: not told apart   |
    | CLR_INLINE      | flag_stable_start    | fail -13  | fail -13: no CALL here |
-   Open (no switch): flag_hold_after_frame (a hold after a send counts
-   from its ADDT, issued as the frame's last item is queued: 150 cycles
-   early after a 200-cycle frame) and flag_stable_start (a stable from a
-   transaction's start fires 13 cycles early) fail; they stay as the
-   defects' tests. *)
+   Defects with no switch: flag_hold_after_frame (a hold after a send
+   counted from its ADDT, issued as the frame's last item is queued: 150
+   cycles early after a 200-cycle frame) passes since r4-h3e1 (the hold
+   waits for the send's port); flag_stable_start (a stable from a
+   transaction's start: its end 13 cycles early in the RTL; after the
+   dsl-v4 959c875 merge 11 late) still fails and stays as the defect's test. *)
 
 (* Seven copies on the seven uo pins: the image's 8 slots are one each
    (one spare: the first gets 2), where a hold's ops cost the most (8
