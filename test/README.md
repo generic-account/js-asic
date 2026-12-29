@@ -1,12 +1,12 @@
-# Sample testbench for a Tiny Tapeout project
+# The TT test of the barrel chip
 
-This is a sample testbench for a Tiny Tapeout project. It uses [cocotb](https://docs.cocotb.org/en/stable/) to drive the DUT and check the outputs.
-See below to get started or for more information, check the [website](https://tinytapeout.com/hdl/testing/).
-
-## Setting up
-
-1. Edit [Makefile](Makefile) and modify `PROJECT_SOURCES` to point to your Verilog files.
-2. Edit [tb.v](tb.v) and replace `tt_um_example` with your module name.
+[test.py](test.py) ([cocotb](https://docs.cocotb.org/en/stable/)) runs the
+script [tt.txt](tt.txt): the host loads a demo image over the host SPI
+(`hw/src/bhost.ml`: the chip ID check, the load, the boot, the starts, go),
+then benches on the pins check a UART transmitter and receiver and an SPI
+target. `tt.txt` is generated (`e2e/tt/tt_script.ml`; `make gen` for the
+default package, `make tt PKG=X` for package X): do not edit it. The SRAM
+and cell models come from the IHP PDK: set `PDK_ROOT`.
 
 ## How to run
 
@@ -16,7 +16,7 @@ To run the RTL simulation:
 make -B
 ```
 
-To run gatelevel simulation, first harden your project and copy `../runs/wokwi/results/final/verilog/gl/{your_module_name}.v` to `gate_level_netlist.v`.
+To run gatelevel simulation, first harden your project and copy `../runs/wokwi/results/final/verilog/gl/{your_module_name}.v` to `gate_level_netlist.v` (or `make tt-gl` at the top: a yosys netlist).
 
 Then run:
 

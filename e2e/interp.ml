@@ -10,11 +10,33 @@
    its nets stay the interpreter's (the bench resolves nets from the
    interpreter's outputs), so the RTL sees the reference world, open loop.
 
-   Both sides record a trace (dsl/src/trace.ml): the interpreter's pins and
-   host calls, the RTL's pins, host results and late-port faults. At exit
-   (or E2E_MAX_CYCLES RTL cycles, default 400000) the RTL's host finishes
-   its queue, each side's final status of every instance is taken, and the
-   traces are compared with the program's tolerances (Trace.tolerances).
+   The reference the RTL is compared with is closed-loop (r4-e2e-start): a
+   second interpreter of the program per RTL chip, stepped with the RTL,
+   cycle for cycle from the RTL's cycle 0, on the levels the RTL gets, and
+   given each host call at the cycle the RTL's host completed it (the
+   chip took it: its last SPI frame's end; Rtl.on_host). So a later start,
+   push or pop is made on both sides in the same cycle, and the RTL's SPI
+   latency is not a timing difference. The chip's own start latency is
+   still checked: the first change on a started instance's pins after a
+   later start is within [-edge, bound] of the reference's (Trace.compare,
+   [late]), bound = the ready-cycle model's (Barrel_image.ready_cycles)
+   from the entry at the worst slot phase, plus [latch_slack]; each chip's
+   line reports the largest excess per instance. A start or param write
+   the reference refuses (busy) waits there until idle (as the RTL host
+   waits, Rtl.when_idle); a pop the RTL made is the reference's next value
+   within [pop_slack] cycles; a pop the RTL gave up takes the reference's
+   value if it has one then (the RTL then lacks it: a divergence).
+
+   Both sides record a trace (dsl/src/trace.ml): the closed-loop
+   reference's pins and host calls, the RTL's pins, host results and
+   late-port faults. At exit (or E2E_MAX_CYCLES RTL cycles, default
+   400000) the RTL's host finishes its queue, each side's final status of
+   every instance is taken, both run [tail] cycles more, and the traces
+   are compared with the program's tolerances (Trace.tolerances) up to the
+   last cycle less [tail] (Trace.compare's [cut]). Where the bench's own
+   interpreter (open loop) and the closed-loop reference differ in host
+   values, the line says so ("open-loop ref differs"): the bench's
+   stimulus, timed for the open-loop reference, met the RTL elsewhere.
    The result per chip is printed and, with E2E_OUT=file, appended there as
    "e2e <test> <program> <PASS|FAIL|SKIP> <detail>". E2E_TRACES=dir writes
    both traces of each chip; E2E_IMAGES=dir each program's image (.img) and its disassembly (.dis). *)
@@ -38,6 +60,14 @@ type t = {
   irec : Trace.pins;
   mutable stopped : string list;
   mutable limit_hit : bool;
+  (* r4-e2e-start: the closed-loop reference *)
+  c : R.t;
+  ctrace : Trace.t;
+  crec : Trace.pins;
+  cwait : (string * (unit -> unit)) Queue.t; (* calls waiting for an instance to be idle *)
+  cpops : (string * string * int) Queue.t; (* pops the RTL made: instance, FIFO, the last cycle *)
+  widths : (string * string, int) Hashtbl.t; (* a param's or FIFO's width, from the bench's calls *)
+  mutable cnote : string; (* a call the reference refused *)
 }
 
 let current_test = ref "-"
@@ -109,13 +139,110 @@ let pins = R.pins
 let index = R.index
 let resolve = R.resolve
 
+(* A pop's slack on the RTL: the comparator's start tolerance of the
+   program's pins, the largest (>= 64): the RTL may make a value that much
+   later than the reference and still pass on its pins. A pop that finds the
+   RTL's FIFO empty is retried until its RTL cycle is the reference's pop
+   cycle plus this slack (docs/flow.md section 3); after it, the value is
+   not there (a missing pop: the comparator fails it). *)
+let pop_slack (prog : Ir.program) =
+  let tol = Trace.tolerances prog in
+  List.fold_left (fun acc p -> max acc (tol p).Trace.start) 64 (List.init R.pins Fun.id)
+
+(* ---------------- The closed-loop reference ---------------- *)
+
+let hex b = Printf.sprintf "%x" (B.to_int b)
+let show_status = function Idle -> "idle" | Busy -> "busy" | Done -> "done" | Failed k -> Printf.sprintf "failed %d" k | Stopped -> "stopped"
+
+(* the cycles between the chip's taking a start (its frame's end) and the
+   thread's first issue that the ready walk does not count (the host
+   block's write to the thread's PC) *)
+let latch_slack = 4
+
+(* each instance's pins (the IR's indexes; a lanes pin's lanes too) *)
+let inst_pins (inst : Ir.instance) =
+  List.concat_map
+    (fun ((p : Ir.pin), ph) ->
+      let i = R.index ph in
+      match p.kind with Lanes l -> i :: List.mapi (fun k _ -> i + k + 1) l | _ -> [ i ])
+    inst.pins
+
+(* a later start of [inst]'s [tr]: its pins and the bound on its latency:
+   the ready walk from the entry (no pre-run after go) at the worst slot
+   phase (the table's last entry first) *)
+let late (prog : Ir.program) (img : Js_asic.Bhost.image) =
+  let ops = lazy (Array.map (fun w -> try Js_asic.Bisa.decode_a w with _ -> Js_asic.Bisa.Nop) img.prog) in
+  fun inst tr ->
+    match (List.find_opt (fun (i : Ir.instance) -> i.i_name = inst) prog.instances, Js_asic.Bhost.thread img inst) with
+    | Some i, Some th -> (
+        match List.assoc_opt tr th.entries with
+        | Some pc -> Some { Trace.l_pins = inst_pins i; bound = Jscompile.Barrel_image.ready_cycles ~first:7 (Lazy.force ops) pc th.t_slots + latch_slack }
+        | None -> None)
+    | _ -> None
+
+let crecord t now op inst name value = Trace.add t.ctrace (Host { t = now; op; inst; name; value })
+
+(* a call that needs the instance idle: now, or once it is *)
+let cwhen_idle t inst f = if Queue.is_empty t.cwait && R.status t.c inst <> Busy then f () else Queue.add (inst, f) t.cwait
+
+let crefuse t what e = if t.cnote = "" then t.cnote <- Printf.sprintf "the closed-loop reference refused %s: %s" what (Printexc.to_string e)
+
+let cbits t inst name v = B.of_int ~width:(Option.value ~default:62 (Hashtbl.find_opt t.widths (inst, name))) (int_of_string ("0x" ^ v))
+
+(* the pops waiting, in order; each tried once a cycle until its last *)
+let cpops_run t now =
+  let rec go () =
+    match Queue.peek_opt t.cpops with
+    | None -> ()
+    | Some (inst, name, last) -> (
+        match R.pop t.c inst name with
+        | Some x -> ignore (Queue.take t.cpops); crecord t now "pop" inst name (hex x); go ()
+        | None -> if now >= last then (ignore (Queue.take t.cpops); go ()))
+  in
+  go ()
+
+let on_host t r op inst name v =
+  let now = Rtl.now r in
+  match (op, v) with
+  | "start", _ -> cwhen_idle t inst (fun () -> (try R.start t.c inst name with e -> crefuse t "a start" e); crecord t (Rtl.now r) "start" inst name "-")
+  | "stop", _ -> R.stop t.c inst; crecord t now "stop" inst "-" "-"
+  | "write", Some v -> cwhen_idle t inst (fun () -> (try R.write t.c inst name (cbits t inst name v) with e -> crefuse t "a write" e); crecord t (Rtl.now r) "write" inst name v)
+  | "push", Some v -> if R.push t.c inst name (cbits t inst name v) then crecord t now "push" inst name v else crefuse t "a push" (Failure "full")
+  | "read", _ -> crecord t now "read" inst name (hex (R.read t.c inst name))
+  | "pop", Some _ -> Queue.add (inst, name, now + pop_slack t.prog) t.cpops; cpops_run t now
+  | "pop", None -> Queue.add (inst, name, now) t.cpops; cpops_run t now
+  | "status", _ -> crecord t now "status" inst "-" (show_status (R.status t.c inst))
+  | _ -> ()
+
+let on_cycle t n levels =
+  if R.cycle t.c <> n then failwith (Printf.sprintf "e2e: the closed-loop reference at %d, the RTL at %d" (R.cycle t.c) n);
+  (* the calls waiting for idle, in order *)
+  let rec idle () =
+    match Queue.peek_opt t.cwait with
+    | Some (inst, f) when R.status t.c inst <> Busy -> ignore (Queue.take t.cwait); f (); idle ()
+    | _ -> ()
+  in
+  idle ();
+  cpops_run t n;
+  Trace.sample t.crec n (Array.map (fun (o : out) -> (o.enable && o.value, o.enable)) (R.outputs t.c));
+  ignore (R.step t.c levels)
+
 let create (prog : Ir.program) =
   let i = R.create prog in
   let itrace = Trace.create () in
-  let t = { i; rtl = None; prog; test = !current_test; note = ""; itrace; irec = Trace.pins itrace; stopped = []; limit_hit = false } in
+  let ctrace = Trace.create () in
+  let t =
+    { i; rtl = None; prog; test = !current_test; note = ""; itrace; irec = Trace.pins itrace; stopped = []; limit_hit = false;
+      c = R.create prog; ctrace; crec = Trace.pins ctrace; cwait = Queue.create (); cpops = Queue.create (); widths = Hashtbl.create 8; cnote = "" }
+  in
   (match image prog with
   | Ok img -> (
-      try t.rtl <- Some (Rtl.create img) with e -> t.note <- "RTL not built: " ^ Printexc.to_string e)
+      try
+        let r = Rtl.create img in
+        r.on_cycle <- on_cycle t;
+        r.on_host <- on_host t r;
+        t.rtl <- Some r
+      with e -> t.note <- "RTL not built: " ^ Printexc.to_string e)
   | Error m -> t.note <- m);
   chips := t :: !chips;
   t
@@ -130,7 +257,6 @@ let on_rtl t f =
   | Some r -> ( try f r with e -> t.note <- "RTL host: " ^ Printexc.to_string e; t.rtl <- None)
 
 let host t op inst name value = Trace.add t.itrace (Host { t = R.cycle t.i; op; inst; name; value })
-let hex b = Printf.sprintf "%x" (B.to_int b)
 
 let step t (levels : bool array) =
   let n = R.cycle t.i in
@@ -160,13 +286,12 @@ let stop t inst =
   host t "stop" inst "-" "-";
   on_rtl t (fun r -> Rtl.stop r inst)
 
-let show_status = function Idle -> "idle" | Busy -> "busy" | Done -> "done" | Failed k -> Printf.sprintf "failed %d" k | Stopped -> "stopped"
-
 (* time-dependent: only the final status is compared (at exit) *)
 let status t inst = R.status t.i inst
 
 let write t inst name v =
   R.write t.i inst name v;
+  Hashtbl.replace t.widths (inst, name) (B.width v);
   host t "write" inst name (hex v);
   on_rtl t (fun r -> Rtl.write r inst name (B.to_int v))
 
@@ -178,20 +303,11 @@ let read t inst name =
 
 let push t inst name v =
   let ok = R.push t.i inst name v in
+  Hashtbl.replace t.widths (inst, name) (B.width v);
   if ok then (
     host t "push" inst name (hex v);
     on_rtl t (fun r -> Rtl.push r inst name (B.to_int v)));
   ok
-
-(* A pop's slack on the RTL: the comparator's start tolerance of the
-   program's pins, the largest (>= 64): the RTL may make a value that much
-   later than the reference and still pass on its pins. A pop that finds the
-   RTL's FIFO empty is retried until its RTL cycle is the reference's pop
-   cycle plus this slack (docs/flow.md section 3); after it, the value is
-   not there (a missing pop: the comparator fails it). *)
-let pop_slack (prog : Ir.program) =
-  let tol = Trace.tolerances prog in
-  List.fold_left (fun acc p -> max acc (tol p).Trace.start) 64 (List.init R.pins Fun.id)
 
 let pop t inst name =
   let v = R.pop t.i inst name in
@@ -235,32 +351,66 @@ let result t =
       match finish () with
       | exception e -> ("FAIL", "RTL host: " ^ Printexc.to_string e)
       | () -> (
-          (* past the RTL's limit only what both reached is compared *)
-          let cut = if t.limit_hit then Some (max_cycles t.test) else None in
-          let trim (tr : Trace.t) =
-            match cut with
-            | None -> tr
-            | Some c -> { tr with rev = List.filter (function Trace.Pin { t; _ } -> t < c | _ -> true) tr.rev }
-          in
-          let want = trim t.itrace and got = trim r.trace in
+          (* both run [tail] cycles more (the RTL's lag at the end), the
+             reference's pins compared up to the last cycle less it *)
+          let tail = pop_slack t.prog in
+          for _ = 1 to tail do
+            ignore (Rtl.cycle r)
+          done;
+          let cut = Rtl.now r - tail in
+          let want = t.ctrace and got = r.trace in
           (match Sys.getenv_opt "E2E_TRACES" with
           | Some dir ->
               let f s = Filename.concat dir (Printf.sprintf "%s.%s.%s.trace" t.test t.prog.prog_name s) in
               Out_channel.with_open_text (f "interp") (fun oc -> output_string oc (Trace.to_string want));
+              Out_channel.with_open_text (f "open") (fun oc -> output_string oc (Trace.to_string t.itrace));
               Out_channel.with_open_text (f "rtl") (fun oc -> output_string oc (Trace.to_string got))
           | None -> ());
-          match Trace.compare ~tol:(tolerances t.test t.prog) want got with
-          | None ->
+          let div, lats = Trace.compare_report ~tol:(tolerances t.test t.prog) ~late:(late t.prog r.img) ~cut want got in
+          (* the start latency per instance: the largest excess over the
+             reference's of a start's first change (its earliest pin) *)
+          let per_start = Hashtbl.create 8 in
+          List.iter
+            (fun (l : Trace.latency) ->
+              let k = (l.inst, l.s_at) in
+              match Hashtbl.find_opt per_start k with Some (l' : Trace.latency) when l'.ref_lat <= l.ref_lat -> () | _ -> Hashtbl.replace per_start k l)
+            lats;
+          let per_inst = Hashtbl.create 4 in
+          Hashtbl.iter
+            (fun _ (l : Trace.latency) ->
+              let n, mx, b = Option.value ~default:(0, min_int, l.lbound) (Hashtbl.find_opt per_inst l.inst) in
+              Hashtbl.replace per_inst l.inst (n + 1, max mx (l.rtl_lat - l.ref_lat), b))
+            per_start;
+          let latency =
+            Hashtbl.fold (fun inst (n, mx, b) acc -> Printf.sprintf "%s %d starts excess max %d/%d" inst n mx b :: acc) per_inst []
+            |> List.sort compare |> String.concat ", "
+          in
+          let latency = if latency = "" then "" else "; later-start latency: " ^ latency in
+          (* the bench's own (open-loop) interpreter against the closed-loop
+             reference: host values only *)
+          let hosts (tr : Trace.t) = { Trace.timed = false; rev = List.filter (function Trace.Host _ -> true | _ -> false) tr.rev } in
+          let drift = Trace.compare (hosts t.itrace) (hosts want) in
+          (* the RTL cut at its cap before the bench's end: the closed-loop
+             reference stops with it, so the bench's results after the cut
+             are not checked; where its host values differ from the
+             bench's interpreter's the run fails (not reached) *)
+          let capped = match drift with Some d when t.limit_hit -> Printf.sprintf "the RTL cut at %d (E2E_MAX_CYCLES, long_tests) before the bench's results: open-loop ref %s" (max_cycles t.test) (Trace.show_div d) | _ -> "" in
+          let cnote = String.concat "; " (List.filter (( <> ) "") [ t.cnote; capped ]) in
+          let drift = match drift with Some d when capped = "" -> "; open-loop ref differs: " ^ Trace.show_div d | _ -> "" in
+          let note = if cnote = "" then "" else "; " ^ cnote in
+          match div with
+          | None when cnote = "" ->
               ( "PASS",
-                Printf.sprintf "%d cycles%s, %d pin changes" (R.cycle t.i) (if t.limit_hit then Printf.sprintf " (RTL to %d)" (max_cycles t.test) else "")
-                  (List.length (List.filter (function Trace.Pin _ -> true | _ -> false) (Trace.events got))) )
+                Printf.sprintf "%d cycles%s, %d pin changes%s%s" (R.cycle t.i) (if t.limit_hit then Printf.sprintf " (RTL to %d)" (max_cycles t.test) else "")
+                  (List.length (List.filter (function Trace.Pin _ -> true | _ -> false) (Trace.events got))) latency drift )
+          | None -> ("FAIL", cnote ^ latency)
           | Some d ->
               let n f = List.length (List.filter f (Trace.events got)) in
               ( "FAIL",
-                Printf.sprintf "%s [RTL: %d pin changes, %d host results, %d faults]" (Trace.show_div d)
+                Printf.sprintf "%s [RTL: %d pin changes, %d host results, %d faults]%s%s%s" (Trace.show_div d)
                   (n (function Trace.Pin _ -> true | _ -> false))
                   (n (function Trace.Host _ -> true | _ -> false))
-                  (n (function Trace.Fault _ -> true | _ -> false)) )))
+                  (n (function Trace.Fault _ -> true | _ -> false)) note latency drift )))
 
 let () =
   at_exit (fun () ->

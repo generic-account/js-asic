@@ -493,3 +493,52 @@ let words16 bytes =
 
 (* SPI bits of a frame (Host_spi_model) *)
 let bits = function Write (a, bs) -> Host_spi_model.write a bs | Read (a, n) -> Host_spi_model.read a n
+
+(* ---------------- Bring-up (section 2's order) ---------------- *)
+
+(* The host's sequence from the chip ID to go, as steps: the one
+   definition of the order of section 2 (id, load, boot, the calls made
+   before go, first, go). Its drivers: e2e/rtl.ml (Cyclesim) and
+   e2e/tt/tt_script.ml (test/tt.txt, the TT cocotb test, RTL and gate
+   level). [Ops] frames back to back; [Check_id] the ID read, refused
+   unless [check_id]; [Poll_done t] thread t's status until done or failed
+   (at most 100 reads); [Idle n] n chip cycles; [Calls] the host calls
+   made before go (params, pushes, starts: the driver's own); [Go] go's
+   frames, after which the table applies at the next slot-0 cycle and the
+   board's ready cycle ([ready]) counts from there. *)
+type step = Check_id | Ops of op list | Poll_done of int | Idle of int | Calls | Go of op list
+
+(* a thread run alone to its DONE (the boot, a pre-run): start at [pc],
+   the table all [tid] and go, poll, an empty table and go, 16 cycles for
+   it to apply *)
+let run_alone ~tid ~pc = [ Ops (start_ops ~tid ~pc @ go_ops (Array.make 8 tid)); Poll_done tid; Ops (go_ops (Array.make 8 (-1))); Idle 16 ]
+
+(* [started]: the threads started before go, (tid, transaction), in start
+   order; [first] false: no first starts (the entries as started) *)
+let bringup ?(first = true) img ~started =
+  let boot = match img.boot with None -> [] | Some pc -> run_alone ~tid:0 ~pc @ [ Ops (unboot_ops ~pc) ] in
+  let firsts =
+    if not first then []
+    else
+      List.concat_map
+        (fun (tid, tr) ->
+          match List.find_opt (fun th -> th.tid = tid) img.threads with
+          | None -> []
+          | Some th -> (
+              match List.assoc_opt tr th.firsts with
+              | None -> []
+              | Some f -> (match f.pre with Some pc -> run_alone ~tid ~pc | None -> []) @ [ Ops (start_ops ~tid ~pc:f.ready_pc) ]))
+        started
+  in
+  [ Check_id; Ops (load_ops img) ] @ boot @ [ Calls ] @ firsts @ [ Go (clear_conds_ops @ go_ops img.slot_table) ]
+
+(* section 2, ready: the largest [ready] of the threads started before go *)
+let ready ?(first = true) img ~started =
+  if not first then 0
+  else
+    List.fold_left
+      (fun acc (tid, tr) ->
+        match List.find_opt (fun th -> th.tid = tid) img.threads with
+        | None -> acc
+        | Some th -> (match List.assoc_opt tr th.firsts with Some f -> max acc f.ready | None -> acc))
+      0 started
