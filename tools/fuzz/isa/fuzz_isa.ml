@@ -214,7 +214,7 @@ let step w th =
                 let v = Queue.pop w.res.(p) in
                 (match al with Raw -> setr r 0 ~known:false | _ -> setr r (Bc.align al k v) ~known:true);
                 s.p <- false;
-                th.p_known <- true;
+                th.p_known <- false (* P := the port event flag: under is timing (an RX word without last) *);
                 go ()
           | Drv { p; level } ->
               let f = (1 lsl 8) lor (1 lsl 12) lor (1 lsl 6) lor (if level land 1 = 1 then 1 lsl 5 else 0) lor (if level land 2 = 0 then 1 lsl 4 else 0) in
@@ -247,7 +247,7 @@ let step w th =
                 let v = Queue.pop w.res.(p) in
                 Queue.push (Bc.align al n v) w.q.(ch);
                 s.p <- false;
-                th.p_known <- true;
+                th.p_known <- false;
                 go ())
           | Time { rd } -> setr rd 0 ~known:false; go ()
           | Sett _ -> th.tfresh <- false; go ()

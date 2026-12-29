@@ -57,7 +57,7 @@ the e2e. Long holds and gaps need an upper bound.
 
 | # | sev | what | minimal repro | root | fix |
 |---|-----|------|---------------|------|-----|
-| I1 | bug (ref model) | ADDC/SUBC Z: bisa.ml section 3 and the RTL (bdecode `z_chain = carry`) chain Z through ADDC, SUBC and CMPC. `Barrel_check.alu` and `verif/tv/isa_sem.ml` chained it only for CMPC. A 32-bit `SUB; SUBC; BZ` (the compiler emits these: barrel_lower 657, 770, 928) therefore meant one thing on the chip and another in the TV's semantics. Shrunk seeds 1061 (`ADDC r1; ADDC r6; SEL r3`: ref r3 8000, rtl 00ff) and 1791 (`SUBC; SUBC; BZ` skipped a PUSH in the ref only). | case "ADDC / SUBC chain Z" | compile/barrel_check.ml, verif/tv/isa_sem.ml | **Fixed** on this branch: both chain Z for ADDC/SUBC. Isa_sem's selftest proves it, and make prove was rerun (below). |
+| I1 | bug (ref model) | ADDC/SUBC Z: bisa.ml section 3 and the RTL (bdecode `z_chain = carry`) chain Z through ADDC, SUBC and CMPC. `Barrel_check.alu` and `verif/tv/isa_sem.ml` chained it only for CMPC. A 32-bit `SUB; SUBC; BZ` (the compiler emits these: barrel_lower 657, 770, 928) therefore meant one thing on the chip and another in the TV's semantics. Shrunk seeds 1061 (`ADDC r1; ADDC r6; SEL r3`: ref r3 8000, rtl 00ff) and 1791 (`SUBC; SUBC; BZ` skipped a PUSH in the ref only). | case "ADDC / SUBC chain Z" | compile/barrel_check.ml, verif/tv/isa_sem.ml | **Fixed** on this branch: both chain Z for ADDC/SUBC. Isa_sem's selftest proves it, and `make prove` passes (GCE: 31/31 spec, 8 proved + 2 stubbed in tv, 0 refuted). |
 | I2 | weakness (decode ≠ spec) | INC with aux bit 1 (nr) set: the RTL takes the alignment length from rs. `Bisa.decode_a` (the spec's decoder) ignores nr on INC, because INC has fixed n. Example: `OUT p15 keep n=5; INC ch0, p15, 5` with nr and rs=r6=0xF pushes 0x7c00 instead of 0x1f. The encoder never sets the bit, so compiled code is unaffected. Hand-written or corrupted words execute differently from the spec. Seeds 1287, 1731, 2036, 2093. | case "INC with aux nr set" | hw/src/bdecode.ml 266/302: `is_in` includes INC, and `nr = abit a_nr` is not gated. | `nr = abit a_nr &: is Op.in_` (an RTL decode change: version + make formal). Or define nr on INC in decode_a and the encoder. |
 | I3 | weakness | The host's PC readback (0x3012/3) of a thread blocked in X under B/C with ≥ 2 slots is the next op's PC (blocked+1), not the blocked op's. With 1 slot it is the blocked op's. Only debug reads it, but "the PC" of a hung thread is then off by one. | cases "blocked: …, 8 slots" | barrel.ml 794: pc_t takes next_d when D accepts the following fetch. | Document it, or read back the X op's PC for a blocked thread. |
 | I4 | doc | The bchip.ml header said `prog_sram 2048x32, 2048 instructions`. The macro is 1024x32 (`Barrel.prog_abits = 10`). | - | hw/src/bchip.ml:7 | **Fixed** (comment). |
@@ -80,6 +80,13 @@ a symptom that looked like an RTL bug:
 - r7 was marked known after a TST/CMP with rd field 7.
 - The end-of-run channel drain popped words while threads still ran,
   which unblocked a PUSH. Threads are now stopped first.
+- INS reads rd, so r7 stays unknown under it.
+- IN/INC's P is the port's event flag. An RX word without `last` sets
+  `under` (timing), so P after IN is now unknown.
+
+Last GCE run (1,200 programs, harness as of the INS fix): 17 mismatches,
+all on r7. Every one is explained by the last two harness fixes; the 16
+rerun locally after them pass.
 
 ## Gaps (not generated or not compared)
 
