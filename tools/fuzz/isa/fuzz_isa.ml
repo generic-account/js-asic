@@ -193,7 +193,7 @@ let step w th =
                 (* P: nowait only (bisa.ml section 3; Barrel_check clears it on every POP) *)
                 if nowait then (s.p <- false; th.p_known <- true);
                 go ())
-          | Chk { ch } ->
+          | Chk { ch; sub = _ } (* the generator's are CHECK; Bisa 6's cursor sub-ops: hw/test_pkg *) ->
               s.z <- Queue.is_empty w.q.(ch);
               s.c <- Queue.length w.q.(ch) < w.csize.(ch);
               go ()
@@ -662,7 +662,7 @@ let rec simple g ~loop =
             else
               let nowait = List.mem ch g.pre && chance rng 0.5 in
               [ op g (B.Pop { rd = dst g ~loop; ch; pair = chance rng 0.2; nowait }) ])
-  | 26 -> (match g.pre with [] -> simple g ~loop | l -> [ op g (B.Chk { ch = pick rng l }) ])
+  | 26 -> (match g.pre with [] -> simple g ~loop | l -> [ op g (B.Chk { ch = pick rng l; sub = B.Check }) ])
   | _ -> [ op g (B.Sett { ra = reg g }); op g (B.Addt { b = (if chance rng 0.5 then I (imm g) else R (reg g)); base = 0 }) ]
 
 (* gen unit i is units[i + 1] (units[0] is the prologue), after label
