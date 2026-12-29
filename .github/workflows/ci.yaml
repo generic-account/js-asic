@@ -7,8 +7,8 @@ on:
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
-# The quick gate (< 30 min): build, the generated files, the fast unit
-# tests, the cocotb test at RTL. The full dune test (hours), e2e, make rev
+# The quick gate (< 30 min): build, the generated files, the unit tests
+# (dune test), the cocotb test at RTL. The full dune test (hours), e2e, make rev
 # and make prove run on burst/GCE (docs/flow.md); formal runs here but
 # does not hold up the others.
 jobs:
@@ -39,8 +39,8 @@ jobs:
           git status --porcelain -- src info.yaml docs/info.md test/tt.txt
           test -z "$(git status --porcelain -- src info.yaml docs/info.md test/tt.txt)"
 
-      - name: Unit tests (the fast suites)
-        run: opam exec -- make test-quick
+      - name: Unit tests (dune test)
+        run: opam exec -- dune test
 
   # the TT test (test/test.py, RTL): reads the committed src/ and test/tt.txt, no OCaml
   cocotb:
@@ -49,8 +49,14 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # cocotb needs an iverilog/vvp without OSS CAD Suite's bundled-Python env
-      - run: sudo apt-get update && sudo apt-get install -y iverilog
+      # the iverilog TT's gl_test installs (13.0: it drives the IHP cell
+      # models' delayed timing-check signals; Ubuntu's 12.0 leaves them X).
+      # Not OSS CAD Suite's: its vvp forces its own Python (the cocotb venv)
+      - name: iverilog 13 (TT's build)
+        run: |
+          wget -q https://github.com/TinyTapeout/iverilog/releases/download/v13.0/iverilog_13.0-1_amd64.deb
+          sudo apt-get update -y
+          sudo apt-get install -y ./iverilog_13.0-1_amd64.deb
 
       - uses: astral-sh/setup-uv@v10.4.2
 
