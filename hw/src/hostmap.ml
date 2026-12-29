@@ -37,6 +37,10 @@ let mux_out_base = 0x3260
 let cond_base = 0x3280
 let cond_clr = 0x32C0
 let cond_end = 0x32C6
+(* the line coder's bank (ports with feature coder): row r at bank_base
+   + 2r (low byte, staged) and + 2r + 1 (the high bits: commit) *)
+let bank_base = 0x3300
+
 let cond_rd_base = 0x3400 (* reads: entry state, vectors, stamps, counters *)
 let cond_rd_end = 0x3430
 

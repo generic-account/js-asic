@@ -1238,6 +1238,7 @@ let build ?(caps = Barrel_caps.none) ?(asks = []) ~board (members : (Ir.instance
       boot = boot_pc;
       pinmux;
       chip_id = H.chip_id;
+      bank = [];
       gaps = !gaps;
     }
   in

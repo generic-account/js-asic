@@ -67,6 +67,13 @@
                     not overlap; a group's unused nets repeat a used one).
                     Reset: 0 (own port). A uo port reads back what its pad
                     drives, so also the clock.
+     0x3300 + 2r    the line coder's bank (packages with coder ports;
+                    linecode-2.md design S), row r < R (Tport rows, 8):
+                    the low byte (staged), then + 1 the high bits (commit);
+                    13 bits, Linecoder.row_word. Latches, written by the
+                    image before any thread runs, constant after; every
+                    coder port reads all R rows (its own R:1 row mux).
+                    Write only; reset 0
      0x32E0 + k     read-only, the chip ID (Bhost.chip_id, k < 5): the
                     package's number (Chip_pkg.Pkg.id), then the Bhost,
                     Bisa, Tport and Cond versions. Constants; the host
@@ -232,7 +239,7 @@ let params ?(silicon = false) c =
       | "ck" -> { f with ck = on } | "mon" -> { f with mon = on } | "rsy" -> { f with rsy = on }
       | "es" -> { f with es = on } | "stamp" -> { f with stamp = on } | "lanes" -> { f with lanes = on }
       | "co" -> { f with co = on } | "rnet" -> { f with rnet = on } | "code" -> { f with code = on }
-      | "hs" -> { f with hs = on }
+      | "hs" -> { f with hs = on } | "coder" -> { f with coder = on }
       | x -> invalid_arg ("Bchip.params: feature " ^ x))
   in
   { Tport.default with feat; nets; silicon }
@@ -268,6 +275,7 @@ let pin_feat q =
     ; hs = any (fun f -> f.hs)
     ; code_rx = any (fun f -> f.code_rx)
     ; hs1 = any (fun f -> f.hs1)
+    ; coder = any (fun f -> f.coder)
     ; tick = List.fold fs ~init:0 ~f:(fun m f -> max m f.tick)
     })
 ;;
@@ -606,6 +614,36 @@ let create (i : _ I.t) : _ O.t =
       }
   in
   let net_v = sel_bottom cu.lut nets in
+  (* the coder bank (0x3300 + 2r): R rows of Tport row_w bits, a clock gate
+     and a latch a bit per row on silicon (loading the commit's data a
+     cycle late, as tport's config), enabled flops in simulation *)
+  let tp = Tport.default in
+  let row_w = Linecoder.row_w ~sb:(Linecoder.sb_of_rows tp.rows) in
+  let any_coder = List.exists (List.init ports ~f:Fn.id) ~f:(fun p -> (port_feat p).coder) in
+  let bank =
+    if not any_coder
+    then zero (tp.rows * row_w)
+    else (
+      let in_bank = in_ Hostmap.bank_base (Hostmap.bank_base + (2 * tp.rows)) in
+      let lo = r ~enable:(bus.write &: in_bank &: ~:odd) bus.wdata in
+      let wv = uresize (bus.wdata @: lo) row_w in
+      let wv_q = r wv in
+      let reset_b = ~:reset in
+      concat_lsb
+        (List.init tp.rows ~f:(fun k ->
+           let en = bus.write &: (bus.addr ==:. Hostmap.bank_base + (2 * k) + 1) in
+           if silicon ()
+           then (
+             let cell name inputs out =
+               Map.find_exn (Instantiation.create () ~name:("sg13cmos5l_" ^ name) ~inputs ~outputs:[ out, 1 ]) out
+             in
+             let q = cell "dllrq_1" [ "D", en; "GATE_N", clock; "RESET_B", reset_b ] "Q" in
+             let g = cell "and2_1" [ "A", clock; "B", q ] "X" in
+             concat_lsb
+               (List.init row_w ~f:(fun b -> cell "dlhrq_1" [ "D", bit wv_q b; "GATE", g; "RESET_B", reset_b ] "Q")))
+           else r ~enable:en wv)))
+  in
+  let bank = bank -- "coder_bank" in
   let ps k = List.nth_exn pin_s k in
   (* the pin mux (mux packages): port p's pin, a 5-bit select written by
      the host (Bhost "pinmux"; reset 0, uio 0) *)
@@ -625,6 +663,7 @@ let create (i : _ I.t) : _ O.t =
         ; pin_s = port_pin p
         ; lane_s = (if p = 0 then concat_lsb [ ps 1; ps 2; ps 3 ] else zero 3)
         ; nets = net_v
+        ; bank
         ; wr = bit bo.p_wr p
         ; op = bo.p_op
         ; f = p_f

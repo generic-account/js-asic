@@ -44,6 +44,7 @@ module Step (C : Hardcaml.Comb.S) = struct
     ; need : C.t (* this cell needs a data bit (a data row, or raw) *)
     ; stop : C.t (* a frame with no bits left ends before this cell *)
     ; pl_n : C.t (* the next pl: this cell's level before inv *)
+    ; cr : C.t (* RX: the cell c' (after inv and dout), what a hunt compares *)
     }
 
   let e0 ~sb row = select row (entry_w ~sb - 1) 0
@@ -80,6 +81,7 @@ module Step (C : Hardcaml.Comb.S) = struct
     ; need = bypass |: ~:kt
     ; stop = bypass |: ~:kt |: row_end ~sb row
     ; pl_n = mux2 tx lv (c ^: inv)
+    ; cr
     }
   ;;
 end

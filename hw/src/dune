@@ -1,4 +1,4 @@
 (library
  (name js_asic)
- (libraries hardcaml chip_pkg)
+ (libraries hardcaml chip_pkg linecoder)
  (preprocess (pps ppx_hardcaml ppx_jane)))

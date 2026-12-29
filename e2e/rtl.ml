@@ -543,6 +543,7 @@ let probe prog =
       pindrv = [];
       pinmux = [];
       chip_id = H.chip_id;
+      bank = [];
       boot = None;
       gaps = [];
     }
