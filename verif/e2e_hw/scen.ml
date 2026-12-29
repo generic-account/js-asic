@@ -348,8 +348,11 @@ let all =
   [ uart_tx ~p:16 ~n:2 ~first:200
   ; uart_rx ~p:16 ~n:2 ~dmax:2 ~glitches:false ~lmax:96 ~gap:16 ()
   ; uart_rx ~p:16 ~n:2 ~dmax:2 ~glitches:true ~lmax:96 ~gap:16 ()
-    (* expected to FAIL: README finding 1 *)
+    (* README finding 1 (fixed in the compiler, r4-chip2) *)
   ; uart_rx ~p:16 ~n:2 ~dmax:0 ~glitches:false ~lmax:96 ~gap:16 ~brk:8 ~tag:"_brk8" ()
+    (* r4-chip2: one character, for a bound to the full depth *)
+  ; uart_rx ~p:16 ~n:1 ~dmax:0 ~glitches:false ~lmax:96 ~gap:16 ~brk:8 ()
+  ; uart_rx ~p:16 ~n:1 ~dmax:2 ~glitches:false ~lmax:96 ~gap:16 ~brk:8 ()
   ; spi_target ~reads_only:true ~rel:40 ~hmin:6 ~csetup:20 ~setup:2 ~hold:2 ~csgap:40 ~r:8 ~lmax:64 ~depth:400 ()
     (* expected to FAIL: README findings 2-3 (flow.md: spi_target's
        writes, the trailing release) *)
