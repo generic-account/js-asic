@@ -214,6 +214,14 @@ Not a revision (round 3): checker 10/29, image fits 18/29, e2e all-pass
 of 128 (round 2: 16 / 76 / 35); formal 12 pass; the chip 867k um2 with
 SRAMs, 71.8% core use, longest path 8.69 ns.
 
+- **round 4, r4-hwformal** (layer 1, docs/verification.md): the barrel
+  refines ISA A per instruction (`make formal-isa`: 86 classes PROVED by
+  k-induction, each reached from reset). Five decoder fixes (bdecode.ml,
+  words decode_a defines that bdecode read otherwise; no ISA or encoding
+  change, no compiled image changes; barrel 230 839 -> 230 398 um2,
+  longest path 7.08 -> 7.15 ns): INC's aux bit 1 (nr), IN's aux bit 0
+  dropping its nr RAW, CIN aligned as an IN, INS I form's RAW on rd, SEL
+  I form selecting on Z.
 - The RTL decoder decodes ISA A: the ISA probe passes, and compiled
   programs run on the RTL (push_pull, manchester tx, od_fall rx, sent
   and sent_pause pass end to end).
