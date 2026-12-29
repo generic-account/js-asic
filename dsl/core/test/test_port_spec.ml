@@ -1,4 +1,4 @@
-(* Port_spec over Bits (Port_spec.rtl: the RTL's resync rule) against the
+(* Port_spec over Bits (Port_spec.rtl: the RTL's resync rule, tport 4's) against the
    real timed port (Tport.Make, Cyclesim) at the default features, and
    again with hs: the same inputs each cycle from reset (random legal
    command streams, pins and nets), every output compared each cycle
@@ -10,11 +10,18 @@
    not with es; mon / arb only plain or co; no items in stamp mode; a
    repeating TX word has n = 16, no keep, no arb; ck: the clock net is a
    square wave whose half period exceeds the hold (no sample edge within
-   it). Not covered: manch, lanes, the code table, x9 / x15 (not in the
-   RTL), the coder.
+   it). Third run ("coder", tport 4 at R5's port features: +coder +hs,
+   -manch -code): x15 on in 2 configs of 3 (din, dout, inv, base at
+   random; plain timing, es / rsy / hs as above), a random bank per seed
+   (two library codes packed by Linecoder.pack, or random rows), raw words
+   (f[12]). The step is Linecoder.Step in both (no copy). Not covered:
+   manch, lanes, the code table, x9 (not in the RTL), x15's car and vend
+   (not in Port_spec: the core has neither).
+   DBG=seed [DBG_FROM=cycle]: each cycle's spec state and the RTL's
+   internals (Tport's m) from that cycle on. ONLY=run: one run.
 
    test_port_spec.exe [SEEDS [CYCLES]] (default 200 x 3000, ~5 min; runtest: 30 x 1500).
-   MUTANT=1 adds a run with Port_spec.default (the new resync rule), which
+   MUTANT=1 adds a run with Port_spec.v3 (tport 3's resync rule), which
    must diverge (10 of 60 seeds do): the check is sensitive. A Cyclesim per
    seed (one reused across seeds showed stale state after its reset). *)
 module B = Hardcaml.Bits
@@ -25,6 +32,7 @@ module S = PS.Make (B)
 module Run (P : sig
   val p : Tp.params
   val hs : bool
+  val coder : bool
   val ps : PS.params
 end) =
 struct
@@ -35,12 +43,40 @@ struct
   module Sim = Hardcaml.Cyclesim.With_interface (T.I) (T.O)
 
   let circuit = lazy (Sim.create T.create)
+
+  (* DBG: the port's internals (Tport's m) beside its outputs *)
+  let dbg_names = [ "cx_s"; "cx_pl"; "erd"; "hunt"; "lastrd"; "left"; "k_keep"; "k_tx"; "k_raw"; "cx_dn"; "ph"; "full"; "cv" ]
+  let dbg_create () =
+    let module Sg = Hardcaml.Signal in
+    let i = T.I.map T.I.port_names_and_widths ~f:(fun (n, w) -> Sg.input n w) in
+    let o, m = T.build i in
+    let dbg = [ m.cx_s; m.cx_pl; m.erd; m.hunt; m.lastrd; m.left; m.k_keep; m.k_tx; m.k_raw; m.cx_dn; m.ph; m.full; m.cv ] in
+    let outs = T.O.to_list (T.O.map2 T.O.port_names o ~f:Sg.output) @ List.map2 (fun n s -> Sg.output ("dbg_" ^ n) s) dbg_names dbg in
+    let sim = Hardcaml.Cyclesim.create (Hardcaml.Circuit.create_exn ~name:"tport_dbg" outs) in
+    let i = T.I.map T.I.port_names_and_widths ~f:(fun (n, w) -> try Hardcaml.Cyclesim.in_port sim n with _ -> ref (B.zero w)) in
+    let o = T.O.map T.O.port_names ~f:(Hardcaml.Cyclesim.out_port ~clock_edge:Before sim) in
+    (sim, i, o, List.map (fun n -> (n, Hardcaml.Cyclesim.out_port ~clock_edge:Before sim ("dbg_" ^ n))) dbg_names)
   let ps = P.ps
 
   (* coverage: items accepted, results, flag bits seen, cycles per kind (plain, ck, co, stamp), pin changes *)
   let cov_items = ref 0 and cov_res = ref 0 and cov_fl = Array.make 5 0 and cov_kind = Array.make 4 0 and cov_pin = ref 0
   let cov_co = ref false
-  let bank = List.init 8 (fun _ -> B.zero (Linecoder.row_w ~sb:3))
+  let row_w = Linecoder.row_w ~sb:ps.sb
+  let bank = ref (List.init ps.rows (fun _ -> B.zero row_w))
+
+  (* the coder run's bank: library codes packed (Linecoder.pack), or random rows *)
+  let lib = Linecoder.[ manchester; manchester_ii; nrzi; nrzm; biphase_mark; diff_manchester; miller; usb; hdlc_nrz; can; ws2812; dshot; nec; sirc; arinc; ami; eth_rx; dcc; knx ]
+  let new_bank () =
+    let rnd () = List.init ps.rows (fun _ -> B.of_int ~width:row_w (Random.int (1 lsl row_w))) in
+    bank :=
+      if Random.bool () then rnd ()
+      else
+        let pick () = List.nth lib (Random.int (List.length lib)) in
+        let rec go k = if k = 0 then rnd () else
+          match Linecoder.pack ~rows:ps.rows [ pick (); pick () ] with
+          | tab, endf, _ -> List.map (B.of_int ~width:row_w) (Linecoder.bank_words ~rows:ps.rows (tab, endf))
+          | exception Failure _ -> go (k - 1) in
+        go 5
   let ( % ) a n = Random.int n < a
 
   type cfg = { ck : bool; st : bool; half : int; mode : int }
@@ -48,13 +84,14 @@ struct
   (* run one seed; [Ok ()] or the first divergence *)
   let run seed cycles =
     Random.init seed;
-    let sim = Sim.create T.create in
     ignore circuit;
-    let i = Hardcaml.Cyclesim.inputs sim and o = Hardcaml.Cyclesim.outputs ~clock_edge:Before sim in
+    let sim, i, o, dbgo = dbg_create () in
     let set (r : B.t ref) w v = r := B.of_int ~width:w v in
     i.reset := B.vdd;
     Hardcaml.Cyclesim.cycle sim;
     i.reset := B.gnd;
+    if P.coder then new_bank ();
+    i.bank := B.concat_lsb !bank;
     let s = ref (S.reset ps) in
     let cfg = ref { ck = false; st = false; half = 8; mode = 0 } in
     let pending = Queue.create () in
@@ -65,7 +102,8 @@ struct
     let t = ref 0 in
     (* a new config: CFG writes, queued *)
     let new_cfg () =
-      let kind = Random.int 6 in
+      let con = P.coder && 2 % 3 in
+      let kind = if con then (match Random.int 6 with 1 | 2 | 3 -> 0 | k -> k) else Random.int 6 in
       let ck = kind = 1 and co = kind = 2 and st = kind = 3 in
       let plain = not (ck || co || st) in
       let a = if ck then Random.int 4 else 1 + Random.int 6 in
@@ -85,8 +123,16 @@ struct
       let x k v = (Tp.op_cfg, Tp.f_ext k, v) in
       let tick = if ck then 0 else if 1 % 8 then 1 else 0 in
       List.iter (fun c -> Queue.add c pending)
-        [ x Tp.x_ck 0; cw Tp.r_mode mode; cw Tp.r_a a; cw Tp.r_b b; x Tp.x_rnet (Random.int 8); x Tp.x_tick tick;
-          x Tp.x_ck (bit co Tp.xc_co lor (Random.int 8 lsl 1)) ];
+        ([ x Tp.x_ck 0; cw Tp.r_mode mode; cw Tp.r_a a; cw Tp.r_b b; x Tp.x_rnet (Random.int 8); x Tp.x_tick tick;
+          x Tp.x_ck (bit co Tp.xc_co lor (Random.int 8 lsl 1)) ]
+        @ (if P.coder then
+             let base = Random.int ps.rows in
+             [ x PS.x_coder
+                 (if con then bit true Linecoder.xc_on lor bit (1 % 4) Linecoder.xc_din lor bit (1 % 3) Linecoder.xc_dout lor bit (1 % 3) Linecoder.xc_inv
+                              (* car and vend: not in Port_spec (the core has neither) *)
+                              lor (base lsl Linecoder.xc_base)
+                  else 0) ]
+           else []));
       cov_co := co;
       cfg := { ck; st; half = a + 4 + Random.int 6; mode }
     in
@@ -104,7 +150,7 @@ struct
         let mon = plain && tx && 1 % 4 and arb = plain && tx && 1 % 4 in
         let n, keep, arb = if tx && rep then (16, false, false) else (1 + Random.int 16, keep, arb) in
         ( Tp.op_item,
-          (n - 1) lor bit tx Tp.f_tx lor bit keep Tp.f_keep lor bit (1 % 3) Tp.f_last lor bit rep Tp.f_rep lor bit mon Tp.f_mon lor bit arb Tp.f_arb
+          (n - 1) lor bit (P.coder && 1 % 6) Tp.f_raw lor bit tx Tp.f_tx lor bit keep Tp.f_keep lor bit (1 % 3) Tp.f_last lor bit rep Tp.f_rep lor bit mon Tp.f_mon lor bit arb Tp.f_arb
           lor bit (1 % 8) Tp.f_late,
           Random.int 0x10000 )
     in
@@ -150,8 +196,18 @@ struct
          chk "txr" !(o.txr) so.txr; chk "rxv" !(o.rxv) so.rxv; chk "flags" !(o.flags) so.flags; chk "busy" !(o.busy) so.busy;
          if B.to_bool so.rxv then chk "q" !(o.q) so.q;
          let inp = { S.wr = B.of_int ~width:1 wr; op = B.of_int ~width:2 op; f = B.of_int ~width:Tp.f_width f; wd = B.of_int ~width:16 wd;
-                     rd = B.of_int ~width:1 rd; pin_s = B.of_int ~width:1 !pin; nets = B.of_int ~width:4 !nets; tbase = B.of_int ~width:16 (!t land 0xffff); bank } in
+                     rd = B.of_int ~width:1 rd; pin_s = B.of_int ~width:1 !pin; nets = B.of_int ~width:4 !nets; tbase = B.of_int ~width:16 (!t land 0xffff); bank = !bank } in
          let s' = S.step ps !s inp in
+         (match Sys.getenv_opt "DBG" with
+          | Some d when int_of_string d = seed && !t >= (match Sys.getenv_opt "DBG_FROM" with Some x -> int_of_string x | None -> 0) ->
+              let g x = B.to_int x in
+              let st = !s in
+              Printf.printf "%d: wr%d op%d f%x wd%x pin%d | spec ph%d cnt%d tgt%d q0v%d s%d n%d tx%d keep%d raw%d seg%d q1v%d gk%d full%d hunt%d cs%d cpl%d fr%d acc%04x lvl%d drv%d fl%x | txr %d/%d fl %x/%d pin %d/%d q %04x/%04x rxv %d/%d\n"
+                !t wr op f wd !pin (g st.gph) (g st.gcnt) (g st.gtgt) (g st.q0v) (g st.q0s) (g st.q0n) (g st.q0tx) (g st.q0keep) (g st.q0raw) (g st.q0seg) (g st.q1v)
+                (g st.gk) (g st.gfull) (g st.ghunt) (g st.cs) (g st.cpl) (g st.cfresh) (g st.gacc) (g st.glvl) (g st.gdrv) (g st.gfl)
+                (g !(o.txr)) (g so.txr) (g !(o.flags)) (g so.flags) (g !(o.pin_o)) (g so.pin_o) (g !(o.q)) (g so.q) (g !(o.rxv)) (g so.rxv);
+              print_endline ("    rtl " ^ String.concat " " (List.map (fun (n, r) -> Printf.sprintf "%s%d" n (g !r)) dbgo))
+          | _ -> ());
          if B.to_bool s'.gres && not (B.to_bool !s.gres) then incr cov_res;
          if not (B.equal s'.glvl !s.glvl) then incr cov_pin;
          s := s';
@@ -186,8 +242,14 @@ let () =
     R.coverage ();
     bad := !bad + !fails
   in
-  go "default" (module Run (struct let p = Tp.default let hs = false let ps = PS.rtl end));
-  go "hs" (module Run (struct let p = { Tp.default with feat = { Tp.default.feat with hs = true } } let hs = true let ps = PS.rtl end));
-  (* the check checks: the new resync rule (Port_spec.default) is not the RTL's: some seed must diverge *)
-  if Sys.getenv_opt "MUTANT" <> None then go "mutant rsy_new" (module Run (struct let p = Tp.default let hs = false let ps = PS.default end));
+  let only = Sys.getenv_opt "ONLY" in
+  let go name m = if only = None || only = Some name then go name m in
+  go "default" (module Run (struct let p = Tp.default let hs = false let coder = false let ps = PS.rtl end));
+  go "hs" (module Run (struct let p = { Tp.default with feat = { Tp.default.feat with hs = true } } let hs = true let coder = false let ps = PS.rtl end));
+  (* tport 4 at R5's features: the coder (x15 on in 2 configs of 3: din,
+     dout, inv, car, vend, base at random), a random bank (library codes
+     packed, or random rows), raw words, hs *)
+  go "coder" (module Run (struct let p = { Tp.default with feat = { Tp.default.feat with hs = true; manch = false; code = false; coder = true } } let hs = true let coder = true let ps = PS.rtl end));
+  (* the check checks: tport 3's resync rule (Port_spec.v3) is not the RTL's: some seed must diverge *)
+  if Sys.getenv_opt "MUTANT" <> None then go "mutant rsy_v3" (module Run (struct let p = Tp.default let hs = false let coder = false let ps = PS.v3 end));
   if !bad > 0 then exit 1

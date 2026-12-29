@@ -38,12 +38,18 @@ let matches ii pr = missing ii pr = []
 
 type compiled = { inst : Jscompile.Barrel.inst; prog : Core_lower.program option; slots : int option; why : string }
 
-let compile ?min_period ~board (ii : Ir.instance) (pr : Co.process) =
+(* the image's coder bank over the core processes it runs (package R5):
+   Ok (bank words, rows used, each code's packed version), or Error
+   naming the lines when they need more than the bank's rows *)
+let bank (prs : (Ir.instance * Co.process) list) =
+  Core_lower.bank (List.concat_map (fun ((ii : Ir.instance), pr) -> List.map (fun (p, c) -> (ii.i_name ^ "." ^ p, c)) (Core_lower.codes pr)) prs)
+
+let compile ?min_period ?packed ~board (ii : Ir.instance) (pr : Co.process) =
   let base = { Jscompile.Barrel.board; name = ii.i_name; process = ii.process.p_name; lowered = None; error = None; a_words = 0; slots_a = None; alone_a = None; hot_a = None; roundtrip = [] } in
   match missing ii pr with
   | _ :: _ as l -> { inst = { base with error = Some ("core: host names missing: " ^ String.concat ", " l) }; prog = None; slots = None; why = "" }
   | [] -> (
-      match Core_lower.lower (place ?min_period ii) pr with
+      match Core_lower.lower ?packed (place ?min_period ii) pr with
       | exception Core_lower.Unsupported m -> { inst = { base with error = Some ("core: " ^ m) }; prog = None; slots = None; why = "" }
       | pg ->
           let slots, r = Core_time.slots pg in
@@ -61,3 +67,29 @@ let compile ?min_period ~board (ii : Ir.instance) (pr : Co.process) =
             slots;
             why = (if r.ok then "" else r.why);
           })
+
+(* a program's instances: those [lookup] gives a core process for
+   (process, min_period) compiled from it, the others kept as [old] has
+   them; one coder bank for the image over every core process's codes.
+   Returns each instance (with its core compile, if any), the bank's words
+   (the image's [bank]) and the rows the codes use. *)
+let compile_program ~lookup ~board (ir : Ir.program) (old : Jscompile.Barrel.inst list) =
+  let cores = List.map (fun ii -> (ii, lookup ii)) ir.instances in
+  let prs = List.filter_map (fun (ii, x) -> Option.map (fun (pr, _) -> (ii, pr)) x) cores in
+  let words, rows, packed, err =
+    match bank prs with Ok (w, n, f) -> (w, n, Some f, None) | Error m -> ([], 0, None, Some m)
+  in
+  let insts =
+    List.map2
+      (fun (ii, x) (bi : Jscompile.Barrel.inst) ->
+        match x with
+        | None -> (bi, None)
+        | Some (pr, min_period) -> (
+            match err with
+            | Some m -> ({ bi with error = Some ("core: bank: " ^ m); lowered = None }, None)
+            | None ->
+                let c = compile ~min_period ?packed ~board ii pr in
+                (c.inst, Some c)))
+      cores old
+  in
+  (insts, (if List.for_all (( = ) 0) words then [] else words), rows)

@@ -200,6 +200,18 @@ let decode ?(level = false) ?(st0 = None) c cells =
 
 let levels cells = List.map fst cells
 
+(* a hunt (tport hs with the coder) compares the cells c' (after inv and
+   dout), not the bits. For a code of one cell a bit (its base row a data
+   row whose entries both take and go back to the base; no din) the cell
+   of bit d is d xor [hunt_flip]: a pattern of bits is its pattern of
+   cells xor that (in every position). None: no such code (the hunt's
+   pattern is not a bit pattern; use [hunt] rows instead). *)
+let hunt_flip c =
+  let h = to_hw c in
+  let r = h.tab.(h.base) in
+  if c.din || Array.exists (fun e -> (not e.t) || e.n <> h.base) r then None
+  else Some ((not (r.(0).y = r.(1).y)) && not r.(1).y)
+
 (* ---- the compiler's checks ---- *)
 
 (* TX's constant row (the step's kt, on the hardware view) *)

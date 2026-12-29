@@ -65,13 +65,15 @@ type params = {
   tk : int; (* the tick select's prescaler bits, 8 (0: none) *)
   sb : int; (* the coder's state bits (Linecoder.sb_of_rows) *)
   rows : int; (* the bank's rows *)
-  rsy_new : bool; (* the resync rule of linecode-2.md section 6 (the RTL: false) *)
+  rsy_new : bool; (* the resync rule of linecode-2.md section 6 (the RTL's since tport 4) *)
 }
 
 let default = { d = 16; w = 12; tk = 8; sb = 3; rows = 8; rsy_new = true }
 
-(* the RTL's rule (Tport version 3) *)
-let rtl = { default with rsy_new = false }
+(* the RTL's rule (Tport version 4: the new resync rule; version 3 had
+   rsy_new = false, [v3]) *)
+let rtl = default
+let v3 = { default with rsy_new = false }
 
 (* the until register (x9 here; tier2's x9 is the line register):
    bit 0 on, 2:1 esel *)
@@ -172,7 +174,7 @@ module Make (C : Hardcaml.Comb.S) = struct
     { pin_o = s.glvl &: ~:od;
       pin_oe = s.gdrv &: ~:(od &: s.glvl);
       ck_o = ck &: ~:(cod s);
-      ck_oe = (co s |: con s) &: ~:(cod s &: ck);
+      ck_oe = (co s |: (con s &: s.gdrv)) &: ~:(cod s &: ck);
       (* not while the buffer is full, a result is held, or a keep word
          is in its last bit (the result needs the buffer) *)
       txr =
@@ -242,10 +244,12 @@ module Make (C : Hardcaml.Comb.S) = struct
     let base = select s.xcd (Linecoder.xc_base + p.sb - 1) Linecoder.xc_base in
     let word_ev = startword |: nextb in
     (* a word's first cell on a fresh line: the base state, the line's level *)
-    let fresh_now = s.cfresh &: word_ev in
+    (* fresh: a word from idle (also after an es re-arm) or after a segment (tport's cx_fresh) *)
+    let fresh_now = word_ev &: (g_off |: s.gseg) in
     let cs_e = mux2 fresh_now base s.cs in
-    (* the line's level as read (a released idle line: what the other side holds) *)
-    let pl_e = mux2 fresh_now (rx ^: bit s.xcd Linecoder.xc_inv) s.cpl in
+    (* the port's level (tport's lv0: idle_lvl from idle, the segment's
+       after one) before inv: the line's idle level (core.ml) *)
+    let pl_e = mux2 fresh_now (s.glvl ^: bit s.xcd Linecoder.xc_inv) s.cpl in
     let row k = mux k (List.filteri (fun j _ -> j < 1 lsl p.sb) i.bank) in
     let bit0 = mux s.gk (bits_lsb s.q0dat) in
     let cell =
@@ -253,29 +257,40 @@ module Make (C : Hardcaml.Comb.S) = struct
         ~dout:(bit s.xcd Linecoder.xc_dout) ~inv:(bit s.xcd Linecoder.xc_inv) ~base
     in
     let btake = mux2 con cell.take vdd in
-    let next_stop = mux2 con (mux2 s.q0raw vdd (Step.step ~sb:p.sb ~row:(row cell.nxt) ~tx:s.q0tx ~bypass:gnd ~d:gnd ~c:gnd ~pl:cell.pl_n
-                                                   ~din:(bit s.xcd Linecoder.xc_din) ~dout:(bit s.xcd Linecoder.xc_dout) ~inv:(bit s.xcd Linecoder.xc_inv)
-                                                   ~base).stop) vdd in
+    (* the word end (tport section 7): RX at its n-th bit; TX when its bits
+       are taken and the next cell needs a bit, or (last) the next row has
+       end; raw at its n-th cell *)
+    let nrow = row cell.nxt in
+    let nxt_need = Step.(mux2 (tconst ~sb:p.sb nrow) gnd vdd) and nxt_end = Step.row_end ~sb:p.sb nrow in
+    let next_stop = mux2 (con &: s.q0tx) (s.q0raw |: nxt_need |: (s.q0last &: nxt_end)) vdd in
     (* reads: readback on the raw level *)
-    let lost = s.q0arb &: perd &: s.q0tx &: s.gdrv &: s.glvl &: ~:rx in
+    (* arb's lost: with the coder only at a cell that takes a bit *)
+    let lost = s.q0arb &: perd &: s.q0tx &: s.gdrv &: s.glvl &: ~:rx &: btake in
     let mis = s.q0mon &: perd &: s.q0tx &: s.gdrv &: (rx ^: s.glvl) &: ~:(s.q0arb &: s.glvl &: ~:rx) in
-    let mis = mis |: (perd &: s.q0keep &: ~:(s.q0tx) &: con &: cell.mis) in
+    (* a violation: any coder read but a hunt's (tport: keep or not) *)
+    let mis = mis |: (perd &: ~:(s.ghunt) &: con &: cell.mis) in
     let tx' = s.q0tx &: ~:lost and keep' = s.q0keep |: lost and rep' = s.q0rep |: lost and last' = s.q0last &: ~:lost in
     let q1v' = s.q1v &: ~:lost in
     let rxbit = mux2 (con &: ~:(s.q0tx)) cell.bit rx in
     let acc_sh = rxbit @: select s.gacc (d - 1) 1 in
     (* hunt: reads are not the word's until the last n (idle_lvl before)
        are its data, newest at bit 0 *)
-    let hist_new = select s.ghist (d - 2) 0 @: rxbit in
+    (* with the coder the hunt compares the cells c' (after inv and dout),
+       every read (tport section 7) *)
+    let hist_new = select s.ghist (d - 2) 0 @: mux2 con cell.cr rxbit in
     let found = mux s.q0n (List.init d (fun j -> sel_bottom hist_new (j + 1) ==: sel_bottom s.q0dat (j + 1))) in
-    let gmatch = s.ghunt &: perd &: btake &: found in
+    let gmatch = s.ghunt &: perd &: found in
     (* until: a repeating RX word ends at a read that sees the net *)
     let uword = un &: s.q0keep &: ~:(s.q0tx) &: s.q0rep in
     let lend = uword &: perd &: ~:(s.ghunt) &: netb esel in
     let perd_d = perd &: ~:(s.ghunt) &: ~:lend in
-    let bit_in = perd_d &: btake &: ~:(s.gfull) in
+    (* a coder RX word ends at a read that takes its last bit (tport: take
+       and left = 0; after an arb loss that is the next take); each take
+       shifts (also a constant cell that takes, after the word's bits) *)
+    let rx_c = con &: ~:(s.q0tx) in
+    let bit_in = perd_d &: btake &: (~:(s.gfull) |: con) in
     let full_after = s.gfull |: (btake &: (s.gk ==: s.q0n)) in
-    let lastr = perd_d &: full_after &: next_stop in
+    let lastr = perd_d &: mux2 rx_c (btake &: ((s.gk ==: s.q0n) |: s.gfull)) (full_after &: next_stop) in
     let take = lastr &: q1v' &: ~:uword in
     let rpt = lastr &: ~:take &: rep' in
     let rearm = lastr &: es &: ~:tx' &: mux2 take (~:(s.q1tx) &: ~:(s.q1seg)) rep' in
@@ -345,10 +360,12 @@ module Make (C : Hardcaml.Comb.S) = struct
       gfull = mux2 (head_from_q1 |: push0 |: rpt |: lend |: w_stop) gnd (mux2 (perd_d &: full_after) vdd s.gfull);
       gacc = mux2 head_from_q1 s.q1dat (mux2 push0 f_dat (mux2 bit_in acc_sh s.gacc));
       ghunt = mux2 (w_stop |: gmatch) gnd (mux2 gstart vdd s.ghunt);
-      ghist = mux2 gstart (repeat idle_lvl d) (mux2 (s.ghunt &: perd &: btake) hist_new s.ghist);
+      ghist = mux2 gstart (repeat idle_lvl d) (mux2 (s.ghunt &: perd) hist_new s.ghist);
       gn = mux2 acc f_n s.gn;
       glast = mux2 startseg s.q0last (mux2 tail last' s.glast);
-      gbuf = mux2 (deposit &: ~:over) (mux2 stamp_ev (sel_bottom i.tbase d) (mux2 lend s.gacc acc_sh)) s.gbuf;
+      (* a word that ends at a read that takes no bit (the coder's constant
+         cells after its last) deposits its bits as they are *)
+      gbuf = mux2 (deposit &: ~:over) (mux2 stamp_ev (sel_bottom i.tbase d) (mux2 (lend |: ~:bit_in) s.gacc acc_sh)) s.gbuf;
       gres = mux2 w_stop gnd (mux2 (deposit &: ~:over) vdd (mux2 i.rd gnd s.gres));
       gfl = set |: (s.gfl &: ~:clr);
       glvl =
@@ -366,10 +383,12 @@ module Make (C : Hardcaml.Comb.S) = struct
       gfol = mux2 (stop_like |: gpark) gnd (mux2 pech (startseg &: s.q0fol) s.gfol);
       (* the coder's state: stepped at each read; fresh after idle, a
          segment, a raw word *)
-      cs = prio ~default:s.cs [ (perd, mux2 s.q0raw base cell.nxt); (fresh_now, base) ];
+      (* while hunting s stays (the base), pl follows the line *)
+      cs = prio ~default:s.cs [ (perd &: ~:(s.ghunt), mux2 s.q0raw base cell.nxt); (fresh_now, base) ];
       cpl = prio ~default:s.cpl [ (perd, cell.pl_n); (fresh_now, pl_e) ];
-      caux = mux2 word_ev cell.aux s.caux;
-      cfresh = prio ~default:s.cfresh [ (stop_like |: idle |: startseg, vdd); (perd, s.q0raw); (word_ev, gnd) ];
+      (* the aux: a TX word's (RX: cpol) *)
+      caux = mux2 word_ev (mux2 s.q0tx cell.aux (cpol s)) s.caux;
+      cfresh = prio ~default:s.cfresh [ (stop_like |: idle |: startseg, vdd); (word_ev, gnd) ];
       pin1 = i.pin_s;
       nets1 = i.nets;
     }

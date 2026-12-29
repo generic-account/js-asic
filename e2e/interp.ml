@@ -153,23 +153,31 @@ let image (prog : Ir.program) =
           let insts = Jscompile.Barrel.compile_program prog.prog_name prog in
           (* r5-lower: E2E_CORE=1: an instance whose process has a core version
              (dsl/core/boards/registry.ml) runs the core-compiled code *)
-          let insts =
-            if Sys.getenv_opt "E2E_CORE" = None then insts
+          let insts, bank =
+            if Sys.getenv_opt "E2E_CORE" = None then (insts, [])
             else
-              List.map2
-                (fun (ii : Ir.instance) (bi : Jscompile.Barrel.inst) ->
-                  match Jscore_boards.Registry.find ii.process.p_name with
-                  | None -> bi
-                  | Some r when not (Jscore_compile.Core_barrel.matches ii (r.make ())) -> bi (* another process of that name *)
-                  | Some r ->
-                      let c = Jscore_compile.Core_barrel.compile ~min_period:r.min_period ~board:prog.prog_name ii (r.make ()) in
+              let lookup (ii : Ir.instance) =
+                match Jscore_boards.Registry.find ii.process.p_name with
+                | Some r -> let p = r.make () in if Jscore_compile.Core_barrel.matches ii p then Some (p, r.min_period) else None (* else another process of that name *)
+                | None -> None
+              in
+              (* one coder bank for the image (r5-coded: package R5) *)
+              let l, bank, rows = Jscore_compile.Core_barrel.compile_program ~lookup ~board:prog.prog_name prog insts in
+              List.iter2
+                (fun (ii : Ir.instance) ((ci : Jscompile.Barrel.inst), c) ->
+                  match (c : Jscore_compile.Core_barrel.compiled option) with
+                  | None -> (match ci.error with Some m when lookup ii <> None -> Printf.printf "  core %s (%s): ERROR %s\n" ii.i_name ii.process.p_name m | _ -> ())
+                  | Some c ->
+                      let bi = List.nth insts (Option.get (List.find_index (fun (x : Ir.instance) -> x == ii) prog.instances)) in
                       Printf.printf "  core %s (%s): words %d slots %s (old: words %d slots %s)%s%s\n" ii.i_name ii.process.p_name c.inst.a_words
                         (match c.slots with Some k -> string_of_int k | None -> ">8") bi.a_words (match bi.slots_a with Some k -> string_of_int k | None -> ">8")
-                        (match c.inst.error with Some m -> " ERROR " ^ m | None -> "") (if c.why = "" then "" else " (check: " ^ c.why ^ ")");
-                      c.inst)
-                prog.instances insts
+                        (match c.inst.error with Some m -> " ERROR " ^ m | None -> "") (if c.why = "" then "" else " (check: " ^ c.why ^ ")"))
+                prog.instances l;
+              if bank <> [] then Printf.printf "  core bank (%s): %d rows of %d\n" prog.prog_name rows (List.length bank);
+              (List.map fst l, bank)
           in
           let b = Jscompile.Barrel_image.of_program ~board:prog.prog_name prog insts in
+          let b = if bank = [] then b else { b with image = { b.image with bank } } in
           (* E2E_DETAILS: the compiler's per-instance report (jsc -v) *)
           if Sys.getenv_opt "E2E_DETAILS" <> None then List.iter (fun i -> Jscompile.Barrel.details i; Jscompile.Barrel.listing i) insts;
           (match Sys.getenv_opt "E2E_IMAGES" with

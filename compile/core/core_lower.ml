@@ -84,6 +84,9 @@ type env = {
   mutable boot : (int * (int * (int * int) list)) list;
   mutable co : (int * int) list;
   max_on : int;
+  coder_pkg : bool; (* the package's ports have the line coder (R5) *)
+  packed : Linecoder.t -> Linecoder.t option; (* a code's packed version (its base in the image's bank) *)
+  coded : (int, unit) Hashtbl.t; (* pins with a coded Config (a Config to nrz then writes x15 0) *)
 }
 
 let emit e ?(m = Mnone) o =
@@ -292,8 +295,10 @@ let edge_bits = function Some Rise -> bit Tp.m_erise true | Some Fall -> bit Tp.
 let tinfo_of e k (pn : pin) (c : coder) =
   (* a run-time a or b: 8 cycles (the core states no bound; the schedule check needs one) *)
   let cv = function K n -> n | _ -> 8 in
+  (* a coded line's bit: at least the code's fewest cells a bit (a cell is a + b) *)
+  let cpb = if c.code = Linecoder.nrz then 1 else match Linecoder.cells_per_bit c.code with lo, _ -> max 1 lo | exception _ -> 1 in
   match c.timing with
-  | Rate { a; b } -> { p = k; p_top = cv a + cv b; sample = cv a; ours_clock = false; pause = false }
+  | Rate { a; b } -> { p = k; p_top = cpb * (cv a + cv b); sample = cv a; ours_clock = false; pause = false }
   | Clock_in { clock; _ } ->
       let mp = match e.pl.min_period clock.p_name with Some m -> m | None -> 10 in
       ignore pn;
@@ -305,20 +310,35 @@ let need_pin e k m x =
   let m0, x0 = Option.value ~default:(0, []) (List.assoc_opt k e.pneeds) in
   e.pneeds <- (k, (m0 lor m, List.sort_uniq compare (x0 @ x))) :: List.remove_assoc k e.pneeds
 
-(* the code's registers of the line code (today's port: nrz, manchester, the old code table's nrzi) *)
-let code_regs (c : coder) =
-  if c.code = Linecoder.nrz then (0, [])
+let is_nrz (c : Linecoder.t) = c = Linecoder.nrz
+
+(* the code's registers of the line code. With the coder (package R5,
+   tport section 7): x15 = Linecoder.port_word of the code packed in the
+   image's bank (nrz: x15 0, written only on a pin that is coded
+   elsewhere). Without: today's port (nrz, manchester, the old code
+   table's nrzi). *)
+let code_regs e (pn : pin) (c : coder) =
+  if e.coder_pkg then
+    if is_nrz c.code then (0, if Hashtbl.mem e.coded pn.p_id then [ (Tp.x_coder, 0) ] else [])
+    else
+      match e.packed c.code with
+      | Some pc -> (0, [ (Tp.x_coder, Linecoder.port_word pc) ])
+      | None -> unsup "code %s on %s: not in the image's bank" c.code.Linecoder.name pn.p_name
+  else if is_nrz c.code then (0, [])
   else if c.code = Linecoder.manchester then (bit Tp.m_manch true, [])
   else if c.code = Linecoder.nrzi then (0, Tp.Code.regs Tp.Code.nrzi)
-  else unsup "code %s: needs the coder bank (r5-coder)" c.code.Linecoder.name
+  else unsup "code %s: needs the coder bank (package R5)" c.code.Linecoder.name
 
 let config e (pn : pin) (c : coder) =
   let k = port e pn in
   Hashtbl.replace e.coders pn.p_id c;
   if c.lanes <> [] then unsup "lanes";
   (match c.until with Some _ -> unsup "coder.until: needs the coder bank's violation end (r5-coder)" | None -> ());
-  let cm, cx = code_regs c in
-  let idle = match c.idle with Low -> bit Tp.m_idle_drv true | High -> bit Tp.m_idle_drv true lor bit Tp.m_idle_lvl true | Released -> 0 in
+  let cm, cx = code_regs e pn c in
+  (* a coded line's Released idle is High (the pull-up, core.ml): idle_lvl
+     1 undriven, the coder's fresh level (Core_interp's rule too) *)
+  let rel_high = e.coder_pkg && not (is_nrz c.code) in
+  let idle = match c.idle with Low -> bit Tp.m_idle_drv true | High -> bit Tp.m_idle_drv true lor bit Tp.m_idle_lvl true | Released -> if rel_high then bit Tp.m_idle_lvl true else 0 in
   let edges = match (c.start_on, c.resync) with Some a, Some b when a <> b -> unsup "start_on and resync on different edges" | Some a, _ | None, Some a -> edge_bits (Some a) | None, None -> 0 in
   let tm =
     match c.timing with
@@ -378,6 +398,17 @@ let put e (pn : pin) (it : item) (at : reg option) =
   | Word { v; n; drive; read; check; rep; last; raw } ->
       if raw then unsup "Word raw: needs the coder bank (r5-coder)";
       let hunting = match coder_of e pn with Some c -> c.hunt | None -> false in
+      (* a hunt on a coded line (the coder): tport compares cells, the
+         pattern's bits flipped as the code reads them (Linecoder.hunt_flip) *)
+      let v =
+        match (coder_of e pn, v, n) with
+        | Some c, K p, K w when e.coder_pkg && c.hunt && read && (not drive) && not (is_nrz c.code) -> (
+            match Linecoder.hunt_flip c.code with
+            | Some true -> K (p lxor ((1 lsl w) - 1))
+            | Some false -> v
+            | None -> unsup "a hunt on code %s (not one cell a bit)" c.code.Linecoder.name)
+        | _ -> v
+      in
       (* a hunting read word's pattern is in the word's bit order (core.ml:
          first on the wire per msb); tport hs compares it newest read at
          bit 0: LSB first, reversed *)
@@ -600,7 +631,27 @@ type program = {
   result : L.result;
 }
 
-let lower ?(nregs = 6) (pl : place) (pr : process) =
+(* the package's ports have the line coder (tport section 7) *)
+let coder_pkg () = List.exists (fun p -> (Js_asic.Bchip.port_feat p).Tp.coder) (List.init Js_asic.Bchip.ports Fun.id)
+
+(* the codes a process configures (not nrz), with the pins: what the image's bank must hold *)
+let codes (pr : process) =
+  let l = ref [] in
+  List.iter (fun t -> List.iter (fun b -> iter_stmts (function Config (p, c) when not (is_nrz c.code) -> l := (p.p_name, c.code) :: !l | _ -> ()) b.body) t.blocks) pr.transactions;
+  List.rev !l
+
+(* the image's bank: Linecoder.pack ~rows of every code; the packed code
+   of each (by the code); Error naming the lines when they need more rows *)
+let bank ?(rows = Js_asic.Tport.default.rows) (lines : (string * Linecoder.t) list) =
+  let cs = List.sort_uniq compare (List.map snd lines) in
+  match Linecoder.pack ~rows cs with
+  | tab, endf, packed ->
+      let tbl = List.combine cs packed in
+      Ok (Linecoder.bank_words ~rows (tab, endf), Array.length tab, fun c -> List.assoc_opt c tbl)
+  | exception Failure m ->
+      Error (Printf.sprintf "%s; the lines: %s" m (String.concat ", " (List.map (fun (p, (c : Linecoder.t)) -> Printf.sprintf "%s %s (%d rows)" p c.name (Linecoder.states c)) lines)))
+
+let lower ?(nregs = 6) ?(packed = fun _ -> None) (pl : place) (pr : process) =
   (* register allocation: vars (and flags) by weighted use (a block that
      loops on itself counts 16 times), the most used in r2..r7 *)
   let counts = Hashtbl.create 16 in
@@ -624,8 +675,10 @@ let lower ?(nregs = 6) (pl : place) (pr : process) =
   in
   let e =
     { pl; home = Hashtbl.create 16; coders = Hashtbl.create 8; out = []; fresh = 0; polys = []; checked = Hashtbl.create 4; cache = None; centry = Hashtbl.create 8;
-      chans = Hashtbl.create 8; tables = Hashtbl.create 4; flags = Hashtbl.create 4; nets = Hashtbl.create 4; lconds = []; netl = []; pneeds = []; boot = []; co = []; max_on }
+      chans = Hashtbl.create 8; tables = Hashtbl.create 4; flags = Hashtbl.create 4; nets = Hashtbl.create 4; lconds = []; netl = []; pneeds = []; boot = []; co = []; max_on;
+      coder_pkg = coder_pkg (); packed; coded = Hashtbl.create 4 }
   in
+  all_stmts pr (function Config (p, c) when not (is_nrz c.code) -> Hashtbl.replace e.coded p.p_id () | _ -> ());
   (* pins whose flags the program reads or sets *)
   let rec ev_pins = function Flag p -> [ p ] | _ -> [] and exp_pins = function
     | Ev ev -> ev_pins ev

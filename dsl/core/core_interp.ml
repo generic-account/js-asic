@@ -204,7 +204,10 @@ let is_nrz (c : Linecoder.t) = c.name = "nrz" && not c.inv
 let configure t inst pt (c : Core.coder) =
   if c.lanes <> [] then unsupported "%s: lanes" inst.name;
   let ev x = eval t inst x in
-  let level_bits = match c.idle with Low -> 1 lsl Tport.m_idle_drv | High -> (1 lsl Tport.m_idle_drv) lor (1 lsl Tport.m_idle_lvl) | Released -> 0 in
+  (* a coded line's Released idle is High (the pull-up; core.ml): idle_lvl
+     1, not driven, the coder's fresh level (compile/core's rule too) *)
+  let rel_high = c.idle = Released && not (is_nrz c.code) in
+  let level_bits = match c.idle with Low -> 1 lsl Tport.m_idle_drv | High -> (1 lsl Tport.m_idle_drv) lor (1 lsl Tport.m_idle_lvl) | Released -> if rel_high then 1 lsl Tport.m_idle_lvl else 0 in
   let od = if c.od then 1 lsl Tport.m_od else 0 in
   let edges = ref None in
   let want e = match !edges with None -> edges := Some e | Some e' when e' = e -> () | Some _ -> unsupported "%s: two edge selections on %s" inst.name pt.pin.p_name in
@@ -244,7 +247,7 @@ let configure t inst pt (c : Core.coder) =
                 port is idle: Config blocks while busy). tport's mode write
                 does not move the pin (it moves at the next event): the
                 compiler adds what makes it so *)
-             glvl = b1 (c.idle = High); gdrv = b1 (c.idle <> Released) }
+             glvl = b1 (c.idle = High || rel_high); gdrv = b1 (c.idle <> Released) }
 
 (* ---- port commands ---- *)
 
@@ -255,6 +258,17 @@ let put_cmd t inst pt (item : Core.item) =
       if n < 1 || n > 16 then unsupported "%s: a word of %d bits" inst.name n;
       let v = eval t inst v in
       let msb = match pt.coder with Some c -> c.msb | None -> false in
+      (* a hunting word on a coded line: tport compares cells, the pattern's
+         bits flipped as the code reads them (Linecoder.hunt_flip) *)
+      let v =
+        match pt.coder with
+        | Some c when c.hunt && read && (not drive) && not (is_nrz c.code) -> (
+            match Linecoder.hunt_flip c.code with
+            | Some true -> v lxor ((1 lsl n) - 1)
+            | Some false -> v
+            | None -> unsupported "%s: a hunt on code %s (not one cell a bit)" inst.name c.code.name)
+        | _ -> v
+      in
       let wd = B.to_int (Sem.out_word ~msb:(b1 msb) ~n:(bi 5 n) (bi 16 v)) in
       let fl k b = if b then 1 lsl k else 0 in
       let f =
