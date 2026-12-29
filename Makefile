@@ -213,11 +213,11 @@ N ?= 200
 FUZZ_OUT ?= _build/fuzz-dsl
 fuzz-dsl:
 	dune build ./tools/fuzz/dsl/fuzz_dsl.exe
-	BARREL_VARIANT=C FUZZ_OUT=$(FUZZ_OUT) _build/default/tools/fuzz/dsl/fuzz_dsl.exe $(SEED) $(N)
+	FUZZ_OUT=$(FUZZ_OUT) _build/default/tools/fuzz/dsl/fuzz_dsl.exe $(SEED) $(N)
 
 # The ISA-level differential fuzzer (tools/fuzz/isa/fuzz_isa.ml): N random
 # multi-thread ISA A programs from SEED on the barrel chip's RTL against the
 # ISA reference executor; -cases the directed repros. REPRO=s shrinks seed s.
 fuzz-isa:
 	dune build ./tools/fuzz/isa/fuzz_isa.exe
-	BARREL_VARIANT=C _build/default/tools/fuzz/isa/fuzz_isa.exe -seed $(SEED) -n $(N) $(if $(REPRO),-repro $(REPRO),-cases)
+	_build/default/tools/fuzz/isa/fuzz_isa.exe -seed $(SEED) -n $(N) $(if $(REPRO),-repro $(REPRO),-cases)

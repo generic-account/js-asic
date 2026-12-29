@@ -34,10 +34,16 @@ exception Timing_violation of string
     they show a program that is right only at those costs. *)
 
 val create : ?jitter:int * int -> Ir.program -> t
-(** [~jitter:(seed, extra)] (default: the environment's
-    JS_ASIC_JITTER=seed:extra, else none): every run step takes its
-    checker cost plus a random 0..extra cycles, as a target whose runs
-    differ would (proto.mli Time). *)
+(** [~jitter:(seed, extra)] (default: [!default_jitter], else none):
+    every run step takes its checker cost plus a random 0..extra cycles,
+    as a target whose runs differ would (proto.mli Time). *)
+
+val default_jitter : (int * int) option ref
+(** The jitter of a [create] without [~jitter]: set by a bench's main
+    (dsl/heldout test_heldout.exe -jitter SEED:EXTRA). *)
+
+val jitter_of_string : string -> int * int
+(** "SEED:EXTRA" *)
 
 val pins : int (** 24 *)
 

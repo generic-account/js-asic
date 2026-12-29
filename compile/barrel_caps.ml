@@ -1,8 +1,8 @@
 (* Target capabilities the current chip (hw/src/bchip.ml) does not have:
    the compiler side of three hardware asks (docs/flow.md section 4,
    "hardware asks"). All are off for the chip as built, so its images are
-   unchanged; JS_BARREL_CAPS=copy,rewind,bytes (or all) turns them on for
-   a look at what the compiler would do with them. An image built with one
+   unchanged; jsc -caps copy,rewind,bytes (or all) turns them on for
+   a look at what the compiler would do with them (Barrel_image's ?caps). An image built with one
    on needs that hardware: it does not load on the current chip, and the
    e2e (which runs the current chip) is not meant to run with them.
 
@@ -39,11 +39,8 @@ let of_string s =
       | "bytes" -> { c with bytes = true }
       | "all" -> { copy = true; rewind = true; bytes = true }
       | "" | "none" -> c
-      | x -> invalid_arg ("JS_BARREL_CAPS: unknown capability " ^ x ^ " (copy, rewind, bytes, all)"))
+      | x -> invalid_arg ("jsc -caps: unknown capability " ^ x ^ " (copy, rewind, bytes, all)"))
     none (String.split_on_char ',' s)
-
-(* the chip's: none, unless JS_BARREL_CAPS asks *)
-let current () = match Sys.getenv_opt "JS_BARREL_CAPS" with Some s -> of_string s | None -> none
 
 (* ---------------- copy ---------------- *)
 

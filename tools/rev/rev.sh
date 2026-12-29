@@ -2,7 +2,7 @@
 # rev.sh HAND_BUILD_DIR REV_DIR -- the revision pipeline after the build
 # (make rev; docs/flow.md). Every step runs even if one before failed;
 # each writes its log in REV_DIR, and the summary reads them all:
-#   check    the checker, JS_ASIC_TARGET=barrel, per board  (check.txt)
+#   check    the checker, barrel target, per board       (check.txt)
 #   image    jsc -target barrel-a -emit: per board and combo the image
 #            and its fit; the interfaces' self-test (e2e/test/test_trace.ml:
 #            the trace comparator, every image's text form)   (images/, jsc.txt,

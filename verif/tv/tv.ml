@@ -306,7 +306,6 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
   in
   let home w = List.assoc_opt w cert.homes in
   let handler_addrs = List.map snd cert.handlers and state_addrs = List.map snd cert.states @ List.map snd cert.entries in
-  let cert = if Sys.getenv_opt "JS_TV_LOOPS" = Some "0" then { cert with Cert.loops = [] } else cert in
   (* software hunts: kept where the IR hunts that pattern on that line *)
   let cert =
     let hunts = ref [] in
@@ -405,7 +404,7 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
       underrun = (fun id -> not (List.mem id outc_chans));
       on_state = (fun st k -> let a = addrs_of c.tx k in a <> [] && not (st.evs = [] && List.exists (fun x -> List.mem x (self_addrs c)) a));
       loop = (fun _ n -> match loop_of c.tx n with (_, true) :: _ -> `Body | (_, false) :: _ -> `Head | [] -> `No);
-      merge = Sys.getenv_opt "JS_TV_IR_MERGE" <> Some "0";
+      merge = true;
       bitrun = (fun n -> match Jscompile.Barrel_cert.index_q n tx_nodes.(c.tx) with Some k -> List.assoc_opt (c.tx, k) cert.bitruns | None -> None) }
   in
   (* pins rest when a transaction ends, however it ends (proto.mli,
