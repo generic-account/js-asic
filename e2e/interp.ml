@@ -51,6 +51,31 @@ exception Timing_violation = R.Timing_violation
 
 type status = R.status = Idle | Busy | Done | Failed of int | Stopped
 
+(* E2E_REF=core (r5-interp): the closed-loop reference is the core
+   interpreter (dsl/core/core_interp.ml) for a program whose processes all
+   have core versions (Core_interp.covers); else the old one. *)
+module Cref = struct
+  module C = Jscore.Core_interp
+
+  type t = Old of R.t | Core of C.t
+
+  let create prog =
+    if Sys.getenv_opt "E2E_REF" = Some "core" && C.covers prog then Core (C.create prog) else Old (R.create prog)
+
+  let status = function Old r -> R.status r | Core c -> C.status c
+  let start = function Old r -> R.start r | Core c -> C.start c
+  let stop = function Old r -> R.stop r | Core c -> C.stop c
+  let write = function Old r -> R.write r | Core c -> C.write c
+  let write_elt = function Old r -> R.write_elt r | Core c -> C.write_elt c
+  let push = function Old r -> R.push r | Core c -> C.push c
+  let pop = function Old r -> R.pop r | Core c -> C.pop c
+  let read = function Old r -> R.read r | Core c -> C.read c
+  let read_elt = function Old r -> R.read_elt r | Core c -> C.read_elt c
+  let cycle = function Old r -> R.cycle r | Core c -> C.cycle c
+  let outputs = function Old r -> R.outputs r | Core c -> C.outputs c
+  let step = function Old r -> R.step r | Core c -> C.step c
+end
+
 type t = {
   i : R.t;
   mutable rtl : Rtl.t option;
@@ -62,7 +87,7 @@ type t = {
   mutable stopped : string list;
   mutable limit_hit : bool;
   (* r4-e2e-start: the closed-loop reference *)
-  c : R.t;
+  c : Cref.t;
   ctrace : Trace.t;
   crec : Trace.pins;
   cwait : (string * (unit -> unit)) Queue.t; (* calls waiting for an instance to be idle *)
@@ -185,7 +210,7 @@ let late (prog : Ir.program) (img : Js_asic.Bhost.image) =
 let crecord t now op inst name value = Trace.add t.ctrace (Host { t = now; op; inst; name; value })
 
 (* a call that needs the instance idle: now, or once it is *)
-let cwhen_idle t inst f = if Queue.is_empty t.cwait && R.status t.c inst <> Busy then f () else Queue.add (inst, f) t.cwait
+let cwhen_idle t inst f = if Queue.is_empty t.cwait && Cref.status t.c inst <> Busy then f () else Queue.add (inst, f) t.cwait
 
 let crefuse t what e = if t.cnote = "" then t.cnote <- Printf.sprintf "the closed-loop reference refused %s: %s" what (Printexc.to_string e)
 
@@ -197,7 +222,7 @@ let cpops_run t now =
     match Queue.peek_opt t.cpops with
     | None -> ()
     | Some (inst, name, last) -> (
-        match R.pop t.c inst name with
+        match Cref.pop t.c inst name with
         | Some x -> ignore (Queue.take t.cpops); crecord t now "pop" inst name (hex x); go ()
         | None -> if now >= last then (ignore (Queue.take t.cpops); go ()))
   in
@@ -209,30 +234,30 @@ let elt name = try Scanf.sscanf name "%[^[][%d]%!" (fun a i -> Some (a, i)) with
 let on_host t r op inst name v =
   let now = Rtl.now r in
   match (op, v) with
-  | "start", _ -> cwhen_idle t inst (fun () -> (try R.start t.c inst name with e -> crefuse t "a start" e); crecord t (Rtl.now r) "start" inst name "-")
-  | "stop", _ -> R.stop t.c inst; crecord t now "stop" inst "-" "-"
+  | "start", _ -> cwhen_idle t inst (fun () -> (try Cref.start t.c inst name with e -> crefuse t "a start" e); crecord t (Rtl.now r) "start" inst name "-")
+  | "stop", _ -> Cref.stop t.c inst; crecord t now "stop" inst "-" "-"
   | "write", Some v ->
-      let w () = match elt name with Some (a, i) -> R.write_elt t.c inst a i (cbits t inst name v) | None -> R.write t.c inst name (cbits t inst name v) in
+      let w () = match elt name with Some (a, i) -> Cref.write_elt t.c inst a i (cbits t inst name v) | None -> Cref.write t.c inst name (cbits t inst name v) in
       cwhen_idle t inst (fun () -> (try w () with e -> crefuse t "a write" e); crecord t (Rtl.now r) "write" inst name v)
-  | "push", Some v -> if R.push t.c inst name (cbits t inst name v) then crecord t now "push" inst name v else crefuse t "a push" (Failure "full")
-  | "read", _ -> crecord t now "read" inst name (hex (match elt name with Some (a, i) -> R.read_elt t.c inst a i | None -> R.read t.c inst name))
+  | "push", Some v -> if Cref.push t.c inst name (cbits t inst name v) then crecord t now "push" inst name v else crefuse t "a push" (Failure "full")
+  | "read", _ -> crecord t now "read" inst name (hex (match elt name with Some (a, i) -> Cref.read_elt t.c inst a i | None -> Cref.read t.c inst name))
   | "pop", Some _ -> Queue.add (inst, name, now + pop_slack t.prog) t.cpops; cpops_run t now
   | "pop", None -> Queue.add (inst, name, now) t.cpops; cpops_run t now
-  | "status", _ -> crecord t now "status" inst "-" (show_status (R.status t.c inst))
+  | "status", _ -> crecord t now "status" inst "-" (show_status (Cref.status t.c inst))
   | _ -> ()
 
 let on_cycle t n levels =
-  if R.cycle t.c <> n then failwith (Printf.sprintf "e2e: the closed-loop reference at %d, the RTL at %d" (R.cycle t.c) n);
+  if Cref.cycle t.c <> n then failwith (Printf.sprintf "e2e: the closed-loop reference at %d, the RTL at %d" (Cref.cycle t.c) n);
   (* the calls waiting for idle, in order *)
   let rec idle () =
     match Queue.peek_opt t.cwait with
-    | Some (inst, f) when R.status t.c inst <> Busy -> ignore (Queue.take t.cwait); f (); idle ()
+    | Some (inst, f) when Cref.status t.c inst <> Busy -> ignore (Queue.take t.cwait); f (); idle ()
     | _ -> ()
   in
   idle ();
   cpops_run t n;
-  Trace.sample t.crec n (Array.map (fun (o : out) -> (o.enable && o.value, o.enable)) (R.outputs t.c));
-  ignore (R.step t.c levels)
+  Trace.sample t.crec n (Array.map (fun (o : out) -> (o.enable && o.value, o.enable)) (Cref.outputs t.c));
+  ignore (Cref.step t.c levels)
 
 (* [~jitter] is the interpreter's (the RTL and the closed-loop reference
    have their own costs) *)
@@ -242,7 +267,7 @@ let create ?jitter (prog : Ir.program) =
   let ctrace = Trace.create () in
   let t =
     { i; rtl = None; prog; test = !current_test; note = ""; itrace; irec = Trace.pins itrace; stopped = []; limit_hit = false;
-      c = R.create prog; ctrace; crec = Trace.pins ctrace; cwait = Queue.create (); cpops = Queue.create (); widths = Hashtbl.create 8; cnote = "" }
+      c = Cref.create prog; ctrace; crec = Trace.pins ctrace; cwait = Queue.create (); cpops = Queue.create (); widths = Hashtbl.create 8; cnote = "" }
   in
   (match image prog with
   | Ok img -> (

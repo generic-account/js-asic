@@ -1,0 +1,4 @@
+(library
+ (name dut_core)
+ (wrapped false)
+ (libraries protodsl protointerp jscore hardcaml))
