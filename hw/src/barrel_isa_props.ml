@@ -214,7 +214,8 @@ let create (i : _ I.t) : _ O.t =
   let after_start = r host_start in
   let g_next_eff = mux2 after_start (sel pr.pr_pc) g_next in
   let lowest_k =
-    List.foldi (List.rev (bits_lsb hits_x)) ~init:(zero 2) ~f:(fun j acc h -> mux2 h (of_int ~width:2 (3 - j)) acc)
+    let n = width hits_x in
+    List.foldi (List.rev (bits_lsb hits_x)) ~init:(zero 2) ~f:(fun j acc h -> mux2 h (of_int ~width:2 (n - 1 - j)) acc)
   in
   let addr_ok =
     mux2
@@ -328,7 +329,9 @@ let create (i : _ I.t) : _ O.t =
   (* assumptions *)
   let busy_t = mine_f |: mine_d |: mine_x_any |: mine_w_any in
   let legal =
-    implies (host_start |: host_stop) ~:busy_t
+    (* T is one of the package's threads *)
+    (if Barrel.threads < 8 then tid <:. Barrel.threads else vdd)
+    &: implies (host_start |: host_stop) ~:busy_t
     &: implies host_start ~:(sel pr.pr_running)
     &: implies mine_x (S.encodable word_x)
     &: implies bi.ch_t_ok (o.ch_push |: o.ch_pop)

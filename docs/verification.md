@@ -251,7 +251,8 @@ arbitration.
 For a protocol P on the barrel chip:
 
 1. Layer 1: the barrel runs each ISA A instruction as Bisa_step says
-   (make formal-isa, all classes proved, variant C), with Bisa_sem's
+   (make formal-isa, all classes proved, variant C; packages default,
+   B and C: make formal-isa PKG=X), with Bisa_sem's
    data semantics, the same functor TV (isa_sem.ml) and barrel_check
    instantiate. The port/channel side of Bisa_step and TV's isa_exec.ml
    are two readings of bisa.ml sections 1-3 (not one definition yet).
@@ -270,12 +271,15 @@ For a protocol P on the barrel chip:
    synthesis on CMOS5L cells, flops cut and matched (by name, then by
    simulation), every partition proved (top: 62/62 partitions, 24 454
    obligations, 3 712 / 3 652 flops); the pad synchronisers checked; a
-   one-gate mutant caught. Not covered: the FSM re-encoding step (yosys
-   `fsm`, its check has no teeth yet), latch and SRAM macro behaviour
-   (cut at their pins), timing, a real LibreLane netlist (`NETLIST=`;
-   only a stand-in was checked). Run on the RTL of dsl-v4 13bd8af (before
-   layer 1's decoder fixes and r4-single's variant-C-only barrel): rerun
-   `make eqy` on the merged RTL.
+   one-gate mutant caught. The taped-out netlists: `make eqy PKG=C` /
+   `PKG=B NETLIST=` the GDS runs' (dvC, dvB-d48) post-PnR final/pnl and
+   synthesis final/nl netlists against the current RTL: equivalent, C
+   31/31 partitions (12 337 obligations), B 35/35 (13 813), with the FSM
+   state invariant and one refinement round (verif/eqy/README.md). Not
+   covered: the FSM re-encoding step (yosys `fsm`, its check has no
+   teeth yet), latch and SRAM macro behaviour (cut at their pins),
+   timing. The default package's blocks and top were last checked on
+   dsl-v4 13bd8af.
 
 Therefore every behaviour of the chip on such a line satisfies P's
 monitor. The interfaces each pair of layers shares, and the check behind
@@ -510,6 +514,28 @@ NOP: the zero word. With yices the ALU classes and CRC did not finish in
 Non-vacuity: each class's cover task c_<class> (depth 18) REACHED its X+2
 check from reset, all 85 in step 13 (reset, the host's start of T, F, D,
 X, W, X+2), 64 s at most.
+
+Round 4, r4-hwproof (dsl-v4 f894300 + r4-hwproof; same engine and depth;
+GCE c2d-standard-16 x3, 10 tasks per machine): `make formal-isa` and
+`make formal-isa PKG=C` / `PKG=B` (CHIP_PKG: the package's threads,
+ports and ~on entries; Bisa_step's port space is the package's ports, a
+port op on another port is not encodable; T is one of the package's
+threads). Every class PROVED (unbounded) and every cover REACHED (step
+13), in all three packages:
+
+| package | prove tasks | PROVED | longest | covers REACHED | longest |
+|---|---|---|---|---|---|
+| default (8 threads, 20 ports, 4 ~on) | 86 | 86 | 321 s (SUB_r) | 85 | 83 s |
+| C (4 threads, 6 ports, 2 ~on) | 86 | 86 | 131 s (ADDC_r) | 85 | 63 s |
+| B (6 threads, 6 ports, 2 ~on) | 86 | 86 | 254 s (ADD_r) | 85 | 57 s |
+
+AT was UNKNOWN before (induction fails at depth 6 and 10, basecase
+clean). No invariant was missing: Bisa_step still had AT's pre-Bisa-5
+guard (late iff d = T - w - 3 <= 0, so T - w = 4 exact), while bisa.ml
+section 2 (Bisa 5) and the RTL make T - w = 4 (d = 1) late too. The
+counterexample needs T set 4 cycles ahead of the AT's W, deeper than the
+basecase's 6 steps from reset, so only induction saw it. Bisa_step now
+reads the ISA text (late iff d <= 1); AT PROVED in 19-32 s.
 
 ### Bugs found
 

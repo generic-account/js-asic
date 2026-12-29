@@ -96,7 +96,9 @@ module Make (C : Comb.S) = struct
     ; mem_dout : t
     }
 
-  let nports = 20
+  (* the chip's ports (its package's, CHIP_PKG: 20 by default); a port op
+     on another port number (but a cond pseudo-port) is not encodable *)
+  let nports = Chip_pkg.Pkg.current.ports
   let event e = concat_lsb (List.map e.pflags ~f:(fun f -> f <>:. 0))
 
   let source e src =
@@ -109,7 +111,7 @@ module Make (C : Comb.S) = struct
   let fire (st : st) ~source =
     let hits = List.map st.on ~f:(fun o -> o.armed &: source o.src) in
     let any = List.reduce_exn hits ~f:( |: ) in
-    let k = List.foldi (List.rev hits) ~init:(zero 2) ~f:(fun j acc h -> mux2 h (of_int ~width:2 (3 - j)) acc) in
+    let k = List.foldi (List.rev hits) ~init:(zero 2) ~f:(fun j acc h -> mux2 h (of_int ~width:2 (List.length hits - 1 - j)) acc) in
     any, k, mux k (List.map st.on ~f:(fun o -> o.vec))
   ;;
 
@@ -492,9 +494,10 @@ module Make (C : Comb.S) = struct
     (* the word: OUTC's popped (or held) one *)
     let word = mux2 x.outc_mine st0.stash_d e.mem_dout in
     let wd_outc = D.out_word ~msb:(x.msb_n <>:. 0) ~n:(mux2 (x.msb_n ==:. 0) (of_int ~width:5 16) x.msb_n) word in
-    (* AT: d = T - w - 3 (w the W cycle), guarded *)
+    (* AT: d = T - w - 3 (w the W cycle), guarded: exact for
+       5 <= T - w <= 4098 (Bisa 5: T - w = 4, d = 1, is late) *)
     let d = x.tt_x -: e.time_w -:. 3 in
-    let past = msb d |: (d ==:. 0) in
+    let past = msb d |: (d <:. 2) in
     let far = ~:(msb d) &: (d >=:. 4096) in
     let late = past |: far |: pbit e.busy_w in
     let at_wd = mux2 past (of_int ~width:16 1) (mux2 far (of_int ~width:16 4095) d) in

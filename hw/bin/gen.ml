@@ -304,10 +304,8 @@ let () =
             Chip_pkg.Pkg.current.name P.name block block P.name block))
     pkg_props;
   (* the per-instruction proof (verif/hw/barrel_isa.sby, make formal-isa),
-     at the default package's widths only (4 ~on entries, 6-bit ports):
-     another CHIP_PKG skips it (it raised, breaking formal-pkg, pkg_area) *)
-  if Chip_pkg.Pkg.is_default
-  then (
+     at the current package's threads, ports and ~on entries (CHIP_PKG) *)
+  (
     let module C = Circuit.With_interface (Js_asic.Barrel_isa_props.I) (Js_asic.Barrel_isa_props.O) in
     write_verilog
       (Filename.concat formal_dir (Js_asic.Barrel_isa_props.name ^ ".v"))
