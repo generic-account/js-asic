@@ -181,8 +181,12 @@ let fz_crc_const () =
   one_tx "crc" P.crc_sender "crc_const" 600 (wave 1 20 (b7 @ crc_bits ~width:8 ~poly:7 b7));
   one_tx "parity" P.par_sender "par_const" 300 (wave 1 20 [ false; false; true; true ])
 
-(* D8: a stays low: ~: rises a holds at once *)
+(* D8: a stays low: ~: rises a holds at once.  D10 (no chip, so here
+   rather than its own e2e test): a wait with a timeout on a channel and
+   a pin is refused by the checker, as by the compiler *)
 let fz_neg_edge () =
+  print_endline "fuzz D10: a wait with a timeout on a channel and a pin";
+  check "refused" (match barrel_program "chanpin" [ place P.chan_or_pinner P.[ a => ui 1 ] ] with _ -> false | exception _ -> true);
   print_endline "fuzz D8: a negated edge in a wait";
   let pa = barrel_program "negedge" [ place P.neg_edger P.[ a => ui 1 ] ] in
   let bn = bench [ pa ] [ ("a", [ (0, ui 1) ]) ] in
@@ -196,11 +200,6 @@ let fz_neg_edge () =
   run bn 200;
   check_eq "timeout: done" show_status I.Done (I.status c inst);
   check_eq "pushed" show_ints [ 1; 1 ] (drain c inst "log")
-
-(* D10: refused by the checker, as by the compiler *)
-let fz_refused () =
-  print_endline "fuzz D10: a wait with a timeout on a channel and a pin";
-  check "refused" (match barrel_program "chanpin" [ place P.chan_or_pinner P.[ a => ui 1 ] ] with _ -> false | exception _ -> true)
 
 (* The TT demo board (e2e/tt/tt_script.ml): UART transmitter and receiver
    and the SPI target, three threads; the controller writes register 5 <-
@@ -236,4 +235,4 @@ let tt_spi () =
 
 let tests =
   [ ("flag_fuzz_hold", fz_hold); ("fuzz_rx1", fz_rx1); ("fuzz_chars_msb", fz_chars_msb); ("fuzz_chars_nrzi", fz_chars_nrzi); ("fuzz_bits_msb", fz_bits_msb);
-    ("fuzz_nrzi_bits", fz_nrzi_bits); ("fuzz_crc_const", fz_crc_const); ("fuzz_neg_edge", fz_neg_edge); ("fuzz_refused", fz_refused); ("tt_spi", tt_spi) ]
+    ("fuzz_nrzi_bits", fz_nrzi_bits); ("fuzz_crc_const", fz_crc_const); ("fuzz_neg_edge", fz_neg_edge); ("tt_spi", tt_spi) ]

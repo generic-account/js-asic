@@ -2136,6 +2136,7 @@ and crc_feed1 st fr r n =
 
 (* ---- the port: one OUT / IN ---- *)
 
+let use_else_junction = ref (flag "JS_BARREL_ELSE_JUNCTION" true) (* r4-fuzzfix: an ~else_ block's junction (else_label) *)
 let use_pack = ref (flag "JS_BARREL_PACK" true) (* consecutive send items packed into one word *)
 
 (* an item of n bits: register r or (Wi) a constant *)
@@ -3328,11 +3329,16 @@ and else_label ?cont ?(keep = false) st fr (steps : node list) =
   let keep = keep && cont = None && (match fr.rxn with Some n -> fr.recv && List.assoc_opt fr.port st.armed = Some n && List.mem fr.port st.rx_open | None -> false) in
   let tbl = if keep then st.kept_elses else st.elses in
   (* r3-b2: a block that goes on at [cont] is its receive's own *)
+  (* r4-fuzzfix: the block's junction: from the transfer each ~else_
+     leaves (st.cur), through the block's label, so a shared block gets
+     every source (resolve_junctions); the block's ops and holds count *)
+  let from l = if !use_else_junction then match st.cur with Some x -> st.jedges <- (l, (Jx x, [])) :: st.jedges | None -> () in
   match (if cont = None then List.find_opt same tbl else None) with
   (* /r3-b2 *)
-  | Some (_, _, _, _, l) -> l
+  | Some (_, _, _, _, l) -> from l; l
   | None ->
   let l = label st in
+  from l;
   if cont = None then (if keep then st.kept_elses <- (fr.port, steps, states, ons, l) :: st.kept_elses else st.elses <- (fr.port, steps, states, ons, l) :: st.elses);
   let rxo = List.filter (( <> ) fr.port) st.rx_open in
   let rxo = if keep then fr.port :: rxo else rxo and rxq0 = if keep then [ (fr.port, Option.get fr.rxn) ] else [] in
@@ -3353,6 +3359,12 @@ and else_label ?cont ?(keep = false) st fr (steps : node list) =
           (* after the cut, no transfer goes on *)
           st.last_line <- None;
           place st l;
+          (* r4-fuzzfix: a junction goes on here (it was a cut, so the
+             time from an ~else_ to the next transfer on the port, a goto's
+             or one in the block, was never checked). Its sources are the
+             transfers the ~else_s leave, timed from their ends as on the
+             ok path; JS_BARREL_ELSE_JUNCTION=0 restores the cut *)
+          if !use_else_junction then st.pend <- [ (Jl l, []) ] (* r4-fuzzfix *);
           if not keep then emit st (Pabort { p = fr.port });
           !steps_ref st steps;
           (* r3-b2: then the steps after the receive, unless it jumped *)
