@@ -20,7 +20,7 @@ one() { # board files... ; main text in $MAIN
   for f in "$@"; do cp "$f" "$d/"; done
   printf '%s\n' "$MAIN" > "$d/main_check.ml"
   local mods=""; for f in "$@"; do mods="$mods $(basename "$f")"; done
-  if ! (cd "$d" && ocamlfind ocamlopt -package $RT -linkpkg -w -a -ppx "$H/ppx/proto.exe --as-ppx" -I "$H/lib/protodsl" "$H/lib/protodsl/protodsl.cmxa" $mods main_check.ml -o chk) > "$d/build.log" 2>&1; then
+  if ! (cd "$d" && ocamlfind ocamlopt -package $RT -linkpkg -w -a -ppx "$H/ppx/proto.exe --as-ppx" -I "$H/lib/chip_pkg" "$H/lib/chip_pkg/chip_pkg.cmxa" -I "$H/lib/protodsl" "$H/lib/protodsl/protodsl.cmxa" $mods main_check.ml -o chk) > "$d/build.log" 2>&1; then
     echo "check $b FAIL build: $(head -c 300 "$d/build.log" | tr '\n' ' ')" >> "$OUT/check.txt"; return
   fi
   if JS_ASIC_TARGET=barrel prlimit --data=3000000000 -- "$d/chk" > "$d/run.log" 2>&1; then
