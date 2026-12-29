@@ -148,6 +148,11 @@ let write ~dir (inst : Ir.instance) (i : Barrel.inst) =
       | None -> failwith ("Barrel_cert: no record of the lowering of " ^ i.name)
       | Some info ->
           let la = C.layout_a r.code in
+          (* a word that does not encode: the instance does not compile for
+             this chip (jsc reports it); no certificate *)
+          match Array.map Js_asic.Bisa.encode_a la.a_ops with
+          | exception Invalid_argument m -> Printf.eprintf "Barrel_cert: %s.%s: no certificate (%s)\n" i.board i.name m
+          | _ ->
           let file = Filename.concat dir (Printf.sprintf "%s.%s.cert" i.board i.name) in
           let oc = open_out file in
           let p fmt = Printf.fprintf oc fmt in
