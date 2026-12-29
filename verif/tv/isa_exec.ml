@@ -47,6 +47,7 @@ type port = {
   drop : bool; (* lost: the next item op is dropped *)
   mode : int option; (* the configured mode, if known *)
   armed : bool; (* rep is an armed RX word whose first instance is not made yet *)
+  ahead : (int * E.ev list) option; (* the last item, an RX word: its slots, the events just after them *)
 }
 
 type st = {
@@ -89,7 +90,7 @@ let k16 = Isa_sem.k16
 
 (* JS_TV_LENIENT=1: a PCFG on a port with a repeating word stops it (to see past that finding) *)
 let lenient = ref (Sys.getenv_opt "JS_TV_LENIENT" = Some "1")
-let no_port = { res = []; rep = None; lost = S.fls; mis = S.fls; idle = true; drop = false; mode = None; armed = false }
+let no_port = { res = []; rep = None; lost = S.fls; mis = S.fls; idle = true; drop = false; mode = None; armed = false; ahead = None }
 
 exception Stuck_op of string
 exception Unsup_op of string
@@ -252,7 +253,7 @@ let put_word env p st (w : word) : (st, fin) Either.t list =
     else
     let lost0 = pt.lost in
     let st, pt, reads = shift env p st pt w in
-    let pt = { pt with rep = (if w.wf.rep then Some w else None) } in
+    let pt = { pt with rep = (if w.wf.rep then Some w else None); ahead = (if w.wf.tx || w.wf.rep || not w.wf.keep then None else Some (List.length w.wtx, st.evs)) } in
     if w.wf.arb && w.wf.tx && not (S.to_bool pt.lost = Some false) && lost0 != pt.lost then
       (* lost in this word: it becomes a repeating RX word, its reads kept,
          the next item dropped *)
@@ -552,7 +553,21 @@ let step_op env st : (st, fin) Either.t list =
          chunk is the first chunk's (norm merges them) *)
       let chained k = match st.evs with E.Wait (k', false) :: _ when k' = k -> true | _ -> false in
       let rxv s = match B.decode_src s with S_rxv _ -> true | _ -> false in
+      let txr s = match B.decode_src s with S_txr p -> Some p | _ -> None in
       if rxv src0 && src1 = none then [ Either.Left st ] (* a word: the IN after it takes it *)
+      else if txr src0 <> None && src1 = none then (
+        (* Barrel_lower else_label: the abort of a word queued ahead of
+           its tests (hoist_after_in) waits until the word is current (the
+           tested bit is through), then PABORT stops it in its first
+           bit's first phase: none of its slots happen (assumed timing,
+           docs/verification.md). Else a wait for room: no event *)
+        let p = Option.get (txr src0) in
+        let pt = port st p in
+        match (pt.ahead, (if next < Array.length env.ops then Some env.ops.(next) else None)) with
+        | Some (n, l), Some (B.Pabort { p = p' }) when p' = p && l == st.evs && pt.res <> [] ->
+            let rec drop k l = if k = 0 then l else match l with _ :: r -> drop (k - 1) r | [] -> [] in
+            [ Either.Left (set_port { st with evs = drop n st.evs } p { pt with ahead = None; res = [] }) ]
+        | _ -> [ Either.Left st ])
       else if rxv src0 then
         (* a word, or the condition first (a stream ~until: then out) *)
         let k = key src1 in

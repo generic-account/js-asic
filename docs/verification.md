@@ -355,6 +355,14 @@ ISA port model (isa_exec.ml; versions in docs/flow.md's interface table):
   each pin a `drive` moves that is no line's tx or clock, to its rest
   (an output low, else released), as barrel_lower's DRVs before DONE /
   FAIL (r3-b1). A line's tx and clock pins rest at its idle (the port).
+- A word queued ahead of its tests (barrel_lower hoist_after_in: an RX
+  word after the IN of a tested bit, before the branch to the ~else_)
+  that the ~else_ block stops with `WAIT txr; PABORT` has no slots: the
+  WAIT ends when the word becomes current (the tested bit is through),
+  and the PABORT lands in its first bit's first phase, before any edge
+  of it but the bit boundary (the rest's). Assumed timing (r4-tvfix,
+  bug L): the abort is 2 ops after the word's start, within t_low (mdio:
+  12 cycles). A WAIT on txr otherwise is no event.
 - PCFG on a port waits for idle. A repeating word is never idle, so a
   PCFG while one is current blocks for ever (refuted). `JS_TV_LENIENT=1`
   instead lets the PCFG stop it (to see what else a board has).
@@ -582,7 +590,7 @@ H. **Compiler, likely** (r4-int; PROVED in the round-4 survey, so a
    ISA clocks the value's 16 bits first and fails after them (64). TV:
    "cut t0 @0: line 178/178/177: 64 slots (ISA) vs 48 (IR)". The e2e
    mdio test FAILs too (pin change #452, interval 4087 for 12), not
-   traced to this yet. TV_XFAIL.
+   traced to this yet. **Fixed** (r4-tvfix, see L).
 I. **TV limit, likely** (r4-int; PROVED in the survey), sent: "cut
    t0.loop22 @56: ISA reaches 71, IR state t0.loop64": at a nibble's
    skip loop the ISA's choice of the next nibble reads a register
@@ -756,11 +764,26 @@ L. (= H) mdio/mdio_controller, a read: the data word (`OUT p0, r0, 16 keep`
    MDC past where the DSL fails (TV counts the 16: 32 slots vs 16; the
    hardware's PABORT cuts it short). param#182 (no_preamble) = 1.
    Owner decision: read-ahead as timing, or fail before the word.
+   **Fixed** (r4-tvfix) as read-ahead: without the hoist mdio has no
+   slot count at all (image "slots > 8"), so the word stays queued
+   ahead, and the ~else_ block waits for it to become current (`WAIT
+   txr`) before its PABORT. That also fixes the wire: the PABORT at the
+   TA's result cut the TA bit's MDC high to 8-9 cycles of 12 (the e2e
+   mdio FAIL at #225, cycle 3084: now passes it; the next divergence,
+   #322, is the bench PHY answering the open-loop interpreter's poll
+   during the RTL's absent-PHY read, "open-loop ref differs"). TV
+   models the abort (TV assumptions, the word queued ahead): PROVED.
+   e2e regression `mdio_absent` (strict, 2 cycles: FAILs without the
+   WAIT, interval 9 for 12).
 M. sd/sd_host: "cut t0.m0.s1 @236: the ISA blocks for ever: 457 PCFG
    p0, x127, r0: ... a repeating word is current": the CMD port's
    repeating RX word (261 `OUT p0, r5, 1 keep rep`) is not stopped
    before the DAT busy check's PCFG, which waits for idle (bug A's
-   class).
+   class). **Fixed** (r4-tvfix, barrel_lower wait_send_end: stop_rx on
+   the send's port before its wait for idle; one PABORT, in init's R1b
+   busy; no other board's code changes). TV then: STUB, no refutation (bounded paths past the
+   deadline, and `WAIT 88, 32`, T or rxv p0, unsupported), off
+   TV_XFAIL.
 N. cec/cec_device (barrel_lower soft_pulses_tx, the monitored /
    arbitration readback): `RDP tr, p; CMP tr, src; BNZ fail` compares
    the pin with src, the word after its SHR (the bits left and the

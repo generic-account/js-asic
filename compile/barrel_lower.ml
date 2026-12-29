@@ -1783,6 +1783,10 @@ and jump_true st (c : expr) l =
 
 (* ---------------- Timing helpers ---------------- *)
 
+(* r4-tvfix: the ~else_ labels a branch between an IN and a word
+   hoisted ahead of it jumps to (hoist_after_in), per lowering *)
+let ahead_aborts : (st * int) list ref = ref []
+
 let rec event_ev st kind bits =
   flush_pack st;
   let kind = match (kind, st.acc) with Ev_out, B.Out { f = { keep = true; seg = false; _ }; _ } :: _ when bits > 0 -> Ev_cap | _ -> kind in
@@ -1847,6 +1851,7 @@ and hoist_after_in st x _kind _bits =
           else (
             match strip (out :: between) st.c.rev with
             | Some r ->
+                List.iter (fun (o : B.op) -> match o with B { target; _ } | Bi { target; _ } -> ahead_aborts := (st, target) :: !ahead_aborts | _ -> ()) between;
                 st.c.rev <- List.map (fun o -> C.Op o) between @ [ C.Op out ] @ r;
                 x.x_trace <- Ev { kind = _kind; bits = _bits; pre = [ out ] } :: x.x_trace;
                 st.acc <- between;
@@ -3609,6 +3614,14 @@ and else_label ?cont ?(keep = false) st fr (steps : node list) =
           (* after the cut, no transfer goes on *)
           st.last_line <- None;
           place st l;
+          (* r4-tvfix (bug L): a word queued ahead of the tests that
+             branch here (hoist_after_in) is behind the tested bit: wait
+             until it is current (txr: the tested bit is through, as the
+             DSL fails at its end), then stop it in its first phase. An
+             abort right at the IN's result cut the bit short (mdio: MDC
+             high 8 cycles of 12) *)
+          if (not keep) && List.exists (fun (s, l') -> s == st && l' = l) !ahead_aborts then
+            emit st (Wait { src0 = B.src_port fr.port 0; src1 = B.src_none; target = 0 });
           if not keep then emit st (Pabort { p = fr.port });
           !steps_ref st steps;
           (* r3-b2: then the steps after the receive, unless it jumped *)
@@ -6214,6 +6227,10 @@ let wait_send_end st ~port ~cport =
   match (st.last_line, st.last_port) with
   | Some (_, x0), Some p0 when (not x0.x_recv) && p0 <> port && Some p0 <> cport && not (match !send_waited with Some x -> x == x0 | None -> false) ->
       send_waited := Some x0;
+      (* r4-tvfix (bug M): a receive left running on p0 since (sd's
+         response, its repeating RX word) is never idle: stop it first
+         (bug A's class), else the PCFG blocks for ever *)
+      stop_rx st p0;
       emit st (Pcfg { p = p0; reg = 3; sub = Pm.x_wait; b = R 0 });
       Some p0
   | _ -> None
@@ -8241,6 +8258,7 @@ let candidates (inst : instance) =
 (* [chosen]: the var words promoted (to r7, r6, ...); default: the
    [promote] most used *)
 let lower ?chosen ?(promote = 0) (inst : instance) =
+  ahead_aborts := [] (* r4-tvfix: one lowering's *);
   let inst = { inst with process = Protodsl.Barrel_model.lx_preload inst.process } (* lx-clock: ~preload *) in
   (match Protodsl.Barrel_model.unlowered inst.process with
   | [] -> ()
