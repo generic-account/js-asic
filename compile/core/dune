@@ -1,0 +1,7 @@
+; The core's compiler (dsl/core/core.ml to ISA A): one fixed op pattern
+; per statement plus register allocation (core_lower.ml), the schedule
+; check (core_time.ml), and the instance the image builder takes
+; (core_barrel.ml: Barrel.inst with a Barrel_lower.result-shaped lowering).
+(library
+ (name jscore_compile)
+ (libraries jscore js_asic protodsl jscompile chip_pkg linecoder))

@@ -119,6 +119,23 @@ let image (prog : Ir.program) =
       let r =
         try
           let insts = Jscompile.Barrel.compile_program prog.prog_name prog in
+          (* r5-lower: E2E_CORE=1: an instance whose process has a core version
+             (dsl/core/boards/registry.ml) runs the core-compiled code *)
+          let insts =
+            if Sys.getenv_opt "E2E_CORE" = None then insts
+            else
+              List.map2
+                (fun (ii : Ir.instance) (bi : Jscompile.Barrel.inst) ->
+                  match Jscore_boards.Registry.find ii.process.p_name with
+                  | None -> bi
+                  | Some r ->
+                      let c = Jscore_compile.Core_barrel.compile ~min_period:r.min_period ~board:prog.prog_name ii (r.make ()) in
+                      Printf.printf "  core %s (%s): words %d slots %s (old: words %d slots %s)%s%s\n" ii.i_name ii.process.p_name c.inst.a_words
+                        (match c.slots with Some k -> string_of_int k | None -> ">8") bi.a_words (match bi.slots_a with Some k -> string_of_int k | None -> ">8")
+                        (match c.inst.error with Some m -> " ERROR " ^ m | None -> "") (if c.why = "" then "" else " (check: " ^ c.why ^ ")");
+                      c.inst)
+                prog.instances insts
+          in
           let b = Jscompile.Barrel_image.of_program ~board:prog.prog_name prog insts in
           (* E2E_DETAILS: the compiler's per-instance report (jsc -v) *)
           if Sys.getenv_opt "E2E_DETAILS" <> None then List.iter (fun i -> Jscompile.Barrel.details i; Jscompile.Barrel.listing i) insts;
