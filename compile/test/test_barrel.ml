@@ -956,7 +956,7 @@ let () =
       (* r3-de: the held entries' counters (CLR cnt mask), and each thread's
          run-time tick selects at the head of its pre-runs *)
       let held = List.fold_left (fun m (j, (_, _, c, _)) -> if c land 3 = Js_asic.Cond.m_held then m lor (1 lsl (8 + j)) else m) 0 (List.mapi (fun j c -> (j, c)) b.image.conds) in
-      let is_clr (o : B.op) = match o with Pcfg { p; reg; b = I m; _ } -> B.is_cond_port p && reg = B.ca_clr && m = held | _ -> false in
+      let is_clr (o : B.op) = match o with Pcfg { p; reg; b = I m; _ } -> B.is_cond_port p && reg = B.ca_clr && m land 0xFF00 = held (* r4-t: with their fired bits *) | _ -> false in
       let ci_len tid = match (List.nth cinsts tid).Barrel.lowered with Some r -> List.length r.layout.cond_init | None -> 0 in
       (* /r3-de *)
       List.iter

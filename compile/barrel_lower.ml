@@ -256,6 +256,52 @@ let flush_pack st =
       st.pack <- None
   | None -> ()
 
+(* r4-t: hold chains. After a constant hold, T is its deadline: the
+   interpreter's next step starts there (Proto.Cost: the steps after it
+   cost their run cycles). A later hold reached through untimed steps
+   only (drives, assignments: no op that moves T or waits, no label) is
+   timed from that T (ADDT T+): its n, plus the interpreter's cost of
+   the steps between and its own setup. Each hold of a chain then ends
+   where the interpreter's does (a constant apart), not n plus the ops
+   between after the last (the 1-Wire master's ~20 cycles a step).
+   [t_anchor]: Some k, the interpreter's cycles since T. *)
+let use_hold_chain = ref (flag "JS_BARREL_HOLD_CHAIN" true)
+let t_anchor : int option ref = ref None
+let t_dirty = ref false
+
+(* r4-t: ~elapsed counts from the end of the timed step before its wait
+   (the interpreter's ec_base), not from the wait's start. When the steps
+   between are drives, assignments and pushes that do not use the var,
+   the hold or wait before stores TIME at its exit into the var's first
+   word ([el_next]: its id, set while that step lowers), and the wait
+   takes it as its start ([el_pre]); else its own TIME at its start. *)
+let use_el_anchor = ref (flag "JS_BARREL_ELAPSED_ANCHOR" true)
+let use_wide_elapsed = ref (flag "JS_BARREL_WIDE_ELAPSED" true)
+let el_next : int option ref = ref None
+
+(* r4-t: a drive after a send, before any other timed step, commits at
+   the send's release in the interpreter (timed_begin's S2): a DRV of
+   another port waits for the send's port to go idle first (modbus's DE
+   fell with the request's last characters still queued). [prev_send]:
+   that port, through drives and assignments. *)
+let use_drive_release = ref (flag "JS_BARREL_DRIVE_RELEASE" true)
+let prev_send : int option ref = ref None
+let el_pre : int option ref = ref None
+
+let mentions id (n : node) =
+  let hit = ref false in
+  List.iter (T.iter_expr (fun (x : expr) -> match x.e with Reg (_, _, i) when i = id -> hit := true | _ -> ())) (T.node_exprs n);
+  !hit
+
+let rec next_elapsed (l : node list) =
+  match l with
+  | Wait (c, t, Some ({ e = Reg (_, _, id); _ } as d), _) :: _ ->
+      if mentions id (Wait (c, t, None, [])) || List.exists (fun _ -> false) [ d ] then None else Some id
+  | ((Assign _ | Push _ | Drive _) as n) :: rest -> (
+      match next_elapsed rest with Some id when not (mentions id n) -> Some id | _ -> None)
+  | _ -> None
+(* /r4-t *)
+
 (* r3-a *)
 let use_defer_held = ref (flag "JS_BARREL_DEFER_HELD" true)
 
@@ -281,6 +327,8 @@ and emit st o =
 (* /r3-a *)
 
 and emit0 st o =
+  (* r4-t: an op that moves T or waits ends a hold chain's anchor *)
+  (match o with Addt _ | Sett _ | At _ | Wait _ | On _ | Off _ -> t_dirty := true | _ -> ());
   if not (pack_plain o) then flush_pack st;
   C.emit st.c o;
   st.attr <- (o, st.cat) :: st.attr;
@@ -319,6 +367,7 @@ let with_cat st c f =
 let label st = C.new_label st.c
 let place st l =
   flush_pack st;
+  t_anchor := None (* r4-t: a join *);
   C.place st.c l
 
 (* ---------------- Registers ---------------- *)
@@ -1926,7 +1975,14 @@ let nrzi_rx st fr d n =
       alu st XOR d d (I (mask n));
       release st t
 
-let crc_feed st fr r n =
+let rec crc_feed st fr r n =
+  (* r4-t: inside chars, each character's data byte is fed once, by the
+     character itself (emit_char, and the receive's char read, with
+     [chars = None]); the field or stream word that makes it is not fed
+     again (modbus: every request byte went into the CRC twice) *)
+  if fr.chars <> None then () else crc_feed1 st fr r n
+
+and crc_feed1 st fr r n =
   with_cat st "CRC and parity" @@ fun () ->
   (* data bits r[n-1:0] in line order: <= 8 per op *)
   (* r3-de: MSB first, the op steps over the top n bits of the byte
@@ -4343,11 +4399,11 @@ let line_setup st port ~cport (l : line) =
 (* WAIT [src] or n cycles (T := now + n): src jumps to [ok], the timeout
    falls through; over Barrel_model.t_max (T is a 16-bit compare: less than
    2^15 ahead) a loop of chunks *)
-let long_timer st n ~src ~ok =
+let long_timer ?(base = 1) st n ~src ~ok =
   let wait () = emit st (Wait { src0 = B.src_t; src1 = src; target = ok }) in
   let tm = Rm.t_max in
   if n <= tm then (
-    emit st (Addt { b = I n; base = 1 });
+    emit st (Addt { b = I n; base });
     wait ())
   else
     let k = (n + tm - 1) / tm in
@@ -4358,7 +4414,7 @@ let long_timer st n ~src ~ok =
        WAIT's exit and the loop's ops: k (late + 2 issues) cycles late and
        n mod k short (wiegand's 25 ms: 46 chunks, ~550 cycles late, the
        report missed) *)
-    emit st (Addt { b = I (n mod k); base = 1 });
+    emit st (Addt { b = I (n mod k); base });
     let lp = label st in
     place st lp;
     emit st (Addt { b = I (n / k); base = 0 });
@@ -5659,6 +5715,34 @@ let rest_of (inst : instance) pin_no =
          if port < 0 then None else Some (B.Drv { p = port; level = (if p.kind = Output then 0 else 2) }))
 (* /r3-b1 *)
 
+(* r4-t: at a hold's or wait's exit, its TIME for the next wait's
+   ~elapsed ([el_next]); [el_start]: a wait's ~elapsed start register *)
+let el_store ?r st =
+  match !el_next with
+  | Some id ->
+      el_next := None;
+      el_pre := Some id;
+      (match r with
+      | Some r -> store_word st id 0 (Wr (r, false))
+      | None ->
+          let r = alloc st in
+          emit st (Time { rd = r });
+          store_word st id 0 (Wr (r, true));
+          release st r)
+  | None -> ()
+
+let el_start st id =
+  match !el_pre with
+  | Some i when i = id ->
+      el_pre := None;
+      owned st (load_word st id 0)
+  | _ ->
+      el_pre := None;
+      let r = alloc st in
+      emit st (Time { rd = r });
+      r
+(* /r4-t *)
+
 let rec steps st (l : node list) =
   match l with
   (* r3-b2: a wait for the edge that starts a receive (wait (falls rx);
@@ -5676,16 +5760,37 @@ let rec steps st (l : node list) =
       wake_next := None;
       steps st tail
   (* /r3-b2 *)
+  (* r4-t *)
+  | ((Hold _ | Wait _) as n) :: rest when !use_el_anchor && next_elapsed rest <> None ->
+      let nx = next_elapsed rest in
+      el_next := nx;
+      Fun.protect ~finally:(fun () -> el_next := None) (fun () -> step st n);
+      (* el_pre: set by el_store if the step stored its exit TIME *)
+      steps st rest
+  (* /r4-t *)
   | n :: rest ->
       step st n;
       steps st rest
   | [] -> ()
 
 and step st (n : node) =
-  try step1 st n with Out_of_regs m when not (String.contains m '@') ->
-    raise (Out_of_regs (Printf.sprintf "%s @ %s" m (String.trim (List.hd (String.split_on_char '\n' (Irshow.node 0 n))))))
+  (* r4-t: the hold chain's anchor goes on through drives and assignments *)
+  let a = !t_anchor in
+  t_anchor := None;
+  t_dirty := false;
+  (try step1 st ~anchor:a n with Out_of_regs m when not (String.contains m '@') ->
+    raise (Out_of_regs (Printf.sprintf "%s @ %s" m (String.trim (List.hd (String.split_on_char '\n' (Irshow.node 0 n)))))));
+  (match n with
+  | Send (line, _) when line.tx <> None -> prev_send := (try Some (port_of st line ~recv:false) with _ -> None)
+  | Drive _ | Assign _ -> ()
+  | _ -> prev_send := None);
+  match (n, a) with
+  | Drive _, Some k when not !t_dirty -> t_anchor := Some (k + 1)
+  | Assign (d, x), Some k when not !t_dirty -> t_anchor := Some (k + Protodsl.Proto.Cost.stores d + Protodsl.Proto.Cost.assign_ops d x)
+  | _ -> ()
+(* /r4-t *)
 
-and step1 st (n : node) =
+and step1 st ?(anchor = None) (n : node) =
   let c =
     match n with
     | Send _ | Receive _ -> "transfer setup"
@@ -5774,6 +5879,14 @@ and step1 st (n : node) =
       | None -> ())
   | Drive (p, lvl) ->
       let pn = pin_no st p in
+      (* r4-t *)
+      (match !prev_send with
+      | Some sp when !use_drive_release && sp <> pn && sp >= 0 ->
+          flush_held st;
+          emit st (Pcfg { p = sp; reg = 3; sub = Pm.x_wait; b = R 0 });
+          prev_send := None
+      | _ -> ());
+      (* /r4-t *)
       stop_rx st pn;
       emit st (Drv { p = pn; level = level_code lvl })
   | Assign (d, x) -> assign st d x
@@ -5782,7 +5895,11 @@ and step1 st (n : node) =
       stop_open st (* r3-a *);
       let ok = label st in
       (match t with
-      | Cycles n -> long_timer st n ~src:B.src_none ~ok
+      | Cycles n -> (
+          (* r4-t *)
+          match anchor with
+          | Some k when !use_hold_chain -> long_timer ~base:0 st (n + k + Protodsl.Proto.Cost.setup (Hold t)) ~src:B.src_none ~ok
+          | _ -> long_timer st n ~src:B.src_none ~ok)
       | Cycles_of (x, b) ->
           let v = eval st x in
           let r = owned st (List.hd v.ws) in
@@ -5791,7 +5908,10 @@ and step1 st (n : node) =
           release st r;
           release_ws st (List.tl v.ws));
       pend_hold st (match t with Cycles n -> n | Cycles_of (_, Some b) -> time_min b | Cycles_of (_, None) -> 0);
-      place st ok
+      place st ok;
+      (* r4-t: T is this hold's deadline *)
+      el_store st;
+      (match t with Cycles _ -> t_anchor := Some 0 | Cycles_of _ -> ())
   (* r3-g: a long stable alone: in software *)
   | Wait (c, None, None, _) when Cond_net.long_of st.cn c <> None ->
       st.last_line <- None;
@@ -5799,10 +5919,70 @@ and step1 st (n : node) =
       soft_stable st (Option.get (Cond_net.long_of st.cn c)) (match c.e with Stable (x, _) -> x | _ -> assert false);
       st.pend <- []
   (* /r3-g *)
+    (* r4-t: an ~elapsed wider than 16 bits (TIME is 16 bits: a wait over
+     65535 cycles wrapped, and the var's high word was never written:
+     ir_nec's 20-bit [width] of a 9 ms mark). T in chunks of [soft_chunk]
+     from the start's TIME t0 (SETT: the timeout is t0 + n exactly), acc
+     (hi:lo) the current chunk's deadline after t0; at the exit, elapsed =
+     acc - (t0 + acc - now) (the 16-bit difference signed: the exit may
+     be past the deadline), i.e. now - t0 in 32 bits. *)
+  | Wait (c, t, Some { e = Reg (_, _, id); width }, else_)
+    when !use_wide_elapsed && width > 16 && (match t with None | Some (Cycles _) -> true | Some (Cycles_of _) -> false) && (match c.e with Const _ -> false | _ -> true) ->
+      st.last_line <- None;
+      stop_open st;
+      let src = match wait_srcs st c with [ s ] -> s | _ -> unsupported "barrel: a wide ~elapsed wait on a condition and a channel (a WAIT has 2 sources)" in
+      let n = match t with Some (Cycles n) -> Some n | _ -> None in
+      let q = soft_chunk in
+      let first = match n with Some n -> ((max n 1 - 1) mod q) + 1 | None -> q in
+      let t0 = el_start st id in
+      let lo = alloc st and hi = alloc st in
+      alu st ADD lo t0 (I first);
+      emit st (Sett { ra = lo });
+      emit st (Ldi { rd = lo; imm = first });
+      emit st (Ldi { rd = hi; imm = 0 });
+      let lp = label st and ok = label st and tmo = label st in
+      place st lp;
+      emit st (Wait { src0 = B.src_t; src1 = src; target = ok });
+      (match n with
+      | Some n ->
+          alux st CMP 0 lo (I (n land 0xFFFF)) 0;
+          alux st CMPC 0 hi (I ((n lsr 16) land 0xFFFF)) 0;
+          emit st (B { cc = Z; target = tmo })
+      | None -> ());
+      emit st (Addt { b = I q; base = 0 });
+      alu st ADD lo lo (I q);
+      alu st ADDC hi hi (I 0);
+      emit st (Jmp { target = lp });
+      place st tmo;
+      if n <> None && else_ <> [] then fork st (fun () -> steps st else_) (fun () -> ());
+      place st ok;
+      let tn = alloc st in
+      emit st (Time { rd = tn });
+      el_store ~r:tn st;
+      alu st ADD t0 t0 (R lo);
+      alu st SUB t0 t0 (R tn);
+      alu st SAR tn t0 (I 15);
+      alu st SUB lo lo (R t0);
+      alu st SUBC hi hi (R tn);
+      release st tn;
+      release st t0;
+      (* all 1s past the var's bits *)
+      (if width < 24 && (match n with Some n -> n >= 1 lsl width | None -> true) then
+         let fits = label st in
+         emit st (Bi { kind = Bltu; ra = hi; imm = 1 lsl (width - 16); target = fits });
+         emit st (Ldi { rd = lo; imm = 0xFFFF });
+         emit st (Ldi { rd = hi; imm = (1 lsl (width - 16)) - 1 });
+         place st fits);
+      store_word st id 0 (Wr (lo, true));
+      store_word st id 1 (Wr (hi, true));
+      release st lo;
+      release st hi;
+      st.pend <- []
+  (* /r4-t *)
   | Wait (c, t, el, else_) ->
       st.last_line <- None;
       stop_open st (* r3-a *);
-      let t0 = match el with Some _ -> let r = alloc st in emit st (Time { rd = r }); Some r | None -> None in
+      let t0 = match el with Some { e = Reg (_, _, id); _ } -> Some (el_start st id) | Some _ -> let r = alloc st in emit st (Time { rd = r }); Some r | None -> None in
       let srcs = match c.e with Const "1" -> [ (if t = None then B.src_always else B.src_none) ] | _ -> wait_srcs st c in
       let src = match srcs with [ s ] -> s | _ when t = None -> B.src_none | _ -> unsupported "barrel: a wait with a timeout on a condition and a channel (a WAIT has 2 sources)" in
       (* the condition jumps to ok; a timeout falls through to the else *)
@@ -5825,15 +6005,19 @@ and step1 st (n : node) =
             emit st (Wait { src0 = B.src_t; src1 = src; target = ok })));
       if t <> None && else_ <> [] then fork st (fun () -> steps st else_) (fun () -> ());
       place st ok;
+      if el = None then el_store st;
       (match (el, t0) with
       | Some { e = Reg (_, _, id); width }, Some r ->
           let t1 = alloc st in
           emit st (Time { rd = t1 });
+          el_store ~r:t1 st;
           alu st SUB r t1 (R r);
           if width < 16 then clamp st r (mask width) ~up:false;
           release st t1;
           store_word st id 0 (Wr (r, true));
-          release st r
+          release st r;
+          (* r4-t: a wide var's upper words *)
+          for k = 1 to ((width + 15) / 16) - 1 do store_word st id k (Wi 0) done
       | _ -> ());
       (* after a wait for a condition: timed from it, not from a transfer *)
       st.pend <- []

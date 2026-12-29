@@ -91,9 +91,13 @@ chip's. `gap` lines record what the chip cannot take yet.
    POPs, PUSHes and holds stay, in order) that does not depend on an op
    that stays), polled until done, then is started at its ready PC (the rest of
    that run, then the first item);
-4. go: a CLR of the condition unit's counts and fired bits (so a
-   `stable` counts from go, as the interpreter's from its cycle 0), the
-   slot table, then commit. The table applies whole at the next
+4. go: a CLR of the condition unit's counts and fired bits (what the
+   boot and pre-runs left), the slot table, then commit. With held
+   entries, each thread's ready copy CLRs them again (counts and fired
+   bits) at its first timed op (a straight CALL before it is copied in
+   whole), so a `stable` counts from the RTL's cycle 0 (the board's
+   ready cycle), as the interpreter's from its cycle 0: one rule, the
+   ready copy's (round 4). The table applies whole at the next
    slot-0 cycle. Threads are started while the table is empty, so every
    thread begins in the same cycle.
 
@@ -396,6 +400,48 @@ SRAMs, 71.8% core use, longest path 8.69 ns.
   times out: No_answer), so the next frame comes ~1500 cycles early. Not
   our frame's own edges: a port wait (PCFG x_wait) and up to 64 cycles
   before the wait's CLR change nothing (tried, not kept).
+- **round 4, e2e timing** (modbus, the 1-Wire master, timers,
+  ir_nec; variant C):
+  - one condition-unit start rule (section 2, go): a held count runs
+    from the RTL's cycle 0, re-zeroed (with its fired bit) at the
+    thread's first timed op; a straight CALL before that op (an
+    outlined assignment) is copied into the ready copy, so the CLR is
+    not ~250 cycles early (modbus's first change: 121,617 -> within the
+    start tolerance of 121,879).
+  - a drive right after a send on another port (modbus's DE after the
+    frame) first waits for the send's last item (PCFG x_wait), as the
+    interpreter's drive comes after the transfer's release.
+  - a frame's CRC over its chars is fed once per byte (it was fed by
+    the frame and again by each char: modbus sent C6 9F for C4 0B).
+  - hold chain (JS_BARREL_HOLD_CHAIN): a constant hold after a hold
+    (through drives and assignments only) is ADDT T+n plus the
+    interpreter's cost of those steps, so the chain does not drift by
+    the WAIT exit and CALL/RET ops (~20 cycles a step before).
+  - hold trim (barrel_image trim_holds, JS_BARREL_HOLD_TRIM): DRV;
+    ADDT now+n is set at the thread's final slot count so that the
+    drive-to-next-step time is the interpreter's n + 1 rounded to the
+    slot gap (issue rule along every CALL path to the WAIT and past
+    it): onewire's reset low 28824 -> 28800 (interpreter 28801), so its
+    read after the presence wait lands before the interpreter's next
+    slot.
+  - ~elapsed: a var wider than 16 bits counts in 16384-cycle chunks on
+    T (JS_BARREL_WIDE_ELAPSED; ir_nec's frame gap: ir_rx now reports);
+    each elapsed wait counts from the exit TIME of the step before it,
+    stored there (JS_BARREL_ELAPSED_ANCHOR), not from a TIME after the
+    ops between. Left: timers' e1 / e2 (125 / 34 for 144 / 37): the
+    store that restarts a stable and the WAIT exits are issue-slot
+    late at 1 slot (8 cycles an op); exact values need the cond
+    stamps (CIN) on edge entries and the stable's restart counted in.
+  - e2e (C): ir_nec and ir_nec_bad_inverse pass (E2E_MAX_CYCLES=
+    7300000); onewire's ow_master and onewire_pullup's no-device chip
+    pass; modbus's request matches on the pins (31 changes, DE
+    included), but the master never takes the reply (busy at 976k
+    cycles with E2E_MAX_CYCLES=1200000; the default 400k stops before
+    the reply): the reply machine (~on expired / frame_over over held
+    entries) is not traced yet. Left on 1-Wire: onewire_match's read
+    bytes (pins match, 166 changes; rx_bytes empty), onewire_search
+    (change #58), onewire_pullup's spu 582 cycles early (the wait for
+    dq high after the last slot).
 - Images that do not fit: slots > 8 (biss, sd, fb_rx), the
   program or data SRAM (lin, dmx512, hdlc, probe_and_can). A clock pin
   that several data ports clock in turn (jtag: tap and scan; qspi: spi

@@ -262,6 +262,99 @@ let ready_cycles ?(first = 0) (prog : B.op array) pc k =
   walk pc (R.issue_start R.A k) 0;
   !best + R.pipe
 
+(* r4-t: a hold right after a drive (drive p; hold n: DRV; ADDT now+n),
+   trimmed to the reference's drive-to-next-step time. The reference
+   counts the drive (1) and then n cycles: the next step starts n + 1
+   after the drive. The thread's DRV issues at d, its ADDT at a (T = a +
+   n), the WAIT passes at its first slot at or after T, and the next step's
+   first op (its effect: a DRV, an RDP...) issues some ops later; at one
+   slot that is 24 cycles more than n (onewire's reset: low 28824, not
+   28801, and its presence read lands in the next slot). Here the issue
+   rule (Barrel_model, the thread's slots) gives the DRV-to-effect time of
+   each path into the ADDT (every CALL of its subroutine); when they
+   agree, the ADDT's n is set so that this time is n + 1 rounded to the
+   thread's slot gap (holds after the T chain's first one count from T:
+   Barrel_lower's hold chain). JS_BARREL_HOLD_TRIM=0: off. *)
+let hold_effect (o : B.op) =
+  match o with
+  | Drv _ | Rdp _ | Out _ | In _ | At _ | Outc _ | Inc _ | Time _ | Evt _ | Cin _ | Sett _ | Addt _ | Pstat _ | Push _ | Pop _ | Chk _ | Done | Fail _ -> true
+  | _ -> false
+
+let trim_holds (prog : B.op array) ~lo ~hi ~k =
+  let inr pc = pc >= lo && pc < hi in
+  let targeted = Hashtbl.create 64 in
+  for pc = lo to hi - 1 do
+    match Barrel_code.target prog.(pc) with Some t -> Hashtbl.add targeted t pc | None -> ()
+  done;
+  let targeters e = Hashtbl.find_all targeted e in
+  (* from the ADDT at [pc] (its DRV at pc - 1), returning to [ret]: the
+     DRV-to-effect cycles for an ADDT of [n'], or None *)
+  let path pc ret n' =
+    let st = R.issue_start R.variant k in
+    let g = st.R.g in
+    let t_drv = R.issue_now st in
+    st.R.last <- [ (t_drv, Barrel_time.facts prog.(pc - 1)) ];
+    let t_addt = ref 0 in
+    let rec go pc ret ~waited steps =
+      if steps > 64 || not (inr pc) then None
+      else
+        let o = prog.(pc) in
+        let t = R.issue st (Barrel_time.facts o) in
+        match o with
+        | _ when waited && hold_effect o -> Some (t - t_drv)
+        | Wait { src0; src1; _ } when (not waited) && src0 = B.src_t && src1 = B.src_none ->
+            (* T = the ADDT's issue + n'; it passes at its first slot at or after *)
+            let tt = !t_addt + n' in
+            let pass = if tt <= t then t else t + ((tt - t + g - 1) / g * g) in
+            st.R.base <- pass;
+            st.R.last <- [ (pass, Barrel_time.facts o) ];
+            go (pc + 1) ret ~waited:true (steps + 1)
+        | Jmp { target } | B { cc = Always; target } -> go target ret ~waited (steps + 1)
+        | Call { target } -> go target ((pc + 1) :: ret) ~waited (steps + 1)
+        | Ret -> ( match ret with r :: rest -> go r rest ~waited (steps + 1) | [] -> None)
+        | _ when B.jumps o -> None
+        | _ when hold_effect o -> None
+        | _ -> go (pc + 1) ret ~waited (steps + 1)
+    in
+    (* the ADDT itself *)
+    t_addt := R.issue st (Barrel_time.facts prog.(pc));
+    go (pc + 1) ret ~waited:false 0
+  in
+  for pc = lo + 1 to hi - 1 do
+    match (prog.(pc - 1), prog.(pc)) with
+    | Drv _, Addt { b = I n; base = 1 } when not (Hashtbl.mem targeted pc) && n > 0 -> (
+        (* the subroutine the pair is in: the nearest CALL target at or
+           before the DRV with straight ops up to it *)
+        let call_target e = Hashtbl.mem targeted e && List.for_all (fun c -> match prog.(c) with Call _ -> true | _ -> false) (targeters e) in
+        let rec back e =
+          if e < lo then `Main
+          else if Hashtbl.mem targeted e && List.exists (fun c -> match prog.(c) with Call _ -> true | _ -> false) (targeters e) then `Sub e
+          else if e < pc - 1 && B.jumps prog.(e) then `Main
+          else back (e - 1)
+        in
+        let rets =
+          match back (pc - 1) with
+          | `Main -> Some [ [] ]
+          | `Sub e when call_target e && (e = lo || B.jumps prog.(e - 1)) -> Some (List.map (fun c -> [ c + 1 ]) (targeters e))
+          | `Sub _ -> None
+        in
+        match rets with
+        | None -> ()
+        | Some rets ->
+            let g = (R.issue_start R.variant k).R.g in
+            let want = (n + 1 + (g / 2)) / g * g in
+            (* the fixed part: the time at an aligned n' that blocks the WAIT, less n' *)
+            let big = 16 * g in
+            let fixed = List.map (fun r -> Option.map (fun t -> t - big) (path pc r big)) rets in
+            (match fixed with
+            | Some f :: rest when List.for_all (( = ) (Some f)) rest ->
+                let n' = want - f in
+                if n' >= big && n' <= R.t_max && Sys.getenv_opt "JS_BARREL_HOLD_TRIM" <> Some "0" then prog.(pc) <- Addt { b = I n'; base = 1 }
+            | _ -> ()))
+    | _ -> ()
+  done
+(* /r4-t *)
+
 let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy list) =
   let problems = ref [] and gaps = ref [] in
   let problem fmt = Printf.ksprintf (fun s -> if not (List.mem s !problems) then problems := !problems @ [ s ]) fmt in
@@ -577,6 +670,13 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
   let boot_pc = if boot_ops = [] then None else Some !pc in
   if boot_ops <> [] then code := Array.of_list (boot_ops @ [ B.Done ]) :: !code;
   let prog = Array.concat (List.rev !code) in
+  (* r4-t: holds after drives, at the threads' slots *)
+  List.iter
+    (fun (base, len, _, _, _, name) ->
+      match List.filter (fun (_, _, (bi : Barrel.inst), _, _, _, _, _) -> bi.name = name) threads with
+      | [ (_, _, _, _, _, _, _, k) ] -> trim_holds prog ~lo:base ~hi:(base + len) ~k
+      | _ -> ())
+    !cond_fix;
   (* the code's entries, soft flags and nets, numbered *)
   List.iter
     (fun (base, len, emap, fmap, nets, name) ->
@@ -673,7 +773,7 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
      past the segment, every path up to its first timed op (or CALL), and
      there a CLR, that op and a JMP back into the code after it; at most [max_trace] ops,
      else the CLR ends the copy. *)
-  let held_mask = List.fold_left (fun m (j, (_, _, ctl, _)) -> if ctl land 3 = Js_asic.Cond.m_held then m lor (1 lsl (8 + j)) else m) 0 (List.mapi (fun j c -> (j, c)) conds_img) in
+  let held_mask = List.fold_left (fun m (j, (_, _, ctl, _)) -> if ctl land 3 = Js_asic.Cond.m_held then m lor (1 lsl (8 + j)) lor (if Sys.getenv_opt "JS_IMAGE_CLR_INLINE" <> Some "0" then 1 lsl j else 0) (* r4-t: and its fired bit *) else m) 0 (List.mapi (fun j c -> (j, c)) conds_img) in
   let with_clr (ops : B.op list) =
     let clr = B.Pcfg { p = B.cond_port 0; reg = B.ca_clr; sub = 0; b = I held_mask } in
     let rec ins = function [] -> [ clr ] | o :: r when first_item o -> clr :: o :: r | o :: r -> o :: ins r in
@@ -692,6 +792,28 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
       else (
         Hashtbl.replace idx pc !n;
         let o = prog.(pc) in
+        (* r4-t: a CALL of a straight subroutine with no timed op (an
+           outlined assignment, a run-time length's ticks) is copied in
+           whole: the CLR goes at the first timed op itself, not at the
+           first CALL (modbus: ~20 ops, 250 cycles early at 1 slot) *)
+        let straight_body target =
+          let rec go k acc =
+            if k >= Array.length prog || List.length acc > 16 then None
+            else
+              match prog.(k) with
+              | Ret -> Some (List.rev acc)
+              | op when first_item op -> None
+              | B _ | Bi _ | Dbnz _ | Jmp _ | Call _ | Done | Fail _ | On _ | Off _ -> None
+              | op -> go (k + 1) (op :: acc)
+          in
+          go target []
+        in
+        match o with
+        | Call { target } when Sys.getenv_opt "JS_IMAGE_CLR_INLINE" <> Some "0" && (match straight_body target with Some b -> !n + List.length b <= max_trace | None -> false) ->
+            List.iter (fun op -> push (`Op op)) (Option.get (straight_body target));
+            chain (pc + 1)
+        | _ ->
+        (* /r4-t *)
         if first_item o || (match o with Call _ -> true | _ -> false) then (push (`Op clr); push (`Op o); push (`Op (B.Jmp { target = pc + 1 })))
         else
           match o with
