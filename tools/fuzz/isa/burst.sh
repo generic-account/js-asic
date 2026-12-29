@@ -5,7 +5,6 @@
 set -e
 . burst/env.sh
 S0=${1:-1000}; J=${2:-8}; N=${3:-200}
-export BARREL_VARIANT=C
 dune build ./tools/fuzz/isa/fuzz_isa.exe
 OUT=${BURST_OUT:-_build/fuzz-isa-burst}
 mkdir -p "$OUT"

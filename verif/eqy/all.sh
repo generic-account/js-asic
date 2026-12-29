@@ -9,8 +9,7 @@
 # Then on the top: the pad synchroniser check (sync.sh), the FSM re-encoding
 # check (fsmcheck.sh, informational) and, with MUTANT=1, the one-gate mutant
 # (must fail; on tport_ui, MUTANT_DESIGN=top for the chip).
-# Env: BARREL_VARIANT (default C: the issue variant the owner proves),
-# BLOCKS (default below; none: top only), PAR (designs at once, default 1),
+# Env: BLOCKS (default below; none: top only), PAR (designs at once, default 1),
 # JOBS (eqy -j per design, default 2), CMOS5L_PDK (PDK root, default the
 # ciel one). Summary: OUT_DIR/results.txt. Exit 0 iff every check passes.
 set -e
@@ -18,7 +17,6 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
 OUT=${1:-$ROOT/_eqy}; NETLIST=${2:-}
 [ -n "$NETLIST" ] && NETLIST=$(realpath "$NETLIST")
-export BARREL_VARIANT=${BARREL_VARIANT:-C}
 TOP=tt_um_generic_account_js_asic
 mkdir -p $OUT; OUT=$(cd $OUT && pwd)
 B=$ROOT/_build/default/hw/bin
@@ -26,7 +24,7 @@ B=$ROOT/_build/default/hw/bin
 mkdir -p $OUT/rtl/src $OUT/rtl/formal $OUT/rtl/blocks
 $B/gen.exe --top barrel $OUT/rtl/src $OUT/rtl/formal > /dev/null
 : > $OUT/results.txt
-echo "BARREL_VARIANT=$BARREL_VARIANT $(cd $ROOT && git rev-parse --short HEAD 2>/dev/null)" > $OUT/variant.txt
+echo "$(cd $ROOT && git rev-parse --short HEAD 2>/dev/null)" > $OUT/variant.txt
 BL=${BLOCKS:-sched bchan tport_ui tport_uo tport_uio tport_lead barrel bchip_noports}
 [ -n "$NETLIST" ] && BL=none
 [ "$BL" != none ] && $B/barrel_blocks.exe $OUT/rtl/blocks > /dev/null

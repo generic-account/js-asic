@@ -1033,7 +1033,7 @@ let () =
        receives, so it fits at a slot count (was: late between
        transfers at any) *)
     check "spi_pair/spi_target#1 slots: fits"
-      (Barrel.slots (find "spi_pair" "spi_target#1") <> None || not !Barrel_lower.use_self_arm);
+      (Barrel.slots (find "spi_pair" "spi_target#1") <> None);
     (* the uart's: the transmitter's line configured once, at its
        machine's start (its run-time bit time from a param); the
        receiver's RX item armed across passes *)

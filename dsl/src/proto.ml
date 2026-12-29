@@ -16,18 +16,10 @@ type target = Neutral | Barrel of { sram_words : int }
 
 let default_sram_words = 1024
 
-(* JS_ASIC_TARGET=barrel (or barrel:WORDS) selects the barrel target for a
-   whole build, before any declaration runs. *)
-let target =
-  ref
-    (match Sys.getenv_opt "JS_ASIC_TARGET" with
-    | Some "barrel" -> Barrel { sram_words = default_sram_words }
-    | Some s when String.starts_with ~prefix:"barrel:" s -> (
-        match int_of_string_opt (String.sub s 7 (String.length s - 7)) with
-        | Some n when n > 0 -> Barrel { sram_words = n }
-        | _ -> invalid_arg ("JS_ASIC_TARGET=" ^ s ^ ": barrel:WORDS, WORDS > 0"))
-    | None | Some "" -> Neutral
-    | Some s -> invalid_arg ("JS_ASIC_TARGET=" ^ s ^ ": barrel or barrel:WORDS (unset: no target)"))
+(* Neutral unless the executable sets the barrel target before any
+   declaration runs (proto.mli; tools/rev/check.sh links a first module
+   that does) *)
+let target = ref Neutral
 
 (* ---------------- Expressions: Hardcaml's Comb.Make over the IR ---------------- *)
 

@@ -383,6 +383,23 @@ let in_ticks u c = max 1 ((c + (u / 2)) / u)
 
 (* a phase of c cycles on a port at the tick for [phases]: what it lasts *)
 let phase_cycles phases c = match tick_for phases with Some (_, u) -> u * in_ticks u c | None -> c
+
+(* r4-fuzz3 F1: the words of a constant skip in a send, in bits. tport
+   takes a released (not tx) word on a Manchester port for a Manchester RX
+   word, which waits for the line's edges, so a skip there goes out as
+   released segments at the idle level instead (LDI, OUT seg: the same 2
+   ops a word), each at most [phase_max] counts of the port's tick. A
+   run-time bit time has no constant segment: [None]. *)
+let skip_chunks (l : line) n =
+  let k =
+    match (l.coding, l.timing) with
+    | Manchester, Period { bit = Cycles p; _ } ->
+        let u = match tick_for [ p / 2; p - (p / 2) ] with Some (_, u) -> u | None -> 256 in
+        Some (max 1 (min 16 (phase_max * u / p)))
+    | Manchester, _ -> None
+    | _ -> Some 16
+  in
+  Option.map (fun k -> let rec go n = if n <= 0 then [] else let c = min k n in c :: go (n - c) in go n) k
 let sync = 3 (* an IN's data is seen this long after the bit's read: the compiler's figure *)
 let fifo_start = 16 (* a send's first item: held until this many bits are queued (or the last) *)
 let gap k = issue_gap k
@@ -1033,7 +1050,7 @@ let soft_tx st fr ~after ~value =
   let comp = value = None in
   (* a copy per stuffed region (the lowering's copies differ in their registers) *)
   let key = Printf.sprintf "tx %s a%d c%b n%b #%d" st.name after comp fr.nrzi (List.length st.softs) in
-  let s = { s_key = key; s_bit = (if comp then 8 else 7); s_flush = (if fr.nrzi then 13 else 0) + 3; s_kind = Soft; s_size = (40 + if fr.nrzi then 13 else 0); s_rx = false } in
+  let s = { s_key = key; s_bit = (if comp then 8 else 7); s_flush = (if fr.nrzi then 13 else 0) + 3; s_kind = Soft; s_size = (40 + if fr.nrzi then 13 + 25 (* r4-fuzz3: the partial flush *) else 0); s_rx = false } in
   (match st.cur with Some x -> x.flush <- s.s_flush | None -> ());
   if not (List.exists (fun t -> t.s_key = key) st.softs) then (st.softs <- s :: st.softs; st.words <- st.words + s.s_size);
   ignore after;
@@ -1057,15 +1074,11 @@ let steps_ref : (st -> node list -> unit) ref = ref (fun _ _ -> ())
 
 (* an out-of-line handler: abort the port, run its steps (no trace) *)
 (* r4-fuzzfix: an ~else_ block is not a timing cut: a junction goes on
-   in it from the transfer the ~else_ leaves (the lowering's else_label
-   reads this flag; JS_BARREL_ELSE_JUNCTION=0 restores the cut) *)
-let rx1_single = ref (match Sys.getenv_opt "JS_BARREL_RX1_SINGLE" with Some ("0" | "false" | "no") -> false | _ -> true) (* r4-fuzzfix D2 (the lowering's rx_item reads it) *)
-let else_junction = ref (match Sys.getenv_opt "JS_BARREL_ELSE_JUNCTION" with Some ("0" | "false" | "no") -> false | _ -> true)
-
+   in it from the transfer the ~else_ leaves (as the lowering's else_label) *)
 let handler st steps =
   st.words <- st.words + 1;
   let ons = st.ons in
-  let from = if !else_junction then st.cur else None and js = st.jstates in
+  let from = st.cur and js = st.jstates in
   st.pending <-
     st.pending
     @ [ (fun () ->
@@ -1253,14 +1266,9 @@ and item st fr ~sending (n : node) =
           if sending then (
             let oe = fr.oe in
             fr.oe <- false;
-            let rec go n =
-              if n > 0 then (
-                let k = min 16 n in
-                op st 2;
-                event st Out k;
-                go (n - k))
-            in
-            go n;
+            (match skip_chunks fr.line n with
+            | Some ks -> List.iter (fun k -> op st 2; event st Out k) ks
+            | None -> lx_issue st "a skip in a send on a Manchester line with a run-time bit time");
             fr.oe <- oe)
           else fr.skip <- fr.skip + n
       | None ->
@@ -1325,10 +1333,18 @@ and item st fr ~sending (n : node) =
       items st fr ~sending over;
       if tx then (
         (* the bits below the sentinel: a count loop, then OUT; NRZI codes
-           them (r4-fuzz2: 15 ops) *)
-        op st (8 + if fr.nrzi then 15 else 0);
-        event st Out 1;
-        op st 1)
+           them (r4-fuzz2: 15 ops). r4-fuzz3: with NRZI a subroutine (the
+           lowering's nrzi_partial_sub): CALL here, the same 23 ops on the
+           path, then soft_init and RET; its words once per soft subroutine *)
+        if fr.nrzi then (
+          op st 1;
+          st.acc <- st.acc + 8 + 15;
+          event st Out 1;
+          st.acc <- st.acc + 2)
+        else (
+          op st 8;
+          event st Out 1;
+          op st 1))
       else (match else_ with Some steps -> handler st steps; op st 1 | None -> ());
       fr.fsoft <- outer
   | Chars { parity; stop; ok; over; else_; data } ->
@@ -1765,7 +1781,6 @@ let rec time_exprs = function Cycles _ -> [] | Cycles_of (x, b) -> x :: Option.f
 
 (* the lowering pins pulse lines, our clock lines and lines whose
    run-time lengths come from params only (set at the machine's start) *)
-let pin_more = match Sys.getenv_opt "JS_BARREL_PIN_MORE" with Some ("0" | "false" | "no") -> false | _ -> true
 (* /r3-a *)
 
 let machine_pins (body : node list) =
@@ -1776,20 +1791,17 @@ let machine_pins (body : node list) =
         let recv, hunt = match n with Receive (_, h, _) -> (true, h) | _ -> (false, None) in
         let pin = line_pin line ~recv in
         let rt = List.exists (function Cycles_of _ -> true | Cycles _ -> false) (timing_times line.timing) in
-        let bad = match line.timing with Pulses _ | Clocked _ -> true | _ -> hunt <> None || rt in
         (* r3-a *)
         let bad =
-          if not pin_more then bad
-          else
-            hunt <> None
-            || rt && ((match line.timing with Pulses _ -> true | _ -> false) || not (List.for_all param_only (List.concat_map time_exprs (timing_times line.timing))))
-            || ((not recv) && lx_has_sym its) (* lx-alpha: the lowering does not pin a send with syms *)
+          hunt <> None
+          || rt && ((match line.timing with Pulses _ -> true | _ -> false) || not (List.for_all param_only (List.concat_map time_exprs (timing_times line.timing))))
+          || ((not recv) && lx_has_sym its) (* lx-alpha: the lowering does not pin a send with syms *)
         in
         (* /r3-a *)
         let k = conf_key line ~recv hunt its in
         (match line.timing with
-        | Pulses _ when pin_more (* r3-a: the other pin *) -> List.iter (fun (p : pin) -> if p.pin_id <> pin then Hashtbl.replace seen p.pin_id None) (Option.to_list line.tx @ Option.to_list line.rx)
-        | Pulses _ -> List.iter (fun (p : pin) -> Hashtbl.replace seen p.pin_id None) (Option.to_list line.tx @ Option.to_list line.rx) | _ -> ());
+        | Pulses _ (* r3-a: the other pin *) -> List.iter (fun (p : pin) -> if p.pin_id <> pin then Hashtbl.replace seen p.pin_id None) (Option.to_list line.tx @ Option.to_list line.rx)
+        | _ -> ());
         (match (bad, Hashtbl.find_opt seen pin) with
         | true, _ -> Hashtbl.replace seen pin None
         | false, None -> Hashtbl.replace seen pin (Some k)
@@ -1859,8 +1871,7 @@ let machine_armed pinned (body : node list) =
     List.iter (List.iter walk) arms
   in
   List.iter walk body;
-  let use = match Sys.getenv_opt "JS_BARREL_ARMED" with Some ("0" | "false" | "no") -> false | _ -> true in
-  if not (use && !ok) then [] else Hashtbl.fold (fun p n acc -> match n with Some n when List.mem_assoc p pinned -> (p, n) :: acc | _ -> acc) seen []
+  if not !ok then [] else Hashtbl.fold (fun p n acc -> match n with Some n when List.mem_assoc p pinned -> (p, n) :: acc | _ -> acc) seen []
 (* /r3-a *)
 
 (* r3-a: a send the lowering ends with its last item marked last (no held
@@ -2845,7 +2856,7 @@ let sim_tport (x : xfer) (evs : fev list) g =
                   (* r4-fuzzfix (fuzz D2): after a 1-bit word (its item
                      repeats) the lowering queues the item after that
                      word's IN, not before it (rx_item) *)
-                  let after_in = match !t_in with Some ti when b = 1 && !rx1_single && not e.fdec -> Some ti | _ -> None in
+                  let after_in = match !t_in with Some ti when b = 1 && not e.fdec -> Some ti | _ -> None in
                   write ?after_in ~early:(not e.fdec) ~ops:c first what
               | _ -> ());
               prev_in := Some e.fbits;

@@ -81,8 +81,9 @@ module Limits = Limits (** the language's fixed limits *)
     their program words (one copy per process) at most [sram_words]. The
     language's rules apply too.
 
-    Set [target] before any declaration runs (the environment variable
-    JS_ASIC_TARGET=barrel or barrel:WORDS does, at startup). *)
+    Set [target] before any declaration runs: in a module linked before
+    the protocol files (tools/rev/check.sh's barrel_target.ml), or around
+    the declarations (dsl/interp/test t_lower's barrel_program). *)
 
 type target = Neutral | Barrel of { sram_words : int }
 

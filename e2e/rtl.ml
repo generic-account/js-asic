@@ -64,6 +64,7 @@ type t = {
      [now]): op, instance, name, the value (None: a pop given up) *)
   mutable on_cycle : int -> bool array -> unit;
   mutable on_host : string -> string -> string -> string option -> unit;
+  uid : int; (* r4-oracles / r4-fuzz3: the chip's number, in creation order (the host's half words, [key_of]) *)
 }
 
 let names = [ "port_flags"; "slot_ctr"; "slot_table"; "sched_vx"; "sched_tidx"; "pcx" ]
@@ -93,6 +94,12 @@ let fault t what =
    dir/<n>.vcd, numbered in creation order (the ISA probes, created at exit,
    come last; slow: for tracing one test) *)
 let vcd_n = ref 0
+
+(* r4-fuzz3: chips created so far (each chip's uid). It was a list of
+   (chip, number) kept for the process's life, which held every chip's
+   simulator: the DSL fuzzer's shrink (hundreds of chips) grew by about
+   19 MB a run, to 31 GB at seed 12 *)
+let chip_n = ref 0
 
 let make_sim () =
   match Sys.getenv_opt "E2E_VCD" with
@@ -139,6 +146,7 @@ let create img =
       arm = None;
       on_cycle = (fun _ _ -> ());
       on_host = (fun _ _ _ _ -> ());
+      uid = (incr chip_n; !chip_n);
     }
   in
   let t = { t with rec_ = Trace.pins t.trace } in
@@ -306,10 +314,9 @@ let go t =
   (* the calls made before cycle 0 wait behind the load and the boot *)
   let pre = List.of_seq (Queue.to_seq t.jobs) in
   Queue.clear t.jobs;
-  (* first starts (E2E_FIRST=0: none, no hold; the entries as started) *)
-  let first = Sys.getenv_opt "E2E_FIRST" <> Some "0" in
+  (* the first starts (Bhost section 2) *)
   let started = List.rev t.pre_started in
-  let ready = H.ready ~first t.img ~started in
+  let ready = H.ready t.img ~started in
   (* Bhost's bring-up: the chip's ID first (Bhost 9), the load, the boot,
      the calls, the first starts; go: the RTL's cycle 0 is [ready] after
      the cycle the table applies (found at the edge it changes; without
@@ -325,7 +332,7 @@ let go t =
           t.arm <- (if t.table <> None then Some ready else None);
           submit t ops (fun _ -> ());
           run "go")
-    (H.bringup ~first t.img ~started);
+    (H.bringup t.img ~started);
   let n = ref 0 in
   while t.arm <> None && !n < 32 do
     ignore (cycle t);
@@ -423,15 +430,7 @@ let half : (string, int) Hashtbl.t = Hashtbl.create 4
 
 (* r4-oracles: the host's half words are per chip (a bench of two chips
    with the same instance and FIFO names shared them) *)
-let uids : (t * int) list ref = ref []
-
-let uid t =
-  match List.assq_opt t !uids with
-  | Some k -> k
-  | None ->
-      let k = List.length !uids in
-      uids := (t, k) :: !uids;
-      k
+let uid t = t.uid
 
 let key_of t inst name = Printf.sprintf "%d:%s.%s" (uid t) inst name
 (* /r4-oracles *)

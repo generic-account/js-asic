@@ -1914,14 +1914,17 @@ and exec_machine e n =
       let entries = List.map (fun (c, s) -> { cond = c; target = s; uid; bf = false; last = false }) on in
       arm e entries;
       let rec go s = match exec_list e (List.assoc s states) with Jump s' -> go s' | Next -> () in
-      let rec guarded s =
-        match go s with
+      (* r4-fuzz3 F4: an entry that holds as the machine starts acts at
+         once (proto.mli), before the start state's first step: that step
+         ran first when it was untimed (a run's step ends before a cut) *)
+      let rec guarded ~first s =
+        match (if first then cut_point e); go s with
         | () -> ()
         | exception Cut (On (u, s')) when u = uid ->
             after_cut e;
-            guarded s'
+            guarded ~first:false s'
       in
-      Fun.protect ~finally:(fun () -> disarm e entries) (fun () -> guarded start);
+      Fun.protect ~finally:(fun () -> disarm e entries) (fun () -> guarded ~first:true start);
       Next
   | _ -> assert false
 
@@ -2383,17 +2386,16 @@ let make_engine chip (inst : Ir.instance) =
   rest_all e;
   e
 
-(* JS_ASIC_JITTER=seed:extra, when [create] has no ~jitter *)
-let env_jitter () =
-  match Sys.getenv_opt "JS_ASIC_JITTER" with
-  | None | Some "" -> None
-  | Some v -> (
-      match String.split_on_char ':' v with
-      | [ a; b ] -> (try Some (int_of_string a, int_of_string b) with _ -> invalid_arg ("JS_ASIC_JITTER=" ^ v ^ ": seed:extra"))
-      | _ -> invalid_arg ("JS_ASIC_JITTER=" ^ v ^ ": seed:extra"))
+(* the jitter of a [create] with no ~jitter (a bench's -jitter) *)
+let default_jitter : (int * int) option ref = ref None
+
+let jitter_of_string v =
+  match String.split_on_char ':' v with
+  | [ a; b ] -> (try (int_of_string a, int_of_string b) with _ -> invalid_arg ("-jitter " ^ v ^ ": seed:extra"))
+  | _ -> invalid_arg ("-jitter " ^ v ^ ": seed:extra")
 
 let create ?jitter (prog : Ir.program) =
-  let jitter = match jitter with Some j -> Some j | None -> env_jitter () in
+  let jitter = match jitter with Some j -> Some j | None -> !default_jitter in
   let jitter = Option.map (fun (seed, x) -> (Random.State.make [| seed |], x)) jitter in
   let t = { prog; engines = [||]; now = 0; hist = Bytes.make (3 * ring) '\000'; hist_len = 0; cur = [||]; conflicts = Array.make pins false; drv = Array.make pins []; jitter;
             shared = Hashtbl.create 4; shared_next = [] } in

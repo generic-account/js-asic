@@ -327,7 +327,7 @@ The largest, lin_node, is 1012 words [TBD: after the retarget to tport].
 
 ### 5.2 The checker: deadlines from the line semantics
 
-`JS_ASIC_TARGET=barrel` runs the checker at build time
+The barrel target (`Proto.target`) runs the checker at build time
 (dsl/src/barrel_model.ml). For each transfer at the line's top speed it
 derives the deadlines from the line's timing and the port contract. Nothing
 is annotated by hand:
