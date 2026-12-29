@@ -3093,8 +3093,9 @@ let rec put_word st fr (w : w) n =
             else
               let src = List.nth s.s_regs 0 in
               (match fr.nrzi with
-              | Some _ ->
-                  (* r4-fit: Nrzi pulses: the n bits in line order (bit 0
+              | Some _ when s.s_kind = Ev_drv ->
+                  (* r4-fit: Nrzi pulses (a pulse writer's subroutine; a
+                     soft bit writer codes in its own bit): the n bits in line order (bit 0
                      first), coded (nrzi_tx, LSB first: the level from the
                      last), then the sentinel *)
                   (match w with
@@ -3106,7 +3107,7 @@ let rec put_word st fr (w : w) n =
                   nrzi_tx st { fr with lsb = true } src n;
                   alu st AND src src (I (mask n));
                   alu st OR src src (I (1 lsl n))
-              | None -> (
+              | _ -> (
               match w with
               | Wi c ->
                   let c = c land mask n in
