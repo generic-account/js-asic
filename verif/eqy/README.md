@@ -2,7 +2,7 @@
 
 `make eqy` checks that the gate netlist is logically the same as the RTL,
 for each barrel-chip block and for the whole chip top. Both sides are built
-from the same `BARREL_VARIANT` (default C).
+from the same source (issue rule C, the only one).
 
 - **Gold:** the Hardcaml Verilog. For blocks this is `hw/bin/barrel_blocks.exe`,
   silicon build. For the top it is `gen.exe --top barrel`, as `make gen-barrel`

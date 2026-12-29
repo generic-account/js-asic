@@ -38,7 +38,7 @@ protocols run at once, each on its own hardware thread.
    and `machine`/`goto` (the only loop). Mistakes the OCaml types cannot
    catch are rejected when the board is declared, at `dune build`
    (dsl/neg/neg.ml lists the cases and messages).
-2. **A checker and a compiler.** The checker (`JS_ASIC_TARGET=barrel`,
+2. **A checker and a compiler.** The checker (the barrel target,
    dsl/src/barrel_model.ml) derives each pin deadline from the line's
    description and the port's contract; nothing is annotated by hand. It
    finds the fewest slots a process needs and whether a board fits the
