@@ -237,7 +237,11 @@ SRAMs, 71.8% core use, longest path 8.69 ns.
     were cut at 400k and never reached their reports. cec now shows its
     real divergence, the RTL never drives the wire (uio0, the first
     low at 720005), where before its pops found nothing at the cut.
-    ir_nec stays at 400k (see section 3).
+    ir_nec stays at 400k (see section 3). The caps alone do it:
+    wiegand_good and wiegand_errors also pass with `E2E_POP_RETRY=0`.
+    Their "value not there" came from the cut, not from RTL lateness. No
+    test changes verdict on the retry today. It stays for a value made
+    within the slack after the reference pops.
   - **start latency** (fixed, round 2): a thread's first item came after
     its line setup (about 100-130 cycles at 1 slot), past the
     comparator's 64-cycle start tolerance, and a receiver whose bench
