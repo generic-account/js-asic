@@ -67,7 +67,9 @@ the flow only, in minutes; the precheck adds ~20 min and the Fmax sweep ~10.
 | rpB-ck8 (s6) | 398934 | 300 | 19520, 9295, 8310, 342, 8, 0 | 0 | 0 | off | **all pass** | 0 / -4.75 / 0 | -0.11 / 0.18 / -0.27 (2) | 60 / 44.4 / 60 | 51 |
 | **rpC-ck8h (s6)** | 401777 | 0 | 16325, 7529, 7255, 396, 13, 10, 9, 9, 0 | 0 | 0 | off | **all pass** | 0 / -6.71 / 0 | 0.19 / 0.37 / 0.1 (0) | **60 / 40 / 60** | 46 |
 | **dvC (s7, dsl-v4 @1b5f0b7, src/config_C.json as kept)** | 403434 | 0 | 16703, 7790, 7007, 350, 54, 0 | 0 | 0 | off | **all pass**, librelane rc 0 | 0 / -4.51 / 0 | 0.20 / 0.37 / 0.03 (0) | **60 / 44.4 / 60** | 44 |
-| dvB (s7, dsl-v4 @1b5f0b7, src/config_B.json) | (synth 345.8k) | **1411** (M3 1394) | 25382, 12668, 10449, 2376, 1728, ... plateau ~1330-1600 for 60+ iterations (M4 shorts 1260) | | | | not reached | | | | >120 (max hours) |
+| **dvB-d48 (s8, dsl-v4 @1b5f0b7, density 48 = src/config_B.json as kept)** | 396152 | 0 | 18278, 8348, 7962, 450, 43, 12, 12, 0 (then 3 short post-antenna-repair passes to 0) | 0 | 0 | off | **all pass**, librelane rc 0 | 0 / -5.05 / 0 | 0.06 / 0.05 / 0.01 (0) | **60 / 44.4 / 60** | 41 |
+| dvB-d35 (s8) | = dvB: GPL clamps 0.35 and 0.40 to its floor 0.41 (GPL-0302), so the placement is identical | 1411 | plateau | | | | | | | | >120 |
+| dvB (s7, dsl-v4 @1b5f0b7, density 40) | (synth 345.8k) | **1411** (M3 1394) | 25382, 12668, 10449, 2376, 1728, ... plateau ~1330-1600 for 60+ iterations (M4 shorts 1260) | | | | not reached | | | | >120 (max hours) |
 
 The Fmax sweep reruns signoff STA at 16.667/20/22.5/25/30 ns. A corner passes a period at
 WS >= -0.01 ns, because latch endpoints that borrow report -0.000004. Fmax is the fastest period
@@ -124,7 +126,9 @@ cancelled after 5.6 h once the real RTL was available. Its outputs were lost, an
 tools/pnr_pkg.py now emits the signoff settings: post-GRT timing and design repair, hold margins
 0.1/0.05, RUN_MAGIC_DRC off, setup checked at typ. Packages other than B also get buf_8 CTS and a
 GRT hold margin of 0.2, which is rpC-ck8h's setting. src/config_{A,A8,B,B8,C}.json are regenerated.
-- config_B.json = rpB-fix2.
+- config_B.json = rpB-fix2's settings at density 48 (dvB-d48). At 40, GPL sits at its floor
+  (0.41) and current RTL overflows at GRT. Placement noise alone moves B between GRT 273 and 1411,
+  so B has little routing margin.
 - config_C.json = rpC-ck8h.
 - B8 and A have no passing run with these settings. rpB8-fix routed but missed hold, before the
   trim fix existed.
@@ -144,4 +148,19 @@ These are GCE estimates from burst status per sweep (vm_hours):
 | s4 | 2 + 2 | n2-std-8 | 0.95 |
 | s5 | 3 | c3-std-8 | 0.75 |
 | s6 | 3 | c3-std-8 | ~0.6 |
-| s7 | 2 | c3-std-8 | DVCOST |
+| s7 | 2 | c3-std-8 | 0.53 |
+| s8 | 2 | c3-std-8 | 0.43 |
+| **total, this study** | | | **~9.4** |
+
+burst spend shows js-asic at ~$30.7 this month; that figure includes other agents' runs.
+
+## Best passing GDS
+
+Both runs below are on dsl-v4 @1b5f0b7's RTL with the kept src/config_<p>.json. Each has
+librelane rc 0, DRT, LVS and antenna at 0, every TT precheck check passing, hold met at all three
+corners, and Fmax 60 MHz at typ and fast, 44.4 MHz at slow.
+- **C** (dvC): std 403k. It has margin: GRT 0 at density 40.
+- **B** (dvB-d48): std 396k at density 48. The margin is thin.
+
+The GDS files are in the burst outputs (~/logs/burst/530047deaac942e3b73a28370c632d50 and
+2fc93bd42e8b422caeb2ddc94f34589c, tasks/*/out/tt_um_generic_account_js_asic.gds.gz), not in the repo.

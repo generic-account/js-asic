@@ -1,5 +1,5 @@
 {
-  "PL_TARGET_DENSITY_PCT": 40,
+  "PL_TARGET_DENSITY_PCT": 48,
   "CLOCK_PERIOD": 16.667,
   "MACROS": {
     "RM_IHPSG13_1P_1024x32_c2_bm_bist": {

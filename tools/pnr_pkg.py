@@ -37,6 +37,10 @@ def config(pkg):
     })
     # Package C (and others without a measured run): buf_8 in the clock tree and a larger GRT hold margin;
     # with buf_4/buf_2 only, its routed clock wires left hold at -0.29 ns. B passes with the defaults above.
+    # B: density 48. At 40 GPL clamps to its floor (0.41, GPL-0302) and dsl-v4 @1b5f0b7's B overflows
+    # at GRT (1411, M3) and plateaus in DRT (M4 shorts); at 48 GRT is 0 and DRT 0 (dvB-d48).
+    if pkg == "B":
+        c["PL_TARGET_DENSITY_PCT"] = 48
     if pkg != "B":
         c["CTS_CLK_BUFFERS"] = ["sg13cmos5l_buf_8", "sg13cmos5l_buf_4", "sg13cmos5l_buf_2"]
         c["GRT_RESIZER_HOLD_SLACK_MARGIN"] = 0.2
