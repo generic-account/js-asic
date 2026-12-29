@@ -181,6 +181,27 @@ let cases =
       "period 240: send [crc8 [f]], then machine ~on (~: falls i1) S0 (drive o1 high): o1 at 2043 (2161 - ...); the RTL 126 later (s12_190)",
       { procs = [ { pname = "pa"; body = [ Send ("l0", [ crc [ Field ("f", None) ] ]); Machine { start = 0; on = [ (Not (Falls "i1"), 0) ]; states = [ (0, [ Drive ("o1", Hi) ]) ] } ] } ];
         lines = [ l0 ~period:240 () ]; host } );
+    ( "s13_132_wait_else_stuffed",
+      "Lsb, period 20: wait ~timeout:1 ~else_:[f := 0] (falls i1); send [stuffed ~after:6 [r]]: uo0 low at 3; the RTL 420 later",
+      { (single ~lsb:true ~period:20 [ Wait (Falls "i1", Some (1, [ Assign ([ "f" ], K (1, 0)) ])); Send ("l0", [ Stuffed { after = 6; selse = None; sover = [ Field ("r", None) ] } ]) ]) with host = { writes = [ ("p", 0); ("q", 0) ]; pushes = [] } } );
+    ( "s14_297_nrzi_wait_hold",
+      "Lsb, Nrzi, period 20: send 2'b00; wait ~timeout:1 (is i1 high); hold 1; send g: the third change at 43; the RTL 30 later",
+      { (single ~lsb:true ~period:20 [ Send ("l0", [ Reserved (K (2, 0)) ]); Wait (Is ("i1", true), Some (1, [])); Hold 1; Send ("l0", [ Field ("g", None) ]) ]) with host = { writes = [ ("p", 0); ("q", 0) ]; pushes = [] }; lines = [ { (l0 ~lsb:true ~period:20 ()) with coding = `Nrzi } ] } );
+    ( "s13_187_machine_hold_chars",
+      "period 20: machine S0 (send c; goto S1) S1 (hold 1; send chars ~stop:2 [r]): the third change at 322; the RTL 219 later",
+      { (single ~period:20 [ Machine { start = 0; on = []; states = [ (0, [ Send ("l0", [ Field ("c", None) ]); Goto 1 ]); (1, [ Hold 1; Send ("l0", [ Chars { parity = None; stop = 2; cok = None; celse = None; cover = [ Field ("r", None) ] } ]) ]) ] } ]) with host = { writes = [ ("p", 0); ("q", 0) ]; pushes = [] } } );
+    ( "s14_227_manchester_machine_wait",
+      "Manchester, period 20: send f; machine S0 (wait ~timeout:1 (is i1 high); goto S1) S1 (send g): the third change at 33; the RTL 13 later",
+      { (single ~period:20 [ Send ("l0", [ Field ("f", None) ]); Machine { start = 0; on = []; states = [ (0, [ Wait (Is ("i1", true), Some (1, [])); Goto 1 ]); (1, [ Send ("l0", [ Field ("g", None) ]) ]) ] } ]) with host = { writes = [ ("p", 0); ("q", 0) ]; pushes = [] }; lines = [ { (l0 ~period:20 ()) with coding = `Manchester } ] } );
+    ( "s14_249_branch_send_machine",
+      "Lsb, period 20: hold 1; branch (0 <= 0) [send p; machine S0 (hold 1; wait ~timeout:1 (stable (is io low) 3))]: uo0 low at 4; the RTL at 73",
+      { (single ~lsb:true ~period:20 [ Hold 1; Branch (Cmp ("<=:", K (1, 0), K (1, 0)), [ Send ("l0", [ Field ("p", None) ]); Machine { start = 0; on = []; states = [ (0, [ Hold 1; Wait (Stable (Is ("io", false), 3), Some (1, [])) ]) ] } ], []) ]) with host = { writes = [ ("p", 0); ("q", 0) ]; pushes = [] } } );
+    ( "s14_115_skip_then_drive",
+      "Lsb, period 240: send [skip 1]; drive o1 high; hold 1: o1 high at 123; the RTL at 248",
+      { (single ~lsb:true ~period:240 [ Send ("l0", [ Skip 1 ]); Drive ("o1", Hi); Hold 1 ]) with host = { writes = [ ("p", 0); ("q", 0) ]; pushes = [] } } );
+    ( "s14_291_chars_machine_on",
+      "period 20: send chars ~stop:2 [a]; machine ~on:(is i1 low) S0 (send chars ~stop:1 [b]): the third change at 213; the RTL at 24 (early)",
+      { (single ~period:20 [ Send ("l0", [ Chars { parity = None; stop = 2; cok = None; celse = None; cover = [ Field ("a", None) ] } ]); Machine { start = 0; on = [ (Is ("i1", false), 0) ]; states = [ (0, [ Send ("l0", [ Chars { parity = None; stop = 1; cok = None; celse = None; cover = [ Field ("b", None) ] } ]) ]) ] } ]) with host = { writes = [ ("p", 0); ("q", 0) ]; pushes = [] } } );
     ( "field_bits_msb",
       "field ~bits:5 q (q = 0x1234, Msb_first): the first 5 bits in wire order, 00010; the RTL sends the low 5 bits, 10100",
       single ~period:20 [ Send ("l0", [ Field ("q", Some 5) ]) ] ) ]

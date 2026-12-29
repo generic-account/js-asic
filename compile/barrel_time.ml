@@ -388,7 +388,7 @@ let junction (x0 : L.xfer) (fin : fin) (gap : L.gap list) (y : L.xfer) k =
       Some
         (match ev.kind with
         | L.Ev_at -> !t_a + 2 + ev.bits - !dead
-        | _ -> !t + pipe - (!dead - accept))
+        | _ -> !t + pipe - (!dead - accept) - y.x_slack (* r4-fuzz3-c1: a receive's first bit is due at its read *))
 
 (* the cycles between a thread's slots at k slots (reports) *)
 let gap = R.slot_gap
@@ -462,7 +462,7 @@ let wake_late (x : L.xfer) k =
           (fun l o ->
             let t = R.issue st (facts o) in
             match o with Bi.Addt { b = I n; base = 1 } when not x.x_recv -> max l (t + n) | _ -> max l (1 + t + pipe))
-          0 (upto [] hops)
+          0 (x.x_lead_pre @ upto [] hops) (* r4-fuzz3-c1: the run's ops after its last WAIT first *)
       in
       if l > d then Some (l - d) else None
   | _ -> None
