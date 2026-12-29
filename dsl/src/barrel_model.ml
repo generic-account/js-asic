@@ -1098,8 +1098,26 @@ and item st fr ~sending (n : node) =
       flush_skip st fr;
       let oe = fr.oe in
       if fr.frecv then (
+        (* lx-data: the compiler's PABORT of the repeating RX item (timed lines) *)
+        let lx_ack =
+          fr.fsoft = None && fr.chars = None && fr.crcs = [] && fr.pars = 0 && fr.ln = 1
+          && List.for_all (function Reserved c -> c.width <= 16 && (match c.e with Const _ -> true | _ -> false) | _ -> false) l
+          && (match fr.line.timing with Period _ -> true | _ -> false)
+        in
         fr.oe <- true;
-        items st fr ~sending:true l)
+        if lx_ack then (
+          (* PABORT, LDI, OUT, DRV (the held level) *)
+          flush_pending st fr;
+          List.iter
+            (function
+              | Reserved c ->
+                  op st 3;
+                  event st Out c.width;
+                  op st 1
+              | _ -> ())
+            l)
+        else items st fr ~sending:true l
+        (* /lx-data *))
       else (
         fr.oe <- false;
         (* lx-data *)

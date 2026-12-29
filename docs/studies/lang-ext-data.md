@@ -169,11 +169,62 @@ Refused (both the compiler and the checker, naming the hardware:
 | `peek` | the ring's head pointer is the channel unit's (bchan.ml); a software copy of the words (POP into the page) would change the host's `level` / room and the FIFO's capacity, which the reference counts | a POP flag `peek` with an index register: read ring word head + i without removing it, blocking until count > i (M format: ra free) | one 10-bit adder + an 11-bit compare on the thread pop path, ~40-60 cells (~1.5k um2) |
 | `stream ~keep`, `commit` | the same: kept words must stay counted in the FIFO (host `level`, `has_room`) until `commit` | per channel a kept counter (read cursor) apart from the head: a kept stream's POPs read at head + kept and count it up, a frame end keeps max(kept, taken), `CCOMMIT ch` moves the head by kept and clears it; a plain POP removes from the head (kept -= 1) | 8 x 11 flops + muxes, ~150 cells (~5-7k um2) |
 
+Fixes on the way (v1 lowering, found by the benches):
+- inside `chars`, `crc_feed` fed each character's data twice (once per
+  character in emit_char / get_char_bits, once by the region): two CRC ops
+  a byte. Now once. modbus.img changes (the only board image that does);
+  every other board's .img is identical.
+- in a send, a bare `by_receiver [ reserved ... ]` (an ACK nothing reads)
+  was a pending skip whose IN had no item: the thread hung. Now released
+  items (OUT, no flags) as a send's skip. Only that shape (CAN's ACK, a
+  branch inside by_receiver, keeps its v1 lowering and image).
+- in a receive on a timed (Period) line, a bare `by_receiver [ reserved
+  c ]` (the receiver's ACK) went out a word late: the repeating RX item
+  had begun the next word (an IN returns at a word's last read, mid-bit;
+  an item written then takes effect after the repeat, tport section 2),
+  and no RX item followed it. Now the ACK's item goes in just before the
+  byte's IN (queued: it follows the byte exactly), a held level (DRV, the
+  ACK's last bit) just after the IN (no item is taken while a result is
+  held), the next read's RX item queues behind it, and a receive ending
+  so leaves the port running nothing (no PABORT: the pin rests at the ACK
+  level through DONE, as the interpreter's). Only that shape (one
+  constant <= 16 bits; CAN's branch keeps v1). Barrel_model charges LDI
+  OUT DRV + 1 after the bits (a bound: the compiler's trace books the
+  ops after the IN before the ACK, conservative).
+- e2e/interp.ml: a host read after the interpreter's transaction ended
+  waits for the RTL's (Rtl.wait_done): groups read before the slower chip
+  finished.
+
+e2e (RTL vs the interpreter, e2e/test_ext):
+
+| bench | program | result |
+|---|---|---|
+| sums | sum_tx, sum_rx (2 runs) | PASS (1805, 2005 cycles) |
+| pec (20 cycles a bit) | smb_host | PASS (4 runs) |
+| pec | smb_target | SKIP: > 8 slots at 20 cycles a bit (compiler and checker) |
+| pec_slow (100 cycles a bit) | smb_host_slow | PASS |
+| pec_slow | smb_target_slow | PASS (both transactions; checked, checked_else) |
+| groups | groups (tables, var array, host array) | PASS (562 cycles) |
+| shared | share | FAIL: presses 1, want 2 (below) |
+| shared_slow | share_slow | PASS (1000 cycles) |
+| peek_first | peek | SKIP: peek refused (hardware ask) |
+| modbus (board) | modbus | FAIL as on the base (b1989b7, run on GCE): DE (uo1) 262 cycles early, 121617 vs 121879; the interpreter's checks pass. Not this change |
+
 Open issues:
-- pec's `write_byte` / `bad_pec` / `checked*` need > 8 slots at 20 cycles a bit: an ACK slot between two
-  fed bytes (`feed; by_receiver [reserved]; feed`) is read by the sender (IN, blocking)
-  before the next byte's OUT: the v1 lowering of a mid-frame `by_receiver
-  [reserved]` (the same without feeds); changing it changes boards' images.
+- shared: a reader polling/waiting on a shared var follows the writer
+  with a few cycles' latency; a 20-cycle press that ends before the
+  reader's thread is back at its wait is not seen twice (the interpreter
+  sees it at once). shared_slow (presses the barrel can follow) passes.
+  Not a lowering bug: the ext program asks for zero-latency sharing.
+- pec's smb_target at 20 cycles a bit: > 8 slots by both the compiler's
+  trace and the checker. The trace books the feed's CRC ops after the
+  byte's IN as before the ACK (o1/3), though the ACK's item is queued
+  before the IN; an exact trace (the ACK's deadline the byte's start)
+  would likely fit it in ~2 slots. Not done.
+- retry_rx/partner_p (xcheck_ext, transfer 1: checker 1 < compiler > 8):
+  a v1 junction (the hold's ADDT after the last stream word's work and a
+  PABORT, ~120 cycles late at 1 slot), not in lx-data's constructs; fixing
+  it changes v1 images. Still broken, as pr_a/p_sender (lx-pulse's).
 - barrel_check (TV) and barrel_cert do not model page-relative LDX / STX or
   shared words; `make prove` does not cover the ext programs.
 - a sum fed a port word that is not a whole number of its words (e.g. 4-bit

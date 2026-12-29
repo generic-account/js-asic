@@ -1804,6 +1804,9 @@ let loop_trace ?(lead = false) st iters f =
 
 (* lx-data: items of a by_receiver that holds only reserved bits *)
 let lx_rsv_only = ref false
+
+(* a receive's last item so far is our ACK (lx_ack below) *)
+let lx_ack_end = ref false
 (* /lx-data *)
 
 type region = { crc : (int * int * int) option (* reg, width, poly ix *); par : int option (* parity reg *) }
@@ -3481,7 +3484,54 @@ and item1 st fr ~sending (n : node) =
       let oe = fr.oe in
       (* the receiver drives these bits *)
       if fr.recv then (
+        (* lx-data: the receiver's ACK on a timed line: the repeating RX
+           item reads on into the next word unless an item is queued
+           before the byte's last bit (its IN returns at its last read,
+           mid-bit, too late; tport section 2). So the ACK's item and a
+           held level after it (DRV: the pin rests at the ACK's last bit
+           until the next read's item, queued behind it, or through the
+           transaction's end, as the interpreter's pin) go in around the
+           byte's IN (the item before it, the DRV after it), with a temp no
+           op since the IN touches. *)
+        let lx_ack =
+          match l with
+          | [ Reserved c ] when fr.rxn <> None && fr.soft = None && fr.chars = None && fr.crcs = [] && fr.pars = [] && lanes fr.line = 1
+                                && c.width <= 16 && const_value c <> None
+                                && (match fr.line.timing with Period _ -> true | _ -> false) -> (
+              (* the ops since this port's last IN (latest first), none a
+                 port op, jump or label *)
+              let rec since acc = function
+                | C.Op (In { p; _ } as o) :: rest when p = fr.port -> Some (List.rev acc, o, rest)
+                | (C.Op o as i) :: rest when (not (B.jumps o)) && (match o with Out _ | In _ | At _ | Drv _ | Pcfg _ | Pabort _ | Outc _ | Inc _ | Pstat _ | Rdp _ | Call _ | Ret | Done | Fail _ | On _ | Off _ | Wait _ -> false | _ -> true) -> since (i :: acc) rest
+                | _ -> None
+              in
+              match since [] st.c.rev with
+              | None -> None
+              | Some (after, inop, rest) ->
+                  let touched = List.concat_map (function C.Op o -> let e = B.effects o in e.r @ e.w | C.Lab _ -> []) after @ (let e = B.effects inop in e.r @ e.w) in
+                  match List.find_opt (fun r -> not (List.mem r touched)) st.free with
+                  | None -> None
+                  | Some r -> Some (c, after, inop, rest, r))
+          | _ -> None
+        in
         fr.oe <- true;
+        match lx_ack with
+        | Some (c, after, inop, rest, r) ->
+            flush_pending st fr;
+            let v = int_of_string ("0b" ^ Option.get (const_value c)) in
+            let lastb = if fr.lsb then (v lsr (c.width - 1)) land 1 else v land 1 in
+            let od = match fr.line.tx with Some p -> p.kind = Open_drain | None -> false in
+            let ack = [ B.Ldi { rd = r; imm = v }; B.Out { p = fr.port; r; n = N c.width; f = { (flags fr) with keep = false }; msb = msb fr } ] in
+            (* the DRV after the IN: no item is taken while the byte's result is held *)
+            let drv = B.Drv { p = fr.port; level = (if lastb = 0 then 0 else if od then 2 else 1) } in
+            (* st.c.rev is latest first: after, the DRV, the IN, the ACK, the rest *)
+            st.c.rev <- after @ (C.Op drv :: C.Op inop :: List.rev_map (fun o -> C.Op o) ack) @ rest;
+            List.iter (fun o -> st.attr <- (o, st.cat) :: st.attr) (drv :: ack);
+            event_ev st Ev_out c.width;
+            fr.rxn <- None;
+            lx_ack_end := true
+        | None ->
+        (* /lx-data *)
         items st fr ~sending:true l)
       else (
         fr.oe <- false;
@@ -5145,7 +5195,13 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
         (* /r3-a *)
         | None -> emit st (Drv { p = port; level = (if line.tx = None then 2 else level_code line.idle) }))
       else (
+        (* lx-data: a receive that ends with our ACK (its last item: no
+           RX item queued after it) leaves nothing running: no PABORT at
+           the end, the pin rests at the ACK's level (as the interpreter's) *)
+        if not (fr.rxn = None && !lx_ack_end) then
+        (* /lx-data *)
         if not (List.mem port st.rx_open) then st.rx_open <- port :: st.rx_open;
+        lx_ack_end := false;
         st.rxq <- (match fr.rxn with Some n -> (port, n) :: List.remove_assoc port st.rxq | None -> List.remove_assoc port st.rxq);
         (* r3-c: on our clock the receive's clock stops at its end (a late
            next item is a pause, tport section 3): its last RX item, read by
