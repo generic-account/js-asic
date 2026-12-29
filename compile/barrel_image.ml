@@ -578,7 +578,7 @@ let build ?(caps = Barrel_caps.current ()) ?(asks = []) ~board (members : (Ir.in
                     (fun k (c : Lay.cond) ->
                       (* r3-g: an entry reading itself (a long stable's P): `S *)
                       let src : Lay.csrc -> _ = function Cpin p -> `P p | Cflag j -> `F fmap.(j) | Cent j when j = k -> `S | Cent j -> `E emap.(j) | Czero -> `Z in
-                      emap.(k) <- cond_pos c (src c.a, src c.b, c.lut, (c.held, c.count_to), c.thr, c.ts))
+                      emap.(k) <- cond_pos c (src c.a, src c.b, c.lut, (c.held, c.count_to, c.pair, c.filt), c.thr, c.ts))
                     lay.conds;
                   let reloc k (o : B.op) : B.op =
                     let o = Barrel_code.retarget (fun t -> t + base) o in
@@ -791,21 +791,35 @@ let build ?(caps = Barrel_caps.current ()) ?(asks = []) ~board (members : (Ir.in
   (* condition entries: those needing a counter or a net in 0-3 *)
   let ne = List.length !cents in
   let lows = List.filter (fun i -> let _, l, _ = List.nth !cents i in l) (List.init ne Fun.id) in
+  (* r4-netf: filtered entries first (the filter is on entries 0 .. cond_filters - 1) *)
+  let filtered i = let (_, _, _, (_, _, _, filt), _, _), _, _ = List.nth !cents i in filt > 1 in
+  let lows = List.filter filtered lows @ List.filter (fun i -> not (filtered i)) lows in
+  if List.length (List.filter filtered lows) > pkg.cond_filters then problem "condition entries with the filter %d > %d" (List.length (List.filter filtered lows)) pkg.cond_filters;
   let rest = List.filter (fun i -> not (List.mem i lows)) (List.init ne Fun.id) in
   if ne > Cond_net.entries then problem "condition entries %d > %d" ne Cond_net.entries;
   if List.length lows > Cond_net.low_entries then problem "condition entries with a counter or a net %d > %d" (List.length lows) Cond_net.low_entries;
   if !cflags > 8 then problem "soft flags %d > 8" !cflags;
   let cond_num = Array.make ne 0 in
   List.iteri (fun n i -> cond_num.(i) <- n land 7) (lows @ rest);
+  (* r4-casc: a cascade's high entry (ts 3) right after its low (the same
+     pair code), both with a counter *)
+  List.iteri
+    (fun i ((_, _, _, (_, _, pair, _), _, ts), _, _) ->
+      if ts = 3 then
+        let lo = List.find_opt (fun j -> cond_num.(j) = cond_num.(i) - 1) (List.init ne Fun.id) in
+        match lo with
+        | Some j when (let (_, _, _, (_, _, pj, _), _, tj), _, _ = List.nth !cents j in pj = pair && tj <> 3) && cond_num.(i) < Cond_net.low_entries -> ()
+        | _ -> problem "condition entry %d: a cascade's high entry not right after its low" cond_num.(i))
+    !cents;
   let conds_img =
     let by_num = List.sort compare (List.mapi (fun i _ -> (cond_num.(i), i)) !cents) in
     List.map
       (fun (_, i) ->
-        let (a, b, lut, (held, cto), thr, ts), _, _ = List.nth !cents i in
+        let (a, b, lut, (held, cto, _, filt), thr, ts), _, _ = List.nth !cents i in
         let s = function `P p -> p | `F f -> Js_asic.Cond.src_flag + (f land 7) | `E j -> Js_asic.Cond.src_entry + cond_num.(j) | `S -> Js_asic.Cond.src_entry + cond_num.(i) | `Z -> 40 in
         (* r3-g: count-to *)
         let mode = if cto then Some Js_asic.Cond.m_count_to else if held then Some Js_asic.Cond.m_held else None in
-        (Js_asic.Cond.src_word (s a) (s b), lut, (match mode with Some mode -> Js_asic.Cond.ctl_word ~ts ~mode ~n:1 () | None -> 0), thr))
+        (Js_asic.Cond.src_word (s a) (s b), lut, (match mode with Some mode -> Js_asic.Cond.ctl_word ~ts ~mode ~n:1 () | None -> Js_asic.Cond.ctl_word ~mode:0 ~n:filt ()), thr))
       by_num
   in
   (* the boot program: each port's idle (mode idle bits; clock-out's ext

@@ -2220,7 +2220,7 @@ let shared_conds (threads : ((int -> string) * centry list) list) =
           let e = c.ce in
           let key =
             if c.c_owned then None
-            else Some (src e.a, src e.b, e.lut, e.mode = Cond_net.Held, (match e.thr with Static n -> n | Runtime _ -> -1), e.tick)
+            else Some (src e.a, src e.b, e.lut, e.mode = Cond_net.Held, (match e.thr with Static n -> n | Runtime _ -> -1), (e.tick, e.pair, e.filt))
           in
           let rec find i = function [] -> None | (k', _) :: r -> if key <> None && k' = key then Some i else find (i + 1) r in
           match find 0 !all with
