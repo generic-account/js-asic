@@ -84,6 +84,9 @@ type env = {
   mutable boot : (int * (int * (int * int) list)) list;
   mutable co : (int * int) list;
   max_on : int;
+  load : (int * coder) list; (* pin id -> its load-time coder (Core.Load) *)
+  mutable at_load : bool; (* lowering an entry block's Load.prefix *)
+  drv_free : (int, unit) Hashtbl.t; (* pins whose later Configs need no DRV (below) *)
 }
 
 let emit e ?(m = Mnone) o =
@@ -312,8 +315,25 @@ let code_regs (c : coder) =
   else if c.code = Linecoder.nrzi then (0, Tp.Code.regs Tp.Code.nrzi)
   else unsup "code %s: needs the coder bank (r5-coder)" c.code.Linecoder.name
 
+(* The load-time rule (core.ml, Core.Load): a load-time Config's idle bits
+   (idle level, drive, od; a clock out's register) are the image's boot
+   (Bhost: thread 0 runs them before the threads start, docs/flow.md
+   section 2), so the pin sits at idle from load; its PCFGs still run (the
+   first start's pre-run, or at run time: they hold the rates, from
+   params). Any other Config puts the pin at its idle level in the next
+   cycle: tport's mode write does not move the pin (it moves at the next
+   item's end), so after its PCFGs the compiler adds a DRV of the idle
+   level (0 low, 1 high, 2 released). Config waits for the port idle
+   (PCFG blocks while busy), so the DRV cuts no queued item and drops no
+   result (a PABORT would drop both); it is a 1-cycle held segment with
+   last, the next item starts from idle behind it. Its level is on the pad
+   at now + 3 (Window.start), the reference's at now + 1. The DRV is left
+   out for a pin whose every Config has its load-time Config's (idle, od)
+   and that has no Seg (a Seg's level holds after it): such a pin is
+   always at that idle level between items already. *)
 let config e (pn : pin) (c : coder) =
   let k = port e pn in
+  let is_load = e.at_load && List.assoc_opt pn.p_id e.load = Some c in
   Hashtbl.replace e.coders pn.p_id c;
   if c.lanes <> [] then unsup "lanes";
   (match c.until with Some _ -> unsup "coder.until: needs the coder bank's violation end (r5-coder)" | None -> ());
@@ -339,7 +359,7 @@ let config e (pn : pin) (c : coder) =
   | Clock_out { clock; _ } -> if not (List.mem (port e clock, k) e.co) then e.co <- e.co @ [ (port e clock, k) ]
   | _ -> ());
   need_pin e k mode (List.map fst ext);
-  if not (List.mem_assoc k e.boot) then begin
+  if is_load && not (List.mem_assoc k e.boot) then begin
     (* the idle before cycle 0: the port's first mode's idle bits; a clock out's
        register, unless an open-drain clock resting low (released at reset) *)
     let od_low (x, v) = x = Tp.x_ck && v land 8 <> 0 && v land 2 = 0 in
@@ -361,7 +381,9 @@ let config e (pn : pin) (c : coder) =
          the synchroniser) *)
       pcfgi 1 0 a; pcfgi 2 0 (if od_clock then b + 3 else b)
   | Edges _ -> ());
-  List.iter (fun (x, v) -> pcfgi 3 x v) ext
+  List.iter (fun (x, v) -> pcfgi 3 x v) ext;
+  if not (is_load || Hashtbl.mem e.drv_free pn.p_id) then
+    emit e ~m:(Mseg 0) (B.Drv { p = k; level = (match c.idle with Low -> 0 | High -> 1 | Released -> 2) })
 
 let coder_of e (pn : pin) = Hashtbl.find_opt e.coders pn.p_id
 let msb_of e pn = match coder_of e pn with Some c -> c.msb | None -> false
@@ -624,8 +646,19 @@ let lower ?(nregs = 6) (pl : place) (pr : process) =
   in
   let e =
     { pl; home = Hashtbl.create 16; coders = Hashtbl.create 8; out = []; fresh = 0; polys = []; checked = Hashtbl.create 4; cache = None; centry = Hashtbl.create 8;
-      chans = Hashtbl.create 8; tables = Hashtbl.create 4; flags = Hashtbl.create 4; nets = Hashtbl.create 4; lconds = []; netl = []; pneeds = []; boot = []; co = []; max_on }
+      chans = Hashtbl.create 8; tables = Hashtbl.create 4; flags = Hashtbl.create 4; nets = Hashtbl.create 4; lconds = []; netl = []; pneeds = []; boot = []; co = []; max_on;
+      load = List.map (fun ((p : pin), c) -> (p.p_id, c)) (Core.Load.configs pr); at_load = false; drv_free = Hashtbl.create 4 }
   in
+  (* the pins whose later Configs need no DRV (config, above) *)
+  List.iter
+    (fun (pid, (lc : coder)) ->
+      let ok = ref true in
+      all_stmts pr (function
+        | Config (p, c) when p.p_id = pid && (c.idle <> lc.idle || c.od <> lc.od) -> ok := false
+        | Put (p, Seg _, _) when p.p_id = pid -> ok := false
+        | _ -> ());
+      if !ok then Hashtbl.replace e.drv_free pid ())
+    e.load;
   (* pins whose flags the program reads or sets *)
   let rec ev_pins = function Flag p -> [ p ] | _ -> [] and exp_pins = function
     | Ev ev -> ev_pins ev
@@ -687,7 +720,8 @@ let lower ?(nregs = 6) (pl : place) (pr : process) =
       List.iteri
         (fun i b ->
           label e b.name;
-          List.iter (stmt e) b.body;
+          let pre = if i = 0 then List.length (Core.Load.prefix b) else 0 in
+          List.iteri (fun j s -> e.at_load <- j < pre; stmt e s; e.at_load <- false) b.body;
           if i = List.length t.blocks - 1 && not (ends_flow b.body) then emit e B.Done)
         t.blocks)
     pr.transactions;

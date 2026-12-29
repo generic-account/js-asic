@@ -29,7 +29,9 @@
      a and b and a Seg's len are exact up to 65536 cycles (the chip's
      12-bit timer and tick are the target's matter);
    - Config sets the port's registers at once (it blocks while busy),
-     and the pin takes the idle level and drive;
+     and the pin takes the idle level and drive; a load-time Config
+     (Core.Load) also sets them at create (the pin's level from before
+     cycle 0);
      Nets: 0 the Clock_in clock pin, 1 the read_from pin, 2 the until
      entry's level, 3 a following segment's entry level;
    - Put: one bus command; with At t, the barrel's delay segment
@@ -468,6 +470,17 @@ let create ?jitter ?(lookup = lookup_default) (prog : Ir.program) =
             pr.pins
         in
         let entries = List.map (fun (c : Core.cond) -> { cond = c; cfg = CS.cfg_of c; cs = CS.reset; clr_fired = false }) pr.conds in
+        (* load time (Core.Load): each load-time Config's idle level and
+           drive (and od) from before cycle 0 *)
+        List.iter
+          (fun ((p : Core.pin), (c : Core.coder)) ->
+            match List.find_opt (fun pt -> pt.pin.p_id = p.p_id) ports with
+            | None -> ()
+            | Some pt ->
+                let lb = match c.idle with Low -> 1 lsl Tport.m_idle_drv | High -> (1 lsl Tport.m_idle_drv) lor (1 lsl Tport.m_idle_lvl) | Released -> 0 in
+                let mode = lb lor if c.od then 1 lsl Tport.m_od else 0 in
+                pt.st <- { pt.st with mode = bi 16 mode; glvl = b1 (c.idle = High); gdrv = b1 (c.idle <> Released) })
+          (Core.Load.configs pr);
         {
           name = ii.i_name;
           pr;

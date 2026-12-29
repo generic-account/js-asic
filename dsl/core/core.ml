@@ -78,8 +78,8 @@
      there exactly, and needs t - now in 5..4098 (else flag late);
    - a pin is at its line's idle level from load: the first Config of a
      pin, before any blocking statement of the entry block, is the
-     image's (load time), and every Config puts the pin at its idle
-     level in the next cycle;
+     image's (load time: [Load], below), and every Config puts the pin
+     at its idle level in the next cycle;
    - a hunting word's pattern [v] is in the word's own bit order (as a
      sent word: first on the wire per [msb]);
    - [Crc] is the barrel's CRC op (Bisa_sem): one definition; the
@@ -228,4 +228,40 @@ module Window = struct
     let s = got - want in
     if s < -edge then Error (Printf.sprintf "interval %d < %d" got want)
     else match stretch with Some m when s > m + edge -> Error (Printf.sprintf "stretch %d > %d" s m) | _ -> Ok (max 0 s)
+end
+
+(* ==== Load: the load-time Configs (the one definition) ====
+   The rule "a pin is at its line's idle level from load": the first
+   Config of a pin before any blocking statement of a transaction's entry
+   block is the image's. [prefix b]: the entry block's leading statements
+   that cannot block (Set, Store, Crc, Stamp, Abort, On, an If whose
+   branches are such statements, and Config, which cannot block at load:
+   every port is idle). [configs pr]: per pin, the first such Config, the
+   transactions in order (the first transaction's wins: the image has one
+   load). Only the coder's idle level and drive (idle, od) are load time:
+   its timing is evaluated when the Config runs (params are written after
+   the load). *)
+module Load = struct
+  let rec quiet = function
+    | Set _ | Store _ | Crc _ | Stamp _ | Abort _ | On _ -> true
+    | If (_, a, b) -> List.for_all quiet_nc a && List.for_all quiet_nc b
+    | Config _ -> true
+    | Goto _ | Put _ | Get _ | Wait _ | Push _ | Pop _ | End _ -> false
+
+  and quiet_nc s = (match s with Config _ -> false | _ -> true) && quiet s
+
+  let prefix (b : block) =
+    let rec go acc = function s :: rest when quiet s -> go (s :: acc) rest | _ -> List.rev acc in
+    go [] b.body
+
+  let configs (pr : process) =
+    List.fold_left
+      (fun acc (t : transaction) ->
+        match t.blocks with
+        | [] -> acc
+        | b :: _ ->
+            List.fold_left
+              (fun acc s -> match s with Config (p, c) when not (List.exists (fun ((q : pin), _) -> q.p_id = p.p_id) acc) -> acc @ [ (p, c) ] | _ -> acc)
+              acc (prefix b))
+      [] pr.transactions
 end
