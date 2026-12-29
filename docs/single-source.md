@@ -84,6 +84,28 @@ is fixed by Ir_eval.
     model, and its paths run to 256 ops. A loop's passes are not known
     there, so the ready cycle is an estimate, not a bound. Open: a
     loop-aware bound.
+12. **The code-copy rule in two places (rev-arch D3, D4).** The image
+    shared a process's code by its name, when it had no channels and no
+    condition entries. The combo table counted one copy per process,
+    whatever the process used. They disagreed: the table counted 8 x can
+    at 31k bits, but the image makes 8 copies, 251k bits. The image's
+    rule was also wrong: port numbers and soft flags are in the code, so
+    a second placement of a param-only process on other pins would have
+    run the first one's code on the first one's pins. No board does this
+    today, and every image is byte-identical before and after the fix.
+    The rule is now `Barrel.code_key`, used by both: code that is equal
+    op for op, with equal LDX tables and no channels, entries or flags,
+    is shared. Open: combos that repeat one instance (8 uart tx, 8 x can,
+    8 x usb) put the copies on the same pins. Their images "fit", but
+    such a board cannot be placed. Making them real needs per-copy pins
+    in compile/barrel.ml's combos (owner's call, packages.md's fit
+    column).
+13. **Undefined opcodes in two definitions (rev-arch D5).**
+    `Bisa.decode_a` raised, while the RTL (bdecode) runs FAIL #255.
+    decode_a now gives such a word as `Fail {e = fail_undef}`, from the
+    same `Bisa.defined_opcode` bdecode reads. test_barrel checks that
+    decode_a and defined_opcode agree on all 64 opcodes, next to the RTL
+    run of each undefined class.
 
 ## A. Semantics
 
