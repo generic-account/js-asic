@@ -52,7 +52,9 @@
      first item only, not of a thread's setup; an interval between two changes
      that the reference has shorter than [gap] (inside a frame: the port
      times these) within [edge] cycles of the reference's; a longer one (a
-     gap between frames: run lengths differ by target) may be anything >= 1.
+     gap between frames: run lengths differ by target) may be anything >= 1,
+     as may one across a host start the reference has after its cycle 0
+     (a later call: the RTL's host makes it in real time, over SPI).
      [tolerances] derives them from the program's lines: gap = 3 bit
      times, edge = max 2 (bit/8) (the DSL's timing is exact for the port's
      edges; the slack is the synchroniser's and the run's phase), start =
@@ -197,7 +199,7 @@ let show_div d = Printf.sprintf "%s #%d (cycle %d): want %s, got %s" d.where d.i
 
 let pin_events evs p = List.filter_map (function Pin x when x.pin = p -> Some (x.t, state ~level:x.level ~oe:x.oe) | _ -> None) evs
 
-let compare_pin ~timed ~tol p want got =
+let compare_pin ?(starts = []) ~timed ~tol p want got =
   let name = pin_name p in
   (* the first change: within [start] of the reference's; a change the RTL
      made before its cycle 0 (its ready cycle) counts at cycle 0 *)
@@ -219,7 +221,10 @@ let compare_pin ~timed ~tol p want got =
             | Some pw, Some pg when pw <= 0 && pg <= 0 -> first tw tg
             | Some pw, Some pg ->
                 let dw = tw - pw and dg = tg - pg in
-                if dw < tol.gap && abs (dg - dw) > tol.edge then Some (Printf.sprintf "interval %d +- %d" dw tol.edge) else if dg < 1 then Some "a later change" else None
+                (* a host start between the two (a later call: the RTL's
+                   host runs it in real time, after its SPI frames): a gap *)
+                let across = List.exists (fun s -> pw < s && s <= tw) starts in
+                if dw < tol.gap && not across && abs (dg - dw) > tol.edge then Some (Printf.sprintf "interval %d +- %d" dw tol.edge) else if dg < 1 then Some "a later change" else None
           in
           match bad with
           | Some m ->
@@ -240,7 +245,8 @@ let compare ?(tol = fun _ -> default_tol) (want : t) (got : t) =
       (* pins, in the order of each pin's first reference change *)
       let pins = List.sort_uniq compare (List.filter_map (function Pin { pin; _ } -> Some pin | _ -> None) (we @ ge)) in
       let pin_divs =
-        List.filter_map (fun p -> compare_pin ~timed ~tol:(tol p) p (pin_events we p) (pin_events ge p)) pins
+        let starts = List.filter_map (function Host { t; op = "start"; _ } when t > 0 -> Some t | _ -> None) we in
+        List.filter_map (fun p -> compare_pin ~starts ~timed ~tol:(tol p) p (pin_events we p) (pin_events ge p)) pins
         |> List.sort (fun a b -> compare (if a.at < 0 then max_int else a.at) (if b.at < 0 then max_int else b.at))
       in
       (* host calls *)

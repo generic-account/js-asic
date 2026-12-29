@@ -89,6 +89,7 @@ type xfer = {
   mutable x_in : (jsrc * gap list) list; (* while lowering: x_from with machine states unresolved *)
   mutable x_armed : int option; (* r3-a: a receive whose RX item (this size) its machine keeps armed: no item before its first IN *)
   mutable x_wake : int option; (* r3-b2: after a wait for its pin's edge: the cycles its first item has (Barrel_model.wake_budget) *)
+  mutable x_soft_first : int; (* r4-slots: a soft writer's first word after each start or partial flush (soft_prime), else 16 *)
 }
 
 (* where a gap starts: a transfer's last event, or a machine state's entry *)
@@ -141,6 +142,7 @@ type soft = {
   s_regs : int list; (* reserved while a frame uses it *)
   s_bit : B.op list; (* the worst path of one bit *)
   s_flush : B.op list;
+  s_cnt : int option; (* r4-slots: a soft writer's flush count register (soft_prime) *)
   s_kind : ev_kind; (* the event of one bit *)
 }
 
@@ -218,6 +220,11 @@ type st = {
      size) stays armed across its passes: armed at its start and at each
      goto, so each state's receive starts with its IN *)
   mutable armed : (int * int) list;
+  (* r4-arm: the state being lowered whose receive's RX item stays armed
+     across its own passes (its goto to itself: to the label after the
+     arm), with those ports *)
+  mutable self_arm : (int * int * (int * int) list) option; (* state, the label after the arm, (port, size) *)
+  mutable self_tbl : (int * (int * (int * int) list)) list; (* the machine's such states: state -> (the label after the arm, ports) *)
   (* the sends' kept start delays (ADDT, AT): dropped where the send
      may follow another transfer on its port (an AT on a busy port is
      late) *)
@@ -231,6 +238,8 @@ type st = {
   (* shared clocks: a clock-out data port -> the other data ports of the
      process clocking the same pin (bchip's shared-clock pin drivers) *)
   ck_peers : (int * int list) list;
+  co_ports : int list; (* r4-i2c: the data ports some line drives our clock from (clock-out) *)
+  co_clocks : (int * (int * int)) list; (* r4-i2c: an open-drain clock pin (id) -> its clock-out data port, x1 value *)
   mutable last_port : int option; (* the data port of the transfer just lowered *)
 }
 
@@ -247,6 +256,52 @@ let flush_pack st =
       f ();
       st.pack <- None
   | None -> ()
+
+(* r4-t: hold chains. After a constant hold, T is its deadline: the
+   interpreter's next step starts there (Proto.Cost: the steps after it
+   cost their run cycles). A later hold reached through untimed steps
+   only (drives, assignments: no op that moves T or waits, no label) is
+   timed from that T (ADDT T+): its n, plus the interpreter's cost of
+   the steps between and its own setup. Each hold of a chain then ends
+   where the interpreter's does (a constant apart), not n plus the ops
+   between after the last (the 1-Wire master's ~20 cycles a step).
+   [t_anchor]: Some k, the interpreter's cycles since T. *)
+let use_hold_chain = ref (flag "JS_BARREL_HOLD_CHAIN" true)
+let t_anchor : int option ref = ref None
+let t_dirty = ref false
+
+(* r4-t: ~elapsed counts from the end of the timed step before its wait
+   (the interpreter's ec_base), not from the wait's start. When the steps
+   between are drives, assignments and pushes that do not use the var,
+   the hold or wait before stores TIME at its exit into the var's first
+   word ([el_next]: its id, set while that step lowers), and the wait
+   takes it as its start ([el_pre]); else its own TIME at its start. *)
+let use_el_anchor = ref (flag "JS_BARREL_ELAPSED_ANCHOR" true)
+let use_wide_elapsed = ref (flag "JS_BARREL_WIDE_ELAPSED" true)
+let el_next : int option ref = ref None
+
+(* r4-t: a drive after a send, before any other timed step, commits at
+   the send's release in the interpreter (timed_begin's S2): a DRV of
+   another port waits for the send's port to go idle first (modbus's DE
+   fell with the request's last characters still queued). [prev_send]:
+   that port, through drives and assignments. *)
+let use_drive_release = ref (flag "JS_BARREL_DRIVE_RELEASE" true)
+let prev_send : int option ref = ref None
+let el_pre : int option ref = ref None
+
+let mentions id (n : node) =
+  let hit = ref false in
+  List.iter (T.iter_expr (fun (x : expr) -> match x.e with Reg (_, _, i) when i = id -> hit := true | _ -> ())) (T.node_exprs n);
+  !hit
+
+let rec next_elapsed (l : node list) =
+  match l with
+  | Wait (c, t, Some ({ e = Reg (_, _, id); _ } as d), _) :: _ ->
+      if mentions id (Wait (c, t, None, [])) || List.exists (fun _ -> false) [ d ] then None else Some id
+  | ((Assign _ | Push _ | Drive _) as n) :: rest -> (
+      match next_elapsed rest with Some id when not (mentions id n) -> Some id | _ -> None)
+  | _ -> None
+(* /r4-t *)
 
 (* r3-a *)
 let use_defer_held = ref (flag "JS_BARREL_DEFER_HELD" true)
@@ -273,6 +328,8 @@ and emit st o =
 (* /r3-a *)
 
 and emit0 st o =
+  (* r4-t: an op that moves T or waits ends a hold chain's anchor *)
+  (match o with Addt _ | Sett _ | At _ | Wait _ | On _ | Off _ -> t_dirty := true | _ -> ());
   if not (pack_plain o) then flush_pack st;
   C.emit st.c o;
   st.attr <- (o, st.cat) :: st.attr;
@@ -311,6 +368,7 @@ let with_cat st c f =
 let label st = C.new_label st.c
 let place st l =
   flush_pack st;
+  t_anchor := None (* r4-t: a join *);
   C.place st.c l
 
 (* ---------------- Registers ---------------- *)
@@ -1542,7 +1600,49 @@ and drain_flush st =
    between: the port keeps clocking while the thread waits for the IN's
    word and works on it (the item ahead). Only the IN's own word may be
    unread when it is hoisted (the port holds one result). *)
-and hoist_out st x kind bits =
+and hoist_out st x kind bits = hoist_out0 st x kind bits || hoist_after_in st x kind bits
+
+(* r4-slots: a send's released OUT that cannot go before the IN before it
+   (its tests branch to the ~else_ between: MDIO's TA bit, expect gnd,
+   then the value; or the IN's word is 1 bit, a keep word in its last bit
+   all the time, so tport takes nothing behind it) goes right after the
+   IN, ahead of the IN's tests: the item is in the port by the next bit
+   (the else path aborts the port). *)
+and hoist_after_in st x _kind _bits =
+  match (st.acc, x.x_trace) with
+  | (B.Out { p; r = outr; f = { tx = false; seg = false; mon = false; arb = false; _ }; _ } as out) :: between, Ev { kind = Ev_rd; pre = ipre; _ } :: _
+    when (not x.x_recv) && between <> [] -> (
+      match List.rev ipre with
+      | B.In { p = ip; _ } :: _ when ip = p ->
+          let abort l = List.exists (fun (p', _, _, _, l') -> p' = p && l' = l) st.elses in
+          let ok (o : B.op) =
+            (match o with
+             | Alu _ | Ldi _ | Ld _ | St _ -> true
+             | B { cc; target } -> cc <> B.Always && abort target
+             | Bi { target; _ } -> abort target
+             | _ -> false)
+            && not (List.mem outr (B.effects o).w)
+          in
+          let rec strip ops rev =
+            match (ops, rev) with
+            | [], (C.Op (B.In _ as o) :: _ as r) when List.memq o ipre -> Some r
+            | o :: os, C.Op o' :: r when o == o' -> strip os r
+            | _ -> None
+          in
+          if not (List.for_all ok between) then false
+          else (
+            match strip (out :: between) st.c.rev with
+            | Some r ->
+                st.c.rev <- List.map (fun o -> C.Op o) between @ [ C.Op out ] @ r;
+                x.x_trace <- Ev { kind = _kind; bits = _bits; pre = [ out ] } :: x.x_trace;
+                st.acc <- between;
+                true
+            | None -> false)
+      | _ -> false)
+  | _ -> false
+(* /r4-slots *)
+
+and hoist_out0 st x kind bits =
   let plain (o : B.op) = match o with Alu _ | Ldi _ | Ld _ | St _ | Ldx _ | Crc _ -> true | _ -> false in
   match (st.acc, x.x_trace) with
   | (B.Out { p; f = { tx = false; seg = false; mon = false; arb = false; _ }; _ } as out) :: between, Ev ({ kind = Ev_rd; pre = ipre; bits = ibits } as ie) :: rest
@@ -1572,6 +1672,67 @@ and hoist_out st x kind bits =
               true
           | _ -> false)
       | _ -> false)
+  (* r4-slots: a send's data keep word (a field read back, ~into: SPI's
+     full duplex) goes before the IN of the keep word before it, as the
+     released OUT above: tport takes no item while a keep word is in its
+     last bit, and once its result is taken the next bit's start is
+     closer than an IN, the OUT and the pipe (spi_controller's 3 bytes
+     ~into: SCK paused at each byte). The ops between that do not use
+     the IN's word (the next word's LD) go before the OUT; those that do
+     (its ST) stay after the IN. *)
+  | (B.Out { p; r = outr; f = { tx = true; keep = true; seg = false; mon = false; arb = false; _ }; _ } as out) :: between, Ev ({ kind = Ev_rd; pre = ipre; bits = ibits } as ie) :: rest
+    when (not x.x_recv) && kind = Ev_cap && List.for_all plain between -> (
+      match List.rev ipre with
+      | (B.In { p = ip; r = inr; _ } as inop) :: before when ip = p -> (
+          let rec strip ops rev =
+            match (ops, rev) with
+            | [], C.Op o :: r when o == inop -> Some r
+            | o :: os, C.Op o' :: r when o == o' -> strip os r
+            | _ -> None
+          in
+          let rec occ acc = function
+            | [] -> Some acc
+            | Ev { kind = Ev_cap; bits; _ } :: t -> occ (acc + bits) t
+            | Ev { kind = Ev_rd; bits; _ } :: t -> occ (acc - bits) t
+            | Ev _ :: t -> occ acc t
+            | Loop _ :: _ -> None
+          in
+          (* program order: each op depends on the IN's word or not *)
+          let dregs = ref [ inr ] and dep = ref [] and indep = ref [] and ok = ref true in
+          let addr (o : B.op) = match o with Ld { off; _ } | St { off; _ } -> Some off | _ -> None in
+          List.iter
+            (fun (o : B.op) ->
+              let e = B.effects o in
+              if e.rf then ok := false;
+              (match o with Ldx _ | Stx _ -> ok := false | _ -> ());
+              if List.exists (fun r -> List.mem r !dregs) e.r then (
+                dep := o :: !dep;
+                dregs := e.w @ !dregs)
+              else (
+                (* it goes before the IN and the dependent ops before it *)
+                if List.exists (fun r -> List.mem r !dregs) e.w then ok := false;
+                List.iter
+                  (fun d ->
+                    let de = B.effects d in
+                    if List.exists (fun r -> List.mem r de.r) e.w then ok := false;
+                    match (addr o, addr d, o, d) with
+                    | Some a, Some b, _, _ when a = b -> ok := false
+                    | _, _, St _, _ | _, _, _, St _ -> ( match (addr o, addr d) with Some a, Some b when a <> b -> () | _ -> ok := false)
+                    | _ -> ())
+                  !dep;
+                indep := o :: !indep))
+            (List.rev between);
+          if List.mem outr !dregs then ok := false;
+          match (!ok, strip (out :: between) st.c.rev, occ 0 (List.rev rest)) with
+          | true, Some r, Some o when o = ibits ->
+              (* newest first: the dependent ops, the IN, the OUT, the others *)
+              st.c.rev <- List.map (fun o -> C.Op o) !dep @ [ C.Op inop; C.Op out ] @ List.map (fun o -> C.Op o) !indep @ r;
+              x.x_trace <- Ev { ie with pre = [ inop ] } :: Ev { kind; bits; pre = List.rev before @ List.rev !indep @ [ out ] } :: rest;
+              st.acc <- !dep;
+              true
+          | _ -> false)
+      | _ -> false)
+  (* /r4-slots *)
   | _ -> false
 
 (* the receive split's late read: IN t, rest; var := var << rest | t *)
@@ -1728,9 +1889,18 @@ type frame = {
   nrzi : int option; (* level register *)
   mutable last_out : bool;
   mutable lost : int option; (* the lost-arbitration handler label *)
+  (* r4-B *) mutable lost2 : (int * int * node) list; (* a later word's handler: label, its first word's bits, the region's first item (dropped there) *) (* /r4-B *)
   mutable stuff : (int * bool option) option; (* the stuffed region's after, value *)
   mutable preclk : int; (* released clocks already sent and captured, ahead of a branch (items) *)
   mutable hunted : int; (* the port's hunt word (bits), the first read's first bits *)
+  mutable bitwise : bool;
+      (* r4-slots: after a software hunt: the port's item is the hunt's 1-bit
+         repeating word, and no item of another size can follow it in time
+         (tport takes an item behind a 1-bit keep word only between its
+         result's IN and the next bit's start: the IN's data comes 3 after
+         the read, and the item is due 2 before the next bit), so the
+         receive's reads go on with it, a bit a read (port_in) *)
+  mutable ck_ahead : int; (* r4-slots: our clock without clock-out: clock bits queued for the reads to come *)
   cport : int option; (* our clock without clock-out: the clock pin's port, one item per word *)
   ckr : int; (* its register: the clock word (Manchester: all ones, idle low) *)
   mutable rxn : int option; (* a receive: the size of the repeating RX item queued *)
@@ -1806,7 +1976,14 @@ let nrzi_rx st fr d n =
       alu st XOR d d (I (mask n));
       release st t
 
-let crc_feed st fr r n =
+let rec crc_feed st fr r n =
+  (* r4-t: inside chars, each character's data byte is fed once, by the
+     character itself (emit_char, and the receive's char read, with
+     [chars = None]); the field or stream word that makes it is not fed
+     again (modbus: every request byte went into the CRC twice) *)
+  if fr.chars <> None then () else crc_feed1 st fr r n
+
+and crc_feed1 st fr r n =
   with_cat st "CRC and parity" @@ fun () ->
   (* data bits r[n-1:0] in line order: <= 8 per op *)
   (* r3-de: MSB first, the op steps over the top n bits of the byte
@@ -1976,6 +2153,10 @@ let rx_item st fr n =
           | Some (seen, ie, pre, rest) -> (
               match List.rev pre with
               | B.In { n = N 1; _ } :: _ when ours_co st fr -> false (* r3-c *)
+              (* r4-slots: our clock without clock-out: nothing goes behind a
+                 1-bit keep word once its clock started (SSI's expect bit:
+                 the position's item hung behind it) *)
+              | B.In { n = N 1; _ } :: _ when fr.cport <> None -> false
               | (B.In { p = ip; _ } as inop) :: before when ip = fr.port -> (
                   match region inop with
                   | Some (since, r) ->
@@ -2005,6 +2186,32 @@ let rx_item st fr n =
 let port_in ?into st fr n =
   (* the oldest result first *)
   drain_flush st;
+  (* r4-slots: after a software hunt, a bit a read (frame's bitwise) *)
+  if fr.recv && fr.bitwise && fr.rxn = Some 1 && fr.hunted = 0 && n >= 1 && lanes fr.line = 1 then (
+    let r = match into with Some r -> r | None -> alloc st in
+    let t = alloc st in
+    for i = 0 to n - 1 do
+      let pos = if fr.lsb then i else n - 1 - i in
+      (* our clock without clock-out: this bit's clock and the next one's
+         queued (one ahead) before its IN *)
+      if fr.cport <> None then
+        while fr.ck_ahead < (if i + 1 < n then 2 else 1) do
+          clock_item st fr (N 1);
+          fr.ck_ahead <- fr.ck_ahead + 1
+        done;
+      if fr.cport <> None then fr.ck_ahead <- fr.ck_ahead - 1;
+      if i = 0 && pos = 0 then emit st (In { r; p = fr.port; n = N 1; al = Lsb })
+      else (
+        if i = 0 then emit st (Ldi { rd = r; imm = 0 });
+        emit st (In { r = t; p = fr.port; n = N 1; al = Lsb });
+        ins st r t pos 1);
+      event_ev st Ev_in 1
+    done;
+    release st t;
+    nrzi_rx st fr r n;
+    r)
+  else
+  (* /r4-slots *)
   (* clocks sent ahead (before a branch) are this read's first bits: a
      word of their own, read first and merged *)
   (* the hunt's word: read on its own (its item is the hunt's), merged *)
@@ -2031,7 +2238,12 @@ let port_in ?into st fr n =
     (* r3-b1: a receive on our clock without clock-out (the data port
        cannot drive it: a ui pin): the clock port's word for this one, as
        a send's out_item has (spi_mode1's controller: SCK never moved) *)
-    if fr.recv then clock_item st fr (N (max 1 (n' / lanes fr.line)));
+    if fr.recv then (
+      let c = max 1 (n' / lanes fr.line) in
+      (* r4-slots: a clock bit the hunt queued ahead is this read's first *)
+      let c' = if fr.ck_ahead > 0 then c - 1 else c in
+      fr.ck_ahead <- 0;
+      if c' > 0 then clock_item st fr (N c'));
     (* /r3-b1 *)
     let r = match into with Some r when early = None -> r | _ -> alloc st in
     emit st (In { r; p = fr.port; n = N n'; al = al fr });
@@ -2051,6 +2263,22 @@ let port_in ?into st fr n =
 
 (* ---- soft subroutines (stuffing) ---- *)
 
+(* r4-slots: a stuffed send's first word (and the first after a partial
+   flush) is [soft_prime] bits, the accumulator's sentinel that far up and
+   the flush's count in a register (OUT nr), then 16: the first word of
+   stuffed bits is due by the end of what goes before it (HDLC's opening
+   flag: 8 bits for 16 bits of bit-by-bit stuffing). Not with NRZI (its
+   flush codes 16 bits). *)
+let soft_prime = 8
+
+let soft_init st (s : soft) =
+  let acc = List.nth s.s_regs 1 in
+  match s.s_cnt with
+  | Some c ->
+      emit st (Ldi { rd = acc; imm = 1 lsl (16 - soft_prime) });
+      emit st (Ldi { rd = c; imm = soft_prime })
+  | None -> emit st (Ldi { rd = acc; imm = 1 })
+
 (* TX putbits: src = data | 1 << n (LSB first, the sentinel above);
    acc: output, a sentinel bit; run: equal bits; last (complement mode). *)
 let soft_tx ?regs st fr ~after ~value =
@@ -2060,12 +2288,14 @@ let soft_tx ?regs st fr ~after ~value =
     Printf.sprintf "tx p%d a%d v%s nrzi%b mon%b arb%b" fr.port after (match value with None -> "c" | Some b -> if b then "1" else "0") (fr.nrzi <> None) fr.mon
       fr.arb
   in
-  let nregs = 3 + (if comp then 1 else 0) in
+  let prime = fr.nrzi = None && not comp (* r4-slots: soft_prime (not CAN's complement: registers) *) in
+  let nregs = 3 + (if comp then 1 else 0) + if prime then 1 else 0 in
   let regs = match regs with Some r -> r | None -> List.init nregs (fun _ -> alloc ~low:true st) in
   let src = List.nth regs 0 and acc = List.nth regs 1 and run = List.nth regs 2 in
   let last = if comp then List.nth regs 3 else 0 in
+  let cnt = if prime then Some (List.nth regs (nregs - 1)) else None in
   let key = key ^ " " ^ String.concat "," (List.map string_of_int regs) ^ (match fr.nrzi with Some l -> Printf.sprintf " l%d" l | None -> "") in
-  let set_flush s = (match st.cur with Some x -> x.x_flush <- s.s_flush | None -> ()); s in
+  let set_flush s = (match st.cur with Some x -> x.x_flush <- s.s_flush; if prime then x.x_soft_first <- soft_prime | None -> ()); s in
   match List.find_opt (fun s -> s.s_key = key) st.softs with
   | Some s -> set_flush s
   | None ->
@@ -2095,8 +2325,9 @@ let soft_tx ?regs st fr ~after ~value =
                 nrzi_tx st { fr with lsb = false } t 16;
                 out_item st fr ~f:fl ~msb:true t (N 16);
                 release st t
-            | None -> out_item st fr ~f:fl ~msb:true acc (N 16));
+            | None -> out_item st fr ~f:fl ~msb:true acc (match cnt with Some c -> Nr c | None -> N 16));
             emit st (Ldi { rd = acc; imm = 1 });
+            (match cnt with Some c -> emit st (Ldi { rd = c; imm = 16 }) | None -> ());
             emit st (Jmp { target = back })
           in
           (f, body, ops0)
@@ -2181,10 +2412,12 @@ let soft_tx ?regs st fr ~after ~value =
       in
       flush_ops :=
         (match fr.nrzi with Some _ -> List.init 13 (fun _ -> B.Alu { f = XOR; rd = acc; ra = acc; b = I 1; aux = 0 }) | None -> [])
-        @ [ B.Out { p = fr.port; r = acc; n = N 16; f = fl; msb = true }; Ldi { rd = acc; imm = 1 }; Jmp { target = 0 } ]
+        @ [ B.Out { p = fr.port; r = acc; n = (match cnt with Some c -> Nr c | None -> N 16); f = fl; msb = true }; Ldi { rd = acc; imm = 1 } ]
+        @ (match cnt with Some c -> [ B.Ldi { rd = c; imm = 16 } ] | None -> [])
+        @ [ B.Jmp { target = 0 } ]
         @ (match fr.cport with Some cp -> [ B.Out { p = cp; r = fr.ckr; n = N 16; f = B.tx_flags; msb = false } ] | None -> []);
       st.pending_subs <- st.pending_subs @ [ gen ];
-      let s = { s_key = key; s_label = l; s_regs = regs; s_bit = bit_ops; s_flush = !flush_ops; s_kind = Ev_soft } in
+      let s = { s_key = key; s_label = l; s_regs = regs; s_bit = bit_ops; s_flush = !flush_ops; s_cnt = cnt; s_kind = Ev_soft } in
       st.softs <- s :: st.softs;
       set_flush s
 
@@ -2231,7 +2464,7 @@ let soft_rx st fr ~after ~value =
           emit st (Ldi { rd = run; imm = 1 });
           emit st (Jmp { target = top });
           place st norm;
-          alu st XOR 0 b (R last);
+          (* r4-slots: no XOR into r0 here (it overwrote b when b was r0) *)
           alu st CMP 0 b (R last);
           emit st (B { cc = Z; target = same });
           alu st MOV last b (R 0);
@@ -2277,7 +2510,7 @@ let soft_rx st fr ~after ~value =
         (B.In { r = b; p = fr.port; n = N 1; al = Lsb } :: List.init nr (fun _ -> B.Alu { f = XOR; rd = b; ra = b; b = I 1; aux = 0 }))
         @
         if comp then
-          [ Bi { kind = Bne; ra = run; imm = after; target = 0 }; Alu { f = XOR; rd = 0; ra = b; b = R last; aux = 0 };
+          [ Bi { kind = Bne; ra = run; imm = after; target = 0 };
             Alu { f = CMP; rd = 0; ra = b; b = R last; aux = 0 }; B { cc = Z; target = 0 }; Alu { f = MOV; rd = last; ra = b; b = R 0; aux = 0 };
             Ldi { rd = run; imm = 1 }; Jmp { target = 0 }; Alu { f = ADD; rd = dacc; ra = dacc; b = R dacc; aux = 0 };
             Alu { f = OR; rd = dacc; ra = dacc; b = R b; aux = 0 }; B { cc = NC; target = 0 } ]
@@ -2287,7 +2520,7 @@ let soft_rx st fr ~after ~value =
             Alu { f = OR; rd = dacc; ra = dacc; b = R b; aux = 0 }; B { cc = NC; target = 0 } ]
       in
       st.pending_subs <- st.pending_subs @ [ gen ];
-      let s = { s_key = key; s_label = l; s_regs = regs; s_bit = bit_ops; s_flush = []; s_kind = Ev_in } in
+      let s = { s_key = key; s_label = l; s_regs = regs; s_bit = bit_ops; s_flush = []; s_cnt = None; s_kind = Ev_in } in
       st.softs <- s :: st.softs;
       s
 
@@ -2580,7 +2813,7 @@ let flush_soft_partial st fr =
       out_item st fr ~msb:true acc (Nr n);
       event_ev st Ev_out 1;
       place st skip;
-      emit st (Ldi { rd = acc; imm = 1 });
+      soft_init st s (* r4-slots *);
       release st n
 
 (* ---------------- Receiving bits ---------------- *)
@@ -2977,6 +3210,58 @@ and drain_checked st fr =
          not drained *)
       issue st "a monitored or arbitration region whose last word is not found (a stuffed frame's): its end does not wait for the readback, so a difference in its last bits reaches the next armed ~on of the port, if any"
 
+(* r4-B (TV bug B): an arbitration region of two words (i2c's address
+   byte: 7 bits, then R/W). After a loss the port goes on with the lost
+   word as a repeating RX word and drops the pending one, so the handler's
+   first read is the lost word's: the first word's (the handler [l]) or the
+   second's. Both words become keep words; an IN takes the first word's
+   readback and re-arms the ~on to a second handler, which reads the frame
+   from the second word on (the first's bits as sent: no loss in them). The
+   re-arm is due before the second word's first read: two ops after the
+   first word's end (its IN, the ON), at the thread's slot rate, inside
+   the second word's first phase (i2c: t_hold + t_low). Regions of other
+   shapes keep the one handler (a loss in a later word is read as the
+   first's). *)
+and arb_split st fr l e over =
+  let port = fr.port in
+  let rec scan acc = function
+    | C.Op (On { target; _ }) :: _ when target = l -> Some acc
+    | C.Op (Out { p; f; n = N k; _ } as o) :: rest when p = port && f.arb && not f.seg -> scan ((o, k) :: acc) rest
+    | C.Op (Out { p; _ } | In { p; _ } | At { p } | Drv { p; _ } | Pcfg { p; _ } | Pabort { p } | Outc { p; _ } | Inc { p; _ } | Pstat { p; _ } | Rdp { p; _ }) :: _
+      when p = port -> None
+    | C.Op o :: rest when (not (B.jumps o)) && (match o with Call _ | Ret | Done | Fail _ | On _ | Off _ -> false | _ -> true) -> scan acc rest
+    | _ -> None
+  in
+  let width = function Field { x; bits = None; into = None } -> Some x.width | _ -> None in
+  match (scan [] st.c.rev, over) with
+  | Some [ (w0, n0); (w1, n1) ], first :: _ :: _ when width first = Some n0 && fr.cport = None ->
+      let keep_ (o : B.op) = match o with Out x -> B.Out { x with f = { x.f with keep = true } } | o -> o in
+      st.c.rev <-
+        List.map
+          (function
+            | C.Op o0 when o0 == w0 || o0 == w1 ->
+                let o1 = keep_ o0 in
+                st.timed_ops <- o1 :: st.timed_ops;
+                st.attr <- (o1, (match List.assq_opt o0 st.attr with Some c -> c | None -> st.cat)) :: st.attr;
+                C.Op o1
+            | c -> c)
+          st.c.rev;
+      let l1 = label st in
+      fr.lost2 <- (l1, n1, first) :: fr.lost2;
+      let r = alloc st in
+      emit st (In { r; p = port; n = N n0; al = al fr });
+      event_ev st Ev_rd n0;
+      let on = B.On { entry = min 3 e; src = B.src_port port 2; target = l1 } in
+      st.drain_ins <- on :: st.drain_ins;
+      emit st on;
+      let i = B.In { r; p = port; n = N n1; al = al fr } in
+      st.drain_ins <- i :: st.drain_ins;
+      emit st i;
+      event_ev st Ev_rd n1;
+      release st r
+  | _ -> ()
+(* /r4-B *)
+
 and item1 st fr ~sending (n : node) =
   let c =
     match n with
@@ -3290,7 +3575,8 @@ and item1 st fr ~sending (n : node) =
       let s = if sending && fr.oe then soft_tx st fr ~after ~value else soft_rx st fr ~after ~value in
       (* init: acc := sentinel, run := 0, last := idle *)
       let acc = List.nth s.s_regs 1 and run = List.nth s.s_regs 2 in
-      if sending && fr.oe then emit st (Ldi { rd = acc; imm = 1 });
+      ignore acc;
+      if sending && fr.oe then soft_init st s (* r4-slots *);
       emit st (Ldi { rd = run; imm = 0 });
       if value = None then emit st (Ldi { rd = List.nth s.s_regs 3; imm = 1 });
       let outer = fr.soft and outer_stuff = fr.stuff in
@@ -3383,6 +3669,7 @@ and item1 st fr ~sending (n : node) =
         items st fr ~sending over;
         flush_pending st fr;
         soft_switch st fr (fun () -> fr.arb <- a);
+        arb_split st fr l e over (* r4-B *);
         drain_checked st fr;
         emit st (Off { mask = 1 lsl min 3 e });
         st.ons <- st.ons - 1)
@@ -3613,7 +3900,7 @@ let soft_pulses_tx ?src ?(check = None) st _fr ~(pin : pin) ~zero ~one =
       let bit : B.op list =
         ((B.Alu { f = SHR; rd = src; ra = src; b = I 1; aux = 0 } :: B.B { cc = NC; target = 0 } :: sym worst) @ [ Jmp { target = 0 }; Bi { kind = Bne; ra = src; imm = 1; target = 0 } ])
       in
-      let s = { s_key = key; s_label = l; s_regs = [ src; tr ]; s_bit = bit; s_flush = []; s_kind = Ev_drv } in
+      let s = { s_key = key; s_label = l; s_regs = [ src; tr ]; s_bit = bit; s_flush = []; s_cnt = None; s_kind = Ev_drv } in
       st.softs <- s :: st.softs;
       s
 
@@ -3783,7 +4070,7 @@ let soft_pulses_answer st ~(pin : pin) ~zero ~one =
       let bit : B.op list =
         ((B.Alu { f = SHR; rd = src; ra = src; b = I 1; aux = 0 } :: B.B { cc = NC; target = 0 } :: sym worst) @ [ Jmp { target = 0 }; idle; Bi { kind = Bne; ra = src; imm = 1; target = 0 } ])
       in
-      let s = { s_key = key; s_label = l; s_regs = [ src; tr ]; s_bit = bit; s_flush = []; s_kind = Ev_drv } in
+      let s = { s_key = key; s_label = l; s_regs = [ src; tr ]; s_bit = bit; s_flush = []; s_cnt = None; s_kind = Ev_drv } in
       st.softs <- s :: st.softs;
       s
 (* /r3-b2 *)
@@ -3830,7 +4117,7 @@ let soft_pulses_rx st fr ~(pin : pin) ~zero ~one ~read ~answer =
       st.pending_subs <- st.pending_subs @ [ gen ];
       ignore fr;
       ignore one;
-      let s = { s_key = key; s_label = l; s_regs = [ b; dacc; b ]; s_bit = body @ [ B { cc = NC; target = 0 } ]; s_flush = []; s_kind = (if answer then Ev_drv else Ev_in) } in
+      let s = { s_key = key; s_label = l; s_regs = [ b; dacc; b ]; s_bit = body @ [ B { cc = NC; target = 0 } ]; s_flush = []; s_cnt = None; s_kind = (if answer then Ev_drv else Ev_in) } in
       st.softs <- s :: st.softs;
       s
 
@@ -3870,7 +4157,7 @@ let soft_pulses_read st ~(pin : pin) ~one ~read =
         st.cur <- cur
       in
       st.pending_subs <- st.pending_subs @ [ gen ];
-      let s = { s_key = key; s_label = l; s_regs = [ b; dacc; b ]; s_bit = body @ [ B { cc = NC; target = 0 } ]; s_flush = []; s_kind = Ev_drv } in
+      let s = { s_key = key; s_label = l; s_regs = [ b; dacc; b ]; s_bit = body @ [ B { cc = NC; target = 0 } ]; s_flush = []; s_cnt = None; s_kind = Ev_drv } in
       st.softs <- s :: st.softs;
       s
 
@@ -4056,7 +4343,9 @@ let configure ?(skip = []) st port (c : pconf) =
     (match old with Some o when o.pb = c.pb -> () | _ -> set 2 0 c.pb);
     List.iter (fun (k, v) -> match old with Some o when List.assoc_opt k o.ext = Some v -> () | _ -> set 3 k v) c.ext;
     (* an extended register the old configuration set and this one does not: back to 0 *)
-    (match old with Some o -> List.iter (fun (k, _) -> if not (List.mem_assoc k c.ext) then set 3 k 0) o.ext | None -> ());
+    (match old with
+    | Some o -> List.iter (fun (k, _) -> if not (List.mem_assoc k c.ext) then set 3 k 0) o.ext
+    | None -> if List.mem port st.co_ports && not (List.mem_assoc Pm.x_co c.ext) then set 3 Pm.x_co 0 (* r4-i2c *));
     st.pconf <- (port, c) :: List.remove_assoc port st.pconf)
 
 let merge_conf a b = List.filter (fun (p, c) -> List.assoc_opt p b = Some c) a
@@ -4124,11 +4413,11 @@ let line_setup st port ~cport (l : line) =
 (* WAIT [src] or n cycles (T := now + n): src jumps to [ok], the timeout
    falls through; over Barrel_model.t_max (T is a 16-bit compare: less than
    2^15 ahead) a loop of chunks *)
-let long_timer st n ~src ~ok =
+let long_timer ?(base = 1) st n ~src ~ok =
   let wait () = emit st (Wait { src0 = B.src_t; src1 = src; target = ok }) in
   let tm = Rm.t_max in
   if n <= tm then (
-    emit st (Addt { b = I n; base = 1 });
+    emit st (Addt { b = I n; base });
     wait ())
   else
     let k = (n + tm - 1) / tm in
@@ -4139,7 +4428,7 @@ let long_timer st n ~src ~ok =
        WAIT's exit and the loop's ops: k (late + 2 issues) cycles late and
        n mod k short (wiegand's 25 ms: 46 chunks, ~550 cycles late, the
        report missed) *)
-    emit st (Addt { b = I (n mod k); base = 1 });
+    emit st (Addt { b = I (n mod k); base });
     let lp = label st in
     place st lp;
     emit st (Addt { b = I (n / k); base = 0 });
@@ -4478,9 +4767,27 @@ let hunt st fr (h : hunt) =
   let top = label st and found = label st in
   if st.acc <> [] then event_ev st Ev_out 0;
   place st top;
+  (* r4-slots: on an NRZI line the hunt is over the decoded bits (the
+     interpreter's: 1 = no change): each raw bit's change from the level,
+     compared against the pattern's complement; the level follows *)
+  let wire = match fr.nrzi with Some _ -> lnot wire land mask w | None -> wire in
+  (* our clock without clock-out: a clock bit a hunted bit, one ahead (the
+     last pass leaves the next bit's queued: ck_ahead) *)
+  if fr.cport <> None then clock_item st fr (N 1);
   loop_trace st None (fun () ->
+      if fr.cport <> None then clock_item st fr (N 1);
       emit st (In { r = b; p = fr.port; n = N 1; al = Lsb });
       event_ev st Ev_in 1;
+      (match fr.nrzi with
+      | Some lv ->
+          let t2 = alloc st in
+          alu st XOR t2 b (R lv);
+          alu st SHR b b (I 1);
+          alu st SUBC lv lv (R lv);
+          alu st AND b t2 (I 1);
+          release st t2
+      | None -> ());
+      (* /r4-slots *)
       (match acc with
       | None -> emit st (Bi { kind = (if wire = 1 then Bne else Beq); ra = b; imm = 0; target = found })
       | Some a ->
@@ -4499,6 +4806,8 @@ let hunt st fr (h : hunt) =
       | None -> emit st (Jmp { target = top }));
   (match el with Some l -> emit st (Jmp { target = l }) | None -> ());
   place st found;
+  fr.bitwise <- true (* r4-slots *);
+  if fr.cport <> None then fr.ck_ahead <- 1;
   release st b;
   (match acc with Some a -> release st a | None -> ());
   match cnt with Some c -> release st c | None -> ()
@@ -4509,6 +4818,9 @@ let hunt st fr (h : hunt) =
 (* r3-a: a send's start delay taken out (ADDT, AT): its ops and its
    Ev_at, whose ops go to the next event (as fix_lead's drop) *)
 let use_lead_free = ref (flag "JS_BARREL_LEAD_FREE" true)
+
+(* r4-arm: the setup hoisted over a wait takes ALU ops, and goes up to an untimed start *)
+let use_hoist_alu = ref (flag "JS_BARREL_HOIST_ALU" true)
 
 (* the timing model's check (Barrel_time sets it): the send with its
    delay [x] and without [x'] (traces): without fits wherever with does *)
@@ -4662,6 +4974,49 @@ let ck_peers (inst : instance) pins =
   Hashtbl.fold (fun _ ds acc -> List.map (fun d -> (d, List.filter (( <> ) d) ds)) ds @ acc) by []
   |> List.filter (fun (_, o) -> o <> [])
 
+(* r4-i2c: the data ports with clock-out somewhere in the process. A
+   configuration of one at an unknown state (a transaction's start) sets
+   co (x1) even when it does not use it: else the boot's (the first
+   configuration's) co stays on, and a target on the same port drives
+   SCL (i2c: the controller's line first, then the target's clocked_by). *)
+let co_ports (inst : instance) pins =
+  let port (p : pin) = match Hashtbl.find_opt pins p.pin_id with Some n when n >= 0 -> Some n | _ -> None in
+  let acc = ref [] in
+  let add (l : line) ~recv =
+    match l.timing with
+    | Clocked { clock; _ } when !clock_out -> (
+        match (port clock, (try port (line_pin l ~recv) with T.Unsupported _ -> None)) with
+        | Some _, Some dp when (port_feat dp).co -> if not (List.mem dp !acc) then acc := dp :: !acc
+        | _ -> ())
+    | _ -> ()
+  in
+  T.process_nodes inst.process (function Send (l, _) -> add l ~recv:false | Receive (l, _, _) -> add l ~recv:true | _ -> ());
+  !acc
+
+(* An open-drain clock pin with clock-out is driven by the clock net from
+   its data port (bchip's pin driver), not by its own port: a [drive] of
+   it is that port's co (x1): low = co on (the clock rests low), released
+   = co off. Only where the clock rests low (cpol 0). *)
+let co_clocks (inst : instance) pins =
+  let port (p : pin) = match Hashtbl.find_opt pins p.pin_id with Some n when n >= 0 -> Some n | _ -> None in
+  let acc = ref [] in
+  let add (l : line) ~recv =
+    match l.timing with
+    | Clocked { clock; sample; idle = cidle; _ } when !clock_out && clock.kind = Open_drain && cidle = Low -> (
+        match (port clock, (try port (line_pin l ~recv) with T.Unsupported _ -> None)) with
+        | Some _, Some dp when (port_feat dp).co && not (List.mem_assoc clock.pin_id !acc) ->
+            let cpha = sample <> Rise in
+            acc := (clock.pin_id, (dp, 1 lor (if cpha then 4 else 0) lor 8)) :: !acc
+        | _ -> ())
+    | _ -> ()
+  in
+  T.process_nodes inst.process (function Send (l, _) -> add l ~recv:false | Receive (l, _, _) -> add l ~recv:true | _ -> ());
+  !acc
+
+let ours_tail : int option ref = ref None (* r4-ps2: the port of a receive just lowered that ends in our bits *)
+let drive_pcfgs : B.op list ref = ref [] (* the co PCFGs of drives: they stay in place (the setup hoist) *)
+(* /r4-i2c *)
+
 (* A transfer on [port] whose clock pin other data ports share: unless it
    goes on from a transfer on the same port, each peer is stopped (a
    receive it may have left running) and waited for (PCFG to no register
@@ -4678,6 +5033,7 @@ let hand_over st port ~continuing =
   | _ -> ()
 
 let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : node list) =
+  let code0 = List.length st.c.rev (* r4-i2c *) in
   let mode, p, sample = line_mode line in
   let continuing = match st.last_line with Some (l, x) when T.same_line l line && x.x_mode = mode -> Some x | _ -> None in
   (* r3-a: the held level of the send this one continues: not needed *)
@@ -4691,7 +5047,7 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
     | None ->
         st.acc <- [];
         let x =
-          { x_name = name; x_mode = mode; x_p = p; x_sample = sample; x_recv = recv; x_trace = []; x_flush = []; x_port = -1; x_tail = 0; x_from = []; x_in = List.map (fun (s, g) -> (s, List.rev g)) st.pend; x_armed = None (* r3-a *); x_wake = None (* r3-b2 *) }
+          { x_name = name; x_mode = mode; x_p = p; x_sample = sample; x_recv = recv; x_trace = []; x_flush = []; x_port = -1; x_tail = 0; x_from = []; x_in = List.map (fun (s, g) -> (s, List.rev g)) st.pend; x_armed = None (* r3-a *); x_wake = None (* r3-b2 *); x_soft_first = 16 }
         in
         (* r3-b2: configured before the wait for its edge *)
         (match !wake_next with Some d when recv -> x.x_wake <- Some d | _ -> ());
@@ -4754,7 +5110,7 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
       in
       let fr =
         { line; port; recv; lsb = line.bit_order = Lsb_first; mon = false; arb = false; oe = not recv; crcs = []; pars = []; pending = []; pend_skip = 0; soft = None;
-          soft_regs = []; chars = None; char_bits = []; nrzi; last_out = false; lost = None; stuff = None; preclk = 0; hunted = 0; cport; ckr;
+          soft_regs = []; chars = None; char_bits = []; nrzi; last_out = false; lost = None; lost2 = []; stuff = None; preclk = 0; hunted = 0; bitwise = false; ck_ahead = 0; cport; ckr;
           rxn = (if recv && (continuing <> None || armed_here (* r3-a *)) then List.assoc_opt port st.rxq else None); keep = false; seg0 = 0 (* r3-de *) }
       in
       (match hunt_ with Some h when recv && continuing = None -> if hw_hunt then hunt_hw st fr h ~p ~next_read:(next_read_after its h.pattern.width) else hunt st fr h | _ -> ());
@@ -4814,15 +5170,29 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
             go None st.c.rev
           in
           (* /r3-c *)
-          let fr2 = { fr with recv = true; oe = false; mon = false; arb = false; pending = []; pend_skip = 0; soft = None; chars = None; char_bits = []; crcs = []; pars = []; lost = None; rxn = first_n } in
-          let rec as_recv = function
-            | Arbitration { won; over } -> Arbitration { won; over = List.map as_recv over }
-            | Stream s -> Stream { s with words = s.words }
-            | n -> n
+          let handler first_n drop =
+            let fr2 = { fr with recv = true; oe = false; mon = false; arb = false; pending = []; pend_skip = 0; soft = None; chars = None; char_bits = []; crcs = []; pars = []; lost = None; lost2 = []; rxn = first_n } in
+            let rec as_recv = function
+              | Arbitration { won; over } ->
+                  (* r4-B: from the region's second word: its first item's bits as sent *)
+                  let over = match (drop, over) with Some d, x :: rest when x == d -> rest | _ -> over in
+                  Arbitration { won; over = List.map as_recv over }
+              | Stream s -> Stream { s with words = s.words }
+              | n -> n
+            in
+            in_sub st (fun () -> with_cat st "lost arbitration (the frame again as a receive)" (fun () -> items st fr2 ~sending:false (List.map as_recv its)));
+            flush_skip st fr2;
+            emit st (Pabort { p = port })
           in
-          in_sub st (fun () -> with_cat st "lost arbitration (the frame again as a receive)" (fun () -> items st fr2 ~sending:false (List.map as_recv its)));
-          flush_skip st fr2;
-          emit st (Pabort { p = port });
+          handler first_n None;
+          (* r4-B: the handlers of a loss in a later word *)
+          List.iter
+            (fun (l1, n1, first) ->
+              emit st (Jmp { target = after });
+              place st l1;
+              handler (Some n1) (Some first))
+            fr.lost2;
+          (* /r4-B *)
           st.acc <- save;
           st.cur <- cur;
           place st after
@@ -4846,6 +5216,7 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
              port would underrun after it, and the sticky flag would set
              off a handler still armed) *)
           | (C.Op (In _ as o) as c) :: rest when List.memq o st.drain_ins -> Option.map (fun r -> c :: r) (mark rest)
+          | (C.Op (On _ as o) as c) :: rest when List.memq o st.drain_ins -> Option.map (fun r -> c :: r) (mark rest) (* r4-B *)
           (* r3-a: the send's reads of its own words (keep): the last OUT
              before them may be the last; else a held level (DRV) would
              take the item ahead from the next send's first item *)
@@ -4889,8 +5260,39 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
         (* /r3-a *)
         | None -> emit st (Drv { p = port; level = (if line.tx = None then 2 else level_code line.idle) }))
       else (
+        (* r4-ps2: a receive whose last item is ours (by_receiver: ps2's
+           ACK) leaves no RX word open: the port idles after it; a STOP at
+           the next wait would cut the ACK off before its bit *)
+        let rec last_ours = function
+          | C.Op (Out { p; f; _ }) :: _ when p = port -> f.tx && (not f.rep) && not f.keep
+          | C.Op (In { p; _ } | Pabort { p } | Pcfg { p; _ } | Drv { p; _ } | At { p } | Outc { p; _ } | Inc { p; _ }) :: _ when p = port -> false
+          | C.Op o :: rest when not (B.jumps o) -> last_ours rest
+          | _ -> false
+        in
+        let ends_ours = match List.rev its with By_receiver _ :: _ -> true | _ -> false in
+        if ends_ours || last_ours st.c.rev then (
+          st.rx_open <- List.filter (( <> ) port) st.rx_open;
+          st.rxq <- List.remove_assoc port st.rxq;
+          (* its last items (one per branch arm: i2c's ACK or NACK) have
+             last: the port idles after them with no underrun *)
+          let n = List.length st.c.rev - code0 in
+          let rec mark k = function
+            | rest when k <= 0 -> rest
+            | C.Op (Out ({ p; f; _ } as o) as o0) :: rest when p = port && f.tx && (not f.keep) && not f.rep ->
+                let o1 = B.Out { o with f = { f with last = true } } in
+                st.timed_ops <- o1 :: st.timed_ops;
+                st.attr <- (o1, (match List.assq_opt o0 st.attr with Some c -> c | None -> st.cat)) :: st.attr;
+                C.Op o1 :: mark (k - 1) rest
+            | C.Op (Out { p; _ } | In { p; _ } | Pabort { p } | Pcfg { p; _ } | Drv { p; _ } | At { p } | Outc { p; _ } | Inc { p; _ }) :: _ as rest when p = port -> rest
+            | x :: rest -> x :: mark (k - 1) rest
+            | [] -> []
+          in
+          st.c.rev <- mark n st.c.rev;
+          ours_tail := Some port)
+        else (
         if not (List.mem port st.rx_open) then st.rx_open <- port :: st.rx_open;
-        st.rxq <- (match fr.rxn with Some n -> (port, n) :: List.remove_assoc port st.rxq | None -> List.remove_assoc port st.rxq);
+        st.rxq <- (match fr.rxn with Some n -> (port, n) :: List.remove_assoc port st.rxq | None -> List.remove_assoc port st.rxq));
+        (* /r4-ps2 *)
         (* r3-c: on our clock the receive's clock stops at its end (a late
            next item is a pause, tport section 3): its last RX item, read by
            one IN after it in straight code, does not repeat (a repeat would
@@ -4954,7 +5356,7 @@ and pulses_transfer st line ~recv ~continuing zero one read its =
   configure st pn { mode; pa; pb; ext };
   let fr =
     { line; port = pn; recv; lsb = line.bit_order = Lsb_first; mon = false; arb = false; oe = not recv; crcs = []; pars = []; pending = []; pend_skip = 0; soft = None;
-      soft_regs = []; chars = None; char_bits = []; nrzi = None; last_out = false; lost = None; stuff = None; preclk = 0; hunted = 0; cport = None; ckr = 0;
+      soft_regs = []; chars = None; char_bits = []; nrzi = None; last_out = false; lost = None; lost2 = []; stuff = None; preclk = 0; hunted = 0; bitwise = false; ck_ahead = 0; cport = None; ckr = 0;
       rxn = (if recv && continuing then List.assoc_opt pn st.rxq else None); keep = false; seg0 = 0 (* r3-de *) }
   in
   if recv then rx_item st fr 1;
@@ -5248,6 +5650,41 @@ let machine_armed st pins (body : node list) =
   if not (!use_armed && !ok) then []
   else Hashtbl.fold (fun p n acc -> match n with Some n when List.mem_assoc p pins -> (p, n) :: acc | _ -> acc) seen [] |> List.sort compare
 
+(* r4-arm: a state's own armed shape (spi_target's Write: receive 8 bits,
+   push, goto Write): one plain same-size receive on a pinned port, no
+   other transfer on that port, no wait or hold, and a goto to itself.
+   Its RX item is armed at the state's entry and stays armed through the
+   passes (its goto to itself jumps past the arm, the receive starts with
+   its IN); a goto elsewhere stops it. Only where the machine-wide armed
+   ports (machine_armed: none under an ~on) do not take the port. *)
+let use_self_arm = ref (flag "JS_BARREL_SELF_ARM" true)
+
+let state_self_armed st s (body : node list) =
+  let rx = Hashtbl.create 4 and tx = ref [] and ok = ref true and self = ref false in
+  let pin_no st (p : pin) = match Hashtbl.find_opt st.pins p.pin_id with Some n when n >= 0 -> n | _ -> raise (T.Unsupported "no port") in
+  let rec walk (n : node) =
+    (match n with
+    | Wait _ | Hold _ | Machine _ -> ok := false
+    | Goto s' when s' = s -> self := true
+    | Send (line, _) -> List.iter (fun (q : pin) -> match pin_no st q with p -> tx := p :: !tx | exception T.Unsupported _ -> ()) (Option.to_list line.tx @ Option.to_list line.rx)
+    | Receive (line, h, its) -> (
+        match (try Some (pin_no st (line_pin line ~recv:true)) with T.Unsupported _ -> None) with
+        | Some p -> Hashtbl.replace rx p ((if h = None then armed_size line its else None) :: Option.value ~default:[] (Hashtbl.find_opt rx p))
+        | None -> ())
+    | _ -> ());
+    List.iter (List.iter walk) (T.arms n)
+  in
+  List.iter walk body;
+  if not (!ok && !self) then []
+  else
+    Hashtbl.fold
+      (fun p l acc ->
+        match l with
+        | [ Some n ] when List.mem_assoc p st.pinned && (not (List.mem p !tx)) && not (List.mem_assoc p st.armed) -> (p, n) :: acc
+        | _ -> acc)
+      rx []
+    |> List.sort compare
+
 (* bug A (TV): a receive's repeating RX word left current is never idle
    (a PCFG after it blocks for ever) and overruns when nothing reads it:
    stopped before a goto (the state's entry knows no receive open), a
@@ -5292,6 +5729,34 @@ let rest_of (inst : instance) pin_no =
          if port < 0 then None else Some (B.Drv { p = port; level = (if p.kind = Output then 0 else 2) }))
 (* /r3-b1 *)
 
+(* r4-t: at a hold's or wait's exit, its TIME for the next wait's
+   ~elapsed ([el_next]); [el_start]: a wait's ~elapsed start register *)
+let el_store ?r st =
+  match !el_next with
+  | Some id ->
+      el_next := None;
+      el_pre := Some id;
+      (match r with
+      | Some r -> store_word st id 0 (Wr (r, false))
+      | None ->
+          let r = alloc st in
+          emit st (Time { rd = r });
+          store_word st id 0 (Wr (r, true));
+          release st r)
+  | None -> ()
+
+let el_start st id =
+  match !el_pre with
+  | Some i when i = id ->
+      el_pre := None;
+      owned st (load_word st id 0)
+  | _ ->
+      el_pre := None;
+      let r = alloc st in
+      emit st (Time { rd = r });
+      r
+(* /r4-t *)
+
 let rec steps st (l : node list) =
   match l with
   (* r3-b2: a wait for the edge that starts a receive (wait (falls rx);
@@ -5309,16 +5774,37 @@ let rec steps st (l : node list) =
       wake_next := None;
       steps st tail
   (* /r3-b2 *)
+  (* r4-t *)
+  | ((Hold _ | Wait _) as n) :: rest when !use_el_anchor && next_elapsed rest <> None ->
+      let nx = next_elapsed rest in
+      el_next := nx;
+      Fun.protect ~finally:(fun () -> el_next := None) (fun () -> step st n);
+      (* el_pre: set by el_store if the step stored its exit TIME *)
+      steps st rest
+  (* /r4-t *)
   | n :: rest ->
       step st n;
       steps st rest
   | [] -> ()
 
 and step st (n : node) =
-  try step1 st n with Out_of_regs m when not (String.contains m '@') ->
-    raise (Out_of_regs (Printf.sprintf "%s @ %s" m (String.trim (List.hd (String.split_on_char '\n' (Irshow.node 0 n))))))
+  (* r4-t: the hold chain's anchor goes on through drives and assignments *)
+  let a = !t_anchor in
+  t_anchor := None;
+  t_dirty := false;
+  (try step1 st ~anchor:a n with Out_of_regs m when not (String.contains m '@') ->
+    raise (Out_of_regs (Printf.sprintf "%s @ %s" m (String.trim (List.hd (String.split_on_char '\n' (Irshow.node 0 n)))))));
+  (match n with
+  | Send (line, _) when line.tx <> None -> prev_send := (try Some (port_of st line ~recv:false) with _ -> None)
+  | Drive _ | Assign _ -> ()
+  | _ -> prev_send := None);
+  match (n, a) with
+  | Drive _, Some k when not !t_dirty -> t_anchor := Some (k + 1)
+  | Assign (d, x), Some k when not !t_dirty -> t_anchor := Some (k + Protodsl.Proto.Cost.stores d + Protodsl.Proto.Cost.assign_ops d x)
+  | _ -> ()
+(* /r4-t *)
 
-and step1 st (n : node) =
+and step1 st ?(anchor = None) (n : node) =
   let c =
     match n with
     | Send _ | Receive _ -> "transfer setup"
@@ -5330,6 +5816,15 @@ and step1 st (n : node) =
     | _ -> "other steps"
   in
   with_cat st c @@ fun () ->
+  (* r4-ps2: a wait right after a receive that ends in our bits (ps2's
+     ACK, then [wait (is data high)]) starts once those bits are through,
+     as the reference's step does: the port is waited for (PCFG to no
+     register); else the wait sees our line before our ACK *)
+  (match (n, !ours_tail) with
+  | Wait _, Some p -> emit st (Pcfg { p; reg = 3; sub = Pm.x_wait; b = R 0 })
+  | _ -> ());
+  ours_tail := None;
+  (* /r4-ps2 *)
   (* a pending split read waits only through a send of one host word on
      its line (it reads the bits after that word is queued) *)
   (match (n, st.split) with
@@ -5384,8 +5879,28 @@ and step1 st (n : node) =
       else place st after
   (* /r3-b2 *)
   | Receive (line, h, its) -> transfer st st.inst.i_name line ~recv:true h its
+  | Drive (p, lvl) when List.mem_assoc p.pin_id st.co_clocks && lvl <> High ->
+      (* r4-i2c: our open-drain clock's pin: its data port's co *)
+      let dp, co = List.assoc p.pin_id st.co_clocks in
+      (* bit 4 (no x1 bit): marks the write as a drive for TV (isa_exec) *)
+      let v = (if lvl = Low then co else 0) lor 16 in
+      stop_rx st dp;
+      let o = B.Pcfg { p = dp; reg = 3; sub = Pm.x_co; b = I v } in
+      drive_pcfgs := o :: !drive_pcfgs;
+      emit st o;
+      (match List.assoc_opt dp st.pconf with
+      | Some c -> st.pconf <- (dp, { c with ext = (Pm.x_co, v land 15) :: List.remove_assoc Pm.x_co c.ext }) :: List.remove_assoc dp st.pconf
+      | None -> ())
   | Drive (p, lvl) ->
       let pn = pin_no st p in
+      (* r4-t *)
+      (match !prev_send with
+      | Some sp when !use_drive_release && sp <> pn && sp >= 0 ->
+          flush_held st;
+          emit st (Pcfg { p = sp; reg = 3; sub = Pm.x_wait; b = R 0 });
+          prev_send := None
+      | _ -> ());
+      (* /r4-t *)
       stop_rx st pn;
       emit st (Drv { p = pn; level = level_code lvl })
   | Assign (d, x) -> assign st d x
@@ -5394,7 +5909,11 @@ and step1 st (n : node) =
       stop_open st (* r3-a *);
       let ok = label st in
       (match t with
-      | Cycles n -> long_timer st n ~src:B.src_none ~ok
+      | Cycles n -> (
+          (* r4-t *)
+          match anchor with
+          | Some k when !use_hold_chain -> long_timer ~base:0 st (n + k + Protodsl.Proto.Cost.setup (Hold t)) ~src:B.src_none ~ok
+          | _ -> long_timer st n ~src:B.src_none ~ok)
       | Cycles_of (x, b) ->
           let v = eval st x in
           let r = owned st (List.hd v.ws) in
@@ -5403,7 +5922,10 @@ and step1 st (n : node) =
           release st r;
           release_ws st (List.tl v.ws));
       pend_hold st (match t with Cycles n -> n | Cycles_of (_, Some b) -> time_min b | Cycles_of (_, None) -> 0);
-      place st ok
+      place st ok;
+      (* r4-t: T is this hold's deadline *)
+      el_store st;
+      (match t with Cycles _ -> t_anchor := Some 0 | Cycles_of _ -> ())
   (* r3-g: a long stable alone: in software *)
   | Wait (c, None, None, _) when Cond_net.long_of st.cn c <> None ->
       st.last_line <- None;
@@ -5411,10 +5933,70 @@ and step1 st (n : node) =
       soft_stable st (Option.get (Cond_net.long_of st.cn c)) (match c.e with Stable (x, _) -> x | _ -> assert false);
       st.pend <- []
   (* /r3-g *)
+    (* r4-t: an ~elapsed wider than 16 bits (TIME is 16 bits: a wait over
+     65535 cycles wrapped, and the var's high word was never written:
+     ir_nec's 20-bit [width] of a 9 ms mark). T in chunks of [soft_chunk]
+     from the start's TIME t0 (SETT: the timeout is t0 + n exactly), acc
+     (hi:lo) the current chunk's deadline after t0; at the exit, elapsed =
+     acc - (t0 + acc - now) (the 16-bit difference signed: the exit may
+     be past the deadline), i.e. now - t0 in 32 bits. *)
+  | Wait (c, t, Some { e = Reg (_, _, id); width }, else_)
+    when !use_wide_elapsed && width > 16 && (match t with None | Some (Cycles _) -> true | Some (Cycles_of _) -> false) && (match c.e with Const _ -> false | _ -> true) ->
+      st.last_line <- None;
+      stop_open st;
+      let src = match wait_srcs st c with [ s ] -> s | _ -> unsupported "barrel: a wide ~elapsed wait on a condition and a channel (a WAIT has 2 sources)" in
+      let n = match t with Some (Cycles n) -> Some n | _ -> None in
+      let q = soft_chunk in
+      let first = match n with Some n -> ((max n 1 - 1) mod q) + 1 | None -> q in
+      let t0 = el_start st id in
+      let lo = alloc st and hi = alloc st in
+      alu st ADD lo t0 (I first);
+      emit st (Sett { ra = lo });
+      emit st (Ldi { rd = lo; imm = first });
+      emit st (Ldi { rd = hi; imm = 0 });
+      let lp = label st and ok = label st and tmo = label st in
+      place st lp;
+      emit st (Wait { src0 = B.src_t; src1 = src; target = ok });
+      (match n with
+      | Some n ->
+          alux st CMP 0 lo (I (n land 0xFFFF)) 0;
+          alux st CMPC 0 hi (I ((n lsr 16) land 0xFFFF)) 0;
+          emit st (B { cc = Z; target = tmo })
+      | None -> ());
+      emit st (Addt { b = I q; base = 0 });
+      alu st ADD lo lo (I q);
+      alu st ADDC hi hi (I 0);
+      emit st (Jmp { target = lp });
+      place st tmo;
+      if n <> None && else_ <> [] then fork st (fun () -> steps st else_) (fun () -> ());
+      place st ok;
+      let tn = alloc st in
+      emit st (Time { rd = tn });
+      el_store ~r:tn st;
+      alu st ADD t0 t0 (R lo);
+      alu st SUB t0 t0 (R tn);
+      alu st SAR tn t0 (I 15);
+      alu st SUB lo lo (R t0);
+      alu st SUBC hi hi (R tn);
+      release st tn;
+      release st t0;
+      (* all 1s past the var's bits *)
+      (if width < 24 && (match n with Some n -> n >= 1 lsl width | None -> true) then
+         let fits = label st in
+         emit st (Bi { kind = Bltu; ra = hi; imm = 1 lsl (width - 16); target = fits });
+         emit st (Ldi { rd = lo; imm = 0xFFFF });
+         emit st (Ldi { rd = hi; imm = (1 lsl (width - 16)) - 1 });
+         place st fits);
+      store_word st id 0 (Wr (lo, true));
+      store_word st id 1 (Wr (hi, true));
+      release st lo;
+      release st hi;
+      st.pend <- []
+  (* /r4-t *)
   | Wait (c, t, el, else_) ->
       st.last_line <- None;
       stop_open st (* r3-a *);
-      let t0 = match el with Some _ -> let r = alloc st in emit st (Time { rd = r }); Some r | None -> None in
+      let t0 = match el with Some { e = Reg (_, _, id); _ } -> Some (el_start st id) | Some _ -> let r = alloc st in emit st (Time { rd = r }); Some r | None -> None in
       let srcs = match c.e with Const "1" -> [ (if t = None then B.src_always else B.src_none) ] | _ -> wait_srcs st c in
       let src = match srcs with [ s ] -> s | _ when t = None -> B.src_none | _ -> unsupported "barrel: a wait with a timeout on a condition and a channel (a WAIT has 2 sources)" in
       (* the condition jumps to ok; a timeout falls through to the else *)
@@ -5437,15 +6019,19 @@ and step1 st (n : node) =
             emit st (Wait { src0 = B.src_t; src1 = src; target = ok })));
       if t <> None && else_ <> [] then fork st (fun () -> steps st else_) (fun () -> ());
       place st ok;
+      if el = None then el_store st;
       (match (el, t0) with
       | Some { e = Reg (_, _, id); width }, Some r ->
           let t1 = alloc st in
           emit st (Time { rd = t1 });
+          el_store ~r:t1 st;
           alu st SUB r t1 (R r);
           if width < 16 then clamp st r (mask width) ~up:false;
           release st t1;
           store_word st id 0 (Wr (r, true));
-          release st r
+          release st r;
+          (* r4-t: a wide var's upper words *)
+          for k = 1 to ((width + 15) / 16) - 1 do store_word st id k (Wi 0) done
       | _ -> ());
       (* after a wait for a condition: timed from it, not from a transfer *)
       st.pend <- []
@@ -5461,8 +6047,33 @@ and step1 st (n : node) =
   | Goto s -> (
       match List.assoc_opt s st.states with
       | Some l ->
-          stop_open st;
-          rearm st (* r3-a *);
+          (* r4-arm: to itself, past its arm; elsewhere its armed ports
+             stop, and a state with its own armed ports is armed here and
+             entered past its arm (spi_target's Command -> Write: the JMP's
+             3 cycles before the item) *)
+          let l =
+            match st.self_arm with
+            | Some (s0, l', _) when s0 = s ->
+                stop_open st;
+                rearm st;
+                l'
+            | cur -> (
+                let a0 = st.armed in
+                (match cur with Some (_, _, ps) -> st.armed <- List.filter (fun x -> not (List.mem x ps)) a0 | None -> ());
+                stop_open st;
+                rearm st (* r3-a *);
+                match List.assoc_opt s st.self_tbl with
+                | Some (l', ps') ->
+                    let a1 = st.armed in
+                    st.armed <- ps';
+                    rearm st;
+                    st.armed <- a1;
+                    st.armed <- a0;
+                    l'
+                | None ->
+                    st.armed <- a0;
+                    l)
+          in
           emit st (Jmp { target = l });
           pend_jump st l
       | None -> unsupported "barrel: goto outside its machine")
@@ -5497,6 +6108,10 @@ and step1 st (n : node) =
       st.armed <- (if on = [] then machine_armed st pins (List.concat_map snd states) else []);
       List.iter (fun (p, l) -> line_setup st p ~cport:None l) setups;
       rearm st;
+      (* r4-arm *)
+      let outer_self = st.self_tbl in
+      st.self_tbl <-
+        (if !use_self_arm then List.filter_map (fun (s, body) -> match state_self_armed st s body with [] -> None | ps -> Some (s, (label st, ps))) states else []);
       st.pin_setup <- setups @ List.filter (fun (p, _) -> not (List.mem_assoc p pins)) outer_setup;
       (* /r3-a *)
       (* /r3-b1 *)
@@ -5553,7 +6168,20 @@ and step1 st (n : node) =
           let l = List.assoc s labels in
           st.pend <- [ (Jl l, []) ];
           open_sends := [] (* r3-c *);
+          (* r4-arm *)
+          let armed0 = st.armed in
+          (match List.assoc_opt s st.self_tbl with
+          | Some (l', self) ->
+            st.armed <- self @ armed0;
+            rearm st;
+            place st l';
+            st.pend <- (Jl l', []) :: st.pend;
+            st.self_arm <- Some (s, l', self)
+          | None -> ());
           steps st body;
+          st.armed <- armed0;
+          st.self_arm <- None;
+          (* /r4-arm *)
           (* r3-b2: the machine's end: as at a goto *)
           List.iter (fun p -> emit st (Pabort { p })) (List.sort_uniq compare st.rx_open);
           st.rx_open <- [];
@@ -5601,6 +6229,7 @@ and step1 st (n : node) =
       st.pinned <- outer_pinned;
       st.pin_setup <- outer_setup (* r3-a *);
       st.armed <- outer_armed (* r3-a *);
+      st.self_tbl <- outer_self (* r4-arm *);
       st.rxq <- [];
       st.rx_open <- !rx_all;
       if on <> [] then emit st (Off { mask = (((1 lsl List.length on) - 1) lsl min 3 e0) land 15 });
@@ -5786,7 +6415,7 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
       clocks = []; cn = Cond_net.create (); chans = []; polys = []; ons = 0; max_ons = 0; tables = 0; table_data = []; acc = []; pend = []; jedges = []; cur = None; last_line = None; xfers = []; softs = [];
       pending_subs = []; issues = []; states = []; machine_ports = []; fails = 0; cat = "state machines"; attr = []; elses = []; in_sub = false; timed_ops = []; split = None; drain = None; pack_flush = None; pack = None; pinned = []; pin_setup = []; held = None; keep_held = false; skip_loops = []; armed = []; leads = [] (* r3-a *); boot = []; co_pins = []; pneeds = [];
       unpaired = Protodsl.Barrel_model.unpaired_channels inst.process; drain_ins = [];
-      ck_peers = ck_peers inst pins; last_port = None }
+      ck_peers = ck_peers inst pins; co_ports = co_ports inst pins; co_clocks = co_clocks inst pins; last_port = None; self_arm = None; self_tbl = [] }
   in
   (* the conditions first: a store anywhere knows its soft flag *)
   cond_net st (fun () -> Cond_net.prescan st.cn inst.process);
@@ -5863,11 +6492,16 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
        later). A var or param is then read as the wait starts, not as it
        ends. Only a WAIT with no timeout (no branch) whose label nothing
        else jumps to. *)
+    let hoisted = ref [] (* r4-slots *) in
     let raw =
       let targeted = List.filter_map (function C.Op o -> C.target o | C.Lab _ -> None) raw in
       let rec take acc = function
         | C.Op (Pcfg { p; _ } as o) :: r when not (B.is_cond_port p) -> take (C.Op o :: acc) r
         | C.Op ((Ldi _ | Ld _) as o) :: r -> take (C.Op o :: acc) r
+        (* r4-arm: the setup's register work too (jtag's walk: the
+           clamps of its run-time half period, CMP / SEL, between its
+           PCFGs: 11 ops after the hold at 1 slot, 88 cycles) *)
+        | C.Op (Alu _ as o) :: r when !use_hoist_alu -> take (C.Op o :: acc) r
         | r -> (List.rev acc, r)
       in
       (* at a transaction's start (its entry label, then only DRVs of
@@ -5880,35 +6514,137 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
         let mp = List.filter_map (function C.Op o -> port_of o | C.Lab _ -> None) moved in
         let me = List.map (function C.Op o -> B.effects o | C.Lab _ -> B.effects Nop) moved in
         let mw = List.concat_map (fun (e : B.effects) -> e.w) me and mr = List.concat_map (fun (e : B.effects) -> e.r) me in
+        (* r4-arm: the flags as a resource (8) *)
+        let mw = if List.exists (fun (e : B.effects) -> e.wf) me then 8 :: mw else mw
+        and mr = if List.exists (fun (e : B.effects) -> e.rf) me then 8 :: mr else mr in
         let passable (o : B.op) =
           let e = B.effects o in
+          let ew = if e.wf then 8 :: e.w else e.w and er = if e.rf then 8 :: e.r else e.r in
           (match o with
            | Drv { p; _ } -> not (List.mem p mp)
            | Addt _ | Sett _ | Ldi _ | Alu _ -> true
+           (* r4-arm: a page read (qspi: the length's copy) *)
+           | Ld _ -> !use_hoist_alu
            | Pcfg { p; _ } -> B.is_cond_port p
            | _ -> false)
-          && not (List.exists (fun r -> List.mem r mw || List.mem r mr) e.w)
-          && not (List.exists (fun r -> List.mem r mw) e.r)
+          && not (List.exists (fun r -> List.mem r mw || List.mem r mr) ew)
+          && not (List.exists (fun r -> List.mem r mw) er)
+        in
+        (* r4-arm: a label that only the transaction's untimed start
+           reaches: from its entry label, no port item, wait or timer op
+           and no other label on the way, and every jump to it from
+           there (qspi: the length guard, BNEI to the drives). The setup
+           placed there runs before the first timed op, so the ready
+           cycle takes it, as the pre-run's *)
+        let untimed_start l before =
+          let timed (o : B.op) =
+            match o with Out _ | In _ | At _ | Drv _ | Outc _ | Inc _ | Wait _ | Addt _ | Sett _ | Time _ | On _ | Off _ | Call _ | Ret -> true | _ -> false
+          in
+          (* the code from the nearest entry label to l, in order *)
+          let rec back acc = function
+            | C.Lab e :: _ when List.mem e entry_labels -> Some acc
+            | x :: r -> back (x :: acc) r
+            | [] -> None
+          in
+          match back [] before with
+          | None -> false
+          | Some segc ->
+              let labs = l :: List.filter_map (function C.Lab x -> Some x | C.Op _ -> None) segc in
+              let inside = List.filter_map (function C.Op o -> C.target o | C.Lab _ -> None) segc in
+              (* no jump into the stretch from elsewhere *)
+              let from_out = List.exists (fun x -> List.length (List.filter (( = ) x) targeted) <> List.length (List.filter (( = ) x) inside)) labs in
+              if from_out then false
+              else
+                (* forward: each point reached clean (no timed op on any path from the entry), dirty, or not reached *)
+                let join a b = match (a, b) with None, x | x, None -> x | Some x, Some y -> Some (x && y) in
+                let mark = Hashtbl.create 8 in
+                let get x = Option.value ~default:None (Hashtbl.find_opt mark x) in
+                let cur =
+                  List.fold_left
+                    (fun cur x ->
+                      match x with
+                      | C.Lab x -> join cur (get x)
+                      | C.Op o -> (
+                          let cur = match cur with Some _ when timed o -> Some false | c -> c in
+                          (match C.target o with Some t -> Hashtbl.replace mark t (join (get t) cur) | None -> ());
+                          match o with B { cc = Always; _ } | Jmp _ | Done | Fail _ | Ret -> None | _ -> cur))
+                    (Some true) segc
+                in
+                join cur (get l) = Some true
         in
         let rec seg acc = function
           | C.Op o :: r when passable o -> seg (C.Op o :: acc) r
           | C.Lab l :: r when List.mem l entry_labels -> Some (List.rev acc, C.Lab l :: r)
+          | C.Lab l :: r when !use_hoist_alu && untimed_start l r -> Some (List.rev acc, C.Lab l :: r)
           | _ -> None
         in
         match seg [] out with
         | Some (between, rest) -> Some (between @ List.rev moved @ rest)
         | None -> None
       in
+      (* r4-i2c: DRVs of other ports between the WAIT and the setup stay
+         after the WAIT (i2c's START: SDA low, hold, SCL low, then the
+         address byte's setup) *)
+      let take acc rest =
+        let rec go drvs acc = function
+          | C.Op (Drv _ as o) :: r -> go (C.Op o :: drvs) acc r
+          | C.Op o :: r when List.memq o !drive_pcfgs -> go (C.Op o :: drvs) acc r
+          | C.Op (Pcfg { p; _ } as o) :: r when not (B.is_cond_port p) -> go drvs (C.Op o :: acc) r
+          | C.Op ((Ldi _ | Ld _) as o) :: r -> go drvs (C.Op o :: acc) r
+          | r -> (List.rev drvs, List.rev acc, r)
+        in
+        let drvs, moved, r = go [] acc rest in
+        (* a setup's co write that a drive just before it made already *)
+        let moved =
+          List.filter
+            (function
+              | C.Op (Pcfg { p; reg = 3; sub; b }) when sub = Pm.x_co ->
+                  let v15 = function B.I v -> Some (v land 15) | R _ -> None in
+                  not (List.exists (function C.Op (Pcfg { p = q; reg = 3; sub = s'; b = b' }) -> q = p && s' = sub && v15 b' = v15 b && v15 b <> None | _ -> false) drvs)
+              | _ -> true)
+            moved
+        in
+        let pcfg_ports = List.filter_map (function C.Op (Pcfg { p; _ }) -> Some p | _ -> None) moved in
+        let x_co_moved p = List.exists (function C.Op (Pcfg { p = q; reg = 3; sub; _ }) -> q = p && sub = Pm.x_co | _ -> false) moved in
+        let ok = List.for_all (function C.Op (Drv { p; _ }) -> not (List.mem p pcfg_ports) | C.Op (Pcfg { p; _ }) -> not (x_co_moved p) | _ -> false) drvs in
+        if drvs = [] then take acc rest else if ok && moved <> [] then (moved, drvs @ r) else ([], rest)
+      in
+      (* /r4-i2c *)
       let rec hoist out = function
         | (C.Op (Wait { src1; _ }) as w) :: (C.Lab l as lab) :: rest when src1 = B.src_none && not (List.mem l targeted) ->
             let moved, r = take [] rest in
-            let out = if moved = [] then out else match to_entry moved out with Some o -> o | None -> List.rev_append moved out in
+            List.iter (function C.Op o -> hoisted := o :: !hoisted | C.Lab _ -> ()) moved (* r4-slots *);
+            let out =
+              if moved = [] then out
+              else
+                match to_entry moved out with
+                | Some o -> o
+                | None -> (
+                    (* r4-i2c: a hold after a drive (START: SDA low, hold
+                       t_hd_sta): the setup goes before the drive, so the
+                       hold and what follows it keep their times *)
+                    match out with
+                    | (C.Op (Addt { b = I _; base = 1 }) as a) :: (C.Op (Drv _) as d) :: rest' -> a :: d :: List.rev_append moved rest'
+                    | _ -> List.rev_append moved out)
+            in
             hoist (lab :: w :: out) r
         | x :: r -> hoist (x :: out) r
         | [] -> List.rev out
       in
       hoist [] raw
     in
+    (* r4-slots: the ops moved before the WAIT run before the transfer
+       starts: out of its timing trace (they were its first item's: a
+       receive after the wait for its edge, the stuffed srx, was late by
+       its setup) *)
+    if !hoisted <> [] then (
+      let moved o = List.exists (fun m -> m == o) !hoisted in
+      let rec strip = function
+        | Ev e -> Ev { e with pre = List.filter (fun o -> not (moved o)) e.pre }
+        | Loop { body; iters } -> Loop { body = List.map strip body; iters }
+      in
+      List.iter (fun x -> x.x_trace <- List.map strip x.x_trace) st.xfers);
+    (* /r4-slots *)
     (* /r3-b1 *)
     let placed = List.filter_map (function C.Lab l -> Some l | C.Op _ -> None) raw in
     List.iter
@@ -5992,7 +6728,11 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
          boot =
            List.rev_map
              (fun (port, (c : pconf)) ->
-               (port, c.mode land (Pm.idle_lvl lor Pm.idle_drv lor Pm.od), List.filter (fun (k, _) -> k = Pm.x_co) c.ext))
+               (* r4-i2c: an open-drain clock resting low (i2c's SCL) is
+                  released at reset, as the reference's pins are: no co
+                  at boot (its transfer's configuration sets it) *)
+               let od_low (k, v) = k = Pm.x_co && v land 8 <> 0 && v land 2 = 0 in
+               (port, c.mode land (Pm.idle_lvl lor Pm.idle_drv lor Pm.od), List.filter (fun ((k, _) as x) -> k = Pm.x_co && not (od_low x)) c.ext))
              st.boot;
          cond_init (* r3-de *);
          pneeds = List.sort compare (List.map (fun (p, (m, x)) -> (p, m, x)) st.pneeds);

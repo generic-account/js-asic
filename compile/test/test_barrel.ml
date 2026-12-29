@@ -870,11 +870,12 @@ let () =
   | None -> ());
   List.iter
     (fun isa ->
-      (* between transfers: each of these reconfigures its port (a PCFG,
-         which waits for idle) or re-arms its receive before the next
-         transfer on it, with nothing waiting between: late at any slot
-         count *)
-      slots_are "spi_pair" "spi_target#1" isa None;
+      (* r4-arm: spi_target's Write keeps its RX item armed across its
+         passes (a state's own armed shape): no re-arm between its
+         receives, so it fits at a slot count (was: late between
+         transfers at any) *)
+      check (Printf.sprintf "spi_pair/spi_target#1 slots (ISA %s): fits" (Barrel.isa_name isa))
+        (Barrel.slots (find "spi_pair" "spi_target#1") isa <> None || not !Barrel_lower.use_self_arm);
       (* the uart's: the transmitter's line configured once, at its
          machine's start (its run-time bit time from a param); the
          receiver's RX item armed across passes *)
@@ -955,7 +956,7 @@ let () =
       (* r3-de: the held entries' counters (CLR cnt mask), and each thread's
          run-time tick selects at the head of its pre-runs *)
       let held = List.fold_left (fun m (j, (_, _, c, _)) -> if c land 3 = Js_asic.Cond.m_held then m lor (1 lsl (8 + j)) else m) 0 (List.mapi (fun j c -> (j, c)) b.image.conds) in
-      let is_clr (o : B.op) = match o with Pcfg { p; reg; b = I m; _ } -> B.is_cond_port p && reg = B.ca_clr && m = held | _ -> false in
+      let is_clr (o : B.op) = match o with Pcfg { p; reg; b = I m; _ } -> B.is_cond_port p && reg = B.ca_clr && m land 0xFF00 = held (* r4-t: with their fired bits *) | _ -> false in
       let ci_len tid = match (List.nth cinsts tid).Barrel.lowered with Some r -> List.length r.layout.cond_init | None -> 0 in
       (* /r3-de *)
       List.iter
@@ -1077,6 +1078,22 @@ let () =
   (* the data SRAM aside: eth_tx's 1514-byte ring is unpacked since its
      first stream moves one word (round 2 item 2), 1586 words > 1024 *)
   check (Printf.sprintf "ethernet image loads but for its rings (%s)" (String.concat "; " eth.problems)) (List.for_all (fun m -> contains m "data SRAM") eth.problems);
+  (* r4 item 9: the capabilities the chip lacks (Barrel_caps; off: the
+     image above). Byte rings: ethernet's data fits (tx_bytes 757 words);
+     the copy path: uart_proxy's copy an entry, no gap; rewind: eth_tx's
+     tx_bytes stream, cut by its collision ~on *)
+  let module Caps = Barrel_caps in
+  let ethb = Barrel_image.build ~caps:{ Caps.none with bytes = true } ~board:"ethernet" (image "ethernet" []) ~copies:[] in
+  check (Printf.sprintf "ethernet with byte rings: data %d words, problems [%s], asks [%s]" ethb.data_words (String.concat "; " ethb.problems) (String.concat "; " ethb.asks))
+    (ethb.problems = [] && ethb.data_words <= 1024 && List.exists (fun a -> contains a "tx_bytes, 1514 bytes in 757 words") ethb.asks);
+  check "ethernet: no asks with the chip's capabilities" (eth.asks = []);
+  let pir = Protodsl.Proto.ir (List.assoc "uart_proxy" All_boards.all) in
+  let tbl, errs = Caps.copy_table pir in
+  check (Printf.sprintf "uart_proxy copy table: %s" (String.concat ", " (List.map Caps.show_copy tbl))) (List.map Caps.show_copy tbl = [ "uo0 <- ui0" ] && errs = []);
+  let pb caps = Barrel_image.build ~caps ~board:"uart_proxy" (image "uart_proxy" []) ~copies:pir.copies in
+  check "uart_proxy: a copy gap without the copy path, none with it" (List.exists (fun g -> contains g "copies") (pb Caps.none).image.gaps && not (List.exists (fun g -> contains g "copies") (pb { Caps.none with copy = true }).image.gaps));
+  let sites = Caps.rewind_sites (Protodsl.Proto.ir (List.assoc "ethernet" All_boards.all)) in
+  check (Printf.sprintf "ethernet rewind sites: %s" (String.concat ", " (List.map (fun (i, c, w) -> i ^ "." ^ c ^ " (" ^ w ^ ")") sites))) (List.exists (fun (i, c, _) -> i = "eth_tx" && c = "tx_bytes") sites);
   let show (a, l, c, t) = Printf.sprintf "%x %x %x %d" a l c t in
   let want = [ "a0f 9999 1 10"; "a18 aaaa 1 575"; "a18 5555 1 26"; "a1a 5555 1 383"; "81a a0a 0 0"; "a18 5555 0 0" ] in
   check
