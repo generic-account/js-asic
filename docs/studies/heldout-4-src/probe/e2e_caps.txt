@@ -1,0 +1,21 @@
+# NAME E2E_MAX_CYCLES [bench env]: the cycles each bench needs on the RTL
+# (from the probe agents' results_NAME.md)
+sirc 10300000
+hart 4700000
+iso7816 3500000
+dpaux 100000
+ltc 900000
+pocsag 300000
+loconet 1200000
+bacnet 800000
+irda 120000
+peci 200000
+cppm 2600000 CPPM_SERVOS=6
+hx711 150000
+psx 200000
+asi 700000
+asi_wa 700000
+x10 700000
+x10_wa 700000
+hdq 400000
+hdq_wa 400000
