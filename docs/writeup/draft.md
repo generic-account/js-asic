@@ -1,5 +1,10 @@
 # js-asic: a programmable protocol engine with checked pin deadlines
 
+**Superseded in part (2026-12-29, c12e72e):** the abstract and sections
+1-6 by overview.md, section 6 by verification-chain.md, section 11 by
+limitations.md. Sections 7-10 and the appendix are still this draft's,
+and stale where they cite the study machine, variants A/B or 0/29 e2e.
+
 First draft, written at commit 6882734 (branch dsl-v4). The notation:
 - **[TBD: source]**: a number that will change, and where its final value
   will come from.
