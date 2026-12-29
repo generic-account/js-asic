@@ -1,0 +1,259 @@
+total 150620 um2: sequential (flops, latches, clock gates) 68396, combinational 82224 shared by weight (14486 units, 5.68 um2 each); cells without a site 1006, after the neighbour pass 0
+part (barrel.ml lines)                                                 um2    seq   comb  regs     %
+register file (latches, write, read muxes) (579-594)                 29466  16724  12742   576  19.6
+per-thread contexts (PC, run, flags, T, LR, ~on entries) (783-816)   14861  12018   2844   376   9.9
+X result mux + CRC steps 1-4 (967-985)                               11607   4308   7299    88   7.7
+event source mux (ports/chans/cond) (524-546)                        10781      0  10781     0   7.2
+ALU (adder, shifters, mask, res mux) (642-693)                        9149    930   8219    19   6.1
+D->X control regs (decoded fields) (595-597)                          7881   7881      0   161   5.2
+W: port bus (AT guard, item fields, cond cmd, stash) (835-966)        7783   2447   5335    50   5.2
+W: RF write, CRC steps 5-8 (986-1011)                                 6706    196   6510     4   4.5
+slot table + issue (Sched) (189-270, 471)                             6199   5580    619   114   4.1
+pick: per-thread reads (pc, flags, T, LR, ~on, pages; call site inlined) (509)    6045    783   5262    16   4.0
+host tables: pages, CRC polys (latches) (502-514)                     5638   5291    346   180   3.7
+operand forwarding + a32x/bx regs (598-619)                           4472   2350   2123    48   3.0
+host read back (1012-1122)                                            4430    392   4038     8   2.9
+time base, host prog staging (452-470)                                4371   4014    358    82   2.9
+context write banks (flags, T, LR, ~on src/vec data) (754-760)        3445   2350   1095    48   2.3
+decode (Bdecode.decode) (577)                                         3357      0   3357     0   2.2
+F: ~on fire check, next PC mux (548-576)                              2545   1958    587    40   1.7
+per-thread T reached (sticky compare) (515-523)                       2375    196   2180     4   1.6
+X: flags, port/cond operand picks, cond (620-641)                     2132     49   2083     1   1.4
+create (call site inlined) (1123)                                     1729     49   1680     1   1.1
+hazards / accept / replay control (761-782)                           1669     49   1620     1   1.1
+flags update, branch compare (694-707)                                1224    245    979     5   0.8
+X: port/chan blocking, OUTC stash, next PC (708-753)                  1174    147   1027     3   0.8
+data memory / channel request (818-834)                               1098      0   1098     0   0.7
+other: barrel.ml:341 (-)                                               392    392      0     8   0.3
+host prog write, contexts decl (472-501)                                89     49     40     1   0.1
+
+by barrel.ml line (um2, seq + comb est.)
+    584   29466  regfile
+    546   10645  let ev src treach = mux src ev_bits |: ((src ==:. Bisa.src_t) &: treac
+    595    7881  let c = Ctl.map ctl ~f:(fun x -> r x) in
+    509    6045  let pick l t = mux t l in
+    985    5619  let s4 = crc_steps ~from:1 ~to_:4 ~state:s0 ~poly ~byte ~nm1 in
+   1001    4396  let s8 = crc_steps ~from:5 ~to_:8 ~state:w_s4 ~poly:w_poly ~byte:w_byt
+    506    4364  concat_lsb (List.init 4 ~f:(fun j -> word hbank ~en:(hw (Hostmap.off_p
+    599    3405  let a32, bword = Hz.forward ~w_lo ~w_hi ~w_pair ~w_data ~tid:s.tidd ~p
+    577    3357  let ctl = Bdecode.decode i.instr in
+    471    3291  Sched.create
+    816    2918  List.nth_exn (List.nth_exn on_vec k) t <== word vec_bank ~en:set
+    791    2917  (mux2
+    671    2443  mux
+    518    2146  let now = ~:(msb (time -: t)) in
+    807    1915  List.nth_exn tt t <== word t_bank ~en:(xg &: (c.sett |: c.addt));
+    571    1907  let pcf = mux2 (advance &: ~:fire) next_d fire_vec in
+    756    1879  bank ~name:"ctx_t_d" ~clock:i.clock ~reset:i.reset (mux2 c.sett a (mux
+    815    1829  List.nth_exn (List.nth_exn on_src k) t <== word src_bank ~en:set;
+    980    1748  let poly = mux2 c.crc_wide poly (select poly 31 16 @: zero 16) in
+   1123    1729  let create i = fst (create_probed i)
+   1039    1640  , mux (sel_bottom off 2) (List.init 4 ~f:(fun j -> byte_of (mux (selec
+    230    1598  concat_lsb (List.init 4 ~f:(fun k -> r ~enable:(i.st_we &: (i.st_idx =
+    465    1566  let pw_data = r ~enable:commit_word (concat_msb (b.wdata :: List.rev s
+    809    1482  List.nth_exn lr t <== word lr_bank ~en:(xg &: c.call);
+    979    1314  let poly = mux (select c.imm 6 5) polys in
+    976    1253  let res16 = mux c.res [ alu_res; time; status; alu_res ] in
+    463    1192  let stage = List.init 3 ~f:(fun k -> r ~enable:(prog_w &: (lane ==:. k
+    631    1181  let pword l = pmux c.port (split_lsb ~part_width:16 l) ~default:(zero 
+    862    1158  and wp_a = r (mux2 (outc &: mine) stash_d (mux2 (c.use_imm &: (c.p_op 
+    769    1155  let rejected = Hz.reject ~src:(Hz.reads ctl) ~x:c ~in_x:(same_x s.tidd
+   1009    1132  <== mux
+    456    1107  let time = reg_fb spec ~width:16 ~f:(fun x -> x +:. 1) -- "time_base" 
+    609    1056  Hz.forward
+    909     965  let word = mux2 wp_mem i.mem_dout wp_a in
+    910     908  let wd_item = mux2 wp_msb (log_shift srl (reverse word) ~:wp_n) word i
+    503     865  let pages = List.init threads ~f:(fun t -> word hbank ~en:(hw (Hostmap
+    660     857  let l17 = log_shift sll (gnd @: (a &: mask)) shk in
+    645     843  let sum = uresize a 17 +: uresize b_in 17 +: uresize cin 17 in
+   1028     817  List.fold
+    655     802  let xr = mux c.r_in [ a; reverse a; pq; reverse pq ] in
+    656     778  let r18 = log_shift sra ((c.sar &: msb xr) @: xr @: gnd) shk in
+    821     758  let direct = mux2 c.mem_x (sel_bottom a 10 +: imm10) ((page @: zero 4)
+    981     727  let s32 = mux2 c.crc_wide a32x (mux2 lsbm (zero 16 @: a) (a @: zero 16
+    707     655  let taken = c.br &: mux2 c.dbnz (a <>:. 1) (mux c.cmpi [ cond; a ==: i
+    852     642  let fl_x = pmux c.port pflags ~default:(zero Tport.nflags) in
+    797     616  (mux2 (x &: redirect) npc (mux2 (accept_d &: (s.tidd ==:. t)) next_d p
+    664     593  concat_lsb (List.init 16 ~f:(fun j -> (shk <=:. j) &: (top >=:. j)))
+    806     588  fl_t <== word fl_bank ~en:xg;
+    758     587  let lr_bank = bank ~name:"ctx_lr_d" ~clock:i.clock ~reset:i.reset pc1 
+    814     562  armed <== r (~:start &: mux2 set vdd (armed &: ~:clr));
+    794     545  (mux2
+    932     545  let p_wd = mux2 wp_c c_wd (mux2 at_t delay (mux2 (is_w Bdecode.Pop.dri
+    966     507  let p_rd = r (mux2 (go &: is_p Bdecode.Pop.in_) (sel_bottom (binary_to
+    466     489  let pw_addr = r ~enable:commit_word (select b.addr (prog_abits + 1) 2)
+    760     489  let vec_bank = bank ~name:"ctx_on_vec_d" ~clock:i.clock ~reset:i.reset
+   1043     482  ( { rdata = r (mux2 ctrl ctrl_rd (zero 8))
+    237     460  let e = mux slot (List.init 8 ~f:(fun k -> select active ((4 * k) + 3)
+    747     414  (mux2 blocked pcx (mux2 (taken |: c.call) c.target (mux2 c.ret lr_x pc
+    666     409  let left = mux2 c.ins (bx &: ~:ins_rng |: left16) left16 in
+    341     392  ; bus : 'a Reg_bus.Master.t [@rtlprefix "bus_"]
+    502     392  let hbank = bank ~name:"host_wdata" ~clock:i.clock ~reset:i.reset b.wd
+    564     382  mux2 f (of_int ~width:2 k) kk, mux2 f (pick (List.nth_exn on_vec k) ti
+    898     375  mux2 d_past (of_int ~width:16 1) (mux2 d_far (of_int ~width:16 ((1 lsl
+    982     363  let s0 = mux2 lsbm (reverse s32) s32 in
+   1002     363  let crc_out = mux2 w_lsbm (reverse s8) s8 in
+   1011     363  [ w_res @: w_res; i.mem_dout @: i.mem_dout; mux2 w_pairw crc_out (crc1
+    798     326  run_t <== r (mux2 start vdd (mux2 stop gnd (run_t &: ~:(xg &: (c.done_
+   1030     318  [ in_ 0 4, mux (sel_bottom off 2) (List.init 4 ~f:(byte_of s.staged))
+    643     318  let b_in = mux2 c.sub ~:bop bop |: repeat c.dbnz 16 in
+   1037     307  ; in_ 0x40 (0x40 + threads), uresize (mux (sel_bottom off 3) pages) 8
+    759     294  let src_bank = bank ~name:"ctx_on_src_d" ~clock:i.clock ~reset:i.reset
+    802     287  d <== r (mux2 start gnd (d |: (xg &: c.done_)));
+    803     287  f <== r (mux2 start gnd (f |: (xg &: c.fail)));
+    984     287  let byte = mux2 lsbm (reverse byte) byte in
+    930     281  (mux2 (is_w Bdecode.Pop.abort) (ck1 @: ck1) (zero 8 @: mux2 (is_w Bdec
+    677     272  ; a &: ~:bop
+   1016     267  mux
+    651     250  let mask = log_shift srl (ones 16) ~:lenm1 in
+    858     244  and wp_n = r (mux2 c.p_nr nm1r c.p_n)
+    520     230  st <== r (~:wr_t &: (st |: now));
+    649     228  let shk = mux c.k_src [ c.sh_k; select bop 3 0; ~:nm1r; c.sh_k ] in
+    638     213  let cond = mux c.cc [ vdd; z; ~:z; cf; ~:cf; nf; pf; ~:pf ] in
+    695     210  let hd = mux c.ch (bits_lsb i.ch_has_data)
+    946     207  let p_wr = mux2 (wp_v &: ~:wp_c) (sel_bottom (binary_to_onehot wp_port
+    896     204  let at_late = d_past |: d_far |: wsel i.p_busy in
+    668     204  let bitv = mux c.bsrc [ cond; ev0; pin_lvl; gnd ] in
+    635     201  let c_level_x = mux c_k (bits_lsb i.c_level)
+    754     196  let fl_bank = bank ~name:"ctx_flags_d" ~clock:i.clock ~reset:i.reset n
+    682     193  ; mux2 (mux2 c.sel_c cf z) a bop
+    628     182  let a = mux2 (lsb c.pa) (select a32x 31 16) (select a32x 15 0) in
+    629     182  let bop = mux2 c.use_imm c.imm bx in
+    654     182  let pq = mux2 is_c i.c_q (pword i.p_q) in
+    676     182  ; a ^: bop
+    813     182  let clr = (xg &: c.off &: bit c.imm k) |: (x &: firex &: (fire_kx ==:.
+    834     182  let mem_din = mux2 c.fused alu_res bx in
+    929     182  mux2 cfg_w wp_a
+   1003     182  let crc16 = mux2 w_lsbm (select crc_out 15 0) (select crc_out 31 16) i
+    228     178  let slot = reg_fb spec ~width:3 ~f:(fun x -> x +:. 1) -- "slot_ctr" in
+    903     176  (seg_f ~lvl:(wsel i.p_lvl) ~drv:(wsel i.p_drv) ~last:gnd |: mux2 at_la
+    960     176  acc |: ((host_t 1 t |: host_t 2 t) &: (stash_tid ==:. t)))
+    669     170  let parity = List.reduce_exn (bits_lsb a) ~f:( ^: ) in
+    663     156  let top = uresize shk 5 +: uresize lenm1 5 in
+    703     148  ; mux2 (we 3) (mux2 (c.fl_src ==:. Bdecode.Flsrc.pop) ~:(i.ch_t_ok) (p
+    901     148  mux2
+    941     148  mux2
+    944     148  (mux2 (is_w Bdecode.Pop.stat) (uresize wp_fl fw) item_f)
+    240     147  and tidd = wire tbits
+    242     147  and tidx = wire tbits
+    244     147  and tidw = wire tbits in
+    524     136  let p_event = concat_lsb (List.map (split_lsb ~part_width:Tport.nflags
+    744     136  mux2
+    636     134  and c_fired_x = mux c_k (bits_lsb i.c_fired) in
+    991     126  r (mux2 (c.nowait &: ~:(i.ch_t_ok)) (of_int ~width:2 Bdecode.Wsrc.zero
+    904     125  (mux2
+   1032     122  ; in_ 5 6, uresize pw_pend 8
+    572     114  let prog_addr = mux2 fetch (sel_bottom pcf prog_abits) pw_addr in
+    823     114  let mem_addr = mux2 ch_req i.ch_t_addr direct in
+   1035     111  ; in_ 10 11, bits_of failed
+    974     108  uresize (bit fl_x Tport.fl_late @: pbit i.p_busy @: rxv_x @: mux2 is_c
+    575     104  and fired = r (s.issue &: fire)
+    784     102  List.iteri (List.zip_exn pc running) ~f:(fun t (pc_t, run_t) ->
+    978      98  and nm1 = select c.imm 2 0 in
+    767      96  let same_x t = vx &: (tidx ==: t) in
+    950      96  replay <== ((wp_v &: ~:wp_c &: w_item &: ~:(wsel i.p_txr)) -- "port_re
+    700      92  [ mux2 (we 0) (mux2 is_chk ~:hd (mux2 c.z_chain (z &: zres) zres)) z
+   1024      91  let thread_reg = if threads = 8 then thread_reg else mux2 (tsel <:. th
+    675      91  ; a |: bop
+    983      91  let byte = mux2 (bit c.imm Bisa.F.c_hi) (select bx 15 8) (select bx 7 
+    696      85  and hr = mux c.ch (bits_lsb i.ch_has_room) in
+    712      85  and rxv_x = mux2 is_c c_fired_x (pbit i.p_rxv) in
+    768      85  let poison t = (same_x t &: redirect) |: (replay &: (s.tidw ==: t)) in
+    779      82  <== (~:(advance &: Hz.port_op ctl) &: ~:(same_x tidf &: Hz.port_op c) 
+    736      80  |: (is_ch Bdecode.Chop.pop &: ~:(c.nowait) &: ~:(c.fused &: mine) &: ~
+    711      79  let txr_x = is_c |: pbit i.p_txr
+    734      79  |: (is_p Bdecode.Pop.cfg &: pbit i.p_busy)
+    959      79  List.fold (List.init threads ~f:Fn.id) ~init:gnd ~f:(fun acc t ->
+    667      77  let pin_lvl = ~:(pbit i.p_watch) in
+    854      72  let p_cmd = go &: (c.p_op <>:. Bdecode.Pop.none) &: (~:(is_p Bdecode.P
+   1031      71  ; in_ 4 5, uresize s.tpend 8
+    812      68  let set = xg &: c.on &: (c.on_k ==:. k) in
+   1038      65  ; ( in_ 0x50 0x60
+    782      65  &: ~:(advance &: (Hz.control ctl |: fired))
+    783      65  &: ~:(same_x tidf &: (Hz.control c |: firex)));
+    962      65  let stash_clr = (vx &: go &: (tidx ==: stash_tid)) |: host_ss in
+    235      63  tpend <== r (i.commit |: (tpend &: ~:apply));
+    487      63  pw_pend <== r (commit_word |: (pw_pend &: ~:prog_write));
+    963      63  stash_v <== r (stash_set |: (stash_v &: ~:stash_clr));
+    735      60  |: (is_ch Bdecode.Chop.push &: ~:(i.ch_t_ok))
+    987      60  let w_we = r (go &: (c.wr |: c.crc)) in
+    251      55  let issue = cand &: ~:busy in
+    255      55  vx <== (r (vd &: i.accept_d) -- "sched_vx");
+    722      55  let outc = is_p Bdecode.Pop.out &: c.fused in
+    777      55  let w_port = r (go &: Hz.port_op c) in
+    988      55  let w_pairw = r (c.crc &: c.crc_wide) in
+    249      54  else bit e 3 &: (tid <:. threads) &: mux tid (bits_lsb i.running)
+    775      54  advance <== (d_ok &: (s.tidd ==: tidf));
+    787      51  let start = host_t 1 t
+    863      49  and wp_mem = r (outc &: ~:mine)
+   1034      45  ; in_ 9 10, bits_of done_
+    650      45  let lenm1 = mux2 c.len_nr nm1r c.sh_len in
+    795      45  (replay &: (s.tidw ==:. t))
+   1036      43  ; in_ 0x10 0x30, thread_reg
+    732      43  (p_item &: ~:txr_x)
+   1033      34  ; in_ 8 9, bits_of running
+    766      34  let redirect = blocked |: taken |: c.call |: c.ret |: (c.wait &: ~:ev0
+    894      34  let d_past = msb delay |: (select delay 15 1 ==:. 0) in
+    925      34  (mux2 (wp_aux <:. 4) (k Cond.op_cfg) (mux2 (aux_is Bisa.ca_sflg) (k Co
+    555      23  pick (List.nth_exn on_armed k) tidf &: ev (pick (List.nth_exn on_src k
+    621      23  let vx = s.vx &: ~:(replay &: (s.tidw ==: s.tidx))
+    644      23  let cin = mux2 c.carry (cf ^: c.sub) c.sub in
+    701      23  ; mux2 (we 1) (mux2 is_chk hr alu_c) cf
+    785      23  let x = vx &: (tidx ==:. t) in
+    786      23  let xg = x &: go in
+    924      23  mux2 cfg_w
+    935      23  mux2
+    730      20  let ch_push_x = vx &: is_ch Bdecode.Chop.push &: (~:(c.fused) |: rxv_x
+    781      20  <== (~:(poison tidf)
+    788      20  and stop = host_t 2 t in
+    508      17  let pc_lo = r ~enable:(b.write &: ctrl &: (off >=:. 0x10) &: (off <:. 
+    729      17  let ch_pop_x = vx &: is_ch Bdecode.Chop.pop &: (~:(c.fused) |: outc_po
+    733      17  |: (is_p Bdecode.Pop.in_ &: ~:rxv_x &: ~:cin_cnt)
+    738      17  |: (c.wait &: ~:ev0 &: ~:ev1)
+    830      17  then vx &: (c.mem_ld |: c.mem_st |: ch_req)
+    919      17  ((wp_aux <:. 4) |: aux_is Bisa.ca_sflg |: aux_is Bisa.ca_pad |: aux_is
+    725      14  let outc_pop_ok = txr_x &: ~:mine &: ~:stash_other in
+    737      14  |: (outc &: ~:mine &: stash_other)
+    771      14  accept_d <== (d_ok &: ~:(poison s.tidd));
+    938      14  (mux2 (is_w Bdecode.Pop.stat) (k Tport.op_clr) (mux2 (is_w Bdecode.Pop
+   1005      14  w_lo <== (w_we &: (w_pairw |: ~:(lsb w_reg)));
+   1067      11  ; c_rd = vx &: is_c &: is_p Bdecode.Pop.in_
+    477      11  ; st_we = b.write &: ctrl &: (off <:. 4)
+    554      11  List.init on_entries ~f:(fun k ->
+    646      11  let add_c = msb sum ^: c.sub in
+    688      11  mux2
+    691      11  (mux2 (c.alu ==:. Bdecode.Alu.right) right_c add_c)
+    702      11  ; mux2 (we 2) (msb alu_res) nf
+    710      11  let p_item = is_p Bdecode.Pop.out |: is_p Bdecode.Pop.at |: is_p Bdeco
+    724      11  let stash_other = (stash_v &: ~:mine) |: (replay &: w_outc) in
+    808      11  List.nth_exn t_wr t <== (xg &: (c.sett |: c.addt));
+    824      11  let mem_ren = go &: (c.mem_ld |: is_ch Bdecode.Chop.pop) in
+    825      11  let mem_wen = go &: (c.mem_st |: is_ch Bdecode.Chop.push) in
+    871      11  let w_item = is_w Bdecode.Pop.out |: is_w Bdecode.Pop.at |: is_w Bdeco
+    914      11  let ck1 = binary_to_onehot (select wp_port 2 0) in
+    918      11  mux2 cfg_w
+    920      11  (is_w Bdecode.Pop.stat |: is_w Bdecode.Pop.in_ |: is_w Bdecode.Pop.abo
+    949      11  let c_wr = wp_v &: wp_c &: c_valid in
+   1006      11  w_hi <== (w_we &: (w_pairw |: lsb w_reg));
+    486       9  let prog_write = ~:fetch &: pw_pend in
+    740       9  let go = vx &: ~:blocked in
+    770       9  let d_ok = s.vd &: ~:rejected in
+    895       9  let d_far = ~:(msb delay) &: (select delay 14 Tport.default.w <>:. 0) 
+   1072       6  ; dbg_wb = w_lo |: w_hi
+    234       6  let apply = tpend &: (slot ==:. 7) in
+    458       6  let ctrl = (b.addr >=:. ctrl_base) &: (b.addr <:. ctrl_base + Hostmap.
+    461       6  let prog_w = b.write &: (b.addr <:. prog_host_end) in
+    464       6  let commit_word = prog_w &: (lane ==:. 3) in
+    480       6  ; commit = hw Hostmap.off_commit
+    557       6  let fire = List.reduce_exn fires ~f:( |: ) in
+    610       6  ~w_lo:(w_lo &: w_early)
+    611       6  ~w_hi:(w_hi &: w_early)
+    637       6  let cin_cnt = is_c &: bit c.p_flags 1 (* CIN cnt: the pf keep bit *) i
+    640       6  let ev0 = ev c.src0 tr_x
+    641       6  and ev1 = ev c.src1 tr_x in
+    723       6  let mine = stash_v &: (stash_tid ==: tidx) in
+    745       6  (c.wait &: ~:ev0 &: ev1)
+    822       6  let ch_req = is_ch Bdecode.Chop.push |: is_ch Bdecode.Chop.pop in
+    952       6  w_outc <== (wp_v &: wp_outc);
+    957       6  let stash_set = replay &: w_outc in
+    995       3  w_early <== ~:((w_src ==:. Bdecode.Wsrc.mem) |: (w_src ==:. Bdecode.Ws

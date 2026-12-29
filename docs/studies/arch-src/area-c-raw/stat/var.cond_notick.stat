@@ -1,0 +1,43 @@
+
+12. Printing statistics.
+
+=== cond_notick ===
+
+        +----------Local Count, excluding submodules.
+        |        +-Local Area, excluding submodules.
+        |        | 
+     2461        - wires
+     2623        - wire bits
+      469        - public wires
+      631        - public wire bits
+       20        - ports
+      134        - port bits
+     2497 3.05E+04 cells
+        3   38.102   sg13cmos5l_a21o_1
+       64  580.608   sg13cmos5l_a21oi_1
+       29  420.941   sg13cmos5l_a221oi_1
+      112 1.22E+03   sg13cmos5l_a22oi_1
+       64  580.608   sg13cmos5l_and2_1
+       11  139.709   sg13cmos5l_and3_1
+        4   65.318   sg13cmos5l_and4_2
+       96   696.73   sg13cmos5l_buf_1
+       96  4.7E+03   sg13cmos5l_dfrbpq_1
+      280  7620.48   sg13cmos5l_dlhrq_1
+       24   696.73   sg13cmos5l_dllrq_1
+      295 1.61E+03   sg13cmos5l_inv_1
+      337 2.45E+03   sg13cmos5l_nand2_1
+       31  281.232   sg13cmos5l_nand2b_1
+      286 2.59E+03   sg13cmos5l_nand3_1
+        8  101.606   sg13cmos5l_nand3b_1
+      139  1513.21   sg13cmos5l_nand4_1
+      276    2E+03   sg13cmos5l_nor2_1
+       28  254.016   sg13cmos5l_nor2b_1
+      100    907.2   sg13cmos5l_nor3_1
+       82  892.685   sg13cmos5l_nor4_1
+      120  1088.64   sg13cmos5l_o21ai_1
+       11   79.834   sg13cmos5l_tielo
+        1   14.515   sg13cmos5l_xnor2_1
+
+   Chip area for module '\cond_notick': 30539.376000
+     of which used for sequential elements: 4702.924800 (15.40%)
+

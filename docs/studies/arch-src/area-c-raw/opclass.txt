@@ -1,0 +1,106 @@
+images 29 (11925 words), core programs 1098 words
+fmt class                      jsc images   core  flag
+-   NOP                          0      0      0  NEITHER
+R   ALU ADD r                   73     12      0  jsc only
+I   ALU ADD imm                118     20     22  
+R   ALU ADDC r                  11      5      0  jsc only
+I   ALU ADDC imm                 3      3      0  jsc only
+R   ALU SUB r                   57     14      2  
+I   ALU SUB imm                101     18      4  
+R   ALU SUBC r                  44      5      0  jsc only
+I   ALU SUBC imm                16      4      0  jsc only
+R   ALU AND r                   25      9      8  
+I   ALU AND imm                156     22      6  
+R   ALU OR r                   101     15     11  
+I   ALU OR imm                 166     15      8  
+R   ALU XOR r                  162     14      0  jsc only
+I   ALU XOR imm                 96     16     15  
+R   ALU ANDN r                   0      0      0  NEITHER
+I   ALU ANDN imm                 0      0      0  NEITHER
+R   ALU SHL r                   32      4      0  jsc only
+I   ALU SHL imm                158     13     16  
+R   ALU SHR r                    5      2      0  jsc only
+I   ALU SHR imm                340     21     21  
+R   ALU SAR r                    0      0      0  NEITHER
+I   ALU SAR imm                  4      3      0  jsc only
+R   ALU CMP r                  119     21     12  
+I   ALU CMP imm                250     23     12  
+R   ALU CMPC r                   3      2      0  jsc only
+I   ALU CMPC imm                18      6      0  jsc only
+R   ALU TST r                    0      0      0  NEITHER
+I   ALU TST imm                  2      2      0  jsc only
+R   ALU MOV r                   76     16      1  
+I   ALU MOV imm                  0      0      0  NEITHER
+R   ALU SEL                    215     21      0  jsc only
+R   ALU SET                     75     17     14  
+R   ALU EXT                    363     24     26  
+R   ALU INS                    175     19      0  jsc only
+R   ALU BREV                    88     10      0  jsc only
+R   ALU PAR r                   24      6      2  
+I   ALU PAR imm                  0      0      0  NEITHER
+I   LDI                       1235     28    130  
+R   CRC                        235      9      6  
+R   CRC wide                    52      2      0  jsc only
+M   LD                         812     27    102  
+M   ST                         649     23     81  
+M   LDX                         28      4      2  
+M   STX                          0      0      2  core only
+M   PUSH                       143     24     15  
+M   PUSH pair                    1      1      0  jsc only
+M   POP                         61     16     12  
+M   POP pair                     0      0      0  NEITHER
+M   POP nowait                  31     11      0  jsc only
+M   POP pair nowait              0      0      0  NEITHER
+M   CHK                          0      0      0  NEITHER
+P   OUT tx                     331     20     32  
+P   OUT rx                     246     25     24  
+P   OUT seg                    141      7     20  
+P   OUT n=reg                   22      5      0  jsc only
+P   AT                           3      3     12  
+P   IN                          79     17      7  
+P   IN msb                     227     11     19  
+P   IN raw                       1      1      0  jsc only
+P   IN n=reg                     2      1      0  jsc only
+P   DRV low                     72     13     18  
+P   DRV high                    27     11      1  
+P   DRV rel                     67     10     31  
+P   PCFG mode r                  0      0      0  NEITHER
+P   PCFG mode imm              187     28     16  
+P   PCFG a r                    47      9      2  
+P   PCFG a imm                 121     20     14  
+P   PCFG b r                    47      9      2  
+P   PCFG b imm                 121     20     10  
+P   PCFG ext r                 168     22      1  
+P   PCFG ext imm                78     11      6  
+P   PCFG cond r                 28      3      0  jsc only
+P   PCFG cond imm              206     17     16  
+P   PSTAT                        0      0      8  core only
+P   PSTAT cond                   0      0      0  NEITHER
+P   PABORT                     245     27     19  
+P   CIN                          4      2      5  
+P   CIN cnt                      2      2      0  jsc only
+P   OUTC                         0      0      0  NEITHER
+P   INC                          0      0      0  NEITHER
+R   TIME                        20      4      0  jsc only
+R   SETT                         7      3     12  
+R   ADDT T r                    22      8      0  jsc only
+I   ADDT T imm                  44     12      0  jsc only
+R   ADDT now r                  17      8      0  jsc only
+I   ADDT now imm               123     18     46  
+P   RDP                         35     11      1  
+R   EVT                         60     15      8  
+B   B always                     0      0      0  NEITHER
+B   B cc                       190     23     10  
+B   BEQI                       342     27     33  
+B   BNEI                       350     27     42  
+B   BLTUI                       62      9      0  jsc only
+B   DBNZ                        57     15      0  jsc only
+B   JMP                        576     29     63  
+B   CALL                       482     19      0  jsc only
+B   RET                        118     19      0  jsc only
+B   DONE                        93     27      5  
+B   FAIL                        92     15      9  
+W   WAIT 1src                  229     26     27  
+W   WAIT 2src                   62     15     25  
+W   ON                         110     15     24  
+W   OFF                         39      6      0  jsc only
