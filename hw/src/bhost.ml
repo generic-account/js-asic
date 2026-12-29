@@ -514,12 +514,10 @@ type step = Check_id | Ops of op list | Poll_done of int | Idle of int | Calls |
 let run_alone ~tid ~pc = [ Ops (start_ops ~tid ~pc @ go_ops (Array.make 8 tid)); Poll_done tid; Ops (go_ops (Array.make 8 (-1))); Idle 16 ]
 
 (* [started]: the threads started before go, (tid, transaction), in start
-   order; [first] false: no first starts (the entries as started) *)
-let bringup ?(first = true) img ~started =
+   order *)
+let bringup img ~started =
   let boot = match img.boot with None -> [] | Some pc -> run_alone ~tid:0 ~pc @ [ Ops (unboot_ops ~pc) ] in
   let firsts =
-    if not first then []
-    else
       List.concat_map
         (fun (tid, tr) ->
           match List.find_opt (fun th -> th.tid = tid) img.threads with
@@ -533,9 +531,7 @@ let bringup ?(first = true) img ~started =
   [ Check_id; Ops (load_ops img) ] @ boot @ [ Calls ] @ firsts @ [ Go (clear_conds_ops @ go_ops img.slot_table) ]
 
 (* section 2, ready: the largest [ready] of the threads started before go *)
-let ready ?(first = true) img ~started =
-  if not first then 0
-  else
+let ready img ~started =
     List.fold_left
       (fun acc (tid, tr) ->
         match List.find_opt (fun th -> th.tid = tid) img.threads with

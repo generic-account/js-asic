@@ -12,7 +12,7 @@
    Program i of seed s is Random.State.make [| s; i |]: deterministic per
    (seed, index). FUZZ_OUT=dir (default _build/fuzz-dsl): per mismatch
    s<seed>_<i>.orig.ml, .min.ml, .div (and both traces of the minimal
-   program); summary.txt. Run with BARREL_VARIANT=C (make fuzz-dsl). *)
+   program); summary.txt. Run with make fuzz-dsl. *)
 open Fuzz_dsl_lib
 module EI = E2e.Interp
 open Runner

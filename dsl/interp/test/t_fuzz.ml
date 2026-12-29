@@ -145,6 +145,16 @@ module P = struct
   let%transaction f3_recv = [ wait (falls i) ~timeout:(cycles 5000) ~else_:[ fail 2 ]; receive r40l [ reserved gnd; stream outb ~words:(of_int ~width:8 3); field h1 ]; push log (zero 15 @: h1) ]
   let%process s_sender = [ s1_send; s3_send; f3_send ]
   let%process s_receiver = [ s1_recv; s3_recv; f3_recv ]
+
+  (* r4-fuzz3 F1 (s11_140, s12_74): a skip in a Manchester send *)
+  let m20 = line ~tx:o ~coding:Manchester (Timing.period (cycles 20))
+  let%transaction manch_skip = [ send m20 [ skip (of_int ~width:8 1); field d4 ] ]
+  let%process manch_skipper = [ manch_skip ]
+
+  (* r4-fuzz3 F4 (s11_270): an ~on that holds as its machine starts *)
+  type st = S0
+  let%transaction on_at_start = [ machine ~on:[ (has_data inq, S0) ] S0 (function S0 -> [ push log (of_int ~width:16 1) ]) ]
+  let%process on_starter = [ on_at_start ]
 end
 
 (* an SPI controller, mode 0, SCK period 20: three bytes out *)
@@ -394,8 +404,33 @@ let fz_stream_bit () =
       check_eq (rx ^ ": the bit after") show_ints [ 0 ] (drain c ri "log"))
     [ ("s1_send", "s1_recv", [ 0x10 ]); ("s3_send", "s3_recv", [ 0x10; 0x22; 0x33 ]); ("f3_send", "f3_recv", [ 0x10; 0x22; 0x33 ]) ]
 
+(* r4-fuzz3 F1: the skip's bit at the idle level (high) from 1, then d4 =
+   0 from 21, each 0 high then low (10 each): low at 31, 51, 71, 91, high
+   between, the idle from 101. The RTL sent the released word as a
+   Manchester RX word (tport waits for edges): one change, then nothing *)
+let fz_manch_skip () =
+  print_endline "fuzz F1: a skip in a Manchester send";
+  one_tx "mskip" P.manch_skipper "manch_skip" ~setup:(fun w -> w "d4" (bits 4 0)) 300
+    [ (31, false); (41, true); (51, false); (61, true); (71, false); (81, true); (91, false); (101, true) ]
+
+(* r4-fuzz3 F4: inq holds a word as the machine starts: the ~on acts at
+   once (before S0's push), S0 runs once: one push. The reference ran the
+   push first (an untimed step ends before a cut), then the cut, then S0
+   again: two; the RTL's ON jumps at the next fetch *)
+let fz_on_start () =
+  print_endline "fuzz F4: an ~on that holds as its machine starts";
+  let pa = barrel_program "onstart" [ place P.on_starter [] ] in
+  let bn = bench [ pa ] [] in
+  let c = chip bn 0 in
+  let inst = (List.hd pa.instances).i_name in
+  check "pushed" (I.push c inst "inq" (bits 16 8));
+  I.start c inst "on_at_start";
+  run bn 200;
+  check_eq "onstart: done" show_status I.Done (I.status c inst);
+  check_eq "onstart: log" show_ints [ 1 ] (drain c inst "log")
+
 let tests =
   [ ("flag_fuzz_hold", fz_hold); ("fuzz_rx1", fz_rx1); ("fuzz_chars_msb", fz_chars_msb); ("fuzz_chars_nrzi", fz_chars_nrzi); ("fuzz_bits_msb", fz_bits_msb);
     ("fuzz_nrzi_bits", fz_nrzi_bits); ("fuzz_crc_const", fz_crc_const); ("fuzz_neg_edge", fz_neg_edge); ("tt_spi", tt_spi);
     ("fuzz_nrzi_grid", fz_nrzi_grid); ("fuzz_nrzi_stuffed", fz_nrzi_stuffed); ("fuzz_rx_stop", fz_rx_stop); ("flag_fuzz_clocked_hold", fz_clocked_hold);
-    ("fuzz_has_data", fz_has_data); ("fuzz_rx_bits", fz_rx_bits); ("fuzz_stream_bit", fz_stream_bit) ]
+    ("fuzz_has_data", fz_has_data); ("fuzz_rx_bits", fz_rx_bits); ("fuzz_stream_bit", fz_stream_bit); ("fuzz_manch_skip", fz_manch_skip); ("fuzz_on_start", fz_on_start) ]

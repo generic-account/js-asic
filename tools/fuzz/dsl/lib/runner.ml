@@ -79,7 +79,10 @@ let run ?(trace_dir : string option) name (p : Ast.prog) =
                   (fun ch ->
                     if uses_reg p pc ch then
                       let rec drain () = match EI.pop c pc.pname ch with Some _ -> drain () | None -> () in
-                      drain ())
+                      (* r4-fuzz3 (s12_186): a channel named only in
+                         steps the build dropped (an unreachable state)
+                         has no FIFO on either side *)
+                      try drain () with Invalid_argument m when String.starts_with ~prefix:"no FIFO" m -> ())
                   [ "out"; "rout"; "rin" ])
               p.procs;
             let v, d = EI.result c in

@@ -153,6 +153,24 @@ let cases =
       "Nrzi: stuffed ~after:3 [field ~bits:6 a], drive o1 high, hold 1: o1 rises at 161 (the frame's end); the RTL at -122 (s11_193)",
       { (single ~period:20 [ Send ("l0", [ Stuffed { after = 3; selse = None; sover = [ Field ("a", Some 6) ] } ]); Drive ("o1", Hi); Hold 1 ]) with
         lines = [ { (l0 ~period:20 ()) with coding = `Nrzi } ] } );
+    (* r4-fuzz3-tx: F5 and F6 with one cause each (fuzz.md) *)
+    ( "f5_readback_lag",
+      "F5 with q = 0xffff: io low at 322 (the parity, after 16 released bits); the RTL lags 13 cycles after the hold, its readback of bit 15 sees the reference's low on the shared wire: mis, FAIL 1",
+      { procs = [ { pname = "pa"; body = [ Hold 1; Send ("l3", [ Monitored ([ Crc { cw = 1; poly = 1; init = 0; ok = None; over = [ Field ("q", None) ] }; Reserved (K (2, 0)); Skip 3 ], [ Fail 1 ]) ]) ] } ];
+        lines = [ { (l0 ~period:20 ()) with lname = "l3"; tx = Some "io"; rx = Some "io" } ]; host = { writes = [ ("p", 0); ("q", 0xffff) ]; pushes = [] } } );
+    ( "f5_period40",
+      "F5 at period 40 (control): the same 13-cycle lag, the reads 20 cycles before the reference's next change; PASS",
+      { procs = [ { pname = "pa"; body = [ Hold 1; Send ("l3", [ Monitored ([ Crc { cw = 1; poly = 1; init = 0; ok = None; over = [ Field ("q", None) ] }; Reserved (K (2, 0)); Skip 3 ], [ Fail 1 ]) ]) ] } ];
+        lines = [ { (l0 ~period:40 ()) with lname = "l3"; tx = Some "io"; rx = Some "io" } ]; host = { writes = [ ("p", 0); ("q", 0xe3f0) ]; pushes = [] } } );
+    ( "f6_skip_keeps_drive",
+      "open drain, Lsb: drive io low, send [skip 2; 2'b00]: io low from 2 to 82 (the skip leaves the drive's low); the RTL releases it for the skip (12 to 52)",
+      { (single [ Drive ("io", Lo); Send ("l3", [ Skip 2; Reserved (K (2, 0)) ]) ]) with lines = [ { (l0 ~lsb:true ~period:20 ()) with lname = "l3"; tx = Some "io"; rx = Some "io" } ] } );
+    ( "f6_rest_control",
+      "F6 then a hold of 100 (control): io released at 133, the transaction's end (the interpreter's rest, F8); the RTL at 12, a gap the comparator does not time; PASS",
+      { (single [ Drive ("io", Lo); Send ("l3", [ Skip 2 ]); Hold 100 ]) with lines = [ { (l0 ~lsb:true ~period:20 ()) with lname = "l3"; tx = Some "io"; rx = Some "io" } ] } );
+    ( "f6_drive_then_send",
+      "open drain, Lsb: drive io low, send [2'b00; skip 2; 2'b00]: low 2-42 and 82-122; the RTL's first bit 11 cycles after the DRV (3 PCFGs between), low 1-52",
+      { (single [ Drive ("io", Lo); Send ("l3", [ Reserved (K (2, 0)); Skip 2; Reserved (K (2, 0)) ]) ]) with lines = [ { (l0 ~lsb:true ~period:20 ()) with lname = "l3"; tx = Some "io"; rx = Some "io" } ] } );
     ( "f11_drive_after_send_wait",
       "Lsb, Nrzi, period 64: wait ~timeout:1 (~: is io high), send r, skip 1, drive io low: io low at 1061; the RTL 65 later (s11_295)",
       { (single ~lsb:true ~period:64 [ Wait (Not (Is ("io", true)), Some (1, [])); Send ("l0", [ Field ("r", None); Skip 1 ]); Branch (K (1, 0), [ Hold 1 ], []); Drive ("io", Lo); Hold 1;
