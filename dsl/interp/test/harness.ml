@@ -5,7 +5,7 @@
    net's edges: (cycle, level) where the level differs from the cycle
    before. *)
 open Protodsl
-open Protointerp
+open Dut
 module I = Interp
 
 type bench = {

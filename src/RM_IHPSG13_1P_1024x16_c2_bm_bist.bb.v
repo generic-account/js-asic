@@ -1,6 +1,6 @@
 // Blackbox of the IHP SRAM macro (ports as in the PDK's
 // libs.ref/sg13cmos5l_sram/verilog/RM_IHPSG13_1P_1024x16_c2_bm_bist.v).
-// LibreLane's MACROS "vh" view for the barrel chip (src/config_barrel.json):
+// LibreLane's MACROS "vh" view for the barrel chip (src/config.json):
 // synthesis and lint read this instead of the PDK model, whose specify
 // block Yosys cannot parse.
 (* blackbox *)

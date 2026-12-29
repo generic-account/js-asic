@@ -1,0 +1,16 @@
+; Every protocol board as one library: the protocol files of dsl/examples
+; and dsl/fanout (copied in by glob: those directories hold the files, this
+; library is their one build), and all_boards.ml, the one list of boards by
+; name. Unwrapped, so a board is Uart, Can_fd, ... as in the files. Add a
+; protocol: its file in dsl/fanout and a line in all_boards.ml.
+(copy_files# ../examples/*.ml)
+(copy_files# ../fanout/*.ml)
+
+(library
+ (name protoboards)
+ (wrapped false)
+ (modules :standard \ check)
+ (flags (:standard -w -32))
+ (libraries protodsl)
+ (preprocess
+  (pps ppx_proto)))

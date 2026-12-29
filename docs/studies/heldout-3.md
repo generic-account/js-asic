@@ -126,3 +126,32 @@ None. No protocol needed a new op.
 - the SWIM entry sequence.
 
 The results files say which.
+
+## Fixes (r4-h3fix, variant C)
+
+e2e on the 16 benches (h3 runs, pass/fail/skip over all board runs): 5/43/3 at
+dsl-v4 81a5132, 16/32/3 after. Board make rev (check image e2e): e2e 10/40/23
+before, 10/39/24 after; test-local 31/55 before, 34/58 after.
+
+- After a send, the steps start after its last bit's read (proto.mli End), but
+  the thread went on once the last item was queued. Now a wait (PCFG p, x_none)
+  for the send's port comes before a fresh transfer or drive on another port,
+  and before a wait. This holds across branches and machine states: a state
+  starts with the sends of a path into it open. SNES (2/2 pass), MIDI
+  realtime byte (2/2), uart_flow (1 → 9 of 17). Cost: usb_ls 1023 → 1033 words,
+  over the SRAM (its e2e failed before too). Regressions: t_paths after_send,
+  wait_after; test_barrel after_send.
+- A hold after a send on a constant period line waits for the port's idle,
+  then holds the rest (tamagawa's DE). Regression: hold_send.
+- A receive that continues an our-clock send's grid runs on the send's port
+  (rx through a net), so it queues behind the send (EnDat's answer).
+  Regression: oc_answer.
+- The checker's words problem over the SRAM uses the compiled count when
+  the compiler is linked (Proto.Barrel.compiled_words; RDM 2136 estimated, 957
+  compiled).
+- CRSF passes at E2E_MAX_CYCLES 500000 (the probe's cap was short).
+- Still failing, speed or hardware bound: tamagawa and EnDat overruns (gap 1),
+  TDM (wake to armed ~13 cycles against a 10-cycle half bit), USB PD source
+  (software BMC), S.BUS2 (tport takes no item behind a running 1-bit repeating
+  RX word), uart_flow RTS (has_room ~words:4 compiles as "not full": needs a
+  FIFO threshold).

@@ -158,7 +158,7 @@ let phys_of e (p : Ir.pin) =
   | _ -> ( try Hashtbl.find e.phys p.pin_id with Not_found -> invalid_arg ("pin not placed: " ^ p.pin_name))
 
 let now e = e.chip.now
-let seen_at e p c = wire e.chip (phys_of e p) (c - Chip.latency_in)
+let seen_at e p c = wire e.chip (phys_of e p) (c - Limits.latency_in)
 let seen e p = seen_at e p (now e)
 
 (* ---------------- Values ---------------- *)
@@ -181,35 +181,21 @@ let fifo e (ch : Ir.channel) =
 
 let to_int e_val = B.to_int e_val
 
+(* An expression's value: Ir_eval's (the one definition, shared with
+   verif/lib/irsem.ml) over Bits; the leaves are this machine's. *)
+module Ev = Protodsl.Ir_eval.Make (B)
+
 let rec eval e (x : Ir.expr) : B.t =
+  try Ev.eval ~leaf:(leaf e) x with Protodsl.Ir_eval.Unsupported m -> unsupported "%s" m
+
+and leaf e (x : Ir.expr) : B.t =
   match x.e with
   | Reg (_, _, id) -> get_reg e id x.width
-  | Const s -> B.of_bit_string s
-  | Op ("&:", [ a; b ]) -> B.( &: ) (eval e a) (eval e b)
-  | Op ("|:", [ a; b ]) -> B.( |: ) (eval e a) (eval e b)
-  | Op ("^:", [ a; b ]) -> B.( ^: ) (eval e a) (eval e b)
-  | Op ("~:", [ a ]) -> B.( ~: ) (eval e a)
-  | Op ("+:", [ a; b ]) -> B.( +: ) (eval e a) (eval e b)
-  | Op ("-:", [ a; b ]) -> B.( -: ) (eval e a) (eval e b)
-  | Op ("==:", [ a; b ]) -> B.( ==: ) (eval e a) (eval e b)
-  | Op ("<:", [ a; b ]) -> B.( <: ) (eval e a) (eval e b)
-  | Op (op, _) -> unsupported "operator %s" op
-  | Mux (s, l) ->
-      let n = List.length l in
-      let s = eval e s in
-      let i = if B.width s > 30 then n - 1 else min (to_int s) (n - 1) in
-      eval e (List.nth l i)
-  | Select (a, hi, lo) -> B.select (eval e a) hi lo
-  | Concat l -> B.concat_msb (List.map (eval e) l)
-  | Shift (by, l) ->
-      let k = eval e by in
-      let k = if B.width k > 30 then max_int else to_int k in
-      if k < List.length l then eval e (List.nth l k) else B.zero x.width
   | Is (p, lv) -> B.of_bool (seen e p = (lv = High))
   | Rises p -> B.of_bool (seen e p && not (seen_at e p (now e - 1)))
   | Falls p -> B.of_bool ((not (seen e p)) && seen_at e p (now e - 1))
   | Stable _ -> (
-      match List.find_opt (fun s -> s.sx = x) e.stables with
+      match List.find_opt (fun s -> s.sx == x || s.sx = x) e.stables with
       | Some s -> B.of_bool (s.cnt >= max s.sl 1)
       | None -> B.gnd)
   | Has_data (ch, w) ->
@@ -218,25 +204,11 @@ let rec eval e (x : Ir.expr) : B.t =
   | Has_room (ch, w) ->
       let f = fifo e ch in
       B.of_bool (f.ch.chan_depth - Queue.length f.q >= to_int (eval e w))
+  | _ -> eval e x
 
-(* A 1-bit condition, without building Bits for the common cases (watched
-   conditions are worked out every cycle); the same value as [eval]. *)
-let rec cond e (c : Ir.expr) =
-  match c.e with
-  | Is (p, lv) -> seen e p = (lv = High)
-  | Rises p -> seen e p && not (seen_at e p (now e - 1))
-  | Falls p -> (not (seen e p)) && seen_at e p (now e - 1)
-  | Op ("&:", [ a; b ]) when c.width = 1 -> cond e a && cond e b
-  | Op ("|:", [ a; b ]) when c.width = 1 -> cond e a || cond e b
-  | Op ("^:", [ a; b ]) when c.width = 1 -> cond e a <> cond e b
-  | Op ("~:", [ a ]) when c.width = 1 -> not (cond e a)
-  | Reg (_, _, id) when c.width = 1 -> ( match Hashtbl.find_opt e.regs id with Some v -> bool_of v | None -> false)
-  | Stable _ -> (
-      match List.find_opt (fun s -> s.sx == c) e.stables with
-      | Some s -> s.cnt >= max s.sl 1
-      | None -> bool_of (eval e c))
-  | Has_data (ch, { e = Const s; _ }) -> Queue.length (fifo e ch).q >= B.to_int (B.of_bit_string s)
-  | _ -> bool_of (eval e c)
+(* A 1-bit condition: [eval]'s value (watched conditions are worked out
+   every cycle; Ir_eval is the one definition, so no fast path of its own). *)
+let cond e (c : Ir.expr) = bool_of (eval e c)
 
 (* Store into a var, a result or a concatenation of them (MSB first). *)
 let rec write_dst e (d : Ir.expr) v =
@@ -658,7 +630,7 @@ let manchester_read xf =
 
 let period_bit xf ~send ~read ~start =
   let g = xf.g and e = xf.e in
-  let off = if xf.is_send then Chip.latency_in + Chip.latency_out else 0 in
+  let off = if xf.is_send then Limits.latency_in + Limits.latency_out else 0 in
   if xf.line.coding = Manchester && send = None && read then manchester_read xf else
   let reader_start = start && send = None in
   let c_seen =
@@ -761,7 +733,7 @@ let clocked_bit xf ~send ~read =
         (* our edge is read where the wire sees it; one someone else made
            early is seen already *)
         g.next <- f2 + xf.p_sample;
-        if read && not early then wait_until xf (f2 + Chip.latency_out + Chip.latency_in));
+        if read && not early then wait_until xf (f2 + Limits.latency_out + Limits.latency_in));
       let v = if read then seen_rx xf else Option.value send ~default:false in
       finish_bit xf ~drove:true;
       v
@@ -863,7 +835,7 @@ let pulses_bit xf ~send ~read =
                 schedule c [ (l, d) ];
                 Option.iter (fun tx -> e.sched <- (c + cycles e ~floor:1 d, tx, xf.line.idle) :: e.sched) xf.line.tx
             | [] -> ()));
-        let r = if read then c + rd + Chip.latency_in + Chip.latency_out else c + rd in
+        let r = if read then c + rd + Limits.latency_in + Limits.latency_out else c + rd in
         wait_until xf r;
         let v = if read then seen_rx xf else Option.value send ~default:false in
         g.next <- c + symbol_len e (symbol v);
@@ -1249,7 +1221,7 @@ let line_lengths e (l : Ir.line) =
       let s =
         match sample with
         | Some s -> cycles e s
-        | None -> if l.coding = Manchester then p * 3 / 4 else p / 2
+        | None -> Ir.read_point l.coding p
       in
       (p, s)
   | Clocked { sample; t_low; t_high; _ } ->
@@ -1499,7 +1471,7 @@ and transfer e ~send (l : Ir.line) hunt frame n =
         let due =
           match l.timing with
           | Period _ ->
-              let off = if send then Chip.latency_in + Chip.latency_out else 0 in
+              let off = if send then Limits.latency_in + Limits.latency_out else 0 in
               let c = g.next - off in
               fun t -> t >= c
           | Pulses _ ->

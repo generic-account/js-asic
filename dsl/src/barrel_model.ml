@@ -6,12 +6,11 @@
 
    The machine (docs/barrel-rtl.md, hw/src/tport.ml section 3):
    - 8 threads share a 4-stage pipeline through an 8-entry slot table,
-     with the issue rule of BARREL_VARIANT (A, the default: the
-     interlock; B: a scoreboard; C: B with forwarding; [separation]
-     below). The compiler applies the rule op by op to its code; this
-     model has op counts only and costs each op at the rule's worst
-     separation ([issue_gap]: A one op every max 4 (ceil (8 / k)) cycles
-     at k slots, B and C every 3 rounded up to the slots). An op's effect
+     with the issue rule of the RTL (a scoreboard with forwarding:
+     [separation] below; the round-3 variant C, the only one since round
+     4). The compiler applies the rule op by op to its code; this model
+     has op counts only and costs each op at the rule's worst separation
+     ([issue_gap]: every 3 cycles rounded up to the slots). An op's effect
      reaches its port [pipe] = 4 cycles after it issues.
    - One timed port per pin. Its shift register holds the current item
      (a word of 1..16 bits, or a segment) and one item ahead. An item
@@ -23,9 +22,6 @@
      new size is a new item, queued 2 cycles before its first bit. Late, a
      port only sets a flag (under, over); the build makes that an error,
      except on a line we clock ourselves: there the clock waits (a pause).
-   - The ISA study (bisa.ml section 2; compile/barrel_time.ml) assumed
-     instead 32-bit bit FIFOs each way. [study] uses those FIFOs with
-     the selected issue variant for comparison with the compiler.
 
    Costs: the ops a program issues per port word, worked out from the IR
    with the lowering's table (docs/studies/barrel-isa-ab.md section 5): a
@@ -45,15 +41,6 @@ let sum f l = List.fold_left (fun s x -> s + f x) 0 l
 
 (* ---------------- The machine ---------------- *)
 
-type port = Tport | Fifo of int (* the study's bit FIFOs, this many bits *)
-type variant = A | B | C
-let variant = match Sys.getenv_opt "BARREL_VARIANT" with
-  | None | Some "A" -> A | Some "B" -> B | Some "C" -> C
-  | _ -> invalid_arg "BARREL_VARIANT must be A, B or C"
-
-type model = { port : port; variant : variant }
-let real = { port = Tport; variant }
-let study = { port = Fifo 32; variant }
 
 (* The issue rule (hw/src/barrel.ml's Hz; docs/barrel-rtl.md "Slots and
    hazards"), shared with the compiler's timing (compile/barrel_time.ml),
@@ -73,46 +60,40 @@ let plain = { reads = 0; writes = 0; late = false; port_op = false; port_user = 
 let any = { reads = 0xFF; writes = 0xFF; late = true; port_op = true; port_user = true; control = true }
 
 (* the fewest cycles from the issue of op [j] to that of a later op [i]
-   of the same thread (A: the interlock; B/C: the D-stage check) *)
-let separation variant (j : facts) (i : facts) =
-  match variant with
-  | A -> 4
-  | B | C ->
-      let raw = j.writes land i.reads <> 0 in
-      List.fold_left max 1
-        [ (if j.control then 3 else 1);
-          (if not raw then 1 else match variant with C when not j.late -> 1 | C -> 2 | _ -> 3);
-          (if j.port_op && i.port_user then 2 else 1) ]
+   of the same thread (the D-stage check) *)
+let separation (j : facts) (i : facts) =
+  let raw = j.writes land i.reads <> 0 in
+  List.fold_left max 1
+    [ (if j.control then 3 else 1);
+      (if not raw then 1 else if j.late then 2 else 1);
+      (if j.port_op && i.port_user then 2 else 1) ]
 
 (* the worst separation after any op *)
-let worst_separation variant = separation variant any any
+let worst_separation = separation any any
 
 (* A thread with k slots is counted at its evenly spaced part: the
    largest power of two m <= k, one slot every 8 / m cycles (H6: k = 3
    slots can't be evenly spaced in 8, and its worst gap is not 8/3; the
    rest of its slots only make it earlier). The image's slot table
    (compile/barrel_image.ml) gives every thread m entries exactly 8 / m
-   apart, so this is a bound of the real table: exact for k = 1, 2, 4, 8.
-   A issues at most every 4 cycles. *)
+   apart, so this is a bound of the real table: exact for k = 1, 2, 4, 8. *)
 let even_slots k =
   if k < 1 || k > 8 then invalid_arg "slot count";
   if k >= 8 then 8 else if k >= 4 then 4 else if k >= 2 then 2 else 1
 
-let slot_gap variant k =
-  let g = 8 / even_slots k in
-  match variant with A -> max 4 g | B | C -> g
+let slot_gap k = 8 / even_slots k
 
 (* The issue cycles of a thread's ops, one after the other: each at its
    thread's first slot (every [g] cycles from [base]) at or after the
    previous op's + 1 and every older op's + its separation. Starts as if
    an op had issued at 0. *)
-type issue = { rule : variant; g : int; mutable base : int; mutable last : (int * facts) list (* newest first *) }
+type issue = { g : int; mutable base : int; mutable last : (int * facts) list (* newest first *) }
 
-let issue_start variant k = { rule = variant; g = slot_gap variant k; base = 0; last = [ (0, plain) ] }
+let issue_start k = { g = slot_gap k; base = 0; last = [ (0, plain) ] }
 let issue_now st = match st.last with (t, _) :: _ -> t | [] -> 0
 
 let issue st f =
-  let lower = List.fold_left (fun m (t, j) -> max m (t + separation st.rule j f)) (issue_now st + 1) st.last in
+  let lower = List.fold_left (fun m (t, j) -> max m (t + separation j f)) (issue_now st + 1) st.last in
   let t = st.base + ((lower - st.base + st.g - 1) / st.g * st.g) in
   st.last <- (t, f) :: (match st.last with a :: b :: _ -> [ a; b ] | l -> l);
   t
@@ -127,21 +108,21 @@ let issue_wait st t =
   | _ -> ()
 
 (* the cycles a pass of a loop body takes in steady state *)
-let pass_cycles variant k body =
+let pass_cycles k body =
   if body = [] then 0
   else
-    let st = issue_start variant k in
+    let st = issue_start k in
     List.iter (fun f -> ignore (issue st f)) body;
     let t1 = issue_now st in
     List.iter (fun f -> ignore (issue st f)) body;
     issue_now st - t1
 
 (* The checker has op counts, not ops: each op is costed at the worst
-   separation (A 4, B and C 3), rounded up to the thread's slots: an upper
-   bound of the rule for any code. *)
-let issue_gap variant k =
-  let g = slot_gap variant k in
-  let w = worst_separation variant in
+   separation (3), rounded up to the thread's slots: an upper bound of the
+   rule for any code. *)
+let issue_gap k =
+  let g = slot_gap k in
+  let w = worst_separation in
   (w + g - 1) / g * g
 
 let pipe = 4
@@ -170,15 +151,15 @@ let in_ticks u c = max 1 ((c + (u / 2)) / u)
 (* a phase of c cycles on a port at the tick for [phases]: what it lasts *)
 let phase_cycles phases c = match tick_for phases with Some (_, u) -> u * in_ticks u c | None -> c
 let sync = 3 (* an IN's data is seen this long after the bit's read: the compiler's figure *)
-let fifo_start = 16 (* study: a send starts once its FIFO holds this many bits *)
-let gap m k = issue_gap m.variant k
+let fifo_start = 16 (* a send's first item: held until this many bits are queued (or the last) *)
+let gap k = issue_gap k
 
 (* the fewest slots at which a thread issues as fast as at 8: more do
-   not help (A 2, B and C 3) *)
+   not help (8: the worst separation, 3, rounds up to 4 at fewer) *)
 let best_slots =
-  let rec first k = if issue_gap variant k = issue_gap variant 8 then k else first (k + 1) in
+  let rec first k = if issue_gap k = issue_gap 8 then k else first (k + 1) in
   first 1
-let top_gap m = gap m 8
+let top_gap = gap 8
 
 (* ---------------- Ops ---------------- *)
 
@@ -1166,7 +1147,7 @@ let line_mode (l : line) =
   match l.timing with
   | Period { bit; sample; _ } ->
       let p = tmin bit in
-      let s = match sample with Some s -> Option.value (tmin s) ~default:0 | None -> ( match p with Some p -> if l.coding = Manchester then 3 * p / 4 else p / 2 | None -> 0) in
+      let s = match sample with Some s -> Option.value (tmin s) ~default:0 | None -> ( match p with Some p -> Ir.read_point l.coding p | None -> 0) in
       let const = (match bit with Cycles _ -> true | _ -> false) && match sample with Some (Cycles_of _) -> false | _ -> true in
       (match p with
       | Some p when const ->
@@ -1418,6 +1399,19 @@ let no_held (line : line) (its : node list) =
   | _ -> plain its
 (* /r3-a *)
 
+(* r4-h3fix: a fresh transfer on another port, or a drive of another
+   pin, right after a send waits for the send's end (one PCFG; once per
+   send, barrel_lower wait_send_end): its op, counted here *)
+let send_waited : xfer option ref = ref None
+
+let after_send st jport =
+  match st.last with
+  | Some (_, x0) when (not x0.recv) && x0.jport >= 0 && x0.jport <> jport && not (match !send_waited with Some x -> x == x0 | None -> false) ->
+      send_waited := Some x0;
+      1
+  | _ -> 0
+(* /r4-h3fix *)
+
 let transfer st (line : line) ~recv (hunt : hunt option) (its : node list) =
   (* a port phase must fit 4095 counts of the coarsest tick (256 cycles) *)
   let consts = List.filter_map (function Cycles n -> Some n | Cycles_of _ -> None) (timing_times line.timing) in
@@ -1447,6 +1441,9 @@ let transfer st (line : line) ~recv (hunt : hunt option) (its : node list) =
         let rt = if known && List.mem (jport, key) st.pinned_rt then [] else rt in
         (* /r3-a *)
         let setup = 1 + (if known then 0 else 5) + (if clocked then 5 else 0) + (5 * List.length rt) in
+        (* r4-h3fix: after a send on another port, a wait for its end (barrel_lower wait_send_end) *)
+        let setup = let w = after_send st jport in st.words <- st.words + w; setup + w in
+        (* /r4-h3fix *)
         let x =
           { x_name = st.name; x_line = line; mode; p; sample; recv; segs; trace = []; flush = 0; jport; setup; setup_idle = (not known) || rt <> [] || clocked;
             split_first =
@@ -1655,6 +1652,7 @@ and step st (n : node) =
   | Receive (line, h, its) -> transfer st line ~recv:true h its
   | Drive (p, _) ->
       add_port st p;
+      op st (after_send st p.pin_id) (* r4-h3fix *);
       (* r3-a: a DRV: an item of the pin after it waits until it is current *)
       st.pend <- List.map (fun (s, g) -> (s, Jdrv p.pin_id :: g)) st.pend;
       (* /r3-a *)
@@ -1852,76 +1850,6 @@ type verdict = {
   fin : int option * int * int; (* the end of its last bit time, the start of its last item, its last op's issue (the junction check) *)
 }
 
-(* The study machine: compile/barrel_time.ml's simulate, rule for rule. *)
-let sim_fifo cap (x : xfer) (evs : fev list) g =
-  let suffix = ref None in
-  let p = max 1 (Option.value x.p ~default:1) in
-  let t = ref 0 and s0 = ref None and pos = ref 0 and pause = ref 0 and bad = ref None in
-  let slack = ref max_int and tight = ref "" in
-  let note what s = if s < !slack then (slack := s; tight := what) in
-  let start () = match !s0 with Some s -> s | None -> let s = !t + pipe in s0 := Some s; s in
-  if x.recv then s0 := Some pipe;
-  let last = List.length evs - 1 in
-  List.iteri
-    (fun i e ->
-      if !bad = None then (
-        t := !t + (e.fc * g);
-        match e.fk with
-        | Work -> ()
-        | Skip ->
-            suffix := Some (!pos, e.fbits);
-            pos := !pos + e.fbits
-        | Late_read ->
-            let first, bits = Option.get !suffix in
-            let s = Option.get !s0 in
-            suffix := None;
-            if !t > s + ((first + cap) * p) + x.sample then bad := Some "split RX overrun";
-            t := max !t (s + ((first + bits - 1) * p) + x.sample + sync)
-        | (Out | Soft) when !s0 = None && !pos + e.fbits < fifo_start && i < last -> pos := !pos + e.fbits
-        | Out | Soft ->
-            let s = start () in
-            let shifted = if !t < s then 0 else ((!t - s) / p) + 1 in
-            let occ = !pos - shifted in
-            if occ + e.fbits > cap then t := max !t (s + ((!pos + e.fbits - cap) * p));
-            if !pos > 0 then (
-              let due = s + (!pos * p) in
-              let what = Printf.sprintf "word %d (%d bits)" i e.fbits in
-              note what (due - (!t + pipe));
-              if !t + pipe > due then
-                if x.mode = Tours then (
-                  let d = !t + pipe - due in
-                  pause := !pause + d;
-                  s0 := Some (s + d))
-                else bad := Some (Printf.sprintf "%s late by %d cycles" what (!t + pipe - due)));
-            pos := !pos + e.fbits
-        | In ->
-            let s = start () in
-            let first = if x.recv then !pos else max 0 (!pos - e.fbits) in
-            let lst = first + e.fbits - 1 in
-            if x.recv then (
-              let dl = s + ((first + cap) * p) + x.sample in
-              let what = Printf.sprintf "read %d (%d bits)" i e.fbits in
-              note what (dl - !t);
-              if !t > dl then
-                if x.mode = Tours then (
-                  pause := !pause + (!t - dl);
-                  s0 := Some (s + (!t - dl)))
-                else bad := Some (Printf.sprintf "%s overruns by %d cycles" what (!t - dl)));
-            let s = match !s0 with Some s -> s | None -> s in
-            t := max !t (s + (lst * p) + x.sample + sync);
-            if x.recv then pos := !pos + e.fbits
-        | Drv ->
-            let s = start () in
-            let due = s + (!pos * p) in
-            if !pos > 0 then note (Printf.sprintf "pulse bit %d" !pos) (due - (!t + pipe));
-            if !pos > 0 && !t + pipe > due then bad := Some (Printf.sprintf "pulse bit %d late by %d cycles" !pos (!t + pipe - due));
-            t := max !t (s + ((!pos - 1) * p));
-            pos := !pos + e.fbits))
-    evs;
-  match !bad with
-  | Some why -> { ok = false; pause = !pause; why; slack = !slack; tight = !tight; decision = None; fin = (None, 0, 0) }
-  | None -> { ok = true; pause = !pause; why = ""; slack = !slack; tight = !tight; decision = None; fin = (None, 0, 0) }
-
 (* The real port (tport.ml section 3).
    - A send item (a word of up to 16 bits, bits x P cycles; a pulse bit's
      symbol) is written by its op [pipe] after the op issues, once the item
@@ -2069,7 +1997,7 @@ let sim_tport (x : xfer) (evs : fev list) g =
       let fin = (Option.map (fun s -> s + (!pos * p)) !s0, !last_start, !t) in
       { ok = true; pause = !pause; why = ""; slack = !slack; tight = !tight; decision = !decision; fin }
 
-let simulate m x evs g = match m.port with Fifo cap -> sim_fifo cap x evs g | Tport -> sim_tport x evs g
+let simulate x evs g = sim_tport x evs g
 
 type xresult = {
   x : xfer;
@@ -2115,10 +2043,10 @@ let head (x : xfer) g =
    configure it) and its ops to its first item must get that item to the
    port [accept] before x0's end: the latest such lateness, if any is
    late. x0 missing at this gap counts as late. *)
-let late_junction m (x : xfer) g =
+let late_junction (x : xfer) g =
   List.fold_left
     (fun acc ((x0 : xfer), gl) ->
-      let v0 = simulate m x0 (events x0) g in
+      let v0 = simulate x0 (events x0) g in
       let late =
         match (v0.fin, head x g) with
         | _ when not v0.ok -> Some max_int
@@ -2164,11 +2092,11 @@ let late_junction m (x : xfer) g =
       match (late, acc) with Some l, None when l > 0 -> Some l | Some l, Some a when l > a -> Some l | _ -> acc)
     None x.from
 
-let fits m x evs steady k =
-  let g = gap m k in
-  let v = simulate m x evs g in
+let fits x evs steady k =
+  let g = gap k in
+  let v = simulate x evs g in
   let v =
-    match late_junction m x g with
+    match late_junction x g with
     | None -> v
     | Some late ->
         let what = "the first item after the transfer before on its port" in
@@ -2195,16 +2123,16 @@ let slower (x : xfer) p' =
   let scale (y : xfer) = match y.p with Some q -> { y with p = Some (q * p' / p); sample = y.sample * p' / p; segs = List.map (fun s -> s * p' / p) y.segs; from = [] } | None -> y in
   { x with p = Some p'; sample = x.sample * p' / p; segs = List.map (fun s -> s * p' / p) x.segs; from = List.map (fun (y, g) -> (scale y, g)) x.from }
 
-let analyse m (x : xfer) =
+let analyse (x : xfer) =
   let evs = events x in
   let steady = loops (List.rev x.trace) in
-  let rec first k = if k > 8 then None else let ok, _, _ = fits m x evs steady k in if ok then Some k else first (k + 1) in
+  let rec first k = if k > 8 then None else let ok, _, _ = fits x evs steady k in if ok then Some k else first (k + 1) in
   let slots = if x.p = None && evs <> [] then None else first 1 in
-  let _, at_top, bad_loop = fits m x evs steady 8 in
+  let _, at_top, bad_loop = fits x evs steady 8 in
   let max_p =
     match (slots, x.p) with
     | None, Some p ->
-        let ok p' = let o, _, _ = fits m (slower x p') evs steady 8 in o in
+        let ok p' = let o, _, _ = fits (slower x p') evs steady 8 in o in
         let hi = ref (2 * p) in
         while (not (ok !hi)) && !hi < 1 lsl 20 do hi := 2 * !hi done;
         if not (ok !hi) then None
@@ -2342,5 +2270,5 @@ let slots_for ~ops ~room =
   if ops <= 0 then None
   else
     let g = room / ops in
-    let rec first k = if k > 8 then None else if issue_gap variant k <= g then Some k else first (k + 1) in
+    let rec first k = if k > 8 then None else if issue_gap k <= g then Some k else first (k + 1) in
     first 1

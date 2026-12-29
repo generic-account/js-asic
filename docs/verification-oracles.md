@@ -54,10 +54,11 @@ slower (Cyclesim of the whole chip, ~10-20k cycles/s).
 
 **Build** (dune). `verif/oracle/bin` (oracle_main.exe, interpreter) and
 `verif/oracle/bin_rtl` (the same sources, RTL) copy the protocols of
-dsl/examples and dsl/fanout, the board tests of dsl/interp/test
-(`prep_tests.sh`: `open Protointerp` dropped, test_interp.ml's main made
-the list `Test_basic.tests`), and `ocaml/*.ml`; each is compiled with
-`-open` of its tap, whose `Interp` replaces the interpreter's:
+dsl/examples and dsl/fanout, the board tests of dsl/interp/test (the
+same files, unchanged: they `open Dut`, and each bin's `dut.ml` binds
+`Interp` and `Vcd` to its tap; `T_basic.tests` is the list), and
+`ocaml/*.ml`; each is compiled with `-open` of its tap, whose `Interp`
+replaces the interpreter's:
 
 - `tap/interp.ml`: the interpreter, with every host operation (params,
   starts, pushes, pops, reads) and each chip's per-pin wire logged.

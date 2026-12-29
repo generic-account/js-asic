@@ -1,0 +1,4 @@
+(executable
+ (name simgen)
+ (modules simgen)
+ (libraries js_asic hardcaml))

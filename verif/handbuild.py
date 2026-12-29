@@ -2,7 +2,7 @@
 """Build the OCaml pieces the verification pipeline needs without dune
 (dune cannot run inside the job sandbox: it needs socket()). Mimics dune's
 wrapped libraries: module M of library L compiles to L__M, plus an alias
-module L. Output in _hbuild/. Outside a sandbox, use dune instead
+module L. Output in _build/hand/. Outside a sandbox, use dune instead
 (make prove does).
 
   python3 verif/handbuild.py [target ...]   targets: tv spec jsc all
@@ -139,8 +139,10 @@ def executable(name, main_srcs, packages, libs, ppx=None, outname=None):
         run(["ocamlfind", "ocamlopt", "-g", "-w", "-a", "-thread", "-linkpkg"] + pk + incl + pp + cmxas + order + ["-o", exe], cwd=d)
     return exe
 
-EXAMPLES = ["dsl/examples/" + f + ".ml" for f in "glitch uart spi i2c can swd eth10 boards".split()]
-FANOUT = ["dsl/fanout/" + f + ".ml" for f in "biss can_fd cec dali dmx512 dshot hdlc i2s ir_nec jtag lin mdio modbus onewire ps2 qspi sd sent usb_ls wiegand ws2812".split()]
+# every protocol file (dsl/boards/dune's globs)
+# (boards.ml, which places the examples, last: ocamldep does not see inside let%program)
+EXAMPLES = sorted("dsl/examples/" + f for f in os.listdir(os.path.join(ROOT, "dsl/examples")) if f.endswith(".ml") and f not in ("check.ml", "boards.ml")) + ["dsl/examples/boards.ml"]
+FANOUT = sorted("dsl/fanout/" + f for f in os.listdir(os.path.join(ROOT, "dsl/fanout")) if f.endswith(".ml"))
 
 HW_PK = ["hardcaml", "ppx_hardcaml.runtime", "ppx_jane.runtime-lib" if False else "ppx_sexp_conv.runtime-lib", "sexplib0",
          "ppx_compare.runtime-lib", "ppx_hash.runtime-lib", "ppx_enumerate.runtime-lib", "ppx_expect.runtime", "ppx_inline_test.runtime-lib",
@@ -168,7 +170,7 @@ def main(targets):
     proto_ppx = base_libs()
     libs = ["chip_pkg", "js_asic", "protodsl", "jscompile"]
     pk = HW_PK + ["str", "unix"]
-    boards = EXAMPLES + FANOUT + ["compile/bin/all_boards.ml"]
+    boards = EXAMPLES + FANOUT + ["dsl/boards/all_boards.ml"]
     if "jsc" in targets or "all" in targets:
         executable("jsc", boards + ["compile/bin/jsc.ml"], pk, libs, ppx=proto_ppx)
     if "frames" in targets:  # the frame layer alone (frames_main.ml)
@@ -180,7 +182,10 @@ def main(targets):
     if "tv" in targets or "all" in targets:
         executable("tv", boards + verif_srcs("verif/protocols") + verif_srcs("verif/tv"), pk, libs + ["jsverif"], ppx=proto_ppx)
     if "spec" in targets or "all" in targets:
-        executable("spec", boards + verif_srcs("verif/protocols") + verif_srcs("verif/spec"), pk, libs + ["jsverif"], ppx=proto_ppx)
+        # spec_main only: frames_main is its own executable (as in verif/spec/dune);
+        # linked in, it ran first and exited before the lines layer
+        sp = [f for f in verif_srcs("verif/spec") if os.path.basename(f) != "frames_main.ml"]
+        executable("spec", boards + verif_srcs("verif/protocols") + sp, pk, libs + ["jsverif"], ppx=proto_ppx)
 
 if __name__ == "__main__":
     main(sys.argv[1:] or ["jsc"])
