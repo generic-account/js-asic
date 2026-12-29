@@ -1,0 +1,43 @@
+
+12. Printing statistics.
+
+=== cond_bare ===
+
+        +----------Local Count, excluding submodules.
+        |        +-Local Area, excluding submodules.
+        |        | 
+     1877        - wires
+     1991        - wire bits
+      381        - public wires
+      495        - public wire bits
+       20        - ports
+      134        - port bits
+     1857 2.21E+04 cells
+        1   12.701   sg13cmos5l_a21o_1
+       10    90.72   sg13cmos5l_a21oi_1
+       20  290.304   sg13cmos5l_a221oi_1
+       44  477.338   sg13cmos5l_a22oi_1
+       74  671.328   sg13cmos5l_and2_1
+       11  139.709   sg13cmos5l_and3_1
+        3   48.989   sg13cmos5l_and4_2
+       48  348.365   sg13cmos5l_buf_1
+       48 2.35E+03   sg13cmos5l_dfrbpq_1
+      224  6.1E+03   sg13cmos5l_dlhrq_1
+       16  464.486   sg13cmos5l_dllrq_1
+      181  985.219   sg13cmos5l_inv_1
+      309 2.24E+03   sg13cmos5l_nand2_1
+        5    45.36   sg13cmos5l_nand2b_1
+      335  3039.12   sg13cmos5l_nand3_1
+        3   38.102   sg13cmos5l_nand3b_1
+       98 1.07E+03   sg13cmos5l_nand4_1
+      181 1.31E+03   sg13cmos5l_nor2_1
+        9   81.648   sg13cmos5l_nor2b_1
+       56  508.032   sg13cmos5l_nor3_1
+       96 1.05E+03   sg13cmos5l_nor4_1
+       65   589.68   sg13cmos5l_o21ai_1
+        1    16.33   sg13cmos5l_or4_2
+       19  137.894   sg13cmos5l_tielo
+
+   Chip area for module '\cond_bare': 22101.357600
+     of which used for sequential elements: 2351.462400 (10.64%)
+

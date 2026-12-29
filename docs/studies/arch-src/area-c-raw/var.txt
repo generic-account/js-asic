@@ -1,0 +1,63 @@
+design            cells      um2  ties  flops  latch gates     ns  longest path to a register: flop or latch D (start -> end, cells)
+cond_1src          1779    22903   138    120    172    28   2.09  _4433_ -> _4444_, 26 cells
+cond_bare          1857    22101   138     48    240    16   1.43  the_sg13cmos5l_dlhrq_1_181 -> _4695_, 16 cells
+cond_cnt1          2038    24883    80     68    259    19   2.03  _5110_ -> _5133_, 24 cells
+cond_cnt2          2264    27905    80     88    278    22   2.16  _5636_ -> _5659_, 25 cells
+cond_cnt3          2521    31010    80    108    297    25   2.20  _6223_ -> _6237_, 26 cells
+cond_e4            1751    22555   109    108    196    20   2.00  _4386_ -> _4291_, 26 cells
+cond_e4_bare        895    10870   138     28    120     8   1.40  the_sg13cmos5l_dlhrq_1_105 -> _2327_, 20 cells
+cond_filt1         2701    33967    51    131    320    29   2.27  _6766_ -> _6714_, 28 cells
+cond_filt4         2772    35243    51    140    332    32   2.42  _6968_ -> _6901_, 29 cells
+cond_notick        2497    30539    80     96    304    24   2.18  _6257_ -> _6211_, 25 cells
+cond_pkg           2697    33819    51    128    316    28   2.06  _6617_ -> _6628_, 26 cells
+cond_stamp1        2748    34808    22    144    317    29   2.07  _6705_ -> _6715_, 25 cells
+cond_stamp4        2933    38390    22    192    320    32   2.20  _6976_ -> _6995_, 27 cells
+data1p              465     6027     0     56      0     0   2.00  _938_ -> _899_, 13 cells
+host_spi            307     4362   334     46      0     0   1.89  _640_ -> _626_, 14 cells
+tport_lead_base     494     7597    73     66     46     8   2.99  _1296_ -> _1276_, 16 cells
+tport_lead_base_nets0    486     7468    73     66     43     8   3.09  _1249_ -> _1242_, 16 cells
+tport_lead_nock     928    13230     0    102     71    12   4.34  the_sg13cmos5l_dlhrq_1_50 -> _2498_, 28 cells
+tport_lead_noco     954    13270    15    102     67    11   4.77  _2405_ -> _2405_, 37 cells
+tport_lead_noes     947    13359     0    103     71    12   3.33  _2509_ -> _2535_, 33 cells
+tport_lead_nohs     863    11837     0     87     70    11   4.30  the_sg13cmos5l_dlhrq_1_50 -> _2221_, 33 cells
+tport_lead_nolanes    928    12907    29    100     71    12   4.59  the_sg13cmos5l_dlhrq_1_50 -> _2412_, 34 cells
+tport_lead_nomanch    932    13484     0    103     71    12   4.21  the_sg13cmos5l_dlhrq_1_50 -> _2489_, 31 cells
+tport_lead_nomon    958    13205    29     99     70    12   4.98  _2453_ -> _2453_, 32 cells
+tport_lead_nood     988    13638     0    103     71    12   4.19  the_sg13cmos5l_dlhrq_1_47 -> the_sg13cmos5l_dllrq_1_1 (latch), 29 cells
+tport_lead_nornet    946    13324     0    103     68    11   4.22  the_sg13cmos5l_dlhrq_1_45 -> _2433_, 30 cells
+tport_lead_norsy    961    13413     0    103     71    12   4.14  the_sg13cmos5l_dlhrq_1_50 -> _2470_, 27 cells
+tport_lead_nostamp    945    13288     0    103     71    12   4.53  _2522_ -> the_sg13cmos5l_dllrq_1_1 (latch), 34 cells
+tport_lead_notick    882    12371     0     93     68    11   3.93  the_sg13cmos5l_dlhrq_1_48 -> _2236_, 29 cells
+tport_lead_pkg      972    13538     0    103     72    12   4.58  _2575_ -> _2575_, 34 cells
+tport_lead_pluscode   1236    16977     0    108    124    16   4.48  _3367_ -> _3367_, 34 cells
+tport_lead_plushs1    870    11973     0     88     71    11   4.37  the_sg13cmos5l_dlhrq_1_50 -> _2268_, 30 cells
+tport_uio_base      494     7597    73     66     46     8   2.99  _1296_ -> _1276_, 16 cells
+tport_uio_base_nets0    486     7468    73     66     43     8   3.09  _1249_ -> _1242_, 16 cells
+tport_uio_nock      862    12561    29     99     70    12   4.48  the_sg13cmos5l_dlhrq_1_50 -> _2292_, 28 cells
+tport_uio_noco      880    12537    44     99     66    11   4.27  the_sg13cmos5l_dlhrq_1_46 -> _2245_, 30 cells
+tport_uio_noes      891    12724    29    100     70    12   3.84  the_sg13cmos5l_dlhrq_1_51 -> _2347_, 23 cells
+tport_uio_nohs      770    11024    29     84     69    11   4.35  the_sg13cmos5l_dlhrq_1_50 -> _2023_, 30 cells
+tport_uio_nomanch    876    12722    29    100     70    12   3.62  the_sg13cmos5l_dlhrq_1_50 -> _2303_, 27 cells
+tport_uio_nomon     873    12506    73     96     69    12   3.87  the_sg13cmos5l_dlhrq_1_49 -> _2272_, 25 cells
+tport_uio_nood      909    12811    29    100     70    12   4.66  _2367_ -> _2367_, 36 cells
+tport_uio_nornet    883    12677    29    100     67    11   4.24  the_sg13cmos5l_dlhrq_1_48 -> the_sg13cmos5l_dllrq_1_1 (latch), 27 cells
+tport_uio_norsy     885    12751    29    100     70    12   4.41  _2335_ -> _2252_, 34 cells
+tport_uio_nostamp    892    12614    29    100     70    12   4.53  _2338_ -> _2338_, 36 cells
+tport_uio_notick    811    11642    29     90     67    11   3.98  the_sg13cmos5l_dlhrq_1_45 -> _2077_, 32 cells
+tport_uio_pkg       928    12907    29    100     71    12   4.59  the_sg13cmos5l_dlhrq_1_50 -> _2412_, 34 cells
+tport_uio_pluscode   1173    16313    29    105    123    16   5.01  _3226_ -> _3225_, 37 cells
+tport_uio_plushs1    791    11293    29     85     70    11   4.38  the_sg13cmos5l_dlhrq_1_50 -> the_sg13cmos5l_dllrq_1_1 (latch), 27 cells
+tport_uo_base       494     7597    73     66     46     8   2.99  _1296_ -> _1276_, 16 cells
+tport_uo_base_nets0    486     7468    73     66     43     8   3.09  _1249_ -> _1242_, 16 cells
+tport_uo_nock       736    10706    29     83     68    11   3.92  the_sg13cmos5l_dlhrq_1_50 -> _1902_, 33 cells
+tport_uo_noco       747    10705    44     83     64    10   4.75  _1915_ -> _1915_, 36 cells
+tport_uo_noes       741    10861    29     84     68    11   3.59  the_sg13cmos5l_dlhrq_1_50 -> _1980_, 24 cells
+tport_uo_nomanch    742    10839    29     84     68    11   4.07  the_sg13cmos5l_dlhrq_1_50 -> _1918_, 26 cells
+tport_uo_nomon      732    10556    73     80     67    11   4.86  _1913_ -> _1913_, 37 cells
+tport_uo_nood       776    11011    29     84     68    11   4.57  the_sg13cmos5l_dlhrq_1_49 -> _2034_, 33 cells
+tport_uo_nornet     751    10873    29     84     65    10   4.37  the_sg13cmos5l_dlhrq_1_47 -> _1961_, 32 cells
+tport_uo_norsy      761    10893    29     84     68    11   4.43  _2007_ -> _2008_, 32 cells
+tport_uo_nostamp    744    10797    29     84     68    11   4.26  the_sg13cmos5l_dlhrq_1_50 -> _1972_, 35 cells
+tport_uo_notick     699    10011    29     74     65    10   3.52  the_sg13cmos5l_dlhrq_1_47 -> _1810_, 31 cells
+tport_uo_pkg        770    11024    29     84     69    11   4.35  the_sg13cmos5l_dlhrq_1_50 -> _2023_, 30 cells
+tport_uo_pluscode   1013    14415    29     89    121    15   4.11  the_sg13cmos5l_dlhrq_1_90 -> _2836_, 31 cells
