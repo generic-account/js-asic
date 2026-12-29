@@ -2,4 +2,4 @@
 ; repro.exe [CASE] runs each on both sides, as the fuzzer does.
 (executable
  (name repro)
- (libraries fuzz_dsl_lib e2e protodsl))
+ (libraries fuzz_dsl_lib e2e protodsl jscompile))

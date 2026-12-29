@@ -2,7 +2,8 @@
    program that shows it, run as the fuzzer runs a program (Runner: the
    checker, the compiler and image, the interpreter against the barrel
    chip's RTL on the loopback bench). With a case name: that case only;
-   DRY=1: the checker and compiler only. REPRO_OUT=dir: both traces of
+   DRY=1: the checker and compiler only; LIST=1: the compiler's listing
+   of each first (as jsc -words). REPRO_OUT=dir: both traces of
    each (default _build/fuzz-repro). Prints each case's outcome and what
    the interpreter (the reference) expects. *)
 open Fuzz_dsl_lib
@@ -177,6 +178,12 @@ let () =
   List.iter
     (fun (n, want, p) ->
       if only = None || only = Some n then (
+        (if Sys.getenv_opt "LIST" <> None then
+           match Build.program ("re_" ^ n) p with
+           | ir ->
+               let insts = Jscompile.Barrel.compile_program ir.prog_name ir in
+               Jscompile.Barrel.report ~words_of:(List.map (fun (i : Jscompile.Barrel.inst) -> i.name) insts) insts
+           | exception e -> print_endline ("checker: " ^ Printexc.to_string e));
         let o = if Sys.getenv_opt "DRY" <> None then Runner.dry ("re_" ^ n) p else Runner.run ~trace_dir:dir ("re_" ^ n) p in
         let s =
           match o with

@@ -2792,6 +2792,9 @@ module Barrel = struct
      where the compiled code did not (about 0.4% of fuzzed programs). *)
   let compiled_slots : (instance -> int option option) option ref = ref None
 
+  (* r4-fuzz3: why, the compiler's words for its binding transfer's miss at 8 slots *)
+  let compiled_why : (instance -> string) option ref = ref None
+
   let needs ?(sram_words = default_sram_words) (p : process) =
     match M.unlowered p with
     | _ :: _ as l ->
@@ -2855,7 +2858,8 @@ module Barrel = struct
                   match f i with
                   | Some (Some s) -> (i, { n with slots = Some (max e s) })
                   | Some None ->
-                      compiled_over.contents <- !compiled_over @ [ Printf.sprintf "program %s: %s: its compiled code needs more than %d slots (the compiler's timing analysis; the estimate %d)" prog i.i_name slots e ];
+                      let why = match !compiled_why with Some w -> (match w i with "" -> "" | m -> ": " ^ m) | None -> "" in
+                      compiled_over.contents <- !compiled_over @ [ Printf.sprintf "program %s: %s: its compiled code needs more than %d slots (the compiler's timing analysis; the estimate %d)%s" prog i.i_name slots e why ];
                       (i, n)
                   | None -> (i, n)))
             ns
