@@ -108,6 +108,46 @@ let cases =
       "Nrzi: send a, a wait that times out at once (timeout 1), send d fresh: its first bit 1 after the release (interval 21); the RTL's 25 later (the first word coded after the wait)",
       { (single ~period:20 [ Send ("l0", [ Field ("a", None) ]); Wait (Is ("io", false), Some (1, [])); Send ("l0", [ Field ("d", None) ]) ]) with
         lines = [ { (l0 ~period:20 ()) with coding = `Nrzi } ] } );
+    (* r4-fuzz3: seeds 11 and 12 (docs/reviews/fuzz.md F1-F7, F11) *)
+    ( "f1_manchester_skip",
+      "Manchester, a skip of 1 bit then d = 0: idle high to 21, then 4 zeros (high, low halves) from 21; the RTL sends 1 change and then nothing (s11_140, s12_74)",
+      { (single ~period:20 [ Send ("l0", [ Skip 1; Field ("d", None) ]) ]) with lines = [ { (l0 ~period:20 ()) with coding = `Manchester } ] } );
+    ( "f2_hunt_short_read",
+      "pa sends d = 0 (4 bits); pb hunts 4'h1 then reads 3 bits: rd = e... the interpreter pushes 0xe; the RTL 0xf (s12_70)",
+      { procs = [ { pname = "pa"; body = [ Send ("l0", [ Field ("d", None) ]) ] }; { pname = "pb"; body = [ Hunt ("l1", K (4, 1), [ Field ("rd", Some 3) ]); Push ("rout", Ures (R "rd", 16)) ] } ];
+        lines = [ l0 ~period:20 (); { (l0 ~period:20 ()) with lname = "l1"; tx = None; rx = Some "i0" } ]; host = { writes = [ ("p", 0); ("q", 0) ]; pushes = [] } } );
+    ( "f2_hunt_idle_overrun",
+      "pb hunts 4'hb on an idle line (period 8), then a 1-bit field: it waits, no fault; the RTL's ui0 overruns at 29 (s12_47)",
+      { procs = [ { pname = "pa"; body = [] }; { pname = "pb"; body = [ Hunt ("l1", K (4, 0xb), [ Field ("rf", None) ]) ] } ];
+        lines = [ l0 ~period:8 (); { (l0 ~period:8 ()) with lname = "l1"; tx = None; rx = Some "i0" } ]; host = { writes = [ ("p", 0); ("q", 0) ]; pushes = [] } } );
+    ( "f3_stream_then_bit",
+      "Lsb, period 40: pa sends a word of inq (none: 0) then g = 0; pb reads a stream word into rin then rg: pushes rg = 0; the RTL 1 (s11_224)",
+      { procs = [ { pname = "pa"; body = [ Send ("l0", [ Stream ("inq", 1); Field ("g", None) ]) ] }; { pname = "pb"; body = [ Receive ("l1", [ Stream ("rin", 1); Field ("rg", None) ]); Push ("rout", Ures (R "rg", 16)) ] } ];
+        lines = [ l0 ~lsb:true ~period:40 (); { (l0 ~lsb:true ~period:40 ()) with lname = "l1"; tx = None; rx = Some "i0" } ]; host = { writes = [ ("p", 0); ("q", 0) ]; pushes = [] } } );
+    ( "f4_on_has_data",
+      "machine ~on:[has_data inq, S0] S0 (S0 -> push out 0); the host pushes 8: pa pushes 0; the RTL pushes nothing (s11_270)",
+      { (single [ Machine { start = 0; on = [ (Has_data "inq", 0) ]; states = [ (0, [ Push ("out", K (16, 0)) ]) ] } ]) with host = { writes = [ ("p", 0); ("q", 0) ]; pushes = [ ("inq", [ 8 ]) ] } } );
+    ( "f5_monitored_parity",
+      "open drain, Msb: hold 1, then monitored [parity of q = 0xe3f0; 2'b0; skip 3]: io low at 62 (q's bits from 2); the RTL drives nothing (s12_92)",
+      { procs = [ { pname = "pa"; body = [ Hold 1; Send ("l3", [ Monitored ([ Crc { cw = 1; poly = 1; init = 0; ok = None; over = [ Field ("q", None) ] }; Reserved (K (2, 0)); Skip 3 ], [ Fail 1 ]) ]) ] } ];
+        lines = [ { (l0 ~period:20 ()) with lname = "l3"; tx = Some "io"; rx = Some "io" } ]; host = { writes = [ ("p", 0); ("q", 0xe3f0) ]; pushes = [] } } );
+    ( "f6_skip_after_drive",
+      "open drain, Lsb: drive io low, then a send of skip 2: io released at 33 (the skip's 2 bits from the drive's end); the RTL at 12 (s12_223)",
+      { (single [ Drive ("io", Lo); Send ("l3", [ Skip 2 ]) ]) with lines = [ { (l0 ~lsb:true ~period:20 ()) with lname = "l3"; tx = Some "io"; rx = Some "io" } ] } );
+    ( "f7_drive_after_stuffed_bits",
+      "Nrzi: stuffed ~after:3 [field ~bits:6 a], drive o1 high, hold 1: o1 rises at 161 (the frame's end); the RTL at -122 (s11_193)",
+      { (single ~period:20 [ Send ("l0", [ Stuffed { after = 3; selse = None; sover = [ Field ("a", Some 6) ] } ]); Drive ("o1", Hi); Hold 1 ]) with
+        lines = [ { (l0 ~period:20 ()) with coding = `Nrzi } ] } );
+    ( "f11_drive_after_send_wait",
+      "Lsb, Nrzi, period 64: wait ~timeout:1 (~: is io high), send r, skip 1, drive io low: io low at 1061; the RTL 65 later (s11_295)",
+      { (single ~lsb:true ~period:64 [ Wait (Not (Is ("io", true)), Some (1, [])); Send ("l0", [ Field ("r", None); Skip 1 ]); Branch (K (1, 0), [ Hold 1 ], []); Drive ("io", Lo); Hold 1;
+             Push ("out", Ures (Mux2 (K (1, 0), R "g", R "f"), 16)) ]) with
+        host = { writes = [ ("p", 0xae); ("q", 0x644f) ]; pushes = [] };
+        lines = [ { (l0 ~lsb:true ~period:64 ()) with coding = `Nrzi } ] } );
+    ( "f11_machine_after_crc_send",
+      "period 240: send [crc8 [f]], then machine ~on (~: falls i1) S0 (drive o1 high): o1 at 2043 (2161 - ...); the RTL 126 later (s12_190)",
+      { procs = [ { pname = "pa"; body = [ Send ("l0", [ crc [ Field ("f", None) ] ]); Machine { start = 0; on = [ (Not (Falls "i1"), 0) ]; states = [ (0, [ Drive ("o1", Hi) ]) ] } ] } ];
+        lines = [ l0 ~period:240 () ]; host } );
     ( "field_bits_msb",
       "field ~bits:5 q (q = 0x1234, Msb_first): the first 5 bits in wire order, 00010; the RTL sends the low 5 bits, 10100",
       single ~period:20 [ Send ("l0", [ Field ("q", Some 5) ]) ] ) ]
