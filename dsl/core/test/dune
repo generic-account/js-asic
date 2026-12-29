@@ -1,0 +1,14 @@
+; Port_spec (dsl/core/port_spec.ml) against the tport RTL (hw/src/tport.ml)
+; and Cond_spec against the cond unit (hw/src/cond.ml), in Cyclesim:
+; random legal command streams, every output each cycle.
+(executables
+ (names test_port_spec test_cond_spec test_core_interp)
+ (modules test_port_spec test_cond_spec test_core_interp)
+ (libraries jscore js_asic hardcaml linecoder protodsl))
+
+(rule
+ (alias runtest)
+ (action
+  (progn
+   (run ./test_port_spec.exe 30 1500)
+   (run ./test_cond_spec.exe 100 2000))))

@@ -33,7 +33,7 @@
    - [queue]: at the end of the item before it, if that one has not ended
      when this one is put. An item queued behind a repeating read word
      with an [until] end starts at that end (the gated-segment rule).
-   - from idle: at the window [now + 2, +inf) (Window.start); exactly at
+   - from idle: at the window [now + 3, +inf) (Window.start); exactly at
      t with [Put ... (Some t)]; or at the coder's start event ([start_on]
      edge, [hunt] pattern) after it.
    - on a [Clock_out] line, an item that comes after the one before it
@@ -59,8 +59,9 @@
    Wait blocks until one of its events holds; a deadline ends it on the
    timeout path: [Within d] is the window [now + d, +inf), [At_t r] the
    exact cycle in r (mod 2^16). On arms preemption (at most the package's
-   [on_entries]; [On []] disarms): when an armed event happens, the entry
-   disarms, the running statement is cut off in that cycle (items already
+   [on_entries]; [On []] disarms): when an armed event happens (or already holds
+   as it is armed: it acts at once, before the next statement; fuzz.md
+   F4), the entry disarms (a level fires once), the running statement is cut off in that cycle (items already
    put stay, unless the handler aborts them; a result already deposited
    stays for the handler's Get) and control goes to the label. Goto is the
    only loop; each loop passes a blocking statement. End ends the
@@ -70,6 +71,29 @@
    cycle >= now (a window: the target takes its own; what is timed from
    it with [At_t] is exact). Exact times of edges the chip sees come from
    a port in [Edges] timing: its results are the edges' cycles.
+
+   Rules settled by the prototype (r5-interp, r5-lower):
+   - an item's start is its first level on the pad: from idle the window
+     is [now + 3, +inf) (E_change at now + 2, Port_spec); [At t] puts it
+     there exactly, and needs t - now in 5..4098 (else flag late);
+   - a pin is at its line's idle level from load: the first Config of a
+     pin, before any blocking statement of the entry block, is the
+     image's (load time), and every Config puts the pin at its idle
+     level in the next cycle;
+   - a hunting word's pattern [v] is in the word's own bit order (as a
+     sent word: first on the wire per [msb]);
+   - [Crc] is the barrel's CRC op (Bisa_sem): one definition; the
+     register holds its form (msb: top-aligned; lsb: reflected low);
+   - a port has one edge selection: [start_on], [resync] and [Edges]
+     must agree; Clock_in samples one edge;
+   - a Rate phase or Seg length is exact up to 4095 cycles, or a
+     multiple of 16 up to 65520, or of 256 up to 1048320 (the port's
+     tick); others are refused, not rounded;
+   - a coder starts each item from idle with the line's level as read;
+   - blocks fall through to the next; in one cycle a Wait's event wins
+     over its deadline; port flags clear only by Abort;
+   - open: a word ended by [until] deposits its bits so far (top
+     aligned), but its bit count is not yet visible (fit.md until_odd).
 
    What is NOT in the semantics: costs, slots, registers, ISA, which port
    a pin uses. The target's only freedom is the windows (Window); the
@@ -185,8 +209,8 @@ let version = 1
 
 (* ==== Window: the target's timing freedom (the one definition) ==== *)
 module Window = struct
-  (* where an item put at [now] on an idle port may start: [now + lat, +inf) *)
-  let start_lat = 2
+  (* where an item put at [now] on an idle port may start (its first level on the pad) *)
+  let start_lat = 3 (* the first level on the pad *)
   let start ~now = (now + start_lat, max_int)
 
   (* a paused clock's next item, the one before ended at [fin] *)

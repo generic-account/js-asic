@@ -1100,6 +1100,9 @@ module Barrel : sig
   val compiled_slots : (Ir.instance -> int option option) option ref
   (** r4-fuzzfix: the compiled slots ([Some None]: over 8), when a backend links one; the chip check takes them over the estimate. *)
 
+  val compiled_why : (Ir.instance -> string) option ref
+  (** r4-fuzz3: the compiler's reason, its binding transfer's miss at 8 slots (with [compiled_slots]). *)
+
   val of_ir : ?sram_words:int -> Ir.process -> needs
   (** [needs] of an IR process (a backend's, e.g. xcheck/) *)
 

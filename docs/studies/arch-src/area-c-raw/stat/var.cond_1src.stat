@@ -1,0 +1,45 @@
+
+12. Printing statistics.
+
+=== cond_1src ===
+
+        +----------Local Count, excluding submodules.
+        |        +-Local Area, excluding submodules.
+        |        | 
+     1687        - wires
+     1913        - wire bits
+      333        - public wires
+      559        - public wire bits
+       20        - ports
+      134        - port bits
+     1779 2.29E+04 cells
+       15  190.512   sg13cmos5l_a21o_1
+       41  371.952   sg13cmos5l_a21oi_1
+       20  290.304   sg13cmos5l_a221oi_1
+       59  640.067   sg13cmos5l_a22oi_1
+       47  426.384   sg13cmos5l_and2_1
+        4   50.803   sg13cmos5l_and3_1
+        4   65.318   sg13cmos5l_and4_2
+      120  870.912   sg13cmos5l_buf_1
+      120 5.88E+03   sg13cmos5l_dfrbpq_1
+      144 3.92E+03   sg13cmos5l_dlhrq_1
+       28  812.851   sg13cmos5l_dllrq_1
+      239  1.3E+03   sg13cmos5l_inv_1
+      202 1.47E+03   sg13cmos5l_nand2_1
+       37  335.664   sg13cmos5l_nand2b_1
+      120  1088.64   sg13cmos5l_nand3_1
+        7   88.906   sg13cmos5l_nand3b_1
+       66  718.502   sg13cmos5l_nand4_1
+      163 1.18E+03   sg13cmos5l_nor2_1
+       16  145.152   sg13cmos5l_nor2b_1
+       91  825.552   sg13cmos5l_nor3_1
+       51  555.206   sg13cmos5l_nor4_1
+      159 1.44E+03   sg13cmos5l_o21ai_1
+        1   10.886   sg13cmos5l_or2_2
+        1   14.515   sg13cmos5l_or3_2
+       19  137.894   sg13cmos5l_tielo
+        5   72.576   sg13cmos5l_xnor2_1
+
+   Chip area for module '\cond_1src': 22902.755400
+     of which used for sequential elements: 5878.656000 (25.67%)
+

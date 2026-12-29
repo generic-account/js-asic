@@ -3,4 +3,4 @@
 ; protocol library (lib.ml).
 (library
  (name jscore)
- (libraries hardcaml chip_pkg linecoder))
+ (libraries hardcaml chip_pkg linecoder js_asic protodsl protointerp))

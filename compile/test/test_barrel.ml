@@ -1010,8 +1010,10 @@ let () =
   (* the bit subroutine's call and the work between two calls (a byte's
      store, the next call): an overrun of the 1-bit reads at any count
      until r4-size (Barrel_opt: the CALL's result read in place of its MOV,
-     liveness through the callee): 4 *)
-  alone_is "usb_ls" "usb_device" (Some 4);
+     liveness through the callee): 4; r4-fuzz3-lat: 8, the handshake
+     sends after a wait (lead_budget: the first item within 3 bit times
+     of the step's end; at 4 slots the first NRZI word's work is later) *)
+  alone_is "usb_ls" "usb_device" (Some 8);
   (* the decision point after spi's command byte: the receive split
      decides after the first 3 bits (r3-b1: a 1-bit keep word blocks the
      item behind it, tport) *)

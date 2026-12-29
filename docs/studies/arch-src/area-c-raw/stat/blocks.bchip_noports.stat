@@ -1,0 +1,59 @@
+
+12. Printing statistics.
+
+=== bchip_noports ===
+
+        +----------Local Count, excluding submodules.
+        |        +-Local Area, excluding submodules.
+        |        | 
+    18336        - wires
+    20359        - wire bits
+     2401        - public wires
+     4424        - public wire bits
+        8        - ports
+       43        - port bits
+    19807 2.66E+05 cells
+        1        -   RM_IHPSG13_1P_1024x16_c2_bm_bist
+        1        -   RM_IHPSG13_1P_1024x32_c2_bm_bist
+      163  2070.23   sg13cmos5l_a21o_1
+     1166 1.06E+04   sg13cmos5l_a21oi_1
+      401 5.82E+03   sg13cmos5l_a221oi_1
+     1336 1.45E+04   sg13cmos5l_a22oi_1
+      413 3.75E+03   sg13cmos5l_and2_1
+       29  368.323   sg13cmos5l_and3_1
+       29  473.558   sg13cmos5l_and4_2
+     1678 8.22E+04   sg13cmos5l_dfrbpq_1
+     1232 3.35E+04   sg13cmos5l_dlhrq_1
+      108 3.14E+03   sg13cmos5l_dllrq_1
+     1899 1.03E+04   sg13cmos5l_inv_1
+      214 4.27E+03   sg13cmos5l_mux2_2
+     3467 2.52E+04   sg13cmos5l_nand2_1
+      263 2.39E+03   sg13cmos5l_nand2b_1
+      669 6.07E+03   sg13cmos5l_nand3_1
+       40  508.032   sg13cmos5l_nand3b_1
+      599 6.52E+03   sg13cmos5l_nand4_1
+     2359 1.71E+04   sg13cmos5l_nor2_1
+      188 1.71E+03   sg13cmos5l_nor2b_1
+      586 5.32E+03   sg13cmos5l_nor3_1
+      293 3.19E+03   sg13cmos5l_nor4_1
+     1874  1.7E+04   sg13cmos5l_o21ai_1
+       17  185.069   sg13cmos5l_or2_2
+        4   58.061   sg13cmos5l_or3_2
+        3   48.989   sg13cmos5l_or4_2
+       53  384.653   sg13cmos5l_tiehi
+      144 1.05E+03   sg13cmos5l_tielo
+      311 4.51E+03   sg13cmos5l_xnor2_1
+      261 3.79E+03   sg13cmos5l_xor2_1
+        1        -   tport_lead
+        1        -   tport_uio
+        4        -   tport_uo
+
+   Area for cell type \RM_IHPSG13_1P_1024x16_c2_bm_bist is unknown!
+   Area for cell type \RM_IHPSG13_1P_1024x32_c2_bm_bist is unknown!
+   Area for cell type \tport_lead is unknown!
+   Area for cell type \tport_uio is unknown!
+   Area for cell type \tport_uo is unknown!
+
+   Chip area for module '\bchip_noports': 266031.259200
+     of which used for sequential elements: 82203.206400 (30.90%)
+

@@ -1,0 +1,12 @@
+; The interpreter's board tests (dsl/interp/test), copied, on the core
+; interpreter (Dut = dut/dut.ml: Dual, the old interpreter beside it).
+; CORE_OUT=file, CORE_TRACES=dir.
+(copy_files#
+ (files ../../../interp/test/*.ml)
+ (only_sources true))
+
+(executable
+ (name test_interp)
+ (libraries protodsl protointerp jscore hardcaml protoboards dut_core)
+ (preprocess
+  (pps ppx_proto)))

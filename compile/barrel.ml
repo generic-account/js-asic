@@ -167,7 +167,8 @@ let checker_compile (i : Ir.instance) =
 
 let () =
   Protodsl.Proto.Barrel.compiled_words := Some (fun inst -> Option.map (fun c -> c.a_words) (checker_compile inst));
-  Protodsl.Proto.Barrel.compiled_slots := Some (fun inst -> Option.map (fun c -> c.slots_a) (checker_compile inst))
+  Protodsl.Proto.Barrel.compiled_slots := Some (fun inst -> Option.map (fun c -> c.slots_a) (checker_compile inst));
+  Protodsl.Proto.Barrel.compiled_why := Some (fun inst -> match checker_compile inst with Some { hot_a = Some h; _ } -> h.why8 | _ -> "")
 (* /r4-h3fix *)
 
 (* ---------------- Fit ---------------- *)

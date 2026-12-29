@@ -1,0 +1,44 @@
+
+12. Printing statistics.
+
+=== tport_uo_norsy ===
+
+        +----------Local Count, excluding submodules.
+        |        +-Local Area, excluding submodules.
+        |        | 
+      675        - wires
+      866        - wire bits
+      151        - public wires
+      342        - public wire bits
+       24        - ports
+      120        - port bits
+      761 1.09E+04 cells
+        2   25.402   sg13cmos5l_a21o_1
+       54  489.888   sg13cmos5l_a21oi_1
+        2    29.03   sg13cmos5l_a221oi_1
+       18  195.275   sg13cmos5l_a22oi_1
+       13  117.936   sg13cmos5l_and2_1
+        4   50.803   sg13cmos5l_and3_1
+       84  609.638   sg13cmos5l_buf_1
+       84 4.12E+03   sg13cmos5l_dfrbpq_1
+       57 1.55E+03   sg13cmos5l_dlhrq_1
+       11  319.334   sg13cmos5l_dllrq_1
+       94  511.661   sg13cmos5l_inv_1
+        2   39.917   sg13cmos5l_mux2_2
+       91  660.442   sg13cmos5l_nand2_1
+       21  190.512   sg13cmos5l_nand2b_1
+       29  263.088   sg13cmos5l_nand3_1
+        4   50.803   sg13cmos5l_nand3b_1
+        6   65.318   sg13cmos5l_nand4_1
+       64  464.486   sg13cmos5l_nor2_1
+        6   54.432   sg13cmos5l_nor2b_1
+       28  254.016   sg13cmos5l_nor3_1
+        8   87.091   sg13cmos5l_nor4_1
+       68  616.896   sg13cmos5l_o21ai_1
+        4    29.03   sg13cmos5l_tielo
+        3   43.546   sg13cmos5l_xnor2_1
+        4   58.061   sg13cmos5l_xor2_1
+
+   Chip area for module '\tport_uo_norsy': 10892.977200
+     of which used for sequential elements: 4115.059200 (37.78%)
+

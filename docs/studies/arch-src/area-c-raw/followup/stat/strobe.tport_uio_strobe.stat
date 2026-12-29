@@ -1,0 +1,45 @@
+
+12. Printing statistics.
+
+=== tport_uio_strobe ===
+
+        +----------Local Count, excluding submodules.
+        |        +-Local Area, excluding submodules.
+        |        | 
+      761        - wires
+      958        - wire bits
+      158        - public wires
+      355        - public wire bits
+       24        - ports
+      120        - port bits
+      865 1.22E+04 cells
+        4   50.803   sg13cmos5l_a21o_1
+       74  671.328   sg13cmos5l_a21oi_1
+        6   87.091   sg13cmos5l_a221oi_1
+        7    75.94   sg13cmos5l_a22oi_1
+       12  108.864   sg13cmos5l_and2_1
+        1   12.701   sg13cmos5l_and3_1
+        1    16.33   sg13cmos5l_and4_2
+       92  667.699   sg13cmos5l_buf_1
+       92  4506.97   sg13cmos5l_dfrbpq_1
+       59 1.61E+03   sg13cmos5l_dlhrq_1
+       12  348.365   sg13cmos5l_dllrq_1
+      111  604.195   sg13cmos5l_inv_1
+        3   59.875   sg13cmos5l_mux2_2
+       90  653.184   sg13cmos5l_nand2_1
+       16  145.152   sg13cmos5l_nand2b_1
+       29  263.088   sg13cmos5l_nand3_1
+        3   38.102   sg13cmos5l_nand3b_1
+        5   54.432   sg13cmos5l_nand4_1
+       81  587.866   sg13cmos5l_nor2_1
+       21  190.512   sg13cmos5l_nor2b_1
+       16  145.152   sg13cmos5l_nor3_1
+       16  174.182   sg13cmos5l_nor4_1
+       86  780.192   sg13cmos5l_o21ai_1
+        4    29.03   sg13cmos5l_tielo
+       17  246.758   sg13cmos5l_xnor2_1
+        7  101.606   sg13cmos5l_xor2_1
+
+   Chip area for module '\tport_uio_strobe': 12225.162600
+     of which used for sequential elements: 4506.969600 (36.87%)
+

@@ -1,0 +1,23 @@
+; The package-C area map's generator (area-c.md): Verilog of the blocks
+; bchip builds inline, the tport and cond variants. Touches nothing else.
+(executable
+ (name area_gen)
+ (modules area_gen bchan_var)
+ (libraries js_asic hardcaml str)
+ (preprocess (pps ppx_hardcaml ppx_jane)))
+
+; opclass: static ISA A op-class counts of jsc images and of the dsl-core
+; prototype's lowering (its p_*.ml examples, copied at build time)
+(copy_files# ../dsl-core-src/p_{uart,spi,i2c,usb}.ml)
+
+(executable
+ (name opclass)
+ (modules opclass p_uart p_spi p_i2c p_usb)
+ (libraries dslcore js_asic))
+
+; uidmap: the barrel's Verilog with each signal's construction site
+; (Hardcaml caller ids), for the per-part split of area-c.md item 2
+(executable
+ (name uidmap)
+ (modules uidmap)
+ (libraries js_asic hardcaml str))

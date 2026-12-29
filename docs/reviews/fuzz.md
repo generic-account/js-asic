@@ -281,3 +281,105 @@ rerun locally after them pass.
 - Speed: Cyclesim of bchip runs about 3-5k cycles/s, and SPI loading
   dominates. That is about 20 s per ISA program, and a shrink takes
   10-30 min.
+
+#### r4-fuzz3: seeds 11/12 fixed, the lead after a step, usb_ls words
+
+The fuzzer's memory: `e2e/rtl.ml` kept every chip in a list of (chip,
+number) pairs (the host's half-word keys, `uid`), so each chip's
+simulator lived to the end of the process. A shrink makes a chip per
+try: about 19 MB a run, 2.8 GB for one 150-try shrink, and 31 GB on the
+8-process GCE run of seed 12. The number is now a field of the chip. Live
+heap over 10 shrink runs: 21 -> 188 MB before, 3 -> 5 MB after. The
+runner also drains no FIFO that the build dropped (s12_186's crash: a
+channel named only in an unreachable state).
+
+| # | fix | test | why TV and xcheck missed it |
+|---|-----|------|-----------------------------|
+| F1 | A skip in a Manchester send was a released word, and tport takes a released word in manch mode for a Manchester RX word (`mrx`), which waits for the line's edges, so the thread hung. The skip now goes out as released segments at the idle level, each at most phase_max ticks (`Rm.skip_chunks`, shared by the model and the lowering; 2 ops a chunk, as the word was). A run-time bit time is refused by both. | `fuzz_manch_skip`, repro `f1_manchester_skip` | TV's port model has no manch RX/TX distinction for a word that is not driven. No board skips on a Manchester line. xcheck runs no code. |
+| F2 | (a) A receive's constant `~bits` under the width was ignored by the lowering and the model (the whole width was read). (b) A software hunt pass was timed as its IN only. (c) The hunt register started at 0 (a false early match). (d) On our clock a pass queued 2 clocks. Fix: covered-bit reads (`Rm.rx_bits_cover`, `rx_parts_lo`), the whole pass traced with BEQI (`Rm.shunt_bi`), the start value `Rm.shunt_init`, the ahead clock before the loop. The model counts the covered words and the pass's ops, so a hunt under 18 cycles a bit is refused (s12_47, s11_213). | `fuzz_rx_bits`; repro `f2_*` | No TV board has a constant `~bits` receive, and the model shared the lowering's omission. TV's shunt_at takes the hunt loop as the IR's Hunt and ignores the register's start. |
+| F3 | An item queued after a repeating word's last IN lands a word late: the next read's item could not hoist before a stream's INC (rx_item knew only In, an unused label blocked it, and a counted loop's last INC is inside the loop). Fix: `port_read` (In and Inc), the label placed only when used, constant receive streams of n > 2 peeled (`Rm.stream_peel`). | `fuzz_stream_bit`; repro `f3_*` | The D2 class: TV's port model accepts an item behind a repeating word. No board has the shape. |
+| F4 | An `~on` that holds as its machine starts: the interpreter ran the start state's first step when it was untimed (a run's step ends before a cut), then the cut, then the state again (two pushes); the RTL's ON jumps at the next fetch (one). proto.mli says such an entry acts at once, so the interpreter now cuts before the first step (`exec_machine`). @dsl/runtest is unchanged by it. | `fuzz_on_start`, repro `f4_on_has_data` | The reference was wrong at a time edge. TV takes the handler as the spec's. Open: a channel `~on` (`has_data`) fires once on the RTL (a level source, not re-armed), the reference on each rise. |
+| F5, F6, F11 | The lead after a wait, hold or drive (the s1_147 class). One rule, `Barrel_model.lead_budget`: a send's first item within 3 bit times of the step's end, at least 64 cycles. The checker uses it (`head ~to_delay`) and so does the compiler (`wake_late`, which also counts a fix_lead start delay), through r3-b2's wake budget. The lowering hoists the send's setup and its first item's work before the step (`hoist_lead`), and a wait with a timeout before a send takes the D1 hold tail. A send that cannot fit is refused, and the refusal names the compiler's reason (`Proto.Barrel.compiled_why`). Results: `f11_drive_after_send_wait` and `f5_readback_lag` PASS; s99_nrzi_after_timeout, s147_stuffed_after_wait and s64_stuffed_after_hold are refused by the checker; `f6_drive_then_send` goes from 11 to 5 cycles late; `f11_machine_after_crc_send` stays open (an `~on` machine arms when the send's last item is queued, before the interpreter's end of the transfer, the last read). usb_device's "slots alone" goes from 4 to 8 (its handshake sends after a wait). | `flag_fuzz_wait_lead`, `fuzz_lead_refused`; repro `f11_*`, `f5_*`, `f6_drive_then_send` | No bound existed on the work between a step's end and the send's first OUT. TV checks meaning, not time. xcheck compares two estimates, and both left the lead out. |
+| F6 (rest) | `drive io low; send [skip 2]`: the interpreter's skip keeps the prior drive's level (it releases only the bits its own transfer drove), and its release at 33 is the end-of-transaction rest (F8's rule). The RTL releases at once. This needs a ruling, see held-out set 4 below. | repro `f6_skip_keeps_drive`, `f6_rest_control` | No board drives a pin before a skip. |
+| F7 | Not a wire bug: F10. The frame and o1 are right relative to each other. `ready_cycles` walks the stuffing loop to max_walk and puts ready about 290 cycles after the first OUT. | repro `f7_drive_after_stuffed_bits` (open) | Harness alignment. |
+| usb_ls words | r4-fuzz2's 15-op Nrzi partial-flush coding was inlined at each of usb_device's 10 stuffed sends: 1002 -> 1167 words, over 1024. The partial flush of an Nrzi stuffed send is now one subroutine (`nrzi_partial_sub`): a CALL per site, the same ops, RET after soft_init. The model counts the CALL, the path ops, soft_init and RET, and the body once. usb_ls is 972 words, and its e2e runs again: it FAILs on timing, the ACK about 890 cycles late, as at eecbe23. | the Nrzi t_fuzz tests (RTL PASS) | Barrel_outline does not share timed ops, the copies differed in their temps, and they held a loop. xcheck does not compare against the SRAM. |
+
+Correction to the s1_64 row: usb_device does have stuffing on Nrzi lines (10 stuffed-send partial flushes).
+
+#### r4-fuzz3: seeds 13 and 14 (GCE, N=300 each, on d41c234), and work in progress
+
+Seed 13: 153 pass, 11 mismatch, 136 refused by the checker, 0 crash.
+Seed 14: 155 pass, 12 mismatch, 133 refused, 0 crash. The fuzzer's peak
+memory was 1.6 GB, against 31 GB on seeds 11/12. The shrunk programs are in
+burst run ae2aa97a's outputs. By class:
+
+| class | cases | state (branch) |
+|---|---|---|
+| G1: a crc or parity over a sent `field ~bits:n` (a constant count took the run-time path, which fed the CRC the whole word and a parity nothing) | s13_113, s13_291, s13_68, s14_272, s14_286 | fixed, tests pass on interp and RTL, gate not run (r4-fuzz3-g1 d707abe) |
+| G5: a mux whose selector reaches past its list (the table's LDX read the next word; Hardcaml gives the last case) | s13_55 | fixed, same branch |
+| G6: a receive's stuffed region, then a wider field (D2 class: port overrun) | s14_116 | fixed, same branch |
+| G7: a port hunt right after a wait for its pin's edge: start unbounded | s14_285 | fix written, not run (same branch) |
+| F9: `wait ~timeout:1 ~else_` whose condition holds as it starts: the RTL takes the timeout | s13_174, s14_280, s13_8, s13_24 (s11_99) | not started |
+| F8 rest at a transaction's end | s14_83, s14_193 (F9 class in fact), s13_261 (a WAIT on `g \|: is i1 high` never fires on i1: open) | partial (r4-fuzz3-c3a feea50f) |
+| the lead between transfers (C1) | s13_132, s14_297, s13_187 (now refused); s14_227 (across a goto), s14_249 (through a branch): open | partial (r4-fuzz3-c1 46e9d08) |
+| an `~on` machine armed while the frame before it is still queued (its PABORT cuts the frame; the reference starts the machine at the last read) | s14_291, f11_machine_after_crc_send | open |
+| a frame whose last item is a skip ends at its read point in the reference; the RTL waits for the port's idle | s14_115 | open (semantic) |
+| Manchester loop: hold 3 after a pop, 4 cycles short | s13_86 | not triaged |
+
+Work in progress, held-out set 4 (docs/studies/heldout-4.md): every
+branch is off r4-fuzz3 d41c234 and pushed. None has run the gate
+(@compile/test, @xcheck, @dsl/runtest, e2e), so none is merged here.
+
+- r4-fuzz3-c1 46e9d08 (C1, queue ahead). A run of waits, holds, drives
+  and assignments before a fresh send is one step for the lead
+  (`lead_run`, the model's `lead_pre`). A drive that the send's first bit
+  overrides is dropped (`drive_superseded`; f6_drive_then_send passes).
+  Machine states are armed ahead. Junctions get receive read slack. Pinned
+  run-time lengths come from machine-stable vars. A state's opening hold
+  after a send is timed from that send's release. POCSAG and ISO 7816 go
+  to 1 slot. PECI: transfers 1-3 go to 1 slot, 4-5 stay >8. Not yet
+  re-measured: the jsc table after the last two changes. Next: s14_249
+  (through a branch), s14_227 (across a goto), t_fuzz tests.
+- r4-fuzz3-c3a feea50f (C3 rest/levels). The ruling: pins rest at every
+  transaction end and at `fail` (a line's tx at its idle, any other output
+  low; proto.mli Pins), so the reference is right for F8. A skip releases
+  tx ("neither side drives"), so the interpreter was wrong for F6 and is
+  fixed. Compiler changes:
+  - `Rm.rest_sets` adds DRVs at FAIL and DONE (PSX passes);
+  - outputs boot driven low (HART's cycle 0);
+  - drives that the reference undoes in the cycle they land are dropped;
+  - `chars` on a pulses line goes bit by bit through the symbols (IrDA TX passes);
+  - x10's long constant loop runs its first block once.
+  
+  Words: i2c_node +14 (shared FAIL rest set), jtag -10. Open: fuzz_long_const's first change is 97 cycles late; HART's demod and receive share one port; s13_261.
+- r4-fuzz3-c3b f01d826 (C3 timers). HX711 passes (a drive of a
+  clock-out clock pin, `Rm.co_driven_clocks`; the cause was not the host
+  stop). LTC passes (`~elapsed` across a forever loop, `Rm.el_loop`).
+  LocoNet is partial (`Rm.tick_guess` seeds the pre-run tick select; the
+  real bench is still 12479 cycles late, and a transaction started after go
+  has no pre-run: owner decision). F9 not started.
+- r4-fuzz3-g1 d707abe: G1, G5, G6 done, G7 written (above).
+
+Carries over to a new core: both fuzzers as they are (tools/fuzz/isa,
+tools/fuzz/dsl and its repro cases, which are semantic programs with the
+reference's expectations). The t_fuzz tests (interpreter values). The
+semantic rulings: F4 (an `~on` true at the start acts before the first
+step), F8/F6 (rest at end and fail; a skip releases), G5 (mux past its
+list = the last case). The classes any lowering must handle: a released
+word on a Manchester port (F1), an item behind a repeating 1-bit word
+(D2, F3, G6), the lead after a step (C1/F11) with one shared bound, CRCs
+over partial fields (G1, D6), Nrzi level across transfers (s1_99).
+
+Gate on 9111f60 (r4-fuzz3 with origin/dsl-v4 f89b719 merged; GCE
+c2d-standard-8, base = f89b719):
+- build, `@hw/test` (A/B/C), `@xcheck` (A/B/C), `@compile/test` and
+  `@dsl/runtest` all pass.
+- e2e (`make rev STEPS="image e2e"`): 104 pass, 62 fail, 20 skip, against
+  base's 97 pass, 61 fail, 21 skip. No case that passes at base is lost.
+  The new passes are the t_fuzz tests. usb_ls goes from SKIP to FAIL: its
+  image fits now (972 words), and it fails on timing.
+- `fuzz_lead_refused` shows as CRASH in e2e.txt. Its checks pass, but it
+  builds no chip, so the harness prints no result line.
+- make prove: rc 0. The spec layer proves 55/55. TV: 32 PROVED, 10 STUB,
+  4 XFAIL, 2 MEMORY (biss encoder_master, hdlc receiver, out of memory on
+  the 32 GB VM).

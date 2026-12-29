@@ -109,9 +109,58 @@ module P = struct
   let%transaction clocked_hold = [ send c20 [ field r8 ]; hold (cycles 154); send c20 [ field r8 ] ]
   let%process clocked_holder = [ clocked_hold ]
 
+  (* r4-fuzz3 (s1_99, s1_147, F11): a fresh send right after a wait *)
+  let%transaction wait_lead = [ send l20 [ field p8 ]; wait (is a low) ~timeout:(cycles 30); send l20 [ reserved (zero 7) ] ]
+  let%process wait_leader = [ wait_lead ]
+  let%transaction stuffed_after_wait = [ wait (falls a) ~timeout:(cycles 1); send l20 [ stuffed ~after:4 [ field r8 ] ] ]
+  let%process stuffed_waiter = [ stuffed_after_wait ]
+
   (* r4-fuzz2: a FIFO only tested (has_data), which the host fills *)
   let%transaction has_data_only = [ wait (has_data inq) ~timeout:(cycles 20) ~else_:[ push log (of_int ~width:16 2) ]; push log (of_int ~width:16 1) ]
   let%process has_dater = [ has_data_only ]
+
+  (* r4-fuzz3 (F2): a receive's field with a constant ~bits under its
+     width, on an Msb_first and an Lsb_first line; after a software hunt;
+     a hunt too slow for its line (refused) *)
+  let l40l = line ~tx:o ~bit_order:Lsb_first (Timing.period (cycles 40))
+  let r40l = line ~rx:i ~bit_order:Lsb_first (Timing.period (cycles 40))
+  let rp8 = line ~rx:i (Timing.period (cycles 8))
+  let%transaction bits_recv = [ wait (falls i) ~timeout:(cycles 5000) ~else_:[ fail 2 ]; receive r40 [ reserved gnd; field ~bits:(of_int ~width:8 3) r8 ]; push log (zero 8 @: r8) ]
+  let%process bits_receiver = [ bits_recv ]
+  let%transaction lbits_send = [ hold (cycles 50); send l40l [ reserved gnd; field q16 ]; hold (cycles 200) ]
+  let%transaction lbits_recv = [ wait (falls i) ~timeout:(cycles 5000) ~else_:[ fail 2 ]; receive r40l [ reserved gnd; field ~bits:(of_int ~width:8 5) w16 ]; push log w16 ]
+  let%process lbits_sender = [ lbits_send ]
+  let%process lbits_receiver = [ lbits_recv ]
+  let%transaction hunt_send = [ hold (cycles 39); send l40 [ field p8 ]; hold (cycles 200) ]
+  let%transaction hunt_recv = [ receive ~hunt:(of_int ~width:4 1) r40 [ field ~bits:(of_int ~width:8 3) r8 ]; push log (zero 8 @: r8) ]
+  let%process hunt_sender = [ hunt_send ]
+  let%process hunt_receiver = [ hunt_recv ]
+  let%transaction hunt_fast = [ receive ~hunt:(of_int ~width:4 0xb) rp8 [ field g1 ] ]
+  let%process hunt_faster = [ hunt_fast ]
+
+  (* r4-fuzz3 (F3): a receive's stream, then a 1-bit field: one word, three
+     words (a loop), three after a dropped start bit (one item with it) *)
+  let%from_host inb = bits 8
+  let%to_host outb = bits 8
+  let%var h1 = bits 1
+  let%transaction s1_send = [ hold (cycles 50); send l40l [ stream inb ~words:(of_int ~width:8 1); field g1 ]; hold (cycles 200) ]
+  let%transaction s1_recv = [ wait (falls i) ~timeout:(cycles 5000) ~else_:[ fail 2 ]; receive r40l [ stream outb ~words:(of_int ~width:8 1); field h1 ]; push log (zero 15 @: h1) ]
+  let%transaction s3_send = [ hold (cycles 50); send l40l [ stream inb ~words:(of_int ~width:8 3); field g1 ]; hold (cycles 200) ]
+  let%transaction s3_recv = [ wait (falls i) ~timeout:(cycles 5000) ~else_:[ fail 2 ]; receive r40l [ stream outb ~words:(of_int ~width:8 3); field h1 ]; push log (zero 15 @: h1) ]
+  let%transaction f3_send = [ hold (cycles 50); send l40l [ reserved gnd; stream inb ~words:(of_int ~width:8 3); field g1 ]; hold (cycles 200) ]
+  let%transaction f3_recv = [ wait (falls i) ~timeout:(cycles 5000) ~else_:[ fail 2 ]; receive r40l [ reserved gnd; stream outb ~words:(of_int ~width:8 3); field h1 ]; push log (zero 15 @: h1) ]
+  let%process s_sender = [ s1_send; s3_send; f3_send ]
+  let%process s_receiver = [ s1_recv; s3_recv; f3_recv ]
+
+  (* r4-fuzz3 F1 (s11_140, s12_74): a skip in a Manchester send *)
+  let m20 = line ~tx:o ~coding:Manchester (Timing.period (cycles 20))
+  let%transaction manch_skip = [ send m20 [ skip (of_int ~width:8 1); field d4 ] ]
+  let%process manch_skipper = [ manch_skip ]
+
+  (* r4-fuzz3 F4 (s11_270): an ~on that holds as its machine starts *)
+  type st = S0
+  let%transaction on_at_start = [ machine ~on:[ (has_data inq, S0) ] S0 (function S0 -> [ push log (of_int ~width:16 1) ]) ]
+  let%process on_starter = [ on_at_start ]
 end
 
 (* an SPI controller, mode 0, SCK period 20: three bytes out *)
@@ -305,6 +354,36 @@ let fz_clocked_hold () =
   check_eq "ckhold: done" show_status I.Done (I.status c inst);
   check_eq "ckhold: o edges" show_edges [ (1, false); (161, true); (315, false); (475, true) ] (edges bn "o")
 
+(* r4-fuzz3 (s1_99's shape, NRZ): p8 = 0, 8 zeros from 1, released at
+   161; o stays high, so the wait times out 30 after the release (from
+   the port's idle, its timer [hold_release_lag] short, as D1's hold; a
+   held high),
+   and the 7 zeros start at 191. The second send's field work ran after
+   the wait (moved before it now: hoist_lead) *)
+let fz_wait_lead () =
+  print_endline "fuzz s1_99: a wait ~timeout:30 between two sends (bit 20)";
+  let pa = barrel_program "waitlead" [ place P.wait_leader P.[ o => uo 0; a => ui 1 ] ] in
+  let bn = bench [ pa ] [ ("o", [ (0, uo 0) ]); ("a", [ (0, ui 1) ]) ] in
+  drive bn "a" (fun _ -> Some { I.value = true; enable = true });
+  let c = chip bn 0 in
+  let inst = (List.hd pa.instances).i_name in
+  I.write c inst "p8" (bits 8 0);
+  I.start c inst "wait_lead";
+  run bn 500;
+  check_eq "waitlead: done" show_status I.Done (I.status c inst);
+  check_eq "waitlead: o edges" show_edges [ (1, false); (161, true); (191, false); (331, true) ] (edges bn "o")
+
+(* r4-fuzz3 (s1_147): a stuffed byte right after a wait is refused by the
+   checker: its first word's bits run through the stuffing subroutine
+   before the first OUT, a lead over 3 bit times (64 cycles here). (A
+   timeout under the engine's turnaround between two frames, s1_99, is
+   refused by the compiled code's junction, Proto.Barrel.compiled_slots:
+   not linked here) *)
+let fz_lead_refused () =
+  print_endline "fuzz s1_147: a stuffed send right after a wait: refused";
+  let refused name f = check name (match f () with _ -> false | exception Invalid_argument m -> print_endline ("  " ^ m); true | exception _ -> true) in
+  refused "stuffed after a wait" (fun () -> barrel_program "stuffwait" [ place P.stuffed_waiter P.[ o => uo 0; a => ui 1 ] ])
+
 (* r4-fuzz2: the host pushes into a FIFO the code only tests (the
    interpreter made it at its first pop or push: none, so the host's push
    failed, "no FIFO") *)
@@ -320,8 +399,75 @@ let fz_has_data () =
   check_eq "hasdata: done" show_status I.Done (I.status c inst);
   check_eq "hasdata: log" show_ints [ 1 ] (drain c inst "log")
 
+(* r4-fuzz3 (F2): a constant ~bits under the width reads its first bits
+   in wire order, the rest 0 (the RTL read the whole width): 0xa5 Msb
+   first, 3 bits 101: r8 = 0xa0; 0x1234 Lsb first, 5 bits: w16 = 0x14.
+   After a hunt for 0001 (idle high, then 0x15 = 0001 0101 from 40: the
+   hunt has no edge, its grid from the receive's start, the bits from 40 mid-grid) the
+   3 bits after the pattern, 010: r8 = 0x40 (the RTL: 0x5x, the whole
+   byte). A hunt at 8 cycles a bit (a pass: IN, shift, compare, loop, 6
+   ops) is refused (the RTL's pass was timed as its IN alone, at 2 slots,
+   and overran) *)
+let fz_rx_bits () =
+  print_endline "fuzz F2: a receive's field ~bits (Msb, Lsb, after a hunt)";
+  let _, got = pair "rxbits" P.rx1_sender P.bits_receiver ~tx:"rx1_send" ~rx:"bits_recv" ~setup:(fun w -> w "p8" (bits 8 0xa5)) 800 in
+  check_eq "rxbits: pushed" show_hexes [ 0xa0 ] got;
+  let _, got = pair "lbits" P.lbits_sender P.lbits_receiver ~tx:"lbits_send" ~rx:"lbits_recv" ~setup:(fun w -> w "q16" (bits 16 0x1234)) 1000 in
+  check_eq "lbits: pushed" show_hexes [ 0x14 ] got;
+  let _, got = pair "huntbits" P.hunt_sender P.hunt_receiver ~tx:"hunt_send" ~rx:"hunt_recv" ~setup:(fun w -> w "p8" (bits 8 0x15)) 800 in
+  check_eq "huntbits: pushed" show_hexes [ 0x40 ] got;
+  check "fast hunt refused" (match barrel_program "fasthunt" [ place P.hunt_faster P.[ i => ui 0 ] ] with _ -> false | exception _ -> true)
+
+(* r4-fuzz3 (F3): the stream's words, then g1 = 0 (the bit after them):
+   h1 = 0. The RTL queued the 1-bit item after the last word's read (an
+   INC, or a loop's), behind the repeating 8-bit word's next repeat, and
+   read the idle (1) *)
+let fz_stream_bit () =
+  print_endline "fuzz F3: a receive's stream, then a 1-bit field";
+  let pa = barrel_program "streambit" [ place P.s_sender P.[ o => uo 0 ]; place P.s_receiver P.[ i => ui 0 ] ] in
+  let bn = bench [ pa ] [ ("w", [ (0, uo 0); (0, ui 0) ]) ] in
+  let c = chip bn 0 in
+  let si = (List.nth pa.instances 0).i_name and ri = (List.nth pa.instances 1).i_name in
+  List.iter
+    (fun (tx, rx, bytes) ->
+      List.iter (fun v -> check "pushed" (I.push c si "inb" (bits 8 v))) bytes;
+      I.start c ri rx;
+      I.start c si tx;
+      run bn 2000;
+      check_eq (tx ^ ": sender done") show_status I.Done (I.status c si);
+      check_eq (rx ^ ": receiver done") show_status I.Done (I.status c ri);
+      check_eq (rx ^ ": words") show_hexes bytes (drain c ri "outb");
+      check_eq (rx ^ ": the bit after") show_ints [ 0 ] (drain c ri "log"))
+    [ ("s1_send", "s1_recv", [ 0x10 ]); ("s3_send", "s3_recv", [ 0x10; 0x22; 0x33 ]); ("f3_send", "f3_recv", [ 0x10; 0x22; 0x33 ]) ]
+
+(* r4-fuzz3 F1: the skip's bit at the idle level (high) from 1, then d4 =
+   0 from 21, each 0 high then low (10 each): low at 31, 51, 71, 91, high
+   between, the idle from 101. The RTL sent the released word as a
+   Manchester RX word (tport waits for edges): one change, then nothing *)
+let fz_manch_skip () =
+  print_endline "fuzz F1: a skip in a Manchester send";
+  one_tx "mskip" P.manch_skipper "manch_skip" ~setup:(fun w -> w "d4" (bits 4 0)) 300
+    [ (31, false); (41, true); (51, false); (61, true); (71, false); (81, true); (91, false); (101, true) ]
+
+(* r4-fuzz3 F4: inq holds a word as the machine starts: the ~on acts at
+   once (before S0's push), S0 runs once: one push. The reference ran the
+   push first (an untimed step ends before a cut), then the cut, then S0
+   again: two; the RTL's ON jumps at the next fetch *)
+let fz_on_start () =
+  print_endline "fuzz F4: an ~on that holds as its machine starts";
+  let pa = barrel_program "onstart" [ place P.on_starter [] ] in
+  let bn = bench [ pa ] [] in
+  let c = chip bn 0 in
+  let inst = (List.hd pa.instances).i_name in
+  check "pushed" (I.push c inst "inq" (bits 16 8));
+  I.start c inst "on_at_start";
+  run bn 200;
+  check_eq "onstart: done" show_status I.Done (I.status c inst);
+  check_eq "onstart: log" show_ints [ 1 ] (drain c inst "log")
+
 let tests =
   [ ("flag_fuzz_hold", fz_hold); ("fuzz_rx1", fz_rx1); ("fuzz_chars_msb", fz_chars_msb); ("fuzz_chars_nrzi", fz_chars_nrzi); ("fuzz_bits_msb", fz_bits_msb);
     ("fuzz_nrzi_bits", fz_nrzi_bits); ("fuzz_crc_const", fz_crc_const); ("fuzz_neg_edge", fz_neg_edge); ("tt_spi", tt_spi);
     ("fuzz_nrzi_grid", fz_nrzi_grid); ("fuzz_nrzi_stuffed", fz_nrzi_stuffed); ("fuzz_rx_stop", fz_rx_stop); ("flag_fuzz_clocked_hold", fz_clocked_hold);
-    ("fuzz_has_data", fz_has_data) ]
+    ("fuzz_has_data", fz_has_data); ("fuzz_rx_bits", fz_rx_bits); ("fuzz_stream_bit", fz_stream_bit); ("fuzz_manch_skip", fz_manch_skip); ("fuzz_on_start", fz_on_start);
+    ("flag_fuzz_wait_lead", fz_wait_lead); ("fuzz_lead_refused", fz_lead_refused) ]
