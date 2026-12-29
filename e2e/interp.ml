@@ -128,6 +128,7 @@ let image (prog : Ir.program) =
                 (fun (ii : Ir.instance) (bi : Jscompile.Barrel.inst) ->
                   match Jscore_boards.Registry.find ii.process.p_name with
                   | None -> bi
+                  | Some r when not (Jscore_compile.Core_barrel.matches ii (r.make ())) -> bi (* another process of that name *)
                   | Some r ->
                       let c = Jscore_compile.Core_barrel.compile ~min_period:r.min_period ~board:prog.prog_name ii (r.make ()) in
                       Printf.printf "  core %s (%s): words %d slots %s (old: words %d slots %s)%s%s\n" ii.i_name ii.process.p_name c.inst.a_words

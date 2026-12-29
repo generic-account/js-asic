@@ -85,7 +85,7 @@ type result = { ok : bool; why : string; pauses : int; states : int }
 
 let run (pg : L.program) k ~roots =
   let seen = Hashtbl.create 4096 in
-  let pauses = ref 0 and states = ref 0 and handlers = ref [] in
+  let pauses = ref 0 and states = ref 0 and handlers = ref [] and armed = Hashtbl.create 16 in
   let n = Array.length pg.ops in
   let rec go s =
     if s.pc < 0 || s.pc >= n then ()
@@ -96,7 +96,7 @@ let run (pg : L.program) k ~roots =
       else (
         Hashtbl.add seen kk ();
         incr states;
-        if !states > (match Sys.getenv_opt "CT_BUDGET" with Some v -> int_of_string v | None -> 400_000) then (
+        if !states > (match Sys.getenv_opt "CT_BUDGET" with Some v -> int_of_string v | None -> 50_000) then (
           if Sys.getenv_opt "CT_DEBUG" <> None then (
             let h = Hashtbl.create 64 in
             Hashtbl.iter (fun (pc, _, _, _, _, _, _) () -> Hashtbl.replace h pc (1 + try Hashtbl.find h pc with Not_found -> 0)) seen;
@@ -149,7 +149,10 @@ let run (pg : L.program) k ~roots =
     | B.B { target; _ } | B.Bi { target; _ } | B.Dbnz { target; _ } -> next s; at_pc s target
     | B.On { target; _ } ->
         (* the handler runs from an arbitrary cycle with the ports as configured here, idle (handlers Abort first) *)
-        handlers := { s with pc = target; ports = List.map (fun (p, x) -> (p, { x with items = [] })) s.ports; at = [] } :: !handlers;
+        (* one root per handler (its first arming's port timings) *)
+        if not (Hashtbl.mem armed target) then (
+          Hashtbl.replace armed target ();
+          handlers := { s with pc = target; ports = List.map (fun (p, x) -> (p, { x with items = [] })) s.ports; at = [] } :: !handlers);
         next s
     | B.Done | B.Fail _ | B.Ret -> ()
     | B.Call _ -> raise (Miss "CALL not used by the lowering")

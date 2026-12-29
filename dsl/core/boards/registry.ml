@@ -7,6 +7,7 @@ let all =
   [ ("transmitter", { make = Uart.transmitter; min_period = [] });
     ("receiver", { make = Uart.receiver; min_period = [] });
     ("spi_target", { make = Spi.target; min_period = [ ("sck", 10) ] });
-    ("i2c_node", { make = I2c.node; min_period = [ ("scl", 150) ] }) ]
+    ("i2c_node", { make = I2c.node; min_period = [ ("scl", 150) ] });
+    ("usb_device", { make = Usb_ls.device; min_period = [] }) ]
 
 let find name = List.assoc_opt name all

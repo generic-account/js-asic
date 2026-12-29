@@ -306,11 +306,10 @@ let need_pin e k m x =
 
 (* the code's registers of the line code (today's port: nrz, manchester, the old code table's nrzi) *)
 let code_regs (c : coder) =
-  match c.code.Linecoder.name with
-  | "nrz" -> (0, [])
-  | "manchester" -> (bit Tp.m_manch true, [])
-  | "nrzi" -> (0, Tp.Code.regs Tp.Code.nrzi)
-  | n -> unsup "code %s: needs the coder bank (r5-coder)" n
+  if c.code = Linecoder.nrz then (0, [])
+  else if c.code = Linecoder.manchester then (bit Tp.m_manch true, [])
+  else if c.code = Linecoder.nrzi then (0, Tp.Code.regs Tp.Code.nrzi)
+  else unsup "code %s: needs the coder bank (r5-coder)" c.code.Linecoder.name
 
 let config e (pn : pin) (c : coder) =
   let k = port e pn in
@@ -604,7 +603,8 @@ let lower ?(nregs = 6) (pl : place) (pr : process) =
         t.blocks)
     pr.transactions;
   let cnt r = try Hashtbl.find counts r.r_id with Not_found -> 0 in
-  let vars = List.filter (fun r -> (r.r_kind = `Var || r.r_kind = `Flag) && cnt r > 0) pr.regs in
+  (* a var the old process has by name is the host's (I.read): its home is the page *)
+  let vars = List.filter (fun r -> (r.r_kind = `Var || r.r_kind = `Flag) && cnt r > 0 && pl.reg_id r.r_name = None) pr.regs in
   let sorted = List.stable_sort (fun a b -> compare (cnt b) (cnt a)) vars in
   let max_on =
     let m = ref 0 in

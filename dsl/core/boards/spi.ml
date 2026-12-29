@@ -31,8 +31,9 @@ let target () =
                       Put (miso, skip_word ~last:true 8, None);
                       Put (mosi, rx_word ~rep:true 5, None) (* repeats until the next word is queued (no underrun) *);
                       Get (mosi, hi, 3);
-                      Put (mosi, rx_word ~rep:true 8, None);
                       If (bit (R hi) 2, send_byte @ [ Abort (`Port mosi); Goto "Read" ], []);
+                      (* a write: the data bytes queue behind the command's rest *)
+                      Put (mosi, rx_word ~rep:true 8, None);
                       Get (mosi, cmd, 5);
                       Set (cmd, Op (Or, Op (Shl, R hi, K 5), R cmd)) ] };
               { name = "Write"; body = [ Get (mosi, data, 8); Push (writes, Op (Or, Op (Shl, R cmd, K 8), R data)); Goto "Write" ] };

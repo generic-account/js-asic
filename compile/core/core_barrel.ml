@@ -33,6 +33,9 @@ let missing (ii : Ir.instance) (pr : Co.process) =
   @ Hashtbl.fold (fun _ (c : Ir.channel) acc -> if has_chan c.chan_name then acc else c.chan_name :: acc) chans []
   @ List.filter_map (fun ((p : Ir.pin), _) -> if List.exists (fun ((q : Co.pin), _) -> q.p_name = p.pin_name) pr.pins then None else Some p.pin_name) ii.pins
 
+(* the core process is this old process's version: no host name missing *)
+let matches ii pr = missing ii pr = []
+
 type compiled = { inst : Jscompile.Barrel.inst; prog : Core_lower.program option; slots : int option; why : string }
 
 let compile ?min_period ~board (ii : Ir.instance) (pr : Co.process) =

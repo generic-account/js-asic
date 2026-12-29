@@ -17,6 +17,7 @@ let () =
               (fun (ii : Protodsl.Ir.instance) (bi : Barrel.inst) ->
                 match Jscore_boards.Registry.find ii.process.p_name with
                 | None -> bi
+                | Some r when not (CB.matches ii (r.make ())) -> bi
                 | Some r ->
                     let pr = r.make () in
                     let c = CB.compile ~min_period:r.min_period ~board:name ii pr in
