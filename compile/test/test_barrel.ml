@@ -884,9 +884,15 @@ let () =
     let fits name = let _, _, _, _, p = Barrel.group_fit (List.find (fun (g : Barrel.group) -> g.g_name = name) (boards @ combos)) in p = [] in
     List.iter (fun g -> check (g ^ " fits") (fits g)) [ "ethernet"; "uart" ];
     List.iter (fun g -> check (g ^ " does not fit") (not (fits g))) [ "i2s_slave + can_fd + usb + ws2812 x2"; "8 x usb"; "qspi + 8 slow"; "eth + 8 others" ];
-    (* one program copy per process *)
+    (* program copies by the image's rule (Barrel.code_key): the uart
+       transmitter has a host channel (its number is in the code), so 8
+       instances are 8 copies; equal code with none of those is one *)
     let g8 = List.find (fun (g : Barrel.group) -> g.g_name = "8 uart tx") combos in
-    check "8 uart tx: one copy" (Barrel.program_bits g8 = Barrel.bits (Barrel.words (find "uart" "transmitter"))));
+    let tx = find "uart" "transmitter" in
+    check "8 uart tx: a copy each (a host channel)" (Barrel.code_key tx = None && Barrel.program_bits g8 = 8 * Barrel.bits (Barrel.words tx));
+    (match List.find_opt (fun i -> Barrel.code_key i <> None) insts with
+    | Some i -> check ("twice " ^ i.name ^ ": one copy (no channels, entries or flags)") (Barrel.program_bits { Barrel.g_name = "x"; members = [ i; i ] } = Barrel.bits (Barrel.words i))
+    | None -> ()));
   (* shared clock pins (bchip pin drivers 1 + j, 3): jtag's TCK (uo0, chip
      port 8) clocked by the tap (TMS, port 9) and scan (TDI, port 10)
      ports, a pair; qspi's SCK by spi tx (io0) and quad (lanes: its

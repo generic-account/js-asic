@@ -3,9 +3,10 @@
    with the check that it fits.
 
    One thread per instance, in the board's order. Code: one copy per
-   process, laid out back to back from word 0 (ISA A, Bisa.encode_a), its
-   branch targets relocated; a process whose instances use host channels
-   gets one copy per instance (channel numbers are in the code). Per copy
+   instance, laid out back to back from word 0 (ISA A, Bisa.encode_a), its
+   branch targets relocated; instances whose code is the same op for op,
+   with no host channels, condition entries or soft flags, share one
+   (Barrel.code_key: channel, entry and flag numbers are in the code). Per copy
    the code's channel indexes become chip channels (PUSH, POP, CHK and the
    channel event sources), its CRC table indexes the chip's (equal (width,
    poly) entries merged), its LDX table offsets the copy's own tables, and
@@ -502,7 +503,7 @@ let build ?(caps = Barrel_caps.current ()) ?(asks = []) ~board (members : (Ir.in
   let boot = ref [] (* (port, mode idle bits, co ext) *) in
   let chans = ref [] (* chip ch, Ir.channel *) in
   let code = ref [] (* reversed blocks *) and pc = ref 0 in
-  let shared = Hashtbl.create 8 (* process -> (entries, chip chans) *) in
+  let shared = Hashtbl.create 8 (* Barrel.code_key -> (entries, chip chans) *) in
   let tables = ref [] (* (copy's table base placeholder id, words) *) and table_words = ref 0 in
   let table_fix = ref [] (* (pc of an LDX, offset into the table region) *) in
   (* the pin mux: pin -> port (identity without it) *)
@@ -544,12 +545,14 @@ let build ?(caps = Barrel_caps.current ()) ?(asks = []) ~board (members : (Ir.in
         | Some r ->
             let lay = r.layout in
             let pchans = chans_of ii.process in
-            let has_chans = lay.chans <> [] in
-            let key = bi.process in
+            (* Barrel.code_key: the one copy rule (review D3: by process
+               name alone, two placements of a process on other pins ran
+               the first one's code, on its pins) *)
+            let key = Barrel.code_key bi in
             let entries, chmap =
-              match Hashtbl.find_opt shared key with
-              | Some x when (not has_chans) && lay.conds = [] -> x
-              | _ ->
+              match Option.bind key (Hashtbl.find_opt shared) with
+              | Some x -> x
+              | None ->
                   (* a new copy of the code *)
                   let chmap =
                     List.map
@@ -602,7 +605,7 @@ let build ?(caps = Barrel_caps.current ()) ?(asks = []) ~board (members : (Ir.in
                   pc := !pc + Array.length ops;
                   let entries = List.map (fun (n, l) -> (n, base + Barrel_code.resolve la.a_label l)) r.entries in
                   let x = (entries, chmap) in
-                  if not has_chans then Hashtbl.replace shared key x;
+                  Option.iter (fun k -> Hashtbl.replace shared k x) key;
                   x
             in
             ignore chmap;

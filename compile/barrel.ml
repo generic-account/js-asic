@@ -178,15 +178,29 @@ let sram_sizes = [ (512, 32); (1024, 32); (2048, 32) ]
 
 type group = { g_name : string; members : inst list }
 
-(* program bits: one copy per distinct process (instances share code, page-relative data) *)
+(* The image's copy rule (barrel_image.ml), the one definition: two
+   instances share one copy of the code only when the code is the same op
+   for op (the same process lowered at the same pins: port numbers are in
+   the code), with the same LDX tables, and it has no host channels,
+   condition entries or soft flags (the image gives each copy its own: they
+   are in the code too). [code_key i] is None for an instance that needs its
+   own copy, else the key equal instances share. *)
+let code_key (i : inst) =
+  match i.lowered with
+  | Some r when r.L.layout.chans = [] && r.layout.conds = [] && r.layout.flags = 0 -> Some (i.process, (Barrel_code.layout_a r.code).a_ops, r.layout.tables)
+  | _ -> None
+
+(* program bits: one copy per instance, but one for the instances that
+   share code ([code_key]); data is page-relative *)
 let program_bits (g : group) =
   let seen = Hashtbl.create 8 in
   List.fold_left
     (fun s i ->
-      if Hashtbl.mem seen i.process then s
-      else (
-        Hashtbl.replace seen i.process ();
-        s + bits (words i)))
+      match code_key i with
+      | Some k when Hashtbl.mem seen k -> s
+      | k ->
+          Option.iter (fun k -> Hashtbl.replace seen k ()) k;
+          s + bits (words i))
     0 g.members
 
 let group_slots g = List.fold_left (fun acc i -> match (acc, slots i) with Some a, Some s -> Some (a + s) | _ -> None) (Some 0) g.members
