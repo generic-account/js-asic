@@ -45,11 +45,11 @@ fi
 if has formal; then
   echo "== formal"
   if [ -z "$CHIP_PKG" ]; then
-    mkdir -p "$R/src"; prlimit --data=3000000000 -- "$H/bin/gen" --top barrel "$R/src" "$ROOT/formal" > "$R/gen.log" 2>&1
+    mkdir -p "$R/src"; prlimit --data=3000000000 -- "$H/bin/gen" "$R/src" "$ROOT/formal" > "$R/gen.log" 2>&1
     make -C "$ROOT" formal > "$R/formal.log" 2>&1; echo "formal rc=$?" >> "$R/formal.log"
   else
     rm -rf "$R/formal"; mkdir -p "$R/src" "$R/formal"; cp "$ROOT"/formal/*.sby "$R/formal/"
-    prlimit --data=3000000000 -- "$H/bin/gen" --top barrel "$R/src" "$R/formal" > "$R/gen.log" 2>&1
+    prlimit --data=3000000000 -- "$H/bin/gen" "$R/src" "$R/formal" > "$R/gen.log" 2>&1
     (cd "$R/formal" && for f in *.sby; do sby -f $f || exit 1; done) > "$R/formal.log" 2>&1; echo "formal rc=$?" >> "$R/formal.log"
   fi
   tail -1 "$R/formal.log"; stamp formal
@@ -63,10 +63,10 @@ fi
 if has src; then
   echo "== src"
   rm -rf "$R/src"; mkdir -p "$R/src" "$R/props"
-  prlimit --data=3000000000 -- "$H/bin/gen" --top barrel "$R/src" "$R/props" > "$R/gen.log" 2>&1
-  cp "$ROOT/src/config_${CHIP_PKG:-barrel}.json" "$R/src/config.json"
+  prlimit --data=3000000000 -- "$H/bin/gen" "$R/src" "$R/props" > "$R/gen.log" 2>&1
+  if [ -z "$CHIP_PKG" ]; then cp "$ROOT/src/config.json" "$R/src/config.json"; else cp "$ROOT/src/config_$CHIP_PKG.json" "$R/src/config.json"; fi
   cp "$ROOT"/src/*.bb.v "$ROOT/src/pdn_cfg.tcl" "$ROOT/src/synth_exclude_cmos5l.cells" "$ROOT/src/pnr.sdc" "$R/src/"
-  # config_barrel.json against the Verilog: every macro instance it places
+  # config.json against the Verilog: every macro instance it places
   # is in the netlist, under its macro
   python3 -I - "$R/src" > "$R/src_check.txt" 2>&1 <<'EOF'
 import json, re, sys, os

@@ -58,7 +58,7 @@ let spi_targets st =
 (* The controller of the board test (Protos.Spi_controller, 3 bytes, mode
    0, SCK 5 MHz) against our target: random bytes both ways. *)
 let spi_controller st =
-  let bn, ca, cb = Test_basic.spi_bench () in
+  let bn, ca, cb = T_basic.spi_bench () in
   let b = Scen.bytes st 3 in
   let b = (if Random.State.bool st then List.hd b lor 0x80 else List.hd b land 0x7F) :: List.tl b in
   List.iter2 (fun n v -> I.write ca "spi_controller" n (bits 8 v)) [ "b0"; "b1"; "b2" ] b;

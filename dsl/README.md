@@ -1,12 +1,12 @@
 # Protocol description DSL, v13
 
 An OCaml library (with a 40-line ppx) for describing wire protocols. Each
-description is built into an IR (`src/ir.ml`). The IR then feeds two
-backends: a Hardcaml reference circuit, and microcode for the chip's
-protocol engines. Neither backend exists yet.
+description is built into an IR (`src/ir.ml`). The IR then feeds the
+reference interpreter (`interp/`) and the barrel compiler (`compile/`).
 
 - `src/proto.mli`: the whole language. Start here.
-- `src/chip.ml`: the engine classes and their limits (plain data, also for `hw/`).
+- `src/limits.ml`: the language's fixed limits (the same for every target).
+- `src/barrel_model.ml`: the barrel target's cost model (`JS_ASIC_TARGET=barrel`).
 - `examples/`: UART, I2C (controller and target), an SPI target, a CAN node
   with fault confinement, an SWD host, 10BASE-T Ethernet, a glitch
   generator, and `boards.ml`, the programs that place them on the chip.
@@ -22,15 +22,14 @@ dune test --root .   # builds every program, prints summaries and the negative c
 - A Tiny Tapeout ASIC (IHP 130 nm, about 1.2 mm², 60 MHz) with pins
   `ui[0..7]` (input), `uo[0..7]` (output) and `uio[0..7]` (bidirectional),
   driven by a host microcontroller.
-- It has a few **engines**. Each is a sequencer running microcode
-  from SRAM, with a shifter, a CRC/LFSR unit, timers, a 16-bit ALU, a line
-  coder and FIFOs. There is no CPU. Engines come in classes of different
-  sizes (`src/chip.ml`, the one source of their limits); a program builds
-  for a chip of 2 `std` engines unless it gives `chip ~engines`.
+- It runs each placed process as an **engine**: on the barrel chip
+  (docs/barrel-rtl.md), a thread of an 8-thread barrel with timed ports.
+  There is no CPU. Without a target (the default) a build checks the
+  language's rules only; `JS_ASIC_TARGET=barrel` adds the barrel chip's
+  resource and deadline checks (proto.mli: Targets).
 - A process runs on one engine. Timing is exact: every step has a stated
-  cost in cycles (about one per operation per 16 bits, what a microcode
-  engine with a 16-bit ALU takes), the checker counts them, and both
-  backends keep to them. Whole transactions run on-chip: the host only loads programs, sets params and
+  cost in cycles (about one per operation per 16 bits), the checker
+  counts them, and the interpreter keeps to them. Whole transactions run on-chip: the host only loads programs, sets params and
   moves FIFO data.
 - Engines can share a pin: open-drain drivers as a wired AND, push-pull
   ones (on a uio pin) as one enabled driver at a time. An output pin can

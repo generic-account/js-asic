@@ -3,7 +3,7 @@
 One command takes every DSL board down to a simulated, synthesized barrel
 chip. The rule: **at any commit where `make rev` ends with "a revision can
 be cut", we can tape out that commit.** Layout is a separate step
-(`make pnr`, below).
+(`make gen` writes its inputs to `src/`, below).
 
 ```
 make rev                      # everything: about 20-30 min on 8 CPUs
@@ -29,12 +29,12 @@ Output goes to `_build/rev/`. The page to read is `summary.md`.
 | step | what it does | tool | output |
 |---|---|---|---|
 | build | the whole tree with ocamlfind (`tools/obuild.sh`, dune-style wrapping). It also works where dune cannot run, so make rev always builds this way. | `make hand` | `_build/hand/bin/*` |
-| check | the checker with the barrel target, one executable per board. A process's checks raise when it is declared, so one board's failure cannot hide another's. | `tools/rev/check.sh` | `check.txt` |
+| check | the checker with the barrel target, one executable per board. A process's checks raise when it is declared, so one board's failure cannot hide another's. Without `JS_ASIC_TARGET` (how jsc, e2e, verif and xcheck build the boards) only the language's rules run, no target's resources or deadlines. | `tools/rev/check.sh` | `check.txt` |
 | image | the barrel back end (ISA A) for every board, then the image builder for every board and every combo, with the fit check. Also the interfaces' self-test. | `jsc -target barrel-a -emit DIR`, `test_trace` | `images/`, `jsc.txt`, `interfaces.txt` |
 | e2e | every board test of `dsl/interp/test` runs against the RTL chip, one process per test (section 3) | `tools/rev/e2e.sh` | `e2e/e2e.txt`, `e2e/<test>.log` |
-| formal | `gen --top barrel` writes the props, then `make formal` (11 SBY proofs) | sby | `formal.log` |
+| formal | `gen` writes the props, then `make formal` (5 SBY proofs: barrel, bchan, cond, host_spi, tport) | sby | `formal.log` |
 | synth | bchip: cell area (yosys, abc area script), longest path to a flop (OpenSTA, typ corner, 60 MHz) | `hw/barrel_area.sh` | `area.txt` |
-| src | the LibreLane inputs for the barrel top: the generated Verilog, `config_barrel.json` as `config.json`, macro blackboxes, PDN script, cell excludes, `pinout_barrel.yaml` | `gen --top barrel` | `src/` |
+| src | the LibreLane inputs for the barrel top: the generated Verilog, `src/config.json`, macro blackboxes, PDN script, cell excludes (what `make gen` writes to the committed `src/`) | `gen` | `src/` |
 | summary | one page: per board the checker, words, data, slots, image fit, e2e result and first divergence; the combos; the chip's area, utilisation and path; formal; the verdict | `tools/rev/summary.py` | `summary.md` |
 
 Every step runs even if an earlier one failed. The verdict says a
@@ -55,11 +55,12 @@ version; readers reject a version they do not know.
 
 | interface | owner | version | consumers |
 |---|---|---|---|
-| IR | `dsl/src/ir.ml` | `Ir.version` 1 | interpreter, checker, both compilers, image builder, trace tolerances |
-| ISA encoding (A, B) | `hw/src/bisa.ml` | `Bisa.version` 4 (ISA A rev 2 + undefined-opcode fault + the condition unit; SFLG's opcode 45 undefined; 4: an RX OUT with keep reads its register, the hunt pattern: a RAW, no encoding change) | compiler (`compile/barrel_*`), image, ISA interpreter (`compile/barrel_check.ml`), the RTL decoder (`hw/src/bdecode.ml`) |
+| IR | `dsl/src/ir.ml` | `Ir.version` 2 | interpreter, checker, both compilers, image builder, trace tolerances |
+| ISA encoding (A; B deleted in round 4, never built) | `hw/src/bisa.ml` | `Bisa.version` 4 (ISA A rev 2 + undefined-opcode fault + the condition unit; SFLG's opcode 45 undefined; 4: an RX OUT with keep reads its register, the hunt pattern: a RAW, no encoding change) | compiler (`compile/barrel_*`), image, ISA interpreter (`compile/barrel_check.ml`), the RTL decoder (`hw/src/bdecode.ml`) |
 | port interface | `hw/src/tport.ml` (spec §1-6) | `Tport.version` 2 (late, x8 tick) | barrel.ml's W stage, bchip, the compiler's port model |
-| program image + host protocol | `hw/src/bhost.ml` | `Bhost.version` 6 (shared clocks, first start, cond records, cond tick select, go clears the cond counts, the boot leaves thread 0 idle); 7 in the non-default chip packages (`pkg` and `pinmux` records; the 1P host's `host_gap`) | image builder (writer), e2e (reader, host), a board host driver |
-| chip package | `hw/pkg/pkg.ml` (`CHIP_PKG`) | packages `default` (today's chip: byte-identical RTL, images and jsc output), `A`, `A8`, `B`, `B8`, `C` (docs/studies/packages.md): threads, ports, any-pin mux, port classes, ~on entries, cond stamps / filters, 1P data SRAM | the RTL (barrel, bchip, bhost, data1p), the checker (`Proto.Barrel`), the compiler and image builder, the props, e2e, `make rev`, `make pnr PKG=`, `make formal-pkg PKG=` |
+| condition unit | `hw/src/cond.ml` | `Cond.version` 3 (the counters' tick select, restarted prescaler) | bchip, the compiler's cond net (`dsl/src/cond_net.ml`), TV |
+| program image + host protocol | `hw/src/bhost.ml` | `Bhost.version` 9 (shared clocks, first start, cond records, cond tick select, go clears the cond counts, the boot leaves thread 0 idle; 8 merges round 4's two 7s: every entry's ready cycle is counted at C's rule, the RTL's only issue policy, and the chip packages' `pkg` and `pinmux` records and the 1P host's `host_gap`, in the non-default packages; 9: the chip ID, a read-only register at 0x32E0 (bchip): the package's number and the Bhost, Bisa, Tport and Cond versions; the image records it (`id`) and the host checks it before the load) | image builder (writer), e2e (reader, host), a board host driver |
+| chip package | `hw/pkg/pkg.ml` (`CHIP_PKG`) | packages `default` (today's chip), `A`, `A8`, `B`, `B8`, `C` (docs/studies/packages.md): threads, ports, any-pin mux, port classes, ~on entries, cond stamps / filters, 1P data SRAM | the RTL (barrel, bchip, bhost, data1p), the checker (`Proto.Barrel`), the compiler and image builder, the props, e2e, `make rev`, `make pnr PKG=`, `make formal-pkg PKG=` |
 | trace format + comparator | `dsl/src/trace.ml` | `Trace.version` 1 | e2e (interpreter and RTL sides), `compile/barrel_trace.ml` (ISA interpreter, untimed) |
 
 **Image** (`.img`, text): program words from address 0, data SRAM
@@ -104,8 +105,8 @@ chip's. `gap` lines record what the chip cannot take yet.
 
 **Ready**: each entry's ready cycle is the compiler's count (the
 thread's first op in X one cycle after its first slot table entry, then
-the issue rule of variant A at its slots along the latest path, plus the
-pipe: exact for variant A, an upper bound for B and C) of the cycles
+the issue rule at its slots along the latest path, plus the pipe: exact
+at 1, 2, 4 or 8 slots, an upper bound at others) of the cycles
 from go to the thread's first port item (OUT, IN, AT, DRV, OUTC, INC),
 WAIT or timer op (ADDT, SETT, TIME: a hold counts from there) reaching
 its port, given its host data are there. The board's
@@ -146,7 +147,7 @@ The comparator takes the interpreter as the reference.
 `e2e/interp.ml` implements the interpreter's interface (`Interp`) over
 two sides: the interpreter itself, and one RTL chip per bench chip
 (`e2e/rtl.ml`). The board tests of `dsl/interp/test` are copied in with
-`Protointerp.Interp` replaced, as `cosim/` does for the old engine.
+`Protointerp.Interp` replaced.
 
 - The interpreter answers every call and drives the bench. The RTL
   therefore sees the reference world (open loop), and the peers on other
@@ -547,13 +548,12 @@ SRAMs, 71.8% core use, longest path 8.69 ns.
 
 1. Write the process in `dsl/fanout/<name>.ml` (or `dsl/examples`), with
    a `let%program <name>_board` that places it.
-2. Add the board to `compile/bin/all_boards.ml` and to
-   `tools/rev/check.sh` (one `fo_board` line). Add the file to the copy
-   lists:
-   - `compile/bin/dune`, `compile/test/dune`, `xcheck/dune`,
-     `cosim/test/dune`, `e2e/test/dune`;
-   - `BOARDS_FO` in `tools/obuild.sh`;
-   - `dsl/fanout/run.ml`.
+2. Add the board to `dsl/boards/all_boards.ml` (the one list) and to
+   `tools/rev/check.sh` (one `fo_board` line). The file itself is picked
+   up by glob: dsl/boards/dune builds every `.ml` of dsl/examples and
+   dsl/fanout into the `protoboards` library that jsc, the tests, xcheck,
+   e2e and verif link; tools/obuild.sh and verif/handbuild.py use the
+   same globs.
 3. Write its board test in `dsl/interp/test/t_*.ml` against a partner:
    cycles worked out by hand, checks against the standard. Add it to the
    file's `tests` list. The e2e picks it up by name.
@@ -570,16 +570,15 @@ SRAMs, 71.8% core use, longest path 8.69 ns.
    "(with uncommitted changes)" if any).
 2. The verdict must read "a revision can be cut at this commit". Archive
    `_build/rev/summary.md` and `_build/rev/images/` with the tag.
-3. `make pnr`:
-   - writes the barrel top to `src/` (`make gen-barrel`) and copies
-     `src/config_barrel.json` over `src/config.json`;
-   - copy `src/pinout_barrel.yaml` into `info.yaml`'s pinout by hand;
-   - commit and push. `.github/workflows/gds.yaml` (tt-gds-action) runs
-     LibreLane, about 70 Actions minutes.
+3. `make gen`:
+   - writes the barrel top to `src/` (its LibreLane config is
+     `src/config.json`), `info.yaml`'s pinout (`Bchip.pinout`) and the
+     cocotb smoke test's stimulus `test/smoke.txt`; CI fails if these
+     differ from what is committed;
+   - commit and push. `.github/workflows/gds.yaml` (tt-gds-action,
+     workflow_dispatch only) runs LibreLane, about 70 Actions minutes.
 
    The same inputs, unstaged, are in `_build/rev/src/`.
 4. Check the GDS run: precheck, gate-level test, timing. Then tag the
    commit.
 
-`make pnr` replaces the engine top in `src/`. `make gen` brings the
-engine top back.

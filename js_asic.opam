@@ -3,7 +3,7 @@ opam-version: "2.0"
 synopsis: "js-asic Tiny Tapeout design"
 depends: [
   "ocaml" {>= "5.3"}
-  "dune" {>= "3.11"}
+  "dune" {>= "3.14"}
   "hardcaml" {>= "v0.17" & < "v0.18"}
   "ppx_hardcaml" {>= "v0.17" & < "v0.18"}
   "ppx_jane" {>= "v0.17" & < "v0.18"}

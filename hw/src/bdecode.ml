@@ -464,7 +464,7 @@ module Asm = struct
 
   (* ALU, register and immediate forms *)
   let alu ?(aux = 0) f rd ra rb = k (B.Alu { f; rd; ra; b = B.R rb; aux })
-  let alui f rd ra imm = k (B.Alu { f; rd; ra; b = B.I imm; aux = 0 })
+  let alui f rd ra imm = k (B.Alu { f; rd; ra; b = B.I imm; aux = (if B.takes_aux f then imm land 0xFFFF else 0) })
   let add rd ra rb = alu B.ADD rd ra rb
   let addi rd ra imm = alui B.ADD rd ra imm
   let sub rd ra rb = alu B.SUB rd ra rb

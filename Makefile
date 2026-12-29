@@ -2,17 +2,17 @@ VENV := test/.venv
 # OSS CAD Suite goes last: its vvp wrapper forces its own Python, which breaks the cocotb venv
 export PATH := $(CURDIR)/$(VENV)/bin:$(PATH):$(HOME)/.local/opt/oss-cad-suite/bin
 
-.PHONY: gen gen-barrel test formal formal-pkg check area hand rev pnr oracles
+.PHONY: gen test formal formal-pkg check hand rev pnr oracles
 
+# the TT deliverable: the barrel chip (hw/src/bchip.ml) as src/<top>.v (with
+# src/config.json and the macro blackboxes, the LibreLane inputs that
+# .github/workflows/gds.yaml builds), info.yaml's pinout, the formal props
+# and the cocotb smoke test's stimulus (test/smoke.txt). Commit what changes.
+GENERATED := src info.yaml test/smoke.txt
 gen:
 	dune build
-	_build/default/hw/bin/gen.exe src formal
-
-# the barrel chip (hw/src/bchip.ml) as the TT top instead of the engine;
-# its LibreLane config is src/config_barrel.json
-gen-barrel:
-	dune build
-	_build/default/hw/bin/gen.exe --top barrel src formal
+	_build/default/hw/bin/gen.exe --info info.yaml src formal
+	_build/default/hw/bin/smoke.exe test/smoke.txt
 
 $(VENV): test/requirements.txt
 	uv venv -q --allow-existing $(VENV)
@@ -34,17 +34,13 @@ formal:
 formal-pkg:
 	dune build hw/bin/gen.exe
 	rm -rf _build/formal_$(PKG) && mkdir -p _build/formal_$(PKG)/src _build/formal_$(PKG)/f
-	CHIP_PKG=$(PKG) _build/default/hw/bin/gen.exe --top barrel _build/formal_$(PKG)/src _build/formal_$(PKG)/f
+	CHIP_PKG=$(PKG) _build/default/hw/bin/gen.exe _build/formal_$(PKG)/src _build/formal_$(PKG)/f
 	cp formal/*.sby _build/formal_$(PKG)/f/
 	cd _build/formal_$(PKG)/f && for f in *.sby; do sby -f $$f || exit 1; done
 
 check: gen
-	@test -z "$$(git status --porcelain -- src)" || { git status --short -- src; echo "src/ is stale: run make gen and commit"; exit 1; }
+	@test -z "$$(git status --porcelain -- $(GENERATED))" || { git status --short -- $(GENERATED); echo "$(GENERATED) are stale: run make gen and commit"; exit 1; }
 	$(MAKE) test formal
-
-area:
-	dune build
-	hw/area.sh
 
 # ---- the revision pipeline (docs/flow.md)
 # hand: the whole tree with ocamlfind alone (tools/obuild.sh), where dune
@@ -62,19 +58,24 @@ hand:
 rev: hand
 	tools/rev/rev.sh $(HAND) $(REV)
 
-# pnr (not part of rev): the barrel top into src/ as the TT GDS action
-# builds it (src/<top>.v, src/config.json from config_barrel.json); commit
-# and push, and .github/workflows/gds.yaml runs LibreLane (~70 Actions
-# minutes). Overwrites the engine top in src/: see docs/flow.md.
-# PKG=<package> (hw/pkg/pkg.ml): that package's chip and src/config_<PKG>.json
-# (tools/pnr_pkg.py: the PnR study's config, the 1P floorplan)
-pnr: gen-barrel
+# pnr (not part of rev): src/ as the TT GDS action builds it (make gen's
+# src/<top>.v and src/config.json); commit and push, and
+# .github/workflows/gds.yaml runs LibreLane (~70 Actions minutes).
+# PKG=<package> (hw/pkg/pkg.ml) is required: the default package does not
+# route (docs/studies/packages.md). Writes that package's chip and
+# src/config_<PKG>.json (tools/pnr_pkg.py: the PnR study's config, the 1P
+# floorplan) as src/config.json. The issue rule is C (the only one).
+ifneq ($(filter pnr,$(MAKECMDGOALS)),)
 ifeq ($(PKG),)
-	cp src/config_barrel.json src/config.json
-else
-	CHIP_PKG=$(PKG) _build/default/hw/bin/gen.exe --top barrel src formal
-	cp src/config_$(PKG).json src/config.json
+$(error make pnr: PKG=<package> required (hw/pkg/pkg.ml; the default package does not route))
 endif
+ifeq ($(wildcard src/config_$(PKG).json),)
+$(error make pnr: no src/config_$(PKG).json for package $(PKG))
+endif
+endif
+pnr: gen
+	CHIP_PKG=$(PKG) _build/default/hw/bin/gen.exe src formal
+	cp src/config_$(PKG).json src/config.json
 	@echo "src/ holds the barrel top and its config: commit and push to run the gds workflow"
 
 # docs/verification.md: translation validation of the barrel ISA A programs

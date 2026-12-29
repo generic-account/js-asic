@@ -7,7 +7,10 @@ Every claim draft.md makes. Status:
   correctness result;
 - **planned**: not built;
 - **open**: a claim we would like to make that the evidence contradicts or
-  does not yet support.
+  does not yet support;
+- **deleted in r4**: history: the row compares issue variants A and B, deleted
+  in r4 (variant C only, docs/single-source.md). It stands as measured
+  then; for C, re-run the evidence.
 
 The commit is the one where the evidence landed. Re-run each one at the
 submission commit.
@@ -19,7 +22,7 @@ submission commit.
 | A1 | 8 threads share one 4-stage F/D/X/W pipeline through an 8-entry slot table | hw/src/barrel.ml; test_barrel.ml "two programs over SPI, then the slot table", "a thread owning all 8 slots" (6c7d4d0) | tested |
 | A2 | The slot table applies atomically at the next slot-0 cycle | formal/barrel.sby (barrel_props.ml) | proven |
 | A3 | Rule A: no two ops of a thread in flight | barrel.sby | proven |
-| A4 | B/C: the stage valid/thread registers carry exactly what was issued and accepted; C's forwarding mux matches a word-level model | barrel.sby (7644d2b) | proven |
+| A4 | B/C: the stage valid/thread registers carry exactly what was issued and accepted; C's forwarding mux matches a word-level model | barrel.sby (7644d2b) | deleted in r4 (was: proven) |
 | A5 | Every issue follows the separation rule shared by the RTL, compiler and checker, for any table | test_barrel.ml "issue timing follows the slot rule for any table", "random programs: the same results on A, B, C; every issue as the rule", exact-gap tests (7644d2b); dsl/src/barrel_model.ml | tested |
 | A6 | A thread's timing never depends on other threads | follows from A2-A5 plus "a blocked op keeps its slot" (barrel.ml); no proof states it as a non-interference property | tested (per-thread proof planned) |
 | A7 | The port meets its contract: exact event times, no lost or duplicated bits, the flags exactly, pins and oe | formal/tport.sby, k-induction against a reference model (4ad2ea8), **at d=4, w=3, lanes off, sim storage** | proven (reduced parameters); shipped parameters open |
@@ -43,9 +46,9 @@ submission commit.
 | C2 | Pin deadlines are derived from the line description with no annotations | dsl/src/barrel_model.ml, docs/studies/barrel-checker.md "Rules" | tested (implemented and exercised); **not proven sound** |
 | C3 | The checker computes the fewest slots per process and the chip fit | barrel-checker.md; dsl/neg/neg.ml `barrel:` cases | tested |
 | C4 | "Decision too fast" errors name the slots or speed that would fit | barrel_model.ml; neg cases; can_node under A | tested |
-| C5 | Checker ≥ compiler on every resource for all 49 instances, on A, B and C | xcheck/xcheck.ml (647c526; 0 broken at 7644d2b) | tested |
+| C5 | Checker ≥ compiler on every resource for all 49 instances, on A, B and C | xcheck/xcheck.ml (647c526; 0 broken at 7644d2b) | deleted in r4 (was: tested) |
 | C6 | Every instance fits 1024 program words; 8,380 words over 35 programs (−25%) | jsc -target barrel-a (ba64c59) | measured, **for bisa's study machine, not tport** |
-| C7 | 46/48/49 instances (A/B/C) fit ≤ 8 slots at top speed in the compiler; 42/43/43 in the checker | barrel-checker.md table (7644d2b) | measured (models) |
+| C7 | 46/48/49 instances (A/B/C) fit ≤ 8 slots at top speed in the compiler; 42/43/43 in the checker | barrel-checker.md table (7644d2b) | deleted in r4 (was: measured (models)) |
 | C8 | The receive split makes spi_target 1 slot at 6 MHz (from >8); jtag 1 slot; swd 4 | barrel-isa-ab.md §3 (ba64c59) | measured (compiler model) |
 | C9 | The optimiser and outliner preserve behaviour | compile/barrel_check.ml: lowered vs final code on an ISA A interpreter, 24 seeded input streams, every entry, all 49 instances | tested (differential, not validation) |
 | C10 | Per-program translation validation | none | planned |

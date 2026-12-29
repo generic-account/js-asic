@@ -178,60 +178,30 @@ let split_lines : string list ref = ref []
 (* the name of a line's port (lines sharing a port: one name) *)
 let line_alias : (string -> string) ref = ref Fun.id
 
+(* An expression's value: Ir_eval's (the one definition, shared with the
+   reference interpreter) over Smt terms; the leaves name inputs, read in
+   the expression's left-to-right order, the state threaded through. *)
+module Ev = Protodsl.Ir_eval.Make (Smt_comb)
+
 let rec eval st (x : expr) : S.t * st =
-  let w = x.width in
+  let cur = ref st in
+  let leaf_v (y : expr) =
+    let v, st' = leaf !cur y in
+    cur := st';
+    v
+  in
+  let v = try Ev.eval ~leaf:leaf_v x with Protodsl.Ir_eval.Unsupported m -> unsupported "%s" m in
+  (v, !cur)
+
+and leaf st (x : expr) : S.t * st =
   match x.e with
-  | Const b -> (S.const_bits b, st)
-  | Reg (Param, _, id) -> (S.var (Names.param id) w, st)
-  | Reg (_, _, id) -> (read_var st id w, st)
-  | Op ("~:", [ a ]) ->
-      let a, st = eval st a in
-      (S.not_ a, st)
-  | Op (("&:" | "|:" | "^:" | "+:" | "-:") as o, [ a; b ]) ->
-      let a, st = eval st a in
-      let b, st = eval st b in
-      let f = match o with "&:" -> S.and_ | "|:" -> S.or_ | "^:" -> S.xor | "+:" -> S.add | _ -> S.sub in
-      (f a b, st)
-  | Op ("==:", [ a; b ]) ->
-      let a, st = eval st a in
-      let b, st = eval st b in
-      (S.eq a b, st)
-  | Op ("<:", [ a; b ]) ->
-      let a, st = eval st a in
-      let b, st = eval st b in
-      (S.ult a b, st)
-  | Op (o, _) -> unsupported "operator %s" o
-  | Mux (s, cases) ->
-      let sv, st = eval st s in
-      let vs, st = eval_list st cases in
-      let n = List.length vs in
-      let last = List.nth vs (n - 1) in
-      (* index past the list: the last *)
-      let rec build i = function
-        | [] -> last
-        | [ v ] -> if i = n - 1 then v else last
-        | v :: rest -> S.ite (S.eq sv (S.of_int ~width:sv.width i)) v (build (i + 1) rest)
-      in
-      (if sv.width < 62 && n > 1 lsl sv.width then unsupported "mux with more cases than its selector reaches");
-      (build 0 vs, st)
-  | Select (a, hi, lo) ->
-      let a, st = eval st a in
-      (S.extract a hi lo, st)
-  | Concat l ->
-      let vs, st = eval_list st l in
-      (S.concat_list vs, st)
-  | Shift (amt, l) ->
-      let av, st = eval st amt in
-      let vs, st = eval_list st l in
-      let rec build i = function
-        | [] -> S.zero w
-        | v :: rest -> S.ite (S.eq av (S.of_int ~width:av.width i)) v (build (i + 1) rest)
-      in
-      (build 0 vs, st)
+  | Reg (Param, _, id) -> (S.var (Names.param id) x.width, st)
+  | Reg (_, _, id) -> (read_var st id x.width, st)
   | Is (p, lvl) ->
       let v, st = sample st (Names.pin_key p) in
       ((if lvl = Low then S.bnot v else v), st)
   | Rises _ | Falls _ | Stable _ | Has_data _ | Has_room _ -> sample st (cond_key x)
+  | _ -> eval st x
 
 and eval_list st l =
   let vs, st = List.fold_left (fun (acc, st) x -> let v, st = eval st x in (v :: acc, st)) ([], st) l in

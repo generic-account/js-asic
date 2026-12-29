@@ -5,7 +5,7 @@
    comments or by small reference encoders here (independent of the
    interpreter). *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 module B = Hardcaml.Bits

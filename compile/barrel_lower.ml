@@ -108,23 +108,26 @@ let use_dbnz = ref (flag "JS_BARREL_DBNZ" true) (* DBNZ for counted loops *)
 let use_fused = ref (flag "JS_BARREL_FUSE" true) (* OUTC / INC: a channel word straight to / from a port *)
 let use_pcfgi = ref (flag "JS_BARREL_PCFGI" true) (* PCFGI: a configuration register from an immediate *)
 
-(* tport mode bits (hw/src/tport.ml section 2) *)
+(* tport mode bits and extended registers: Tport's (hw/src/tport.ml section 2), as masks *)
 module Pm = struct
-  let idle_lvl = 1
-  let idle_drv = 2
-  let od = 4
-  let manch = 8
-  let ck = 16
-  let csel k = (k land 3) lsl 6
-  let erise = 0x100
-  let efall = 0x200
-  let es = 0x400
-  let rsy = 0x800
-  let hs = 0x1000 (* the hunt: an RX item from idle first finds its data (the pattern) *)
-  let lanes = 0x8000
+  module T = Js_asic.Tport
+
+  let m b = 1 lsl b
+  let idle_lvl = m T.m_idle_lvl
+  let idle_drv = m T.m_idle_drv
+  let od = m T.m_od
+  let manch = m T.m_manch
+  let ck = m T.m_ck
+  let csel k = (k land 3) lsl T.m_csel
+  let erise = m T.m_erise
+  let efall = m T.m_efall
+  let es = m T.m_es
+  let rsy = m T.m_rsy
+  let hs = m T.m_hs (* the hunt: an RX item from idle first finds its data (the pattern) *)
+  let lanes = m T.m_lanes
   (* extended registers (CFG reg 3, number) *)
-  let x_rnet = 0 (* bit 0 rn: reads from net rsel (bits 2:1) *)
-  let x_co = 1 (* bit 0 co, 1 cpol (clock idle level), 2 cpha (read at the trailing edge), 3 cod (open-drain clock) *)
+  let x_rnet = T.x_rnet (* bit 0 rn: reads from net rsel (bits 2:1) *)
+  let x_co = T.x_ck (* bit 0 co, 1 cpol (clock idle level), 2 cpha (read at the trailing edge), 3 cod (open-drain clock) *)
   let x_wait = Js_asic.Tport.x_none (* no register: PCFG to it only waits for the port's idle *)
   let x_tick = Js_asic.Tport.x_tick (* bits 1:0: the timer counts 1, 16 or 256 cycles (Barrel_model.ticks) *)
 end
@@ -3282,8 +3285,16 @@ and drain_checked st fr =
     | (C.Lab lb as c) :: rest when not (List.mem lb (Lazy.force targets)) -> let r, l = find rest in (r, Option.map (fun l -> c :: l) l)
     | _ -> (`None, None)
   in
+  (* r4: the issue rule checks no ~on while the thread's port op is in D,
+     X or W, and a port's flags reach the check the cycle after its W: an
+     OFF fetched right behind the last read's IN (2 cycles after its X)
+     would disarm the handler before a difference in the last bits fires
+     it. An OFF of no entry first (a control op: the next fetch waits
+     until it has left X, 3 cycles) puts the OFF's fetch, where the check
+     is made, there. *)
+  let settle () = emit st (Off { mask = 0 }) in
   match find st.c.rev with
-  | `Drained, _ -> ()
+  | `Drained, _ -> settle ()
   | `Keep n, Some rev ->
       st.c.rev <- rev;
       let r = alloc st in
@@ -3291,7 +3302,8 @@ and drain_checked st fr =
       st.drain_ins <- i :: st.drain_ins;
       emit st i;
       event_ev st Ev_rd (match n with N k -> max 1 (k / lanes fr.line) | Nr _ -> 1);
-      release st r
+      release st r;
+      settle ()
   | _ ->
       (* the last word comes from a bit subroutine or a branch (stuffing):
          not drained *)
@@ -4254,7 +4266,7 @@ let line_mode (l : line) =
   match l.timing with
   | Period { bit; sample; _ } ->
       let p = time_min bit in
-      (Tperiod, p, match sample with Some s -> time_min s | None -> if l.coding = Manchester then 3 * p / 4 else p / 2)
+      (Tperiod, p, match sample with Some s -> time_min s | None -> Ir.read_point l.coding p)
   | Clocked { t_low; t_high; _ } -> (Tours, time_min t_low + time_min t_high, time_min t_low)
   | Clocked_by { min_period; _ } -> (Ttheirs, time_min min_period, time_min min_period / 2)
   | Pulses { zero; one; read } ->
@@ -4314,7 +4326,7 @@ let runtime_period (l : line) =
    counts its phase from the release (tport cod): it takes the 3. A
    stretch or an early pull (clock synchronisation) the port does not
    follow. *)
-let od_rise (clock : pin) = if clock.kind = Open_drain then Chip.latency_out + Chip.latency_in else 0
+let od_rise (clock : pin) = if clock.kind = Open_drain then Limits.latency_out + Limits.latency_in else 0
 (* /r3-de *)
 
 (* The data port's configuration for a transfer, and (our clock without
@@ -4339,17 +4351,16 @@ let line_conf st (l : line) ~recv ~chars ~readback =
   match l.timing with
   | Period { bit; sample; resync } ->
       let p = time_min bit in
-      (* r4-oracles: a Manchester receive's a = 3p/4, floored, stays: the
-         port takes the first edge MORE than a cycles after the last
-         middle (edges at +1..+a are ignored), so its threshold is
+      (* r4-oracles: a Manchester receive's a = 3p/4, floored (Ir.read_point),
+         stays: the port takes the first edge MORE than a cycles after the
+         last middle (edges at +1..+a are ignored), so its threshold is
          3p/4 + 1, = the interpreter's (3p+3)/4 (manchester_gap) at
          eth10's 6 cycles (5); measured on the RTL with the oracle's
          jitter sweep (docs/verification-oracles.md: a = 5 made it fail
          from +-4 ns). At p = 4k+0 the port's threshold is one cycle
          later than the interpreter's (3k + 1 vs 3k): both separate a
          boundary (+2k) from a middle (+4k). *)
-      let a = match sample with Some s -> time_min s | None -> if l.coding = Manchester then if recv then 3 * p / 4 else p / 2 else p / 2 in
-      (* /r4-oracles *)
+      let a = match sample with Some s -> time_min s | None -> if recv then Ir.read_point l.coding p else p / 2 (* a send reads back half way *) in
       let es = if chars then Pm.es lor (if l.idle = Low then Pm.erise else Pm.efall) else 0 in
       let rsy = if resync <> None then Pm.rsy lor Pm.efall else 0 in
       (* phases over 4095 cycles: the port's tick select (x8), constant
