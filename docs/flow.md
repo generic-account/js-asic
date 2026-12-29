@@ -342,8 +342,28 @@ SRAMs, 71.8% core use, longest path 8.69 ns.
   audio_clocks (8 alone, the image's sum is 10: 14 ops in the frame's
   first bit). jsc -v prints why at 8 slots (JS_WHY_K=k: at k) and the
   slots alone; E2E_DETAILS=1 the same and the listing per e2e program.
+- **round 4, size** (r4-e2e-size): Barrel_opt's liveness and values are
+  sharper: an ~on target's live-in is live only where its ON may be armed
+  (a forward flow: ON arms, OFF and the fire disarm, a start disarms all);
+  a CALL's live-in is its callee's summary plus what is live after it (not
+  everything); an RX word (keep, no tx) on a port that never hunts reads
+  no register; a load or LDI of the value its register holds goes; a MOV
+  of a CALL's result names the source too (its reads go to the source);
+  INS into a known 0 at bit 0 is an EXT (all 16 bits: a copy); CMP #imm8
+  and its Z / NZ / C branch fuse into BEQI / BNEI / BLTUI. The image: when
+  the threads' counts with the work between them (slots_a) exceed the
+  table, the one that gives up most runs at its transfers' own count, late
+  between transfers, until they fit (dshot fits again: 1,1,1,4; e2e PASS);
+  an image with held entries whose first-start CLR copies do not fit is
+  refused (it was silent). probe_and_can: program 1103 -> 1024 words with
+  its first starts (can_node 975 -> 874, swd_host 123), fits; usb_device
+  alone >8 -> 4. Left: both boards' slot entries (12 > 8: can_node 8 +
+  swd_host 4; hdlc_transmitter 8 + hdlc_receiver 4) and hdlc's data SRAM
+  (1104 > 1024: two 512-byte rings at a word a byte; packing them needs
+  odd-length streams on a packed ring, a host convention).
 - Images that do not fit: slots > 8 (biss, sd, fb_rx), the
-  program or data SRAM (lin, dmx512, hdlc, probe_and_can). A clock pin
+  program or data SRAM (lin, dmx512, hdlc), slot entries (hdlc,
+  probe_and_can). A clock pin
   that several data ports clock in turn (jtag: tap and scan; qspi: spi
   tx, spi rx and quad) fits since round 2: bchip's shared-clock pin
   drivers (1 + j: clock nets 2j and 2j + 1 merged; 3: all four).
