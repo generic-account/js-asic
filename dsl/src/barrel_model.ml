@@ -441,6 +441,23 @@ let rec ops x =
 
 let rec dest_parts d = match d.e with Concat l -> List.concat_map dest_parts l | _ -> [ d ]
 
+(* r4-fuzz3 (F2): a receive's field with a constant ~bits c below its
+   width reads its first c bits in wire order (Msb_first: the top ones),
+   the rest 0, as the interpreter does. Each word of the field's parts
+   (dest_parts, the first the top; [rx_parts_lo]: each with its lowest
+   bit in the field) reads [rx_bits_cover]: (m, sh) the m bits it takes
+   (one read, the word's alignment) moved up by sh, or (0, 0): none read,
+   the word 0. The lowering (barrel_lower's receive field) and the cost
+   model below both use it. *)
+let rx_parts_lo (parts : expr list) =
+  let _, l = List.fold_right (fun (p : expr) (lo, acc) -> (lo + p.width, (p, lo) :: acc)) parts (0, []) in
+  l
+
+let rx_bits_cover ~lsb ~width ~count ~lo ~n =
+  let clo, chi = if lsb then (0, count - 1) else (width - count, width - 1) in
+  let a = max lo clo and b = min (lo + n - 1) chi in
+  if a > b then (0, 0) else (b - a + 1, a - lo)
+
 (* a store: ST a word, a part of a concatenation also its INS *)
 let stores d = match d.e with Concat l -> sum (fun p -> (3 * chunks p.width)) (List.concat_map dest_parts l) | _ -> chunks d.width
 
@@ -739,6 +756,7 @@ type frame = {
   nrzi : bool;
   ln : int; (* lanes *)
   mutable lost : bool;
+  mutable bitwise : bool; (* r4-fuzz3 (F2): after a software hunt: reads a bit a read (port_in) *)
 }
 
 let lanes (l : line) = List.fold_left (fun m p -> max m (List.length (members p))) 1 (List.filter_map Fun.id [ l.tx; l.rx ])
@@ -761,7 +779,37 @@ let port_out st fr n =
     op st 1;
     event st Out (max 1 (n / fr.ln)))
 
-let port_in st fr n =
+(* r4-skip: a bitwise read of this many bits or more is a counted loop (barrel_lower's port_in) *)
+let bit_loop_min = 8
+
+let rec port_in st fr n =
+  if fr.frecv && fr.bitwise && fr.ln = 1 then port_in_bitwise st fr n
+  else port_in_word st fr n
+
+(* r4-fuzz3 (F2): after a software hunt the lowering reads with the hunt's
+   1-bit item, a bit a read (port_in's bitwise): no RX item of another
+   size; 8 bits or more a loop (LDI the count and the word; a pass: IN,
+   the shift in (2), DBNZ; then SHR on Lsb lines under 16 bits), else
+   unrolled (IN and INS a bit, an LDI first) *)
+and port_in_bitwise st fr n =
+  if n >= bit_loop_min then (
+    op st 2;
+    if st.acc > 0 then event st Out 0;
+    loop st (Some n) (fun () ->
+        op st 1;
+        event ~rx:true st In 1;
+        op st 3;
+        event st Out 0);
+    if fr.lsb && n < 16 then op st 1)
+  else
+    for i = 0 to n - 1 do
+      op st (if i = 0 then 2 else 1);
+      event ~rx:true st In 1;
+      op st 1
+    done;
+  if fr.nrzi then op st 7
+
+and port_in_word st fr n =
   if (not fr.frecv) && not fr.oe then (
     op st (if !de_on then 3 else 2) (* lx-clock: + the DE word *);
     event st Out (max 1 (n / fr.ln)));
@@ -1056,6 +1104,26 @@ let soft_pulses ?(rx = false) st key ~bit ~size =
 let steps_ref : (st -> node list -> unit) ref = ref (fun _ _ -> ())
 
 (* an out-of-line handler: abort the port, run its steps (no trace) *)
+(* r4-fuzz3 (F3): a receive's stream of a constant count over 2 passes
+   runs its last pass after the loop (the lowering's stream), so the next
+   read's RX item of another size can go before that pass's IN (rx_item):
+   tport repeats a rep word whose last read has passed, so an item queued
+   after it lands a word late *)
+let stream_peel ~recv ~until iters = recv && (not until) && match iters with Some n -> n > 2 | None -> false
+
+(* r4-fuzz3 (F2): a software hunt's compare is one BEQI when the pattern
+   (wire order, the newest bit at bit 0) fits its 8-bit immediate (the
+   lowering's hunt; the cost model's pass) *)
+let shunt_bi wire = wire >= 0 && wire <= 255
+
+(* r4-fuzz3 (F2): a software hunt's register before the first bit: w - 1
+   copies of the complement of the pattern's first (oldest) bit, so a
+   window with a bit from before the hunt differs in its first bit (the
+   interpreter compares from the w-th bit read) *)
+let shunt_init ~w wire = if w <= 1 || (wire lsr (w - 1)) land 1 = 1 then 0 else (1 lsl (w - 1)) - 1
+
+let rev_bits w v = List.fold_left (fun a i -> if v land (1 lsl i) <> 0 then a lor (1 lsl (w - 1 - i)) else a) 0 (List.init w Fun.id)
+
 (* r4-fuzzfix: an ~else_ block is not a timing cut: a junction goes on
    in it from the transfer the ~else_ leaves (the lowering's else_label
    reads this flag; JS_BARREL_ELSE_JUNCTION=0 restores the cut) *)
@@ -1196,17 +1264,22 @@ and item st fr ~sending (n : node) =
       else (
         flush_pending st fr;
         flush_skip st fr;
+        (* r4-fuzz3 (F2): a constant ~bits below the width (rx_bits_cover) *)
+        let cnt = match bits with Some nb -> (match const_int nb with Some c when c < x.width -> Some c | _ -> None) | None -> None in
         List.iter
-          (fun (p : expr) ->
+          (fun ((p : expr), lo) ->
             for k = 0 to chunks p.width - 1 do
               let nb = min 16 (p.width - (16 * k)) in
-              get_word st fr nb;
-              crc_feed st fr nb;
-              op st 1
+              let m, sh = match cnt with Some c -> rx_bits_cover ~lsb:fr.lsb ~width:x.width ~count:c ~lo:(lo + (16 * k)) ~n:nb | None -> (nb, 0) in
+              if m = 0 then op st 2 (* the word 0: LDI, ST *)
+              else (
+                get_word st fr m;
+                crc_feed st fr m;
+                op st (1 + if sh > 0 then 1 else 0) (* SHL by sh *))
             done;
             got st p;
             sflag st p)
-          (dest_parts x))
+          (rx_parts_lo (dest_parts x)))
   | Expect (c, else_) ->
       if sending then put_const st fr c
       else (
@@ -1579,10 +1652,13 @@ and stream st fr ~sending (s : node) =
       | Some 1, false -> one_pass ()
       | Some n, false when n <= 2 -> for _ = 1 to n do one_pass () done
       | _ ->
-          op st (if cnt then 1 else if iters <> None then 2 else 0);
-          loop st iters (fun () ->
+          let peel = (not cnt) && stream_peel ~recv:(not sending) ~until:(until <> None) iters in
+          (* r4-fuzz3: a constant count: LDI, no zero test *)
+          op st (if cnt then 1 else match iters with Some n when n > 0 -> 1 | Some _ -> 2 | None -> 0);
+          loop st (if peel then Option.map (fun n -> n - 1) iters else iters) (fun () ->
               one_pass ();
-              op st (if cnt || iters <> None then 2 else 1)));
+              op st (if cnt || iters <> None then 2 else 1));
+          if peel then one_pass ());
       if count <> None then op st 1
   | _ -> ()
 
@@ -1646,7 +1722,7 @@ let rec first_item = function
 
 let mk_frame line ~recv =
   { line; frecv = recv; lsb = line.bit_order = Lsb_first; oe = not recv; pend = []; skip = 0; fsoft = None; chars = None; have = 0; pieces = 0; crcs = []; pars = 0;
-    nrzi = line.coding = Nrzi; ln = lanes line; lost = false }
+    nrzi = line.coding = Nrzi; ln = lanes line; lost = false; bitwise = false }
 
 (* the port's hunt serves a receive whose first read takes at least the
    pattern's width (compile/barrel_lower.ml's hw_hunt_ok, rule for rule):
@@ -2066,16 +2142,31 @@ let transfer st (line : line) ~recv (hunt : hunt option) (its : node list) =
             | None -> ())
         | Some h, _ ->
             (match h.within with Some wx when const_int wx = None -> op st (eval st wx + 1) | _ -> ());
-            op st 1;
-            (* a software hunt: shift and compare a word at a time *)
+            (* a software hunt (barrel_lower's hunt): its 1-bit RX item and
+               the pattern register's LDI; then a pass a bit: IN, NRZI's
+               decode (XOR, SHR, SUBC, AND), the compare (a 1-bit
+               pattern: BI; else ADD, OR, AND below 16 bits, CMP, B), the
+               loop's branch (JMP; ~within: DBNZ). r4-fuzz3 (F2): a bit a
+               pass, the work after the IN the pass's own (a zero-bit
+               event, as the lowering), not a 16-bit word with its work
+               once *)
+            let w = h.pattern.width in
+            let wire = match const_int h.pattern with Some v -> if fr.lsb then rev_bits w v else v | None -> 0 in
+            let wire = if fr.nrzi then lnot wire land ((1 lsl w) - 1) else wire in
+            op st (if w > 1 then 2 else 1);
+            if st.acc > 0 then event st Out 0;
             loop st None (fun () ->
                 op st 1;
-                event ~rx:true st In 16;
-                op st 10);
+                event ~rx:true st In 1;
+                let clk = match line.timing with Clocked _ -> 1 | _ -> 0 (* our clock without clock-out: a clock bit a pass *) in
+                op st (clk + (if fr.nrzi then 4 else 0) + (if w = 1 then 1 else 2 + (if w < 16 then 1 else 0) + if shunt_bi wire then 1 else 2) + 1);
+                event st Out 0);
             (* r4-slots: the compiler then reads the frame a bit a read with
                the hunt's item (IN, INS, a clock word on our clock without
                clock-out), and decodes NRZI and sends clocks in the hunt:
-               program words only *)
+               r4-fuzz3 (F2): the reads costed so (port_in_bitwise), the
+               clocks in program words *)
+            fr.bitwise <- true;
             (let rec bits l =
                List.fold_left
                  (fun a (n : node) ->
@@ -2088,7 +2179,7 @@ let transfer st (line : line) ~recv (hunt : hunt option) (its : node list) =
                      | _ -> 0)
                  0 l
              in
-             st.words <- st.words + (3 * bits its) + 8);
+             if match line.timing with Clocked _ -> true | _ -> false then st.words <- st.words + bits its + 8);
             if h.within <> None then (
               handler st h.else_;
               op st 1;

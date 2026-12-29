@@ -3,7 +3,8 @@
    checker, the compiler and image, the interpreter against the barrel
    chip's RTL on the loopback bench). With a case name: that case only;
    DRY=1: the checker and compiler only. REPRO_OUT=dir: both traces of
-   each (default _build/fuzz-repro). Prints each case's outcome and what
+   each (default _build/fuzz-repro); LISTW=inst,...: the compiler's
+   listing of those instances. Prints each case's outcome and what
    the interpreter (the reference) expects. *)
 open Fuzz_dsl_lib
 open Ast
@@ -113,17 +114,31 @@ let cases =
       "Manchester, a skip of 1 bit then d = 0: idle high to 21, then 4 zeros (high, low halves) from 21; the RTL sends 1 change and then nothing (s11_140, s12_74)",
       { (single ~period:20 [ Send ("l0", [ Skip 1; Field ("d", None) ]) ]) with lines = [ { (l0 ~period:20 ()) with coding = `Manchester } ] } );
     ( "f2_hunt_short_read",
-      "pa sends d = 0 (4 bits); pb hunts 4'h1 then reads 3 bits: rd = e... the interpreter pushes 0xe; the RTL 0xf (s12_70)",
+      "period 24: pa sends d = 0 (4 bits); pb hunts 4'h1 then reads 3 bits (~bits:3 of 4): rd = 0xe (111 from the idle, the top 3); the RTL read the whole width, 0xf (s12_70)",
       { procs = [ { pname = "pa"; body = [ Send ("l0", [ Field ("d", None) ]) ] }; { pname = "pb"; body = [ Hunt ("l1", K (4, 1), [ Field ("rd", Some 3) ]); Push ("rout", Ures (R "rd", 16)) ] } ];
-        lines = [ l0 ~period:20 (); { (l0 ~period:20 ()) with lname = "l1"; tx = None; rx = Some "i0" } ]; host = { writes = [ ("p", 0); ("q", 0) ]; pushes = [] } } );
+        lines = [ l0 ~period:24 (); { (l0 ~period:24 ()) with lname = "l1"; tx = None; rx = Some "i0" } ]; host = { writes = [ ("p", 0); ("q", 0) ]; pushes = [] } } );
+    ( "f2_bits_msb_receive",
+      "no hunt, Msb, period 40: after a 0 bit, field ~bits:3 ra of p = 0xa5: ra = 0xa0; the RTL read all 8 bits, 0xa5",
+      pair [ Reserved (K (1, 0)); Field ("p", None) ] [ wait_fall; Receive ("l1", [ Reserved (K (1, 0)); Field ("ra", Some 3) ]); push "ra" ] );
     ( "f2_hunt_idle_overrun",
-      "pb hunts 4'hb on an idle line (period 8), then a 1-bit field: it waits, no fault; the RTL's ui0 overruns at 29 (s12_47)",
+      "checker refuses: pb hunts 4'hb on an idle line at period 8 (a pass: IN, shift, compare, loop, 6 ops); the RTL's ui0 overran at 29, the pass timed as its IN alone (s12_47)",
       { procs = [ { pname = "pa"; body = [] }; { pname = "pb"; body = [ Hunt ("l1", K (4, 0xb), [ Field ("rf", None) ]) ] } ];
         lines = [ l0 ~period:8 (); { (l0 ~period:8 ()) with lname = "l1"; tx = None; rx = Some "i0" } ]; host = { writes = [ ("p", 0); ("q", 0) ]; pushes = [] } } );
+    ( "f2_hunt_stuffed_bit",
+      "checker refuses: hunt 4'h1, then stuffed ~after:5 [field rf], period 16 (as above); the RTL's ui0 overran at 105 (s11_213; at 24 it passes)",
+      { procs = [ { pname = "pa"; body = [ Send ("l0", [ Reserved (K (3, 0)) ]) ] }; { pname = "pb"; body = [ Hunt ("l1", K (4, 1), [ Stuffed { after = 5; selse = Some [ Fail 1 ]; sover = [ Field ("rf", None) ] } ]) ] } ];
+        lines = [ l0 ~period:16 (); { (l0 ~period:16 ()) with lname = "l1"; tx = None; rx = Some "i0" } ]; host = { writes = [ ("p", 0); ("q", 0) ]; pushes = [] } } );
     ( "f3_stream_then_bit",
-      "Lsb, period 40: pa sends a word of inq (none: 0) then g = 0; pb reads a stream word into rin then rg: pushes rg = 0; the RTL 1 (s11_224)",
+      "Lsb, period 40: pa sends a word of inq (none: 0) then g = 0; pb reads a stream word into rin then rg: pushes rg = 0; the RTL 1 (s11_224: the 1-bit item queued after the INC, behind the 8-bit word's repeat)",
       { procs = [ { pname = "pa"; body = [ Send ("l0", [ Stream ("inq", 1); Field ("g", None) ]) ] }; { pname = "pb"; body = [ Receive ("l1", [ Stream ("rin", 1); Field ("rg", None) ]); Push ("rout", Ures (R "rg", 16)) ] } ];
         lines = [ l0 ~lsb:true ~period:40 (); { (l0 ~lsb:true ~period:40 ()) with lname = "l1"; tx = None; rx = Some "i0" } ]; host = { writes = [ ("p", 0); ("q", 0) ]; pushes = [] } } );
+    ( "f3_stream3_then_bit",
+      "as f3_stream_then_bit with 3 words (a loop): rg = 0; the RTL 1 (the item after the loop's last INC)",
+      { procs = [ { pname = "pa"; body = [ Send ("l0", [ Stream ("inq", 3); Field ("g", None) ]) ] }; { pname = "pb"; body = [ Receive ("l1", [ Stream ("rin", 3); Field ("rg", None) ]); Push ("rout", Ures (R "rg", 16)) ] } ];
+        lines = [ l0 ~lsb:true ~period:40 (); { (l0 ~lsb:true ~period:40 ()) with lname = "l1"; tx = None; rx = Some "i0" } ]; host = { writes = [ ("p", 0); ("q", 0) ]; pushes = [] } } );
+    ( "f3_skip_stream_then_bit",
+      "Lsb, period 40: a 0 bit, 3 stream words, g = 0; pb after the fall: reserved 1, the stream (its first word one item with the bit), rg: rg = 0; the RTL 1",
+      pair ~lsb:true [ Reserved (K (1, 0)); Stream ("inq", 3); Field ("g", None) ] [ wait_fall; Receive ("l1", [ Reserved (K (1, 0)); Stream ("rin", 3); Field ("rg", None) ]); push "rg" ] );
     ( "f4_on_has_data",
       "machine ~on:[has_data inq, S0] S0 (S0 -> push out 0); the host pushes 8: pa pushes 0; the RTL pushes nothing (s11_270)",
       { (single [ Machine { start = 0; on = [ (Has_data "inq", 0) ]; states = [ (0, [ Push ("out", K (16, 0)) ]) ] } ]) with host = { writes = [ ("p", 0); ("q", 0) ]; pushes = [ ("inq", [ 8 ]) ] } } );
@@ -159,6 +174,20 @@ let () =
   List.iter
     (fun (n, want, p) ->
       if only = None || only = Some n then (
+        (* LISTW=a,b: the compiler's listing of instances a and b, built
+           without the checker's barrel rules (its target Neutral) *)
+        (match Sys.getenv_opt "LISTW" with
+        | Some w -> (
+            let t0 = !Protodsl.Proto.target in
+            Protodsl.Proto.target := Protodsl.Proto.Neutral;
+            let ir = try Ok (Build.program ("re_" ^ n) p) with e -> Error e in
+            Protodsl.Proto.target := t0;
+            match ir with
+            | Ok ir -> (
+                try Jscompile.Barrel.report ~words_of:(String.split_on_char ',' w) (Jscompile.Barrel.compile_program ir.prog_name ir)
+                with e -> print_endline (Printexc.to_string e))
+            | Error e -> print_endline (Printexc.to_string e))
+        | None -> ());
         let o = if Sys.getenv_opt "DRY" <> None then Runner.dry ("re_" ^ n) p else Runner.run ~trace_dir:dir ("re_" ^ n) p in
         let s =
           match o with
