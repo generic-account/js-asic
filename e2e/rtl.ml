@@ -58,6 +58,12 @@ type t = {
   mutable seen : (int * int) list; (* thread -> the cycle after go its first item was in X *)
   table : Cs.Reg.t option; (* the active slot table *)
   mutable arm : int option; (* go is on its way: the hold, set at the cycle its table applies *)
+  (* r4-e2e-start: the closed-loop reference's hooks (e2e/interp.ml):
+     each cycle from cycle 0, before it runs, with the bench's levels; and
+     each host call as the chip takes it (the cycle its last frame ended,
+     [now]): op, instance, name, the value (None: a pop given up) *)
+  mutable on_cycle : int -> bool array -> unit;
+  mutable on_host : string -> string -> string -> string option -> unit;
 }
 
 let names = [ "port_flags"; "slot_ctr"; "slot_table"; "sched_vx"; "sched_tidx"; "pcx" ]
@@ -122,18 +128,19 @@ let create img =
       seen = [];
       table = Cs.lookup_reg_by_name sim "slot_table";
       arm = None;
+      on_cycle = (fun _ _ -> ());
+      on_host = (fun _ _ _ _ -> ());
     }
   in
   let t = { t with rec_ = Trace.pins t.trace } in
-  t.i.rst_n := Bits.gnd;
   t.i.ui_in := Bits.of_int ~width:8 0x80;
   t.i.ena := Bits.vdd;
-  Cs.cycle sim;
-  Cs.cycle sim;
-  t.i.rst_n := Bits.vdd;
-  for _ = 1 to 4 do
-    Cs.cycle sim
-  done;
+  (* a real reset (Cyclesim does not simulate bchip's asynchronous reset:
+     hw/src/reset_model.ml); in reset the pads are safe: every uio
+     released, uo low (MISO 0, cs_n high) *)
+  Js_asic.Reset_model.pulse (Js_asic.Reset_model.create ()) sim t.i.rst_n ~during:(fun () ->
+      if value t.o.uio_oe <> 0 || value t.o.uo_out <> 0 then
+        failwith (Printf.sprintf "e2e: in reset uio_oe %02x uo %02x (want 0 0)" (value t.o.uio_oe) (value t.o.uo_out)));
   t
 
 let submit t frames k = Queue.add { frames; k } t.jobs
@@ -201,6 +208,7 @@ let cycle t =
   t.i.uio_in := Bits.of_int ~width:8 !uio;
   let tbl () = match t.table with Some r -> Some (Cs.Reg.to_bits r) | None -> None in
   let before = if t.arm <> None then tbl () else None in
+  if started t && now t >= 0 then t.on_cycle (now t) t.levels;
   Cs.cycle t.sim;
   (* go's table applied at this edge: the next cycle is go's slot-0 cycle *)
   (match t.arm with
@@ -362,7 +370,27 @@ let ready_report t =
 
 (* ---------------- Host calls (queued) ---------------- *)
 
-let host_ev t op inst name value = Trace.add t.trace (Host { t = now t; op; inst; name; value })
+let host_ev t op inst name value =
+  Trace.add t.trace (Host { t = now t; op; inst; name; value });
+  t.on_host op inst name (Some value)
+
+(* r4-e2e-start: a start or a param write after go waits, as a host does,
+   until the thread is not running (the bench made the call with the
+   reference's instance idle: Interp.start and write are idle only); the
+   status read again first in the queue, at most [idle_polls] times *)
+let idle_polls = 200
+
+let when_idle t tid frames k =
+  if not (started t) then submit t frames k
+  else
+    let rec poll n =
+      (H.status_ops ~tid, fun res ->
+        let running = match res with [ b ] -> let r, _, _, _ = H.status_of b in r | _ -> false in
+        if running && n < idle_polls then (let fr, k' = poll (n + 1) in submit_front t fr k') else submit_front t frames k)
+    in
+    let fr, k' = poll 0 in
+    submit t fr k'
+
 
 let thread t inst = match H.thread t.img inst with Some th -> th | None -> failwith ("e2e: no thread for " ^ inst)
 
@@ -372,7 +400,7 @@ let start t inst tr =
   | None -> failwith ("e2e: no entry " ^ tr)
   | Some pc ->
       if not (started t) then t.pre_started <- (th.tid, tr) :: List.remove_assoc th.tid t.pre_started;
-      submit t (H.start_ops ~tid:th.tid ~pc) (fun _ -> host_ev t "start" inst tr "-")
+      when_idle t th.tid (H.start_ops ~tid:th.tid ~pc) (fun _ -> host_ev t "start" inst tr "-")
 
 let stop t inst =
   let th = thread t inst in
@@ -385,7 +413,7 @@ let reg t inst name =
 let write t inst name v =
   let th, r = reg t inst name in
   let ops = List.concat (List.map2 (fun off w -> if off >= 0 then [ H.Write (H.data_base + (2 * H.word_addr th off), H.le16 w) ] else []) r.r_offs (H.split r.r_width v)) in
-  submit t ops (fun _ -> host_ev t "write" inst name (Printf.sprintf "%x" v))
+  when_idle t th.tid ops (fun _ -> host_ev t "write" inst name (Printf.sprintf "%x" v))
 
 (* a read: the value from the words it has in the page (a word in a
    register or never stored reads 0) *)
@@ -469,6 +497,7 @@ let pop t ?(until = min_int) inst name =
           let count = match res with [ b ] -> List.hd (H.words16 b) | _ -> 0 in
           let need = if f.f_packed then 1 else H.words_of_width f.f_width in
           if count < need && now t < until then (let fr, k = count_job () in submit_front t fr k)
+          else if count < need then t.on_host "pop" inst name None
           else if count >= need then
             submit_front t (H.pop_ops { f with f_width = (if f.f_packed then 16 else f.f_width) }) (fun res ->
                 let ws = match res with [ b ] -> H.words16 b | _ -> [] in
