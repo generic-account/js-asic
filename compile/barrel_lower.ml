@@ -2371,7 +2371,7 @@ and crc_feed1 st fr r n =
 
 (* ---- the port: one OUT / IN ---- *)
 
-let use_else_junction = ref (flag "JS_BARREL_ELSE_JUNCTION" true) (* r4-fuzzfix: an ~else_ block's junction (else_label) *)
+let use_else_junction = Rm.else_junction (* r4-fuzzfix: an ~else_ block's junction (else_label); the flag is the checker's *)
 let use_pack = ref (flag "JS_BARREL_PACK" true) (* consecutive send items packed into one word *)
 
 (* an item of n bits: register r or (Wi) a constant *)
@@ -2446,7 +2446,7 @@ let co_byrx = ref false (* the receive being lowered has bits the receiver drive
 let ours_co st fr = !co_byrx && fr.recv && fr.cport = None && match st.cur with Some x -> x.x_mode = Tours | None -> false
 (* /r3-c *)
 
-let use_rx1_single = ref (flag "JS_BARREL_RX1_SINGLE" true) (* r4-fuzzfix D2 *)
+let use_rx1_single = Rm.rx1_single (* r4-fuzzfix D2; the flag is the checker's *)
 
 (* r4-skip: a send's field values worked out before its first item
    (presend_prepare): (the field's expression, its words), held to the
@@ -2971,6 +2971,27 @@ let flush_pending st fr =
   with_cat st "constant bits" @@ fun () ->
   let bits = List.rev fr.pending in
   fr.pending <- [];
+  (* r4-fuzzfix (fuzz D6): inside a crc or parity (not chars: emit_char
+     feeds its characters) the constant bits are fed, a word at a time
+     (<= 16 bits, 15 through a soft sink), in line order; a region's start
+     flushes the bits before it, and its end flushes its own before it
+     drops the CRC *)
+  if (fr.crcs <> [] || fr.pars <> []) && fr.chars = None then (
+    let wmax = if fr.soft = None then 16 else 15 in
+    let rec go l =
+      if l <> [] then (
+        let n = min wmax (List.length l) in
+        let now = List.filteri (fun i _ -> i < n) l and rest = List.filteri (fun i _ -> i >= n) l in
+        let v = List.fold_left (fun (acc, i) b -> ((if b then acc lor (1 lsl if fr.lsb then i else n - 1 - i) else acc), i + 1)) (0, 0) now |> fst in
+        let r = alloc st in
+        emit st (Ldi { rd = r; imm = v });
+        crc_feed st fr r n;
+        port_put st fr (Wr (r, false)) n;
+        release st r;
+        go rest)
+    in
+    go bits)
+  else
   (* 16-bit words (value, bits) in line order *)
   let rec words acc l =
     if l = [] then List.rev acc
@@ -3248,13 +3269,11 @@ let put_word_rt ?(after = fun () -> ()) st fr (w : w) c n =
 
 let put_const st fr (c : expr) =
   let bits = const_bits fr c in
-  (* r4-fuzzfix (fuzz D6): inside a crc or parity (not chars: emit_char
-     feeds its characters) each word is fed, after the bits pending *)
-  let fed = (fr.crcs <> [] || fr.pars <> []) && fr.chars = None in
   match (fr.soft, fr.chars) with
-  | None, None when not fed -> fr.pending <- List.rev_append bits fr.pending
+  | None, None -> fr.pending <- List.rev_append bits fr.pending (* r4-fuzzfix D6: fed at the flush, inside a crc or parity *)
   | _ ->
       (* through the sink, <= 15 bits a word (16 to the port) *)
+      let fed = (fr.crcs <> [] || fr.pars <> []) && fr.chars = None in
       if fed then flush_pending st fr;
       let wmax = if fr.soft = None && fr.chars = None then 16 else 15 in
       let rec go l =
@@ -4298,8 +4317,8 @@ and item1 st fr ~sending (n : node) =
         emit st (Ldi { rd = p; imm = init land 1 });
         fr.pars <- p :: fr.pars;
         crc_items st fr ~sending over;
+        flush_pending st fr (* r4-fuzzfix D6: its own bits, fed, before it *);
         fr.pars <- List.filter (( <> ) p) fr.pars;
-        flush_pending st fr (* r4-fuzzfix D6: the bits over it before it *);
         if xor_out land 1 = 1 then alu st XOR p p (I 1);
         if sending then put_word st fr (Wr (p, false)) 1
         else (
@@ -4337,8 +4356,8 @@ and item1 st fr ~sending (n : node) =
         fr.crcs <- (cr, pi, wide) :: fr.crcs;
         let counted = List.exists (function Stream { count = Some _; _ } -> true | _ -> false) over in
         crc_items st fr ~sending over;
+        flush_pending st fr (* r4-fuzzfix D6: its own bits, fed, before it *);
         fr.crcs <- List.filter (fun (r, _, _) -> r <> cr) fr.crcs;
-        flush_pending st fr;
         (if sh > 0 then
            match hi with
            | None -> alu st SHR rd rd (I sh)

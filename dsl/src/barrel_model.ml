@@ -1056,22 +1056,32 @@ let soft_pulses ?(rx = false) st key ~bit ~size =
 let steps_ref : (st -> node list -> unit) ref = ref (fun _ _ -> ())
 
 (* an out-of-line handler: abort the port, run its steps (no trace) *)
+(* r4-fuzzfix: an ~else_ block is not a timing cut: a junction goes on
+   in it from the transfer the ~else_ leaves (the lowering's else_label
+   reads this flag; JS_BARREL_ELSE_JUNCTION=0 restores the cut) *)
+let rx1_single = ref (match Sys.getenv_opt "JS_BARREL_RX1_SINGLE" with Some ("0" | "false" | "no") -> false | _ -> true) (* r4-fuzzfix D2 (the lowering's rx_item reads it) *)
+let else_junction = ref (match Sys.getenv_opt "JS_BARREL_ELSE_JUNCTION" with Some ("0" | "false" | "no") -> false | _ -> true)
+
 let handler st steps =
   st.words <- st.words + 1;
   let ons = st.ons in
+  let from = if !else_junction then st.cur else None and js = st.jstates in
   st.pending <-
     st.pending
     @ [ (fun () ->
-          let acc = st.acc and cur = st.cur and o = st.ons and ll = st.last in
+          let acc = st.acc and cur = st.cur and o = st.ons and ll = st.last and js0 = st.jstates in
+          if from <> None then st.jstates <- js (* r4-fuzzfix: its gotos go to the machine's states, as the lowering's *);
           st.cur <- None;
           st.ons <- ons;
           (* after the cut, no transfer goes on (as the lowering's) *)
           st.last <- None;
+          (match from with Some x -> st.pend <- [ (Jx x, []) ] | None -> ()) (* r4-fuzzfix *);
           st.words <- st.words + 1;
           !steps_ref st steps;
           st.acc <- acc;
           st.cur <- cur;
           st.ons <- o;
+          st.jstates <- js0;
           st.last <- ll) ]
 
 (* A run of 4 or more branches on consecutive bits of one word with the
@@ -2709,10 +2719,11 @@ let sim_tport (x : xfer) (evs : fev list) g =
     go (i + 1)
   in
   (* write an item due to start at [pos'] bits in *)
-  let write ~early ~ops pos' what =
+  let t_in = ref None in (* r4-fuzzfix D2: the issue of the last 1-bit receive word's IN *)
+  let write ?after_in ~early ~ops pos' what =
     let s = Option.get !s0 in
     let start = s + (pos' * p) in
-    let w0 = if early then !t_prev + g + pipe else !t + pipe in
+    let w0 = match after_in with Some ti -> ti + g + pipe | None -> if early then !t_prev + g + pipe else !t + pipe in
     let w = max w0 (!last_start + 1) in
     if not early then t := max !t (w - pipe);
     let due = start - accept in
@@ -2781,7 +2792,11 @@ let sim_tport (x : xfer) (evs : fev list) g =
                     if b = 0 then Printf.sprintf "receive word %d (%d bits, after this side's bits): its RX item" i e.fbits
                     else Printf.sprintf "receive word %d (%d bits, after %d-bit words): its RX item" i e.fbits b
                   in
-                  write ~early:(not e.fdec) ~ops:c first what
+                  (* r4-fuzzfix (fuzz D2): after a 1-bit word (its item
+                     repeats) the lowering queues the item after that
+                     word's IN, not before it (rx_item) *)
+                  let after_in = match !t_in with Some ti when b = 1 && !rx1_single && not e.fdec -> Some ti | _ -> None in
+                  write ?after_in ~early:(not e.fdec) ~ops:c first what
               | _ -> ());
               prev_in := Some e.fbits;
               match next_in i with
@@ -2798,6 +2813,7 @@ let sim_tport (x : xfer) (evs : fev list) g =
             let d = s + (lst * p) + x.sample + sync in
             t_prev := !t;
             t := max !t d;
+            if e.frx then t_in := (if e.fbits = 1 then Some !t else None) (* r4-fuzzfix D2: the IN takes the word here *);
             after_read := Some d;
             if e.frx then pos := !pos + e.fbits))
     a;
