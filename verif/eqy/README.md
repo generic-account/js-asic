@@ -57,6 +57,11 @@ for each design are in `_eqy/<design>/`: `corr.txt`, `eqy.log`, `result.txt`.
      it.
    - These pairings are only hints. Each paired register's D, clock and reset
      are proof obligations.
+   - Refinement (`run.sh`): if a counterexample refutes a merged, constant or
+     duplicate register's obligation (`ffm_*`, `ffc_*`, `ffd_*`), that hint
+     was wrong (simulation never enabled the register, say). It goes to
+     `retract.txt`, and the correspondence and the proof are redone, up to
+     `EQY_REFINE` (3) rounds. Retracting only removes an assumption.
 4. **Cut designs.** Every state element becomes ports: Q as an input, and
    D/C/R as outputs. This covers flops, latch cells, SRAM macros and the
    blackboxed ports of `bchip_noports`. Gold and gate use the same port names.
@@ -181,12 +186,50 @@ sides: the latch cells (cut at their pins, matched by instance name) and the
 two SRAM macros (cut at their pins). In `bchip_noports` the four port
 modules are blackboxed too. Nothing is left unmatched.
 
+### The real LibreLane netlists (packages C and B)
+
+Run 2026-12-29 (r4-hwproof, dsl-v4 f894300; GCE c2d-standard-16, `JOBS=16`):
+`make eqy PKG=<p> NETLIST=<n>` against the netlists of the GDS runs dvC and
+dvB-d48 (docs/studies/pnr/gds.md). Those runs did not keep their netlists, so
+they were rebuilt (burst/gds/task.sh now keeps `final/nl` and `final/pnl`):
+same staged design (the RTL of dsl-v4 @1b5f0b7, which is byte-identical to
+`gen.exe --top barrel` at f894300 for C and B: the RTL changes since are
+formal hooks that are unset in every build), same config; the rebuilt GDS
+equal dvC's and dvB-d48's record for record (only the BGNLIB / BGNSTR dates
+differ), so these netlists are the GDS's.
+
+| package | netlist | result | partitions | obligations | flops gold/gate (name + sim; merged, const) | FSMs strengthened | refinement | time |
+|---|---|---|---|---|---|---|---|---|
+| C | final/pnl (post-PnR: CTS, resizer, hold buffers; 58 429 fill/decap/antenna cells and 54 522 power pins stripped) | **equivalent** | **31/31** | 12 337 | 2 259/2 216 (2 203+13; 40 merged, 3 const) | 13 of 14 | 1 round, 2 hints retracted | 291 s |
+| C | final/nl (synthesis) | **equivalent** | 31/31 | 12 337 | as pnl | 13 of 14 | 1 round, 2 | 293 s |
+| B | final/pnl | **equivalent** | **35/35** | 13 813 | 2 311/2 268 (2 255+13; 40 merged, 3 const) | 13 of 14 | 1 round, 2 | 298 s |
+| B | final/nl | **equivalent** | 35/35 | 13 813 | as pnl | 13 of 14 | 1 round, 2 | 289 s |
+
+Pad synchronisers: OK on all four (17 async input bits). FSM re-encoding
+check: EQUIVALENT (14 FSMs), its mutant UNDECIDED (as before, no teeth).
+
+Before the two fixes above, the same netlists gave 29/31 (C) and 33/35 (B):
+(1) the FSM codes no state reaches (3 / 1 signature mismatches; every
+counterexample had two bits of `_7052` set, or none of `_7049`; a SAT check
+of those outputs with the one-hot assumption proved them), and (2) one
+wrong simulation hint per package: gold `_3011[0]` (a 16-bit register
+whose enable random simulation never set) merged into `_18410` (its
+one-cycle delayed copy), and the gate's `_3011[0]` flop (named `_18182[0]`
+there, so not paired by name) taken as a duplicate of `_18410`'s; their
+D obligations failed (`ffm_0.D`, `ffd_0.D`) and refinement retracted both.
+`_2740` (4 states on 2 bits) is the FSM left without the invariant; nothing
+needed it.
+
+Not rerun with these corr.py changes: the default package's blocks and top
+(13bd8af results above; tport_ui rechecked: equivalent 2/2, 496
+obligations with its FSM invariant, mutant caught). On GCE the default
+top's `synth.sh` step stopped without a log (not investigated; the
+default package does not route).
+
 Open issues:
 - **FSM check teeth.** The built-in FSM mutant (the reset state of one
   re-encoded FSM made all-zero) also came out EQUIVALENT. Either that FSM is
   unobservable, or the zero-init model is too weak. Until a mutant is caught,
   treat the FSM step as trusted (the same Yosys pass synthesis runs).
-- **No real LibreLane netlist checked yet.** The `NETLIST=` path is tested only
-  on the stand-in.
 - **The chip check is slow** (about 3.4 h under load). It spends its time in
   eqy's sat partitions; `JOBS` and `EQY_GROUP_BITS` tune it.

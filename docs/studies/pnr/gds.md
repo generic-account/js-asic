@@ -164,3 +164,9 @@ corners, and Fmax 60 MHz at typ and fast, 44.4 MHz at slow.
 
 The GDS files are in the burst outputs (~/logs/burst/530047deaac942e3b73a28370c632d50 and
 2fc93bd42e8b422caeb2ddc94f34589c, tasks/*/out/tt_um_generic_account_js_asic.gds.gz), not in the repo.
+
+Netlists (r4-hwproof): task.sh now also writes `$TOP.nl.v.gz` and `$TOP.pnl.v.gz` (final/nl,
+final/pnl). dvC and dvB-d48 were rerun from their staged designs as nlC / nlB (burst
+cbaf34c9101c4427b3956a5322e35123, Fmax sweep off; 40 / 34 min): the GDS are identical to dvC's
+and dvB-d48's record for record, bar the BGNLIB / BGNSTR dates, and the metrics are the same.
+`make eqy PKG=C|B NETLIST=` proves those netlists equal to the RTL (verif/eqy/README.md).

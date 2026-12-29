@@ -271,12 +271,15 @@ For a protocol P on the barrel chip:
    synthesis on CMOS5L cells, flops cut and matched (by name, then by
    simulation), every partition proved (top: 62/62 partitions, 24 454
    obligations, 3 712 / 3 652 flops); the pad synchronisers checked; a
-   one-gate mutant caught. Not covered: the FSM re-encoding step (yosys
-   `fsm`, its check has no teeth yet), latch and SRAM macro behaviour
-   (cut at their pins), timing, a real LibreLane netlist (`NETLIST=`;
-   only a stand-in was checked). Run on the RTL of dsl-v4 13bd8af (before
-   layer 1's decoder fixes and r4-single's variant-C-only barrel): rerun
-   `make eqy` on the merged RTL.
+   one-gate mutant caught. The taped-out netlists: `make eqy PKG=C` /
+   `PKG=B NETLIST=` the GDS runs' (dvC, dvB-d48) post-PnR final/pnl and
+   synthesis final/nl netlists against the current RTL: equivalent, C
+   31/31 partitions (12 337 obligations), B 35/35 (13 813), with the FSM
+   state invariant and one refinement round (verif/eqy/README.md). Not
+   covered: the FSM re-encoding step (yosys `fsm`, its check has no
+   teeth yet), latch and SRAM macro behaviour (cut at their pins),
+   timing. The default package's blocks and top were last checked on
+   dsl-v4 13bd8af.
 
 Therefore every behaviour of the chip on such a line satisfies P's
 monitor. The interfaces each pair of layers shares, and the check behind
