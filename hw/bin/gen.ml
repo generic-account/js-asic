@@ -118,7 +118,7 @@ let harness_isa () =
         (fun k (n, _) -> Printf.sprintf "`ifdef CHECK_%s\n      assert (ok_cls%d);\n`endif\n`ifdef CHECK_ALL\n      assert (ok_cls%d);\n`endif" n k k)
         P.classes
     @ [ "`ifdef COVER" ]
-    @ List.mapi (fun k _ -> Printf.sprintf "      cover (reach_cls%d);" k) P.classes
+    @ List.mapi (fun k (n, _) -> Printf.sprintf "`ifdef COVER_%s\n      cover (reach_cls%d);\n`endif" n k) P.classes
     @ [ "`endif"; "    end"; "  end"; "endmodule"; "" ])
 ;;
 

@@ -328,6 +328,47 @@ Layer 3a (frames): all five subjects PROVED with their teeth checks
 (i2c's register byte is an `arbitration` now, so old bug 4's claim
 holds); the advisory false-start claim is still refuted.
 
+Layer 1 (`make formal-isa`, variant C, SBY k-induction depth 6, smtbmc
+bitwuzla; GCE c2d-standard-16, 8 tasks per machine): every class
+PROVED (unbounded), 86 tasks, 5017 s of task time, the longest
+337 s. `_r` / `_i`: the ALU op's register / immediate form. UNDEF: every
+undefined opcode (FAIL #255); NOP: the zero word. With yices the ALU
+classes and CRC did not finish in 6000 s (boolector also proves them, 30-400 s).
+
+| class | result | time | class | result | time | class | result | time |
+|---|---|---|---|---|---|---|---|---|
+| infra | PROVED | 21 s | ADD_r | PROVED | 233 s | ADD_i | PROVED | 80 s |
+| ADDC_r | PROVED | 284 s | ADDC_i | PROVED | 93 s | SUB_r | PROVED | 296 s |
+| SUB_i | PROVED | 92 s | SUBC_r | PROVED | 311 s | SUBC_i | PROVED | 87 s |
+| AND_r | PROVED | 148 s | AND_i | PROVED | 36 s | OR_r | PROVED | 129 s |
+| OR_i | PROVED | 40 s | XOR_r | PROVED | 337 s | XOR_i | PROVED | 41 s |
+| ANDN_r | PROVED | 144 s | ANDN_i | PROVED | 39 s | SHL_r | PROVED | 65 s |
+| SHL_i | PROVED | 61 s | SHR_r | PROVED | 69 s | SHR_i | PROVED | 67 s |
+| SAR_r | PROVED | 63 s | SAR_i | PROVED | 57 s | CMP_r | PROVED | 57 s |
+| CMP_i | PROVED | 27 s | CMPC_r | PROVED | 75 s | CMPC_i | PROVED | 37 s |
+| TST_r | PROVED | 31 s | TST_i | PROVED | 25 s | MOV_r | PROVED | 38 s |
+| MOV_i | PROVED | 39 s | SEL_r | PROVED | 54 s | SEL_i | PROVED | 44 s |
+| SET_r | PROVED | 25 s | SET_i | PROVED | 24 s | EXT_r | PROVED | 67 s |
+| EXT_i | PROVED | 68 s | INS_r | PROVED | 109 s | INS_i | PROVED | 112 s |
+| BREV_r | PROVED | 76 s | BREV_i | PROVED | 63 s | PAR_r | PROVED | 27 s |
+| PAR_i | PROVED | 29 s | LDI | PROVED | 26 s | CRC | PROVED | 88 s |
+| LD | PROVED | 26 s | ST | PROVED | 25 s | LDX | PROVED | 26 s |
+| STX | PROVED | 27 s | PUSH | PROVED | 27 s | POP | PROVED | 24 s |
+| CHK | PROVED | 25 s | OUT | PROVED | 35 s | AT | PROVED | 28 s |
+| DRV | PROVED | 24 s | IN | PROVED | 46 s | CIN | PROVED | 28 s |
+| PCFG | PROVED | 25 s | PCFGI | PROVED | 24 s | PCFG_C | PROVED | 23 s |
+| PSTAT | PROVED | 26 s | PSTAT_C | PROVED | 26 s | PABORT | PROVED | 26 s |
+| PABORT_C | PROVED | 26 s | OUTC | PROVED | 26 s | INC | PROVED | 24 s |
+| TIME | PROVED | 24 s | SETT | PROVED | 30 s | ADDT | PROVED | 32 s |
+| RDP | PROVED | 26 s | EVT | PROVED | 25 s | B | PROVED | 25 s |
+| BEQI | PROVED | 25 s | BNEI | PROVED | 28 s | BLTUI | PROVED | 25 s |
+| DBNZ | PROVED | 36 s | JMP | PROVED | 25 s | CALL | PROVED | 26 s |
+| RET | PROVED | 24 s | DONE | PROVED | 25 s | FAIL | PROVED | 23 s |
+| WAIT | PROVED | 25 s | ON | PROVED | 23 s | OFF | PROVED | 23 s |
+| NOP | PROVED | 23 s | UNDEF | PROVED | 23 s |  | |  |
+
+Non-vacuity: COVER_LINE
+
 ### Bugs found
 
 Old ones, re-checked on the rev-2 lowering:
@@ -377,6 +418,37 @@ D. **Race, assumption-dependent** (POP? of a word over 16 bits, i2s
    stream is out of step by one entry from then on. TV assumes a POP?
    after a word's first answers as the first did. Fix: one test (CHK or
    the first POP?'s P) and a branch around the second POP.
+
+RTL bugs found by layer 1 (all in the decoder, hw/src/bdecode.ml, fixed,
+each with a regression in hw/test/test_bdecode.ml that fails on the old
+decoder; no ISA or encoding change; barrel variant C: 230 839 -> 230 398
+um2, longest path 7.08 -> 7.15 ns). Each is a word `Bisa.decode_a`
+defines that bdecode read otherwise; the compiler does not emit them,
+so no compiled image changes:
+
+E. INC with aux bit 1 (nr, OUT / IN only): bdecode took the count from
+   rs's register. Counterexample: 0x9ea5f077 (INC ch5, p9, 8 with aux
+   0111).
+F. IN with aux bit 0 (OUT's at; IN ignores it) and nr: the rs read was
+   dropped from the RAW mask, so in variant C a late result (CRC, LD) of
+   rs in X did not make D wait. Counterexample: CRC r2:r3 in X, `IN r1,
+   p19, r2 msb` (0x84cfc727) in D.
+G. CIN (IN on a pseudo-port) ran IN's alignment (msb, nr, n) on the
+   entry's word; decode_a: r := the word as it is. Counterexample:
+   0x86ebd9c4 (CIN r5, c2 cnt with aux msb, n 3).
+H. INS, I form: the merge reads rd (rb_read = rd) but the RAW mask took
+   rd only in the R form; a late CRC of r3 in X, `INS r3, r5, #0x5644`
+   in D: INS merged into the old r3 (0xa74, spec 0x5477).
+I. SEL, I form: sel_c was `~imm_bit & imm[0]`, so the I form always
+   selected on Z; bisa.ml: aux = imm16 in both forms, aux bit 0 picks C
+   (the I-form aux divergence r4-single fixed in decode_a, here on the
+   RTL side). Counterexample: `SEL r0, r0, #0xb6c1` (0x4003b6c1).
+
+Harness findings (not RTL): DRV aux 1:0 = 3 is undefined (Bisa_step.
+encodable excludes it); an OUT that neither drives, keeps nor sends a
+segment does not use its word (Bisa.effects); POP? on an empty channel
+reads the data SRAM and drops the word (allowed: an extra read has no
+effect).
 
 ### All boards (TV coverage survey)
 
@@ -531,6 +603,9 @@ certificate fact is a line in `Barrel_cert.write` and a field in
 ```
 make prove                      # dune; PROVE_BOARDS=..., JS_SMT=z3|bitwuzla|cvc5|yices|boolector
 make prove-hand                 # same, built by verif/handbuild.py
+make formal-isa                 # layer 1: ISA_TASKS=ADD_r ..., ISA_JOBS=2; or verif/hw/isa_grid.toml on GCE (burst sweep)
+make formal-chip                # composition: chip miters (verif/e2e_hw/README.md)
+make eqy                        # gates vs RTL (verif/eqy/README.md)
 tv [-v] CERT_DIR [BOARD.INSTANCE ...]   # layer 2
 tv -gen DIR [BOARD ...]         # certificates for verif/protocols boards
 tv -dis FILE.cert               # disassemble a certificate

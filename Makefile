@@ -86,7 +86,8 @@ prove-hand:
 # ---- hardware layers of the proof chain (docs/verification.md layer 1, composition)
 # formal-isa: the barrel RTL (issue variant C) refines ISA A per instruction
 # (hw/src/barrel_isa_props.ml, verif/hw/barrel_isa.sby): one k-induction task
-# per instruction class; results in $(ISA_DIR)/results.md. ISA_TASKS picks
+# per instruction class, and a cover task c_<class> each (reached from reset:
+# not vacuous); results in $(ISA_DIR)/results.md. ISA_TASKS picks
 # classes (default: all), ISA_JOBS the tasks at once, ISA_DEPTH the depth.
 ISA_DIR := _build/formal-isa
 ISA_JOBS ?= 2
@@ -97,7 +98,7 @@ formal-isa:
 	mkdir -p $(ISA_DIR)/src
 	BARREL_VARIANT=C _build/default/hw/bin/gen.exe $(ISA_DIR)/src $(ISA_DIR) > /dev/null
 	verif/hw/isa.sh $(ISA_DIR) $(ISA_JOBS) $(ISA_TASKS)
-	@! grep -q "FAILED\|ERROR\|UNKNOWN\|TIMEOUT\|not all" $(ISA_DIR)/results.md
+	@! grep -q "FAILED\|ERROR\|UNKNOWN\|TIMEOUT\|UNREACHED" $(ISA_DIR)/results.md
 
 # gates vs RTL (verif/eqy/README.md): eqy per block (hw/bin/barrel_blocks)
 # and for the chip top, each against its LibreLane-style synthesis

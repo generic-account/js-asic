@@ -22,9 +22,11 @@ run() {
   nice prlimit --data=4000000000 -- timeout ${ISA_TIMEOUT:-3600} sby -f barrel_isa.sby $t > $t.log 2>&1
   rc=$?
   e=$(( $(date +%s) - s ))
-  if [ "$t" = cover ]; then
-    n=$(grep -c "Reached cover statement" $t.log); u=$(grep -o "Unreached cover statement at [^ ]*" $t.log | sed 's/.*sv://' | tr '\n' ' ')
-    r="REACHED $n covers${u:+, UNREACHED $u}"; grep -q "DONE (PASS" $t.log || r="$r (not all)"
+  case $t in c_*) iscov=1 ;; *) iscov= ;; esac
+  if [ -n "$iscov" ]; then
+    if grep -q "DONE (PASS" $t.log; then r="REACHED (step $(grep -o 'Reached cover statement.* in step [0-9]*' $t.log | grep -o '[0-9]*$' | head -1))"
+    elif [ $rc = 124 ]; then r=TIMEOUT
+    else r="UNREACHED (not all: depth $(grep -A3 '^\[options\]' barrel_isa.sby | grep -o 'cover: depth [0-9]*' | grep -o '[0-9]*$'))"; fi
   elif grep -q "DONE (PASS" $t.log; then r=PROVED
   elif grep -q "returned FAIL for basecase\|DONE (FAIL" $t.log; then r="FAILED $(grep -o 'Assert failed.*' barrel_isa_$t/engine_0/logfile*.txt 2>/dev/null | head -1) step $(grep -o 'BMC failed in step [0-9]*\|failed in step [0-9]*' $t.log | head -1)"
   elif grep -q "FAIL for induction" $t.log; then r="UNKNOWN (induction fails at depth $(grep -o '^depth [0-9]*' barrel_isa.sby | cut -d' ' -f2))"
