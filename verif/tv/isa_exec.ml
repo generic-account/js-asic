@@ -108,6 +108,17 @@ let input st stream width =
   let k = Option.value ~default:0 (SM.find_opt stream st.pos) in
   (S.var (st.ns ^ stream ^ "#" ^ string_of_int k) width, { st with pos = SM.add stream (k + 1) st.pos })
 
+(* a host FIFO's next ring word: the host writes values of the FIFO's
+   width w (Bhost push: ceil(w/16) ring words, low first), so an entry's
+   bits above w are 0 (the engine may read them: PAR over the word) *)
+let host_input env st c =
+  let w = (env.chan_of c).chan_width in
+  let stream = Printf.sprintf "host[%d]" c in
+  let k = Option.value ~default:0 (SM.find_opt stream st.pos) in
+  let v, st = input st stream 16 in
+  let nb = min 16 (w - (16 * (k mod E.chunks w))) in
+  ((if nb >= 16 then v else S.zext (S.extract v (nb - 1) 0) 16), st)
+
 let sample st key =
   match SM.find_opt key st.samples with
   | Some v -> (v, st)
@@ -282,7 +293,28 @@ let align ?(lanes = false) st (al : B.align) reads n =
 let flags_ev pt = S.bor pt.lost pt.mis
 
 (* one op: the successor states (forks on symbolic branches and decisions) *)
-let step env st : (st, fin) Either.t list =
+(* the DBNZ (at st.pc - 1) closes a chunk loop: its body ADDT; WAIT on T
+   (a hold) or on T and one condition, the WAIT's timeout going to the
+   DBNZ, its count symbolic, and the last event that hold or a timeout of
+   that wait (chained) *)
+let chunk_loop env st ra target =
+  let a = st.pc - 1 in
+  target = a - 2 && target >= 0
+  && S.to_bool (snd (Sem.dbnz st.r.(ra))) = None
+  && (match env.ops.(target) with B.Addt _ -> true | _ -> false)
+  &&
+  match env.ops.(a - 1) with
+  | B.Wait { src0; src1; target = wt } ->
+      let t = B.src_t and none = B.src_none in
+      if src0 = t && src1 = none then (match st.evs with E.Hold :: _ -> true | _ -> false) (* a hold in chunks *)
+      else
+        let k = if src0 = t && src1 <> none && src1 <> t then Some (src1, true) else if src1 = t && src0 <> none && src0 <> t then Some (src0, wt = a) else None in
+        (match k with
+        | Some (s, to_dbnz) -> to_dbnz && (match st.evs with E.Wait (k', false) :: _ -> k' = src_key env s | _ -> false)
+        | None -> false)
+  | _ -> false
+
+let step_op env st : (st, fin) Either.t list =
   let o = env.ops.(st.pc) in
   let st = { st with pc = st.pc + 1 } in
   let ok s = [ Either.Left s ] in
@@ -336,7 +368,7 @@ let step env st : (st, fin) Either.t list =
   | Pop { rd; ch; pair; nowait } ->
       let c = chan_id env ch in
       let take st =
-        let v, st = input st (Printf.sprintf "host[%d]" c) 16 in
+        let v, st = host_input env st c in
         (* a wide word's later entry: the same pop as its first *)
         let st =
           match st.evs with
@@ -346,7 +378,7 @@ let step env st : (st, fin) Either.t list =
         (* a pair: two words of a byte FIFO, the first in the low byte *)
         let v, st =
           if pair then (
-            let v2, st = input st (Printf.sprintf "host[%d]" c) 16 in
+            let v2, st = host_input env st c in
             let st = emit st (E.Pop (c, [ v2 ])) in
             (S.concat (S.extract v2 7 0) (S.extract v 7 0), st))
           else (v, st)
@@ -386,7 +418,7 @@ let step env st : (st, fin) Either.t list =
       let pt = port st p in
       if pt.drop then ok (set_port st p { pt with drop = false })
       else
-        let v, st = input st (Printf.sprintf "host[%d]" c) 16 in
+        let v, st = host_input env st c in
         let st = emit st (E.Pop (c, [ v ])) in
         put_word env p st { wn = n; wtx = wire_bits v n ~msb; wf = f }
   | At { p } ->
@@ -466,9 +498,17 @@ let step env st : (st, fin) Either.t list =
   | Cin { r; k; cnt } ->
       if cnt then let v, st = junk st "count" 16 in ok (setr st r v)
       else
-        let st = emit st (E.Wait (Printf.sprintf "cond%d" k, true)) in
-        let v, st = junk st "stamp" 16 in
-        ok { (setr st r v) with fl = { st.fl with p = S.fls } }
+        let key = Printf.sprintf "cond%d" k in
+        (match st.evs with
+        | E.Sample _ :: E.Wait (k', true) :: _ when k' = key ->
+            (* a stamp read again after the fired test that follows it (a
+               consistent-read retry, Barrel_lower.long_timer): each retry
+               is one more firing; past one, the path is bounded *)
+            [ Either.Right (Bound "a stamp re-read") ]
+        | _ ->
+            let st = emit st (E.Wait (key, true)) in
+            let v, st = junk st "stamp" 16 in
+            ok { (setr st r v) with fl = { st.fl with p = S.fls } })
   | Time { rd } -> ok (setr st rd (S.var (st.ns ^ Printf.sprintf "time@%d" st.run) 16))
   | Sett _ | Addt _ -> ok st
   | Rdp { rd; p } ->
@@ -483,6 +523,13 @@ let step env st : (st, fin) Either.t list =
   | B { cc; target } -> branch (Sem.cc st.fl cc) target
   | Bi { kind; ra; imm; target } ->
       branch (Sem.bi kind st.r.(ra) ~imm:(Sem.k 8 imm)) target
+  | Dbnz { ra; target } when chunk_loop env st ra target ->
+      (* a long timer's chunk loop (ADDT; WAIT T or k; DBNZ) in its
+         chained chunks: every pass left is one more timeout of the same
+         wait (norm merges them; a firing is the first chunk's), and
+         touches only the count and T (not modelled): on to the exit with
+         the count spent *)
+      ok (setr st ra (S.zero 16))
   | Dbnz { ra; target } ->
       let v, c = Sem.dbnz st.r.(ra) in
       let st = setr st ra v in
@@ -530,6 +577,58 @@ let step env st : (st, fin) Either.t list =
   | Off { mask } ->
       let ons = Array.mapi (fun e x -> if mask land (1 lsl e) <> 0 then None else x) st.ons in
       ok { st with ons }
+
+(* A software hunt's loop (the certificate's shunt; Barrel_lower.hunt, no
+   ~within, NRZ, no clock): its ops checked against the hunt's shape (IN
+   1 bit; a 1-bit test, or the bits shifted into an accumulator, masked
+   and compared with the wire pattern; back to the top), the found label
+   right after. It stands for the IR's Hunt step: the pattern's bits are
+   not slots (as the port's hunt, mode hs); on at found, the loop's
+   registers and the flags junk. Returns the registers it writes. *)
+let shunt_at env pc =
+  match List.assoc_opt pc env.cert.Cert.shunts with
+  | None -> None
+  | Some (found, p, w, wire) -> (
+      let n = Array.length env.ops in
+      let op a = if a < n then Some env.ops.(a) else None in
+      let back a = match op a with Some (B.Jmp { target }) -> target = pc && (found < 0 || a + 1 = found) | _ -> false in
+      let ret x a = if found < 0 || found = a then Some (x, a) else None in
+      match op pc with
+      | Some (B.In { r = b; p = p'; n = N 1; al = Lsb }) when p' = p -> (
+          if w = 1 then
+            match op (pc + 1) with
+            | Some (B.Bi { kind; ra; imm = 0; target }) when ra = b && target = found && found >= 0 && kind = (if wire = 1 then B.Bne else B.Beq) && back (pc + 2) -> Some ((p, [ b ]), found)
+            (* the test folded with the jump back: on to the op after it *)
+            | Some (B.Bi { kind; ra; imm = 0; target }) when ra = b && target = pc && kind = (if wire = 1 then B.Beq else B.Bne) -> ret (p, [ b ]) (pc + 2)
+            | _ -> None
+          else
+            match (op (pc + 1), op (pc + 2)) with
+            | Some (B.Alu { f = ADD; rd = a; ra = a1; b = R a2; _ }), Some (B.Alu { f = OR; rd = a3; ra = a4; b = R b1; _ }) when a1 = a && a2 = a && a3 = a && a4 = a && b1 = b && a <> b -> (
+                let i, t =
+                  match op (pc + 3) with
+                  | Some (B.Alu { f = AND; rd = t; ra; b = I m; _ }) when w < 16 && ra = a && m = (1 lsl w) - 1 -> (pc + 4, t)
+                  | _ -> (pc + 3, a)
+                in
+                if w < 16 && t = a then None
+                else
+                  match (op i, op (i + 1)) with
+                  | Some (B.Alu { f = CMP; ra; b = I x; _ }), Some (B.B { cc = Z; target }) when ra = t && x = wire && target = found && found >= 0 && back (i + 2) -> Some ((p, [ b; a; t ]), found)
+                  | Some (B.Alu { f = CMP; ra; b = I x; _ }), Some (B.B { cc = NZ; target }) when ra = t && x = wire && target = pc -> ret (p, [ b; a; t ]) (i + 2)
+                  | _ -> None)
+            | _ -> None)
+      | _ -> None)
+
+let step env (st : st) : (st, fin) Either.t list =
+  match shunt_at env st.pc with
+  | Some ((p, regs), found) ->
+      let st = emit st (E.Hunt (line_key env p)) in
+      (* as after the loop's INs: the repeating RX word's instances made, none armed *)
+      let st = set_port st p { (port st p) with armed = false; res = [] } in
+      let st = List.fold_left (fun st r -> let v, st = junk st "hunt" 16 in setr st r v) st (List.sort_uniq compare regs) in
+      let fl, st = List.fold_left (fun (l, st) _ -> let v, st = junk st "hflag" 1 in (v :: l, st)) ([], st) [ 1; 2; 3; 4 ] in
+      let fl = match fl with [ z; c; n; pp ] -> { z; c; n; p = pp } | _ -> assert false in
+      [ Either.Left { st with pc = found; fl } ]
+  | None -> step_op env st
 
 (* JS_TV_MAX_PATHS: ISA paths explored per cut before the rest are cut (bounded) *)
 let max_paths = ref (match Sys.getenv_opt "JS_TV_MAX_PATHS" with Some n -> int_of_string n | None -> 20000)
@@ -626,40 +725,61 @@ let merging = ref (Sys.getenv_opt "JS_TV_MERGE" <> Some "0")
 (* every path from [st] to a cut, an end, or a bound: states in address
    order (the lowest first, so both arms of a branch reach their join
    before either goes past it), merged where they meet *)
+let trace2 = Sys.getenv_opt "JS_TV_TRACE" = Some "2"
+let forks_at : (int, int) Hashtbl.t = Hashtbl.create 16
+
 let explore env (st0 : st) : path list =
-  let out = ref [] and n = ref 0 in
+  let out = ref [] and n = ref 0 and steps = ref 0 in
   let fin st f =
     incr n;
     out := { pc_cond = List.rev st.cond; evs = List.rev st.evs; fin = f; final = st } :: !out
   in
   (* the work list: (state, first) *)
   let work = ref [ (st0, true) ] in
+  (* the groups formed at the last join, not yet stepped *)
+  let ready = ref [] in
   let pick () =
+    match !ready with
+    | g :: r -> ready := r; Some g
+    | [] ->
     let best = List.fold_left (fun b (s, f) -> match b with Some (s', _) when s'.pc <= s.pc -> b | _ -> Some (s, f)) None !work in
     match best with
     | None -> None
     | Some (s, f) ->
         let same, rest = List.partition (fun (x, _) -> x.pc = s.pc) !work in
         (* merge the states at this address that can be *)
+        (* by the events' count first (mergeable's costly part): a long
+           run of exits at one join (a hunt loop's) stays linear *)
         let rec group acc = function
           | [] -> acc
-          | (x, fx) :: r ->
+          | ((x : st), fx) :: r ->
+              let lx = List.length x.evs in
               let rec into = function
-                | [] -> [ (x, fx) ]
-                | (y, fy) :: ys when !merging && fx = fy && mergeable y x -> (merge env y x, fy) :: ys
+                | [] -> [ (lx, (x, fx)) ]
+                | (ly, (y, fy)) :: ys when !merging && ly = lx && fx = fy && mergeable y x -> (ly, (merge env y x, fy)) :: ys
                 | g :: ys -> g :: into ys
               in
               group (into acc) r
         in
         ignore f;
-        let groups = group [] same in
-        (match groups with g :: others -> work := others @ rest; Some g | [] -> work := rest; None)
+        let groups = List.map snd (group [] same) in
+        work := rest;
+        (match groups with g :: others -> ready := others; Some g | [] -> None)
   in
   let rec loop () =
     match pick () with
     | None -> ()
     | Some (st, first) ->
-        (if !n > !max_paths then fin st (Bound "paths")
+        incr steps;
+        if trace2 && !steps mod 500 = 0 then Printf.eprintf "isa: %.1fs step %d pc %d paths %d work %d fuel %d evs %d\n%!" (Sys.time ()) !steps st.pc !n (List.length !work) st.fuel (List.length st.evs);
+        let stop m =
+          (* the budget spent: every state left ends here, bounded *)
+          List.iter (fun (s, _) -> fin s (Bound m)) ((st, first) :: !ready @ !work);
+          ready := [];
+          work := []
+        in
+        (if !n > !max_paths then stop "paths"
+         else if !steps land 63 = 0 && (match E.over_budget_isa () with Some m -> (stop m; true) | None -> false) then ()
          else if (not first) && List.mem st.pc env.cuts then fin st (At st.pc)
          else if st.fuel <= 0 then fin st (Bound "steps")
          else if st.pc < 0 || st.pc >= Array.length env.ops then fin st (Unsup "off the end of the program")
@@ -667,8 +787,11 @@ let explore env (st0 : st) : path list =
            match step env { st with fuel = st.fuel - 1 } with
            | exception Unsup_op m -> fin st (Unsup (Printf.sprintf "%d %s: %s" st.pc (B.show env.ops.(st.pc)) m))
            | exception Stuck_op m -> fin st (Stuck (Printf.sprintf "%d %s: %s" st.pc (B.show env.ops.(st.pc)) m))
-           | succ -> List.iter (function Either.Left s -> work := (s, false) :: !work | Either.Right f -> fin st f) succ);
+           | succ ->
+               if trace2 && List.length succ > 1 then Hashtbl.replace forks_at st.pc (1 + Option.value ~default:0 (Hashtbl.find_opt forks_at st.pc));
+               List.iter (function Either.Left s -> work := (s, false) :: !work | Either.Right f -> fin st f) succ);
         loop ()
   in
   loop ();
+  if trace2 then Hashtbl.iter (fun pc k -> if k > 100 then Printf.eprintf "isa: %d forks at %d %s\n%!" k pc (B.show env.ops.(pc))) forks_at;
   List.rev !out

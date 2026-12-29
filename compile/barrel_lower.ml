@@ -3076,7 +3076,21 @@ let wake_next : int option ref = ref None
 (* verif/tv's certificate (Barrel_cert): a loop's head label, its item,
    and whether the head is past the zero test of its count (true) or
    before it (false) *)
-let on_loop : (st -> int -> node -> bool -> unit) ref = ref (fun _ _ _ _ -> ())
+let on_loop : (st -> int -> node -> bool -> string -> unit) ref = ref (fun _ _ _ _ _ -> ())
+
+(* the frame a loop head is in, for its certificate line: its characters'
+   framing (one item can sit under two chars regions, a run-time parity:
+   modbus), "c<parity N/E/O><stops>" or "-" *)
+let frame_tag (chars : ([ `Even | `Odd ] option * int * 'a * 'b) option) =
+  match chars with None -> "-" | Some (p, stop, _, _) -> Printf.sprintf "c%s%d" (match p with None -> "N" | Some `Even -> "E" | Some `Odd -> "O") stop
+
+(* a bit loop's run (items' bit_loop): its first branch, the run's
+   length and bit step *)
+let on_bitrun : (st -> node -> int -> int -> unit) ref = ref (fun _ _ _ _ -> ())
+
+(* a software hunt's loop (hunt, no ~within, NRZ, no clock): its top and
+   found labels, port, pattern width and wire-order pattern *)
+let on_shunt : (st -> int -> int -> int -> int -> int -> unit) ref = ref (fun _ _ _ _ _ _ -> ())
 
 let rec items st fr ~sending (l : node list) =
   (* a run of branches on consecutive bits of one word with the same arms
@@ -3157,7 +3171,7 @@ let rec items st fr ~sending (l : node list) =
             let up = run 1 1 rest and down = run 1 (-1) rest in
             let len, step = if up >= down then (up, 1) else (down, -1) in
             if len >= 4 then (
-              bit_loop st fr ~sending v j0 step len a b;
+              bit_loop st fr ~sending ~head:n v j0 step len a b;
               go (List.filteri (fun i _ -> i >= len) l))
             else (
               item st fr ~sending n;
@@ -3168,7 +3182,7 @@ let rec items st fr ~sending (l : node list) =
   in
   go l
 
-and bit_loop st fr ~sending v j0 step len a b =
+and bit_loop st fr ~sending ~head v j0 step len a b =
   flush_pending st fr;
   flush_skip st fr;
   let vv = eval st v in
@@ -3182,6 +3196,8 @@ and bit_loop st fr ~sending v j0 step len a b =
   emit st (Ldi { rd = c; imm = len });
   let top = label st in
   place st top;
+  !on_loop st top head true (frame_tag fr.chars);
+  !on_bitrun st head len step;
   if st.acc <> [] then event_ev st Ev_out 0;
   let shift : B.alu = if up then SHR else SHL in
   loop_trace st (Some len) (fun () ->
@@ -3568,7 +3584,7 @@ and item1 st fr ~sending (n : node) =
           let lp = label st and dn = label st in
           if not sending then rx_item st fr 1;
           place st lp;
-          !on_loop st lp n false;
+          !on_loop st lp n false (frame_tag fr.chars);
           emit st (Bi { kind = Beq; ra = nr; imm = 0; target = dn });
           let r = alloc st in
           if sending then (
@@ -3944,7 +3960,7 @@ and stream st fr ~sending (s : node) =
               | None, Some (parity, stop, _, _) -> 1 + 8 + (if parity <> None then 1 else 0) + stop
               | None, None -> min 16 unit_bits);
           place st lp;
-          !on_loop st lp s (c <> None);
+          !on_loop st lp s (c <> None) (frame_tag fr.chars);
           loop_trace st iters (fun () ->
               one_pass ();
               (match c with
@@ -4946,6 +4962,7 @@ let hunt st fr (h : hunt) =
       | None -> emit st (Jmp { target = top }));
   (match el with Some l -> emit st (Jmp { target = l }) | None -> ());
   place st found;
+  if h.within = None && fr.nrzi = None && fr.cport = None then !on_shunt st top found fr.port w wire;
   fr.bitwise <- true (* r4-slots *);
   if fr.cport <> None then fr.ck_ahead <- 1;
   release st b;

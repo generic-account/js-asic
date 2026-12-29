@@ -214,6 +214,8 @@ let add a b =
   | Const x, Const y -> const_bits (add_bits x y)
   | _ when is_zero a -> b
   | _ when is_zero b -> a
+  (* x + x = x << 1 (a shift into a register: its carry is a bit of x) *)
+  | _ when a == b -> if a.width = 1 then const_bits "0" else !concat_f (!extract_f a (a.width - 2) 0) (const_bits "0")
   | _ -> mk (if a.id < b.id then Add (a, b) else Add (b, a)) a.width
 
 let sub a b =
@@ -246,10 +248,25 @@ let ult a b =
   | _ when is_zero b -> fls
   | _ -> mk (Ult (a, b)) 1
 
+(* extract pushes through the term (a DAG): memoised, so a shared node
+   is visited once per slice, not once per path to it *)
+let extract_memo : (int * int * int, t) Hashtbl.t = Hashtbl.create 4096
+
 let rec extract a hi lo =
   if hi < lo || hi >= a.width || lo < 0 then invalid_arg (Printf.sprintf "Smt.extract %d %d of %d" hi lo a.width);
   if lo = 0 && hi = a.width - 1 then a
   else
+    match a.node with
+    | Var _ | Const _ -> extract1 a hi lo
+    | _ -> (
+        match Hashtbl.find_opt extract_memo (a.id, hi, lo) with
+        | Some r -> r
+        | None ->
+            let r = extract1 a hi lo in
+            Hashtbl.add extract_memo (a.id, hi, lo) r;
+            r)
+
+and extract1 a hi lo =
     match a.node with
     | Const s -> const_bits (String.sub s (a.width - 1 - hi) (hi - lo + 1))
     | Concat (h, l) ->
