@@ -944,6 +944,8 @@ let create_probed (i : _ I.t) : _ O.t * probe =
       (mux2 (is_w Bdecode.Pop.stat) (uresize wp_fl fw) item_f)
   in
   let p_wr = mux2 (wp_v &: ~:wp_c) (sel_bottom (binary_to_onehot wp_port) ports) (zero ports) in
+  (* named for tools/fuzz/isa's port bus tap (names only) *)
+  let p_wr = p_wr -- "port_wr" and p_op = p_op -- "port_op" and p_f = p_f -- "port_f" and p_wd = p_wd -- "port_wd" in
   let c_wr = wp_v &: wp_c &: c_valid in
   replay <== ((wp_v &: ~:wp_c &: w_item &: ~:(wsel i.p_txr)) -- "port_replay");
   replay_pc <== wp_pc;

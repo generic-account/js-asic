@@ -58,6 +58,12 @@ type t = {
   mutable seen : (int * int) list; (* thread -> the cycle after go its first item was in X *)
   table : Cs.Reg.t option; (* the active slot table *)
   mutable arm : int option; (* go is on its way: the hold, set at the cycle its table applies *)
+  (* r4-e2e-start: the closed-loop reference's hooks (e2e/interp.ml):
+     each cycle from cycle 0, before it runs, with the bench's levels; and
+     each host call as the chip takes it (the cycle its last frame ended,
+     [now]): op, instance, name, the value (None: a pop given up) *)
+  mutable on_cycle : int -> bool array -> unit;
+  mutable on_host : string -> string -> string -> string option -> unit;
 }
 
 let names = [ "port_flags"; "slot_ctr"; "slot_table"; "sched_vx"; "sched_tidx"; "pcx" ]
@@ -131,6 +137,8 @@ let create img =
       seen = [];
       table = Cs.lookup_reg_by_name sim "slot_table";
       arm = None;
+      on_cycle = (fun _ _ -> ());
+      on_host = (fun _ _ _ _ -> ());
     }
   in
   let t = { t with rec_ = Trace.pins t.trace } in
@@ -216,6 +224,7 @@ let cycle t =
   t.i.uio_in := Bits.of_int ~width:8 !uio;
   let tbl () = match t.table with Some r -> Some (Cs.Reg.to_bits r) | None -> None in
   let before = if t.arm <> None then tbl () else None in
+  if started t && now t >= 0 then t.on_cycle (now t) t.levels;
   sim_cycle t.sim t.i;
   (* go's table applied at this edge: the next cycle is go's slot-0 cycle *)
   (match t.arm with
@@ -284,67 +293,39 @@ let run_until_idle ?(limit = 2_000_000) t =
    negative cycles. *)
 let go t =
   let slot () = match t.slot with Some r -> Bits.to_int (Cs.Reg.to_bits r) | None -> 0 in
-  let poll_done tid what =
+  let run what = if not (run_until_idle t) then failwith ("e2e: " ^ what ^ " did not finish") in
+  let poll_done tid =
     let fin = ref false and tries = ref 0 in
     while not !fin do
       submit t (H.status_ops ~tid) (fun res -> match res with [ b ] -> let _, d, f, _ = H.status_of b in fin := d || f | _ -> ());
-      if not (run_until_idle t) then failwith ("e2e: the " ^ what ^ " did not finish");
+      run (Printf.sprintf "thread %d's run alone" tid);
       incr tries;
-      if !tries > 100 then failwith ("e2e: the " ^ what ^ " did not end")
-    done;
-    submit t (H.go_ops (Array.make 8 (-1))) (fun _ -> ());
-    ignore (run_until_idle t);
-    for _ = 1 to 16 do
-      ignore (cycle t)
+      if !tries > 100 then failwith (Printf.sprintf "e2e: thread %d's run alone did not end" tid)
     done
   in
   (* the calls made before cycle 0 wait behind the load and the boot *)
   let pre = List.of_seq (Queue.to_seq t.jobs) in
   Queue.clear t.jobs;
-  (* the chip's ID first (Bhost 9): the image's package and versions *)
-  submit t H.id_ops (fun res -> H.check_id t.img (List.concat res));
-  submit t (H.load_ops t.img) (fun _ -> ());
-  if not (run_until_idle t) then failwith "e2e: the load did not finish";
-  (match t.img.boot with
-  | None -> ()
-  | Some pc ->
-      (* thread 0 runs the boot (the ports' idle levels), alone *)
-      submit t (H.start_ops ~tid:0 ~pc @ H.go_ops (Array.make 8 0)) (fun _ -> ());
-      poll_done 0 "boot";
-      (* its status idle again (Bhost 6) *)
-      submit t (H.unboot_ops ~pc) (fun _ -> ());
-      if not (run_until_idle t) then failwith "e2e: the boot's end did not finish");
-  List.iter (fun j -> Queue.add j t.jobs) pre;
-  if not (run_until_idle t) then failwith "e2e: the calls before go did not finish";
   (* first starts (E2E_FIRST=0: none, no hold; the entries as started) *)
-  let use_first = Sys.getenv_opt "E2E_FIRST" <> Some "0" in
-  let ready =
-    if not use_first then 0
-    else
-    List.fold_left
-      (fun acc (tid, tr) ->
-        match List.find_opt (fun (th : H.thread) -> th.tid = tid) t.img.threads with
-        | None -> acc
-        | Some th -> (
-            match List.assoc_opt tr th.firsts with
-            | None -> acc
-            | Some f ->
-                (match f.pre with
-                | Some pc ->
-                    submit t (H.start_ops ~tid ~pc @ H.go_ops (Array.make 8 tid)) (fun _ -> ());
-                    poll_done tid ("pre-run of " ^ th.inst)
-                | None -> ());
-                submit t (H.start_ops ~tid ~pc:f.ready_pc) (fun _ -> ());
-                if not (run_until_idle t) then failwith "e2e: a first start did not finish";
-                max acc f.ready))
-      0 (List.rev t.pre_started)
-  in
-  (* go: the RTL's cycle 0 is [ready] after the cycle the table applies
-     (found at the edge it changes; without the probe, the next slot-0
-     cycle after the commit) *)
-  t.arm <- (if t.table <> None then Some ready else None);
-  submit t (H.clear_conds_ops @ H.go_ops t.img.slot_table) (fun _ -> ());
-  if not (run_until_idle t) then failwith "e2e: the load did not finish";
+  let first = Sys.getenv_opt "E2E_FIRST" <> Some "0" in
+  let started = List.rev t.pre_started in
+  let ready = H.ready ~first t.img ~started in
+  (* Bhost's bring-up: the chip's ID first (Bhost 9), the load, the boot,
+     the calls, the first starts; go: the RTL's cycle 0 is [ready] after
+     the cycle the table applies (found at the edge it changes; without
+     the probe, the next slot-0 cycle after the commit) *)
+  List.iter
+    (function
+      | H.Check_id -> submit t H.id_ops (fun res -> H.check_id t.img (List.concat res)); run "the ID read"
+      | H.Ops ops -> submit t ops (fun _ -> ()); run "a bring-up step"
+      | H.Poll_done tid -> poll_done tid
+      | H.Idle n -> for _ = 1 to n do ignore (cycle t) done
+      | H.Calls -> List.iter (fun j -> Queue.add j t.jobs) pre; run "the calls before go"
+      | H.Go ops ->
+          t.arm <- (if t.table <> None then Some ready else None);
+          submit t ops (fun _ -> ());
+          run "go")
+    (H.bringup ~first t.img ~started);
   let n = ref 0 in
   while t.arm <> None && !n < 32 do
     ignore (cycle t);
@@ -377,7 +358,27 @@ let ready_report t =
 
 (* ---------------- Host calls (queued) ---------------- *)
 
-let host_ev t op inst name value = Trace.add t.trace (Host { t = now t; op; inst; name; value })
+let host_ev t op inst name value =
+  Trace.add t.trace (Host { t = now t; op; inst; name; value });
+  t.on_host op inst name (Some value)
+
+(* r4-e2e-start: a start or a param write after go waits, as a host does,
+   until the thread is not running (the bench made the call with the
+   reference's instance idle: Interp.start and write are idle only); the
+   status read again first in the queue, at most [idle_polls] times *)
+let idle_polls = 200
+
+let when_idle t tid frames k =
+  if not (started t) then submit t frames k
+  else
+    let rec poll n =
+      (H.status_ops ~tid, fun res ->
+        let running = match res with [ b ] -> let r, _, _, _ = H.status_of b in r | _ -> false in
+        if running && n < idle_polls then (let fr, k' = poll (n + 1) in submit_front t fr k') else submit_front t frames k)
+    in
+    let fr, k' = poll 0 in
+    submit t fr k'
+
 
 let thread t inst = match H.thread t.img inst with Some th -> th | None -> failwith ("e2e: no thread for " ^ inst)
 
@@ -387,7 +388,7 @@ let start t inst tr =
   | None -> failwith ("e2e: no entry " ^ tr)
   | Some pc ->
       if not (started t) then t.pre_started <- (th.tid, tr) :: List.remove_assoc th.tid t.pre_started;
-      submit t (H.start_ops ~tid:th.tid ~pc) (fun _ -> host_ev t "start" inst tr "-")
+      when_idle t th.tid (H.start_ops ~tid:th.tid ~pc) (fun _ -> host_ev t "start" inst tr "-")
 
 let stop t inst =
   let th = thread t inst in
@@ -400,7 +401,7 @@ let reg t inst name =
 let write t inst name v =
   let th, r = reg t inst name in
   let ops = List.concat (List.map2 (fun off w -> if off >= 0 then [ H.Write (H.data_base + (2 * H.word_addr th off), H.le16 w) ] else []) r.r_offs (H.split r.r_width v)) in
-  submit t ops (fun _ -> host_ev t "write" inst name (Printf.sprintf "%x" v))
+  when_idle t th.tid ops (fun _ -> host_ev t "write" inst name (Printf.sprintf "%x" v))
 
 (* a read: the value from the words it has in the page (a word in a
    register or never stored reads 0) *)
@@ -484,6 +485,7 @@ let pop t ?(until = min_int) inst name =
           let count = match res with [ b ] -> List.hd (H.words16 b) | _ -> 0 in
           let need = if f.f_packed then 1 else H.words_of_width f.f_width in
           if count < need && now t < until then (let fr, k = count_job () in submit_front t fr k)
+          else if count < need then t.on_host "pop" inst name None
           else if count >= need then
             submit_front t (H.pop_ops { f with f_width = (if f.f_packed then 16 else f.f_width) }) (fun res ->
                 let ws = match res with [ b ] -> H.words16 b | _ -> [] in

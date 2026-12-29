@@ -8,14 +8,16 @@ TOPLEVEL_LANG ?= verilog
 SRC_DIR = $(PWD)/../src
 PROJECT_SOURCES = tt_um_generic_account_js_asic.v
 
-# The PDK's functional models of the SRAM macros, and its standard cells:
-# RTL and gate level both instantiate the macros, and the RTL the RF and
+# The PDK's functional models of the SRAM macros (every package's: the
+# program 1P_1024x32, the data 2P_1024x16 or 1P_1024x16), and its standard
+# cells: RTL and gate level both instantiate the macros, and the RTL the RF and
 # context latches (sg13cmos5l_dlhrq_1, dllrq_1, and2_1). Needs PDK_ROOT.
 PDK ?= ihp-sg13cmos5l
 PDK_CELL_PREFIX = $(patsubst ihp-%,%,$(PDK))
 PDK_LIBS_REF = $(PDK_ROOT)/$(PDK)/libs.ref
 SRAM_MODELS = $(PDK_LIBS_REF)/$(PDK_CELL_PREFIX)_sram/verilog
 VERILOG_SOURCES += $(SRAM_MODELS)/RM_IHPSG13_1P_1024x32_c2_bm_bist.v
+VERILOG_SOURCES += $(SRAM_MODELS)/RM_IHPSG13_1P_1024x16_c2_bm_bist.v
 VERILOG_SOURCES += $(SRAM_MODELS)/RM_IHPSG13_1P_core_behavioral_bm_bist.v
 VERILOG_SOURCES += $(SRAM_MODELS)/RM_IHPSG13_2P_1024x16_c2_bm_bist.v
 VERILOG_SOURCES += $(SRAM_MODELS)/RM_IHPSG13_2P_core_behavioral_bm_bist_ideal.v
