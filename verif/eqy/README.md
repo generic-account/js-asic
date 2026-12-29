@@ -2,7 +2,7 @@
 
 `make eqy` checks that the gate netlist is logically the same as the RTL,
 for each barrel-chip block and for the whole chip top. Both sides are built
-from the same `BARREL_VARIANT` (default C).
+from the same source (issue rule C, the only one).
 
 - **Gold:** the Hardcaml Verilog. For blocks this is `hw/bin/barrel_blocks.exe`,
   silicon build. For the top it is `gen.exe --top barrel`, as `make gen-barrel`
@@ -158,7 +158,7 @@ for each design are in `_eqy/<design>/`: `corr.txt`, `eqy.log`, `result.txt`.
 
 ## Results
 
-Run 2026-12-29: `BARREL_VARIANT=C`, base 13bd8af, synth.sh netlists, local
+Run 2026-12-29: variant C, base 13bd8af, synth.sh netlists, local
 machine shared with about 8 agents (load 15 to 65), so the times are wall
 clock under that load. Netlist numbers for the top: 33 981 cells, 557 769 µm²
 of standard cells (macros not included), 3 652 flops, 3 858 dlhrq and 472

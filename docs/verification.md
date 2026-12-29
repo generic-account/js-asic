@@ -347,7 +347,7 @@ ISA port model (isa_exec.ml; versions in docs/flow.md's interface table):
   the word repeats while no item follows: an IN with no result takes a
   new instance of it. An IN with no result and no repeating word
   blocks for ever (refuted as "the ISA blocks").
-- An armed receive (barrel_lower r3-a, `JS_BARREL_ARMED`): a repeating
+- An armed receive (barrel_lower r3-a, machine_armed): a repeating
   RX word (keep rep, no tx) drives nothing, so its slots are its reads,
   made when an IN needs its result, or once when an item follows it on
   the port (OUT, AT, DRV: it goes out once, then the item); the first
@@ -373,8 +373,8 @@ ISA port model (isa_exec.ml; versions in docs/flow.md's interface table):
   the WAIT's key; low goes on to the WAIT (r4-tvfix; cec refuted at
   t0.m0.s0 @4 without it).
 - PCFG on a port waits for idle. A repeating word is never idle, so a
-  PCFG while one is current blocks for ever (refuted). `JS_TV_LENIENT=1`
-  instead lets the PCFG stop it (to see what else a board has).
+  PCFG while one is current blocks for ever (refuted). (`JS_TV_LENIENT=1`,
+  which let the PCFG stop it, is deleted in r4-noflags: bug A is fixed.)
 - Arbitration (arb word): a driven 1 read as 0 sets lost; the word goes
   on as a repeating RX word (kept); the pending item is dropped. Bit
   error (mon): mis. A port event (lost or mis, source 64 + p) fires an
@@ -427,7 +427,8 @@ ISA port model (isa_exec.ml; versions in docs/flow.md's interface table):
   way. A loop cut is then an inductive invariant like a state cut.
 - Path merging: ISA paths that reach the same pc with the same event
   shape (same steps, slots and port queue shape) are merged into one,
-  values as ite on the branch condition (`JS_TV_MERGE=0` turns it off).
+  values as ite on the branch condition (always on: `JS_TV_MERGE=0`,
+  `JS_TV_IR_MERGE=0` and `JS_TV_LOOPS=0` are deleted in r4-noflags).
   Sound: the merged path stands for both; only the solver work changes.
 - Line physics, applied to both sides of every TV pair: a line whose tx
   and rx are the same pin reads its own level when push-pull, and low
