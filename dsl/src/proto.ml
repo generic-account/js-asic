@@ -3517,7 +3517,28 @@ let summary (p : program) =
     p.copies;
   Buffer.contents b
 
+(* r4-h3q: a hold that follows a hold with only a straight run between
+   (assignments, pushes, drives: Time, a run) starts that run's cycles
+   after the hold before ends, and lasts its own: [l] is the steps after
+   the first hold; Some (the run's cycles with the second hold's setup,
+   the second hold's cycles). The barrel lowering times the second from
+   the first's deadline (no drift from the run's ops: the hold absorbs
+   them), and its checker models the same (Barrel_model.hold_chain). *)
+let hold_chain l =
+  let rec straight = function
+    | (Assign _ | Push _ | Drive _) :: r -> straight r
+    | Hold (Cycles n) :: _ -> Some n
+    | _ -> None
+  in
+  match straight l with
+  | Some n -> ( match runs ([], []) (0, 0) [] l with [ ((c, _), _, Some (Hold _)) ] -> Some (c, n) | _ -> None)
+  | None -> None
+
+let () = Stdlib.( := ) Barrel_model.hold_chain hold_chain
+(* /r4-h3q *)
+
 module Cost = struct
+  let hold_chain = hold_chain (* r4-h3q *)
   let ops = ops
   let stores = stores
   let assign_ops = assign_ops

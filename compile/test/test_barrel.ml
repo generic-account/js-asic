@@ -8,6 +8,46 @@ open Jscompile
 
 (* ---------------- Junctions: three small programs ---------------- *)
 
+(* r4-h3q: holds with straight runs between (each timed from the one
+   before's deadline: Proto.Cost.hold_chain), and a goto into a state
+   that goes on with the same line's send (our clock) (no held level on the way).
+   dsl/interp/test's chained_holds is the same program (interpreter and
+   e2e). *)
+module Chainer = struct
+  open Protodsl.Proto
+
+  let%pin cdo = open_drain and cstb = output and cclk = output
+  let ch_line = line ~tx:cdo ~rx:cdo ~idle:released ~bit_order:Lsb_first (Timing.clocked ~sample:Rise cclk ~t_low:(cycles 60) ~t_high:(cycles 60))
+  let%var cn = bits 4 and cv = bits 8 and cr = bits 8
+
+  type cstate = Ca | Cb
+  type cerror = Nack
+
+  let%transaction chained =
+    [ cn := of_int ~width:4 3;
+      cv := of_int ~width:8 0xA5;
+      machine Ca (function
+        | Ca ->
+            [ send ch_line [ field cv ~into:cr ];
+              drive cstb high;
+              hold (cycles 130);
+              drive cstb low;
+              hold (cycles 130);
+              cn := cn -:. 1;
+              drive cstb high;
+              hold (cycles 130);
+              drive cstb low;
+              hold (cycles 120);
+              goto Cb ]
+        | Cb ->
+            (* the receiver's bit (released: high) checked: the frame ends with a test, so a held level *)
+            [ send ch_line [ reserved (of_int ~width:8 0x5A); by_receiver [ expect vdd ~else_:[ fail Nack ] ] ]; branch (cn <>:. 0) [ goto Ca ] ]) ]
+
+  let%process chainer = [ chained ]
+  let%program board = chip [ place chainer [ cdo => uio 0; cstb => uo 1; cclk => uo 2 ] ]
+end
+(* /r4-h3q *)
+
 (* ws2812-like: one pulse send per pass of a machine state, nothing
    waits between. The pulse line is pinned (configured once, at the
    machine's start) and the send's last item is marked last (no held
@@ -593,6 +633,55 @@ let after_send () =
   check "words: and not one below" (contains (rep (w - 1)) "compiled,");
   check "words: no process problem over the estimate" ((Protodsl.Proto.Barrel.of_ir ~sram_words:w inst.process).problems = [])
 (* /r4-h3fix *)
+(* r4-h3q *)
+let chained () =
+  let module Rm = Protodsl.Barrel_model in
+  let build () = one_inst "chainer" Chainer.board in
+  let ops (i : Barrel.inst) = match i.lowered with Some lr -> Array.to_list (Barrel_code.layout_a lr.code).a_ops | None -> [] in
+  let xs (i : Barrel.inst) = match i.lowered with Some { xfers; _ } -> xfers | None -> [] in
+  (* the chained lengths, from the DSL's run costs (the steps after each hold of Ca but the last) *)
+  let ca =
+    let rec find = function Protodsl.Ir.Machine { states; _ } :: _ -> snd (List.hd states) | _ :: r -> find r | [] -> [] in
+    find (List.hd (List.hd (Protodsl.Proto.ir Chainer.board).instances).process.transactions).body
+  in
+  let rec tails = function Protodsl.Ir.Hold _ :: r -> r :: tails r | _ :: r -> tails r | [] -> [] in
+  let want = List.filter_map (fun l -> Option.map (fun (c, n) -> c + n) (Protodsl.Proto.Cost.hold_chain l)) (tails ca) in
+  let i = build () in
+  let got = List.filter_map (function Js_asic.Bisa.Addt { b = I d; base = 0 } -> Some d | _ -> None) (ops i) in
+  check (Printf.sprintf "chainer: holds 2..4 from the deadline before (ADDT T+ %s)" (String.concat "," (List.map string_of_int got))) (want <> [] && got = want);
+  (* the junctions at 1 slot: Ca's send to Cb's (through the holds), Cb's to Ca's (the goto: no DRV between) *)
+  let late (i : Barrel.inst) k =
+    List.concat_map
+      (fun (x : Barrel_lower.xfer) ->
+        List.filter_map
+          (fun ((y : Barrel_lower.xfer), gap) ->
+            let _, fin = Barrel_time.simulate y (Barrel_time.events Barrel_time.A y) k in
+            Option.map (fun l -> (x, y, gap, l)) (Barrel_time.junction Barrel_time.A y fin gap x k))
+          x.x_from)
+      (xs i)
+  in
+  let j1 = late i 1 in
+  let chain_gap (_, _, g, _) = List.exists (function Barrel_lower.Gchain _ -> true | _ -> false) g in
+  let lat f j = match List.filter f j with [ (_, _, _, l) ] -> Some l | _ -> None in
+  check (Printf.sprintf "chainer: two junctions (%d)" (List.length j1)) (List.length j1 = 2);
+  check "chainer: none with a held level (DRV) on the way" (List.for_all (fun (_, _, g, _) -> not (List.exists (function Barrel_lower.Gop (Js_asic.Bisa.Drv { p; _ }) -> p = 0 | _ -> false) g)) j1);
+  (* without either: the holds drift by their runs' ops, the goto's held level makes Ca's first item wait for Cb's end *)
+  Rm.use_chain := false;
+  Rm.use_goes_on := false;
+  let i0 = Fun.protect ~finally:(fun () -> Rm.use_chain := true; Rm.use_goes_on := true) build in
+  let j0 = late i0 1 in
+  let holds_gap (_, _, g, _) = List.exists (function Barrel_lower.Ghold _ | Barrel_lower.Gchain _ -> true | _ -> false) g in
+  (match (lat chain_gap j1, lat holds_gap j0, lat (fun j -> not (holds_gap j)) j1, lat (fun j -> not (holds_gap j)) j0) with
+  | Some h1, Some h0, Some g1, Some g0 ->
+      check (Printf.sprintf "chainer: through the holds, %d cycles less late at 1 slot (%d, unchained %d)" (h0 - h1) h1 h0) (h1 < h0 && h0 - h1 >= 16);
+      (* the test after the receiver's bit costs ops at 1 slot; the held
+         level adds Cb's end (its first item waits for the DRV to be
+         current) *)
+      let g8 = lat (fun j -> not (holds_gap j)) (late i 8) in
+      check (Printf.sprintf "chainer: the goto into Ca earlier without the held level (%d < %d), in time at 8 slots (%s)" g1 g0 (match g8 with Some l -> string_of_int l | None -> "-"))
+        (g1 < g0 && match g8 with Some l -> l <= 0 | None -> false)
+  | _ -> check "chainer: the junctions (chained, unchained)" false)
+(* /r4-h3q *)
 
 (* r4-h3e1: (1) a CRC inside chars is fed once per character (it was fed
    by the field and again by the character: x^8 + 1 came out as its
@@ -650,6 +739,7 @@ let () =
   after_send () (* r4-h3fix *);
   junctions ();
   r4_h3e1 () (* r4-h3e1 *);
+  chained () (* r4-h3q *);
   (* r3-f: a lane leader without its lanes is a build error *)
   (match Barrel.compile_program "lanes_off" (Protodsl.Proto.ir Lanes_off.off) with
   | [ i ] -> check (Printf.sprintf "lanes off the group: an error (%s)" (Option.value i.error ~default:"none")) (match i.error with Some m -> contains m "lane group" | None -> false)

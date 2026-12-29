@@ -71,6 +71,10 @@ type tmode = Tperiod | Tours | Ttheirs | Tsoft
    the later one's start, in order, with the holds among them (a hold's
    least cycles: the DSL times it from the end of the transfer before). *)
 type gap = Gop of B.op | Ghold of int
+  (* r4-h3q: a hold chained to the hold before (Proto.Cost.hold_chain):
+     T := T + this (ADDT base T), resumes this long after that one *)
+  | Gchain of int
+  (* /r4-h3q *)
 
 type xfer = {
   x_name : string;
@@ -294,6 +298,7 @@ let pend_jump st label =
   st.pend <- []
 
 let pend_hold st d = st.pend <- List.map (fun (s, g) -> (s, Ghold d :: g)) st.pend
+let pend_chain st d = st.pend <- List.map (fun (s, g) -> (s, Gchain d :: g)) st.pend (* r4-h3q *)
 
 (* [f ()] as code the timing model does not follow op by op *)
 let in_sub st f =
@@ -5440,6 +5445,13 @@ let rec steps st (l : node list) =
       wake_next := None;
       steps st tail
   (* /r3-b2 *)
+  (* r4-h3q: a hold the next one chains to (Rm.chained): that one's T
+     from this one's deadline *)
+  | (Hold _ as n) :: rest ->
+      step st n;
+      Rm.chain_next := Rm.chained rest;
+      steps st rest
+  (* /r4-h3q *)
   | n :: rest ->
       step st n;
       steps st rest
@@ -5564,17 +5576,26 @@ and step1 st (n : node) =
       st.last_line <- None;
       stop_open st (* r3-a *);
       let ok = label st in
-      (match t with
-      | Cycles 0 -> ()
-      | Cycles n -> long_timer st n ~src:B.src_none ~ok
-      | Cycles_of (x, b) ->
+      (* r4-h3q: a chained hold follows a hold, so no send tail (r4-h3e1) applies to it *)
+      let chain = !Rm.chain_next in
+      Rm.chain_next := None;
+      (match (t, chain) with
+      | Cycles _, Some d ->
+          emit st (Addt { b = I d; base = 0 });
+          emit st (Wait { src0 = B.src_t; src1 = B.src_none; target = ok })
+      (* /r4-h3q *)
+      | Cycles 0, _ -> ()
+      | Cycles n, _ -> long_timer st n ~src:B.src_none ~ok
+      | Cycles_of (x, b), _ ->
           let v = eval st x in
           let r = owned st (List.hd v.ws) in
           (match b with Some b -> clamp st r (time_min b) ~up:true | None -> ());
           runtime_wait st r ~wide:(x.width >= 16) ~src:B.src_none ~ok;
           release st r;
           release_ws st (List.tl v.ws));
-      pend_hold st (match t0 (* r4-h3e1: was t *) with Cycles n -> n | Cycles_of (_, Some b) -> time_min b | Cycles_of (_, None) -> 0);
+      (match chain with
+      | Some d -> pend_chain st d (* r4-h3q *)
+      | None -> pend_hold st (match t0 (* r4-h3e1: was t *) with Cycles n -> n | Cycles_of (_, Some b) -> time_min b | Cycles_of (_, None) -> 0));
       place st ok
   (* r3-g: a long stable alone: in software *)
   | Wait (c, None, None, _) when Cond_net.long_of st.cn c <> None ->
@@ -5632,6 +5653,12 @@ and step1 st (n : node) =
       emit st (Fail { e });
       st.pend <- []
   | Goto s -> (
+      (* r4-h3q: into a state that goes on with this send (Rm.goes_on_with):
+         no held level (its first item is the item ahead) *)
+      (match (st.held, st.last_line) with
+      | Some (_, _, x0, _), Some (line, x) when x == x0 && !clock_out && (port_feat x0.x_port).co && Rm.goes_on_with line s -> st.held <- None
+      | _ -> ());
+      (* /r4-h3q *)
       match List.assoc_opt s st.states with
       | Some l ->
           stop_open st;
@@ -5644,6 +5671,8 @@ and step1 st (n : node) =
       let labels = List.map (fun (s, _) -> (s, label st)) states in
       let outer = st.states in
       st.states <- labels;
+      let outer_mstates = !Rm.mstates (* r4-h3q *) in
+      Rm.mstates := states;
       let e0 = st.ons in
       let lines = List.fold_left (fun acc (_, body) -> List.fold_left scope_lines acc body) [] states in
       let ports = List.concat_map (ports_of_key st) lines in
@@ -5795,6 +5824,7 @@ and step1 st (n : node) =
       st.rx_open <- !rx_all;
       if on <> [] then emit st (Off { mask = (((1 lsl List.length on) - 1) lsl min 3 e0) land 15 });
       st.ons <- e0;
+      Rm.mstates := outer_mstates (* r4-h3q *);
       st.states <- outer
 
   | Pop (ch, x) ->

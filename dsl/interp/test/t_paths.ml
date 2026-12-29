@@ -248,6 +248,39 @@ module P = struct
       receive oc_line [ field rv ];
       push got rv ]
   let%process oc_master = [ cmd_answer ]
+
+  (* ---- r4-h3q: chained holds (a straight run between: Cost.hold_chain);
+     a goto into a state that goes on with the same line's send ---- *)
+  let%pin cdo = open_drain and cstb = output and cclk = output
+  (* the send reads its own bits back (~into): its last read ends it on
+     both sides (the run after it starts there) *)
+  let ch_line = line ~tx:cdo ~rx:cdo ~idle:released ~bit_order:Lsb_first (Timing.clocked ~sample:Rise cclk ~t_low:(cycles 60) ~t_high:(cycles 60))
+  let%var cn = bits 4 and cv = bits 8 and cr = bits 8
+
+  type cstate = Ca | Cb
+  type cerror = Nack
+
+  let%transaction chained =
+    [ cn := of_int ~width:4 3;
+      cv := of_int ~width:8 0xA5;
+      machine Ca (function
+        | Ca ->
+            [ send ch_line [ field cv ~into:cr ];
+              drive cstb high;
+              hold (cycles 130);
+              drive cstb low;
+              hold (cycles 130);
+              cn := cn -:. 1;
+              drive cstb high;
+              hold (cycles 130);
+              drive cstb low;
+              hold (cycles 120);
+              goto Cb ]
+        | Cb ->
+            (* the receiver's bit (released: high) checked: the frame ends with a test, so a held level *)
+            [ send ch_line [ reserved (of_int ~width:8 0x5A); by_receiver [ expect vdd ~else_:[ fail Nack ] ] ]; branch (cn <>:. 0) [ goto Ca ] ]) ]
+
+  let%process chainer = [ chained ]
 end
 
 (* ---------------- Manchester ---------------- *)
@@ -827,9 +860,68 @@ let spi_mode1 () =
   check_eq "reply_on: miso idle from 107" show_edges [ (107, true) ] (edges_from bn "miso" 100);
   check_eq "reply_on: done" show_status I.Done (I.status cb "mode1_target")
 
+(* r4-h3q: holds with a straight run between: each starts the run's
+   cycles (Proto.Cost.hold_chain, the DSL's run cost) after the one
+   before ends, so the strobe's phases are the holds plus the runs, every
+   pass (the barrel times each such hold from the one before's deadline).
+   Cb's goto Ca goes on with the same line's send (proto.mli Grid): 0xA5's
+   first bit follows 0x5A's last on the 40-cycle grid. *)
+let chained_holds () =
+  print_endline "chained holds; a goto into a state that goes on with the send";
+  let p = program "chainer" [ place P.chainer P.[ cdo => uio 0; cstb => uo 1; cclk => uo 2 ] ] in
+  let bn = bench [ p ] [ ("cdo", [ (0, uio 0) ]); ("cstb", [ (0, uo 1) ]); ("cclk", [ (0, uo 2) ]) ] in
+  let c = chip bn 0 in
+  I.start c "chainer" "chained";
+  run bn 16000;
+  check_eq "done" show_status I.Done (I.status c "chainer");
+  (* the run between Ca's second and third hold (cn's store, a drive),
+     the DSL's cost: Cost.hold_chain over the steps after the second *)
+  let ir = List.hd p.Protodsl.Ir.instances in
+  let rec find_ca = function
+    | Protodsl.Ir.Machine { states; _ } :: _ -> snd (List.hd states)
+    | _ :: r -> find_ca r
+    | [] -> []
+  in
+  let body = find_ca (List.hd ir.process.transactions).body in
+  let rec after_hold k = function Protodsl.Ir.Hold _ :: r -> if k = 0 then r else after_hold (k - 1) r | _ :: r -> after_hold k r | [] -> [] in
+  let chain2 = Protodsl.Proto.Cost.hold_chain (after_hold 1 body) in
+  let st = edges bn "cstb" in
+  let times = List.map fst st in
+  let rec diffs = function a :: (b :: _ as r) -> (b - a) :: diffs r | _ -> [] in
+  let ph = diffs times in
+  check_eq "strobe edges: 4 a pass, 3 passes" show_int 12 (List.length st);
+  (* within a pass: rise..fall = hold 130 + drive 1; fall..rise = hold 130 + cn's store + the drive *)
+  let pass k = List.filteri (fun i _ -> i >= 4 * k && i < (4 * k) + 3) ph in
+  check_eq "pass phases equal" (fun l -> show_ints l) (pass 0) (pass 1);
+  check_eq "pass phases equal (3)" (fun l -> show_ints l) (pass 0) (pass 2);
+  check "rise..fall 131" (List.nth ph 0 = 131 && List.nth ph 2 = 131);
+  (match chain2 with
+  | Some (c, n) -> check_eq "fall..rise: the hold and the run (Cost.hold_chain)" show_int (c + n) (List.nth ph 1)
+  | None -> check "Cost.hold_chain finds the chain" false);
+  (* the grid: from Cb's frame (0x5A, the receiver's bit) through Ca's
+     (0xA5) to the strobe's next rise, every cdo edge on one 120-cycle grid *)
+  let ce = List.map fst (edges bn "cdo") in
+  let rises = List.filter_map (fun (t, v) -> if v then Some t else None) st in
+  let grid_ok =
+    match ce with
+    | [] -> false
+    | _ ->
+        List.for_all
+          (fun r ->
+            (* Cb's frame starts after Ca's holds: its first edge after the strobe's last fall before r *)
+            let falls = List.filter_map (fun (t, v) -> if (not v) && t < r then Some t else None) st in
+            match List.rev falls with
+            | f :: _ ->
+                let win = List.filter (fun t -> t > f && t < r) ce in
+                (match win with t0 :: _ -> List.for_all (fun t -> (t - t0) mod 120 = 0) win | [] -> true)
+            | [] -> true)
+          (List.tl rises)
+  in
+  check "cdo: Cb's and Ca's frames on one grid (the goto goes on with the line)" grid_ok
+
 let tests =
   [ ("nrzi", nrzi); ("hunt", hunt); ("until", until); ("monitored", monitored); ("monitored_held", monitored_held); ("stream_one", stream_one);
     ("send_into", send_into); ("stuffing", stuffing);
     ("stop_bit", stop_bit); ("push_pull", push_pull); ("frame_buffer", frame_buffer); ("timers", timers); ("long_stable", long_stable);
     ("spi_mode1", spi_mode1); ("manchester", manchester); ("lanes", lanes);
-    ("od_fall", od_fall); ("after_send", after_send); ("wait_after", wait_after); ("oc_answer", oc_answer) ]
+    ("od_fall", od_fall); ("after_send", after_send); ("wait_after", wait_after); ("oc_answer", oc_answer); ("chained_holds", chained_holds) ]

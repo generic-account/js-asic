@@ -314,13 +314,18 @@ let armed_junction ?crc_wide isa (x0 : L.xfer) (fin : fin) (gap : L.gap list) (y
       let st = R.issue_start R.variant k in
       st.last <- [ (0, fin.f_last) ];
       let rel v = v - fin.t_last in
-      let t = ref 0 and t_a = ref 0 in
+      let t = ref 0 and t_a = ref 0 and res = ref None (* r4-h3q *) in
       let wait_until v = if v > !t then (t := v; R.issue_wait st v) in
       let run ops = List.iter (fun f -> t := R.issue st f) (facts_of ?crc_wide isa ops) in
       List.iter
         (function
           | L.Gop o -> (match o with Bi.Addt _ -> (run [ o ]; t_a := !t) | _ -> run [ o ])
-          | L.Ghold d -> wait_until (!t_a + 2 + d))
+          | L.Ghold d -> res := Some (!t_a + 2 + d); wait_until (!t_a + 2 + d)
+          (* r4-h3q *)
+          | L.Gchain d ->
+              let r = match !res with Some r -> r + d | None -> !t_a + 2 + d in
+              res := Some r;
+              wait_until r)
         gap;
       run hops;
       let p = max 1 y.x_p in
@@ -377,14 +382,25 @@ let junction ?crc_wide isa (x0 : L.xfer) (fin : fin) (gap : L.gap list) (y : L.x
         seg [] ops
       in
       (* the gap: runs of ops (ISA B packs each run), holds between *)
+      let res = ref None (* r4-h3q *) in
       let rec gaps cur = function
         | [] -> run (List.rev cur)
         | L.Gop o :: r -> gaps (o :: cur) r
         | L.Ghold d :: r ->
             run (List.rev cur);
             wait_until (!t_a + 2 + d);
+            res := Some (!t_a + 2 + d) (* r4-h3q *);
             dead := !dead + d;
             gaps [] r
+        (* r4-h3q: from the hold before's resume (its T) *)
+        | L.Gchain d :: r ->
+            run (List.rev cur);
+            let v = match !res with Some v -> v + d | None -> !t_a + 2 + d in
+            res := Some v;
+            wait_until v;
+            dead := !dead + d;
+            gaps [] r
+        (* /r4-h3q *)
       in
       gaps [] gap;
       (* to the first item op on the port (a pulse bit's first segment) *)

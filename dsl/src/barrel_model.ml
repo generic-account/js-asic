@@ -250,6 +250,10 @@ type jgap = Jops of int | Jhold of int | Jidle | Jtxr
      is current, at the end of the transfer before (it takes the item
      ahead); Jtxr is the send's own *)
   | Jdrv of int
+  (* r4-h3q: a hold chained to the hold before it ([hold_chain]): it
+     resumes this many cycles after that one resumes, its timer from that
+     one's deadline (the run's ops between are absorbed) *)
+  | Jchain of int
 
 type xfer = {
   x_name : string;
@@ -321,7 +325,7 @@ let op st n =
 (* sends under an armed ~on not through yet, on this path (their count) *)
 let open_sends = ref 0
 
-let jlen g = sum (function Jops n -> n | Jhold _ | Jidle | Jtxr | Jdrv _ -> 1) g
+let jlen g = sum (function Jops n -> n | Jhold _ | Jchain _ | Jidle | Jtxr | Jdrv _ -> 1) g
 
 (* after a branch: both arms' gaps, the longer one from each start *)
 let merge_pend a b =
@@ -1274,6 +1278,33 @@ let wake_budget (c : expr) (line : line) (its : node list) =
   | _ -> None
 
 let wake_next : int option ref = ref None
+
+(* r4-h3q: Proto's [hold_chain] (set by Proto: the DSL's run cost), and
+   the next hold's chained length (c + n), set after the hold before it *)
+let hold_chain : (node list -> (int * int) option) ref = ref (fun _ -> None)
+let chain_next : int option ref = ref None
+let env_on name = match Sys.getenv_opt name with Some ("0" | "false" | "no") -> false | _ -> true
+let use_chain = ref (env_on "JS_BARREL_CHAIN") (* chained holds *)
+let use_goes_on = ref (env_on "JS_BARREL_GOES_ON") (* no held level into a state that goes on with the send *)
+let chained l = match !hold_chain l with Some (c, n) when !use_chain && c + n <= t_max -> Some (c + n) | _ -> None
+
+(* r4-h3q: the nearest machine's states (id, body), while lowering it *)
+let mstates : (int * node list) list ref = ref []
+
+(* a goto into a state whose first timed step, after a straight run
+   (assignments, pushes), is a send on [line], a line we clock: the send
+   before goes on into it (proto.mli Grid: a goto is a run step), so
+   neither the lowering nor the model ends that send with a held level
+   (DRV) on the way: its first item is queued as the item ahead. Only on
+   our clock, whose data port drives the clock (clock-out): a late item
+   there is a pause (tport sets no underrun); on any other line it would
+   be an underrun, which the held level prevents. *)
+let goes_on_with (line : line) s =
+  (match line.timing with Clocked _ -> true | _ -> false)
+  &&
+  let rec first = function (Assign _ | Push _) :: r -> first r | Send (l, _) :: _ -> same_line l line | _ -> false in
+  !use_goes_on && match List.assoc_opt s !mstates with Some body -> first body | None -> false
+(* /r4-h3q *)
 (* /r3-b2 *)
 
 (* compile/barrel_lower.ml's machine_pins: the ports every transfer of a
@@ -1637,6 +1668,9 @@ let rec steps st = function
       wake_next := None;
       steps st tail
   (* /r3-b2 *)
+  (* r4-h3q: the next hold of a chain ([chained]) *)
+  | (Hold _ as n) :: tail -> step st n; chain_next := chained tail; steps st tail
+  (* /r4-h3q *)
   | n :: tail -> step st n; steps st tail
   | [] -> ()
 
@@ -1669,7 +1703,11 @@ and step st (n : node) =
       (match t with Cycles n -> op st (timer n) | Cycles_of (x, _) -> op st (eval st x + 4 + if x.width >= 16 then 4 else 0));
       (* timed from the transfer before: its least cycles *)
       let d = match t with Cycles n -> n | Cycles_of (_, b) -> Option.value (Option.bind b tmin) ~default:0 in
-      st.pend <- List.map (fun (s, g) -> (s, Jhold d :: g)) st.pend
+      (* r4-h3q *)
+      let j = match !chain_next with Some d' -> Jchain d' | None -> Jhold d in
+      chain_next := None;
+      st.pend <- List.map (fun (s, g) -> (s, j :: g)) st.pend
+      (* /r4-h3q *)
   (* r3-g: a long stable alone, counted in software (barrel_lower
      soft_stable): over vars, the test of c, WAIT, the reads (5), rem (6)
      and the chunks' setup and WAIT (17); over pins, the reads, both
@@ -1699,6 +1737,12 @@ and step st (n : node) =
       st.pend <- []
   | Goto s ->
       op st 1;
+      (* r4-h3q: no held level on the way into a state that goes on with the send *)
+      (match st.last with
+      | Some (line, x0) when (not x0.recv) && goes_on_with line s ->
+          st.pend <- List.map (fun (src, g) -> match src with Jx x when x == x0 -> (src, List.filter (fun j -> j <> Jtxr) g) | _ -> (src, g)) st.pend
+      | _ -> ());
+      (* /r4-h3q *)
       (match List.assoc_opt s st.jstates with Some l -> pend_jump st l | None -> st.pend <- [])
   | Machine { start; states; on } ->
       st.last <- None;
@@ -1710,6 +1754,8 @@ and step st (n : node) =
       op st 1;
       let outer = st.jstates in
       st.jstates <- List.map (fun (s, _) -> st.labels <- st.labels + 1; (s, st.labels)) states;
+      let outer_states = !mstates (* r4-h3q *) in
+      mstates := states;
       (* r3-a: after the pinned ports' setup (below) *)
       let exits = ref [] in
       let pinned = machine_pins (List.concat_map snd states) in
@@ -1752,6 +1798,7 @@ and step st (n : node) =
       st.pinned_rt <- outer_rt (* r3-a *);
       st.armed_pins <- outer_armed (* r3-a *);
       st.jstates <- outer;
+      mstates := outer_states (* r4-h3q *);
       (* each ~on's handler: CLR its fired bit, re-arm, abort the ports, go to its state *)
       st.words <- st.words + (List.length on * (3 + List.length st.ports));
       if on <> [] then op st 1;
@@ -2131,8 +2178,15 @@ let late_junction m (x : xfer) g =
             else
               let n = Option.get x.armed and p = max 1 (Option.value x.p ~default:1) in
               let bits = match List.find_opt (fun e -> e.fbits > 0 && e.fk = In && e.frx) (events x) with Some e -> e.fbits | None -> 1 in
-              let t = ref t_last in
-              List.iter (function Jops n -> t := !t + (n * g) | Jhold d -> t := !t + 2 + d | Jtxr | Jdrv _ | Jidle -> ()) gl;
+              let t = ref t_last and res = ref None (* r4-h3q *) in
+              List.iter
+                (function
+                  | Jops n -> t := !t + (n * g)
+                  | Jhold d -> t := !t + 2 + d; res := Some !t
+                  (* r4-h3q *)
+                  | Jchain d -> let r = match !res with Some r -> r + d | None -> !t + 2 + d in res := Some r; t := max !t r
+                  | Jtxr | Jdrv _ | Jidle -> ())
+                gl;
               Some (!t + h + pipe - (t_end - p + x.sample + ((bits + n) * p) + 1))
         (* /r3-a *)
         | (Some t_end, last_start, t_last), Some h ->
@@ -2142,7 +2196,7 @@ let late_junction m (x : xfer) g =
             let t_last = match (x0.mode, x0.recv) with Tpulses, false -> max t_last (last_start + 1 - pipe) | _ -> t_last in
             (* /r3-a *)
             let t = ref t_last and dead = ref t_end in
-            let drv = ref false (* r3-a *) in
+            let drv = ref false (* r3-a *) and res = ref None (* r4-h3q *) in
             List.iter
               (function
                 | Jops n -> t := !t + (n * g)
@@ -2153,7 +2207,15 @@ let late_junction m (x : xfer) g =
                 | Jidle -> t := max !t (t_end + 1 - pipe)
                 | Jhold d ->
                     t := !t + 2 + d;
-                    dead := !dead + d)
+                    res := Some !t (* r4-h3q *);
+                    dead := !dead + d
+                (* r4-h3q: from the hold before's resume *)
+                | Jchain d ->
+                    let r = match !res with Some r -> r + d | None -> !t + 2 + d in
+                    res := Some r;
+                    t := max !t r;
+                    dead := !dead + d
+                (* /r4-h3q *))
               gl;
             if x.setup_idle then t := max !t (t_end + 1 - pipe);
             (* r3-a: after a held level, the first item is accepted once the

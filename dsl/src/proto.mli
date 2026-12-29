@@ -844,6 +844,12 @@ val summary : program -> string
     e] is [x := e]'s for [e]; [setup] a timed step's, at the end of the run
     before it. *)
 module Cost : sig
+  val hold_chain : Ir.node list -> (int * int) option
+  (** r4-h3q: [hold_chain l], [l] the steps after a [hold]: Some (c, n)
+      when a straight run (assignments, pushes, drives) of c cycles (the
+      second hold's setup included) leads to a [hold] of n cycles, which
+      then ends c + n cycles after the first one ends. *)
+
   val ops : Ir.expr -> int
   val stores : Ir.expr -> int
   val assign_ops : Ir.expr -> Ir.expr -> int
