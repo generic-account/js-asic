@@ -520,7 +520,23 @@ let step_op env st : (st, fin) Either.t list =
       else
         let v, st = sample st (src_key env src) in
         let v = match B.decode_src src with S_pin_low _ -> S.bnot v | _ -> v in
-        ok (setr st rd (S.zext v 16))
+        let n = Array.length env.ops in
+        let op a = if a < n then Some env.ops.(a) else None in
+        (match (B.decode_src src, op st.pc, op (st.pc + 1)) with
+        | S_level k, Some (B.Bi { kind = Bne; ra; imm = 0; target = ok_pc }), Some (B.Wait { src0; src1; _ })
+          when ra = rd && (List.exists (fun s -> B.decode_src s = S_fired k) [ src0; src1 ]) ->
+            (* Barrel_lower.level_first (r4-fuzzfix D8): the condition's
+               level read before its WAIT, past it when it holds: that is
+               the WAIT firing at once (the IR's wait fired) *)
+            let t = B.src_t and none = B.src_none in
+            let key s = src_key env s in
+            let k = if src0 = t || src0 = none then key src1 else if src1 = t || src1 = none then key src0 else wait_key [ key src0; key src1 ] in
+            let st = setr st rd (S.zext v 16) in
+            (match S.to_bool v with
+            | Some true -> ok { (emit st (E.Wait (k, true))) with pc = ok_pc }
+            | Some false -> ok { st with pc = st.pc + 1 }
+            | None -> [ Either.Left { (emit st (E.Wait (k, true))) with pc = ok_pc; cond = v :: st.cond }; Either.Left { st with pc = st.pc + 1; cond = S.bnot v :: st.cond } ])
+        | _ -> ok (setr st rd (S.zext v 16)))
   | B { cc; target } -> branch (Sem.cc st.fl cc) target
   | Bi { kind; ra; imm; target } ->
       branch (Sem.bi kind st.r.(ra) ~imm:(Sem.k 8 imm)) target

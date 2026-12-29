@@ -363,6 +363,11 @@ ISA port model (isa_exec.ml; versions in docs/flow.md's interface table):
   of it but the bit boundary (the rest's). Assumed timing (r4-tvfix,
   bug L): the abort is 2 ops after the word's start, within t_low (mdio:
   12 cycles). A WAIT on txr otherwise is no event.
+- A condition's level read before its WAIT (Barrel_lower.level_first,
+  r4-fuzzfix D8: `EVT r, level k; BNEI r, #0, ok; WAIT .. fired k ..`):
+  the level high is that WAIT firing at once (the IR's wait fired), with
+  the WAIT's key; low goes on to the WAIT (r4-tvfix; cec refuted at
+  t0.m0.s0 @4 without it).
 - PCFG on a port waits for idle. A repeating word is never idle, so a
   PCFG while one is current blocks for ever (refuted). `JS_TV_LENIENT=1`
   instead lets the PCFG stop it (to see what else a board has).
