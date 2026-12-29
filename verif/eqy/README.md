@@ -205,7 +205,12 @@ differ), so these netlists are the GDS's.
 | B | final/pnl | **equivalent** | **35/35** | 13 813 | 2 311/2 268 (2 255+13; 40 merged, 3 const) | 13 of 14 | 1 round, 2 | 298 s |
 | B | final/nl | **equivalent** | 35/35 | 13 813 | as pnl | 13 of 14 | 1 round, 2 | 289 s |
 
-Pad synchronisers: OK on all four (17 async input bits). FSM re-encoding
+Teeth on the real netlist: `mutant.sh` on C's pnl (`and2_1` `_45196_` ->
+`or2_1`, local run) is caught: besides the two known hint failures
+(`ffm_0.D`, `ffd_0.D`, which refinement retracts), partitions fail on
+`uo_out` and flop D pins (`ff_828.D`, `ff_830.D`, `ff_1828.D`); a
+retraction never removes those. Pad synchronisers: OK on all four (17
+async input bits). FSM re-encoding
 check: EQUIVALENT (14 FSMs), its mutant UNDECIDED (as before, no teeth).
 
 Before the two fixes above, the same netlists gave 29/31 (C) and 33/35 (B):
