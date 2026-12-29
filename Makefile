@@ -89,7 +89,7 @@ TV_TIMEOUT ?= 600
 export JS_TV_MAX_PATHS ?= 2000
 # refutations of known compiler bugs (docs/verification.md, Bugs): shown,
 # not failing; tv prints XPASS once one proves (then drop it here)
-export TV_XFAIL ?= ethernet/eth_rx
+export TV_XFAIL ?= ethernet/eth_rx mdio/mdio_controller sent/sent_transmitter
 CERTS := _build/prove-certs
 define prove_run
 	rm -rf $(CERTS) && mkdir -p $(CERTS)

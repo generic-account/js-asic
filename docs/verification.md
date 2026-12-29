@@ -445,7 +445,7 @@ dsl-v4 at 22d094f):
 | i2c_pair/i2c_node#1,#2 | REFUTED (bug B); round 4: bug B fixed, PROVED | 37 | 88+87 | 256 | 190 | 0.15 s |
 
 The isa_sem self-test PROVED each run (21 ops x 400, 0.2 s). `make
-prove` listed the two i2c nodes in `TV_XFAIL` until round 4 (r4-int: TV_XFAIL is ethernet/eth_rx alone, bug F; uart/receiver left it in round 3) (shown,
+prove` listed the two i2c nodes in `TV_XFAIL` until round 4 (r4-int: TV_XFAIL is ethernet/eth_rx, mdio, sent: bugs F, H, I; uart/receiver left it in round 3) (shown,
 not failing the gate; tv prints XPASS when one proves, and the entry
 should then go).
 
@@ -572,6 +572,23 @@ G. **Compiler** (the r4-usbfs class: an LSB-first CRC lowered with a
    FCS). With 7b9ca6d applied (barrel_lower: the reflected domain, no
    BREV) eth_tx is PROVED (13 cuts, 49 + 45 paths), so the refutation is
    that bug. **Fixed** (7b9ca6d, in r4-lowerfix / r4-int): PROVED.
+H. **Compiler, likely** (r4-int; PROVED in the round-4 survey, so a
+   later lowering change), mdio/mdio_controller: a read whose TA's
+   second bit (`by_receiver [ expect gnd ~else_:[ fail No_response ];
+   field value ]`) is read as 1: the IR fails there (48 slots), the
+   ISA clocks the value's 16 bits first and fails after them (64). TV:
+   "cut t0 @0: line 178/178/177: 64 slots (ISA) vs 48 (IR)". The e2e
+   mdio test FAILs too (pin change #452, interval 4087 for 12), not
+   traced to this yet. TV_XFAIL.
+I. **TV limit, likely** (r4-int; PROVED in the survey), sent: "cut
+   t0.loop22 @56: ISA reaches 71, IR state t0.loop64": at a nibble's
+   skip loop the ISA's choice of the next nibble reads a register
+   (r0, fresh at the cut) that the lowering derived from num_nibbles
+   before the loop; the IR's choice reads the param, so a pair with
+   num_nibbles = 0 (excluded at the entry by Bad_config) is
+   satisfiable. Needs a relation between a location and params at loop
+   cuts (the loop-head Houdini relates loop comps only). TV_XFAIL; the
+   e2e sent tests PASS.
 C. **Compiler, timing** (a deviation TV assumes away): a stream without
    ~else_ lowered to OUTC waits for its host word where the DSL's rule
    says an underrun sends 0s; streams lowered to POP? send 0s. On a

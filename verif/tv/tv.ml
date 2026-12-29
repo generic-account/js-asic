@@ -336,20 +336,22 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
   let loop_of tx n = match Jscompile.Barrel_cert.index_q n tx_nodes.(tx) with Some k -> heads_at tx k | None -> [] in
   (* a node the program holds twice (one OCaml value in both arms of a
      branch: modbus's char items under 8N2 and 8E1) is two loops: its
-     place is the pre-order index whose ancestors are the loop's [anc]
-     (innermost first; Barrel_cert numbers the copies so) *)
+     places are the pre-order indexes whose ancestors are the loop's
+     [anc] (innermost first; Barrel_cert numbers the copies so). Copies
+     with the same ancestors (siblings: sent's nibbles) are one IR loop
+     cut (Irsem's key), with all their heads *)
   let loop_index tx item anc =
-    let found = ref None and i = ref 0 in
+    let found = ref [] and i = ref 0 in
     let rec walk stack n =
       let k = !i in
       incr i;
-      (if n == item && !found = None then
+      (if n == item then
          let rec prefix a b = match (a, b) with [], _ -> true | x :: a', y :: b' -> x == y && prefix a' b' | _ :: _, [] -> false in
-         if prefix anc stack then found := Some k);
+         if prefix anc stack then found := k :: !found);
       List.iter (List.iter (walk (n :: stack))) (Jscompile.Target.arms n)
     in
     List.iter (walk []) txs.(tx).body;
-    match !found with Some k -> k | None -> ( match Jscompile.Barrel_cert.index_q item tx_nodes.(tx) with Some k -> k | None -> -1)
+    match List.rev !found with [] -> ( match Jscompile.Barrel_cert.index_q item tx_nodes.(tx) with Some k -> [ k ] | None -> [ -1 ]) | l -> l
   in
   let same_kont a b = List.length a = List.length b && List.for_all2 (fun a b -> match (a, b) with E.Steps x, E.Steps y -> x == y | E.Mach x, E.Mach y -> x.m == y.m | _ -> false) a b in
   let find_loopcut tx (fin : E.fin) =
@@ -359,8 +361,9 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
         match List.find_opt (fun c -> c.tx = tx && (match c.lp with Some l -> same l && same_kont c.kont lkont | None -> false)) !ircuts with
         | Some c -> c
         | None ->
-            let k = loop_index tx item anc in
-            let heads = heads_at tx k in
+            let ks = loop_index tx item anc in
+            let k = List.hd ks in
+            let heads = List.concat_map (heads_at tx) ks in
             let mode = match heads with (_, true) :: _ -> `Body | _ -> `Head in
             let consts = List.filter_map (fun (n, (t : S.t)) -> if S.is_const t && n <> "rem" then Some n else None) (loop_comps fs rem) in
             let c =
