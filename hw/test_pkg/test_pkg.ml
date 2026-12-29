@@ -25,9 +25,36 @@ type t =
   ; mutable ext_ui : int (* ui[4:0] *)
   ; mutable ext_uio : int (* uio_in *)
   ; mutable probe : unit -> unit
+  ; rm : Js_asic.Reset_model.t (* the async reset, modelled *)
   }
 
 let value x = Bits.to_int !x
+
+let cycle t =
+  t.i.uio_in := Bits.of_int ~width:8 t.ext_uio;
+  t.i.ui_in := Bits.of_int ~width:8 (t.host_ui lor (t.ext_ui land 0x1f));
+  Js_asic.Reset_model.cycle t.rm t.sim ~rst_n:(value t.i.rst_n = 1);
+  t.probe ();
+  t.cycles <- t.cycles + 1
+;;
+
+(* a reset pulse on rst_n (Reset_model.pulse, through [cycle]: the pads
+   as the test drives them); in reset every uio is released and uo is low *)
+let reset t =
+  let step v =
+    t.i.rst_n := if v then Bits.vdd else Bits.gnd;
+    let r = Js_asic.Reset_model.in_reset t.rm ~rst_n:v in
+    cycle t;
+    if r && (value t.o.uio_oe <> 0 || value t.o.uo_out <> 0)
+    then failwith (Printf.sprintf "in reset: uio_oe %02x uo %02x (want 0 0)" (value t.o.uio_oe) (value t.o.uo_out))
+  in
+  step true;
+  step false;
+  step false;
+  for _ = 1 to Js_asic.Reset_model.release_edges + Js_asic.Reset_model.free_after do
+    step true
+  done
+;;
 
 let create () =
   let sim = Sim.create ~config:Cyclesim.Config.trace_all Chip.create in
@@ -40,25 +67,13 @@ let create () =
     ; ext_ui = 0
     ; ext_uio = 0
     ; probe = (fun () -> ())
+    ; rm = Js_asic.Reset_model.create ()
     }
   in
-  t.i.rst_n := Bits.gnd;
   t.i.ui_in := Bits.of_int ~width:8 0x80;
-  Cyclesim.cycle sim;
-  Cyclesim.cycle sim;
-  t.i.rst_n := Bits.vdd;
-  for _ = 1 to 4 do
-    Cyclesim.cycle sim
-  done;
+  reset t;
+  t.cycles <- 0;
   t
-;;
-
-let cycle t =
-  t.i.uio_in := Bits.of_int ~width:8 t.ext_uio;
-  t.i.ui_in := Bits.of_int ~width:8 (t.host_ui lor (t.ext_ui land 0x1f));
-  Cyclesim.cycle t.sim;
-  t.probe ();
-  t.cycles <- t.cycles + 1
 ;;
 
 let run t n =
