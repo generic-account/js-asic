@@ -234,8 +234,9 @@ source; bdecode.ml decodes them with `Bisa`'s field table into `Ctl`:
   (tx, keep, last, rep, seg, mon, arb).
 - AT p, r, n, flags → the same item, started at T: a delay segment that
   holds the pin with count d = T - w - 3 goes first. One subtractor in W
-  serves all ports. Guard (freeze, council H3): d in 1..4095 is exact;
-  a past T (d <= 0) starts at once (count 1), T more than 4098 ahead
+  serves all ports. Guard (freeze, council H3): d in 2..4095 (T - w in
+  5..4098) is exact; a past or too near T (d <= 1; d = 1 would land a
+  cycle late, rev-tport 5) starts at once (count 1), T more than 4098 ahead
   (d >= 4096, msb clear) counts 4095, and a busy port queues it as is;
   each of those three marks the item f_late, and the port sets its
   sticky flag late (flag 4) when it takes the item. late is seen through
