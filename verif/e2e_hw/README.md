@@ -16,7 +16,9 @@ _build/default/verif/e2e_hw/repro.exe BOARD INST TR [P=V|push:F=V ...] -- pin:cy
                                      # replay a counterexample's pins: interpreter vs RTL (the e2e verdict)
 ```
 
-Burst: `burst sweep verif/e2e_hw/grid.toml --backend gce --workers 4 --parallel 2` (variant C).
+Burst: `burst sweep verif/e2e_hw/grid.toml --backend gce --machine c2d-standard-8 --workers 7 --parallel 1 --max-hours 4`
+(burst_task.sh; a task is cut at 2 h, read the bmc3.out frames then).
+Everything builds and runs with BARREL_VARIANT=C (the scripts set it).
 
 ## How a miter is built (gen.ml, env.ml, scen.ml)
 
@@ -43,16 +45,20 @@ Burst: `burst sweep verif/e2e_hw/grid.toml --backend gce --workers 4 --parallel 
 - **Unused ports cut**: every chip port no thread of the image binds is
   replaced by free outputs (an over-approximation; no op of the program
   selects them). 7.4k -> 4.5k latches, 81k -> 56k ANDs (uart_tx).
-- **Host**: idle after the setup (cs_n high). Messages to send are in
-  the ring before cycle 0; received words are checked where the chip
-  writes them into its host ring (data SRAM port A).
+- **Host**: idle after the setup (cs_n high), but in uart_tx: there one
+  host SPI write frame (the e2e host's waveform, 2 cycles a level)
+  carries the symbolic bytes into the transmitter's ring at a free time
+  (pushed before cycle 0, a word is popped before cycle 0 too: the
+  thread runs ahead in its first start). Received words are checked
+  where the chip writes them into its host ring (data SRAM port A).
 - **Properties**: asserts `a_*`, assumes `u_*`, covers `k_*` as outputs
   of `e2e`; harness.sv makes free inputs `anyseq`. aig.ys is SBY's
-  model generation for abc; prove.sh runs abc `bmc3` to the scenario's
-  depth (frames counted from cycle 0, the end of the setup) or
-  `scorr; pdr` (unbounded). A FAIL is named from design.ywa.
+  model generation for abc; prove.sh runs abc `dc2; scorr; bmc3` to the
+  scenario's depth (frames counted from cycle 0, the end of the setup),
+  `scorr; pdr` or `ind` (unbounded), or rIC3 (`kbmc`, `ric3`,
+  `ric3inn`). A FAIL is named from design.ywa.
 - **Mutant** (teeth): `gen -mutant` flips one bit of every expected value
-  (byte, word, MISO bit); its bmc3 must FAIL.
+  (byte and data bit, word, MISO bit); its bmc3 must FAIL.
 - **Smoke**: gen simulates the miter (replay, then random free inputs
   re-drawn while an assumption fails) for the depth with 4 seeds; every
   assertion must hold.
@@ -72,14 +78,39 @@ Burst: `burst sweep verif/e2e_hw/grid.toml --backend gce --workers 4 --parallel 
   pad 0 or 1 cycle late (free: synchroniser resolution). Expected word:
   0 @ byte, 0x101 bad parity, 0x102 bad stop (framing first).
 - **SPI mode 0 controller** (`spi_mon.ml`; spi.ml, frames.ml Spi.target):
-  CS falls after >= csgap high; first SCK rise >= csetup after it; each
+  CS falls after >= csgap high (high long at cycle 0: the host idled); first SCK rise >= csetup after it; each
   SCK level >= hmin; CS rises with SCK low at any bit; MOSI free except
   setup before and hold after each rise; each pad 0/1 cycle late,
   independently.
 
 ## Results (issue variant C: BARREL_VARIANT=C at build and run)
 
-RESULTS_TABLE
+GCE spot VMs (c2d-standard-8 / n2-standard-8 / c3), abc 1.01 from the
+oss-cad-suite of 2026-12-14; one scenario per VM, each engine capped
+(`FORMAL_CHIP_TO`; here 3000-7200 s). "frames" count cycles from board
+cycle 0 (the end of the folded setup). No engine proved any scenario
+unbounded (pdr, `scorr; pdr`, rIC3 ic3: timeout or out of memory at 9 GB),
+so every result is a bound.
+
+| scenario | image / board | adversary | result | engine | time | mutant (one expected bit flipped) |
+|---|---|---|---|---|---|---|
+| uart_tx_p16_n2 | uart: transmitter.send_bytes, baud_divisor 16 | host SPI write frame (2 symbolic bytes) at a free time | BOUNDED 251 (no complete character: the frame ends at 231; the first character's start bit and first data bits, each checked as read) | bmc3 after scorr | 7062 s (cap) | FAIL tx_bit_exact, frame 205, 1554 s |
+| uart_rx_p16_n2_d2 | uart: receiver.receive_bytes, 16 | 8E1, free byte/parity/stop, drift +-2, late pads, 32 idle after a bad stop | BOUNDED 192 (the first word, when the RTL writes it by cycle 192) | bmc3 | 3000 s (cap) | FAIL rx_word_exact, frame 185, 662 s |
+| uart_rx_p16_n2_d2_g | same | + 1-cycle glitches outside the read window | BOUNDED 196 (as above) | bmc3 | 3000 s (cap) | FAIL rx_word_exact, frame 185, 701 s |
+| uart_rx_p16_n2_d0_brk8 | same | drift 0, only 8 idle after a bad stop | BOUNDED 240 (finding 1 needs 2 characters, >= ~380 frames: not reached; smoke seed 4 hits it at cycle 449) | bmc3 | 3000 s (cap) | FAIL rx_word_exact, frame 185, 300 s |
+| spi_target_rd_h6_c20_s2_h2_g40_r40 | spi_pair: target 1 alone, 8 symbolic read words | mode-0 controller, reads only, SCK levels >= 6, CS->SCK >= 20, late pads | BOUNDED 140 (the command byte and the first read bits of the first transfer) | bmc3 after scorr | 6928 s (cap) | FAIL spi_miso_read_bit, frame 134, 4853 s |
+| spi_target_rd_h6_c20_s2_h2_g40_r12 | same | same, MISO released 12 after CS rises | BOUNDED 139 (no transfer ends in the bound: finding 2's late release not reached) | bmc3 after scorr | 7112 s (cap) | FAIL spi_miso_read_bit, frame 134, 4814 s |
+| spi_target_h6_c20_s2_h2_g40_r40 | same | reads and writes | BOUNDED 140 (no write byte completes: >= ~212) | bmc3 after scorr | 6925 s (cap) | FAIL spi_miso_read_bit, frame 134, 5782 s |
+
+Smoke (gen, random simulation over the whole depth, 4 seeds + 1): every
+assertion holds in every scenario but uart_rx brk8 (seed 4: finding 1);
+every mutant fails in simulation. Sizes after `dc2; scorr`: uart_tx 2972
+latches / 25k ANDs; uart_rx 1.1-1.3k / 9-11k; spi 1541 / 13.7k (the
+miters before: 3.5k / 50k).
+
+Engines tried and dropped for these sizes: rIC3 `-e bmc --bmc-kissat`
+(117-131 frames in 5000 s, slower than bmc3), rIC3 ic3 (out of memory),
+abc pdr (timeout in every scenario).
 
 ## Assumptions (what a PASS does not cover)
 
@@ -104,9 +135,10 @@ RESULTS_TABLE
   MOSI setup/hold 2, CS high >= 40; MISO release checked 40 cycles after
   CS rises (12 in the _r12 scenario); read data checked for the first
   transfer only; the order of read_data pops is not checked.
-- **Bounds**: bmc3 to the scenario depth, so n = 2 messages each; a
-  PROVED from pdr covers any number of cycles but still only the
-  scenario's adversary (n messages; after them the line idles).
+- **Bounds**: the scenarios are written for n = 2 messages (depth =
+  `gen -list`), but the solvers reach only 140-251 frames: each result
+  says what its bound covers (at most the first message). A PROVED would
+  still cover only the scenario's adversary (n messages, then idle).
 
 ## Findings
 
@@ -123,12 +155,16 @@ RESULTS_TABLE
      0:257:1 0:274:0 0:306:1 0:353:0 0:369:1 0:700:1
    # variant A: 0x00 with a 0 stop, 12 idle, 0x55: want 55, got 101
    BARREL_VARIANT=A repro.exe uart receiver receive_bytes baud_divisor=16 -- \
-     $(python3 mkw.py 0x00,ok,0 g12 0x55,ok,1 g100)   # (variant C: PASS)
+     $(python3 verif/e2e_hw/mkw.py 0x00,ok,0 g12 0x55,ok,1 g100)   # (variant C: PASS)
    ```
-   (`mkw.py`: 8E1 waveform, p = 16, first start at cycle 10.) With 32
-   idle cycles (or a valid stop bit) every scenario holds.
+   (`verif/e2e_hw/mkw.py`: 8E1 waveform, p = 16, first start at cycle 10.)
+   With 32 idle cycles (or a valid stop bit) no simulation found a
+   failure; the formal bounds are too short to reach a second character.
 2. **spi target timing** (docs/flow.md, known): the chip needs >= ~16
    cycles from CS fall to the first SCK rise (the interpreter 6), and it
    releases MISO ~11 cycles after CS rises later than the interpreter
    (the trailing release, item a). e2e's spi_write fails in this tree
-   (`want 1234, got 12d1`).
+   (`want 1234, got 12d1`). Seen in the variant-A smoke runs (the _r12
+   and write scenarios failed there); under variant C the random smoke
+   never completes a write or a release window and the bounds (139/140)
+   end before one, so neither is confirmed or refuted for C.
