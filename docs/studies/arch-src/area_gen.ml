@@ -100,7 +100,7 @@ let () =
         let base =
           { T.drive = f.drive; od = false; manch = false; ck = false; mon = false; rsy = false; es = false
           ; stamp = false; lanes = false; co = false; rnet = false; code = false; stuff = false; psel = false
-          ; hs = false; code_rx = false; hs1 = false; tick = 0 }
+          ; hs = false; code_rx = false; hs1 = false; tick = 0; coder = false }
         in
         tport dir (n "base") { p0 with feat = base };
         tport dir (n "base_nets0") { p0 with feat = base; nets = 0 })
