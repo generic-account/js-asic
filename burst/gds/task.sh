@@ -44,6 +44,10 @@ if [ -f "runs/wokwi/final/gds/$TOP.gds" ]; then
   echo "precheck rc=$pre_rc"
   gzip -c "tt_submission/$TOP.gds" > "$OUT/$TOP.gds.gz"
 fi
+# the final netlists (make eqy NETLIST=: gates vs RTL)
+for v in nl pnl; do
+  [ -f "runs/wokwi/final/$v/$TOP.$v.v" ] && gzip -c "runs/wokwi/final/$v/$TOP.$v.v" > "$OUT/$TOP.$v.v.gz"
+done
 # Fmax per corner: rerun the signoff STA on the routed design (RCX parasitics) at longer clock periods
 if [ -f "runs/wokwi/final/gds/$TOP.gds" ] && [ -n "${FMAX_PERIODS-16.667 20 22.5 25 30}" ]; then
   RCX=$(ls -d runs/wokwi/*-openroad-rcx 2>/dev/null | tail -1)
