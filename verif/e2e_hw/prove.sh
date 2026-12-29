@@ -23,7 +23,9 @@ fi
 N=$(awk '/^depth/ {print $2}' info)
 pre="read_aiger design.aig; fold; strash"
 case $E in
-  bmc3) cmd="$pre; bmc3 -F $N -v; write_cex -n $E.cex" ;;
+  # scorr (signal correspondence from the initial state: sound for bounded
+  # and unbounded checks) first: the folded constants halve the latches
+  bmc3) cmd="$pre; dc2; scorr; dc2; print_stats; bmc3 -F $N -v; write_cex -n $E.cex" ;;
   pdr) cmd="$pre; dc2; scorr; dc2; print_stats; orpos; pdr -v -T $TO; write_cex -n $E.cex" ;;
   kind) cmd="$pre; dc2; scorr; dc2; print_stats; orpos; ind -F 64 -v; write_cex -n $E.cex" ;;
   kbmc|ric3|ric3inn) ;;
