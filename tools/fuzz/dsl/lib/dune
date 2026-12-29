@@ -1,0 +1,3 @@
+(library
+ (name fuzz_dsl_lib)
+ (libraries protodsl protointerp jscompile js_asic e2e hardcaml str unix))

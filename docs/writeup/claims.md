@@ -1,5 +1,10 @@
 # Claims and evidence
 
+Statuses below are from before round 4 in many rows (e.g. V4 "0/29",
+V7 "planned": layer 1 is now proved). verification-chain.md has the
+current per-layer statement at c12e72e; re-status this table from it at
+the submission commit.
+
 Every claim draft.md makes. Status:
 - **proven**: an SBY proof passes;
 - **tested**: tests or a differential check pass;
