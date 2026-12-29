@@ -313,6 +313,14 @@ let first_item (o : B.op) = match o with Out _ | In _ | At _ | Drv _ | Outc _ | 
 let use_now_after_frame = ref (Sys.getenv_opt "JS_BARREL_NOW_AFTER_FRAME" <> Some "0")
 let use_lead_ready = ref (Sys.getenv_opt "JS_BARREL_LEAD_READY" <> Some "0")
 
+(* r4: a path's length in the ready walk. At [max_seg] (64) it cut
+   stuffing's sender, whose first OUT comes after its bit subroutine's
+   loop (8 passes, about 110 ops): declared 141, first item in X at 256.
+   Variant A's issue model (4 cycles an op at 1 slot) had hidden it; C's
+   is about 2. A loop's passes are not known here, so a longer walk is a
+   larger estimate, not a bound (the 4096 steps end it too) *)
+let max_walk = 256
+
 let ready_cycles ?(first = 0) (prog : B.op array) pc k =
   let best = ref 0 and steps = ref 0 in
   (* r3-b2: [ret]: the return PCs of the CALLs followed (a RET goes back
@@ -342,7 +350,7 @@ let ready_cycles ?(first = 0) (prog : B.op array) pc k =
               if at (pc + 1) then d else 0
           | _ -> 0
         in
-        if first_item o || n >= max_seg then best := max !best (t + lead)
+        if first_item o || n >= max_walk then best := max !best (t + lead)
         else (
           match o with
           | Jmp { target } -> walk ~ret target st (n + 1)
