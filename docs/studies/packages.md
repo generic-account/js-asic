@@ -140,7 +140,7 @@ All of it is RTL, with no stubs:
   props), one tport prop per port class (`tport_lead`, `tport_uio`,
   `tport_uo`, from `Tport_props.Make` with the class's features), and
   data1p. All 13 default proofs pass, data1p included. All 16 of B's pass:
-the 13 plus tport_lead, tport_uio and tport_uo.
+the 13 plus tport_lead, tport_uio and tport_uo. All 16 of C's pass too.
 - The existing suites (verify_fp.sh: build, hw/test, xcheck, compile/test,
   dsl) all pass at the default package under variant C. xcheck ("49
   instances: the checker's barrel estimates bound the compiler's") also
