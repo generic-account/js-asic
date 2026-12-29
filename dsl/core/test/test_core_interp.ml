@@ -131,3 +131,37 @@ let coded name (code : Linecoder.t) =
     exit 1)
 
 let () = coded "nrz" Linecoder.nrz; coded "nrzi" Linecoder.nrzi; coded "manchester" Linecoder.manchester
+
+(* until + the gated rule: a repeating 4-bit read word on pin d ends when
+   entry 0 (pin en, plain) is high; a segment queued behind it (put while
+   it runs) starts only at that end, 2 cycles after the ending read *)
+let () =
+  let d = { p_name = "d"; p_id = 0 } and en = { p_name = "en"; p_id = 1 } in
+  let c = { k = 0; a = Spin en; b = None; lut = 0xAAAA; mode = Plain } in
+  let cd = { (coder Released) with timing = Rate { a = K 2; b = K 2 }; until = Some c } in
+  let rd = Word { v = K 0; n = K 4; drive = false; read = true; check = `No; rep = true; last = false; raw = false } in
+  let p =
+    { proc with pr_name = "core_until"; pins = [ (d, `Io); (en, `In) ]; conds = [ c ];
+      transactions = [ { tr_name = "go"; blocks = [ { name = "a"; body = [ Config (d, cd); Put (d, rd, None); Put (d, Seg { level = `High; len = K 0 }, None);
+        Get (d, r1, 4); Push (cout, R r1); Get (d, r1, 4); Push (cout, R r1); Wait ([ (Taken d, None) ], None); End None ] } ] } ] }
+  in
+  CI.register p;
+  let ir_pin name id = { Protodsl.Ir.pin_name = name; pin_id = id; kind = Protodsl.Ir.Inout; min_gap = None } in
+  let prog = { Protodsl.Ir.prog_name = "until"; instances = [ { i_name = "u"; process = { p_name = "core_until"; transactions = [] }; pins = [ (ir_pin "d" 0, Uio 0); (ir_pin "en" 1, Ui 0) ] } ]; copies = [] } in
+  let ci = CI.create prog in
+  CI.start ci "u" "go";
+  let drive_at = ref (-1) and en_at = 100 in
+  for k = 0 to 200 do
+    let o = CI.outputs ci in
+    if o.(16).enable && !drive_at < 0 then drive_at := k;
+    let w = Array.map (fun (x : CI.out) -> CI.resolve [ x ]) o in
+    w.(0) <- k >= en_at;
+    w.(16) <- (if o.(16).enable then o.(16).value else k / 4 mod 2 = 0);
+    ignore (CI.step ci w)
+  done;
+  let rs = List.filter_map (fun _ -> CI.pop ci "u" "cout") [ 1; 2; 3 ] in
+  (* en on the pad at 100: pin_s 102, the entry's level 103, the ending read
+     the first read from 103, the segment's E_change 2 later, the pad 1 later *)
+  Printf.printf "until: %d results (%s), the segment drives from %d (en at %d) %s\n" (List.length rs)
+    (String.concat " " (List.map (fun v -> Printf.sprintf "%x" (B.to_int v)) rs)) !drive_at en_at
+    (if List.length rs = 2 && !drive_at > en_at + 3 && !drive_at <= en_at + 3 + 4 + 3 then "PASS" else "FAIL")
