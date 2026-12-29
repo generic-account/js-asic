@@ -19,6 +19,7 @@
   t_fanout_misc.ml
   t_fanout_pulse.ml
   t_fanout_sync.ml
+  t_lower.ml
   t_paths.ml
   test_interp.ml)
  (deps

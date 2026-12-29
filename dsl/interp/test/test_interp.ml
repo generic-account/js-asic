@@ -424,7 +424,7 @@ let () =
     [ ("uart", uart); ("spi_write", spi_write); ("spi_read", spi_read); ("i2c", i2c); ("i2c_register_arbitration", i2c_register_arbitration); ("can", can);
       ("can_arbitration", can_arbitration); ("onewire", onewire); ("ons", ons); ("copies", copies) ]
     @ T_paths.tests @ T_examples.tests @ T_fanout_sync.tests @ T_fanout_async.tests @ T_fanout_misc.tests
-    @ T_fanout_bus.tests @ T_fanout_pulse.tests @ T_fanout_lanes.tests
+    @ T_fanout_bus.tests @ T_fanout_pulse.tests @ T_fanout_lanes.tests @ T_lower.tests
   in
   let only = Array.to_list Sys.argv |> List.tl in
   List.iter

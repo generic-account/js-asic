@@ -5,7 +5,9 @@
    One thread per instance, in the board's order. Code: one copy per
    process, laid out back to back from word 0 (ISA A, Bisa.encode_a), its
    branch targets relocated; a process whose instances use host channels
-   gets one copy per instance (channel numbers are in the code). Per copy
+   gets one copy per instance (channel numbers are in the code), and so
+   does one whose instances' code differs (port numbers are in it: the
+   same process on other pins). Per copy
    the code's channel indexes become chip channels (PUSH, POP, CHK and the
    channel event sources), its CRC table indexes the chip's (equal (width,
    poly) entries merged), its LDX table offsets the copy's own tables, and
@@ -282,7 +284,17 @@ let split_setup (seg : B.op array) =
     let culprit =
       match culprit with
       | Some _ -> culprit
-      | None -> List.find_map (fun x -> if last.(x) <> want_last.(x) && List.mem last.(x) p then Some last.(x) else None) (List.init 9 Fun.id)
+      | None ->
+          (* r4-lowerfix (rev-lower 6): the entry's last writer moved ahead
+             of a kept one (POP r2; LDI r2: the LDI to the pre-run, the POP
+             last): that move is the culprit, not the kept op *)
+          List.find_map
+            (fun x ->
+              if last.(x) = want_last.(x) then None
+              else if List.mem want_last.(x) p then Some want_last.(x)
+              else if List.mem last.(x) p then Some last.(x)
+              else None)
+            (List.init 9 Fun.id)
     in
     match culprit with Some c -> fix (List.filter (( <> ) c) p) | None -> p
   in
@@ -494,7 +506,7 @@ let build ?(caps = Barrel_caps.current ()) ?(asks = []) ~board (members : (Ir.in
   let boot = ref [] (* (port, mode idle bits, co ext) *) in
   let chans = ref [] (* chip ch, Ir.channel *) in
   let code = ref [] (* reversed blocks *) and pc = ref 0 in
-  let shared = Hashtbl.create 8 (* process -> (entries, chip chans) *) in
+  let shared = Hashtbl.create 8 (* (process, code, tables) -> (entries, chip chans) *) in
   let tables = ref [] (* (copy's table base placeholder id, words) *) and table_words = ref 0 in
   let table_fix = ref [] (* (pc of an LDX, offset into the table region) *) in
   (* the pin mux: pin -> port (identity without it) *)
@@ -537,7 +549,10 @@ let build ?(caps = Barrel_caps.current ()) ?(asks = []) ~board (members : (Ir.in
             let lay = r.layout in
             let pchans = chans_of ii.process in
             let has_chans = lay.chans <> [] in
-            let key = bi.process in
+            (* r4-lowerfix (rev-arch D3): by the lowered code too, not the
+               process name alone: the code holds chip port numbers (two
+               placements on other pins are two copies) *)
+            let key = (bi.process, (Barrel_code.layout_a r.code).a_ops, lay.tables) in
             let entries, chmap =
               match Hashtbl.find_opt shared key with
               | Some x when (not has_chans) && lay.conds = [] -> x
@@ -668,7 +683,7 @@ let build ?(caps = Barrel_caps.current ()) ?(asks = []) ~board (members : (Ir.in
            sized for the slots); drives alone (ons) only gain *)
         let ops = (Barrel_code.layout_a r.code).a_ops in
         if not !use_now_after_frame then
-          Array.exists (function B.Addt { base = 1; _ } -> true | _ -> false) ops && Array.exists (function B.Out _ -> true | _ -> false) ops
+          Array.exists (function B.Addt { base = 1; _ } -> true | _ -> false) ops && Array.exists (function B.Out _ | B.Outc _ -> true | _ -> false) ops
         else
           (* r4-arm: only where such a delay may be issued behind a
              frame: back from the ADDT along every path (fall-through and
@@ -705,7 +720,8 @@ let build ?(caps = Barrel_caps.current ()) ?(asks = []) ~board (members : (Ir.in
                   if List.exists (behind 0) preds.(i) then found := true
               | _ -> ())
             ops;
-          !found && Array.exists (function B.Out _ -> true | _ -> false) ops
+          (* r4-lowerfix (rev-lower 7): an OUTC frame too *)
+          !found && Array.exists (function B.Out _ | B.Outc _ -> true | _ -> false) ops
     | None -> false
   in
   let need = List.fold_left (fun s (_, _, _, _, _, _, _, k) -> s + k) 0 threads in

@@ -52,6 +52,18 @@ let chips : t list ref = ref []
    by hand with E2E_MAX_CYCLES=7300000. docs/flow.md section 3. *)
 let long_tests = [ ("wiegand_good", 3_420_000); ("wiegand_errors", 3_420_000); ("long_stable", 4_910_000); ("cec", 1_000_000) ]
 
+(* r4-lowerfix: the timing switches' tests (dsl/interp/test/t_lower.ml,
+   named flag_...) compare pins strictly: every change within [strict_k]
+   cycles of the reference's, its absolute cycle (from cycle 0, the
+   board's ready cycle) and each interval, inside frames or not (the
+   default lets a gap between frames be anything). E2E_STRICT=k sets k. *)
+let strict_k = match Sys.getenv_opt "E2E_STRICT" with Some s -> int_of_string s | None -> 4
+let strict test = String.length test > 5 && String.sub test 0 5 = "flag_"
+
+let tolerances test prog =
+  let tol = Trace.tolerances prog in
+  if strict test then fun _ -> { Trace.edge = strict_k; gap = max_int; start = strict_k } else tol
+
 let max_cycles test =
   match Sys.getenv_opt "E2E_MAX_CYCLES" with
   | Some s -> int_of_string s
@@ -228,7 +240,7 @@ let result t =
               Out_channel.with_open_text (f "interp") (fun oc -> output_string oc (Trace.to_string want));
               Out_channel.with_open_text (f "rtl") (fun oc -> output_string oc (Trace.to_string got))
           | None -> ());
-          match Trace.compare ~tol:(Trace.tolerances t.prog) want got with
+          match Trace.compare ~tol:(tolerances t.test t.prog) want got with
           | None ->
               ( "PASS",
                 Printf.sprintf "%d cycles%s, %d pin changes" (R.cycle t.i) (if t.limit_hit then Printf.sprintf " (RTL to %d)" (max_cycles t.test) else "")
