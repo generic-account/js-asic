@@ -307,7 +307,8 @@ let armed_junction (x0 : L.xfer) (fin : fin) (gap : L.gap list) (y : L.xfer) n k
       List.iter
         (function
           | L.Gop o -> (match o with Bi.Addt _ -> (run [ o ]; t_a := !t) | _ -> run [ o ])
-          | L.Ghold d -> wait_until (!t_a + 2 + d))
+          | L.Ghold d -> wait_until (!t_a + 2 + d)
+          | L.Gdue _ -> ())
         gap;
       run hops;
       let p = max 1 y.x_p in
@@ -367,6 +368,9 @@ let junction (x0 : L.xfer) (fin : fin) (gap : L.gap list) (y : L.xfer) k =
       let rec gaps cur = function
         | [] -> run (List.rev cur)
         | L.Gop o :: r -> gaps (o :: cur) r
+        | L.Gdue d :: r ->
+            dead := !dead + d;
+            gaps cur r
         | L.Ghold d :: r ->
             run (List.rev cur);
             wait_until (!t_a + 2 + d);

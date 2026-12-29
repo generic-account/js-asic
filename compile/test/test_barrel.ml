@@ -668,9 +668,11 @@ let r4_h3e1 () =
     | [] -> None
   in
   check
-    (Printf.sprintf "hold_send: the hold waits for the send's port, then 20 - (24 - 10) (%s)"
+    (* r4-fuzzfix (fuzz D1): timed from the send's release (the port's
+       idle), less the lag from the idle to the timer *)
+    (Printf.sprintf "hold_send: the hold waits for the send's port, then 20 - %d (%s)" Barrel_lower.hold_release_lag
        (match after_send ho with Some (w, n) -> Printf.sprintf "wait %b, %d" w n | None -> "none"))
-    (after_send ho = Some (true, 6))
+    (after_send ho = Some (true, 20 - Barrel_lower.hold_release_lag))
 (* /r4-h3e1 *)
 
 let () =
@@ -1168,7 +1170,8 @@ let () =
         | B.Out { p; _ } | B.In { p; _ } | B.Outc { p; _ } | B.Inc { p; _ } | B.Drv { p; _ } | B.At { p } | B.Pcfg { p; _ } | B.Pabort { p } -> Some p
         | _ -> None
       in
-      let rx_item = function B.Out { f; _ } -> f.keep && f.rep && (not f.tx) && not f.seg | _ -> false in
+      (* r4-fuzzfix (D2): a 1-bit RX item a wider read follows is one word (no rep) *)
+      let rx_item = function B.Out { f; _ } -> f.keep && (not f.tx) && not f.seg | _ -> false in
       let n = ref 0 and bad = ref [] in
       Array.iteri
         (fun i o ->

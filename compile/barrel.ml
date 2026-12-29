@@ -402,8 +402,8 @@ let details i =
           List.iter
             (fun ((x0 : L.xfer), gap) ->
               let n0 = match List.find_index (fun y -> y == x0) r.xfers with Some j -> j | None -> -1 in
-              let ops = List.length (List.filter (function L.Gop _ -> true | L.Ghold _ -> false) gap) in
-              let holds = List.filter_map (function L.Ghold d -> Some (string_of_int d) | L.Gop _ -> None) gap in
+              let ops = List.length (List.filter (function L.Gop _ -> true | L.Ghold _ | L.Gdue _ -> false) gap) in
+              let holds = List.filter_map (function L.Ghold d -> Some (string_of_int d) | L.Gdue d -> Some ("+" ^ string_of_int d) | L.Gop _ -> None) gap in
               pr "      after transfer %d (same port): %d ops between%s\n" n0 ops (if holds = [] then "" else ", holds " ^ String.concat "," holds))
             x.x_from)
         r.xfers;

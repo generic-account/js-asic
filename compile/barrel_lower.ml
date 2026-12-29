@@ -70,7 +70,10 @@ type tmode = Tperiod | Tours | Ttheirs | Tsoft
    check): the ops on the worst path from the earlier one's last event to
    the later one's start, in order, with the holds among them (a hold's
    least cycles: the DSL times it from the end of the transfer before). *)
-type gap = Gop of B.op | Ghold of int
+type gap =
+  | Gop of B.op
+  | Ghold of int
+  | Gdue of int (* r4-fuzzfix: the next step's due this much later, no wait (a hold after a send: the lag its ADDT left out) *)
 
 type xfer = {
   x_name : string;
@@ -2205,6 +2208,8 @@ let co_byrx = ref false (* the receive being lowered has bits the receiver drive
 let ours_co st fr = !co_byrx && fr.recv && fr.cport = None && match st.cur with Some x -> x.x_mode = Tours | None -> false
 (* /r3-c *)
 
+let use_rx1_single = ref (flag "JS_BARREL_RX1_SINGLE" true) (* r4-fuzzfix D2 *)
+
 let rx_item st fr n =
   if fr.recv && fr.rxn <> Some n then (
     let prev = fr.rxn in
@@ -2279,7 +2284,7 @@ let rx_item st fr n =
                  word (not repeating), and this one goes right after its
                  IN, before the register ops since (due by the next
                  bit's change - 2: the timing check sees it there) *)
-              | (B.In { p = ip; n = N 1; _ } as inop) :: _ when ip = fr.port && prev = Some 1 && n <> 1 -> (
+              | (B.In { p = ip; n = N 1; _ } as inop) :: _ when !use_rx1_single && ip = fr.port && prev = Some 1 && n <> 1 -> (
                   (* the 1-bit item: the latest RX OUT of the port before
                      the IN, with no other 1-bit IN of it between *)
                   let rec one_bit past = function
@@ -6165,6 +6170,7 @@ and step1 st ?(anchor = None) (n : node) =
      its line (it reads the bits after that word is queued) *)
   (match (n, st.split) with
   | Send (line, [ Stream { words = None | Some { e = Const "1"; _ }; until = None; count = None; into = None; else_ = None; _ } ]), Some s when T.same_line line s.sline -> ()
+  | Goto _, Some _ -> () (* r4-fuzzfix: the goto flushes it, after a state's item it queues *)
   | _, Some _ -> split_flush st
   | _ -> ());
   (* r3-c *)
@@ -6308,7 +6314,13 @@ and step1 st ?(anchor = None) (n : node) =
           runtime_wait st r ~wide:(x.width >= 16) ~src:B.src_none ~ok;
           release st r;
           release_ws st (List.tl v.ws));
-      pend_hold st (match t0 (* r4-h3e1: was t *) with Cycles n -> n | Cycles_of (_, Some b) -> time_min b | Cycles_of (_, None) -> 0);
+      (* r4-fuzzfix D1: after the send's idle, the ADDT's own (n - lag)
+         is waited, the due the whole hold's from the idle *)
+      (match (tail, t0, t) with
+      | Some (_, k), Cycles n, Cycles m when n - m = k ->
+          pend_hold st m;
+          st.pend <- List.map (fun (s, g) -> (s, Gdue k :: g)) st.pend
+      | _ -> pend_hold st (match t0 (* r4-h3e1: was t *) with Cycles n -> n | Cycles_of (_, Some b) -> time_min b | Cycles_of (_, None) -> 0));
       place st ok;
       (* r4-t: T is this hold's deadline *)
       el_store st;
@@ -6482,13 +6494,49 @@ and step1 st ?(anchor = None) (n : node) =
           let l =
             match st.self_arm with
             | Some (s0, l', _) when s0 = s ->
+                split_flush st;
                 stop_open st;
                 rearm st;
                 l'
             | cur -> (
                 let a0 = st.armed in
                 (match cur with Some (_, _, ps) -> st.armed <- List.filter (fun x -> not (List.mem x ps)) a0 | None -> ());
+                (* r4-fuzzfix (the TT board's SPI target): into a self-armed
+                   state, a receive on their clock running on its port goes
+                   on (the state's receive continues the grid): its RX
+                   item is queued behind the current word, before the
+                   word's IN (split_flush's: the port switches size at the
+                   word's end; one of the right size already repeating
+                   stays), not stopped and re-armed after it. The PABORT
+                   dropped the next word, already started, and the fresh
+                   item waited for the next edge: Command -> Write lost the
+                   data byte's first bit at an SCK period of 22 or less
+                   beside two other threads (nothing bounded that gap:
+                   barrel_time sees a re-arm as a start from idle) *)
+                let kept =
+                  match (List.assoc_opt s st.self_tbl, st.last_line) with
+                  | Some (_, ps'), Some (_, x) when x.x_mode = Ttheirs && x.x_recv ->
+                      List.filter_map
+                        (fun (p, n) ->
+                          if not (List.mem p st.rx_open) then None
+                          else if List.assoc_opt p st.rxq = Some n then Some (p, n)
+                          else
+                            match st.split with
+                            | Some sp when sp.sp = p ->
+                                emit st (Out { p; r = 0; n = N n; f = { B.rx_flags with rep = true }; msb = false });
+                                split_flush st;
+                                st.rxq <- (p, n) :: List.remove_assoc p st.rxq;
+                                Some (p, n)
+                            | _ -> None)
+                        ps'
+                  | _ -> []
+                in
+                split_flush st;
+                let a1 = st.armed in
+                st.armed <- kept @ a1;
                 stop_open st;
+                st.armed <- a1;
+                (* /r4-fuzzfix *)
                 rearm st (* r3-a *);
                 match List.assoc_opt s st.self_tbl with
                 | Some (l', ps') ->
