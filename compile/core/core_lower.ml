@@ -236,24 +236,25 @@ and into e d (x : expr) =
   | Op (f, a, K n) ->
       let ra = opnd e d a in
       emit e (B.Alu { f = alu_of f; rd = d; ra; b = I (k16 n); aux = 0 })
-  | Op (f, a, b) when need a >= need b ->
+  | Op (f, a, b) when need e a >= need e b ->
       let ra = opnd e d a in
-      if need b > 1 then unsup "an expression needing more than 2 temps";
+      if need e b > 1 then unsup "an expression needing more than 2 temps";
       let rb = opnd e (if ra = d then other else d) b in
       emit e (B.Alu { f = alu_of f; rd = d; ra; b = R rb; aux = 0 })
   | Op (f, a, b) ->
       let rb = opnd e d b in
-      if need a > 1 then unsup "an expression needing more than 2 temps";
+      if need e a > 1 then unsup "an expression needing more than 2 temps";
       let ra = opnd e (if rb = d then other else d) a in
       emit e (B.Alu { f = alu_of f; rd = d; ra; b = R rb; aux = 0 })
 
-(* temps an expression needs (Sethi-Ullman; a var in a register: 0) *)
-and need = function
+(* temps an expression needs (Sethi-Ullman; a var in a register: 0, one
+   in the page: 1, its load) *)
+and need e = function
   | K _ | Pin _ | Ev _ -> 1
-  | R _ -> 0
-  | Ext (a, _, _) | Par a | Rev (a, _) | Idx (_, a) -> max 1 (need a)
-  | Op (_, a, K _) -> max 1 (need a)
-  | Op (_, a, b) -> let x = need a and y = need b in if x = y then max 1 (x + 1) else max 1 (max x y)
+  | R r -> ( match home e r with `R _ -> 0 | `M _ -> 1)
+  | Ext (a, _, _) | Par a | Rev (a, _) | Idx (_, a) -> max 1 (need e a)
+  | Op (_, a, K _) -> max 1 (need e a)
+  | Op (_, a, b) -> let x = need e a and y = need e b in if x = y then max 1 (x + 1) else max 1 (max x y)
 
 and cmp e d a b =
   match b with
