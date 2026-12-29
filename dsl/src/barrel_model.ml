@@ -22,9 +22,6 @@
      new size is a new item, queued 2 cycles before its first bit. Late, a
      port only sets a flag (under, over); the build makes that an error,
      except on a line we clock ourselves: there the clock waits (a pause).
-   - The ISA study (bisa.ml section 2; compile/barrel_time.ml) assumed
-     instead 32-bit bit FIFOs each way. [study] uses those FIFOs with
-     the same issue rule for comparison with the compiler.
 
    Costs: the ops a program issues per port word, worked out from the IR
    with the lowering's table (docs/studies/barrel-isa-ab.md section 5): a
@@ -44,10 +41,6 @@ let sum f l = List.fold_left (fun s x -> s + f x) 0 l
 
 (* ---------------- The machine ---------------- *)
 
-type port = Tport | Fifo of int (* the study's bit FIFOs, this many bits *)
-type model = { port : port }
-let real = { port = Tport }
-let study = { port = Fifo 32 }
 
 (* The issue rule (hw/src/barrel.ml's Hz; docs/barrel-rtl.md "Slots and
    hazards"), shared with the compiler's timing (compile/barrel_time.ml),
@@ -158,15 +151,15 @@ let in_ticks u c = max 1 ((c + (u / 2)) / u)
 (* a phase of c cycles on a port at the tick for [phases]: what it lasts *)
 let phase_cycles phases c = match tick_for phases with Some (_, u) -> u * in_ticks u c | None -> c
 let sync = 3 (* an IN's data is seen this long after the bit's read: the compiler's figure *)
-let fifo_start = 16 (* study: a send starts once its FIFO holds this many bits *)
-let gap (_ : model) k = issue_gap k
+let fifo_start = 16 (* a send's first item: held until this many bits are queued (or the last) *)
+let gap k = issue_gap k
 
 (* the fewest slots at which a thread issues as fast as at 8: more do
    not help (8: the worst separation, 3, rounds up to 4 at fewer) *)
 let best_slots =
   let rec first k = if issue_gap k = issue_gap 8 then k else first (k + 1) in
   first 1
-let top_gap m = gap m 8
+let top_gap = gap 8
 
 (* ---------------- Ops ---------------- *)
 
@@ -1823,76 +1816,6 @@ type verdict = {
   fin : int option * int * int; (* the end of its last bit time, the start of its last item, its last op's issue (the junction check) *)
 }
 
-(* The study machine: compile/barrel_time.ml's simulate, rule for rule. *)
-let sim_fifo cap (x : xfer) (evs : fev list) g =
-  let suffix = ref None in
-  let p = max 1 (Option.value x.p ~default:1) in
-  let t = ref 0 and s0 = ref None and pos = ref 0 and pause = ref 0 and bad = ref None in
-  let slack = ref max_int and tight = ref "" in
-  let note what s = if s < !slack then (slack := s; tight := what) in
-  let start () = match !s0 with Some s -> s | None -> let s = !t + pipe in s0 := Some s; s in
-  if x.recv then s0 := Some pipe;
-  let last = List.length evs - 1 in
-  List.iteri
-    (fun i e ->
-      if !bad = None then (
-        t := !t + (e.fc * g);
-        match e.fk with
-        | Work -> ()
-        | Skip ->
-            suffix := Some (!pos, e.fbits);
-            pos := !pos + e.fbits
-        | Late_read ->
-            let first, bits = Option.get !suffix in
-            let s = Option.get !s0 in
-            suffix := None;
-            if !t > s + ((first + cap) * p) + x.sample then bad := Some "split RX overrun";
-            t := max !t (s + ((first + bits - 1) * p) + x.sample + sync)
-        | (Out | Soft) when !s0 = None && !pos + e.fbits < fifo_start && i < last -> pos := !pos + e.fbits
-        | Out | Soft ->
-            let s = start () in
-            let shifted = if !t < s then 0 else ((!t - s) / p) + 1 in
-            let occ = !pos - shifted in
-            if occ + e.fbits > cap then t := max !t (s + ((!pos + e.fbits - cap) * p));
-            if !pos > 0 then (
-              let due = s + (!pos * p) in
-              let what = Printf.sprintf "word %d (%d bits)" i e.fbits in
-              note what (due - (!t + pipe));
-              if !t + pipe > due then
-                if x.mode = Tours then (
-                  let d = !t + pipe - due in
-                  pause := !pause + d;
-                  s0 := Some (s + d))
-                else bad := Some (Printf.sprintf "%s late by %d cycles" what (!t + pipe - due)));
-            pos := !pos + e.fbits
-        | In ->
-            let s = start () in
-            let first = if x.recv then !pos else max 0 (!pos - e.fbits) in
-            let lst = first + e.fbits - 1 in
-            if x.recv then (
-              let dl = s + ((first + cap) * p) + x.sample in
-              let what = Printf.sprintf "read %d (%d bits)" i e.fbits in
-              note what (dl - !t);
-              if !t > dl then
-                if x.mode = Tours then (
-                  pause := !pause + (!t - dl);
-                  s0 := Some (s + (!t - dl)))
-                else bad := Some (Printf.sprintf "%s overruns by %d cycles" what (!t - dl)));
-            let s = match !s0 with Some s -> s | None -> s in
-            t := max !t (s + (lst * p) + x.sample + sync);
-            if x.recv then pos := !pos + e.fbits
-        | Drv ->
-            let s = start () in
-            let due = s + (!pos * p) in
-            if !pos > 0 then note (Printf.sprintf "pulse bit %d" !pos) (due - (!t + pipe));
-            if !pos > 0 && !t + pipe > due then bad := Some (Printf.sprintf "pulse bit %d late by %d cycles" !pos (!t + pipe - due));
-            t := max !t (s + ((!pos - 1) * p));
-            pos := !pos + e.fbits))
-    evs;
-  match !bad with
-  | Some why -> { ok = false; pause = !pause; why; slack = !slack; tight = !tight; decision = None; fin = (None, 0, 0) }
-  | None -> { ok = true; pause = !pause; why = ""; slack = !slack; tight = !tight; decision = None; fin = (None, 0, 0) }
-
 (* The real port (tport.ml section 3).
    - A send item (a word of up to 16 bits, bits x P cycles; a pulse bit's
      symbol) is written by its op [pipe] after the op issues, once the item
@@ -2040,7 +1963,7 @@ let sim_tport (x : xfer) (evs : fev list) g =
       let fin = (Option.map (fun s -> s + (!pos * p)) !s0, !last_start, !t) in
       { ok = true; pause = !pause; why = ""; slack = !slack; tight = !tight; decision = !decision; fin }
 
-let simulate m x evs g = match m.port with Fifo cap -> sim_fifo cap x evs g | Tport -> sim_tport x evs g
+let simulate x evs g = sim_tport x evs g
 
 type xresult = {
   x : xfer;
@@ -2086,10 +2009,10 @@ let head (x : xfer) g =
    configure it) and its ops to its first item must get that item to the
    port [accept] before x0's end: the latest such lateness, if any is
    late. x0 missing at this gap counts as late. *)
-let late_junction m (x : xfer) g =
+let late_junction (x : xfer) g =
   List.fold_left
     (fun acc ((x0 : xfer), gl) ->
-      let v0 = simulate m x0 (events x0) g in
+      let v0 = simulate x0 (events x0) g in
       let late =
         match (v0.fin, head x g) with
         | _ when not v0.ok -> Some max_int
@@ -2135,11 +2058,11 @@ let late_junction m (x : xfer) g =
       match (late, acc) with Some l, None when l > 0 -> Some l | Some l, Some a when l > a -> Some l | _ -> acc)
     None x.from
 
-let fits m x evs steady k =
-  let g = gap m k in
-  let v = simulate m x evs g in
+let fits x evs steady k =
+  let g = gap k in
+  let v = simulate x evs g in
   let v =
-    match late_junction m x g with
+    match late_junction x g with
     | None -> v
     | Some late ->
         let what = "the first item after the transfer before on its port" in
@@ -2166,16 +2089,16 @@ let slower (x : xfer) p' =
   let scale (y : xfer) = match y.p with Some q -> { y with p = Some (q * p' / p); sample = y.sample * p' / p; segs = List.map (fun s -> s * p' / p) y.segs; from = [] } | None -> y in
   { x with p = Some p'; sample = x.sample * p' / p; segs = List.map (fun s -> s * p' / p) x.segs; from = List.map (fun (y, g) -> (scale y, g)) x.from }
 
-let analyse m (x : xfer) =
+let analyse (x : xfer) =
   let evs = events x in
   let steady = loops (List.rev x.trace) in
-  let rec first k = if k > 8 then None else let ok, _, _ = fits m x evs steady k in if ok then Some k else first (k + 1) in
+  let rec first k = if k > 8 then None else let ok, _, _ = fits x evs steady k in if ok then Some k else first (k + 1) in
   let slots = if x.p = None && evs <> [] then None else first 1 in
-  let _, at_top, bad_loop = fits m x evs steady 8 in
+  let _, at_top, bad_loop = fits x evs steady 8 in
   let max_p =
     match (slots, x.p) with
     | None, Some p ->
-        let ok p' = let o, _, _ = fits m (slower x p') evs steady 8 in o in
+        let ok p' = let o, _, _ = fits (slower x p') evs steady 8 in o in
         let hi = ref (2 * p) in
         while (not (ok !hi)) && !hi < 1 lsl 20 do hi := 2 * !hi done;
         if not (ok !hi) then None

@@ -1,4 +1,4 @@
-; test_barrel: the barrel ISA A/B back end over every board of
+; test_barrel: the barrel ISA A back end over every board of
 ; dsl/examples and dsl/fanout; test_bisa_sem: ISA A's data semantics
 ; (hw/src/bisa_sem.ml); test_single: the chip figures dsl/ repeats.
 

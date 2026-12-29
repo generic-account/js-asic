@@ -325,8 +325,6 @@ let build ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy
                   let tbase = !table_words in
                   List.iter (fun (off, ws) -> tables := (tbase + off, ws) :: !tables) lay.tables;
                   table_words := !table_words + r.tables;
-                  let crc_wide = Barrel.crc_wide_of r in
-                  ignore crc_wide;
                   let ch c = match List.nth_opt chmap c with Some x -> x land 7 | None -> problem "%s: channel index %d unmapped" bi.name c; 0 in
                   let src s = match chan_src s with Some (c, b) -> b + ch c | None -> s in
                   (* the code's condition entries and soft flags -> the image's *)

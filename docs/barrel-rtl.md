@@ -266,5 +266,7 @@ they are written down; since the freeze: undefined opcodes fault, AT
 guard and flag late, tick select x8), in bisa.ml's top comment (formats, opcodes, the port-op
 mapping above). bdecode.ml builds `Ctl` from `Bisa.F` field positions and
 `Bisa.op_*` codes, so there is no second encoding. The bisa round trip in
-test_barrel covers all 90 forms. A 64-bit two-op word (ISA B) would need
-a second ALU/Ctl path in X: a pipeline change.
+test_barrel covers all 90 forms. ISA B (a 64-bit two-op word, never
+built: it would need a second ALU/Ctl path in X) was deleted from the
+compiler and bisa.ml in round 4; docs/studies/barrel-isa-ab.md keeps the
+study.

@@ -1,7 +1,7 @@
-(* The barrel targets: every instance of every board compiles on ISA A and
-   ISA B (but those with a [stable] longer than the condition unit's 4
+(* The barrel target: every instance of every board compiles on ISA A
+   (but those with a [stable] longer than the condition unit's 4
    chained held entries at tick 256, 4.2M cycles: [long_stable]), every word encodes and decodes to itself, and the size and fit
-   report holds together (B packs A's ops two a word; a few slot counts
+   report holds together (a few slot counts
    and fits the study relies on). Then the timing model between
    transfers (Barrel_time's junction) on three small programs. *)
 open Jscompile
@@ -451,7 +451,7 @@ let junctions () =
   let w = one_inst "ws_like" Ws_like.board in
   let x = xfer0 w in
   check "ws_like: the send follows itself" (List.exists (fun ((y : Barrel_lower.xfer), _) -> y == x) x.x_from);
-  let r = Barrel_time.analyse Barrel_time.A x in
+  let r = Barrel_time.analyse x in
   check "ws_like: alone 1 slot" (r.slots_alone = Some 1);
   check (Printf.sprintf "ws_like: between pixels in time at 2 slots (%s)" (match r.slots with Some k -> string_of_int k | None -> ">8")) (r.slots = Some 2);
   check "ws_like: the instance meets timing at 2" (w.slots_a = Some 2 && w.alone_a = Some 1);
@@ -471,8 +471,8 @@ let junctions () =
   let lateness_of (x : Barrel_lower.xfer) k =
     List.filter_map
       (fun ((y : Barrel_lower.xfer), gap) ->
-        let _, fin = Barrel_time.simulate y (Barrel_time.events Barrel_time.A y) k in
-        Barrel_time.junction Barrel_time.A y fin gap x k)
+        let _, fin = Barrel_time.simulate y (Barrel_time.events y) k in
+        Barrel_time.junction y fin gap x k)
       x.x_from
   in
   let lateness = lateness_of x in
@@ -489,7 +489,7 @@ let junctions () =
   (* the pinned counter: alone 1 slot, more for the work between words *)
   let c = one_inst "counter" Counter.board in
   let xc = xfer0 c in
-  let rc = Barrel_time.analyse Barrel_time.A xc in
+  let rc = Barrel_time.analyse xc in
   check "counter: the send follows itself" (xc.x_from <> []);
   check (Printf.sprintf "counter: alone %s" (match rc.slots_alone with Some k -> string_of_int k | None -> ">8")) (rc.slots_alone = Some 1);
   check (Printf.sprintf "counter: more slots for the work between words (%s)" (match rc.slots with Some k -> string_of_int k | None -> ">8"))
@@ -601,13 +601,8 @@ let () =
           | None -> ())
       | None -> ());
       if i.error = None then (
-        check (n ^ ": words") (i.a_words > 0 && i.b_words > 0);
-        (* B: at most A's words, at least half *)
-        check (Printf.sprintf "%s: B words %d of A %d" n i.b_words i.a_words) (i.b_words <= i.a_words && 2 * i.b_words >= i.a_words);
-        check (n ^ ": bits") (Barrel.bits A i.a_words = 32 * i.a_words && Barrel.bits B i.b_words = 64 * i.b_words);
-        (* two ops a word never needs more slots *)
-        let k = function None -> 9 | Some s -> s in
-        check (n ^ ": B slots <= A slots") (k i.slots_b <= k i.slots_a)))
+        check (n ^ ": words") (i.a_words > 0);
+        check (n ^ ": bits") (Barrel.bits i.a_words = 32 * i.a_words)))
     insts;
   (* round 2 bugs (translation validation, docs/verification.md): a
      checked region's OFF waits for its last readback (an IN of the port
@@ -845,7 +840,7 @@ let () =
   (* /r3-g *)
   if (find "dali" "controller").lowered <> None || not (List.mem "dali/controller" long_stable) then
     check "dali/controller: the forward frame reads its rx pin (a chip net)" (Barrel.nets (find "dali" "controller") = 1);
-  let slots_are b n isa s = check (Printf.sprintf "%s/%s slots (ISA %s)" b n (Barrel.isa_name isa)) (Barrel.slots (find b n) isa = s) in
+  let slots_are b n s = check (Printf.sprintf "%s/%s slots" b n) (Barrel.slots (find b n) = s) in
   (* each transfer alone (ISA A) *)
   let so = function Some k -> string_of_int k | None -> ">8" in
   let alone_is b n s = check (Printf.sprintf "%s/%s slots alone %s" b n (so (find b n).alone_a)) ((find b n).alone_a = s) in
@@ -869,30 +864,28 @@ let () =
       in
       check "spi_target: the split's 3-bit word, the tx port's word, the rest's item, then the IN" (two (Barrel_code.ops_of r.unopt))
   | None -> ());
-  List.iter
-    (fun isa ->
-      (* between transfers: each of these reconfigures its port (a PCFG,
-         which waits for idle) or re-arms its receive before the next
-         transfer on it, with nothing waiting between: late at any slot
-         count *)
-      slots_are "spi_pair" "spi_target#1" isa None;
-      (* the uart's: the transmitter's line configured once, at its
-         machine's start (its run-time bit time from a param); the
-         receiver's RX item armed across passes *)
-      slots_are "uart" "transmitter" isa (Some 1);
-      slots_are "uart" "receiver" isa (Some 1);
-      (* boards and combos *)
-      let boards = Barrel.board_groups insts |> List.filter (fun (g : Barrel.group) -> List.length g.members > 1) in
-      check "15 multi-process boards" (List.length boards = 15);
-      let combos = Barrel.combo_groups insts in
-      check "13 combos" (List.length combos = 13);
-      let fits name = let _, _, _, _, p = Barrel.group_fit isa (List.find (fun (g : Barrel.group) -> g.g_name = name) (boards @ combos)) in p = [] in
-      List.iter (fun g -> check (g ^ " fits") (fits g)) [ "ethernet"; "uart" ];
-      List.iter (fun g -> check (g ^ " does not fit") (not (fits g))) [ "i2s_slave + can_fd + usb + ws2812 x2"; "8 x usb"; "qspi + 8 slow"; "eth + 8 others" ];
-      (* one program copy per process *)
-      let g8 = List.find (fun (g : Barrel.group) -> g.g_name = "8 uart tx") combos in
-      check "8 uart tx: one copy" (Barrel.program_bits isa g8 = Barrel.bits isa (Barrel.words (find "uart" "transmitter") isa)))
-    [ Barrel.A; Barrel.B ];
+  (
+    (* between transfers: each of these reconfigures its port (a PCFG,
+       which waits for idle) or re-arms its receive before the next
+       transfer on it, with nothing waiting between: late at any slot
+       count *)
+    slots_are "spi_pair" "spi_target#1" None;
+    (* the uart's: the transmitter's line configured once, at its
+       machine's start (its run-time bit time from a param); the
+       receiver's RX item armed across passes *)
+    slots_are "uart" "transmitter" (Some 1);
+    slots_are "uart" "receiver" (Some 1);
+    (* boards and combos *)
+    let boards = Barrel.board_groups insts |> List.filter (fun (g : Barrel.group) -> List.length g.members > 1) in
+    check "15 multi-process boards" (List.length boards = 15);
+    let combos = Barrel.combo_groups insts in
+    check "13 combos" (List.length combos = 13);
+    let fits name = let _, _, _, _, p = Barrel.group_fit (List.find (fun (g : Barrel.group) -> g.g_name = name) (boards @ combos)) in p = [] in
+    List.iter (fun g -> check (g ^ " fits") (fits g)) [ "ethernet"; "uart" ];
+    List.iter (fun g -> check (g ^ " does not fit") (not (fits g))) [ "i2s_slave + can_fd + usb + ws2812 x2"; "8 x usb"; "qspi + 8 slow"; "eth + 8 others" ];
+    (* one program copy per process *)
+    let g8 = List.find (fun (g : Barrel.group) -> g.g_name = "8 uart tx") combos in
+    check "8 uart tx: one copy" (Barrel.program_bits g8 = Barrel.bits (Barrel.words (find "uart" "transmitter"))));
   (* shared clock pins (bchip pin drivers 1 + j, 3): jtag's TCK (uo0, chip
      port 8) clocked by the tap (TMS, port 9) and scan (TDI, port 10)
      ports, a pair; qspi's SCK by spi tx (io0) and quad (lanes: its
@@ -1121,4 +1114,4 @@ let () =
   if !fails > 0 then (
     Printf.printf "%d failures\n" !fails;
     exit 1)
-  else Printf.printf "barrel: %d instances on A and B: ok\n" (List.length insts)
+  else Printf.printf "barrel: %d instances: ok\n" (List.length insts)

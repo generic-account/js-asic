@@ -2062,7 +2062,7 @@ module Barrel = struct
   let xfer_of (r : M.xresult) =
     let x = r.x in
     let line = describe x in
-    let g = M.top_gap M.real in
+    let g = M.top_gap in
     let problem =
       match r.slots with
       | Some _ -> None
@@ -2096,7 +2096,7 @@ module Barrel = struct
 
   let needs ?(sram_words = default_sram_words) (p : process) =
     let b = M.build p.p_name p in
-    let xs = List.map (fun x -> xfer_of (M.analyse M.real x)) b.b_xfers in
+    let xs = List.map (fun x -> xfer_of (M.analyse x)) b.b_xfers in
     let pauses = List.exists (fun (x : xfer) -> x.slots = None && x.problem = None) xs in
     let slots =
       List.fold_left

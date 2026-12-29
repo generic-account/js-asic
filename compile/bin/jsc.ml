@@ -1,15 +1,15 @@
 (* jsc: compile every board of dsl/examples and dsl/fanout for the barrel
-   engine's ISA A (or B: compile/barrel.ml) and print, per instance, its
+   engine's ISA A (compile/barrel.ml) and print, per instance, its
    words, bits, slots and fit, then per multi-process board and per combo
    the program bits against the SRAM sizes.
-   jsc [-target barrel-a|barrel-b] [-q] [-v] [-words NAME] [-where]
+   jsc [-target barrel-a] [-q] [-v] [-words NAME] [-where]
        [-noopt] [-emit DIR] [-cert DIR] [BOARD ...]
-   -target: the ISA (default barrel-a); -words lists an instance's words;
+   -target: barrel-a, the only one (ISA B was deleted in round 4); -words lists an instance's words;
    -where: each program's words by the construct that emitted them;
    -noopt: without the machine-level clean-up and the outliner
-   (Barrel_opt, Barrel_outline); -emit DIR (barrel-a): each board's and
+   (Barrel_opt, Barrel_outline); -emit DIR: each board's and
    combo's program image (hw/src/bhost.ml) as DIR/<name>.img and the fit
-   table (Barrel_image.emit_all); -cert DIR (barrel-a): each instance's
+   table (Barrel_image.emit_all); -cert DIR: each instance's
    translation-validation certificate (compile/barrel_cert.ml; checked by
    verif/tv). Exits 1 if an instance does not compile or a word does not
    encode. *)
@@ -52,8 +52,7 @@ let () =
   args (List.tl (Array.to_list Sys.argv));
   let selected = List.filter (fun (n, _) -> !boards = [] || List.mem n !boards) All_boards.all in
   match !target with
-  | ("barrel-a" | "barrel-b") as t ->
-      let isa = if t = "barrel-a" then Barrel.A else Barrel.B in
+  | "barrel-a" | "barrel" ->
       if !cert <> None then Barrel_cert.enabled := true;
       let progs = List.map (fun (name, p) -> (name, Protodsl.Proto.ir p)) selected in
       let compiled = List.map (fun (name, ir) -> (name, ir, Barrel.compile_program name ir)) progs in
@@ -68,9 +67,9 @@ let () =
                 ir.instances)
             compiled)
         !cert;
-      Barrel.report ~words_of:!words_of ~verbose:(not !quiet && !verbose) ~where:!where isa insts;
-      Option.iter (fun dir -> if isa = Barrel.A then Barrel_image.emit_all ~dir compiled) !emit;
+      Barrel.report ~words_of:!words_of ~verbose:(not !quiet && !verbose) ~where:!where insts;
+      Option.iter (fun dir -> Barrel_image.emit_all ~dir compiled) !emit;
       if List.exists (fun (i : Barrel.inst) -> i.error <> None || i.roundtrip <> []) insts then exit 1
   | t ->
-      prerr_endline ("jsc: unknown target " ^ t ^ " (barrel-a, barrel-b)");
+      prerr_endline ("jsc: unknown target " ^ t ^ " (barrel-a)");
       exit 2

@@ -4,7 +4,7 @@
    only through the IR.
 
    On the real machine (tport, one port per pin, the hunt and clock-out
-   in the port, the RTL's issue rule: Barrel_model.real, what the
+   in the port, the RTL's issue rule: Barrel_model, what the
    compiler's Barrel_time simulates) the checker's estimate must be an
    upper bound of the compiler's, as compile/test requires of the engine
    target:
@@ -34,8 +34,8 @@ let fail fmt = Printf.ksprintf (fun s -> incr fails; print_endline ("FAIL " ^ s)
 let k9 = function None -> 9 | Some k -> k
 let so = function None -> ">8" | Some k -> string_of_int k
 
-let events_c ~crc_wide (x : L.xfer) =
-  let evs = Tm.group_soft ~flush:(Tm.cost ~crc_wide Tm.A x.x_flush) (Tm.flat ~crc_wide Tm.A (List.rev x.x_trace)) in
+let events_c (x : L.xfer) =
+  let evs = Tm.group_soft ~flush:(Tm.cost x.x_flush) (Tm.flat (List.rev x.x_trace)) in
   Printf.printf "    compiler %d P=%d s=%d %s:" (List.length evs) x.x_p x.x_sample (if x.x_recv then "rx" else "tx");
   List.iter (fun (e : Tm.fev) -> Printf.printf " %s%d/%d" (Tm.ev_name e.k) e.bits e.c) evs;
   print_newline ()
@@ -94,10 +94,9 @@ let () =
           | Some r ->
               let before = !fails in
               let b = M.build inst.i_name inst.process in
-              let ks = List.map (M.analyse M.real) b.b_xfers in
+              let ks = List.map M.analyse b.b_xfers in
               let need l = List.fold_left (fun a (x : M.xresult) -> match (a, x.slots) with Some a, Some s -> Some (max a s) | _ -> None) (Some 1) l in
-              let crc_wide i = match List.nth_opt r.polys i with Some (w, _) -> w > 16 | None -> false in
-              let cx = List.map (Tm.analyse ~crc_wide Tm.A) r.xfers in
+              let cx = List.map Tm.analyse r.xfers in
               let real = Pb.of_ir inst.process in
               if not table then
                 Printf.printf "%-14s %-20s %8s %8s %6s | %6d %6d | %d/%d/%d/%d : %d/%d/%d/%d\n" board ci.name (so ci.slots_a) (so (need ks)) (so real.slots) ci.a_words b.b_words
@@ -114,7 +113,7 @@ let () =
                 List.iteri
                   (fun j ((c : Tm.xresult), (k : M.xresult)) ->
                     let compiler_skips =
-                      Tm.flat ~crc_wide Tm.A (List.rev c.x.x_trace)
+                      Tm.flat (List.rev c.x.x_trace)
                       |> List.filter_map (fun (e : Tm.fev) -> if e.k = L.Ev_skip then Some e.bits else None)
                     in
                     let checker_skips =
@@ -125,7 +124,7 @@ let () =
                     if k9 k.slots < k9 c.slots then fail "%s: transfer %d: slots: checker %s < compiler %s" name j (so k.slots) (so c.slots))
                   (List.combine cx ks);
               if (verbose || !fails > before) && not table then (
-                List.iter (events_c ~crc_wide) r.xfers;
+                List.iter events_c r.xfers;
                 List.iter events_k b.b_xfers))
         cis ir.instances)
     All_boards.all;

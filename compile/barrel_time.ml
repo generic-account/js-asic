@@ -7,8 +7,7 @@
    older op + [separation] (3 after a control op, after a write the op
    reads 2 if the write is late, LD/LDX/POP/CRC, else 1, 2 after a port
    op if it uses port state), from the ops' [facts] below; an op's effect reaches the
-   port 4 cycles after it issues (the pipeline). An ISA B word issues as
-   one, with its two ops' facts together. The port is tport (one item and
+   port 4 cycles after it issues (the pipeline). The port is tport (one item and
    one ahead; [simulate] below). Loops with no constant count, or long
    ones, are run 8 passes and must also hold in steady state: a pass's
    work fits its bits' time. Between transfers ([junction] below): the
@@ -18,9 +17,7 @@ module L = Barrel_lower
 module R = Protodsl.Barrel_model
 module Bi = Js_asic.Bisa
 
-type isa = A | B
-
-let cost ?crc_wide isa ops = match isa with A -> List.length ops | B -> Barrel_code.b_count ?crc_wide ops
+let cost ops = List.length ops
 
 (* An op's facts for the issue rule, from its meaning: the registers
    from Bisa.effects (the RTL's Hz takes the same from its decode:
@@ -40,23 +37,7 @@ let facts (op : Bi.op) : R.facts =
   | Sett _ | Addt _ | B _ | Bi _ | Dbnz _ | Jmp _ | Call _ | Ret | Done | Fail _ | On _ | Off _ -> ctl
   | Wait _ -> { ctl with port_user = true }
 
-(* ISA B: a word issues as one: its two ops' facts together *)
-let union (a : R.facts) (b : R.facts) : R.facts =
-  { reads = a.reads lor b.reads; writes = a.writes lor b.writes; late = a.late || b.late; port_op = a.port_op || b.port_op;
-    port_user = a.port_user || b.port_user; control = a.control || b.control }
-
-let facts_of ?crc_wide isa ops =
-  match isa with
-  | A -> List.map facts ops
-  | B ->
-      (* the words of [ops], as Barrel_code.b_count packs them *)
-      let rec split acc cur = function
-        | [] -> List.rev (if cur = [] then acc else List.rev cur :: acc)
-        | o :: r -> if Bi.jumps o then split (List.rev (o :: cur) :: acc) [] r else split acc (o :: cur) r
-      in
-      List.concat_map
-        (fun b -> List.map (fun ({ x; y } : Bi.pair) -> union (facts x) (facts y)) (Barrel_code.schedule ?crc_wide b))
-        (split [] [] ops)
+let facts_of ops = List.map facts ops
 
 (* an event kind's letter (reports) *)
 let ev_name : L.ev_kind -> string = function
@@ -67,27 +48,27 @@ type fev = { k : L.ev_kind; bits : int; c : int; ops : R.facts list }
 
 let unroll_max = 64
 
-let rec flat ?crc_wide isa (tl : L.tl list) =
+let rec flat (tl : L.tl list) =
   List.concat_map
     (function
-      | L.Ev e -> [ { k = e.kind; bits = e.bits; c = cost ?crc_wide isa e.pre; ops = facts_of ?crc_wide isa e.pre } ]
+      | L.Ev e -> [ { k = e.kind; bits = e.bits; c = cost e.pre; ops = facts_of e.pre } ]
       | L.Loop { body; iters } ->
           let n = match iters with Some n when n <= unroll_max -> n | _ -> 8 in
-          let b = flat ?crc_wide isa body in
+          let b = flat body in
           List.concat (List.init n (fun _ -> b)))
     tl
 
 (* steady-state passes of loops that run long: (the facts of a pass's
    ops, its bits); the pass's cycles: R.pass_cycles *)
-let rec loops ?crc_wide isa (tl : L.tl list) =
+let rec loops (tl : L.tl list) =
   List.concat_map
     (function
       | L.Ev _ -> []
       | L.Loop { body; iters } ->
-          let inner = loops ?crc_wide isa body in
+          let inner = loops body in
           let long = match iters with Some n -> n > unroll_max | None -> true in
           if long then
-            let b = flat ?crc_wide isa body in
+            let b = flat body in
             (List.concat_map (fun e -> e.ops) b, List.fold_left (fun s e -> s + match e.k with L.Ev_rd | L.Ev_item | L.Ev_at | L.Ev_late -> 0 | _ -> e.bits) 0 b) :: inner
           else inner)
     tl
@@ -304,7 +285,7 @@ let armed_head (y : L.xfer) =
   in
   go [] (List.rev y.x_trace)
 
-let armed_junction ?crc_wide isa (x0 : L.xfer) (fin : fin) (gap : L.gap list) (y : L.xfer) n k =
+let armed_junction (x0 : L.xfer) (fin : fin) (gap : L.gap list) (y : L.xfer) n k =
   let port = y.x_port in
   let rearms = List.exists (function L.Gop (Bi.Out { p; _ } | Pabort { p } | Pcfg { p; _ }) -> p = port | _ -> false) gap in
   match (fin.t_end, armed_head y) with
@@ -316,7 +297,7 @@ let armed_junction ?crc_wide isa (x0 : L.xfer) (fin : fin) (gap : L.gap list) (y
       let rel v = v - fin.t_last in
       let t = ref 0 and t_a = ref 0 in
       let wait_until v = if v > !t then (t := v; R.issue_wait st v) in
-      let run ops = List.iter (fun f -> t := R.issue st f) (facts_of ?crc_wide isa ops) in
+      let run ops = List.iter (fun f -> t := R.issue st f) (facts_of ops) in
       List.iter
         (function
           | L.Gop o -> (match o with Bi.Addt _ -> (run [ o ]; t_a := !t) | _ -> run [ o ])
@@ -329,9 +310,9 @@ let armed_junction ?crc_wide isa (x0 : L.xfer) (fin : fin) (gap : L.gap list) (y
       Some (!t + pipe - dl)
 (* /r3-a *)
 
-let junction ?crc_wide isa (x0 : L.xfer) (fin : fin) (gap : L.gap list) (y : L.xfer) k =
+let junction (x0 : L.xfer) (fin : fin) (gap : L.gap list) (y : L.xfer) k =
   match y.x_armed with
-  | Some n -> armed_junction ?crc_wide isa x0 fin gap y n k (* r3-a *)
+  | Some n -> armed_junction x0 fin gap y n k (* r3-a *)
   | None ->
   match (fin.t_end, head y) with
   | None, _ | _, None -> None
@@ -362,7 +343,7 @@ let junction ?crc_wide isa (x0 : L.xfer) (fin : fin) (gap : L.gap list) (y : L.x
           | [] -> if cur <> [] then issue (List.rev cur) None
           | o :: r -> if stop o then (issue (List.rev (o :: cur)) (Some o); seg [] r) else seg (o :: cur) r
         and issue ops last =
-          List.iter (fun f -> t := R.issue st f) (facts_of ?crc_wide isa ops);
+          List.iter (fun f -> t := R.issue st f) (facts_of ops);
           match last with
           | Some (Pcfg _) -> wait_until (idle - pipe)
           | Some (Addt _) -> t_a := !t
@@ -376,7 +357,7 @@ let junction ?crc_wide isa (x0 : L.xfer) (fin : fin) (gap : L.gap list) (y : L.x
         in
         seg [] ops
       in
-      (* the gap: runs of ops (ISA B packs each run), holds between *)
+      (* the gap: runs of ops, holds between *)
       let rec gaps cur = function
         | [] -> run (List.rev cur)
         | L.Gop o :: r -> gaps (o :: cur) r
@@ -432,18 +413,18 @@ let hottest evs =
   done;
   !best
 
-let events ?crc_wide isa (x : L.xfer) =
-  let flush = cost ?crc_wide isa x.x_flush in
-  let flush_ops = facts_of ?crc_wide isa x.x_flush in
-  group_soft ~flush ~flush_ops (flat ?crc_wide isa (List.rev x.x_trace))
+let events (x : L.xfer) =
+  let flush = cost x.x_flush in
+  let flush_ops = facts_of x.x_flush in
+  group_soft ~flush ~flush_ops (flat (List.rev x.x_trace))
 
 (* the junctions into [x] at k slots: the latest (cycles late, from
    which transfer), if any is late *)
-let late_junction ?crc_wide isa (x : L.xfer) k =
+let late_junction (x : L.xfer) k =
   List.fold_left
     (fun acc ((x0 : L.xfer), gap) ->
-      let _, fin = simulate x0 (events ?crc_wide isa x0) k in
-      let jl = junction ?crc_wide isa x0 fin gap x k in
+      let _, fin = simulate x0 (events x0) k in
+      let jl = junction x0 fin gap x k in
       match jl with
       | Some late when late > 0 && (match acc with Some (l, _) -> late > l | None -> true) -> Some (late, x0)
       | _ -> acc)
@@ -453,7 +434,7 @@ let late_junction ?crc_wide isa (x : L.xfer) k =
    Barrel_model.wake_budget): 1 (the condition unit) + its first item op's
    issue after the wait leaves X (as an op issued at 0) + the pipe; how
    late, if late *)
-let wake_late ?crc_wide isa (x : L.xfer) k =
+let wake_late (x : L.xfer) k =
   match (x.x_wake, head x) with
   | Some d, Some (hops, _) ->
       let rec upto acc = function
@@ -463,19 +444,19 @@ let wake_late ?crc_wide isa (x : L.xfer) k =
       in
       let st = R.issue_start k in
       st.last <- [ (0, facts (Bi.Wait { src0 = Bi.src_t; src1 = Bi.src_none; target = 0 })) ];
-      let t = List.fold_left (fun _ f -> R.issue st f) 0 (facts_of ?crc_wide isa (upto [] hops)) in
+      let t = List.fold_left (fun _ f -> R.issue st f) 0 (facts_of (upto [] hops)) in
       let l = 1 + t + pipe in
       if l > d then Some (l - d) else None
   | _ -> None
 (* /r3-b2 *)
 
-let analyse ?crc_wide isa (x : L.xfer) =
-  let evs = events ?crc_wide isa x in
-  let steady = loops ?crc_wide isa (List.rev x.x_trace) in
+let analyse (x : L.xfer) =
+  let evs = events x in
+  let steady = loops (List.rev x.x_trace) in
   let fits ?(alone = false) k =
     let v, _ = simulate x evs k in
     let v =
-      match if alone then None else late_junction ?crc_wide isa x k with
+      match if alone then None else late_junction x k with
       | None -> v
       | Some (late, x0) ->
           let why = Printf.sprintf "its first item after %s's last is %d cycles late" (if x0 == x then "its own" else x0.x_name) late in
@@ -484,7 +465,7 @@ let analyse ?crc_wide isa (x : L.xfer) =
     in
     (* r3-b2 *)
     let v =
-      match wake_late ?crc_wide isa x k with
+      match wake_late x k with
       | Some late -> { v with ok = false; why = (if v.ok then Printf.sprintf "its first item after the wait for its edge is %d cycles late" late else v.why) }
       | None -> v
     in
@@ -500,17 +481,14 @@ let analyse ?crc_wide isa (x : L.xfer) =
 
 (* r3-a: the lowering's start-delay check (Barrel_lower.fix_lead): the
    send without its delay [x'] fits (no miss, no pause) at every slot
-   count, ISA A and B, where it fits with it [x] *)
+   count, where it fits with it [x] *)
 let () =
   L.lead_free_ref :=
-    fun ~crc_wide x x' ->
+    fun ~crc_wide:_ x x' ->
+      let e = events x and e' = events x' in
       List.for_all
-        (fun isa ->
-          let e = events ~crc_wide isa x and e' = events ~crc_wide isa x' in
-          List.for_all
-            (fun k ->
-              let v, _ = simulate x e k and v', _ = simulate x' e' k in
-              (not (v.ok && v.pause = 0)) || (v'.ok && v'.pause = 0))
-            [ 1; 2; 3; 4; 5; 6; 7; 8 ])
-        [ A; B ]
+        (fun k ->
+          let v, _ = simulate x e k and v', _ = simulate x' e' k in
+          (not (v.ok && v.pause = 0)) || (v'.ok && v'.pause = 0))
+        [ 1; 2; 3; 4; 5; 6; 7; 8 ]
 (* /r3-a *)
