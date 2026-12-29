@@ -76,6 +76,14 @@ is fixed by Ir_eval.
 10. **A fourth copy of the board tests.** verif/oracle/prep_tests.sh made
     it with sed. It is deleted: the oracle builds dsl/interp/test's files
     through dune copy_files, with its own dut.ml, the same way e2e does.
+11. **The image's ready cycle used variant A's issue model.** dsl-v4's
+    barrel_image walked `R.issue_start R.A` while the chip runs C. A's
+    slower count hid a cut walk: paths were cut at 64 ops, and stuffing's
+    sender reaches its first OUT after about 110 (declared 141 under C,
+    first item in X at 256; e2e stx failed). The walk now uses C, the only
+    model, and its paths run to 256 ops. A loop's passes are not known
+    there, so the ready cycle is an estimate, not a bound. Open: a
+    loop-aware bound.
 
 ## A. Semantics
 
