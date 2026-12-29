@@ -48,7 +48,12 @@ same rule.
   taken branch; a blocked op retries) cancels the thread's younger D and
   F; a port item W refuses (replay) also cancels its X.
 - **~on.** No ~on check while a port or channel op of the thread is in
-  D (accepted), X or W.
+  D (accepted), X or W; the port's flags reach the check the cycle after
+  W. So the compiler puts an OFF of no entry (`OFF 0`, a control op)
+  between a checked region's last IN (monitored, arbitration:
+  barrel_lower's `drain_checked`) and the OFF that disarms its handler:
+  the real OFF's fetch, 3 cycles later, is then the check that sees a
+  difference in the last bits.
 - **SRAM address.** The program SRAM is read for any running slot thread
   (`cand`). Its address waits for D's verdict on the same thread
   (`advance`) but not for X's (`allow_f`, which only gates the issue

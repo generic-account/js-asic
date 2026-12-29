@@ -2961,8 +2961,16 @@ and drain_checked st fr =
     | (C.Lab lb as c) :: rest when not (List.mem lb (Lazy.force targets)) -> let r, l = find rest in (r, Option.map (fun l -> c :: l) l)
     | _ -> (`None, None)
   in
+  (* r4: the issue rule checks no ~on while the thread's port op is in D,
+     X or W, and a port's flags reach the check the cycle after its W: an
+     OFF fetched right behind the last read's IN (2 cycles after its X)
+     would disarm the handler before a difference in the last bits fires
+     it. An OFF of no entry first (a control op: the next fetch waits
+     until it has left X, 3 cycles) puts the OFF's fetch, where the check
+     is made, there. *)
+  let settle () = emit st (Off { mask = 0 }) in
   match find st.c.rev with
-  | `Drained, _ -> ()
+  | `Drained, _ -> settle ()
   | `Keep n, Some rev ->
       st.c.rev <- rev;
       let r = alloc st in
@@ -2970,7 +2978,8 @@ and drain_checked st fr =
       st.drain_ins <- i :: st.drain_ins;
       emit st i;
       event_ev st Ev_rd (match n with N k -> max 1 (k / lanes fr.line) | Nr _ -> 1);
-      release st r
+      release st r;
+      settle ()
   | _ ->
       (* the last word comes from a bit subroutine or a branch (stuffing):
          not drained *)
