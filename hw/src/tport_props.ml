@@ -587,8 +587,10 @@ let create (i : _ I.t) =
     ; eq m.run grun
     ; eq m.prv gpv
     ; eq m.stf gstf
-    ; (q0v &: q0s) ==> eq m.trl gtrl
-    ; gtrl ==> (q0v &: q0s)
+    ; eq m.trl gtrl
+    ; gtrl ==> (q0v &: q0s &: (gk ==: q0n))
+    ; ghunt ==> ~:gtrl
+    ; (q0v &: q0s &: ~:stc) ==> ~:(gstf |: gtrl)
     ; eq m.same gsame
     ; ~:(m.full &: m.res)
     ; (* helpers: the port's registers are the ghost's *)
@@ -646,6 +648,10 @@ let create (i : _ I.t) =
     ; eq m.xck gxc
     ; eq m.cph (ck_lvl ^: cpol)
     ; co ==> ~:(manch |: ck |: st |: es |: rsy)
+    ; (let xs = uresize gxs 16 and xl = uresize gxl 16 in
+       ((bit xs Tport.xs_on |: bit xl Tport.xl_rel |: bit xl Tport.xl_inv) ==> ~:(manch |: ck |: st))
+       &: (bit xs Tport.xs_on ==> (select xs (Tport.xs_k + 2) Tport.xs_k <>:. 0))
+       &: (bit xl Tport.xl_pair ==> ~:(co |: gm Tport.m_od)))
     ; code ==> ~:(manch |: ck |: st |: rsy)
     ; ~:(gm Tport.m_hs &: es)
     ; (* 6. the table's helpers *)
@@ -687,7 +693,7 @@ let create (i : _ I.t) =
   in
   (* ghost and monitor state, named for reading counterexample traces *)
   List.iter
-    [ gpre, "g_pre"; gsm0, "g_sm0"; gsp, "g_sp"; gph, "g_ph"; gcnt, "g_cnt"; gtgt, "g_tgt"; gseg, "g_seg"; tsel, "g_tsel"; m.rl, "m_rl"; m.cnt, "m_cnt"; m.pre, "m_pre"; m.ph, "m_ph"; m.sp, "m_sp"; code, "g_code"; k3, "g_k3"; perd, "g_perd"; pech, "g_pech"; gsub, "g_sub"; m.esub, "m_esub"; rx, "g_rx"; q0v, "g_q0v"; q0s, "g_q0s"; m.erd, "m_erd"; gtrl, "g_trl"; gstf, "g_stf"; m.trl, "m_trl"; m.stf, "m_stf"; grun, "g_run"; m.run, "m_run"; gfl, "g_fl"; o.flags, "o_flags"; glend, "g_lend"; m.lend_now, "m_lend"; q0tx, "g_q0tx"; q0keep, "g_q0keep"; ghunt, "g_hunt"; m.hunt, "m_hunt"; m.ech, "m_ech"; i.wr, "i_wr"; i.op, "i_op" ]
+    [ gpre, "g_pre"; gsm0, "g_sm0"; gsp, "g_sp"; gph, "g_ph"; gcnt, "g_cnt"; gtgt, "g_tgt"; gseg, "g_seg"; tsel, "g_tsel"; m.rl, "m_rl"; m.cnt, "m_cnt"; m.pre, "m_pre"; m.ph, "m_ph"; m.sp, "m_sp"; code, "g_code"; k3, "g_k3"; perd, "g_perd"; pech, "g_pech"; gsub, "g_sub"; m.esub, "m_esub"; rx, "g_rx"; q0v, "g_q0v"; q0s, "g_q0s"; m.erd, "m_erd"; gtrl, "g_trl"; gstf, "g_stf"; m.trl, "m_trl"; m.stf, "m_stf"; grun, "g_run"; m.run, "m_run"; gfl, "g_fl"; o.flags, "o_flags"; glend, "g_lend"; m.lend_now, "m_lend"; q0tx, "g_q0tx"; gk, "g_k"; q0n, "g_q0n"; q0rep, "g_q0rep"; q0last, "g_q0last"; pend, "g_pend"; w_stop, "g_wstop"; take, "g_take"; tail, "g_tail"; startseg, "g_startseg"; lastr, "g_lastr"; m.cv, "m_cv"; m.full, "m_full"; m.left, "m_left"; glvl, "g_lvl"; m.lvl, "m_lvl"; gacc, "g_acc"; m.sr, "m_sr"; gpv, "g_pv"; m.prv, "m_prv"; s_k, "g_sk"; s_eq, "g_seq"; stf_next, "g_stfn"; gdrv, "g_drv"; m.drv, "m_drv"; word_ev, "g_wordev"; manch, "g_manch"; code, "g_code2"; q0keep, "g_q0keep"; ghunt, "g_hunt"; m.hunt, "m_hunt"; m.ech, "m_ech"; i.wr, "i_wr"; i.op, "i_op" ]
     ~f:(fun (x, n) -> ignore (x -- n : Signal.t));
   (* named, so a counterexample trace shows which check fails *)
   let checks = List.mapi checks ~f:(fun k c -> c -- Printf.sprintf "check_%d" k) in
@@ -712,6 +718,7 @@ let create (i : _ I.t) =
   let line_ok v c s l =
     let vb k = bit v k in
     ((bit s Tport.xs_on |: bit l Tport.xl_rel |: bit l Tport.xl_inv) ==> ~:(vb Tport.m_manch |: vb Tport.m_ck |: vb Tport.m_stamp))
+    &: (bit s Tport.xs_on ==> (select s (Tport.xs_k + 2) Tport.xs_k <>:. 0))
     &: (bit l Tport.xl_pair ==> ~:(c |: vb Tport.m_od))
   in
   let wd_m width present = i.wd &: uresize (mask width present) 16 in

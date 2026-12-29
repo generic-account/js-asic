@@ -185,8 +185,8 @@
        hand-over of a shared clock pin, bchip.ml).
    Legal configs: at most one of manch, ck, stamp, co; rsy and es only
    with none of them; code not with manch, ck, stamp, rsy or lanes; hs not
-   with es; rel / inv only in a plain timer (none of manch, ck, stamp,
-   code, lanes); pair not with co, code or od.
+   with es; stuff, rel and inv only in a plain timer (none of manch, ck,
+   stamp, code, lanes), stuff with k >= 1; pair not with co, code or od.
    flags: 0 under, 1 over, 2 mis (readback mismatch; with the code table,
      a code violation of a read word; with stuff, a stuff error), 3 lost
      (arbitration lost; with lend, an RX word ended on the net), 4 late (an item with f[11] was accepted: the
