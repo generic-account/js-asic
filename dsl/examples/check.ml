@@ -1,5 +1,3 @@
-(* Building the programs runs every check; print what each one uses. *)
-let () =
-  List.iter
-    (fun p -> print_string (Protodsl.Proto.summary p))
-    Boards.[ spi_pair; i2c_pair; uart_proxy; probe_and_can; ethernet; uart ]
+(* Building the programs runs every check; print what each one uses
+   (every board: dsl/boards/all_boards.ml). *)
+let () = List.iter (fun (_, p) -> print_string (Protodsl.Proto.summary p)) All_boards.all

@@ -9,6 +9,7 @@ open Hardcaml
 module Chip = Js_asic.Bchip
 module Sim = Cyclesim.With_interface (Chip.I) (Chip.O)
 module Spi = Js_asic.Host_spi_model
+module H = Js_asic.Bhost
 module A = Js_asic.Bdecode.Asm
 module B = Js_asic.Bisa
 module Pkg = Chip_pkg.Pkg
@@ -24,6 +25,8 @@ type t =
   ; mutable ext_ui : int (* ui[4:0] *)
   ; mutable ext_uio : int (* uio_in *)
   ; mutable probe : unit -> unit
+  ; d1 : (string -> bool) option (* 1P: the arbiter's named nodes (bchip.ml) *)
+  ; mutable hit_due : int (* cycles left in which the host's SRAM read must hit *)
   }
 
 let value x = Bits.to_int !x
@@ -39,6 +42,19 @@ let create () =
     ; ext_ui = 0
     ; ext_uio = 0
     ; probe = (fun () -> ())
+    ; d1 =
+        (match Cyclesim.lookup_node_by_name sim "d1_hit" with
+         | None -> None
+         | Some _ ->
+           Some
+             (fun n ->
+               let b =
+                 match Cyclesim.lookup_node_by_name sim n with
+                 | Some x -> Cyclesim.Node.to_bits x
+                 | None -> Cyclesim.Reg.to_bits (Option.value_exn (Cyclesim.lookup_reg_by_name sim n))
+               in
+               Bits.to_int b = 1))
+    ; hit_due = 0
     }
   in
   t.i.rst_n := Bits.gnd;
@@ -52,10 +68,35 @@ let create () =
   t
 ;;
 
+(* The 1P contract at the chip (data1p.ml; the image's free slot entry,
+   Bhost.host_gap), checked in every cycle of every test: no host word
+   write while one is pending and not going now (it would replace it),
+   and the host's SRAM read buffer holds its word (hit) in the cycles its
+   SPI bit 7 is sampled (the host's, then the chip's synchronised rise).
+   Read before the clock edge: this cycle's values. *)
+exception Contract of string
+
+let check_1p t =
+  match t.d1 with
+  | None -> ()
+  | Some v ->
+    if v "d1_h_wr" && v "d1_pend" && not (v "d1_service")
+    then raise (Contract "1P: a host write replaces the pending one");
+    if t.hit_due > 0
+    then (
+      t.hit_due <- t.hit_due - 1;
+      if v "d1_sram_rd" && not (v "d1_hit")
+      then raise (Contract "1P: the host's SRAM read misses at its sample"))
+;;
+
 let cycle t =
   t.i.uio_in := Bits.of_int ~width:8 t.ext_uio;
   t.i.ui_in := Bits.of_int ~width:8 (t.host_ui lor (t.ext_ui land 0x1f));
-  Cyclesim.cycle t.sim;
+  Cyclesim.cycle_check t.sim;
+  Cyclesim.cycle_before_clock_edge t.sim;
+  check_1p t;
+  Cyclesim.cycle_at_clock_edge t.sim;
+  Cyclesim.cycle_after_clock_edge t.sim;
   t.probe ();
   t.cycles <- t.cycles + 1
 ;;
@@ -71,26 +112,23 @@ let pins t ~cs ~sclk ~mosi =
   t.host_ui <- b (not cs) 7 lor b sclk 5 lor b mosi 6
 ;;
 
-(* one SPI frame (mode 0, 2 cycles a half bit), Bhost.host_gap low cycles
-   after each byte; the bytes read back *)
+(* one SPI frame (Host_spi_model.wave: with Bhost.host_gap after each
+   byte); the bytes read back *)
 let transfer t bits =
-  pins t ~cs:true ~sclk:false ~mosi:false;
-  run t 2;
   let byte = ref 0 in
+  let n = ref 0 in
   let got = ref [] in
-  List.iteri bits ~f:(fun n bit ->
-    if n > 0 && n % 8 = 0 then run t Js_asic.Bhost.host_gap;
-    pins t ~cs:true ~sclk:false ~mosi:bit;
-    run t 2;
-    pins t ~cs:true ~sclk:true ~mosi:bit;
+  Array.iter (Spi.wave bits) ~f:(fun (cs, sclk, mosi, sample) ->
+    pins t ~cs ~sclk ~mosi;
+    (* a read frame's data byte (after command, address, dummy): bit 7 is
+       the preview, sampled now and at the chip's rise 2 cycles on *)
+    if sample && List.hd_exn bits && !n >= 32 && !n % 8 = 0 then t.hit_due <- 3;
     cycle t;
-    byte := ((!byte lsl 1) lor (value t.o.uo_out lsr 7)) land 255;
-    if n >= 32 && n % 8 = 7 then got := !byte :: !got;
-    cycle t);
-  pins t ~cs:true ~sclk:false ~mosi:false;
-  run t 2;
-  pins t ~cs:false ~sclk:false ~mosi:false;
-  run t 3;
+    if sample
+    then (
+      byte := ((!byte lsl 1) lor (value t.o.uo_out lsr 7)) land 255;
+      if !n >= 32 && !n % 8 = 7 then got := !byte :: !got;
+      Int.incr n));
   List.rev !got
 ;;
 
@@ -115,20 +153,20 @@ let slots t entries =
     | a :: b :: rest -> (nib a lor (nib b lsl 4)) :: pairs rest
     | _ -> []
   in
-  write t 0x3000 (pairs entries);
-  write t 0x3004 [ 1 ];
+  write t H.slots_addr (pairs entries);
+  write t H.commit_addr [ 1 ];
   run t 16
 ;;
 
-let start t tid pc = write t (0x3010 + (4 * tid)) [ pc land 255; pc lsr 8 ]
-let page t tid p = write t (0x3040 + tid) [ p ]
-let status t tid = List.hd_exn (read t (0x3010 + (4 * tid)) 1)
-let mem t w n = words16 (read t (0x2000 + (2 * w)) (2 * n))
-let mem_write t w ws = write t (0x2000 + (2 * w)) (List.concat_map ws ~f:le16)
-let chan t ch ~base ~size = write t (0x3100 + (8 * ch)) (le16 base @ le16 size)
-let count t ch = List.hd_exn (words16 (read t (0x3104 + (8 * ch)) 2))
-let push t ch ws = write t (0x4000 + (0x100 * ch)) (List.concat_map ws ~f:le16)
-let pop t ch n = words16 (read t (0x4000 + (0x100 * ch)) (2 * n))
+let start t tid pc = write t (H.thread_addr tid) [ pc land 255; pc lsr 8 ]
+let page t tid p = write t (H.page_addr tid) [ p ]
+let status t tid = List.hd_exn (read t (H.thread_addr tid) 1)
+let mem t w n = words16 (read t (H.data_base + (2 * w)) (2 * n))
+let mem_write t w ws = write t (H.data_base + (2 * w)) (List.concat_map ws ~f:le16)
+let chan t ch ~base ~size = write t (H.chan_addr ch) (le16 base @ le16 size)
+let count t ch = List.hd_exn (words16 (read t (H.count_addr ch) 2))
+let push t ch ws = write t (H.window ch) (List.concat_map ws ~f:le16)
+let pop t ch n = words16 (read t (H.window ch) (2 * n))
 let check what b = if not b then failwith ("test_pkg: " ^ what)
 
 (* the pin of port p: with the mux, the host sets it (Bhost "pinmux":
@@ -136,12 +174,27 @@ let check what b = if not b then failwith ("test_pkg: " ^ what)
 let map_port t ~port ~pin =
   if pkg.mux
   then (
-    write t (0x3240 + port) [ pin ];
-    if pin < Pkg.drive_pins then write t (0x3260 + pin) [ port + 1 ])
+    write t (H.mux_in_addr port) [ pin ];
+    if pin < Pkg.drive_pins then write t (H.mux_out_addr pin) [ port + 1 ])
 ;;
 
 (* the port the code names for [pin]: itself without the mux, else [p] *)
 let port_for ~pin ~p = if pkg.mux then p else pin
+
+(* Bhost 9: the read-only chip ID, the package and the interface
+   versions, read over SPI as the host does before a load; a write does
+   not change it (Bhost.check_id: compile/test/test_barrel) *)
+let%expect_test "package: the chip ID" =
+  let t = create () in
+  let id () = read t H.id_addr (List.length H.chip_id) in
+  check "ID = Bhost.chip_id" (List.equal Int.equal (id ()) H.chip_id);
+  check "ID byte 0 = the package" (List.hd_exn (id ()) = Chip_pkg.Pkg.id pkg);
+  write t H.id_addr [ 0xAA; 0xAA ];
+  check "ID read-only" (List.equal Int.equal (id ()) H.chip_id);
+  check "the byte after the ID reads 0" (List.hd_exn (read t (H.id_addr + List.length H.chip_id) 1) = 0);
+  Stdio.printf "ok\n";
+  [%expect {| ok |}]
+;;
 
 let%expect_test "package: threads beyond the package never run" =
   let t = create () in
@@ -154,8 +207,8 @@ let%expect_test "package: threads beyond the package never run" =
   run t 64;
   slots t (List.init 8 ~f:(fun _ -> -1));
   let mask = (1 lsl pkg.threads) - 1 in
-  let done_v = List.hd_exn (read t 0x3009 1)
-  and run_v = List.hd_exn (read t 0x3008 1) in
+  let done_v = List.hd_exn (read t H.done_addr 1)
+  and run_v = List.hd_exn (read t H.running_addr 1) in
   check "done vector" (done_v = mask);
   check "running vector" (run_v = 0);
   for tid = 0 to 7 do
@@ -187,18 +240,18 @@ let%expect_test "package: ports on pins (the pin mux, or port p on pin p)" =
   if pkg.mux
   then (
     (* move port 1 to uo 3: uio 5 released, uo 3 follows the port *)
-    write t (0x3260 + 5) [ 0 ];
+    write t (H.mux_out_addr 5) [ 0 ];
     map_port t ~port:1 ~pin:11;
     run t 8;
     check "uio 5 released" ((value t.o.uio_oe lsr 5) land 1 = 0);
     check "uo 3 high" ((value t.o.uo_out lsr 3) land 1 = 1);
-    check "readback in" (List.hd_exn (read t (0x3240 + 1) 1) = 11);
-    check "readback out" (List.hd_exn (read t (0x3260 + 11) 1) = 2));
+    check "readback in" (List.hd_exn (read t (H.mux_in_addr 1) 1) = 11);
+    check "readback out" (List.hd_exn (read t (H.mux_out_addr 11) 1) = 2));
   let pb_ui = port_for ~pin:17 ~p:2 in
   let pb_uio = port_for ~pin:6 ~p:3 in
   map_port t ~port:2 ~pin:17;
   map_port t ~port:3 ~pin:6;
-  if pkg.mux then write t (0x3260 + 6) [ 0 ] (* port 3 only reads uio 6 *);
+  if pkg.mux then write t (H.mux_out_addr 6) [ 0 ] (* port 3 only reads uio 6 *);
   load t ~org:0x10 A.[ rdp 0 pb_ui; rdp 1 pb_uio; st 0 0; st 1 1; done_ ];
   let rdp ~ui ~uio =
     t.ext_ui <- ui;
@@ -271,6 +324,43 @@ let%expect_test "package: channels host to thread and back, the host reads a wor
   check "ring round trip" (Poly.( = ) !got (List.map sent ~f:(fun x -> (x + 0x101) land 0xffff)));
   (* the thread's last word, as the host reads it (the buffer saw the ST) *)
   check "last word" (Poly.( = ) (mem t 0x300 1) [ (0xbbbb + 0x101) land 0xffff ]);
+  Stdio.printf "ok\n";
+  [%expect {| ok |}]
+;;
+
+(* The 1P checks (check_1p) catch a broken contract: threads blocked on
+   an empty channel's POP hold the SRAM port (t_req) in every slot they
+   have; four of them round the table fill every cycle. With a free slot
+   table entry (the image builder's rule) the host's words go and its
+   reads hit; with none, the second host word would replace the first
+   (1P). The 2P chip has no arbiter: both keep. *)
+let%expect_test "package: the 1P contract checks: a free slot entry keeps it, none breaks it" =
+  let go ~free =
+    let t = create () in
+    chan t 1 ~base:0x100 ~size:4;
+    load t ~org:0 A.[ label "l"; pop 1 1; b "l" ];
+    for tid = 0 to 3 do
+      page t tid (1 + tid);
+      start t tid 0
+    done;
+    slots t (List.init 8 ~f:(fun k -> if free && k = 7 then -1 else k % 4));
+    let ws = [ 0x1111; 0x2222; 0x3333 ] in
+    match
+      mem_write t 0x200 ws;
+      mem t 0x200 3
+    with
+    | got -> if Poly.( = ) got ws then "kept" else "wrong data"
+    | exception Contract m -> "caught: " ^ m
+  in
+  let free = go ~free:true
+  and none = go ~free:false in
+  let one_port = Poly.( = ) pkg.data_sram Pkg.One_port in
+  check ("free entry: " ^ free) (String.equal free "kept");
+  check
+    ("no free entry: " ^ none)
+    (if one_port
+     then String.equal none "caught: 1P: a host write replaces the pending one"
+     else String.equal none "kept");
   Stdio.printf "ok\n";
   [%expect {| ok |}]
 ;;

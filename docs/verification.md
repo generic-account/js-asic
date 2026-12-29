@@ -12,7 +12,7 @@ share their interfaces (the ISA semantics, the IR semantics, the bit slot).
                                    │
  ISA A program ── (2) translation validation (verif/tv) ──┘
       │
- (1) RTL refines ISA (hw/src/bisa_spec.ml + per-instruction SBY; other job)
+ (1) RTL refines ISA (hw/src/bisa_step.ml + per-instruction SBY: make formal-isa)
       │
  (3b) line lemmas: bit slots <-> waveforms (verif/spec/line_*.ml)
  timing: deadlines per slot (compile/barrel_check.ml, xcheck; separate)
@@ -23,17 +23,50 @@ share their interfaces (the ISA semantics, the IR semantics, the bit slot).
 
 ## What each layer proves
 
-### (1) RTL refines the ISA (not this job)
+### (1) RTL refines the ISA (hw/src/barrel_isa_props.ml, `make formal-isa`)
 
-`hw/src/bisa_spec.ml` plus per-instruction SBY proofs. The one connection
-to the rest is the module signature `Isa_sem.SEM` (verif/tv/isa_sem.ml):
-the data semantics (ALU, condition codes, CRC step) that TV uses. Today
-the implementation is `Barrel_check_sem`, a symbolic copy of
-`compile/barrel_check.ml`'s interpreter. A differential self-test checks
-it against that interpreter on every run (every op of `Bisa.alu_ops`,
-21 today, x 400 random operand sets; the CRC step follows the RTL's
-crc_steps: a 32-bit engine, narrow CRCs MSB-aligned). When bisa_spec lands, it replaces `Barrel_check_sem` behind the
-same signature, and layers 1 and 2 then share one ISA semantics.
+The barrel (issue variant C, `BARREL_VARIANT=C`) runs each ISA A
+instruction as the ISA says. The reference is `Bisa_step` (hw/src/
+bisa_step.ml): one instruction of one thread at the barrel's buses (data
+SRAM, channels, port and cond commands, the result it takes), built on
+`Bisa_sem`, the one executable definition of the data semantics that
+barrel_check and TV also use. Its decode is `Bisa.decode_a`'s: fields a
+word's op does not read are don't-cares, so a decoder that reads them is
+caught (the bugs below).
+
+Method: `Barrel.create_probed` (the chip's barrel plus probes; the chip
+netlist is unchanged) with every input free, a symbolic thread T
+(anyconst c_tid), SBY k-induction (smtbmc bitwuzla, depth 6). For T's
+instruction in X (not cancelled):
+
+- its address is the ghost next pc (the previous op's next pc, a W
+  retry's own address, the host's start pc), or, if it came from an ~on
+  vector, the vector of the lowest armed entry whose source was high at
+  issue;
+- pre-state: T's context at X, the RF with W's write of the same cycle
+  (an older op of T) applied;
+- X: data SRAM writes, channel and cond-read requests equal the spec's;
+  each read the spec makes is made;
+- X+1 (W): port and cond commands (op, flags under the spec's mask, the
+  word under its mask when used), the taken result, the retry (replay),
+  and T's flags, T, LR, ~on entries, run state and error equal the spec's;
+- X+2: T's registers and its OUTC stash equal the spec's.
+
+The infra task proves the lemmas the classes use as induction strengthening:
+frame (T's state changes only by T's ops or the host), the ghost pc against
+the RTL's pc and D's pcd, a cancelled op does nothing, the time base, T
+reached. The cover task shows each class reaches its X+2 check from reset
+(the proofs are not vacuous).
+
+Assumptions: the host starts or stops T only with nothing of T in F, D, X,
+W, and starts it only when it is not running (bhost's protocol: a restart
+racing an issue would run the old pc's word); T's words are encodable
+(`Bisa_step.encodable`: no port op on 20..23, only the cond ops on 24..31,
+no DRV level 3, no wide CRC on an odd rd); bchan's t_ok answers a request
+only. ~on: a fire is checked for soundness (armed, source high, lowest
+entry), not for promptness (fire_ok may defer it: timing's).
+
+Results: see "Layer 1 (this run)" below. Bugs found are listed there.
 
 ### (2) Each compiled program equals its DSL source (verif/tv)
 
@@ -169,9 +202,11 @@ arbitration.
 
 For a protocol P on the barrel chip:
 
-1. Layer 1: the chip runs the ISA A program as Isa_sem/Isa_exec say. This
-   holds when bisa_spec equals the `SEM` implementation, which the
-   self-test checks against barrel_check today.
+1. Layer 1: the barrel runs each ISA A instruction as Bisa_step says
+   (make formal-isa, all classes proved, variant C), with Bisa_sem's
+   data semantics, the same functor TV (isa_sem.ml) and barrel_check
+   instantiate. The port/channel side of Bisa_step and TV's isa_exec.ml
+   are two readings of bisa.ml sections 1-3 (not one definition yet).
 2. Layer 2: every ISA trace over the named inputs equals an Irsem trace
    of the DSL program over the same inputs: same steps, same slots, same
    host words, same end.
@@ -181,6 +216,18 @@ For a protocol P on the barrel chip:
    to those bits.
 5. Timing: every slot and step meets its deadline (barrel_check).
    Without this, a slot may be late, and 3b's premise fails.
+6. Gates: the chip's gate netlist is the RTL (`make eqy`,
+   verif/eqy/README.md): eqy per block (sched, bchan, the four tports,
+   barrel, bchip_noports) and for the chip top, against a LibreLane-style
+   synthesis on CMOS5L cells, flops cut and matched (by name, then by
+   simulation), every partition proved (top: 62/62 partitions, 24 454
+   obligations, 3 712 / 3 652 flops); the pad synchronisers checked; a
+   one-gate mutant caught. Not covered: the FSM re-encoding step (yosys
+   `fsm`, its check has no teeth yet), latch and SRAM macro behaviour
+   (cut at their pins), timing, a real LibreLane netlist (`NETLIST=`;
+   only a stand-in was checked). Run on the RTL of dsl-v4 13bd8af (before
+   layer 1's decoder fixes and r4-single's variant-C-only barrel): rerun
+   `make eqy` on the merged RTL.
 
 Therefore every behaviour of the chip on such a line satisfies P's
 monitor. The interfaces each pair of layers shares, and the check behind
@@ -188,10 +235,11 @@ each:
 
 | interface | shared object | check |
 |---|---|---|
-| 1↔2 | `Isa_sem.SEM`, plus the port/channel model in isa_exec.ml (bisa.ml sections 1–3) | selftest vs barrel_check; port model by review |
+| 1↔2 | `Bisa_sem` (data: one functor for RTL proofs, TV, barrel_check); the port/channel model: Bisa_step (RTL side) and isa_exec.ml (TV side), both from bisa.ml sections 1–3 | data by construction; port model by review |
 | 2↔3a | Irsem, one implementation; TV and spec both call it | by construction |
 | 3a↔3b | the bit slot: one per port shift, rx = the sample, oe/tx = the drive | line lemmas state it in these terms |
 | 2↔timing | ISA program and certificate addresses | xcheck (barrel_check vs compiler bound) |
+| 1↔gates | the RTL Verilog (gen.exe, barrel_blocks.exe) | eqy (make eqy) |
 
 ## Assumptions (all of them; each is a place a proof can be wrong)
 
@@ -210,7 +258,7 @@ IR semantics (Irsem, where the DSL leaves room):
   layer's (the port's late / under flags), not TV's. Streams sent with
   POP? (wider words, CRC, chars) keep the 0s rule and TV checks it.
 
-ISA port model (isa_exec.ml, Bisa 3 / tport rev 2):
+ISA port model (isa_exec.ml; versions in docs/flow.md's interface table):
 
 - An OUT / OUTC / AT / DRV is an item. Its bits are slots in wire order
   (msb: the register's high bits first); an RX word (no tx) reads the
@@ -293,6 +341,50 @@ Layer 3a (frames): all five subjects PROVED with their teeth checks
 (i2c's register byte is an `arbitration` now, so old bug 4's claim
 holds); the advisory false-start claim is still refuted.
 
+Layer 1 (`make formal-isa`, barrel variant C, SBY k-induction depth 6,
+smtbmc bitwuzla; GCE c2d-standard-16, 8 tasks per machine; r4-hwformal
+on dsl-v4 2a9b746): every class PROVED (unbounded), 86 tasks,
+4600 s of task time, the longest 259 s. `_r` / `_i`: the ALU op's
+register / immediate form; UNDEF: every undefined opcode (FAIL #255);
+NOP: the zero word. With yices the ALU classes and CRC did not finish in
+6000 s (boolector also proves them, 30-400 s).
+
+| class | result | time | class | result | time | class | result | time |
+|---|---|---|---|---|---|---|---|---|
+| infra | PROVED | 21 s | ADD_r | PROVED | 259 s | ADD_i | PROVED | 68 s |
+| ADDC_r | PROVED | 248 s | ADDC_i | PROVED | 85 s | SUB_r | PROVED | 217 s |
+| SUB_i | PROVED | 92 s | SUBC_r | PROVED | 137 s | SUBC_i | PROVED | 96 s |
+| AND_r | PROVED | 119 s | AND_i | PROVED | 46 s | OR_r | PROVED | 134 s |
+| OR_i | PROVED | 42 s | XOR_r | PROVED | 171 s | XOR_i | PROVED | 44 s |
+| ANDN_r | PROVED | 162 s | ANDN_i | PROVED | 43 s | SHL_r | PROVED | 90 s |
+| SHL_i | PROVED | 65 s | SHR_r | PROVED | 84 s | SHR_i | PROVED | 71 s |
+| SAR_r | PROVED | 75 s | SAR_i | PROVED | 61 s | CMP_r | PROVED | 59 s |
+| CMP_i | PROVED | 30 s | CMPC_r | PROVED | 57 s | CMPC_i | PROVED | 38 s |
+| TST_r | PROVED | 34 s | TST_i | PROVED | 26 s | MOV_r | PROVED | 40 s |
+| MOV_i | PROVED | 42 s | SEL_r | PROVED | 53 s | SEL_i | PROVED | 37 s |
+| SET_r | PROVED | 24 s | SET_i | PROVED | 25 s | EXT_r | PROVED | 61 s |
+| EXT_i | PROVED | 58 s | INS_r | PROVED | 119 s | INS_i | PROVED | 121 s |
+| BREV_r | PROVED | 64 s | BREV_i | PROVED | 64 s | PAR_r | PROVED | 28 s |
+| PAR_i | PROVED | 25 s | LDI | PROVED | 24 s | CRC | PROVED | 84 s |
+| LD | PROVED | 25 s | ST | PROVED | 26 s | LDX | PROVED | 28 s |
+| STX | PROVED | 29 s | PUSH | PROVED | 24 s | POP | PROVED | 25 s |
+| CHK | PROVED | 25 s | OUT | PROVED | 33 s | AT | PROVED | 24 s |
+| DRV | PROVED | 24 s | IN | PROVED | 48 s | CIN | PROVED | 24 s |
+| PCFG | PROVED | 26 s | PCFGI | PROVED | 27 s | PCFG_C | PROVED | 25 s |
+| PSTAT | PROVED | 27 s | PSTAT_C | PROVED | 22 s | PABORT | PROVED | 25 s |
+| PABORT_C | PROVED | 25 s | OUTC | PROVED | 25 s | INC | PROVED | 25 s |
+| TIME | PROVED | 24 s | SETT | PROVED | 27 s | ADDT | PROVED | 29 s |
+| RDP | PROVED | 23 s | EVT | PROVED | 24 s | B | PROVED | 25 s |
+| BEQI | PROVED | 25 s | BNEI | PROVED | 23 s | BLTUI | PROVED | 25 s |
+| DBNZ | PROVED | 31 s | JMP | PROVED | 23 s | CALL | PROVED | 23 s |
+| RET | PROVED | 23 s | DONE | PROVED | 24 s | FAIL | PROVED | 24 s |
+| WAIT | PROVED | 25 s | ON | PROVED | 23 s | OFF | PROVED | 25 s |
+| NOP | PROVED | 25 s | UNDEF | PROVED | 24 s |  | |  |
+
+Non-vacuity: each class's cover task c_<class> (depth 18) REACHED its X+2
+check from reset, all 85 in step 13 (reset, the host's start of T, F, D,
+X, W, X+2), 64 s at most.
+
 ### Bugs found
 
 Old ones, re-checked on the rev-2 lowering:
@@ -347,6 +439,37 @@ D. **Race, assumption-dependent** (POP? of a word over 16 bits, i2s
    stream is out of step by one entry from then on. TV assumes a POP?
    after a word's first answers as the first did. Fix: one test (CHK or
    the first POP?'s P) and a branch around the second POP.
+
+RTL bugs found by layer 1 (all in the decoder, hw/src/bdecode.ml, fixed,
+each with a regression in hw/test/test_bdecode.ml that fails on the old
+decoder; no ISA or encoding change; barrel variant C: 230 839 -> 230 398
+um2, longest path 7.08 -> 7.15 ns). Each is a word `Bisa.decode_a`
+defines that bdecode read otherwise; the compiler does not emit them,
+so no compiled image changes:
+
+E. INC with aux bit 1 (nr, OUT / IN only): bdecode took the count from
+   rs's register. Counterexample: 0x9ea5f077 (INC ch5, p9, 8 with aux
+   0111).
+F. IN with aux bit 0 (OUT's at; IN ignores it) and nr: the rs read was
+   dropped from the RAW mask, so in variant C a late result (CRC, LD) of
+   rs in X did not make D wait. Counterexample: CRC r2:r3 in X, `IN r1,
+   p19, r2 msb` (0x84cfc727) in D.
+G. CIN (IN on a pseudo-port) ran IN's alignment (msb, nr, n) on the
+   entry's word; decode_a: r := the word as it is. Counterexample:
+   0x86ebd9c4 (CIN r5, c2 cnt with aux msb, n 3).
+H. INS, I form: the merge reads rd (rb_read = rd) but the RAW mask took
+   rd only in the R form; a late CRC of r3 in X, `INS r3, r5, #0x5644`
+   in D: INS merged into the old r3 (0xa74, spec 0x5477).
+I. SEL, I form: sel_c was `~imm_bit & imm[0]`, so the I form always
+   selected on Z; bisa.ml: aux = imm16 in both forms, aux bit 0 picks C
+   (the I-form aux divergence r4-single fixed in decode_a, here on the
+   RTL side). Counterexample: `SEL r0, r0, #0xb6c1` (0x4003b6c1).
+
+Harness findings (not RTL): DRV aux 1:0 = 3 is undefined (Bisa_step.
+encodable excludes it); an OUT that neither drives, keeps nor sends a
+segment does not use its word (Bisa.effects); POP? on an empty channel
+reads the data SRAM and drops the word (allowed: an extra read has no
+effect).
 
 ### All boards (TV coverage survey)
 
@@ -461,8 +584,11 @@ Left:
 - TV ~on cuts: TV cuts at handler addresses, but on the IR side ~on
   firing is not explored (`oracle.cuts = false`). An ~on taken at an
   arbitrary point is checked by the spec layer only.
-- Layer 1 is the other job's; TV's `SEM` is barrel_check's semantics
-  until bisa_spec replaces it.
+- Layer 1 (barrel_isa_props.ml): the host protocol for start / stop,
+  encodable words (`Bisa_step.encodable`), bchan's t_ok answers a request,
+  and ~on fire promptness is not checked (soundness only). The other
+  chip blocks (tports, bchan, cond, sched) are free inputs there; their
+  own formal/*.sby and the chip miter (verif/e2e_hw) cover them.
 - CAN: no frame monitor yet (follow-up).
 
 ## How to add a protocol monitor
@@ -498,6 +624,9 @@ certificate fact is a line in `Barrel_cert.write` and a field in
 ```
 make prove                      # dune; PROVE_BOARDS=..., JS_SMT=z3|bitwuzla|cvc5|yices|boolector
 make prove-hand                 # same, built by verif/handbuild.py
+make formal-isa                 # layer 1: ISA_TASKS=ADD_r ..., ISA_JOBS=2; or verif/hw/isa_grid.toml on GCE (burst sweep)
+make formal-chip                # composition: chip miters (verif/e2e_hw/README.md)
+make eqy                        # gates vs RTL (verif/eqy/README.md)
 tv [-v] CERT_DIR [BOARD.INSTANCE ...]   # layer 2
 tv -gen DIR [BOARD ...]         # certificates for verif/protocols boards
 tv -dis FILE.cert               # disassemble a certificate

@@ -1,6 +1,7 @@
-(* The barrel engine's instruction sets: ISA A (32-bit words, one op each)
-   and ISA B (64-bit words, two ops each). The one source of truth for both
-   encodings: the RTL decoder (bdecode.ml, from the opcode and field
+(* The barrel engine's instruction set, ISA A (32-bit words, one op each;
+   ISA B, a 64-bit two-op study never built, was deleted in round 4:
+   docs/studies/barrel-isa-ab.md). The one source of truth for the
+   encoding: the RTL decoder (bdecode.ml, from the opcode and field
    constants here) and the compiler (compile/barrel_*.ml) take every field
    from this file. Plain OCaml, like isa.ml. Revision 2: the port ops are
    tport.ml's bus (ITEM, CFG, STOP, CLR), the formats and event sources are
@@ -10,8 +11,8 @@
    1. Machine (docs/barrel-rtl.md; docs/studies/barrel-study.md 1-2)
    =====================================================================
    8 threads share one 4-stage pipeline (F D X W) through an 8-entry slot
-   table. A thread never has two ops in flight (barrel.ml's interlock), so
-   every op sees the writes of the one before; the issue rate is fixed by
+   table. Every op sees the writes of the ones before (barrel.ml's hazard
+   checks and forwarding); the issue rate is fixed by
    the table (barrel.ml's top comment).
    Per thread: PC/LR (12 bits, one CALL level), flags Z C N P, the timer
    compare T (16 bits, against the 16-bit time base), r0..r7 (16 bits;
@@ -82,8 +83,8 @@
      from the n field, or (nr) from register rs: n = rs (1..16; W sends
      f[3:0] = rs[3:0] - 1).
    - AT p: a delay segment holding the pin's level and drive until T: the
-     port's next item starts at exactly T (write AT by T - 4, the item by
-     T - 3). Guarded in W (w: AT's W cycle): exact for 4 <= T - w <= 4098
+     port's next item starts at exactly T (write AT by T - 5, the item by
+     T - 3). Guarded in W (w: AT's W cycle): exact for 5 <= T - w <= 4098
      on an idle port; otherwise the port's flag late is set (a T past or
      too near: the next item starts at once; too far: 4095 cycles; a busy
      port: queued as is). The delay counts cycles on a port with a tick
@@ -132,8 +133,13 @@
    rd := cc(aux 2:0) ? 1 : 0; EXT rd := ra[pos +: len]; INS rd[pos +: len]
    := ra[len-1:0] (aux: pos 3:0, len-1 7:4; Z N); BREV rd := ra's low n
    bits reversed (aux 3:0 = n-1; Z N); PAR rd := xor of ra's bits (Z: even).
-   LDI rd := imm16.
-   CRC (R): rd (rd:rd+1, rd even, if wide: aux 7) steps over n = aux 2:0 +
+   SEL SET write no flags. aux is bits 15:0 in both forms: in the I form
+   of SEL SET EXT INS BREV it is imm16 itself ([takes_aux]; decode_a
+   gives aux = imm there, encode_a requires it). LDI rd := imm16.
+   The executable form of this paragraph and of CRC, B cc, BxxI, DBNZ,
+   OUT's word and IN's alignment is bisa_sem.ml (one definition for the
+   interpreters, TV and the RTL proofs).
+   CRC (R): rd (rd+1:rd, rd even, rd+1 the high half, if wide: aux 7) steps over n = aux 2:0 +
    1 bits of rb's low byte (aux 4: high byte); lsb (aux 3): the reflected
    form (state LSB-aligned, the byte's low n bits LSB first), else the
    state MSB-aligned in the register(s), the top n bits MSB first; poly =
@@ -158,33 +164,19 @@
    when src is 1 at an issue, the thread jumps to L, cutting the blocking
    op); OFF mask. NOP = all zeros. Undefined opcodes (not in [opcodes]:
    31, 45, 47, 61..63, and opcode 0 in a word that is not all zeros) stop
-   the thread as FAIL #255 does (host status: failed, code 255).
-
-   =====================================================================
-   4. ISA B: 64-bit words, two ops
-   =====================================================================
-   | 63:32: slot X, an A word of the compute class | 31:0: slot Y, any A word |
-   Compute class: ALU, LDI, CRC, LD, ST, LDX, STX, TIME, EVT, RDP, NOP.
-   Both slots read registers and flags as the word starts; rules:
-   - X and Y write different registers;
-   - Y reads no register X writes; a Y branch (B cc) may read the flags X
-     sets (compare and branch in one word); otherwise Y sets the flags;
-   - at most one data-SRAM access (LD ST LDX STX PUSH POP OUTC INC) per
-     word;
-   - only Y may block (port, channel, WAIT) or jump; X retires with Y.
-   Branch targets are B word addresses. B's cost: 2 ALUs, an RF with 4
-   reads and 2 writes, a 64-bit program macro (not built: A is the ISA;
-   docs/studies/barrel-isa-ab.md). *)
+   the thread as FAIL #255 does (host status: failed, code 255). *)
 
 (* Interface version (docs/flow.md): bump with any encoding change; the
    image (hw/src/bhost.ml) holds words of this encoding. *)
-let version = 4
+let version = 5
 (* 2: undefined opcodes FAIL #255 (reserved); PSTAT bit 7 late; T reached
    sticky; AT guarded (flag late). 3: the condition unit (sources 84-87,
    116-127, pseudo-ports 24-31, CIN; cond counters' tick select), SFLG gone
    (opcode 45 undefined). 4: an RX OUT (keep) reads its register (the
    hunt pattern under the port's mode hs): a RAW for B / C's hazards and
-   the compiler's liveness; no encoding change *)
+   the compiler's liveness; no encoding change. Round 4: ISA B deleted
+   (never built), A unchanged, so no bump. 5: AT's exact window starts at
+   T - w = 5 (4 is late: rev-tport 5); no encoding change *)
 
 (* ---------------- Ops ---------------- *)
 
@@ -259,8 +251,36 @@ let src_t = 88
 let src_always = 89
 let src_none = 95
 
+(* the inverse of the src_* encoders above: what a 7-bit source is *)
+type source =
+  | S_txr of int (* port *)
+  | S_rxv of int
+  | S_event of int
+  | S_data of int (* channel *)
+  | S_room of int
+  | S_pin_low of int (* port *)
+  | S_level of int (* cond entry *)
+  | S_fired of int
+  | S_t
+  | S_always
+  | S_never
+  | S_free (* no source: reads 0 *)
+
+let decode_src s =
+  let k = s lsr 5 and i = s land 31 in
+  if s = src_t then S_t
+  else if s = src_always then S_always
+  else if s = src_none then S_never
+  else if s >= 120 && s < 128 then S_level (s - 120)
+  else if s >= 84 && s < 88 then S_fired (s - 84)
+  else if s >= 116 && s < 120 then S_fired (s - 112)
+  else if s >= 96 && s < 96 + 20 then S_pin_low (s - 96)
+  else if k <= 2 && i >= 24 then (if k = 0 then S_data (i - 24) else if k = 1 then S_room (i - 24) else S_free)
+  else if k <= 2 && i < 20 then (match k with 0 -> S_txr i | 1 -> S_rxv i | _ -> S_event i)
+  else S_free
+
 (* chip port of a pin: bank 0 ui, 1 uo, 2 uio *)
-let ports = 20
+let ports = Chip_pkg.Pkg.pins (* the pin-numbered port space; a package uses Barrel.ports of it *)
 
 (* the condition unit: pseudo-port 24 + k is entry k (section 1) *)
 let cond_entries = 8
@@ -284,6 +304,11 @@ let port_of_pin ~bank i =
   | _ -> invalid_arg (Printf.sprintf "Bisa.port_of_pin: bank %d pin %d has no port" bank i)
 
 (* ---------------- Opcodes ---------------- *)
+
+(* the ALU ops that read aux (bits 15:0): in the I form it is the same
+   field as imm16, so [aux] = the immediate there (the RTL's reading:
+   Bdecode's imm is "imm16, or aux"); the other ops' aux is 0 *)
+let takes_aux = function SEL | SET | EXT | INS | BREV -> true | _ -> false
 
 let alu_ops = [ ADD; ADDC; SUB; SUBC; AND; OR; XOR; ANDN; SHL; SHR; SAR; CMP; CMPC; TST; MOV; SEL; SET; EXT; INS; BREV; PAR ]
 
@@ -332,8 +357,10 @@ and op_on = 59
 and op_off = 60
 
 (* The assigned opcodes. Every other opcode (31, 45, 47, 61, 62, 63), and
-   opcode 0 in any word but the all-zero NOP, is undefined: the RTL decodes
-   it as FAIL #[fail_undef] (the thread stops, failed, with that code). *)
+   opcode 0 in any word but the all-zero NOP, is undefined: it runs as
+   FAIL #[fail_undef] (the thread stops, failed, with that code). The one
+   definition: [defined_opcode]; decode_a gives such a word as that FAIL,
+   and bdecode.ml's RTL decodes it so. *)
 let opcodes =
   List.init op_alu_last (fun k -> k + 1)
   @ [ op_ldi; op_crc; op_ld; op_st; op_ldx; op_stx; op_push; op_pop; op_chk; op_out; op_in; op_pcfg; op_pstat; op_pabort; op_drv; op_outc; op_inc; op_time; op_sett;
@@ -452,7 +479,8 @@ let encode_a (o : op) =
   | Nop -> 0
   | Alu { f; rd; ra; b = R rb; aux } -> r_word (alu_code f) rd ra rb aux
   | Alu { f; rd; ra; b = I imm; aux } ->
-      if aux <> 0 then bad "Bisa: an ALU op with an immediate takes no aux";
+      if aux <> (if takes_aux f then imm land 0xFFFF else 0) then
+        bad "Bisa: an ALU op with an immediate: aux is the immediate (bits 15:0) for SEL SET EXT INS BREV, else 0";
       i_word (alu_code f) rd ra imm
   | Ldi { rd; imm } -> i_word op_ldi rd 0 imm
   | Crc { rd; rb; n; lsb; hi; poly; wide } ->
@@ -524,9 +552,12 @@ let decode_a w : op =
   let cnt = if bit aux F.a_nr then Nr rs else N pn in
   let al = if bit aux F.a_raw then Raw else if bit aux F.a_msb then Msb else Lsb in
   if w = 0 then Nop
+    (* an undefined word: what the RTL runs (bdecode.ml's undef, from the
+       same [defined_opcode]) *)
+  else if op = 0 || not (defined_opcode op) then Fail { e = fail_undef }
   else if op >= 1 && op <= op_alu_last then
     let f = alu_of_code op in
-    if ib = 1 then Alu { f; rd; ra; b = I lo; aux = 0 } else Alu { f; rd; ra; b = R rb; aux = lo }
+    if ib = 1 then Alu { f; rd; ra; b = I lo; aux = (if takes_aux f then lo else 0) } else Alu { f; rd; ra; b = R rb; aux = lo }
   else if op = op_ldi then Ldi { rd; imm = lo }
   else if op = op_crc then
     Crc { rd; rb; n = (lo land 7) + 1; lsb = bit lo F.c_lsb; hi = bit lo F.c_hi; poly = (lo lsr 5) land 3; wide = bit lo F.c_wide }
@@ -568,15 +599,9 @@ let decode_a w : op =
   else if op = op_wait then Wait { src0 = get w F.src0; src1 = get w F.src1; target }
   else if op = op_on then On { entry = get w F.on_k; src = get w F.on_src; target }
   else if op = op_off then Off { mask = get w F.off_mask }
-  else bad "Bisa.decode_a: opcode %d" op
+  else bad "Bisa.decode_a: opcode %d is in [opcodes] but has no decoding" op
 
-(* ---------------- Effects (pairing rules; the compiler's scheduler) ---------------- *)
-
-type cls = Compute | Control
-
-let cls = function
-  | Nop | Alu _ | Ldi _ | Crc _ | Ld _ | St _ | Ldx _ | Stx _ | Time _ | Evt _ | Rdp _ -> Compute
-  | _ -> Control
+(* ---------------- Effects (registers read and written: the issue rule's facts, liveness) ---------------- *)
 
 let blocks = function
   | Pop { nowait = false; _ } | Push _ | Out _ | At _ | In _ | Drv _ | Outc _ | Inc _ | Wait _ -> true
@@ -588,7 +613,6 @@ let jumps = function
   | B _ | Bi _ | Dbnz _ | Jmp _ | Call _ | Ret | Done | Fail _ -> true
   | Wait { src1; _ } -> src1 <> src_none
   | _ -> false
-let memory = function Ld _ | St _ | Ldx _ | Stx _ | Push _ | Pop _ | Outc _ | Inc _ -> true | _ -> false
 
 (* a port item (txr-gated, replayed if refused in W) *)
 let port_item = function Out _ | At _ | Drv _ | Outc _ -> true | _ -> false
@@ -635,30 +659,6 @@ let effects ?(crc_wide = fun (_ : int) -> false) (o : op) =
   | Bi { ra; _ } -> { none with r = [ ra ] }
   | Dbnz { ra; _ } -> { none with r = [ ra ]; w = [ ra ] }
   | Wait _ -> none
-
-(* ---------------- B: pairing and encoding ---------------- *)
-
-type pair = { x : op; y : op }
-
-let pair_error ?crc_wide { x; y } =
-  let ex = effects ?crc_wide x and ey = effects ?crc_wide y in
-  let inter a b = List.exists (fun r -> List.mem r b) a in
-  if cls x <> Compute then Some "slot X takes a compute op"
-  else if inter ex.w ey.w then Some "both slots write one register"
-  else if inter ex.w ey.r then Some "slot Y reads a register slot X writes"
-  else if ex.wf && ey.wf then Some "both slots write the flags"
-  else if ex.wf && ey.rf && (match y with B _ -> false | _ -> true) then Some "slot Y reads the flags slot X writes (only a branch may)"
-  else if memory x && memory y then Some "two data-SRAM accesses"
-  else None
-
-let encode_b ?crc_wide ({ x; y } as p) =
-  (match pair_error ?crc_wide p with Some m -> bad "Bisa.encode_b: %s" m | None -> ());
-  Int64.logor (Int64.shift_left (Int64.of_int (encode_a x)) 32) (Int64.of_int (encode_a y))
-
-let decode_b (w : int64) =
-  let x = decode_a (Int64.to_int (Int64.shift_right_logical w 32) land 0xFFFFFFFF) in
-  let y = decode_a (Int64.to_int w land 0xFFFFFFFF) in
-  { x; y }
 
 (* ---------------- Printing ---------------- *)
 
@@ -727,8 +727,6 @@ let show (o : op) =
   | On { entry; src; target } -> p "ON %d, %d, %d" entry src target
   | Off { mask } -> p "OFF %d" mask
 
-let show_pair { x; y } = Printf.sprintf "%-28s | %s" (show x) (show y)
 
 (* Words of each ISA. *)
 let a_bits = 32
-let b_bits = 64

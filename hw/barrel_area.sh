@@ -4,7 +4,7 @@
 # wires, no buffering, 60 MHz; path group clk: the reset tree's recovery
 # checks are left out, as its one unbuffered net is PnR's) of the barrel chip and its blocks
 # (hw/bin/barrel_blocks.ml). The SRAM macros' liberties are read; their
-# area is not in the cell area. Same flow as proto/barrel/measure.sh.
+# area is not in the cell area.
 # Needs: oss-cad-suite yosys; OpenSTA from the nix-portable store.
 set -e
 G=$1; D=$2; mkdir -p $D

@@ -7,6 +7,7 @@ module Engine = Js_asic.Barrel
 module Chip = Js_asic.Bchip
 module Sim = Cyclesim.With_interface (Chip.I) (Chip.O)
 module Spi = Js_asic.Host_spi_model
+module H = Js_asic.Bhost
 module A = Js_asic.Bdecode.Asm
 module B = Js_asic.Bisa
 module P = Js_asic.Tport
@@ -84,27 +85,19 @@ let pins t ~cs ~sclk ~mosi =
   t.host_ui <- b (not cs) 7 lor b sclk 5 lor b mosi 6
 ;;
 
-(* one SPI frame (mode 0, 2 cycles per half bit); the bytes read back.
-   A 1P package's host waits Bhost.host_gap cycles after each byte (0 at
-   the default package) *)
+(* one SPI frame (Host_spi_model.wave); the bytes read back *)
 let transfer t bits =
-  pins t ~cs:true ~sclk:false ~mosi:false;
-  run t 2;
   let byte = ref 0 in
+  let n = ref 0 in
   let got = ref [] in
-  List.iteri bits ~f:(fun n bit ->
-    if n > 0 && n % 8 = 0 then run t Js_asic.Bhost.host_gap;
-    pins t ~cs:true ~sclk:false ~mosi:bit;
-    run t 2;
-    pins t ~cs:true ~sclk:true ~mosi:bit;
+  Array.iter (Spi.wave bits) ~f:(fun (cs, sclk, mosi, sample) ->
+    pins t ~cs ~sclk ~mosi;
     cycle t;
-    byte := ((!byte lsl 1) lor (value t.o.uo_out lsr 7)) land 255;
-    if n >= 32 && n % 8 = 7 then got := !byte :: !got;
-    cycle t);
-  pins t ~cs:true ~sclk:false ~mosi:false;
-  run t 2;
-  pins t ~cs:false ~sclk:false ~mosi:false;
-  run t 3;
+    if sample
+    then (
+      byte := ((!byte lsl 1) lor (value t.o.uo_out lsr 7)) land 255;
+      if !n >= 32 && !n % 8 = 7 then got := !byte :: !got;
+      Int.incr n));
   List.rev !got
 ;;
 
@@ -130,18 +123,18 @@ let slots t entries =
     | a :: b :: rest -> (nib a lor (nib b lsl 4)) :: pairs rest
     | _ -> []
   in
-  write t 0x3000 (pairs entries);
-  write t 0x3004 [ 1 ]
+  write t H.slots_addr (pairs entries);
+  write t H.commit_addr [ 1 ]
 ;;
 
-let start t tid pc = write t (0x3010 + (4 * tid)) [ pc land 255; pc lsr 8 ]
-let page t tid p = write t (0x3040 + tid) [ p ]
-let status t tid = List.hd_exn (read t (0x3010 + (4 * tid)) 1)
-let mem t w n = words16 (read t (0x2000 + (2 * w)) (2 * n))
-let chan t ch ~base ~size = write t (0x3100 + (8 * ch)) (le16 base @ le16 size)
-let count t ch = List.hd_exn (words16 (read t (0x3104 + (8 * ch)) 2))
-let push t ch ws = write t (0x4000 + (0x100 * ch)) (List.concat_map ws ~f:le16)
-let pop t ch n = words16 (read t (0x4000 + (0x100 * ch)) (2 * n))
+let start t tid pc = write t (H.thread_addr tid) [ pc land 255; pc lsr 8 ]
+let page t tid p = write t (H.page_addr tid) [ p ]
+let status t tid = List.hd_exn (read t (H.thread_addr tid) 1)
+let mem t w n = words16 (read t (H.data_base + (2 * w)) (2 * n))
+let chan t ch ~base ~size = write t (H.chan_addr ch) (le16 base @ le16 size)
+let count t ch = List.hd_exn (words16 (read t (H.count_addr ch) 2))
+let push t ch ws = write t (H.window ch) (List.concat_map ws ~f:le16)
+let pop t ch n = words16 (read t (H.window ch) (2 * n))
 
 let wait_done t tid =
   let rec go k =
@@ -242,10 +235,7 @@ let%expect_test "a thread owning all 8 slots" =
   slots t (List.init 8 ~f:(fun _ -> 0));
   start t 0 0;
   ignore (wait_done t 0 : int);
-  (* B waits one extra cycle for the first ADD (LDI two slots
-     earlier), then two extra cycles on each of seven RAW edges. *)
-  let delta = match Engine.variant with A -> 36 | B -> 24 | C -> 9 in
-  [%test_result: int list] (mem t 0 6) ~expect:[16;21;37;16;16;delta];
+  [%test_result: int list] (mem t 0 6) ~expect:[16;21;37;16;16;9];
   [%expect {| |}]
 ;;
 
@@ -283,7 +273,7 @@ let%expect_test "FIFO host to thread and back" =
 
 let%expect_test "CRC-32 check value, CRC-16 in nibbles" =
   let t = create () in
-  write t 0x3050 (le32 0x04C11DB7 @ le32 0x10210000);
+  write t (H.poly_addr 0) (le32 0x04C11DB7 @ le32 0x10210000);
   let msg = List.map (String.to_list "123456789") ~f:Char.to_int in
   let crc32 =
     A.[ ldi 0 0xffff; ldi 1 0xffff ]
@@ -527,8 +517,8 @@ let%expect_test "clocked_by receive (SPI target, mode 0) from pins: ui0 sck, ui1
   chan t 0 ~base:0x100 ~size:16;
   (* net 0 = cond entry 0 = pin 15 (ui0, the clock), a plain copy; port
      16 (ui1) is clocked by it *)
-  write t 0x3280 (le16 15);
-  write t 0x3282 (le16 (Js_asic.Cond.lut (fun ~a ~a':_ ~b:_ ~b':_ -> a)));
+  write t (H.cond_addr 0 0) (le16 15);
+  write t (H.cond_addr 0 1) (le16 (Js_asic.Cond.lut (fun ~a ~a':_ ~b:_ ~b':_ -> a)));
   let prog =
     port_cfg 16 ~mode:[ P.m_ck; P.m_erise ] ~a:0 ~b:1
     @ A.
@@ -587,8 +577,8 @@ let shared_clock ?(cod = false) ~cpol ~drv () =
   and b = 4
   and n = 4 in
   let w = n * (a + b) in
-  write t 0x3210 [ 1; 2; 2; 2 ];
-  write t 0x3220 [ drv; 0; 0; 4; 5 ];
+  write t (H.cknet_addr 0) [ 1; 2; 2; 2 ];
+  write t (H.pindrv_addr 0) [ drv; 0; 0; 4; 5 ];
   let cfg pt =
     [ A.pcfgi pt P.r_a a
     ; A.pcfgi pt P.r_b b
@@ -792,7 +782,7 @@ let%expect_test "issue timing follows the slot rule for any table" =
       let rec next c last n =
         if n = 0
         then last
-        else if c - last >= (match Engine.variant with A -> 4 | B | C -> 1) && List.mem owned (c % 8) ~equal:Int.equal
+        else if c - last >= 1 && List.mem owned (c % 8) ~equal:Int.equal
         then next (c + 1) c (n - 1)
         else next (c + 1) last n
       in
@@ -809,11 +799,10 @@ let%expect_test "issue timing follows the slot rule for any table" =
    from barrel.ml's Hz. A probe records every instruction that reaches X
    (its thread, PC, cycle); the model predicts each issue (F = X - 2) from
    the ones before and the thread's slots:
-     A    the next owned slot >= the previous issue + 4;
-     B/C  the next owned slot >= the previous issue + 1 and >= issue(j) +
-          sep(j, i) for each older j: 3 after a control op; a read of a
-          word j writes: B 3, C 2 if j's result is late (LD, LDX, POP,
-          CRC) else 1; a port user after a port op: 2. *)
+     the next owned slot >= the previous issue + 1 and >= issue(j) +
+     sep(j, i) for each older j: 3 after a control op; a read of a word j
+     writes: 2 if j's result is late (LD, LDX, POP, CRC) else 1; a port
+     user after a port op: 2. *)
 
 type fact =
   { src : int list
@@ -834,12 +823,7 @@ let sep (j : fact) (i : fact) =
     ~f:Int.max
     [ 1
     ; (if j.ctrl then 3 else 1)
-    ; (if raw
-       then (
-         match Engine.variant with
-         | A | B -> 3
-         | C -> if j.late then 2 else 1)
-       else 1)
+    ; (if raw then if j.late then 2 else 1 else 1)
     ; (if j.port_op && i.port_user then 2 else 1)
     ]
 ;;
@@ -853,14 +837,11 @@ let predict ~owned (seq : fact list) first =
   let iss = Array.create ~len:(Array.length a) first in
   for i = 1 to Array.length a - 1 do
     let lower =
-      match Engine.variant with
-      | A -> iss.(i - 1) + 4
-      | B | C ->
-        let m = ref (iss.(i - 1) + 1) in
-        for j = Int.max 0 (i - 3) to i - 1 do
-          m := Int.max !m (iss.(j) + sep a.(j) a.(i))
-        done;
-        !m
+      let m = ref (iss.(i - 1) + 1) in
+      for j = Int.max 0 (i - 3) to i - 1 do
+        m := Int.max !m (iss.(j) + sep a.(j) a.(i))
+      done;
+      !m
     in
     iss.(i) <- slot lower
   done;
@@ -991,7 +972,7 @@ let rand_prog rng ~org ~len =
 ;;
 
 (* 1..4 threads with random programs and a random slot table: the pages
-   afterwards (the same for A, B and C) and every issue against [predict] *)
+   afterwards and every issue against [predict] *)
 let scenario seed =
   let rng = Random.State.make [| seed |] in
   let k = 1 + Random.State.int rng 4 in
@@ -1032,7 +1013,7 @@ let scenario seed =
   k, !n, !bad, pages
 ;;
 
-let%expect_test "random programs: the same results on A, B, C; every issue as the rule" =
+let%expect_test "random programs: the same results; every issue as the rule" =
   let issues = ref 0 in
   let seeds = Option.value_map (Stdlib.Sys.getenv_opt "BARREL_SEEDS") ~default:12 ~f:Int.of_string in
   for seed = 1 to seeds do
@@ -1074,40 +1055,32 @@ let gaps ?(owned = List.init 8 ~f:Fn.id) prog =
   List.drop_last_exn (d cs)
 ;;
 
-let v a b c =
-  match Engine.variant with
-  | A -> a
-  | B -> b
-  | C -> c
-;;
-
-let%expect_test "8 slots: independent code issues every cycle (B, C); dependent code stalls exactly" =
+let%expect_test "8 slots: independent code issues every cycle; dependent code stalls exactly" =
   let check name prog want = [%test_result: int list] ~message:name (gaps prog) ~expect:want in
   let rep n x = List.init n ~f:(fun _ -> x) in
-  check "independent LDI" (List.init 16 ~f:(fun k -> A.ldi (k % 8) k)) (rep 15 (v 4 1 1));
-  check "independent ALU" (List.init 12 ~f:(fun k -> A.addi (k % 4) (4 + (k % 4)) 1)) (rep 11 (v 4 1 1));
-  check "RAW chain" (rep 8 (A.add 1 1 1)) (rep 7 (v 4 3 1));
-  (* B checks W too: one independent op between writer and reader *)
-  check "RAW over one" A.[ ldi 1 5; ldi 2 6; add 3 1 1 ] (v [ 4; 4 ] [ 1; 2 ] [ 1; 1 ]);
-  check "load use" A.[ ld 1 0; addi 2 1 1 ] [ v 4 3 2 ];
-  check "load to store" A.[ ld 1 0; st 1 1 ] [ v 4 3 2 ];
-  check "load over one" A.[ ld 1 0; nop; addi 2 1 1 ] (v [ 4; 4 ] [ 1; 2 ] [ 1; 1 ]);
-  check "CRC chain" A.[ crc 0 4; crc 0 4; crc 0 5 ] (rep 2 (v 4 3 2));
-  check "CRC pair half" A.[ crc ~wide:true 2 4; mov 5 3 ] [ v 4 3 2 ];
-  check "narrow CRC: rd alone" A.[ crc 2 4; mov 5 3 ] [ v 4 1 1 ];
+  check "independent LDI" (List.init 16 ~f:(fun k -> A.ldi (k % 8) k)) (rep 15 1);
+  check "independent ALU" (List.init 12 ~f:(fun k -> A.addi (k % 4) (4 + (k % 4)) 1)) (rep 11 1);
+  check "RAW chain" (rep 8 (A.add 1 1 1)) (rep 7 1);
+  check "RAW over one" A.[ ldi 1 5; ldi 2 6; add 3 1 1 ] [ 1; 1 ];
+  check "load use" A.[ ld 1 0; addi 2 1 1 ] [ 2 ];
+  check "load to store" A.[ ld 1 0; st 1 1 ] [ 2 ];
+  check "load over one" A.[ ld 1 0; nop; addi 2 1 1 ] [ 1; 1 ];
+  check "CRC chain" A.[ crc 0 4; crc 0 4; crc 0 5 ] (rep 2 2);
+  check "CRC pair half" A.[ crc ~wide:true 2 4; mov 5 3 ] [ 2 ];
+  check "narrow CRC: rd alone" A.[ crc 2 4; mov 5 3 ] [ 1 ];
   (* PCFGI's reg field (25:24) and port (22:18) hold no register; OUTC's
      r field is its channel: no RAW on r6 / r7 / r0 *)
-  check "PCFGI reads no register" A.[ ldi 6 1; ldi 7 1; ldi 4 1; pcfgi 16 3 0x55 ] (v [ 4; 4; 4 ] [ 1; 1; 1 ] [ 1; 1; 1 ]);
-  check "PCFG reads its register" A.[ ldi 3 1; pcfg 16 1 3 ] [ v 4 3 1 ];
+  check "PCFGI reads no register" A.[ ldi 6 1; ldi 7 1; ldi 4 1; pcfgi 16 3 0x55 ] [ 1; 1; 1 ];
+  check "PCFG reads its register" A.[ ldi 3 1; pcfg 16 1 3 ] [ 1 ];
   (* an RX word's register is its hunt pattern under mode hs (Bisa 4):
      a RAW like a TX word's *)
-  check "RX OUT reads its register" A.[ ldi 3 1; out ~f:B.rx_flags 16 3 8 ] [ v 4 3 1 ];
-  check "TX OUT reads its register" A.[ ldi 3 1; out 9 3 8 ] [ v 4 3 1 ];
+  check "RX OUT reads its register" A.[ ldi 3 1; out ~f:B.rx_flags 16 3 8 ] [ 1 ];
+  check "TX OUT reads its register" A.[ ldi 3 1; out 9 3 8 ] [ 1 ];
   check "branch untaken, taken" A.[ ldi 1 1; nop; nop; bnei 1 1 "x"; beqi 1 1 "x"; label "x"; nop ]
-    (v [ 4; 4; 4; 4; 4 ] [ 1; 1; 1; 3; 3 ] [ 1; 1; 1; 3; 3 ]);
-  check "ADDT" A.[ addt 5; nop; nop ] (v [ 4; 4 ] [ 3; 1 ] [ 3; 1 ]);
-  check "port op, port user" A.[ pstat 1 3; pstat 2 3; nop; chk 0 ] (v [ 4; 4; 4 ] [ 2; 1; 1 ] [ 2; 1; 1 ]);
-  check "port op, other work" A.[ pstat 1 3; ldi 2 0; chk 0 ] (v [ 4; 4 ] [ 1; 1 ] [ 1; 1 ]);
+    [ 1; 1; 1; 3; 3 ];
+  check "ADDT" A.[ addt 5; nop; nop ] [ 3; 1 ];
+  check "port op, port user" A.[ pstat 1 3; pstat 2 3; nop; chk 0 ] [ 2; 1; 1 ];
+  check "port op, other work" A.[ pstat 1 3; ldi 2 0; chk 0 ] [ 1; 1 ];
   [%expect {| |}]
 ;;
 
@@ -1115,8 +1088,8 @@ let%expect_test "fewer slots: each issue rounds up to the thread's next slot" =
   let g owned prog want = [%test_result: int list] (gaps ~owned prog) ~expect:want in
   g [ 0; 4 ] (List.init 6 ~f:(fun k -> A.ldi k k)) [ 4; 4; 4; 4; 4 ];
   g [ 0; 4 ] (List.init 6 ~f:(fun _ -> A.add 1 1 1)) [ 4; 4; 4; 4; 4 ];
-  g [ 0; 1; 2 ] (List.init 7 ~f:(fun k -> A.ldi k k)) (v [ 8; 8; 8; 8; 8; 8 ] [ 1; 1; 6; 1; 1; 6 ] [ 1; 1; 6; 1; 1; 6 ]);
-  g [ 0; 1; 2 ] (List.init 4 ~f:(fun _ -> A.add 1 1 1)) (v [ 8; 8; 8 ] [ 8; 8; 8 ] [ 1; 1; 6 ]);
+  g [ 0; 1; 2 ] (List.init 7 ~f:(fun k -> A.ldi k k)) [ 1; 1; 6; 1; 1; 6 ];
+  g [ 0; 1; 2 ] (List.init 4 ~f:(fun _ -> A.add 1 1 1)) [ 1; 1; 6 ];
   [%expect {| |}]
 
 (* ---------------- ISA A rev 2 (bisa.ml): encoding and new ops ---------------- *)
@@ -1126,7 +1099,7 @@ let%expect_test "Bisa encode_a / decode_a round trip, every op form" =
   let f = { B.tx = true; keep = false; last = true; rep = false; seg = true; mon = false; arb = true } in
   let ops =
     List.concat_map B.alu_ops ~f:(fun g ->
-      [ B.Alu { f = g; rd = 3; ra = 5; b = B.R 6; aux = 0x9a }; B.Alu { f = g; rd = 7; ra = 1; b = B.I 0xbeef; aux = 0 } ])
+      [ B.Alu { f = g; rd = 3; ra = 5; b = B.R 6; aux = 0x9a }; B.Alu { f = g; rd = 7; ra = 1; b = B.I 0xbeef; aux = (if B.takes_aux g then 0xbeef else 0) } ])
     @ B.
         [ Nop
         ; Ldi { rd = 2; imm = 0xffff }
@@ -1356,7 +1329,7 @@ let%expect_test "DBNZ loop, WAIT target, ADDT now, POP nowait, RDP" =
 let%expect_test "CRC narrow / wide, msb / lsb: check values of 123456789" =
   let t = create () in
   (* poly entries, MSB-aligned: 0 CRC-32, 1 CCITT, 2 CRC-16 (ARC) *)
-  write t 0x3050 (le32 0x04C11DB7 @ le32 0x10210000 @ le32 0x80050000);
+  write t (H.poly_addr 0) (le32 0x04C11DB7 @ le32 0x10210000 @ le32 0x80050000);
   let msg = List.map (String.to_list "123456789") ~f:Char.to_int in
   let run init per fin = A.(init @ List.concat_map msg ~f:(fun c -> ldi 7 c :: per) @ fin @ [ done_ ]) in
   (* CRC-32/BZIP2: wide, msb, init and xorout ffffffff *)
@@ -1521,11 +1494,18 @@ let%expect_test "AT guard: in range exact; past saturates; too far, busy port: f
   at_case ~name:"past (T - 10)" (-10);
   at_case ~name:"too far (T = now + 5000)" 5000;
   at_case ~name:"busy port" ~busy:true 60;
+  (* the window's low end (T - w = toff - 33 here): 4 is late (rev-tport 5:
+     the segment of 1 lands a cycle late at the port), 5 is the first
+     exact one (one slot: the OUT after it comes 8 cycles later, so under) *)
+  at_case ~name:"T - w = 4" 37;
+  at_case ~name:"T - w = 5" 38;
   [%expect {|
     in range                   T-w~  100: PSTAT 10 (late 0, under 0), first fall T+0
     past (T - 10)              T-w~  -10: PSTAT 91 (late 1, under 1), first fall T+54
     too far (T = now + 5000)   T-w~ 5000: PSTAT 90 (late 1, under 0), first fall T-869
     busy port                  T-w~   60: PSTAT 90 (late 1, under 0), first fall T+80
+    T - w = 4                  T-w~   37: PSTAT 91 (late 1, under 1), first fall T+7
+    T - w = 5                  T-w~   38: PSTAT 11 (late 0, under 1), first fall T+6
     |}]
 ;;
 
@@ -1625,16 +1605,26 @@ let%expect_test "an undefined opcode stops the thread: failed, code 255" =
     start t 0 0;
     run t 400;
     let s = status t 0 in
-    let code = List.hd_exn (read t 0x3011 1) in
-    Stdio.printf "%-16s status %d (failed %d) code %d, word %d\n" name s ((s lsr 2) land 1) code (List.hd_exn (mem t 0 1)));
+    let code = List.hd_exn (read t (H.thread_addr 0 + 1) 1) in
+    Stdio.printf "%-16s status %d (failed %d) code %d, word %d; decode_a %s\n" name s ((s lsr 2) land 1) code (List.hd_exn (mem t 0 1)) (B.show (B.decode_a bad)));
+  (* the one definition (Bisa.defined_opcode): decode_a gives every
+     undefined opcode as FAIL #255, every defined one as itself *)
+  let wrong =
+    List.filter (List.init 64 ~f:Fn.id) ~f:(fun k ->
+      let w = (k lsl 26) lor 1 in
+      let undef = match B.decode_a w with B.Fail { e } -> e = B.fail_undef | _ -> false | exception Invalid_argument _ -> false in
+      Bool.( <> ) undef (k = 0 || not (B.defined_opcode k)))
+  in
+  Stdio.printf "opcodes where decode_a disagrees with defined_opcode: [%s]\n" (String.concat ~sep:" " (List.map wrong ~f:Int.to_string));
   Stdio.printf "FAIL #255 encodes: %b\n" (try ignore (B.encode_a (B.Fail { e = 255 }) : int); true with Invalid_argument _ -> false);
   [%expect {|
-    NOP (0)          status 2 (failed 0) code 0, word 2
-    opcode 31        status 4 (failed 1) code 255, word 1
-    opcode 63        status 4 (failed 1) code 255, word 1
-    opcode 0, bit 0  status 4 (failed 1) code 255, word 1
-    opcode 47        status 4 (failed 1) code 255, word 1
-    opcode 45 (SFLG's) status 4 (failed 1) code 255, word 1
+    NOP (0)          status 2 (failed 0) code 0, word 2; decode_a NOP
+    opcode 31        status 4 (failed 1) code 255, word 1; decode_a FAIL #255
+    opcode 63        status 4 (failed 1) code 255, word 1; decode_a FAIL #255
+    opcode 0, bit 0  status 4 (failed 1) code 255, word 1; decode_a FAIL #255
+    opcode 47        status 4 (failed 1) code 255, word 1; decode_a FAIL #255
+    opcode 45 (SFLG's) status 4 (failed 1) code 255, word 1; decode_a FAIL #255
+    opcodes where decode_a disagrees with defined_opcode: []
     FAIL #255 encodes: false
     |}]
 ;;

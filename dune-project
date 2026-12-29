@@ -1,4 +1,4 @@
-(lang dune 3.11)
+(lang dune 3.14)
 
 (generate_opam_files true)
 

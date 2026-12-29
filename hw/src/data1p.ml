@@ -11,7 +11,8 @@
      channel's host push ([push]: bchan's pointers move in the cycle the
      word is written, so a thread never pops a word not yet there; a full
      ring drops it, [ch_ok] low). A write made while one is pending
-     replaces it (the host's rule, Bhost section 2, keeps them apart).
+     replaces it (the host's rule, Bhost section 2, keeps them apart:
+     data1p_props.ml 7, hw/test_pkg's check_1p).
    - The host's reads go through a one-word buffer (q at qa, valid qv):
      the word it previews ([ra]: the data word of its address, or the head
      of its channel window; [want] in those ranges) is fetched in a free

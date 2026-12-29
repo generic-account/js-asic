@@ -5,11 +5,10 @@
    [clear] is the block's (asynchronous) reset, held in cycle 0 and free
    after. [ok] in every later cycle:
 
-   1. A (interlock): among F's issue and the valid D, X and W, no two
-      belong to one thread. B/C: F issues only when the pipeline allows
-      it ([allow_f], free here) for a running slot thread ([cand]); D, X,
-      W carry exactly what was issued, what D accepted ([accept_d], free)
-      and what X held, with their threads. C: the forwarding mux
+   1. F issues only when the pipeline allows it ([allow_f], free here)
+      for a running slot thread ([cand]); D, X, W carry exactly what was
+      issued, what D accepted ([accept_d], free) and what X held, with
+      their threads. The forwarding mux
       (Barrel.Hz.forward) against a word-level model: each 16-bit read
       takes W's write when W writes that word of that thread (decoded from
       a free instruction word), else the RF's.
@@ -80,31 +79,16 @@ let create (i : _ I.t) : _ O.t =
      Barrel.threads never issues *)
   let in_pkg t = if Barrel.threads = 8 then vdd else t <:. Barrel.threads in
   (* 1 *)
-  let stages = [ o.issue, o.tid; o.vd, o.tidd; o.vx, o.tidx; o.vw, o.tidw ] in
-  let rec pairs = function
-    | [] -> []
-    | x :: rest -> List.map rest ~f:(fun y -> x, y) @ pairs rest
-  in
-  let no_overlap =
-    List.fold (pairs stages) ~init:vdd ~f:(fun acc ((va, ta), (vb, tb)) ->
-      acc &: ~:(va &: vb &: (ta ==: tb)))
-  in
   let ordered =
     let step v t prev tag = (v ==: r prev) &: implies v (t ==: r tag) in
     step o.vd o.tidd o.issue o.tid
     &: step o.vx o.tidx (o.vd &: accept_d) o.tidd
     &: step o.vw o.tidw o.vx o.tidx
   in
-  let safe =
-    match Barrel.variant with
-    | A -> no_overlap
-    | B | C -> ordered &: implies o.issue (i.allow_f &: o.cand) &: (o.cand ==: (bit entry 3 &: in_pkg o.tid &: mux o.tid (bits_lsb i.running)))
-  in
+  let safe = ordered &: implies o.issue (i.allow_f &: o.cand) &: (o.cand ==: (bit entry 3 &: in_pkg o.tid &: mux o.tid (bits_lsb i.running))) in
   (* Check word freshness independently of the pair mux implementation.
      A W write can affect either half, both halves, or neither. *)
-  let bypass_ok = match Barrel.variant with
-    | A | B -> vdd
-    | C ->
+  let bypass_ok =
       let d = Bdecode.decode i.instr in
       let pair, b =
         Barrel.Hz.forward ~w_lo:(lsb i.write_en) ~w_hi:(msb i.write_en)
