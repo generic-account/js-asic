@@ -356,8 +356,10 @@ and op_on = 59
 and op_off = 60
 
 (* The assigned opcodes. Every other opcode (31, 45, 47, 61, 62, 63), and
-   opcode 0 in any word but the all-zero NOP, is undefined: the RTL decodes
-   it as FAIL #[fail_undef] (the thread stops, failed, with that code). *)
+   opcode 0 in any word but the all-zero NOP, is undefined: it runs as
+   FAIL #[fail_undef] (the thread stops, failed, with that code). The one
+   definition: [defined_opcode]; decode_a gives such a word as that FAIL,
+   and bdecode.ml's RTL decodes it so. *)
 let opcodes =
   List.init op_alu_last (fun k -> k + 1)
   @ [ op_ldi; op_crc; op_ld; op_st; op_ldx; op_stx; op_push; op_pop; op_chk; op_out; op_in; op_pcfg; op_pstat; op_pabort; op_drv; op_outc; op_inc; op_time; op_sett;
@@ -549,6 +551,9 @@ let decode_a w : op =
   let cnt = if bit aux F.a_nr then Nr rs else N pn in
   let al = if bit aux F.a_raw then Raw else if bit aux F.a_msb then Msb else Lsb in
   if w = 0 then Nop
+    (* an undefined word: what the RTL runs (bdecode.ml's undef, from the
+       same [defined_opcode]) *)
+  else if op = 0 || not (defined_opcode op) then Fail { e = fail_undef }
   else if op >= 1 && op <= op_alu_last then
     let f = alu_of_code op in
     if ib = 1 then Alu { f; rd; ra; b = I lo; aux = (if takes_aux f then lo else 0) } else Alu { f; rd; ra; b = R rb; aux = lo }
@@ -593,7 +598,7 @@ let decode_a w : op =
   else if op = op_wait then Wait { src0 = get w F.src0; src1 = get w F.src1; target }
   else if op = op_on then On { entry = get w F.on_k; src = get w F.on_src; target }
   else if op = op_off then Off { mask = get w F.off_mask }
-  else bad "Bisa.decode_a: opcode %d" op
+  else bad "Bisa.decode_a: opcode %d is in [opcodes] but has no decoding" op
 
 (* ---------------- Effects (registers read and written: the issue rule's facts, liveness) ---------------- *)
 

@@ -1599,15 +1599,25 @@ let%expect_test "an undefined opcode stops the thread: failed, code 255" =
     run t 400;
     let s = status t 0 in
     let code = List.hd_exn (read t (H.thread_addr 0 + 1) 1) in
-    Stdio.printf "%-16s status %d (failed %d) code %d, word %d\n" name s ((s lsr 2) land 1) code (List.hd_exn (mem t 0 1)));
+    Stdio.printf "%-16s status %d (failed %d) code %d, word %d; decode_a %s\n" name s ((s lsr 2) land 1) code (List.hd_exn (mem t 0 1)) (B.show (B.decode_a bad)));
+  (* the one definition (Bisa.defined_opcode): decode_a gives every
+     undefined opcode as FAIL #255, every defined one as itself *)
+  let wrong =
+    List.filter (List.init 64 ~f:Fn.id) ~f:(fun k ->
+      let w = (k lsl 26) lor 1 in
+      let undef = match B.decode_a w with B.Fail { e } -> e = B.fail_undef | _ -> false | exception Invalid_argument _ -> false in
+      Bool.( <> ) undef (k = 0 || not (B.defined_opcode k)))
+  in
+  Stdio.printf "opcodes where decode_a disagrees with defined_opcode: [%s]\n" (String.concat ~sep:" " (List.map wrong ~f:Int.to_string));
   Stdio.printf "FAIL #255 encodes: %b\n" (try ignore (B.encode_a (B.Fail { e = 255 }) : int); true with Invalid_argument _ -> false);
   [%expect {|
-    NOP (0)          status 2 (failed 0) code 0, word 2
-    opcode 31        status 4 (failed 1) code 255, word 1
-    opcode 63        status 4 (failed 1) code 255, word 1
-    opcode 0, bit 0  status 4 (failed 1) code 255, word 1
-    opcode 47        status 4 (failed 1) code 255, word 1
-    opcode 45 (SFLG's) status 4 (failed 1) code 255, word 1
+    NOP (0)          status 2 (failed 0) code 0, word 2; decode_a NOP
+    opcode 31        status 4 (failed 1) code 255, word 1; decode_a FAIL #255
+    opcode 63        status 4 (failed 1) code 255, word 1; decode_a FAIL #255
+    opcode 0, bit 0  status 4 (failed 1) code 255, word 1; decode_a FAIL #255
+    opcode 47        status 4 (failed 1) code 255, word 1; decode_a FAIL #255
+    opcode 45 (SFLG's) status 4 (failed 1) code 255, word 1; decode_a FAIL #255
+    opcodes where decode_a disagrees with defined_opcode: []
     FAIL #255 encodes: false
     |}]
 ;;
