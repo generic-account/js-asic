@@ -1,3 +1,12 @@
+; the RTL blocks' unit tests, written for the 8-thread study package
+; (CHIP_PKG=default: port p on pin p, thread ids up to 7, cond stamps);
+; the chip's package (C) is hw/test_pkg's (the same expectations under
+; any package)
+(env
+ (_
+  (env-vars
+   (CHIP_PKG default))))
+
 (library
  (name js_asic_test)
  (inline_tests)
