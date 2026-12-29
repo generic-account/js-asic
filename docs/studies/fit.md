@@ -117,6 +117,17 @@ for our-clock pins only. Data pins are compared at the clock's sample
 edges, not by absolute interval. This is a harness change to the pass
 criterion, so it is **not made without the owner's OK**.
 
+**Status (2026-12-29): open.** The owner first chose an opt-in per-line
+attribute (`~stretch ~max:M`, defined in the DSL and interpreter first),
+then paused it to avoid language bloat; r4-dslcore decides how
+stretching is expressed. The prototype is parked on origin/r4-fit-stretch
+(not for merge): `Timing.clocked ~stretch:m` (each phase nominal..m; the
+interpreter runs nominal), the checker/compiler `pause_ok`, a comparator
+interval bound. With `~stretch:(us 100)` jtag, qspi and mdio fit at 1
+slot and sd at 4 (C and default); without it all four are "slots > 8
+(our clock)". None of the specs (1149.1 TCK, SPI NOR SCK, 802.3 cl.22
+MDC, SD CLK) sets a maximum phase, so the bound is the board's.
+
 ## 2. Clock per board (if the chip closes at 44 or 40 MHz)
 
 DSL times are 60 MHz cycles (`ns` rounds up at 60, proto.ml:146). There
@@ -267,3 +278,75 @@ r4-fuzz3 and r4-certify):
    - which side is right on od_fall's release (d).
    - F11 / F15 / F13 within the C margin.
    - the clock: at 44 MHz five boards change their rates or fail.
+
+## 5. Phase 2 (r4-fit, on dsl-v4 d640727)
+
+Gate (GCE c2d-standard-8, burst 1c07fb7c): build, @compile/test,
+@xcheck, @dsl/runtest, hand all rc 0; make rev e2e default **98 PASS**
+(base 97), package C **86 PASS** (C1 80); no PASS->FAIL. New at C:
+table_nrzi, long_stable, modbus, flag_holds x2, flag_self_arm; modbus
+also at default.
+
+Landed (origin/r4-fit):
+- **table_nrzi (a, fixed):** an Nrzi send on a `pulses` line without the
+  line-code table (C's ports) codes the bits in line order before the
+  pulse writer's subroutine (barrel_lower `pulses_transfer` /
+  `put_word`, only for a pulse writer, Ev_drv: a soft bit writer codes
+  in its own bit). PASS at C (was falling at 101, not 201).
+- **flag_holds, flag_self_arm (honest redefinitions):** the copies are
+  min(threads, ports / pins each) (`on_chip` in t_lower.ml, said in the
+  log): 4 of 7 and 3 of 4 on C, all on the default chip. PASS on both.
+- **modbus, modbus_start_bits:** long_tests caps (1.0M, 1.2M; modbus is
+  done at 976651). modbus_errors (11 runs) and ir_nec stay at 400k (cost).
+- **long_stable (a):** package C has no cond stamps (Pkg cond_stamps 0:
+  CIN reads 0), and the compiler did not know it: `soft_stable`'s anchor
+  was 0 mod 2^16 (14-19k late). Now `Proto.Barrel.stamps`; without
+  stamps the anchor is TIME as the thread takes H's rise (CIN blocks for
+  it) or P's next pulse (a fired one cleared first). A wait that starts
+  with H already high takes E from H's counter (a lower bound: up to 255
+  cycles late). No other compiler use of a stamp exists (ports' stamp
+  mode is the port's).
+- **heldout-4 K1:** `Declare.process` no longer raises the barrel
+  problems at the module's init; they are the program's (`chip_problems`
+  has them per instance), so one refused process no longer hides the
+  other boards of its module. dsl/neg's process cases check them through
+  `Barrel.needs` as `program` does.
+- **heldout-4 C2:** the checker takes the compiled slot count alone when
+  a backend is linked (it took max with the estimate: refused at 2 what
+  compiles at 4). Over 8 on the estimate, the compiled count where it
+  fits, dropping the estimate's transfer timing problems (the compiled
+  analysis checks the same transfers). jsc and the image builder already
+  took the compiled count; the image's "fits" with a gap ("late between
+  transfers ... runs with s") is the alone_a count, reported as a gap.
+
+Studied, not fixed:
+- **until_odd (hardware):** after a 16-bit port hunt the hunt item's
+  own word is the first 16 data bits (tport: the hunt compares the last
+  n bits, n the item's width), and the port drops a partial word at
+  STOP. An 8-bit read is refused ("a read narrower than the hunt's
+  word"). Routes: a partial-word read at STOP (port), or hunt a 8-bit
+  tail of the pattern (not the same language).
+- **flag_stable_start (a):** 11 late at both packages: `hold 10` after a
+  drive takes its ADDT one op after the DRV and its WAIT, PUSH and the
+  rest's DRV after T (each an op at 1 slot). Fix: anchor the hold at the
+  DRV (ADDT before it with the DRV's cost) and the rest before the PUSH.
+  Left for the lowering owner (r4-lowerfix's open defect).
+- **heldout-4 H1 (anchors 16 bits):** a hold-then-anchor chain (SETT a +
+  r0, then ADDT chunks from T) is exact only when the run since the mark
+  is under 2^15 at the step: TIME, T and the anchor word are 16 bits, so
+  a + t is known mod 2^16. CPPM, SIRC, BACnet and X10 mark an anchor and
+  then run longer than 2^15 before the step. So the compiler alone can
+  extend only the bounded case (the checker's lx bound already has the
+  run since the anchor); the general fix is a wider TIME / T / anchor
+  (hardware), or the mark counting wraps in software (a thread that waits
+  cannot). Proposed, not built.
+- **heldout-4 K2:** the checker's words over the SRAM already take the
+  compiled count (r4-h3fix); the estimate shown is 2-2.6x. Harmless for
+  fit; the report could show the compiled count.
+- **stuffing srx "port pinned" / tier items:** need r4-intC (yield,
+  cascade, bytes, cursor); not reproducible on dsl-v4.
+
+F11 / F15 / F13 (approved hardware, another agent builds) unblock: F11
+ps2, ps2_bad_parity, od_fall odf_tx x3, i2c_b / i2c_t (i2c,
+i2c_register_arbitration); F15 copies, uart_proxy, usb_ls's copy; F13
+timers.
