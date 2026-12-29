@@ -1521,11 +1521,18 @@ let%expect_test "AT guard: in range exact; past saturates; too far, busy port: f
   at_case ~name:"past (T - 10)" (-10);
   at_case ~name:"too far (T = now + 5000)" 5000;
   at_case ~name:"busy port" ~busy:true 60;
+  (* the window's low end (T - w = toff - 33 here): 4 is late (rev-tport 5:
+     the segment of 1 lands a cycle late at the port), 5 is the first
+     exact one (one slot: the OUT after it comes 8 cycles later, so under) *)
+  at_case ~name:"T - w = 4" 37;
+  at_case ~name:"T - w = 5" 38;
   [%expect {|
     in range                   T-w~  100: PSTAT 10 (late 0, under 0), first fall T+0
     past (T - 10)              T-w~  -10: PSTAT 91 (late 1, under 1), first fall T+54
     too far (T = now + 5000)   T-w~ 5000: PSTAT 90 (late 1, under 0), first fall T-869
     busy port                  T-w~   60: PSTAT 90 (late 1, under 0), first fall T+80
+    T - w = 4                  T-w~   37: PSTAT 91 (late 1, under 1), first fall T+7
+    T - w = 5                  T-w~   38: PSTAT 11 (late 0, under 1), first fall T+6
     |}]
 ;;
 

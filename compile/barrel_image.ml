@@ -1042,6 +1042,15 @@ let build ?(caps = Barrel_caps.current ()) ?(asks = []) ~board (members : (Ir.in
     let pre, ready_pc = match Hashtbl.find_opt split pc with Some f when fits -> f | _ -> (None, pc) in
     { H.pre; ready_pc; ready = ready_cycles ~first:(first_slot tid) prog ready_pc slots }
   in
+  (* rev-tport 1: a repeating TX word rotates the port's whole register
+     (tport section 2's legal items): 16 bits, no keep, no arb *)
+  Array.iteri
+    (fun k (o : B.op) ->
+      match o with
+      | (Out { f; n = _; _ } | Outc { f; _ }) when f.tx && f.rep && (not f.seg) && (f.keep || f.arb || (match o with Out { n = N 16; _ } | Outc { n = 16; _ } -> false | _ -> true)) ->
+          problem "word %d (%s): a repeating TX word must be 16 bits, without keep or arb (tport: it rotates the whole register)" k (B.show o)
+      | _ -> ())
+    prog;
   let words =
     Array.mapi
       (fun k o ->

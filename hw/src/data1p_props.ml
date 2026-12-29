@@ -16,7 +16,16 @@
       fills the buffer at that word, valid the cycle after (so a host
       that waits sees it: hit, unless its address moved).
    6. No host op in a thread cycle: a host write or fetch only without
-      t_req. *)
+      t_req.
+   Under the chip's contract (assumed: a cycle with no thread request
+   and no pop at least once in 8, the image's free slot entry; host
+   writes at least 9 cycles apart, Bhost's byte timing):
+   7. No host write replaces a pending one; a pending write goes within
+      8 cycles.
+   8. The host's read is a hit once want and its word have held 18
+      cycles with no host write (Bhost.host_gap 16 + 2 before the next
+      byte's bit 7 is sampled). Checked at the chip too, in every
+      hw/test_pkg test (check_1p). *)
 open! Base
 open Hardcaml
 open Signal
@@ -127,5 +136,39 @@ let create (i : _ I.t) : _ O.t =
      arbiter's latched write is the ghosts' *)
   let h = (o.qf ==> (~:(o.qv) &: (dout ==: at o.qa))) &: (o.qf ==: fetched) in
   let h2 = (o.wp ==: g_push) &: (o.wa ==: g_addr) &: (o.wd ==: g_data) in
-  { ok = p1 &: p2 &: p3 &: p4 &: p5 &: p6 &: h &: h2; legal }
+  (* 7, 8: the service guarantee under the chip's contract (rev-tport 7):
+     a cycle with no thread request and no pop at least once in 8 (the
+     image's free slot table entry; the host pops at most once a byte),
+     host writes at least 9 cycles apart (Bhost: a word a byte pair, each
+     byte 8 SPI bits of 4 cycles). [b]: busy cycles in a row before this
+     one; [sw]: cycles since the last host write; [m]: cycles in a row
+     before this one with want, ra unchanged and no host write. *)
+  let busy = i.t_req |: i.h_pop in
+  let sat n x = mux2 (x ==:. n) x (x +:. 1) in
+  let b = wire 4
+  and sw = wire 5
+  and m = wire 5 in
+  b <== r (mux2 busy (sat 15 b) (zero 4));
+  sw <== r (mux2 i.h_wr (zero 5) (sat 31 sw));
+  let seen = wire 1 in
+  seen <== r (seen |: i.h_wr);
+  let ra_prev = r i.ra in
+  let steady = i.want &: (i.ra ==: ra_prev) &: ~:(i.h_wr) in
+  m <== r (mux2 steady (sat 31 m) (zero 5));
+  let legal =
+    legal &: (busy ==> (b <:. 7)) &: ((i.h_wr &: seen) ==> (sw >=:. 8))
+  in
+  (* 7. no host write replaces a pending one; a pending write goes within
+     8 cycles of its h_wr *)
+  let p7 = (i.h_wr ==> (~:(o.pend) |: o.service)) &: (o.pend ==> (sw <=: uresize b 5)) in
+  (* 8. the host's read hits once want and ra have held 18 cycles (this
+     one too) with no
+     write (8 for a pending write, 8 for a free cycle, 2 for the fill):
+     Bhost.host_gap 16 + 2 before the next byte's bit 7 is sampled *)
+  let p8 = (steady &: (m >=:. 17)) ==> o.hit in
+  let h3 = (uresize m 6 <=: uresize sw 6 +:. 1) |: ~:seen in
+  List.iter
+    [ b, "g_b"; sw, "g_sw"; m, "g_m"; o.pend, "o_pend"; o.hit, "o_hit"; o.service, "o_service"; o.qv, "o_qv"; o.qf, "o_qf"; o.qa, "o_qa"; seen, "g_seen"; p7, "check_p7"; p8, "check_p8"; h3, "check_h3" ]
+    ~f:(fun (x, n) -> ignore (x -- n : Signal.t));
+  { ok = p1 &: p2 &: p3 &: p4 &: p5 &: p6 &: p7 &: p8 &: h &: h2 &: h3; legal }
 ;;

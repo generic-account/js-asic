@@ -4225,6 +4225,10 @@ let line_conf st (l : line) ~recv ~chars ~readback =
      if lanes l <> 4 || List.exists (fun p -> p < 0 || p >= 8) ps then
        unsupported "barrel: %d lanes on %s: the chip's lanes are 4, led by uio0 (uio0..3)" (lanes l) pin.pin_name);
   (* /r3-b1 *)
+  (* rev-tport 2: the lanes share one output enable, so they are push-pull
+     (tport: lanes not with od) *)
+  (if lanes l > 1 && List.exists (fun (q : pin) -> q.kind = Open_drain) (List.concat_map T.members (List.filter_map Fun.id [ l.tx; l.rx ])) then
+     unsupported "barrel: lanes on %s with an open-drain lane: the chip's lanes are push-pull" pin.pin_name);
   (* the tx pin, or (lanes) its lead lane *)
   let drives = match l.tx with Some t -> t.pin_id = pin.pin_id || List.exists (fun (q : pin) -> q.pin_id = pin.pin_id) (T.members t) | None -> false in
   let base =

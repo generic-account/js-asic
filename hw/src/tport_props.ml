@@ -46,12 +46,21 @@
    held result.
    Helpers, for induction: the port's registers equal the ghost's (queue
    place, shift register, counts, timer, config).
+   The ghost's own terms where the RTL has a trick (rev-tport): the bit
+   sent is bit k of the item's data (k the reads done; a repeat restarts
+   k), reads go to a register of their own (q's top n bits are the
+   result); an edge is the selected source this cycle against that same
+   source a cycle before (a mode write switches it); an es RX word waits
+   for its edge after any item (from an RX word's last read, else from
+   the item's end, released).
 
    [legal]: config writes only while the port is not busy, of a valid
    mode (at most one of Manchester, clocked, stamp, clock out; resync and
    chars only with none of them; the table not with Manchester, clocked,
    stamp or resync; hs not with chars); items with mon / arb only without
-   Manchester, clocked, stamp; no items in stamp mode. Not covered (A/B
+   Manchester, clocked, stamp; no items in stamp mode; a repeating TX
+   word of n = d, without keep or arb; clocked: no sample edge within
+   the hold (from a change edge to its E_change). Not covered (A/B
    flags, not built): stuff, psel, hs1; code_rx = false. *)
 open! Base
 open Hardcaml
@@ -196,7 +205,11 @@ let create (i : _ I.t) =
   let netsel = nsel |: ck in
   let esrc = mux2 netsel net i.pin_s in
   let rx = mux2 rn (mux2 rsel (bit i.nets 1) (bit i.nets 0)) (mux2 (netsel &: ~:ck) net i.pin_s) in
-  let geprev = reg spec esrc in
+  (* an edge: the source this cycle's mode selects, against its own
+     level a cycle before (section 2, mode bits 8, 9) *)
+  let gpin1 = reg spec i.pin_s
+  and gnets1 = reg spec i.nets in
+  let geprev = mux2 netsel (mux2 csel (bit gnets1 1) (bit gnets1 0)) gpin1 in
   let rise = esrc &: ~:geprev
   and fall = ~:esrc &: geprev in
   let ed = (er &: rise) |: (ef &: fall)
@@ -270,9 +283,12 @@ let create (i : _ I.t) =
   let tgt_sc = scaled tgt_ext in
   let fire = (g_ch |: g_rd) &: (gcnt ==: tgt_sc) in
   let rs = rsy &: ~:ck &: ed &: ~:dom &: ((g_ch &: ~:gseg) |: g_rd) in
+  (* es: an RX word after a TX word or a segment waits for its edge from
+     that item's end, the pin released *)
+  let gpark = g_ch &: fire &: ~:ed &: elig &: ~:q0seg &: ~:q0tx &: es in
   let pech =
     (g_off &: elig &: ~:st &: (~:edge_wait |: ed))
-    |: (g_ch &: (fire |: rs))
+    |: (g_ch &: (fire |: rs) &: ~:gpark)
     |: (g_cw &: ed_n &: (ga ==:. 0))
   in
   (* the table: 3 phases a bit: phase 0's end is a sample, not the read *)
@@ -303,8 +319,10 @@ let create (i : _ I.t) =
   let gviol = code &: ~:fit0 &: ~:fit1 in
   let mis = mis |: (perd &: q0keep &: gviol) in
   let rxbit = mux2 code gdec rx in
-  let rot = q0rep &: q0tx in
-  let acc_sh = mux2 rot (lsb gacc) rxbit @: select gacc (d - 1) 1 in
+  (* the bits read, shifted in at the top (bisa.ml IN: the word in
+     q[d-1:d-n]); the bit sent is bit gk of the item's data (a repeat
+     sends the same n bits again: gk restarts) *)
+  let acc_sh = rxbit @: select gacc (d - 1) 1 in
   (* hunt: reads are not the word's until the last n read (the line before
      the hunt counts as idle_lvl) are the word's data, newest at bit 0 *)
   let hist_new = select ghist (d - 2) 0 @: rxbit in
@@ -316,7 +334,9 @@ let create (i : _ I.t) =
   let lastr = perd_d &: (gk ==: q0n) in
   let take = lastr &: q1v' in
   let rpt = lastr &: ~:take &: rep' in
-  let rearm = rpt &: es &: ~:tx' in
+  (* es (section 3): an RX word after an RX word waits for its edge from
+     that word's last read (a repeat, or the pending RX word) *)
+  let rearm = lastr &: es &: ~:tx' &: mux2 take (~:q1tx &: ~:q1seg) rep' in
   let tail = lastr &: ~:take &: ~:rep' in
   let stamp_ev = st &: ed in
   let deposit = (lastr &: keep') |: stamp_ev in
@@ -395,7 +415,7 @@ let create (i : _ I.t) =
   let clr = mux2 w_clr (sel_bottom i.f Tport.nflags) (zero Tport.nflags) in
   gfl <== reg spec (set |: (gfl &: ~:clr));
   (* the pin *)
-  let bit0 = lsb gacc in
+  let bit0 = mux gk (bits_lsb q0dat) in
   let dg = q0tx &: bit0 in
   let word_ev = startword |: nextb in
   glvl
@@ -403,7 +423,7 @@ let create (i : _ I.t) =
         spec
         (priority_select_with_default
            ~default:glvl
-           [ { With_valid.valid = w_stop |: (idle &: ~:gseg); value = idle_lvl }
+           [ { With_valid.valid = w_stop |: (idle &: ~:gseg) |: gpark; value = idle_lvl }
            ; { valid = startseg; value = q0keep }
            ; { valid = word_ev
              ; value =
@@ -419,6 +439,7 @@ let create (i : _ I.t) =
         (priority_select_with_default
            ~default:gdrv
            [ { With_valid.valid = w_stop |: (idle &: ~:gseg); value = idle_drv }
+           ; { valid = gpark; value = gnd }
            ; { valid = start |: nextb; value = q0tx }
            ]);
   (* the timing machine *)
@@ -432,7 +453,7 @@ let create (i : _ I.t) =
         spec
         (priority_select_with_default
            ~default:gph
-           [ { With_valid.valid = w_stop; value = phc Tport.ph_off }
+           [ { With_valid.valid = w_stop |: gpark; value = phc Tport.ph_off }
            ; { valid = startseg; value = phc Tport.ph_ch }
            ; { valid = word_ev; value = mux2 (ck |: mrx) (phc Tport.ph_rw) (phc Tport.ph_rd) }
            ; { valid = idle; value = phc Tport.ph_off }
@@ -460,7 +481,7 @@ let create (i : _ I.t) =
            ; { valid = gsub; value = ab (ent dg 1) }
            ; { valid = perd; value = mux2 code (ab (ent_last dg)) (mux2 mrx ga gb) }
            ]);
-  gseg <== reg spec (mux2 w_stop gnd (mux2 pech startseg gseg));
+  gseg <== reg spec (mux2 (w_stop |: gpark) gnd (mux2 pech startseg gseg));
   gsraw <== reg spec (mux2 pech (startseg &: q0raw) gsraw);
   gsp <== reg spec (mux2 (word_ev |: perd |: w_stop) gnd (mux2 gsub vdd gsp));
   (* the clock's level: cpol outside a word's bits; in them the table's aux
@@ -521,7 +542,37 @@ let create (i : _ I.t) =
     ; eq m.full (q1v |: head_in_buf)
     ; q1v ==> q0v
     ; m.cv ==> eq m.cs q0s
-    ; m.cv ==> eq m.sr gacc
+    ; m.cv
+      ==> mux2
+            (q0rep &: q0tx &: ~:q0seg)
+            (* a repeating TX word (n = d): its bits from bit gk, rotating
+               (only the unsent ones while an item is pending: it will
+               not repeat) *)
+            (concat_lsb
+               (List.init d ~f:(fun j ->
+                  let jj = of_int ~width:(lb + 1) j in
+                  let k = uresize gk (lb + 1)
+                  and n1 = uresize q0n (lb + 1) in
+                  let s = jj +: k in
+                  let s' = mux2 (s >: n1) (s -: n1 -:. 1) s in
+                  let low =
+                    (jj <=: n1)
+                    &: (q1v ==> (s <=: n1))
+                    ==> (bit m.sr j ==: mux (sel_bottom s' lb) (bits_lsb q0dat))
+                  in
+                  low))
+             ==:. -1)
+            (eq m.sr gacc)
+    ; (q0v &: q0tx &: q0rep &: ~:q0seg) ==> (~:q0arb &: ~:q0keep &: (q0n ==:. d - 1))
+    ; (q1v &: q1tx &: q1rep &: ~:q1seg) ==> (~:q1arb &: ~:q1keep &: (q1n ==:. d - 1))
+    ; (* a TX word that does not repeat: its unsent bits are in the reads'
+         register below the reads (its data shifted by the reads done) *)
+      (q0v &: q0tx &: ~:q0rep)
+      ==> (concat_lsb
+             (List.init d ~f:(fun j ->
+                let s = uresize gk (lb + 1) +:. j in
+                (s <:. d) ==> (bit gacc j ==: mux (sel_bottom s lb) (bits_lsb q0dat))))
+           ==:. -1)
     ; m.cv
       ==> (eq m.k_tx q0tx
            &: eq m.k_keep q0keep
@@ -612,7 +663,7 @@ let create (i : _ I.t) =
   in
   (* ghost and monitor state, named for reading counterexample traces *)
   List.iter
-    [ gpre, "g_pre"; gsm0, "g_sm0"; gsp, "g_sp"; gph, "g_ph"; gcnt, "g_cnt"; gtgt, "g_tgt"; gseg, "g_seg"; tsel, "g_tsel"; m.rl, "m_rl"; m.cnt, "m_cnt"; m.pre, "m_pre"; m.ph, "m_ph"; m.sp, "m_sp"; code, "g_code"; k3, "g_k3"; perd, "g_perd"; pech, "g_pech"; gsub, "g_sub"; m.esub, "m_esub"; rx, "g_rx"; q0v, "g_q0v"; q0s, "g_q0s"; m.erd, "m_erd"; m.ech, "m_ech"; i.wr, "i_wr"; i.op, "i_op" ]
+    [ m.sr, "m_sr"; gacc, "g_acc"; gk, "g_k"; q0dat, "g_q0dat"; q0n, "g_q0n"; m.left, "m_left"; q1v, "g_q1v"; m.full, "m_full"; q0tx, "g_q0tx"; m.k_tx, "m_k_tx"; q0keep, "g_q0keep"; m.k_keep, "m_k_keep"; q0last, "g_q0last"; m.k_last, "m_k_last"; q0rep, "g_q0rep"; m.k_rep, "m_k_rep"; q0seg, "g_q0seg"; m.k_seg, "m_k_seg"; q0mon, "g_q0mon"; m.k_mon, "m_k_mon"; q0arb, "g_q0arb"; m.k_arb, "m_k_arb"; q0raw, "g_q0raw"; m.k_raw, "m_k_raw"; m.cv, "m_cv"; m.lost_now, "m_lost"; gpre, "g_pre"; gsm0, "g_sm0"; gsp, "g_sp"; gph, "g_ph"; gcnt, "g_cnt"; gtgt, "g_tgt"; gseg, "g_seg"; tsel, "g_tsel"; m.rl, "m_rl"; m.cnt, "m_cnt"; m.pre, "m_pre"; m.ph, "m_ph"; m.sp, "m_sp"; code, "g_code"; k3, "g_k3"; perd, "g_perd"; pech, "g_pech"; gsub, "g_sub"; m.esub, "m_esub"; rx, "g_rx"; q0v, "g_q0v"; q0s, "g_q0s"; m.erd, "m_erd"; m.ech, "m_ech"; i.wr, "i_wr"; i.op, "i_op" ]
     ~f:(fun (x, n) -> ignore (x -- n : Signal.t));
   (* named, so a counterexample trace shows which check fails *)
   let checks = List.mapi checks ~f:(fun k c -> c -- Printf.sprintf "check_%d" k) in
@@ -638,6 +689,11 @@ let create (i : _ I.t) =
     &: (cfgx Tport.x_ck ==> valid gmode (bit (i.wd &: uresize (mask 4 T.xck_present) 16) Tport.xc_co) code)
     &: (cfgx Tport.x_code ==> valid gmode co (bit (i.wd &: uresize (mask 6 T.xcode_present) 16) Tport.xt_on))
     &: (w_item ==> ~:st)
+    (* a repeating TX word: n = d, no keep, no arbitration *)
+    &: ((w_item &: f_tx &: f_rep &: ~:f_seg) ==> (~:f_arb &: ~:f_keep &: (f_n ==:. d - 1)))
+    (* ck (section 3): no sample edge within the hold, from a change
+       edge to its E_change *)
+    &: ((ck &: g_ch &: ~:gseg) ==> ~:ed)
     &: ((w_item &: (f_mon |: f_arb)) ==> ~:(manch |: ck |: st))
   in
   { O.ok; legal }
