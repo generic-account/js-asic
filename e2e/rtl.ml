@@ -71,8 +71,10 @@ let wave bits =
   let a = ref [] in
   let add n st = for _ = 1 to n do a := st :: !a done in
   add 2 (true, false, false, false);
-  List.iter
-    (fun b ->
+  List.iteri
+    (fun k b ->
+      (* a 1P package's host waits after each byte (Bhost.host_gap) *)
+      if k > 0 && k mod 8 = 0 then add H.host_gap (true, false, false, false);
       add 2 (true, false, b, false);
       add 1 (true, true, b, true);
       add 1 (true, true, b, false))
@@ -256,7 +258,7 @@ let cycle t =
               (fun (k, what) ->
                 let nf = Js_asic.Tport.nflags in
                 if Bits.to_int (Bits.select f ((nf * p) + k) ((nf * p) + k)) = 1 && Bits.to_int (Bits.select l ((nf * p) + k) ((nf * p) + k)) = 0 then
-                  fault t (Printf.sprintf "port %d (%s) %s" p (Trace.pin_name (H.phys_of_port p)) what))
+                  fault t (Printf.sprintf "port %d (%s) %s" p (Trace.pin_name (H.phys_of_port (match List.assoc_opt p t.img.pinmux with Some q -> q | None -> p))) what))
               [ (Js_asic.Tport.fl_under, "underrun"); (Js_asic.Tport.fl_over, "overrun"); (Js_asic.Tport.fl_late, "late @T") ]
           done
       | _ -> ());
@@ -493,6 +495,7 @@ let probe prog =
       conds = [];
       cknets = [];
       pindrv = [];
+      pinmux = [];
       boot = None;
       gaps = [];
     }

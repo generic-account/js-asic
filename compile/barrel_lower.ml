@@ -227,6 +227,7 @@ type st = {
   mutable drain_ins : B.op list; (* the INs drain_checked emits *)
   mutable boot : (int * pconf) list; (* each port's first configuration (the image's boot: idle levels before cycle 0) *)
   mutable co_pins : (int * int) list; (* clock-out: (the clock pin's chip pin, the data port driving it) *)
+  mutable pneeds : (int * (int * int list)) list; (* per pin: the OR of its modes, the extended registers set (Barrel_layout.pneeds) *)
   (* shared clocks: a clock-out data port -> the other data ports of the
      process clocking the same pin (bchip's shared-clock pin drivers) *)
   ck_peers : (int * int list) list;
@@ -3886,7 +3887,7 @@ let line_mode (l : line) =
       (Tsoft, min (sym_len zero) (sym_len one), match read with Some r -> time_min r | None -> first_diff zero one)
 
 (* the chip's port classes (bchip.ml): co on driving classes; the table and hs on uio and lead *)
-let port_feat p = (Js_asic.Bchip.params (Js_asic.Bchip.cls_of p)).feat
+let port_feat p = Js_asic.Bchip.pin_feat p (* p: the pin (with the pin mux, any port's features: Barrel_image allocates) *)
 
 let rec first_item = function
   | (Crc { over; _ } | Stuffed { over; _ } | Monitored { over; _ } | Arbitration { over; _ }) :: _ -> first_item over
@@ -4025,6 +4026,9 @@ let configure ?(skip = []) st port (c : pconf) =
   | Some pc when pc <> c -> unsupported "barrel: internal: port %d pinned to another configuration" port
   | _ -> ());
   if not (List.mem_assoc port st.boot) then st.boot <- (port, c) :: st.boot;
+  (let m, x = Option.value ~default:(0, []) (List.assoc_opt port st.pneeds) in
+   let x = List.sort_uniq compare (x @ List.map fst c.ext) in
+   st.pneeds <- (port, (m lor c.mode, x)) :: List.remove_assoc port st.pneeds);
   if List.assoc_opt port st.pconf <> Some c then (
     with_cat st "port configuration" @@ fun () ->
     let set reg sub v =
@@ -5770,7 +5774,7 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
   let st =
     { c = C.create (); inst; homes; promoted = regs; page = 0; free = List.filter (fun r -> not (List.mem r regs)) [ 0; 1; 2; 3; 4; 5; 6; 7 ]; in_use = []; pins; ports = []; used = []; pconf = []; rx_open = []; rxq = [];
       clocks = []; cn = Cond_net.create (); chans = []; polys = []; ons = 0; max_ons = 0; tables = 0; table_data = []; acc = []; pend = []; jedges = []; cur = None; last_line = None; xfers = []; softs = [];
-      pending_subs = []; issues = []; states = []; machine_ports = []; fails = 0; cat = "state machines"; attr = []; elses = []; in_sub = false; timed_ops = []; split = None; drain = None; pack_flush = None; pack = None; pinned = []; pin_setup = []; held = None; keep_held = false; skip_loops = []; armed = []; leads = [] (* r3-a *); boot = []; co_pins = [];
+      pending_subs = []; issues = []; states = []; machine_ports = []; fails = 0; cat = "state machines"; attr = []; elses = []; in_sub = false; timed_ops = []; split = None; drain = None; pack_flush = None; pack = None; pinned = []; pin_setup = []; held = None; keep_held = false; skip_loops = []; armed = []; leads = [] (* r3-a *); boot = []; co_pins = []; pneeds = [];
       unpaired = Protodsl.Barrel_model.unpaired_channels inst.process; drain_ins = [];
       ck_peers = ck_peers inst pins; last_port = None }
   in
@@ -5981,6 +5985,7 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
                (port, c.mode land (Pm.idle_lvl lor Pm.idle_drv lor Pm.od), List.filter (fun (k, _) -> k = Pm.x_co) c.ext))
              st.boot;
          cond_init (* r3-de *);
+         pneeds = List.sort compare (List.map (fun (p, (m, x)) -> (p, m, x)) st.pneeds);
        });
   } in
   !on_lowered st r;

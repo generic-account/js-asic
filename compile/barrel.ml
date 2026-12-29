@@ -187,7 +187,7 @@ let fit_problems isa i =
       | Some _ -> [])
       @ (if r.ports > B.ports then [ "ports" ] else [])
       @ (if r.nets > 4 then [ Printf.sprintf "nets %d > 4" r.nets ] else [])
-      @ (if r.ons > 4 then [ Printf.sprintf "~on %d > 4" r.ons ] else [])
+      @ (if r.ons > Js_asic.Barrel.on_entries then [ Printf.sprintf "~on %d > %d" r.ons Js_asic.Barrel.on_entries ] else [])
       @ (if r.watches > 8 then [ Printf.sprintf "condition entries %d > 8" r.watches ] else [])
       @ (if r.lows > 4 then [ Printf.sprintf "condition entries with a counter or a net %d > 4" r.lows ] else [])
       @ (if r.sflags > 8 then [ "soft flags" ] else [])
@@ -248,8 +248,8 @@ let group_fit isa g =
   let po = List.fold_left (fun s i -> s + ports i) 0 g.members in
   let ck = List.fold_left (fun s i -> s + nets i) 0 g.members in
   let probs =
-    (if th > 8 then [ Printf.sprintf "threads %d" th ] else [])
-    @ (match sl with None -> [ "a thread > 8 slots" ] | Some s when s > 8 -> [ Printf.sprintf "slots %d" s ] | _ -> [])
+    (if th > Js_asic.Barrel.threads then [ Printf.sprintf "threads %d" th ] else [])
+    @ (match sl with None -> [ "a thread > 8 slots" ] | Some s when s > (match Chip_pkg.Pkg.current.data_sram with One_port -> 7 | Two_port -> 8) -> [ Printf.sprintf "slots %d" s ] | _ -> [])
     @ (if po > B.ports then [ Printf.sprintf "ports %d" po ] else [])
     @ (if ck > 4 then [ Printf.sprintf "nets %d" ck ] else [])
     (* the condition unit is the chip's *)

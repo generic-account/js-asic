@@ -1,0 +1,128 @@
+(* Chip packages: the one description of the barrel chip's size, shared by
+   the RTL generator (hw/src: barrel.ml, bchip.ml, bhost.ml), the checker
+   (dsl/src/proto.ml's Barrel, barrel_model.ml) and the compiler and image
+   builder (compile/barrel_lower.ml, barrel_image.ml). Plain OCaml, no
+   dependencies.
+
+   The package is chosen once per process by CHIP_PKG (default: [default],
+   today's chip; the RTL, images and jsc output at [default] are those of
+   the chip before packages). The routability study
+   (docs/studies/area-levers.md, docs/studies/packages.md) found the
+   packages below; each is a real, functional chip:
+
+   | package | threads | ports | pin mux | ~on | cond stamps/filters | data SRAM |
+   | default | 8       | 20    | no (port p on pin p) | 4 | 4 / 4 | 2P_1024x16 |
+   | A       | 8       | 10    | yes      | 2   | 0 / 0               | 1P_1024x16 |
+   | A8      | 8       | 8     | yes      | 2   | 0 / 0               | 1P |
+   | B       | 6       | 6     | yes      | 2   | 0 / 0               | 1P |
+   | B8      | 6       | 8     | yes      | 2   | 0 / 0               | 1P |
+   | C       | 4       | 6     | yes      | 2   | 0 / 0               | 1P |
+
+   Pins: always the 20 port pins of the TT top, numbered as the default
+   chip's ports: uio[k] = k (0..7), uo[k] = 8 + k (0..6), ui[k] = 15 + k
+   (0..4) (Bisa.port_of_pin). Without the mux port p is pin p (ports = 20).
+   With the mux (bchip.ml, "Pin mux"), port p reads the pin of its 5-bit
+   input select and each drivable pin (uio, uo) is driven by the port of
+   its output select; the image (Bhost "pinmux") gives both, and the image
+   builder allocates the ports to the pins the threads use.
+
+   Port classes ([classes], one per port) and their features
+   (hw/src/tport.ml's features; bchip.ml [params] starts from the class's
+   default set and applies [feat]'s tokens, "+f" / "-f"). In the mux
+   packages: port 0 the lead (lanes and the hunt; its lanes drive uio 1..3
+   wherever its own pin is), port 1 a uio port (the hunt), the rest uo ports with od and
+   stamp added (a uo port can sit on a uio pin); no line-code table. *)
+
+type cls =
+  | Ui
+  | Uo
+  | Uio
+  | Lead
+
+type sram =
+  | Two_port (* RM_IHPSG13_2P_1024x16: the host on port B, never waits *)
+  | One_port (* RM_IHPSG13_1P_1024x16: the host in cycles no thread uses (bchip.ml, "1P") *)
+
+type t =
+  { name : string
+  ; threads : int (* 1..8; the slot table keeps 8 entries, thread ids 3 bits *)
+  ; ports : int (* timed ports, <= 20 *)
+  ; mux : bool (* the any-pin mux; false: port p on pin p, ports = 20 *)
+  ; classes : cls list (* per port *)
+  ; feat : (cls * string list) list (* feature tokens per class *)
+  ; on_entries : int (* ~on entries per thread, 1..4 *)
+  ; cond_stamps : int (* condition entries with a stamp (of the 4 with a counter) *)
+  ; cond_filters : int (* ... with the N-cycle filter *)
+  ; data_sram : sram
+  }
+
+let pins = 20
+let drive_pins = 15 (* uio[0..7] = 0..7, uo[0..6] = 8..14 *)
+
+let fixed_cls p = if p = 0 then Lead else if p < 8 then Uio else if p < 15 then Uo else Ui
+
+let default =
+  { name = "default"
+  ; threads = 8
+  ; ports = 20
+  ; mux = false
+  ; classes = List.init 20 fixed_cls
+  ; feat = []
+  ; on_entries = 4
+  ; cond_stamps = 4
+  ; cond_filters = 4
+  ; data_sram = Two_port
+  }
+
+let mux_pkg name ~threads ~ports =
+  { name
+  ; threads
+  ; ports
+  ; mux = true
+  ; classes = Lead :: Uio :: List.init (ports - 2) (fun _ -> Uo)
+  ; feat = [ (Lead, [ "-code" ]); (Uio, [ "-code" ]); (Uo, [ "+od"; "+stamp" ]) ]
+  ; on_entries = 2
+  ; cond_stamps = 0
+  ; cond_filters = 0
+  ; data_sram = One_port
+  }
+
+let a = mux_pkg "A" ~threads:8 ~ports:10
+let a8 = mux_pkg "A8" ~threads:8 ~ports:8
+let b = mux_pkg "B" ~threads:6 ~ports:6
+let b8 = mux_pkg "B8" ~threads:6 ~ports:8
+let c = mux_pkg "C" ~threads:4 ~ports:6
+let all = [ default; a; a8; b; b8; c ]
+
+let check p =
+  let bad fmt = Printf.ksprintf (fun s -> invalid_arg ("Chip_pkg " ^ p.name ^ ": " ^ s)) fmt in
+  if p.threads < 1 || p.threads > 8 then bad "threads %d (1..8)" p.threads;
+  if p.ports < 1 || p.ports > pins then bad "ports %d (1..%d)" p.ports pins;
+  if List.length p.classes <> p.ports then bad "%d classes for %d ports" (List.length p.classes) p.ports;
+  if (not p.mux) && p.ports <> pins then bad "without the pin mux every pin has its port (%d)" pins;
+  if (not p.mux) && p.classes <> List.init pins fixed_cls then bad "without the pin mux the classes are the pins'";
+  if p.mux && List.hd p.classes <> Lead then bad "port 0 is the lead";
+  if p.on_entries < 1 || p.on_entries > 4 then bad "on_entries %d (1..4)" p.on_entries;
+  if p.cond_stamps < 0 || p.cond_stamps > 4 || p.cond_filters < 0 || p.cond_filters > 4 then bad "cond stamps / filters 0..4";
+  p
+
+let find n =
+  match List.find_opt (fun p -> String.equal (String.lowercase_ascii p.name) (String.lowercase_ascii n)) all with
+  | Some p -> p
+  | None -> invalid_arg (Printf.sprintf "CHIP_PKG=%s: no such package (%s)" n (String.concat ", " (List.map (fun p -> p.name) all)))
+
+(* the package of this process *)
+let current =
+  check (match Sys.getenv_opt "CHIP_PKG" with None | Some "" -> default | Some n -> find n)
+
+let is_default = current == default || current.name = "default"
+
+(* bits of a port number in the mux selects *)
+let port_bits p = let rec go b = if 1 lsl b >= p.ports + 1 then b else go (b + 1) in go 1
+
+(* one line, for reports *)
+let describe p =
+  Printf.sprintf "%s: %d threads, %d ports%s, ~on %d, cond stamps %d filters %d, data SRAM %s" p.name p.threads p.ports
+    (if p.mux then " (any-pin mux)" else " (port p on pin p)")
+    p.on_entries p.cond_stamps p.cond_filters
+    (match p.data_sram with Two_port -> "2P" | One_port -> "1P (host waits)")

@@ -84,13 +84,16 @@ let pins t ~cs ~sclk ~mosi =
   t.host_ui <- b (not cs) 7 lor b sclk 5 lor b mosi 6
 ;;
 
-(* one SPI frame (mode 0, 2 cycles per half bit); the bytes read back *)
+(* one SPI frame (mode 0, 2 cycles per half bit); the bytes read back.
+   A 1P package's host waits Bhost.host_gap cycles after each byte (0 at
+   the default package) *)
 let transfer t bits =
   pins t ~cs:true ~sclk:false ~mosi:false;
   run t 2;
   let byte = ref 0 in
   let got = ref [] in
   List.iteri bits ~f:(fun n bit ->
+    if n > 0 && n % 8 = 0 then run t Js_asic.Bhost.host_gap;
     pins t ~cs:true ~sclk:false ~mosi:bit;
     run t 2;
     pins t ~cs:true ~sclk:true ~mosi:bit;
