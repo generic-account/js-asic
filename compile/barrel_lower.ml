@@ -4400,7 +4400,12 @@ and item1 st fr ~sending (n : node) =
             lx_ack_end := true
         | None ->
         (* /lx-data *)
-        items st fr ~sending:true l)
+        items st fr ~sending:true l;
+        (* r4-tvfix (TV bug O): the bits we sent were TX items, which end
+           the repeating RX item (tport: a queued item takes over from a
+           rep word): the next read queues its own (can's ACK delimiter
+           after the ACK) *)
+        fr.rxn <- None)
       else (
         fr.oe <- false;
         (* release and read: OUT noe cap, then IN *)
@@ -4945,9 +4950,9 @@ let soft_pulses_tx ?src ?(check = None) st _fr ~(pin : pin) ~zero ~one =
   let key = key ^ string_of_int src ^ string_of_int tr ^ (match check with Some (l, _) -> Printf.sprintf " check%d" l | None -> "") ^ Printf.sprintf " u%d" u in
   (* readback (monitored, arbitration): the pin's level after the symbol is
      queued, compared with the bit sent (not at a defined time: open item) *)
-  let readback : B.op list =
+  let readback bit : B.op list =
     match check with
-    | Some (l, _) -> [ Rdp { rd = tr; p = pn }; Alu { f = CMP; rd = 0; ra = tr; b = R src; aux = 0 }; B { cc = NZ; target = l } ]
+    | Some (l, _) -> [ Rdp { rd = tr; p = pn }; Alu { f = CMP; rd = 0; ra = tr; b = I bit; aux = 0 }; B { cc = NZ; target = l } ]
     | None -> []
   in
   (* a segment item per segment: LDI its length, OUT seg (level, driven) *)
@@ -4956,7 +4961,8 @@ let soft_pulses_tx ?src ?(check = None) st _fr ~(pin : pin) ~zero ~one =
     if n > Rm.phase_max then issue st "a pulse segment over %d counts of its port's tick" Rm.phase_max;
     [ Ldi { rd = tr; imm = n land 0xFFF }; Out { p = pn; r = tr; n = N 1; f = { B.no_flags with seg = true; tx = lv <> Released; keep = lv = High }; msb = false } ]
   in
-  let sym l = List.concat_map seg l @ readback in
+  (* the bit sent is the symbol's (src is the word after its SHR) *)
+  let sym bit l = List.concat_map seg l @ readback bit in
   match List.find_opt (fun s -> s.s_key = key) st.softs with
   | Some s -> s
   | None ->
@@ -4971,10 +4977,10 @@ let soft_pulses_tx ?src ?(check = None) st _fr ~(pin : pin) ~zero ~one =
         place st top;
         alu st SHR src src (I 1);
         emit st (B { cc = NC; target = z });
-        List.iter (emit st) (sym one);
+        List.iter (emit st) (sym 1 one);
         emit st (Jmp { target = nx });
         place st z;
-        List.iter (emit st) (sym zero);
+        List.iter (emit st) (sym 0 zero);
         place st nx;
         emit st (Bi { kind = Bne; ra = src; imm = 1; target = top });
         emit st Ret;
@@ -4984,7 +4990,7 @@ let soft_pulses_tx ?src ?(check = None) st _fr ~(pin : pin) ~zero ~one =
       st.pending_subs <- st.pending_subs @ [ gen ];
       let worst = if List.length zero >= List.length one then zero else one in
       let bit : B.op list =
-        ((B.Alu { f = SHR; rd = src; ra = src; b = I 1; aux = 0 } :: B.B { cc = NC; target = 0 } :: sym worst) @ [ Jmp { target = 0 }; Bi { kind = Bne; ra = src; imm = 1; target = 0 } ])
+        ((B.Alu { f = SHR; rd = src; ra = src; b = I 1; aux = 0 } :: B.B { cc = NC; target = 0 } :: sym 0 worst) @ [ Jmp { target = 0 }; Bi { kind = Bne; ra = src; imm = 1; target = 0 } ])
       in
       let s = { s_key = key; s_label = l; s_regs = [ src; tr ]; s_bit = bit; s_flush = []; s_cnt = None; s_kind = Ev_drv } in
       st.softs <- s :: st.softs;

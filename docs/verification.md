@@ -792,11 +792,33 @@ N. cec/cec_device (barrel_lower soft_pulses_tx, the monitored /
    (ISA 7 steps, IR 17)": initiator 0xF (v380.7 = 1111...), the ISA
    FAILs (565 PABORT; FAIL) after the first bit, the DSL sends all 4.
    Fix: compare with the bit (SETC before the SHR's carry is lost).
+   **Fixed** (r4-tvfix): each symbol's readback compares with its own
+   bit (`CMP tr, #0` / `#1`, the peephole's BNEI); test_barrel "cec:
+   the pulse readbacks compare with the bit sent". TV still refutes
+   cec, now on N2.
+N2. **Compiler, open** (r4-tvfix), cec/cec_device: an arbitration on a
+   pulse line is lowered as a monitored check: a 1 sent and a 0 read
+   runs Fail 0, where the DSL makes it a loss (won := 0, the rest of
+   the frame a receive; proto.mli). TV: "cut t0.m0.s1 @288: steps
+   differ at step 5", v380.7 = 0x8000 (initiator bit 1), smp@4 = 0: the
+   ISA stops after the bit, the IR goes on. A 0 sent and a 1 read in
+   the region also runs Fail 0, not the enclosing monitored's else_.
+   Needs a lost handler for software pulse lines (the frame from the
+   lost bit on through soft_pulses_rx, the field's bits sent so far
+   kept). TV_XFAIL.
 O. probe_and_can/can_node, a received frame's ACK: 187/190 `OUT p15,
    r0, 1 tx msb` (the ACK, no keep) then 191 `IN r0, p15, 1 msb` (the
    ACK delimiter) with no RX item queued: "cut t0.m0.s3 @71: the ISA
    blocks for ever: 191 IN ... no result will come (no keep word
    queued)" on every frame that reaches the ACK.
+   **Fixed** (r4-tvfix): a receive's by_receiver bits are TX items,
+   which end the repeating RX item, so the read after them queues its
+   own (`OUT p15, r0, 1 keep rep` before the delimiter's IN; can_fd's
+   ACK delimiter after `by_receiver [ field ack_tail ]` the same);
+   test_barrel "no IN right after a TX item". TV (r4-tvfix, local, 600 s,
+   deadline 420): STUB, no refutation (the paths it reached PROVED,
+   20820 + 6, 268 s; IR forks and ISA heap bound at t0.m0.s2/s3); out
+   of TV_XFAIL.
 
 Gaps (TV claims nothing there): an ISA path with no IR partner is not
 reported; a software hunt is summarised from its shape (acc init 0
