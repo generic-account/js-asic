@@ -163,7 +163,55 @@ be refuted. This "teeth" check shows the claims aren't vacuous.
 | uart/receiver | each 11 bits read give one rx_data word: 0@byte if parity and stop are good, 1@1 on parity error, 1@2 on framing error (framing first); never drives | 2 characters, all 2^22 waveforms | 9 / 9 / 0.03 s |
 | spi_pair/spi_target | no bit before CS falls. Command byte: MISO released. Write: one (cmd, byte) word per whole data byte, none for a partial byte, MISO released. Read: one host word per data byte begun (at most one ahead), driven MSB first, 0s on underrun; no writes | 3 messages, CS rises at any timed point | 79 / 163 / 0.09 s |
 | spi_ctrl/spi_controller | CS low before the first bit and high after the last; 8 bits MSB first = the popped word; the pushed word = MISO's byte | the transaction | 1 / 0 / <0.01 s |
-| i2c_pair/i2c_node read_register | Done: exactly S, dev+W, A, reg, A, Sr, dev+R, A, 8 bits released, NACK, P, with all ACKs low and `value` = the bits read. Nack: the last byte's ACK read high, then STOP. Arbitration_lost: a released bit read low, a monitored mismatch, SDA low before Sr, or SDA stuck at STOP. Bus_busy: nothing on the bus. Stretch_timeout: SCL held low. Target role entered only after a loss in an address byte. Always: whole 9-bit transfers, and **never pull SDA low after losing within a byte** | the transaction; the target role up to its first state | 18 / 23 / 0.4 s |
+| i2c_pair/i2c_node read_register | Done: exactly S, dev+W, A, reg, A, Sr, dev+R, A, 8 bits released, NACK, P, with all ACKs low and `value` = the bits read. Nack: the last byte's ACK read high, then STOP. Arbitration_lost: a released bit read low, a monitored mismatch, SDA low before Sr, or SDA stuck at STOP. Bus_busy: nothing on the bus. Stretch_timeout: SCL held low. Target role entered only after a loss in an address byte. Always: whole 9-bit transfers, and **never pull SDA low after losing within a byte** | the transaction; the target role up to its first state | 18 / 26 / 0.1 s |
+| i2c_pair/i2c_node target (UM10204 rev 7) | No bit before a START. The address byte read with SDA released (3.1.10); the ACK slot pulled low iff the address is `my_addr` (3.1.6); another address: nothing more until a START. Write (R/W 0): the register byte and each data byte ACKed low, each data byte to the host as (register + k, byte). Read (R/W 1): each byte a host word (0 on underrun), driven MSB first (a 1 released), the 9th clock released and the controller's ACK read; its NACK ends the read. START / STOP (3.1.4) at any timed point. The register pointer is the device's convention, not UM10204's. No controller-side register *write* transaction exists in dsl/examples/i2c.ml (only `read_register`); writes are covered from the target side | 2 host words; START / STOP at any timed point | 198 / 588 / 0.2 s |
+| probe_and_can/can_node, receiver (ISO 11898-1:2015) | The bus carries F's encoding (SOF, ID, RTR, IDE, r0, DLC, data, CRC-15 0x4599 over SOF..data, stuffing after 5 equal bits SOF..CRC (10.5), CRC del, ACK, ACK del, EOF 7 recessive), from the standard, not from the program. No flip: F delivered once (the compared fields), then intermission; the ACK slot driven dominant and no other bit (10.4.2.7). Any one bit flipped: nothing but F is ever delivered; no delivery => an error flag follows (error detection, 10.9); never a dominant bit outside the ACK slot | one base data frame (ID 07F, DLC 1, data 00); every single bit flip or none, each run with all inputs fixed (57 runs) | 58 / 0 / 0.3 s |
+| probe_and_can/can_node, receiver, extended | as above for an extended remote frame (SRR, IDE, 18-bit ID, r1 r0, RTR 1: no data) | ID 400 / 3FFFF, DLC 2, RTR; every flip or none (71 runs) | 72 / 0 / 0.3 s |
+| probe_and_can/can_node, transmitter | One host frame taken. Alone on the bus (rx = the wired-AND of what we drive and recessive), no flip, ACK dominant: the wire SOF..EOF is F's encoding with stuffing (incl. a stuff bit in the CRC), all driven but the ACK slot; pending cleared. ACK recessive: an ACK error flag (10.9.6). Any flipped bit outside the ACK slot: an error flag (bit monitoring 10.9.2, also a dominant bit read recessive in the arbitration field; a recessive read dominant there is a loss, then a stuff error). A loss in the arbitration field (recessive sent, dominant read): no dominant bit after it | one base data frame; ACK either way x every single flip or none (114 runs) | 114 / 0 / 0.4 s |
+| probe_and_can/can_node, transmitter, extended DLC 9 | as above; DLC 9 sends 8 data bytes (10.4.2.4: DLC 9..15 = 8 in a classical frame) | ID 155 / 0F0F0, DLC 9; 276 runs | 276 / 0 / 1.6 s |
+| probe_and_can/can_node, arbitration | We send ID 123, another node ID 122 (bus: the wired-AND): we lose at the first bit where we send recessive and read dominant (in the arbitration field); up to it our frame, driven; after it no dominant bit but the ACK slot (now a receiver, the winner's CRC good); the winner's frame delivered; our frame still pending | one pair of frames | 1 / 0 / 0.2 s |
+| onewire/onewire_master command (Maxim AN126, AN27; DS18B20, DS2431) | Reset (AN126 "Reset"): dq sampled high, driven low, released, the presence sample; Bus_short iff dq low before the reset or after the presence pulse; No_presence iff no presence pulse; no slot after a failed reset. Done: the ROM command byte (CC Skip, 55 Match, 3C Overdrive Skip, 69 Overdrive Match) LSB first, driven; Match: the 64-bit ROM id LSB first; [writes] host bytes LSB first (0s on underrun); [reads] read slots undriven, their bytes to the host LSB first (crc_last: all but the last, and crc_ok = (AN27 CRC-8, reflected 0x8C, of the bytes = the last byte)); pullup: after the write slots the bus is seen high, spu on, then off, before the read slots (DS18B20 strong pullup); pullup 0: spu never driven. The speed (standard / overdrive) and slot shapes are line timing (3b), not claimed | writes <= 1, reads <= 2; every ROM command, crc_last, pullup; standard speed at the start | 123 / 844 / 0.6 s |
+| onewire/onewire_master search_first (AN187) | Reset as above; F0 (EC with alarm) LSB first, driven; per id bit: two read slots undriven; both 1 => No_devices and nothing more; else the direction written: the bit where they differ, 0 at a discrepancy (first pass: LastDiscrepancy 0). `search_next` (LastDiscrepancy, the previous id) and the id's CRC-8 / family-code check at the end are not claimed | the command and the first 4 of 64 id bits; either speed | 67 / 255 / 0.2 s |
+| qspi/flash_reader fast_read_quad (JESD216 1-1-4; W25Q128JV 6Bh) | length 0: Bad_length, nothing on the bus. Done: CS# low before the first clock, high after the last; 6Bh then the 24-bit address MSB first, driven on IO0; [dummy] clocks with IO0 undriven; IO2 (WP#) high from before CS# falls until after the address, released before the data; [length] bytes read (8 slots each, undriven), each pushed MSB first | length <= 2, dummy <= 8 | 19 / 37 / 0.2 s |
+| qspi/flash_reader wait_ready (W25Q128JV 05h) | CS# frames it; 05h MSB first, driven; whole status bytes, undriven; done: the last status has WIP (bit 0) = 0 and the ones before 1; Busy_timeout: max(1, max_polls) bytes, all WIP | max_polls <= 2 | 4 / 4 / 0.1 s |
+| dmx512/transmitter (ANSI E1.11-2008) | The RS-485 driver enabled first. Length > 512: refused (Bad_length), nothing sent. Else: at most 512 slots; BREAK (low) then MAB (high), then the slots; START code + [length] slots, each 11 bits: 0, data LSB first, 1, 1, driven, = the host's bytes in order (0s on underrun; the program waits for the whole packet first, which Irsem does not track). BREAK / MAB / break-to-break times are Table 6 timing (3b) | one packet; length <= 2 or > 512 | 15 / 29 / 0.2 s |
+| dmx512/receiver (ANSI E1.11-2008) | Never drives. Host words, in order: a MAB shorter than the minimum => Short_mab; the START code other than `start_code` => Other_code(code); slot k of the packet in [first_slot, first_slot + footprint) => its byte, LSB first; a stop bit read 0 => Framing_error(slots so far); a BREAK or the 1 s timeout at any timed point (the tail may then be missing). Slot 512's report and Packet at the next BREAK are past the bound | a packet to its 2nd slot; BREAK / timeout at any timed point; first_slot, footprint <= 512 | 201 / 104 / 0.2 s |
+
+Times of the new rows are the process's CPU seconds for the claim and
+its teeth run, start-up included (the report's column is wall time,
+3-5x more on the loaded machine of this run). The whole layer (34
+obligations with the teeth) took 2.5 s of CPU, 9.6 s wall.
+
+Bounds beyond "n messages": a subject may cut a run-time count or width
+by a condition on a var or param (`restrict`, e.g. DLC, writes, length;
+an SMT check per fork drops the other side), fix vars at the start
+(`start`), end paths at given states (`stop_states`, `stop_at`), and
+model the environment: `env` (conditions on the tokens so far, assumed
+and used to prune) and, for CAN, `bus` / `inputs`: an rx slot's value
+from its index and what we drive (a wired-AND with the other nodes'
+bits), run once per `variant` (each bit flip). With fixed inputs a run
+has no forks, which is how a stuffed frame (a fork per bit when
+symbolic) stays small. The CAN rows are therefore checks of the frames
+named in the bound against every single-bit error, not proofs over all
+frames: a symbolic 11-bit ID alone gives thousands of stuffing paths.
+
+Not claimed for CAN: error flags' content and delimiters, overload
+frames, the error counters and fault confinement (error passive, bus
+off, recovery), intermission and suspend timing, two-or-more-bit
+errors, remote/data frames with symbolic content, CAN FD
+(dsl/fanout/can_fd.ml). Resynchronisation and the sample point are line
+lemmas (3b).
+
+SPI modes: at the slot level a mode is only the bit order, framing and
+word size, which spi_target, spi_ctrl and the qspi rows claim. The
+clock phase and polarity (CPOL/CPHA) are a line-timing fact (3b): every
+SPI program here is mode 0 (CPOL 0, sample on the rise):
+`Timing.clocked_by ~sample:Rise sck` (dsl/examples/spi.ml), `Timing.clocked
+~sample:Rise ~t_low:(cycles 10) ~t_high:(cycles 10) sck`
+(verif/protocols/spi_ctrl.ml) and `Timing.clocked ~sample:Rise sck
+~t_low:t_half ~t_high:t_half` (dsl/fanout/qspi.ml). No board has a mode
+1-3 SPI program (only dsl/interp tests do), so those modes have no
+subject.
 
 Depth: `JS_FRAMES_DEPTH=n` gives n messages per path (the default is 2,
 which is what `make prove` runs).
@@ -250,7 +298,35 @@ IR semantics (Irsem, where the DSL leaves room):
 - One run of steps sees a pin once: between two timed events, all
   samples of one pin are one value.
 - A stream underrun sends 0s, as the host-FIFO rule says.
+- After a lost arbitration the rest of the frame is a receive: its
+  fields, crc, stuffing checks and by_receiver slots are a receiver's
+  (Proto.arbitration; Irsem forks on the loss at the arbitration's end).
+  Inside a monitored arbitration, a 0 sent and a 1 read is a bit error
+  (the interpreter's `checked`); a 1 sent and a 0 read is the loss.
 - ~on cuts happen at timed events only: slots, waits, holds, pops.
+- Pulse lines (`Pulses` timing; ws2812, dshot, onewire, cec, sent): a
+  bit is its segments. Driving bit b emits segments of b's lengths
+  (cycles, ite(b, t1, t0)); on the ISA side OUT seg (tx: driven at its
+  level, keep = high) with its length in port ticks, compared after
+  `Barrel_model.in_ticks` of the line's tick. A released segment (no
+  tx) is timing: not compared, and it does not start a new run. A read
+  bit is its first segment (when we initiate) then a slot whose rx is
+  the bit. In the spec layer a pulse bit stays one slot.
+- NRZI (usb_ls, dshot_bidir): the level grid goes on across items of
+  one line in one run; a fresh receive starts from the rx pin's sample,
+  a fresh send from idle. Receives decode levels, they do not encode.
+- `wait ~elapsed:v`: v := the time since the wait began, `time@run`
+  (one symbol per run, TIME reads it on the ISA side), clamped to v's
+  width (all ones past it). Time is 16 bits and wraps at 2^16 cycles.
+- Streams with ~until / ~count (dali, eth_rx, hdlc_receiver): per word,
+  first the condition (a wait outcome, the same key as the ISA's WAIT
+  on the port's rxv source with the condition as its second source):
+  fired ends the stream and sets the count; else a word is read and
+  pushed while count < max (the count saturates). ~into is still a
+  stub.
+- Run-time field widths (~bits:v) fork per value of v (1..16); skips
+  and streams of a run-time count are counted loops (zero test per
+  pass).
 
 - A stream without ~else_ that the lowering sends with OUTC (a plain
   word of at most 16 bits) waits for its word: TV's IR side takes the
@@ -306,11 +382,44 @@ ISA port model (isa_exec.ml; versions in docs/flow.md's interface table):
   entry's condition plus a value TV does not know (its stamp / count).
   SFLG writes a soft flag that a later source reads. The cert's entries
   are checked against the IR's prescan, not against the RTL.
+- Tx pin levels: a line's tx pin is at its idle at a transaction entry
+  and after a frame; a DRV to the level the pin is known to have is
+  dropped, on both sides (jtag's run_test with 0 clocks drives TMS to
+  its idle). At the other cuts the known levels are a fixpoint over the
+  IR paths into the cut (start: every tx pin at idle; a level stays
+  while every IR path into the cut ends with it); handler targets know
+  none. A pin the ISA program only ever DRVs to its line's idle is at
+  idle at every cut (between items the port drives idle): jtag's TDI.
+- A lanes port (mode bit 15, qspi's data phase): IN raw returns the
+  reads MSB first in the low bits (Bisa: "lanes shift MSB first into the
+  low nibbles"); the lane split of the slots is not modelled (a
+  4-lane read is its bits in order on one line).
+- A repeating hunt word (OUT keep rep on a hunting port, eth_rx): the
+  Hunt step stands for the pattern; the words after it are made when an
+  IN needs them, as an armed receive's.
+- Loop-head cuts (the certificate's `loop` lines, written through
+  Barrel_lower.on_loop): at a run-time skip or stream loop the IR's loop
+  state (frame state, passes left) is generalised to fresh symbols, and
+  the ISA's registers / page words are related to them by candidates
+  (zero-extended, MSB-aligned, a flag of the count) kept by a
+  model-based Houdini: a relation stays only if every path into the cut
+  re-establishes it. Constants of the IR loop state are found the same
+  way. A loop cut is then an inductive invariant like a state cut.
+- Path merging: ISA paths that reach the same pc with the same event
+  shape (same steps, slots and port queue shape) are merged into one,
+  values as ite on the branch condition (`JS_TV_MERGE=0` turns it off).
+  Sound: the merged path stands for both; only the solver work changes.
 - Line physics, applied to both sides of every TV pair: a line whose tx
   and rx are the same pin reads its own level when push-pull, and low
   when it pulls low open-drain (wired-AND).
-- TIME, the cond stamps and counts are values TV does not know (fresh
-  per use); LDX reads the certificate's table (an index past it reads
+- TIME is `time@run` (the run's time, the IR's elapsed source); the
+  cond stamps and counts are values TV does not know (fresh per use).
+  OUT / IN of a run-time bit count fork over 1..16 (the field's width).
+  STX of a constant index writes the table word; a run-time index is
+  unsupported (the lowering emits none). WAIT with a port's rxv source
+  (Bisa.decode_src S_rxv) and no second source is no event (the IN
+  after it takes the word); with a condition second, falling through
+  is "not fired", the target "fired" (a stream ~until). LDX reads the certificate's table (an index past it reads
   the last word, as the mux it lowers does).
 
 Spec layer:
@@ -337,9 +446,9 @@ prove` listed the two i2c nodes in `TV_XFAIL` until round 4 (now empty; uart/rec
 not failing the gate; tv prints XPASS when one proves, and the entry
 should then go).
 
-Layer 3a (frames): all five subjects PROVED with their teeth checks
-(i2c's register byte is an `arbitration` now, so old bug 4's claim
-holds); the advisory false-start claim is still refuted.
+Layer 3a (frames): all 17 subjects PROVED with their teeth checks
+(34 obligations; i2c's register byte is an `arbitration` now, so old
+bug 4's claim holds); the advisory false-start claim is still refuted.
 
 Layer 1 (`make formal-isa`, barrel variant C, SBY k-induction depth 6,
 smtbmc bitwuzla; GCE c2d-standard-16, 8 tasks per machine; r4-hwformal
@@ -425,6 +534,34 @@ B. **Compiler** (barrel_lower ~3940, the lost-arbitration handler "the
    round 4 (barrel_lower arb_split): a two-word region's words are both
    keep words, an IN takes the first's readback and re-arms the ~on to a
    second handler that reads from the second word on; PROVED.
+E. **Compiler** (round 4; barrel_lower crc_feed under `chars`),
+   modbus/master: every byte goes into the CRC twice (two identical
+   `CRC r0, r1, 8 lsb, poly0` per byte: @55/56, 61/62, 72/73, 90/91,
+   98/99, ...), and the result is BREV'd before it is sent. TV: "cut t0
+   @0: values differ", request address 00, function F2 (host[315]#0/#1),
+   8N2 (param#309 = 1): the DSL (and Modbus over serial line 6.2.2)
+   sends CRC 0x3580 (80 35 on the wire); the ISA sends 0x2383 (83 23).
+   Replaying the ops through Bisa_sem: one CRC op per byte gives 0x3580;
+   two give 0xC1C4, BREV'd 0x2383. No e2e test covers modbus. Two
+   faults: the BREV (the r4-usbfs fix 7b9ca6d removes it: with it TV
+   still refutes, request 00 B5: the ISA sends CRC 0x03B7, two feeds,
+   the DSL 0x07C0, one) and the double feed, still open. Fix: feed each
+   character's data once (the chars path and the field path both call
+   crc_feed).
+F. **Compiler, likely** (round 4), ethernet/eth_rx: the ~until stream
+   (`stream rx_bytes ~until:carrier_lost`) is lowered 2 bytes a pass (`IN
+   r3, p15, 16; PUSH2`; the WAIT on rxv / carrier_lost per 16 bits). The
+   DSL tests ~until after every byte. For a frame of odd length the last
+   byte's word never completes, carrier_lost fires, and the ISA delivers
+   one byte fewer (and the FCS misses it). TV: "cut t0.loop4 @9: steps
+   differ at step 2": the ISA pushes 2 bytes a pass, the IR 1. This is
+   also a TV limit: a loop cut pairs one IR pass with one ISA pass. Not
+   confirmed by e2e.
+G. **Compiler** (the r4-usbfs class: an LSB-first CRC lowered with a
+   BREV), ethernet/eth_tx: TV "cut t0.m0.s1 @28: values differ" (the
+   FCS). With 7b9ca6d applied (barrel_lower: the reflected domain, no
+   BREV) eth_tx is PROVED (13 cuts, 49 + 45 paths), so the refutation is
+   that bug; it stays in TV_XFAIL until 7b9ca6d lands.
 C. **Compiler, timing** (a deviation TV assumes away): a stream without
    ~else_ lowered to OUTC waits for its host word where the DSL's rule
    says an underrun sends 0s; streams lowered to POP? send 0s. On a
@@ -472,6 +609,92 @@ reads the data SRAM and drops the word (allowed: an extra read has no
 effect).
 
 ### All boards (TV coverage survey)
+
+Round-4 survey (r4-tv, `JS_TV_MAX_PATHS=2000`, 600 s each, 14 at a time
+on a 16-vCPU GCE n2 VM; 47 certificates, every board jsc compiles):
+**29 PROVED, 5 REFUTED (all compiler bugs: B2, E, F, G), 11 timeouts,
+2 without a verdict**; no STUB is left (every IR and ISA construct the
+boards use is modelled, `stream ~into` and STX of a run-time index
+excepted, which no board uses). Round 3 on the same boards: 16 PROVED,
+3 REFUTED, 23 STUB, 6 timeouts. `make prove` now runs TV over all
+of them (verif/tvgate.sh, TV_TIMEOUT per instance; the five refutations
+are TV_XFAIL; STUB and timeout are reported, not failing). Cut and path
+counts per instance are in tv's own line (`tv CERTS board.instance`);
+the jtag proof is the largest: 14 cuts, 731 + 411 paths, 37k SMT
+queries (75 s on the VM).
+
+| board | instance | result | time |
+|---|---|---|---|
+| biss | encoder_master | timeout (600 s) | >600 s |
+| can_fd | can_fd_node | timeout (600 s) | >600 s |
+| cec | cec_device | timeout (600 s) | >600 s |
+| dali | monitor | timeout (600 s) | >600 s |
+| dmx512 | transmitter | PROVED | 0.1 s |
+| dshot | esc_driver#1 | PROVED | 0.2 s |
+| dshot | esc_driver#2 | PROVED | 0.2 s |
+| dshot | esc_driver#3 | PROVED | 0.2 s |
+| dshot | esc_driver#4 | PROVED | 0.2 s |
+| dshot_bidir | esc_driver_bidir#1 | PROVED | 8.4 s |
+| dshot_bidir | esc_driver_bidir#2 | PROVED | 8.4 s |
+| dshot_bidir | esc_driver_bidir#3 | PROVED | 8.6 s |
+| dshot_bidir | esc_driver_bidir#4 | PROVED | 8.6 s |
+| ethernet | eth_rx | REFUTED: bug F (2 bytes a pass, the DSL tests ~until per byte) | 0.2 s |
+| ethernet | eth_tx | REFUTED: bug G (LSB-first FCS BREV'd; PROVED with r4-usbfs 7b9ca6d) | 0.2 s |
+| hdlc | hdlc_receiver | timeout (600 s) | >600 s |
+| hdlc | hdlc_transmitter | no verdict (the process ended without a report at 341 s: out of memory?) | 341.2 s |
+| i2c_pair | i2c_node#1 | REFUTED: bug B2 (loss in the last arbitration word: 27 slots vs 26) | 0.7 s |
+| i2c_pair | i2c_node#2 | REFUTED: bug B2 | 0.8 s |
+| i2s_master | audio_clocks | PROVED | 0.1 s |
+| i2s_master | audio_rx | PROVED | 0.1 s |
+| i2s_master | audio_tx | PROVED | 0.1 s |
+| i2s_slave | audio_rx | PROVED | 0.1 s |
+| i2s_slave | audio_tx | PROVED | 0.1 s |
+| ir_nec | ir_rx | timeout (600 s) | >600 s |
+| ir_nec | ir_tx | timeout (600 s) | >600 s |
+| jtag | jtag_host | PROVED | 75.4 s |
+| lin | lin_node | timeout (600 s) | >600 s |
+| mdio | mdio_controller | PROVED | 0.3 s |
+| modbus | master | REFUTED: bug E (CRC fed twice per byte, and BREV'd) | 0.6 s |
+| onewire | onewire_master | timeout (600 s) | >600 s |
+| probe_and_can | can_node | timeout (600 s) | >600 s |
+| probe_and_can | swd_host | PROVED | 0.4 s |
+| ps2 | keyboard_device | PROVED | 0.2 s |
+| qspi | flash_reader | PROVED | 0.1 s |
+| sd | sd_host | timeout (600 s) | >600 s |
+| sent | sent_transmitter | PROVED | 0.3 s |
+| spi_pair | spi_target#1 | PROVED | 0.1 s |
+| spi_pair | spi_target#2 | PROVED | 0.1 s |
+| uart | receiver | PROVED | 0.1 s |
+| uart | transmitter | PROVED | 0.1 s |
+| uart_proxy | glitcher | PROVED | 0.1 s |
+| uart_proxy | receiver | PROVED | 0.1 s |
+| usb_ls | usb_device | no verdict (ended without a report at 520 s: out of memory?) | 519.5 s |
+| wiegand | wiegand_reader | PROVED | 0.4 s |
+| ws2812 | strip#1 | PROVED | 0.2 s |
+| ws2812 | strip#2 | PROVED | 0.2 s |
+
+What turned the stubs and timeouts into proofs: pulse lines and OUT seg
+(dshot, dshot_bidir, ws2812), NRZI fixed in Irsem (dshot_bidir), loop
+cuts with the ISA stopping at loop heads (qspi, sent, jtag, dmx512),
+lanes ports' raw IN (qspi), the tx pin level fixpoint (jtag), wait
+~elapsed (wiegand), the CRC state's reflected relation at loop heads
+(eth_tx with 7b9ca6d). The timeouts (biss, can_fd, cec, dali,
+hdlc_receiver, ir_rx, ir_tx, lin, onewire, can_node, sd) print nothing
+before the cuts log even at `JS_TV_MAX_PATHS=300`: the time goes into the
+IR side (Irsem's exploration and the IR fixpoints, which the path bound
+does not limit); the next step is a bound and loop cuts there.
+
+Mutants (`tv -mutants`, the new features): qspi 33 / 36, sent 127 /
+146, wiegand 43 / 54 refuted; dshot#1 timed out at 900 s with the
+survivors listed so far, dshot_bidir and ws2812 timed out. The survivors
+are equivalent or outside TV's claim: `MOV rX, rX` (the mutator's
+no-op), PCFG timing constants (LDI / CMP / SEL / SHR / SUB of a
+half-period: timing is the barrel checker's), the register of a
+released OUT with no tx (`last`, its value unused), the width of a raw
+IN on a lanes port (raw is q whatever n), `SHR r0, r0, #1 -> #0` (the
+bit loop never ends: STUB, not refuted). Open: wiegand `CMP r0, #0 ->
+#1; BNZ -> BZ` at 3-4 and 14-15 survive, not looked at.
+
 
 Round-3 re-survey (tv-fix, `JS_TV_MAX_PATHS=2000 verif/tvall.sh CERTS 60
 6`, 48 certificates): 16 PROVED, 3 REFUTED (i2c_node#1/#2 bug B,
@@ -559,7 +782,8 @@ popped in pieces (one step, i2s audio_tx PROVED), lines sharing a port
 
 Left:
 
-- **Path explosion.** A loop over a run-time count (a stream of
+- **Path explosion** (partly fixed: loop-head cuts and merging, above).
+  A loop over a run-time count (a stream of
   `~words:n`, a CRC'd byte loop, a stuffed frame) forks per iteration on
   both sides; TV unrolls it until the path bound (`JS_TV_MAX_PATHS`,
   default 20000; the survey uses 2000) and the paths past it are
@@ -573,12 +797,16 @@ Left:
 
 ## Stubs: what is not modelled yet
 
-- IR: pulse lines (and the ISA's OUT seg), `wait ~elapsed`, streams with
-  ~until / ~count / ~into, run-time field widths and skips, a stream's
-  run-time word count (bounded, not stubbed).
-- ISA: OUT of a run-time bit count, STX, WAIT on a port's rxv source
-  (32-51; only the IR's ~until streams use it), PSTAT's timing bits
-  (fixed at the contract's values).
+- Modelled in round 4 (above): pulse lines and OUT seg, `wait
+  ~elapsed`, streams with ~until / ~count, run-time field widths, skips
+  and word counts, OUT / IN of a run-time count, STX (constant index),
+  WAIT on a port's rxv source.
+- IR: streams with ~into.
+- ISA: STX with a run-time index, PSTAT's timing bits (fixed at the
+  contract's values).
+- A mutant that never terminates (ws2812 `SHR r0, r0, #1 -> #0`: the bit
+  loop never ends) is STUB (bounded paths), not refuted: TV checks
+  paths that reach a cut; it is not a termination proof.
 - A path that uses any of these reports STUB with the list. The rest of
   the instance is still checked.
 - TV ~on cuts: TV cuts at handler addresses, but on the IR side ~on
@@ -589,16 +817,21 @@ Left:
   and ~on fire promptness is not checked (soundness only). The other
   chip blocks (tports, bchan, cond, sched) are free inputs there; their
   own formal/*.sby and the chip miter (verif/e2e_hw) cover them.
-- CAN: no frame monitor yet (follow-up).
+- CAN: frame monitors check named frames against every single-bit
+  error (the bound column), not all frames: symbolic stuffing forks per
+  bit. A summary of a stuffed region (its run state as a loop
+  invariant) would lift this.
 
 ## How to add a protocol monitor
 
 1. Write the program (dsl/examples, dsl/fanout, or verif/protocols for a
    board only the proofs use; verif/protocols/verif_boards.ml lists
    those).
-2. Add a subject to `Frames.subjects`: board, instance, transaction, the
-   bound in words, fuel, whether ~on cuts are explored, and after how
-   many host words a path ends at a state entry.
+2. Add a subject to `Frames.subjects` (`Frame_kit.subject`): board,
+   instance, transaction, the bound in words, fuel, whether ~on cuts are
+   explored, and after how many host words a path ends at a state entry;
+   optionally `stop_states` / `stop_at`, `restrict` (a run-time count's
+   bound), `start`, `env`, `bus` / `inputs` / `variants` (see 3a).
 3. Write the monitor in frames.ml from the standard, not from the DSL
    program. It is a function `path -> (claim name, 1-bit term) list`
    over `Frame_kit` tokens: `bits_of line`, `pops ch`, `pushes ch`,

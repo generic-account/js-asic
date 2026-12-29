@@ -100,8 +100,9 @@ let set_port st p x = { st with ports = IM.add p x st.ports }
 let setr st rd v = let r = Array.copy st.r in r.(rd) <- v; { st with r }
 
 let emit (st : st) e : st =
+  let adv = E.advances st.evs e in
   let st = { st with evs = e :: st.evs } in
-  if E.timed e then { st with run = st.run + 1; samples = SM.empty } else st
+  if adv then { st with run = st.run + 1; samples = SM.empty } else st
 
 let input st stream width =
   let k = Option.value ~default:0 (SM.find_opt stream st.pos) in
@@ -200,6 +201,21 @@ let with_fire (st : st) ps (k : st -> (st, 'f) Either.t list) : (st, 'f) Either.
 
 let count st = function B.N n -> n | Nr r -> (match S.to_int st.r.(r) with Some n -> Js_asic.Bisa_sem.count_of_reg n | None -> unsup "a run-time bit count (r%d)" r)
 
+(* a bit count: constant, or (nr) a fork per value of rs[3:0] (n = rs - 1
+   + 1, 1..16) *)
+let counts st = function
+  | B.N n -> [ (n, st) ]
+  | Nr r -> (
+      match S.to_int st.r.(r) with
+      | Some n -> [ (((n - 1) land 15) + 1, st) ]
+      | None ->
+          let low = S.extract (S.sub st.r.(r) (k16 1)) 3 0 in
+          List.filter_map
+            (fun n ->
+              let c = S.eq low (S.of_int ~width:4 (n - 1)) in
+              match S.to_bool c with Some false -> None | Some true -> Some (n, st) | None -> Some (n, { st with cond = c :: st.cond }))
+            (List.init 16 (fun i -> i + 1)))
+
 (* the bits of value v, n of them, in wire order (OUT: LSB first, msb: the low n bits MSB first) *)
 let wire_bits v n ~msb = let w = Sem.out_word ~msb:(Sem.b1 msb) ~n:(Sem.k 5 n) v in List.init n (fun i -> S.bit w i)
 
@@ -218,7 +234,10 @@ let put_word env p st (w : word) : (st, fin) Either.t list =
        the first too, is made when an IN needs its result. The machine
        arms it ahead of the receive and keeps it across passes; a PABORT
        (stop_open, rearm) stops it with no slots *)
-    if w.wf.rep && w.wf.keep && (not w.wf.tx) && not hunt then [ Either.Left (set_port st p { pt with rep = Some w; armed = true }) ]
+    (* a repeating hunt word (a stream after the hunt, eth_rx): the Hunt
+       step stands for the pattern; the words after it are made, like an
+       armed receive's, when an IN needs them *)
+    if w.wf.rep && w.wf.keep && not w.wf.tx then [ Either.Left (set_port st p { pt with rep = Some w; armed = not hunt }) ]
     else
     let lost0 = pt.lost in
     let st, pt, reads = shift env p st pt w in
@@ -248,12 +267,16 @@ let take env p st : st * S.t list =
       | _ -> raise (Stuck_op (Printf.sprintf "IN p%d: no result will come (no keep word queued)" p)))
 
 (* IN's alignment of a result of m bits (tport q[15:16-m], first bit at q[16-m]) to n *)
-let align st (al : B.align) reads n =
+let align ?(lanes = false) st (al : B.align) reads n =
   let m = List.length reads in
   let junk, st = if m < 16 then junk st "q" (16 - m) else (S.zero 1, st) in
   let arr = Array.of_list reads in
-  (* q: bit 16 - m + i = read i *)
-  let q = S.concat_list (List.init 16 (fun j -> let i = 15 - j - (16 - m) in if i >= 0 then arr.(i) else S.bit junk (15 - j))) in
+  (* q: bit 16 - m + i = read i; on a lanes port (mode bit 15, tport
+     section 4) the reads shift MSB first into the low bits: bit m-1-i =
+     read i, the old q above *)
+  let q =
+    if lanes then S.concat_list (List.init 16 (fun j -> let b = 15 - j in if b < m then arr.(m - 1 - b) else S.bit junk (b - m)))
+    else S.concat_list (List.init 16 (fun j -> let i = 15 - j - (16 - m) in if i >= 0 then arr.(i) else S.bit junk (15 - j))) in
   (Sem.align_of al ~n:(Sem.k 5 n) q, st)
 
 let flags_ev pt = S.bor pt.lost pt.mis
@@ -298,7 +321,11 @@ let step env st : (st, fin) Either.t list =
           (* past the table: the last (a mux's index past its cases) *)
           let rec build i = if i = n - 1 then k16 words.(i) else S.ite (S.eq ix (k16 i)) (k16 words.(i)) (build (i + 1)) in
           ok (setr st rd (build 0)))
-  | Stx _ -> unsup "STX"
+  | Stx { rd; ra; off } -> (
+      (* the lowering does not emit it; a constant index only *)
+      match S.to_int st.r.(ra) with
+      | Some i -> ok { st with page = IM.add (off + i) st.r.(rd) st.page }
+      | None -> unsup "STX at a run-time index")
   | Push { ch; rd; pair } ->
       let c = chan_id env ch in
       let st =
@@ -345,10 +372,15 @@ let step env st : (st, fin) Either.t list =
       let d, st = sample st (Printf.sprintf "data:%d" c.chan_id) in
       let r, st = sample st (Printf.sprintf "room:%d" c.chan_id) in
       ok { st with fl = { st.fl with z = S.bnot d; c = r } }
-  | Out { p; r; n; f; msb } ->
-      if f.seg then unsup "OUT seg (a segment: pulse lines)";
-      let n = count st n in
-      put_word env p st { wn = n; wtx = wire_bits st.r.(r) n ~msb; wf = f }
+  | Out { p; r; f; _ } when f.seg ->
+      (* a segment (pulse lines): a level (tx: driven, keep: high) for r
+         counts of the port's tick; an item *)
+      let st, pt = made env p st in
+      if pt.drop then ok (set_port st p { pt with drop = false })
+      else
+        let level = if not f.tx then Protodsl.Ir.Released else if f.keep then High else Low in
+        ok (emit (set_port st p { pt with rep = None; idle = false }) (E.Seg { sline = line_key env p; level; len = st.r.(r) }))
+  | Out { p; r; n; f; msb } -> List.concat_map (fun (n, st) -> put_word env p st { wn = n; wtx = wire_bits st.r.(r) n ~msb; wf = f }) (counts st n)
   | Outc { p; ch; n; f; msb } ->
       let c = chan_id env ch in
       let pt = port st p in
@@ -369,14 +401,18 @@ let step env st : (st, fin) Either.t list =
         ok (emit (set_port st p { pt with rep = None; idle = false }) (E.Drive (pin_id env p, lvl)))
   | In { r; p; n; al } ->
       with_fire st [ p ] @@ fun st ->
-      let n = count st n in
-      let st, reads = take env p st in
-      let v, st = align st al reads n in
-      ok { (setr st r v) with fl = { st.fl with p = flags_ev (port st p) } }
+      List.concat_map
+        (fun (n, st) ->
+          let lanes = match (port st p).mode with Some m -> m land 0x8000 <> 0 | None -> false in
+          let st, reads = take env p st in
+          let v, st = align ~lanes st al reads n in
+          ok { (setr st r v) with fl = { st.fl with p = flags_ev (port st p) } })
+        (counts st n)
   | Inc { ch; p; n; al } ->
       with_fire st [ p ] @@ fun st ->
+      let lanes = match (port st p).mode with Some m -> m land 0x8000 <> 0 | None -> false in
       let st, reads = take env p st in
-      let v, st = align st al reads n in
+      let v, st = align ~lanes st al reads n in
       ok { (emit st (E.Push (chan_id env ch, [ v ]))) with fl = { st.fl with p = flags_ev (port st p) } }
   | Pcfg { p; reg; b; _ } when B.is_cond_port p ->
       (* a cond command: configuration (the image's records), SFLG, CLR *)
@@ -433,7 +469,7 @@ let step env st : (st, fin) Either.t list =
         let st = emit st (E.Wait (Printf.sprintf "cond%d" k, true)) in
         let v, st = junk st "stamp" 16 in
         ok { (setr st r v) with fl = { st.fl with p = S.fls } }
-  | Time { rd } -> let v, st = junk st "time" 16 in ok (setr st rd v)
+  | Time { rd } -> ok (setr st rd (S.var (st.ns ^ Printf.sprintf "time@%d" st.run) 16))
   | Sett _ | Addt _ -> ok st
   | Rdp { rd; p } ->
       let v, st = sample st (Printf.sprintf "pin%d" (pin_id env p)) in
@@ -468,7 +504,13 @@ let step env st : (st, fin) Either.t list =
       (* a chain of chunks of one wait (a long timer): a firing in a later
          chunk is the first chunk's (norm merges them) *)
       let chained k = match st.evs with E.Wait (k', false) :: _ when k' = k -> true | _ -> false in
-      if src0 = t && src1 = none then [ go st next E.Hold ]
+      let rxv s = match B.decode_src s with S_rxv _ -> true | _ -> false in
+      if rxv src0 && src1 = none then [ Either.Left st ] (* a word: the IN after it takes it *)
+      else if rxv src0 then
+        (* a word, or the condition first (a stream ~until: then out) *)
+        let k = key src1 in
+        [ go st next (E.Wait (k, false)); go st target (E.Wait (k, true)) ]
+      else if src0 = t && src1 = none then [ go st next E.Hold ]
       else if src0 = none && src1 = t then [ go st target E.Hold ]
       else if src0 = t then
         let k = key src1 in
@@ -492,23 +534,141 @@ let step env st : (st, fin) Either.t list =
 (* JS_TV_MAX_PATHS: ISA paths explored per cut before the rest are cut (bounded) *)
 let max_paths = ref (match Sys.getenv_opt "JS_TV_MAX_PATHS" with Some n -> int_of_string n | None -> 20000)
 
-(* every path from [st] to a cut, an end, or a bound *)
+(* ---------------- Path merging at joins ----------------
+   Two states at the same address whose histories have the same shape
+   (the same events, decisions and port structure, differing in values)
+   merge into one: values become ite(the first's own condition, its,
+   the other's), the condition their disjunction. Paths from one cut are
+   disjoint (every fork splits on c / not c), so this is exact. A pulse
+   send's per-bit branch (two symbols of one shape) then stays one path. *)
+
+(* the part of two lists before their shared (physical) tail *)
+let rec drop n l = if n <= 0 then l else match l with [] -> [] | _ :: r -> drop (n - 1) r
+
+let split_tail a b =
+  let la = List.length a and lb = List.length b in
+  let a' = drop (la - lb) a and b' = drop (lb - la) b in
+  let rec go pa pb a b = if a == b then (List.rev pa, List.rev pb, a) else match (a, b) with x :: ra, y :: rb -> go (x :: pa) (y :: pb) ra rb | _ -> (List.rev pa, List.rev pb, a) in
+  let pa, pb, tail = go [] [] a' b' in
+  let rec take n l = if n <= 0 then [] else match l with [] -> [] | x :: r -> x :: take (n - 1) r in
+  (take (la - lb) a @ pa, take (lb - la) b @ pb, tail)
+
+let ev_shape (a : E.ev) (b : E.ev) =
+  match (a, b) with
+  | Slot x, Slot y -> x.line = y.line
+  | Seg x, Seg y -> x.sline = y.sline && x.level = y.level
+  | Pop (c, l), Pop (c', l') -> c = c' && List.length l = List.length l'
+  | Push (c, l), Push (c', l') -> c = c' && List.length l = List.length l'
+  | Sample (k, v), Sample (k', v') -> k = k' && v == v'
+  | Hunt x, Hunt y -> x = y
+  | Drive (p, l), Drive (p', l') -> p = p' && l = l'
+  | Wait (k, f), Wait (k', f') -> k = k' && f = f'
+  | Hold, Hold -> true
+  | Avail (c, f), Avail (c', f') -> c = c' && f = f'
+  | Fired i, Fired j -> i = j
+  | _ -> false
+
+let port_shape (a : port) (b : port) =
+  List.map List.length a.res = List.map List.length b.res
+  && Option.map (fun w -> (w.wn, w.wf)) a.rep = Option.map (fun w -> (w.wn, w.wf)) b.rep
+  && a.idle = b.idle && a.drop = b.drop && a.mode = b.mode && a.armed = b.armed
+
+let mergeable (a : st) (b : st) =
+  a.pc = b.pc && a.lr = b.lr && a.fired = b.fired && a.run = b.run && a.ons = b.ons
+  && IM.equal ( = ) a.cph b.cph
+  && SM.equal ( = ) (SM.remove "junk" a.pos) (SM.remove "junk" b.pos)
+  && SM.equal ( == ) a.samples b.samples
+  && List.length a.evs = List.length b.evs
+  && IM.equal port_shape a.ports b.ports
+  && IM.equal (fun _ _ -> true) a.sflags b.sflags
+  &&
+  let ea, eb, _ = split_tail a.evs b.evs in
+  List.length ea = List.length eb && List.for_all2 ev_shape ea eb
+
+let merge env (a : st) (b : st) : st =
+  let ca, cb, common = split_tail a.cond b.cond in
+  let ga = S.ands ca and gb = S.ands cb in
+  let m x y = if x == y then x else S.ite ga x y in
+  let ml = List.map2 m in
+  let ea, eb, etail = split_tail a.evs b.evs in
+  let mev (x : E.ev) (y : E.ev) : E.ev =
+    match (x, y) with
+    | Slot p, Slot q -> Slot { p with oe = m p.oe q.oe; tx = m p.tx q.tx; rx = m p.rx q.rx }
+    | Seg p, Seg q -> Seg { p with len = m p.len q.len }
+    | Pop (c, l), Pop (_, l') -> Pop (c, ml l l')
+    | Push (c, l), Push (_, l') -> Push (c, ml l l')
+    | e, _ -> e
+  in
+  let page = IM.merge (fun off x y -> match (x, y) with None, None -> None | _ -> let v o = Option.value ~default:(env.page_init off) o in Some (m (v x) (v y))) a.page b.page in
+  let ports =
+    IM.merge
+      (fun _ x y ->
+        match (x, y) with
+        | Some (p : port), Some (q : port) ->
+            Some { p with res = List.map2 ml p.res q.res; rep = (match (p.rep, q.rep) with Some w, Some w' -> Some { w with wtx = ml w.wtx w'.wtx } | r, _ -> r); lost = m p.lost q.lost; mis = m p.mis q.mis }
+        | x, _ -> x)
+      a.ports b.ports
+  in
+  let junk = max (Option.value ~default:0 (SM.find_opt "junk" a.pos)) (Option.value ~default:0 (SM.find_opt "junk" b.pos)) in
+  { a with
+    r = Array.map2 m a.r b.r;
+    fl = { z = m a.fl.z b.fl.z; c = m a.fl.c b.fl.c; n = m a.fl.n b.fl.n; p = m a.fl.p b.fl.p };
+    page; ports;
+    sflags = IM.merge (fun _ x y -> match (x, y) with Some x, Some y -> Some (m x y) | x, _ -> x) a.sflags b.sflags;
+    evs = List.map2 mev ea eb @ etail;
+    cond = (match S.to_bool (S.bor ga gb) with Some true -> common | _ -> S.bor ga gb :: common);
+    pos = (if junk > 0 then SM.add "junk" junk a.pos else a.pos);
+    fuel = max a.fuel b.fuel }
+
+(* JS_TV_MERGE=0: no merging (each path on its own) *)
+let merging = ref (Sys.getenv_opt "JS_TV_MERGE" <> Some "0")
+
+(* every path from [st] to a cut, an end, or a bound: states in address
+   order (the lowest first, so both arms of a branch reach their join
+   before either goes past it), merged where they meet *)
 let explore env (st0 : st) : path list =
   let out = ref [] and n = ref 0 in
   let fin st f =
     incr n;
     out := { pc_cond = List.rev st.cond; evs = List.rev st.evs; fin = f; final = st } :: !out
   in
-  let rec go st first =
-    if !n > !max_paths then fin st (Bound "paths")
-    else if (not first) && List.mem st.pc env.cuts then fin st (At st.pc)
-    else if st.fuel <= 0 then fin st (Bound "steps")
-    else if st.pc < 0 || st.pc >= Array.length env.ops then fin st (Unsup "off the end of the program")
-    else
-      match step env { st with fuel = st.fuel - 1 } with
-      | exception Unsup_op m -> fin st (Unsup (Printf.sprintf "%d %s: %s" st.pc (B.show env.ops.(st.pc)) m))
-      | exception Stuck_op m -> fin st (Stuck (Printf.sprintf "%d %s: %s" st.pc (B.show env.ops.(st.pc)) m))
-      | succ -> List.iter (function Either.Left s -> go s false | Either.Right f -> fin st f) succ
+  (* the work list: (state, first) *)
+  let work = ref [ (st0, true) ] in
+  let pick () =
+    let best = List.fold_left (fun b (s, f) -> match b with Some (s', _) when s'.pc <= s.pc -> b | _ -> Some (s, f)) None !work in
+    match best with
+    | None -> None
+    | Some (s, f) ->
+        let same, rest = List.partition (fun (x, _) -> x.pc = s.pc) !work in
+        (* merge the states at this address that can be *)
+        let rec group acc = function
+          | [] -> acc
+          | (x, fx) :: r ->
+              let rec into = function
+                | [] -> [ (x, fx) ]
+                | (y, fy) :: ys when !merging && fx = fy && mergeable y x -> (merge env y x, fy) :: ys
+                | g :: ys -> g :: into ys
+              in
+              group (into acc) r
+        in
+        ignore f;
+        let groups = group [] same in
+        (match groups with g :: others -> work := others @ rest; Some g | [] -> work := rest; None)
   in
-  go st0 true;
+  let rec loop () =
+    match pick () with
+    | None -> ()
+    | Some (st, first) ->
+        (if !n > !max_paths then fin st (Bound "paths")
+         else if (not first) && List.mem st.pc env.cuts then fin st (At st.pc)
+         else if st.fuel <= 0 then fin st (Bound "steps")
+         else if st.pc < 0 || st.pc >= Array.length env.ops then fin st (Unsup "off the end of the program")
+         else
+           match step env { st with fuel = st.fuel - 1 } with
+           | exception Unsup_op m -> fin st (Unsup (Printf.sprintf "%d %s: %s" st.pc (B.show env.ops.(st.pc)) m))
+           | exception Stuck_op m -> fin st (Stuck (Printf.sprintf "%d %s: %s" st.pc (B.show env.ops.(st.pc)) m))
+           | succ -> List.iter (function Either.Left s -> work := (s, false) :: !work | Either.Right f -> fin st f) succ);
+        loop ()
+  in
+  loop ();
   List.rev !out

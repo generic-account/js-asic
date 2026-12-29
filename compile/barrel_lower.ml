@@ -3063,6 +3063,11 @@ let wake_next : int option ref = ref None
 (* /r3-b2 *)
 
 (* the frame's leaf for a ~else_: run the steps (they end in fail/goto) *)
+(* verif/tv's certificate (Barrel_cert): a loop's head label, its item,
+   and whether the head is past the zero test of its count (true) or
+   before it (false) *)
+let on_loop : (st -> int -> node -> bool -> unit) ref = ref (fun _ _ _ _ -> ())
+
 let rec items st fr ~sending (l : node list) =
   (* a run of branches on consecutive bits of one word with the same arms
      (NEC's 32 data bits): one loop over a shifted copy *)
@@ -3553,6 +3558,7 @@ and item1 st fr ~sending (n : node) =
           let lp = label st and dn = label st in
           if not sending then rx_item st fr 1;
           place st lp;
+          !on_loop st lp n false;
           emit st (Bi { kind = Beq; ra = nr; imm = 0; target = dn });
           let r = alloc st in
           if sending then (
@@ -3924,6 +3930,7 @@ and stream st fr ~sending (s : node) =
               | None, Some (parity, stop, _, _) -> 1 + 8 + (if parity <> None then 1 else 0) + stop
               | None, None -> min 16 unit_bits);
           place st lp;
+          !on_loop st lp s (c <> None);
           loop_trace st iters (fun () ->
               one_pass ();
               (match c with

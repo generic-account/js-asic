@@ -10,6 +10,8 @@
      home <var id> <word> p <offset>        block boundary (all of them)
      persist <mask>                       registers that outlive a transaction
      port <p> <line key>                  port p carries this line
+     tick <p> <u>                         port p's count is u cycles (pulse
+                                          segments, AT)
      chan <index> <channel id>            CHK/POP/PUSH channel numbers
      pin <chip pin> <pin id>              DRV/RDP/pin-low chip ports
      cent <k> <a> <b> <lut> <held> <thr> <ts>
@@ -25,6 +27,11 @@
                                           the m-th machine (pre-order) of
                                           transaction t starts at addr
      handler <t> <m> <i> <addr>           its ~on entry i's handler
+     loop <t> <k> <addr> <tested>         a loop head: the passes of the k-th
+                                          node (pre-order, Target.iter_node)
+                                          of transaction t (a stream, a
+                                          skip) start at addr; tested 1: past
+                                          the zero test of its count
      late <addr>                          an IN of the receive split: it
                                           reads bits received before the
                                           OUTs just before it
@@ -52,10 +59,13 @@ type info = {
   conds : Cond_net.entry list;
   flags : int list;
   polys : (int * int) list;
+  ticks : (int * int) list; (* port, cycles a count *)
   machines : (Ir.node * (int * int) list * int list) list; (* node, state labels, handler labels *)
+  loops : (int * Ir.node * bool) list; (* head label, item, tested *)
 }
 
 let pending : (L.st * (Ir.node * (int * int) list * int list) list ref) list ref = ref []
+let pending_loops : (L.st * (int * Ir.node * bool) list ref) list ref = ref []
 let infos : (C.ins list * info) list ref = ref []
 
 let () =
@@ -65,14 +75,23 @@ let () =
          match List.assq_opt st !pending with
          | Some l -> l := (n, labels, handlers) :: !l
          | None -> pending := (st, ref [ (n, labels, handlers) ]) :: !pending);
+  (L.on_loop :=
+     fun st l n tested ->
+       if !enabled then
+         match List.assq_opt st !pending_loops with
+         | Some r -> r := (l, n, tested) :: !r
+         | None -> pending_loops := (st, ref [ (l, n, tested) ]) :: !pending_loops);
   L.on_lowered :=
     fun st r ->
       if !enabled then (
         let ms = match List.assq_opt st !pending with Some l -> List.rev !l | None -> [] in
         pending := List.filter (fun (s, _) -> s != st) !pending;
+        let loops = match List.assq_opt st !pending_loops with Some l -> List.rev !l | None -> [] in
+        pending_loops := List.filter (fun (s, _) -> s != st) !pending_loops;
         let info =
           { homes = Hashtbl.fold (fun k h acc -> (k, h) :: acc) st.L.homes [] |> List.sort compare; ports = st.L.ports; chans = st.L.chans;
-            pins = Hashtbl.fold (fun id n acc -> (id, n) :: acc) st.L.pins [] |> List.sort compare; conds = st.L.cn.es; flags = st.L.cn.flags; polys = st.L.polys; machines = ms }
+            pins = Hashtbl.fold (fun id n acc -> (id, n) :: acc) st.L.pins [] |> List.sort compare; conds = st.L.cn.es; flags = st.L.cn.flags; polys = st.L.polys;
+            ticks = List.map (fun (_, port) -> (port, L.port_tick st port)) st.L.ports |> List.sort_uniq compare; machines = ms; loops }
         in
         infos := (r.unopt, info) :: !infos)
 
@@ -107,6 +126,7 @@ let write ~dir (inst : Ir.instance) (i : Barrel.inst) =
           List.iter (fun ((id, k), h) -> match h with L.Hreg reg -> p "home %d %d r %d\n" id k reg | Hpage off -> p "home %d %d p %d\n" id k off) info.homes;
           p "persist %d\n" r.persist;
           List.iter (fun (k, port) -> p "port %d %s\n" port k) info.ports;
+          List.iter (fun (port, u) -> p "tick %d %d\n" port u) info.ticks;
           List.iteri (fun ix c -> p "chan %d %d\n" ix c) info.chans;
           List.iter (fun (id, n) -> p "pin %d %d\n" n id) info.pins;
           let src : Cond_net.src -> string = function Pin q -> Printf.sprintf "P%d" q.pin_id | Flag v -> Printf.sprintf "F%d" v | Ent e -> Printf.sprintf "E%d" e | Zero -> "Z" in
@@ -142,6 +162,16 @@ let write ~dir (inst : Ir.instance) (i : Barrel.inst) =
                       List.iter (fun (s, l) -> match addr l with Some a -> p "state %d %d %d %d\n" ti mi s a | None -> ()) labels;
                       List.iteri (fun hi l -> match addr l with Some a -> p "handler %d %d %d %d\n" ti mi hi a | None -> ()) handlers)
                 info.machines)
+            txs;
+          (* loop heads: by the item's pre-order index in each transaction holding it *)
+          List.iteri
+            (fun ti (t : Ir.transaction) ->
+              let nodes = ref [] in
+              List.iter (Target.iter_node (fun n -> nodes := n :: !nodes)) t.body;
+              let nodes = List.rev !nodes in
+              List.iter
+                (fun (l, n, tested) -> match (index_q n nodes, addr l) with Some k, Some a -> p "loop %d %d %d %d\n" ti k a (if tested then 1 else 0) | _ -> ())
+                info.loops)
             txs;
           List.iter
             (fun a ->

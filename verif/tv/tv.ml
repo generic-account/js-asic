@@ -57,22 +57,56 @@ let norm (evs : E.ev list) =
   in
   merge flat
 
-(* a drive of a line's tx pin to the line's idle level right after a
-   frame on the line (the barrel's held level at a send's end): the line
-   idles there either way *)
-let drop_idle_drives (lines : (string * line) list) evs =
-  let idle_of pin = List.find_map (fun (k, (l : line)) -> match l.tx with Some p when p.pin_id = pin -> Some (!E.line_alias k, l.idle) | _ -> None) lines in
-  let rec go after acc = function
-    | [] -> List.rev acc
-    | (E.Slot { line; _ } as e) :: r -> go (if List.mem line after then after else line :: after) (e :: acc) r
-    | (E.Drive (pin, lvl) as e) :: r -> (
-        match idle_of pin with
-        | Some (k, idle) when lvl = idle && List.mem k after -> go after acc r
-        | Some (k, _) -> go (List.filter (( <> ) k) after) (e :: acc) r
-        | None -> go after (e :: acc) r)
-    | e :: r -> go after (e :: acc) r
+(* a drive of a line's tx pin to the level the pin is known to have
+   (a no-op on the wire): its line's idle right after a frame on the line
+   (the barrel's held level at a send's end), at a transaction's start
+   (pins rest when a transaction ends: a line's tx at its idle, when the
+   lines on the pin agree), or the level of the drive before; and a
+   released pulse segment where the pin is released (a delay) *)
+(* tx pins the ISA program only ever drives (DRV) to their line's idle:
+   between items the port drives them at idle (idle_drv), so their level
+   is idle at every cut, and a DRV to idle is no change *)
+let idle_only = ref (fun (_ : int) -> false)
+
+(* each line's tx pin and idle, by the line's (port) name *)
+let tx_pins (lines : (string * line) list) = List.filter_map (fun (k, (l : line)) -> match l.tx with Some p -> Some (!E.line_alias k, (p.pin_id, l.idle)) | None -> None) lines
+
+(* the tx pins at their idle (pins shared by lines of one idle only),
+   filtered by [f] *)
+let idle_levels ?(f = fun _ -> true) lines =
+  let tx_of = tx_pins lines in
+  List.sort_uniq compare (List.map (fun (_, (p, _)) -> p) tx_of)
+  |> List.filter_map (fun p -> if not (f p) then None else match List.sort_uniq compare (List.filter_map (fun (_, (q, i)) -> if q = p then Some i else None) tx_of) with [ i ] -> Some (p, i) | _ -> None)
+
+(* drop drives of a line's tx pin to the level it is known to have; the
+   known levels at the start: [start] (the cut's, a fixpoint in
+   run_instance), else all tx pins at idle when [at_rest] (a transaction
+   entry), else the idle-only pins. Returns the events and the levels
+   known at the end. *)
+let idle_track ?(at_rest = false) ?start (lines : (string * line) list) evs =
+  let tx_of = tx_pins lines in
+  let is_tx pin = List.exists (fun (_, (p, _)) -> p = pin) tx_of in
+  let rest = match start with Some k -> k | None -> if at_rest then idle_levels lines else idle_levels ~f:(fun p -> !idle_only p) lines in
+  let after_frame known line = match List.assoc_opt line tx_of with Some (p, idle) -> (p, idle) :: List.remove_assoc p known | None -> known in
+  let rec go known acc = function
+    | [] -> (List.rev acc, known)
+    | (E.Slot { line; _ } as e) :: r -> go (after_frame known line) (e :: acc) r
+    | (E.Seg { sline; level; _ } as e) :: r -> (
+        (* a segment holds its level; the pin idles once the line's
+           segments end. A released one where the pin is released is a
+           delay (timing) and no drive: dropped *)
+        let pin = Option.map fst (List.assoc_opt sline tx_of) in
+        let known' = match r with E.Seg { sline = l'; _ } :: _ when l' = sline -> (match pin with Some p -> (p, level) :: List.remove_assoc p known | None -> known) | _ -> after_frame known sline in
+        match pin with
+        | Some p when level = Released && List.assoc_opt p known = Some Released -> go known' acc r
+        | _ -> go known' (e :: acc) r)
+    | (E.Drive (pin, lvl) as e) :: r when is_tx pin -> if List.assoc_opt pin known = Some lvl then go known acc r else go ((pin, lvl) :: List.remove_assoc pin known) (e :: acc) r
+    | (E.Drive (pin, _) as e) :: r -> go (List.remove_assoc pin known) (e :: acc) r
+    | e :: r -> go known (e :: acc) r
   in
-  go [] [] evs
+  go rest [] evs
+
+let drop_idle_drives ?at_rest ?start lines evs = fst (idle_track ?at_rest ?start lines evs)
 
 let decisions evs = List.filter_map (function E.Wait (k, b) -> Some (k, b) | E.Avail (c, b) -> Some (string_of_int c, b) | _ -> None) evs
 let globals evs = List.filter (function E.Slot _ | E.Sample _ -> false | _ -> true) evs
@@ -82,7 +116,72 @@ let rec prefix a b = match (a, b) with [], _ | _, [] -> true | x :: r, y :: s ->
 
 (* ---------------- Cuts ---------------- *)
 
-type ircut = { cid : int; kont : E.frame list; tx : int; label : string (* t.m.s *); addrs : int list }
+(* a loop head (the certificate's [loop]): the loop's item, its
+   ancestors, how to go on, the frame state of its first arrival, and
+   which of its state's parts stay constant (an IR-side Houdini) *)
+type lp = {
+  item : node;
+  anc : node list;
+  resume : E.st -> E.fs -> S.t -> (E.st * E.fout) list;
+  fs0 : E.fs;
+  rem0 : S.t;
+  mode : [ `Head | `Body ];
+  mutable consts : string list;
+}
+
+type ircut = { cid : int; kont : E.frame list; tx : int; label : string (* t.m.s *); addrs : int list; lp : lp option }
+
+(* ---------------- Loop heads: the state of a loop ----------------
+   The parts of a frame state (and the passes left) a loop carries, by
+   name, wide ones in 16-bit pieces; and the frame state with them
+   replaced by fresh symbols (the cut's generalisation) *)
+let pieces name (t : S.t) = if t.width <= 16 then [ (name, t) ] else List.init (E.chunks t.width) (fun k -> (Printf.sprintf "%s.%d" name k, S.extract t (min (t.width - 1) ((16 * k) + 15)) (16 * k)))
+
+let loop_comps (fs : E.fs) (rem : S.t) =
+  pieces "rem" rem
+  @ [ ("lost", fs.lost); ("mon_err", fs.mon_err); ("char_ok", fs.char_ok); ("char_bad_stop", fs.char_bad_stop); ("stuff_err", fs.stuff_err); ("last_rx", fs.last_rx); ("run_sym", fs.run_sym) ]
+  @ (match fs.run_bit with Some b -> [ ("run_bit", b) ] | None -> [])
+  @ (match fs.nrzi with Some b -> [ ("nrzi", b) ] | None -> [])
+  @ (match fs.chars with Some (_, par) -> [ ("par", par) ] | None -> [])
+  @ List.concat (List.mapi (fun i (c : E.crc) -> pieces (Printf.sprintf "crc%d" i) c.c_reg) fs.crcs)
+
+(* what must be the same at every arrival *)
+let loop_shape (fs : E.fs) =
+  ( (fs.lkey, fs.lsb, fs.ours, fs.arb, fs.mon, fs.readback, fs.initiator),
+    (fs.stuff, fs.char_cfg, Option.map fst fs.chars, fs.run_bit <> None, fs.nrzi <> None),
+    List.map (fun (c : E.crc) -> (c.c_width, c.c_poly)) fs.crcs )
+
+let loop_sym cid name width = S.var (Printf.sprintf "L%d.%s" cid name) width
+
+(* the generalised frame state and passes left: comps not in [consts]
+   become fresh symbols *)
+let loop_gen cid (lp : lp) =
+  let fs0 = lp.fs0 in
+  let g name (t : S.t) =
+    if List.mem name lp.consts then t
+    else if t.width <= 16 then loop_sym cid name t.width
+    else S.concat_list (List.rev (List.map (fun (n, (x : S.t)) -> if List.mem n lp.consts then x else loop_sym cid n x.width) (pieces name t)))
+  in
+  let fs =
+    { fs0 with
+      lost = g "lost" fs0.lost; mon_err = g "mon_err" fs0.mon_err; char_ok = g "char_ok" fs0.char_ok; char_bad_stop = g "char_bad_stop" fs0.char_bad_stop;
+      stuff_err = g "stuff_err" fs0.stuff_err; last_rx = g "last_rx" fs0.last_rx; run_sym = g "run_sym" fs0.run_sym;
+      run_bit = Option.map (g "run_bit") fs0.run_bit; nrzi = Option.map (g "nrzi") fs0.nrzi;
+      chars = Option.map (fun (n, par) -> (n, g "par" par)) fs0.chars;
+      crcs = List.mapi (fun i (c : E.crc) -> { c with c_reg = g (Printf.sprintf "crc%d" i) c.c_reg }) fs0.crcs }
+  in
+  (fs, g "rem" lp.rem0)
+
+(* a relation between an ISA location and a loop comp: the location's
+   value is the comp zero-extended (z), MSB-aligned (h: shifted up to
+   bit 15), or equal (f: a 1-bit flag) *)
+let rel_form form (x : S.t) =
+  match form with
+  | 'z' -> S.zext x 16
+  | 'h' -> S.concat x (S.zero (16 - x.width))
+  | 'r' -> S.zext (if x.width = 1 then x else S.concat_list (List.init x.width (fun i -> S.bit x i))) 16 (* reflected (an LSB-first CRC's state) *)
+  | _ -> x
+
 
 (* a port's shape at a cut: its queued results' sizes, the repeating
    word (size, flags), idle, drop, mode *)
@@ -95,6 +194,7 @@ type cut = {
   addr : int;
   key : key;
   mutable cands : (string * S.t) list; (* location -> constant *)
+  mutable lrel : (string * char * string) list; (* at a loop head: location, form, loop comp (rel_form) *)
   mutable handler : bool;
 }
 
@@ -108,6 +208,19 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
   let t0 = Unix.gettimeofday () in
   let p = inst.process in
   let lines = lines_of p and chans = chans_of p in
+  (idle_only :=
+     fun pin ->
+       let idles = List.filter_map (fun (_, (l : line)) -> match l.tx with Some t when t.pin_id = pin -> Some l.idle | _ -> None) lines |> List.sort_uniq compare in
+       match idles with
+       | [ idle ] ->
+           let ports = List.filter_map (fun (c, id) -> if id = pin then Some c else None) cert.pins in
+           ports <> []
+           && Array.for_all
+                (function
+                  | Js_asic.Bisa.Drv { p; level } when List.mem p ports -> (match level with 0 -> Protodsl.Ir.Low | 1 -> High | _ -> Released) = idle
+                  | _ -> true)
+                cert.ops
+       | _ -> false);
   (* the condition unit: the entries as the lowering numbers them
      (Cond_net.prescan first), checked against the certificate's; IR
      conditions get the canonical names the ISA side gives the sources *)
@@ -145,6 +258,17 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
   (* lines on two ports (a tx pin and an rx pin) *)
   let split = List.sort_uniq compare (List.filter_map (fun (pt, k) -> if List.exists (fun (q, k') -> q <> pt && k' = k) cert.ports then Some k else None) cert.ports) in
   E.split_lines := split;
+  (* pulse lines made of segments (OUT seg on their port) *)
+  let soft = Array.to_list cert.ops |> List.filter_map (function B.Out { p; f; _ } when f.seg -> List.assoc_opt p cert.ports | _ -> None) |> List.sort_uniq compare in
+  E.soft_lines := soft;
+  (* a segment length in its port's counts: the IR's cycles, rounded as
+     the timing model does (Barrel_model.in_ticks), 12 bits *)
+  let tick_of_line l = match List.find_opt (fun (_, k) -> k = l) cert.ports with Some (pt, _) -> Option.value ~default:1 (List.assoc_opt pt cert.ticks) | None -> 1 in
+  let rec in_ticks u (t : S.t) =
+    match S.to_int t with
+    | Some c -> S.of_int ~width:16 (Protodsl.Barrel_model.in_ticks u c land 0xFFF)
+    | None -> (match S.ite_parts t with Some (c, a, b) -> S.ite c (in_ticks u a) (in_ticks u b) | None -> failwith "tv: a run-time segment length")
+  in
   (* channels an OUTC sends from: it waits for a word (the host keeps
      ahead of it), it does not send 0s *)
   let outc_chans = Array.to_list cert.ops |> List.filter_map (function Js_asic.Bisa.Outc { ch; _ } -> List.assoc_opt ch cert.chans | _ -> None) in
@@ -176,7 +300,9 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
   in
   let home w = List.assoc_opt w cert.homes in
   let handler_addrs = List.map snd cert.handlers and state_addrs = List.map snd cert.states @ List.map snd cert.entries in
-  let cut_addrs = List.map snd cert.entries @ List.map snd cert.states @ List.map snd cert.handlers |> List.sort_uniq compare in
+  let cert = if Sys.getenv_opt "JS_TV_LOOPS" = Some "0" then { cert with Cert.loops = [] } else cert in
+  (* the ISA stops at every cut address: entries, states, handlers and loop heads *)
+  let cut_addrs = List.map snd cert.entries @ List.map snd cert.states @ List.map snd cert.handlers @ List.map (fun (_, (a, _)) -> a) cert.loops |> List.sort_uniq compare in
   (* the IR cut of a machine-state kont *)
   let state_of tx (k : E.frame list) =
     match k with
@@ -196,19 +322,47 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
   let ircuts : ircut list ref = ref [] in
   let ir_paths : (int, E.path list) Hashtbl.t = Hashtbl.create 16 in
   let find_ircut tx k =
-    match List.find_opt (fun c -> c.tx = tx && List.length c.kont = List.length k && List.for_all2 (fun a b -> match (a, b) with E.Steps x, E.Steps y -> x == y | E.Mach x, E.Mach y -> x.m == y.m | _ -> false) c.kont k) !ircuts with
+    match List.find_opt (fun c -> c.lp = None && c.tx = tx && List.length c.kont = List.length k && List.for_all2 (fun a b -> match (a, b) with E.Steps x, E.Steps y -> x == y | E.Mach x, E.Mach y -> x.m == y.m | _ -> false) c.kont k) !ircuts with
     | Some c -> c
     | None ->
         let label = match state_of tx k with Some (mi, s) -> Printf.sprintf "t%d.m%d.s%d" tx mi s | None -> Printf.sprintf "t%d" tx in
-        let c = { cid = List.length !ircuts; kont = k; tx; label; addrs = (match k with [ E.Steps _ ] -> [] | _ -> addrs_of tx k) } in
+        let c = { cid = List.length !ircuts; kont = k; tx; label; addrs = (match k with [ E.Steps _ ] -> [] | _ -> addrs_of tx k); lp = None } in
         ircuts := !ircuts @ [ c ];
         c
   in
+  (* loop heads: the certificate's, by the item's pre-order index *)
+  let tx_nodes = Array.map (fun (t : transaction) -> let l = ref [] in List.iter (Jscompile.Target.iter_node (fun n -> l := n :: !l)) t.body; List.rev !l) txs in
+  let loop_of tx n = match Jscompile.Barrel_cert.index_q n tx_nodes.(tx) with Some k -> List.filter_map (fun ((t, k'), x) -> if t = tx && k' = k then Some x else None) cert.loops | None -> [] in
+  let same_kont a b = List.length a = List.length b && List.for_all2 (fun a b -> match (a, b) with E.Steps x, E.Steps y -> x == y | E.Mach x, E.Mach y -> x.m == y.m | _ -> false) a b in
+  let find_loopcut tx (fin : E.fin) =
+    match fin with
+    | E.At_loop { item; anc; rem; fs; resume; lkont } -> (
+        let same (l : lp) = l.item == item && List.length l.anc = List.length anc && List.for_all2 ( == ) l.anc anc && l.fs0.lkey = fs.lkey in
+        match List.find_opt (fun c -> c.tx = tx && (match c.lp with Some l -> same l && same_kont c.kont lkont | None -> false)) !ircuts with
+        | Some c -> c
+        | None ->
+            let heads = loop_of tx item in
+            let mode = match heads with (_, true) :: _ -> `Body | _ -> `Head in
+            let consts = List.filter_map (fun (n, (t : S.t)) -> if S.is_const t && n <> "rem" then Some n else None) (loop_comps fs rem) in
+            let k = match Jscompile.Barrel_cert.index_q item tx_nodes.(tx) with Some k -> k | None -> -1 in
+            let c =
+              { cid = List.length !ircuts; kont = lkont; tx; label = Printf.sprintf "t%d.loop%d" tx k; addrs = List.map fst heads;
+                lp = Some { item; anc; resume; fs0 = fs; rem0 = rem; mode; consts } }
+            in
+            ircuts := !ircuts @ [ c ];
+            c)
+    | _ -> invalid_arg "find_loopcut"
+  in
+  (* the IR cut a path ends at (a state or a loop head) *)
+  let target_of tx (fin : E.fin) = match fin with E.At_state k -> Some (find_ircut tx k) | E.At_loop _ -> Some (find_loopcut tx fin) | _ -> None in
   (* stop at a state with an address, unless nothing happened yet and the
      ISA is already there (the entry and the start state at one address) *)
   let self_addrs c = match c.kont with [ E.Steps _ ] -> List.filter_map (fun (t, a) -> if t = c.tx then Some a else None) cert.entries | _ -> c.addrs in
   let oracle c =
-    { E.default_oracle with underrun = (fun id -> not (List.mem id outc_chans)); on_state = (fun st k -> let a = addrs_of c.tx k in a <> [] && not (st.evs = [] && List.exists (fun x -> List.mem x (self_addrs c)) a)) }
+    { E.default_oracle with
+      underrun = (fun id -> not (List.mem id outc_chans));
+      on_state = (fun st k -> let a = addrs_of c.tx k in a <> [] && not (st.evs = [] && List.exists (fun x -> List.mem x (self_addrs c)) a));
+      loop = (fun _ n -> match loop_of c.tx n with (_, true) :: _ -> `Body | (_, false) :: _ -> `Head | [] -> `No) }
   in
   (* pins rest when a transaction ends, however it ends (proto.mli,
      Pins; the reference's rest_all): a pin a [drive] moves that is no
@@ -224,15 +378,66 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
     |> List.filter_map (fun (id, (q : pin)) -> if List.mem id busy then None else Some (E.Drive (id, if q.kind = Output then Low else Released)))
   in
   let at_end (pa : E.path) = match pa.p_fin with E.Done | E.Failed _ -> { pa with p_evs = pa.p_evs @ rest_drives } | _ -> pa in
-  let rec explore_ir (c : ircut) =
-    if not (Hashtbl.mem ir_paths c.cid) then (
-      let st = E.init ~fuel:3000 p in
-      let paths = List.map at_end (E.run_from (oracle c) st c.kont) in
+  let ir_paths_of (c : ircut) =
+    let st = E.init ~fuel:3000 p in
+    match c.lp with
+    | None -> List.map at_end (E.run_from (oracle c) st c.kont)
+    | Some lp ->
+        let fs, rem = loop_gen c.cid lp in
+        let st = if lp.mode = `Body then { st with pc = [ S.neq rem (S.zero rem.width) ] } else st in
+        List.map at_end (E.run_loop (oracle c) st lp.resume fs rem c.kont)
+  in
+  let rec explore_ir ?(again = false) (c : ircut) =
+    if again || not (Hashtbl.mem ir_paths c.cid) then (
+      let paths = ir_paths_of c in
       Hashtbl.replace ir_paths c.cid paths;
-      List.iter (fun (pa : E.path) -> match pa.p_fin with E.At_state k -> explore_ir (find_ircut c.tx k) | _ -> ()) paths)
+      List.iter (fun (pa : E.path) -> match target_of c.tx pa.p_fin with Some tc -> explore_ir tc | None -> ()) paths)
   in
   let entry_cuts = List.map (fun (ti, a) -> (find_ircut ti [ E.Steps txs.(ti).body ], a)) cert.entries in
   List.iter (fun (c, _) -> explore_ir c) entry_cuts;
+  (* loop heads: a comp stays constant while every arrival has its first
+     value; the frame state's shape must be the same at every arrival *)
+  let loop_issues = ref [] in
+  let fix = ref true in
+  while !fix do
+    fix := false;
+    List.iter
+      (fun lc ->
+        match lc.lp with
+        | None -> ()
+        | Some lp ->
+            let arrivals =
+              List.concat_map
+                (fun c ->
+                  List.filter_map
+                    (fun (pa : E.path) -> match (pa.p_fin, target_of c.tx pa.p_fin) with E.At_loop x, Some t when t.cid = lc.cid -> Some (x.fs, x.rem) | _ -> None)
+                    (Option.value ~default:[] (Hashtbl.find_opt ir_paths c.cid)))
+                !ircuts
+            in
+            let c0 = loop_comps lp.fs0 lp.rem0 in
+            let keep =
+              List.filter
+                (fun n ->
+                  let v0 = List.assoc n c0 in
+                  List.for_all (fun (fs, rem) -> loop_shape fs <> loop_shape lp.fs0 || match List.assoc_opt n (loop_comps fs rem) with Some v -> v == v0 | None -> false) arrivals)
+                lp.consts
+            in
+            if List.length keep <> List.length lp.consts then (
+              lp.consts <- keep;
+              explore_ir ~again:true lc;
+              fix := true))
+      !ircuts
+  done;
+  (* the shapes: every arrival's frame state as the first's *)
+  List.iter
+    (fun c ->
+      List.iter
+        (fun (pa : E.path) ->
+          match (pa.p_fin, target_of c.tx pa.p_fin) with
+          | E.At_loop { fs; _ }, Some ({ lp = Some lp; _ } as t) -> if loop_shape fs <> loop_shape lp.fs0 then loop_issues := Printf.sprintf "loop head %s: frame states of different shapes" t.label :: !loop_issues
+          | _ -> ())
+        (Option.value ~default:[] (Hashtbl.find_opt ir_paths c.cid)))
+    !ircuts;
   (* handlers: the kont after an ~on fires, from a cut inside its machine *)
   let handler_cuts =
     List.filter_map
@@ -278,13 +483,14 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
         let uses =
           List.concat_map
             (fun (pa : E.path) ->
-              let evs = List.concat_map (function E.Slot { oe; tx; _ } -> var_syms oe @ var_syms tx | E.Pop _ -> [] | E.Push (_, l) -> List.concat_map var_syms l | _ -> []) pa.p_evs in
+              let evs = List.concat_map (function E.Slot { oe; tx; _ } -> var_syms oe @ var_syms tx | E.Seg { len; _ } -> var_syms len | E.Pop _ -> [] | E.Push (_, l) -> List.concat_map var_syms l | _ -> []) pa.p_evs in
               let pcs = List.concat_map var_syms pa.p_pc in
               let fin =
                 match pa.p_fin with
-                | E.At_state k ->
-                    let tc = find_ircut c.tx k in
+                | E.At_state _ | E.At_loop _ ->
+                    let tc = Option.get (target_of c.tx pa.p_fin) in
                     List.concat_map (fun w -> var_syms (word_val pa.p_vars w)) (get_live tc)
+                    @ (match pa.p_fin with E.At_loop { fs; rem; _ } -> List.concat_map (fun (_, t) -> var_syms t) (loop_comps fs rem) | _ -> [])
                 | E.Done -> List.concat_map (fun w -> var_syms (word_val pa.p_vars w)) (entry_live () @ result_words)
                 | _ -> []
               in
@@ -350,8 +556,8 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
            List.iter
              (fun (pa : E.path) ->
                match pa.p_fin with
-               | E.At_state k ->
-                   let tc = find_ircut c.tx k in
+               | E.At_state _ | E.At_loop _ ->
+                   let tc = Option.get (target_of c.tx pa.p_fin) in
                    let rt = Option.value ~default:[] (Hashtbl.find_opt rel_of tc.cid) in
                    let fv id = sub (E.IM.find id pa.p_vars) in
                    let keep = List.filter (fun (v, t) -> fv v == (match t with `P pid -> S.var (E.Names.param pid) (List.assoc pid params) | `V u -> fv u)) rt in
@@ -361,6 +567,40 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
          !ircuts
      done));
   let rels c = Option.value ~default:[] (Hashtbl.find_opt rel_of c.cid) in
+  (* ---- tx pin levels at the IR cuts (a Houdini fixpoint over the IR
+     paths): entries start at rest, handler targets know nothing, the
+     rest start with every tx pin at idle and keep a level only while
+     every IR path into the cut ends with it *)
+  let pin_of : (int, (int * Protodsl.Ir.level) list) Hashtbl.t = Hashtbl.create 16 in
+  (let all_ok = Hashtbl.fold (fun _ ps ok -> ok && List.for_all (fun (pa : E.path) -> match pa.p_fin with E.Bound _ | E.Unsup _ -> false | _ -> true) ps) ir_paths true in
+   let handler_targets = List.map (fun (tc, _, _) -> tc.cid) handler_cuts in
+   let entry_ids = List.map (fun (c, _) -> c.cid) entry_cuts in
+   let base = idle_levels ~f:(fun p -> !idle_only p) lines in
+   List.iter
+     (fun c ->
+       Hashtbl.replace pin_of c.cid
+         (if List.mem c.cid entry_ids then idle_levels lines else if List.mem c.cid handler_targets || not all_ok then base else idle_levels lines))
+     !ircuts;
+   if all_ok then (
+     let changed = ref true in
+     while !changed do
+       changed := false;
+       List.iter
+         (fun c ->
+           let start = Option.value ~default:[] (Hashtbl.find_opt pin_of c.cid) in
+           List.iter
+             (fun (pa : E.path) ->
+               match target_of c.tx pa.p_fin with
+               | Some tc when not (List.mem tc.cid entry_ids) ->
+                   let _, known = idle_track ~start lines pa.p_evs in
+                   let cur = Option.value ~default:[] (Hashtbl.find_opt pin_of tc.cid) in
+                   let keep = List.filter (fun (p, l) -> List.assoc_opt p known = Some l || List.mem (p, l) base) cur in
+                   if List.length keep <> List.length cur then (Hashtbl.replace pin_of tc.cid keep; changed := true)
+               | _ -> ())
+             (Option.value ~default:[] (Hashtbl.find_opt ir_paths c.cid)))
+         !ircuts
+     done));
+  let pin_start (c : ircut) = Option.value ~default:[] (Hashtbl.find_opt pin_of c.cid) in
   (* ---- ISA side ---- *)
   let env_page_init cutname off = S.var (Printf.sprintf "j.%s.pg%d" cutname off) 16 in
   let cuts : cut list ref = ref [] in
@@ -370,6 +610,16 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
   in
   let find_cut ir addr key = List.find_opt (fun c -> c.ir.cid = ir.cid && c.addr = addr && c.key = key) !cuts in
   let cut_name c = Printf.sprintf "c%d_%d" c.ir.cid c.addr in
+  (* a location set *)
+  let set_loc (st : X.st) l v : X.st =
+    match l with
+    | "Z" -> { st with fl = { st.fl with z = v } } | "C" -> { st with fl = { st.fl with c = v } } | "N" -> { st with fl = { st.fl with n = v } } | "P" -> { st with fl = { st.fl with p = v } }
+    | _ when String.starts_with ~prefix:"lost" l -> let p = int_of_string (String.sub l 4 (String.length l - 4)) in X.set_port st p { (X.port st p) with lost = v }
+    | _ when String.starts_with ~prefix:"mis" l -> let p = int_of_string (String.sub l 3 (String.length l - 3)) in X.set_port st p { (X.port st p) with mis = v }
+    | _ when l.[0] = 'r' -> X.setr st (int_of_string (String.sub l 1 1)) v
+    | _ when String.starts_with ~prefix:"pg" l -> { st with page = E.IM.add (int_of_string (String.sub l 2 (String.length l - 2))) v st.page }
+    | _ -> st
+  in
   (* the initial ISA state of a cut *)
   let start_state c =
     let n = cut_name c in
@@ -404,8 +654,16 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
         E.IM.empty c.key.fresh
     in
     let sflags = List.fold_left (fun m (k, v) -> E.IM.add k (match List.assoc_opt v vars with Some _ when List.mem (v, 0) lv -> S.bit (wv (v, 0)) 0 | _ -> fl (Printf.sprintf "sf%d" k)) m) E.IM.empty cert.flags in
-    { X.r; fl = { z = fl "Z"; c = fl "C"; n = fl "N"; p = fl "P" }; pc = c.addr; lr = c.key.lr; page = !page; ons = Array.of_list c.key.ons; ports; sflags; evs = []; cond = []; run = 0;
-      samples = E.SM.empty; pos = E.SM.empty; fuel = 6000; ns = ""; fired = false; cph = E.IM.empty }
+    let st =
+      { X.r; fl = { z = fl "Z"; c = fl "C"; n = fl "N"; p = fl "P" }; pc = c.addr; lr = c.key.lr; page = !page; ons = Array.of_list c.key.ons; ports; sflags; evs = []; cond = []; run = 0;
+        samples = E.SM.empty; pos = E.SM.empty; fuel = 6000; ns = ""; fired = false; cph = E.IM.empty }
+    in
+    (* a loop head: its relations put the loop's symbols in their places *)
+    match c.ir.lp with
+    | None -> st
+    | Some lp ->
+        let ws = List.map (fun (n, (t : S.t)) -> (n, t.width)) (loop_comps lp.fs0 lp.rem0) in
+        List.fold_left (fun st (l, form, comp) -> set_loc st l (rel_form form (loop_sym c.ir.cid comp (List.assoc comp ws)))) st (List.rev c.lrel)
   in
   let env c = { X.ops = cert.ops; cert; line_of_port; chan_of; cuts = cut_addrs; page_init = env_page_init (cut_name c); crc_wide = (fun i -> match List.assoc_opt i cert.polys with Some (w, _) -> w > 16 | None -> false); split } in
   (* the value of a location in a final state *)
@@ -430,7 +688,7 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
   in
   let isa_paths : (string, X.path list) Hashtbl.t = Hashtbl.create 16 in
   let explore_isa c =
-    let k = cut_name c ^ String.concat "," (List.map fst c.cands) in
+    let k = cut_name c ^ String.concat "," (List.map fst c.cands) ^ "|" ^ String.concat "," (List.map (fun (l, f, n) -> Printf.sprintf "%s%c%s" l f n) c.lrel) in
     match Hashtbl.find_opt isa_paths k with
     | Some ps -> ps
     | None ->
@@ -441,16 +699,72 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
   (* the IR cuts an ISA path ending at [a] may meet, from cut [c] *)
   let targets c a =
     let paths = Option.value ~default:[] (Hashtbl.find_opt ir_paths c.ir.cid) in
-    List.filter_map (fun (pa : E.path) -> match pa.p_fin with E.At_state k -> let tc = find_ircut c.ir.tx k in if List.mem a tc.addrs then Some tc else None | _ -> None) paths
+    List.filter_map (fun (pa : E.path) -> match target_of c.ir.tx pa.p_fin with Some tc -> if List.mem a tc.addrs then Some tc else None | None -> None) paths
     |> List.sort_uniq (fun a b -> compare a.cid b.cid)
+  in
+  (* ---- loop heads: relations (Houdini, by models) ----
+     Candidates: an ISA location (a register, a page word, a flag, a
+     port flag) holds a loop comp in a form (rel_form). Kept while every
+     pair of paths into the head (an ISA path, an IR path with the same
+     decisions, their conditions satisfiable together) has it: one SMT
+     query per pair finds a model where some fail, those go, until none
+     does. *)
+  let lrel_cands (tc : ircut) (st : X.st) =
+    match tc.lp with
+    | None -> []
+    | Some lp ->
+        let homes_live = List.filter_map (fun w -> home w) (get_live tc) in
+        let comps = List.filter (fun (n, _) -> not (List.mem n lp.consts)) (loop_comps lp.fs0 lp.rem0) in
+        let regs = List.filter_map (fun i -> if List.mem (Cert.Reg i) homes_live then None else Some (Printf.sprintf "r%d" i)) (List.init 8 Fun.id) in
+        let pages = E.IM.bindings st.page |> List.filter_map (fun (off, _) -> if List.mem (Cert.Page off) homes_live then None else Some (Printf.sprintf "pg%d" off)) in
+        let flags = [ "Z"; "C"; "N"; "P" ] @ List.concat_map (fun (pt, _) -> [ Printf.sprintf "lost%d" pt; Printf.sprintf "mis%d" pt ]) (E.IM.bindings st.ports) in
+        List.concat_map
+          (fun (n, (t : S.t)) ->
+            List.concat_map (fun l -> (if t.width <= 16 then [ (l, 'z', n) ] else []) @ (if t.width < 16 then [ (l, 'h', n) ] else []) @ if t.width > 1 && t.width <= 16 then [ (l, 'r', n) ] else []) (regs @ pages)
+            @ if t.width = 1 then List.map (fun l -> (l, 'f', n)) flags else [])
+          comps
+  in
+  let rel_holds (st : X.st) comps (l, form, n) = match List.assoc_opt n comps with Some x -> S.eq (loc_val st l) (rel_form form x) | None -> S.fls in
+  (* the pairs into loop head [tc] at [a] from cut [c] along ISA path [pa] *)
+  let arrival_pairs c (pa : X.path) (tc : ircut) =
+    let start = pin_start c.ir in
+    let xd = decisions (norm (drop_idle_drives ~start lines pa.evs)) in
+    List.filter_map
+      (fun (ip : E.path) ->
+        match (ip.p_fin, target_of c.ir.tx ip.p_fin) with
+        | E.At_loop { fs; rem; _ }, Some t when t.cid = tc.cid && prefix xd (decisions (norm (drop_idle_drives ~start lines ip.p_evs))) -> Some (S.ands (pa.pc_cond @ ip.p_pc), loop_comps fs rem)
+        | _ -> None)
+      (Option.value ~default:[] (Hashtbl.find_opt ir_paths c.ir.cid))
+  in
+  let refine_lrel c (pa : X.path) (tc : ircut) cands =
+    let sub = rel_subst (rels c.ir) in
+    List.fold_left
+      (fun cands (pc, comps) ->
+        let rec go cands =
+          if cands = [] then []
+          else
+            let terms = List.map (fun r -> (r, rel_holds pa.final comps r)) cands in
+            let q = sub (S.band pc (S.bnot (S.ands (List.map snd terms)))) in
+            if S.to_bool q = Some false then cands
+            else
+              match S.Solver.check solver q with
+              | S.Solver.Unsat -> cands
+              | S.Solver.Sat m ->
+                  let ev = S.env_of m in
+                  let keep = List.filter_map (fun (r, t) -> if S.to_bool (S.eval ev (sub t)) = Some true then Some r else None) terms in
+                  if List.length keep = List.length cands then cands (* the model fails none: give up on all *) |> fun _ -> [] else go keep
+              | S.Solver.Unknown _ -> []
+        in
+        go cands)
+      cands (arrival_pairs c pa tc)
   in
   (* ---- the Houdini fixpoint ---- *)
   let work = Queue.create () in
-  let add_cut ir addr key cands handler =
+  let add_cut ?(lrel = []) ir addr key cands handler =
     match find_cut ir addr key with
     | Some c -> c
     | None ->
-        let c = { ir; addr; key; cands; handler } in
+        let c = { ir; addr; key; cands; handler; lrel } in
         cuts := !cuts @ [ c ];
         Queue.add c work;
         c
@@ -470,10 +784,11 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
               (fun tc ->
                 let key = key_of pa.final in
                 match find_cut tc a key with
-                | None -> ignore (add_cut tc a key (initial_cands tc pa.final) false)
+                | None -> ignore (add_cut ~lrel:(refine_lrel c pa tc (lrel_cands tc pa.final)) tc a key (initial_cands tc pa.final) false)
                 | Some c' ->
                     let keep = List.filter (fun (l, v) -> loc_val pa.final l == v) c'.cands in
-                    if List.length keep <> List.length c'.cands then (c'.cands <- keep; Queue.add c' work))
+                    let lkeep = if c'.lrel = [] then [] else refine_lrel c pa tc c'.lrel in
+                    if List.length keep <> List.length c'.cands || List.length lkeep <> List.length c'.lrel then (c'.cands <- keep; c'.lrel <- lkeep; Queue.add c' work))
               (targets c a)
         | _ -> ())
       ps;
@@ -512,7 +827,8 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
       let isaps = explore_isa c in
       (* the IR's relations at the cut, as assumptions *)
       let sub = rel_subst (rels c.ir) in
-      let irn = List.map (fun (pa : E.path) -> (pa, norm (drop_idle_drives lines pa.p_evs))) irps in
+      let start = pin_start c.ir in
+      let irn = List.map (fun (pa : E.path) -> (pa, norm (drop_idle_drives ~start lines pa.p_evs))) irps in
       List.iter
         (fun (xp : X.path) ->
           (match xp.fin with
@@ -524,7 +840,7 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
               | S.Solver.Sat _ -> refuted := Printf.sprintf "cut %s @%d: the ISA blocks for ever: %s\n ISA events: %s" c.ir.label c.addr m (String.concat "; " (List.map E.show_ev xp.evs)) :: !refuted
               | _ -> ())
           | _ -> ());
-          let xe = norm (drop_idle_drives lines xp.evs) in
+          let xe = norm (drop_idle_drives ~start lines xp.evs) in
           let xd = decisions xe in
           List.iter
             (fun ((ip : E.path), ie) ->
@@ -552,11 +868,18 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
                            | E.Avail (ch, f), E.Avail (ch', f') -> ch = ch' && f = f'
                            | E.Push (ch, _), E.Push (ch', _) -> ch = ch'
                            | E.Fired i, E.Fired j -> i = j
+                           | E.Seg a, E.Seg b -> a.sline = b.sline && a.level = b.level
                            | _ -> false)
                          ge gi
                   in
                   if not shape_ok then (
-                    why := Printf.sprintf "steps differ:\n ISA: %s\n IR:  %s" (String.concat "; " (List.map E.show_ev ge)) (String.concat "; " (List.map E.show_ev gi));
+                    (* the first step that differs, and a few around it *)
+                    let a = Array.of_list ge and b = Array.of_list gi in
+                    let same x y = E.show_ev x = E.show_ev y in
+                    let i = ref 0 in
+                    while !i < Array.length a && !i < Array.length b && same a.(!i) b.(!i) do incr i done;
+                    let win arr = let lo = max 0 (!i - 2) in String.concat "; " (List.map E.show_ev (Array.to_list (Array.sub arr lo (min (Array.length arr - lo) 6)))) in
+                    why := Printf.sprintf "steps differ at step %d (ISA %d steps, IR %d):\n ISA: ... %s\n IR:  ... %s" !i (Array.length a) (Array.length b) (win a) (win b);
                     None)
                   else
                     let pushes =
@@ -570,6 +893,9 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
                                  Hashtbl.replace cnt ch (e + 1);
                                  let nb = mask_entry ch (e mod E.chunks (chan_of ch).chan_width) in
                                  if nb = 0 then [] else [ S.eq (S.extract x (nb - 1) 0) (S.extract y (nb - 1) 0) ]
+                             | E.Seg a, E.Seg b when a.level <> Released ->
+                                 (* a released segment drives nothing: its length is timing *)
+                                 [ S.eq a.len (in_ticks (tick_of_line a.sline) b.len) ]
                              | _ -> [])
                            ge gi)
                     in
@@ -606,8 +932,8 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
                                      Option.map (fun xv -> S.eq (S.extract xv (iv.width - 1) 0) iv) xv)
                                    (List.sort_uniq compare (entry_live () @ result_words)))
                           | X.Fail e, E.Failed e' when e = e' -> Some []
-                          | X.At a, E.At_state k ->
-                              let tc = find_ircut c.ir.tx k in
+                          | X.At a, (E.At_state _ | E.At_loop _) ->
+                              let tc = Option.get (target_of c.ir.tx ip.p_fin) in
                               if not (List.mem a tc.addrs) then (why := Printf.sprintf "ISA reaches %d, IR state %s (at %s)" a tc.label (String.concat "," (List.map string_of_int tc.addrs)); None)
                               else
                                 Some
@@ -621,7 +947,7 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
                               why :=
                                 Printf.sprintf "ends differ: ISA %s, IR %s"
                                   (match xp.fin with X.Done -> "done" | Fail e -> "fail " ^ string_of_int e | At a -> "at " ^ string_of_int a | _ -> "?")
-                                  (match ip.p_fin with E.Done -> "done" | Failed e -> "fail " ^ string_of_int e | At_state k -> "state " ^ (find_ircut c.ir.tx k).label | _ -> "?");
+                                  (match ip.p_fin with E.Done -> "done" | Failed e -> "fail " ^ string_of_int e | At_state _ | At_loop _ -> "state " ^ (Option.get (target_of c.ir.tx ip.p_fin)).label | _ -> "?");
                               None
                         in
                         Option.map (fun f -> S.ands (pushes @ sl @ f)) fin
@@ -709,6 +1035,7 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
       | _ -> unsup := Printf.sprintf "the pre-run at %d: an op TV cannot run straight" addr :: !unsup)
     (if !cuts = [] then [] else cert.prerun);
   if !prerun_issues <> [] then refuted := !refuted @ [ String.concat "; " !prerun_issues ];
+  unsup := !unsup @ List.sort_uniq compare !loop_issues;
   let dt = Unix.gettimeofday () -. t0 in
   let subject = cert.board ^ "/" ^ cert.instance in
   let n_isa = List.fold_left (fun s c -> s + List.length (explore_isa c)) 0 !cuts in
