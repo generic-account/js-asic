@@ -548,8 +548,8 @@ let pin_no st (p : pin) =
    rx pins a tx port reads): a plain copy in a condition entry, which the
    image places in 0-3 (bchip's nets); the code's net k (csel, rnet) is
    the k-th such entry *)
-let net_of st (p : pin) =
-  let e = Cond_net.net st.cn p in
+let net_of ?filt st (p : pin) =
+  let e = Cond_net.net ?filt st.cn p in
   match List.find_index (( = ) e) st.cn.net with
   | Some i ->
       if i >= 4 then issue st "more than 4 chip nets (%s)" p.pin_name;
@@ -4422,7 +4422,8 @@ let line_conf st (l : line) ~recv ~chars ~readback =
         (data, Some ({ mode = cmode; pa = max 1 (if first_low then tl else th); pb = max 1 (if first_low then th else tl); ext = [] }, if first_low then 0xFFFF else 0))
         (* /r3-b1 *)
   | Clocked_by { clock; sample; t_hold; _ } ->
-      let k = net_of st clock in
+      (* r4-netf: an open-drain clock (I2C's SCL) through the filter *)
+      let k = net_of ~filt:(Cond_net.clock_filt clock) st clock in
       ({ mode = base lor Pm.ck lor Pm.csel k lor edge_bit sample; pa = time_min t_hold; pb = 1; ext = rnet }, None)
   | Pulses _ -> assert false
 
@@ -7056,6 +7057,8 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
                  thr = (match e.thr with Static n -> n | Runtime _ -> 0);
                  ts = e.tick;
                  low = Cond_net.low st.cn k;
+                 pair = e.pair;
+                 filt = e.filt;
                  owned = List.mem k st.cn.fired || e.restarts <> [] || (match e.thr with Runtime _ -> true | Static _ -> false);
                })
              st.cn.es;

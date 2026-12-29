@@ -286,7 +286,14 @@ let pin_feat q =
    package's stamps and filters) *)
 let cond_params () =
   if Chip_pkg.Pkg.is_default then { Cond.chip with silicon = silicon () }
-  else { Cond.chip with silicon = silicon (); stamp_entries = pkg.cond_stamps; filt_entries = pkg.cond_filters }
+  else
+    { Cond.chip with
+      silicon = silicon ()
+    ; stamp_entries = pkg.cond_stamps
+    ; filt_entries = pkg.cond_filters
+    ; cascade = Chip_pkg.Pkg.has pkg "cascade"
+    ; netf = Chip_pkg.Pkg.has pkg "netf"
+    }
 
 (* the port interface (the same for every class: absent features are
    constants inside) *)

@@ -12,11 +12,11 @@
 
    | package | threads | ports | pin mux | ~on | cond stamps/filters | data SRAM |
    | default | 8       | 20    | no (port p on pin p) | 4 | 4 / 4 | 2P_1024x16 |
-   | A       | 8       | 10    | yes      | 2   | 0 / 0               | 1P_1024x16 |
-   | A8      | 8       | 8     | yes      | 2   | 0 / 0               | 1P |
-   | B       | 6       | 6     | yes      | 2   | 0 / 0               | 1P |
-   | B8      | 6       | 8     | yes      | 2   | 0 / 0               | 1P |
-   | C       | 4       | 6     | yes      | 2   | 0 / 0               | 1P |
+   | A       | 8       | 10    | yes      | 2   | 0 / 2               | 1P_1024x16 |
+   | A8      | 8       | 8     | yes      | 2   | 0 / 2               | 1P |
+   | B       | 6       | 6     | yes      | 2   | 0 / 2               | 1P |
+   | B8      | 6       | 8     | yes      | 2   | 0 / 2               | 1P |
+   | C       | 4       | 6     | yes      | 2   | 0 / 2               | 1P |
 
    Pins: always the 20 port pins of the TT top, numbered as the default
    chip's ports: uio[k] = k (0..7), uo[k] = 8 + k (0..6), ui[k] = 15 + k
@@ -99,7 +99,7 @@ let mux_pkg name ~threads ~ports =
   ; feat = [ (Lead, [ "-code" ]); (Uio, [ "-code" ]); (Uo, [ "+od"; "+stamp" ]) ]
   ; on_entries = 2
   ; cond_stamps = 0
-  ; cond_filters = 0
+  ; cond_filters = 2 (* the I2C spike filter (F10, with netf) *)
   ; data_sram = One_port
   ; hw = [ "yield"; "cascade"; "hsnap"; "netf" ]
   }

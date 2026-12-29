@@ -58,7 +58,7 @@ version; readers reject a version they do not know.
 | IR | `dsl/src/ir.ml` | `Ir.version` 2 | interpreter, checker, both compilers, image builder, trace tolerances |
 | ISA encoding (A; B deleted in round 4, never built) | `hw/src/bisa.ml` | `Bisa.version` 5 (ISA A rev 2 + undefined-opcode fault + the condition unit; SFLG's opcode 45 undefined; 4: an RX OUT with keep reads its register, the hunt pattern: a RAW, no encoding change; 5: AT exact for 5 <= T - w <= 4098, T - w = 4 marked late) | compiler (`compile/barrel_*`), image, ISA interpreter (`compile/barrel_check.ml`), the RTL decoder (`hw/src/bdecode.ml`) |
 | port interface | `hw/src/tport.ml` (spec §1-6) | `Tport.version` 3 (2: late, x8 tick; 3, rev-tport: lanes released under od, an es RX word after any item waits for its edge, no phantom edge after a mode write, AT exact from T - w = 5; a repeating TX word is legal at n = 16 only, no keep / arb) | barrel.ml's W stage, bchip, the compiler's port model |
-| condition unit | `hw/src/cond.ml` | `Cond.version` 3 (the counters' tick select, restarted prescaler) | bchip, the compiler's cond net (`dsl/src/cond_net.ml`), TV |
+| condition unit | `hw/src/cond.ml` | `Cond.version` 4 (the counters' tick select, restarted prescaler; 4: the counter cascade, ts 3 counts the previous entry's wraps (token cascade), and a filtered entry's f on the nets (token netf; the mux packages' cond_filters 2)) | bchip, the compiler's cond net (`dsl/src/cond_net.ml`), TV |
 | program image + host protocol | `hw/src/bhost.ml` | `Bhost.version` 10 (shared clocks, first start, cond records, cond tick select, go clears the cond counts, the boot leaves thread 0 idle; 8 merges round 4's two 7s: every entry's ready cycle is counted at C's rule, the RTL's only issue policy, and the chip packages' `pkg` and `pinmux` records and the 1P host's `host_gap`, in the non-default packages; 9: the chip ID, a read-only register at 0x32E0 (bchip): the package's number and the Bhost, Bisa, Tport and Cond versions; the image records it (`id`) and the host checks it before the load; 10: the 1P host's `host_gap` is 8 (data1p's proven read bound less 2), chip token `yield` keeps no slot entry empty when the image shows a free data SRAM cycle in every 8, `hsnap` makes a 16-bit read (low byte, then high, one frame) untorn) | image builder (writer), e2e (reader, host), a board host driver |
 | chip package | `hw/pkg/pkg.ml` (`CHIP_PKG`) | packages `default` (today's chip), `A`, `A8`, `B`, `B8`, `C` (docs/studies/packages.md): threads, ports, any-pin mux, port classes, ~on entries, cond stamps / filters, 1P data SRAM | the RTL (barrel, bchip, bhost, data1p), the checker (`Proto.Barrel`), the compiler and image builder, the props, e2e, `make rev`, `make pnr PKG=`, `make formal-pkg PKG=` |
 | trace format + comparator | `dsl/src/trace.ml` | `Trace.version` 1 | e2e (interpreter and RTL sides), `compile/barrel_trace.ml` (ISA interpreter, untimed) |
@@ -301,7 +301,13 @@ SRAMs, 71.8% core use, longest path 8.69 ns.
     (dali's 0.5 s bus down, dmx512's 1 s timeout) is still refused: the
     thread cannot count it while running the state, and the unit's
     counters cannot reset a count of pulses on a break (a hardware tick
-    cascade would).
+    cascade would). Round 4 (r4-t1-cond, token cascade, Cond 4): a
+    cascade pair (held, then ts 3) holds any k x u cycles in two entries,
+    exact (u = 1: to 0.28 s), the rest h mod u chained after it
+    (Cond_net chain): dali's controller and dmx512's receiver compile, but
+    need 9 and 5 counter entries of 4 (each long stable is 3: the pair
+    and a remainder of 15); sdi12's recorder compiles (2 entries for
+    87 ms, 6 before).
   - **steps between transfers**: the compiler's timing check is per
     transfer (and per loop: throughput only), so the line setup and DRV
     between two sends, or a receive's restart, are not counted against

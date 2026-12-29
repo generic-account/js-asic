@@ -196,6 +196,21 @@ yield costs nothing measurable (it removes a term); the t_ok → t_req →
 SRAM address path is at most 8.7 ns of the 16.7 ns cycle. hsnap is 17
 flops, +0.2 to +1.7k in these runs.
 
+Condition unit v4 (round 4, r4-t1-cond; cond.ml §1, Cond 4): the counter
+cascade (token cascade: ts 3 counts the previous entry's wraps, an entry
+whose successor is cascaded restarts at its thr and wraps in held mode)
+and the filtered nets (token netf, with cond_filters 2 in the mux
+packages: a filtered entry with N > 1 puts f on the nets). The mux
+packages' unit alone (hw/bin/cond_blocks.ml cond_pkg_*, silicon build):
+33,819 µm², 2.06 ns; + cascade 34,614 (+795; without the restart at thr,
+the sketch's wrap alone, +290, but a held time is then a multiple of
+4096 u plus up to two more entries); + 2 filters 34,600 (+781); + 2
+filters and netf 34,829 (+1,010); both 35,644 (+1,825), 2.44 ns. Whole
+chip (hw/pkg_area.sh): B 357,846 → 359,047 µm² (+1.2k), 8.11 → 8.20 ns;
+C 331,232 → 333,440 (+2.2k), 9.23 → 9.08 ns. With one token dropped the
+whole-chip deltas are within synthesis noise (±1k): B 357,067 without
+cascade, 359,287 without F10; C 332,595 and 333,591.
+
 The standalone tport numbers include a few tie cells for constant
 outputs; these disappear in the chip. Each port's gates are dllrq + and2
 (the PDK excludes lgcp_1).
