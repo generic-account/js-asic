@@ -889,13 +889,16 @@ let create_probed (i : _ I.t) : _ O.t * probe =
     |: mux2 drv (fb Tport.f_tx) (zero fw)
   in
   (* the @T guard (H3): the delay d = T - w - 3 (w this cycle) is exact for
-     1 <= d <= 4095 (T - w in 4..4098) on an idle port. Otherwise the
-     segment is still written, marked f_late (the port sets its sticky
-     flag late): d <= 0 (T is past or too near) saturates to 1, the next
-     item starts as soon as it can; 4096 <= d < 2^15 saturates to 4095; a
-     busy port queues it as it is. *)
+     2 <= d <= 4095 (T - w in 5..4098) on an idle port: the segment is
+     in the port's buffer at w + 1, so the next item is accepted at w + 2
+     at the earliest, the latest it can be for a segment of 2 (tport
+     section 3, successor due; rev-tport 5: d = 1 lands a cycle late).
+     Otherwise the segment is still written, marked f_late (the port sets
+     its sticky flag late): d <= 1 (T is past or too near) saturates to
+     1, the next item starts as soon as it can; 4096 <= d < 2^15
+     saturates to 4095; a busy port queues it as it is. *)
   let delay = wp_t -: time -:. 3 in
-  let d_past = msb delay |: (delay ==:. 0) in
+  let d_past = msb delay |: (select delay 15 1 ==:. 0) in
   let d_far = ~:(msb delay) &: (select delay 14 Tport.default.w <>:. 0) in
   let at_late = d_past |: d_far |: wsel i.p_busy in
   let delay =
