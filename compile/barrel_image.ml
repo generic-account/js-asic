@@ -173,13 +173,13 @@ let needs_of (m, x) =
     [ (P.od, "od"); (P.manch, "manch"); (P.ck, "ck"); (P.es, "es"); (P.rsy, "rsy"); (P.hs, "hs"); (P.lanes, "lanes") ]
   @ List.filter_map (fun (k, n) -> if List.mem k x then Some n else None)
       [ (P.x_rnet, "rnet"); (P.x_co, "co"); (P.x_tick, "tick"); (P.x_stuff, "stuff"); (P.xl_need Js_asic.Tport.xl_rel, "nrzi"); (P.xl_need Js_asic.Tport.xl_inv, "nrzi");
-        (P.xl_need Js_asic.Tport.xl_end, "lend"); (P.xl_need Js_asic.Tport.xl_pair, "pair") ]
+        (P.xl_need Js_asic.Tport.xl_end, "lend"); (P.xl_need Js_asic.Tport.xl_pair, "pair"); (P.xl_need Js_asic.Tport.xl_keep, "ahead") ]
   |> List.sort_uniq compare
 
 let has (f : Js_asic.Tport.features) = function
   | "od" -> f.od | "manch" -> f.manch | "ck" -> f.ck | "es" -> f.es | "rsy" -> f.rsy | "hs" -> f.hs | "lanes" -> f.lanes
   | "rnet" -> f.rnet | "co" -> f.co | "tick" -> f.tick > 0
-  | "stuff" -> f.stuff | "nrzi" -> f.nrzi | "lend" -> f.lend | "pair" -> f.pair | _ -> true
+  | "stuff" -> f.stuff | "nrzi" -> f.nrzi | "lend" -> f.lend | "pair" -> f.pair | "ahead" -> f.ahead | _ -> true
 
 (* [uses]: pin -> the features its configuration uses. A matching of
    pins to ports (augmenting paths): pin 0 takes port 0 (the lead, whose
@@ -189,7 +189,7 @@ let allocate_pins (uses : (int * string list) list) =
   let n = Js_asic.Bchip.ports in
   let feat = Array.init n Js_asic.Bchip.port_feat in
   let ok p (q, need) = List.for_all (has feat.(p)) need && ((not (List.mem "lanes" need)) || (p = 0 && q = 0)) in
-  let rank p = List.length (List.filter (has feat.(p)) [ "od"; "manch"; "ck"; "es"; "rsy"; "hs"; "lanes"; "rnet"; "co"; "tick"; "stuff"; "nrzi"; "lend"; "pair" ]) in
+  let rank p = List.length (List.filter (has feat.(p)) [ "od"; "manch"; "ck"; "es"; "rsy"; "hs"; "lanes"; "rnet"; "co"; "tick"; "stuff"; "nrzi"; "lend"; "pair"; "ahead" ]) in
   let order (q, need) =
     let c = List.filter (fun p -> ok p (q, need)) (List.init n Fun.id) in
     let c = List.stable_sort (fun a b -> compare (rank a) (rank b)) c in
@@ -890,9 +890,6 @@ let rec build ?(caps = Barrel_caps.current ()) ?(asks = []) ?(limit = max_slots)
     | None -> false
   in
   let need = List.fold_left (fun s (_, _, _, _, _, _, _, k) -> s + k) 0 threads in
-  (* JS_BARREL_SPARE=all: bump now-timed threads too (a measurement knob:
-     their delays are sized for the compiled slot count) *)
-  let spare_all = Sys.getenv_opt "JS_BARREL_SPARE" = Some "all" in
   let threads =
     if need > limit || Sys.getenv_opt "JS_BARREL_SPARE" = Some "0" then threads
     else
@@ -904,7 +901,7 @@ let rec build ?(caps = Barrel_caps.current ()) ?(asks = []) ?(limit = max_slots)
         Array.iteri
           (fun i (tid, ii, bi, r, entries, regs, ports, k) ->
             let k' = if k < 2 then 2 else if k < 4 then 4 else 8 in
-            if k < 8 && total () - k + k' <= limit && (spare_all || not (now_timed bi)) then (
+            if k < 8 && total () - k + k' <= limit && not (now_timed bi) then (
               a.(i) <- (tid, ii, bi, r, entries, regs, ports, k');
               bumped := true))
           a

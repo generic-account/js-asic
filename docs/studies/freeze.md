@@ -61,6 +61,22 @@ table.
   queued item, which then starts at the end of the packet. That is the
   reply after the EOP. A second pending item (psel's storage, F16) is the
   bigger version and is deferred.
+
+  Built (r4-tier2-ahead, 2026-12-29): feature ahead, token +ahead on
+  package C's port 1, tport.ml section 10, Tport 5. The result register
+  is always on with the token; the two USB rules are one config bit, x9
+  keep, so code that does not set it sees section 9's lend. Proven:
+  tport_props' ghost extended from section 10's text (instance Ahead,
+  formal/tport_ahead.sby, k-induction PASS; three RTL mutations each
+  caught in the base case). Area (barrel_blocks, C's uio class): 14,811
+  -> 15,532 um2 (+721: 16 flops, 2 latches), block path 4.80 -> 4.85 ns;
+  whole chip C (hw/pkg_area.sh, against the same tree without the
+  token): 334.85k -> 335.36k (+0.5k, inside abc's 1-2k spread), longest
+  path 8.50 -> 8.39 ns. Port tests (test_tport.ml "ahead: ..."): the
+  reply queued behind a token's EOP starts 13 cycles (2.6 bits) after the
+  host's SE0-to-J at host clock x1.0, x1.0025, x0.9975 (USB: 10..32);
+  the next packet's hunt queued behind the EOP reads a DATA0 sent 2 bits
+  after it.
 - **Channel cursor (F6).** One mechanism covers four asks:
   - take / rewind (flow.md §4);
   - lang-ext ask 3 (`stream ~keep` / `commit`: commit is COMMIT, keep is

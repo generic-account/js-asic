@@ -116,7 +116,12 @@ let a = mux_pkg "A" ~threads:8 ~ports:10
 let a8 = mux_pkg "A8" ~threads:8 ~ports:8
 let b = mux_pkg "B" ~threads:6 ~ports:6
 let b8 = mux_pkg "B8" ~threads:6 ~ports:8
-let c = mux_pkg "C" ~threads:4 ~ports:6
+(* C: Tier 2 (freeze.md); F8 + F9, port 1's lookahead: token +ahead on
+   the uio class (tport.ml section 10) *)
+let c =
+  let p = mux_pkg "C" ~threads:4 ~ports:6 in
+  { p with feat = List.map (fun (k, t) -> if k = Uio then (k, t @ [ "+ahead" ]) else (k, t)) p.feat }
+;;
 let all = [ default; a; a8; b; b8; c ]
 
 (* a package's number in the chip ID (bchip's ID register, Bhost

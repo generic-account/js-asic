@@ -59,6 +59,13 @@
       deposit of the bits so far, lost, the queue dropped (an item
       accepted then kept), the port idle. pair: aux = ~level, driven with
       the pin; a segment with mon drives aux = level.
+   9. Lookahead (tport.ml section 10; the instance [Ahead], and the class
+      proofs of a package with +ahead): ready is the queue's two places
+      alone (no hold for a keep word's last bit or a held result); with
+      x9 keep, a lend end leaves the pending item queued (and accepts an
+      item written then), which starts as if written to the idle port in
+      that cycle; a hunting read that sees the net is dropped and the hunt
+      starts again from the idle line.
    Also: reads from net[rsel] (rnet); mon / arb per item; STOP drops a
    held result.
    Helpers, for induction: the port's registers equal the ghost's (queue
@@ -179,7 +186,7 @@ let create (i : _ I.t) =
   let gxt = reg spec ~enable:(cfgx Tport.x_tick) (sel_bottom i.wd 2 &: mask 2 T.xtick_present) in
   (* the line features' registers (section 9), as written *)
   let gxs = reg spec ~enable:(cfgx Tport.x_stuff) (sel_bottom i.wd 5 &: mask 5 (fun k -> ft.stuff && k < 5)) in
-  let gxl = reg spec ~enable:(cfgx Tport.x_line) (sel_bottom i.wd 6 &: mask 6 T.xline_present) in
+  let gxl = reg spec ~enable:(cfgx Tport.x_line) (sel_bottom i.wd 7 &: mask 7 T.xline_present) in
   let s_on = bit gxs Tport.xs_on
   and s_eq = bit gxs Tport.xs_eq
   and s_k = select gxs 4 2 in
@@ -187,7 +194,8 @@ let create (i : _ I.t) =
   and inv = bit gxl Tport.xl_inv
   and e_on = bit gxl Tport.xl_end
   and e_sel = bit gxl Tport.xl_esel
-  and pair = bit gxl Tport.xl_pair in
+  and pair = bit gxl Tport.xl_pair
+  and lkeep = bit gxl Tport.xl_keep in
   let rn = bit gxr Tport.xr_rn
   and rsel = bit gxr Tport.xr_rsel
   and co = bit gxc Tport.xc_co
@@ -307,7 +315,9 @@ let create (i : _ I.t) =
   let elig = q0v &: ~:q0s &: ~:head_in_buf in
   (* a keep word in its last bit (not while hunting: no result is near) *)
   let blk = q0v &: q0s &: q0keep &: (gk ==: q0n) &: ~:ghunt in
-  let txr = ~:(q1v |: head_in_buf) &: ~:gres &: ~:blk in
+  (* ahead (section 10): the result has a register of its own, so only
+     the queue's places decide ready *)
+  let txr = ~:(q1v |: head_in_buf) &: (if ft.ahead then vdd else ~:gres &: ~:blk) in
   let edge_wait = ~:q0seg &: ~:q0tx &: (es |: rsy) in
   let dom = gdrv &: (~:glvl |: (if ft.pair then pair else gnd)) in
   let mrx = manch &: ~:q0tx in
@@ -369,6 +379,13 @@ let create (i : _ I.t) =
   in
   (* lend: the read ends the RX word *)
   let glend = if ft.lend then e_on &: perd &: ~:q0tx &: q0keep &: mux2 e_sel (bit i.nets 1) (bit i.nets 0) else gnd in
+  (* ahead with x9 keep (section 10): a read of a hunting word that sees
+     the net is no end: the hunt starts again, as from idle *)
+  let kp = if ft.ahead && ft.lend then lkeep else gnd in
+  let grst = kp &: glend &: ghunt in
+  let glend = glend &: ~:grst in
+  (* ... and the end keeps the queue *)
+  let gdrop = glend &: ~:kp in
   let mis = mis |: (perd &: stf &: ~:q0tx &: (rxbit ^: sval) &: ~:glend) in
   (* the bits read, shifted in at the top (bisa.ml IN: the word in
      q[d-1:d-n]); the bit sent is bit gk of the item's data (a repeat
@@ -380,7 +397,7 @@ let create (i : _ I.t) =
   let found =
     mux q0n (List.init d ~f:(fun j -> eq_ (sel_bottom hist_new (j + 1)) (sel_bottom q0dat (j + 1))))
   in
-  let gmatch = ghunt &: perd &: found &: ~:glend in
+  let gmatch = ghunt &: perd &: found &: ~:glend &: ~:grst in
   let perd_d = perd &: ~:ghunt &: ~:stf &: ~:glend in
   (* the last data bit's read ends the word unless a stuff bit is due
      after it (then that stuff bit's read does) *)
@@ -397,7 +414,7 @@ let create (i : _ I.t) =
   let over = deposit &: gres &: ~:(i.rd) in
   (* the bus: an item is accepted when ready *)
   (* an item written as lend ends the word goes with the dropped queue *)
-  let acc = w_item &: txr &: ~:lost &: ~:glend in
+  let acc = w_item &: txr &: ~:lost &: ~:gdrop in
   let f_n = sel_bottom i.f lb
   and f_tx = bit i.f Tport.f_tx
   and f_keep = bit i.f Tport.f_keep
@@ -411,7 +428,7 @@ let create (i : _ I.t) =
   (* the queue after this cycle: the head leaves (a segment as it starts,
      a word at its last read unless it repeats); the pending one moves up;
      an accepted item goes in the first free place *)
-  let q1v' = q1v' &: ~:glend in
+  let q1v' = q1v' &: ~:gdrop in
   let pop0 = startseg |: take |: tail |: glend in
   let q0v_a = mux2 pop0 q1v' q0v in
   let q1v_a = q1v' &: ~:pop0 in
@@ -419,7 +436,10 @@ let create (i : _ I.t) =
   and push1 = acc &: q0v_a in
   q0v <== reg spec (mux2 w_stop gnd (q0v_a |: push0));
   q1v <== reg spec (mux2 w_stop gnd (q1v_a |: push1));
-  gy <== reg spec acc;
+  (* the head sits in the buffer for a cycle: an item just accepted, or
+     (keep) the pending one at a lend end, which starts as if written to
+     the idle port then *)
+  gy <== reg spec (acc |: (glend &: q1v' &: ~:w_stop));
   (* head fields: from the pending one, from the bus, or updated by a read *)
   let head_from_q1 = pop0 &: q1v' in
   let hsel ~q1 ~bus ~cur = mux2 head_from_q1 q1 (mux2 push0 bus cur) in
@@ -463,7 +483,7 @@ let create (i : _ I.t) =
   ghunt <== reg spec (mux2 (w_stop |: gmatch |: glend) gnd (mux2 gstart vdd ghunt));
   (* before the hunt: idle_lvl bits as the line decodes them *)
   let hidle = if ft.nrzi then mux2 rel inv (idle_lvl ^: inv) else idle_lvl in
-  ghist <== reg spec (mux2 gstart (repeat hidle d) (mux2 (ghunt &: perd) hist_new ghist));
+  ghist <== reg spec (mux2 (gstart |: grst) (repeat hidle d) (mux2 (ghunt &: perd) hist_new ghist));
   gn <== reg spec (mux2 acc f_n gn);
   glast
   <== reg spec (mux2 startseg q0last (mux2 tail last' glast));
@@ -585,7 +605,7 @@ let create (i : _ I.t) =
   (* the line features' state *)
   let idle_ev = w_stop |: (idle &: ~:gseg) |: glend in
   let counted = perd &: (~:ghunt |: gmatch) in
-  gline <== (if ft.nrzi then reg spec (mux2 perd rx (mux2 g_off idle_lvl (mux2 startseg q0keep gline))) else gnd);
+  gline <== (if ft.nrzi then reg spec (mux2 grst idle_lvl (mux2 perd rx (mux2 g_off idle_lvl (mux2 startseg q0keep gline)))) else gnd);
   grun <== reg spec (mux2 (idle_ev |: startseg) (zero 3) (mux2 (stc &: counted) run' grun));
   gpv <== (if ft.stuff then reg spec (mux2 counted b_now gpv) else gnd);
   gstf <== reg spec (mux2 (idle_ev |: startseg) gnd (mux2 word_ev stf_next gstf));
@@ -629,7 +649,8 @@ let create (i : _ I.t) =
     ; ghunt ==> ~:gtrl
     ; (q0v &: q0s &: ~:stc) ==> ~:(gstf |: gtrl)
     ; eq m.same gsame
-    ; ~:(m.full &: m.res)
+    ; (if ft.ahead then vdd else ~:(m.full &: m.res))
+    ; eq m.hrst grst
     ; (* helpers: the port's registers are the ghost's *)
       eq m.cv (q0v &: ~:head_in_buf)
     ; eq m.full (q1v |: head_in_buf)
@@ -699,7 +720,7 @@ let create (i : _ I.t) =
            &: eq m.b_n (mux2 q1v q1n q0n))
     ; eq m.b_n gn
     ; (~:(m.cv) &: ~:(m.ph ==:. Tport.ph_off)) ==> eq m.k_last glast
-    ; gres ==> eq m.buf gbuf
+    ; gres ==> eq m.qr gbuf
     ; eq m.ph gph
     ; eq m.sg gseg
     ; gseg ==> g_ch
@@ -833,3 +854,12 @@ module Line = Make (struct
     let feat = { Tport.all with hs = true; stuff = true; nrzi = true; lend = true; pair = true }
   end)
 (* ---- end F2 ---- *)
+
+(* ---- F8 + F9 ahead ---- *)
+(* the lookahead (section 10: the result register, x9 keep) on the line
+   instance's features *)
+module Ahead = Make (struct
+    let name = "tport_ahead_props"
+    let feat = { Tport.all with hs = true; stuff = true; nrzi = true; lend = true; pair = true; ahead = true }
+  end)
+(* ---- end F8 + F9 ---- *)

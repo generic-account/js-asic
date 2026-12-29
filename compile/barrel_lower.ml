@@ -146,7 +146,7 @@ module Pm = struct
      pneeds (Barrel_image's pin allocation: those pins go to a port that
      has the feature, port 1 in the mux packages) *)
   let xl_need b = 1000 + b
-  let line_needs v = List.filter_map (fun b -> if v land (1 lsl b) <> 0 then Some (xl_need b) else None) [ Js_asic.Tport.xl_rel; Js_asic.Tport.xl_inv; Js_asic.Tport.xl_end; Js_asic.Tport.xl_pair ]
+  let line_needs v = List.filter_map (fun b -> if v land (1 lsl b) <> 0 then Some (xl_need b) else None) [ Js_asic.Tport.xl_rel; Js_asic.Tport.xl_inv; Js_asic.Tport.xl_end; Js_asic.Tport.xl_pair; Js_asic.Tport.xl_keep (* r4-ahead *) ]
 end
 
 module Rm = Protodsl.Barrel_model
@@ -2022,18 +2022,78 @@ and split_flush st =
 
 (* worst of two arms: the trace and path of each (the transfer's, or
    between transfers the one the arms may continue) *)
-let fork ?(dead = fun () -> false) st (f1 : unit -> unit) (f2 : unit -> unit) =
+(* r4-ahead: receive-ahead (tport.ml section 10, feature ahead: x9 keep).
+   On a machine's uniform line whose receives all hunt one pattern (USB's
+   SYNC end), the port hunts the next packet while the thread still works
+   on the last one: the hunt item H (and the RX item N1 after it) is
+   queued behind the last packet's EOP RX word (the lend end keeps it, and
+   a hunt's reads restart in the EOP; the EOP word's result is taken at
+   once, else H's would overrun it), or behind our own packet's last
+   segment; a hunt site in a state entered so (wait for the start edge,
+   hold, hunted receive) waits for H's result instead, and its receive
+   starts with the IN. The machine lowering ([ah_setup]) finds the line
+   and each state's entry (the port's state there); gotos convert (arm, or
+   stop the port). The thread has until N1's end to take H's result and
+   queue the item after N1 (KK + 6 bits on USB): the port holds one result
+   and one item. *)
+type ah = {
+  ah_port : int;
+  ah_line : line;
+  ah_hp : string; (* the hunt pattern (the receives' constant) *)
+  ah_pat : int; (* the hunt item's word (wire order) *)
+  ah_w : int; (* its width *)
+  ah_n1 : int option; (* the RX item after it, if not its width *)
+  ah_u : expr; (* the lend ~until (USB's se0_seen) *)
+}
+
+(* the port's state, as the code being lowered knows it: A_eop, H and N1
+   queued behind the packet's EOP word and that word taken, whether it
+   ended on the net (lost: the EOP) not checked yet (the EOP wait checks
+   it); A_armed, H and N1 queued, hunting, or found (their results to
+   take) *)
+type astate = A_eop | A_armed
+
+let ahead : ah option ref = ref None
+let ah_state : astate option ref = ref None
+let ah_entry : (int * astate) list ref = ref [] (* the machine's states: their entry state (none: idle) *)
+let ah_hook : (unit -> unit) option ref = ref None (* where a receive's frame ends (its last read, a frame-ending arm): queue H, take the EOP word, queue N1 *)
+let ah_hooked = ref false (* the hook ran on the path of the receive being lowered *)
+let ah_pre = ref false (* the receive being lowered finds its hunt and next item in the port *)
+
+(* the port whose hunt is queued ahead: kept running through waits, holds
+   and other ports' transfers *)
+let ah_kept p = !ah_state <> None && (match !ahead with Some a -> a.ah_port = p | None -> false)
+let ah_jumps (l : node list) = match List.rev l with (Goto _ | Fail _) :: _ -> true | _ -> false
+let same_expr (a : expr) b = a == b || (try a = b with Invalid_argument _ -> false)
+(* /r4-ahead *)
+
+let fork ?dead st (f1 : unit -> unit) (f2 : unit -> unit) =
+  let dead_f = match dead with Some d -> d | None -> fun () -> false in
   let xo = match (st.cur, st.last_line) with Some x, _ -> Some x | None, Some (_, x) -> Some x | None, None -> None in
   let get () = match xo with Some x -> x.x_trace | None -> [] in
   let acc0 = st.acc and tr0 = get () and pend0 = st.pend in
   let set_tr t = match xo with Some x -> x.x_trace <- t | None -> () in
+  (* r4-ahead: each arm from the port's state before; after, the state of
+     the arm that falls through (both: if they agree) *)
+  let term () = match st.c.rev with C.Op (Jmp _ | Fail _ | Done | Ret | B { cc = Always; _ }) :: _ -> true | _ -> false in
+  let ah0 = !ah_state in
   f1 ();
-  let acc1 = st.acc and tr1 = get () and dead1 = dead () and pend1 = st.pend in
+  let ad1 = match dead with Some _ -> None | None -> Some (term ()) in
+  let ah1 = !ah_state in
+  ah_state := ah0;
+  let acc1 = st.acc and tr1 = get () and dead1 = dead_f () and pend1 = st.pend in
   st.acc <- acc0;
   st.pend <- pend0;
   set_tr tr0;
   f2 ();
-  let acc2 = st.acc and tr2 = get () and dead2 = dead () in
+  let ad2 = match dead with Some _ -> None | None -> Some (term ()) in
+  let ah2 = !ah_state in
+  let acc2 = st.acc and tr2 = get () and dead2 = dead_f () in
+  (let d1 = Option.value ad1 ~default:dead1 and d2 = Option.value ad2 ~default:dead2 in
+   ah_state := (if d1 then ah2 else if d2 then ah1 else if ah1 = ah2 then ah1 else None);
+   match (!ahead, !ah_state) with
+   | Some a, Some _ when not (List.mem a.ah_port st.rx_open) -> st.rx_open <- a.ah_port :: st.rx_open
+   | _ -> ());
   (* a dead arm (ends the path) leaves no gap after the fork *)
   st.pend <- (if dead1 then st.pend else if dead2 then pend1 else merge_pend pend1 st.pend);
   let cost acc tr =
@@ -2229,6 +2289,7 @@ let latch_id p = -1000 - p
 (* a receive's end PSTAT: its flags, kept for the wait *)
 let latch_save st p t = match !eop_latch with Some (q, _) when q = p -> store_word st (latch_id p) 0 (Wr (t, false)) | _ -> ()
 (* /r4-usbfs *)
+
 
 let flags fr = { B.no_flags with tx = fr.oe; keep = fr.keep || not fr.oe; mon = fr.mon && fr.oe; arb = fr.arb && fr.oe }
 let msb fr = (not fr.lsb) && lanes fr.line = 1
@@ -3721,7 +3782,8 @@ let rec items st fr ~sending (l : node list) =
         with_cat st "frame fields (receive)" (fun () ->
             let r = get_word st fr n in
             (match !crc_tail with
-            | Some (over, nb, cell) when over == l && rest = [] -> cell := Some (get_word st fr nb)
+            | Some (over, nb, cell) when over == l && rest = [] ->
+                cell := Some (get_word st fr nb)
             | _ -> ());
             crc_feed st fr r n;
             ignore
@@ -4549,7 +4611,10 @@ and item1 st fr ~sending (n : node) =
               store_word st id 0 (Wr (t, true))
           | _ -> ());
           release st t);
-        List.iter (release st) regs
+        List.iter (release st) regs;
+        (* r4-ahead: the frame's last read was the check's (crc_tail): the
+           hunt queued behind the EOP (its registers free again) *)
+        if (not sending) && !cell <> None then (match !ah_hook with Some f when !item_cont = [] && not !ah_hooked -> f () | _ -> ())
   (* lx-alpha *)
   | (Stuffed _ | Monitored _ | Arbitration _) when fr.line.inverted ->
       unsupported "barrel: stuffed, monitored or arbitration items on a line ~inverted (the port has no invert bit: docs/studies/lang-ext.md, ask 9)"
@@ -4883,11 +4948,19 @@ and item1 st fr ~sending (n : node) =
       jump_false st c l_else;
       let pend = fr.pending in
       let r0 = fr.rxn and ra = ref None and h0 = fr.hunted in
+      (* r4-ahead: an arm that ends the frame queues the hunt (ah_hook) *)
+      let k0 = !ah_hooked and ka = ref false in
+      let arm_end (x : node list) =
+        (match !ah_hook with Some f when !item_cont = [] && (not !ah_hooked) && not (ah_jumps x) -> f () | _ -> ());
+        !ah_hooked || ah_jumps x
+      in
       fork st
         (fun () ->
           items st fr ~sending a;
           flush_pending st fr;
           flush_skip st fr;
+          ka := arm_end a;
+          ah_hooked := k0;
           ra := fr.rxn;
           if fr.hunted > 0 then unsupported "barrel: the hunt's word not read in a branch arm";
           emit st (Jmp { target = l_end }))
@@ -4899,6 +4972,7 @@ and item1 st fr ~sending (n : node) =
           items st fr ~sending b;
           flush_pending st fr;
           flush_skip st fr;
+          ah_hooked := !ka && arm_end b;
           if fr.hunted > 0 then unsupported "barrel: the hunt's word not read in a branch arm");
       if !ra <> fr.rxn then fr.rxn <- None;
       place st l_end
@@ -5627,7 +5701,7 @@ let line_pins : int list option ref = ref None
 
 let lfeat p =
   let f = port_feat p in
-  if (match !line_pins with None -> true | Some l -> List.mem p l) then f else { f with stuff = false; nrzi = false; lend = false; pair = false }
+  if (match !line_pins with None -> true | Some l -> List.mem p l) then f else { f with stuff = false; nrzi = false; lend = false; pair = false; ahead = false }
 
 (* the ports that have a line feature *)
 let line_ports () =
@@ -6154,7 +6228,10 @@ let soft_stable st (l : Cond_net.long) (c : expr) =
 
 (* a receive left running on its port: STOP before the port's next use *)
 let stop_rx st port =
-  if List.mem port st.rx_open then (
+  (* r4-ahead: the receive-ahead's items are open whatever rx_open says *)
+  let live = match (!ahead, !ah_state) with Some a, Some _ when a.ah_port = port -> true | _ -> false in
+  if live then ah_state := None;
+  if List.mem port st.rx_open || live then (
     emit st (Pabort { p = port });
     st.rx_open <- List.filter (( <> ) port) st.rx_open;
     st.rxq <- List.remove_assoc port st.rxq)
@@ -6223,17 +6300,21 @@ let hunt_hw st fr (h : hunt) ~p ~next_read =
   let pat = int_of_string ("0b" ^ Option.get (const_value h.pattern)) in
   let rev v = List.fold_left (fun a i -> if v land (1 lsl i) <> 0 then a lor (1 lsl (w - 1 - i)) else a) 0 (List.init w Fun.id) in
   let wire = if fr.lsb then rev pat else pat in
+  (* r4-ahead: queued before (ah_arm): the same items, in the trace *)
+  let pre = !ah_pre in
+  ah_pre := false;
+  if not pre then (
   let r = alloc st in
   emit st (Ldi { rd = r; imm = wire });
   emit st (Out { p = fr.port; r; n = N w; f = { B.rx_flags with rep = true }; msb = false });
-  release st r;
+  release st r);
   event_ev st Ev_item w;
   fr.rxn <- Some w;
   (* the next read's RX item, queued now (before the timeout's wait): it
      must be there by the end of the hunt's word *)
   (match next_read with
   | Some m when m <> w ->
-      emit st (Out { p = fr.port; r = 0; n = N m; f = { B.rx_flags with rep = true }; msb = false });
+      if not pre then emit st (Out { p = fr.port; r = 0; n = N m; f = { B.rx_flags with rep = true }; msb = false });
       event_ev st Ev_item m;
       fr.rxn <- Some m
   | _ -> ());
@@ -6651,7 +6732,9 @@ let line_feats st (line : line) ~recv ~continuing its port =
   let xl =
     (if nrzi then 3 else 0)
     lor (match lend with Some (_, k) -> (1 lsl Js_asic.Tport.xl_end) lor (k lsl Js_asic.Tport.xl_esel) | None -> 0)
-    lor if pair then 1 lsl Js_asic.Tport.xl_pair else 0
+    lor (if pair then 1 lsl Js_asic.Tport.xl_pair else 0)
+    (* r4-ahead: the machine's receive-ahead port: a lend end keeps the queue *)
+    lor match (!ahead, lend) with Some a, Some _ when a.ah_port = port -> 1 lsl Js_asic.Tport.xl_keep | _ -> 0
   in
   let rsy = nrzi && (recv || un <> None) in
   {
@@ -6862,11 +6945,12 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
       let armed_here = recv && continuing = None && hunt_ = None && (match List.assoc_opt port st.armed with Some n -> List.assoc_opt port st.rxq = Some n && List.mem port st.rx_open | None -> false) in
       if armed_here then x.x_armed <- List.assoc_opt port st.armed;
       (* /r3-a *)
-      if not (recv && (continuing <> None || armed_here)) then stop_rx st port;
+      if not (recv && (continuing <> None || armed_here || !ah_pre (* r4-ahead *))) then stop_rx st port;
       (* r4-fuzz2: a fresh transfer on another port stops a receive left
          running (its repeating RX word overran during a long send);
-         the machine's armed ports stay, as at a wait (stop_open) *)
-      if continuing = None then List.iter (fun p -> if p <> port && not (List.mem_assoc p st.armed) then stop_rx st p) st.rx_open;
+         the machine's armed ports stay, as at a wait (stop_open), and the
+         hunt queued ahead (r4-ahead) *)
+      if continuing = None then List.iter (fun p -> if p <> port && not (List.mem_assoc p st.armed || ah_kept p) then stop_rx st p) st.rx_open;
       let skip = runtime_regs line ~port ~cport in
       configure ~skip st port conf;
       (match (cport, cconf) with Some cp, Some (c, _) -> configure ~skip st cp c | _ -> ());
@@ -7704,7 +7788,123 @@ let state_self_armed st s (body : node list) =
    stopped before a goto (the state's entry knows no receive open), a
    wait or hold, and the transaction's end (its ports idle); the
    machine's armed ports stay *)
-let stop_open st = List.iter (fun p -> if not (List.mem_assoc p st.armed) then stop_rx st p) st.rx_open
+let stop_open st =
+  (* r4-ahead: the hunt queued ahead goes on through waits and holds *)
+  List.iter (fun p -> if not (List.mem_assoc p st.armed || ah_kept p) then stop_rx st p) st.rx_open
+
+(* r4-ahead: the machine's receive-ahead ([ahead], tport.ml section 10) *)
+
+(* a hunt site: the wait for the edge that starts a packet (a timeout
+   whose steps jump), the hold that times the grid, the hunted receive *)
+let ah_site (a : ah) (l : node list) =
+  match l with
+  | Wait ({ e = Falls p | Rises p; _ }, Some (Cycles _), None, else_) :: rest when ah_jumps else_ && (match a.ah_line.rx with Some q -> q.pin_id = p.pin_id | None -> false) -> (
+      match (match rest with Hold (Cycles _) :: r -> r | r -> r) with
+      | Receive (l', Some { pattern; within = None; _ }, _) :: _ -> T.same_line l' a.ah_line && const_value pattern = Some a.ah_hp
+      | _ -> false)
+  | _ -> false
+
+let ah_entry_of s = List.assoc_opt s !ah_entry
+
+(* every path of [l] reaches a hunt site through steps that leave the
+   port alone (an A_armed state's) *)
+let rec ah_reach ~want (a : ah) (l : node list) =
+  ah_site a l
+  ||
+  match l with
+  | (Assign _ | Push _ | Pop _) :: r -> ah_reach ~want a r
+  | Branch (_, x, y) :: r -> ah_reach ~want a (x @ r) && ah_reach ~want a (y @ r)
+  | Goto s :: _ -> want s
+  | _ -> false
+
+(* after a receive: its hunt queued behind the EOP serves (a goto to an
+   A_eop state, or the EOP wait here, A_armed after it) *)
+let ah_useful (a : ah) (rest : node list) =
+  match rest with
+  | Goto s :: _ -> ah_entry_of s = Some A_eop
+  | Wait (c, Some (Cycles _), None, else_) :: _ -> same_expr c a.ah_u && ah_jumps else_
+  | _ -> false
+
+(* The line and the states' entries. A state's entry: A_eop if every goto
+   to it follows a hunted receive on the line (not the start, not an ~on
+   target); A_armed if every path of it reaches a hunt site (the largest
+   such set); else idle (the port stopped). *)
+let ah_setup st ~start ~(on : int list) (states : (int * node list) list) =
+  ahead := None;
+  ah_entry := [];
+  ah_state := None;
+  let rxs = ref [] in
+  List.iter (fun (_, b) -> List.iter (T.iter_node (function Receive (l, h, its) -> rxs := (l, h, its) :: !rxs | _ -> ())) b) states;
+  match !rxs with
+  | (l0, Some h0, _) :: _ when lanes l0 = 1 && (match l0.timing with Period _ -> true | _ -> false) && l0.rx <> None && const_value h0.pattern <> None -> (
+      let hp = Option.get (const_value h0.pattern) in
+      let same = List.for_all (fun (l, h, _) -> T.same_line l l0 && match h with Some { pattern; within = None; _ } -> const_value pattern = Some hp | _ -> false) !rxs in
+      let port = port_of st l0 ~recv:true in
+      let ft = lfeat port in
+      let w = h0.pattern.width in
+      let inner its = match its with [ Stuffed { over; _ } ] -> over | _ -> its in
+      let n1s = List.sort_uniq compare (List.map (fun (_, _, its) -> next_read_after (inner its) w) !rxs) in
+      match (same, ft.ahead && ft.lend && ft.hs, n1s) with
+      | true, true, [ n1 ] -> (
+          match uniform st l0 port with
+          | Some { u_hs = true; u_lend = Some (u, _); _ } ->
+              let pat = int_of_string ("0b" ^ hp) in
+              let rev v = List.fold_left (fun a i -> if v land (1 lsl i) <> 0 then a lor (1 lsl (w - 1 - i)) else a) 0 (List.init w Fun.id) in
+              let wire = if l0.bit_order = Lsb_first then rev pat else pat in
+              let a = { ah_port = port; ah_line = l0; ah_hp = hp; ah_pat = wire; ah_w = w; ah_n1 = (match n1 with Some m when m <> w -> Some m | _ -> None); ah_u = u } in
+              let want = Hashtbl.create 8 in
+              List.iter (fun (s, _) -> Hashtbl.replace want s (not (List.mem s on))) states;
+              let get s = try Hashtbl.find want s with Not_found -> false in
+              let changed = ref true in
+              while !changed do
+                changed := false;
+                List.iter (fun (s, b) -> if get s && not (ah_reach ~want:get a b) then (Hashtbl.replace want s false; changed := true)) states
+              done;
+              (* the gotos to each state, and those right after a hunted receive *)
+              let all = Hashtbl.create 8 and after = Hashtbl.create 8 in
+              let bump t s = Hashtbl.replace t s (1 + try Hashtbl.find t s with Not_found -> 0) in
+              let rec lists (l : node list) =
+                let rec scan = function Receive (_, Some _, _) :: (Goto s :: _ as r) -> bump after s; scan r | _ :: r -> scan r | [] -> () in
+                scan l;
+                List.iter (fun n -> (match n with Goto s -> bump all s | _ -> ()); List.iter lists (T.arms n)) l
+              in
+              List.iter (fun (_, b) -> lists b) states;
+              let cnt t s = try Hashtbl.find t s with Not_found -> 0 in
+              let eop s = s <> start && (not (List.mem s on)) && cnt all s > 0 && cnt all s = cnt after s in
+              let entries = List.filter_map (fun (s, _) -> if eop s then Some (s, A_eop) else if get s then Some (s, A_armed) else None) states in
+              (* only where a hunt site is entered with the hunt queued *)
+              if List.exists (fun (_, e) -> e = A_armed) entries then (
+                ahead := Some a;
+                ah_entry := entries)
+          | _ -> ())
+      | _ -> ())
+  | _ -> ()
+
+(* the hunt (and the RX item after it) queued: A_armed *)
+let ah_arm ?(stop = true) st (a : ah) =
+  if stop then stop_rx st a.ah_port;
+  with_cat st "hunt (port)" (fun () ->
+      let r = alloc st in
+      emit st (Ldi { rd = r; imm = a.ah_pat });
+      emit st (Out { p = a.ah_port; r; n = N a.ah_w; f = { B.rx_flags with rep = true }; msb = false });
+      release st r;
+      match a.ah_n1 with Some m -> emit st (Out { p = a.ah_port; r = 0; n = N m; f = { B.rx_flags with rep = true }; msb = false }) | None -> ());
+  if not (List.mem a.ah_port st.rx_open) then st.rx_open <- a.ah_port :: st.rx_open;
+  st.rxq <- List.remove_assoc a.ah_port st.rxq;
+  ah_state := Some A_armed
+
+(* a goto: the port as the target state's entry has it *)
+let ah_goto st s =
+  match !ahead with
+  | None -> ()
+  | Some a -> (
+      match (!ah_state, ah_entry_of s) with
+      | Some x, Some y when x = y -> ()
+      | Some A_eop, Some A_armed -> ah_state := Some A_armed (* hunting already; the EOP unchecked *)
+      | _, Some A_armed -> ah_arm st a
+      | _, Some A_eop -> unsupported "barrel: receive-ahead: a goto to state %d without the packet's end queued (its receive's frame end not found)" s
+      | _, None -> stop_rx st a.ah_port)
+(* /r4-ahead *)
 
 (* before a jump to a state: each armed port's item, as the states expect it *)
 let rearm st =
@@ -7874,23 +8074,89 @@ let rec steps st (l : node list) =
           with_cat st "waits and drives" (fun () ->
               let pn = pin_no st p in
               stop_rx st pn;
+              (* r4-ahead: the next packet's hunt queued behind our EOP *)
+              let arm = match !ahead with Some a when a.ah_port = pn && ah_reach ~want:(fun s -> ah_entry_of s = Some A_armed) a rest -> Some a | _ -> None in
               let n = List.length segs in
               List.iteri
                 (fun i (lv, mon, d) ->
                   let last = i = n - 1 in
-                  if last && not mon then emit st (Drv { p = pn; level = level_code lv })
+                  if last && (not mon) && arm <> None && lv = Released then (
+                    (* released as a segment at the line's idle level: the
+                       hunt's NRZI history after it (a DRV's level is 0) *)
+                    let t = alloc st in
+                    emit st (Ldi { rd = t; imm = 1 });
+                    emit st (Out { p = pn; r = t; n = N 1; f = { B.no_flags with seg = true; keep = (Option.get arm).ah_line.idle <> Low; last = true }; msb = false });
+                    release st t)
+                  else if last && not mon then emit st (Drv { p = pn; level = level_code lv })
                   else (
                     let t = alloc st in
                     emit st (Ldi { rd = t; imm = (if last then 1 else d) land 0xFFF });
                     emit st (Out { p = pn; r = t; n = N 1; f = { B.no_flags with seg = true; tx = lv <> Released; keep = lv = High; mon; last }; msb = false });
                     release st t))
-                segs);
+                segs;
+              match arm with Some a -> ah_arm ~stop:false st a | None -> ());
           steps st rest
       | None -> assert false)
   (* a copy's drive alone: released is the copy again; a level, the
      complement of its pin's (the copy's own) *)
   | Drive (q, Released) :: rest when pair_of_copy st q <> None -> steps st rest
   (* /r4-usbfs *)
+  (* r4-ahead: a hunt site with the hunt queued: the wait is for the hunt's
+     word (rxv; its timeout later by the SYNC), no hold (the port's hunt
+     times the grid), the receive takes the items queued *)
+  | Wait (_, Some (Cycles n), None, else_) :: rest when (match !ahead with Some a -> !ah_state = Some A_armed && ah_site a l | None -> false) -> (
+      let a = Option.get !ahead in
+      with_cat st "waits and drives" (fun () ->
+          st.last_line <- None;
+          let bit = match a.ah_line.timing with Period { bit = Cycles b; _ } -> b | _ -> 1 in
+          let ok = label st in
+          long_timer st (n + (16 * bit)) ~src:(B.src_port a.ah_port 1) ~ok;
+          fork st (fun () -> steps st else_) (fun () -> ());
+          place st ok;
+          el_store st;
+          st.pend <- []);
+      match (match rest with Hold (Cycles _) :: r -> r | r -> r) with
+      | rx :: tail ->
+          ah_pre := true;
+          ah_rx st rx ~hook:(ah_useful a tail);
+          steps st tail
+      | [] -> assert false)
+  (* the EOP wait with the hunt queued behind the EOP: the lend's word
+     (rxv), its lost flag (the latch's, or now), then the hunt's next item *)
+  | Wait (c, Some (Cycles n), None, else_) :: rest when !ah_state = Some A_eop && (match !ahead with Some a -> same_expr c a.ah_u | None -> false) && ah_jumps else_ ->
+      let a = Option.get !ahead in
+      let p = a.ah_port in
+      st.last_line <- None;
+      ignore n;
+      with_cat st "line end (lend)" (fun () ->
+          let ok = label st in
+          (* the EOP's word was taken at the frame's end (ah_rx): it ended
+             on the net (lost: the latch's, or now) or the packet went on *)
+          let r = alloc st in
+          let w = load_word st (latch_id p) 0 in
+          let s, _ = reg_of st w in
+          emit st (Pstat { r; p });
+          alu st OR r r (R s);
+          release_w st w;
+          (* C := bit 3 (lost) *)
+          alu st SHR r r (I 4);
+          release st r;
+          emit st (B { cc = C; target = ok });
+          fork st
+            (fun () ->
+              stop_rx st p;
+              steps st else_)
+            (fun () -> ());
+          place st ok;
+          store_word st (latch_id p) 0 (Wi 0);
+          ah_state := Some A_armed;
+          el_store st;
+          st.pend <- []);
+      steps st rest
+  | (Receive (l', Some _, _) as rx) :: tail when (match !ahead with Some a -> T.same_line l' a.ah_line && (!ah_state <> None || ah_useful a tail) | None -> false) ->
+      ah_rx st rx ~hook:(ah_useful (Option.get !ahead) tail);
+      steps st tail
+  (* /r4-ahead *)
   (* r3-b2: a wait for the edge that starts a receive (wait (falls rx);
      receive l ..): the receive's port is configured before the wait (its
      pin is an input: nothing else uses the port), so its first item is
@@ -8146,6 +8412,43 @@ and lx_xfer st inner (line : line) its ~mark ~from ~at ~on_edge ~else_ =
     no "its first port item or read is not its own (an RX item the machine keeps armed, or none)");
   if Lazy.is_val after then place st (Lazy.force after)
 (* /lx-timing *)
+(* r4-ahead: a receive on the line: its frame's end queues the hunt
+   behind the EOP's RX word (ah_hook: after the last read, on each path
+   through the frame); A_eop after it if every path did *)
+and ah_rx st rx ~hook =
+  let a = Option.get !ahead in
+  let h0 = !ah_hook and k0 = !ah_hooked in
+  ah_hooked := false;
+  ah_hook :=
+    if not hook then None
+    else
+    Some
+      (fun () ->
+        (* the hunt queued behind the EOP's RX word, that word taken (its
+           result would overrun the hunt's), the hunt's next item: the
+           port hunts while the thread works on the packet *)
+        with_cat st "hunt (port)" (fun () ->
+            let r = alloc st in
+            emit st (Ldi { rd = r; imm = a.ah_pat });
+            emit st (Out { p = a.ah_port; r; n = N a.ah_w; f = { B.rx_flags with rep = true }; msb = false });
+            emit st (In { r; p = a.ah_port; n = N 1; al = Lsb });
+            release st r;
+            match a.ah_n1 with Some m -> emit st (Out { p = a.ah_port; r = 0; n = N m; f = { B.rx_flags with rep = true }; msb = false }) | None -> ());
+        ah_hooked := true);
+  Fun.protect ~finally:(fun () -> ah_hook := h0) (fun () -> step st rx);
+  if !ah_pre then (
+    ah_pre := false;
+    unsupported "barrel: receive-ahead: the hunt not lowered in the port");
+  let hooked = !ah_hooked in
+  ah_hooked := k0;
+  if hooked then (
+    ah_state := Some A_eop;
+    if not (List.mem a.ah_port st.rx_open) then st.rx_open <- a.ah_port :: st.rx_open)
+  else if !ah_state <> None then (
+    (* the port's items as the receive leaves them: stopped at its next use *)
+    ah_state := None;
+    if not (List.mem a.ah_port st.rx_open) then st.rx_open <- a.ah_port :: st.rx_open)
+(* /r4-ahead *)
 
 and step st (n : node) =
   (* r4-t: the hold chain's anchor goes on through drives and assignments *)
@@ -8548,6 +8851,7 @@ and step1 st ?(anchor = None) (n : node) =
              stop, and a state with its own armed ports is armed here and
              entered past its arm (spi_target's Command -> Write: the JMP's
              3 cycles before the item) *)
+          ah_goto st s (* r4-ahead *);
           let l =
             match st.self_arm with
             | Some (s0, l', _) when s0 = s ->
@@ -8625,6 +8929,9 @@ and step1 st ?(anchor = None) (n : node) =
       (* ports with one configuration in every transfer of the machine:
          configured here, known at each state's entry *)
       let outer_pinned = st.pinned in
+      (* r4-ahead: before the pins (their configuration has the keep) *)
+      let outer_ahead = (!ahead, !ah_entry, !ah_state) in
+      ah_setup st ~start ~on:(List.map snd on) states;
       let pins = machine_pins st (List.concat_map snd states) in
       (* r3-a: and the run-time lengths of those that have them *)
       let setups = !machine_setups in
@@ -8684,6 +8991,7 @@ and step1 st ?(anchor = None) (n : node) =
       st.ons <- e0 + List.length on;
       st.max_ons <- max st.max_ons st.ons;
       let exit = label st in
+      (match (!ahead, ah_entry_of start) with Some a, Some A_armed -> ah_arm st a | _ -> ()) (* r4-ahead *);
       emit st (Jmp { target = List.assoc start labels });
       pend_jump st (List.assoc start labels);
       let exits = ref [] in
@@ -8713,6 +9021,9 @@ and step1 st ?(anchor = None) (n : node) =
           st.rxq <- st.armed (* r3-a: was [] *);
           st.rx_open <- !rx_all;
           List.iter (fun (p, _) -> if not (List.mem p st.rx_open) then st.rx_open <- p :: st.rx_open) st.armed (* r3-a *);
+          (* r4-ahead: the port as the state's entry has it *)
+          ah_state := ah_entry_of s;
+          (match (!ahead, !ah_state) with Some a, Some _ when not (List.mem a.ah_port st.rx_open) -> st.rx_open <- a.ah_port :: st.rx_open | _ -> ());
           let l = List.assoc s labels in
           st.pend <- [ (Jl l, []) ];
           open_sends := [] (* r3-c *);
@@ -8784,7 +9095,8 @@ and step1 st ?(anchor = None) (n : node) =
       st.rx_open <- !rx_all;
       if on <> [] then emit st (Off { mask = (((1 lsl List.length on) - 1) lsl min 3 e0) land 15 });
       st.ons <- e0;
-      st.states <- outer
+      st.states <- outer;
+      (let a, e, s = outer_ahead in ahead := a; ah_entry := e; ah_state := s) (* r4-ahead *)
 
   | Pop (ch, x) ->
       st.last_line <- None;
