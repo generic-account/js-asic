@@ -201,3 +201,99 @@ The heaviest classes in jsc are:
 Decoder area per op class: skipped. All of Bdecode.decode is 3.4k (2.2% of the barrel), so
 deleting an op class saves little decoder. The saving is in the datapath it uses: the CRC 19.5k,
 the OUTC stash 1.5k, the shifter/INS mask in the ALU 9.1k, and the 161 decoded field regs.
+
+## 7. Follow-up: scratch variants
+
+The method is the same: barrel_area.sh, applied to variants of the real RTL. The bchan variants
+are in bchan_var.ml, a parameterised copy of bchan.ml; `BCHAN=1 area_gen.exe` builds them. The
+barrel, tport and cond variants are one-line scratch edits, listed below. They were built and then
+reverted, and none is committed. Raw outputs are in area-c-raw/followup/.
+
+### 7.1 bchan
+
+| channels | today (mod size) | pow2 rings | today, no host read back | pow2, no read back |
+|---|---|---|---|---|
+| 8 | 47,528 (360 ff, 4.78 ns) | 43,933 (296 ff, 4.09) | 41,790 | 39,480 |
+| 6 | 37,233 (4.98) | 33,262 (3.67) | 32,390 | 30,039 |
+| 4 | 27,153 (4.34) | 23,479 (2.82) | 22,963 | 20,452 |
+
+The pow2 variant works like this:
+- k is 4 bits per channel (0..10, else off) and replaces the 11-bit size.
+- The address is `base | (ptr & mask)`, with no adder.
+- The wrap is a mask: no size compare and no mod.
+- head and tail run free in k+1 bits. Empty and full are read off `(tail ^ head) & mask1` (0, or
+  only bit k), so there is no subtract and no full flop.
+- count is tail − head, and it is computed only for the read back.
+
+pow2 saves **3.6-4.0k at any channel count** (-7.5% at 8 channels) and shortens the path by about
+0.7-1.5 ns. The host read back (count, base, size) is 5.7k at 8 channels (4.5k with pow2).
+
+Where the 47.5k goes at 8 channels:
+- config regs base + size: 168 flops, ≈ 8.2k plus the write decode;
+- pointers head / tail / full: 184 flops, ≈ 9.0k;
+- read back: 5.7k;
+- the remaining ≈ 24k is logic shared by both sides (thread and host): 8:1 picks of head / tail /
+  size / base per side, the per-channel 3-way pointer update muxes, the has_data / has_room
+  compares, and conflict handling.
+
+Each channel costs ≈ 5.1k today and ≈ 4.7k as pow2. The channel count is the lever, not the
+ring arithmetic.
+
+### 7.2 Barrel event-source mux
+
+Today there are **4 copies**: one per ~on entry in F (2 at C), plus WAIT's src0 and src1 in X.
+The split puts them at 10.8k, ~2.7k each.
+
+| variant | barrel µm² | path | ev mux (split est.) |
+|---|---|---|---|
+| today | 150,620 | 6.67 | 10,781 |
+| src_pin_low dropped (scratch: `a.(src_pin_low p) <- bit p_watch p` → nothing) | 149,839 (**-0.8k**) | 7.00 | 10,444 |
+
+At C the 128-code table is already sparse. It holds 6 ports × (txr, rxv, event) + 8 × (data,
+room) + 8 levels + 8 fired + T + always + 6 pin_low: 58 live codes. Dropping pin_low takes it to
+52 live codes and saves only 0.8k. The other unused codes are already constant 0, and abc folds
+them away. A dense 6-bit code over the 52 live sources would save little more. The lever is the
+number of copies: each one costs ~2.6k.
+
+### 7.3 D→X decoded registers
+
+These are 161 bits (Ctl), 7.9k.
+- **Removing** OUTC / INC / CHK / RDP / EVT, POP pair / nowait and PCFG-mode-from-register frees
+  only **~3-5 bits**: fused, nowait, the fl_src chk code, and part of res and of the ch mux. That
+  is ≈ 0.2k of flops plus a little decode. These ops add almost nothing to the field set: they
+  reuse port / ch / imm / src fields that other ops also need.
+- **The real overlap:** about 60 of the 161 bits are plain slices of the instruction word: target
+  12, imm8 8, src1 7, on_src 7, port 5, on_k 2, rd / pa / rb 9, and most of imm 16.
+- **Measured scratch variant:** register the 32-bit instruction into X and decode there, with
+  `let c = Bdecode.decode (r i.instr)`. D keeps its own decode for the RF read and the hazards.
+  The result is barrel 145,450 (**-5.2k**), 708 flops (-101), decode-related regs 51 (5.6k
+  including decode logic). The cost is a **longer path: 6.67 → 7.73 ns**, with decode now in X's
+  path; the chip's 8.64 ns path is elsewhere.
+
+### 7.4 tport tick: per-port prescaler vs a shared strobe
+
+Scratch variant: the 8-bit per-port prescaler `pre` is removed. The /16 and /256 strobes are read
+from the chip time base (`tbase[3:0]`, `tbase[7:0]` all ones), which every port already receives.
+This is a stand-in for 2 shared strobe wires. It is not exact: phases are exact only to within
+u cycles, where today the prescaler restarts at each load.
+
+| class | per-port prescaler (today) | shared strobe | Δ | path | no tick at all |
+|---|---|---|---|---|---|
+| lead | 13,538 | 12,898 | **-640** | 4.58 → 3.74 | -1,167 |
+| uio | 12,907 | 12,225 | **-682** | 4.59 → 4.17 | -1,265 |
+| uo | 11,024 | 10,445 | **-579** | 4.35 → 4.30 | -1,013 |
+
+On the 6 ports at C this saves about 3.7k (8 flops and an incrementer per port). The x8 select and
+its use in the counter stay (~0.4-0.6k a port).
+
+### 7.5 cond: the counters' prescalers
+
+| variant | µm² | path |
+|---|---|---|
+| today (4 restarted prescalers) | 33,819 | 2.06 |
+| shared strobe from tbase (scratch: `pre <== tbase[7:0]`) | 31,088 (**-2.7k**) | 2.22 |
+| no tick select at all | 30,539 (-3.3k) | 2.18 |
+
+The shared strobe keeps the 2-bit ts select per entry, which is the remaining 0.55k. The same
+exactness caveat applies: a held time becomes exact only to within u cycles instead of
+`thr × u + 1`.

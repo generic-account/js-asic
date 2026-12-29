@@ -46,6 +46,15 @@ let () =
       ; "filt1", { cp with filt_entries = 1 }
       ; "filt4", { cp with filt_entries = 4 }
       ];
+    (* bchan scratch variants (bchan_var.ml): channels, pow2 rings, read back *)
+    if Sys.getenv_opt "BCHAN" = Some "1" then
+    List.iter
+      (fun (ch, pow2, rb) ->
+        let module B = Bchan_var.Make (struct let channels = ch let pow2 = pow2 let readback = rb end) in
+        let module C = Circuit.With_interface (B.I) (B.O) in
+        let n = Printf.sprintf "bchan%d_%s%s" ch (if pow2 then "pow2" else "mod") (if rb then "" else "_nord") in
+        write dir n (C.create_exn ~name:n B.create))
+      (List.concat_map (fun ch -> [ ch, false, true; ch, true, true; ch, false, false; ch, true, false ]) [ 8; 6; 4 ]);
     let module H = Circuit.With_interface (Js_asic.Host_spi.I) (Js_asic.Host_spi.O) in
     write dir "host_spi" (H.create_exn ~name:"host_spi" (fun i -> Js_asic.Host_spi.create i));
     let module D1 = Js_asic.Data1p.Make (struct let aw = 10 let dw = 16 end) in
