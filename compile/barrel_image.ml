@@ -276,8 +276,15 @@ let split_setup (seg : B.op array) =
           if rd.(i) = want_rd.(i) then None
           else if List.mem i p then Some i
           else
-            (* a kept op now sees a P op after it: that op stays *)
-            List.find_map (fun (x, w) -> if w <> List.assoc x want_rd.(i) && List.mem w p then Some w else None) rd.(i))
+            (* a kept op now sees a P op after it: that op stays; or it
+               no longer sees the P op it read (a kept op after that one
+               writes the same resource: ir_tx's CMP moved before EXT's
+               flags, its SEL read EXT's): the P op stays *)
+            List.find_map
+              (fun (x, w) ->
+                let w0 = List.assoc x want_rd.(i) in
+                if w <> w0 && List.mem w p then Some w else if w <> w0 && List.mem w0 p then Some w0 else None)
+              rd.(i))
         all
     in
     let culprit =
@@ -658,23 +665,37 @@ let build ?(caps = Barrel_caps.current ()) ?(asks = []) ~board (members : (Ir.in
       members
   in
   let threads = List.filter_map Fun.id threads in
-  (* r4: the counts that fit the work between transfers too add up past the
-     table: every thread falls back to its transfers' own count (runs, late
-     between transfers there), the board runs as before variant C
-     (dshot/quad: 4 x 4 > 8, 4 x 1 fit) *)
+  (* r4 / r4-size: more entries wanted than the table has: a thread whose
+     transfers alone fit fewer (alone_a) than its count with the work
+     between them runs at its transfers' own count, late between transfers
+     (as one whose work between fits no count, above); the one that gives
+     up the most first, until the table holds them. If even all of them
+     at their transfers' own count don't fit, nothing changes (the table
+     check below refuses the image). dshot/quad: 4 x 4 > 8 -> 4 + 1 + 1 + 1 *)
   let threads =
-    let sum l = List.fold_left (fun s (_, _, _, _, _, _, _, k) -> s + k) 0 l in
-    let own = List.map (fun ((_, _, (bi : Barrel.inst), _, _, _, _, _) as t) -> (t, bi.alone_a)) threads in
-    let alone =
-      List.map (fun ((tid, ii, bi, r, entries, regs, ports, k), a) -> match a with Some a when a < k -> (tid, ii, bi, r, entries, regs, ports, a) | _ -> (tid, ii, bi, r, entries, regs, ports, k)) own
+    let a = Array.of_list threads in
+    let total () = Array.fold_left (fun s (_, _, _, _, _, _, _, k) -> s + k) 0 a in
+    let alone_total =
+      Array.fold_left (fun s (_, _, (bi : Barrel.inst), _, _, _, _, k) -> s + match bi.alone_a with Some x when x < k -> x | _ -> k) 0 a
     in
-    if sum threads <= max_slots || sum alone > max_slots then threads
+    if total () <= max_slots || alone_total > max_slots then threads
     else (
-      List.iter2
-        (fun (_, _, (bi : Barrel.inst), _, _, _, _, k) (_, _, _, _, _, _, _, a) ->
-          if a < k then gap "%s: late between transfers: runs with %d slots, its transfers' own (%d fit between them; the table has %d)" bi.name a k max_slots)
-        threads alone;
-      alone)
+      while total () > max_slots do
+        let best = ref None in
+        Array.iteri
+          (fun i (_, _, (bi : Barrel.inst), _, _, _, _, k) ->
+            match bi.alone_a with
+            | Some s when s < k -> ( match !best with Some (_, _, d) when d >= k - s -> () | _ -> best := Some (i, s, k - s))
+            | _ -> ())
+          a;
+        match !best with
+        | None -> assert false (* alone_total <= max_slots *)
+        | Some (i, s, _) ->
+            let tid, ii, bi, r, entries, regs, ports, k = a.(i) in
+            gap "%s: late between transfers: runs with %d slots, its transfers' own (%d fit between them; the table has %d)" bi.name s k max_slots;
+            a.(i) <- (tid, ii, bi, r, entries, regs, ports, s)
+      done;
+      Array.to_list a)
   in
   (* r3-b1: the slot entries no thread needs go to the threads: each, in
      order, to the next even count (1 -> 2 -> 4 -> 8) while the table has
@@ -1061,6 +1082,10 @@ let build ?(caps = Barrel_caps.current ()) ?(asks = []) ~board (members : (Ir.in
   if over () && held_mask <> 0 then build_firsts ~clr_only:true ~trace:false ();
   (* /r3-de *)
   let fits = Array.length prog + List.length !extra <= prog_words in
+  (* r4-size: without the ready copies the held counters do not start at
+     the instance's first start: the image does not fit *)
+  if (not fits) && held_mask <> 0 && Array.length prog <= prog_words then
+    problem "program %d words + first starts (the held counters' CLR) %d > %d" (Array.length prog) (List.length !extra) prog_words;
   let prog = if fits then Array.append prog (Array.of_list !extra) else prog in
   (* the slot table (as below): each thread's first entry *)
   let table = slot_table (List.map (fun (tid, _, _, _, _, _, _, slots) -> (tid, slots)) threads) in

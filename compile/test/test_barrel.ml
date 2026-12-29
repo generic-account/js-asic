@@ -941,8 +941,9 @@ let () =
   alone_is "uart" "receiver" (Some 1);
   alone_is "dshot" "esc_driver#1" (Some 1);
   (* the bit subroutine's call and the work between two calls (a byte's
-     store, the next call): 4 slots (under the deleted interlock A, an
-     overrun of the 1-bit reads at any count) *)
+     store, the next call): an overrun of the 1-bit reads at any count
+     until r4-size (Barrel_opt: the CALL's result read in place of its MOV,
+     liveness through the callee): 4 *)
   alone_is "usb_ls" "usb_device" (Some 4);
   (* the decision point after spi's command byte: the receive split
      decides after the first 3 bits (r3-b1: a 1-bit keep word blocks the
@@ -1061,8 +1062,8 @@ let () =
               let seg, _ = Barrel_image.setup_segment prog pc in
               let e = pc + Array.length seg in
               (* r3-de: with held entries the ready copy always has their CLR *)
-              (* (unless the code leaves no 2 words for it) *)
-              if held <> 0 && Array.length prog <= 1022 then (
+              (* (unless the code leaves no room for it: then the image says so) *)
+              if held <> 0 && not (List.exists (fun m -> contains m "first starts") b.problems) && Array.length prog <= 1022 then (
                 let near = Array.to_list (Array.sub prog f.ready_pc (min 80 (Array.length prog - f.ready_pc))) in
                 check (n ^ ": the ready copy zeroes the held counters") (List.exists is_clr near));
               (match f.pre with
@@ -1230,17 +1231,21 @@ let () =
   let db = Barrel_image.build ~board:"dshot" (image "dshot" []) ~copies:[] in
   let dinsts = List.filter (fun (i : Barrel.inst) -> i.board = "dshot") insts in
   let full = List.filter_map (fun (i : Barrel.inst) -> match i.slots_a with Some s -> Some s | None -> i.alone_a) dinsts in
-  let dneed =
-    if List.fold_left ( + ) 0 full <= Barrel_image.max_slots then full else List.filter_map (fun (i : Barrel.inst) -> i.alone_a) dinsts
-  in
   check
     (Printf.sprintf "dshot: falls back to its transfers' own slot counts (%s)" (String.concat "," (List.map string_of_int full)))
     (List.fold_left ( + ) 0 full > Barrel_image.max_slots
     && List.exists (fun g -> contains g "late between transfers") db.image.gaps);
+  let dins = dinsts in
   let dgot = List.map (fun (t : Js_asic.Bhost.thread) -> t.t_slots) db.image.threads in
+  (* r4-size: each at its count with the work between (slots_a) or, where
+     the table cannot give that, its transfers' own (alone_a); never more *)
   check
-    (Printf.sprintf "dshot: no spare slots (need %s, got %s)" (String.concat "," (List.map string_of_int dneed)) (String.concat "," (List.map string_of_int dgot)))
-    (List.sort compare dneed = List.sort compare dgot);
+    (Printf.sprintf "dshot: no spare slots (got %s)" (String.concat "," (List.map string_of_int dgot)))
+    (db.problems = [] && List.length dgot = List.length dins
+    && List.for_all
+         (fun (t : Js_asic.Bhost.thread) ->
+           List.exists (fun (i : Barrel.inst) -> i.name = t.inst && (Some t.t_slots = i.slots_a || Some t.t_slots = i.alone_a)) dins)
+         db.image.threads);
   (* more than 8 entries chip-wide: the image says so (ethernet's 8 and an i2c node's) *)
   let both = Barrel_image.build ~board:"x" (image "ethernet" [] @ image "i2c_pair" [ "i2c_node#1" ]) ~copies:[] in
   check

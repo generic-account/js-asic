@@ -489,8 +489,59 @@ SRAMs, 71.8% core use, longest path 8.69 ns.
     bytes (pins match, 166 changes; rx_bytes empty), onewire_search
     (change #58), onewire_pullup's spu 582 cycles early (the wait for
     dq high after the last slot).
-- Images that do not fit: slots > 8 (biss, sd, fb_rx), the
-  program or data SRAM (lin, dmx512, hdlc, probe_and_can). A clock pin
+- **round 4, size** (r4-e2e-size): Barrel_opt's liveness and values are
+  sharper: an ~on target's live-in is live only where its ON may be armed
+  (a forward flow: ON arms, OFF and the fire disarm, a start disarms all);
+  a CALL's live-in is its callee's summary plus what is live after it (not
+  everything); an RX word (keep, no tx) on a port that never hunts reads
+  no register; a load or LDI of the value its register holds goes; a MOV
+  of a CALL's result names the source too (its reads go to the source);
+  INS into a known 0 at bit 0 is an EXT (all 16 bits: a copy); CMP #imm8
+  and its Z / NZ / C branch fuse into BEQI / BNEI / BLTUI. The image: when
+  the threads' counts with the work between them (slots_a) exceed the
+  table, the one that gives up most runs at its transfers' own count, late
+  between transfers, until they fit (dshot fits again: 1,1,1,4; e2e PASS);
+  an image with held entries whose first-start CLR copies do not fit is
+  refused (it was silent). probe_and_can: program 1103 -> 1024 words with
+  its first starts (can_node 975 -> 874, swd_host 123), fits; usb_device
+  alone >8 -> 4. Left: both boards' slot entries (12 > 8: can_node 8 +
+  swd_host 4; hdlc_transmitter 8 + hdlc_receiver 4) and hdlc's data SRAM
+  (1104 > 1024: two 512-byte rings at a word a byte; packing them needs
+  odd-length streams on a packed ring, a host convention).
+- **round 4, skips** (r4-e2e-skip; variant C): the "slots > 8" refusals
+  left by round 4 slots, in barrel_lower:
+  - a field received with a run-time width was read at its full width (a
+    bug): now a counted bit loop per 16-bit word (bitwise, one clock bit
+    ahead on our clock), the counts computed before the frame when the
+    width is known there; bitwise reads of 8 bits or more loop too. A
+    run-time shift was wrong at 0 and at 16 or more (fixed). The SSI
+    hang: tport takes nothing behind a 1-bit keep word, so an OUT hoisted
+    before its IN blocks the thread for good. encoder_master >8 -> 8 (fits;
+    ssi's first frame is right, the second late by the host's start;
+    biss overruns: the frame starts ~300 cycles late, open loop);
+  - a send frame evaluates its later fields before its first item
+    (presend): audio_clocks alone 8 -> 2, the image fits (e2e fails on the
+    start: WS's first change 56 cycles, interpreter 1);
+  - a counted receive stream right after skip bits takes the skip bits
+    in its first item (fb_rx >8 -> 2; e2e fails on the open-loop start,
+    the RTL catches a later edge);
+  - a stream after a software hunt on our clock reads bitwise, a clock bit
+    a bit (sd_host's block read >8 -> 4); sd_host's other > 8 verdicts are
+    junctions (alone fits). sd needs ~830k cycles (the e2e cap is 400k:
+    overrun at the cap); at 1M it fails at the first response (the CMD
+    line released ~1060 cycles late: the send -> receive junction).
+  - the r3-b1 WAIT hoist also moves a Bi (its target keeps a WAIT copy)
+    before the WAIT when an OUT follows.
+  - a var the process only writes (a received field's, an assign's or a
+    pop's destination) is not promoted: its register would reach its
+    shadow only at a DONE, never in a forever machine, and with round 4
+    size's CALL liveness its MOV went (ow_device's cmd: e2e FAIL after the
+    size merge, PASS again; no jsc board changes).
+  Left: the open-loop start latency (host ~167 cycles plus thread start)
+  behind every new FAIL above, and sd's junctions on our clock.
+- Images that do not fit: slots > 8 (biss, sd, fb_rx; round 4 skips: biss, fb_rx and i2s_master now fit), the
+  program or data SRAM (lin, dmx512, hdlc), slot entries (hdlc,
+  probe_and_can). A clock pin
   that several data ports clock in turn (jtag: tap and scan; qspi: spi
   tx, spi rx and quad) fits since round 2: bchip's shared-clock pin
   drivers (1 + j: clock nets 2j and 2j + 1 merged; 3: all four).
