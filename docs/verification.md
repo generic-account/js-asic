@@ -547,7 +547,9 @@ E. **Compiler** (round 4; barrel_lower crc_feed under `chars`),
    still refutes, request 00 B5: the ISA sends CRC 0x03B7, two feeds,
    the DSL 0x07C0, one) and the double feed, still open. Fix: feed each
    character's data once (the chars path and the field path both call
-   crc_feed).
+   crc_feed). r4-tv2 (on dsl-v4 c12e72e): PROVED; its last refutation
+   was TV's (two character loops, 8N2 @68 and 8E1 @103, mapped to one
+   IR loop), fixed by the frame tag on the cert's loop lines.
 F. **Compiler, likely** (round 4), ethernet/eth_rx: the ~until stream
    (`stream rx_bytes ~until:carrier_lost`) is lowered 2 bytes a pass (`IN
    r3, p15, 16; PUSH2`; the WAIT on rxv / carrier_lost per 16 bits). The
@@ -610,79 +612,136 @@ effect).
 
 ### All boards (TV coverage survey)
 
-Round-4 survey (r4-tv, `JS_TV_MAX_PATHS=2000`, 600 s each, 14 at a time
-on a 16-vCPU GCE n2 VM; 47 certificates, every board jsc compiles):
-**29 PROVED, 5 REFUTED (all compiler bugs: B2, E, F, G), 11 timeouts,
-2 without a verdict**; no STUB is left (every IR and ISA construct the
-boards use is modelled, `stream ~into` and STX of a run-time index
-excepted, which no board uses). Round 3 on the same boards: 16 PROVED,
-3 REFUTED, 23 STUB, 6 timeouts. `make prove` now runs TV over all
-of them (verif/tvgate.sh, TV_TIMEOUT per instance; the five refutations
-are TV_XFAIL; STUB and timeout are reported, not failing). Cut and path
-counts per instance are in tv's own line (`tv CERTS board.instance`);
-the jtag proof is the largest: 14 cuts, 731 + 411 paths, 37k SMT
-queries (75 s on the VM).
+Round-4 survey, r4-tv2 (`JS_TV_MAX_PATHS=2000`, TV_TIMEOUT 600 s, 8 at
+a time on a 16-vCPU GCE c2d; 48 certificates, every board jsc
+compiles). Before (r4-tv on dsl-v4, d0f9eb0): 30 PROVED,
+4 REFUTED, 2 STUB, 10 timeouts, 2 without a verdict (killed: out of
+memory). After: **31 PROVED, 7 REFUTED, 10 STUB, no timeout, every
+instance a verdict** (the slowest, lin, 534 s). Every REFUTED is a
+compiler bug (below: F, J, K, L, M, N, O; all TV_XFAIL); modbus/master
+is PROVED (the 8N2 / 8E1 loop heads mapped by frame). A STUB names
+what was not checked: a budget (`IR forks`, `ISA heap / paths /
+steps`, `past the deadline`) or an unmodelled form. `make prove` runs
+TV over all of them (verif/tvgate.sh; STUB is reported, not failing).
 
-| board | instance | result | time |
-|---|---|---|---|
-| biss | encoder_master | timeout (600 s) | >600 s |
-| can_fd | can_fd_node | timeout (600 s) | >600 s |
-| cec | cec_device | timeout (600 s) | >600 s |
-| dali | monitor | timeout (600 s) | >600 s |
-| dmx512 | transmitter | PROVED | 0.1 s |
-| dshot | esc_driver#1 | PROVED | 0.2 s |
-| dshot | esc_driver#2 | PROVED | 0.2 s |
-| dshot | esc_driver#3 | PROVED | 0.2 s |
-| dshot | esc_driver#4 | PROVED | 0.2 s |
-| dshot_bidir | esc_driver_bidir#1 | PROVED | 8.4 s |
-| dshot_bidir | esc_driver_bidir#2 | PROVED | 8.4 s |
-| dshot_bidir | esc_driver_bidir#3 | PROVED | 8.6 s |
-| dshot_bidir | esc_driver_bidir#4 | PROVED | 8.6 s |
-| ethernet | eth_rx | REFUTED: bug F (2 bytes a pass, the DSL tests ~until per byte) | 0.2 s |
-| ethernet | eth_tx | REFUTED: bug G (LSB-first FCS BREV'd; PROVED with r4-usbfs 7b9ca6d) | 0.2 s |
-| hdlc | hdlc_receiver | timeout (600 s) | >600 s |
-| hdlc | hdlc_transmitter | no verdict (the process ended without a report at 341 s: out of memory?) | 341.2 s |
-| i2c_pair | i2c_node#1 | REFUTED: bug B2 (loss in the last arbitration word: 27 slots vs 26) | 0.7 s |
-| i2c_pair | i2c_node#2 | REFUTED: bug B2 | 0.8 s |
-| i2s_master | audio_clocks | PROVED | 0.1 s |
-| i2s_master | audio_rx | PROVED | 0.1 s |
-| i2s_master | audio_tx | PROVED | 0.1 s |
-| i2s_slave | audio_rx | PROVED | 0.1 s |
-| i2s_slave | audio_tx | PROVED | 0.1 s |
-| ir_nec | ir_rx | timeout (600 s) | >600 s |
-| ir_nec | ir_tx | timeout (600 s) | >600 s |
-| jtag | jtag_host | PROVED | 75.4 s |
-| lin | lin_node | timeout (600 s) | >600 s |
-| mdio | mdio_controller | PROVED | 0.3 s |
-| modbus | master | REFUTED: bug E (CRC fed twice per byte, and BREV'd) | 0.6 s |
-| onewire | onewire_master | timeout (600 s) | >600 s |
-| probe_and_can | can_node | timeout (600 s) | >600 s |
-| probe_and_can | swd_host | PROVED | 0.4 s |
-| ps2 | keyboard_device | PROVED | 0.2 s |
-| qspi | flash_reader | PROVED | 0.1 s |
-| sd | sd_host | timeout (600 s) | >600 s |
-| sent | sent_transmitter | PROVED | 0.3 s |
-| spi_pair | spi_target#1 | PROVED | 0.1 s |
-| spi_pair | spi_target#2 | PROVED | 0.1 s |
-| uart | receiver | PROVED | 0.1 s |
-| uart | transmitter | PROVED | 0.1 s |
-| uart_proxy | glitcher | PROVED | 0.1 s |
-| uart_proxy | receiver | PROVED | 0.1 s |
-| usb_ls | usb_device | no verdict (ended without a report at 520 s: out of memory?) | 519.5 s |
-| wiegand | wiegand_reader | PROVED | 0.4 s |
-| ws2812 | strip#1 | PROVED | 0.2 s |
-| ws2812 | strip#2 | PROVED | 0.2 s |
+What r4-tv2 added to TV: the IR side bounded like the ISA side (a fork
+budget `JS_TV_IR_MAX_FORKS`, a deadline `JS_TV_DEADLINE`, default 70 %
+of the per-instance timeout, and a heap bound `JS_TV_MAX_HEAP_MB`,
+default 80 % of RAM over the jobs; each ends a cut as a bounded STUB,
+not a kill); IR loop cuts at Barrel_lower's bit-loop heads (cert
+`bitrun`: Irsem runs a field's bits as a counted loop over the shifted
+word, cut where the ISA's loop head is, so Houdini's loop relations
+hold on both sides); branch-arm merging in Irsem (arms whose events
+have one shape join as one state with muxed values); loop heads tagged
+by frame (cert `loop t k a tested tag`, `c8N2` / `c8E1`, so modbus's two
+character loops map to their own IR loops); the software hunt (cert
+`shunt`) and DBNZ-chained long timers (ADDT; WAIT) summarised on the
+ISA side; host FIFO entries masked to the channel's width; Smt's
+extract memoised (hdlc's ISA hang was exponential re-extraction over a
+DAG) and `x + x` folded.
+
+| board | instance | before | after | time |
+|---|---|---|---|---|
+| biss | encoder_master | TIMEOUT 600.0s | REFUTED: bug J (receive `~bits` ignored) | 38.4s |
+| can_fd | can_fd_node | TIMEOUT 600.0s | STUB (IR forks, ISA heap / paths at 434, 68) | 98.3s |
+| cec | cec_device | TIMEOUT 600.0s | REFUTED: bug N (pulse readback compares the word) | 0.2s |
+| dali | monitor | REFUTED 544.9s | REFUTED: bug K (stream ~count wraps / pushes past it) | 0.1s |
+| dmx512 | transmitter | PROVED 0.0s | PROVED | 0.0s |
+| dshot | esc_driver#1 | PROVED 0.1s | PROVED | 0.1s |
+| dshot | esc_driver#2 | PROVED 0.1s | PROVED | 0.1s |
+| dshot | esc_driver#3 | PROVED 0.1s | PROVED | 0.1s |
+| dshot | esc_driver#4 | PROVED 0.1s | PROVED | 0.1s |
+| dshot_bidir | esc_driver_bidir#1 | PROVED 5.3s | PROVED | 5.8s |
+| dshot_bidir | esc_driver_bidir#2 | PROVED 5.4s | PROVED | 5.9s |
+| dshot_bidir | esc_driver_bidir#3 | PROVED 5.3s | PROVED | 5.8s |
+| dshot_bidir | esc_driver_bidir#4 | PROVED 5.3s | PROVED | 5.7s |
+| ethernet | eth_rx | REFUTED 0.1s | REFUTED: bug F | 0.1s |
+| ethernet | eth_tx | PROVED 0.1s | PROVED | 0.1s |
+| hdlc | hdlc_receiver | TIMEOUT 600.0s | STUB (IR: stream ~count without ~until) | 136.0s |
+| hdlc | hdlc_transmitter | TIMEOUT 601.8s | STUB (loop13: IR forks, ISA paths) | 33.6s |
+| i2c_pair | i2c_node#1 | PROVED 0.9s | PROVED | 1.0s |
+| i2c_pair | i2c_node#2 | PROVED 0.9s | PROVED | 1.0s |
+| i2s_master | audio_clocks | PROVED 0.0s | PROVED | 0.0s |
+| i2s_master | audio_rx | PROVED 0.0s | PROVED | 0.0s |
+| i2s_master | audio_tx | PROVED 0.0s | PROVED | 0.0s |
+| i2s_slave | audio_rx | PROVED 0.0s | PROVED | 0.0s |
+| i2s_slave | audio_tx | PROVED 0.0s | PROVED | 0.0s |
+| ir_nec | ir_rx | TIMEOUT 600.0s | STUB (a 20-bit wait ~elapsed; time is 16 bits) | 0.0s |
+| ir_nec | ir_tx | TIMEOUT 600.2s | STUB (a CIN stamp re-read at 115) | 0.1s |
+| jtag | jtag_host | PROVED 41.4s | PROVED | 29.3s |
+| lin | lin_node | TIMEOUT 600.2s | STUB (a 19-bit wait ~elapsed) | 534.2s |
+| mdio | mdio_controller | REFUTED 0.1s | REFUTED: L (data word queued before the TA test) | 0.1s |
+| modbus | master | REFUTED 1.8s | PROVED | 0.2s |
+| onewire | onewire_master | TIMEOUT 600.1s | STUB (obligations past the deadline) | 483.9s |
+| probe_and_can | can_node | UNKNOWN 478.4s | REFUTED: bug O (ACK delimiter IN with no RX item) | 120.9s |
+| probe_and_can | swd_host | PROVED 0.2s | PROVED | 0.2s |
+| ps2 | keyboard_device | PROVED 0.1s | PROVED | 0.1s |
+| qspi | flash_reader | PROVED 0.0s | PROVED | 0.0s |
+| sd | sd_host | TIMEOUT 600.1s | REFUTED: bug M (PCFG on a repeating word) | 485.3s |
+| sent | sent_transmitter | PROVED 0.2s | PROVED | 0.2s |
+| spi_ctrl | spi_controller | PROVED 0.0s | PROVED | 0.0s |
+| spi_pair | spi_target#1 | STUB 0.2s | STUB (IR fuel) | 0.6s |
+| spi_pair | spi_target#2 | STUB 0.2s | STUB (IR fuel) | 0.6s |
+| uart | receiver | PROVED 0.0s | PROVED | 0.0s |
+| uart | transmitter | PROVED 0.0s | PROVED | 0.0s |
+| uart_proxy | glitcher | PROVED 0.0s | PROVED | 0.0s |
+| uart_proxy | receiver | PROVED 0.0s | PROVED | 0.0s |
+| usb_ls | usb_device | UNKNOWN 185.4s | STUB (ISA heap; IR forks) | 235.6s |
+| wiegand | wiegand_reader | PROVED 0.2s | PROVED | 0.2s |
+| ws2812 | strip#1 | PROVED 0.1s | PROVED | 0.1s |
+| ws2812 | strip#2 | PROVED 0.1s | PROVED | 0.1s |
+
+New compiler bugs (counterexamples from TV; none has an e2e test yet):
+
+K. dali/monitor, `stream ~until ~count:size` (2-bit count): the ISA
+   pushes every byte and counts in 16 bits (4 bytes give size 0); the
+   DSL saturates the count at 3 and reads, without pushing, the rest.
+   TV: "cut t0.loop3 @12: steps differ ... ISA push, IR none", inputs
+   L1.rem = 11 (the count full).
+J. biss/encoder_master, `field position ~bits:position_bits` on a
+   receive: barrel_lower's Field receive ignores the run-time `bits`
+   and clocks the full width (34 slots). TV: "cut t0 @0: line -/442/441:
+   34 slots (ISA) vs 0 (IR)", param#444 (position_bits) = 0, rx#0 = 1,
+   rx#1 = 0; for any bits < 32 the ISA reads nE / nW / CRC as position.
+L. mdio/mdio_controller, a read: the data word (`OUT p0, r0, 16 keep`
+   at 18) is queued before the TA bit is tested (CMP at 19, BNZ to
+   PABORT; FAIL). On a failed TA (rx#15 = 1, no PHY) the port clocks
+   MDC past where the DSL fails (TV counts the 16: 32 slots vs 16; the
+   hardware's PABORT cuts it short). param#182 (no_preamble) = 1.
+   Owner decision: read-ahead as timing, or fail before the word.
+M. sd/sd_host: "cut t0.m0.s1 @236: the ISA blocks for ever: 457 PCFG
+   p0, x127, r0: ... a repeating word is current": the CMD port's
+   repeating RX word (261 `OUT p0, r5, 1 keep rep`) is not stopped
+   before the DAT busy check's PCFG, which waits for idle (bug A's
+   class).
+N. cec/cec_device (barrel_lower soft_pulses_tx, the monitored /
+   arbitration readback): `RDP tr, p; CMP tr, src; BNZ fail` compares
+   the pin with src, the word after its SHR (the bits left and the
+   end marker), not the bit sent (C). So every monitored pulse bit
+   but the last fails. TV: "cut t0.m0.s1 @321: steps differ at step 5
+   (ISA 7 steps, IR 17)": initiator 0xF (v380.7 = 1111...), the ISA
+   FAILs (565 PABORT; FAIL) after the first bit, the DSL sends all 4.
+   Fix: compare with the bit (SETC before the SHR's carry is lost).
+O. probe_and_can/can_node, a received frame's ACK: 187/190 `OUT p15,
+   r0, 1 tx msb` (the ACK, no keep) then 191 `IN r0, p15, 1 msb` (the
+   ACK delimiter) with no RX item queued: "cut t0.m0.s3 @71: the ISA
+   blocks for ever: 191 IN ... no result will come (no keep word
+   queued)" on every frame that reaches the ACK.
+
+Gaps (TV claims nothing there): an ISA path with no IR partner is not
+reported; a software hunt is summarised from its shape (acc init 0
+could match early); hunts with ~within or NRZI are not summarised; time
+is 16 bits (a wider wait ~elapsed is STUB: ir_rx, lin); IR `stream
+~count` without `~until` is STUB (hdlc_receiver).
 
 What turned the stubs and timeouts into proofs: pulse lines and OUT seg
 (dshot, dshot_bidir, ws2812), NRZI fixed in Irsem (dshot_bidir), loop
 cuts with the ISA stopping at loop heads (qspi, sent, jtag, dmx512),
 lanes ports' raw IN (qspi), the tx pin level fixpoint (jtag), wait
 ~elapsed (wiegand), the CRC state's reflected relation at loop heads
-(eth_tx with 7b9ca6d). The timeouts (biss, can_fd, cec, dali,
-hdlc_receiver, ir_rx, ir_tx, lin, onewire, can_node, sd) print nothing
-before the cuts log even at `JS_TV_MAX_PATHS=300`: the time goes into the
-IR side (Irsem's exploration and the IR fixpoints, which the path bound
-does not limit); the next step is a bound and loop cuts there.
+(eth_tx with 7b9ca6d). The round-4 r4-tv timeouts went into the IR side
+(Irsem's exploration, which the path bound did not limit): r4-tv2's
+bounds and cuts above.
 
 Mutants (`tv -mutants`, the new features): qspi 33 / 36, sent 127 /
 146, wiegand 43 / 54 refuted; dshot#1 timed out at 900 s with the
