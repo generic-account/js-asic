@@ -373,7 +373,10 @@ ISA port model (isa_exec.ml; versions in docs/flow.md's interface table):
 - Host channels: a word over 16 bits is its entries popped back to back
   (one step); the host writes a word's entries together, so a POP?
   after a word's first answers as the first did. A pair POP takes two
-  bytes, the first low.
+  bytes, the first low. The host pushes values of the channel's width:
+  an entry's bits above the channel's are 0 (Bhost.push_ops does not
+  mask them; a host that pushes 0x807D into an 8-bit channel gives the
+  ISA's parity a ninth bit: modbus 8E1, round 4).
 - Condition unit (cond.ml's observable semantics, assumed): a WAIT, ON
   or EVT on a fired or level source (84-87, 116-127) is the condition
   that entry stands for, by name, as Irsem names it; entries chained
@@ -442,7 +445,7 @@ dsl-v4 at 22d094f):
 | i2c_pair/i2c_node#1,#2 | REFUTED (bug B); round 4: bug B fixed, PROVED | 37 | 88+87 | 256 | 190 | 0.15 s |
 
 The isa_sem self-test PROVED each run (21 ops x 400, 0.2 s). `make
-prove` listed the two i2c nodes in `TV_XFAIL` until round 4 (now empty; uart/receiver left it in round 3) (shown,
+prove` listed the two i2c nodes in `TV_XFAIL` until round 4 (r4-int: TV_XFAIL is ethernet/eth_rx, mdio, sent: bugs F, H, I; uart/receiver left it in round 3) (shown,
 not failing the gate; tv prints XPASS when one proves, and the entry
 should then go).
 
@@ -545,9 +548,16 @@ E. **Compiler** (round 4; barrel_lower crc_feed under `chars`),
    two give 0xC1C4, BREV'd 0x2383. No e2e test covers modbus. Two
    faults: the BREV (the r4-usbfs fix 7b9ca6d removes it: with it TV
    still refutes, request 00 B5: the ISA sends CRC 0x03B7, two feeds,
-   the DSL 0x07C0, one) and the double feed, still open. Fix: feed each
+   the DSL 0x07C0, one) and the double feed. Fix: feed each
    character's data once (the chars path and the field path both call
-   crc_feed).
+   crc_feed). **Fixed** (round 4 e2e timing: fed once per byte; BREV:
+   7b9ca6d). TV then refuted `cut t0.loop16 @67` (r4-int): a TV bug, the
+   char items are one OCaml value in both arms of `branch no_parity`
+   (8N2, 8E1), so the certificate and TV gave both loops the first
+   occurrence's index, and the 8N2 copy (@67) was paired with the 8E1
+   IR loop. Now Barrel_cert numbers the j-th loop of a node by its j-th
+   place in pre-order and TV finds an IR loop's place by its ancestors;
+   with the host width assumption (Host channels, above) PROVED.
 F. **Compiler, likely** (round 4), ethernet/eth_rx: the ~until stream
    (`stream rx_bytes ~until:carrier_lost`) is lowered 2 bytes a pass (`IN
    r3, p15, 16; PUSH2`; the WAIT on rxv / carrier_lost per 16 bits). The
@@ -561,7 +571,24 @@ G. **Compiler** (the r4-usbfs class: an LSB-first CRC lowered with a
    BREV), ethernet/eth_tx: TV "cut t0.m0.s1 @28: values differ" (the
    FCS). With 7b9ca6d applied (barrel_lower: the reflected domain, no
    BREV) eth_tx is PROVED (13 cuts, 49 + 45 paths), so the refutation is
-   that bug; it stays in TV_XFAIL until 7b9ca6d lands.
+   that bug. **Fixed** (7b9ca6d, in r4-lowerfix / r4-int): PROVED.
+H. **Compiler, likely** (r4-int; PROVED in the round-4 survey, so a
+   later lowering change), mdio/mdio_controller: a read whose TA's
+   second bit (`by_receiver [ expect gnd ~else_:[ fail No_response ];
+   field value ]`) is read as 1: the IR fails there (48 slots), the
+   ISA clocks the value's 16 bits first and fails after them (64). TV:
+   "cut t0 @0: line 178/178/177: 64 slots (ISA) vs 48 (IR)". The e2e
+   mdio test FAILs too (pin change #452, interval 4087 for 12), not
+   traced to this yet. TV_XFAIL.
+I. **TV limit, likely** (r4-int; PROVED in the survey), sent: "cut
+   t0.loop22 @56: ISA reaches 71, IR state t0.loop64": at a nibble's
+   skip loop the ISA's choice of the next nibble reads a register
+   (r0, fresh at the cut) that the lowering derived from num_nibbles
+   before the loop; the IR's choice reads the param, so a pair with
+   num_nibbles = 0 (excluded at the entry by Bad_config) is
+   satisfiable. Needs a relation between a location and params at loop
+   cuts (the loop-head Houdini relates loop comps only). TV_XFAIL; the
+   e2e sent tests PASS.
 C. **Compiler, timing** (a deviation TV assumes away): a stream without
    ~else_ lowered to OUTC waits for its host word where the DSL's rule
    says an underrun sends 0s; streams lowered to POP? send 0s. On a

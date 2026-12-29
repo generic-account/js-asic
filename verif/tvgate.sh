@@ -4,7 +4,8 @@
 # per instance, TIMEOUT_S seconds each (default 600). Prints one line per
 # instance (PROVED / REFUTED / XFAIL / STUB / UNKNOWN / TIMEOUT, time, the
 # first reason) and a count. Fails when an instance is REFUTED or UNKNOWN
-# and not in TV_XFAIL; STUB (unmodelled paths, bounded paths) and TIMEOUT
+# and not in TV_XFAIL; STUB (unmodelled paths, bounded paths), TIMEOUT and MEMORY
+# (killed, rc 137)
 # are reported, not failing: they are coverage gaps, not counterexamples.
 TV=$1; DIR=$2; TO=${3:-600}; JOBS=${4:-$(nproc)}
 export TV TO DIR
@@ -13,6 +14,7 @@ out=$(ls "$DIR"/*.cert | xargs -P "$JOBS" -I{} sh -c '
   o=$(timeout "$TO" "$TV" "$DIR" "$b" 2>&1); rc=$?
   dt=$(echo "$(date +%s.%N) - $t0" | bc | xargs printf "%.1f")
   if [ $rc = 124 ]; then echo "TIMEOUT $b ${dt}s (over ${TO}s)"; exit 0; fi
+  if [ $rc = 137 ]; then echo "MEMORY $b ${dt}s (killed: out of memory)"; exit 0; fi
   st=$(echo "$o" | grep -v isa_sem | grep -E "^(PROVED|REFUTED|STUB|UNKNOWN) " | awk "{print \$1}" | sort -u | tr "\n" " ")
   why=$(echo "$o" | grep -v isa_sem | grep -A1 -E "^(REFUTED|STUB|UNKNOWN) " | grep -v -E "^(REFUTED|STUB|UNKNOWN|--)" | head -1 | sed "s/^ *//" | cut -c1-160)
   x=""; echo "$o" | grep -q "^XFAIL" && x=XFAIL

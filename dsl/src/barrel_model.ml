@@ -366,7 +366,7 @@ let accept = 2
    - a timer: T at most [t_max] cycles ahead of the ADDT that sets it (T
      reached is a 16-bit compare: under 2^15, less a margin); longer
      waits are chained ([timer]);
-   - AT: 4 <= T - w <= 4098 on an idle port (w its W cycle), else the
+   - AT: 5 <= T - w <= 4098 on an idle port (w its W cycle), else the
      port's flag late (a fault): the compiler's start delay is at most
      [at_max];
    - a port phase (a, b, a segment, a pulse read) is at most [phase_max]

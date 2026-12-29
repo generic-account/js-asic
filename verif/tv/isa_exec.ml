@@ -337,11 +337,16 @@ let step env st : (st, fin) Either.t list =
       let c = chan_id env ch in
       let take st =
         let v, st = input st (Printf.sprintf "host[%d]" c) 16 in
+        (* the host pushes values of the channel's width (Bhost.push_ops
+           splits them in 16-bit entries): an entry's bits above the
+           channel's are 0 (docs/verification.md, TV assumptions) *)
+        let w = (env.chan_of c).chan_width in
+        let fit e v = let b = min 16 (max 1 (w - (16 * e))) in if pair || b >= 16 then v else S.zext (S.extract v (b - 1) 0) 16 in
         (* a wide word's later entry: the same pop as its first *)
-        let st =
+        let v, st =
           match st.evs with
-          | E.Pop (c', l) :: r when c' = c && List.length l < E.chunks (env.chan_of c).chan_width -> { st with evs = E.Pop (c, l @ [ v ]) :: r }
-          | _ -> emit st (E.Pop (c, [ v ]))
+          | E.Pop (c', l) :: r when c' = c && List.length l < E.chunks w -> let v = fit (List.length l) v in (v, { st with evs = E.Pop (c, l @ [ v ]) :: r })
+          | _ -> let v = fit 0 v in (v, emit st (E.Pop (c, [ v ])))
         in
         (* a pair: two words of a byte FIFO, the first in the low byte *)
         let v, st =

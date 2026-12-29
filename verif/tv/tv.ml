@@ -332,7 +332,27 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
   in
   (* loop heads: the certificate's, by the item's pre-order index *)
   let tx_nodes = Array.map (fun (t : transaction) -> let l = ref [] in List.iter (Jscompile.Target.iter_node (fun n -> l := n :: !l)) t.body; List.rev !l) txs in
-  let loop_of tx n = match Jscompile.Barrel_cert.index_q n tx_nodes.(tx) with Some k -> List.filter_map (fun ((t, k'), x) -> if t = tx && k' = k then Some x else None) cert.loops | None -> [] in
+  let heads_at tx k = List.filter_map (fun ((t, k'), x) -> if t = tx && k' = k then Some x else None) cert.loops in
+  let loop_of tx n = match Jscompile.Barrel_cert.index_q n tx_nodes.(tx) with Some k -> heads_at tx k | None -> [] in
+  (* a node the program holds twice (one OCaml value in both arms of a
+     branch: modbus's char items under 8N2 and 8E1) is two loops: its
+     places are the pre-order indexes whose ancestors are the loop's
+     [anc] (innermost first; Barrel_cert numbers the copies so). Copies
+     with the same ancestors (siblings: sent's nibbles) are one IR loop
+     cut (Irsem's key), with all their heads *)
+  let loop_index tx item anc =
+    let found = ref [] and i = ref 0 in
+    let rec walk stack n =
+      let k = !i in
+      incr i;
+      (if n == item then
+         let rec prefix a b = match (a, b) with [], _ -> true | x :: a', y :: b' -> x == y && prefix a' b' | _ :: _, [] -> false in
+         if prefix anc stack then found := k :: !found);
+      List.iter (List.iter (walk (n :: stack))) (Jscompile.Target.arms n)
+    in
+    List.iter (walk []) txs.(tx).body;
+    match List.rev !found with [] -> ( match Jscompile.Barrel_cert.index_q item tx_nodes.(tx) with Some k -> [ k ] | None -> [ -1 ]) | l -> l
+  in
   let same_kont a b = List.length a = List.length b && List.for_all2 (fun a b -> match (a, b) with E.Steps x, E.Steps y -> x == y | E.Mach x, E.Mach y -> x.m == y.m | _ -> false) a b in
   let find_loopcut tx (fin : E.fin) =
     match fin with
@@ -341,10 +361,11 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
         match List.find_opt (fun c -> c.tx = tx && (match c.lp with Some l -> same l && same_kont c.kont lkont | None -> false)) !ircuts with
         | Some c -> c
         | None ->
-            let heads = loop_of tx item in
+            let ks = loop_index tx item anc in
+            let k = List.hd ks in
+            let heads = List.concat_map (heads_at tx) ks in
             let mode = match heads with (_, true) :: _ -> `Body | _ -> `Head in
             let consts = List.filter_map (fun (n, (t : S.t)) -> if S.is_const t && n <> "rem" then Some n else None) (loop_comps fs rem) in
-            let k = match Jscompile.Barrel_cert.index_q item tx_nodes.(tx) with Some k -> k | None -> -1 in
             let c =
               { cid = List.length !ircuts; kont = lkont; tx; label = Printf.sprintf "t%d.loop%d" tx k; addrs = List.map fst heads;
                 lp = Some { item; anc; resume; fs0 = fs; rem0 = rem; mode; consts } }

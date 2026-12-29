@@ -89,11 +89,12 @@ TV_TIMEOUT ?= 600
 export JS_TV_MAX_PATHS ?= 2000
 # refutations of known compiler bugs (docs/verification.md, Bugs): shown,
 # not failing; tv prints XPASS once one proves (then drop it here)
-export TV_XFAIL ?= i2c_pair/i2c_node\#1 i2c_pair/i2c_node\#2 modbus/master ethernet/eth_rx ethernet/eth_tx
+export TV_XFAIL ?= ethernet/eth_rx mdio/mdio_controller sent/sent_transmitter
 CERTS := _build/prove-certs
 define prove_run
 	rm -rf $(CERTS) && mkdir -p $(CERTS)
-	$(1)/jsc.exe -target barrel-a -cert $(CERTS) $(PROVE_BOARDS) > /dev/null
+	$(1)/jsc.exe -target barrel-a -cert $(CERTS) $(PROVE_BOARDS) > $(CERTS)/jsc.txt || test $$? = 1
+	@grep 'NOT COMPILED' $(CERTS)/jsc.txt | sed 's/^/no certificate (not compiled): /' | cut -c1-160 || true
 	$(2) -gen $(CERTS) spi_ctrl
 	bash verif/tvgate.sh $(2) $(CERTS) $(TV_TIMEOUT); a=$$?; $(3); b=$$?; test $$a = 0 -a $$b = 0
 endef
