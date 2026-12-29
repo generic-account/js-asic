@@ -181,6 +181,37 @@ let cases =
       "period 240: send [crc8 [f]], then machine ~on (~: falls i1) S0 (drive o1 high): o1 at 2043 (2161 - ...); the RTL 126 later (s12_190)",
       { procs = [ { pname = "pa"; body = [ Send ("l0", [ crc [ Field ("f", None) ] ]); Machine { start = 0; on = [ (Not (Falls "i1"), 0) ]; states = [ (0, [ Drive ("o1", Hi) ]) ] } ] } ];
         lines = [ l0 ~period:240 () ]; host } );
+    (* r4-fuzz3-g1: seeds 13 and 14 (fuzz.md G1, G5-G7) *)
+    ( "g1_parity_bits_lsb",
+      "Lsb, period 20: parity [field ~bits:6 p], p = 0x71: 1,0,0,0,1,1 then the parity 1 (o0 high from 81 on); the RTL sends parity 0 (none fed) (s13_113)",
+      { (single ~lsb:true ~period:20 [ Send ("l0", [ crc ~cw:1 ~poly:1 [ Field ("p", Some 6) ] ]) ]) with host = { writes = [ ("p", 0x71); ("q", 0) ]; pushes = [] } } );
+    ( "g1_crc8_bits1_msb",
+      "period 20: crc8 [field ~bits:1 p], p = 0x6d: bit 7 (0), then the CRC of one 0 bit (0x00): low from 1 to 181; the RTL's CRC of the whole byte's alignment, 0x04 (s13_291)",
+      { (single ~period:20 [ Send ("l0", [ crc [ Field ("p", Some 1) ] ]) ]) with host = { writes = [ ("p", 0x6d); ("q", 0) ]; pushes = [] } } );
+    ( "g1_crc8_init_bits4",
+      "period 20: crc8 ~init:0xff [field ~bits:4 q], q = 0xff3f: 1111, then the CRC of 1111 from 0xff (0x0c... as the interpreter): o0 low 161-241; the RTL's differs (s14_272)",
+      { (single ~period:20 [ Send ("l0", [ crc ~init:0xff [ Field ("q", Some 4) ] ]) ]) with host = { writes = [ ("p", 0); ("q", 0xff3f) ]; pushes = [] } } );
+    ( "g1_crc8_bits4_lsb",
+      "Lsb, period 32: b := 3, crc8 [field ~bits:4 b], hold 20: 1100, then the CRC of those 4 bits (s13_68)",
+      { (single ~lsb:true ~period:32 [ Assign ([ "b" ], K (8, 3)); Send ("l0", [ crc [ Field ("b", Some 4) ] ]); Hold 20 ]) with host = { writes = [ ("p", 0); ("q", 0) ]; pushes = [] } } );
+    ( "g1_crc8_init_bits7",
+      "period 20: crc8 ~init:0xff [field ~bits:7 b], b = 0: 7 zeros, then the CRC of them from 0xff (s14_286)",
+      { (single ~period:20 [ Send ("l0", [ crc ~init:0xff [ Field ("b", Some 7) ] ]) ]) with host = { writes = [ ("p", 0); ("q", 0) ]; pushes = [] } } );
+    ( "g5_mux_past_list",
+      "r := mux 2'3 [14'3fff; 14'2a70; 14'0] @: 2'0: the selector past the list reads the last case, r = 0; the RTL's table read the word after it, 4 (s13_55)",
+      single [ Assign ([ "r" ], Cat [ Mux (K (2, 3), [ K (14, 0x3fff); K (14, 0x2a70); K (14, 0) ]); K (2, 0) ]) ] );
+    ( "g5_mux_past_last",
+      "r := mux 2'3 [16'1; 16'2; 16'5]: the last case, r = 5 (the table's next word otherwise)",
+      single [ Assign ([ "r" ], Mux (K (2, 3), [ K (16, 1); K (16, 2); K (16, 5) ])) ] );
+    ( "g6_stuffed_bit_then_word",
+      "period 240, the line idle high: receive [stuffed ~after:3 [field rg]; field rc]: rg = 1, rc = 0xffff, no fault; the RTL's ui0 overruns at 601 (s14_116)",
+      { procs = [ { pname = "pb"; body = [ Receive ("l1", [ Stuffed { after = 3; selse = Some [ Fail 1 ]; sover = [ Field ("rg", None) ] }; Field ("rc", None) ]) ] } ];
+        lines = [ { (l0 ~period:240 ()) with lname = "l1"; tx = None; rx = Some "i0" } ]; host } );
+    ( "g7_hunt_after_wait",
+      "period 8: pa sends 4'h6; pb: wait ~timeout:1 (falls i0), receive ~hunt:4'hd [field rd], push rh: the hunt finds 1101 (the 6's 110 and the idle 1), pb pushes 0; the RTL's hunt starts late, finds none, pushes nothing (s14_285)",
+      { procs = [ { pname = "pa"; body = [ Send ("l0", [ Reserved (K (4, 6)) ]) ] };
+                  { pname = "pb"; body = [ Wait (Falls "i0", Some (1, [])); Hunt ("l1", K (4, 0xd), [ Field ("rd", None) ]); Push ("rout", Ures (R "rh", 16)) ] } ];
+        lines = [ l0 ~period:8 (); { (l0 ~period:8 ()) with lname = "l1"; tx = None; rx = Some "i0" } ]; host } );
     ( "field_bits_msb",
       "field ~bits:5 q (q = 0x1234, Msb_first): the first 5 bits in wire order, 00010; the RTL sends the low 5 bits, 10100",
       single ~period:20 [ Send ("l0", [ Field ("q", Some 5) ]) ] ) ]

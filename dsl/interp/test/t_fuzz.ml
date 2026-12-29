@@ -161,6 +161,46 @@ module P = struct
   type st = S0
   let%transaction on_at_start = [ machine ~on:[ (has_data inq, S0) ] S0 (function S0 -> [ push log (of_int ~width:16 1) ]) ]
   let%process on_starter = [ on_at_start ]
+
+  (* r4-fuzz3 G1 (s13_113, s13_291, s13_68, s14_272, s14_286): a crc or
+     parity over a field ~bits under its width, a constant and a run-time
+     count, sent on an Msb_first and an Lsb_first line; received *)
+  let l20l = line ~tx:o ~bit_order:Lsb_first (Timing.period (cycles 20))
+  let%transaction cb_msb = [ send l20 [ crc ~width:8 ~poly:7 [ field ~bits:(of_int ~width:8 5) q16 ] ] ]
+  let%transaction cb_msb_rt = [ send l20 [ crc ~width:8 ~poly:7 [ field ~bits:d4 q16 ] ] ]
+  let%transaction cb_lsb_rt = [ send l20l [ crc ~width:8 ~poly:7 [ field ~bits:d4 q16 ] ] ]
+  let%transaction pb_lsb = [ send l20l [ crc ~width:1 ~poly:1 [ field ~bits:(of_int ~width:8 6) p8 ] ] ]
+  let%transaction pb_lsb_rt = [ send l20l [ crc ~width:1 ~poly:1 [ field ~bits:d4 p8 ] ] ]
+  let%transaction pb_msb_rt = [ send l20 [ crc ~width:1 ~poly:1 [ field ~bits:d4 p8 ] ] ]
+  let%process cbits_sender = [ cb_msb; cb_msb_rt; cb_lsb_rt; pb_lsb; pb_lsb_rt; pb_msb_rt ]
+  let%transaction cbr_send = [ hold (cycles 50); send l40 [ reserved gnd; crc ~width:8 ~poly:7 [ field ~bits:(of_int ~width:8 5) q16 ] ]; hold (cycles 200) ]
+  let%transaction cbr_recv =
+    [ wait (falls i) ~timeout:(cycles 5000) ~else_:[ fail 2 ]; receive r40 [ reserved gnd; crc ~width:8 ~poly:7 ~ok:h1 [ field ~bits:(of_int ~width:8 5) w16 ] ]; push log w16;
+      push log (zero 15 @: h1) ]
+  let%transaction cbr_recv_rt =
+    [ r8 := of_int ~width:8 5; wait (falls i) ~timeout:(cycles 5000) ~else_:[ fail 2 ]; receive r40 [ reserved gnd; crc ~width:8 ~poly:7 ~ok:h1 [ field ~bits:r8 w16 ] ];
+      push log w16; push log (zero 15 @: h1) ]
+  let%process cbr_sender = [ cbr_send ]
+  let%process cbr_receiver = [ cbr_recv; cbr_recv_rt ]
+
+  (* r4-fuzz3 G5 (s13_55): a mux whose selector reaches past its list: a
+     table of constants, a chain, two cases; a constant selector *)
+  let k16 v = of_int ~width:16 v
+  let%transaction mux_past =
+    [ w16 := k16 0x1111; push log (mux d4 [ k16 0x10; k16 0x20; k16 0x30 ]); push log (mux d4 [ w16; q16; k16 0x30 ]); push log (mux d4 [ w16; q16 ]);
+      push log (mux (of_int ~width:2 3) [ k16 0x10; k16 0x20; k16 0x30 ]) ]
+  let%process mux_paster = [ mux_past ]
+
+  (* r4-fuzz3 G6 (s14_116): a receive's stuffed 1-bit field, then a word (sent plain: a 0 has no stuffed bit) *)
+  let%transaction sb_send = [ hold (cycles 50); send l40 [ reserved (zero 2); field q16 ]; hold (cycles 200) ]
+  let%transaction sb_recv =
+    [ wait (falls i) ~timeout:(cycles 5000) ~else_:[ fail 2 ]; receive r40 [ reserved gnd; stuffed ~after:3 ~else_:[ fail 4 ] [ field h1 ]; field w16 ]; push log (zero 15 @: h1);
+      push log w16 ]
+  let%process sb_sender = [ sb_send ]
+  let%process sb_receiver = [ sb_recv ]
+  let r240 = line ~rx:i (Timing.period (cycles 240))
+  let%transaction sb_idle = [ receive r240 [ stuffed ~after:3 ~else_:[ fail 4 ] [ field h1 ]; field w16 ]; push log (zero 15 @: h1); push log w16 ]
+  let%process sb_idler = [ sb_idle ]
 end
 
 (* an SPI controller, mode 0, SCK period 20: three bytes out *)
@@ -465,9 +505,78 @@ let fz_on_start () =
   check_eq "onstart: done" show_status I.Done (I.status c inst);
   check_eq "onstart: log" show_ints [ 1 ] (drain c inst "log")
 
+(* r4-fuzz3 G1: the CRC-8 (poly 7) and the even parity of the bits a
+   field ~bits sends, its first in wire order: 0x1234 Msb first, 5 bits
+   00010 (constant), 11 bits 00010010001 (d4 = 11); Lsb first 11 bits
+   00101100010; 0x71 Lsb first, 6 bits 100011, parity 1; Msb first 6 bits
+   011100, parity 1 (a run-time count from 2: its work a cycle). The RTL fed a CRC the whole word (the run-time
+   count's path, which the constant took too) and a parity nothing. The
+   receiver reads 00010 into w16's top (0x1000), its CRC good (h1 = 1),
+   with a constant count and a run-time one (r8 = 5) *)
+let fz_crc_bits () =
+  print_endline "fuzz G1: a crc or parity over a field ~bits";
+  let first n l = List.filteri (fun k _ -> k < n) l in
+  let lsb n v = List.init n (fun i -> (v lsr i) land 1 = 1) in
+  let par l = [ List.fold_left (fun a b -> a <> b) false l ] in
+  let w ?(d = 0) tr bs = one_tx tr P.cbits_sender tr ~setup:(fun w -> w "q16" (bits 16 0x1234); w "p8" (bits 8 0x71); w "d4" (bits 4 d)) 800 (wave (if d = 0 then 1 else 2) 20 bs) in
+  let b5 = first 5 (msb 16 0x1234) and b11 = first 11 (msb 16 0x1234) and l11 = first 11 (lsb 16 0x1234) in
+  w "cb_msb" (b5 @ crc_bits ~width:8 ~poly:7 b5);
+  w ~d:11 "cb_msb_rt" (b11 @ crc_bits ~width:8 ~poly:7 b11);
+  w ~d:11 "cb_lsb_rt" (l11 @ crc_bits ~width:8 ~poly:7 l11);
+  let p6 = lsb 6 0x71 and m6 = first 6 (msb 8 0x71) in
+  w "pb_lsb" (p6 @ par p6);
+  w ~d:6 "pb_lsb_rt" (p6 @ par p6);
+  w ~d:6 "pb_msb_rt" (m6 @ par m6);
+  List.iter
+    (fun rx ->
+      let _, got = pair rx P.cbr_sender P.cbr_receiver ~tx:"cbr_send" ~rx ~setup:(fun w -> w "q16" (bits 16 0x1234)) 1000 in
+      check_eq (rx ^ ": pushed") show_hexes [ 0x1000; 1 ] got)
+    [ "cbr_recv"; "cbr_recv_rt" ]
+
+(* r4-fuzz3 G5: past the list a mux reads its last case (Hardcaml's mux,
+   Ir_eval's). d4 = 1: 0x20, q16, q16; d4 = 3 and 9: 0x30, 0x30, q16;
+   the constant selector 3: 0x30. The RTL's table read the word after
+   the table (s13_55: 4), its chain case 0 *)
+let fz_mux_past () =
+  print_endline "fuzz G5: a mux selector past the list";
+  List.iter
+    (fun (d, want) ->
+      let pa = barrel_program "muxpast" [ place P.mux_paster [] ] in
+      let bn = bench [ pa ] [] in
+      let c = chip bn 0 in
+      let inst = (List.hd pa.instances).i_name in
+      I.write c inst "d4" (bits 4 d);
+      I.write c inst "q16" (bits 16 0x1234);
+      I.start c inst "mux_past";
+      run bn 200;
+      check_eq "muxpast: done" show_status I.Done (I.status c inst);
+      check_eq (Printf.sprintf "muxpast d4 = %d: log" d) show_hexes want (drain c inst "log"))
+    [ (1, [ 0x20; 0x1234; 0x1234; 0x30 ]); (3, [ 0x30; 0x30; 0x1234; 0x30 ]); (9, [ 0x30; 0x30; 0x1234; 0x30 ]) ]
+
+(* r4-fuzz3 G6: after a stuffed 1-bit field the receive reads on with
+   the stuffing subroutine's 1-bit item: a 0 (h1 = 0), then 0x1234 at
+   period 40; on an idle (high) line at 240 (s14_116), h1 = 1 and 0xffff,
+   no fault. The RTL queued the word's 16-bit item behind the 1-bit
+   repeating one: never taken, the port overran *)
+let fz_stuffed_bit () =
+  print_endline "fuzz G6: a receive's stuffed 1-bit field, then a word";
+  let _, got = pair "stuffbit" P.sb_sender P.sb_receiver ~tx:"sb_send" ~rx:"sb_recv" ~setup:(fun w -> w "q16" (bits 16 0x1234)) 1500 in
+  check_eq "stuffbit: pushed" show_hexes [ 0; 0x1234 ] got;
+  let pa = barrel_program "stuffidle" [ place P.sb_idler P.[ i => ui 0 ] ] in
+  let bn = bench [ pa ] [ ("i", [ (0, ui 0) ]) ] in
+  drive bn "i" (fun _ -> Some { I.value = true; enable = true });
+  let c = chip bn 0 in
+  let inst = (List.hd pa.instances).i_name in
+  I.start c inst "sb_idle";
+  run bn 4600;
+  check_eq "stuffidle: done" show_status I.Done (I.status c inst);
+  check_eq "stuffidle: pushed" show_hexes [ 1; 0xffff ] (drain c inst "log")
+
 let tests =
   [ ("flag_fuzz_hold", fz_hold); ("fuzz_rx1", fz_rx1); ("fuzz_chars_msb", fz_chars_msb); ("fuzz_chars_nrzi", fz_chars_nrzi); ("fuzz_bits_msb", fz_bits_msb);
     ("fuzz_nrzi_bits", fz_nrzi_bits); ("fuzz_crc_const", fz_crc_const); ("fuzz_neg_edge", fz_neg_edge); ("tt_spi", tt_spi);
     ("fuzz_nrzi_grid", fz_nrzi_grid); ("fuzz_nrzi_stuffed", fz_nrzi_stuffed); ("fuzz_rx_stop", fz_rx_stop); ("flag_fuzz_clocked_hold", fz_clocked_hold);
     ("fuzz_has_data", fz_has_data); ("fuzz_rx_bits", fz_rx_bits); ("fuzz_stream_bit", fz_stream_bit); ("fuzz_manch_skip", fz_manch_skip); ("fuzz_on_start", fz_on_start);
-    ("flag_fuzz_wait_lead", fz_wait_lead); ("fuzz_lead_refused", fz_lead_refused) ]
+    ("flag_fuzz_wait_lead", fz_wait_lead); ("fuzz_lead_refused", fz_lead_refused);
+    ("fuzz_crc_bits", fz_crc_bits); ("fuzz_mux_past", fz_mux_past);
+    ("fuzz_stuffed_bit", fz_stuffed_bit) ]

@@ -414,6 +414,11 @@ let top_gap = gap 8
 (* ---------------- Ops ---------------- *)
 
 (* Ops to work an expression out into registers (ISA A: one op a word). *)
+(* r4-fuzz3 (G5): a mux's selector reaches past its list (an index past
+   it reads the last case: Hardcaml's mux, Ir_eval's); the lowering's
+   table lookup clamps it then, the cost model counts it *)
+let mux_clamps ~sel_width ~cases = sel_width >= 30 || 1 lsl sel_width > cases
+
 let rec ops x =
   let sub = function
     | Op (_, l) | Concat l -> l
@@ -429,8 +434,9 @@ let rec ops x =
   | Op (("&:" | "|:" | "^:" | "~:"), _) -> operands + chunks x.width
   | Op (_, _) -> operands + (2 * chunks x.width)
   | Mux (s, l) when List.length l > 2 && chunks x.width = 1 && List.for_all (fun (c : expr) -> match c.e with Const _ -> true | _ -> false) l ->
-      (* a table in the data page: LDX *)
-      ops s + 1
+      (* a table in the data page: LDX; r4-fuzz3 (G5): LDI, CMP, SEL where
+         the selector reaches past the list (mux_clamps) *)
+      ops s + 1 + if mux_clamps ~sel_width:s.width ~cases:(List.length l) then 3 else 0
   | Mux (_, [ _; _ ]) -> (* the test, a SEL a word (an LDI for a constant) *) operands + 1 + (2 * chunks x.width)
   | Mux (_, l) -> (* CMP and a SEL a word for each case after the first *) operands + chunks x.width + (List.length l * (1 + (2 * chunks x.width)))
   | Shift (s, l) -> (
@@ -474,6 +480,12 @@ let rx_bits_cover ~lsb ~width ~count ~lo ~n =
   let clo, chi = if lsb then (0, count - 1) else (width - count, width - 1) in
   let a = max lo clo and b = min (lo + n - 1) chi in
   if a > b then (0, 0) else (b - a + 1, a - lo)
+
+(* r4-fuzz3 (G1): a sent word's first c bits (c a run-time count, 0..n)
+   fed to a CRC: in pieces of these sizes, in wire order, each fed while
+   at least its size is left (c in binary; the lowering's crc_feed_rt
+   and the cost model's both walk this list) *)
+let rt_feed_chunks n = List.filter (fun p -> p <= n) (if n > 8 then [ 8; 8; 4; 2; 1 ] else [ 8; 4; 2; 1 ])
 
 (* a store: ST a word, a part of a concatenation also its INS *)
 let stores d = match d.e with Concat l -> sum (fun p -> (3 * chunks p.width)) (List.concat_map dest_parts l) | _ -> chunks d.width
@@ -787,6 +799,20 @@ let crc_feed st fr n =
   let fr = { fr with crcs = List.filter (fun c -> c >= 0) fr.crcs } in
   op st ((List.length fr.crcs * if n <= 8 then 1 else 2) + (2 * fr.pars) + if fr.crcs <> [] && (not fr.lsb) && n <> 8 && n < 16 then 1 else 0))
 (* /lx-data *)
+
+(* r4-fuzz3 (G1): a run-time count's first c bits fed (barrel_lower's
+   crc_feed_rt): a parity its mask or shift (LDI, SUB/SHL, AND/SHR: 3 LSB
+   first, 3 MSB first, with the SUB 4 LSB), PAR, an XOR each; a CRC: MOV,
+   MOV or SHL, then a piece (rt_feed_chunks): Bltu, the ops, the shift,
+   SUB (MSB first also SHR to the high byte) *)
+let crc_feed_rt st fr n =
+  if fr.chars = None && (fr.crcs <> [] || fr.pars > 0) then (
+    (if List.exists (fun c -> c < 0) fr.crcs then
+       let m = st.name ^ ": a sum over a run-time count of bits (~bits): not on the barrel" in
+       if not (List.mem m st.issues) then st.issues <- st.issues @ [ m ]);
+    if fr.pars > 0 then op st ((if fr.lsb then 4 else 3) + 1 + fr.pars);
+    let ncrc = List.length fr.crcs in
+    if ncrc > 0 then op st (2 + sum (fun _ -> 3 + ncrc + if fr.lsb then 0 else 1) (rt_feed_chunks n)))
 
 let port_out st fr n =
   if fr.fsoft = None && fr.chars = None then (
@@ -1242,6 +1268,25 @@ and item st fr ~sending (n : node) =
                   crc_feed st fr n;
                   put_word st fr n
             done
+        (* r4-fuzz3 (G1): a constant ~bits, no read-back: each word's first
+           bits in wire order (rx_bits_cover) a word of their own (an EXT
+           when part of a word), as the lowering's *)
+        | Some nb when into = None && const_int nb <> None ->
+            let c = Option.get (const_int nb) in
+            let is_const = match x.e with Const _ -> true | _ -> false in
+            if is_const && fr.fsoft = None && fr.chars = None && fr.crcs = [] && fr.pars = 0 then
+              fr.pend <- List.rev_append (wire_bits fr { e = Const (String.sub (match x.e with Const b -> b | _ -> "") (if fr.lsb then max 0 (x.width - c) else 0) (min c x.width)); width = min c x.width }) fr.pend
+            else
+              for k = 0 to nw - 1 do
+                let n = min 16 (x.width - (16 * k)) in
+                let m, _ = if c >= x.width then (n, 0) else rx_bits_cover ~lsb:fr.lsb ~width:x.width ~count:c ~lo:(16 * k) ~n in
+                if m > 0 then (
+                  flush_pending st fr;
+                  (match x.e with Reg _ -> op st 1 | _ -> ());
+                  if m < n && not is_const then op st 1 (* EXT *);
+                  crc_feed st fr m;
+                  put_word st fr m)
+              done
         | Some nb ->
             flush_pending st fr;
             if into <> None && fr.line.inverted then lx_issue st "a read-back (~into) of a run-time count on a line ~inverted" (* lx-alpha *);
@@ -1257,10 +1302,11 @@ and item st fr ~sending (n : node) =
                     fork st (fun () -> put_char_bits st fr 8) (fun () -> ())
                   done
               | None, Some s ->
+                  crc_feed_rt st fr n;
                   op st 7;
                   soft_bits st fr s n
               | None, None ->
-                  crc_feed st fr n;
+                  crc_feed_rt st fr n;
                   op st 1;
                   if not fr.lsb then op st 4 (* r4-fuzzfix D5: MOV, down by n - c *);
                   if fr.nrzi then op st 16 (* r4-fuzzfix D9: the coding, its level at c *);
@@ -1419,7 +1465,10 @@ and item st fr ~sending (n : node) =
           event st Out 1;
           op st 1))
       else (match else_ with Some steps -> handler st steps; op st 1 | None -> ());
-      fr.fsoft <- outer
+      fr.fsoft <- outer;
+      (* r4-fuzz3 (G6): a receive's reads after a stuffed region go on with
+         the subroutine's 1-bit item, a bit a read (the lowering's) *)
+      if fr.frecv && (not tx) && outer = None && fr.ln = 1 then fr.bitwise <- true
   | Chars { parity; stop; ok; over; else_; data } ->
       flush_pending st fr;
       flush_skip st fr;
@@ -1814,6 +1863,14 @@ let wake_budget (c : expr) (line : line) (its : node list) =
       let seg = if resync = None then 0 else resync_seg in
       Some ((if line.coding = Manchester then (pb / 2) - 1 else pb - sample - 1) - seg)
   | _ -> None
+
+(* r4-fuzz3 (G7): also a receive with a hunt (no ~within): the hunt's
+   item is its first, configured before the wait as well (a port hunt
+   with the port's hunt mode); it is timed from the edge so. Its port's
+   configuration (3 PCFGs) and the item after the wait made the hunt
+   start bits late (2 threads, period 8: past the bits the interpreter's
+   hunt matched from the wait's end), unbounded *)
+let wake_hunt_ok (hunt : hunt option) = match hunt with None -> true | Some h -> h.within = None
 
 let wake_next : int option ref = ref None
 (* /r3-b2 *)
@@ -2310,8 +2367,8 @@ let rec steps st = function
       steps st tail
   (* r3-b2: a wait for the edge that starts a receive: the port is
      configured before the wait (the lowering's), the receive timed from it *)
-  | (Wait (c, _, None, _) as w) :: (Receive (line, None, its) as rx) :: tail when wake_budget c line its <> None ->
-      let key = conf_key line ~recv:true None its and jport = line_pin line ~recv:true in
+  | (Wait (c, _, None, _) as w) :: (Receive (line, hunt, its) as rx) :: tail when wake_hunt_ok hunt && wake_budget c line its <> None ->
+      let key = conf_key line ~recv:true hunt its and jport = line_pin line ~recv:true in
       if not (List.mem (jport, key) st.known) then (
         op st 5;
         st.known <- (jport, key) :: List.filter (fun (q, _) -> q <> jport) st.known);

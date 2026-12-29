@@ -1128,6 +1128,20 @@ and mux st ?dst s cases width =
     (* a table in the data page *)
     let vs = eval st s in
     let r, own = reg_of st (List.hd vs.ws) in
+    (* r4-fuzz3 (G5): a selector past the list reads the last case
+       (Hardcaml's mux, Ir_eval's): min (s, n - 1) where s reaches past
+       it (Rm.mux_clamps; the LDX read the words after the table) *)
+    let r, own =
+      if Rm.mux_clamps ~sel_width:s.width ~cases:n then (
+        let t = alloc st and c = alloc st in
+        emit st (Ldi { rd = t; imm = n - 1 });
+        alu st CMP 0 r (I (n - 1));
+        alux st SEL c r (R t) 1;
+        release st t;
+        if own then release st r;
+        (c, true))
+      else (r, own)
+    in
     let d = dst_or_alloc st dst in
     emit st (Ldx { rd = d; ra = r; off = 0x200 + st.tables });
     st.table_data <- (st.tables, List.map (fun (c : expr) -> match c.e with Const b -> int_of_string ("0b" ^ b) land 0xFFFF | _ -> 0) cases) :: st.table_data;
@@ -1159,14 +1173,16 @@ and mux st ?dst s cases width =
     List.iter (fun v -> release_ws st v.ws) vc;
     { ws; width })
   else
-    (* chain: acc := case 0; for i: CMP s, i; SEL *)
+    (* chain: acc := the last case; for each other i: CMP s, i; SEL.
+       r4-fuzz3 (G5): a selector past the list reads the last case
+       (Hardcaml's mux); acc started from case 0 *)
     let vs = eval st s in
     let sr, sown = reg_of st (List.hd vs.ws) in
-    let first = eval st (List.hd cases) in
+    let first = eval st (List.nth cases (n - 1)) in
     let accs = List.map (fun w -> owned st w) first.ws in
     List.iteri
       (fun i (c : expr) ->
-        if i > 0 then (
+        if i < n - 1 then (
           let vc = eval st c in
           alu st CMP 0 sr (I i);
           List.iteri
@@ -2381,6 +2397,55 @@ and crc_feed1 st fr r n =
     fr.pars)
 (* /lx-data *)
 
+(* r4-fuzz3 (G1): the first c (a register, 0..n) of r's n bits in wire
+   order, fed (a send's run-time ~bits): a parity takes their PAR (the
+   word masked, or MSB first moved down by n - c); a CRC takes them in
+   pieces (Rm.rt_feed_chunks), each while that many are left: LSB first
+   the word's low bits, then down; MSB first the word at the top of a
+   copy, its high byte (the op steps over a byte's top p bits), then up.
+   It fed the whole n bits (the CRC) and none (a parity). *)
+let crc_feed_rt st fr r c n =
+  if fr.chars = None && (fr.crcs <> [] || fr.pars <> []) then
+    with_cat st "CRC and parity" @@ fun () ->
+    if List.exists (fun (_, code, _) -> code < 0) fr.crcs then unsupported "barrel: a sum over a run-time count of bits (~bits)";
+    if fr.pars <> [] then (
+      let t = alloc st in
+      if fr.lsb then (
+        emit st (Ldi { rd = t; imm = 1 });
+        alu st SHL t t (R c);
+        alu st SUB t t (I 1);
+        alu st AND t t (R r))
+      else (
+        emit st (Ldi { rd = t; imm = n });
+        alu st SUB t t (R c);
+        alu st SHR t r (R t));
+      alu st PAR t t (R 0);
+      List.iter (fun p -> alu st XOR p p (R t)) fr.pars;
+      release st t);
+    if fr.crcs <> [] then (
+      let t = alloc st and k = alloc st in
+      let u = if fr.lsb then None else Some (alloc st) in
+      alu st MOV k c (R 0);
+      if fr.lsb then alu st MOV t r (R 0) else alu st SHL t r (I (16 - n));
+      List.iter
+        (fun p ->
+          let skip = label st in
+          emit st (Bi { kind = Bltu; ra = k; imm = p; target = skip });
+          (match u with
+          | Some u ->
+              alu st SHR u t (I 8);
+              List.iter (fun (cr, pi, wide) -> emit st (Crc { rd = cr; rb = u; n = p; lsb = false; hi = false; poly = pi; wide })) fr.crcs;
+              alu st SHL t t (I p)
+          | None ->
+              List.iter (fun (cr, pi, wide) -> emit st (Crc { rd = cr; rb = t; n = p; lsb = true; hi = false; poly = pi; wide })) fr.crcs;
+              alu st SHR t t (I p));
+          alu st SUB k k (I p);
+          place st skip)
+        (Rm.rt_feed_chunks n);
+      Option.iter (release st) u;
+      release st k;
+      release st t)
+
 (* ---- the port: one OUT / IN ---- *)
 
 let use_pack = ref true (* consecutive send items packed into one word (off while a bitwise send lowers) *)
@@ -3225,6 +3290,10 @@ let put_word_rt ?(after = fun () -> ()) st fr (w : w) c n =
       done;
       if own then release st r
   | None, Some s ->
+      (if fr.crcs <> [] || fr.pars <> [] then
+         let r, own = reg_of st w in
+         crc_feed_rt st fr r c n;
+         if own then release st r);
       let src = List.nth s.s_regs 0 in
       (match w with
       | Wi k -> emit st (Ldi { rd = src; imm = k })
@@ -3247,7 +3316,7 @@ let put_word_rt ?(after = fun () -> ()) st fr (w : w) c n =
       st.acc <- B.Ret :: st.acc
   | None, None ->
       let r, own = reg_of st w in
-      if fr.crcs <> [] then crc_feed st fr r n;
+      crc_feed_rt st fr r c n;
       (* r4-fuzzfix (fuzz D5): MSB first, the first c bits in wire order
          are the word's top c: down by s = n - c. (fuzz D9) NRZI: the
          word coded in line order, the level from its c-th bit (bit c - 1
@@ -4233,23 +4302,52 @@ and item1 st fr ~sending (n : node) =
         let whole = match pre with Some (_, v) -> Some v | None -> (match x.e with Reg _ -> None | _ -> Some (eval st x)) in
         let word k = match (whole, x.e) with Some v, _ -> List.nth v.ws k | None, Reg (_, _, id) -> load_word st id k | _ -> assert false in
         let done_ w = if whole = None then release_w st w in
+        (* a word of n bits, whole (its CRC fed, through the sink) *)
+        let send_word w n =
+          match w with
+          | Wi c when fr.soft = None && fr.chars = None && fr.crcs = [] && fr.pars = [] ->
+              let bits = List.init n (fun i -> c land (1 lsl i) <> 0) in
+              fr.pending <- List.rev_append (if fr.lsb then bits else List.rev bits) fr.pending
+          | _ ->
+              flush_pending st fr;
+              (if fr.crcs <> [] || fr.pars <> [] then
+                 let r, own = reg_of st w in
+                 crc_feed st fr r n;
+                 if own then release st r);
+              put_word st fr w n
+        in
+        (* r4-fuzz3 (G1): a constant ~bits c (no read-back): each word's
+           first bits in wire order (Rm.rx_bits_cover: m bits at sh) go
+           out as a word of m bits, fed so, as the interpreter has it (the
+           run-time path fed the CRC the whole word, the parity none); c
+           at least the width: the whole field *)
+        let cbits = match bits with Some nb when into = None -> (match const_value nb with Some b when String.length b < 62 -> Some (int_of_string ("0b" ^ b)) | _ -> None) | _ -> None in
         (match bits with
         | None ->
             List.iter
               (fun k ->
                 let w = word k and n = top_bits x.width k in
-                (match w with
-                | Wi c when fr.soft = None && fr.chars = None && fr.crcs = [] && fr.pars = [] ->
-                    let bits = List.init n (fun i -> c land (1 lsl i) <> 0) in
-                    fr.pending <- List.rev_append (if fr.lsb then bits else List.rev bits) fr.pending
-                | _ ->
-                    flush_pending st fr;
-                    (if fr.crcs <> [] || fr.pars <> [] then
-                       let r, own = reg_of st w in
-                       crc_feed st fr r n;
-                       if own then release st r);
-                    put_word st fr w n);
+                send_word w n;
                 done_ w)
+              order
+        | Some _ when cbits <> None ->
+            let c = Option.get cbits in
+            List.iter
+              (fun k ->
+                let n = top_bits x.width k in
+                let m, sh = if c >= x.width then (n, 0) else Rm.rx_bits_cover ~lsb:fr.lsb ~width:x.width ~count:c ~lo:(16 * k) ~n in
+                if m > 0 then (
+                  let w = word k in
+                  (if m = n then send_word w n
+                   else
+                     match w with
+                     | Wi v -> send_word (Wi ((v lsr sh) land mask m)) m
+                     | Wr (r, _) ->
+                         let t = alloc st in
+                         ext st t r sh m;
+                         send_word (Wr (t, false)) m;
+                         release st t);
+                  done_ w))
               order
         | Some nb ->
             (* the first nb bits in wire order: a run-time count *)
@@ -4586,6 +4684,13 @@ and item1 st fr ~sending (n : node) =
             emit st (Bi { kind = Beq; ra = run; imm = 0xFF; target = l })
         | None -> ());
       fr.soft <- outer;
+      (* r4-fuzz3 (G6): a receive's stuffing subroutine reads with the
+         port's 1-bit repeating item, which no item of another size can
+         follow in time (the D2 class: tport takes none behind a 1-bit keep
+         word); the frame's reads after the region go on with it, a bit a
+         read (bitwise, as after a software hunt). A 16-bit field after
+         it was queued behind it, and the port overran *)
+      if fr.recv && (not (sending && fr.oe)) && outer = None && fr.rxn = Some 1 && lanes fr.line = 1 then fr.bitwise <- true;
       List.iter (release st) s.s_regs
   | Chars { parity; stop; ok; over; else_; data } ->
       flush_pending st fr;
@@ -7633,9 +7738,12 @@ let rec steps st (l : node list) =
      receive l ..): the receive's port is configured before the wait (its
      pin is an input: nothing else uses the port), so its first item is
      the first op after the wait; Barrel_time times it from the edge *)
-  | (Wait (c, _, None, _) as w) :: (Receive (line, None, its) as rx) :: tail when Rm.wake_budget c line its <> None ->
+  | (Wait (c, _, None, _) as w) :: (Receive (line, hunt, its) as rx) :: tail when Rm.wake_hunt_ok hunt && Rm.wake_budget c line its <> None ->
       let port = port_of st line ~recv:true in
       let conf, _ = line_conf st line ~recv:true ~chars:false ~readback:false in
+      (* r4-fuzz3 (G7): a hunt's too (Rm.wake_hunt_ok), the port's hunt
+         mode as the receive's transfer sets it *)
+      let conf = match hunt with Some h when (port_feat port).hs && hw_hunt_ok line h its -> { conf with mode = conf.mode lor Pm.hs } | _ -> conf in
       stop_rx st port;
       configure st port conf;
       step st w;
