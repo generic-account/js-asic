@@ -3092,7 +3092,23 @@ let rec put_word st fr (w : w) n =
               if own then release st r)
             else
               let src = List.nth s.s_regs 0 in
-              (match w with
+              (match fr.nrzi with
+              | Some _ when s.s_kind = Ev_drv ->
+                  (* r4-fit: Nrzi pulses (a pulse writer's subroutine; a
+                     soft bit writer codes in its own bit): the n bits in line order (bit 0
+                     first), coded (nrzi_tx, LSB first: the level from the
+                     last), then the sentinel *)
+                  (match w with
+                  | Wi c ->
+                      let c = c land mask n in
+                      let c = if fr.lsb then c else List.fold_left (fun a i -> if c land (1 lsl i) <> 0 then a lor (1 lsl (n - 1 - i)) else a) 0 (List.init n Fun.id) in
+                      emit st (Ldi { rd = src; imm = c })
+                  | Wr (r, _) -> if fr.lsb then alu st AND src r (I (mask n)) else alux st BREV src r (R 0) (n - 1));
+                  nrzi_tx st { fr with lsb = true } src n;
+                  alu st AND src src (I (mask n));
+                  alu st OR src src (I (1 lsl n))
+              | _ -> (
+              match w with
               | Wi c ->
                   let c = c land mask n in
                   let c = if fr.lsb then c else (* reverse n bits *) List.fold_left (fun a i -> if c land (1 lsl i) <> 0 then a lor (1 lsl (n - 1 - i)) else a) 0 (List.init n Fun.id) in
@@ -3101,7 +3117,7 @@ let rec put_word st fr (w : w) n =
                   if fr.lsb then alu st OR src r (I (1 lsl n))
                   else (
                     alux st BREV src r (R 0) (n - 1);
-                    alu st OR src src (I (1 lsl n))));
+                    alu st OR src src (I (1 lsl n)))));
               emit st (Call { target = s.s_label });
               loop_trace ~lead:true st (Some n) (fun () ->
                   st.acc <- List.rev s.s_bit;
@@ -5826,6 +5842,17 @@ let wait_sends st =
      run Y x 4096 - 2: anchor = the stamp, rem = n + 1 - Y x 4096. *)
 let soft_chunk = 16384
 
+(* r4-fit: a package whose condition entries have no stamp (C: CIN reads
+   0; long_stable ran 14-19k late, the anchor 0 mod 2^16). There, the
+   anchor is TIME as the thread takes the rise (CIN blocks until it),
+   less [stampless_lag], the cycles from the entry's rise to that TIME
+   (measured, 1 slot); H high as the wait starts: E from H's counter
+   alone (the run's 256-cycle tick: up to 255 late); vars: the next pulse
+   of P taken (a fired one cleared first: up to a run of 4096 late if the
+   wait starts within one of its end) *)
+let stampless () = Protodsl.Proto.Barrel.stamps < Cond_net.low_entries
+let stampless_lag = 0
+
 let soft_stable st (l : Cond_net.long) (c : expr) =
   let top = label st and fin = label st in
   (* rem = hi:lo from anchor a, then the chunks; [h]: H's level checked after each *)
@@ -5877,7 +5904,7 @@ let soft_stable st (l : Cond_net.long) (c : expr) =
       alu st CMP 0 r (I 0);
       emit st (B { cc = Z; target = nof });
       emit st (Cin { r; k = h; cnt = false });
-      emit st (St { rd = r; off = sv });
+      if not (stampless ()) then emit st (St { rd = r; off = sv });
       place st nof;
       emit st (Evt { rd = r; src = B.src_level h });
       alu st CMP 0 r (I 0);
@@ -5886,7 +5913,10 @@ let soft_stable st (l : Cond_net.long) (c : expr) =
       (* H low: its next rise *)
       let a = alloc st in
       emit st (Cin { r = a; k = h; cnt = false });
-      emit st (St { rd = a; off = sv });
+      if stampless () then (
+        emit st (Time { rd = a });
+        if stampless_lag > 0 then alu st SUB a a (I stampless_lag))
+      else emit st (St { rd = a; off = sv });
       let hi = alloc st and lo = alloc st in
       emit st (Ldi { rd = hi; imm = r0 lsr 16 });
       emit st (Ldi { rd = lo; imm = r0 land 0xFFFF });
@@ -5894,10 +5924,18 @@ let soft_stable st (l : Cond_net.long) (c : expr) =
       (* H high: the cycles since its rise *)
       place st high;
       emit st (Time { rd = a });
+      let t = alloc st in
+      if stampless () then (
+        (* r4-fit: E = cnt x 256 - hh, a lower bound *)
+        emit st (Cin { r = hi; k = h; cnt = true });
+        alu st SHL t hi (I 8);
+        alu st SHR hi hi (I 8);
+        alu st SUB t t (I (Cond_net.long_thr * 256));
+        alu st SUBC hi hi (I 0))
+      else (
       emit st (Ld { rd = lo; off = sv });
       alu st SUB lo a (R lo) (* d = (now - stamp) mod 2^16 *);
       emit st (Cin { r = hi; k = h; cnt = true });
-      let t = alloc st in
       alu st SHL t hi (I 8);
       alu st SHR hi hi (I 8);
       let k0 = (Cond_net.long_thr * 256) + 1024 in
@@ -5905,7 +5943,7 @@ let soft_stable st (l : Cond_net.long) (c : expr) =
       alu st SUBC hi hi (I 0) (* base = cnt x 256 - k0: hi:t *);
       alu st SUB lo lo (R t);
       alu st ADD t t (R lo);
-      alu st ADDC hi hi (I 0) (* E = base + ((d - base) mod 2^16) *);
+      alu st ADDC hi hi (I 0) (* E = base + ((d - base) mod 2^16) *));
       emit st (Ldi { rd = lo; imm = r0 land 0xFFFF });
       alu st SUB lo lo (R t);
       emit st (Ldi { rd = t; imm = r0 lsr 16 });
@@ -5922,7 +5960,17 @@ let soft_stable st (l : Cond_net.long) (c : expr) =
       place st go;
       place st top;
       let a = alloc st and yv = alloc st in
-      emit st (Cin { r = a; k = p; cnt = false });
+      if stampless () then (
+        (* r4-fit: a fired P cleared, then the next pulse, TIME *)
+        let nx = label st in
+        emit st (Evt { rd = a; src = B.src_fired p });
+        emit st (Bi { kind = Beq; ra = a; imm = 0; target = nx });
+        emit st (Cin { r = a; k = p; cnt = false });
+        place st nx;
+        emit st (Cin { r = a; k = p; cnt = false });
+        emit st (Time { rd = a });
+        if stampless_lag > 0 then alu st SUB a a (I stampless_lag))
+      else emit st (Cin { r = a; k = p; cnt = false });
       emit st (Cin { r = yv; k = y; cnt = true });
       let r = alloc st in
       emit st (Evt { rd = r; src = B.src_fired p });
@@ -6926,6 +6974,21 @@ and pulses_transfer st line ~recv ~continuing zero one read its =
       soft_regs = []; chars = None; char_bits = []; nrzi = None; last_out = false; lost = None; lost2 = []; stuff = None; preclk = 0; hunted = 0; bitwise = false; ck_ahead = 0; cport = None; ckr = 0;
       rxn = (if recv && continuing then List.assoc_opt pn st.rxq else None); keep = false; seg0 = 0 (* r3-de *) }
   in
+  (* r4-fit: a send on an Nrzi pulses line without the line-code table
+     (pulse_table's path is the port's; package C's ports have none): each
+     bit's symbol is its coded level, as the interpreter codes the bit
+     before its symbol. The words are coded in line order before the
+     subroutine (put_word); the level is the line's idle level, or the
+     one the send before on the grid kept (nrzi_word). A receive stays raw *)
+  let nrzi =
+    if line.coding = Nrzi && not recv then (
+      let r = alloc ~low:true st in
+      if continuing then emit st (Ld { rd = r; off = nrzi_word st pn })
+      else emit st (Ldi { rd = r; imm = (if line.idle = Low then 0 else 0xFFFF) });
+      Some r)
+    else None
+  in
+  let fr = { fr with nrzi } in
   if recv then rx_item st fr 1;
   let s =
     if recv then soft_pulses_rx st fr ~pin ~zero ~one ~read ~answer:false
@@ -6963,6 +7026,7 @@ and pulses_transfer st line ~recv ~continuing zero one read its =
   items st fr ~sending:(not recv) its;
   fr.soft <- None;
   List.iter (release st) (List.sort_uniq compare s.s_regs);
+  (match nrzi with Some r -> emit st (St { rd = r; off = nrzi_word st pn }); release st r | None -> ());
   if recv then (
     if not (List.mem pn st.rx_open) then st.rx_open <- pn :: st.rx_open;
     st.rxq <- (match fr.rxn with Some n -> (pn, n) :: List.remove_assoc pn st.rxq | None -> List.remove_assoc pn st.rxq))

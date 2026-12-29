@@ -1051,6 +1051,10 @@ module Barrel : sig
   val flags : int
   val ons : int
 
+  (** r4-fit: the condition entries with a stamp (CIN reads 0 on the
+      others); package C has none *)
+  val stamps : int
+
   (** A transfer (sends and receives on a line with no timed step between
       are one): its line, the slots it needs (None: none meets its top
       speed), the cycles its clock pauses at 2 slots (our clock), its

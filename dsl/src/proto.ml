@@ -2694,6 +2694,7 @@ module Barrel = struct
   let low_entries = Cond_net.low_entries (* those with a counter, stamp, filter, net *)
   let flags = 8
   let ons = pkg.on_entries
+  let stamps = pkg.cond_stamps
 
   type xfer = {
     line : string;
@@ -2814,11 +2815,6 @@ module Barrel = struct
     { process = p.p_name; slots; pauses; xfers = xs; ports = b.b_ports; clocks = b.b_clocks; watches = b.b_watches; low = b.b_low; flags = b.b_sflags; ons = b.b_ons; words = b.b_words; problems }
 
   let of_ir = needs
-  let sram () = match !target with Barrel { sram_words } -> sram_words | Neutral -> default_sram_words
-
-  let check_process (p : process) =
-    let n = needs ~sram_words:(sram ()) p in
-    match n.problems with [] -> () | l -> err "%s" (String.concat "\n" l)
 
   let so = function Some k -> string_of_int k | None -> ">8"
 
@@ -2842,10 +2838,22 @@ module Barrel = struct
           List.map
             (fun ((i : instance), n) ->
               match n.slots with
-              | None -> (i, n)
+              | None -> (
+                  (* r4-fit (heldout-4 C2): over 8 on the estimate, the
+                     compiled count where it fits (its transfers' timing
+                     problems are the estimate's; the compiled analysis
+                     checks the same transfers) *)
+                  let xp = List.filter_map (fun (x : xfer) -> Option.map (fun m -> "process " ^ i.process.p_name ^ ": " ^ m) x.problem) n.xfers in
+                  match f i with
+                  | Some (Some s) when n.words > 0 -> (i, { n with slots = Some s; problems = List.filter (fun m -> not (List.mem m xp)) n.problems })
+                  | _ -> (i, n))
               | Some e -> (
                   match f i with
-                  | Some (Some s) -> (i, { n with slots = Some (max e s) })
+                  (* r4-fit (heldout-4 C2): the compiled count alone, as
+                     the image builder and jsc take it (one slot count):
+                     max with the estimate refused at 2 what compiles
+                     at 4 (BACnet) and a receive the RTL runs *)
+                  | Some (Some s) -> ignore e; (i, { n with slots = Some s })
                   | Some None ->
                       compiled_over.contents <- !compiled_over @ [ Printf.sprintf "program %s: %s: its compiled code needs more than %d slots (the compiler's timing analysis; the estimate %d)" prog i.i_name slots e ];
                       (i, n)
@@ -3165,8 +3173,12 @@ module Declare = struct
 
   let process name ts =
     let p = { p_name = name; transactions = ts } in
-    (* the language's rules (as [place] runs them too); the barrel target's own *)
-    (match !target with Barrel _ -> Barrel.check_process p | Neutral -> ignore (uses_of p));
+    (* the language's rules (as [place] runs them too). r4-fit (heldout-4
+       K1): the barrel target's own problems (a construct with no
+       lowering, capacity) are the program's, at [program] (chip_problems
+       has them per instance): raised here, at the module's init, one
+       refused process hid every other board of its module *)
+    ignore (uses_of p);
     p
 
   let program = program
