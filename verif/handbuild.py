@@ -150,15 +150,31 @@ HW_PK = ["hardcaml", "ppx_hardcaml.runtime", "ppx_jane.runtime-lib" if False els
          "base", "base_quickcheck", "base_quickcheck.ppx_quickcheck.runtime",
          "ppx_assert.runtime-lib", "stdio", "base.md5"]
 
+# the library graph is dune's (tools/dunelibs.py reads the dune files);
+# the hand build compiles protoboards' files into each executable
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+import dunelibs
+LIBS = dunelibs.scan()
+INLINE = {"protoboards"}
+
+def link_libs(*roots):
+    """roots (library names or DIR/dune[:EXE]) closed over dune's deps, link order"""
+    rs = []
+    for r in roots:
+        rs += dunelibs.exe_libs(r) if "dune" in r else [r]
+    return [l for l in dunelibs.link(LIBS, rs) if l not in INLINE]
+
+def lib(name, packages, ppx=None):
+    return library(name, LIBS[name][0], packages, link_libs(*sorted(LIBS[name][1])), ppx=ppx)
+
 def base_libs():
     os.makedirs(OUT, exist_ok=True)
     hw_ppx = ppx_driver("hw", ["ppx_hardcaml", "ppx_jane"])
     ppx_driver("metaquot", ["ppxlib.metaquot"])
     proto_ppx = ppx_driver("proto", [], ["dsl/ppx/ppx_proto.ml"])
-    library("chip_pkg", "hw/pkg", [], [])
-    library("js_asic", "hw/src", HW_PK, ["chip_pkg"], ppx=hw_ppx)
-    library("protodsl", "dsl/src", ["hardcaml"], ["chip_pkg"])
-    library("jscompile", "compile", ["hardcaml"], ["chip_pkg", "protodsl", "js_asic"])
+    # hw/src (js_asic) is the one under ppx_jane / ppx_hardcaml
+    for l in link_libs("compile/bin/dune"):
+        lib(l, HW_PK if l == "js_asic" else [] if l == "chip_pkg" else ["hardcaml"], ppx=hw_ppx if l == "js_asic" else None)
     return proto_ppx
 
 def verif_srcs(d):
@@ -168,24 +184,24 @@ def verif_srcs(d):
 
 def main(targets):
     proto_ppx = base_libs()
-    libs = ["chip_pkg", "js_asic", "protodsl", "jscompile"]
+    libs = link_libs("compile/bin/dune")
     pk = HW_PK + ["str", "unix"]
     boards = EXAMPLES + FANOUT + ["dsl/boards/all_boards.ml"]
     if "jsc" in targets or "all" in targets:
         executable("jsc", boards + ["compile/bin/jsc.ml"], pk, libs, ppx=proto_ppx)
     if "frames" in targets:  # the frame layer alone (frames_main.ml)
-        library("jsverif", "verif/lib", pk, libs)
+        lib("jsverif", pk)
         fs = [f for f in verif_srcs("verif/spec") if os.path.basename(f).startswith("frame")]
-        executable("frames", boards + verif_srcs("verif/protocols") + fs, pk, libs + ["jsverif"], ppx=proto_ppx)
+        executable("frames", boards + verif_srcs("verif/protocols") + fs, pk, link_libs("verif/spec/dune"), ppx=proto_ppx)
     if any(t in targets for t in ("lib", "tv", "spec", "all")):
-        library("jsverif", "verif/lib", pk, libs)
+        lib("jsverif", pk)
     if "tv" in targets or "all" in targets:
-        executable("tv", boards + verif_srcs("verif/protocols") + verif_srcs("verif/tv"), pk, libs + ["jsverif"], ppx=proto_ppx)
+        executable("tv", boards + verif_srcs("verif/protocols") + verif_srcs("verif/tv"), pk, link_libs("verif/tv/dune"), ppx=proto_ppx)
     if "spec" in targets or "all" in targets:
         # spec_main only: frames_main is its own executable (as in verif/spec/dune);
         # linked in, it ran first and exited before the lines layer
         sp = [f for f in verif_srcs("verif/spec") if os.path.basename(f) != "frames_main.ml"]
-        executable("spec", boards + verif_srcs("verif/protocols") + sp, pk, libs + ["jsverif"], ppx=proto_ppx)
+        executable("spec", boards + verif_srcs("verif/protocols") + sp, pk, link_libs("verif/spec/dune"), ppx=proto_ppx)
 
 if __name__ == "__main__":
     main(sys.argv[1:] or ["jsc"])

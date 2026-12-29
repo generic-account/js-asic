@@ -1,0 +1,44 @@
+; The held-out protocols (docs/studies/heldout-2.md) rewritten with the
+; language extensions (docs/studies/lang-ext.md): <proto>.ml the program,
+; t_<proto>.ml its benches (tests: name, function). test_heldout.exe
+; [TEST ...] runs them on the interpreter; barrel_check.exe prints what the
+; barrel checker says of each process. e2e/test_ext and xcheck/ext copy
+; these files too (e2e's test list adds Heldout.tests; xcheck builds
+; Heldout.programs).
+;
+; runtest: the quick benches (MDB, DHT22, KNX, pt2262_fast: about 4 min), plain and
+; under JS_ASIC_JITTER. @heldout: every bench (SDI-12 and PT2262 add about
+; 12 min on a loaded machine), plain and jittered.
+(copy_files# ../interp/test/harness.ml)
+
+(executables
+ (names test_heldout barrel_check)
+ (libraries protodsl protointerp hardcaml dut_interp)
+ (preprocess
+  (pps ppx_proto)))
+
+(rule
+ (alias runtest)
+ (action
+  (run ./test_heldout.exe -quick)))
+
+(rule
+ (alias runtest)
+ (action
+  (setenv
+   JS_ASIC_JITTER
+   "7:3"
+   (run ./test_heldout.exe -quick))))
+
+(rule
+ (alias heldout)
+ (action
+  (run ./test_heldout.exe)))
+
+(rule
+ (alias heldout)
+ (action
+  (setenv
+   JS_ASIC_JITTER
+   "11:40"
+   (run ./test_heldout.exe))))

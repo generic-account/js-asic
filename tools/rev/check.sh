@@ -13,6 +13,9 @@ export OCAMLPATH=${OCAMLPATH:-$HOME/.opam/js-asic/lib}
 RT=hardcaml
 mkdir -p "$OUT/check"; : > "$OUT/check.txt"
 EX=$ROOT/dsl/examples; FO=$ROOT/dsl/fanout
+# what a board's checker links: dsl/examples/dune's check executable (the
+# library graph from dune, tools/dunelibs.py; its protocol files compiled in)
+LIBS=""; for l in $(python3 "$ROOT/tools/dunelibs.py" --inline protoboards link dsl/examples/dune); do LIBS="$LIBS -I $H/lib/$l $H/lib/$l/$l.cmxa"; done
 
 one() { # board files... ; main text in $MAIN
   local b=$1; shift
@@ -20,7 +23,7 @@ one() { # board files... ; main text in $MAIN
   for f in "$@"; do cp "$f" "$d/"; done
   printf '%s\n' "$MAIN" > "$d/main_check.ml"
   local mods=""; for f in "$@"; do mods="$mods $(basename "$f")"; done
-  if ! (cd "$d" && ocamlfind ocamlopt -package $RT -linkpkg -w -a -ppx "$H/ppx/proto.exe --as-ppx" -I "$H/lib/protodsl" "$H/lib/protodsl/protodsl.cmxa" $mods main_check.ml -o chk) > "$d/build.log" 2>&1; then
+  if ! (cd "$d" && ocamlfind ocamlopt -package $RT -linkpkg -w -a -ppx "$H/ppx/proto.exe --as-ppx" $LIBS $mods main_check.ml -o chk) > "$d/build.log" 2>&1; then
     echo "check $b FAIL build: $(head -c 300 "$d/build.log" | tr '\n' ' ')" >> "$OUT/check.txt"; return
   fi
   if JS_ASIC_TARGET=barrel prlimit --data=3000000000 -- "$d/chk" > "$d/run.log" 2>&1; then

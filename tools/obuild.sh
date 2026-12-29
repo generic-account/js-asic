@@ -57,9 +57,15 @@ PPX_JANE="-ppx \"$OUT/ppx/jane.exe --as-ppx\""
 PPX_PROTO="-ppx \"$OUT/ppx/proto.exe --as-ppx\""
 
 # ---- a wrapped library
-# lib NAME DIR "PACKAGES" "PPX" "DEP_LIB_DIRS" -- every DIR/*.ml(i)
+# the library graph (directories, dependencies, what an executable links)
+# is dune's: tools/dunelibs.py reads it from the dune files
+DL() { python3 "$ROOT/tools/dunelibs.py" --inline protoboards,dut_e2e "$@"; }
+
+# lib NAME "PACKAGES" "PPX" -- every DIR/*.ml(i), DIR and the dependencies
+# from dune
 lib() {
-  local name=$1 dir=$2 pkgs=$3 ppx=$4 deps=$5
+  local name=$1 pkgs=$2 ppx=$3
+  local dir=$(DL dir $name) deps=$(DL deps $name)
   local B=$OUT/lib/$name
   local Cap="$(echo "${name:0:1}" | tr a-z A-Z)${name:1}"
   ls "$ROOT/$dir"/*.ml >/dev/null 2>&1 || return 0
@@ -99,12 +105,11 @@ lib() {
 
 # what ppx_jane + ppx_hardcaml expansions call at run time
 RT=hardcaml,ppx_hardcaml.runtime,ppx_compare.runtime-lib,ppx_hash.runtime-lib,ppx_here.runtime-lib,ppx_sexp_conv.runtime-lib,sexplib0,base,ppx_enumerate.runtime-lib,ppx_inline_test.config,ppx_inline_test.runtime-lib,ppx_assert.runtime-lib,ppx_expect.config,ppx_expect.runtime,ppx_module_timer.runtime,ppx_string.runtime,fieldslib,variantslib,bin_prot,typerep,ppx_stable_witness.runtime,ppx_bench.runtime-lib,stdio
-lib chip_pkg hw/pkg "" "" ""
-lib js_asic hw/src "$RT" "$PPX_JANE" "chip_pkg"
-lib protodsl dsl/src "hardcaml" "" "chip_pkg"
-lib protointerp dsl/interp "hardcaml" "" "chip_pkg protodsl"
-lib jscompile compile "hardcaml" "" "chip_pkg protodsl js_asic"
-lib e2e e2e "hardcaml" "" "chip_pkg protodsl protointerp js_asic jscompile"
+# every library the executables below link (dune's closure, deps first);
+# hw/src (js_asic) is the one under ppx_jane / ppx_hardcaml
+for l in $(DL link e2e/test/dune:test_interp compile/bin/dune hw/bin/dune); do
+  case $l in js_asic) lib $l "$RT" "$PPX_JANE" ;; chip_pkg) lib $l "" "" ;; *) lib $l "hardcaml" "" ;; esac
+done
 
 # ---- executables
 # exe NAME "PACKAGES" "PPX" "LIBS" FILES... (in link order; copies into a build dir)
@@ -129,17 +134,18 @@ EX="$ROOT/dsl/examples"; FO="$ROOT/dsl/fanout"
 # inside let%program)
 BOARDS="$(ls "$EX"/*.ml | grep -v '/check\.ml$\|/boards\.ml$') $EX/boards.ml $(ls "$FO"/*.ml) $ROOT/dsl/boards/all_boards.ml"
 
-exe gen "$RT" "" "chip_pkg js_asic" "$ROOT/hw/bin/gen.ml"
-exe barrel_blocks "$RT" "" "chip_pkg js_asic" "$ROOT/hw/bin/barrel_blocks.ml"
-exe jsc "$RT" "$PPX_PROTO" "chip_pkg protodsl js_asic jscompile" $BOARDS "$ROOT/compile/bin/jsc.ml"
-exe check "$RT" "$PPX_PROTO" "chip_pkg protodsl" $BOARDS "$EX/check.ml"
-exe xcheck "$RT" "$PPX_PROTO" "chip_pkg protodsl js_asic jscompile" $BOARDS "$ROOT/xcheck/xcheck.ml"
-exe test_barrel_c "$RT" "$PPX_PROTO" "chip_pkg protodsl js_asic jscompile" $BOARDS "$ROOT/compile/test/test_barrel.ml"
+exe gen "$RT" "" "$(DL link hw/bin/dune)" "$ROOT/hw/bin/gen.ml"
+exe barrel_blocks "$RT" "" "$(DL link hw/bin/dune)" "$ROOT/hw/bin/barrel_blocks.ml"
+exe jsc "$RT" "$PPX_PROTO" "$(DL link compile/bin/dune)" $BOARDS "$ROOT/compile/bin/jsc.ml"
+exe check "$RT" "$PPX_PROTO" "$(DL link dsl/examples/dune)" $BOARDS "$EX/check.ml"
+# xcheck/dune's executable: every module of its directory
+exe xcheck "$RT" "$PPX_PROTO" "$(DL link xcheck/dune)" $BOARDS "$ROOT"/xcheck/*.ml
+exe test_barrel_c "$RT" "$PPX_PROTO" "$(DL link compile/test/dune)" $BOARDS "$ROOT/compile/test/test_barrel.ml"
 
 # the e2e: the interpreter's board tests on Dut = e2e/dut/dut.ml (the RTL),
 # as e2e/test/dune links them
 if want e2e && [ -d "$ROOT/e2e" ]; then
-  exe e2e "$RT" "$PPX_PROTO" "chip_pkg protodsl protointerp js_asic jscompile e2e" $BOARDS "$ROOT/e2e/dut/dut.ml" "$ROOT"/dsl/interp/test/*.ml
+  exe e2e "$RT" "$PPX_PROTO" "$(DL link e2e/test/dune:test_interp)" $BOARDS "$ROOT/e2e/dut/dut.ml" "$ROOT"/dsl/interp/test/*.ml
 fi
-exe test_trace "$RT" "" "chip_pkg protodsl js_asic jscompile" "$ROOT/e2e/test/test_trace.ml"
+exe test_trace "$RT" "" "$(DL link e2e/test/dune:test_trace)" "$ROOT/e2e/test/test_trace.ml"
 echo "obuild: done ($OUT/bin)"

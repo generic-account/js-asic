@@ -41,6 +41,7 @@ let mutants file =
     | B ({ cc = Z; _ } as r) -> Some (B { r with cc = NZ })
     | B ({ cc = NZ; _ } as r) -> Some (B { r with cc = Z })
     | B ({ cc = P; _ } as r) -> Some (B { r with cc = NP })
+    | Out ({ f; _ } as r) when f.seg && f.tx -> Some (Out { r with f = { f with keep = not f.keep } }) (* a segment's level *)
     | Out ({ n = N k; _ } as r) when k > 1 -> Some (Out { r with n = N (k - 1) })
     | Out r -> Some (Out { r with r = (r.r + 1) mod 8 })
     | In ({ n = N k; _ } as r) when k > 1 -> Some (In { r with n = N (k - 1) })
