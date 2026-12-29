@@ -77,18 +77,15 @@ continuous read refreshes it: a 10-bit comparator + 1 flop + B_REN gating,
 ~150 µm², no timing risk (B is not on a critical path). Model: make the sim
 RAM return X/random on a collision so the e2e can see it.
 
-### 3. risk — the committed TT top and its gate-level test are the engine, not the barrel chip
+### 3. risk — the committed TT top and its gate-level test are the engine (see tapeout.md)
 
-src/tt_um_generic_account_js_asic.v is top.ml (the engine: one
-RM_IHPSG13_1P_256x64, pin_share), `make check` enforces it, info.yaml
-describes it, and test/test.py (the TT GDS action's RTL and gate-level
-test) writes the engine's pin_share binding at 0x95F. flow.md §6 switches
-src/ by `make pnr` and a hand copy of the pinout, but test/test.py is not
-switched: on the barrel top 0x95F is program SRAM, so the GL test of the
-real submission tests nothing of the barrel and may fail. Confidence high.
-Fix: a barrel cocotb smoke test (reset: uio_oe = 0; SPI: load the ISA
-probe, go, read status), selected with the top; a CI check that
-info.yaml's pinout equals pinout_barrel.yaml when src/ holds the barrel.
+Covered by docs/reviews/tapeout.md (J8, P10, T2, T3, Y1, Y3): src/,
+info.yaml and test/test.py are still the engine's (0x95F pin_share), so the
+GL test of the real submission would test nothing of the barrel. Confirmed
+here. tools/chipcheck/tb_replay.v + xsim.sh already run the silicon build
+with the PDK cell and SRAM models in Icarus on real e2e stimulus: the same
+file list (-gspecify -DFUNCTIONAL, the 3 macro models + core_behavioral)
+is what test/Makefile needs for T2.
 
 ### 4. weakness — uo pads drive 0 from reset until the boot program runs
 
@@ -179,19 +176,43 @@ clock still leaves > 4 ns for clk->q + wire.
 - TT: tt_um interface exact; ena ignored (allowed); uo[7] = MISO always
   driven; uio_oe = 0 in reset.
 
-### 10. note — X / random-init replay: silicon build = sim build
+### 10. note: X / random-init replay shows the silicon build = the sim build
 
-Push_pull (default, C) locally, then the GCE set below: no X on any pad
-after reset in the X-init run, and the X-init, random-SRAM and sim-build
-pad traces identical. After reset, X from the never-read SRAM output
-registers reaches only pipeline / staging flops (`ctx_*_d`, decode regs:
-84 regs in default, 0 in C at the end of push_pull), never an
+GCE run (tools/chipcheck/gce.sh, c3-standard-8, 1.35 h, $0.20,
+E2E_MAX_CYCLES=60000): every e2e test's pad stimulus, replayed into
+three builds per chip instance.
+
+| package | tests | chip runs | cycles | pad traces identical (sim / si-X / si-rand) | differ |
+|---|---|---|---|---|---|
+| default | 39 | 131 | 5.31 M | 112 | 19, MISO only, X vs value |
+| C | 16 | 63 | 2.47 M | 52 | 11, the same |
+
+The differences are always on uo[7] (MISO) and nowhere else: 168
+X-cycles across all runs, and uio_out, uio_oe and uo[6:0] never show X.
+In each case the sim build shows the same X as the silicon X-init run, and
+only the random-SRAM run has a value. Traced (uart, chip 2, cycles
+11736-11738): this is host_spi's preview of the next window address after
+the frame's last byte. After the pop, the head is a ring word that was
+never written (B_ADDR 19), and the preview reaches MISO while cs_n is
+already going high, so the master never samples it. The cause is
+uninitialised SRAM, not a fault in the build. On silicon it is a random
+MISO level outside the sampled bits. So the silicon build (latches, clock
+gates, macros) and the sim build behave the same, cycle for cycle, at the
+pads, on 7.8 M cycles.
+
+Inside, after reset, X from the never-read SRAM output registers reaches
+only pipeline / staging flops: in default, `ctx_*_d` and decode regs (84
+regs at the end of push_pull); in C, none. It never reaches an
 architectural latch or a pad. Icarus resolves X selects of `case` muxes
-optimistically, so the random-SRAM run (identical pads) is the stronger of
-the two. No reader of uninitialised SRAM matters: the slot table resets
-invalid, so nothing fetches before the host loads.
+optimistically, so the random-SRAM run, with identical pads, is the
+stronger of the two checks. Nothing reads uninitialised SRAM in a way that
+matters: the slot table resets invalid, so nothing fetches before the host
+loads, and the image zeroes every page. One related host rule: a window
+byte read past the last pop shows stale or random data. The host already
+checks count first.
 
-GCE results: see the end of this file.
+Cyclesim differs from this replay only by finding 1's reset offset (the
+replay is compared build against build in Icarus, not against Cyclesim).
 
 ## Not defects (checked)
 
