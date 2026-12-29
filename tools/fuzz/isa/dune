@@ -1,0 +1,5 @@
+; ISA-level differential fuzzer (fuzz_isa.ml's top comment): the barrel
+; chip's RTL against the ISA's reference semantics. make fuzz-isa.
+(executable
+ (name fuzz_isa)
+ (libraries jscompile js_asic hardcaml str))

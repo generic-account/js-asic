@@ -2,17 +2,59 @@ VENV := test/.venv
 # OSS CAD Suite goes last: its vvp wrapper forces its own Python, which breaks the cocotb venv
 export PATH := $(CURDIR)/$(VENV)/bin:$(PATH):$(HOME)/.local/opt/oss-cad-suite/bin
 
-.PHONY: gen test formal formal-pkg check hand rev pnr oracles
+.PHONY: gen test formal formal-pkg check hand rev pnr oracles fuzz-dsl fuzz-isa
 
 # the TT deliverable: the barrel chip (hw/src/bchip.ml) as src/<top>.v (with
 # src/config.json and the macro blackboxes, the LibreLane inputs that
 # .github/workflows/gds.yaml builds), info.yaml's pinout, the formal props
-# and the cocotb smoke test's stimulus (test/smoke.txt). Commit what changes.
-GENERATED := src info.yaml test/smoke.txt
+# and the TT cocotb test's script (test/tt.txt). Commit what changes.
+# make gen: the default package; make tt PKG=X: package X (below).
+GENERATED := src info.yaml docs/info.md test/tt.txt
 gen:
 	dune build
-	_build/default/hw/bin/gen.exe --info info.yaml src formal
-	_build/default/hw/bin/smoke.exe test/smoke.txt
+	_build/default/hw/bin/gen.exe --info info.yaml --doc docs/info.md src formal
+	_build/default/e2e/tt/tt_script.exe test/tt.txt
+
+# tt: the TT submission content of package PKG (hw/pkg/pkg.ml): src/<top>.v
+# and src/config.json (src/config_$(PKG).json), info.yaml's pinout and
+# test/tt.txt for that package, then the cocotb test (RTL; GATES=yes with
+# test/gate_level_netlist.v). The package's formal props go to
+# _build/formal_tt (make formal-pkg proves them); formal/ stays make gen's.
+# test/tt.txt names the package: CI regenerates with it (make regen).
+ifneq ($(filter tt,$(MAKECMDGOALS)),)
+ifeq ($(PKG),)
+$(error make tt: PKG=<package> required (B or C; hw/pkg/pkg.ml))
+endif
+ifeq ($(wildcard src/config_$(PKG).json),)
+$(error make tt: no src/config_$(PKG).json for package $(PKG))
+endif
+endif
+.PHONY: tt tt-gen regen tt-test
+tt-gen:
+	dune build
+	mkdir -p _build/formal_tt
+	CHIP_PKG=$(PKG) _build/default/hw/bin/gen.exe --info info.yaml --doc docs/info.md src _build/formal_tt
+	cp src/config_$(PKG).json src/config.json
+	CHIP_PKG=$(PKG) _build/default/e2e/tt/tt_script.exe test/tt.txt
+tt: tt-gen tt-test
+
+# regen: the generated files as committed: make gen, or tt-gen at the
+# package test/tt.txt names (what CI compares)
+TT_PKG = $(shell sed -n 's/^pkg //p' test/tt.txt 2>/dev/null)
+regen:
+	if [ -z "$(TT_PKG)" ] || [ "$(TT_PKG)" = default ]; then $(MAKE) gen; else $(MAKE) tt-gen PKG=$(TT_PKG); fi
+
+# tt-gl: the cocotb test at gate level on a yosys netlist of src/<top>.v
+# (tools/tt/gl_netlist.sh; the GDS action's gl_test runs LibreLane's)
+.PHONY: tt-gl
+tt-gl:
+	tools/tt/gl_netlist.sh src/tt_um_generic_account_js_asic.v test/gate_level_netlist.v
+	$(MAKE) tt-test GATES=yes
+
+# the cocotb test alone (test/; GATES=yes for gate level)
+tt-test: $(VENV)
+	cd test && $(MAKE) clean && $(MAKE) $(if $(GATES),GATES=$(GATES))
+	python -m cocotb_tools.check_results test/results.xml
 
 $(VENV): test/requirements.txt
 	uv venv -q --allow-existing $(VENV)
@@ -21,8 +63,7 @@ $(VENV): test/requirements.txt
 
 test: $(VENV)
 	dune test
-	cd test && $(MAKE) clean && $(MAKE)
-	python -m cocotb_tools.check_results test/results.xml
+	$(MAKE) tt-test
 
 # the block proofs read formal/<block>_props.v and harness_<block>.sv: run make gen first
 formal:
@@ -38,8 +79,8 @@ formal-pkg:
 	cp formal/*.sby _build/formal_$(PKG)/f/
 	cd _build/formal_$(PKG)/f && for f in *.sby; do sby -f $$f || exit 1; done
 
-check: gen
-	@test -z "$$(git status --porcelain -- $(GENERATED))" || { git status --short -- $(GENERATED); echo "$(GENERATED) are stale: run make gen and commit"; exit 1; }
+check: regen
+	@test -z "$$(git status --porcelain -- $(GENERATED))" || { git status --short -- $(GENERATED); echo "$(GENERATED) are stale: run make regen and commit"; exit 1; }
 	$(MAKE) test formal
 
 # ---- the revision pipeline (docs/flow.md)
@@ -147,3 +188,23 @@ oracles:
 	$(ORACLE_PY) verif/oracle/run.py --target $(ORACLE_TARGETS) $(ORACLE_ARGS)
 	$(ORACLE_PY) verif/oracle/test_mutants.py --target interp
 	$(ORACLE_PY) verif/oracle/sweep.py --target interp
+
+# The DSL-level differential fuzzer (tools/fuzz/dsl): N random programs of
+# seed SEED through the checker, the compiler and both the interpreter and
+# the barrel chip's RTL; each mismatch shrunk. Deterministic per (SEED,
+# program). Results in FUZZ_OUT (summary.txt, per mismatch .orig.ml,
+# .min.ml, .div and the traces). FUZZ_AVOID: known bugs kept out of the
+# programs (tools/fuzz/dsl/lib/gen.ml); FUZZ_SHRINK: runs per shrink.
+SEED ?= 1
+N ?= 200
+FUZZ_OUT ?= _build/fuzz-dsl
+fuzz-dsl:
+	dune build ./tools/fuzz/dsl/fuzz_dsl.exe
+	BARREL_VARIANT=C FUZZ_OUT=$(FUZZ_OUT) _build/default/tools/fuzz/dsl/fuzz_dsl.exe $(SEED) $(N)
+
+# The ISA-level differential fuzzer (tools/fuzz/isa/fuzz_isa.ml): N random
+# multi-thread ISA A programs from SEED on the barrel chip's RTL against the
+# ISA reference executor; -cases the directed repros. REPRO=s shrinks seed s.
+fuzz-isa:
+	dune build ./tools/fuzz/isa/fuzz_isa.exe
+	BARREL_VARIANT=C _build/default/tools/fuzz/isa/fuzz_isa.exe -seed $(SEED) -n $(N) $(if $(REPRO),-repro $(REPRO),-cases)

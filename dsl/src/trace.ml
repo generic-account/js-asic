@@ -52,9 +52,16 @@
      first item only, not of a thread's setup; an interval between two changes
      that the reference has shorter than [gap] (inside a frame: the port
      times these) within [edge] cycles of the reference's; a longer one (a
-     gap between frames: run lengths differ by target) may be anything >= 1,
-     as may one across a host start the reference has after its cycle 0
-     (a later call: the RTL's host makes it in real time, over SPI).
+     gap between frames: run lengths differ by target) may be anything >= 1.
+     A change after a later host start (one after cycle 0) of an instance
+     whose pins it is ([late]: the start's pins and its latency bound): the
+     reference is closed-loop (e2e/interp.ml: its host calls are made at
+     the cycles the RTL's host made them, so both sides start in the same
+     cycle), and the first change on each such pin after the start is
+     within [-edge, bound] of the reference's: the chip's start latency
+     past the reference's (reported: [compare_report]'s latencies). [cut]:
+     the reference's pins after it are not compared, and the RTL's after
+     it only against the reference's left (the RTL's lag at the run's end).
      [tolerances] derives them from the program's lines: gap = 3 bit
      times, edge = max 2 (bit/8) (the DSL's timing is exact for the port's
      edges; the slack is the synchroniser's and the run's phase), start =
@@ -200,32 +207,46 @@ let show_div d = Printf.sprintf "%s #%d (cycle %d): want %s, got %s" d.where d.i
 
 let pin_events evs p = List.filter_map (function Pin x when x.pin = p -> Some (x.t, state ~level:x.level ~oe:x.oe) | _ -> None) evs
 
-let compare_pin ?(starts = []) ~timed ~tol p want got =
+(* a later start: the pins it moves and the bound on the chip's start
+   latency past the reference's (cycles) *)
+type late = { l_pins : int list; bound : int }
+
+(* the first change on a pin after a later start, both sides: cycles from
+   the start *)
+type latency = { inst : string; tr : string; s_at : int; lpin : int; ref_lat : int; rtl_lat : int; lbound : int }
+
+let compare_pin ?(starts = []) ?cut ?(lat = ref []) ~timed ~tol p want got =
   let name = pin_name p in
   (* the first change: within [start] of the reference's; a change the RTL
      made before its cycle 0 (its ready cycle) counts at cycle 0 *)
   let first tw tg = if abs (max 0 tg - tw) > tol.start then Some (Printf.sprintf "first change within %d cycles" tol.start) else None in
+  (* the latest later start between the previous reference change and this one *)
+  let after_start pw tw = List.fold_left (fun acc ((s, _, _, _) as x) -> if s > 0 && pw < s && s <= tw then (match acc with Some (s', _, _, _) when s' >= s -> acc | _ -> Some x) else acc) None starts in
   let rec go i prev_w prev_g = function
     | [], [] -> None
     | (tw, sw) :: _, [] -> Some { where = name; index = i; want = Printf.sprintf "%c at %d" sw tw; got = "no more changes"; at = tw }
+    | [], (tg, _) :: _ when (match cut with Some c -> tg > c | None -> false) -> None
     | [], (tg, sg) :: _ -> Some { where = name; index = i; want = "no more changes"; got = Printf.sprintf "%c at %d" sg tg; at = -1 }
     | (tw, sw) :: rw, (tg, sg) :: rg ->
         if sw <> sg then Some { where = name; index = i; want = Printf.sprintf "%c at %d" sw tw; got = Printf.sprintf "%c at %d" sg tg; at = tw }
         else if not timed then go (i + 1) (Some tw) (Some tg) (rw, rg)
         else
           let bad =
-            match (prev_w, prev_g) with
+            match (after_start (Option.value ~default:min_int prev_w) tw, prev_w, prev_g) with
+            (* after a later start: the start latency, closed loop *)
+            | Some (s, bound, inst, tr), _, _ ->
+                lat := { inst; tr; s_at = s; lpin = p; ref_lat = tw - s; rtl_lat = tg - s; lbound = bound } :: !lat;
+                if tg - tw < - tol.edge || tg - tw > bound then Some (Printf.sprintf "after %s.%s's start at %d: the chip's latency past the reference's in [-%d, %d]" inst tr s tol.edge bound)
+                else if (match prev_g with Some pg -> tg - pg < 1 | None -> false) then Some "a later change"
+                else None
             (* the first change, or the first after the state both sides
                have at cycle 0 (an idle level set before cycle 0, or a
                state the RTL took before its ready cycle) *)
-            | None, _ | _, None -> first tw tg
-            | Some pw, Some pg when pw <= 0 && pg <= 0 -> first tw tg
-            | Some pw, Some pg ->
+            | None, None, _ | None, _, None -> first tw tg
+            | None, Some pw, Some pg when pw <= 0 && pg <= 0 -> first tw tg
+            | None, Some pw, Some pg ->
                 let dw = tw - pw and dg = tg - pg in
-                (* a host start between the two (a later call: the RTL's
-                   host runs it in real time, after its SPI frames): a gap *)
-                let across = List.exists (fun s -> pw < s && s <= tw) starts in
-                if dw < tol.gap && not across && abs (dg - dw) > tol.edge then Some (Printf.sprintf "interval %d +- %d" dw tol.edge) else if dg < 1 then Some "a later change" else None
+                if dw < tol.gap && abs (dg - dw) > tol.edge then Some (Printf.sprintf "interval %d +- %d" dw tol.edge) else if dg < 1 then Some "a later change" else None
           in
           match bad with
           | Some m ->
@@ -236,31 +257,21 @@ let compare_pin ?(starts = []) ~timed ~tol p want got =
 
 let host_key = function Host { op; inst; name; _ } -> Some (op, inst, name) | _ -> None
 
-let compare ?(tol = fun _ -> default_tol) (want : t) (got : t) =
+let compare_report ?(tol = fun _ -> default_tol) ?(late = fun _ _ -> None) ?cut (want : t) (got : t) =
+  let lat = ref [] in
   let we = events want and ge = events got in
+  let we = match cut with Some c -> List.filter (function Pin { t; _ } -> t <= c | _ -> true) we | None -> we in
   let timed = want.timed && got.timed in
   let fault = List.find_map (function Fault { t; what } -> Some { where = "fault"; index = 0; want = "none"; got = what; at = t } | _ -> None) ge in
   match fault with
-  | Some d -> Some d
+  | Some d -> (Some d, [])
   | None ->
       (* pins, in the order of each pin's first reference change *)
       let pins = List.sort_uniq compare (List.filter_map (function Pin { pin; _ } -> Some pin | _ -> None) (we @ ge)) in
       let pin_divs =
-        let starts = List.filter_map (function Host { t; op = "start"; _ } when t > 0 -> Some t | _ -> None) we in
-        (* lx-timing: a reference that ends with an instance still busy (a
-           forever loop: its last status "busy") stops there; the RTL runs
-           on while its host finishes (~200 cycles): its pins after the
-           reference's last cycle are past the horizon, not compared. Only
-           then: a reference whose instances all end is compared in full *)
-        let horizon =
-          let last = Hashtbl.create 4 in
-          List.iter (function Host { op = "status"; inst; value; _ } -> Hashtbl.replace last inst value | _ -> ()) we;
-          let busy = Hashtbl.fold (fun _ v b -> b || v = "busy") last false in
-          if timed && busy then Some (List.fold_left (fun m e -> max m (stamp e)) 0 we) else None
-        in
-        let upto p evs = match horizon with Some h -> List.filter (fun (t, _) -> t <= h + (tol p).edge) evs | None -> evs in
-        (* /lx-timing *)
-        List.filter_map (fun p -> compare_pin ~starts ~timed ~tol:(tol p) p (pin_events we p) (upto p (pin_events ge p))) pins
+        let starts = List.filter_map (function Host { t; op = "start"; inst; name; _ } when t > 0 -> Option.map (fun l -> (t, l, inst, name)) (late inst name) | _ -> None) we in
+        let starts p = List.filter_map (fun (t, l, inst, name) -> if List.mem p l.l_pins then Some (t, l.bound, inst, name) else None) starts in
+        List.filter_map (fun p -> compare_pin ~starts:(starts p) ?cut ~lat ~timed ~tol:(tol p) p (pin_events we p) (pin_events ge p)) pins
         |> List.sort (fun a b -> compare (if a.at < 0 then max_int else a.at) (if b.at < 0 then max_int else b.at))
       in
       (* host calls *)
@@ -304,6 +315,7 @@ let compare ?(tol = fun _ -> default_tol) (want : t) (got : t) =
                 | _ -> None))
           sw None
       in
-      match pin_divs with
-      | d :: _ -> Some d
-      | [] -> ( match host_div with Some d -> Some d | None -> status_div)
+      let div = match pin_divs with d :: _ -> Some d | [] -> ( match host_div with Some d -> Some d | None -> status_div) in
+      (div, List.rev !lat)
+
+let compare ?tol ?late ?cut want got = fst (compare_report ?tol ?late ?cut want got)

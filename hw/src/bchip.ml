@@ -4,7 +4,7 @@
    host SPI (host_spi.ml) on the reg bus.
 
    Memories (IHP macros on silicon, Sram.target = Silicon):
-     prog_sram  RM_IHPSG13_1P_2048x32  2048 instructions, shared by all
+     prog_sram  RM_IHPSG13_1P_1024x32  1024 instructions (Barrel.prog_abits), shared by all
                 threads. Port A: the barrel's fetch, and the host's staged
                 writes in cycles with no issue.
      data_sram  RM_IHPSG13_2P_1024x16  1024 words: the threads' pages,
