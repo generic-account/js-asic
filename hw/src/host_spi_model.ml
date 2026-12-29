@@ -20,8 +20,9 @@ let read ?(fixed = false) addr n =
 
 (* The host's extra sclk-low clocks after each byte: a 1P package's
    (hw/pkg/pkg.ml) data SRAM serves the host only in cycles no thread
-   uses (bchip.ml, "1P"); Bhost.host_gap is this *)
-let host_gap = match Chip_pkg.Pkg.current.data_sram with Chip_pkg.Pkg.One_port -> 16 | Two_port -> 0
+   uses (bchip.ml, "1P"); Bhost.host_gap is this: 8, data1p's proven
+   read bound less 2 (data1p.ml [read_bound]; 16 before Bhost 10) *)
+let host_gap = match Chip_pkg.Pkg.current.data_sram with Chip_pkg.Pkg.One_port -> Data1p.read_bound - 2 | Two_port -> 0
 
 (* The waveform of a frame, one (cs, sclk, mosi, sample) per clock (the
    one definition; hw/test/test_barrel.ml and e2e/rtl.ml drive it): cs

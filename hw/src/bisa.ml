@@ -83,8 +83,8 @@
      from the n field, or (nr) from register rs: n = rs (1..16; W sends
      f[3:0] = rs[3:0] - 1).
    - AT p: a delay segment holding the pin's level and drive until T: the
-     port's next item starts at exactly T (write AT by T - 4, the item by
-     T - 3). Guarded in W (w: AT's W cycle): exact for 4 <= T - w <= 4098
+     port's next item starts at exactly T (write AT by T - 5, the item by
+     T - 3). Guarded in W (w: AT's W cycle): exact for 5 <= T - w <= 4098
      on an idle port; otherwise the port's flag late is set (a T past or
      too near: the next item starts at once; too far: 4095 cycles; a busy
      port: queued as is). The delay counts cycles on a port with a tick
@@ -168,14 +168,15 @@
 
 (* Interface version (docs/flow.md): bump with any encoding change; the
    image (hw/src/bhost.ml) holds words of this encoding. *)
-let version = 4
+let version = 5
 (* 2: undefined opcodes FAIL #255 (reserved); PSTAT bit 7 late; T reached
    sticky; AT guarded (flag late). 3: the condition unit (sources 84-87,
    116-127, pseudo-ports 24-31, CIN; cond counters' tick select), SFLG gone
    (opcode 45 undefined). 4: an RX OUT (keep) reads its register (the
    hunt pattern under the port's mode hs): a RAW for B / C's hazards and
    the compiler's liveness; no encoding change. Round 4: ISA B deleted
-   (never built), A unchanged, so no bump *)
+   (never built), A unchanged, so no bump. 5: AT's exact window starts at
+   T - w = 5 (4 is late: rev-tport 5); no encoding change *)
 
 (* ---------------- Ops ---------------- *)
 

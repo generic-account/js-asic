@@ -21,7 +21,9 @@
      - 1 = thr * u: the smallest u of 1, 16, 256 with h / u <= 4095, thr =
      h / u; a remainder (h mod u, or past 4095 x 256) is a chained held
      entry of its own ([pieces]; stable (stable c a) b = stable c (a + b -
-     1)), at most 4 entries a [stable] (r3-g: one past a single entry
+     1)), at most 4 entries a [stable] (r4-casc: with the package's
+     "cascade", a cascade pair where it takes fewer entries, [chain];
+     r3-g: one past a single entry
      that a wait watches alone is counted in software from 1 or 2
      entries, [long_stable]); a run-time length is one held
      entry whose thr the code writes as the watching step starts (u = 1,
@@ -54,8 +56,15 @@ type entry = {
   lut : int;
   mode : mode;
   thr : thr;
-  tick : int; (* the tick select ts: u = 1, 16, 256 (cond.ml) *)
+  tick : int; (* the tick select ts: u = 1, 16, 256 (cond.ml); 3: the cascade's high entry *)
   restarts : int list; (* vars whose store zeroes this entry's counter *)
+  pair : int;
+      (* r4-casc: 0, or a cascade pair's code (its low and its high: the
+         image puts them at k, k + 1, shared only together) *)
+  filt : int;
+      (* r4-netf: the filter's N (cond.ml: 1 none); a net of a clock we
+         follow on an open-drain pin under netf, in an entry with the
+         filter (0 .. the package's cond_filters - 1) *)
 }
 
 let entries = 8
@@ -72,6 +81,46 @@ let rec pieces h =
     let ts, u = match List.find_opt (fun (_, u) -> h / u <= max_thr) ticks with Some t -> t | None -> List.nth ticks (List.length ticks - 1) in
     let thr = min max_thr (h / u) in
     (thr, ts) :: pieces (h - (thr * u))
+
+(* r4-casc: the counter cascade (cond.ml section 1, the package's
+   "cascade"): a held entry L (thr B, tick u) and the next entry H (thr
+   A, ts 3) over the same input: L restarts at B and wraps, H counts its
+   wraps, so H's out is the input stable for (A x 4096 - B) x u + 1
+   cycles. A held time h as such a pair (k = h / u ticks, k past one
+   entry's 4095) and the rest h mod u as [pieces] chained after it; a
+   chain is [Single (thr, ts)] and [Pair] pieces *)
+let cascade = Chip_pkg.Pkg.has Chip_pkg.Pkg.current "cascade"
+
+(* r4-netf: the nets of filtered entries carry f (cond.ml [netf]); a
+   clock we follow on an open-drain pin (I2C's SCL) is read through
+   [od_filt] cycles of the filter: pulses up to 3 cycles (50 ns, UM10204
+   t_SP) are dropped, the net is N cycles later than the pin's *)
+let netf = Chip_pkg.Pkg.has Chip_pkg.Pkg.current "netf" && Chip_pkg.Pkg.current.cond_filters > 0
+let od_filt = 4
+
+(* the filter of a followed clock's net (the compiler's and the checker's) *)
+let clock_filt (clock : pin) = if netf && clock.kind = Open_drain then od_filt else 1
+let pair_max = max_thr * 4096 (* ticks of u in a pair: A <= 4095 *)
+
+type piece = Single of int * int | Pair of { lo_thr : int; ts : int; hi_thr : int }
+
+let entries_of ps = List.fold_left (fun n p -> n + match p with Single _ -> 1 | Pair _ -> 2) 0 ps
+
+let chain h =
+  let plain = List.map (fun (thr, ts) -> Single (thr, ts)) (pieces h) in
+  if not cascade then plain
+  else
+    let pairs =
+      List.filter_map
+        (fun (ts, u) ->
+          let k = h / u in
+          if k <= max_thr || k > pair_max then None
+          else
+            let a = (k + 4095) / 4096 in
+            Some (Pair { lo_thr = (a * 4096) - k; ts; hi_thr = a } :: List.map (fun (thr, ts) -> Single (thr, ts)) (pieces (h - (k * u)))))
+        ticks
+    in
+    List.fold_left (fun best c -> if entries_of c < entries_of best then c else best) plain pairs
 
 (* r3-g: a long [stable] a wait lowers in software (barrel_lower
    [soft_stable]; below, [long_stable]) *)
@@ -93,7 +142,7 @@ let size t = List.length t.es
 let entry t i = List.nth t.es i
 
 let src_key = function Pin p -> `P p.pin_id | Flag v -> `F v | Ent e -> `E e | Zero -> `Z
-let key e = (src_key e.a, src_key e.b, e.lut, e.mode, e.thr, e.tick, List.sort compare e.restarts)
+let key e = (src_key e.a, src_key e.b, e.lut, e.mode, e.thr, e.tick, List.sort compare e.restarts, e.pair, e.filt)
 
 let add t e =
   let k = key e in
@@ -105,7 +154,7 @@ let add t e =
       List.length t.es - 1
 
 (* does an entry need entries 0-3 *)
-let low t i = (entry t i).mode <> Plain || List.mem i t.net
+let low t i = (entry t i).mode <> Plain || List.mem i t.net || (entry t i).filt > 1
 
 (* ---------------- Boolean functions over (a, a', b, b') ---------------- *)
 
@@ -132,7 +181,7 @@ let lut_of (x : fn) =
 
 let plain t (x : fn) =
   let a, b, lut = lut_of x in
-  add t { a; b; lut; mode = Plain; thr = Static 0; tick = 0; restarts = [] }
+  add t { a; b; lut; mode = Plain; thr = Static 0; tick = 0; restarts = []; pair = 0; filt = 1 }
 
 (* x as an entry's out *)
 let as_ent t (x : fn) =
@@ -190,13 +239,30 @@ and join t op x y =
    first entry restarted by a store into [restarts] (a later one's input
    falls with it) *)
 and held_chain t (x : fn) h restarts ~what : src =
-  let ps = pieces h in
-  if List.length ps > low_entries then
-    unsupported "%s: %d held entries chained (at most %d x %d cycles each); the condition unit has %d with a counter (a wait on such a stable alone, no timeout or ~elapsed, is lowered in software)" what (List.length ps) max_thr
-      (snd (List.nth ticks (List.length ticks - 1))) low_entries;
-  let held restarts (x : fn) (thr, tick) =
+  let ps = chain h in
+  if entries_of ps > low_entries then
+    unsupported "%s: %d held entries chained (at most %d x %d cycles each%s); the condition unit has %d with a counter (a wait on such a stable alone, no timeout or ~elapsed, is lowered in software)" what (entries_of ps) max_thr
+      (snd (List.nth ticks (List.length ticks - 1)))
+      (if cascade then Printf.sprintf ", a cascade pair %d x 256" pair_max else "")
+      low_entries;
+  let held restarts (x : fn) p =
     let a, b, lut = lut_of x in
-    Ent (add t { a; b; lut; mode = Held; thr = Static thr; tick; restarts })
+    match p with
+    | Single (thr, tick) -> Ent (add t { a; b; lut; mode = Held; thr = Static thr; tick; restarts; pair = 0; filt = 1 })
+    | Pair { lo_thr; ts; hi_thr } ->
+        (* r4-casc: both at once, adjacent (an equal pair: both shared) *)
+        let code = 1 + ts + (4 * lo_thr) + (4 * 4096 * hi_thr) in
+        let lo = { a; b; lut; mode = Held; thr = Static lo_thr; tick = ts; restarts; pair = code; filt = 1 } in
+        let hi = { lo with thr = Static hi_thr; tick = 3 } in
+        let rec find i = function
+          | x :: (y :: _ as r) -> if key x = key lo && key y = key hi then Some (i + 1) else find (i + 1) r
+          | _ -> None
+        in
+        (match find 0 t.es with
+        | Some i -> Ent i
+        | None ->
+            t.es <- t.es @ [ lo; hi ];
+            Ent (List.length t.es - 1))
   in
   match ps with
   | [] -> as_ent t x
@@ -212,7 +278,7 @@ and stable t c len : src =
   | Cycles n -> held_chain t base (n - 1) restarts ~what:(Printf.sprintf "stable for %d cycles" n)
   | Cycles_of (e, _) ->
       let a, b, lut = lut_of base in
-      Ent (add t { a; b; lut; mode = Held; thr = Runtime e; tick = 0; restarts })
+      Ent (add t { a; b; lut; mode = Held; thr = Runtime e; tick = 0; restarts; pair = 0; filt = 1 })
 
 (* r3-g: a long [stable c ~for_:n] (held time n - 1 past one entry's
    4095 x 256) watched by a wait alone: entries the code reads (barrel_lower
@@ -265,15 +331,15 @@ let long_stable t (x : expr) =
               let base = if List.length fc.srcs <= 1 then fc else leaf (as_ent t fc) in
               let p = size t in
               let a, b, lut = lut_of (lift2 ( && ) base (fnot (leaf (Ent p)))) in
-              t.es <- t.es @ [ { a; b; lut; mode = Held; thr = Static (var_period - 2); tick = 0; restarts } ];
+              t.es <- t.es @ [ { a; b; lut; mode = Held; thr = Static (var_period - 2); tick = 0; restarts; pair = 0; filt = 1 } ];
               let y = size t in
-              t.es <- t.es @ [ { a = Ent p; b = Zero; lut = 0xAAAA; mode = Count_to; thr = Static max_thr; tick = 0; restarts } ];
+              t.es <- t.es @ [ { a = Ent p; b = Zero; lut = 0xAAAA; mode = Count_to; thr = Static max_thr; tick = 0; restarts; pair = 0; filt = 1 } ];
               Lvar { p; y; n })
             else
               let base = if List.length fc.srcs <= 2 then fc else leaf (as_ent t fc) in
               let a, b, lut = lut_of base in
               let h = size t in
-              t.es <- t.es @ [ { a; b; lut; mode = Held; thr = Static long_thr; tick = 2; restarts } ];
+              t.es <- t.es @ [ { a; b; lut; mode = Held; thr = Static long_thr; tick = 2; restarts; pair = 0; filt = 1 } ];
               Lpin { h; n }
           in
           let k = match l with Lvar { p; _ } -> p | Lpin { h; _ } -> h in
@@ -323,9 +389,15 @@ let use ?(fired = false) t (x : expr) =
 let rec or_terms (x : expr) = match x.e with Op ("|:", l) when x.width = 1 -> List.concat_map or_terms l | _ -> [ x ]
 let is_chan (x : expr) = match x.e with Has_data _ | Has_room _ -> true | _ -> false
 
-(* a port net (a clock we follow, a pin a tx port reads): a plain copy *)
-let net t (p : pin) =
-  let e = plain t (leaf (Pin p)) in
+(* a port net (a clock we follow, a pin a tx port reads): a plain copy
+   (r4-netf: through the N-cycle filter, [filt]; bchip's nets carry its f) *)
+let net ?(filt = 1) t (p : pin) =
+  let e =
+    if filt = 1 then plain t (leaf (Pin p))
+    else
+      let a, b, lut = lut_of (leaf (Pin p)) in
+      add t { a; b; lut; mode = Plain; thr = Static 0; tick = 0; restarts = []; pair = 0; filt }
+  in
   if not (List.mem e t.net) then t.net <- t.net @ [ e ];
   e
 

@@ -3,15 +3,17 @@
    the threads and the host, where the 2P chip gives the host port B.
 
    - The threads' request (X: LD, ST, LDX, STX, PUSH, POP, OUTC, INC;
-     [t_req] is X holding one, blocked or not) always has the port: their
-     timing is the 2P chip's, cycle for cycle.
+     [t_req] is X holding one, blocked or not; with chip token yield, F3,
+     one that goes: a blocked one leaves the port, barrel.ml [mem_req])
+     always has the port: their timing is the 2P chip's, cycle for cycle.
    - The host's word write (a data word or a channel push: [h_wr], the
      odd byte's strobe) waits in a 1-deep register for a cycle with no
      thread request and no host pop ([service]); a push is then the
      channel's host push ([push]: bchan's pointers move in the cycle the
      word is written, so a thread never pops a word not yet there; a full
      ring drops it, [ch_ok] low). A write made while one is pending
-     replaces it (the host's rule, Bhost section 2, keeps them apart).
+     replaces it (the host's rule, Bhost section 2, keeps them apart:
+     data1p_props.ml 7, hw/test_pkg's check_1p).
    - The host's reads go through a one-word buffer (q at qa, valid qv):
      the word it previews ([ra]: the data word of its address, or the head
      of its channel window; [want] in those ranges) is fetched in a free
@@ -21,10 +23,23 @@
      word at ra) is the 2P preview. The host waits (Bhost.host_gap) for
      it after a word change.
    With an empty slot table entry (the image builder keeps one in these
-   packages) a free cycle comes every 8 cycles at the latest. *)
+   packages) a free cycle comes every 8 cycles at the latest; with yield
+   the builder may fill every entry when it shows a free cycle in every 8
+   from the code (barrel_image.ml [free_cycle]). Under that contract a
+   pending write goes within 8 cycles and a read is buffered within
+   [read_bound] (data1p_props.ml 9, 10). With yield t_req is late (it
+   follows the channels' t_ok), and so are service and push. *)
 open! Base
 open Hardcaml
 open Signal
+
+(* r4-t1-host: the host's read bound (data1p_props.ml 10): with a free
+   cycle at least once in 8 and no host write pending, the buffer holds
+   the word at ra once ra has held [read_bound] cycles. The host's byte
+   gap (Bhost.host_gap, Host_spi_model) is read_bound - 2: the address
+   moves 2 cycles after the host's last rise of a byte (sync, commit), and
+   the host samples the next bit 7 [host_gap] + 4 clocks after that rise *)
+let read_bound = 10
 
 module Make (P : sig
     val aw : int (* word address bits *)

@@ -524,7 +524,8 @@ let junctions () =
    that an ~on watches: dali's 0.5 s, dmx512's 1 s. A wait's alone is
    counted in software (r3-g: ir_nec's 108 ms over a var, lin's 4 s over a
    pin; [soft_stable] below) *)
-let long_stable = [ "dali/controller"; "dmx512/receiver" ]
+(* r4-casc: with the package's cascade they compile (a cascade pair) *)
+let long_stable = if Protodsl.Cond_net.cascade then [] else [ "dali/controller"; "dmx512/receiver" ]
 
 let contains s sub =
   let n = String.length sub in
@@ -571,6 +572,33 @@ let receive_ends () =
   check "ours_bits: each 1-bit read its own item, after the IN before it" (own po && List.length (List.filter (function B.In _ -> true | _ -> false) po) >= 2);
   check "bhost: the board's go restarts the conditions first"
     (match Js_asic.Bhost.board_go_ops [| 0; -1; -1; -1; -1; -1; -1; -1 |] with Js_asic.Bhost.Write (a, _) :: _ -> a = Js_asic.Bhost.cond_clr_addr | _ -> false)
+
+(* r4-lowerfix: rev-lower 4 (a 24-bit ~elapsed saturates: its clamp was
+   skipped at 24 bits, 2^24 cycles is too long for the e2e) and rev-lower
+   6 (the first start's pre-run must not reorder a kept op's write after
+   a moved one: POP r2; LDI r2, #7 ended with the POP's word) *)
+module El24 = struct
+  open Protodsl.Proto
+
+  let%pin a = input
+  let%var e = bits 24
+  let%to_host log = bits 24
+  let%transaction t = [ wait (rises a) ~elapsed:e; push log e ]
+  let%process p = [ t ]
+  let%program board = chip [ place p [ a => ui 0 ] ]
+end
+
+let lowerfix () =
+  (match Barrel.compile_program "el24" (Protodsl.Proto.ir El24.board) with
+  | [ { lowered = Some r; _ } ] ->
+      let ops = List.filter_map (function Barrel_code.Op o -> Some o | Lab _ -> None) r.code in
+      check "el24: elapsed clamps its high word to 0xFF" (List.exists (function Js_asic.Bisa.Ldi { imm = 0xFF; _ } -> true | _ -> false) ops)
+  | _ -> check "el24: compiles" false);
+  let module B = Js_asic.Bisa in
+  let seg = [| B.Pop { rd = 2; ch = 0; pair = false; nowait = false }; B.Ldi { rd = 2; imm = 7 } |] in
+  check "first start: LDI r2 after a kept POP r2 stays after it" (not (List.mem 1 (Barrel_image.split_setup seg)));
+  let seg = [| B.Ldi { rd = 2; imm = 7 }; B.Pop { rd = 3; ch = 0; pair = false; nowait = false } |] in
+  check "first start: an independent LDI moves" (List.mem 0 (Barrel_image.split_setup seg))
 
 (* r4-h3fix *)
 let after_send () =
@@ -649,6 +677,8 @@ let r4_h3e1 () =
 let () =
   after_send () (* r4-h3fix *);
   junctions ();
+  lowerfix ();
+
   r4_h3e1 () (* r4-h3e1 *);
   (* r3-f: a lane leader without its lanes is a build error *)
   (match Barrel.compile_program "lanes_off" (Protodsl.Proto.ir Lanes_off.off) with
@@ -684,6 +714,9 @@ let () =
       | Some m when contains m "held entries chained" -> check (n ^ ": " ^ m) false
       | Some m -> check (n ^ ": " ^ m) false
       | None -> check (n ^ ": compiles, expected a long-stable reject") (not (List.mem n long_stable)));
+      (* r4-casc: past 8 entries (dali with the cascade, reported as a fit
+         issue) a source number does not encode *)
+      if not (i.board = "dali" && Protodsl.Cond_net.cascade) then
       List.iter (fun w -> check (n ^ ": round trip " ^ w) false) i.roundtrip;
       (* the code transforms (Barrel_opt, Barrel_outline) against the code as lowered *)
       (match i.lowered with
@@ -1055,6 +1088,9 @@ let () =
       let is_clr (o : B.op) = match o with Pcfg { p; reg; b = I m; _ } -> B.is_cond_port p && reg = B.ca_clr && m land 0xFF00 = held (* r4-t: with their fired bits *) | _ -> false in
       let ci_len tid = match (List.nth cinsts tid).Barrel.lowered with Some r -> List.length r.layout.cond_init | None -> 0 in
       (* /r3-de *)
+      (* r4-casc: an image over the condition unit (dali's 10 entries with
+         the cascade) is not loadable: nothing to check *)
+      if not (List.exists (fun m -> contains m "condition entries") b.problems) then
       List.iter
         (fun (th : H.thread) ->
           List.iter

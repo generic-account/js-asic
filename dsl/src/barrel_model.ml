@@ -133,7 +133,7 @@ let accept = 2
    - a timer: T at most [t_max] cycles ahead of the ADDT that sets it (T
      reached is a 16-bit compare: under 2^15, less a margin); longer
      waits are chained ([timer]);
-   - AT: 4 <= T - w <= 4098 on an idle port (w its W cycle), else the
+   - AT: 5 <= T - w <= 4098 on an idle port (w its W cycle), else the
      port's flag late (a fault): the compiler's start delay is at most
      [at_max];
    - a port phase (a, b, a segment, a pulse read) is at most [phase_max]
@@ -1477,7 +1477,10 @@ let transfer st (line : line) ~recv (hunt : hunt option) (its : node list) =
   | _ -> ());
   (* the nets (condition entries) the port may read: a clock pin, a
      separate rx pin a send reads back (the lowering's rnet: line_conf) *)
-  (match line.timing with Clocked { clock; _ } | Clocked_by { clock; _ } -> ignore (Cond_net.net st.cn clock) | _ -> ());
+  (match line.timing with
+  | Clocked { clock; _ } -> ignore (Cond_net.net st.cn clock)
+  | Clocked_by { clock; _ } -> ignore (Cond_net.net ~filt:(Cond_net.clock_filt clock) st.cn clock) (* r4-netf *)
+  | _ -> ());
   (match (line.tx, line.rx) with Some t, Some r when t.pin_id <> r.pin_id && (not recv) && reads_back its -> ignore (Cond_net.net st.cn r) | _ -> ());
   (match line.timing with
   | Pulses { zero; one; _ } ->
@@ -2220,7 +2223,7 @@ let shared_conds (threads : ((int -> string) * centry list) list) =
           let e = c.ce in
           let key =
             if c.c_owned then None
-            else Some (src e.a, src e.b, e.lut, e.mode = Cond_net.Held, (match e.thr with Static n -> n | Runtime _ -> -1), e.tick)
+            else Some (src e.a, src e.b, e.lut, e.mode = Cond_net.Held, (match e.thr with Static n -> n | Runtime _ -> -1), (e.tick, e.pair, e.filt))
           in
           let rec find i = function [] -> None | (k', _) :: r -> if key <> None && k' = key then Some i else find (i + 1) r in
           match find 0 !all with

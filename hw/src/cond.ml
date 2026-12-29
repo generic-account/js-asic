@@ -72,6 +72,20 @@
    count modes a tick u > 1 counts each u cycles of a run of f (an edge
    L, 1-cycle runs, then counts nothing).
 
+   Cascade (version 4; [cascade], the package's token "cascade"; without
+   it ts 3 is ts 2): on counter entry e >= 1, ts 3 makes its tick entry
+   e - 1's wrap, wrap(t) = f(t) & tk(t) & (cnt(t) all ones) of e - 1. A
+   counter entry whose successor has ts 3 restarts at its thr instead of
+   0 (a CLR of its cnt, a ctl write, and in held mode a break of f) and,
+   in held mode, wraps instead of saturating. So with L = e - 1 held
+   (thr B, tick u) and H = e held (thr A, ts 3) over the same L input
+   (the same f), N = B + run / u: cnt_L = N mod 2^C, cnt_H = min(N /
+   2^C, max), and
+     out_H(t) = f(t) & (run(t) >= (A x 2^C - B) x u)
+   exactly (cond_props, 4): any held time k x u, k <= 4095 x 4096, in
+   two entries (u = 1: 16,773,120 cycles, 0.28 s; u = 256: 71 s). L's
+   out is not that (its count wraps); entry 0's ts 3 is ts 2.
+
    fired(t+1) = (fired(t) & ~clr(t)) | rise(t), rise(t) = out(t) & ~out(t-1)
      (a rise in the cycle of its CLR is kept).
    stamp(t+1) = rise(t) ? tbase(t) : stamp(t): tbase of the cycle out rose.
@@ -118,7 +132,10 @@
    Reads (combinational, from registers): level[E], fired[E], flags[F];
    lut[E]: each entry's L (combinational from pin_s, the sources' flops
    and the config: no register; bchip's nets, so a plain copy of a pin as
-   a net is pin_s itself, p + 2; version 2);
+   a net is pin_s itself, p + 2; version 2); with [netf] (version 4, the
+   package's "netf") a filtered entry with N > 1 gives its f instead, so
+   a net read through it is glitch-filtered (I2C t_SP: N 3, the net at
+   p + 2 + N); N = 1 stays L;
    rdata = rsel's stamp (rcnt = 0) or cnt (rcnt = 1), 0 if absent.
    Reset: every flop and latch 0 (all entries plain, LUT 0: out = 0).
 
@@ -140,7 +157,8 @@
    ==== 5. Parameters ====
    entries E (<= 8), srcs (1 or 2: LUT of 4^srcs bits), pins (<= 24),
    flags F (<= 8), counter bits C on entries < cnt_entries (0: none),
-   their prescaler's bits tick (0: no tick select, u = 1),
+   their prescaler's bits tick (0: no tick select, u = 1), cascade and
+   netf (above),
    stamps (tb bits) on entries < stamp_entries, filter field bits fb on
    entries < filt_entries (fb = 0: N = 1 only), pads (pad
    outputs 0..pads-1: the chip's uio 0-7 and uo 0-6 ports), silicon (config in
@@ -150,7 +168,9 @@ open! Base
 open Hardcaml
 open Signal
 
-let version = 3 (* 3: the counters' tick select (ctl ts), restarted prescaler *)
+let version = 4
+(* 3: the counters' tick select (ctl ts), restarted prescaler; 4: the
+   counter cascade (ts 3) and the filtered nets, behind [cascade] / [netf] *)
 
 type params =
   { entries : int
@@ -166,6 +186,8 @@ type params =
   ; filt_entries : int
   ; pads : int
   ; silicon : bool
+  ; cascade : bool (* tick select 3 counts the previous entry's wraps (version 4) *)
+  ; netf : bool (* lut: a filtered entry's f when N > 1 (version 4) *)
   }
 
 (* the recommended chip size (docs/studies/cond-unit.md) *)
@@ -183,6 +205,8 @@ let chip =
   ; filt_entries = 4
   ; pads = 0
   ; silicon = false
+  ; cascade = false
+  ; netf = false
   }
 ;;
 
@@ -234,6 +258,9 @@ struct
   let has_tick e = has_cnt e && p.tick > 0
   let has_stamp e = e < p.stamp_entries
   let has_filt e = p.filt_bits > 0 && e < p.filt_entries
+
+  (* entry e counts entry e - 1's wraps on ts 3 *)
+  let casc e = p.cascade && e >= 1 && has_tick e && has_cnt (e - 1)
 
   module I = struct
     type 'a t =
@@ -328,6 +355,10 @@ struct
         fl)
     in
     let outs = List.init ne ~f:(fun _ -> wire 1) in
+    (* the cascade: entry e's wrap pulse, and "entry e counts e - 1's
+       wraps" (its ts = 3) *)
+    let wraps = Array.init ne ~f:(fun e -> if e + 1 < ne && casc (e + 1) then Some (wire 1) else None) in
+    let c3s = Array.init ne ~f:(fun e -> if casc e then Some (wire 1) else None) in
     let srcs =
       List.init (1 lsl sel_bits) ~f:(fun s ->
         if s < src_entry
@@ -378,8 +409,12 @@ struct
           let pre = wire p.tick in
           pre <== r (mux2 (zero_it |: ~:f) (zero p.tick) (pre +:. 1));
           let s1 = Int.max 1 (p.tick / 2) in
-          mux ts [ vdd; sel_bottom pre s1 ==:. -1; pre ==:. -1; pre ==:. -1 ], pre)
+          if casc e
+          then mux ts [ vdd; sel_bottom pre s1 ==:. -1; pre ==:. -1; Option.value_exn wraps.(e - 1) ], pre
+          else mux ts [ vdd; sel_bottom pre s1 ==:. -1; pre ==:. -1; pre ==:. -1 ], pre)
       in
+      Option.iter c3s.(e) ~f:(fun c -> c <== (ts ==:. 3));
+      let succ = e + 1 < ne && casc (e + 1) in
       let out, cnt =
         if not (has_cnt e)
         then f, gnd
@@ -389,16 +424,34 @@ struct
           let inc = cnt +:. 1 in
           let ge = cnt >=: thr in
           let ftk = f &: tk in
-          let next =
-            mux
-              mode
-              [ zero cb
-              ; mux2 f (mux2 (all1 |: ~:tk) cnt inc) (zero cb)
-              ; mux2 ftk inc cnt
-              ; mux2 (ftk &: ~:all1) inc cnt
-              ]
-          in
-          cnt <== r (mux2 zero_it (zero cb) next);
+          if not succ
+          then (
+            let next =
+              mux
+                mode
+                [ zero cb
+                ; mux2 f (mux2 (all1 |: ~:tk) cnt inc) (zero cb)
+                ; mux2 ftk inc cnt
+                ; mux2 (ftk &: ~:all1) inc cnt
+                ]
+            in
+            cnt <== r (mux2 zero_it (zero cb) next))
+          else (
+            (* the next entry counts this one's wraps: restart at thr,
+               and held wraps instead of saturating *)
+            let sc = Option.value_exn c3s.(e + 1) in
+            let rv = thr &: repeat sc cb in
+            let next =
+              mux
+                mode
+                [ zero cb
+                ; mux2 f (mux2 ((all1 &: ~:sc) |: ~:tk) cnt inc) rv
+                ; mux2 ftk inc cnt
+                ; mux2 (ftk &: ~:all1) inc cnt
+                ]
+            in
+            Option.value_exn wraps.(e) <== (ftk &: all1);
+            cnt <== r (mux2 zero_it rv next));
           mux mode [ f; f &: ge; f; ge ], cnt)
       in
       List.nth_exn outs e <== out;
@@ -407,7 +460,9 @@ struct
       let fired = wire 1 in
       fired <== r (rise |: (fired &: ~:(w_clr &: bit i.wd e)));
       let stamp = if has_stamp e then gr ~en:rise i.tbase else gnd in
-      ( (fired, l)
+      (* the nets: a filtered entry's f when N > 1 (netf) *)
+      let net = if p.netf && has_filt e then mux2 (nm1 ==:. 0) l f else l in
+      ( (fired, net)
       , { pv = List.map sl ~f:snd
         ; f
         ; cf

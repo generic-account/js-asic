@@ -1311,6 +1311,168 @@ let%expect_test "odr: pin_oe a flop, equal cycle by cycle to the combinational o
 ;;
 (* ---- end R6' ---- *)
 
+(* ---------------- docs/reviews/rev-tport.md: the findings ---------------- *)
+
+(* 1. a repeating TX word rotates the whole register: its bits repeat
+   for n = 16 only (lanes: 4 nibbles), and with keep it returns the bits
+   sent, not read. So the legal repeating TX word is n = 16 without keep
+   or arb (tport section 2; the image builder rejects others; the props
+   assume it) *)
+let%expect_test "rev-tport 1: a repeating TX word repeats its bits at n = 16 only" =
+  let run ~n wd =
+    let h = B.create () in
+    B.cfg h ~mode:[ m_idle_drv, 1 ] ~a:1 ~b:1;
+    ignore (B.stop h : int);
+    let w = B.item h ~tx:true ~rep:true ~n wd in
+    B.steps h 80;
+    let s = w + 3 in
+    let bad = List.count (List.range s h.now) ~f:(fun t -> B.ours_o h t <> (wd lsr ((t - s) / 2 % n)) land 1) in
+    Stdio.printf "n %2d %04x: %s\n" n wd (if bad = 0 then "its bits repeated" else "not its n bits repeated (not legal)")
+  in
+  run ~n:16 0x8421;
+  run ~n:16 0xFFFF;
+  run ~n:1 1;
+  run ~n:5 0b10110;
+  (* TX + keep + rep, reading net 1 (held low): the results are the bits
+     sent (not legal) *)
+  let h = B.create () in
+  B.cfg h ~mode:[ m_idle_lvl, 1; m_idle_drv, 1 ] ~a:2 ~b:2;
+  B.cfgx h x_rnet ((1 lsl xr_rn) lor (1 lsl xr_rsel));
+  ignore (B.stop h : int);
+  ignore (B.item h ~tx:true ~keep:true ~rep:true ~n:16 0xff00 : int);
+  h.nets <- (fun _ _ -> 0);
+  show_results (results h 2);
+  (* lanes: a repeating 4-nibble TX word *)
+  let h = L.create () in
+  L.cfg h ~mode:[ m_lanes, 1; m_idle_drv, 1 ] ~a:1 ~b:1;
+  ignore (L.stop h : int);
+  let w = L.item h ~tx:true ~rep:true ~n:4 0x5C3A in
+  L.steps h 40;
+  L.expect_wave h ~name:"lanes rep 4 nibbles" ~lo:(w + 3) ~hi:h.now ~what:L.lanes_at (fun t ->
+    (0x5C3A lsr (4 * (3 - ((t - w - 3) / 2 % 4)))) land 0xf);
+  [%expect {|
+    n 16 8421: its bits repeated
+    n 16 ffff: its bits repeated
+    n  1 0001: not its n bits repeated (not legal)
+    n  5 0016: not its n bits repeated (not legal)
+    70:ff00 134:ff00
+    lanes rep 4 nibbles ok (cycles 7..44)
+    |}]
+;;
+
+(* 2. lanes with open drain: a lane never drives high *)
+let%expect_test "rev-tport 2: lanes and od: no lane drives a 1" =
+  let h = L.create () in
+  L.cfg h ~mode:[ m_lanes, 1; m_od, 1; m_idle_drv, 1 ] ~a:2 ~b:2;
+  ignore (L.stop h : int);
+  ignore (L.item h ~tx:true ~last:true ~n:2 0xf000 : int);
+  let bad = ref [] in
+  for _ = 1 to 30 do
+    L.step h;
+    let oe = Bits.to_int !(h.o.lane_oe)
+    and lo = Bits.to_int !(h.o.lane_o) in
+    if oe = 1 && lo <> 0 then bad := (h.now - 1, lo) :: !bad
+  done;
+  Stdio.printf "cycles a lane drives high: %d %s\n" (List.length !bad)
+    (String.concat ~sep:" " (List.map (List.rev !bad) ~f:(fun (t, v) -> Printf.sprintf "%d:%x" t v)));
+  [%expect {| cycles a lane drives high: 0 |}]
+;;
+
+(* 3. es: an RX word starts on a selected edge after it is current, also
+   when it follows a word or a segment *)
+let%expect_test "rev-tport 3: chars: a queued RX word waits for its own start edge" =
+  let h = B.create () in
+  B.cfg h ~mode:[ m_es, 1; m_efall, 1 ] ~a:2 ~b:2;
+  ignore (B.item h ~keep:true ~n:4 0 : int);
+  B.when_ready h;
+  ignore (B.item h ~keep:true ~n:4 0 : int);
+  (* one fall at 20 (start bit, then 111), then high for good *)
+  h.other <- nrz ~o:20 ~p:4 [ 0; 1; 1; 1 ];
+  let r = results h 1 in
+  show_results r;
+  B.steps h 100;
+  Stdio.printf "second result without a second fall: rxv %d q %04x\n" (B.rxv h) (B.q h);
+  (* after a segment *)
+  let h = B.create () in
+  B.cfg h ~mode:[ m_es, 1; m_efall, 1 ] ~a:2 ~b:2;
+  ignore (B.seg h ~drive:false ~lvl:1 10 : int);
+  B.when_ready h;
+  ignore (B.item h ~keep:true ~n:4 0 : int);
+  h.other <- nrz ~o:60 ~p:4 [ 0; 1; 1; 0; 1 ];
+  B.steps h 50;
+  Stdio.printf "before the fall: rxv %d\n" (B.rxv h);
+  show_results (results h 1);
+  [%expect {|
+    37:e000
+    second result without a second fall: rxv 0 q e000
+    before the fall: rxv 0
+    77:6000
+    |}]
+;;
+
+(* 4. a mode CFG that switches the edge source sees no edge in the switch *)
+let%expect_test "rev-tport 4: stamp after a source switch: no phantom edge" =
+  let h = B.create () in
+  h.other <- (fun _ -> 0);
+  h.nets <- (fun _ _ -> 1);
+  B.cfg h ~mode:[] ~a:1 ~b:1;
+  B.steps h 10;
+  B.cfg h ~mode:[ m_stamp, 1; m_erise, 1; m_nsel, 1 ] ~a:1 ~b:1;
+  B.steps h 20;
+  Stdio.printf "rxv %d q %d flags %d\n" (B.rxv h) (B.q h) (B.flags h);
+  [%expect {| rxv 0 q 0 flags 0 |}]
+;;
+
+(* 5. AT's delay segment of count d (d = T - w - 3) then the next item as
+   soon as txr: d = 1 lands a cycle late (the item is accepted at w + 2 at
+   the earliest), so the barrel's guard marks d <= 1 late (barrel.ml;
+   test_barrel's AT guard) *)
+let%expect_test "rev-tport 5: the shortest exact AT delay" =
+  List.iter [ 1; 2; 3 ] ~f:(fun d ->
+    let h = B.create () in
+    B.cfg h ~mode:[ m_idle_lvl, 1; m_idle_drv, 1 ] ~a:4 ~b:4;
+    ignore (B.stop h : int);
+    let w = B.seg h ~drive:true ~lvl:1 d in
+    B.when_ready h;
+    let wi = B.item h ~tx:true ~last:true ~n:1 0 in
+    B.steps h 20;
+    let t = w + 3 + d in
+    let first = B.first (fun c -> B.ours_o h c = 0) ~lo:w ~hi:h.now in
+    Stdio.printf "d %d: T = w + %d, item written w + %d, first level at w + %d (%s)\n" d (t - w) (wi - w)
+      (Option.value_exn first - w) (if Option.value_exn first = t then "exact" else "late"));
+  [%expect {|
+    d 1: T = w + 4, item written w + 2, first level at w + 5 (late)
+    d 2: T = w + 5, item written w + 2, first level at w + 5 (exact)
+    d 3: T = w + 6, item written w + 2, first level at w + 6 (exact)
+    |}]
+;;
+
+(* 6. clocked: a sample edge inside the hold (from a change edge to a
+   cycles after it) is not read: a = 2 with edges 2 apart breaks the
+   contract (tport section 3, ck; the props assume it; the DSL's
+   clocked_by keeps the hold under half the period) *)
+let%expect_test "rev-tport 6: clocked receive, hold a = 2, sample edges 4 apart" =
+  let run ~a =
+    let h = B.create () in
+    let o = 40 in
+    (* rises at o + 4 k, falls at o + 4 k + 2 *)
+    h.nets <- (fun k t -> if k = 0 && t >= o && t < o + 64 && (t - o) % 4 < 2 then 1 else 0);
+    B.cfg h ~mode:[ m_ck, 1; m_erise, 1 ] ~a ~b:1;
+    ignore (B.item h ~keep:true ~n:8 0 : int);
+    (* data bit j on [o + 4 j - 2, o + 4 j + 2) *)
+    h.other <- nrz ~o:(o - 2) ~p:4 (bits_lsb 0xA5 8);
+    B.steps h 120;
+    Stdio.printf "a %d: rxv %d q %04x (want a500)\n" a (B.rxv h) (B.q h)
+  in
+  run ~a:0;
+  run ~a:1;
+  run ~a:2;
+  [%expect {|
+    a 0: rxv 1 q a500 (want a500)
+    a 1: rxv 1 q a500 (want a500)
+    a 2: rxv 1 q f300 (want a500)
+    |}]
+;;
 (* ---- F8 + F9 ahead ---- *)
 (* section 10: the result register, x9 keep (lend keeps the queue; the
    hunt restarts at the net) *)

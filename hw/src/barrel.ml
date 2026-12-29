@@ -371,7 +371,7 @@ module O = struct
     ; mem_ren : 'a
     ; mem_wen : 'a
     ; mem_din : 'a [@bits 16]
-    ; mem_req : 'a (* 1P packages: X holds a data SRAM op (blocked or not); else 0 *)
+    ; mem_req : 'a (* 1P packages: X holds a data SRAM op (blocked or not; with yield, one that goes); else 0 *)
     ; ch_push : 'a
     ; ch_pop : 'a
     ; ch_sel : 'a [@bits 3]
@@ -821,12 +821,19 @@ let create_probed (i : _ I.t) : _ O.t * probe =
   let direct = mux2 c.mem_x (sel_bottom a 10 +: imm10) ((page @: zero 4) +: imm10) in
   let ch_req = is_ch Bdecode.Chop.push |: is_ch Bdecode.Chop.pop in
   let mem_addr = mux2 ch_req i.ch_t_addr direct in
-  let mem_ren = go &: (c.mem_ld |: is_ch Bdecode.Chop.pop) in
-  let mem_wen = go &: (c.mem_st |: is_ch Bdecode.Chop.push) in
+  (* yield (1P packages with the "yield" token, F3): the request is only
+     an op that goes (a blocked one, and an OUTC replayed from its stash,
+     which pops nothing, leave the port to the host); else as 2P *)
+  let yield = Poly.(pkg.data_sram = Chip_pkg.Pkg.One_port) && Chip_pkg.Pkg.has pkg "yield" in
+  let mem_ren = go &: (c.mem_ld |: if yield then ch_pop_x else is_ch Bdecode.Chop.pop) in
+  let mem_wen = go &: (c.mem_st |: if yield then ch_push_x else is_ch Bdecode.Chop.push) in
   (* 1P packages (bchip.ml): X holds a data SRAM op, blocked or not (the
-     host's arbiter; no path through the channels' t_ok) *)
+     host's arbiter; no path through the channels' t_ok); with yield, an
+     op that goes (through t_ok: data1p's t_req is then late) *)
   let mem_req =
-    if Poly.(pkg.data_sram = Chip_pkg.Pkg.One_port)
+    if yield
+    then mem_ren |: mem_wen
+    else if Poly.(pkg.data_sram = Chip_pkg.Pkg.One_port)
     then vx &: (c.mem_ld |: c.mem_st |: ch_req)
     else gnd
   in
@@ -882,13 +889,16 @@ let create_probed (i : _ I.t) : _ O.t * probe =
     |: mux2 drv (fb Tport.f_tx) (zero fw)
   in
   (* the @T guard (H3): the delay d = T - w - 3 (w this cycle) is exact for
-     1 <= d <= 4095 (T - w in 4..4098) on an idle port. Otherwise the
-     segment is still written, marked f_late (the port sets its sticky
-     flag late): d <= 0 (T is past or too near) saturates to 1, the next
-     item starts as soon as it can; 4096 <= d < 2^15 saturates to 4095; a
-     busy port queues it as it is. *)
+     2 <= d <= 4095 (T - w in 5..4098) on an idle port: the segment is
+     in the port's buffer at w + 1, so the next item is accepted at w + 2
+     at the earliest, the latest it can be for a segment of 2 (tport
+     section 3, successor due; rev-tport 5: d = 1 lands a cycle late).
+     Otherwise the segment is still written, marked f_late (the port sets
+     its sticky flag late): d <= 1 (T is past or too near) saturates to
+     1, the next item starts as soon as it can; 4096 <= d < 2^15
+     saturates to 4095; a busy port queues it as it is. *)
   let delay = wp_t -: time -:. 3 in
-  let d_past = msb delay |: (delay ==:. 0) in
+  let d_past = msb delay |: (select delay 15 1 ==:. 0) in
   let d_far = ~:(msb delay) &: (select delay 14 Tport.default.w <>:. 0) in
   let at_late = d_past |: d_far |: wsel i.p_busy in
   let delay =
