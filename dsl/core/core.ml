@@ -59,8 +59,9 @@
    Wait blocks until one of its events holds; a deadline ends it on the
    timeout path: [Within d] is the window [now + d, +inf), [At_t r] the
    exact cycle in r (mod 2^16). On arms preemption (at most the package's
-   [on_entries]; [On []] disarms): when an armed event happens, the entry
-   disarms, the running statement is cut off in that cycle (items already
+   [on_entries]; [On []] disarms): when an armed event happens (or already holds
+   as it is armed: it acts at once, before the next statement; fuzz.md
+   F4), the entry disarms (a level fires once), the running statement is cut off in that cycle (items already
    put stay, unless the handler aborts them; a result already deposited
    stays for the handler's Get) and control goes to the label. Goto is the
    only loop; each loop passes a blocking statement. End ends the
