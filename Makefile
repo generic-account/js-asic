@@ -153,14 +153,16 @@ prove-hand:
 # per instruction class, and a cover task c_<class> each (reached from reset:
 # not vacuous); results in $(ISA_DIR)/results.md. ISA_TASKS picks
 # classes (default: all), ISA_JOBS the tasks at once, ISA_DEPTH the depth.
-ISA_DIR := _build/formal-isa
+# PKG=<package> (hw/pkg/pkg.ml): that package's barrel (CHIP_PKG: its
+# threads, ports, ~on entries), in _build/formal-isa_<PKG>.
+ISA_DIR := _build/formal-isa$(if $(PKG),_$(PKG))
 ISA_JOBS ?= 2
 ISA_TASKS ?=
 .PHONY: formal-isa
 formal-isa:
 	dune build hw/bin/gen.exe
 	mkdir -p $(ISA_DIR)/src
-	_build/default/hw/bin/gen.exe $(ISA_DIR)/src $(ISA_DIR) > /dev/null
+	CHIP_PKG=$(PKG) _build/default/hw/bin/gen.exe $(ISA_DIR)/src $(ISA_DIR) > /dev/null
 	verif/hw/isa.sh $(ISA_DIR) $(ISA_JOBS) $(ISA_TASKS)
 	@! grep -q "FAILED\|ERROR\|UNKNOWN\|TIMEOUT\|UNREACHED" $(ISA_DIR)/results.md
 
@@ -169,12 +171,15 @@ formal-isa:
 # (verif/eqy/synth.sh), plus the pad synchroniser check. NETLIST=<a
 # LibreLane runs/*/final/nl/*.nl.v or final/pnl/*.pnl.v>: the top only,
 # against that netlist. MUTANT=1: also the one-gate mutant (must fail).
-# EQY_BLOCKS picks blocks (none: top only). Results: $(EQY_OUT)/results.txt.
+# EQY_BLOCKS picks blocks (none: top only). PKG=<package> (hw/pkg/pkg.ml):
+# that package's chip (CHIP_PKG; default: the default package), e.g.
+# make eqy PKG=C NETLIST=<the PKG=C GDS run's final/pnl/*.pnl.v>.
+# Results: $(EQY_OUT)/results.txt.
 EQY_OUT ?= _eqy
 .PHONY: eqy
 eqy:
 	dune build hw/bin/gen.exe hw/bin/barrel_blocks.exe
-	BLOCKS="$(EQY_BLOCKS)" MUTANT=$(MUTANT) verif/eqy/all.sh $(EQY_OUT) $(NETLIST)
+	CHIP_PKG=$(PKG) BLOCKS="$(EQY_BLOCKS)" MUTANT=$(MUTANT) verif/eqy/all.sh $(EQY_OUT) $(NETLIST)
 
 # Independent protocol oracles (docs/verification-oracles.md): sigrok's
 # decoders and cocotbext models against the interpreter and the barrel
