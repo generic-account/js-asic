@@ -860,8 +860,8 @@ let check p =
   if p.feat.rnet && p.nets = 0 then raise_s [%message "Tport: rnet needs nets"];
   if p.feat.psel && not p.feat.drive then raise_s [%message "Tport: psel needs drive"];
   if p.rows < 2 || p.rows > 16 then raise_s [%message "Tport: rows 2..16"];
-  if p.feat.coder && (p.feat.code || p.feat.manch || p.feat.stuff || p.feat.lanes)
-  then raise_s [%message "Tport: coder replaces code, manch, stuff; not with lanes"]
+  if p.feat.coder && (p.feat.code || p.feat.manch || p.feat.stuff)
+  then raise_s [%message "Tport: coder replaces code, manch, stuff"]
 ;;
 
 (* Everything the proofs look at. *)
