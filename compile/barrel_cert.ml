@@ -140,6 +140,41 @@ let index_qk k x l =
   let rec go i k = function [] -> None | y :: r -> if y == x then if k = 0 then Some i else go (i + 1) (k - 1) r else go (i + 1) k r in
   go 0 k l
 
+(* The timing relation at the cuts (verif/cert, docs/studies/certify.md),
+   for an instance with one port (the prototype's scope):
+     slots <k>                    the thread's slots
+     tcfg <p> <mode>              at the states, port p has this mode word
+                                  and a / b = its line's read point / the
+                                  bit time less it (IR terms)
+     tmode <addr> <p> <kind> <K>  a mode of the cut at addr: port p's
+                                  queue and the IR's grid: entry (the
+                                  transaction's start), idle (fresh grid),
+                                  busy (a send queued: the grid's next
+                                  change = the queue's end), armf / armc
+                                  (a repeating RX word hunting from x:
+                                  the IR's grid fresh / its last read
+                                  x - 1); K >= 0: the thread's last op at
+                                  most K cycles after x (-1: no bound)
+   K: every op of the program once at the issue gap, after an IN's data
+   (sync): the loop from the IN to the cut, with room. The validator
+   checks all of it. *)
+let timing oc (i : Barrel.inst) (ops : Js_asic.Bisa.op array) (info : info) entries states =
+  let module Bi = Js_asic.Bisa in
+  let module R = Protodsl.Barrel_model in
+  let p fmt = Printf.fprintf oc fmt in
+  match info.ports with
+  | [ (_, port) ] ->
+      let k = Option.value ~default:1 i.slots_a in
+      p "slots %d\n" k;
+      Array.iter (function Bi.Pcfg { p = q; reg = 0; b = I m; _ } when q = port -> p "tcfg %d %d\n" port m | _ -> ()) ops;
+      let armed = Array.exists (function Bi.Out { p = q; f; _ } -> q = port && f.rep && f.keep && not f.tx | _ -> false) ops in
+      let bound = (Array.length ops * R.issue_gap k) + R.sync + R.slot_gap k in
+      List.iter (fun a -> p "tmode %d %d entry -1\n" a port) entries;
+      List.iter
+        (fun a -> if armed then (p "tmode %d %d armf %d\n" a port bound; p "tmode %d %d armc %d\n" a port bound) else (p "tmode %d %d idle -1\n" a port; p "tmode %d %d busy -1\n" a port))
+        states
+  | _ -> ()
+
 let write ~dir (inst : Ir.instance) (i : Barrel.inst) =
   match i.lowered with
   | None -> ()
@@ -225,5 +260,7 @@ let write ~dir (inst : Ir.instance) (i : Barrel.inst) =
               let seg, pre = Barrel_image.setup_segment la.a_ops a in
               if pre <> [] then p "prerun %d %s\nseg %d %d\n" a (String.concat " " (List.map string_of_int pre)) a (Array.length seg))
             (List.sort_uniq compare (List.map (fun (_, l) -> C.resolve la.a_label l) r.entries));
+          timing oc i la.a_ops info (List.sort_uniq compare (List.map (fun (_, l) -> C.resolve la.a_label l) r.entries))
+            (List.sort_uniq compare (List.concat_map (fun (_, labels, _) -> List.filter_map (fun (_, l) -> addr l) labels) info.machines));
           p "end\n";
           close_out oc)

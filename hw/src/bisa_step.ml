@@ -33,6 +33,7 @@ module B = Bisa
 
 module Make (C : Comb.S) = struct
   open C
+  module K = Tport_contract.Make (C) (struct let signed = false end)
   module D = Bisa_sem.Make (C)
 
   type flags = D.flags =
@@ -381,7 +382,7 @@ module Make (C : Comb.S) = struct
           ; c_wd = mux2 i imm (reg rd)
           } )
       ; ( is B.op_pstat &: ~:cond
-        , let v = uresize (bit pfl Tport.fl_late @: pbit e.busy @: rxv @: txr @: sel_bottom pfl 4) 16 in
+        , let v = K.pstat ~late:(bit pfl Tport.fl_late) ~busy:(pbit e.busy) ~rxv ~txr ~flags:pfl in
           wr rd v { base with p_cmd = vdd; p_op = of_int ~width:2 Tport.op_clr; p_f = uresize pfl fw; p_fmask = uresize (ones 5) fw } )
       ; ( is B.op_pstat &: cond
         , let fk = mux ck (bits_lsb e.fired)
