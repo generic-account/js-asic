@@ -269,67 +269,39 @@ let run_until_idle ?(limit = 2_000_000) t =
    negative cycles. *)
 let go t =
   let slot () = match t.slot with Some r -> Bits.to_int (Cs.Reg.to_bits r) | None -> 0 in
-  let poll_done tid what =
+  let run what = if not (run_until_idle t) then failwith ("e2e: " ^ what ^ " did not finish") in
+  let poll_done tid =
     let fin = ref false and tries = ref 0 in
     while not !fin do
       submit t (H.status_ops ~tid) (fun res -> match res with [ b ] -> let _, d, f, _ = H.status_of b in fin := d || f | _ -> ());
-      if not (run_until_idle t) then failwith ("e2e: the " ^ what ^ " did not finish");
+      run (Printf.sprintf "thread %d's run alone" tid);
       incr tries;
-      if !tries > 100 then failwith ("e2e: the " ^ what ^ " did not end")
-    done;
-    submit t (H.go_ops (Array.make 8 (-1))) (fun _ -> ());
-    ignore (run_until_idle t);
-    for _ = 1 to 16 do
-      ignore (cycle t)
+      if !tries > 100 then failwith (Printf.sprintf "e2e: thread %d's run alone did not end" tid)
     done
   in
   (* the calls made before cycle 0 wait behind the load and the boot *)
   let pre = List.of_seq (Queue.to_seq t.jobs) in
   Queue.clear t.jobs;
-  (* the chip's ID first (Bhost 9): the image's package and versions *)
-  submit t H.id_ops (fun res -> H.check_id t.img (List.concat res));
-  submit t (H.load_ops t.img) (fun _ -> ());
-  if not (run_until_idle t) then failwith "e2e: the load did not finish";
-  (match t.img.boot with
-  | None -> ()
-  | Some pc ->
-      (* thread 0 runs the boot (the ports' idle levels), alone *)
-      submit t (H.start_ops ~tid:0 ~pc @ H.go_ops (Array.make 8 0)) (fun _ -> ());
-      poll_done 0 "boot";
-      (* its status idle again (Bhost 6) *)
-      submit t (H.unboot_ops ~pc) (fun _ -> ());
-      if not (run_until_idle t) then failwith "e2e: the boot's end did not finish");
-  List.iter (fun j -> Queue.add j t.jobs) pre;
-  if not (run_until_idle t) then failwith "e2e: the calls before go did not finish";
   (* first starts (E2E_FIRST=0: none, no hold; the entries as started) *)
-  let use_first = Sys.getenv_opt "E2E_FIRST" <> Some "0" in
-  let ready =
-    if not use_first then 0
-    else
-    List.fold_left
-      (fun acc (tid, tr) ->
-        match List.find_opt (fun (th : H.thread) -> th.tid = tid) t.img.threads with
-        | None -> acc
-        | Some th -> (
-            match List.assoc_opt tr th.firsts with
-            | None -> acc
-            | Some f ->
-                (match f.pre with
-                | Some pc ->
-                    submit t (H.start_ops ~tid ~pc @ H.go_ops (Array.make 8 tid)) (fun _ -> ());
-                    poll_done tid ("pre-run of " ^ th.inst)
-                | None -> ());
-                submit t (H.start_ops ~tid ~pc:f.ready_pc) (fun _ -> ());
-                if not (run_until_idle t) then failwith "e2e: a first start did not finish";
-                max acc f.ready))
-      0 (List.rev t.pre_started)
-  in
-  (* go: the RTL's cycle 0 is [ready] after the cycle the table applies
-     (found at the edge it changes; without the probe, the next slot-0
-     cycle after the commit) *)
-  t.arm <- (if t.table <> None then Some ready else None);
-  submit t (H.clear_conds_ops @ H.go_ops t.img.slot_table) (fun _ -> ());
-  if not (run_until_idle t) then failwith "e2e: the load did not finish";
+  let first = Sys.getenv_opt "E2E_FIRST" <> Some "0" in
+  let started = List.rev t.pre_started in
+  let ready = H.ready ~first t.img ~started in
+  (* Bhost's bring-up: the chip's ID first (Bhost 9), the load, the boot,
+     the calls, the first starts; go: the RTL's cycle 0 is [ready] after
+     the cycle the table applies (found at the edge it changes; without
+     the probe, the next slot-0 cycle after the commit) *)
+  List.iter
+    (function
+      | H.Check_id -> submit t H.id_ops (fun res -> H.check_id t.img (List.concat res)); run "the ID read"
+      | H.Ops ops -> submit t ops (fun _ -> ()); run "a bring-up step"
+      | H.Poll_done tid -> poll_done tid
+      | H.Idle n -> for _ = 1 to n do ignore (cycle t) done
+      | H.Calls -> List.iter (fun j -> Queue.add j t.jobs) pre; run "the calls before go"
+      | H.Go ops ->
+          t.arm <- (if t.table <> None then Some ready else None);
+          submit t ops (fun _ -> ());
+          run "go")
+    (H.bringup ~first t.img ~started);
   let n = ref 0 in
   while t.arm <> None && !n < 32 do
     ignore (cycle t);

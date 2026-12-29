@@ -7,9 +7,14 @@ on:
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
+# The quick gate (< 30 min): build, the generated files, the fast unit
+# tests, the cocotb test at RTL. The full dune test (hours), e2e, make rev
+# and make prove run on burst/GCE (docs/flow.md); formal runs here but
+# does not hold up the others.
 jobs:
-  ci:
+  build:
     runs-on: ubuntu-26.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
 
@@ -25,36 +30,43 @@ jobs:
 
       - run: opam install . --deps-only --with-test -y
 
-      - name: Generated files are up to date (src/, info.yaml's pinout, test/smoke.txt)
-        run: |
-          opam exec -- make gen
-          git status --porcelain -- src info.yaml test/smoke.txt
-          test -z "$(git status --porcelain -- src info.yaml test/smoke.txt)"
+      - run: opam exec -- dune build
 
-      # cocotb needs an iverilog/vvp without OSS CAD Suite's bundled-Python env, so test before adding it to PATH
+      # make regen: make gen, or make tt-gen at the package test/tt.txt names
+      - name: Generated files are up to date (src/, info.yaml, docs/info.md, test/tt.txt)
+        run: |
+          opam exec -- make regen
+          git status --porcelain -- src info.yaml docs/info.md test/tt.txt
+          test -z "$(git status --porcelain -- src info.yaml docs/info.md test/tt.txt)"
+
+      - name: Unit tests (the fast suites)
+        run: opam exec -- make test-quick
+
+  # the TT test (test/test.py, RTL): reads the committed src/ and test/tt.txt, no OCaml
+  cocotb:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      # cocotb needs an iverilog/vvp without OSS CAD Suite's bundled-Python env
       - run: sudo apt-get update && sudo apt-get install -y iverilog
 
       - uses: astral-sh/setup-uv@v10.4.2
 
-      # the cocotb test simulates the PDK's SRAM macro and standard cell models (test/Makefile)
+      # the test simulates the PDK's SRAM macro and standard cell models (test/Makefile)
       - name: IHP PDK
         run: |
           uvx --from ciel ciel enable --pdk-root "$HOME/pdk" --pdk-family ihp-sg13 e73adb4045731ddec21634146d536380057f6a26
           echo "PDK_ROOT=$HOME/pdk" >> "$GITHUB_ENV"
 
-      - run: opam exec -- make test
+      - run: make tt-test
 
       - name: Test Summary
         uses: test-summary/action@v2.6
         with:
           paths: test/results.xml
         if: always()
-
-      - uses: YosysHQ/setup-oss-cad-suite@v4
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-
-      - run: make formal
 
       - uses: actions/upload-artifact@v7
         if: always()
@@ -63,4 +75,39 @@ jobs:
           path: |
             test/tb.fst
             test/results.xml
-            formal/*/logfile.txt
+
+  formal:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ocaml/setup-ocaml@v3
+        with:
+          ocaml-compiler: 5.3.0
+          dune-cache: true
+
+      - uses: actions/cache@v6
+        with:
+          path: _opam
+          key: opam-deps-${{ runner.os }}-5.3.0-${{ hashFiles('js_asic.opam') }}
+
+      - run: opam install . --deps-only --with-test -y
+
+      - uses: YosysHQ/setup-oss-cad-suite@v4
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      # the default package's proofs (make gen writes formal/*_props.v,
+      # harness_*.sv), then the committed package's (test/tt.txt), if any
+      - run: |
+          P=$(sed -n 's/^pkg //p' test/tt.txt)
+          opam exec -- make gen
+          make formal
+          if [ -n "$P" ] && [ "$P" != default ]; then opam exec -- make formal-pkg PKG=$P; fi
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: formal-logs
+          path: formal/*/logfile.txt
