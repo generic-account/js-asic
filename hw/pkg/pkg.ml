@@ -54,7 +54,22 @@ type t =
   ; cond_stamps : int (* condition entries with a stamp (of the 4 with a counter) *)
   ; cond_filters : int (* ... with the N-cycle filter *)
   ; data_sram : sram
+  ; hw : string list
+      (* chip-level hardware tokens (docs/studies/freeze.md's Tier 1; each one
+         a structure the RTL builds only when listed, so dropping one after a
+         failed GDS run is an edit of this list): [hw_tokens] *)
   }
+
+(* the chip-level tokens (freeze.md item in brackets):
+   yield    1P: a blocked thread request yields the data port to a pending
+            host write; no slot entry is kept empty (F3)
+   cascade  cond: tick select 3 counts the next entry's wraps (F4)
+   hsnap    host SPI: a multi-byte read is snapshotted at its first byte (R5)
+   netf     cond: the nets carry a filtered entry's filtered level f, not
+            its LUT output L (F10, with cond_filters) *)
+let hw_tokens = [ "yield"; "cascade"; "hsnap"; "netf" ]
+
+let has p tok = List.mem tok p.hw
 
 let pins = 20
 let drive_pins = 15 (* uio[0..7] = 0..7, uo[0..6] = 8..14 *)
@@ -72,6 +87,7 @@ let default =
   ; cond_stamps = 4
   ; cond_filters = 4
   ; data_sram = Two_port
+  ; hw = []
   }
 
 let mux_pkg name ~threads ~ports =
@@ -85,6 +101,7 @@ let mux_pkg name ~threads ~ports =
   ; cond_stamps = 0
   ; cond_filters = 0
   ; data_sram = One_port
+  ; hw = [ "yield"; "cascade"; "hsnap"; "netf" ]
   }
 
 let a = mux_pkg "A" ~threads:8 ~ports:10
@@ -108,6 +125,8 @@ let check p =
   if (not p.mux) && p.ports <> pins then bad "without the pin mux every pin has its port (%d)" pins;
   if (not p.mux) && p.classes <> List.init pins fixed_cls then bad "without the pin mux the classes are the pins'";
   if p.mux && List.hd p.classes <> Lead then bad "port 0 is the lead";
+  List.iter (fun t -> if not (List.mem t hw_tokens) then bad "hw token %s (%s)" t (String.concat ", " hw_tokens)) p.hw;
+  if (has p "yield") && p.data_sram <> One_port then bad "yield is a 1P token";
   if p.on_entries < 1 || p.on_entries > 4 then bad "on_entries %d (1..4)" p.on_entries;
   if p.cond_stamps < 0 || p.cond_stamps > 4 || p.cond_filters < 0 || p.cond_filters > 4 then bad "cond stamps / filters 0..4";
   p
@@ -133,7 +152,8 @@ let port_bits p = let rec go b = if 1 lsl b >= p.ports + 1 then b else go (b + 1
 
 (* one line, for reports *)
 let describe p =
-  Printf.sprintf "%s: %d threads, %d ports%s, ~on %d, cond stamps %d filters %d, data SRAM %s" p.name p.threads p.ports
+  Printf.sprintf "%s: %d threads, %d ports%s, ~on %d, cond stamps %d filters %d, data SRAM %s%s" p.name p.threads p.ports
     (if p.mux then " (any-pin mux)" else " (port p on pin p)")
     p.on_entries p.cond_stamps p.cond_filters
     (match p.data_sram with Two_port -> "2P" | One_port -> "1P (host waits)")
+    (if p.hw = [] then "" else ", hw " ^ String.concat " " p.hw)
