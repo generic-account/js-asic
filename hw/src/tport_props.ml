@@ -98,6 +98,12 @@ module T = Tport.Make (struct
     let p = p
   end)
 
+(* the contract (the one definition, hw/src/tport_contract.ml) at
+   Signal, times relative to now *)
+module K = Tport_contract.Make (Signal) (struct
+    let signed = true
+  end)
+
 module I = struct
   type 'a t =
     { clock : 'a
@@ -274,17 +280,17 @@ let create (i : _ I.t) =
   let elig = q0v &: ~:q0s &: ~:head_in_buf in
   (* a keep word in its last bit (not while hunting: no result is near) *)
   let blk = q0v &: q0s &: q0keep &: (gk ==: q0n) &: ~:ghunt in
-  let txr = ~:(q1v |: head_in_buf) &: ~:gres &: ~:blk in
+  let in_buffer = q1v |: head_in_buf in
+  let txr = K.txr ~in_buffer ~held:gres ~keep_last:blk in
   let edge_wait = ~:q0seg &: ~:q0tx &: (es |: rsy) in
   let dom = gdrv &: ~:glvl in
   let mrx = manch &: ~:q0tx in
   (* timing: a count of cycles since the event; due at the target times
      the tick (x8: 1, 2^(tk/2), 2^tk; 1 in a raw segment) *)
-  let tgt_ext = mux2 (gtgt ==:. 0) (of_int ~width:(w + 1) (1 lsl w)) (uresize gtgt (w + 1)) in
   let tsel = mux2 (gseg &: gsraw) (zero 2) gxt in
   let shifts = [ 0; tk / 2; tk; tk ] in
-  let scaled x = mux tsel (List.map shifts ~f:(fun k -> sll (uresize x (w + 1 + tk)) k)) in
-  let tgt_sc = scaled tgt_ext in
+  let phase c = K.phase ~w ~tick:tk ~tsel c in
+  let tgt_sc = phase gtgt in
   let fire = (g_ch |: g_rd) &: (gcnt ==: tgt_sc) in
   let rs = rsy &: ~:ck &: ed &: ~:dom &: ((g_ch &: ~:gseg) |: g_rd) in
   (* es: an RX word after a TX word or a segment waits for its edge from
@@ -306,13 +312,12 @@ let create (i : _ I.t) =
   let nextb = pech &: q0v &: q0s in
   let idle = pech &: ~:elig &: ~:(q0v &: q0s) in
   (* reads *)
-  let lost = q0arb &: perd &: q0tx &: gdrv &: glvl &: ~:rx in
-  let mis = q0mon &: perd &: q0tx &: gdrv &: (rx ^: glvl) &: ~:(q0arb &: glvl &: ~:rx) in
-  let tx' = q0tx &: ~:lost
-  and keep' = q0keep |: lost
-  and rep' = q0rep |: lost
-  and last' = q0last &: ~:lost in
-  let q1v' = q1v &: ~:lost in
+  let lost = perd &: K.lost ~arb:q0arb ~tx:q0tx ~drv:gdrv ~lvl:glvl ~rx in
+  let mis = perd &: K.mis ~mon:q0mon ~tx:q0tx ~drv:gdrv ~lvl:glvl ~rx ~arb:q0arb in
+  let { K.tx = tx'; keep = keep'; rep = rep'; last = last' } =
+    K.after_loss ~lost { K.tx = q0tx; keep = q0keep; rep = q0rep; last = q0last }
+  in
+  let q1v' = K.pending_kept ~lost q1v in
   (* receive with the table: the bit is the d whose levels (from the level
      before the bit) are the samples; neither: a violation (the raw read) *)
   let fits c =
@@ -346,7 +351,7 @@ let create (i : _ I.t) =
   let tail = lastr &: ~:take &: ~:rep' in
   let stamp_ev = st &: ed in
   let deposit = (lastr &: keep') |: stamp_ev in
-  let over = deposit &: gres &: ~:(i.rd) in
+  let over = K.over ~deposit ~held:gres ~taken:i.rd in
   (* the bus: an item is accepted when ready *)
   let acc = w_item &: txr &: ~:lost in
   let f_n = sel_bottom i.f lb
@@ -521,6 +526,83 @@ let create (i : _ I.t) =
            ; { valid = perd; value = level (ent_last gdec) Tport.e_pin rx gs }
            ]);
   gsm0 <== reg spec (mux2 gsub rx gsm0);
+  (* ---------------- the contract's event times ----------------
+     Ages of events (cycles since; 0: never, saturating), read as times
+     relative to now; the contract's times (K) of the next event must be
+     now (0) when the ghost makes it. Plain timer (no code table,
+     Manchester, ck, rsy): the cases the ISA-level provers use. *)
+  let aw = 7
+  and tw = 9 in
+  let inc r = mux2 (r ==:. 0) r (mux2 (r ==:. (1 lsl aw) - 1) r (r +:. 1)) in
+  let age ev =
+    let r = wire aw in
+    r <== reg spec (mux2 ev (of_int ~width:aw 1) (inc r));
+    r
+  in
+  let rel a = mux2 (a ==:. 0) (of_int ~width:tw (-((1 lsl aw) - 1))) (negate (uresize a tw)) in
+  let is_now t = t ==:. 0 in
+  let plain = ~:code &: ~:manch &: ~:ck &: ~:rsy in
+  let pa = phase ga
+  and pb = phase gb in
+  let a_ech = age word_ev
+  and a_erd = age perd
+  and a_pop = age pop0 in
+  let a_w1 = age push1 in
+  let a_w0 = wire aw in
+  a_w0 <== reg spec (mux2 push0 (of_int ~width:aw 1) (mux2 head_from_q1 (inc a_w1) (inc a_w0)));
+  (* a due E_change b after the last read (cleared by what ends it) *)
+  let gdv = wire 1
+  and gact = wire 1
+  and gra = wire 1
+  and gpk = wire 1 in
+  let rearm_or_stop = w_stop |: idle |: startseg |: gpark |: rearm in
+  let flag ~set ~clr = let r = wire 1 in r <== reg spec (mux2 w_stop gnd (mux2 set vdd (mux2 clr gnd r))); r in
+  gdv <== flag ~set:(plain &: perd &: ~:rearm) ~clr:(rearm_or_stop |: word_ev);
+  gact <== flag ~set:(startseg |: word_ev) ~clr:(idle |: gpark |: rearm);
+  gra <== flag ~set:rearm ~clr:(idle |: startseg |: word_ev |: gpark);
+  gpk <== flag ~set:gpark ~clr:(idle |: startseg |: word_ev);
+  let gib = reg spec in_buffer
+  and glost1 = reg spec lost
+  and gstop1 = reg spec w_stop
+  and gres1 = reg spec gres in
+  let waiting = g_off &: elig &: edge_wait in
+  let gwait1 = reg spec waiting in
+  let due = K.next_change ~read:(rel a_erd) ~b:pb in
+  let timing =
+    [ (* E_read a after its E_change *)
+      (plain &: perd) ==> is_now (K.read ~change:(rel a_ech) ~a:pa)
+    ; (* a word's next E_change b after the read *)
+      (plain &: nextb) ==> is_now (K.next_change ~read:(rel a_erd) ~b:pb)
+    ; (* a word starts at the later of its due change and its write +
+         accept; from idle, at its write + accept *)
+      (plain &: startword &: ~:edge_wait &: (gdv |: ~:gact))
+      ==> is_now (mux2 gdv (K.start ~due ~write:(rel a_w0)) (K.start_idle ~write:(rel a_w0)))
+    ; (* txr again (the buffer free) from the cycle after the item left it *)
+      (gib &: ~:in_buffer &: q0v &: ~:glost1 &: ~:gstop1)
+      ==> is_now (K.ready ~left:(K.left ~write:(rel a_w0) ~pop:(rel a_pop)))
+    ; (* a result is valid from the cycle after its deposit (the last read) *)
+      (gres &: ~:gres1 &: reg spec (lastr &: keep')) ==> is_now (K.valid_from ~deposit:(K.deposit ~last_read:(rel a_erd)))
+    ; (* an es RX word hunts its edge from: after an RX word's last read
+         + 1, from idle its start *)
+      (plain &: waiting &: ~:gwait1 &: ~:gpk &: (gra |: ~:gact))
+      ==> is_now (mux2 gra (K.hunt_from ~last_read:(rel a_erd)) (K.start_idle ~write:(rel a_w0)))
+    ; (* helpers *)
+      (plain &: g_rd) ==> (eq_ a_ech (uresize gcnt aw) &: eq_ gtgt ga)
+    ; gdv ==> (plain &: g_ch &: ~:gseg &: eq_ a_erd (uresize gcnt aw) &: eq_ gtgt gb)
+    ; (plain &: g_ch &: ~:gseg) ==> gdv
+    ; head_in_buf ==> (a_w0 ==:. 1)
+    ; (q0v &: ~:q0s &: ~:head_in_buf) ==> (a_w0 >=:. 2)
+    ; (g_off &: q0v &: ~:q0s &: ~:gra &: ~:gpk)
+      ==> ((head_in_buf &: (a_w0 ==:. 1))
+           |: (~:head_in_buf &: (a_w0 ==:. 2) &: ~:gwait1)
+           |: (~:head_in_buf &: edge_wait &: gwait1 &: (a_w0 >=:. 3)))
+    ; ~:gact ==> g_off
+    ; gra ==> (g_off &: q0v &: ~:q0s &: edge_wait &: (gwait1 |: (a_erd ==:. 1)))
+    ; gpk ==> (g_off &: q0v &: ~:q0s &: edge_wait)
+    ; q1v ==> (a_w1 >=:. 1)
+    ; q0v ==> (a_w0 >=:. 1)
+    ]
+  in
   (* ---------------- the checks ---------------- *)
   let eq a b = a ==: b in
   let checks =
@@ -678,7 +760,10 @@ let create (i : _ I.t) =
     [ m.sr, "m_sr"; gacc, "g_acc"; gk, "g_k"; q0dat, "g_q0dat"; q0n, "g_q0n"; m.left, "m_left"; q1v, "g_q1v"; m.full, "m_full"; q0tx, "g_q0tx"; m.k_tx, "m_k_tx"; q0keep, "g_q0keep"; m.k_keep, "m_k_keep"; q0last, "g_q0last"; m.k_last, "m_k_last"; q0rep, "g_q0rep"; m.k_rep, "m_k_rep"; q0seg, "g_q0seg"; m.k_seg, "m_k_seg"; q0mon, "g_q0mon"; m.k_mon, "m_k_mon"; q0arb, "g_q0arb"; m.k_arb, "m_k_arb"; q0raw, "g_q0raw"; m.k_raw, "m_k_raw"; m.cv, "m_cv"; m.lost_now, "m_lost"; gpre, "g_pre"; gsm0, "g_sm0"; gsp, "g_sp"; gph, "g_ph"; gcnt, "g_cnt"; gtgt, "g_tgt"; gseg, "g_seg"; tsel, "g_tsel"; m.rl, "m_rl"; m.cnt, "m_cnt"; m.pre, "m_pre"; m.ph, "m_ph"; m.sp, "m_sp"; code, "g_code"; k3, "g_k3"; perd, "g_perd"; pech, "g_pech"; gsub, "g_sub"; m.esub, "m_esub"; rx, "g_rx"; q0v, "g_q0v"; q0s, "g_q0s"; m.erd, "m_erd"; m.ech, "m_ech"; i.wr, "i_wr"; i.op, "i_op" ]
     ~f:(fun (x, n) -> ignore (x -- n : Signal.t));
   (* named, so a counterexample trace shows which check fails *)
-  let checks = List.mapi checks ~f:(fun k c -> c -- Printf.sprintf "check_%d" k) in
+  let checks =
+    List.mapi checks ~f:(fun k c -> c -- Printf.sprintf "check_%d" k)
+    @ List.mapi timing ~f:(fun k c -> c -- Printf.sprintf "timing_%d" k)
+  in
   let ok = List.reduce_exn checks ~f:( &: ) in
   (* the thread's side *)
   let at_most_one l =
