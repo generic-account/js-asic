@@ -3,7 +3,7 @@
    verif/spec/frames.ml Spi.target), not from the port.
 
    The controller's freedom, cycle by cycle (by construction, no
-   assumptions): CS_n falls when it has been high [csgap] cycles; SCK
+   assumptions): CS_n falls when it has been high [csgap] cycles (it has been high long at cycle 0); SCK
    toggles only while selected, each level held at least [hmin] cycles
    (and the first rise at least [csetup] after the CS fall); CS_n rises with
    SCK low, [hmin] after its last change, at any bit (mid-byte too); MOSI is
@@ -50,9 +50,13 @@ let controller ?(force_one = gnd) ctx ~name ~hmin ~csetup ~setup ~hold ~csgap =
   let sel = wire 1
   and sck = wire 1
   and mosi = wire 1
-  and since_cs = wire cw
+  and cs_left = wire cw
   and since_sck = wire cw
   and since_mosi = wire cw in
+  (* cycles since CS last changed, saturating at 255, stored as 255 minus
+     it so that the cleared (boot) value says CS has been high long: the
+     host was idle through the setup, so CS may fall at cycle 0 *)
+  let since_cs = ~:cs_left in
   let cs_fall = ~:sel &: t_cs &: ~:sck &: (since_cs >=:. csgap) in
   let cs_rise = sel &: t_cs &: ~:sck &: (since_cs >=:. hmin) &: (since_sck >=:. hmin) in
   let can_rise = ~:sck &: (since_mosi >=:. setup) in
@@ -66,7 +70,7 @@ let controller ?(force_one = gnd) ctx ~name ~hmin ~csetup ~setup ~hold ~csgap =
   sel <== reg s sel';
   sck <== reg s (mux2 tog ~:sck sck);
   mosi <== reg s mosi';
-  since_cs <== reg s (mux2 (cs_fall |: cs_rise) (zero cw) (sat since_cs));
+  cs_left <== reg s (mux2 (cs_fall |: cs_rise) (ones cw) (mux2 (cs_left ==:. 0) cs_left (cs_left -:. 1)));
   since_sck <== reg s (mux2 tog (zero cw) (sat since_sck));
   (* a MOSI change in the same cycle as a rise is refused by can_rise's
      use of the old count; one after it restarts the count *)
