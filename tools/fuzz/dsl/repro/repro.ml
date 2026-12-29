@@ -76,6 +76,29 @@ let cases =
       "Nrzi, d = 0: 5 zeros, 5 toggles; the RTL's second word starts from a stale level (first bit 40 long, 4 toggles)",
       { (single ~lsb:true ~period:20 [ Send ("l0", [ Field ("d", Some 1); Field ("d", None) ]) ]) with
         lines = [ { (l0 ~lsb:true ~period:20 ()) with coding = `Nrzi } ] } );
+    ( "s99_nrzi_1bit_send",
+      "Nrzi, g = d = 0: two sends (1 bit, 4 bits), 5 toggles 20 apart; the RTL's second send starts from a stale level (4 toggles)",
+      { (single ~period:20 [ Send ("l0", [ Field ("g", None) ]); Send ("l0", [ Field ("d", None) ]) ]) with
+        lines = [ { (l0 ~period:20 ()) with coding = `Nrzi } ] } );
+    ( "s64_nrzi_stuffed",
+      "Lsb, Nrzi, b = 0, stuffed after 4: toggles at 1, 21, 41, 61, the stuffed bit, then 101 .. 161; the RTL sends during the pre-run",
+      { (single ~lsb:true ~period:20 [ Send ("l0", [ Stuffed { after = 4; selse = None; sover = [ Field ("b", None) ] } ]) ]) with
+        lines = [ { (l0 ~lsb:true ~period:20 ()) with coding = `Nrzi } ] } );
+    ( "s108_rx_then_slow_send",
+      "receive 8 bits on ui1 (period 20, idle line), then send 8 zero bits at period 240: no fault; the RTL's ui1 port overruns",
+      { (single [ Receive ("l2", [ Field ("b", None) ]); Send ("l0", [ Reserved (K (8, 0)) ]) ]) with
+        lines = [ { (l0 ~lsb:true ~period:240 ()) with lname = "l0" }; { (l0 ~period:20 ()) with lname = "l2"; tx = None; rx = Some "i1" } ] } );
+    ( "s147_stuffed_after_wait",
+      "a wait (timeout 1), then a stuffed send of b = 0 (after 4): its first bit at 2; the RTL's at 403 (the first word's 8 bits through the subroutine first)",
+      { (single ~period:20 [ Wait (Falls "i1", Some (1, [])); Send ("l0", [ Stuffed { after = 4; selse = None; sover = [ Field ("b", None) ] } ]) ]) with
+        procs = [ { pname = "pa"; body = [ Wait (Falls "i1", Some (1, [])); Send ("l0", [ Stuffed { after = 4; selse = None; sover = [ Field ("b", None) ] } ]) ] }; { pname = "pb"; body = [] } ] } );
+    ( "s173_hold_after_clocked_send",
+      "our clock (10/10): send b, hold 154, again: the second frame from 316 (the release at 161, then 154); the RTL's from 193 (the hold from the send's OUT)",
+      { (single [ Send ("l0", [ Field ("b", None) ]); Hold 154; Send ("l0", [ Field ("b", None) ]) ]) with
+        lines = [ { (l0 ~lsb:true ~period:20 ()) with clk = Some ("o2", false) } ] } );
+    ( "has_data_only_push",
+      "inq only tested (has_data), the host pushes 2 words: pa pushes 1 at once (the harness crashed: no FIFO inq in the interpreter)",
+      { (single [ Wait (Has_data "inq", Some (20, [ Push ("out", K (16, 2)) ])); Push ("out", K (16, 1)) ]) with host = { host with pushes = [ ("inq", [ 1; 2 ]) ] } } );
     ( "field_bits_msb",
       "field ~bits:5 q (q = 0x1234, Msb_first): the first 5 bits in wire order, 00010; the RTL sends the low 5 bits, 10100",
       single ~period:20 [ Send ("l0", [ Field ("q", Some 5) ]) ] ) ]

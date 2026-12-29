@@ -104,8 +104,16 @@ let where d =
   | Some i -> String.trim (String.sub d 0 i)
   | None -> if String.length d >= 8 && String.sub d 0 8 = "RTL host" then "RTL host" else (try String.sub d 0 (String.index d ':') with Not_found -> d)
 
+(* the divergence's kind: a change too many or too few, a level, or a
+   time (a shrink keeps it: an end-of-transaction drive's 0-cycle pulse,
+   which the reference never shows, is another finding on the same pin) *)
+let kind d =
+  let has s = try ignore (Str.search_forward (Str.regexp_string s) d 0); true with Not_found -> false in
+  if has "no more changes" then "count" else if has "interval" || has "first change" || has "latency" then "time" else "other"
+
 let shrink ~seed ~idx (p : Ast.prog) d0 =
-  let w0 = where d0 in
+  let w0 = (where d0, kind d0) in
+  let where d = (where d, kind d) in
   let tries = ref 0 and budget = try int_of_string (Sys.getenv "FUZZ_SHRINK") with _ -> 150 in
   let still q =
     incr tries;

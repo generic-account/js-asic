@@ -2366,6 +2366,8 @@ let make_engine chip (inst : Ir.instance) =
     }
   in
   List.iter (fun ch -> ignore (fifo e ch)) (List.concat_map node_chans body);
+  (* a FIFO only tested (has_data / has_room) is the host's to fill too *)
+  List.iter (fun (x : Ir.expr) -> match x.e with Has_data (ch, _) | Has_room (ch, _) -> ignore (fifo e ch) | _ -> ()) exprs;
   (* tables and arrays: read in expressions, stored by steps *)
   let rec node_tables (n : Ir.node) =
     (match n with Store (t, _, _) -> [ t ] | _ -> [])

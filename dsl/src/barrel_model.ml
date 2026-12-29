@@ -1324,8 +1324,9 @@ and item st fr ~sending (n : node) =
       fr.fsoft <- Some s;
       items st fr ~sending over;
       if tx then (
-        (* the bits below the sentinel: a count loop, then OUT *)
-        op st 8;
+        (* the bits below the sentinel: a count loop, then OUT; NRZI codes
+           them (r4-fuzz2: 15 ops) *)
+        op st (8 + if fr.nrzi then 15 else 0);
         event st Out 1;
         op st 1)
       else (match else_ with Some steps -> handler st steps; op st 1 | None -> ());
@@ -1706,12 +1707,20 @@ let conf_key (line : line) ~recv (hunt : hunt option) its =
    item's issue + the pipe: a Manchester word before the bit's middle
    (half a bit later), any other before its read point leaves the bit
    (p - read point). The budget [d], if this is such a pair. *)
+(* r4-fuzz2 (dshot_bidir): also a wait with a timeout (its else
+   leaves; the port is configured on both ways), on a pin the line also
+   sends on (the configuration waits for the send's end, as the wait does),
+   and a resync line: its first item is the release segment
+   ([resync_seg] cycles at a tick of 1), the bit's grid from its end. *)
+let resync_seg = 8
+
 let wake_budget (c : expr) (line : line) (its : node list) =
   match (line.rx, line.timing, c.e) with
-  | Some p, Period { bit = Cycles pb; sample = None | Some (Cycles _); resync = None }, (Falls q | Rises q)
-    when p.pin_id = q.pin_id && p.kind = Input && lanes line = 1 && (match first_item its with Some (Chars _) | None -> false | Some _ -> true) ->
+  | Some p, Period { bit = Cycles pb; sample = None | Some (Cycles _); resync }, (Falls q | Rises q)
+    when p.pin_id = q.pin_id && p.kind <> Output && lanes line = 1 && (match first_item its with Some (Chars _) | None -> false | Some _ -> true) ->
       let sample = match line.timing with Period { sample = Some (Cycles s); _ } -> s | _ -> if line.coding = Manchester then 3 * pb / 4 else pb / 2 in
-      Some (if line.coding = Manchester then (pb / 2) - 1 else pb - sample - 1)
+      let seg = if resync = None then 0 else resync_seg in
+      Some ((if line.coding = Manchester then (pb / 2) - 1 else pb - sample - 1) - seg)
   | _ -> None
 
 let wake_next : int option ref = ref None
@@ -1897,6 +1906,8 @@ let transfer st (line : line) ~recv (hunt : hunt option) (its : node list) =
         st.acc <- 0;
         st.got <- [];
         st.dec <- false;
+        (* r4-fuzz2: a receive left running on another port is stopped (PABORT) *)
+        (match st.last with Some (_, x) when x.recv && x.jport <> jport -> op st 1 | _ -> ());
         (* its setup, as the lowering's: the port's configuration (mode, a,
            b, an extended register) unless this path set it the same way
            (not across a machine state's entry), a clock port's, the
@@ -2088,6 +2099,8 @@ let transfer st (line : line) ~recv (hunt : hunt option) (its : node list) =
       items st fr ~sending:(not recv) its;
       flush_pending st fr;
       flush_skip st fr;
+      (* r4-fuzz2: the Nrzi level kept for a transfer that continues the grid (ST) *)
+      if fr.nrzi then op st 1;
       if fr.lost then (
         st.words <- st.words + 1;
         let save = st.acc and cur = st.cur in
@@ -2173,7 +2186,7 @@ let rec steps st = function
       steps st tail
   (* r3-b2: a wait for the edge that starts a receive: the port is
      configured before the wait (the lowering's), the receive timed from it *)
-  | (Wait (c, None, None, []) as w) :: (Receive (line, None, its) as rx) :: tail when wake_budget c line its <> None ->
+  | (Wait (c, _, None, _) as w) :: (Receive (line, None, its) as rx) :: tail when wake_budget c line its <> None ->
       let key = conf_key line ~recv:true None its and jport = line_pin line ~recv:true in
       if not (List.mem (jport, key) st.known) then (
         op st 5;

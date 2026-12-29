@@ -170,6 +170,7 @@ type st = {
   homes : (int * int, home) Hashtbl.t;
   promoted : int list; (* registers of promoted words *)
   mutable page : int;
+  mutable nrzi_words : (int * int) list; (* r4-fuzz2: an Nrzi port -> the page word its level is kept in across a grid *)
   mutable free : int list; (* temp registers, round robin *)
   mutable in_use : int list;
   pins : (int, int) Hashtbl.t; (* pin id -> chip pin 0..23 *)
@@ -397,6 +398,15 @@ let in_sub st f =
   st.in_sub <- true;
   Fun.protect ~finally:(fun () -> st.in_sub <- s0) f
 
+(* r4-fuzz2: [f ()] with [regs] out of the free list: a subroutine's
+   code is generated after the transaction's (pending_subs), when its
+   state registers (the accumulator, the run, the NRZI level) read as
+   free, and its temps took them *)
+let reserving st regs f =
+  let mine = List.filter (fun r -> List.mem r st.free) regs in
+  st.free <- List.filter (fun r -> not (List.mem r mine)) st.free;
+  Fun.protect ~finally:(fun () -> st.free <- st.free @ mine) f
+
 (* [f ()] with its ops counted under [c] *)
 let with_cat st c f =
   let c0 = st.cat in
@@ -544,6 +554,16 @@ let home st id k =
       st.page <- st.page + 1;
       Hashtbl.replace st.homes (id, k) h;
       h
+
+(* r4-fuzz2: the page word of an Nrzi port's level (one per port) *)
+let nrzi_word st port =
+  match List.assoc_opt port st.nrzi_words with
+  | Some o -> o
+  | None ->
+      let o = st.page in
+      st.page <- st.page + 1;
+      st.nrzi_words <- (port, o) :: st.nrzi_words;
+      o
 
 let load_word st id k =
   match home st id k with
@@ -2745,6 +2765,7 @@ let soft_tx ?regs st fr ~after ~value =
       let flush_ops = ref [] in
       let gen () =
         in_sub st @@ fun () ->
+        reserving st (regs @ Option.to_list fr.nrzi) @@ fun () ->
         with_cat st "bit subroutines (stuffing, NRZI, pulses)" @@ fun () ->
         (* emitted after the transaction code; not on any frame's path *)
         let save = st.acc in
@@ -2879,6 +2900,7 @@ let soft_rx st fr ~after ~value =
       let l = label st in
       let gen () =
         in_sub st @@ fun () ->
+        reserving st (regs @ Option.to_list fr.nrzi) @@ fun () ->
         with_cat st "bit subroutines (stuffing, NRZI, pulses)" @@ fun () ->
         let save = st.acc and saved_cur = st.cur in
         st.cur <- None;
@@ -3327,7 +3349,27 @@ let flush_soft_partial st fr =
       place st done_;
       release st t;
       emit st (Bi { kind = Beq; ra = n; imm = 0; target = skip });
-      out_item st fr ~msb:true acc (Nr n);
+      (match fr.nrzi with
+      | None -> out_item st fr ~msb:true acc (Nr n)
+      | Some lvl ->
+          (* r4-fuzz2: NRZI codes the last bits too (they went out plain).
+             The n bits below the sentinel, MSB first: d := acc ^ (2^(n+1)
+             - 1) (the bits inverted, the sentinel cleared), its prefix
+             XOR from the top, the level; the level := its bit 0 (the last
+             sent) *)
+          let d = alloc st and m = alloc st in
+          with_cat st "NRZI (inline)" (fun () ->
+              emit st (Ldi { rd = m; imm = 2 });
+              alu st SHL m m (R n);
+              alu st SUB m m (I 1);
+              alu st XOR d acc (R m);
+              List.iter (fun k -> alu st SHR m d (I k); alu st XOR d d (R m)) [ 1; 2; 4; 8 ];
+              alu st XOR d d (R lvl);
+              alu st SHR m d (I 1);
+              alu st SUBC lvl lvl (R lvl));
+          release st m;
+          out_item st fr ~msb:true d (Nr n);
+          release st d);
       event_ev st Ev_out 1;
       place st skip;
       soft_init st s (* r4-slots *);
@@ -6388,6 +6430,10 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
       if armed_here then x.x_armed <- List.assoc_opt port st.armed;
       (* /r3-a *)
       if not (recv && (continuing <> None || armed_here)) then stop_rx st port;
+      (* r4-fuzz2: a fresh transfer on another port stops a receive left
+         running (its repeating RX word overran during a long send);
+         the machine's armed ports stay, as at a wait (stop_open) *)
+      if continuing = None then List.iter (fun p -> if p <> port && not (List.mem_assoc p st.armed) then stop_rx st p) st.rx_open;
       let skip = runtime_regs line ~port ~cport in
       configure ~skip st port conf;
       (match (cport, cconf) with Some cp, Some (c, _) -> configure ~skip st cp c | _ -> ());
@@ -6470,6 +6516,10 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
             (* 0 / 1 -> 0 / 0xFFFF: C := bit 0, r := 0 - 0 - C *)
             emit st (Alu { f = SHR; rd = r; ra = r; b = I 1; aux = 0 });
             emit st (Alu { f = SUBC; rd = r; ra = r; b = R r; aux = 0 }))
+          else if continuing <> None then
+            (* r4-fuzz2: a transfer that continues the grid carries the
+               level on (proto.mli Grid): the one the transfer before kept *)
+            emit st (Ld { rd = r; off = nrzi_word st port })
           else (* /r3-de *)
           emit st (Ldi { rd = r; imm = (if line.idle = Low then 0 else 0xFFFF) });
           Some r)
@@ -6505,7 +6555,7 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
           (* next to the RX item (rx_item), as long as an op's distance
              (8 cycles at 1 slot): the item must follow by its end *)
           let u = port_tick st port in
-          fr.seg0 <- (8 + u - 1) / u
+          fr.seg0 <- (Rm.resync_seg + u - 1) / u
       | _ -> ());
       (* /r3-de *)
       (* a send's start: a delay (ADDT, AT) so the port starts once the
@@ -6797,7 +6847,8 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
           de_cur := None
       | None -> ());
       (* /lx-clock *)
-      (match nrzi with Some r -> release st r | None -> ()));
+      (* r4-fuzz2: the level kept for a transfer that continues the grid *)
+      (match nrzi with Some r -> emit st (St { rd = r; off = nrzi_word st port }); release st r | None -> ()));
   st.cur <- None;
   (* r4-h3e2: a send's frame may still run (open_tx) *)
   (if not recv then match Hashtbl.find_opt st.pins (line_pin line ~recv:false).pin_id with Some p when p >= 0 -> open_tx := p :: List.filter (( <> ) p) !open_tx | _ -> ());
@@ -7287,7 +7338,7 @@ let rec steps st (l : node list) =
      receive l ..): the receive's port is configured before the wait (its
      pin is an input: nothing else uses the port), so its first item is
      the first op after the wait; Barrel_time times it from the edge *)
-  | (Wait (c, None, None, []) as w) :: (Receive (line, None, its) as rx) :: tail when Rm.wake_budget c line its <> None ->
+  | (Wait (c, _, None, _) as w) :: (Receive (line, None, its) as rx) :: tail when Rm.wake_budget c line its <> None ->
       let port = port_of st line ~recv:true in
       let conf, _ = line_conf st line ~recv:true ~chars:false ~readback:false in
       stop_rx st port;
@@ -7708,6 +7759,9 @@ and step1 st ?(anchor = None) (n : node) =
                 ignore p;
                 Some (x.x_port, min n hold_release_lag)
             | _ -> None)
+        (* r4-fuzz2: on a line we clock too (the send's release: its data
+           port's idle, the clock's last edge with it) *)
+        | Some (_, x), Cycles n when (not x.x_recv) && x.x_mode = Tours && x.x_port >= 0 -> Some (x.x_port, min n hold_release_lag)
         | _ -> None
       in
       let t0 = t in
@@ -8412,7 +8466,7 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
       List.iteri (fun i (q : pin) -> if not (Hashtbl.mem pins q.pin_id) then Hashtbl.replace pins q.pin_id (phys_index ph + i)) (T.members p))
     inst.pins;
   let st =
-    { c = C.create (); inst; homes; promoted = regs; page = 0; free = List.filter (fun r -> not (List.mem r regs)) [ 0; 1; 2; 3; 4; 5; 6; 7 ]; in_use = []; pins; ports = []; used = []; pconf = []; rx_open = []; rxq = [];
+    { c = C.create (); inst; homes; promoted = regs; page = 0; nrzi_words = []; free = List.filter (fun r -> not (List.mem r regs)) [ 0; 1; 2; 3; 4; 5; 6; 7 ]; in_use = []; pins; ports = []; used = []; pconf = []; rx_open = []; rxq = [];
       clocks = []; cn = Cond_net.create (); chans = []; polys = []; ons = 0; max_ons = 0; tables = 0; table_data = []; acc = []; pend = []; jedges = []; cur = None; last_line = None; xfers = []; softs = [];
       pending_subs = []; issues = []; states = []; machine_ports = []; fails = 0; cat = "state machines"; attr = []; elses = []; kept_elses = [] (* r4-chip2 *); in_sub = false; timed_ops = []; split = None; drain = None; pack_flush = None; pack = None; pinned = []; pin_setup = []; held = None; keep_held = false; skip_loops = []; armed = []; leads = [] (* r3-a *); boot = []; co_pins = []; pneeds = [];
       unpaired = Protodsl.Barrel_model.unpaired_channels inst.process; drain_ins = [];

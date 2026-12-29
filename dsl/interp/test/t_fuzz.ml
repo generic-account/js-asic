@@ -87,6 +87,31 @@ module P = struct
   (* D10: a timeout and two sources (refused by the checker) *)
   let%transaction chan_or_pin = [ wait (has_data inq |: is a high) ~timeout:(cycles 100); push log (of_int ~width:16 1) ]
   let%process chan_or_pinner = [ chan_or_pin ]
+
+  (* r4-fuzz2 (s1_99): two sends on an Nrzi line, the second goes on with
+     the grid (and its level) *)
+  let%var g1 = bits 1
+  let%transaction nrzi_grid = [ send n20 [ field g1 ]; send n20 [ field d4 ] ]
+  let%process nrzi_gridder = [ nrzi_grid ]
+
+  (* r4-fuzz2 (s1_64): a stuffed byte on an Nrzi line *)
+  let%transaction nrzi_stuffed = [ send n20 [ stuffed ~after:4 [ field r8 ] ] ]
+  let%process nrzi_stuffer = [ nrzi_stuffed ]
+
+  (* r4-fuzz2 (s1_108): a receive, then a long send on another port *)
+  let l240 = line ~tx:o ~bit_order:Lsb_first (Timing.period (cycles 240))
+  let%transaction rx_then_send = [ receive r20 [ field r8 ]; push log (zero 8 @: r8); send l240 [ reserved (zero 8) ] ]
+  let%process rx_sender = [ rx_then_send ]
+
+  (* r4-fuzz2 (s1_173): a hold after a send on a line we clock *)
+  let%pin k = output
+  let c20 = line ~tx:o ~bit_order:Lsb_first (Timing.clocked ~sample:Rise k ~t_low:(cycles 10) ~t_high:(cycles 10))
+  let%transaction clocked_hold = [ send c20 [ field r8 ]; hold (cycles 154); send c20 [ field r8 ] ]
+  let%process clocked_holder = [ clocked_hold ]
+
+  (* r4-fuzz2: a FIFO only tested (has_data), which the host fills *)
+  let%transaction has_data_only = [ wait (has_data inq) ~timeout:(cycles 20) ~else_:[ push log (of_int ~width:16 2) ]; push log (of_int ~width:16 1) ]
+  let%process has_dater = [ has_data_only ]
 end
 
 (* an SPI controller, mode 0, SCK period 20: three bytes out *)
@@ -233,6 +258,70 @@ let tt_spi () =
   check_eq "controller done" show_status I.Done (I.status ca "ctl20");
   check_eq "writes" show_hexes [ 0x05ab; 0x05cd ] (drain cb spi "writes")
 
+(* r4-fuzz2 (s1_99): g1 = d4 = 0, 5 zeros: a toggle each bit from 1, the
+   release (high) at 101. The second send went on from the idle level
+   (each transfer's setup loaded it), its first bit without a toggle *)
+let fz_nrzi_grid () =
+  print_endline "fuzz s1_99: Nrzi, a 1-bit send then a 4-bit send (one grid)";
+  one_tx "ngrid" P.nrzi_gridder "nrzi_grid" ~setup:(fun w -> w "d4" (bits 4 0)) 300 [ (1, false); (21, true); (41, false); (61, true); (81, false); (101, true) ]
+
+(* r4-fuzz2 (s1_64): r8 = 0, stuffed after 4 equal bits (the complement):
+   0000 1 0000 NRZI-coded from idle high, the stuffed 1 no toggle; it
+   ends high, the idle. The RTL sent the last bits (the accumulator's
+   partial word) uncoded, and the subroutine's temps took the level's,
+   the data's and the run's registers *)
+let fz_nrzi_stuffed () =
+  print_endline "fuzz s1_64: a stuffed byte on an Nrzi line";
+  one_tx "nstuff" P.nrzi_stuffer "nrzi_stuffed" 400 [ (1, false); (21, true); (41, false); (61, true); (101, false); (121, true); (141, false); (161, true) ]
+
+(* r4-fuzz2 (s1_108): 8 bits read from the idle line (high), then 8 zeros
+   at 240 from 154 (the last read at 150, the push a cycle), released at
+   2074; no fault. The
+   receive's repeating RX word went on during the send and overran *)
+let fz_rx_stop () =
+  print_endline "fuzz s1_108: a receive, then a long send on another port";
+  let pa = barrel_program "rxstop" [ place P.rx_sender P.[ o => uo 0; i => ui 0 ] ] in
+  let bn = bench [ pa ] [ ("o", [ (0, uo 0) ]); ("i", [ (0, ui 0) ]) ] in
+  drive bn "i" (fun _ -> Some { I.value = true; enable = true });
+  let c = chip bn 0 in
+  let inst = (List.hd pa.instances).i_name in
+  I.start c inst "rx_then_send";
+  run bn 2400;
+  check_eq "rxstop: done" show_status I.Done (I.status c inst);
+  check_eq "rxstop: pushed" show_hexes [ 0xff ] (drain c inst "log");
+  check_eq "rxstop: o edges" show_edges [ (154, false); (2074, true) ] (edges bn "o")
+
+(* r4-fuzz2 (s1_173): our clock, 20 a bit: r8 = 0 from 1, released at 161;
+   the hold of 154 from the release, the next frame from 315 (the RTL's
+   hold ran from the send's OUT: 193) *)
+let fz_clocked_hold () =
+  print_endline "fuzz s1_173: a hold of 154 after a send on a line we clock";
+  let pa = barrel_program "ckhold" [ place P.clocked_holder P.[ o => uo 0; k => uo 2 ] ] in
+  let bn = bench [ pa ] [ ("o", [ (0, uo 0) ]); ("k", [ (0, uo 2) ]) ] in
+  let c = chip bn 0 in
+  let inst = (List.hd pa.instances).i_name in
+  I.start c inst "clocked_hold";
+  run bn 700;
+  check_eq "ckhold: done" show_status I.Done (I.status c inst);
+  check_eq "ckhold: o edges" show_edges [ (1, false); (161, true); (315, false); (475, true) ] (edges bn "o")
+
+(* r4-fuzz2: the host pushes into a FIFO the code only tests (the
+   interpreter made it at its first pop or push: none, so the host's push
+   failed, "no FIFO") *)
+let fz_has_data () =
+  print_endline "fuzz: a FIFO only tested (has_data), filled by the host";
+  let pa = barrel_program "hasdata" [ place P.has_dater [] ] in
+  let bn = bench [ pa ] [] in
+  let c = chip bn 0 in
+  let inst = (List.hd pa.instances).i_name in
+  check "pushed" (I.push c inst "inq" (bits 16 7));
+  I.start c inst "has_data_only";
+  run bn 100;
+  check_eq "hasdata: done" show_status I.Done (I.status c inst);
+  check_eq "hasdata: log" show_ints [ 1 ] (drain c inst "log")
+
 let tests =
   [ ("flag_fuzz_hold", fz_hold); ("fuzz_rx1", fz_rx1); ("fuzz_chars_msb", fz_chars_msb); ("fuzz_chars_nrzi", fz_chars_nrzi); ("fuzz_bits_msb", fz_bits_msb);
-    ("fuzz_nrzi_bits", fz_nrzi_bits); ("fuzz_crc_const", fz_crc_const); ("fuzz_neg_edge", fz_neg_edge); ("tt_spi", tt_spi) ]
+    ("fuzz_nrzi_bits", fz_nrzi_bits); ("fuzz_crc_const", fz_crc_const); ("fuzz_neg_edge", fz_neg_edge); ("tt_spi", tt_spi);
+    ("fuzz_nrzi_grid", fz_nrzi_grid); ("fuzz_nrzi_stuffed", fz_nrzi_stuffed); ("fuzz_rx_stop", fz_rx_stop); ("flag_fuzz_clocked_hold", fz_clocked_hold);
+    ("fuzz_has_data", fz_has_data) ]
