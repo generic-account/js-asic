@@ -435,6 +435,13 @@ let create (i : _ I.t) : _ O.t =
   let module D1 = Data1p.Make (struct let aw = 10 let dw = 16 end) in
   let d1_in = if one_port then Some (D1.I.map D1.I.port_widths ~f:wire) else None in
   let d1 = Option.map d1_in ~f:D1.create in
+  (* names for the chip-level checks of the 1P contract (hw/test_pkg:
+     no host write replaces a pending one; the host's SRAM read is a hit
+     when its SPI bit 7 is sampled) *)
+  Option.iter (Option.both d1 d1_in) ~f:(fun ((d : _ D1.O.t), (di : _ D1.I.t)) ->
+    List.iter
+      [ d.hit, "d1_hit"; d.pend, "d1_pend"; d.service, "d1_service"; di.h_wr, "d1_h_wr" ]
+      ~f:(fun (x, n) -> ignore (x -- n : Signal.t)));
   let hw_ch = if one_port then Some (r ~enable:bus_push bus_ch) else None in
   let h_push, h_ch =
     match d1, hw_ch with
@@ -659,6 +666,7 @@ let create (i : _ I.t) : _ O.t =
   Barrel.I.iter2 b_wire bi ~f:(fun w s -> if not (phys_equal w s) then w <== s);
   (* host read back *)
   let sram_d = r (data_r |: win_r) in
+  if one_port then ignore (sram_d -- "d1_sram_rd" : Signal.t);
   let odd_d = r odd in
   (* the cond unit's stamp / counter byte: held while the barrel reads *)
   let c_byte = r ~enable:~:(bo.c_rd) (mux2 odd (select cu.rdata 15 8) (select cu.rdata 7 0)) in
