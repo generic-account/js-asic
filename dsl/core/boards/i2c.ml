@@ -76,22 +76,27 @@ let node () =
       (* after the fall at t: the release is on the pad at t + t_low, read
          from 3 cycles later (pad, synchroniser): wait to then, then for SCL
          read high (stretched while the bus holds it low) *)
-      let released =
-        [ Set (t, Op (Add, R t, K (t_low + 3))); Wait ([], Some (At_t t, None)); Wait ([ (Level scl_high, None) ], Some (Within stretch_max, Some "c:stretch")) ]
+      let released ?(low = t_low) () =
+        [ Set (t, Op (Add, R t, K (low + 3))); Wait ([], Some (At_t t, None)); Wait ([ (Level scl_high, None) ], Some (Within stretch_max, Some "c:stretch")) ]
       in
+      (* t := the rise: the release's own read cycle when SCL rose then (a
+         window's worth: the stamp is a few cycles later), else the stamp
+         (stretched) *)
+      let rise = [ Stamp sv; If (Op (Geu, Op (Sub, R sv, R t), K 20), [ Set (t, R sv) ], []) ] in
       let scl_cycle =
         [ Put (scl, Seg { level = `Low; len = K t_low }, Some t); Put (scl, Seg { level = `Released; len = K 0 }, None) ]
-        @ released
+        @ released ()
         (* the next fall t_high after the rise: after the release's own
            read cycle (t) when SCL rose then (a window's worth: the stamp is
            the target's cycle, a few later), else after the stamp (stretched) *)
-        @ [ Stamp sv; If (Op (Ltu, Op (Sub, R sv, R t), K 20), [ Set (t, Op (Add, R t, K t_high)) ], [ Set (t, Op (Add, R sv, K t_high)) ]) ]
+        @ rise @ [ Set (t, Op (Add, R t, K t_high)) ]
       in
-      (* START (or Sr), SCL high: SDA low now + 30 (the At's margin: TIME to AT at 2 slots), SCL's fall t_hd_sta + 3 later
-         (the first level on the pad, as the SDA's); the first word queued
-         behind the low segment starts t_hd_dat after that fall *)
+      (* START (or Sr), SCL high: SDA low from idle (now + 3), SCL's fall
+         t_hd_sta after it (from the stamp: at least that), the first word
+         queued behind the low segment (t_hd_sta + 3 + t_hd_dat) starts
+         about t_hd_dat after that fall *)
       let start_condition =
-        [ Stamp t; Set (t, Op (Add, R t, K 30)); Put (sda, Seg { level = `Low; len = K (t_hd_sta + 3 + t_hd_dat) }, Some t); Set (t, Op (Add, R t, K (t_hd_sta + 3))) ]
+        [ Put (sda, Seg { level = `Low; len = K (t_hd_sta + 3 + t_hd_dat) }, None); Stamp t; Set (t, Op (Add, R t, K (t_hd_sta + 3 + 3))) ]
       in
       (* the code: straight-line pieces and loop blocks, in order *)
       let blocks = ref [] and cur = ref [] and cur_name = ref "c:go" in
@@ -126,11 +131,11 @@ let node () =
         emit [ Get (sda, nack, 1); If (R nack, [ Goto "c:nack" ], []) ]
       in
       (* STOP, after a slot's rise: SDA low t_hd_dat after the fall (queued
-         behind the slot's word), SCL released t_low after it, t_su_sto,
+         behind the slot's word), SCL released t_low after that, t_su_sto,
          SDA released; it must read high within t_rise *)
       let stop =
-        [ Put (sda, Seg { level = `Low; len = K 0 }, None); Put (scl, Seg { level = `Low; len = K t_low }, Some t); Put (scl, Seg { level = `Released; len = K 0 }, None) ]
-        @ released
+        [ Put (sda, Seg { level = `Low; len = K 0 }, None); Put (scl, Seg { level = `Low; len = K (t_hd_dat + 1 + t_low) }, Some t); Put (scl, Seg { level = `Released; len = K 0 }, None) ]
+        @ released ~low:(t_hd_dat + 1 + t_low) ()
         @ [ delay t_su_sto; Put (sda, Seg { level = `Released; len = K 0 }, None); Wait ([ (Level sda_high, None) ], Some (Within t_rise, Some "c:lost")) ]
       in
       emit [ Wait ([ (Level free, None) ], Some (Within (ms 1), Some "c:busy")) ];
@@ -140,12 +145,16 @@ let node () =
       emit [ Set (reg, R register) ];
       byte_arb (R reg) ~lost:"c:reg_lost";
       (* Sr: SCL's fall, low t_low (SDA released after the ACK), released,
-         t_su_sta (the START's 30 cycles' margin counted in); SDA must
-         still be high *)
-      emit [ Put (scl, Seg { level = `Low; len = K t_low }, Some t); Put (scl, Seg { level = `Released; len = K 0 }, None) ];
-      emit released;
-      emit [ delay (t_su_sta - 27); If (Op (Eq, Pin sda, K 0), [ End (Some arb_lost) ], []) ];
-      emit start_condition;
+         t_su_sta; SDA must still be high (read half way) *)
+      let sr_low = t_hd_dat + 1 + t_low in
+      emit [ Put (scl, Seg { level = `Low; len = K sr_low }, Some t); Put (scl, Seg { level = `Released; len = K 0 }, None) ];
+      emit (released ~low:sr_low () @ rise);
+      (* from the rise, all At-timed (no op latency): SDA read high at
+         t + 8, SDA's fall at t + 39 (t_su_sta), SCL's fall t_hd_sta after it *)
+      emit
+        [ Set (t, Op (Add, R t, K 8)); Wait ([], Some (At_t t, None)); If (Op (Eq, Pin sda, K 0), [ End (Some arb_lost) ], []);
+          Set (t, Op (Add, R t, K 31)); Put (sda, Seg { level = `Low; len = K (t_hd_sta + 3 + t_hd_dat) }, Some t);
+          Set (t, Op (Add, R t, K (t_hd_sta + 3))) ];
       byte_arb (Op (Or, Op (Shl, R addr, K 1), K 1)) ~lost:"c:addr_lost";
       emit [ Put (sda, Word { v = K 0; n = K 8; drive = false; read = true; check = `No; rep = false; last = true; raw = false }, None) ];
       clk 8;

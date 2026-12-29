@@ -22,7 +22,9 @@
    - Crc r s e n: CRC (n > 8, lsb: two steps, low byte then high).
    - If / Goto: B / BxxI / JMP.
    - Config p c: PCFGI mode, a, b (PCFG from a register for a run-time
-     rate), the extended registers (clock out, rnet, code table).
+     rate), the extended registers (clock out, rnet, code table); a
+     load-time Config (Core.Load) also gives the image's boot its idle
+     bits, any other one ends with a DRV of its idle level (config, below).
    - Put p item t: [SETT t; AT p]; OUT (a Word, a Seg with a length) or
      DRV (a Seg of length 0).
    - Get p r n: IN (msb aligned if the coder is MSB first).
