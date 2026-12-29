@@ -216,6 +216,18 @@ For a protocol P on the barrel chip:
    to those bits.
 5. Timing: every slot and step meets its deadline (barrel_check).
    Without this, a slot may be late, and 3b's premise fails.
+6. Gates: the chip's gate netlist is the RTL (`make eqy`,
+   verif/eqy/README.md): eqy per block (sched, bchan, the four tports,
+   barrel, bchip_noports) and for the chip top, against a LibreLane-style
+   synthesis on CMOS5L cells, flops cut and matched (by name, then by
+   simulation), every partition proved (top: 62/62 partitions, 24 454
+   obligations, 3 712 / 3 652 flops); the pad synchronisers checked; a
+   one-gate mutant caught. Not covered: the FSM re-encoding step (yosys
+   `fsm`, its check has no teeth yet), latch and SRAM macro behaviour
+   (cut at their pins), timing, a real LibreLane netlist (`NETLIST=`;
+   only a stand-in was checked). Run on the RTL of dsl-v4 13bd8af (before
+   layer 1's decoder fixes and r4-single's variant-C-only barrel): rerun
+   `make eqy` on the merged RTL.
 
 Therefore every behaviour of the chip on such a line satisfies P's
 monitor. The interfaces each pair of layers shares, and the check behind
@@ -227,6 +239,7 @@ each:
 | 2↔3a | Irsem, one implementation; TV and spec both call it | by construction |
 | 3a↔3b | the bit slot: one per port shift, rx = the sample, oe/tx = the drive | line lemmas state it in these terms |
 | 2↔timing | ISA program and certificate addresses | xcheck (barrel_check vs compiler bound) |
+| 1↔gates | the RTL Verilog (gen.exe, barrel_blocks.exe) | eqy (make eqy) |
 
 ## Assumptions (all of them; each is a place a proof can be wrong)
 
@@ -328,46 +341,49 @@ Layer 3a (frames): all five subjects PROVED with their teeth checks
 (i2c's register byte is an `arbitration` now, so old bug 4's claim
 holds); the advisory false-start claim is still refuted.
 
-Layer 1 (`make formal-isa`, variant C, SBY k-induction depth 6, smtbmc
-bitwuzla; GCE c2d-standard-16, 8 tasks per machine): every class
-PROVED (unbounded), 86 tasks, 5017 s of task time, the longest
-337 s. `_r` / `_i`: the ALU op's register / immediate form. UNDEF: every
-undefined opcode (FAIL #255); NOP: the zero word. With yices the ALU
-classes and CRC did not finish in 6000 s (boolector also proves them, 30-400 s).
+Layer 1 (`make formal-isa`, barrel variant C, SBY k-induction depth 6,
+smtbmc bitwuzla; GCE c2d-standard-16, 8 tasks per machine; r4-hwformal
+on dsl-v4 2a9b746): every class PROVED (unbounded), 86 tasks,
+4600 s of task time, the longest 259 s. `_r` / `_i`: the ALU op's
+register / immediate form; UNDEF: every undefined opcode (FAIL #255);
+NOP: the zero word. With yices the ALU classes and CRC did not finish in
+6000 s (boolector also proves them, 30-400 s).
 
 | class | result | time | class | result | time | class | result | time |
 |---|---|---|---|---|---|---|---|---|
-| infra | PROVED | 21 s | ADD_r | PROVED | 233 s | ADD_i | PROVED | 80 s |
-| ADDC_r | PROVED | 284 s | ADDC_i | PROVED | 93 s | SUB_r | PROVED | 296 s |
-| SUB_i | PROVED | 92 s | SUBC_r | PROVED | 311 s | SUBC_i | PROVED | 87 s |
-| AND_r | PROVED | 148 s | AND_i | PROVED | 36 s | OR_r | PROVED | 129 s |
-| OR_i | PROVED | 40 s | XOR_r | PROVED | 337 s | XOR_i | PROVED | 41 s |
-| ANDN_r | PROVED | 144 s | ANDN_i | PROVED | 39 s | SHL_r | PROVED | 65 s |
-| SHL_i | PROVED | 61 s | SHR_r | PROVED | 69 s | SHR_i | PROVED | 67 s |
-| SAR_r | PROVED | 63 s | SAR_i | PROVED | 57 s | CMP_r | PROVED | 57 s |
-| CMP_i | PROVED | 27 s | CMPC_r | PROVED | 75 s | CMPC_i | PROVED | 37 s |
-| TST_r | PROVED | 31 s | TST_i | PROVED | 25 s | MOV_r | PROVED | 38 s |
-| MOV_i | PROVED | 39 s | SEL_r | PROVED | 54 s | SEL_i | PROVED | 44 s |
-| SET_r | PROVED | 25 s | SET_i | PROVED | 24 s | EXT_r | PROVED | 67 s |
-| EXT_i | PROVED | 68 s | INS_r | PROVED | 109 s | INS_i | PROVED | 112 s |
-| BREV_r | PROVED | 76 s | BREV_i | PROVED | 63 s | PAR_r | PROVED | 27 s |
-| PAR_i | PROVED | 29 s | LDI | PROVED | 26 s | CRC | PROVED | 88 s |
-| LD | PROVED | 26 s | ST | PROVED | 25 s | LDX | PROVED | 26 s |
-| STX | PROVED | 27 s | PUSH | PROVED | 27 s | POP | PROVED | 24 s |
-| CHK | PROVED | 25 s | OUT | PROVED | 35 s | AT | PROVED | 28 s |
-| DRV | PROVED | 24 s | IN | PROVED | 46 s | CIN | PROVED | 28 s |
-| PCFG | PROVED | 25 s | PCFGI | PROVED | 24 s | PCFG_C | PROVED | 23 s |
-| PSTAT | PROVED | 26 s | PSTAT_C | PROVED | 26 s | PABORT | PROVED | 26 s |
-| PABORT_C | PROVED | 26 s | OUTC | PROVED | 26 s | INC | PROVED | 24 s |
-| TIME | PROVED | 24 s | SETT | PROVED | 30 s | ADDT | PROVED | 32 s |
-| RDP | PROVED | 26 s | EVT | PROVED | 25 s | B | PROVED | 25 s |
-| BEQI | PROVED | 25 s | BNEI | PROVED | 28 s | BLTUI | PROVED | 25 s |
-| DBNZ | PROVED | 36 s | JMP | PROVED | 25 s | CALL | PROVED | 26 s |
-| RET | PROVED | 24 s | DONE | PROVED | 25 s | FAIL | PROVED | 23 s |
-| WAIT | PROVED | 25 s | ON | PROVED | 23 s | OFF | PROVED | 23 s |
-| NOP | PROVED | 23 s | UNDEF | PROVED | 23 s |  | |  |
+| infra | PROVED | 21 s | ADD_r | PROVED | 259 s | ADD_i | PROVED | 68 s |
+| ADDC_r | PROVED | 248 s | ADDC_i | PROVED | 85 s | SUB_r | PROVED | 217 s |
+| SUB_i | PROVED | 92 s | SUBC_r | PROVED | 137 s | SUBC_i | PROVED | 96 s |
+| AND_r | PROVED | 119 s | AND_i | PROVED | 46 s | OR_r | PROVED | 134 s |
+| OR_i | PROVED | 42 s | XOR_r | PROVED | 171 s | XOR_i | PROVED | 44 s |
+| ANDN_r | PROVED | 162 s | ANDN_i | PROVED | 43 s | SHL_r | PROVED | 90 s |
+| SHL_i | PROVED | 65 s | SHR_r | PROVED | 84 s | SHR_i | PROVED | 71 s |
+| SAR_r | PROVED | 75 s | SAR_i | PROVED | 61 s | CMP_r | PROVED | 59 s |
+| CMP_i | PROVED | 30 s | CMPC_r | PROVED | 57 s | CMPC_i | PROVED | 38 s |
+| TST_r | PROVED | 34 s | TST_i | PROVED | 26 s | MOV_r | PROVED | 40 s |
+| MOV_i | PROVED | 42 s | SEL_r | PROVED | 53 s | SEL_i | PROVED | 37 s |
+| SET_r | PROVED | 24 s | SET_i | PROVED | 25 s | EXT_r | PROVED | 61 s |
+| EXT_i | PROVED | 58 s | INS_r | PROVED | 119 s | INS_i | PROVED | 121 s |
+| BREV_r | PROVED | 64 s | BREV_i | PROVED | 64 s | PAR_r | PROVED | 28 s |
+| PAR_i | PROVED | 25 s | LDI | PROVED | 24 s | CRC | PROVED | 84 s |
+| LD | PROVED | 25 s | ST | PROVED | 26 s | LDX | PROVED | 28 s |
+| STX | PROVED | 29 s | PUSH | PROVED | 24 s | POP | PROVED | 25 s |
+| CHK | PROVED | 25 s | OUT | PROVED | 33 s | AT | PROVED | 24 s |
+| DRV | PROVED | 24 s | IN | PROVED | 48 s | CIN | PROVED | 24 s |
+| PCFG | PROVED | 26 s | PCFGI | PROVED | 27 s | PCFG_C | PROVED | 25 s |
+| PSTAT | PROVED | 27 s | PSTAT_C | PROVED | 22 s | PABORT | PROVED | 25 s |
+| PABORT_C | PROVED | 25 s | OUTC | PROVED | 25 s | INC | PROVED | 25 s |
+| TIME | PROVED | 24 s | SETT | PROVED | 27 s | ADDT | PROVED | 29 s |
+| RDP | PROVED | 23 s | EVT | PROVED | 24 s | B | PROVED | 25 s |
+| BEQI | PROVED | 25 s | BNEI | PROVED | 23 s | BLTUI | PROVED | 25 s |
+| DBNZ | PROVED | 31 s | JMP | PROVED | 23 s | CALL | PROVED | 23 s |
+| RET | PROVED | 23 s | DONE | PROVED | 24 s | FAIL | PROVED | 24 s |
+| WAIT | PROVED | 25 s | ON | PROVED | 23 s | OFF | PROVED | 25 s |
+| NOP | PROVED | 25 s | UNDEF | PROVED | 24 s |  | |  |
 
-Non-vacuity: COVER_LINE
+Non-vacuity: each class's cover task c_<class> (depth 18) REACHED its X+2
+check from reset, all 85 in step 13 (reset, the host's start of T, F, D,
+X, W, X+2), 64 s at most.
 
 ### Bugs found
 
