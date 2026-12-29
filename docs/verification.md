@@ -251,7 +251,8 @@ arbitration.
 For a protocol P on the barrel chip:
 
 1. Layer 1: the barrel runs each ISA A instruction as Bisa_step says
-   (make formal-isa, all classes proved, variant C), with Bisa_sem's
+   (make formal-isa, all classes proved, variant C; packages default,
+   B and C: make formal-isa PKG=X), with Bisa_sem's
    data semantics, the same functor TV (isa_sem.ml) and barrel_check
    instantiate. The port/channel side of Bisa_step and TV's isa_exec.ml
    are two readings of bisa.ml sections 1-3 (not one definition yet).
@@ -509,6 +510,28 @@ NOP: the zero word. With yices the ALU classes and CRC did not finish in
 Non-vacuity: each class's cover task c_<class> (depth 18) REACHED its X+2
 check from reset, all 85 in step 13 (reset, the host's start of T, F, D,
 X, W, X+2), 64 s at most.
+
+Round 4, r4-hwproof (dsl-v4 f894300 + r4-hwproof; same engine and depth;
+GCE c2d-standard-16 x3, 10 tasks per machine): `make formal-isa` and
+`make formal-isa PKG=C` / `PKG=B` (CHIP_PKG: the package's threads,
+ports and ~on entries; Bisa_step's port space is the package's ports, a
+port op on another port is not encodable; T is one of the package's
+threads). Every class PROVED (unbounded) and every cover REACHED (step
+13), in all three packages:
+
+| package | prove tasks | PROVED | longest | covers REACHED | longest |
+|---|---|---|---|---|---|
+| default (8 threads, 20 ports, 4 ~on) | 86 | 86 | 321 s (SUB_r) | 85 | 83 s |
+| C (4 threads, 6 ports, 2 ~on) | 86 | 86 | 131 s (ADDC_r) | 85 | 63 s |
+| B (6 threads, 6 ports, 2 ~on) | 86 | 86 | 254 s (ADD_r) | 85 | 57 s |
+
+AT was UNKNOWN before (induction fails at depth 6 and 10, basecase
+clean). No invariant was missing: Bisa_step still had AT's pre-Bisa-5
+guard (late iff d = T - w - 3 <= 0, so T - w = 4 exact), while bisa.ml
+section 2 (Bisa 5) and the RTL make T - w = 4 (d = 1) late too. The
+counterexample needs T set 4 cycles ahead of the AT's W, deeper than the
+basecase's 6 steps from reset, so only induction saw it. Bisa_step now
+reads the ISA text (late iff d <= 1); AT PROVED in 19-32 s.
 
 ### Bugs found
 

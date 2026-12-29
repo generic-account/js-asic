@@ -18,6 +18,7 @@ make eqy                                  # blocks + top + pad sync + FSM check
 make eqy MUTANT=1                         # + the one-gate mutant (must be caught)
 make eqy NETLIST=runs/X/final/pnl/tt_um_generic_account_js_asic.pnl.v
 make eqy EQY_BLOCKS=none                  # top only
+make eqy PKG=C NETLIST=<the PKG=C GDS run's final/pnl/*.pnl.v>  # a package's chip (CHIP_PKG)
 verif/eqy/run.sh RTL.v TOP NETLIST|- OUT  # one design
 ```
 
@@ -62,6 +63,23 @@ for each design are in `_eqy/<design>/`: `corr.txt`, `eqy.log`, `result.txt`.
    This is the standard register-correspondence induction: if the reset
    values match and every output and next state matches, the two designs
    are equivalent from reset.
+   **FSM states.** The cut leaves each one-hot FSM's state bits free, so
+   the proof also sees codes no state reaches (two bits set; none set
+   where yosys kept a bit per state). Synthesis may decode those codes
+   differently from gold (it did, on the package C / B LibreLane
+   netlists: 3 / 1 signature mismatches, 2 / 2 partitions not equivalent,
+   every counterexample an illegal code of `_7052` / `_7049`). So
+   `corr.py` strengthens the induction: for each FSM gold re-encoded
+   one-hot (`gold.fsm`), every use of its Q bits, on both sides, reads
+   them sanitised (the bits if they are a legal code, else the reset
+   code), and an extra output `fsm_inv_<k>` must be 1: gold's D bits of
+   the FSM are a legal code (the gate side is constant 1). The reset code
+   is legal (checked). Legal: exactly one bit, or at most one when yosys
+   dropped a state's bit (states = bits + 1). The FSM invariant is then
+   inductive and proven, and on states that satisfy it the sanitised
+   designs are the designs. `corr.txt` lists each FSM. A signature
+   mismatch is only reported now (it is a pairing hint contradicted on
+   such a code); unmatched flops still fail the run.
 5. **eqy.** Ports are matched by name. `groups.py` deals the outputs into
    partitions of about 400 output bits each. Each partition is
    combinational, so `sat` at depth 1 is a complete proof. The result counts
