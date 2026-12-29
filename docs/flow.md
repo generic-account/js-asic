@@ -128,14 +128,18 @@ After that, host calls work through the data SRAM:
 - `Fault (t, what)`: a late port (tport underrun or overrun), a load
   error.
 
-The comparator takes the interpreter as the reference.
+The comparator takes the interpreter as the reference (in the e2e the
+closed-loop one, section 3).
 - Pins: per pin, the same sequence of states. An interval inside a
   frame (shorter than 3 bit times) must match within max(2, bit/8)
   cycles. A gap between frames may differ. The first change must come
   within the start tolerance (max(64, 3 bit times)) of the reference's,
   both counted from the board's ready cycle; a change the RTL makes
   before it (a fast thread on a board whose other thread is slower)
-  counts at cycle 0.
+  counts at cycle 0. The first change on an instance's pins after a
+  later host start (after cycle 0) must come within [-edge, bound] of
+  the reference's: the chip's start latency past the reference's, with
+  the bound from the ready-cycle model (section 3).
 - Host calls: per call, the same values in the same order (push, pop,
   write, read, start, stop), plus each instance's final status.
 - Faults: any fault fails.
@@ -150,8 +154,41 @@ two sides: the interpreter itself, and one RTL chip per bench chip
 `Protointerp.Interp` replaced.
 
 - The interpreter answers every call and drives the bench. The RTL
-  therefore sees the reference world (open loop), and the peers on other
-  pins are the interpreter's.
+  therefore sees the bench interpreter's world (open loop), and the
+  peers on other pins are that interpreter's.
+- The reference is closed-loop (r4-e2e-start): a second interpreter per
+  RTL chip, stepped with the RTL cycle for cycle from its cycle 0 on the
+  levels the RTL gets, and given each host call (start, stop, write,
+  push, pop, read, status) at the cycle the RTL's host completed it (its
+  last SPI frame's end: the chip has taken it). The RTL's SPI latency is
+  then no timing difference; the pins, host values and final statuses
+  are compared against this reference. The chip's own start latency is
+  still checked: after a later start, the first change on each of the
+  instance's pins must be within [-edge, bound] of the reference's,
+  bound = `Barrel_image.ready_cycles` from the entry (no pre-run after
+  go) at the worst slot phase, plus 4 cycles (the host block's PC
+  write). Each chip's line reports, per instance, the later starts and
+  the largest excess over the bound ("later-start latency: inst N
+  starts excess max x/bound"). The RTL's host waits, as a host does,
+  until a thread is not running before it starts it or writes its
+  params after go (the bench made the call with its interpreter's
+  instance idle); the reference does the same. A pop the RTL made is
+  the reference's next value within the pop slack; a pop the RTL gave
+  up takes the reference's value if it has one then (so the RTL lacks
+  it). Where the bench's interpreter and the closed-loop reference
+  differ in host values, the line says "open-loop ref differs": the
+  bench's stimulus was timed for the open-loop interpreter, not for the
+  RTL (mdio's PHY answers the bench interpreter's MDC). The comparator's
+  old rule for this (an interval across any later host start was a gap)
+  is gone. At the end both run one pop slack of cycles more, and the
+  reference's pins are compared up to the last cycle less it; the RTL's
+  after it only against the reference's left. The cycle cap's pin cut
+  is gone too (both sides stop together); a run the cap cut before the
+  bench's end fails if the bench's interpreter's host values differ from
+  the closed-loop reference's ("the RTL cut at N ... before the bench's
+  results"): what the RTL never reached is not a pass (ir_nec at 400k;
+  modbus, modbus_errors and modbus_start_bits run 0.8-1.35M cycles and
+  have no long_tests entry, so they are cut at 400k too).
 - The RTL is loaded over SPI before the bench's first cycle. The host
   calls made before that cycle are queued behind the load and the boot:
   params, pushes, starts, then each started thread's first start
@@ -165,8 +202,8 @@ two sides: the interpreter itself, and one RTL chip per bench chip
   was in X (`ready ...`); `E2E_FIRST=0` runs the entries as started, no
   pre-run and no hold (the old timing, for comparison).
 - Later calls run on the RTL's SPI host in real time, at 4 cycles an SPI
-  clock. Their results are stamped when their last frame ends. This is
-  why the comparator checks host values in order, not by time.
+  clock. Their results are stamped when their last frame ends; the
+  closed-loop reference makes them then too.
 - At exit, the RTL host finishes its queue and both sides' final
   statuses are taken. The traces are then compared, and one line per
   chip goes to `E2E_OUT`. `E2E_TRACES=dir` keeps both traces.
@@ -428,9 +465,10 @@ SRAMs, 71.8% core use, longest path 8.69 ns.
   dshot's gap, ws2812's reset), not for holds after a drive or a wait
   (jtag, qspi, can_fd, modbus, ps2, cec, lin, dmx512 now take 8 slots,
   dshot_bidir 2, i2c_pair, ir_nec and ethernet 4) (JS_BARREL_NOW_AFTER_FRAME).
-  The comparator (Trace.compare) takes an interval across a host start
+  The comparator (Trace.compare) took an interval across a host start
   the reference makes after cycle 0 as a gap: the RTL's host makes later
-  calls in real time over SPI (jtag's scan_ir after reset: ~500 cycles).
+  calls in real time over SPI (jtag's scan_ir after reset: ~500 cycles);
+  r4-e2e-start replaced that with the closed-loop reference (section 3).
   Left: jtag and jtag_stuck run 3 cycles late between the TMS walk and
   the shift (interval 22 for 19 +- 2: steps between transfers); qspi's
   bytes have 12-16 cycles between them for 4-6 (the Bytes loop: IN,
