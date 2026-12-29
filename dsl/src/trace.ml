@@ -159,7 +159,7 @@ let bit_times (prog : Ir.program) =
           | Period { bit; _ } -> time_cycles bit
           | Clocked { t_low; t_high; _ } -> ( match (time_cycles t_low, time_cycles t_high) with Some a, Some b -> Some (a + b) | _ -> None)
           | Clocked_by { min_period; _ } -> time_cycles min_period
-          | Pulses { zero; one; _ } ->
+          | Pulses { zero; one; _ } | Symbols { zero; one; _ } ->
               let sum l = List.fold_left (fun acc (_, t) -> match (acc, time_cycles t) with Some a, Some b -> Some (a + b) | _ -> None) (Some 0) l in
               ( match (sum zero, sum one) with Some a, Some b -> Some (max a b) | _ -> None)
         in
@@ -178,6 +178,7 @@ let bit_times (prog : Ir.program) =
         | Wait (_, _, _, l) -> List.iter node l
         | Machine { states; _ } -> List.iter (fun (_, l) -> List.iter node l) states
         | Stream { else_; _ } -> Option.iter (List.iter node) else_
+        | Timed { step; else_; _ } -> node step; List.iter node else_ (* lx-timing *)
         | _ -> ()
       in
       List.iter (fun (t : Ir.transaction) -> List.iter node t.body) inst.process.transactions)
@@ -246,7 +247,20 @@ let compare ?(tol = fun _ -> default_tol) (want : t) (got : t) =
       let pins = List.sort_uniq compare (List.filter_map (function Pin { pin; _ } -> Some pin | _ -> None) (we @ ge)) in
       let pin_divs =
         let starts = List.filter_map (function Host { t; op = "start"; _ } when t > 0 -> Some t | _ -> None) we in
-        List.filter_map (fun p -> compare_pin ~starts ~timed ~tol:(tol p) p (pin_events we p) (pin_events ge p)) pins
+        (* lx-timing: a reference that ends with an instance still busy (a
+           forever loop: its last status "busy") stops there; the RTL runs
+           on while its host finishes (~200 cycles): its pins after the
+           reference's last cycle are past the horizon, not compared. Only
+           then: a reference whose instances all end is compared in full *)
+        let horizon =
+          let last = Hashtbl.create 4 in
+          List.iter (function Host { op = "status"; inst; value; _ } -> Hashtbl.replace last inst value | _ -> ()) we;
+          let busy = Hashtbl.fold (fun _ v b -> b || v = "busy") last false in
+          if timed && busy then Some (List.fold_left (fun m e -> max m (stamp e)) 0 we) else None
+        in
+        let upto p evs = match horizon with Some h -> List.filter (fun (t, _) -> t <= h + (tol p).edge) evs | None -> evs in
+        (* /lx-timing *)
+        List.filter_map (fun p -> compare_pin ~starts ~timed ~tol:(tol p) p (pin_events we p) (upto p (pin_events ge p))) pins
         |> List.sort (fun a b -> compare (if a.at < 0 then max_int else a.at) (if b.at < 0 then max_int else b.at))
       in
       (* host calls *)

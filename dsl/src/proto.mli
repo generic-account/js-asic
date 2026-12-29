@@ -190,6 +190,14 @@ val output : [ `Low | `High ] pin_kind
 val open_drain : [ `Read | `Low | `Released ] pin_kind
 val inout : [ `Read | `Low | `High | `Released ] pin_kind
 
+val min_gap : time -> ([> `Read ] as 'c) pin_kind -> 'c pin_kind
+(** [let%pin a = min_gap (ns 500) input]: the other side's promise, the
+    shortest time between two edges of the pin as the engine sees them (a
+    constant; Anchors). A wait that can end on an edge of the pin ([rises],
+    [falls]) must be followed by the next wait on its edges within the
+    gap: the run between, plus the 1 cycle in which the wait acts, less
+    than it; a build error otherwise (engine costs). *)
+
 type +'can level
 
 val low : [> `Low ] level
@@ -355,6 +363,15 @@ type no_machine
       after the last change edge if the clock still has the level it
       left (at once if that has passed, or there was none), else after
       the next.
+    - [~sample:Both] (DDR): a bit per clock edge. On our clock each phase
+      is a bit (its level's [t_low] or [t_high]), from the edge that
+      starts it: tx changes [t_hold] after it, and rx is read [~read]
+      after it (default the middle of the phase); the clock rests at
+      [~idle] (default low), and fresh, the first bit is the phase at that
+      level, from at once (as with one sample edge). On their clock every
+      edge is the read of one bit and the change edge of the next; fresh,
+      the first bit changes [t_hold] after the last edge (at once if that
+      has passed, or there was none).
     - [pulses]: a bit changes as its symbol starts and is read [read]
       after; the next changes as the symbol read ends (a reader: at the
       next change to the first level, at least the shorter symbol on; a
@@ -363,7 +380,7 @@ type no_machine
     bit) are assumed; beyond them, what is read is unspecified. *)
 
 type timing
-type edge = Ir.edge = Rise | Fall
+type edge = Ir.edge = Rise | Fall | Both
 
 module Timing : sig
   val period : ?sample:time -> ?resync:time -> time -> timing
@@ -380,21 +397,42 @@ module Timing : sig
       [period ~sample:(ns 1500) ~resync:(ns 100) (us 2)]. *)
 
   val clocked :
-    sample:edge -> ?idle:[< `Low | `High ] level -> t_low:time -> t_high:time -> ?t_hold:time -> [> `Low ] pin -> timing
+    sample:edge -> ?idle:[< `Low | `High ] level -> t_low:time -> t_high:time -> ?t_hold:time -> ?read:time -> [> `Low ] pin -> timing
   (** [t_hold] defaults to 0, and is a constant, less than the first
-      phase's shortest (a run-time one's [~min]) and 2^[Limits.hold_bits]. *)
+      phase's shortest (a run-time one's [~min]; on [Both], each phase's)
+      and 2^[Limits.hold_bits]. [~read:t] (a constant): rx is read where the
+      wire is [t] after the bit's first edge reaches the pin, so the
+      engine sees it [3 + t] cycles after it issues that edge (Lines: pin
+      time); 1 to the bit's shortest length less 1 (before the sample edge:
+      a strobe-high read window). The work after a bit read so starts at
+      the later of that and the sample edge. On [Both], [t] is from the
+      phase's edge, and [3 + t] is at most the shortest phase. Not
+      [Both] on an open-drain clock. *)
 
-  val clocked_by : ?t_hold:time -> min_period:time -> sample:edge -> [> `Read ] pin -> timing
+  val clocked_by :
+    ?t_hold:time -> ?preload:bool -> ?release_at_edge:bool -> min_period:time -> sample:edge -> [> `Read ] pin -> timing
   (** [min_period], a constant: the other side's shortest period. The
       checks take each phase to be at least [min_period/2 - 1] cycles;
       tx reaches the pin [3 + t_hold] cycles after the change edge (seen
       2 late, the drive 1 more; [t_hold] a constant under
       2^[Limits.hold_bits]), which must be less than that: a build error
-      otherwise. *)
+      otherwise. [~preload:true]: a fresh send drives its first bit as it
+      starts and holds it to the first change edge, where the second bit
+      changes: no sample edge reads the first (PS/2: the host's start bit,
+      a request to send, set as it releases the clock; the device's first
+      rise reads data bit 0). On [Both], the first edge reads it.
+      [~release_at_edge:true]: tx driven in a transfer's last bit
+      ([by_receiver] included: an I2C/SMBus target's ACK) releases only at
+      the next change edge, [t_hold] after it; a timed step after the
+      transfer, and the transaction's end, wait for it (without it, they
+      release it as they start: Lines, End). The other side must make
+      that edge. *)
 
   val pulses :
     zero:([< `Low | `High | `Released ] level * time) list ->
     one:([< `Low | `High | `Released ] level * time) list ->
+    ?others:([< `Low | `High | `Released ] level * time) list list ->
+    ?tol:time ->
     ?read:time ->
     unit ->
     timing
@@ -407,36 +445,88 @@ module Timing : sig
       it, a bit is read where the symbols first differ. In a [by_receiver]
       item the transmitter sends a 1's first level and the receiver its
       own symbol from the start it sees (on an open-drain pin a 0 wins:
-      1-Wire's read slots, CEC's ACK), 3 cycles late (Lines: pin time). *)
+      1-Wire's read slots, CEC's ACK), 3 cycles late (Lines: pin time).
+
+      {b An alphabet} (a symbol of ~zero and ~one starting at other levels,
+      or [~others], or [~tol]): symbols of constant segments of any number,
+      each of a level other than the one before it, all distinct; [others]
+      are sent and read by [sym] and [syms]. KNX: [~zero:[ (low, us 35);
+      (high, us 69) ] ~one:[ (high, us 104) ]]. With [~tol:t] (a constant,
+      less than every segment; not with [~read]) a reader matches lengths:
+      a symbol starts at the end of the one before (fresh: at the first
+      change of rx), and matches if each segment's level holds, and the
+      change to the next segment comes [len - t] to [len + t] into it,
+      each change re-anchoring the next segment; a last segment whose
+      level the next symbol may share ends at its change if one comes by
+      [len + t], else [len] in. Once each candidate (~zero and ~one for a
+      data bit; a [syms]'s) matches or not, the reader takes the first in
+      list order that matches ending at a change, else the first that
+      matches (held); none: a code violation ([coded]). A
+      [~tol] line is read only by a receive. Without [~tol] a reader
+      samples at [~read], which needs ~zero and ~one to start alike, and
+      reads only those two. A [released] level reads as high. *)
 end
 
 type bit_order = Ir.bit_order =
   | Msb_first
   | Lsb_first (** bit 0 first, so whole bytes go little-endian *)
 
-type coding = Ir.coding = Nrz | Nrzi | Manchester
+type coding = Ir.coding = Nrz | Nrzi | Manchester | Cells of Ir.cells
 (** [Nrzi]: a 0 changes the level, a 1 keeps it (USB, HDLC); items, [crc]
     and [stuffed] see the bits before coding. Fresh, a send starts from
     tx's level, a receive from the level read just before its first bit.
     [Manchester] (IEEE 802.3), on [period] lines only: 1 = low then high.
     The reader takes a receive's first transition, then each one at least
     3/4 bit after the last it took, as a bit's middle; the bit is the
-    level 1/4 bit after it. No middle, no bit: a fresh receive waits. *)
+    level 1/4 bit after it. No middle, no bit: a fresh receive waits.
+    [Cells]: see [Coding]. *)
+
+(** Cell codings, on [period] lines (no [~sample], [~resync]). *)
+module Coding : sig
+  val cells : n:int -> ?states:int -> (bit:bool -> state:int -> bool list * int) -> coding
+  (** Each bit is [n] cells of a bit time / n (a constant bit a multiple of
+      n; at least 2 cycles a cell), [f ~bit ~state] its cells (first
+      first; true = high) and the state after, from state 0 as a transfer
+      starts fresh (a continuing grid keeps it). The table is built once;
+      in every state a 0 and a 1 differ. A sender issues each cell at its
+      place; a reader reads each cell at its middle and decodes with the
+      table in its state: a pattern in neither entry is a code violation
+      ([coded]), else read as 0 with the state kept. Items, [crc],
+      [chars] and [stuffed] see the bits before coding. Manchester as
+      cells: [cells ~n:2 (fun ~bit ~state:_ -> ([ not bit; bit ], 0))]. *)
+
+  val biphase_mark : coding
+  (** S/PDIF, AES3: every bit starts with a change, a 1 has another in
+      its middle; the state is the level. *)
+end
 
 type line
 
 (** A run-time length has at most [Limits.length_bits] bits; the engine
     times the line from copies of its registers (one per 16 bits of each
     distinct [cycles_of]), and of an expression's own. A frame on the line
-    may not read into them. *)
+    may not read into them.
+
+    [~inverted:true]: every level of a transfer on tx and rx is the other
+    one on the wire (data, start and stop bits, raw cells, symbols, tx's
+    idle and rest level); [released] stays released (on an open-drain pin
+    a logical 1 drives low, a logical 0 releases). [~idle] is the logical
+    level (SDI-12 marking: an inout line [~inverted:true ~idle:high] idles
+    driven low). Clocks are not inverted. *)
 val line :
   ?tx:[> `Low ] pin ->
   ?rx:[> `Read ] pin ->
   ?idle:[< `Low | `High | `Released ] level ->
   ?bit_order:bit_order ->
   ?coding:coding ->
+  ?inverted:bool ->
+  ?de:[> `Low | `High ] pin ->
   timing ->
   line
+(** [~de:pin]: a driver enable (RS-485), a pin of its own: high in each bit
+    this side drives tx in, and after its last such bit until tx releases
+    (Lines: End); low in the other side's bits, between transfers and at
+    rest. A process that drives the line drives it. *)
 
 (** {1 Frame items}
 
@@ -466,14 +556,16 @@ val line :
     frame reaches it, and costs as in a step, inside the bit before. A
     sent expression is taken as its first bit is due. *)
 
-val field : ?bits:t -> ?into:t -> t -> ('s, 'e) item
+val field : ?bits:t -> ?into:t -> ?order:bit_order -> t -> ('s, 'e) item
 (** With [~bits:n], only the first n bits (in wire order) go on the wire
     (a larger n means all of them); a reader zeroes the rest. A count the
     bit unit reads ([~bits], [skip], [stream ~words]) is a constant less
     than 2^[Limits.word_bits], or one register (2 to [Limits.word_bits] bits).
     A constant [~bits] under [x]'s width is less than 255 and its width
     (than [Limits.constant_count] over 255 bits). [~into] has [x]'s parts,
-    of the same widths (each part is read into its twin); see Lines. *)
+    of the same widths (each part is read into its twin); see Lines.
+    [~order] is the field's own bit order, in place of the line's (an
+    LSB-first label in an MSB-first word); [~into] reads in it too. *)
 
 val expect : else_:('s, 'e) step list -> t -> ('s, 'e) item
 val reserved : t -> ('s, 'e) item
@@ -483,7 +575,14 @@ val skip : t -> ('s, 'e) item
     a clock we drive keeps running). *)
 
 val stream :
-  ?words:t -> ?until:t -> ?count:t -> ?into:[ `To_host ] channel -> ?else_:('s, 'e) step list -> _ channel -> ('s, 'e) item
+  ?words:t ->
+  ?until:t ->
+  ?count:t ->
+  ?into:[ `To_host ] channel ->
+  ?else_:('s, 'e) step list ->
+  ?keep:bool ->
+  _ channel ->
+  ('s, 'e) item
 (** [words] words (default 1) straight from / to a host FIFO. The
     sender reads each word from a [from_host] FIFO when its first bit is
     due (beyond the FIFO's depth it finds none), and removes the words it
@@ -512,7 +611,18 @@ val stream :
     [stuffed]). The number of words goes into the var [count] (one var
     or result of 2 to [Limits.count_bits] bits), and a [crc]'s [ok] is
     stored, either way; words beyond what [count] can count are read but
-    not pushed. *)
+    not pushed.
+
+    [~keep:true] (a sender's, from a [from_host] FIFO): the words it read
+    stay in the FIFO after the frame ends, kept. The next stream on the
+    FIFO, kept or not, reads again from the oldest not removed, so a
+    retransmit sends them again; a plain stream's frame removes all it
+    read, kept ones included. [commit] removes the kept words (the most
+    any kept stream read since the last commit or removal); [pop] removes
+    the oldest, kept or not. [has_data], [has_room], [peek] and the
+    host's level count the kept words: they are in the FIFO. In a frame
+    with a kept stream on a FIFO, every stream on it keeps. Kept words
+    stay across transactions until removed. *)
 
 val crc :
   ?init:int -> ?xor_out:int -> ?ok:t -> width:int -> poly:int -> ('s, 'e) item list -> ('s, 'e) item
@@ -540,18 +650,110 @@ val stuffed : ?value:t -> ?else_:('s, 'e) step list -> after:int -> ('s, 'e) ite
     alike (same [after] and [value], no bit between on some path). *)
 
 val chars :
-  ?parity:[ `Even | `Odd ] -> ?ok:t -> ?else_:('s, 'e) step list -> stop:int -> ('s, 'e) item list -> ('s, 'e) item
-(** Asynchronous characters (UART, LIN, DMX, Modbus): every 8 bits of the
-    items go as a 0 start bit, the 8 bits, the parity bit if any and
+  ?data:int -> ?parity:[ `Even | `Odd ] -> ?ok:t -> ?else_:('s, 'e) step list -> stop:int -> ('s, 'e) item list -> ('s, 'e) item
+(** Asynchronous characters (UART, LIN, DMX, Modbus): every [data] bits
+    (5 to 9, default 8: MDB 9, SDI-12 7) of the items go as a 0 start bit,
+    those bits, the parity bit (over them) if any and
     [stop] (1 to [Limits.stop_bits]) 1s. Sent back to back; the reader waits for each start bit's
     fall and resyncs to it, so any idle may come between characters. The
     reader stores into the 1-bit var [ok] whether every character's
     parity and stop bits were good; a stop bit read as 0 runs [else_],
     and so does a wrong parity without [ok]. The reader needs [ok] or
     [else_]. Not inside or around a [stuffed], nor with [~ok] right after
-    one alike (same parity and stop, no bit between on some path); the
+    one alike (same data, parity and stop, no bit between on some path); the
     items must be whole characters (a run-time count must be a multiple
-    of 8, e.g. [n @: zero 3]). A [wait] that can end on rx's fall right before a fresh [chars] receive takes its start bit: a build error (let the receive wait; bound it with a [machine ~on]). *)
+    of 8, e.g. [n @: zero 3]; with another [data], constant counts). A [wait] that can end on rx's fall right before a fresh [chars] receive takes its start bit: a build error (let the receive wait; bound it with a [machine ~on]). *)
+
+(** {2 Raw cells and symbols} *)
+
+val cells : ?else_:('s, 'e) step list -> string -> ('s, 'e) item
+(** [cells "111000"]: cells sent as given ([1] high), bypassing the line's
+    coding (sync patterns, code violations, preambles: the 1553 sync), on
+    a [period] line with [Nrz] (a cell is a bit) or [Coding.cells] (a cell
+    is a bit time / n; the grid goes on after the last cell, the coding's
+    state kept). Logical levels: [~inverted] flips them. Not data: no
+    [crc], [chars] or [stuffed] sees them (not inside the last two). Read:
+    each cell at its middle, compared; [else_] on a difference (without
+    it, ignored). *)
+
+val sym : ?else_:('s, 'e) step list -> ([< `Low | `High | `Released ] level * time) list -> ('s, 'e) item
+(** One symbol of the line's alphabet (Timing.pulses: ~zero, ~one or one
+    of ~others; a build error otherwise): sent; read, the reader matches
+    it ([~tol]) or samples a ~zero or ~one at [~read], and runs [else_] if
+    it is another (without it, ignored). PT2262's sync: [sym sync]. *)
+
+val syms : into:t -> ?else_:('s, 'e) step list -> ([< `Low | `High | `Released ] level * time) list list -> ('s, 'e) item
+(** One of these symbols (2 or more, of the alphabet): sent, the one [into]
+    indexes (past the end: the last); read, the first that matches, its
+    index into the var [into]; none matches: [else_] (without it, 0).
+    PT2262's trits: [syms ~into:t [ zero_pair; one_pair; float_pair ]]
+    on an alphabet whose symbols are the pulse pairs. *)
+
+val coded : else_:('s, 'e) step list -> ('s, 'e) item list -> ('s, 'e) item
+(** The items, whose code violations (a [Coding.cells] pattern in no
+    entry of its state; on a [~tol] line, a data bit that matches neither
+    symbol) run [else_] on the reader: the transfer ends as if the bit
+    with the violation were its last. Only on such lines; [else_] ends in
+    [fail] or [goto]. *)
+
+(** {2 Checksum accumulators} (lang-ext F3)
+
+    A checksum over items that are not one frame: [let%acc pec =
+    crc_acc ~width:8 ~poly:0x07 ()]. Its state is a var of [width] bits
+    (named as the accumulator: [Interp.read] reads it), 0 at reset, kept
+    across frames, transfers and transactions until [reset]. A process
+    owns it, as a var. *)
+
+type acc
+type acc_kind
+
+val crc_acc : ?init:int -> ?xor_out:int -> width:int -> poly:int -> unit -> acc_kind
+(** As [crc] (1 to 32 bits; [poly] without the x^width term), each bit
+    fed stepping it; [xor_out] is applied by [value] and [checksum], not
+    kept in the state. *)
+
+val sum_acc : ?init:int -> ?word:int -> ?op:[ `Add | `Add_carry | `Xor ] -> width:int -> unit -> acc_kind
+(** A sum of [width] (1 to 32) bits over words of [word] bits (default
+    [width]; at most [width]), each word's bits taken in the line's bit
+    order (as a [field] of [word] bits) and added as its last bit comes:
+    [`Add] (default) modulo 2^width (MDB, PROFIBUS FCS), [`Add_carry] with
+    the carry out added back in (LIN's checksum before its inversion),
+    [`Xor] (KNX TP1, IO-Link). *)
+
+val feed : acc -> ('s, 'e) item list -> ('s, 'e) item
+(** The items, with their data bits fed to the accumulator as this side
+    takes them: what is sent, what is read (by_receiver bits, the bits
+    read after an arbitration loss), in wire order. Not fed: [chars]
+    start, parity and stop bits and [stuffed]'s stuff bits (inside or
+    around the feed), and items outside it, so [feed pec [ field a ];
+    by_receiver [ ack ]; feed pec [ field b ]] leaves the ACK slot out.
+    Fed: a [crc]'s own bits inside it, and another accumulator's
+    [checksum]. Nested [feed]s of other accumulators each get the bits.
+    Not over a [skip], nor around a [feed] or [checksum] of the same
+    accumulator. A sum's items are whole words on every path (data bits:
+    as the items' without stuffing and character framing). *)
+
+val checksum : ?ok:t -> ?else_:('s, 'e) step list -> acc -> ('s, 'e) item
+(** Its [value] as [width] bits: a CRC's x^(width-1) first (as [crc]), a
+    sum's as a [field] in the line's bit order. Not fed to the
+    accumulator itself. The reader compares the bits it reads: the 1-bit
+    var [ok] gets whether they matched, and [else_] runs after its last
+    bit if they did not; it needs one of them. *)
+
+val reset : acc -> ('s, 'e) step (** back to its [~init] (default 0): [x := init] *)
+
+val value : acc -> t
+(** Its current value, [width] bits: the state, a CRC's with [xor_out]. *)
+
+(** {2 Clocks we drive} (lang-ext F4) *)
+
+val park : t -> ('s, 'e) item
+(** [park c]: fixed bits, each driven only until its read: tx changes as
+    usual, then releases at the read (a line we clock: as it issues the
+    sample edge; [period]: at the read point; [clocked_by]: as it sees the
+    sample edge), so the other side may drive from the next change (RFFE's
+    bus park, a turnaround inside a bit). The reader ignores them. tx is
+    open-drain or inout, one wire; not on a [pulses] line. *)
 
 val by_receiver : ('s, 'e) item list -> ('s, 'e) item
 (** Driven by the receiver (an ACK slot). Not covered by an enclosing
@@ -581,9 +783,65 @@ val seq : ('k, 's, 'e) node list -> ('k, 's, 'e) node (** a group, to name it *)
 
 (** {1 Steps} *)
 
-val send : line -> ('s, 'e) item list -> ('s, 'e) step
+(** {2 Anchors} A run takes the target's time (Time), so a step that must
+    start at a time says so against an {e anchor}, not by counting the
+    run's cycles. An anchor is a point in time:
+    - [previous]: the end of the timed step before (the first cycle of the
+      run after it; the transaction's start), where [~elapsed] counts from;
+    - a named one, [let%anchor slot = anchor], set by [~mark:slot] on a
+      timed step to that step's start: a [hold] or [wait]'s first cycle; a
+      send's first change as issued; a receive's first bit's change as
+      seen (a start it waits for: where it is seen; a grid this side
+      times: where it starts). Marked again, it moves: [~from:a ~mark:a]
+      counts from where it was (a slot every t: [send ~from:a ~mark:a
+      ~at:(exactly t)]).
 
-val receive : ?hunt:t -> ?within:t -> ?else_:('s, 'e) step list -> line -> ('s, 'e) item list -> ('s, 'e) step
+    [~from:a] counts from [a] (default [previous]): [hold ~from:a t] ends
+    [t] after it (the run after starts at a + t), [wait ~from:a ~timeout:t]
+    times out [t] after it, and [~at:(window lo hi)] places a transfer's
+    first bit, [lo] and [hi] constants: a send's first change, or the
+    first bit of a receive whose grid this side times, at a + lo, or as
+    the run before ends if later; a receive whose first bit the other side
+    starts ([theirs]: a chars start bit, [~on_edge], a Manchester middle,
+    a [pulses] symbol, a [clocked_by] clock) takes only a start from
+    a + lo on, and none by a + hi runs its [~else_] (needed there, and
+    only there) instead, as [~within] does. A [~from] names an anchor
+    marked on every path before the step in its transaction (the states
+    an [~on] goes to: those marked before the machine). [~at] and
+    [~on_edge] are for a fresh transfer (Lines: grid); a build error on
+    one that continues a grid.
+
+    A step whose run alone (with its setup, engine costs) passes its
+    time — [hi], or a hold's or timeout's [t] less 1 — is a build error;
+    an anchor further back can be passed by the steps between, which only
+    the run shows (Interp's [Timing_violation]). An anchored step costs
+    as the bare one; a process has a register word per anchor it marks. *)
+
+type anchor
+type anchor_decl
+type window
+
+val anchor : anchor_decl (** [let%anchor slot = anchor] *)
+
+val previous : anchor
+val window : time -> time -> window (** [window lo hi]: from [lo] to [hi] after the anchor *)
+
+val exactly : time -> window (** [window t t] *)
+
+val send : ?mark:anchor -> ?from:anchor -> ?at:window -> line -> ('s, 'e) item list -> ('s, 'e) step
+(** [~from] needs [~at] (Anchors). *)
+
+val receive :
+  ?mark:anchor ->
+  ?from:anchor ->
+  ?at:window ->
+  ?on_edge:t ->
+  ?hunt:t ->
+  ?within:t ->
+  ?else_:('s, 'e) step list ->
+  line ->
+  ('s, 'e) item list ->
+  ('s, 'e) step
 (** Starts now. With [~hunt:c], it first skips bits until the last ones
     read equal the constant [c] (at most [Limits.hunt_bits] bits, in the
     line's bit order), e.g. Ethernet's SFD; then the frame (which may be
@@ -592,23 +850,31 @@ val receive : ?hunt:t -> ?within:t -> ?else_:('s, 'e) step list -> line -> ('s, 
     loaded into a register, 1 per 16 bits), if they do not by the [n]th
     bit read (0: at once), that bit is the last and [else_] runs instead
     of the frame, then the steps after the receive unless it jumps (as
-    [wait]'s [~else_]). *)
+    [wait]'s [~else_]). [~mark], [~from], [~at]: Anchors ([~else_] without
+    [~within] is then the window's). With [~on_edge:c] (a watched 1-bit
+    condition, e.g. [falls rx]), a fresh receive on a [Timing.period] line
+    (not Manchester, not a frame starting with [chars], no [~hunt]) waits
+    for [c]: its first bit's change is the cycle the engine sees [c] true,
+    and the grid runs from there, not from the end of the run. *)
 
 val drive : 'l pin -> 'l level -> ('s, 'e) step
 
 val ( := ) : t -> t -> ('s, 'e) step
 (** Into a var, a result, or a concatenation of distinct ones. *)
 
-val hold : time -> ('s, 'e) step (** exactly this long *)
+val hold : ?mark:anchor -> ?from:anchor -> time -> ('s, 'e) step
+(** Exactly this long; with [~from] (a constant time), until that long
+    after the anchor (Anchors). *)
 
-val wait : ?timeout:time -> ?else_:('s, 'e) step list -> ?elapsed:t -> t -> ('s, 'e) step
+val wait : ?mark:anchor -> ?from:anchor -> ?timeout:time -> ?else_:('s, 'e) step list -> ?elapsed:t -> t -> ('s, 'e) step
 (** Until the condition holds; [timeout] after the wait starts (as [hold]
     counts), run [else_] instead (then the steps after the [wait], unless
     [else_] jumps). [~elapsed:v] (one var or result of 2 bits or more;
     the widest is the process's [~elapsed] bits) stores (all 1s if more) the
     cycles since the timed step before it ended (or the transaction
     started), unless cut off: back-to-back waits measure edge to edge, a
-    wait after a receive the silence. *)
+    wait after a receive the silence. [~from] (with a constant
+    [~timeout]): the timeout counts from the anchor (Anchors). *)
 
 val fail : 'e -> ('s, 'e) step
 (** End the transaction and report the error to the host, as the index of
@@ -646,6 +912,52 @@ val pop : [ `From_host ] channel -> into:t -> ('s, 'e) step
     to 16k + 15). *)
 
 val push : [ `To_host ] channel -> t -> ('s, 'e) step
+
+(** {2 FIFO peek and commit, tables, loop} (lang-ext F3) *)
+
+val peek : ?at:t -> [ `From_host ] channel -> into:t -> ('s, 'e) step
+(** The word [at] places after the oldest not removed (default 0: the
+    one [pop] would take), into [into] as [pop], without removing it;
+    words kept by a [stream ~keep] count. If the FIFO has fewer than
+    [at + 1] words, a timed step that waits for them, as [pop]. [at] is a
+    constant below the FIFO's depth, or a register (past the words
+    there: it waits). *)
+
+val commit : [ `From_host ] channel -> ('s, 'e) step
+(** Removes the words kept streams have read and left (see [stream]
+    [~keep]); none kept: nothing. 1 cycle. *)
+
+(** A table: [let%table crc_lo = table ~width:8 [ ... ]], constants in
+    the program; [let%table buf = array ~len:16 (bits 8)], a var of
+    elements, 0 at reset and kept, stored only by the process;
+    [array ~host:true], a param of elements the host writes while idle
+    ([Interp.write_elt]) and the process only reads. A process owns its
+    arrays (constant tables may be read by several). *)
+
+type table
+type table_decl
+
+val table : width:int -> int list -> table_decl
+(** At least one element; each fits in [width] bits. *)
+
+val array : ?host:bool -> len:int -> width -> table_decl
+val ( .%() ) : table -> t -> t
+(** [t.%(i)]: element [i] (any width of index), its elements' width; an
+    index past the end reads 0. *)
+
+val ( .%()<- ) : table -> t -> t -> ('s, 'e) step
+(** [buf.%(i) <- v]: a step that stores [v] (the elements' width) into
+    element [i] of a var array; past the end it stores nothing. *)
+
+val loop : ?index:t -> t -> ('s, 'e) step list -> ('s, 'e) step
+(** [loop ~index:i n steps]: the steps [n] times, [n] a constant or a
+    register (of at most 20 bits) read as the loop starts, the var [i]
+    set to 0, 1, .. n - 1 before each pass (wide enough for n - 1; after
+    the loop it keeps its last value). The steps take no time: no
+    transfer, [hold], [wait], [machine], [goto] or [drive] in them, so a
+    loop is bounded and the rule that a machine's loop must take time
+    does not apply; [pop] and [peek] may wait, [branch] and [fail] are
+    fine. A run's cost counts the most passes the count allows. *)
 
 (** {1 Programs} What is loaded onto the chip: placed processes, each on its
     own engine, with its pins on physical pins. *)
@@ -710,6 +1022,17 @@ module Declare : sig
   val var : string -> width -> t
   val from_host : string -> width -> [ `From_host ] channel
   val to_host : string -> width -> [ `To_host ] channel
+  val anchor : string -> anchor_decl -> anchor
+  val shared : string -> width -> t
+  (** [let%shared link = bits 1]: a var of the program, not of a process
+      (lang-ext F3): one process (one engine) stores into it, any reads
+      it. The writer sees its store at once, the others from the cycle
+      after. Watched only by [wait] (not [~on], [stable] or
+      [stream ~until]); [branch] and expressions read it. On an engine,
+      a register word of each process that uses it. *)
+
+  val acc : string -> acc_kind -> acc
+  val table : string -> table_decl -> table
   val transaction : string -> (no_machine, 'e) step list -> transaction
   val process : string -> transaction list -> process (** checks the process *)
 
@@ -786,6 +1109,13 @@ module Barrel : sig
       for a program built for either target *)
 end
 
+val lint : program -> string list
+(** Fresh receives whose grid this side times from the end of the run (a
+    [period] line, not Manchester, no [~at], [~on_edge], [~hunt], [chars] or
+    [~resync]): their bits land where the run's cost puts them (M1 rule 1,
+    docs/studies/lang-ext.md). Not an error; a receive after a transfer
+    on its line in the same list is taken to continue that grid. *)
+
 val summary : program -> string
 (** per instance (barrel: its thread and barrel needs) its pins, and its
     process's params, results, FIFOs, longest run and costliest step,
@@ -804,6 +1134,12 @@ module Cost : sig
   val timer_ops : Ir.expr -> int
   val setup : Ir.node -> int
   val own_work : sending:bool -> Ir.node -> int
+
+  val store_cost : Ir.table -> Ir.expr -> Ir.expr -> int
+  (** a [t.%(i) <- v] step's cycles *)
+
+  val repeat_pass : Ir.expr option -> int
+  (** a loop's cycles a pass besides its body's (its count, its [~index]) *)
 
   type gap = { work : int; words : int; queued : bool }
 

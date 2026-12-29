@@ -542,6 +542,14 @@ let build ?(caps = Barrel_caps.current ()) ?(asks = []) ~board (members : (Ir.in
           List.iter (fun m -> problem "%s" m) l;
           (Fun.id, []))
   in
+  (* lx-data: page-relative LDX / STX (arrays) and shared LD / ST, fixed
+     once the pages are placed: (pc, thread, `Page offset | `Shared (reg id, word)) *)
+  let lx_fix = ref [] in
+  let shared_words = ref [] (* (reg id, word k), program order: the shared region *) in
+  let shared_word ik = match List.find_index (( = ) ik) !shared_words with Some j -> j | None -> shared_words := !shared_words @ [ ik ]; List.length !shared_words - 1 in
+  let shared_flags = Hashtbl.create 4 (* a shared var's id -> its chip soft flag *) in
+  let lx_marked (o : B.op) = match o with Ldx { off; _ } | Stx { off; _ } -> Lay.is_page_rel off | Ld { off; _ } | St { off; _ } -> Lay.is_shared off | _ -> false in
+  (* /lx-data *)
   let threads =
     List.mapi
       (fun tid ((ii : Ir.instance), (bi : Barrel.inst)) ->
@@ -557,7 +565,9 @@ let build ?(caps = Barrel_caps.current ()) ?(asks = []) ~board (members : (Ir.in
                the first one's code, on its pins) *)
             let key = Barrel.code_key bi in
             let entries, chmap =
-              match Option.bind key (Hashtbl.find_opt shared) with
+              (* lx-data: page-relative and shared words are the thread's own code *)
+              let lx_own = List.exists (function Barrel_code.Op o -> lx_marked o | Barrel_code.Lab _ -> false) r.code in
+              match if lx_own then None else Option.bind key (Hashtbl.find_opt shared) with
               | Some x -> x
               | None ->
                   (* a new copy of the code *)
@@ -578,8 +588,25 @@ let build ?(caps = Barrel_caps.current ()) ?(asks = []) ~board (members : (Ir.in
                   let ch c = match List.nth_opt chmap c with Some x -> x land 7 | None -> problem "%s: channel index %d unmapped" bi.name c; 0 in
                   let src s = match chan_src s with Some (c, b) -> b + ch c | None -> s in
                   (* the code's condition entries and soft flags -> the image's *)
-                  let fmap = Array.init lay.flags (fun j -> !cflags + j) in
-                  cflags := !cflags + lay.flags;
+                  (* lx-data: a shared var's flag is the program's, one for all its threads *)
+                  let shared_ids = List.filter_map (fun (k, _, id, _) -> if k = Ir.Shared then Some id else None) (regs_of ii.process) in
+                  let fmap =
+                    Array.init lay.flags (fun j ->
+                        match List.nth_opt lay.lx.flag_ids j with
+                        | Some v when List.mem v shared_ids -> (
+                            match Hashtbl.find_opt shared_flags v with
+                            | Some f -> f
+                            | None ->
+                                let f = !cflags in
+                                incr cflags;
+                                Hashtbl.replace shared_flags v f;
+                                f)
+                        | _ ->
+                            let f = !cflags in
+                            incr cflags;
+                            f)
+                  in
+                  (* /lx-data *)
                   let emap = Array.make (List.length lay.conds) 0 in
                   List.iteri
                     (fun k (c : Lay.cond) ->
@@ -600,6 +627,16 @@ let build ?(caps = Barrel_caps.current ()) ?(asks = []) ~board (members : (Ir.in
                     | On x -> On { x with src = src x.src }
                     | Evt x -> Evt { x with src = src x.src }
                     | Crc x -> Crc { x with poly = (match List.nth_opt r.polys x.poly with Some wp -> poly_of wp land 3 | None -> x.poly) }
+                    (* lx-data *)
+                    | (Ldx { off; _ } | Stx { off; _ }) when Lay.is_page_rel off ->
+                        lx_fix := (base + k, tid, `Page (off - Lay.page_rel)) :: !lx_fix;
+                        o
+                    | (Ld { off; _ } | St { off; _ }) when Lay.is_shared off ->
+                        (match List.nth_opt lay.lx.shared (off - Lay.shared_base) with
+                        | Some ik -> lx_fix := (base + k, tid, `Shared (shared_word ik)) :: !lx_fix
+                        | None -> problem "%s: shared word %d unmapped" bi.name (off - Lay.shared_base));
+                        o
+                    (* /lx-data *)
                     | Ldx x when x.off >= Lay.table_base ->
                         table_fix := (base + k, tbase + (x.off - Lay.table_base)) :: !table_fix;
                         Ldx x
@@ -624,7 +661,7 @@ let build ?(caps = Barrel_caps.current ()) ?(asks = []) ~board (members : (Ir.in
                     List.init (H.words_of_width w) (fun j ->
                         match List.assoc_opt (id, j) homes with Some (Lay.Page o) -> o | Some (Reg _) -> -2 | None -> -1)
                   in
-                  { H.r_name = name; r_kind = (match k with Ir.Param -> H.Param | Result -> Result | Var -> Var); r_width = w; r_offs = offs })
+                  { H.r_name = name; r_kind = (match k with Ir.Param -> H.Param | Result -> Result | Var -> Var | Shared -> Var (* lx-data: shared vars *)); r_width = w; r_offs = offs })
                 (regs_of ii.process)
             in
             (* the thread's line k -> its chip ports (one port per pin) *)
@@ -905,6 +942,13 @@ let build ?(caps = Barrel_caps.current ()) ?(asks = []) ~board (members : (Ir.in
   in
   let tables_at = !next in
   next := !next + !table_words;
+  (* lx-data: the shared vars' words, after the tables *)
+  let shared_at = !next in
+  next := !next + List.length !shared_words;
+  let page_of tid = match List.find_opt (fun (t, _, _) -> t = tid) pages with Some (_, p, _) -> p * H.page_words | None -> 0 in
+  (* a shared word as its thread's LD / ST offset (page + off, 10 bits) and as its host offset *)
+  let shared_off tid j = shared_at + j - page_of tid in
+  (* /lx-data *)
   (* packing: a byte FIFO whose code moves pairs *)
   let packed = Hashtbl.create 8 in
   (* a pair also moves as one 16-bit port word (INC, OUTC of a byte channel) *)
@@ -940,6 +984,19 @@ let build ?(caps = Barrel_caps.current ()) ?(asks = []) ~board (members : (Ir.in
   if !next > data_words then problem "data SRAM %d words > %d (pages %d, tables %d, rings %d)" !next data_words tables_at !table_words (!next - tables_at - !table_words);
   (* the LDX offsets, now that the table region is placed *)
   List.iter (fun (k, off) -> match prog.(k) with Ldx x -> prog.(k) <- Ldx { x with off = tables_at + off } | _ -> ()) !table_fix;
+  (* lx-data: arrays at their page's words, shared words at theirs *)
+  List.iter
+    (fun (k, tid, fix) ->
+      let abs = match fix with `Page rel -> (page_of tid + rel) land 1023 | `Shared j -> shared_off tid j land 1023 in
+      prog.(k) <-
+        (match prog.(k) with
+        | Ldx x -> Ldx { x with off = abs }
+        | Stx x -> Stx { x with off = abs }
+        | Ld x -> Ld { x with off = abs }
+        | St x -> St { x with off = abs }
+        | o -> o))
+    !lx_fix;
+  (* /lx-data *)
   (* each entry's first start: its pre-run and ready copy after the code
      (one per entry PC; dropped, whole, if they do not fit) *)
   let extra = ref [] and at = ref (Array.length prog) in
@@ -1107,6 +1164,7 @@ let build ?(caps = Barrel_caps.current ()) ?(asks = []) ~board (members : (Ir.in
   let data =
     List.map (fun (_, p, n) -> (p * H.page_words, Array.make (n * H.page_words) 0)) pages
     @ List.map (fun (off, ws) -> (tables_at + off, Array.of_list ws)) (List.rev !tables)
+    @ (if !shared_words = [] then [] else [ (shared_at, Array.make (List.length !shared_words) 0) ]) (* lx-data *)
   in
   let threads_img =
     List.map
@@ -1120,6 +1178,20 @@ let build ?(caps = Barrel_caps.current ()) ?(asks = []) ~board (members : (Ir.in
         in
         ignore ii;
         let firsts = List.map (fun (n, pc) -> (n, first_of tid pc slots)) entries in
+        (* lx-data: shared words at the program's; each array element a host reg [name[i]] (a host array's a param) *)
+        let lay = (List.find (fun (t, _, _, _, _, _, _, _) -> t = tid) threads |> fun (_, _, _, (r : L.result), _, _, _, _) -> r.layout) in
+        let regs =
+          List.map
+            (fun (r : H.reg) ->
+              { r with r_offs = List.map (fun o -> if Lay.is_shared o then (match List.nth_opt lay.lx.shared (o - Lay.shared_base) with Some ik -> shared_off tid (shared_word ik) | None -> -1) else o) r.r_offs })
+            regs
+          @ List.concat_map
+              (fun (name, elt, len, off, host) ->
+                let ne = H.words_of_width elt in
+                List.init len (fun i -> { H.r_name = Printf.sprintf "%s[%d]" name i; r_kind = (if host then H.Param else H.Var); r_width = elt; r_offs = List.init ne (fun k -> off + (i * ne) + k) }))
+              lay.lx.arrays
+        in
+        (* /lx-data *)
         { H.tid; inst = bi.name; process = bi.process; page; t_slots = slots; entries; firsts; regs; fifos; ports })
       threads
   in

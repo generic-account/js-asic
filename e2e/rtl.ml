@@ -492,6 +492,21 @@ let status t inst ?(stopped = false) () =
       let s = if s = "idle" && stopped then "stopped" else s in
       host_ev t "status" inst "-" s)
 
+(* lx-data: the host waits (status polls, first in its queue) until the
+   instance is not running: a read after the reference's transaction
+   ended reads what the RTL's left, however much slower it ran *)
+let wait_done t inst =
+  let th = thread t inst in
+  let rec k res =
+    match res with
+    | [ b ] ->
+        let running, _, _, _ = H.status_of b in
+        if running then submit_front t (H.status_ops ~tid:th.tid) k
+    | _ -> ()
+  in
+  submit t (H.status_ops ~tid:th.tid) k
+(* /lx-data *)
+
 (* ---------------- ISA conformance probe ---------------- *)
 
 (* Does the chip run ISA A (hw/src/bisa.ml)? A one-thread image: LDI r0,

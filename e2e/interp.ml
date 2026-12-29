@@ -25,6 +25,7 @@ module B = Hardcaml.Bits
 type out = R.out = { value : bool; enable : bool }
 
 exception Unsupported = R.Unsupported
+exception Timing_violation = R.Timing_violation
 
 type status = R.status = Idle | Busy | Done | Failed of int | Stopped
 
@@ -88,8 +89,9 @@ let pins = R.pins
 let index = R.index
 let resolve = R.resolve
 
-let create (prog : Ir.program) =
-  let i = R.create prog in
+(* [~jitter] is the interpreter's (the RTL has its own costs) *)
+let create ?jitter (prog : Ir.program) =
+  let i = R.create ?jitter prog in
   let itrace = Trace.create () in
   let t = { i; rtl = None; prog; test = !current_test; note = ""; itrace; irec = Trace.pins itrace; stopped = []; limit_hit = false } in
   (match image prog with
@@ -149,11 +151,31 @@ let write t inst name v =
   host t "write" inst name (hex v);
   on_rtl t (fun r -> Rtl.write r inst name (B.to_int v))
 
+(* lx-data: a read after the reference's transaction ended waits for the
+   RTL's to end too (Rtl.wait_done) *)
+let after_done t inst r = match R.status t.i inst with Done | Failed _ -> Rtl.wait_done r inst | _ -> ()
+
 let read t inst name =
   let v = R.read t.i inst name in
   host t "read" inst name (hex v);
-  on_rtl t (fun r -> Rtl.read r inst name);
+  on_rtl t (fun r -> after_done t inst r; Rtl.read r inst name);
   v
+
+(* lx-data: array elements: each is a host reg [name[i]] of the image
+   (barrel_image.ml), written and read as a reg is *)
+let write_elt t inst name i v =
+  R.write_elt t.i inst name i v;
+  let n = Printf.sprintf "%s[%d]" name i in
+  host t "write" inst n (hex v);
+  on_rtl t (fun r -> Rtl.write r inst n (B.to_int v))
+
+let read_elt t inst name i =
+  let v = R.read_elt t.i inst name i in
+  let n = Printf.sprintf "%s[%d]" name i in
+  host t "read" inst n (hex v);
+  on_rtl t (fun r -> after_done t inst r; Rtl.read r inst n);
+  v
+(* /lx-data *)
 
 let push t inst name v =
   let ok = R.push t.i inst name v in
