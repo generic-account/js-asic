@@ -15,7 +15,8 @@ import os, re, sys
 from collections import Counter
 
 src, dst, libs = sys.argv[1], sys.argv[2], sys.argv[3:]
-POWER = {"VDD", "VSS", "VPWR", "VGND", "VPB", "VNB", "VDDPE", "VDDCE", "VSSE"}
+POWER = {"VDD", "VSS", "VPWR", "VGND", "VPB", "VNB", "VDDPE", "VDDCE", "VSSE",
+         "VDD!", "VSS!", "VDDARRAY!"}  # the SRAM macros' pins are escaped: .\VDD! (VPWR)
 
 # cell -> has an output pin with a function (or is a sequential/macro cell)
 known, logical = set(), set()
@@ -78,7 +79,7 @@ for stmt in text.split(';'):
     conns = m.group(4)
     new = []
     for c in re.split(r',(?=\s*\.)', conns):
-        pm = re.match(r'\s*\.\s*(\w+)\s*\(', c)
+        pm = re.match(r'\s*\.\s*\\?([\w!]+)\s*\(', c)
         if pm and pm.group(1) in POWER:
             power_conns += 1
             continue
