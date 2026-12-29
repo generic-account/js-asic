@@ -383,6 +383,23 @@ let in_ticks u c = max 1 ((c + (u / 2)) / u)
 
 (* a phase of c cycles on a port at the tick for [phases]: what it lasts *)
 let phase_cycles phases c = match tick_for phases with Some (_, u) -> u * in_ticks u c | None -> c
+
+(* r4-fuzz3 F1: the words of a constant skip in a send, in bits. tport
+   takes a released (not tx) word on a Manchester port for a Manchester RX
+   word, which waits for the line's edges, so a skip there goes out as
+   released segments at the idle level instead (LDI, OUT seg: the same 2
+   ops a word), each at most [phase_max] counts of the port's tick. A
+   run-time bit time has no constant segment: [None]. *)
+let skip_chunks (l : line) n =
+  let k =
+    match (l.coding, l.timing) with
+    | Manchester, Period { bit = Cycles p; _ } ->
+        let u = match tick_for [ p / 2; p - (p / 2) ] with Some (_, u) -> u | None -> 256 in
+        Some (max 1 (min 16 (phase_max * u / p)))
+    | Manchester, _ -> None
+    | _ -> Some 16
+  in
+  Option.map (fun k -> let rec go n = if n <= 0 then [] else let c = min k n in c :: go (n - c) in go n) k
 let sync = 3 (* an IN's data is seen this long after the bit's read: the compiler's figure *)
 let fifo_start = 16 (* a send's first item: held until this many bits are queued (or the last) *)
 let gap k = issue_gap k
@@ -1253,14 +1270,9 @@ and item st fr ~sending (n : node) =
           if sending then (
             let oe = fr.oe in
             fr.oe <- false;
-            let rec go n =
-              if n > 0 then (
-                let k = min 16 n in
-                op st 2;
-                event st Out k;
-                go (n - k))
-            in
-            go n;
+            (match skip_chunks fr.line n with
+            | Some ks -> List.iter (fun k -> op st 2; event st Out k) ks
+            | None -> lx_issue st "a skip in a send on a Manchester line with a run-time bit time");
             fr.oe <- oe)
           else fr.skip <- fr.skip + n
       | None ->

@@ -112,6 +112,11 @@ module P = struct
   (* r4-fuzz2: a FIFO only tested (has_data), which the host fills *)
   let%transaction has_data_only = [ wait (has_data inq) ~timeout:(cycles 20) ~else_:[ push log (of_int ~width:16 2) ]; push log (of_int ~width:16 1) ]
   let%process has_dater = [ has_data_only ]
+
+  (* r4-fuzz3 F1 (s11_140, s12_74): a skip in a Manchester send *)
+  let m20 = line ~tx:o ~coding:Manchester (Timing.period (cycles 20))
+  let%transaction manch_skip = [ send m20 [ skip (of_int ~width:8 1); field d4 ] ]
+  let%process manch_skipper = [ manch_skip ]
 end
 
 (* an SPI controller, mode 0, SCK period 20: three bytes out *)
@@ -320,8 +325,17 @@ let fz_has_data () =
   check_eq "hasdata: done" show_status I.Done (I.status c inst);
   check_eq "hasdata: log" show_ints [ 1 ] (drain c inst "log")
 
+(* r4-fuzz3 F1: the skip's bit at the idle level (high) from 1, then d4 =
+   0 from 21, each 0 high then low (10 each): low at 31, 51, 71, 91, high
+   between, the idle from 101. The RTL sent the released word as a
+   Manchester RX word (tport waits for edges): one change, then nothing *)
+let fz_manch_skip () =
+  print_endline "fuzz F1: a skip in a Manchester send";
+  one_tx "mskip" P.manch_skipper "manch_skip" ~setup:(fun w -> w "d4" (bits 4 0)) 300
+    [ (31, false); (41, true); (51, false); (61, true); (71, false); (81, true); (91, false); (101, true) ]
+
 let tests =
   [ ("flag_fuzz_hold", fz_hold); ("fuzz_rx1", fz_rx1); ("fuzz_chars_msb", fz_chars_msb); ("fuzz_chars_nrzi", fz_chars_nrzi); ("fuzz_bits_msb", fz_bits_msb);
     ("fuzz_nrzi_bits", fz_nrzi_bits); ("fuzz_crc_const", fz_crc_const); ("fuzz_neg_edge", fz_neg_edge); ("tt_spi", tt_spi);
     ("fuzz_nrzi_grid", fz_nrzi_grid); ("fuzz_nrzi_stuffed", fz_nrzi_stuffed); ("fuzz_rx_stop", fz_rx_stop); ("flag_fuzz_clocked_hold", fz_clocked_hold);
-    ("fuzz_has_data", fz_has_data) ]
+    ("fuzz_has_data", fz_has_data); ("fuzz_manch_skip", fz_manch_skip) ]

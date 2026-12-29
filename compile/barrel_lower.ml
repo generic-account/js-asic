@@ -4338,15 +4338,26 @@ and item1 st fr ~sending (n : node) =
           if sending then (
             let oe = fr.oe in
             fr.oe <- false;
-            let rec go n =
-              if n > 0 then (
-                let k = min 16 n in
-                (* released, not returned: the word's data is not used *)
-                out_item st fr ~f:B.no_flags 0 (N k);
-                event_ev st Ev_out k;
-                go (n - k))
-            in
-            go n;
+            (* r4-fuzz3 F1: on a Manchester line, released segments at the
+               idle level (Rm.skip_chunks: tport takes a released word
+               there for a Manchester RX word, which waits for edges) *)
+            let manch = match (fr.line.coding, fr.line.timing) with Manchester, Period { bit = Cycles p; _ } -> Some p | _ -> None in
+            (match Rm.skip_chunks fr.line n with
+            | None -> unsupported "barrel: a skip in a send on a Manchester line with a run-time bit time"
+            | Some ks ->
+                List.iter
+                  (fun k ->
+                    (match manch with
+                    | Some p ->
+                        let t = alloc st in
+                        emit st (Ldi { rd = t; imm = Rm.in_ticks (match List.assoc_opt fr.port st.pconf with Some c -> tick_of_ext c.ext | None -> 1) (k * p) land 0xFFF });
+                        emit st (Out { p = fr.port; r = t; n = N 1; f = { B.no_flags with seg = true; keep = wire_idle fr.line = High }; msb = false });
+                        release st t
+                    | None ->
+                        (* released, not returned: the word's data is not used *)
+                        out_item st fr ~f:B.no_flags 0 (N k));
+                    event_ev st Ev_out k)
+                  ks);
             fr.oe <- oe)
           else fr.pend_skip <- fr.pend_skip + n
       | None ->
