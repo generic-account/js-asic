@@ -22,3 +22,4 @@ _eqy*
 /h3build/
 # written for the per-instruction proofs
 verif/hw/gen/
+test/gate_level_netlist.*
