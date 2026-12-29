@@ -1806,6 +1806,12 @@ let nrzi_rx st fr d n =
       release st t
 
 let crc_feed st fr r n =
+  (* r4-h3e1: in a chars region each whole character feeds the CRCs and
+     parities (emit_char, get_char_bits: [fr] with chars = None); a feed
+     of the field's own bits there was a second one (every byte twice:
+     an x^8 + 1 CRC came out as its init, tamagawa) *)
+  if fr.chars = None then
+  (* /r4-h3e1 *)
   with_cat st "CRC and parity" @@ fun () ->
   (* data bits r[n-1:0] in line order: <= 8 per op *)
   (* r3-de: MSB first, the op steps over the top n bits of the byte
@@ -5397,10 +5403,31 @@ and step1 st (n : node) =
       emit st (Drv { p = pn; level = level_code lvl })
   | Assign (d, x) -> assign st d x
   | Hold t ->
+      (* r4-h3e1: a hold right after a send is timed from the send's last
+         read (proto.mli), but the code after a send runs once its last
+         item is queued, up to two words before the wire is through: a
+         [drive] after the hold (an RS-485 DE) cut the frame short
+         (tamagawa). On a constant period line: wait for the port's idle
+         (the last bit's end, [tail] = its b phase after the read), then
+         hold the rest. *)
+      let tail =
+        match (st.last_line, t) with
+        | Some (l, x), Cycles n when (not x.x_recv) && x.x_mode = Tperiod && x.x_port >= 0 -> (
+            match l.timing with
+            | Period { bit = Cycles p; sample = None | Some (Cycles _); _ } ->
+                let _, _, a = line_mode l in
+                if n >= p - a then Some (x.x_port, p - a) else None
+            | _ -> None)
+        | _ -> None
+      in
+      let t0 = t in
+      let t = match (tail, t) with Some (p, k), Cycles n -> emit st (Pcfg { p; reg = 3; sub = Pm.x_wait; b = R 0 }); Cycles (n - k) | _ -> t in
+      (* /r4-h3e1 *)
       st.last_line <- None;
       stop_open st (* r3-a *);
       let ok = label st in
       (match t with
+      | Cycles 0 -> ()
       | Cycles n -> long_timer st n ~src:B.src_none ~ok
       | Cycles_of (x, b) ->
           let v = eval st x in
@@ -5409,7 +5436,7 @@ and step1 st (n : node) =
           runtime_wait st r ~wide:(x.width >= 16) ~src:B.src_none ~ok;
           release st r;
           release_ws st (List.tl v.ws));
-      pend_hold st (match t with Cycles n -> n | Cycles_of (_, Some b) -> time_min b | Cycles_of (_, None) -> 0);
+      pend_hold st (match t0 (* r4-h3e1: was t *) with Cycles n -> n | Cycles_of (_, Some b) -> time_min b | Cycles_of (_, None) -> 0);
       place st ok
   (* r3-g: a long stable alone: in software *)
   | Wait (c, None, None, _) when Cond_net.long_of st.cn c <> None ->
