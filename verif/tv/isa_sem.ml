@@ -44,13 +44,15 @@ module Barrel_check_sem : SEM = struct
         let cin = if f = ADDC then S.zext fl.c 17 else S.zero 17 in
         let v = S.add (S.add (z17 a) (z17 b)) cin in
         let r = S.extract v 15 0 in
-        (Some r, zn { fl with c = S.bit v 16 } r)
+        let fl' = zn { fl with c = S.bit v 16 } r in
+        (* ADDC SUBC CMPC chain Z (bisa.ml section 3) *)
+        (Some r, if f = ADDC then { fl' with z = S.band fl.z fl'.z } else fl')
     | SUB | SUBC | CMP ->
         let cin = if f = SUBC then S.zext fl.c 17 else S.zero 17 in
         let v = S.sub (S.sub (z17 a) (z17 b)) cin in
         let r = S.extract v 15 0 in
-        let fl = zn { fl with c = S.bit v 16 } r in
-        ((if f = CMP then None else Some r), fl)
+        let fl' = zn { fl with c = S.bit v 16 } r in
+        ((if f = CMP then None else Some r), if f = SUBC then { fl' with z = S.band fl.z fl'.z } else fl')
     | CMPC ->
         let v = S.sub (S.sub (z17 a) (z17 b)) (S.zext fl.c 17) in
         let r = S.extract v 15 0 in

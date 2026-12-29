@@ -464,6 +464,12 @@ let rtl_run (p : prog) words_of (expect_running : int) =
       pcs.(tid) <- List.nth b 2 lor ((List.nth b 3 land 0xF) lsl 8);
       regs.(tid) <- Array.init 8 (fun r -> Some (rtl_reg t tid r)))
     p.threads;
+  (* stop every thread before the drain below: the host's pops would free
+     room for a thread blocked on a full channel; the port commands seen so
+     far are the result *)
+  let tap_cmds = Array.map (fun l -> List.rev !l) t.rcmds in
+  List.iter (fun tp -> write t (0x3012 + (4 * tp.tid)) [ 0 ]) p.threads;
+  run t 50;
   let mem = Array.make 1024 0 in
   List.iter
     (fun tp ->
@@ -479,7 +485,7 @@ let rtl_run (p : prog) words_of (expect_running : int) =
           if n = 0 then [] else words16 (read t (0x4000 + (0x100 * c)) (2 * n)))
       p.chans
   in
-  (w, { status; pcs; regs; mem; left; pcmds = Array.map (fun l -> List.rev !l) t.rcmds }, t.cyc)
+  (w, { status; pcs; regs; mem; left; pcmds = tap_cmds }, t.cyc)
 
 (* ------------------------------------------------------------------ *)
 (* Compare *)
@@ -544,6 +550,9 @@ let noisy rng o =
   let w = B.encode_a o in
   let dc = dont_care w in
   let dc = match o with B.Alu { f; b = R _; _ } when not (alu_uses_aux f) -> dc lor 0xFFFF | _ -> dc in
+  (* finding F2 (docs/reviews/fuzz.md): the RTL honours aux's nr bit on INC;
+     kept out unless FUZZ_INC_NR is set *)
+  let dc = match o with B.Inc _ when Sys.getenv_opt "FUZZ_INC_NR" = None -> dc land lnot (1 lsl B.F.a_nr) | _ -> dc in
   let n = Random.State.bits rng land dc in
   if n = 0 then Op (fun _ -> o) else Noisy (n, o)
 
@@ -885,6 +894,16 @@ let cases () =
            let cfg = [ o (B.Pcfg { p = rx; reg = 0; sub = 0; b = I 0 }); o (B.Pcfg { p = rx; reg = 1; sub = 0; b = I 2 }); o (B.Pcfg { p = rx; reg = 2; sub = 0; b = I 2 }) ] in
            let in_ r n al = [ o (B.Out { p = rx; r = 0; n = N n; f = pf ~keep:true (); msb = false }); o (B.In { r; p = rx; n = N n; al }) ] in
            one_thread ~slots "IN lsb/msb n=4,5,16 from a high pin" (cfg @ in_ 1 4 Lsb @ in_ 2 5 Lsb @ in_ 3 16 Lsb @ in_ 4 4 Msb @ in_ 5 5 Msb));
+          one_thread ~slots "ADDC / SUBC chain Z (Z stays 0 after a zero result)"
+            [ o (B.Ldi { rd = 0; imm = 1 }); o (B.Ldi { rd = 1; imm = 0 }); o (B.Alu { f = CMP; rd = 0; ra = 0; b = R 1; aux = 0 }) (* Z 0 C 0 *);
+              o (B.Alu { f = ADDC; rd = 2; ra = 1; b = R 1; aux = 0 }) (* 0: Z stays 0 *); o (B.Alu { f = SET; rd = 3; ra = 0; b = R 0; aux = 1 });
+              o (B.Alu { f = CMP; rd = 0; ra = 0; b = R 1; aux = 0 }); o (B.Alu { f = SUBC; rd = 4; ra = 1; b = R 1; aux = 0 }); o (B.Alu { f = SET; rd = 5; ra = 0; b = R 0; aux = 1 }) ];
+          (let rx = rx_port 0 in
+           let chans = Array.init 8 (fun c -> if c = 0 then { kind = Pipe (0, 0); size = 8 } else { kind = Off; size = 0 }) in
+           one_thread ~chans ~slots "INC with aux nr set (F2: the RTL takes n from rs)"
+             [ o (B.Pcfg { p = rx; reg = 1; sub = 0; b = I 2 }); o (B.Pcfg { p = rx; reg = 2; sub = 0; b = I 2 }); o (B.Ldi { rd = 6; imm = 0xF });
+               o (B.Out { p = rx; r = 0; n = N 5; f = pf ~keep:true (); msb = false });
+               Noisy ((1 lsl B.F.a_nr) lor (6 lsl 4), B.Inc { ch = 0; p = rx; n = 5; al = Lsb }) ]);
           one_thread ~slots "blocked: WAIT never, never" [ o (B.Ldi { rd = 1; imm = 1 }); o (B.Wait { src0 = B.src_none; src1 = B.src_none; target = 0 }) ];
           (let chans = Array.init 8 (fun c -> if c = 1 then { kind = Pipe (0, 0); size = 4 } else { kind = Off; size = 0 }) in
            one_thread ~chans ~slots "blocked: POP of an empty channel" [ o (B.Ldi { rd = 1; imm = 1 }); o (B.Pop { rd = 2; ch = 1; pair = false; nowait = false }) ]);

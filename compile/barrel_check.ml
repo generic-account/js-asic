@@ -65,15 +65,20 @@ let alu s (f : B.alu) rd ra b aux =
   let a = s.r.(ra) in
   let set v = s.r.(rd) <- v land m16 in
   match f with
+  (* ADDC SUBC CMPC chain Z (bisa.ml section 3; bdecode's z_chain) *)
   | ADD | ADDC ->
+      let z0 = s.z in
       let v = a + b + if f = ADDC && s.c then 1 else 0 in
       s.c <- v > m16;
       zn s v;
+      if f = ADDC then s.z <- z0 && s.z;
       set v
   | SUB | SUBC ->
+      let z0 = s.z in
       let v = a - b - if f = SUBC && s.c then 1 else 0 in
       s.c <- v < 0;
       zn s v;
+      if f = SUBC then s.z <- z0 && s.z;
       set v
   | CMP ->
       let v = a - b in
