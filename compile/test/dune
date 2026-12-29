@@ -4,7 +4,7 @@
 
 (executables
  (names test_barrel test_bisa_sem test_single)
- (libraries protodsl js_asic jscompile protoboards)
+ (libraries chip_pkg protodsl js_asic jscompile protoboards)
  (preprocess
   (pps ppx_proto)))
 
@@ -23,3 +23,48 @@
  (deps %{project_root}/docs/flow.md)
  (action
   (run ./test_single.exe)))
+
+(rule
+ (alias runtest)
+ (deps %{project_root}/docs/flow.md)
+ (action
+  (setenv
+   CHIP_PKG
+   A
+   (run ./test_single.exe))))
+
+(rule
+ (alias runtest)
+ (deps %{project_root}/docs/flow.md)
+ (action
+  (setenv
+   CHIP_PKG
+   A8
+   (run ./test_single.exe))))
+
+(rule
+ (alias runtest)
+ (deps %{project_root}/docs/flow.md)
+ (action
+  (setenv
+   CHIP_PKG
+   B
+   (run ./test_single.exe))))
+
+(rule
+ (alias runtest)
+ (deps %{project_root}/docs/flow.md)
+ (action
+  (setenv
+   CHIP_PKG
+   B8
+   (run ./test_single.exe))))
+
+(rule
+ (alias runtest)
+ (deps %{project_root}/docs/flow.md)
+ (action
+  (setenv
+   CHIP_PKG
+   C
+   (run ./test_single.exe))))

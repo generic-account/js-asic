@@ -59,7 +59,8 @@ version; readers reject a version they do not know.
 | ISA encoding (A; B deleted in round 4, never built) | `hw/src/bisa.ml` | `Bisa.version` 4 (ISA A rev 2 + undefined-opcode fault + the condition unit; SFLG's opcode 45 undefined; 4: an RX OUT with keep reads its register, the hunt pattern: a RAW, no encoding change) | compiler (`compile/barrel_*`), image, ISA interpreter (`compile/barrel_check.ml`), the RTL decoder (`hw/src/bdecode.ml`) |
 | port interface | `hw/src/tport.ml` (spec §1-6) | `Tport.version` 2 (late, x8 tick) | barrel.ml's W stage, bchip, the compiler's port model |
 | condition unit | `hw/src/cond.ml` | `Cond.version` 3 (the counters' tick select, restarted prescaler) | bchip, the compiler's cond net (`dsl/src/cond_net.ml`), TV |
-| program image + host protocol | `hw/src/bhost.ml` | `Bhost.version` 7 (shared clocks, first start, cond records, cond tick select, go clears the cond counts, the boot leaves thread 0 idle; 7: the RTL's issue policy is C only (round 4: the default was A, A and B deleted), so every entry's ready cycle is counted at C's rule) | image builder (writer), e2e (reader, host), a board host driver |
+| program image + host protocol | `hw/src/bhost.ml` | `Bhost.version` 8 (shared clocks, first start, cond records, cond tick select, go clears the cond counts, the boot leaves thread 0 idle; 8 merges round 4's two 7s: every entry's ready cycle is counted at C's rule, the RTL's only issue policy, and the chip packages' `pkg` and `pinmux` records and the 1P host's `host_gap`, in the non-default packages) | image builder (writer), e2e (reader, host), a board host driver |
+| chip package | `hw/pkg/pkg.ml` (`CHIP_PKG`) | packages `default` (today's chip), `A`, `A8`, `B`, `B8`, `C` (docs/studies/packages.md): threads, ports, any-pin mux, port classes, ~on entries, cond stamps / filters, 1P data SRAM | the RTL (barrel, bchip, bhost, data1p), the checker (`Proto.Barrel`), the compiler and image builder, the props, e2e, `make rev`, `make pnr PKG=`, `make formal-pkg PKG=` |
 | trace format + comparator | `dsl/src/trace.ml` | `Trace.version` 1 | e2e (interpreter and RTL sides), `compile/barrel_trace.ml` (ISA interpreter, untimed) |
 
 **Image** (`.img`, text): program words from address 0, data SRAM
@@ -92,9 +93,13 @@ chip's. `gap` lines record what the chip cannot take yet.
    POPs, PUSHes and holds stay, in order) that does not depend on an op
    that stays), polled until done, then is started at its ready PC (the rest of
    that run, then the first item);
-4. go: a CLR of the condition unit's counts and fired bits (so a
-   `stable` counts from go, as the interpreter's from its cycle 0), the
-   slot table, then commit. The table applies whole at the next
+4. go: a CLR of the condition unit's counts and fired bits (what the
+   boot and pre-runs left), the slot table, then commit. With held
+   entries, each thread's ready copy CLRs them again (counts and fired
+   bits) at its first timed op (a straight CALL before it is copied in
+   whole), so a `stable` counts from the RTL's cycle 0 (the board's
+   ready cycle), as the interpreter's from its cycle 0: one rule, the
+   ready copy's (round 4). The table applies whole at the next
    slot-0 cycle. Threads are started while the table is empty, so every
    thread begins in the same cycle.
 
@@ -167,8 +172,34 @@ two sides: the interpreter itself, and one RTL chip per bench chip
   chip goes to `E2E_OUT`. `E2E_TRACES=dir` keeps both traces.
 - `E2E_VCD=dir` writes each RTL chip's waveform (its named signals) to
   `dir/<n>.vcd`, in creation order (slow: for tracing one test).
-- The RTL is cut at `E2E_MAX_CYCLES` (400k by default). Both traces are
-  compared up to that cycle.
+- The RTL is cut at a cycle cap. Both traces are compared up to that
+  cycle. The cap is `E2E_MAX_CYCLES` if set; otherwise the test's entry
+  in `long_tests`; otherwise 400k. An entry is either the test's own
+  length, where the verdict needs it (wiegand_good and wiegand_errors
+  3.42M, long_stable 4.91M), or a cap just past the first divergence
+  the RTL shows (cec 1M; its wire's first low is at 720005). ir_nec and
+  ir_nec_bad_inverse need 7.3M cycles (20-30 min each) and still fail
+  there (ir_rx reports nothing), so they stay at 400k; run them by hand
+  with `E2E_MAX_CYCLES=7300000`. The RTL costs about 0.2 ms a cycle a
+  chip. The table adds about 17-31 CPU-minutes to make rev's e2e step,
+  about 2-4 minutes of wall time on 8 CPUs. Measured on Colab (8 vCPU):
+  the sum of test seconds went from 5307 to 6334 on a faster worker, and
+  the longest test is still modbus_errors, not a long one. With the
+  whole table, cec 8.51M and ir_nec 7.3M, the step took 4262 s against
+  1163 s, with cec alone at 3959 s. `tools/rev/e2e.sh` writes each
+  test's wall seconds to `times.txt`.
+- A host pop the reference made, but that finds the RTL's FIFO without a
+  whole value, is retried. The rule: the RTL host reads the count again
+  (first in its queue) until its RTL cycle is the reference's pop cycle
+  plus the pop slack. The slack is the comparator's start tolerance,
+  the largest over the program's pins, and at least 64
+  (`pop_slack`, the same slack the comparator gives a port's first
+  change). Past that cycle the pop gives nothing, and the comparator
+  fails the missing value. A value the RTL makes later than the
+  reference by more than the slack it would also fail on a pin. The
+  retry only waits; it never takes a value the reference did not pop,
+  and values are still compared in order. `E2E_POP_RETRY=0` turns it
+  off (one count, as before round 4).
 - An ISA probe runs first. It loads a 3-word ISA A program (LDI, ST,
   DONE) and checks that it ran. The same program in bdecode's encoding
   checks the harness itself (load, start, go, read, status).
@@ -206,6 +237,17 @@ SRAMs, 71.8% core use, longest path 8.69 ns.
     has no take / rewind: a cut send's POPs are final), and ethernet's
     1514-byte ring needs byte packing that its odd first stream and run
     -time count do not allow on whole-word POPs.
+  - **bench limits** (round 4, item 8; section 3): the per-test cycle
+    caps and the pop retry. wiegand_good, wiegand_errors and long_stable
+    now pass (on C: 32 -> 35 pass of 128, nothing else changed). They
+    were cut at 400k and never reached their reports. cec now shows its
+    real divergence, the RTL never drives the wire (uio0, the first
+    low at 720005), where before its pops found nothing at the cut.
+    ir_nec stays at 400k (see section 3). The caps alone do it:
+    wiegand_good and wiegand_errors also pass with `E2E_POP_RETRY=0`.
+    Their "value not there" came from the cut, not from RTL lateness. No
+    test changes verdict on the retry today. It stays for a value made
+    within the slack after the reference pops.
   - **start latency** (fixed, round 2): a thread's first item came after
     its line setup (about 100-130 cycles at 1 slot), past the
     comparator's 64-cycle start tolerance, and a receiver whose bench
@@ -309,12 +351,195 @@ SRAMs, 71.8% core use, longest path 8.69 ns.
     drift (~20 cycles a hold step), ow_device's vars live in registers
     (the host reads 0), can_fd's receiver arms after the SOF edge (its rsy
     word hard-syncs on the next fall, 4 bits on).
-- Images that do not fit: slots > 8 (biss, can, mdio, sd, swd), the
+- **round 4, slots** (r4-e2e-slots; issue variant C): the instances an
+  image refused with "slots > 8" (a transfer alone over 8 slots). tport
+  takes no item behind a 1-bit keep word once it started (all of it is its
+  last bit) and, behind any keep word, only between its result's IN and
+  the next bit's start; the lowering kept items there. Now:
+  - a software hunt's receive reads on with the hunt's 1-bit repeating
+    item, a bit a read (IN, INS; port_in's bitwise), and decodes NRZI per
+    bit (the interpreter hunts the decoded bits; the compiled hunt
+    compared raw ones); on our clock without clock-out it sends a clock
+    bit a bit, one ahead (nrzi_rx: >8 -> 4 slots, PASS);
+  - the setup the r3-b1 hoist moves before an event WAIT leaves the
+    transfer's timing trace (srx: >8 -> 8); soft_rx's complement path no
+    longer XORs into r0 (it was b when b was r0: srx PASS; CAN's receive
+    had it too);
+  - a send's data keep word (~into) goes before the IN of the one before,
+    its LD with it, the IN's ST after (spi_controller: >8 -> 1, spi_write
+    PASS; spi_read fails on the open-loop start, below);
+  - a send's released OUT after an IN its tests branch on (to an ~else_)
+    goes right after the IN (mdio: >8 -> 4; fails on the host's start of
+    the second transaction, 167 cycles late);
+  - a stuffed send's first word (and the first after a partial flush) is 8
+    bits (OUT nr, the count in a register; not under NRZI or complement
+    stuffing: registers), so it is ready by the end of the opening flag
+    (hdlc_transmitter: alone >8 -> 8; the image still needs the data SRAM,
+    1104 > 1024, and 12 slot entries);
+  - no RX item before a 1-bit IN on our clock without clock-out (it hung
+    the port: SSI); biss/ssi's encoder_master is refused again, honestly.
+  Left (> 8 alone): encoder_master (SSI's expect bit, then a run-time
+  width field: bitwise reads of a run-time width would do), sd_host's
+  block read (a 4-lane stream after a software hunt), fb_rx (an 8-bit item
+  behind the reserved 1-bit word, with the count's test between),
+  audio_clocks (8 alone, the image's sum is 10: 14 ops in the frame's
+  first bit). jsc -v prints why at 8 slots (JS_WHY_K=k: at k) and the
+  slots alone; E2E_DETAILS=1 the same and the listing per e2e program.
+- **round 4, r4-e2e-clk** (our clock, i2c): a lost arbitration in a
+  two-word region's second word has its own handler (TV bug B; i2c
+  PROVED, TV_XFAIL empty); a drive of our open-drain co clock is its
+  data port's co (PCFG x1, bit 4 marks it for TV), no co at boot for a
+  low-resting one, the START's setup before its drive; a receive ending
+  in our bits (ACK) leaves no RX open and its last items have last; a
+  wait right after it waits for the port first (ps2's `acked`). Left:
+  co data changes at the clock's change edge, not t_hold after it (ps2's
+  reply start bit 1203 early after idle; needs t_hold in co, a tport
+  change); od_fall tx (the reference times the end release from the
+  clock's release, the bits from its high; pulled early needs
+  stretching); spi_mode1 m1c (a timed DRV/ADDT/AT chain, delta 29 > ~6);
+  i2c_pair (one pin, two threads' ports: hw); i2c_b's ACK from the
+  port's preload after the PABORT (36 early).
+- **round 4, item arm** (start delays, first changes, arming; variant
+  C; each a flag, default on): the setup after a wait (r3-b1's hoist)
+  takes the ALU ops between its PCFGs (jtag's half-period clamps), and
+  goes up to the transaction's untimed start, a label that only the
+  entry reaches with no port item, wait or timer op on the way (qspi:
+  the length guard's join; the ready cycle takes it, as the pre-run's)
+  (JS_BARREL_HOIST_ALU); a state with one plain receive on a
+  pinned port, no wait or hold and a goto to itself keeps its RX item
+  armed across its passes: armed at the state's entry, or at a goto into
+  it (before the JMP), the goto to itself jumps past the arm, a goto
+  elsewhere stops it (spi_target's Write, under the machine's ~on where
+  machine_armed takes none; spi_write's target passes)
+  (JS_BARREL_SELF_ARM); a first item that is a send's start delay (ADDT
+  now+d, AT) declares its ready cycle at T, where the reference's send
+  starts (fb_tx: d = 104) (JS_BARREL_LEAD_READY); spare slot entries
+  are kept from a thread only where an ADDT now+ may issue behind a
+  frame (back along every path, through register work and branches, an
+  OUT / OUTC / AT / CALL before any drive, port stop, PCFG or wait:
+  dshot's gap, ws2812's reset), not for holds after a drive or a wait
+  (jtag, qspi, can_fd, modbus, ps2, cec, lin, dmx512 now take 8 slots,
+  dshot_bidir 2, i2c_pair, ir_nec and ethernet 4) (JS_BARREL_NOW_AFTER_FRAME).
+  The comparator (Trace.compare) takes an interval across a host start
+  the reference makes after cycle 0 as a gap: the RTL's host makes later
+  calls in real time over SPI (jtag's scan_ir after reset: ~500 cycles).
+  Left: jtag and jtag_stuck run 3 cycles late between the TMS walk and
+  the shift (interval 22 for 19 +- 2: steps between transfers); qspi's
+  bytes have 12-16 cycles between them for 4-6 (the Bytes loop: IN,
+  PUSH, the count, the branch, the has_room WAIT, the next arm; its
+  receive is on our clock, so it cannot stay armed); fb_tx needs the
+  cut stream's words back (above); spi_pair's third transfer reads the
+  bytes the bench pushes at 900 (the RTL's host pushes them at 1863 and
+  2030, after the transfer started: open-loop host latency); can_fd at 8
+  slots: the receiver overruns at 25350 inside the frame, the sender
+  stops after its third change (not traced further).
+  dshot_bidir at 2 slots: its reply receive no longer overruns (99 pin
+  changes match); each later frame's reply wait wakes ~390 cycles after
+  our frame ends with no reply driven (Bad_code where the reference
+  times out: No_answer), so the next frame comes ~1500 cycles early. Not
+  our frame's own edges: a port wait (PCFG x_wait) and up to 64 cycles
+  before the wait's CLR change nothing (tried, not kept).
+- **round 4, e2e timing** (modbus, the 1-Wire master, timers,
+  ir_nec; variant C):
+  - one condition-unit start rule (section 2, go): a held count runs
+    from the RTL's cycle 0, re-zeroed (with its fired bit) at the
+    thread's first timed op; a straight CALL before that op (an
+    outlined assignment) is copied into the ready copy, so the CLR is
+    not ~250 cycles early (modbus's first change: 121,617 -> within the
+    start tolerance of 121,879).
+  - a drive right after a send on another port (modbus's DE after the
+    frame) first waits for the send's last item (PCFG x_wait), as the
+    interpreter's drive comes after the transfer's release.
+  - a frame's CRC over its chars is fed once per byte (it was fed by
+    the frame and again by each char: modbus sent C6 9F for C4 0B).
+  - hold chain (JS_BARREL_HOLD_CHAIN): a constant hold after a hold
+    (through drives and assignments only) is ADDT T+n plus the
+    interpreter's cost of those steps, so the chain does not drift by
+    the WAIT exit and CALL/RET ops (~20 cycles a step before).
+  - hold trim (barrel_image trim_holds, JS_BARREL_HOLD_TRIM): DRV;
+    ADDT now+n is set at the thread's final slot count so that the
+    drive-to-next-step time is the interpreter's n + 1 rounded to the
+    slot gap (issue rule along every CALL path to the WAIT and past
+    it): onewire's reset low 28824 -> 28800 (interpreter 28801), so its
+    read after the presence wait lands before the interpreter's next
+    slot.
+  - ~elapsed: a var wider than 16 bits counts in 16384-cycle chunks on
+    T (JS_BARREL_WIDE_ELAPSED; ir_nec's frame gap: ir_rx now reports);
+    each elapsed wait counts from the exit TIME of the step before it,
+    stored there (JS_BARREL_ELAPSED_ANCHOR), not from a TIME after the
+    ops between. Left: timers' e1 / e2 (125 / 34 for 144 / 37): the
+    store that restarts a stable and the WAIT exits are issue-slot
+    late at 1 slot (8 cycles an op); exact values need the cond
+    stamps (CIN) on edge entries and the stable's restart counted in.
+  - e2e (C): ir_nec and ir_nec_bad_inverse pass (E2E_MAX_CYCLES=
+    7300000); onewire's ow_master and onewire_pullup's no-device chip
+    pass; modbus's request matches on the pins (31 changes, DE
+    included), but the master never takes the reply (busy at 976k
+    cycles with E2E_MAX_CYCLES=1200000; the default 400k stops before
+    the reply): the reply machine (~on expired / frame_over over held
+    entries) is not traced yet. Left on 1-Wire: onewire_match's read
+    bytes (pins match, 166 changes; rx_bytes empty), onewire_search
+    (change #58), onewire_pullup's spu 582 cycles early (the wait for
+    dq high after the last slot).
+- Images that do not fit: slots > 8 (biss, sd, fb_rx), the
   program or data SRAM (lin, dmx512, hdlc, probe_and_can). A clock pin
   that several data ports clock in turn (jtag: tap and scan; qspi: spi
   tx, spi rx and quad) fits since round 2: bchip's shared-clock pin
   drivers (1 + j: clock nets 2j and 2j + 1 merged; 3: all four).
 - Image gaps: **copies** (bchip has no copy path).
+- **Hardware asks** (round 4, item 9: not built; the owner's call). Each
+  has its compiler side behind a target capability
+  (`compile/barrel_caps.ml`), off for the chip as built, so its images
+  are unchanged (checked: every image byte-identical with the caps off).
+  `JS_BARREL_CAPS=copy,rewind,bytes` (or `all`) turns them on for jsc.
+  The fit report then adds an `ask <image>: ...` line per need. An image
+  built that way needs the hardware: it does not load on the current
+  chip. Areas: the added logic alone, as a Verilog sketch synthesized
+  with hw/barrel_area.sh's yosys flow (abc area script, CMOS5L typ). No
+  wires, no integration into bchip/bchan and no proof, so read them as
+  ±30%. The core is 1.208 mm². The sketches and the script that sizes
+  them are in `docs/studies/asks/` (`area.sh`).
+  - **Copy path** (uart_proxy, copies: 2 tests). The ask: a copy table
+    in bchip's pin muxes. Each entry is {en, inv, dst port, src pin}, 12
+    flops, written by the host before go. The source is the pin's
+    synchronised input (or, for a pin the program drives, the port's
+    drive), plus one register, which gives the DSL's 3-cycle copy. A
+    destination pin shows the entry's value wherever its port does not
+    drive (oe low). Compiler: `copy_table` turns each Ir.copy into an
+    entry and refuses an input or SPI pin as the destination and an SPI
+    pin as the source. The `copies` image gap goes. uart_proxy asks for
+    one entry (uo0 <- ui0). Area: 1 entry 3.0k µm², 2 entries 5.4k µm²
+    (0.25% / 0.45% of the core).
+  - **Channel take / rewind** (frame_buffer's fb_tx, ethernet_collision;
+    the DSL's stream takes words and removes them only at the frame's
+    end, but bchan's pop is final). The ask: per channel a take cursor
+    beside head, plus three channel ops for a thread. MARK starts taking
+    (rd := head). A POP in take mode reads base + rd and moves rd, and the
+    thread's has_data counts from rd. COMMIT (head := rd) runs at the
+    frame's end; REWIND (rd := head) runs on the cut path. Room still
+    counts from head, so the host cannot overwrite taken words. The ops
+    need an encoding: a CHK / channel-op subfield, which is an ISA change
+    and is not made here. Compiler: `rewind_sites` finds each stream of a
+    host channel inside a send that an ~on of its machine, or a
+    monitored or arbitrated frame, can cut. Each such site gets MARK
+    before the stream, COMMIT at the frame's end and REWIND on the cut.
+    The sites found: ethernet eth_tx.tx_bytes (its collision ~on),
+    can_fd tx_data (arbitration), spi_target and i2c_node read_data (an
+    ~on; the tests do not cut there), and the test-local fb_sender.
+    Area: 8 channels 20.2k µm² (1.7%; 96 flops: an 11-bit cursor and a
+    take bit each); on 2 channels only, 5.1k µm².
+  - **Byte rings** (ethernet, ethernet_collision: data SRAM 1586 > 1024).
+    eth_tx's first stream moves one byte and its count is set at run
+    time, so whole-word pair POPs cannot pack its 1514-byte ring. The
+    ask: a bytes bit per channel. Head and tail then count bytes (one more
+    bit each), the SRAM word is base + ptr >> 1, a read selects the byte
+    lane by ptr[0] (thread and host sides), and a write uses the data
+    macro's bit mask (the 2P 1024x16 is a `_bm_` macro). Compiler: with
+    `bytes`, every FIFO of w <= 8 that is not already packed gets
+    ceil(depth / 2) ring words, and its code is unchanged (a POP still
+    gets one value). ethernet then fits: data 829 words (757 for
+    tx_bytes). Area: +3.4k µm² (0.28%) over today's pointers (bytes.v
+    27.7k against the same logic with word pointers, 24.3k).
 - The chip has 8 channels, and one code copy per instance with channels.
   Most combos therefore overflow the channels and the program SRAM (see
   `fit.txt`). The study's combos assumed shared code.

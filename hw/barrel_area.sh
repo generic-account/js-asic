@@ -12,6 +12,7 @@ PDK=$(ls -d $HOME/.ciel/ciel/ihp-sg13/versions/*/ihp-sg13cmos5l | head -1)
 L=$PDK/libs.ref/sg13cmos5l_stdcell/lib/sg13cmos5l_stdcell_typ_1p20V_25C.lib
 M1=$PDK/libs.ref/sg13cmos5l_sram/lib/RM_IHPSG13_1P_1024x32_c2_bm_bist_typ_1p20V_25C.lib
 M2=$PDK/libs.ref/sg13cmos5l_sram/lib/RM_IHPSG13_2P_1024x16_c2_bm_bist_typ_1p20V_25C.lib
+M3=$PDK/libs.ref/sg13cmos5l_sram/lib/RM_IHPSG13_1P_1024x16_c2_bm_bist_typ_1p20V_25C.lib # the 1P packages' data SRAM (hw/pkg/pkg.ml)
 YOSYS=${YOSYS:-$HOME/.local/opt/oss-cad-suite/bin/yosys}
 S=$HOME/.local/opt/nix-portable/.nix-portable/nix/store
 ABC='+strash;ifraig;scorr;dc2;strash;dch,-f;map,-a;topo;'
@@ -20,11 +21,12 @@ printf "%-16s %6s %8s %5s %6s %6s %5s %6s  %s\n" design cells "um2" ties flops l
 for v in ${BLOCKS:-$D/*.v}; do
   case $v in *.net.v) continue ;; esac
   b=$(basename $v .v)
-  prlimit --data=3000000000 -- $YOSYS -q -p "read_liberty -lib $L; read_liberty -lib $M1; read_liberty -lib $M2; read_verilog $v; synth -top $b -flatten; dfflibmap -liberty $L; abc -liberty $L -script $ABC; opt_clean -purge; setundef -zero; hilomap -hicell sg13cmos5l_tiehi L_HI -locell sg13cmos5l_tielo L_LO; tee -q -o $D/$b.stat stat -liberty $L; write_verilog -noattr $D/$b.net.v" > $D/$b.log 2>&1
+  prlimit --data=3000000000 -- $YOSYS -q -p "read_liberty -lib $L; read_liberty -lib $M1; read_liberty -lib $M2; read_liberty -lib $M3; read_verilog $v; synth -top $b -flatten; dfflibmap -liberty $L; abc -liberty $L -script $ABC; opt_clean -purge; setundef -zero; hilomap -hicell sg13cmos5l_tiehi L_HI -locell sg13cmos5l_tielo L_LO; tee -q -o $D/$b.stat stat -liberty $L; write_verilog -noattr $D/$b.net.v" > $D/$b.log 2>&1
   cat > $D/$b.tcl <<EOF
 read_liberty $L
 read_liberty $M1
 read_liberty $M2
+read_liberty $M3
 read_verilog $D/$b.net.v
 link_design $b
 set clk [lindex [concat [get_ports -quiet clock] [get_ports -quiet clk] [get_ports -quiet a_clk]] 0]

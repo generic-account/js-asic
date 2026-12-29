@@ -74,8 +74,11 @@ let rec loops (tl : L.tl list) =
     tl
 
 (* soft bits gather into 16-bit OUT words, each with the flush's work *)
-let group_soft ~flush ?(flush_ops = []) evs =
+let group_soft ~flush ?(flush_ops = []) ?(first = 16) evs =
   let out = ref [] and pb = ref 0 and pc = ref 0 and po = ref [] in
+  (* r4-slots: the first word after a start or a partial flush has
+     [first] bits (Barrel_lower.soft_prime), then 16 *)
+  let lim = ref first in
   let word bits c ops = { k = L.Ev_out; bits; c; ops } in
   List.iter
     (fun e ->
@@ -84,8 +87,9 @@ let group_soft ~flush ?(flush_ops = []) evs =
           pb := !pb + 1;
           pc := !pc + e.c;
           po := !po @ e.ops;
-          if !pb = 16 then (
-            out := word 16 (!pc + flush) (!po @ flush_ops) :: !out;
+          if !pb = !lim then (
+            out := word !lim (!pc + flush) (!po @ flush_ops) :: !out;
+            lim := 16;
             pb := 0;
             pc := 0;
             po := [])
@@ -94,11 +98,13 @@ let group_soft ~flush ?(flush_ops = []) evs =
           pc := !pc + e.c;
           po := !po @ e.ops
       | L.Ev_out when !pb > 0 ->
+          lim := first;
           out := { e with bits = !pb; c = e.c + !pc; ops = !po @ e.ops } :: !out;
           pb := 0;
           pc := 0;
           po := []
       | _ ->
+          if e.k <> L.Ev_ops then lim := first;
           if !pb > 0 then (
             out := word !pb (!pc + flush) (!po @ flush_ops) :: !out;
             pb := 0;
@@ -391,6 +397,7 @@ type xresult = {
   win_bits : int;
   win_ops : int;
   why1 : string; (* at 1 slot *)
+  why8 : string; (* at 8 slots (alone: the transfer without its junctions; steady: a long loop's pass over its bits' time) *)
   pause1 : int;
 }
 
@@ -416,7 +423,7 @@ let hottest evs =
 let events (x : L.xfer) =
   let flush = cost x.x_flush in
   let flush_ops = facts_of x.x_flush in
-  group_soft ~flush ~flush_ops (flat (List.rev x.x_trace))
+  group_soft ~flush ~flush_ops ~first:x.x_soft_first (flat (List.rev x.x_trace))
 
 (* the junctions into [x] at k slots: the latest (cycles late, from
    which transfer), if any is late *)
@@ -475,9 +482,15 @@ let analyse (x : L.xfer) =
   in
   let rec first ?alone k = if k > 8 then None else if fst (fits ?alone k) then Some k else first ?alone (k + 1) in
   let _, v1 = fits 1 in
+  let why8 =
+    let kw = match Sys.getenv_opt "JS_WHY_K" with Some k -> int_of_string k | None -> 8 in
+    let _, va = fits ~alone:true kw and _, v8 = fits kw in
+    let st = List.filter_map (fun (ops, b) -> let c = R.pass_cycles kw ops in if b > 0 && c > b * max 1 x.x_p then Some (Printf.sprintf "steady %d/%d" c (b * max 1 x.x_p)) else None) steady in
+    String.concat "; " (List.filter (( <> ) "") ([ (if va.why <> "" then "alone: " ^ va.why else ""); (if v8.why <> va.why then v8.why else "") ] @ st))
+  in
   let r, wb, wc = hottest evs in
   let slots = first 1 in
-  { x; slots; slots_alone = (if x.x_from = [] then slots else first ~alone:true 1); ops_bit = r; win_bits = wb; win_ops = wc; why1 = v1.why; pause1 = v1.pause }
+  { x; slots; slots_alone = (if x.x_from = [] then slots else first ~alone:true 1); ops_bit = r; win_bits = wb; win_ops = wc; why1 = v1.why; why8; pause1 = v1.pause }
 
 (* r3-a: the lowering's start-delay check (Barrel_lower.fix_lead): the
    send without its delay [x'] fits (no miss, no pause) at every slot

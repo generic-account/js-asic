@@ -156,13 +156,19 @@ module Hz = struct
   ;;
 end
 
-let threads = 8
+(* the chip package (hw/pkg/pkg.ml, CHIP_PKG): threads, ports and ~on
+   entries; the default package is 8, 20 and 4. With fewer than 8
+   threads a slot entry naming a thread >= [threads] never issues (thread
+   ids stay 3 bits, the slot table 8 entries) and the host's registers of
+   such a thread read 0 and write nothing. *)
+let pkg = Chip_pkg.Pkg.current
+let threads = pkg.threads
 let tbits = 3
-let ports = 20
+let ports = pkg.ports
 let max_ports = 24
 let cond_entries = Bisa.cond_entries
 let prog_abits = 10 (* 1024 words: RM_IHPSG13_1P_1024x32 (bchip.ml) *)
-let on_entries = 4
+let on_entries = pkg.on_entries
 let prog_host_end = Hostmap.prog_end
 let ctrl_base = Hostmap.ctrl_base
 
@@ -238,7 +244,10 @@ module Sched = struct
     and tidw = wire tbits in
     (* [allow_f] from the pipeline *)
     let busy = ~:(i.allow_f) in
-    let cand = bit e 3 &: mux tid (bits_lsb i.running) in
+    let cand =
+      if threads = 8 then bit e 3 &: mux tid (bits_lsb i.running)
+      else bit e 3 &: (tid <:. threads) &: mux tid (bits_lsb i.running)
+    in
     let issue = cand &: ~:busy in
     vd <== r issue;
     tidd <== r tid;
@@ -362,6 +371,7 @@ module O = struct
     ; mem_ren : 'a
     ; mem_wen : 'a
     ; mem_din : 'a [@bits 16]
+    ; mem_req : 'a (* 1P packages: X holds a data SRAM op (blocked or not); else 0 *)
     ; ch_push : 'a
     ; ch_pop : 'a
     ; ch_sel : 'a [@bits 3]
@@ -765,6 +775,13 @@ let create (i : _ I.t) : _ O.t =
   let mem_addr = mux2 ch_req i.ch_t_addr direct in
   let mem_ren = go &: (c.mem_ld |: is_ch Bdecode.Chop.pop) in
   let mem_wen = go &: (c.mem_st |: is_ch Bdecode.Chop.push) in
+  (* 1P packages (bchip.ml): X holds a data SRAM op, blocked or not (the
+     host's arbiter; no path through the channels' t_ok) *)
+  let mem_req =
+    if Poly.(pkg.data_sram = Chip_pkg.Pkg.One_port)
+    then vx &: (c.mem_ld |: c.mem_st |: ch_req)
+    else gnd
+  in
   (* PUSH: rd (the B read); INC: IN's aligned result *)
   let mem_din = mux2 c.fused alu_res bx in
   (* ports: the instruction's fields are registered at the end of X; W
@@ -940,7 +957,7 @@ let create (i : _ I.t) : _ O.t =
         w_src
         [ w_res @: w_res; i.mem_dout @: i.mem_dout; mux2 w_pairw crc_out (crc16 @: crc16); zero 32 ];
   (* host read back (registered) *)
-  let bits_of l = concat_lsb l in
+  let bits_of l = uresize (concat_lsb l) 8 in
   let tsel = select (off -:. 0x10) 4 2 in
   let thread_reg =
     mux
@@ -951,6 +968,7 @@ let create (i : _ I.t) : _ O.t =
       ; uresize (select (pick pc tsel) 11 8) 8
       ]
   in
+  let thread_reg = if threads = 8 then thread_reg else mux2 (tsel <:. threads) thread_reg (zero 8) in
   let byte_of w k = select w ((8 * k) + 7) (8 * k) in
   let ctrl_rd =
     let in_ lo hi = (off >=:. lo) &: (off <:. hi) in
@@ -963,7 +981,7 @@ let create (i : _ I.t) : _ O.t =
       ; in_ 9 10, bits_of done_
       ; in_ 10 11, bits_of failed
       ; in_ 0x10 0x30, thread_reg
-      ; in_ 0x40 0x48, uresize (mux (sel_bottom off 3) pages) 8
+      ; in_ 0x40 (0x40 + threads), uresize (mux (sel_bottom off 3) pages) 8
       ; ( in_ 0x50 0x60
         , mux (sel_bottom off 2) (List.init 4 ~f:(fun j -> byte_of (mux (select off 3 2) polys) j)) )
       ]
@@ -978,6 +996,7 @@ let create (i : _ I.t) : _ O.t =
   ; mem_ren
   ; mem_wen
   ; mem_din
+  ; mem_req
   ; ch_push = ch_push_x
   ; ch_pop = ch_pop_x
   ; ch_sel = c.ch

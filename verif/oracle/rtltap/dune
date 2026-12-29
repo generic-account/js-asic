@@ -1,0 +1,6 @@
+; The barrel chip's RTL in the bench, closed loop (interp.ml): the same
+; interface as ../tap, each chip's wire driven by its RTL (e2e/rtl.ml),
+; for bin_rtl/: docs/verification-oracles.md.
+(library
+ (name oracle_rtltap)
+ (libraries protodsl protointerp e2e jscompile js_asic hardcaml))

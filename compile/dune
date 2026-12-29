@@ -2,4 +2,4 @@
 ; engine programs (ISA A, hw/src/bisa.ml), their layout and host image.
 (library
  (name jscompile)
- (libraries protodsl js_asic))
+ (libraries chip_pkg protodsl js_asic))

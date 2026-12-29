@@ -7,6 +7,7 @@ module Engine = Js_asic.Barrel
 module Chip = Js_asic.Bchip
 module Sim = Cyclesim.With_interface (Chip.I) (Chip.O)
 module Spi = Js_asic.Host_spi_model
+module H = Js_asic.Bhost
 module A = Js_asic.Bdecode.Asm
 module B = Js_asic.Bisa
 module P = Js_asic.Tport
@@ -122,18 +123,18 @@ let slots t entries =
     | a :: b :: rest -> (nib a lor (nib b lsl 4)) :: pairs rest
     | _ -> []
   in
-  write t 0x3000 (pairs entries);
-  write t 0x3004 [ 1 ]
+  write t H.slots_addr (pairs entries);
+  write t H.commit_addr [ 1 ]
 ;;
 
-let start t tid pc = write t (0x3010 + (4 * tid)) [ pc land 255; pc lsr 8 ]
-let page t tid p = write t (0x3040 + tid) [ p ]
-let status t tid = List.hd_exn (read t (0x3010 + (4 * tid)) 1)
-let mem t w n = words16 (read t (0x2000 + (2 * w)) (2 * n))
-let chan t ch ~base ~size = write t (0x3100 + (8 * ch)) (le16 base @ le16 size)
-let count t ch = List.hd_exn (words16 (read t (0x3104 + (8 * ch)) 2))
-let push t ch ws = write t (0x4000 + (0x100 * ch)) (List.concat_map ws ~f:le16)
-let pop t ch n = words16 (read t (0x4000 + (0x100 * ch)) (2 * n))
+let start t tid pc = write t (H.thread_addr tid) [ pc land 255; pc lsr 8 ]
+let page t tid p = write t (H.page_addr tid) [ p ]
+let status t tid = List.hd_exn (read t (H.thread_addr tid) 1)
+let mem t w n = words16 (read t (H.data_base + (2 * w)) (2 * n))
+let chan t ch ~base ~size = write t (H.chan_addr ch) (le16 base @ le16 size)
+let count t ch = List.hd_exn (words16 (read t (H.count_addr ch) 2))
+let push t ch ws = write t (H.window ch) (List.concat_map ws ~f:le16)
+let pop t ch n = words16 (read t (H.window ch) (2 * n))
 
 let wait_done t tid =
   let rec go k =
@@ -272,7 +273,7 @@ let%expect_test "FIFO host to thread and back" =
 
 let%expect_test "CRC-32 check value, CRC-16 in nibbles" =
   let t = create () in
-  write t 0x3050 (le32 0x04C11DB7 @ le32 0x10210000);
+  write t (H.poly_addr 0) (le32 0x04C11DB7 @ le32 0x10210000);
   let msg = List.map (String.to_list "123456789") ~f:Char.to_int in
   let crc32 =
     A.[ ldi 0 0xffff; ldi 1 0xffff ]
@@ -516,8 +517,8 @@ let%expect_test "clocked_by receive (SPI target, mode 0) from pins: ui0 sck, ui1
   chan t 0 ~base:0x100 ~size:16;
   (* net 0 = cond entry 0 = pin 15 (ui0, the clock), a plain copy; port
      16 (ui1) is clocked by it *)
-  write t 0x3280 (le16 15);
-  write t 0x3282 (le16 (Js_asic.Cond.lut (fun ~a ~a':_ ~b:_ ~b':_ -> a)));
+  write t (H.cond_addr 0 0) (le16 15);
+  write t (H.cond_addr 0 1) (le16 (Js_asic.Cond.lut (fun ~a ~a':_ ~b:_ ~b':_ -> a)));
   let prog =
     port_cfg 16 ~mode:[ P.m_ck; P.m_erise ] ~a:0 ~b:1
     @ A.
@@ -576,8 +577,8 @@ let shared_clock ?(cod = false) ~cpol ~drv () =
   and b = 4
   and n = 4 in
   let w = n * (a + b) in
-  write t 0x3210 [ 1; 2; 2; 2 ];
-  write t 0x3220 [ drv; 0; 0; 4; 5 ];
+  write t (H.cknet_addr 0) [ 1; 2; 2; 2 ];
+  write t (H.pindrv_addr 0) [ drv; 0; 0; 4; 5 ];
   let cfg pt =
     [ A.pcfgi pt P.r_a a
     ; A.pcfgi pt P.r_b b
@@ -1328,7 +1329,7 @@ let%expect_test "DBNZ loop, WAIT target, ADDT now, POP nowait, RDP" =
 let%expect_test "CRC narrow / wide, msb / lsb: check values of 123456789" =
   let t = create () in
   (* poly entries, MSB-aligned: 0 CRC-32, 1 CCITT, 2 CRC-16 (ARC) *)
-  write t 0x3050 (le32 0x04C11DB7 @ le32 0x10210000 @ le32 0x80050000);
+  write t (H.poly_addr 0) (le32 0x04C11DB7 @ le32 0x10210000 @ le32 0x80050000);
   let msg = List.map (String.to_list "123456789") ~f:Char.to_int in
   let run init per fin = A.(init @ List.concat_map msg ~f:(fun c -> ldi 7 c :: per) @ fin @ [ done_ ]) in
   (* CRC-32/BZIP2: wide, msb, init and xorout ffffffff *)
@@ -1597,7 +1598,7 @@ let%expect_test "an undefined opcode stops the thread: failed, code 255" =
     start t 0 0;
     run t 400;
     let s = status t 0 in
-    let code = List.hd_exn (read t 0x3011 1) in
+    let code = List.hd_exn (read t (H.thread_addr 0 + 1) 1) in
     Stdio.printf "%-16s status %d (failed %d) code %d, word %d\n" name s ((s lsr 2) land 1) code (List.hd_exn (mem t 0 1)));
   Stdio.printf "FAIL #255 encodes: %b\n" (try ignore (B.encode_a (B.Fail { e = 255 }) : int); true with Invalid_argument _ -> false);
   [%expect {|

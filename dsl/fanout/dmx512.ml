@@ -77,7 +77,11 @@ let fixture = function
         active := gnd;
         slot_no := zero 16;
         wait (is dmx_rx high) (* the BREAK ends *);
-        wait (is dmx_rx low) ~timeout:(us 8) ~else_:[ goto Start ];
+        (* a MAB of 8 us is legal (E1.11 Table 6, received): its start
+           bit falls 480 cycles after the rise, when an 8 us timeout has
+           just expired, so the short-MAB window ends 3 cycles earlier
+           (docs/verification-oracles.md, the DMX512 sweep) *)
+        wait (is dmx_rx low) ~timeout:(ns 7950) ~else_:[ goto Start ];
         report Short_mab (zero 12);
         goto Waiting ]
   | Start ->

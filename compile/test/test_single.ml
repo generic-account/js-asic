@@ -6,13 +6,15 @@ module R = Protodsl.Barrel_model
 module P = Protodsl.Proto.Barrel
 module CN = Protodsl.Cond_net
 module J = Js_asic
+module Pkg = Chip_pkg.Pkg
 
 let fails = ref 0
 let check name ok = if not ok then (incr fails; Printf.printf "FAIL %s\n" name)
 
 let () =
   check "threads" (P.threads = J.Barrel.threads);
-  check "ports" (P.ports = J.Barrel.ports && J.Bisa.ports = J.Barrel.ports && J.Cond.chip.pins = J.Barrel.ports);
+  check "ports" (P.ports = J.Barrel.ports);
+  check "pins" (J.Bisa.ports = Pkg.pins && J.Cond.chip.pins = Pkg.pins && J.Bchip.ports = J.Barrel.ports);
   check "~on entries" (P.ons = J.Barrel.on_entries);
   check "cond entries" (P.watches = J.Cond.chip.entries && CN.entries = J.Cond.chip.entries && J.Bisa.cond_entries = J.Cond.chip.entries);
   check "cond low entries" (CN.low_entries = J.Cond.chip.cnt_entries);
@@ -24,6 +26,20 @@ let () =
   (* tport.ml's x8: 1, every 2^(t/2)-th, every 2^t-th cycle, the rule Cond.tick_unit states *)
   check "tport ticks" (List.for_all (fun (x8, u) -> J.Cond.tick_unit ~tick:t x8 = u) R.ticks && List.length R.ticks = 3);
   check "tport phase_max" (R.phase_max = (1 lsl J.Tport.default.w) - 1)
+
+(* The chip package (hw/pkg/pkg.ml, CHIP_PKG): the one record; every
+   reader's figure is its (compile/test/dune runs this under every
+   package) *)
+let () =
+  let pkg = Pkg.current in
+  check (Printf.sprintf "package %s: threads" pkg.name) (P.threads = pkg.threads && J.Barrel.threads = pkg.threads);
+  check (Printf.sprintf "package %s: ports" pkg.name) (P.ports = pkg.ports && J.Barrel.ports = pkg.ports);
+  check (Printf.sprintf "package %s: ~on entries" pkg.name) (P.ons = pkg.on_entries && J.Barrel.on_entries = pkg.on_entries);
+  check (Printf.sprintf "package %s: slot entries" pkg.name)
+    (P.slots = Pkg.slot_entries pkg && Jscompile.Barrel_image.max_slots = Pkg.slot_entries pkg);
+  let cp = J.Bchip.cond_params () in
+  check (Printf.sprintf "package %s: cond stamps / filters" pkg.name) (cp.stamp_entries = pkg.cond_stamps && cp.filt_entries = pkg.cond_filters);
+  check (Printf.sprintf "package %s: host gap" pkg.name) (J.Bhost.host_gap = J.Host_spi_model.host_gap)
 
 (* The checker charges each op [worst_separation] (docs/single-source.md
    C): it must bound [separation] for every pair of ops. Every field the

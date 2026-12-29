@@ -15,7 +15,7 @@ run hw dune build @hw/test/runtest --force
 run xcheck dune build @xcheck/runtest --force
 run compile dune build @compile/test/runtest --force
 run dsl dune build @dsl/runtest --force
-formal() { mkdir -p _build/verify/src && _build/default/hw/bin/gen.exe --top barrel _build/verify/src formal && make formal; }
+formal() { mkdir -p _build/verify/src && _build/default/hw/bin/gen.exe _build/verify/src formal && make formal; }
 run formal formal
 run prove make prove
 skip prove || grep -E "^--- |^(REFUTED|STUB|UNKNOWN) " "$L/prove.log" | cut -c1-160

@@ -27,6 +27,7 @@ let image : Bh.image =
   ; conds = []
   ; cknets = []
   ; pindrv = []
+  ; pinmux = []
   ; boot = None
   ; gaps = []
   }

@@ -2012,13 +2012,20 @@ module Barrel = struct
 
   type instance = Ir.instance
 
-  let threads = 8
-  let slots = 8
-  let ports = 20 (* TT leaves 20 pins after the host SPI (Barrel.ports; compile/test/test_single.ml) *)
+  (* the chip package's (hw/pkg/pkg.ml, CHIP_PKG; the default: 8 threads,
+     8 slot entries, 20 ports, 4 ~on). A pin mux package has [ports]
+     ports for the pins a program uses (its clock pins included: an
+     estimate, the image builder allocates them); a 1P package keeps one
+     slot entry empty for the host. compile/test/test_single.ml pins each
+     to hw/src's *)
+  let pkg = Chip_pkg.Pkg.current
+  let threads = pkg.threads
+  let slots = Chip_pkg.Pkg.slot_entries pkg
+  let ports = pkg.ports
   let watches = Cond_net.entries (* the chip's condition entries *)
   let low_entries = Cond_net.low_entries (* those with a counter, stamp, filter, net *)
   let flags = 8
-  let ons = 4
+  let ons = pkg.on_entries
 
   type xfer = {
     line : string;
@@ -2138,7 +2145,8 @@ module Barrel = struct
     let ns = List.map (fun (i : instance) -> (i, needs ~sram_words i.process)) instances in
     let th = List.length instances in
     let sl = List.fold_left (fun a (_, n) -> match (a, n.slots) with Some a, Some s -> Some (a + s) | _ -> None) (Some 0) ns in
-    let po = List.fold_left (fun a (_, n) -> a + n.ports) 0 ns in
+    (* with the pin mux a pin we clock through a clock net needs no port *)
+    let po = List.fold_left (fun a (_, n) -> a + n.ports - if pkg.mux then n.clocks else 0) 0 ns in
     let seen = Hashtbl.create 8 in
     let words =
       List.fold_left
@@ -2150,7 +2158,10 @@ module Barrel = struct
     @ (match sl with
       | Some s when s > slots -> [ Printf.sprintf "program %s: its threads need %d slots (%s); the slot table has %d" prog s (who (fun n -> so n.slots)) slots ]
       | _ -> [])
-    @ (if po > ports then [ Printf.sprintf "program %s: %d ports (one per pin each thread uses: %s); the chip has %d" prog po (who (fun n -> string_of_int n.ports)) ports ] else [])
+    @ (if po > ports then
+         [ (if pkg.mux then Printf.sprintf "program %s: %d pins used as ports (each thread's: %s); package %s has %d ports (pin mux)" prog po (who (fun n -> string_of_int n.ports)) pkg.name ports
+            else Printf.sprintf "program %s: %d ports (one per pin each thread uses: %s); the chip has %d" prog po (who (fun n -> string_of_int n.ports)) ports) ]
+       else [])
     @ (if words > sram_words then
          [ Printf.sprintf "program %s: about %d program words (one copy per process: %s); the program SRAM holds %d" prog words (who (fun n -> string_of_int n.words)) sram_words ]
        else [])

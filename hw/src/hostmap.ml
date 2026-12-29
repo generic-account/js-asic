@@ -11,6 +11,8 @@ let ctrl_base = 0x3000
 let ctrl_size = 0x100
 let off_slots = 0x00 (* 4 bytes, the staged slot table *)
 let off_commit = 0x04
+let off_running = 0x08 (* read: running / done / failed vectors at 08 09 0A *)
+let off_done = 0x09
 let off_thread t = 0x10 + (4 * t)
 let off_page t = 0x40 + t
 let off_poly k = 0x50 + (4 * k)
@@ -21,6 +23,11 @@ let chan_stride = 8
 
 let ck_src_base = 0x3210
 let pin_drv_base = 0x3220
+
+(* pin mux packages (hw/pkg/pkg.ml): port p's pin at mux_in_base + p, pin
+   q's driving port at mux_out_base + q *)
+let mux_in_base = 0x3240
+let mux_out_base = 0x3260
 
 (* cond commands: CFG entry k field f at cond_base + 8k + 2f; CLR SFLG PAD
    at cond_clr + 0/2/4 *)

@@ -18,16 +18,23 @@ let read ?(fixed = false) addr n =
   bits (header fixed 128 addr @ [ 0 ] @ List.init n (fun _ -> 0))
 ;;
 
+(* The host's extra sclk-low clocks after each byte: a 1P package's
+   (hw/pkg/pkg.ml) data SRAM serves the host only in cycles no thread
+   uses (bchip.ml, "1P"); Bhost.host_gap is this *)
+let host_gap = match Chip_pkg.Pkg.current.data_sram with Chip_pkg.Pkg.One_port -> 16 | Two_port -> 0
+
 (* The waveform of a frame, one (cs, sclk, mosi, sample) per clock (the
    one definition; hw/test/test_barrel.ml and e2e/rtl.ml drive it): cs
    low 2, then per bit mosi with sclk low 2, sclk high 2 (miso sampled in
-   its first), then sclk low 2, cs high 3. Mode 0, 2 clocks per half bit. *)
+   its first), [host_gap] clocks with sclk low after each byte but the
+   last, then sclk low 2, cs high 3. Mode 0, 2 clocks per half bit. *)
 let wave bits =
   let a = ref [] in
   let add n st = for _ = 1 to n do a := st :: !a done in
   add 2 (true, false, false, false);
-  List.iter
-    (fun b ->
+  List.iteri
+    (fun k b ->
+      if k > 0 && k mod 8 = 0 then add host_gap (true, false, false, false);
       add 2 (true, false, b, false);
       add 1 (true, true, b, true);
       add 1 (true, true, b, false))

@@ -399,8 +399,21 @@ let step env st : (st, fin) Either.t list =
       with_fire st [ p ] @@ fun st ->
       let pt = port st p in
       let mode = if reg = 0 then (match b with I m -> Some m | R r -> S.to_int st.r.(r)) else pt.mode in
-      ignore sub;
-      ok (set_port st p { pt with mode })
+      let st = set_port st p { pt with mode } in
+      (* r4-i2c: a [drive] of our open-drain clock's pin is its data port's
+         co (x1, marked by bit 4): co on rests the clock low, off releases
+         it (barrel_lower, Drive of a co clock) *)
+      (match b with
+      | I v when reg = 3 && sub = 1 && v land 16 <> 0 -> (
+          let ck =
+            match List.assoc_opt p env.cert.ports with
+            | Some key -> (match String.split_on_char '/' key with [ _; _; c ] -> int_of_string_opt c | _ -> None)
+            | None -> None
+          in
+          match ck with
+          | Some c -> ok (emit st (E.Drive (c, if v land 1 <> 0 && v land 2 = 0 then Protodsl.Ir.Low else Released)))
+          | None -> unsup "a clock drive (PCFG p%d x1) on a port with no clock in the certificate" p)
+      | _ -> ok st)
   | Pstat { r; p } when B.is_cond_port p ->
       let k = p - 24 in
       let lv, st = sample st (Printf.sprintf "cond%d" k) in

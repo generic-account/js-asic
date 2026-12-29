@@ -155,9 +155,10 @@ def base_libs():
     hw_ppx = ppx_driver("hw", ["ppx_hardcaml", "ppx_jane"])
     ppx_driver("metaquot", ["ppxlib.metaquot"])
     proto_ppx = ppx_driver("proto", [], ["dsl/ppx/ppx_proto.ml"])
-    library("js_asic", "hw/src", HW_PK, [], ppx=hw_ppx)
-    library("protodsl", "dsl/src", ["hardcaml"], [])
-    library("jscompile", "compile", ["hardcaml"], ["protodsl", "js_asic"])
+    library("chip_pkg", "hw/pkg", [], [])
+    library("js_asic", "hw/src", HW_PK, ["chip_pkg"], ppx=hw_ppx)
+    library("protodsl", "dsl/src", ["hardcaml"], ["chip_pkg"])
+    library("jscompile", "compile", ["hardcaml"], ["chip_pkg", "protodsl", "js_asic"])
     return proto_ppx
 
 def verif_srcs(d):
@@ -167,7 +168,7 @@ def verif_srcs(d):
 
 def main(targets):
     proto_ppx = base_libs()
-    libs = ["js_asic", "protodsl", "jscompile"]
+    libs = ["chip_pkg", "js_asic", "protodsl", "jscompile"]
     pk = HW_PK + ["str", "unix"]
     boards = EXAMPLES + FANOUT + ["dsl/boards/all_boards.ml"]
     if "jsc" in targets or "all" in targets:

@@ -279,7 +279,7 @@ let decode_src s =
   else S_free
 
 (* chip port of a pin: bank 0 ui, 1 uo, 2 uio *)
-let ports = 20
+let ports = Chip_pkg.Pkg.pins (* the pin-numbered port space; a package uses Barrel.ports of it *)
 
 (* the condition unit: pseudo-port 24 + k is entry k (section 1) *)
 let cond_entries = 8

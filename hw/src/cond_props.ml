@@ -42,10 +42,10 @@ let p =
   ; cnt_bits = 3
   ; cnt_entries = 2
   ; tick = 2
-  ; stamp_entries = 2
+  ; stamp_entries = min 2 Chip_pkg.Pkg.current.cond_stamps (* the package's (hw/pkg/pkg.ml), scaled: 0 in the mux packages *)
   ; tb = 4
   ; filt_bits = 3
-  ; filt_entries = 2
+  ; filt_entries = min 2 Chip_pkg.Pkg.current.cond_filters
   ; pads = 2
   ; silicon = false
   }
