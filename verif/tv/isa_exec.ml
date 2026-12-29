@@ -264,12 +264,16 @@ let take env p st : st * S.t list =
       | _ -> raise (Stuck_op (Printf.sprintf "IN p%d: no result will come (no keep word queued)" p)))
 
 (* IN's alignment of a result of m bits (tport q[15:16-m], first bit at q[16-m]) to n *)
-let align st (al : B.align) reads n =
+let align ?(lanes = false) st (al : B.align) reads n =
   let m = List.length reads in
   let junk, st = if m < 16 then junk st "q" (16 - m) else (S.zero 1, st) in
   let arr = Array.of_list reads in
-  (* q: bit 16 - m + i = read i *)
-  let q = S.concat_list (List.init 16 (fun j -> let i = 15 - j - (16 - m) in if i >= 0 then arr.(i) else S.bit junk (15 - j))) in
+  (* q: bit 16 - m + i = read i; on a lanes port (mode bit 15, tport
+     section 4) the reads shift MSB first into the low bits: bit m-1-i =
+     read i, the old q above *)
+  let q =
+    if lanes then S.concat_list (List.init 16 (fun j -> let b = 15 - j in if b < m then arr.(m - 1 - b) else S.bit junk (b - m)))
+    else S.concat_list (List.init 16 (fun j -> let i = 15 - j - (16 - m) in if i >= 0 then arr.(i) else S.bit junk (15 - j))) in
   (Sem.align_of al ~n:(Sem.k 5 n) q, st)
 
 let flags_ev pt = S.bor pt.lost pt.mis
@@ -396,14 +400,16 @@ let step env st : (st, fin) Either.t list =
       with_fire st [ p ] @@ fun st ->
       List.concat_map
         (fun (n, st) ->
+          let lanes = match (port st p).mode with Some m -> m land 0x8000 <> 0 | None -> false in
           let st, reads = take env p st in
-          let v, st = align st al reads n in
+          let v, st = align ~lanes st al reads n in
           ok { (setr st r v) with fl = { st.fl with p = flags_ev (port st p) } })
         (counts st n)
   | Inc { ch; p; n; al } ->
       with_fire st [ p ] @@ fun st ->
+      let lanes = match (port st p).mode with Some m -> m land 0x8000 <> 0 | None -> false in
       let st, reads = take env p st in
-      let v, st = align st al reads n in
+      let v, st = align ~lanes st al reads n in
       ok { (emit st (E.Push (chan_id env ch, [ v ]))) with fl = { st.fl with p = flags_ev (port st p) } }
   | Pcfg { p; reg; b; _ } when B.is_cond_port p ->
       (* a cond command: configuration (the image's records), SFLG, CLR *)
