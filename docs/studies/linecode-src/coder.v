@@ -90,7 +90,7 @@ module coder #(parameter S = 8, parameter Z = 1, parameter CAR = 1) (
   assign stop = need | (cf[14] & (s == ends));
   assign aux = (am == 2'd1) ? ~lvl : (am == 2'd2) ? (ar ^ inv) : 1'b0;
   assign aux_on = |am;
-  always @(posedge clock)
+  always @(posedge clock or posedge reset)
     if (reset) begin s <= 0; pl <= 0; ar <= 0; end
     else if (fresh) begin s <= 0; pl <= level; end
     else begin

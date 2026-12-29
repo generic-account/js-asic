@@ -21,6 +21,8 @@ type t = {
   m : int; (* the state at a hunt's match *)
   ends : int; (* a frame's cells after its last bit run until a data cell or this state *)
   tab : entry array array; (* tab.(s).(x), s < states *)
+  base : int; (* the state a fresh start takes (shared.v: the port's base, its code's first row in the bank) *)
+  rx_only : bool; (* a receive table (a hunt before the code): no TX checks; never sent *)
 }
 
 let states c = Array.length c.tab
@@ -29,8 +31,8 @@ let konst r = r.(0).y = r.(1).y
 (* the port's coder state: s and the previous cell's level (din, dout), before inv *)
 type st = { s : int; pl : bool }
 
-(* fresh (from idle, after a segment or a raw word): state 0, the line's level as the previous cell *)
-let fresh ~level = { s = 0; pl = level }
+(* fresh (from idle, after a segment or a raw word): the base state, the line's level as the previous cell *)
+let fresh c ~level = { s = c.base; pl = level }
 let ( ^^ ) a b = a <> b
 
 (* TX, one cell: the level (at E_change), and at E_read the take and the state *)
@@ -42,7 +44,7 @@ let tx_cell c st ~d =
   let x = if tkonst c r then r.(0).y else d ^^ (c.din && st.pl) in
   let e = r.(Bool.to_int x) in
   let lvl = e.y ^^ (c.dout && st.pl) in
-  let aux = match c.aux with Off -> false | Comp -> not lvl | Zout -> e.z in
+  let aux = match c.aux with Off -> false | Comp -> not lvl | Zout -> e.z ^^ (c.dout && st.pl) in
   (lvl ^^ c.inv, aux ^^ c.inv, e.t, { s = e.n; pl = lvl })
 
 (* RX, one cell read: the bit emitted (if any), a violation, the state *)
@@ -71,7 +73,7 @@ let encode ?(level = false) ?(st0 = None) c bits =
       let lvl, aux, take, st' = tx_cell c st ~d in
       go st' (if take then List.tl bits else bits) ((lvl, aux) :: acc)
   in
-  go (match st0 with Some s -> s | None -> fresh ~level) bits []
+  go (match st0 with Some s -> s | None -> fresh c ~level) bits []
 
 let decode ?(level = false) ?(st0 = None) c cells =
   let st, bits, viol =
@@ -79,7 +81,7 @@ let decode ?(level = false) ?(st0 = None) c cells =
       (fun (st, bits, v) cell ->
         let b, vi, st' = rx_cell c st ~cell in
         (st', (match b with Some b -> b :: bits | None -> bits), if vi then v + 1 else v))
-      ((match st0 with Some s -> s | None -> fresh ~level), [], 0)
+      ((match st0 with Some s -> s | None -> fresh c ~level), [], 0)
       cells
   in
   (List.rev bits, viol, st)
@@ -121,8 +123,10 @@ let check ?(max_states = 8) c =
           [ false; true ]
     end
   in
-  walk (0, None);
-  if c.m >= 0 && c.m < ns then walk (c.m, None);
+  if not c.rx_only then begin
+    walk (c.base, None);
+    if c.m >= 0 && c.m < ns then walk (c.m, None)
+  end;
   (* W3: TX's edges without a take (in a constant row only e_y) *)
   let succ s =
     let r = c.tab.(s) in
@@ -137,7 +141,11 @@ let check ?(max_states = 8) c =
       List.iter dfs (succ s);
       color.(s) <- 2)
   in
-  for s = 0 to ns - 1 do dfs s done;
+  (* the states TX reaches from its start (a packed bank holds other codes' rows) *)
+  let reach = Array.make ns false in
+  let rec mark s = if not reach.(s) then (reach.(s) <- true; Array.iter (fun e -> mark e.n) c.tab.(s)) in
+  if not c.rx_only then (mark c.base; if c.m >= 0 && c.m < ns then mark c.m);
+  for s = 0 to ns - 1 do if reach.(s) then dfs s done;
   if c.m < 0 || c.m >= ns then err "match state %d" c.m;
   if c.ends >= ns then err "end state %d" c.ends;
   List.rev !errs
@@ -146,7 +154,6 @@ let check ?(max_states = 8) c =
    next (the checker's due / deposit bounds): longest and shortest paths in
    the take-free DAG (W3) *)
 let cells_per_bit c =
-  let ns = states c in
   let memo = Hashtbl.create 16 in
   (* from state s with a bit to send: cells until it is taken *)
   let rec dist ?(depth = 0) s =
@@ -170,7 +177,7 @@ let cells_per_bit c =
 (* ---- the library: coders as values ---- *)
 
 let e ?(z = false) y t n = { y; z; t; n }
-let mk ?(din = false) ?(dout = false) ?(aux = Off) ?(m = 0) ?(ends = -1) name tab = { name; din; dout; aux; inv = false; m; ends; tab }
+let mk ?(din = false) ?(dout = false) ?(aux = Off) ?(m = 0) ?(ends = -1) name tab = { name; din; dout; aux; inv = false; m; ends; tab; base = 0; rx_only = false }
 
 (* the cells: a function of (state, bit) *)
 let of_fun ?din ?dout ?aux ?m ?ends name ~states f = mk ?din ?dout ?aux ?m ?ends name (Array.init states (fun s -> [| f s false; f s true |]))
@@ -301,6 +308,96 @@ let ami =
       else e false true (2 lor Bool.to_int p))
 
 
+(* ---- the shared bank (linecode-2.md): the image's codes in one table ---- *)
+
+(* a hunt before a code (receive only): the KMP automaton of a cell
+   pattern (in the reader's c' domain) as data rows that take nothing; the
+   match goes to the code's start. The rows follow the code's, and the
+   hunt's first row is the start: the same rows serve the code's sender
+   (base 0) and this receiver (base = the hunt's) *)
+let hunt ~pattern c =
+  let p = Array.of_list pattern and k = List.length pattern in
+  let n0 = states c in
+  (* the longest suffix of (the first j cells, then v) that is a prefix of p *)
+  let next j v =
+    let w = Array.append (Array.sub p 0 j) [| v |] in
+    let lw = Array.length w in
+    let rec try_len l = if l = 0 then 0 else if Array.sub w (lw - l) l = Array.sub p 0 l then l else try_len (l - 1) in
+    try_len (min lw k)
+  in
+  let row j =
+    Array.init 2 (fun xi ->
+        let v = xi = 1 in
+        let j' = next j v in
+        { y = v; z = not v; t = false; n = (if j' = k then c.base else n0 + j') })
+  in
+  { c with name = c.name ^ " (hunt)"; tab = Array.append c.tab (Array.init k row); base = n0; rx_only = true }
+
+(* the hardware's view of a code: aux is always z ^ (dout & pl) ^ inv, so a
+   code without a pin pair gets z = ~y (then the sender's constant rows are
+   the reader's, and a Comp aux is the pin's complement) *)
+let to_hw c = match c.aux with
+  | Zout -> c
+  | Off | Comp -> { c with aux = Zout; tab = Array.map (Array.map (fun e -> { e with z = not e.y })) c.tab }
+
+(* the compiler's packing: the image's codes in one bank, each code's rows
+   at an offset (a code whose rows begin another's, as a hunt's do, shares
+   them); each code comes back over the whole bank, its base, ends and m
+   moved. The bank's per-row end flags are the codes' ends. *)
+let pack ~rows cs =
+  let bank = ref [||] in
+  let place c =
+    let c = to_hw c in
+    let n = states c in
+    let shift off e = { e with n = e.n + off } in
+    let fits off = off + n <= Array.length !bank && Array.for_all (fun x -> x) (Array.init n (fun i -> !bank.(off + i) = Array.map (shift off) c.tab.(i))) in
+    let rec find off = if off + n > Array.length !bank then None else if fits off then Some off else find (off + 1) in
+    let off = match find 0 with
+      | Some o -> o
+      | None ->
+        (* a prefix of this code may already be placed (the code a hunt is before) *)
+        let o = Array.length !bank in
+        bank := Array.append !bank (Array.map (Array.map (shift o)) c.tab); o in
+    (c, off)
+  in
+  (* the biggest first, so a code that begins another (a hunt's) shares its rows *)
+  let order = List.stable_sort (fun (_, a) (_, b) -> compare (states b) (states a)) (List.mapi (fun i c -> (i, c)) cs) in
+  let placed = List.map (fun (i, c) -> (i, place c)) order |> List.sort compare |> List.map snd in
+  let tab = !bank in
+  if Array.length tab > rows then failwith (Printf.sprintf "pack: the codes need %d rows, the bank has %d" (Array.length tab) rows);
+  let endf = Array.make (Array.length tab) false in
+  let cs' = List.map (fun (c, off) ->
+      if c.ends >= 0 then endf.(c.ends + off) <- true;
+      { c with tab; base = c.base + off; ends = (if c.ends >= 0 then c.ends + off else -1); m = c.m + off }) placed in
+  (tab, endf, cs')
+
+(* the bank and port words of shared.v (R rows: SB state bits): entry {n, t, z, y}, row {end, e1, e0};
+   port config x15: 0 on, 1 din, 2 dout, 3 inv, 4 car, 6:5 its net, 8+ base *)
+let sb_of_rows r = if r > 8 then 4 else if r > 4 then 3 else 2
+let row_word ~sb (r : entry array) endf =
+  let en (x : entry) = Bool.to_int x.y lor (Bool.to_int x.z lsl 1) lor (Bool.to_int x.t lsl 2) lor (x.n lsl 3) in
+  en r.(0) lor (en r.(1) lsl (sb + 3)) lor (Bool.to_int endf lsl (2 * (sb + 3)))
+let port_word c = 1 lor (Bool.to_int c.din lsl 1) lor (Bool.to_int c.dout lsl 2) lor (Bool.to_int c.inv lsl 3) lor (c.base lsl 8)
+
+(* 10BASE-T: Manchester (802.3) sent; received after a hunt for the SFD's
+   end: the preamble's cells are (0110)*, and the first 0101 is the SFD's
+   last two bits (11), in any phase (4 hunt rows after Manchester's 3; one
+   bank copy serves both: the sender's base 0, the receiver's 3) *)
+let eth_tx = { manchester with name = "10base-t tx" }
+let eth_rx = hunt ~pattern:[ false; true; false; true ] { manchester with name = "10base-t rx" }
+(* AS-i APM on a pin pair (pin = the + pulse, aux = the - pulse; cells of
+   half a bit): the Manchester (802.3) wave's transitions become pulses, a
+   rise on +, a fall on -, so their signs alternate. State: the level
+   before the bit (0, 1: the first half peeks the bit), then the middle's
+   rise (2) or fall (3), which takes it *)
+let apm =
+  mk ~aux:Zout "as-i apm"
+    [| [| e ~z:false true false 3; e ~z:false false false 2 |] (* level 0: a 0's first half (1) rises; a 1's (0) does not *)
+     ; [| e ~z:false false false 3; e ~z:true false false 2 |] (* level 1: a 0's first half (1) holds; a 1's (0) falls *)
+     ; [| e ~z:false true true 1; e ~z:false true true 1 |] (* the middle of a 1 rises: + *)
+     ; [| e ~z:true false true 0; e ~z:true false true 0 |] (* the middle of a 0 falls: - *) |]
+
+
 (* ---- independent reference encoders (from the specs, not the tables) ---- *)
 
 let ref_nrzi ~level bits =
@@ -350,6 +447,12 @@ let ref_spacewire bits =
   let d = ref false and s = ref false in
   List.map (fun b -> (if b = !d then s := not !s); d := b; (b, !s)) bits
 
+(* APM from the Manchester wave (from a low line): a pulse at each transition, + on a rise, - on a fall *)
+let ref_apm bits =
+  let w = ref_manchester bits in
+  let prev = ref false in
+  List.map (fun l -> let c = (l && not !prev, (not l) && !prev) in prev := l; c) w
+
 (* ---- tests ---- *)
 
 let rnd n = List.init n (fun _ -> Random.bool ())
@@ -367,9 +470,104 @@ let roundtrip ?(level = false) c n =
 
 let codes =
   [ nrz; inverted nrz; nrzi; nrzm; manchester; manchester_ii; biphase_mark; biphase_space; diff_manchester; miller; usb
-  ; hdlc_nrz; hdlc_nrzi; can; ws2812; dshot; nec; sirc; dcc; joybus; peci; knx; arinc; spacewire; ami ]
+  ; hdlc_nrz; hdlc_nrzi; can; ws2812; dshot; nec; sirc; dcc; joybus; peci; knx; arinc; spacewire; ami; apm ]
 
-let () =
+(* ---- the shared bank's tests and shared.v's vectors (linecode-2.md) ---- *)
+
+let bytes_lsb l = List.concat_map (fun v -> List.init 8 (fun k -> (v lsr k) land 1 = 1)) l
+let eth_frame payload = bytes_lsb ([ 0x55; 0x55; 0x55; 0x55; 0x55; 0x55; 0x55; 0xD5 ] @ payload)
+let take_n n l = List.filteri (fun i _ -> i < n) l
+
+(* scenarios: a bank of R rows and up to 6 ports, each a code and a
+   direction, all at once (the events of every port interleaved, any gap) *)
+let scenarios =
+  [ ("eth", 8, [ (eth_tx, `Tx); (eth_rx, `Rx); (manchester, `Rx); (nrz, `Tx); ({ manchester_ii with name = "manchester II" }, `Tx); (inverted nrz, `Rx) ])
+  ; ("usb", 8, [ (usb, `Tx); ({ usb with base = 1 }, `Rx); (nrz, `Tx); (usb, `Rx); (nrz, `Rx); ({ usb with base = 1 }, `Tx) ])
+  ; ("can", 8, [ (can, `Tx); (can, `Rx); (biphase_mark, `Tx); (biphase_mark, `Rx); (can, `Rx); (biphase_mark, `Tx) ])
+  ; ("pulses", 8, [ (ws2812, `Tx); (ws2812, `Rx); (nec, `Tx); (nec, `Rx); (ws2812, `Tx); (nec, `Rx) ])
+  ; ("pairs", 8, [ (arinc, `Tx); (spacewire, `Tx); (arinc, `Tx); (nrzi, `Rx); (nrzi, `Tx); (spacewire, `Tx) ])
+  ; ("ami", 8, [ (ami, `Tx); (arinc, `Tx); (nrzi, `Rx); (ami, `Tx); (nrzi, `Tx); (arinc, `Tx) ])
+  ; ("asi", 8, [ (apm, `Tx); (manchester, `Rx); (nrz, `Tx); (apm, `Tx); (manchester, `Tx); (nrz, `Rx) ])
+  ; ("mix16", 16, [ (usb, `Tx); (can, `Rx); (eth_tx, `Tx); ({ usb with base = 1 }, `Rx); (can, `Tx); (manchester, `Rx) ]) ]
+
+let shared_tests ?dir () =
+  (* 10BASE-T: the receiver hunts the SFD from any cell of the preamble on (the first k cells lost), then reads the payload *)
+  for _ = 1 to 200 do
+    let payload = List.init 16 (fun _ -> Random.int 256) in
+    let cells = levels (fst (encode eth_tx (eth_frame payload))) in
+    let k = Random.int 40 in
+    let rx = List.init (Random.int 6) (fun _ -> false) @ List.filteri (fun i _ -> i >= k) cells in
+    let got, _, _ = decode eth_rx rx in
+    ok "eth: the hunt finds the SFD, the payload follows" (take_n 128 got = bytes_lsb payload)
+  done;
+  List.iter (fun (c : t) -> match check c with [] -> () | es -> List.iter (fun s -> ok (c.name ^ ": " ^ s) false) es) [ eth_tx; eth_rx ];
+  (* packing: each code over the whole bank behaves as alone *)
+  List.iter
+    (fun (name, rows, ports) ->
+      let tab, _, cs = pack ~rows (List.map fst ports) in
+      List.iter2
+        (fun (c0, dir) c ->
+          ok (Printf.sprintf "%s: %s packed, checks" name c.name) (check ~max_states:rows c = []);
+          if dir = `Tx && c0.aux <> Zout then
+            for _ = 1 to 50 do
+              let bits = rnd 30 in
+              ok (Printf.sprintf "%s: %s packed = alone" name c.name)
+                (levels (fst (encode c bits)) = levels (fst (encode c0 bits)))
+            done)
+        ports cs;
+      Printf.printf "bank %-7s %2d of %2d rows: %s\n" name (Array.length tab) rows (String.concat ", " (List.map (fun (c : t) -> Printf.sprintf "%s @%d" c.name c.base) cs)))
+    scenarios;
+  match dir with
+  | None -> ()
+  | Some dir ->
+    List.iter
+      (fun (name, rows, ports) ->
+        let sb = sb_of_rows rows in
+        let tab, endf, cs = pack ~rows (List.map fst ports) in
+        let f = open_out (Printf.sprintf "%s/shared_%s.svec" dir name) in
+        Printf.fprintf f "S %d\n" rows;
+        Array.iteri (fun r row -> Printf.fprintf f "B %d %x\n" r (row_word ~sb row endf.(r))) tab;
+        List.iteri (fun p c -> Printf.fprintf f "P %d %x\n" p (port_word c)) cs;
+        (* each port's events at its own random gaps (0: the next cycle); merged by cycle *)
+        let evs = ref [] in
+        List.iteri
+          (fun p ((_, dir), c) ->
+            let t = ref (5 + Random.int 4) in
+            let add l = evs := (!t, p, l) :: !evs; t := !t + 1 + (if Random.bool () then 0 else Random.int 4) in
+            for _ = 1 to 6 do
+              add (Printf.sprintf "F %d" 0);
+              let st = ref (fresh c ~level:false) in
+              match dir with
+              | `Tx ->
+                let q = ref (rnd 24) and first = ref true in
+                while not (!q = [] && (needs c !st || (frame_end c !st && not !first))) do
+                  first := false;
+                  let d = match !q with b :: _ -> b | [] -> false in
+                  let nd = needs c !st and sp = frame_end c !st in
+                  let l, a, tk, st' = tx_cell c !st ~d in
+                  add (Printf.sprintf "T %d %d %d %d %d %d" (Bool.to_int d) (Bool.to_int l) (Bool.to_int a) (Bool.to_int tk) (Bool.to_int nd) (Bool.to_int sp));
+                  st := st';
+                  if tk then q := List.tl !q
+                done
+              | `Rx ->
+                (* cells this code's sender sends (a 10BASE-T frame for the hunt), one in ~20 flipped *)
+                let sender = if c.rx_only then eth_tx else c in
+                let bits = if c.rx_only then eth_frame (List.init 3 (fun _ -> Random.int 256)) else rnd 24 in
+                let cells = levels (fst (encode sender bits)) in
+                List.iter
+                  (fun l ->
+                    let cell = if Random.int 20 = 0 then not l else l in
+                    let b, v, st' = rx_cell c !st ~cell in
+                    add (Printf.sprintf "R %d %d %d %d" (Bool.to_int cell) (Bool.to_int (b <> None)) (match b with Some true -> 1 | _ -> 0) (Bool.to_int v));
+                    st := st')
+                  cells
+            done)
+          (List.combine ports cs);
+        List.iter (fun (t, p, l) -> Printf.fprintf f "E %d %d %s\n" t p l) (List.sort compare !evs);
+        close_out f)
+      scenarios
+
+let main () =
   Random.init 7;
   Printf.printf "%-22s %6s %s %s %s  %s\n" "coder" "states" "din" "dout" "aux" "cells a bit (min..max)";
   List.iter
@@ -399,6 +597,7 @@ let () =
     ok "dcc" (lv dcc = ref_dcc bits);
     ok "arinc" (fst (encode arinc bits) = ref_arinc bits);
     ok "spacewire" (fst (encode spacewire bits) = ref_spacewire bits);
+    ok "as-i apm" (fst (encode apm bits) = ref_apm bits);
     ok "usb aux" (List.for_all (fun (l, a) -> a = not l) (fst (encode usb bits)))
   done;
   (* USB: seven 1s (no change for 7 cells) is a stuff error *)
@@ -431,6 +630,7 @@ let () =
   let tail = List.filteri (fun i _ -> i >= List.length got - 16) got in
   let want = List.filteri (fun i _ -> i >= List.length bits - 16) bits in
   ok (Printf.sprintf "manchester re-aligns (violations %d)" viol) (viol >= 1 && tail = want);
+  shared_tests ?dir:(if Array.length Sys.argv > 1 then Some Sys.argv.(1) else None) ();
   Printf.printf "%s (%d failures)\n" (if !fails = 0 then "all PASS" else "FAILED") !fails;
   (* vectors for coder.v's testbench: per code the config words, then TX and RX vectors *)
   if Array.length Sys.argv > 1 then begin
@@ -449,7 +649,7 @@ let () =
         for s = Array.length c.tab to 7 do Printf.fprintf f "C %d 0\n" (16 + s) done;
         (* TX: per cell the head bit (d), then the level, aux, take expected *)
         let bits = rnd 64 in
-        let st = ref (fresh ~level:false) and q = ref bits in
+        let st = ref (fresh c ~level:false) and q = ref bits in
         Printf.fprintf f "F\n";
         let first = ref true in
         while not (!q = [] && (needs c !st || (frame_end c !st && not !first))) do
@@ -463,7 +663,7 @@ let () =
         (* RX: the cells sent, one flipped at random every ~20: emit, bit, violation expected *)
         Printf.fprintf f "F\n";
         let cells, _ = encode c (rnd 64) in
-        let st = ref (fresh ~level:false) in
+        let st = ref (fresh c ~level:false) in
         List.iter
           (fun (l, _) ->
             let cell = if Random.int 20 = 0 then not l else l in
@@ -475,3 +675,6 @@ let () =
       codes
   end;
   exit (if !fails = 0 then 0 else 1)
+
+(* run as a script (ocaml coder.ml [vecdir]); a program that links it as a module calls what it needs *)
+let () = if Filename.check_suffix Sys.argv.(0) "coder.ml" then main ()

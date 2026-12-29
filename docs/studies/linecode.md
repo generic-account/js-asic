@@ -606,3 +606,12 @@ x15..x23, and inv on every port.
   stuff, nrzi, pair and manch; `f0nomanch`), and BLOCKS of the
   tport_{uio,lead,uo} variants through hw/barrel_area.sh. They are not
   committed: the branch is not mine.
+
+## 11. Shared coders
+
+[linecode-2.md](linecode-2.md) (2026-12-29) takes this coder to every
+port at once. One bank of code rows is shared by the chip (R = 8), and
+each port has its own row mux and stepper. That is 16.0k µm² for 6 ports,
+against 33.6k for 6 copies of this coder, with the same step function.
+It also changes the resync rule, which 10BASE-T on the coder needs.
+It supersedes section 4.3 (placement) and section 9's per-port choice.
