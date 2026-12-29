@@ -108,7 +108,11 @@ let decode t runs =
 
 (* 7.1.18.1: the host's packets of a transaction (token, data; data,
    ACK) 2 bit times apart, the least it may leave. *)
-let host_gap = 2.
+let env_bits v d = match Sys.getenv_opt v with Some x -> float_of_string x | None -> d
+let host_gap = env_bits "USB_FS_GAP" 2.
+(* idle bit times before a transaction's first packet (and an SOF); USB_FS_IDLE
+   / USB_FS_GAP measure how much the device needs *)
+let host_idle = env_bits "USB_FS_IDLE" 8.
 let answer = function Pkt (p, _) -> Printf.sprintf "PID 0x%x" p | Bad e -> e | Timeout -> "timeout"
 
 (* ---------------- Firmware (the MCU) ---------------- *)
@@ -289,7 +293,7 @@ let transaction h name f =
    ACKs. *)
 let setup h ~addr req =
   transaction h "SETUP" (fun () ->
-      wait_bits h 8.;
+      wait_bits h host_idle;
       send h (token setup_ ~addr ~endp:0);
       wait_bits h host_gap;
       send h (data data0 req);
@@ -301,7 +305,7 @@ let setup h ~addr req =
 let rec in_data h ~addr ~endp ~toggle =
   let r =
     transaction h "IN" (fun () ->
-        wait_bits h 8.;
+        wait_bits h host_idle;
         send h (token in_ ~addr ~endp);
         match receive h with
         | Pkt (p, d) when p = data0 || p = data1 ->
@@ -323,7 +327,7 @@ let rec in_data h ~addr ~endp ~toggle =
 let rec out_data h ~addr ~endp ~toggle d =
   let r =
     transaction h "OUT" (fun () ->
-        wait_bits h 8.;
+        wait_bits h host_idle;
         send h (token out_ ~addr ~endp);
         wait_bits h host_gap;
         send h (data (if toggle then data1 else data0) d);
@@ -375,7 +379,7 @@ let enumerate d =
   wait_bits h 120.;
   (* 8.4.3: SOF tokens; no device answers them. Frame 0x000 and 0x095
      share their low 7 bits with the address in use (0, then 0x15). *)
-  let sof_at frame = wait_bits h 8.; send h (sof frame) in
+  let sof_at frame = wait_bits h host_idle; send h (sof frame) in
   sof_at 0x000;
   let dev_desc = List.assoc (1, 0) descriptors and cfg = List.assoc (2, 0) descriptors in
   check_eq "GET_DESCRIPTOR(device, 64) at address 0" show_hexes dev_desc (control_read h ~addr:0 (get_descriptor 1 0 64));
@@ -392,7 +396,7 @@ let enumerate d =
     (control_read h ~addr:a (get_descriptor 3 1 255));
   control_write h ~addr:a [ 0; 9; 1; 0; 0; 0; 0; 0 ];
   (* EP1 IN: nothing queued, NAK; then two packets: DATA0, DATA1. *)
-  let nak1 () = wait_bits h 8.; send h (token in_ ~addr:a ~endp:1); match receive h with Pkt (p, []) when p = nak -> Ok () | r -> Error (answer r) in
+  let nak1 () = wait_bits h host_idle; send h (token in_ ~addr:a ~endp:1); match receive h with Pkt (p, []) when p = nak -> Ok () | r -> Error (answer r) in
   transaction h "IN1, nothing queued: NAK" nak1;
   s.naks <- s.naks + 1;
   fw.ep1 <- [ [ 0xA1; 0xB2; 0xC3 ]; [ 0x44 ] ];
