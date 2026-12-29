@@ -6,10 +6,20 @@
    read_register / target; fail codes Bus_busy 0, Nack 1,
    Arbitration_lost 2, Stretch_timeout 3.
 
-   One port, SDA's. As the controller it drives SCL with its clock out
-   (open drain, resting low between bytes); SCL is released by a
-   configuration without the clock (Rate), held low by one with it. As a
-   target the port is clocked by SCL. *)
+   Two ports (freeze.md F11, no new hardware): SCL's, open drain, idle
+   released, driven by segments (low t_low, then released); SDA's,
+   clocked by SCL's pin net (Clock_in: sampled at the rise, changed
+   t_hd_dat after the fall), for the controller and the target alike, so
+   the SDA port is configured once, at load. Each SCL cycle the thread
+   releases SCL, waits for its rise (a stretching target, or another
+   controller: clock synchronisation), stamps it and puts the next fall
+   exactly t_high later (At). START / Sr: SDA low by a timed segment with
+   SCL high, the first data word queued behind it (it starts t_hd_dat
+   after SCL's fall); a data word queued behind an RX word starts at the
+   change edge after its read (t_hd_dat after SCL's fall), as does the
+   STOP's low segment. Arbitration: the byte's word with check Arb on the
+   clocked port (tport computes lost in ck mode as in the plain timer;
+   tport_props' legal set has arb only without ck: an open proof item). *)
 open Jscore
 open Core
 open Lib
@@ -18,6 +28,10 @@ let t_low = 78 and t_high = 72 and t_hd_dat = 18 and t_hd_sta = 36 and t_su_sta 
 let bus_busy = 0 and nack_err = 1 and arb_lost = 2 and stretch_timeout = 3
 let ms n = n * 60_000
 
+(* the longest SCL stretch we wait for: 0.5 ms (the old file's 25 ms needs
+   a chunked deadline loop at each SCL cycle; I2C itself sets no bound) *)
+let stretch_max = 30_000
+
 let node () =
   let sda = pin "sda" and scl = pin "scl" in
   proc "i2c_node" [ (sda, `Od); (scl, `Od) ] (fun () ->
@@ -25,12 +39,14 @@ let node () =
       let addr = var "addr" 7 and reg = var "reg" 8 and data = var "data" 8 and w = var "w" 8 and nack = var "nack" 1 in
       let read_data = chan ~to_host:false "read_data" and writes = chan ~to_host:true "writes" in
       let started = edge_while sda ~rising:false scl ~level:true and stopped = edge_while sda ~rising:true scl ~level:true in
-      let scl_high = is_high scl and sda_high = is_high sda in
+      let sda_high = is_high sda in
       let free = entry ~b:(Spin sda) (Spin scl) ~mode:(Held (t_buf - 1)) (fun a _ b _ -> a && b) in
       let target_c = coder ~od:true ~msb:true (Clock_in { clock = scl; sample = Rise; hold = t_hd_dat }) in
-      let ctl_c = coder ~od:true ~msb:true (Clock_out { clock = scl; a = t_low; b = t_high; cpol = false; cpha = false; od_clock = true; stretch = None }) in
-      (* SCL released: the same port without its clock *)
-      let rel_c = { ctl_c with timing = Rate { a = K t_low; b = K t_high } } in
+      let scl_c = coder ~od:true (rate (K t_low) (K t_high)) in
+      (* SCL high: also the net SDA's port is clocked by (one entry) *)
+      let scl_high = is_high scl in
+      (* the controller's SCL time; its cycle count is the target's [data] (never live at once) *)
+      let t = var "t" 16 and n = data in
       let ack0 = Put (sda, tx_word ~last:true (K 0) 1, None) in
       (* ---- target: a machine with ~on (stopped -> on_stop, started -> Address) ---- *)
       let serve ~pre ~on_stop =
@@ -54,41 +70,94 @@ let node () =
           { name = l "Idle"; body = [ Abort (`Port sda); Wait ([ (Fired started, Some (l "Start")) ], None) ] } ]
       in
       (* ---- controller ---- *)
-      let release_scl = [ Config (sda, rel_c); Wait ([ (Level scl_high, None) ], Some (Within (ms 25), Some "c:stretch")) ] in
-      let start_condition = [ Config (sda, rel_c); Put (sda, Seg { level = `Low; len = K 0 }, None); delay t_hd_sta; Config (sda, ctl_c) ] in
-      (* after the last bit: SDA low t_hd_dat after SCL's fall, SCL released t_low later *)
+      (* one SCL cycle from its fall at t: low t_low, released, the rise
+         (stretched as long as the bus holds it low, at most stretch_max), the
+         next fall due t_high after the rise *)
+      (* SCL released (the release item taken: the low phase is over), then
+         read high *)
+      let released = [ Wait ([ (Taken scl, None) ], None); Wait ([ (Level scl_high, None) ], Some (Within stretch_max, Some "c:stretch")) ] in
+      let scl_cycle =
+        [ Put (scl, Seg { level = `Low; len = K t_low }, Some t); Put (scl, Seg { level = `Released; len = K 0 }, None) ]
+        @ released
+        @ [ Stamp t; Set (t, Op (Add, R t, K t_high)) ]
+      in
+      (* START (or Sr), SCL high: SDA low now + 12 (the At's margin), SCL's fall t_hd_sta + 3 later
+         (the first level on the pad, as the SDA's); the first word queued
+         behind the low segment starts t_hd_dat after that fall *)
+      let start_condition =
+        [ Stamp t; Set (t, Op (Add, R t, K 12)); Put (sda, Seg { level = `Low; len = K (t_hd_sta + 3 + t_hd_dat) }, Some t); Set (t, Op (Add, R t, K (t_hd_sta + 3))) ]
+      in
+      (* the code: straight-line pieces and loop blocks, in order *)
+      let blocks = ref [] and cur = ref [] and cur_name = ref "c:go" in
+      let emit l = cur := !cur @ l in
+      let flush next = blocks := !blocks @ [ { name = !cur_name; body = !cur } ]; cur := []; cur_name := next in
+      (* [k] SCL cycles: a loop block counting n *)
+      let sites = ref 0 in
+      let clk k =
+        if k = 1 then emit scl_cycle
+        else (
+          incr sites;
+          let l = Printf.sprintf "c:clk%d" !sites in
+          emit [ Set (n, K k) ];
+          flush l;
+          emit (scl_cycle @ [ Set (n, Op (Sub, R n, K 1)); If (Op (Ne, R n, K 0), [ Goto l ], []) ]);
+          flush (l ^ "_"))
+      in
+      (* a byte we send, with arbitration, and the ACK slot queued behind
+         it (released; a loss drops it): 8 cycles, the word read back, a
+         loss goes to [lost]; then the slot's cycle *)
+      (* last: nothing need follow (Sr, STOP: no underrun) *)
+      let ack_slot = [ Put (sda, Word { v = K 0; n = K 1; drive = false; read = true; check = `No; rep = false; last = true; raw = false }, None) ] in
+      let byte_arb v ~lost =
+        emit ([ Put (sda, Word { v; n = K 8; drive = true; read = true; check = `Arb; rep = false; last = false; raw = false }, None) ] @ ack_slot);
+        clk 8;
+        emit [ Get (sda, w, 8); If (Ev (Flag sda), [ Goto lost ], []) ];
+        clk 1;
+        emit [ Get (sda, nack, 1); If (R nack, [ Goto "c:nack" ], []) ]
+      in
+      (* STOP, after a slot's rise: SDA low t_hd_dat after the fall (queued
+         behind the slot's word), SCL released t_low after it, t_su_sto,
+         SDA released; it must read high within t_rise *)
       let stop =
-        [ Put (sda, Seg { level = `Released; len = K t_hd_dat }, None); Put (sda, Seg { level = `Low; len = K t_low }, None) ] @ release_scl
+        [ Put (sda, Seg { level = `Low; len = K 0 }, None); Put (scl, Seg { level = `Low; len = K t_low }, Some t); Put (scl, Seg { level = `Released; len = K 0 }, None) ]
+        @ released
         @ [ delay t_su_sto; Put (sda, Seg { level = `Released; len = K 0 }, None); Wait ([ (Level sda_high, None) ], Some (Within t_rise, Some "c:lost")) ]
       in
-      (* a byte with arbitration and its ACK read: on a loss the port reads on and drops the ACK item *)
-      let byte_arb v ~lost =
-        [ Put (sda, Word { v; n = K 8; drive = true; read = true; check = `Arb; rep = false; last = false; raw = false }, None);
-          Put (sda, rx_word 1, None);
-          Get (sda, w, 8);
-          If (Ev (Flag sda), [ Goto lost ], []);
-          Get (sda, nack, 1);
-          If (R nack, stop @ [ End (Some nack_err) ], []) ]
-      in
-      let address_byte rwv = [ Set (addr, R device) ] @ byte_arb (Op (Or, Op (Shl, R addr, K 1), K rwv)) ~lost:"c:addr_lost" in
+      emit [ Wait ([ (Level free, None) ], Some (Within (ms 1), Some "c:busy")) ];
+      emit start_condition;
+      emit [ Set (addr, R device) ];
+      byte_arb (Op (Shl, R addr, K 1)) ~lost:"c:addr_lost";
+      emit [ Set (reg, R register) ];
+      byte_arb (R reg) ~lost:"c:reg_lost";
+      (* Sr: SCL's fall, low t_low (SDA released after the ACK), released,
+         t_su_sta (the START's 12 cycles' margin counted in); SDA must
+         still be high *)
+      emit [ Put (scl, Seg { level = `Low; len = K t_low }, Some t); Put (scl, Seg { level = `Released; len = K 0 }, None) ];
+      emit released;
+      emit [ delay (t_su_sta - 9); If (Op (Eq, Pin sda, K 0), [ End (Some arb_lost) ], []) ];
+      emit start_condition;
+      byte_arb (Op (Or, Op (Shl, R addr, K 1), K 1)) ~lost:"c:addr_lost";
+      emit [ Put (sda, rx_word 8, None); Put (sda, tx_word ~last:true (K 1) 1, None) ];
+      clk 8;
+      emit [ Get (sda, value, 8) ];
+      clk 1;
+      emit (stop @ [ End None ]);
+      flush "";
       let read_register =
-        [ { name = "c:go";
-            body =
-              [ Wait ([ (Level free, None) ], Some (Within (ms 1), Some "c:busy")) ] @ start_condition @ address_byte 0
-              @ [ Set (reg, R register) ] @ byte_arb (R reg) ~lost:"c:reg_lost"
-              (* the repeated START: SCL low t_low after the ACK, released, t_su_sta, SDA still high *)
-              @ [ Put (sda, Seg { level = `Released; len = K t_low }, None) ] @ release_scl
-              @ [ delay t_su_sta; If (Op (Eq, Pin sda, K 0), [ End (Some arb_lost) ], []) ] @ start_condition @ address_byte 1
-              @ [ Put (sda, rx_word 8, None); Put (sda, tx_word ~last:true (K 1) 1, None); Get (sda, value, 8) ]
-              @ stop @ [ End None ] };
-          { name = "c:busy"; body = [ End (Some bus_busy) ] };
-          { name = "c:stretch"; body = [ End (Some stretch_timeout) ] };
-          { name = "c:lost"; body = [ End (Some arb_lost) ] };
-          { name = "c:reg_lost"; body = [ Abort (`Port sda); Config (sda, rel_c); End (Some arb_lost) ] };
-          (* lost in an address byte: the rest of the winner's address was read into w; serve it as a target *)
-          { name = "c:addr_lost";
-            body = [ Abort (`Port sda); Config (sda, target_c); Set (addr, Op (Shr, R w, K 1)); Abort (`Cond stopped); Abort (`Cond started); On [ (Fired stopped, "l:Stop"); (Fired started, "l:Start") ]; Goto "l:Address_ack" ] };
-          { name = "l:Lost"; body = [ End (Some arb_lost) ] } ]
+        { name = "c:init"; body = [ Config (sda, target_c); Config (scl, scl_c) ] }
+        :: !blocks
+        @ [ { name = "c:nack"; body = stop @ [ End (Some nack_err) ] };
+            { name = "c:busy"; body = [ End (Some bus_busy) ] };
+            { name = "c:stretch"; body = [ End (Some stretch_timeout) ] };
+            { name = "c:lost"; body = [ End (Some arb_lost) ] };
+            { name = "c:reg_lost"; body = [ Abort (`Port sda); End (Some arb_lost) ] };
+            (* lost in an address byte: the rest of the winner's address was
+               read into w (the word went on as a read, its tail waits for
+               the winner's fall); serve it as a target, the ACK queued
+               behind that tail *)
+            { name = "c:addr_lost";
+              body = [ Set (addr, Op (Shr, R w, K 1)); Abort (`Cond stopped); Abort (`Cond started); On [ (Fired stopped, "l:Stop"); (Fired started, "l:Start") ]; Goto "l:Address_ack" ] };
+            { name = "l:Lost"; body = [ End (Some arb_lost) ] } ]
         @ serve ~pre:"l:" ~on_stop:"Lost"
       in
       [ { tr_name = "read_register"; blocks = read_register };

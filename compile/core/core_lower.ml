@@ -41,7 +41,7 @@ module Lay = Jscompile.Barrel_layout
 module C = Jscompile.Barrel_code
 
 (* the schedule check's view of a port's timing *)
-type pinfo = { p : int; p_top : int; (* cycles a bit at top speed *) sample : int; ours_clock : bool; pause : bool }
+type pinfo = { p : int; p_top : int; (* cycles a bit at top speed *) sample : int; ours_clock : bool; pause : bool; free : bool (* the thread's own clock times it: no obligations *) }
 
 type meta =
   | Mnone
@@ -87,6 +87,7 @@ type env = {
   load : (int * coder) list; (* pin id -> its load-time coder (Core.Load) *)
   mutable at_load : bool; (* lowering an entry block's Load.prefix *)
   drv_free : (int, unit) Hashtbl.t; (* pins whose later Configs need no DRV (below) *)
+  mutable driven : int list; (* pin ids the transaction being lowered puts driven items on *)
 }
 
 let emit e ?(m = Mnone) o =
@@ -296,13 +297,18 @@ let tinfo_of e k (pn : pin) (c : coder) =
   (* a run-time a or b: 8 cycles (the core states no bound; the schedule check needs one) *)
   let cv = function K n -> n | _ -> 8 in
   match c.timing with
-  | Rate { a; b } -> { p = k; p_top = cv a + cv b; sample = cv a; ours_clock = false; pause = false }
+  | Rate { a; b } -> { p = k; p_top = cv a + cv b; sample = cv a; ours_clock = false; pause = false; free = false }
   | Clock_in { clock; _ } ->
       let mp = match e.pl.min_period clock.p_name with Some m -> m | None -> 10 in
       ignore pn;
-      { p = k; p_top = mp; sample = mp / 2; ours_clock = false; pause = false }
-  | Clock_out { a; b; stretch; _ } -> { p = k; p_top = a + b; sample = a; ours_clock = true; pause = stretch <> None }
-  | Edges _ -> { p = k; p_top = 1; sample = 0; ours_clock = false; pause = false }
+      (* a clock pin this transaction drives itself (its own port's items:
+         an I2C controller's SCL): its edges come only from the thread's own
+         later Puts, so an item cannot be late for them nor a result
+         overrun: the schedule check keeps no timeline for this port *)
+      let ours = List.mem clock.p_id e.driven in
+      { p = k; p_top = mp; sample = mp / 2; ours_clock = ours; pause = ours; free = ours }
+  | Clock_out { a; b; stretch; _ } -> { p = k; p_top = a + b; sample = a; ours_clock = true; pause = stretch <> None; free = false }
+  | Edges _ -> { p = k; p_top = 1; sample = 0; ours_clock = false; pause = false; free = false }
 
 let need_pin e k m x =
   let m0, x0 = Option.value ~default:(0, []) (List.assoc_opt k e.pneeds) in
@@ -647,7 +653,7 @@ let lower ?(nregs = 6) (pl : place) (pr : process) =
   let e =
     { pl; home = Hashtbl.create 16; coders = Hashtbl.create 8; out = []; fresh = 0; polys = []; checked = Hashtbl.create 4; cache = None; centry = Hashtbl.create 8;
       chans = Hashtbl.create 8; tables = Hashtbl.create 4; flags = Hashtbl.create 4; nets = Hashtbl.create 4; lconds = []; netl = []; pneeds = []; boot = []; co = []; max_on;
-      load = List.map (fun ((p : pin), c) -> (p.p_id, c)) (Core.Load.configs pr); at_load = false; drv_free = Hashtbl.create 4 }
+      load = List.map (fun ((p : pin), c) -> (p.p_id, c)) (Core.Load.configs pr); at_load = false; drv_free = Hashtbl.create 4; driven = [] }
   in
   (* the pins whose later Configs need no DRV (config, above) *)
   List.iter
@@ -716,6 +722,15 @@ let lower ?(nregs = 6) (pl : place) (pr : process) =
   List.iter
     (fun t ->
       entries := t.tr_name :: !entries;
+      e.driven <- [];
+      List.iter
+        (fun b ->
+          iter_stmts
+            (function
+              | Put (p, Word { drive = true; _ }, _) | Put (p, Seg { level = `Low | `High; _ }, _) -> e.driven <- p.p_id :: e.driven
+              | _ -> ())
+            b.body)
+        t.blocks;
       label e ("tr:" ^ t.tr_name);
       List.iteri
         (fun i b ->
