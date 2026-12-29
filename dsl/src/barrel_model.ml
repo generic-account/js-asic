@@ -1477,7 +1477,10 @@ let transfer st (line : line) ~recv (hunt : hunt option) (its : node list) =
   | _ -> ());
   (* the nets (condition entries) the port may read: a clock pin, a
      separate rx pin a send reads back (the lowering's rnet: line_conf) *)
-  (match line.timing with Clocked { clock; _ } | Clocked_by { clock; _ } -> ignore (Cond_net.net st.cn clock) | _ -> ());
+  (match line.timing with
+  | Clocked { clock; _ } -> ignore (Cond_net.net st.cn clock)
+  | Clocked_by { clock; _ } -> ignore (Cond_net.net ~filt:(Cond_net.clock_filt clock) st.cn clock) (* r4-netf *)
+  | _ -> ());
   (match (line.tx, line.rx) with Some t, Some r when t.pin_id <> r.pin_id && (not recv) && reads_back its -> ignore (Cond_net.net st.cn r) | _ -> ());
   (match line.timing with
   | Pulses { zero; one; _ } ->

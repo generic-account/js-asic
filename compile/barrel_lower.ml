@@ -4423,8 +4423,7 @@ let line_conf st (l : line) ~recv ~chars ~readback =
         (* /r3-b1 *)
   | Clocked_by { clock; sample; t_hold; _ } ->
       (* r4-netf: an open-drain clock (I2C's SCL) through the filter *)
-      let filt = if Cond_net.netf && clock.kind = Open_drain then Cond_net.od_filt else 1 in
-      let k = net_of ~filt st clock in
+      let k = net_of ~filt:(Cond_net.clock_filt clock) st clock in
       ({ mode = base lor Pm.ck lor Pm.csel k lor edge_bit sample; pa = time_min t_hold; pb = 1; ext = rnet }, None)
   | Pulses _ -> assert false
 

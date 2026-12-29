@@ -97,6 +97,9 @@ let cascade = Chip_pkg.Pkg.has Chip_pkg.Pkg.current "cascade"
    t_SP) are dropped, the net is N cycles later than the pin's *)
 let netf = Chip_pkg.Pkg.has Chip_pkg.Pkg.current "netf" && Chip_pkg.Pkg.current.cond_filters > 0
 let od_filt = 4
+
+(* the filter of a followed clock's net (the compiler's and the checker's) *)
+let clock_filt (clock : pin) = if netf && clock.kind = Open_drain then od_filt else 1
 let pair_max = max_thr * 4096 (* ticks of u in a pair: A <= 4095 *)
 
 type piece = Single of int * int | Pair of { lo_thr : int; ts : int; hi_thr : int }
