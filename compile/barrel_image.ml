@@ -1122,6 +1122,7 @@ let build ?(caps = Barrel_caps.current ()) ?(asks = []) ~board (members : (Ir.in
       pindrv = !pindrv;
       boot = boot_pc;
       pinmux;
+      chip_id = H.chip_id;
       gaps = !gaps;
     }
   in

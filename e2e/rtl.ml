@@ -286,6 +286,8 @@ let go t =
   (* the calls made before cycle 0 wait behind the load and the boot *)
   let pre = List.of_seq (Queue.to_seq t.jobs) in
   Queue.clear t.jobs;
+  (* the chip's ID first (Bhost 9): the image's package and versions *)
+  submit t H.id_ops (fun res -> H.check_id t.img (List.concat res));
   submit t (H.load_ops t.img) (fun _ -> ());
   if not (run_until_idle t) then failwith "e2e: the load did not finish";
   (match t.img.boot with
@@ -509,6 +511,7 @@ let probe prog =
       cknets = [];
       pindrv = [];
       pinmux = [];
+      chip_id = H.chip_id;
       boot = None;
       gaps = [];
     }

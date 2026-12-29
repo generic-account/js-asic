@@ -1,5 +1,5 @@
 (* Program image and host protocol of the barrel chip (bchip.ml).
-   Interface version [version] = 8 (2: ISA A rev 2's port per pin: the
+   Interface version [version] = 9 (2: ISA A rev 2's port per pin: the
    port binding is the thread line -> chip ports map; clock nets, pin
    drivers and the boot program. 3: pin drivers 1 + j, the shared clock of
    clock nets 2j and 2j + 1, and 3, of all four; 4: each entry's first
@@ -12,7 +12,10 @@
    chip packages (hw/pkg/pkg.ml): the image names its package (pkg), and
    in a pin mux package each port's pin (pinmux, loaded into bchip's mux
    registers); a 1P package's host keeps [host_gap] (section 2). The
-   default package's image has neither record). The
+   default package's image has no pinmux record; 9: the chip ID, a
+   read-only register (bchip 0x32E0: the package and the interface
+   versions), recorded in the image (id) and checked by the host before
+   it loads). The
    owner of both: this file. Writers:
    compile/barrel_image.ml (jsc -target barrel-a -emit DIR). Readers: the
    e2e harness (e2e/), a board-side host driver.
@@ -44,6 +47,9 @@
                  of all four: a clock pin data ports clock in turn)
      pkg         (version 8) the chip package the image is for (CHIP_PKG);
                  a reader refuses an image of another package
+     id          (version 9) the chip ID the image is for ([chip_id]):
+                 the package's number and the Bhost, Bisa, Tport and Cond
+                 versions; the host compares it with the chip's (id below)
      pinmux      (version 8, pin mux packages) port k -> its pin (chip
                  pin numbers, as the default chip's ports: uio[k] = k,
                  uo[k] = 8 + k, ui[k] = 15 + k). The image builder
@@ -86,6 +92,7 @@
      cknet <k> <chip port>
      pindrv <pin> <driver>
      pkg <name>                       (version 8)
+     id <b0>,<b1>,...                 (version 9: the chip ID, section 2)
      pinmux <port> <pin>              (version 8)
      boot <pc>
      chan <ch> <base> <size>
@@ -105,6 +112,9 @@
    Host_spi_model builds the bits). Every operation below is a list of
    frames ([op]): Write (addr, bytes) or Read (addr, n); the register map
    is barrel.ml's, bchan.ml's and bchip.ml's.
+     id          (version 9) before the load: read [chip_id]'s length of
+                 bytes at 0x32E0 (bchip's read-only ID register) and
+                 refuse the image unless they are its id ([check_id])
      load        program words: 0x0000 + 4a, 4 bytes little endian (byte 3
                  commits; the word goes in at the first cycle with no
                  issue: the loader writes the program before any thread runs);
@@ -197,7 +207,15 @@
    - copies (Ir.copy): bchip has no copy path. *)
 
 let pkg = Chip_pkg.Pkg.current
-let version = 8
+let version = 9
+
+(* section 2, the chip ID (version 9): what bchip's read-only ID register
+   answers at [id_addr] + k, byte k: the package (Chip_pkg.Pkg.id), then
+   the versions of the interfaces the chip implements: this host protocol,
+   the ISA, the port interface and the condition unit. The image records
+   the ID it was built for (record "id"); the host reads the chip's and
+   refuses to load on a difference ([check_id]) *)
+let chip_id = [ Chip_pkg.Pkg.id pkg; version; Bisa.version; Tport.version; Cond.version ]
 
 (* section 2: the host's extra sclk-low cycles after each byte (1P packages) *)
 let host_gap = Host_spi_model.host_gap
@@ -240,6 +258,7 @@ type image = {
   pindrv : (int * int) list; (* pin -> driver *)
   boot : int option; (* the boot program's PC *)
   pinmux : (int * int) list; (* version 8, pin mux packages: port -> its pin *)
+  chip_id : int list; (* version 9: the chip ID the image is for ([chip_id] when built) *)
   gaps : string list;
 }
 
@@ -278,7 +297,8 @@ let to_string img =
   List.iteri (fun k (a, l, c, t) -> pr "cond %d %x %x %x %d\n" k a l c t) img.conds;
   List.iteri (fun k p -> pr "cknet %d %d\n" k p) img.cknets;
   List.iter (fun (p, v) -> pr "pindrv %d %d\n" p v) img.pindrv;
-  if version >= 7 then pr "pkg %s\n" pkg.name;
+  pr "pkg %s\n" pkg.name;
+  pr "id %s\n" (String.concat "," (List.map string_of_int img.chip_id));
   List.iter (fun (p, q) -> pr "pinmux %d %d\n" p q) img.pinmux;
   Option.iter (fun pc -> pr "boot %d\n" pc) img.boot;
   List.iter (fun c -> pr "chan %d %d %d\n" c.ch c.base c.size) img.chans;
@@ -305,7 +325,7 @@ let of_string s =
   | [] -> failwith "Bhost.of_string: empty");
   let board = ref "" and prog = Hashtbl.create 1024 and data = ref [] and slots = ref (Array.make 8 (-1)) in
   let polys = ref [] and conds = ref [] and chans = ref [] and threads = ref [] and gaps = ref [] in
-  let cknets = ref [] and pindrv = ref [] and boot = ref None and pinmux = ref [] in
+  let cknets = ref [] and pindrv = ref [] and boot = ref None and pinmux = ref [] and chip_id = ref None in
   let upd tid f = threads := List.map (fun t -> if t.tid = tid then f t else t) !threads in
   List.iteri
     (fun i l ->
@@ -320,9 +340,10 @@ let of_string s =
         | [ "cknet"; _; p ] -> cknets := int_of_string p :: !cknets
         | [ "pindrv"; p; v ] -> pindrv := (int_of_string p, int_of_string v) :: !pindrv
         | [ "boot"; pc ] -> boot := Some (int_of_string pc)
-        | [ "pkg"; n ] when version >= 7 ->
+        | [ "id"; ids ] -> chip_id := Some (csv ids)
+        | [ "pkg"; n ] ->
             if n <> pkg.name then failwith (Printf.sprintf "Bhost.of_string: an image for package %s; this chip is %s (CHIP_PKG)" n pkg.name)
-        | [ "pinmux"; p; q ] when version >= 7 -> pinmux := (int_of_string p, int_of_string q) :: !pinmux
+        | [ "pinmux"; p; q ] -> pinmux := (int_of_string p, int_of_string q) :: !pinmux
         | [ "chan"; c; b; z ] -> chans := { ch = int_of_string c; base = int_of_string b; size = int_of_string z } :: !chans
         | [ "thread"; t; inst; process; page; sl ] ->
             threads := !threads @ [ { tid = int_of_string t; inst; process; page = int_of_string page; t_slots = int_of_string sl; entries = []; firsts = []; regs = []; fifos = []; ports = [] } ]
@@ -353,6 +374,7 @@ let of_string s =
     pindrv = List.rev !pindrv;
     boot = !boot;
     pinmux = List.rev !pinmux;
+    chip_id = (match !chip_id with Some l -> l | None -> failwith "Bhost.of_string: no id record");
     gaps = List.rev !gaps;
   }
 
@@ -380,6 +402,17 @@ let cknet_addr k = M.ck_src_base + k
 let pindrv_addr p = M.pin_drv_base + p
 let mux_in_addr p = M.mux_in_base + p
 let mux_out_addr q = M.mux_out_base + q
+let id_addr = M.id_base
+
+(* section 2, id: the chip's ID, read before the load; [check_id] fails
+   unless it is the image's (package, then the interface versions) *)
+let id_ops = [ Read (id_addr, List.length chip_id) ]
+
+let check_id img got =
+  if got <> img.chip_id then
+    let show l = String.concat "," (List.map string_of_int l) in
+    failwith
+      (Printf.sprintf "Bhost.check_id: the chip's ID is %s (package, Bhost, Bisa, Tport, Cond), the image is for %s" (show got) (show img.chip_id))
 let window ch = M.win_base + (M.win_stride * ch)
 let le16 x = [ x land 255; (x lsr 8) land 255 ]
 let le32 x = le16 (x land 0xffff) @ le16 ((x lsr 16) land 0xffff)

@@ -94,6 +94,12 @@ let b8 = mux_pkg "B8" ~threads:6 ~ports:8
 let c = mux_pkg "C" ~threads:4 ~ports:6
 let all = [ default; a; a8; b; b8; c ]
 
+(* a package's number in the chip ID (bchip's ID register, Bhost
+   [chip_id]): its place in [all]. Append new packages; never reorder *)
+let id p =
+  let rec go k = function [] -> invalid_arg ("Chip_pkg.id: " ^ p.name) | q :: r -> if String.equal q.name p.name then k else go (k + 1) r in
+  go 0 all
+
 let check p =
   let bad fmt = Printf.ksprintf (fun s -> invalid_arg ("Chip_pkg " ^ p.name ^ ": " ^ s)) fmt in
   if p.threads < 1 || p.threads > 8 then bad "threads %d (1..8)" p.threads;

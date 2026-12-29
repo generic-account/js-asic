@@ -138,6 +138,21 @@ let map_port t ~port ~pin =
 (* the port the code names for [pin]: itself without the mux, else [p] *)
 let port_for ~pin ~p = if pkg.mux then p else pin
 
+(* Bhost 9: the read-only chip ID, the package and the interface
+   versions, read over SPI as the host does before a load; a write does
+   not change it (Bhost.check_id: compile/test/test_barrel) *)
+let%expect_test "package: the chip ID" =
+  let t = create () in
+  let id () = read t H.id_addr (List.length H.chip_id) in
+  check "ID = Bhost.chip_id" (List.equal Int.equal (id ()) H.chip_id);
+  check "ID byte 0 = the package" (List.hd_exn (id ()) = Chip_pkg.Pkg.id pkg);
+  write t H.id_addr [ 0xAA; 0xAA ];
+  check "ID read-only" (List.equal Int.equal (id ()) H.chip_id);
+  check "the byte after the ID reads 0" (List.hd_exn (read t (H.id_addr + List.length H.chip_id) 1) = 0);
+  Stdio.printf "ok\n";
+  [%expect {| ok |}]
+;;
+
 let%expect_test "package: threads beyond the package never run" =
   let t = create () in
   load t ~org:0 A.[ ldi 0 0x55; st 0 0; done_ ];

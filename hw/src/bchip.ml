@@ -67,6 +67,10 @@
                     not overlap; a group's unused nets repeat a used one).
                     Reset: 0 (own port). A uo port reads back what its pad
                     drives, so also the clock.
+     0x32E0 + k     read-only, the chip ID (Bhost.chip_id, k < 5): the
+                    package's number (Chip_pkg.Pkg.id), then the Bhost,
+                    Bisa, Tport and Cond versions. Constants; the host
+                    checks them against the image before it loads
      0x4000 + 0x100 ch + j   channel ch's data window: even j = low byte of
                     the head word, odd j = high byte; a read of an odd byte
                     pops; a write of an even byte stages, of an odd byte
@@ -158,6 +162,10 @@ let drive_pins = 15 (* uio[0..7], uo[0..6]: ports 0..14 *)
    port k) *)
 let mux_in_base = Hostmap.mux_in_base
 let mux_out_base = Hostmap.mux_out_base
+
+(* the read-only chip ID (Bhost 9) *)
+let id_base = Hostmap.id_base
+let chip_id = Bhost.chip_id
 let port_bits = Chip_pkg.Pkg.port_bits pkg
 
 let silicon () =
@@ -704,6 +712,9 @@ let create (i : _ I.t) : _ O.t =
            }
          ; { valid = in_ pin_drv_base (pin_drv_base + drive_pins)
            ; value = uresize (Barrel.pmux (sel_bottom bus.addr 4) pin_drv ~default:(zero 3)) 8
+           }
+         ; { valid = in_ id_base (id_base + List.length chip_id)
+           ; value = Barrel.pmux (sel_bottom bus.addr 3) (List.map chip_id ~f:(of_int ~width:8)) ~default:(zero 8)
            }
          ]
        @

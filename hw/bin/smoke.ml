@@ -28,6 +28,7 @@ let image : Bh.image =
   ; cknets = []
   ; pindrv = []
   ; pinmux = []
+  ; chip_id = Js_asic.Bhost.chip_id
   ; boot = None
   ; gaps = []
   }

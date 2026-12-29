@@ -1113,6 +1113,16 @@ let () =
     (Printf.sprintf "uart: spare slots to its threads (table %s, used %d of %d)"
        (String.concat " " (Array.to_list (Array.map string_of_int ub.image.slot_table))) ub.slots_used need)
     (Array.for_all (fun t -> t >= 0) ub.image.slot_table && ub.slots_used = need);
+  (* Bhost 9: an image records the chip ID it is for (its text form too);
+     the host refuses another chip's *)
+  let ui = ub.image in
+  check "image: chip ID" (ui.chip_id = Js_asic.Bhost.chip_id && (Js_asic.Bhost.of_string (Js_asic.Bhost.to_string ui)).chip_id = ui.chip_id);
+  check "check_id: the image's ID loads" (match Js_asic.Bhost.check_id ui Js_asic.Bhost.chip_id with () -> true | exception Failure _ -> false);
+  List.iteri
+    (fun k _ ->
+      let other = List.mapi (fun j b -> if j = k then b + 1 else b) Js_asic.Bhost.chip_id in
+      check (Printf.sprintf "check_id: ID byte %d differs, refused" k) (match Js_asic.Bhost.check_id ui other with () -> false | exception Failure _ -> true))
+    Js_asic.Bhost.chip_id;
   (* no spare slots for a thread with port items and a delay from an op's
      issue (dshot's frame gap, ADDT now+: sized for its own count). r4
      (owner decision): the counts that also fit the work between transfers

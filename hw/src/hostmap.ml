@@ -22,6 +22,9 @@ let chan_base = 0x3100
 let chan_stride = 8
 
 let ck_src_base = 0x3210
+
+(* the chip ID (read-only; Bhost [chip_id], bchip "ID"): [id_base] + k *)
+let id_base = 0x32E0
 let pin_drv_base = 0x3220
 
 (* pin mux packages (hw/pkg/pkg.ml): port p's pin at mux_in_base + p, pin
