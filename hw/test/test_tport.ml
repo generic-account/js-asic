@@ -1637,4 +1637,69 @@ let%expect_test "ahead: receive-ahead, the next packet's hunt queued behind the 
     keep true rsy 0 pb 5.0000 gap 3: token 4000/0 2c00/0 2a0/0 5800/0; data ok
     |}]
 ;;
+(* F17: a gated segment (seg with rep) queued behind a repeating RX word
+   waits for the lend end: the host's DATA0 (8 bytes) read by one 8-bit
+   repeating RX word, the gated J segment of [c] cycles queued as soon as
+   that word is current, then (once the segment is current) SYNC + ACK,
+   SE0, J, released. The bytes all read, the reply [c] + 2 cycles after
+   the lend (the first SE0 read), so a fixed time after the host's
+   SE0-to-J. Without rep the segment is an ordinary pending item: the
+   word does not repeat, the stream ends after its first word. *)
+let%expect_test "ahead: a gated segment behind a repeating RX word starts at the lend end (USB ACK)" =
+  let run ~gate ~pb ~c =
+    let h = UA.create () in
+    UA.cfg h ~mode:[ m_idle_lvl, 1; m_rsy, 1; m_erise, 1; m_efall, 1; m_hs, 1 ] ~a:2 ~b:3;
+    line_cfg_a h;
+    UA.cfgx h x_line ((1 lsl xl_rel) lor (1 lsl xl_inv) lor (1 lsl xl_end) lor (1 lsl xl_keep) lor (1 lsl xl_pair));
+    ignore (UA.stop h : int);
+    UA.steps h 3;
+    let o = 40 in
+    let data = [ 0xC3; 0x80; 0x06; 0x00; 0x01; 0x00; 0x00; 0x40; 0x00; 0xBB; 0x29 ] in
+    let bits = bytes_lsb (0x80 :: data) in
+    let wave = host_wave ~o ~pb bits in
+    let nb = List.length (usb_stuff bits) in
+    let j = o + Float.to_int (Float.round_up (pb *. Float.of_int (nb + 2))) in
+    h.other <- (fun t -> fst (wave t));
+    h.nets <- (fun k t -> if k = 0 && Poly.(wave t = (0, 0)) then 1 else 0);
+    ignore (UA.item h ~keep:true ~n:2 0b01 : int) (* KK *);
+    let queue = ref [ `Rx6; `Rx8; `Gseg; `Tx 0x80; `Tx 0xD2; `Se0; `J; `Rel ] in
+    let got = ref [] and lend = ref None in
+    while h.now < 900 do
+      if UA.rxv h = 1 then (
+        let fl = UA.flags h in
+        if fl land 8 <> 0 && Option.is_none !lend then lend := Some h.now;
+        got := snd (UA.read h) :: !got)
+      else (
+        match !queue with
+        | x :: rest when Bits.to_int !(h.oa.txr) = 1 ->
+          queue := rest;
+          ignore
+            (match x with
+             | `Rx6 -> UA.item h ~keep:true ~rep:true ~n:6 0
+             | `Rx8 -> UA.item h ~keep:true ~rep:true ~n:8 0
+             | `Gseg -> UA.item h ~seg:true ~keep:true ~rep:gate ~n:1 c
+             | `Tx v -> UA.item h ~tx:true ~n:8 v
+             | `Se0 -> UA.item h ~seg:true ~tx:true ~mon:true ~n:1 10
+             | `J -> UA.item h ~seg:true ~tx:true ~keep:true ~n:1 5
+             | `Rel -> UA.item h ~seg:true ~keep:true ~last:true ~n:1 1
+              : int)
+        | _ -> UA.step h)
+    done;
+    let r = List.rev !got in
+    let k = UA.first (fun t -> UA.ours_oe h t = 1) ~lo:j ~hi:900 in
+    Stdio.printf "gate %b pb %.4f c %d: %d words, lend %s; J %d, reply %s\n" gate pb c (List.length r)
+      (match !lend with Some t -> Int.to_string t | None -> "-")
+      j (match k with Some t -> Printf.sprintf "%d (+%d)" t (t - j) | None -> "-")
+  in
+  List.iter [ 5.0; 5.0 *. 1.0025; 5.0 *. 0.9975 ] ~f:(fun pb -> run ~gate:true ~pb ~c:20);
+  run ~gate:true ~pb:5.0 ~c:10;
+  run ~gate:false ~pb:5.0 ~c:20;
+  [%expect {|
+    gate true pb 5.0000 c 20: 76 words, lend 525; J 530, reply 547 (+17)
+    gate true pb 5.0125 c 20: 76 words, lend 527; J 532, reply 549 (+17)
+    gate true pb 4.9875 c 20: 76 words, lend 524; J 529, reply 546 (+17)
+    gate true pb 5.0000 c 10: 76 words, lend 525; J 530, reply 537 (+7)
+    gate false pb 5.0000 c 20: 3 words, lend -; J 530, reply -
+    |}]
+;;
 (* ---- end F8 + F9 ---- *)

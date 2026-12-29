@@ -1877,6 +1877,8 @@ let ah_pre = ref false (* the receive being lowered finds its hunt and next item
 let ah_jumps (l : node list) = match List.rev l with (Goto _ | Fail _) :: _ -> true | _ -> false
 let same_expr (a : expr) b = a == b || (try a = b with Invalid_argument _ -> false)
 let use_ahead = ref (flag "JS_BARREL_AHEAD" true)
+(* r4-usbspec: the port whose next send goes behind the gated segment (spec) *)
+let spec_tx : int option ref = ref None (* the port whose next send goes behind the gated segment *)
 (* /r4-ahead *)
 
 let fork ?dead st (f1 : unit -> unit) (f2 : unit -> unit) =
@@ -5700,6 +5702,16 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
       let armed_here = recv && continuing = None && hunt_ = None && (match List.assoc_opt port st.armed with Some n -> List.assoc_opt port st.rxq = Some n && List.mem port st.rx_open | None -> false) in
       if armed_here then x.x_armed <- List.assoc_opt port st.armed;
       (* /r3-a *)
+      (* r4-usbspec: a speculative reply's send: behind the gated
+         segment, on the port as the receive left it (a uniform line:
+         the machine pinned one configuration for both) *)
+      let behind = (not recv) && continuing = None && cport = None && !spec_tx = Some port in
+      if behind then (
+        spec_tx := None;
+        if List.assoc_opt port st.pconf <> Some conf && not (List.mem_assoc port st.pinned) then
+          unsupported "barrel: speculate: the reply's send needs another port configuration than the receive's");
+      if behind then () else (
+      (* /r4-usbspec *)
       if not (recv && (continuing <> None || armed_here || !ah_pre (* r4-ahead *))) then stop_rx st port;
       let skip = runtime_regs line ~port ~cport in
       configure ~skip st port conf;
@@ -5710,7 +5722,7 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
       (* after the new port's own configuration, which the peer's tail overlaps *)
       hand_over st port ~continuing:(continuing <> None);
       (* r4-h3fix: a fresh transfer on another port starts after the send before it *)
-      if continuing = None then ignore (wait_send_end st ~port ~cport);
+      if continuing = None then ignore (wait_send_end st ~port ~cport));
       (* /r4-h3fix *)
       let ckr =
         match cconf with
@@ -5769,7 +5781,7 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
       (* a send's start: a delay (ADDT, AT) so the port starts once the
          first 16 bits are queued (fixed up below, or dropped) *)
       let lead =
-        if (not recv) && continuing = None then (
+        if (not recv) && continuing = None && not behind (* r4-usbspec *) then (
           let a = B.Addt { b = I 0; base = 1 } and at = B.At { p = port } in
           emit st a;
           emit st at;
@@ -6650,6 +6662,60 @@ let pair_chain st (p : pin) sp (l : node list) =
     Some (segs, rest)
 (* /r4-usbfs *)
 
+(* r4-usbspec: a speculative reply (Proto.speculate: [receive; branch c
+   (hold h :: body) ~else_], every path of the body reaching a send on
+   the receive's line through register work and branches). On the
+   machine's receive-ahead port (feature ahead, lend, x9 keep) the gated
+   segment (tport.ml section 10, F17) times the reply: queued behind the
+   receive's last RX item, it waits for the packet's lend end and runs
+   [spec_count] cycles from there, released at the line's idle level;
+   the body's first send queues its words behind it (no stop, no
+   reconfiguration, no timed start), so the reply starts a fixed time
+   after the packet whatever the thread's work on the decision. The
+   abort path stops the port (the segment and the receive's items): the
+   lend's flag stays for the EOP wait (eop_latch). docs/studies/usb-fs.md
+   section 7. *)
+
+let rec spec_reach (line : line) (l : node list) =
+  match l with
+  | Send (l', _) :: _ -> T.same_line l' line
+  | Assign _ :: r -> spec_reach line r
+  | Branch (_, x, y) :: r -> spec_reach line (x @ r) && spec_reach line (y @ r)
+  | _ -> false
+
+(* the speculation after a receive on [rx]'s line: its test, the body
+   without its hold, the hold, the else steps, the steps after *)
+let spec_of (rx : node) (tail : node list) =
+  match (!ahead, rx, tail) with
+  | Some a, Receive (l, Some _, _), Branch (c, Hold (Cycles h) :: body, else_) :: rest when T.same_line l a.ah_line && spec_reach l body ->
+      let ft = lfeat a.ah_port in
+      if ft.ahead && ft.lend then Some (c, body, h, else_, rest) else None
+  | _ -> None
+
+(* the gated segment's cycles: the reference's reply starts [h] (the
+   hold) plus the commit test's cost after the receive's end, which is
+   the lend for a receive whose stream the lend ends (less the ~until's
+   stable time), else its last read (a bit before the lend) *)
+let spec_count (line : line) its ~after =
+  let p = match line.timing with Period { bit; _ } -> time_min bit | _ -> 1 in
+  let off = match find_until its with Some { e = Stable (_, t); _ } -> time_min t | Some _ -> 0 | None -> -p in
+  max 2 (after + off - 2)
+
+(* after the receive's code (its ops since [mark], latest first): the
+   gated segment's OUT right after its last RX item, which it waits
+   behind (the OUT blocks while the item is pending) *)
+let spec_insert st ~mark port (g : B.op) =
+  let n = List.length st.c.rev - mark in
+  let rec go k acc = function
+    | (C.Op (Out { p; f; _ }) as i) :: r when k < n && p = port && (not f.tx) && not f.seg -> Some (List.rev_append acc (C.Op g :: i :: r))
+    | i :: r when k < n -> go (k + 1) (i :: acc) r
+    | _ -> None
+  in
+  match go 0 [] st.c.rev with
+  | Some c -> st.c.rev <- c; st.timed_ops <- g :: st.timed_ops; st.attr <- (g, st.cat) :: st.attr
+  | None -> unsupported "barrel: speculate: the receive's last RX item not found"
+(* /r4-usbspec *)
+
 let rec steps st (l : node list) =
   match l with
   (* r4-usbfs: a pair pin's drives, or its copy's (pair_chain) *)
@@ -6697,11 +6763,26 @@ let rec steps st (l : node list) =
           let bit = match a.ah_line.timing with Period { bit = Cycles b; _ } -> b | _ -> 1 in
           let ok = label st in
           long_timer st (n + (16 * bit)) ~src:(B.src_port a.ah_port 1) ~ok;
-          fork st (fun () -> steps st else_) (fun () -> ());
+          fork st
+            (fun () ->
+              (* r4-usbspec: a hunt that found its pattern as the timer
+                 ran out is taken as found: the timeout's steps (a loop
+                 back here) could outlast the item after the hunt (N1),
+                 whose result would overrun the hunt's *)
+              let r = alloc st in
+              emit st (Evt { rd = r; src = B.src_port a.ah_port 1 });
+              emit st (Bi { kind = Bne; ra = r; imm = 0; target = ok });
+              release st r;
+              steps st else_)
+            (fun () -> ());
           place st ok;
           el_store st;
           st.pend <- []);
       match (match rest with Hold (Cycles _) :: r -> r | r -> r) with
+      | rx :: tail when spec_of rx tail <> None (* r4-usbspec *) ->
+          spec st rx (Option.get (spec_of rx tail)) (fun () ->
+              ah_pre := true;
+              ah_rx st rx ~hook:false)
       | rx :: tail ->
           ah_pre := true;
           ah_rx st rx ~hook:(ah_useful a tail);
@@ -6739,6 +6820,10 @@ let rec steps st (l : node list) =
           el_store st;
           st.pend <- []);
       steps st rest
+  (* r4-usbspec *)
+  | (Receive (l', Some _, _) as rx) :: tail when spec_of rx tail <> None && (match !ahead with Some a -> T.same_line l' a.ah_line | None -> false) ->
+      spec st rx (Option.get (spec_of rx tail)) (fun () -> ah_rx st rx ~hook:false)
+  (* /r4-usbspec *)
   | (Receive (l', Some _, _) as rx) :: tail when (match !ahead with Some a -> T.same_line l' a.ah_line && (!ah_state <> None || ah_useful a tail) | None -> false) ->
       ah_rx st rx ~hook:(ah_useful (Option.get !ahead) tail);
       steps st tail
@@ -6811,6 +6896,48 @@ and ah_rx st rx ~hook =
     ah_state := None;
     if not (List.mem a.ah_port st.rx_open) then st.rx_open <- a.ah_port :: st.rx_open)
 (* /r4-ahead *)
+
+(* r4-usbspec: the receive (lower_rx), the gated segment behind its last
+   RX item, the commit test; commit: the lend's word taken (unless the
+   receive's stream took it), the body with its first send behind the
+   segment; abort: the port stopped, the else steps *)
+and spec st rx (c, body, h, else_, rest) lower_rx =
+  let a = Option.get !ahead in
+  let p = a.ah_port in
+  let its = match rx with Receive (_, _, its) -> its | _ -> [] in
+  let after = h + Protodsl.Proto.Cost.setup (Hold (Cycles h)) + 1 + Protodsl.Proto.Cost.ops c in
+  let n = spec_count a.ah_line its ~after in
+  let t = alloc st in
+  with_cat st "speculation (gated segment)" (fun () -> emit st (Ldi { rd = t; imm = n land 0xFFF }));
+  let mark = List.length st.c.rev in
+  lower_rx ();
+  let g = B.Out { p; r = t; n = N 1; f = { B.no_flags with seg = true; rep = true; keep = a.ah_line.idle <> Low }; msb = false } in
+  spec_insert st ~mark p g;
+  release st t;
+  let lend_taken = find_until its <> None in
+  let l_else = label st and l_end = label st in
+  jump_false st c l_else;
+  branch_arms st
+    (fun () ->
+      with_cat st "speculation (commit)" (fun () ->
+          if not lend_taken then (
+            let r = alloc st in
+            emit st (In { r; p; n = N 1; al = Lsb });
+            release st r));
+      ah_state := None;
+      st.rx_open <- List.filter (( <> ) p) st.rx_open;
+      st.rxq <- List.remove_assoc p st.rxq;
+      st.last_line <- None;
+      spec_tx := Some p;
+      Fun.protect ~finally:(fun () -> spec_tx := None) (fun () -> steps st body);
+      ignore n)
+    (fun () ->
+      with_cat st "speculation (abort)" (fun () -> stop_rx st p);
+      st.last_line <- None;
+      steps st else_)
+    l_else l_end;
+  steps st rest
+(* /r4-usbspec *)
 
 and step st (n : node) =
   (* r4-t: the hold chain's anchor goes on through drives and assignments *)

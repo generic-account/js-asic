@@ -601,6 +601,29 @@ val ( := ) : t -> t -> ('s, 'e) step
 
 val hold : time -> ('s, 'e) step (** exactly this long *)
 
+val speculate :
+  ?else_:('s, 'e) step list -> ?check:('s, 'e) step list -> commit:t -> after:time -> ('s, 'e) step list -> ('s, 'e) step
+(** [speculate ~check ~commit ~after body ~else_]: an answer due a fixed
+    time after the step before it (a reply to a receive), decided on
+    then. [check] runs first (assignments and pushes only: a fixed time),
+    then [commit] is tested (a branch); if it holds, [body] starts
+    exactly [after] (a constant) after this step starts, whatever the
+    check cost; else [else_] runs at once. It means
+    [check; branch commit (hold (after - c) :: body) ~else_], c the
+    check's and the test's cycles (Time), more than which [after] must be
+    (a build error otherwise).
+
+    Its use is what a target may do with it: queue the body's start (its
+    wait, its first word) behind the receive before the decision, and
+    take it back if [commit] is 0 (Barrel: the port's gated segment, the
+    first word after it, PABORT; it does so for a [speculate] right after
+    a receive on a line that ends on a condition (USB's SE0), whose
+    [else_] jumps and whose body reaches a send on that line through
+    branches only; the decision must reach the port before the body's
+    first bit, a check of the target: docs/studies/usb-fs.md section 7).
+    Nothing of the body shows before the decision, so the meaning is the
+    plain steps'. *)
+
 val wait : ?timeout:time -> ?else_:('s, 'e) step list -> ?elapsed:t -> t -> ('s, 'e) step
 (** Until the condition holds; [timeout] after the wait starts (as [hold]
     counts), run [else_] instead (then the steps after the [wait], unless

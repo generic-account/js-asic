@@ -65,7 +65,9 @@
       x9 keep, a lend end leaves the pending item queued (and accepts an
       item written then), which starts as if written to the idle port in
       that cycle; a hunting read that sees the net is dropped and the hunt
-      starts again from the idle line.
+      starts again from the idle line; a gated segment (seg + rep, F17)
+      pending behind a repeating RX word with keep is not taken at the
+      word's last read (the word repeats) and starts at the lend end.
    Also: reads from net[rsel] (rnet); mon / arb per item; STOP drops a
    held result.
    Helpers, for induction: the port's registers equal the ghost's (queue
@@ -403,7 +405,11 @@ let create (i : _ I.t) =
      after it (then that stuff bit's read does) *)
   let pend = stc &: (run' ==: s_k) in
   let lastr = (perd_d &: (gk ==: q0n) &: ~:pend) |: (perd &: stf &: gtrl &: ~:glend) in
-  let take = lastr &: q1v' in
+  (* ahead (F17): a gated segment (seg with rep) behind a repeating RX
+     word, with x9 keep, is not taken at the word's last read (it repeats);
+     it starts at the lend end, as the pending item there *)
+  let ggate = kp &: q1seg &: q1rep &: q0rep &: q0keep &: ~:q0tx &: ~:q0seg in
+  let take = lastr &: q1v' &: ~:ggate in
   let rpt = lastr &: ~:take &: rep' in
   (* es (section 3): an RX word after an RX word waits for its edge from
      that word's last read (a repeat, or the pending RX word) *)

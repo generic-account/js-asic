@@ -77,39 +77,65 @@ let%from_host ep0_in = bits 68 ~depth:2 and ep1_in = bits 68 ~depth:2
 let%to_host out_bytes = bits 8 ~depth:32
 let%to_host events = bits 12
 
-let%var pid = bits 8 and addr = bits 7 and endp = bits 4 and crc_ok = bits 1 and out_count = bits 4
-let%var my_addr = bits 7 and op = bits 2 and arg = bits 7
+let%var pid = bits 8 and tok = bits 16 and out_count = bits 4
+let%var my_addr = bits 7 and want0 = bits 16 and op = bits 2 and arg = bits 7
+let%var crc_ok = bits 1
 let%var stall0 = bits 1 and halt1 = bits 1 and was_setup = bits 1 and good = bits 1
 let%var ep0_out_toggle = bits 1 and ep0_in_toggle = bits 1 and ep1_toggle = bits 1
-let%var ep0_ready = bits 1 and ep0_len = bits 4 and ep0_data = bits 64
-let%var ep1_ready = bits 1 and ep1_len = bits 4 and ep1_data = bits 64
-let%var data_bits = bits 7
+let%var ep0_ready = bits 1 and ep0_len = bits 4 and ep0_data = bits 64 and ep0_bits = bits 7
+let%var ep1_ready = bits 1 and ep1_len = bits 4 and ep1_data = bits 64 and ep1_bits = bits 7
 
 let pid_ok = pid.:[7, 4] ==: ~:(pid.:[3, 0])
 let pid_is p = pid.:[3, 0] ==:. p
 let is_token = pid.:[1, 0] ==:. 0b01
-let is_data = pid.:[2, 0] ==:. 0b011
 let toggle_bit = pid.:[3, 3]
+
+(* A token's 16 bits after its PID, as read (bit 0 first): ADDR(7),
+   ENDP(4), then its CRC5 (8.3.5) in wire order. A token to us for
+   endpoint e is one fixed word: worked out when the address is set
+   (want0, e = 0; e = 1 differs by a constant, [ep1_delta]), so the
+   check after a token is a compare, no CRC (the answer's decision has
+   a few bit times: section 7 of docs/studies/usb-fs.md). The CRC is
+   linear in the 11 bits: each of its bits the XOR of some of them and a
+   constant from init and xor_out, found here by running it. *)
+let crc5_reg bits = List.fold_left (fun r b -> ((r lsl 1) lxor if b <> (r land 0x10 <> 0) then 0x05 else 0) land 0x1F) 0x1F bits
+let crc5_word v = let bits = List.init 11 (fun i -> (v lsr i) land 1 = 1) in crc5_reg bits lxor 0x1F
+(* the 5 bits on the wire, x^4 first, into bits 11..15 *)
+let wire5 c = List.fold_left (fun a j -> if c land (1 lsl (4 - j)) <> 0 then a lor (1 lsl (11 + j)) else a) 0 [ 0; 1; 2; 3; 4 ]
+let token_value v = v lor wire5 (crc5_word v)
+let token_word (a : t) =
+  (* the low 7 bits are the address; the CRC's 5 the XOR of a mask per
+     address bit (and a constant) *)
+  let base = token_value 0 in
+  let mask i = (token_value (1 lsl i) lxor base) lsr 11 in
+  let c5 =
+    List.fold_left (fun acc i -> acc ^: mux2 a.:[i, i] (of_int ~width:5 (mask i)) (zero 5)) (of_int ~width:5 (base lsr 11)) [ 0; 1; 2; 3; 4; 5; 6 ]
+  in
+  c5 @: zero 4 @: a
+let ep1_delta = token_value (1 lsl 7) lxor token_value 0
+let set_addr a = seq [ my_addr := a; want0 := token_word a ]
 
 let report event detail = push events (of_int ~width:4 event @: detail)
 
 type state =
-  | Idle | Command | Packet | Ignore | Data | Data_end | Setup | Out | Busy | In | In0 | In1
+  | Idle | Command | Packet | Ignore | Data | Data_end | Setup | Out | Busy | In_ack0 | In_ack1
   | Reset | Suspended | Asleep | Wake
 
-let packet_head =
-  [ stuffing ~else_:[ goto Ignore ]
-      [ field pid; branch is_token [ crc5 ~ok:crc_ok [ field addr; field endp ] ] ] ]
+let token_head = [ stuffing ~else_:[ goto Ignore ] [ field pid; field tok ] ]
+let pid_head = [ stuffing ~else_:[ goto Ignore ] [ field pid ] ]
+let data_frame =
+  [ stuffing ~else_:[ good := gnd; goto Data_end ]
+      [ field pid; crc16 ~ok:crc_ok [ stream out_bytes ~until:se0_seen ~count:out_count ] ] ]
 
 let handshake p = [ stuffing [ sync; reserved (pid_byte p) ] ]
 
-(* [data_bits]: the length in bits, worked out before the send (inside
-   the frame it would be due in a bit cut short by a resync). *)
-let data_packet toggle data =
+(* [bits]: the length in bits, worked out before (inside the frame it
+   would be due in a bit cut short by a resync). *)
+let data_packet toggle data bits =
   [ stuffing
       [ sync;
         branch toggle [ reserved (pid_byte data1) ] ~else_:[ reserved (pid_byte data0) ];
-        crc16 [ field data ~bits:data_bits ] ] ]
+        crc16 [ field data ~bits ] ] ]
 
 (* EOP: SE0 2 bits, J 1 bit, then release (7.1.13.2). *)
 let eop =
@@ -125,13 +151,22 @@ let eop =
       drive dp high;
       drive dm released (* the copy: inverted D+, low: J *);
       hold (bit_times 1);
-      drive dp released ]
+      drive dp released;
+      (* a timed step: the release lands now, not at the end of the
+         untimed work after an answer (an ACK's reports) *)
+      hold (cycles 1) ]
 
 let send_packet frame = seq [ send usb frame; eop ]
 
 (* 7.1.18.1: a device answers 2 to 6.5 bit times after the EOP (its
-   SE0-to-J). The work since the EOP takes more than 2 (a hold of 2 after
-   it overran 6.5), except in Busy, which holds; [gap]: a timed step, so
+   SE0-to-J). The answers to a token and to a host's DATA are
+   [speculate]d (proto.mli): each starts a fixed time after the packet,
+   decided on after it. [answer_after]: from the token's last bit's read
+   (its EOP's SE0 starts with the next bit, J 2 bits later);
+   [ack_after]: from the DATA's end (se0_seen, a bit into the SE0). *)
+let answer_after = cycles 27 and ack_after = cycles 17
+
+(* Busy's NAK: after the EOP, not speculated. [gap]: a timed step, so
    the send does not continue the receive's grid. *)
 let gap = hold (cycles 1)
 let respond p = seq [ gap; send_packet (handshake p); goto Idle ]
@@ -145,77 +180,86 @@ let end_of_packet =
    (D+ falls). *)
 let next_packet = wait sop ~timeout:(bit_times 18) ~else_:[ goto Idle ]
 
-let serve_in ~halted ~queue ~ready ~len ~data ~toggle ~ep =
-  [ branch halted [ respond stall ];
-    branch (~:ready &: ~:(has_data queue)) [ respond nak ];
-    branch (~:ready) [ pop queue ~into:(len @: data); ready := vdd ];
-    data_bits := len @: zero 3;
-    gap;
-    send_packet (data_packet toggle data);
-    next_packet;
-    rx_packet ~pad:pad_head packet_head;
+(* An IN's answer: every choice made before the token but the endpoint
+   (the IN data popped in Idle) *)
+let serve ~halted ~ready ~data ~bits ~toggle ~after =
+  [ branch halted [ send_packet (handshake stall); goto Idle ];
+    branch (~:ready) [ send_packet (handshake nak); goto Idle ];
+    send_packet (data_packet toggle data bits);
+    goto after ]
+
+(* the host's handshake after our DATA (8.5.2) *)
+let in_ack ~toggle ~ready ~ep =
+  [ next_packet;
+    rx_packet ~pad:pad_head pid_head;
     end_of_packet;
-    branch (pid_ok &: pid_is ack)
-      [ toggle := ~:toggle; ready := gnd; report 4 (of_int ~width:8 ep) ];
+    branch (pid_ok &: pid_is ack) [ toggle := ~:toggle; ready := gnd; report 4 (of_int ~width:8 ep) ];
     goto Idle ]
+
+(* an IN to us, endpoint 0 or 1, its CRC5 right *)
+let tok_x = tok ^: want0
+let in_for_us = (pid ==: pid_byte in_) &: ((tok_x ==:. 0) |: (tok_x ==:. ep1_delta))
+
+(* the host's DATA after SETUP (DATA0 only, 8.5.3) or OUT *)
+let data_ok = crc_ok &: ((pid ==: pid_byte data0) |: (~:was_setup &: (pid ==: pid_byte data1)))
 
 let apply_command =
   seq
-    [ branch (op ==:. 0) [ my_addr := arg ];
+    [ branch (op ==:. 0) [ set_addr arg ];
       branch (op ==:. 1) [ stall0 := vdd ];
       branch (op ==:. 2) [ halt1 := arg.:[0, 0]; ep1_toggle := gnd ] ]
+
+let preload ~ready ~queue ~len ~data ~bits =
+  branch (~:ready &: has_data queue) [ pop queue ~into:(len @: data); bits := len @: zero 3; ready := vdd ]
 
 let device = function
   | Idle ->
       [ branch (has_data commands) [ goto Command ];
-        wait sop ~timeout:(us 100) ~else_:[ goto Idle ];
-        rx_packet ~pad:pad_head packet_head;
-        goto Packet ]
+        preload ~ready:ep0_ready ~queue:ep0_in ~len:ep0_len ~data:ep0_data ~bits:ep0_bits;
+        preload ~ready:ep1_ready ~queue:ep1_in ~len:ep1_len ~data:ep1_data ~bits:ep1_bits;
+        (* a short timeout: a command (set_addr's CRC5 work) is taken
+           soon after it comes, while the bus is idle *)
+        wait sop ~timeout:(bit_times 20) ~else_:[ goto Idle ];
+        rx_packet ~pad:pad_head token_head;
+        speculate ~after:answer_after ~commit:in_for_us ~else_:[ goto Packet ]
+          [ branch (tok_x ==:. 0)
+              (serve ~halted:stall0 ~ready:ep0_ready ~data:ep0_data ~bits:ep0_bits ~toggle:ep0_in_toggle ~after:In_ack0)
+              ~else_:(serve ~halted:halt1 ~ready:ep1_ready ~data:ep1_data ~bits:ep1_bits ~toggle:ep1_toggle ~after:In_ack1) ] ]
   | Command -> [ pop commands ~into:(op @: arg); apply_command; goto Idle ]
   | Packet ->
-      [ branch (~:pid_ok |: ~:is_token) [ goto Ignore ];
+      [ (* first: the speculation's test took most of the SE0 *)
         end_of_packet;
-        branch (~:crc_ok |: (addr <>: my_addr)) [ goto Idle ];
-        branch (pid_is in_) [ goto In ] (* first: its answer is due in 6.5 bit times *);
+        branch (~:pid_ok |: ~:is_token) [ goto Idle ];
+        (* SOF, another address or endpoint, a bad CRC5, or an IN not ours *)
+        branch ((tok <>: want0) |: pid_is in_) [ goto Idle ];
         was_setup := pid_is setup;
-        branch (pid_is setup &: (endp ==:. 0)) [ goto Data ];
-        branch (pid_is out_ &: (endp ==:. 0) &: ~:(has_room out_bytes ~words:(of_int ~width:4 10))) [ goto Busy ];
-        branch (pid_is out_ &: (endp ==:. 0)) [ goto Data ];
-        goto Idle (* SOF, or another endpoint: its EOP is past *) ]
+        branch (pid_is setup) [ goto Data ];
+        branch (pid_is out_ &: ~:(has_room out_bytes ~words:(of_int ~width:4 10))) [ goto Busy ];
+        branch (pid_is out_) [ goto Data ];
+        goto Idle ]
   | Ignore -> [ wait se0_seen ~timeout:(us 100) ~else_:[ goto Idle ]; wait (~:se0); goto Idle ]
   | Data ->
       [ next_packet;
-        rx_packet ~pad:pad_data
-          [ stuffing ~else_:[ good := gnd; goto Data_end ]
-              [ field pid; crc16 ~ok:crc_ok [ stream out_bytes ~until:se0_seen ~count:out_count ] ] ];
-        good := crc_ok &: pid_ok &: is_data;
-        wait (~:se0) ~timeout:(bit_times 3) ~else_:[ good := gnd ];
-        goto Data_end ]
+        rx_packet ~pad:pad_data data_frame;
+        speculate ~after:ack_after ~commit:data_ok ~else_:[ good := gnd; goto Data_end ]
+          [ branch (stall0 &: ~:was_setup) [ send_packet (handshake stall) ] ~else_:[ send_packet (handshake ack) ];
+            good := vdd;
+            goto Data_end ] ]
   | Data_end -> [ branch was_setup [ goto Setup ]; goto Out ]
   | Setup ->
       [ report 5 (good @: gnd @: zero 2 @: out_count);
-        branch (~:good |: ~:(pid_is data0)) [ goto Idle ];
-        ep0_out_toggle := vdd;
-        ep0_in_toggle := vdd;
-        stall0 := gnd;
-        ep0_ready := gnd;
-        respond ack ]
+        branch good [ ep0_out_toggle := vdd; ep0_in_toggle := vdd; stall0 := gnd; ep0_ready := gnd ];
+        goto Idle ]
   | Out ->
       [ report 6 (good @: (toggle_bit ^: ep0_out_toggle) @: zero 2 @: out_count);
-        branch (~:good) [ goto Idle ];
-        branch stall0 [ respond stall ];
-        branch (toggle_bit ==: ep0_out_toggle) [ ep0_out_toggle := ~:ep0_out_toggle ];
-        respond ack ]
-  | Busy -> [ next_packet; wait se0_seen ~timeout:(us 100) ~else_:[ goto Idle ]; wait (~:se0); hold (cycles 6); respond nak ]
-  | In ->
-      [ branch (endp ==:. 0) [ goto In0 ];
-        branch (endp ==:. 1) [ goto In1 ];
+        branch (good &: ~:stall0 &: (toggle_bit ==: ep0_out_toggle)) [ ep0_out_toggle := ~:ep0_out_toggle ];
         goto Idle ]
-  | In0 ->
-      serve_in ~halted:stall0 ~queue:ep0_in ~ready:ep0_ready ~len:ep0_len ~data:ep0_data ~toggle:ep0_in_toggle ~ep:0
-  | In1 -> serve_in ~halted:halt1 ~queue:ep1_in ~ready:ep1_ready ~len:ep1_len ~data:ep1_data ~toggle:ep1_toggle ~ep:1
+  | Busy -> [ next_packet; wait se0_seen ~timeout:(us 100) ~else_:[ goto Idle ]; wait (~:se0); hold (cycles 6); respond nak ]
+  | In_ack0 -> in_ack ~toggle:ep0_in_toggle ~ready:ep0_ready ~ep:0
+  | In_ack1 -> in_ack ~toggle:ep1_toggle ~ready:ep1_ready ~ep:1
   | Reset ->
-      [ (my_addr @: stall0 @: halt1 @: ep0_ready @: ep1_ready) := zero 11;
+      [ set_addr (zero 7);
+        (stall0 @: halt1 @: ep0_ready @: ep1_ready) := zero 4;
         (ep0_out_toggle @: ep0_in_toggle @: ep1_toggle) := zero 3;
         report 1 (zero 8);
         wait (~:se0);

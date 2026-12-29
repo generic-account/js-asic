@@ -197,7 +197,9 @@
    (lanes: d / 4 nibbles), without keep or arb: it rotates the whole
    register, so a shorter word would repeat with the bits above it, and
    its reads would not be kept (rev-tport 1; the compiler sends none, the
-   image builder rejects one).
+   image builder rejects one). A segment with rep is a gated segment
+   (feature ahead with lend, section 10; F17); without ahead, rep on a
+   segment does nothing.
    flags: 0 under, 1 over, 2 mis (readback mismatch; with the code table,
      a code violation of a read word; with stuff, a stuff error), 3 lost
      (arbitration lost; with lend, an RX word ended on the net), 4 late (an item with f[11] was accepted: the
@@ -514,7 +516,7 @@
    +138, uio +91, uo +36 um2: about +0.37k on B or C (1 lead, 1 uio,
    4 uo).
 
-   ==== 10. Lookahead (feature ahead; package token +ahead, F8 + F9) ====
+   ==== 10. Lookahead (feature ahead; package token +ahead, F8 + F9, F17) ====
 
    Package C's port 1 (hw/pkg/pkg.ml). One cause behind several asks
    (docs/studies/freeze.md, F8 + F9): the port's one item buffer also held
@@ -547,6 +549,18 @@
        EOP's SE0 finds no SYNC in it nor in its SE0-to-J change.
      Without keep, lend is as in section 9 (with ahead the result still
      goes to the register).
+   - Gated segment (F17, version 6; docs/studies/usb-fs.md section 7): a
+     segment with rep (no tx) pending behind a current repeating RX word
+     with keep, under x9 keep, does not take the word's end at its last
+     read: the RX word repeats instead, until the lend end, and the
+     segment then starts as an item written to the idle port in the
+     cycle of the lend read (above): its timer from the lend, its level
+     the keep level. So a reply can be queued before the packet's last
+     bits are read (a speculative reply: the thread decides while the
+     segment runs, then queues the reply's words behind it, or aborts
+     with STOP), and it starts a fixed time after the EOP, however late
+     the thread is in deciding. A gated segment anywhere else is an
+     ordinary segment (rep ignored).
    Not with psel. Area and path: docs/studies/freeze.md (F8 + F9). *)
 open! Base
 open Hardcaml
@@ -600,7 +614,7 @@ type params =
   ; silicon : bool
   }
 
-let version = 5
+let version = 6
 (* 2: late (f_late), the tick select, raw segments. 3 (rev-tport): a
    repeating TX word legal with n = d only, no keep, no arb; lanes
    released under od (lanes with od not legal); an es RX word after
@@ -608,7 +622,9 @@ let version = 5
    history from the new source (no phantom edge); the AT window starts at
    T - w = 5 (barrel.ml). 4: the line features (section 9: x6 stuff,
    x9 line) and odr (a registered open-drain oe) as package tokens. 5: feature ahead (section 10:
-   the result register, x9 keep) as package token +ahead. *)
+   the result register, x9 keep) as package token +ahead. 6: the gated
+   segment (F17, section 10: seg + rep behind a repeating RX word with
+   keep waits for the lend end; feature ahead only). *)
 
 let all =
   { drive = true
@@ -1437,7 +1453,13 @@ struct
     and b_arb = bk f_arb
     and b_raw = bk f_raw in
     let frees = lastrd |: seg_start in
-    let take_buf = pend &: (frees |: ~:cv) &: ~:w_stop in
+    (* ahead (F17, section 10): a gated segment (seg with rep) pending
+       behind a repeating RX word, with x9 keep, waits for the lend end:
+       the word repeats at its last read instead *)
+    let gated =
+      if ft.ahead && ft.lend then keep_m &: b_seg &: b_rep &: k_rep &: k_keep &: ~:k_tx &: ~:k_seg else gnd
+    in
+    let take_buf = pend &: ((frees &: ~:gated) |: ~:cv) &: ~:w_stop in
     let buf2 = if ft.psel then gr ~en:item_ok2 (sel_bottom i.wd d) else zero d in
     let buf_t = if ft.psel then mux2 sel2 buf2 buf else buf in
     let rpt = lastrd &: ~:take_buf &: rep' in

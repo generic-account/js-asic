@@ -1149,6 +1149,27 @@ let setup t =
   + List.fold_left (fun k c -> k + timer_ops c) 0 watched
   + within + first + header
 
+(* r4-usbspec: speculate (proto.mli). The meaning is the plain steps
+   [check; branch commit (hold (after - c) :: body) ~else_], c the run's
+   cycles up to the hold (the check's steps and the branch's test), so
+   the body starts [after] cycles after the step starts, whatever the
+   check costs; a backend may queue the body's start before it has the
+   commit (Barrel: docs/studies/usb-fs.md section 7). *)
+let speculate ?(else_ = []) ?(check = []) ~commit ~after body =
+  one_bit "speculate ~commit" commit;
+  let check = flat check and body = flat body and else_ = flat else_ in
+  let a = match after with Cycles n -> n | Cycles_of _ -> err "speculate ~after: a constant" in
+  let rec cost = function
+    | [] -> 0
+    | Assign (d, x) :: r -> stores d + assign_ops d x + cost r
+    | Push (ch, x) :: r -> ignore ch; chunks x.width + ops x + cost r
+    | n :: _ -> err "speculate ~check: only assignments and pushes (steps that take a fixed time), not %s" (match n with Branch _ -> "a branch" | Goto _ | Fail _ -> "a jump" | _ -> "a timed step or a drive")
+  in
+  let c = cost check + 1 + ops commit in
+  if a - c < 1 then err "speculate: the check and the commit's test take %d cycles, ~after is %d (it must be more)" c a;
+  if body = [] then err "speculate: no body";
+  check @ [ Branch (commit, Hold (Cycles (a - c)) :: body, else_) ]
+
 (* A run so far: its cycles, and its costliest step's. *)
 let add k (run, step) = (run + k, max step k)
 
