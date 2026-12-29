@@ -97,8 +97,15 @@
      arbitrated by data1p.ml: the threads' requests always go (cycle for
      cycle as the 2P chip); the host's word writes and its read buffer
      take the free cycles (the image keeps a slot entry empty, so one comes
-     every 8 cycles); a host channel push reaches bchan in the cycle its
-     word is written; the host waits Bhost.host_gap cycles after each byte.
+     every 8 cycles; with token yield a blocked request is a free cycle
+     too and the image shows one in every 8 instead, bchan's push conflict
+     goes: Bchan [no_push_conflict]); a host channel push reaches bchan in
+     the cycle its word is written; the host waits Bhost.host_gap cycles
+     after each byte.
+   - Host byte snapshot (token hsnap, rev-chip #5): host_spi.ml's [snap],
+     fed the high byte of a channel's count, a cond stamp / counter or a
+     data SRAM / window word at its even address: a 16-bit read in one
+     frame is untorn (Bhost section 2).
 
    Reset: rst_n through a two-flop synchroniser (asynchronous assert,
    synchronous release), whose output is the reset of every flop and latch
@@ -140,6 +147,9 @@ let ports = Barrel.ports
 let npins = Chip_pkg.Pkg.pins (* the port pins; = ports without the mux *)
 let mux_mode = pkg.mux
 let one_port = Poly.(pkg.data_sram = Chip_pkg.Pkg.One_port)
+(* chip tokens (hw/pkg/pkg.ml [hw]): yield (F3, 1P only), hsnap (R5) *)
+let yield_ = one_port && Chip_pkg.Pkg.has pkg "yield"
+let hsnap = Chip_pkg.Pkg.has pkg "hsnap"
 let prog_words = 1 lsl Barrel.prog_abits
 let data_words = 1024
 let prog_macro = Printf.sprintf "RM_IHPSG13_1P_%dx32_c2_bm_bist" prog_words
@@ -287,7 +297,14 @@ let pin_feat q =
    package's stamps and filters) *)
 let cond_params () =
   if Chip_pkg.Pkg.is_default then { Cond.chip with silicon = silicon () }
-  else { Cond.chip with silicon = silicon (); stamp_entries = pkg.cond_stamps; filt_entries = pkg.cond_filters }
+  else
+    { Cond.chip with
+      silicon = silicon ()
+    ; stamp_entries = pkg.cond_stamps
+    ; filt_entries = pkg.cond_filters
+    ; cascade = Chip_pkg.Pkg.has pkg "cascade"
+    ; netf = Chip_pkg.Pkg.has pkg "netf"
+    }
 
 (* the port interface (the same for every class: absent features are
    constants inside) *)
@@ -437,9 +454,14 @@ let create (i : _ I.t) : _ O.t =
   let r ?enable d = reg spec ?enable d in
   (* host *)
   let rdata = wire 8 in
+  (* hsnap: the high byte of the 16-bit value at the read address, aligned
+     with rdata (host read back, below) *)
+  let snap_hi = wire 8
+  and snap_v = wire 1 in
   let spi =
     Host_spi.create
       ~reset
+      ?snap:(if hsnap then Some { With_valid.valid = snap_v; value = snap_hi } else None)
       { Host_spi.I.clock
       ; clear = gnd
       ; sclk = bit i.ui_in sclk_pin
@@ -488,11 +510,17 @@ let create (i : _ I.t) : _ O.t =
   let hw_ch = if one_port then Some (r ~enable:bus_push bus_ch) else None in
   let h_push, h_ch =
     match d1, hw_ch with
+    | Some d, Some c when yield_ ->
+      (* yield: push is late (data1p's service follows the thread's t_ok),
+         so the channel select takes the pending write's, which push
+         implies (no host pop in its cycle) *)
+      d.push, mux2 (d.pend &: d.wp &: ~:h_pop) c bus_ch
     | Some d, Some c -> d.push, mux2 d.push c bus_ch
     | _ -> bus_push, bus_ch
   in
-  let ch =
-    Bchan.create
+  let ch, chm =
+    Bchan.create_with_monitor
+      ~no_push_conflict:yield_
       { clock
       ; reset
       ; bus
@@ -754,6 +782,18 @@ let create (i : _ I.t) : _ O.t =
     | `Buffered q -> mux2 sram_d (mux2 odd_d (select q 15 8) (select q 7 0)) (zero 8)
   in
   rdata <== (bo.rdata |: ch.rdata |: net_rd |: mux2 c_rd_d c_byte (zero 8) |: sram_rd);
+  (* hsnap: the 16-bit values a host polls, at their even address: a
+     channel's count, a cond stamp / counter (held as c_byte is), a data
+     SRAM or window word (its 1P buffer or 2P output, as sram_rd) *)
+  if hsnap
+  then (
+    let c_hi = r ~enable:~:(bo.c_rd) (select cu.rdata 15 8) in
+    let ch_v = r (in_ Hostmap.chan_base (Hostmap.chan_base + (Hostmap.chan_stride * Bchan.channels)) &: (select bus.addr 2 0 ==:. 4)) in
+    let c_v = c_rd_d &: ~:odd_d
+    and s_v = sram_d &: ~:odd_d in
+    let s_hi = match host_word with `Registered w | `Buffered w -> select w 15 8 in
+    snap_hi <== (chm.rdata_hi |: mux2 c_v c_hi (zero 8) |: mux2 s_v s_hi (zero 8));
+    snap_v <== (ch_v |: c_v |: s_v));
   (* pins *)
   let uo =
     concat_lsb (List.init 8 ~f:(fun k -> if k < 7 then List.nth_exn pin_out (8 + k) else spi.miso))

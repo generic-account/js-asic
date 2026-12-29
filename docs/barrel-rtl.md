@@ -14,6 +14,8 @@ the chip to `src/` as the TT top; its LibreLane config is
 | hw/src/bchan.ml | 8 FIFO channels: pointers for ring buffers in the data SRAM, thread side + host side |
 | hw/src/bchip.ml | the TT top: barrel + program SRAM + 2P data SRAM + channels + 20 timed ports (tport.ml) + pad synchronisers and nets + host SPI + pins |
 | hw/src/tport.ml | the timed pin port (its spec is the top comment) |
+| hw/src/data1p.ml | the 1P packages' data SRAM arbiter (threads first; the host's write and read buffer in free cycles; yield) |
+| hw/src/host_spi.ml | the host SPI target (and hsnap's byte snapshot) |
 | hw/src/barrel_props.ml, bchan_props.ml | SBY properties (formal/barrel.sby, formal/bchan.sby) |
 | hw/test/test_barrel.ml | chip tests over the SPI pins (port tests: UART, Manchester, SPI target, replay) |
 | hw/bin/barrel_blocks.ml, hw/barrel_area.sh | area / timing measurement |
@@ -159,6 +161,55 @@ versions; bchip.ml's header), on the host read mux. Package B, whole chip
 (hw/pkg_area.sh): 356,234 → 356,289 µm² (+55, +0.02%), the same cell
 count. The longest path went from 8.85 ns to 7.99 ns, which is synthesis
 noise: the ID's read is off the critical path.
+
+1P yield and host byte snapshot (round 4 Tier 1, F3 / R5, Bhost 10; chip
+tokens `yield` and `hsnap`, hw/pkg/pkg.ml):
+- yield: barrel.ml's `mem_req` (data1p.ml's t_req) is an op that goes, so
+  a blocked POP / PUSH / INC / OUTC leaves the port to a pending host
+  write or the read buffer's fill; bchan's thread-versus-host push
+  conflict goes (it closed a loop t_ok → t_req → service → h_push). The
+  image builder fills the 8th slot entry when it shows a free data SRAM
+  cycle in every 8 (barrel_image.ml `free_cycle`), else keeps one empty.
+  data1p_props.ml 9 and 10: under that contract a pending write goes
+  within 8 cycles, and a read is buffered within 10 (`Data1p.read_bound`),
+  so `host_gap` is 8 (was 16).
+- hsnap: host_spi.ml's `snap`, 8 + 1 flops, and the high bytes it is fed
+  (a channel's count, 3 flops; a cond stamp / counter, 8 flops; the data
+  SRAM / window word, none): the odd byte of a 16-bit read shows the byte
+  kept at the even byte's sample (host_snap_props.ml).
+
+hw/pkg_area.sh (synth noise is a few hundred µm²; "SRAM in" is the worst
+path to the data SRAM's pins, OpenSTA):
+
+| package | tokens | um2 | flops | path ns | SRAM in ns |
+|---|---|---|---|---|---|
+| B | neither (r4-tier1) | 357,846 | 2268 | 8.11 | 7.21 |
+| B | yield | 357,829 | 2268 | 8.68 | 7.38 |
+| B | hsnap | 358,078 | 2285 | 9.28 | 8.02 |
+| B | both | 358,404 | 2285 | 8.27 | 7.48 |
+| C | neither | 331,232 | 2216 | 9.23 | 8.04 |
+| C | yield | 330,898 | 2216 | 9.06 | 8.68 |
+| C | hsnap | 332,945 | 2233 | 8.48 | 8.06 |
+| C | both | 332,374 | 2233 | 8.47 | 7.14 |
+
+yield costs nothing measurable (it removes a term); the t_ok → t_req →
+SRAM address path is at most 8.7 ns of the 16.7 ns cycle. hsnap is 17
+flops, +0.2 to +1.7k in these runs.
+
+Condition unit v4 (round 4, r4-t1-cond; cond.ml §1, Cond 4): the counter
+cascade (token cascade: ts 3 counts the previous entry's wraps, an entry
+whose successor is cascaded restarts at its thr and wraps in held mode)
+and the filtered nets (token netf, with cond_filters 2 in the mux
+packages: a filtered entry with N > 1 puts f on the nets). The mux
+packages' unit alone (hw/bin/cond_blocks.ml cond_pkg_*, silicon build):
+33,819 µm², 2.06 ns; + cascade 34,614 (+795; without the restart at thr,
+the sketch's wrap alone, +290, but a held time is then a multiple of
+4096 u plus up to two more entries); + 2 filters 34,600 (+781); + 2
+filters and netf 34,829 (+1,010); both 35,644 (+1,825), 2.44 ns. Whole
+chip (hw/pkg_area.sh): B 357,846 → 359,047 µm² (+1.2k), 8.11 → 8.20 ns;
+C 331,232 → 333,440 (+2.2k), 9.23 → 9.08 ns. With one token dropped the
+whole-chip deltas are within synthesis noise (±1k): B 357,067 without
+cascade, 359,287 without F10; C 332,595 and 333,591.
 
 The standalone tport numbers include a few tie cells for constant
 outputs; these disappear in the chip. Each port's gates are dllrq + and2
