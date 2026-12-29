@@ -82,6 +82,29 @@ let uart_duplex () =
     (edges_of ~idle:true ~at:2 ~period:32 (List.concat_map uart_char b_bytes))
     (edges bn "ba")
 
+(* ---------------- uart: a character right after a framing error ---------------- *)
+
+(* r4-chip2 (verif/e2e_hw finding 1): at 16 cycles a bit (the shortest),
+   a character with its stop bit low from 100, the line high 8 cycles
+   after that stop bit (uart.ml: the next start bit may fall half a stop
+   bit after its read), then a good character. The receiver delivers
+   1 @: 2 (framing) and then the byte: its ~else_ path must have the
+   receive ready as soon as the ok path has (the barrel's port item stays
+   armed; an abort and a new item there missed this start bit). *)
+let uart_after_framing () =
+  print_endline "uart (board): a character 8 cycles after a framing error, 16 cycles a bit";
+  let bn = bench [ Proto.ir Boards.uart ] [ ("rx", [ (0, ui 0) ]) ] in
+  let c0 = chip bn 0 in
+  let w = wave 1200 true in
+  let bad = List.filteri (fun i _ -> i < 10) (uart_char 0x00) @ [ false ] in
+  List.iteri (fun k b -> set w (100 + (16 * k)) b) (bad @ [ true ]);
+  List.iteri (fun k b -> set w (100 + (16 * 11) + 8 + (16 * k)) b) (uart_char 0x5A);
+  drive bn "rx" (play w);
+  I.write c0 "receiver" "baud_divisor" (bits 16 16);
+  I.start c0 "receiver" "receive_bytes";
+  run bn 1000;
+  check_eq "receiver delivered" show_hexes [ 0x102; 0x05A ] (drain c0 "receiver" "rx_data")
+
 (* ---------------- uart_proxy: the receiver taps the copied line ---------------- *)
 
 (* The line from device A (ui 0) carries two 8E1 characters at 20 cycles
@@ -563,5 +586,5 @@ let ethernet_collision () =
   check_eq "last statuses Ok" show_hexes [ 68; 64 ] [ List.nth !sa (List.length !sa - 1); List.nth !sb (List.length !sb - 1) ]
 
 let tests =
-  [ ("uart_duplex", uart_duplex); ("uart_proxy", uart_proxy); ("spi_pair", spi_pair); ("i2c_pair", i2c_pair);
+  [ ("uart_duplex", uart_duplex); ("uart_after_framing", uart_after_framing); ("uart_proxy", uart_proxy); ("spi_pair", spi_pair); ("i2c_pair", i2c_pair);
     ("probe_and_can", probe_and_can); ("ethernet", ethernet); ("ethernet_collision", ethernet_collision) ]

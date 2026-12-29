@@ -142,24 +142,32 @@ abc pdr (timeout in every scenario).
 
 ## Findings
 
-1. **uart receiver misses a start bit after a framing error** (both
-   variants). A stop bit read as 0, then the line idle for 8-19 cycles,
-   then a character: the RTL decodes the wrong word (the interpreter is
-   right on the same image). The root cause (the RTL, or the compiled
-   program's timing that the interpreter does not model) is not isolated,
-   so nothing is fixed here:
+1. **uart receiver missed a start bit after a framing error** (fixed in
+   the compiler, r4-chip2). A stop bit read as 0, then the line idle for
+   8-19 cycles, then a character: the RTL decoded the wrong word (the
+   interpreter is right on the same image). Root cause: the lowering of a
+   character receive's `~else_` (compile/barrel_lower.ml `else_label`)
+   aborted the port (PABORT) and the machine's goto then wrote a new
+   repeating RX item: ~6 instructions, ~48 cycles at 1 slot after the
+   stop bit's read, while uart.ml's contract lets the next start bit
+   fall 8 cycles after it. The port, the cond logic and the interpreter
+   are right; the ok path keeps the armed item (it re-arms on the stop
+   bit's read in the port) and was never late. Fix: a character receive
+   armed by its machine (r3-a) keeps its item on the `~else_` path too
+   (no PABORT, no new item: the receiver is 28 words, was 31). The
+   compiler's timing check does not see it: an `~else_` block is a cut
+   (`last_line <- None`), so the junction after it is not checked (an
+   open gap, for an else block that does not keep its item).
+   Regression: dsl/interp/test `uart_after_framing` (e2e: FAIL before,
+   `want 5a, got cb`; PASS after). Repros, both PASS now:
    ```
-   # variant C, from the brk8 miter's smoke (seed 4): want 102, got 101
    repro.exe uart receiver receive_bytes baud_divisor=16 -- \
      0:8:0 0:25:1 0:88:0 0:120:1 0:136:0 0:153:1 0:168:0 0:185:1 0:193:0 \
-     0:257:1 0:274:0 0:306:1 0:353:0 0:369:1 0:700:1
-   # variant A: 0x00 with a 0 stop, 12 idle, 0x55: want 55, got 101
-   (r4-chip, variant A) repro.exe uart receiver receive_bytes baud_divisor=16 -- \
-     $(python3 verif/e2e_hw/mkw.py 0x00,ok,0 g12 0x55,ok,1 g100)   # (variant C: PASS)
+     0:257:1 0:274:0 0:306:1 0:353:0 0:369:1 0:700:1   # was: want 102, got 101
+   repro.exe uart receiver receive_bytes baud_divisor=16 -- \
+     $(python3 verif/e2e_hw/mkw.py 0x00,ok,0 g12 0x55,ok,1 g100)
    ```
    (`verif/e2e_hw/mkw.py`: 8E1 waveform, p = 16, first start at cycle 10.)
-   With 32 idle cycles (or a valid stop bit) no simulation found a
-   failure; the formal bounds are too short to reach a second character.
 2. **spi target timing** (docs/flow.md, known): the chip needs >= ~16
    cycles from CS fall to the first SCK rise (the interpreter 6), and it
    releases MISO ~11 cycles after CS rises later than the interpreter

@@ -191,6 +191,8 @@ type st = {
   mutable cat : string;
   mutable attr : (B.op * string) list;
   mutable elses : (int * node list * (int * int) list * int * int) list; (* port, steps, states, ~on depth -> the block's label *)
+  mutable kept_elses : (int * node list * (int * int) list * int * int) list;
+  (* r4-chip2: the same, for blocks that keep the port's armed item (else_label ~keep) *)
   (* timed code: ops on a path between a transfer's port events (or that
      may be: after a transfer whose line the next step may continue), in a
      bit subroutine or the lost-arbitration copy; the outliner leaves them *)
@@ -3204,19 +3206,30 @@ and bit_loop st fr ~sending v j0 step len a b =
   release st c;
   release st s
 
-and else_label ?cont st fr (steps : node list) =
+and else_label ?cont ?(keep = false) st fr (steps : node list) =
   (* an out-of-line block: abort the port, run the steps; one block for
      every ~else_ with the same steps, port, machine and ~on depth *)
   let states = st.states and ons = st.ons in
   let same (p, s, ss, o, _) = p = fr.port && ss = states && o = ons && try s = steps with Invalid_argument _ -> false in
+  (* r4-chip2: [keep] (a character receive armed by its machine, the
+     block entered after the character's IN): the port is not aborted. Its
+     repeating RX item has re-armed on the stop bit's read, as on the ok
+     path, so a start bit that falls half a stop bit after a bad stop bit
+     is caught (the reference's receive is ready by then; the abort and the
+     goto's new item took ~6 instructions, ~48 cycles at 1 slot). The
+     machine's gotos find the item armed (no new item); a Fail or the
+     transaction's end stops it as on the ok path. *)
+  let keep = keep && cont = None && (match fr.rxn with Some n -> fr.recv && List.assoc_opt fr.port st.armed = Some n && List.mem fr.port st.rx_open | None -> false) in
+  let tbl = if keep then st.kept_elses else st.elses in
   (* r3-b2: a block that goes on at [cont] is its receive's own *)
-  match (if cont = None then List.find_opt same st.elses else None) with
+  match (if cont = None then List.find_opt same tbl else None) with
   (* /r3-b2 *)
   | Some (_, _, _, _, l) -> l
   | None ->
   let l = label st in
-  if cont = None then st.elses <- (fr.port, steps, states, ons, l) :: st.elses;
+  if cont = None then (if keep then st.kept_elses <- (fr.port, steps, states, ons, l) :: st.kept_elses else st.elses <- (fr.port, steps, states, ons, l) :: st.elses);
   let rxo = List.filter (( <> ) fr.port) st.rx_open in
+  let rxo = if keep then fr.port :: rxo else rxo and rxq0 = if keep then [ (fr.port, Option.get fr.rxn) ] else [] in
   let armed = st.armed (* r3-a: the block's Gotos re-arm the machine's armed ports *) in
   st.pending_subs <-
     st.pending_subs
@@ -3227,14 +3240,14 @@ and else_label ?cont st fr (steps : node list) =
           st.armed <- armed (* /r3-a *);
           st.pconf <- [];
           st.rx_open <- rxo;
-          st.rxq <- [];
+          st.rxq <- rxq0 (* r4-chip2: was [] *);
           st.cur <- None;
           st.states <- states;
           st.ons <- ons;
           (* after the cut, no transfer goes on *)
           st.last_line <- None;
           place st l;
-          emit st (Pabort { p = fr.port });
+          if not keep then emit st (Pabort { p = fr.port });
           !steps_ref st steps;
           (* r3-b2: then the steps after the receive, unless it jumped *)
           (match cont with
@@ -3711,7 +3724,7 @@ and item1 st fr ~sending (n : node) =
       flush_pending st fr;
       flush_skip st fr;
       let okr = match ok with Some _ when not sending -> let r = alloc st in emit st (Ldi { rd = r; imm = 1 }); Some r | _ -> None in
-      let el = match else_ with Some steps when not sending -> Some (else_label st fr steps) | _ -> None in
+      let el = match else_ with Some steps when not sending -> Some (else_label ~keep:true st fr steps (* r4-chip2 *)) | _ -> None in
       let outer = fr.chars in
       fr.chars <- Some (parity, stop, okr, el);
       items st fr ~sending over;
@@ -6739,7 +6752,7 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
   let st =
     { c = C.create (); inst; homes; promoted = regs; page = 0; free = List.filter (fun r -> not (List.mem r regs)) [ 0; 1; 2; 3; 4; 5; 6; 7 ]; in_use = []; pins; ports = []; used = []; pconf = []; rx_open = []; rxq = [];
       clocks = []; cn = Cond_net.create (); chans = []; polys = []; ons = 0; max_ons = 0; tables = 0; table_data = []; acc = []; pend = []; jedges = []; cur = None; last_line = None; xfers = []; softs = [];
-      pending_subs = []; issues = []; states = []; machine_ports = []; fails = 0; cat = "state machines"; attr = []; elses = []; in_sub = false; timed_ops = []; split = None; drain = None; pack_flush = None; pack = None; pinned = []; pin_setup = []; held = None; keep_held = false; skip_loops = []; armed = []; leads = [] (* r3-a *); boot = []; co_pins = []; pneeds = [];
+      pending_subs = []; issues = []; states = []; machine_ports = []; fails = 0; cat = "state machines"; attr = []; elses = []; kept_elses = [] (* r4-chip2 *); in_sub = false; timed_ops = []; split = None; drain = None; pack_flush = None; pack = None; pinned = []; pin_setup = []; held = None; keep_held = false; skip_loops = []; armed = []; leads = [] (* r3-a *); boot = []; co_pins = []; pneeds = [];
       unpaired = Protodsl.Barrel_model.unpaired_channels inst.process; drain_ins = [];
       ck_peers = ck_peers inst pins; co_ports = co_ports inst pins; co_clocks = co_clocks inst pins; last_port = None; self_arm = None; self_tbl = [] }
   in
