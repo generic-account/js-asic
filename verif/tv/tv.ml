@@ -697,7 +697,7 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
         (fun m (pt, (k : pkey)) ->
           let res = List.mapi (fun i w -> List.init w (fun b -> S.var (Printf.sprintf "j.%s.res%d.%d.%d" n pt i b) 1)) k.kres in
           let rep = Option.map (fun (wn, (wf : B.pf)) -> { X.wn; wf; wtx = List.init wn (fun b -> if wf.tx then S.var (Printf.sprintf "j.%s.rep%d.%d" n pt b) 1 else S.fls) }) k.krep in
-          E.IM.add pt { X.res; rep; lost = fl (Printf.sprintf "lost%d" pt); mis = fl (Printf.sprintf "mis%d" pt); idle = k.kidle; drop = k.kdrop; mode = k.kmode; armed = k.karmed } m)
+          E.IM.add pt { X.res; rep; lost = fl (Printf.sprintf "lost%d" pt); mis = fl (Printf.sprintf "mis%d" pt); idle = k.kidle; drop = k.kdrop; mode = k.kmode; armed = k.karmed; ahead = None } m)
         E.IM.empty c.key.fresh
     in
     let sflags = List.fold_left (fun m (k, v) -> E.IM.add k (match List.assoc_opt v vars with Some _ when List.mem (v, 0) lv -> S.bit (wv (v, 0)) 0 | _ -> fl (Printf.sprintf "sf%d" k)) m) E.IM.empty cert.flags in
