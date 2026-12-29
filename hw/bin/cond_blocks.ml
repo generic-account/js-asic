@@ -34,6 +34,14 @@ let variants =
   ; "cond_e4_bare", { bare with entries = 4 }
   ; "cond_e4_full", { c with entries = 4; cnt_entries = 4; stamp_entries = 4; filt_entries = 4; pads = 15 }
   ; "cond_e4_rec", { c with entries = 4; cnt_bits = 12; cnt_entries = 2; stamp_entries = 4; filt_entries = 4 }
+    (* the mux packages' unit (hw/pkg/pkg.ml: no stamps), version 4's
+       structures one at a time: the cascade (F4), the filters on 2
+       entries and the filtered nets (F10) *)
+  ; "cond_pkg_v3", { Js_asic.Cond.chip with silicon = true; stamp_entries = 0; filt_entries = 0 }
+  ; "cond_pkg_casc", { Js_asic.Cond.chip with silicon = true; stamp_entries = 0; filt_entries = 0; cascade = true }
+  ; "cond_pkg_f2", { Js_asic.Cond.chip with silicon = true; stamp_entries = 0; filt_entries = 2 }
+  ; "cond_pkg_f2_netf", { Js_asic.Cond.chip with silicon = true; stamp_entries = 0; filt_entries = 2; netf = true }
+  ; "cond_pkg_v4", { Js_asic.Cond.chip with silicon = true; stamp_entries = 0; filt_entries = 2; netf = true; cascade = true }
   ]
 ;;
 

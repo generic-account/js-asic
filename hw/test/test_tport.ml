@@ -1086,6 +1086,231 @@ let%expect_test "hs: an RX word hunts its pattern (its data, newest bit at bit 0
     |}]
 ;;
 
+(* ---------------- line features (stuff, nrzi, lend, pair): USB full speed ---------------- *)
+
+(* USB 2.0 full speed at 60 MHz: 5 cycles a bit. D+ is the port's pin, D-
+   its aux (pair); J = D+ high, D- low; K the opposite; SE0 both low. The
+   reference encoder below is the spec's (7.1.8 NRZI: a 0 is a change;
+   7.1.9: a 0 after six 1s, also before EOP), not the port's. *)
+module U = Bench (struct
+    let p = { Tp.default with feat = { Tp.all with stuff = true; nrzi = true; lend = true; pair = true; hs = true } }
+  end)
+
+let usb_stuff bits =
+  let rec go run = function
+    | [] -> if run = 6 then [ 0 ] else []
+    | b :: rest -> if run = 6 then 0 :: go 0 (b :: rest) else b :: go (if b = 1 then run + 1 else 0) rest
+  in
+  go 0 bits
+
+(* D+ levels from J (1) *)
+let usb_nrzi bits = List.folding_map bits ~init:1 ~f:(fun lv b -> let lv = if b = 1 then lv else 1 - lv in lv, lv)
+let line_cfg ?(end_ = false) ?(pair = false) h =
+  U.cfgx h x_stuff (1 lor (6 lsl xs_k));
+  U.cfgx h x_line ((1 lsl xl_rel) lor (1 lsl xl_inv) lor (Bool.to_int end_ lsl xl_end) lor (Bool.to_int pair lsl xl_pair))
+
+let%expect_test "usb fs send: NRZI after stuffing on D+, D- = ~D+ (pair), EOP = SE0 2 bits then J, released" =
+  let h = U.create () in
+  U.cfg h ~mode:[ m_idle_lvl, 1 ] ~a:2 ~b:3;
+  line_cfg ~pair:true h;
+  ignore (U.stop h : int);
+  U.steps h 3;
+  (* SYNC, DATA1, 7E (a stuff bit before its last bit), FF FF 3F: runs of
+     ones, a stuff bit before EOP *)
+  let bytes = [ 0x80; 0x4B; 0x7E; 0xFF; 0xFF; 0x3F ] in
+  let w0 = U.item h ~tx:true ~n:8 (List.hd_exn bytes) in
+  List.iter (List.tl_exn bytes) ~f:(fun v -> U.when_ready h; ignore (U.item h ~tx:true ~n:8 v : int));
+  U.when_ready h;
+  ignore (U.item h ~seg:true ~tx:true ~mon:true ~n:1 10 : int) (* SE0 *);
+  U.when_ready h;
+  ignore (U.item h ~seg:true ~tx:true ~keep:true ~n:1 5 : int) (* J *);
+  U.when_ready h;
+  ignore (U.item h ~seg:true ~keep:true ~last:true ~n:1 1 : int) (* release *);
+  U.steps h 400;
+  let lv = usb_nrzi (usb_stuff (bytes_lsb bytes)) in
+  let nb = List.length lv in
+  let s = w0 + 3 in
+  let dp t = U.ours_o h t and dpe t = U.ours_oe h t and dm t = U.ck_at h t and dme t = U.ckoe_at h t in
+  let want_dp t =
+    if t < s then 1 else (let i = (t - s) / 5 in if i < nb then List.nth_exn lv i else if t < s + (5 * nb) + 10 then 0 else 1)
+  in
+  let end_j = s + (5 * nb) + 15 in
+  U.expect_wave ~name:"D+ (driven)" h ~lo:s ~hi:end_j ~what:(fun _ t -> dp t) want_dp;
+  U.expect_wave ~name:"D- = ~D+ but SE0" h ~lo:s ~hi:end_j ~what:(fun _ t -> dm t)
+    (fun t -> if t >= s + (5 * nb) && t < s + (5 * nb) + 10 then 0 else 1 - want_dp t);
+  U.expect_wave ~name:"oe both, then released" h ~lo:(s - 3) ~hi:(end_j + 20) ~what:(fun _ t -> (dpe t * 2) + dme t)
+    (fun t -> if t >= s && t < end_j then 3 else 0);
+  Stdio.printf "bits on the wire %d (%d data, %d stuff), flags %d\n" nb (8 * List.length bytes) (nb - (8 * List.length bytes)) (U.flags h);
+  [%expect {|
+    D+ (driven) ok (cycles 12..286)
+    D- = ~D+ but SE0 ok (cycles 12..286)
+    oe both, then released ok (cycles 9..306)
+    bits on the wire 52 (48 data, 4 stuff), flags 0
+    |}]
+;;
+
+(* The host's packet on (D+, D-) at a bit time of [pb] cycles (5 +-0.25%:
+   a fractional grid), from cycle o: SYNC .. data, stuffed, NRZI, then
+   SE0 2 bits, J 1 bit, idle J. *)
+let host_wave ~o ~pb ?(raw = false) bits =
+  let lv = usb_nrzi (if raw then bits else usb_stuff bits) in
+  let n = List.length lv in
+  fun t ->
+    if t < o then 1, 0
+    else (
+      let i = Float.to_int (Float.of_int (t - o) /. pb) in
+      if i < n then (let l = List.nth_exn lv i in l, 1 - l) else if i < n + 2 then 0, 0 else 1, 0)
+
+let%expect_test "usb fs receive: hunt SYNC, NRZI decode, destuff, resync on every edge at +-0.25%, the end on SE0" =
+  let run ?raw ~pb data =
+    let h = U.create () in
+    U.cfg h ~mode:[ m_idle_lvl, 1; m_rsy, 1; m_erise, 1; m_efall, 1; m_hs, 1 ] ~a:2 ~b:3;
+    line_cfg ~end_:true h;
+    ignore (U.stop h : int);
+    U.steps h 3;
+    let o = 40 in
+    let wave = host_wave ~o ~pb ?raw (bytes_lsb (0x80 :: data)) in
+    h.other <- (fun t -> fst (wave t));
+    h.nets <- (fun k t -> if k = 0 && Poly.(wave t = (0, 0)) then 1 else 0) (* cond entry 0: SE0 *);
+    ignore (U.item h ~keep:true ~rep:true ~n:8 0x01 : int) (* hunts SYNC (newest at bit 0: 0000000 1) *);
+    let got = ref [] in
+    let fin = ref None in
+    while Option.is_none !fin && h.now < 10_000 do
+      if U.rxv h = 1
+      then (
+        let t, v = U.read h in
+        let fl = U.flags h in
+        if fl land (1 lsl fl_lost) <> 0 then fin := Some (t, fl) else got := (v lsr 8) :: !got)
+      else U.step h
+    done;
+    let ok = List.equal Int.equal (List.rev !got) data in
+    match !fin with
+    | Some (t, fl) -> Stdio.printf "pb %.4f: %d bytes %s, end at %d flags %d busy %d\n" pb (List.length !got) (if ok then "ok" else "BAD") t fl (Bits.to_int !(h.oa.busy))
+    | None -> Stdio.printf "pb %.4f: no end, %d bytes\n" pb (List.length !got)
+  in
+  let data = List.init 66 ~f:(fun k -> if k % 7 = 3 then 0xFF else if k % 7 = 5 then 0x7E else (k * 37) land 0xFF) in
+  run ~pb:5.0 data;
+  run ~pb:(5.0 *. 1.0025) data;
+  run ~pb:(5.0 *. 0.9975) data;
+  run ~pb:(5.0 *. 1.005) data;
+  (* seven 1s (sent unstuffed): a stuff error (mis), the bytes after it wrong *)
+  run ~raw:true ~pb:5.0 [ 0x4B; 0xFF; 0x00 ];
+  [%expect {|
+    pb 5.0000: 66 bytes ok, end at 2825 flags 8 busy 0
+    pb 5.0125: 66 bytes ok, end at 2832 flags 8 busy 0
+    pb 4.9875: 66 bytes ok, end at 2819 flags 8 busy 0
+    pb 5.0250: 66 bytes ok, end at 2839 flags 8 busy 0
+    pb 5.0000: 2 bytes BAD, end at 205 flags 12 busy 0
+    |}]
+;;
+
+(* A token as usb_fs receives it (the e2e image's config and items): the
+   hunt (KK, 2 bits) and the PID's 6 bits queued as the receive starts,
+   late in SYNC; then the 11-bit field and the CRC5 each queued after the
+   word before is read. The CRC5's last bit is the last before SE0: it must
+   be read (5 bits, no lost) before the SE0 ends the line. *)
+let%expect_test "usb fs token: the last field bits right before SE0" =
+  let run ?(lead = 0) ~pb ~start () =
+    let h = U.create () in
+    U.cfg h ~mode:[ m_idle_lvl, 1; m_rsy, 1; m_erise, 1; m_efall, 1; m_hs, 1 ] ~a:2 ~b:3;
+    line_cfg ~end_:true h;
+    ignore (U.stop h : int);
+    U.steps h 3;
+    let o = 40 in
+    let bits = bytes_lsb [ 0x80; 0x2D ] @ bits_lsb 0 11 @ bits_lsb 0x08 5 in
+    let wave = host_wave ~o ~pb bits in
+    h.other <- (fun t -> fst (wave t));
+    (* [lead]: the net sees the SE0 this many cycles before the pin does *)
+    h.nets <- (fun k t -> if k = 0 && Poly.(wave (t + lead) = (0, 0)) then 1 else 0);
+    while h.now < o + start do U.step h done;
+    ignore (U.item h ~keep:true ~rep:true ~n:2 0b01 : int);
+    U.when_ready h;
+    ignore (U.item h ~keep:true ~rep:true ~n:6 0 : int);
+    let got = ref [] in
+    let queue = ref [ 11; 5 ] in
+    while List.length !got < 4 && h.now < 1_000 do
+      if U.rxv h = 1
+      then (
+        let t, v = U.read h in
+        got := (t, v, U.flags h) :: !got;
+        match !queue with
+        | n :: rest -> U.when_ready h; ignore (U.item h ~keep:true ~rep:true ~n 0 : int); queue := rest
+        | [] -> ())
+      else U.step h
+    done;
+    Stdio.printf "pb %.4f start %2d lead %d:" pb start lead;
+    List.iter (List.rev !got) ~f:(fun (t, v, fl) -> Stdio.printf " %d:%x/%d" t v fl);
+    Stdio.printf " (SE0 at %d)\n" (o + Float.to_int (Float.round_up (pb *. Float.of_int (List.length bits))))
+  in
+  List.iter [ 3; 10; 27 ] ~f:(fun start -> run ~pb:5.0 ~start ());
+  run ~pb:(5.0 *. 1.0025) ~start:27 ();
+  run ~pb:(5.0 *. 0.9975) ~start:27 ();
+  List.iter [ 1; 2; 3 ] ~f:(fun lead -> run ~lead ~pb:5.0 ~start:27 ());
+  [%expect {|
+    pb 5.0000 start  3 lead 0: 90:4000/0 120:2c00/0 175:0/0 200:4000/0 (SE0 at 200)
+    pb 5.0000 start 10 lead 0: 90:4000/0 120:2c00/0 175:0/0 200:4000/0 (SE0 at 200)
+    pb 5.0000 start 27 lead 0: 90:4000/0 120:2c00/0 175:0/0 200:4000/0 (SE0 at 200)
+    pb 5.0125 start 27 lead 0: 91:4000/0 121:2c00/0 176:0/0 201:4000/0 (SE0 at 201)
+    pb 4.9875 start 27 lead 0: 90:4000/0 120:2c00/0 175:0/0 200:4000/0 (SE0 at 200)
+    pb 5.0000 start 27 lead 1: 90:4000/0 120:2c00/0 175:0/0 200:4000/0 (SE0 at 200)
+    pb 5.0000 start 27 lead 2: 90:4000/0 120:2c00/0 175:0/0 200:4000/0 (SE0 at 200)
+    pb 5.0000 start 27 lead 3: 90:4000/0 120:2c00/0 175:0/0 200:8000/8 (SE0 at 200)
+    |}]
+;;
+
+(* ---- R6' odr ---- *)
+(* odr (rev-chip #6): pin_oe is a flop with the old combinational value in
+   every cycle (drv & ~(od & lvl)), so the pin changes in the same cycle;
+   the old one, a gate of two flops that change together *)
+module Bodr = Bench (struct
+    let p = { Tp.default with feat = { Tp.all with odr = true } }
+  end)
+
+let%expect_test "odr: pin_oe a flop, equal cycle by cycle to the combinational oe (random od traffic)" =
+  let rec strip (s : Signal.t) = match s with Wire { driver; _ } -> strip !driver | s -> s in
+  let module T = Bodr.T in
+  let o = T.create (T.I.map T.I.port_names_and_widths ~f:(fun (n, w) -> Signal.input n w)) in
+  let module T0 = B.T in
+  let o0 = T0.create (T0.I.map T0.I.port_names_and_widths ~f:(fun (n, w) -> Signal.input n w)) in
+  Stdio.printf "pin_oe a register: odr %b, without %b\n" (Signal.Type.is_reg (strip o.pin_oe)) (Signal.Type.is_reg (strip o0.pin_oe));
+  let h0 = B.create ()
+  and h1 = Bodr.create () in
+  h0.od <- true;
+  h1.od <- true;
+  let rng = Random.State.make [| 6 |] in
+  let ri k = Random.State.int rng k in
+  let both f g = ignore (f h0 : int); ignore (g h1 : int) in
+  for _ = 1 to 400 do
+    match ri 8 with
+    | 0 ->
+      let mode = [ m_od, ri 2; m_idle_lvl, ri 2; m_idle_drv, ri 2 ] in
+      let a = 1 + ri 3 and b = 1 + ri 3 in
+      B.cfg h0 ~mode ~a ~b;
+      Bodr.cfg h1 ~mode ~a ~b
+    | 1 -> both B.stop Bodr.stop
+    | 2 | 3 ->
+      let drive = ri 2 = 1 and lvl = ri 2 and d = 1 + ri 6 and last = ri 3 = 0 in
+      both (fun h -> B.seg ~last h ~drive ~lvl d) (fun h -> Bodr.seg ~last h ~drive ~lvl d)
+    | 4 | 5 ->
+      let n = 1 + ri 4 and v = ri 16 and last = ri 2 = 0 in
+      both (fun h -> B.item ~tx:true ~last h ~n v) (fun h -> Bodr.item ~tx:true ~last h ~n v)
+    | _ ->
+      let k = 1 + ri 12 in
+      B.steps h0 k;
+      Bodr.steps h1 k
+  done;
+  let n = h0.now in
+  let diff = List.count (List.range 1 n) ~f:(fun t -> not (Poly.equal (B.ours_oe h0 t) (Bodr.ours_oe h1 t) && B.ours_o h0 t = Bodr.ours_o h1 t)) in
+  (* how often oe moved (the traffic exercised it) *)
+  let oe_ch = List.count (List.range 2 n) ~f:(fun t -> B.ours_oe h0 t <> B.ours_oe h0 (t - 1)) in
+  Stdio.printf "%d cycles, %d oe changes, %d cycles differ\n" n oe_ch diff;
+  [%expect {|
+    pin_oe a register: odr true, without false
+    1078 cycles, 64 oe changes, 0 cycles differ
+    |}]
+;;
+(* ---- end R6' ---- *)
+
 (* ---------------- docs/reviews/rev-tport.md: the findings ---------------- *)
 
 (* 1. a repeating TX word rotates the whole register: its bits repeat

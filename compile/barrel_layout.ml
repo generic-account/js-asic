@@ -13,7 +13,7 @@ type csrc = Cpin of int | Cflag of int | Cent of int | Czero
    16, 256, Cond.tick_unit); [low]: needs entries 0-3 (a counter, a
    net); [owned]: its thread clears its fired bit or counter or writes
    its thr (not shared with another thread's) *)
-type cond = { a : csrc; b : csrc; lut : int; held : bool; thr : int; ts : int; low : bool; owned : bool; count_to : bool (* r3-g: count-to mode (a long stable's) *) }
+type cond = { a : csrc; b : csrc; lut : int; held : bool; thr : int; ts : int; low : bool; owned : bool; count_to : bool (* r3-g: count-to mode (a long stable's) *); pair : int (* r4-casc: Cond_net's pair code, 0 none *); filt : int (* r4-netf: the filter's N *) }
 
 (* lx-data: var and host arrays in the thread's page, read and written
    with LDX / STX at page-relative offsets ([page_rel] + offset: the image

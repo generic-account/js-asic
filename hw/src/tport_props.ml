@@ -28,7 +28,11 @@
       item not marked last; over at a result while one is unread and not
       being read; mis and lost at reads by the readback rule.
    4. Pin and oe: level and drive change only at the spec's events (or
-      STOP); oe = drive and, open-drain, the level is 0.
+      STOP); oe = drive and, open-drain, the level is 0 (exactly, in
+      every cycle; with odr, R6', the port's oe is a flop loaded with that
+      value of the next state, so the same check proves the flop equal to
+      the gate it replaces: the per-class proofs of the mux packages have
+      odr; hw/test/test_tport.ml checks that it is a register).
    5. Clock out (co): ck = cpol except in a word's bit, where it is cpol ^
       cpha from the E_change to the E_read and the opposite from the
       E_read to the next E_change (a function of the timing machine's
@@ -42,6 +46,19 @@
       spec (section 7), not from the RTL's match registers.
    7. Hunt (hs): an RX word from idle drops reads until the last n read
       (idle_lvl before) equal its data, then has its n reads.
+   8. Line features (tport.ml section 9; the instance [Line] below:
+      stuff, nrzi, lend, pair, without the table): the bit after k equal
+      bits / k ones is a stuff bit (sent as the complement / 0, checked
+      on receive: mis), not a data bit; a word whose last data bit
+      completes a run ends at that stuff bit; the run spans words and
+      restarts at idle and segments; a hunt's matching read counts in it.
+      NRZI: the sent level is (rel & the level before) ^ bit ^ inv; a
+      read's bit is (rel ? read ^ the line before : read) ^ inv, the line
+      before being the last read (idle_lvl while off, a segment's level
+      after one). lend: a read of an RX word that sees net[esel] ends it:
+      deposit of the bits so far, lost, the queue dropped (an item
+      accepted then kept), the port idle. pair: aux = ~level, driven with
+      the pin; a segment with mon drives aux = level.
    Also: reads from net[rsel] (rnet); mon / arb per item; STOP drops a
    held result.
    Helpers, for induction: the port's registers equal the ghost's (queue
@@ -60,8 +77,9 @@
    stamp or resync; hs not with chars); items with mon / arb only without
    Manchester, clocked, stamp; no items in stamp mode; a repeating TX
    word of n = d, without keep or arb; clocked: no sample edge within
-   the hold (from a change edge to its E_change). Not covered (A/B
-   flags, not built): stuff, psel, hs1; code_rx = false. *)
+   the hold (from a change edge to its E_change). [Line]: stuff and rel / inv only in a plain timer,
+   pair not with clock out or open drain. Not covered (A/B
+   flags, not built): psel, hs1; code_rx = false. *)
 open! Base
 open Hardcaml
 open Signal
@@ -94,6 +112,8 @@ let p =
 module T = Tport.Make (struct
     let p = p
   end)
+
+let ft = p.feat
 
 module I = struct
   type 'a t =
@@ -157,6 +177,17 @@ let create (i : _ I.t) =
   let gxr = reg spec ~enable:(cfgx Tport.x_rnet) (sel_bottom i.wd 3 &: mask 3 T.xrnet_present) in
   let gxc = reg spec ~enable:(cfgx Tport.x_ck) (sel_bottom i.wd 4 &: mask 4 T.xck_present) in
   let gxt = reg spec ~enable:(cfgx Tport.x_tick) (sel_bottom i.wd 2 &: mask 2 T.xtick_present) in
+  (* the line features' registers (section 9), as written *)
+  let gxs = reg spec ~enable:(cfgx Tport.x_stuff) (sel_bottom i.wd 5 &: mask 5 (fun k -> ft.stuff && k < 5)) in
+  let gxl = reg spec ~enable:(cfgx Tport.x_line) (sel_bottom i.wd 6 &: mask 6 T.xline_present) in
+  let s_on = bit gxs Tport.xs_on
+  and s_eq = bit gxs Tport.xs_eq
+  and s_k = select gxs 4 2 in
+  let rel = bit gxl Tport.xl_rel
+  and inv = bit gxl Tport.xl_inv
+  and e_on = bit gxl Tport.xl_end
+  and e_sel = bit gxl Tport.xl_esel
+  and pair = bit gxl Tport.xl_pair in
   let rn = bit gxr Tport.xr_rn
   and rsel = bit gxr Tport.xr_rsel
   and co = bit gxc Tport.xc_co
@@ -259,7 +290,13 @@ let create (i : _ I.t) =
   and gpre = wire 1 (* receive: the line level before the bit *)
   and gsm0 = wire 1 (* receive: the line at the end of phase 0 of 3 *)
   and ghunt = wire 1 (* the head RX word is hunting its pattern *)
-  and ghist = wire d (* the bits read while hunting, newest at bit 0 *) in
+  and ghist = wire d (* the bits read while hunting, newest at bit 0 *)
+  and gline = wire 1 (* nrzi: the line before the next read *)
+  and grun = wire 3 (* stuff: the run of equal bits / ones so far *)
+  and gpv = wire 1 (* stuff: the last bit (sent or read) *)
+  and gstf = wire 1 (* stuff: the head word's current bit is a stuff bit *)
+  and gtrl = wire 1 (* stuff: ... the one after its last data bit *)
+  and gsame = wire 1 (* pair: the segment drives aux = level *) in
   let gst k = gph ==:. k in
   let g_off = gst Tport.ph_off
   and g_ch = gst Tport.ph_ch
@@ -272,7 +309,7 @@ let create (i : _ I.t) =
   let blk = q0v &: q0s &: q0keep &: (gk ==: q0n) &: ~:ghunt in
   let txr = ~:(q1v |: head_in_buf) &: ~:gres &: ~:blk in
   let edge_wait = ~:q0seg &: ~:q0tx &: (es |: rsy) in
-  let dom = gdrv &: ~:glvl in
+  let dom = gdrv &: (~:glvl |: (if ft.pair then pair else gnd)) in
   let mrx = manch &: ~:q0tx in
   (* timing: a count of cycles since the event; due at the target times
      the tick (x8: 1, 2^(tk/2), 2^tk; 1 in a raw segment) *)
@@ -318,7 +355,21 @@ let create (i : _ I.t) =
   let gdec = mux2 (fit0 ^: fit1) fit1 rx in
   let gviol = code &: ~:fit0 &: ~:fit1 in
   let mis = mis |: (perd &: q0keep &: gviol) in
-  let rxbit = mux2 code gdec rx in
+  let rxbit0 = mux2 code gdec rx in
+  let rxbit = if ft.nrzi then mux2 rel (rx ^: gline) rx ^: inv else rxbit0 in
+  (* stuffing: the bit of this bit time (sent, or read), the run after it *)
+  let stc = if ft.stuff then s_on else gnd in
+  let stf = stc &: gstf in
+  let sval = s_eq &: ~:gpv in
+  let bit_tx = mux2 stf sval (mux gk (bits_lsb q0dat)) in
+  let b_now = mux2 q0tx bit_tx rxbit in
+  let run' =
+    let inc = mux2 (grun ==:. 7) grun (grun +:. 1) in
+    mux2 s_eq (mux2 (b_now ==: gpv) inc (of_int ~width:3 1)) (mux2 b_now inc (zero 3))
+  in
+  (* lend: the read ends the RX word *)
+  let glend = if ft.lend then e_on &: perd &: ~:q0tx &: q0keep &: mux2 e_sel (bit i.nets 1) (bit i.nets 0) else gnd in
+  let mis = mis |: (perd &: stf &: ~:q0tx &: (rxbit ^: sval) &: ~:glend) in
   (* the bits read, shifted in at the top (bisa.ml IN: the word in
      q[d-1:d-n]); the bit sent is bit gk of the item's data (a repeat
      sends the same n bits again: gk restarts) *)
@@ -329,9 +380,12 @@ let create (i : _ I.t) =
   let found =
     mux q0n (List.init d ~f:(fun j -> eq_ (sel_bottom hist_new (j + 1)) (sel_bottom q0dat (j + 1))))
   in
-  let gmatch = ghunt &: perd &: found in
-  let perd_d = perd &: ~:ghunt in
-  let lastr = perd_d &: (gk ==: q0n) in
+  let gmatch = ghunt &: perd &: found &: ~:glend in
+  let perd_d = perd &: ~:ghunt &: ~:stf &: ~:glend in
+  (* the last data bit's read ends the word unless a stuff bit is due
+     after it (then that stuff bit's read does) *)
+  let pend = stc &: (run' ==: s_k) in
+  let lastr = (perd_d &: (gk ==: q0n) &: ~:pend) |: (perd &: stf &: gtrl &: ~:glend) in
   let take = lastr &: q1v' in
   let rpt = lastr &: ~:take &: rep' in
   (* es (section 3): an RX word after an RX word waits for its edge from
@@ -339,10 +393,11 @@ let create (i : _ I.t) =
   let rearm = lastr &: es &: ~:tx' &: mux2 take (~:q1tx &: ~:q1seg) rep' in
   let tail = lastr &: ~:take &: ~:rep' in
   let stamp_ev = st &: ed in
-  let deposit = (lastr &: keep') |: stamp_ev in
+  let deposit = (lastr &: keep') |: stamp_ev |: glend in
   let over = deposit &: gres &: ~:(i.rd) in
   (* the bus: an item is accepted when ready *)
-  let acc = w_item &: txr &: ~:lost in
+  (* an item written as lend ends the word goes with the dropped queue *)
+  let acc = w_item &: txr &: ~:lost &: ~:glend in
   let f_n = sel_bottom i.f lb
   and f_tx = bit i.f Tport.f_tx
   and f_keep = bit i.f Tport.f_keep
@@ -356,7 +411,8 @@ let create (i : _ I.t) =
   (* the queue after this cycle: the head leaves (a segment as it starts,
      a word at its last read unless it repeats); the pending one moves up;
      an accepted item goes in the first free place *)
-  let pop0 = startseg |: take |: tail in
+  let q1v' = q1v' &: ~:glend in
+  let pop0 = startseg |: take |: tail |: glend in
   let q0v_a = mux2 pop0 q1v' q0v in
   let q1v_a = q1v' &: ~:pop0 in
   let push0 = acc &: ~:q0v_a
@@ -396,38 +452,49 @@ let create (i : _ I.t) =
   gk
   <== reg
         spec
-        (mux2 (head_from_q1 |: push0 |: rpt) (zero lb) (mux2 perd_d (gk +:. 1) gk));
+        (mux2
+           (head_from_q1 |: push0 |: rpt)
+           (zero lb)
+           (mux2 (perd_d &: ~:((gk ==: q0n) &: pend)) (gk +:. 1) gk));
   gacc
   <== reg spec (mux2 head_from_q1 q1dat (mux2 push0 f_dat (mux2 perd_d acc_sh gacc)));
   let hs = gm Tport.m_hs in
   let gstart = startword &: hs &: ~:q0tx &: q0keep &: (g_off |: gseg) in
-  ghunt <== reg spec (mux2 (w_stop |: gmatch) gnd (mux2 gstart vdd ghunt));
-  ghist <== reg spec (mux2 gstart (repeat idle_lvl d) (mux2 (ghunt &: perd) hist_new ghist));
+  ghunt <== reg spec (mux2 (w_stop |: gmatch |: glend) gnd (mux2 gstart vdd ghunt));
+  (* before the hunt: idle_lvl bits as the line decodes them *)
+  let hidle = if ft.nrzi then mux2 rel inv (idle_lvl ^: inv) else idle_lvl in
+  ghist <== reg spec (mux2 gstart (repeat hidle d) (mux2 (ghunt &: perd) hist_new ghist));
   gn <== reg spec (mux2 acc f_n gn);
   glast
   <== reg spec (mux2 startseg q0last (mux2 tail last' glast));
   (* results *)
-  gbuf <== reg spec (mux2 (deposit &: ~:over) (mux2 stamp_ev (sel_bottom i.tbase d) acc_sh) gbuf);
+  (* a word ending at a stuff bit or on lend: the data bits so far *)
+  let dep_v = mux2 (stf |: glend) gacc acc_sh in
+  gbuf <== reg spec (mux2 (deposit &: ~:over) (mux2 stamp_ev (sel_bottom i.tbase d) dep_v) gbuf);
   gres <== reg spec (mux2 w_stop gnd (mux2 (deposit &: ~:over) vdd (mux2 i.rd gnd gres)));
   (* flags *)
   let late = acc &: bit i.f Tport.f_late in
-  let set = concat_lsb [ idle &: ~:glast &: ~:co; over; mis; lost; late ] in
+  let set = concat_lsb [ idle &: ~:glast &: ~:co; over; mis; lost |: glend; late ] in
   let clr = mux2 w_clr (sel_bottom i.f Tport.nflags) (zero Tport.nflags) in
   gfl <== reg spec (set |: (gfl &: ~:clr));
   (* the pin *)
-  let bit0 = mux gk (bits_lsb q0dat) in
-  let dg = q0tx &: bit0 in
   let word_ev = startword |: nextb in
+  (* the bit that a bit time starting now sends: a stuff bit when the run
+     is complete *)
+  let stf_next = stc &: (grun ==: s_k) in
+  let bit0 = mux2 stf_next sval (mux gk (bits_lsb q0dat)) in
+  let dg = q0tx &: bit0 in
+  let cell = if ft.nrzi then (rel &: glvl) ^: bit0 ^: inv else bit0 in
   glvl
   <== reg
         spec
         (priority_select_with_default
            ~default:glvl
-           [ { With_valid.valid = w_stop |: (idle &: ~:gseg) |: gpark; value = idle_lvl }
+           [ { With_valid.valid = w_stop |: (idle &: ~:gseg) |: glend |: gpark; value = idle_lvl }
            ; { valid = startseg; value = q0keep }
            ; { valid = word_ev
              ; value =
-                 mux2 q0tx (mux2 code (level (ent dg 0) Tport.e_pin glvl gs) (bit0 ^: manch)) idle_lvl
+                 mux2 q0tx (mux2 code (level (ent dg 0) Tport.e_pin glvl gs) (cell ^: manch)) idle_lvl
              }
            ; { valid = perd &: manch &: q0tx; value = bit0 }
            ; { valid = gsub &: q0tx; value = level (ent dg 1) Tport.e_pin glvl gs }
@@ -438,7 +505,7 @@ let create (i : _ I.t) =
         spec
         (priority_select_with_default
            ~default:gdrv
-           [ { With_valid.valid = w_stop |: (idle &: ~:gseg); value = idle_drv }
+           [ { With_valid.valid = w_stop |: (idle &: ~:gseg) |: glend; value = idle_drv }
            ; { valid = gpark; value = gnd }
            ; { valid = start |: nextb; value = q0tx }
            ]);
@@ -453,7 +520,7 @@ let create (i : _ I.t) =
         spec
         (priority_select_with_default
            ~default:gph
-           [ { With_valid.valid = w_stop |: gpark; value = phc Tport.ph_off }
+           [ { With_valid.valid = w_stop |: glend |: gpark; value = phc Tport.ph_off }
            ; { valid = startseg; value = phc Tport.ph_ch }
            ; { valid = word_ev; value = mux2 (ck |: mrx) (phc Tport.ph_rw) (phc Tport.ph_rd) }
            ; { valid = idle; value = phc Tport.ph_off }
@@ -515,6 +582,18 @@ let create (i : _ I.t) =
            ; { valid = perd; value = level (ent_last gdec) Tport.e_pin rx gs }
            ]);
   gsm0 <== reg spec (mux2 gsub rx gsm0);
+  (* the line features' state *)
+  let idle_ev = w_stop |: (idle &: ~:gseg) |: glend in
+  let counted = perd &: (~:ghunt |: gmatch) in
+  gline <== (if ft.nrzi then reg spec (mux2 perd rx (mux2 g_off idle_lvl (mux2 startseg q0keep gline))) else gnd);
+  grun <== reg spec (mux2 (idle_ev |: startseg) (zero 3) (mux2 (stc &: counted) run' grun));
+  gpv <== (if ft.stuff then reg spec (mux2 counted b_now gpv) else gnd);
+  gstf <== reg spec (mux2 (idle_ev |: startseg) gnd (mux2 word_ev stf_next gstf));
+  gtrl
+  <== reg
+        spec
+        (mux2 idle_ev gnd (mux2 perd (perd_d &: (gk ==: q0n) &: pend) (mux2 (head_from_q1 |: push0) gnd gtrl)));
+  gsame <== (if ft.pair then reg spec (mux2 (w_stop |: glend) gnd (mux2 pech (startseg &: q0mon) gsame)) else gnd);
   (* ---------------- the checks ---------------- *)
   let eq a b = a ==: b in
   let checks =
@@ -534,15 +613,33 @@ let create (i : _ I.t) =
     ; eq o.pin_oe (gdrv &: ~:(od &: glvl))
     ; (* 5. the clock out: cpol except in a word's bit (co): cpha from its
          E_change to its E_read, ~cpha from the E_read to the next E_change *)
-      eq o.ck_o (ck_lvl &: ~:cod)
-    ; eq o.ck_oe ((co |: code) &: ~:(cod &: ck_lvl))
+      eq o.ck_o (if ft.pair then mux2 pair (glvl ^: ~:(gseg &: gsame)) (ck_lvl &: ~:cod) else ck_lvl &: ~:cod)
+    ; eq o.ck_oe (if ft.pair then mux2 pair gdrv ((co |: code) &: ~:(cod &: ck_lvl)) else (co |: code) &: ~:(cod &: ck_lvl))
+    ; (* 8. the line features' helpers *)
+      eq m.xline gxl
+    ; eq m.xstuff gxs
+    ; eq m.rprev gline
+    ; eq m.run grun
+    ; eq m.prv gpv
+    ; eq m.stf gstf
+    ; eq m.trl gtrl
+    ; gtrl ==> (q0v &: q0s &: (gk ==: q0n) &: (grun ==: s_k))
+    ; (* the trailing stuff bit's bit time is a stuff bit's *)
+      (gtrl &: g_rd) ==> gstf
+    ; ghunt ==> ~:gtrl
+    ; (q0v &: q0s &: ~:stc) ==> ~:(gstf |: gtrl)
+    ; eq m.same gsame
     ; ~:(m.full &: m.res)
     ; (* helpers: the port's registers are the ghost's *)
       eq m.cv (q0v &: ~:head_in_buf)
     ; eq m.full (q1v |: head_in_buf)
     ; q1v ==> q0v
     ; m.cv ==> eq m.cs q0s
-    ; m.cv
+    ; (* a repeating TX word with its trailing stuff bit pending: its bits
+         all sent, the register rotated back to its data (none pending:
+         else it will not repeat) *)
+      (gtrl &: q0tx &: q0rep &: ~:q1v) ==> eq m.sr q0dat
+    ; (m.cv &: ~:(gtrl &: q0tx &: q0rep))
       ==> mux2
             (q0rep &: q0tx &: ~:q0seg)
             (* a repeating TX word (n = d): its bits from bit gk, rotating
@@ -570,8 +667,9 @@ let create (i : _ I.t) =
       q1v ==> eq gn q1n
     ; (q0v &: ~:q1v &: q0tx &: q0rep &: ~:q0seg) ==> eq gn q0n
     ; (* a TX word that does not repeat: its unsent bits are in the reads'
-         register below the reads (its data shifted by the reads done) *)
-      (q0v &: q0tx &: ~:q0rep)
+         register below the reads (its data shifted by the reads done; a
+         trailing stuff bit pending: all sent, k stays at n) *)
+      (q0v &: q0tx &: ~:q0rep &: ~:gtrl)
       ==> (concat_lsb
              (List.init d ~f:(fun j ->
                 let s = uresize gk (lb + 1) +:. j in
@@ -626,6 +724,10 @@ let create (i : _ I.t) =
     ; eq m.xck gxc
     ; eq m.cph (ck_lvl ^: cpol)
     ; co ==> ~:(manch |: ck |: st |: es |: rsy)
+    ; (let xs = uresize gxs 16 and xl = uresize gxl 16 in
+       ((bit xs Tport.xs_on |: bit xl Tport.xl_rel |: bit xl Tport.xl_inv) ==> ~:(manch |: ck |: st))
+       &: (bit xs Tport.xs_on ==> (select xs (Tport.xs_k + 2) Tport.xs_k <>:. 0))
+       &: (bit xl Tport.xl_pair ==> ~:(co |: gm Tport.m_od)))
     ; code ==> ~:(manch |: ck |: st |: rsy)
     ; ~:(gm Tport.m_hs &: es)
     ; (* 6. the table's helpers *)
@@ -667,7 +769,7 @@ let create (i : _ I.t) =
   in
   (* ghost and monitor state, named for reading counterexample traces *)
   List.iter
-    [ m.sr, "m_sr"; gacc, "g_acc"; gk, "g_k"; q0dat, "g_q0dat"; q0n, "g_q0n"; m.left, "m_left"; q1v, "g_q1v"; m.full, "m_full"; q0tx, "g_q0tx"; m.k_tx, "m_k_tx"; q0keep, "g_q0keep"; m.k_keep, "m_k_keep"; q0last, "g_q0last"; m.k_last, "m_k_last"; q0rep, "g_q0rep"; m.k_rep, "m_k_rep"; q0seg, "g_q0seg"; m.k_seg, "m_k_seg"; q0mon, "g_q0mon"; m.k_mon, "m_k_mon"; q0arb, "g_q0arb"; m.k_arb, "m_k_arb"; q0raw, "g_q0raw"; m.k_raw, "m_k_raw"; m.cv, "m_cv"; m.lost_now, "m_lost"; gpre, "g_pre"; gsm0, "g_sm0"; gsp, "g_sp"; gph, "g_ph"; gcnt, "g_cnt"; gtgt, "g_tgt"; gseg, "g_seg"; tsel, "g_tsel"; m.rl, "m_rl"; m.cnt, "m_cnt"; m.pre, "m_pre"; m.ph, "m_ph"; m.sp, "m_sp"; code, "g_code"; k3, "g_k3"; perd, "g_perd"; pech, "g_pech"; gsub, "g_sub"; m.esub, "m_esub"; rx, "g_rx"; q0v, "g_q0v"; q0s, "g_q0s"; m.erd, "m_erd"; m.ech, "m_ech"; i.wr, "i_wr"; i.op, "i_op" ]
+    [ m.sr, "m_sr"; gacc, "g_acc"; gk, "g_k"; q0dat, "g_q0dat"; q0n, "g_q0n"; m.left, "m_left"; q1v, "g_q1v"; m.full, "m_full"; q0tx, "g_q0tx"; m.k_tx, "m_k_tx"; q0keep, "g_q0keep"; m.k_keep, "m_k_keep"; q0last, "g_q0last"; m.k_last, "m_k_last"; q0rep, "g_q0rep"; m.k_rep, "m_k_rep"; q0seg, "g_q0seg"; m.k_seg, "m_k_seg"; q0mon, "g_q0mon"; m.k_mon, "m_k_mon"; q0arb, "g_q0arb"; m.k_arb, "m_k_arb"; q0raw, "g_q0raw"; m.k_raw, "m_k_raw"; m.cv, "m_cv"; m.lost_now, "m_lost"; gpre, "g_pre"; gsm0, "g_sm0"; gsp, "g_sp"; gph, "g_ph"; gcnt, "g_cnt"; gtgt, "g_tgt"; gseg, "g_seg"; tsel, "g_tsel"; m.rl, "m_rl"; m.cnt, "m_cnt"; m.pre, "m_pre"; m.ph, "m_ph"; m.sp, "m_sp"; code, "g_code"; k3, "g_k3"; perd, "g_perd"; pech, "g_pech"; gsub, "g_sub"; m.esub, "m_esub"; rx, "g_rx"; q0v, "g_q0v"; q0s, "g_q0s"; m.erd, "m_erd"; m.ech, "m_ech"; i.wr, "i_wr"; i.op, "i_op"; gtrl, "g_trl"; gstf, "g_stf"; m.trl, "m_trl"; m.stf, "m_stf"; grun, "g_run"; m.run, "m_run"; gfl, "g_fl"; o.flags, "o_flags"; glend, "g_lend"; m.lend_now, "m_lend"; pend, "g_pend"; w_stop, "g_wstop"; take, "g_take"; tail, "g_tail"; startseg, "g_startseg"; lastr, "g_lastr"; glvl, "g_lvl"; m.lvl, "m_lvl"; gpv, "g_pv"; m.prv, "m_prv"; s_k, "g_sk"; s_eq, "g_seq"; stf_next, "g_stfn"; gdrv, "g_drv"; m.drv, "m_drv"; word_ev, "g_wordev"; manch, "g_manch"; code, "g_code2"; ghunt, "g_hunt"; m.hunt, "m_hunt" ]
     ~f:(fun (x, n) -> ignore (x -- n : Signal.t));
   (* named, so a counterexample trace shows which check fails *)
   let checks = List.mapi checks ~f:(fun k c -> c -- Printf.sprintf "check_%d" k) in
@@ -687,6 +789,19 @@ let create (i : _ I.t) =
     &: (t ==> ~:(vb Tport.m_manch |: vb Tport.m_ck |: vb Tport.m_stamp |: vb Tport.m_rsy))
     &: ~:(vb Tport.m_hs &: vb Tport.m_es)
   in
+  (* the line features: stuff and rel / inv in a plain timer (clock out
+     allowed); pair not with clock out or open drain *)
+  let line_ok v c s l =
+    let vb k = bit v k in
+    ((bit s Tport.xs_on |: bit l Tport.xl_rel |: bit l Tport.xl_inv) ==> ~:(vb Tport.m_manch |: vb Tport.m_ck |: vb Tport.m_stamp))
+    &: (bit s Tport.xs_on ==> (select s (Tport.xs_k + 2) Tport.xs_k <>:. 0))
+    &: (bit l Tport.xl_pair ==> ~:(c |: vb Tport.m_od))
+  in
+  let wd_m width present = i.wd &: uresize (mask width present) 16 in
+  let co_w = mux2 (cfgx Tport.x_ck) (bit (wd_m 4 T.xck_present) Tport.xc_co) co in
+  let mode_w = mux2 (cfgw Tport.r_mode) i.wd gmode in
+  let xs_w = mux2 (cfgx Tport.x_stuff) (wd_m 5 (fun k -> ft.stuff && k < 5)) (uresize gxs 16) in
+  let xl_w = mux2 (cfgx Tport.x_line) (wd_m 6 T.xline_present) (uresize gxl 16) in
   let legal =
     (w_cfg ==> ~:(o.busy))
     &: (cfgw Tport.r_mode ==> valid i.wd co code)
@@ -699,6 +814,7 @@ let create (i : _ I.t) =
        edge to its E_change *)
     &: ((ck &: g_ch &: ~:gseg) ==> ~:ed)
     &: ((w_item &: (f_mon |: f_arb)) ==> ~:(manch |: ck |: st))
+    &: (w_cfg ==> line_ok mode_w co_w xs_w xl_w)
   in
   { O.ok; legal }
 ;;
@@ -708,3 +824,12 @@ include Make (struct
     let name = "tport_props"
     let feat = { Tport.all with code = true; hs = true }
   end)
+
+(* ---- F2 line ---- *)
+(* the line features (section 9) with everything else but lanes and the
+   table *)
+module Line = Make (struct
+    let name = "tport_line_props"
+    let feat = { Tport.all with hs = true; stuff = true; nrzi = true; lend = true; pair = true }
+  end)
+(* ---- end F2 ---- *)

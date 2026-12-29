@@ -12,11 +12,11 @@
 
    | package | threads | ports | pin mux | ~on | cond stamps/filters | data SRAM |
    | default | 8       | 20    | no (port p on pin p) | 4 | 4 / 4 | 2P_1024x16 |
-   | A       | 8       | 10    | yes      | 2   | 0 / 0               | 1P_1024x16 |
-   | A8      | 8       | 8     | yes      | 2   | 0 / 0               | 1P |
-   | B       | 6       | 6     | yes      | 2   | 0 / 0               | 1P |
-   | B8      | 6       | 8     | yes      | 2   | 0 / 0               | 1P |
-   | C       | 4       | 6     | yes      | 2   | 0 / 0               | 1P |
+   | A       | 8       | 10    | yes      | 2   | 0 / 2               | 1P_1024x16 |
+   | A8      | 8       | 8     | yes      | 2   | 0 / 2               | 1P |
+   | B       | 6       | 6     | yes      | 2   | 0 / 2               | 1P |
+   | B8      | 6       | 8     | yes      | 2   | 0 / 2               | 1P |
+   | C       | 4       | 6     | yes      | 2   | 0 / 2               | 1P |
 
    Pins: always the 20 port pins of the TT top, numbered as the default
    chip's ports: uio[k] = k (0..7), uo[k] = 8 + k (0..6), ui[k] = 15 + k
@@ -30,8 +30,10 @@
    (hw/src/tport.ml's features; bchip.ml [params] starts from the class's
    default set and applies [feat]'s tokens, "+f" / "-f"). In the mux
    packages: port 0 the lead (lanes and the hunt; its lanes drive uio 1..3
-   wherever its own pin is), port 1 a uio port (the hunt), the rest uo ports with od and
-   stamp added (a uo port can sit on a uio pin); no line-code table. *)
+   wherever its own pin is), port 1 a uio port (the hunt, and the line
+   coding: tokens +stuff +nrzi +lend +pair, tport.ml section 9), the rest
+   uo ports with od and stamp added (a uo port can sit on a uio pin); no
+   line-code table. *)
 
 type cls =
   | Ui
@@ -54,7 +56,22 @@ type t =
   ; cond_stamps : int (* condition entries with a stamp (of the 4 with a counter) *)
   ; cond_filters : int (* ... with the N-cycle filter *)
   ; data_sram : sram
+  ; hw : string list
+      (* chip-level hardware tokens (docs/studies/freeze.md's Tier 1; each one
+         a structure the RTL builds only when listed, so dropping one after a
+         failed GDS run is an edit of this list): [hw_tokens] *)
   }
+
+(* the chip-level tokens (freeze.md item in brackets):
+   yield    1P: a blocked thread request yields the data port to a pending
+            host write; no slot entry is kept empty (F3)
+   cascade  cond: tick select 3 counts the next entry's wraps (F4)
+   hsnap    host SPI: a multi-byte read is snapshotted at its first byte (R5)
+   netf     cond: the nets carry a filtered entry's filtered level f, not
+            its LUT output L (F10, with cond_filters) *)
+let hw_tokens = [ "yield"; "cascade"; "hsnap"; "netf" ]
+
+let has p tok = List.mem tok p.hw
 
 let pins = 20
 let drive_pins = 15 (* uio[0..7] = 0..7, uo[0..6] = 8..14 *)
@@ -72,6 +89,7 @@ let default =
   ; cond_stamps = 4
   ; cond_filters = 4
   ; data_sram = Two_port
+  ; hw = []
   }
 
 let mux_pkg name ~threads ~ports =
@@ -80,11 +98,18 @@ let mux_pkg name ~threads ~ports =
   ; ports
   ; mux = true
   ; classes = Lead :: Uio :: List.init (ports - 2) (fun _ -> Uo)
-  ; feat = [ (Lead, [ "-code" ]); (Uio, [ "-code" ]); (Uo, [ "+od"; "+stamp" ]) ]
+  ; feat =
+      [ (Lead, [ "-code"; "+odr" ])
+      ; (* F2 (freeze.md): port 1's line coding (tport.ml section 9); pair
+           is its own token (USB's D-; owner decision 2) *)
+        (Uio, [ "-code"; "+odr"; "+stuff"; "+nrzi"; "+lend"; "+pair" ])
+      ; (Uo, [ "+od"; "+stamp"; "+odr" ])
+      ]
   ; on_entries = 2
   ; cond_stamps = 0
-  ; cond_filters = 0
+  ; cond_filters = 2 (* the I2C spike filter (F10, with netf) *)
   ; data_sram = One_port
+  ; hw = [ "yield"; "cascade"; "hsnap"; "netf" ]
   }
 
 let a = mux_pkg "A" ~threads:8 ~ports:10
@@ -108,13 +133,20 @@ let check p =
   if (not p.mux) && p.ports <> pins then bad "without the pin mux every pin has its port (%d)" pins;
   if (not p.mux) && p.classes <> List.init pins fixed_cls then bad "without the pin mux the classes are the pins'";
   if p.mux && List.hd p.classes <> Lead then bad "port 0 is the lead";
+  List.iter (fun t -> if not (List.mem t hw_tokens) then bad "hw token %s (%s)" t (String.concat ", " hw_tokens)) p.hw;
+  if (has p "yield") && p.data_sram <> One_port then bad "yield is a 1P token";
   if p.on_entries < 1 || p.on_entries > 4 then bad "on_entries %d (1..4)" p.on_entries;
   if p.cond_stamps < 0 || p.cond_stamps > 4 || p.cond_filters < 0 || p.cond_filters > 4 then bad "cond stamps / filters 0..4";
   p
 
 let find n =
+  (* "B-yield-hsnap": package B without those chip tokens (the package
+     edit that drops an item, for its before / after) *)
+  let n, drop = match String.split_on_char '-' n with n :: d -> (n, d) | [] -> (n, []) in
   match List.find_opt (fun p -> String.equal (String.lowercase_ascii p.name) (String.lowercase_ascii n)) all with
-  | Some p -> p
+  | Some p ->
+      List.iter (fun t -> if not (List.mem t p.hw) then invalid_arg (Printf.sprintf "CHIP_PKG=%s: %s has no token %s" n p.name t)) drop;
+      if drop = [] then p else { p with hw = List.filter (fun t -> not (List.mem t drop)) p.hw }
   | None -> invalid_arg (Printf.sprintf "CHIP_PKG=%s: no such package (%s)" n (String.concat ", " (List.map (fun p -> p.name) all)))
 
 (* the package of this process *)
@@ -124,16 +156,20 @@ let current =
 let is_default = current == default || current.name = "default"
 
 (* the slot table entries a program's threads may use: a 1P package
-   keeps one empty for the host (bchip.ml, "1P"); the checker, the fit
-   table and the image builder read this *)
-let slot_entries p = match p.data_sram with One_port -> 7 | Two_port -> 8
+   keeps one empty for the host (bchip.ml, "1P"), unless it has "yield"
+   (a blocked thread request leaves the port to the host): then all 8,
+   and the image builder shows a free data SRAM cycle in every 8
+   (barrel_image.ml, [free_cycle]) or keeps the entry empty after all;
+   the checker, the fit table and the image builder read this *)
+let slot_entries p = match p.data_sram with One_port when not (has p "yield") -> 7 | One_port | Two_port -> 8
 
 (* bits of a port number in the mux selects *)
 let port_bits p = let rec go b = if 1 lsl b >= p.ports + 1 then b else go (b + 1) in go 1
 
 (* one line, for reports *)
 let describe p =
-  Printf.sprintf "%s: %d threads, %d ports%s, ~on %d, cond stamps %d filters %d, data SRAM %s" p.name p.threads p.ports
+  Printf.sprintf "%s: %d threads, %d ports%s, ~on %d, cond stamps %d filters %d, data SRAM %s%s" p.name p.threads p.ports
     (if p.mux then " (any-pin mux)" else " (port p on pin p)")
     p.on_entries p.cond_stamps p.cond_filters
     (match p.data_sram with Two_port -> "2P" | One_port -> "1P (host waits)")
+    (if p.hw = [] then "" else ", hw " ^ String.concat " " p.hw)

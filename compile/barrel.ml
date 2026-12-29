@@ -150,7 +150,16 @@ let compile_instance board (inst : Ir.instance) =
         roundtrip = roundtrip_a la.a_ops;
       }
 
-let compile_program board (p : Ir.program) = List.map (compile_instance board) p.instances
+let compile_program board (p : Ir.program) =
+  (* r4-usbfs: the pin copies (a pair port drives an inverted one) *)
+  L.copies := p.copies;
+  (* F2: with the pin mux, the line features go to the program's first
+     line-coded pins, as many as ports have them (Barrel_lower.line_pins) *)
+  let cands = List.concat_map L.line_candidates p.instances in
+  let cands = List.fold_left (fun acc k -> if List.mem k acc then acc else acc @ [ k ]) [] cands in
+  let n = L.line_ports () in
+  L.line_pins := (if Js_asic.Bchip.mux_mode && List.length cands > n then Some (List.filteri (fun i _ -> i < n) cands) else None);
+  Fun.protect ~finally:(fun () -> L.copies := []; L.eop_latch := None; L.line_pins := None) (fun () -> List.map (fun i -> L.eop_latch := None; compile_instance board i) p.instances)
 
 (* r4-h3fix: the checker's words over the SRAM: the compiled count *)
 (* r4-fuzzfix (fuzz D10): and its slots (the image's check, fit_problems);

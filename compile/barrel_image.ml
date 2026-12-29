@@ -171,11 +171,15 @@ let needs_of (m, x) =
   let module P = Barrel_lower.Pm in
   List.filter_map (fun (bit, n) -> if m land bit <> 0 then Some n else None)
     [ (P.od, "od"); (P.manch, "manch"); (P.ck, "ck"); (P.es, "es"); (P.rsy, "rsy"); (P.hs, "hs"); (P.lanes, "lanes") ]
-  @ List.filter_map (fun (k, n) -> if List.mem k x then Some n else None) [ (P.x_rnet, "rnet"); (P.x_co, "co"); (P.x_tick, "tick") ]
+  @ List.filter_map (fun (k, n) -> if List.mem k x then Some n else None)
+      [ (P.x_rnet, "rnet"); (P.x_co, "co"); (P.x_tick, "tick"); (P.x_stuff, "stuff"); (P.xl_need Js_asic.Tport.xl_rel, "nrzi"); (P.xl_need Js_asic.Tport.xl_inv, "nrzi");
+        (P.xl_need Js_asic.Tport.xl_end, "lend"); (P.xl_need Js_asic.Tport.xl_pair, "pair") ]
+  |> List.sort_uniq compare
 
 let has (f : Js_asic.Tport.features) = function
   | "od" -> f.od | "manch" -> f.manch | "ck" -> f.ck | "es" -> f.es | "rsy" -> f.rsy | "hs" -> f.hs | "lanes" -> f.lanes
-  | "rnet" -> f.rnet | "co" -> f.co | "tick" -> f.tick > 0 | _ -> true
+  | "rnet" -> f.rnet | "co" -> f.co | "tick" -> f.tick > 0
+  | "stuff" -> f.stuff | "nrzi" -> f.nrzi | "lend" -> f.lend | "pair" -> f.pair | _ -> true
 
 (* [uses]: pin -> the features its configuration uses. A matching of
    pins to ports (augmenting paths): pin 0 takes port 0 (the lead, whose
@@ -185,7 +189,7 @@ let allocate_pins (uses : (int * string list) list) =
   let n = Js_asic.Bchip.ports in
   let feat = Array.init n Js_asic.Bchip.port_feat in
   let ok p (q, need) = List.for_all (has feat.(p)) need && ((not (List.mem "lanes" need)) || (p = 0 && q = 0)) in
-  let rank p = List.length (List.filter (has feat.(p)) [ "od"; "manch"; "ck"; "es"; "rsy"; "hs"; "lanes"; "rnet"; "co"; "tick" ]) in
+  let rank p = List.length (List.filter (has feat.(p)) [ "od"; "manch"; "ck"; "es"; "rsy"; "hs"; "lanes"; "rnet"; "co"; "tick"; "stuff"; "nrzi"; "lend"; "pair" ]) in
   let order (q, need) =
     let c = List.filter (fun p -> ok p (q, need)) (List.init n Fun.id) in
     let c = List.stable_sort (fun a b -> compare (rank a) (rank b)) c in
@@ -478,12 +482,93 @@ let trim_holds (prog : B.op array) ~lo ~hi ~k =
   done
 (* /r4-t *)
 
-let build ?(caps = Barrel_caps.current ()) ?(asks = []) ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy list) =
+(* r4-t1-host (F3): yield, a 1P package whose blocked thread requests
+   leave the data SRAM port to the host (barrel.ml [mem_req]): no slot
+   entry is kept empty (Pkg.slot_entries 8) if the image shows that every
+   8 cycles have a cycle with no memory op going (data1p's contract:
+   data1p_props.ml 9, 10). [free_cycle prog table threads] shows it:
+   - an empty entry is such a cycle in every 8 (the table repeats every 8
+     cycles; a thread's op is in X 2 cycles after its slot);
+   - thread t with n entries has n X cycles in any 8; they are all memory
+     ops going only if t goes n memory ops in a row (no other op, no
+     bubble, no blocked op between). From one op of t to its next: the
+     next address, or an ~on vector (a fire replaces the fetch); a blocked
+     op retries (a free cycle), an OUTC replayed from its stash pops
+     nothing (not a memory op), a host start comes in a frame of its own,
+     long after any host write. So the longest such run is at most R =
+     (the longest run of consecutive memory ops in t's reachable code) +
+     (its ~on entries) x (the longest run at the start of a vector: each
+     fire disarms its entry, and arming it again is an ON, not a memory
+     op). R < n for some thread gives the free cycle. A thread with all 8
+     entries issues each cycle at most, so the issue rule's bubbles (an
+     LD / LDX / POP whose result the next op reads; a port op, POP, PUSH,
+     OUTC, INC, before a port user) end a run too (CAN's POP, ST pairs:
+     runs of 2).
+   [threads]: (tid, start PCs, ~on entries, entries). Error: why not *)
+let yield = pkg.data_sram = Chip_pkg.Pkg.One_port && Chip_pkg.Pkg.has pkg "yield"
+
+let mem_op (o : B.op) = match o with Ld _ | St _ | Ldx _ | Stx _ | Push _ | Pop _ | Outc _ | Inc _ -> true | _ -> false
+
+let mem_run ?(every = false) (prog : B.op array) starts ons =
+  let n = Array.length prog in
+  let seen = Array.make n false in
+  let rec go = function
+    | [] -> ()
+    | i :: rest when i < 0 || i >= n || seen.(i) -> go rest
+    | i :: rest ->
+        seen.(i) <- true;
+        let o = prog.(i) in
+        let next = (if Barrel_code.terminal o then [] else [ i + 1 ]) @ Option.to_list (Barrel_code.target o) in
+        go (next @ rest)
+  in
+  go starts;
+  (* [every]: the thread has all 8 entries (an X cycle each cycle); then two
+     ops the issue rule separates by 2 or more (a late result read next, a
+     port op then a port user: Barrel_model.separation) have an empty X
+     cycle between them, which ends the run *)
+  let joined i = (not every) || R.separation (Barrel_time.facts prog.(i - 1)) (Barrel_time.facts prog.(i)) <= 1 in
+  let run i = let k = ref 0 in while i + !k < n && mem_op prog.(i + !k) && (!k = 0 || joined (i + !k)) do incr k done; !k in
+  let straight = ref 0 and vec = ref 0 in
+  Array.iteri
+    (fun i o ->
+      if seen.(i) then (
+        if mem_op o then straight := max !straight (run i);
+        match o with B.On { target; _ } when target >= 0 && target < n -> vec := max !vec (run target) | _ -> ()))
+    prog;
+  !straight + (ons * !vec)
+
+let free_cycle prog table threads =
+  if Array.exists (fun e -> e < 0) table then Ok ()
+  else
+    let runs = List.map (fun (tid, starts, ons, k) -> (tid, mem_run ~every:(k >= 8) prog starts ons, k)) threads in
+    if List.exists (fun (_, r, k) -> r < k) runs then Ok ()
+    else
+      Error
+        (Printf.sprintf "no free data SRAM cycle in 8 shown (%s)"
+           (String.concat ", " (List.map (fun (t, r, k) -> Printf.sprintf "thread %d: memory-op run %d, %d entries" t r k) runs)))
+
+let rec build ?(caps = Barrel_caps.current ()) ?(asks = []) ?(limit = max_slots) ?why ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy list) =
+  let asks0 = asks in
   let problems = ref [] and gaps = ref [] and asks = ref asks in
   let problem fmt = Printf.ksprintf (fun s -> if not (List.mem s !problems) then problems := !problems @ [ s ]) fmt in
   let gap fmt = Printf.ksprintf (fun s -> if not (List.mem s !gaps) then gaps := !gaps @ [ s ]) fmt in
   if List.length members > max_threads then problem "threads %d > %d" (List.length members) max_threads;
+  (* r4-usbfs: an inverted copy of a pin whose port has the pair (tport
+     section 9, x9 pair: aux = ~pin, with the pin) takes that port's aux
+     through a clock net (bchip 0x3210 + k: the port, 0x3220 + pin: 4 +
+     k); the lowering drives the copy only as the pair (Barrel_lower
+     pair_chain) *)
+  let phys_ix = function Ir.Ui i -> i | Uo i -> 8 + i | Uio i -> 16 + i in
+  let paired, copies =
+    List.partition
+      (fun (c : Ir.copy) ->
+        match (H.port_of_phys (phys_ix c.from), H.port_of_phys (phys_ix c.pin)) with
+        | Some sp, Some cp -> c.inverted && cp < Js_asic.Bchip.drive_pins && (Js_asic.Bchip.pin_feat sp).pair
+        | _ -> false)
+      copies
+  in
   if copies <> [] && not caps.Barrel_caps.copy then gap "copies: %d pin copies (bchip has no copy path)" (List.length copies);
+  Option.iter (fun w -> gap "yield: one slot entry kept empty (%s)" w) why;
   let polys = ref [] in
   let poly_of wp =
     let rec ix i = function [] -> None | x :: r -> if x = wp then Some i else ix (i + 1) r in
@@ -622,7 +707,7 @@ let build ?(caps = Barrel_caps.current ()) ?(asks = []) ~board (members : (Ir.in
                     (fun k (c : Lay.cond) ->
                       (* r3-g: an entry reading itself (a long stable's P): `S *)
                       let src : Lay.csrc -> _ = function Cpin p -> `P p | Cflag j -> `F fmap.(j) | Cent j when j = k -> `S | Cent j -> `E emap.(j) | Czero -> `Z in
-                      emap.(k) <- cond_pos c (src c.a, src c.b, c.lut, (c.held, c.count_to), c.thr, c.ts))
+                      emap.(k) <- cond_pos c (src c.a, src c.b, c.lut, (c.held, c.count_to, c.pair, c.filt), c.thr, c.ts))
                     lay.conds;
                   let reloc k (o : B.op) : B.op =
                     let o = Barrel_code.retarget (fun t -> t + base) o in
@@ -725,9 +810,9 @@ let build ?(caps = Barrel_caps.current ()) ?(asks = []) ~board (members : (Ir.in
     let alone_total =
       Array.fold_left (fun s (_, _, (bi : Barrel.inst), _, _, _, _, k) -> s + match bi.alone_a with Some x when x < k -> x | _ -> k) 0 a
     in
-    if total () <= max_slots || alone_total > max_slots then threads
+    if total () <= limit || alone_total > limit then threads
     else (
-      while total () > max_slots do
+      while total () > limit do
         let best = ref None in
         Array.iteri
           (fun i (_, _, (bi : Barrel.inst), _, _, _, _, k) ->
@@ -736,10 +821,10 @@ let build ?(caps = Barrel_caps.current ()) ?(asks = []) ~board (members : (Ir.in
             | _ -> ())
           a;
         match !best with
-        | None -> assert false (* alone_total <= max_slots *)
+        | None -> assert false (* alone_total <= limit *)
         | Some (i, s, _) ->
             let tid, ii, bi, r, entries, regs, ports, k = a.(i) in
-            gap "%s: late between transfers: runs with %d slots, its transfers' own (%d fit between them; the table has %d)" bi.name s k max_slots;
+            gap "%s: late between transfers: runs with %d slots, its transfers' own (%d fit between them; the table has %d)" bi.name s k limit;
             a.(i) <- (tid, ii, bi, r, entries, regs, ports, s)
       done;
       Array.to_list a)
@@ -805,8 +890,11 @@ let build ?(caps = Barrel_caps.current ()) ?(asks = []) ~board (members : (Ir.in
     | None -> false
   in
   let need = List.fold_left (fun s (_, _, _, _, _, _, _, k) -> s + k) 0 threads in
+  (* JS_BARREL_SPARE=all: bump now-timed threads too (a measurement knob:
+     their delays are sized for the compiled slot count) *)
+  let spare_all = Sys.getenv_opt "JS_BARREL_SPARE" = Some "all" in
   let threads =
-    if need > max_slots || Sys.getenv_opt "JS_BARREL_SPARE" = Some "0" then threads
+    if need > limit || Sys.getenv_opt "JS_BARREL_SPARE" = Some "0" then threads
     else
       let a = Array.of_list threads in
       let total () = Array.fold_left (fun s (_, _, _, _, _, _, _, k) -> s + k) 0 a in
@@ -816,7 +904,7 @@ let build ?(caps = Barrel_caps.current ()) ?(asks = []) ~board (members : (Ir.in
         Array.iteri
           (fun i (tid, ii, bi, r, entries, regs, ports, k) ->
             let k' = if k < 2 then 2 else if k < 4 then 4 else 8 in
-            if k < 8 && total () - k + k' <= max_slots && not (now_timed bi) then (
+            if k < 8 && total () - k + k' <= limit && (spare_all || not (now_timed bi)) then (
               a.(i) <- (tid, ii, bi, r, entries, regs, ports, k');
               bumped := true))
           a
@@ -828,6 +916,16 @@ let build ?(caps = Barrel_caps.current ()) ?(asks = []) ~board (members : (Ir.in
      (pin driver 3; a missing one repeats the last), shared pins of 2 a
      pair each (nets 0-1, 2-3: driver 1 + j), then the single ones *)
   let cknets = ref [] and pindrv = ref [] in
+  (* r4-usbfs *)
+  List.iter
+    (fun (c : Ir.copy) ->
+      match (H.port_of_phys (phys_ix c.from), H.port_of_phys (phys_ix c.pin)) with
+      | Some sp, Some cp ->
+          if List.exists (fun (c', _, _) -> c' = cp) !ckuse then problem "copy: pin %s is also a clock pin" (Trace.pin_name (phys_ix c.pin))
+          else ckuse := !ckuse @ [ (cp, [ (if pkg.mux then pmap sp else sp) ], "copy") ]
+      | _ -> ())
+    paired;
+  (* /r4-usbfs *)
   let shared, single = List.partition (fun (_, dps, _) -> List.length dps > 1) !ckuse in
   let wide, pairs = List.partition (fun (_, dps, _) -> List.length dps > 2) shared in
   let nck = Js_asic.Bchip.ck_nets in
@@ -860,21 +958,36 @@ let build ?(caps = Barrel_caps.current ()) ?(asks = []) ~board (members : (Ir.in
   (* condition entries: those needing a counter or a net in 0-3 *)
   let ne = List.length !cents in
   let lows = List.filter (fun i -> let _, l, _ = List.nth !cents i in l) (List.init ne Fun.id) in
+  (* r4-netf: filtered entries first (the filter is on entries 0 .. cond_filters - 1) *)
+  let filtered i = let (_, _, _, (_, _, _, filt), _, _), _, _ = List.nth !cents i in filt > 1 in
+  let lows = List.filter filtered lows @ List.filter (fun i -> not (filtered i)) lows in
+  if List.length (List.filter filtered lows) > pkg.cond_filters then problem "condition entries with the filter %d > %d" (List.length (List.filter filtered lows)) pkg.cond_filters;
   let rest = List.filter (fun i -> not (List.mem i lows)) (List.init ne Fun.id) in
   if ne > Cond_net.entries then problem "condition entries %d > %d" ne Cond_net.entries;
   if List.length lows > Cond_net.low_entries then problem "condition entries with a counter or a net %d > %d" (List.length lows) Cond_net.low_entries;
   if !cflags > 8 then problem "soft flags %d > 8" !cflags;
   let cond_num = Array.make ne 0 in
   List.iteri (fun n i -> cond_num.(i) <- n land 7) (lows @ rest);
+  (* r4-casc: a cascade's high entry (ts 3) right after its low (the same
+     pair code); both are lows, so both have a counter *)
+  List.iteri
+    (fun i ((_, _, _, (_, _, pair, _), _, ts), _, _) ->
+      if ts = 3 then
+        let lo = List.find_opt (fun j -> cond_num.(j) = cond_num.(i) - 1) (List.init ne Fun.id) in
+        match lo with
+        | Some j when let (_, _, _, (_, _, pj, _), _, tj), _, _ = List.nth !cents j in pj = pair && tj <> 3 -> ()
+        | _ when List.length lows > Cond_net.low_entries -> () (* reported above *)
+        | _ -> problem "condition entry %d: a cascade's high entry not right after its low" cond_num.(i))
+    !cents;
   let conds_img =
     let by_num = List.sort compare (List.mapi (fun i _ -> (cond_num.(i), i)) !cents) in
     List.map
       (fun (_, i) ->
-        let (a, b, lut, (held, cto), thr, ts), _, _ = List.nth !cents i in
+        let (a, b, lut, (held, cto, _, filt), thr, ts), _, _ = List.nth !cents i in
         let s = function `P p -> p | `F f -> Js_asic.Cond.src_flag + (f land 7) | `E j -> Js_asic.Cond.src_entry + cond_num.(j) | `S -> Js_asic.Cond.src_entry + cond_num.(i) | `Z -> 40 in
         (* r3-g: count-to *)
         let mode = if cto then Some Js_asic.Cond.m_count_to else if held then Some Js_asic.Cond.m_held else None in
-        (Js_asic.Cond.src_word (s a) (s b), lut, (match mode with Some mode -> Js_asic.Cond.ctl_word ~ts ~mode ~n:1 () | None -> 0), thr))
+        (Js_asic.Cond.src_word (s a) (s b), lut, (match mode with Some mode -> Js_asic.Cond.ctl_word ~ts ~mode ~n:1 () | None -> Js_asic.Cond.ctl_word ~mode:0 ~n:filt ()), thr))
       by_num
   in
   (* the boot program: each port's idle (mode idle bits; clock-out's ext
@@ -933,6 +1046,14 @@ let build ?(caps = Barrel_caps.current ()) ?(asks = []) ~board (members : (Ir.in
           | Cin x -> Cin { x with k = e x.k }
           | Pcfg ({ reg = 0; b = I v; _ } as x) when v land pm_ck <> 0 -> Pcfg { x with b = I ((v land lnot 0xC0) lor (net ((v lsr 6) land 3) lsl 6)) }
           | Pcfg ({ reg = 3; sub; b = I v; _ } as x) when sub = x_rnet && v land 1 = 1 -> Pcfg { x with b = I ((v land lnot 6) lor (net ((v lsr 1) land 3) lsl 1)) }
+          (* r4-usbfs: the line register's esel (x9 bits 4:3, with end
+             bit 2), set from the LDI just before (configure's form) *)
+          | Pcfg { reg = 3; sub; b = R r; _ } when sub = Barrel_lower.Pm.x_line && k > base -> (
+              (match prog.(k - 1) with
+              | Ldi ({ rd; imm } as l) when rd = r ->
+                  if imm land 4 <> 0 then prog.(k - 1) <- Ldi { l with imm = (imm land lnot 0x18) lor (net ((imm lsr 3) land 3) lsl 3) }
+              | _ -> problem "%s: a line register (x9) not set by the LDI before it (the image cannot renumber its net)" name);
+              prog.(k))
           | Pcfg { reg; sub; b = R _; _ } when (reg = 0 || (reg = 3 && sub = x_rnet)) && Array.length nets > 0 ->
               problem "%s: a register-form PCFG of a net field (the image cannot renumber its nets)" name;
               prog.(k)
@@ -1217,15 +1338,31 @@ let build ?(caps = Barrel_caps.current ()) ?(asks = []) ~board (members : (Ir.in
   in
   let want = List.map (fun (t : H.thread) -> (t.tid, t.t_slots)) threads_img in
   let used = List.fold_left (fun s (_, k) -> s + k) 0 want in
-  if used > max_slots then
-    (if max_slots < 8 then problem "slot entries %d > %d (a 1P package keeps one empty: the host's data SRAM cycles)" used max_slots
+  if used > limit then
+    (if limit < 8 then
+       problem "slot entries %d > %d (a 1P package keeps one empty: the host's data SRAM cycles%s)" used limit
+         (match why with Some w -> "; yield: " ^ w | None -> "")
      else problem "slot entries %d > 8" used);
   (* r3-b1: the fit report's count: the entries needed (spares aside) *)
-  let used = if used <= max_slots then need else used in
+  let used = if used <= limit then need else used in
   (* /r3-b1 *)
   let table = slot_table want in
-  if used <= max_slots then
+  if used <= limit then
     List.iter (fun (t, k) -> if not (slot_gaps_ok table (t, k)) then problem "slot table: thread %d's %d entries are not evenly spaced (H6)" t k) want;
+  (* r4-t1-host (F3, yield): every 8 cycles a free data SRAM cycle, or
+     the entry stays empty after all (built again at 7) *)
+  match
+    if limit = 8 && yield && used <= limit then
+      free_cycle prog table
+        (List.map (fun (tid, _, _, (r : Barrel_lower.result), entries, _, _, slots) ->
+             let readies = List.concat_map (fun (t : H.thread) -> if t.tid = tid then List.map (fun (_, (f : H.first)) -> f.ready_pc) t.firsts else []) threads_img in
+             let starts = List.map snd entries @ readies in
+             (tid, starts, r.ons, slots)) threads)
+    else Ok ()
+  with
+  | Error w -> build ~caps ~asks:asks0 ~limit:7 ~why:w ~board members ~copies
+  | Ok () ->
+  (* /r4-t1-host *)
   let image =
     {
       H.board;

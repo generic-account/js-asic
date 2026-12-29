@@ -524,7 +524,8 @@ let junctions () =
    that an ~on watches: dali's 0.5 s, dmx512's 1 s. A wait's alone is
    counted in software (r3-g: ir_nec's 108 ms over a var, lin's 4 s over a
    pin; [soft_stable] below) *)
-let long_stable = [ "dali/controller"; "dmx512/receiver" ]
+(* r4-casc: with the package's cascade they compile (a cascade pair) *)
+let long_stable = if Protodsl.Cond_net.cascade then [] else [ "dali/controller"; "dmx512/receiver" ]
 
 let contains s sub =
   let n = String.length sub in
@@ -751,6 +752,9 @@ let () =
       | Some m when contains m "held entries chained" -> check (n ^ ": " ^ m) false
       | Some m -> check (n ^ ": " ^ m) false
       | None -> check (n ^ ": compiles, expected a long-stable reject") (not (List.mem n long_stable)));
+      (* r4-casc: past 8 entries (dali with the cascade, reported as a fit
+         issue) a source number does not encode *)
+      if not (i.board = "dali" && Protodsl.Cond_net.cascade) then
       List.iter (fun w -> check (n ^ ": round trip " ^ w) false) i.roundtrip;
       (* the code transforms (Barrel_opt, Barrel_outline) against the code as lowered *)
       (match i.lowered with
@@ -1011,7 +1015,10 @@ let () =
      store, the next call): an overrun of the 1-bit reads at any count
      until r4-size (Barrel_opt: the CALL's result read in place of its MOV,
      liveness through the callee): 4 *)
-  alone_is "usb_ls" "usb_device" (Some 4);
+  (* F2: with the port's line coding (package tokens +stuff +nrzi +lend
+     +pair, port 1 of the mux packages) the port stuffs, decodes NRZI and
+     hunts: 1 slot *)
+  alone_is "usb_ls" "usb_device" (if (Js_asic.Bchip.pin_feat 0).stuff then Some 1 else Some 4);
   (* the decision point after spi's command byte: the receive split
      decides after the first 3 bits (r3-b1: a 1-bit keep word blocks the
      item behind it, tport) *)
@@ -1120,6 +1127,9 @@ let () =
       let is_clr (o : B.op) = match o with Pcfg { p; reg; b = I m; _ } -> B.is_cond_port p && reg = B.ca_clr && m land 0xFF00 = held (* r4-t: with their fired bits *) | _ -> false in
       let ci_len tid = match (List.nth cinsts tid).Barrel.lowered with Some r -> List.length r.layout.cond_init | None -> 0 in
       (* /r3-de *)
+      (* r4-casc: an image over the condition unit (dali's 10 entries with
+         the cascade) is not loadable: nothing to check *)
+      if not (List.exists (fun m -> contains m "condition entries") b.problems) then
       List.iter
         (fun (th : H.thread) ->
           List.iter
@@ -1182,6 +1192,8 @@ let () =
   (* r3-de: dshot_bidir's reply (Nrzi, resync): the fresh receive reads its
      level (RDP) and starts at once (a release segment before its
      first RX word, not the port's hard sync to a later edge) *)
+  (* F2: with the port's nrzi (x9 rel / inv) the port decodes: no RDP *)
+  if not (Js_asic.Bchip.pin_feat 0).nrzi then
   (let ops = image_ops "dshot_bidir" in
    let rec after_rdp = function
      | B.Rdp _ :: r -> r

@@ -339,6 +339,24 @@ let%expect_test "package: channels host to thread and back, the host reads a wor
   [%expect {| ok |}]
 ;;
 
+(* ---- F2 line / R6' odr ---- *)
+(* The package's port features: with the pin mux, port 1 (uio) has the
+   line coding (stuff, nrzi, lend, pair) and every od port the registered
+   oe (odr); without it (default: today's chip) no port has either. *)
+let%expect_test "package tokens: line coding on port 1, odr on the od ports (mux packages); none without the mux" =
+  let bad = ref [] in
+  for p = 0 to Chip.ports - 1 do
+    let f = Chip.port_feat p in
+    let line = f.stuff || f.nrzi || f.lend || f.pair in
+    let want_line = pkg.mux && p = 1 in
+    if Bool.(line <> want_line) || (line && not (f.stuff && f.nrzi && f.lend && f.pair)) then bad := Printf.sprintf "port %d line" p :: !bad;
+    if Bool.(f.odr <> (pkg.mux && f.od)) then bad := Printf.sprintf "port %d odr" p :: !bad
+  done;
+  Stdio.print_endline (if List.is_empty !bad then "ok" else String.concat ~sep:", " (List.rev !bad));
+  [%expect {| ok |}]
+;;
+(* ---- end F2 / R6' ---- *)
+
 (* The 1P checks (check_1p) catch a broken contract: threads blocked on
    an empty channel's POP hold the SRAM port (t_req) in every slot they
    have; four of them round the table fill every cycle. With a free slot
@@ -369,9 +387,92 @@ let%expect_test "package: the 1P contract checks: a free slot entry keeps it, no
   check ("free entry: " ^ free) (String.equal free "kept");
   check
     ("no free entry: " ^ none)
-    (if one_port
+    (if one_port && not (Pkg.has pkg "yield")
      then String.equal none "caught: 1P: a host write replaces the pending one"
-     else String.equal none "kept");
+     else
+       (* r4-t1-host: with yield the blocked POPs leave the port: kept *)
+       String.equal none "kept");
   Stdio.printf "ok\n";
   [%expect {| ok |}]
 ;;
+
+(* r4-t1-host (F3 yield, R5 hsnap) *)
+
+(* yield (1P with the token): all 8 slot entries taken, the host still
+   gets the port in the cycles a blocked thread request leaves (thread 2
+   POPs an empty channel: blocked, so it yields), and in the free cycles
+   of a thread whose memory ops run at most 7 in a row (the image
+   builder's [free_cycle]). The threads' passes are the same with and
+   without the host (never delayed) *)
+let yield_traffic ~host ~table =
+  let t = create () in
+  let loop = A.[ label "l"; ld 1 0; addi 1 1 1; st 1 0; ld 2 1; st 2 2; b "l" ] in
+  (* 7 STs in a row (no bubble: ST reads its register early), a count, a branch *)
+  let run7 = A.[ label "r"; st 1 0; st 1 1; st 1 2; st 1 3; st 1 4; st 1 5; st 1 6; addi 1 1 1; b "r" ] in
+  load t ~org:0 loop;
+  load t ~org:0x20 run7;
+  load t ~org:0x40 A.[ label "w"; pop 0 4; b "w" ];
+  chan t 4 ~base:0x380 ~size:4;
+  page t 0 1;
+  page t 1 2;
+  page t 2 3;
+  (match table with
+   | `Blocked ->
+     start t 0 0;
+     start t 1 0;
+     start t 2 0x40;
+     slots t [ 0; 1; 0; 1; 0; 1; 0; 2 ]
+   | `Run7 ->
+     start t 0 0x20;
+     slots t (List.init 8 ~f:(fun _ -> 0)));
+  let c0 = t.cycles in
+  if host
+  then (
+    let ws = List.init 24 ~f:(fun k -> (0x1357 * (k + 3)) land 0xffff) in
+    mem_write t 0x200 ws;
+    check "host words, every entry taken" (Poly.( = ) (mem t 0x200 24) ws);
+    let w1 = [ 0xBEEF; 0x1234 ] in
+    chan t 6 ~base:0x300 ~size:8;
+    push t 6 w1;
+    check "host push / count / pop, every entry taken" (count t 6 = 2 && Poly.( = ) (pop t 6 2) w1));
+  run t (14000 - (t.cycles - c0));
+  slots t (List.init 8 ~f:(fun _ -> -1));
+  run t 32;
+  mem t 16 1 @ mem t 32 1
+;;
+
+let%expect_test "package: yield, the host's data SRAM cycles with no slot entry empty" =
+  if Pkg.has pkg "yield"
+  then
+    List.iter [ `Blocked; `Run7 ] ~f:(fun table ->
+      let quiet = yield_traffic ~host:false ~table
+      and busy = yield_traffic ~host:true ~table in
+      check "threads ran" (List.hd_exn quiet > 100);
+      check "same passes with and without the host" (Poly.( = ) quiet busy));
+  Stdio.printf "ok\n";
+  [%expect {| ok |}]
+;;
+
+(* hsnap: a thread counts a byte k and stores k * 0x0101 each pass, so
+   the word's two bytes are always equal; the host's 2-byte reads of it (low byte, then
+   high) see equal bytes: the high byte is the one of the low byte's
+   cycle. Without the token most of them tear (B-hsnap; not
+   checked) *)
+let%expect_test "package: hsnap, a 16-bit host read is untorn" =
+  let t = create () in
+  load t ~org:0 A.[ ldi 1 0; label "l"; addi 1 1 1; andi 1 1 0xff; shli 3 1 8; alu B.OR 3 3 1; st 3 0; b "l" ];
+  page t 0 1;
+  start t 0 0;
+  slots t [ 0; -1; -1; -1; -1; -1; -1; -1 ];
+  let torn = ref 0 in
+  for _ = 1 to 40 do
+    match read t (H.data_base + (2 * 16)) 2 with
+    | [ lo; hi ] -> if lo <> hi then Int.incr torn
+    | _ -> failwith "test_pkg: read"
+  done;
+  if Pkg.has pkg "hsnap" then check "no torn read" (!torn = 0);
+  Stdio.printf "ok\n";
+  [%expect {| ok |}]
+;;
+
+(* /r4-t1-host *)
