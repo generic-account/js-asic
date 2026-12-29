@@ -210,6 +210,12 @@ gmerge, sdup, gconst = {}, {}, {}
 ginv = set()   # gold registers merged into the complement of their partner
 how = {}
 banned = set()  # (gold, gate) pairs found by simulation and later contradicted
+# hints the proof refuted (run.sh: a failing ffm_/ffd_/ffc_ output of an
+# earlier pass): these registers are never merged, duplicated or constant
+try:
+    retract = set(l.strip() for l in open(f"{OUT}/retract.txt") if l.strip())
+except OSError:
+    retract = set()
 
 # 2. simulation rounds
 def run_round(seed):
@@ -317,7 +323,7 @@ for rnd_i in range(40):
         if len(hits) == 1:
             g, pol = hits[0]
             pair[g] = (s, pol); rpair[s] = g; how[s] = "sim" + ("-inverted" if pol else ""); new += 1
-        elif not hits and (ss[s], srv) in paired_s:
+        elif not hits and (ss[s], srv) in paired_s and s not in retract:
             sdup[s] = paired_s[(ss[s], srv)]; new += 1
     if not new:
         # hypothesis tests: an unmatched gate flop whose next state depends
@@ -349,7 +355,7 @@ for rnd_i in range(40):
     if not new:
         # gold flops without a partner (only once no gate flop can be paired)
         for g in sorted(G.ffs):
-            if g in pair or g in gmerge or g in gconst:
+            if g in pair or g in gmerge or g in gconst or g in retract:
                 continue
             grv = G.ffs[g]["rv"]
             if (gs[g], grv) in paired_g:
@@ -364,7 +370,7 @@ for rnd_i in range(40):
         # unmatched gold registers such that, with every register of C at
         # its reset value, every D of C equals its reset value (synthesis
         # removed them: unreachable FSM states and the like)
-        C = [g for g in sorted(G.ffs) if g not in pair and g not in gmerge and g not in gconst]
+        C = [g for g in sorted(G.ffs) if g not in pair and g not in gmerge and g not in gconst and g not in retract]
         while C:
             idx = G.cone([G.ffs[g]["d"] for g in C])
             get = G.eval_cone(idx, {G.ffs[g]["q"]: (MASK if G.ffs[g]["rv"] else 0) for g in C}, None)
@@ -550,6 +556,7 @@ class Net:
 
 gn = Net("gold.json")
 sn = Net("gate.json")
+hints = []  # the cut names of merged / constant / duplicate registers (retract.txt)
 # bit ids differ between the AIG and the full JSON: look the Q bits up by cell
 def qbit(net, cell):
     return net.ff(cell)["connections"]["Q"][0]
@@ -566,12 +573,12 @@ for j, g in enumerate(sorted(gmerge)):
         gn.cell(f"$cut$not${gn.ncell}", "$_NOT_", {"A": [qbit(gn, follow(g))], "Y": [old]}, {"A": "input", "Y": "output"})
     else:
         gn.replace_uses(old, qbit(gn, follow(g)))
-    gn.rename(g, f"ffm_{j}")
+    gn.rename(g, f"ffm_{j}"); hints.append(f"hint ffm_{j} {g}")
 for j, g in enumerate(sorted(gconst)):
     gn.replace_uses(qbit(gn, g), "1" if gconst[g] else "0")
     c = gn.ff(g); c["type"] = "CUTD"
     c["connections"] = {"D": c["connections"]["D"]}; c["port_directions"] = {"D": "input"}
-    gn.rename(g, f"ffc_{j}")
+    gn.rename(g, f"ffc_{j}"); hints.append(f"hint ffc_{j} {g}")
 # gate: duplicates first (before inversions), then inversions
 for s, s2 in sdup.items():
     sn.replace_uses(qbit(sn, s), qbit(sn, s2))
@@ -595,7 +602,7 @@ for j, s in enumerate(sorted(sdup)):
     if lead_s(s) in inv:
         c["D"] = [sn.gate_not(c["D"][0])]
     c["Q"] = [sn.fresh()]
-    sn.rename(s, f"ffd_{j}")
+    sn.rename(s, f"ffd_{j}"); hints.append(f"hint ffd_{j} {s}")
     g = rpair.get(lead_s(s))
     if g is not None:
         gc = gn.ff(g)
@@ -610,6 +617,83 @@ for j, g in enumerate(sorted(gmerge)):
         sn.cell(f"ffm_{j}", "CUTFF", con, dict(sc.get("port_directions", {})), dict(sc["parameters"]))
 for j, g in enumerate(sorted(gconst)):
     sn.cell(f"ffc_{j}", "CUTD", {"D": ["1" if gconst[g] else "0"]}, {"D": "input"})
+# FSM state invariant (README "FSM states"): the cut leaves each FSM's
+# one-hot state bits free, and synthesis may decode the unreachable codes
+# (two bits set, or none where no bit was dropped) differently from gold.
+# Strengthening: on both sides every use of an FSM's Q bits reads them
+# sanitised (s = q if q is a legal code, else the reset code), and gold's
+# D bits of the FSM must be a legal code (an output fsm_inv_<k>, constant 1
+# on the gate side; the reset code is legal, checked here). With that
+# invariant inductive, the cut designs agree on every reachable state.
+import re as _re
+def _fsms():
+    try:
+        t = open(f"{OUT}/gold.fsm").read()
+    except OSError:
+        return []
+    out = []
+    for m in _re.finditer(r"^Recoding FSM `\$fsm\$\\(\S+?)\$\d+' .*\n  mapping auto encoding to `one-hot`.*\n((?:  [01]+ -> [-1]+\n)+)", t, _re.M):
+        out.append((m.group(1), len(m.group(2).strip().split("\n"))))
+    return out
+def _gold_bits(reg):
+    names = {}
+    for n, v in gn.top["netnames"].items():
+        for i, b in enumerate(v["bits"]):
+            names.setdefault(b, []).append(f"{n}[{i}]")
+    pat = _re.compile(_re.escape(reg) + r"\[\d+\]$")
+    return [cn for cn, c in gn.top["cells"].items() if c["type"] == "CUTFF" and any(pat.match(x) for x in names.get(c["connections"]["Q"][0], []))]
+def _gate2(net, typ, a, b):
+    y = net.fresh(); net.ncell += 1
+    net.cell(f"$cut$fsm${net.ncell}", typ, {"A": [a], "B": [b], "Y": [y]}, {"A": "input", "B": "input", "Y": "output"})
+    return y
+def _legal(net, qs, exact):
+    # at most one bit set (exact: exactly one)
+    two = "0"
+    for i in range(len(qs)):
+        for j in range(i + 1, len(qs)):
+            two = _gate2(net, "$_OR_", two, _gate2(net, "$_AND_", qs[i], qs[j]))
+    ok = net.gate_not(two)
+    if exact:
+        one = "0"
+        for q in qs:
+            one = _gate2(net, "$_OR_", one, q)
+        ok = _gate2(net, "$_AND_", ok, one)
+    return ok
+fsm_log = []
+for k, (reg, nstates) in enumerate(_fsms()):
+    gb = _gold_bits(reg)
+    if not gb or any(g not in pair for g in gb):
+        fsm_log.append(f"fsm {reg}: not strengthened (bits unpaired, merged or constant)")
+        continue
+    if nstates not in (len(gb), len(gb) + 1):
+        fsm_log.append(f"fsm {reg}: not strengthened ({nstates} states, {len(gb)} bits)")
+        continue
+    exact = nstates == len(gb)
+    rv = [int(G.ffs[g]["rv"]) for g in gb]
+    if sum(rv) > 1 or (exact and sum(rv) != 1):
+        sys.exit(f"corr: fsm {reg}: reset code {rv} is not legal")
+    for net, cells in ((gn, gb), (sn, [pair[g][0] for g in gb])):
+        qs = [qbit(net, c) for c in cells]
+        ss = [net.fresh() for _ in qs]
+        for q, sb in zip(qs, ss):
+            net.replace_uses(q, sb)
+        ok = _legal(net, qs, exact)
+        for q, sb, r in zip(qs, ss, rv):
+            net.ncell += 1
+            net.cell(f"$cut$fsm${net.ncell}", "$_MUX_", {"A": [str(r)], "B": [q], "S": [ok], "Y": [sb]},
+                     {"A": "input", "B": "input", "S": "input", "Y": "output"})
+        if net is gn:
+            ds = [net.ff(c)["connections"]["D"][0] for c in cells]
+            net.top["ports"][f"fsm_inv_{k}"] = dict(direction="output", bits=[_legal(net, ds, exact)])
+        else:
+            net.top["ports"][f"fsm_inv_{k}"] = dict(direction="output", bits=["1"])
+    fsm_log.append(f"fsm {reg}: {len(gb)} bits, {nstates} states, invariant {'one-hot' if exact else 'at most one bit'} (fsm_inv_{k})")
+with open(f"{OUT}/corr.txt", "a") as f:
+    for l in fsm_log + hints:
+        print(l, file=f)
+    for r in sorted(retract):
+        print(f"retracted {r}", file=f)
+print("\n".join(fsm_log))
 for g, k in canon_g.items():
     gn.rename(g, k)
 for s, k in canon_s.items():
