@@ -478,6 +478,10 @@ let step_op env st : (st, fin) Either.t list =
          co (x1, marked by bit 4): co on rests the clock low, off releases
          it (barrel_lower, Drive of a co clock) *)
       (match b with
+      (* F2: the port's line coding (tport.ml section 9: x6 stuff, x9 line:
+         NRZI, pair, lend, keep) is not in this port model *)
+      | (I _ | R _) when reg = 3 && (sub = Js_asic.Tport.x_stuff || sub = Js_asic.Tport.x_line) && (match b with I 0 -> false | _ -> true) ->
+          unsup "the port's line coding (PCFG p%d x%d, tport.ml section 9)" p sub
       | I v when reg = 3 && sub = 1 && v land 16 <> 0 -> (
           let ck =
             match List.assoc_opt p env.cert.ports with
