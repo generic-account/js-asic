@@ -350,3 +350,43 @@ F11 / F15 / F13 (approved hardware, another agent builds) unblock: F11
 ps2, ps2_bad_parity, od_fall odf_tx x3, i2c_b / i2c_t (i2c,
 i2c_register_arbitration); F15 copies, uart_proxy, usb_ls's copy; F13
 timers.
+
+## 6. State at hand-off (2026-12-29; the owner's rearchitecture follows)
+
+Package C, gate burst 1c07fb7c (86 PASS). Every non-PASS, by first cause.
+Throughput and capacity work on today's compiler stops here, because the
+rearchitecture (a DSL core and a line-coder bank on all ports) redoes it.
+
+- **Pause-tolerant comparison (owner approved, with a per-line maximum
+  stretch; the architect defines the field):** jtag, jtag_stuck, qspi,
+  qspi_errors, mdio, sd, sd_errors (x3), biss, biss_race, ssi,
+  i2s_master, and i2c's controller side (i2c i2c_a,
+  i2c_register_arbitration i2c_a). The prototype on origin/r4-fit-stretch
+  shows jtag, qspi, mdio and sd fitting with a bound of 100 us.
+- **Approved hardware F11 / F15 / F13:**
+  - F11: ps2, ps2_bad_parity, od_fall (x3), i2c i2c_b, i2c_register_arbitration i2c_b / i2c_t.
+  - F15: copies, uart_proxy, usb_ls (its copy).
+  - F13: timers.
+- **Tier tokens (r4-intC), slot entries 8 > 7 or more:** biss, biss_race,
+  ssi, can x2, can_arbitration, dshot, dshot_bidir, stuffing srx,
+  flag_anchor, flag_drive_release, flag_rest_after_send (yield passes
+  these three), hdlc, ethernet x2 (bytes), frame_buffer (cursor), dali x2,
+  dmx512 (cascade + bytes).
+- **Capacity (redone by the rearchitecture):** lin, probe_and_can, usb_ls
+  (words), sd (slots), and the "late between transfers" group: can_fd x2,
+  cec, i2c, i2s_slave, onewire x3, spi_mode1, oc_answer, arb_rw.
+- **Compiler bugs, open:**
+  - flag_stable_start: a hold after a drive (section 5).
+  - spi_pair: overrun, C only.
+  - modbus_start_bits: cut at 1.2M cycles, and the reply never comes. A real failure, not a cap.
+  - The checker's slot refusals at 7 entries: flag_fuzz_hold, flag_fuzz_clocked_hold, fuzz_nrzi_grid (8 slots on a table of 7).
+- **Hardware:**
+  - until_odd: a partial-word read.
+  - lanes: a 2-lane group, or redefine the test on the 4-lane group.
+  - heldout-4 H1: wider anchors.
+- **Long-test cost:** ir_nec x2 and modbus_errors (11 runs) stay at 400k.
+  Run them in a separate long job.
+
+To resume: branch r4-fit (origin). The gate is `.gate.sh`, which is not
+committed; its steps are in section 5. Compare runs with burst
+1c07fb7c. Tests from the bench's harness: tools/rev/e2e.sh.
