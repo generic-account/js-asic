@@ -1,0 +1,6 @@
+; tt_script: the TT cocotb test's script (test/tt.txt; make gen, make tt)
+(executable
+ (name tt_script)
+ (libraries protodsl jscompile js_asic protoboards)
+ (preprocess
+  (pps ppx_proto)))

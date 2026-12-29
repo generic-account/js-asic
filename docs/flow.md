@@ -270,6 +270,14 @@ SRAMs, 71.8% core use, longest path 8.69 ns.
   cycle.
 - What the e2e failures come from, as far as traced (not yet traced
   one by one: monitored):
+  - **round 4, r4-ttcontent** (not traced): the TT test's demo board
+    (e2e/tt/tt_script.ml: UART transmitter + receiver + SPI target, three
+    threads) on the RTL, every package: the SPI target misses the first
+    bit of the data byte after the command byte at an SCK period of 22
+    cycles or less (it pops (0x05, 0x57) for 0x05 0xab 0xcd); the
+    interpreter takes it at 12, and the line allows 10. A guess: the compiler's
+    timing does not bound the re-arm of the receive after a push when
+    the thread shares the slots. The TT test runs SCK at 32 cycles.
   - **round 3, item f**: i2s's late @T was the send start delay on a
     line its peer clocks (dropped there); its clock_stopped had fired
     before it was armed (go now clears the cond counts, Bhost 6);
@@ -633,13 +641,20 @@ SRAMs, 71.8% core use, longest path 8.69 ns.
    "(with uncommitted changes)" if any).
 2. The verdict must read "a revision can be cut at this commit". Archive
    `_build/rev/summary.md` and `_build/rev/images/` with the tag.
-3. `make gen`:
-   - writes the barrel top to `src/` (its LibreLane config is
-     `src/config.json`), `info.yaml`'s pinout (`Bchip.pinout`) and the
-     cocotb smoke test's stimulus `test/smoke.txt`; CI fails if these
-     differ from what is committed;
+3. `make tt PKG=<package>` (the taped-out package, B or C; `make gen` is
+   the default package, which does not route):
+   - writes that package's barrel top to `src/` and `src/config.json`
+     (from `src/config_<PKG>.json`), `info.yaml`'s description and pinout
+     (`Bchip.pinout`), `docs/info.md`'s generated sections (the datasheet:
+     package, pins, chip ID, register map) and the TT cocotb test's script
+     `test/tt.txt` (`e2e/tt/tt_script.ml`: a UART + SPI target demo board
+     brought up by `Bhost.bringup`), then runs the cocotb test at RTL
+     (`make tt-gl`: gate level on a yosys netlist). `test/tt.txt` names the
+     package; CI's `make regen` rebuilds at it and fails if anything
+     differs from what is committed;
    - commit and push. `.github/workflows/gds.yaml` (tt-gds-action,
-     workflow_dispatch only) runs LibreLane, about 70 Actions minutes.
+     workflow_dispatch only) runs LibreLane, about 70 Actions minutes,
+     and its gl_test runs `test/` on LibreLane's netlist.
 
    The same inputs, unstaged, are in `_build/rev/src/`.
 4. Check the GDS run: precheck, gate-level test, timing. Then tag the

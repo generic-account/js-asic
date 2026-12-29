@@ -3,7 +3,7 @@ project:
   title:        "js-asic"      # Project title
   author:       "generic-account"      # Your name
   discord:      ""      # Your discord username, for communication and automatically assigning you a Tapeout role (optional)
-  description:  "Protocol emulator: a barrel processor of 8 threads with a timed port per pin, programs loaded over SPI"      # One line description of what your project does
+  description:  "Protocol emulator: a barrel processor of 8 threads, 20 timed ports, one per pin, programs loaded over SPI"      # One line description of what your project does
   language:     "Hardcaml" # other examples include SystemVerilog, Amaranth, VHDL, etc
   clock_hz:     60000000       # Clock frequency in Hz (or 0 if not applicable)
 

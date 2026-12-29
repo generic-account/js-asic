@@ -1,10 +1,15 @@
-(* Usage: gen.exe [--top barrel] [--info INFO_YAML] OUT_DIR [FORMAL_DIR]
+(* Usage: gen.exe [--top barrel] [--info INFO_YAML] [--doc INFO_MD] OUT_DIR [FORMAL_DIR]
    - writes OUT_DIR/<top>.v, the TT top tt_um_generic_account_js_asic
      (bchip.ml, the barrel chip), silicon build: SRAMs as IHP macro
      instances (Sram.silicon). --top barrel is accepted (the only top) for
      older scripts;
    - with --info, rewrites INFO_YAML's pinout section (from its "pinout:"
-     line to the blank line before "# Do not change!") from Bchip.pinout;
+     line to the blank line before "# Do not change!") from Bchip.pinout,
+     and its description line from the package (hw/pkg/pkg.ml);
+   - with --doc, rewrites INFO_MD's generated sections (docs/info.md, the
+     datasheet: each between "<!-- generated:NAME -->" and
+     "<!-- /generated -->"): the package, the pin table, the chip ID and
+     the host register map (Bhost's addresses);
    - for each block with properties, writes FORMAL_DIR/<block>_props.v (the
      props circuit) and FORMAL_DIR/harness_<block>.sv (its formal wrapper).
    FORMAL_DIR defaults to OUT_DIR/../formal. *)
@@ -161,11 +166,105 @@ let with_pinout text pinout =
   String.concat "\n" (head @ entries @ skip rest)
 ;;
 
+(* info.yaml's description line, from the package *)
+let description () =
+  let p = Chip_pkg.Pkg.current in
+  Printf.sprintf "Protocol emulator: a barrel processor of %d threads, %d timed ports%s, programs loaded over SPI" p.threads p.ports
+    (if p.mux then " on any pin" else ", one per pin")
+
+let with_description text =
+  String.split_on_char '\n' text
+  |> List.map (fun l ->
+    match String.index_opt l ':' with
+    | Some k when String.trim (String.sub l 0 k) = "description" ->
+      let comment = match String.index_from_opt l k '#' with Some c -> "      " ^ String.sub l c (String.length l - c) | None -> "" in
+      let q = match String.index_opt l '"' with Some q -> q | None -> k + 2 in
+      Printf.sprintf "%s%S%s" (String.sub l 0 q) (description ()) comment
+    | _ -> l)
+  |> String.concat "\n"
+
+(* docs/info.md's generated sections *)
+let doc_sections () =
+  let module B = Js_asic.Bchip in
+  let module H = Js_asic.Bhost in
+  let p = Chip_pkg.Pkg.current in
+  let rows l = String.concat "\n" (List.map (fun r -> "| " ^ String.concat " | " r ^ " |") l) in
+  let pins =
+    rows ([ "pin"; "use" ] :: [ "---"; "---" ] :: List.map (fun (pad, use) -> [ "`" ^ pad ^ "`"; use ]) (B.pinout ()))
+  in
+  let hex = Printf.sprintf "0x%04X" in
+  let regs =
+    rows
+      ([ [ "address"; "bytes"; "what" ]; [ "---"; "---"; "---" ]
+       ; [ hex H.prog_base ^ " + 4a"; "4, little endian"; "program word a (the 4th byte commits)" ]
+       ; [ hex H.data_base ^ " + 2w"; "2, little endian"; "data word w (params, results, vars, tables; the high byte writes)" ]
+       ; [ hex H.slots_addr; "4"; "the staged slot table: entry = 8 + thread, two a byte, low nibble first" ]
+       ; [ hex H.commit_addr; "1"; "write 1: the staged table applies at the next slot-0 cycle (go)" ]
+       ; [ hex (H.thread_addr 0) ^ " + 4t"; "2"; "write: thread t runs from PC; read: status (bit 0 running, 1 done, 2 failed) and FAIL code" ]
+       ; [ hex (H.thread_addr 0 + 2) ^ " + 4t"; "1"; "write 0: stop thread t" ]
+       ; [ hex (H.page_addr 0) ^ " + t"; "1"; "thread t's data page (LD/ST base 16 x page)" ]
+       ; [ hex (H.poly_addr 0) ^ " + 4k"; "4"; "CRC table entry k" ]
+       ; [ hex (H.chan_addr 0) ^ " + 8c"; "4 / 2"; "channel c's ring: base, size (write); count at +4 (read)" ]
+       ; [ hex (H.cknet_addr 0) ^ " + k"; "1"; "clock net k's source port" ]
+       ; [ hex (H.pindrv_addr 0) ^ " + p"; "1"; "pin p's driver" ]
+       ]
+       @ (if p.mux
+          then
+            [ [ hex (H.mux_in_addr 0) ^ " + k"; "1"; "pin mux: port k's pin" ]
+            ; [ hex (H.mux_out_addr 0) ^ " + q"; "1"; "pin mux: pin q's driving port + 1 (0: released, low)" ] ]
+          else [])
+       @ [ [ hex (H.cond_addr 0 0) ^ " + 8k + 2f"; "2"; "condition entry k, field f (src, lut, ctl, thr)" ]
+         ; [ hex H.cond_clr_addr; "2"; "write 0xFFFF: clear every condition's fired bit and count (go)" ]
+         ; [ hex H.id_addr; string_of_int (List.length H.chip_id); "the chip ID (read only)" ]
+         ; [ hex (H.window 0) ^ " + 0x100 c"; "2 a word"; "channel c's data window: push (write, the high byte pushes) or pop (read, the odd byte pops)" ]
+         ])
+  in
+  [ "package", Printf.sprintf "This chip is package **%s**: %s." p.name
+      (let d = Chip_pkg.Pkg.describe p in let pre = p.name ^ ": " in
+       if String.starts_with ~prefix:pre d then String.sub d (String.length pre) (String.length d - String.length pre) else d)
+  ; "pins", pins
+  ; ( "id"
+    , Printf.sprintf "`%s` (package %d, host protocol %d, ISA %d, port %d, condition unit %d)"
+        (String.concat " " (List.map (Printf.sprintf "%02X") H.chip_id))
+        (List.nth H.chip_id 0) (List.nth H.chip_id 1) (List.nth H.chip_id 2) (List.nth H.chip_id 3) (List.nth H.chip_id 4) )
+  ; "regs", regs
+  ; "gap", if H.host_gap = 0 then "none: back to back" else Printf.sprintf "%d chip cycles with SCLK low after each byte" H.host_gap
+  ]
+
+(* a markdown file with its generated sections replaced *)
+let with_sections text sections =
+  let lines = String.split_on_char '\n' text in
+  let rec go acc = function
+    | [] -> List.rev acc
+    | l :: rest ->
+      let t = String.trim l in
+      let pre = "<!-- generated:" in
+      if String.length t > String.length pre && String.sub t 0 (String.length pre) = pre then (
+        let name = String.sub t (String.length pre) (String.length t - String.length pre - 4) |> String.trim in
+        let body = match List.assoc_opt name sections with Some b -> b | None -> failwith ("gen.exe --doc: no section " ^ name) in
+        let rec skip = function
+          | [] -> failwith ("gen.exe --doc: section " ^ name ^ " has no <!-- /generated -->")
+          | e :: r when String.trim e = "<!-- /generated -->" -> e, r
+          | _ :: r -> skip r
+        in
+        let e, rest = skip rest in
+        go (List.rev_append (l :: String.split_on_char '\n' body) acc |> List.cons e) rest)
+      else go (l :: acc) rest
+  in
+  String.concat "\n" (go [] lines)
+
+let rewrite f g =
+  let text = In_channel.with_open_text f In_channel.input_all in
+  let text' = g text in
+  if text' <> text then Out_channel.with_open_text f (fun oc -> output_string oc text')
+
 let () =
+  let doc = ref None in
   let rec opts info = function
     | "--top" :: "barrel" :: rest -> opts info rest
     | "--top" :: t :: _ -> failwith ("gen.exe: unknown --top " ^ t ^ " (barrel)")
     | "--info" :: f :: rest -> opts (Some f) rest
+    | "--doc" :: f :: rest -> doc := Some f; opts info rest
     | rest -> info, rest
   in
   let info, args = opts None (List.tl (Array.to_list Sys.argv)) in
@@ -173,7 +272,7 @@ let () =
     match args with
     | [ o; f ] -> o, f
     | [ o ] -> o, Filename.concat (Filename.dirname o) "formal"
-    | _ -> failwith "usage: gen.exe [--top barrel] [--info INFO_YAML] OUT_DIR [FORMAL_DIR]"
+    | _ -> failwith "usage: gen.exe [--top barrel] [--info INFO_YAML] [--doc INFO_MD] OUT_DIR [FORMAL_DIR]"
   in
   let module B = Js_asic.Bchip in
   let module C = Circuit.With_interface (B.I) (B.O) in
@@ -181,12 +280,8 @@ let () =
   write_verilog
     (Filename.concat out_dir (B.name ^ ".v"))
     (Js_asic.Sram.silicon (fun () -> C.create_exn ~name:B.name B.create));
-  Option.iter
-    (fun f ->
-      let text = In_channel.with_open_text f In_channel.input_all in
-      let text' = with_pinout text (B.pinout ()) in
-      if text' <> text then Out_channel.with_open_text f (fun oc -> output_string oc text'))
-    info;
+  Option.iter (fun f -> rewrite f (fun text -> with_description (with_pinout text (B.pinout ())))) info;
+  Option.iter (fun f -> rewrite f (fun text -> with_sections text (doc_sections ()))) !doc;
   List.iter
     (fun (block, (module P : Props)) ->
       let module C = Circuit.With_interface (P.I) (P.O) in
