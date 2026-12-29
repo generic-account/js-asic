@@ -482,7 +482,15 @@
      ck_oe) = ~level, driven with the pin; a segment with mon (f[9])
      drives aux = level (level 0: USB's SE0, the EOP). So D- is the
      complement of D+ in the same cycle. With rsy, edges re-time a bit
-     only while the pin is released (its own edges would). *)
+     only while the pin is released (its own edges would).
+   Area (barrel_blocks TPORT_VARIANTS=1, the mux packages' uio class,
+   silicon): +2.0k (12,806 -> 14,802 um2; 8 flops, 13 latches), pair
+   +0.22k of it; the block's path 4.40 -> 5.23 ns. Whole chip
+   (hw/pkg_area.sh, the four tokens dropped against all on; abc's
+   run-to-run spread is 1-2k): B +3.1k, C +3.0k; longest path B 8.44,
+   C 8.50 ns (60 MHz: 16.7). odr (section 4): one flop a port, lead
+   +138, uio +91, uo +36 um2: about +0.37k on B or C (1 lead, 1 uio,
+   4 uo). *)
 open! Base
 open Hardcaml
 open Signal

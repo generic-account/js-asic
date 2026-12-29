@@ -86,9 +86,10 @@ let () =
             ; "codestuff", { min with code = true; stuff = true }
             ; "codeusb", { min with code = true; stuff = true; lend = true; pair = f0.drive && f0.mon }
             ; "asbuilt", f0
-            ; "asbuilt_usb", { f0 with stuff = true; nrzi = true; lend = true; pair = f0.drive && f0.mon }
-            ; "pkgb", { f0 with code = false }
-            ; "pkgb_usb", { f0 with code = false; stuff = true; nrzi = true; lend = true; pair = f0.drive && f0.mon }
+              (* the package's tokens dropped one at a time (F2, R6') *)
+            ; "noline", { f0 with stuff = false; nrzi = false; lend = false; pair = false }
+            ; "nopair", { f0 with pair = false }
+            ; "noodr", { f0 with odr = false }
             ; "all", { f0 with co = f0.drive; rnet = true; code = true; stuff = true; psel = f0.drive; hs = true }
             ]
           in
