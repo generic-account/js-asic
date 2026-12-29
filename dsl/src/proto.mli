@@ -763,6 +763,12 @@ module Barrel : sig
 
   val needs : ?sram_words:int -> process -> needs
 
+  val compiled_words : (Ir.instance -> int option) option ref
+  (** set by a backend that compiles (compile/barrel.ml): an instance's
+      program words, compiled (None: it does not compile). With it, a
+      process is not refused on the [words] estimate alone, and a chip
+      whose estimate is over the SRAM is checked on the compiled counts. *)
+
   val of_ir : ?sram_words:int -> Ir.process -> needs
   (** [needs] of an IR process (a backend's, e.g. xcheck/) *)
 

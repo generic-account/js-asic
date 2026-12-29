@@ -99,6 +99,23 @@ module Lanes_off = struct
 
 end
 
+(* r4-h3fix: a receive on our clock (its clock on its own port) after a
+   send on another pin (SNES's latch then its clock): the receive's first
+   item waits for the send's end; a drive of a third pin after a send too. *)
+module After_send = struct
+  open Protodsl.Proto
+
+  let%pin latch = output and clk = output and data = input and led = output
+  let pulse = line ~tx:latch ~idle:low (Timing.period ~sample:(cycles 719) (cycles 720))
+  let rx = line ~rx:data ~bit_order:Lsb_first (Timing.clocked ~sample:Fall ~idle:high clk ~t_low:(cycles 360) ~t_high:(cycles 360))
+  let%to_host got = bits 16
+  let%var v = bits 16
+  let%transaction poll = [ send pulse [ reserved vdd ]; receive rx [ field v ]; push got v; send pulse [ reserved vdd ]; drive led high ]
+  let%process reader = [ poll ]
+  let%program board = chip [ place reader [ latch => uo 0; clk => uo 1; data => ui 0; led => uo 2 ] ]
+end
+(* /r4-h3fix *)
+
 (* r3-c: how a receive ends. A stream until a condition into a byte
    channel (one byte a word: an odd count may come before the condition),
    its port stopped at the transaction's end; a send under an armed ~on
@@ -555,8 +572,84 @@ let receive_ends () =
   check "bhost: the board's go restarts the conditions first"
     (match Js_asic.Bhost.board_go_ops [| 0; -1; -1; -1; -1; -1; -1; -1 |] with Js_asic.Bhost.Write (a, _) :: _ -> a = Js_asic.Bhost.cond_clr_addr | _ -> false)
 
+(* r4-h3fix *)
+let after_send () =
+  let i = one_inst "after_send" After_send.board in
+  let ops = match i.lowered with Some r -> Barrel_code.ops_of r.code | None -> [] in
+  let module B = Js_asic.Bisa in
+  (* the latch's port is uo 0 (p8); its wait (PCFG to no register) comes before the clock's word, and before the drive *)
+  let rec before_first pred = function o :: r -> if pred o then [] else o :: before_first pred r | [] -> [] in
+  let waits l = List.length (List.filter (function B.Pcfg { p = 8; reg = 3; sub; _ } -> sub = Js_asic.Tport.x_none | _ -> false) l) in
+  check (Printf.sprintf "after_send: compiles (%s)" (Option.value i.error ~default:"ok")) (i.error = None);
+  check "after_send: the latch's end waited for before the clock's word" (waits (before_first (function B.Out { p = 9; _ } -> true | _ -> false) ops) = 1);
+  check "after_send: and before the drive" (waits (before_first (function B.Drv { p = 10; _ } -> true | _ -> false) ops) = 2);
+  (* the checker: not refused on its words estimate when the compiled count fits *)
+  let ir = Protodsl.Proto.ir Ws_like.board in
+  let inst = List.hd ir.instances in
+  let est = (Protodsl.Proto.Barrel.of_ir inst.process).words and w = (one_inst "ws_like" Ws_like.board).a_words in
+  check (Printf.sprintf "words: the estimate (%d) bounds the compiled count (%d)" est w) (est > w);
+  let rep n = Protodsl.Proto.Barrel.report ~sram_words:n Ws_like.board in
+  check "words: the chip fits at the compiled count" (contains (rep w) "fits the barrel chip");
+  check "words: and not one below" (contains (rep (w - 1)) "compiled,");
+  check "words: no process problem over the estimate" ((Protodsl.Proto.Barrel.of_ir ~sram_words:w inst.process).problems = [])
+(* /r4-h3fix *)
+
+(* r4-h3e1: (1) a CRC inside chars is fed once per character (it was fed
+   by the field and again by the character: x^8 + 1 came out as its
+   init); (2) a hold right after a send on a period line waits for the
+   send's port to idle, then holds the rest (it was timed from the last
+   OUT, up to two words before the wire is through). *)
+module Chars_crc = struct
+  open Protodsl.Proto
+
+  let%pin tx = output and rx = input
+  let l = line ~tx ~rx ~bit_order:Lsb_first (Timing.period (cycles 24))
+  let%param a = bits 8 and b = bits 8
+  let%var x = bits 8 and y = bits 8 and ok = bits 1 and cok = bits 1
+
+  let%transaction t =
+    [ send l [ chars ~stop:1 [ crc ~width:8 ~poly:0x07 [ field a; field b ] ] ];
+      receive l [ chars ~stop:1 ~ok:cok [ crc ~ok ~width:8 ~poly:0x07 [ field x; field y ] ] ] ]
+
+  let%process p = [ t ]
+  let%program board = chip [ place p [ tx => uo 0; rx => ui 0 ] ]
+end
+
+module Hold_send = struct
+  open Protodsl.Proto
+
+  let%pin tx = output and de = output
+  let l = line ~tx ~bit_order:Lsb_first (Timing.period ~sample:(cycles 10) (cycles 24))
+  let%param a = bits 8
+
+  let%transaction t = [ drive de high; send l [ chars ~stop:1 [ field a ] ]; hold (cycles 20); drive de low ]
+  let%process p = [ t ]
+  let%program board = chip [ place p [ tx => uo 0; de => uo 1 ] ]
+end
+
+let r4_h3e1 () =
+  let module B = Js_asic.Bisa in
+  let ops (i : Barrel.inst) = match i.lowered with Some r -> Barrel_code.ops_of r.unopt | None -> failwith (i.name ^ ": no code") in
+  let co = ops (one_inst "chars_crc" Chars_crc.board) in
+  let ncrc = List.length (List.filter (function B.Crc _ -> true | _ -> false) co) in
+  check (Printf.sprintf "chars_crc: one CRC op per data byte (4, got %d)" ncrc) (ncrc = 4);
+  let ho = ops (one_inst "hold_send" Hold_send.board) in
+  let tx_port = List.find_map (function B.Out { p; f; _ } when f.tx -> Some p | _ -> None) ho in
+  let rec after_send = function
+    | B.Pcfg { p; sub; _ } :: B.Addt { b = I n; _ } :: _ when sub = Js_asic.Tport.x_none -> Some (Some p = tx_port, n)
+    | _ :: r -> after_send r
+    | [] -> None
+  in
+  check
+    (Printf.sprintf "hold_send: the hold waits for the send's port, then 20 - (24 - 10) (%s)"
+       (match after_send ho with Some (w, n) -> Printf.sprintf "wait %b, %d" w n | None -> "none"))
+    (after_send ho = Some (true, 6))
+(* /r4-h3e1 *)
+
 let () =
+  after_send () (* r4-h3fix *);
   junctions ();
+  r4_h3e1 () (* r4-h3e1 *);
   (* r3-f: a lane leader without its lanes is a build error *)
   (match Barrel.compile_program "lanes_off" (Protodsl.Proto.ir Lanes_off.off) with
   | [ i ] -> check (Printf.sprintf "lanes off the group: an error (%s)" (Option.value i.error ~default:"none")) (match i.error with Some m -> contains m "lane group" | None -> false)

@@ -231,6 +231,28 @@ module P = struct
     [ drive s_cs low; hold (cycles 10); send slow_spi [ field b ~into:rb ]; hold (cycles 10); drive s_cs released; hold (cycles 10) ]
 
   let%process spi_exchanger = [ exchange ]
+
+  (* ---- r4-h3fix: a transfer on another port after a send ---- *)
+  let%pin aout = output and bin = input
+  let a_line = line ~tx:aout ~idle:low (Timing.period ~sample:(cycles 399) (cycles 400))
+  let b_line = line ~rx:bin ~bit_order:Lsb_first (Timing.period (cycles 20))
+  let%transaction after_send = [ send a_line [ reserved vdd ]; receive b_line [ field r ]; push got r ]
+  let%process after_sender = [ after_send ]
+
+  (* ---- r4-h3e2: a wait after a send, in a loop (a machine state) ---- *)
+  let%transaction wait_after = [ forever [ wait (rises bin); send a_line [ reserved vdd ] ] ]
+  let%process wait_afterer = [ wait_after ]
+
+  (* ---- r4-h3e2: a receive continuing a send on our clock, rx on an
+     input pin (no clock-out) ---- *)
+  let%pin ck = output and dout = output and din = input
+  let oc_line = line ~tx:dout ~rx:din ~bit_order:Lsb_first (Timing.clocked ~sample:Rise ck ~t_low:(cycles 20) ~t_high:(cycles 20))
+  let%var rv = bits 8
+  let%transaction cmd_answer =
+    [ send oc_line [ reserved (of_int ~width:4 0b0110) ];
+      receive oc_line [ field rv ];
+      push got rv ]
+  let%process oc_master = [ cmd_answer ]
 end
 
 (* ---------------- Manchester ---------------- *)
@@ -584,6 +606,66 @@ let stop_bit () =
   run bn 800;
   check_eq "rx_data" show_hexes [ 0x102; 0x033 ] (drain c "receiver" "rx_data")
 
+(* ---------------- after a send ---------------- *)
+
+(* r4-h3fix: the steps after a send start after its last bit's read
+   (proto.mli, End), on any port. aout is high for one 400-cycle bit (S =
+   0: wire 1 .. 400, read at 399); the receive on bin starts fresh at 400
+   and reads bit k at 410 + 20k (the wire 2 cycles before). bin is low
+   until 300, then high: all 8 bits read 1. A receive started before the
+   send's end (the RTL once: as the send's item was queued) reads 0s. *)
+let after_send () =
+  print_endline "after a send: a receive on another pin starts at its end";
+  let p = program "after_send" [ place P.after_sender P.[ aout => uo 0; bin => ui 0 ] ] in
+  let bn = bench [ p ] [ ("a", [ (0, uo 0) ]); ("b", [ (0, ui 0) ]) ] in
+  let c = chip bn 0 in
+  drive bn "b" (fun cy -> if cy >= 300 then high_ else low_);
+  I.start c "after_sender" "after_send";
+  run bn 700;
+  check_eq "a edges" show_edges [ (1, true); (401, false) ] (edges bn "a");
+  check_eq "got (read after the send)" show_hexes [ 0xFF ] (drain c "after_sender" "got")
+
+(* r4-h3e2: a wait after a send starts after its end, also in a loop
+   (each pass a machine state's entry). bin rises at 200 (the wait
+   catches it, seen at 202: aout high 205 .. 605), at 500 (during the send: not seen)
+   and at 900 (the second bit: 905 .. 1305). Waiting from the send's
+   queueing (the RTL once), the rise at 500 started the second bit at 605. *)
+let wait_after () =
+  print_endline "after a send: a wait in a loop starts at its end";
+  let p = program "wait_after" [ place P.wait_afterer P.[ aout => uo 0; bin => ui 0 ] ] in
+  let bn = bench [ p ] [ ("a", [ (0, uo 0) ]); ("b", [ (0, ui 0) ]) ] in
+  let c = chip bn 0 in
+  drive bn "b" (fun cy -> if (cy >= 200 && cy < 300) || (cy >= 500 && cy < 600) || cy >= 900 then high_ else low_);
+  I.start c "wait_afterer" "wait_after";
+  run bn 1400;
+  check_eq "a edges" show_edges [ (205, true); (605, false); (905, true); (1305, false) ] (edges bn "a")
+
+(* r4-h3e2: a receive that continues a send's grid on our clock. ck is
+   ours (40-cycle bits, low then high, read at the rise); dout's port
+   drives it (clock-out), din's (a ui pin) has none. The command 0110 is 4
+   bits; the answer A5 (LSB first) follows at once, each bit changed after
+   a clock fall, as a target would. On the RTL the receive ran on din's
+   port: at once (reading the command's own bits), its clock words on a
+   port that does not drive ck (the chip routes ck from dout's). *)
+let oc_answer () =
+  print_endline "our clock: a receive continuing a send (rx on an input pin)";
+  let p = program "oc_answer" [ place P.oc_master P.[ ck => uo 0; dout => uo 1; din => ui 0 ] ] in
+  let bn = bench [ p ] [ ("ck", [ (0, uo 0) ]); ("dout", [ (0, uo 1) ]); ("din", [ (0, ui 0) ]) ] in
+  let c = chip bn 0 in
+  let bits = lsb_bits 8 0xA5 in
+  let falls = ref 0 and prev = ref false in
+  drive bn "din" (fun _ ->
+      let v = match bn.last.(net bn "ck") with Some v -> v | None -> false in
+      if !prev && not v then incr falls;
+      prev := v;
+      (* bit k of the answer from the fall after the command's 4th rise *)
+      let k = !falls - 4 in
+      if k >= 0 && k < List.length bits then Some { I.value = List.nth bits k; enable = true } else low_);
+  I.start c "oc_master" "cmd_answer";
+  run bn 1200;
+  check_eq "status" show_status_ I.Done (I.status c "oc_master");
+  check_eq "got" show_hexes [ 0xA5 ] (drain c "oc_master" "got")
+
 (* ---------------- push-pull conflict ---------------- *)
 
 (* pp_a drives high from 1 (wire 2), releases at 102 (wire 103); pp_b
@@ -774,4 +856,4 @@ let tests =
     ("send_into", send_into); ("stuffing", stuffing);
     ("stop_bit", stop_bit); ("push_pull", push_pull); ("frame_buffer", frame_buffer); ("timers", timers); ("long_stable", long_stable);
     ("spi_mode1", spi_mode1); ("manchester", manchester); ("lanes", lanes);
-    ("od_fall", od_fall) ]
+    ("od_fall", od_fall); ("after_send", after_send); ("wait_after", wait_after); ("oc_answer", oc_answer) ]

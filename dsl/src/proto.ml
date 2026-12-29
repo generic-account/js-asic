@@ -2101,6 +2101,14 @@ module Barrel = struct
     in
     { line; recv = x.recv; p = x.p; slots = r.slots; pause = r.at_top.pause; tightest = r.at_top.tight; slack = r.at_top.slack; max_p = r.max_p; problem }
 
+  (* r4-h3fix: the compiler's program words for an instance, when a
+     backend links one (compile/barrel.ml registers it). The estimate
+     ([b_words], op counts) is an upper bound, up to 2.2x the compiled
+     count (RDM: 2127 vs 957); over the SRAM, the chip's check takes the
+     compiled count, and a process is not refused on the estimate alone. *)
+  let compiled_words : (instance -> int option) option ref = ref None
+  (* /r4-h3fix *)
+
   let needs ?(sram_words = default_sram_words) (p : process) =
     let b = M.build p.p_name p in
     let xs = List.map (fun x -> xfer_of (M.analyse x)) b.b_xfers in
@@ -2120,7 +2128,7 @@ module Barrel = struct
       @ List.map (fun m -> Printf.sprintf "process %s: %s" p.p_name m) b.b_issues
       @ over "machine ~on entries armed at once" b.b_ons ons
       @ List.map (fun m -> "process " ^ m) b.b_issues
-      @ (if b.b_words > sram_words then [ Printf.sprintf "process %s: about %d program words; the program SRAM holds %d" p.p_name b.b_words sram_words ] else [])
+      @ (if b.b_words > sram_words && !compiled_words = None then [ Printf.sprintf "process %s: about %d program words; the program SRAM holds %d" p.p_name b.b_words sram_words ] else [])
     in
     { process = p.p_name; slots; pauses; xfers = xs; ports = b.b_ports; clocks = b.b_clocks; watches = b.b_watches; low = b.b_low; flags = b.b_sflags; ons = b.b_ons; words = b.b_words; problems }
 
@@ -2147,12 +2155,20 @@ module Barrel = struct
     let sl = List.fold_left (fun a (_, n) -> match (a, n.slots) with Some a, Some s -> Some (a + s) | _ -> None) (Some 0) ns in
     (* with the pin mux a pin we clock through a clock net needs no port *)
     let po = List.fold_left (fun a (_, n) -> a + n.ports - if pkg.mux then n.clocks else 0) 0 ns in
-    let seen = Hashtbl.create 8 in
-    let words =
-      List.fold_left
-        (fun a ((i : instance), n) -> if Hashtbl.mem seen i.process.p_name then a else (Hashtbl.replace seen i.process.p_name (); a + n.words))
-        0 ns
+    let total w =
+      let seen = Hashtbl.create 8 in
+      List.fold_left (fun a ((i : instance), n) -> if Hashtbl.mem seen i.process.p_name then a else (Hashtbl.replace seen i.process.p_name (); a + w i n)) 0 ns
     in
+    let words = total (fun _ n -> n.words) in
+    (* r4-h3fix: over the SRAM on the estimate: the compiled counts *)
+    let compiled, words =
+      match !compiled_words with
+      | Some f when words > sram_words ->
+          let ws = List.map (fun ((i : instance), n) -> (i.i_name, match f i with Some w -> w | None -> n.words)) ns in
+          (true, total (fun i _ -> List.assoc i.i_name ws))
+      | _ -> (false, words)
+    in
+    (* /r4-h3fix *)
     let who f = String.concat ", " (List.map (fun ((i : instance), n) -> Printf.sprintf "%s %s" i.i_name (f n)) ns) in
     (if th > threads then [ Printf.sprintf "program %s: %d threads; the barrel has %d" prog th threads ] else [])
     @ (match sl with
@@ -2163,7 +2179,7 @@ module Barrel = struct
             else Printf.sprintf "program %s: %d ports (one per pin each thread uses: %s); the chip has %d" prog po (who (fun n -> string_of_int n.ports)) ports) ]
        else [])
     @ (if words > sram_words then
-         [ Printf.sprintf "program %s: about %d program words (one copy per process: %s); the program SRAM holds %d" prog words (who (fun n -> string_of_int n.words)) sram_words ]
+         [ Printf.sprintf "program %s: %s %d program words (one copy per process%s); the program SRAM holds %d" prog (if compiled then "compiled," else "about") words (if compiled then "" else ": " ^ who (fun n -> string_of_int n.words)) sram_words ]
        else [])
     (* the condition unit is the chip's: its entries and soft flags are
        the threads' together; the image shares an entry no thread owns
