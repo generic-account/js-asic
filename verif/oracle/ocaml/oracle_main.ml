@@ -6,7 +6,7 @@
      oracle.exe serve PROGRAM             the cosim server (Serve), stdin/stdout
      oracle.exe list                      the board tests, scenarios and serve programs *)
 
-let board_tests = Test_basic.tests
+let board_tests = T_basic.tests
 let () = ignore (module Scens : Scens.E)
 
 let quiet f =

@@ -39,39 +39,25 @@ $(awk -v b="$b" '$0 ~ "^let%program "b" =" {on=1} on && /^$/ {exit} on {print}' 
 let () = print_string (Protodsl.Proto.summary $b)"
   one "$b" "$@"
 }
-ex_board spi_pair "$EX/spi.ml"
-ex_board i2c_pair "$EX/i2c.ml"
-ex_board uart_proxy "$EX/uart.ml" "$EX/glitch.ml"
-ex_board probe_and_can "$EX/swd.ml" "$EX/can.ml"
-ex_board ethernet "$EX/eth10.ml"
-ex_board uart "$EX/uart.ml"
+# the board list: dsl/boards/all_boards.ml (the one list); a board's
+# files are the protocol modules its program names
+AB=$ROOT/dsl/boards/all_boards.ml
+files_of() { # dir text -> the dir's .ml files for the modules the text names
+  for m in $(printf '%s\n' "$2" | grep -o '\b[A-Z][A-Za-z0-9_]*\.' | tr -d . | sort -u); do
+    f="$1/$(echo "${m:0:1}" | tr A-Z a-z)${m:1}.ml"
+    [ -f "$f" ] && [ "$(basename "$f")" != boards.ml ] && echo "$f"
+  done
+}
+for b in $(awk '/^let examples/ {on=1} /^let fanout/ {on=0} on' "$AB" | grep -o '("[a-z0-9_]*"' | tr -d '("'); do
+  blk=$(awk -v b="$b" '$0 ~ "^let%program "b" =" {on=1} on && /^$/ {exit} on {print}' "$EX/boards.ml")
+  ex_board "$b" $(files_of "$EX" "$blk")
+done
 
 # dsl/fanout boards: the file's own programs (all_boards.ml's names)
 fo_board() { # board file program
   MAIN="let () = print_string (Protodsl.Proto.summary $3)"
   one "$1" "$2"
 }
-fo_board biss $FO/biss.ml Biss.encoder_board
-fo_board can_fd $FO/can_fd.ml Can_fd.can_fd_board
-fo_board cec $FO/cec.ml Cec.cec_board
-fo_board dali $FO/dali.ml Dali.dali_board
-fo_board dmx512 $FO/dmx512.ml Dmx512.dmx512_board
-fo_board dshot $FO/dshot.ml Dshot.quad
-fo_board dshot_bidir $FO/dshot.ml Dshot.quad_bidir
-fo_board hdlc $FO/hdlc.ml Hdlc.hdlc_board
-fo_board i2s_slave $FO/i2s.ml I2s.i2s_slave_board
-fo_board i2s_master $FO/i2s.ml I2s.i2s_master_board
-fo_board ir_nec $FO/ir_nec.ml Ir_nec.ir_nec_board
-fo_board jtag $FO/jtag.ml Jtag.jtag_board
-fo_board lin $FO/lin.ml Lin.lin_board
-fo_board mdio $FO/mdio.ml Mdio.mdio_board
-fo_board modbus $FO/modbus.ml Modbus.modbus_board
-fo_board onewire $FO/onewire.ml Onewire.onewire_board
-fo_board ps2 $FO/ps2.ml Ps2.ps2_board
-fo_board qspi $FO/qspi.ml Qspi.qspi_board
-fo_board sd $FO/sd.ml Sd.sd_board
-fo_board sent $FO/sent.ml Sent.sent_board
-fo_board usb_ls $FO/usb_ls.ml Usb_ls.usb_ls_board
-fo_board wiegand $FO/wiegand.ml Wiegand.wiegand_board
-fo_board ws2812 $FO/ws2812.ml Ws2812.ws2812_board
+awk '/^let fanout/ {on=1} on' "$AB" | grep -o '("[a-z0-9_]*", [A-Z][A-Za-z0-9_]*\.[a-z0-9_]*)' | tr -d '(),"' |
+  while read -r b prog; do m=${prog%%.*}; fo_board "$b" "$FO/$(echo "${m:0:1}" | tr A-Z a-z)${m:1}.ml" "$prog"; done
 echo "checker (barrel): $(grep -c ' ok' "$OUT/check.txt") ok, $(grep -c ' FAIL' "$OUT/check.txt") fail"

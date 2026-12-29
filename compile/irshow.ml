@@ -119,7 +119,7 @@ let program (p : program) =
   String.concat ""
     (List.map
        (fun (i : instance) ->
-         sp "instance %s (%s)\n%s" i.i_name (List.assoc i.i_name p.placed)
+         sp "instance %s\n%s" i.i_name
            (String.concat ""
               (List.map (fun (t : transaction) -> sp "  transaction %s\n%s" t.t_name (steps 4 t.body)) i.process.transactions)))
        p.instances)

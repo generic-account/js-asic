@@ -1,7 +1,7 @@
 (* The reference interpreter's interface (dsl/interp/interp.mli) over the
    interpreter and the barrel chip's RTL (rtl.ml), for the interpreter's
    board tests (dsl/interp/test, copied in with Protointerp's Interp
-   replaced by this one, as cosim/ does for the engine chip).
+   replaced by this one).
 
    Every call goes to the interpreter, whose answer is returned (it is the
    reference and drives the bench); the same call is queued for the RTL's
@@ -92,7 +92,7 @@ let image (prog : Ir.program) =
           let insts = Jscompile.Barrel.compile_program prog.prog_name prog in
           let b = Jscompile.Barrel_image.of_program ~board:prog.prog_name prog insts in
           (* E2E_DETAILS: the compiler's per-instance report (jsc -v) *)
-          if Sys.getenv_opt "E2E_DETAILS" <> None then List.iter (fun i -> Jscompile.Barrel.details Jscompile.Barrel.A i; Jscompile.Barrel.listing Jscompile.Barrel.A i) insts;
+          if Sys.getenv_opt "E2E_DETAILS" <> None then List.iter (fun i -> Jscompile.Barrel.details i; Jscompile.Barrel.listing i) insts;
           (match Sys.getenv_opt "E2E_IMAGES" with
           | Some dir ->
               Out_channel.with_open_text (Filename.concat dir (prog.prog_name ^ ".img")) (fun oc -> output_string oc (Js_asic.Bhost.to_string b.image));

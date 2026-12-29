@@ -9,6 +9,7 @@ open Hardcaml
 module Chip = Js_asic.Bchip
 module Sim = Cyclesim.With_interface (Chip.I) (Chip.O)
 module Spi = Js_asic.Host_spi_model
+module H = Js_asic.Bhost
 module A = Js_asic.Bdecode.Asm
 module B = Js_asic.Bisa
 module Pkg = Chip_pkg.Pkg
@@ -71,26 +72,20 @@ let pins t ~cs ~sclk ~mosi =
   t.host_ui <- b (not cs) 7 lor b sclk 5 lor b mosi 6
 ;;
 
-(* one SPI frame (mode 0, 2 cycles a half bit), Bhost.host_gap low cycles
-   after each byte; the bytes read back *)
+(* one SPI frame (Host_spi_model.wave: with Bhost.host_gap after each
+   byte); the bytes read back *)
 let transfer t bits =
-  pins t ~cs:true ~sclk:false ~mosi:false;
-  run t 2;
   let byte = ref 0 in
+  let n = ref 0 in
   let got = ref [] in
-  List.iteri bits ~f:(fun n bit ->
-    if n > 0 && n % 8 = 0 then run t Js_asic.Bhost.host_gap;
-    pins t ~cs:true ~sclk:false ~mosi:bit;
-    run t 2;
-    pins t ~cs:true ~sclk:true ~mosi:bit;
+  Array.iter (Spi.wave bits) ~f:(fun (cs, sclk, mosi, sample) ->
+    pins t ~cs ~sclk ~mosi;
     cycle t;
-    byte := ((!byte lsl 1) lor (value t.o.uo_out lsr 7)) land 255;
-    if n >= 32 && n % 8 = 7 then got := !byte :: !got;
-    cycle t);
-  pins t ~cs:true ~sclk:false ~mosi:false;
-  run t 2;
-  pins t ~cs:false ~sclk:false ~mosi:false;
-  run t 3;
+    if sample
+    then (
+      byte := ((!byte lsl 1) lor (value t.o.uo_out lsr 7)) land 255;
+      if !n >= 32 && !n % 8 = 7 then got := !byte :: !got;
+      Int.incr n));
   List.rev !got
 ;;
 
@@ -115,20 +110,20 @@ let slots t entries =
     | a :: b :: rest -> (nib a lor (nib b lsl 4)) :: pairs rest
     | _ -> []
   in
-  write t 0x3000 (pairs entries);
-  write t 0x3004 [ 1 ];
+  write t H.slots_addr (pairs entries);
+  write t H.commit_addr [ 1 ];
   run t 16
 ;;
 
-let start t tid pc = write t (0x3010 + (4 * tid)) [ pc land 255; pc lsr 8 ]
-let page t tid p = write t (0x3040 + tid) [ p ]
-let status t tid = List.hd_exn (read t (0x3010 + (4 * tid)) 1)
-let mem t w n = words16 (read t (0x2000 + (2 * w)) (2 * n))
-let mem_write t w ws = write t (0x2000 + (2 * w)) (List.concat_map ws ~f:le16)
-let chan t ch ~base ~size = write t (0x3100 + (8 * ch)) (le16 base @ le16 size)
-let count t ch = List.hd_exn (words16 (read t (0x3104 + (8 * ch)) 2))
-let push t ch ws = write t (0x4000 + (0x100 * ch)) (List.concat_map ws ~f:le16)
-let pop t ch n = words16 (read t (0x4000 + (0x100 * ch)) (2 * n))
+let start t tid pc = write t (H.thread_addr tid) [ pc land 255; pc lsr 8 ]
+let page t tid p = write t (H.page_addr tid) [ p ]
+let status t tid = List.hd_exn (read t (H.thread_addr tid) 1)
+let mem t w n = words16 (read t (H.data_base + (2 * w)) (2 * n))
+let mem_write t w ws = write t (H.data_base + (2 * w)) (List.concat_map ws ~f:le16)
+let chan t ch ~base ~size = write t (H.chan_addr ch) (le16 base @ le16 size)
+let count t ch = List.hd_exn (words16 (read t (H.count_addr ch) 2))
+let push t ch ws = write t (H.window ch) (List.concat_map ws ~f:le16)
+let pop t ch n = words16 (read t (H.window ch) (2 * n))
 let check what b = if not b then failwith ("test_pkg: " ^ what)
 
 (* the pin of port p: with the mux, the host sets it (Bhost "pinmux":
@@ -136,12 +131,27 @@ let check what b = if not b then failwith ("test_pkg: " ^ what)
 let map_port t ~port ~pin =
   if pkg.mux
   then (
-    write t (0x3240 + port) [ pin ];
-    if pin < Pkg.drive_pins then write t (0x3260 + pin) [ port + 1 ])
+    write t (H.mux_in_addr port) [ pin ];
+    if pin < Pkg.drive_pins then write t (H.mux_out_addr pin) [ port + 1 ])
 ;;
 
 (* the port the code names for [pin]: itself without the mux, else [p] *)
 let port_for ~pin ~p = if pkg.mux then p else pin
+
+(* Bhost 9: the read-only chip ID, the package and the interface
+   versions, read over SPI as the host does before a load; a write does
+   not change it (Bhost.check_id: compile/test/test_barrel) *)
+let%expect_test "package: the chip ID" =
+  let t = create () in
+  let id () = read t H.id_addr (List.length H.chip_id) in
+  check "ID = Bhost.chip_id" (List.equal Int.equal (id ()) H.chip_id);
+  check "ID byte 0 = the package" (List.hd_exn (id ()) = Chip_pkg.Pkg.id pkg);
+  write t H.id_addr [ 0xAA; 0xAA ];
+  check "ID read-only" (List.equal Int.equal (id ()) H.chip_id);
+  check "the byte after the ID reads 0" (List.hd_exn (read t (H.id_addr + List.length H.chip_id) 1) = 0);
+  Stdio.printf "ok\n";
+  [%expect {| ok |}]
+;;
 
 let%expect_test "package: threads beyond the package never run" =
   let t = create () in
@@ -154,8 +164,8 @@ let%expect_test "package: threads beyond the package never run" =
   run t 64;
   slots t (List.init 8 ~f:(fun _ -> -1));
   let mask = (1 lsl pkg.threads) - 1 in
-  let done_v = List.hd_exn (read t 0x3009 1)
-  and run_v = List.hd_exn (read t 0x3008 1) in
+  let done_v = List.hd_exn (read t H.done_addr 1)
+  and run_v = List.hd_exn (read t H.running_addr 1) in
   check "done vector" (done_v = mask);
   check "running vector" (run_v = 0);
   for tid = 0 to 7 do
@@ -187,18 +197,18 @@ let%expect_test "package: ports on pins (the pin mux, or port p on pin p)" =
   if pkg.mux
   then (
     (* move port 1 to uo 3: uio 5 released, uo 3 follows the port *)
-    write t (0x3260 + 5) [ 0 ];
+    write t (H.mux_out_addr 5) [ 0 ];
     map_port t ~port:1 ~pin:11;
     run t 8;
     check "uio 5 released" ((value t.o.uio_oe lsr 5) land 1 = 0);
     check "uo 3 high" ((value t.o.uo_out lsr 3) land 1 = 1);
-    check "readback in" (List.hd_exn (read t (0x3240 + 1) 1) = 11);
-    check "readback out" (List.hd_exn (read t (0x3260 + 11) 1) = 2));
+    check "readback in" (List.hd_exn (read t (H.mux_in_addr 1) 1) = 11);
+    check "readback out" (List.hd_exn (read t (H.mux_out_addr 11) 1) = 2));
   let pb_ui = port_for ~pin:17 ~p:2 in
   let pb_uio = port_for ~pin:6 ~p:3 in
   map_port t ~port:2 ~pin:17;
   map_port t ~port:3 ~pin:6;
-  if pkg.mux then write t (0x3260 + 6) [ 0 ] (* port 3 only reads uio 6 *);
+  if pkg.mux then write t (H.mux_out_addr 6) [ 0 ] (* port 3 only reads uio 6 *);
   load t ~org:0x10 A.[ rdp 0 pb_ui; rdp 1 pb_uio; st 0 0; st 1 1; done_ ];
   let rdp ~ui ~uio =
     t.ext_ui <- ui;

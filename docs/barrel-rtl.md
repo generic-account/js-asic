@@ -1,15 +1,15 @@
 # Barrel engine RTL (hw/src/barrel.ml, bchip.ml)
 
-The product version of docs/studies/barrel-study.md, grown from
-proto/barrel/. Build the chip with `make gen-barrel` (the default
-`make gen` still emits the std engine). Its LibreLane config is
-`src/config_barrel.json`.
+The product version of docs/studies/barrel-study.md, grown from its
+measurement prototype (proto/barrel/, since deleted). `make gen` writes
+the chip to `src/` as the TT top; its LibreLane config is
+`src/config.json`.
 
 ## Files
 
 | file | what |
 |---|---|
-| hw/src/barrel.ml | slot table + issue policy A/B/C (`Sched`, `Hz`), 4-stage pipeline, latch RF and contexts, ALU, CRC (X/W split), waits, ~on vectors, timers, host control registers |
+| hw/src/barrel.ml | slot table + issue policy (`Sched`, `Hz`), 4-stage pipeline, latch RF and contexts, ALU, CRC (X/W split), waits, ~on vectors, timers, host control registers |
 | hw/src/bdecode.ml | the study's 32-bit ISA: `decode` → `Ctl` (all the pipeline sees), `Asm` for tests |
 | hw/src/bchan.ml | 8 FIFO channels: pointers for ring buffers in the data SRAM, thread side + host side |
 | hw/src/bchip.ml | the TT top: barrel + program SRAM + 2P data SRAM + channels + 20 timed ports (tport.ml) + pad synchronisers and nets + host SPI + pins |
@@ -17,85 +17,88 @@ proto/barrel/. Build the chip with `make gen-barrel` (the default
 | hw/src/barrel_props.ml, bchan_props.ml | SBY properties (formal/barrel.sby, formal/bchan.sby) |
 | hw/test/test_barrel.ml | chip tests over the SPI pins (port tests: UART, Manchester, SPI target, replay) |
 | hw/bin/barrel_blocks.ml, hw/barrel_area.sh | area / timing measurement |
-| src/config_barrel.json, src/*.bb.v, src/synth_exclude_cmos5l.cells, src/pdn_cfg.tcl | LibreLane inputs |
+| src/config.json, src/*.bb.v, src/synth_exclude_cmos5l.cells, src/pdn_cfg.tcl | LibreLane inputs |
 
 ## Slots and hazards
 
-The issue policy is fixed when the chip is generated: `BARREL_VARIANT=A|B|C`
-(default A) for gen.exe, barrel_blocks.exe, the tests, jsc and xcheck
-alike (barrel.ml, the shared rule in dsl/src/barrel_model.ml).
+One issue policy: a scoreboard with forwarding (round 3's variant C;
+the interlock A and the scoreboard without forwarding B were deleted in
+round 4, see Cost below). barrel.ml's `Hz` and the shared rule in
+dsl/src/barrel_model.ml (the compiler's timing and the checker) are the
+same rule.
 
-- **A, interlock.** A thread issues in one of its slots only if none of
-  its instructions is in D, X or W (three tid compares in F). No
-  forwarding. At most one issue per 4 cycles per thread.
-- **B, scoreboard.** A thread fetches in any of its slots. D accepts or
-  rejects the instruction (`Hz.reject`). A rejected fetch is retried at
-  once: in F of the same cycle if the thread owns it (F then fetches the
-  PC, which still holds the rejected instruction), else in its next slot.
-  D rejects a read of a register word that an older instruction of the
-  thread in X or W still has to write, and a port user (port op, channel
-  op, WAIT, EVT, RDP) right behind a port or channel op in X (port state
-  is up to date the cycle after W). The reads are the op's real ones
-  (`Bisa.effects`; the decoder's `rd_a` / `rd_b`): a field that holds no
-  register (PCFGI's reg and port, OUTC / INC's channel, an OUT that
-  neither drives nor sends a segment) is no read, so no false RAW.
-- **C, B plus forwarding.** W to D (any result, the CRC's and the data
-  SRAM's included) and W to X (an X result, W's flopped `w_res`). D
-  rejects only a read of a late result (LD, LDX, POP: the SRAM; CRC: steps
-  5–8 run in W) still in X.
-- **B and C, control.** A branch (taken or not), CALL, RET, WAIT, ON,
-  OFF, SETT, ADDT, DONE, FAIL, and an ~on vector entry hold the thread's
-  next fetch until they have left X. There is no fall-through
-  prediction, so timing does not depend on which way a branch goes. An X
-  redirect (a taken branch; a blocked op retries) cancels the thread's
-  younger D and F; a port item W refuses (replay) also cancels its X.
-- **B and C, ~on.** No ~on check while a port or channel op of the
-  thread is in D (accepted), X or W.
-- **B and C, SRAM address.** The program SRAM is read for any running
-  slot thread (`cand`). Its address waits for D's verdict on the same
-  thread (`advance`) but not for X's (`allow_f`, which only gates the
-  issue into D).
+- **Issue and reject.** A thread fetches in any of its slots. D accepts
+  or rejects the instruction (`Hz.reject`). A rejected fetch is retried
+  at once: in F of the same cycle if the thread owns it (F then fetches
+  the PC, which still holds the rejected instruction), else in its next
+  slot. D rejects a read of a late result (LD, LDX, POP: the data SRAM;
+  CRC: steps 5–8 run in W) of an older instruction of the thread still
+  in X, and a port user (port op, channel op, WAIT, EVT, RDP) right
+  behind a port or channel op in X (port state is up to date the cycle
+  after W). The reads are the op's real ones (`Bisa.effects`; the
+  decoder's `rd_a` / `rd_b`): a field that holds no register (PCFGI's
+  reg and port, OUTC / INC's channel, an OUT that neither drives nor
+  sends a segment) is no read, so no false RAW.
+- **Forwarding.** W to D (any result, the CRC's and the data SRAM's
+  included) and W to X (an X result, W's flopped `w_res`).
+- **Control.** A branch (taken or not), CALL, RET, WAIT, ON, OFF, SETT,
+  ADDT, DONE, FAIL, and an ~on vector entry hold the thread's next fetch
+  until they have left X. There is no fall-through prediction, so
+  timing does not depend on which way a branch goes. An X redirect (a
+  taken branch; a blocked op retries) cancels the thread's younger D and
+  F; a port item W refuses (replay) also cancels its X.
+- **~on.** No ~on check while a port or channel op of the thread is in
+  D (accepted), X or W; the port's flags reach the check the cycle after
+  W. So the compiler puts an OFF of no entry (`OFF 0`, a control op)
+  between a checked region's last IN (monitored, arbitration:
+  barrel_lower's `drain_checked`) and the OFF that disarms its handler:
+  the real OFF's fetch, 3 cycles later, is then the check that sees a
+  difference in the last bits.
+- **SRAM address.** The program SRAM is read for any running slot thread
+  (`cand`). Its address waits for D's verdict on the same thread
+  (`advance`) but not for X's (`allow_f`, which only gates the issue
+  into D).
 
 The rule, in issue cycles (the F of an instruction that goes on to X):
 op i issues at the thread's first slot at or after the previous issue + 1
 and issue(j) + sep(j, i) for each older op j:
 
-| sep(j, i) | A | B | C |
-|---|---:|---:|---:|
-| any (the interlock) | 4 | – | – |
-| independent | – | 1 | 1 |
-| i reads a word j writes (a wide CRC: the pair) | – | 3 | 1 |
-| … and j is LD/LDX/POP/CRC | – | 3 | 2 |
-| j is a control op or an ~on entry, taken or not | – | 3 | 3 |
-| j a port/channel op, i a port user | – | 2 | 2 |
+| sep(j, i) | cycles |
+|---|---:|
+| independent | 1 |
+| i reads a word j writes (a wide CRC: the pair) | 1 |
+| … and j is LD/LDX/POP/CRC | 2 |
+| j is a control op or an ~on entry, taken or not | 3 |
+| j a port/channel op, i a port user | 2 |
 
 Flags, T, LR and the ~on state are written at the end of X and read in X
-or F, so they never stall. Blocking ops and event arrival are inputs, as
-in A. The compiler applies the rule op by op to its code
+or F, so they never stall. Blocking ops and event arrival are inputs.
+The compiler applies the rule op by op to its code
 (compile/barrel_time.ml `facts`, the same rule as `Hz` over the ISA's
 ops); the checker has op counts only and costs each op at the worst
-separation (A 4, B and C 3).
+separation, 3.
 
-Tests (hw/test/test_barrel.ml): every chip test on each variant; random
-programs with 1 to 4 threads and random slot tables (ALU, LD/LDX/ST,
-CRC, EXT/INS/BREV, branches, a counted loop, CHK, PSTAT, ADDT) whose
-results must be A's and whose every issue must be the rule's (the test's
-own model of it, from each op's meaning); directed gaps at 8 slots and
-at fewer. barrel.sby proves the scheduler (A: no two in flight; B/C:
-the stage valid/thread registers carry exactly what was issued and
-accepted) and, for C, the forwarding mux against a word-level model.
+Tests (hw/test/test_barrel.ml): the chip tests; random programs with 1
+to 4 threads and random slot tables (ALU, LD/LDX/ST, CRC, EXT/INS/BREV,
+branches, a counted loop, CHK, PSTAT, ADDT) whose results must be the
+recorded ones (those of the deleted interlock A, which ran them in
+order) and whose every issue must be the rule's (the test's own model of
+it, from each op's meaning); directed gaps at 8 slots and at fewer.
+barrel.sby proves the scheduler (the stage valid/thread registers carry
+exactly what was issued and accepted) and the forwarding mux against a
+word-level model.
 
 Cost (hw/barrel_area.sh: yosys + CMOS5L typ, OpenSTA, no wires; core
 1.21 mm², macros 295k µm²):
 
-| variant | barrel µm² | bchip cells µm² | + macros, of the core | longest path to a flop |
+| policy | barrel µm² | bchip cells µm² | + macros, of the core | longest path to a flop |
 |---|---:|---:|---:|---|
-| A | 208,465 | 425,481 | 59.5% | 6.61 ns |
-| B | 209,449 | 426,364 | 59.6% | 8.13 ns: program SRAM → decode → D verdict → F address (pcd) |
-| C | 212,627 | 429,801 | 59.9% | 8.45 ns: the same path |
+| C (the RTL's) | 212,627 | 429,801 | 59.9% | 8.45 ns: program SRAM → decode → D verdict → F address (pcd) |
 
-(A's area moves ±0.2% between runs of the same logic: 424,706 / 7.00 ns at
-the previous commit.)
+A (the interlock) and B (the scoreboard without forwarding) were deleted
+in round 4 (the owner chose C); their rows, measured the same way (A
+smaller and with a shorter path), are in git history (this file before
+the round-4 commit "barrel: issue variant C only").
 
 The table is staged by the host and committed, then applied whole at the
 next slot-0 cycle (barrel.sby).
@@ -109,7 +112,7 @@ next slot-0 cycle (barrel.sby).
 
 Host program writes take a cycle with no issue.
 
-Placement (config_barrel.json): prog_sram is at (297.6, 359.1) and
+Placement (src/config.json): prog_sram is at (297.6, 359.1) and
 data_sram at (1308.48, 309.96), both N. data_sram's halo reaches the
 right core edge. In the OpenROAD floorplan check with the real ports,
 core utilisation is 59.6% (cells + macros), pdngen with src/pdn_cfg.tcl
@@ -149,6 +152,13 @@ barrel 208,529 (6.71 ns); bchip 424,706 (7.00 ns). Rev 2 adds 75.9k:
   per port on uio, lead and ui; rnet 0.2k. The 4 clock nets and pin
   drivers come to 10.3k; the shared-clock merge (pin drivers 1, 2, 3:
   6 flops and a few gates) about 0.1k (round 2).
+
+Chip ID (round 4, Bhost 9): a read-only register of 5 constant bytes
+at 0x32E0 (the package's number, then the Bhost, Bisa, Tport and Cond
+versions; bchip.ml's header), on the host read mux. Package B, whole chip
+(hw/pkg_area.sh): 356,234 → 356,289 µm² (+55, +0.02%), the same cell
+count. The longest path went from 8.85 ns to 7.99 ns, which is synthesis
+noise: the ID's read is off the critical path.
 
 The standalone tport numbers include a few tie cells for constant
 outputs; these disappear in the chip. Each port's gates are dllrq + and2
@@ -219,7 +229,8 @@ source; bdecode.ml decodes them with `Bisa`'s field table into `Ctl`:
 - OUTC / INC (A/B: fused channel ops) → ITEM with wd = the bchan FIFO
   word popped in W, or IN with the word pushed to the FIFO. A stash holds
   a popped word over a W replay.
-- DRV p, r → a held segment (r[0] level, r[1] drive).
+- DRV p, level → a held segment: count 1, last; the level is the op's
+  aux 1:0 (0 low, 1 high, 2 released), not a register (bisa.ml §1).
 - PCFG p, reg, sub, rb / PCFGI p, reg, sub, imm16 → CFG (f[1:0] = reg,
   f[8:2] = the ext register for reg 3). Blocks while the port is busy,
   so it doubles as a wait for idle.
@@ -238,10 +249,13 @@ source; bdecode.ml decodes them with `Bisa`'s field table into `Ctl`:
   pin low (3). Source 88 (T reached) is sticky per thread: the 16-bit
   compare ~msb(time - T) sets it, and only SETT/ADDT clear it, so a T
   passed more than 2^15 cycles ago still reads reached (council H4).
-- Undefined opcodes (31, 47, 61..63; opcode 0 with a non-zero word) decode
-  as FAIL #255 (`Bisa.fail_undef`, reserved: `encode_a (Fail 255)`
-  raises): the thread stops, the host sees failed (status bit 2) with
-  code 255 at 0x3011 (council H5).
+- Undefined opcodes (31, 45 (SFLG's, freed in Bisa 3), 47, 61..63; opcode
+  0 with a non-zero word) run as FAIL #255 (`Bisa.fail_undef`, reserved:
+  `encode_a (Fail 255)` raises): the thread stops, the host sees failed
+  (status bit 2) with code 255 at 0x3011 (council H5). One definition,
+  `Bisa.defined_opcode`: bdecode's undef and `Bisa.decode_a` (which gives
+  such a word as `Fail {e = 255}`) both read it (test_barrel: "an
+  undefined opcode stops the thread").
 
 PCFGI's rd bits hold reg; the hazard logic takes the real reads from the
 decoder's `rd_a` / `rd_b` (`Bisa.effects`), so it sees no read there
@@ -258,9 +272,12 @@ ports, for the area numbers without them.
 
 ## ISA
 
-ISA A rev 2 (`Bisa.version` 2, `Tport.version` 2 since the freeze:
-undefined opcodes fault, AT guard and flag late, tick select x8), in bisa.ml's top comment (formats, opcodes, the port-op
+ISA A rev 2 (its `Bisa.version`: docs/flow.md's interface table, the one
+place versions are written down; since the freeze: undefined opcodes fault, AT
+guard and flag late, tick select x8), in bisa.ml's top comment (formats, opcodes, the port-op
 mapping above). bdecode.ml builds `Ctl` from `Bisa.F` field positions and
 `Bisa.op_*` codes, so there is no second encoding. The bisa round trip in
-test_barrel covers all 90 forms. A 64-bit two-op word (ISA B) would need
-a second ALU/Ctl path in X: a pipeline change.
+test_barrel covers all 90 forms. ISA B (a 64-bit two-op word, never
+built: it would need a second ALU/Ctl path in X) was deleted from the
+compiler and bisa.ml in round 4; docs/studies/barrel-isa-ab.md keeps the
+study.

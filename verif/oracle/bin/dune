@@ -1,21 +1,19 @@
 ; oracle_main.exe: the board tests (dsl/interp/test) and the oracle's scenarios
 ; (../ocaml) on the interpreter, with Interp the tap (../tap); traces for
 ; the Python checks (../run.py). docs/verification-oracles.md.
-(copy_files# ../../../dsl/examples/{boards,can,eth10,glitch,i2c,spi,swd,uart}.ml)
-
-(copy_files#
- ../../../dsl/fanout/{biss,can_fd,cec,dali,dmx512,dshot,hdlc,i2s,ir_nec,jtag,lin,mdio,modbus,onewire,ps2,qspi,sd,sent,usb_ls,wiegand,ws2812}.ml)
+; the protocols: dsl/boards (protoboards)
 
 (copy_files# ../ocaml/*.ml)
 
+; the board tests (dsl/interp/test, the same files) on Dut = dut.ml:
+; the interpreter with its host calls and pins logged (../tap). harness0.ml is dsl/interp/test's harness.ml, which
+; ../ocaml/harness.ml extends
+(copy_files#
+ (files ../../../dsl/interp/test/{protos,t_*}.ml)
+ (only_sources true))
+
 (rule
- (targets harness0.ml protos.ml t_examples.ml t_fanout_async.ml t_fanout_bus.ml t_fanout_lanes.ml t_fanout_misc.ml t_fanout_pulse.ml
-  t_fanout_sync.ml t_lower.ml t_paths.ml test_basic.ml)
- (deps
-  (:tests (glob_files %{project_root}/dsl/interp/test/*.ml))
-  %{project_root}/verif/oracle/prep_tests.sh)
- (action
-  (run bash %{project_root}/verif/oracle/prep_tests.sh %{project_root}/dsl/interp/test)))
+ (copy %{project_root}/dsl/interp/test/harness.ml harness0.ml))
 
 ; the scenarios register themselves at init: scens.ml names them all, so
 ; they are linked
@@ -32,6 +30,6 @@
 (executable
  (name oracle_main)
  (flags (:standard -w -a -open Oracle_tap))
- (libraries protodsl protointerp oracle_tap hardcaml unix)
+ (libraries protodsl protoboards protointerp oracle_tap hardcaml unix)
  (preprocess
   (pps ppx_proto)))

@@ -238,4 +238,4 @@ let%process usb_device = [ serve ]
 
 let%program usb_ls_board =
   (* about 280 program words: a full engine *)
-  chip ~engines:Chip.[ full ] ~copies:[ copy (uio 0) ~from:(uio 1) ~inverted:true ] [ place usb_device [ dp => uio 0; dm => uio 1 ] ]
+  chip ~copies:[ copy (uio 0) ~from:(uio 1) ~inverted:true ] [ place usb_device [ dp => uio 0; dm => uio 1 ] ]

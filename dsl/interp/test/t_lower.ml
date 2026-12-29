@@ -9,7 +9,7 @@
    engine issues in cycle n is on the wire in n + 1; it sees the wire of
    n - 2 in n. *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 

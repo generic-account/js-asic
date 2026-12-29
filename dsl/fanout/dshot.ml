@@ -107,7 +107,7 @@ let%process esc_driver_bidir = [ run_bidir ]
 
 (* A quadcopter: four ESCs, each on its own engine. *)
 let%program quad =
-  chip ~engines:Chip.[ times 4 mid ]
+  chip
     [ place esc_driver [ esc => uio 0 ];
       place esc_driver [ esc => uio 1 ];
       place esc_driver [ esc => uio 2 ];
@@ -115,7 +115,7 @@ let%program quad =
 
 (* The same with bidirectional DShot (eRPM telemetry for an RPM filter). *)
 let%program quad_bidir =
-  chip ~engines:Chip.[ times 4 mid ]
+  chip
     [ place esc_driver_bidir [ esc => uio 0 ];
       place esc_driver_bidir [ esc => uio 1 ];
       place esc_driver_bidir [ esc => uio 2 ];
