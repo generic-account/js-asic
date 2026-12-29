@@ -358,3 +358,130 @@ over 17.9 breaks the interpreter's own run, its device timing out after
 
 Open: the answer path (above) is the blocker for RTL enumeration; at 2
 slots also the receive deadline (205..217 against 80..155).
+
+## 7. Speculative reply (proposal, r4-usbspec, 2026-12-29)
+
+Status: a proposal for the DSL core/library study (r4-dslcore,
+docs/studies/dsl-core.md), which decides how it is expressed. Prototype
+code is on branch r4-usbspec, not for merging. USB FS does not enumerate
+on RTL yet (below).
+
+**Problem.** USB lets a device 2 to 6.5 bit times (10..32 cycles at
+60 MHz) from the host's EOP to its answer. The answer is chosen by the
+packet's last bits (the token's CRC5; the DATA's CRC16). At 8 slots the
+thread needs about 160 cycles from token to answer (section 6). Reading
+ahead (section 6) does not help: the deadline for the decision and the
+deadline for the first TX word are the same cycle, because the port holds
+one pending item.
+
+**Semantics (the reference).** `speculate ~commit ~after ?check body
+~else_` after a receive means exactly
+`check; branch commit (hold (after - c) :: body) ~else_`, where c is what
+the check and the test cost in the interpreter. So the body starts
+`after` cycles after the receive's end, whatever the check costs. The
+body must reach a send on the receive's line through register work and
+branches only. In the prototype this is sugar in `dsl/src/proto.ml`, with
+no IR change and no interpreter change. The point is that a backend may
+start the body's timing before it knows `commit`. usb_fs written this way
+(prototype `dsl/fanout/usb_fs.ml`) passes the interpreter bench at
+d = 0, +0.25% and -0.25%, with a turnaround of 17..23 cycles (3.4..4.6
+bits) and no retries. Changes made along the way:
+- The token's CRC5 is precomputed per address (`want0`), so the decision
+  is a 16-bit compare.
+- Packet does its EOP wait first.
+- The EOP ends with a timed step, so the release lands at once rather
+  than after the ACK's reports.
+- Idle's wait times out after 20 bits, so a SET_ADDRESS command, which
+  now has 7 CRC5 terms of work, is taken while the bus is idle.
+
+**Hardware (F17, gated segment; `Tport.version` 6, feature ahead only).**
+A segment with rep, pending behind a current repeating RX word with x9
+keep, is not taken at that word's last read. The word repeats instead
+until the lend end, and the segment then starts as an item written to
+the idle port in the lend cycle. The reply's lead-in can therefore be
+queued before the packet's last bits are read:
+1. The segment is queued behind the last RX item.
+2. It times the turnaround from the EOP.
+3. The thread decides while it runs, then queues the reply's words
+   behind it, or aborts with PABORT. The lend's lost flag stays for the
+   EOP wait.
+
+In RTL this is one 7-input AND term in `take_buf`
+(`hw/src/tport.ml`), mirrored in the ghost (`tport_props.ml`).
+
+Proof and test so far:
+- `tport_ahead.sby` passes by k-induction with the change.
+- The tport.sby and line sets, and make formal / formal-pkg C, have not
+  been run.
+- A port test in `test_tport.ml` reads the host's DATA0 through one
+  repeating word with the gated segment queued. It gets all 76 words. The
+  reply comes c + 2 cycles after the lend (J + 17 at c = 20, J + 7 at
+  c = 10), the same at pb 4.9875 / 5.0 / 5.0125. Without rep, the stream
+  stops after one word.
+- Area and path: not measured (expected a few cells).
+
+**Compiler (prototype, `compile/barrel_lower.ml`, `spec`).** It
+recognises `receive; branch c (hold h :: body) else_` on the machine's
+receive-ahead line. The lowering:
+- `LDI S` before the receive.
+- The gated segment's OUT right after the receive's last RX item. The
+  OUT blocks while that item is pending.
+- The commit test.
+- Commit path: take the lend word, unless a lend stream took it, then
+  the body. Its first send skips stop, configuration and the timed start,
+  and goes behind the segment.
+- Abort path: PABORT, then the else steps.
+
+S comes from `after` and the receive's end relative to the lend.
+Barrel_time and Barrel_model do not yet model the decision deadline,
+and xcheck has not been run. A separate general fix: an armed hunt
+whose timer runs out takes a result that is already there (EVT + BNEI),
+so a timeout loop does not overrun N1.
+
+**RTL e2e (CHIP_PKG=C, 8 slots).** FAIL, still on overruns. The first
+one, an Idle timeout racing the hunt, is fixed by the EVT check above.
+The next (cycle 1595) is in the path after a SETUP token. The abort
+path, then Packet's EOP checks, take about 105 cycles. By then the
+host's DATA0, 2 bits later, has passed the hunt and N1 (found at about
++80: the N1 deadline). The pid_ok test on that path also read a wrong
+PID and has not been debugged. Token→answer and data→ACK have not been
+measured on RTL, at any slot count.
+
+**Timing budget with the segment.** The token's last read is about
+L - 5 (L = the lend, the first SE0 read). J is about L + 8. The reply
+must start by J + 32, so S ≤ ~36, and the decision plus the first TX OUT
+must be issued within ~41 cycles of the last IN:
+- About 17 ops at 8 slots (~2.4 cycles an op).
+- About 10 at 2 slots.
+
+The prototype's path to the first OUT is about 17 ops for ep0: 10 in
+the test (vars reloaded from memory), 1 for the lend IN, 6 in the body's
+branches. So 8 slots is marginal and 2 slots does not fit. Precomputing
+the reply choice per endpoint (a 2-bit kind per endpoint, set in Idle)
+would cut the body to one branch.
+
+**Port-side select (prior-art.md section 0 #7) compared.**
+- Psel queues two TX items and picks one by the last read bit(s) or a
+  net, in the read's cycle: +2.1k µm² a port (tport section 8 / freeze.md
+  F16; not built).
+- It removes the round trip only when the choice is a function of the
+  line. USB's choice is ACK vs NAK vs STALL vs DATA vs silence, decided
+  by CRC5 + address + endpoint + PID + endpoint state. That is thread
+  work, and "no reply" still needs an abort. Psel alone does not help.
+- Combined with a port-side compare of the word read against a pattern
+  (reusing the hunt's compare, like FlexIO match mode), the token check
+  could become hardware. The thread would preload the expected token
+  word (`want0`) and the replies, and the answer would no longer depend
+  on the slot count. The cost would be psel's area plus the compare
+  register and a new proof class.
+- The gated segment instead keeps the decision in software and only
+  moves the deadline: one gate term, proven in the existing ahead class.
+  It is the smaller step, and it is general (any lend-ended receive with
+  a timed reply: USB handshakes, a turnaround after a frame).
+
+**Open for the owner / dsl-core.**
+- How to express it: a core transfer plus a library function, a
+  general hardware decision mechanism, or both.
+- Whether to keep F17 (version 6).
+- Whether the per-endpoint precompute belongs in the program or in a
+  library pattern.
