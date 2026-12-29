@@ -234,7 +234,10 @@ let put_word env p st (w : word) : (st, fin) Either.t list =
        the first too, is made when an IN needs its result. The machine
        arms it ahead of the receive and keeps it across passes; a PABORT
        (stop_open, rearm) stops it with no slots *)
-    if w.wf.rep && w.wf.keep && (not w.wf.tx) && not hunt then [ Either.Left (set_port st p { pt with rep = Some w; armed = true }) ]
+    (* a repeating hunt word (a stream after the hunt, eth_rx): the Hunt
+       step stands for the pattern; the words after it are made, like an
+       armed receive's, when an IN needs them *)
+    if w.wf.rep && w.wf.keep && not w.wf.tx then [ Either.Left (set_port st p { pt with rep = Some w; armed = not hunt }) ]
     else
     let lost0 = pt.lost in
     let st, pt, reads = shift env p st pt w in
