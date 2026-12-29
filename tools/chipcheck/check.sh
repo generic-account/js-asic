@@ -4,7 +4,7 @@
 # yosys check (multiple drivers, undriven), cdc.py (pad inputs: 2-flop
 # synchronisers only; one reset source; every gated clock an ICG of clk
 # and a low-transparent latch), loops.py (no purely combinational loop;
-# latch loops listed). Needs BARREL_VARIANT, yosys, a built hw/bin/gen.exe.
+# latch loops listed). Needs yosys, a built hw/bin/gen.exe.
 set -e
 OUT=$(realpath -m $1); PKG=$2
 ROOT=$(cd "$(dirname "$0")/../.." && pwd); C=$ROOT/tools/chipcheck

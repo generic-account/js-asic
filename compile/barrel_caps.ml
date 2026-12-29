@@ -4,8 +4,8 @@
    Bisa version 6) give the chip three of them: cursor -> rewind, bytes
    -> bytes, thresh -> thresh (package C); there the images use them and
    load. Elsewhere they are off, so those images are unchanged;
-   JS_BARREL_CAPS=copy,rewind,bytes,thresh (or all) turns them on for a
-   look at what the compiler would do with them. An image built with one
+   jsc -caps copy,rewind,bytes,thresh (or all) adds them for a look at
+   what the compiler would do with them (Barrel_image's ?caps). An image built with one
    the package lacks needs that hardware: it does not load on that chip,
    and the e2e is not meant to run with it.
 
@@ -49,7 +49,7 @@ let of_string s =
       | "thresh" -> { c with thresh = true }
       | "all" -> { copy = true; rewind = true; bytes = true; thresh = true }
       | "" | "none" -> c
-      | x -> invalid_arg ("JS_BARREL_CAPS: unknown capability " ^ x ^ " (copy, rewind, bytes, thresh, all)"))
+      | x -> invalid_arg ("jsc -caps: unknown capability " ^ x ^ " (copy, rewind, bytes, thresh, all)"))
     none (String.split_on_char ',' s)
 
 (* the package's (its hw tokens) *)
@@ -57,12 +57,10 @@ let of_pkg (p : Chip_pkg.Pkg.t) =
   let h = Chip_pkg.Pkg.has p in
   { copy = false; rewind = h "cursor"; bytes = h "bytes"; thresh = h "thresh" }
 
+(* the chip's: the default of every image build; jsc -caps adds to it *)
 let chip = of_pkg Chip_pkg.Pkg.current
 
-(* the package's, and what JS_BARREL_CAPS adds *)
-let current () =
-  let e = match Sys.getenv_opt "JS_BARREL_CAPS" with Some s -> of_string s | None -> none in
-  { copy = e.copy || chip.copy; rewind = e.rewind || chip.rewind; bytes = e.bytes || chip.bytes; thresh = e.thresh || chip.thresh }
+let union a b = { copy = a.copy || b.copy; rewind = a.rewind || b.rewind; bytes = a.bytes || b.bytes; thresh = a.thresh || b.thresh }
 
 (* ---------------- copy ---------------- *)
 

@@ -1,8 +1,9 @@
 (* r4-lowerfix: the lowering's (compile/barrel_lower.ml, barrel_image.ml)
    defects of docs/reviews/rev-lower.md and rev-arch.md D3, each as a
    small program whose RTL run (e2e) differed from the interpreter's, and
-   targeted tests of the round-4 timing switches (JS_BARREL_*: their pin
-   timing is outside translation validation). In the interpreter these
+   targeted tests of the round-4 timing switches (once JS_BARREL_*, all
+   on and deleted in r4-noflags; their pin timing is outside translation
+   validation). In the interpreter these
    check hand-worked values; in the e2e (e2e/interp.ml) the RTL's pins
    and host values are compared with them, a few tests strictly (every
    interval, e2e/interp.ml strict_tests). As in t_paths.ml: what an
@@ -355,8 +356,9 @@ let two_placements () =
    Each is in the e2e's strict set (e2e/interp.ml strict_ks): every pin
    change within k cycles of the interpreter's, absolute (from cycle 0,
    the board's ready cycle) and each interval, not only inside frames.
-   Measured on the RTL (variant C), each switch on and off
-   (JS_BARREL_<name>=0, JS_IMAGE_CLR_INLINE=0):
+   Measured on the RTL (variant C), each switch on and off (before
+   r4-noflags deleted the switches: JS_BARREL_<name>=0,
+   JS_IMAGE_CLR_INLINE=0):
    | switch          | test                 | on        | off                    |
    | HOLD_CHAIN      | flag_holds           | pass (10) | fail: +19..22 a step   |
    | HOLD_TRIM       | flag_holds           | pass      | fail: +18 a step, +14  |

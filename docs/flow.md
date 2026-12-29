@@ -16,7 +16,7 @@ Output goes to `_build/rev/`. The page to read is `summary.md`.
 ## 1. The pipeline
 
 ```
- dsl/examples, dsl/fanout  ──Proto──▶ IR (dsl/src/ir.ml) ─┬─▶ checker (JS_ASIC_TARGET=barrel)      check.txt
+ dsl/examples, dsl/fanout  ──Proto──▶ IR (dsl/src/ir.ml) ─┬─▶ checker (barrel target)              check.txt
                                                          ├─▶ jsc -target barrel-a: lower, ISA A   jsc.txt
                                                          │     └─▶ image builder ──▶ images/*.img, fit.txt
                                                          └─▶ interpreter ─┐
@@ -29,7 +29,7 @@ Output goes to `_build/rev/`. The page to read is `summary.md`.
 | step | what it does | tool | output |
 |---|---|---|---|
 | build | the whole tree with ocamlfind (`tools/obuild.sh`, dune-style wrapping). It also works where dune cannot run, so make rev always builds this way. | `make hand` | `_build/hand/bin/*` |
-| check | the checker with the barrel target, one executable per board. A process's checks raise when it is declared, so one board's failure cannot hide another's. Without `JS_ASIC_TARGET` (how jsc, e2e, verif and xcheck build the boards) only the language's rules run, no target's resources or deadlines. | `tools/rev/check.sh` | `check.txt` |
+| check | the checker with the barrel target, one executable per board. A process's checks raise when it is declared, so one board's failure cannot hide another's. Each executable sets `Proto.target` in a first module (proto.mli); without it (how jsc, e2e, verif and xcheck build the boards) only the language's rules run, no target's resources or deadlines. | `tools/rev/check.sh` | `check.txt` |
 | image | the barrel back end (ISA A) for every board, then the image builder for every board and every combo, with the fit check. Also the interfaces' self-test. | `jsc -target barrel-a -emit DIR`, `test_trace` | `images/`, `jsc.txt`, `interfaces.txt` |
 | e2e | every board test of `dsl/interp/test` runs against the RTL chip, one process per test (section 3) | `tools/rev/e2e.sh` | `e2e/e2e.txt`, `e2e/<test>.log` |
 | formal | `gen` writes the props, then `make formal` (5 SBY proofs: barrel, bchan, cond, host_spi, tport) | sby | `formal.log` |
@@ -199,8 +199,7 @@ two sides: the interpreter itself, and one RTL chip per bench chip
   is not shifted. Each RTL chip has its own (a bench's chips are
   separate RTLs). After each chip's line the harness prints, per started
   thread, the declared ready cycle and the cycle after go its first item
-  was in X (`ready ...`); `E2E_FIRST=0` runs the entries as started, no
-  pre-run and no hold (the old timing, for comparison).
+  was in X (`ready ...`).
 - Later calls run on the RTL's SPI host in real time, at 4 cycles an SPI
   clock. Their results are stamped when their last frame ends; the
   closed-loop reference makes them then too.
@@ -235,8 +234,7 @@ two sides: the interpreter itself, and one RTL chip per bench chip
   fails the missing value. A value the RTL makes later than the
   reference by more than the slack it would also fail on a pin. The
   retry only waits; it never takes a value the reference did not pop,
-  and values are still compared in order. `E2E_POP_RETRY=0` turns it
-  off (one count, as before round 4).
+  and values are still compared in order.
 - An ISA probe runs first. It loads a 3-word ISA A program (LDI, ST,
   DONE) and checks that it ran. The same program in bdecode's encoding
   checks the harness itself (load, start, go, read, status).
@@ -302,7 +300,7 @@ SRAMs, 71.8% core use, longest path 8.69 ns.
     real divergence, the RTL never drives the wire (uio0, the first
     low at 720005), where before its pops found nothing at the cut.
     ir_nec stays at 400k (see section 3). The caps alone do it:
-    wiegand_good and wiegand_errors also pass with `E2E_POP_RETRY=0`.
+    wiegand_good and wiegand_errors also passed with the retry off (`E2E_POP_RETRY=0`, deleted in r4-noflags).
     Their "value not there" came from the cut, not from RTL lateness. No
     test changes verdict on the retry today. It stays for a value made
     within the slack after the reference pops.
@@ -464,7 +462,8 @@ SRAMs, 71.8% core use, longest path 8.69 ns.
   i2c_pair (one pin, two threads' ports: hw); i2c_b's ACK from the
   port's preload after the PABORT (36 early).
 - **round 4, item arm** (start delays, first changes, arming; variant
-  C; each a flag, default on): the setup after a wait (r3-b1's hoist)
+  C; each was a flag, default on; r4-noflags deleted the flags, the
+  names below are their labels): the setup after a wait (r3-b1's hoist)
   takes the ALU ops between its PCFGs (jtag's half-period clamps), and
   goes up to the transaction's untimed start, a label that only the
   entry reaches with no port item, wait or timer op on the way (qspi:
@@ -607,7 +606,7 @@ SRAMs, 71.8% core use, longest path 8.69 ns.
   has its compiler side behind a target capability
   (`compile/barrel_caps.ml`), off for the chip as built, so its images
   are unchanged (checked: every image byte-identical with the caps off).
-  `JS_BARREL_CAPS=copy,rewind,bytes` (or `all`) turns them on for jsc.
+  `jsc -emit DIR -caps copy,rewind,bytes` (or `all`) turns them on.
   The fit report then adds an `ask <image>: ...` line per need. An image
   built that way needs the hardware: it does not load on the current
   chip. Areas: the added logic alone, as a Verilog sketch synthesized
@@ -723,3 +722,54 @@ SRAMs, 71.8% core use, longest path 8.69 ns.
 4. Check the GDS run: precheck, gate-level test, timing. Then tag the
    commit.
 
+
+## 7. Environment variables
+
+The owner's rule (docs/single-source.md): one executable definition per
+semantics. No environment variable changes what the compiler, the
+checker, the interpreter, the RTL or a prover does. What the chip has is
+the package's (`hw/pkg/pkg.ml`), chosen by `CHIP_PKG` alone; anything
+else that selects behaviour is an explicit argument. The variables below
+are tooling only: budgets, output, verbosity, test volume, subsets.
+r4-noflags deleted the rest (list after the table).
+
+| variable | read by | what |
+|---|---|---|
+| `CHIP_PKG` | `hw/pkg/pkg.ml` (`Pkg.current`), every step of `make rev`, `make pnr/tt/formal-pkg PKG=` | the chip package: one of the package definitions (default `default`). Not a switch inside a definition: each package is a whole chip |
+| `STEPS`, `E2E_JOBS` | `tools/rev/rev.sh` | the steps of `make rev`; e2e parallelism |
+| `E2E_EXE`, `E2E_TIMEOUT` | `tools/rev/e2e.sh`, `tools/chipcheck/xsim.sh` | the e2e executable; a test's wall-clock limit |
+| `E2E_MAX_CYCLES` | `e2e/interp.ml` | a test's cycle cap (default 400k, or the test's `long_tests` entry): a run budget |
+| `E2E_OUT`, `E2E_TRACES`, `E2E_IMAGES`, `E2E_VCD`, `E2E_DETAILS` | `e2e/interp.ml`, `e2e/rtl.ml` | e2e output: the result line's file, both traces, each program's image and listing, each chip's waveform, jsc -v per program |
+| `E2E_HW_TRACE` | `verif/e2e_hw/gen.ml` | a trace print |
+| `BARREL_SEEDS` | `hw/test/test_barrel.ml` | random programs per test (default 12) |
+| `TPORT_VARIANTS` | `hw/bin/barrel_blocks.ml` | also write the per-feature tport netlists (area study) |
+| `BPROMO`, `BDEBUG` | `compile/barrel.ml`, `compile/barrel_lower.ml` | stderr prints when the register allocator runs out |
+| `DBG` | `dsl/heldout/t_sdi12.ml` | a bench's progress print |
+| `JS_WHY_K` | `compile/barrel_time.ml` | jsc -v's "why" report at k slots (default 8) |
+| `JS_SMT` | `verif/lib/smt.ml`, `verif/spec/line_kit.ml` | the SMT solver (z3, bitwuzla, cvc5, yices, boolector) |
+| `JS_TV_DEADLINE`, `JS_TV_MAX_PATHS`, `JS_TV_IR_MAX_FORKS`, `JS_TV_MAX_HEAP_MB`, `TV_TIMEOUT`, `JS_FRAMES_DEPTH` | `verif/tv`, `verif/lib/irsem.ml`, `verif/spec/frames.ml`, `verif/tvgate.sh`, Makefile | prover budgets: a budget hit is a TIMEOUT or a bounded depth, never a different verdict |
+| `PROVE_BOARDS`, `JS_LINES`, `TV_MUT_AT` | Makefile, `verif/spec/lines.ml`, `verif/tv/tv_main.ml` | subsets: the boards, line lemmas, mutant addresses checked |
+| `TV_XFAIL` | `verif/tv/tv_main.ml`, `verif/tvgate.sh` | the gate's known REFUTED list (a REFUTED not in it fails) |
+| `JS_TV_TRACE`, `JS_TV_BREAK`, `JS_LINES_DEBUG`, `JS_FRAMES_DEBUG` | `verif/tv`, `verif/spec` | prover traces, backtraces |
+| `ORACLE_*` | `verif/oracle` | the oracles' executables, seeds, counts, results, and `ORACLE_RTL_CHECK` (a per-cycle self-check of the RTL tap) |
+| `FUZZ_OUT`, `FUZZ_SHRINK`, `FUZZ_AVOID`, `FUZZ_CASE`, `FUZZ_TRACE`, `FUZZ_RTRACE`, `FUZZ_BISECT`, `DRY` | `tools/fuzz` | the fuzzers' output dir, shrink budget, generator exclusions, case filter, traces, a bisect print, a dry repro run |
+| script knobs: `JOBS`, `PAR`, `MEM`, `BLOCKS`, `NETLIST`, `PDK`, `CMOS5L_PDK`, `YOSYS`, `YOSYS_BIN`, `MUTANT`, `MUTANT_DESIGN`, `EQY_*`, `FSM_TIMEOUT`, `ISA_*`, `ENGINES`, `MUT_ENGINE`, `CASE_TIMEOUT`, `NO_TESTS`, `BURST_OUT` | `verif/eqy`, `verif/e2e_hw`, `verif/hw`, `verif/oracle`, `hw/*.sh`, `tools/chipcheck`, `burst/` | parallelism, memory, tool and PDK paths, which designs, solver engines and depths, time limits, output |
+
+Deleted (r4-noflags), each a debug, bisect or A/B switch now decided;
+the code is the "on" path, and every jsc image, report and certificate
+of every board, default package and C, is byte-identical:
+`JS_BARREL_{CO, DBNZ, FUSE, PCFGI, HOLD_CHAIN, ELAPSED_ANCHOR,
+WIDE_ELAPSED, DRIVE_RELEASE, DEFER_HELD, TX_DONE, PACK, LAST_SEG, RX_TX,
+HS, LEAD_FREE, HOIST_ALU, TABLE, SPLIT, PIN, PIN_MORE, ARMED, SELF_ARM}`
+(compile/barrel_lower.ml), `JS_BARREL_{RX1_SINGLE, ELSE_JUNCTION,
+PIN_MORE, ARMED}` (dsl/src/barrel_model.ml: the checker's copies),
+`JS_BARREL_{NOW_AFTER_FRAME, LEAD_READY, HOLD_TRIM, SPARE}` and
+`JS_IMAGE_CLR_INLINE` (barrel_image.ml), `E2E_STRICT`, `E2E_POP_RETRY`,
+`E2E_FIRST` (and Bhost's `?first`), `JS_TV_LENIENT`, `JS_TV_MERGE`,
+`JS_TV_IR_MERGE`, `JS_TV_LOOPS`, and `BARREL_VARIANT` (issue rule C
+only since r4-single-c; the scripts still exported it). Made explicit:
+`JS_ASIC_TARGET` (the checker's target: `Proto.target`, set by the
+executable before any declaration, e.g. tools/rev/check.sh's first
+module; `barrel:WORDS` is gone), `JS_BARREL_CAPS` (`jsc -caps`,
+`Barrel_image ?caps`), `JS_ASIC_JITTER` (`test_heldout.exe -jitter
+SEED:EXTRA`, `Interp.default_jitter`).

@@ -3,13 +3,15 @@
    words, bits, slots and fit, then per multi-process board and per combo
    the program bits against the SRAM sizes.
    jsc [-target barrel-a] [-q] [-v] [-words NAME] [-where]
-       [-noopt] [-emit DIR] [-cert DIR] [BOARD ...]
+       [-noopt] [-emit DIR] [-caps LIST] [-cert DIR] [BOARD ...]
    -target: barrel-a, the only one (ISA B was deleted in round 4); -words lists an instance's words;
    -where: each program's words by the construct that emitted them;
    -noopt: without the machine-level clean-up and the outliner
    (Barrel_opt, Barrel_outline); -emit DIR: each board's and
    combo's program image (hw/src/bhost.ml) as DIR/<name>.img and the fit
-   table (Barrel_image.emit_all); -cert DIR: each instance's
+   table (Barrel_image.emit_all); -caps LIST: with -emit, the images
+   with capabilities added to the chip's (Barrel_caps: copy, rewind,
+   bytes, thresh, all; default the chip's own, its package's tokens); -cert DIR: each instance's
    translation-validation certificate (compile/barrel_cert.ml; checked by
    verif/tv). Exits 1 if an instance does not compile or a word does not
    encode. *)
@@ -17,7 +19,7 @@ open Jscompile
 
 let () =
   let verbose = ref false and where = ref false and cert = ref None in
-  let emit = ref None in
+  let emit = ref None and caps = ref Barrel_caps.chip in
   let quiet = ref false and words_of = ref [] and boards = ref [] and target = ref "barrel-a" in
   let rec args = function
     | "-q" :: r ->
@@ -40,6 +42,9 @@ let () =
         args r
     | "-target" :: t :: r ->
         target := t;
+        args r
+    | "-caps" :: s :: r ->
+        caps := Barrel_caps.(union chip (of_string s));
         args r
     | "-cert" :: d :: r ->
         cert := Some d;
@@ -68,7 +73,7 @@ let () =
             compiled)
         !cert;
       Barrel.report ~words_of:!words_of ~verbose:(not !quiet && !verbose) ~where:!where insts;
-      Option.iter (fun dir -> Barrel_image.emit_all ~dir compiled) !emit;
+      Option.iter (fun dir -> Barrel_image.emit_all ~caps:!caps ~dir compiled) !emit;
       if List.exists (fun (i : Barrel.inst) -> i.error <> None || i.roundtrip <> []) insts then exit 1
   | t ->
       prerr_endline ("jsc: unknown target " ^ t ^ " (barrel-a)");

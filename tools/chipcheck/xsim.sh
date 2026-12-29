@@ -7,7 +7,7 @@
 # flop and SRAM word starts X; only reset may clear them); silicon with
 # random SRAM contents. Pass: no X on any pad after reset and all three
 # pad traces identical. PKG: default or a hw/pkg/pkg.ml package.
-# Needs: BARREL_VARIANT set, iverilog, PDK (the IHP CMOS5L libs.ref dir).
+# Needs: iverilog, PDK (the IHP CMOS5L libs.ref dir).
 set -e
 OUT=$(realpath -m $1); PKG=$2; shift 2
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)

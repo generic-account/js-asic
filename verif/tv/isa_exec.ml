@@ -88,8 +88,6 @@ type env = {
 
 let k16 = Isa_sem.k16
 
-(* JS_TV_LENIENT=1: a PCFG on a port with a repeating word stops it (to see past that finding) *)
-let lenient = ref (Sys.getenv_opt "JS_TV_LENIENT" = Some "1")
 let no_port = { res = []; rep = None; lost = S.fls; mis = S.fls; idle = true; drop = false; mode = None; armed = false; ahead = None }
 
 exception Stuck_op of string
@@ -471,8 +469,7 @@ let step_op env st : (st, fin) Either.t list =
   | Pcfg { p; reg; sub; b } ->
       (* CFG while idle: a wait for every item of the port *)
       let pt = port st p in
-      if pt.rep <> None && not !lenient then raise (Stuck_op (Printf.sprintf "PCFG p%d waits for the port's idle, but a repeating word is current (no STOP before)" p));
-      let st = if pt.rep <> None then set_port st p { pt with rep = None; armed = false } else st in
+      if pt.rep <> None then raise (Stuck_op (Printf.sprintf "PCFG p%d waits for the port's idle, but a repeating word is current (no STOP before)" p));
       with_fire st [ p ] @@ fun st ->
       let pt = port st p in
       let mode = if reg = 0 then (match b with I m -> Some m | R r -> S.to_int st.r.(r)) else pt.mode in
@@ -758,8 +755,6 @@ let merge env (a : st) (b : st) : st =
     pos = (if junk > 0 then SM.add "junk" junk a.pos else a.pos);
     fuel = max a.fuel b.fuel }
 
-(* JS_TV_MERGE=0: no merging (each path on its own) *)
-let merging = ref (Sys.getenv_opt "JS_TV_MERGE" <> Some "0")
 
 (* every path from [st] to a cut, an end, or a bound: states in address
    order (the lowest first, so both arms of a branch reach their join
@@ -795,7 +790,7 @@ let explore env (st0 : st) : path list =
               let lx = List.length x.evs in
               let rec into = function
                 | [] -> [ (lx, (x, fx)) ]
-                | (ly, (y, fy)) :: ys when !merging && ly = lx && fx = fy && mergeable y x -> (ly, (merge env y x, fy)) :: ys
+                | (ly, (y, fy)) :: ys when ly = lx && fx = fy && mergeable y x -> (ly, (merge env y x, fy)) :: ys
                 | g :: ys -> g :: into ys
               in
               group (into acc) r
