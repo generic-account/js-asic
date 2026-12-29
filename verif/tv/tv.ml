@@ -300,7 +300,7 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
   in
   (* loop heads: the certificate's, by the item's pre-order index *)
   let tx_nodes = Array.map (fun (t : transaction) -> let l = ref [] in List.iter (Jscompile.Target.iter_node (fun n -> l := n :: !l)) t.body; List.rev !l) txs in
-  let loop_of tx n = match Jscompile.Barrel_cert.index_q n tx_nodes.(tx) with Some k -> List.filter_map (fun ((t, k'), x) -> if t = tx && k' = k then Some x else None) cert.loops | None -> [] in
+  let loop_of tx n = match Jscompile.Barrel_cert.index_q n tx_nodes.(tx) with Some k -> List.filter_map (fun ((t, k'), x) -> if t = tx && k' = k then Some x else None) (if Sys.getenv_opt "JS_TV_LOOPS" = Some "0" then [] else cert.loops) | None -> [] in
   let same_kont a b = List.length a = List.length b && List.for_all2 (fun a b -> match (a, b) with E.Steps x, E.Steps y -> x == y | E.Mach x, E.Mach y -> x.m == y.m | _ -> false) a b in
   let find_loopcut tx (fin : E.fin) =
     match fin with
