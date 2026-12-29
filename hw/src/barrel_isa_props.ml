@@ -109,6 +109,7 @@ module O = struct
     { ok_infra : 'a
     ; ok_cls : 'a list [@length List.length classes]
     ; reach_cls : 'a list [@length List.length classes] (* the class's r_ok is checked (cover: not vacuous) *)
+    ; reach_dbg : 'a list [@length 7] (* T running, in F, D, X (live), W, X+2; host start *)
     ; legal : 'a
     }
   [@@deriving hardcaml ~rtlmangle:false]
@@ -321,6 +322,7 @@ let create (i : _ I.t) : _ O.t =
       implies (mine_x &: inc word_x) x_ok &: implies (v1 &: inc word1) w_ok &: implies (v2 &: inc word2) r_ok)
   in
   let reach_cls = List.map classes ~f:(fun (_, inc) -> v2 &: inc word2) in
+  let reach_dbg = [ sel pr.pr_running; mine_f; mine_d; mine_x; v1; v2; host_start ] in
   (* assumptions *)
   let busy_t = mine_f |: mine_d |: mine_x_any |: mine_w_any in
   let legal =
@@ -329,5 +331,5 @@ let create (i : _ I.t) : _ O.t =
     &: implies mine_x (S.encodable word_x)
     &: implies bi.ch_t_ok (o.ch_push |: o.ch_pop)
   in
-  { ok_infra = infra; ok_cls; reach_cls; legal }
+  { ok_infra = infra; ok_cls; reach_cls; reach_dbg; legal }
 ;;
