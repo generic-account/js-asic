@@ -30365,7 +30365,7 @@ module tt_um_generic_account_js_asic (
     wire _11655;
     wire [12:0] _11801;
     wire _11653;
-    wire [12:0] _11806;
+    wire [12:0] port_f;
     reg [12:0] _11971;
     wire _39320;
     wire _39322;
@@ -30607,7 +30607,7 @@ module tt_um_generic_account_js_asic (
     wire [15:0] _11560;
     wire _11412;
     wire [15:0] _11584;
-    wire [15:0] _11621;
+    wire [15:0] port_wd;
     wire _11406;
     wire _11407;
     wire _11401;
@@ -30712,7 +30712,7 @@ module tt_um_generic_account_js_asic (
     wire [1:0] _11340;
     reg [2:0] _11329;
     wire _11331;
-    wire [1:0] _11342;
+    wire [1:0] port_op;
     wire _11344;
     wire _11322;
     wire _11321;
@@ -30812,7 +30812,7 @@ module tt_um_generic_account_js_asic (
     wire _11240;
     reg _11243;
     wire _11248;
-    wire [19:0] _11325;
+    wire [19:0] port_wr;
     wire _11326;
     wire _11345;
     wire _39550;
@@ -42440,9 +42440,9 @@ module tt_um_generic_account_js_asic (
           .Q(_11648) );
     assign _910 = _11648;
     assign _11812 = 7'b0001000;
-    assign _11811 = _11806[8:2];
+    assign _11811 = port_f[8:2];
     assign _11813 = _11811 == _11812;
-    assign _11807 = _11806[1:0];
+    assign _11807 = port_f[1:0];
     assign _11809 = _11807 == _8311;
     assign _11810 = _11651 & _11809;
     assign _11814 = _11810 & _11813;
@@ -42599,7 +42599,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_11646),
           .Q(_11866) );
     assign _927 = _11866;
-    assign _11867 = _11806[1:0];
+    assign _11867 = port_f[1:0];
     assign _11869 = _11867 == _6113;
     assign _11870 = _11651 & _11869;
     sg13cmos5l_dllrq_1
@@ -42753,7 +42753,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_11646),
           .Q(_11910) );
     assign _941 = _11910;
-    assign _11911 = _11806[1:0];
+    assign _11911 = port_f[1:0];
     assign _11913 = _11911 == _6108;
     assign _11914 = _11651 & _11913;
     sg13cmos5l_dllrq_1
@@ -42896,7 +42896,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_11646),
           .Q(_11951) );
     assign _954 = _11951;
-    assign _11952 = _11806[1:0];
+    assign _11952 = port_f[1:0];
     assign _11954 = _11952 == _40144;
     assign _11955 = _11651 & _11954;
     sg13cmos5l_dllrq_1
@@ -63082,9 +63082,9 @@ module tt_um_generic_account_js_asic (
           .Q(_20158) );
     assign _2687 = _20158;
     assign _11646 = ~ reset;
-    assign _20163 = _11806[8:2];
+    assign _20163 = port_f[8:2];
     assign _20165 = _20163 == _40333;
-    assign _20159 = _11806[1:0];
+    assign _20159 = port_f[1:0];
     assign _20161 = _20159 == _8311;
     assign _20162 = _11651 & _20161;
     assign _20166 = _20162 & _20165;
@@ -63128,8 +63128,8 @@ module tt_um_generic_account_js_asic (
     assign _20187 = _11118[2:2];
     assign _20186 = _11118[1:1];
     assign _20185 = _11118[0:0];
-    assign _20183 = _11621[6:6];
-    assign _20182 = _11621[7:7];
+    assign _20183 = port_wd[6:6];
+    assign _20182 = port_wd[7:7];
     assign _20184 = { _20182,
                       _20183 };
     always @* begin
@@ -63144,13 +63144,13 @@ module tt_um_generic_account_js_asic (
             _20189 <= _20188;
         endcase
     end
-    assign _20180 = _11621[4:4];
-    assign _20179 = _11621[5:5];
+    assign _20180 = port_wd[4:4];
+    assign _20179 = port_wd[5:5];
     assign _20181 = _20179 | _20180;
     assign _20190 = _20181 ? _20189 : pin_s19;
-    assign _20175 = _11806[1:0];
+    assign _20175 = port_f[1:0];
     assign _20177 = _20175 == _40144;
-    assign _11650 = _11342 == _6108;
+    assign _11650 = port_op == _6108;
     assign _11651 = _11326 & _11650;
     assign _20178 = _11651 & _20177;
     assign _20191 = _20178 ? _20190 : _11124;
@@ -63190,7 +63190,7 @@ module tt_um_generic_account_js_asic (
     assign _11161 = _10712[14:14];
     assign _19920 = _11161 & _11132;
     assign _20195 = _19920 ? time_base : _20148;
-    assign _20196 = _12570 ? _11621 : _20195;
+    assign _20196 = _12570 ? port_wd : _20195;
     always @(posedge _2675 or posedge reset) begin
         if (reset)
             _20199 <= _11643;
@@ -63503,8 +63503,8 @@ module tt_um_generic_account_js_asic (
     assign _6243 = _6238[4:0];
     assign _6245 = _6243 == _40251;
     assign _6246 = ~ _6245;
-    assign _20415 = _11806[4:0];
-    assign _20412 = _11342 == _8311;
+    assign _20415 = port_f[4:0];
+    assign _20412 = port_op == _8311;
     assign _20413 = _20201 & _20412;
     assign _20416 = _20413 ? _20415 : _40251;
     assign _20417 = ~ _20416;
@@ -63530,7 +63530,7 @@ module tt_um_generic_account_js_asic (
     assign _20299 = _20297 & _20298;
     assign _20304 = _20299 & _20303;
     assign _20338 = _20304 | _20337;
-    assign _20293 = _11806[11:11];
+    assign _20293 = port_f[11:11];
     assign _20291 = ~ _20290;
     assign _20217 = _20204 & _20216;
     assign _20292 = _20217 & _20291;
@@ -63548,8 +63548,8 @@ module tt_um_generic_account_js_asic (
             _20422 <= _20419;
     end
     assign _2695 = _20422;
-    assign _20637 = _11806[4:0];
-    assign _20634 = _11342 == _8311;
+    assign _20637 = port_f[4:0];
+    assign _20634 = port_op == _8311;
     assign _20635 = _20423 & _20634;
     assign _20638 = _20635 ? _20637 : _40251;
     assign _20639 = ~ _20638;
@@ -63575,7 +63575,7 @@ module tt_um_generic_account_js_asic (
     assign _20521 = _20519 & _20520;
     assign _20526 = _20521 & _20525;
     assign _20560 = _20526 | _20559;
-    assign _20515 = _11806[11:11];
+    assign _20515 = port_f[11:11];
     assign _20513 = ~ _20512;
     assign _20439 = _20426 & _20438;
     assign _20514 = _20439 & _20513;
@@ -63593,8 +63593,8 @@ module tt_um_generic_account_js_asic (
             _20644 <= _20641;
     end
     assign _2696 = _20644;
-    assign _20859 = _11806[4:0];
-    assign _20856 = _11342 == _8311;
+    assign _20859 = port_f[4:0];
+    assign _20856 = port_op == _8311;
     assign _20857 = _20645 & _20856;
     assign _20860 = _20857 ? _20859 : _40251;
     assign _20861 = ~ _20860;
@@ -63620,7 +63620,7 @@ module tt_um_generic_account_js_asic (
     assign _20743 = _20741 & _20742;
     assign _20748 = _20743 & _20747;
     assign _20782 = _20748 | _20781;
-    assign _20737 = _11806[11:11];
+    assign _20737 = port_f[11:11];
     assign _20735 = ~ _20734;
     assign _20661 = _20648 & _20660;
     assign _20736 = _20661 & _20735;
@@ -63638,8 +63638,8 @@ module tt_um_generic_account_js_asic (
             _20866 <= _20863;
     end
     assign _2697 = _20866;
-    assign _21081 = _11806[4:0];
-    assign _21078 = _11342 == _8311;
+    assign _21081 = port_f[4:0];
+    assign _21078 = port_op == _8311;
     assign _21079 = _20867 & _21078;
     assign _21082 = _21079 ? _21081 : _40251;
     assign _21083 = ~ _21082;
@@ -63665,7 +63665,7 @@ module tt_um_generic_account_js_asic (
     assign _20965 = _20963 & _20964;
     assign _20970 = _20965 & _20969;
     assign _21004 = _20970 | _21003;
-    assign _20959 = _11806[11:11];
+    assign _20959 = port_f[11:11];
     assign _20957 = ~ _20956;
     assign _20883 = _20870 & _20882;
     assign _20958 = _20883 & _20957;
@@ -63683,8 +63683,8 @@ module tt_um_generic_account_js_asic (
             _21088 <= _21085;
     end
     assign _2698 = _21088;
-    assign _21303 = _11806[4:0];
-    assign _21300 = _11342 == _8311;
+    assign _21303 = port_f[4:0];
+    assign _21300 = port_op == _8311;
     assign _21301 = _21089 & _21300;
     assign _21304 = _21301 ? _21303 : _40251;
     assign _21305 = ~ _21304;
@@ -63710,7 +63710,7 @@ module tt_um_generic_account_js_asic (
     assign _21187 = _21185 & _21186;
     assign _21192 = _21187 & _21191;
     assign _21226 = _21192 | _21225;
-    assign _21181 = _11806[11:11];
+    assign _21181 = port_f[11:11];
     assign _21179 = ~ _21178;
     assign _21105 = _21092 & _21104;
     assign _21180 = _21105 & _21179;
@@ -63728,8 +63728,8 @@ module tt_um_generic_account_js_asic (
             _21310 <= _21307;
     end
     assign _2699 = _21310;
-    assign _21525 = _11806[4:0];
-    assign _21522 = _11342 == _8311;
+    assign _21525 = port_f[4:0];
+    assign _21522 = port_op == _8311;
     assign _21523 = _21311 & _21522;
     assign _21526 = _21523 ? _21525 : _40251;
     assign _21527 = ~ _21526;
@@ -63755,7 +63755,7 @@ module tt_um_generic_account_js_asic (
     assign _21409 = _21407 & _21408;
     assign _21414 = _21409 & _21413;
     assign _21448 = _21414 | _21447;
-    assign _21403 = _11806[11:11];
+    assign _21403 = port_f[11:11];
     assign _21401 = ~ _21400;
     assign _21327 = _21314 & _21326;
     assign _21402 = _21327 & _21401;
@@ -63773,8 +63773,8 @@ module tt_um_generic_account_js_asic (
             _21532 <= _21529;
     end
     assign _2700 = _21532;
-    assign _21747 = _11806[4:0];
-    assign _21744 = _11342 == _8311;
+    assign _21747 = port_f[4:0];
+    assign _21744 = port_op == _8311;
     assign _21745 = _21533 & _21744;
     assign _21748 = _21745 ? _21747 : _40251;
     assign _21749 = ~ _21748;
@@ -63800,7 +63800,7 @@ module tt_um_generic_account_js_asic (
     assign _21631 = _21629 & _21630;
     assign _21636 = _21631 & _21635;
     assign _21670 = _21636 | _21669;
-    assign _21625 = _11806[11:11];
+    assign _21625 = port_f[11:11];
     assign _21623 = ~ _21622;
     assign _21549 = _21536 & _21548;
     assign _21624 = _21549 & _21623;
@@ -63818,8 +63818,8 @@ module tt_um_generic_account_js_asic (
             _21754 <= _21751;
     end
     assign _2701 = _21754;
-    assign _21969 = _11806[4:0];
-    assign _21966 = _11342 == _8311;
+    assign _21969 = port_f[4:0];
+    assign _21966 = port_op == _8311;
     assign _21967 = _21755 & _21966;
     assign _21970 = _21967 ? _21969 : _40251;
     assign _21971 = ~ _21970;
@@ -63845,7 +63845,7 @@ module tt_um_generic_account_js_asic (
     assign _21853 = _21851 & _21852;
     assign _21858 = _21853 & _21857;
     assign _21892 = _21858 | _21891;
-    assign _21847 = _11806[11:11];
+    assign _21847 = port_f[11:11];
     assign _21845 = ~ _21844;
     assign _21771 = _21758 & _21770;
     assign _21846 = _21771 & _21845;
@@ -63863,8 +63863,8 @@ module tt_um_generic_account_js_asic (
             _21976 <= _21973;
     end
     assign _2702 = _21976;
-    assign _22147 = _11806[4:0];
-    assign _22144 = _11342 == _8311;
+    assign _22147 = port_f[4:0];
+    assign _22144 = port_op == _8311;
     assign _22145 = _21977 & _22144;
     assign _22148 = _22145 ? _22147 : _40251;
     assign _22149 = ~ _22148;
@@ -63883,7 +63883,7 @@ module tt_um_generic_account_js_asic (
     assign _22065 = _22064 & _4047;
     assign _22067 = _22065 & _22066;
     assign _22072 = _22067 & _22071;
-    assign _22061 = _11806[11:11];
+    assign _22061 = port_f[11:11];
     assign _22059 = ~ _22058;
     assign _21991 = _21980 & _21990;
     assign _22060 = _21991 & _22059;
@@ -63901,8 +63901,8 @@ module tt_um_generic_account_js_asic (
             _22154 <= _22151;
     end
     assign _2703 = _22154;
-    assign _22325 = _11806[4:0];
-    assign _22322 = _11342 == _8311;
+    assign _22325 = port_f[4:0];
+    assign _22322 = port_op == _8311;
     assign _22323 = _22155 & _22322;
     assign _22326 = _22323 ? _22325 : _40251;
     assign _22327 = ~ _22326;
@@ -63921,7 +63921,7 @@ module tt_um_generic_account_js_asic (
     assign _22243 = _22242 & _3982;
     assign _22245 = _22243 & _22244;
     assign _22250 = _22245 & _22249;
-    assign _22239 = _11806[11:11];
+    assign _22239 = port_f[11:11];
     assign _22237 = ~ _22236;
     assign _22169 = _22158 & _22168;
     assign _22238 = _22169 & _22237;
@@ -63939,8 +63939,8 @@ module tt_um_generic_account_js_asic (
             _22332 <= _22329;
     end
     assign _2704 = _22332;
-    assign _22503 = _11806[4:0];
-    assign _22500 = _11342 == _8311;
+    assign _22503 = port_f[4:0];
+    assign _22500 = port_op == _8311;
     assign _22501 = _22333 & _22500;
     assign _22504 = _22501 ? _22503 : _40251;
     assign _22505 = ~ _22504;
@@ -63959,7 +63959,7 @@ module tt_um_generic_account_js_asic (
     assign _22421 = _22420 & _3917;
     assign _22423 = _22421 & _22422;
     assign _22428 = _22423 & _22427;
-    assign _22417 = _11806[11:11];
+    assign _22417 = port_f[11:11];
     assign _22415 = ~ _22414;
     assign _22347 = _22336 & _22346;
     assign _22416 = _22347 & _22415;
@@ -63977,8 +63977,8 @@ module tt_um_generic_account_js_asic (
             _22510 <= _22507;
     end
     assign _2705 = _22510;
-    assign _22681 = _11806[4:0];
-    assign _22678 = _11342 == _8311;
+    assign _22681 = port_f[4:0];
+    assign _22678 = port_op == _8311;
     assign _22679 = _22511 & _22678;
     assign _22682 = _22679 ? _22681 : _40251;
     assign _22683 = ~ _22682;
@@ -63997,7 +63997,7 @@ module tt_um_generic_account_js_asic (
     assign _22599 = _22598 & _3852;
     assign _22601 = _22599 & _22600;
     assign _22606 = _22601 & _22605;
-    assign _22595 = _11806[11:11];
+    assign _22595 = port_f[11:11];
     assign _22593 = ~ _22592;
     assign _22525 = _22514 & _22524;
     assign _22594 = _22525 & _22593;
@@ -64015,8 +64015,8 @@ module tt_um_generic_account_js_asic (
             _22688 <= _22685;
     end
     assign _2706 = _22688;
-    assign _22859 = _11806[4:0];
-    assign _22856 = _11342 == _8311;
+    assign _22859 = port_f[4:0];
+    assign _22856 = port_op == _8311;
     assign _22857 = _22689 & _22856;
     assign _22860 = _22857 ? _22859 : _40251;
     assign _22861 = ~ _22860;
@@ -64035,7 +64035,7 @@ module tt_um_generic_account_js_asic (
     assign _22777 = _22776 & _3749;
     assign _22779 = _22777 & _22778;
     assign _22784 = _22779 & _22783;
-    assign _22773 = _11806[11:11];
+    assign _22773 = port_f[11:11];
     assign _22771 = ~ _22770;
     assign _22703 = _22692 & _22702;
     assign _22772 = _22703 & _22771;
@@ -64053,8 +64053,8 @@ module tt_um_generic_account_js_asic (
             _22866 <= _22863;
     end
     assign _2707 = _22866;
-    assign _23037 = _11806[4:0];
-    assign _23034 = _11342 == _8311;
+    assign _23037 = port_f[4:0];
+    assign _23034 = port_op == _8311;
     assign _23035 = _22867 & _23034;
     assign _23038 = _23035 ? _23037 : _40251;
     assign _23039 = ~ _23038;
@@ -64073,7 +64073,7 @@ module tt_um_generic_account_js_asic (
     assign _22955 = _22954 & _3646;
     assign _22957 = _22955 & _22956;
     assign _22962 = _22957 & _22961;
-    assign _22951 = _11806[11:11];
+    assign _22951 = port_f[11:11];
     assign _22949 = ~ _22948;
     assign _22881 = _22870 & _22880;
     assign _22950 = _22881 & _22949;
@@ -64091,8 +64091,8 @@ module tt_um_generic_account_js_asic (
             _23044 <= _23041;
     end
     assign _2708 = _23044;
-    assign _23215 = _11806[4:0];
-    assign _23212 = _11342 == _8311;
+    assign _23215 = port_f[4:0];
+    assign _23212 = port_op == _8311;
     assign _23213 = _23045 & _23212;
     assign _23216 = _23213 ? _23215 : _40251;
     assign _23217 = ~ _23216;
@@ -64111,7 +64111,7 @@ module tt_um_generic_account_js_asic (
     assign _23133 = _23132 & _5513;
     assign _23135 = _23133 & _23134;
     assign _23140 = _23135 & _23139;
-    assign _23129 = _11806[11:11];
+    assign _23129 = port_f[11:11];
     assign _23127 = ~ _23126;
     assign _23059 = _23048 & _23058;
     assign _23128 = _23059 & _23127;
@@ -64129,15 +64129,15 @@ module tt_um_generic_account_js_asic (
             _23222 <= _23219;
     end
     assign _2709 = _23222;
-    assign _23942 = _11806[4:0];
-    assign _23939 = _11342 == _8311;
+    assign _23942 = port_f[4:0];
+    assign _23939 = port_op == _8311;
     assign _23940 = _23365 & _23939;
     assign _23943 = _23940 ? _23942 : _40251;
     assign _23944 = ~ _23943;
     assign _23945 = _2804 & _23944;
     assign _23935 = ~ _2752;
     assign _23936 = _23517 & _23935;
-    assign _23932 = _11806[11:11];
+    assign _23932 = port_f[11:11];
     assign _23641 = ~ _2778;
     assign _23638 = _2784 & _2747;
     assign _23639 = _23638 & _2774;
@@ -64194,9 +64194,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_23395),
           .Q(_23397) );
     assign _2711 = _23397;
-    assign _23405 = _11806[8:2];
+    assign _23405 = port_f[8:2];
     assign _23407 = _23405 == _11812;
-    assign _23401 = _11806[1:0];
+    assign _23401 = port_f[1:0];
     assign _23403 = _23401 == _8311;
     assign _23404 = _23400 & _23403;
     assign _23408 = _23404 & _23407;
@@ -64353,7 +64353,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_23395),
           .Q(_23460) );
     assign _2728 = _23460;
-    assign _23461 = _11806[1:0];
+    assign _23461 = port_f[1:0];
     assign _23463 = _23461 == _6113;
     assign _23464 = _23400 & _23463;
     sg13cmos5l_dllrq_1
@@ -64507,7 +64507,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_23395),
           .Q(_23504) );
     assign _2742 = _23504;
-    assign _23505 = _11806[1:0];
+    assign _23505 = port_f[1:0];
     assign _23507 = _23505 == _6108;
     assign _23508 = _23400 & _23507;
     sg13cmos5l_dllrq_1
@@ -64816,7 +64816,7 @@ module tt_um_generic_account_js_asic (
     assign _23296 = _23245[14:14];
     assign _23618 = _23296 & _23269;
     assign _23670 = _23618 ? time_base : _23669;
-    assign _23671 = _23647 ? _11621 : _23670;
+    assign _23671 = _23647 ? port_wd : _23670;
     always @(posedge _2764 or posedge reset) begin
         if (reset)
             _23674 <= _11643;
@@ -64874,9 +64874,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_23395),
           .Q(_23684) );
     assign _2768 = _23684;
-    assign _23689 = _11806[8:2];
+    assign _23689 = port_f[8:2];
     assign _23691 = _23689 == _40333;
-    assign _23685 = _11806[1:0];
+    assign _23685 = port_f[1:0];
     assign _23687 = _23685 == _8311;
     assign _23688 = _23400 & _23687;
     assign _23692 = _23688 & _23691;
@@ -65056,8 +65056,8 @@ module tt_um_generic_account_js_asic (
     assign _23829 = _11118[2:2];
     assign _23828 = _11118[1:1];
     assign _23827 = _11118[0:0];
-    assign _23825 = _11621[6:6];
-    assign _23824 = _11621[7:7];
+    assign _23825 = port_wd[6:6];
+    assign _23824 = port_wd[7:7];
     assign _23826 = { _23824,
                       _23825 };
     always @* begin
@@ -65072,11 +65072,11 @@ module tt_um_generic_account_js_asic (
             _23831 <= _23830;
         endcase
     end
-    assign _23822 = _11621[4:4];
-    assign _23821 = _11621[5:5];
+    assign _23822 = port_wd[4:4];
+    assign _23821 = port_wd[5:5];
     assign _23823 = _23821 | _23822;
     assign _23832 = _23823 ? _23831 : pin_s15;
-    assign _23817 = _11806[1:0];
+    assign _23817 = port_f[1:0];
     assign _23819 = _23817 == _40144;
     assign _23820 = _23400 & _23819;
     assign _23833 = _23820 ? _23832 : _23261;
@@ -65206,9 +65206,9 @@ module tt_um_generic_account_js_asic (
           .Q(_23872) );
     assign _2797 = _23872;
     assign _23395 = ~ reset;
-    assign _23873 = _11806[1:0];
+    assign _23873 = port_f[1:0];
     assign _23875 = _23873 == _40144;
-    assign _23399 = _11342 == _6108;
+    assign _23399 = port_op == _6108;
     assign _23400 = _23365 & _23399;
     assign _23876 = _23400 & _23875;
     sg13cmos5l_dllrq_1
@@ -65306,7 +65306,7 @@ module tt_um_generic_account_js_asic (
     assign _23645 = _23634 & _23644;
     assign _23647 = _23645 & _23646;
     assign _23926 = _23647 ? vdd : _23925;
-    assign _23367 = _11342 == _6113;
+    assign _23367 = port_op == _6113;
     assign _23368 = _23365 & _23367;
     assign _23927 = _23368 ? gnd : _23926;
     always @(posedge _5718 or posedge reset) begin
@@ -65319,8 +65319,8 @@ module tt_um_generic_account_js_asic (
     assign _23635 = ~ _2803;
     assign _23637 = _23635 & _23636;
     assign _23644 = _23637 & _23643;
-    assign _23633 = _11342 == _40144;
-    assign _23365 = _11325[15:15];
+    assign _23633 = port_op == _40144;
+    assign _23365 = port_wr[15:15];
     assign _23634 = _23365 & _23633;
     assign _23931 = _23634 & _23644;
     assign _23933 = _23931 & _23932;
@@ -65336,15 +65336,15 @@ module tt_um_generic_account_js_asic (
             _23949 <= _23946;
     end
     assign _2804 = _23949;
-    assign _24669 = _11806[4:0];
-    assign _24666 = _11342 == _8311;
+    assign _24669 = port_f[4:0];
+    assign _24666 = port_op == _8311;
     assign _24667 = _24092 & _24666;
     assign _24670 = _24667 ? _24669 : _40251;
     assign _24671 = ~ _24670;
     assign _24672 = _2899 & _24671;
     assign _24662 = ~ _2847;
     assign _24663 = _24244 & _24662;
-    assign _24659 = _11806[11:11];
+    assign _24659 = port_f[11:11];
     assign _24368 = ~ _2873;
     assign _24365 = _2879 & _2842;
     assign _24366 = _24365 & _2869;
@@ -65401,9 +65401,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_24122),
           .Q(_24124) );
     assign _2806 = _24124;
-    assign _24132 = _11806[8:2];
+    assign _24132 = port_f[8:2];
     assign _24134 = _24132 == _11812;
-    assign _24128 = _11806[1:0];
+    assign _24128 = port_f[1:0];
     assign _24130 = _24128 == _8311;
     assign _24131 = _24127 & _24130;
     assign _24135 = _24131 & _24134;
@@ -65560,7 +65560,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_24122),
           .Q(_24187) );
     assign _2823 = _24187;
-    assign _24188 = _11806[1:0];
+    assign _24188 = port_f[1:0];
     assign _24190 = _24188 == _6113;
     assign _24191 = _24127 & _24190;
     sg13cmos5l_dllrq_1
@@ -65714,7 +65714,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_24122),
           .Q(_24231) );
     assign _2837 = _24231;
-    assign _24232 = _11806[1:0];
+    assign _24232 = port_f[1:0];
     assign _24234 = _24232 == _6108;
     assign _24235 = _24127 & _24234;
     sg13cmos5l_dllrq_1
@@ -66023,7 +66023,7 @@ module tt_um_generic_account_js_asic (
     assign _24023 = _23972[14:14];
     assign _24345 = _24023 & _23996;
     assign _24397 = _24345 ? time_base : _24396;
-    assign _24398 = _24374 ? _11621 : _24397;
+    assign _24398 = _24374 ? port_wd : _24397;
     always @(posedge _2859 or posedge reset) begin
         if (reset)
             _24401 <= _11643;
@@ -66081,9 +66081,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_24122),
           .Q(_24411) );
     assign _2863 = _24411;
-    assign _24416 = _11806[8:2];
+    assign _24416 = port_f[8:2];
     assign _24418 = _24416 == _40333;
-    assign _24412 = _11806[1:0];
+    assign _24412 = port_f[1:0];
     assign _24414 = _24412 == _8311;
     assign _24415 = _24127 & _24414;
     assign _24419 = _24415 & _24418;
@@ -66263,8 +66263,8 @@ module tt_um_generic_account_js_asic (
     assign _24556 = _11118[2:2];
     assign _24555 = _11118[1:1];
     assign _24554 = _11118[0:0];
-    assign _24552 = _11621[6:6];
-    assign _24551 = _11621[7:7];
+    assign _24552 = port_wd[6:6];
+    assign _24551 = port_wd[7:7];
     assign _24553 = { _24551,
                       _24552 };
     always @* begin
@@ -66279,11 +66279,11 @@ module tt_um_generic_account_js_asic (
             _24558 <= _24557;
         endcase
     end
-    assign _24549 = _11621[4:4];
-    assign _24548 = _11621[5:5];
+    assign _24549 = port_wd[4:4];
+    assign _24548 = port_wd[5:5];
     assign _24550 = _24548 | _24549;
     assign _24559 = _24550 ? _24558 : pin_s16;
-    assign _24544 = _11806[1:0];
+    assign _24544 = port_f[1:0];
     assign _24546 = _24544 == _40144;
     assign _24547 = _24127 & _24546;
     assign _24560 = _24547 ? _24559 : _23988;
@@ -66413,9 +66413,9 @@ module tt_um_generic_account_js_asic (
           .Q(_24599) );
     assign _2892 = _24599;
     assign _24122 = ~ reset;
-    assign _24600 = _11806[1:0];
+    assign _24600 = port_f[1:0];
     assign _24602 = _24600 == _40144;
-    assign _24126 = _11342 == _6108;
+    assign _24126 = port_op == _6108;
     assign _24127 = _24092 & _24126;
     assign _24603 = _24127 & _24602;
     sg13cmos5l_dllrq_1
@@ -66513,7 +66513,7 @@ module tt_um_generic_account_js_asic (
     assign _24372 = _24361 & _24371;
     assign _24374 = _24372 & _24373;
     assign _24653 = _24374 ? vdd : _24652;
-    assign _24094 = _11342 == _6113;
+    assign _24094 = port_op == _6113;
     assign _24095 = _24092 & _24094;
     assign _24654 = _24095 ? gnd : _24653;
     always @(posedge _5718 or posedge reset) begin
@@ -66526,8 +66526,8 @@ module tt_um_generic_account_js_asic (
     assign _24362 = ~ _2898;
     assign _24364 = _24362 & _24363;
     assign _24371 = _24364 & _24370;
-    assign _24360 = _11342 == _40144;
-    assign _24092 = _11325[16:16];
+    assign _24360 = port_op == _40144;
+    assign _24092 = port_wr[16:16];
     assign _24361 = _24092 & _24360;
     assign _24658 = _24361 & _24371;
     assign _24660 = _24658 & _24659;
@@ -66543,15 +66543,15 @@ module tt_um_generic_account_js_asic (
             _24676 <= _24673;
     end
     assign _2899 = _24676;
-    assign _25396 = _11806[4:0];
-    assign _25393 = _11342 == _8311;
+    assign _25396 = port_f[4:0];
+    assign _25393 = port_op == _8311;
     assign _25394 = _24819 & _25393;
     assign _25397 = _25394 ? _25396 : _40251;
     assign _25398 = ~ _25397;
     assign _25399 = _2994 & _25398;
     assign _25389 = ~ _2942;
     assign _25390 = _24971 & _25389;
-    assign _25386 = _11806[11:11];
+    assign _25386 = port_f[11:11];
     assign _25095 = ~ _2968;
     assign _25092 = _2974 & _2937;
     assign _25093 = _25092 & _2964;
@@ -66608,9 +66608,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_24849),
           .Q(_24851) );
     assign _2901 = _24851;
-    assign _24859 = _11806[8:2];
+    assign _24859 = port_f[8:2];
     assign _24861 = _24859 == _11812;
-    assign _24855 = _11806[1:0];
+    assign _24855 = port_f[1:0];
     assign _24857 = _24855 == _8311;
     assign _24858 = _24854 & _24857;
     assign _24862 = _24858 & _24861;
@@ -66767,7 +66767,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_24849),
           .Q(_24914) );
     assign _2918 = _24914;
-    assign _24915 = _11806[1:0];
+    assign _24915 = port_f[1:0];
     assign _24917 = _24915 == _6113;
     assign _24918 = _24854 & _24917;
     sg13cmos5l_dllrq_1
@@ -66921,7 +66921,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_24849),
           .Q(_24958) );
     assign _2932 = _24958;
-    assign _24959 = _11806[1:0];
+    assign _24959 = port_f[1:0];
     assign _24961 = _24959 == _6108;
     assign _24962 = _24854 & _24961;
     sg13cmos5l_dllrq_1
@@ -67230,7 +67230,7 @@ module tt_um_generic_account_js_asic (
     assign _24750 = _24699[14:14];
     assign _25072 = _24750 & _24723;
     assign _25124 = _25072 ? time_base : _25123;
-    assign _25125 = _25101 ? _11621 : _25124;
+    assign _25125 = _25101 ? port_wd : _25124;
     always @(posedge _2954 or posedge reset) begin
         if (reset)
             _25128 <= _11643;
@@ -67288,9 +67288,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_24849),
           .Q(_25138) );
     assign _2958 = _25138;
-    assign _25143 = _11806[8:2];
+    assign _25143 = port_f[8:2];
     assign _25145 = _25143 == _40333;
-    assign _25139 = _11806[1:0];
+    assign _25139 = port_f[1:0];
     assign _25141 = _25139 == _8311;
     assign _25142 = _24854 & _25141;
     assign _25146 = _25142 & _25145;
@@ -67470,8 +67470,8 @@ module tt_um_generic_account_js_asic (
     assign _25283 = _11118[2:2];
     assign _25282 = _11118[1:1];
     assign _25281 = _11118[0:0];
-    assign _25279 = _11621[6:6];
-    assign _25278 = _11621[7:7];
+    assign _25279 = port_wd[6:6];
+    assign _25278 = port_wd[7:7];
     assign _25280 = { _25278,
                       _25279 };
     always @* begin
@@ -67486,11 +67486,11 @@ module tt_um_generic_account_js_asic (
             _25285 <= _25284;
         endcase
     end
-    assign _25276 = _11621[4:4];
-    assign _25275 = _11621[5:5];
+    assign _25276 = port_wd[4:4];
+    assign _25275 = port_wd[5:5];
     assign _25277 = _25275 | _25276;
     assign _25286 = _25277 ? _25285 : pin_s17;
-    assign _25271 = _11806[1:0];
+    assign _25271 = port_f[1:0];
     assign _25273 = _25271 == _40144;
     assign _25274 = _24854 & _25273;
     assign _25287 = _25274 ? _25286 : _24715;
@@ -67620,9 +67620,9 @@ module tt_um_generic_account_js_asic (
           .Q(_25326) );
     assign _2987 = _25326;
     assign _24849 = ~ reset;
-    assign _25327 = _11806[1:0];
+    assign _25327 = port_f[1:0];
     assign _25329 = _25327 == _40144;
-    assign _24853 = _11342 == _6108;
+    assign _24853 = port_op == _6108;
     assign _24854 = _24819 & _24853;
     assign _25330 = _24854 & _25329;
     sg13cmos5l_dllrq_1
@@ -67720,7 +67720,7 @@ module tt_um_generic_account_js_asic (
     assign _25099 = _25088 & _25098;
     assign _25101 = _25099 & _25100;
     assign _25380 = _25101 ? vdd : _25379;
-    assign _24821 = _11342 == _6113;
+    assign _24821 = port_op == _6113;
     assign _24822 = _24819 & _24821;
     assign _25381 = _24822 ? gnd : _25380;
     always @(posedge _5718 or posedge reset) begin
@@ -67733,8 +67733,8 @@ module tt_um_generic_account_js_asic (
     assign _25089 = ~ _2993;
     assign _25091 = _25089 & _25090;
     assign _25098 = _25091 & _25097;
-    assign _25087 = _11342 == _40144;
-    assign _24819 = _11325[17:17];
+    assign _25087 = port_op == _40144;
+    assign _24819 = port_wr[17:17];
     assign _25088 = _24819 & _25087;
     assign _25385 = _25088 & _25098;
     assign _25387 = _25385 & _25386;
@@ -67750,15 +67750,15 @@ module tt_um_generic_account_js_asic (
             _25403 <= _25400;
     end
     assign _2994 = _25403;
-    assign _38971 = _11806[4:0];
-    assign _38968 = _11342 == _8311;
+    assign _38971 = port_f[4:0];
+    assign _38968 = port_op == _8311;
     assign _38969 = _25546 & _38968;
     assign _38972 = _38969 ? _38971 : _40251;
     assign _38973 = ~ _38972;
     assign _38974 = _5577 & _38973;
     assign _38964 = ~ _3037;
     assign _38965 = _25698 & _38964;
-    assign _38961 = _11806[11:11];
+    assign _38961 = port_f[11:11];
     assign _25822 = ~ _3063;
     assign _25819 = _3069 & _3032;
     assign _25820 = _25819 & _3059;
@@ -67815,9 +67815,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_25576),
           .Q(_25578) );
     assign _2996 = _25578;
-    assign _25586 = _11806[8:2];
+    assign _25586 = port_f[8:2];
     assign _25588 = _25586 == _11812;
-    assign _25582 = _11806[1:0];
+    assign _25582 = port_f[1:0];
     assign _25584 = _25582 == _8311;
     assign _25585 = _25581 & _25584;
     assign _25589 = _25585 & _25588;
@@ -67974,7 +67974,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_25576),
           .Q(_25641) );
     assign _3013 = _25641;
-    assign _25642 = _11806[1:0];
+    assign _25642 = port_f[1:0];
     assign _25644 = _25642 == _6113;
     assign _25645 = _25581 & _25644;
     sg13cmos5l_dllrq_1
@@ -68128,7 +68128,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_25576),
           .Q(_25685) );
     assign _3027 = _25685;
-    assign _25686 = _11806[1:0];
+    assign _25686 = port_f[1:0];
     assign _25688 = _25686 == _6108;
     assign _25689 = _25581 & _25688;
     sg13cmos5l_dllrq_1
@@ -68437,7 +68437,7 @@ module tt_um_generic_account_js_asic (
     assign _25477 = _25426[14:14];
     assign _25799 = _25477 & _25450;
     assign _25851 = _25799 ? time_base : _25850;
-    assign _25852 = _25828 ? _11621 : _25851;
+    assign _25852 = _25828 ? port_wd : _25851;
     always @(posedge _3049 or posedge reset) begin
         if (reset)
             _25855 <= _11643;
@@ -68495,9 +68495,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_25576),
           .Q(_25865) );
     assign _3053 = _25865;
-    assign _25870 = _11806[8:2];
+    assign _25870 = port_f[8:2];
     assign _25872 = _25870 == _40333;
-    assign _25866 = _11806[1:0];
+    assign _25866 = port_f[1:0];
     assign _25868 = _25866 == _8311;
     assign _25869 = _25581 & _25868;
     assign _25873 = _25869 & _25872;
@@ -68677,8 +68677,8 @@ module tt_um_generic_account_js_asic (
     assign _26010 = _11118[2:2];
     assign _26009 = _11118[1:1];
     assign _26008 = _11118[0:0];
-    assign _26006 = _11621[6:6];
-    assign _26005 = _11621[7:7];
+    assign _26006 = port_wd[6:6];
+    assign _26005 = port_wd[7:7];
     assign _26007 = { _26005,
                       _26006 };
     always @* begin
@@ -68693,11 +68693,11 @@ module tt_um_generic_account_js_asic (
             _26012 <= _26011;
         endcase
     end
-    assign _26003 = _11621[4:4];
-    assign _26002 = _11621[5:5];
+    assign _26003 = port_wd[4:4];
+    assign _26002 = port_wd[5:5];
     assign _26004 = _26002 | _26003;
     assign _26013 = _26004 ? _26012 : pin_s18;
-    assign _25998 = _11806[1:0];
+    assign _25998 = port_f[1:0];
     assign _26000 = _25998 == _40144;
     assign _26001 = _25581 & _26000;
     assign _26014 = _26001 ? _26013 : _25442;
@@ -75012,9 +75012,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_27635),
           .Q(_27637) );
     assign _3460 = _27637;
-    assign _27645 = _11806[8:2];
+    assign _27645 = port_f[8:2];
     assign _27647 = _27645 == _11812;
-    assign _27641 = _11806[1:0];
+    assign _27641 = port_f[1:0];
     assign _27643 = _27641 == _8311;
     assign _27644 = _27640 & _27643;
     assign _27648 = _27644 & _27647;
@@ -75171,7 +75171,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_27635),
           .Q(_27700) );
     assign _3477 = _27700;
-    assign _27701 = _11806[1:0];
+    assign _27701 = port_f[1:0];
     assign _27703 = _27701 == _6113;
     assign _27704 = _27640 & _27703;
     sg13cmos5l_dllrq_1
@@ -75333,7 +75333,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_27635),
           .Q(_27750) );
     assign _3492 = _27750;
-    assign _27751 = _11806[1:0];
+    assign _27751 = port_f[1:0];
     assign _27753 = _27751 == _6108;
     assign _27754 = _27640 & _27753;
     sg13cmos5l_dllrq_1
@@ -75427,8 +75427,8 @@ module tt_um_generic_account_js_asic (
     assign _27774 = _11118[2:2];
     assign _27773 = _11118[1:1];
     assign _27772 = _11118[0:0];
-    assign _27770 = _11621[6:6];
-    assign _27769 = _11621[7:7];
+    assign _27770 = port_wd[6:6];
+    assign _27769 = port_wd[7:7];
     assign _27771 = { _27769,
                       _27770 };
     always @* begin
@@ -75443,11 +75443,11 @@ module tt_um_generic_account_js_asic (
             _27776 <= _27775;
         endcase
     end
-    assign _27767 = _11621[4:4];
-    assign _27766 = _11621[5:5];
+    assign _27767 = port_wd[4:4];
+    assign _27766 = port_wd[5:5];
     assign _27768 = _27766 | _27767;
     assign _27777 = _27768 ? _27776 : pin_s8;
-    assign _27762 = _11806[1:0];
+    assign _27762 = port_f[1:0];
     assign _27764 = _27762 == _40144;
     assign _27765 = _27640 & _27764;
     assign _27778 = _27765 ? _27777 : _22027;
@@ -75563,9 +75563,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_27857),
           .Q(_27859) );
     assign _3499 = _27859;
-    assign _27867 = _11806[8:2];
+    assign _27867 = port_f[8:2];
     assign _27869 = _27867 == _11812;
-    assign _27863 = _11806[1:0];
+    assign _27863 = port_f[1:0];
     assign _27865 = _27863 == _8311;
     assign _27866 = _27862 & _27865;
     assign _27870 = _27866 & _27869;
@@ -75722,7 +75722,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_27857),
           .Q(_27922) );
     assign _3516 = _27922;
-    assign _27923 = _11806[1:0];
+    assign _27923 = port_f[1:0];
     assign _27925 = _27923 == _6113;
     assign _27926 = _27862 & _27925;
     sg13cmos5l_dllrq_1
@@ -75884,7 +75884,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_27857),
           .Q(_27972) );
     assign _3531 = _27972;
-    assign _27973 = _11806[1:0];
+    assign _27973 = port_f[1:0];
     assign _27975 = _27973 == _6108;
     assign _27976 = _27862 & _27975;
     sg13cmos5l_dllrq_1
@@ -75978,8 +75978,8 @@ module tt_um_generic_account_js_asic (
     assign _27996 = _11118[2:2];
     assign _27995 = _11118[1:1];
     assign _27994 = _11118[0:0];
-    assign _27992 = _11621[6:6];
-    assign _27991 = _11621[7:7];
+    assign _27992 = port_wd[6:6];
+    assign _27991 = port_wd[7:7];
     assign _27993 = { _27991,
                       _27992 };
     always @* begin
@@ -75994,11 +75994,11 @@ module tt_um_generic_account_js_asic (
             _27998 <= _27997;
         endcase
     end
-    assign _27989 = _11621[4:4];
-    assign _27988 = _11621[5:5];
+    assign _27989 = port_wd[4:4];
+    assign _27988 = port_wd[5:5];
     assign _27990 = _27988 | _27989;
     assign _27999 = _27990 ? _27998 : pin_s9;
-    assign _27984 = _11806[1:0];
+    assign _27984 = port_f[1:0];
     assign _27986 = _27984 == _40144;
     assign _27987 = _27862 & _27986;
     assign _28000 = _27987 ? _27999 : _22205;
@@ -76116,9 +76116,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_28079),
           .Q(_28081) );
     assign _3538 = _28081;
-    assign _28089 = _11806[8:2];
+    assign _28089 = port_f[8:2];
     assign _28091 = _28089 == _11812;
-    assign _28085 = _11806[1:0];
+    assign _28085 = port_f[1:0];
     assign _28087 = _28085 == _8311;
     assign _28088 = _28084 & _28087;
     assign _28092 = _28088 & _28091;
@@ -76275,7 +76275,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_28079),
           .Q(_28144) );
     assign _3555 = _28144;
-    assign _28145 = _11806[1:0];
+    assign _28145 = port_f[1:0];
     assign _28147 = _28145 == _6113;
     assign _28148 = _28084 & _28147;
     sg13cmos5l_dllrq_1
@@ -76437,7 +76437,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_28079),
           .Q(_28194) );
     assign _3570 = _28194;
-    assign _28195 = _11806[1:0];
+    assign _28195 = port_f[1:0];
     assign _28197 = _28195 == _6108;
     assign _28198 = _28084 & _28197;
     sg13cmos5l_dllrq_1
@@ -76531,8 +76531,8 @@ module tt_um_generic_account_js_asic (
     assign _28218 = _11118[2:2];
     assign _28217 = _11118[1:1];
     assign _28216 = _11118[0:0];
-    assign _28214 = _11621[6:6];
-    assign _28213 = _11621[7:7];
+    assign _28214 = port_wd[6:6];
+    assign _28213 = port_wd[7:7];
     assign _28215 = { _28213,
                       _28214 };
     always @* begin
@@ -76547,11 +76547,11 @@ module tt_um_generic_account_js_asic (
             _28220 <= _28219;
         endcase
     end
-    assign _28211 = _11621[4:4];
-    assign _28210 = _11621[5:5];
+    assign _28211 = port_wd[4:4];
+    assign _28210 = port_wd[5:5];
     assign _28212 = _28210 | _28211;
     assign _28221 = _28212 ? _28220 : pin_s10;
-    assign _28206 = _11806[1:0];
+    assign _28206 = port_f[1:0];
     assign _28208 = _28206 == _40144;
     assign _28209 = _28084 & _28208;
     assign _28222 = _28209 ? _28221 : _22383;
@@ -76618,9 +76618,9 @@ module tt_um_generic_account_js_asic (
           .Q(_28301) );
     assign _3578 = _28301;
     assign _28310 = 7'b0000001;
-    assign _28309 = _11806[8:2];
+    assign _28309 = port_f[8:2];
     assign _28311 = _28309 == _28310;
-    assign _28305 = _11806[1:0];
+    assign _28305 = port_f[1:0];
     assign _28307 = _28305 == _8311;
     assign _28308 = _28304 & _28307;
     assign _28312 = _28308 & _28311;
@@ -76731,9 +76731,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_28390),
           .Q(_28392) );
     assign _3583 = _28392;
-    assign _28400 = _11806[8:2];
+    assign _28400 = port_f[8:2];
     assign _28402 = _28400 == _11812;
-    assign _28396 = _11806[1:0];
+    assign _28396 = port_f[1:0];
     assign _28398 = _28396 == _8311;
     assign _28399 = _28395 & _28398;
     assign _28403 = _28399 & _28402;
@@ -76890,7 +76890,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_28390),
           .Q(_28455) );
     assign _3600 = _28455;
-    assign _28456 = _11806[1:0];
+    assign _28456 = port_f[1:0];
     assign _28458 = _28456 == _6113;
     assign _28459 = _28395 & _28458;
     sg13cmos5l_dllrq_1
@@ -77052,7 +77052,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_28390),
           .Q(_28505) );
     assign _3615 = _28505;
-    assign _28506 = _11806[1:0];
+    assign _28506 = port_f[1:0];
     assign _28508 = _28506 == _6108;
     assign _28509 = _28395 & _28508;
     sg13cmos5l_dllrq_1
@@ -77146,8 +77146,8 @@ module tt_um_generic_account_js_asic (
     assign _28529 = _11118[2:2];
     assign _28528 = _11118[1:1];
     assign _28527 = _11118[0:0];
-    assign _28525 = _11621[6:6];
-    assign _28524 = _11621[7:7];
+    assign _28525 = port_wd[6:6];
+    assign _28524 = port_wd[7:7];
     assign _28526 = { _28524,
                       _28525 };
     always @* begin
@@ -77162,11 +77162,11 @@ module tt_um_generic_account_js_asic (
             _28531 <= _28530;
         endcase
     end
-    assign _28522 = _11621[4:4];
-    assign _28521 = _11621[5:5];
+    assign _28522 = port_wd[4:4];
+    assign _28521 = port_wd[5:5];
     assign _28523 = _28521 | _28522;
     assign _28532 = _28523 ? _28531 : pin_s13;
-    assign _28517 = _11806[1:0];
+    assign _28517 = port_f[1:0];
     assign _28519 = _28517 == _40144;
     assign _28520 = _28395 & _28519;
     assign _28533 = _28520 ? _28532 : _22917;
@@ -77229,7 +77229,7 @@ module tt_um_generic_account_js_asic (
           .B(_3622),
           .X(_28553) );
     assign _3623 = _28553;
-    assign _28559 = _28546 ? _11621 : _28558;
+    assign _28559 = _28546 ? port_wd : _28558;
     always @(posedge _3623 or posedge reset) begin
         if (reset)
             _28562 <= _11643;
@@ -77443,9 +77443,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_28390),
           .Q(_28635) );
     assign _3642 = _28635;
-    assign _28640 = _11806[8:2];
+    assign _28640 = port_f[8:2];
     assign _28642 = _28640 == _40333;
-    assign _28636 = _11806[1:0];
+    assign _28636 = port_f[1:0];
     assign _28638 = _28636 == _8311;
     assign _28639 = _28395 & _28638;
     assign _28643 = _28639 & _28642;
@@ -77707,7 +77707,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_28390),
           .Q(_28748) );
     assign _3669 = _28748;
-    assign _28749 = _11806[1:0];
+    assign _28749 = port_f[1:0];
     assign _28751 = _28749 == _40144;
     assign _28752 = _28395 & _28751;
     sg13cmos5l_dllrq_1
@@ -77767,7 +77767,7 @@ module tt_um_generic_account_js_asic (
     assign _22871 = ~ _3674;
     assign _22873 = _22871 & _22872;
     assign _22880 = _22873 & _22879;
-    assign _22869 = _11342 == _40144;
+    assign _22869 = port_op == _40144;
     assign _22870 = _22867 & _22869;
     assign _28542 = _22870 & _22880;
     assign _28544 = _28542 & _28543;
@@ -77835,7 +77835,7 @@ module tt_um_generic_account_js_asic (
     assign _23025 = _23014 | _23024;
     assign _23027 = _23025 & _23026;
     assign _28652 = _23027 & _28651;
-    assign _28359 = _11342 == _6113;
+    assign _28359 = port_op == _6113;
     assign _28360 = _22867 & _28359;
     assign _28653 = _28360 | _28652;
     assign _28825 = _28653 | _28323;
@@ -77875,12 +77875,12 @@ module tt_um_generic_account_js_asic (
           .Q(_28857) );
     assign _3681 = _28857;
     assign _28390 = ~ reset;
-    assign _28862 = _11806[8:2];
+    assign _28862 = port_f[8:2];
     assign _28864 = _28862 == _28310;
-    assign _28858 = _11806[1:0];
+    assign _28858 = port_f[1:0];
     assign _28860 = _28858 == _8311;
-    assign _28394 = _11342 == _6108;
-    assign _22867 = _11325[13:13];
+    assign _28394 = port_op == _6108;
+    assign _22867 = port_wr[13:13];
     assign _28395 = _22867 & _28394;
     assign _28861 = _28395 & _28860;
     assign _28865 = _28861 & _28864;
@@ -77991,9 +77991,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_28943),
           .Q(_28945) );
     assign _3686 = _28945;
-    assign _28953 = _11806[8:2];
+    assign _28953 = port_f[8:2];
     assign _28955 = _28953 == _11812;
-    assign _28949 = _11806[1:0];
+    assign _28949 = port_f[1:0];
     assign _28951 = _28949 == _8311;
     assign _28952 = _28948 & _28951;
     assign _28956 = _28952 & _28955;
@@ -78150,7 +78150,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_28943),
           .Q(_29008) );
     assign _3703 = _29008;
-    assign _29009 = _11806[1:0];
+    assign _29009 = port_f[1:0];
     assign _29011 = _29009 == _6113;
     assign _29012 = _28948 & _29011;
     sg13cmos5l_dllrq_1
@@ -78312,7 +78312,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_28943),
           .Q(_29058) );
     assign _3718 = _29058;
-    assign _29059 = _11806[1:0];
+    assign _29059 = port_f[1:0];
     assign _29061 = _29059 == _6108;
     assign _29062 = _28948 & _29061;
     sg13cmos5l_dllrq_1
@@ -78406,8 +78406,8 @@ module tt_um_generic_account_js_asic (
     assign _29082 = _11118[2:2];
     assign _29081 = _11118[1:1];
     assign _29080 = _11118[0:0];
-    assign _29078 = _11621[6:6];
-    assign _29077 = _11621[7:7];
+    assign _29078 = port_wd[6:6];
+    assign _29077 = port_wd[7:7];
     assign _29079 = { _29077,
                       _29078 };
     always @* begin
@@ -78422,11 +78422,11 @@ module tt_um_generic_account_js_asic (
             _29084 <= _29083;
         endcase
     end
-    assign _29075 = _11621[4:4];
-    assign _29074 = _11621[5:5];
+    assign _29075 = port_wd[4:4];
+    assign _29074 = port_wd[5:5];
     assign _29076 = _29074 | _29075;
     assign _29085 = _29076 ? _29084 : pin_s12;
-    assign _29070 = _11806[1:0];
+    assign _29070 = port_f[1:0];
     assign _29072 = _29070 == _40144;
     assign _29073 = _28948 & _29072;
     assign _29086 = _29073 ? _29085 : _22739;
@@ -78489,7 +78489,7 @@ module tt_um_generic_account_js_asic (
           .B(_3725),
           .X(_29106) );
     assign _3726 = _29106;
-    assign _29112 = _29099 ? _11621 : _29111;
+    assign _29112 = _29099 ? port_wd : _29111;
     always @(posedge _3726 or posedge reset) begin
         if (reset)
             _29115 <= _11643;
@@ -78703,9 +78703,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_28943),
           .Q(_29188) );
     assign _3745 = _29188;
-    assign _29193 = _11806[8:2];
+    assign _29193 = port_f[8:2];
     assign _29195 = _29193 == _40333;
-    assign _29189 = _11806[1:0];
+    assign _29189 = port_f[1:0];
     assign _29191 = _29189 == _8311;
     assign _29192 = _28948 & _29191;
     assign _29196 = _29192 & _29195;
@@ -78967,7 +78967,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_28943),
           .Q(_29301) );
     assign _3772 = _29301;
-    assign _29302 = _11806[1:0];
+    assign _29302 = port_f[1:0];
     assign _29304 = _29302 == _40144;
     assign _29305 = _28948 & _29304;
     sg13cmos5l_dllrq_1
@@ -79027,7 +79027,7 @@ module tt_um_generic_account_js_asic (
     assign _22693 = ~ _3777;
     assign _22695 = _22693 & _22694;
     assign _22702 = _22695 & _22701;
-    assign _22691 = _11342 == _40144;
+    assign _22691 = port_op == _40144;
     assign _22692 = _22689 & _22691;
     assign _29095 = _22692 & _22702;
     assign _29097 = _29095 & _29096;
@@ -79095,7 +79095,7 @@ module tt_um_generic_account_js_asic (
     assign _22847 = _22836 | _22846;
     assign _22849 = _22847 & _22848;
     assign _29205 = _22849 & _29204;
-    assign _28912 = _11342 == _6113;
+    assign _28912 = port_op == _6113;
     assign _28913 = _22689 & _28912;
     assign _29206 = _28913 | _29205;
     assign _29378 = _29206 | _28876;
@@ -79135,12 +79135,12 @@ module tt_um_generic_account_js_asic (
           .Q(_29410) );
     assign _3784 = _29410;
     assign _28943 = ~ reset;
-    assign _29415 = _11806[8:2];
+    assign _29415 = port_f[8:2];
     assign _29417 = _29415 == _28310;
-    assign _29411 = _11806[1:0];
+    assign _29411 = port_f[1:0];
     assign _29413 = _29411 == _8311;
-    assign _28947 = _11342 == _6108;
-    assign _22689 = _11325[12:12];
+    assign _28947 = port_op == _6108;
+    assign _22689 = port_wr[12:12];
     assign _28948 = _22689 & _28947;
     assign _29414 = _28948 & _29413;
     assign _29418 = _29414 & _29417;
@@ -79251,9 +79251,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_29496),
           .Q(_29498) );
     assign _3789 = _29498;
-    assign _29506 = _11806[8:2];
+    assign _29506 = port_f[8:2];
     assign _29508 = _29506 == _11812;
-    assign _29502 = _11806[1:0];
+    assign _29502 = port_f[1:0];
     assign _29504 = _29502 == _8311;
     assign _29505 = _29501 & _29504;
     assign _29509 = _29505 & _29508;
@@ -79410,7 +79410,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_29496),
           .Q(_29561) );
     assign _3806 = _29561;
-    assign _29562 = _11806[1:0];
+    assign _29562 = port_f[1:0];
     assign _29564 = _29562 == _6113;
     assign _29565 = _29501 & _29564;
     sg13cmos5l_dllrq_1
@@ -79572,7 +79572,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_29496),
           .Q(_29611) );
     assign _3821 = _29611;
-    assign _29612 = _11806[1:0];
+    assign _29612 = port_f[1:0];
     assign _29614 = _29612 == _6108;
     assign _29615 = _29501 & _29614;
     sg13cmos5l_dllrq_1
@@ -79666,8 +79666,8 @@ module tt_um_generic_account_js_asic (
     assign _29635 = _11118[2:2];
     assign _29634 = _11118[1:1];
     assign _29633 = _11118[0:0];
-    assign _29631 = _11621[6:6];
-    assign _29630 = _11621[7:7];
+    assign _29631 = port_wd[6:6];
+    assign _29630 = port_wd[7:7];
     assign _29632 = { _29630,
                       _29631 };
     always @* begin
@@ -79682,11 +79682,11 @@ module tt_um_generic_account_js_asic (
             _29637 <= _29636;
         endcase
     end
-    assign _29628 = _11621[4:4];
-    assign _29627 = _11621[5:5];
+    assign _29628 = port_wd[4:4];
+    assign _29627 = port_wd[5:5];
     assign _29629 = _29627 | _29628;
     assign _29638 = _29629 ? _29637 : pin_s11;
-    assign _29623 = _11806[1:0];
+    assign _29623 = port_f[1:0];
     assign _29625 = _29623 == _40144;
     assign _29626 = _29501 & _29625;
     assign _29639 = _29626 ? _29638 : _22561;
@@ -79749,7 +79749,7 @@ module tt_um_generic_account_js_asic (
           .B(_3828),
           .X(_29659) );
     assign _3829 = _29659;
-    assign _29665 = _29652 ? _11621 : _29664;
+    assign _29665 = _29652 ? port_wd : _29664;
     always @(posedge _3829 or posedge reset) begin
         if (reset)
             _29668 <= _11643;
@@ -79963,9 +79963,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_29496),
           .Q(_29741) );
     assign _3848 = _29741;
-    assign _29746 = _11806[8:2];
+    assign _29746 = port_f[8:2];
     assign _29748 = _29746 == _40333;
-    assign _29742 = _11806[1:0];
+    assign _29742 = port_f[1:0];
     assign _29744 = _29742 == _8311;
     assign _29745 = _29501 & _29744;
     assign _29749 = _29745 & _29748;
@@ -80227,7 +80227,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_29496),
           .Q(_29854) );
     assign _3875 = _29854;
-    assign _29855 = _11806[1:0];
+    assign _29855 = port_f[1:0];
     assign _29857 = _29855 == _40144;
     assign _29858 = _29501 & _29857;
     sg13cmos5l_dllrq_1
@@ -80287,7 +80287,7 @@ module tt_um_generic_account_js_asic (
     assign _22515 = ~ _3880;
     assign _22517 = _22515 & _22516;
     assign _22524 = _22517 & _22523;
-    assign _22513 = _11342 == _40144;
+    assign _22513 = port_op == _40144;
     assign _22514 = _22511 & _22513;
     assign _29648 = _22514 & _22524;
     assign _29650 = _29648 & _29649;
@@ -80355,7 +80355,7 @@ module tt_um_generic_account_js_asic (
     assign _22669 = _22658 | _22668;
     assign _22671 = _22669 & _22670;
     assign _29758 = _22671 & _29757;
-    assign _29465 = _11342 == _6113;
+    assign _29465 = port_op == _6113;
     assign _29466 = _22511 & _29465;
     assign _29759 = _29466 | _29758;
     assign _29931 = _29759 | _29429;
@@ -80395,12 +80395,12 @@ module tt_um_generic_account_js_asic (
           .Q(_29963) );
     assign _3887 = _29963;
     assign _29496 = ~ reset;
-    assign _29968 = _11806[8:2];
+    assign _29968 = port_f[8:2];
     assign _29970 = _29968 == _28310;
-    assign _29964 = _11806[1:0];
+    assign _29964 = port_f[1:0];
     assign _29966 = _29964 == _8311;
-    assign _29500 = _11342 == _6108;
-    assign _22511 = _11325[11:11];
+    assign _29500 = port_op == _6108;
+    assign _22511 = port_wr[11:11];
     assign _29501 = _22511 & _29500;
     assign _29967 = _29501 & _29966;
     assign _29971 = _29967 & _29970;
@@ -80562,7 +80562,7 @@ module tt_um_generic_account_js_asic (
           .B(_3893),
           .X(_29995) );
     assign _3894 = _29995;
-    assign _30001 = _29988 ? _11621 : _30000;
+    assign _30001 = _29988 ? port_wd : _30000;
     always @(posedge _3894 or posedge reset) begin
         if (reset)
             _30004 <= _11643;
@@ -80776,9 +80776,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_28079),
           .Q(_30077) );
     assign _3913 = _30077;
-    assign _30082 = _11806[8:2];
+    assign _30082 = port_f[8:2];
     assign _30084 = _30082 == _40333;
-    assign _30078 = _11806[1:0];
+    assign _30078 = port_f[1:0];
     assign _30080 = _30078 == _8311;
     assign _30081 = _28084 & _30080;
     assign _30085 = _30081 & _30084;
@@ -81040,7 +81040,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_28079),
           .Q(_30190) );
     assign _3940 = _30190;
-    assign _30191 = _11806[1:0];
+    assign _30191 = port_f[1:0];
     assign _30193 = _30191 == _40144;
     assign _30194 = _28084 & _30193;
     sg13cmos5l_dllrq_1
@@ -81100,7 +81100,7 @@ module tt_um_generic_account_js_asic (
     assign _22337 = ~ _3945;
     assign _22339 = _22337 & _22338;
     assign _22346 = _22339 & _22345;
-    assign _22335 = _11342 == _40144;
+    assign _22335 = port_op == _40144;
     assign _22336 = _22333 & _22335;
     assign _29984 = _22336 & _22346;
     assign _29986 = _29984 & _29985;
@@ -81168,7 +81168,7 @@ module tt_um_generic_account_js_asic (
     assign _22491 = _22480 | _22490;
     assign _22493 = _22491 & _22492;
     assign _30094 = _22493 & _30093;
-    assign _28048 = _11342 == _6113;
+    assign _28048 = port_op == _6113;
     assign _28049 = _22333 & _28048;
     assign _30095 = _28049 | _30094;
     assign _30267 = _30095 | _28012;
@@ -81208,12 +81208,12 @@ module tt_um_generic_account_js_asic (
           .Q(_30299) );
     assign _3952 = _30299;
     assign _28079 = ~ reset;
-    assign _30304 = _11806[8:2];
+    assign _30304 = port_f[8:2];
     assign _30306 = _30304 == _28310;
-    assign _30300 = _11806[1:0];
+    assign _30300 = port_f[1:0];
     assign _30302 = _30300 == _8311;
-    assign _28083 = _11342 == _6108;
-    assign _22333 = _11325[10:10];
+    assign _28083 = port_op == _6108;
+    assign _22333 = port_wr[10:10];
     assign _28084 = _22333 & _28083;
     assign _30303 = _28084 & _30302;
     assign _30307 = _30303 & _30306;
@@ -81367,7 +81367,7 @@ module tt_um_generic_account_js_asic (
           .B(_3958),
           .X(_30331) );
     assign _3959 = _30331;
-    assign _30337 = _30324 ? _11621 : _30336;
+    assign _30337 = _30324 ? port_wd : _30336;
     always @(posedge _3959 or posedge reset) begin
         if (reset)
             _30340 <= _11643;
@@ -81581,9 +81581,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_27857),
           .Q(_30413) );
     assign _3978 = _30413;
-    assign _30418 = _11806[8:2];
+    assign _30418 = port_f[8:2];
     assign _30420 = _30418 == _40333;
-    assign _30414 = _11806[1:0];
+    assign _30414 = port_f[1:0];
     assign _30416 = _30414 == _8311;
     assign _30417 = _27862 & _30416;
     assign _30421 = _30417 & _30420;
@@ -81845,7 +81845,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_27857),
           .Q(_30526) );
     assign _4005 = _30526;
-    assign _30527 = _11806[1:0];
+    assign _30527 = port_f[1:0];
     assign _30529 = _30527 == _40144;
     assign _30530 = _27862 & _30529;
     sg13cmos5l_dllrq_1
@@ -81905,7 +81905,7 @@ module tt_um_generic_account_js_asic (
     assign _22159 = ~ _4010;
     assign _22161 = _22159 & _22160;
     assign _22168 = _22161 & _22167;
-    assign _22157 = _11342 == _40144;
+    assign _22157 = port_op == _40144;
     assign _22158 = _22155 & _22157;
     assign _30320 = _22158 & _22168;
     assign _30322 = _30320 & _30321;
@@ -81973,7 +81973,7 @@ module tt_um_generic_account_js_asic (
     assign _22313 = _22302 | _22312;
     assign _22315 = _22313 & _22314;
     assign _30430 = _22315 & _30429;
-    assign _27826 = _11342 == _6113;
+    assign _27826 = port_op == _6113;
     assign _27827 = _22155 & _27826;
     assign _30431 = _27827 | _30430;
     assign _30603 = _30431 | _27790;
@@ -82013,12 +82013,12 @@ module tt_um_generic_account_js_asic (
           .Q(_30635) );
     assign _4017 = _30635;
     assign _27857 = ~ reset;
-    assign _30640 = _11806[8:2];
+    assign _30640 = port_f[8:2];
     assign _30642 = _30640 == _28310;
-    assign _30636 = _11806[1:0];
+    assign _30636 = port_f[1:0];
     assign _30638 = _30636 == _8311;
-    assign _27861 = _11342 == _6108;
-    assign _22155 = _11325[9:9];
+    assign _27861 = port_op == _6108;
+    assign _22155 = port_wr[9:9];
     assign _27862 = _22155 & _27861;
     assign _30639 = _27862 & _30638;
     assign _30643 = _30639 & _30642;
@@ -82170,7 +82170,7 @@ module tt_um_generic_account_js_asic (
           .B(_4023),
           .X(_30667) );
     assign _4024 = _30667;
-    assign _30673 = _30660 ? _11621 : _30672;
+    assign _30673 = _30660 ? port_wd : _30672;
     always @(posedge _4024 or posedge reset) begin
         if (reset)
             _30676 <= _11643;
@@ -82384,9 +82384,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_27635),
           .Q(_30749) );
     assign _4043 = _30749;
-    assign _30754 = _11806[8:2];
+    assign _30754 = port_f[8:2];
     assign _30756 = _30754 == _40333;
-    assign _30750 = _11806[1:0];
+    assign _30750 = port_f[1:0];
     assign _30752 = _30750 == _8311;
     assign _30753 = _27640 & _30752;
     assign _30757 = _30753 & _30756;
@@ -82648,7 +82648,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_27635),
           .Q(_30862) );
     assign _4070 = _30862;
-    assign _30863 = _11806[1:0];
+    assign _30863 = port_f[1:0];
     assign _30865 = _30863 == _40144;
     assign _30866 = _27640 & _30865;
     sg13cmos5l_dllrq_1
@@ -82708,7 +82708,7 @@ module tt_um_generic_account_js_asic (
     assign _21981 = ~ _4075;
     assign _21983 = _21981 & _21982;
     assign _21990 = _21983 & _21989;
-    assign _21979 = _11342 == _40144;
+    assign _21979 = port_op == _40144;
     assign _21980 = _21977 & _21979;
     assign _30656 = _21980 & _21990;
     assign _30658 = _30656 & _30657;
@@ -82776,7 +82776,7 @@ module tt_um_generic_account_js_asic (
     assign _22135 = _22124 | _22134;
     assign _22137 = _22135 & _22136;
     assign _30766 = _22137 & _30765;
-    assign _27604 = _11342 == _6113;
+    assign _27604 = port_op == _6113;
     assign _27605 = _21977 & _27604;
     assign _30767 = _27605 | _30766;
     assign _30939 = _30767 | _27568;
@@ -82816,12 +82816,12 @@ module tt_um_generic_account_js_asic (
           .Q(_30971) );
     assign _4082 = _30971;
     assign _27635 = ~ reset;
-    assign _30976 = _11806[8:2];
+    assign _30976 = port_f[8:2];
     assign _30978 = _30976 == _28310;
-    assign _30972 = _11806[1:0];
+    assign _30972 = port_f[1:0];
     assign _30974 = _30972 == _8311;
-    assign _27639 = _11342 == _6108;
-    assign _21977 = _11325[8:8];
+    assign _27639 = port_op == _6108;
+    assign _21977 = port_wr[8:8];
     assign _27640 = _21977 & _27639;
     assign _30975 = _27640 & _30974;
     assign _30979 = _30975 & _30978;
@@ -82936,9 +82936,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_31076),
           .Q(_31078) );
     assign _4087 = _31078;
-    assign _31086 = _11806[8:2];
+    assign _31086 = port_f[8:2];
     assign _31088 = _31086 == _11812;
-    assign _31082 = _11806[1:0];
+    assign _31082 = port_f[1:0];
     assign _31084 = _31082 == _8311;
     assign _31085 = _31081 & _31084;
     assign _31089 = _31085 & _31088;
@@ -83095,7 +83095,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_31076),
           .Q(_31141) );
     assign _4104 = _31141;
-    assign _31142 = _11806[1:0];
+    assign _31142 = port_f[1:0];
     assign _31144 = _31142 == _6113;
     assign _31145 = _31081 & _31144;
     sg13cmos5l_dllrq_1
@@ -83256,7 +83256,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_31076),
           .Q(_31185) );
     assign _4118 = _31185;
-    assign _31186 = _11806[1:0];
+    assign _31186 = port_f[1:0];
     assign _31188 = _31186 == _6108;
     assign _31189 = _31081 & _31188;
     sg13cmos5l_dllrq_1
@@ -83632,8 +83632,8 @@ module tt_um_generic_account_js_asic (
     assign _31380 = _11118[2:2];
     assign _31379 = _11118[1:1];
     assign _31378 = _11118[0:0];
-    assign _31376 = _11621[6:6];
-    assign _31375 = _11621[7:7];
+    assign _31376 = port_wd[6:6];
+    assign _31375 = port_wd[7:7];
     assign _31377 = { _31375,
                       _31376 };
     always @* begin
@@ -83648,11 +83648,11 @@ module tt_um_generic_account_js_asic (
             _31382 <= _31381;
         endcase
     end
-    assign _31373 = _11621[4:4];
-    assign _31372 = _11621[5:5];
+    assign _31373 = port_wd[4:4];
+    assign _31372 = port_wd[5:5];
     assign _31374 = _31372 | _31373;
     assign _31383 = _31374 ? _31382 : pin_s7;
-    assign _31368 = _11806[1:0];
+    assign _31368 = port_f[1:0];
     assign _31370 = _31368 == _40144;
     assign _31371 = _31081 & _31370;
     assign _31384 = _31371 ? _31383 : _21813;
@@ -83672,7 +83672,7 @@ module tt_um_generic_account_js_asic (
     assign _21898 = _12324[14:14];
     assign _21899 = _21898 & _21823;
     assign _31393 = _21899 ? time_base : _31392;
-    assign _31394 = _31360 ? _11621 : _31393;
+    assign _31394 = _31360 ? port_wd : _31393;
     always @(posedge _4144 or posedge reset) begin
         if (reset)
             _31397 <= _11643;
@@ -83847,9 +83847,9 @@ module tt_um_generic_account_js_asic (
           .Q(_31458) );
     assign _4161 = _31458;
     assign _31464 = 7'b0000100;
-    assign _31463 = _11806[8:2];
+    assign _31463 = port_f[8:2];
     assign _31465 = _31463 == _31464;
-    assign _31459 = _11806[1:0];
+    assign _31459 = port_f[1:0];
     assign _31461 = _31459 == _8311;
     assign _31462 = _31081 & _31461;
     assign _31466 = _31462 & _31465;
@@ -84028,9 +84028,9 @@ module tt_um_generic_account_js_asic (
           .Q(_31541) );
     assign _4179 = _31541;
     assign _31547 = 7'b0000010;
-    assign _31546 = _11806[8:2];
+    assign _31546 = port_f[8:2];
     assign _31548 = _31546 == _31547;
-    assign _31542 = _11806[1:0];
+    assign _31542 = port_f[1:0];
     assign _31544 = _31542 == _8311;
     assign _31545 = _31081 & _31544;
     assign _31549 = _31545 & _31548;
@@ -84174,9 +84174,9 @@ module tt_um_generic_account_js_asic (
           .Q(_31595) );
     assign _4195 = _31595;
     assign _31601 = 7'b0000011;
-    assign _31600 = _11806[8:2];
+    assign _31600 = port_f[8:2];
     assign _31602 = _31600 == _31601;
-    assign _31596 = _11806[1:0];
+    assign _31596 = port_f[1:0];
     assign _31598 = _31596 == _8311;
     assign _31599 = _31081 & _31598;
     assign _31603 = _31599 & _31602;
@@ -84305,9 +84305,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_31076),
           .Q(_31621) );
     assign _4201 = _31621;
-    assign _31626 = _11806[8:2];
+    assign _31626 = port_f[8:2];
     assign _31628 = _31626 == _40333;
-    assign _31622 = _11806[1:0];
+    assign _31622 = port_f[1:0];
     assign _31624 = _31622 == _8311;
     assign _31625 = _31081 & _31624;
     assign _31629 = _31625 & _31628;
@@ -84481,7 +84481,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_31076),
           .Q(_31709) );
     assign _4219 = _31709;
-    assign _31710 = _11806[1:0];
+    assign _31710 = port_f[1:0];
     assign _31712 = _31710 == _40144;
     assign _31713 = _31081 & _31712;
     sg13cmos5l_dllrq_1
@@ -84669,9 +84669,9 @@ module tt_um_generic_account_js_asic (
           .Q(_31771) );
     assign _4240 = _31771;
     assign _31777 = 7'b0000101;
-    assign _31776 = _11806[8:2];
+    assign _31776 = port_f[8:2];
     assign _31778 = _31776 == _31777;
-    assign _31772 = _11806[1:0];
+    assign _31772 = port_f[1:0];
     assign _31774 = _31772 == _8311;
     assign _31775 = _31081 & _31774;
     assign _31779 = _31775 & _31778;
@@ -84729,7 +84729,7 @@ module tt_um_generic_account_js_asic (
     assign _21759 = ~ _4245;
     assign _21761 = _21759 & _21760;
     assign _21770 = _21761 & _21769;
-    assign _21757 = _11342 == _40144;
+    assign _21757 = port_op == _40144;
     assign _21758 = _21755 & _21757;
     assign _31356 = _21758 & _21770;
     assign _31358 = _31356 & _31357;
@@ -84797,7 +84797,7 @@ module tt_um_generic_account_js_asic (
     assign _21957 = _21946 | _21956;
     assign _21959 = _21957 & _21958;
     assign _31404 = _21959 & _31403;
-    assign _31026 = _11342 == _6113;
+    assign _31026 = port_op == _6113;
     assign _31027 = _21755 & _31026;
     assign _31405 = _31027 | _31404;
     assign _31852 = _31405 | _30990;
@@ -84838,12 +84838,12 @@ module tt_um_generic_account_js_asic (
           .Q(_31889) );
     assign _4252 = _31889;
     assign _31076 = ~ reset;
-    assign _31894 = _11806[8:2];
+    assign _31894 = port_f[8:2];
     assign _31896 = _31894 == _28310;
-    assign _31890 = _11806[1:0];
+    assign _31890 = port_f[1:0];
     assign _31892 = _31890 == _8311;
-    assign _31080 = _11342 == _6108;
-    assign _21755 = _11325[7:7];
+    assign _31080 = port_op == _6108;
+    assign _21755 = port_wr[7:7];
     assign _31081 = _21755 & _31080;
     assign _31893 = _31081 & _31892;
     assign _31897 = _31893 & _31896;
@@ -84958,9 +84958,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_31994),
           .Q(_31996) );
     assign _4257 = _31996;
-    assign _32004 = _11806[8:2];
+    assign _32004 = port_f[8:2];
     assign _32006 = _32004 == _11812;
-    assign _32000 = _11806[1:0];
+    assign _32000 = port_f[1:0];
     assign _32002 = _32000 == _8311;
     assign _32003 = _31999 & _32002;
     assign _32007 = _32003 & _32006;
@@ -85117,7 +85117,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_31994),
           .Q(_32059) );
     assign _4274 = _32059;
-    assign _32060 = _11806[1:0];
+    assign _32060 = port_f[1:0];
     assign _32062 = _32060 == _6113;
     assign _32063 = _31999 & _32062;
     sg13cmos5l_dllrq_1
@@ -85278,7 +85278,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_31994),
           .Q(_32103) );
     assign _4288 = _32103;
-    assign _32104 = _11806[1:0];
+    assign _32104 = port_f[1:0];
     assign _32106 = _32104 == _6108;
     assign _32107 = _31999 & _32106;
     sg13cmos5l_dllrq_1
@@ -85654,8 +85654,8 @@ module tt_um_generic_account_js_asic (
     assign _32298 = _11118[2:2];
     assign _32297 = _11118[1:1];
     assign _32296 = _11118[0:0];
-    assign _32294 = _11621[6:6];
-    assign _32293 = _11621[7:7];
+    assign _32294 = port_wd[6:6];
+    assign _32293 = port_wd[7:7];
     assign _32295 = { _32293,
                       _32294 };
     always @* begin
@@ -85670,11 +85670,11 @@ module tt_um_generic_account_js_asic (
             _32300 <= _32299;
         endcase
     end
-    assign _32291 = _11621[4:4];
-    assign _32290 = _11621[5:5];
+    assign _32291 = port_wd[4:4];
+    assign _32290 = port_wd[5:5];
     assign _32292 = _32290 | _32291;
     assign _32301 = _32292 ? _32300 : pin_s6;
-    assign _32286 = _11806[1:0];
+    assign _32286 = port_f[1:0];
     assign _32288 = _32286 == _40144;
     assign _32289 = _31999 & _32288;
     assign _32302 = _32289 ? _32301 : _21591;
@@ -85694,7 +85694,7 @@ module tt_um_generic_account_js_asic (
     assign _21676 = _12307[14:14];
     assign _21677 = _21676 & _21601;
     assign _32311 = _21677 ? time_base : _32310;
-    assign _32312 = _32278 ? _11621 : _32311;
+    assign _32312 = _32278 ? port_wd : _32311;
     always @(posedge _4314 or posedge reset) begin
         if (reset)
             _32315 <= _11643;
@@ -85868,9 +85868,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_31994),
           .Q(_32376) );
     assign _4331 = _32376;
-    assign _32381 = _11806[8:2];
+    assign _32381 = port_f[8:2];
     assign _32383 = _32381 == _31464;
-    assign _32377 = _11806[1:0];
+    assign _32377 = port_f[1:0];
     assign _32379 = _32377 == _8311;
     assign _32380 = _31999 & _32379;
     assign _32384 = _32380 & _32383;
@@ -86048,9 +86048,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_31994),
           .Q(_32459) );
     assign _4349 = _32459;
-    assign _32464 = _11806[8:2];
+    assign _32464 = port_f[8:2];
     assign _32466 = _32464 == _31547;
-    assign _32460 = _11806[1:0];
+    assign _32460 = port_f[1:0];
     assign _32462 = _32460 == _8311;
     assign _32463 = _31999 & _32462;
     assign _32467 = _32463 & _32466;
@@ -86193,9 +86193,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_31994),
           .Q(_32513) );
     assign _4365 = _32513;
-    assign _32518 = _11806[8:2];
+    assign _32518 = port_f[8:2];
     assign _32520 = _32518 == _31601;
-    assign _32514 = _11806[1:0];
+    assign _32514 = port_f[1:0];
     assign _32516 = _32514 == _8311;
     assign _32517 = _31999 & _32516;
     assign _32521 = _32517 & _32520;
@@ -86324,9 +86324,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_31994),
           .Q(_32539) );
     assign _4371 = _32539;
-    assign _32544 = _11806[8:2];
+    assign _32544 = port_f[8:2];
     assign _32546 = _32544 == _40333;
-    assign _32540 = _11806[1:0];
+    assign _32540 = port_f[1:0];
     assign _32542 = _32540 == _8311;
     assign _32543 = _31999 & _32542;
     assign _32547 = _32543 & _32546;
@@ -86500,7 +86500,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_31994),
           .Q(_32627) );
     assign _4389 = _32627;
-    assign _32628 = _11806[1:0];
+    assign _32628 = port_f[1:0];
     assign _32630 = _32628 == _40144;
     assign _32631 = _31999 & _32630;
     sg13cmos5l_dllrq_1
@@ -86687,9 +86687,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_31994),
           .Q(_32689) );
     assign _4410 = _32689;
-    assign _32694 = _11806[8:2];
+    assign _32694 = port_f[8:2];
     assign _32696 = _32694 == _31777;
-    assign _32690 = _11806[1:0];
+    assign _32690 = port_f[1:0];
     assign _32692 = _32690 == _8311;
     assign _32693 = _31999 & _32692;
     assign _32697 = _32693 & _32696;
@@ -86747,7 +86747,7 @@ module tt_um_generic_account_js_asic (
     assign _21537 = ~ _4415;
     assign _21539 = _21537 & _21538;
     assign _21548 = _21539 & _21547;
-    assign _21535 = _11342 == _40144;
+    assign _21535 = port_op == _40144;
     assign _21536 = _21533 & _21535;
     assign _32274 = _21536 & _21548;
     assign _32276 = _32274 & _32275;
@@ -86815,7 +86815,7 @@ module tt_um_generic_account_js_asic (
     assign _21735 = _21724 | _21734;
     assign _21737 = _21735 & _21736;
     assign _32322 = _21737 & _32321;
-    assign _31944 = _11342 == _6113;
+    assign _31944 = port_op == _6113;
     assign _31945 = _21533 & _31944;
     assign _32323 = _31945 | _32322;
     assign _32770 = _32323 | _31908;
@@ -86856,12 +86856,12 @@ module tt_um_generic_account_js_asic (
           .Q(_32807) );
     assign _4422 = _32807;
     assign _31994 = ~ reset;
-    assign _32812 = _11806[8:2];
+    assign _32812 = port_f[8:2];
     assign _32814 = _32812 == _28310;
-    assign _32808 = _11806[1:0];
+    assign _32808 = port_f[1:0];
     assign _32810 = _32808 == _8311;
-    assign _31998 = _11342 == _6108;
-    assign _21533 = _11325[6:6];
+    assign _31998 = port_op == _6108;
+    assign _21533 = port_wr[6:6];
     assign _31999 = _21533 & _31998;
     assign _32811 = _31999 & _32810;
     assign _32815 = _32811 & _32814;
@@ -86976,9 +86976,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_32912),
           .Q(_32914) );
     assign _4427 = _32914;
-    assign _32922 = _11806[8:2];
+    assign _32922 = port_f[8:2];
     assign _32924 = _32922 == _11812;
-    assign _32918 = _11806[1:0];
+    assign _32918 = port_f[1:0];
     assign _32920 = _32918 == _8311;
     assign _32921 = _32917 & _32920;
     assign _32925 = _32921 & _32924;
@@ -87135,7 +87135,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_32912),
           .Q(_32977) );
     assign _4444 = _32977;
-    assign _32978 = _11806[1:0];
+    assign _32978 = port_f[1:0];
     assign _32980 = _32978 == _6113;
     assign _32981 = _32917 & _32980;
     sg13cmos5l_dllrq_1
@@ -87296,7 +87296,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_32912),
           .Q(_33021) );
     assign _4458 = _33021;
-    assign _33022 = _11806[1:0];
+    assign _33022 = port_f[1:0];
     assign _33024 = _33022 == _6108;
     assign _33025 = _32917 & _33024;
     sg13cmos5l_dllrq_1
@@ -87672,8 +87672,8 @@ module tt_um_generic_account_js_asic (
     assign _33216 = _11118[2:2];
     assign _33215 = _11118[1:1];
     assign _33214 = _11118[0:0];
-    assign _33212 = _11621[6:6];
-    assign _33211 = _11621[7:7];
+    assign _33212 = port_wd[6:6];
+    assign _33211 = port_wd[7:7];
     assign _33213 = { _33211,
                       _33212 };
     always @* begin
@@ -87688,11 +87688,11 @@ module tt_um_generic_account_js_asic (
             _33218 <= _33217;
         endcase
     end
-    assign _33209 = _11621[4:4];
-    assign _33208 = _11621[5:5];
+    assign _33209 = port_wd[4:4];
+    assign _33208 = port_wd[5:5];
     assign _33210 = _33208 | _33209;
     assign _33219 = _33210 ? _33218 : pin_s5;
-    assign _33204 = _11806[1:0];
+    assign _33204 = port_f[1:0];
     assign _33206 = _33204 == _40144;
     assign _33207 = _32917 & _33206;
     assign _33220 = _33207 ? _33219 : _21369;
@@ -87712,7 +87712,7 @@ module tt_um_generic_account_js_asic (
     assign _21454 = _12290[14:14];
     assign _21455 = _21454 & _21379;
     assign _33229 = _21455 ? time_base : _33228;
-    assign _33230 = _33196 ? _11621 : _33229;
+    assign _33230 = _33196 ? port_wd : _33229;
     always @(posedge _4484 or posedge reset) begin
         if (reset)
             _33233 <= _11643;
@@ -87886,9 +87886,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_32912),
           .Q(_33294) );
     assign _4501 = _33294;
-    assign _33299 = _11806[8:2];
+    assign _33299 = port_f[8:2];
     assign _33301 = _33299 == _31464;
-    assign _33295 = _11806[1:0];
+    assign _33295 = port_f[1:0];
     assign _33297 = _33295 == _8311;
     assign _33298 = _32917 & _33297;
     assign _33302 = _33298 & _33301;
@@ -88066,9 +88066,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_32912),
           .Q(_33377) );
     assign _4519 = _33377;
-    assign _33382 = _11806[8:2];
+    assign _33382 = port_f[8:2];
     assign _33384 = _33382 == _31547;
-    assign _33378 = _11806[1:0];
+    assign _33378 = port_f[1:0];
     assign _33380 = _33378 == _8311;
     assign _33381 = _32917 & _33380;
     assign _33385 = _33381 & _33384;
@@ -88211,9 +88211,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_32912),
           .Q(_33431) );
     assign _4535 = _33431;
-    assign _33436 = _11806[8:2];
+    assign _33436 = port_f[8:2];
     assign _33438 = _33436 == _31601;
-    assign _33432 = _11806[1:0];
+    assign _33432 = port_f[1:0];
     assign _33434 = _33432 == _8311;
     assign _33435 = _32917 & _33434;
     assign _33439 = _33435 & _33438;
@@ -88342,9 +88342,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_32912),
           .Q(_33457) );
     assign _4541 = _33457;
-    assign _33462 = _11806[8:2];
+    assign _33462 = port_f[8:2];
     assign _33464 = _33462 == _40333;
-    assign _33458 = _11806[1:0];
+    assign _33458 = port_f[1:0];
     assign _33460 = _33458 == _8311;
     assign _33461 = _32917 & _33460;
     assign _33465 = _33461 & _33464;
@@ -88518,7 +88518,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_32912),
           .Q(_33545) );
     assign _4559 = _33545;
-    assign _33546 = _11806[1:0];
+    assign _33546 = port_f[1:0];
     assign _33548 = _33546 == _40144;
     assign _33549 = _32917 & _33548;
     sg13cmos5l_dllrq_1
@@ -88705,9 +88705,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_32912),
           .Q(_33607) );
     assign _4580 = _33607;
-    assign _33612 = _11806[8:2];
+    assign _33612 = port_f[8:2];
     assign _33614 = _33612 == _31777;
-    assign _33608 = _11806[1:0];
+    assign _33608 = port_f[1:0];
     assign _33610 = _33608 == _8311;
     assign _33611 = _32917 & _33610;
     assign _33615 = _33611 & _33614;
@@ -88765,7 +88765,7 @@ module tt_um_generic_account_js_asic (
     assign _21315 = ~ _4585;
     assign _21317 = _21315 & _21316;
     assign _21326 = _21317 & _21325;
-    assign _21313 = _11342 == _40144;
+    assign _21313 = port_op == _40144;
     assign _21314 = _21311 & _21313;
     assign _33192 = _21314 & _21326;
     assign _33194 = _33192 & _33193;
@@ -88833,7 +88833,7 @@ module tt_um_generic_account_js_asic (
     assign _21513 = _21502 | _21512;
     assign _21515 = _21513 & _21514;
     assign _33240 = _21515 & _33239;
-    assign _32862 = _11342 == _6113;
+    assign _32862 = port_op == _6113;
     assign _32863 = _21311 & _32862;
     assign _33241 = _32863 | _33240;
     assign _33688 = _33241 | _32826;
@@ -88874,12 +88874,12 @@ module tt_um_generic_account_js_asic (
           .Q(_33725) );
     assign _4592 = _33725;
     assign _32912 = ~ reset;
-    assign _33730 = _11806[8:2];
+    assign _33730 = port_f[8:2];
     assign _33732 = _33730 == _28310;
-    assign _33726 = _11806[1:0];
+    assign _33726 = port_f[1:0];
     assign _33728 = _33726 == _8311;
-    assign _32916 = _11342 == _6108;
-    assign _21311 = _11325[5:5];
+    assign _32916 = port_op == _6108;
+    assign _21311 = port_wr[5:5];
     assign _32917 = _21311 & _32916;
     assign _33729 = _32917 & _33728;
     assign _33733 = _33729 & _33732;
@@ -88994,9 +88994,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_33830),
           .Q(_33832) );
     assign _4597 = _33832;
-    assign _33840 = _11806[8:2];
+    assign _33840 = port_f[8:2];
     assign _33842 = _33840 == _11812;
-    assign _33836 = _11806[1:0];
+    assign _33836 = port_f[1:0];
     assign _33838 = _33836 == _8311;
     assign _33839 = _33835 & _33838;
     assign _33843 = _33839 & _33842;
@@ -89153,7 +89153,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_33830),
           .Q(_33895) );
     assign _4614 = _33895;
-    assign _33896 = _11806[1:0];
+    assign _33896 = port_f[1:0];
     assign _33898 = _33896 == _6113;
     assign _33899 = _33835 & _33898;
     sg13cmos5l_dllrq_1
@@ -89314,7 +89314,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_33830),
           .Q(_33939) );
     assign _4628 = _33939;
-    assign _33940 = _11806[1:0];
+    assign _33940 = port_f[1:0];
     assign _33942 = _33940 == _6108;
     assign _33943 = _33835 & _33942;
     sg13cmos5l_dllrq_1
@@ -89690,8 +89690,8 @@ module tt_um_generic_account_js_asic (
     assign _34134 = _11118[2:2];
     assign _34133 = _11118[1:1];
     assign _34132 = _11118[0:0];
-    assign _34130 = _11621[6:6];
-    assign _34129 = _11621[7:7];
+    assign _34130 = port_wd[6:6];
+    assign _34129 = port_wd[7:7];
     assign _34131 = { _34129,
                       _34130 };
     always @* begin
@@ -89706,11 +89706,11 @@ module tt_um_generic_account_js_asic (
             _34136 <= _34135;
         endcase
     end
-    assign _34127 = _11621[4:4];
-    assign _34126 = _11621[5:5];
+    assign _34127 = port_wd[4:4];
+    assign _34126 = port_wd[5:5];
     assign _34128 = _34126 | _34127;
     assign _34137 = _34128 ? _34136 : pin_s4;
-    assign _34122 = _11806[1:0];
+    assign _34122 = port_f[1:0];
     assign _34124 = _34122 == _40144;
     assign _34125 = _33835 & _34124;
     assign _34138 = _34125 ? _34137 : _21147;
@@ -89730,7 +89730,7 @@ module tt_um_generic_account_js_asic (
     assign _21232 = _12273[14:14];
     assign _21233 = _21232 & _21157;
     assign _34147 = _21233 ? time_base : _34146;
-    assign _34148 = _34114 ? _11621 : _34147;
+    assign _34148 = _34114 ? port_wd : _34147;
     always @(posedge _4654 or posedge reset) begin
         if (reset)
             _34151 <= _11643;
@@ -89904,9 +89904,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_33830),
           .Q(_34212) );
     assign _4671 = _34212;
-    assign _34217 = _11806[8:2];
+    assign _34217 = port_f[8:2];
     assign _34219 = _34217 == _31464;
-    assign _34213 = _11806[1:0];
+    assign _34213 = port_f[1:0];
     assign _34215 = _34213 == _8311;
     assign _34216 = _33835 & _34215;
     assign _34220 = _34216 & _34219;
@@ -90084,9 +90084,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_33830),
           .Q(_34295) );
     assign _4689 = _34295;
-    assign _34300 = _11806[8:2];
+    assign _34300 = port_f[8:2];
     assign _34302 = _34300 == _31547;
-    assign _34296 = _11806[1:0];
+    assign _34296 = port_f[1:0];
     assign _34298 = _34296 == _8311;
     assign _34299 = _33835 & _34298;
     assign _34303 = _34299 & _34302;
@@ -90229,9 +90229,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_33830),
           .Q(_34349) );
     assign _4705 = _34349;
-    assign _34354 = _11806[8:2];
+    assign _34354 = port_f[8:2];
     assign _34356 = _34354 == _31601;
-    assign _34350 = _11806[1:0];
+    assign _34350 = port_f[1:0];
     assign _34352 = _34350 == _8311;
     assign _34353 = _33835 & _34352;
     assign _34357 = _34353 & _34356;
@@ -90360,9 +90360,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_33830),
           .Q(_34375) );
     assign _4711 = _34375;
-    assign _34380 = _11806[8:2];
+    assign _34380 = port_f[8:2];
     assign _34382 = _34380 == _40333;
-    assign _34376 = _11806[1:0];
+    assign _34376 = port_f[1:0];
     assign _34378 = _34376 == _8311;
     assign _34379 = _33835 & _34378;
     assign _34383 = _34379 & _34382;
@@ -90536,7 +90536,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_33830),
           .Q(_34463) );
     assign _4729 = _34463;
-    assign _34464 = _11806[1:0];
+    assign _34464 = port_f[1:0];
     assign _34466 = _34464 == _40144;
     assign _34467 = _33835 & _34466;
     sg13cmos5l_dllrq_1
@@ -90723,9 +90723,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_33830),
           .Q(_34525) );
     assign _4750 = _34525;
-    assign _34530 = _11806[8:2];
+    assign _34530 = port_f[8:2];
     assign _34532 = _34530 == _31777;
-    assign _34526 = _11806[1:0];
+    assign _34526 = port_f[1:0];
     assign _34528 = _34526 == _8311;
     assign _34529 = _33835 & _34528;
     assign _34533 = _34529 & _34532;
@@ -90783,7 +90783,7 @@ module tt_um_generic_account_js_asic (
     assign _21093 = ~ _4755;
     assign _21095 = _21093 & _21094;
     assign _21104 = _21095 & _21103;
-    assign _21091 = _11342 == _40144;
+    assign _21091 = port_op == _40144;
     assign _21092 = _21089 & _21091;
     assign _34110 = _21092 & _21104;
     assign _34112 = _34110 & _34111;
@@ -90851,7 +90851,7 @@ module tt_um_generic_account_js_asic (
     assign _21291 = _21280 | _21290;
     assign _21293 = _21291 & _21292;
     assign _34158 = _21293 & _34157;
-    assign _33780 = _11342 == _6113;
+    assign _33780 = port_op == _6113;
     assign _33781 = _21089 & _33780;
     assign _34159 = _33781 | _34158;
     assign _34606 = _34159 | _33744;
@@ -90892,12 +90892,12 @@ module tt_um_generic_account_js_asic (
           .Q(_34643) );
     assign _4762 = _34643;
     assign _33830 = ~ reset;
-    assign _34648 = _11806[8:2];
+    assign _34648 = port_f[8:2];
     assign _34650 = _34648 == _28310;
-    assign _34644 = _11806[1:0];
+    assign _34644 = port_f[1:0];
     assign _34646 = _34644 == _8311;
-    assign _33834 = _11342 == _6108;
-    assign _21089 = _11325[4:4];
+    assign _33834 = port_op == _6108;
+    assign _21089 = port_wr[4:4];
     assign _33835 = _21089 & _33834;
     assign _34647 = _33835 & _34646;
     assign _34651 = _34647 & _34650;
@@ -91012,9 +91012,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_34748),
           .Q(_34750) );
     assign _4767 = _34750;
-    assign _34758 = _11806[8:2];
+    assign _34758 = port_f[8:2];
     assign _34760 = _34758 == _11812;
-    assign _34754 = _11806[1:0];
+    assign _34754 = port_f[1:0];
     assign _34756 = _34754 == _8311;
     assign _34757 = _34753 & _34756;
     assign _34761 = _34757 & _34760;
@@ -91171,7 +91171,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_34748),
           .Q(_34813) );
     assign _4784 = _34813;
-    assign _34814 = _11806[1:0];
+    assign _34814 = port_f[1:0];
     assign _34816 = _34814 == _6113;
     assign _34817 = _34753 & _34816;
     sg13cmos5l_dllrq_1
@@ -91332,7 +91332,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_34748),
           .Q(_34857) );
     assign _4798 = _34857;
-    assign _34858 = _11806[1:0];
+    assign _34858 = port_f[1:0];
     assign _34860 = _34858 == _6108;
     assign _34861 = _34753 & _34860;
     sg13cmos5l_dllrq_1
@@ -91708,8 +91708,8 @@ module tt_um_generic_account_js_asic (
     assign _35052 = _11118[2:2];
     assign _35051 = _11118[1:1];
     assign _35050 = _11118[0:0];
-    assign _35048 = _11621[6:6];
-    assign _35047 = _11621[7:7];
+    assign _35048 = port_wd[6:6];
+    assign _35047 = port_wd[7:7];
     assign _35049 = { _35047,
                       _35048 };
     always @* begin
@@ -91724,11 +91724,11 @@ module tt_um_generic_account_js_asic (
             _35054 <= _35053;
         endcase
     end
-    assign _35045 = _11621[4:4];
-    assign _35044 = _11621[5:5];
+    assign _35045 = port_wd[4:4];
+    assign _35044 = port_wd[5:5];
     assign _35046 = _35044 | _35045;
     assign _35055 = _35046 ? _35054 : pin_s3;
-    assign _35040 = _11806[1:0];
+    assign _35040 = port_f[1:0];
     assign _35042 = _35040 == _40144;
     assign _35043 = _34753 & _35042;
     assign _35056 = _35043 ? _35055 : _20925;
@@ -91748,7 +91748,7 @@ module tt_um_generic_account_js_asic (
     assign _21010 = _12255[14:14];
     assign _21011 = _21010 & _20935;
     assign _35065 = _21011 ? time_base : _35064;
-    assign _35066 = _35032 ? _11621 : _35065;
+    assign _35066 = _35032 ? port_wd : _35065;
     always @(posedge _4824 or posedge reset) begin
         if (reset)
             _35069 <= _11643;
@@ -91922,9 +91922,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_34748),
           .Q(_35130) );
     assign _4841 = _35130;
-    assign _35135 = _11806[8:2];
+    assign _35135 = port_f[8:2];
     assign _35137 = _35135 == _31464;
-    assign _35131 = _11806[1:0];
+    assign _35131 = port_f[1:0];
     assign _35133 = _35131 == _8311;
     assign _35134 = _34753 & _35133;
     assign _35138 = _35134 & _35137;
@@ -92102,9 +92102,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_34748),
           .Q(_35213) );
     assign _4859 = _35213;
-    assign _35218 = _11806[8:2];
+    assign _35218 = port_f[8:2];
     assign _35220 = _35218 == _31547;
-    assign _35214 = _11806[1:0];
+    assign _35214 = port_f[1:0];
     assign _35216 = _35214 == _8311;
     assign _35217 = _34753 & _35216;
     assign _35221 = _35217 & _35220;
@@ -92247,9 +92247,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_34748),
           .Q(_35267) );
     assign _4875 = _35267;
-    assign _35272 = _11806[8:2];
+    assign _35272 = port_f[8:2];
     assign _35274 = _35272 == _31601;
-    assign _35268 = _11806[1:0];
+    assign _35268 = port_f[1:0];
     assign _35270 = _35268 == _8311;
     assign _35271 = _34753 & _35270;
     assign _35275 = _35271 & _35274;
@@ -92365,9 +92365,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_34748),
           .Q(_35293) );
     assign _4881 = _35293;
-    assign _35298 = _11806[8:2];
+    assign _35298 = port_f[8:2];
     assign _35300 = _35298 == _40333;
-    assign _35294 = _11806[1:0];
+    assign _35294 = port_f[1:0];
     assign _35296 = _35294 == _8311;
     assign _35297 = _34753 & _35296;
     assign _35301 = _35297 & _35300;
@@ -92541,7 +92541,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_34748),
           .Q(_35381) );
     assign _4899 = _35381;
-    assign _35382 = _11806[1:0];
+    assign _35382 = port_f[1:0];
     assign _35384 = _35382 == _40144;
     assign _35385 = _34753 & _35384;
     sg13cmos5l_dllrq_1
@@ -92728,9 +92728,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_34748),
           .Q(_35443) );
     assign _4920 = _35443;
-    assign _35448 = _11806[8:2];
+    assign _35448 = port_f[8:2];
     assign _35450 = _35448 == _31777;
-    assign _35444 = _11806[1:0];
+    assign _35444 = port_f[1:0];
     assign _35446 = _35444 == _8311;
     assign _35447 = _34753 & _35446;
     assign _35451 = _35447 & _35450;
@@ -92788,7 +92788,7 @@ module tt_um_generic_account_js_asic (
     assign _20871 = ~ _4925;
     assign _20873 = _20871 & _20872;
     assign _20882 = _20873 & _20881;
-    assign _20869 = _11342 == _40144;
+    assign _20869 = port_op == _40144;
     assign _20870 = _20867 & _20869;
     assign _35028 = _20870 & _20882;
     assign _35030 = _35028 & _35029;
@@ -92856,7 +92856,7 @@ module tt_um_generic_account_js_asic (
     assign _21069 = _21058 | _21068;
     assign _21071 = _21069 & _21070;
     assign _35076 = _21071 & _35075;
-    assign _34698 = _11342 == _6113;
+    assign _34698 = port_op == _6113;
     assign _34699 = _20867 & _34698;
     assign _35077 = _34699 | _35076;
     assign _35524 = _35077 | _34662;
@@ -92897,12 +92897,12 @@ module tt_um_generic_account_js_asic (
           .Q(_35561) );
     assign _4932 = _35561;
     assign _34748 = ~ reset;
-    assign _35566 = _11806[8:2];
+    assign _35566 = port_f[8:2];
     assign _35568 = _35566 == _28310;
-    assign _35562 = _11806[1:0];
+    assign _35562 = port_f[1:0];
     assign _35564 = _35562 == _8311;
-    assign _34752 = _11342 == _6108;
-    assign _20867 = _11325[3:3];
+    assign _34752 = port_op == _6108;
+    assign _20867 = port_wr[3:3];
     assign _34753 = _20867 & _34752;
     assign _35565 = _34753 & _35564;
     assign _35569 = _35565 & _35568;
@@ -93017,9 +93017,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_35666),
           .Q(_35668) );
     assign _4937 = _35668;
-    assign _35676 = _11806[8:2];
+    assign _35676 = port_f[8:2];
     assign _35678 = _35676 == _11812;
-    assign _35672 = _11806[1:0];
+    assign _35672 = port_f[1:0];
     assign _35674 = _35672 == _8311;
     assign _35675 = _35671 & _35674;
     assign _35679 = _35675 & _35678;
@@ -93176,7 +93176,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_35666),
           .Q(_35731) );
     assign _4954 = _35731;
-    assign _35732 = _11806[1:0];
+    assign _35732 = port_f[1:0];
     assign _35734 = _35732 == _6113;
     assign _35735 = _35671 & _35734;
     sg13cmos5l_dllrq_1
@@ -93337,7 +93337,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_35666),
           .Q(_35775) );
     assign _4968 = _35775;
-    assign _35776 = _11806[1:0];
+    assign _35776 = port_f[1:0];
     assign _35778 = _35776 == _6108;
     assign _35779 = _35671 & _35778;
     sg13cmos5l_dllrq_1
@@ -93713,8 +93713,8 @@ module tt_um_generic_account_js_asic (
     assign _35970 = _11118[2:2];
     assign _35969 = _11118[1:1];
     assign _35968 = _11118[0:0];
-    assign _35966 = _11621[6:6];
-    assign _35965 = _11621[7:7];
+    assign _35966 = port_wd[6:6];
+    assign _35965 = port_wd[7:7];
     assign _35967 = { _35965,
                       _35966 };
     always @* begin
@@ -93729,11 +93729,11 @@ module tt_um_generic_account_js_asic (
             _35972 <= _35971;
         endcase
     end
-    assign _35963 = _11621[4:4];
-    assign _35962 = _11621[5:5];
+    assign _35963 = port_wd[4:4];
+    assign _35962 = port_wd[5:5];
     assign _35964 = _35962 | _35963;
     assign _35973 = _35964 ? _35972 : pin_s2;
-    assign _35958 = _11806[1:0];
+    assign _35958 = port_f[1:0];
     assign _35960 = _35958 == _40144;
     assign _35961 = _35671 & _35960;
     assign _35974 = _35961 ? _35973 : _20703;
@@ -93753,7 +93753,7 @@ module tt_um_generic_account_js_asic (
     assign _20788 = _12237[14:14];
     assign _20789 = _20788 & _20713;
     assign _35983 = _20789 ? time_base : _35982;
-    assign _35984 = _35950 ? _11621 : _35983;
+    assign _35984 = _35950 ? port_wd : _35983;
     always @(posedge _4994 or posedge reset) begin
         if (reset)
             _35987 <= _11643;
@@ -93927,9 +93927,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_35666),
           .Q(_36048) );
     assign _5011 = _36048;
-    assign _36053 = _11806[8:2];
+    assign _36053 = port_f[8:2];
     assign _36055 = _36053 == _31464;
-    assign _36049 = _11806[1:0];
+    assign _36049 = port_f[1:0];
     assign _36051 = _36049 == _8311;
     assign _36052 = _35671 & _36051;
     assign _36056 = _36052 & _36055;
@@ -94107,9 +94107,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_35666),
           .Q(_36131) );
     assign _5029 = _36131;
-    assign _36136 = _11806[8:2];
+    assign _36136 = port_f[8:2];
     assign _36138 = _36136 == _31547;
-    assign _36132 = _11806[1:0];
+    assign _36132 = port_f[1:0];
     assign _36134 = _36132 == _8311;
     assign _36135 = _35671 & _36134;
     assign _36139 = _36135 & _36138;
@@ -94252,9 +94252,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_35666),
           .Q(_36185) );
     assign _5045 = _36185;
-    assign _36190 = _11806[8:2];
+    assign _36190 = port_f[8:2];
     assign _36192 = _36190 == _31601;
-    assign _36186 = _11806[1:0];
+    assign _36186 = port_f[1:0];
     assign _36188 = _36186 == _8311;
     assign _36189 = _35671 & _36188;
     assign _36193 = _36189 & _36192;
@@ -94370,9 +94370,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_35666),
           .Q(_36211) );
     assign _5051 = _36211;
-    assign _36216 = _11806[8:2];
+    assign _36216 = port_f[8:2];
     assign _36218 = _36216 == _40333;
-    assign _36212 = _11806[1:0];
+    assign _36212 = port_f[1:0];
     assign _36214 = _36212 == _8311;
     assign _36215 = _35671 & _36214;
     assign _36219 = _36215 & _36218;
@@ -94546,7 +94546,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_35666),
           .Q(_36299) );
     assign _5069 = _36299;
-    assign _36300 = _11806[1:0];
+    assign _36300 = port_f[1:0];
     assign _36302 = _36300 == _40144;
     assign _36303 = _35671 & _36302;
     sg13cmos5l_dllrq_1
@@ -94733,9 +94733,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_35666),
           .Q(_36361) );
     assign _5090 = _36361;
-    assign _36366 = _11806[8:2];
+    assign _36366 = port_f[8:2];
     assign _36368 = _36366 == _31777;
-    assign _36362 = _11806[1:0];
+    assign _36362 = port_f[1:0];
     assign _36364 = _36362 == _8311;
     assign _36365 = _35671 & _36364;
     assign _36369 = _36365 & _36368;
@@ -94793,7 +94793,7 @@ module tt_um_generic_account_js_asic (
     assign _20649 = ~ _5095;
     assign _20651 = _20649 & _20650;
     assign _20660 = _20651 & _20659;
-    assign _20647 = _11342 == _40144;
+    assign _20647 = port_op == _40144;
     assign _20648 = _20645 & _20647;
     assign _35946 = _20648 & _20660;
     assign _35948 = _35946 & _35947;
@@ -94861,7 +94861,7 @@ module tt_um_generic_account_js_asic (
     assign _20847 = _20836 | _20846;
     assign _20849 = _20847 & _20848;
     assign _35994 = _20849 & _35993;
-    assign _35616 = _11342 == _6113;
+    assign _35616 = port_op == _6113;
     assign _35617 = _20645 & _35616;
     assign _35995 = _35617 | _35994;
     assign _36442 = _35995 | _35580;
@@ -94902,12 +94902,12 @@ module tt_um_generic_account_js_asic (
           .Q(_36479) );
     assign _5102 = _36479;
     assign _35666 = ~ reset;
-    assign _36484 = _11806[8:2];
+    assign _36484 = port_f[8:2];
     assign _36486 = _36484 == _28310;
-    assign _36480 = _11806[1:0];
+    assign _36480 = port_f[1:0];
     assign _36482 = _36480 == _8311;
-    assign _35670 = _11342 == _6108;
-    assign _20645 = _11325[2:2];
+    assign _35670 = port_op == _6108;
+    assign _20645 = port_wr[2:2];
     assign _35671 = _20645 & _35670;
     assign _36483 = _35671 & _36482;
     assign _36487 = _36483 & _36486;
@@ -95022,9 +95022,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_36584),
           .Q(_36586) );
     assign _5107 = _36586;
-    assign _36594 = _11806[8:2];
+    assign _36594 = port_f[8:2];
     assign _36596 = _36594 == _11812;
-    assign _36590 = _11806[1:0];
+    assign _36590 = port_f[1:0];
     assign _36592 = _36590 == _8311;
     assign _36593 = _36589 & _36592;
     assign _36597 = _36593 & _36596;
@@ -95181,7 +95181,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_36584),
           .Q(_36649) );
     assign _5124 = _36649;
-    assign _36650 = _11806[1:0];
+    assign _36650 = port_f[1:0];
     assign _36652 = _36650 == _6113;
     assign _36653 = _36589 & _36652;
     sg13cmos5l_dllrq_1
@@ -95342,7 +95342,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_36584),
           .Q(_36693) );
     assign _5138 = _36693;
-    assign _36694 = _11806[1:0];
+    assign _36694 = port_f[1:0];
     assign _36696 = _36694 == _6108;
     assign _36697 = _36589 & _36696;
     sg13cmos5l_dllrq_1
@@ -95718,8 +95718,8 @@ module tt_um_generic_account_js_asic (
     assign _36888 = _11118[2:2];
     assign _36887 = _11118[1:1];
     assign _36886 = _11118[0:0];
-    assign _36884 = _11621[6:6];
-    assign _36883 = _11621[7:7];
+    assign _36884 = port_wd[6:6];
+    assign _36883 = port_wd[7:7];
     assign _36885 = { _36883,
                       _36884 };
     always @* begin
@@ -95734,11 +95734,11 @@ module tt_um_generic_account_js_asic (
             _36890 <= _36889;
         endcase
     end
-    assign _36881 = _11621[4:4];
-    assign _36880 = _11621[5:5];
+    assign _36881 = port_wd[4:4];
+    assign _36880 = port_wd[5:5];
     assign _36882 = _36880 | _36881;
     assign _36891 = _36882 ? _36890 : pin_s1;
-    assign _36876 = _11806[1:0];
+    assign _36876 = port_f[1:0];
     assign _36878 = _36876 == _40144;
     assign _36879 = _36589 & _36878;
     assign _36892 = _36879 ? _36891 : _20481;
@@ -95758,7 +95758,7 @@ module tt_um_generic_account_js_asic (
     assign _20566 = _12219[14:14];
     assign _20567 = _20566 & _20491;
     assign _36901 = _20567 ? time_base : _36900;
-    assign _36902 = _36868 ? _11621 : _36901;
+    assign _36902 = _36868 ? port_wd : _36901;
     always @(posedge _5164 or posedge reset) begin
         if (reset)
             _36905 <= _11643;
@@ -95932,9 +95932,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_36584),
           .Q(_36966) );
     assign _5181 = _36966;
-    assign _36971 = _11806[8:2];
+    assign _36971 = port_f[8:2];
     assign _36973 = _36971 == _31464;
-    assign _36967 = _11806[1:0];
+    assign _36967 = port_f[1:0];
     assign _36969 = _36967 == _8311;
     assign _36970 = _36589 & _36969;
     assign _36974 = _36970 & _36973;
@@ -96112,9 +96112,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_36584),
           .Q(_37049) );
     assign _5199 = _37049;
-    assign _37054 = _11806[8:2];
+    assign _37054 = port_f[8:2];
     assign _37056 = _37054 == _31547;
-    assign _37050 = _11806[1:0];
+    assign _37050 = port_f[1:0];
     assign _37052 = _37050 == _8311;
     assign _37053 = _36589 & _37052;
     assign _37057 = _37053 & _37056;
@@ -96257,9 +96257,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_36584),
           .Q(_37103) );
     assign _5215 = _37103;
-    assign _37108 = _11806[8:2];
+    assign _37108 = port_f[8:2];
     assign _37110 = _37108 == _31601;
-    assign _37104 = _11806[1:0];
+    assign _37104 = port_f[1:0];
     assign _37106 = _37104 == _8311;
     assign _37107 = _36589 & _37106;
     assign _37111 = _37107 & _37110;
@@ -96375,9 +96375,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_36584),
           .Q(_37129) );
     assign _5221 = _37129;
-    assign _37134 = _11806[8:2];
+    assign _37134 = port_f[8:2];
     assign _37136 = _37134 == _40333;
-    assign _37130 = _11806[1:0];
+    assign _37130 = port_f[1:0];
     assign _37132 = _37130 == _8311;
     assign _37133 = _36589 & _37132;
     assign _37137 = _37133 & _37136;
@@ -96551,7 +96551,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_36584),
           .Q(_37217) );
     assign _5239 = _37217;
-    assign _37218 = _11806[1:0];
+    assign _37218 = port_f[1:0];
     assign _37220 = _37218 == _40144;
     assign _37221 = _36589 & _37220;
     sg13cmos5l_dllrq_1
@@ -96738,9 +96738,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_36584),
           .Q(_37279) );
     assign _5260 = _37279;
-    assign _37284 = _11806[8:2];
+    assign _37284 = port_f[8:2];
     assign _37286 = _37284 == _31777;
-    assign _37280 = _11806[1:0];
+    assign _37280 = port_f[1:0];
     assign _37282 = _37280 == _8311;
     assign _37283 = _36589 & _37282;
     assign _37287 = _37283 & _37286;
@@ -96798,7 +96798,7 @@ module tt_um_generic_account_js_asic (
     assign _20427 = ~ _5265;
     assign _20429 = _20427 & _20428;
     assign _20438 = _20429 & _20437;
-    assign _20425 = _11342 == _40144;
+    assign _20425 = port_op == _40144;
     assign _20426 = _20423 & _20425;
     assign _36864 = _20426 & _20438;
     assign _36866 = _36864 & _36865;
@@ -96866,7 +96866,7 @@ module tt_um_generic_account_js_asic (
     assign _20625 = _20614 | _20624;
     assign _20627 = _20625 & _20626;
     assign _36912 = _20627 & _36911;
-    assign _36534 = _11342 == _6113;
+    assign _36534 = port_op == _6113;
     assign _36535 = _20423 & _36534;
     assign _36913 = _36535 | _36912;
     assign _37360 = _36913 | _36498;
@@ -96907,12 +96907,12 @@ module tt_um_generic_account_js_asic (
           .Q(_37397) );
     assign _5272 = _37397;
     assign _36584 = ~ reset;
-    assign _37402 = _11806[8:2];
+    assign _37402 = port_f[8:2];
     assign _37404 = _37402 == _28310;
-    assign _37398 = _11806[1:0];
+    assign _37398 = port_f[1:0];
     assign _37400 = _37398 == _8311;
-    assign _36588 = _11342 == _6108;
-    assign _20423 = _11325[1:1];
+    assign _36588 = port_op == _6108;
+    assign _20423 = port_wr[1:1];
     assign _36589 = _20423 & _36588;
     assign _37401 = _36589 & _37400;
     assign _37405 = _37401 & _37404;
@@ -97027,9 +97027,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_37502),
           .Q(_37504) );
     assign _5277 = _37504;
-    assign _37512 = _11806[8:2];
+    assign _37512 = port_f[8:2];
     assign _37514 = _37512 == _11812;
-    assign _37508 = _11806[1:0];
+    assign _37508 = port_f[1:0];
     assign _37510 = _37508 == _8311;
     assign _37511 = _37507 & _37510;
     assign _37515 = _37511 & _37514;
@@ -97186,7 +97186,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_37502),
           .Q(_37567) );
     assign _5294 = _37567;
-    assign _37568 = _11806[1:0];
+    assign _37568 = port_f[1:0];
     assign _37570 = _37568 == _6113;
     assign _37571 = _37507 & _37570;
     sg13cmos5l_dllrq_1
@@ -97347,7 +97347,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_37502),
           .Q(_37611) );
     assign _5308 = _37611;
-    assign _37612 = _11806[1:0];
+    assign _37612 = port_f[1:0];
     assign _37614 = _37612 == _6108;
     assign _37615 = _37507 & _37614;
     sg13cmos5l_dllrq_1
@@ -97759,8 +97759,8 @@ module tt_um_generic_account_js_asic (
     assign _37808 = _11118[2:2];
     assign _37807 = _11118[1:1];
     assign _37806 = _11118[0:0];
-    assign _37804 = _11621[6:6];
-    assign _37803 = _11621[7:7];
+    assign _37804 = port_wd[6:6];
+    assign _37803 = port_wd[7:7];
     assign _37805 = { _37803,
                       _37804 };
     always @* begin
@@ -97775,11 +97775,11 @@ module tt_um_generic_account_js_asic (
             _37810 <= _37809;
         endcase
     end
-    assign _37801 = _11621[4:4];
-    assign _37800 = _11621[5:5];
+    assign _37801 = port_wd[4:4];
+    assign _37800 = port_wd[5:5];
     assign _37802 = _37800 | _37801;
     assign _37811 = _37802 ? _37810 : pin_s0;
-    assign _37796 = _11806[1:0];
+    assign _37796 = port_f[1:0];
     assign _37798 = _37796 == _40144;
     assign _37799 = _37507 & _37798;
     assign _37812 = _37799 ? _37811 : _20259;
@@ -97799,7 +97799,7 @@ module tt_um_generic_account_js_asic (
     assign _20344 = _12002[14:14];
     assign _20345 = _20344 & _20269;
     assign _37828 = _20345 ? time_base : _37827;
-    assign _37829 = _37786 ? _11621 : _37828;
+    assign _37829 = _37786 ? port_wd : _37828;
     always @(posedge _5334 or posedge reset) begin
         if (reset)
             _37832 <= _11643;
@@ -98022,9 +98022,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_37502),
           .Q(_37893) );
     assign _5352 = _37893;
-    assign _37898 = _11806[8:2];
+    assign _37898 = port_f[8:2];
     assign _37900 = _37898 == _31464;
-    assign _37894 = _11806[1:0];
+    assign _37894 = port_f[1:0];
     assign _37896 = _37894 == _8311;
     assign _37897 = _37507 & _37896;
     assign _37901 = _37897 & _37900;
@@ -98202,9 +98202,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_37502),
           .Q(_37976) );
     assign _5370 = _37976;
-    assign _37981 = _11806[8:2];
+    assign _37981 = port_f[8:2];
     assign _37983 = _37981 == _31547;
-    assign _37977 = _11806[1:0];
+    assign _37977 = port_f[1:0];
     assign _37979 = _37977 == _8311;
     assign _37980 = _37507 & _37979;
     assign _37984 = _37980 & _37983;
@@ -98347,9 +98347,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_37502),
           .Q(_38030) );
     assign _5386 = _38030;
-    assign _38035 = _11806[8:2];
+    assign _38035 = port_f[8:2];
     assign _38037 = _38035 == _31601;
-    assign _38031 = _11806[1:0];
+    assign _38031 = port_f[1:0];
     assign _38033 = _38031 == _8311;
     assign _38034 = _37507 & _38033;
     assign _38038 = _38034 & _38037;
@@ -98479,9 +98479,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_37502),
           .Q(_38056) );
     assign _5394 = _38056;
-    assign _38061 = _11806[8:2];
+    assign _38061 = port_f[8:2];
     assign _38063 = _38061 == _40333;
-    assign _38057 = _11806[1:0];
+    assign _38057 = port_f[1:0];
     assign _38059 = _38057 == _8311;
     assign _38060 = _37507 & _38059;
     assign _38064 = _38060 & _38063;
@@ -98670,7 +98670,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_37502),
           .Q(_38165) );
     assign _5413 = _38165;
-    assign _38166 = _11806[1:0];
+    assign _38166 = port_f[1:0];
     assign _38168 = _38166 == _40144;
     assign _38169 = _37507 & _38168;
     sg13cmos5l_dllrq_1
@@ -98857,9 +98857,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_37502),
           .Q(_38227) );
     assign _5434 = _38227;
-    assign _38232 = _11806[8:2];
+    assign _38232 = port_f[8:2];
     assign _38234 = _38232 == _31777;
-    assign _38228 = _11806[1:0];
+    assign _38228 = port_f[1:0];
     assign _38230 = _38228 == _8311;
     assign _38231 = _37507 & _38230;
     assign _38235 = _38231 & _38234;
@@ -98917,7 +98917,7 @@ module tt_um_generic_account_js_asic (
     assign _20205 = ~ _5439;
     assign _20207 = _20205 & _20206;
     assign _20216 = _20207 & _20215;
-    assign _20203 = _11342 == _40144;
+    assign _20203 = port_op == _40144;
     assign _20204 = _20201 & _20203;
     assign _37782 = _20204 & _20216;
     assign _37784 = _37782 & _37783;
@@ -98985,7 +98985,7 @@ module tt_um_generic_account_js_asic (
     assign _20403 = _20392 | _20402;
     assign _20405 = _20403 & _20404;
     assign _37839 = _20405 & _37838;
-    assign _37452 = _11342 == _6113;
+    assign _37452 = port_op == _6113;
     assign _37453 = _20201 & _37452;
     assign _37840 = _37453 | _37839;
     assign _38308 = _37840 | _37416;
@@ -99026,12 +99026,12 @@ module tt_um_generic_account_js_asic (
           .Q(_38345) );
     assign _5446 = _38345;
     assign _37502 = ~ reset;
-    assign _38350 = _11806[8:2];
+    assign _38350 = port_f[8:2];
     assign _38352 = _38350 == _28310;
-    assign _38346 = _11806[1:0];
+    assign _38346 = port_f[1:0];
     assign _38348 = _38346 == _8311;
-    assign _37506 = _11342 == _6108;
-    assign _20201 = _11325[0:0];
+    assign _37506 = port_op == _6108;
+    assign _20201 = port_wr[0:0];
     assign _37507 = _20201 & _37506;
     assign _38349 = _37507 & _38348;
     assign _38353 = _38349 & _38352;
@@ -99226,9 +99226,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_28293),
           .Q(_38401) );
     assign _5451 = _38401;
-    assign _38406 = _11806[8:2];
+    assign _38406 = port_f[8:2];
     assign _38408 = _38406 == _11812;
-    assign _38402 = _11806[1:0];
+    assign _38402 = port_f[1:0];
     assign _38404 = _38402 == _8311;
     assign _38405 = _28304 & _38404;
     assign _38409 = _38405 & _38408;
@@ -99324,7 +99324,7 @@ module tt_um_generic_account_js_asic (
           .B(_5460),
           .X(_38445) );
     assign _5461 = _38445;
-    assign _38451 = _38438 ? _11621 : _38450;
+    assign _38451 = _38438 ? port_wd : _38450;
     always @(posedge _5461 or posedge reset) begin
         if (reset)
             _38454 <= _11643;
@@ -99435,7 +99435,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_28293),
           .Q(_38491) );
     assign _5474 = _38491;
-    assign _38492 = _11806[1:0];
+    assign _38492 = port_f[1:0];
     assign _38494 = _38492 == _6113;
     assign _38495 = _28304 & _38494;
     sg13cmos5l_dllrq_1
@@ -99597,7 +99597,7 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_28293),
           .Q(_38541) );
     assign _5489 = _38541;
-    assign _38542 = _11806[1:0];
+    assign _38542 = port_f[1:0];
     assign _38544 = _38542 == _6108;
     assign _38545 = _28304 & _38544;
     sg13cmos5l_dllrq_1
@@ -99803,9 +99803,9 @@ module tt_um_generic_account_js_asic (
           .RESET_B(_28293),
           .Q(_38608) );
     assign _5505 = _38608;
-    assign _38613 = _11806[8:2];
+    assign _38613 = port_f[8:2];
     assign _38615 = _38613 == _40333;
-    assign _38609 = _11806[1:0];
+    assign _38609 = port_f[1:0];
     assign _38611 = _38609 == _8311;
     assign _38612 = _28304 & _38611;
     assign _38616 = _38612 & _38615;
@@ -99984,8 +99984,8 @@ module tt_um_generic_account_js_asic (
     assign _38678 = _11118[2:2];
     assign _38677 = _11118[1:1];
     assign _38676 = _11118[0:0];
-    assign _38674 = _11621[6:6];
-    assign _38673 = _11621[7:7];
+    assign _38674 = port_wd[6:6];
+    assign _38673 = port_wd[7:7];
     assign _38675 = { _38673,
                       _38674 };
     always @* begin
@@ -100000,11 +100000,11 @@ module tt_um_generic_account_js_asic (
             _38680 <= _38679;
         endcase
     end
-    assign _38671 = _11621[4:4];
-    assign _38670 = _11621[5:5];
+    assign _38671 = port_wd[4:4];
+    assign _38670 = port_wd[5:5];
     assign _38672 = _38670 | _38671;
     assign _38681 = _38672 ? _38680 : pin_s14;
-    assign _38666 = _11806[1:0];
+    assign _38666 = port_f[1:0];
     assign _38668 = _38666 == _40144;
     assign _38669 = _28304 & _38668;
     assign _38682 = _38669 ? _38681 : _23095;
@@ -100119,9 +100119,9 @@ module tt_um_generic_account_js_asic (
           .Q(_38715) );
     assign _5535 = _38715;
     assign _28293 = ~ reset;
-    assign _38716 = _11806[1:0];
+    assign _38716 = port_f[1:0];
     assign _38718 = _38716 == _40144;
-    assign _28303 = _11342 == _6108;
+    assign _28303 = port_op == _6108;
     assign _28304 = _23045 & _28303;
     assign _38719 = _28304 & _38718;
     sg13cmos5l_dllrq_1
@@ -100181,7 +100181,7 @@ module tt_um_generic_account_js_asic (
     assign _23049 = ~ _5540;
     assign _23051 = _23049 & _23050;
     assign _23058 = _23051 & _23057;
-    assign _23047 = _11342 == _40144;
+    assign _23047 = port_op == _40144;
     assign _23048 = _23045 & _23047;
     assign _38434 = _23048 & _23058;
     assign _38436 = _38434 & _38435;
@@ -100249,8 +100249,8 @@ module tt_um_generic_account_js_asic (
     assign _23203 = _23192 | _23202;
     assign _23205 = _23203 & _23204;
     assign _28230 = _23205 & _28229;
-    assign _28227 = _11342 == _6113;
-    assign _23045 = _11325[14:14];
+    assign _28227 = port_op == _6113;
+    assign _23045 = port_wr[14:14];
     assign _28228 = _23045 & _28227;
     assign _28231 = _28228 | _28230;
     assign _38792 = _28231 | _23176;
@@ -100855,9 +100855,9 @@ module tt_um_generic_account_js_asic (
           .Q(_38901) );
     assign _5570 = _38901;
     assign _25576 = ~ reset;
-    assign _38902 = _11806[1:0];
+    assign _38902 = port_f[1:0];
     assign _38904 = _38902 == _40144;
-    assign _25580 = _11342 == _6108;
+    assign _25580 = port_op == _6108;
     assign _25581 = _25546 & _25580;
     assign _38905 = _25581 & _38904;
     sg13cmos5l_dllrq_1
@@ -100955,7 +100955,7 @@ module tt_um_generic_account_js_asic (
     assign _25826 = _25815 & _25825;
     assign _25828 = _25826 & _25827;
     assign _38955 = _25828 ? vdd : _38954;
-    assign _25548 = _11342 == _6113;
+    assign _25548 = port_op == _6113;
     assign _25549 = _25546 & _25548;
     assign _38956 = _25549 ? gnd : _38955;
     always @(posedge _5718 or posedge reset) begin
@@ -100968,8 +100968,8 @@ module tt_um_generic_account_js_asic (
     assign _25816 = ~ _5576;
     assign _25818 = _25816 & _25817;
     assign _25825 = _25818 & _25824;
-    assign _25814 = _11342 == _40144;
-    assign _25546 = _11325[18:18];
+    assign _25814 = port_op == _40144;
+    assign _25546 = port_wr[18:18];
     assign _25815 = _25546 & _25814;
     assign _38960 = _25815 & _25825;
     assign _38962 = _38960 & _38961;
@@ -100985,8 +100985,8 @@ module tt_um_generic_account_js_asic (
             _38978 <= _38975;
     end
     assign _5577 = _38978;
-    assign _39003 = _11806[4:0];
-    assign _39000 = _11342 == _8311;
+    assign _39003 = port_f[4:0];
+    assign _39000 = port_op == _8311;
     assign _39001 = _11326 & _39000;
     assign _39004 = _39001 ? _39003 : _40251;
     assign _39005 = ~ _39004;
@@ -101131,7 +101131,7 @@ module tt_um_generic_account_js_asic (
     assign _20004 = ~ _20003;
     assign _19922 = _19921 & _5592;
     assign _20005 = _19922 & _20004;
-    assign _38993 = _11806[11:11];
+    assign _38993 = port_f[11:11];
     assign _38992 = _12557 & _12567;
     assign _38994 = _38992 & _38993;
     assign _38998 = { _38994,
@@ -101760,12 +101760,12 @@ module tt_um_generic_account_js_asic (
     assign _11655 = _11329 == _5963;
     assign _11801 = _11655 ? _11800 : _11755;
     assign _11653 = _11329 == _6061;
-    assign _11806 = _11653 ? _11805 : _11801;
+    assign port_f = _11653 ? _11805 : _11801;
     always @(posedge _5718 or posedge reset) begin
         if (reset)
             _11971 <= _11970;
         else
-            _11971 <= _11806;
+            _11971 <= port_f;
     end
     assign _39320 = _11971[12:12];
     sg13cmos5l_dlhrq_1
@@ -102264,8 +102264,8 @@ module tt_um_generic_account_js_asic (
     assign _11560 = _11414 ? _8519 : _11558;
     assign _11412 = _11329 == _5974;
     assign _11584 = _11412 ? _11583 : _11560;
-    assign _11621 = _11246 ? _11620 : _11584;
-    assign _11406 = _11325 == _20001;
+    assign port_wd = _11246 ? _11620 : _11584;
+    assign _11406 = port_wr == _20001;
     assign _11407 = ~ _11406;
     assign _11401 = _11391 == _12836;
     assign _11398 = _11391 == _12843;
@@ -102321,7 +102321,7 @@ module tt_um_generic_account_js_asic (
     end
     assign _5602 = _39503;
     assign _11410 = _5602 & _11409;
-    assign _11641 = _11410 ? _11640 : _11621;
+    assign _11641 = _11410 ? _11640 : port_wd;
     always @(posedge _5718 or posedge reset) begin
         if (reset)
             _11644 <= _11643;
@@ -102407,7 +102407,7 @@ module tt_um_generic_account_js_asic (
     assign _11347 = _11229 & _11346;
     assign _39548 = _11347 ? gnd : _5606;
     assign _12569 = ~ _5606;
-    assign _12556 = _11342 == _40144;
+    assign _12556 = port_op == _40144;
     assign _12557 = _11326 & _12556;
     assign _12568 = _12557 & _12567;
     assign _12570 = _12568 & _12569;
@@ -102423,8 +102423,8 @@ module tt_um_generic_account_js_asic (
             _11329 <= _5971;
     end
     assign _11331 = _11329 == _6061;
-    assign _11342 = _11331 ? _6108 : _11340;
-    assign _11344 = _11342 == _6113;
+    assign port_op = _11331 ? _6108 : _11340;
+    assign _11344 = port_op == _6113;
     assign _11322 = _11306 & _11304;
     assign _11321 = _11306 & _11302;
     assign _11320 = _11306 & _11300;
@@ -102580,8 +102580,8 @@ module tt_um_generic_account_js_asic (
             _11243 <= _11240;
     end
     assign _11248 = _11243 & _11247;
-    assign _11325 = _11248 ? _11324 : _20001;
-    assign _11326 = _11325[19:19];
+    assign port_wr = _11248 ? _11324 : _20001;
+    assign _11326 = port_wr[19:19];
     assign _11345 = _11326 & _11344;
     assign _39550 = _11345 ? gnd : _39549;
     always @(posedge _5718 or posedge reset) begin
