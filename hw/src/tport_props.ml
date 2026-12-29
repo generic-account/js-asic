@@ -565,6 +565,10 @@ let create (i : _ I.t) =
             (eq m.sr gacc)
     ; (q0v &: q0tx &: q0rep &: ~:q0seg) ==> (~:q0arb &: ~:q0keep &: (q0n ==:. d - 1))
     ; (q1v &: q1tx &: q1rep &: ~:q1seg) ==> (~:q1arb &: ~:q1keep &: (q1n ==:. d - 1))
+    ; (* the last item accepted is the pending one, or else a repeating TX
+         head (its n reloads from it) *)
+      q1v ==> eq gn q1n
+    ; (q0v &: ~:q1v &: q0tx &: q0rep &: ~:q0seg) ==> eq gn q0n
     ; (* a TX word that does not repeat: its unsent bits are in the reads'
          register below the reads (its data shifted by the reads done) *)
       (q0v &: q0tx &: ~:q0rep)
