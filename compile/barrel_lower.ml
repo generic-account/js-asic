@@ -5379,7 +5379,8 @@ let uniform st (line : line) port =
   let untils = List.filter_map (fun (_, _, its) -> find_until its) recvs in
   let u_lend =
     match untils with
-    | u :: rest when ft.lend && List.for_all (fun u' -> u' == u || (try u' = u with Invalid_argument _ -> false)) rest -> Option.map (fun k -> (u, k)) (lend_net st u)
+    (* F2: only for a line that pins (u_stuff): lend_net takes a net *)
+    | u :: rest when ft.lend && u_stuff <> None && List.for_all (fun u' -> u' == u || (try u' = u with Invalid_argument _ -> false)) rest -> Option.map (fun k -> (u, k)) (lend_net st u)
     | _ -> None
   in
   let u_hs =

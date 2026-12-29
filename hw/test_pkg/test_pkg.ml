@@ -284,3 +284,21 @@ let%expect_test "package: channels host to thread and back, the host reads a wor
   Stdio.printf "ok\n";
   [%expect {| ok |}]
 ;;
+
+(* ---- F2 line / R6' odr ---- *)
+(* The package's port features: with the pin mux, port 1 (uio) has the
+   line coding (stuff, nrzi, lend, pair) and every od port the registered
+   oe (odr); without it (default: today's chip) no port has either. *)
+let%expect_test "package tokens: line coding on port 1, odr on the od ports (mux packages); none without the mux" =
+  let bad = ref [] in
+  for p = 0 to Chip.ports - 1 do
+    let f = Chip.port_feat p in
+    let line = f.stuff || f.nrzi || f.lend || f.pair in
+    let want_line = pkg.mux && p = 1 in
+    if Bool.(line <> want_line) || (line && not (f.stuff && f.nrzi && f.lend && f.pair)) then bad := Printf.sprintf "port %d line" p :: !bad;
+    if Bool.(f.odr <> (pkg.mux && f.od)) then bad := Printf.sprintf "port %d odr" p :: !bad
+  done;
+  Stdio.print_endline (if List.is_empty !bad then "ok" else String.concat ~sep:", " (List.rev !bad));
+  [%expect {| ok |}]
+;;
+(* ---- end F2 / R6' ---- *)

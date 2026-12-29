@@ -28,7 +28,11 @@
       item not marked last; over at a result while one is unread and not
       being read; mis and lost at reads by the readback rule.
    4. Pin and oe: level and drive change only at the spec's events (or
-      STOP); oe = drive and, open-drain, the level is 0.
+      STOP); oe = drive and, open-drain, the level is 0 (exactly, in
+      every cycle; with odr, R6', the port's oe is a flop loaded with that
+      value of the next state, so the same check proves the flop equal to
+      the gate it replaces: the per-class proofs of the mux packages have
+      odr; hw/test/test_tport.ml checks that it is a register).
    5. Clock out (co): ck = cpol except in a word's bit, where it is cpol ^
       cpha from the E_change to the E_read and the opposite from the
       E_read to the next E_change (a function of the timing machine's
