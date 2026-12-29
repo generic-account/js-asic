@@ -1,0 +1,5 @@
+# burst sweep verif/e2e_hw/grid.toml --backend gce --machine c2d-standard-8 --workers 7 --parallel 1 --max-hours 4: every scenario, one task each
+command = "MEM=8000000000 bash verif/e2e_hw/burst_task.sh {scenario} {timeout}"
+[grid]
+scenario = ["uart_tx_p16_n2", "uart_rx_p16_n2_d2", "uart_rx_p16_n2_d2_g", "uart_rx_p16_n2_d0_brk8", "spi_target_rd_h6_c20_s2_h2_g40_r40", "spi_target_rd_h6_c20_s2_h2_g40_r12", "spi_target_h6_c20_s2_h2_g40_r40"]
+timeout = [12000]
