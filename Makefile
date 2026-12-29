@@ -61,14 +61,21 @@ rev: hand
 # pnr (not part of rev): src/ as the TT GDS action builds it (make gen's
 # src/<top>.v and src/config.json); commit and push, and
 # .github/workflows/gds.yaml runs LibreLane (~70 Actions minutes).
-# PKG=<package> (hw/pkg/pkg.ml): that package's chip and
+# PKG=<package> (hw/pkg/pkg.ml) is required: the default package does not
+# route (docs/studies/packages.md). Writes that package's chip and
 # src/config_<PKG>.json (tools/pnr_pkg.py: the PnR study's config, the 1P
-# floorplan) instead.
+# floorplan) as src/config.json. The issue rule is C (the only one).
+ifneq ($(filter pnr,$(MAKECMDGOALS)),)
+ifeq ($(PKG),)
+$(error make pnr: PKG=<package> required (hw/pkg/pkg.ml; the default package does not route))
+endif
+ifeq ($(wildcard src/config_$(PKG).json),)
+$(error make pnr: no src/config_$(PKG).json for package $(PKG))
+endif
+endif
 pnr: gen
-ifneq ($(PKG),)
 	CHIP_PKG=$(PKG) _build/default/hw/bin/gen.exe src formal
 	cp src/config_$(PKG).json src/config.json
-endif
 	@echo "src/ holds the barrel top and its config: commit and push to run the gds workflow"
 
 # docs/verification.md: translation validation of the barrel ISA A programs
