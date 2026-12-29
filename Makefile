@@ -97,4 +97,4 @@ formal-isa:
 	mkdir -p $(ISA_DIR)/src
 	BARREL_VARIANT=C _build/default/hw/bin/gen.exe $(ISA_DIR)/src $(ISA_DIR) > /dev/null
 	verif/hw/isa.sh $(ISA_DIR) $(ISA_JOBS) $(ISA_TASKS)
-	@! grep -q "FAILED\|ERROR" $(ISA_DIR)/results.md
+	@! grep -q "FAILED\|ERROR\|UNKNOWN\|TIMEOUT\|not all" $(ISA_DIR)/results.md

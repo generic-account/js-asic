@@ -12,7 +12,7 @@ share their interfaces (the ISA semantics, the IR semantics, the bit slot).
                                    │
  ISA A program ── (2) translation validation (verif/tv) ──┘
       │
- (1) RTL refines ISA (hw/src/bisa_spec.ml + per-instruction SBY; other job)
+ (1) RTL refines ISA (hw/src/bisa_step.ml + per-instruction SBY: make formal-isa)
       │
  (3b) line lemmas: bit slots <-> waveforms (verif/spec/line_*.ml)
  timing: deadlines per slot (compile/barrel_check.ml, xcheck; separate)
@@ -23,17 +23,50 @@ share their interfaces (the ISA semantics, the IR semantics, the bit slot).
 
 ## What each layer proves
 
-### (1) RTL refines the ISA (not this job)
+### (1) RTL refines the ISA (hw/src/barrel_isa_props.ml, `make formal-isa`)
 
-`hw/src/bisa_spec.ml` plus per-instruction SBY proofs. The one connection
-to the rest is the module signature `Isa_sem.SEM` (verif/tv/isa_sem.ml):
-the data semantics (ALU, condition codes, CRC step) that TV uses. Today
-the implementation is `Barrel_check_sem`, a symbolic copy of
-`compile/barrel_check.ml`'s interpreter. A differential self-test checks
-it against that interpreter on every run (every op of `Bisa.alu_ops`,
-21 today, x 400 random operand sets; the CRC step follows the RTL's
-crc_steps: a 32-bit engine, narrow CRCs MSB-aligned). When bisa_spec lands, it replaces `Barrel_check_sem` behind the
-same signature, and layers 1 and 2 then share one ISA semantics.
+The barrel (issue variant C, `BARREL_VARIANT=C`) runs each ISA A
+instruction as the ISA says. The reference is `Bisa_step` (hw/src/
+bisa_step.ml): one instruction of one thread at the barrel's buses (data
+SRAM, channels, port and cond commands, the result it takes), built on
+`Bisa_sem`, the one executable definition of the data semantics that
+barrel_check and TV also use. Its decode is `Bisa.decode_a`'s: fields a
+word's op does not read are don't-cares, so a decoder that reads them is
+caught (the bugs below).
+
+Method: `Barrel.create_probed` (the chip's barrel plus probes; the chip
+netlist is unchanged) with every input free, a symbolic thread T
+(anyconst c_tid), SBY k-induction (smtbmc bitwuzla, depth 6). For T's
+instruction in X (not cancelled):
+
+- its address is the ghost next pc (the previous op's next pc, a W
+  retry's own address, the host's start pc), or, if it came from an ~on
+  vector, the vector of the lowest armed entry whose source was high at
+  issue;
+- pre-state: T's context at X, the RF with W's write of the same cycle
+  (an older op of T) applied;
+- X: data SRAM writes, channel and cond-read requests equal the spec's;
+  each read the spec makes is made;
+- X+1 (W): port and cond commands (op, flags under the spec's mask, the
+  word under its mask when used), the taken result, the retry (replay),
+  and T's flags, T, LR, ~on entries, run state and error equal the spec's;
+- X+2: T's registers and its OUTC stash equal the spec's.
+
+The infra task proves the lemmas the classes use as induction strengthening:
+frame (T's state changes only by T's ops or the host), the ghost pc against
+the RTL's pc and D's pcd, a cancelled op does nothing, the time base, T
+reached. The cover task shows each class reaches its X+2 check from reset
+(the proofs are not vacuous).
+
+Assumptions: the host starts or stops T only with nothing of T in F, D, X,
+W, and starts it only when it is not running (bhost's protocol: a restart
+racing an issue would run the old pc's word); T's words are encodable
+(`Bisa_step.encodable`: no port op on 20..23, only the cond ops on 24..31,
+no DRV level 3, no wide CRC on an odd rd); bchan's t_ok answers a request
+only. ~on: a fire is checked for soundness (armed, source high, lowest
+entry), not for promptness (fire_ok may defer it: timing's).
+
+Results: see "Layer 1 (this run)" below. Bugs found are listed there.
 
 ### (2) Each compiled program equals its DSL source (verif/tv)
 
@@ -169,9 +202,11 @@ arbitration.
 
 For a protocol P on the barrel chip:
 
-1. Layer 1: the chip runs the ISA A program as Isa_sem/Isa_exec say. This
-   holds when bisa_spec equals the `SEM` implementation, which the
-   self-test checks against barrel_check today.
+1. Layer 1: the barrel runs each ISA A instruction as Bisa_step says
+   (make formal-isa, all classes proved, variant C), with Bisa_sem's
+   data semantics, the same functor TV (isa_sem.ml) and barrel_check
+   instantiate. The port/channel side of Bisa_step and TV's isa_exec.ml
+   are two readings of bisa.ml sections 1-3 (not one definition yet).
 2. Layer 2: every ISA trace over the named inputs equals an Irsem trace
    of the DSL program over the same inputs: same steps, same slots, same
    host words, same end.
@@ -188,7 +223,7 @@ each:
 
 | interface | shared object | check |
 |---|---|---|
-| 1↔2 | `Isa_sem.SEM`, plus the port/channel model in isa_exec.ml (bisa.ml sections 1–3) | selftest vs barrel_check; port model by review |
+| 1↔2 | `Bisa_sem` (data: one functor for RTL proofs, TV, barrel_check); the port/channel model: Bisa_step (RTL side) and isa_exec.ml (TV side), both from bisa.ml sections 1–3 | data by construction; port model by review |
 | 2↔3a | Irsem, one implementation; TV and spec both call it | by construction |
 | 3a↔3b | the bit slot: one per port shift, rx = the sample, oe/tx = the drive | line lemmas state it in these terms |
 | 2↔timing | ISA program and certificate addresses | xcheck (barrel_check vs compiler bound) |
@@ -456,8 +491,11 @@ Left:
 - TV ~on cuts: TV cuts at handler addresses, but on the IR side ~on
   firing is not explored (`oracle.cuts = false`). An ~on taken at an
   arbitrary point is checked by the spec layer only.
-- Layer 1 is the other job's; TV's `SEM` is barrel_check's semantics
-  until bisa_spec replaces it.
+- Layer 1 (barrel_isa_props.ml): the host protocol for start / stop,
+  encodable words (`Bisa_step.encodable`), bchan's t_ok answers a request,
+  and ~on fire promptness is not checked (soundness only). The other
+  chip blocks (tports, bchan, cond, sched) are free inputs there; their
+  own formal/*.sby and the chip miter (verif/e2e_hw) cover them.
 - CAN: no frame monitor yet (follow-up).
 
 ## How to add a protocol monitor

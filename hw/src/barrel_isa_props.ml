@@ -1,5 +1,5 @@
 (* The barrel RTL refines ISA A, one instruction at a time (docs/
-   verification.md layer 1; formal/barrel_isa.sby). Barrel.create_probed
+   verification.md layer 1; verif/hw/barrel_isa.sby, make formal-isa). Barrel.create_probed
    with every input free; a symbolic thread [c_tid] (anyconst in the
    harness: the proof holds for every thread). The reference is
    Bisa_step over Signal (its data semantics Bisa_sem's).
@@ -12,7 +12,9 @@
    - the word: the program SRAM's output in its D cycle (free);
    - pre-state: T's context at X; its registers: the RF, with the W
      stage's write of this cycle (an older op of T) applied;
-   - X: the data SRAM, channel and cond-read requests equal the spec's;
+   - X: the data SRAM writes, channel and cond-read requests equal the
+     spec's; every read the spec makes is made (an extra read has no
+     effect: POP? on empty reads and drops the word);
    - X+1 (W): the port / cond commands, the result taken (p_rd), the
      retry (replay) equal the spec's; T's flags, T, LR, ~on entries,
      running / done / failed / err equal the spec's X part;
@@ -106,6 +108,7 @@ module O = struct
   type 'a t =
     { ok_infra : 'a
     ; ok_cls : 'a list [@length List.length classes]
+    ; reach_cls : 'a list [@length List.length classes] (* the class's r_ok is checked (cover: not vacuous) *)
     ; legal : 'a
     }
   [@@deriving hardcaml ~rtlmangle:false]
@@ -317,6 +320,7 @@ let create (i : _ I.t) : _ O.t =
     List.map classes ~f:(fun (_, inc) ->
       implies (mine_x &: inc word_x) x_ok &: implies (v1 &: inc word1) w_ok &: implies (v2 &: inc word2) r_ok)
   in
+  let reach_cls = List.map classes ~f:(fun (_, inc) -> v2 &: inc word2) in
   (* assumptions *)
   let busy_t = mine_f |: mine_d |: mine_x_any |: mine_w_any in
   let legal =
@@ -325,5 +329,5 @@ let create (i : _ I.t) : _ O.t =
     &: implies mine_x (S.encodable word_x)
     &: implies bi.ch_t_ok (o.ch_push |: o.ch_pop)
   in
-  { ok_infra = infra; ok_cls; legal }
+  { ok_infra = infra; ok_cls; reach_cls; legal }
 ;;

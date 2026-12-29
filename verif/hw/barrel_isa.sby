@@ -1,11 +1,12 @@
 # The barrel RTL refines ISA A per instruction (hw/src/barrel_isa_props.ml,
 # docs/verification.md layer 1). One task per instruction class (k-induction:
 # prove; the infra task proves the frame / ghost lemmas the classes rely on),
-# plus bmc_<class> bounded runs from reset. Variant C (BARREL_VARIANT=C):
+# and cover: each class's step reaches its X+2 check from reset (not vacuous). Variant C (BARREL_VARIANT=C):
 # barrel_isa_props.v and harness_barrel_isa.sv are written by
 # `make formal-isa` (gen.exe with BARREL_VARIANT=C).
 [tasks]
 infra
+cover
 ADD_r
 ADD_i
 ADDC_r
@@ -95,12 +96,15 @@ UNDEF
 [options]
 mode prove
 depth 6
+cover: mode cover
+cover: depth 16
 multiclock off
 
 [engines]
-smtbmc yices
+smtbmc bitwuzla
 
 [script]
+cover: read -define COVER -define NO_INFRA
 ADD_r: read -define CHECK_ADD_r
 ADD_i: read -define CHECK_ADD_i
 ADDC_r: read -define CHECK_ADDC_r
