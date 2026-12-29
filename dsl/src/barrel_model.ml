@@ -596,6 +596,9 @@ and emit_char st fr =
       crc_feed st fr 8;
       fr.chars <- save;
       op st (3 + if parity then 4 else 0);
+      (* r4-fuzzfix (D4, D7): MSB first the BREV; NRZI the character's coding *)
+      if not fr.lsb then op st 1;
+      if fr.nrzi then op st 13;
       event st Out nbits
 
 let get_char_bits st fr n =
@@ -608,6 +611,8 @@ let get_char_bits st fr n =
         event ~rx:fr.frecv st In nbits;
         op st (1 + (if el then 1 else 0) + if parity then 7 else 0);
         op st 1;
+        (if not fr.lsb then op st 1);
+        if fr.nrzi then op st 7 (* r4-fuzzfix (D4, D7) *);
         let save = fr.chars in
         fr.chars <- None;
         crc_feed st fr 8;
@@ -719,10 +724,20 @@ let drain_checked st =
 
 let put_const st fr (c : expr) =
   let n = const_bits c in
+  (* r4-fuzzfix (D6): inside a crc or parity each word is fed (LDI, the feed) *)
+  let fed = (fr.crcs <> [] || fr.pars > 0) && fr.chars = None in
   match (fr.fsoft, fr.chars) with
-  | None, None -> fr.pend <- List.rev_append (wire_bits fr c) fr.pend
+  | None, None when not fed -> fr.pend <- List.rev_append (wire_bits fr c) fr.pend
   | _ ->
-      let rec go n = if n > 0 then (put_word st fr (min 15 n); go (n - 15)) in
+      if fed then flush_pending st fr;
+      let wmax = if fr.fsoft = None && fr.chars = None then 16 else 15 in
+      let rec go n =
+        if n > 0 then (
+          let k = min wmax n in
+          if fed then (op st 1; crc_feed st fr k);
+          put_word st fr k;
+          go (n - k))
+      in
       go n
 
 (* the soft subroutines (stuffing, pulses): the worst bit's path, the flush, the code *)
@@ -853,6 +868,8 @@ and item st fr ~sending (n : node) =
               | None, None ->
                   crc_feed st fr n;
                   op st 1;
+                  if not fr.lsb then op st 4 (* r4-fuzzfix D5: MOV, down by n - c *);
+                  if fr.nrzi then op st 16 (* r4-fuzzfix D9: the coding, its level at c *);
                   event st Out n)
             done);
         match into with
@@ -935,6 +952,7 @@ and item st fr ~sending (n : node) =
         fr.pars <- fr.pars + 1;
         items st fr ~sending over;
         fr.pars <- fr.pars - 1;
+        flush_pending st fr;
         if xor_out land 1 = 1 then op st 1;
         if sending then put_word st fr 1
         else (
@@ -1684,6 +1702,13 @@ and step st (n : node) =
       st.last <- None;
       if el <> None then op st 1;
       Option.iter (watch st) (Cond_net.wait_cond c);
+      Option.iter (fun x -> if Cond_net.level_first x then op st 2) (Cond_net.wait_cond c) (* r4-fuzzfix D8 *);
+      (* r4-fuzzfix D10: the WAIT's sources (Cond_net's limit, as the compiler) *)
+      (match c.e with
+      | Const _ -> ()
+      | _ -> (
+          let timer = t <> None || match el with Some x -> x.width > 16 | None -> false in
+          try Cond_net.check_wait ~timer c with Cond_net.Unsupported m -> if not (List.mem m st.issues) then st.issues <- st.issues @ [ m ]));
       (match t with None -> op st 1 | Some (Cycles n) -> op st (timer n) | Some (Cycles_of (x, _)) -> op st (eval st x + 2 + if x.width >= 16 then 4 else 0));
       if el <> None then op st 6;
       if t <> None && else_ <> [] then (

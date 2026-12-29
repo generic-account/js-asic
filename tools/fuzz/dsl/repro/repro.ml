@@ -54,6 +54,7 @@ let cases =
     ( "wait_channel_or_pin",
       "checker accepts; the compiler refuses (a WAIT has 2 sources)",
       single [ Wait (Op2 ("|:", Has_data "inq", Is ("i1", true)), Some (100, [])); Push ("out", K (16, 1)) ] );
+    ( "negated_has_data", "checker refuses (a channel term under ~:)", single [ Wait (Not (Has_data "inq"), Some (100, [])); Push ("out", K (16, 1)) ] );
     ( "stuffed_after_parity",
       "checker accepts (P = 64); the image refuses: slots > 8",
       { (single ~period:64 [ Send ("l0", [ Reserved (K (3, 0)); crc ~cw:1 ~poly:1 [ Field ("g", None) ]; Stuffed { after = 3; selse = None; sover = [ Field ("b", None) ] } ]) ])

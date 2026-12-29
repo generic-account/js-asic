@@ -769,6 +769,9 @@ module Barrel : sig
       process is not refused on the [words] estimate alone, and a chip
       whose estimate is over the SRAM is checked on the compiled counts. *)
 
+  val compiled_slots : (Ir.instance -> int option option) option ref
+  (** r4-fuzzfix: the compiled slots ([Some None]: over 8), when a backend links one; the chip check takes them over the estimate. *)
+
   val of_ir : ?sram_words:int -> Ir.process -> needs
   (** [needs] of an IR process (a backend's, e.g. xcheck/) *)
 

@@ -2109,6 +2109,13 @@ module Barrel = struct
   let compiled_words : (instance -> int option) option ref = ref None
   (* /r4-h3fix *)
 
+  (* r4-fuzzfix (fuzz D10): an instance's slots as the compiler's timing
+     analysis has them (compile/barrel.ml registers it: the image's own
+     check), when a backend links one: [Some (Some s)], [Some None] over 8
+     (the image refuses it), [None] not compiled. The estimate fitted
+     where the compiled code did not (about 0.4% of fuzzed programs). *)
+  let compiled_slots : (instance -> int option option) option ref = ref None
+
   let needs ?(sram_words = default_sram_words) (p : process) =
     let b = M.build p.p_name p in
     let xs = List.map (fun x -> xfer_of (M.analyse x)) b.b_xfers in
@@ -2127,7 +2134,6 @@ module Barrel = struct
       List.filter_map (fun (x : xfer) -> Option.map (fun m -> "process " ^ p.p_name ^ ": " ^ m) x.problem) xs
       @ List.map (fun m -> Printf.sprintf "process %s: %s" p.p_name m) b.b_issues
       @ over "machine ~on entries armed at once" b.b_ons ons
-      @ List.map (fun m -> "process " ^ m) b.b_issues
       @ (if b.b_words > sram_words && !compiled_words = None then [ Printf.sprintf "process %s: about %d program words; the program SRAM holds %d" p.p_name b.b_words sram_words ] else [])
     in
     { process = p.p_name; slots; pauses; xfers = xs; ports = b.b_ports; clocks = b.b_clocks; watches = b.b_watches; low = b.b_low; flags = b.b_sflags; ons = b.b_ons; words = b.b_words; problems }
@@ -2152,6 +2158,25 @@ module Barrel = struct
   let chip_problems ?(sram_words = default_sram_words) prog (instances : instance list) =
     let ns = List.map (fun (i : instance) -> (i, needs ~sram_words i.process)) instances in
     let th = List.length instances in
+    (* r4-fuzzfix D10: the compiled slots where the estimate fits *)
+    let compiled_over = ref [] in
+    let ns =
+      match !compiled_slots with
+      | None -> ns
+      | Some f ->
+          List.map
+            (fun ((i : instance), n) ->
+              match n.slots with
+              | None -> (i, n)
+              | Some e -> (
+                  match f i with
+                  | Some (Some s) -> (i, { n with slots = Some (max e s) })
+                  | Some None ->
+                      compiled_over.contents <- !compiled_over @ [ Printf.sprintf "program %s: %s: its compiled code needs more than %d slots (the compiler's timing analysis; the estimate %d)" prog i.i_name slots e ];
+                      (i, n)
+                  | None -> (i, n)))
+            ns
+    in
     let sl = List.fold_left (fun a (_, n) -> match (a, n.slots) with Some a, Some s -> Some (a + s) | _ -> None) (Some 0) ns in
     (* with the pin mux a pin we clock through a clock net needs no port *)
     let po = List.fold_left (fun a (_, n) -> a + n.ports - if pkg.mux then n.clocks else 0) 0 ns in
@@ -2170,7 +2195,8 @@ module Barrel = struct
     in
     (* /r4-h3fix *)
     let who f = String.concat ", " (List.map (fun ((i : instance), n) -> Printf.sprintf "%s %s" i.i_name (f n)) ns) in
-    (if th > threads then [ Printf.sprintf "program %s: %d threads; the barrel has %d" prog th threads ] else [])
+    !compiled_over
+    @ (if th > threads then [ Printf.sprintf "program %s: %d threads; the barrel has %d" prog th threads ] else [])
     @ (match sl with
       | Some s when s > slots -> [ Printf.sprintf "program %s: its threads need %d slots (%s); the slot table has %d" prog s (who (fun n -> so n.slots)) slots ]
       | _ -> [])
