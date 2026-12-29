@@ -6,8 +6,9 @@
 #   defining [programs : (string * Protodsl.Proto.program) list]) and
 #   NAME_test.ml (the bench, using Harness; defines [run : unit -> unit]).
 #   h3build/NAME/i : interp bench (+ "-jsc": jsc -target barrel-a -v report
-#                    of NAME.programs; run with JS_ASIC_TARGET=barrel for
-#                    the barrel checker)
+#                    of NAME.programs)
+#   h3build/NAME/c : the same with the barrel checker (h3build/barrel_target:
+#                    a -linkall library that sets Proto.target first)
 #   h3build/NAME/e : the same bench on the barrel RTL (E2e.Interp; run with
 #                    E2E_OUT=/dev/stdout [E2E_MAX_CYCLES=n]). NOE2E=1 skips
 #                    it (the lang-ext worktree, whose compiler refuses v2).
@@ -28,6 +29,10 @@ cat > "$D/i/dune" <<EOD
 (executable (name main) (modules harness jscrep $N ${N}_test main)
  (libraries protodsl protointerp jscompile hardcaml) (preprocess (pps ppx_proto)))
 EOD
+mkdir -p "$H/barrel_target" "$D/c"
+echo '(library (name barrel_target) (libraries protodsl) (library_flags (-linkall)))' > "$H/barrel_target/dune"
+echo 'let () = Protodsl.Proto.target := Protodsl.Proto.Barrel { sram_words = Protodsl.Proto.default_sram_words }' > "$H/barrel_target/barrel_target.ml"
+sed 's/(libraries protodsl /(libraries barrel_target protodsl /' "$D/i/dune" > "$D/c/dune"
 cat > "$D/i/main.ml" <<EOD
 let () =
   if Array.mem "-jsc" Sys.argv then Jscrep.report ${N^}.programs
@@ -37,6 +42,7 @@ let () =
     exit (if !Harness.failures > 0 then 1 else 0)
   end
 EOD
+cp "$D/i/main.ml" "$D/c/main.ml"
 if [ -z "$NOE2E" ]; then
 cat > "$D/e/dune" <<EOD
 (copy_files# $REL/$N.ml)

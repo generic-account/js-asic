@@ -6,7 +6,7 @@ reference interpreter (`interp/`) and the barrel compiler (`compile/`).
 
 - `src/proto.mli`: the whole language. Start here.
 - `src/limits.ml`: the language's fixed limits (the same for every target).
-- `src/barrel_model.ml`: the barrel target's cost model (`JS_ASIC_TARGET=barrel`).
+- `src/barrel_model.ml`: the barrel target's cost model (`Proto.target := Barrel _`).
 - `examples/`: UART, I2C (controller and target), an SPI target, a CAN node
   with fault confinement, an SWD host, 10BASE-T Ethernet, a glitch
   generator, and `boards.ml`, the programs that place them on the chip.
@@ -25,7 +25,8 @@ dune test --root .   # builds every program, prints summaries and the negative c
 - It runs each placed process as an **engine**: on the barrel chip
   (docs/barrel-rtl.md), a thread of an 8-thread barrel with timed ports.
   There is no CPU. Without a target (the default) a build checks the
-  language's rules only; `JS_ASIC_TARGET=barrel` adds the barrel chip's
+  language's rules only; the barrel target (`Proto.target`, set before
+  any declaration: tools/rev/check.sh) adds the barrel chip's
   resource and deadline checks (proto.mli: Targets).
 - A process runs on one engine. Timing is exact: every step has a stated
   cost in cycles (about one per operation per 16 bits), the checker

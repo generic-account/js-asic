@@ -1,5 +1,5 @@
-(* The lang-ext tests; name tests to run only those. JS_ASIC_JITTER=seed:extra
-   runs every bench with jittered run costs (Interp.create ~jitter). *)
+(* The lang-ext tests; name tests to run only those. Jittered run costs:
+   t_ext_timing's benches (Interp.create ~jitter). *)
 open Harness
 
 let () =
