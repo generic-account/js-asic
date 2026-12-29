@@ -305,6 +305,9 @@ Outside the subset `cv` says `unsupported: ...` (not PROVED).
 | port contract (tport section 3) | one definition, `hw/src/tport_contract.ml`; tport_props' ghost uses it and checks the plain timer's event times against it (make formal); cv and isa_exec call it. Barrel-side figures (pipe, sync) stay Barrel_model's (A8) |
 | `Ir_eval` (expressions) | one definition (functor) |
 | IR side of cv | the interpreter itself, `Interp.Make (Symd)`; the walker is deleted |
+| `Symd` (the symbolic domain, verif/cert/symd.ml) | trusted, ~190 lines: terms for values and times, a branch a fork (solver-pruned), the outside world's inputs (wire at a cycle, the cycle of an edge, a host word and its cycle) and run lengths as fresh symbols |
+| witnesses (cv) | not trusted: a wrong witness can only refute |
+| the outside world (assumed) | host words' cycles below 2^28, a channel's words in order; run lengths below 2^30; to_host room (no slow host yet, section 9.2) |
 | obligation generator (cv's pairing) | trusted, ~250 lines |
 | certificate reader | trusted, small; a wrong certificate can only refute |
 | SMT solver (bitwuzla / z3) | trusted; can cross-check by running both |
@@ -410,6 +413,39 @@ the RX re-arm and over) refutes:
 The fix is the compiler's or the board's (owner): a tick select chosen
 at run time from the divisor, or a `~max` on the divisor (the checker
 then rejects a larger one), or an 8192-cycle cap in the DSL's period.
+
+### 9.2 The interpreter as the IR side (r4-cert2)
+
+`Interp.Make (D)`: the interpreter over a domain (values, bits, times,
+levels; `D.symbolic` splits only where time passes or the outside world
+is read). `Interp` is `Make (Concrete)`: test_interp, test_ext, heldout
+and heldout -jitter give the same outputs and the same per-test hashes
+of every drive, read, pop and push as before. cv's walker is deleted;
+its IR side is `Interp.Make (Symd)`, run from each cut (`segment`).
+
+Findings on the way (each a fault of the old walker, i.e. of having two
+definitions):
+- the IR's time at a cut is its earliest, not its only: a segment starts
+  with a run (a pop that tests its FIFO before the word comes would
+  otherwise take the slow path and start the frame a cycle after the
+  previous one's release, where the chip starts it back to back);
+- a var is compared at a cut only if live there (read before written on
+  some IR path from it, or live at the next cut through its value);
+- bitwuzla's incremental mode: one pair query took 5 s alone and over
+  10 minutes after the prune queries; cv now uses a fresh solver per
+  pair query.
+
+With the 16-bit transcription of a / b (before 9.1's merge) uart's
+transmitter PROVED (503 s locally, nice'd). With 9.1's contract both
+instances refute on the divisor (9.1); with the divisor below 8192
+assumed for a diagnostic run, see the hand-back.
+
+Step 1(d), the host FIFOs: not done. The DSL drops a word pushed into a
+full to_host FIFO (and flags it), the ISA's PUSH blocks while full: no
+finite FIFO model can make both agree for a slow host. The core
+(docs/studies/dsl-core.md) defines Push as blocking, which removes the
+difference. Today each segment starts with an empty to_host FIFO (the host has drained it: an assumption) and cv checks no push in it is dropped; that is
+the stand-in until then.
 
 ## 10. Open questions for the owner
 
