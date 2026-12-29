@@ -80,3 +80,54 @@ let () =
   Printf.printf "core_interp smoke: sent %s, got %s (%d tx edges) %s\n" (String.concat " " (List.map (Printf.sprintf "%02x") bytes))
     (String.concat " " (List.map (Printf.sprintf "%02x") got)) !edges (if got = bytes then "PASS" else "FAIL");
   if got <> bytes then exit 1
+
+(* the coder: a word sent under a code is its cells (Linecoder.encode),
+   one cell a bit time (a + b = 10 cycles); then received back on a
+   loopback under the same code (a = 5: mid cell) *)
+let coded name (code : Linecoder.t) =
+  let c0 = { (coder Low) with code; timing = Rate { a = K 5; b = K 5 } } in
+  let p =
+    {
+      proc with
+      pr_name = "core_coded";
+      transactions =
+        [
+          { tr_name = "tx"; blocks = [ { name = "a"; body = [ Config (tx, c0); Put (tx, word ~drive:true (K 0xA5) 8, None); Put (tx, Seg { level = `Low; len = K 0 }, None); End None ] } ] };
+          { tr_name = "rx"; blocks = [ { name = "a"; body = [ Config (rx, c0); Put (rx, word ~read:true (K 0) 8, None); Get (rx, r1, 8); Push (cout, R r1); End None ] } ] };
+        ];
+    }
+  in
+  CI.register p;
+  let ir_pin name id = { Protodsl.Ir.pin_name = name; pin_id = id; kind = Protodsl.Ir.Output; min_gap = None } in
+  let i n pins = { Protodsl.Ir.i_name = n; process = { p_name = "core_coded"; transactions = [] }; pins } in
+  let prog = { Protodsl.Ir.prog_name = "coded"; instances = [ i "t" [ (ir_pin "tx" 0, Uo 0); (ir_pin "rx" 1, Ui 1) ]; i "r" [ (ir_pin "tx" 0, Uo 1); (ir_pin "rx" 1, Ui 0) ] ]; copies = [] } in
+  let c = CI.create prog in
+  let lv = Array.make 400 false in
+  for k = 0 to 399 do
+    if k = 20 then (CI.start c "t" "tx"; CI.start c "r" "rx");
+    let o = CI.outputs c in
+    let w = Array.map (fun (x : CI.out) -> CI.resolve [ x ]) o in
+    w.(0) <- w.(8);
+    lv.(k) <- w.(8);
+    ignore (CI.step c w)
+  done;
+  (* the first change after the start; cells every 10 cycles from the E_change *)
+  let first = ref 0 in
+  (try for k = 21 to 399 do if lv.(k) <> lv.(k - 1) && !first = 0 then (first := k; raise Exit) done with Exit -> ());
+  let bits = List.init 8 (fun j -> (0xA5 lsr j) land 1 = 1) in
+  let cells, _ = Linecoder.encode code bits in
+  let want = Linecoder.levels cells in
+  (* the item's E_change is at the start + 2 (pad + 1): cells from there *)
+  let st = 21 + 2 + 1 in
+  ignore !first;
+  let got = List.mapi (fun j _ -> lv.(st + (10 * j) + 1)) want in
+  let ok_tx = got = want in
+  let back = CI.pop c "r" "cout" in
+  let ok_rx = back = Some (B.of_int ~width:16 0xA5) in
+  Printf.printf "coder %s: tx cells %s, rx %s %s\n" name (if ok_tx then "ok" else "DIFFER") (match back with Some v -> Printf.sprintf "%02x" (B.to_int v) | None -> "none")
+    (if ok_tx && ok_rx then "PASS" else "FAIL");
+  if not (ok_tx && ok_rx) then (
+    Printf.printf "  want %s\n  got  %s\n" (String.concat "" (List.map (fun b -> if b then "1" else "0") want)) (String.concat "" (List.map (fun b -> if b then "1" else "0") got));
+    exit 1)
+
+let () = coded "nrz" Linecoder.nrz; coded "nrzi" Linecoder.nrzi; coded "manchester" Linecoder.manchester
