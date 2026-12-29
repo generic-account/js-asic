@@ -153,6 +153,13 @@ barrel 208,529 (6.71 ns); bchip 424,706 (7.00 ns). Rev 2 adds 75.9k:
   drivers come to 10.3k; the shared-clock merge (pin drivers 1, 2, 3:
   6 flops and a few gates) about 0.1k (round 2).
 
+Chip ID (round 4, Bhost 9): a read-only register of 5 constant bytes
+at 0x32E0 (the package's number, then the Bhost, Bisa, Tport and Cond
+versions; bchip.ml's header), on the host read mux. Package B, whole chip
+(hw/pkg_area.sh): 356,234 → 356,289 µm² (+55, +0.02%), the same cell
+count. The longest path went from 8.85 ns to 7.99 ns, which is synthesis
+noise: the ID's read is off the critical path.
+
 The standalone tport numbers include a few tie cells for constant
 outputs; these disappear in the chip. Each port's gates are dllrq + and2
 (the PDK excludes lgcp_1).
@@ -222,7 +229,8 @@ source; bdecode.ml decodes them with `Bisa`'s field table into `Ctl`:
 - OUTC / INC (A/B: fused channel ops) → ITEM with wd = the bchan FIFO
   word popped in W, or IN with the word pushed to the FIFO. A stash holds
   a popped word over a W replay.
-- DRV p, r → a held segment (r[0] level, r[1] drive).
+- DRV p, level → a held segment: count 1, last; the level is the op's
+  aux 1:0 (0 low, 1 high, 2 released), not a register (bisa.ml §1).
 - PCFG p, reg, sub, rb / PCFGI p, reg, sub, imm16 → CFG (f[1:0] = reg,
   f[8:2] = the ext register for reg 3). Blocks while the port is busy,
   so it doubles as a wait for idle.
@@ -241,10 +249,13 @@ source; bdecode.ml decodes them with `Bisa`'s field table into `Ctl`:
   pin low (3). Source 88 (T reached) is sticky per thread: the 16-bit
   compare ~msb(time - T) sets it, and only SETT/ADDT clear it, so a T
   passed more than 2^15 cycles ago still reads reached (council H4).
-- Undefined opcodes (31, 47, 61..63; opcode 0 with a non-zero word) decode
-  as FAIL #255 (`Bisa.fail_undef`, reserved: `encode_a (Fail 255)`
-  raises): the thread stops, the host sees failed (status bit 2) with
-  code 255 at 0x3011 (council H5).
+- Undefined opcodes (31, 45 (SFLG's, freed in Bisa 3), 47, 61..63; opcode
+  0 with a non-zero word) run as FAIL #255 (`Bisa.fail_undef`, reserved:
+  `encode_a (Fail 255)` raises): the thread stops, the host sees failed
+  (status bit 2) with code 255 at 0x3011 (council H5). One definition,
+  `Bisa.defined_opcode`: bdecode's undef and `Bisa.decode_a` (which gives
+  such a word as `Fail {e = 255}`) both read it (test_barrel: "an
+  undefined opcode stops the thread").
 
 PCFGI's rd bits hold reg; the hazard logic takes the real reads from the
 decoder's `rd_a` / `rd_b` (`Bisa.effects`), so it sees no read there
@@ -261,8 +272,8 @@ ports, for the area numbers without them.
 
 ## ISA
 
-ISA A rev 2 (versions: docs/flow.md's interface table, the one place
-they are written down; since the freeze: undefined opcodes fault, AT
+ISA A rev 2 (its `Bisa.version`: docs/flow.md's interface table, the one
+place versions are written down; since the freeze: undefined opcodes fault, AT
 guard and flag late, tick select x8), in bisa.ml's top comment (formats, opcodes, the port-op
 mapping above). bdecode.ml builds `Ctl` from `Bisa.F` field positions and
 `Bisa.op_*` codes, so there is no second encoding. The bisa round trip in
