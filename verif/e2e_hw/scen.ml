@@ -134,11 +134,14 @@ let uart_tx ~p ~n ~first =
         ~host:(cs_n, sclk, mosi) ()
     in
     let line = bit c.o.uo_out 0 in
-    let valid, byte, start = Uart_mon.monitor ctx ~name:"tx" ~p ~line in
+    let valid, byte, start, (data, bi) = Uart_mon.monitor ctx ~name:"tx" ~p ~line in
     let nf = counter ctx ~w:4 valid in
     let ns = counter ctx ~w:4 start in
     let expect = muxl nf bytes in
     assert_ ctx "tx_byte_exact" ~:(valid &: (byte <>: mutate expect));
+    (* each data bit as it is read (the same check, early: shallower
+       counterexamples) *)
+    assert_ ctx "tx_bit_exact" ~:(data &: (line <>: mux (select bi 2 0) (bits_lsb (mutate expect))));
     assert_ ctx "tx_no_extra_char" ~:(start &: (ns >=:. n));
     let fin = wire 1 in
     fin <== reg (espec ctx) (fin |: started);

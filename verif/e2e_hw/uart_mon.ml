@@ -48,7 +48,8 @@ let monitor ctx ~name ~p ~line =
   assert_ ctx (name ^ "_stop") ~:(valid &: ~:line);
   assert_ ctx (name ^ "_edges") ~:(infr &: change &: (ph <>:. 0));
   assert_ ctx (name ^ "_idle") ~:(~:infr &: change &: line);
-  valid, sh, start
+  (* [bit]: in the cycle a data bit is read, its index (0 = LSB) *)
+  valid, sh, start, (data, k -:. 1)
 ;;
 
 (* An adversarial transmitter of up to [frames] characters. Each starts
