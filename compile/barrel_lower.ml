@@ -4749,7 +4749,11 @@ and stream st fr ~sending (s : node) =
       (* only on a packed channel: every stream over it a known even count
          (Barrel_model.unpaired_channels; a pair pass of a one-word stream
          would take two host words and send 16 bits) *)
-      let pair = Protodsl.Barrel_model.pairable st.unpaired ch into && fr.soft = None && fr.chars = None && (fr.lsb || lanes fr.line > 1) in
+      (* r4-tvfix (TV bug K): a [~count] var under 16 bits saturates at
+         its top, and the words past it are read but not pushed (proto.mli
+         stream); not paired then (the count is of words) *)
+      let sat_top = match count with Some x when x.width < 16 -> Some ((1 lsl x.width) - 1) | _ -> None in
+      let pair = Protodsl.Barrel_model.pairable st.unpaired ch into && fr.soft = None && fr.chars = None && (fr.lsb || lanes fr.line > 1) && sat_top = None in
       let el = match else_ with Some steps -> Some (else_label st fr steps) | None -> None in
       let iters, cnt =
         match words with
@@ -4761,6 +4765,18 @@ and stream st fr ~sending (s : node) =
         | None -> (None, None)
       in
       let counter = match count with Some _ -> Some (let r = alloc st in emit st (Ldi { rd = r; imm = 0 }); r) | None -> None in
+      (* to [full] when the count is at its top (saturated) *)
+      let if_full full =
+        match (sat_top, counter) with
+        | Some top, Some c when top <= 255 -> emit st (Bi { kind = Beq; ra = c; imm = top; target = full })
+        | Some top, Some c ->
+            let t = alloc st in
+            emit st (Ldi { rd = t; imm = top });
+            alu st CMP 0 c (R t);
+            release st t;
+            emit st (B { cc = Z; target = full })
+        | _ -> ()
+      in
       let usrc = match until with Some u -> event st u | None -> B.src_none in
       let unit_bits = if pair then 2 * w else w in
       let iters = match iters with Some n when pair -> Some (n / 2) | i -> i in
@@ -4788,9 +4804,20 @@ and stream st fr ~sending (s : node) =
           (* r3-b1: our clock's word (as port_in) *)
           clock_item st fr (N unit_bits);
           (* /r3-b1 *)
+          let full, next = if sat_top <> None then (label st, label st) else (0, 0) in
+          if_full full;
           emit st (Inc { ch = dst; p = fr.port; n = unit_bits; al = al fr });
           event_ev st Ev_in unit_bits;
-          match counter with Some c -> alu st ADD c c (I (if pair then 2 else 1)) | None -> ())
+          (match counter with Some c -> alu st ADD c c (I (if pair then 2 else 1)) | None -> ());
+          if sat_top <> None then (
+            emit st (Jmp { target = next });
+            (* saturated: the word read, not pushed *)
+            place st full;
+            let t = alloc st in
+            emit st (In { r = t; p = fr.port; n = N unit_bits; al = al fr });
+            event_ev st Ev_in unit_bits;
+            release st t;
+            place st next))
         else if sending && fr.oe then (
           let r = alloc st in
           emit st (Pop { rd = r; ch = ci; pair; nowait = true });
@@ -4826,10 +4853,13 @@ and stream st fr ~sending (s : node) =
           let got = List.map (fun k -> (k, get_word st fr (width k))) (if fr.lsb then ks else List.rev ks) in
           if until <> None && not fr.recv then emit st (B { cc = P; target = dn });
           List.iter (fun (k, r) -> crc_feed st fr r (width k)) got;
+          let full = if sat_top <> None then label st else 0 in
+          if_full full;
           List.iter (fun k -> emit st (Push { ch = dst; rd = List.assoc k got; pair })) ks;
           (match el with Some l -> emit st (B { cc = P; target = l }) | None -> ());
-          List.iter (fun (_, r) -> release st r) got;
-          match counter with Some c -> alu st ADD c c (I (if pair then 2 else 1)) | None -> ()
+          (match counter with Some c -> alu st ADD c c (I (if pair then 2 else 1)) | None -> ());
+          if sat_top <> None then place st full;
+          List.iter (fun (_, r) -> release st r) got
       in
       (match (iters, cnt) with
       | Some 1, None -> one_pass ()

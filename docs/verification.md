@@ -720,18 +720,36 @@ DAG) and `x + x` folded.
 | ws2812 | strip#1 | PROVED 0.1s | PROVED | 0.1s |
 | ws2812 | strip#2 | PROVED 0.1s | PROVED | 0.1s |
 
-New compiler bugs (counterexamples from TV; none has an e2e test yet):
+New compiler bugs (counterexamples from TV):
 
 K. dali/monitor, `stream ~until ~count:size` (2-bit count): the ISA
    pushes every byte and counts in 16 bits (4 bytes give size 0); the
    DSL saturates the count at 3 and reads, without pushing, the rest.
    TV: "cut t0.loop3 @12: steps differ ... ISA push, IR none", inputs
-   L1.rem = 11 (the count full).
+   L1.rem = 11 (the count full). **Fixed** (r4-tvfix, barrel_lower
+   stream: a count var under 16 bits saturates at its top, BEQI on it
+   before the INC / PUSH, the words past it read by a plain IN; such a
+   stream is not paired): TV PROVED (4 cuts, 8+8 paths). Tests:
+   compile/test (the guard), dsl/interp/test dali_long (4-byte frame:
+   3 bytes, size 3). Open: dali_long FAILs in the e2e before the count
+   matters, a port overrun at the first data bits (cycle 126003): the
+   monitor's software 1-bit hunt (`~hunt:vdd`) leaves its repeating
+   1-bit RX word current and the stream's 8-bit item is queued behind it
+   (the class of r4-fuzzfix's D2, whose fix covers a single 1-bit read,
+   not a hunt loop; the dali monitor had no e2e before: the board's
+   controller does not compile). biss's e2e overrun (docs/flow.md) may
+   be the same.
 J. biss/encoder_master, `field position ~bits:position_bits` on a
    receive: barrel_lower's Field receive ignores the run-time `bits`
    and clocks the full width (34 slots). TV: "cut t0 @0: line -/442/441:
    34 slots (ISA) vs 0 (IR)", param#444 (position_bits) = 0, rx#0 = 1,
    rx#1 = 0; for any bits < 32 the ISA reads nE / nW / CRC as position.
+   **Fixed** before r4-tvfix, by 1e3d81e (r4-skip's run-time width field
+   receive, rt_field_rx; in dsl-v4 via r4-int-lang, not in r4-tv2's
+   base): read_ssi and the BiSS frame now read position_bits bits by a
+   counted bit loop. e2e ssi (position_bits 13) PASS. TV on the merged
+   tree: MEMORY (killed at 528 s on c2d-standard-16, and locally), no
+   verdict; out of TV_XFAIL (a refutation now is a new finding).
 L. (= H) mdio/mdio_controller, a read: the data word (`OUT p0, r0, 16 keep`
    at 18) is queued before the TA bit is tested (CMP at 19, BNZ to
    PABORT; FAIL). On a failed TA (rx#15 = 1, no PHY) the port clocks

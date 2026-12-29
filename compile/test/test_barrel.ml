@@ -1187,6 +1187,20 @@ let () =
       check (Printf.sprintf "%s: %d release segments before an RX item, >= 8 and adjacent (bad at %s)" bd !n (String.concat "," (List.map string_of_int !bad))) (!n > 0 && !bad = []))
     [ "dshot_bidir"; "can_fd" ];
   (* r3-de: i2c's open-drain SCL: its high phase t_high + 3 (72 + 3) *)
+  (* r4-tvfix (TV bug K): dali's monitor, [stream heard ~until ~count:size]
+     with a 2-bit size: the count saturates at 3 and the words past it are
+     read, not pushed (proto.mli stream): a BEQI on the count's top (3)
+     right before the INC, and an 8-bit IN for the dropped words *)
+  (let mon = List.find (fun (i : Barrel.inst) -> i.name = "monitor") (Barrel.compile_program "dali" (Protodsl.Proto.ir (List.assoc "dali" All_boards.all))) in
+   let ops = match mon.lowered with Some r -> Array.of_list (Barrel_code.ops_of r.code) | None -> [||] in
+   let guarded = ref 0 and bare = ref 0 in
+   Array.iteri
+     (fun i o ->
+       match o with
+       | B.Inc _ -> (match if i > 0 then Some ops.(i - 1) else None with Some (B.Bi { kind = Beq; imm = 3; _ }) when Array.exists (function B.In { n = N 8; _ } -> true | _ -> false) ops -> incr guarded | _ -> incr bare)
+       | _ -> ())
+     ops;
+   check (Printf.sprintf "dali monitor: the stream's INC behind the saturated count's test (%d guarded, %d not)" !guarded !bare) (!guarded = 1 && !bare = 0));
   check "i2c_pair: SCL high 75" (List.exists (function B.Pcfg { reg = 2; b = I 75; _ } -> true | _ -> false) (image_ops "i2c_pair"));
   (* the condition unit: ethernet's entries, the held ones in 0-3:
      carrier_lost (rd unchanged for 12 samples: one held entry over a =
