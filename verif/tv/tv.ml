@@ -179,6 +179,7 @@ let rel_form form (x : S.t) =
   match form with
   | 'z' -> S.zext x 16
   | 'h' -> S.concat x (S.zero (16 - x.width))
+  | 'r' -> S.zext (if x.width = 1 then x else S.concat_list (List.init x.width (fun i -> S.bit x i))) 16 (* reflected (an LSB-first CRC's state) *)
   | _ -> x
 
 
@@ -719,7 +720,7 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
         let flags = [ "Z"; "C"; "N"; "P" ] @ List.concat_map (fun (pt, _) -> [ Printf.sprintf "lost%d" pt; Printf.sprintf "mis%d" pt ]) (E.IM.bindings st.ports) in
         List.concat_map
           (fun (n, (t : S.t)) ->
-            List.concat_map (fun l -> (if t.width <= 16 then [ (l, 'z', n) ] else []) @ if t.width < 16 then [ (l, 'h', n) ] else []) (regs @ pages)
+            List.concat_map (fun l -> (if t.width <= 16 then [ (l, 'z', n) ] else []) @ (if t.width < 16 then [ (l, 'h', n) ] else []) @ if t.width > 1 && t.width <= 16 then [ (l, 'r', n) ] else []) (regs @ pages)
             @ if t.width = 1 then List.map (fun l -> (l, 'f', n)) flags else [])
           comps
   in
