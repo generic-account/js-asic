@@ -1,9 +1,10 @@
 #!/bin/bash
-# check.sh HAND_BUILD_DIR OUT_DIR -- the checker (JS_ASIC_TARGET=barrel)
+# check.sh HAND_BUILD_DIR OUT_DIR -- the checker (the barrel target)
 # per board. Declaring a process or program runs its checks and raises on
 # the first failure, at module initialisation, so one executable per
 # board: its protocol file(s) and the board's program (dsl/examples
-# boards.ml's definition, or the fanout file's own). Writes
+# boards.ml's definition, or the fanout file's own), after a first module
+# that sets the barrel target (proto.mli: before any declaration). Writes
 # OUT_DIR/check.txt: "check <board> <ok|FAIL> <first error>".
 set -e
 H=$1; OUT=$2
@@ -22,11 +23,12 @@ one() { # board files... ; main text in $MAIN
   local d=$OUT/check/$b; rm -rf "$d"; mkdir -p "$d"
   for f in "$@"; do cp "$f" "$d/"; done
   printf '%s\n' "$MAIN" > "$d/main_check.ml"
-  local mods=""; for f in "$@"; do mods="$mods $(basename "$f")"; done
+  echo 'let () = Protodsl.Proto.target := Protodsl.Proto.Barrel { sram_words = Protodsl.Proto.default_sram_words }' > "$d/barrel_target.ml"
+  local mods="barrel_target.ml"; for f in "$@"; do mods="$mods $(basename "$f")"; done
   if ! (cd "$d" && ocamlfind ocamlopt -package $RT -linkpkg -w -a -ppx "$H/ppx/proto.exe --as-ppx" $LIBS $mods main_check.ml -o chk) > "$d/build.log" 2>&1; then
     echo "check $b FAIL build: $(head -c 300 "$d/build.log" | tr '\n' ' ')" >> "$OUT/check.txt"; return
   fi
-  if JS_ASIC_TARGET=barrel prlimit --data=3000000000 -- "$d/chk" > "$d/run.log" 2>&1; then
+  if prlimit --data=3000000000 -- "$d/chk" > "$d/run.log" 2>&1; then
     echo "check $b ok" >> "$OUT/check.txt"
   else
     local m=$(grep -m1 -o 'exception .*' "$d/run.log" | sed 's/^exception //' | tr '\n' ' ' | cut -c1-600)

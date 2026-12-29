@@ -87,15 +87,13 @@ let long_tests = [ ("wiegand_good", 3_420_000); ("wiegand_errors", 3_420_000); (
    named flag_...) compare pins strictly: every change within [strict_k]
    cycles of the reference's, its absolute cycle (from cycle 0, the
    board's ready cycle) and each interval, inside frames or not (the
-   default lets a gap between frames be anything). E2E_STRICT=k sets k;
-   k: the RTL's measured spread with every switch on (the op issue: up
+   default lets a gap between frames be anything). k: the RTL's measured spread with every switch on (the op issue: up
    to 8 cycles an op at 1 slot, and the threads' slot offsets there), the
    switch's error past it (t_lower.ml); 4 by default. *)
 let strict_ks = [ ("flag_holds", 10); ("flag_drive_release", 20); ("flag_hoist", 10); ("flag_rest_after_send", 20); ("mdio_absent", 2) (* r4-tvfix bug L: the TA bit's last half (9 of 12 before); its start within 4 *) ]
 let strict test = (String.length test > 5 && String.sub test 0 5 = "flag_") || List.mem_assoc test strict_ks
 
-let strict_k test =
-  match Sys.getenv_opt "E2E_STRICT" with Some s -> int_of_string s | None -> Option.value (List.assoc_opt test strict_ks) ~default:4
+let strict_k test = Option.value (List.assoc_opt test strict_ks) ~default:4
 
 let tolerances test prog =
   let tol = Trace.tolerances prog in
@@ -343,8 +341,7 @@ let pop t inst name =
   (match v with
   | Some x ->
       host t "pop" inst name (hex x);
-      (* E2E_POP_RETRY=0: one count, no retry (the old bench, for comparison) *)
-      let until = if Sys.getenv_opt "E2E_POP_RETRY" = Some "0" then min_int else R.cycle t.i + pop_slack t.prog in
+      let until = R.cycle t.i + pop_slack t.prog in
       on_rtl t (fun r -> Rtl.pop r ~until inst name)
   | None -> ());
   v
