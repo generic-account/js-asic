@@ -445,7 +445,7 @@ dsl-v4 at 22d094f):
 | i2c_pair/i2c_node#1,#2 | REFUTED (bug B); round 4: bug B fixed, PROVED | 37 | 88+87 | 256 | 190 | 0.15 s |
 
 The isa_sem self-test PROVED each run (21 ops x 400, 0.2 s). `make
-prove` listed the two i2c nodes in `TV_XFAIL` until round 4 (now empty; uart/receiver left it in round 3) (shown,
+prove` listed the two i2c nodes in `TV_XFAIL` until round 4 (r4-int: TV_XFAIL is ethernet/eth_rx alone, bug F; uart/receiver left it in round 3) (shown,
 not failing the gate; tv prints XPASS when one proves, and the entry
 should then go).
 
