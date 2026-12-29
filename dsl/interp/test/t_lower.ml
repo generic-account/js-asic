@@ -387,6 +387,19 @@ let two_placements () =
    run. *)
 let eight = [ uo 0; uo 1; uo 2; uo 3; uo 4; uo 5; uo 6 ]
 
+(* r4-fit: a test of N threads is defined on the chip it runs on: as many
+   as the package has (Proto.Barrel.threads, and each thread's pins within
+   Proto.Barrel.ports), at most N. On the default chip it is the test as
+   written; on package C (4 threads, 6 ports) it is the same test on
+   fewer copies, which this says, not a silent shrink: the copies are
+   independent, so what each checks is the same, only fewer slots are
+   taken by the others *)
+let on_chip ~pins_each l =
+  let n = min Proto.Barrel.threads (Proto.Barrel.ports / pins_each) in
+  if List.length l > n then
+    Printf.printf "  (on this chip: %d of the test's %d copies: %d threads, %d ports)\n" n (List.length l) Proto.Barrel.threads Proto.Barrel.ports;
+  List.filteri (fun i _ -> i < n) l
+
 (* a program of more instances than the engine chip's 2: checked for the
    barrel target (8 threads) *)
 let barrel_program name insts =
@@ -396,6 +409,7 @@ let barrel_program name insts =
 
 let flag_holds () =
   print_endline "hold chain and trim: holds through drives, 7 threads of 1 slot";
+  let eight = on_chip ~pins_each:1 eight in
   let one tr want =
     let pa = barrel_program ("holds_" ^ tr) (List.map (fun x -> place P.holder P.[ q => x ]) eight) in
     let bn = bench [ pa ] (List.mapi (fun k x -> (Printf.sprintf "q%d" k, [ (0, x) ])) eight) in
@@ -542,8 +556,9 @@ let flag_lead () =
    its own ports), 2 slots each (the slot table's 8, no spares) *)
 let flag_self_arm () =
   print_endline "self-armed target receive: back-to-back bytes, 4 threads of 2 slots";
-  let pa = barrel_program "tgt" (List.init 4 (fun k -> place P.target_reader P.[ tsck => ui k; tmosi => uio k ])) in
-  let bn = bench [ pa ] [ ("sck", List.init 4 (fun k -> (0, ui k))); ("mosi", List.init 4 (fun k -> (0, uio k))) ] in
+  let ks = on_chip ~pins_each:2 (List.init 4 Fun.id) in
+  let pa = barrel_program "tgt" (List.map (fun k -> place P.target_reader P.[ tsck => ui k; tmosi => uio k ]) ks) in
+  let bn = bench [ pa ] [ ("sck", List.map (fun k -> (0, ui k)) ks); ("mosi", List.map (fun k -> (0, uio k)) ks) ] in
   let bytes = [ 0xA5; 0x3C; 0xF0 ] in
   let bitv = List.concat_map (msb_bits 8) bytes in
   let n = List.length bitv in

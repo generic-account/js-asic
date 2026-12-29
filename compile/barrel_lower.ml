@@ -3092,7 +3092,22 @@ let rec put_word st fr (w : w) n =
               if own then release st r)
             else
               let src = List.nth s.s_regs 0 in
-              (match w with
+              (match fr.nrzi with
+              | Some _ ->
+                  (* r4-fit: Nrzi pulses: the n bits in line order (bit 0
+                     first), coded (nrzi_tx, LSB first: the level from the
+                     last), then the sentinel *)
+                  (match w with
+                  | Wi c ->
+                      let c = c land mask n in
+                      let c = if fr.lsb then c else List.fold_left (fun a i -> if c land (1 lsl i) <> 0 then a lor (1 lsl (n - 1 - i)) else a) 0 (List.init n Fun.id) in
+                      emit st (Ldi { rd = src; imm = c })
+                  | Wr (r, _) -> if fr.lsb then alu st AND src r (I (mask n)) else alux st BREV src r (R 0) (n - 1));
+                  nrzi_tx st { fr with lsb = true } src n;
+                  alu st AND src src (I (mask n));
+                  alu st OR src src (I (1 lsl n))
+              | None -> (
+              match w with
               | Wi c ->
                   let c = c land mask n in
                   let c = if fr.lsb then c else (* reverse n bits *) List.fold_left (fun a i -> if c land (1 lsl i) <> 0 then a lor (1 lsl (n - 1 - i)) else a) 0 (List.init n Fun.id) in
@@ -3101,7 +3116,7 @@ let rec put_word st fr (w : w) n =
                   if fr.lsb then alu st OR src r (I (1 lsl n))
                   else (
                     alux st BREV src r (R 0) (n - 1);
-                    alu st OR src src (I (1 lsl n))));
+                    alu st OR src src (I (1 lsl n)))));
               emit st (Call { target = s.s_label });
               loop_trace ~lead:true st (Some n) (fun () ->
                   st.acc <- List.rev s.s_bit;
@@ -6926,6 +6941,21 @@ and pulses_transfer st line ~recv ~continuing zero one read its =
       soft_regs = []; chars = None; char_bits = []; nrzi = None; last_out = false; lost = None; lost2 = []; stuff = None; preclk = 0; hunted = 0; bitwise = false; ck_ahead = 0; cport = None; ckr = 0;
       rxn = (if recv && continuing then List.assoc_opt pn st.rxq else None); keep = false; seg0 = 0 (* r3-de *) }
   in
+  (* r4-fit: a send on an Nrzi pulses line without the line-code table
+     (pulse_table's path is the port's; package C's ports have none): each
+     bit's symbol is its coded level, as the interpreter codes the bit
+     before its symbol. The words are coded in line order before the
+     subroutine (put_word); the level is the line's idle level, or the
+     one the send before on the grid kept (nrzi_word). A receive stays raw *)
+  let nrzi =
+    if line.coding = Nrzi && not recv then (
+      let r = alloc ~low:true st in
+      if continuing then emit st (Ld { rd = r; off = nrzi_word st pn })
+      else emit st (Ldi { rd = r; imm = (if line.idle = Low then 0 else 0xFFFF) });
+      Some r)
+    else None
+  in
+  let fr = { fr with nrzi } in
   if recv then rx_item st fr 1;
   let s =
     if recv then soft_pulses_rx st fr ~pin ~zero ~one ~read ~answer:false
@@ -6963,6 +6993,7 @@ and pulses_transfer st line ~recv ~continuing zero one read its =
   items st fr ~sending:(not recv) its;
   fr.soft <- None;
   List.iter (release st) (List.sort_uniq compare s.s_regs);
+  (match nrzi with Some r -> emit st (St { rd = r; off = nrzi_word st pn }); release st r | None -> ());
   if recv then (
     if not (List.mem pn st.rx_open) then st.rx_open <- pn :: st.rx_open;
     st.rxq <- (match fr.rxn with Some n -> (pn, n) :: List.remove_assoc pn st.rxq | None -> List.remove_assoc pn st.rxq))
