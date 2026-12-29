@@ -53,7 +53,8 @@ let device () =
       let out_bytes = chan ~to_host:true ~depth:32 "out_bytes" and events = chan ~to_host:true "events" in
       let not_se0 = levels2 dp dm (fun a b -> a || b) in
       let se0 = levels2 dp dm (fun a b -> (not a) && not b) in
-      let se0_seen = stable_for se0 13 in
+      (* 30 cycles of SE0 (of the EOP's 80): the time the last byte's work needs before Data_end0 cuts in *)
+      let se0_seen = stable_for se0 30 in
       let dp_high = is_high dp in
       let bus_reset = stable_for se0 180 in
       let idle_j = levels2 dm dp (fun m p -> m && not p) in
@@ -113,9 +114,11 @@ let device () =
           Put (dm, Seg { level = `Released; len = K 0 }, None); Put (dp, Seg { level = `Released; len = K 0 }, None) ]
       in
       (* 7.1.18: answer 2 bit times after the EOP's end (the stamp t0) *)
+      (* 2 bit times after the J's start, and the 12 cycles the reference (the old interpreter) answers later *)
+      let turnaround = bt 2 + 12 in
       let respond_head p =
         let w, _ = head_word p in
-        [ Set (t0, Op (Add, R t0, K (bt 2))) ] @ put2 ~at:t0 (tx_word (K w) 16)
+        [ Set (t0, Op (Add, R t0, K turnaround)) ] @ put2 ~at:t0 (tx_word (K w) 16)
       in
       (* the bookkeeping after the answer is queued (it is due 80 cycles after the stamp) *)
       let respond ?(after = []) p = respond_head p @ after @ eop @ [ Goto "Idle" ] in
@@ -126,8 +129,8 @@ let device () =
       in
       (* a token's EOP in two halves, its checks between: the SE0 seen (the
          stamp: the J's start is 2 bit times after the SE0's, which se0_seen
-         sees 13 cycles in, both through the same synchroniser), then the J *)
-      let eop_seen ~fail = [ Wait ([ (Level se0_seen, None) ], Some (Within (bt 3), Some fail)); Stamp t0; Set (t0, Op (Add, R t0, K (bt 2 - 13))); Abort (`Port dm) ] in
+         sees 30 cycles in, both through the same synchroniser), then the J *)
+      let eop_seen ~fail = [ Wait ([ (Level se0_seen, None) ], Some (Within (bt 3), Some fail)); Stamp t0; Set (t0, Op (Add, R t0, K (bt 2 - 30))); Abort (`Port dm) ] in
       let eop_done = [ Wait ([ (Level not_se0, None) ], Some (Within (bt 3), Some "Idle")) ] in
       let next_packet ~fail = Wait ([ (Level dp_high, None) ], Some (Within (bt 16), Some fail)) in
       let byte_of data = Op (And, Op (Shr, Idx (data, Op (Shr, R i, K 1)), Op (Shl, Op (And, R i, K 1), K 3)), K 0xFF) in
@@ -142,7 +145,7 @@ let device () =
           { name = l "send";
             body =
               (let w0, r0 = head_word data0 and w1, r1 = head_word data1 in
-               [ Set (t0, Op (Add, R t0, K (bt 2)));
+               [ Set (t0, Op (Add, R t0, K turnaround));
                  If (R toggle, put2 ~at:t0 (tx_word (K w1) 16) @ [ Set (run, K r1) ], put2 ~at:t0 (tx_word (K w0) 16) @ [ Set (run, K r0) ]);
                  (* a new packet: its 4 data words, then its length (after the head is queued: it is due 80 cycles after the stamp) *)
                  If (Op (Eq, R ready, K 0),
