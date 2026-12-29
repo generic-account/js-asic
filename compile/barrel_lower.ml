@@ -3925,7 +3925,7 @@ let runtime_period (l : line) =
    counts its phase from the release (tport cod): it takes the 3. A
    stretch or an early pull (clock synchronisation) the port does not
    follow. *)
-let od_rise (clock : pin) = if clock.kind = Open_drain then Chip.latency_out + Chip.latency_in else 0
+let od_rise (clock : pin) = if clock.kind = Open_drain then Limits.latency_out + Limits.latency_in else 0
 (* /r3-de *)
 
 (* The data port's configuration for a transfer, and (our clock without

@@ -29,7 +29,7 @@ Output goes to `_build/rev/`. The page to read is `summary.md`.
 | step | what it does | tool | output |
 |---|---|---|---|
 | build | the whole tree with ocamlfind (`tools/obuild.sh`, dune-style wrapping). It also works where dune cannot run, so make rev always builds this way. | `make hand` | `_build/hand/bin/*` |
-| check | the checker with the barrel target, one executable per board. A process's checks raise when it is declared, so one board's failure cannot hide another's. | `tools/rev/check.sh` | `check.txt` |
+| check | the checker with the barrel target, one executable per board. A process's checks raise when it is declared, so one board's failure cannot hide another's. Without `JS_ASIC_TARGET` (how jsc, e2e, verif and xcheck build the boards) only the language's rules run, no target's resources or deadlines. | `tools/rev/check.sh` | `check.txt` |
 | image | the barrel back end (ISA A) for every board, then the image builder for every board and every combo, with the fit check. Also the interfaces' self-test. | `jsc -target barrel-a -emit DIR`, `test_trace` | `images/`, `jsc.txt`, `interfaces.txt` |
 | e2e | every board test of `dsl/interp/test` runs against the RTL chip, one process per test (section 3) | `tools/rev/e2e.sh` | `e2e/e2e.txt`, `e2e/<test>.log` |
 | formal | `gen` writes the props, then `make formal` (5 SBY proofs: barrel, bchan, cond, host_spi, tport) | sby | `formal.log` |
@@ -55,7 +55,7 @@ version; readers reject a version they do not know.
 
 | interface | owner | version | consumers |
 |---|---|---|---|
-| IR | `dsl/src/ir.ml` | `Ir.version` 1 | interpreter, checker, both compilers, image builder, trace tolerances |
+| IR | `dsl/src/ir.ml` | `Ir.version` 2 | interpreter, checker, both compilers, image builder, trace tolerances |
 | ISA encoding (A, B) | `hw/src/bisa.ml` | `Bisa.version` 4 (ISA A rev 2 + undefined-opcode fault + the condition unit; SFLG's opcode 45 undefined; 4: an RX OUT with keep reads its register, the hunt pattern: a RAW, no encoding change) | compiler (`compile/barrel_*`), image, ISA interpreter (`compile/barrel_check.ml`), the RTL decoder (`hw/src/bdecode.ml`) |
 | port interface | `hw/src/tport.ml` (spec §1-6) | `Tport.version` 2 (late, x8 tick) | barrel.ml's W stage, bchip, the compiler's port model |
 | condition unit | `hw/src/cond.ml` | `Cond.version` 3 (the counters' tick select, restarted prescaler) | bchip, the compiler's cond net (`dsl/src/cond_net.ml`), TV |

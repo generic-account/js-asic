@@ -115,7 +115,7 @@ so it is left as a design here.
 
 | # | item | state |
 |---|---|---|
-| D1 | Old engine target: hw/src engine modules, compile/compile.ml etc., cosim/, engine formal, cocotb test/, src/ engine top, the checker's Engine target | branch r4-single-legacy (list of what goes in its commit) |
+| D1 | Old engine target: hw/src engine modules, compile/compile.ml etc., cosim/, engine formal, cocotb test/, src/ engine top, the checker's Engine target | branch r4-single-legacy (list of what goes in its commit); the checker's Engine target, `Chip` engine classes and `~engines`: r4-single-chk (the default is now no target: the language's rules only; constants the language keeps are in dsl/src/limits.ml) |
 | D2 | proto/barrel/ (throwaway prototype) | deleted with D1 |
 | D3 | barrel_model.ml `study` model and `sim_fifo` (unused) | **delete** (after the variant merge) |
 | D4 | Versions: Bisa.version in docs/barrel-rtl.md:261 ("2") and verification.md:213 ("Bisa 3"), stale; Cond.version missing from flow.md's table; nothing reads Bisa/Tport/Cond versions | docs **generated**: gen.exe prints the version table, flow.md quotes it; the image header carries Bisa.version (open) |

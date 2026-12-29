@@ -158,7 +158,7 @@ let phys_of e (p : Ir.pin) =
   | _ -> ( try Hashtbl.find e.phys p.pin_id with Not_found -> invalid_arg ("pin not placed: " ^ p.pin_name))
 
 let now e = e.chip.now
-let seen_at e p c = wire e.chip (phys_of e p) (c - Chip.latency_in)
+let seen_at e p c = wire e.chip (phys_of e p) (c - Limits.latency_in)
 let seen e p = seen_at e p (now e)
 
 (* ---------------- Values ---------------- *)
@@ -624,7 +624,7 @@ let manchester_read xf =
 
 let period_bit xf ~send ~read ~start =
   let g = xf.g and e = xf.e in
-  let off = if xf.is_send then Chip.latency_in + Chip.latency_out else 0 in
+  let off = if xf.is_send then Limits.latency_in + Limits.latency_out else 0 in
   if xf.line.coding = Manchester && send = None && read then manchester_read xf else
   let reader_start = start && send = None in
   let c_seen =
@@ -727,7 +727,7 @@ let clocked_bit xf ~send ~read =
         (* our edge is read where the wire sees it; one someone else made
            early is seen already *)
         g.next <- f2 + xf.p_sample;
-        if read && not early then wait_until xf (f2 + Chip.latency_out + Chip.latency_in));
+        if read && not early then wait_until xf (f2 + Limits.latency_out + Limits.latency_in));
       let v = if read then seen_rx xf else Option.value send ~default:false in
       finish_bit xf ~drove:true;
       v
@@ -829,7 +829,7 @@ let pulses_bit xf ~send ~read =
                 schedule c [ (l, d) ];
                 Option.iter (fun tx -> e.sched <- (c + cycles e ~floor:1 d, tx, xf.line.idle) :: e.sched) xf.line.tx
             | [] -> ()));
-        let r = if read then c + rd + Chip.latency_in + Chip.latency_out else c + rd in
+        let r = if read then c + rd + Limits.latency_in + Limits.latency_out else c + rd in
         wait_until xf r;
         let v = if read then seen_rx xf else Option.value send ~default:false in
         g.next <- c + symbol_len e (symbol v);
@@ -1465,7 +1465,7 @@ and transfer e ~send (l : Ir.line) hunt frame n =
         let due =
           match l.timing with
           | Period _ ->
-              let off = if send then Chip.latency_in + Chip.latency_out else 0 in
+              let off = if send then Limits.latency_in + Limits.latency_out else 0 in
               let c = g.next - off in
               fun t -> t >= c
           | Pulses _ ->
