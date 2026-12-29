@@ -24,6 +24,26 @@ def config(pkg):
         m["RM_IHPSG13_1P_1024x16_c2_bm_bist"] = one
         m["RM_IHPSG13_1P_1024x32_c2_bm_bist"]["instances"]["prog_sram"]["location"] = [1294.56, 359.1]
         c["PL_TARGET_DENSITY_PCT"] = 40
+    # Signoff (docs/studies/pnr/gds.md): hold repair after GRT, and Magic DRC off (its errors are all inside
+    # the SRAM macros; the TT precheck runs the full KLayout deck on the GDS, as TT's SRAM example does).
+    # Setup is checked at the typical corner, the one TT clocks the chip at; the slow corner's Fmax is in gds.md.
+    c.update({
+        "RUN_POST_GRT_RESIZER_TIMING": True,
+        "RUN_POST_GRT_DESIGN_REPAIR": True,
+        "PL_RESIZER_HOLD_SLACK_MARGIN": 0.1,
+        "GRT_RESIZER_HOLD_SLACK_MARGIN": 0.05,
+        "RUN_MAGIC_DRC": False,
+        "TIMING_VIOLATION_CORNERS": ["*typ*"],
+    })
+    # Package C (and others without a measured run): buf_8 in the clock tree and a larger GRT hold margin;
+    # with buf_4/buf_2 only, its routed clock wires left hold at -0.29 ns. B passes with the defaults above.
+    # B: density 48. At 40 GPL clamps to its floor (0.41, GPL-0302) and dsl-v4 @1b5f0b7's B overflows
+    # at GRT (1411, M3) and plateaus in DRT (M4 shorts); at 48 GRT is 0 and DRT 0 (dvB-d48).
+    if pkg == "B":
+        c["PL_TARGET_DENSITY_PCT"] = 48
+    if pkg != "B":
+        c["CTS_CLK_BUFFERS"] = ["sg13cmos5l_buf_8", "sg13cmos5l_buf_4", "sg13cmos5l_buf_2"]
+        c["GRT_RESIZER_HOLD_SLACK_MARGIN"] = 0.2
     return c
 
 

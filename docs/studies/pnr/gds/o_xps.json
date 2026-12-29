@@ -1,0 +1,92 @@
+{
+ "MAGIC_DRC_USE_GDS": false,
+ "RUN_POST_GRT_RESIZER_TIMING": true,
+ "RUN_POST_GRT_DESIGN_REPAIR": true,
+ "PL_RESIZER_HOLD_SLACK_MARGIN": 0.2,
+ "GRT_RESIZER_HOLD_SLACK_MARGIN": 0.3,
+ "meta": {
+  "flow": "Classic",
+  "substituting_steps": {
+   "+OpenROAD.GeneratePDN": "Project.ExtendPowerStripes"
+  }
+ },
+ "PDN_CFG": "dir::pdn_cfg_xps.tcl",
+ "EXTEND_STRIPES_SRAM_ARRAY_EVERY_OTHER": true,
+ "ERROR_ON_PDN_VIOLATIONS": 0,
+ "ERROR_ON_ILLEGAL_OVERLAPS": 0,
+ "PDN_VPITCH": 44.96,
+ "PDN_VWIDTH": 2.1,
+ "PDN_VSPACING": 3.52,
+ "PDN_VOFFSET": 6.15,
+ "MACROS": {
+  "RM_IHPSG13_1P_1024x32_c2_bm_bist": {
+   "gds": [
+    "pdk_dir::libs.ref/sg13cmos5l_sram/gds/RM_IHPSG13_1P_1024x32_c2_bm_bist.gds"
+   ],
+   "lef": [
+    "pdk_dir::libs.ref/sg13cmos5l_sram/lef/RM_IHPSG13_1P_1024x32_c2_bm_bist.lef"
+   ],
+   "vh": [
+    "dir::RM_IHPSG13_1P_1024x32_c2_bm_bist.bb.v"
+   ],
+   "lib": {
+    "*_typ_*": [
+     "pdk_dir::libs.ref/sg13cmos5l_sram/lib/RM_IHPSG13_1P_1024x32_c2_bm_bist_typ_1p20V_25C.lib"
+    ],
+    "*_slow_*": [
+     "pdk_dir::libs.ref/sg13cmos5l_sram/lib/RM_IHPSG13_1P_1024x32_c2_bm_bist_slow_1p08V_125C.lib"
+    ],
+    "*_fast_*": [
+     "pdk_dir::libs.ref/sg13cmos5l_sram/lib/RM_IHPSG13_1P_1024x32_c2_bm_bist_fast_1p32V_m55C.lib"
+    ]
+   },
+   "instances": {
+    "prog_sram": {
+     "location": [
+      1284.72,
+      359.1
+     ],
+     "orientation": "N"
+    }
+   }
+  },
+  "RM_IHPSG13_1P_1024x16_c2_bm_bist": {
+   "gds": [
+    "pdk_dir::libs.ref/sg13cmos5l_sram/gds/RM_IHPSG13_1P_1024x16_c2_bm_bist.gds"
+   ],
+   "lef": [
+    "pdk_dir::libs.ref/sg13cmos5l_sram/lef/RM_IHPSG13_1P_1024x16_c2_bm_bist.lef"
+   ],
+   "vh": [
+    "dir::RM_IHPSG13_1P_1024x16_c2_bm_bist.bb.v"
+   ],
+   "lib": {
+    "*_typ_*": [
+     "pdk_dir::libs.ref/sg13cmos5l_sram/lib/RM_IHPSG13_1P_1024x16_c2_bm_bist_typ_1p20V_25C.lib"
+    ],
+    "*_slow_*": [
+     "pdk_dir::libs.ref/sg13cmos5l_sram/lib/RM_IHPSG13_1P_1024x16_c2_bm_bist_slow_1p08V_125C.lib"
+    ],
+    "*_fast_*": [
+     "pdk_dir::libs.ref/sg13cmos5l_sram/lib/RM_IHPSG13_1P_1024x16_c2_bm_bist_fast_1p32V_m55C.lib"
+    ]
+   },
+   "instances": {
+    "data_sram": {
+     "location": [
+      936.28,
+      359.1
+     ],
+     "orientation": "N"
+    }
+   }
+  }
+ },
+ "PDN_MACRO_CONNECTIONS": [
+  "prog_sram VPWR VGND ^VDD! ^VSS!",
+  "prog_sram VPWR VGND ^VDDARRAY! ^VSS!",
+  "data_sram VPWR VGND ^VDD! ^VSS!",
+  "data_sram VPWR VGND ^VDDARRAY! ^VSS!"
+ ],
+ "RUN_MAGIC_DRC": false
+}

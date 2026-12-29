@@ -1,0 +1,117 @@
+{
+ "name": "dvB-d48",
+ "librelane_rc": "0",
+ "precheck_rc": "0",
+ "minutes": 41,
+ "last_step": "73-misc-reportmanufacturability",
+ "std_area": 396152,
+ "core_util": 0.509868,
+ "instances": 87671,
+ "drt_final": 0,
+ "wirelength": 1856710,
+ "lvs_errors": 0,
+ "lvs_unmatched_dev": 0,
+ "antenna_nets": 0,
+ "antenna_pins": 0,
+ "power_total": 0.01080614235252142,
+ "setup_vio": 479,
+ "hold_vio": 0,
+ "setup_ws": -5.050617844681793,
+ "hold_ws": 0.013544721283497789,
+ "max_slew_vio": 145,
+ "max_cap_vio": 22,
+ "max_fanout_vio": 8,
+ "corners": {
+  "nom_fast_1p32V_m40C": {
+   "hold": 0.013544721283497789,
+   "setup": 0
+  },
+  "nom_slow_1p08V_125C": {
+   "hold": 0.04591926968639196,
+   "setup": -5.050617844681793
+  },
+  "nom_typ_1p20V_25C": {
+   "hold": 0.059329542957805195,
+   "setup": 0
+  }
+ },
+ "grt_overflow": 0,
+ "grt_layers": {
+  "Metal1": {
+   "usage_pct": 0.0,
+   "overflow": 0
+  },
+  "Metal2": {
+   "usage_pct": 58.72,
+   "overflow": 0
+  },
+  "Metal3": {
+   "usage_pct": 62.64,
+   "overflow": 0
+  },
+  "Metal4": {
+   "usage_pct": 18.7,
+   "overflow": 0
+  }
+ },
+ "drt_iters": [
+  18278,
+  8348,
+  7962,
+  450,
+  43,
+  12,
+  12,
+  0
+ ],
+ "drt_elapsed_last": null,
+ "precheck": {
+  "KLayout pin label overlapping drawing": "\u2705",
+  "KLayout SG13CMOS5L DRC": "\u2705",
+  "KLayout zero area": "\u2705",
+  "KLayout Checks": "\u2705",
+  "Pin check": "\u2705",
+  "Boundary check": "\u2705",
+  "Layer check": "\u2705",
+  "Cell name check": "\u2705",
+  "Analog pin check": "\u2705",
+  "Verilog syntax check": "\u2705"
+ },
+ "fmax_sweep": {
+  "nom_fast_1p32V_m40C": {
+   "22.5": {
+    "setup_ws": 0.0,
+    "hold_ws": 0.0135
+   },
+   "16.667": {
+    "setup_ws": 0.0,
+    "hold_ws": 0.0135
+   }
+  },
+  "nom_slow_1p08V_125C": {
+   "22.5": {
+    "setup_ws": 0.0,
+    "hold_ws": 0.0459
+   },
+   "16.667": {
+    "setup_ws": -5.0506,
+    "hold_ws": 0.0459
+   }
+  },
+  "nom_typ_1p20V_25C": {
+   "22.5": {
+    "setup_ws": 0.0,
+    "hold_ws": 0.0593
+   },
+   "16.667": {
+    "setup_ws": 0.0,
+    "hold_ws": 0.0593
+   }
+  }
+ },
+ "fmax_mhz": {
+  "nom_fast_1p32V_m40C": 60.0,
+  "nom_slow_1p08V_125C": 44.4,
+  "nom_typ_1p20V_25C": 60.0
+ }
+}
