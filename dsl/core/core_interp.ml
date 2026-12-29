@@ -269,7 +269,10 @@ let put_cmd t inst pt (item : Core.item) =
             | None -> unsupported "%s: a hunt on code %s (not one cell a bit)" inst.name c.code.name)
         | _ -> v
       in
-      let wd = B.to_int (Sem.out_word ~msb:(b1 msb) ~n:(bi 5 n) (bi 16 v)) in
+      (* a hunting word's pattern (the word's bit order) as tport hs
+         compares it: the newest read at bit 0, the wire order reversed *)
+      let hunting = match pt.coder with Some c -> c.hunt && read && not drive | None -> false in
+      let wd = B.to_int (Sem.out_word ~msb:(b1 (if hunting then not msb else msb)) ~n:(bi 5 n) (bi 16 v)) in
       let fl k b = if b then 1 lsl k else 0 in
       let f =
         (n - 1) lor fl Tport.f_tx drive lor fl Tport.f_keep read lor fl Tport.f_last last lor fl Tport.f_rep rep lor fl Tport.f_mon (check = `Mon)

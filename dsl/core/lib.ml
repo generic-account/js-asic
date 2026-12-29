@@ -124,7 +124,7 @@ let word_value ~msb items =
   | e :: es, k -> Op (Or, List.fold_left (fun a b -> Op (Or, a, b)) e es, K k)
 
 let tx_word ?(check = `No) ?(last = false) v n = Word { v; n = K n; drive = true; read = false; check; rep = false; last; raw = false }
-let rx_word ?(rep = false) n = Word { v = K 0; n = K n; drive = false; read = true; check = `No; rep; last = false; raw = false }
+let rx_word ?(rep = false) ?(last = false) n = Word { v = K 0; n = K n; drive = false; read = true; check = `No; rep; last; raw = false }
 (* a word that neither drives nor reads: it keeps the grid (a later item queues behind it) *)
 let skip_word ?(last = false) n = Word { v = K 0; n = K n; drive = false; read = false; check = `No; rep = false; last; raw = false }
 

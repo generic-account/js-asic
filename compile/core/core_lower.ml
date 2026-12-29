@@ -87,6 +87,7 @@ type env = {
   coder_pkg : bool; (* the package's ports have the line coder (R5) *)
   packed : Linecoder.t -> Linecoder.t option; (* a code's packed version (its base in the image's bank) *)
   coded : (int, unit) Hashtbl.t; (* pins with a coded Config (a Config to nrz then writes x15 0) *)
+  mutable puts : stmt list; (* the process's Puts (what a pin's coder must do) *)
 }
 
 let emit e ?(m = Mnone) o =
@@ -325,7 +326,12 @@ let code_regs e (pn : pin) (c : coder) =
       | Some pc -> (0, [ (Tp.x_coder, Linecoder.port_word pc) ])
       | None -> unsup "code %s on %s: not in the image's bank" c.code.Linecoder.name pn.p_name
   else if is_nrz c.code then (0, [])
-  else if c.code = Linecoder.manchester then (bit Tp.m_manch true, [])
+  else if c.code = Linecoder.manchester then (
+    (* tport's manch mode reads edges, not cells: TX only (its a and b are
+       the half bits: the cell, below) *)
+    if List.exists (fun st -> match st with Put (p, Word { read = true; drive = false; _ }, _) -> p.p_id = pn.p_id | _ -> false) e.puts then
+      unsup "a Manchester read on %s: manch mode is not the coder (package R5)" pn.p_name;
+    (bit Tp.m_manch true, []))
   else if c.code = Linecoder.nrzi then (0, Tp.Code.regs Tp.Code.nrzi)
   else unsup "code %s: needs the coder bank (package R5)" c.code.Linecoder.name
 
@@ -373,6 +379,7 @@ let config e (pn : pin) (c : coder) =
   pcfgi ~m 0 0 mode;
   let ab reg = function K n -> pcfgi reg 0 n | x -> let r = opnd e 0 x in emit e (B.Pcfg { p = k; reg; sub = 0; b = R r }) in
   (match c.timing with
+  | Rate { a = K x; b = K y } when cm land bit Tp.m_manch true <> 0 -> pcfgi 1 0 (x + y); pcfgi 2 0 (x + y)
   | Rate { a; b } -> ab 1 a; ab 2 b
   | Clock_in { hold; _ } -> pcfgi 1 0 hold; pcfgi 2 0 1
   | Clock_out { a; b; od_clock; _ } ->
@@ -411,11 +418,14 @@ let put e (pn : pin) (it : item) (at : reg option) =
       in
       (* a hunting read word's pattern is in the word's bit order (core.ml:
          first on the wire per msb); tport hs compares it newest read at
-         bit 0: LSB first, reversed *)
+         bit 0, i.e. wd = the wire order reversed (Bisa_sem.out_word
+         ~msb:(not msb)). OUT puts out_word ~msb of its register on the
+         bus: LSB first the register is the pattern reversed; MSB first
+         too (OUT reverses it back to the pattern, the newest at bit 0) *)
       let v =
         if hunting && read && not drive then
           match (v, n) with
-          | K p, K w -> if msb_of e pn then K p else K (List.fold_left (fun acc j -> if (p lsr j) land 1 = 1 then acc lor (1 lsl (w - 1 - j)) else acc) 0 (List.init w Fun.id))
+          | K p, K w -> K (List.fold_left (fun acc j -> if (p lsr j) land 1 = 1 then acc lor (1 lsl (w - 1 - j)) else acc) 0 (List.init w Fun.id))
           | _ -> unsup "a hunting word with a run-time pattern or length"
         else v
       in
@@ -641,8 +651,10 @@ let codes (pr : process) =
   List.rev !l
 
 (* the image's bank: Linecoder.pack ~rows of every code; the packed code
-   of each (by the code); Error naming the lines when they need more rows *)
+   of each (by the code); Error naming the lines when they need more rows.
+   None without the coder (the package has no bank) *)
 let bank ?(rows = Js_asic.Tport.default.rows) (lines : (string * Linecoder.t) list) =
+  if not (coder_pkg ()) then Ok ([], 0, fun _ -> None) else
   let cs = List.sort_uniq compare (List.map snd lines) in
   match Linecoder.pack ~rows cs with
   | tab, endf, packed ->
@@ -676,8 +688,9 @@ let lower ?(nregs = 6) ?(packed = fun _ -> None) (pl : place) (pr : process) =
   let e =
     { pl; home = Hashtbl.create 16; coders = Hashtbl.create 8; out = []; fresh = 0; polys = []; checked = Hashtbl.create 4; cache = None; centry = Hashtbl.create 8;
       chans = Hashtbl.create 8; tables = Hashtbl.create 4; flags = Hashtbl.create 4; nets = Hashtbl.create 4; lconds = []; netl = []; pneeds = []; boot = []; co = []; max_on;
-      coder_pkg = coder_pkg (); packed; coded = Hashtbl.create 4 }
+      coder_pkg = coder_pkg (); packed; coded = Hashtbl.create 4; puts = [] }
   in
+  all_stmts pr (function Put _ as s -> e.puts <- s :: e.puts | _ -> ());
   all_stmts pr (function Config (p, c) when not (is_nrz c.code) -> Hashtbl.replace e.coded p.p_id () | _ -> ());
   (* pins whose flags the program reads or sets *)
   let rec ev_pins = function Flag p -> [ p ] | _ -> [] and exp_pins = function
