@@ -1,6 +1,6 @@
 (* Usage: tt_script.exe FILE -- the script of the TT cocotb test
    (test/test.py, RTL and gate level) for the package of this process
-   (CHIP_PKG; make gen: the default, make tt PKG=X: X). A demo board (a
+   (CHIP_PKG; make gen: C, the chip; make gen PKG=X: X). A demo board (a
    UART transmitter and receiver, an SPI target) is compiled (jsc's path:
    Barrel.compile_program, Barrel_image.of_program) and brought up over
    the host SPI in Bhost's order (Bhost.bringup: the chip ID, the load,

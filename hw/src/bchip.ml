@@ -79,7 +79,8 @@
                     the stale head and do not pop; pushes into a full one are
                     dropped: the host checks count (bchan +4) first.
 
-   Chip packages (hw/pkg/pkg.ml, CHIP_PKG; the above is the default):
+   Chip packages (hw/pkg/pkg.ml, CHIP_PKG; the above is the study package
+   default, the chip before packages; the chip is package C):
    the barrel's threads, ports and ~on entries, the ports' classes and
    features ([params]: the class's set, then the package's tokens), the
    cond unit's stamps and filters, and two structures:

@@ -2688,7 +2688,8 @@ module Barrel = struct
 
   type instance = Ir.instance
 
-  (* the chip package's (hw/pkg/pkg.ml, CHIP_PKG; the default: 8 threads,
+  (* the chip package's (hw/pkg/pkg.ml, CHIP_PKG; unset: C; the study
+     package default: 8 threads,
      8 slot entries, 20 ports, 4 ~on). A pin mux package has [ports]
      ports for the pins a program uses (its clock pins included: an
      estimate, the image builder allocates them); a 1P package keeps one

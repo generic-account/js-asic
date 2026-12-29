@@ -4,19 +4,20 @@
    builder (compile/barrel_lower.ml, barrel_image.ml). Plain OCaml, no
    dependencies.
 
-   The package is chosen once per process by CHIP_PKG (default: [default],
-   today's chip; the RTL, images and jsc output at [default] are those of
-   the chip before packages). The routability study
+   The package is chosen once per process by CHIP_PKG (unset: [c], the
+   chip, owner decision 2026-12-29; CHIP_PKG=default is the 8-thread
+   chip before packages, kept as a study package: it does not route).
+   The routability study
    (docs/studies/area-levers.md, docs/studies/packages.md) found the
    packages below; each is a real, functional chip:
 
    | package | threads | ports | pin mux | ~on | cond stamps/filters | data SRAM |
-   | default | 8       | 20    | no (port p on pin p) | 4 | 4 / 4 | 2P_1024x16 |
+   | default | 8       | 20    | no (port p on pin p) | 4 | 4 / 4 | 2P_1024x16 | (study)
    | A       | 8       | 10    | yes      | 2   | 0 / 2               | 1P_1024x16 |
    | A8      | 8       | 8     | yes      | 2   | 0 / 2               | 1P |
    | B       | 6       | 6     | yes      | 2   | 0 / 2               | 1P |
    | B8      | 6       | 8     | yes      | 2   | 0 / 2               | 1P |
-   | C       | 4       | 6     | yes      | 2   | 0 / 2               | 1P |
+   | C       | 4       | 6     | yes      | 2   | 0 / 2               | 1P | (the chip)
 
    Pins: always the 20 port pins of the TT top, numbered as the default
    chip's ports: uio[k] = k (0..7), uo[k] = 8 + k (0..6), ui[k] = 15 + k
@@ -189,7 +190,7 @@ let edit_hw p =
       { p with hw }
 
 let current =
-  check (edit_hw (match Sys.getenv_opt "CHIP_PKG" with None | Some "" -> default | Some n -> find n))
+  check (edit_hw (match Sys.getenv_opt "CHIP_PKG" with None | Some "" -> c | Some n -> find n))
 
 let is_default = current == default || current.name = "default"
 

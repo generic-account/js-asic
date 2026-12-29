@@ -13,7 +13,7 @@
 #   src      the LibreLane inputs for the barrel top          (src/)
 # STEPS (environment) picks a subset, e.g. STEPS="check image".
 # E2E_JOBS: parallel e2e tests (default: the CPUs).
-# CHIP_PKG: the chip package (hw/pkg/pkg.ml; every step builds and runs
+# CHIP_PKG: the chip package (hw/pkg/pkg.ml; unset: C, the chip; every step builds and runs
 # for it; formal proves its props in REV_DIR/formal, src takes
 # src/config_<PKG>.json).
 H=$1; R=$2

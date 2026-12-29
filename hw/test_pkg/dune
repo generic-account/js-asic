@@ -1,5 +1,5 @@
 ; the chip package tests (hw/pkg/pkg.ml): the same expectations under any
-; CHIP_PKG (CHIP_PKG=B dune build @hw/test_pkg/runtest --force)
+; CHIP_PKG (unset: C; CHIP_PKG=B dune build @hw/test_pkg/runtest --force)
 (library
  (name js_asic_test_pkg)
  (inline_tests)

@@ -18,6 +18,11 @@ formal/*/
 # written by hw/bin/gen.ml (make gen)
 formal/*_props.v
 formal/harness_*.sv
+# the package's own proofs (hw/bin/gen.ml pkg_props, make gen at a mux package)
+formal/tport_lead.sby
+formal/tport_uio.sby
+formal/tport_uo.sby
+formal/host_snap.sby
 _eqy*
 /h3build/
 # written for the per-instruction proofs

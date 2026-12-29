@@ -160,7 +160,8 @@ module Hz = struct
 end
 
 (* the chip package (hw/pkg/pkg.ml, CHIP_PKG): threads, ports and ~on
-   entries; the default package is 8, 20 and 4. With fewer than 8
+   entries; the chip (package C) 4, 6 and 2, the study package default 8,
+   20 and 4. With fewer than 8
    threads a slot entry naming a thread >= [threads] never issues (thread
    ids stay 3 bits, the slot table 8 entries) and the host's registers of
    such a thread read 0 and write nothing. *)

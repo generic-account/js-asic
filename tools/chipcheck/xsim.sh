@@ -13,11 +13,11 @@ OUT=$(realpath -m $1); PKG=$2; shift 2
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 P=${PDK:-$(ls -d $HOME/.ciel/ciel/ihp-sg13/versions/*/ihp-sg13cmos5l | head -1)/libs.ref}
 mkdir -p $OUT; cd $ROOT
-export CHIP_PKG=$([ $PKG = default ] || echo $PKG)
+export CHIP_PKG=$PKG
 dune build hw/bin/gen.exe tools/chipcheck/simgen.exe e2e/test/test_interp.exe 2>&1 | tail -3
 mkdir -p $OUT/gen/f; _build/default/hw/bin/gen.exe --top barrel $OUT/gen $OUT/gen/f > /dev/null
 _build/default/tools/chipcheck/simgen.exe $OUT/gen/sim.v
-D=$([ -n "$CHIP_PKG" ] && grep -q "1P_1024x16" $OUT/gen/tt_um_generic_account_js_asic.v && echo -DONE_PORT || true)
+D=$(grep -q "1P_1024x16" $OUT/gen/tt_um_generic_account_js_asic.v && echo -DONE_PORT || true)
 M="$P/sg13cmos5l_stdcell/verilog/sg13cmos5l_stdcell.v $P/sg13cmos5l_stdcell/verilog/sg13cmos5l_udp.v $P/sg13cmos5l_sram/verilog/RM_IHPSG13_1P_1024x32_c2_bm_bist.v $P/sg13cmos5l_sram/verilog/RM_IHPSG13_2P_1024x16_c2_bm_bist.v $P/sg13cmos5l_sram/verilog/RM_IHPSG13_1P_1024x16_c2_bm_bist.v $P/sg13cmos5l_sram/verilog/RM_IHPSG13_1P_core_behavioral_bm_bist.v $P/sg13cmos5l_sram/verilog/RM_IHPSG13_2P_core_behavioral_bm_bist_ideal.v"
 TB=$ROOT/tools/chipcheck/tb_replay.v
 iverilog -g2012 -gspecify -DFUNCTIONAL $D -o $OUT/si.vvp -s tb $TB $OUT/gen/tt_um_generic_account_js_asic.v $M 2>&1 | grep -i error || true

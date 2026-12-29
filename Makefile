@@ -4,45 +4,46 @@ export PATH := $(CURDIR)/$(VENV)/bin:$(PATH):$(HOME)/.local/opt/oss-cad-suite/bi
 
 .PHONY: gen test formal formal-pkg check hand rev pnr oracles fuzz-dsl fuzz-isa
 
-# the TT deliverable: the barrel chip (hw/src/bchip.ml) as src/<top>.v (with
-# src/config.json and the macro blackboxes, the LibreLane inputs that
-# .github/workflows/gds.yaml builds), info.yaml's pinout, the formal props
-# and the TT cocotb test's script (test/tt.txt). Commit what changes.
-# make gen: the default package; make tt PKG=X: package X (below).
+# the TT deliverable: the barrel chip (hw/src/bchip.ml) of package PKG
+# (hw/pkg/pkg.ml; default C, the chip) as src/<top>.v, src/config.json
+# (src/config_$(PKG).json; with the macro blackboxes, the LibreLane inputs
+# that .github/workflows/gds.yaml builds), info.yaml's pinout, the formal
+# props (formal/) and the TT cocotb test's script (test/tt.txt). Commit
+# what changes. PKG=default: the 8-thread study package (it does not
+# route; src/config.json is left as it is).
+PKG ?= C
 GENERATED := src info.yaml docs/info.md test/tt.txt
-gen:
-	dune build
-	_build/default/hw/bin/gen.exe --info info.yaml --doc docs/info.md src formal
-	_build/default/e2e/tt/tt_script.exe test/tt.txt
-
-# tt: the TT submission content of package PKG (hw/pkg/pkg.ml): src/<top>.v
-# and src/config.json (src/config_$(PKG).json), info.yaml's pinout and
-# test/tt.txt for that package, then the cocotb test (RTL; GATES=yes with
-# test/gate_level_netlist.v). The package's formal props go to
-# _build/formal_tt (make formal-pkg proves them); formal/ stays make gen's.
-# test/tt.txt names the package: CI regenerates with it (make regen).
-ifneq ($(filter tt,$(MAKECMDGOALS)),)
-ifeq ($(PKG),)
-$(error make tt: PKG=<package> required (B or C; hw/pkg/pkg.ml))
-endif
+ifneq ($(filter gen tt tt-gen regen pnr,$(MAKECMDGOALS)),)
+ifneq ($(PKG),default)
 ifeq ($(wildcard src/config_$(PKG).json),)
-$(error make tt: no src/config_$(PKG).json for package $(PKG))
+$(error make gen: no src/config_$(PKG).json for package $(PKG))
 endif
 endif
+endif
+define gen_pkg
+	dune build
+	mkdir -p $(1)
+	CHIP_PKG=$(PKG) _build/default/hw/bin/gen.exe --info info.yaml --doc docs/info.md src $(1)
+	if [ -f src/config_$(PKG).json ]; then cp src/config_$(PKG).json src/config.json; fi
+	CHIP_PKG=$(PKG) _build/default/e2e/tt/tt_script.exe test/tt.txt
+endef
+gen:
+	$(call gen_pkg,formal)
+
+# tt: make gen's content of package PKG, its formal props in _build/formal_tt
+# (make formal-pkg proves them; formal/ stays make gen's), then the cocotb
+# test (RTL; GATES=yes with test/gate_level_netlist.v). test/tt.txt names
+# the package: CI regenerates with it (make regen).
 .PHONY: tt tt-gen regen tt-test
 tt-gen:
-	dune build
-	mkdir -p _build/formal_tt
-	CHIP_PKG=$(PKG) _build/default/hw/bin/gen.exe --info info.yaml --doc docs/info.md src _build/formal_tt
-	cp src/config_$(PKG).json src/config.json
-	CHIP_PKG=$(PKG) _build/default/e2e/tt/tt_script.exe test/tt.txt
+	$(call gen_pkg,_build/formal_tt)
 tt: tt-gen tt-test
 
-# regen: the generated files as committed: make gen, or tt-gen at the
-# package test/tt.txt names (what CI compares)
+# regen: the generated files as committed: make gen at the package
+# test/tt.txt names (what CI compares)
 TT_PKG = $(shell sed -n 's/^pkg //p' test/tt.txt 2>/dev/null)
 regen:
-	if [ -z "$(TT_PKG)" ] || [ "$(TT_PKG)" = default ]; then $(MAKE) gen; else $(MAKE) tt-gen PKG=$(TT_PKG); fi
+	$(MAKE) gen PKG=$(or $(TT_PKG),$(PKG))
 
 # tt-gl: the cocotb test at gate level on a yosys netlist of src/<top>.v
 # (tools/tt/gl_netlist.sh; the GDS action's gl_test runs LibreLane's)
@@ -100,23 +101,12 @@ rev: hand
 	tools/rev/rev.sh $(HAND) $(REV)
 
 # pnr (not part of rev): src/ as the TT GDS action builds it (make gen's
-# src/<top>.v and src/config.json); commit and push, and
+# src/<top>.v and src/config.json at PKG, default C); commit and push, and
 # .github/workflows/gds.yaml runs LibreLane (~70 Actions minutes).
-# PKG=<package> (hw/pkg/pkg.ml) is required: the default package does not
-# route (docs/studies/packages.md). Writes that package's chip and
-# src/config_<PKG>.json (tools/pnr_pkg.py: the PnR study's config, the 1P
-# floorplan) as src/config.json. The issue rule is C (the only one).
-ifneq ($(filter pnr,$(MAKECMDGOALS)),)
-ifeq ($(PKG),)
-$(error make pnr: PKG=<package> required (hw/pkg/pkg.ml; the default package does not route))
-endif
-ifeq ($(wildcard src/config_$(PKG).json),)
-$(error make pnr: no src/config_$(PKG).json for package $(PKG))
-endif
-endif
+# src/config_<PKG>.json is tools/pnr_pkg.py's (the PnR study's config, the
+# 1P floorplan). The default (study) package does not route
+# (docs/studies/packages.md). The issue rule is C (the only one).
 pnr: gen
-	CHIP_PKG=$(PKG) _build/default/hw/bin/gen.exe src formal
-	cp src/config_$(PKG).json src/config.json
 	@echo "src/ holds the barrel top and its config: commit and push to run the gds workflow"
 
 # docs/verification.md: translation validation of the barrel ISA A programs
@@ -153,6 +143,9 @@ prove-hand:
 # per instruction class, and a cover task c_<class> each (reached from reset:
 # not vacuous); results in $(ISA_DIR)/results.md. ISA_TASKS picks
 # classes (default: all), ISA_JOBS the tasks at once, ISA_DEPTH the depth.
+# At the study package's widths (CHIP_PKG=default: 8 threads, 20 ports, 4 ~on
+# entries): Bisa_step models 20 ports and no cursor sub-ops; at C it does
+# not build (open: docs/flow.md).
 ISA_DIR := _build/formal-isa
 ISA_JOBS ?= 2
 ISA_TASKS ?=
@@ -160,7 +153,7 @@ ISA_TASKS ?=
 formal-isa:
 	dune build hw/bin/gen.exe
 	mkdir -p $(ISA_DIR)/src
-	_build/default/hw/bin/gen.exe $(ISA_DIR)/src $(ISA_DIR) > /dev/null
+	CHIP_PKG=default _build/default/hw/bin/gen.exe $(ISA_DIR)/src $(ISA_DIR) > /dev/null
 	verif/hw/isa.sh $(ISA_DIR) $(ISA_JOBS) $(ISA_TASKS)
 	@! grep -q "FAILED\|ERROR\|UNKNOWN\|TIMEOUT\|UNREACHED" $(ISA_DIR)/results.md
 

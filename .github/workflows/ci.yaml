@@ -104,13 +104,11 @@ jobs:
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      # the default package's proofs (make gen writes formal/*_props.v,
-      # harness_*.sv), then the committed package's (test/tt.txt), if any
+      # the committed package's proofs (test/tt.txt; make regen writes
+      # formal/*_props.v, harness_*.sv at it)
       - run: |
-          P=$(sed -n 's/^pkg //p' test/tt.txt)
-          opam exec -- make gen
+          opam exec -- make regen
           make formal
-          if [ -n "$P" ] && [ "$P" != default ]; then opam exec -- make formal-pkg PKG=$P; fi
 
       - uses: actions/upload-artifact@v7
         if: always()

@@ -66,5 +66,5 @@
  (action
   (setenv
    CHIP_PKG
-   C
+   default
    (run ./test_single.exe))))
