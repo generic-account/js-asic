@@ -151,7 +151,10 @@
      5 nsel: edges (and plain reads) from net[csel], not the pin.
      7:6 csel.
      8 erise, 9 efall: the selected edges (ck: the sample edge; ed_n,
-       the other one, is the change edge).
+       the other one, is the change edge). An edge is a change of the
+       edge source (pin, or net[csel] with nsel or ck) between two
+       cycles, both under the same mode: the cycle after a mode write
+       compares the new source with its own level a cycle before.
      10 es: RX words start on a selected edge, and their repeats re-arm.
      11 rsy: resync on selected edges.
      12 hs: RX words from idle hunt their pattern (feature hs; section 3).
@@ -175,7 +178,12 @@
        hand-over of a shared clock pin, bchip.ml).
    Legal configs: at most one of manch, ck, stamp, co; rsy and es only
    with none of them; code not with manch, ck, stamp, rsy or lanes; hs not
-   with es.
+   with es; lanes not with od (the lanes are push-pull: with od they stay
+   released). Legal items: a repeating TX word fills the register, n = d
+   (lanes: d / 4 nibbles), without keep or arb: it rotates the whole
+   register, so a shorter word would repeat with the bits above it, and
+   its reads would not be kept (rev-tport 1; the compiler sends none, the
+   image builder rejects one).
    flags: 0 under, 1 over, 2 mis (readback mismatch; with the code table,
      a code violation of a read word; with stuff, a stuff error), 3 lost
      (arbitration lost), 4 late (an item with f[11] was accepted: the
@@ -190,11 +198,13 @@
      OUT/PSTART/DRV with @T (AT) -> only a delay segment: ITEM seg raw,
        last = 0, holding the pin's present level and drive, wd = d = T - w
        - 3, where w is the cycle it is written (one subtractor in W for
-       all ports). Written to an idle port with 1 <= d <= 4095 (T - w in
-       4..4098), the next item (the thread's next port instruction,
-       written by T - 3) has its first level on the pin at exactly T.
+       all ports). Written to an idle port with 2 <= d <= 4095 (T - w in
+       5..4098), the next item (the thread's next port instruction,
+       written by T - 3) has its first level on the pin at exactly T
+       (d = 1 cannot be: the segment holds the buffer in w + 1, so the
+       item is accepted at w + 2 = T - 2, a cycle after its due).
        The guard (H3): otherwise the segment is written with f[11] (late
-       is set when it is accepted): d <= 0 (T past or too near; d as a
+       is set when it is accepted): d <= 1 (T past or too near; d as a
        signed 16-bit number) with count 1, so the next item starts as
        soon as it can; 4096 <= d < 2^15 with count 4095; on a busy port
        (busy in W) as it is, queued behind the current item.
@@ -231,11 +241,18 @@
      its start. (Code table: section 7.)
    - ck: E_read at each sample edge seen on the net; E_change at the
      change edge (a = 0) or a cycles after it. A TX word's first bit is
-     driven at its start (preload).
+     driven at its start (preload). Contract (the net's side): no sample
+     edge from a change edge to its E_change (a, scaled by the tick,
+     cycles later), both included; one there is not read (rev-tport 6;
+     the DSL's clocked_by keeps 3 + t_hold < min_period / 2 - 1).
    - Manchester TX: E_change drives ~bit, E_read (a later) drives bit.
      RX: an E_read at every edge, at least a + 1 cycles apart.
    - es: an RX word starts at the first selected edge after it is
-     current. rsy: an RX word from idle waits for the edge (hard sync);
+     current: from idle; after an RX word, from that word's last read
+     (its repeat, or the pending RX word, re-arms at once); after a TX
+     word or a segment, from that item's end E_change, where the pin
+     takes the RX word's release. rsy: an RX word from idle waits for the
+     edge (hard sync);
      while counting, a selected edge (not while driving dominant 0 or
      timing a segment) re-times the bit: in the read phase the read moves
      to a after the edge, in the change phase the change happens now.
@@ -287,7 +304,8 @@
      it is late, at c the port goes idle (pin to idle, unless the previous
      item was a segment, which holds), and flag under is set unless the
      previous item had last = 1 or co is on. A rep word repeats instead of
-     underrunning; it repeats with the n of the last item written. An
+     underrunning; it repeats with the n of the last item written (a TX
+     word, legal with n = d only, sends its bits again). An
      item written in the cycle of a repeating word's last read takes
      effect after the repeat.
    - Results: a result is valid (rxv) from the cycle after the word's last
@@ -462,7 +480,13 @@ type params =
   ; silicon : bool
   }
 
-let version = 2
+let version = 3
+(* 2: late (f_late), the tick select, raw segments. 3 (rev-tport): a
+   repeating TX word legal with n = d only, no keep, no arb; lanes
+   released under od (lanes with od not legal); an es RX word after
+   another item waits for its own edge; a mode write seeds the edge
+   history from the new source (no phantom edge); the AT window starts at
+   T - w = 5 (barrel.ml). *)
 
 let all =
   { drive = true
@@ -1095,7 +1119,8 @@ struct
     let rs_ok = rsy_m &: ~:ck_m &: ~:sg &: ed &: ~:dom &: (p_ch |: p_rd) in
     let start_wait = ~:k_seg &: ~:k_tx &: (es_m |: rsy_m) in
     let off_start = p_off &: cv &: ~:cs &: ~:st_m &: (~:start_wait |: ed) in
-    let ech = (p_ch &: (tick |: rs_ok)) |: off_start |: (p_cw &: ed_n &: a_zero) in
+    let es_park = p_ch &: tick &: ~:ed &: cv &: ~:cs &: ~:k_seg &: ~:k_tx &: es_m in
+    let ech = (p_ch &: (tick |: rs_ok) &: ~:es_park) |: off_start |: (p_cw &: ed_n &: a_zero) in
     (* the code table's sub-phase boundary: the end of phase 0 of 3 *)
     let esub = if ft.code then code_m &: k3 &: p_rd &: tick &: ~:sp else gnd in
     let erd = (p_rd &: tick &: ~:esub) |: (p_rw &: mux2 ck_m ed (rise |: fall)) in
@@ -1221,14 +1246,21 @@ struct
     let buf2 = if ft.psel then gr ~en:item_ok2 (sel_bottom i.wd d) else zero d in
     let buf_t = if ft.psel then mux2 sel2 buf2 buf else buf in
     let rpt = lastrd &: ~:take_buf &: rep' in
-    let rearm = rpt &: es_m &: ~:tx' in
+    (* es: an RX word starts at a selected edge after it is current. After
+       an RX word's last read, when an RX word follows (its repeat, or the
+       pending one taken), the port re-arms at once (the next start edge
+       may come before b ends); after a TX word or a segment, at that
+       item's end (es_park: the pin takes the RX word's release, then the
+       word waits for its edge) *)
+    let rearm = lastrd &: es_m &: ~:tx' &: mux2 take_buf (~:b_tx &: ~:b_seg) rep' in
     let tail = lastrd &: ~:take_buf &: ~:rep' in
     (* receive deposit, stamps *)
     let stamp_ev = st_m &: ed in
     let deposit = (lastrd &: keep') |: stamp_ev in
     let over_now = deposit &: res &: ~:(i.rd) in
     let dep_ok = deposit &: ~:over_now in
-    (* the shift *)
+    (* the shift; a repeating TX word rotates the whole register (legal
+       for n = d only, section 2) *)
     let rot = k_rep &: k_tx in
     let sr_sh1 = mux2 rot (lsb sr) rxd @: select sr (d - 1) 1 in
     let sr_sh =
@@ -1267,7 +1299,7 @@ struct
     k_raw <== (if ft.tick > 0 then bit kk (7 + lb) else gnd);
     cv <== r (mux2 w_stop gnd (mux2 take_buf vdd (mux2 (tail |: seg_start) gnd cv)));
     cs <== r (mux2 take_buf gnd (mux2 rearm gnd (mux2 wbit vdd cs)));
-    sg <== r (mux2 w_stop gnd (mux2 ech seg_start sg));
+    sg <== r (mux2 w_stop gnd (mux2 (ech |: es_park) seg_start sg));
     sraw <== (if ft.tick > 0 then r (mux2 ech (seg_start &: k_raw) sraw) else gnd);
     full <== r (mux2 w_stop gnd (mux2 item_ok vdd (mux2 (take_buf |: lost_now) gnd full)));
     (if ft.psel
@@ -1304,7 +1336,7 @@ struct
     <== r
           (priority_select_with_default
              ~default:ph
-             [ { With_valid.valid = w_stop; value = phc ph_off }
+             [ { With_valid.valid = w_stop |: es_park; value = phc ph_off }
              ; { valid = seg_start; value = phc ph_ch }
              ; { valid = wbit; value = mux2 (ck_m |: mrx) (phc ph_rw) (phc ph_rd) }
              ; { valid = idle_end; value = phc ph_off }
@@ -1328,7 +1360,7 @@ struct
     <== r
           (priority_select_with_default
              ~default:lvl
-             [ { With_valid.valid = idle_now; value = rep4 idle_lvl }
+             [ { With_valid.valid = idle_now |: es_park; value = rep4 idle_lvl }
              ; { valid = seg_start; value = rep4 k_keep }
              ; { valid = wbit; value = mux2 (cm &: k_tx) (rep4 lvl_code) lvl_word }
              ; { valid = mid; value = rep4 bit_now }
@@ -1339,6 +1371,7 @@ struct
           (priority_select_with_default
              ~default:drv
              [ { With_valid.valid = idle_now; value = idle_drv }
+             ; { valid = es_park; value = gnd }
              ; { valid = seg_start |: wbit; value = k_tx }
              ]);
     (* the clock out: cpol while no word bit is current; in a bit, cpha for
@@ -1349,7 +1382,7 @@ struct
        <== r
              (priority_select_with_default
                 ~default:cph
-                [ { With_valid.valid = idle_now |: seg_start |: rearm; value = gnd }
+                [ { With_valid.valid = idle_now |: seg_start |: rearm |: es_park; value = gnd }
                 ; { valid = cm &: (wbit |: esub |: erd); value = aux_code }
                 ; { valid = co_m &: wbit; value = cpha }
                 ; { valid = co_m &: erd; value = ~:cpha }
@@ -1407,7 +1440,14 @@ struct
      else (
        hunt <== gnd;
        hh <== zero hw));
-    eprev <== r esrc;
+    (* a mode write may switch the edge source: the cycle after it compares
+       the new source with its own level, not the old source's *)
+    let esrc_new =
+      let wb k = if mode_present k then bit i.wd k else gnd in
+      let wcsel = wb (m_csel + 1) @: wb m_csel in
+      mux2 (wb m_nsel |: wb m_ck) (net_at wcsel) i.pin_s
+    in
+    eprev <== r (mux2 (cfgw r_mode) esrc_new esrc);
     (* late: an item marked f_late (the barrel's @T guard) is accepted *)
     let late_now = w_item &: txr &: ~:lost_now &: bit i.f f_late in
     let set = concat_lsb [ idle_end &: ~:k_last &: ~:co_m; over_now; mis_now; lost_now; late_now ] in
@@ -1417,7 +1457,10 @@ struct
       { O.pin_o = (if ft.od then lv0 &: ~:od_m else lv0)
       ; pin_oe = (if ft.od then drv &: ~:(od_m &: lv0) else drv)
       ; lane_o = (if ft.lanes then select lvl 3 1 else zero 3)
-      ; lane_oe = (if ft.lanes then drv &: ln_m else gnd)
+      ; lane_oe =
+          (if ft.lanes then drv &: ln_m &: (if ft.od then ~:od_m else vdd) else gnd)
+        (* lanes are push-pull: with od (not legal with lanes) they stay
+           released, no lane drives a 1 against a peer *)
       ; ck_o = (if aux_out then ck_now &: ~:cod else gnd)
       ; ck_oe = (if aux_out then (co_m |: cm) &: ~:(cod &: ck_now) else gnd)
       ; q = buf
