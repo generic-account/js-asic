@@ -1,0 +1,368 @@
+# The barrel RTL refines ISA A per instruction (hw/src/barrel_isa_props.ml,
+# docs/verification.md layer 1). One task per instruction class (k-induction:
+# prove; the infra task proves the frame / ghost lemmas the classes rely on),
+# and c_<class> (group cover): the class's step reaches its X+2 check from
+# reset within 18 cycles (the proof is not vacuous).:
+# barrel_isa_props.v and harness_barrel_isa.sv are written by
+# `make formal-isa` (gen.exe).
+[tasks]
+infra
+ADD_r
+ADD_i
+ADDC_r
+ADDC_i
+SUB_r
+SUB_i
+SUBC_r
+SUBC_i
+AND_r
+AND_i
+OR_r
+OR_i
+XOR_r
+XOR_i
+ANDN_r
+ANDN_i
+SHL_r
+SHL_i
+SHR_r
+SHR_i
+SAR_r
+SAR_i
+CMP_r
+CMP_i
+CMPC_r
+CMPC_i
+TST_r
+TST_i
+MOV_r
+MOV_i
+SEL_r
+SEL_i
+SET_r
+SET_i
+EXT_r
+EXT_i
+INS_r
+INS_i
+BREV_r
+BREV_i
+PAR_r
+PAR_i
+LDI
+CRC
+LD
+ST
+LDX
+STX
+PUSH
+POP
+CHK
+OUT
+AT
+DRV
+IN
+CIN
+PCFG
+PCFGI
+PCFG_C
+PSTAT
+PSTAT_C
+PABORT
+PABORT_C
+OUTC
+INC
+TIME
+SETT
+ADDT
+RDP
+EVT
+B
+BEQI
+BNEI
+BLTUI
+DBNZ
+JMP
+CALL
+RET
+DONE
+FAIL
+WAIT
+ON
+OFF
+NOP
+UNDEF
+c_ADD_r cover
+c_ADD_i cover
+c_ADDC_r cover
+c_ADDC_i cover
+c_SUB_r cover
+c_SUB_i cover
+c_SUBC_r cover
+c_SUBC_i cover
+c_AND_r cover
+c_AND_i cover
+c_OR_r cover
+c_OR_i cover
+c_XOR_r cover
+c_XOR_i cover
+c_ANDN_r cover
+c_ANDN_i cover
+c_SHL_r cover
+c_SHL_i cover
+c_SHR_r cover
+c_SHR_i cover
+c_SAR_r cover
+c_SAR_i cover
+c_CMP_r cover
+c_CMP_i cover
+c_CMPC_r cover
+c_CMPC_i cover
+c_TST_r cover
+c_TST_i cover
+c_MOV_r cover
+c_MOV_i cover
+c_SEL_r cover
+c_SEL_i cover
+c_SET_r cover
+c_SET_i cover
+c_EXT_r cover
+c_EXT_i cover
+c_INS_r cover
+c_INS_i cover
+c_BREV_r cover
+c_BREV_i cover
+c_PAR_r cover
+c_PAR_i cover
+c_LDI cover
+c_CRC cover
+c_LD cover
+c_ST cover
+c_LDX cover
+c_STX cover
+c_PUSH cover
+c_POP cover
+c_CHK cover
+c_OUT cover
+c_AT cover
+c_DRV cover
+c_IN cover
+c_CIN cover
+c_PCFG cover
+c_PCFGI cover
+c_PCFG_C cover
+c_PSTAT cover
+c_PSTAT_C cover
+c_PABORT cover
+c_PABORT_C cover
+c_OUTC cover
+c_INC cover
+c_TIME cover
+c_SETT cover
+c_ADDT cover
+c_RDP cover
+c_EVT cover
+c_B cover
+c_BEQI cover
+c_BNEI cover
+c_BLTUI cover
+c_DBNZ cover
+c_JMP cover
+c_CALL cover
+c_RET cover
+c_DONE cover
+c_FAIL cover
+c_WAIT cover
+c_ON cover
+c_OFF cover
+c_NOP cover
+c_UNDEF cover
+
+[options]
+mode prove
+depth 6
+cover: mode cover
+cover: depth 18
+multiclock off
+
+[engines]
+smtbmc bitwuzla
+
+[script]
+c_ADD_r: read -define COVER -define NO_INFRA -define COVER_ADD_r
+c_ADD_i: read -define COVER -define NO_INFRA -define COVER_ADD_i
+c_ADDC_r: read -define COVER -define NO_INFRA -define COVER_ADDC_r
+c_ADDC_i: read -define COVER -define NO_INFRA -define COVER_ADDC_i
+c_SUB_r: read -define COVER -define NO_INFRA -define COVER_SUB_r
+c_SUB_i: read -define COVER -define NO_INFRA -define COVER_SUB_i
+c_SUBC_r: read -define COVER -define NO_INFRA -define COVER_SUBC_r
+c_SUBC_i: read -define COVER -define NO_INFRA -define COVER_SUBC_i
+c_AND_r: read -define COVER -define NO_INFRA -define COVER_AND_r
+c_AND_i: read -define COVER -define NO_INFRA -define COVER_AND_i
+c_OR_r: read -define COVER -define NO_INFRA -define COVER_OR_r
+c_OR_i: read -define COVER -define NO_INFRA -define COVER_OR_i
+c_XOR_r: read -define COVER -define NO_INFRA -define COVER_XOR_r
+c_XOR_i: read -define COVER -define NO_INFRA -define COVER_XOR_i
+c_ANDN_r: read -define COVER -define NO_INFRA -define COVER_ANDN_r
+c_ANDN_i: read -define COVER -define NO_INFRA -define COVER_ANDN_i
+c_SHL_r: read -define COVER -define NO_INFRA -define COVER_SHL_r
+c_SHL_i: read -define COVER -define NO_INFRA -define COVER_SHL_i
+c_SHR_r: read -define COVER -define NO_INFRA -define COVER_SHR_r
+c_SHR_i: read -define COVER -define NO_INFRA -define COVER_SHR_i
+c_SAR_r: read -define COVER -define NO_INFRA -define COVER_SAR_r
+c_SAR_i: read -define COVER -define NO_INFRA -define COVER_SAR_i
+c_CMP_r: read -define COVER -define NO_INFRA -define COVER_CMP_r
+c_CMP_i: read -define COVER -define NO_INFRA -define COVER_CMP_i
+c_CMPC_r: read -define COVER -define NO_INFRA -define COVER_CMPC_r
+c_CMPC_i: read -define COVER -define NO_INFRA -define COVER_CMPC_i
+c_TST_r: read -define COVER -define NO_INFRA -define COVER_TST_r
+c_TST_i: read -define COVER -define NO_INFRA -define COVER_TST_i
+c_MOV_r: read -define COVER -define NO_INFRA -define COVER_MOV_r
+c_MOV_i: read -define COVER -define NO_INFRA -define COVER_MOV_i
+c_SEL_r: read -define COVER -define NO_INFRA -define COVER_SEL_r
+c_SEL_i: read -define COVER -define NO_INFRA -define COVER_SEL_i
+c_SET_r: read -define COVER -define NO_INFRA -define COVER_SET_r
+c_SET_i: read -define COVER -define NO_INFRA -define COVER_SET_i
+c_EXT_r: read -define COVER -define NO_INFRA -define COVER_EXT_r
+c_EXT_i: read -define COVER -define NO_INFRA -define COVER_EXT_i
+c_INS_r: read -define COVER -define NO_INFRA -define COVER_INS_r
+c_INS_i: read -define COVER -define NO_INFRA -define COVER_INS_i
+c_BREV_r: read -define COVER -define NO_INFRA -define COVER_BREV_r
+c_BREV_i: read -define COVER -define NO_INFRA -define COVER_BREV_i
+c_PAR_r: read -define COVER -define NO_INFRA -define COVER_PAR_r
+c_PAR_i: read -define COVER -define NO_INFRA -define COVER_PAR_i
+c_LDI: read -define COVER -define NO_INFRA -define COVER_LDI
+c_CRC: read -define COVER -define NO_INFRA -define COVER_CRC
+c_LD: read -define COVER -define NO_INFRA -define COVER_LD
+c_ST: read -define COVER -define NO_INFRA -define COVER_ST
+c_LDX: read -define COVER -define NO_INFRA -define COVER_LDX
+c_STX: read -define COVER -define NO_INFRA -define COVER_STX
+c_PUSH: read -define COVER -define NO_INFRA -define COVER_PUSH
+c_POP: read -define COVER -define NO_INFRA -define COVER_POP
+c_CHK: read -define COVER -define NO_INFRA -define COVER_CHK
+c_OUT: read -define COVER -define NO_INFRA -define COVER_OUT
+c_AT: read -define COVER -define NO_INFRA -define COVER_AT
+c_DRV: read -define COVER -define NO_INFRA -define COVER_DRV
+c_IN: read -define COVER -define NO_INFRA -define COVER_IN
+c_CIN: read -define COVER -define NO_INFRA -define COVER_CIN
+c_PCFG: read -define COVER -define NO_INFRA -define COVER_PCFG
+c_PCFGI: read -define COVER -define NO_INFRA -define COVER_PCFGI
+c_PCFG_C: read -define COVER -define NO_INFRA -define COVER_PCFG_C
+c_PSTAT: read -define COVER -define NO_INFRA -define COVER_PSTAT
+c_PSTAT_C: read -define COVER -define NO_INFRA -define COVER_PSTAT_C
+c_PABORT: read -define COVER -define NO_INFRA -define COVER_PABORT
+c_PABORT_C: read -define COVER -define NO_INFRA -define COVER_PABORT_C
+c_OUTC: read -define COVER -define NO_INFRA -define COVER_OUTC
+c_INC: read -define COVER -define NO_INFRA -define COVER_INC
+c_TIME: read -define COVER -define NO_INFRA -define COVER_TIME
+c_SETT: read -define COVER -define NO_INFRA -define COVER_SETT
+c_ADDT: read -define COVER -define NO_INFRA -define COVER_ADDT
+c_RDP: read -define COVER -define NO_INFRA -define COVER_RDP
+c_EVT: read -define COVER -define NO_INFRA -define COVER_EVT
+c_B: read -define COVER -define NO_INFRA -define COVER_B
+c_BEQI: read -define COVER -define NO_INFRA -define COVER_BEQI
+c_BNEI: read -define COVER -define NO_INFRA -define COVER_BNEI
+c_BLTUI: read -define COVER -define NO_INFRA -define COVER_BLTUI
+c_DBNZ: read -define COVER -define NO_INFRA -define COVER_DBNZ
+c_JMP: read -define COVER -define NO_INFRA -define COVER_JMP
+c_CALL: read -define COVER -define NO_INFRA -define COVER_CALL
+c_RET: read -define COVER -define NO_INFRA -define COVER_RET
+c_DONE: read -define COVER -define NO_INFRA -define COVER_DONE
+c_FAIL: read -define COVER -define NO_INFRA -define COVER_FAIL
+c_WAIT: read -define COVER -define NO_INFRA -define COVER_WAIT
+c_ON: read -define COVER -define NO_INFRA -define COVER_ON
+c_OFF: read -define COVER -define NO_INFRA -define COVER_OFF
+c_NOP: read -define COVER -define NO_INFRA -define COVER_NOP
+c_UNDEF: read -define COVER -define NO_INFRA -define COVER_UNDEF
+ADD_r: read -define CHECK_ADD_r
+ADD_i: read -define CHECK_ADD_i
+ADDC_r: read -define CHECK_ADDC_r
+ADDC_i: read -define CHECK_ADDC_i
+SUB_r: read -define CHECK_SUB_r
+SUB_i: read -define CHECK_SUB_i
+SUBC_r: read -define CHECK_SUBC_r
+SUBC_i: read -define CHECK_SUBC_i
+AND_r: read -define CHECK_AND_r
+AND_i: read -define CHECK_AND_i
+OR_r: read -define CHECK_OR_r
+OR_i: read -define CHECK_OR_i
+XOR_r: read -define CHECK_XOR_r
+XOR_i: read -define CHECK_XOR_i
+ANDN_r: read -define CHECK_ANDN_r
+ANDN_i: read -define CHECK_ANDN_i
+SHL_r: read -define CHECK_SHL_r
+SHL_i: read -define CHECK_SHL_i
+SHR_r: read -define CHECK_SHR_r
+SHR_i: read -define CHECK_SHR_i
+SAR_r: read -define CHECK_SAR_r
+SAR_i: read -define CHECK_SAR_i
+CMP_r: read -define CHECK_CMP_r
+CMP_i: read -define CHECK_CMP_i
+CMPC_r: read -define CHECK_CMPC_r
+CMPC_i: read -define CHECK_CMPC_i
+TST_r: read -define CHECK_TST_r
+TST_i: read -define CHECK_TST_i
+MOV_r: read -define CHECK_MOV_r
+MOV_i: read -define CHECK_MOV_i
+SEL_r: read -define CHECK_SEL_r
+SEL_i: read -define CHECK_SEL_i
+SET_r: read -define CHECK_SET_r
+SET_i: read -define CHECK_SET_i
+EXT_r: read -define CHECK_EXT_r
+EXT_i: read -define CHECK_EXT_i
+INS_r: read -define CHECK_INS_r
+INS_i: read -define CHECK_INS_i
+BREV_r: read -define CHECK_BREV_r
+BREV_i: read -define CHECK_BREV_i
+PAR_r: read -define CHECK_PAR_r
+PAR_i: read -define CHECK_PAR_i
+LDI: read -define CHECK_LDI
+CRC: read -define CHECK_CRC
+LD: read -define CHECK_LD
+ST: read -define CHECK_ST
+LDX: read -define CHECK_LDX
+STX: read -define CHECK_STX
+PUSH: read -define CHECK_PUSH
+POP: read -define CHECK_POP
+CHK: read -define CHECK_CHK
+OUT: read -define CHECK_OUT
+AT: read -define CHECK_AT
+DRV: read -define CHECK_DRV
+IN: read -define CHECK_IN
+CIN: read -define CHECK_CIN
+PCFG: read -define CHECK_PCFG
+PCFGI: read -define CHECK_PCFGI
+PCFG_C: read -define CHECK_PCFG_C
+PSTAT: read -define CHECK_PSTAT
+PSTAT_C: read -define CHECK_PSTAT_C
+PABORT: read -define CHECK_PABORT
+PABORT_C: read -define CHECK_PABORT_C
+OUTC: read -define CHECK_OUTC
+INC: read -define CHECK_INC
+TIME: read -define CHECK_TIME
+SETT: read -define CHECK_SETT
+ADDT: read -define CHECK_ADDT
+RDP: read -define CHECK_RDP
+EVT: read -define CHECK_EVT
+B: read -define CHECK_B
+BEQI: read -define CHECK_BEQI
+BNEI: read -define CHECK_BNEI
+BLTUI: read -define CHECK_BLTUI
+DBNZ: read -define CHECK_DBNZ
+JMP: read -define CHECK_JMP
+CALL: read -define CHECK_CALL
+RET: read -define CHECK_RET
+DONE: read -define CHECK_DONE
+FAIL: read -define CHECK_FAIL
+WAIT: read -define CHECK_WAIT
+ON: read -define CHECK_ON
+OFF: read -define CHECK_OFF
+NOP: read -define CHECK_NOP
+UNDEF: read -define CHECK_UNDEF
+read -formal barrel_isa_props.v
+read -formal harness_barrel_isa.sv
+prep -top harness_barrel_isa
+
+[files]
+barrel_isa_props.v
+harness_barrel_isa.sv

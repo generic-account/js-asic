@@ -101,6 +101,35 @@ prove-hand:
 	python3 verif/handbuild.py jsc tv spec
 	$(call prove_run,_build/hand,_build/hand/tv.exe,_build/hand/spec.exe)
 
+# ---- hardware layers of the proof chain (docs/verification.md layer 1, composition)
+# formal-isa: the barrel RTL refines ISA A per instruction
+# (hw/src/barrel_isa_props.ml, verif/hw/barrel_isa.sby): one k-induction task
+# per instruction class, and a cover task c_<class> each (reached from reset:
+# not vacuous); results in $(ISA_DIR)/results.md. ISA_TASKS picks
+# classes (default: all), ISA_JOBS the tasks at once, ISA_DEPTH the depth.
+ISA_DIR := _build/formal-isa
+ISA_JOBS ?= 2
+ISA_TASKS ?=
+.PHONY: formal-isa
+formal-isa:
+	dune build hw/bin/gen.exe
+	mkdir -p $(ISA_DIR)/src
+	_build/default/hw/bin/gen.exe $(ISA_DIR)/src $(ISA_DIR) > /dev/null
+	verif/hw/isa.sh $(ISA_DIR) $(ISA_JOBS) $(ISA_TASKS)
+	@! grep -q "FAILED\|ERROR\|UNKNOWN\|TIMEOUT\|UNREACHED" $(ISA_DIR)/results.md
+
+# gates vs RTL (verif/eqy/README.md): eqy per block (hw/bin/barrel_blocks)
+# and for the chip top, each against its LibreLane-style synthesis
+# (verif/eqy/synth.sh), plus the pad synchroniser check. NETLIST=<a
+# LibreLane runs/*/final/nl/*.nl.v or final/pnl/*.pnl.v>: the top only,
+# against that netlist. MUTANT=1: also the one-gate mutant (must fail).
+# EQY_BLOCKS picks blocks (none: top only). Results: $(EQY_OUT)/results.txt.
+EQY_OUT ?= _eqy
+.PHONY: eqy
+eqy:
+	dune build hw/bin/gen.exe hw/bin/barrel_blocks.exe
+	BLOCKS="$(EQY_BLOCKS)" MUTANT=$(MUTANT) verif/eqy/all.sh $(EQY_OUT) $(NETLIST)
+
 # Independent protocol oracles (docs/verification-oracles.md): sigrok's
 # decoders and cocotbext models against the interpreter and the barrel
 # chip's RTL; mutants; receiver tolerance sweeps. Needs the verifvenv and

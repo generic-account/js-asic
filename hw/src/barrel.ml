@@ -317,7 +317,7 @@ let regfile ~clock ~reset ~we_lo ~we_hi ~wpair ~wdata ~rpair ~rword =
   in
   let pair_q = mux rpair (List.map pairs ~f:(fun (lo, hi) -> hi @: lo)) in
   let word_q = mux rword (List.concat_map pairs ~f:(fun (lo, hi) -> [ lo; hi ])) in
-  pair_q, word_q
+  pair_q, word_q, pairs
 ;;
 
 (* MSB-first CRC steps [from..to_] (1-based) of 8: step i feeds byte bit
@@ -401,7 +401,55 @@ module O = struct
   [@@deriving hardcaml]
 end
 
-let create (i : _ I.t) : _ O.t =
+(* Internal state for the per-instruction proofs (barrel_isa_props.ml):
+   the architectural context of every thread and the pipeline's stage
+   registers. Read only by formal harnesses: [create] drops them, so the
+   chip's netlist is unchanged. *)
+type probe =
+  { pr_issue : Signal.t
+  ; pr_tid : Signal.t
+  ; pr_vd : Signal.t
+  ; pr_tidd : Signal.t
+  ; pr_vx : Signal.t
+  ; pr_tidx : Signal.t
+  ; pr_vw : Signal.t
+  ; pr_tidw : Signal.t
+  ; pr_pc : Signal.t list
+  ; pr_lr : Signal.t list
+  ; pr_flags : Signal.t list (* Z 0, C 1, N 2, P 3 *)
+  ; pr_tt : Signal.t list
+  ; pr_running : Signal.t list
+  ; pr_done : Signal.t list
+  ; pr_failed : Signal.t list
+  ; pr_err : Signal.t list
+  ; pr_on_armed : Signal.t list list (* entry k, thread t *)
+  ; pr_on_src : Signal.t list list
+  ; pr_on_vec : Signal.t list list
+  ; pr_treached : Signal.t list (* T reached as the event source reads it *)
+  ; pr_regs : Signal.t list (* word 8t + r: thread t's r *)
+  ; pr_pages : Signal.t list
+  ; pr_polys : Signal.t list
+  ; pr_time : Signal.t
+  ; pr_stash_v : Signal.t
+  ; pr_stash_tid : Signal.t
+  ; pr_stash_d : Signal.t
+  ; pr_stash_other : Signal.t (* X: another thread holds (or takes) the stash *)
+  ; pr_host_start : Signal.t list
+  ; pr_host_stop : Signal.t list
+  ; pr_vx_go : Signal.t (* X holds a live instruction (B/C: not cancelled by a replay) *)
+  ; pr_pcx : Signal.t
+  ; pr_firex : Signal.t
+  ; pr_fire_kx : Signal.t
+  ; pr_w_lo : Signal.t
+  ; pr_w_hi : Signal.t
+  ; pr_w_pair : Signal.t
+  ; pr_w_data : Signal.t
+  ; pr_replay : Signal.t
+  ; pr_pcd : Signal.t
+  ; pr_fired_d : Signal.t
+  }
+
+let create_probed (i : _ I.t) : _ O.t * probe =
   let spec = Reg_spec.create ~clock:i.clock ~reset:i.reset () in
   let r ?enable d = reg spec ?enable d in
   let b = i.bus in
@@ -532,7 +580,7 @@ let create (i : _ I.t) : _ O.t =
   and w_hi = wire 1
   and w_pair = wire 5
   and w_data = wire 32 in
-  let a32, bword =
+  let a32, bword, rf_pairs =
     regfile
       ~clock:i.clock
       ~reset:i.reset
@@ -987,7 +1035,7 @@ let create (i : _ I.t) : _ O.t =
       ]
       ~f:(fun acc (cnd, v) -> mux2 cnd v acc)
   in
-  { rdata = r (mux2 ctrl ctrl_rd (zero 8))
+  ( { rdata = r (mux2 ctrl ctrl_rd (zero 8))
   ; prog_addr
   ; prog_ren = fetch
   ; prog_wen = prog_write
@@ -1023,4 +1071,48 @@ let create (i : _ I.t) : _ O.t =
   ; dbg_wb_hi = w_hi
   ; dbg_wb_data = w_data
   }
+  , { pr_issue = s.issue
+    ; pr_tid = s.tid
+    ; pr_vd = s.vd
+    ; pr_tidd = s.tidd
+    ; pr_vx = s.vx
+    ; pr_tidx = s.tidx
+    ; pr_vw = s.vw
+    ; pr_tidw = s.tidw
+    ; pr_pc = pc
+    ; pr_lr = lr
+    ; pr_flags = flags
+    ; pr_tt = tt
+    ; pr_running = running
+    ; pr_done = done_
+    ; pr_failed = failed
+    ; pr_err = err
+    ; pr_on_armed = on_armed
+    ; pr_on_src = on_src
+    ; pr_on_vec = on_vec
+    ; pr_treached = treached
+    ; pr_regs = List.concat_map rf_pairs ~f:(fun (lo, hi) -> [ lo; hi ])
+    ; pr_pages = pages
+    ; pr_polys = polys
+    ; pr_time = time
+    ; pr_stash_v = stash_v
+    ; pr_stash_tid = stash_tid
+    ; pr_stash_d = stash_d
+    ; pr_stash_other = stash_other
+    ; pr_host_start = List.init threads ~f:(fun t -> host_t 1 t)
+    ; pr_host_stop = List.init threads ~f:(fun t -> host_t 2 t)
+    ; pr_vx_go = vx
+    ; pr_pcx = pcx
+    ; pr_firex = firex
+    ; pr_fire_kx = fire_kx
+    ; pr_w_lo = w_lo
+    ; pr_w_hi = w_hi
+    ; pr_w_pair = w_pair
+    ; pr_w_data = w_data
+    ; pr_replay = replay
+    ; pr_pcd = pcd
+    ; pr_fired_d = fired
+    } )
 ;;
+
+let create i = fst (create_probed i)

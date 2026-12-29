@@ -297,9 +297,14 @@ let decode (w : Signal.t) : Signal.t Ctl.t =
   let carry = alu Bisa.[ ADDC; SUBC; CMPC ] in
   let shift = alu Bisa.[ SHL; SHR; SAR ] in
   (* IN's alignment: lsb q >> (16 - n), msb reverse q masked to n, raw q *)
-  let in_raw = abit Bisa.F.a_raw
-  and in_msb = abit Bisa.F.a_msb &: ~:(abit Bisa.F.a_raw)
-  and nr = abit Bisa.F.a_nr in
+  (* CIN (IN on a pseudo-port 24..31): r := the entry's word as it is;
+     decode_a reads no n, aux or rs for it (the encoder writes n 15, raw) *)
+  let cin = is Op.in_ &: (select (f Bisa.F.port) 4 3 ==:. 3) in
+  let in_raw = abit Bisa.F.a_raw |: cin
+  and in_msb = abit Bisa.F.a_msb &: ~:(abit Bisa.F.a_raw) &: ~:cin
+  (* nr (n from rs) is OUT's and IN's only (Bisa.decode_a): INC, OUTC
+     and CIN ignore aux bit 1 *)
+  and nr = abit Bisa.F.a_nr &: any [ Op.out; Op.in_ ] &: ~:cin in
   let pn = f Bisa.F.n in
   let r_in =
     mux2 is_in (mux2 in_msb (c2 Rin.rev_q) (c2 Rin.q)) (mux2 (is (Op.alu Bisa.BREV)) (c2 Rin.rev_a) (c2 Rin.a))
@@ -381,9 +386,11 @@ let decode (w : Signal.t) : Signal.t Ctl.t =
   in
   let rd_b =
     (is_alu &: ~:imm_bit &: ~:(alu Bisa.[ MOV; EXT; BREV; PAR; SET ]))
+    |: is_ins (* the merge reads rd (rb_read), in the I form too *)
     |: any [ Op.crc; Op.st; Op.stx; Op.push ]
     |: (is Op.addt &: ~:imm_bit)
-    |: (any [ Op.out; Op.in_ ] &: ~:(abit Bisa.F.a_at) &: nr)
+    (* aux bit 0 (at) is OUT's only: IN ignores it (decode_a) *)
+    |: (((is Op.out &: ~:(abit Bisa.F.a_at)) |: is Op.in_) &: nr)
   in
   { rd
   ; pa
@@ -402,7 +409,7 @@ let decode (w : Signal.t) : Signal.t Ctl.t =
   ; sh_k
   ; len_nr
   ; sh_len
-  ; sel_c = ~:imm_bit &: lsb imm
+  ; sel_c = lsb imm (* aux bit 0: aux = word 15:0 in both forms (Bisa section 3) *)
   ; bsrc = table ~default:(c2 Bsrc.cc) [ is Op.evt, c2 Bsrc.ev; is Op.rdp, c2 Bsrc.pin ]
   ; wr
   ; wsrc
