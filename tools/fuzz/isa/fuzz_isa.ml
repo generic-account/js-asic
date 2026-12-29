@@ -201,7 +201,8 @@ let step w th =
               let k = Bc.count s n in
               let v = rv r in
               emit w p { c_op = 0; c_f = item_f k f; c_wd = (if msb then Bc.wire ~msb:true k v else v); fm = all; wm = m16 };
-              if f.keep && not f.tx then Queue.push (if rx_level w.bench th.t then mask k else 0) w.res.(p);
+              if f.keep && not f.tx then (* the port word q: the n bits in q[15:16-n] (Bc.align takes q) *)
+                Queue.push (if rx_level w.bench th.t then (mask k lsl (16 - k)) land m16 else 0) w.res.(p);
               go ()
           | At { p } ->
               (* seg raw, last 0; level / drive the pin's (timing); late timing; wd the delay *)
@@ -551,9 +552,7 @@ let noisy rng o =
   let w = B.encode_a o in
   let dc = dont_care w in
   let dc = match o with B.Alu { f; b = R _; _ } when not (alu_uses_aux f) -> dc lor 0xFFFF | _ -> dc in
-  (* finding F2 (docs/reviews/fuzz.md): the RTL honours aux's nr bit on INC;
-     kept out unless FUZZ_INC_NR is set *)
-  let dc = match o with B.Inc _ when Sys.getenv_opt "FUZZ_INC_NR" = None -> dc land lnot (1 lsl B.F.a_nr) | _ -> dc in
+
   let n = Random.State.bits rng land dc in
   if n = 0 then Op (fun _ -> o) else Noisy (n, o)
 
@@ -901,7 +900,7 @@ let cases () =
               o (B.Alu { f = CMP; rd = 0; ra = 0; b = R 1; aux = 0 }); o (B.Alu { f = SUBC; rd = 4; ra = 1; b = R 1; aux = 0 }); o (B.Alu { f = SET; rd = 5; ra = 0; b = R 0; aux = 1 }) ];
           (let rx = rx_port 0 in
            let chans = Array.init 8 (fun c -> if c = 0 then { kind = Pipe (0, 0); size = 8 } else { kind = Off; size = 0 }) in
-           one_thread ~chans ~slots "INC with aux nr set (F2: the RTL takes n from rs)"
+           one_thread ~chans ~slots "INC with aux nr set (I2, fixed upstream)"
              [ o (B.Pcfg { p = rx; reg = 1; sub = 0; b = I 2 }); o (B.Pcfg { p = rx; reg = 2; sub = 0; b = I 2 }); o (B.Ldi { rd = 6; imm = 0xF });
                o (B.Out { p = rx; r = 0; n = N 5; f = pf ~keep:true (); msb = false });
                Noisy ((1 lsl B.F.a_nr) lor (6 lsl 4), B.Inc { ch = 0; p = rx; n = 5; al = Lsb }) ]);
