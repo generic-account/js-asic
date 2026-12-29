@@ -25,9 +25,59 @@ type t =
   ; mutable ext_ui : int (* ui[4:0] *)
   ; mutable ext_uio : int (* uio_in *)
   ; mutable probe : unit -> unit
+  ; d1 : (string -> bool) option (* 1P: the arbiter's named nodes (bchip.ml) *)
+  ; mutable hit_due : int (* cycles left in which the host's SRAM read must hit *)
+  ; rm : Js_asic.Reset_model.t (* the async reset, modelled *)
   }
 
 let value x = Bits.to_int !x
+
+(* The 1P contract at the chip (data1p.ml; the image's free slot entry,
+   Bhost.host_gap), checked in every cycle of every test: no host word
+   write while one is pending and not going now (it would replace it),
+   and the host's SRAM read buffer holds its word (hit) in the cycles its
+   SPI bit 7 is sampled (the host's, then the chip's synchronised rise).
+   Read before the clock edge: this cycle's values. *)
+exception Contract of string
+
+let check_1p t =
+  match t.d1 with
+  | None -> ()
+  | Some v ->
+    if v "d1_h_wr" && v "d1_pend" && not (v "d1_service")
+    then raise (Contract "1P: a host write replaces the pending one");
+    if t.hit_due > 0
+    then (
+      t.hit_due <- t.hit_due - 1;
+      if v "d1_sram_rd" && not (v "d1_hit")
+      then raise (Contract "1P: the host's SRAM read misses at its sample"))
+;;
+
+let cycle t =
+  t.i.uio_in := Bits.of_int ~width:8 t.ext_uio;
+  t.i.ui_in := Bits.of_int ~width:8 (t.host_ui lor (t.ext_ui land 0x1f));
+  Js_asic.Reset_model.cycle ~before_edge:(fun () -> check_1p t) t.rm t.sim ~rst_n:(value t.i.rst_n = 1);
+  t.probe ();
+  t.cycles <- t.cycles + 1
+;;
+
+(* a reset pulse on rst_n (Reset_model.pulse, through [cycle]: the pads
+   as the test drives them); in reset every uio is released and uo is low *)
+let reset t =
+  let step v =
+    t.i.rst_n := if v then Bits.vdd else Bits.gnd;
+    let r = Js_asic.Reset_model.in_reset t.rm ~rst_n:v in
+    cycle t;
+    if r && (value t.o.uio_oe <> 0 || value t.o.uo_out <> 0)
+    then failwith (Printf.sprintf "in reset: uio_oe %02x uo %02x (want 0 0)" (value t.o.uio_oe) (value t.o.uo_out))
+  in
+  step true;
+  step false;
+  step false;
+  for _ = 1 to Js_asic.Reset_model.release_edges + Js_asic.Reset_model.free_after do
+    step true
+  done
+;;
 
 let create () =
   let sim = Sim.create ~config:Cyclesim.Config.trace_all Chip.create in
@@ -40,25 +90,26 @@ let create () =
     ; ext_ui = 0
     ; ext_uio = 0
     ; probe = (fun () -> ())
+    ; d1 =
+        (match Cyclesim.lookup_node_by_name sim "d1_hit" with
+         | None -> None
+         | Some _ ->
+           Some
+             (fun n ->
+               let b =
+                 match Cyclesim.lookup_node_by_name sim n with
+                 | Some x -> Cyclesim.Node.to_bits x
+                 | None -> Cyclesim.Reg.to_bits (Option.value_exn (Cyclesim.lookup_reg_by_name sim n))
+               in
+               Bits.to_int b = 1))
+    ; hit_due = 0
+    ; rm = Js_asic.Reset_model.create ()
     }
   in
-  t.i.rst_n := Bits.gnd;
   t.i.ui_in := Bits.of_int ~width:8 0x80;
-  Cyclesim.cycle sim;
-  Cyclesim.cycle sim;
-  t.i.rst_n := Bits.vdd;
-  for _ = 1 to 4 do
-    Cyclesim.cycle sim
-  done;
+  reset t;
+  t.cycles <- 0;
   t
-;;
-
-let cycle t =
-  t.i.uio_in := Bits.of_int ~width:8 t.ext_uio;
-  t.i.ui_in := Bits.of_int ~width:8 (t.host_ui lor (t.ext_ui land 0x1f));
-  Cyclesim.cycle t.sim;
-  t.probe ();
-  t.cycles <- t.cycles + 1
 ;;
 
 let run t n =
@@ -80,6 +131,9 @@ let transfer t bits =
   let got = ref [] in
   Array.iter (Spi.wave bits) ~f:(fun (cs, sclk, mosi, sample) ->
     pins t ~cs ~sclk ~mosi;
+    (* a read frame's data byte (after command, address, dummy): bit 7 is
+       the preview, sampled now and at the chip's rise 2 cycles on *)
+    if sample && List.hd_exn bits && !n >= 32 && !n % 8 = 0 then t.hit_due <- 3;
     cycle t;
     if sample
     then (
@@ -281,6 +335,43 @@ let%expect_test "package: channels host to thread and back, the host reads a wor
   check "ring round trip" (Poly.( = ) !got (List.map sent ~f:(fun x -> (x + 0x101) land 0xffff)));
   (* the thread's last word, as the host reads it (the buffer saw the ST) *)
   check "last word" (Poly.( = ) (mem t 0x300 1) [ (0xbbbb + 0x101) land 0xffff ]);
+  Stdio.printf "ok\n";
+  [%expect {| ok |}]
+;;
+
+(* The 1P checks (check_1p) catch a broken contract: threads blocked on
+   an empty channel's POP hold the SRAM port (t_req) in every slot they
+   have; four of them round the table fill every cycle. With a free slot
+   table entry (the image builder's rule) the host's words go and its
+   reads hit; with none, the second host word would replace the first
+   (1P). The 2P chip has no arbiter: both keep. *)
+let%expect_test "package: the 1P contract checks: a free slot entry keeps it, none breaks it" =
+  let go ~free =
+    let t = create () in
+    chan t 1 ~base:0x100 ~size:4;
+    load t ~org:0 A.[ label "l"; pop 1 1; b "l" ];
+    for tid = 0 to 3 do
+      page t tid (1 + tid);
+      start t tid 0
+    done;
+    slots t (List.init 8 ~f:(fun k -> if free && k = 7 then -1 else k % 4));
+    let ws = [ 0x1111; 0x2222; 0x3333 ] in
+    match
+      mem_write t 0x200 ws;
+      mem t 0x200 3
+    with
+    | got -> if Poly.( = ) got ws then "kept" else "wrong data"
+    | exception Contract m -> "caught: " ^ m
+  in
+  let free = go ~free:true
+  and none = go ~free:false in
+  let one_port = Poly.( = ) pkg.data_sram Pkg.One_port in
+  check ("free entry: " ^ free) (String.equal free "kept");
+  check
+    ("no free entry: " ^ none)
+    (if one_port
+     then String.equal none "caught: 1P: a host write replaces the pending one"
+     else String.equal none "kept");
   Stdio.printf "ok\n";
   [%expect {| ok |}]
 ;;

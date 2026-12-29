@@ -26,9 +26,46 @@ type t =
   ; wave : (int, int * int) Hashtbl.t (* cycle -> uio_out, uio_oe in it *)
   ; mutable tb_off : int (* the chip's time base in cycle t is t + tb_off *)
   ; mutable probe : unit -> unit (* after each cycle *)
+  ; rm : Js_asic.Reset_model.t (* the async reset, modelled *)
   }
 
 let value x = Bits.to_int !x
+
+let cycle t =
+  t.i.uio_in := Bits.of_int ~width:8 (t.loop (value t.o.uio_out) (value t.o.uio_oe));
+  t.i.ui_in := Bits.of_int ~width:8 (t.host_ui lor (t.ext_ui t.cycles land 0x1f));
+  Js_asic.Reset_model.cycle t.rm t.sim ~rst_n:(value t.i.rst_n = 1);
+  Hashtbl.set t.wave ~key:t.cycles ~data:(value t.o.uio_out, value t.o.uio_oe);
+  t.probe ();
+  t.cycles <- t.cycles + 1
+;;
+
+(* a reset pulse on rst_n (Reset_model.pulse, through [cycle]: the pads
+   as the test drives them); in reset every uio is released and uo is low *)
+let reset t =
+  let step v =
+    t.i.rst_n := if v then Bits.vdd else Bits.gnd;
+    let r = Js_asic.Reset_model.in_reset t.rm ~rst_n:v in
+    cycle t;
+    if r && (value t.o.uio_oe <> 0 || value t.o.uo_out <> 0)
+    then failwith (Printf.sprintf "in reset: uio_oe %02x uo %02x (want 0 0)" (value t.o.uio_oe) (value t.o.uo_out))
+  in
+  step true;
+  step false;
+  step false;
+  for _ = 1 to Js_asic.Reset_model.release_edges + Js_asic.Reset_model.free_after do
+    step true
+  done
+;;
+
+(* the time base register now is the time of cycle t.cycles *)
+let time_base t =
+  match Cyclesim.lookup_reg_by_name t.sim "time_base" with
+  | Some r -> Bits.to_int (Cyclesim.Reg.to_bits r)
+  | None -> failwith "no time_base"
+;;
+
+let set_tb_off t = t.tb_off <- (time_base t - t.cycles) land 0xffff
 
 let create () =
   let sim = Sim.create ~config:Cyclesim.Config.trace_all Chip.create in
@@ -43,37 +80,20 @@ let create () =
     ; wave = Hashtbl.create (module Int)
     ; tb_off = 0
     ; probe = (fun () -> ())
+    ; rm = Js_asic.Reset_model.create ()
     }
   in
-  t.i.rst_n := Bits.gnd;
   t.i.ui_in := Bits.of_int ~width:8 0x80;
-  Cyclesim.cycle sim;
-  Cyclesim.cycle sim;
-  t.i.rst_n := Bits.vdd;
-  for _ = 1 to 4 do
-    Cyclesim.cycle sim
-  done;
-  (* the time base register after this edge is the time of cycle 0 *)
-  let tb =
-    match Cyclesim.lookup_reg_by_name sim "time_base" with
-    | Some r -> Bits.to_int (Cyclesim.Reg.to_bits r)
-    | None -> failwith "no time_base"
-  in
-  t.tb_off <- tb;
+  reset t;
+  (* cycle 0 is the first after the reset *)
+  t.cycles <- 0;
+  Hashtbl.clear t.wave;
+  set_tb_off t;
   t
 ;;
 
 (* the pads: uio_in from the last cycle's outputs (t.loop), ui from the
    host pins and ext_ui; outputs recorded per cycle *)
-let cycle t =
-  t.i.uio_in := Bits.of_int ~width:8 (t.loop (value t.o.uio_out) (value t.o.uio_oe));
-  t.i.ui_in := Bits.of_int ~width:8 (t.host_ui lor (t.ext_ui t.cycles land 0x1f));
-  Cyclesim.cycle t.sim;
-  Hashtbl.set t.wave ~key:t.cycles ~data:(value t.o.uio_out, value t.o.uio_oe);
-  t.probe ();
-  t.cycles <- t.cycles + 1
-;;
-
 let run t n =
   for _ = 1 to n do
     cycle t
@@ -347,9 +367,9 @@ let edges t ~bit ~c0 ~lo ~hi =
 
 let bits_lsb v n = List.init n ~f:(fun k -> (v lsr k) land 1)
 
-let uart_loopback ~imm () =
+let uart_loopback ?t ~imm () =
   let port_cfg = port_cfg ~imm in
-  let t = create () in
+  let t = match t with Some t -> t | None -> create () in
   (* uio2 (port 2) drives uio3 (port 3); released pads read 1 *)
   t.loop <- (fun out oe -> if oe land 4 <> 0 then (0xff land lnot 8) lor (((out lsr 2) land 1) lsl 3) else 0xff);
   chan t 0 ~base:0x100 ~size:16;
@@ -431,6 +451,52 @@ let uart_loopback ~imm () =
 let%expect_test "UART transmit at T, loopback receive (chars), cycle-exact" =
   uart_loopback ~imm:false ();
   [%expect {|
+    tx pin exact, cycles T-100..T+849
+    tx oe exact, cycles T-100..T+849
+    tx edges from T: +0 +16 +32 +48 +64 +80 +96 +112 +128 +144 +160 +176 +208 +256 +272 +288 +320 +464 +480 +496 +640 +688 +752 +784
+    received 5: 02aa 0346 0200 03fe 0278 (sent 02aa 0346 0200 03fe 0278)
+    status tx 10 rx 50
+    |}]
+;;
+
+(* rst_n mid-run (docs/reviews/chip.md finding 1; Reset_model): a UART
+   word on the wire when rst_n falls. In reset (low and the two held edges)
+   every uio is released and uo low ([reset] checks each cycle); after it
+   no thread runs, the time base restarted, the SRAMs kept their words
+   (the last run's tx status, word 17), and the same loopback, loaded
+   again, gives the same pins and results as on a fresh chip. *)
+let%expect_test "rst_n mid-run: pads released at once, state reset, the chip runs again" =
+  let t = create () in
+  uart_loopback ~t ~imm:false ();
+  let st17 = List.hd_exn (mem t 17 1) in
+  (* thread 0 again (program and pages still loaded): mid-word at reset *)
+  slots t [ 0; -1; -1; -1; 1; -1; -1; -1 ];
+  push t 1 [ 0x55; 0xa3 ];
+  start t 0 0;
+  run t 500;
+  let busy = (value t.o.uio_oe lsr 2) land 1 in
+  let before = time_base t in
+  reset t;
+  let restarted = time_base t < before in
+  let oe = value t.o.uio_oe in
+  Stdio.printf
+    "before reset: port 2 driving %d; after: uio_oe %02x, status t0 %02x t1 %02x, time base restarted %b, word 17 %02x (was %02x)\n"
+    busy
+    oe
+    (status t 0)
+    (status t 1)
+    restarted
+    (List.hd_exn (mem t 17 1))
+    st17;
+  set_tb_off t;
+  uart_loopback ~t ~imm:false ();
+  [%expect {|
+    tx pin exact, cycles T-100..T+849
+    tx oe exact, cycles T-100..T+849
+    tx edges from T: +0 +16 +32 +48 +64 +80 +96 +112 +128 +144 +160 +176 +208 +256 +272 +288 +320 +464 +480 +496 +640 +688 +752 +784
+    received 5: 02aa 0346 0200 03fe 0278 (sent 02aa 0346 0200 03fe 0278)
+    status tx 10 rx 50
+    before reset: port 2 driving 1; after: uio_oe 00, status t0 00 t1 00, time base restarted true, word 17 10 (was 10)
     tx pin exact, cycles T-100..T+849
     tx oe exact, cycles T-100..T+849
     tx edges from T: +0 +16 +32 +48 +64 +80 +96 +112 +128 +144 +160 +176 +208 +256 +272 +288 +320 +464 +480 +496 +640 +688 +752 +784
@@ -1494,11 +1560,18 @@ let%expect_test "AT guard: in range exact; past saturates; too far, busy port: f
   at_case ~name:"past (T - 10)" (-10);
   at_case ~name:"too far (T = now + 5000)" 5000;
   at_case ~name:"busy port" ~busy:true 60;
+  (* the window's low end (T - w = toff - 33 here): 4 is late (rev-tport 5:
+     the segment of 1 lands a cycle late at the port), 5 is the first
+     exact one (one slot: the OUT after it comes 8 cycles later, so under) *)
+  at_case ~name:"T - w = 4" 37;
+  at_case ~name:"T - w = 5" 38;
   [%expect {|
     in range                   T-w~  100: PSTAT 10 (late 0, under 0), first fall T+0
     past (T - 10)              T-w~  -10: PSTAT 91 (late 1, under 1), first fall T+54
     too far (T = now + 5000)   T-w~ 5000: PSTAT 90 (late 1, under 0), first fall T-869
     busy port                  T-w~   60: PSTAT 90 (late 1, under 0), first fall T+80
+    T - w = 4                  T-w~   37: PSTAT 91 (late 1, under 1), first fall T+7
+    T - w = 5                  T-w~   38: PSTAT 11 (late 0, under 1), first fall T+6
     |}]
 ;;
 

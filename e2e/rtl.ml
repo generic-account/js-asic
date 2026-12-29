@@ -134,13 +134,19 @@ let create img =
     }
   in
   let t = { t with rec_ = Trace.pins t.trace } in
-  t.i.rst_n := Bits.gnd;
   t.i.ui_in := Bits.of_int ~width:8 0x80;
   t.i.ena := Bits.vdd;
-  sim_cycle sim t.i;
-  sim_cycle sim t.i;
-  t.i.rst_n := Bits.vdd;
-  for _ = 1 to 4 do
+  (* a real reset (Cyclesim does not simulate bchip's asynchronous reset:
+     hw/src/reset_model.ml); in reset the pads are safe: every uio
+     released, uo low (MISO 0, cs_n high) *)
+  Js_asic.Reset_model.pulse (Js_asic.Reset_model.create ()) sim t.i.rst_n ~during:(fun () ->
+      if value t.o.uio_oe <> 0 || value t.o.uo_out <> 0 then
+        failwith (Printf.sprintf "e2e: in reset uio_oe %02x uo %02x (want 0 0)" (value t.o.uio_oe) (value t.o.uo_out)))
+    ~after:0;
+  (* the free cycles after it through [sim_cycle]: [record] (verif/e2e_hw)
+     starts here, where every register is at its reset value, Cyclesim's
+     initial state, which the formal fold starts from *)
+  for _ = 1 to Js_asic.Reset_model.free_after do
     sim_cycle sim t.i
   done;
   t
