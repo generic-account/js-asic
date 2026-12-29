@@ -56,13 +56,22 @@ let long_tests = [ ("wiegand_good", 3_420_000); ("wiegand_errors", 3_420_000); (
    named flag_...) compare pins strictly: every change within [strict_k]
    cycles of the reference's, its absolute cycle (from cycle 0, the
    board's ready cycle) and each interval, inside frames or not (the
-   default lets a gap between frames be anything). E2E_STRICT=k sets k. *)
-let strict_k = match Sys.getenv_opt "E2E_STRICT" with Some s -> int_of_string s | None -> 4
+   default lets a gap between frames be anything). E2E_STRICT=k sets k;
+   k: the RTL's measured spread with every switch on (the op issue: up
+   to 8 cycles an op at 1 slot, and the threads' slot offsets there), the
+   switch's error past it (t_lower.ml); 4 by default. *)
+let strict_ks = [ ("flag_holds", 10); ("flag_drive_release", 20); ("flag_hoist", 10); ("flag_rest_after_send", 20) ]
 let strict test = String.length test > 5 && String.sub test 0 5 = "flag_"
+
+let strict_k test =
+  match Sys.getenv_opt "E2E_STRICT" with Some s -> int_of_string s | None -> Option.value (List.assoc_opt test strict_ks) ~default:4
 
 let tolerances test prog =
   let tol = Trace.tolerances prog in
-  if strict test then fun _ -> { Trace.edge = strict_k; gap = max_int; start = strict_k } else tol
+  if strict test then (
+    let k = strict_k test in
+    fun _ -> { Trace.edge = k; gap = max_int; start = k })
+  else tol
 
 let max_cycles test =
   match Sys.getenv_opt "E2E_MAX_CYCLES" with

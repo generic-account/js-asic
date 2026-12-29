@@ -5776,6 +5776,18 @@ let rest_of (inst : instance) pin_no =
          if port < 0 then None else Some (B.Drv { p = port; level = (if p.kind = Output then 0 else 2) }))
 (* /r3-b1 *)
 
+(* r4-lowerfix: the transaction's end right after a send rests its other
+   pins at the send's release, as a drive there (DRIVE_RELEASE): the rest
+   DRVs wait for the send's port to go idle (the RTL rested them as the
+   frame's last item was queued, ~190 cycles early on a 200-cycle frame) *)
+let rest_after_send st =
+  match !prev_send with
+  | Some sp when !use_drive_release && sp >= 0 && !rest_drvs <> [] ->
+      flush_held st;
+      emit st (Pcfg { p = sp; reg = 3; sub = Pm.x_wait; b = R 0 });
+      prev_send := None
+  | _ -> ()
+
 (* r4-t: at a hold's or wait's exit, its TIME for the next wait's
    ~elapsed ([el_next]); [el_start]: a wait's ~elapsed start register *)
 (* r4-lowerfix (rev-lower 1): the exit TIME goes into a word of its own
@@ -6132,6 +6144,7 @@ and step1 st ?(anchor = None) (n : node) =
       List.iter (fun p -> emit st (Pabort { p })) (List.sort_uniq compare st.rx_open);
       (* /r3-c *)
       (* r3-b1 *)
+      rest_after_send st;
       List.iter (emit st) !rest_drvs;
       emit st (Fail { e });
       st.pend <- []
@@ -6539,12 +6552,14 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
         st.rxq <- [];
         st.pend <- [];
         open_sends := [] (* r3-c *);
+        prev_send := None;
         steps st t.body;
         (* r3-c: as at a FAIL, the receives left running stop *)
         List.iter (fun p -> emit st (Pabort { p })) (List.sort_uniq compare st.rx_open);
         (* /r3-c *)
         (* r3-b1: the promoted words to their shadows; driven pins rest *)
         List.iter (fun (r, off) -> emit st (St { rd = r; off })) shadows;
+        rest_after_send st;
         List.iter (emit st) !rest_drvs;
         (* /r3-b1 *)
         emit st Done;

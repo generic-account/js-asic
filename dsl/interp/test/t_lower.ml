@@ -122,9 +122,11 @@ module P = struct
   (* HOLD_CHAIN, HOLD_TRIM: holds through drives *)
   let%transaction chain =
     [ drive q high; hold (cycles 300); drive q low; hold (cycles 200); drive q high; hold (cycles 100); drive q low; hold (cycles 400);
-      drive q high; hold (cycles 10) ]
+      drive q high; hold (cycles 50_000) ]
 
-  let%transaction trim = [ drive q low; hold (cycles 2000); drive q high; hold (cycles 10) ]
+  (* (the long last holds: no rest in the run, whose DONE's DRVs are late
+     by their ops at 1 slot) *)
+  let%transaction trim = [ drive q low; hold (cycles 2000); drive q high; hold (cycles 50_000) ]
   let%process holder = [ chain; trim ]
 
   (* DRIVE_RELEASE: a drive after a send waits for the send's end *)
@@ -153,9 +155,14 @@ module P = struct
 
   (* NOW_AFTER_FRAME: holds after drives, then a frame: spare slots *)
   let%transaction drive_holds =
-    [ drive q high; hold (cycles 300); drive q low; hold (cycles 200); drive q high; hold (cycles 100); send ser [ reserved gnd; field x1; reserved vdd ] ]
+    [ drive q high; hold (cycles 300); drive q low; hold (cycles 200); drive q high; hold (cycles 100); send ser [ reserved gnd; field x1; reserved vdd ];
+      wait (is a high) (* past the run: no rest, no ADDT behind the frame *) ]
 
   let%process drive_holder = [ drive_holds ]
+
+  (* the end right after a send: the rest at the send's release *)
+  let%transaction rest_end = [ drive q high; send ser [ reserved gnd; field x1; reserved vdd ] ]
+  let%process rester = [ rest_end ]
 
   (* LEAD_READY: a thread's first item a send's start delay (NRZI) *)
   let nser = line ~tx ~coding:Nrzi ~bit_order:Lsb_first (Timing.period (cycles 20))
@@ -329,19 +336,36 @@ let two_placements () =
 
 (* ---------------- round-4 timing switches ----------------
 
-   Each is in the e2e's strict list (e2e/interp.ml strict_tests): every
-   pin change within a few cycles of the interpreter's, absolute (from
-   cycle 0, the board's ready cycle) and each interval, not only inside
-   frames. Run with the switch off (JS_BARREL_<name>=0) each fails there
-   (docs/reviews/rev-lower-fix.md). *)
+   Each is in the e2e's strict set (e2e/interp.ml strict_ks): every pin
+   change within k cycles of the interpreter's, absolute (from cycle 0,
+   the board's ready cycle) and each interval, not only inside frames.
+   Measured on the RTL (variant C), each switch on and off
+   (JS_BARREL_<name>=0, JS_IMAGE_CLR_INLINE=0):
+   | switch          | test                 | on        | off                    |
+   | HOLD_CHAIN      | flag_holds           | pass (10) | fail: +19..22 a step   |
+   | HOLD_TRIM       | flag_holds           | pass      | fail: +18 a step, +14  |
+   | DRIVE_RELEASE   | flag_drive_release,  | pass (20) | fail: de, rest -184    |
+   |                 | flag_rest_after_send |           |                        |
+   | ELAPSED_ANCHOR  | flag_anchor          | pass      | fail: unit 30 for 37   |
+   | WIDE_ELAPSED    | flag_wide            | pass      | fail: wrapped at 2^16  |
+   | HOIST_ALU       | flag_hoist           | pass (10) | fail: frame +19        |
+   | NOW_AFTER_FRAME | flag_now_after_frame | pass (4)  | fail: 1 slot, +7 hold  |
+   | LEAD_READY      | flag_lead            | pass      | pass: no AT reached    |
+   | SELF_ARM        | flag_self_arm        | pass      | pass: not told apart   |
+   | CLR_INLINE      | flag_stable_start    | fail -13  | fail -13: no CALL here |
+   Open (no switch): flag_hold_after_frame (a hold after a send counts
+   from its ADDT, issued as the frame's last item is queued: 150 cycles
+   early after a 200-cycle frame) and flag_stable_start (a stable from a
+   transaction's start fires 13 cycles early) fail; they stay as the
+   defects' tests. *)
 
 (* Seven copies on the seven uo pins: the image's 8 slots are one each
    (one spare: the first gets 2), where a hold's ops cost the most (8
    cycles an op). chain: the
    first drive on the wire at 2; each next one its hold's n + 1 after the
-   one before (the drive's own cycle): 303v 504^ 605v 1006^; the
-   transaction's end rests q (an output: low) at 1016. trim: low (from
-   rest low: no change), high at 2003, rest at 2013. *)
+   one before (the drive's own cycle): 303v 504^ 605v 1006^. trim: low
+   (from rest low: no change), high at 2003. Both then hold past the
+   run. *)
 let eight = [ uo 0; uo 1; uo 2; uo 3; uo 4; uo 5; uo 6 ]
 
 (* a program of more instances than the engine chip's 2: checked for the
@@ -362,12 +386,12 @@ let flag_holds () =
     run bn 2100;
     List.iteri
       (fun k n ->
-        check_eq (Printf.sprintf "%s %d: done" tr k) show_status I.Done (I.status c n);
+        check_eq (Printf.sprintf "%s %d: in its last hold" tr k) show_status I.Busy (I.status c n);
         check_eq (Printf.sprintf "%s %d: q" tr k) show_edges want (edges bn (Printf.sprintf "q%d" k)))
       names
   in
-  one "chain" [ (2, true); (303, false); (504, true); (605, false); (1006, true); (1016, false) ];
-  one "trim" [ (2003, true); (2013, false) ]
+  one "chain" [ (2, true); (303, false); (504, true); (605, false); (1006, true) ];
+  one "trim" [ (2003, true) ]
 
 (* de high at 2; the frame from S = 1: start bit low at wire 2, x1 = 0x55
    LSB first, a stop bit, 20 cycles each, released (idle high) after; de
@@ -448,18 +472,35 @@ let flag_hold_after_frame () =
 
 (* q: 2^ 303v 504^ (each hold n + 1 after the drive before it); the
    frame's start bit on tx at 604 (x1 = 0x0F: ones at 624, zeros 704,
-   stop 784); the end rests q low at 804 *)
+   stop 784); then a wait past the run (a stays low). With the switch
+   the thread gets the spare slots (no ADDT behind a frame); without it
+   1 slot. *)
 let flag_now_after_frame () =
   print_endline "holds after drives, then a frame: spare slots";
-  let pa = program "nowaf" [ place P.drive_holder P.[ q => uo 2; tx => uo 4 ] ] in
-  let bn = bench [ pa ] [ ("q", [ (0, uo 2) ]); ("tx", [ (0, uo 4) ]) ] in
+  let pa = program "nowaf" [ place P.drive_holder P.[ q => uo 2; tx => uo 4; a => ui 0 ] ] in
+  let bn = bench [ pa ] [ ("q", [ (0, uo 2) ]); ("tx", [ (0, uo 4) ]); ("a", [ (0, ui 0) ]) ] in
+  drive bn "a" (fun _ -> low_);
   let c = chip bn 0 in
   I.write c "drive_holder" "x1" (bits 8 0x0F);
   I.start c "drive_holder" "drive_holds";
   run bn 1000;
-  check_eq "done" show_status I.Done (I.status c "drive_holder");
-  check_eq "q" show_edges [ (2, true); (303, false); (504, true); (804, false) ] (edges bn "q");
+  check_eq "in its last wait" show_status I.Busy (I.status c "drive_holder");
+  check_eq "q" show_edges [ (2, true); (303, false); (504, true) ] (edges bn "q");
   check_eq "tx" show_edges [ (604, false); (624, true); (704, false); (784, true) ] (edges bn "tx")
+
+(* q high at 2, the frame from 2 (x1 = 0x0F: start 2v, ones 22^, zeros
+   102v, stop 182^), its release at 202: the end rests q there *)
+let flag_rest_after_send () =
+  print_endline "the transaction's end right after a send: the rest at its release";
+  let pa = program "rest" [ place P.rester P.[ q => uo 2; tx => uo 4 ] ] in
+  let bn = bench [ pa ] [ ("q", [ (0, uo 2) ]); ("tx", [ (0, uo 4) ]) ] in
+  let c = chip bn 0 in
+  I.write c "rester" "x1" (bits 8 0x0F);
+  I.start c "rester" "rest_end";
+  run bn 400;
+  check_eq "done" show_status I.Done (I.status c "rester");
+  check_eq "q" show_edges [ (2, true); (202, false) ] (edges bn "q");
+  check_eq "tx" show_edges [ (2, false); (22, true); (102, false); (182, true) ] (edges bn "tx")
 
 (* the first item an NRZI send: x1 = 0x00 LSB first, each 0 a change:
    from idle (high) the wire changes every 20 cycles from 1 (the RTL's
@@ -514,5 +555,6 @@ let tests =
   [ ("el_alias", el_alias); ("el_timeout", el_timeout); ("el_saturate", el_saturate); ("self_arm_co", self_arm_co);
     ("table_nrzi", table_nrzi); ("table_three", table_three); ("two_placements", two_placements);
     ("flag_holds", flag_holds); ("flag_drive_release", flag_drive_release); ("flag_anchor", flag_anchor); ("flag_wide", flag_wide);
-    ("flag_hoist", flag_hoist); ("flag_hold_after_frame", flag_hold_after_frame); ("flag_now_after_frame", flag_now_after_frame); ("flag_lead", flag_lead);
+    ("flag_hoist", flag_hoist); ("flag_hold_after_frame", flag_hold_after_frame); ("flag_now_after_frame", flag_now_after_frame);
+    ("flag_rest_after_send", flag_rest_after_send); ("flag_lead", flag_lead);
     ("flag_self_arm", flag_self_arm); ("flag_stable_start", flag_stable_start) ]

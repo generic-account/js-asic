@@ -10,7 +10,7 @@
 
 (rule
  (targets harness0.ml protos.ml t_examples.ml t_fanout_async.ml t_fanout_bus.ml t_fanout_lanes.ml t_fanout_misc.ml t_fanout_pulse.ml
-  t_fanout_sync.ml t_paths.ml test_basic.ml)
+  t_fanout_sync.ml t_lower.ml t_paths.ml test_basic.ml)
  (deps
   (:tests (glob_files %{project_root}/dsl/interp/test/*.ml))
   %{project_root}/verif/oracle/prep_tests.sh)
