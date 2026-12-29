@@ -1,0 +1,151 @@
+{
+ "name": "rpB-fix2",
+ "librelane_rc": "2",
+ "precheck_rc": "0",
+ "minutes": 52,
+ "last_step": "73-misc-reportmanufacturability",
+ "std_area": 395416,
+ "core_util": 0.509259,
+ "instances": 86408,
+ "drt_final": 0,
+ "wirelength": 2020218,
+ "lvs_errors": 0,
+ "lvs_unmatched_dev": 0,
+ "antenna_nets": 0,
+ "antenna_pins": 0,
+ "power_total": 0.010895723477005959,
+ "setup_vio": 987,
+ "hold_vio": 0,
+ "setup_ws": -4.860489037713056,
+ "hold_ws": 0.013470891450272166,
+ "max_slew_vio": 246,
+ "max_cap_vio": 36,
+ "max_fanout_vio": 17,
+ "corners": {
+  "nom_fast_1p32V_m40C": {
+   "hold": 0.013470891450272166,
+   "setup": 0
+  },
+  "nom_slow_1p08V_125C": {
+   "hold": 0.019463098350552707,
+   "setup": -4.860489037713056
+  },
+  "nom_typ_1p20V_25C": {
+   "hold": 0.07623968339102978,
+   "setup": 0
+  }
+ },
+ "grt_overflow": 273,
+ "grt_layers": {
+  "Metal1": {
+   "usage_pct": 0.0,
+   "overflow": 0
+  },
+  "Metal2": {
+   "usage_pct": 64.37,
+   "overflow": 2
+  },
+  "Metal3": {
+   "usage_pct": 67.84,
+   "overflow": 267
+  },
+  "Metal4": {
+   "usage_pct": 22.46,
+   "overflow": 4
+  }
+ },
+ "drt_iters": [
+  20537,
+  9420,
+  8480,
+  434,
+  69,
+  0
+ ],
+ "drt_elapsed_last": null,
+ "precheck": {
+  "KLayout pin label overlapping drawing": "\u2705",
+  "KLayout SG13CMOS5L DRC": "\u2705",
+  "KLayout zero area": "\u2705",
+  "KLayout Checks": "\u2705",
+  "Pin check": "\u2705",
+  "Boundary check": "\u2705",
+  "Layer check": "\u2705",
+  "Cell name check": "\u2705",
+  "Analog pin check": "\u2705",
+  "Verilog syntax check": "\u2705"
+ },
+ "fmax_sweep": {
+  "nom_fast_1p32V_m40C": {
+   "30.0": {
+    "setup_ws": 0.0,
+    "hold_ws": 0.0135
+   },
+   "20.0": {
+    "setup_ws": 0.0,
+    "hold_ws": 0.0135
+   },
+   "25.0": {
+    "setup_ws": 0.0,
+    "hold_ws": 0.0135
+   },
+   "22.5": {
+    "setup_ws": 0.0,
+    "hold_ws": 0.0135
+   },
+   "16.667": {
+    "setup_ws": 0.0,
+    "hold_ws": 0.0135
+   }
+  },
+  "nom_slow_1p08V_125C": {
+   "30.0": {
+    "setup_ws": -0.0,
+    "hold_ws": 0.0195
+   },
+   "20.0": {
+    "setup_ws": -2.5053,
+    "hold_ws": 0.0195
+   },
+   "25.0": {
+    "setup_ws": 0.0,
+    "hold_ws": 0.0195
+   },
+   "22.5": {
+    "setup_ws": -0.0053,
+    "hold_ws": 0.0195
+   },
+   "16.667": {
+    "setup_ws": -4.8605,
+    "hold_ws": 0.0195
+   }
+  },
+  "nom_typ_1p20V_25C": {
+   "30.0": {
+    "setup_ws": 0.0,
+    "hold_ws": 0.0762
+   },
+   "20.0": {
+    "setup_ws": 0.0,
+    "hold_ws": 0.0762
+   },
+   "25.0": {
+    "setup_ws": 0.0,
+    "hold_ws": 0.0762
+   },
+   "22.5": {
+    "setup_ws": 0.0,
+    "hold_ws": 0.0762
+   },
+   "16.667": {
+    "setup_ws": 0.0,
+    "hold_ws": 0.0762
+   }
+  }
+ },
+ "fmax_mhz": {
+  "nom_fast_1p32V_m40C": 60.0,
+  "nom_slow_1p08V_125C": 44.4,
+  "nom_typ_1p20V_25C": 60.0
+ }
+}

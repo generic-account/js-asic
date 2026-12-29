@@ -172,7 +172,8 @@ if { $hooked > 0 } {
 # The core straps that a macro cuts are shorter: they stay in the grid (the
 # Metal1 rails tie them to the full straps) but must not be pins. pdngen makes
 # the pins after this file is read, so the trim runs in write_views, which
-# LibreLane's pdn.tcl calls right after pdngen.
+# LibreLane's pdn.tcl calls right after pdngen. pdngen puts all straps of a net
+# in one bpin, so the bpins are rebuilt with one full-height box each.
 if { ![llength [info commands _pdn_cfg_write_views]] } {
     rename write_views _pdn_cfg_write_views
     proc write_views {args} {
@@ -184,15 +185,27 @@ if { ![llength [info commands _pdn_cfg_write_views]] } {
         foreach bt [$block getBTerms] {
             set sig [$bt getSigType]
             if { $sig != "POWER" && $sig != "GROUND" } { continue }
+            set full [list]
             foreach bp [$bt getBPins] {
-                set full 0
+                set st [$bp getPlacementStatus]
                 foreach box [$bp getBoxes] {
-                    if { [$box yMin] - [$die yMin] <= $lim && [$die yMax] - [$box yMax] <= $lim } { set full 1 }
+                    if { [$box yMin] - [$die yMin] <= $lim && [$die yMax] - [$box yMax] <= $lim } {
+                        lappend full [list [$box getTechLayer] [$box xMin] [$box yMin] [$box xMax] [$box yMax] $st]
+                        incr kept
+                    } else {
+                        incr cut
+                    }
                 }
-                if { $full } { incr kept } else { odb::dbBPin_destroy $bp; incr cut }
+                odb::dbBPin_destroy $bp
+            }
+            foreach f $full {
+                lassign $f layer x1 y1 x2 y2 st
+                set bp [odb::dbBPin_create $bt]
+                odb::dbBox_create $bp $layer $x1 $y1 $x2 $y2
+                $bp setPlacementStatus $st
             }
         }
-        puts "\[INFO\] pdn_cfg: power pins: kept $kept full-height, removed $cut cut by macros"
+        puts "\[INFO\] pdn_cfg: power pins: kept $kept full-height shapes, removed $cut cut by macros"
         _pdn_cfg_write_views {*}$args
     }
 }

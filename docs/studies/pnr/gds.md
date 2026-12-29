@@ -34,52 +34,114 @@ through signoff, followed by the TT precheck.
 
 ## Runs
 
-The netlist is the RTL of each package. "rp" is the r4-param RTL (now on dsl-v4 @973311f,
-identical hw/src), `CHIP_PKG=<p> BARREL_VARIANT=C gen.exe --top barrel`. The config is
-src/config_<p>.json (tools/pnr_pkg.py: pnr-best config + pnr.sdc, 1P data SRAM at x=933.6,
-prog at x=1294.56, density 40). Time and cost are per VM. Setup and hold WS are in ns.
+The netlists are each package's RTL:
+- "rp" runs use r4-param (hw/src identical to dsl-v4 @973311f), built with
+  `CHIP_PKG=<p> BARREL_VARIANT=C gen.exe --top barrel`.
+- "dv" runs use dsl-v4 @1b5f0b7, built with `make pnr PKG=<p>`. Variant C is now the only issue policy.
 
-| run | synth | std after PnR | GRT ovf | DRT violations per iteration | magic DRC | LVS | antenna | precheck | setup WS typ / slow / fast | hold WS typ / slow / fast (vios) | time | cost |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| rpB (s2, c3-std-8) | 344.7k | 392.1k | 248 | 20638, 9569, 8630, 472, 2, 1, 1, **0** | 385,810, all inside the SRAMs | 0 | 0 | KLayout DRC pass; **pin check fail** (31 power-pin shapes cut by the macros) | -0.00 (latch borrow) / **-7.74** / 0 | **-0.30 / -0.24 / -0.33** (95) | 113 min flow + precheck | $0.31 |
-| rpC (s2, c3-std-8) | 321.7k | 365.3k | 0 | 16059, 7406, 6896, 424, 8, 3, 3, **0** | 385,804, all inside the SRAMs | 0 | 0 | same: pin check fail only | 0 / **-6.05** / 0 | **-0.20 / -0.27 / -0.20** (176) | 100 min + precheck | $0.31 |
+The base config is src/config_<p>.json from tools/pnr_pkg.py: the pnr-best config + pnr.sdc, the 1P
+data SRAM at x=933.6, prog at x=1294.56, density 40. The overrides are in gds/o_*.json:
+- fix: post-GRT timing and design repair, PL/GRT hold margins 0.1/0.05, MAGIC_DRC_USE_GDS off;
+- fix2: fix plus RUN_MAGIC_DRC off;
+- ck8: buf_8 in CTS_CLK_BUFFERS, GRT hold margin 0.15; ck8h: the same with 0.2;
+- h3: hold margins 0.2/0.3;
+- xps: TT's ExtendPowerStripes power scheme.
 
-Area-study netlists (s1: A, B, B8, C, B-d50, B-adjhi, BP_DATA1P stand-in) and the fix runs
-(s3, s4) are below as they finish.
+The power-pin trim in src/pdn_cfg.tcl is in every run from s5 on; s3 had a first version that did nothing.
+Metrics per run are in gds/<run>.json. WS is in ns, Fmax in MHz, at typ / slow / fast. "time" is
+the flow only, in minutes; the precheck adds ~20 min and the Fmax sweep ~10.
+
+| run | std um2 | GRT ovf | DRT violations per iteration | LVS | antenna | magic DRC | precheck | setup WS | hold WS (vios) | Fmax | time |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| rpB (s2) | 392106 | 248 | 20638, 9569, 8630, 472, 2, 1, 1, 0 | 0 | 0 | 385810 (all in SRAMs) | pin check fail | -0.0 / -7.74 / 0 | -0.3 / -0.24 / -0.33 (95) | - | 113 |
+| rpC (s2) | 365293 | 0 | 16059, 7406, 6896, 424, 8, 3, 3, 0 | 0 | 0 | 385804 (all in SRAMs) | pin check fail | 0 / -6.05 / 0 | -0.2 / -0.27 / -0.2 (176) | - | 100 |
+| rpB-fix (s3) | 395410 | 273 | 20525, 9501, 8524, 389, 10, 1, 0 | 0 | 0 | 13 (DEF mode, at macro edges) | pin check fail | 0 / -4.87 / 0 | 0.07 / 0.0 / 0.02 (0) | - | 68 |
+| rpC-fix (s3) | 368764 | 0 | 15892, 7175, 6776, 342, 11, 0 | 0 | 0 | 10 | pin check fail | 0 / -6.35 / 0 | -0.23 / -0.15 / -0.29 (100) | - | 47 |
+| rpB8-fix (s3) | 426867 | 28 | 20639, 9669, 8978, 713, 38, 1, 0 | 0 | 0 | 8 | pin check fail | 0 / -4.18 / 0 | -0.12 / -0.1 / -0.12 (84) | - | 76 |
+| rpB-xps (s4) | | | plateau at ~1282 by iter 15 (M4 shorts 1242) | | | | not reached | | | | >120 (max hours) |
+| rpC-xps (s4) | 418138 | 0 | 16690, 7829, 7076, 343, 7, 4, 4, 0 | - | 1 | off | not reached: IR drop PSM-0069 (unconnected power) | 0 / -5.06 / 0 | 0.2 / 0.36 / 0.12 (0) | - | 50 |
+| rpB-h3 (s5) | | 535 | plateau ~1450 at iter 25 (M4 shorts 1398; 973 hold buffers) | | | | not reached | | | | >120 (max hours) |
+| rpC-h3 (s5) | 415104 | 0 | 16582, 7820, 7248, 369, 14, 2, 2, 0 | 0 | 0 | off | **all pass** | -0.28 / -10.6 / 0 | 0.31 / 0.51 / 0.2 (0) | 50 / 33.3 / 60 | 50 |
+| rpC-ck8 (s5) | 383548 | 0 | 16102, 7246, 6985, 465, 15, 0 | 0 | 0 | off | **all pass** | 0 / -5.97 / 0 | -0.02 / 0.06 / -0.05 (13) | 60 / 40 / 60 | 37 |
+| **rpB-fix2 (s6)** | 395416 | 273 | 20537, 9420, 8480, 434, 69, 0 | 0 | 0 | off | **all pass** | 0 / -4.86 / 0 | 0.08 / 0.02 / 0.01 (0) | **60 / 44.4 / 60** | 52 |
+| rpB-ck8 (s6) | 398934 | 300 | 19520, 9295, 8310, 342, 8, 0 | 0 | 0 | off | **all pass** | 0 / -4.75 / 0 | -0.11 / 0.18 / -0.27 (2) | 60 / 44.4 / 60 | 51 |
+| **rpC-ck8h (s6)** | 401777 | 0 | 16325, 7529, 7255, 396, 13, 10, 9, 9, 0 | 0 | 0 | off | **all pass** | 0 / -6.71 / 0 | 0.19 / 0.37 / 0.1 (0) | **60 / 40 / 60** | 46 |
+| **dvC (s7, dsl-v4 @1b5f0b7, src/config_C.json as kept)** | 403434 | 0 | 16703, 7790, 7007, 350, 54, 0 | 0 | 0 | off | **all pass**, librelane rc 0 | 0 / -4.51 / 0 | 0.20 / 0.37 / 0.03 (0) | **60 / 44.4 / 60** | 44 |
+| dvB (s7, dsl-v4 @1b5f0b7, src/config_B.json) | (synth 345.8k) | **1411** (M3 1394) | 25382, 12668, 10449, 2376, 1728, ... plateau ~1330-1600 for 60+ iterations (M4 shorts 1260) | | | | not reached | | | | >120 (max hours) |
+
+The Fmax sweep reruns signoff STA at 16.667/20/22.5/25/30 ns. A corner passes a period at
+WS >= -0.01 ns, because latch endpoints that borrow report -0.000004. Fmax is the fastest period
+that passes, so it is coarse: slow 44.4 MHz means 22.5 ns passes and 20 ns fails.
+
+The s1 sweep (area-study stand-in netlists: A, B, B8, C, B-d50, B-adjhi, 6 x c2d-standard-16) was
+cancelled after 5.6 h once the real RTL was available. Its outputs were lost, and it cost $4.26.
 
 ## Findings
 
-1. **Both packages route.** DRT converges to 0 in 8 iterations, in 17 min on 8 vCPU. The
-   M4-over-SRAM short plateau of pnr6/pnr7 (notes.md) is gone with the compact top-right
-   floorplan, and B routes even with a GRT overflow of 248.
-2. **Magic DRC counts the SRAM macros' internals.** Every one of the 385.8k errors lies inside
-   the two macro boxes: "Can't overlap those layers" 196k, M2.d min area 184k, LU.d 3.3k,
-   SRAM exceptions. Outside the macros there are 0. The TT precheck's full KLayout
-   SG13CMOS5L deck passes on the whole GDS. Fix: `MAGIC_DRC_USE_GDS: false`, so Magic checks
-   the DEF and LEF abstract of the macros. Otherwise the TT GDS action fails on
-   ERROR_ON_MAGIC_DRC, as the run's rc 2 shows. TT's SRAM example turns Magic DRC off
-   altogether. Magic DRC was also 79 of the 113 min.
-3. **Precheck power-pin rule.** pin_check.py requires every VPWR/VGND pin rectangle to run
-   within 10 um of both the bottom and the top edge. pdngen cuts the straps at the macros,
-   leaving 31 short segments (below the macros: 356 um short of the top; above them: 700 um
-   short of the bottom). The fix, in src/pdn_cfg.tcl ("TT power pins"), wraps write_views,
-   which LibreLane's pdn.tcl calls right after pdngen. The wrapper deletes the bpins of
-   straps that do not span the die. The straps stay in the grid, tied by the Metal1 rails.
-   This fix is under test in s3. A/B (s4): TT's ttihp-cmos5l-sram-example `Project.ExtendPowerStripes`
-   (odb_stripes.py) runs the straps over the macros on their Metal4 power columns. It needs
-   a 44.96 um pitch, and the macros go to x = 3.36 + n x 11.24 (data 936.28, prog 1284.72).
-4. **Hold fails at every corner** (95 / 176 endpoints, flop to flop and latch to flop,
-   -0.2..-0.33 ns). The config had no post-GRT repair: RUN_POST_GRT_RESIZER_TIMING is off
-   by default, and repair after CTS uses estimated parasitics. s3 runs with:
-   `RUN_POST_GRT_RESIZER_TIMING: true`, `RUN_POST_GRT_DESIGN_REPAIR: true`
-   (214 / 276 max slew violations), PL hold margin 0.1, GRT hold margin 0.05.
-5. **Slow corner (1.08 V / 125 C) misses 60 MHz by 7.7 ns (B) and 6.0 ns (C).** The worst
-   path starts at an RF latch (dlhrq) and ends at a flop. At typ, latch endpoints borrow
-   (WS 0). The period the slow corner implies is ~24.4 ns (~41 MHz) for B and ~22.7 ns
-   (~44 MHz) for C. s4's Fmax sweep measures this directly. That is an RTL or clock decision
-   (TT runs at the typical corner), not one PnR can make.
+1. **B, C and B8 route.** With the compact top-right 1P floorplan, DRT reaches 0 in 6-9 iterations
+   (17 min on 8 vCPU), and B routes even at GRT overflow 250-300. The pnr6/pnr7 plateau of M4 shorts
+   over the SRAMs (notes.md) comes back only when the floorplan is crowded. That happens with B plus
+   973 hold buffers (rpB-h3), and with B under the ExtendPowerStripes straps over the macros (rpB-xps).
+   B has little margin left; C has a lot (GRT 0).
+2. **Magic DRC reports errors inside the SRAM macros.** In GDS mode all 385.8k errors lie inside the
+   two macro boxes ("Can't overlap those layers" 196k, M2.d 184k, LU.d, SRAM exceptions), and there are
+   0 outside them. In DEF mode 8-13 remain: M2.f/M3.f wide-metal spacing against the macros' abstract
+   OBS at their edges. The TT precheck's full KLayout SG13CMOS5L deck passes on the whole GDS in every
+   run. So the configs set `RUN_MAGIC_DRC: false`, as TT's SRAM example does. With Magic on, the TT
+   GDS action fails on ERROR_ON_MAGIC_DRC, and GDS-mode Magic DRC also took 79 of the 113 minutes.
+3. **Precheck power-pin rule.** pin_check.py requires every VPWR/VGND pin rectangle to run to within
+   10 um of both the bottom and the top edge. pdngen cuts the straps at the macros, which left 31 short
+   pieces. src/pdn_cfg.tcl ("TT power pins") wraps write_views, which pdn.tcl calls right after
+   pdngen. The wrapper rebuilds each power bterm's bpins with only the full-height boxes, one bpin
+   each (pdngen puts all of a net's straps into one bpin). The short straps stay in the grid, tied by
+   the Metal1 rails, and LVS, the IR-drop connectivity check and precheck all pass.
+4. **Power scheme A/B.** TT's ttihp-cmos5l-sram-example `Project.ExtendPowerStripes` puts straps over
+   the macros on their Metal4 power columns, at a 44.96 um pitch, with the macros at x = 3.36 + n x 11.24
+   (936.28, 1284.72). It failed on both packages:
+   - B: DRT plateaued at 1282, almost all M4 shorts. The full-height straps take M4 tracks over
+     ~650 um of the core width, and B needs them.
+   - C: routed, but IR drop check connectivity failed (PSM-0069), probably from the 1024x32 macro
+     or the pin-face margin.
+   We keep our pdn_cfg.tcl hookup (bars in the halo, stubs on the columns) plus the trim.
+   ExtendPowerStripes would deliver power to the macro better, but it would need debugging
+   for two large macros.
+5. **Hold.** In s2, hold failed at every corner: 95/176 endpoints, -0.2..-0.33 ns. The config ran
+   no post-GRT repair, and LibreLane 3.1 has RUN_POST_GRT_RESIZER_TIMING off by default.
+   - With post-GRT timing and design repair and margins 0.1/0.05, B is clean at every corner.
+   - C still failed: its routed clock wires (buf_4 driving 0.28 pF, 0.45 ns slew) add ~0.25 ns of
+     skew that the GRT estimate does not show.
+   - Fix for C: put buf_8 in CTS_CLK_BUFFERS and raise the GRT hold margin to 0.2 (rpC-ck8h).
+     Hold margins 0.2/0.3 alone (h3) also fix it, but the extra hold buffers cost typ setup
+     (50 MHz) and B's routability.
+6. **Fmax.** Typ and fast meet 60 MHz in B and C, and latch endpoints borrow. The slow corner
+   (1.08 V, 125 C) reaches 44.4 MHz for B and 40 MHz for C. The worst slow path starts at an RF latch
+   (dlhrq) and ends at a flop. TT clocks the chip at the typical corner. The configs therefore set
+   `TIMING_VIOLATION_CORNERS: ["*typ*"]`; without it, slow-corner setup is the flow's only remaining
+   error (rc 2). Meeting 60 MHz at slow is an RTL or clock-rate decision for the owner.
+
+## Kept configs
+
+tools/pnr_pkg.py now emits the signoff settings: post-GRT timing and design repair, hold margins
+0.1/0.05, RUN_MAGIC_DRC off, setup checked at typ. Packages other than B also get buf_8 CTS and a
+GRT hold margin of 0.2, which is rpC-ck8h's setting. src/config_{A,A8,B,B8,C}.json are regenerated.
+- config_B.json = rpB-fix2.
+- config_C.json = rpC-ck8h.
+- B8 and A have no passing run with these settings. rpB8-fix routed but missed hold, before the
+  trim fix existed.
+
+The GDS action still needs `make pnr PKG=<p>` (src/config.json) and the GitHub GDS workflow.
 
 ## Cost
 
-js-asic GCE this month: about $0.1 before this study. The smoke tests cost $0.08. s2 cost
-$0.62. s1 (6 x c2d-standard-16, $0.355/h) is still running.
+These are GCE estimates from burst status per sweep (vm_hours):
+
+| sweep | runs | machine | $ |
+|---|---|---|---|
+| smoke tests | 3 | c2d-std-16 | 0.08 |
+| s1 | 6, cancelled | c2d-std-16 | 4.26 |
+| s2 | 2 | c3-std-8 | 0.62 |
+| s3 | 3 | c3-std-8 | 0.59 |
+| s4 | 2 + 2 | n2-std-8 | 0.95 |
+| s5 | 3 | c3-std-8 | 0.75 |
+| s6 | 3 | c3-std-8 | ~0.6 |
+| s7 | 2 | c3-std-8 | DVCOST |

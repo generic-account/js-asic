@@ -16,6 +16,8 @@ LL_ARGS=""; LL_TIMEOUT=26000
 [ -f "$W/flow.env" ] && . "$W/flow.env"
 LLP=$(cat "$E/ll.path")
 cd "$W" && mkdir -p runs/wokwi
+# librelane_plugin_*.py in the design dir (as tt_tool runs `python -m librelane` from the repo root)
+export PYTHONPATH="$W${PYTHONPATH:+:$PYTHONPATH}"
 echo "== $(date -u +%FT%TZ) librelane $NAME on $(nproc) cpus, $(free -g | awk '/Mem/{print $2}') GB"
 t0=$(date +%s)
 timeout --signal=INT --kill-after=300 "$LL_TIMEOUT" \

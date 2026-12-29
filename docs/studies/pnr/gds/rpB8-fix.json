@@ -1,0 +1,80 @@
+{
+ "name": "rpB8-fix",
+ "librelane_rc": "2",
+ "precheck_rc": "1",
+ "minutes": 76,
+ "last_step": "75-misc-reportmanufacturability",
+ "std_area": 426867,
+ "core_util": 0.53529,
+ "instances": 86306,
+ "drt_final": 0,
+ "wirelength": 2050640,
+ "magic_drc": 8,
+ "lvs_errors": 0,
+ "lvs_unmatched_dev": 0,
+ "antenna_nets": 0,
+ "antenna_pins": 0,
+ "power_total": 0.011437421664595604,
+ "setup_vio": 1111,
+ "hold_vio": 84,
+ "setup_ws": -4.181915376800268,
+ "hold_ws": -0.12269641205884316,
+ "max_slew_vio": 112,
+ "max_cap_vio": 25,
+ "max_fanout_vio": 14,
+ "corners": {
+  "nom_fast_1p32V_m40C": {
+   "hold": -0.12269641205884316,
+   "setup": 0
+  },
+  "nom_slow_1p08V_125C": {
+   "hold": -0.09724865632479086,
+   "setup": -4.181915376800268
+  },
+  "nom_typ_1p20V_25C": {
+   "hold": -0.12211376699904154,
+   "setup": 0
+  }
+ },
+ "grt_overflow": 28,
+ "grt_layers": {
+  "Metal1": {
+   "usage_pct": 0.0,
+   "overflow": 0
+  },
+  "Metal2": {
+   "usage_pct": 64.17,
+   "overflow": 0
+  },
+  "Metal3": {
+   "usage_pct": 68.75,
+   "overflow": 28
+  },
+  "Metal4": {
+   "usage_pct": 22.31,
+   "overflow": 0
+  }
+ },
+ "drt_iters": [
+  20639,
+  9669,
+  8978,
+  713,
+  38,
+  1,
+  0
+ ],
+ "drt_elapsed_last": null,
+ "precheck": {
+  "KLayout pin label overlapping drawing": "\u2705",
+  "KLayout SG13CMOS5L DRC": "\u2705",
+  "KLayout zero area": "\u2705",
+  "KLayout Checks": "\u2705",
+  "Pin check": "\u274c Fail: Some ports are missing or have wrong dimensions, see 31 LEF errors above",
+  "Boundary check": "\u2705",
+  "Layer check": "\u2705",
+  "Cell name check": "\u2705",
+  "Analog pin check": "\u2705",
+  "Verilog syntax check": "\u2705"
+ }
+}
