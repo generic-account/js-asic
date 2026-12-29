@@ -2,7 +2,7 @@ VENV := test/.venv
 # OSS CAD Suite goes last: its vvp wrapper forces its own Python, which breaks the cocotb venv
 export PATH := $(CURDIR)/$(VENV)/bin:$(PATH):$(HOME)/.local/opt/oss-cad-suite/bin
 
-.PHONY: gen test formal formal-pkg check hand rev pnr oracles
+.PHONY: gen test formal formal-pkg check hand rev pnr oracles fuzz-dsl fuzz-isa
 
 # the TT deliverable: the barrel chip (hw/src/bchip.ml) as src/<top>.v (with
 # src/config.json and the macro blackboxes, the LibreLane inputs that
@@ -142,3 +142,23 @@ oracles:
 	$(ORACLE_PY) verif/oracle/run.py --target $(ORACLE_TARGETS) $(ORACLE_ARGS)
 	$(ORACLE_PY) verif/oracle/test_mutants.py --target interp
 	$(ORACLE_PY) verif/oracle/sweep.py --target interp
+
+# The DSL-level differential fuzzer (tools/fuzz/dsl): N random programs of
+# seed SEED through the checker, the compiler and both the interpreter and
+# the barrel chip's RTL; each mismatch shrunk. Deterministic per (SEED,
+# program). Results in FUZZ_OUT (summary.txt, per mismatch .orig.ml,
+# .min.ml, .div and the traces). FUZZ_AVOID: known bugs kept out of the
+# programs (tools/fuzz/dsl/lib/gen.ml); FUZZ_SHRINK: runs per shrink.
+SEED ?= 1
+N ?= 200
+FUZZ_OUT ?= _build/fuzz-dsl
+fuzz-dsl:
+	dune build ./tools/fuzz/dsl/fuzz_dsl.exe
+	BARREL_VARIANT=C FUZZ_OUT=$(FUZZ_OUT) _build/default/tools/fuzz/dsl/fuzz_dsl.exe $(SEED) $(N)
+
+# The ISA-level differential fuzzer (tools/fuzz/isa/fuzz_isa.ml): N random
+# multi-thread ISA A programs from SEED on the barrel chip's RTL against the
+# ISA reference executor; -cases the directed repros. REPRO=s shrinks seed s.
+fuzz-isa:
+	dune build ./tools/fuzz/isa/fuzz_isa.exe
+	BARREL_VARIANT=C _build/default/tools/fuzz/isa/fuzz_isa.exe -seed $(SEED) -n $(N) $(if $(REPRO),-repro $(REPRO),-cases)
