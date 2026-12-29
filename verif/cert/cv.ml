@@ -32,8 +32,11 @@
    - issue: Barrel_model.issue (the issue rule, shared with the
      compiler) on Barrel_time.facts; a blocked op goes at its first slot
      at or after the cycle it can (its slot grid);
-   - port: the tport contract (hw/src/tport.ml section 3) with
-     Barrel_model's pipe / accept / sync figures;
+   - port: Tport_contract (hw/src/tport_contract.ml, the definition
+     tport_props proves of the RTL: start, txr again, E_read a after
+     E_change, the next change b later, a and b as w-bit counts, es
+     re-arm from the last read, result valid, over at the next deposit)
+     with Barrel_model's pipe / sync figures (the barrel's side);
    - IR: the reference interpreter itself, Interp.Make (Symd) (symd.ml:
      terms for values and times, a branch a fork); this file only relates
      its events and end state to the ISA's. A segment starts with a run
@@ -47,6 +50,9 @@ module SC = Jsverif.Smt_comb
 module B = Js_asic.Bisa
 module St = Js_asic.Bisa_step.Make (Jsverif.Smt_comb)
 module R = Protodsl.Barrel_model
+(* the port's contract (hw/src/tport_contract.ml), proved of the RTL by
+   tport_props: event times, absolute (unsigned) *)
+module K = Js_asic.Tport_contract.Make (Jsverif.Smt_comb) (struct let signed = false end)
 module I = Protodsl.Ir
 module IM = Map.Make (Int)
 module SM = Map.Make (String)
@@ -132,7 +138,10 @@ type irun = {
 let unsup_of = function Protointerp.Interp.Unsupported m -> Some m | Unsup m -> Some m | _ -> None
 (* ---------------- ISA side ---------------- *)
 
-type shape = Idle | Busy of { start : S.t; fin : S.t } (* the last item queued: its start, its end *) | Arm of { x : S.t; n : int } (* a repeating RX word, its next start: the first edge at or after x *)
+type shape =
+  | Idle
+  | Busy of { left : S.t; lr : S.t; fin : S.t } (* the last item queued: the cycle it left the buffer, its last read, its end (the next change due) *)
+  | Arm of { x : S.t; n : int } (* a repeating RX word, its next start: the first edge at or after x *)
 
 type xport = { cfg : S.t IM.t; shape : shape }
 
@@ -208,7 +217,8 @@ let cfg_ab st p =
   match (IM.find_opt 1 x.cfg, IM.find_opt 2 x.cfg) with
   | Some a, Some b ->
       let ua = tvar (sp "%su%d.a.%d" st.ns p a.S.id) and ubt = tvar (sp "%su%d.bt.%d.%d" st.ns p a.S.id b.S.id) in
-      let st = { st with xpc = S.eq ua (z32 a) :: S.eq ubt (S.add (z32 a) (z32 b)) :: st.xpc; units = (ua, ubt, p) :: st.units } in
+      let ph x = K.phase ~w:Js_asic.Tport.default.w ~tick:0 x in
+      let st = { st with xpc = S.eq ua (z32 (ph a)) :: S.eq ubt (z32 (K.bit_time ~a:(ph a) ~b:(ph b))) :: st.xpc; units = (ua, ubt, p) :: st.units } in
       (ua, ubt, st)
   | _ -> unsup "port %d: a / b not configured" p
 
@@ -287,22 +297,26 @@ let rec xrun env (st : xst) : (xst * xfin) list =
         if f.seg || f.mon || f.arb then unsup "segment / mon / arb items";
         if f.tx && not f.keep && not f.rep then (
           if mode <> Some 3 && mode <> Some 1 && mode <> Some 0 && mode <> Some 2 then unsup "TX on port mode %s" (match mode with Some m -> string_of_int m | None -> "?");
-          (* accepted at W = t + pipe once the item before it has left the
-             buffer (started: txr from its start + 1); starts at the later of
-             the queue's end and W + accept (tport section 3: start,
-             successor due) *)
-          let ready = match pt.shape with Busy { start; _ } -> S.sub (tadd start 1) (tc R.pipe) | Idle -> tc 0 | Arm _ -> unsup "TX on an armed port" in
+          (* accepted at W = t + pipe once txr: on an idle port at once,
+             else from the cycle after the item before left the buffer
+             (Tport_contract.ready); starts at the later of the queue's
+             end and W + accept (Tport_contract.start) *)
+          let ready = match pt.shape with Busy { left; _ } -> S.sub (K.ready ~left) (tc R.pipe) | Idle -> tc 0 | Arm _ -> unsup "TX on an armed port" in
           block env st op t0 ready (fun st t ->
               let x, _ = exec_word env { st with now = t } ~q:(S.zero 16) ~mem:(fun _ -> S.zero 16) in
               let wd = x.p_wd in
               let wcyc = tadd t R.pipe in
-              let s = match pt.shape with Busy { fin; _ } -> tmax fin (tadd wcyc R.accept) | _ -> tadd wcyc R.accept in
-              let st = List.fold_left (fun st j -> { st with xevs = Xslot { line; oe = S.tru; tx = S.bit wd j; rx = None; t = S.add s (mulc j bt) } :: st.xevs }) st (List.init n Fun.id) in
-              go (set_port st p { pt with shape = Busy { start = s; fin = S.add s (mulc n bt) } }) t))
+              let s, left =
+                match pt.shape with
+                | Busy { fin; lr; _ } -> (K.start ~due:fin ~write:wcyc, K.left ~write:wcyc ~pop:lr)
+                | _ -> (K.start_idle ~write:wcyc, K.left ~write:wcyc ~pop:(tc 0))
+              in
+              let st = List.fold_left (fun st j -> { st with xevs = Xslot { line; oe = S.tru; tx = S.bit wd j; rx = None; t = K.change_j ~start:s ~bt j } :: st.xevs }) st (List.init n Fun.id) in
+              go (set_port st p { pt with shape = Busy { left; lr = K.read_j ~start:s ~a ~bt (n - 1); fin = K.change_j ~start:s ~bt n } }) t))
         else if f.keep && f.rep && not f.tx then (
           if mode <> Some 1536 && mode <> Some 1537 then unsup "an RX word on port mode %s (the prototype: es on the fall)" (match mode with Some m -> string_of_int m | None -> "?");
           match pt.shape with
-          | Idle -> go (set_port st p { pt with shape = Arm { x = tadd t0 (R.pipe + R.accept); n } }) t0
+          | Idle -> go (set_port st p { pt with shape = Arm { x = K.start_idle ~write:(tadd t0 R.pipe); n } }) t0
           | _ -> unsup "an RX word on a busy port")
         else unsup "OUT flags")
     | B.In { p; n = N n; al = Lsb; _ } -> (
@@ -314,7 +328,7 @@ let rec xrun env (st : xst) : (xst * xfin) list =
             (* the next character: the first fall seen at or after x *)
             let k, st = xnext st ("fall:" ^ line) in
             let fall = tvar (sp "%sfall[%s]#%d" st.ns line k) in
-            let reads = List.init n (fun j -> (S.var (sp "%srx[%s]#%d.%d" st.ns line k j) 1, S.add fall (S.add a (mulc j bt)))) in
+            let reads = List.init n (fun j -> (S.var (sp "%srx[%s]#%d.%d" st.ns line k j) 1, K.read_j ~start:fall ~a ~bt j)) in
             let st = { st with xpc = tle x fall :: range fall :: st.xpc; xevs = Xarm (line, x, fall) :: st.xevs } in
             let st = List.fold_left (fun st (v, t) -> { st with xevs = Xslot { line; oe = S.fls; tx = S.fls; rx = Some v; t } :: st.xevs }) st reads in
             let r_last = tvar (sp "%sRlast[%s]#%d" st.ns line k) in
@@ -324,9 +338,10 @@ let rec xrun env (st : xst) : (xst * xfin) list =
             block env st op t0 (tadd r_last R.sync) (fun st t ->
                 (* taken by the next deposit (the next character's last read,
                    at the earliest a full character after this one's) *)
-                let next_dep = S.add (tadd r_last 1) (S.add a (mulc (n - 1) bt)) in
-                let st = { st with faults = (sp "IN @%d takes its result after the next character's deposit: over, a character lost" st.pc, tlt next_dep (tadd t R.pipe)) :: st.faults } in
-                go ~q (set_port st p { pt with shape = Arm { x = tadd r_last 1; n } }) t)
+                let x' = K.hunt_from ~last_read:r_last in
+                let next_dep = K.deposit ~last_read:(K.read_j ~start:x' ~a ~bt (n - 1)) in
+                let st = { st with faults = (sp "IN @%d takes its result after the next character's deposit: over, a character lost" st.pc, K.overrun ~deposit:next_dep ~take:(tadd t R.pipe)) :: st.faults } in
+                go ~q (set_port st p { pt with shape = Arm { x = x'; n } }) t)
         | Arm _ -> unsup "IN of another width than the armed word"
         | _ -> [ (st, Xstuck (sp "IN p%d with no RX word: it waits for ever" p)) ])
     | o -> unsup "op %s" (B.show o)
@@ -401,9 +416,9 @@ let run_instance ?(quiet = false) solver (prog : I.program) (cert : Cert.t) (tce
       | Kentry -> assume := S.eq trv ti :: !assume; (Idle, `None)
       | Kidle -> assume := tle trv ti :: !assume; (Idle, `None)
       | Kbusy ->
-          let s = tvar (ns ^ "start") and f = tvar (ns ^ "fin") in
-          assume := [ range s; range f; tle (tadd s 1) f; tle trv f ] @ !assume;
-          (Busy { start = s; fin = f }, `Send f)
+          let l = tvar (ns ^ "left") and r = tvar (ns ^ "lr") and f = tvar (ns ^ "fin") in
+          assume := [ range l; range r; range f; tle (tadd l 1) f; tle (tadd r 1) f; tle trv f ] @ !assume;
+          (Busy { left = l; lr = r; fin = f }, `Send f)
       | Karmf | Karmc ->
           let x = tvar (ns ^ "x") in
           assume := [ range x; tle trv x ] @ (match m.bound with Some k -> [ tle ti (tadd x k) ] | None -> []) @ !assume;
@@ -550,8 +565,8 @@ let run_instance ?(quiet = false) solver (prog : I.program) (cert : Cert.t) (tce
             let rel_is f = match rel with Some (Sym.Rel_at c, pins) when pins = send_out -> [ ("the IR's release at the port's queue end", S.eq (sub c) f) ] | _ -> [ ("the IR's release", S.fls) ] in
             let shape_ok =
               match (pt.shape, grid, m.kind) with
-              | Busy { start; fin }, Some g, Kbusy ->
-                  [ ("start + 1 <= end", tle (tadd start 1) fin); ("the IR grid's next change = the port's queue end (as seen)", S.eq (sub g.next) (tadd fin off_send));
+              | Busy { left; lr; fin }, Some g, Kbusy ->
+                  [ ("left + 1 <= end", tle (tadd left 1) fin); ("last read + 1 <= end", tle (tadd lr 1) fin); ("the IR grid's next change = the port's queue end (as seen)", S.eq (sub g.next) (tadd fin off_send));
                     ("the IR run's earliest end <= the queue end", tle inow fin) ]
                   @ rel_is fin
                   @ if lo = send_out then [] else [ ("the IR's line pins", S.fls) ]

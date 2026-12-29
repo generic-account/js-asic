@@ -243,12 +243,22 @@ tests as the byte-identity check. The prototype did not do it (section
   `pipe = 4`, `accept = 2`, `sync = 3`) on op offsets from the segment's
   origin; a blocking op restarts the origin on the slot grid at a
   symbolic cycle `T`, `r <= T < r + g`, `T - t0 = 0 mod g`.
-- Port: tport's contract (tport.ml section 3), transcribed: a TX item
-  written at W starts at `max(fin, W + accept)`, its slots at
-  `s + j*(a + b)`; an RX word re-armed at the last read + 1 deposits at
-  its last read, result valid `R + 1`, taken by the next IN before the
-  next deposit or `over`. The ghost (`hw/src/tport_props.ml`) states the
-  same; the transcription is not yet single-sourced (section 6).
+- Port: `hw/src/tport_contract.ml` (r4-cert2-port), the contract's one
+  executable definition, over Comb.S: a TX item written at W starts at
+  `max(due, W + accept)` (due: the last read + b), its slots at
+  `s + j*(a + b)`, a read `a` after its change; a and b are w-bit counts
+  (0 = 2^w, w = 12 on the chip); txr again from the cycle after the
+  item left the buffer, `max(W + 1, the head's last pop)`, + 1; an RX
+  word re-armed at the last read + 1 deposits at its last read, result
+  valid `R + 1`, over at a deposit before the take. tport_props' ghost
+  computes its txr, flags, loss and phase lengths through it, and checks
+  each event time of the plain timer against it (`timing_*`), so
+  make formal proves the RTL against the same functions cv calls.
+  The transcription it replaced had two errors: txr from the item's
+  start + 1 (the RTL frees the buffer b cycles earlier for a queued
+  item: the thread's later issue cycles were not the chip's), and a, b
+  as 16-bit values (the port has 12-bit counts: section 9, the uart
+  divisor finding).
 
 ## 5. The prototype
 
@@ -292,9 +302,9 @@ Outside the subset `cv` says `unsupported: ...` (not PROVED).
 |---|---|
 | `Bisa_step` / `Bisa_sem` (ISA) | one definition, = RTL by make formal-isa |
 | issue rule (`Barrel_model`) | one definition (hw/pkg/issue_rule.ml, `separation`), proved against the RTL: make formal-isa task ISSUE (k-induction; cover c_ISSUE). Op facts: Hz's decode (RTL) vs barrel_time.facts (ops) not yet linked |
-| port contract (tport section 3) | transcribed in cv (as isa_exec does: A6); to be read from `tport_props` (the ghost) |
+| port contract (tport section 3) | one definition, `hw/src/tport_contract.ml`; tport_props' ghost uses it and checks the plain timer's event times against it (make formal); cv and isa_exec call it. Barrel-side figures (pipe, sync) stay Barrel_model's (A8) |
 | `Ir_eval` (expressions) | one definition (functor) |
-| IR walker in cv (timed steps) | second reading; to go (section 3(4)) |
+| IR side of cv | the interpreter itself, `Interp.Make (Symd)`; the walker is deleted |
 | obligation generator (cv's pairing) | trusted, ~250 lines |
 | certificate reader | trusted, small; a wrong certificate can only refute |
 | SMT solver (bitwuzla / z3) | trusted; can cross-check by running both |
@@ -370,6 +380,36 @@ Example (tx-bit-order):
      ISA: pop45; tx=0@268435525; tx=1@268485452; tx=1@268535379; tx=1@268585306; tx=0@268635233; tx=1@268685160; ...
      IR:  pop45; start>=1; tx=0@268435525; tx=1@268485452; tx=1@268535379; tx=1@268585306; tx=1@268635233; tx=0@268685160; ...
      inputs: s2.host[45]#0=239 ...
+
+### 9.1 With the proved port contract (r4-cert2-port)
+
+cv's port model is now `Tport_contract` (section 4). Both uart
+instances are **REFUTED**, by a real bug the transcription hid: the
+port's a and b are 12-bit counts (0 = 4096), the compiler writes
+`a = d >> 1`, `b = d - a` from the 16-bit `baud_divisor` with no tick
+select, so a divisor above 8192 (below ~7324 baud at 60 MHz: 4800 baud
+is 12500) times every bit wrong on the chip:
+
+    REFUTED from 0 (entry), ISA path to 10, IR path to state 0:
+     broken: the port's a + b = the line's bit time
+     inputs: s1.v44.0=8193
+    REFUTED from 9 (idle), ISA path to 9, IR path to state 0:
+     broken: the port's a = the line's read point; the port's a + b = the line's bit time
+     ISA: pop45; tx=0@1048606; tx=0@1052327; ...   (a 5956, b 5957 count as 1860, 1861: bit time 3721)
+     IR:  pop45; start>=1048544; tx=0@1048606; tx=0@1060519; ...   (bit time 11913)
+     inputs: s2.hpush[45]#0=524264 s2.v44.0=11913
+
+With the divisor below 8192 (a diagnostic run with that assumption
+added at the cuts, not committed) both PROVE, so nothing else in the
+switch to the contract (txr from the buffer's release, the start rule,
+the RX re-arm and over) refutes:
+
+    PROVED uart/receiver: 2 cuts, 3 modes, 3 segments, 13+7 paths, 37 pairs, 37 SMT, 88 s
+    PROVED uart/transmitter: 2 cuts, 3 modes, 3 segments, 7+3 paths, 7 pairs, 7 SMT, 46 s
+
+The fix is the compiler's or the board's (owner): a tick select chosen
+at run time from the divisor, or a `~max` on the divisor (the checker
+then rejects a larger one), or an 8192-cycle cap in the DSL's period.
 
 ## 10. Open questions for the owner
 

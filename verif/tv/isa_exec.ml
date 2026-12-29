@@ -36,6 +36,12 @@ module IM = Map.Make (Int)
 module SM = Map.Make (String)
 open Isa_sem
 
+(* the port's contract (hw/src/tport_contract.ml: readback, loss, PSTAT),
+   the definition tport_props proves of the RTL *)
+module K = Js_asic.Tport_contract.Make (Jsverif.Smt_comb) (struct let signed = false end)
+
+let sb b = if b then S.tru else S.fls
+
 type word = { wn : int; wtx : S.t list; (* the bits we would drive, wire order *) wf : B.pf }
 
 type port = {
@@ -161,8 +167,10 @@ let slot env p st (pt : port) ~(f : B.pf) (b : S.t) =
   in
   let st = emit st (E.Slot { line = key; oe; tx = (if f.tx then b else S.fls); rx }) in
   let pt =
-    if f.arb && f.tx then { pt with lost = S.bor pt.lost (S.band oe (S.band b (S.bnot rx))) }
-    else if f.mon && f.tx then { pt with mis = S.bor pt.mis (S.neq b rx) }
+    if (f.arb || f.mon) && f.tx then
+      { pt with
+        lost = S.bor pt.lost (K.lost ~arb:(sb f.arb) ~tx:S.tru ~drv:oe ~lvl:b ~rx);
+        mis = S.bor pt.mis (K.mis ~mon:(sb f.mon) ~tx:S.tru ~drv:oe ~lvl:b ~rx ~arb:(sb f.arb)) }
     else pt
   in
   (st, pt, rx)
@@ -256,7 +264,12 @@ let put_word env p st (w : word) : (st, fin) Either.t list =
       (* lost in this word: it becomes a repeating RX word, its reads kept,
          the next item dropped *)
       let lost_st =
-        let pl = { pt with lost = S.tru; rep = Some { w with wtx = List.map (fun _ -> S.fls) w.wtx; wf = { B.rx_flags with rep = true } }; drop = true;
+        (* the contract's loss: the word a repeating RX word, kept; the
+           pending item (the next item op) dropped *)
+        let k = K.after_loss ~lost:S.tru { K.tx = sb w.wf.tx; keep = sb w.wf.keep; rep = sb w.wf.rep; last = sb w.wf.last } in
+        let tb x = S.to_bool x = Some true in
+        let wf = { w.wf with tx = tb k.tx; keep = tb k.keep; rep = tb k.rep; last = tb k.last } in
+        let pl = { pt with lost = S.tru; rep = Some { w with wtx = List.map (fun _ -> S.fls) w.wtx; wf }; drop = not (tb (K.pending_kept ~lost:S.tru S.tru));
                    res = (if w.wf.keep then pt.res else pt.res @ [ reads ]) } in
         { (set_port st p pl) with cond = pt.lost :: st.cond }
       in
@@ -489,7 +502,9 @@ let step_op env st : (st, fin) Either.t list =
       with_fire st [ p ] @@ fun st ->
       let pt = port st p in
       let t, st = junk st "pstat" 3 in
-      let v = S.concat_list [ S.zero 8; S.fls; t; pt.lost; pt.mis; S.fls; S.fls ] in
+      (* flags: under, over (0: the timing contract), mis, lost *)
+      let flags = S.concat_list [ pt.lost; pt.mis; S.fls; S.fls ] in
+      let v = K.pstat ~late:S.fls ~busy:(S.bit t 2) ~rxv:(S.bit t 1) ~txr:(S.bit t 0) ~flags in
       ok (set_port (setr st r v) p { pt with lost = S.fls; mis = S.fls })
   | Pabort { p } when B.is_cond_port p -> ok st
   | Pabort { p } -> ok (set_port st p { (port st p) with res = []; rep = None; idle = true; drop = false; armed = false })
