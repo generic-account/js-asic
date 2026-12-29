@@ -91,8 +91,8 @@ let device () =
       (* a packet's head. The hunting word is put while the line idles (J):
          tport hs prefills its history with the idle level (0 on a released
          line) and the first read of a fresh word decodes as 1, so the
-         pattern is a 1, the SYNC's seven 0s and its last 1 (9 reads, newest
-         at bit 0); the word's 9 bits are the 9 reads after it: the PID and
+         pattern is a 1, the SYNC's seven 0s and its last 1 (9 reads; a palindrome,
+         so wire order and tport's newest-at-bit-0 agree); the word's 9 bits are the 9 reads after it: the PID and
          the next field's first bit, into acc's top (acc[15:7]); run: the
          ones they end with (the PID ends with at most 4) *)
       let hunt_put =

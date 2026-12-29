@@ -378,6 +378,16 @@ let put e (pn : pin) (it : item) (at : reg option) =
   | Word { v; n; drive; read; check; rep; last; raw } ->
       if raw then unsup "Word raw: needs the coder bank (r5-coder)";
       let hunting = match coder_of e pn with Some c -> c.hunt | None -> false in
+      (* a hunting read word's pattern is in the word's bit order (core.ml:
+         first on the wire per msb); tport hs compares it newest read at
+         bit 0: LSB first, reversed *)
+      let v =
+        if hunting && read && not drive then
+          match (v, n) with
+          | K p, K w -> if msb_of e pn then K p else K (List.fold_left (fun acc j -> if (p lsr j) land 1 = 1 then acc lor (1 lsl (w - 1 - j)) else acc) 0 (List.init w Fun.id))
+          | _ -> unsup "a hunting word with a run-time pattern or length"
+        else v
+      in
       let r = match v with K 0 when (not drive) && not hunting -> 0 | _ -> opnd e 0 v in
       let f = { B.no_flags with tx = drive; keep = read; last; rep; mon = check = `Mon; arb = check = `Arb } in
       let cnt, nb = match n with K n -> (B.N n, n) | x -> (B.Nr (opnd e 1 x), 1 (* the schedule check takes the shortest *)) in
