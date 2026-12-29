@@ -48,6 +48,14 @@ module Make (C : Hardcaml.Comb.S) = struct
           let reach = if C.width a < 30 then 1 lsl C.width a else max_int in
           (* past the list: 0s (the extra case only where the amount reaches it) *)
           mux a (if List.length l < reach then l @ [ C.zero x.width ] else List.filteri (fun i _ -> i < reach) l)
+      | Index ({ tkind = `Const elts; elt; _ }, i) ->
+          (* a constant table (IR v2); an index past the end reads 0 *)
+          let i = ev i in
+          let l = List.map (fun b -> C.of_constant (Hardcaml.Constant.of_binary_string b)) elts in
+          let reach = if C.width i < 30 then 1 lsl C.width i else max_int in
+          mux i (if List.length l < reach then l @ [ C.zero elt ] else List.filteri (fun k _ -> k < reach) l)
+      (* a var or host array: the instance's state *)
+      | Index _ -> leaf x
       | Reg _ | Is _ | Rises _ | Falls _ | Stable _ | Has_data _ | Has_room _ -> leaf x
     and evs l = List.rev (List.fold_left (fun acc y -> ev y :: acc) [] l) in
     ev x

@@ -195,7 +195,7 @@ let create (i : _ I.t) : _ O.t =
   (* ---- F: the ~on entries that may fire (soundness of a fire) *)
   let hits = List.map ctx_on ~f:(fun o -> o.armed &: S.source env o.src) in
   let hits_f = concat_lsb hits in
-  let hits_x = r (r (mux2 mine_f hits_f (zero 4))) in
+  let hits_x = r (r (mux2 mine_f hits_f (zero (width hits_f)))) in
   let word_x = r bi.instr in
   (* ---- X *)
   let firex = pr.pr_firex

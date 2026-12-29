@@ -47,6 +47,7 @@ module B = Hardcaml.Bits
 type out = R.out = { value : bool; enable : bool }
 
 exception Unsupported = R.Unsupported
+exception Timing_violation = R.Timing_violation
 
 type status = R.status = Idle | Busy | Done | Failed of int | Stopped
 
@@ -201,14 +202,19 @@ let cpops_run t now =
   in
   go ()
 
+(* lx-data: an array element's host name, [name[i]] (write_elt below) *)
+let elt name = try Scanf.sscanf name "%[^[][%d]%!" (fun a i -> Some (a, i)) with _ -> None
+
 let on_host t r op inst name v =
   let now = Rtl.now r in
   match (op, v) with
   | "start", _ -> cwhen_idle t inst (fun () -> (try R.start t.c inst name with e -> crefuse t "a start" e); crecord t (Rtl.now r) "start" inst name "-")
   | "stop", _ -> R.stop t.c inst; crecord t now "stop" inst "-" "-"
-  | "write", Some v -> cwhen_idle t inst (fun () -> (try R.write t.c inst name (cbits t inst name v) with e -> crefuse t "a write" e); crecord t (Rtl.now r) "write" inst name v)
+  | "write", Some v ->
+      let w () = match elt name with Some (a, i) -> R.write_elt t.c inst a i (cbits t inst name v) | None -> R.write t.c inst name (cbits t inst name v) in
+      cwhen_idle t inst (fun () -> (try w () with e -> crefuse t "a write" e); crecord t (Rtl.now r) "write" inst name v)
   | "push", Some v -> if R.push t.c inst name (cbits t inst name v) then crecord t now "push" inst name v else crefuse t "a push" (Failure "full")
-  | "read", _ -> crecord t now "read" inst name (hex (R.read t.c inst name))
+  | "read", _ -> crecord t now "read" inst name (hex (match elt name with Some (a, i) -> R.read_elt t.c inst a i | None -> R.read t.c inst name))
   | "pop", Some _ -> Queue.add (inst, name, now + pop_slack t.prog) t.cpops; cpops_run t now
   | "pop", None -> Queue.add (inst, name, now) t.cpops; cpops_run t now
   | "status", _ -> crecord t now "status" inst "-" (show_status (R.status t.c inst))
@@ -227,8 +233,10 @@ let on_cycle t n levels =
   Trace.sample t.crec n (Array.map (fun (o : out) -> (o.enable && o.value, o.enable)) (R.outputs t.c));
   ignore (R.step t.c levels)
 
-let create (prog : Ir.program) =
-  let i = R.create prog in
+(* [~jitter] is the interpreter's (the RTL and the closed-loop reference
+   have their own costs) *)
+let create ?jitter (prog : Ir.program) =
+  let i = R.create ?jitter prog in
   let itrace = Trace.create () in
   let ctrace = Trace.create () in
   let t =
@@ -295,11 +303,32 @@ let write t inst name v =
   host t "write" inst name (hex v);
   on_rtl t (fun r -> Rtl.write r inst name (B.to_int v))
 
+(* lx-data: a read after the reference's transaction ended waits for the
+   RTL's to end too (Rtl.wait_done) *)
+let after_done t inst r = match R.status t.i inst with Done | Failed _ -> Rtl.wait_done r inst | _ -> ()
+
 let read t inst name =
   let v = R.read t.i inst name in
   host t "read" inst name (hex v);
-  on_rtl t (fun r -> Rtl.read r inst name);
+  on_rtl t (fun r -> after_done t inst r; Rtl.read r inst name);
   v
+
+(* lx-data: array elements: each is a host reg [name[i]] of the image
+   (barrel_image.ml), written and read as a reg is *)
+let write_elt t inst name i v =
+  R.write_elt t.i inst name i v;
+  let n = Printf.sprintf "%s[%d]" name i in
+  Hashtbl.replace t.widths (inst, n) (B.width v);
+  host t "write" inst n (hex v);
+  on_rtl t (fun r -> Rtl.write r inst n (B.to_int v))
+
+let read_elt t inst name i =
+  let v = R.read_elt t.i inst name i in
+  let n = Printf.sprintf "%s[%d]" name i in
+  host t "read" inst n (hex v);
+  on_rtl t (fun r -> after_done t inst r; Rtl.read r inst n);
+  v
+(* /lx-data *)
 
 let push t inst name v =
   let ok = R.push t.i inst name v in

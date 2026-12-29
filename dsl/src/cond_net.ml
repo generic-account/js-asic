@@ -155,7 +155,7 @@ let rec comb t (x : expr) : fn =
   | Is (p, (Low | Released)) -> fnot (leaf (Pin p)) (* Released reads as not high, as the interpreter's [is] *)
   | Rises p -> lift2 ( && ) (leaf (Pin p)) (fnot (leaf ~prev:true (Pin p)))
   | Falls p -> lift2 ( && ) (fnot (leaf (Pin p))) (leaf ~prev:true (Pin p))
-  | Reg ((Var | Result), _, id) when x.width = 1 ->
+  | Reg ((Var | Result | Shared (* lx-data: the program's flag *)), _, id) when x.width = 1 ->
       flag t id;
       leaf (Flag id)
   | Reg (Param, n, _) -> unsupported "a param (%s) in a watched condition: store it into a 1-bit var first" n
@@ -394,10 +394,16 @@ let arms = function
   | Branch (_, a, b) -> [ a; b ]
   | Send (_, f) | Receive (_, None, f) -> [ f ]
   | Machine { states; _ } -> List.map snd states
+  | Timed { step; else_; _ } -> [ [ step ]; else_ ] (* lx-timing *)
+  (* lx-data *)
+  | Feed { over; _ } -> [ over ]
+  | Acc_check { else_ = Some l; _ } -> [ l ]
+  | Repeat { body; _ } -> [ body ]
+  (* /lx-data *)
   | _ -> []
 
 let plain_exprs = function
-  | Field { x; bits; into } -> (x :: Option.to_list bits) @ Option.to_list into
+  | Field { x; bits; into; _ } -> (x :: Option.to_list bits) @ Option.to_list into
   | Expect (c, _) | Reserved c | Skip c -> [ c ]
   | Stream { words; count; _ } -> Option.to_list words @ Option.to_list count
   | Crc { ok; _ } | Chars { ok; _ } -> Option.to_list ok
@@ -427,6 +433,14 @@ let prescan t (p : process) =
     | Stream { until = Some u; _ } when not (is_chan u) -> ignore (use t u)
     | _ -> ());
     List.iter (fun x -> List.iter (fun y -> ignore (use t y)) (reads x)) (plain_exprs n);
+    (* lx-data: a 1-bit shared var's writer mirrors its stores into the
+       program's soft flag (barrel_image shares it), for the threads that wait on it *)
+    (match n with
+    | Assign (d, _) | Pop (_, d) ->
+        let rec parts (d : expr) = match d.e with Concat l -> List.concat_map parts l | _ -> [ d ] in
+        List.iter (fun (q : expr) -> match q.e with Reg (Shared, _, id) when q.width = 1 -> flag t id | _ -> ()) (parts d)
+    | _ -> ());
+    (* /lx-data *)
     List.iter (List.iter node) (arms n)
   in
   List.iter (fun (tr : transaction) -> List.iter node tr.body) p.transactions

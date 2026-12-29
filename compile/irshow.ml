@@ -19,6 +19,7 @@ let rec expr x =
   | Stable (c, t) -> sp "stable (%s) %s" (expr c) (time t)
   | Has_room (c, w) -> sp "has_room %s %s" c.chan_name (expr w)
   | Has_data (c, w) -> sp "has_data %s %s" c.chan_name (expr w)
+  | Index (t, i) -> sp "%s.%%(%s)" t.tbl_name (expr i)
 
 and time = function
   | Cycles n -> sp "%dc" n
@@ -27,42 +28,54 @@ and time = function
 
 let level = function Low -> "low" | High -> "high" | Released -> "released"
 
+let edge = function Rise -> "rise" | Fall -> "fall" | Both -> "both"
+let sym l = String.concat "," (List.map (fun (l', t) -> level l' ^ ":" ^ time t) l)
+
 let timing = function
   | Period { bit; sample; resync } ->
       sp "period %s%s%s" (time bit)
         (Option.fold ~none:"" ~some:(fun t -> " ~sample:" ^ time t) sample)
         (Option.fold ~none:"" ~some:(fun t -> " ~resync:" ^ time t) resync)
-  | Clocked { clock; sample; idle; t_low; t_high; t_hold } ->
-      sp "clocked %s %s idle %s low %s high %s hold %s" clock.pin_name
-        (if sample = Rise then "rise" else "fall")
+  | Clocked { clock; sample; idle; t_low; t_high; t_hold; read } ->
+      sp "clocked %s %s idle %s low %s high %s hold %s%s" clock.pin_name (edge sample)
         (level idle) (time t_low) (time t_high) (time t_hold)
-  | Clocked_by { clock; sample; t_hold; min_period } ->
-      sp "clocked_by %s %s hold %s min %s" clock.pin_name (if sample = Rise then "rise" else "fall") (time t_hold) (time min_period)
+        (Option.fold ~none:"" ~some:(fun t -> " read " ^ time t) read)
+  | Clocked_by { clock; sample; t_hold; min_period; preload; release_at_edge } ->
+      sp "clocked_by %s %s hold %s min %s%s%s" clock.pin_name (edge sample) (time t_hold) (time min_period)
+        (if preload then " preload" else "") (if release_at_edge then " release_at_edge" else "")
   | Pulses { zero; one; read } ->
       let sym l = String.concat "," (List.map (fun (l', t) -> level l' ^ ":" ^ time t) l) in
       sp "pulses 0=[%s] 1=[%s]%s" (sym zero) (sym one) (Option.fold ~none:"" ~some:(fun t -> " read " ^ time t) read)
+  | Symbols { zero; one; others; tol; read } ->
+      sp "symbols 0=[%s] 1=[%s]%s%s%s" (sym zero) (sym one)
+        (String.concat "" (List.map (fun o -> " [" ^ sym o ^ "]") others))
+        (Option.fold ~none:"" ~some:(fun t -> sp " tol %dc" t) tol)
+        (Option.fold ~none:"" ~some:(fun t -> " read " ^ time t) read)
 
 let pin_opt = function None -> "-" | Some p -> p.pin_name
 
 let line l =
   sp "line tx %s rx %s %s%s%s" (pin_opt l.tx) (pin_opt l.rx) (timing l.timing)
     (if l.bit_order = Lsb_first then " lsb" else "")
-    (match l.coding with Nrz -> "" | Nrzi -> " nrzi" | Manchester -> " manchester")
+    (match l.coding with Nrz -> "" | Nrzi -> " nrzi" | Manchester -> " manchester" | Cells c -> sp " cells %d/%d" c.n c.states)
+    ^ (if l.inverted then " inverted" else "")
+    ^ Option.fold ~none:"" ~some:(fun (p : pin) -> " de " ^ p.pin_name) l.de
 
 let rec node ind n =
   let pad = String.make ind ' ' in
   let list ind l = String.concat "" (List.map (node ind) l) in
   let sub name l = if l = [] then "" else sp "%s  %s:\n%s" pad name (list (ind + 4) l) in
   match n with
-  | Field { x; bits; into } ->
-      sp "%sfield %s%s%s\n" pad (expr x)
+  | Field { x; bits; into; order } ->
+      sp "%sfield %s%s%s%s\n" pad (expr x)
+        (match order with None -> "" | Some Lsb_first -> " ~order:lsb" | Some Msb_first -> " ~order:msb")
         (Option.fold ~none:"" ~some:(fun b -> " ~bits:" ^ expr b) bits)
         (Option.fold ~none:"" ~some:(fun b -> " ~into:" ^ expr b) into)
   | Expect (c, e) -> sp "%sexpect %s\n%s" pad (expr c) (sub "else" e)
   | Reserved c -> sp "%sreserved %s\n" pad (expr c)
   | Skip k -> sp "%sskip %s\n" pad (expr k)
-  | Stream { ch; words; until; count; into; else_ } ->
-      sp "%sstream %s%s%s%s%s\n%s" pad ch.chan_name
+  | Stream { ch; words; until; count; into; else_; keep } ->
+      sp "%sstream %s%s%s%s%s%s\n%s" pad ch.chan_name (if keep then " ~keep" else "")
         (Option.fold ~none:"" ~some:(fun w -> " ~words:" ^ expr w) words)
         (Option.fold ~none:"" ~some:(fun w -> " ~until:" ^ expr w) until)
         (Option.fold ~none:"" ~some:(fun w -> " ~count:" ^ expr w) count)
@@ -77,10 +90,10 @@ let rec node ind n =
         (Option.fold ~none:"" ~some:(fun v -> " value " ^ expr v) value)
         (list (ind + 2) over)
         (sub "else" (Option.value else_ ~default:[]))
-  | Chars { parity; stop; ok; over; else_ } ->
-      sp "%schars %s stop %d%s\n%s%s" pad
+  | Chars { parity; stop; ok; over; else_; data } ->
+      sp "%schars %s data %d stop %d%s\n%s%s" pad
         (match parity with None -> "none" | Some `Even -> "even" | Some `Odd -> "odd")
-        stop
+        data stop
         (Option.fold ~none:"" ~some:(fun o -> " ~ok:" ^ expr o) ok)
         (list (ind + 2) over)
         (sub "else" (Option.value else_ ~default:[]))
@@ -112,6 +125,28 @@ let rec node ind n =
         (String.concat "" (List.map (fun (s, b) -> sp "%s  state %d:\n%s" pad s (list (ind + 4) b)) states))
   | Pop (ch, x) -> sp "%spop %s ~into:%s\n" pad ch.chan_name (expr x)
   | Push (ch, x) -> sp "%spush %s %s\n" pad ch.chan_name (expr x)
+  (* IR version 2 *)
+  | Raw { cells; else_ } -> sp "%scells %s\n%s" pad (String.concat "" (List.map (fun b -> if b then "1" else "0") cells)) (sub "else" (Option.value else_ ~default:[]))
+  | Sym { syms; into; else_ } ->
+      sp "%ssyms %s%s\n%s" pad (String.concat " " (List.map (fun s -> "[" ^ sym s ^ "]") syms))
+        (Option.fold ~none:"" ~some:(fun v -> " ~into:" ^ expr v) into) (sub "else" (Option.value else_ ~default:[]))
+  | Coded { over; else_ } -> sp "%scoded\n%s%s" pad (list (ind + 2) over) (sub "else" else_)
+  | Feed { acc; over } -> sp "%sfeed %s\n%s" pad acc.acc_name (list (ind + 2) over)
+  | Acc_check { acc; ok; else_ } ->
+      sp "%schecksum %s%s\n%s" pad acc.acc_name (Option.fold ~none:"" ~some:(fun o -> " ~ok:" ^ expr o) ok) (sub "else" (Option.value else_ ~default:[]))
+  | Park c -> sp "%spark %s\n" pad (expr c)
+  | Timed { step; mark; from; at; on_edge; else_ } ->
+      sp "%stimed%s%s%s%s\n%s%s" pad
+        (Option.fold ~none:"" ~some:(fun (a : anchor) -> " ~mark:" ^ a.anc_name) mark)
+        (Option.fold ~none:"" ~some:(fun (a : anchor) -> " ~from:" ^ a.anc_name) from)
+        (Option.fold ~none:"" ~some:(fun (lo, hi) -> sp " ~at:[%s, %s]" (time lo) (time hi)) at)
+        (Option.fold ~none:"" ~some:(fun c -> " ~on_edge:" ^ expr c) on_edge)
+        (node (ind + 2) step) (sub "else" else_)
+  | Peek (ch, d, i) -> sp "%speek %s ~at:%s ~into:%s\n" pad ch.chan_name (expr i) (expr d)
+  | Commit ch -> sp "%scommit %s\n" pad ch.chan_name
+  | Repeat { count; index; body } ->
+      sp "%sloop %s%s\n%s" pad (expr count) (Option.fold ~none:"" ~some:(fun i -> " ~index:" ^ expr i) index) (list (ind + 2) body)
+  | Store (t, i, v) -> sp "%s%s.%%(%s) <- %s\n" pad t.tbl_name (expr i) (expr v)
 
 let steps ind l = String.concat "" (List.map (node ind) l)
 

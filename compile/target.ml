@@ -19,6 +19,7 @@ let sub_exprs x =
   | Select (a, _, _) -> [ a ]
   | Stable (c, t) -> c :: time_exprs t
   | Has_data (_, w) | Has_room (_, w) -> [ w ]
+  | Index (_, i) -> [ i ]
   | _ -> []
 
 let rec iter_expr f x =
@@ -30,6 +31,7 @@ let timing_times = function
   | Clocked { t_low; t_high; t_hold; _ } -> [ t_low; t_high; t_hold ]
   | Clocked_by { t_hold; min_period; _ } -> [ t_hold; min_period ]
   | Pulses { zero; one; read } -> Option.to_list read @ List.map snd (zero @ one)
+  | Symbols { zero; one; others; read; _ } -> Option.to_list read @ List.map snd (zero @ one @ List.concat others)
 
 (* The lists of nodes directly inside a node (proto.ml's [arms]). *)
 let arms = function
@@ -42,10 +44,16 @@ let arms = function
   | Branch (_, a, b) -> [ a; b ]
   | Send (_, f) | Receive (_, None, f) -> [ f ]
   | Machine { states; _ } -> List.map snd states
+  (* IR version 2 *)
+  | Raw { else_ = Some l; _ } | Sym { else_ = Some l; _ } | Acc_check { else_ = Some l; _ } -> [ l ]
+  | Coded { over; else_ } -> [ over; else_ ]
+  | Feed { over; _ } -> [ over ]
+  | Timed { step; else_; _ } -> [ [ step ]; else_ ]
+  | Repeat { body; _ } -> [ body ]
   | _ -> []
 
 let node_exprs = function
-  | Field { x; bits; into } -> (x :: Option.to_list bits) @ Option.to_list into
+  | Field { x; bits; into; _ } -> (x :: Option.to_list bits) @ Option.to_list into
   | Expect (c, _) | Reserved c | Skip c -> [ c ]
   | Stream { words; until; count; _ } -> Option.to_list words @ Option.to_list until @ Option.to_list count
   | Crc { ok; _ } | Chars { ok; _ } -> Option.to_list ok
@@ -62,6 +70,16 @@ let node_exprs = function
   | Machine { on; _ } -> List.map fst on
   | Pop (_, x) | Push (_, x) -> [ x ]
   | Drive _ | Fail _ | Goto _ | By_receiver _ | Monitored _ -> []
+  (* IR version 2 *)
+  | Park c -> [ c ]
+  | Sym { into; _ } -> Option.to_list into
+  | Acc_check { acc; ok; _ } -> acc.reg :: Option.to_list ok
+  | Feed { acc; _ } -> [ acc.reg ]
+  | Timed { on_edge; _ } -> Option.to_list on_edge
+  | Peek (_, d, i) -> [ d; i ]
+  | Store (_, i, v) -> [ i; v ]
+  | Repeat { count; index; _ } -> count :: Option.to_list index
+  | Raw _ | Coded _ | Commit _ -> []
 
 let rec iter_node f n =
   f n;
@@ -75,7 +93,7 @@ let members (p : pin) = match p.kind with Lanes pins -> pins | _ -> [ p ]
 
 let same_line (a : line) (b : line) =
   let wires = Option.map (fun p -> List.map (fun (q : pin) -> q.pin_id) (members p)) in
-  wires a.tx = wires b.tx && wires a.rx = wires b.rx && a.timing = b.timing && a.idle = b.idle && a.bit_order = b.bit_order
+  wires a.tx = wires b.tx && wires a.rx = wires b.rx && a.timing = b.timing && a.idle = b.idle && a.bit_order = b.bit_order && a.inverted = b.inverted (* lx-alpha *)
   && a.coding = b.coding
 
 let lanes_of (l : line) = List.fold_left (fun m p -> max m (List.length (members p))) 1 (List.filter_map Fun.id [ l.tx; l.rx ])

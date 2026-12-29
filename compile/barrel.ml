@@ -133,6 +133,10 @@ let compile_instance board (inst : Ir.instance) =
       let la = Barrel_code.layout_a r.code in
       let ra = List.map Tm.analyse r.xfers in
       let need rs = List.fold_left (fun acc (x : Tm.xresult) -> match (acc, x.slots) with Some a, Some s -> Some (max a s) | _ -> None) (Some 1) rs in
+      (* lx-timing: the anchors' and min_gap checks (Barrel_model: from the IR) *)
+      let aslots = match Protodsl.Barrel_model.build inst.i_name inst.process with b -> b.b_aslots | exception _ -> 1 in
+      let need rs = match need rs with Some s when aslots <= 8 -> Some (max s aslots) | _ -> None in
+      (* /lx-timing *)
       {
         board;
         name = inst.i_name;
