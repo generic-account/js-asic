@@ -42,6 +42,18 @@ if [ -f "runs/wokwi/final/gds/$TOP.gds" ]; then
   echo "precheck rc=$pre_rc"
   gzip -c "tt_submission/$TOP.gds" > "$OUT/$TOP.gds.gz"
 fi
+# Fmax per corner: rerun the signoff STA on the routed design (RCX parasitics) at longer clock periods
+if [ -f "runs/wokwi/final/gds/$TOP.gds" ] && [ -n "${FMAX_PERIODS-16.667 20 22.5 25 30}" ]; then
+  RCX=$(ls -d runs/wokwi/*-openroad-rcx 2>/dev/null | tail -1)
+  for P in ${FMAX_PERIODS-16.667 20 22.5 25 30}; do
+    mkdir -p runs/fmax_$P
+    timeout 1800 "$E/bin/nix-portable" nix "${NIXOPTS[@]}" shell "$LLP" --command \
+      librelane --pdk-root "$E/pdk" --pdk ihp-sg13cmos5l --run-tag fmax_$P --force-run-dir runs/fmax_$P \
+      --hide-progress-bar --only OpenROAD.STAPostPNR --with-initial-state "$RCX/state_out.json" \
+      -c CLOCK_PERIOD=$P src/config.json > "$OUT/fmax_$P.log" 2>&1
+    cp runs/fmax_$P/*-openroad-stapostpnr/summary.rpt "$OUT/fmax_$P.summary.rpt" 2>/dev/null
+  done
+fi
 python3 "$HERE/summary.py" runs/wokwi "$OUT" --rc "$rc" --precheck-rc "$pre_rc" --minutes $(( (t1-t0)/60 )) --name "$NAME"
 # logs and reports (small), not the big intermediate views
 (cd runs/wokwi && tar czf "$OUT/run_logs.tgz" --exclude='*.odb' --exclude='*.gds' --exclude='*.def' \

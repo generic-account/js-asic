@@ -165,3 +165,34 @@ if { $hooked > 0 } {
     add_pdn_connect -grid sram_hookup -layers "Metal3 Metal4"
     add_pdn_connect -grid stdcell_grid -layers "Metal3 Metal4"
 }
+
+# ---------------------------------------------------------------- TT power pins
+# The TT precheck (tt-support-tools precheck/pin_check.py) wants every VPWR/VGND
+# pin shape to run from the bottom to the top edge of the tile (within 10 um).
+# The core straps that a macro cuts are shorter: they stay in the grid (the
+# Metal1 rails tie them to the full straps) but must not be pins. pdngen makes
+# the pins after this file is read, so the trim runs in write_views, which
+# LibreLane's pdn.tcl calls right after pdngen.
+if { ![llength [info commands _pdn_cfg_write_views]] } {
+    rename write_views _pdn_cfg_write_views
+    proc write_views {args} {
+        set block [ord::get_db_block]
+        set die [$block getDieArea]
+        set lim [expr {int(10.0 * [[ord::get_db_tech] getDbUnitsPerMicron])}]
+        set cut 0
+        set kept 0
+        foreach bt [$block getBTerms] {
+            set sig [$bt getSigType]
+            if { $sig != "POWER" && $sig != "GROUND" } { continue }
+            foreach bp [$bt getBPins] {
+                set full 0
+                foreach box [$bp getBoxes] {
+                    if { [$box yMin] - [$die yMin] <= $lim && [$die yMax] - [$box yMax] <= $lim } { set full 1 }
+                }
+                if { $full } { incr kept } else { odb::dbBPin_destroy $bp; incr cut }
+            }
+        }
+        puts "\[INFO\] pdn_cfg: power pins: kept $kept full-height, removed $cut cut by macros"
+        _pdn_cfg_write_views {*}$args
+    }
+}

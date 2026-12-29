@@ -4,7 +4,7 @@
   stage.py STAGE_DIR --design NAME=NETLIST.v,CONFIG.json[,OVERRIDES.json] [--design ...] [--test]
 
 CONFIG is a merged LibreLane config (TT keys included). Files it references as dir::X are copied from
-CONFIG's directory, else the repo's src/. OVERRIDES (a JSON object) is applied on top; a key "-KEY" deletes
+CONFIG's directory, else OVERRIDES' directory, else the repo's src/. OVERRIDES (a JSON object) is applied on top; a key "-KEY" deletes
 KEY. The netlist is copied as src/<DESIGN_NAME>.v; info.yaml is the repo's. Then:
   cd STAGE_DIR && burst sweep grid.toml --backend gce --workers N --parallel 1 --max-hours H
 """
@@ -29,6 +29,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument("stage")
 ap.add_argument("--design", action="append", default=[])
 ap.add_argument("--test", action="store_true", help="add the 1x1 counter smoke test (burst/gds/test)")
+ap.add_argument("--root-file", action="append", default=[], help="NAME=PATH: copy PATH into designs/NAME/ (the run's cwd, e.g. a librelane_plugin_*.py)")
 ap.add_argument("--flow-env", action="append", default=[], help="NAME=LINE for designs/NAME/flow.env")
 a = ap.parse_args()
 
@@ -59,7 +60,7 @@ for spec in a.design:
     shutil.copy(netlist, os.path.join(d, "src", f"{top}.v"))
     for r in set(refs(c)):
         if r == f"{top}.v": continue
-        for base in [os.path.dirname(os.path.abspath(config)), os.path.join(REPO, "src")]:
+        for base in [os.path.dirname(os.path.abspath(config))] + [os.path.dirname(os.path.abspath(p)) for p in parts[2:]] + [os.path.join(REPO, "src")]:
             if os.path.exists(os.path.join(base, r)):
                 shutil.copy(os.path.join(base, r), os.path.join(d, "src", r)); break
         else:
@@ -67,6 +68,9 @@ for spec in a.design:
     json.dump(c, open(os.path.join(d, "src", "config.json"), "w"), indent=1)
     shutil.copy(os.path.join(REPO, "info.yaml"), d)
     names.append(name)
+for rf in a.root_file:
+    n, p = rf.split("=", 1)
+    shutil.copy(p, os.path.join(st, "designs", n))
 for fe in a.flow_env:
     n, line = fe.split("=", 1)
     open(os.path.join(st, "designs", n, "flow.env"), "a").write(line + "\n")

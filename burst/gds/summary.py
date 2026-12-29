@@ -76,5 +76,21 @@ pm = os.path.join(a.out, "precheck_reports", "results.md")
 if os.path.exists(pm):
     rows = re.findall(r"^\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|$", read(pm), re.M)
     r["precheck"] = {k: v for k, v in rows if k not in ("Check", "-----------")}
+# Fmax sweep (task.sh): setup WS per corner at each period; a corner passes a period at WS >= -0.01 ns
+# (latch endpoints that borrow report -0.000004)
+fm = {}
+for f in glob.glob(os.path.join(a.out, "fmax_*.summary.rpt")):
+    p = float(os.path.basename(f)[5:-12])
+    for line in read(f).splitlines():
+        c = [x.strip() for x in line.split("\u2502")]
+        if len(c) > 8 and c[1].startswith("nom_"):
+            try:
+                fm.setdefault(c[1], {})[p] = {"setup_ws": float(c[8]), "hold_ws": float(c[2])}
+            except ValueError:
+                pass
+if fm:
+    r["fmax_sweep"] = fm
+    r["fmax_mhz"] = {c: round(1000.0 / min([p for p, v in d.items() if v["setup_ws"] >= -0.01] or [float("inf")]), 1)
+                     for c, d in fm.items()}
 json.dump(r, open(os.path.join(a.out, "metrics.json"), "w"), indent=1, default=str)
 print(json.dumps(r, indent=1, default=str))
