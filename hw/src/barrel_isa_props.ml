@@ -110,6 +110,8 @@ module O = struct
     ; ok_cls : 'a list [@length List.length classes]
     ; reach_cls : 'a list [@length List.length classes] (* the class's r_ok is checked (cover: not vacuous) *)
     ; reach_dbg : 'a list [@length 7] (* T running, in F, D, X (live), W, X+2; host start *)
+    ; ok_issue : 'a (* the issue rule (task ISSUE) *)
+    ; reach_issue : 'a list [@length 2] (* an op checked and accepted; checked and held *)
     ; legal : 'a
     }
   [@@deriving hardcaml ~rtlmangle:false]
@@ -331,5 +333,73 @@ let create (i : _ I.t) : _ O.t =
     &: implies mine_x (S.encodable word_x)
     &: implies bi.ch_t_ok (o.ch_push |: o.ch_pop)
   in
-  { ok_infra = infra; ok_cls; reach_cls; reach_dbg; legal }
+  (* ---- the issue rule (hw/pkg/issue_rule.ml, the one definition; the
+     checker's and compiler's Barrel_model.separation). A ghost history of
+     T's last 3 accepted ops (as Barrel_model.issue keeps): each one's
+     facts (Hz's, from the decoded word) and its age, the cycles since its
+     fetch (F). An event that moves T other than by the rule (an op blocked
+     in X and retried, a W replay, an ~on vector fetched or in D, the
+     host's start / stop) forgets the history. Claim, at each D cycle whose
+     F cycle was a slot of T (the RTL's slot table, cand) with T's newest
+     op remembered: D accepts T's op fetched then iff, for every
+     remembered op e, the fetch is at least separation (e, the op) cycles
+     after e's. So every op of T issues at T's first slot at or after
+     max (e's fetch + separation (e, it)) over the last 3, as
+     Barrel_model.issue has it (there with the slots every [slot_gap]
+     cycles); a blocked op is Barrel_model.issue_wait. *)
+  let module Rs =
+    Chip_pkg.Issue_rule.Make (struct
+      type b = Signal.t
+      type m = Signal.t
+      type n = Signal.t
+
+      let ( &: ) = ( &: )
+      let ( |: ) = ( |: )
+      let hit a b = (a &: b) <>:. 0
+      let mux2 = mux2
+      let n k = of_int ~width:3 k
+    end)
+  in
+  let facts_of w : Rs.facts =
+    let d = Bdecode.decode w in
+    { reads = Barrel.Hz.reads d
+    ; writes = Barrel.Hz.writes d
+    ; late = Barrel.Hz.late d
+    ; port_op = Barrel.Hz.port_op d
+    ; port_user = Barrel.Hz.port_user d
+    ; control = Barrel.Hz.control d
+    }
+  in
+  let fpack (f : Rs.facts) = concat_msb [ f.reads; f.writes; f.late; f.port_op; f.port_user; f.control ] in
+  let funpack v : Rs.facts =
+    { reads = select v 19 12; writes = select v 11 4; late = bit v 3; port_op = bit v 2; port_user = bit v 1; control = bit v 0 }
+  in
+  let dist =
+    (pr.pr_blocked_x &: (pr.pr_tidx ==: tid))
+    |: (pr.pr_replay &: (pr.pr_tidw ==: tid))
+    |: (pr.pr_fire_f &: (pr.pr_tid ==: tid))
+    |: (pr.pr_fired_d &: (pr.pr_tidd ==: tid))
+    |: host_start |: host_stop
+  in
+  let acc = mine_d &: pr.pr_accept_d in
+  let f_d = facts_of bi.instr in
+  let hist = List.init 3 ~f:(fun _ -> wire 1, wire 3, wire 20) in
+  let sat a = mux2 (a ==:. 7) a (a +:. 1) in
+  List.iteri hist ~f:(fun k (v, a, f) ->
+    let pv, pa, pf = if k = 0 then (vdd, of_int ~width:3 1, fpack f_d) else List.nth_exn hist (k - 1) in
+    v <== r (~:dist &: mux2 acc pv v);
+    a <== r (mux2 acc (sat pa) (sat a));
+    f <== r (mux2 acc pf f));
+  let v0, a0, _ = List.hd_exn hist in
+  let slot_c = r (pr.pr_cand &: (pr.pr_tid ==: tid)) in
+  let chk = slot_c &: v0 &: ~:dist in
+  let due =
+    List.fold hist ~init:vdd ~f:(fun acc_ (v, a, f) -> acc_ &: implies v (a >: Rs.separation (funpack f) f_d))
+  in
+  (* lemmas: T's op in X is the newest remembered, fetched 2 cycles ago *)
+  let lem = implies (mine_x_any &: v0) ((a0 ==:. 2) &: (fpack (facts_of word_x) ==: (let _, _, f = List.hd_exn hist in f))) in
+  let ok_issue = n "issue_rule" (implies chk (acc ==: due)) &: n "issue_lem" lem in
+  ignore (n "issue_chk" chk, n "issue_acc" acc, n "issue_due" due, n "issue_dist" dist, n "issue_a0" a0);
+  let reach_issue = [ chk &: acc; chk &: ~:acc ] in
+  { ok_infra = infra; ok_cls; reach_cls; reach_dbg; ok_issue; reach_issue; legal }
 ;;
