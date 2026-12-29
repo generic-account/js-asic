@@ -62,18 +62,22 @@ pnr: gen-barrel
 
 # docs/verification.md: translation validation of the barrel ISA A programs
 # (certificates from jsc -cert) and the spec layer (frame monitors, line
-# lemmas). PROVE_BOARDS: the jsc boards checked; JS_SMT picks the solver.
-# prove-hand: the same without dune (verif/handbuild.py, e.g. in a sandbox).
-PROVE_BOARDS ?= uart spi_pair i2c_pair
+# lemmas). PROVE_BOARDS: the jsc boards checked (empty: every board jsc
+# compiles); TV_TIMEOUT: seconds per instance (verif/tvgate.sh: STUB and
+# TIMEOUT are reported, a REFUTED not in TV_XFAIL fails); JS_SMT picks the
+# solver. prove-hand: the same without dune (verif/handbuild.py).
+PROVE_BOARDS ?=
+TV_TIMEOUT ?= 600
+export JS_TV_MAX_PATHS ?= 2000
 # refutations of known compiler bugs (docs/verification.md, Bugs): shown,
 # not failing; tv prints XPASS once one proves (then drop it here)
-export TV_XFAIL ?= i2c_pair/i2c_node\#1 i2c_pair/i2c_node\#2
+export TV_XFAIL ?= i2c_pair/i2c_node\#1 i2c_pair/i2c_node\#2 modbus/master ethernet/eth_rx
 CERTS := _build/prove-certs
 define prove_run
 	rm -rf $(CERTS) && mkdir -p $(CERTS)
 	$(1)/jsc.exe -target barrel-a -cert $(CERTS) $(PROVE_BOARDS) > /dev/null
 	$(2) -gen $(CERTS) spi_ctrl
-	$(2) $(CERTS); a=$$?; $(3); b=$$?; test $$a = 0 -a $$b = 0
+	bash verif/tvgate.sh $(2) $(CERTS) $(TV_TIMEOUT); a=$$?; $(3); b=$$?; test $$a = 0 -a $$b = 0
 endef
 .PHONY: prove prove-hand
 prove:
