@@ -4,7 +4,6 @@
 # $BURST_OUT/r<seed>.txt (and shrunk_<seed>.bin) per seed.
 set -e
 . burst/env.sh
-export BARREL_VARIANT=C
 dune build ./tools/fuzz/isa/fuzz_isa.exe
 OUT=${BURST_OUT:-_build/fuzz-isa-shrink}
 mkdir -p "$OUT"

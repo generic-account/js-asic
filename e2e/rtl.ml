@@ -314,10 +314,9 @@ let go t =
   (* the calls made before cycle 0 wait behind the load and the boot *)
   let pre = List.of_seq (Queue.to_seq t.jobs) in
   Queue.clear t.jobs;
-  (* first starts (E2E_FIRST=0: none, no hold; the entries as started) *)
-  let first = Sys.getenv_opt "E2E_FIRST" <> Some "0" in
+  (* the first starts (Bhost section 2) *)
   let started = List.rev t.pre_started in
-  let ready = H.ready ~first t.img ~started in
+  let ready = H.ready t.img ~started in
   (* Bhost's bring-up: the chip's ID first (Bhost 9), the load, the boot,
      the calls, the first starts; go: the RTL's cycle 0 is [ready] after
      the cycle the table applies (found at the edge it changes; without
@@ -333,7 +332,7 @@ let go t =
           t.arm <- (if t.table <> None then Some ready else None);
           submit t ops (fun _ -> ());
           run "go")
-    (H.bringup ~first t.img ~started);
+    (H.bringup t.img ~started);
   let n = ref 0 in
   while t.arm <> None && !n < 32 do
     ignore (cycle t);

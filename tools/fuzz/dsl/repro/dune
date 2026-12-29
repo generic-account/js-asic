@@ -1,4 +1,4 @@
-; The fuzzer's findings as minimal programs (repro.ml): BARREL_VARIANT=C
+; The fuzzer's findings as minimal programs (repro.ml)
 ; repro.exe [CASE] runs each on both sides, as the fuzzer does.
 (executable
  (name repro)
