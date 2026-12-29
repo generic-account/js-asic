@@ -22,7 +22,13 @@
    - Crc r s e n: CRC (n > 8, lsb: two steps, low byte then high).
    - If / Goto: B / BxxI / JMP.
    - Config p c: PCFGI mode, a, b (PCFG from a register for a run-time
-     rate), the extended registers (clock out, rnet, code table).
+     rate), the extended registers (clock out, rnet, code table). With
+     the line coder (package R5, tport section 7): a code other than nrz
+     is x15 = Linecoder.port_word of its packed version (one bank per
+     image: [bank], Linecoder.pack ~rows:8 of every core process's codes,
+     the image's bank records; refused, naming the lines, past 8 rows);
+     a = the cell's read point, b the rest of the cell; a coded line's
+     Released idle has idle_lvl 1 (the pull-up: the coder's fresh level).
    - Put p item t: [SETT t; AT p]; OUT (a Word, a Seg with a length) or
      DRV (a Seg of length 0).
    - Get p r n: IN (msb aligned if the coder is MSB first).

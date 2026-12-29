@@ -51,23 +51,26 @@ let nrzi_sender () =
                   [ Config (tx, coder ~idle:High ~code:Linecoder.nrzi (rate (K 10) (K 10)));
                     Put (tx, tx_word ~last:true (word_value ~msb:false [ C (0x80, 8); F (b, 8) ]) 16, None) ] } ] } ])
 
-(* the old receive: wait for rx's fall, then hunt 0, 1 (~hunt:0b10) and
-   read 8 bits. A hunting word's n bits are the n after the match: the
-   2-bit hunt word reads b's low 2 bits, a 6-bit word the rest *)
+(* the old receive waits for rx's fall, then hunts 0, 1 (~hunt:0b10) and
+   reads 8 bits. Here: resync on both edges, so the read word from idle
+   starts at the line's first edge (SYNC's first change; Port_spec /
+   tport: an rsy RX word waits for an edge, as es) and each edge re-times
+   the bit: the read grid follows the line, not the thread's latency
+   (the RTL's WAIT-to-OUT is 9 cycles, the reference's 1: with a fixed
+   grid from the Put the reads land on the bit edges). The word hunts
+   SYNC (seven 0s, then 1) and reads b. A shorter pattern from a later
+   start can match early: tport's hunt history starts as idle_lvl, which
+   on an NRZI line reads as changes (0 bits). *)
 let nrzi_receiver () =
   let rx = pin "rx" in
   proc "nrzi_receiver" [ (rx, `In) ] (fun () ->
-      let r = var "r" 8 and hi = var "hi" 8 in
+      let r = var "r" 8 in
       let got = chan ~to_host:true "got" in
-      let fall = falls rx in
       [ { tr_name = "nrzi_receive";
           blocks =
             [ { name = "receive";
                 body =
-                  [ Config (rx, coder ~hunt:true ~code:Linecoder.nrzi (rate (K 10) (K 10))) ]
-                  @ wait_edge fall
-                  @ [ Put (rx, Word { v = K 0b10; n = K 2; drive = false; read = true; check = `No; rep = false; last = false; raw = false }, None);
-                      Put (rx, rx_word ~last:true 6, None);
-                      Get (rx, r, 2);
-                      Get (rx, hi, 6);
-                      Push (got, Op (Or, R r, Op (Shl, R hi, K 2))) ] } ] } ])
+                  [ Config (rx, coder ~hunt:true ~resync:Both ~code:Linecoder.nrzi (rate (K 10) (K 10)));
+                    Put (rx, Word { v = K 0x80; n = K 8; drive = false; read = true; check = `No; rep = false; last = true; raw = false }, None);
+                    Get (rx, r, 8);
+                    Push (got, R r) ] } ] } ])

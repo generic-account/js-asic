@@ -22,7 +22,7 @@
 
    test_port_spec.exe [SEEDS [CYCLES]] (default 200 x 3000, ~5 min; runtest: 30 x 1500).
    MUTANT=1 adds a run with Port_spec.v3 (tport 3's resync rule), which
-   must diverge (10 of 60 seeds do): the check is sensitive. A Cyclesim per
+   must diverge (16 of 100 seeds x 3000 do): the check is sensitive. A Cyclesim per
    seed (one reused across seeds showed stale state after its reset). *)
 module B = Hardcaml.Bits
 module Tp = Js_asic.Tport
