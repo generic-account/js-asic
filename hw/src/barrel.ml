@@ -371,7 +371,7 @@ module O = struct
     ; mem_ren : 'a
     ; mem_wen : 'a
     ; mem_din : 'a [@bits 16]
-    ; mem_req : 'a (* 1P packages: X holds a data SRAM op (blocked or not); else 0 *)
+    ; mem_req : 'a (* 1P packages: X holds a data SRAM op (blocked or not; with yield, one that goes); else 0 *)
     ; ch_push : 'a
     ; ch_pop : 'a
     ; ch_sel : 'a [@bits 3]
@@ -821,12 +821,19 @@ let create_probed (i : _ I.t) : _ O.t * probe =
   let direct = mux2 c.mem_x (sel_bottom a 10 +: imm10) ((page @: zero 4) +: imm10) in
   let ch_req = is_ch Bdecode.Chop.push |: is_ch Bdecode.Chop.pop in
   let mem_addr = mux2 ch_req i.ch_t_addr direct in
-  let mem_ren = go &: (c.mem_ld |: is_ch Bdecode.Chop.pop) in
-  let mem_wen = go &: (c.mem_st |: is_ch Bdecode.Chop.push) in
+  (* yield (1P packages with the "yield" token, F3): the request is only
+     an op that goes (a blocked one, and an OUTC replayed from its stash,
+     which pops nothing, leave the port to the host); else as 2P *)
+  let yield = Poly.(pkg.data_sram = Chip_pkg.Pkg.One_port) && Chip_pkg.Pkg.has pkg "yield" in
+  let mem_ren = go &: (c.mem_ld |: if yield then ch_pop_x else is_ch Bdecode.Chop.pop) in
+  let mem_wen = go &: (c.mem_st |: if yield then ch_push_x else is_ch Bdecode.Chop.push) in
   (* 1P packages (bchip.ml): X holds a data SRAM op, blocked or not (the
-     host's arbiter; no path through the channels' t_ok) *)
+     host's arbiter; no path through the channels' t_ok); with yield, an
+     op that goes (through t_ok: data1p's t_req is then late) *)
   let mem_req =
-    if Poly.(pkg.data_sram = Chip_pkg.Pkg.One_port)
+    if yield
+    then mem_ren |: mem_wen
+    else if Poly.(pkg.data_sram = Chip_pkg.Pkg.One_port)
     then vx &: (c.mem_ld |: c.mem_st |: ch_req)
     else gnd
   in

@@ -132,8 +132,13 @@ let check p =
   p
 
 let find n =
+  (* "B-yield-hsnap": package B without those chip tokens (the package
+     edit that drops an item, for its before / after) *)
+  let n, drop = match String.split_on_char '-' n with n :: d -> (n, d) | [] -> (n, []) in
   match List.find_opt (fun p -> String.equal (String.lowercase_ascii p.name) (String.lowercase_ascii n)) all with
-  | Some p -> p
+  | Some p ->
+      List.iter (fun t -> if not (List.mem t p.hw) then invalid_arg (Printf.sprintf "CHIP_PKG=%s: %s has no token %s" n p.name t)) drop;
+      if drop = [] then p else { p with hw = List.filter (fun t -> not (List.mem t drop)) p.hw }
   | None -> invalid_arg (Printf.sprintf "CHIP_PKG=%s: no such package (%s)" n (String.concat ", " (List.map (fun p -> p.name) all)))
 
 (* the package of this process *)
@@ -143,9 +148,12 @@ let current =
 let is_default = current == default || current.name = "default"
 
 (* the slot table entries a program's threads may use: a 1P package
-   keeps one empty for the host (bchip.ml, "1P"); the checker, the fit
-   table and the image builder read this *)
-let slot_entries p = match p.data_sram with One_port -> 7 | Two_port -> 8
+   keeps one empty for the host (bchip.ml, "1P"), unless it has "yield"
+   (a blocked thread request leaves the port to the host): then all 8,
+   and the image builder shows a free data SRAM cycle in every 8
+   (barrel_image.ml, [free_cycle]) or keeps the entry empty after all;
+   the checker, the fit table and the image builder read this *)
+let slot_entries p = match p.data_sram with One_port when not (has p "yield") -> 7 | One_port | Two_port -> 8
 
 (* bits of a port number in the mux selects *)
 let port_bits p = let rec go b = if 1 lsl b >= p.ports + 1 then b else go (b + 1) in go 1

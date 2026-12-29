@@ -461,12 +461,79 @@ let trim_holds (prog : B.op array) ~lo ~hi ~k =
   done
 (* /r4-t *)
 
-let build ?(caps = Barrel_caps.current ()) ?(asks = []) ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy list) =
+(* r4-t1-host (F3): yield, a 1P package whose blocked thread requests
+   leave the data SRAM port to the host (barrel.ml [mem_req]): no slot
+   entry is kept empty (Pkg.slot_entries 8) if the image shows that every
+   8 cycles have a cycle with no memory op going (data1p's contract:
+   data1p_props.ml 9, 10). [free_cycle prog table threads] shows it:
+   - an empty entry is such a cycle in every 8 (the table repeats every 8
+     cycles; a thread's op is in X 2 cycles after its slot);
+   - thread t with n entries has n X cycles in any 8; they are all memory
+     ops going only if t goes n memory ops in a row (no other op, no
+     bubble, no blocked op between). From one op of t to its next: the
+     next address, or an ~on vector (a fire replaces the fetch); a blocked
+     op retries (a free cycle), an OUTC replayed from its stash pops
+     nothing (not a memory op), a host start comes in a frame of its own,
+     long after any host write. So the longest such run is at most R =
+     (the longest run of consecutive memory ops in t's reachable code) +
+     (its ~on entries) x (the longest run at the start of a vector: each
+     fire disarms its entry, and arming it again is an ON, not a memory
+     op). R < n for some thread gives the free cycle. A thread with all 8
+     entries issues each cycle at most, so the issue rule's bubbles (an
+     LD / LDX / POP whose result the next op reads; a port op, POP, PUSH,
+     OUTC, INC, before a port user) end a run too (CAN's POP, ST pairs:
+     runs of 2).
+   [threads]: (tid, start PCs, ~on entries, entries). Error: why not *)
+let yield = pkg.data_sram = Chip_pkg.Pkg.One_port && Chip_pkg.Pkg.has pkg "yield"
+
+let mem_op (o : B.op) = match o with Ld _ | St _ | Ldx _ | Stx _ | Push _ | Pop _ | Outc _ | Inc _ -> true | _ -> false
+
+let mem_run ?(every = false) (prog : B.op array) starts ons =
+  let n = Array.length prog in
+  let seen = Array.make n false in
+  let rec go = function
+    | [] -> ()
+    | i :: rest when i < 0 || i >= n || seen.(i) -> go rest
+    | i :: rest ->
+        seen.(i) <- true;
+        let o = prog.(i) in
+        let next = (if Barrel_code.terminal o then [] else [ i + 1 ]) @ Option.to_list (Barrel_code.target o) in
+        go (next @ rest)
+  in
+  go starts;
+  (* [every]: the thread has all 8 entries (an X cycle each cycle); then two
+     ops the issue rule separates by 2 or more (a late result read next, a
+     port op then a port user: Barrel_model.separation) have an empty X
+     cycle between them, which ends the run *)
+  let joined i = (not every) || R.separation (Barrel_time.facts prog.(i - 1)) (Barrel_time.facts prog.(i)) <= 1 in
+  let run i = let k = ref 0 in while i + !k < n && mem_op prog.(i + !k) && (!k = 0 || joined (i + !k)) do incr k done; !k in
+  let straight = ref 0 and vec = ref 0 in
+  Array.iteri
+    (fun i o ->
+      if seen.(i) then (
+        if mem_op o then straight := max !straight (run i);
+        match o with B.On { target; _ } when target >= 0 && target < n -> vec := max !vec (run target) | _ -> ()))
+    prog;
+  !straight + (ons * !vec)
+
+let free_cycle prog table threads =
+  if Array.exists (fun e -> e < 0) table then Ok ()
+  else
+    let runs = List.map (fun (tid, starts, ons, k) -> (tid, mem_run ~every:(k >= 8) prog starts ons, k)) threads in
+    if List.exists (fun (_, r, k) -> r < k) runs then Ok ()
+    else
+      Error
+        (Printf.sprintf "no free data SRAM cycle in 8 shown (%s)"
+           (String.concat ", " (List.map (fun (t, r, k) -> Printf.sprintf "thread %d: memory-op run %d, %d entries" t r k) runs)))
+
+let rec build ?(caps = Barrel_caps.current ()) ?(asks = []) ?(limit = max_slots) ?why ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy list) =
+  let asks0 = asks in
   let problems = ref [] and gaps = ref [] and asks = ref asks in
   let problem fmt = Printf.ksprintf (fun s -> if not (List.mem s !problems) then problems := !problems @ [ s ]) fmt in
   let gap fmt = Printf.ksprintf (fun s -> if not (List.mem s !gaps) then gaps := !gaps @ [ s ]) fmt in
   if List.length members > max_threads then problem "threads %d > %d" (List.length members) max_threads;
   if copies <> [] && not caps.Barrel_caps.copy then gap "copies: %d pin copies (bchip has no copy path)" (List.length copies);
+  Option.iter (fun w -> gap "yield: one slot entry kept empty (%s)" w) why;
   let polys = ref [] in
   let poly_of wp =
     let rec ix i = function [] -> None | x :: r -> if x = wp then Some i else ix (i + 1) r in
@@ -668,11 +735,11 @@ let build ?(caps = Barrel_caps.current ()) ?(asks = []) ~board (members : (Ir.in
     let alone =
       List.map (fun ((tid, ii, bi, r, entries, regs, ports, k), a) -> match a with Some a when a < k -> (tid, ii, bi, r, entries, regs, ports, a) | _ -> (tid, ii, bi, r, entries, regs, ports, k)) own
     in
-    if sum threads <= max_slots || sum alone > max_slots then threads
+    if sum threads <= limit || sum alone > limit then threads
     else (
       List.iter2
         (fun (_, _, (bi : Barrel.inst), _, _, _, _, k) (_, _, _, _, _, _, _, a) ->
-          if a < k then gap "%s: late between transfers: runs with %d slots, its transfers' own (%d fit between them; the table has %d)" bi.name a k max_slots)
+          if a < k then gap "%s: late between transfers: runs with %d slots, its transfers' own (%d fit between them; the table has %d)" bi.name a k limit)
         threads alone;
       alone)
   in
@@ -737,7 +804,7 @@ let build ?(caps = Barrel_caps.current ()) ?(asks = []) ~board (members : (Ir.in
   in
   let need = List.fold_left (fun s (_, _, _, _, _, _, _, k) -> s + k) 0 threads in
   let threads =
-    if need > max_slots || Sys.getenv_opt "JS_BARREL_SPARE" = Some "0" then threads
+    if need > limit || Sys.getenv_opt "JS_BARREL_SPARE" = Some "0" then threads
     else
       let a = Array.of_list threads in
       let total () = Array.fold_left (fun s (_, _, _, _, _, _, _, k) -> s + k) 0 a in
@@ -747,7 +814,7 @@ let build ?(caps = Barrel_caps.current ()) ?(asks = []) ~board (members : (Ir.in
         Array.iteri
           (fun i (tid, ii, bi, r, entries, regs, ports, k) ->
             let k' = if k < 2 then 2 else if k < 4 then 4 else 8 in
-            if k < 8 && total () - k + k' <= max_slots && not (now_timed bi) then (
+            if k < 8 && total () - k + k' <= limit && not (now_timed bi) then (
               a.(i) <- (tid, ii, bi, r, entries, regs, ports, k');
               bumped := true))
           a
@@ -1100,15 +1167,31 @@ let build ?(caps = Barrel_caps.current ()) ?(asks = []) ~board (members : (Ir.in
   in
   let want = List.map (fun (t : H.thread) -> (t.tid, t.t_slots)) threads_img in
   let used = List.fold_left (fun s (_, k) -> s + k) 0 want in
-  if used > max_slots then
-    (if max_slots < 8 then problem "slot entries %d > %d (a 1P package keeps one empty: the host's data SRAM cycles)" used max_slots
+  if used > limit then
+    (if limit < 8 then
+       problem "slot entries %d > %d (a 1P package keeps one empty: the host's data SRAM cycles%s)" used limit
+         (match why with Some w -> "; yield: " ^ w | None -> "")
      else problem "slot entries %d > 8" used);
   (* r3-b1: the fit report's count: the entries needed (spares aside) *)
-  let used = if used <= max_slots then need else used in
+  let used = if used <= limit then need else used in
   (* /r3-b1 *)
   let table = slot_table want in
-  if used <= max_slots then
+  if used <= limit then
     List.iter (fun (t, k) -> if not (slot_gaps_ok table (t, k)) then problem "slot table: thread %d's %d entries are not evenly spaced (H6)" t k) want;
+  (* r4-t1-host (F3, yield): every 8 cycles a free data SRAM cycle, or
+     the entry stays empty after all (built again at 7) *)
+  match
+    if limit = 8 && yield && used <= limit then
+      free_cycle prog table
+        (List.map (fun (tid, _, _, (r : Barrel_lower.result), entries, _, _, slots) ->
+             let readies = List.concat_map (fun (t : H.thread) -> if t.tid = tid then List.map (fun (_, (f : H.first)) -> f.ready_pc) t.firsts else []) threads_img in
+             let starts = List.map snd entries @ readies in
+             (tid, starts, r.ons, slots)) threads)
+    else Ok ()
+  with
+  | Error w -> build ~caps ~asks:asks0 ~limit:7 ~why:w ~board members ~copies
+  | Ok () ->
+  (* /r4-t1-host *)
   let image =
     {
       H.board;

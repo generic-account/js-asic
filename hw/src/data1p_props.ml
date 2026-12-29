@@ -16,7 +16,20 @@
       fills the buffer at that word, valid the cycle after (so a host
       that waits sees it: hit, unless its address moved).
    6. No host op in a thread cycle: a host write or fetch only without
-      t_req. *)
+      t_req.
+   (* r4-t1-host (F3, yield): *)
+   Under the chip's contract (assumed: a cycle with no thread request
+   and no host pop at least once in 8: the image's free slot entry, or
+   with yield the image builder's free cycle, barrel_image.ml
+   [free_cycle]; host writes at least 9 cycles apart, Bhost's byte
+   timing):
+   9.  A pending write goes within 8 cycles (its 8th pending cycle at the
+       latest), and no host write replaces a pending one.
+   10. The host's read hits once want and its word have held
+       Data1p.read_bound (10) cycles (this one too) with no write
+       pending or made (a fetch in a free cycle, at most 8 after the
+       last one, the fill 2; 9 fails). Bhost.host_gap is read_bound - 2.
+   (* /r4-t1-host *) *)
 open! Base
 open Hardcaml
 open Signal
@@ -127,5 +140,35 @@ let create (i : _ I.t) : _ O.t =
      arbiter's latched write is the ghosts' *)
   let h = (o.qf ==> (~:(o.qv) &: (dout ==: at o.qa))) &: (o.qf ==: fetched) in
   let h2 = (o.wp ==: g_push) &: (o.wa ==: g_addr) &: (o.wd ==: g_data) in
-  { ok = p1 &: p2 &: p3 &: p4 &: p5 &: p6 &: h &: h2; legal }
+  (* r4-t1-host (F3, yield): 9 and 10. [b9]: busy cycles in a row before
+     this one; [w9]: cycles since the last host write (saturating);
+     [pw]: this pending write's cycle count (1 in the cycle after h_wr);
+     [m9]: cycles in a row before this one with want, ra unchanged, no
+     write pending or made *)
+  let busy9 = i.t_req |: i.h_pop in
+  let sat9 w n x = mux2 (x ==:. n) x (x +:. 1) |> fun y -> uresize y w in
+  let b9 = wire 4
+  and w9 = wire 5
+  and pw = wire 4
+  and m9 = wire 5 in
+  b9 <== r (mux2 busy9 (sat9 4 15 b9) (zero 4));
+  w9 <== r (mux2 i.h_wr (zero 5) (sat9 5 31 w9));
+  let seen9 = wire 1 in
+  seen9 <== r (seen9 |: i.h_wr);
+  pw <== r (mux2 i.h_wr (of_int ~width:4 1) (mux2 (o.pend &: ~:(o.service)) (sat9 4 15 pw) (zero 4)));
+  let steady9 = i.want &: (i.ra ==: r i.ra) &: ~:(i.h_wr) &: ~:(o.pend) in
+  m9 <== r (mux2 steady9 (sat9 5 31 m9) (zero 5));
+  let legal9 = (busy9 ==> (b9 <:. 7)) &: ((i.h_wr &: seen9) ==> (w9 >=:. 8)) in
+  let p9 = (o.pend ==> ((pw >=:. 1) &: (pw <=:. 8))) &: (i.h_wr ==> (~:(o.pend) |: o.service)) in
+  let p10 = (steady9 &: (m9 >=:. Data1p.read_bound - 1)) ==> o.hit in
+  (* helpers: a pending write's count is at most the busy run plus one, and
+     the write is that recent *)
+  let h9 = (o.pend ==> ((uresize pw 5 <=: uresize b9 5 +:. 1) &: (uresize pw 5 ==: w9 +:. 1))) &: (o.pend ==> seen9) in
+  List.iter
+    [ b9, "g9_b"; w9, "g9_w"; pw, "g9_pw"; m9, "g9_m"; p9, "check_p9"; p10, "check_p10"; h9, "check_h9" ]
+    ~f:(fun (x, n) -> ignore (x -- n : Signal.t));
+  let legal = legal &: legal9 in
+  let ok9 = p9 &: p10 &: h9 in
+  (* /r4-t1-host *)
+  { ok = p1 &: p2 &: p3 &: p4 &: p5 &: p6 &: h &: h2 &: ok9; legal }
 ;;
