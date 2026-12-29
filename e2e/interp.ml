@@ -128,6 +128,9 @@ let image (prog : Ir.program) =
               Out_channel.with_open_text (Filename.concat dir (prog.prog_name ^ ".dis")) (fun oc ->
                   Array.iteri (fun k w -> Printf.fprintf oc "%4d %08x %s\n" k w (try Js_asic.Bisa.show (Js_asic.Bisa.decode_a w) with _ -> "?")) b.image.prog)
           | None -> ());
+          (* the image's timing gaps (what it runs late), in the test's log:
+             the first cause of a timing FAIL is often here *)
+          if b.image.gaps <> [] then Printf.printf "  image gaps (%s): %s\n" prog.prog_name (String.concat "; " b.image.gaps);
           if b.problems = [] then Ok b.image else Error ("image: " ^ String.concat "; " b.problems)
         with e -> Error ("compile: " ^ Printexc.to_string e)
       in
