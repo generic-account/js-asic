@@ -359,7 +359,7 @@ let issue_gap k =
   (w + g - 1) / g * g
 
 let pipe = 4
-let accept = 2
+let accept = Chip_pkg.Pkg.port_accept (* the port's start delay: hw/pkg/pkg.ml, proved by tport_props *)
 
 (* The timing guards (hw/src/barrel.ml, tport.ml section 2; council-1
    H3-H5):
