@@ -461,9 +461,12 @@ E. **Compiler** (round 4; barrel_lower crc_feed under `chars`),
    8N2 (param#309 = 1): the DSL (and Modbus over serial line 6.2.2)
    sends CRC 0x3580 (80 35 on the wire); the ISA sends 0x2383 (83 23).
    Replaying the ops through Bisa_sem: one CRC op per byte gives 0x3580;
-   two give 0xC1C4, BREV'd 0x2383. No e2e test covers modbus. Fix: feed
-   each character's data once (the chars path and the field path both
-   call crc_feed), and check the BREV against Bisa_sem's reflected state.
+   two give 0xC1C4, BREV'd 0x2383. No e2e test covers modbus. Two
+   faults: the BREV (the r4-usbfs fix 7b9ca6d removes it: with it TV
+   still refutes, request 00 B5: the ISA sends CRC 0x03B7, two feeds,
+   the DSL 0x07C0, one) and the double feed, still open. Fix: feed each
+   character's data once (the chars path and the field path both call
+   crc_feed).
 F. **Compiler, likely** (round 4), ethernet/eth_rx: the ~until stream
    (`stream rx_bytes ~until:carrier_lost`) is lowered 2 bytes a pass (`IN
    r3, p15, 16; PUSH2`; the WAIT on rxv / carrier_lost per 16 bits). The
