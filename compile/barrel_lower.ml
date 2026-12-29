@@ -4455,6 +4455,25 @@ let line_mode (l : line) =
 (* the chip's port classes (bchip.ml): co on driving classes; the table and hs on uio and lead *)
 let port_feat p = Js_asic.Bchip.pin_feat p (* p: the pin (with the pin mux, any port's features: Barrel_image allocates) *)
 
+(* ---- F2 line ---- *)
+(* The pins that may use the port's line features (tport.ml section 9):
+   None every pin. With the pin mux only some ports have them (port 1 in
+   the mux packages), so a program with more line-coded lines than those
+   ports gives them to its first ones (Barrel.compile_program,
+   [line_candidates]); the others keep the software path, and the image
+   builder can place every pin. *)
+let line_pins : int list option ref = ref None
+
+let lfeat p =
+  let f = port_feat p in
+  if (match !line_pins with None -> true | Some l -> List.mem p l) then f else { f with stuff = false; nrzi = false; lend = false; pair = false }
+
+(* the ports that have a line feature *)
+let line_ports () =
+  List.length
+    (List.filter (fun k -> let f = Js_asic.Bchip.port_feat k in f.stuff || f.nrzi || f.lend || f.pair) (List.init Js_asic.Bchip.ports Fun.id))
+(* ---- end F2 ---- *)
+
 (* r4-h3e2: a line whose receives may run on its tx port (transfer's
    rx_tx): our clock by clock-out from the tx pin's port, the rx pin's port
    without clock-out; its sends read rx through a net (rnet) too, so both
@@ -5350,7 +5369,7 @@ let lend_net st (u : expr) =
 type uline = { u_stuff : int option; u_lend : (expr * int) option; u_hs : bool }
 
 let uniform st (line : line) port =
-  let ft = port_feat port in
+  let ft = lfeat port in
   let uses = line_uses st line in
   let nrzi = line.coding = Nrzi && ft.nrzi in
   let stuffs = List.map (fun (_, _, its) -> stuff_reg its) uses in
@@ -5370,7 +5389,7 @@ let uniform st (line : line) port =
   if uses = [] || u_stuff = None then None else Some { u_stuff; u_lend; u_hs }
 
 let line_feats st (line : line) ~recv ~continuing its port =
-  let ft = port_feat port in
+  let ft = lfeat port in
   let period = match line.timing with Period _ -> true | _ -> false in
   let one = period && lanes line = 1 in
   let nrzi = one && line.coding = Nrzi && ft.nrzi in
@@ -5380,7 +5399,10 @@ let line_feats st (line : line) ~recv ~continuing its port =
   let lend =
     match un with
     | Some u -> u.u_lend
-    | None -> if not (recv && one && ft.lend) then None else Option.bind (find_until its) (fun u -> Option.map (fun k -> (u, k)) (lend_net st u))
+    (* F2: lend only on a line-coded transfer (nrzi or the port's
+       stuffing): elsewhere a ~until stays the software end it was (its
+       net would be one more condition entry: ethernet's rx) *)
+    | None -> if not (recv && one && ft.lend && (nrzi || stuff <> None)) then None else Option.bind (find_until its) (fun u -> Option.map (fun k -> (u, k)) (lend_net st u))
   in
   (* the stream this transfer's lend ends: its own ~until only *)
   let l_lend = match (lend, find_until its) with Some (u, _), Some u' when recv && (u == u' || (try u = u' with Invalid_argument _ -> false)) -> Some u' | _ -> None in
@@ -5402,6 +5424,23 @@ let line_feats st (line : line) ~recv ~continuing its port =
     l_eop = (match lend with Some (u, _) when recv -> Some u | _ -> None);
   }
 (* /r4-usbfs *)
+
+(* ---- F2 line ---- *)
+(* An instance's pins (chip pin numbers, [phys_index]) of the lines that
+   could take a line feature: one-lane period lines with NRZI coding or a
+   stuffed region in a transfer (Barrel.compile_program's [line_pins]) *)
+let line_candidates (inst : instance) =
+  let acc = ref [] in
+  let pin_of (p : pin) = List.find_map (fun ((q : pin), ph) -> if q.pin_id = p.pin_id then Some (phys_index ph) else None) inst.pins in
+  let rec stuffed (its : node list) = List.exists (fun n -> (match n with Stuffed _ -> true | _ -> false) || List.exists stuffed (T.arms n)) its in
+  let add (l : line) its =
+    let period = match l.timing with Period _ -> true | _ -> false in
+    if period && lanes l = 1 && (l.coding = Nrzi || stuffed its) then
+      List.iter (fun p -> match Option.bind p pin_of with Some k when k >= 0 && not (List.mem k !acc) -> acc := !acc @ [ k ] | _ -> ()) [ l.tx; l.rx ]
+  in
+  T.process_nodes inst.process (function Send (l, its) | Receive (l, _, its) -> add l its | _ -> ());
+  !acc
+(* ---- end F2 ---- *)
 
 (* Shared clocks: the process's clock-out data ports by clock pin; each
    port's peers are the others on its pin (jtag: tap and scan; qspi: spi
@@ -6280,7 +6319,7 @@ let pair_of_copy st (q : pin) =
   | Some c when c.inverted -> (
       let sp = phys_index c.from in
       match List.find_opt (fun (_, ph) -> ph = c.from) st.inst.pins with
-      | Some (p, _) when sp >= 0 && (port_feat sp).pair -> Some (p, sp)
+      | Some (p, _) when sp >= 0 && (lfeat sp).pair -> Some (p, sp)
       | _ -> None)
   | _ -> None
 
@@ -6289,7 +6328,7 @@ let pair_src st (p : pin) =
   match phys_of st p with
   | Some ph ->
       let sp = phys_index ph in
-      if sp >= 0 && (port_feat sp).pair && List.exists (fun (c : copy) -> c.from = ph && c.inverted) !copies then Some sp else None
+      if sp >= 0 && (lfeat sp).pair && List.exists (fun (c : copy) -> c.from = ph && c.inverted) !copies then Some sp else None
   | None -> None
 
 (* the pair pin (and its port) of a drive of it or of its copy *)

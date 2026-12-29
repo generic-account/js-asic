@@ -1301,9 +1301,12 @@ let%expect_test "odr: pin_oe a flop, equal cycle by cycle to the combinational o
   done;
   let n = h0.now in
   let diff = List.count (List.range 1 n) ~f:(fun t -> not (Poly.equal (B.ours_oe h0 t) (Bodr.ours_oe h1 t) && B.ours_o h0 t = Bodr.ours_o h1 t)) in
-  (* the hazard cases: drv 0 -> 1 with lvl 0 -> 1 in one edge, od on *)
+  (* how often oe moved (the traffic exercised it) *)
   let oe_ch = List.count (List.range 2 n) ~f:(fun t -> B.ours_oe h0 t <> B.ours_oe h0 (t - 1)) in
   Stdio.printf "%d cycles, %d oe changes, %d cycles differ\n" n oe_ch diff;
-  [%expect {| |}]
+  [%expect {|
+    pin_oe a register: odr true, without false
+    1078 cycles, 64 oe changes, 0 cycles differ
+    |}]
 ;;
 (* ---- end R6' ---- *)
