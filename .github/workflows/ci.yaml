@@ -1,5 +1,12 @@
 name: ci
-on: [push, workflow_dispatch]
+on:
+  # agent branches push often; run CI only on the integration branches
+  push:
+    branches: [main, dsl-v4]
+  workflow_dispatch:
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   ci:
     runs-on: ubuntu-26.04

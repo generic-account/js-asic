@@ -2,7 +2,11 @@ name: docs
 
 on:
   push:
+    branches: [main]
   workflow_dispatch:
+concurrency:
+  group: docs-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   docs:
