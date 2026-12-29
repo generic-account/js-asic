@@ -1114,11 +1114,20 @@ let () =
        (String.concat " " (Array.to_list (Array.map string_of_int ub.image.slot_table))) ub.slots_used need)
     (Array.for_all (fun t -> t >= 0) ub.image.slot_table && ub.slots_used = need);
   (* no spare slots for a thread with port items and a delay from an op's
-     issue (dshot's frame gap, ADDT now+: sized for its own count) *)
+     issue (dshot's frame gap, ADDT now+: sized for its own count). r4
+     (owner decision): the counts that also fit the work between transfers
+     (4 x 4) add up past the table, so each thread falls back to its
+     transfers' own count (4 x 1), late between transfers *)
   let db = Barrel_image.build ~board:"dshot" (image "dshot" []) ~copies:[] in
+  let dinsts = List.filter (fun (i : Barrel.inst) -> i.board = "dshot") insts in
+  let full = List.filter_map (fun (i : Barrel.inst) -> match i.slots_a with Some s -> Some s | None -> i.alone_a) dinsts in
   let dneed =
-    List.filter_map (fun (i : Barrel.inst) -> if i.board = "dshot" then (match i.slots_a with Some s -> Some s | None -> i.alone_a) else None) insts
+    if List.fold_left ( + ) 0 full <= Barrel_image.max_slots then full else List.filter_map (fun (i : Barrel.inst) -> i.alone_a) dinsts
   in
+  check
+    (Printf.sprintf "dshot: falls back to its transfers' own slot counts (%s)" (String.concat "," (List.map string_of_int full)))
+    (List.fold_left ( + ) 0 full > Barrel_image.max_slots
+    && List.exists (fun g -> contains g "late between transfers") db.image.gaps);
   let dgot = List.map (fun (t : Js_asic.Bhost.thread) -> t.t_slots) db.image.threads in
   check
     (Printf.sprintf "dshot: no spare slots (need %s, got %s)" (String.concat "," (List.map string_of_int dneed)) (String.concat "," (List.map string_of_int dgot)))
