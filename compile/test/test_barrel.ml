@@ -692,6 +692,42 @@ let () =
   r3_b2 () (* r3-b2 *);
   let insts = List.concat_map (fun (name, p) -> Barrel.compile_program name (Protodsl.Proto.ir p)) All_boards.all in
   check (Printf.sprintf "49 instances (%d)" (List.length insts)) (List.length insts = 49);
+  (* r4-tvfix bug N: a monitored / arbitration pulse bit's readback (RDP,
+     then CMP; BNZ, which the peephole folds to BNEI) compares the pin
+     with the bit sent (0 or 1), not with a register (it was src, the
+     word left after the bit's SHR) *)
+  (match List.find_opt (fun (i : Barrel.inst) -> i.board = "cec" && i.name = "cec_device") insts with
+  | Some { lowered = Some r; _ } ->
+      let module B = Js_asic.Bisa in
+      let rec rb = function
+        | B.Rdp { rd; _ } :: (B.Alu { ra; b = R _; _ } as o) :: rest when ra = rd -> `Reg o :: rb rest
+        | B.Rdp { rd; _ } :: B.Bi { ra; imm; _ } :: rest when ra = rd -> `Bit imm :: rb rest
+        | _ :: rest -> rb rest
+        | [] -> []
+      in
+      let bs = rb (Barrel_code.ops_of r.code) in
+      check
+        (Printf.sprintf "cec: the pulse readbacks compare with the bit sent (%s)"
+           (String.concat ", " (List.map (function `Reg o -> B.show o | `Bit i -> Printf.sprintf "#%d" i) bs)))
+        (List.mem (`Bit 0) bs && List.mem (`Bit 1) bs && not (List.exists (function `Reg _ -> true | `Bit _ -> false) bs))
+  | _ -> check "cec: cec_device lowered" false);
+  (* r4-tvfix bug O: a receive's by_receiver bits (CAN's ACK) are TX
+     items, which end the repeating RX item: the read after them (the ACK
+     delimiter) queues its own RX item (it was an IN with none: blocked) *)
+  List.iter
+    (fun (b, n) ->
+      match List.find_opt (fun (i : Barrel.inst) -> i.board = b && i.name = n) insts with
+      | Some { lowered = Some r; _ } ->
+          let module B = Js_asic.Bisa in
+          let rec bare = function
+            | B.Out { p; f = { tx = true; keep = false; seg = false; _ }; _ } :: B.In { p = p'; _ } :: rest when p = p' -> 1 + bare rest
+            | _ :: rest -> bare rest
+            | [] -> 0
+          in
+          let k = bare (Barrel_code.ops_of r.code) in
+          check (Printf.sprintf "%s/%s: no IN right after a TX item with no RX item between (%d)" b n k) (k = 0)
+      | _ -> check (Printf.sprintf "%s/%s lowered" b n) false)
+    [ ("probe_and_can", "can_node"); ("can_fd", "can_fd_node") ];
   (* no send that may follow a transfer on its port starts on a delay
      (an AT on a busy port is late); the uart receiver's receive armed *)
   List.iter
@@ -1190,6 +1226,20 @@ let () =
       check (Printf.sprintf "%s: %d release segments before an RX item, >= 8 and adjacent (bad at %s)" bd !n (String.concat "," (List.map string_of_int !bad))) (!n > 0 && !bad = []))
     [ "dshot_bidir"; "can_fd" ];
   (* r3-de: i2c's open-drain SCL: its high phase t_high + 3 (72 + 3) *)
+  (* r4-tvfix (TV bug K): dali's monitor, [stream heard ~until ~count:size]
+     with a 2-bit size: the count saturates at 3 and the words past it are
+     read, not pushed (proto.mli stream): a BEQI on the count's top (3)
+     right before the INC, and an 8-bit IN for the dropped words *)
+  (let mon = List.find (fun (i : Barrel.inst) -> i.name = "monitor") (Barrel.compile_program "dali" (Protodsl.Proto.ir (List.assoc "dali" All_boards.all))) in
+   let ops = match mon.lowered with Some r -> Array.of_list (Barrel_code.ops_of r.code) | None -> [||] in
+   let guarded = ref 0 and bare = ref 0 in
+   Array.iteri
+     (fun i o ->
+       match o with
+       | B.Inc _ -> (match if i > 0 then Some ops.(i - 1) else None with Some (B.Bi { kind = Beq; imm = 3; _ }) when Array.exists (function B.In { n = N 8; _ } -> true | _ -> false) ops -> incr guarded | _ -> incr bare)
+       | _ -> ())
+     ops;
+   check (Printf.sprintf "dali monitor: the stream's INC behind the saturated count's test (%d guarded, %d not)" !guarded !bare) (!guarded = 1 && !bare = 0));
   check "i2c_pair: SCL high 75" (List.exists (function B.Pcfg { reg = 2; b = I 75; _ } -> true | _ -> false) (image_ops "i2c_pair"));
   (* the condition unit: ethernet's entries, the held ones in 0-3:
      carrier_lost (rd unchanged for 12 samples: one held entry over a =

@@ -315,6 +315,31 @@ let dali_collision () =
       | [] -> check "a frame after the break" false)
   | None -> check "a break" false)
 
+(* A frame longer than the monitor's 2-bit [size] can count (proto.mli
+   stream ~count: words past what the count can count are read, not
+   pushed; the count stays at its top): another controller's 32-bit
+   frame (start + 0x0190A53C, bi-phase at Te), the monitor alone. Bytes
+   01 90 A5 pushed, size 3; the 4th byte read and dropped. r4-tvfix, TV
+   bug K (the barrel pushed every byte and counted in 16 bits: size 0).
+   e2e: FAILs before the count matters (a port overrun at the first data
+   bits: the software 1-bit hunt's repeating RX word, then the stream's
+   8-bit item behind it; docs/verification.md K); it needs 1.75M cycles
+   (e2e/interp.ml long_tests) once that is fixed. *)
+let dali_long () =
+  print_endline "dali: the monitor hears a 4-byte frame: 3 bytes, size 3 (its 2-bit count saturated)";
+  (* the monitor alone: the controller does not compile for the barrel *)
+  let bn = bench [ program "dali_monitor" Proto.[ place Dali.monitor [ Dali.dali_rx => ui 0 ] ] ] [ ("bus", [ (0, ui 0) ]) ] in
+  let te = 25000 and t0 = 1000 in
+  let halves = Array.of_list (List.concat_map (fun b -> [ not b; b ]) (true :: bits_msb 32 0x0190A53C)) in
+  drive bn "bus" (fun now ->
+      let k = (now - t0) / te in
+      pull_low (now >= t0 && k < Array.length halves && not halves.(k)));
+  let c = chip bn 0 in
+  I.start c "monitor" "listen";
+  run_fast bn (t0 + (Array.length halves * te) + 100_000);
+  check_eq "monitor: bytes (the 4th not pushed)" show_hexes [ 0x01; 0x90; 0xA5 ] (drain c "monitor" "heard");
+  check_eq "monitor: size 3 (saturated)" show_ints [ 3 ] (drain c "monitor" "heard_sizes")
+
 (* ---------------- NEC IR ---------------- *)
 
 (* NEC (uPD6121): carrier 38 kHz, 1/3 duty; a 9 ms leader mark, a 4.5 ms
@@ -633,5 +658,5 @@ let ps2_inhibit () =
   check "the resend starts >= 50 us after the inhibit ends" (match after with (f, _) :: _ -> f >= 28_000 + 3000 | [] -> false)
 
 let tests =
-  [ ("cec", cec); ("dali", dali); ("dali_collision", dali_collision); ("ir_nec", ir_nec); ("ir_nec_bad_inverse", ir_nec_bad_inverse);
+  [ ("cec", cec); ("dali", dali); ("dali_collision", dali_collision); ("dali_long", dali_long); ("ir_nec", ir_nec); ("ir_nec_bad_inverse", ir_nec_bad_inverse);
     ("ps2", ps2); ("ps2_bad_parity", ps2_bad_parity); ("ps2_inhibit", ps2_inhibit) ]

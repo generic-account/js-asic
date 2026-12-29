@@ -22,6 +22,8 @@ type t = {
   states : ((int * int * int) * int) list; (* (transaction, machine, state), addr *)
   handlers : ((int * int * int) * int) list; (* (transaction, machine, on index), addr *)
   loops : ((int * int) * (int * bool)) list; (* (transaction, node pre-order index), (addr, tested) *)
+  bitruns : ((int * int) * (int * int)) list; (* (transaction, first branch's index), (len, step) *)
+  shunts : (int * (int * int * int * int)) list; (* a software hunt's loop: top -> found, port, width, wire pattern *)
   late : int list; (* INs of the receive split *)
   prerun : (int * (int list * int)) list; (* entry addr -> the pre-run's indexes, the segment's length *)
 }
@@ -29,7 +31,7 @@ type t = {
 let read file =
   let ic = open_in file in
   let words = ref [] and entries = ref [] and homes = ref [] and persist = ref 0 and ports = ref [] and chans = ref [] and pins = ref [] and conds = ref [] and flags = ref [] and tables = ref [] and prerun = ref [] and segs = ref []
-  and polys = ref [] and ticks = ref [] and states = ref [] and handlers = ref [] and loops = ref [] and late = ref [] and who = ref ("", "", "") in
+  and polys = ref [] and ticks = ref [] and states = ref [] and handlers = ref [] and loops = ref [] and bitruns = ref [] and shunts = ref [] and late = ref [] and who = ref ("", "", "") in
   (try
      while true do
        let l = input_line ic in
@@ -57,6 +59,8 @@ let read file =
        | [ "state"; t; m; s; a ] -> states := ((int_of_string t, int_of_string m, int_of_string s), int_of_string a) :: !states
        | [ "handler"; t; m; i; a ] -> handlers := ((int_of_string t, int_of_string m, int_of_string i), int_of_string a) :: !handlers
        | [ "loop"; t; k; a; tst ] -> loops := ((int_of_string t, int_of_string k), (int_of_string a, tst = "1")) :: !loops
+       | [ "bitrun"; t; k; n; st ] -> bitruns := ((int_of_string t, int_of_string k), (int_of_string n, int_of_string st)) :: !bitruns
+       | [ "shunt"; a; b; p; w; x ] -> shunts := (int_of_string a, (int_of_string b, int_of_string p, int_of_string w, int_of_string x)) :: !shunts
        | [ "late"; a ] -> late := int_of_string a :: !late
        | _ -> ()
      done
@@ -66,5 +70,5 @@ let read file =
   let ops = Array.of_list (List.map (fun (_, w) -> B.decode_a w) words) in
   let b, i, p = !who in
   { board = b; instance = i; process = p; ops; entries = List.rev !entries; homes = List.rev !homes; persist = !persist; ports = List.rev !ports; ticks = List.rev !ticks; chans = List.rev !chans;
-    pins = List.rev !pins; conds = List.rev !conds; flags = List.rev !flags; tables = List.rev !tables; polys = List.rev !polys; states = List.rev !states; handlers = List.rev !handlers; loops = List.rev !loops; late = !late;
+    pins = List.rev !pins; conds = List.rev !conds; flags = List.rev !flags; tables = List.rev !tables; polys = List.rev !polys; states = List.rev !states; handlers = List.rev !handlers; loops = List.rev !loops; bitruns = List.rev !bitruns; shunts = !shunts; late = !late;
     prerun = List.map (fun (a, ix) -> (a, (ix, Option.value ~default:0 (List.assoc_opt a !segs)))) !prerun }

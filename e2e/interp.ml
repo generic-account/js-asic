@@ -91,8 +91,8 @@ let long_tests = [ ("wiegand_good", 3_420_000); ("wiegand_errors", 3_420_000); (
    k: the RTL's measured spread with every switch on (the op issue: up
    to 8 cycles an op at 1 slot, and the threads' slot offsets there), the
    switch's error past it (t_lower.ml); 4 by default. *)
-let strict_ks = [ ("flag_holds", 10); ("flag_drive_release", 20); ("flag_hoist", 10); ("flag_rest_after_send", 20) ]
-let strict test = String.length test > 5 && String.sub test 0 5 = "flag_"
+let strict_ks = [ ("flag_holds", 10); ("flag_drive_release", 20); ("flag_hoist", 10); ("flag_rest_after_send", 20); ("mdio_absent", 2) (* r4-tvfix bug L: the TA bit's last half (9 of 12 before); its start within 4 *) ]
+let strict test = (String.length test > 5 && String.sub test 0 5 = "flag_") || List.mem_assoc test strict_ks
 
 let strict_k test =
   match Sys.getenv_opt "E2E_STRICT" with Some s -> int_of_string s | None -> Option.value (List.assoc_opt test strict_ks) ~default:4
@@ -101,7 +101,7 @@ let tolerances test prog =
   let tol = Trace.tolerances prog in
   if strict test then (
     let k = strict_k test in
-    fun _ -> { Trace.edge = k; gap = max_int; start = k })
+    fun _ -> { Trace.edge = k; gap = max_int; start = max k 4 })
   else tol
 
 let max_cycles test =

@@ -154,6 +154,24 @@ let mdio () =
   check_eq "poll: timeout after 1 + 2 reads" show_status (I.Failed 1) (I.status c m);
   check_eq "poll: reads" show_int 3 !bmsr_reads
 
+(* r4-tvfix (bug L, docs/verification.md): a read with no PHY fails at
+   the TA bit's end: MDC's last high half is a full 12 cycles (the barrel
+   aborted at the TA read, cutting it to 8), and no data bit is clocked *)
+let mdio_absent () =
+  print_endline "mdio_absent: a read with no PHY (TA high) fails at the TA bit's end";
+  let bn = bench [ Proto.ir Mdio.mdio_board ] [ ("mdc", [ (0, uo 0) ]); ("mdio", [ (0, uio 0) ]) ] in
+  let c = chip bn 0 and m = "mdio_controller" in
+  List.iter (fun (n, w, v) -> I.write c m n (bits w v)) [ ("phy", 5, 7); ("register", 5, 1); ("no_preamble", 1, 1) ];
+  I.start c m "read";
+  step bn;
+  let t0 = bn.now in
+  sim bn ~until:(fun () -> not (busy c m)) (fun () -> ());
+  sim_for bn 200 (fun () -> ());
+  check_eq "absent PHY: No_response" show_status (I.Failed 0) (I.status c m);
+  let mdc = edges_from bn "mdc" t0 in
+  check_eq "16 MDC rises (ST OP PHYAD REGAD TA)" show_int 16 (List.length (rises mdc));
+  check_eq "MDC half periods (12 cycles), the last one too" show_ints [ 12 ] (uniq (diffs (List.map fst mdc)))
+
 (* ---------------- JTAG (IEEE 1149.1) ---------------- *)
 
 type tap =
@@ -729,5 +747,5 @@ let i2s_master () =
   check_eq "WS: 32 bits each (1280 cycles)" show_ints [ 1280 ] (uniq (diffs (List.map fst ws)))
 
 let tests =
-  [ ("mdio", mdio); ("jtag", jtag); ("jtag_stuck", jtag_stuck); ("hdlc", hdlc); ("ssi", ssi); ("biss", biss);
+  [ ("mdio", mdio); ("mdio_absent", mdio_absent); ("jtag", jtag); ("jtag_stuck", jtag_stuck); ("hdlc", hdlc); ("ssi", ssi); ("biss", biss);
     ("biss_race", biss_race); ("i2s_slave", i2s_slave); ("i2s_master", i2s_master) ]

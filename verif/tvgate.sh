@@ -7,7 +7,13 @@
 # and not in TV_XFAIL; STUB (unmodelled paths, bounded paths), TIMEOUT and MEMORY
 # (killed, rc 137)
 # are reported, not failing: they are coverage gaps, not counterexamples.
+# Budgets (verif/tv): the explorations stop at JS_TV_DEADLINE seconds
+# (default 70% of TIMEOUT_S, the obligations 15% after it, so a slow instance still gives a verdict,
+# its unexplored paths reported as bounded) and at JS_TV_MAX_HEAP_MB
+# (default: 80% of the memory over JOBS).
 TV=$1; DIR=$2; TO=${3:-600}; JOBS=${4:-$(nproc)}
+export JS_TV_DEADLINE=${JS_TV_DEADLINE:-$((TO * 7 / 10))}
+export JS_TV_MAX_HEAP_MB=${JS_TV_MAX_HEAP_MB:-$(awk -v j="$JOBS" '/MemTotal/ {print int($2 / 1024 * 0.8 / j)}' /proc/meminfo)}
 export TV TO DIR
 out=$(ls "$DIR"/*.cert | xargs -P "$JOBS" -I{} sh -c '
   f={}; b=$(basename "$f" .cert); t0=$(date +%s.%N)

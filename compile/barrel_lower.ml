@@ -1825,6 +1825,10 @@ and jump_true st (c : expr) l =
 
 (* ---------------- Timing helpers ---------------- *)
 
+(* r4-tvfix: the ~else_ labels a branch between an IN and a word
+   hoisted ahead of it jumps to (hoist_after_in), per lowering *)
+let ahead_aborts : (st * int) list ref = ref []
+
 let rec event_ev st kind bits =
   flush_pack st;
   let kind = match (kind, st.acc) with Ev_out, B.Out { f = { keep = true; seg = false; _ }; _ } :: _ when bits > 0 -> Ev_cap | _ -> kind in
@@ -1889,6 +1893,7 @@ and hoist_after_in st x _kind _bits =
           else (
             match strip (out :: between) st.c.rev with
             | Some r ->
+                List.iter (fun (o : B.op) -> match o with B { target; _ } | Bi { target; _ } -> ahead_aborts := (st, target) :: !ahead_aborts | _ -> ()) between;
                 st.c.rev <- List.map (fun o -> C.Op o) between @ [ C.Op out ] @ r;
                 x.x_trace <- Ev { kind = _kind; bits = _bits; pre = [ out ] } :: x.x_trace;
                 st.acc <- between;
@@ -3549,6 +3554,14 @@ let wake_next : int option ref = ref None
    before it (false) *)
 let on_loop : (st -> int -> node -> bool -> unit) ref = ref (fun _ _ _ _ -> ())
 
+(* a bit loop's run (items' bit_loop): its first branch, the run's
+   length and bit step *)
+let on_bitrun : (st -> node -> int -> int -> unit) ref = ref (fun _ _ _ _ -> ())
+
+(* a software hunt's loop (hunt, no ~within, NRZ, no clock): its top and
+   found labels, port, pattern width and wire-order pattern *)
+let on_shunt : (st -> int -> int -> int -> int -> int -> unit) ref = ref (fun _ _ _ _ _ _ -> ())
+
 let rec has_reads (l : node list) =
   List.exists
     (function
@@ -3673,7 +3686,7 @@ let rec items st fr ~sending (l : node list) =
             let up = run 1 1 rest and down = run 1 (-1) rest in
             let len, step = if up >= down then (up, 1) else (down, -1) in
             if len >= 4 then (
-              bit_loop st fr ~sending v j0 step len a b;
+              bit_loop st fr ~sending ~head:n v j0 step len a b;
               go (List.filteri (fun i _ -> i >= len) l))
             else (
               item st fr ~sending n;
@@ -3685,7 +3698,7 @@ let rec items st fr ~sending (l : node list) =
   go l;
   reads_follow := outer_follow (* r4-skip *)
 
-and bit_loop st fr ~sending v j0 step len a b =
+and bit_loop st fr ~sending ~head v j0 step len a b =
   flush_pending st fr;
   flush_skip st fr;
   let vv = eval st v in
@@ -3699,6 +3712,8 @@ and bit_loop st fr ~sending v j0 step len a b =
   emit st (Ldi { rd = c; imm = len });
   let top = label st in
   place st top;
+  !on_loop st top head true;
+  !on_bitrun st head len step;
   if st.acc <> [] then event_ev st Ev_out 0;
   let shift : B.alu = if up then SHR else SHL in
   loop_trace st (Some len) (fun () ->
@@ -3778,6 +3793,14 @@ and else_label ?cont ?(keep = false) st fr (steps : node list) =
              transfers the ~else_s leave, timed from their ends as on the
              ok path; JS_BARREL_ELSE_JUNCTION=0 restores the cut *)
           if !use_else_junction then st.pend <- [ (Jl l, []) ] (* r4-fuzzfix *);
+          (* r4-tvfix (bug L): a word queued ahead of the tests that
+             branch here (hoist_after_in) is behind the tested bit: wait
+             until it is current (txr: the tested bit is through, as the
+             DSL fails at its end), then stop it in its first phase. An
+             abort right at the IN's result cut the bit short (mdio: MDC
+             high 8 cycles of 12) *)
+          if (not keep) && List.exists (fun (s, l') -> s == st && l' = l) !ahead_aborts then
+            emit st (Wait { src0 = B.src_port fr.port 0; src1 = B.src_none; target = 0 });
           if not keep then emit st (Pabort { p = fr.port });
           !steps_ref st steps;
           (* r3-b2: then the steps after the receive, unless it jumped *)
@@ -4557,7 +4580,12 @@ and item1 st fr ~sending (n : node) =
             lx_ack_end := true
         | None ->
         (* /lx-data *)
-        items st fr ~sending:true l)
+        items st fr ~sending:true l;
+        (* r4-tvfix (TV bug O): the bits we sent were TX items, which end
+           the repeating RX item (tport: a queued item takes over from a
+           rep word): the next read queues its own (can's ACK delimiter
+           after the ACK) *)
+        fr.rxn <- None)
       else (
         fr.oe <- false;
         (* release and read: OUT noe cap, then IN *)
@@ -4919,7 +4947,11 @@ and stream st fr ~sending (s : node) =
       (* only on a packed channel: every stream over it a known even count
          (Barrel_model.unpaired_channels; a pair pass of a one-word stream
          would take two host words and send 16 bits) *)
-      let pair = Protodsl.Barrel_model.pairable st.unpaired ch into && fr.soft = None && fr.chars = None && (fr.lsb || lanes fr.line > 1) in
+      (* r4-tvfix (TV bug K): a [~count] var under 16 bits saturates at
+         its top, and the words past it are read but not pushed (proto.mli
+         stream); not paired then (the count is of words) *)
+      let sat_top = match count with Some x when x.width < 16 -> Some ((1 lsl x.width) - 1) | _ -> None in
+      let pair = Protodsl.Barrel_model.pairable st.unpaired ch into && fr.soft = None && fr.chars = None && (fr.lsb || lanes fr.line > 1) && sat_top = None in
       let el = match else_ with Some steps -> Some (else_label st fr steps) | None -> None in
       let iters, cnt =
         match words with
@@ -4931,6 +4963,18 @@ and stream st fr ~sending (s : node) =
         | None -> (None, None)
       in
       let counter = match count with Some _ -> Some (let r = alloc st in emit st (Ldi { rd = r; imm = 0 }); r) | None -> None in
+      (* to [full] when the count is at its top (saturated) *)
+      let if_full full =
+        match (sat_top, counter) with
+        | Some top, Some c when top <= 255 -> emit st (Bi { kind = Beq; ra = c; imm = top; target = full })
+        | Some top, Some c ->
+            let t = alloc st in
+            emit st (Ldi { rd = t; imm = top });
+            alu st CMP 0 c (R t);
+            release st t;
+            emit st (B { cc = Z; target = full })
+        | _ -> ()
+      in
       let usrc = match until with Some u -> event st u | None -> B.src_none in
       let unit_bits = if pair then 2 * w else w in
       let iters = match iters with Some n when pair -> Some (n / 2) | i -> i in
@@ -4958,9 +5002,20 @@ and stream st fr ~sending (s : node) =
           (* r3-b1: our clock's word (as port_in) *)
           clock_item st fr (N unit_bits);
           (* /r3-b1 *)
+          let full, next = if sat_top <> None then (label st, label st) else (0, 0) in
+          if_full full;
           emit st (Inc { ch = dst; p = fr.port; n = unit_bits; al = al fr });
           event_ev st Ev_in unit_bits;
-          match counter with Some c -> alu st ADD c c (I (if pair then 2 else 1)) | None -> ())
+          (match counter with Some c -> alu st ADD c c (I (if pair then 2 else 1)) | None -> ());
+          if sat_top <> None then (
+            emit st (Jmp { target = next });
+            (* saturated: the word read, not pushed *)
+            place st full;
+            let t = alloc st in
+            emit st (In { r = t; p = fr.port; n = N unit_bits; al = al fr });
+            event_ev st Ev_in unit_bits;
+            release st t;
+            place st next))
         else if sending && fr.oe then (
           let r = alloc st in
           emit st (Pop { rd = r; ch = ci; pair; nowait = true });
@@ -4996,10 +5051,13 @@ and stream st fr ~sending (s : node) =
           let got = List.map (fun k -> (k, get_word st fr (width k))) (if fr.lsb then ks else List.rev ks) in
           if until <> None && not fr.recv then emit st (B { cc = P; target = dn });
           List.iter (fun (k, r) -> crc_feed st fr r (width k)) got;
+          let full = if sat_top <> None then label st else 0 in
+          if_full full;
           List.iter (fun k -> emit st (Push { ch = dst; rd = List.assoc k got; pair })) ks;
           (match el with Some l -> emit st (B { cc = P; target = l }) | None -> ());
-          List.iter (fun (_, r) -> release st r) got;
-          match counter with Some c -> alu st ADD c c (I (if pair then 2 else 1)) | None -> ()
+          (match counter with Some c -> alu st ADD c c (I (if pair then 2 else 1)) | None -> ());
+          if sat_top <> None then place st full;
+          List.iter (fun (_, r) -> release st r) got
       in
       (match (iters, cnt) with
       | Some 1, None -> one_pass ()
@@ -5072,9 +5130,9 @@ let soft_pulses_tx ?src ?(check = None) st _fr ~(pin : pin) ~zero ~one =
   let key = key ^ string_of_int src ^ string_of_int tr ^ (match check with Some (l, _) -> Printf.sprintf " check%d" l | None -> "") ^ Printf.sprintf " u%d" u in
   (* readback (monitored, arbitration): the pin's level after the symbol is
      queued, compared with the bit sent (not at a defined time: open item) *)
-  let readback : B.op list =
+  let readback bit : B.op list =
     match check with
-    | Some (l, _) -> [ Rdp { rd = tr; p = pn }; Alu { f = CMP; rd = 0; ra = tr; b = R src; aux = 0 }; B { cc = NZ; target = l } ]
+    | Some (l, _) -> [ Rdp { rd = tr; p = pn }; Alu { f = CMP; rd = 0; ra = tr; b = I bit; aux = 0 }; B { cc = NZ; target = l } ]
     | None -> []
   in
   (* a segment item per segment: LDI its length, OUT seg (level, driven) *)
@@ -5083,7 +5141,8 @@ let soft_pulses_tx ?src ?(check = None) st _fr ~(pin : pin) ~zero ~one =
     if n > Rm.phase_max then issue st "a pulse segment over %d counts of its port's tick" Rm.phase_max;
     [ Ldi { rd = tr; imm = n land 0xFFF }; Out { p = pn; r = tr; n = N 1; f = { B.no_flags with seg = true; tx = lv <> Released; keep = lv = High }; msb = false } ]
   in
-  let sym l = List.concat_map seg l @ readback in
+  (* the bit sent is the symbol's (src is the word after its SHR) *)
+  let sym bit l = List.concat_map seg l @ readback bit in
   match List.find_opt (fun s -> s.s_key = key) st.softs with
   | Some s -> s
   | None ->
@@ -5098,10 +5157,10 @@ let soft_pulses_tx ?src ?(check = None) st _fr ~(pin : pin) ~zero ~one =
         place st top;
         alu st SHR src src (I 1);
         emit st (B { cc = NC; target = z });
-        List.iter (emit st) (sym one);
+        List.iter (emit st) (sym 1 one);
         emit st (Jmp { target = nx });
         place st z;
-        List.iter (emit st) (sym zero);
+        List.iter (emit st) (sym 0 zero);
         place st nx;
         emit st (Bi { kind = Bne; ra = src; imm = 1; target = top });
         emit st Ret;
@@ -5111,7 +5170,7 @@ let soft_pulses_tx ?src ?(check = None) st _fr ~(pin : pin) ~zero ~one =
       st.pending_subs <- st.pending_subs @ [ gen ];
       let worst = if List.length zero >= List.length one then zero else one in
       let bit : B.op list =
-        ((B.Alu { f = SHR; rd = src; ra = src; b = I 1; aux = 0 } :: B.B { cc = NC; target = 0 } :: sym worst) @ [ Jmp { target = 0 }; Bi { kind = Bne; ra = src; imm = 1; target = 0 } ])
+        ((B.Alu { f = SHR; rd = src; ra = src; b = I 1; aux = 0 } :: B.B { cc = NC; target = 0 } :: sym 0 worst) @ [ Jmp { target = 0 }; Bi { kind = Bne; ra = src; imm = 1; target = 0 } ])
       in
       let s = { s_key = key; s_label = l; s_regs = [ src; tr ]; s_bit = bit; s_flush = []; s_cnt = None; s_kind = Ev_drv } in
       st.softs <- s :: st.softs;
@@ -6098,6 +6157,7 @@ let hunt st fr (h : hunt) =
       | None -> emit st (Jmp { target = top }));
   (match el with Some l -> emit st (Jmp { target = l }) | None -> ());
   place st found;
+  if h.within = None && fr.nrzi = None && fr.cport = None then !on_shunt st top found fr.port w wire;
   fr.bitwise <- true (* r4-slots *);
   if fr.cport <> None then fr.ck_ahead <- 1;
   release st b;
@@ -6353,6 +6413,10 @@ let wait_send_end st ~port ~cport =
   match (st.last_line, st.last_port) with
   | Some (_, x0), Some p0 when (not x0.x_recv) && p0 <> port && Some p0 <> cport && not (match !send_waited with Some x -> x == x0 | None -> false) ->
       send_waited := Some x0;
+      (* r4-tvfix (bug M): a receive left running on p0 since (sd's
+         response, its repeating RX word) is never idle: stop it first
+         (bug A's class), else the PCFG blocks for ever *)
+      stop_rx st p0;
       emit st (Pcfg { p = p0; reg = 3; sub = Pm.x_wait; b = R 0 });
       Some p0
   | _ -> None
@@ -8448,6 +8512,7 @@ let candidates (inst : instance) =
 (* [chosen]: the var words promoted (to r7, r6, ...); default: the
    [promote] most used *)
 let lower ?chosen ?(promote = 0) (inst : instance) =
+  ahead_aborts := [] (* r4-tvfix: one lowering's *);
   let inst = { inst with process = Protodsl.Barrel_model.lx_preload inst.process } (* lx-clock: ~preload *) in
   (match Protodsl.Barrel_model.unlowered inst.process with
   | [] -> ()

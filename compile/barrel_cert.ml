@@ -31,7 +31,17 @@
                                           node (pre-order, Target.iter_node)
                                           of transaction t (a stream, a
                                           skip) start at addr; tested 1: past
-                                          the zero test of its count
+                                          the zero test of its count (a node
+                                          held twice: its j-th line is its
+                                          j-th pre-order place)
+     bitrun <t> <k> <len> <step>          the loop at node k is a run of len
+                                          branch items on bits j0, j0+step,
+                                          ... of one word (its first is
+                                          node k: Barrel_lower.bit_loop)
+     shunt <top> <found> <port> <w> <wire>
+                                          a software hunt's loop at top, on
+                                          to found when the last w bits read
+                                          are wire (newest at bit 0)
      late <addr>                          an IN of the receive split: it
                                           reads bits received before the
                                           OUTs just before it
@@ -62,10 +72,14 @@ type info = {
   ticks : (int * int) list; (* port, cycles a count *)
   machines : (Ir.node * (int * int) list * int list) list; (* node, state labels, handler labels *)
   loops : (int * Ir.node * bool) list; (* head label, item, tested *)
+  bitruns : (Ir.node * int * int) list; (* first branch, len, step *)
+  shunts : (int * int * int * int * int) list; (* top, found labels, port, width, wire pattern *)
 }
 
 let pending : (L.st * (Ir.node * (int * int) list * int list) list ref) list ref = ref []
 let pending_loops : (L.st * (int * Ir.node * bool) list ref) list ref = ref []
+let pending_runs : (L.st * (Ir.node * int * int) list ref) list ref = ref []
+let pending_shunts : (L.st * (int * int * int * int * int) list ref) list ref = ref []
 let infos : (C.ins list * info) list ref = ref []
 
 let () =
@@ -81,6 +95,18 @@ let () =
          match List.assq_opt st !pending_loops with
          | Some r -> r := (l, n, tested) :: !r
          | None -> pending_loops := (st, ref [ (l, n, tested) ]) :: !pending_loops);
+  (L.on_bitrun :=
+     fun st n len step ->
+       if !enabled then
+         match List.assq_opt st !pending_runs with
+         | Some r -> r := (n, len, step) :: !r
+         | None -> pending_runs := (st, ref [ (n, len, step) ]) :: !pending_runs);
+  (L.on_shunt :=
+     fun st top found port w wire ->
+       if !enabled then
+         match List.assq_opt st !pending_shunts with
+         | Some r -> r := (top, found, port, w, wire) :: !r
+         | None -> pending_shunts := (st, ref [ (top, found, port, w, wire) ]) :: !pending_shunts);
   L.on_lowered :=
     fun st r ->
       if !enabled then (
@@ -88,10 +114,14 @@ let () =
         pending := List.filter (fun (s, _) -> s != st) !pending;
         let loops = match List.assq_opt st !pending_loops with Some l -> List.rev !l | None -> [] in
         pending_loops := List.filter (fun (s, _) -> s != st) !pending_loops;
+        let bitruns = match List.assq_opt st !pending_runs with Some l -> List.rev !l | None -> [] in
+        pending_runs := List.filter (fun (s, _) -> s != st) !pending_runs;
+        let shunts = match List.assq_opt st !pending_shunts with Some l -> List.rev !l | None -> [] in
+        pending_shunts := List.filter (fun (s, _) -> s != st) !pending_shunts;
         let info =
           { homes = Hashtbl.fold (fun k h acc -> (k, h) :: acc) st.L.homes [] |> List.sort compare; ports = st.L.ports; chans = st.L.chans;
             pins = Hashtbl.fold (fun id n acc -> (id, n) :: acc) st.L.pins [] |> List.sort compare; conds = st.L.cn.es; flags = st.L.cn.flags; polys = st.L.polys;
-            ticks = List.map (fun (_, port) -> (port, L.port_tick st port)) st.L.ports |> List.sort_uniq compare; machines = ms; loops }
+            ticks = List.map (fun (_, port) -> (port, L.port_tick st port)) st.L.ports |> List.sort_uniq compare; machines = ms; loops; bitruns; shunts }
         in
         infos := (r.unopt, info) :: !infos)
 
@@ -186,8 +216,10 @@ let write ~dir (inst : Ir.instance) (i : Barrel.inst) =
                   seen := n :: !seen;
                   let k = match index_qk j n nodes with Some k -> Some k | None -> index_q n nodes in
                   match (k, addr l) with Some k, Some a -> p "loop %d %d %d %d\n" ti k a (if tested then 1 else 0) | _ -> ())
-                info.loops)
+                info.loops;
+              List.iter (fun (n, len, step) -> match index_q n nodes with Some k -> p "bitrun %d %d %d %d\n" ti k len step | None -> ()) info.bitruns)
             txs;
+          List.iter (fun (top, found, port, w, wire) -> match addr top with Some a -> p "shunt %d %d %d %d %d\n" a (Option.value ~default:(-1) (addr found)) port w wire | None -> ()) info.shunts;
           List.iter
             (fun a ->
               let seg, pre = Barrel_image.setup_segment la.a_ops a in
