@@ -10,11 +10,13 @@ let mem a = ((a * 37) + 11) land 0xFF
 
 type st = { mutable seen_cmd : int; mutable seen_am : int; mutable edges : int; mutable cmd : int; mutable am : int; mutable out : int option; mutable nib : int; mutable pre_sck : bool }
 
-let run () =
+(* [one]: the one-process board (qspi_dtr_core.ml): its own FIFO data
+   holds the bytes, no readers *)
+let run_with ?(one = false) prog () =
   print_endline "qspi dtr: controller + 2 readers vs behavioural flash";
   let bn =
-    bench [ Proto.ir Qspi_dtr.qspi_dtr_board ]
-      [ ("sck", [ (0, uio 5) ]); ("cs", [ (0, uio 0) ]); ("io0", [ (0, uio 1) ]); ("io1", [ (0, uio 2) ]); ("io2", [ (0, uio 3) ]); ("io3", [ (0, uio 4) ]) ]
+    bench [ Proto.ir prog ]
+      (List.map2 (fun n u -> (n, [ (0, uio u) ])) [ "sck"; "cs"; "io0"; "io1"; "io2"; "io3" ] (if one then [ 4; 5; 0; 1; 2; 3 ] else [ 5; 0; 1; 2; 3; 4 ]))
   in
   let c = chip bn 0 in
   let s = { seen_cmd = 0; seen_am = 0; edges = 0; cmd = 0; am = 0; out = None; nib = 0; pre_sck = false } in
@@ -51,20 +53,27 @@ let run () =
   I.write c "dtr_controller" "mode" (bits 8 0xFF);
   I.write c "dtr_controller" "dummy" (bits 8 dummy);
   I.write c "dtr_controller" "length" (bits 16 n);
-  I.write c "rise_reader" "words" (bits 16 (n / 2));
-  I.write c "fall_reader" "words" (bits 16 (n / 2));
-  I.start c "rise_reader" "read_rises";
-  I.start c "fall_reader" "read_falls";
+  if not one then (
+    I.write c "rise_reader" "words" (bits 16 (n / 2));
+    I.write c "fall_reader" "words" (bits 16 (n / 2));
+    I.start c "rise_reader" "read_rises";
+    I.start c "fall_reader" "read_falls");
   run bn 5;
   I.start c "dtr_controller" "fast_read_quad_dtr";
   run bn 4000;
   check_eq "command" show_hex 0xED s.seen_cmd;
   check_eq "address+mode" show_hex 0x012340FF s.seen_am;
   if Sys.getenv_opt "DBG" <> None then (List.iter (fun n -> print_endline (n ^ " " ^ show_edges (edges bn n))) [ "sck"; "io0"; "io1"; "io2"; "io3" ]);
-  let hi = drain c "rise_reader" "hi_nibbles" and lo = drain c "fall_reader" "lo_nibbles" in
-  if Sys.getenv_opt "DBG" <> None then (print_endline (show_hexes hi); print_endline (show_hexes lo));
-  (* host: interleave the two readers' nibbles *)
-  let bytes = List.concat (List.map2 (fun h l -> [ ((h lsr 4) lsl 4) lor (l lsr 4); ((h land 15) lsl 4) lor (l land 15) ]) hi lo) in
+  let bytes =
+    if one then drain c "dtr_controller" "data"
+    else
+      let hi = drain c "rise_reader" "hi_nibbles" and lo = drain c "fall_reader" "lo_nibbles" in
+      if Sys.getenv_opt "DBG" <> None then (print_endline (show_hexes hi); print_endline (show_hexes lo));
+      (* host: interleave the two readers' nibbles *)
+      List.concat (List.map2 (fun h l -> [ ((h lsr 4) lsl 4) lor (l lsr 4); ((h land 15) lsl 4) lor (l land 15) ]) hi lo)
+  in
   check_eq "data" show_hexes (List.init n (fun i -> mem (0x012340 + i))) bytes;
   check_eq "status" (fun s -> s) "done" (show_status (I.status c "dtr_controller" ));
   ()
+
+let run = run_with Qspi_dtr.qspi_dtr_board
