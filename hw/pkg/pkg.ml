@@ -118,6 +118,22 @@ let w_stage = port_pipe - 1
 let at_min = port_start + 2
 let at_max = port_start + 4095
 
+(* a Get's take (Core.Window.take): the reference ends a Get the cycle it
+   may (its result valid, or the Get's now if later); the target's IN takes
+   the result after the code between the Get's event and the IN, which
+   the reference runs in zero time. The semantics lets the take lag by up
+   to [take_lag] cycles: [take_ops] ops at the slowest thread's grid (1
+   slot entry, an op every 8 cycles), a deposit inside the window may or
+   may not overrun. The one figure: Core.Window.take (the interpreter, the
+   e2e reference), the schedule check (compile/core/core_time.ml holds
+   every IN to it, from the reference's take on every path, the event's
+   phase adversarial) and the validator (verif/cert/cc.ml's obligation).
+   16: the longest such code of the ported boards at their slot counts is
+   107 cycles (dmx512.receiver at 1 slot; usb_ls 90 at 4, i2s audio_rx
+   100 at 1, spi_target 59 at 1); docs/studies/certify.md section 3 *)
+let take_ops = 16
+let take_lag = take_ops * 8
+
 (* the thread timer: T at most this far ahead of the ADDT that sets it (T
    reached is a 16-bit compare: under 2^15, less a margin) *)
 let timer_max = 32768 - 64

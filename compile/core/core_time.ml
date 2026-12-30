@@ -16,7 +16,9 @@
      it must be accepted 2 cycles before that end (else a miss; on a
      clock we drive with [pause], a pause);
    - a Get takes the result deposited at or after lnow: it must issue
-     before the next deposit (overrun);
+     before the next deposit (overrun), and its IN take within
+     Core.Window.take (Pkg.take_lag) of the reference's, a deposit before
+     lnow at any phase;
    - an Abort drops a read's untaken result: it must act before the
      deposit that would overrun it (the reference aborts at lnow, in zero
      time; a repeating read deposits on its grid until the Abort lands);
@@ -60,7 +62,7 @@ module L = Core_lower
 
 let pipe = Chip_pkg.Pkg.port_pipe
 let accept = Chip_pkg.Pkg.port_accept
-let sync = Chip_pkg.Pkg.port_sync
+let sync = Js_asic.Port_spec.readable (* an IN issued this long after a deposit sees it *)
 let inf = max_int / 4
 
 (* [sps] / [sp]: a run-time length (a Seg's, a Word's n) leaves the item's
@@ -677,7 +679,19 @@ let run1 (pg : L.program) k ~roots =
             let ti = pt x in
             let i, rest = match reads s with i :: rest -> (i, rest) | [] -> assert false in
             let dep = i.dep in
+            let waited = dep + sync > s.t in
+            let t_in = s.t and lnow0 = s.lnow in
             let s = wait_until { s with lnow = max s.lnow dep } (dep + sync) in
+            (* the IN's take (its port write) in Window.take of the
+               reference's: from the deposit as timed here (a blocked IN goes
+               at its first slot after it can: up to g - 1 later than the
+               grid wait_until restarts), and from lnow, as a deposit at any
+               earlier cycle would have it (the event lnow is from may come at
+               any phase of the port's: the reference takes at lnow, the IN
+               when it is issued or readable) *)
+            let lag = max (s.t + pipe + (if waited then s.iss.g - 1 else 0) - s.lnow) (max t_in (lnow0 + sync + s.iss.g - 1) + pipe - lnow0) in
+            let _, hi = Jscore.Core.Window.take ~now:0 in
+            if lag > hi then raise (Miss (Printf.sprintf "pc %d: the IN on port %d takes %d cycles after the reference's Get (past Window.take's %d)" s.pc p lag hi));
             let d2 = overrun_at x i rest in
             (* d2 <= the reference's Get (lnow): it overruns too *)
             if d2 < inf && d2 > s.lnow && s.t + pipe > d2 + 1 then raise (Miss (Printf.sprintf "pc %d: port %d overruns by %d cycles" s.pc p (s.t + pipe - d2 - 1)));
@@ -716,9 +730,9 @@ let slots pg =
   let rs = roots pg in
   let rec first k =
     if k > 8 then (None, run pg 8 ~roots:rs)
-    else
+    else (
       let r = run pg k ~roots:rs in
       if Sys.getenv_opt "CT_WHY" <> None then Printf.eprintf "  k=%d: %s\n" k (if r.ok then "ok" else r.why);
-      if r.ok then (Some k, r) else first (k + 1)
+      if r.ok then (Some k, r) else first (k + 1))
   in
   first (match Sys.getenv_opt "CT_K" with Some v -> int_of_string v | None -> 1)

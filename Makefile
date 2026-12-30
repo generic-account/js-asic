@@ -139,6 +139,18 @@ define prove_run
 	$(2) -gen $(CERTS) spi_ctrl
 	bash verif/tvgate.sh $(2) $(CERTS) $(TV_TIMEOUT); a=$$?; $(3); b=$$?; test $$a = 0 -a $$b = 0
 endef
+# certify: the gate of the core compiler (verif/cert/cc.ml, W6): every
+# core instance of every ported board compiled with its certificate
+# (corec -cert) and validated against the core semantics, functional +
+# timing, unbounded. CERTIFY_BOARDS: some boards only (default: all).
+CERTIFY_DIR := _build/certify
+.PHONY: certify
+certify:
+	dune build compile/core/bin/corec.exe verif/cert/cc.exe
+	rm -rf $(CERTIFY_DIR) && mkdir -p $(CERTIFY_DIR)
+	_build/default/compile/core/bin/corec.exe -cert $(CERTIFY_DIR) $(CERTIFY_BOARDS) > $(CERTIFY_DIR)/corec.txt
+	_build/default/verif/cert/cc.exe $(CERTIFY_DIR)/*.ccert
+
 .PHONY: prove prove-hand
 prove:
 	dune build compile/bin/jsc.exe verif/tv/tv_main.exe verif/spec/spec_main.exe
