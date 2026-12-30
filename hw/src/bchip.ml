@@ -248,6 +248,8 @@ let params ?(silicon = false) c =
       | "hs" -> { f with hs = on } | "coder" -> { f with coder = on }
       | x -> invalid_arg ("Bchip.params: feature " ^ x))
   in
+  (* area study 2 (Area2_var): AREA2=nohs takes the hunt off every class *)
+  let feat = if Area2_var.on "nohs" then { feat with hs = false } else feat in
   { Tport.default with feat; nets; silicon }
 ;;
 

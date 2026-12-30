@@ -1245,7 +1245,7 @@ let scope (pr : process) =
   in
   { pr with transactions = List.map tr_scope pr.transactions }
 
-let lower ?(nregs = 6) ?(packed = fun _ -> None) ?(share = false) (pl : place) (pr : process) =
+let lower ?(nregs = (match Sys.getenv_opt "CORE_NREGS" with Some n -> int_of_string n | None -> 6)) ?(packed = fun _ -> None) ?(share = false) (pl : place) (pr : process) =
   let pr = scope pr in
   (* register allocation: vars (and flags) by weighted use (a block on a
      cycle of one or two blocks, a loop's body, counts 16 times), the most
@@ -1336,6 +1336,19 @@ let lower ?(nregs = 6) ?(packed = fun _ -> None) ?(share = false) (pl : place) (
       | Some k -> Hashtbl.replace e.home r.r_id (`R k); given := (r.r_id, k) :: !given; incr promoted
       | None -> Hashtbl.replace e.home r.r_id (`M !page); incr page)
     sorted;
+  (* area study 2 (docs/studies/area-2.md): CORE_RASTAT=1 prints the vars,
+     those given a register, and the registers the same greedy coloring
+     would use with no limit (the most live vars it needs at once) *)
+  let rastat =
+    let g = ref [] in
+    List.iter (fun r ->
+        let taken = List.filter_map (fun (q, k) -> if conflict r.r_id q then Some k else None) !g in
+        match List.find_opt (fun k -> not (List.mem k taken)) (List.init 64 Fun.id) with
+        | Some k -> g := (r.r_id, k) :: !g | None -> ()) sorted;
+    let colors = List.fold_left (fun a (_, k) -> max a (k + 1)) 0 !g in
+    fun () -> if Sys.getenv_opt "CORE_RASTAT" <> None then
+      Printf.eprintf "RASTAT %s vars %d promoted %d (nregs %d) unlimited-colors %d spill-depth %d\n" pr.pr_name (List.length sorted) !promoted nregs colors e.spill_max
+  in
   List.iter (fun r -> if not (Hashtbl.mem e.home r.r_id) then (Hashtbl.replace e.home r.r_id (`M !page); incr page)) pr.regs;
   List.iteri (fun j r -> Hashtbl.replace e.flags r.r_id j) (List.filter (fun r -> r.r_kind = `Flag) pr.regs);
   (* channels: the code's index i -> the old process's IR channel id *)
@@ -1393,6 +1406,7 @@ let lower ?(nregs = 6) ?(packed = fun _ -> None) ?(share = false) (pl : place) (
         t.blocks)
     pr.transactions;
   page := !page + e.spill_max;
+  rastat ();
   (* drop a JMP to a label right after it; then resolve *)
   let rec peep = function
     | (J (f, t, _) as j) :: rest -> (

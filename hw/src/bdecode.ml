@@ -240,7 +240,19 @@ end
 let decode (w : Signal.t) : Signal.t Ctl.t =
   let f (hi, lo) = select w hi lo in
   let op = f Bisa.F.op in
-  let is k = op ==:. k in
+  (* area study 2 (Area2_var): AREA2=rmop=INC+EVT+.. decodes those opcodes
+     as undefined (ALU ops by name, others by Bisa's op_ name) *)
+  let removed =
+    List.filter_map (Area2_var.list "rmop") ~f:(fun n ->
+      match n with
+      | "INC" -> Some Bisa.op_inc | "RDP" -> Some Bisa.op_rdp | "EVT" -> Some Bisa.op_evt
+      | "DBNZ" -> Some Bisa.op_dbnz | "CALL" -> Some Bisa.op_call | "RET" -> Some Bisa.op_ret
+      | "LDX" -> Some Bisa.op_ldx | "STX" -> Some Bisa.op_stx | "BLTUI" -> Some Bisa.op_bltui
+      | "TIME" -> Some Bisa.op_time | "PSTAT" -> Some Bisa.op_pstat | "B" -> Some Bisa.op_b
+      | n -> (match List.find Bisa.alu_ops ~f:(fun a -> String.equal (Bisa.alu_name a) n) with
+              | Some a -> Some (Bisa.alu_code a) | None -> failwith ("AREA2 rmop " ^ n)))
+  in
+  let is k = if List.mem removed k ~equal:Int.equal then gnd else op ==:. k in
   let any l = List.fold l ~init:gnd ~f:(fun acc k -> acc |: is k) in
   let alu l = any (List.map l ~f:Op.alu) in
   let is_alu = (op >=:. 1) &: (op <=:. Bisa.op_alu_last) in
@@ -296,7 +308,7 @@ let decode (w : Signal.t) : Signal.t Ctl.t =
   (* CIN (IN on a pseudo-port 24..31): r := the entry's word as it is;
      decode_a reads no n, aux or rs for it (the encoder writes n 15, raw) *)
   let cin = is Op.in_ &: (select (f Bisa.F.port) 4 3 ==:. 3) in
-  let in_raw = abit Bisa.F.a_raw |: cin
+  let in_raw = (if Area2_var.on "noinraw" then gnd else abit Bisa.F.a_raw) |: cin
   and in_msb = abit Bisa.F.a_msb &: ~:(abit Bisa.F.a_raw) &: ~:cin
   (* nr (n from rs) is OUT's and IN's only (Bisa.decode_a): INC and CIN
      ignore aux bit 1 *)
@@ -330,7 +342,7 @@ let decode (w : Signal.t) : Signal.t Ctl.t =
   let res = mux2 (is Op.time) (c2 Res.time) (mux2 (is Op.pstat) (c2 Res.status) (c2 Res.alu)) in
   (* flags: bit 0 Z, 1 C, 2 N, 3 P *)
   let zn = is_alu &: ~:(alu Bisa.[ SEL; SET ]) in
-  let pop_nw = is Op.pop &: bit imm Bisa.F.m_nowait in
+  let pop_nw = if Area2_var.on "nonowait" then gnd else is Op.pop &: bit imm Bisa.F.m_nowait in
   let fl_we =
     concat_lsb
       [ zn
@@ -414,7 +426,7 @@ let decode (w : Signal.t) : Signal.t Ctl.t =
   ; fl_src
   ; z_chain = carry
   ; crc = is Op.crc
-  ; crc_wide = bit imm Bisa.F.c_wide
+  ; crc_wide = (if Area2_var.on "nowide" then gnd else bit imm Bisa.F.c_wide)
   ; br = any [ Op.b; Op.jmp ] |: b_fmt
   ; cc = mux2 (is Op.b) (f Bisa.F.cc) (mux2 set (select imm 2 0) (zero 3))
   ; cmpi

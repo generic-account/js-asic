@@ -1,0 +1,7 @@
+; area study 2 (docs/studies/area-2.md): every core process of the
+; registry lowered alone (a synthetic placement: pin k on port k), its
+; words, slots, register use (CORE_RASTAT) and op classes. Measurement
+; only.
+(executable
+ (name area2_regs)
+ (libraries str js_asic jscore jscore_compile jscore_boards))

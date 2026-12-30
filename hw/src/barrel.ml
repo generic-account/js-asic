@@ -307,8 +307,10 @@ let word ?(f = Fn.id) b ~en =
    port, both asynchronous. *)
 let regfile ~clock ~reset ~we_lo ~we_hi ~wpair ~wdata ~rpair ~rword =
   let b = bank ~name:"rf_wdata" ~clock ~reset wdata in
+  let npairs = Area2_var.int "rfpairs" ~default:4 in
   let pairs =
     List.init (threads * 4) ~f:(fun p ->
+      if p land 3 >= npairs then zero 16, zero 16 else
       let mine = wpair ==:. p in
       let lo = word b ~en:(we_lo &: mine) ~f:(fun d -> select d 15 0) -- Printf.sprintf "rf%d_lo" p
       and hi = word b ~en:(we_hi &: mine) ~f:(fun d -> select d 31 16) -- Printf.sprintf "rf%d_hi" p in
@@ -501,8 +503,10 @@ let create_probed (i : _ I.t) : _ O.t * probe =
   let hbank = bank ~name:"host_wdata" ~clock:i.clock ~reset:i.reset b.wdata in
   let pages = List.init threads ~f:(fun t -> word hbank ~en:(hw (Hostmap.off_page t)) ~f:(fun d -> sel_bottom d 6)) in
   let polys =
-    List.init 4 ~f:(fun k ->
-      concat_lsb (List.init 4 ~f:(fun j -> word hbank ~en:(hw (Hostmap.off_poly k + j)))))
+    List.init (Area2_var.int "polys" ~default:4) ~f:(fun k ->
+      concat_lsb (List.init 4 ~f:(fun j ->
+        (* area study 2: AREA2=nowide keeps only the high half (16-bit CRCs) *)
+        if Area2_var.on "nowide" && j < 2 then zero 8 else word hbank ~en:(hw (Hostmap.off_poly k + j)))))
   in
   let pc_lo = r ~enable:(b.write &: ctrl &: (off >=:. 0x10) &: (off <:. 0x30) &: (sel_bottom off 2 ==:. 0)) b.wdata in
   let pick l t = mux t l in
@@ -550,6 +554,16 @@ let create_probed (i : _ I.t) : _ O.t * probe =
      flight (its events are not up to date until the cycle after its W) *)
   let fire_ok = wire 1 in
   let fires =
+    if Area2_var.on "onalt" && on_entries = 2 then (
+      (* area study 2: one event mux for the 2 ~on entries, checked in turn
+         (a per-thread toggle flips at each of its F) *)
+      let tg = List.init threads ~f:(fun _ -> wire 1) in
+      List.iteri tg ~f:(fun t w -> w <== r (mux2 (s.issue &: (tidf ==:. t)) ~:w w));
+      let tgf = pick tg tidf in
+      let evon = ev (mux2 tgf (pick (List.nth_exn on_src 1) tidf) (pick (List.nth_exn on_src 0) tidf)) tr_f in
+      List.init on_entries ~f:(fun k ->
+        pick (List.nth_exn on_armed k) tidf &: (if k = 1 then tgf else ~:tgf) &: evon &: fire_ok))
+    else
     List.init on_entries ~f:(fun k ->
       pick (List.nth_exn on_armed k) tidf &: ev (pick (List.nth_exn on_src k) tidf) tr_f &: fire_ok)
   in
@@ -633,11 +647,13 @@ let create_probed (i : _ I.t) : _ O.t * probe =
   let c_k = select c.port 2 0 in
   let c_level_x = mux c_k (bits_lsb i.c_level)
   and c_fired_x = mux c_k (bits_lsb i.c_fired) in
-  let cin_cnt = is_c &: bit c.p_flags 1 (* CIN cnt: the pf keep bit *) in
+  let cin_cnt = if Area2_var.on "nocincnt" then gnd else is_c &: bit c.p_flags 1 (* CIN cnt: the pf keep bit *) in
   let cond = mux c.cc [ vdd; z; ~:z; cf; ~:cf; nf; pf; ~:pf ] in
   let tr_x = pick treached tidx in
   let ev0 = ev c.src0 tr_x
-  and ev1 = ev c.src1 tr_x in
+  and ev1 =
+    (* area study 2: AREA2=wait1: WAIT's second source is only T (a deadline) *)
+    if Area2_var.on "wait1" then ((c.src1 ==:. Bisa.src_t) &: tr_x) |: (c.src1 ==:. Bisa.src_always) else ev c.src1 tr_x in
   (* adder: SUB / CMP: a + ~b + 1, C = borrow; SUBC / CMPC: a + ~b + ~C *)
   let b_in = mux2 c.sub ~:bop bop |: repeat c.dbnz 16 in
   let cin = mux2 c.carry (cf ^: c.sub) c.sub in
@@ -948,13 +964,15 @@ let create_probed (i : _ I.t) : _ O.t * probe =
   let res16 = mux c.res [ alu_res; time; status; alu_res ] in
   let lsbm = bit c.imm Bisa.F.c_lsb
   and nm1 = select c.imm 2 0 in
-  let poly = mux (select c.imm 6 5) polys in
+  let poly = match polys with [ p ] -> p | _ -> mux (select c.imm 6 5) polys in
   let poly = mux2 c.crc_wide poly (select poly 31 16 @: zero 16) in
   let s32 = mux2 c.crc_wide a32x (mux2 lsbm (zero 16 @: a) (a @: zero 16)) in
   let s0 = mux2 lsbm (reverse s32) s32 in
   let byte = mux2 (bit c.imm Bisa.F.c_hi) (select bx 15 8) (select bx 7 0) in
   let byte = mux2 lsbm (reverse byte) byte in
-  let s4 = crc_steps ~from:1 ~to_:4 ~state:s0 ~poly ~byte ~nm1 in
+  (* area study 2: AREA2=crcx=k,crcw=j: k CRC steps in X, j in W (4, 4) *)
+  let crcx = Area2_var.int "crcx" ~default:4 and crcw = Area2_var.int "crcw" ~default:4 in
+  let s4 = crc_steps ~from:1 ~to_:crcx ~state:s0 ~poly ~byte ~nm1 in
   (* ---- W ---- *)
   let w_we = r (go &: (c.wr |: c.crc)) in
   let w_pairw = r (c.crc &: c.crc_wide) in
@@ -970,7 +988,7 @@ let create_probed (i : _ I.t) : _ O.t * probe =
   and w_byte = r byte
   and w_nm1 = r nm1
   and w_lsbm = r lsbm in
-  let s8 = crc_steps ~from:5 ~to_:8 ~state:w_s4 ~poly:w_poly ~byte:w_byte ~nm1:w_nm1 in
+  let s8 = if crcw = 0 then w_s4 else crc_steps ~from:(crcx + 1) ~to_:(crcx + crcw) ~state:w_s4 ~poly:w_poly ~byte:w_byte ~nm1:w_nm1 in
   let crc_out = mux2 w_lsbm (reverse s8) s8 in
   let crc16 = mux2 w_lsbm (select crc_out 15 0) (select crc_out 31 16) in
   let tidw = s.tidw in
@@ -1008,7 +1026,7 @@ let create_probed (i : _ I.t) : _ O.t * probe =
       ; in_ 0x10 0x30, thread_reg
       ; in_ 0x40 (0x40 + threads), uresize (mux (sel_bottom off 3) pages) 8
       ; ( in_ 0x50 0x60
-        , mux (sel_bottom off 2) (List.init 4 ~f:(fun j -> byte_of (mux (select off 3 2) polys) j)) )
+        , mux (sel_bottom off 2) (List.init 4 ~f:(fun j -> byte_of (match polys with [ p ] -> p | _ -> mux (select off 3 2) polys) j)) )
       ]
       ~f:(fun acc (cnd, v) -> mux2 cnd v acc)
   in
