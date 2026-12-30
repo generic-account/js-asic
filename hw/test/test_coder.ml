@@ -334,6 +334,7 @@ let%expect_test "raw words between coded words; until ends a repeating RX word (
       let tn = t0 + (Array.length cells * per) + 1 in
       h.net0 <- (fun t -> if t + 2 >= tn then 0b10 else 0);
       write1 h ~op:Tp.op_item ~f:(item_f ~keep:true ~rep:true 8) ~wd:0;
+      while not (txr h) do step h done;
       write1 h ~op:Tp.op_item ~f:(item_f ~tx:true ~last:true 4) ~wd:0xF;
       let res = ref [] and tx_at = ref (-1) in
       for _ = 1 to (Array.length cells * per) + 60 do
@@ -354,6 +355,9 @@ let%expect_test "raw words between coded words; until ends a repeating RX word (
     [ 8; 13; 21 ];
   [%expect {|
     raw: 0 failures
+    k  8: 1 results ok, the TX word follows
+    k 13: 2 results ok, the TX word follows
+    k 21: 3 results ok, the TX word follows
     |}]
 
 (* ---- 10BASE-T: the port decodes (eth_rx) with rsy on both edges ---- *)

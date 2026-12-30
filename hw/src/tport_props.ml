@@ -224,7 +224,7 @@ let create (i : _ I.t) =
     r <== reg spec (mux2 w_stop gnd (mux2 set vdd (mux2 clr gnd r)));
     r
   in
-  gdv <== flag ~set:(plain &: ev.perd &: ~:(ev.rearm)) ~clr:(rearm_or_stop |: ev.word_ev);
+  gdv <== flag ~set:(plain &: ev.perd &: ~:(ev.rearm) &: ~:(ev.lend)) ~clr:(rearm_or_stop |: ev.word_ev);
   gact <== flag ~set:(ev.startseg |: ev.word_ev) ~clr:(ev.idle |: ev.lend |: ev.gpark |: ev.rearm);
   gra <== flag ~set:ev.rearm ~clr:(ev.idle |: ev.startseg |: ev.word_ev |: ev.gpark);
   gpk <== flag ~set:ev.gpark ~clr:(ev.idle |: ev.startseg |: ev.word_ev);
@@ -323,8 +323,9 @@ let create (i : _ I.t) =
       g.q1v ==> eq g.gn g.q1n
     ; (g.q0v &: ~:(g.q1v) &: g.q0tx &: g.q0rep &: ~:(g.q0seg)) ==> eq g.gn g.q0n
     ; (* a TX word that does not repeat: its unsent bits are in the reads'
-         register below the reads (its data shifted by the reads done) *)
-      (g.q0v &: g.q0tx &: ~:(g.q0rep))
+         register below the reads (its data shifted by the reads done;
+         with the coder, until all are taken) *)
+      (g.q0v &: g.q0tx &: ~:(g.q0rep) &: ~:(g.gfull))
       ==> (concat_lsb
              (List.init d ~f:(fun j ->
                 let s = uresize g.gk (lb + 1) +:. j in
@@ -340,6 +341,7 @@ let create (i : _ I.t) =
            &: eq m.k_arb g.q0arb
            &: eq m.k_raw g.q0raw)
     ; m.cv ==> eq m.left (g.q0n -: g.gk)
+    ; (if Tport.has_until p then m.cv ==> eq m.k_n g.q0n else vdd)
     ; (g.q0v &: g.q0s) ==> (~:(g.q0seg) &: (g.gk <=: g.q0n))
     ; (* the spec's "all bits taken" is the coder's dn (but in the cycle
          an item written to an empty queue waits in the buffer: the spec
@@ -456,7 +458,10 @@ let create (i : _ I.t) =
   in
   let con = K.con g in
   let legal =
-    (w_cfg ==> ~:(o.busy))
+    (* the bank is the image's: written at the load, before any port runs
+       (Bhost section 2), so constant here from the reset on *)
+    (i.clear |: (i.bank ==: reg (Reg_spec.create ~clock:i.clock ()) i.bank))
+    &: (w_cfg ==> ~:(o.busy))
     &: (cfgw Tport.r_mode ==> (only 16 T.mode_present i.wd &: valid i.wd co con))
     &: (cfgx Tport.x_rnet ==> only 16 T.xrnet_present i.wd)
     &: (cfgx Tport.x_ck ==> (only 16 T.xck_present i.wd &: valid g.mode (bit i.wd Tport.xc_co) con))

@@ -523,6 +523,7 @@ type monitor =
   ; sg : Signal.t
   ; sfol : Signal.t (* the current segment follows net 3 *)
   ; left : Signal.t
+  ; k_n : Signal.t (* the current word's n - 1 (until ports: a repeat with an item pending reloads it) *)
   ; sr : Signal.t
   ; buf : Signal.t (* the pending item's word *)
   ; rq : Signal.t (* the result *)
@@ -766,6 +767,7 @@ struct
     and cph = wire 1
     and hunt = wire 1
     and left = wire lb
+    and k_n = wire lb
     and sr = wire d
     and buf = wire d
     and rq = wire d
@@ -963,7 +965,7 @@ struct
            ; mux2 take_buf b_last last'
            ; mux2 take_buf b_rep rep'
            ; mux2 take_buf b_seg k_seg
-           ; mux2 (take_buf |: rpt) b_n (mux2 (bit_in &: ~:last) (left -:. 1) left)
+           ; mux2 take_buf b_n (mux2 rpt (mux2 uword k_n b_n) (mux2 (bit_in &: ~:last) (left -:. 1) left))
            ; (if ft.mon then mux2 take_buf b_mon k_mon else gnd)
            ; (if ft.mon then mux2 take_buf b_arb k_arb else gnd)
            ; (if ft.tick > 0 || ft.coder then mux2 take_buf b_raw k_raw else gnd)
@@ -975,6 +977,11 @@ struct
     k_rep <== bit kk 3;
     k_seg <== bit kk 4;
     left <== select kk (4 + lb) 5;
+    (* the word's n (Port_spec q0n): a repeat reloads the last item
+       accepted's (the buffer's; a repeat after a loss: the dropped
+       item's), but an until word its own: it repeats with an item queued
+       (F17), so the buffer holds that item's *)
+    k_n <== (if has_until p then gr ~en:(take_buf |: (rpt &: ~:uword)) b_n else b_n);
     k_mon <== (if ft.mon then bit kk (5 + lb) else gnd);
     k_arb <== (if ft.mon then bit kk (6 + lb) else gnd);
     k_raw <== (if ft.tick > 0 || ft.coder then bit kk (7 + lb) else gnd);
@@ -1137,6 +1144,7 @@ struct
       ; sg
       ; sfol
       ; left
+      ; k_n
       ; sr
       ; buf
       ; rq

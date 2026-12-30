@@ -721,7 +721,7 @@ let%expect_test "an item refused in W replays (no lost item)" =
     Stdio.printf "a %d: replays %d, read back %d: %s\n" a !replays k (hex (pop t 0 k)));
   [%expect {|
     a 4: replays 0, read back 2: 0001 0002
-    a 5: replays 1, read back 2: 0001 0002
+    a 5: replays 0, read back 2: 0001 0002
     a 6: replays 0, read back 2: 0001 0002
     a 7: replays 0, read back 2: 0001 0002
     a 8: replays 0, read back 2: 0001 0002
