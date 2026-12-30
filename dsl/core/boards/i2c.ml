@@ -24,17 +24,27 @@ open Jscore
 open Core
 open Lib
 
-let t_low = 78 and t_high = 72 and t_hd_dat = 18 and t_hd_sta = 36 and t_su_sta = 36 and t_su_sto = 36 and t_buf = 78 and t_rise = 18
+(* a speed class's times, in cycles; [stretch_max] the longest SCL
+   stretch we wait for (a Wait deadline: core_lower chunks a long one) *)
+type timing = { t_low : int; t_high : int; t_hd_dat : int; t_hd_sta : int; t_su_sta : int; t_su_sto : int; t_buf : int; t_rise : int; stretch_max : int }
+
 let bus_busy = 0 and nack_err = 1 and arb_lost = 2 and stretch_timeout = 3
 let ms n = n * 60_000
 
-(* the longest SCL stretch we wait for: 0.5 ms (the old file's 25 ms needs
-   a chunked deadline loop at each SCL cycle; I2C itself sets no bound) *)
-let stretch_max = 30_000
+(* Fast-mode (400 kHz), the old file's: the longest SCL stretch we wait
+   for 0.5 ms (I2C itself sets no bound) *)
+let fast = { t_low = 78; t_high = 72; t_hd_dat = 18; t_hd_sta = 36; t_su_sta = 36; t_su_sto = 36; t_buf = 78; t_rise = 18; stretch_max = 30_000 }
 
-let node () =
+(* SMBus 3.x, 100 kHz class (t_LOW 4.7 us, t_HIGH 4.0 us, t_HD;DAT 0.3 us,
+   t_HD;STA 4.0 us, t_SU;STA 4.7 us, t_SU;STO 4.0 us, t_BUF 4.7 us, t_R
+   1 us): SCL low longer than t_TIMEOUT (35 ms, 2.1M cycles) ends the
+   transaction (Stretch_timeout): a chunked deadline, no port feature *)
+let smbus = { t_low = 282; t_high = 240; t_hd_dat = 18; t_hd_sta = 240; t_su_sta = 282; t_su_sto = 240; t_buf = 282; t_rise = 60; stretch_max = ms 35 }
+
+let node_of ~name tm =
+  let { t_low; t_high; t_hd_dat; t_hd_sta; t_su_sta; t_su_sto; t_buf; t_rise; stretch_max } = tm in
   let sda = pin "sda" and scl = pin "scl" in
-  proc "i2c_node" [ (sda, `Od); (scl, `Od) ] (fun () ->
+  proc name [ (sda, `Od); (scl, `Od) ] (fun () ->
       let my_addr = param "my_addr" 7 and device = param "device" 7 and register = param "register" 8 and value = result "value" 8 in
       let addr = var "addr" 7 and reg = var "reg" 8 and data = var "data" 8 and w = var "w" 8 and nack = var "nack" 1 in
       let read_data = chan ~to_host:false "read_data" and writes = chan ~to_host:true "writes" in
@@ -97,9 +107,10 @@ let node () =
          t_hd_sta after it (from the stamp: at least that), the first word
          queued behind the low segment (t_hd_sta + 3 + t_hd_dat) starts
          about t_hd_dat after that fall *)
-      let start_condition =
-        [ Put (sda, Seg { level = `Low; len = K (t_hd_sta + 3 + t_hd_dat) }, None); Stamp t; Set (t, Op (Add, R t, K (t_hd_sta + 3 + 3))) ]
-      in
+      let start_condition = [ Put (sda, Seg { level = `Low; len = K (t_hd_sta + 3 + t_hd_dat) }, None) ] in
+      (* the stamp after the first word's Put (zero time apart: the same
+         now), so the RTL's ops before the SCL fall's At count from it *)
+      let start_stamp = [ Stamp t; Set (t, Op (Add, R t, K (t_hd_sta + 3 + 3))) ] in
       (* the code: straight-line pieces and loop blocks, in order *)
       let blocks = ref [] and cur = ref [] and cur_name = ref "c:go" in
       let emit l = cur := !cur @ l in
@@ -125,8 +136,8 @@ let node () =
          from idle, SDA released t_hd_dat after the fall, no underrun *)
       (* last: nothing need follow (Sr, STOP: no underrun) *)
       let ack_slot = [ Put (sda, Word { v = K 0; n = K 1; drive = false; read = true; check = `No; rep = false; last = true; raw = false }, None) ] in
-      let byte_arb v ~lost =
-        emit [ Put (sda, Word { v; n = K 8; drive = true; read = true; check = `Arb; rep = false; last = true; raw = false }, None) ];
+      let byte_arb ?(after = []) v ~lost =
+        emit ([ Put (sda, Word { v; n = K 8; drive = true; read = true; check = `Arb; rep = false; last = true; raw = false }, None) ] @ after);
         clk 8;
         emit ([ Get (sda, w, 8); If (Ev (Flag sda), [ Goto lost ], []) ] @ ack_slot);
         clk 1;
@@ -158,7 +169,7 @@ let node () =
       emit [ Wait ([ (Level free, None) ], Some (Within (ms 1), Some "c:busy")) ];
       emit start_condition;
       emit [ Set (addr, R device) ];
-      byte_arb (Op (Shl, R addr, K 1)) ~lost:"c:addr_lost";
+      byte_arb ~after:start_stamp (Op (Shl, R addr, K 1)) ~lost:"c:addr_lost";
       emit [ Set (reg, R register) ];
       byte_arb (R reg) ~lost:"c:reg_lost";
       (* Sr: SCL's fall, low t_hd_dat + 1 + t_low (SDA released after the
@@ -173,7 +184,7 @@ let node () =
       (* from the rise, At-timed (no op latency): SDA's fall at t + 39
          (t_su_sta), SCL's fall t_hd_sta after it *)
       emit
-        [ Set (t, Op (Add, R t, K 39)); Put (sda, Seg { level = `Low; len = K (t_hd_sta + 3 + t_hd_dat) }, Some t);
+        [ Set (t, Op (Add, R t, K (t_su_sta + 3))); Put (sda, Seg { level = `Low; len = K (t_hd_sta + 3 + t_hd_dat) }, Some t);
           Set (t, Op (Add, R t, K (t_hd_sta + 3))) ];
       byte_arb (Op (Or, Op (Shl, R addr, K 1), K 1)) ~lost:"c:addr_lost";
       emit [ Put (sda, Word { v = K 0; n = K 8; drive = false; read = true; check = `No; rep = false; last = true; raw = false }, None) ];
@@ -200,3 +211,9 @@ let node () =
       in
       [ { tr_name = "read_register"; blocks = read_register };
         { tr_name = "target"; blocks = { name = "t:init"; body = [ Config (sda, target_c); Goto "t:Stop" ] } :: serve ~pre:"t:" ~on_stop:"Idle" } ])
+
+let node () = node_of ~name:"i2c_node" fast
+
+(* the same node at SMBus's class and clock-low limit (host names as
+   i2c_node's; no bench of its own: the held-out SMBus set, W9) *)
+let smbus_node () = node_of ~name:"smbus_node" smbus

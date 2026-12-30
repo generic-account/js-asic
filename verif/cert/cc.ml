@@ -52,7 +52,12 @@
    and items, times as now plus constants and unit multiples, intervals
    joined and widened); from every mode every path (both sides, forked by
    the solver) to the next cut is checked, and its end must be covered by
-   a mode of that cut (induction: no depth bound). *)
+   a mode of that cut (induction: no depth bound).
+
+   Not yet (UNSUPPORTED, never PROVED): PABORT / Abort, timers (ADDT,
+   WAIT, At, Within), condition entries and On, Clock_in / Clock_out
+   timing, lanes, run-time word counts, a schedule corec gives no slot
+   count for. *)
 module S = Jsverif.Smt
 module SC = Jsverif.Smt_comb
 module B = Js_asic.Bisa
@@ -1480,10 +1485,20 @@ let () =
       n_queries := 0;
       let cert = read_cert file in
       let res =
-        match Jscore_boards.Registry.find cert.process with
-        | None -> Unsupported ("no core process " ^ cert.process)
-        | Some e -> (
-            let pr = e.make () in
+        (* the instance's core version: the board's instance, Registry.lookup
+           (the one definition corec, e2e and the core bench use) *)
+        let found =
+          match List.assoc_opt cert.board All_boards.all with
+          | None -> None
+          | Some b -> (
+              let ir = Protodsl.Proto.ir b in
+              match List.find_opt (fun (ii : Protodsl.Ir.instance) -> ii.i_name = cert.instance && ii.process.p_name = cert.process) ir.instances with
+              | Some ii -> Jscore_boards.Registry.lookup ii
+              | None -> None)
+        in
+        match found with
+        | None -> Unsupported ("no core process for " ^ cert.board ^ "." ^ cert.instance)
+        | Some (pr, e) -> (
             assumptions := e.assume;
             try check_boot file cert pr; prove cert pr with Refute why -> Refuted why)
       in

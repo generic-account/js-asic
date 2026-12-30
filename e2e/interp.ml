@@ -63,10 +63,7 @@ module Cref = struct
 
   (* the core boards' registry (by the old process name), where the
      instance's host names match *)
-  let lookup (ii : Ir.instance) =
-    match Jscore_boards.Registry.find ii.process.p_name with
-    | Some r -> let p = r.make () in if Jscore_compile.Core_barrel.matches ii p then Some p else None
-    | None -> None
+  let lookup (ii : Ir.instance) = Option.map fst (Jscore_boards.Registry.lookup ii)
 
   let create prog =
     if Sys.getenv_opt "E2E_REF" <> Some "old" && C.covers ~lookup prog then Core (C.create ~lookup prog) else Old (R.create prog)
@@ -120,8 +117,10 @@ let strict test = (String.length test > 5 && String.sub test 0 5 = "flag_") || L
 
 let strict_k test = Option.value (List.assoc_opt test strict_ks) ~default:4
 
+let core_lookup ii = if Sys.getenv_opt "E2E_REF" = Some "old" then None else Cref.lookup ii
+
 let tolerances test prog =
-  let tol = E2e_rules.tolerances prog in
+  let tol = E2e_rules.tolerances ~lookup:core_lookup prog in
   if strict test then (
     let k = strict_k test in
     fun _ -> { Trace.edge = k; gap = max_int; start = max k 4 })
@@ -132,7 +131,7 @@ let tolerances test prog =
    pins all [Edges] *)
 let rules test prog =
   let tol = tolerances test prog in
-  if strict test then fun p -> Trace.Edges (tol p) else E2e_rules.rules ~lookup:(fun ii -> if Sys.getenv_opt "E2E_REF" = Some "old" then None else Cref.lookup ii) ~tol prog
+  if strict test then fun p -> Trace.Edges (tol p) else E2e_rules.rules ~lookup:core_lookup ~tol prog
 
 let max_cycles test =
   match Sys.getenv_opt "E2E_MAX_CYCLES" with
@@ -156,11 +155,7 @@ let image (prog : Ir.program) =
           let insts, bank =
             if Sys.getenv_opt "E2E_CORE" = None then (insts, [])
             else
-              let lookup (ii : Ir.instance) =
-                match Jscore_boards.Registry.find ii.process.p_name with
-                | Some r -> let p = r.make () in if Jscore_compile.Core_barrel.matches ii p then Some (p, r.min_period) else None (* else another process of that name *)
-                | None -> None
-              in
+              let lookup (ii : Ir.instance) = Option.map (fun (p, (r : Jscore_boards.Registry.entry)) -> (p, r.min_period)) (Jscore_boards.Registry.lookup ii) in
               (* one coder bank for the image (r5-coded: package R5) *)
               let l, bank, rows = Jscore_compile.Core_barrel.compile_program ~lookup ~board:prog.prog_name prog insts in
               List.iter2
@@ -174,6 +169,7 @@ let image (prog : Ir.program) =
                         (match c.inst.error with Some m -> " ERROR " ^ m | None -> "") (if c.why = "" then "" else " (check: " ^ c.why ^ ")"))
                 prog.instances l;
               if bank <> [] then Printf.printf "  core bank (%s): %d rows of %d\n" prog.prog_name rows (List.length bank);
+              flush stdout;
               (List.map fst l, bank)
           in
           let b = Jscompile.Barrel_image.of_program ~bank ~board:prog.prog_name prog insts in
@@ -210,7 +206,13 @@ let pop_slack (prog : Ir.program) =
 
 (* ---------------- The closed-loop reference ---------------- *)
 
-let hex b = Printf.sprintf "%x" (B.to_int b)
+let hex b =
+  if B.width b <= 62 then Printf.sprintf "%x" (B.to_int b)
+  else
+    let n = (B.width b + 3) / 4 in
+    let s = String.concat "" (List.init n (fun k -> let lo = 4 * (n - 1 - k) in Printf.sprintf "%x" (B.to_int (B.select b (min (B.width b - 1) (lo + 3)) lo)))) in
+    let rec strip s = if String.length s > 1 && s.[0] = '0' then strip (String.sub s 1 (String.length s - 1)) else s in
+    strip s
 let show_status = function Idle -> "idle" | Busy -> "busy" | Done -> "done" | Failed k -> Printf.sprintf "failed %d" k | Stopped -> "stopped"
 
 (* the cycles between the chip's taking a start (its frame's end) and the
@@ -246,7 +248,10 @@ let cwhen_idle t inst f = if Queue.is_empty t.cwait && Cref.status t.c inst <> B
 
 let crefuse t what e = if t.cnote = "" then t.cnote <- Printf.sprintf "the closed-loop reference refused %s: %s" what (Printexc.to_string e)
 
-let cbits t inst name v = B.of_int ~width:(Option.value ~default:62 (Hashtbl.find_opt t.widths (inst, name))) (int_of_string ("0x" ^ v))
+let cbits t inst name v =
+  let w = Option.value ~default:62 (Hashtbl.find_opt t.widths (inst, name)) in
+  if w <= 62 then B.of_int ~width:w (int_of_string ("0x" ^ v))
+  else B.uresize (B.concat_msb (List.init (String.length v) (fun k -> B.of_int ~width:4 (int_of_string ("0x" ^ String.make 1 v.[k]))))) w
 
 (* the pops waiting, in order; each tried once a cycle until its last *)
 let cpops_run t now =
@@ -306,8 +311,10 @@ let create ?jitter (prog : Ir.program) =
       try
         let r = Rtl.create img in
         r.on_cycle <- on_cycle t;
-        (* the cycle-0 rule (Rtl.go) is the core's: its first Put is at cycle 0 *)
-        r.first_item_zero <- (match t.c with Cref.Core _ -> true | Cref.Old _ -> false);
+        (* the cycle-0 rule (Rtl.go) is the core's: its first Put is at
+           cycle 0; a core reference beside today's image (no E2E_CORE)
+           keeps the ready cycle *)
+        r.first_item_zero <- (match t.c with Cref.Core _ -> Sys.getenv_opt "E2E_CORE" <> None | Cref.Old _ -> false);
         r.on_host <- on_host t r;
         t.rtl <- Some r
       with e -> t.note <- "RTL not built: " ^ Printexc.to_string e)
@@ -357,11 +364,14 @@ let stop t inst =
 (* time-dependent: only the final status is compared (at exit) *)
 let status t inst = R.status t.i inst
 
+(* r5-w7c: a value wider than an int goes as its 16-bit words (Core.Host) *)
+let words16 v = List.init ((B.width v + 15) / 16) (fun k -> B.to_int (B.select v (min (B.width v - 1) ((16 * k) + 15)) (16 * k)))
+
 let write t inst name v =
   R.write t.i inst name v;
   Hashtbl.replace t.widths (inst, name) (B.width v);
   host t "write" inst name (hex v);
-  on_rtl t (fun r -> Rtl.write r inst name (B.to_int v))
+  on_rtl t (fun r -> if B.width v > 62 then Rtl.write_words r inst name ~shown:(hex v) (words16 v) else Rtl.write r inst name (B.to_int v))
 
 (* lx-data: a read after the reference's transaction ended waits for the
    RTL's to end too (Rtl.wait_done) *)
@@ -395,7 +405,7 @@ let push t inst name v =
   Hashtbl.replace t.widths (inst, name) (B.width v);
   if ok then (
     host t "push" inst name (hex v);
-    on_rtl t (fun r -> Rtl.push r inst name (B.to_int v)));
+    on_rtl t (fun r -> if B.width v > 62 then Rtl.push_words r inst name ~shown:(hex v) (words16 v) else Rtl.push r inst name (B.to_int v)));
   ok
 
 let pop t inst name =

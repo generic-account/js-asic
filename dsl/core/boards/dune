@@ -1,6 +1,6 @@
 ; The boards in the core (dsl/core/core.ml + lib.ml), one module per
-; board, and the registry from the OLD DSL process name to its core
-; version (registry.ml): what e2e's E2E_CORE hook compiles instead.
+; board (or family), and the registry from the OLD DSL process name to its
+; core version (registry.ml): what e2e's E2E_CORE hook compiles instead.
 (library
  (name jscore_boards)
- (libraries jscore linecoder))
+ (libraries jscore linecoder protodsl jscore_compile))
