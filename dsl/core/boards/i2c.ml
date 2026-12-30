@@ -107,9 +107,10 @@ let node_of ~name tm =
          t_hd_sta after it (from the stamp: at least that), the first word
          queued behind the low segment (t_hd_sta + 3 + t_hd_dat) starts
          about t_hd_dat after that fall *)
-      let start_condition =
-        [ Put (sda, Seg { level = `Low; len = K (t_hd_sta + 3 + t_hd_dat) }, None); Stamp t; Set (t, Op (Add, R t, K (t_hd_sta + 3 + 3))) ]
-      in
+      let start_condition = [ Put (sda, Seg { level = `Low; len = K (t_hd_sta + 3 + t_hd_dat) }, None) ] in
+      (* the stamp after the first word's Put (zero time apart: the same
+         now), so the RTL's ops before the SCL fall's At count from it *)
+      let start_stamp = [ Stamp t; Set (t, Op (Add, R t, K (t_hd_sta + 3 + 3))) ] in
       (* the code: straight-line pieces and loop blocks, in order *)
       let blocks = ref [] and cur = ref [] and cur_name = ref "c:go" in
       let emit l = cur := !cur @ l in
@@ -135,8 +136,8 @@ let node_of ~name tm =
          from idle, SDA released t_hd_dat after the fall, no underrun *)
       (* last: nothing need follow (Sr, STOP: no underrun) *)
       let ack_slot = [ Put (sda, Word { v = K 0; n = K 1; drive = false; read = true; check = `No; rep = false; last = true; raw = false }, None) ] in
-      let byte_arb v ~lost =
-        emit [ Put (sda, Word { v; n = K 8; drive = true; read = true; check = `Arb; rep = false; last = true; raw = false }, None) ];
+      let byte_arb ?(after = []) v ~lost =
+        emit ([ Put (sda, Word { v; n = K 8; drive = true; read = true; check = `Arb; rep = false; last = true; raw = false }, None) ] @ after);
         clk 8;
         emit ([ Get (sda, w, 8); If (Ev (Flag sda), [ Goto lost ], []) ] @ ack_slot);
         clk 1;
@@ -168,7 +169,7 @@ let node_of ~name tm =
       emit [ Wait ([ (Level free, None) ], Some (Within (ms 1), Some "c:busy")) ];
       emit start_condition;
       emit [ Set (addr, R device) ];
-      byte_arb (Op (Shl, R addr, K 1)) ~lost:"c:addr_lost";
+      byte_arb ~after:start_stamp (Op (Shl, R addr, K 1)) ~lost:"c:addr_lost";
       emit [ Set (reg, R register) ];
       byte_arb (R reg) ~lost:"c:reg_lost";
       (* Sr: SCL's fall, low t_hd_dat + 1 + t_low (SDA released after the
