@@ -129,7 +129,10 @@ type table = { t_name : string; t_id : int; t_len : int; t_init : int array opti
 
 (* ---- condition entries ---- *)
 type src = Spin of pin | Sentry of int | Sflag of reg
-type cmode = Plain | Held of int (* cycles high before it is *) | Count (* rises counted *) | Count_to of int
+(* the entry's contract (hw/src/cond_spec.ml), and its modes *)
+module Cond_spec = Js_asic.Cond_spec
+
+type cmode = Cond_spec.cmode = Plain | Held of int (* cycles high before it is *) | Count (* rises counted *) | Count_to of int
 type cond = { k : int; a : src; b : src option; lut : int (* 16 bits over b' b a' a *); mode : cmode }
 
 type event =

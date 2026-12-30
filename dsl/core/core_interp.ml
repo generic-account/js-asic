@@ -75,7 +75,7 @@ module R = Protointerp.Interp
 module B = Hardcaml.Bits
 module Port_spec = Js_asic.Port_spec
 module PS = Port_spec.Make (B)
-module CS = Cond_spec.Make (B)
+module CS = Js_asic.Cond_spec.Make (B)
 module Sem = Js_asic.Bisa_sem.Make (B)
 module Tport = Js_asic.Tport
 
@@ -576,7 +576,7 @@ let create ?jitter ?(lookup = lookup_default) (prog : Ir.program) =
                     coder = None; follow = None; cmd = None; rd = false })
             pr.pins
         in
-        let entries = List.map (fun (c : Core.cond) -> { cond = c; cfg = CS.cfg_of c; cs = CS.reset; clr_fired = false }) pr.conds in
+        let entries = List.map (fun (c : Core.cond) -> { cond = c; cfg = CS.cfg_of ~lut:c.lut c.mode; cs = CS.reset; clr_fired = false }) pr.conds in
         (* load time (Core.Load): each load-time Config's idle level and
            drive (and od) from before cycle 0 *)
         List.iter
