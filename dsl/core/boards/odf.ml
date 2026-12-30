@@ -2,7 +2,7 @@
    core: an open-drain clock we drive, sampled on its fall (PS/2's device
    side), and a reader clocked by it. Host names: param nb, var rr, FIFO
    gotf (to the host), pins oc od / cc dd, transactions odf_send /
-   odf_receive. MSB first, t_low 10, t_high 10, t_hold 3.
+   odf_receive. MSB first, t_low 100, t_high 100, t_hold 3 (phases a thread can follow).
 
    The sender by F11 (docs/arch.md section 4, Lib_od.clocked_send): the
    clock its own port (segments), the data port clocked by the clock's
@@ -16,8 +16,8 @@ let odf_sender () =
   let oc = pin "oc" and od = pin "od" in
   proc "odf_sender" [ (oc, `Od); (od, `Od) ] (fun () ->
       let nb = param "nb" 4 in
-      let line = Lib_od.od_clock ~clock:oc ~sample:Fall ~low:10 ~high:10 ~hold:3 () in
-      [ { tr_name = "odf_send"; blocks = [ { name = "s"; body = Lib_od.burst_send line ~data:od ~msb:true [ F (nb, 4) ] } ] } ])
+      let line = Lib_od.od_clock ~clock:oc ~sample:Fall ~low:100 ~high:100 ~hold:3 () in
+      [ { tr_name = "odf_send"; blocks = Lib_od.clocked_send line ~data:od ~msb:true ~pre:"s" [ F (nb, 4) ] [] } ])
 
 let odf_receiver () =
   let cc = pin "cc" and dd = pin "dd" in
