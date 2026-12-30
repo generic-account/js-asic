@@ -62,7 +62,9 @@
 
    Wait blocks until one of its events holds; a deadline ends it on the
    timeout path: [Within d] is the window [now + d, +inf), [At_t r] the
-   exact cycle in r (mod 2^16). On arms preemption (at most the package's
+   exact cycle in r (mod 2^16) within [now, now + 2^15) (Window.at_t:
+   the RTL's signed compare; a T past or further ahead is reached at
+   once). On arms preemption (at most the package's
    [on_entries]; [On []] disarms): when an armed event happens (or already holds
    as it is armed: it acts at once, before the next statement; fuzz.md
    F4), the entry disarms (a level fires once), the running statement is cut off in that cycle (items already
@@ -264,6 +266,16 @@ module Window = struct
      tolerance (bit / 8); holding it there refuses them (open: the owner) *)
   let abort_slack = Chip_pkg.Pkg.port_pipe + 1
   let abort ~now = (now, now + abort_slack)
+
+  (* an exact deadline [At_t r] armed at [now]: the RTL's T is reached
+     when (time - T) as a signed 16-bit difference is >= 0, so T lies in
+     [now, now + 2^15): reached at now + ((r - now) mod 2^16) when that
+     is below 2^15, else at once (a T already past, or 2^15 or more ahead);
+     [at_t_ok] says whether r is in range (Core_interp flags it, the
+     schedule check refuses a T that can be out of it) *)
+  let at_t_span = 0x8000
+  let at_t_ok ~now r = (r - now) land 0xFFFF < at_t_span
+  let at_t ~now r = let d = (r - now) land 0xFFFF in if d < at_t_span then now + d else now
 
   (* a deadline [Within d] *)
   let within ~now d = (now + d, max_int)

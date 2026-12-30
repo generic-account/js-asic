@@ -64,7 +64,8 @@
    - a statement's events are levels this cycle: Taken p = txr, Result p
      = rxv (and not taken this cycle), Flag p = a flag set;
    - Wait's deadline: Within d fires at now + d (Window.within's lower
-     end), At_t r at the first cycle >= now that is r mod 2^16; events
+     end), At_t r at Window.at_t (r mod 2^16 within [now, now + 2^15), else
+     at once: the RTL's signed compare); events
      win over the deadline in the same cycle;
    - On: before each statement (and each retry of a blocked one), the
      first armed event that holds disarms and jumps;
@@ -525,7 +526,11 @@ module Concrete = struct
         match dl with
         | None -> false
         | Some (`Within d) -> now >= fst (Core.Window.within ~now:from d)
-        | Some (`At r) -> now >= from + ((B.to_int r - from) land 0xFFFF)
+        | Some (`At r) ->
+            let r = B.to_int r in
+            if now = from && not (Core.Window.at_t_ok ~now:from r) then
+              Printf.eprintf "Core_interp: cycle %d: an At_t deadline %d outside [now, now + 2^15) (Window.at_t): reached at once\n%!" from r;
+            now >= Core.Window.at_t ~now:from r
       in
       if due then Go `Deadline else Blocked (Wait_from from)
 

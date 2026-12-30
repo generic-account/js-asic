@@ -147,8 +147,9 @@ let twin () =
    could not follow as 100000 cycles on (and never checked the exact
    one): passed at 1 slot whatever the param (0 is the WAIT late: the RTL
    ends it at once, the reference waits a wrap). Now refused; with the
-   program checking its param first (at least 64: the bound the branch
-   gives, a stamp plus 64..65535) it is checked *)
+   program checking its param first (64..29999: the bounds the branches
+   give; 2^15 or more ahead the RTL reaches T at once, Window.at_t) it
+   is checked *)
 let stamp_plus_param ~require () =
   let o = pin "o" in
   proc "stamp_param" [ (o, `Out) ] (fun () ->
@@ -157,7 +158,7 @@ let stamp_plus_param ~require () =
           blocks =
             [ { name = "go";
                 body =
-                  [ Config (o, line ()) ] @ (if require then [ If (Op (Ltu, R d, K 64), [ End (Some 1) ], []) ] else [])
+                  [ Config (o, line ()) ] @ (if require then [ If (Op (Ltu, R d, K 64), [ End (Some 1) ], []); If (Op (Geu, R d, K 30000), [ End (Some 1) ], []) ] else [])
                   @ [ Stamp t; Set (t, Op (Add, R t, R d)); Wait ([], Some (At_t t, None)); seg o `High (K 0); End None ] } ] } ])
 
 let count f (pg : CL.program) = Array.fold_left (fun n o -> if f o then n + 1 else n) 0 pg.ops
@@ -200,5 +201,5 @@ let () =
    else (incr fails; Printf.printf "FAIL identical blocks: %d words, shared %d\n" n m));
   expect "deadline at stamp + param (unbounded): refused" (slots (stamp_plus_param ~require:false ())) None;
   Printf.printf "     (%s)\n" (snd (CT.slots (lower (stamp_plus_param ~require:false ())))).why;
-  expect "deadline at stamp + param (the program requires >= 64)" (slots (stamp_plus_param ~require:true ())) (Some 1);
+  expect "deadline at stamp + param (the program requires 64..29999: inside Window.at_t)" (slots (stamp_plus_param ~require:true ())) (Some 1);
   if !fails > 0 then (Printf.printf "%d failed\n" !fails; exit 1)

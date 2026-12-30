@@ -387,6 +387,9 @@ let run1 (pg : L.program) k ~roots =
         (match s.tT with
         | Some (v, _) when s.tx && (src0 = B.src_t || src1 = B.src_t) && s.t > v ->
             raise (Miss (Printf.sprintf "pc %d: an At_t deadline met %d cycles late" s.pc (s.t - v)))
+        | Some (v, sp) when (src0 = B.src_t || src1 = B.src_t) && v + sp - s.t >= Jscore.Core.Window.at_t_span ->
+            (* Window.at_t: the RTL reaches a T 2^15 or more ahead at once *)
+            raise (Miss (Printf.sprintf "pc %d: a deadline up to %d cycles ahead, past Window.at_t's %d" s.pc (v + sp - s.t) Jscore.Core.Window.at_t_span))
         | None when src0 = B.src_t || src1 = B.src_t ->
             (* was: taken 100000 cycles on, unchecked *)
             raise (Miss (Printf.sprintf "pc %d: a deadline at a T the check cannot follow (a Stamp plus constants and a bounded register)" s.pc))
