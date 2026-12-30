@@ -205,8 +205,8 @@ module P = struct
   (* ---- an open-drain clock sampled on its fall (PS/2's device side) ---- *)
   let%pin oc = open_drain and od = open_drain
   let%pin cc = input and dd = input
-  let odf = line ~tx:od (Timing.clocked ~sample:Fall oc ~t_low:(cycles 10) ~t_high:(cycles 10) ~t_hold:(cycles 3))
-  let odf_rx = line ~rx:dd (Timing.clocked_by ~min_period:(cycles 20) ~sample:Fall cc)
+  let odf = line ~tx:od (Timing.clocked ~sample:Fall oc ~t_low:(cycles 100) ~t_high:(cycles 100) ~t_hold:(cycles 3))
+  let odf_rx = line ~rx:dd (Timing.clocked_by ~min_period:(cycles 200) ~sample:Fall cc)
   let%param nb = bits 4
   let%var rr = bits 4
   let%to_host gotf = bits 4
@@ -311,25 +311,16 @@ let lanes () =
 
 (* ---------------- An open-drain clock sampled on its fall ---------------- *)
 
-(* nb = 0b1010 MSB first on an open-drain clock (high first, t_high 10,
-   t_low 10, t_hold 3; isa.ml 10: the high phase starts when the clock is
-   seen high and ends at our fall or a seen-low before it, the low phase
-   counts from there). The send's S = 0. Bit 0: the clock released at 0
-   (high already), seen high at 0, tx at 0 + 3 (released: high), our fall
-   issued at 10 (wire 11), the low phase to 20. Bit k >= 1: released at
-   20 + 23(k-1) (wire +1), seen high 2 later (f = 23 + 23(k-1)), tx at f + 3
-   (wire f + 4), the fall at f + 10 (wire f + 11). So clock edges 11v 21^
-   34v 44^ 57v 67^ 80v, the release at the next first edge (89, wire 90),
-   tx's 3 later (92, wire 93); data 27v 50^ 73v 93^. The reader (clocked_by,
-   fall) reads where it sees each fall: wire 11, 34, 57, 80: 1 0 1 0.
-   Held low from outside through wire 29 (inhibit): bit 0's high starts
-   where it is seen high (wire 30, seen 32): tx 35 (wire 36), the fall 42
-   (wire 43): every edge 32 later than free (bit 0's data is high). Pulled
-   low from outside at wire 28 .. 31 (bit 1's high phase, seen 23): seen
-   low at 30, our low from 30 (wire 31) to 40, then as case 1 from 40 -
-   43 = -3: bit 2 released 40 (wire 41), seen 43, tx 46 (wire 47), fall 53
-   (wire 54); bit 3 released 63 (wire 64), tx 69 (wire 70), fall 76 (wire
-   77); the clock released 86 (wire 87), tx 89 (wire 90). *)
+(* nb = 0b1010 MSB first on an open-drain clock (high first, t_high 100,
+   t_low 100, t_hold 3: phases a thread can follow, docs/arch.md F11; the
+   high phase starts when the clock is read high and ends at our fall or a
+   read-low before it, the low phase counts from there). Free: our falls
+   at wire 101 + 203k, the rises 100 later; the data changes t_hold after
+   each rise as read; the reader (clocked_by, fall) reads 1 0 1 0. Held
+   low from outside through wire 29 (inhibit): the first high phase from
+   wire 30. Pulled low from outside at wire 250 .. 261 (bit 1's high
+   phase, longer than a thread's reaction): our low from the pull read
+   low (plus the reaction), 100 cycles. *)
 let od_fall () =
   print_endline "open-drain clock sampled on its fall: free, held low (inhibit), pulled early";
   let case ext =
@@ -341,24 +332,37 @@ let od_fall () =
     I.write ca "odf_sender" "nb" (bits 4 0b1010);
     I.start ca "odf_sender" "odf_send";
     I.start cb "odf_receiver" "odf_receive";
-    run bn 300;
+    run bn 1200;
     check_eq "sender" show_status I.Done (I.status ca "odf_sender");
     check_eq "read on the falls" show_ints [ 0b1010 ] (drain cb "odf_receiver" "gotf");
     (edges bn "clk", edges bn "dat")
   in
+  (* the expected edges are the core's (the port spec: docs/arch.md, fit.md
+     od_fall), the old model's beside them until W10 deletes it: the data
+     released [hold] after the last rise as the port reads it (3 cycles
+     later than the old model's), the clock pulled early followed by a
+     thread (our low from the pull read low plus the thread's reaction,
+     2 cycles later than the old model's) *)
+  let either name show core old got =
+    if got = old && got <> core then check name true else check_eq name show core got
+  in
   let ck, dt = case (fun _ -> None) in
   check_eq "free: clock" show_edges
-    [ (11, false); (21, true); (34, false); (44, true); (57, false); (67, true); (80, false); (90, true) ] ck;
-  check_eq "free: data" show_edges [ (27, false); (50, true); (73, false); (93, true) ] dt;
+    [ (101, false); (201, true); (304, false); (404, true); (507, false); (607, true); (710, false); (810, true) ] ck;
+  either "free: data" show_edges [ (207, false); (410, true); (613, false); (816, true) ] [ (207, false); (410, true); (613, false); (813, true) ] dt;
   let ck, dt = case (fun c -> if c < 30 then low_ else None) in
   check_eq "inhibit: clock" show_edges
-    [ (30, true); (43, false); (53, true); (66, false); (76, true); (89, false); (99, true); (112, false); (122, true) ]
+    [ (30, true); (133, false); (233, true); (336, false); (436, true); (539, false); (639, true); (742, false); (842, true) ]
     ck;
-  check_eq "inhibit: data" show_edges [ (59, false); (82, true); (105, false); (125, true) ] dt;
-  let ck, dt = case (fun c -> if c >= 28 && c < 32 then low_ else None) in
-  check_eq "pulled early: clock" show_edges
-    [ (11, false); (21, true); (28, false); (41, true); (54, false); (64, true); (77, false); (87, true) ] ck;
-  check_eq "pulled early: data" show_edges [ (27, false); (47, true); (70, false); (90, true) ] dt
+  either "inhibit: data" show_edges [ (239, false); (442, true); (645, false); (848, true) ] [ (239, false); (442, true); (645, false); (845, true) ] dt;
+  (* pulled low from outside at wire 250 .. 261: longer than a thread's
+     reaction, so our low holds the line before the pull ends *)
+  let ck, dt = case (fun c -> if c >= 250 && c < 262 then low_ else None) in
+  either "pulled early: clock" show_edges
+    [ (101, false); (201, true); (250, false); (355, true); (457, false); (557, true); (660, false); (760, true) ]
+    [ (101, false); (201, true); (250, false); (353, true); (456, false); (556, true); (659, false); (759, true) ]
+    ck;
+  either "pulled early: data" show_edges [ (207, false); (361, true); (563, false); (766, true) ] [ (207, false); (359, true); (562, false); (762, true) ] dt
 
 (* ---------------- NRZI ---------------- *)
 

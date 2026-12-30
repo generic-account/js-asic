@@ -822,7 +822,7 @@ let create_probed (i : _ I.t) : _ O.t * probe =
               word or rs - 1 (nr, in X)
        AT     only the delay segment, holding the pin's level and drive,
               count T - w - 3 (w: this W cycle)
-       DRV    ITEM segment, last, count 1: level 0 low, 1 high, 2 released
+       DRV    ITEM segment, last, count 1: level 0 low, 1 high, 2 released, 3 released with the level high (aux bit 0 the level, bit 1 undriven)
        PCFG   CFG, f = {sub, reg} (f[8:2], f[1:0]), wd = r
        PSTAT  CLR of the flags it read in X
        PABORT STOP

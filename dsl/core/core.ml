@@ -79,7 +79,8 @@
    Rules settled by the prototype (r5-interp, r5-lower):
    - an item's start is its first level on the pad: from idle the window
      is [now + 3, +inf) (E_change at now + 2, Port_spec); [At t] puts it
-     there exactly, and needs t - now in 5..4098 (else flag late);
+     there exactly, and needs t - now in Window.at (5..4098; else flag
+     late);
    - a pin is at its line's idle level from load: the first Config of a
      pin, before any blocking statement of the entry block, is the
      image's (load time: [Load], below), and every Config puts the pin
@@ -90,9 +91,12 @@
      register holds its form (msb: top-aligned; lsb: reflected low);
    - a port has one edge selection: [start_on], [resync] and [Edges]
      must agree; Clock_in samples one edge;
-   - a Rate phase or Seg length is exact up to 4095 cycles, or a
-     multiple of 16 up to 65520, or of 256 up to 1048320 (the port's
-     tick); others are refused, not rounded;
+   - a Rate phase is exact up to 4095 cycles, or a multiple of 16 up
+     to 65520, or of 256 up to 1048320 (the port's tick); others are
+     refused, not rounded. A Seg length is exact up to 65535 (the
+     compiler chains segments of at most 4095); a run-time one is
+     bounded by its range (its registers' widths, its constants), which
+     must lie within 0..4095;
    - a coder starts each item from idle with its line's idle level
      (coder.idle; Released is High, the pull-up), as tport 4 does;
    - blocks fall through to the next; in one cycle a Wait's event wins
@@ -129,7 +133,10 @@ type table = { t_name : string; t_id : int; t_len : int; t_init : int array opti
 
 (* ---- condition entries ---- *)
 type src = Spin of pin | Sentry of int | Sflag of reg
-type cmode = Plain | Held of int (* cycles high before it is *) | Count (* rises counted *) | Count_to of int
+(* the entry's contract (hw/src/cond_spec.ml), and its modes *)
+module Cond_spec = Js_asic.Cond_spec
+
+type cmode = Cond_spec.cmode = Plain | Held of int (* cycles high before it is *) | Count (* rises counted *) | Count_to of int
 type cond = { k : int; a : src; b : src option; lut : int (* 16 bits over b' b a' a *); mode : cmode }
 
 type event =
@@ -159,7 +166,7 @@ type expr =
 type timing =
   | Rate of { a : expr; b : expr } (* a bit: change, read a later, the next change b later *)
   | Clock_in of { clock : pin; sample : edge; hold : int (* the change comes hold after the other edge *) }
-  | Clock_out of { clock : pin; a : int; b : int; cpol : bool; cpha : bool; od_clock : bool; stretch : int option (* the most a pause may add; None: any *) }
+  | Clock_out of { clock : pin; a : expr; b : expr (* as Rate's: the phase from a change to the read, the read to the next change *); cpol : bool; cpha : bool; od_clock : bool; stretch : int option (* the most a pause may add; None: any *) }
   | Edges of edge (* no items: each selected edge's cycle is a result *)
 
 type coder = {
@@ -230,8 +237,17 @@ let version = 1
 (* ==== Window: the target's timing freedom (the one definition) ==== *)
 module Window = struct
   (* where an item put at [now] on an idle port may start (its first level on the pad) *)
-  let start_lat = 3 (* the first level on the pad *)
+  let start_lat = Chip_pkg.Pkg.port_start (* 3: the first level on the pad *)
   let start ~now = (now + start_lat, max_int)
+
+  (* the T a [Put ... (Some t)] may name: exact there if t - now is in
+     this window (Pkg.at_min..at_max, 5..4098; else the port's flag late).
+     The reference's now is the Put's; the target's is its AT's write (W),
+     later by the code between its TIME and its AT: the schedule check
+     (core_time.ml) holds that code to this same window from the TIME's
+     own cycle, so a margin the chip cannot meet at the slots it has is a
+     refusal, not a late item *)
+  let at ~now = (now + Chip_pkg.Pkg.at_min, now + Chip_pkg.Pkg.at_max)
 
   (* a paused clock's next item, the one before ended at [fin] *)
   let paused ~fin ~stretch = (fin, match stretch with None -> max_int | Some m -> fin + m)
@@ -285,23 +301,43 @@ module Load = struct
       [] pr.transactions
 end
 
-(* ==== Host: values wider than a word (the one definition) ====
-   The core's registers and FIFO words are 16 bits; the host's values may
-   be wider. A host value of w bits is ceil(w / 16) words, the low word
-   first (hw/src/bhost.ml's split, the page's and the ring's order):
-   - a param, result or var [n] of w > 16 bits is the registers [n] (bits
-     15..0), [n.1] (31..16), [n.2], ...: [part] reads a register's name;
-   - a FIFO element of w > 16 bits is that many words, pushed (popped) in
-     that order; the program pops (pushes) them one by one. *)
+(* ==== Host: wide host values (the one definition) ====
+   Registers are 16 bits; a host value of more (a 32-bit param, result)
+   is several registers, word k (bits 16k up) named [name#k] (k >= 1),
+   word 0 [name]: the host writes and reads the value whole, the words
+   are where the image's page has them (the old process's reg, word k).
+   A channel element wider than 16 bits is that many words in the ring,
+   low word first, as the host pushes and pops them. *)
 module Host = struct
-  let part name =
-    match String.rindex_opt name '.' with
-    | Some i -> (
-        match int_of_string_opt (String.sub name (i + 1) (String.length name - i - 1)) with
-        | Some k when k > 0 -> (String.sub name 0 i, k)
-        | _ -> (name, 0))
+  (* a register's host name and word *)
+  let word name =
+    match String.rindex_opt name '#' with
+    | Some i -> (match int_of_string_opt (String.sub name (i + 1) (String.length name - i - 1)) with Some k when k >= 1 -> (String.sub name 0 i, k) | _ -> (name, 0))
     | None -> (name, 0)
 
-  let name base k = if k = 0 then base else Printf.sprintf "%s.%d" base k
-  let words w = (w + 15) / 16
+  let name base k = if k = 0 then base else Printf.sprintf "%s#%d" base k
+  let words width = (width + 15) / 16
+end
+
+(* ==== Wiring: one driver a pin (the one definition) ====
+   A chip pin is one port (bchip: no pin_share), so at most one instance
+   of a program may drive it: two instances placing a pin with a driving
+   direction (Out, Od, Io) are refused, whatever their programs do (W7e's
+   push_pull). Several may read it (In). A bus of two nodes is two pins
+   tied on the board (a wired-AND outside the chip). [placed] is each
+   instance's name, its process and where it places a pin (a chip pin's
+   key); the first pin two of them drive, and those instances. *)
+module Wiring = struct
+  let drives = function `In -> false | `Out | `Od | `Io -> true
+
+  let shared_drive (placed : (string * process * (pin -> 'k option)) list) =
+    let tbl = Hashtbl.create 16 in
+    List.iter
+      (fun (name, pr, at) ->
+        List.iter
+          (fun (p, dir) ->
+            if drives dir then match at p with Some k -> Hashtbl.replace tbl k (name :: Option.value ~default:[] (Hashtbl.find_opt tbl k)) | None -> ())
+          pr.pins)
+      placed;
+    Hashtbl.fold (fun k names acc -> match (acc, names) with None, _ :: _ :: _ -> Some (k, List.rev names) | _ -> acc) tbl None
 end

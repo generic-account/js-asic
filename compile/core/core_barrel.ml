@@ -19,7 +19,7 @@ let place ?(min_period = []) (ii : Ir.instance) : Core_lower.place =
         | Some (_, ph) -> port_of_phys ph
         | None -> raise (Core_lower.Unsupported (Printf.sprintf "pin %s: not placed by %s" p.p_name ii.i_name)));
     (* a wide host name's part (Core.Host) is the old reg's *)
-    reg_id = (fun n -> let n, _ = Co.Host.part n in List.find_map (fun (_, name, id, _) -> if name = n then Some id else None) regs);
+    reg_id = (fun n -> List.find_map (fun (_, name, id, _) -> if name = n then Some id else None) regs);
     chan_id = (fun n -> Hashtbl.fold (fun id (c : Ir.channel) acc -> if c.chan_name = n then Some id else acc) chans None);
     min_period = (fun n -> List.assoc_opt n min_period);
   }
@@ -83,7 +83,16 @@ let compile_program ~lookup ~board (ir : Ir.program) (old : Jscompile.Barrel.ins
   let cores = List.map (fun ii -> (ii, lookup ii)) ir.instances in
   let prs = List.filter_map (fun (ii, x) -> Option.map (fun (pr, _) -> (ii, pr)) x) cores in
   let words, rows, packed, err =
-    match bank prs with Ok (w, n, f) -> (w, n, Some f, None) | Error m -> ([], 0, None, Some m)
+    match bank prs with Ok (w, n, f) -> (w, n, Some f, None) | Error m -> ([], 0, None, Some ("bank: " ^ m))
+  in
+  (* one driver a pin (Co.Wiring): the image is refused *)
+  let err =
+    match
+      Co.Wiring.shared_drive
+        (List.map (fun ((ii : Ir.instance), pr) -> (ii.i_name, pr, fun (p : Co.pin) -> List.find_map (fun ((q : Ir.pin), ph) -> if q.pin_name = p.p_name then Some ph else None) ii.pins)) prs)
+    with
+    | Some (ph, names) -> Some (Printf.sprintf "pin %s driven by %s (one driver a pin: tie two pins on the board)" (match ph with Ir.Ui i -> Printf.sprintf "ui%d" i | Uo i -> Printf.sprintf "uo%d" i | Uio i -> Printf.sprintf "uio%d" i) (String.concat " and " names))
+    | None -> err
   in
   let insts =
     List.map2
@@ -92,7 +101,7 @@ let compile_program ~lookup ~board (ir : Ir.program) (old : Jscompile.Barrel.ins
         | None -> (bi, None)
         | Some (pr, min_period) -> (
             match err with
-            | Some m -> ({ bi with error = Some ("core: bank: " ^ m); lowered = None }, None)
+            | Some m -> ({ bi with error = Some ("core: " ^ m); lowered = None }, None)
             | None ->
                 let c = compile ~min_period ?packed ~board ii pr in
                 (c.inst, Some c)))

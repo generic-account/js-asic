@@ -269,6 +269,12 @@ module Make (C : Hardcaml.Comb.S) = struct
     pin1 : t; nets1 : t;
   }
 
+  (* field by field (a ghost's registers: [map2 (fun w n -> w <== reg n) ...]) *)
+  let map2 f (a : state) (b : state) : state =
+    { mode = f a.mode b.mode; xr = f a.xr b.xr; xc = f a.xc b.xc; xt = f a.xt b.xt; xu = f a.xu b.xu; xcd = f a.xcd b.xcd; a = f a.a b.a; b = f a.b b.b; q0v = f a.q0v b.q0v; q0s = f a.q0s b.q0s; q0dat = f a.q0dat b.q0dat; q0n = f a.q0n b.q0n; q0tx = f a.q0tx b.q0tx; q0keep = f a.q0keep b.q0keep; q0last = f a.q0last b.q0last; q0rep = f a.q0rep b.q0rep; q0seg = f a.q0seg b.q0seg; q0mon = f a.q0mon b.q0mon; q0arb = f a.q0arb b.q0arb; q0raw = f a.q0raw b.q0raw; q0fol = f a.q0fol b.q0fol; q1v = f a.q1v b.q1v; q1dat = f a.q1dat b.q1dat; q1n = f a.q1n b.q1n; q1tx = f a.q1tx b.q1tx; q1keep = f a.q1keep b.q1keep; q1last = f a.q1last b.q1last; q1rep = f a.q1rep b.q1rep; q1seg = f a.q1seg b.q1seg; q1mon = f a.q1mon b.q1mon; q1arb = f a.q1arb b.q1arb; q1raw = f a.q1raw b.q1raw; q1fol = f a.q1fol b.q1fol; gy = f a.gy b.gy; gk = f a.gk b.gk; gfull = f a.gfull b.gfull; gacc = f a.gacc b.gacc; gres = f a.gres b.gres; gbuf = f a.gbuf b.gbuf; gn = f a.gn b.gn; glast = f a.glast b.glast; gfl = f a.gfl b.gfl; glvl = f a.glvl b.glvl; gdrv = f a.gdrv b.gdrv; glane = f a.glane b.glane; gph = f a.gph b.gph; gcnt = f a.gcnt b.gcnt; gtgt = f a.gtgt b.gtgt; gseg = f a.gseg b.gseg; gsraw = f a.gsraw b.gsraw; gfol = f a.gfol b.gfol; ghunt = f a.ghunt b.ghunt; ghist = f a.ghist b.ghist; cs = f a.cs b.cs; cpl = f a.cpl b.cpl; caux = f a.caux b.caux; cfresh = f a.cfresh b.cfresh; pin1 = f a.pin1 b.pin1; nets1 = f a.nets1 b.nets1 }
+
+  let map f a = map2 (fun x _ -> f x) a a
+
   type inputs = {
     wr : t; op : t; (* 2 *) f : t; (* 13 *) wd : t; (* 16 *) rd : t;
     pin_s : t; lane_s : t; (* 3 *) nets : t; (* 4 *) tbase : t; (* 16 *)
@@ -327,9 +333,25 @@ module Make (C : Hardcaml.Comb.S) = struct
       flags = s.gfl;
       busy = s.q0v |: s.q1v |: ~:(s.gph ==:. ph_off) }
 
+  (* the cycle's events, as [step] decides them (what the proofs observe:
+     tport_props checks the RTL makes exactly these, and times them by
+     [Times]) *)
+  type ev = {
+    pech : t; (* an E_change (or the end of a segment / an idle check) *)
+    perd : t; (* an E_read *)
+    start : t; startseg : t; startword : t; nextb : t; word_ev : t;
+    idle : t; (* an E_change with nothing eligible *)
+    gpark : t; (* es: the pin released to wait for the edge *)
+    elig : t; edge_wait : t; head_in_buf : t; in_buffer : t;
+    lost : t; lastr : t; keep : t; (* the word keeps its reads (after a loss) *)
+    rearm : t; pop0 : t; push0 : t; push1 : t; head_from_q1 : t;
+    w_stop : t; fire : t; tsel : t; tgt_sc : t;
+    ed : t; eprev : t; (* a selected edge now; the edge source a cycle ago *)
+  }
+
   module Step = Linecoder.Step (C)
 
-  let step p (s : state) (i : inputs) : state =
+  let step_ev p (s : state) (i : inputs) : state * ev =
     let d = p.d and w = p.w and tk = p.tk and lb = lb p in
     (* the bus *)
     let op_is k = i.wr &: (i.op ==:. k) in
@@ -393,7 +415,7 @@ module Make (C : Hardcaml.Comb.S) = struct
     let bit0 = mux s.gk (bits_lsb s.q0dat) in
     (* lanes: the current TX nibble (MSB nibble first) *)
     let ln = m s Tport.m_lanes in
-    let tnib = mux s.gk (List.init (d / 4) (fun j -> select s.q0dat (d - 1 - (4 * j)) (d - 4 - (4 * j)))) in
+    let tnib = match List.init (d / 4) (fun j -> select s.q0dat (d - 1 - (4 * j)) (d - 4 - (4 * j))) with [ x ] -> x | l -> mux s.gk l in
     let cell =
       Step.step ~sb:p.sb ~row:(row cs_e) ~tx:s.q0tx ~bypass:s.q0raw ~d:bit0 ~c:rx ~pl:pl_e ~din:(bit s.xcd Linecoder.xc_din)
         ~dout:(bit s.xcd Linecoder.xc_dout) ~inv:(bit s.xcd Linecoder.xc_inv) ~base
@@ -416,7 +438,9 @@ module Make (C : Hardcaml.Comb.S) = struct
     let q1v' = pending_kept ~lost s.q1v in
     let rxbit = mux2 (con &: ~:(s.q0tx)) cell.bit rx in
     (* lanes: a read shifts the 4 pins into the low nibble *)
-    let acc_sh = mux2 ln (select s.gacc (d - 5) 0 @: i.lane_s @: i.pin_s) (rxbit @: select s.gacc (d - 1) 1) in
+    let acc_1 = rxbit @: select s.gacc (d - 1) 1 in
+    (* (without lanes, mode bit 15 is masked: ln is 0) *)
+    let acc_sh = if p.lanes then mux2 ln (select s.gacc (d - 5) 0 @: i.lane_s @: i.pin_s) acc_1 else acc_1 in
     (* hunt: reads are not the word's until the last n (idle_lvl before)
        are its data, newest at bit 0 *)
     (* with the coder the hunt compares the cells c' (after inv and dout),
@@ -482,7 +506,7 @@ module Make (C : Hardcaml.Comb.S) = struct
        count of a word ended by until) *)
     let marker = of_int ~width:d (1 lsl (d - 1)) in
     let acc0 v = mux2 un marker v in
-    {
+    ( {
       mode = mux2 (cfgw Tport.r_mode) (mask_mode i.wd) s.mode;
       xr = mux2 (cfgx Tport.x_rnet) (sel_bottom i.wd 3) s.xr;
       xc = mux2 (cfgx Tport.x_ck) (sel_bottom i.wd 4) s.xc;
@@ -546,17 +570,24 @@ module Make (C : Hardcaml.Comb.S) = struct
       cfresh = prio ~default:s.cfresh [ (stop_like |: idle |: startseg, vdd); (word_ev, gnd) ];
       pin1 = i.pin_s;
       nets1 = i.nets;
-    }
+    },
+    { pech; perd; start; startseg; startword; nextb; word_ev; idle; gpark; elig; edge_wait; head_in_buf;
+      in_buffer = s.q1v |: head_in_buf; lost; lastr; keep = keep'; rearm; pop0; push0; push1; head_from_q1;
+      w_stop; fire; tsel; tgt_sc; ed; eprev } )
+
+  let step p s i = fst (step_ev p s i)
 
   (* the barrel's AT (barrel.ml W, the @T guard H3) for an item exact at
      [t] (its first level on the pad at t), written in cycle [now]: the
      delay segment (f, wd), holding the pin's level [lvl] and drive [drv];
-     marked late unless 5 <= t - now <= 4098 on an idle port. [t] and
-     [now] are 16-bit. The item itself is the next command (by t - 3). *)
+     marked late unless Pkg.at_min <= t - now <= Pkg.at_max (5..4098) on
+     an idle port. [t] and [now] are 16-bit. The item itself is the next
+     command (by t - 3). *)
   let at_seg ~t ~now ~busy ~lvl ~drv =
-    let delay = t -: now -:. 3 in
-    let d_past = msb delay |: (select delay 15 1 ==:. 0) in
-    let d_far = ~:(msb delay) &: (select delay 14 12 <>:. 0) in
+    let st = Chip_pkg.Pkg.port_start in
+    let delay = t -: now -:. st in
+    let d_past = msb delay |: (delay <:. Chip_pkg.Pkg.at_min - st) in
+    let d_far = ~:(msb delay) &: (delay >:. Chip_pkg.Pkg.at_max - st) in
     let late = d_past |: d_far |: busy in
     let delay = mux2 d_past (of_int ~width:16 1) (mux2 d_far (of_int ~width:16 4095) delay) in
     let fb k = of_int ~width:Tport.f_width (1 lsl k) in
