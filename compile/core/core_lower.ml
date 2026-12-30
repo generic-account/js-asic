@@ -69,7 +69,7 @@ type place = {
   port : pin -> int; (* chip port (Bisa.port_of_pin) *)
   reg_id : string -> int option; (* the old process's IR reg id of a host-visible name *)
   chan_id : string -> int option; (* the old process's IR channel id *)
-  min_period : string -> int option; (* hint: a Clock_in clock pin's shortest period (the core does not say) *)
+  min_period : string -> int option; (* hint: a Clock_in clock pin's shortest period, or a run-time Rate pin's shortest bit (the core does not say) *)
 }
 
 type env = {
@@ -325,7 +325,13 @@ let tinfo_of e k (pn : pin) (c : coder) =
   (* a coded line's bit: at least the code's fewest cells a bit (a cell is a + b) *)
   let cpb = if c.code = Linecoder.nrz then 1 else match Linecoder.cells_per_bit c.code with lo, _ -> max 1 lo | exception _ -> 1 in
   match c.timing with
-  | Rate { a; b } -> { p = k; p_top = cpb * (cv a + cv b); sample = cv a; ours_clock = false; pause = false; free = false }
+  | Rate { a = K a; b = K b } -> { p = k; p_top = cpb * (a + b); sample = a; ours_clock = false; pause = false; free = false }
+  | Rate { a; b } -> (
+      (* a run-time rate: the board's shortest bit for the pin (its
+         registry hint, as a Clock_in's min_period), else a and b of 8 *)
+      match e.pl.min_period pn.p_name with
+      | Some m -> { p = k; p_top = cpb * m; sample = (match a with K n -> n | _ -> m / 2); ours_clock = false; pause = false; free = false }
+      | None -> { p = k; p_top = cpb * (cv a + cv b); sample = cv a; ours_clock = false; pause = false; free = false })
   | Clock_in { clock; _ } ->
       let mp = match e.pl.min_period clock.p_name with Some m -> m | None -> 10 in
       ignore pn;
@@ -336,7 +342,9 @@ let tinfo_of e k (pn : pin) (c : coder) =
       let ours = List.mem clock.p_id e.driven in
       { p = k; p_top = mp; sample = mp / 2; ours_clock = ours; pause = ours; free = ours }
   | Clock_out { a; b; stretch; _ } -> { p = k; p_top = cv a + cv b; sample = cv a; ours_clock = true; pause = stretch <> None; free = false }
-  | Edges _ -> { p = k; p_top = 1; sample = 0; ours_clock = false; pause = false; free = false }
+  (* a stamp port has no items: its results are the pin's edges (outside
+     time), so the schedule check keeps no timeline for it *)
+  | Edges _ -> { p = k; p_top = 1; sample = 0; ours_clock = false; pause = false; free = true }
 
 let need_pin e k m x =
   let m0, x0 = Option.value ~default:(0, []) (List.assoc_opt k e.pneeds) in
@@ -1210,6 +1218,7 @@ let lower ?(nregs = 6) ?(packed = fun _ -> None) ?(share = false) (pl : place) (
     { Lay.empty with
       homes;
       chans = lay_chans;
+      depths = List.map2 (fun id c -> (id, c.depth)) lay_chans chans;
       ports = List.map (fun (p, _) -> ([ pl.port p ], [], None)) pr.pins;
       tables = List.rev !tdata;
       nets = List.rev e.netl;

@@ -18,6 +18,7 @@ let place ?(min_period = []) (ii : Ir.instance) : Core_lower.place =
         match List.find_opt (fun ((q : Ir.pin), _) -> q.pin_name = p.p_name) ii.pins with
         | Some (_, ph) -> port_of_phys ph
         | None -> raise (Core_lower.Unsupported (Printf.sprintf "pin %s: not placed by %s" p.p_name ii.i_name)));
+    (* a wide host name's part (Core.Host) is the old reg's *)
     reg_id = (fun n -> List.find_map (fun (_, name, id, _) -> if name = n then Some id else None) regs);
     chan_id = (fun n -> Hashtbl.fold (fun id (c : Ir.channel) acc -> if c.chan_name = n then Some id else acc) chans None);
     min_period = (fun n -> List.assoc_opt n min_period);
