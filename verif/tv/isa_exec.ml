@@ -6,7 +6,7 @@
    timing: the timing contract, Barrel_check / Barrel_time, is assumed).
 
    Port model (docs/verification.md, "ISA port model"):
-   - an item op (OUT, OUTC) is a word of n bits: n slots on its line, in
+   - an item op (OUT) is a word of n bits: n slots on its line, in
      wire order, made when the op is accepted. tx: we drive (oe), else
      released; keep: its n reads are a result, queued; mon / arb: each
      driven bit is read and compared (sticky mis; lost: a 1 sent and a 0
@@ -414,11 +414,6 @@ let step_op env st : (st, fin) Either.t list =
             let st = { st with cph = IM.add c (empty, n - (if pair then 2 else 1)) st.cph } in
             ok (if empty then none st else take st)
         | _ -> [ Either.Left (take (phase (emit st (E.Avail (c, true))) false)); Either.Left (none (phase (emit st (E.Avail (c, false))) true)) ])
-  | Chk { ch } ->
-      let c = env.chan_of (chan_id env ch) in
-      let d, st = sample st (Printf.sprintf "data:%d" c.chan_id) in
-      let r, st = sample st (Printf.sprintf "room:%d" c.chan_id) in
-      ok { st with fl = { st.fl with z = S.bnot d; c = r } }
   | Out { p; r; f; _ } when f.seg ->
       (* a segment (pulse lines): a level (tx: driven, keep: high) for r
          counts of the port's tick; an item *)
@@ -428,14 +423,6 @@ let step_op env st : (st, fin) Either.t list =
         let level = if not f.tx then Protodsl.Ir.Released else if f.keep then High else Low in
         ok (emit (set_port st p { pt with rep = None; idle = false }) (E.Seg { sline = line_key env p; level; len = st.r.(r) }))
   | Out { p; r; n; f; msb } -> List.concat_map (fun (n, st) -> put_word env p st { wn = n; wtx = wire_bits st.r.(r) n ~msb; wf = f }) (counts st n)
-  | Outc { p; ch; n; f; msb } ->
-      let c = chan_id env ch in
-      let pt = port st p in
-      if pt.drop then ok (set_port st p { pt with drop = false })
-      else
-        let v, st = host_input env st c in
-        let st = emit st (E.Pop (c, [ v ])) in
-        put_word env p st { wn = n; wtx = wire_bits v n ~msb; wf = f }
   | At { p } ->
       (* a delay segment: no slot; an item (the repeat stops) *)
       let st, pt = made env p st in

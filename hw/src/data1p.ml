@@ -2,7 +2,7 @@
    One_port; bchip.ml wires it): one RM_IHPSG13_1P_1024x16 port shared by
    the threads and the host, where the 2P chip gives the host port B.
 
-   - The threads' request (X: LD, ST, LDX, STX, PUSH, POP, OUTC, INC;
+   - The threads' request (X: LD, ST, LDX, STX, PUSH, POP, INC;
      [t_req] is X holding one, blocked or not) always has the port: their
      timing is the 2P chip's, cycle for cycle.
    - The host's word write (a data word or a channel push: [h_wr], the

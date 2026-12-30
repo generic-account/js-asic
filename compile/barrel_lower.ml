@@ -2486,7 +2486,7 @@ let rx_item st fr n =
        fine: that path aborts the port *)
     let movable (o : B.op) =
       match o with
-      | Out { p; _ } | In { p; _ } | At { p } | Drv { p; _ } | Pcfg { p; _ } | Pabort { p } | Outc { p; _ } | Inc { p; _ } | Pstat { p; _ } -> p <> fr.port
+      | Out { p; _ } | In { p; _ } | At { p } | Drv { p; _ } | Pcfg { p; _ } | Pabort { p } | Inc { p; _ } | Pstat { p; _ } -> p <> fr.port
       | Call _ | Ret | Jmp _ | Wait _ | Done | Fail _ | On _ | Off _ | Dbnz _ -> false
       | B { cc = Always; _ } -> false
       | _ -> true
@@ -3913,7 +3913,7 @@ and drain_checked st fr =
   let targets = lazy (List.filter_map (function C.Op o -> C.target o | C.Lab _ -> None) st.c.rev) in
   let touches (o : B.op) =
     match o with
-    | Out { p; _ } | In { p; _ } | At { p } | Drv { p; _ } | Pcfg { p; _ } | Pabort { p } | Outc { p; _ } | Inc { p; _ } | Pstat { p; _ } | Rdp { p; _ } -> p = port
+    | Out { p; _ } | In { p; _ } | At { p } | Drv { p; _ } | Pcfg { p; _ } | Pabort { p } | Inc { p; _ } | Pstat { p; _ } | Rdp { p; _ } -> p = port
     | Call _ | Ret | Done | Fail _ | On _ | Off _ -> true
     | _ -> false
   in
@@ -3929,11 +3929,6 @@ and drain_checked st fr =
         else
           let o1 = B.Out { o with f = { o.f with keep = true } } in
           (keep o0 o1 o.n, Some (C.Op o1 :: rest))
-    | C.Op (Outc o as o0) :: rest when o.p = port ->
-        if o.f.keep then (`Drained, None)
-        else
-          let o1 = B.Outc { o with f = { o.f with keep = true } } in
-          (keep o0 o1 (B.N o.n), Some (C.Op o1 :: rest))
     | (C.Op (Out o) as c) :: rest when Some o.p = fr.cport -> let r, l = find rest in (r, Option.map (fun l -> c :: l) l)
     | (C.Op o as c) :: rest when (not (B.jumps o)) && not (touches o) -> let r, l = find rest in (r, Option.map (fun l -> c :: l) l)
     | (C.Lab lb as c) :: rest when not (List.mem lb (Lazy.force targets)) -> let r, l = find rest in (r, Option.map (fun l -> c :: l) l)
@@ -3980,7 +3975,7 @@ and arb_split st fr l e over =
   let rec scan acc = function
     | C.Op (On { target; _ }) :: _ when target = l -> Some acc
     | C.Op (Out { p; f; n = N k; _ } as o) :: rest when p = port && f.arb && not f.seg -> scan ((o, k) :: acc) rest
-    | C.Op (Out { p; _ } | In { p; _ } | At { p } | Drv { p; _ } | Pcfg { p; _ } | Pabort { p } | Outc { p; _ } | Inc { p; _ } | Pstat { p; _ } | Rdp { p; _ }) :: _
+    | C.Op (Out { p; _ } | In { p; _ } | At { p } | Drv { p; _ } | Pcfg { p; _ } | Pabort { p } | Inc { p; _ } | Pstat { p; _ } | Rdp { p; _ }) :: _
       when p = port -> None
     | C.Op o :: rest when (not (B.jumps o)) && (match o with Call _ | Ret | Done | Fail _ | On _ | Off _ -> false | _ -> true) -> scan acc rest
     | _ -> None
@@ -4647,7 +4642,7 @@ and item1 st fr ~sending (n : node) =
                  port op, jump or label *)
               let rec since acc = function
                 | C.Op (In { p; _ } as o) :: rest when p = fr.port -> Some (List.rev acc, o, rest)
-                | (C.Op o as i) :: rest when (not (B.jumps o)) && (match o with Out _ | In _ | At _ | Drv _ | Pcfg _ | Pabort _ | Outc _ | Inc _ | Pstat _ | Rdp _ | Call _ | Ret | Done | Fail _ | On _ | Off _ | Wait _ -> false | _ -> true) -> since (i :: acc) rest
+                | (C.Op o as i) :: rest when (not (B.jumps o)) && (match o with Out _ | In _ | At _ | Drv _ | Pcfg _ | Pabort _ | Inc _ | Pstat _ | Rdp _ | Call _ | Ret | Done | Fail _ | On _ | Off _ | Wait _ -> false | _ -> true) -> since (i :: acc) rest
                 | _ -> None
               in
               match since [] st.c.rev with
@@ -5115,19 +5110,10 @@ and stream st fr ~sending (s : node) =
       let dn = label st in
       let one_pass () =
         let plain_words = fr.crcs = [] && fr.pars = [] && fr.soft = None && fr.chars = None && fr.nrzi = None && el = None && unit_bits <= 16 && lanes fr.line = 1 && not fr.line.inverted (* lx-alpha *) in
-        (* r3-f (TV bug C): no OUTC for a send. OUTC blocks until its
-           word is there, where the DSL's underrun (no [~else_]) sends a
-           word of 0s; POP? (nowait: 0s when empty) and OUT do *)
-        let outc = false in
-        (* /r3-f *)
-        if sending && fr.oe && plain_words && outc then (
-          (* OUTC: the channel's word straight to the port *)
-          flush_pending st fr;
-          emit st (Outc { p = fr.port; ch = ci; n = unit_bits; f = flags fr; msb = msb fr });
-          clock_item st fr (N unit_bits);
-          event_ev st Ev_out unit_bits;
-          fr.last_out <- true)
-        else if (not (sending && fr.oe)) && plain_words && (not fr.keep) && fr.recv && fr.preclk = 0 && not fr.bitwise (* r4-skip; r4-fuzz2: any clock (dali's monitor) *) then (
+        (* r3-f (TV bug C): no OUTC for a send (it blocked until its word
+           was there, where the DSL's underrun sends a word of 0s; POP?
+           and OUT do). OUTC left ISA A at Bisa 6 (r5 W4). *)
+        if (not (sending && fr.oe)) && plain_words && (not fr.keep) && fr.recv && fr.preclk = 0 && not fr.bitwise (* r4-skip; r4-fuzz2: any clock (dali's monitor) *) then (
           let dst = match into with Some c -> chan_ix st c | None -> ci in
           if until <> None then emit st (Wait { src0 = B.src_port fr.port 1; src1 = usrc; target = dn });
           (* INC: the port's word straight to the channel *)
@@ -6922,11 +6908,6 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
               st.timed_ops <- o1 :: st.timed_ops;
               st.attr <- (o1, (match List.assq_opt o0 st.attr with Some c -> c | None -> st.cat)) :: st.attr;
               Some (C.Op o1 :: rest)
-          | C.Op (Outc o as o0) :: rest when o.p = port ->
-              let o1 = B.Outc { o with f = { o.f with last = true } } in
-              st.timed_ops <- o1 :: st.timed_ops;
-              st.attr <- (o1, (match List.assq_opt o0 st.attr with Some c -> c | None -> st.cat)) :: st.attr;
-              Some (C.Op o1 :: rest)
           | (C.Op (Out o) as c) :: rest when Some o.p = cport -> Option.map (fun r -> c :: r) (mark rest)
           (* a checked region's end (drain_checked): its IN and OFF; the
              word before them may be the last (else, on a timer line, the
@@ -6966,7 +6947,7 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
           | _ -> None
         and touches (o : B.op) =
           match o with
-          | Out { p; _ } | In { p; _ } | At { p } | Drv { p; _ } | Pcfg { p; _ } | Pabort { p } | Outc { p; _ } | Inc { p; _ } | Pstat { p; _ } | Rdp { p; _ } -> p = port
+          | Out { p; _ } | In { p; _ } | At { p } | Drv { p; _ } | Pcfg { p; _ } | Pabort { p } | Inc { p; _ } | Pstat { p; _ } | Rdp { p; _ } -> p = port
           | Call _ | Ret | Done | Fail _ | On _ | Off _ -> true
           | _ -> false
         and targets = lazy (List.filter_map (function C.Op o -> C.target o | C.Lab _ -> None) st.c.rev) in
@@ -6980,7 +6961,7 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
            the next wait would cut the ACK off before its bit *)
         let rec last_ours = function
           | C.Op (Out { p; f; _ }) :: _ when p = port -> f.tx && (not f.rep) && not f.keep
-          | C.Op (In { p; _ } | Pabort { p } | Pcfg { p; _ } | Drv { p; _ } | At { p } | Outc { p; _ } | Inc { p; _ }) :: _ when p = port -> false
+          | C.Op (In { p; _ } | Pabort { p } | Pcfg { p; _ } | Drv { p; _ } | At { p } | Inc { p; _ }) :: _ when p = port -> false
           | C.Op o :: rest when not (B.jumps o) -> last_ours rest
           | _ -> false
         in
@@ -6998,7 +6979,7 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
                 st.timed_ops <- o1 :: st.timed_ops;
                 st.attr <- (o1, (match List.assq_opt o0 st.attr with Some c -> c | None -> st.cat)) :: st.attr;
                 C.Op o1 :: mark (k - 1) rest
-            | C.Op (Out { p; _ } | In { p; _ } | Pabort { p } | Pcfg { p; _ } | Drv { p; _ } | At { p } | Outc { p; _ } | Inc { p; _ }) :: _ as rest when p = port -> rest
+            | C.Op (Out { p; _ } | In { p; _ } | Pabort { p } | Pcfg { p; _ } | Drv { p; _ } | At { p } | Inc { p; _ }) :: _ as rest when p = port -> rest
             | x :: rest -> x :: mark (k - 1) rest
             | [] -> []
           in
@@ -7625,7 +7606,7 @@ let hoist_lead st (x : xfer) ~w0 ~w1 ~busy =
      port is idle as the step starts, or the step itself waits for it
      first, and the step has no other op on it *)
   let port = x.x_port in
-  let on_port (o : B.op) = match o with Out { p; _ } | At { p } | In { p; _ } | Drv { p; _ } | Pcfg { p; _ } | Pstat { p; _ } | Pabort { p } | Outc { p; _ } | Inc { p; _ } | Rdp { p; _ } -> p = port | _ -> false in
+  let on_port (o : B.op) = match o with Out { p; _ } | At { p } | In { p; _ } | Drv { p; _ } | Pcfg { p; _ } | Pstat { p; _ } | Pabort { p } | Inc { p; _ } | Rdp { p; _ } -> p = port | _ -> false in
   let waits_idle = List.exists (function B.Pcfg { p; reg = 3; sub; _ } -> p = port && sub = Pm.x_wait | _ -> false) wops in
   let others = List.exists (fun o -> on_port o && not (match o with B.Pcfg { reg = 3; sub; _ } -> sub = Pm.x_wait | Drv _ -> true | _ -> false)) wops in
   (* a monitored send's ON (its ~else_ on the port's mismatch) arms before
@@ -7798,7 +7779,7 @@ and lx_xfer st inner (line : line) its ~mark ~from ~at ~on_edge ~else_ =
   let chars = match first_item its with Some (Chars _) -> true | _ -> false in
   let theirs = recv && (on_edge <> None || chars || line.coding = Manchester) in
   if theirs && at <> None && line.coding = Manchester then no "on a Manchester line (its start is its first transition, either way: a port start event, hardware ask 6)";
-  let is_item (o : B.op) = match o with Out { p; _ } | Outc { p; _ } -> p = port | _ -> false in
+  let is_item (o : B.op) = match o with Out { p; _ } -> p = port | _ -> false in
   let is_in (o : B.op) = match o with In { p; _ } | Inc { p; _ } -> p = port | _ -> false in
   let pending = ref [] in
   let hook w m f =
@@ -8946,7 +8927,7 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
          the setup goes to the entry, where the first start's pre-run
          takes it before go (spi_mode1's controller: CS low, hold 10, the
          receive's 7 setup ops) *)
-      let port_of (o : B.op) = match o with Pcfg { p; _ } | Out { p; _ } | In { p; _ } | Drv { p; _ } | At { p } | Pabort { p } | Outc { p; _ } | Inc { p; _ } | Pstat { p; _ } -> Some p | _ -> None in
+      let port_of (o : B.op) = match o with Pcfg { p; _ } | Out { p; _ } | In { p; _ } | Drv { p; _ } | At { p } | Pabort { p } | Inc { p; _ } | Pstat { p; _ } -> Some p | _ -> None in
       let to_entry moved out =
         let mp = List.filter_map (function C.Op o -> port_of o | C.Lab _ -> None) moved in
         let me = List.map (function C.Op o -> B.effects o | C.Lab _ -> B.effects Nop) moved in
@@ -8975,7 +8956,7 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
            cycle takes it, as the pre-run's *)
         let untimed_start l before =
           let timed (o : B.op) =
-            match o with Out _ | In _ | At _ | Drv _ | Outc _ | Inc _ | Wait _ | Addt _ | Sett _ | Time _ | On _ | Off _ | Call _ | Ret -> true | _ -> false
+            match o with Out _ | In _ | At _ | Drv _ | Inc _ | Wait _ | Addt _ | Sett _ | Time _ | On _ | Off _ | Call _ | Ret -> true | _ -> false
           in
           (* the code from the nearest entry label to l, in order *)
           let rec back acc = function
