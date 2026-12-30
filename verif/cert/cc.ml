@@ -1212,7 +1212,7 @@ let mk_ports (cert : cert) (pr : Core.process) =
 let mk_chans (cert : cert) (pr : Core.process) =
   List.map (fun (ch : Core.chan) -> match List.assoc_opt ch.c_name cert.chans with Some ix -> { ch; ix; ccq = Queue.create () } | None -> unsup "channel %s not in the certificate" ch.c_name) pr.chans
 
-let slots (cert : cert) = match cert.slots with Some k -> k | None -> unsup "no slot count"
+let slots (cert : cert) = match cert.slots with Some k -> k | None -> unsup "no slot count: the schedule check failed at every k (an unchecked image: never certified)"
 
 (* the start: the host has written the parameters (their homes) and
    starts the transaction at c *)
