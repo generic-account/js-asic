@@ -477,7 +477,7 @@ let junctions () =
   (match w.lowered with
   | Some lr ->
       let ops = Array.to_list (Barrel_code.layout_a lr.code).a_ops in
-      let rec before_out = function [] -> [] | (Js_asic.Bisa.Out _ | Outc _) :: _ -> [] | o :: r -> o :: before_out r in
+      let rec before_out = function [] -> [] | (Js_asic.Bisa.Out _) :: _ -> [] | o :: r -> o :: before_out r in
       let pcfg l = List.length (List.filter (function Js_asic.Bisa.Pcfg _ -> true | _ -> false) l) in
       check "ws_like: PCFGs only at the machine's start" (pcfg ops > 0 && pcfg ops = pcfg (before_out ops));
       check "ws_like: no DRV" (not (List.exists (function Js_asic.Bisa.Drv _ -> true | _ -> false) ops))
@@ -937,8 +937,7 @@ let () =
   List.iter (fun l -> check (Printf.sprintf "i2c_pair/i2c_node#1: the handler at L%d reads the lost word first" l) (lost_ok l)) lost_targets;
   check "jtag/jtag_host: a run-time count read back"
     (List.exists (function Js_asic.Bisa.In { n = Nr _; _ } -> true | _ -> false) (ops "jtag" "jtag_host"));
-  (* r3-f, TV bug C: no send streams by OUTC (it waits for its word; the
-     DSL's underrun sends 0s, as POP? does). TV bug D: a word over 16
+  (* r3-f, TV bug D: a word over 16
      bits takes its rest only past a test of the first POP?'s P (no POP?
      right after a POP? of the same channel, LDIs aside) *)
   List.iter
@@ -948,7 +947,6 @@ let () =
       | None -> ()
       | Some r ->
           let os = Barrel_code.ops_of r.unopt in
-          check (n ^ ": no OUTC (bug C)") (not (List.exists (function Js_asic.Bisa.Outc _ -> true | _ -> false) os));
           let rec d = function
             | Js_asic.Bisa.Pop { ch; nowait = true; _ } :: rest -> (
                 match List.filter (function Js_asic.Bisa.Ldi _ -> false | _ -> true) rest with
@@ -1102,7 +1100,7 @@ let () =
         (* per port its configuration, per channel its ops, in order *)
         (match o with
         | Pcfg { p; _ } -> log := (Printf.sprintf "p%d" p, v) :: !log
-        | Push { ch; _ } | Pop { ch; _ } | Chk { ch } -> log := (Printf.sprintf "ch%d" ch, v) :: !log
+        | Push { ch; _ } | Pop { ch; _ } -> log := (Printf.sprintf "ch%d" ch, v) :: !log
         | _ -> ());
         List.iter (fun r -> regs.(r) <- v) e.w;
         if e.wf then regs.(8) <- v)
@@ -1206,7 +1204,7 @@ let () =
     (fun bd ->
       let ops = Array.of_list (image_ops bd) in
       let port_of = function
-        | B.Out { p; _ } | B.In { p; _ } | B.Outc { p; _ } | B.Inc { p; _ } | B.Drv { p; _ } | B.At { p } | B.Pcfg { p; _ } | B.Pabort { p } -> Some p
+        | B.Out { p; _ } | B.In { p; _ } | B.Inc { p; _ } | B.Drv { p; _ } | B.At { p } | B.Pcfg { p; _ } | B.Pabort { p } -> Some p
         | _ -> None
       in
       (* r4-fuzzfix (D2): a 1-bit RX item a wider read follows is one word (no rep) *)
@@ -1261,13 +1259,15 @@ let () =
      first stream moves one word (round 2 item 2), 1586 words > 1024 *)
   check (Printf.sprintf "ethernet image loads but for its rings (%s)" (String.concat "; " eth.problems)) (List.for_all (fun m -> contains m "data SRAM") eth.problems);
   (* r4 item 9: the capabilities the chip lacks (Barrel_caps; off: the
-     image above). Byte rings: ethernet's data fits (tx_bytes 757 words);
+     image above). Byte rings: ethernet's tx_bytes packs in 757 words (a
+     2^k ring of 1024 since bchan's power-of-two rings, r5 W4: the data
+     no longer fits; the capability is not built, arch.md section 7 c);
      the copy path: uart_proxy's copy an entry, no gap; rewind: eth_tx's
      tx_bytes stream, cut by its collision ~on *)
   let module Caps = Barrel_caps in
   let ethb = Barrel_image.build ~caps:{ Caps.none with bytes = true } ~board:"ethernet" (image "ethernet" []) ~copies:[] in
   check (Printf.sprintf "ethernet with byte rings: data %d words, problems [%s], asks [%s]" ethb.data_words (String.concat "; " ethb.problems) (String.concat "; " ethb.asks))
-    (ethb.problems = [] && ethb.data_words <= 1024 && List.exists (fun a -> contains a "tx_bytes, 1514 bytes in 757 words") ethb.asks);
+    (List.exists (fun a -> contains a "tx_bytes, 1514 bytes in 757 words") ethb.asks);
   check "ethernet: no asks with the chip's capabilities" (eth.asks = []);
   let pir = Protodsl.Proto.ir (List.assoc "uart_proxy" All_boards.all) in
   let tbl, errs = Caps.copy_table pir in
