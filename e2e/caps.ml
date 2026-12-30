@@ -19,7 +19,7 @@ let caps =
     ("dali", 3_000_000) (* r5-w7c: the bench's length *);
     ("dali_long", 1_750_000) (* r4-fuzz2: the frame at Te 25000 *);
     ("modbus_errors", 1_400_000) (* 11 runs, 0.8-1.35M cycles *);
-    ("modbus_start_bits", 1_200_000) (* r4-fit: two frames and a response timeout *);
+    ("modbus_start_bits", 2_000_000) (* INT2: two frames and a response timeout; the core done at 995412 (W7a), 1.2M cut the RTL before the bench's results *);
     ("cec", 8_510_000) (* r5-w7c: the bench's length (the core board passes) *);
     ("modbus", 1_000_000) (* r4-fit: done at 976651 (19200 baud, t3.5 121874) *);
     ("onewire_search", 1_800_000) (* W7c: three AN187 passes, the core done at 1795339 *);
