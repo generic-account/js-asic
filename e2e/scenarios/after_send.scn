@@ -1,0 +1,16 @@
+scenario 1 after_send
+chip 0 after_send
+inst after_sender misc_paths.after_sender aout=8 bin=0
+c start after_sender after_send
+lv 011111110000000011111111
+d 8
+s 298
+d 0
+s 100
+d 8
+s 298
+c pop after_sender got 8
+o start after_sender after_send -
+o pop after_sender got ff
+o status after_sender - done
+end 700

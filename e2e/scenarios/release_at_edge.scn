@@ -1,0 +1,111 @@
+scenario 1 release_at_edge
+chip 0 smb
+inst smb_target smbus.smb_target scl=0 sda=16
+c start smb_target ack_early
+lv 111111110000000011111111
+s 19
+d 0
+d 16
+s 18
+d 0
+s 19
+d 0 16
+s 19
+d 0
+s 19
+d 0 16
+s 19
+d 0
+s 19
+d 0 16
+s 19
+d 0
+s 19
+d 0
+s 19
+d 0
+s 19
+d 0 16
+s 19
+d 0
+s 19
+d 0 16
+s 19
+d 0
+s 19
+d 0 16
+s 19
+d 0
+s 19
+d 0 16
+s 2
+d 16
+s 16
+d 0
+s 3
+d 16
+s 15
+d 0
+s 19
+d 0
+s 49
+c read smb_target tb 1
+o start smb_target ack_early -
+o read smb_target tb 5a
+o status smb_target - done
+end 450
+chip 1 smb
+inst smb_target smbus.smb_target scl=0 sda=16
+c start smb_target ack_at_edge
+lv 111111110000000011111111
+s 19
+d 0
+d 16
+s 18
+d 0
+s 19
+d 0 16
+s 19
+d 0
+s 19
+d 0 16
+s 19
+d 0
+s 19
+d 0 16
+s 19
+d 0
+s 19
+d 0
+s 19
+d 0
+s 19
+d 0 16
+s 19
+d 0
+s 19
+d 0 16
+s 19
+d 0
+s 19
+d 0 16
+s 19
+d 0
+s 19
+d 0 16
+s 2
+d 16
+s 16
+d 0
+s 19
+d 0
+s 2
+d 16
+s 16
+d 0
+s 49
+c read smb_target tb 1
+o start smb_target ack_at_edge -
+o read smb_target tb 5a
+o status smb_target - done
+end 450

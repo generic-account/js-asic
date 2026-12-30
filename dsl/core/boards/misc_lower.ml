@@ -257,6 +257,16 @@ let steadier () =
                   [ Config (q, coder ~idle:Low (rate (K 1) (K 1))); Set (v1, Op (Add, R n1, K 3)); Set (v2, Op (Xor, R v1, R n1)); Set (v3, Op (Add, R v2, R v1));
                     Wait ([ (Level st, None) ], None); seg q `High (K 10); seg q `Low (K 0); delay 10; Push (log, R v3); End None ] } ] } ])
 
+(* ---- table_three (W10a): a pulse line through the line-code table, 3
+   cells of 5000 cycles a bit (0: 100, 1: 110), MSB first *)
+let three_sender () =
+  let t3 = pin "t3" in
+  proc "three_sender" [ (t3, `Out) ] (fun () ->
+      let b2 = param "b2" 2 in
+      [ { tr_name = "three_send";
+          blocks =
+            [ { name = "send"; body = [ Config (t3, coder ~idle:Low ~msb:true ~code:Linecoder.ws2812 (rate (K 2500) (K 2500))); Put (t3, tx_word ~last:true (R b2) 2, None) ] } ] } ])
+
 (* the registry's entries (registry.ml): old name, core version, min periods *)
 (* not registered (their benches stay on today's compiler; jsc PASSes
    them): hoister (flag_hoist: the RTL's frame starts 12 .. 14 cycles
@@ -267,4 +277,6 @@ let all : (string * (unit -> process) * (string * int) list) list =
   [ ("aliaser", aliaser, []); ("timer", timer, []); ("saturator", saturator, []); ("wider", wider, []); ("anchorer", anchorer, []); ("blinker", blinker, []);
     ("holder", holder, []); ("de_sender", de_sender, []); ("gapper", gapper, []);
     ("rester", rester, []); ("leader", leader, []); ("clocked_reader", clocked_reader, []); ("target_reader", target_reader, [ ("tsck", 80) ]);
-    ("steadier", steadier, []) ]
+    ("steadier", steadier, []);
+    (* W10a: registered (core-native e2e: the RTL against Core_interp, not the old reference's window) *)
+    ("hoister", hoister, []); ("drive_holder", drive_holder, []); ("three_sender", three_sender, []) ]

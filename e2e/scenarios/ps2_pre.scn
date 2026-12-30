@@ -1,0 +1,70 @@
+scenario 1 ps2_pre
+chip 0 ps2p
+inst ps2_host_pre ps2_host.ps2_host_pre kclk=16 kdat=17
+c write ps2_host_pre byte 5a 8
+c start ps2_host_pre host_send_pre
+lv 111111110000000011111111
+d 17
+s 69
+d 16
+s 19
+d 16
+s 19
+d 16
+s 2
+d 17
+s 16
+d 16
+s 19
+d 16
+s 2
+d 17
+s 16
+d 16
+s 19
+d 16
+s 2
+d 17
+s 16
+d 16
+s 19
+d 16
+s 19
+d 16
+s 19
+d 16
+s 2
+d 17
+s 16
+d 16
+s 19
+d 16
+s 2
+d 17
+s 16
+d 16
+s 19
+d 16
+s 2
+d 17
+s 16
+d 16
+s 19
+d 16
+s 2
+d 17
+s 16
+d 16
+s 19
+d 16
+s 19
+d 16
+s 19
+d 16
+s 19
+d 16
+s 108
+o write ps2_host_pre byte 5a
+o start ps2_host_pre host_send_pre -
+o status ps2_host_pre - done
+end 600

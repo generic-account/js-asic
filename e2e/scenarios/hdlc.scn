@@ -1,0 +1,2171 @@
+scenario 1 hdlc
+chip 0 hdlc_board
+inst hdlc_transmitter hdlc.hdlc_transmitter txc=0 txd=8
+inst hdlc_receiver hdlc.hdlc_receiver rxc=1 rxd=2
+c start hdlc_transmitter transmit
+c start hdlc_receiver receive_frames
+lv 001111111000000011111111
+s 1
+d 2 8
+s 17
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+c push hdlc_transmitter tx_bytes ff 8
+c push hdlc_transmitter tx_bytes 3 8
+c push hdlc_transmitter tx_bytes 7e 8
+c push hdlc_transmitter tx_bytes 3f 8
+c push hdlc_transmitter tx_bytes f8 8
+c push hdlc_transmitter tx_bytes 0 8
+c push hdlc_transmitter tx_length 6 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 14
+c pop hdlc_receiver rx_bytes 8
+c pop hdlc_receiver rx_bytes 8
+c pop hdlc_receiver rx_bytes 8
+c pop hdlc_receiver rx_bytes 8
+c pop hdlc_receiver rx_bytes 8
+c pop hdlc_receiver rx_bytes 8
+c pop hdlc_receiver rx_bytes 8
+c pop hdlc_receiver rx_bytes 8
+c pop hdlc_receiver rx_status 18
+c push hdlc_transmitter tx_bytes 0 8
+c push hdlc_transmitter tx_bytes 25 8
+c push hdlc_transmitter tx_bytes 4a 8
+c push hdlc_transmitter tx_bytes 6f 8
+c push hdlc_transmitter tx_bytes 94 8
+c push hdlc_transmitter tx_bytes b9 8
+c push hdlc_transmitter tx_bytes de 8
+c push hdlc_transmitter tx_bytes 3 8
+c push hdlc_transmitter tx_bytes 28 8
+c push hdlc_transmitter tx_bytes 4d 8
+c push hdlc_transmitter tx_bytes 72 8
+c push hdlc_transmitter tx_bytes 97 8
+c push hdlc_transmitter tx_bytes bc 8
+c push hdlc_transmitter tx_bytes e1 8
+c push hdlc_transmitter tx_bytes 6 8
+c push hdlc_transmitter tx_bytes 2b 8
+c push hdlc_transmitter tx_bytes 50 8
+c push hdlc_transmitter tx_bytes 75 8
+c push hdlc_transmitter tx_bytes 9a 8
+c push hdlc_transmitter tx_bytes bf 8
+c push hdlc_transmitter tx_bytes e4 8
+c push hdlc_transmitter tx_bytes 9 8
+c push hdlc_transmitter tx_bytes 2e 8
+c push hdlc_transmitter tx_bytes 53 8
+c push hdlc_transmitter tx_bytes 78 8
+c push hdlc_transmitter tx_bytes 9d 8
+c push hdlc_transmitter tx_bytes c2 8
+c push hdlc_transmitter tx_bytes e7 8
+c push hdlc_transmitter tx_bytes c 8
+c push hdlc_transmitter tx_bytes 31 8
+c push hdlc_transmitter tx_bytes 56 8
+c push hdlc_transmitter tx_bytes 7b 8
+c push hdlc_transmitter tx_bytes a0 8
+c push hdlc_transmitter tx_bytes c5 8
+c push hdlc_transmitter tx_bytes ea 8
+c push hdlc_transmitter tx_bytes f 8
+c push hdlc_transmitter tx_bytes 34 8
+c push hdlc_transmitter tx_bytes 59 8
+c push hdlc_transmitter tx_bytes 7e 8
+c push hdlc_transmitter tx_bytes a3 8
+c push hdlc_transmitter tx_length 28 16
+s 5
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 2
+c push hdlc_transmitter abort_request 1 1
+s 3
+d 2 8
+s 13
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 10
+c pop hdlc_receiver rx_bytes 8
+c pop hdlc_receiver rx_bytes 8
+c pop hdlc_receiver rx_bytes 8
+c pop hdlc_receiver rx_bytes 8
+c pop hdlc_receiver rx_bytes 8
+c pop hdlc_receiver rx_bytes 8
+c pop hdlc_receiver rx_bytes 8
+c pop hdlc_receiver rx_bytes 8
+c pop hdlc_receiver rx_bytes 8
+c pop hdlc_receiver rx_bytes 8
+c pop hdlc_receiver rx_status 18
+s 9
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 10
+c push hdlc_transmitter tx_bytes 12 8
+c push hdlc_transmitter tx_bytes 34 8
+c push hdlc_transmitter tx_bytes 56 8
+c push hdlc_transmitter tx_length 3 16
+s 9
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 14
+c pop hdlc_receiver rx_bytes 8
+c pop hdlc_receiver rx_bytes 8
+c pop hdlc_receiver rx_bytes 8
+c pop hdlc_receiver rx_bytes 8
+c pop hdlc_receiver rx_bytes 8
+c pop hdlc_receiver rx_status 18
+c push hdlc_transmitter tx_bytes 99 8
+c push hdlc_transmitter tx_bytes 98 8
+c push hdlc_transmitter tx_length 2 16
+s 5
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 14
+c pop hdlc_receiver rx_bytes 8
+c pop hdlc_receiver rx_bytes 8
+c pop hdlc_receiver rx_bytes 8
+c pop hdlc_receiver rx_bytes 8
+c pop hdlc_receiver rx_status 18
+s 5
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 19
+d 0 1
+s 2
+d 2 8
+s 16
+d 0 1
+s 14
+o start hdlc_transmitter transmit -
+o start hdlc_receiver receive_frames -
+o push hdlc_transmitter tx_bytes ff
+o push hdlc_transmitter tx_bytes 3
+o push hdlc_transmitter tx_bytes 7e
+o push hdlc_transmitter tx_bytes 3f
+o push hdlc_transmitter tx_bytes f8
+o push hdlc_transmitter tx_bytes 0
+o push hdlc_transmitter tx_length 6
+o pop hdlc_receiver rx_bytes ff
+o pop hdlc_receiver rx_bytes 3
+o pop hdlc_receiver rx_bytes 7e
+o pop hdlc_receiver rx_bytes 3f
+o pop hdlc_receiver rx_bytes f8
+o pop hdlc_receiver rx_bytes 0
+o pop hdlc_receiver rx_bytes cf
+o pop hdlc_receiver rx_bytes 9d
+o pop hdlc_receiver rx_status 8
+o push hdlc_transmitter tx_bytes 0
+o push hdlc_transmitter tx_bytes 25
+o push hdlc_transmitter tx_bytes 4a
+o push hdlc_transmitter tx_bytes 6f
+o push hdlc_transmitter tx_bytes 94
+o push hdlc_transmitter tx_bytes b9
+o push hdlc_transmitter tx_bytes de
+o push hdlc_transmitter tx_bytes 3
+o push hdlc_transmitter tx_bytes 28
+o push hdlc_transmitter tx_bytes 4d
+o push hdlc_transmitter tx_bytes 72
+o push hdlc_transmitter tx_bytes 97
+o push hdlc_transmitter tx_bytes bc
+o push hdlc_transmitter tx_bytes e1
+o push hdlc_transmitter tx_bytes 6
+o push hdlc_transmitter tx_bytes 2b
+o push hdlc_transmitter tx_bytes 50
+o push hdlc_transmitter tx_bytes 75
+o push hdlc_transmitter tx_bytes 9a
+o push hdlc_transmitter tx_bytes bf
+o push hdlc_transmitter tx_bytes e4
+o push hdlc_transmitter tx_bytes 9
+o push hdlc_transmitter tx_bytes 2e
+o push hdlc_transmitter tx_bytes 53
+o push hdlc_transmitter tx_bytes 78
+o push hdlc_transmitter tx_bytes 9d
+o push hdlc_transmitter tx_bytes c2
+o push hdlc_transmitter tx_bytes e7
+o push hdlc_transmitter tx_bytes c
+o push hdlc_transmitter tx_bytes 31
+o push hdlc_transmitter tx_bytes 56
+o push hdlc_transmitter tx_bytes 7b
+o push hdlc_transmitter tx_bytes a0
+o push hdlc_transmitter tx_bytes c5
+o push hdlc_transmitter tx_bytes ea
+o push hdlc_transmitter tx_bytes f
+o push hdlc_transmitter tx_bytes 34
+o push hdlc_transmitter tx_bytes 59
+o push hdlc_transmitter tx_bytes 7e
+o push hdlc_transmitter tx_bytes a3
+o push hdlc_transmitter tx_length 28
+o push hdlc_transmitter abort_request 1
+o pop hdlc_receiver rx_bytes 0
+o pop hdlc_receiver rx_bytes 25
+o pop hdlc_receiver rx_bytes 4a
+o pop hdlc_receiver rx_bytes 6f
+o pop hdlc_receiver rx_bytes 94
+o pop hdlc_receiver rx_bytes b9
+o pop hdlc_receiver rx_bytes de
+o pop hdlc_receiver rx_bytes 3
+o pop hdlc_receiver rx_bytes 28
+o pop hdlc_receiver rx_bytes 4d
+o pop hdlc_receiver rx_status 3000a
+o push hdlc_transmitter tx_bytes 12
+o push hdlc_transmitter tx_bytes 34
+o push hdlc_transmitter tx_bytes 56
+o push hdlc_transmitter tx_length 3
+o pop hdlc_receiver rx_bytes 12
+o pop hdlc_receiver rx_bytes 34
+o pop hdlc_receiver rx_bytes 56
+o pop hdlc_receiver rx_bytes 90
+o pop hdlc_receiver rx_bytes 10
+o pop hdlc_receiver rx_status 5
+o push hdlc_transmitter tx_bytes 99
+o push hdlc_transmitter tx_bytes 98
+o push hdlc_transmitter tx_length 2
+o pop hdlc_receiver rx_bytes 99
+o pop hdlc_receiver rx_bytes 98
+o pop hdlc_receiver rx_bytes c3
+o pop hdlc_receiver rx_bytes d9
+o pop hdlc_receiver rx_status 4
+o status hdlc_transmitter - busy
+o status hdlc_receiver - busy
+end 16835

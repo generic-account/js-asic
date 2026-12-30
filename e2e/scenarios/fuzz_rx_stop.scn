@@ -1,0 +1,15 @@
+scenario 1 fuzz_rx_stop
+chip 0 rxstop
+inst rx_sender misc_fuzz.rx_sender o=8 i=0
+c start rx_sender rx_then_send
+lv 111111111000000011111111
+s 153
+d 8
+s 1919
+d 8
+s 325
+c pop rx_sender log 16
+o start rx_sender rx_then_send -
+o pop rx_sender log ff
+o status rx_sender - done
+end 2400

@@ -1,0 +1,91 @@
+scenario 1 mdio_absent
+chip 0 mdio_board
+inst mdio_controller mdio.mdio_controller mdc=8 mdio=16
+c write mdio_controller phy 7 5
+c write mdio_controller register 1 5
+c write mdio_controller no_preamble 1 1
+c start mdio_controller read
+lv 111111110000000011111111
+s 3
+d 16
+s 9
+d 8
+s 11
+d 8
+s 1
+d 16
+s 9
+d 8
+s 11
+d 8
+s 11
+d 8
+s 11
+d 8
+s 1
+d 16
+s 9
+d 8
+s 11
+d 8
+s 11
+d 8
+s 11
+d 8
+s 11
+d 8
+s 11
+d 8
+s 1
+d 16
+s 9
+d 8
+s 11
+d 8
+s 11
+d 8
+s 11
+d 8
+s 11
+d 8
+s 11
+d 8
+s 1
+d 16
+s 9
+d 8
+s 11
+d 8
+s 11
+d 8
+s 11
+d 8
+s 11
+d 8
+s 11
+d 8
+s 11
+d 8
+s 11
+d 8
+s 1
+d 16
+s 9
+d 8
+s 11
+d 8
+s 11
+d 8
+s 11
+d 8
+s 11
+d 8
+s 11
+d 8
+s 201
+o write mdio_controller phy 7
+o write mdio_controller register 1
+o write mdio_controller no_preamble 1
+o start mdio_controller read -
+o status mdio_controller - failed 0
+end 588

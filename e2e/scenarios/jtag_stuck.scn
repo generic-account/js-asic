@@ -1,0 +1,70 @@
+scenario 1 jtag_stuck
+chip 0 jtag_board
+inst jtag_host jtag.jtag_host tck=8 tms=9 tdi=10 tdo=0 trst_n=16
+closed tck 8
+closed tms 9
+closed tdi 10
+closed tdo 0
+closed trst 16
+peer
+c write jtag_host half_period 6 8
+c write jtag_host length 4 16
+c push jtag_host tdi_bytes f 8
+c start jtag_host scan_ir
+lv 111111110010000011111111
+s 4
+d 9
+s 3
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 1
+d 9
+s 3
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 18
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 4
+d 9
+d 8
+s 5
+d 8
+s 5
+d 8
+s 15
+d 8
+s 5
+d 8
+s 1
+d 9
+s 3
+d 8
+s 5
+d 8
+s 1
+c pop jtag_host tdo_bytes 8
+o write jtag_host half_period 6
+o write jtag_host length 4
+o push jtag_host tdi_bytes f
+o start jtag_host scan_ir -
+o pop jtag_host tdo_bytes f
+o status jtag_host - failed 1
+end 148

@@ -1,0 +1,53 @@
+scenario 1 flag_holds
+chip 0 holds_chain
+inst holder#1 misc_lower.holder q=8
+inst holder#2 misc_lower.holder q=9
+inst holder#3 misc_lower.holder q=10
+inst holder#4 misc_lower.holder q=11
+c start holder#1 chain
+c start holder#2 chain
+c start holder#3 chain
+c start holder#4 chain
+lv 111111110000000011111111
+s 1
+d 8 9 10 11
+s 300
+d 8 9 10 11
+s 200
+d 8 9 10 11
+s 100
+d 8 9 10 11
+s 400
+d 8 9 10 11
+s 1093
+o start holder#1 chain -
+o start holder#2 chain -
+o start holder#3 chain -
+o start holder#4 chain -
+o status holder#1 - busy
+o status holder#2 - busy
+o status holder#3 - busy
+o status holder#4 - busy
+end 2100
+chip 1 holds_trim
+inst holder#1 misc_lower.holder q=8
+inst holder#2 misc_lower.holder q=9
+inst holder#3 misc_lower.holder q=10
+inst holder#4 misc_lower.holder q=11
+c start holder#1 trim
+c start holder#2 trim
+c start holder#3 trim
+c start holder#4 trim
+lv 111111110000000011111111
+s 2002
+d 8 9 10 11
+s 96
+o start holder#1 trim -
+o start holder#2 trim -
+o start holder#3 trim -
+o start holder#4 trim -
+o status holder#1 - busy
+o status holder#2 - busy
+o status holder#3 - busy
+o status holder#4 - busy
+end 2100

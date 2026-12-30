@@ -7,7 +7,7 @@
 open Protodsl
 open Dut
 open Harness
-open E2e_peers.Peers
+include E2e_peers.Peers (* the device models (e2e/peers), re-exported for their users (verif/oracle) *)
 module I = Interp
 
 let uo = Proto.uo and uio = Proto.uio and ui = Proto.ui

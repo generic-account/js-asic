@@ -3,4 +3,11 @@
 ; E2E_MAX_CYCLES=n, E2E_TRACES=dir, E2E_IMAGES=dir.
 (executable
  (name e2e_run)
+ (modules e2e_run)
  (libraries e2e))
+
+; the interfaces' self-test: the trace comparator, image text forms
+(executable
+ (name test_trace)
+ (modules test_trace)
+ (libraries protodsl js_asic jscompile jscore))

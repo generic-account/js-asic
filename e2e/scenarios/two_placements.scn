@@ -1,0 +1,23 @@
+scenario 1 two_placements
+chip 0 twice
+inst blinker#1 misc_lower.blinker o=8
+inst blinker#2 misc_lower.blinker o=9
+c write blinker#1 hi_len 64 16
+c write blinker#2 hi_len 12c 16
+c start blinker#1 blink
+c start blinker#2 blink
+lv 111111110000000011111111
+s 1
+d 8 9
+s 100
+d 8
+s 199
+d 9
+s 196
+o write blinker#1 hi_len 64
+o write blinker#2 hi_len 12c
+o start blinker#1 blink -
+o start blinker#2 blink -
+o status blinker#1 - done
+o status blinker#2 - done
+end 500

@@ -1,0 +1,15 @@
+scenario 1 monitored
+chip 0 mon
+inst mon_sender misc_paths.mon_sender tx=8 rx=0
+c write mon_sender b f0 8
+c start mon_sender mon_send
+lv 111111111000000011111111
+s 40
+d 0 8
+s 19
+d 0 8
+s 199
+o write mon_sender b f0
+o start mon_sender mon_send -
+o status mon_sender - failed 0
+end 261

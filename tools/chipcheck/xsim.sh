@@ -2,7 +2,7 @@
 # xsim.sh OUT PKG TEST... -- the silicon build of bchip (gen --top barrel:
 # IHP latch and clock-gate cells, SRAM macros) against its simulation build
 # (simgen.ml, what Cyclesim runs), both in Icarus with the PDK's cell and
-# SRAM models, on each e2e test's own stimulus (E2E_VCD -> vcd2stim.py).
+# SRAM models, on each e2e test's own stimulus (a kept scenario's name or gen:<program>) (E2E_VCD -> vcd2stim.py).
 # Three runs per chip instance: sim build; silicon, X init (every latch,
 # flop and SRAM word starts X; only reset may clear them); silicon with
 # random SRAM contents. Pass: no X on any pad after reset and all three
@@ -14,7 +14,7 @@ ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 P=${PDK:-$(ls -d $HOME/.ciel/ciel/ihp-sg13/versions/*/ihp-sg13cmos5l | head -1)/libs.ref}
 mkdir -p $OUT; cd $ROOT
 export CHIP_PKG=$([ $PKG = default ] || echo $PKG)
-dune build hw/bin/gen.exe tools/chipcheck/simgen.exe e2e/test/test_interp.exe 2>&1 | tail -3
+dune build hw/bin/gen.exe tools/chipcheck/simgen.exe e2e/run/e2e_run.exe 2>&1 | tail -3
 mkdir -p $OUT/gen/f; _build/default/hw/bin/gen.exe --top barrel $OUT/gen $OUT/gen/f > /dev/null
 _build/default/tools/chipcheck/simgen.exe $OUT/gen/sim.v
 D=$([ -n "$CHIP_PKG" ] && grep -q "1P_1024x16" $OUT/gen/tt_um_generic_account_js_asic.v && echo -DONE_PORT || true)
@@ -25,7 +25,7 @@ iverilog -g2012 -gspecify -DFUNCTIONAL -DSIMBUILD -o $OUT/sim.vvp -s tb $TB $OUT
 export OUT ROOT
 one() {
   t=$1; d=$OUT/$t; mkdir -p $d
-  E2E_VCD=$d/vcd E2E_OUT=$d/e2e.out timeout ${E2E_TIMEOUT:-1800} $ROOT/_build/default/e2e/test/test_interp.exe $t > $d/e2e.log 2>&1 || true
+  E2E_VCD=$d/vcd E2E_OUT=$d/e2e.out timeout ${E2E_TIMEOUT:-1800} $ROOT/_build/default/e2e/run/e2e_run.exe $(case $t in gen:*) echo $t ;; *) echo $ROOT/e2e/scenarios/$t.scn ;; esac) > $d/e2e.log 2>&1 || true
   for v in $d/vcd/*.vcd; do
     s=${v%.vcd}.stim; python3 -I $ROOT/tools/chipcheck/vcd2stim.py $v $s > /dev/null; rm -f $v
     n=$(basename $s .stim)

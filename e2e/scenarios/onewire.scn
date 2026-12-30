@@ -1,0 +1,309 @@
+scenario 1 onewire
+chip 0 ow_master
+inst onewire_master onewire.onewire_master dq=16 spu=8
+c write onewire_master rom_command 0 2
+c write onewire_master writes 1 8
+c write onewire_master reads 2 8
+c push onewire_master tx_bytes be 8
+c start onewire_master command
+lv 111111110000000011111111
+s 3
+d 16
+s 28800
+d 16
+s 905
+d 16
+s 7200
+d 16
+s 20700
+d 16
+s 3599
+d 16
+s 599
+d 16
+s 3599
+d 16
+s 599
+d 16
+s 359
+d 16
+s 3839
+d 16
+s 359
+d 16
+s 3839
+d 16
+s 3599
+d 16
+s 599
+d 16
+s 3599
+d 16
+s 599
+d 16
+s 359
+d 16
+s 3839
+d 16
+s 359
+d 16
+s 3839
+d 16
+s 3599
+d 16
+s 599
+d 16
+s 359
+d 16
+s 3839
+d 16
+s 359
+d 16
+s 3839
+d 16
+s 359
+d 16
+s 3839
+d 16
+s 359
+d 16
+s 3839
+d 16
+s 359
+d 16
+s 3839
+d 16
+s 3599
+d 16
+s 599
+d 16
+s 359
+d 16
+s 3839
+d 16
+s 3602
+d 16
+s 596
+d 16
+s 3602
+d 16
+s 596
+d 16
+s 362
+d 16
+s 3836
+d 16
+s 362
+d 16
+s 3836
+d 16
+s 362
+d 16
+s 3836
+d 16
+s 362
+d 16
+s 3836
+d 16
+s 3602
+d 16
+s 596
+d 16
+s 3602
+d 16
+s 596
+d 16
+s 362
+d 16
+s 3836
+d 16
+s 3602
+d 16
+s 596
+d 16
+s 362
+d 16
+s 3836
+d 16
+s 3602
+d 16
+s 596
+d 16
+s 3602
+d 16
+s 596
+d 16
+s 362
+d 16
+s 3836
+d 16
+s 3602
+d 16
+s 596
+d 16
+s 362
+d 16
+s 3836
+c pop onewire_master rx_bytes 8
+c pop onewire_master rx_bytes 8
+o write onewire_master rom_command 0
+o write onewire_master writes 1
+o write onewire_master reads 2
+o push onewire_master tx_bytes be
+o start onewire_master command -
+o pop onewire_master rx_bytes 3c
+o pop onewire_master rx_bytes a5
+o status onewire_master - done
+end 192013
+chip 1 ow_device
+inst onewire_device onewire.onewire_device dq=16
+c write onewire_device d0 3c 8
+c write onewire_device d1 a5 8
+c start onewire_device serve
+lv 111111110000000011111111
+s 3
+d 16
+s 28800
+d 16
+s 905
+d 16
+s 7200
+d 16
+s 20700
+d 16
+s 3599
+d 16
+s 599
+d 16
+s 3599
+d 16
+s 599
+d 16
+s 359
+d 16
+s 3839
+d 16
+s 359
+d 16
+s 3839
+d 16
+s 3599
+d 16
+s 599
+d 16
+s 3599
+d 16
+s 599
+d 16
+s 359
+d 16
+s 3839
+d 16
+s 359
+d 16
+s 3839
+d 16
+s 3599
+d 16
+s 599
+d 16
+s 359
+d 16
+s 3839
+d 16
+s 359
+d 16
+s 3839
+d 16
+s 359
+d 16
+s 3839
+d 16
+s 359
+d 16
+s 3839
+d 16
+s 359
+d 16
+s 3839
+d 16
+s 3599
+d 16
+s 599
+d 16
+s 359
+d 16
+s 3839
+d 16
+s 3602
+d 16
+s 596
+d 16
+s 3602
+d 16
+s 596
+d 16
+s 362
+d 16
+s 3836
+d 16
+s 362
+d 16
+s 3836
+d 16
+s 362
+d 16
+s 3836
+d 16
+s 362
+d 16
+s 3836
+d 16
+s 3602
+d 16
+s 596
+d 16
+s 3602
+d 16
+s 596
+d 16
+s 362
+d 16
+s 3836
+d 16
+s 3602
+d 16
+s 596
+d 16
+s 362
+d 16
+s 3836
+d 16
+s 3602
+d 16
+s 596
+d 16
+s 3602
+d 16
+s 596
+d 16
+s 362
+d 16
+s 3836
+d 16
+s 3602
+d 16
+s 596
+d 16
+s 362
+d 16
+s 3836
+c read onewire_device cmd 0
+c read onewire_device func 0
+o write onewire_device d0 3c
+o write onewire_device d1 a5
+o start onewire_device serve -
+o read onewire_device cmd cc
+o read onewire_device func be
+o status onewire_device - busy
+end 192013

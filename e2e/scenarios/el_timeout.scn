@@ -1,0 +1,45 @@
+scenario 1 el_timeout
+chip 0 tmo
+inst timer misc_lower.timer a=0
+c start timer tmo
+lv 011111110000000011111111
+s 1499
+c pop timer log 16
+c pop timer log 16
+o start timer tmo -
+o pop timer log f
+o pop timer log f
+o status timer - done
+end 1500
+chip 1 tmo
+inst timer misc_lower.timer a=0
+c start timer wtmo
+lv 011111110000000011111111
+s 1499
+c pop timer wlog 20
+c pop timer wlog 20
+o start timer wtmo -
+o pop timer wlog f
+o pop timer wlog f
+o status timer - done
+end 1500
+chip 2 tmo
+inst timer misc_lower.timer a=0
+c start timer tmo_jump
+lv 011111110000000011111111
+s 1499
+c pop timer log 16
+o start timer tmo_jump -
+o pop timer log a
+o status timer - done
+end 1500
+chip 3 tmo
+inst timer misc_lower.timer a=0
+c start timer wtmo_jump
+lv 011111110000000011111111
+s 1499
+c pop timer wlog 20
+o start timer wtmo_jump -
+o pop timer wlog a
+o status timer - done
+end 1500

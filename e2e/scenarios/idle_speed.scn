@@ -1,0 +1,9 @@
+scenario 1 idle_speed
+chip 0 sent_board
+inst sent_transmitter misc.sent_transmitter sent_tx=8
+lv 111111111000000011111111
+s 399999
+d 9 10 11 12 13 14 15
+s 399999
+o status sent_transmitter - idle
+end 800000

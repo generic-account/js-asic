@@ -1,0 +1,247 @@
+scenario 1 tt_spi
+chip 0 ctl20
+inst ctl20 spi.ctl20 sck=8 mosi=9 cs_n=16
+closed sck 8
+closed mosi 9
+closed cs_n 16
+twin 1 sck=1 mosi=2 cs_n=3
+c write ctl20 b0 5 8
+c write ctl20 b1 ab 8
+c write ctl20 b2 cd 8
+c start ctl20 transfer
+lv 111111110100000011111111
+s 201
+d 16
+s 19
+d 9
+s 9
+d 8
+s 9
+d 8
+s 9
+d 8
+s 9
+d 8
+s 9
+d 8
+s 9
+d 8
+s 9
+d 8
+s 9
+d 8
+s 9
+d 8
+s 9
+d 8 9
+s 9
+d 8
+s 9
+d 8 9
+s 9
+d 8
+s 9
+d 8 9
+s 9
+d 8
+s 9
+d 8
+s 9
+d 8
+s 9
+d 8 9
+s 9
+d 8
+s 9
+d 8 9
+s 9
+d 8
+s 9
+d 8 9
+s 9
+d 8
+s 9
+d 8 9
+s 9
+d 8
+s 9
+d 8 9
+s 9
+d 8
+s 9
+d 8 9
+s 9
+d 8
+s 9
+d 8
+s 9
+d 8
+s 9
+d 8
+s 9
+d 8
+s 9
+d 8
+s 9
+d 8
+s 9
+d 8 9
+s 9
+d 8
+s 9
+d 8
+s 9
+d 8
+s 9
+d 8 9
+s 9
+d 8
+s 9
+d 8
+s 9
+d 8
+s 9
+d 8 9
+s 9
+d 8
+s 9
+d 8 9
+s 9
+d 8
+s 9
+d 8
+s 20
+d 16
+s 276
+o write ctl20 b0 5
+o write ctl20 b1 ab
+o write ctl20 b2 cd
+o start ctl20 transfer -
+o status ctl20 - done
+end 1000
+chip 1 tt_demo
+inst transmitter uart.transmitter tx=8
+inst receiver uart.receiver rx=0
+inst spi_target spi.spi_target sck=1 mosi=2 cs_n=3 miso=16
+c write transmitter baud_divisor 20 16
+c write receiver baud_divisor 20 16
+c start transmitter send_bytes
+c start receiver receive_bytes
+c start spi_target serve
+lv 101111111000000011111111
+s 201
+d 3
+s 19
+d 2
+s 9
+d 1
+s 9
+d 1
+s 9
+d 1
+s 9
+d 1
+s 9
+d 1
+s 9
+d 1
+s 9
+d 1
+s 9
+d 1
+s 9
+d 1
+s 9
+d 1 2
+s 9
+d 1
+s 9
+d 1 2
+s 9
+d 1
+s 9
+d 1 2
+s 9
+d 1
+s 9
+d 1
+s 9
+d 1
+s 9
+d 1 2
+s 9
+d 1
+s 9
+d 1 2
+s 9
+d 1
+s 9
+d 1 2
+s 9
+d 1
+s 9
+d 1 2
+s 9
+d 1
+s 9
+d 1 2
+s 9
+d 1
+s 9
+d 1 2
+s 9
+d 1
+s 9
+d 1
+s 9
+d 1
+s 9
+d 1
+s 9
+d 1
+s 9
+d 1
+s 9
+d 1
+s 9
+d 1 2
+s 9
+d 1
+s 9
+d 1
+s 9
+d 1
+s 9
+d 1 2
+s 9
+d 1
+s 9
+d 1
+s 9
+d 1
+s 9
+d 1 2
+s 9
+d 1
+s 9
+d 1 2
+s 9
+d 1
+s 9
+d 1
+s 20
+d 3
+s 276
+c pop spi_target writes 16
+c pop spi_target writes 16
+o write transmitter baud_divisor 20
+o write receiver baud_divisor 20
+o start transmitter send_bytes -
+o start receiver receive_bytes -
+o start spi_target serve -
+o pop spi_target writes 5ab
+o pop spi_target writes 5cd
+o status transmitter - busy
+o status receiver - busy
+o status spi_target - busy
+end 1000

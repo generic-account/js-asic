@@ -1,0 +1,27 @@
+scenario 1 fuzz_manch_skip
+chip 0 mskip
+inst manch_skipper coded.manch_skipper o=8
+c write manch_skipper d4 0 4
+c start manch_skipper manch_skip
+lv 111111111000000011111111
+s 30
+d 8
+s 9
+d 8
+s 9
+d 8
+s 9
+d 8
+s 9
+d 8
+s 9
+d 8
+s 9
+d 8
+s 9
+d 8
+s 198
+o write manch_skipper d4 0
+o start manch_skipper manch_skip -
+o status manch_skipper - done
+end 300

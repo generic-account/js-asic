@@ -1,0 +1,14 @@
+scenario 1 table_nrzi
+chip 0 tnrzi
+inst table_sender coded.table_sender t=17
+c write table_sender b1 0 1
+c start table_sender nrzi_send
+lv 111111110000000010111111
+d 17
+s 199
+d 17
+s 398
+o write table_sender b1 0
+o start table_sender nrzi_send -
+o status table_sender - done
+end 600

@@ -1,0 +1,89 @@
+scenario 1 ps2_preload
+chip 0 ps2
+inst ps2_host ps2_host.ps2_host kclk=16 kdat=17
+c write ps2_host byte 5a 8
+c start ps2_host host_send
+lv 111111110000000011111111
+s 1
+d 16
+s 50
+d 16
+s 4
+d 17
+s 12
+d 16
+s 19
+d 16
+s 19
+d 16
+s 2
+d 17
+s 16
+d 16
+s 19
+d 16
+s 2
+d 17
+s 16
+d 16
+s 19
+d 16
+s 2
+d 17
+s 16
+d 16
+s 19
+d 16
+s 19
+d 16
+s 19
+d 16
+s 2
+d 17
+s 16
+d 16
+s 19
+d 16
+s 2
+d 17
+s 16
+d 16
+s 19
+d 16
+s 2
+d 17
+s 16
+d 16
+s 19
+d 16
+s 2
+d 17
+s 16
+d 16
+s 19
+d 16
+s 19
+d 16
+s 19
+d 16
+s 19
+d 16
+s 108
+o write ps2_host byte 5a
+o start ps2_host host_send -
+o status ps2_host - done
+end 600
+chip 1 ps2
+inst ps2_host ps2_host.ps2_host kclk=16 kdat=17
+c write ps2_host byte 5a 8
+c start ps2_host host_send_late
+lv 111111110000000011111111
+s 1
+d 16
+s 50
+d 16
+s 546
+o write ps2_host byte 5a
+o start ps2_host host_send_late -
+o status ps2_host - busy
+end 600

@@ -4,10 +4,10 @@
 # each writes its log in REV_DIR, and the summary reads them all:
 #   check    the checker, barrel target, per board       (check.txt)
 #   image    jsc -target barrel-a -emit: per board and combo the image
-#            and its fit; the interfaces' self-test (e2e/test/test_trace.ml:
+#            and its fit; the interfaces' self-test (e2e/run/test_trace.ml:
 #            the trace comparator, every image's text form)   (images/, jsc.txt,
 #                                                             interfaces.txt)
-#   e2e      every board test against the RTL chip           (e2e/e2e.txt)
+#   e2e      every kept scenario and generated bench on the RTL (e2e/e2e.txt)
 #   formal   make formal (after gen writes the props)        (formal.log)
 #   synth    hw/barrel_area.sh on bchip                       (area.txt)
 #   src      the LibreLane inputs for the barrel top          (src/)

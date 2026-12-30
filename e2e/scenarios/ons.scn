@@ -1,0 +1,64 @@
+scenario 1 ons
+chip 0 watch
+inst watcher misc_paths.watcher a=0 b=1 c=2 o=8
+c start watcher watch
+lv 000111110000000011111111
+s 99
+d 0 2
+s 4
+c pop watcher log 4
+s 2
+d 8
+s 2
+d 2
+s 47
+d 8
+s 241
+d 1
+s 4
+c pop watcher log 4
+s 195
+d 0
+s 99
+d 0
+s 4
+c pop watcher log 4
+s 2
+d 8
+s 12
+d 1
+s 9
+d 1
+s 4
+c pop watcher log 4
+s 2
+d 8
+s 62
+d 0 1
+s 99
+d 0 1
+s 4
+c pop watcher log 4
+s 2
+d 8
+s 50
+d 8
+s 141
+d 2
+s 4
+c pop watcher log 4
+s 5
+d 2
+s 189
+c stop watcher
+s 2
+o start watcher watch -
+o pop watcher log 2
+o pop watcher log 3
+o pop watcher log 2
+o pop watcher log 3
+o pop watcher log 2
+o pop watcher log 1
+o stop watcher - -
+o status watcher - stopped
+end 1302

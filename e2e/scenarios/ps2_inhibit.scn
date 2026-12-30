@@ -1,0 +1,95 @@
+scenario 1 ps2_inhibit
+chip 0 ps2_board
+inst keyboard_device ps2.keyboard_device clk=16 data=17
+c push keyboard_device keys 5a 8
+c start keyboard_device serve
+lv 111111110000000011111111
+s 4206
+d 17
+s 1199
+d 16
+s 2399
+d 16
+s 2402
+d 16
+s 2399
+d 16
+s 1202
+d 17
+s 1199
+d 16
+s 2399
+d 16
+s 1202
+d 17
+s 1199
+d 16
+s 3603
+d 17
+s 4579
+d 16
+s 4208
+d 17
+s 1199
+d 16
+s 2399
+d 16
+s 2402
+d 16
+s 2399
+d 16
+s 1202
+d 17
+s 1199
+d 16
+s 2399
+d 16
+s 1202
+d 17
+s 1199
+d 16
+s 2399
+d 16
+s 1202
+d 17
+s 1199
+d 16
+s 2399
+d 16
+s 2402
+d 16
+s 2399
+d 16
+s 1202
+d 17
+s 1199
+d 16
+s 2399
+d 16
+s 1202
+d 17
+s 1199
+d 16
+s 2399
+d 16
+s 1202
+d 17
+s 1199
+d 16
+s 2399
+d 16
+s 1202
+d 17
+s 1199
+d 16
+s 2399
+d 16
+s 2402
+d 16
+s 2399
+d 16
+s 116160
+o push keyboard_device keys 5a
+o start keyboard_device serve -
+o status keyboard_device - busy
+end 200000

@@ -1,0 +1,127 @@
+scenario 1 frame_buffer
+chip 0 fb_tx
+inst fb_sender misc.fb_sender tx=8 abort=0
+c push fb_sender fb_out 12 8
+c push fb_sender fb_out 34 8
+c push fb_sender fb_out 56 8
+c push fb_sender fb_out 78 8
+c write fb_sender words 4 8
+c start fb_sender fb_send
+lv 011111111000000011111111
+d 8
+s 79
+d 8
+s 18
+d 0
+d 8
+s 3
+d 8
+s 4
+d 0
+s 95
+d 8
+s 79
+d 8
+s 19
+d 8
+s 39
+d 8
+s 19
+d 8
+s 59
+d 8
+s 39
+d 8
+s 19
+d 8
+s 19
+d 8
+s 59
+d 8
+s 19
+d 8
+s 19
+d 8
+s 19
+d 8
+s 19
+d 8
+s 39
+d 8
+s 39
+d 8
+s 79
+d 8
+s 59
+d 8
+s 189
+o push fb_sender fb_out 12
+o push fb_sender fb_out 34
+o push fb_sender fb_out 56
+o push fb_sender fb_out 78
+o write fb_sender words 4
+o start fb_sender fb_send -
+o status fb_sender - done
+end 1056
+chip 1 fb_rx
+inst fb_receiver misc.fb_receiver rx=0
+c write fb_receiver words 4 8
+lv 111111110000000011111111
+d 0
+s 79
+d 0
+s 19
+d 0
+s 3
+d 0
+s 44
+c start fb_receiver fb_receive
+s 56
+d 0
+s 79
+d 0
+s 19
+d 0
+s 39
+d 0
+s 19
+d 0
+s 59
+d 0
+s 39
+d 0
+s 19
+d 0
+s 19
+d 0
+s 59
+d 0
+s 19
+d 0
+s 19
+d 0
+s 19
+d 0
+s 19
+d 0
+s 39
+d 0
+s 39
+d 0
+s 79
+d 0
+s 59
+d 0
+s 189
+c pop fb_receiver fb_in 8
+c pop fb_receiver fb_in 8
+c pop fb_receiver fb_in 8
+c pop fb_receiver fb_in 8
+o write fb_receiver words 4
+o start fb_receiver fb_receive -
+o pop fb_receiver fb_in 12
+o pop fb_receiver fb_in 34
+o pop fb_receiver fb_in 56
+o pop fb_receiver fb_in 78
+o status fb_receiver - busy
+end 1056

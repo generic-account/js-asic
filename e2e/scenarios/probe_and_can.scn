@@ -1,0 +1,865 @@
+scenario 1 probe_and_can
+chip 0 probe_and_can
+inst swd_host swd.swd_host swclk=8 swdio=16
+inst can_node can.can_node can_tx=9 can_rx=0
+closed swclk 8
+closed swdio 16
+peer
+c push can_node tx_queue 91800002beef000000000000 99
+c start can_node node
+c write swd_host ap 0 1
+c write swd_host addr 0 2
+c start swd_host read
+lv 111111110100000011111111
+s 12
+d 8
+s 7
+d 8
+d 16
+s 5
+d 8
+s 7
+d 8
+d 16
+s 5
+d 8
+s 7
+d 8
+d 16
+s 5
+d 8
+s 7
+d 8
+s 6
+d 8
+s 7
+d 8
+d 16
+s 5
+d 8
+s 7
+d 8
+d 16
+s 5
+d 8
+s 7
+d 8
+d 16
+s 5
+d 8
+s 7
+d 8
+s 6
+d 8
+d 16
+s 6
+d 8
+s 6
+d 8
+d 16
+s 6
+d 8
+s 6
+d 8
+d 16
+s 6
+d 8
+s 6
+d 8
+d 16
+s 6
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+s 7
+d 8
+d 16
+s 5
+d 8
+s 7
+d 8
+d 16
+s 5
+d 8
+s 7
+d 8
+d 16
+s 5
+d 8
+s 7
+d 8
+s 6
+d 8
+s 7
+d 8
+d 16
+s 5
+d 8
+s 7
+d 8
+d 16
+s 5
+d 8
+s 7
+d 8
+d 16
+s 5
+d 8
+s 7
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+d 16
+s 6
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+d 16
+s 6
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+d 16
+s 6
+d 8
+s 6
+d 8
+d 16
+s 6
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+d 16
+s 6
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+d 16
+s 6
+d 8
+s 6
+d 8
+d 16
+s 6
+d 8
+s 6
+d 8
+d 16
+s 6
+d 8
+s 6
+d 8
+d 16
+s 6
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+d 16
+s 6
+d 8
+s 6
+d 8
+d 16
+s 6
+d 8
+s 6
+d 8
+d 16
+s 6
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+d 16
+s 6
+d 8
+s 6
+d 8
+d 16
+s 6
+d 8
+s 6
+d 8
+d 16
+s 6
+d 8
+s 6
+d 8
+d 16
+s 6
+d 8
+s 6
+d 8
+d 16
+s 6
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+d 16
+s 6
+d 8
+s 6
+d 8
+s 7
+d 8
+c read swd_host rdata 1
+c write swd_host ap 1 1
+c write swd_host addr 1 2
+c write swd_host wdata deadbeef 32
+c start swd_host write
+s 13
+d 8
+s 7
+d 8
+s 6
+d 8
+s 7
+d 8
+d 16
+s 5
+d 8
+s 7
+d 8
+d 16
+s 5
+d 8
+s 7
+d 8
+d 16
+s 5
+d 8
+s 7
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+s 7
+d 8
+d 16
+s 5
+d 8
+s 7
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+d 16
+s 6
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+d 16
+s 6
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+s 7
+d 8
+d 16
+s 5
+d 8
+s 7
+d 8
+d 16
+s 5
+d 8
+s 7
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+s 7
+d 8
+d 16
+s 5
+d 8
+s 7
+d 8
+d 16
+s 5
+d 8
+s 7
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+s 7
+d 8
+d 16
+s 5
+d 8
+s 7
+d 8
+d 16
+s 5
+d 8
+s 7
+d 8
+s 6
+d 8
+s 7
+d 0 8 9
+d 16
+s 5
+d 8
+s 7
+d 8
+d 16
+s 5
+d 8
+s 7
+d 8
+s 6
+d 8
+s 7
+d 8
+d 16
+s 5
+d 8
+s 7
+d 8
+d 16
+s 5
+d 8
+s 7
+d 8
+d 16
+s 5
+d 8
+s 7
+d 8
+d 16
+s 5
+d 8
+s 7
+d 8
+d 16
+s 5
+d 8
+s 7
+d 8
+d 16
+s 5
+d 8
+s 7
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+s 7
+d 8
+d 16
+s 5
+d 8
+s 7
+d 8
+d 16
+s 5
+d 8
+s 7
+d 8
+s 6
+d 8
+s 7
+d 8
+d 16
+s 5
+d 8
+s 7
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+s 7
+d 0 8 9
+c write swd_host ap 0 1
+c write swd_host addr 0 2
+c start swd_host read
+d 16
+s 12
+d 8
+s 7
+d 8
+d 16
+s 5
+d 8
+s 7
+d 8
+d 16
+s 5
+d 8
+s 7
+d 8
+d 16
+s 5
+d 8
+s 7
+d 8
+s 6
+d 8
+s 7
+d 8
+d 16
+s 5
+d 8
+s 7
+d 8
+d 16
+s 5
+d 8
+s 7
+d 8
+d 16
+s 5
+d 8
+d 0 9
+s 6
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+d 16
+s 6
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+d 16
+s 6
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+d 16
+s 6
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+d 16
+s 6
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+d 16
+s 6
+d 8
+s 6
+d 8
+d 0 9 16
+s 6
+d 8
+s 6
+d 8
+d 16
+s 6
+d 8
+s 6
+d 8
+d 16
+s 6
+d 8
+s 6
+d 8
+d 16
+s 6
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+d 16
+s 6
+d 8
+s 6
+d 8
+d 16
+s 6
+d 8
+s 6
+d 8
+d 0 9 16
+s 6
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+d 16
+s 6
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+d 16
+s 6
+d 8
+s 6
+d 8
+d 16
+s 6
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+d 16
+s 6
+d 8
+s 6
+d 8
+d 16
+s 6
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+s 7
+d 8
+s 6
+d 8
+d 16
+s 6
+d 8
+s 6
+d 8
+s 7
+d 8
+s 142
+d 0 9
+s 239
+d 0 9
+s 599
+d 0 9
+s 239
+d 0 9
+s 119
+d 0 9
+s 119
+d 0 9
+s 119
+d 0 9
+s 599
+d 0 9
+s 239
+d 0 9
+s 359
+d 0 9
+s 119
+d 0 9
+s 599
+d 0 9
+s 479
+d 0 9
+s 239
+d 0 9
+s 119
+d 0 9
+s 239
+d 0 9
+s 239
+d 0 9
+s 119
+d 0 9
+s 119
+d 0 9
+s 362
+d 0 9
+s 119
+d 0 9
+s 2829
+c read can_node transmitted 0
+o push can_node tx_queue 91800002beef000000000000
+o start can_node node -
+o write swd_host ap 0
+o write swd_host addr 0
+o start swd_host read -
+o read swd_host rdata 2ba01477
+o write swd_host ap 1
+o write swd_host addr 1
+o write swd_host wdata deadbeef
+o start swd_host write -
+o write swd_host ap 0
+o write swd_host addr 0
+o start swd_host read -
+o read can_node transmitted 1
+o status swd_host - failed 3
+o status can_node - busy
+end 10781
+chip 1 probe_and_can
+inst swd_host swd.swd_host swclk=8 swdio=16
+inst can_node can.can_node can_tx=9 can_rx=0
+c start can_node node
+lv 111111110100000011111111
+s 1347
+d 0 9
+s 359
+d 0 9
+s 119
+d 0 9
+s 239
+d 0 9
+s 119
+d 0 9
+s 359
+d 0 9
+s 239
+d 0 9
+s 599
+d 0 9
+s 239
+d 0 9
+s 119
+d 0 9
+s 119
+d 0 9
+s 119
+d 0 9
+s 599
+d 0 9
+s 239
+d 0 9
+s 359
+d 0 9
+s 119
+d 0 9
+s 599
+d 0 9
+s 479
+d 0 9
+s 239
+d 0 9
+s 119
+d 0 9
+s 239
+d 0 9
+s 239
+d 0 9
+s 119
+d 0 9
+s 119
+d 0 9
+s 362
+d 0 9
+s 119
+d 0 9
+s 2829
+c pop can_node rx_frames 99
+o start can_node node -
+o pop can_node rx_frames 91800002beef000000000000
+o status swd_host - idle
+o status can_node - busy
+end 10781

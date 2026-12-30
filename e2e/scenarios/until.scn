@@ -1,0 +1,53 @@
+scenario 1 until
+chip 0 until
+inst until_reader misc_paths.until_reader rx=0 stop=1
+c start until_reader until_read
+lv 101111110000000011111111
+s 19
+d 0
+s 59
+d 0
+s 19
+d 0
+s 79
+d 0
+s 19
+d 0
+s 59
+d 0
+s 19
+d 0
+s 39
+d 0
+s 39
+d 0
+s 39
+d 0
+s 39
+d 0
+s 39
+d 0
+s 79
+d 1
+s 4
+c pop until_reader got 8
+c pop until_reader got 8
+c pop until_reader got 8
+c read until_reader n 1
+o start until_reader until_read -
+o pop until_reader got 11
+o pop until_reader got 22
+o pop until_reader got 33
+o read until_reader n 3
+o status until_reader - done
+end 565
+chip 1 until
+inst until_reader misc_paths.until_reader rx=0 stop=1
+c start until_reader until_read
+lv 111111110000000011111111
+s 19
+c read until_reader n 1
+o start until_reader until_read -
+o read until_reader n 0
+o status until_reader - done
+end 20

@@ -55,6 +55,7 @@ let all =
       (* W7f: 10BASE-T; the host driver packs the frame's bytes *)
       [ { (List.hd (plain "eth10" [ Eth10.transmitter ])) with packed = [ { Jscore.Host_bytes.bytes = "tx_bytes"; length = "tx_length" } ] } ];
       plain "eth10" [ Eth10.receiver ];
+      plain "glitch" [ Glitch.glitcher ];
       (* the benches' own programs (test-local: timing switches, paths, fuzz cases) *)
       List.concat_map
         (fun (proto, l) -> progs proto (List.map (fun (_, make, mp) -> (make, mp)) l))
@@ -110,7 +111,7 @@ let legacy_names =
     ("controller", [ "dali.controller" ]); ("monitor", [ "dali.monitor" ]); ("onewire_master", [ "onewire.onewire_master" ]); ("onewire_device", [ "onewire.onewire_device" ]);
     ("flash_reader", [ "qspi.flash_reader" ]); ("sd_host", [ "sd.sd_host" ]); ("encoder_master", [ "biss.encoder_master" ]); ("audio_rx", [ "i2s.audio_rx" ]);
     ("audio_tx", [ "i2s.audio_tx" ]); ("audio_clocks", [ "i2s.audio_clocks" ]); ("master", [ "modbus.master" ]); ("lin_node", [ "lin.lin_node" ]);
-    ("eth_tx", [ "eth10.eth_tx" ]); ("eth_rx", [ "eth10.eth_rx" ]) ]
+    ("eth_tx", [ "eth10.eth_tx" ]); ("eth_rx", [ "eth10.eth_rx" ]); ("glitcher", [ "glitch.glitcher" ]) ]
   @ List.concat_map (fun (proto, l) -> List.map (fun (n, make, _) -> (n, [ proto ^ "." ^ (make ()).Jscore.Core.pr_name ])) l)
       [ ("misc", Misc.all); ("misc_paths", Misc_paths.all); ("misc_lower", Misc_lower.all); ("misc_fuzz", Misc_fuzz.all) ]
 

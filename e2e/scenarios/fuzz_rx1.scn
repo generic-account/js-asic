@@ -1,0 +1,33 @@
+scenario 1 fuzz_rx1
+chip 0 rx1
+inst rx1_sender misc_fuzz.rx1_sender o=8
+inst rx1_receiver misc_fuzz.rx1_receiver i=0
+c write rx1_sender p8 a5 8
+c start rx1_receiver rx1_recv
+c start rx1_sender rx1_send
+lv 111111111000000011111111
+s 50
+d 0 8
+s 39
+d 0 8
+s 39
+d 0 8
+s 39
+d 0 8
+s 39
+d 0 8
+s 79
+d 0 8
+s 39
+d 0 8
+s 39
+d 0 8
+s 428
+c pop rx1_receiver log 16
+o write rx1_sender p8 a5
+o start rx1_receiver rx1_recv -
+o start rx1_sender rx1_send -
+o pop rx1_receiver log a5
+o status rx1_sender - done
+o status rx1_receiver - done
+end 800

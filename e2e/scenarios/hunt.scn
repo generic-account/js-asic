@@ -1,0 +1,49 @@
+scenario 1 hunt
+chip 0 hunter
+inst hunter misc_paths.hunter rx=0
+c write hunter within 1e 8
+c start hunter hunt
+lv 011111110000000011111111
+s 179
+d 0
+s 119
+d 0
+s 19
+d 0
+s 39
+d 0
+s 79
+d 0
+s 559
+c pop hunter got 8
+o write hunter within 1e
+o start hunter hunt -
+o pop hunter got c3
+o status hunter - done
+end 1000
+chip 1 hunter
+inst hunter misc_paths.hunter rx=0
+c write hunter within a 8
+c start hunter hunt
+lv 011111110000000011111111
+s 479
+d 0
+s 519
+c pop hunter got 8
+o write hunter within a
+o start hunter hunt -
+o pop hunter got ff
+o status hunter - done
+end 1000
+chip 2 hunter
+inst hunter misc_paths.hunter rx=0
+c write hunter within 0 8
+c start hunter hunt
+lv 111111110000000011111111
+s 999
+c pop hunter got 8
+o write hunter within 0
+o start hunter hunt -
+o pop hunter got ff
+o status hunter - done
+end 1000

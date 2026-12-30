@@ -1,0 +1,134 @@
+scenario 1 qspi_errors
+chip 0 qspi_board
+inst flash_reader qspi.flash_reader sck=8 cs_n=20 io0=16 io1=17 io2=18 io3=19
+closed sck 8
+closed cs_n 20
+closed io0 16
+closed io1 17
+closed io2 18
+closed io3 19
+peer
+c write flash_reader max_polls 2 16
+c start flash_reader wait_ready
+lv 111111110000000011111111
+s 2
+d 20
+s 1
+d 16
+s 2
+d 8
+s 3
+d 8
+s 3
+d 8
+s 3
+d 8
+s 3
+d 8
+s 3
+d 8
+s 3
+d 8
+s 3
+d 8
+s 3
+d 8
+s 3
+d 8
+d 16
+s 2
+d 8
+s 3
+d 8
+d 16
+s 2
+d 8
+s 3
+d 8
+d 16
+s 2
+d 8
+s 3
+d 8
+d 17
+s 2
+d 8
+s 3
+d 8
+s 3
+d 8
+s 3
+d 8
+s 3
+d 8
+s 3
+d 8
+s 3
+d 8
+s 3
+d 8
+s 3
+d 8
+s 3
+d 8
+s 3
+d 8
+s 3
+d 8
+s 3
+d 8
+s 3
+d 8
+d 17
+s 2
+d 8
+s 3
+d 8
+d 17
+s 10
+d 8
+s 3
+d 8
+s 3
+d 8
+s 3
+d 8
+s 3
+d 8
+s 3
+d 8
+s 3
+d 8
+s 3
+d 8
+s 3
+d 8
+s 3
+d 8
+s 3
+d 8
+s 3
+d 8
+s 3
+d 8
+s 3
+d 8
+d 17
+s 2
+d 8
+s 3
+d 8
+d 17
+s 4
+d 20
+d 17
+s 1
+c write flash_reader length 0 16
+c start flash_reader fast_read_quad
+s 3
+o write flash_reader max_polls 2
+o start flash_reader wait_ready -
+o write flash_reader length 0
+o start flash_reader fast_read_quad -
+o status flash_reader - failed 0
+end 216

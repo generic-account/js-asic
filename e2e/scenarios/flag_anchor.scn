@@ -1,0 +1,15 @@
+scenario 1 flag_anchor
+chip 0 anchor
+inst anchorer misc_lower.anchorer a=0
+c start anchorer anchored
+lv 011111110000000011111111
+s 1599
+d 0
+s 399
+c pop anchorer log 16
+c pop anchorer log 16
+o start anchorer anchored -
+o pop anchorer log 25
+o pop anchorer log c0
+o status anchorer - done
+end 2000

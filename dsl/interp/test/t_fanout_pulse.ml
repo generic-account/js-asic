@@ -6,7 +6,7 @@
    issues in n is on the wire in n + 1, and it sees the wire of n - 2. *)
 open Protodsl
 open Harness
-open E2e_peers.Peers
+include E2e_peers.Peers (* the device models (e2e/peers), re-exported for their users (verif/oracle) *)
 module I = Dut.Interp
 module B = Hardcaml.Bits
 

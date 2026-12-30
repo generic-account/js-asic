@@ -1,0 +1,243 @@
+scenario 1 ws2812
+chip 0 ws2812_board
+inst strip#1 pulses.strip dout=8
+inst strip#2 pulses.strip dout=9
+c write strip#1 count 2 10
+c write strip#2 count 2 10
+c push strip#1 pixels ff0080 24
+c push strip#1 pixels 1a55a 24
+c push strip#2 pixels 123456 24
+c start strip#1 show
+c start strip#2 show
+lv 111111110000000011111111
+s 3
+d 8 9
+s 23
+d 9
+s 23
+d 8
+s 26
+d 8 9
+s 23
+d 9
+s 23
+d 8
+s 26
+d 8 9
+s 23
+d 9
+s 23
+d 8
+s 26
+d 8 9
+s 47
+d 8 9
+s 26
+d 8 9
+s 23
+d 9
+s 23
+d 8
+s 26
+d 8 9
+s 23
+d 9
+s 23
+d 8
+s 26
+d 8 9
+s 47
+d 8 9
+s 26
+d 8 9
+s 23
+d 9
+s 23
+d 8
+s 26
+d 8 9
+s 23
+d 8 9
+s 50
+d 8 9
+s 23
+d 8 9
+s 50
+d 8 9
+s 23
+d 8
+s 23
+d 9
+s 26
+d 8 9
+s 23
+d 8
+s 23
+d 9
+s 26
+d 8 9
+s 23
+d 8 9
+s 50
+d 8 9
+s 23
+d 8
+s 23
+d 9
+s 26
+d 8 9
+s 23
+d 8 9
+s 50
+d 8 9
+s 23
+d 8 9
+s 50
+d 8 9
+s 23
+d 9
+s 23
+d 8
+s 26
+d 8 9
+s 23
+d 8
+s 23
+d 9
+s 26
+d 8 9
+s 23
+d 8 9
+s 50
+d 8 9
+s 23
+d 8
+s 23
+d 9
+s 26
+d 8 9
+s 23
+d 8 9
+s 50
+d 8 9
+s 23
+d 8
+s 23
+d 9
+s 26
+d 8 9
+s 23
+d 8
+s 23
+d 9
+s 26
+d 8 9
+s 23
+d 8 9
+s 50
+d 8
+s 23
+d 8
+s 50
+d 8
+s 23
+d 8
+s 50
+d 8
+s 23
+d 8
+s 50
+d 8
+s 23
+d 8
+s 50
+d 8
+s 23
+d 8
+s 50
+d 8
+s 23
+d 8
+s 50
+d 8
+s 23
+d 8
+s 50
+d 8
+s 47
+d 8
+s 26
+d 8
+s 47
+d 8
+s 26
+d 8
+s 23
+d 8
+s 50
+d 8
+s 47
+d 8
+s 26
+d 8
+s 23
+d 8
+s 50
+d 8
+s 23
+d 8
+s 50
+d 8
+s 47
+d 8
+s 26
+d 8
+s 23
+d 8
+s 50
+d 8
+s 47
+d 8
+s 26
+d 8
+s 23
+d 8
+s 50
+d 8
+s 47
+d 8
+s 26
+d 8
+s 23
+d 8
+s 50
+d 8
+s 47
+d 8
+s 26
+d 8
+s 47
+d 8
+s 26
+d 8
+s 23
+d 8
+s 50
+d 8
+s 47
+d 8
+s 26
+d 8
+s 23
+d 8
+s 18050
+o write strip#1 count 2
+o write strip#2 count 2
+o push strip#1 pixels ff0080
+o push strip#1 pixels 1a55a
+o push strip#2 pixels 123456
+o start strip#1 show -
+o start strip#2 show -
+o status strip#1 - done
+o status strip#2 - failed 0
+end 21604

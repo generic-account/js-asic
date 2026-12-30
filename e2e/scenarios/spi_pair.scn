@@ -1,0 +1,313 @@
+scenario 1 spi_pair
+chip 0 spi_pair
+inst spi_target#1 spi.spi_target sck=0 mosi=1 cs_n=2 miso=16
+inst spi_target#2 spi.spi_target sck=0 mosi=4 cs_n=3 miso=17
+c push spi_target#2 read_data c3 8
+c push spi_target#2 read_data 3c 8
+c start spi_target#1 serve
+c start spi_target#2 serve
+lv 001101110000000011111111
+s 19
+d 2
+s 15
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0 1 4
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0 1 4
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0 1 4
+s 7
+d 0
+s 7
+d 0 1 4
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0 1 4
+s 7
+d 0
+s 7
+d 0 1 4
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0 1 4
+s 7
+d 0
+s 7
+d 0 1 4
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0 1 4
+s 7
+d 0
+s 7
+d 0 1 4
+s 7
+d 0
+s 7
+d 0
+s 7
+d 2
+s 79
+d 3
+s 7
+d 1 4
+s 7
+d 0
+s 7
+d 0 1 4
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0 1 4
+s 7
+d 0
+s 7
+d 0 1 4
+s 7
+d 0
+s 7
+d 0 1 4
+s 7
+d 0
+s 7
+d 0 1 4
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 2
+d 16 17
+s 4
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 2
+d 16 17
+s 4
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 2
+d 16 17
+s 4
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 2
+d 16 17
+s 4
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 2
+d 16 17
+s 4
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+c pop spi_target#1 writes 16
+c pop spi_target#1 writes 16
+c push spi_target#1 read_data f0 8
+c push spi_target#2 read_data f 8
+d 3
+s 4
+d 16 17
+s 94
+d 2 3
+s 7
+d 1 4
+s 7
+d 0
+s 7
+d 0 1 4
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 2
+d 16 17
+s 4
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 0
+s 7
+d 2 3
+s 4
+d 16 17
+s 322
+o push spi_target#2 read_data c3
+o push spi_target#2 read_data 3c
+o start spi_target#1 serve -
+o start spi_target#2 serve -
+o pop spi_target#1 writes 311
+o pop spi_target#1 writes 322
+o push spi_target#1 read_data f0
+o push spi_target#2 read_data f
+o status spi_target#1 - busy
+o status spi_target#2 - busy
+end 1600

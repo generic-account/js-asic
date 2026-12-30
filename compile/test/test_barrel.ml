@@ -1253,6 +1253,7 @@ let () =
     let ir = Protodsl.Proto.ir (List.assoc b All_boards.all) in
     let insts = List.filter (fun (i : Barrel.inst) -> i.board = b) insts in
     List.filter (fun ((ii : Protodsl.Ir.instance), _) -> names = [] || List.mem ii.i_name names) (List.combine ir.instances insts)
+    |> List.map (fun (ii, i) -> (Barrel_image.member_of_ir ii, i))
   in
   let eth = Barrel_image.build ~board:"ethernet" (image "ethernet" []) ~copies:[] in
   (* the data SRAM aside: eth_tx's 1514-byte ring is unpacked since its

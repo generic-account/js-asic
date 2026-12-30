@@ -1,0 +1,16 @@
+scenario 1 fuzz_neg_edge
+chip 0 negedge
+inst neg_edger misc_fuzz.neg_edger a=1
+c start neg_edger neg_edge
+lv 101111110000000011111111
+s 99
+c start neg_edger neg_edge_tmo
+s 200
+c pop neg_edger log 16
+c pop neg_edger log 16
+o start neg_edger neg_edge -
+o start neg_edger neg_edge_tmo -
+o pop neg_edger log 1
+o pop neg_edger log 1
+o status neg_edger - done
+end 300

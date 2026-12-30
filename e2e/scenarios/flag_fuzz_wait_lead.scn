@@ -1,0 +1,18 @@
+scenario 1 flag_fuzz_wait_lead
+chip 0 waitlead
+inst wait_leader misc_fuzz.wait_leader o=8 a=1
+c write wait_leader p8 0 8
+c start wait_leader wait_lead
+lv 111111111000000011111111
+d 8
+s 159
+d 8
+s 29
+d 8
+s 139
+d 8
+s 168
+o write wait_leader p8 0
+o start wait_leader wait_lead -
+o status wait_leader - done
+end 500

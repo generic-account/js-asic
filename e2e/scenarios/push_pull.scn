@@ -1,0 +1,17 @@
+scenario 1 push_pull
+chip 0 pp
+inst pp_a - io=16
+inst pp_b - io=16
+c start pp_a drive_a
+c start pp_b drive_b
+lv 111111110000000011111111
+s 102
+d 16
+s 49
+d 16
+s 68
+o start pp_a drive_a -
+o start pp_b drive_b -
+o status pp_a - done
+o status pp_b - done
+end 222

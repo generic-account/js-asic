@@ -1,0 +1,83 @@
+scenario 1 sent_pause
+chip 0 sent_board
+inst sent_transmitter misc.sent_transmitter sent_tx=8
+c write sent_transmitter tick_cycles b4 16
+c write sent_transmitter num_nibbles 3 3
+c write sent_transmitter pause_en 1 1
+c write sent_transmitter frame_ticks 118 10
+c write sent_transmitter legacy_crc 0 1
+c push sent_transmitter tx_frames 5a1c000 28
+c push sent_transmitter tx_frames f00777 28
+c start sent_transmitter transmit
+lv 111111111000000011111111
+s 12
+d 8
+s 899
+d 8
+s 9179
+d 8
+s 899
+d 8
+s 2159
+d 8
+s 899
+d 8
+s 3059
+d 8
+s 899
+d 8
+s 1439
+d 8
+s 899
+d 8
+s 3419
+d 8
+s 899
+d 8
+s 2699
+d 8
+s 899
+d 8
+s 22139
+d 8
+s 899
+d 8
+s 9179
+d 8
+s 899
+d 8
+s 1259
+d 8
+s 899
+d 8
+s 3959
+d 8
+s 899
+d 8
+s 1259
+d 8
+s 899
+d 8
+s 1259
+d 8
+s 899
+d 8
+s 1799
+d 8
+s 899
+d 8
+s 25379
+d 8
+s 899
+d 8
+s 294286
+o write sent_transmitter tick_cycles b4
+o write sent_transmitter num_nibbles 3
+o write sent_transmitter pause_en 1
+o write sent_transmitter frame_ticks 118
+o write sent_transmitter legacy_crc 0
+o push sent_transmitter tx_frames 5a1c000
+o push sent_transmitter tx_frames f00777
+o start sent_transmitter transmit -
+o status sent_transmitter - busy
+end 396000

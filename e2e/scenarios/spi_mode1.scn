@@ -1,0 +1,247 @@
+scenario 1 spi_mode1
+chip 0 m1c
+inst mode1_controller spi.mode1_controller c_sck=8 c_cs=16 c_miso=0
+closed sck 8
+closed cs_n 16
+closed miso 0
+twin 1 sck=0 cs_n=1 miso=8
+c start mode1_controller xfer
+lv 111111110000000011111111
+s 1
+d 16
+s 9
+d 8
+s 5
+d 8
+s 5
+d 8
+s 2
+d 0
+s 2
+d 8
+s 5
+d 8
+s 2
+d 0
+s 2
+d 8
+s 5
+d 8
+s 2
+d 0
+s 2
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 2
+d 0
+s 2
+d 8
+s 5
+d 8
+s 2
+d 0
+s 2
+d 8
+s 5
+d 8
+s 5
+d 8
+s 4
+d 0
+s 11
+d 16
+s 4880
+c read mode1_controller cr 1
+o start mode1_controller xfer -
+o read mode1_controller cr a4
+o status mode1_controller - done
+end 5000
+chip 1 m1t
+inst mode1_target spi.mode1_target sck=0 cs_n=1 miso=8
+c write mode1_target tb a4 8
+c start mode1_target reply
+lv 011111111000000011111111
+s 1
+d 1
+s 9
+d 0
+s 5
+d 0
+s 5
+d 0
+s 2
+d 8
+s 2
+d 0
+s 5
+d 0
+s 2
+d 8
+s 2
+d 0
+s 5
+d 0
+s 2
+d 8
+s 2
+d 0
+s 5
+d 0
+s 5
+d 0
+s 5
+d 0
+s 2
+d 8
+s 2
+d 0
+s 5
+d 0
+s 2
+d 8
+s 2
+d 0
+s 5
+d 0
+s 5
+d 0
+s 4
+d 8
+s 11
+d 1
+s 4880
+c pop mode1_target tlog 4
+c pop mode1_target tlog 4
+o write mode1_target tb a4
+o start mode1_target reply -
+o pop mode1_target tlog 1
+o pop mode1_target tlog 2
+o status mode1_target - done
+end 5000
+chip 2 m1c
+inst mode1_controller spi.mode1_controller c_sck=8 c_cs=16 c_miso=0
+closed sck 8
+closed cs_n 16
+closed miso 0
+twin 3 sck=0 cs_n=1 miso=8
+c start mode1_controller xfer
+lv 111111110000000011111111
+s 1
+d 16
+s 9
+d 8
+s 5
+d 8
+s 5
+d 8
+s 2
+d 0
+s 2
+d 8
+s 5
+d 8
+s 2
+d 0
+s 2
+d 8
+s 5
+d 8
+s 2
+d 0
+s 2
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 2
+d 0
+s 2
+d 8
+s 5
+d 8
+s 2
+d 0
+s 2
+d 8
+s 5
+d 8
+s 5
+d 8
+s 4
+d 0
+s 11
+d 16
+s 4880
+o start mode1_controller xfer -
+o status mode1_controller - done
+end 5000
+chip 3 m1t
+inst mode1_target spi.mode1_target sck=0 cs_n=1 miso=8
+c write mode1_target tb a4 8
+c start mode1_target reply_on
+lv 011111111000000011111111
+s 1
+d 1
+s 9
+d 0
+s 5
+d 0
+s 5
+d 0
+s 2
+d 8
+s 2
+d 0
+s 5
+d 0
+s 2
+d 8
+s 2
+d 0
+s 5
+d 0
+s 2
+d 8
+s 2
+d 0
+s 5
+d 0
+s 5
+d 0
+s 5
+d 0
+s 2
+d 8
+s 2
+d 0
+s 5
+d 0
+s 2
+d 8
+s 2
+d 0
+s 5
+d 0
+s 5
+d 0
+s 4
+d 8
+s 11
+d 1
+s 4880
+c pop mode1_target tlog 4
+c pop mode1_target tlog 4
+o write mode1_target tb a4
+o start mode1_target reply_on -
+o pop mode1_target tlog 1
+o pop mode1_target tlog 2
+o status mode1_target - done
+end 5000

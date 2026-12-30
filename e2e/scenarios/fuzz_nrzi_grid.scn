@@ -1,0 +1,22 @@
+scenario 1 fuzz_nrzi_grid
+chip 0 ngrid
+inst nrzi_gridder misc_fuzz.nrzi_gridder o=8
+c write nrzi_gridder d4 0 4
+c start nrzi_gridder nrzi_grid
+lv 111111111000000011111111
+d 8
+s 19
+d 8
+s 19
+d 8
+s 19
+d 8
+s 19
+d 8
+s 19
+d 8
+s 198
+o write nrzi_gridder d4 0
+o start nrzi_gridder nrzi_grid -
+o status nrzi_gridder - done
+end 300

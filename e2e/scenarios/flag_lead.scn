@@ -1,0 +1,26 @@
+scenario 1 flag_lead
+chip 0 lead
+inst leader misc_lower.leader tx=12
+c write leader x1 0 8
+c start leader first
+lv 111111110000100011111111
+d 12
+s 19
+d 12
+s 19
+d 12
+s 19
+d 12
+s 19
+d 12
+s 19
+d 12
+s 19
+d 12
+s 19
+d 12
+s 258
+o write leader x1 0
+o start leader first -
+o status leader - done
+end 400

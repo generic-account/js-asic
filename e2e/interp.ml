@@ -52,42 +52,26 @@ exception Timing_violation = R.Timing_violation
 type status = R.status = Idle | Busy | Done | Failed of int | Stopped
 
 (* The closed-loop reference is the core interpreter
-   (dsl/core/core_interp.ml) for a program whose processes all have core
-   versions (Core_interp.covers: the ported boards, registry.ml); else
-   the old one. E2E_REF=old: the old one always (r5 W1: core is the
-   default). *)
+   (dsl/core/core_interp.ml) of the program's core versions (the
+   registry's, by the old process name: Registry.lookup). A program with
+   one the core lacks or refuses has none (W10a: the old reference is
+   gone): its chip is not run, the reason its SKIP. This module is the
+   old benches' adapter, kept for their users outside e2e/ (verif/e2e_hw,
+   verif/oracle, tools/fuzz) until W10b/W10c; e2e's own grid is core
+   native (e2e/chip.ml, play.ml, gen.ml). *)
 (* the core image's Window.take lag per instance (prog/instance: its
    schedule check's at its slot count), for the core reference *)
 let take_lags : (string, int) Hashtbl.t = Hashtbl.create 16
 
 module Cref = struct
-  module C = Jscore.Core_interp
+  include Jscore.Core_interp
 
-  type t = Old of R.t | Core of C.t
-
-  (* the core boards' registry (by the old process name), where the
-     instance's host names match *)
   let lookup (ii : Ir.instance) = Option.map fst (Jscore_boards.Registry.lookup ii)
 
   let create prog =
-    (* a program the core refuses (Core.Wiring: two drivers or port
-       users of a pin) has no core image either: the old reference, the
-       image's refusal its SKIP *)
     let take_lag (ii : Ir.instance) = Hashtbl.find_opt take_lags (prog.Ir.prog_name ^ "/" ^ ii.i_name) in
-    if Sys.getenv_opt "E2E_REF" <> Some "old" && C.covers ~lookup prog then (match C.create ~take_lag ~lookup prog with c -> Core c | exception C.Unsupported _ -> Old (R.create prog)) else Old (R.create prog)
-
-  let status = function Old r -> R.status r | Core c -> C.status c
-  let start = function Old r -> R.start r | Core c -> C.start c
-  let stop = function Old r -> R.stop r | Core c -> C.stop c
-  let write = function Old r -> R.write r | Core c -> C.write c
-  let write_elt = function Old r -> R.write_elt r | Core c -> C.write_elt c
-  let push = function Old r -> R.push r | Core c -> C.push c
-  let pop = function Old r -> R.pop r | Core c -> C.pop c
-  let read = function Old r -> R.read r | Core c -> C.read c
-  let read_elt = function Old r -> R.read_elt r | Core c -> C.read_elt c
-  let cycle = function Old r -> R.cycle r | Core c -> C.cycle c
-  let outputs = function Old r -> R.outputs r | Core c -> C.outputs c
-  let step = function Old r -> R.step r | Core c -> C.step c
+    if covers ~lookup prog then (try Ok (create ~take_lag ~lookup prog) with Unsupported m -> Error ("no core reference: " ^ m))
+    else Error "no core reference: a process with no core version (old DSL only)"
 end
 
 (* r5-w8b: closed-loop peers. A model of the other side of a clock the
@@ -151,17 +135,6 @@ let world_step w (outs : out array) levels =
   w.wnow <- w.wnow + 1;
   lv
 
-(* W10a, transition: E2E_RECORD=dir records each chip's scenario (what
-   the RTL and the closed-loop reference are given: the levels at its pins
-   each cycle, the host calls the RTL host makes, between which steps) as
-   data, dir/<test>.scn, for the core-native e2e (e2e/play.ml), and runs
-   neither the RTL nor the reference *)
-let recdir = Sys.getenv_opt "E2E_RECORD"
-
-type recd = { buf : Buffer.t; mutable lv : bool array option; mutable run : int; mutable twin_of : (int * string) list; mutable peers : int }
-
-let rec_flush r = if r.run > 0 then (Printf.bprintf r.buf "s %d\n" r.run; r.run <- 0)
-let rec_call r fmt = Printf.ksprintf (fun s -> rec_flush r; Buffer.add_string r.buf ("c " ^ s ^ "\n")) fmt
 
 type t = {
   i : R.t;
@@ -186,8 +159,6 @@ type t = {
   (* W7f: the host driver's frame FIFO pairs (Host_bytes, Registry.pairs):
      an instance's driver to the chip, and one back for an old reference *)
   drivers : (string * Jscore.Host_bytes.driver * Jscore.Host_bytes.driver) list;
-  recd : recd option;
-  mutable idx : int; (* the chip's number in its test (E2E_RECORD) *)
 }
 
 let current_test = ref "-"
@@ -206,7 +177,7 @@ let strict test = (String.length test > 5 && String.sub test 0 5 = "flag_") || L
 
 let strict_k test = Option.value (List.assoc_opt test strict_ks) ~default:4
 
-let core_lookup ii = if Sys.getenv_opt "E2E_REF" = Some "old" then None else Cref.lookup ii
+let core_lookup ii = Cref.lookup ii
 
 let tolerances test prog =
   (* CORE_TAKE=late: each core instance's pins by its image's take lag
@@ -383,11 +354,9 @@ let on_host t r op inst name v =
       cwhen_idle t inst (fun () -> (try w () with e -> crefuse t "a write" e); crecord t (Rtl.now r) "write" inst name v)
   | "push", Some v -> (
       let one name v b = if Cref.push t.c inst name b then crecord t now "push" inst name v else crefuse t "a push" (Failure "full") in
-      match (t.c, driver t inst name) with
-      | Cref.Old _, Some (_, back) ->
-          List.iter (fun (n, b) -> let v = Printf.sprintf "%x" b in one n v (cbits t inst n v)) (Jscore.Host_bytes.back back name (int_of_string ("0x" ^ v)))
-      | Cref.Core _, Some _ -> one name v (B.of_int ~width:16 (int_of_string ("0x" ^ v)))
-      | _ -> one name v (cbits t inst name v))
+      match driver t inst name with
+      | Some _ -> one name v (B.of_int ~width:16 (int_of_string ("0x" ^ v)))
+      | None -> one name v (cbits t inst name v))
   | "read", _ -> crecord t now "read" inst name (hex (match elt name with Some (a, i) -> Cref.read_elt t.c inst a i | None -> Cref.read t.c inst name))
   | "pop", Some _ -> Queue.add (inst, name, now + pop_slack t.prog) t.cpops; cpops_run t now
   | "pop", None -> Queue.add (inst, name, now) t.cpops; cpops_run t now
@@ -417,25 +386,26 @@ let create ?jitter (prog : Ir.program) =
   let ctrace = Trace.create () in
   (* the image first: its core instances' take lags are the reference's *)
   ignore (image prog);
+  let cref = Cref.create prog in
   let t =
     { i; rtl = None; prog; test = !current_test; note = ""; itrace; irec = Trace.pins itrace; stopped = []; limit_hit = false;
-      c = Cref.create prog; ctrace; crec = Trace.pins ctrace; cwait = Queue.create (); cpops = Queue.create (); widths = Hashtbl.create 8; cnote = ""; worlds = None; mirrors = [];
-      drivers = List.concat_map (fun (ii : Ir.instance) -> List.map (fun p -> (ii.i_name, Jscore.Host_bytes.driver p, Jscore.Host_bytes.driver p)) (Jscore_boards.Registry.pairs ii)) prog.instances;
-      recd = Option.map (fun _ -> { buf = Buffer.create 4096; lv = None; run = 0; twin_of = []; peers = 0 }) recdir; idx = List.length (List.filter (fun c -> c.test = !current_test) !chips) }
+      c = (match cref with Ok c -> c | Error _ -> Cref.create_placed []); ctrace; crec = Trace.pins ctrace; cwait = Queue.create (); cpops = Queue.create (); widths = Hashtbl.create 8; cnote = ""; worlds = None; mirrors = [];
+      drivers = List.concat_map (fun (ii : Ir.instance) -> List.map (fun p -> (ii.i_name, Jscore.Host_bytes.driver p, Jscore.Host_bytes.driver p)) (Jscore_boards.Registry.pairs ii)) prog.instances }
   in
-  (match if recdir <> None then Error "recording" else image prog with
-  | Ok img -> (
+  (match (cref, image prog) with
+  | Error m, _ -> t.note <- m
+  | Ok _, Ok img -> (
       try
         let r = Rtl.create img in
         r.on_cycle <- on_cycle t;
         (* the cycle-0 rule (Rtl.go) is the core's: its first Put is at
            cycle 0; a core reference beside today's image (no E2E_CORE)
            keeps the ready cycle *)
-        r.first_item_zero <- (match t.c with Cref.Core _ -> Sys.getenv_opt "E2E_CORE" <> None | Cref.Old _ -> false);
+        r.first_item_zero <- Sys.getenv_opt "E2E_CORE" <> None;
         r.on_host <- on_host t r;
         t.rtl <- Some r
       with e -> t.note <- "RTL not built: " ^ Printexc.to_string e)
-  | Error m -> t.note <- m);
+  | Ok _, Error m -> t.note <- m);
   chips := t :: !chips;
   t
 
@@ -445,8 +415,6 @@ let outputs t = R.outputs t.i
 (* r5-w8b: [nets] (each a name and the chip's pins on it) closed in the
    chip's worlds (once: a later call keeps the first's) *)
 let closed t ~nets =
-  (match t.recd with Some r when t.worlds = None -> rec_flush r; List.iter (fun (n, ps) -> Printf.bprintf r.buf "closed %s %s\n" n (String.concat " " (List.map string_of_int ps))) nets | _ -> ());
-  if recdir <> None && t.worlds = None then t.worlds <- Some (world_create nets, world_create nets);
   if t.worlds = None then (
     let wr = world_create nets and wc = world_create nets in
     t.worlds <- Some (wr, wc);
@@ -456,7 +424,6 @@ let closed t ~nets =
 
 (* a model in each world: [make] gives its tick, once a cycle there *)
 let peer t make =
-  Option.iter (fun r -> rec_flush r; Buffer.add_string r.buf "peer\n") t.recd;
   match t.worlds with
   | None -> invalid_arg "Interp.peer: no closed nets (Interp.closed)"
   | Some (wr, wc) ->
@@ -475,7 +442,6 @@ let peer t make =
    there too: [nets] its pins on [t]'s closed nets (by name), [others] its
    pins on other nets with their level (the bench's) *)
 let twin t other ~nets ~others =
-  Option.iter (fun r -> rec_flush r; Printf.bprintf r.buf "twin %d %s\n" other.idx (String.concat " " (List.map (fun (n, ps) -> n ^ "=" ^ String.concat "," (List.map string_of_int ps)) nets)); ignore others) t.recd;
   match t.worlds with
   | None -> invalid_arg "Interp.twin: no closed nets (Interp.closed)"
   | Some (wr, wc) ->
@@ -499,15 +465,6 @@ let on_rtl t f =
 let host t op inst name value = Trace.add t.itrace (Host { t = R.cycle t.i; op; inst; name; value })
 
 let step t (levels : bool array) =
-  (match t.recd with
-  | Some r -> (
-      match r.lv with
-      | None -> Printf.bprintf r.buf "lv %s\n" (String.concat "" (Array.to_list (Array.map (fun b -> if b then "1" else "0") levels))); r.lv <- Some (Array.copy levels)
-      | Some prev ->
-          let d = List.filter (fun i -> prev.(i) <> levels.(i)) (List.init (Array.length levels) Fun.id) in
-          if d = [] then r.run <- r.run + 1
-          else (rec_flush r; Printf.bprintf r.buf "d %s\n" (String.concat " " (List.map string_of_int d)); r.lv <- Some (Array.copy levels)))
-  | None -> ());
   let n = R.cycle t.i in
   let outs = R.outputs t.i in
   (* the interpreter's pins (the host SPI pins are not the program's) *)
@@ -525,14 +482,12 @@ let step t (levels : bool array) =
   R.step t.i levels
 
 let start t inst name =
-  Option.iter (fun r -> rec_call r "start %s %s" inst name) t.recd;
   R.start t.i inst name;
   mirror t (fun r -> R.start r inst name);
   host t "start" inst name "-";
   on_rtl t (fun r -> Rtl.start r inst name)
 
 let stop t inst =
-  Option.iter (fun r -> rec_call r "stop %s" inst) t.recd;
   R.stop t.i inst;
   mirror t (fun r -> R.stop r inst);
   t.stopped <- inst :: t.stopped;
@@ -549,7 +504,6 @@ let write t inst name v =
   R.write t.i inst name v;
   mirror t (fun r -> R.write r inst name v);
   Hashtbl.replace t.widths (inst, name) (B.width v);
-  Option.iter (fun r -> rec_call r "write %s %s %s %d" inst name (hex v) (B.width v)) t.recd;
   host t "write" inst name (hex v);
   on_rtl t (fun r -> if B.width v > 62 then Rtl.write_words r inst name ~shown:(hex v) (words16 v) else Rtl.write r inst name (B.to_int v))
 
@@ -558,7 +512,6 @@ let write t inst name v =
 let after_done t inst r = match R.status t.i inst with Done | Failed _ -> Rtl.wait_done r inst | _ -> ()
 
 let read t inst name =
-  Option.iter (fun r -> rec_call r "read %s %s %d" inst name (match R.status t.i inst with Done | Failed _ -> 1 | _ -> 0)) t.recd;
   let v = R.read t.i inst name in
   host t "read" inst name (hex v);
   on_rtl t (fun r -> after_done t inst r; Rtl.read r inst name);
@@ -571,13 +524,11 @@ let write_elt t inst name i v =
   mirror t (fun r -> R.write_elt r inst name i v);
   let n = Printf.sprintf "%s[%d]" name i in
   Hashtbl.replace t.widths (inst, n) (B.width v);
-  Option.iter (fun r -> rec_call r "write %s %s %s %d" inst n (hex v) (B.width v)) t.recd;
   host t "write" inst n (hex v);
   on_rtl t (fun r -> Rtl.write r inst n (B.to_int v))
 
 let read_elt t inst name i =
   let n = Printf.sprintf "%s[%d]" name i in
-  Option.iter (fun r -> rec_call r "read %s %s %d" inst n (match R.status t.i inst with Done | Failed _ -> 1 | _ -> 0)) t.recd;
   let v = R.read_elt t.i inst name i in
   host t "read" inst n (hex v);
   on_rtl t (fun r -> after_done t inst r; Rtl.read r inst n);
@@ -591,12 +542,11 @@ let push t inst name v =
   match driver t inst name with
   | Some (d, _) when ok ->
       (* W7f: the host driver's words, pushed as there is room *)
-      List.iter (fun (ch, w) -> Option.iter (fun r -> rec_call r "flow %s %s %x" inst ch w) t.recd; host t "push" inst ch (Printf.sprintf "%x" w); on_rtl t (fun r -> Rtl.push_flow r inst ch w)) (Jscore.Host_bytes.push d name (B.to_int v));
+      List.iter (fun (ch, w) -> host t "push" inst ch (Printf.sprintf "%x" w); on_rtl t (fun r -> Rtl.push_flow r inst ch w)) (Jscore.Host_bytes.push d name (B.to_int v));
       ok
   | _ ->
   if ok then (
-    Option.iter (fun r -> rec_call r "push %s %s %s %d" inst name (hex v) (B.width v)) t.recd;
-    host t "push" inst name (hex v);
+      host t "push" inst name (hex v);
     on_rtl t (fun r -> if B.width v > 62 then Rtl.push_words r inst name ~shown:(hex v) (words16 v) else Rtl.push r inst name (B.to_int v)));
   ok
 
@@ -605,8 +555,7 @@ let pop t inst name =
   mirror t (fun r -> R.pop r inst name);
   (match v with
   | Some x ->
-      Option.iter (fun r -> rec_call r "pop %s %s %d" inst name (B.width x)) t.recd;
-      host t "pop" inst name (hex x);
+          host t "pop" inst name (hex x);
       let until = R.cycle t.i + pop_slack t.prog in
       on_rtl t (fun r -> Rtl.pop r ~until inst name)
   | None -> ());
@@ -715,40 +664,8 @@ let result t =
                   (n (function Trace.Host _ -> true | _ -> false))
                   (n (function Trace.Fault _ -> true | _ -> false)) note latency stretch drift )))
 
-let rec_write () =
-  match recdir with
-  | None -> ()
-  | Some dir ->
-      let by_test = Hashtbl.create 8 in
-      List.iter (fun t -> Hashtbl.replace by_test t.test (t :: Option.value ~default:[] (Hashtbl.find_opt by_test t.test))) !chips;
-      Hashtbl.iter
-        (fun test ts ->
-          Out_channel.with_open_text (Filename.concat dir (test ^ ".scn")) (fun oc ->
-              Printf.fprintf oc "scenario 1 %s\n" test;
-              List.iter
-                (fun t ->
-                  match t.recd with
-                  | None -> ()
-                  | Some r ->
-                      rec_flush r;
-                      Printf.fprintf oc "chip %d %s\n" t.idx t.prog.prog_name;
-                      List.iter
-                        (fun (ii : Ir.instance) ->
-                          Printf.fprintf oc "inst %s %s %s\n" ii.i_name
-                            (match Jscore_boards.Registry.legacy_key ii with Some k -> k | None -> "-")
-                            (String.concat " " (List.map (fun ((p : Ir.pin), ph) -> Printf.sprintf "%s=%d" p.pin_name (R.index ph)) ii.pins)))
-                        t.prog.instances;
-                      if t.prog.copies <> [] then Printf.fprintf oc "copies %d\n" (List.length t.prog.copies);
-                      output_string oc (Buffer.contents r.buf);
-                      List.iter (function Trace.Host { op; inst; name; value; _ } -> Printf.fprintf oc "o %s %s %s %s\n" op inst name value | _ -> ()) (Trace.events t.itrace);
-                      List.iter (fun (ii : Ir.instance) -> Printf.fprintf oc "o status %s - %s\n" ii.i_name (show_status (R.status t.i ii.i_name))) t.prog.instances;
-                      Printf.fprintf oc "end %d\n" (R.cycle t.i))
-                (List.sort (fun a b -> compare a.idx b.idx) ts)))
-        by_test
-
 let () =
   at_exit (fun () ->
-      rec_write ();
       let out = Option.map (fun f -> open_out_gen [ Open_append; Open_creat ] 0o644 f) (Sys.getenv_opt "E2E_OUT") in
       let isa_line = match Lazy.force isa with Ok m -> "isa ok " ^ m | Error m -> "isa FAIL " ^ m in
       Printf.printf "\n=== e2e (barrel chip RTL vs the interpreter): %d chips\n%s\n" (List.length !chips) isa_line;

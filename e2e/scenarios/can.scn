@@ -1,0 +1,133 @@
+scenario 1 can
+chip 0 can_a
+inst can_node can.can_node can_tx=9 can_rx=0
+c push can_node tx_queue 91800002beef000000000000 99
+c start can_node node
+lv 111111110100000011111111
+s 1347
+d 0 9
+s 359
+d 0 9
+s 119
+d 0 9
+s 239
+d 0 9
+s 119
+d 0 9
+s 359
+d 0 9
+s 239
+d 0 9
+s 599
+d 0 9
+s 239
+d 0 9
+s 119
+d 0 9
+s 119
+d 0 9
+s 119
+d 0 9
+s 599
+d 0 9
+s 239
+d 0 9
+s 359
+d 0 9
+s 119
+d 0 9
+s 599
+d 0 9
+s 479
+d 0 9
+s 239
+d 0 9
+s 119
+d 0 9
+s 239
+d 0 9
+s 239
+d 0 9
+s 119
+d 0 9
+s 119
+d 0 9
+s 362
+d 0 9
+s 119
+d 0 9
+s 22048
+c read can_node pending 0
+c read can_node tx_errors 0
+c read can_node transmitted 0
+o push can_node tx_queue 91800002beef000000000000
+o start can_node node -
+o read can_node pending 0
+o read can_node tx_errors 0
+o read can_node transmitted 1
+o status can_node - busy
+end 30000
+chip 1 can_b
+inst can_node can.can_node can_tx=9 can_rx=0
+c start can_node node
+lv 111111110100000011111111
+s 1347
+d 0 9
+s 359
+d 0 9
+s 119
+d 0 9
+s 239
+d 0 9
+s 119
+d 0 9
+s 359
+d 0 9
+s 239
+d 0 9
+s 599
+d 0 9
+s 239
+d 0 9
+s 119
+d 0 9
+s 119
+d 0 9
+s 119
+d 0 9
+s 599
+d 0 9
+s 239
+d 0 9
+s 359
+d 0 9
+s 119
+d 0 9
+s 599
+d 0 9
+s 479
+d 0 9
+s 239
+d 0 9
+s 119
+d 0 9
+s 239
+d 0 9
+s 239
+d 0 9
+s 119
+d 0 9
+s 119
+d 0 9
+s 362
+d 0 9
+s 119
+d 0 9
+s 22048
+c pop can_node rx_frames 99
+c read can_node rx_errors 0
+o start can_node node -
+o pop can_node rx_frames 91800002beef000000000000
+o read can_node rx_errors 0
+o status can_node - busy
+end 30000
