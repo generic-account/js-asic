@@ -192,7 +192,11 @@ module Make (D : D) = struct
         let i = ev i in
         store (table th tb) i (ev e);
         Next
-    | Crc (r, c, e, n) -> set_reg th r (E.crc c ~state:(reg th r) (ev e) n); Next
+    | Crc (r, hi, c, e, n) ->
+        let lo, h = E.crc c ~state:(reg th r) ~state1:(Option.map (reg th) hi) (ev e) n in
+        set_reg th r lo;
+        Option.iter (fun q -> set_reg th q h) hi;
+        Next
     | If (c, a, b) ->
         th.pc <- (if truth cx (ev c) then a else b) @ List.tl th.pc;
         Next
@@ -225,7 +229,7 @@ module Make (D : D) = struct
     match s with
     | Set (r, _) -> "Set " ^ r.r_name
     | Store (tb, _, _) -> "Store " ^ tb.t_name
-    | Crc (r, _, _, _) -> "Crc " ^ r.r_name
+    | Crc (r, _, _, _, _) -> "Crc " ^ r.r_name
     | If _ -> "If"
     | Goto l -> "Goto " ^ l
     | Config (p, _) -> "Config " ^ p.p_name

@@ -87,7 +87,9 @@
    - a hunting word's pattern [v] is in the word's own bit order (as a
      sent word: first on the wire per [msb]);
    - [Crc] is the barrel's CRC op (Bisa_sem): one definition; the
-     register holds its form (msb: top-aligned; lsb: reflected low);
+     register holds its form (msb: top-aligned; lsb: reflected low); a
+     width over 16 takes a register pair (lo, Some hi), the op's 32-bit
+     state hi : lo, and no other width does;
    - a port has one edge selection: [start_on], [resync] and [Edges]
      must agree; Clock_in samples one edge;
    - a Rate phase or Seg length is exact up to 4095 cycles, or a
@@ -199,7 +201,10 @@ type label = string
 type stmt =
   | Set of reg * expr
   | Store of table * expr * expr
-  | Crc of reg * crc * expr * int (* reg := the CRC step over the low n bits *)
+  | Crc of reg * reg option * crc * expr * int
+    (* reg := the CRC step over the low n bits; width > 16: Some hi, the
+       state's high half (hi : reg, a register pair: the barrel's wide CRC,
+       C11) *)
   | If of expr * stmt list * stmt list
   | Goto of label
   | Config of pin * coder (* blocks while the port is busy *)

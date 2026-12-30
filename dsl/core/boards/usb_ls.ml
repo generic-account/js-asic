@@ -163,7 +163,7 @@ let device () =
           { name = l "byte";
             body =
               [ If (Op (Eq, R i, R len), [ Set (txv, Op (Xor, R crc, K 0xFFFF)); Set (n, K 16); Set (c8, K 1); Goto (l "bit") ], []);
-                Set (txv, byte_of data); Crc (crc, crc16, R txv, 8); Set (i, Op (Add, R i, K 1)); Set (n, K 8); Set (c8, K 0) ] };
+                Set (txv, byte_of data); Crc (crc, None, crc16, R txv, 8); Set (i, Op (Add, R i, K 1)); Set (n, K 8); Set (c8, K 0) ] };
           { name = l "bit";
             body =
               [ Set (b, Op (And, R txv, K 1)) ] @ put2 (tx_word (R b) 1)
@@ -203,7 +203,7 @@ let device () =
               [ Abort (`Port dm);
                 If (Op (Xor, pid_ok, K 1), [ Goto "Ignore" ], []); If (Op (Ne, Ext (R pid, 0, 2), K 1), [ Goto "Ignore" ], []);
                 Set (addr, Op (And, R acc, K 0x7F)); Set (endp, Ext (R acc, 7, 4)); Set (crc, K 0x1F);
-                Crc (crc, crc5, R acc, 8); Crc (crc, crc5, Op (Shr, R acc, K 8), 3); Crc (crc, crc5, Op (Shr, R acc, K 11), 5) ]
+                Crc (crc, None, crc5, R acc, 8); Crc (crc, None, crc5, Op (Shr, R acc, K 8), 3); Crc (crc, None, crc5, Op (Shr, R acc, K 11), 5) ]
               (* the checks and the dispatch between the EOP's halves (the
                  answer is due 80 cycles after the J's start). The work
                  before the Wait may make the RTL's Stamp later than the
@@ -227,7 +227,7 @@ let device () =
               @ rx_bit ~again:"Data_bit" ~err:"Data_bad"
                   ~take:[ Set (n, Op (Sub, R n, K 1)); If (Op (Ne, R n, K 0), [ Goto "Data_bit" ], []);
                           If (Op (Eq, R out_count, K 0), [ Set (pid, Op (And, R acc, K 0xFF)) ], []);
-                          Set (txv, Op (Shr, R acc, K 8)); Crc (crc, crc16, R txv, 8); Push (out_bytes, R txv);
+                          Set (txv, Op (Shr, R acc, K 8)); Crc (crc, None, crc16, R txv, 8); Push (out_bytes, R txv);
                           Set (out_count, Op (Add, R out_count, K 1)); Set (n, K 8); Goto "Data_bit" ] };
           (* a bad packet is reported, never answered (Setup / Out with
              good = 0), so it does not pass the answer's code: its At

@@ -20,6 +20,9 @@
      PCFGI 24, SFLG (immediate masks: a constant, or a branch on e).
    - Store t i e: STX (a written table is page-relative: the image places it).
    - Crc r s e n: CRC (n > 8, lsb: two steps, low byte then high).
+     A pair (r, Some h): CRC wide on an even register k = r, k + 1 = h
+     (the allocation gives the pair such registers when it can); else
+     the pair moves through r0 : r1 (the operand then in a register).
    - If / Goto: B / BxxI / JMP.
    - Config p c: PCFGI mode, a, b (PCFG from a register for a run-time
      rate), the extended registers (clock out, rnet, code table). With
@@ -613,15 +616,23 @@ let rec stmt e (s : stmt) =
       match table_off e t with
       | `Page o -> emit e (B.Stx { rd = rv; ra = ri; off = Lay.page_rel + o })
       | `Const _ -> unsup "Store into constant table %s" t.t_name)
-  | Crc (st, c, x, n) -> (
+  | Crc (st, hi_r, c, x, n) -> (
       let poly = crc_poly e c in
       if n > 8 && not c.lsb then unsup "Crc over %d bits MSB first" n;
-      let rb = opnd e 1 x in
+      let wide = hi_r <> None in
       let steps = if n <= 8 then [ (false, n) ] else [ (false, 8); (true, n - 8) ] in
-      let ops d = List.iter (fun (hi, n) -> emit e (B.Crc { rd = d; rb; n; lsb = c.lsb; hi; poly; wide = false })) steps in
-      match home e st with
-      | `R k -> ops k
-      | `M off -> emit e (B.Ld { rd = 0; off }); ops 0; emit e (B.St { rd = 0; off }))
+      let ops rb d = List.iter (fun (hi, n) -> emit e (B.Crc { rd = d; rb; n; lsb = c.lsb; hi; poly; wide })) steps in
+      match (home e st, Option.map (home e) hi_r) with
+      | `R k, None -> ops (opnd e 1 x) k
+      | `M off, None ->
+          let rb = opnd e 1 x in
+          emit e (B.Ld { rd = 0; off }); ops rb 0; emit e (B.St { rd = 0; off })
+      | `R k, Some (`R k1) when k land 1 = 0 && k1 = k + 1 -> ops (opnd e 0 x) k
+      | lo, Some hi ->
+          let rb = match x with R r -> (match home e r with `R k -> k | `M _ -> unsup "a wide Crc off a register pair: its operand %s in the page" r.r_name) | _ -> unsup "a wide Crc off a register pair: its operand not a register" in
+          let ld d = function `R k -> emit e (B.Alu { f = MOV; rd = d; ra = k; b = R k; aux = 0 }) | `M off -> emit e (B.Ld { rd = d; off }) in
+          let st d = function `R k -> emit e (B.Alu { f = MOV; rd = k; ra = d; b = R d; aux = 0 }) | `M off -> emit e (B.St { rd = d; off }) in
+          ld 0 lo; ld 1 hi; ops rb 0; st 0 lo; st 1 hi)
   | If (c, [ Goto l ], b) -> branch e ~when_true:true c l; List.iter (stmt e) b
   | If (c, a, [ Goto l ]) -> branch e ~when_true:false c l; List.iter (stmt e) a
   | If (c, a, b) ->
@@ -670,7 +681,7 @@ let rec stmt e (s : stmt) =
 let stmt_kind = function
   | Set (r, _) -> "Set " ^ r.r_name
   | Store (t, _, _) -> "Store " ^ t.t_name
-  | Crc (r, _, _, _) -> "Crc " ^ r.r_name
+  | Crc (r, _, _, _, _) -> "Crc " ^ r.r_name
   | If _ -> "If"
   | Goto l -> "Goto " ^ l
   | Config (p, _) -> "Config " ^ p.p_name
@@ -697,7 +708,7 @@ let where (pg_labels : (string * int) list) pc =
 let rec uses acc = function
   | Set (r, x) -> ex (bump acc r) x
   | Store (_, i, v) -> ex (ex acc i) v
-  | Crc (r, _, x, _) -> ex (bump (bump acc r) r) x
+  | Crc (r, h, _, x, _) -> ex (bump (bump (match h with Some q -> bump (bump acc q) q | None -> acc) r) r) x
   | If (c, a, b) -> List.fold_left uses (List.fold_left uses (ex acc c) a) b
   | Put (_, Word { v; n; _ }, t) -> ex (ex (match t with Some r -> bump acc r | None -> acc) v) n
   | Put (_, Seg { len; _ }, t) -> ex (match t with Some r -> bump acc r | None -> acc) len
@@ -813,7 +824,9 @@ let interference (pr : process) =
       match s with
       | Set (r, x) -> def r (ex_ids IS.empty x)
       | Store (_, i, v) -> ex_ids (ex_ids out i) v
-      | Crc (r, _, x, _) -> point (IS.add r.r_id out); IS.add r.r_id (ex_ids out x)
+      | Crc (r, h, _, x, _) ->
+          let ids = IS.add r.r_id (match h with Some q -> IS.add q.r_id out | None -> out) in
+          point ids; ex_ids ids x
       | If (c, a, b) -> ex_ids (IS.union (sts (key ^ "t") out a) (sts (key ^ "f") out b)) c
       | Goto l -> li l
       | Config (_, { timing = Rate { a; b }; _ }) -> ex_ids (ex_ids out a) b
@@ -1076,9 +1089,29 @@ let lower ?(nregs = 6) ?(packed = fun _ -> None) ?(share = false) (pl : place) (
      interferes with has; none free: the page *)
   let conflict = interference pr in
   let given = ref [] in
+  (* a wide Crc's pair (lo, hi): both at once, lo on an even register *)
+  let pairs = ref [] in
+  all_stmts pr (function Crc (lo, Some hi, _, _, _) -> if not (List.mem_assoc lo.r_id !pairs) then pairs := (lo.r_id, hi) :: !pairs | _ -> ());
+  let taken_by (r : reg) = List.filter_map (fun (q, k) -> if conflict r.r_id q then Some k else None) !given in
+  let pair_of (r : reg) =
+    match List.assoc_opt r.r_id !pairs with
+    | Some hi -> Some (r, hi)
+    | None -> Option.map (fun (lo, _) -> (List.find (fun q -> q.r_id = lo) pr.regs, r)) (List.find_opt (fun (_, h) -> h.r_id = r.r_id) !pairs)
+  in
   List.iter
     (fun r ->
-      let taken = List.filter_map (fun (q, k) -> if conflict r.r_id q then Some k else None) !given in
+      if Hashtbl.mem e.home r.r_id then ()
+      else
+      match pair_of r with
+      | Some (lo, hi) when List.memq lo vars && List.memq hi vars -> (
+          let tl = taken_by lo and th = taken_by hi in
+          match List.find_opt (fun k -> k land 1 = 0 && not (List.mem k tl) && not (List.mem (k + 1) th)) (List.init (nregs - 1) (fun i -> 2 + i)) with
+          | Some k ->
+              Hashtbl.replace e.home lo.r_id (`R k); Hashtbl.replace e.home hi.r_id (`R (k + 1));
+              given := (lo.r_id, k) :: (hi.r_id, k + 1) :: !given; promoted := !promoted + 2
+          | None -> ())
+      | _ ->
+      let taken = taken_by r in
       if Sys.getenv_opt "RA_DEBUG" <> None then
         Printf.eprintf "%s (%d): conflicts %s\n" r.r_name (cnt r) (String.concat " " (List.filter_map (fun q -> if conflict r.r_id q.r_id then Some q.r_name else None) pr.regs));
       match List.find_opt (fun k -> not (List.mem k taken)) (List.init nregs (fun i -> 2 + i)) with

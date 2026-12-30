@@ -225,7 +225,7 @@ open:
 | C8 | start_on re-arms queued words | in the semantics |
 | C9 | arbitration-loss rule | in the semantics |
 | C10 | lanes groups; Clock_out with register a/b; a clock from a cond net | open (pin groups, expr fields) |
-| C11 | Crc over a register pair (CRC-24/32) | open |
+| C11 | Crc over a register pair (CRC-24/32) | done (W7d): `Crc (lo, Some hi, spec, e, n)`, the barrel's wide CRC; core_lower pairs lo:hi on an even register, else through r0:r1 |
 | C12 | cond PAD output (copies, inversion, gated carriers) | open: process-level `conds` with an output pin (F15) |
 | C13 | the package's event counts (2 WAIT sources, 2 On entries on C) | target check, not semantics |
 | C15 | channel-threshold events | needs F5 |

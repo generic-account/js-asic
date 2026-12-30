@@ -267,3 +267,23 @@ let () =
   let ok = got = want && back = want && left = [] in
   Printf.printf "host bytes: %d words for %d bytes, got %s %s\n" (List.length words) (List.length want) (String.concat " " (List.map (Printf.sprintf "%02x") got)) (if ok then "PASS" else "FAIL");
   if not ok then exit 1
+
+(* a wide Crc (C11): CRC-32 (lsb, the reflected register) over
+   "123456789" through Core_eval (the barrel's op) is the check value
+   0xCBF43926; a byte a step, and two bytes a step (n = 16) *)
+let () =
+  let module E = Jscore.Core_eval.Make (Hardcaml.Bits) in
+  let spec = { width = 32; poly = 0x04C11DB7; lsb = true } in
+  let k v = B.of_int ~width:16 (v land 0xFFFF) in
+  let run step data =
+    let lo, hi =
+      List.fold_left (fun (lo, hi) (v, n) -> E.crc spec ~state:lo ~state1:(Some hi) (k v) n) (k 0xFFFF, k 0xFFFF) (step data)
+    in
+    (((B.to_int hi lsl 16) lor B.to_int lo) lxor 0xFFFFFFFF)
+  in
+  let data = List.init 9 (fun i -> Char.code "123456789".[i]) in
+  let rec pairs = function a :: b :: t -> (a lor (b lsl 8), 16) :: pairs t | [ a ] -> [ (a, 8) ] | [] -> [] in
+  let a = run (List.map (fun b -> (b, 8))) data and b = run pairs data in
+  let ok = a = 0xCBF43926 && b = 0xCBF43926 in
+  Printf.printf "wide crc: crc32 %08x, 16-bit steps %08x %s\n" a b (if ok then "PASS" else "FAIL");
+  if not ok then exit 1
