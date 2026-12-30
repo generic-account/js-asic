@@ -1,13 +1,15 @@
 (* Programs: what gets loaded onto the chip. Each [place] is one engine. *)
 open Protodsl.Proto
 
-(* Two SPI targets on one bus: shared SCK and MOSI inputs, their own chip
-   selects, and MISO (inout) on a pin each (a chip pin has one driver),
-   uio 0 and uio 1 tied on the board: whoever is selected drives it. *)
+(* Two SPI targets on one bus: a shared SCK input (a clock net: no port
+   of it), their own chip selects, and MOSI and MISO on pins of their own
+   (a chip pin is one port, one driver: Core.Wiring), tied on the board:
+   MOSI ui 1 and ui 4, MISO uio 0 and uio 1 (whoever is selected drives
+   it). *)
 let%program spi_pair =
   chip
     [ Spi.(place spi_target [ sck => ui 0; mosi => ui 1; cs_n => ui 2; miso => uio 0 ]);
-      Spi.(place spi_target [ sck => ui 0; mosi => ui 1; cs_n => ui 3; miso => uio 1 ]) ]
+      Spi.(place spi_target [ sck => ui 0; mosi => ui 4; cs_n => ui 3; miso => uio 1 ]) ]
 
 (* Two I2C devices on one bus: open drain, each on pins of its own (a
    chip pin has one driver), the pins tied on the board (uio 0 to uio 2,
