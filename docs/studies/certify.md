@@ -56,12 +56,23 @@ yices (`JS_SMT` overrides; z3 hung on one query, bitwuzla slower).
 
 | instance | result | modes | paths | queries | time |
 |---|---|---|---|---|---|
-| uart.transmitter | PROVED | 3 | 63 | 1302 | 35-50 s |
-| uart.receiver | see 3 | | | | |
-| uart_proxy.receiver | as uart.receiver | | | | |
-| spi_pair.spi_target #1, #2 | UNSUPPORTED: PABORT (also Clock_in, conds, On) | | | | |
-| i2c_pair.i2c_node #1, #2 | UNSUPPORTED: ADDT (timers; also conds, Clock_in) | | | | |
-| usb_ls.usb_device | UNSUPPORTED: corec gives no slot count | | | | |
+| uart.transmitter | PROVED | 3 | 63 | 1326 | 19-50 s |
+| uart.receiver, uart_proxy.receiver | REFUTED (section 3) | | | | 240-590 s |
+
+UNSUPPORTED (never PROVED), first blocker per instance (after merging
+r5-w5b, 25 certificates):
+
+- PABORT / Abort: spi_pair.spi_target #1 #2, wiegand.wiegand_reader;
+- timers (ADDT): i2c_pair.i2c_node #1 #2, biss.encoder_master,
+  qspi.flash_reader;
+- condition entries (cond PCFG): dmx512.receiver, i2s_master.audio_rx /
+  audio_tx, i2s_slave.audio_rx / audio_tx, usb_ls.usb_device;
+- no slot count (corec's own schedule check fails at every k: At from a
+  Stamp it cannot follow, At_t late, an Abort after an overrun):
+  dmx512.transmitter, i2s_master.audio_clocks, jtag.jtag_host,
+  lin.lin_node, modbus.master, sd.sd_host;
+- mdio.mdio_controller (a word that drives and reads), sent (a run-time
+  word count), probe_and_can.swd_host (CALL).
 
 ## 3. The receiver and the Get's timing (open)
 
@@ -78,7 +89,9 @@ arriving) makes the ISA overrun where the core does not:
 That is a semantics question, not a compiler bug: no implementation
 takes in zero cycles. Diagnostics (not the gate):
 
-- `CC_TAKE_WINDOW=L`: a Get takes anywhere in [now, now + L]. RESULTS_TW
+- `CC_TAKE_WINDOW=L`: a Get takes anywhere in [now, now + L]. uart.receiver REFUTED at L = 16 (the take window), PROVED at L = 24
+  (4 modes, 95 paths, 4382 queries, 100 s), 32 and 64; the `in-late`
+  mutant REFUTED at L = 64.
 - `CC_HOST_LATE=1`: the core's now after a channel op as late as the
   ISA's next write / take: uart.receiver PROVED (4 modes, 77 paths, 3791
   queries, 564 s), but vacuous for the Get's timing (the `in-late`
@@ -102,7 +115,7 @@ runs cc (rx under `CC_HOST_LATE=1` semantics, see 3):
 | od-flip | both: load idle bits |
 | idle-high (High idle without idle_lvl) | tx: load idle bits |
 | ltu-cc (Ltu / Geu condition codes swapped) | both: the port's configuration |
-| in-late (40 NOPs before each IN) | RESULTS_INLATE |
+| in-late (40 NOPs before each IN) | SURVIVED under `CC_HOST_LATE`; KILLED with `CC_TAKE_WINDOW=64` |
 
 Found on the way (fixed in compile/core): a register narrower than 16
 bits was not masked after a write (uart tx: a host word >= 256 sent its
@@ -113,7 +126,7 @@ high bits); Config's PCFG rule is now one function
 
 | piece | lines | status |
 |---|---|---|
-| cc.ml (pairing, modes, obligations, certificate reader) | CCLINES | trusted |
+| cc.ml (pairing, modes, obligations, certificate reader) | 1512 | trusted |
 | Core_interp (statement rules, Cmd, coder_regs) | 813 | shared with the interpreter |
 | Core (semantics, Window) | 289 | the definition |
 | Bisa_step / Bisa | 482 / 739 | = RTL by make formal-isa |
