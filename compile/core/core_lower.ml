@@ -372,7 +372,7 @@ let code_regs e (pn : pin) (c : coder) =
       unsup "a Manchester read on %s: manch mode is not the coder (package R5)" pn.p_name;
     (bit Tp.m_manch true, []))
   else if c.code = Linecoder.nrzi then (
-    if not (Js_asic.Bchip.port_feat (port e pn)).Tp.code then
+    if not (Js_asic.Bchip.pin_feat (port e pn)).Tp.code then
       unsup "code nrzi on %s: port %d has neither the code table nor the coder (package %s)" pn.p_name (port e pn) Chip_pkg.Pkg.current.name;
     (0, Tp.Code.regs Tp.Code.nrzi))
   else unsup "code %s: needs the coder bank (package R5)" c.code.Linecoder.name
