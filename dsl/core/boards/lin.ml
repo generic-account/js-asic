@@ -71,7 +71,7 @@ let node () =
       let tx_c = coder ~idle:High ~read_from:rx lrate and rx_c = coder ~start_on:Fall lrate and edges = coder (Edges Both) in
       let report code = Push (status, Op (Or, K (code lsl 12), Op (Or, Op (Shl, R n, K 8), R pid))) in
       let set_half = [ Set (half, Op (Shr, R bit_time, K 1)) ] in
-      let mon v nb = Word { v; n = K nb; drive = true; read = false; check = `Mon; rep = false; last = true; raw = false } in
+      let mon v nb = Word { v; n = K nb; drive = true; read = false; check = `Mon; rep = false; last = true; raw = false; alt = false } in
       let char v = let wv, nb = char_word v in mon wv nb in
       let stop_bad = Op (Eq, char_stop w, K 0) in
       (* 2.3.1.5: a sum with the carry added back in; classic from 0, enhanced from the PID *)

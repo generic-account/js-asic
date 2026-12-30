@@ -135,9 +135,9 @@ let node_of ~name tm =
          after the change edge (the bus's SCL may fall before ours) starts
          from idle, SDA released t_hd_dat after the fall, no underrun *)
       (* last: nothing need follow (Sr, STOP: no underrun) *)
-      let ack_slot = [ Put (sda, Word { v = K 0; n = K 1; drive = false; read = true; check = `No; rep = false; last = true; raw = false }, None) ] in
+      let ack_slot = [ Put (sda, Word { v = K 0; n = K 1; drive = false; read = true; check = `No; rep = false; last = true; raw = false; alt = false }, None) ] in
       let byte_arb ?(after = []) v ~lost =
-        emit ([ Put (sda, Word { v; n = K 8; drive = true; read = true; check = `Arb; rep = false; last = true; raw = false }, None) ] @ after);
+        emit ([ Put (sda, Word { v; n = K 8; drive = true; read = true; check = `Arb; rep = false; last = true; raw = false; alt = false }, None) ] @ after);
         clk 8;
         emit ([ Get (sda, w, 8); If (Ev (Flag sda), [ Goto lost ], []) ] @ ack_slot);
         clk 1;
@@ -187,7 +187,7 @@ let node_of ~name tm =
         [ Set (t, Op (Add, R t, K (t_su_sta + 3))); Put (sda, Seg { level = `Low; len = K (t_hd_sta + 3 + t_hd_dat) }, Some t);
           Set (t, Op (Add, R t, K (t_hd_sta + 3))) ];
       byte_arb (Op (Or, Op (Shl, R addr, K 1), K 1)) ~lost:"c:addr_lost";
-      emit [ Put (sda, Word { v = K 0; n = K 8; drive = false; read = true; check = `No; rep = false; last = true; raw = false }, None) ];
+      emit [ Put (sda, Word { v = K 0; n = K 8; drive = false; read = true; check = `No; rep = false; last = true; raw = false; alt = false }, None) ];
       clk 8;
       emit [ Get (sda, value, 8); Put (sda, tx_word ~last:true (K 1) 1, None) ];
       clk 1;

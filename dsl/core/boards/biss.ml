@@ -56,7 +56,7 @@ let encoder_master () =
       (* MA's half period: the clock's phases and the release's deadline (core_time's bound) *)
       let need_half = require ma_half ~lo:8 ~hi:300 bad_param in
       let enc = coder ~idle:High ~msb:true ~read_from:slo (Lib_clocked.clock_out ~stretch ~sample:Fall ~t_low:(R ma_half) ~t_high:(R ma_half) ma) in
-      let rx ?(last = false) n = Word { v = K 0; n; drive = false; read = true; check = `No; rep = false; last; raw = false } in
+      let rx ?(last = false) n = Word { v = K 0; n; drive = false; read = true; check = `No; rep = false; last; raw = false; alt = false } in
       let wide = Op (Ltu, K 16, R nbits) in
       (* the encoder ready (SSI: t_m over; BiSS: the timeout over) *)
       let ready l = Wait ([ (Level slo_high, None) ], Some (Within (us 100), Some l)) in

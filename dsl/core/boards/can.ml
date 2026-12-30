@@ -67,8 +67,8 @@ let can_node () =
         if k <= 8 then [ Crc (crc, None, crc15, Op (Shl, x, K (8 - k)), k) ]
         else [ Crc (crc, None, crc15, Op (Shl, Op (Shr, x, K 8), K (16 - k)), k - 8); Crc (crc, None, crc15, x, 8) ]
       in
-      let rd ?(raw = false) ?(last = false) n = Word { v = K 0; n = K n; drive = false; read = true; check = `No; rep = false; last; raw } in
-      let txw ?(check = `Mon) ?(read = false) ?(raw = false) ?(last = false) x n = Word { v = x; n = K n; drive = true; read; check; rep = false; last; raw } in
+      let rd ?(raw = false) ?(last = false) n = Word { v = K 0; n = K n; drive = false; read = true; check = `No; rep = false; last; raw; alt = false } in
+      let txw ?(check = `Mon) ?(read = false) ?(raw = false) ?(last = false) x n = Word { v = x; n = K n; drive = true; read; check; rep = false; last; raw; alt = false } in
       let put it = Put (can_tx, it, None) in
       let get n = Get (can_tx, v, n) in
       let err_rx = [ Set (rx_errors, Op (Add, R rx_errors, K 1)); If (Op (Eq, R rx_errors, K 0), [ Set (rx_errors, K 255) ], []); Goto "Error_flag" ] in

@@ -16,9 +16,9 @@ let cout = { c_name = "cout"; c_id = 1; to_host = true; depth = 4 }
 let r0 = reg 0 "r0" and r1 = reg 1 "r1"
 
 let coder ?start_on idle =
-  { timing = Rate { a = K 10; b = K 10 }; code = Linecoder.nrz; od = false; idle; msb = false; start_on; resync = None; hunt = false; read_from = None; until = None; lanes = [] }
+  { timing = Rate { a = K 10; b = K 10; alt = None }; code = Linecoder.nrz; od = false; idle; msb = false; start_on; resync = None; hunt = false; read_from = None; until = None; lanes = [] }
 
-let word ?(drive = false) ?(read = false) v n = Word { v; n = K n; drive; read; check = `No; rep = false; last = true; raw = false }
+let word ?(drive = false) ?(read = false) v n = Word { v; n = K n; drive; read; check = `No; rep = false; last = true; raw = false; alt = false }
 
 let proc =
   {
@@ -89,7 +89,7 @@ let () =
    one cell a bit time (a + b = 10 cycles); then received back on a
    loopback under the same code (a = 5: mid cell) *)
 let coded name (code : Linecoder.t) =
-  let c0 = { (coder Low) with code; timing = Rate { a = K 5; b = K 5 } } in
+  let c0 = { (coder Low) with code; timing = Rate { a = K 5; b = K 5; alt = None } } in
   let p =
     {
       proc with
@@ -142,8 +142,8 @@ let () = coded "nrz" Linecoder.nrz; coded "nrzi" Linecoder.nrzi; coded "manchest
 let () =
   let d = { p_name = "d"; p_id = 0 } and en = { p_name = "en"; p_id = 1 } in
   let c = { k = 0; a = Spin en; b = None; lut = 0xAAAA; mode = Plain } in
-  let cd = { (coder Released) with timing = Rate { a = K 2; b = K 2 }; until = Some c } in
-  let rd = Word { v = K 0; n = K 4; drive = false; read = true; check = `No; rep = true; last = false; raw = false } in
+  let cd = { (coder Released) with timing = Rate { a = K 2; b = K 2; alt = None }; until = Some c } in
+  let rd = Word { v = K 0; n = K 4; drive = false; read = true; check = `No; rep = true; last = false; raw = false; alt = false } in
   let p =
     { proc with pr_name = "core_until"; pins = [ (d, `Io); (en, `In) ]; conds = [ c ];
       transactions = [ { tr_name = "go"; blocks = [ { name = "a"; body = [ Config (d, cd); Put (d, rd, None); Put (d, Seg { level = `High; len = K 0 }, None);
@@ -186,7 +186,7 @@ let () =
    end: its Get comes after that Put) *)
 let () =
   let d = { p_name = "d"; p_id = 0 } in
-  let cd = { (coder Released) with timing = Rate { a = K 2; b = K 2 } } in
+  let cd = { (coder Released) with timing = Rate { a = K 2; b = K 2; alt = None } } in
   let rd = word ~read:true (K 0) 4 in
   let p =
     { proc with pr_name = "core_f8"; pins = [ (d, `In) ];
@@ -212,7 +212,7 @@ let () =
    first), read back on 4 other pins in lockstep *)
 let () =
   let pn k = { p_name = Printf.sprintf "t%d" k; p_id = k } and qn k = { p_name = Printf.sprintf "r%d" k; p_id = 4 + k } in
-  let lanes f = { (coder Low) with msb = true; timing = Rate { a = K 5; b = K 5 }; lanes = List.init 3 (fun k -> f (k + 1)) } in
+  let lanes f = { (coder Low) with msb = true; timing = Rate { a = K 5; b = K 5; alt = None }; lanes = List.init 3 (fun k -> f (k + 1)) } in
   let p =
     { proc with pr_name = "core_lanes"; pins = List.init 4 (fun k -> (pn k, `Out)) @ List.init 4 (fun k -> (qn k, `In));
       transactions =

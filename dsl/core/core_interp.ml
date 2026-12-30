@@ -395,7 +395,7 @@ let lanes_on (pt : port) = match pt.coder with Some c -> c.lanes <> [] | None ->
    read_from pin, 2 the until entry, 3 a following segment's entry); the
    timer's phases as the coder gives them: [`Rate (a, b)] expressions (the
    caller evaluates them), or constant cycles. *)
-type cregs = { mode : int; xr : int; xc : int; xu : int; xcd : int; phases : [ `Rate of Core.expr * Core.expr | `K of int * int ] }
+type cregs = { mode : int; xr : int; xc : int; xu : int; xcd : int; phases : [ `Rate of Core.expr * Core.expr | `K of int * int ]; alt : (Core.expr * Core.expr) option (* x10 a2, x11 b2 *) }
 
 let coder_regs ~where (c : Core.coder) =
   (if c.lanes <> [] then
@@ -415,7 +415,7 @@ let coder_regs ~where (c : Core.coder) =
   let want e = match !edges with None -> edges := Some e | Some e' when e' = e -> () | Some _ -> unsupported "%s: two edge selections" where in
   let timing_mode, phases, xc =
     match c.timing with
-    | Rate { a; b } -> (0, `Rate (a, b), 0)
+    | Rate { a; b; alt } -> ((match alt with Some { on_one = true; _ } -> 1 lsl Tport.m_altr | _ -> 0), `Rate (a, b), 0)
     | Clock_in { sample; hold; _ } ->
         if sample = Both then unsupported "%s: Clock_in on both edges" where;
         want sample;
@@ -439,13 +439,16 @@ let coder_regs ~where (c : Core.coder) =
   let xcd = if is_nrz c.code then 0 else Linecoder.port_word c.code in
   let xr = match c.read_from with Some _ -> 1 lor (1 lsl 1) | None -> 0 in
   let xu = match c.until with Some _ -> 1 lor (2 lsl 1) | None -> 0 in
-  { mode; xr; xc; xu; xcd; phases }
+  let alt = match c.timing with Rate { alt = Some { a2; b2; _ }; _ } -> Some (a2, b2) | _ -> None in
+  if alt <> None && c.lanes <> [] then unsupported "%s: a second rate pair with lanes" where;
+  { mode; xr; xc; xu; xcd; phases; alt }
 
 let configure cx pt (c : Core.coder) ~ev =
   let ev x = I.to_int (ev x) in
   let r = coder_regs ~where:(cx.name ^ " " ^ pt.pin.p_name) c in
   let rel_high = c.idle = Released && not (is_nrz c.code) in
   let a, b = match r.phases with `Rate (a, b) -> (ev a, ev b) | `K (a, b) -> (a, b) in
+  let a2, b2 = match r.alt with Some (a2, b2) -> (ev a2, ev b2) | None -> (0, 1) in
   let pp = { (if is_nrz c.code then { Port_spec.default with sb = 2; rows = 4 } else { Port_spec.default with sb = Linecoder.sb_of c.code; rows = 1 lsl Linecoder.sb_of c.code }) with w = 16; tk = 0 } in
   let bank =
     List.init pp.rows (fun s -> if (not (is_nrz c.code)) && s < Linecoder.states c.code then I.of_bits (Linecoder.row_bits c.code s) else I.zero (Linecoder.row_w ~sb:pp.sb))
@@ -457,6 +460,7 @@ let configure cx pt (c : Core.coder) ~ev =
   (match c.until with Some u when not (Core.net_ok u) -> unsupported "%s: until on cond %d, not Plain (Core.net_ok: a net is the entry's LUT output)" cx.name u.k | _ -> ());
   pt.coder <- Some c;
   set_st pt @@ { st with mode = bi 16 r.mode; xr = bi 3 r.xr; xc = bi 4 r.xc; xu = bi 3 r.xu; xcd = bi 11 r.xcd; a = (if a = 0 then I.zero 16 else w16 a); b = w16 b;
+             a2 = (if a2 = 0 then I.zero 16 else w16 a2); b2 = w16 b2;
              cs = I.uresize st.cs pp.sb;
              (* the pin takes the coder's idle level and drive at once (the
                 port is idle: Config blocks while busy). tport's mode write
@@ -480,11 +484,17 @@ module Cmd (C : Hardcaml.Comb.S) = struct
 
   let item ~where ~(coder : Core.coder option) ~lanes (item : Core.item) ~(v : C.t) ~n ~(len : C.t) ~follow =
     match item with
-    | Word { drive; read; check; rep; last; raw; _ } ->
+    | Word { drive; read; check; rep; last; raw; alt; _ } ->
         if n < 1 || n > 16 then unsupported "%s: a word of %d bits" where n;
+        (match coder with
+        | Some { timing = Rate { alt = Some _; _ }; _ } -> ()
+        | _ -> if alt then unsupported "%s: an alt word on a coder without a second rate pair" where);
+        (* a shadow word (core.ml): not repeating, not on a hunt (tport's legal use) *)
+        if check = `Mon && (not drive) && (rep || match coder with Some c -> c.hunt | None -> false) then
+          unsupported "%s: a shadow word (drive false, check Mon) with rep or on a hunting coder" where;
         let flags =
           fl Tport.f_tx drive lor fl Tport.f_keep read lor fl Tport.f_last last lor fl Tport.f_rep rep lor fl Tport.f_mon (check = `Mon)
-          lor fl Tport.f_arb (check = `Arb) lor fl Tport.f_raw raw
+          lor fl Tport.f_arb (check = `Arb) lor fl Tport.f_raw raw lor fl Tport.f_alt alt
         in
         if lanes then (
           (* 4 bits a cell, the value's top nibble first *)

@@ -23,7 +23,7 @@ let line ?idle ?(data_idle = Core.High) ?(msb = true) ?rx ?od_clock ~stretch ~sa
   Lib.coder ~idle:data_idle ~msb ?read_from:rx (clock_out ?idle ?od_clock ~stretch ~sample ~t_low ~t_high clock)
 
 (* a word both sent and read (full duplex, or a read back) *)
-let xfer_word ?(last = false) v n = Word { v; n = K n; drive = true; read = true; check = `No; rep = false; last; raw = false }
+let xfer_word ?(last = false) v n = Word { v; n = K n; drive = true; read = true; check = `No; rep = false; last; raw = false; alt = false }
 
 (* a pin moved only by segments (chip selects, resets): its coder *)
 let seg_pin ?(idle = Released) () = Lib.coder ~idle (Lib.rate (K 1) (K 1))

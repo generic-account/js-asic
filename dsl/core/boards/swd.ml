@@ -24,7 +24,7 @@ let host () =
       let rdata = result "rdata" 16 and rdata1 = result "rdata#1" 16 in
       let ack = var "ack" 3 and tries = var "tries" 4 and data_ok = var "data_ok" 1 and w = var "w" 16 and t = var "t" 16 and rq = var "rq" 8 in
       let line = Lib_clocked.line ~data_idle:Released ~msb:false ~stretch:None ~sample:Rise ~t_low:(K 7) ~t_high:(K 8) swclk in
-      let rx n = Word { v = K 0; n = K n; drive = false; read = true; check = `No; rep = false; last = true; raw = false } in
+      let rx n = Word { v = K 0; n = K n; drive = false; read = true; check = `No; rep = false; last = true; raw = false; alt = false } in
       (* the turnaround (B4.2.2): one released bit *)
       let trn = Put (swdio, skip_word ~last:true 1, None) in
       (* a frame's last turnaround, read: the next frame's request queues

@@ -44,7 +44,7 @@ let host () =
           Config (tms, tap); Config (tdi, scan); Config (trst_n, seg_pin ()) ]
       in
       (* a word sent and read back (TDI's reads TDO): its last rise is a hand-off *)
-      let xw v n = Word { v; n; drive = true; read = true; check = `No; rep = false; last = true; raw = false } in
+      let xw v n = Word { v; n; drive = true; read = true; check = `No; rep = false; last = true; raw = false; alt = false } in
       let walk ?at v n = Put (tms, xw (K v) (K n), at) in
       (* the transaction's end: the last word's high phase (and 2 cycles:
          the old interpreter's end) *)

@@ -55,8 +55,8 @@ let can_fd_node () =
       (* the CRC (hi : lo, the state at the top) over the low k bits of x, the top first *)
       let step x k = Crc (crl, Some crh, crc21, x, k) in
       let feed x k = if k <= 8 then [ step (Op (Shl, x, K (8 - k))) k ] else [ step (Op (Shl, Op (Shr, x, K 8), K (16 - k))) (k - 8); step x 8 ] in
-      let rd ?(raw = false) ?(last = false) n = Word { v = K 0; n = K n; drive = false; read = true; check = `No; rep = false; last; raw } in
-      let txw ?(check = `Mon) ?(read = false) ?(raw = false) ?(last = false) x n = Word { v = x; n = K n; drive = true; read; check; rep = false; last; raw } in
+      let rd ?(raw = false) ?(last = false) n = Word { v = K 0; n = K n; drive = false; read = true; check = `No; rep = false; last; raw; alt = false } in
+      let txw ?(check = `Mon) ?(read = false) ?(raw = false) ?(last = false) x n = Word { v = x; n = K n; drive = true; read; check; rep = false; last; raw; alt = false } in
       let put it = Put (can_tx, it, None) in
       let get n = Get (can_tx, v, n) in
       let inc r = Set (r, Op (Add, R r, K 1)) in

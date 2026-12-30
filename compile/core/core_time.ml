@@ -69,7 +69,7 @@ let inf = max_int / 4
    start / its end and deposit up to that much later than [start] / [fin],
    [dep] (the range's low end: the shortest, the worst for the item after
    it); [settle] fixes them when the thread waits on one *)
-type it = { start : int; fin : int; n : int; read : bool; rep : bool; last : bool; arb : bool; mutable dep : int (* next deposit; inf: none *); sps : int; sp : int }
+type it = { start : int; fin : int; n : int; read : bool; rep : bool; last : bool; arb : bool; alt : bool (* a Word at the second pair *); mutable dep : int (* next deposit; inf: none *); sps : int; sp : int }
 type port = { ti : L.pinfo option; items : it list }
 
 type st = {
@@ -797,21 +797,32 @@ let run1 (pg : L.program) k ~roots =
   and put1 ~arb s p m w =
     let x = get_port s p in
     let ti = pt x in
-    let dur, n, read, rep, last, dsp =
+    let dur, n, read, rep, last, dsp, alt =
       match m with
-      | L.Mword { n; nhi; read; rep; last } ->
+      | L.Mword { n; nhi; read; rep; last; alt } ->
           if rep && nhi > n then raise (Miss (Printf.sprintf "pc %d: a repeating word of a run-time length on port %d" s.pc p));
-          ((if rep then inf else n * ti.p_top), n, read, rep, last, (nhi - n) * ti.p_top)
-      | L.Mseg 0 -> (1, 0, false, false, true, 0)
-      | L.Mseg c -> (c, 0, false, false, false, 0)
-      | L.Msegr (lo, hi) -> (lo, 0, false, false, false, hi - lo)
-      | _ -> (ti.p_top, 1, false, false, false, 0)
+          ((if rep then inf else n * ti.p_top), n, read, rep, last, (nhi - n) * ti.p_top, alt)
+      | L.Mseg 0 -> (1, 0, false, false, true, 0, false)
+      | L.Mseg c -> (c, 0, false, false, false, 0, false)
+      | L.Msegr (lo, hi) -> (lo, 0, false, false, false, hi - lo, false)
+      | _ -> (ti.p_top, 1, false, false, false, 0, false)
     in
     if dsp > 0 && spread_of s p then raise (Miss (Printf.sprintf "pc %d: a run-time length on port %d while another port's is open" s.pc p));
     (* the semantics: the item before, if it has not ended at lnow, is
        continued (an open end: taken as live, at its earliest end) *)
     let live = List.filter (fun i -> i.fin + i.sp > s.lnow) x.items in
     let prev = match List.rev live with i :: _ -> Some i | [] -> None in
+    (* the second rate pair (core.ml, Port_spec.pair): a Word whose pair
+       may differ from the live Word before it switches at that word's
+       last read, which loads the new pair's b: it must be queued by then
+       (accepted [accept] + 1 before the read, at its earliest: the
+       check's bits are the faster pair's, Core_lower.tinfo_of) *)
+    (match prev with
+    | Some i when i.n > 0 && i.alt <> alt && not i.rep ->
+        let rd = i.start + ((i.n - 1) * ti.p_top) + ti.sample in
+        if w + accept + 1 > rd then
+          raise (Miss (Printf.sprintf "pc %d: port %d's item of the other rate pair is %d cycles late for the last read before it (the switch)" s.pc p (w + accept + 1 - rd)))
+    | _ -> ());
     let start, sps =
       match prev with
       | Some i when i.rep && i.read && i.fin >= inf && ti.ut ->
@@ -845,7 +856,7 @@ let run1 (pg : L.program) k ~roots =
     in
     let items = List.map (fun i -> if i.rep && i.fin >= inf then { i with fin = start; sp = sps } else i) x.items in
     let dep = if read then start + ((n - 1) * ti.p_top) + ti.sample else inf in
-    let it = { start; fin = (if dur >= inf then inf else start + dur); n; read; rep; last; arb; dep; sps; sp = sps + dsp } in
+    let it = { start; fin = (if dur >= inf then inf else start + dur); n; read; rep; last; arb; alt; dep; sps; sp = sps + dsp } in
     let s = { s with at = List.remove_assoc p s.at } in
     set_port s p { x with items = items @ [ it ] }
   and get s p = if (pt (get_port s p)).free then [ { s with lnow = max s.lnow s.t } ] else get_t s p

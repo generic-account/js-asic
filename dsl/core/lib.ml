@@ -100,7 +100,10 @@ let delay d = Wait ([], Some (Within d, None))
 let coder ?(od = false) ?(idle = Released) ?(msb = false) ?start_on ?resync ?(hunt = false) ?read_from ?until ?(code = Linecoder.nrz) timing =
   { timing; code; od; idle; msb; start_on; resync; hunt; read_from; until; lanes = [] }
 
-let rate a b = Rate { a; b }
+let rate a b = Rate { a; b; alt = None }
+(* two pairs: a Word with [alt] runs at (a2, b2) (core.ml: the switch at
+   the item before's last read; [on_one]: only after a 1 read there) *)
+let rate2 ?(on_one = false) a b a2 b2 = Rate { a; b; alt = Some { a2; b2; on_one } }
 
 (* ---- frames: the one grammar for both directions ---- *)
 
@@ -139,10 +142,13 @@ let word_value ~msb items =
   | e :: es, 0 -> List.fold_left (fun a b -> Op (Or, a, b)) e es
   | e :: es, k -> Op (Or, List.fold_left (fun a b -> Op (Or, a, b)) e es, K k)
 
-let tx_word ?(check = `No) ?(last = false) v n = Word { v; n = K n; drive = true; read = false; check; rep = false; last; raw = false }
-let rx_word ?(rep = false) ?(last = false) n = Word { v = K 0; n = K n; drive = false; read = true; check = `No; rep; last; raw = false }
+let tx_word ?(check = `No) ?(last = false) ?(alt = false) v n = Word { v; n = K n; drive = true; read = false; check; rep = false; last; raw = false; alt }
+let rx_word ?(rep = false) ?(last = false) ?(alt = false) n = Word { v = K 0; n = K n; drive = false; read = true; check = `No; rep; last; raw = false; alt }
+(* a shadow word (core.ml): the expected [v] runs as a sent word's cells,
+   undriven; each read that differs sets mis; with [read] the reads are a result *)
+let shadow_word ?(read = false) ?(last = false) ?(alt = false) v n = Word { v; n = K n; drive = false; read; check = `Mon; rep = false; last; raw = false; alt }
 (* a word that neither drives nor reads: it keeps the grid (a later item queues behind it) *)
-let skip_word ?(last = false) n = Word { v = K 0; n = K n; drive = false; read = false; check = `No; rep = false; last; raw = false }
+let skip_word ?(last = false) n = Word { v = K 0; n = K n; drive = false; read = false; check = `No; rep = false; last; raw = false; alt = false }
 
 (* a process from its declarations (the refs above) and transactions *)
 let proc name pins f =
