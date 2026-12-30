@@ -6,8 +6,10 @@
    The old state machine as blocks. The characters: tx and de ports on
    one 781-cycle grid (each character a word on tx and a word of 1s on
    de, the first ones At the same T: de exactly over the frame), rx a
-   repeating 10-bit read word started at each start bit (start_on), off
-   while the node sends (its own frame echoes on the bus). The CRCs by
+   repeating 10-bit read word started at each start bit (start_on), on
+   only while the node watches (from each watch's start to a frame's end
+   or the silence: its own frame echoes on the bus, and an unread
+   result would overrun). The CRCs by
    the core's Crc (reflected: the octets LSB first). The watch: the
    frame's characters, the first one waited for until the 32-bit
    deadline (the library's software clock: T_no_token + T_slot x TS is
@@ -65,16 +67,16 @@ let mstp_master () =
         e ([ Pop (tx_q, v); Crc (s, None, dcrc, R v, 8) ] @ char (R v) @ [ Set (n, R n -: K 1); If (R n <>: K 0, [ Goto lp ], []); Set (s, Op (Xor, R s, K 0xFFFF)) ]
           @ char (Ext (R s, 0, 8)) @ char (Ext (R s, 8, 8)));
         l fin;
-        e (Lib_misc.sent tx `High @ [ Stamp tend; Put (rx, rx_word ~rep:true 10, None); Goto ret ])
+        e (Lib_misc.sent tx `High @ [ Stamp tend; Goto ret ])
       in
       let header t d = [ Set (tft, K t); Set (tda, d); Set (tlh, K 0); Set (tll, K 0); Set (n, K 0) ] in
       e ([ Config (tx, coder ~idle:High rt); Config (de, coder ~idle:Low rt); Config (rx, coder ~start_on:Fall rt) ]
         @ clock_start k
-        @ [ Stamp tend; Set (ns, R ts); Set (ps, R ts); Set (tc, K n_poll); Set (sole, K 0); Set (mode, K 0); Set (rc, K 0); Put (rx, rx_word ~rep:true 10, None) ]
+        @ [ Stamp tend; Set (ns, R ts); Set (ps, R ts); Set (tc, K n_poll); Set (sole, K 0); Set (mode, K 0); Set (rc, K 0) ]
         @ set32 nt no_token @ add32 k nt nt slot_wait @ copy32 wt nt);
       (* ---- the watch: a frame, or wt of silence ---- *)
       l "Watch";
-      e (sync k @ add32 k dexp k.c wt);
+      e ([ Abort (`Port rx); Put (rx, rx_word ~rep:true 10, None) ] @ sync k @ add32 k dexp k.c wt);
       l "Hunt";
       wait_until c k [ (Result rx, Some "c0") ] dexp ~expired:"Timeout";
       l "c0";
@@ -90,12 +92,12 @@ let mstp_master () =
       e (getc v @ [ Push (rx_data, R v); Crc (s, None, dcrc, R v, 8); Set (n, R n -: K 1); If (R n <>: K 0, [ Goto "Rx_d" ], []); Set (s, Op (Xor, R s, K 0xFFFF)) ]
         @ getc v @ [ Set (n, R v) ] @ getc v @ [ Set (dok, Op (Or, R v <<: 8, R n) ==: R s) ]);
       l "Rx_end";
-      e ([ Stamp tend ] @ copy32 wt nt @ [ Goto "Got" ]);
+      e ([ Stamp tend; Abort (`Port rx) ] @ copy32 wt nt @ [ Goto "Got" ]);
       l "Bad";
-      e ([ Set (mode, K 0) ] @ copy32 wt nt @ [ Goto "Watch" ]);
+      e ([ Abort (`Port rx); Set (mode, K 0) ] @ copy32 wt nt @ [ Goto "Watch" ]);
       (* ---- wt of silence ---- *)
       l "Timeout";
-      e [ Stamp tend;
+      e [ Stamp tend; Abort (`Port rx);
           If (R mode ==: K 1,
               [ If (Op (Ltu, R rc, K 1), [ Set (rc, R rc +: K 1); Goto "Send_token" ], []) ]
               @ [ Set (ps, R ns) ] @ next ps @ [ Set (ns, R ts); Goto "Poll" ], []);

@@ -7,8 +7,8 @@
    pair (the aux output, bchip's ck route) has no core name (set4.md).
    RX: after 9 us with no pulse (a condition entry on both pins), the
    start pulse's rise (rx_n) is stamped and both ports read 27 half-bit
-   cells At the stamp + 16 (each port two words, 16 + 11 cells, MSB
-   first: cell 0 the start pulse), read 44 cycles into each 180-cycle
+   cells At the stamp + 40 (each port two words, 16 + 11 cells, MSB
+   first: cell 0 the start pulse), read 20 cycles into each 180-cycle
    cell. The check is word-wide (the old form compared a 54-bit word with
    its re-encoding): every bit middle (an even cell) has a pulse; the
    pulses alternate in sign from a negative one, i.e. with S = N | P and
@@ -54,7 +54,7 @@ let asi_slave () =
       let n1 = var "n1" 16 and p1 = var "p1" 16 and n2 = var "n2" 16 and p2 = var "p2" 16 and s = var "s" 16 and q = var "q" 16 in
       let t = var "t" 16 and cur = var "cur" 4 and info = var "info" 4 and ok = var "ok" 1 in
       let quiet = stable_for (levels2 rx_n rx_p (fun a b -> (not a) && not b)) 540 and start = rises rx_n in
-      let rd = coder ~msb:true (rate (K 44) (K (cell - 44))) and wr = coder ~idle:Low ~msb:true (rate (K (cell / 2)) (K (cell / 2))) in
+      let rd = coder ~msb:true (rate (K 20) (K (cell - 20))) and wr = coder ~idle:Low ~msb:true (rate (K (cell / 2)) (K (cell / 2))) in
       (* q := the exclusive prefix XOR of s (MSB first, n bits), carried in from [cin] *)
       let prefix n cin =
         [ Set (q, R s >>: 1); Set (q, Op (Xor, R q, R q >>: 1)); Set (q, Op (Xor, R q, R q >>: 2)); Set (q, Op (Xor, R q, R q >>: 4)); Set (q, Op (Xor, R q, R q >>: 8));
@@ -68,7 +68,7 @@ let asi_slave () =
             [ { name = "go"; body = [ Config (rx_n, rd); Config (rx_p, rd); Config (tx_n, wr); Config (tx_p, wr) ] };
               { name = "Idle";
                 body =
-                  [ Abort (`Port rx_n); Abort (`Port rx_p); Wait ([ (Level quiet, None) ], None); Abort (`Cond start); Wait ([ (Fired start, None) ], None); Stamp t; Set (t, R t +: K 16);
+                  [ Abort (`Port rx_n); Abort (`Port rx_p); Wait ([ (Level quiet, None) ], None); Abort (`Cond start); Wait ([ (Fired start, None) ], None); Stamp t; Set (t, R t +: K 40);
                     Put (rx_n, rx_word 16, Some t); Put (rx_p, rx_word 16, Some t); Put (rx_n, rx_word 11, None); Put (rx_p, rx_word 11, None);
                     Get (rx_n, n1, 16); Get (rx_p, p1, 16) ]
                   (* cells 0..15: the middles, the signs *)
@@ -87,7 +87,7 @@ let asi_slave () =
                       (* I3..I0 at cells 16..22 (p2 bits 10..4) *)
                       Set (info, Idx (info7, Ext (R p2, 4, 7)));
                       If (Ext (R p1, 13, 1), [ Push (outputs, Op (Or, R info, K 0x10)) ], [ Push (outputs, R info); Set (info, R cur) ]);
-                      Set (t, R t +: K (resp_at - 16 - Lib_async.at_margin)); Wait ([], Some (At_t t, None)); Set (t, R t +: K Lib_async.at_margin);
+                      Set (t, R t +: K (resp_at - 40 - Lib_async.at_margin)); Wait ([], Some (At_t t, None)); Set (t, R t +: K Lib_async.at_margin);
                       Put (tx_n, tx_word (Idx (resp_n, R info)) 13, Some t); Put (tx_p, tx_word (Idx (resp_p, R info)) 13, Some t); Goto "Idle" ] } ] } ])
 
 let all = [ ("asi_slave", asi_slave, []) ]

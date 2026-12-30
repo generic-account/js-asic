@@ -129,3 +129,18 @@ let seg_bits ?(msb = false) ~pre pn ~v ~cnt n ~zero ~one =
    passes before each wait: a cycle's events are its levels before the
    statement before took the room. *)
 let sent pn level = [ Put (pn, Seg { level; len = K 0 }, None); delay 1; Wait ([ (Taken pn, None) ], None); delay 1; Wait ([ (Taken pn, None) ], None) ]
+
+(* ---- a character read without a port (the pin another process's port
+   owns: Core.Wiring's one port a pin; HART's demod_in, LocoNet's rx):
+   [soft_char ~name ~pin ~fall ~t ~w ~n ~bit ~bits] is the block [name]
+   (the start fall, [fall] a falls entry on [pin], stamped into [t]; the
+   start bit's middle read: high is a glitch, back to [name]) and the
+   block [name ^ "_bit"] reading [bits] more bits at their middles into
+   [w] from the top (the first bit at w's bit 0 once all are in; [n]
+   counts), each wait an At_t from the stamp in steps of at most 30 000
+   cycles (the 2^15 window). It falls through to the next block. *)
+let soft_char ~name ~pin ~fall ~t ~w ~n ~bit ~bits =
+  let steps d = let k = (d + 29_999) / 30_000 in List.concat (List.init k (fun i -> let s = (d / k) + if i < d mod k then 1 else 0 in [ Set (t, Op (Add, R t, K s)); Wait ([], Some (At_t t, None)) ])) in
+  [ { name; body = [ Abort (`Cond fall); Wait ([ (Fired fall, None) ], None); Stamp t ] @ steps (bit / 2) @ [ If (Pin pin, [ Goto name ], []); Set (n, K bits) ] };
+    { name = name ^ "_bit";
+      body = steps bit @ [ Set (w, Op (Or, Op (Shr, R w, K 1), Op (Shl, Pin pin, K (bits - 1)))); Set (n, Op (Sub, R n, K 1)); If (Op (Ne, R n, K 0), [ Goto (name ^ "_bit") ], []) ] } ]

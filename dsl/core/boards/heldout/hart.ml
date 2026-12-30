@@ -14,8 +14,7 @@
    demod_out, low from load).
    RX: demod_in is the same chip pin as demod_out, and a chip pin is one
    port (Core.Wiring.port_pins), so the receiver reads it without a port:
-   a UART in software, the start fall a condition entry, each bit the
-   pin's level (Pin) at its middle, deadlines from the fall's stamp. *)
+   a UART in software (Lib_misc.soft_char). *)
 open Jscore
 open Core
 open Lib
@@ -97,14 +96,12 @@ let hart_rx () =
       let rx_bytes = chan ~to_host:true ~depth:32 "rx_bytes" in
       let t = var "t" 16 and w = var "w" 10 and n = var "n" 4 and pok = var "pok" 1 in
       let fall = falls din in
-      let half = [ Set (t, R t +: K (bit_rx / 2)); Wait ([], Some (At_t t, None)) ] in
       [ { tr_name = "receive_bytes";
           blocks =
             [ { name = "go"; body = [ Lib_misc.after_reset ] };
-              { name = "start"; body = [ Abort (`Cond fall); Wait ([ (Fired fall, None) ], None); Stamp t ] @ half @ [ If (Pin din, [ Goto "start" ], []); Set (n, K 10) ] };
-              (* data LSB first, parity, stop: into w from the top *)
-              { name = "bit"; body = half @ half @ [ Set (w, Op (Or, R w >>: 1, Pin din <<: 9)); Set (n, R n -: K 1); If (R n <>: K 0, [ Goto "bit" ], []) ] };
-              { name = "char";
+            ]
+            @ Lib_misc.soft_char ~name:"start" ~pin:din ~fall ~t ~w ~n ~bit:bit_rx ~bits:10 (* data LSB first, parity, stop *)
+            @ [ { name = "char";
                 body =
                   [ (* odd parity over data and parity bit, and the stop bit *)
                     Set (pok, Op (And, Par (Ext (R w, 0, 9)), Ext (R w, 9, 1)));

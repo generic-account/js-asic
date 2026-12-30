@@ -8,13 +8,17 @@
    for the shifter: 4 cells of a quarter bit, high 1 of them for a 0 and
    3 for a 1; the old form expanded each bit to 4 NRZ bits by a 16-entry
    table and built the expanded words before the message). The quarter
-   is a run-time Rate (the host's q, then the negotiated one: <= 4095,
-   Lib.require). A client bit is the same word driving 0s and reading:
+   is a run-time Rate (the host's q, then the negotiated one; q <= 800,
+   Lib.require: the MTN's start, 40 q after the ATN's, is an At_t, at
+   most 2^15 ahead: tBIT <= 53 us here, the spec's slowest is 500 us). A client bit is the same word driving 0s and reading:
    the first quarter ours, read in the second cell at 3/4 of it (0.44
-   tBIT: between a 0's 0.4 and a 1's 0.6). The MTN: one raw cell (PECI
-   high for q) At T, then the line watched until it falls (the client may
+   tBIT: between a 0's 0.4 and a 1's 0.6). The MTN: a segment (PECI
+   high for q) after them on the grid (a raw cell is followed by the
+   code's first, constant, row: 2 cells), then the line watched until it falls (the client may
    stretch it): qm := the high time, and the message from T + 4 qm on
-   the new quarter. The FCS by the core's Crc (CRC-8 0x07, MSB first,
+   the new quarter. A read word's bits come complemented (the chip
+   level, bench-found: a PECI 1 reads 0). The FCS by the core's Crc (CRC-8 0x07, MSB first: the state
+   top-aligned in 16 bits,
    bytes as they go: the old form's 8-step loop and arrays are gone). *)
 open Jscore
 open Core
@@ -31,7 +35,7 @@ let peci_originator () =
       let addr = param "addr" 8 and wl = param "wl" 8 and rl = param "rl" 8 and q = param "q" 16 and aw = param "aw" 1 in
       let wr = chan ~to_host:false ~depth:16 "wr" and rd = chan ~to_host:true ~depth:16 "rd" in
       let tbit_m = result "tbit_m" 16 and fcs_w = result "fcs_w" 8 in
-      let qm = var "qm" 16 and qa = var "qa" 16 and qb = var "qb" 16 and t = var "t" 16 and b = var "b" 8 and i = var "i" 8 and crc = var "crc" 8 in
+      let qm = var "qm" 16 and qa = var "qa" 16 and qb = var "qb" 16 and t = var "t" 16 and b = var "b" 8 and i = var "i" 8 and crc = var "crc" 16 in
       let fcs = { width = 8; poly = 0x07; lsb = false } in
       let code = Linecoder.inverted Linecoder.peci in
       (* the cell q: read at 3/4 of it *)
@@ -43,13 +47,14 @@ let peci_originator () =
           blocks =
             [ { name = "go";
                 body =
-                  Lib.require ~lo:8 ~hi:4095 q 0
+                  Lib.require ~lo:8 ~hi:800 q 0
                   @ line q
                   @ [ Set (crc, K 0); Crc (crc, None, fcs, R addr, 8); Crc (crc, None, fcs, R wl, 8); Crc (crc, None, fcs, R rl, 8);
-                      (* ATN (two 0s), the address *)
-                      Put (pn, tx_word (R addr) 10, None);
-                      (* the MTN: one cell PECI high, exactly 40 bits in *)
-                      Stamp t; Set (t, R t +: K 16); Put (pn, Word { v = K 1; n = K 1; drive = true; read = false; check = `No; rep = false; last = false; raw = true }, Some t);
+                      (* ATN (two 0s), the address At T; the MTN (one cell PECI
+                         high) after them on the grid: at T + 40 q *)
+                      Stamp t; Set (t, R t +: K 16); Put (pn, tx_word (R addr) 10, Some t);
+                      Put (pn, Seg { level = `Low; len = R q }, None);
+                      Set (qm, R q <<: 5); Set (t, R t +: R qm); Set (qm, R q <<: 3); Set (t, R t +: R qm);
                       Wait ([], Some (At_t t, None)); Wait ([ (Level (is_low pn), None) ], Some (Within 64, Some "stuck"));
                       Wait ([ (Level released, None) ], Some (Within 60_000, Some "stuck")); Stamp qm;
                       Set (qm, R qm -: R t -: K seen); If (Op (Ltu, R qm, R q), [ Set (qm, R q) ], []); Set (tbit_m, R qm <<: 2) ]
@@ -59,16 +64,16 @@ let peci_originator () =
               { name = "write";
                 body =
                   [ If (R i ==: R wl, [ Goto "wfcs" ], []);
-                    If (Op (And, R aw, R i +: K 1 ==: R wl), [ Set (b, Op (Xor, R crc, K 0x80)) ], [ Pop (wr, b) ]);
+                    If (Op (And, R aw, R i +: K 1 ==: R wl), [ Set (b, Op (Xor, R crc >>: 8, K 0x80)) ], [ Pop (wr, b) ]);
                     Crc (crc, None, fcs, R b, 8); byte (R b); Set (i, R i +: K 1); Goto "write" ] };
               { name = "wfcs";
                 body =
-                  [ client; Get (pn, b, 8); Set (fcs_w, R b); If (R b <>: R crc, [ Abort (`Port pn); End (Some bad_write_fcs) ], []);
+                  [ client; Get (pn, b, 8); Set (b, Op (Xor, R b, K 0xFF)); Set (fcs_w, R b); If (R b <>: R crc >>: 8, [ Abort (`Port pn); End (Some bad_write_fcs) ], []);
                     Set (i, K 0); Set (crc, K 0); If (R rl ==: K 0, [ Goto "done" ], []); client ] };
               (* each read byte's word queued before the last one's Get *)
               { name = "read";
-                body = [ client; Get (pn, b, 8); Push (rd, R b); Crc (crc, None, fcs, R b, 8); Set (i, R i +: K 1); If (R i <>: R rl, [ Goto "read" ], []); Get (pn, b, 8);
-                         If (R b <>: R crc, [ Abort (`Port pn); End (Some bad_read_fcs) ], []) ] };
+                body = [ client; Get (pn, b, 8); Set (b, Op (Xor, R b, K 0xFF)); Push (rd, R b); Crc (crc, None, fcs, R b, 8); Set (i, R i +: K 1); If (R i <>: R rl, [ Goto "read" ], []); Get (pn, b, 8); Set (b, Op (Xor, R b, K 0xFF));
+                         If (R b <>: R crc >>: 8, [ Abort (`Port pn); End (Some bad_read_fcs) ], []) ] };
               (* >= 2 tBIT idle before the next message *)
               { name = "done"; body = Lib_misc.sent pn `Released @ [ Stamp t; Set (t, R t +: (R tbit_m <<: 1)); Wait ([], Some (At_t t, None)); End None ] };
               { name = "stuck"; body = [ Abort (`Port pn); End (Some stuck_high) ] } ] } ])

@@ -8,14 +8,14 @@
    the transmitter owns it (an od line of 3600-cycle bits, each character
    a monitored word: Word check `Mon sets the port's mis flag on an echo
    difference) and the receiver reads it without a port: a UART in
-   software (the start fall a condition entry, each bit the pin's level at
-   its middle from the fall's stamp), the message parsed byte by byte
+   software (Lib_misc.soft_char), the message parsed byte by byte
    (the old form read the whole message as one frame of up to 7 streams).
    CSMA: the line high for the run-time backoff (20 bits: past the 16-bit
    times, so the library's 32-bit clock, Lib_async.wait_until, its wait
    restarted by a low level). Collision: an On on the port's flag cuts the
-   send: the port stops, the BREAK (15 bit times low) starts at the
-   colliding bit's end (its read + half a bit), then the backoff again and
+   send: the port stops, and the line is driven low at once (the
+   colliding bit is low) to 15 bit times past the bit's end (its read +
+   half a bit, the read [flag_seen] cycles before the stamp), then the backoff again and
    a retry of the same message (kept in a table: the old form popped the
    FIFO again). *)
 open Jscore
@@ -25,10 +25,8 @@ open Lib
 let bit = 3600
 let break_bits = 15
 
-(* the software UART's character: [w] := start, 8 data, stop (bit 0 the start) *)
-let soft_char ~pin:p ~fall ~t ~w ~n ~again =
-  [ Abort (`Cond fall); Wait ([ (Fired fall, None) ], None); Stamp t; Set (t, R t +: K (bit / 2)); Wait ([], Some (At_t t, None)); If (Pin p, [ Goto again ], []);
-    Set (w, K 0); Set (n, K 0) ]
+(* the cycles from a bit's read to the stamp after its port's flag fires (On) *)
+let flag_seen = 6
 
 let loconet_rx () =
   let ln = pin "lnet" in
@@ -40,8 +38,9 @@ let loconet_rx () =
       [ { tr_name = "receive_loop";
           blocks =
             [ { name = "go"; body = [ Lib_misc.after_reset; Set (idx, K 0) ] };
-              { name = "char"; body = soft_char ~pin:ln ~fall ~t ~w ~n ~again:"char" };
-              { name = "bits"; body = [ Set (t, R t +: K bit); Wait ([], Some (At_t t, None)); Set (w, Op (Or, R w >>: 1, Pin ln <<: 8)); Set (n, R n +: K 1); If (R n <>: K 9, [ Goto "bits" ], []) ] };
+            ]
+            @ Lib_misc.soft_char ~name:"char" ~pin:ln ~fall ~t ~w ~n ~bit ~bits:9
+            @ [
               (* a stop bit of 0 (a BREAK, a collision): drop the message, wait for mark *)
               { name = "byte"; body = [ If (Ext (R w, 8, 1), [], [ Set (idx, K 0); Wait ([ (Level high, None) ], None); Goto "char" ]); Set (b, Ext (R w, 0, 8)) ] };
               { name = "parse";
@@ -89,7 +88,7 @@ let loconet_tx () =
       (* the echo differed (at a bit's read, its middle): stop; the BREAK
          from the bit's end *)
       l "Coll";
-      e ([ Stamp t; Abort (`Port ln); Set (t, R t +: K ((bit / 2) - 2)); Put (ln, Seg { level = `Low; len = K (break_bits * bit) }, Some t) ]
+      e ([ Stamp t; Abort (`Port ln); Set (t, R t +: K 16); Put (ln, Seg { level = `Low; len = K ((bit / 2) + (break_bits * bit) - 16 - flag_seen) }, Some t) ]
         @ Lib_misc.sent ln `Released @ [ Push (tx_done, K 2); Goto "Try" ]);
       [ { tr_name = "transmit"; blocks = Lib_async.blocks c } ])
 

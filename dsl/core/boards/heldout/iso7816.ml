@@ -126,8 +126,8 @@ let reader () =
                 If (R hc ==: K 4, [ Set (rem, R tb); If (Op (And, R dir, R tb ==: K 0), [ Set (rem, K 256) ], []) ], []);
                 Set (hc, R hc +: K 1) ]) ];
       (* guard time: 16 etu after the card's character (from its 9.5-etu
-         read), 12 + N after ours (from its 11-etu read) *)
-      e [ If (R card_last, [ delay ((16 * etu) - (19 * etu / 2)) ], [ delay etu ]) ];
+         read), 12 + N after ours (from its read, 16 cycles before 11 etu) *)
+      e [ If (R card_last, [ delay ((16 * etu) - (19 * etu / 2)) ], [ delay (etu + 16) ]) ];
       guard ();
       l "Send";
       e [ If (R inv,
