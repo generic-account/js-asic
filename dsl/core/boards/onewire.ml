@@ -18,7 +18,7 @@
    check times constant segments) and the Rate. The reset's low is segments (each <= 4095 cycles), the
    presence read and the bus checks by time (from a stamp at the low's
    start).
-   The strong pullup: spu high from idle at t, low At t + pullup, the
+   The strong pullup: spu high from idle at t, low after a wait to t + pullup, the
    26-bit wait counted down in two registers (At_t chunks).
 
    The device reads on a Rate line started by dq's fall (start_on), a
@@ -118,7 +118,7 @@ let master () =
       let reset_pulse =
         [ If (Pin dq ==: K 0, [ End (Some bus_short) ], []);
           If (R fast, reset_at ~g:150 ~h:4200 ~i:510 ~j:2400, reset_at ~g:0 ~h:28800 ~i:4200 ~j:24600);
-          If (R present ==: K 0, [ End (Some no_presence) ], []) ]
+          If (R present ==: K 0, [ (* the old program's steps after J, as finish_bus *) delay 50; End (Some no_presence) ], []) ]
       in
       (* a transaction ends once its last slot has: the port drained, then
          the old program's own steps after it (its Done no earlier than
@@ -143,7 +143,7 @@ let master () =
         (* DS18B20 "Powering": the strong pullup once the last slot lets the bus go *)
         let no_p = fresh c "nop" in
         emit c [ If (Op (Or, R pullup, R pullup1) ==: K 0, [ Goto no_p ], []) ];
-        emit c (drain dq @ [ Wait ([ (Level dq_high, None) ], None); Set (p_lo, R pullup); Set (p_hi, R pullup1) ]);
+        emit c ([ Set (p_lo, R pullup); Set (p_hi, R pullup1) ] @ drain dq @ [ Wait ([ (Level dq_high, None) ], None) ]);
         (* high from idle at t, low At t + pullup: the wait counted down in
            chunks of 2000 (an At is 5..4098 cycles ahead) *)
         let pl = fresh c "pl" and pe = fresh c "pe" in
@@ -157,7 +157,7 @@ let master () =
             Set (p_lo, R p_lo -: K 2000);
             Goto pl ];
         label c pe;
-        emit c [ Set (t, R t +: R p_lo); Put (spu, Seg { level = `Low; len = K 0 }, Some t); Set (t, R t +: K 1); Wait ([], Some (At_t t, None)) ];
+        emit c [ Set (t, R t +: R p_lo); Wait ([], Some (At_t t, None)); Put (spu, Seg { level = `Low; len = K 0 }, None) ];
         label c no_p;
         let fin = fresh c "fin" and lastb = fresh c "lastb" in
         emit c [ If (R reads ==: K 0, [ Goto fin ], []); Set (crc8, K 0); If (R crc_last, [ Set (cnt2, R reads -: K 1) ], [ Set (cnt2, R reads) ]); If (R cnt2 ==: K 0, [ Goto lastb ], []) ];
