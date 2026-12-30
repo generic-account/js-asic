@@ -172,21 +172,15 @@ let declare_conds e (pr : process) ~owned =
         let a = s c.a and b = match c.b with Some b -> s b | None -> Lay.Czero in
         let own = owned c.k in
         let base = { Lay.a; b; lut = c.lut; held = false; thr = 0; ts = 0; low = false; owned = own; count_to = false } in
+        (* the entry's fields: Cond_spec.of_mode, the one mapping (a Held
+           time not a multiple of its tick rounds up there, the reference's
+           rounding too); an entry with a counter is one of the low four *)
+        let mode, thr, ts, _exact = Cond_spec.of_mode c.mode in
         let j =
-          match c.mode with
-          | Plain -> add_entry e base
-          | Held h when h <= 0 -> add_entry e base
-          | Held h -> (
-              (* exact: chained held entries, the smallest tick that fits each (Cond_net, the one rule) *)
-              match Protodsl.Cond_net.pieces h with
-              | [] -> add_entry e base
-              | (thr, ts) :: rest ->
-                  let first = add_entry e { base with held = true; thr; ts; low = true; owned = own && rest = [] } in
-                  List.fold_left
-                    (fun prev (thr, ts) -> add_entry e { Lay.a = Cent prev; b = Czero; lut = lut_copy; held = true; thr; ts; low = true; owned = own; count_to = false })
-                    first rest)
-          | Count_to n -> add_entry e { base with count_to = true; thr = n; low = true }
-          | Count -> unsup "cond %d: Count mode (the image's entries are plain, held or count-to)" c.k
+          if mode = Js_asic.Cond.m_plain then add_entry e base
+          else if mode = Js_asic.Cond.m_held then add_entry e { base with held = true; thr; ts; low = true }
+          else if mode = Js_asic.Cond.m_count_to then add_entry e { base with count_to = true; thr; ts; low = true }
+          else unsup "cond %d: Count mode (the image's cond records are plain, held or count-to)" c.k
         in
         Hashtbl.replace e.centry c.k j;
         j
@@ -868,11 +862,103 @@ let bank ?(rows = Js_asic.Tport.default.rows) (lines : (string * Linecoder.t) li
   | exception Failure m ->
       Error (Printf.sprintf "%s; the lines: %s" m (String.concat ", " (List.map (fun (p, (c : Linecoder.t)) -> Printf.sprintf "%s %s (%d rows)" p c.name (Linecoder.states c)) lines)))
 
-let lower ?(nregs = 6) ?(packed = fun _ -> None) (pl : place) (pr : process) =
+(* ---- shared code (the word budget) ----
+   Repeated op sequences of the lowered code, inside a run with no label:
+   - a tail (a sequence that ends in a JMP, DONE or FAIL): one copy stays
+     (a label before it), the others become a JMP to it;
+   - a straight sequence (ops only, no jump): a subroutine at the end of the
+     code (its ops, RET), each copy a CALL. There is one CALL level (LR):
+     no body holds a CALL, and bodies are not shared again.
+   Greedy, the largest saving first, while one saves 2 words or more.
+   Sharing adds a JMP or a CALL and a RET to a path: the compiler uses it
+   only when the image needs the words, and keeps it only if the schedule
+   check still passes at the same slots (core_barrel.ml). *)
+type key = Kop of B.op * meta | Kj of B.op * string * meta
+
+let share_code ~(hot : string -> bool) (l : ins list) =
+  let fresh = ref 0 in
+  let subs = ref [] in
+  let key = function I (o, m) -> Some (Kop (o, m)) | J (f, x, m) -> Some (Kj (f 0, x, m)) | L _ -> None in
+  let is_end = function I ((B.Done | B.Fail _), _) -> true | J (f, _, _) -> (match f 0 with B.Jmp _ -> true | _ -> false) | _ -> false in
+  let plain = function I ((B.Call _ | B.Ret), _) -> false | I _ -> true | _ -> false in
+  let rec step l =
+    let a = Array.of_list l in
+    let n = Array.length a in
+    (* the items of a hot block (a loop's: the register allocation's
+       weight) stay as they are *)
+    let warm = Array.make n false in
+    let cur = ref false in
+    Array.iteri (fun i x -> (match x with L x when String.length x > 0 && not (String.contains x '.') -> cur := hot x | _ -> ()); warm.(i) <- !cur) a;
+    (* runs: maximal stretches with no label *)
+    let best = ref None in
+    let consider kind i len saving =
+      match !best with Some (_, _, _, s) when s >= saving -> () | _ -> best := Some (kind, i, len, saving)
+    in
+    let occ = Hashtbl.create 1024 in
+    let add k i = Hashtbl.replace occ k (i :: (try Hashtbl.find occ k with Not_found -> [])) in
+    for i = 0 to n - 1 do
+      (* the sequences that start at i: subroutine bodies while every item
+         is a plain op, a tail at the first JMP / DONE / FAIL *)
+      let rec grow j acc allplain =
+        if j < n && j - i < 32 then
+          match key a.(j) with
+          | None -> ()
+          | Some k ->
+              let acc = k :: acc in
+              if is_end a.(j) then (if j > i then add (`T, acc) i)
+              else
+                let allplain = allplain && plain a.(j) in
+                if allplain && j > i then add (`S, acc) i;
+                match a.(j) with I (B.Ret, _) -> () | _ -> grow (j + 1) acc allplain
+      in
+      grow i [] true
+    done;
+    Hashtbl.iter
+      (fun (kind, ks) starts ->
+        let len = List.length ks in
+        (* non-overlapping occurrences, in order *)
+        let starts = List.sort compare starts in
+        let rec pick last = function s :: r when s >= last -> s :: pick (s + len) r | _ :: r -> pick last r | [] -> [] in
+        let ss = pick 0 starts in
+        let cold = List.filter (fun i -> not warm.(i)) ss in
+        let c = List.length cold in
+        match kind with
+        | `T ->
+            (* one copy stays (a hot one if there is one), the cold others jump to it *)
+            let kept = match List.filter (fun i -> warm.(i)) ss with i :: _ -> i | [] -> List.hd ss in
+            let r = List.length (List.filter (fun i -> i <> kept) cold) in
+            if r >= 1 then consider `T kept len (r * (len - 1))
+        | `S ->
+            if c >= 2 && List.for_all (fun k -> match k with Kop ((B.Call _ | B.Ret), _) | Kj _ -> false | Kop _ -> true) ks then
+              consider `S (List.hd cold) len ((c * len) - (c + len + 1)))
+      occ;
+    match !best with
+    | Some (kind, i, len, saving) when saving >= 2 ->
+        let pat = Array.to_list (Array.sub a i len) |> List.map key in
+        let same j = j + len <= n && List.for_all2 (fun k x -> k = key x) pat (Array.to_list (Array.sub a j len)) in
+        incr fresh;
+        let lab = Printf.sprintf "%s.%d" (match kind with `T -> "tail" | `S -> "sub") !fresh in
+        let out = ref [] and j = ref 0 in
+        while !j < n do
+          if !j = i && kind = `T then (out := List.rev_append (L lab :: Array.to_list (Array.sub a !j len)) !out; j := !j + len)
+          else if same !j && not warm.(!j) then (
+            out := J ((fun t -> match kind with `T -> B.Jmp { target = t } | `S -> B.Call { target = t }), lab, Mnone) :: !out;
+            j := !j + len)
+          else (out := a.(!j) :: !out; incr j)
+        done;
+        (match kind with `S -> subs := (lab, Array.to_list (Array.sub a i len)) :: !subs | `T -> ());
+        step (List.rev !out)
+    | _ -> l
+  in
+  let body = step l in
+  body @ List.concat_map (fun (lab, ops) -> (L lab :: ops) @ [ I (B.Ret, Mnone) ]) (List.rev !subs)
+
+let lower ?(nregs = 6) ?(packed = fun _ -> None) ?(share = false) (pl : place) (pr : process) =
   (* register allocation: vars (and flags) by weighted use (a block on a
      cycle of one or two blocks, a loop's body, counts 16 times), the most
      used in r2..r7 *)
   let counts = Hashtbl.create 16 in
+  let hot_blocks = ref [] in
   List.iter
     (fun t ->
       (* the block graph: Gotos and the fall through *)
@@ -887,6 +973,7 @@ let lower ?(nregs = 6) ?(packed = fun _ -> None) (pl : place) (pr : process) =
       let hot (b : block) = List.exists (fun c -> c = b.name || List.mem b.name (succ_of c)) (succ_of b.name) in
       List.iter
         (fun b ->
+          if hot b then hot_blocks := b.name :: !hot_blocks;
           let w = if hot b then 16 else 1 in
           List.iter (fun (r, n) -> Hashtbl.replace counts r.r_id ((try Hashtbl.find counts r.r_id with Not_found -> 0) + (w * n))) (List.fold_left uses [] b.body))
         t.blocks)
@@ -1033,6 +1120,7 @@ let lower ?(nregs = 6) ?(packed = fun _ -> None) (pl : place) (pr : process) =
     | [] -> []
   and skip = function L _ :: _ as l -> l | _ :: rest -> skip rest | [] -> [] in
   let l = peep (dead (thread (peep (List.rev e.out)))) in
+  let l = if share then peep (dead (thread (share_code ~hot:(fun x -> List.mem x !hot_blocks) l))) else l in
   let labels = Hashtbl.create 64 and lab_ids = Hashtbl.create 64 in
   let pc = ref 0 in
   List.iter (function L x -> Hashtbl.replace labels x !pc; if not (Hashtbl.mem lab_ids x) then Hashtbl.replace lab_ids x (Hashtbl.length lab_ids + 1) | _ -> incr pc) l;
