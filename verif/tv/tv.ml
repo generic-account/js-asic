@@ -275,9 +275,6 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
     | Some c -> S.of_int ~width:16 (Protodsl.Barrel_model.in_ticks u c land 0xFFF)
     | None -> (match S.ite_parts t with Some (c, a, b) -> S.ite c (in_ticks u a) (in_ticks u b) | None -> failwith "tv: a run-time segment length")
   in
-  (* channels an OUTC sends from: it waits for a word (the host keeps
-     ahead of it), it does not send 0s *)
-  let outc_chans = Array.to_list cert.ops |> List.filter_map (function Js_asic.Bisa.Outc { ch; _ } -> List.assoc_opt ch cert.chans | _ -> None) in
   (* lines sharing a port (a send-only and a two-way line on one pin):
      the port's first key, as the ISA names its slots *)
   (E.line_alias := fun k -> match List.find_opt (fun (_, k') -> k' = k) cert.ports with Some (pt, _) -> (match List.assoc_opt pt cert.ports with Some k0 -> k0 | None -> k) | None -> k);
@@ -401,7 +398,7 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
   let self_addrs c = match c.kont with [ E.Steps _ ] -> List.filter_map (fun (t, a) -> if t = c.tx then Some a else None) cert.entries | _ -> c.addrs in
   let oracle c =
     { E.default_oracle with
-      underrun = (fun id -> not (List.mem id outc_chans));
+      underrun = (fun _ -> true);
       on_state = (fun st k -> let a = addrs_of c.tx k in a <> [] && not (st.evs = [] && List.exists (fun x -> List.mem x (self_addrs c)) a));
       loop = (fun _ n -> match loop_of c.tx n with (_, true) :: _ -> `Body | (_, false) :: _ -> `Head | [] -> `No);
       merge = true;

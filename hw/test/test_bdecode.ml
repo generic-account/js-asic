@@ -5,7 +5,7 @@ open! Base
 
 let ctl w = Bdecode_eval.ctl w
 
-(* INC (and OUTC) take no nr: aux bit 1 is ignored (decode_a), the count is
+(* INC takes no nr: aux bit 1 is ignored (decode_a), the count is
    the n field. bdecode used rs's register as the count. *)
 let%expect_test "INC ignores aux bit 1 (nr)" =
   let w = Js_asic.Bisa.encode_a (Inc { ch = 5; p = 9; n = 8; al = Msb }) in

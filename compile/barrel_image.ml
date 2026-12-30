@@ -7,7 +7,7 @@
    branch targets relocated; instances whose code is the same op for op,
    with no host channels, condition entries or soft flags, share one
    (Barrel.code_key: channel, entry and flag numbers are in the code). Per copy
-   the code's channel indexes become chip channels (PUSH, POP, CHK and the
+   the code's channel indexes become chip channels (PUSH, POP and the
    channel event sources), its CRC table indexes the chip's (equal (width,
    poly) entries merged), its LDX table offsets the copy's own tables, and
    its condition entries (pseudo-ports 24-31, the level / fired sources,
@@ -30,12 +30,15 @@
    ready cycle (section below). Data SRAM: the pages from word 0 (16-word pages, each thread
    ceil(page/16) of them, zeroed), then the LDX tables, then the channel
    rings (a FIFO of w <= 8 bits whose code moves pairs is packed: two
-   values a ring word; otherwise one value per 16 bits of w). Slot table:
+   values a ring word; otherwise one value per 16 bits of w), each
+   rounded up to 2^k words and placed at a multiple of its size, largest
+   first (bchan.ml's rings; Bhost version 11). Slot table:
    each thread its slot count (the compiler's, ISA A), spread over the 8
    entries.
 
    [problems]: what makes the image unloadable (program or data SRAM
-   overflow, threads, slot entries, channels, CRC entries, a pin on the
+   overflow, threads, slot entries, channels (more than the package's,
+   each named), CRC entries, a pin on the
    host SPI, a word that does not encode). [gaps] (in the image): what the
    chip v1 cannot take yet (Bhost section 3). *)
 open Protodsl
@@ -151,7 +154,7 @@ let map_src f s = if s < 20 then f s else if s >= 32 && s < 52 then 32 + f (s - 
 let op_pins (o : B.op) =
   match o with
   | Pcfg { p; _ } | Pstat { p; _ } | Pabort { p } when B.is_cond_port p -> []
-  | Pcfg { p; _ } | Out { p; _ } | In { p; _ } | Drv { p; _ } | At { p } | Pabort { p } | Outc { p; _ } | Inc { p; _ } | Pstat { p; _ } | Rdp { p; _ } -> [ p ]
+  | Pcfg { p; _ } | Out { p; _ } | In { p; _ } | Drv { p; _ } | At { p } | Pabort { p } | Inc { p; _ } | Pstat { p; _ } | Rdp { p; _ } -> [ p ]
   | Wait { src0; src1; _ } -> List.filter_map src_pin [ src0; src1 ]
   | On { src; _ } | Evt { src; _ } -> Option.to_list (src_pin src)
   | _ -> []
@@ -166,7 +169,6 @@ let map_op f (o : B.op) : B.op =
   | Drv x -> Drv { x with p = f x.p }
   | At { p } -> At { p = f p }
   | Pabort { p } -> Pabort { p = f p }
-  | Outc x -> Outc { x with p = f x.p }
   | Inc x -> Inc { x with p = f x.p }
   | Pstat x -> Pstat { x with p = f x.p }
   | Rdp x -> Rdp { x with p = f x.p }
@@ -232,7 +234,7 @@ let allocate_pins (uses : (int * string list) list) =
 (* A thread started before go (Bhost section 2 "first") runs its entry's
    line setup before cycle 0. From the entry, the segment: the ops up to
    the first that is not one of PCFG, LD, LDX, LDI, ALU, NOP (movable) or
-   POP, PUSH, CHK, TIME, ADDT, SETT, a PCFG of a cond pseudo-port (24-31:
+   POP, PUSH, TIME, ADDT, SETT, a PCFG of a cond pseudo-port (24-31:
    a CLR, SFLG, PAD or run-time thr; the image's cond records are host
    writes before go, load_ops), a WAIT for T alone (kept: they run after
    go, in order: a cond command acts on fired bits and flags that the
@@ -249,7 +251,7 @@ let allocate_pins (uses : (int * string list) list) =
 let movable (o : B.op) = match o with Pcfg { p; _ } when B.is_cond_port p -> false | Pcfg _ | Ld _ | Ldx _ | Ldi _ | Alu _ | Nop -> true | _ -> false
 let keepable (o : B.op) =
   match o with
-  | Pop _ | Push _ | Chk _ | Time _ | Addt _ | Sett _ -> true
+  | Pop _ | Push _ | Time _ | Addt _ | Sett _ -> true
   | Pcfg { p; _ } -> B.is_cond_port p
   (* a wait for T (a hold): no branch, no port it could see configured *)
   | Wait { src0; src1; _ } -> (src0 = B.src_t || src0 = B.src_always) && src1 = B.src_none
@@ -326,9 +328,9 @@ let setup_segment (prog : B.op array) pc =
   (seg, split_setup seg)
 
 (* what a thread's timing starts from: its first port item (OUT, IN, AT,
-   DRV, OUTC, INC), WAIT, or timer op (ADDT, SETT, TIME: a hold counts
+   DRV, INC), WAIT, or timer op (ADDT, SETT, TIME: a hold counts
    from there) *)
-let first_item (o : B.op) = match o with Out _ | In _ | At _ | Drv _ | Outc _ | Inc _ | Wait _ | Addt _ | Sett _ | Time _ -> true | _ -> false
+let first_item (o : B.op) = match o with Out _ | In _ | At _ | Drv _ | Inc _ | Wait _ | Addt _ | Sett _ | Time _ -> true | _ -> false
 
 (* The cycles from go's slot-0 cycle (cycle 0 of the slot table) to the
    first item's reaching its port, from [pc], for a thread with [k] slots
@@ -408,7 +410,7 @@ let ready_cycles ?(first = 0) (prog : B.op array) pc k =
    Barrel_lower's hold chain). JS_BARREL_HOLD_TRIM=0: off. *)
 let hold_effect (o : B.op) =
   match o with
-  | Drv _ | Rdp _ | Out _ | In _ | At _ | Outc _ | Inc _ | Time _ | Evt _ | Cin _ | Sett _ | Addt _ | Pstat _ | Push _ | Pop _ | Chk _ | Done | Fail _ -> true
+  | Drv _ | Rdp _ | Out _ | In _ | At _ | Inc _ | Time _ | Evt _ | Cin _ | Sett _ | Addt _ | Pstat _ | Push _ | Pop _ | Done | Fail _ -> true
   | _ -> false
 
 let trim_holds (prog : B.op array) ~lo ~hi ~k =
@@ -527,6 +529,7 @@ let build ?(caps = Barrel_caps.none) ?(asks = []) ?(bank = []) ~board (members :
   let ckuse = ref [] (* (clock pin, its data ports, instance) *) in
   let boot = ref [] (* (port, mode idle bits, co ext) *) in
   let chans = ref [] (* chip ch, Ir.channel *) in
+  let ch_names = ref [] (* per chip channel, in order: instance.channel *) in
   let code = ref [] (* reversed blocks *) and pc = ref 0 in
   let shared = Hashtbl.create 8 (* Barrel.code_key -> (entries, chip chans) *) in
   let tables = ref [] (* (copy's table base placeholder id, words) *) and table_words = ref 0 in
@@ -595,6 +598,8 @@ let build ?(caps = Barrel_caps.none) ?(asks = []) ?(bank = []) ~board (members :
                         let c = !next_ch in
                         incr next_ch;
                         (match Hashtbl.find_opt pchans id with Some ch -> chans := !chans @ [ (c, ch, tid) ] | None -> ());
+                        ch_names :=
+                          !ch_names @ [ Printf.sprintf "%s.%s" bi.name (match Hashtbl.find_opt pchans id with Some ch -> ch.Ir.chan_name | None -> "ch" ^ string_of_int id) ];
                         c)
                       lay.chans
                   in
@@ -638,8 +643,6 @@ let build ?(caps = Barrel_caps.none) ?(asks = []) ?(bank = []) ~board (members :
                     match o with
                     | Push x -> Push { x with ch = ch x.ch }
                     | Pop x -> Pop { x with ch = ch x.ch }
-                    | Chk { ch = c } -> Chk { ch = ch c }
-                    | Outc x -> Outc { x with ch = ch x.ch }
                     | Inc x -> Inc { x with ch = ch x.ch }
                     | Wait x -> Wait { x with src0 = src x.src0; src1 = src x.src1 }
                     | On x -> On { x with src = src x.src }
@@ -773,7 +776,7 @@ let build ?(caps = Barrel_caps.none) ?(asks = []) ?(bank = []) ~board (members :
           (* r4-arm: only where such a delay may be issued behind a
              frame: back from the ADDT along every path (fall-through and
              jumps to it, through register work and branches) an OUT,
-             OUTC, AT or CALL comes before any drive, port stop, PCFG or
+             AT or CALL comes before any drive, port stop, PCFG or
              wait (dshot's gap behind its frame's CALL, ws2812's reset
              after its pixel loop: sized for their slots). A hold after a
              drive or a wait (jtag's TRST pulse, qspi's CS setup, can_fd's
@@ -792,7 +795,7 @@ let build ?(caps = Barrel_caps.none) ?(asks = []) ?(bank = []) ~board (members :
             else (
               Hashtbl.replace seen i ();
               match ops.(i) with
-              | B.Out _ | Outc _ | At _ | Call _ -> true
+              | B.Out _ | At _ | Call _ -> true
               | Alu _ | Ld _ | Ldi _ | Ldx _ | St _ | Stx _ | Nop | B _ | Bi _ | Jmp _ | Dbnz _ -> List.exists (behind (depth + 1)) preds.(i)
               | _ -> false)
           in
@@ -805,8 +808,7 @@ let build ?(caps = Barrel_caps.none) ?(asks = []) ?(bank = []) ~board (members :
                   if List.exists (behind 0) preds.(i) then found := true
               | _ -> ())
             ops;
-          (* r4-lowerfix (rev-lower 7): an OUTC frame too *)
-          !found && Array.exists (function B.Out _ | B.Outc _ -> true | _ -> false) ops
+          !found && Array.exists (function B.Out _ -> true | _ -> false) ops
     | None -> false
   in
   let need = List.fold_left (fun s (_, _, _, _, _, _, _, k) -> s + k) 0 threads in
@@ -861,7 +863,9 @@ let build ?(caps = Barrel_caps.none) ?(asks = []) ?(bank = []) ~board (members :
         cknets := !cknets @ dps;
         pindrv := !pindrv @ [ (cp, 4 + k) ]))
     single;
-  if !next_ch > max_chans then problem "channels %d > %d" !next_ch max_chans;
+  if !next_ch > max_chans then
+    problem "channels %d > %d (package %s): %s" !next_ch max_chans pkg.name
+      (String.concat ", " (List.mapi (fun c n -> Printf.sprintf "%d %s" c n) !ch_names));
   (* condition entries: those needing a counter or a net in 0-3 *)
   let ne = List.length !cents in
   let lows = List.filter (fun i -> let _, l, _ = List.nth !cents i in l) (List.init ne Fun.id) in
@@ -969,15 +973,16 @@ let build ?(caps = Barrel_caps.none) ?(asks = []) ?(bank = []) ~board (members :
   (* a shared word as its thread's LD / ST offset (page + off, 10 bits) and as its host offset *)
   let shared_off tid j = shared_at + j - page_of tid in
   (* /lx-data *)
+  let pow2 n = let rec go k = if k >= n then k else go (2 * k) in go 1 in
   (* packing: a byte FIFO whose code moves pairs *)
   let packed = Hashtbl.create 8 in
-  (* a pair also moves as one 16-bit port word (INC, OUTC of a byte channel) *)
+  (* a pair also moves as one 16-bit port word (INC of a byte channel) *)
   let width_of c = List.find_map (fun (c', (ch : Ir.channel), _) -> if c' = c then Some ch.chan_width else None) !chans in
   Array.iter
     (fun (o : B.op) ->
       match o with
       | Push { ch; pair = true; _ } | Pop { ch; pair = true; _ } -> Hashtbl.replace packed ch ()
-      | (Inc { ch; n; _ } | Outc { ch; n; _ }) when n > 8 && width_of ch = Some 8 -> Hashtbl.replace packed ch ()
+      | Inc { ch; n; _ } when n > 8 && width_of ch = Some 8 -> Hashtbl.replace packed ch ()
       | _ -> ())
     prog;
   let byte_rings = ref [] in
@@ -989,11 +994,20 @@ let build ?(caps = Barrel_caps.none) ?(asks = []) ?(bank = []) ~board (members :
         let bytes = caps.Barrel_caps.bytes && (not pk) && ch.chan_width <= 8 && ch.chan_depth > 1 in
         if bytes then byte_rings := (ch.chan_name, ch.chan_depth) :: !byte_rings;
         let size = if pk || bytes then (ch.chan_depth + 1) / 2 else ch.chan_depth * H.words_of_width ch.chan_width in
-        let size = max 1 size in
-        let base = !next in
-        next := !next + size;
-        (c, ch, tid, pk, { H.ch = c; base = base land 1023; size }))
+        (c, ch, tid, pk, pow2 (max 1 size)))
       !chans
+  in
+  (* rings are 2^k words at a multiple of their size (bchan.ml): placed
+     largest first, each at the next multiple of its size *)
+  let rings =
+    let placed = Hashtbl.create 8 in
+    List.iter
+      (fun (c, _, _, _, size) ->
+        let base = (!next + size - 1) / size * size in
+        next := base + size;
+        Hashtbl.replace placed c base)
+      (List.stable_sort (fun (_, _, _, _, a) (_, _, _, _, b) -> compare b a) rings);
+    List.map (fun (c, ch, tid, pk, size) -> (c, ch, tid, pk, { H.ch = c; base = Hashtbl.find placed c land 1023; size })) rings
   in
   (if !byte_rings <> [] then
      let saved = List.fold_left (fun a (_, d) -> a + d - ((d + 1) / 2)) 0 !byte_rings in
@@ -1176,7 +1190,7 @@ let build ?(caps = Barrel_caps.none) ?(asks = []) ?(bank = []) ~board (members :
   Array.iteri
     (fun k (o : B.op) ->
       match o with
-      | (Out { f; n = _; _ } | Outc { f; _ }) when f.tx && f.rep && (not f.seg) && (f.keep || f.arb || (match o with Out { n = N 16; _ } | Outc { n = 16; _ } -> false | _ -> true)) ->
+      | Out { f; n = _; _ } when f.tx && f.rep && (not f.seg) && (f.keep || f.arb || (match o with Out { n = N 16; _ } -> false | _ -> true)) ->
           problem "word %d (%s): a repeating TX word must be 16 bits, without keep or arb (tport: it rotates the whole register)" k (B.show o)
       | _ -> ())
     prog;
