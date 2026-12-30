@@ -28,6 +28,8 @@
      poly <index> <width> <poly>         CRC table entries
      table <table> c|p <offset>          a table: constant region (from
                                          Barrel_layout.table_base) or the page
+     tdata <offset> <word>...            the constant region's words from
+                                         <offset> (the image's, as LDX reads)
      boot <port> <mode> [<x> <v>]...     a load-time Config (Core.Load): the
                                          image's boot sets these idle bits
      stretch <port> <n>|any              a Clock_out port's stretch
@@ -76,6 +78,7 @@ let write ~dir ~board ~(instance : string) ~(process : string) ?slots (pg : L.pr
       List.iter (fun (n, j) -> p "flag %s %d\n" n j) pg.flag_ix;
       List.iteri (fun i (w, q) -> p "poly %d %d %d\n" i w q) pg.result.polys;
       List.iter (fun (n, t) -> match t with `Const o -> p "table %s c %d\n" n o | `Page o -> p "table %s p %d\n" n o) pg.table_at;
+      List.iter (fun (o, ws) -> p "tdata %d%s\n" o (String.concat "" (List.map (Printf.sprintf " %d") ws))) pg.result.layout.tables;
       List.iter (fun (k, m, x) -> p "boot %d %d%s\n" k m (String.concat "" (List.map (fun (a, v) -> Printf.sprintf " %d %d" a v) x))) pg.result.layout.boot;
       List.iter (fun (k, st) -> p "stretch %d %s\n" k (match st with Some n -> string_of_int n | None -> "any")) pg.stretch;
       let ops = pg.ops in

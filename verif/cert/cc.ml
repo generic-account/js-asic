@@ -177,6 +177,7 @@ type cert = {
   flags : (string * int) list;
   polys : (int * int) list;
   tables : (string * [ `C of int | `P of int ]) list;
+  tdata : (int, int) Hashtbl.t; (* the constant region: table_base + offset -> word *)
   stretch : (int * int option) list;
   wins : (int * string) list;
   conds : (int * (string * string * int * int * int * int)) list; (* local entry -> a, b, lut, mode, thr, ts (as the image loads it) *)
@@ -187,7 +188,7 @@ type cert = {
 let read_cert file =
   let ic = open_in file in
   let words = ref [] in
-  let c = ref { file; board = ""; instance = ""; process = ""; ops = [||]; entries = []; labels = []; homes = []; pins = []; chans = []; cents = []; flags = []; polys = []; tables = []; stretch = []; wins = []; conds = []; slots = None; pmap = Fun.id } in
+  let c = ref { file; board = ""; instance = ""; process = ""; ops = [||]; entries = []; labels = []; homes = []; pins = []; chans = []; cents = []; flags = []; polys = []; tables = []; tdata = Hashtbl.create 8; stretch = []; wins = []; conds = []; slots = None; pmap = Fun.id } in
   let i = int_of_string in
   (try
      while true do
@@ -203,6 +204,7 @@ let read_cert file =
        | [ "cent"; k; j ] -> c := { !c with cents = !c.cents @ [ (i k, i j) ] }
        | [ "flag"; n; k ] -> c := { !c with flags = !c.flags @ [ (n, i k) ] }
        | [ "poly"; _; w; q ] -> c := { !c with polys = !c.polys @ [ (i w, i q) ] }
+       | "tdata" :: o :: ws -> List.iteri (fun j w -> Hashtbl.replace !c.tdata (Jscompile.Barrel_layout.table_base + i o + j) (i w)) ws
        | [ "table"; n; k; o ] -> c := { !c with tables = !c.tables @ [ (n, if k = "c" then `C (i o) else `P (i o)) ] }
        | [ "stretch"; k; n ] -> c := { !c with stretch = !c.stretch @ [ (i k, if n = "any" then None else Some (i n)) ] }
        | "win" :: a :: kind :: _ -> c := { !c with wins = !c.wins @ [ (i a, kind) ] }
@@ -662,9 +664,29 @@ let exec px (op : B.op) ~(t : Lin.t) ?(q = k0 16) ?(pop_word = k0 16) ?(treached
   let e = List.fold_left (fun e (src, v) -> with_src e src v) e srcv in
   let x = St.exec ~st:isa.st ~word ~addr:(S.of_int ~width:12 isa.pc) ~e in
   if S.to_bool x.blocked <> Some false && not (valid (S.bnot x.blocked)) then unsup "op %d (%s) blocks on what the validator gave it" isa.pc (B.show op);
-  let mem_dout = match op with B.Ld { off; _ } -> page_word px off | B.Pop _ -> pop_word | B.Ldx _ -> unsup "LDX (a table)" | _ -> k0 16 in
+  (* LDX: a constant table's word (the region the image loads), or a
+     page table's (page-relative: one path per index) *)
+  let page_ix (a : S.t) =
+    let rec pick n = if n > 1024 then unsup "LDX / STX: an index with no value" else match model_val a with Some k when choose (S.eq a (S.of_int ~width:a.width k)) -> k | _ -> pick (n + 1) in
+    pick 0
+  in
+  let rel = Jscompile.Barrel_layout.page_rel in
+  let mem_dout =
+    match op with
+    | B.Ld { off; _ } -> page_word px off
+    | B.Pop _ -> pop_word
+    | B.Ldx { ra; off; _ } when off >= rel -> page_word px (page_ix (S.extract (S.add (List.nth isa.st.regs ra) (S.of_int ~width:16 (off - rel))) 9 0))
+    | B.Ldx _ ->
+        let a = x.mem_addr in
+        Hashtbl.fold (fun ad w acc -> S.ite (S.eq a (S.of_int ~width:a.width ad)) (S.of_int ~width:16 w) acc) px.cert.tdata (fresh "mem" 16)
+    | _ -> k0 16
+  in
   let w = St.finish ~st0:isa.st x { time_w = low16 (w_of t); txr_w = S.ones St.nports; lvl_w = S.zero St.nports; drv_w = S.zero St.nports; busy_w = S.zero St.nports; mem_dout } in
-  (match op with B.St { off; _ } -> Hashtbl.replace isa.page off x.mem_din | B.Stx _ -> unsup "STX (a table)" | _ -> ());
+  (match op with
+   | B.St { off; _ } -> Hashtbl.replace isa.page off x.mem_din
+   | B.Stx { ra; off; _ } when off >= rel -> Hashtbl.replace isa.page (page_ix (S.extract (S.add (List.nth isa.st.regs ra) (S.of_int ~width:16 (off - rel))) 9 0)) x.mem_din
+   | B.Stx _ -> unsup "STX outside the page"
+   | _ -> ());
   isa.st <- w.st_f;
   let rec pcs (v : S.t) = match S.to_int v with Some a -> a | None -> (match S.ite_parts v with Some (c, a, b) -> if choose c then pcs a else pcs b | None -> unsup "a computed jump at %d" isa.pc) in
   isa.pc <- pcs w.pc_f;
@@ -1585,9 +1607,10 @@ let mode_points : (string, unit) Hashtbl.t = Hashtbl.create 16
 
 (* a cut is made at a point met before on the run (a loop) or that has a
    mode: every loop is cut, a run between cuts is finite *)
-let cut_point (px : prod) =
+let cut_point ?(always = false) (px : prod) =
   let cpc, ccur, cblocks, regs, armed = !th_ref () in
   let pt = sp "%s/%d/%d/%d" ccur (List.length cpc) px.isa.pc (Hashtbl.hash cpc) in
+  if always && not px.skip then Hashtbl.replace mode_points pt ();
   if px.skip then (px.skip <- false; px.visited <- [ pt ])
   else if List.mem pt px.visited || Hashtbl.mem mode_points pt then (
     let t0 = Unix.gettimeofday () and q0 = !n_queries in
@@ -1745,7 +1768,10 @@ module Dsym = struct
     let pt = find_port px p in
     if at <> None then unsup "Put At";
     drain px;
-    cut_point px;
+    (* a word of a run-time count forks a path per count: a cut there,
+       so the paths after it are not multiplied (sent's nibbles) *)
+    let rt = match item with Word { n; _ } -> S.to_int (ev n) = None | Seg _ -> false in
+    cut_point ~always:rt px;
     let cfg = match pt.ccfg with Some c -> c | None -> unsup "a Put before Config on %s" p.p_name in
     (* blocks until the port takes it: its end (the core's now after it,
        once the ISA's OUT went: an armed On races it) *)
