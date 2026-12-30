@@ -18,4 +18,4 @@
 (executable
  (name test_trace)
  (modules test_trace)
- (libraries protodsl js_asic jscompile))
+ (libraries protodsl js_asic jscompile jscore))

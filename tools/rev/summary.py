@@ -88,6 +88,18 @@ for b in boards:
     tot["e2e"] += bool(e2e.get(b)) and all(r[2] == "PASS" for r in e2e.get(b, []))
 pr("")
 pr(f"Totals: checker {tot['check']}/{tot['n']}, image fits {tot['image']}/{tot['n']}, e2e all-pass {tot['e2e']}/{tot['n']}.")
+# the clocks the chip drives (e2e/rules: Core.Window.interval): each
+# test's worst stretch of an interval past the reference's
+st = [(r[0], r[1], r[2], m.group(1), int(m.group(2))) for rs in e2e.values() for r in rs for m in [re.search(r"; stretch (\S+) (\d+)", r[3])] if m]
+if st:
+    pr("")
+    pr("Clocks the chip drives (intervals by Core.Window.interval: they may only stretch):")
+    pr("")
+    pr("| test | program | e2e | clock pin | worst stretch (cycles) |")
+    pr("|---|---|---|---|---|")
+    for t, p_, v, pin, n in sorted(st):
+        pr(f"| {t} | {p_} | {v} | {pin} | {n} |")
+    pr("")
 others = {k: v for k, v in e2e.items() if k.startswith("(")}
 if others:
     np = sum(1 for v in others.values() for r in v if r[2] == "PASS")

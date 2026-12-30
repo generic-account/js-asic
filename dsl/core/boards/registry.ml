@@ -15,7 +15,10 @@ let all =
     ("nrzi_receiver", { make = Coded.nrzi_receiver; min_period = [] });
     (* the open-drain family (W7c) *)
     ("odf_sender", { make = Odf.odf_sender; min_period = [] });
-    ("odf_receiver", { make = Odf.odf_receiver; min_period = [ ("cc", 20) ] }) ;
+    ("odf_receiver", { make = Odf.odf_receiver; min_period = [ ("cc", 20) ] });
+    ("ps2_host", { make = Ps2_host.host; min_period = [ ("kclk", 40) ] });
+    ("ps2_host_pre", { make = Ps2_host.host_pre; min_period = [ ("kclk", 40) ] });
+    ("smb_target", { make = Smbus.smb_target; min_period = [ ("scl", 40) ] }) ;
     ("cec_device", { make = Cec.cec_device; min_period = [] }) ]
 
 let find name = List.assoc_opt name all
