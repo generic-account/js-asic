@@ -2,3 +2,4 @@
 arinc429 docs/studies/heldout-1-src 200000
 dcc_core docs/studies/heldout-1-src 1300000
 flexray_core docs/studies/heldout-1-src 20000
+joybus_core docs/studies/heldout-1-src 60000
