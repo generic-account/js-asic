@@ -1,0 +1,215 @@
+(* CAN FD in the core: dsl/fanout/can_fd.ml (benches t_fanout_bus.ml
+   can_fd, can_fd_arbitration), with the old host names, as the old board
+   writes the frame (its GAPs): FD frames only (FDF 1; a classic frame or
+   res = 1 is ignored until the bus is idle), CRC-21 always, the stuff
+   count sent as 0000 (the old sc_gray: never written) and only its
+   parity checked, the stuff count and CRC unstuffed (raw words); one
+   bit rate (125 kbit/s, 480 cycles a bit, sampled at 360; resync Fall).
+
+   The bit rate switch (BRS = 1: the data phase at a faster rate, from
+   BRS's sample point to the CRC delimiter's) is not expressible: a
+   port's timing changes only by Config, which waits for the port to be
+   idle and restarts the bit grid from the line's idle level; the switch
+   is in the middle of a bit, with the grid going on. Transmitter delay
+   compensation (a secondary sample point, 11.3.3) has no form either.
+   BRS goes as the host gives it, at the one rate (as the old board).
+
+   Reading, the next word is put after the result of the one running
+   (it still has its bit's rest, 120 cycles, and any stuff bit to go):
+   so its length and code may depend on what that word read (the DLC
+   picks data or the raw stuff count). A sender's arbitration words
+   (SOF..IDE, and an extended ID's top 5 and the rest with RRS) are
+   `Arb reads; lost, the node reads the winner's frame from there (the
+   flag stays: a later port flag of that frame is not an error; [lostv]).
+
+   Host words (low first): tx_heads / rx_heads h0 = id_ext[9:0] brs esi
+   dlc, h1 = id[7:0] id_ext[17:10], h2 = (rx: valid) ide id[10:8]; the
+   bytes before the head (tx_data, popped into a table at the head: a
+   retry sends them again), as they come (rx_data; a frame in error
+   pushes the head 0, the host drops the bytes since the last head).
+
+   Fault confinement as can.ml's (simplified): an error sends the error
+   flag (6 dominant, raw), counts (a transmitter 8, a receiver 1) and
+   waits for the bus idle. *)
+open Jscore
+open Core
+open Lib
+
+let can_fd_node () =
+  let can_tx = pin "can_tx" and can_rx = pin "can_rx" in
+  proc "can_fd_node" [ (can_tx, `Out); (can_rx, `In) ] (fun () ->
+      let pending = var "pending" 1 and transmitted = var "transmitted" 1 and lostv = var "lostv" 1 in
+      let tx_errors = var "tx_errors" 9 and rx_errors = var "rx_errors" 8 in
+      let h = Array.init 3 (fun i -> var (Printf.sprintf "h%d" i) 16) in
+      let f = Array.init 3 (fun i -> var (Printf.sprintf "f%d" i) 16) in
+      let v = var "v" 16 and t = var "t" 16 and u = var "u" 16 and ok = var "ok" 1 in
+      let crl = var "crl" 16 and crh = var "crh" 16 and k = var "k" 7 and len = var "len" 7 and have = var "have" 7 and a1 = var "a1" 13 in
+      let tx_heads = chan ~to_host:false ~depth:6 "tx_heads" and tx_data = chan ~to_host:false ~depth:64 "tx_data" in
+      let rx_heads = chan ~to_host:true ~depth:6 "rx_heads" and rx_data = chan ~to_host:true ~depth:64 "rx_data" in
+      let txb = table "txb" (Array.make 64 0) in
+      let dlcb = table "dlc_bytes" [| 0; 1; 2; 3; 4; 5; 6; 7; 8; 12; 16; 20; 24; 32; 48; 64 |] in
+      let rx_high = is_high can_rx and rx_low = is_low can_rx in
+      let bus_idle = stable_for rx_high (11 * 480) in
+      let can = coder ~idle:High ~msb:true ~resync:Fall ~read_from:can_rx ~code:Linecoder.can (rate (K 360) (K 120)) in
+      let crc21 = { width = 21; poly = 0x102899; lsb = false } in
+      (* the CRC (hi : lo, the state at the top) over the low k bits of x, the top first *)
+      let step x k = Crc (crl, Some crh, crc21, x, k) in
+      let feed x k = if k <= 8 then [ step (Op (Shl, x, K (8 - k))) k ] else [ step (Op (Shl, Op (Shr, x, K 8), K (16 - k))) (k - 8); step x 8 ] in
+      let rd ?(raw = false) ?(last = false) n = Word { v = K 0; n = K n; drive = false; read = true; check = `No; rep = false; last; raw } in
+      let txw ?(check = `Mon) ?(read = false) ?(raw = false) ?(last = false) x n = Word { v = x; n = K n; drive = true; read; check; rep = false; last; raw } in
+      let put it = Put (can_tx, it, None) in
+      let get n = Get (can_tx, v, n) in
+      let inc r = Set (r, Op (Add, R r, K 1)) in
+      let err_rx =
+        [ Push (rx_heads, K 0); Push (rx_heads, K 0); Push (rx_heads, K 0); inc rx_errors;
+          If (Op (Eq, R rx_errors, K 0), [ Set (rx_errors, K 255) ], []); Goto "Error_flag" ]
+      in
+      let err_tx = [ Set (tx_errors, Op (Add, R tx_errors, K 8)); Goto "Error_flag" ] in
+      let err = [ If (R transmitted, err_tx, err_rx) ] in
+      let flag_err = [ If (Op (And, Ev (Flag can_tx), Op (Xor, R lostv, K 1)), err, []) ] in
+      (* SOF..IDE read (v): the CRC from here, the head's ID *)
+      let got1 =
+        [ Set (crh, K 0x8000); Set (crl, K 0) ] @ feed (R v) 14
+        @ [ If (Ext (R v, 13, 1), err, []);
+            Set (f.(2), Op (Or, Op (Shl, Ext (R v, 0, 1), K 3), Ext (R v, 10, 3)));
+            Set (f.(1), Op (Shl, Ext (R v, 2, 8), K 8)); Set (f.(0), K 0) ]
+      in
+      let got_top5 = feed (R v) 5 @ [ Set (f.(1), Op (Or, R f.(1), Op (Shl, Ext (R v, 0, 5), K 3))) ] in
+      (* id_ext[12:0] RRS *)
+      let got14 = feed (R v) 14 @ [ Set (f.(1), Op (Or, R f.(1), Ext (R v, 11, 3))); Set (f.(0), Op (Shl, Ext (R v, 1, 10), K 6)) ] in
+      (* FDF res BRS ESI DLC (8) *)
+      let got_ctl =
+        feed (R v) 8
+        @ [ If (Op (Ne, Ext (R v, 6, 2), K 2), [ Goto "Foreign" ], []);
+            Set (f.(0), Op (Or, R f.(0), Ext (R v, 0, 6))); Set (len, Idx (dlcb, Ext (R v, 0, 4))); Set (k, K 0) ]
+      in
+      (* the SOF: an arbitration word of 1 (it cannot lose), read back *)
+      let sof = txw ~check:`Arb ~read:true (K 0) 1 in
+      let got_sof = [ Wait ([ (Result can_tx, None) ], None); get 1 ] in
+      (* the head off the queue; the first arbitration word (ID, bit 12, IDE) into a1 *)
+      let fetch =
+        [ Pop (tx_heads, h.(0)); Pop (tx_heads, h.(1)); Pop (tx_heads, h.(2));
+          (* id (11) = h2[2:0] h1[15:8] *)
+          Set (a1, Op (Or, Op (Shl, Ext (R h.(2), 0, 3), K 10), Op (And, Op (Shr, R h.(1), K 6), K 0x3FC)));
+          If (Ext (R h.(2), 3, 1), [ Set (a1, Op (Or, R a1, K 3)) ], []);
+          Set (have, K 0); Set (pending, K 1) ]
+      in
+      let wait_got ~lost n = [ Wait ([ (Flag can_tx, Some lost); (Result can_tx, None) ], None); get n ] in
+      (* t := FDF 1, res 0, BRS, ESI (passive), DLC *)
+      let ctl =
+        [ Set (t, Op (Ltu, K 127, R tx_errors)); Set (u, Op (Ltu, K 127, R rx_errors)); Set (t, Op (Shl, Op (Or, R t, R u), K 4));
+          Set (t, Op (Or, R t, Ext (R h.(0), 0, 4))); Set (t, Op (Or, R t, Op (Shl, Ext (R h.(0), 5, 1), K 5))); Set (t, Op (Or, R t, K 0x80)) ]
+      in
+      [ { tr_name = "node";
+          blocks =
+            [ { name = "Start"; body = [ Config (can_tx, can) ] };
+              (* the bus idle (11 recessive bits); a frame to send is fetched meanwhile *)
+              { name = "Start_w";
+                body =
+                  [ If (R pending, [ Wait ([ (Level bus_idle, Some "Idle") ], None) ], []);
+                    Wait ([ (Level bus_idle, Some "Idle"); (Data tx_heads, None) ], None) ]
+                  @ fetch @ [ Goto "Start_w" ] };
+              (* armed: a read from the next SOF's edge (from idle the word
+                 waits for an edge). A frame to send: its SOF at once (the
+                 old board's time; a head fetched now is fetched while its
+                 SOF goes) *)
+              { name = "Idle";
+                body =
+                  [ Abort (`Port can_tx); Set (lostv, K 0);
+                    If (R pending, [ put sof; Set (transmitted, K 1); Goto "Load" ], []);
+                    put (rd 14);
+                    Wait ([ (Level rx_low, Some "Rx1"); (Data tx_heads, None) ], None);
+                    Abort (`Port can_tx); put sof; Set (transmitted, K 1) ]
+                  @ fetch };
+              (* our frame: after the SOF, ID..IDE (bit 12: SRR if extended,
+                 else RRS 0) and, extended, the ID's rest, as arbitration
+                 words; their read-back (the bus) feeds the CRC *)
+              { name = "Load";
+                body =
+                  [ put (txw ~check:`Arb ~read:true (R a1) 13);
+                    If (Ext (R h.(2), 3, 1), [ Goto "Load_ext" ], []);
+                    ] @ ctl @ [ put (txw (R t) 8) ]
+                  @ got_sof @ wait_got ~lost:"Lost1" 13 @ got1 @ feed (R t) 8 @ [ Goto "Tx_data" ] };
+              { name = "Load_ext";
+                body =
+                  [ Set (t, Ext (R h.(1), 3, 5)); put (txw ~check:`Arb ~read:true (R t) 5) ]
+                  @ got_sof @ wait_got ~lost:"Lost1" 13 @ got1
+                  @ [ (* id_ext[12:0] = h1[2:0] h0[15:6], RRS 0 *)
+                      Set (t, Op (Or, Op (Shl, Ext (R h.(1), 0, 3), K 10), Ext (R h.(0), 6, 10))); Set (t, Op (Shl, R t, K 1));
+                      put (txw ~check:`Arb ~read:true (R t) 14) ]
+                  @ wait_got ~lost:"Lost2" 5 @ got_top5
+                  @ ctl @ [ put (txw (R t) 8) ]
+                  @ wait_got ~lost:"Lost3" 14 @ got14 @ feed (R t) 8 };
+              { name = "Tx_data"; body = [ Set (len, Idx (dlcb, Ext (R h.(0), 0, 4))); Set (k, K 0) ] };
+              { name = "Tx_byte";
+                body =
+                  [ If (Op (Eq, R k, R len), [ Goto "Tx_crc" ], []);
+                    (* the bytes come off tx_data as they go, into the table for a retry *)
+                    If (Op (Ltu, R k, R have), [ Set (t, Idx (txb, R k)) ], [ Pop (tx_data, t); Store (txb, R k, R t); inc have ]);
+                    put (txw (R t) 8) ] @ feed (R t) 8 @ [ inc k; Goto "Tx_byte" ] };
+              (* the stuff count (0000), the CRC, raw; CRC delimiter, ACK,
+                 ACK delimiter read back (raw), the EOF *)
+              { name = "Tx_crc";
+                body =
+                  [ put (txw ~raw:true (K 0) 4) ] @ feed (K 0) 4
+                  @ [ put (txw ~raw:true (R crh) 16); Set (t, Op (Shr, R crl, K 11)); put (txw ~raw:true (R t) 5);
+                      put (txw ~check:`No ~read:true ~raw:true (K 0b111) 3);
+                      put (txw ~raw:true ~last:true (K 0x7F) 7);
+                      Wait ([ (Result can_tx, None) ], None); get 3;
+                      If (Op (Ne, R v, K 0b101), [ If (Op (Eq, Ext (R v, 1, 1), K 1), [ Set (tx_errors, Op (Add, R tx_errors, K 8)); Goto "Error_flag" ], err_tx) ], []);
+                      Wait ([ (Taken can_tx, None) ], None) ]
+                  @ flag_err
+                  @ [ Set (pending, K 0); If (Op (Ne, R tx_errors, K 0), [ Set (tx_errors, Op (Sub, R tx_errors, K 1)) ], []); Goto "Intermission" ] };
+              (* lost: the word goes on as a read (its queued word dropped); on as a receiver *)
+              { name = "Lost1"; body = [ Set (transmitted, K 0); Set (lostv, K 1); get 13; Goto "Rx_id" ] };
+              { name = "Lost2"; body = [ Set (transmitted, K 0); Set (lostv, K 1); Goto "Rx_ext2" ] };
+              { name = "Lost3"; body = [ Set (transmitted, K 0); Set (lostv, K 1); Goto "Rx_ext3" ] };
+              (* ---- reading a frame: each word put once the one before has read ---- *)
+              { name = "Rx1"; body = [ Set (transmitted, K 0); get 14 ] };
+              { name = "Rx_id"; body = [ If (Ext (R v, 0, 1), [ put (rd 5) ] @ got1 @ [ Goto "Rx_ext2" ], []); put (rd 8) ] @ got1 @ [ Goto "Rx_ctl" ] };
+              { name = "Rx_ext2"; body = [ get 5; put (rd 14) ] @ got_top5 };
+              { name = "Rx_ext3"; body = [ get 14; put (rd 8) ] @ got14 };
+              (* DLC 0: the stuff count next, else the data *)
+              { name = "Rx_ctl"; body = [ get 8; If (Op (Eq, Ext (R v, 0, 4), K 0), [ put (rd ~raw:true 4) ] @ got_ctl @ [ Goto "Rx_sc" ], []); put (rd 8) ] @ got_ctl };
+              { name = "Rx_byte";
+                body =
+                  [ get 8; inc k;
+                    If (Op (Eq, R k, R len), [ put (rd ~raw:true 4); Push (rx_data, R v) ] @ feed (R v) 8 @ [ Goto "Rx_sc" ], []);
+                    put (rd 8); Push (rx_data, R v) ] @ feed (R v) 8 @ [ Goto "Rx_byte" ] };
+              (* the stuff count (its even parity), the CRC: 16 and 5, raw *)
+              { name = "Rx_sc"; body = [ get 4; put (rd ~raw:true 16); Set (ok, Op (Xor, Par (R v), K 1)) ] @ feed (R v) 4 };
+              { name = "Rx_crc";
+                body =
+                  [ get 16; put (rd ~raw:true 5); Set (u, R v); get 5; put (rd ~raw:true 1);
+                    Set (ok, Op (And, R ok, Op (And, Op (Eq, R u, R crh), Op (Eq, R v, Op (Shr, R crl, K 11)))));
+                    (* the ACK slot: a receiver whose CRC matched drives it dominant *)
+                    If (Op (Xor, R ok, K 1), [ put (rd ~raw:true 1); Goto "Rx_nack" ], []);
+                    put (txw ~check:`No ~raw:true (K 0) 1);
+                    get 1; put (rd ~raw:true 1); If (Op (Eq, R v, K 0), err, []) (* the CRC delimiter *);
+                    get 1; put (rd ~raw:true ~last:true 7); If (Op (Eq, R v, K 0), err, []) (* the ACK delimiter *) ]
+                  @ flag_err
+                  @ [ get 7; If (Op (Ne, Ext (R v, 1, 6), K 0x3F), err, []); Goto "Deliver" ] };
+              (* a CRC error: the ACK slot read, the error after the ACK delimiter *)
+              { name = "Rx_nack"; body = [ get 1; put (rd ~raw:true 1); get 1; get 1 ] @ err };
+              { name = "Deliver";
+                body =
+                  [ Push (rx_heads, R f.(0)); Push (rx_heads, R f.(1)); Push (rx_heads, Op (Or, R f.(2), K 0x10));
+                    If (Op (Ltu, K 127, R rx_errors), [ Set (rx_errors, K 119) ], [ If (Op (Ne, R rx_errors, K 0), [ Set (rx_errors, Op (Sub, R rx_errors, K 1)) ], []) ]);
+                    Goto "Intermission" ] };
+              { name = "Intermission";
+                body = [ If (R pending, [ Goto "Inter_send" ], []); put (rd ~raw:true ~last:true 2); Wait ([ (Result can_tx, None) ], None); get 2; If (Op (Ne, R v, K 3), err, []); Goto "Idle" ] };
+              (* a frame waiting: its SOF after the 3rd bit (a segment from bit 2
+                 on; another node's SOF in bit 3 is not followed: ours comes
+                 a bit later) *)
+              { name = "Inter_send";
+                body =
+                  [ put (rd ~raw:true ~last:true 2); get 2; If (Op (Ne, R v, K 3), err, []);
+                    (* a lost flag of the frame just read stays until an Abort:
+                       here, at bit 2's sample point; bit 2's rest and bit 3
+                       recessive as a segment (less the 3 cycles from idle) *)
+                    Abort (`Port can_tx); put (Seg { level = `High; len = K 597 }); put sof;
+                    Set (transmitted, K 1); Set (lostv, K 0); Goto "Load" ] };
+              (* a classic frame or res = 1: ignored until the bus is idle *)
+              { name = "Foreign"; body = [ Abort (`Port can_tx); Goto "Start" ] };
+              { name = "Error_flag";
+                body = [ Abort (`Port can_tx); put (txw ~check:`No ~raw:true ~last:true (K 0) 6); Wait ([ (Taken can_tx, None) ], None); Goto "Start" ] } ] } ])

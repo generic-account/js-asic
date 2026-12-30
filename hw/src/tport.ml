@@ -315,7 +315,9 @@
      shifted in and counted; the word ends at its n-th bit. A violation
      (a constant row read at the other level) sets mis.
    - TX with keep (readback): reads shift in the raw cell, on take cells
-     only; mon compares every cell; arb's lost only at a take cell.
+     only; mon compares every cell; arb's lost only at a take cell, and
+     the lost cell steps s and pl as read (the reader's step: CAN's stuff
+     count follows the bus, not the 1 driven).
    - hs with the coder: the hunt compares the cells c' (after inv and
      dout), s stays at base, pl follows the line.
    - raw word (f[12] on a word; the barrel: OUT aux 3): every cell is the
@@ -848,10 +850,13 @@ struct
     let cx_fresh = word_start &: (p_off |: sg) in
     let cx_s_eff = mux2 cx_fresh cx_base cx_s in
     let cx_pl_eff = mux2 cx_fresh (lv0 ^: cx_inv) cx_pl in
-    let cxo =
-      Cs.step ~sb ~row:(mux cx_s_eff rows) ~tx:k_tx ~bypass:k_raw ~d:bcur ~c:rx ~pl:cx_pl_eff ~din:cx_din ~dout:cx_dout
-        ~inv:cx_inv ~base:cx_base
+    let cx_row = mux cx_s_eff rows in
+    let cx_as tx =
+      Cs.step ~sb ~row:cx_row ~tx ~bypass:k_raw ~d:bcur ~c:rx ~pl:cx_pl_eff ~din:cx_din ~dout:cx_dout ~inv:cx_inv ~base:cx_base
     in
+    let cxo = cx_as k_tx in
+    (* the reader's step of the same cell: s and pl after a lost cell *)
+    let cxr = cx_as gnd in
     let nf = mux cxo.nxt rflags in
     let nx_need = bit nf 1
     and nx_end = bit nf 0 in
@@ -1084,8 +1089,8 @@ struct
     (if ft.coder
      then (
        let st_en = erd &: cx in
-       cx_s <== r (mux2 (cx_fresh &: cx) cx_base (mux2 (st_en &: ~:hunt_v) cxo.nxt cx_s));
-       cx_pl <== r (mux2 (cx_fresh &: cx) (lv0 ^: cx_inv) (mux2 st_en cxo.pl_n cx_pl));
+       cx_s <== r (mux2 (cx_fresh &: cx) cx_base (mux2 (st_en &: ~:hunt_v) (mux2 lost_now cxr.nxt cxo.nxt) cx_s));
+       cx_pl <== r (mux2 (cx_fresh &: cx) (lv0 ^: cx_inv) (mux2 st_en (mux2 lost_now cxr.pl_n cxo.pl_n) cx_pl));
        cx_dn <== r (mux2 (take_buf |: rpt |: lend |: w_stop) gnd (mux2 (erd_d &: full_after) vdd cx_dn)))
      else (
        cx_s <== zero sb;

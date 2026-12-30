@@ -413,6 +413,13 @@ let config e (pn : pin) (c : coder) =
   let mode =
     idle lor bit Tp.m_od c.od lor cm lor tm lor bit Tp.m_es (c.start_on <> None) lor bit Tp.m_rsy (c.resync <> None) lor bit Tp.m_hs c.hunt
     lor (if c.start_on <> None || c.resync <> None then edges else 0)
+    (* edges (start_on, resync) with read_from: from the read pin too (nsel,
+       csel its net); the port's own pin may be an output the chip does
+       not sense (a uo pad) *)
+    lor (match c.read_from with
+        | Some q when (c.start_on <> None || c.resync <> None) && (match c.timing with Clock_in _ -> false | _ -> true) ->
+            bit Tp.m_nsel true lor ((net e (port e q) land 3) lsl Tp.m_csel)
+        | _ -> 0)
   in
   let ext =
     (match c.timing with Clock_out { cpol; cpha; od_clock; _ } -> [ (Tp.x_ck, 1 lor bit 1 cpol lor bit 2 cpha lor bit 3 od_clock) ] | _ -> [])

@@ -137,6 +137,7 @@ let slot_gaps_ok tbl (t, k) =
 (* the channel event sources (Bisa.src_chan): has data 24..31, has room 56..63 *)
 let chan_src s = if s >= 24 && s < 32 then Some (s - 24, 24) else if s >= 56 && s < 64 then Some (s - 56, 56) else None
 let pm_ck = 1 lsl Js_asic.Tport.m_ck
+let pm_nsel = 1 lsl Js_asic.Tport.m_nsel
 let x_rnet = Js_asic.Tport.x_rnet
 
 (* ---------------- The pin mux (pin mux packages) ---------------- *)
@@ -940,7 +941,7 @@ let build ?(caps = Barrel_caps.none) ?(asks = []) ?(bank = []) ~board (members :
           | Pstat ({ p; _ } as x) when B.is_cond_port p -> Pstat { x with p = cp p }
           | Pabort { p } when B.is_cond_port p -> Pabort { p = cp p }
           | Cin x -> Cin { x with k = e x.k }
-          | Pcfg ({ reg = 0; b = I v; _ } as x) when v land pm_ck <> 0 -> Pcfg { x with b = I ((v land lnot 0xC0) lor (net ((v lsr 6) land 3) lsl 6)) }
+          | Pcfg ({ reg = 0; b = I v; _ } as x) when v land (pm_ck lor pm_nsel) <> 0 -> Pcfg { x with b = I ((v land lnot 0xC0) lor (net ((v lsr 6) land 3) lsl 6)) }
           | Pcfg ({ reg = 3; sub; b = I v; _ } as x) when sub = x_rnet && v land 1 = 1 -> Pcfg { x with b = I ((v land lnot 6) lor (net ((v lsr 1) land 3) lsl 1)) }
           | Pcfg ({ reg = 3; sub; b = I v; _ } as x) when sub = Js_asic.Tport.x_until && v land 1 = 1 -> Pcfg { x with b = I ((v land lnot 6) lor (net ((v lsr 1) land 3) lsl 1)) }
           | Pcfg { reg = 3; sub; b = R r; _ } as o

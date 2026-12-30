@@ -537,6 +537,11 @@ let pop t ?(until = min_int) inst name =
                       Hashtbl.replace pending_pop key [ w lsr 8 ];
                       host_ev t "pop" inst name (Printf.sprintf "%x" (w land 255))
                   | _ -> ())
+                else if f.f_width > 62 then
+                  (* wider than an int (H.join would wrap): the words' hex, high first, as interp.ml's [hex] prints the reference's *)
+                  let s = String.concat "" (List.rev_map (Printf.sprintf "%04x") ws) in
+                  let rec strip i = if i < String.length s - 1 && s.[i] = '0' then strip (i + 1) else i in
+                  host_ev t "pop" inst name (String.sub s (strip 0) (String.length s - strip 0))
                 else host_ev t "pop" inst name (Printf.sprintf "%x" (H.join ws land if f.f_width >= 62 then -1 else (1 lsl f.f_width) - 1))))
       in
       let fr, k = count_job () in

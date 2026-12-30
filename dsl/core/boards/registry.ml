@@ -20,6 +20,9 @@ let all =
     ("strip", { make = Pulses.strip; min_period = [] });
     ("esc_driver", { make = Pulses.esc_driver; min_period = [] });
     ("can_node", { make = Can.can_node; min_period = [] });
+    ("can_fd_node", { make = Can_fd.can_fd_node; min_period = [] });
+    ("hdlc_transmitter", { make = Hdlc.transmitter; min_period = [ ("txc", 30) ] });
+    ("hdlc_receiver", { make = Hdlc.receiver; min_period = [ ("rxc", 30) ] });
     ("ir_tx", { make = Ir.ir_tx; min_period = [] });
     ("ir_rx", { make = Ir.ir_rx; min_period = [] }) ]
 

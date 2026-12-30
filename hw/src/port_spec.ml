@@ -417,10 +417,15 @@ module Make (C : Hardcaml.Comb.S) = struct
     (* lanes: the current TX nibble (MSB nibble first) *)
     let ln = m s Tport.m_lanes in
     let tnib = match List.init (d / 4) (fun j -> select s.q0dat (d - 1 - (4 * j)) (d - 4 - (4 * j))) with [ x ] -> x | l -> mux s.gk l in
-    let cell =
-      Step.step ~sb:p.sb ~row:(row cs_e) ~tx:s.q0tx ~bypass:s.q0raw ~d:bit0 ~c:rx ~pl:pl_e ~din:(bit s.xcd Linecoder.xc_din)
+    let cell_as tx =
+      Step.step ~sb:p.sb ~row:(row cs_e) ~tx ~bypass:s.q0raw ~d:bit0 ~c:rx ~pl:pl_e ~din:(bit s.xcd Linecoder.xc_din)
         ~dout:(bit s.xcd Linecoder.xc_dout) ~inv:(bit s.xcd Linecoder.xc_inv) ~base
     in
+    let cell = cell_as s.q0tx in
+    (* the reader's step of the same cell: after a lost cell the coder
+       follows the bus (CAN: the stuff count of the bit read, not the 1
+       driven) *)
+    let cell_rx = cell_as gnd in
     let btake = mux2 con cell.take vdd in
     (* the word end (tport section 7): RX at its n-th bit; TX when its bits
        are taken and the next cell needs a bit, or (last) the next row has
@@ -567,11 +572,12 @@ module Make (C : Hardcaml.Comb.S) = struct
       gseg = mux2 (stop_like |: gpark) gnd (mux2 pech startseg s.gseg);
       gsraw = mux2 pech (startseg &: s.q0raw) s.gsraw;
       gfol = mux2 (stop_like |: gpark) gnd (mux2 pech (startseg &: s.q0fol) s.gfol);
-      (* the coder's state: stepped at each read; fresh after idle, a
-         segment, a raw word; it holds while the coder is off *)
+      (* the coder's state: stepped at each read (a lost cell: as read);
+         fresh after idle, a segment, a raw word; it holds while the coder
+         is off *)
       (* while hunting s stays (the base), pl follows the line *)
-      cs = prio ~default:s.cs [ (perd &: ~:(s.ghunt) &: con, mux2 s.q0raw base cell.nxt); (fresh_now &: con, base) ];
-      cpl = prio ~default:s.cpl [ (perd &: con, cell.pl_n); (fresh_now &: con, pl_e) ];
+      cs = prio ~default:s.cs [ (perd &: ~:(s.ghunt) &: con, mux2 s.q0raw base (mux2 lost cell_rx.nxt cell.nxt)); (fresh_now &: con, base) ];
+      cpl = prio ~default:s.cpl [ (perd &: con, mux2 lost cell_rx.pl_n cell.pl_n); (fresh_now &: con, pl_e) ];
       (* the aux: a TX word's (RX: cpol) *)
       caux = mux2 word_ev (mux2 s.q0tx cell.aux (cpol s)) s.caux;
       cfresh = prio ~default:s.cfresh [ (stop_like |: idle |: startseg, vdd); (word_ev, gnd) ];

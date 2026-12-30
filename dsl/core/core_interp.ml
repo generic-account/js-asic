@@ -405,7 +405,11 @@ let configure cx pt (c : Core.coder) ~ev =
   let hs = if c.hunt then 1 lsl Tport.m_hs else 0 in
   let ln = if c.lanes <> [] then 1 lsl Tport.m_lanes else 0 in
   let eb = match !edges with Some e -> edge_bits e | None -> 0 in
-  let mode = level_bits lor od lor timing_mode lor es lor rsy lor hs lor ln lor eb in
+  (* edges with read_from: from the read pin (net 1, nsel), as core_lower
+     configures it: the port's own pin may be an output the chip does not
+     sense *)
+  let nsel = match (c.read_from, c.timing) with Some _, (Rate _ | Clock_out _) when es lor rsy <> 0 -> (1 lsl Tport.m_nsel) lor (1 lsl Tport.m_csel) | _ -> 0 in
+  let mode = level_bits lor od lor timing_mode lor es lor rsy lor hs lor ln lor eb lor nsel in
   let pp = { (if is_nrz c.code then { Port_spec.default with sb = 2; rows = 4 } else { Port_spec.default with sb = Linecoder.sb_of c.code; rows = 1 lsl Linecoder.sb_of c.code }) with w = 16; tk = 0 } in
   let bank =
     List.init pp.rows (fun s -> if (not (is_nrz c.code)) && s < Linecoder.states c.code then Linecoder.row_bits c.code s else B.zero (Linecoder.row_w ~sb:pp.sb))
