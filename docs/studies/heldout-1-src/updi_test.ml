@@ -7,9 +7,11 @@ module I = Interp
 let uio = Proto.uio
 let p = "updi_programmer" and t = "updi_target"
 
-let run () =
+(* [prog], [net]: the board and the wire's chip pins (updi_core_test.ml:
+   the two nodes on their own pins, tied) *)
+let run_with ?(prog = Updi.updi_board) ?(net = [ (0, uio 0) ]) () =
   print_endline "updi: programmer <-> model target";
-  let bn = bench [ Proto.ir Updi.updi_board ] [ ("updi", [ (0, uio 0) ]) ] in
+  let bn = bench [ Proto.ir prog ] [ ("updi", net) ] in
   let c = chip bn 0 in
   I.write c p "divisor" (bits 16 520);
   I.write c p "timeout" (bits 24 200_000);
@@ -47,3 +49,5 @@ let run () =
   run_until ~limit:4_000_000 bn (fun () -> I.status c p <> I.Busy);
   check_eq "silent target" show_status (I.Failed 1) (I.status c p);
   ()
+
+let run = run_with
