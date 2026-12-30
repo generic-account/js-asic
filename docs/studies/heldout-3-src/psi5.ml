@@ -122,7 +122,7 @@ let%process psi5_ecu = [ ecu ]
 
 let%program psi5_board =
   chip
-    ~engines:Chip.[ times 3 std ]
+
     [ place psi5_sensor [ s_sync => ui 2; s_out => uo 0 ];
       place psi5_sensor [ s_sync => ui 2; s_out => uo 2 ];
       place psi5_ecu [ e_sync => uo 4; e_in => ui 1 ] ]

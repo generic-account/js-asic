@@ -151,5 +151,5 @@ let%transaction connect =
 let%process swim_host = [ connect; srst_tr; wotf_tr; rotf_tr ]
 
 (* 365 program words: the full engine class (std has 256) *)
-let%program swim_board = chip ~engines:Chip.[ full ] [ place swim_host [ swim => uio 0; nrst => uio 1 ] ]
+let%program swim_board = chip [ place swim_host [ swim => uio 0; nrst => uio 1 ] ]
 let programs = [ ("swim", swim_board) ]

@@ -3,3 +3,5 @@ snes docs/studies/heldout-3-src 3600000
 apa102 docs/studies/heldout-3-src 400000
 midi docs/studies/heldout-3-src 600000
 uart_flow docs/studies/heldout-3-src 1000000
+psi5 docs/studies/heldout-3-src 120000
+tm1637 docs/studies/heldout-3-src 300000

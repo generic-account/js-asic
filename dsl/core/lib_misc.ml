@@ -97,3 +97,27 @@ let stuff ~after ~w ~n ~run ~lb ~bt v k =
    reset shows high (and a rise). A wait or an On at a transaction's
    start comes after them (a start at cycle 0: the benches) *)
 let after_reset = delay 3
+
+(* ---- held-out set 3 (W9) ---- *)
+
+(* [wait_by ~s ~rem d evs ~late]: wait for [evs] (labels as Wait's: None
+   goes on after) until the 16-bit time in [d] (a stamp plus a constant:
+   a period's end, a reply window), then to [late]; [late] at once when
+   less than [lead] cycles are left or [d] has passed (d - now as a signed
+   16-bit difference). The deadline's T is a stamp here plus the time
+   left, bounded by the two branches, so the schedule check follows it:
+   an [At_t d] straight after code that an external event starts may be
+   reached late, which the check refuses. [s], [rem]: 16-bit scratch. *)
+let wait_by ?(lead = 128) ~s ~rem d evs ~late =
+  [ Stamp s; Set (rem, Op (Sub, R d, R s)); If (Op (Geu, R rem, K 0x8000), [ Goto late ], []); If (Op (Ltu, R rem, K lead), [ Goto late ], []);
+    Set (s, Op (Add, R s, R rem)); Wait (evs, Some (At_t s, Some late)) ]
+
+(* [at_by ~s ~rem d]: d := a T for a [Put (p, item, Some d)] at the 16-bit
+   time in [d]: d itself when it is [lead] to 4000 cycles ahead of a
+   stamp here (Window.at), else (d near or past) the stamp plus [lead]:
+   a stamp plus a bounded register, which the schedule check follows (a
+   T computed from an earlier deadline may be past when the code reaches
+   its AT). *)
+let at_by ?(lead = 64) ~s ~rem d =
+  [ Stamp s; Set (rem, Op (Sub, R d, R s));
+    If (Op (Geu, R rem, K 4000), [ Set (rem, K lead) ], []); If (Op (Ltu, R rem, K lead), [ Set (rem, K lead) ], []); Set (d, Op (Add, R s, R rem)) ]
