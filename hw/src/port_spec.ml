@@ -351,13 +351,33 @@ module Make (C : Hardcaml.Comb.S) = struct
 
   module Step = Linecoder.Step (C)
 
+  (* a CFG write's registers (the bus: [cfg] its strobe, f, wd): the one
+     definition the cycle machine (step_ev) and the validator
+     (verif/cert/cc.ml, the ISA's PCFG writes) use; the other fields of
+     [s] are kept *)
+  let cfg_write p (s : state) ~cfg ~f ~wd =
+    let w = p.w and tk = p.tk in
+    let cfgw k = cfg &: (sel_bottom f 2 ==:. k) in
+    let cfgx x = cfgw Tport.r_ext &: (select f 8 2 ==:. x) in
+    let mask_mode v =
+      (* the bits this port has (no manch 3, 13 free; lanes 15 if [lanes]) *)
+      v &: of_int ~width:16 (0xFFFF land lnot ((1 lsl 3) lor (1 lsl 13) lor if p.lanes then 0 else 1 lsl 15))
+    in
+    { s with
+      mode = mux2 (cfgw Tport.r_mode) (mask_mode wd) s.mode;
+      xr = mux2 (cfgx Tport.x_rnet) (sel_bottom wd 3) s.xr;
+      xc = mux2 (cfgx Tport.x_ck) (sel_bottom wd 4) s.xc;
+      xt = (if tk > 0 then mux2 (cfgx Tport.x_tick) (sel_bottom wd 2) s.xt else s.xt);
+      xu = mux2 (cfgx x_until) (sel_bottom wd 3) s.xu;
+      xcd = mux2 (cfgx x_coder) (sel_bottom wd 11) s.xcd;
+      a = mux2 (cfgw Tport.r_a) (sel_bottom wd w) s.a;
+      b = mux2 (cfgw Tport.r_b) (sel_bottom wd w) s.b }
+
   let step_ev p (s : state) (i : inputs) : state * ev =
     let d = p.d and w = p.w and tk = p.tk and lb = lb p in
     (* the bus *)
     let op_is k = i.wr &: (i.op ==:. k) in
     let w_item = op_is Tport.op_item and w_cfg = op_is Tport.op_cfg and w_stop = op_is Tport.op_stop and w_clr = op_is Tport.op_clr in
-    let cfgw k = w_cfg &: (sel_bottom i.f 2 ==:. k) in
-    let cfgx x = cfgw Tport.r_ext &: (select i.f 8 2 ==:. x) in
     (* the config this cycle (a write applies from the next) *)
     let idle_lvl = m s Tport.m_idle_lvl and idle_drv = m s Tport.m_idle_drv in
     let ck = m s Tport.m_ck and nsel = m s Tport.m_nsel and csel = select s.mode 7 6 in
@@ -498,23 +518,13 @@ module Make (C : Hardcaml.Comb.S) = struct
     (* the lanes take the pin's level outside a lanes TX word (tport's rep4) *)
     let rep3 x = repeat x 3 in
     let word_lane = mux2 ln (mux2 s.q0tx (select tnib 3 1) (rep3 idle_lvl)) (rep3 word_lvl1) in
-    let mask_mode v =
-      (* the bits this port has (no manch 3, 13 free; lanes 15 if [lanes]) *)
-      v &: of_int ~width:16 (0xFFFF land lnot ((1 lsl 3) lor (1 lsl 13) lor if p.lanes then 0 else 1 lsl 15))
-    in
+    let cr = cfg_write p s ~cfg:w_cfg ~f:i.f ~wd:i.wd in
     (* until on: each RX word's accumulator starts as 1 at the top (the
        count of a word ended by until) *)
     let marker = of_int ~width:d (1 lsl (d - 1)) in
     let acc0 v = mux2 un marker v in
     ( {
-      mode = mux2 (cfgw Tport.r_mode) (mask_mode i.wd) s.mode;
-      xr = mux2 (cfgx Tport.x_rnet) (sel_bottom i.wd 3) s.xr;
-      xc = mux2 (cfgx Tport.x_ck) (sel_bottom i.wd 4) s.xc;
-      xt = (if tk > 0 then mux2 (cfgx Tport.x_tick) (sel_bottom i.wd 2) s.xt else s.xt);
-      xu = mux2 (cfgx x_until) (sel_bottom i.wd 3) s.xu;
-      xcd = mux2 (cfgx x_coder) (sel_bottom i.wd 11) s.xcd;
-      a = mux2 (cfgw Tport.r_a) (sel_bottom i.wd w) s.a;
-      b = mux2 (cfgw Tport.r_b) (sel_bottom i.wd w) s.b;
+      mode = cr.mode; xr = cr.xr; xc = cr.xc; xt = cr.xt; xu = cr.xu; xcd = cr.xcd; a = cr.a; b = cr.b;
       q0v = mux2 w_stop gnd (q0v_a |: push0);
       q1v = mux2 w_stop gnd (q1v_a |: push1);
       gy = acc |: (lend &: q1v') |: (lend &: push0);
