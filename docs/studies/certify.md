@@ -66,7 +66,7 @@ yices (`JS_SMT` overrides; z3 hung on one query, bitwuzla slower).
 | uart.transmitter | PROVED | PROVED | 3 modes, 63 paths, 9 s |
 | uart.receiver, uart_proxy.receiver | PROVED | PROVED | 4 modes, 95 paths, 32-35 s (Window.take, section 3) |
 | qspi.flash_reader | PROVED | PROVED | 6 modes, 56 paths, 12 s |
-| mdio.mdio_controller | PROVED | | 6 modes, 111 paths, 92 s (registers kept across the hold: terms; T past 2^15 from its stamp: a hold in steps) |
+| mdio.mdio_controller | PROVED | PROVED | 6 modes, 111 paths, 92-95 s (registers kept across the hold: terms; T past 2^15 from its stamp: a hold in steps) |
 | dmx512.receiver, i2s_* audio_tx | REFUTED | REFUTED | Window.abort: the STOP of an Abort of a running port more than 5 cycles after the core's now (the schedule check does not hold it, core.ml; section 2.1) |
 | biss.encoder_master | REFUTED | | 494 s: the ISA does not take the result where the core's Get on ma does (open: cc or compiler) |
 | dmx512.transmitter (checked since W5d) | UNSUPPORTED | UNSUPPORTED | a soft flag (SFLG: a cond entry over a Flag the program sets; no window for its timing) |
