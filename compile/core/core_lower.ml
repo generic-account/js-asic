@@ -507,12 +507,18 @@ let put e (pn : pin) (it : item) (at : reg option) =
       let cnt, nb = match n with K n -> (B.N n, n) | x -> (B.Nr (opnd e 1 x), 1 (* the schedule check takes the shortest *)) in
       emit e ~m:(Mword { n = nb; read; rep; last }) (B.Out { p = k; r; n = cnt; f; msb = msb_of e pn })
   | Seg { level = `Follow _; _ } -> unsup "Seg Follow: a cond-driven level (needs the cond PAD path)"
-  | Seg { level; len = K 0 } -> emit e ~m:(Mseg 0) (B.Drv { p = k; level = (match level with `Low -> 0 | `High -> 1 | _ -> 2) })
+  | Seg { level; len = K 0 } ->
+      (* DRV 3: released, the level high (aux bit 0: barrel's seg_f), a coded line's Released (below) *)
+      let rel_high = e.coder_pkg && match coder_of e pn with Some c -> not (is_nrz c.code) | None -> false in
+      emit e ~m:(Mseg 0) (B.Drv { p = k; level = (match level with `Low -> 0 | `High -> 1 | _ -> if rel_high then 3 else 2) })
   | Seg { level; len } ->
       let c = match len with K n -> n | _ -> 1 in
       (match len with K n when n > 4095 -> unsup "Seg of %d cycles (the port's timer has 12 bits)" n | _ -> ());
       let r = opnd e 0 len in
-      let f = { B.no_flags with seg = true; keep = level = `High; tx = level <> `Released } in
+      (* a coded line's Released is High (core.ml; Core_interp's rule too):
+         the segment's level, undriven, so a word after it starts from it *)
+      let rel_high = e.coder_pkg && match coder_of e pn with Some c -> not (is_nrz c.code) | None -> false in
+      let f = { B.no_flags with seg = true; keep = level = `High || (level = `Released && rel_high); tx = level <> `Released } in
       emit e ~m:(Mseg c) (B.Out { p = k; r; n = N 1; f; msb = false })
 
 (* ---- events ---- *)
