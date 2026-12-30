@@ -54,7 +54,7 @@ let read_lat = 3
    it waits on, the schedule check's miss). [release] the data port: released with the
    last rise (else as the port ends its word, [hold] after the rise is
    read). Blocks named [pre]... *)
-let guard = 8
+let guard = 32
 
 let cycles ?release c ~pre after =
   let l s = pre ^ s in
@@ -66,16 +66,13 @@ let cycles ?release c ~pre after =
   [ { name = l "go"; body = [ Stamp c.t; Set (c.t, Op (Add, R c.t, K 1)) ] @ high_from [ delay read_lat ] };
     { name = l "high";
       body =
-        (* the release queued after the Wait: a Put behind the low waits
-           for it to start, past the Wait's exact time. The watch for an
-           early pull ends [guard] cycles before our fall: a thread's
-           Wait ends in its own slot, where our fall read low may already
-           hold (a pull inside the guard: our fall is the cycle's) *)
-        (match low_pulse ~at:c.t c.clock (K c.low) with
-        | [ low; release ] ->
-            [ Set (c.t, Op (Add, R c.t, K c.high)); low; Set (c.sv, Op (Sub, R c.t, K guard)); Wait ([ (Level c.lo_e, Some (l "early")) ], Some (At_t c.sv, None)); release;
-              Set (c.t, Op (Add, R c.t, K (c.low + read_lat))); Goto (l "next") ]
-        | _ -> assert false) };
+        (* the watch for an early pull ends [guard] cycles before our
+           fall, and the fall is put after it: T is one register, and the
+           AT's delay takes it as it runs, so no SETT between the AT and
+           our fall (a pull inside the guard: our fall is the cycle's) *)
+        [ Set (c.t, Op (Add, R c.t, K c.high)); Set (c.sv, Op (Sub, R c.t, K guard)); Wait ([ (Level c.lo_e, Some (l "early")) ], Some (At_t c.sv, None)) ]
+        @ low_pulse ~at:c.t c.clock (K c.low)
+        @ [ Set (c.t, Op (Add, R c.t, K (c.low + read_lat))); Goto (l "next") ] };
     { name = l "early"; body = (Abort (`Port c.clock) :: Stamp c.t :: low_pulse c.clock (K (c.low - 2))) @ [ Set (c.t, Op (Add, R c.t, K (c.low + 1 + read_lat))) ] };
     { name = l "next"; body = [ Set (c.n, Op (Sub, R c.n, K 1)); If (Op (Eq, R c.n, K 0), [ Goto (l "end") ], []) ] @ high_from [ Wait ([ (Taken c.clock, None) ], None); Wait ([ (Level c.lo_e, None) ], None) ] @ [ Goto (l "high") ] };
     { name = l "end";
