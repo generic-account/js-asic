@@ -137,7 +137,7 @@ let simulate (x : L.xfer) (evs : fev list) k =
   (* the issue of the op before the newest (Ev_at: the ADDT before AT) *)
   let t_prev = ref 0 in
   (* the thread's newest op blocks until [v] *)
-  let wait_until v = if v > !t then (t := v; R.issue_wait st v) in
+  let wait_until v = if v > !t then t := R.issue_wait st v in
   let miss what late =
     if x.x_mode = L.Tours then (
       if !pwhy = "" then pwhy := what;
@@ -287,7 +287,7 @@ let armed_junction (x0 : L.xfer) (fin : fin) (gap : L.gap list) (y : L.xfer) n k
       st.last <- [ (0, fin.f_last) ];
       let rel v = v - fin.t_last in
       let t = ref 0 and t_a = ref 0 in
-      let wait_until v = if v > !t then (t := v; R.issue_wait st v) in
+      let wait_until v = if v > !t then t := R.issue_wait st v in
       let run ops = List.iter (fun f -> t := R.issue st f) (facts_of ops) in
       List.iter
         (function
@@ -321,7 +321,7 @@ let junction (x0 : L.xfer) (fin : fin) (gap : L.gap list) (y : L.xfer) k =
       let idle = rel t_end and cur = rel (if x0.x_tail > 0 then t_end - x0.x_tail else fin.last_start) in
       let t = ref 0 and dead = ref (rel t_end) and t_a = ref 0 in
       let held = ref false (* r3-a *) in
-      let wait_until v = if v > !t then (t := v; R.issue_wait st v) in
+      let wait_until v = if v > !t then t := R.issue_wait st v in
       let stop (o : Bi.op) =
         match o with
         | Pcfg { p; _ } when p = port -> true

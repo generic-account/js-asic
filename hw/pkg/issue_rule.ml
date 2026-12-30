@@ -61,6 +61,10 @@ end)
    gives every thread m entries exactly 8 / m apart, so this bounds the
    real table: exact for k = 1, 2, 4, 8). Starts as if an op had issued
    at 0. *)
+(* a blocked op issued at [t0] that can go from cycle [r]: at t0 if r <= t0,
+   else at its thread's first slot at or after r (g the thread's slot gap) *)
+let go ~g ~t0 ~r = if r <= t0 then t0 else t0 + ((r - t0 + g - 1) / g * g)
+
 module Track = struct
   type facts = Int.facts
 
@@ -84,15 +88,19 @@ module Track = struct
     st.last <- (t, f) :: (match st.last with a :: b :: _ -> [ a; b ] | l -> l);
     t
 
-  (* the thread's newest op blocks until [t]: it goes then, and its slots
-     are counted from there (the schedule check's: the event at the
-     thread's slot; the barrel's own rule is [Go]'s) *)
+  (* the thread's newest op blocks until it can go at [t]: it goes at
+     the first slot of the thread's grid at or after t ([go], the
+     barrel's rule for a blocked op: the one definition, which [Go]
+     states over symbolic times for the validator). Was: it went at t,
+     its slots counted afresh from there (a second grid rule, up to g - 1
+     cycles early) *)
   let wait st t =
     match st.last with
     | (t0, f) :: older when t > t0 ->
-        st.base <- t;
-        st.last <- (t, f) :: older
-    | _ -> ()
+        let t' = go ~g:st.g ~t0 ~r:t in
+        st.last <- (t', f) :: older;
+        t'
+    | _ -> now st
 end
 
 (* A blocked op (the barrel retries it at each of its thread's slots)
@@ -118,7 +126,6 @@ struct
     [ A.le r t; A.lt t (A.add r g) ] @ if g > 1 then [ A.low_zero t t0 (lg 0) ] else []
 end
 
-let go ~g ~t0 ~r = if r <= t0 then t0 else t0 + ((r - t0 + g - 1) / g * g)
 
 (* yield (F3; Pkg token "yield", 1P packages): the threads' data SRAM
    request is an op of X that goes (hw/src/barrel.ml [mem_req]), so a

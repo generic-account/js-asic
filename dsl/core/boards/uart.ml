@@ -7,7 +7,7 @@ open Lib
 
 (* the bit time: the divisor, at least 16 (cycles_of ~min); read at half *)
 let bit_time div bt half = [ Set (bt, R div); If (Op (Ltu, R bt, K 16), [ Set (bt, K 16) ], []); Set (half, Op (Shr, R bt, K 1)) ]
-let uart_coder ?start_on ?idle bt half = coder ?start_on ?idle (rate (R half) (Op (Sub, R bt, R half)))
+let uart_coder ?start_on ?idle bt half = coder ?start_on ?idle (Lib_async.half_rate bt half)
 
 let transmitter () =
   let tx = pin "tx" in

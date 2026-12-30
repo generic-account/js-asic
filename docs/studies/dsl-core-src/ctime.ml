@@ -109,7 +109,7 @@ let run (pg : L.program) k ~roots =
     let iss = copy_iss s.iss in
     let t = R.issue iss (facts op) in
     { s with t; iss }
-  and wait_until s v = if v > s.t then (let iss = copy_iss s.iss in R.issue_wait iss v; { s with t = v; iss }) else s
+  and wait_until s v = if v > s.t then (let iss = copy_iss s.iss in let t = R.issue_wait iss v in { s with t; iss }) else s
   and next s = go { s with pc = s.pc + 1 }
   and at_pc s pc = go { s with pc; trail = (if List.length s.trail > 12 then List.filteri (fun i _ -> i < 12) (pc :: s.trail) else pc :: s.trail) }
   and step s0 =

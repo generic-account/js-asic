@@ -155,7 +155,7 @@ let create (i : _ I.t) : _ O.t =
   let st_x = arch regs_fwd in
   (* T reached: the ghost sticky *)
   let tt = st_now.tt in
-  let now = ~:(msb (pr.pr_time -: tt)) in
+  let now = let module Sm = Bisa_sem.Make (Signal) in Sm.t_reached ~time:pr.pr_time ~t:tt in
   let g_tr = wire 1 in
   let treached = g_tr |: now in
   let split n v = split_lsb ~part_width:n v in

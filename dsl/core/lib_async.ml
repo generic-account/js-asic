@@ -44,8 +44,12 @@ let char_stop ?(parity = `None) ?(bits = 8) w = Ext (R w, 1 + bits + (if parity 
 let char_parity_bad ?(bits = 8) ~parity w =
   match parity with `None -> K 0 | `Even -> Par (Ext (R w, 1, bits + 1)) | `Odd -> Op (Xor, Par (Ext (R w, 1, bits + 1)), K 1)
 
-(* a bit time of [bt] cycles read at its middle: the coder timing *)
-let half_rate bt half = rate (R half) (Op (Sub, R bt, R half))
+(* a bit time of [bt] cycles read at its middle (half = bt >> 1): the
+   coder timing. The second phase is bt - half written as half + bt's
+   low bit (the same value), so the schedule check's bounds (interval
+   arithmetic: core_time) give it half's low bound, not bt's less half's
+   high one *)
+let half_rate bt half = rate (R half) (Op (Add, R half, Op (And, R bt, K 1)))
 
 (* ---- exact times past the Put At window ----
    [after t d]: t := t + d (any d of 16 bits less [at_margin]), waiting
@@ -100,6 +104,10 @@ let clock () = { c = var32 "clk"; tmp = var "clk_s" 16; rh = var "clk_rh" 16; rl
 
 let chunk = 30_000
 
+(* the least time left a deadline is waited for (wait_until): the code
+   from the clock's sync to the WAIT, at the package's most slots *)
+let lead = 128
+
 (* the clock from 0 at a stamp *)
 let clock_start k = [ Stamp k.c.lo; Set (k.c.hi, K 0) ]
 
@@ -134,24 +142,60 @@ let min32 x a = if_lt32 a x (copy32 x a) []
    clock as synced after [d] (a few cycles past it: shorter code). Its
    blocks go into [c] at the current point. *)
 let wait_until ?(exact = true) c k evs d ~expired =
-  let top = gensym "wu" and near = gensym "wu_n" and fin = gensym "wu_t" and go = gensym "wu_go" in
+  let top = gensym "wu" and near = gensym "wu_n" and near2 = gensym "wu_w" and fin = gensym "wu_t" and go = gensym "wu_go" in
   label c top;
   let past = (* already past: the clock as synced *) If (Op (Ne, Op (And, R k.rh, K 0x8000), K 0), [ Goto expired ], []) in
   let far = If (Op (Eq, R k.rh, K 0), [ If (Op (Ltu, R k.rl, K (chunk + 1)), [ Goto near ], []) ], []) in
+  (* the deadline's T is the clock (a stamp) plus the time left (rl, at
+     most a chunk on the near way, at least [lead]), so the schedule check
+     bounds it (core_time: a stamp plus a bounded register): never a
+     T the code may reach late. Exact: less than [lead] left is the
+     deadline reached (the clock exactly d); not exact: the wait goes on
+     to the clock plus [lead] (past d by less than it) *)
   if exact then (
     emit c (sync k @ sub32 k d k.c @ [ past; far; Set (k.t, Op (Add, R k.c.lo, K chunk)); Wait (evs, Some (At_t k.t, Some top)); Goto go ]);
     label c near;
-    emit c [ Wait (evs, Some (At_t d.lo, Some fin)); Goto go ];
+    emit c [ If (Op (Ltu, R k.rl, K lead), [ Goto fin ], []); Set (k.t, Op (Add, R k.c.lo, R k.rl)); Wait (evs, Some (At_t k.t, Some fin)); Goto go ];
     label c fin;
     emit c (copy32 k.c d @ [ Goto expired ]))
   else (
     (* d reached: d - clock <= 0 *)
     emit c
       (sync k @ sub32 k d k.c
-      @ [ past; If (Op (Eq, Op (Or, R k.rh, R k.rl), K 0), [ Goto expired ], []); Set (k.t, R d.lo); far; Set (k.t, Op (Add, R k.c.lo, K chunk)) ]);
+      @ [ past; If (Op (Eq, Op (Or, R k.rh, R k.rl), K 0), [ Goto expired ], []); far; Set (k.t, Op (Add, R k.c.lo, K chunk)); Goto near2 ]);
     label c near;
+    emit c [ If (Op (Ltu, R k.rl, K lead), [ Set (k.t, Op (Add, R k.c.lo, K lead)) ], [ Set (k.t, Op (Add, R k.c.lo, R k.rl)) ]) ];
+    label c near2;
     emit c [ Wait (evs, Some (At_t k.t, Some top)); Goto go ]);
   label c go
+
+(* [at32 c k d]: k.t := a 16-bit T for a [Put (p, item, Some k.t)] at
+   the 32-bit time [d]: exactly d when d is at least [at_lead] after
+   the clock's sync here, else (d near or past) the sync plus [at_lead],
+   as soon as an At can be met. Long waits are chunks to within 4000
+   cycles of d (Window.at's 4098), the last one ending 2000 before it.
+   Every T it gives is the sync's stamp plus a bounded register, or a
+   WAIT's T plus a constant, so the schedule check follows it (core_time;
+   was: the At at d's low word, a T no check can follow). Its blocks go
+   into [c] at the current point; [~wait:true] also waits to the T
+   (an exact deadline at d: Within d's 32-bit kin) *)
+let at_lead = 256
+
+let at32 ?(wait = false) c k d =
+  let top = gensym "at" and near = gensym "at_n" and go = gensym "at_go" in
+  label c top;
+  emit c
+    (sync k @ sub32 k d k.c
+    @ [ If (Op (Ne, Op (And, R k.rh, K 0x8000), K 0), [ Set (k.t, Op (Add, R k.c.lo, K at_lead)); Goto go ], []);
+        If (Op (Eq, R k.rh, K 0), [ If (Op (Ltu, R k.rl, K (chunk + 1)), [ Goto near ], []) ], []);
+        Set (k.t, Op (Add, R k.c.lo, K chunk)); Wait ([], Some (At_t k.t, None)); Goto top ]);
+  label c near;
+  emit c
+    [ If (Op (Ltu, R k.rl, K at_lead), [ Set (k.t, Op (Add, R k.c.lo, K at_lead)); Goto go ], []);
+      If (Op (Ltu, R k.rl, K 4000), [ Set (k.t, Op (Add, R k.c.lo, R k.rl)); Goto go ], []);
+      Set (k.t, Op (Add, R k.c.lo, Op (Sub, R k.rl, K 2000))); Wait ([], Some (At_t k.t, None)); Set (k.t, Op (Add, R k.t, K 2000)) ];
+  label c go;
+  if wait then emit c [ Wait ([], Some (At_t k.t, None)) ]
 
 (* x := a - e, e a 16-bit expression *)
 let sub32e k x a e = [ Set (k.tmp, Op (Sub, R a.lo, e)); Set (x.hi, Op (Sub, R a.hi, Op (Ltu, R a.lo, e))); Set (x.lo, R k.tmp) ]

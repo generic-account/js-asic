@@ -62,7 +62,8 @@ let () =
   let ci = CI.create ~lookup prog in
   (* two instances' transactions: one thread an instance, so run tx and rx in two placements *)
   ignore ci;
-  let prog2 = { prog with instances = [ { (List.hd prog.instances) with i_name = "t" }; { (List.hd prog.instances) with i_name = "r"; pins = [ (ir_pin "tx" 0, Uo 1); (ir_pin "rx" 1, Ui 0) ] } ] } in
+  (* t's rx on ui 1: a pin is one port user's (Core.Wiring.shared_port), and t's process has rx's port too *)
+  let prog2 = { prog with instances = [ { (List.hd prog.instances) with i_name = "t"; pins = [ (ir_pin "tx" 0, Uo 0); (ir_pin "rx" 1, Ui 1) ] }; { (List.hd prog.instances) with i_name = "r"; pins = [ (ir_pin "tx" 0, Uo 1); (ir_pin "rx" 1, Ui 0) ] } ] } in
   let c = CI.create ~lookup prog2 in
   CI.start c "t" "tx";
   CI.start c "r" "rx";
@@ -221,7 +222,7 @@ let () =
   let lookup = lookup1 p in
   let ip name id kind = { Protodsl.Ir.pin_name = name; pin_id = id; kind; min_gap = None } in
   let pins = List.init 4 (fun k -> (ip (Printf.sprintf "t%d" k) k Protodsl.Ir.Output, Protodsl.Ir.Uo k)) @ List.init 4 (fun k -> (ip (Printf.sprintf "r%d" k) (4 + k) Protodsl.Ir.Input, Protodsl.Ir.Ui k)) in
-  let prog = { Protodsl.Ir.prog_name = "lanes"; instances = [ { i_name = "t"; process = { p_name = "core_lanes"; transactions = [] }; pins }; { i_name = "r"; process = { p_name = "core_lanes"; transactions = [] }; pins = List.map (fun (p, ph) -> (p, match ph with Protodsl.Ir.Uo k -> Protodsl.Ir.Uo (4 + k) | x -> x)) pins } ]; copies = [] } in
+  let prog = { Protodsl.Ir.prog_name = "lanes"; instances = [ { i_name = "t"; process = { p_name = "core_lanes"; transactions = [] }; pins = List.map (fun (p, ph) -> (p, match ph with Protodsl.Ir.Ui k -> Protodsl.Ir.Ui (4 + k) | x -> x)) pins (* its rx lanes elsewhere: one port user a pin *) }; { i_name = "r"; process = { p_name = "core_lanes"; transactions = [] }; pins = List.map (fun (p, ph) -> (p, match ph with Protodsl.Ir.Uo k -> Protodsl.Ir.Uo (4 + k) | x -> x)) pins } ]; copies = [] } in
   let ci = CI.create ~lookup prog in
   for k = 0 to 200 do
     if k = 20 then (CI.start ci "t" "tx"; CI.start ci "r" "rx");

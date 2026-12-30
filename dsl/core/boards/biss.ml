@@ -3,7 +3,9 @@
    max_ack interval, results position (32 bits: position, position#1)
    warning, FIFO samples (36 bits: 3 words), pins ma slo, transactions
    read_ssi / read_biss / poll_biss; fail codes Busy 0, No_encoder 1,
-   No_start 2, Crc_error 3, Encoder_error 4, No_timeout 5.
+   No_start 2, Crc_error 3, Encoder_error 4, No_timeout 5, Bad_param 6
+   (W5d: ma_half outside 8..300, or poll_biss's interval outside
+   64..30000: the ranges the schedule check is given, Lib.require).
 
    One port: MA's (uo), its own pin the clock (Clock_out, idle high,
    sampled at the fall: SPI mode 2's shape), reading SLO (read_from).
@@ -37,7 +39,7 @@ open Jscore
 open Core
 open Lib
 
-let busy = 0 and no_encoder = 1 and no_start = 2 and crc_error = 3 and encoder_error = 4 and no_timeout = 5
+let busy = 0 and no_encoder = 1 and no_start = 2 and crc_error = 3 and encoder_error = 4 and no_timeout = 5 and bad_param = 6
 let us n = n * 60
 let stretch = Some 600
 let crc6 = { width = 6; poly = 0x03; lsb = false }
@@ -51,6 +53,8 @@ let encoder_master () =
       let samples = chan ~depth:96 ~to_host:true "samples" in
       let x = var "x" 8 and prev = var "prev" 1 and k = var "k" 8 and t = var "t" 16 and c = var "c" 16 in
       let slo_high = is_high slo in
+      (* MA's half period: the clock's phases and the release's deadline (core_time's bound) *)
+      let need_half = require ma_half ~lo:8 ~hi:300 bad_param in
       let enc = coder ~idle:High ~msb:true ~read_from:slo (Lib_clocked.clock_out ~stretch ~sample:Fall ~t_low:(R ma_half) ~t_high:(R ma_half) ma) in
       let rx ?(last = false) n = Word { v = K 0; n; drive = false; read = true; check = `No; rep = false; last; raw = false } in
       let wide = Op (Ltu, K 16, R nbits) in
@@ -75,16 +79,17 @@ let encoder_master () =
           blocks =
             [ { name = "s:go";
                 body =
-                  [ Config (ma, enc); ready "s:busy"; Put (ma, rx (K 1), None) ]
+                  need_half @ [ Config (ma, enc); ready "s:busy"; Put (ma, rx (K 1), None) ]
                   @ frame ~check:[ If (R x ==: K 0, release @ [ Abort (`Port ma); End (Some busy) ], []) ] ~tail:1
                   @ [ If (R x <>: K 0, [ End (Some no_encoder) ], []); from_gray; End None ] };
               { name = "s:busy"; body = [ End (Some busy) ] } ] }
       in
       (* BiSS C: [bad e] ends on error e, [deliver] after a good frame *)
-      let biss ~pre ~bad ~deliver =
+      let biss ?(need = need_half) ~pre ~bad ~deliver () =
         let l s = pre ^ s in
         let fail e = l (Printf.sprintf "fail%d" e) in
-        [ { name = l "Request"; body = [ Config (ma, enc); ready (fail busy); Set (k, R max_ack); Set (prev, K 1); If (R k ==: K 0, [ Goto (fail no_start) ], []); Put (ma, rx (K 1), None) ] };
+        [ { name = l "Entry"; body = need };
+          { name = l "Request"; body = [ Config (ma, enc); ready (fail busy); Set (k, R max_ack); Set (prev, K 1); If (R k ==: K 0, [ Goto (fail no_start) ], []); Put (ma, rx (K 1), None) ] };
           (* the Start: Ack's last 0, then 1 *)
           { name = l "hunt";
             body =
@@ -109,13 +114,14 @@ let encoder_master () =
         @ List.map (fun e -> { name = fail e; body = bad e }) [ busy; no_start; crc_error; encoder_error; no_timeout ]
       in
       let hold = [ Stamp t; Set (t, R t +: R interval); Wait ([], Some (At_t t, None)) ] in
-      let read_biss = { tr_name = "read_biss"; blocks = biss ~pre:"b:" ~bad:(fun e -> [ End (Some e) ]) ~deliver:[ End None ] } in
+      let read_biss = { tr_name = "read_biss"; blocks = biss ~pre:"b:" ~bad:(fun e -> [ End (Some e) ]) ~deliver:[ End None ] () } in
       (* samples: 0 or the error's index + 1 (bits 33..35), warning (32), position (0..31), low word first *)
       let poll_biss =
         { tr_name = "poll_biss";
           blocks =
-            biss ~pre:"p:"
+            biss ~need:(need_half @ require interval ~lo:64 ~hi:30000 bad_param) ~pre:"p:"
               ~bad:(fun e -> [ Push (samples, K 0); Push (samples, K 0); Push (samples, K ((e + 1) lsl 1)) ] @ hold @ [ Goto "p:Request" ])
-              ~deliver:([ Push (samples, R lo); Push (samples, R hi); Push (samples, R warning) ] @ hold @ [ Goto "p:Request" ]) }
+              ~deliver:([ Push (samples, R lo); Push (samples, R hi); Push (samples, R warning) ] @ hold @ [ Goto "p:Request" ])
+              () }
       in
       [ read_ssi; read_biss; poll_biss ])

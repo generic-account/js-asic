@@ -66,7 +66,10 @@ module Cref = struct
   let lookup (ii : Ir.instance) = Option.map fst (Jscore_boards.Registry.lookup ii)
 
   let create prog =
-    if Sys.getenv_opt "E2E_REF" <> Some "old" && C.covers ~lookup prog then Core (C.create ~lookup prog) else Old (R.create prog)
+    (* a program the core refuses (Core.Wiring: two drivers or port
+       users of a pin) has no core image either: the old reference, the
+       image's refusal its SKIP *)
+    if Sys.getenv_opt "E2E_REF" <> Some "old" && C.covers ~lookup prog then (match C.create ~lookup prog with c -> Core c | exception C.Unsupported _ -> Old (R.create prog)) else Old (R.create prog)
 
   let status = function Old r -> R.status r | Core c -> C.status c
   let start = function Old r -> R.start r | Core c -> C.start c
@@ -202,6 +205,10 @@ let max_cycles test =
   | None -> Caps.cap test
 let begin_test name = current_test := name
 
+(* the core instances an image runs past their schedule check (Barrel.inst
+   unchecked: no slot count passed), by program: each verdict says so *)
+let unchecked : (string, string list) Hashtbl.t = Hashtbl.create 8
+
 (* images by program (a test builds the same program for several chips) *)
 let images : (string, (Js_asic.Bhost.image, string) result) Hashtbl.t = Hashtbl.create 16
 
@@ -226,6 +233,7 @@ let image (prog : Ir.program) =
                   match (c : Jscore_compile.Core_barrel.compiled option) with
                   | None -> (match ci.error with Some m when lookup ii <> None -> Printf.printf "  core %s (%s): ERROR %s\n" ii.i_name ii.process.p_name m | _ -> ())
                   | Some c ->
+                      Option.iter (fun _ -> Hashtbl.replace unchecked prog.prog_name (ii.i_name :: Option.value ~default:[] (Hashtbl.find_opt unchecked prog.prog_name))) c.inst.unchecked;
                       let bi = List.nth insts (Option.get (List.find_index (fun (x : Ir.instance) -> x == ii) prog.instances)) in
                       Printf.printf "  core %s (%s): words %d slots %s (old: words %d slots %s)%s%s\n" ii.i_name ii.process.p_name c.inst.a_words
                         (match c.slots with Some k -> string_of_int k | None -> ">8") bi.a_words (match bi.slots_a with Some k -> string_of_int k | None -> ">8")
@@ -543,6 +551,8 @@ let clear_conflict t x = R.clear_conflict t.i x
 
 let isa = lazy (try Rtl.isa_probe () with e -> Error ("probe raised " ^ Printexc.to_string e))
 
+let traces_n = ref 0
+
 let result t =
   match t.rtl with
   | None -> ("SKIP", if t.note = "" then "no RTL" else t.note)
@@ -574,7 +584,9 @@ let result t =
           let want = t.ctrace and got = r.trace in
           (match Sys.getenv_opt "E2E_TRACES" with
           | Some dir ->
-              let f s = Filename.concat dir (Printf.sprintf "%s.%s.%s.trace" t.test t.prog.prog_name s) in
+              (* a test's chips each their own files (two of one program: .1, .2) *)
+              incr traces_n;
+              let f s = Filename.concat dir (Printf.sprintf "%s.%s.%d.%s.trace" t.test t.prog.prog_name !traces_n s) in
               Out_channel.with_open_text (f "interp") (fun oc -> output_string oc (Trace.to_string want));
               Out_channel.with_open_text (f "open") (fun oc -> output_string oc (Trace.to_string t.itrace));
               Out_channel.with_open_text (f "rtl") (fun oc -> output_string oc (Trace.to_string got))
@@ -642,6 +654,7 @@ let () =
         (fun t ->
           let v, d = result t in
           let d = String.map (fun c -> if c = '\n' then ' ' else c) d in
+          let d = match Hashtbl.find_opt unchecked t.prog.prog_name with Some l -> d ^ "; UNCHECKED schedule (core_time failed at every slot count): " ^ String.concat ", " (List.rev l) | None -> d in
           Printf.printf "%-22s %-18s %s %s\n%!" t.test t.prog.prog_name v d;
           (match t.rtl with
           | Some r ->

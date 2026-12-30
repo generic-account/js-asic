@@ -55,7 +55,17 @@ module Lay = Jscompile.Barrel_layout
 module C = Jscompile.Barrel_code
 
 (* the schedule check's view of a port's timing *)
-type pinfo = { p : int; p_top : int; (* cycles a bit at top speed *) sample : int; ours_clock : bool; pause : bool; stretch : int option (* a pause's bound (Window.paused); None: any *); free : bool (* the thread's own clock times it: no obligations *) }
+type pinfo = {
+  p : int;
+  p_top : int; (* cycles a bit at top speed *)
+  sample : int;
+  ours_clock : bool;
+  pause : bool;
+  stretch : int option; (* a pause's bound (Window.paused); None: any *)
+  free : bool; (* the thread's own clock times it: no obligations *)
+  rt : int option * int option; (* phase a / b run-time (Rate, Clock_out): the PCFG's register less this constant (the lowering's); the schedule check takes the phase's low bound from the branches that tested it (core_time: the program requires its range), p_top = cpb * (a + b), sample = a *)
+  cpb : int; (* cells a bit at the fewest *)
+}
 
 type meta =
   | Mnone
@@ -76,7 +86,7 @@ type place = {
   port : pin -> int; (* chip port (Bisa.port_of_pin) *)
   reg_id : string -> int option; (* the old process's IR reg id of a host-visible name *)
   chan_id : string -> int option; (* the old process's IR channel id *)
-  min_period : string -> int option; (* hint: a Clock_in clock pin's shortest period, or a run-time Rate pin's shortest bit (the core does not say) *)
+  min_period : string -> int option; (* hint: a Clock_in clock pin's shortest period (the peer's promise; the core does not say) *)
 }
 
 type env = {
@@ -393,19 +403,21 @@ let bit b c = if c then 1 lsl b else 0
 let edge_bits = function Some Rise -> bit Tp.m_erise true | Some Fall -> bit Tp.m_efall true | Some Both -> bit Tp.m_erise true lor bit Tp.m_efall true | None -> 0
 
 let tinfo_of e k (pn : pin) (c : coder) =
-  (* a run-time a or b: 8 cycles (the core states no bound; the schedule check needs one) *)
-  let cv = function K n -> n | _ -> 8 in
+  (* a run-time phase: unknown here (0); the schedule check learns its
+     low bound at its PCFG ([rt]) or refuses the port's timing. Was: 8
+     cycles (the [cv] default), or a trusted registry hint (W7a: modbus,
+     lin): now the program checks its param's range (Lib.require, the
+     owner's decision A, W5d) *)
+  let cv = function K n -> n | _ -> 0 in
+  let rt adj = function K _ -> None | _ -> Some adj in
   (* a coded line's bit: at least the code's fewest cells a bit (a cell is a + b) *)
   let cpb = if c.code = Linecoder.nrz then 1 else match Linecoder.cells_per_bit c.code with lo, _ -> max 1 lo | exception _ -> 1 in
+  let base = { p = k; p_top = 0; sample = 0; ours_clock = false; pause = false; stretch = None; free = false; rt = (None, None); cpb = 1 } in
   match c.timing with
-  | Rate { a = K a; b = K b } -> { p = k; p_top = cpb * (a + b); sample = a; ours_clock = false; pause = false; stretch = None; free = false }
-  | Rate { a; b } -> (
-      (* a run-time rate: the board's shortest bit for the pin (its
-         registry hint, as a Clock_in's min_period), else a and b of 8 *)
-      match e.pl.min_period pn.p_name with
-      | Some m -> { p = k; p_top = cpb * m; sample = (match a with K n -> n | _ -> m / 2); ours_clock = false; pause = false; stretch = None; free = false }
-      | None -> { p = k; p_top = cpb * (cv a + cv b); sample = cv a; ours_clock = false; pause = false; stretch = None; free = false })
+  | Rate { a; b } -> { base with p_top = cpb * (cv a + cv b); sample = cv a; rt = (rt 0 a, rt 0 b); cpb }
   | Clock_in { clock; _ } ->
+      (* the other side's clock: its shortest period a registry hint (a
+         promise of the peer's, no program can check it) *)
       let mp = match e.pl.min_period clock.p_name with Some m -> m | None -> 10 in
       ignore pn;
       (* a clock pin this transaction drives itself (its own port's items:
@@ -413,11 +425,11 @@ let tinfo_of e k (pn : pin) (c : coder) =
          later Puts, so an item cannot be late for them nor a result
          overrun: the schedule check keeps no timeline for this port *)
       let ours = List.mem clock.p_id e.driven in
-      { p = k; p_top = mp; sample = mp / 2; ours_clock = ours; pause = ours; stretch = None; free = ours }
-  | Clock_out { a; b; stretch; _ } -> { p = k; p_top = cv a + cv b; sample = cv a; ours_clock = true; pause = true; stretch; free = false }
+      { base with p_top = mp; sample = mp / 2; ours_clock = ours; pause = ours; free = ours }
+  | Clock_out { a; b; stretch; od_clock; _ } -> { base with p_top = cv a + cv b; sample = cv a; ours_clock = true; pause = true; stretch; rt = (rt 0 a, rt (if od_clock then 3 else 0) b) }
   (* a stamp port has no items: its results are the pin's edges (outside
      time), so the schedule check keeps no timeline for it *)
-  | Edges _ -> { p = k; p_top = 1; sample = 0; ours_clock = false; pause = false; stretch = None; free = true }
+  | Edges _ -> { base with p_top = 1; free = true }
 
 let need_pin e k m x =
   let m0, x0 = Option.value ~default:(0, []) (List.assoc_opt k e.pneeds) in
@@ -639,9 +651,11 @@ let rec wait e evs dl =
   | Some (Within d, l) when d > chunk ->
       let k = (d + chunk - 1) / chunk in
       let c = (d + k - 1) / k in
+      (* exact: the first chunk takes the remainder (k - 1 chunks of c after it; was k of c, up to k - 1 cycles long) *)
+      let c0 = d - ((k - 1) * c) in
       let top = gensym e "lw" and tl = gensym e "lwt" and again = gensym e "lwa" and go = gensym e "lwgo" in
       emit e (B.Ldi { rd = 1; imm = k });
-      emit e (B.Addt { b = I c; base = 1 });
+      emit e (B.Addt { b = I c0; base = 1 });
       label e top;
       wait1 e evs (Some (`Set, Some tl));
       jump e (fun t -> B.Jmp { target = t }) go;
@@ -1160,7 +1174,114 @@ let share_code ~(hot : string -> bool) (l : ins list) =
   let body = step l in
   body @ List.concat_map (fun (lab, ops) -> (L lab :: ops) @ [ I (B.Ret, Mnone) ]) (List.rev !subs)
 
+(* Identical code (the word budget's first step, with [share]): two
+   labels whose code is the same op for op, their jumps' targets and their
+   fall throughs equivalent, are one (partition refinement, as a DFA's
+   states are minimised: start from the ops' shapes, split by the
+   targets' classes until stable). Each class keeps its first copy; the
+   others become a JMP to it (thread / dead then drop what nothing
+   reaches). Across transactions too (lin_node's two roles' shared
+   blocks). *)
+let merge_blocks (l : ins list) =
+  let a = Array.of_list l in
+  let n = Array.length a in
+  (* segments: from a run of labels to the next label; [seg_of] a label's *)
+  let seg_of = Hashtbl.create 64 and segs = ref [] in
+  let i = ref 0 in
+  while !i < n do
+    match a.(!i) with
+    | L _ ->
+        let labs = ref [] in
+        while !i < n && (match a.(!i) with L _ -> true | _ -> false) do (match a.(!i) with L x -> labs := x :: !labs | _ -> ()); incr i done;
+        let st = !i in
+        while !i < n && (match a.(!i) with L _ -> false | _ -> true) do incr i done;
+        let k = List.length !segs in
+        List.iter (fun x -> Hashtbl.replace seg_of x k) !labs;
+        segs := (List.rev !labs, st, !i) :: !segs
+    | _ -> incr i
+  done;
+  let segs = Array.of_list (List.rev !segs) in
+  let m = Array.length segs in
+  let ops k = let _, st, en = segs.(k) in Array.to_list (Array.sub a st (en - st)) in
+  let falls k =
+    match List.rev (ops k) with
+    | I ((B.Done | B.Fail _ | B.Ret | B.Jmp _ | B.B { cc = Always; _ }), _) :: _ -> false
+    | J (f, _, _) :: _ -> (match f 0 with B.Jmp _ | B.B { cc = Always; _ } -> false | _ -> true)
+    | _ -> true
+  in
+  (* a JMP at a segment's end is its next, as a fall through is (the
+     same code where one copy is laid out before its target) *)
+  let body k = match List.rev (ops k) with J (f, x, _) :: r when (match f 0 with B.Jmp _ -> true | _ -> false) -> (List.rev r, Some x) | _ -> (ops k, None) in
+  let shape k = let b, j = body k in (List.map (function I (o, mt) -> `I (o, mt) | J (f, _, mt) -> `J (f 0, mt) | L _ -> `L) b, j <> None || (falls k && k + 1 < m)) in
+  let cl cls x = match Hashtbl.find_opt seg_of x with Some s -> cls.(s) | None -> -1 - Hashtbl.hash x in
+  let tgts cls k =
+    let b, j = body k in
+    (List.filter_map (function J (_, x, _) -> Some (cl cls x) | _ -> None) b,
+     match j with Some x -> cl cls x | None -> if falls k && k + 1 < m then cls.(k + 1) else -1)
+  in
+  let number keyf =
+    let h = Hashtbl.create 64 in
+    Array.init m (fun k -> let key = keyf k in match Hashtbl.find_opt h key with Some c -> c | None -> let c = Hashtbl.length h in Hashtbl.replace h key c; c)
+  in
+  let entry k = let labs, _, _ = segs.(k) in List.exists (fun x -> String.length x > 3 && String.sub x 0 3 = "tr:") labs in
+  (* an entry keeps its own code (a JMP there would cost its first op) *)
+  let cls = ref (number (fun k -> (shape k, if entry k then k else -1))) in
+  let rec fix () =
+    let c = !cls in
+    let c' = number (fun k -> (c.(k), tgts c k)) in
+    let count x = Array.fold_left (fun s v -> max s (v + 1)) 0 x in
+    cls := c';
+    if count c' <> count c then fix ()
+  in
+  fix ();
+  let rep = Hashtbl.create 64 in
+  Array.iteri (fun k c -> if not (Hashtbl.mem rep c) then Hashtbl.replace rep c k) !cls;
+  let first k = let labs, _, _ = segs.(k) in List.hd labs in
+  let out = ref [] in
+  Array.iteri
+    (fun k (labs, st, en) ->
+      let r = Hashtbl.find rep !cls.(k) in
+      List.iter (fun x -> out := L x :: !out) labs;
+      if r = k || st = en then for j = st to en - 1 do out := a.(j) :: !out done
+      else out := J ((fun t -> B.Jmp { target = t }), first r, Mnone) :: !out)
+    segs;
+  (* what comes before the first label *)
+  let pre = let rec go j acc = if j < n && (match a.(j) with L _ -> false | _ -> true) then go (j + 1) (a.(j) :: acc) else List.rev acc in go 0 [] in
+  pre @ List.rev !out
+
+(* Labels are a transaction's (core.ml: Goto, a Wait's or an On's label
+   names a block of the running transaction; Core_interp looks them up
+   there), the image's code labels one namespace: a block name two
+   transactions define is renamed in each to [tr/name] (the analyses below
+   and the code see one block a name), and a label naming no block of its
+   own transaction is refused. (lin_node: run_schedule's and serve's
+   shared "f:" blocks resolved to serve's copy; the commander ran the
+   responder's response code.) *)
+let scope (pr : process) =
+  let defs = Hashtbl.create 32 in
+  List.iter (fun t -> List.iter (fun (b : block) -> Hashtbl.replace defs b.name (t.tr_name :: (try Hashtbl.find defs b.name with Not_found -> []))) t.blocks) pr.transactions;
+  List.iter (fun t ->
+      let seen = Hashtbl.create 16 in
+      List.iter (fun (b : block) -> if Hashtbl.mem seen b.name then unsup "%s: block %s defined twice" t.tr_name b.name; Hashtbl.replace seen b.name ()) t.blocks)
+    pr.transactions;
+  let twice l = match Hashtbl.find_opt defs l with Some (_ :: _ :: _) -> true | _ -> false in
+  let tr_scope (t : transaction) =
+    let own l = List.exists (fun (b : block) -> b.name = l) t.blocks in
+    let lab l = if not (own l) then unsup "%s: label %s names no block of the transaction" t.tr_name l else if twice l then t.tr_name ^ "/" ^ l else l in
+    let olab = Option.map lab in
+    let rec s = function
+      | Goto l -> Goto (lab l)
+      | If (c, a, b) -> If (c, List.map s a, List.map s b)
+      | Wait (evs, dl) -> Wait (List.map (fun (ev, l) -> (ev, olab l)) evs, Option.map (fun (t, l) -> (t, olab l)) dl)
+      | On hs -> On (List.map (fun (ev, l) -> (ev, lab l)) hs)
+      | x -> x
+    in
+    { t with blocks = List.map (fun (b : block) -> { name = (if twice b.name then t.tr_name ^ "/" ^ b.name else b.name); body = List.map s b.body }) t.blocks }
+  in
+  { pr with transactions = List.map tr_scope pr.transactions }
+
 let lower ?(nregs = 6) ?(packed = fun _ -> None) ?(share = false) (pl : place) (pr : process) =
+  let pr = scope pr in
   (* register allocation: vars (and flags) by weighted use (a block on a
      cycle of one or two blocks, a loop's body, counts 16 times), the most
      used in r2..r7 *)
@@ -1359,7 +1480,7 @@ let lower ?(nregs = 6) ?(packed = fun _ -> None) ?(share = false) (pl : place) (
     | [] -> []
   and skip = function L _ :: _ as l -> l | _ :: rest -> skip rest | [] -> [] in
   let l = peep (dead (thread (peep (List.rev e.out)))) in
-  let l = if share then peep (dead (thread (share_code ~hot:(fun x -> List.mem x !hot_blocks) l))) else l in
+  let l = if share then peep (dead (thread (share_code ~hot:(fun x -> List.mem x !hot_blocks) (peep (dead (thread (merge_blocks l))))))) else l in
   let labels = Hashtbl.create 64 and lab_ids = Hashtbl.create 64 in
   let pc = ref 0 in
   List.iter (function L x -> Hashtbl.replace labels x !pc; if not (Hashtbl.mem lab_ids x) then Hashtbl.replace lab_ids x (Hashtbl.length lab_ids + 1) | _ -> incr pc) l;

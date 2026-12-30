@@ -1,7 +1,8 @@
 (* The core version of each old DSL process (by the old process's name),
    with the compiler hints the core does not carry: a Clock_in clock pin's
-   shortest period, or a pin's shortest bit where its Rate is run-time
-   (the schedule check's top speed). Several old processes share a name
+   shortest period (the peer's promise, which no program can check). A
+   run-time Rate's shortest bit is no hint (W5d): the program requires
+   its range (Lib.require) and the schedule check learns it. Several old processes share a name
    (the benches' small ones: timer, receiver, ...; uart's and dmx512's
    transmitter): an entry is the core version of the one whose host
    names it has (Core_barrel.matches), and [lookup] takes the first that
@@ -63,8 +64,8 @@ let all =
     (* W7a: async serial *)
     ("transmitter", { make = Dmx512.transmitter; min_period = []; assume = [] });
     ("receiver", { make = Dmx512.receiver; min_period = []; assume = [] });
-    ("master", { make = Modbus.master; min_period = [ ("tx", 200); ("de", 200); ("rx", 200) ]; assume = [] (* cycles_of ~min:200 *) });
-    ("lin_node", { make = Lin.node; min_period = [ ("lin_tx", 2500); ("lin_rx", 2500) ]; assume = [] (* 20 kbit/s, 14 % *) }) ]
+    ("master", { make = Modbus.master; min_period = []; assume = [] });
+    ("lin_node", { make = Lin.node; min_period = []; assume = [] }) ]
   @ List.map (fun (n, make, min_period) -> (n, { make; min_period; assume = [] })) (Misc.all @ Misc_paths.all @ Misc_lower.all @ Misc_fuzz.all)
 
 (* an old instance's core version: the first entry of its process's name

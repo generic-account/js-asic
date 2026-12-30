@@ -118,6 +118,86 @@ let () =
   if Sys.getenv_opt "DBG" <> None then
     List.iter (fun pr -> let pg = lower pr in Array.iteri (fun i o -> Printf.printf "  %2d %s\n" i (Js_asic.Bisa.show o)) pg.ops; let _, r = CT.slots pg in print_endline r.why) [ at_from_stamp 44 (); runtime_seg_alone () ]
 
+(* W5c (lin_node): two transactions defining a block of the same name;
+   the image's labels were one namespace, so A's Goto "x" went to B's x
+   (the last). Now [tr/x] each: A's code at its own x drives High, B's
+   Low; a label naming another transaction's block is refused *)
+let same_label () =
+  let o = pin "o" in
+  proc "same_label" [ (o, `Out) ] (fun () ->
+      [ { tr_name = "a"; blocks = [ { name = "a0"; body = [ Config (o, line ()); Goto "x" ] }; { name = "x"; body = [ seg o `High (K 0); End None ] } ] };
+        { tr_name = "b"; blocks = [ { name = "b0"; body = [ Config (o, line ()); Goto "x" ] }; { name = "x"; body = [ seg o `Low (K 0); End None ] } ] } ])
+
+let foreign_label () =
+  let o = pin "o" in
+  proc "foreign" [ (o, `Out) ] (fun () ->
+      [ { tr_name = "a"; blocks = [ { name = "a0"; body = [ Config (o, line ()); Goto "y" ] } ] }; { tr_name = "b"; blocks = [ { name = "y"; body = [ End None ] } ] } ])
+
+(* W5c: identical code in two transactions (each holds every block, as
+   lin_node's roles do) is one copy on the share path (merge_blocks) *)
+let twin () =
+  let o = pin "o" in
+  proc "twin" [ (o, `Out) ] (fun () ->
+      let v = var "v" 16 in
+      let common = List.init 4 (fun k -> { name = Printf.sprintf "c%d" k; body = [ Set (v, Op (Add, R v, K k)); seg o `High (K 3); seg o `Low (K 3); Goto (Printf.sprintf "c%d" ((k + 1) mod 4)) ] }) in
+      [ { tr_name = "a"; blocks = { name = "a0"; body = [ Config (o, line ()); Goto "c0" ] } :: common };
+        { tr_name = "b"; blocks = { name = "b0"; body = [ Config (o, line ()); Goto "c2" ] } :: common } ])
+
+(* W5c: a deadline at a stamp plus a param. The old check took a T it
+   could not follow as 100000 cycles on (and never checked the exact
+   one): passed at 1 slot whatever the param (0 is the WAIT late: the RTL
+   ends it at once, the reference waits a wrap). Now refused; with the
+   program checking its param first (64..29999: the bounds the branches
+   give; 2^15 or more ahead the RTL reaches T at once, Window.at_t) it
+   is checked *)
+let stamp_plus_param ~require () =
+  let o = pin "o" in
+  proc "stamp_param" [ (o, `Out) ] (fun () ->
+      let t = var "t" 16 and d = param "d" 16 in
+      [ { tr_name = "go";
+          blocks =
+            [ { name = "go";
+                body =
+                  [ Config (o, line ()) ] @ (if require then [ If (Op (Ltu, R d, K 64), [ End (Some 1) ], []); If (Op (Geu, R d, K 30000), [ End (Some 1) ], []) ] else [])
+                  @ [ Stamp t; Set (t, Op (Add, R t, R d)); Wait ([], Some (At_t t, None)); seg o `High (K 0); End None ] } ] } ])
+
+(* W5d (10): one port user a pin (Core.Wiring.shared_port): two
+   processes reading one chip pin through its port are refused; a reader
+   through a condition entry beside a port user is not *)
+let rx_user name =
+  let i = pin "i" in
+  proc name [ (i, `In) ] (fun () ->
+      let x = var "x" 8 in
+      [ { tr_name = "go"; blocks = [ { name = "go"; body = [ Config (i, coder ~idle:High (rate (K 4) (K 4))); Put (i, rx_word 8, None); Get (i, x, 8); End None ] } ] } ])
+
+let cond_user name =
+  let i = pin "i" in
+  proc name [ (i, `In) ] (fun () ->
+      let hi = is_high i in
+      [ { tr_name = "go"; blocks = [ { name = "go"; body = [ Wait ([ (Level hi, None) ], None); End None ] } ] } ])
+
+let wiring () =
+  let at _ = Some 0 in
+  (match Wiring.shared_port [ ("a", rx_user "a", at); ("b", rx_user "b", at) ] with
+  | Some (_, [ "a"; "b" ]) -> print_endline "ok   two port users of a pin refused"
+  | _ -> incr fails; print_endline "FAIL two port users of a pin not refused");
+  match Wiring.shared_port [ ("a", rx_user "a", at); ("b", cond_user "b", at) ] with
+  | None -> print_endline "ok   a port user and a cond reader of a pin taken"
+  | Some _ -> incr fails; print_endline "FAIL a cond reader counted as a port user"
+
+(* W5d (11): a chunked Within is exact: the first ADDT takes the
+   remainder, k - 1 chunks of c after it (was k of c: Within 846000 was
+   29 x 29173 = 846017) *)
+let within_chunks d =
+  let o = pin "o" in
+  let pr = proc "within" [ (o, `Out) ] (fun () -> [ { tr_name = "go"; blocks = [ { name = "go"; body = [ Config (o, line ()); Wait ([], Some (Within d, None)); seg o `High (K 0); End None ] } ] } ]) in
+  let pg = lower pr in
+  let first = ref 0 and rest = ref 0 and k = ref 0 in
+  Array.iter (function Js_asic.Bisa.Addt { b = I c; base = 1 } -> first := c | Js_asic.Bisa.Addt { b = I c; base = 0 } -> rest := c | Js_asic.Bisa.Ldi { rd = 1; imm } -> k := imm | _ -> ()) pg.ops;
+  let total = !first + ((!k - 1) * !rest) in
+  if total = d then Printf.printf "ok   Within %d: %d + %d x %d\n" d !first (!k - 1) !rest
+  else (incr fails; Printf.printf "FAIL Within %d chunked to %d\n" d total)
+
 let count f (pg : CL.program) = Array.fold_left (fun n o -> if f o then n + 1 else n) 0 pg.ops
 
 let () =
@@ -145,4 +225,21 @@ let () =
   (let pg = lower (three_temps ()) in
    let st = count (function Js_asic.Bisa.St _ -> true | _ -> false) pg in
    if st >= 1 then Printf.printf "ok   3 temps: lowered with a spill (%d ST)\n" st else (incr fails; print_endline "FAIL 3 temps: no spill"));
+  (let pg = lower (same_label ()) in
+   let has l = List.mem_assoc l pg.labels in
+   let code l = let a = List.assoc l pg.labels in List.init 2 (fun i -> Js_asic.Bisa.show pg.ops.(a + i)) in
+   if has "a/x" && has "b/x" && code "a/x" <> code "b/x" then print_endline "ok   a block name in two transactions: one each (a/x, b/x)"
+   else (incr fails; print_endline "FAIL a block name in two transactions"));
+  (match lower (foreign_label ()) with
+  | exception CL.Unsupported m -> Printf.printf "ok   a label of another transaction refused: %s\n" m
+  | _ -> incr fails; print_endline "FAIL a label of another transaction lowered");
+  (let n = Array.length (lower (twin ())).ops and m = Array.length (CL.lower ~share:true (place (twin ())) (twin ())).ops in
+   if m < n - 8 then Printf.printf "ok   identical blocks in two transactions: %d words, shared %d\n" n m
+   else (incr fails; Printf.printf "FAIL identical blocks: %d words, shared %d\n" n m));
+  expect "deadline at stamp + param (unbounded): refused" (slots (stamp_plus_param ~require:false ())) None;
+  Printf.printf "     (%s)\n" (snd (CT.slots (lower (stamp_plus_param ~require:false ())))).why;
+  expect "deadline at stamp + param (the program requires 64..29999: inside Window.at_t)" (slots (stamp_plus_param ~require:true ())) (Some 1);
+  wiring ();
+  within_chunks 846000;
+  within_chunks 60001;
   if !fails > 0 then (Printf.printf "%d failed\n" !fails; exit 1)

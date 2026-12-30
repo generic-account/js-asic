@@ -66,7 +66,8 @@
    - Get: takes the result in the first cycle it is there (Window.take's
      start; CORE_TAKE=late: Window.take's end);
    - Wait's deadline: Within d fires at now + d (Window.within's lower
-     end), At_t r at the first cycle >= now that is r mod 2^16; events
+     end), At_t r at Window.at_t (r mod 2^16 within [now, now + 2^15), else
+     at once: the RTL's signed compare); events
      win over the deadline in the same cycle;
    - On: before each statement (and each retry of a blocked one), the
      first armed event that holds disarms and jumps;
@@ -611,7 +612,11 @@ module Concrete = struct
         match dl with
         | None -> false
         | Some (`Within d) -> now >= fst (Core.Window.within ~now:from d)
-        | Some (`At r) -> now >= from + ((I.to_int r - from) land 0xFFFF)
+        | Some (`At r) ->
+            let r = I.to_int r in
+            if now = from && not (Core.Window.at_t_ok ~now:from r) then
+              Printf.eprintf "Core_interp: cycle %d: an At_t deadline %d outside [now, now + 2^15) (Window.at_t): reached at once\n%!" from r;
+            now >= Core.Window.at_t ~now:from r
       in
       if due then Go `Deadline else Blocked (Wait_from from)
 
@@ -697,11 +702,12 @@ let create ?jitter ~(lookup : Ir.instance -> Core.process option) (prog : Ir.pro
         { cx; pr; th = T.thread pr })
       prog.instances
   in
-  (* one driver a pin (Core.Wiring): refused, else the pin shows its driver *)
+  (* one driver a pin, one port user a pin (Core.Wiring); a pin shows its driver *)
   let placed = List.map (fun i -> (i.cx.name, i.pr, fun (p : Core.pin) -> Option.map (fun pt -> pt.phys) (List.find_opt (fun pt -> pt.pin.p_id = p.p_id) i.cx.ports))) insts in
-  (match Core.Wiring.shared_drive placed with
-  | Some (k, names) -> unsupported "pin %s driven by %s (one driver a pin: tie two pins on the board)" (Trace.pin_name k) (String.concat " and " names)
-  | None -> ());
+  (match (Core.Wiring.shared_drive placed, Core.Wiring.shared_port placed) with
+  | Some (k, names), _ -> unsupported "pin %s driven by %s (one driver a pin: tie two pins on the board)" (Trace.pin_name k) (String.concat " and " names)
+  | None, Some (k, names) -> unsupported "pin %s a port of %s (one port user a pin: a chip pin is one port; tie two pins on the board)" (Trace.pin_name k) (String.concat " and " names)
+  | None, None -> ());
   let driver = Array.init pins (Core.Wiring.driver placed) in
   { prog; insts; io; agree = Hashtbl.create 4; outs = None; driver }
 
