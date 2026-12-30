@@ -19,6 +19,11 @@
      cent <k> <entry>                    core cond k is local entry <entry>
                                          (pseudo-port 24 + entry; its fields
                                          Cond_spec.of_mode of the cond)
+     cond <entry> <a> <b> <lut> <mode> <thr> <ts>
+                                         local entry <entry> as the image
+                                         loads it (Barrel_layout.cond):
+                                         sources p<port> e<entry> f<flag> z,
+                                         mode 0 plain, 1 held, 3 count-to
      flag <reg> <k>                      soft flag k mirrors the Flag reg
      poly <index> <width> <poly>         CRC table entries
      table <table> c|p <offset>          a table: constant region (from
@@ -60,6 +65,11 @@ let write ~dir ~board ~(instance : string) ~(process : string) ?slots (pg : L.pr
       List.iter (fun (n, k) -> p "pin %s %d\n" n k) pg.pins;
       List.iter (fun (n, k) -> p "chan %s %d\n" n k) pg.chan_ix;
       List.iter (fun (k, j) -> p "cent %d %d\n" k j) pg.cents;
+      let csrc = function Jscompile.Barrel_layout.Cpin k -> Printf.sprintf "p%d" k | Cent j -> Printf.sprintf "e%d" j | Cflag j -> Printf.sprintf "f%d" j | Czero -> "z" in
+      List.iteri
+        (fun j (c : Jscompile.Barrel_layout.cond) ->
+          p "cond %d %s %s %d %d %d %d\n" j (csrc c.a) (csrc c.b) c.lut (if c.held then 1 else if c.count_to then 3 else 0) c.thr c.ts)
+        pg.result.layout.conds;
       List.iter (fun (n, j) -> p "flag %s %d\n" n j) pg.flag_ix;
       List.iteri (fun i (w, q) -> p "poly %d %d %d\n" i w q) pg.result.polys;
       List.iter (fun (n, t) -> match t with `Const o -> p "table %s c %d\n" n o | `Page o -> p "table %s p %d\n" n o) pg.table_at;

@@ -119,6 +119,7 @@ module type D = sig
   (* the leaves *)
   val pin : ctx -> Core.pin -> V.t (* 1 bit: the level as a port reads it *)
   val event : ctx -> Core.event -> V.t (* 1 bit: the event's level now *)
+  val armed : ctx -> Core.event -> V.t (* the same, as an armed On tests it before a statement *)
 
   (* the statements outside the thread; [b]: the state the statement
      blocked with last cycle (None: its first try); [ev] evaluates an
@@ -270,7 +271,7 @@ module Make (D : D) = struct
     let rec go () =
       incr n;
       if !n > max_steps then raise (Timing_violation (Printf.sprintf "%s: %d statements in a cycle (a loop with no blocking statement)" (D.where cx) max_steps));
-      match List.find_opt (fun (e, _) -> holds cx e) th.armed with
+      match List.find_opt (fun (e, _) -> D.decide cx (D.armed cx e)) th.armed with
       | Some ((_, l) as a) ->
           (* On: the entry disarms, the running statement is cut off *)
           th.armed <- List.filter (fun x -> x != a) th.armed;
@@ -554,6 +555,7 @@ module Concrete = struct
   let show v = Printf.sprintf "%x" (I.to_int v)
   let pin cx p = b1 (pin_s cx.io (find_port cx p).phys)
   let event cx e = b1 (event_level cx e)
+  let armed = event
 
   let config cx _ p c ~ev =
     let pt = find_port cx p in
