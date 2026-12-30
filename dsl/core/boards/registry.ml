@@ -19,6 +19,7 @@ let all =
     ("table_sender", { make = Coded.table_sender; min_period = [] });
     ("strip", { make = Pulses.strip; min_period = [] });
     ("esc_driver", { make = Pulses.esc_driver; min_period = [] });
+    ("can_node", { make = Can.can_node; min_period = [] });
     ("ir_tx", { make = Ir.ir_tx; min_period = [] });
     ("ir_rx", { make = Ir.ir_rx; min_period = [] }) ]
 
