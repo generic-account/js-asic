@@ -9,6 +9,9 @@ let all =
     ("spi_target", { make = Spi.target; min_period = [ ("sck", 10) ] });
     ("spi_controller", { make = Spi.controller; min_period = [] });
     ("ctl20", { make = Spi.ctl20; min_period = [] });
+    ("jtag_host", { make = Jtag.host; min_period = [] });
+    ("mdio_controller", { make = Mdio.controller; min_period = [] });
+    ("swd_host", { make = Swd.host; min_period = [] });
     ("mode1_target", { make = Spi.mode1_target; min_period = [ ("sck", 12) ] });
     ("mode1_controller", { make = Spi.mode1_controller; min_period = [] });
     ("clocked_reader", { make = Spi.clocked_reader; min_period = [] });
