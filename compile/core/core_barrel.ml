@@ -54,6 +54,7 @@ let compile ?min_period ?packed ?share ~board (ii : Ir.instance) (pr : Co.proces
       | exception Core_lower.Unsupported m -> { inst = { base with error = Some ("core: " ^ m) }; prog = None; slots = None; why = "" }
       | pg ->
           let slots, r = Core_time.slots pg in
+          let most = if Jscompile.Barrel_image.max_slots >= 8 then 8 else 4 in
           let n = Array.length pg.ops in
           {
             inst =
@@ -61,8 +62,10 @@ let compile ?min_period ?packed ?share ~board (ii : Ir.instance) (pr : Co.proces
                 lowered = Some pg.result;
                 a_words = n;
                 slots_a = slots;
-                (* past 8 at the check: the image runs it at 8, late (a gap) *)
-                alone_a = (match slots with None -> Some 8 | s -> s);
+                (* past the most at the check: the image runs it at the
+                   package's most evenly spaced count (8; 4 on a 1P
+                   package, which keeps an entry empty), late (a gap) *)
+                alone_a = (match slots with None -> Some most | s -> s);
                 roundtrip = Jscompile.Barrel.roundtrip_a pg.ops };
             prog = Some pg;
             slots;

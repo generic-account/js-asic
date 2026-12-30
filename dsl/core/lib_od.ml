@@ -48,21 +48,36 @@ let read_lat = 3
    A read high long after t (a node held it low: stretched, or an
    inhibit) is the stamp. Then [after]. The first high is the clock read
    high from the start (the pads' synchronisers' reset level is high:
-   read only after 3 cycles). [release] the data port: released with the
+   read only after 3 cycles: a delay, not an exact time), the next ones
+   from our low read low, then high (the release taken first: room
+   for it, at the low's end for the schedule check) (no exact At_t: a thread later than
+   it waits on, the schedule check's miss). [release] the data port: released with the
    last rise (else as the port ends its word, [hold] after the rise is
    read). Blocks named [pre]... *)
+let guard = 8
+
 let cycles ?release c ~pre after =
   let l s = pre ^ s in
   let deadline = Option.map (fun (d, lb) -> (Within d, Some lb)) c.stretch in
-  let high_from_t = [ Wait ([], Some (At_t c.sv, None)); Wait ([ (Level c.hi_e, None) ], deadline); Stamp c.sv; If (Op (Geu, Op (Sub, R c.sv, R c.t), K 8), [ Set (c.t, R c.sv) ], []) ] in
-  [ { name = l "go"; body = [ Stamp c.t; Set (c.t, Op (Add, R c.t, K 1)); Set (c.sv, Op (Add, R c.t, K (read_lat - 1))) ] @ high_from_t };
+  (* read high 8 or more cycles after t (mod 2^16: sv - t in [8, 2^15); a
+     read before t, a thread's wait the check takes as at once, is none) *)
+  let late = Op (Ltu, Op (Sub, R c.sv, Op (Add, R c.t, K 8)), K 0x7FF8) in
+  let high_from before = before @ [ Wait ([ (Level c.hi_e, None) ], deadline); Stamp c.sv; If (late, [ Set (c.t, R c.sv) ], []) ] in
+  [ { name = l "go"; body = [ Stamp c.t; Set (c.t, Op (Add, R c.t, K 1)) ] @ high_from [ delay read_lat ] };
     { name = l "high";
       body =
-        [ Set (c.t, Op (Add, R c.t, K c.high)) ]
-        @ low_pulse ~at:c.t c.clock (K c.low)
-        @ [ Wait ([ (Level c.lo_e, Some (l "early")) ], Some (At_t c.t, None)); Set (c.t, Op (Add, R c.t, K (c.low + read_lat))); Goto (l "next") ] };
+        (* the release queued after the Wait: a Put behind the low waits
+           for it to start, past the Wait's exact time. The watch for an
+           early pull ends [guard] cycles before our fall: a thread's
+           Wait ends in its own slot, where our fall read low may already
+           hold (a pull inside the guard: our fall is the cycle's) *)
+        (match low_pulse ~at:c.t c.clock (K c.low) with
+        | [ low; release ] ->
+            [ Set (c.t, Op (Add, R c.t, K c.high)); low; Set (c.sv, Op (Sub, R c.t, K guard)); Wait ([ (Level c.lo_e, Some (l "early")) ], Some (At_t c.sv, None)); release;
+              Set (c.t, Op (Add, R c.t, K (c.low + read_lat))); Goto (l "next") ]
+        | _ -> assert false) };
     { name = l "early"; body = (Abort (`Port c.clock) :: Stamp c.t :: low_pulse c.clock (K (c.low - 2))) @ [ Set (c.t, Op (Add, R c.t, K (c.low + 1 + read_lat))) ] };
-    { name = l "next"; body = [ Set (c.n, Op (Sub, R c.n, K 1)); If (Op (Eq, R c.n, K 0), [ Goto (l "end") ], []); Set (c.sv, R c.t) ] @ high_from_t @ [ Goto (l "high") ] };
+    { name = l "next"; body = [ Set (c.n, Op (Sub, R c.n, K 1)); If (Op (Eq, R c.n, K 0), [ Goto (l "end") ], []) ] @ high_from [ Wait ([ (Taken c.clock, None) ], None); Wait ([ (Level c.lo_e, None) ], None) ] @ [ Goto (l "high") ] };
     { name = l "end";
       body = (match release with Some d -> [ Set (c.sv, Op (Sub, R c.t, K 1)); Wait ([], Some (At_t c.sv, None)); Abort (`Port d) ] | None -> []) @ after } ]
 
@@ -76,22 +91,3 @@ let clocked_send c ~data ~msb ~pre items after =
   match cycles c ~pre after with
   | go :: rest -> { go with body = [ Config (c.clock, seg_coder ()); Config (data, data_coder ~msb c) ] @ puts @ [ Set (c.n, K bits) ] @ go.body } :: rest
   | [] -> assert false
-
-(* the same where the line is too fast for a thread to watch each cycle
-   (a phase of tens of cycles): the clock's segments queued back to back
-   (low [low], released [high + read_lat]: the high phase from the
-   release read high, as [cycles]), from the clock read high (an inhibit
-   before the frame holds it; one during the frame is not seen); the
-   first high phase from idle (the start window: the clock read high in
-   the Wait's cycle, the pad 3 cycles after it) *)
-let burst_send c ~data ~msb items =
-  let puts = send ~last:true ~msb data items in
-  if List.length puts > 2 then invalid_arg "Lib_od.burst_send: a frame over 2 words";
-  let bits = List.fold_left (fun s i -> s + width i) 0 items in
-  [ Config (c.clock, seg_coder ()); Config (data, data_coder ~msb c) ]
-  @ puts
-  @ [ delay read_lat; Wait ([ (Level c.hi_e, None) ], None) ]
-  @ List.concat
-      (List.init bits (fun k ->
-           [ Put (c.clock, Seg { level = `Released; len = K (if k = 0 then c.high - read_lat else c.high + read_lat) }, None); Put (c.clock, Seg { level = `Low; len = K c.low }, None) ]))
-  @ [ Put (c.clock, Seg { level = `Released; len = K 0 }, None) ]

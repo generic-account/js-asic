@@ -48,6 +48,20 @@ let wait_from_stamp m () =
       let t = var "t" 16 in
       [ { tr_name = "go"; blocks = [ { name = "go"; body = [ Config (o, line ()); Stamp t; Set (t, Op (Add, R t, K m)); Wait ([], Some (At_t t, None)); seg o `High (K 0); End None ] } ] } ])
 
+(* W7b: a clock we drive (Clock_out) pauses when the next word comes
+   after the last one ended: the old check took any pause; with a stretch
+   the pause must stay in Window.paused. Two 4-bit words (16 cycles, a
+   bit 4) with 40 Sets between: even at 8 slots the second comes some 25
+   cycles after the first ends, at 1 slot some 300 *)
+let clock_pause stretch () =
+  let d = pin "d" and ck = pin "ck" in
+  proc "co_pause" [ (d, `Out); (ck, `Out) ] (fun () ->
+      let v = var "v" 16 in
+      let co = coder ~idle:Low (Clock_out { clock = ck; a = K 2; b = K 2; cpol = false; cpha = false; od_clock = false; stretch }) in
+      [ { tr_name = "go";
+          blocks =
+            [ { name = "go"; body = [ Config (d, co); Put (d, tx_word (K 5) 4, None) ] @ List.init 40 (fun k -> Set (v, Op (Add, R v, K k))) @ [ Put (d, tx_word ~last:true (R v) 4, None); End None ] } ] } ])
+
 (* 1: a run-time Seg length: the old check took it as 1 cycle. Port a
    sends a 16-bit word (320 cycles) the next one continues; port b's
    segment of x cycles (1..4095) and two of 20: the third Put waits
@@ -113,6 +127,9 @@ let () =
   expect "wait At_t: stamp + 2" (slots (wait_from_stamp 2 ())) None;
   expect "wait At_t: stamp + 23 (1 slot needs 24)" (slots (wait_from_stamp 23 ())) (Some 2);
   expect "wait At_t: stamp + 24" (slots (wait_from_stamp 24 ())) (Some 1);
+  expect "clock out, stretch any" (slots (clock_pause None ())) (Some 1);
+  expect "clock out, stretch 8" (slots (clock_pause (Some 8) ())) None;
+  expect "clock out, stretch 400" (slots (clock_pause (Some 400) ())) (Some 1);
   expect "run-time seg vs a stream" (slots (runtime_seg ())) None;
   Printf.printf "     (%s)\n" (snd (CT.slots (lower (runtime_seg ())))).why;
   (* the old rule (the length as its low end, 1 cycle): 1 slot *)

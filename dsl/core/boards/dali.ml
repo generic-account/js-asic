@@ -5,13 +5,15 @@
    high at rest) / dali_rx, transaction control, fail Bus_power_down 0;
    monitor: FIFOs heard / heard_sizes, pin dali_rx, transaction listen.
 
-   The line: bi-phase (Linecoder.manchester: 1 = low then high, two cells
-   a bit), Te = 25000 cycles a cell, MSB first, read half way through
-   each cell. dali_tx's port reads dali_rx back (read_from) for the
-   monitored forward frame (check Mon: a difference is flag mis);
-   dali_rx's ports read frames from a fall (start_on Fall, resync Fall:
-   every Manchester fall in the bit's middle or at its edge re-times the
-   cell; the rsy rule).
+   The line: bi-phase (1 = low then high, two cells a bit), Te a cell,
+   MSB first. No line coder: the ports move NRZ cells at the cell rate
+   (read half way through each), and the bi-phase is a table (nibble ->
+   8 cells) on the way out and the even cells on the way in, so the board
+   needs no coder (runs at package C). dali_tx's port reads dali_rx back
+   (read_from) for the monitored forward frame (check Mon: a difference
+   is flag mis). A received frame: the thread waits for the start fall,
+   then puts the cell words (no start_on: each queued word would re-arm
+   on the next edge; no resync, so drift tolerance is the half cell).
 
    Library idioms (board-local; candidates for lib_od):
    - quiet: one entry "no edge for t cycles" (the LUT a = a', held), the

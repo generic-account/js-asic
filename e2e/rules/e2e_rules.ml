@@ -66,14 +66,37 @@ let bit_times (prog : Ir.program) =
       List.iter (fun p -> Option.iter (fun i -> add i bit) (pin_of p)) (pins_of l.tx @ pins_of l.rx @ clk));
   tbl
 
+(* the pins a core process aborts a port on ([Abort (`Port p)]), by name *)
+let core_aborted (pr : Jscore.Core.process) =
+  let open Jscore.Core in
+  let acc = ref [] in
+  let rec stmt = function
+    | Abort (`Port p) -> if not (List.mem p.p_name !acc) then acc := p.p_name :: !acc
+    | If (_, a, b) -> List.iter stmt a; List.iter stmt b
+    | _ -> ()
+  in
+  List.iter (fun t -> List.iter (fun b -> List.iter stmt b.body) t.blocks) pr.transactions;
+  !acc
+
 (* the harness's slack per pin: edge = max 2 (bit / 8), gap = 3 bits,
-   start = max 64 gap *)
-let tolerances (prog : Ir.program) =
+   start = max 64 gap; on a pin a core process (the reference: [lookup])
+   aborts, edge at least Core.Window.abort_slack (an Abort's edge lands in
+   Window.abort) *)
+let tolerances ?(lookup = fun _ -> None) (prog : Ir.program) =
   let bt = bit_times prog in
+  let aborted = Hashtbl.create 8 in
+  List.iter
+    (fun (inst : Ir.instance) ->
+      match lookup inst with
+      | None -> ()
+      | Some pr -> List.iter (fun n -> List.iter (fun ((p : Ir.pin), ph) -> if p.pin_name = n then Hashtbl.replace aborted (phys ph) ()) inst.pins) (core_aborted pr))
+    prog.instances;
+  let ab pin (t : Trace.tol) = if Hashtbl.mem aborted pin then { t with edge = max t.edge Jscore.Core.Window.abort_slack } else t in
   fun pin ->
-    match Hashtbl.find_opt bt pin with
-    | Some b when b > 0 -> { Trace.edge = max 2 (b / 8); gap = 3 * b; start = max 64 (3 * b) }
-    | _ -> Trace.default_tol
+    ab pin
+      (match Hashtbl.find_opt bt pin with
+      | Some b when b > 0 -> { Trace.edge = max 2 (b / 8); gap = 3 * b; start = max 64 (3 * b) }
+      | _ -> Trace.default_tol)
 
 (* ---- the clocks the chip drives ---- *)
 
