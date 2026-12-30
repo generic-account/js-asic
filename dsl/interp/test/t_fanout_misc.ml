@@ -427,9 +427,10 @@ let onewire_match () =
   check_eq "A's log" (String.concat ", ") [ "rom 55"; "matched"; "func BE" ] (List.rev a.log);
   check_eq "B's log" (String.concat ", ") [ "rom 55"; "not me" ] (List.rev b.log);
   let lows = pulses_of ~high:false (edges bn "dq") in
-  (* drive low; hold 480 us; drive released: the release lands at the next
-     hold's S, a cycle after the hold's E: 480 us + 1 cycle *)
-  check_eq "reset: low 480 us (+1 cycle)" show_int 28801 (let f, r = List.hd lows in r - f);
+  (* the core: the reset's low segments, 480 us exactly; the old model:
+     drive low; hold 480 us; drive released: the release lands at the
+     next hold's S, a cycle after the hold's E: 480 us + 1 cycle *)
+  check_either "reset: low 480 us" show_int ~core:28800 ~old:28801 (let f, r = List.hd lows in r - f);
   (* the master's slots after the presence pulse: 55 LSB first = 1 0 1 0 1 0 1 0 *)
   let slots = List.filteri (fun i _ -> i >= 2 && i < 10) lows in
   check_eq "ROM command slots: low 6 / 60 us" show_ints [ 360; 3600; 360; 3600; 360; 3600; 360; 3600 ] (List.map (fun (f, r) -> r - f) slots);
@@ -469,7 +470,9 @@ let onewire_pullup () =
   let last_fall = match List.rev (edges bn "dq") with (_, true) :: (t, false) :: _ -> t | _ -> -1 in
   (match edges bn "spu" with
   | [ (on, true); (off, false) ] ->
-      check_eq "spu on 2 cycles after the last slot's end (DS18B20: within 10 us)" show_int (last_fall + 4202) on;
+      (* the core: spu put at the last slot's end as the port drains
+         (once dq reads high), 3 cycles after it *)
+      check_either "spu on 2..3 cycles after the last slot's end (DS18B20: within 10 us)" show_int ~core:(last_fall + 4203) ~old:(last_fall + 4202) on;
       check_eq "spu for 6000 cycles and 3 of steps" show_int 6003 (off - on)
   | l -> check_eq "spu edges" show_edges [] l);
   let bn, c = ow_bench [] in
