@@ -448,7 +448,7 @@ let can_fd_arbitration () =
    pins and host names), and runs only where the core is the reference
    (Dut.core_ref). *)
 let brs_bench () =
-  let ren (p : Protodsl.Ir.program) = { p with instances = List.map (fun (ii : Protodsl.Ir.instance) -> { ii with process = { ii.process with p_name = "can_fd_brs_node" } }) p.instances } in
+  let ren (p : Protodsl.Ir.program) = { p with prog_name = "can_fd_brs_board"; instances = List.map (fun (ii : Protodsl.Ir.instance) -> { ii with process = { ii.process with p_name = "can_fd_brs_node" } }) p.instances } in
   let a = ren (Proto.ir Can_fd.can_fd_board) and b = ren (Proto.ir Can_fd.can_fd_board) in
   let bn = bench [ a; b ] [ ("bus", [ (0, uo 0); (0, ui 0); (1, uo 0); (1, ui 0) ]) ] in
   (bn, chip bn 0, chip bn 1)

@@ -88,6 +88,11 @@ module Cref = struct
   let cycle = function Old r -> R.cycle r | Core c -> C.cycle c
   let outputs = function Old r -> R.outputs r | Core c -> C.outputs c
   let step = function Old r -> R.step r | Core c -> C.step c
+  let level = function Old r -> R.level r | Core c -> C.level c
+  let fifo_flags = function Old r -> R.fifo_flags r | Core c -> C.fifo_flags c
+  let clear_fifo_flags = function Old r -> R.clear_fifo_flags r | Core c -> C.clear_fifo_flags c
+  let conflict = function Old r -> R.conflict r | Core c -> C.conflict c
+  let clear_conflict = function Old r -> R.clear_conflict r | Core c -> C.clear_conflict c
 end
 
 (* r5-w8b: closed-loop peers. A model of the other side of a clock the
@@ -152,7 +157,7 @@ let world_step w (outs : out array) levels =
   lv
 
 type t = {
-  i : R.t;
+  i : Cref.t; (* the bench's own (open-loop) interpreter: the old one, or the core for a core-only board (Registry.core_only) *)
   mutable rtl : Rtl.t option;
   prog : Ir.program;
   test : string;
@@ -397,7 +402,9 @@ let on_cycle t n levels =
 (* [~jitter] is the interpreter's (the RTL and the closed-loop reference
    have their own costs) *)
 let create ?jitter (prog : Ir.program) =
-  let i = R.create ?jitter prog in
+  (* r5 W3d: a core-only board (no old version) has the core on the bench too *)
+  let core_only = List.exists (fun (ii : Ir.instance) -> List.mem ii.process.p_name Jscore_boards.Registry.core_only) prog.instances in
+  let i = if core_only then Cref.create prog else Cref.Old (R.create ?jitter prog) in
   let itrace = Trace.create () in
   let ctrace = Trace.create () in
   (* the image first: its core instances' take lags are the reference's *)
@@ -423,8 +430,8 @@ let create ?jitter (prog : Ir.program) =
   chips := t :: !chips;
   t
 
-let cycle t = R.cycle t.i
-let outputs t = R.outputs t.i
+let cycle t = Cref.cycle t.i
+let outputs t = Cref.outputs t.i
 
 (* r5-w8b: [nets] (each a name and the chip's pins on it) closed in the
    chip's worlds (once: a later call keeps the first's) *)
@@ -476,11 +483,11 @@ let on_rtl t f =
   | None -> ()
   | Some r -> ( try f r with e -> t.note <- "RTL host: " ^ Printexc.to_string e; t.rtl <- None)
 
-let host t op inst name value = Trace.add t.itrace (Host { t = R.cycle t.i; op; inst; name; value })
+let host t op inst name value = Trace.add t.itrace (Host { t = Cref.cycle t.i; op; inst; name; value })
 
 let step t (levels : bool array) =
-  let n = R.cycle t.i in
-  let outs = R.outputs t.i in
+  let n = Cref.cycle t.i in
+  let outs = Cref.outputs t.i in
   (* the interpreter's pins (the host SPI pins are not the program's) *)
   Trace.sample t.irec n (Array.map (fun (o : out) -> (o.enable && o.value, o.enable)) outs);
   if not t.limit_hit then
@@ -493,29 +500,29 @@ let step t (levels : bool array) =
         else (
           r.levels <- Array.copy levels;
           ignore (Rtl.cycle r)));
-  R.step t.i levels
+  Cref.step t.i levels
 
 let start t inst name =
-  R.start t.i inst name;
+  Cref.start t.i inst name;
   mirror t (fun r -> R.start r inst name);
   host t "start" inst name "-";
   on_rtl t (fun r -> Rtl.start r inst name)
 
 let stop t inst =
-  R.stop t.i inst;
+  Cref.stop t.i inst;
   mirror t (fun r -> R.stop r inst);
   t.stopped <- inst :: t.stopped;
   host t "stop" inst "-" "-";
   on_rtl t (fun r -> Rtl.stop r inst)
 
 (* time-dependent: only the final status is compared (at exit) *)
-let status t inst = R.status t.i inst
+let status t inst = Cref.status t.i inst
 
 (* r5-w7c: a value wider than an int goes as its 16-bit words (Core.Host) *)
 let words16 v = List.init ((B.width v + 15) / 16) (fun k -> B.to_int (B.select v (min (B.width v - 1) ((16 * k) + 15)) (16 * k)))
 
 let write t inst name v =
-  R.write t.i inst name v;
+  Cref.write t.i inst name v;
   mirror t (fun r -> R.write r inst name v);
   Hashtbl.replace t.widths (inst, name) (B.width v);
   host t "write" inst name (hex v);
@@ -523,10 +530,10 @@ let write t inst name v =
 
 (* lx-data: a read after the reference's transaction ended waits for the
    RTL's to end too (Rtl.wait_done) *)
-let after_done t inst r = match R.status t.i inst with Done | Failed _ -> Rtl.wait_done r inst | _ -> ()
+let after_done t inst r = match Cref.status t.i inst with Done | Failed _ -> Rtl.wait_done r inst | _ -> ()
 
 let read t inst name =
-  let v = R.read t.i inst name in
+  let v = Cref.read t.i inst name in
   host t "read" inst name (hex v);
   on_rtl t (fun r -> after_done t inst r; Rtl.read r inst name);
   v
@@ -534,7 +541,7 @@ let read t inst name =
 (* lx-data: array elements: each is a host reg [name[i]] of the image
    (barrel_image.ml), written and read as a reg is *)
 let write_elt t inst name i v =
-  R.write_elt t.i inst name i v;
+  Cref.write_elt t.i inst name i v;
   mirror t (fun r -> R.write_elt r inst name i v);
   let n = Printf.sprintf "%s[%d]" name i in
   Hashtbl.replace t.widths (inst, n) (B.width v);
@@ -542,7 +549,7 @@ let write_elt t inst name i v =
   on_rtl t (fun r -> Rtl.write r inst n (B.to_int v))
 
 let read_elt t inst name i =
-  let v = R.read_elt t.i inst name i in
+  let v = Cref.read_elt t.i inst name i in
   let n = Printf.sprintf "%s[%d]" name i in
   host t "read" inst n (hex v);
   on_rtl t (fun r -> after_done t inst r; Rtl.read r inst n);
@@ -550,7 +557,7 @@ let read_elt t inst name i =
 (* /lx-data *)
 
 let push t inst name v =
-  let ok = R.push t.i inst name v in
+  let ok = Cref.push t.i inst name v in
   mirror t (fun r -> R.push r inst name v);
   Hashtbl.replace t.widths (inst, name) (B.width v);
   match driver t inst name with
@@ -565,21 +572,21 @@ let push t inst name v =
   ok
 
 let pop t inst name =
-  let v = R.pop t.i inst name in
+  let v = Cref.pop t.i inst name in
   mirror t (fun r -> R.pop r inst name);
   (match v with
   | Some x ->
       host t "pop" inst name (hex x);
-      let until = R.cycle t.i + pop_slack t.prog in
+      let until = Cref.cycle t.i + pop_slack t.prog in
       on_rtl t (fun r -> Rtl.pop r ~until inst name)
   | None -> ());
   v
 
-let level t inst name = R.level t.i inst name
-let fifo_flags t inst name = R.fifo_flags t.i inst name
-let clear_fifo_flags t inst name = R.clear_fifo_flags t.i inst name; mirror t (fun r -> R.clear_fifo_flags r inst name)
-let conflict t x = R.conflict t.i x
-let clear_conflict t x = R.clear_conflict t.i x
+let level t inst name = Cref.level t.i inst name
+let fifo_flags t inst name = Cref.fifo_flags t.i inst name
+let clear_fifo_flags t inst name = Cref.clear_fifo_flags t.i inst name; mirror t (fun r -> R.clear_fifo_flags r inst name)
+let conflict t x = Cref.conflict t.i x
+let clear_conflict t x = Cref.clear_conflict t.i x
 
 (* ---------------- At exit: finish, compare, report ---------------- *)
 
@@ -590,7 +597,7 @@ let traces_n = ref 0
 let result t =
   match t.rtl with
   | None -> ("SKIP", if t.note = "" then "no RTL" else t.note)
-  | Some _ when R.cycle t.i = 0 -> ("SKIP", "the test never stepped this chip")
+  | Some _ when Cref.cycle t.i = 0 -> ("SKIP", "the test never stepped this chip")
   | Some r -> (
       (* the host's queue, then each instance's final status, both sides *)
       let finish () =
@@ -599,7 +606,7 @@ let result t =
         ignore (Rtl.run_until_idle ~limit:200_000 r);
         List.iter
           (fun (ii : Ir.instance) ->
-            let s = R.status t.i ii.i_name in
+            let s = Cref.status t.i ii.i_name in
             host t "status" ii.i_name "-" (show_status s);
             Rtl.status r ii.i_name ~stopped:(List.mem ii.i_name t.stopped) ())
           t.prog.instances;
@@ -667,7 +674,7 @@ let result t =
           match div with
           | None when cnote = "" ->
               ( "PASS",
-                Printf.sprintf "%d cycles%s, %d pin changes%s%s%s" (R.cycle t.i) (if t.limit_hit then Printf.sprintf " (RTL to %d)" (max_cycles t.test) else "")
+                Printf.sprintf "%d cycles%s, %d pin changes%s%s%s" (Cref.cycle t.i) (if t.limit_hit then Printf.sprintf " (RTL to %d)" (max_cycles t.test) else "")
                   (List.length (List.filter (function Trace.Pin _ -> true | _ -> false) (Trace.events got))) latency stretch drift )
           | None -> ("FAIL", cnote ^ latency ^ stretch)
           | Some d ->

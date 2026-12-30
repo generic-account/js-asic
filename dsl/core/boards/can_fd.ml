@@ -64,6 +64,10 @@ let can_fd_node ?brs ?(name = "can_fd_node") () =
       let dlcb = table "dlc_bytes" [| 0; 1; 2; 3; 4; 5; 6; 7; 8; 12; 16; 20; 24; 32; 48; 64 |] in
       let rx_high = is_high can_rx and rx_low = is_low can_rx in
       let bus_idle = stable_for rx_high (11 * nbit) in
+      (* with brs a reader arms its read a bit before the bus is idle (11
+         bits): a sender's SOF there finds every reader armed (a reader's
+         read put after the SOF's edge would wait for the next fall) *)
+      let rx_ready = if fd then stable_for rx_high (10 * nbit) else bus_idle in
       let timing = match brs with Some (a, b, a2, b2) -> rate2 ~on_one:true (K a) (K b) (K a2) (K b2) | None -> rate (K na) (K nb) in
       let can = coder ~idle:High ~msb:true ~resync:Fall ~read_from:can_rx ~code:Linecoder.can timing in
       let crc21 = { width = 21; poly = 0x102899; lsb = false } in
@@ -131,7 +135,7 @@ let can_fd_node ?brs ?(name = "can_fd_node") () =
               { name = "Start_w";
                 body =
                   [ If (R pending, [ Wait ([ (Level bus_idle, Some "Idle") ], None) ], []);
-                    Wait ([ (Level bus_idle, Some "Idle"); (Data tx_heads, None) ], None) ]
+                    Wait ([ (Level rx_ready, Some "Idle"); (Data tx_heads, None) ], None) ]
                   @ fetch @ [ Goto "Start_w" ] };
               (* armed: a read from the next SOF's edge (from idle the word
                  waits for an edge). A frame to send: its SOF at once (the
@@ -256,7 +260,9 @@ let can_fd_node ?brs ?(name = "can_fd_node") () =
                   @ flag_err
                   @ [ get 7; put (rd ~raw:true ~last:true 2); If (Op (Ne, Ext (R v, 1, 6), K 0x3F), err, []); Goto "Deliver" ] };
               (* a CRC error: the ACK slot read, the error after the ACK delimiter *)
-              { name = "Rx_nack"; body = [ get 1; put (rd ~raw:true 1); get 1; get 1 ] @ err };
+              (* the ACK delimiter the last read (the error flag after it a
+                 thread's turn later, not an underrun) *)
+              { name = "Rx_nack"; body = [ get 1; put (rd ~raw:true ~last:true 1); get 1; get 1 ] @ err };
               { name = "Deliver";
                 body =
                   [ Push (rx_heads, R f.(0)); Push (rx_heads, R f.(1)); Push (rx_heads, Op (Or, R f.(2), K 0x10));
