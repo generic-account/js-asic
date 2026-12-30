@@ -101,7 +101,8 @@ let run () =
   bc_send [ (true, cmd ~addr:5 ~tr:1 ~sa:31 ~wc:18) ];
   run 4000;
   bc_send [ (true, cmd ~addr:5 ~tr:1 ~sa:0 ~wc:19) ];
-  run 4000;
+  (* r5: 4000 -> 4500, room for a response time up to 12 us (the core RT's 8.5) *)
+  run 4500;
   check_eq "monitor" show_hexes
     [ 0x30000 lor cmd ~addr:5 ~tr:1 ~sa:31 ~wc:18; 0x30000 lor status lor 0x10; 0x10000 lor c4;
       0x30000 lor cmd ~addr:5 ~tr:1 ~sa:0 ~wc:19; 0x30000 lor status; 0x1B17B ]

@@ -1,2 +1,2 @@
 (* Held-out set 1: its protocols' core boards, (old process name, make, min_period) *)
-let all = Arinc429.all @ Dcc.all @ Flexray.all @ Joybus.all
+let all = Arinc429.all @ Dcc.all @ Flexray.all @ Joybus.all @ Mil1553.all
