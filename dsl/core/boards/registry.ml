@@ -37,6 +37,8 @@ let all =
     ("smb_target", { make = Smbus.smb_target; min_period = [ ("scl", 40) ] });
     ("keyboard_device", { make = Ps2.keyboard_device; min_period = [ ("clk", 4800) ] });
     ("cec_device", { make = Cec.cec_device; min_period = [] });
+    ("controller", { make = Dali.controller; min_period = [] });
+    ("monitor", { make = Dali.monitor; min_period = [] });
     ("onewire_master", { make = Onewire.master; min_period = [] });
     ("onewire_device", { make = Onewire.device; min_period = [] });
     ("flash_reader", { make = Qspi.flash_reader; min_period = [] });
