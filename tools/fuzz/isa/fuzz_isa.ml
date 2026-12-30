@@ -12,7 +12,7 @@
    and an RX port whose pin the bench holds constant (an RX word reads n
    equal bits), and channels are either pipes (one producer thread, one
    consumer thread, blocking ops only) or host-prefilled (one consumer:
-   CHK and POP nowait are then deterministic). Timing-dependent results
+   POP nowait is then deterministic). Timing-dependent results
    (TIME, PSTAT, RDP of a TX pin, IN raw) only go to r7, which no op
    reads; the reference marks r7 unknown after them. P is unknown until an
    op defines it. WAIT on T only as a delay (src1 never) after ADDT now.
@@ -193,10 +193,6 @@ let step w th =
                 (* P: nowait only (bisa.ml section 3; Barrel_check clears it on every POP) *)
                 if nowait then (s.p <- false; th.p_known <- true);
                 go ())
-          | Chk { ch } ->
-              s.z <- Queue.is_empty w.q.(ch);
-              s.c <- Queue.length w.q.(ch) < w.csize.(ch);
-              go ()
           | Out { p; r; n; f; msb } ->
               let k = Bc.count s n in
               let v = rv r in
@@ -236,12 +232,6 @@ let step w th =
               Queue.clear w.res.(p);
               go ()
           | Cin _ -> raise (Unknown_behaviour "cin")
-          | Outc { p; ch; n; f; msb } ->
-              if Queue.is_empty w.q.(ch) then false
-              else
-                let v = Queue.pop w.q.(ch) in
-                emit w p { c_op = 0; c_f = item_f n f; c_wd = (if msb then Bc.wire ~msb:true n v else v); fm = all; wm = m16 };
-                go ()
           | Inc { ch; p; n; al } ->
               if Queue.is_empty w.res.(p) || Queue.length w.q.(ch) >= w.csize.(ch) then false
               else (
@@ -658,11 +648,8 @@ let rec simple g ~loop =
             else [ op g (B.Push { ch; rd = reg g; pair = chance rng 0.2 }) ]
           else
             let ch = pick rng co in
-            if chance rng 0.25 then [ op g (B.Outc { p = tx; ch; n = rint rng 1 16; f = pf ~tx:true ~last:(chance rng 0.5) (); msb = chance rng 0.3 }) ]
-            else
-              let nowait = List.mem ch g.pre && chance rng 0.5 in
-              [ op g (B.Pop { rd = dst g ~loop; ch; pair = chance rng 0.2; nowait }) ])
-  | 26 -> (match g.pre with [] -> simple g ~loop | l -> [ op g (B.Chk { ch = pick rng l }) ])
+            let nowait = List.mem ch g.pre && chance rng 0.5 in
+            [ op g (B.Pop { rd = dst g ~loop; ch; pair = chance rng 0.2; nowait }) ])
   | _ -> [ op g (B.Sett { ra = reg g }); op g (B.Addt { b = (if chance rng 0.5 then I (imm g) else R (reg g)); base = 0 }) ]
 
 (* gen unit i is units[i + 1] (units[0] is the prologue), after label

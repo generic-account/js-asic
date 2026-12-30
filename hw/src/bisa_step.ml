@@ -22,11 +22,7 @@
      is outside the spec: [encodable] is false and the proof assumes it
      away.
    - PCFG's f[8:2] (sub) is compared only for reg 3 (tport reads it only
-     there).
-   - OUTC's popped word, if the port refuses the item in W, is held (the
-     RTL's stash) and sent by the retried OUTC without a second pop; any
-     other op of the thread that completes first drops it (an ~on vector
-     cutting the retry: a lost word, documented in barrel.ml). *)
+     there). *)
 open! Base
 open Hardcaml
 module B = Bisa
@@ -60,8 +56,6 @@ module Make (C : Comb.S) = struct
     ; done_ : t
     ; failed : t
     ; err : t (* 8 *)
-    ; stash_v : t (* an OUTC's popped word held for its retry *)
-    ; stash_d : t
     }
 
   (* the outside at X; vectors over the 20 ports / 8 channels / 8 cond
@@ -82,7 +76,6 @@ module Make (C : Comb.S) = struct
     ; c_q : t (* 16 *)
     ; t_ok : t
     ; t_addr : t (* 10 *)
-    ; stash_other : t
     ; page : t (* 6 *)
     ; polys : t list (* 4 x 32 *)
     }
@@ -147,9 +140,6 @@ module Make (C : Comb.S) = struct
     ; p_wd_care : t
     ; p_wdmask : t (* the bits of wd the port reads (an item: the low n) *)
     ; p_rd : t
-    ; outc : t (* the word is the popped one: OUTC *)
-    ; outc_mine : t
-    ; msb_n : t (* OUT / OUTC msb: n (5 bits), else 0 *)
     ; at : t
     ; c_cmd : t
     ; c_op : t
@@ -159,7 +149,6 @@ module Make (C : Comb.S) = struct
     ; c_wd : t
     ; addr : t (* the op's own address *)
     ; tt_x : t
-    ; stash_take : t (* if refused in W, the word goes to the stash *)
     }
 
   let fw = Tport.f_width
@@ -178,7 +167,7 @@ module Make (C : Comb.S) = struct
     let cond = select port 4 3 ==:. 3 in
     let real = port <:. nports in
     let cond_ok = any [ B.op_pcfg; B.op_pcfgi; B.op_pstat; B.op_pabort; B.op_in ] in
-    let port_op = any [ B.op_out; B.op_in; B.op_pcfg; B.op_pcfgi; B.op_pstat; B.op_pabort; B.op_drv; B.op_outc; B.op_inc; B.op_rdp ] in
+    let port_op = any [ B.op_out; B.op_in; B.op_pcfg; B.op_pcfgi; B.op_pstat; B.op_pabort; B.op_drv; B.op_inc; B.op_rdp ] in
     let crc_ok = ~:(is B.op_crc &: bit w B.F.c_wide &: bit w (snd B.F.rd)) in
     let drv_ok = ~:(is B.op_drv &: (sel_bottom (fld w B.F.aux) 2 ==:. 3)) (* level = aux 1:0; 3 undefined *) in
     (~:port_op |: real |: (cond &: cond_ok)) &: crc_ok &: drv_ok
@@ -200,8 +189,6 @@ module Make (C : Comb.S) = struct
     ; done_ = m a.done_ b.done_
     ; failed = m a.failed b.failed
     ; err = m a.err b.err
-    ; stash_v = m a.stash_v b.stash_v
-    ; stash_d = m a.stash_d b.stash_d
     }
 
 
@@ -212,10 +199,10 @@ module Make (C : Comb.S) = struct
     ; mem_din = m a.mem_din b.mem_din; ch_push = m a.ch_push b.ch_push; ch_pop = m a.ch_pop b.ch_pop; ch_sel = m a.ch_sel b.ch_sel
     ; c_rd = m a.c_rd b.c_rd; c_rsel = m a.c_rsel b.c_rsel; c_rcnt = m a.c_rcnt b.c_rcnt; p_cmd = m a.p_cmd b.p_cmd
     ; p_port = m a.p_port b.p_port; p_op = m a.p_op b.p_op; p_f = m a.p_f b.p_f; p_fmask = m a.p_fmask b.p_fmask
-    ; p_wd = m a.p_wd b.p_wd; p_wd_care = m a.p_wd_care b.p_wd_care; p_wdmask = m a.p_wdmask b.p_wdmask; p_rd = m a.p_rd b.p_rd; outc = m a.outc b.outc
-    ; outc_mine = m a.outc_mine b.outc_mine; msb_n = m a.msb_n b.msb_n; at = m a.at b.at; c_cmd = m a.c_cmd b.c_cmd
+    ; p_wd = m a.p_wd b.p_wd; p_wd_care = m a.p_wd_care b.p_wd_care; p_wdmask = m a.p_wdmask b.p_wdmask; p_rd = m a.p_rd b.p_rd
+    ; at = m a.at b.at; c_cmd = m a.c_cmd b.c_cmd
     ; c_op = m a.c_op b.c_op; c_k = m a.c_k b.c_k; c_fld = m a.c_fld b.c_fld; c_fld_care = m a.c_fld_care b.c_fld_care
-    ; c_wd = m a.c_wd b.c_wd; addr = m a.addr b.addr; tt_x = m a.tt_x b.tt_x; stash_take = m a.stash_take b.stash_take }
+    ; c_wd = m a.c_wd b.c_wd; addr = m a.addr b.addr; tt_x = m a.tt_x b.tt_x }
   ;;
 
 
@@ -250,17 +237,16 @@ module Make (C : Comb.S) = struct
     let src_val b = mux2 ib imm (reg b) in
     (* the default: nothing happens, the next op follows *)
     let base =
-      { blocked = gnd; item = gnd; next_pc = pc1; st' = { st with stash_v = gnd }; ld = gnd; ld_rd = rd; nowait_empty = gnd
+      { blocked = gnd; item = gnd; next_pc = pc1; st' = st; ld = gnd; ld_rd = rd; nowait_empty = gnd
       ; mem_ren = gnd; mem_wen = gnd; mem_addr = zero 10; mem_din = zero 16; ch_push = gnd; ch_pop = gnd; ch_sel = zero 3
       ; c_rd = gnd; c_rsel = zero 3; c_rcnt = gnd; p_cmd = gnd; p_port = port; p_op = zero 2; p_f = zero fw; p_fmask = ones fw
-      ; p_wd = zero 16; p_wd_care = gnd; p_wdmask = ones 16; p_rd = zero nports; outc = gnd; outc_mine = gnd; msb_n = zero 5; at = gnd
-      ; c_cmd = gnd; c_op = zero 2; c_k = ck; c_fld = zero 3; c_fld_care = gnd; c_wd = zero 16; addr; tt_x = st.tt
-      ; stash_take = gnd }
+      ; p_wd = zero 16; p_wd_care = gnd; p_wdmask = ones 16; p_rd = zero nports; at = gnd
+      ; c_cmd = gnd; c_op = zero 2; c_k = ck; c_fld = zero 3; c_fld_care = gnd; c_wd = zero 16; addr; tt_x = st.tt }
     in
     let wr i v x = { x with st' = { x.st' with regs = setr i v x.st'.regs } } in
     let flags f x = { x with st' = { x.st' with fl = f } } in
     let block c x =
-      (* blocked: no effect but the retry (and a held stash stays) *)
+      (* blocked: no effect but the retry *)
       { x with blocked = c }
     in
     (* the count of OUT / IN: n field, or (nr) rs's register: 1..16 *)
@@ -305,7 +291,6 @@ module Make (C : Comb.S) = struct
           let x = { x with nowait_empty = nowait &: ~:(e.t_ok) } in
           let x = mux2_x nowait (flags { st.fl with p = ~:(e.t_ok) } x) x in
           block (~:nowait &: ~:(e.t_ok)) x )
-      ; is B.op_chk, flags { st.fl with z = ~:(mux rb (bits_lsb e.data)); c = mux rb (bits_lsb e.room) } base
       ]
       @ (* ports *)
       let txr = pbit e.txr
@@ -392,27 +377,6 @@ module Make (C : Comb.S) = struct
       ; is B.op_pabort &: ~:cond, { base with p_cmd = vdd; p_op = of_int ~width:2 Tport.op_stop; p_fmask = zero fw }
       ; ( is B.op_pabort &: cond
         , { base with c_cmd = vdd; c_op = of_int ~width:2 Cond.op_clr; c_wd = binary_to_onehot ck @: binary_to_onehot ck } )
-      ; ( is B.op_outc
-        , let n = uresize pn 5 +:. 1 in
-          let mine = st.stash_v in
-          let pop = txr &: ~:mine &: ~:(e.stash_other) in
-          let x =
-            { base with
-              p_op = of_int ~width:2 Tport.op_item
-            ; p_f = uresize (pf @: pn) fw
-            ; p_wd_care = vdd
-            ; p_wdmask = D.mask16 n
-            ; outc = vdd
-            ; outc_mine = mine
-            ; msb_n = mux2 (abit B.F.a_msb) n (zero 5)
-            ; ch_pop = pop
-            ; ch_sel = rd
-            ; mem_ren = pop &: e.t_ok
-            ; mem_addr = e.t_addr
-            ; stash_take = vdd
-            }
-          in
-          block (~:txr |: (~:mine &: (e.stash_other |: ~:(e.t_ok)))) { x with item = vdd; p_cmd = vdd } )
       ; ( is B.op_inc
         , let n = uresize pn 5 +:. 1 in
           let v = align (abit B.F.a_raw) (abit B.F.a_msb) n (pword e.q) in
@@ -491,9 +455,6 @@ module Make (C : Comb.S) = struct
   let finish ~(st0 : st) (x : x) (e : env_w) =
     let pbit v = mux x.p_port (bits_lsb v @ List.init 12 ~f:(fun _ -> gnd)) in
     let retry = x.item &: x.p_cmd &: ~:(pbit e.txr_w) in
-    (* the word: OUTC's popped (or held) one *)
-    let word = mux2 x.outc_mine st0.stash_d e.mem_dout in
-    let wd_outc = D.out_word ~msb:(x.msb_n <>:. 0) ~n:(mux2 (x.msb_n ==:. 0) (of_int ~width:5 16) x.msb_n) word in
     (* AT: d = T - w - 3 (w the W cycle), guarded: exact for
        5 <= T - w <= 4098 (Bisa 5: T - w = 4, d = 1, is late) *)
     let d = x.tt_x -: e.time_w -:. 3 in
@@ -507,7 +468,7 @@ module Make (C : Comb.S) = struct
       |: mux2 (pbit e.drv_w) (fbit Tport.f_tx) (zero fw)
       |: mux2 late (fbit Tport.f_late) (zero fw)
     in
-    let wd = mux2 x.at at_wd (mux2 x.outc wd_outc x.p_wd) in
+    let wd = mux2 x.at at_wd x.p_wd in
     let f = mux2 x.at at_f x.p_f in
     let ldv = mux2 x.nowait_empty (zero 16) e.mem_dout in
     let st_ok =
@@ -515,8 +476,7 @@ module Make (C : Comb.S) = struct
         regs = List.mapi x.st'.regs ~f:(fun j r -> mux2 ((x.ld |: x.nowait_empty) &: (x.ld_rd ==:. j)) ldv r)
       }
     in
-    (* refused: the op did not happen; OUTC keeps its word *)
-    let st_retry = { st0 with stash_v = mux2 x.outc vdd gnd; stash_d = mux2 x.outc word st0.stash_d } in
-    { st_f = mux2_st retry st_retry st_ok; retry; pc_f = mux2 retry x.addr x.next_pc; wd; f }
+    (* refused: the op did not happen *)
+    { st_f = mux2_st retry st0 st_ok; retry; pc_f = mux2 retry x.addr x.next_pc; wd; f }
   ;;
 end

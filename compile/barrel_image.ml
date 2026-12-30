@@ -7,7 +7,7 @@
    branch targets relocated; instances whose code is the same op for op,
    with no host channels, condition entries or soft flags, share one
    (Barrel.code_key: channel, entry and flag numbers are in the code). Per copy
-   the code's channel indexes become chip channels (PUSH, POP, CHK and the
+   the code's channel indexes become chip channels (PUSH, POP and the
    channel event sources), its CRC table indexes the chip's (equal (width,
    poly) entries merged), its LDX table offsets the copy's own tables, and
    its condition entries (pseudo-ports 24-31, the level / fired sources,
@@ -144,7 +144,7 @@ let map_src f s = if s < 20 then f s else if s >= 32 && s < 52 then 32 + f (s - 
 let op_pins (o : B.op) =
   match o with
   | Pcfg { p; _ } | Pstat { p; _ } | Pabort { p } when B.is_cond_port p -> []
-  | Pcfg { p; _ } | Out { p; _ } | In { p; _ } | Drv { p; _ } | At { p } | Pabort { p } | Outc { p; _ } | Inc { p; _ } | Pstat { p; _ } | Rdp { p; _ } -> [ p ]
+  | Pcfg { p; _ } | Out { p; _ } | In { p; _ } | Drv { p; _ } | At { p } | Pabort { p } | Inc { p; _ } | Pstat { p; _ } | Rdp { p; _ } -> [ p ]
   | Wait { src0; src1; _ } -> List.filter_map src_pin [ src0; src1 ]
   | On { src; _ } | Evt { src; _ } -> Option.to_list (src_pin src)
   | _ -> []
@@ -159,7 +159,6 @@ let map_op f (o : B.op) : B.op =
   | Drv x -> Drv { x with p = f x.p }
   | At { p } -> At { p = f p }
   | Pabort { p } -> Pabort { p = f p }
-  | Outc x -> Outc { x with p = f x.p }
   | Inc x -> Inc { x with p = f x.p }
   | Pstat x -> Pstat { x with p = f x.p }
   | Rdp x -> Rdp { x with p = f x.p }
@@ -225,7 +224,7 @@ let allocate_pins (uses : (int * string list) list) =
 (* A thread started before go (Bhost section 2 "first") runs its entry's
    line setup before cycle 0. From the entry, the segment: the ops up to
    the first that is not one of PCFG, LD, LDX, LDI, ALU, NOP (movable) or
-   POP, PUSH, CHK, TIME, ADDT, SETT, a PCFG of a cond pseudo-port (24-31:
+   POP, PUSH, TIME, ADDT, SETT, a PCFG of a cond pseudo-port (24-31:
    a CLR, SFLG, PAD or run-time thr; the image's cond records are host
    writes before go, load_ops), a WAIT for T alone (kept: they run after
    go, in order: a cond command acts on fired bits and flags that the
@@ -242,7 +241,7 @@ let allocate_pins (uses : (int * string list) list) =
 let movable (o : B.op) = match o with Pcfg { p; _ } when B.is_cond_port p -> false | Pcfg _ | Ld _ | Ldx _ | Ldi _ | Alu _ | Nop -> true | _ -> false
 let keepable (o : B.op) =
   match o with
-  | Pop _ | Push _ | Chk _ | Time _ | Addt _ | Sett _ -> true
+  | Pop _ | Push _ | Time _ | Addt _ | Sett _ -> true
   | Pcfg { p; _ } -> B.is_cond_port p
   (* a wait for T (a hold): no branch, no port it could see configured *)
   | Wait { src0; src1; _ } -> (src0 = B.src_t || src0 = B.src_always) && src1 = B.src_none
@@ -319,9 +318,9 @@ let setup_segment (prog : B.op array) pc =
   (seg, split_setup seg)
 
 (* what a thread's timing starts from: its first port item (OUT, IN, AT,
-   DRV, OUTC, INC), WAIT, or timer op (ADDT, SETT, TIME: a hold counts
+   DRV, INC), WAIT, or timer op (ADDT, SETT, TIME: a hold counts
    from there) *)
-let first_item (o : B.op) = match o with Out _ | In _ | At _ | Drv _ | Outc _ | Inc _ | Wait _ | Addt _ | Sett _ | Time _ -> true | _ -> false
+let first_item (o : B.op) = match o with Out _ | In _ | At _ | Drv _ | Inc _ | Wait _ | Addt _ | Sett _ | Time _ -> true | _ -> false
 
 (* The cycles from go's slot-0 cycle (cycle 0 of the slot table) to the
    first item's reaching its port, from [pc], for a thread with [k] slots
@@ -401,7 +400,7 @@ let ready_cycles ?(first = 0) (prog : B.op array) pc k =
    Barrel_lower's hold chain). JS_BARREL_HOLD_TRIM=0: off. *)
 let hold_effect (o : B.op) =
   match o with
-  | Drv _ | Rdp _ | Out _ | In _ | At _ | Outc _ | Inc _ | Time _ | Evt _ | Cin _ | Sett _ | Addt _ | Pstat _ | Push _ | Pop _ | Chk _ | Done | Fail _ -> true
+  | Drv _ | Rdp _ | Out _ | In _ | At _ | Inc _ | Time _ | Evt _ | Cin _ | Sett _ | Addt _ | Pstat _ | Push _ | Pop _ | Done | Fail _ -> true
   | _ -> false
 
 let trim_holds (prog : B.op array) ~lo ~hi ~k =
@@ -634,8 +633,6 @@ let build ?(caps = Barrel_caps.none) ?(asks = []) ~board (members : (Ir.instance
                     match o with
                     | Push x -> Push { x with ch = ch x.ch }
                     | Pop x -> Pop { x with ch = ch x.ch }
-                    | Chk { ch = c } -> Chk { ch = ch c }
-                    | Outc x -> Outc { x with ch = ch x.ch }
                     | Inc x -> Inc { x with ch = ch x.ch }
                     | Wait x -> Wait { x with src0 = src x.src0; src1 = src x.src1 }
                     | On x -> On { x with src = src x.src }
@@ -769,7 +766,7 @@ let build ?(caps = Barrel_caps.none) ?(asks = []) ~board (members : (Ir.instance
           (* r4-arm: only where such a delay may be issued behind a
              frame: back from the ADDT along every path (fall-through and
              jumps to it, through register work and branches) an OUT,
-             OUTC, AT or CALL comes before any drive, port stop, PCFG or
+             AT or CALL comes before any drive, port stop, PCFG or
              wait (dshot's gap behind its frame's CALL, ws2812's reset
              after its pixel loop: sized for their slots). A hold after a
              drive or a wait (jtag's TRST pulse, qspi's CS setup, can_fd's
@@ -788,7 +785,7 @@ let build ?(caps = Barrel_caps.none) ?(asks = []) ~board (members : (Ir.instance
             else (
               Hashtbl.replace seen i ();
               match ops.(i) with
-              | B.Out _ | Outc _ | At _ | Call _ -> true
+              | B.Out _ | At _ | Call _ -> true
               | Alu _ | Ld _ | Ldi _ | Ldx _ | St _ | Stx _ | Nop | B _ | Bi _ | Jmp _ | Dbnz _ -> List.exists (behind (depth + 1)) preds.(i)
               | _ -> false)
           in
@@ -801,8 +798,7 @@ let build ?(caps = Barrel_caps.none) ?(asks = []) ~board (members : (Ir.instance
                   if List.exists (behind 0) preds.(i) then found := true
               | _ -> ())
             ops;
-          (* r4-lowerfix (rev-lower 7): an OUTC frame too *)
-          !found && Array.exists (function B.Out _ | B.Outc _ -> true | _ -> false) ops
+          !found && Array.exists (function B.Out _ -> true | _ -> false) ops
     | None -> false
   in
   let need = List.fold_left (fun s (_, _, _, _, _, _, _, k) -> s + k) 0 threads in
@@ -966,13 +962,13 @@ let build ?(caps = Barrel_caps.none) ?(asks = []) ~board (members : (Ir.instance
   let pow2 n = let rec go k = if k >= n then k else go (2 * k) in go 1 in
   (* packing: a byte FIFO whose code moves pairs *)
   let packed = Hashtbl.create 8 in
-  (* a pair also moves as one 16-bit port word (INC, OUTC of a byte channel) *)
+  (* a pair also moves as one 16-bit port word (INC of a byte channel) *)
   let width_of c = List.find_map (fun (c', (ch : Ir.channel), _) -> if c' = c then Some ch.chan_width else None) !chans in
   Array.iter
     (fun (o : B.op) ->
       match o with
       | Push { ch; pair = true; _ } | Pop { ch; pair = true; _ } -> Hashtbl.replace packed ch ()
-      | (Inc { ch; n; _ } | Outc { ch; n; _ }) when n > 8 && width_of ch = Some 8 -> Hashtbl.replace packed ch ()
+      | Inc { ch; n; _ } when n > 8 && width_of ch = Some 8 -> Hashtbl.replace packed ch ()
       | _ -> ())
     prog;
   let byte_rings = ref [] in
@@ -1180,7 +1176,7 @@ let build ?(caps = Barrel_caps.none) ?(asks = []) ~board (members : (Ir.instance
   Array.iteri
     (fun k (o : B.op) ->
       match o with
-      | (Out { f; n = _; _ } | Outc { f; _ }) when f.tx && f.rep && (not f.seg) && (f.keep || f.arb || (match o with Out { n = N 16; _ } | Outc { n = 16; _ } -> false | _ -> true)) ->
+      | Out { f; n = _; _ } when f.tx && f.rep && (not f.seg) && (f.keep || f.arb || (match o with Out { n = N 16; _ } -> false | _ -> true)) ->
           problem "word %d (%s): a repeating TX word must be 16 bits, without keep or arb (tport: it rotates the whole register)" k (B.show o)
       | _ -> ())
     prog;

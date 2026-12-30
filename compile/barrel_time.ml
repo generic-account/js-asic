@@ -32,8 +32,8 @@ let facts (op : Bi.op) : R.facts =
   | Nop | Alu _ | Ldi _ | St _ | Stx _ | Time _ -> p
   | Crc _ | Ld _ | Ldx _ -> { p with late = true }
   | Pop _ -> { port with late = true }
-  | Push _ | Out _ | At _ | In _ | Cin _ | Drv _ | Pcfg _ | Pstat _ | Pabort _ | Outc _ | Inc _ -> port
-  | Chk _ | Rdp _ | Evt _ -> { p with port_user = true }
+  | Push _ | Out _ | At _ | In _ | Cin _ | Drv _ | Pcfg _ | Pstat _ | Pabort _ | Inc _ -> port
+  | Rdp _ | Evt _ -> { p with port_user = true }
   | Sett _ | Addt _ | B _ | Bi _ | Dbnz _ | Jmp _ | Call _ | Ret | Done | Fail _ | On _ | Off _ -> ctl
   | Wait _ -> { ctl with port_user = true }
 
@@ -340,7 +340,7 @@ let junction (x0 : L.xfer) (fin : fin) (gap : L.gap list) (y : L.xfer) k =
       let stop (o : Bi.op) =
         match o with
         | Pcfg { p; _ } when p = port -> true
-        | (Out { p; _ } | Outc { p; _ } | Drv { p; _ } | At { p }) when p = port -> true
+        | (Out { p; _ } | Drv { p; _ } | At { p }) when p = port -> true
         | Addt _ -> true
         | _ -> false
       in
@@ -381,7 +381,7 @@ let junction (x0 : L.xfer) (fin : fin) (gap : L.gap list) (y : L.xfer) k =
       (* to the first item op on the port (a pulse bit's first segment) *)
       let rec upto acc = function
         | [] -> List.rev acc
-        | ((Bi.Out { p; _ } | Outc { p; _ } | At { p }) as o) :: _ when p = port -> List.rev (o :: acc)
+        | ((Bi.Out { p; _ } | At { p }) as o) :: _ when p = port -> List.rev (o :: acc)
         | o :: r -> upto (o :: acc) r
       in
       run (upto [] hops);
@@ -450,7 +450,7 @@ let wake_late (x : L.xfer) k =
   | Some d, Some (hops, _) ->
       let rec upto acc = function
         | [] -> List.rev acc
-        | ((Bi.Out { p; _ } | Outc { p; _ } | At { p }) as o) :: _ when p = x.x_port -> List.rev (o :: acc)
+        | ((Bi.Out { p; _ } | At { p }) as o) :: _ when p = x.x_port -> List.rev (o :: acc)
         | o :: r -> upto (o :: acc) r
       in
       let st = R.issue_start k in

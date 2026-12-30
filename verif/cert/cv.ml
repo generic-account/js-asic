@@ -231,7 +231,7 @@ let exec_word env (st : xst) ~q ~mem =
   let e : St.env_x =
     { time = S.var (sp "%sj.time@%d" st.ns st.nops) 16; treached = gl; txr = ports20 0xFFFFF; rxv = ports20 0xFFFFF; busy = ports20 0; pflags = List.init 20 (fun _ -> S.zero 5);
       q = List.init 20 (fun _ -> q); pin_low = S.zero 20; data = S.of_int ~width:8 0xFF; room = S.of_int ~width:8 0xFF; level = S.zero 8; fired = S.zero 8; c_q = S.zero 16;
-      t_ok = on; t_addr = S.zero 10; stash_other = gl; page = S.zero 6; polys = List.init 4 (fun _ -> S.zero 32) }
+      t_ok = on; t_addr = S.zero 10; page = S.zero 6; polys = List.init 4 (fun _ -> S.zero 32) }
   in
   let x = St.exec ~st:st.th ~word ~addr:(SC.of_int ~width:12 st.pc) ~e in
   let mem_dout = match S.to_int x.mem_addr with Some a when S.to_bool x.mem_ren = Some true -> mem a | _ -> S.zero 16 in
@@ -407,7 +407,7 @@ let run_instance ?(quiet = false) solver (prog : I.program) (cert : Cert.t) (tce
     let fl = { St.z = S.var (ns ^ "j.Z") 1; c = S.var (ns ^ "j.C") 1; n = S.var (ns ^ "j.N") 1; p = S.var (ns ^ "j.P") 1 } in
     let th : St.st =
       { regs = Array.to_list regs; fl; tt = S.var (ns ^ "j.tt") 16; lr = S.var (ns ^ "j.lr") 12; on = List.init 4 (fun _ -> { St.armed = S.fls; src = S.zero 7; vec = S.zero 12 });
-        running = S.tru; done_ = S.fls; failed = S.fls; err = S.zero 8; stash_v = S.fls; stash_d = S.zero 16 }
+        running = S.tru; done_ = S.fls; failed = S.fls; err = S.zero 8 }
     in
     let pv = ref (tc 0, tc 0) in
     let assume = ref [ range ti; range trv ] in

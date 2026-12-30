@@ -58,7 +58,7 @@
      entries without a stamp), CLR of fired k in W. With cnt (keep): r :=
      entry k's counter, no wait, no clear. P := 0.
    - PABORT 24 + k: CLR of fired k and of counter k.
-   Every other port op on 24..31 (OUT, AT, DRV, IN, OUTC, INC, RDP) does
+   Every other port op on 24..31 (OUT, AT, DRV, IN, INC, RDP) does
    not encode. A command leaves in W (the cycle after X), so it is seen
    from the cycle after W, as a port's.
 
@@ -103,9 +103,6 @@
    - PSTAT r, p: r := {late 7, busy 6, rxv 5, txr 4, flags 3:0 (lost
      mis over under)}; CLR of the flags it read.
    - PABORT p: STOP (current and pending items, a held result).
-   - OUTC p, ch, n, f: POP + OUT in one op: the channel's head word goes
-     from the data SRAM to the port in W, no register (blocks until the
-     channel has data and txr).
    - INC ch, p, n: IN + PUSH: the aligned result goes to the channel's
      tail word (blocks until rxv and room).
 
@@ -148,8 +145,8 @@
    imm]; STX rd, [ra + imm] (10-bit word addresses). Channels: PUSH ch, rd
    (blocks while full); POP rd, ch (blocks while empty; imm1 nowait: rd :=
    0 and P := 1 if empty, else P := 0; imm0 pair: the word holds two bytes,
-   low first: a hint, the same in hardware); CHK ch: Z := empty, C := has
-   room.
+   low first: a hint, the same in hardware). The level of a channel is
+   its sources (data, room: WAIT, EVT).
    Ports (P): section 2.
    Time: TIME rd; SETT ra (T := ra); ADDT b (R/I; T := base + b, base (rd
    field) 0 T, 1 now); RDP rd, p (rd := pin p's synchronised level); EVT
@@ -163,12 +160,12 @@
    go on; else src1: jump to L; else wait); ON k, src, L (arm ~on entry k:
    when src is 1 at an issue, the thread jumps to L, cutting the blocking
    op); OFF mask. NOP = all zeros. Undefined opcodes (not in [opcodes]:
-   31, 45, 47, 61..63, and opcode 0 in a word that is not all zeros) stop
+   30, 31, 38, 45, 47, 61..63, and opcode 0 in a word that is not all zeros) stop
    the thread as FAIL #255 does (host status: failed, code 255). *)
 
 (* Interface version (docs/flow.md): bump with any encoding change; the
    image (hw/src/bhost.ml) holds words of this encoding. *)
-let version = 5
+let version = 6
 (* 2: undefined opcodes FAIL #255 (reserved); PSTAT bit 7 late; T reached
    sticky; AT guarded (flag late). 3: the condition unit (sources 84-87,
    116-127, pseudo-ports 24-31, CIN; cond counters' tick select), SFLG gone
@@ -176,7 +173,9 @@ let version = 5
    hunt pattern under the port's mode hs): a RAW for B / C's hazards and
    the compiler's liveness; no encoding change. Round 4: ISA B deleted
    (never built), A unchanged, so no bump. 5: AT's exact window starts at
-   T - w = 5 (4 is late: rev-tport 5); no encoding change *)
+   T - w = 5 (4 is late: rev-tport 5); no encoding change. 6 (r5 W4): CHK
+   (30) and OUTC (38) gone, undefined (neither compiler emits them; OUTC's
+   stash goes with it) *)
 
 (* ---------------- Ops ---------------- *)
 
@@ -213,7 +212,6 @@ type op =
   | Stx of { rd : reg; ra : reg; off : int }
   | Push of { ch : int; rd : reg; pair : bool }
   | Pop of { rd : reg; ch : int; pair : bool; nowait : bool }
-  | Chk of { ch : int }
   | Out of { p : int; r : reg; n : count; f : pf; msb : bool }
   | At of { p : int }
   | In of { r : reg; p : int; n : count; al : align }
@@ -222,7 +220,6 @@ type op =
   | Pstat of { r : reg; p : int }
   | Pabort of { p : int }
   | Cin of { r : reg; k : int (* cond entry *); cnt : bool (* the counter: no wait, no clear *) }
-  | Outc of { p : int; ch : int; n : int; f : pf; msb : bool }
   | Inc of { ch : int; p : int; n : int; al : align }
   | Time of { rd : reg }
   | Sett of { ra : reg }
@@ -327,14 +324,12 @@ and op_ldx = 26
 and op_stx = 27
 and op_push = 28
 and op_pop = 29
-and op_chk = 30
 and op_out = 32
 and op_in = 33
 and op_pcfg = 34
 and op_pstat = 35
 and op_pabort = 36
 and op_drv = 37
-and op_outc = 38
 and op_inc = 39
 and op_time = 40
 and op_sett = 41
@@ -356,14 +351,14 @@ and op_wait = 58
 and op_on = 59
 and op_off = 60
 
-(* The assigned opcodes. Every other opcode (31, 45, 47, 61, 62, 63), and
+(* The assigned opcodes. Every other opcode (30, 31, 38, 45, 47, 61, 62, 63), and
    opcode 0 in any word but the all-zero NOP, is undefined: it runs as
    FAIL #[fail_undef] (the thread stops, failed, with that code). The one
    definition: [defined_opcode]; decode_a gives such a word as that FAIL,
    and bdecode.ml's RTL decodes it so. *)
 let opcodes =
   List.init op_alu_last (fun k -> k + 1)
-  @ [ op_ldi; op_crc; op_ld; op_st; op_ldx; op_stx; op_push; op_pop; op_chk; op_out; op_in; op_pcfg; op_pstat; op_pabort; op_drv; op_outc; op_inc; op_time; op_sett;
+  @ [ op_ldi; op_crc; op_ld; op_st; op_ldx; op_stx; op_push; op_pop; op_out; op_in; op_pcfg; op_pstat; op_pabort; op_drv; op_inc; op_time; op_sett;
       op_addt; op_rdp; op_evt; op_pcfgi; op_b; op_beqi; op_bnei; op_bltui; op_dbnz; op_jmp; op_call; op_ret; op_done; op_fail; op_wait; op_on; op_off ]
 
 let defined_opcode k = List.mem k opcodes
@@ -494,7 +489,6 @@ let encode_a (o : op) =
   | Stx { rd; ra; off } -> m_word op_stx rd ra 0 off
   | Push { ch; rd; pair } -> m_word op_push rd 0 ch (b2i pair lsl F.m_pair)
   | Pop { rd; ch; pair; nowait } -> m_word op_pop rd 0 ch ((b2i pair lsl F.m_pair) lor (b2i nowait lsl F.m_nowait))
-  | Chk { ch } -> m_word op_chk 0 0 ch 0
   | Out { p; r; n; f; msb } ->
       let n, rs, nr = count_bits n in
       p_word op_out ~r ~port:p ~n ~pf:(pf_bits f) ~rs ~aux:((b2i nr lsl F.a_nr) lor (b2i msb lsl F.a_msb))
@@ -521,7 +515,6 @@ let encode_a (o : op) =
   | Cin { r; k; cnt } ->
       chk "cond entry" k 3;
       p_word ~cond:true op_in ~r ~port:(cond_port k) ~n:15 ~pf:(pf_bits { no_flags with keep = cnt }) ~rs:0 ~aux:(1 lsl F.a_raw)
-  | Outc { p; ch; n; f; msb } -> chk "n-1" (n - 1) 4; p_word op_outc ~r:ch ~port:p ~n:(n - 1) ~pf:(pf_bits f) ~rs:0 ~aux:(b2i msb lsl F.a_msb)
   | Inc { ch; p; n; al } -> chk "n-1" (n - 1) 4; p_word op_inc ~r:ch ~port:p ~n:(n - 1) ~pf:0 ~rs:0 ~aux:(align_aux al)
   | Time { rd } -> r_word op_time rd 0 0 0
   | Sett { ra } -> r_word op_sett 0 ra 0 0
@@ -567,7 +560,6 @@ let decode_a w : op =
   else if op = op_stx then Stx { rd; ra; off = lo }
   else if op = op_push then Push { ch = rb; rd; pair = bit lo F.m_pair }
   else if op = op_pop then Pop { rd; ch = rb; pair = bit lo F.m_pair; nowait = bit lo F.m_nowait }
-  else if op = op_chk then Chk { ch = rb }
   else if op = op_out then if bit aux F.a_at then At { p = port } else Out { p = port; r = rd; n = cnt; f = pf; msb = bit aux F.a_msb }
   else if op = op_in && is_cond_port port then Cin { r = rd; k = port - 24; cnt = (pf_of (get w F.pf)).keep }
   else if op = op_in then In { r = rd; p = port; n = cnt; al }
@@ -580,7 +572,6 @@ let decode_a w : op =
     Pcfg { p = port; reg; sub = (if reg = 3 then get w F.ci_sub else 0); b = I lo }
   else if op = op_pstat then Pstat { r = rd; p = port }
   else if op = op_pabort then Pabort { p = port }
-  else if op = op_outc then Outc { p = port; ch = rd; n = pn; f = pf; msb = bit aux F.a_msb }
   else if op = op_inc then Inc { ch = rd; p = port; n = pn; al }
   else if op = op_time then Time { rd }
   else if op = op_sett then Sett { ra }
@@ -604,7 +595,7 @@ let decode_a w : op =
 (* ---------------- Effects (registers read and written: the issue rule's facts, liveness) ---------------- *)
 
 let blocks = function
-  | Pop { nowait = false; _ } | Push _ | Out _ | At _ | In _ | Drv _ | Outc _ | Inc _ | Wait _ -> true
+  | Pop { nowait = false; _ } | Push _ | Out _ | At _ | In _ | Drv _ | Inc _ | Wait _ -> true
   | Pcfg { p; _ } -> not (is_cond_port p)
   | Cin { cnt; _ } -> not cnt
   | _ -> false
@@ -615,7 +606,7 @@ let jumps = function
   | _ -> false
 
 (* a port item (txr-gated, replayed if refused in W) *)
-let port_item = function Out _ | At _ | Drv _ | Outc _ -> true | _ -> false
+let port_item = function Out _ | At _ | Drv _ -> true | _ -> false
 
 type effects = { r : reg list; w : reg list; rf : bool (* reads flags *); wf : bool (* writes flags *) }
 
@@ -642,7 +633,6 @@ let effects ?(crc_wide = fun (_ : int) -> false) (o : op) =
   | Stx { rd; ra; _ } -> { none with r = [ rd; ra ] }
   | Push { rd; _ } -> { none with r = [ rd ] }
   | Pop { rd; nowait; _ } -> { none with w = [ rd ]; wf = nowait }
-  | Chk _ -> { none with wf = true }
   (* an RX word (keep) reads its word too: with the port's hunt (mode hs)
      it is the pattern (version 4) *)
   | Out { r; n; f; _ } -> { none with r = ((if f.seg || f.tx || f.keep then [ r ] else []) @ match n with Nr x -> [ x ] | N _ -> []) }
@@ -654,7 +644,7 @@ let effects ?(crc_wide = fun (_ : int) -> false) (o : op) =
   | Sett { ra } -> { none with r = [ ra ] }
   | Addt { b = R rb; _ } -> { none with r = [ rb ] }
   | Inc _ -> { none with wf = true }
-  | Addt _ | At _ | Drv _ | Outc _ | Pabort _ | Jmp _ | Call _ | Ret | Done | Fail _ | On _ | Off _ -> none
+  | Addt _ | At _ | Drv _ | Pabort _ | Jmp _ | Call _ | Ret | Done | Fail _ | On _ | Off _ -> none
   | B { cc; _ } -> { none with rf = cc <> Always }
   | Bi { ra; _ } -> { none with r = [ ra ] }
   | Dbnz { ra; _ } -> { none with r = [ ra ]; w = [ ra ] }
@@ -699,7 +689,6 @@ let show (o : op) =
   | Stx { rd; ra; off } -> p "STX r%d, [r%d+%d]" rd ra off
   | Push { ch; rd; pair } -> p "PUSH%s ch%d, r%d" (if pair then "2" else "") ch rd
   | Pop { rd; ch; pair; nowait } -> p "POP%s%s r%d, ch%d" (if pair then "2" else "") (if nowait then "?" else "") rd ch
-  | Chk { ch } -> p "CHK ch%d" ch
   | Out { p = pt; r; n; f; msb } -> p "OUT p%d, r%d, %s%s%s" pt r (sn n) (show_pf f) (if msb then " msb" else "")
   | At { p = pt } -> p "AT p%d" pt
   | In { r; p = pt; n; al } -> p "IN r%d, p%d, %s%s" r pt (sn n) (show_al al)
@@ -708,7 +697,6 @@ let show (o : op) =
   | Pstat { r; p = pt } -> p "PSTAT r%d, p%d" r pt
   | Pabort { p = pt } -> p "PABORT p%d" pt
   | Cin { r; k; cnt } -> p "CIN r%d, c%d%s" r k (if cnt then " cnt" else "")
-  | Outc { p = pt; ch; n; f; msb } -> p "OUTC p%d, ch%d, %d%s%s" pt ch n (show_pf f) (if msb then " msb" else "")
   | Inc { ch; p = pt; n; al } -> p "INC ch%d, p%d, %d%s" ch pt n (show_al al)
   | Time { rd } -> p "TIME r%d" rd
   | Sett { ra } -> p "SETT r%d" ra

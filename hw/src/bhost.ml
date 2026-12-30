@@ -81,7 +81,7 @@
                  [ready_pc] where the thread starts after it (the entry's
                  other ops up to that item, then a JMP to it; or the
                  entry itself); [ready] the cycles from cycle 0 by which
-                 the thread's first port item (OUT, IN, AT, DRV, OUTC,
+                 the thread's first port item (OUT, IN, AT, DRV,
                  INC), WAIT or timer op (ADDT, SETT, TIME: what its
                  timing counts from) has reached its port: the compiler's
                  count (its first op in X one cycle after its first slot
