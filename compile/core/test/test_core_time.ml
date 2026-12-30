@@ -201,6 +201,23 @@ let within_chunks d =
   if total = d then Printf.printf "ok   Within %d: %d + %d x %d\n" d !first (!k - 1) !rest
   else (incr fails; Printf.printf "FAIL Within %d chunked to %d\n" d total)
 
+(* W5e: the gated rule. A repeating read with an until end, then [queued]
+   an item put behind it: that item starts at the until event (the old
+   check had it end the read at its next repetition): refused *)
+let gated queued () =
+  let rx = pin "rx" and stop = pin "stop" in
+  proc "gated" [ (rx, `In); (stop, `In) ] (fun () ->
+      let w = var "w" 9 in
+      let st = is_high stop in
+      let word rep = Word { v = K 0; n = K 8; drive = false; read = true; check = `No; rep; last = true; raw = false } in
+      [ { tr_name = "go";
+          blocks =
+            [ { name = "go";
+                body =
+                  [ Config (rx, coder ~msb:false ~until:st (rate (K 10) (K 10))); Put (rx, word true, None) ]
+                  @ (if queued then [ Put (rx, word false, None) ] else [])
+                  @ [ Wait ([ (Result rx, None) ], None); Get (rx, w, 9); Abort (`Port rx); End None ] } ] } ])
+
 let count f (pg : CL.program) = Array.fold_left (fun n o -> if f o then n + 1 else n) 0 pg.ops
 
 let () =
@@ -244,6 +261,9 @@ let () =
   expect "deadline at stamp + param (unbounded): refused" (slots (stamp_plus_param ~require:false ())) None;
   Printf.printf "     (%s)\n" (snd (CT.slots (lower (stamp_plus_param ~require:false ())))).why;
   expect "deadline at stamp + param (the program requires 64..29999: inside Window.at_t)" (slots (stamp_plus_param ~require:true ())) (Some 1);
+  expect "until read alone" (slots (gated false ())) (Some 1);
+  expect "an item queued behind an until read (the gated rule): refused" (slots (gated true ())) None;
+  Printf.printf "     (%s)\n" (snd (CT.slots (lower (gated true ())))).why;
   wiring ();
   within_chunks 846000;
   within_chunks 60001;

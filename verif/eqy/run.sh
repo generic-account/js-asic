@@ -136,7 +136,7 @@ res="NOT PROVEN"
   echo "$nff; FSMs re-encoded in gold: $nfsm; latch cells cut: $lat; macros: $mac"
   grep -E '^matched|^gold reg|^gate reg|^UNMATCHED gold' corr.txt | head -n 6
   grep -E '^fsm ' corr.txt
-  cat refine.log 2>/dev/null
+  cat refine.log 2>/dev/null || true
   echo "times: netlist $((t1-t0)) s, prep+correspondence $((t2-t1)) s, eqy $((t3-t2)) s"
   echo "RESULT $TOP $res partitions $pass/$np obligations $obl unmatched $unm (signature mismatches $smm) eqy_rc $rc time $((t3-t0)) s"
 } > result.txt
