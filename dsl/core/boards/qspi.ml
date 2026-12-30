@@ -45,7 +45,11 @@ let flash_reader () =
             [ { name = "q:start";
                 body =
                   configs
-                  @ [ If (Op (Eq, R length, K 0), [ delay 2 (* the old board's test time: both references end together *); End (Some bad_length) ], []); Set (left, R length); delay 4;
+                  @ [ If (Op (Eq, R length, K 0), [ delay 2 (* the old board's test time: both references end together *); End (Some bad_length) ], []) ]
+                  (* the dummy clocks one word (Word n is 1..16): fail Bad_length
+                     outside (W5e: the registry's [assume] goes once cc reads this) *)
+                  @ require dummy ~lo:1 ~hi:16 bad_length
+                  @ [ Set (left, R length); delay 4;
                       (* IO2, IO3 are WP#, HOLD# until the data phase: high *)
                       lv io2 `High; lv io3 `High ]
                   @ select

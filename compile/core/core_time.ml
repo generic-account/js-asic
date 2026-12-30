@@ -87,7 +87,7 @@ type st = {
   tv : (int * (int * int * int)) list; (* registers (r) and page words (1000 + off) holding a cycle (TIME, then +- constants, + a bounded register: [bd]): an At's T; with the constants added since the TIME, and how much later it may be (the register's span) *)
   bd : (int * (int * int)) list; (* registers and page words (1000 + off) of known bounds (lo, hi) on this path: from the branches that tested them (CMP / BLTUI / BEQI, [refine]), moved with LD / ST / MOV *)
   al : (int * int) list; (* register -> the page word (1000 + off) it holds (LD, ST): a bound learnt on one is the other's *)
-  cmpf : (int * int) option; (* the op before was CMP ra, #imm: the flags a branch reads *)
+  cmpf : (int * int * bool) option; (* the op before was CMP ra, #imm (r, n, false: C is r < n), or a CMP of a register with one of known value n (r, n, true when C is n < r): the flags a branch reads *)
   tg : (int * int) list; (* tv's open times: location -> the unknown's tag (one per ADD of a bounded register executed: [tv_step]) *)
   ttag : int option; (* T's unknown's tag (SETT): a WAIT ended by T at v + d fixes it, so T and every time sharing it are exact from there *)
   clr : int list; (* start-edge entries ([es_ents]) cleared since their port's last take, before its next word can start: a WAIT on one ended otherwise saw no start edge ([quiet]) *)
@@ -423,7 +423,14 @@ let bd_step s (op : B.op) =
   (* an indexed store (STX) writes a table's word, never a register's home
      (Store's index is within its table: core.ml; the lowering places the
      tables after the homes): it moves no bound *)
-  let cmpf = match op with B.Alu { f = CMP; ra; b = I n; _ } -> Some (ra, n) | _ -> None in
+  let point r = match get r with Some (a, b) when a = b -> Some a | _ -> None in
+  let cmpf =
+    match op with
+    | B.Alu { f = CMP; ra; b = I n; _ } -> Some (ra, n, false)
+    (* a constant the lowering put in a temp (Ltu (K 8, R left): LDI r0, #8; CMP r0, r1) *)
+    | B.Alu { f = CMP; ra; b = R rb; _ } -> (match (point ra, point rb) with Some n, None -> Some (rb, n, true) | None, Some n -> Some (ra, n, false) | _ -> None)
+    | _ -> None
+  in
   { s with bd = List.sort compare bd; al = List.sort compare al; cmpf }
 
 (* the bound a branch's way gives (Some (ra, lo, hi)); [cmpf] the CMP before it *)
@@ -431,8 +438,11 @@ let rec refine s cmpf (op : B.op) taken = bounded s (way_bound cmpf op taken)
 and way_bound cmpf (op : B.op) taken =
   let lt r n = if taken then Some (r, 0, n - 1) else Some (r, n, 0xFFFF) in
   match op with
-  | B.B { cc = C; _ } -> Option.bind cmpf (fun (r, n) -> lt r n)
-  | B.B { cc = NC; _ } -> Option.bind cmpf (fun (r, n) -> if taken then Some (r, n, 0xFFFF) else Some (r, 0, n - 1))
+  (* C: r < n, or n < r reversed; NC the other way *)
+  | B.B { cc = (C | NC) as cc; _ } ->
+      Option.bind cmpf (fun (r, n, rev) ->
+          let c = if cc = C then taken else not taken in
+          match (rev, c) with false, true -> Some (r, 0, n - 1) | false, false -> Some (r, n, 0xFFFF) | true, true -> Some (r, n + 1, 0xFFFF) | true, false -> Some (r, 0, n))
   | B.Bi { kind = Bltu; ra; imm; _ } -> lt ra imm
   | B.Bi { kind = Beq; ra; imm; _ } when taken -> Some (ra, imm, imm)
   | B.Bi { kind = Bne; ra; imm; _ } when not taken -> Some (ra, imm, imm)
