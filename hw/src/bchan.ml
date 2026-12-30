@@ -77,9 +77,19 @@ type monitor =
   ; count : Signal.t list (* derived: (tail - head) & mask1 *)
   ; k : Signal.t list
   ; base : Signal.t list
+  ; rdata_hi : Signal.t
+      (* hsnap (bchip.ml): at the read address of count low (+4), count's
+         high byte, registered as [rdata]; otherwise 0 (base and k are the
+         host's own, never torn) *)
   }
 
-let create_with_monitor (i : _ I.t) =
+(* [no_push_conflict] (bchip, 1P with yield): a thread push is not
+   refused for a host push of the same channel in the same cycle. There a
+   host push goes only in a cycle with no thread op going (data1p's
+   service), and a thread push whose channel has room goes, so the two
+   never meet (bchan_props assumes it under yield); the term would close
+   a loop t_ok -> the thread's request -> service -> h_push -> t_ok *)
+let create_with_monitor ?(no_push_conflict = false) (i : _ I.t) =
   let spec = Reg_spec.create ~clock:i.clock ~reset:i.reset () in
   let r ?enable d = reg spec ?enable d in
   let b = i.bus in
@@ -117,7 +127,9 @@ let create_with_monitor (i : _ I.t) =
   in
   let h_ok = (i.h_push &: pick has_room i.h_ch) |: (i.h_pop &: pick has_data i.h_ch) in
   let same = i.h_ch ==: i.t_ch in
-  let conflict = same &: ((i.t_push &: i.h_push) |: (i.t_pop &: i.h_pop)) in
+  let conflict =
+    if no_push_conflict then same &: i.t_pop &: i.h_pop else same &: ((i.t_push &: i.h_push) |: (i.t_pop &: i.h_pop))
+  in
   let t_ok = ~:conflict &: ((i.t_push &: pick has_room i.t_ch) |: (i.t_pop &: pick has_data i.t_ch)) in
   let ptr ch push = mux2 push (pick ~off:(zero 11) tail ch) (pick ~off:(zero 11) head ch) in
   (* one increment per side: the pointer its op moves, wrapped to k + 1 bits *)
@@ -152,7 +164,8 @@ let create_with_monitor (i : _ I.t) =
     ; rdata = r (mux2 in_range rd_sel (zero 8))
     }
   in
-  o, { head; tail; count; k = ks; base = bases }
+  let rdata_hi = uresize (r (mux2 (in_range &: (reg_k ==:. 4)) (select level 10 8) (zero 3))) 8 in
+  o, { head; tail; count; k = ks; base = bases; rdata_hi }
 ;;
 
-let create i = fst (create_with_monitor i)
+let create ?no_push_conflict i = fst (create_with_monitor ?no_push_conflict i)

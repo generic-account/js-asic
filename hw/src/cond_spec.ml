@@ -24,7 +24,15 @@
      smallest tick u (1, 16, 256) that fits 12 bits; t not a multiple of
      u rounds up (the entry is then late by up to u - 1 cycles: [exact]).
    - Count: mode 2 (out = f; the counter counts f's cycles).
-   - Count_to n: mode 3, thr = n (out once n cycles of f are counted). *)
+   - Count_to n: mode 3, thr = n (out once n cycles of f are counted).
+   - Held t past one entry's reach ([reach]: 4095 x 256 cycles), with the
+     cascade (package token "cascade", cond.ml section 1): two counter
+     entries over the same sources and LUT, L (held, thr B, tick u) right
+     before H (held, thr A, ts 3: it counts L's wraps), H the cond's
+     entry: out_H = f stable for (A x 2^12 - B) x u + 1 cycles. u is the
+     smallest tick with ceil(t / u) <= 4095 x 2^12 ([pair_of]); exact when
+     u divides t (u = 1 up to 16,773,120 cycles). Without the cascade, or
+     past 4095 x 2^12 x 256, one entry, saturated (not exact). *)
 (* a core condition's mode (core.ml's [cmode] is this type) *)
 type cmode = Plain | Held of int (* cycles high before it is *) | Count (* rises counted *) | Count_to of int
 
@@ -44,6 +52,26 @@ let of_mode = function
         if thr <= max_cnt || ts = 2 then (1, min thr max_cnt, ts, thr * u = t) else pick (ts + 1)
       in
       pick 0
+
+(* one entry's longest held time *)
+let reach = max_cnt * Cond.tick_unit ~tick 2
+
+(* a cascade pair for Held t: (L's thr B, L's ts, H's thr A, exact) *)
+let pair_of t =
+  let rec pick ts =
+    if ts > 2 then None
+    else
+      let u = Cond.tick_unit ~tick ts in
+      let k = (t + u - 1) / u in
+      let a = (k + (1 lsl cnt_bits) - 1) lsr cnt_bits in
+      if a <= max_cnt then Some ((a lsl cnt_bits) - k, ts, a, k * u = t) else pick (ts + 1)
+  in
+  pick 0
+
+let cascade = Chip_pkg.Pkg.has Chip_pkg.Pkg.current "cascade"
+
+(* the cond takes a cascade pair (two entries) *)
+let pair ?(cascade = cascade) = function Held t when cascade && t > reach -> pair_of t | _ -> None
 
 module Make (C : Hardcaml.Comb.S) = struct
   open C
@@ -73,35 +101,57 @@ module Make (C : Hardcaml.Comb.S) = struct
     let mode, thr, ts, _ = of_mode mode in
     { lut = of_int ~width:16 lut; mode = of_int ~width:2 mode; thr = of_int ~width:cnt_bits thr; ts = of_int ~width:2 ts }
 
+  (* a cascade pair's entries (L, H) for Held t ([pair]) *)
+  let pair_cfg ~lut t =
+    match pair_of t with
+    | None -> invalid_arg "Cond_spec.pair_cfg: past the pair's reach"
+    | Some (b, ts, a, _) ->
+        let c thr ts = { lut = of_int ~width:16 lut; mode = of_int ~width:2 1; thr = of_int ~width:cnt_bits thr; ts = of_int ~width:2 ts } in
+        (c b ts, c a 3)
+
   (* the entry's level: a function of the state *)
   let out cfg s = mux cfg.mode [ s.f; s.f &: (s.cnt >=: cfg.thr); s.f; s.cnt >=: cfg.thr ]
 
   (* L this cycle, from the sources' values now *)
   let lut cfg s ~a ~b = mux (concat_lsb [ a; s.pa; b; s.pb ]) (bits_lsb cfg.lut)
 
+  (* the counter's tick this cycle; [casc]: the entry has the cascade
+     (cond.ml's casc e), ts 3 is this, the previous entry's [wrap] *)
+  let tk_of ?casc cfg s =
+    let tick = width s.pre in
+    mux cfg.ts [ vdd; sel_bottom s.pre (tick / 2) ==:. -1; s.pre ==:. -1; (match casc with Some w -> w | None -> s.pre ==:. -1) ]
+
+  (* the wrap the next entry counts on its ts 3: f, the tick, cnt all ones *)
+  let wrap ?casc cfg s = s.f &: tk_of ?casc cfg s &: (s.cnt ==:. -1)
+
   (* one cycle: [a], [b] the sources now (b: gnd if none); [clr_fired],
      [clr_cnt] a CLR this cycle (the barrel's; a rise in this cycle is
-     kept); [zero] a ctl write *)
-  let step ?f cfg s ~a ~b ~clr_fired ~clr_cnt ~tbase =
+     kept); [zero] a ctl write. The cascade: [casc] as in [tk_of]; [succ]
+     the next entry has the cascade, and this is its ts = 3: then this
+     entry restarts at its thr (a zeroing, and in held mode a break of f)
+     and in held mode wraps instead of saturating *)
+  let step ?f ?casc ?succ cfg s ~a ~b ~clr_fired ~clr_cnt ~tbase =
     let cnt_bits = width s.cnt and tick = width s.pre in
     let l = lut cfg s ~a ~b in
     let f' = match f with None -> l | Some f -> f l in
     let o = out cfg s in
     let zero_it = clr_cnt in
     let pre' = mux2 (zero_it |: ~:(s.f)) (zero tick) (s.pre +:. 1) in
-    let tk = mux cfg.ts [ vdd; sel_bottom s.pre (tick / 2) ==:. -1; s.pre ==:. -1; s.pre ==:. -1 ] in
+    let tk = tk_of ?casc cfg s in
+    let sc = match succ with Some x -> x | None -> gnd in
+    let rv = mux2 sc cfg.thr (zero cnt_bits) in
     let all1 = s.cnt ==:. -1 in
     let inc = s.cnt +:. 1 in
     let ftk = s.f &: tk in
     let next =
-      mux cfg.mode [ zero cnt_bits; mux2 s.f (mux2 (all1 |: ~:tk) s.cnt inc) (zero cnt_bits); mux2 ftk inc s.cnt; mux2 (ftk &: ~:all1) inc s.cnt ]
+      mux cfg.mode [ zero cnt_bits; mux2 s.f (mux2 ((all1 &: ~:sc) |: ~:tk) s.cnt inc) rv; mux2 ftk inc s.cnt; mux2 (ftk &: ~:all1) inc s.cnt ]
     in
     let rise = o &: ~:(s.out_prev) in
     {
       pa = a;
       pb = b;
       f = f';
-      cnt = mux2 zero_it (zero cnt_bits) next;
+      cnt = mux2 zero_it rv next;
       pre = pre';
       out_prev = o;
       fired = rise |: (s.fired &: ~:clr_fired);

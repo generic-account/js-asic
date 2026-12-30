@@ -675,6 +675,10 @@ let issue_facts (op : op) : Chip_pkg.Issue_rule.Int.facts =
   | Wait _ -> { ctl with port_user = true }
   | Nop | Alu _ | Ldi _ | St _ | Stx _ | Time _ -> p
 
+(* An op that uses the data SRAM port in X (barrel.ml's mem_ld, mem_st
+   and channel ops: [mem_req]); Issue_rule.Yield's runs count these *)
+let data_sram_op (op : op) = match op with Ld _ | St _ | Ldx _ | Stx _ | Push _ | Pop _ | Inc _ -> true | _ -> false
+
 (* ---------------- Printing ---------------- *)
 
 let alu_name f =

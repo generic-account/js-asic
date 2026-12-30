@@ -28,7 +28,16 @@
       break (cond.ml section 1: the held time is exact, thr * u).
    3. Helpers for induction: the unit's f, cnt, out_prev, stamps, source
       prevs equal the ghost's, and its filter count equals the run of the
-      last L's differing from f (< 8). *)
+      last L's differing from f (< 8).
+   With the package's cascade (hw/pkg/pkg.ml; the default package has
+   none, so these are the props without it there): the ghost's entry 1
+   ticks on entry 0's wrap at ts 3, and entry 0 restarts at thr and wraps
+   in held mode while entry 1's ts is 3 (the spec's [casc] / [succ]: 1);
+   2 holds where the plain behaviour applies (entry 0: ts 3 never set on
+   entry 1 since its last restart; entry 1: ts <> 3);
+   4. the cascade, declaratively (below): entry e (ts 3) after e - 1, both
+      held over the same unbroken run, is held exactly (thr_e x 2^C -
+      thr_(e-1)) x u. *)
 open! Base
 open Hardcaml
 open Signal
@@ -49,6 +58,7 @@ let p =
   ; filt_entries = min 2 Chip_pkg.Pkg.current.cond_filters
   ; pads = 2
   ; silicon = false
+  ; cascade = Chip_pkg.Pkg.has Chip_pkg.Pkg.current "cascade"
   }
 ;;
 
@@ -78,6 +88,19 @@ module O = struct
 end
 
 module CS = Cond_spec.Make (Signal)
+
+(* what property 4 reads of an entry's ghost *)
+type casc_g =
+  { f : Signal.t
+  ; gmode : Signal.t
+  ; gts : Signal.t
+  ; gthr : Signal.t
+  ; cnt : Signal.t
+  ; out : Signal.t
+  ; run8 : Signal.t
+  ; thr_at : Signal.t
+  ; c3all : Signal.t
+  }
 
 let all l = List.fold l ~init:vdd ~f:( &: )
 let ( ==> ) a b = ~:a |: b
@@ -120,6 +143,10 @@ let create (i : _ I.t) : _ O.t =
       fl)
   in
   let gouts = List.init ne ~f:(fun _ -> wire 1) in
+  (* the cascade: entry e's ts is 3 (it counts e - 1's wraps), entry e's
+     wrap (Cond_spec.wrap) *)
+  let gc3 = Array.init ne ~f:(fun _ -> wire 1) in
+  let gwrap = Array.init ne ~f:(fun _ -> wire 1) in
   let source s =
     (* the spec's source map, as a case per number *)
     let cases =
@@ -184,9 +211,18 @@ let create (i : _ I.t) : _ O.t =
     in
     let flip = (l ^: f) &: window_ok in
     let zero_it = (w_clr &: wb (8 + e)) |: cfgw e Cond.f_ctl in
+    let casc = U.casc e in
+    let succ = e + 1 < ne && U.casc (e + 1) in
+    gc3.(e) <== (if casc then gts ==:. 3 else gnd);
+    let sc = if succ then gc3.(e + 1) else gnd in
+    let casc_in = if casc then Some gwrap.(e - 1) else None
+    and succ_in = if succ then Some sc else None in
+    gwrap.(e) <== (if has_cnt then CS.wrap ?casc:casc_in cfg gs else gnd);
     let next =
       CS.step
         ~f:(fun _ -> mux2 flip l f)
+        ?casc:casc_in
+        ?succ:succ_in
         cfg
         gs
         ~a
@@ -210,6 +246,14 @@ let create (i : _ I.t) : _ O.t =
     if has_cnt then check (ust.cnt ==: cnt);
     let out = CS.out cfg gs in
     List.nth_exn gouts e <== out;
+    (* restarts: since the last one, was sc 0 in every cycle (the plain
+       behaviour) / 1 in every cycle *)
+    let restart = zero_it |: ~:f in
+    let c3seen = wire 1 in
+    c3seen <== r (mux2 restart sc (c3seen |: sc));
+    let c3all = wire 1 in
+    c3all <== r (mux2 restart sc (c3all &: sc));
+    let old = (if succ then ~:c3seen else vdd) &: if casc then gts <>:. 3 else vdd in
     (* 2. held, declaratively: f's history and the age of the setting *)
     if has_cnt
     then (
@@ -221,24 +265,24 @@ let create (i : _ I.t) : _ O.t =
       let held_all =
         all (List.init maxc ~f:(fun k -> (gthr >:. k) ==> fh.(k))) &: f
       in
-      check ((gmode ==:. Cond.m_held &: (gts ==:. 0) &: (age >=: uresize gthr 4)) ==> (out ==: held_all));
+      check ((old &: (gmode ==:. Cond.m_held) &: (gts ==:. 0) &: (age >=: uresize gthr 4)) ==> (out ==: held_all));
       (* any tick: f's unbroken run since the last zeroing (saturating at
          63 > max thr * u = 28), the held time exact *)
       let run = wire 6 in
       run <== r (mux2 (zero_it |: ~:f) (zero 6) (mux2 (run ==:. 63) run (run +:. 1)));
       let thr_u = mux gts [ uresize gthr 6; uresize (gthr @: gnd) 6; uresize (gthr @: zero 2) 6; uresize (gthr @: zero 2) 6 ] in
-      check ((gmode ==:. Cond.m_held) ==> (out ==: (f &: (run >=: thr_u))));
+      check ((old &: (gmode ==:. Cond.m_held)) ==> (out ==: (f &: (run >=: thr_u))));
       (* helpers: the prescaler is the run mod 4; in held mode cnt is
          min(run / u, max) *)
       check ((run <>:. 63) ==> (gpre ==: sel_bottom run 2));
       let run_u = mux gts [ run; srl run 1; srl run 2; srl run 2 ] in
-      check ((gmode ==:. Cond.m_held) ==> (uresize cnt 6 ==: mux2 (run_u >:. maxc) (of_int ~width:6 maxc) run_u));
+      check ((old &: (gmode ==:. Cond.m_held)) ==> (uresize cnt 6 ==: mux2 (run_u >:. maxc) (of_int ~width:6 maxc) run_u));
       (* helper: in held mode cnt is f's run since the last zeroing *)
       let hrun =
         List.fold (List.rev (List.init maxc ~f:Fn.id)) ~init:(zero cb) ~f:(fun acc k ->
           mux2 (fh.(k) &: (age >:. k)) (acc +:. 1) (zero cb))
       in
-      check ((gmode ==:. Cond.m_held &: (gts ==:. 0)) ==> (cnt ==: hrun)));
+      check ((old &: (gmode ==:. Cond.m_held) &: (gts ==:. 0)) ==> (cnt ==: hrun)));
     (* fired, stamp *)
     check (ust.out_prev ==: gs.out_prev);
     let fired = gs.fired
@@ -250,9 +294,39 @@ let create (i : _ I.t) : _ O.t =
         (if has_cnt then uresize cnt 16 else zero 16)
         (if has_stamp then uresize stamp 16 else zero 16)
     in
-    (fired, l), rd
+    (* for property 4: an unbroken run since the restart (8 bits,
+       saturating), thr at the restart, sc in every cycle since *)
+    let run8 = wire 8 in
+    run8 <== r (mux2 restart (zero 8) (mux2 (run8 ==:. 255) run8 (run8 +:. 1)));
+    let thr_at = r ~enable:restart gthr in
+    ((fired, l), rd), { f; gmode; gts; gthr; cnt; out; run8; thr_at; c3all }
   in
   let ge = List.init ne ~f:gentry in
+  (* 4. The cascade, declaratively: entry e (ts 3) and e - 1 both held,
+     the same unbroken run (since the same restart) and e's ts 3 in every
+     cycle of it: e - 1 counts from its thr at the restart, N = thr_at +
+     run / u (u: e - 1's tick), e - 1's cnt is N mod 2^C, e's is the
+     number of e - 1's wraps, N / 2^C (saturating), and e's out is f &
+     (N >= thr * 2^C): held exactly (thr * 2^C - thr_at) * u. *)
+  List.iteri ge ~f:(fun e (_, hi) ->
+    if U.casc e
+    then (
+      let _, lo = List.nth_exn ge (e - 1) in
+      let run_u = mux lo.gts [ lo.run8; srl lo.run8 1; srl lo.run8 2; srl lo.run8 2 ] in
+      let n = uresize lo.thr_at 9 +: uresize run_u 9 in
+      let wraps = srl n cb in
+      let ante =
+        (lo.gmode ==:. Cond.m_held)
+        &: (hi.gmode ==:. Cond.m_held)
+        &: (hi.gts ==:. 3)
+        &: lo.c3all
+        &: (lo.run8 ==: hi.run8)
+        &: (lo.run8 <>:. 255)
+      in
+      check (ante ==> (lo.cnt ==: sel_bottom n cb));
+      check (ante ==> (uresize hi.cnt 9 ==: mux2 (wraps >:. maxc) (of_int ~width:9 maxc) wraps));
+      check (ante ==> (hi.out ==: (hi.f &: (n >=: uresize (hi.gthr @: zero cb) 9))))));
+  let ge = List.map ge ~f:fst in
   check (o.level ==: concat_lsb gouts);
   check (o.fired ==: concat_lsb (List.map ge ~f:(fun ((f, _), _) -> f)));
   check (o.lut ==: concat_lsb (List.map ge ~f:(fun ((_, l), _) -> l)));
