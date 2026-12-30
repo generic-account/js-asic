@@ -65,6 +65,8 @@ let all =
     ("audio_rx", { make = I2s.rx; min_period = [ ("sck", 20) ] });
     ("audio_tx", { make = I2s.tx; min_period = [ ("sck", 20) ] });
     ("audio_clocks", { make = I2s.clocks; min_period = [] });
+    (* C1 (r5 W3d): the glitcher with uart_proxy's copy (tport 7 ifol) *)
+    ("glitcher", { make = Glitch.glitcher; min_period = [] });
     (* W7a: async serial *)
     ("transmitter", { make = Dmx512.transmitter; min_period = [] });
     ("receiver", { make = Dmx512.receiver; min_period = [] });

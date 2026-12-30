@@ -349,7 +349,7 @@ module Make (C : Comb.S) = struct
               p_cmd = vdd
             ; p_op = of_int ~width:2 Tport.op_cfg
             ; p_f = uresize (sub @: reg3) fw
-            ; p_fmask = mux2 (reg3 ==:. 3) (ones fw) (uresize (ones 2) fw) |: (ones 4 @: zero 9)
+            ; p_fmask = mux2 (reg3 ==:. 3) (ones fw) (uresize (ones 2) fw) |: (ones (fw - 9) @: zero 9)
             ; p_wd = mux2 i imm (reg rd)
             ; p_wd_care = vdd
             } )

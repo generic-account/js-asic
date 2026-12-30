@@ -683,6 +683,37 @@ type t = {
 
 let reg_get inst (r : Core.reg) = I.to_int (T.reg inst.th r)
 
+(* ---- placement (the one definition: Core_interp, Core_barrel) ----
+   A core pin's chip pin is the old instance's pin of its name. A core pin
+   [p ^ "_from"] the instance does not place is the source of the
+   program's copy (not inverted) onto p's chip pin: the old chip copy, as
+   the core process's own (its idle follows that pin: Core.coder
+   [follow], C1). [placement] gives the old pin (None for a copy's
+   source) and the chip pin. *)
+let copy_from = "_from"
+
+let placement ~(copies : Ir.copy list) (ii : Ir.instance) name =
+  let at n = List.find_opt (fun ((q : Ir.pin), _) -> q.pin_name = n) ii.pins in
+  match at name with
+  | Some (q, ph) -> Some (Some q, ph)
+  | None -> (
+      let n = String.length name and k = String.length copy_from in
+      if n <= k || String.sub name (n - k) k <> copy_from then None
+      else
+        match at (String.sub name 0 (n - k)) with
+        | Some (_, ph) -> List.find_map (fun (c : Ir.copy) -> if c.pin = ph && not c.inverted then Some (None, c.from) else None) copies
+        | None -> None)
+
+(* the copies a core version runs: those whose target some instance's
+   core process reads the source of as [p ^ "_from"] *)
+let copy_run ~(lookup : Ir.instance -> Core.process option) (prog : Ir.program) (c : Ir.copy) =
+  List.exists
+    (fun (ii : Ir.instance) ->
+      match lookup ii with
+      | None -> false
+      | Some pr -> List.exists (fun ((p : Core.pin), _) -> match placement ~copies:[ c ] ii p.p_name with Some (None, _) -> true | _ -> false) pr.pins)
+    prog.instances
+
 (* ---- create ---- *)
 
 let create ?jitter ?(take_lag = fun (_ : Ir.instance) -> None) ~(lookup : Ir.instance -> Core.process option) (prog : Ir.program) =
@@ -695,10 +726,10 @@ let create ?jitter ?(take_lag = fun (_ : Ir.instance) -> None) ~(lookup : Ir.ins
         let ports =
           List.map
             (fun ((p : Core.pin), _dir) ->
-              match List.find_opt (fun ((ip : Ir.pin), _) -> ip.pin_name = p.p_name) ii.pins with
+              match placement ~copies:prog.copies ii p.p_name with
               | None -> unsupported "%s: pin %s is not placed" ii.i_name p.p_name
               | Some (ip, ph) ->
-                  (match ip.kind with Lanes _ -> unsupported "%s: lanes pin %s (core lanes are pins of their own)" ii.i_name p.p_name | _ -> ());
+                  (match ip with Some ({ kind = Lanes _; _ } : Ir.pin) -> unsupported "%s: lanes pin %s (core lanes are pins of their own)" ii.i_name p.p_name | _ -> ());
                   let pp = { Port_spec.default with w = 16; tk = 0; sb = 2; rows = 4 } in
                   { pin = p; phys = index ph; uo = (match ph with Uo _ -> true | _ -> false); pp; st = PS.reset pp; po = PS.outputs pp (PS.reset pp); memo = No; bank = List.init 4 (fun _ -> I.zero (Linecoder.row_w ~sb:2));
                     coder = None; follow = None; cmd = None; rd = false })
@@ -1053,6 +1084,7 @@ let conflict t x = t.io.conflicts.(index x)
 let clear_conflict t x = t.io.conflicts.(index x) <- false
 
 (* every process of the program has a core version *)
-(* a program's Ir copies are Seg Follow in the core (W3): a program with
-   any has no core version (the old reference runs it) *)
-let covers ~(lookup : Ir.instance -> Core.process option) (prog : Ir.program) = prog.copies = [] && List.for_all (fun (i : Ir.instance) -> lookup i <> None) prog.instances
+(* a program's Ir copies: each one a core process runs (copy_run), else
+   the program has no core version (the old reference runs it) *)
+let covers ~(lookup : Ir.instance -> Core.process option) (prog : Ir.program) =
+  List.for_all (copy_run ~lookup prog) prog.copies && List.for_all (fun (i : Ir.instance) -> lookup i <> None) prog.instances

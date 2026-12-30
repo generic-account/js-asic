@@ -263,7 +263,14 @@ let image (prog : Ir.program) =
               flush stdout;
               (List.map fst l, bank)
           in
-          let b = Jscompile.Barrel_image.of_program ~bank ~board:prog.prog_name prog insts in
+          (* E2E_CORE: a copy a core process runs (its idle follows) is not the image's *)
+          let iprog =
+            if Sys.getenv_opt "E2E_CORE" = None then prog
+            else
+              let lookup ii = Option.map fst (Jscore_boards.Registry.lookup ii) in
+              { prog with copies = List.filter (fun c -> not (Jscore.Core_interp.copy_run ~lookup prog c)) prog.copies }
+          in
+          let b = Jscompile.Barrel_image.of_program ~bank ~board:prog.prog_name iprog insts in
           (* E2E_DETAILS: the compiler's per-instance report (jsc -v) *)
           if Sys.getenv_opt "E2E_DETAILS" <> None then List.iter (fun i -> Jscompile.Barrel.details i; Jscompile.Barrel.listing i) insts;
           (match Sys.getenv_opt "E2E_IMAGES" with

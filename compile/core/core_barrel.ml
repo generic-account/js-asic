@@ -9,14 +9,17 @@ module Co = Jscore.Core
 
 let port_of_phys = function Ir.Ui i -> B.port_of_pin ~bank:0 i | Uo i -> B.port_of_pin ~bank:1 i | Uio i -> B.port_of_pin ~bank:2 i
 
-let place ?(min_period = []) (ii : Ir.instance) : Core_lower.place =
+(* a pin's chip pin: Core_interp.placement (a copy's source too) *)
+let placement ~copies ii (p : Co.pin) = Option.map snd (Jscore.Core_interp.placement ~copies ii p.p_name)
+
+let place ?(min_period = []) ?(copies = []) (ii : Ir.instance) : Core_lower.place =
   let regs = Jscompile.Barrel_image.regs_of ii.process in
   let chans = Jscompile.Barrel_image.chans_of ii.process in
   {
     port =
       (fun (p : Co.pin) ->
-        match List.find_opt (fun ((q : Ir.pin), _) -> q.pin_name = p.p_name) ii.pins with
-        | Some (_, ph) -> port_of_phys ph
+        match placement ~copies ii p with
+        | Some ph -> port_of_phys ph
         | None -> raise (Core_lower.Unsupported (Printf.sprintf "pin %s: not placed by %s" p.p_name ii.i_name)));
     (* a wide host name's part (Core.Host) is the old reg's *)
     reg_id = (fun n -> List.find_map (fun (_, name, id, _) -> if name = n then Some id else None) regs);
@@ -45,12 +48,12 @@ type compiled = { inst : Jscompile.Barrel.inst; prog : Core_lower.program option
 let bank (prs : (Ir.instance * Co.process) list) =
   Core_lower.bank (List.concat_map (fun ((ii : Ir.instance), pr) -> List.map (fun (p, c) -> (ii.i_name ^ "." ^ p, c)) (Core_lower.codes pr)) prs)
 
-let compile ?min_period ?packed ?share ~board (ii : Ir.instance) (pr : Co.process) =
+let compile ?min_period ?packed ?share ?copies ~board (ii : Ir.instance) (pr : Co.process) =
   let base = { Jscompile.Barrel.board; name = ii.i_name; process = ii.process.p_name; lowered = None; error = None; a_words = 0; slots_a = None; alone_a = None; hot_a = None; roundtrip = []; unchecked = None } in
   match missing ii pr with
   | _ :: _ as l -> { inst = { base with error = Some ("core: host names missing: " ^ String.concat ", " l) }; prog = None; slots = None; why = ""; take = None }
   | [] -> (
-      match Core_lower.lower ?packed ?share (place ?min_period ii) pr with
+      match Core_lower.lower ?packed ?share (place ?min_period ?copies ii) pr with
       | exception Core_lower.Unsupported m -> { inst = { base with error = Some ("core: " ^ m) }; prog = None; slots = None; why = ""; take = None }
       | pg ->
           let slots, r = Core_time.slots pg in
@@ -95,7 +98,7 @@ let compile_program ~lookup ~board (ir : Ir.program) (old : Jscompile.Barrel.ins
     match bank prs with Ok (w, n, f) -> (w, n, Some f, None) | Error m -> ([], 0, None, Some ("bank: " ^ m))
   in
   (* one driver a pin, one port user a pin (Co.Wiring): the image is refused *)
-  let placed = List.map (fun ((ii : Ir.instance), pr) -> (ii.i_name, pr, fun (p : Co.pin) -> List.find_map (fun ((q : Ir.pin), ph) -> if q.pin_name = p.p_name then Some ph else None) ii.pins)) prs in
+  let placed = List.map (fun ((ii : Ir.instance), pr) -> (ii.i_name, pr, placement ~copies:ir.copies ii)) prs in
   let phn = function Ir.Ui i -> Printf.sprintf "ui%d" i | Uo i -> Printf.sprintf "uo%d" i | Uio i -> Printf.sprintf "uio%d" i in
   let err =
     match (Co.Wiring.shared_drive placed, Co.Wiring.shared_port placed) with
@@ -112,7 +115,7 @@ let compile_program ~lookup ~board (ir : Ir.program) (old : Jscompile.Barrel.ins
             match err with
             | Some m -> ({ bi with error = Some ("core: " ^ m); lowered = None }, None)
             | None ->
-                let c = compile ~min_period ?packed ~board ii pr in
+                let c = compile ~min_period ?packed ~copies:ir.copies ~board ii pr in
                 (c.inst, Some c)))
       cores old
   in
@@ -134,7 +137,7 @@ let compile_program ~lookup ~board (ir : Ir.program) (old : Jscompile.Barrel.ins
           else
             match (List.nth cur k, List.nth cores k) with
             | (_, Some (c : compiled)), (ii, Some (pr, min_period)) ->
-                let c' = compile ~min_period ?packed ~share:true ~board ii pr in
+                let c' = compile ~min_period ?packed ~share:true ~copies:ir.copies ~board ii pr in
                 if Sys.getenv_opt "CORE_SHARE_DEBUG" <> None then
                   Printf.eprintf "share %s: words %d -> %d, slots %s -> %s%s %s\n" ii.i_name c.inst.a_words c'.inst.a_words
                     (match c.slots with Some k -> string_of_int k | None -> ">8") (match c'.slots with Some k -> string_of_int k | None -> ">8")
