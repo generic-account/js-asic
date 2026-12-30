@@ -7,7 +7,9 @@
    PID(8); codes Received 0, Sent 1, No_response 2, Incomplete 3,
    Checksum_error 4, Framing_error 5, Bit_error 6, Sync_error 7,
    Parity_error 8, Bus_idle 9, Wake_up 10); transactions run_schedule,
-   serve, wake.
+   serve, wake; run_schedule's and serve's fail code Bad_param 0 (W5d:
+   bit_cycles outside 2600..5700, the range the schedule check is given
+   for the line's Rate, Lib.require; was a trusted registry hint).
 
    How the old behaviour maps (no new statement or field):
    - every byte is a 10-bit character (start, 8 LSB first, stop); what
@@ -44,10 +46,6 @@ let ms = 60_000
    expired at once and the break word was late @T, cycle 295) *)
 let slot_lead = 1000
 
-(* the waits before an At end this far ahead of it (lib_async's 64 is
-   less than the not-exact wait's overshoot, Lib_async.lead 128, plus the
-   code from the wait to the AT: the PID read and the break were late @T) *)
-let at_margin = 400
 
 (* ID -> PID (2.3.1.3): P0 = ID0 ^ ID1 ^ ID2 ^ ID4, P1 = not (ID1 ^ ID3 ^ ID4 ^ ID5) *)
 let protect x id = [ Set (x, Op (Or, id, Op (Shl, Par (Op (And, id, K 0x17)), K 6))); Set (x, Op (Or, R x, Op (Shl, Op (Xor, Par (Op (And, id, K 0x3A)), K 1), K 7))) ]
@@ -69,6 +67,7 @@ let node () =
       let low = is_low rx and wake_low = stable_for (is_low rx) 9_000 (* 150 us *) in
       let high = is_high rx in
       let lrate = half_rate bit_time half in
+      let need_bc = require bit_cycles ~lo:2600 ~hi:5700 0 in
       let tx_c = coder ~idle:High ~read_from:rx lrate and rx_c = coder ~start_on:Fall lrate and edges = coder (Edges Both) in
       let report code = Push (status, Op (Or, K (code lsl 12), Op (Or, Op (Shl, R n, K 8), R pid))) in
       let set_half = [ Set (half, Op (Shr, R bit_time, K 1)) ] in
@@ -115,7 +114,9 @@ let node () =
       (* the commander's first byte continues the header; the responder's starts At the PID's end *)
       emit f
         [ Abort (`Port rx) (* the PID's repeating read: our own bytes are not read *); Set (i, K 0);
-          If (R role, [], byte_i @ add_byte (R b) @ [ Set (x, Op (Sub, R th.lo, K at_margin)); Wait ([], Some (At_t x, None)); Put (tx, char (R b), Some th.lo) ] @ sync k @ [ Set (i, K 1) ]) ];
+          If (R role, [ Goto "f:resp" ], byte_i @ add_byte (R b) @ copy32 dd th @ [ Set (ph, K 3); Goto "f:wait" ]) ];
+      label f "f:resp0";
+      emit f ([ Put (tx, char (R b), Some k.t) ] @ sync k @ [ Set (i, K 1) ]);
       label f "f:resp";
       emit f ([ If (Op (Eq, R i, R count), [ Goto "f:resp_" ], []) ] @ byte_i @ add_byte (R b) @ [ Put (tx, char (R b), None) ] @ sync k @ [ Set (i, Op (Add, R i, K 1)); Goto "f:resp" ]);
       label f "f:resp_";
@@ -128,17 +129,18 @@ let node () =
       emit f [ Abort (`Port tx); report 6 ];
       label f "f:exit";
       emit f [ If (R role, [ Goto "c:Next" ], [ Goto "r:Idle" ]) ];
-      (* the waits with no event, one loop: to dd, then on by [ph] *)
+      (* the waits with no event, one loop: an At at dd (Lib_async.at32: the At's T k.t, the response's end waited to), then on by [ph] *)
       label f "f:wait";
-      wait_until ~exact:false f k [] dd ~expired:"f:waited";
-      label f "f:waited";
+      at32 f k dd;
       emit f
-        [ If (Op (Eq, R ph, K 0), [ Goto "f:sent" ], []); If (R role, [], [ Goto "r:Pid" ]); If (Op (Eq, R ph, K 1), [ Goto "c:brk" ], []); Goto "c:pid" ];
+        [ If (Op (Eq, R ph, K 0), [ Wait ([], Some (At_t k.t, None)); Goto "f:sent" ], []);
+          If (R role, [], [ If (Op (Eq, R ph, K 3), [ Goto "f:resp0" ], []); Goto "r:Pid" ]);
+          If (Op (Eq, R ph, K 1), [ Goto "c:brk" ], []); Goto "c:pid" ];
       blocks f
       in
       (* ---------------- commander ---------------- *)
       let c = code "c:init" in
-      emit c ([ Set (role, K 1); Set (bit_time, R bit_cycles) ] @ set_half @ [ Config (tx, tx_c); Config (rx, rx_c) ] @ bit_times @ clock_start k @ add32e k tb k.c (K slot_lead));
+      emit c ([ Set (role, K 1) ] @ need_bc @ [ Set (bit_time, R bit_cycles) ] @ set_half @ [ Config (tx, tx_c); Config (rx, rx_c) ] @ bit_times @ clock_start k @ add32e k tb k.c (K slot_lead));
       label c "c:Next";
       emit c
         ([ On []; Abort (`Port tx); Abort (`Port rx); Pop (schedule, el); Pop (schedule, eh) ]
@@ -148,13 +150,13 @@ let node () =
             Set (classic, Op (Or, Ext (R el, 10, 1), diagnostic (Op (And, R el, K 0x3F))));
             If (R publish, pop_data, []) ]
         (* the slot: its break at tb (at once if the slot before overran) *)
-        @ sync k @ add32e k dd k.c (K slot_lead) @ [ if_lt32 tb dd (copy32 tb dd) [] ] @ sub32e k dd tb (K at_margin));
+        @ sync k @ add32e k dd k.c (K slot_lead) @ [ if_lt32 tb dd (copy32 tb dd) [] ] @ copy32 dd tb);
       emit c [ Set (ph, K 1); Goto "f:wait" ];
       label c "c:brk";
       emit c
         ([ On [ (Flag tx, "f:BitErr") ];
            (* 2.3.1.1, 2.3.1.2: 13 dominant bits, the delimiter, the sync byte, the PID *)
-           Put (tx, mon (K 0x2000) 14, Some tb.lo); Put (tx, char (K 0x55), None) ]
+           Put (tx, mon (K 0x2000) 14, Some k.t); Put (tx, char (K 0x55), None) ]
         @ sync k
         @ [ Put (tx, char (R pid), None) ]
         @ sync k
@@ -163,16 +165,16 @@ let node () =
         (* the next slot from this break *)
         @ of16 z (R eh) @ shl32 z 6 @ add32 k tb tb z
         @ [ If (R publish, [ Goto "f:go" ], []) ]
-        @ sub32e k dd tp (K at_margin));
+        @ copy32 dd tp);
       emit c [ Set (ph, K 2); Goto "f:wait" ];
       label c "c:pid";
       (* the PID read back, then each response character from its start bit *)
-      emit c [ Put (rx, rx_word 10, Some tp.lo); Put (rx, rx_word ~rep:true 10, None); Get (rx, w, 10); Goto "f:go" ];
+      emit c [ Put (rx, rx_word 10, Some k.t); Put (rx, rx_word ~rep:true 10, None); Get (rx, w, 10); Goto "f:go" ];
       let commander = blocks c in
       (* ---------------- responder ---------------- *)
       let c = code "r:init" in
       emit c
-        ([ Set (role, K 0); Set (bit_time, R bit_cycles) ] @ set_half
+        ([ Set (role, K 0) ] @ need_bc @ [ Set (bit_time, R bit_cycles) ] @ set_half
         @ [ Config (tx, tx_c); Config (rx, edges); Set (fresh, K 0);
             Store (es, K 0, Op (And, R f0, K 0x7FF));
             Store (es, K 1, Op (Or, Op (Shr, R f0, K 11), Op (Shl, Op (And, R f1, K 0x3F), K 5)));
@@ -212,16 +214,21 @@ let node () =
             Set (b, Op (Add, R bit_cycles, R b));
             If (Op (Ltu, R q, R x), [ report 7; Goto "r:Idle" ], []);
             If (Op (Ltu, R b, R q), [ report 7; Goto "r:Idle" ], []);
+            (* the same limits as constants (bit_cycles 2600..5700: q in
+               2236..6501 passed the two above): the bounds the schedule
+               check takes for the measured bit's Rate *)
+            If (Op (Ltu, R q, K 2236), [ report 7; Goto "r:Idle" ], []);
+            If (Op (Geu, R q, K 6502), [ report 7; Goto "r:Idle" ], []);
             Set (bit_time, R q) ]
         @ set_half @ bit_times
         @ [ Abort (`Port rx); Config (rx, rx_c); Config (tx, tx_c) ]
         (* the PID from 2 bits after the sync's last fall (its stop bit, then the PID) *)
         @ sync k @ stamp32 k tp (R w) @ add32e k tp tp (R b2) @ add32 k th tp b10
-        @ sub32e k dd tp (K at_margin));
+        @ copy32 dd tp);
       emit c [ Set (ph, K 1); Goto "f:wait" ];
       label c "r:Pid";
       emit c
-        ([ Put (rx, rx_word 10, Some tp.lo); Put (rx, rx_word ~rep:true 10, None); Get (rx, w, 10); If (stop_bad, [ report 5; Goto "r:Idle" ], []); Set (pid, char_data w) ]
+        ([ Put (rx, rx_word 10, Some k.t); Put (rx, rx_word ~rep:true 10, None); Get (rx, w, 10); If (stop_bad, [ report 5; Goto "r:Idle" ], []); Set (pid, char_data w) ]
         @ protect x (Op (And, R pid, K 0x3F))
         @ [ If (Op (Ne, R pid, R x), [ report 8; Goto "r:Idle" ], []);
             Set (publish, K 0);
