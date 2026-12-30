@@ -344,11 +344,14 @@ end
    push_pull). Several may read it (In). A bus of two nodes is two pins
    tied on the board (a wired-AND outside the chip). [placed] is each
    instance's name, its process and where it places a pin (a chip pin's
-   key); the first pin two of them drive, and those instances. *)
+   key). [drivers]: each driven pin's instances (in [placed]'s order);
+   [shared_drive]: the first pin two of them drive, and those instances;
+   [driver]: a pin's one driver (what the pin shows: Core_interp's
+   outputs), None when no instance drives it. *)
 module Wiring = struct
   let drives = function `In -> false | `Out | `Od | `Io -> true
 
-  let shared_drive (placed : (string * process * (pin -> 'k option)) list) =
+  let drivers (placed : (string * process * (pin -> 'k option)) list) =
     let tbl = Hashtbl.create 16 in
     List.iter
       (fun (name, pr, at) ->
@@ -357,5 +360,10 @@ module Wiring = struct
             if drives dir then match at p with Some k -> Hashtbl.replace tbl k (name :: Option.value ~default:[] (Hashtbl.find_opt tbl k)) | None -> ())
           pr.pins)
       placed;
-    Hashtbl.fold (fun k names acc -> match (acc, names) with None, _ :: _ :: _ -> Some (k, List.rev names) | _ -> acc) tbl None
+    tbl
+
+  let shared_drive placed =
+    Hashtbl.fold (fun k names acc -> match (acc, names) with None, _ :: _ :: _ -> Some (k, List.rev names) | _ -> acc) (drivers placed) None
+
+  let driver placed = let tbl = drivers placed in fun k -> match Hashtbl.find_opt tbl k with Some [ n ] -> Some n | _ -> None
 end

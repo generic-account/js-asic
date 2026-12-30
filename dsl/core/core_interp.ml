@@ -580,6 +580,7 @@ type t = {
   io : io;
   agree : (int, bool * bool) Hashtbl.t; (* a shared clock pin: the level and enable its data ports last agreed on *)
   mutable outs : out array option; (* the pins (outputs): functions of the state, which only [step] changes *)
+  driver : string option array; (* each pin's one driving instance (Core.Wiring.driver) *)
 }
 
 let reg_get inst (r : Core.reg) = I.to_int (T.reg inst.th r)
@@ -640,14 +641,13 @@ let create ?jitter ~(lookup : Ir.instance -> Core.process option) (prog : Ir.pro
         { cx; pr; th = T.thread pr })
       prog.instances
   in
-  (* one driver a pin (Core.Wiring) *)
-  (match
-     Core.Wiring.shared_drive
-       (List.map (fun i -> (i.cx.name, i.pr, fun (p : Core.pin) -> Option.map (fun pt -> pt.phys) (List.find_opt (fun pt -> pt.pin.p_id = p.p_id) i.cx.ports))) insts)
-   with
+  (* one driver a pin (Core.Wiring): refused, else the pin shows its driver *)
+  let placed = List.map (fun i -> (i.cx.name, i.pr, fun (p : Core.pin) -> Option.map (fun pt -> pt.phys) (List.find_opt (fun pt -> pt.pin.p_id = p.p_id) i.cx.ports))) insts in
+  (match Core.Wiring.shared_drive placed with
   | Some (k, names) -> unsupported "pin %s driven by %s (one driver a pin: tie two pins on the board)" (Trace.pin_name k) (String.concat " and " names)
   | None -> ());
-  { prog; insts; io; agree = Hashtbl.create 4; outs = None }
+  let driver = Array.init pins (Core.Wiring.driver placed) in
+  { prog; insts; io; agree = Hashtbl.create 4; outs = None; driver }
 
 let cycle t = t.io.cycle
 
@@ -694,15 +694,15 @@ let clock_agree t =
 
 let compute_outputs t =
   let o = Array.make pins { value = false; enable = false } in
-  let drv = Array.make pins false in
+  (* a pin shows its one driver (Core.Wiring); the instances reading it
+     (a slave reading SCK) do not *)
+  let shows inst k = match t.driver.(k) with None -> true | Some n -> n = inst.cx.name in
   List.iter
     (fun inst ->
       List.iter
         (fun pt ->
           let po = pout pt in
-          (* the first driver in chip order wins a pin shared by instances *)
-          if not drv.(pt.phys) then o.(pt.phys) <- { value = tb po.pin_o; enable = tb po.pin_oe || pt.uo };
-          if tb po.pin_oe then drv.(pt.phys) <- true)
+          if shows inst pt.phys then o.(pt.phys) <- { value = tb po.pin_o; enable = tb po.pin_oe || pt.uo })
         inst.cx.ports;
       List.iter
         (fun pt ->
@@ -715,8 +715,7 @@ let compute_outputs t =
               | Clock_out { clock; _ } ->
                   let ck = find_port inst.cx clock in
                   let v, e = clock_merge t inst clock in
-                  o.(ck.phys) <- { value = v; enable = e || ck.uo };
-                  if e then drv.(ck.phys) <- true (* a driver too: a later instance's port on the pin (a slave reading SCK) does not take it *)
+                  o.(ck.phys) <- { value = v; enable = e || ck.uo }
               | _ -> ());
               (* the lanes' pins show the leader's lanes *)
               List.iteri
