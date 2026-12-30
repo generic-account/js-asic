@@ -454,6 +454,7 @@ let configure cx pt (c : Core.coder) ~ev =
   let st = pt.st in
   pt.pp <- pp;
   pt.bank <- bank;
+  (match c.until with Some u when not (Core.net_ok u) -> unsupported "%s: until on cond %d, not Plain (Core.net_ok: a net is the entry's LUT output)" cx.name u.k | _ -> ());
   pt.coder <- Some c;
   set_st pt @@ { st with mode = bi 16 r.mode; xr = bi 3 r.xr; xc = bi 4 r.xc; xu = bi 3 r.xu; xcd = bi 11 r.xcd; a = (if a = 0 then I.zero 16 else w16 a); b = w16 b;
              cs = I.uresize st.cs pp.sb;
@@ -537,7 +538,11 @@ let put_cmd cx pt (item : Core.item) ~ev =
   | Seg { level; len } ->
       let len = ev len in
       if I.to_int len > 65535 then unsupported "%s: a segment of %d cycles" cx.name (I.to_int len);
-      let follow = match level with `Follow c -> pt.follow <- Some (find_entry cx c); true | _ -> false in
+      let follow =
+        match level with
+        | `Follow c -> if not (Core.net_ok c) then unsupported "%s: Seg Follow of cond %d, not Plain (Core.net_ok)" cx.name c.k; pt.follow <- Some (find_entry cx c); true
+        | _ -> false
+      in
       let f, wd = CmdI.item ~where ~coder:pt.coder ~lanes:false item ~v:(I.zero 16) ~n:1 ~len ~follow in
       (f, I.to_int wd)
 

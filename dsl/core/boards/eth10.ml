@@ -22,8 +22,7 @@
    start a collision so far ([busy] fired since the preamble's Put)
    jams after it (the preamble is finished, 4.2.3.2.4); else an On
    [busy] cuts the frame at once and jams on a fresh grid. The data from
-   the table and
-   the FCS (CRC-32, reflected: the register's low / high halves
+   the table and the FCS (CRC-32, reflected: the register's low / high halves
    inverted), then td high for TP_IDL (a 15-cycle segment) and td_en
    low, the inter-packet gap; after a collision the backoff (4.2.3.2.5)
    as the old board's (its LFSR, mask and slots, a link pulse every 256
@@ -31,13 +30,15 @@
 
    Receive: a first word hunts the SFD's end in the code (eth_rx: two
    1s, cells 0101; clock recovery may eat preamble bits) and reads the
-   first byte; then a repeating byte read, ended by [until lost]. Each
-   read is a 9-bit Get of an 8-bit word: bit 0 is the until marker
-   (core.ml "until count"), 1 for a whole byte; the partial byte at the
-   carrier's end has it 0 and is dropped. The thread sees the end as
-   [lost]'s level (a marker item queued behind the repeating word would
-   start at its end, but the schedule check does not model the gated
-   rule: a queued item ends a repeating word there). *)
+   first byte; then a repeating byte read, each result a byte, until
+   [lost]'s level: a whole byte not taken yet, then the Abort (the next
+   would be 48 cycles after the last, the carrier is lost 12 after it).
+   Not [until lost]: [lost] is a held entry and the chip's until net is
+   an entry's LUT output, before its hold (Core.net_ok: refused); a
+   Plain "no edge now" net would end the read at its first read without
+   an edge. Nor a marker item queued behind the read to see its end:
+   the schedule check does not model the gated rule (a queued item ends
+   a repeating word there). *)
 open Jscore
 open Core
 open Lib
@@ -119,12 +120,12 @@ let transmitter () =
 let receiver () =
   let rd = pin "rd" in
   proc "eth_rx" [ (rd, `In) ] (fun () ->
-      let rx_length = var "rx_length" 16 and v = var "v" 16 and b = var "b" 8 and crl = var "crl" 16 and crh = var "crh" 16 and st = var "st" 2 in
+      let rx_length = var "rx_length" 16 and v = var "v" 16 and crl = var "crl" 16 and crh = var "crh" 16 and st = var "st" 2 in
       let rx_bytes = chan ~to_host:true ~depth:64 "rx_bytes" and rx_status = chan ~to_host:true ~depth:4 "rx_status" in
       let lost = carrier rd in
-      let line = coder ~resync:Both ~until:lost ~code:Linecoder.eth_rx (rate (K 1) (K 2)) in
+      let line = coder ~resync:Both ~code:Linecoder.eth_rx (rate (K 1) (K 2)) in
       let put it = Put (rd, it, None) in
-      let byte = [ Set (b, Op (Shr, R v, K 1)); Push (rx_bytes, R b); Crc (crl, Some crh, crc32, R b, 8); Set (rx_length, Op (Add, R rx_length, K 1)) ] in
+      let byte = [ Push (rx_bytes, R v); Crc (crl, Some crh, crc32, R v, 8); Set (rx_length, Op (Add, R rx_length, K 1)) ] in
       [ { tr_name = "receive_frames";
           blocks =
             [ { name = "Start"; body = [ Config (rd, line) ] };
@@ -132,14 +133,13 @@ let receiver () =
               { name = "Arm";
                 body =
                   [ Abort (`Port rd); put (rx_word 8); put (rx_word ~rep:true 8); Set (rx_length, K 0); Set (crl, K 0xFFFF); Set (crh, K 0xFFFF);
-                    Wait ([ (Result rd, None) ], None); Get (rd, v, 9) ] @ byte };
+                    Wait ([ (Result rd, None) ], None); Get (rd, v, 8) ] @ byte };
               { name = "Bytes";
-                body = [ Wait ([ (Result rd, None); (Level lost, Some "End") ], None); Get (rd, v, 9); If (Ext (R v, 0, 1), byte, []); Goto "Bytes" ] };
-              (* the carrier lost (until ends the read at its next read): a
-                 whole byte not taken yet, then the status *)
+                body = [ Wait ([ (Result rd, None); (Level lost, Some "End") ], None); Get (rd, v, 8) ] @ byte @ [ Goto "Bytes" ] };
+              (* the carrier lost: a whole byte not taken yet, then the status *)
               { name = "End";
                 body =
-                  [ If (Ev (Result rd), [ Get (rd, v, 9); If (Ext (R v, 0, 1), byte, []) ], []);
+                  [ If (Ev (Result rd), Get (rd, v, 8) :: byte, []);
                     Set (st, K 0);
                     (* the residue of a good frame, its FCS included *)
                     If (Op (Or, Op (Ne, R crl, K 0x20E3), Op (Ne, R crh, K 0xDEBB)), [ Set (st, K 3) ], []);
