@@ -723,17 +723,25 @@ let status t name =
 let find_reg i name =
   match List.find_opt (fun (r : Core.reg) -> r.r_name = name) i.pr.regs with Some r -> r | None -> invalid_arg (Printf.sprintf "%s: no register %s" i.cx.name name)
 
+(* a host name's registers, part 0 first (Core.Host: [n], [n.1], ...) *)
+let parts i name =
+  let rec go k = match List.find_opt (fun (r : Core.reg) -> r.r_name = Core.Host.name name k) i.pr.regs with Some r -> r :: go (k + 1) | None -> [] in
+  match go 0 with [] -> [ find_reg i name ] | l -> l
+
 let write t name rname v =
   let i = inst t name in
   if status t name = Busy then invalid_arg (name ^ ": busy");
-  let r = find_reg i rname in
-  if r.r_kind <> `Param then invalid_arg (rname ^ ": not a param");
-  T.set_reg i.th r (B.uresize v 16)
+  let rs = parts i rname in
+  List.iteri
+    (fun k (r : Core.reg) ->
+      if r.r_kind <> `Param then invalid_arg (rname ^ ": not a param");
+      let lo = 16 * k in
+      T.set_reg i.th r (if lo >= B.width v then B.zero 16 else B.uresize (B.select v (min (B.width v - 1) (lo + 15)) lo) 16))
+    rs
 
 let read t name rname =
   let i = inst t name in
-  let r = find_reg i rname in
-  B.sel_bottom (T.reg i.th r) r.r_width
+  B.concat_lsb (List.map (fun (r : Core.reg) -> B.sel_bottom (T.reg i.th r) r.r_width) (parts i rname))
 
 let find_table i name =
   match List.find_opt (fun (x : Core.table) -> x.t_name = name) i.pr.tables with Some x -> x | None -> invalid_arg (Printf.sprintf "%s: no table %s" i.cx.name name)
@@ -752,9 +760,11 @@ let chan_of t name cname =
   let i = inst t name in
   match List.find_opt (fun c -> c.ch.c_name = cname) i.cx.chans with Some c -> c | None -> invalid_arg (Printf.sprintf "%s: no channel %s" name cname)
 
+(* a wide element is its words, low first (Core.Host), all or none *)
 let push t name cname v =
   let c = chan_of t name cname in
-  if Queue.length c.q >= c.ch.depth then (c.overflow <- true; false) else (Queue.add (B.to_int v land 0xFFFF) c.q; true)
+  let ws = List.init (Core.Host.words (B.width v)) (fun k -> B.to_int (B.uresize (B.select v (min (B.width v - 1) ((16 * k) + 15)) (16 * k)) 16)) in
+  if Queue.length c.q + List.length ws > c.ch.depth then (c.overflow <- true; false) else (List.iter (fun w -> Queue.add w c.q) ws; true)
 
 let pop t name cname =
   let c = chan_of t name cname in
