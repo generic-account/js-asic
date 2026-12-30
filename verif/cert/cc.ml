@@ -755,7 +755,11 @@ let exec px (op : B.op) ~(t : Lin.t) ?(q = k0 16) ?(pop_word = k0 16) ?(treached
     | B.Ldx { ra; off; _ } when off >= rel -> page_word px (page_ix (S.extract (S.add (List.nth isa.st.regs ra) (S.of_int ~width:16 (off - rel))) 9 0))
     | B.Ldx _ ->
         let a = x.mem_addr in
-        Hashtbl.fold (fun ad w acc -> S.ite (S.eq a (S.of_int ~width:a.width ad)) (S.of_int ~width:16 w) acc) px.cert.tdata (fresh "mem" 16)
+        (* named: a chain of lookups (sent's CRC: each index the word
+           before) stays one term per lookup, not the tables nested *)
+        let m = fresh "ldx" 16 in
+        assume (S.eq m (Hashtbl.fold (fun ad w acc -> S.ite (S.eq a (S.of_int ~width:a.width ad)) (S.of_int ~width:16 w) acc) px.cert.tdata (fresh "mem" 16)));
+        m
     | _ -> k0 16
   in
   let w = St.finish ~st0:isa.st x { time_w = low16 (w_of t); txr_w = S.ones St.nports; lvl_w = S.zero St.nports; drv_w = S.zero St.nports; busy_w = S.zero St.nports; mem_dout } in
