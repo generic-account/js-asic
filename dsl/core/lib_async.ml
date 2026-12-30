@@ -105,6 +105,11 @@ let clock_start k = [ Stamp k.c.lo; Set (k.c.hi, K 0) ]
 
 let sync k = [ Stamp k.tmp; If (Op (Ltu, R k.tmp, R k.c.lo), [ Set (k.c.hi, Op (Add, R k.c.hi, K 1)) ], []); Set (k.c.lo, R k.tmp) ]
 
+(* the clock from a stamp at most 2^16 cycles after the 32-bit time [r]
+   (a wait longer than 2^16 cycles with no sync, e.g. a Put waiting for
+   its character's turn, whose time is known from a grid) *)
+let sync_from k r = [ Stamp k.tmp; Set (k.c.hi, Op (Add, R r.hi, Op (Ltu, R k.tmp, R r.lo))); Set (k.c.lo, R k.tmp) ]
+
 (* x := a + b; x may be a or b *)
 let add32 k x a b = [ Set (k.tmp, Op (Add, R a.lo, R b.lo)); Set (x.hi, Op (Add, Op (Add, R a.hi, R b.hi), Op (Ltu, R k.tmp, R a.lo))); Set (x.lo, R k.tmp) ]
 

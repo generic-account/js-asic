@@ -37,7 +37,7 @@ let master () =
       let broken = var "broken" 1 and parity_bad = var "parity_bad" 1 and in_frame = var "in_frame" 1 in
       let bt = var "bt" 16 and half = var "half" 16 in
       let k = clock () in
-      let c11 = var32 "c11" and two = var32 "two" and tg = var32 "tg" and prev = var32 "prev" and dl = var32 "dl" and dexp = var32 "dexp" in
+      let c11 = var32 "c11" and two = var32 "two" and tg = var32 "tg" and prev = var32 "prev" and dl = var32 "dl" and dexp = var32 "dexp" and rf = var32 "rf" in
       let high = is_high rx and fall = falls rx in
       let crc = { width = 16; poly = 0x8005; lsb = true } in
       let rate = half_rate bt half in
@@ -48,6 +48,11 @@ let master () =
         (* de's word first: the one before it ends first (de leads tx by 1 us) *)
         [ Put (de, ones, None); Put (tx, Word { v = wv; n = K 11; drive = true; read = false; check = `No; rep = false; last = true; raw = false }, at) ]
         @ (if crc_it then [ Crc (crc16, crc, v, 8) ] else [])
+        (* the tx Put waited for its turn: the character before this one
+           started (the first: this one's start is near), the clock from
+           there (its Put may wait over 2^16 cycles) *)
+        @ (match at with Some _ -> sub32e k rf tg (K 4096) | None -> sub32 k tg c11 @ sub32e k rf { hi = k.rh; lo = k.rl } (K 4096))
+        @ sync_from k rf
         @ add32 k tg tg c11
       in
       let fin e = [ Abort (`Port rx); End e ] in
@@ -70,7 +75,7 @@ let master () =
       (* the request: DE 1 us before the first start bit, the characters back to back *)
       emit c
         ([ Pop (request, address); Pop (request, fn) ]
-        @ sync k @ add32e k tg k.c (K 8)
+        @ sync k @ add32e k tg k.c (K at_margin)
         @ [ Put (de, Seg { level = `High; len = K 60 }, Some tg.lo); Set (crc16, K 0xFFFF) ]
         @ add32e k tg tg (K 60)
         @ char ~at:tg.lo (R address) @ char (R fn)
@@ -97,12 +102,14 @@ let master () =
       (* no character of a frame in yet: the response timeout *)
       wait_until c k [ (Result rx, Some "got") ] dexp ~expired:"Timed_out";
       label c "Char_f";
-      (* in a frame: 3.5 characters of silence end it *)
+      (* in a frame: 3.5 characters of silence (to the next start bit) end it *)
       emit c (add32 k dl prev t3_5);
-      wait_until c k [ (Result rx, Some "got") ] dl ~expired:"Check";
+      wait_until c k [ (Fired fall, Some "fell") ] dl ~expired:"Check";
+      label c "fell";
+      emit c [ Wait ([ (Result rx, Some "got") ], None) ];
       label c "got";
       emit c
-        ([ Get (rx, w, 11) ] @ sync k
+        ([ Get (rx, w, 11); Abort (`Cond fall) ] @ sync k
         @ [ (* a stop bit 0 (or the second, without parity): a framing error *)
             If (Op (Or, Op (Eq, Ext (R w, 10, 1), K 0), Op (And, R no_parity, Op (Eq, Ext (R w, 9, 1), K 0))),
               [ Set (broken, K 1); Set (in_frame, K 1) ] @ copy32 prev k.c @ [ Goto "Char" ], []);
