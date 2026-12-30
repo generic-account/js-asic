@@ -160,17 +160,25 @@ let can_fd_node () =
                       Wait ([ (Taken can_tx, None) ], None) ]
                   @ flag_err
                   @ [ Set (pending, K 0); If (Op (Ne, R tx_errors, K 0), [ Set (tx_errors, Op (Sub, R tx_errors, K 1)) ], []); put (rd ~raw:true ~last:true 2); Goto "Intermission" ] };
-              (* lost: the word goes on as a read (its queued word dropped); on as a receiver *)
-              { name = "Lost1"; body = [ Set (transmitted, K 0); Set (lostv, K 1); get 13; Goto "Rx_id" ] };
-              { name = "Lost2"; body = [ Set (transmitted, K 0); Set (lostv, K 1); Goto "Rx_ext2" ] };
-              { name = "Lost3"; body = [ Set (transmitted, K 0); Set (lostv, K 1); Goto "Rx_ext3" ] };
+              (* lost: the word goes on as a read (its queued word dropped),
+                 and repeats unless the next read is queued by its end: put
+                 before its get (after IDE: the extended ID's top 5, or the
+                 control field's first 5 and 3 more; a loss in a word's last
+                 bit is not followed) *)
+              { name = "Lost1";
+                body =
+                  [ Set (transmitted, K 0); Set (lostv, K 1); put (rd 5); get 13; If (Ext (R v, 0, 1), got1 @ [ Goto "Rx_ext2" ], []) ]
+                  @ got1 @ [ get 5; Set (u, R v); put (rd 3); get 3; Set (v, Op (Or, Op (Shl, R u, K 3), R v)); Goto "Rx_ctl_b" ] };
+              { name = "Lost2"; body = [ Set (transmitted, K 0); Set (lostv, K 1); put (rd 14); get 5 ] @ got_top5 @ [ Goto "Rx_ext3" ] };
+              { name = "Lost3"; body = [ Set (transmitted, K 0); Set (lostv, K 1); put (rd 8); get 14 ] @ got14 @ [ Goto "Rx_ctl" ] };
               (* ---- reading a frame: each word put once the one before has read ---- *)
               { name = "Rx1"; body = [ Set (transmitted, K 0); get 14 ] };
               { name = "Rx_id"; body = [ If (Ext (R v, 0, 1), [ put (rd 5) ] @ got1 @ [ Goto "Rx_ext2" ], []); put (rd 8) ] @ got1 @ [ Goto "Rx_ctl" ] };
               { name = "Rx_ext2"; body = [ get 5; put (rd 14) ] @ got_top5 };
               { name = "Rx_ext3"; body = [ get 14; put (rd 8) ] @ got14 };
               (* DLC 0: the stuff count next, else the data *)
-              { name = "Rx_ctl"; body = [ get 8; If (Op (Eq, Ext (R v, 0, 4), K 0), [ put (rd ~raw:true 4) ] @ got_ctl @ [ Goto "Rx_sc" ], []); put (rd 8) ] @ got_ctl };
+              { name = "Rx_ctl"; body = [ get 8 ] };
+              { name = "Rx_ctl_b"; body = [ If (Op (Eq, Ext (R v, 0, 4), K 0), [ put (rd ~raw:true 4) ] @ got_ctl @ [ Goto "Rx_sc" ], []); put (rd 8) ] @ got_ctl };
               { name = "Rx_byte";
                 body =
                   [ get 8; inc k;
