@@ -41,6 +41,11 @@ let resolve ?(pull = true) l =
   else if List.exists (fun o -> o.enable) l then true
   else pull
 
+(* r5-w8b: the closed-loop peers' hooks (interp.mli): none here *)
+let closed _ ~nets:_ = ()
+let peer _ _ = ()
+let twin _ _ ~nets:_ ~others:_ = ()
+
 (* ---------------- The domain ---------------- *)
 
 (* What a run shows the outside: a pin's level issued at t ([bit]: a

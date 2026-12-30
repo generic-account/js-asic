@@ -26,20 +26,20 @@ let jtag st =
   let ir_sr = ref [||] and dr_sr = ref [||] in
   let dr_val = ref (Array.init dr_len (fun _ -> Random.State.bool st)) in
   let ir_all_ones v = v = (1 lsl ir_len) - 1 in
-  let tdo = S.pin bn "tdo" and tck = S.watch bn "tck" in
+  let tdo = pin bn "tdo" and tck = watch (bench_world bn 0) "tck" in
   let shift sr tdi = let n = Array.length sr in if n = 0 then sr else Array.init n (fun i -> if i = n - 1 then tdi else sr.(i + 1)) in
   let tick () =
     let _, rose, fell = tck () in
-    if not (S.lvl bn "trst") then state := S.Tlr;
+    if not (lvl bn "trst") then state := S.Tlr;
     if rose then (
-      let tdi = S.lvl bn "tdi" in
+      let tdi = lvl bn "tdi" in
       (match !state with
       | S.Cap_ir -> ir_sr := Array.init ir_len (fun i -> i = 0 || (i >= 2 && Random.State.bool st))
       | S.Cap_dr -> dr_sr := if ir_all_ones !ir then [| false |] else Array.copy !dr_val
       | S.Sh_ir -> ir_sr := shift !ir_sr tdi
       | S.Sh_dr -> dr_sr := shift !dr_sr tdi
       | _ -> ());
-      state := S.tap_next !state (S.lvl bn "tms");
+      state := S.tap_next !state (lvl bn "tms");
       if !state = S.Tlr then ir := 0);
     if fell then (
       (match !state with
@@ -59,9 +59,9 @@ let jtag st =
     List.iter (fun v -> ignore (I.push c h "tdi_bytes" (bits 8 v))) pushes;
     I.start c h name;
     step bn;
-    S.sim bn ~until:(fun () -> not (S.busy c h)) tick;
+    sim bn ~until:(fun () -> not (S.busy c h)) tick;
     ignore (drain c h "tdo_bytes");
-    S.sim_for bn (Scen.int_in st 0 40) tick
+    sim_for bn (Scen.int_in st 0 40) tick
   in
   transact "reset" [] [];
   for _ = 1 to Scen.int_in st 1 8 do

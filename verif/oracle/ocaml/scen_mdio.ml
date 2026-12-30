@@ -16,7 +16,7 @@ let mdio ~faults st =
   let c = chip bn 0 and m = "mdio_controller" in
   let addr = Random.State.int st 32 in
   let regs = Array.init 32 (fun _ -> Random.State.int st 0x10000) in
-  let phy = S.mdio_phy bn ~addr ~regs ~on_read:(fun _ -> ()) in
+  let phy = S.mdio_phy ~addr { S.regs; bmsr_reads = 0; ready_on = 0 } (bench_world bn 0) in
   Tap.notef "phy" "%d" addr;
   for i = 1 to Scen.int_in st 1 6 do
     let kind = Scen.pick st [ "read"; "read"; "write"; "write"; "poll" ] in
@@ -42,11 +42,11 @@ let mdio ~faults st =
     List.iter (fun (n, w, v) -> I.write c m n (bits w v)) params;
     I.start c m kind;
     step bn;
-    S.sim bn ~until:(fun () -> not (S.busy c m)) phy;
+    sim bn ~until:(fun () -> not (S.busy c m)) phy;
     if kind <> "write" then ignore (I.read c m "value");
-    S.sim_for bn (Scen.int_in st 0 50) phy
+    sim_for bn (Scen.int_in st 0 50) phy
   done;
-  S.sim_for bn 30 phy
+  sim_for bn 30 phy
 
 let () =
   Scen.register "mdio" (mdio ~faults:false);
