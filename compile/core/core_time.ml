@@ -141,7 +141,19 @@ let prune s =
      [m] does *)
   let m = lo - pipe - 1 in
   let old i = if i.fin + i.sp < m && i.start + i.sps < m && (i.dep >= inf || i.dep + i.sp < m) then { i with start = m; fin = m; dep = (if i.dep >= inf then inf else m); sps = 0; sp = 0 } else i in
-  let s = { s with ports = List.map (fun (p, x) -> (p, { x with items = List.map (fun i -> old (norm x i)) (keep x.items) })) s.ports } in
+  (* the port holds one result: past an untaken one, a later deposit is
+     dropped (an overrun the reference has too): once both are in the past
+     the later read holds nothing (else a read port whose results the
+     program leaves, a JTAG TMS read back, keeps every word it put) *)
+  let dropped l =
+    let rec go held = function
+      | [] -> []
+      | i :: r when i.read && (not i.rep) && i.dep < inf && i.dep + i.sp < m -> if held then { i with dep = inf } :: go true r else i :: go true r
+      | i :: r -> i :: go held r
+    in
+    go false l
+  in
+  let s = { s with ports = List.map (fun (p, x) -> (p, { x with items = List.map (fun i -> old (norm x i)) (keep (dropped x.items)) })) s.ports } in
   (* lnow is only compared with the items' times, the thread's t and T
      (each >= [floor]): below them every value of it acts the same, so it
      is raised to just below them (else a loop whose only waits are a full
@@ -496,7 +508,8 @@ let run1 (pg : L.program) k ~roots =
             let dep = i.dep in
             let s = wait_until { s with lnow = max s.lnow dep } (dep + sync) in
             let d2 = overrun_at x i rest in
-            if d2 < inf && s.t + pipe > d2 + 1 then raise (Miss (Printf.sprintf "pc %d: port %d overruns by %d cycles" s.pc p (s.t + pipe - d2 - 1)));
+            (* d2 <= the reference's Get (lnow): it overruns too *)
+            if d2 < inf && d2 > s.lnow && s.t + pipe > d2 + 1 then raise (Miss (Printf.sprintf "pc %d: port %d overruns by %d cycles" s.pc p (s.t + pipe - d2 - 1)));
             let items =
               List.map (fun j -> if j == i then { j with dep = (if j.rep && j.fin >= inf then dep + (j.n * ti.p_top) else inf) } else j) x.items
             in

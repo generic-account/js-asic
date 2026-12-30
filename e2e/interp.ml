@@ -117,8 +117,10 @@ let strict test = (String.length test > 5 && String.sub test 0 5 = "flag_") || L
 
 let strict_k test = Option.value (List.assoc_opt test strict_ks) ~default:4
 
+let core_lookup ii = if Sys.getenv_opt "E2E_REF" = Some "old" then None else Cref.lookup ii
+
 let tolerances test prog =
-  let tol = E2e_rules.tolerances prog in
+  let tol = E2e_rules.tolerances ~lookup:core_lookup prog in
   if strict test then (
     let k = strict_k test in
     fun _ -> { Trace.edge = k; gap = max_int; start = max k 4 })
@@ -129,7 +131,7 @@ let tolerances test prog =
    pins all [Edges] *)
 let rules test prog =
   let tol = tolerances test prog in
-  if strict test then fun p -> Trace.Edges (tol p) else E2e_rules.rules ~lookup:(fun ii -> if Sys.getenv_opt "E2E_REF" = Some "old" then None else Cref.lookup ii) ~tol prog
+  if strict test then fun p -> Trace.Edges (tol p) else E2e_rules.rules ~lookup:core_lookup ~tol prog
 
 let max_cycles test =
   match Sys.getenv_opt "E2E_MAX_CYCLES" with
