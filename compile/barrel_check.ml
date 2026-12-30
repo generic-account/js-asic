@@ -5,7 +5,7 @@
    do outside the thread.
 
    The environment is a stream of pseudo-random draws, taken in program
-   order by the ops that read the outside (IN, POP, CHK, PSTAT, TIME, EVT,
+   order by the ops that read the outside (IN, POP, PSTAT, TIME, EVT,
    RDP, TSMP, WAIT's source, PUSH's drop); the transforms keep those ops and
    their order, so both runs see the same values. At each blocking op an
    armed ~on entry may fire (a draw decides), cutting the op. A run stops
@@ -129,17 +129,12 @@ let step s ~events =
         let d = draw s in
         if nowait && d mod 8 = 0 then (s.r.(rd) <- 0; s.p <- true) else (s.r.(rd) <- (d lsr 3) land m16; s.p <- false);
         ev s "pop%d%s" ch (if pair then "p" else "")
-    | Chk { ch } -> s.z <- draw s mod 2 = 0; ev s "chk%d" ch
     | Out { p; r; n; f; msb } ->
         let k = count s n in
         (* the word as it goes out (wire order), and what it carries *)
         let v = if f.tx || f.seg then wire ~msb k s.r.(r) else 0 in
         ev s "out%d/%d=%d/%d" p k v (B.pf_bits f)
     | At { p } -> ev s "at%d" p
-    | Outc { p; ch; n; f; msb } ->
-        let d = draw s in
-        ev s "pop%d" ch;
-        ev s "out%d/%d=%d/%d" p n (wire ~msb n ((d lsr 3) land m16)) (B.pf_bits f)
     | In { r; p; n; al } ->
         let k = count s n in
         let d = draw s in
