@@ -1,1 +1,2 @@
 # NAME SRC E2E_MAX_CYCLES [bench env]: set 1 on the core
+arinc429 docs/studies/heldout-1-src 200000
