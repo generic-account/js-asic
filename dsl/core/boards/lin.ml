@@ -38,6 +38,12 @@ open Lib_async
 
 let ms = 60_000
 
+(* a slot's break At at least this far from the sync before it: the
+   commander's code from its sync (or a slot that overran) to the break's
+   Put, at the image's slots (was 128: on the RTL the wait to tb - 64
+   expired at once and the break word was late @T, cycle 295) *)
+let slot_lead = 1000
+
 (* ID -> PID (2.3.1.3): P0 = ID0 ^ ID1 ^ ID2 ^ ID4, P1 = not (ID1 ^ ID3 ^ ID4 ^ ID5) *)
 let protect x id = [ Set (x, Op (Or, id, Op (Shl, Par (Op (And, id, K 0x17)), K 6))); Set (x, Op (Or, R x, Op (Shl, Op (Xor, Par (Op (And, id, K 0x3A)), K 1), K 7))) ]
 
@@ -127,7 +133,7 @@ let node () =
       in
       (* ---------------- commander ---------------- *)
       let c = code "c:init" in
-      emit c ([ Set (role, K 1); Set (bit_time, R bit_cycles) ] @ set_half @ [ Config (tx, tx_c); Config (rx, rx_c) ] @ bit_times @ clock_start k @ add32e k tb k.c (K 128));
+      emit c ([ Set (role, K 1); Set (bit_time, R bit_cycles) ] @ set_half @ [ Config (tx, tx_c); Config (rx, rx_c) ] @ bit_times @ clock_start k @ add32e k tb k.c (K slot_lead));
       label c "c:Next";
       emit c
         ([ On []; Abort (`Port tx); Abort (`Port rx); Pop (schedule, el); Pop (schedule, eh) ]
@@ -137,7 +143,7 @@ let node () =
             Set (classic, Op (Or, Ext (R el, 10, 1), diagnostic (Op (And, R el, K 0x3F))));
             If (R publish, pop_data, []) ]
         (* the slot: its break at tb (at once if the slot before overran) *)
-        @ sync k @ add32e k dd k.c (K 128) @ [ if_lt32 tb dd (copy32 tb dd) [] ] @ sub32e k dd tb (K at_margin));
+        @ sync k @ add32e k dd k.c (K slot_lead) @ [ if_lt32 tb dd (copy32 tb dd) [] ] @ sub32e k dd tb (K at_margin));
       emit c [ Set (ph, K 1); Goto "f:wait" ];
       label c "c:brk";
       emit c
