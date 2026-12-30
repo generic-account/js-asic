@@ -32,7 +32,7 @@ let sbus2_sensor () =
         [ Wait ([ (Result sb_rx, None) ], Some (Within (us 240), Some "Lost")); Get (sb_rx, w, 12); Set (w, Op (Xor, R w, K 0xFFF));
           If (Op (Eq, Lib_async.char_stop ~parity:`Even w, K 0), [ Goto "Sync" ], []); Set (raw, Lib_async.char_data w) ]
       in
-      let send v = let cw, cn = Lib_async.char_word ~parity:`Even ~stop:2 v in Put (sb_tx, tx_word (Op (Xor, cw, K 0xFFF)) cn, None) in
+      let send ?last v = let cw, cn = Lib_async.char_word ~parity:`Even ~stop:2 v in Put (sb_tx, tx_word ?last (Op (Xor, cw, K 0xFFF)) cn, None) in
       let send_at v = let cw, cn = Lib_async.char_word ~parity:`Even ~stop:2 v in Put (sb_tx, tx_word (Op (Xor, cw, K 0xFFF)) cn, Some t) in
       let bitrev = List.fold_left (fun a i -> Op (Or, a, Op (Shl, Ext (R my_slot, i, 1), K (7 - i)))) (K 3) [ 0; 1; 2; 3; 4 ] in
       [ { tr_name = "serve";
@@ -56,7 +56,7 @@ let sbus2_sensor () =
               { name = "Answer";
                 body =
                   (* the ID At t before sb_oe's segments (the second waits for room: till t) *)
-                  [ send_at (R id); Put (sb_oe, Seg { level = `High; len = K (36 * bit) }, Some t); Put (sb_oe, Seg { level = `Low; len = K 0 }, None); send (Op (Shr, R value, K 8)); send (Op (And, R value, K 0xFF));
+                  [ send_at (R id); Put (sb_oe, Seg { level = `High; len = K (36 * bit) }, Some t); Put (sb_oe, Seg { level = `Low; len = K 0 }, None); send (Op (Shr, R value, K 8)); send ~last:true (Op (And, R value, K 0xFF)) (* the line idles after it *);
                   ]
                   @ Lib_async.after t (K (36 * bit)) @ [ report 1; Goto "Sync" ] };
               { name = "Lost"; body = [ report 3; Goto "Sync" ] } ] } ])

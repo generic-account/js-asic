@@ -28,15 +28,16 @@ let tamagawa_master () =
       let abs = result "abs" 16 and abs_hi = result (Host.name "abs" 1) 8 and abm = result "abm" 16 and abm_hi = result (Host.name "abm" 1) 8 in
       let cf = var "cf" 8 and x = var "x" 8 and w = var "w" 16 and b = var "b" 8 and t = var "t" 16 and bad = var "bad" 1 in
       let is k = Op (Eq, R id, K k) in
-      let send ?at v = let cw, cn = Lib_async.char_word v in Put (tx, tx_word cw cn, at) in
+      let send ?at ?(last = false) v = let cw, cn = Lib_async.char_word v in Put (tx, tx_word ~last cw cn, at) in
       (* the request: n fields from t + 2, DE from t *)
       let request fields =
         let n = List.length fields in
         let len = 2 + (n * 10 * bit) + 2 in
         (* the first field before DE's segments: DE's second waits for room *)
-        [ Stamp t; Set (t, Op (Add, R t, K lead)); Set (w, Op (Add, R t, K 2)); send ~at:w (List.hd fields);
+        [ Stamp t; Set (t, Op (Add, R t, K lead)); Set (w, Op (Add, R t, K 2)); send ~at:w ~last:(n = 1) (List.hd fields);
           Put (de, Seg { level = `High; len = K len }, Some t); Put (de, Seg { level = `Low; len = K 0 }, None) ]
-        @ List.map (fun v -> send v) (List.tl fields)
+        (* the last field last: the line idles after it, no underrun *)
+        @ List.mapi (fun i v -> send ~last:(i = n - 2) v) (List.tl fields)
         @ [ Set (t, Op (Add, R t, K len)); Put (rx, rx_word ~rep:true 10, Some t) ]
       in
       (* the next field into b (a bad delimiter: Framing), into the CRC *)
