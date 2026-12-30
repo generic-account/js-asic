@@ -20,6 +20,7 @@ let caps =
     ("modbus_start_bits", 1_200_000) (* r4-fit: two frames and a response timeout *);
     ("cec", 1_000_000);
     ("modbus", 1_000_000) (* r4-fit: done at 976651 (19200 baud, t3.5 121874) *);
+    ("lin", 700_000) (* W5e: the bench's run (slot 2's response ends ~582k); at 400k both chips were cut inside it *);
     ("sd", 900_000) (* W7b: init at 400 kHz, then the block read: ~830k *);
   ]
 
