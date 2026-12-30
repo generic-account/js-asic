@@ -304,12 +304,14 @@ let create (i : _ I.t) =
             (concat_lsb
                (List.init d ~f:(fun j ->
                   let jj = of_int ~width:(lb + 1) j in
-                  let k = uresize g.gk (lb + 1)
+                  (* all n = d bits taken (the coder's constant cells
+                     follow): the register has turned once *)
+                  let k = uresize (mux2 g.gfull (zero lb) g.gk) (lb + 1)
                   and n1 = uresize g.q0n (lb + 1) in
                   let s = jj +: k in
                   let s' = mux2 (s >: n1) (s -: n1 -:. 1) s in
                   (jj <=: n1)
-                  &: (g.q1v ==> (s <=: n1))
+                  &: (g.q1v ==> ((s <=: n1) &: ~:(g.gfull)))
                   ==> (bit m.sr j ==: mux (sel_bottom s' lb) (bits_lsb g.q0dat))))
              ==:. -1)
             (* until on: an RX word that may hunt has its pattern in the
@@ -348,6 +350,16 @@ let create (i : _ I.t) =
          clears it at the write, the RTL when it leaves the buffer);
          without the coder a word ends at its last read *)
       (if p.feat.coder then (m.cv |: ~:(m.full)) ==> eq m.cx_dn g.gfull else g.gfull ==> ~:(g.q0v))
+    ; (* all bits taken: of a word that has started; a coded TX word's
+         cells after that are constant ones (next_stop: a data cell ends
+         it; a raw word ends at its last cell) *)
+      (g.gfull &: g.q0v) ==> (g.q0s &: (g.gk ==: g.q0n))
+    ; (* a raw or uncoded TX word ends at the read that takes its last bit *)
+      (g.gfull &: g.q0v &: g.q0tx) ==> (K.con g &: ~:(g.q0raw))
+    ; (g.gfull &: g.q0v &: g.q0tx &: ~:(g.q0raw) &: ~:(g.q0seg) &: K.con g)
+      ==> (let module Cs = Linecoder.Step (Signal) in Cs.tconst ~sb:T.sb (mux g.cs bank))
+    ; (* a started word has had its first change: the coder is not fresh *)
+      (g.q0v &: g.q0s) ==> ~:(g.cfresh)
     ; eq m.cx_s g.cs
     ; eq m.cx_pl g.cpl
     ; eq m.xcoder g.xcd
@@ -399,9 +411,13 @@ let create (i : _ I.t) =
     ; (* the hunt's helpers *)
       eq m.hunt g.ghunt
     ; (g.q0v &: ~:(g.q0s) &: hs &: ~:(un &: ~:(g.q0tx) &: ~:(g.q0seg))) ==> eq g.gacc g.q0dat
+    ; (* until: an RX word not started holds the 1 at the top *)
+      (g.q0v &: ~:(g.q0s) &: un &: ~:(g.q0tx) &: ~:(g.q0seg)) ==> (g.gacc ==:. 1 lsl (d - 1))
     ; g.ghunt
       ==> (eq m.hh g.ghist
            &: (g.gk ==:. 0)
+           &: ~:(g.gfull)
+           &: hs
            &: mux2 un (g.gacc ==:. 1 lsl (d - 1)) (eq g.gacc g.q0dat)
            &: g.q0v
            &: g.q0s
@@ -429,7 +445,8 @@ let create (i : _ I.t) =
     ; g.q1v, "g_q1v"; m.full, "m_full"; g.q0tx, "g_q0tx"; m.cv, "m_cv"; g.gph, "g_ph"; g.gcnt, "g_cnt"
     ; g.gtgt, "g_tgt"; g.gseg, "g_seg"; m.cnt, "m_cnt"; m.pre, "m_pre"; m.ph, "m_ph"; ev.perd, "g_perd"
     ; ev.pech, "g_pech"; g.q0v, "g_q0v"; g.q0s, "g_q0s"; m.erd, "m_erd"; m.ech, "m_ech"; i.wr, "i_wr"
-    ; i.op, "i_op" ]
+    ; i.op, "i_op"; m.hunt, "m_hunt"; g.ghunt, "g_hunt"; g.gfull, "g_full"; g.q0rep, "g_q0rep"; g.q0keep, "g_q0keep"
+    ; m.lend, "m_lend"; ev.lend, "g_lend"; g.xu, "g_xu"; g.mode, "g_mode"; g.q0seg, "g_q0seg"; m.sfol, "m_sfol"; m.cx_pl, "m_cxpl"; g.cpl, "g_cpl"; g.cfresh, "g_cfresh"; g.q0raw, "g_q0raw"; m.cx_s, "m_cxs"; g.cs, "g_cs"; m.cx_dn, "m_cxdn"; g.glvl, "g_lvl" ]
     ~f:(fun (x, n) -> ignore (x -- n : Signal.t));
   (* named, so a counterexample trace shows which check fails *)
   let checks =
