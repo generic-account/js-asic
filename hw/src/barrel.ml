@@ -514,7 +514,7 @@ let create_probed (i : _ I.t) : _ O.t * probe =
   let t_wr = List.init threads ~f:(fun _ -> wire 1) in
   let treached =
     List.map2_exn tt t_wr ~f:(fun t wr_t ->
-      let now = ~:(msb (time -: t)) in
+      let now = let module Sm = Bisa_sem.Make (Signal) in Sm.t_reached ~time ~t in
       let st = wire 1 in
       st <== r (~:wr_t &: (st |: now));
       st |: now)

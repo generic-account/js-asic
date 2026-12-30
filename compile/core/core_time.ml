@@ -126,7 +126,7 @@ let key s =
          s.ports)
   in
   (s.pc, rel s.lnow, ports, (Option.map (fun (v, sp) -> (max (-1) (rel v), sp)) s.tT, s.tx), List.sort compare (List.map (fun (p, v) -> (p, Option.map (fun (v, sp) -> (rel v, sp)) v)) s.at),
-   (s.iss.base - s.t) mod (max 1 s.iss.g), List.map (fun (u, f) -> (u - s.t, f)) s.iss.last, s.lr, s.kv, List.map (fun (l, (v, _, sp)) -> (l, rel v, sp)) s.tv, (s.bd, s.al, s.cmpf, tag_key s))
+   (s.iss.base - s.t) mod (max 1 s.iss.g), (* an op 3 or more cycles before t holds nothing (separation <= 3) *) List.map (fun (u, f) -> (max (-3) (u - s.t), f)) s.iss.last, s.lr, s.kv, List.map (fun (l, (v, _, sp)) -> (l, rel v, sp)) s.tv, (s.bd, s.al, s.cmpf, tag_key s))
 
 (* drop items that ended and hold no result *)
 let prune s =
@@ -368,7 +368,7 @@ let run1 (pg : L.program) k ~roots =
       else (
         Hashtbl.add seen kk ();
         incr states;
-        if !states > (match Sys.getenv_opt "CT_BUDGET" with Some v -> int_of_string v | None -> 50_000) then (
+        if !states > (match Sys.getenv_opt "CT_BUDGET" with Some v -> int_of_string v | None -> 100_000) then (
           if Sys.getenv_opt "CT_DEBUG" <> None then (
             let h = Hashtbl.create 64 in
             Hashtbl.iter (fun (pc, _, _, _, _, _, _, _, _, _, _) () -> Hashtbl.replace h pc (1 + try Hashtbl.find h pc with Not_found -> 0)) seen;
@@ -383,7 +383,8 @@ let run1 (pg : L.program) k ~roots =
     let iss = copy_iss s.iss in
     let t = Tr.issue iss (facts op) in
     { s with t; iss }
-  and wait_until s v = if v > s.t then (let iss = copy_iss s.iss in Tr.wait iss v; { s with t = v; iss }) else s
+  (* the thread blocks until v: it goes at its first slot at or after v (Issue_rule.go) *)
+  and wait_until s v = if v > s.t then (let iss = copy_iss s.iss in let t = Tr.wait iss v in { s with t; iss }) else s
   and next s = go { s with pc = s.pc + 1 }
   and at_pc s pc = go { s with pc; trail = (if List.length s.trail > 12 then List.filteri (fun i _ -> i < 12) (pc :: s.trail) else pc :: s.trail) }
   and step s0 =
@@ -679,17 +680,16 @@ let run1 (pg : L.program) k ~roots =
             let ti = pt x in
             let i, rest = match reads s with i :: rest -> (i, rest) | [] -> assert false in
             let dep = i.dep in
-            let waited = dep + sync > s.t in
             let t_in = s.t and lnow0 = s.lnow in
             let s = wait_until { s with lnow = max s.lnow dep } (dep + sync) in
             (* the IN's take (its port write) in Window.take of the
                reference's: from the deposit as timed here (a blocked IN goes
-               at its first slot after it can: up to g - 1 later than the
-               grid wait_until restarts), and from lnow, as a deposit at any
+               at its first slot after it can: wait_until, Issue_rule.go),
+               and from lnow, as a deposit at any
                earlier cycle would have it (the event lnow is from may come at
                any phase of the port's: the reference takes at lnow, the IN
                when it is issued or readable) *)
-            let lag = max (s.t + pipe + (if waited then s.iss.g - 1 else 0) - s.lnow) (max t_in (lnow0 + sync + s.iss.g - 1) + pipe - lnow0) in
+            let lag = max (s.t + pipe - s.lnow) (max t_in (lnow0 + sync + s.iss.g - 1) + pipe - lnow0) in
             let _, hi = Jscore.Core.Window.take ~now:0 in
             if lag > hi then raise (Miss (Printf.sprintf "pc %d: the IN on port %d takes %d cycles after the reference's Get (past Window.take's %d)" s.pc p lag hi));
             let d2 = overrun_at x i rest in

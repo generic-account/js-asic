@@ -276,15 +276,18 @@ module Window = struct
   let abort_slack = Chip_pkg.Pkg.port_pipe + 1
   let abort ~now = (now, now + abort_slack)
 
-  (* an exact deadline [At_t r] armed at [now]: the RTL's T is reached
-     when (time - T) as a signed 16-bit difference is >= 0, so T lies in
-     [now, now + 2^15): reached at now + ((r - now) mod 2^16) when that
-     is below 2^15, else at once (a T already past, or 2^15 or more ahead);
-     [at_t_ok] says whether r is in range (Core_interp flags it, the
-     schedule check refuses a T that can be out of it) *)
+  (* an exact deadline [At_t r] armed at [now]: T is reached in the
+     first cycle from now where the ISA's compare holds
+     (Bisa_sem.t_reached: time - T as a signed 16-bit difference >= 0;
+     the one definition, imported over Ibits): at now + d, d = (r - now)
+     mod 2^16, when d <= 2^15, else at once (a T already past). [at_t_ok]
+     says whether r is in [now, now + 2^15) (Core_interp flags one
+     outside, the schedule check refuses a T that can be: at_t_span) *)
   let at_t_span = 0x8000
+  module Tr = Js_asic.Bisa_sem.Make (Ibits)
+  let reached ~time r = Ibits.to_bool (Tr.t_reached ~time:(Ibits.of_int ~width:16 time) ~t:(Ibits.of_int ~width:16 r))
   let at_t_ok ~now r = (r - now) land 0xFFFF < at_t_span
-  let at_t ~now r = let d = (r - now) land 0xFFFF in if d < at_t_span then now + d else now
+  let at_t ~now r = if reached ~time:now r then now else now + ((r - now) land 0xFFFF)
 
   (* a deadline [Within d] *)
   let within ~now d = (now + d, max_int)

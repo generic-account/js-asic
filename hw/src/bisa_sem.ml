@@ -167,6 +167,13 @@ module Make (C : Hardcaml.Comb.S) = struct
          | S_t -> treached
          | S_always -> C.vdd
          | S_never | S_free -> C.gnd))
+
+  (* T reached in this cycle (bisa.ml section 1 [2], the H4 compare):
+     time - T as a signed 16-bit difference is >= 0. The one definition:
+     the barrel RTL's flag (barrel.ml), the ISA props' ghost
+     (barrel_isa_props.ml) and the core's [At_t] (Core.Window.at_t, over
+     Ibits) all read it; the flag is sticky until T is written again *)
+  let t_reached ~time ~t = C.( ~: (msb (time -: t)) )
 end
 
 (* the bit count of OUT / IN with n from register rs: rs[3:0] - 1 is what
