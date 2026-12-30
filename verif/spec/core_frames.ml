@@ -49,6 +49,8 @@ type subject = {
   cuts : bool; (* armed Ons fire at any instant *)
   stop_after : int;
   stop_blocks : string list;
+  stop_at : (string * int) list; (* also end a path at a block entry where this var holds this value *)
+  cut_stops : bool; (* a cut ends the path at the next block entry *)
   lines : (string * string) list; (* pin -> the monitor's line name *)
   zip : (string * string * string) list; (* a line of two ports: line, tx pin (oe, tx), rx pin (rx) *)
   chans : (string * int) list; (* channel -> the width the standard gives its words *)
@@ -56,10 +58,11 @@ type subject = {
   restrict : (string * (S.t -> S.t)) list; (* a param's or var's start value: assumed *)
   start : (string * int) list; (* vars known at the start *)
   widths : (string * int) list; (* a param as the monitor reads it: its width *)
+  lanes_line : string; (* a lanes line's slots (4 a cell) *)
 }
 
-let subject ?(cuts = false) ?(stop_blocks = []) ?(zip = []) ?(chans = []) ?(states = []) ?(restrict = []) ?(start = []) ?(widths = []) ~name ~make ~tx ~bound ~fuel ~stop_after ~lines () =
-  { name; make; tx; bound; fuel; cuts; stop_after; stop_blocks; lines; zip; chans; states; restrict; start; widths }
+let subject ?(cuts = false) ?(stop_blocks = []) ?(stop_at = []) ?(cut_stops = true) ?(zip = []) ?(chans = []) ?(states = []) ?(restrict = []) ?(start = []) ?(widths = []) ?(lanes_line = "-/lanes") ~name ~make ~tx ~bound ~fuel ~stop_after ~lines () =
+  { name; make; tx; bound; fuel; cuts; stop_after; stop_blocks; stop_at; cut_stops; lines; zip; chans; states; restrict; start; widths; lanes_line }
 
 exception Stop of ending
 exception Drop of string (* not a run of the world (a Get with nothing to take, a Wait with nothing to end it) *)
@@ -86,7 +89,6 @@ type ctx = {
   mutable steps : int;
   mutable msgs : int;
   mutable cut : bool;
-  mutable last_cur : string;
   mutable fits : S.t list; (* pushed words within their channel's width *)
   zipped : (string, (S.t * S.t) list * S.t list) Hashtbl.t; (* line -> its tx slots (oe, tx), rx reads *)
 }
@@ -131,7 +133,7 @@ let rec cond_name (pr : Core.process) (c : Core.cond) =
 let ev_name pr (e : Core.event) =
   match e with
   | Fired c -> cond_name pr c
-  | Level c -> "level " ^ cond_name pr c
+  | Level c -> cond_name pr c
   | Taken p -> "taken " ^ p.p_name
   | Result p -> "result " ^ p.p_name
   | Flag p -> "flag " ^ p.p_name
@@ -140,6 +142,12 @@ let ev_name pr (e : Core.event) =
 
 (* the thread being run (the hooks look at its block for the bound) *)
 let cur_th : (unit -> Core.stmt list * string * Core.block list) ref = ref (fun () -> ([], "", []))
+let vars_of : (unit -> (string * S.t) list) ref = ref (fun () -> [])
+
+(* the block entry marker: a Stamp of a register no process has *)
+let mark : Core.reg = { r_name = "~entry"; r_id = -1; r_width = 16; r_kind = `Var }
+let marked (pr : Core.process) =
+  { pr with transactions = List.map (fun (t : Core.transaction) -> { t with blocks = List.map (fun (b : Core.block) -> { b with body = Core.Stamp mark :: b.body }) t.blocks }) pr.transactions }
 
 module Dfr = struct
   module V = SC
@@ -178,7 +186,7 @@ module Dfr = struct
              let hi = match S.to_bool (S.subst (fun y -> if y = x then Some S.tru else None) v) with Some h -> b = h | None -> b in
              cx.pend <- List.filter (fun e' -> e' != e) cx.pend;
              (match k with
-              | `Data c -> emit cx (Avail (c, hi))
+              | `Data c -> emit cx (Avail (c, hi)); if not hi then cx.msgs <- cx.msgs + 1
               | `Armed -> if hi then (emit cx Cut; cx.cut <- true)
               | `Ev n -> if hi && cx.fired = None then cx.fired <- Some n)
          | None -> ())
@@ -218,21 +226,31 @@ module Dfr = struct
           cx.pend <- (v, `Armed) :: cx.pend;
           v
 
-  (* each hook that touches the world: the bound, the instant *)
+  (* each hook that touches the world: the bound *)
   let hook cx =
     cx.steps <- cx.steps + 1;
     if cx.steps > cx.sb.fuel then raise (Bound (Printf.sprintf "fuel %d" cx.sb.fuel));
-    let pc, cur, blocks = !cur_th () in
-    let at_entry = (match List.find_opt (fun (b : Core.block) -> b.name = cur) blocks with Some b -> pc == b.body | None -> false) || cur <> cx.last_cur in
-    cx.last_cur <- cur;
-    if at_entry && cx.toks <> [] && (cx.msgs >= cx.sb.stop_after || cx.cut || List.mem cur cx.sb.stop_blocks) then
-      raise (Stop (Again (Option.value ~default:cur (List.assoc_opt cur cx.sb.states))));
     cx.checked <- [];
     cx.fired <- None
 
+  (* a block's entry (the marker [paths] puts first in every block): the
+     path ends here once it has its messages, after a cut, or at a stop
+     block *)
+  let entry cx =
+    let _, cur, _ = !cur_th () in
+    let stop_at = List.exists (fun (n, k) -> match List.assoc_opt n (!vars_of ()) with Some v -> S.to_int v = Some k | None -> false) cx.sb.stop_at in
+    if cx.toks <> [] && (cx.msgs >= cx.sb.stop_after || (cx.cut && cx.sb.cut_stops) || List.mem cur cx.sb.stop_blocks || stop_at) then
+      raise (Stop (Again (Option.value ~default:cur (List.assoc_opt cur cx.sb.states))))
+
   let tick cx = cx.instant <- cx.instant + 1
 
-  let const_n (n : S.t) = match S.to_int n with Some k -> k | None -> raise (CI.Unsupported "a word of a run-time bit count")
+  (* a run-time bit count: one path per value (the core's words are 1..16 bits) *)
+  let const_n cx (n : S.t) =
+    match S.to_int n with
+    | Some k -> k
+    | None ->
+        let rec pick k = if k > 16 then raise (Drop "a word of a count outside 1..16") else if decide cx (S.eq n (S.of_int ~width:n.width k)) then k else pick (k + 1) in
+        pick 1
 
   let zip_of cx (p : Core.pin) ~role = List.find_opt (fun (_, t, r) -> (role = `Tx && t = p.p_name) || (role = `Rx && r = p.p_name)) cx.sb.zip
 
@@ -241,6 +259,24 @@ module Dfr = struct
     let t, r = Option.value ~default:([], []) (Hashtbl.find_opt cx.zipped line) in
     let rec go t r = match (t, r) with (oe, tx) :: t', rx :: r' -> emit cx (Bit { line; oe; tx; rx }); go t' r' | _ -> (t, r) in
     Hashtbl.replace cx.zipped line (go t r)
+
+  (* a zipped line at the path's end: the side with fewer slots padded,
+     the tx side by its idle (the port idles at its coder's level: drives
+     it unless Released), the rx side by reads the program never took *)
+  let zend cx =
+    List.iter
+      (fun (line, tpin, _) ->
+        let t, r = Option.value ~default:([], []) (Hashtbl.find_opt cx.zipped line) in
+        let idle =
+          match List.find_map (fun ((p : Core.pin), _) -> if p.p_name = tpin then Hashtbl.find_opt cx.coders p.p_id else None) (!pr_of ()).pins with
+          | Some c -> (S.of_bool (c.idle <> Released), S.of_bool (c.idle = High))
+          | None -> (S.fls, S.fls)
+        in
+        let nt = List.length t and nr = List.length r in
+        let t = t @ List.init (max 0 (nr - nt)) (fun _ -> idle) and r = r @ List.init (max 0 (nt - nr)) (fun _ -> fresh cx ("unread[" ^ line ^ "]") 1) in
+        Hashtbl.replace cx.zipped line (t, r);
+        zflush cx line)
+      cx.sb.zip
 
   let slot cx (p : Core.pin) ~oe ~tx ~rx =
     match (zip_of cx p ~role:`Tx, zip_of cx p ~role:`Rx) with
@@ -259,11 +295,13 @@ module Dfr = struct
   let put cx _ (p : Core.pin) (item : Core.item) ~at:_ ~ev =
     hook cx;
     let coder = Hashtbl.find_opt cx.coders p.p_id in
-    (match coder with Some c when c.lanes <> [] -> raise (CI.Unsupported "a lanes line") | Some c when c.hunt -> raise (CI.Unsupported "a hunting word") | _ -> ());
+    let lanes = match coder with Some c -> c.lanes <> [] | None -> false in
+    (match coder with Some c when c.hunt -> raise (CI.Unsupported "a hunting word") | _ -> ());
     (match item with
+     | Word { drive = true; _ } when lanes -> raise (CI.Unsupported "a driven lanes word")
      | Word { v; n; drive; read; rep; _ } ->
-         let n = const_n (ev n) in
-         let _, wd = Cmd.item ~where:"frames" ~coder ~lanes:false item ~v:(ev v) ~n ~len:(S.zero 16) ~follow:false in
+         let n = const_n cx (ev n) in
+         let _, wd = Cmd.item ~where:"frames" ~coder ~lanes item ~v:(ev v) ~n ~len:(S.zero 16) ~follow:false in
          if read then Hashtbl.replace cx.queues p.p_id (Option.value ~default:[] (Hashtbl.find_opt cx.queues p.p_id) @ [ { n; rep; drive; wd; taken = 0 } ])
          else if rep then raise (CI.Unsupported "a repeating word that does not read")
          else
@@ -285,14 +323,21 @@ module Dfr = struct
     in
     let r, rest = head () in
     if r.n <> n then raise (CI.Unsupported (Printf.sprintf "a Get of %d bits of a %d-bit word" n r.n));
+    let coder = Hashtbl.find_opt cx.coders p.p_id in
+    let lanes = match coder with Some c -> c.lanes <> [] | None -> false in
     let rx = List.init n (fun _ -> fresh cx (Printf.sprintf "rx[%s]" p.p_name) 1) in
-    List.iteri (fun j b -> slot cx p ~oe:(S.of_bool r.drive) ~tx:(if r.drive then S.bit r.wd j else S.fls) ~rx:b) rx;
-    (* the port's q: the first bit at q[16 - n] *)
-    let q = if n < 16 then S.concat (S.concat_list (List.rev rx)) (S.zero (16 - n)) else S.concat_list (List.rev rx) in
+    if lanes then List.iter (fun b -> emit cx (Bit { line = cx.sb.lanes_line; oe = S.fls; tx = S.fls; rx = b })) rx
+    else List.iteri (fun j b -> slot cx p ~oe:(S.of_bool r.drive) ~tx:(if r.drive then S.bit r.wd j else S.fls) ~rx:b) rx;
+    (* the port's q: the first bit at q[16 - n]; a lanes word's n bits as
+       read, the first at the top of the low n (core.ml) *)
+    let q =
+      if lanes then S.zext (S.concat_list rx) 16
+      else if n < 16 then S.concat (S.concat_list (List.rev rx)) (S.zero (16 - n)) else S.concat_list (List.rev rx)
+    in
     r.taken <- r.taken + 1;
     if not r.rep then Hashtbl.replace cx.queues p.p_id rest;
     tick cx;
-    CI.Go (Cmd.result ~coder:(Hashtbl.find_opt cx.coders p.p_id) ~lanes:false ~n q)
+    CI.Go (Cmd.result ~coder ~lanes ~n q)
 
   let abort cx _ = function
     | `Port (p : Core.pin) -> hook cx; Hashtbl.replace cx.queues p.p_id []; CI.Go ()
@@ -329,23 +374,38 @@ module Dfr = struct
     tick cx;
     CI.Go v
 
-  let stamp cx = fresh cx "stamp" 16
+  let stamp cx =
+    match !cur_th () with
+    | Core.Stamp r :: _, _, _ when r == mark -> entry cx; S.zero 16
+    | _ -> fresh cx "stamp" 16
 end
 
 module T = CI.Make (Dfr)
 
 let mk_ctx sb script =
   { sb; toks = []; pc = []; script; taken = []; alts = []; coders = Hashtbl.create 8; queues = Hashtbl.create 8; cnt = Hashtbl.create 16; memo = Hashtbl.create 32; instant = 0; pend = []; fired = None; checked = [];
-    steps = 0; msgs = 0; cut = false; last_cur = ""; fits = []; zipped = Hashtbl.create 2 }
+    steps = 0; msgs = 0; cut = false; fits = []; zipped = Hashtbl.create 2 }
 
 (* the paths of a subject's transaction *)
 let paths (sb : subject) : path list * string list =
-  let pr = sb.make () in
+  let pr = marked (sb.make ()) in
   Dfr.pr_of := (fun () -> pr);
   let tr = match List.find_opt (fun (t : Core.transaction) -> t.tr_name = sb.tx) pr.transactions with Some t -> t | None -> failwith ("core frames: no transaction " ^ sb.tx) in
   (* params and vars: symbols of their width, named as the monitors read them *)
   let params = List.filter_map (fun (r : Core.reg) -> if r.r_kind = `Param then Some (r.r_name, S.var ("param#" ^ r.r_name) r.r_width) else None) pr.regs in
-  last_params := List.map (fun (n, (v : S.t)) -> match List.assoc_opt n sb.widths with Some w when w <> v.width -> (n, S.zext v w) | _ -> (n, v)) params;
+  (* a host value of several registers (Core.Host: word k of [name] is
+     name#k) as the monitors read it: the words high first *)
+  let host =
+    List.filter_map
+      (fun (n, _) ->
+        match Core.Host.word n with
+        | base, 0 ->
+            let ws = List.filter_map (fun (m, v) -> match Core.Host.word m with b, k when b = base -> Some (k, v) | _ -> None) params in
+            Some (base, S.concat_list (List.map snd (List.sort (fun (a, _) (b, _) -> compare b a) ws)))
+        | _ -> None)
+      params
+  in
+  last_params := List.map (fun (n, (v : S.t)) -> match List.assoc_opt n sb.widths with Some w when w <> v.width -> (n, S.zext v w) | _ -> (n, v)) host;
   let out = ref [] and nc = ref [] in
   let todo = ref [ [] ] in
   while !todo <> [] do
@@ -354,6 +414,7 @@ let paths (sb : subject) : path list * string list =
     let cx = mk_ctx sb script in
     let th = T.thread pr in
     cur_th := (fun () -> (th.pc, th.cur, th.blocks));
+    vars_of := (fun () -> List.map (fun (r : Core.reg) -> (r.r_name, Hashtbl.find th.regs r.r_id)) pr.regs);
     List.iter
       (fun (r : Core.reg) ->
         let v =
@@ -382,6 +443,7 @@ let paths (sb : subject) : path list * string list =
     in
     (match ending with
      | Some ending ->
+         Dfr.zend cx;
          let vars = List.map (fun (r : Core.reg) -> (r.r_name, S.extract (Hashtbl.find th.regs r.r_id) (r.r_width - 1) 0)) pr.regs in
          out := { variant = 0; pc = cx.pc; toks = List.rev cx.toks; ending; vars = ("~fits", S.ands cx.fits) :: vars; env = [] } :: !out
      | None -> ());
@@ -408,14 +470,23 @@ let depth = Frames.depth
 
 let subjects =
   [ subject ~name:"uart_tx" ~make:B.Uart.transmitter ~tx:"send_bytes" ~bound:(Printf.sprintf "%d characters" depth) ~fuel:(40 * depth) ~stop_after:depth ~lines:[ ("tx", "tx/rx") ] ~chans:[ ("tx_data", 8) ] ();
-    subject ~name:"uart_rx" ~make:B.Uart.receiver ~tx:"receive_bytes" ~bound:(Printf.sprintf "%d characters" depth) ~fuel:(40 * depth) ~stop_after:depth ~lines:[ ("rx", "tx/rx") ] ~chans:[ ("rx_data", 9) ] () ]
+    subject ~name:"uart_rx" ~make:B.Uart.receiver ~tx:"receive_bytes" ~bound:(Printf.sprintf "%d characters" depth) ~fuel:(40 * depth) ~stop_after:depth ~lines:[ ("rx", "tx/rx") ] ~chans:[ ("rx_data", 9) ] ();
+    subject ~name:"spi_target" ~make:B.Spi.target ~tx:"serve" ~bound:(Printf.sprintf "%d host words, CS anywhere" depth) ~fuel:(60 * depth) ~cuts:true ~stop_after:depth ~stop_blocks:[ "Command" ] ~lines:[]
+      ~zip:[ ("miso/mosi", "miso", "mosi") ] ~chans:[ ("read_data", 8); ("writes", 16) ] ();
+    (* dummy 0 is the core program's Bad_length (one Word of 1..16 clocks, W5d): the bound starts at 1 *)
+    subject ~name:"qspi_read" ~make:B.Qspi.flash_reader ~tx:"fast_read_quad" ~bound:"length <= 2, 1 <= dummy <= 8" ~fuel:100 ~stop_after:99 ~lines:[ ("io0", "io0/io1") ] ~chans:[ ("data", 8) ]
+      ~restrict:[ ("length", Frames.le 16 2); ("dummy", fun v -> S.band (Frames.le 8 8 v) (S.neq v (S.zero 8))) ] ();
+    subject ~name:"qspi_poll" ~make:B.Qspi.flash_reader ~tx:"wait_ready" ~bound:"max_polls <= 2" ~fuel:100 ~stop_after:99 ~lines:[ ("io0", "io0/io1") ] ~restrict:[ ("max_polls", Frames.le 16 2) ] () ]
 
 let find n = match List.find_opt (fun s -> s.name = n) subjects with Some s -> s | None -> failwith ("core frames: no subject " ^ n)
 
 (* each subject's monitor: Frames' (the one definition), with its teeth run *)
 let monitors : (string * string * (path -> (string * S.t) list) * (path -> S.t list) option) list =
   [ ("uart_tx", "8E1 encoder: every byte popped is sent exactly", Frames.Uart.tx, None);
-    ("uart_rx", "8E1 decoder: valid char -> its byte; bad parity/stop -> error word", Frames.Uart.rx, None) ]
+    ("uart_rx", "8E1 decoder: valid char -> its byte; bad parity/stop -> error word", Frames.Uart.rx, None);
+    ("spi_target", "mode 0 register target: command, writes to host, reads from host, CS anywhere", Frames.Spi.target, None);
+    ("qspi_read", "1-1-4 fast read: CS#, 6Bh, address, dummy, data bytes", Frames.Qspi.read, None);
+    ("qspi_poll", "status poll: CS#, 05h, WIP", Frames.Qspi.poll, None) ]
 
 let all ?(only = []) () =
   List.concat_map
