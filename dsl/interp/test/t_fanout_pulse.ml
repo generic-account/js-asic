@@ -156,7 +156,7 @@ let cec () =
    frame (8.x settling); then the bus idle (high) for a stop condition.
 
    The bus: the controller's dali_tx (uo 0, high at rest) and a control
-   gear model, either pulling low wins; dali_rx (ui 0) is the bus. The
+   gear model, either pulling low wins; dali_rx (ui 0; the monitor's ui 1) is the bus. The
    gear decodes nothing: 7 ms after a frame (the bus quiet that long since
    its last edge) it answers each forward frame with the next of [answers]
    (Manchester at Te). [collide]: at that cycle it pulls the bus low for
@@ -176,7 +176,7 @@ type gear = {
 }
 
 let dali_bench ~answers ~collide =
-  let bn = bench [ Proto.ir Dali.dali_board ] [ ("bus", [ (0, uo 0); (0, ui 0) ]) ] in
+  let bn = bench [ Proto.ir Dali.dali_board ] [ ("bus", [ (0, uo 0); (0, ui 0); (0, ui 1) ]) ] in
   let te = 25000 in
   (* a peer (Harness.peer): on the RTL its own copy answers the RTL's frames *)
   let gear (w : world) =
