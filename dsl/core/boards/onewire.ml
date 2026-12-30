@@ -1,8 +1,8 @@
 (* dsl/fanout/onewire.ml (1-Wire master, standard speed and overdrive,
    AN126 / AN187 / AN27) and dsl/interp/test/protos.ml's Onewire_device
    in the core, with the old host names: master params rom_command (2),
-   rom (64: rom, rom.1, rom.2, rom.3, Core.Host), writes, reads, crc_last,
-   pullup (26: pullup, pullup.1), alarm; results crc_ok, found (64),
+   rom (64: rom, rom#1, rom#2, rom#3, Core.Host), writes, reads, crc_last,
+   pullup (26: pullup, pullup#1), alarm; results crc_ok, found (64),
    last; FIFOs tx_bytes / rx_bytes; pins dq (open drain), spu (out);
    transactions reset, standard_speed, command, search_first,
    search_next; fail codes Bus_short 0, No_presence 1, No_devices 2,
@@ -79,7 +79,7 @@ let master () =
   proc "onewire_master" [ (dq, `Od); (spu, `Out) ] (fun () ->
       let rom_command = param "rom_command" 2 and writes = param "writes" 8 and reads = param "reads" 8 and crc_last = param "crc_last" 1 in
       let rom = List.init 4 (fun k -> param (Host.name "rom" k) 16) in
-      let pullup = param "pullup" 16 and pullup1 = param "pullup.1" 10 and alarm = param "alarm" 1 in
+      let pullup = param "pullup" 16 and pullup1 = param (Host.name "pullup" 1) 10 and alarm = param "alarm" 1 in
       let crc_ok = result "crc_ok" 1 and last = result "last" 1 and found = List.init 4 (fun k -> result (Host.name "found" k) 16) in
       let fast = var "fast" 1 and present = var "present" 1 in
       let rom_no = List.init 4 (fun k -> var (Host.name "rom_no" k) 16) in
@@ -93,9 +93,11 @@ let master () =
       (* each slot length a constant, chosen by fast (the schedule check
          times constant segments) *)
       let by_speed f = [ If (R fast, f overdrive, f standard) ] in
-      let speed = by_speed (fun sp -> [ Config (dq, slot_coder sp) ]) in
-      (* the load-time Configs (Core.Load): spu low, dq at standard *)
-      let init = [ Config (spu, coder ~idle:Low (rate (K 1) (K 1))); Config (dq, slot_coder standard) ] @ speed in
+      let overdrive_cfg = [ Config (dq, slot_coder overdrive) ] in
+      (* the load-time Configs (Core.Load): spu low, dq at standard (no
+         DRV: at standard speed the reset's low is the first item, cycle
+         0); overdrive's Config after them (with its DRV) *)
+      let init = [ Config (spu, coder ~idle:Low (rate (K 1) (K 1))); Config (dq, slot_coder standard); If (R fast, overdrive_cfg, []) ] in
       let slot lo rel = [ Put (dq, Seg { level = `Low; len = K lo }, None); Put (dq, Seg { level = `Released; len = K rel }, None) ] in
       let write_bit e = by_speed (fun sp -> [ If (e, slot sp.lo1 sp.rel1, slot sp.lo0 sp.rel0) ]) in
       let read_bit r = by_speed (fun sp -> [ Put (dq, Seg { level = `Low; len = K sp.lo1 }, None) ]) @ [ Put (dq, rx_word 1, None); Get (dq, r, 1) ] in
@@ -131,7 +133,7 @@ let master () =
         emit c (init @ reset_pulse @ [ Set (b, Idx (rom_bytes, R rom_command)) ]);
         write_bits c (R b) 8;
         (* 3C / 69: the rest at overdrive *)
-        emit c [ If (bit (R rom_command) 1, [ Set (fast, K 1) ] @ speed, []) ];
+        emit c [ If (bit (R rom_command) 1, [ Set (fast, K 1) ] @ overdrive_cfg, []) ];
         let no_rom = fresh c "norom" in
         emit c [ If (bit (R rom_command) 0 ==: K 0, [ Goto no_rom ], []) ];
         List.iter (fun r -> write_bits c (R r) 16) rom;
