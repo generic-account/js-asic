@@ -230,8 +230,8 @@ Load (program, data, rings, CRC polys, cond entries, nets, **the coder
 bank and each port's coder word**), params / results / vars by page word,
 push / pop, status, start / stop. Kept: hsnap (R5: untorn reads; built in
 W3b, token `hsnap` of C / R5, ~0 measured at R5: 17 flops), the 1P yield
-(F3, built in W3b), odr (R6', +0.37k: od oe from the next state; left to
-W3, which owns tport), the chip ID. Glue (pin mux, clock nets, pin drivers, sync) ~19.9k.
+(F3, built in W3b), odr (R6': od oe from the next state; built in W3c, tport 6, +0.69k
+measured at R5), the chip ID. Glue (pin mux, clock nets, pin drivers, sync) ~19.9k.
 
 ### 3.6 Budget
 
