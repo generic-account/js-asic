@@ -1,6 +1,7 @@
 (* Board tests: fanout boards with a clock (biss, hdlc, i2s, jtag, mdio;
    qspi and sd are in t_fanout_lanes, ps2 in t_fanout_pulse), each against a behavioural model of the other side
-   written here. A model runs before each cycle and sees every net's level
+   written here (a peer of a clock the chip drives: Harness.peer, a copy
+   per side in the e2e). A model runs before each cycle and sees every net's level
    of the cycle before; what it drives is on its net from this cycle on, so
    it answers an edge on the wire 1 cycle later. Expected values come from
    the standard each protocol cites (in the comments). *)
@@ -13,38 +14,7 @@ let ui = Proto.ui and uo = Proto.uo and uio = Proto.uio
 
 (* ---------------- Models ---------------- *)
 
-let lvl bn name = match bn.last.(net bn name) with Some v -> v | None -> true
-
-(* A driver a model sets: None released, Some v driven. *)
-let pin bn name =
-  let r = ref None in
-  drive bn name (fun _ -> Option.map (fun v -> { I.value = v; enable = true }) !r);
-  r
-
-let sim ?(limit = 20_000_000) bn ~until tick =
-  let n = ref 0 in
-  while not (until ()) do
-    if !n >= limit then failwith (Printf.sprintf "sim: not after %d cycles (at %d)" limit bn.now);
-    tick ();
-    step bn;
-    incr n
-  done
-
-let sim_for bn n tick =
-  for _ = 1 to n do
-    tick ();
-    step bn
-  done
-
-(* A net's level and its edges, for a model: [w ()] once a cycle gives
-   (level, rose, fell) of the cycle before. *)
-let watch bn name =
-  let prev = ref true in
-  fun () ->
-    let v = lvl bn name in
-    let r = (v, v && not !prev, (not v) && !prev) in
-    prev := v;
-    r
+(* lvl, pin, watch, sim, sim_for, peer: Harness *)
 
 let busy c inst = I.status c inst = I.Busy
 let rises l = List.filter_map (fun (c, v) -> if v then Some c else None) l
@@ -63,13 +33,17 @@ let of_lsb l = List.fold_right (fun b a -> (a lsl 1) lor if b then 1 else 0) l 0
    PRE and ST (01) it takes OP, PHYAD, REGAD; on a read it drives TA's
    second bit (0) and DATA, each just after a rise (22.3.4: 0..300 ns), and
    lets go after the rise that reads D0. [on_read reg] counts reads. *)
-let mdio_phy bn ~addr ~regs ~on_read =
-  let out = pin bn "mdio" and mdc = watch bn "mdc" in
+type phy = { regs : int array; mutable bmsr_reads : int (* reads of register 1 *); mutable ready_on : int (* BMSR's bit 5 set at this read (0: never) *) }
+
+let mdio_phy ~addr (p : phy) (w : world) =
+  let regs = p.regs in
+  let on_read r = if r = 1 then (p.bmsr_reads <- p.bmsr_reads + 1; if p.bmsr_reads = p.ready_on then regs.(1) <- regs.(1) lor 0x20) in
+  let out = w.pin "mdio" and mdc = watch w "mdc" in
   let hist = ref 0 and st = ref `Idle and n = ref 0 and hdr = ref 0 and data = ref 0 in
   fun () ->
     let _, rose, _ = mdc () in
     if rose then (
-      let b = if lvl bn "mdio" then 1 else 0 in
+      let b = if w.lvl "mdio" then 1 else 0 in
       match !st with
       | `Idle ->
           hist := ((!hist lsl 1) lor b) land 7;
@@ -110,15 +84,14 @@ let mdio () =
   print_endline "mdio: write, read back, absent PHY, poll (PHY model)";
   let bn = bench [ Proto.ir Mdio.mdio_board ] [ ("mdc", [ (0, uo 0) ]); ("mdio", [ (0, uio 0) ]) ] in
   let c = chip bn 0 and m = "mdio_controller" in
-  let regs = Array.make 32 0 in
-  let bmsr_reads = ref 0 in
-  regs.(1) <- 0x7809;
-  let phy =
-    mdio_phy bn ~addr:3 ~regs ~on_read:(fun r ->
-        if r = 1 then (
-          incr bmsr_reads;
-          if !bmsr_reads = 3 then regs.(1) <- regs.(1) lor 0x20))
+  let model =
+    peer bn (fun w ->
+        let p = { regs = Array.make 32 0; bmsr_reads = 0; ready_on = 3 } in
+        p.regs.(1) <- 0x7809;
+        (p, mdio_phy ~addr:3 p w))
   in
+  let p = model.mine and phy = model.tick in
+  let regs = p.regs in
   let transact name params =
     List.iter (fun (n, w, v) -> I.write c m n (bits w v)) params;
     I.start c m name;
@@ -146,13 +119,14 @@ let mdio () =
     (transact "poll"
        [ ("phy", 5, 3); ("register", 5, 1); ("mask", 16, 0x20); ("want", 16, 0x20); ("interval", 24, 500); ("tries", 8, 5) ]);
   check_eq "poll: done" show_status I.Done (I.status c m);
-  check_eq "poll: BMSR reads" show_int 3 !bmsr_reads;
+  check_eq "poll: BMSR reads" show_int 3 p.bmsr_reads;
   check_eq "poll: value" show_hex 0x7829 (int (I.read c m "value"));
-  bmsr_reads := 0;
-  regs.(1) <- 0x7809;
+  each model (fun p ->
+      p.bmsr_reads <- 0;
+      p.regs.(1) <- 0x7809);
   ignore (transact "poll" [ ("mask", 16, 0x04); ("want", 16, 0x04); ("tries", 8, 2) ]);
   check_eq "poll: timeout after 1 + 2 reads" show_status (I.Failed 1) (I.status c m);
-  check_eq "poll: reads" show_int 3 !bmsr_reads
+  check_eq "poll: reads" show_int 3 p.bmsr_reads
 
 (* r4-tvfix (bug L, docs/verification.md): a read with no PHY fails at
    the TA bit's end: MDC's last high half is a full 12 cycles (the barrel
@@ -208,23 +182,23 @@ type tap_model = {
   mutable rises_ : int;
 }
 
-let tap_model bn ~idcode ~stuck =
+let tap_model ~idcode ~stuck (w : world) =
   let m = { st = Tlr; ir = 1; ir_sr = 0; dr_sr = 0; user = 0x0123; rises_ = 0 } in
-  let tdo = pin bn "tdo" and tck = watch bn "tck" in
+  let tdo = w.pin "tdo" and tck = watch w "tck" in
   let dr_len () = match m.ir with 1 -> 32 | 8 -> 13 | _ -> 1 in
   let tick () =
     let _, rose, fell = tck () in
-    if not (lvl bn "trst") then m.st <- Tlr;
+    if not (w.lvl "trst") then m.st <- Tlr;
     if rose then (
       m.rises_ <- m.rises_ + 1;
-      let tdi = if lvl bn "tdi" then 1 else 0 in
+      let tdi = if w.lvl "tdi" then 1 else 0 in
       (match m.st with
       | Cap_ir -> m.ir_sr <- 0b0101
       | Cap_dr -> m.dr_sr <- (match m.ir with 1 -> idcode | 8 -> m.user | _ -> 0)
       | Sh_ir -> m.ir_sr <- (m.ir_sr lsr 1) lor (tdi lsl 3)
       | Sh_dr -> m.dr_sr <- (m.dr_sr lsr 1) lor (tdi lsl (dr_len () - 1))
       | _ -> ());
-      m.st <- tap_next m.st (lvl bn "tms");
+      m.st <- tap_next m.st (w.lvl "tms");
       if m.st = Tlr then m.ir <- 1);
     if fell then (
       (match m.st with Upd_ir -> m.ir <- m.ir_sr | Upd_dr -> if m.ir = 8 then m.user <- m.dr_sr | _ -> ());
@@ -242,7 +216,8 @@ let jtag () =
       [ ("tck", [ (0, uo 0) ]); ("tms", [ (0, uo 1) ]); ("tdi", [ (0, uo 2) ]); ("tdo", [ (0, ui 0) ]); ("trst", [ (0, uio 0) ]) ]
   in
   let c = chip bn 0 and h = "jtag_host" in
-  let m, tap = tap_model bn ~idcode:0x4BA00477 ~stuck:false in
+  let model = peer bn (tap_model ~idcode:0x4BA00477 ~stuck:false) in
+  let m = model.mine and tap = model.tick in
   I.write c h "half_period" (bits 8 6);
   let transact name ?(push = []) params =
     List.iter (fun (n, w, v) -> I.write c h n (bits w v)) params;
@@ -253,7 +228,7 @@ let jtag () =
     sim bn ~until:(fun () -> not (busy c h)) tap;
     from
   in
-  m.st <- Sh_dr (* anywhere *);
+  each model (fun m -> m.st <- Sh_dr) (* anywhere *);
   let t0 = transact "reset" [] in
   check_eq "reset: done" show_status I.Done (I.status c h);
   check "reset: TAP in Run-Test/Idle" (m.st = Rti);
@@ -304,7 +279,7 @@ let jtag_stuck () =
       [ ("tck", [ (0, uo 0) ]); ("tms", [ (0, uo 1) ]); ("tdi", [ (0, uo 2) ]); ("tdo", [ (0, ui 0) ]); ("trst", [ (0, uio 0) ]) ]
   in
   let c = chip bn 0 and h = "jtag_host" in
-  let _, tap = tap_model bn ~idcode:0 ~stuck:true in
+  let tap = (peer bn (tap_model ~idcode:0 ~stuck:true)).tick in
   I.write c h "half_period" (bits 8 6);
   I.write c h "length" (bits 16 4);
   ignore (I.push c h "tdi_bytes" (bits 8 0xF));
@@ -369,7 +344,7 @@ let hdlc () =
   let bn = bench [ Proto.ir Hdlc.hdlc_board ] [ ("clk", [ (0, ui 0); (0, ui 1) ]); ("data", [ (0, uo 0); (0, ui 2) ]) ] in
   let c = chip bn 0 and tx = "hdlc_transmitter" and rx = "hdlc_receiver" in
   let clk = pin bn "clk" and sampled = ref [] and data_edges = ref [] in
-  let w = watch bn "clk" in
+  let w = watch (bench_world bn 0) "clk" in
   let clock () =
     clk := Some (bn.now / 20 mod 2 = 1);
     let _, rose, _ = w () in
@@ -444,19 +419,25 @@ type enc = {
   mutable nw : bool;
   mutable bad_crc : bool;
   mutable frames : int;
+  mutable held_low : bool; (* SLO held low (the encoder in its monoflop time) *)
+  mutable mark : int; (* a frame count the test counts from *)
 }
+
+let enc0 = { p = 0; gray_ = false; ack = 0; never = false; ne = true; nw = true; bad_crc = false; frames = 0; held_low = false; mark = 0 }
 
 (* The encoder: SLO high when ready. The first MA fall latches the
    position. SSI: a bit on each rise from the first, MSB first, then low.
    BiSS C: SLO stays high at the first rise, then from the second: Ack
    ([ack] lows), Start, CDS (0), position, nE, nW, ~CRC6, then low. Then
    low until MA has been high for t_m (or the BiSS timeout) = 20 us. *)
-let encoder bn ~biss ~nbits e =
-  let slo = pin bn "slo" and ma = watch bn "ma" in
+let encoder ~biss ~nbits e0 (w : world) =
+  let e = { e0 with frames = 0 } in
+  let slo = w.pin "slo" and ma = watch w "ma" in
   let st = ref `Idle and high_for = ref 0 in
   slo := Some true;
-  fun () ->
+  e, fun () ->
     let lv, rose, fell = ma () in
+    if e.held_low then slo := Some false else
     match !st with
     | `Idle ->
         if fell then (
@@ -496,8 +477,8 @@ let ssi () =
   print_endline "biss board: SSI, binary and Gray (encoder model)";
   let bn = bench [ Proto.ir Biss.encoder_board ] [ ("ma", [ (0, uo 0) ]); ("slo", [ (0, ui 0) ]) ] in
   let c = chip bn 0 and m = "encoder_master" in
-  let e = { p = 0x1ABC; gray_ = false; ack = 0; never = false; ne = true; nw = true; bad_crc = false; frames = 0 } in
-  let enc = encoder bn ~biss:false ~nbits:13 e in
+  let model = peer bn (encoder ~biss:false ~nbits:13 { enc0 with p = 0x1ABC }) in
+  let enc = model.tick in
   I.write c m "ma_half" (bits 9 30);
   I.write c m "position_bits" (bits 6 13);
   I.write c m "gray" (bits 1 0);
@@ -512,8 +493,9 @@ let ssi () =
   sim_for bn 1300 enc;
   check "SSI: MA idles high after the frame (released at the next bit's first edge)" (lvl bn "ma");
   check "SLO high again t_m after the frame" (lvl bn "slo");
-  e.p <- 0x0F0F;
-  e.gray_ <- true;
+  each model (fun e ->
+      e.p <- 0x0F0F;
+      e.gray_ <- true);
   I.write c m "gray" (bits 1 1);
   I.start c m "read_ssi";
   step bn;
@@ -522,15 +504,16 @@ let ssi () =
   (* an encoder still in its monoflop time: Busy *)
   I.start c m "read_ssi";
   step bn;
-  sim bn ~until:(fun () -> not (busy c m)) (fun () -> (pin bn "slo") := Some false);
+  each model (fun e -> e.held_low <- true);
+  sim bn ~until:(fun () -> not (busy c m)) enc;
   check_eq "SSI: SLO low (not ready): Busy" show_status (I.Failed 0) (I.status c m)
 
 let biss () =
   print_endline "biss board: BiSS C single frames and polling (encoder model)";
   let bn = bench [ Proto.ir Biss.encoder_board ] [ ("ma", [ (0, uo 0) ]); ("slo", [ (0, ui 0) ]) ] in
   let c = chip bn 0 and m = "encoder_master" in
-  let e = { p = 0x0123; gray_ = false; ack = 3; never = false; ne = true; nw = false; bad_crc = false; frames = 0 } in
-  let enc = encoder bn ~biss:true ~nbits:13 e in
+  let model = peer bn (encoder ~biss:true ~nbits:13 { enc0 with p = 0x0123; ack = 3; nw = false }) in
+  let enc = model.tick in
   I.write c m "ma_half" (bits 9 12);
   I.write c m "position_bits" (bits 6 13);
   I.write c m "max_ack" (bits 8 10);
@@ -549,29 +532,32 @@ let biss () =
   check_eq "BiSS: warning (nW low)" show_int 1 (int (I.read c m "warning"));
   (* falls: the first (1), the second (1), 3 Ack, Start, CDS, 13, nE, nW, 6 *)
   check_eq "BiSS: MA falls" show_int (2 + 3 + 1 + 1 + 13 + 2 + 6) (List.length (falls (edges bn "ma")));
-  e.bad_crc <- true;
+  each model (fun e -> e.bad_crc <- true);
   read ();
   check_eq "BiSS: bad CRC6: Crc_error" show_status (I.Failed 3) (I.status c m);
-  e.bad_crc <- false;
-  e.ne <- false;
+  each model (fun e ->
+      e.bad_crc <- false;
+      e.ne <- false);
   read ();
   check_eq "BiSS: nE low: Encoder_error" show_status (I.Failed 4) (I.status c m);
-  e.ne <- true;
-  e.never <- true;
+  each model (fun e ->
+      e.ne <- true;
+      e.never <- true);
   I.write c m "max_ack" (bits 8 5);
   read ();
   check_eq "BiSS: no Start within max_ack: No_start" show_status (I.Failed 2) (I.status c m);
-  e.never <- false;
+  each model (fun e -> e.never <- false);
   I.write c m "max_ack" (bits 8 10);
   sim_for bn 70_000 enc (* the stuck encoder's frame runs out *);
-  (* polling: three good frames, the position counting up *)
-  let n0 = e.frames in
+  (* polling: three good frames, the position counting up (each copy
+     from its own frames) *)
+  each model (fun e -> e.mark <- e.frames);
   I.start c m "poll_biss";
   sim bn ~limit:2_000_000
     ~until:(fun () -> I.level c m "samples" >= 3)
     (fun () ->
       enc ();
-      if e.frames > n0 && e.frames - n0 <= 3 then e.p <- 0x0100 + e.frames - n0);
+      each model (fun e -> if e.frames > e.mark && e.frames - e.mark <= 3 then e.p <- 0x0100 + e.frames - e.mark));
   I.stop c m;
   run bn 5;
   (* the first frame latches the position before the test moves it on *)
@@ -597,9 +583,9 @@ let biss_race () =
   print_endline "biss board: BiSS C, the timeout wait (protocol race)";
   let bn = bench [ Proto.ir Biss.encoder_board ] [ ("ma", [ (0, uo 0) ]); ("slo", [ (0, ui 0) ]) ] in
   let c = chip bn 0 and m = "encoder_master" in
-  let e = { p = 0x0123; gray_ = false; ack = 3; never = false; ne = true; nw = true; bad_crc = false; frames = 0 } in
   check "the frame's last CRC bit is 1" (crc6 (msb_bits 13 0x123 @ [ true; true ]) land 1 = 0);
-  let tick = encoder bn ~biss:true ~nbits:13 e in
+  let model = peer bn (encoder ~biss:true ~nbits:13 { enc0 with p = 0x0123; ack = 3 }) in
+  let tick = model.tick in
   I.write c m "ma_half" (bits 9 12);
   I.write c m "position_bits" (bits 6 13);
   I.write c m "max_ack" (bits 8 10);
@@ -615,13 +601,14 @@ let biss_race () =
   (* (2): a bad CRC whose last bit is 1, then a read at once *)
   let rec pick p = if crc6 (msb_bits 13 p @ [ true; true ]) land 1 = 1 then p else pick (p + 1) in
   sim_for bn 1500 tick;
-  e.p <- pick 0x200;
-  e.bad_crc <- true;
+  each model (fun e ->
+      e.p <- pick 0x200;
+      e.bad_crc <- true);
   I.start c m "read_biss";
   step bn;
   sim bn ~until:(fun () -> not (busy c m)) tick;
   check_eq "bad CRC: Crc_error" show_status (I.Failed 3) (I.status c m);
-  e.bad_crc <- false;
+  each model (fun e -> e.bad_crc <- false);
   I.start c m "read_biss";
   step bn;
   sim bn ~until:(fun () -> not (busy c m)) tick;

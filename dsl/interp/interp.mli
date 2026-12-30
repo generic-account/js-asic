@@ -65,6 +65,19 @@ val resolve : ?pull:bool -> out list -> bool
 (** A net's level: low if any driver drives low, else high if one drives
     high, else [pull] (default true, a pull-up). *)
 
+(** r5-w8b: the board tests' closed-loop peers (dsl/interp/test/harness.ml
+    [peer], [twin]). A machine with sides of its own (e2e/interp.ml: the
+    RTL and its closed-loop reference) gives each side its own copy of a
+    peer; here, and on every machine whose bench is its only side, they
+    do nothing (the bench's copy is the only one). [closed chip ~nets]:
+    the nets (the chip's pins on each) closed in the chip's sides; [peer
+    chip make]: a model there ([make]: its tick); [twin chip other]:
+    [other]'s program there, [other]'s calls made there too. *)
+val closed : 'a -> nets:(string * int list) list -> unit
+
+val peer : 'a -> (lvl:(string -> bool) -> pin:(string -> bool option ref) -> outs:(unit -> out array) -> now:(unit -> int) -> unit -> unit) -> unit
+val twin : 'a -> 'b -> nets:(string * int list) list -> others:(int list * (unit -> bool)) list -> unit
+
 (** {1 Host side} *)
 
 type status = Idle | Busy | Done | Failed of int (** the error's index *) | Stopped

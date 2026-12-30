@@ -106,13 +106,13 @@ let qspi st =
   let mem a = Hashtbl.hash (a, salt) land 0xFF in
   let busy = ri st 0 4 in
   let stat = Array.init 64 (fun k -> let r = Random.State.int st 256 in if k < busy then r lor 1 else r land 0xFE) in
-  let _, model = T_fanout_lanes.qspi_flash bn c ~mem ~status:(fun k -> stat.(min k 63)) in
+  let _, model = T_fanout_lanes.qspi_flash ~mem ~status:(fun k -> stat.(min k 63)) (bench_world bn 0) in
   let transact name params =
     List.iter (fun (n, w, v) -> I.write c m n (bits w v)) params;
     I.start c m name;
     model ();
     step bn;
-    T_fanout_lanes.sim bn ~until:(fun () -> not (T_fanout_lanes.busy c m)) model
+    sim bn ~until:(fun () -> not (T_fanout_lanes.busy c m)) model
   in
   let addr = Random.State.int st 0x1000000 and len = ri st 1 24 in
   transact "fast_read_quad" [ ("dummy", 8, 8); ("address", 24, addr); ("length", 16, len); ("max_polls", 16, ri st 0 6) ];
@@ -134,7 +134,7 @@ let sd st =
   let block = Scen.bytes st 512 in
   let sdhc = Random.State.bool st in
   let _, tick =
-    T_fanout_lanes.sd_card bn c ~ncr:(ri st 2 12) ~nac:(ri st 2 40) ~busy_clocks:(ri st 1 40) ~acmd41_busy:(ri st 0 3) ~sdhc block
+    T_fanout_lanes.sd_card ~ncr:(ri st 2 12) ~nac:(ri st 2 40) ~busy_clocks:(ri st 1 40) ~acmd41_busy:(ri st 0 3) ~sdhc block (bench_world bn 0)
   in
   I.write c m "clk_half" (bits 9 (ri st 8 20));
   I.write c m "nac_limit" (bits 24 10_000);
@@ -171,7 +171,7 @@ let i2s_slave st =
   List.iter (fun v -> ignore (I.push c "audio_tx" "tx_samples" (bits 24 v))) out;
   I.start c "audio_rx" "receive_audio";
   I.start c "audio_tx" "send_audio";
-  T_fanout_sync.sim_for bn ((24 * 40) + ((frames + 1) * 2560)) codec;
+  sim_for bn ((24 * 40) + ((frames + 1) * 2560)) codec;
   ignore (drain c "audio_rx" "rx_samples");
   ignore (drain c "audio_tx" "tx_lost")
 
