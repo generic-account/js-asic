@@ -19,10 +19,9 @@
         writes (PC, flags, T, LR, ~on, running) land at the end of X; data
         SRAM and channel requests leave at the end of X.
      W  CRC steps 5-8; LD / POP data from the SRAM; the RF write; the port
-        command (tport.ml's bus: the "at T" delay and OUT/OUTC msb's bit
-        reversal computed here; OUTC's word straight from the SRAM), and
-        the replay of an item the port refused (txr fell after X; a
-        refused OUTC keeps its popped word in a one-entry stash).
+        command (tport.ml's bus: the "at T" delay and OUT msb's bit
+        reversal computed here), and the replay of an item the port
+        refused (txr fell after X).
 
    Slot table and hazards. The table maps cycle (mod 8) to a thread or to
    nothing; a thread may own any number of entries, 0 to 8. Who issues
@@ -99,7 +98,7 @@ module Hz = struct
   (* register words read: the A operand (pa's word; a wide CRC the whole
      pair) and the B operand (rb's word), as Bisa.effects has them (the
      decoder's [rd_a] / [rd_b]): no false RAW on a field that holds no
-     register (PCFGI's reg, OUTC / INC's channel) *)
+     register (PCFGI's reg, INC's channel) *)
   let reads (d : Signal.t Ctl.t) =
     let wide = d.crc &: d.crc_wide in
     en (d.rd_a &: ~:wide) (words d.pa) |: en d.rd_b (words d.rb) |: en wide (pair d.pa)
@@ -430,10 +429,6 @@ type probe =
   ; pr_pages : Signal.t list
   ; pr_polys : Signal.t list
   ; pr_time : Signal.t
-  ; pr_stash_v : Signal.t
-  ; pr_stash_tid : Signal.t
-  ; pr_stash_d : Signal.t
-  ; pr_stash_other : Signal.t (* X: another thread holds (or takes) the stash *)
   ; pr_host_start : Signal.t list
   ; pr_host_stop : Signal.t list
   ; pr_vx_go : Signal.t (* X holds a live instruction (B/C: not cancelled by a replay) *)
@@ -695,14 +690,11 @@ let create_probed (i : _ I.t) : _ O.t * probe =
       (mux2 (c.alu ==:. Bdecode.Alu.right) right_c add_c)
   in
   let zres = alu_res ==:. 0 in
-  let is_chk = c.fl_src ==:. Bdecode.Flsrc.chk in
-  let hd = mux c.ch (bits_lsb i.ch_has_data)
-  and hr = mux c.ch (bits_lsb i.ch_has_room) in
   let new_flags =
     let we k = bit c.fl_we k in
     concat_lsb
-      [ mux2 (we 0) (mux2 is_chk ~:hd (mux2 c.z_chain (z &: zres) zres)) z
-      ; mux2 (we 1) (mux2 is_chk hr alu_c) cf
+      [ mux2 (we 0) (mux2 c.z_chain (z &: zres) zres) z
+      ; mux2 (we 1) alu_c cf
       ; mux2 (we 2) (msb alu_res) nf
       ; mux2 (we 3) (mux2 (c.fl_src ==:. Bdecode.Flsrc.pop) ~:(i.ch_t_ok) (pbit p_event)) pf
       ]
@@ -714,31 +706,17 @@ let create_probed (i : _ I.t) : _ O.t * probe =
   let p_item = is_p Bdecode.Pop.out |: is_p Bdecode.Pop.at |: is_p Bdecode.Pop.drive in
   let txr_x = is_c |: pbit i.p_txr
   and rxv_x = mux2 is_c c_fired_x (pbit i.p_rxv) in
-  (* OUTC (POP + OUT): the pop leaves at the end of X, the item in W; if
-     the port refuses the item in W (replay), the popped word is kept in a
-     one-entry stash for its thread, whose replayed OUTC sends it without
-     popping. While the stash is taken (or being taken in this cycle by a
-     refusal in W), the other threads' OUTCs block. *)
-  let w_outc = wire 1 in
-  let stash_v = wire 1
-  and stash_tid = wire tbits
-  and stash_d = wire 16 in
-  let outc = is_p Bdecode.Pop.out &: c.fused in
-  let mine = stash_v &: (stash_tid ==: tidx) in
-  let stash_other = (stash_v &: ~:mine) |: (replay &: w_outc) in
-  let outc_pop_ok = txr_x &: ~:mine &: ~:stash_other in
-  (* the thread's channel request (to Bchan; t_ok comes back): a fused op
-     only asks when its port condition holds, so a refused port never
-     moves a pointer *)
-  let ch_pop_x = vx &: is_ch Bdecode.Chop.pop &: (~:(c.fused) |: outc_pop_ok) in
+  (* the thread's channel request (to Bchan; t_ok comes back): INC only
+     asks when its port has the result, so a refused port never moves a
+     pointer *)
+  let ch_pop_x = vx &: is_ch Bdecode.Chop.pop in
   let ch_push_x = vx &: is_ch Bdecode.Chop.push &: (~:(c.fused) |: rxv_x) in
   let blocked =
     (p_item &: ~:txr_x)
     |: (is_p Bdecode.Pop.in_ &: ~:rxv_x &: ~:cin_cnt)
     |: (is_p Bdecode.Pop.cfg &: pbit i.p_busy)
     |: (is_ch Bdecode.Chop.push &: ~:(i.ch_t_ok))
-    |: (is_ch Bdecode.Chop.pop &: ~:(c.nowait) &: ~:(c.fused &: mine) &: ~:(i.ch_t_ok))
-    |: (outc &: ~:mine &: stash_other)
+    |: (is_ch Bdecode.Chop.pop &: ~:(c.nowait) &: ~:(i.ch_t_ok))
     |: (c.wait &: ~:ev0 &: ~:ev1)
   in
   let go = vx &: ~:blocked in
@@ -842,8 +820,6 @@ let create_probed (i : _ I.t) : _ O.t * probe =
        OUT    ITEM, f = {pf, n - 1} (pf = f[10:4]), wd = r, or with msb
               the low n bits of r reversed (here, in W); n - 1 from the
               word or rs - 1 (nr, in X)
-       OUTC   the same, wd = the popped word (the data SRAM's output in
-              W), or the stash's
        AT     only the delay segment, holding the pin's level and drive,
               count T - w - 3 (w: this W cycle)
        DRV    ITEM segment, last, count 1: level 0 low, 1 high, 2 released
@@ -863,9 +839,7 @@ let create_probed (i : _ I.t) : _ O.t * probe =
   and wp_flags = r c.p_flags
   and wp_aux = r c.p_aux
   and wp_msb = r c.p_msb
-  and wp_a = r (mux2 (outc &: mine) stash_d (mux2 (c.use_imm &: (c.p_op ==:. Bdecode.Pop.cfg)) c.imm a))
-  and wp_mem = r (outc &: ~:mine)
-  and wp_outc = r outc
+  and wp_a = r (mux2 (c.use_imm &: (c.p_op ==:. Bdecode.Pop.cfg)) c.imm a)
   and wp_t = r t_x
   and wp_fl = r fl_x
   and wp_pc = r pcx
@@ -910,7 +884,7 @@ let create_probed (i : _ I.t) : _ O.t * probe =
          (seg_f ~lvl:(bit wp_aux 0) ~drv:~:(bit wp_aux 1) ~last:vdd)
          (uresize (wp_flags @: wp_n) fw))
   in
-  let word = mux2 wp_mem i.mem_dout wp_a in
+  let word = wp_a in
   let wd_item = mux2 wp_msb (log_shift srl (reverse word) ~:wp_n) word in
   (* the cond unit's command (Bisa section 1): PCFG aux -> CFG fld / SFLG
      / PAD / CLR, wd = r; PSTAT: CLR of fired k if it read 1; CIN: CLR of
@@ -953,20 +927,6 @@ let create_probed (i : _ I.t) : _ O.t * probe =
   let c_wr = wp_v &: wp_c &: c_valid in
   replay <== ((wp_v &: ~:wp_c &: w_item &: ~:(wsel i.p_txr)) -- "port_replay");
   replay_pc <== wp_pc;
-  w_outc <== (wp_v &: wp_outc);
-  (* the OUTC stash: taken by a refused OUTC in W, freed when its thread
-     next completes an op in X (the replayed OUTC, which sends it; or
-     whatever an ~on vector runs instead: the word is then dropped) or is
-     started / stopped by the host *)
-  let stash_set = replay &: w_outc in
-  let host_ss =
-    List.fold (List.init threads ~f:Fn.id) ~init:gnd ~f:(fun acc t ->
-      acc |: ((host_t 1 t |: host_t 2 t) &: (stash_tid ==:. t)))
-  in
-  let stash_clr = (vx &: go &: (tidx ==: stash_tid)) |: host_ss in
-  stash_v <== r (stash_set |: (stash_v &: ~:stash_clr));
-  stash_tid <== r ~enable:stash_set s.tidw;
-  stash_d <== r ~enable:stash_set word;
   let p_rd = r (mux2 (go &: is_p Bdecode.Pop.in_) (sel_bottom (binary_to_onehot c.port) ports) (zero ports)) in
   (* X result and CRC steps 1-4. CRC: wide, the state is rd:rd+1 (32
      bits); narrow, rd alone, placed in the 32-bit engine MSB-aligned (msb)
@@ -1104,10 +1064,6 @@ let create_probed (i : _ I.t) : _ O.t * probe =
     ; pr_pages = pages
     ; pr_polys = polys
     ; pr_time = time
-    ; pr_stash_v = stash_v
-    ; pr_stash_tid = stash_tid
-    ; pr_stash_d = stash_d
-    ; pr_stash_other = stash_other
     ; pr_host_start = List.init threads ~f:(fun t -> host_t 1 t)
     ; pr_host_stop = List.init threads ~f:(fun t -> host_t 2 t)
     ; pr_vx_go = vx
