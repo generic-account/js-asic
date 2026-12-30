@@ -20,8 +20,9 @@
      character, 12 + N after ours; N etu a loop of etu delays);
    - the answer window (40 000 clocks from RST's rise) and WT (9600 etu,
      which the old chip form could not bound: past its stable's reach)
-     are deadlines of the Wait for the port's result (Within: long ones are
-     the compiler's chains). *)
+     counted in software: 10 waits of 4000 clocks, 960 of 10 etu (a Wait's
+     deadline for the port's result; a Within of 57 M cycles as one
+     deadline made corec run for over 10 minutes: set4.md). *)
 open Jscore
 open Core
 open Lib
@@ -46,7 +47,7 @@ let reader () =
       let inv = var "inv" 1 and rb = var "rb" 8 and tb = var "tb" 8 and pok = var "pok" 1 and w = var "w" 11 in
       let y = var "y" 4 and k = var "k" 4 and tck = var "tck" 1 and x = var "x" 8 and ph = var "ph" 4 and lvl = var "lvl" 3 in
       let nx = var "nx" 8 and ng = var "ng" 8 and g = var "g" 8 and tries = var "tries" 3 and card_last = var "card_last" 1 in
-      let dir = var "dir" 1 and hc = var "hc" 3 and ins = var "ins" 8 and rem = var "rem" 9 and one = var "one" 1 and tp = var "tp" 1 in
+      let dir = var "dir" 1 and hc = var "hc" 3 and ins = var "ins" 8 and rem = var "rem" 9 and one = var "one" 1 and tp = var "tp" 1 and wt = var "wt" 10 in
       let high = is_high io in
       let rx ~msb = Lib_od.od_coder ~msb ~start_on:Fall (rate (K (etu / 2)) (K (etu - (etu / 2)))) in
       let tx ~msb = Lib_od.od_coder ~msb (rate (K (etu - 16)) (K 16)) in
@@ -60,14 +61,23 @@ let reader () =
           Lib_clocked.set_level vcc `High; delay 6000 (* VCC up; the host starts CLK *); delay (512 * clk_div) (* RST low 512 clocks *);
           Lib_clocked.set_level rst `High; delay 1;
           (* TS, by the direct rules, within 40 000 clocks of RST's rise *)
-          Put (io, rx_word 10, None); Wait ([ (Result io, None) ], Some (Within (40_000 * clk_div), Some "no_atr")); Get (io, w, 10);
+          Put (io, rx_word 10, None); Set (wt, K 10) ];
+      l "Ts_w";
+      e [ Wait ([ (Result io, Some "Ts") ], Some (Within (4_000 * clk_div), None)); Set (wt, R wt -: K 1); If (R wt ==: K 0, [ Goto "no_atr" ], []); Goto "Ts_w" ];
+      l "Ts";
+      e [ Get (io, w, 10);
           Set (rb, Ext (R w, 1, 8));
           If (R rb ==: K 0x3B, [], [ If (R rb ==: K 0x03, [ Set (inv, K 1) ], fail bad_ts) ]);
           If (R inv, [ Push (atr, K 0x3F) ], [ Push (atr, K 0x3B) ]);
           set_ph 1; Set (lvl, K 1); Set (card_last, K 1); Set (x, K 0); Set (ng, K 0) ];
       l "Rx";
       e [ If (R inv, [ Config (io, rx ~msb:true) ], [ Config (io, rx ~msb:false) ]);
-          Put (io, rx_word 10, None); Wait ([ (Result io, None) ], Some (Within (9600 * etu), Some "timeout")); Get (io, w, 10);
+          Put (io, rx_word 10, None); Set (wt, K 960) ];
+      (* WT: 960 waits of 10 etu *)
+      l "Rx_w";
+      e [ Wait ([ (Result io, Some "Rx_got") ], Some (Within (10 * etu), None)); Set (wt, R wt -: K 1); If (R wt ==: K 0, [ Goto "timeout" ], []); Goto "Rx_w" ];
+      l "Rx_got";
+      e [ Get (io, w, 10);
           (* direct: start at bit 0, data 1..8, even parity at 9; inverse (MSB
              first, read by the direct rules: the complement, odd parity):
              start at bit 9, data 8..1, parity at 0 *)
