@@ -27,8 +27,8 @@ let bit = us 2400 (* 144000 *)
 let t_one = us 600 and t_zero = us 1500 and t_read = us 1050
 let t_start = us 3700 and t_start_period = us 4500
 
-(* At margin: a Put At t needs t - now in 5..4098 (the RTL's ops too) *)
-let margin = 40
+(* At margin: a Put At t needs t - now in 5..4098, and the RTL issues an op every 8 cycles at 1 slot: a wait for a cycle already past waits 2^16 more *)
+let margin = 200
 let k16 n = K (n land 0xFFFF)
 
 let cec_device () =
@@ -97,7 +97,7 @@ let cec_device () =
           (* ---- sending: the start bit, then the header with arbitration ---- *)
           { name = "Start_bit";
             body =
-              [ Stamp tb; Set (tb, Op (Add, R tb, K 50)) ]
+              [ Stamp tb; Set (tb, Op (Add, R tb, K 400)) ]
               @ put_at 0 `Low @ wait_at 60_000 @ wait_at 120_000 @ wait_at 180_000 @ put_at t_start `Released
               (* someone else's start bit overlaps ours: let it go, try later *)
               @ wait_at (t_start_period - 100)
