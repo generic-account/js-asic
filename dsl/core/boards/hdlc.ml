@@ -42,7 +42,9 @@ let transmitter () =
       let on_abort = On [ (Data abort_request, "Abort") ] in
       [ { tr_name = "transmit";
           blocks =
-            [ { name = "Start"; body = [ Config (txd, line) ] };
+            [ (* a raw 1 first (TxD idles high: no edge), so the first flag starts
+                 at a TxC fall, not at the thread's start *)
+              { name = "Start"; body = [ Config (txd, line); put (raw 1 1) ] };
               { name = "Fill"; body = [ on_abort; If (Ev (Data tx_length), [ Goto "Frame" ], []); put (raw 0x7E 7); put (raw 0 1); Wait ([ (Taken txd, None) ], None); Goto "Fill" ] };
               { name = "Frame";
                 body =
