@@ -75,7 +75,7 @@ let master () =
       (* the request: DE 1 us before the first start bit, the characters back to back *)
       emit c
         ([ Pop (request, address); Pop (request, fn) ]
-        @ sync k @ add32e k tg k.c (K 8)
+        @ sync k @ add32e k tg k.c (K at_margin)
         @ [ Put (de, Seg { level = `High; len = K 60 }, Some tg.lo); Set (crc16, K 0xFFFF) ]
         @ add32e k tg tg (K 60)
         @ char ~at:tg.lo (R address) @ char (R fn)
