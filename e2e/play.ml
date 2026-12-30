@@ -42,7 +42,7 @@ let parse file =
   let push_ev e = match !cur with Some c -> cur := Some { c with evs = e :: c.evs } | None -> () in
   List.iter
     (fun l ->
-      match String.split_on_char ' ' l with
+      match List.filter (( <> ) "") (String.split_on_char ' ' l) with
       | [ "scenario"; "1"; t ] -> test := t
       | [ "chip"; k; p ] -> cur := Some { idx = int_of_string k; prog = p; insts = []; evs = []; opened = []; cycles = 0 }
       | "inst" :: n :: key :: pins ->
