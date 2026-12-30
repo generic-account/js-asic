@@ -201,6 +201,14 @@ let declare_conds e (pr : process) ~owned =
            rounding too); an entry with a counter is one of the low four *)
         let mode, thr, ts, _exact = Cond_spec.of_mode c.mode in
         let j =
+          match Cond_spec.pair c.mode with
+          | Some (b, ts, a, _) ->
+              (* a cascade pair (Cond_spec.pair): L then H, adjacent counter
+                 entries, H the cond's; never shared (the image keeps them
+                 adjacent) *)
+              ignore (add_entry e { base with held = true; thr = b; ts; low = true; owned = true });
+              add_entry e { base with held = true; thr = a; ts = 3; low = true; owned = true }
+          | None ->
           if mode = Js_asic.Cond.m_plain then add_entry e base
           else if mode = Js_asic.Cond.m_held then add_entry e { base with held = true; thr; ts; low = true }
           else if mode = Js_asic.Cond.m_count_to then add_entry e { base with count_to = true; thr; ts; low = true }
