@@ -75,6 +75,22 @@ let stable_rt ~pre ~hi ~lo ~len ~t =
 (* a flag's stable restarted: the flag drops for a cycle, then is set *)
 let restart f = [ Set (f, K 0); delay 1; Set (f, K 1) ]
 
+(* ---- bit stuffing (the old [stuffed ~after]) ----
+   [stuff ~after v k]: the k bits of v (LSB first, as sent) with the
+   complement inserted after each [after] equal bits, built in zero time
+   into [w] (LSB first) and its length [n] (k + the stuffed bits <= 16):
+   statements, unrolled over the k bits; [run], [lb] (the last bit), [bt]
+   scratch registers. One Put of [w], [n] bits sends it. *)
+let stuff ~after ~w ~n ~run ~lb ~bt v k =
+  let put x = [ Set (w, Op (Or, R w, Op (Shl, x, R n))); Set (n, Op (Add, R n, K 1)) ] in
+  [ Set (w, K 0); Set (n, K 0); Set (run, K 0); Set (lb, K 0) ]
+  @ List.concat
+      (List.init k (fun j ->
+           [ Set (bt, Ext (v, j, 1));
+             If (Op (And, Op (Ne, R run, K 0), Op (Eq, R bt, R lb)), [ Set (run, Op (Add, R run, K 1)) ], [ Set (run, K 1); Set (lb, R bt) ]) ]
+           @ put (R bt)
+           @ [ If (Op (Eq, R run, K after), put (Op (Xor, R lb, K 1)) @ [ Set (lb, Op (Xor, R lb, K 1)); Set (run, K 1) ], []) ]))
+
 (* the pins read high (the pull-up) before the pads' first levels are
    through the synchronisers, and an entry's previous values are 0 at
    reset (Cond_spec.reset): in cycles 0 .. 2 an entry on a pin low from
