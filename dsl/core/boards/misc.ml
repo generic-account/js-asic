@@ -191,24 +191,29 @@ let fb_receiver () =
   proc "fb_receiver" [ (rx, `In) ] (fun () ->
       let words = param "words" 8 and i = var "i" 8 and x = var "x" 8 and h = var "h" 1 in
       let fb_in = chan ~depth:64 ~to_host:true "fb_in" in
+      let next = Put (rx, rx_word ~last:true 8, None) in
+      let take = [ Get (rx, x, 8); Push (fb_in, R x) ] in
       [ { tr_name = "fb_receive";
           blocks =
             [ { name = "init"; body = [ Config (rx, fb_line ~hunt:true ~resync:Fall Released) ] };
               (* the start bit: a hunting word for a 0 that starts at rx's
                  fall (resync: the old wait for the fall; an RX word from
                  idle waits for its edge, which re-times the reads); it
-                 then reads its 1 bit, the first word's first; the words
-                 queued behind it keep its grid. The last word's tail is
-                 cut first (a hunt starts from idle) *)
+                 then reads its 1 bit, the first word's first. A word is
+                 queued a word ahead (it keeps the grid of the one being
+                 read, whatever the thread's latency); the frame's start
+                 drops what a last word left (a hunt starts from idle) *)
               { name = "frame";
                 body =
                   [ Abort (`Port rx); Put (rx, Word { v = K 0; n = K 1; drive = false; read = true; check = `No; rep = false; last = false; raw = false }, None);
-                    Put (rx, rx_word ~last:true 7, None);
-                    Get (rx, h, 1); Get (rx, x, 7); Push (fb_in, Op (Or, Op (Shl, R h, K 7), R x)); Set (i, K 1) ] };
+                    Put (rx, rx_word ~last:true 7, None); Get (rx, h, 1) ]
+                  @
+                  (* the port queues two items: the next once h is taken *)
+                  let first = [ Get (rx, x, 7); Push (fb_in, Op (Or, Op (Shl, R h, K 7), R x)); Set (i, K 1) ] in
+                  [ If (Op (Ltu, K 1, R words), (next :: first) @ [ Goto "word" ], first @ [ Goto "frame" ]) ] };
+              (* one word queued here (the (i+1)th) *)
               { name = "word";
-                body =
-                  [ If (Op (Eq, R i, R words), [ Goto "frame" ], []);
-                    Set (i, Op (Add, R i, K 1)); Put (rx, rx_word ~last:true 8, None); Get (rx, x, 8); Push (fb_in, R x); Goto "word" ] } ] } ])
+                body = [ Set (i, Op (Add, R i, K 1)); If (Op (Eq, R i, R words), take @ [ Goto "frame" ], (next :: take) @ [ Goto "word" ]) ] } ] } ])
 
 (* the registry's entries (registry.ml): old name, core version, min periods *)
 let all = [ ("timer", timer, []); ("long_timer", long_timer, []); ("sent_transmitter", sent_transmitter, []); ("wiegand_reader", wiegand_reader, []); ("fb_sender", fb_sender, []); ("fb_receiver", fb_receiver, []) ]

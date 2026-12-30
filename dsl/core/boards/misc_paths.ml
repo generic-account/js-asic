@@ -105,20 +105,11 @@ let wait_afterer () =
             [ { name = "go"; body = [ Config (aout, a_line); after_reset ] };
               { name = "loop"; body = wait_edge up @ [ Put (aout, word ~drive:true ~read:true ~last:true (K 1) (K 1), None); Get (aout, x, 1); Goto "loop" ] } ] } ])
 
-(* ---- two inouts on one uio pin: segments *)
-let pp ~name ~tr segs () =
-  let io = pin "io" in
-  proc name [ (io, `Io) ] (fun () ->
-      let total = List.fold_left (fun a (_, n) -> a + n) 0 segs in
-      [ { tr_name = tr;
-          blocks =
-            [ { name = "go";
-                body = [ Config (io, coder (rate (K 1) (K 1))) ] @ List.map (fun (l, n) -> Put (io, Seg { level = l; len = K n }, None)) segs
-                  (* the last: released, the port idle after it (no underrun) *)
-                  @ [ Put (io, Seg { level = `Released; len = K 0 }, None); delay (total + 3); End None ] } ] } ])
-
-let pp_a = pp ~name:"pp_a" ~tr:"drive_a" [ (`High, 100); (`Released, 10) ]
-let pp_b = pp ~name:"pp_b" ~tr:"drive_b" [ (`Released, 50); (`Low, 100); (`Released, 10) ]
+(* push_pull (two instances' inouts on one uio pin) is not ported: on
+   the RTL a pin is one port, one item queue, so two instances' segments
+   on it run one after the other (pp_b's low at 163, not 53), while
+   Core_interp gives each instance a port of its own. The core has no
+   statement for a second driver of a pin. *)
 
 (* ---- protos.ml Watcher: machine Idle ~on:[(is a high, A); (is b high,
    B)]: the old ~on acts as its condition becomes true (the entry's rise:
@@ -168,7 +159,7 @@ let l_sender () =
                   [ Config (d1, coder ~idle:High ~msb:true (Clock_out { clock = k; a = K 6; b = K 6; cpol = false; cpha = false; od_clock = false; stretch = None }));
                     Config (d0, coder ~idle:High ~msb:true (rate (K 6) (K 6)));
                     (* hold 20, then both lanes from one exact start (At) *)
-                    Set (x, odd (R b)); Set (y, even (R b)); Stamp t; Set (t, Op (Add, R t, K 21));
+                    Set (x, odd (R b)); Set (y, even (R b)); Stamp t; Set (t, Op (Add, R t, K 41));
                     Put (d1, word ~drive:true ~read:true ~last:true (R x) (K 4), Some t);
                     Put (d0, tx_word ~last:true (R y) 4, Some t); Get (d1, x, 4); End None ] } ] } ])
 
@@ -188,5 +179,5 @@ let l_receiver () =
 (* the registry's entries (registry.ml): old name, core version, min periods *)
 let all =
   [ ("hunter", hunter, []); ("until_reader", until_reader, []); ("mon_sender", mon_sender, []); ("mon_into_sender", mon_into_sender, []);
-    ("one_streamer", one_streamer, []); ("after_sender", after_sender, []); ("wait_afterer", wait_afterer, []); ("pp_a", pp_a, []); ("pp_b", pp_b, []);
+    ("one_streamer", one_streamer, []); ("after_sender", after_sender, []); ("wait_afterer", wait_afterer, []);
     ("watcher", watcher, []); ("l_sender", l_sender, []); ("l_receiver", l_receiver, [ ("ki", 12) ]) ]
