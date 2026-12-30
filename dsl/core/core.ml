@@ -305,3 +305,26 @@ module Host = struct
   let name base k = if k = 0 then base else Printf.sprintf "%s#%d" base k
   let words width = (width + 15) / 16
 end
+
+(* ==== Wiring: one driver a pin (the one definition) ====
+   A chip pin is one port (bchip: no pin_share), so at most one instance
+   of a program may drive it: two instances placing a pin with a driving
+   direction (Out, Od, Io) are refused, whatever their programs do (W7e's
+   push_pull). Several may read it (In). A bus of two nodes is two pins
+   tied on the board (a wired-AND outside the chip). [placed] is each
+   instance's name, its process and where it places a pin (a chip pin's
+   key); the first pin two of them drive, and those instances. *)
+module Wiring = struct
+  let drives = function `In -> false | `Out | `Od | `Io -> true
+
+  let shared_drive (placed : (string * process * (pin -> 'k option)) list) =
+    let tbl = Hashtbl.create 16 in
+    List.iter
+      (fun (name, pr, at) ->
+        List.iter
+          (fun (p, dir) ->
+            if drives dir then match at p with Some k -> Hashtbl.replace tbl k (name :: Option.value ~default:[] (Hashtbl.find_opt tbl k)) | None -> ())
+          pr.pins)
+      placed;
+    Hashtbl.fold (fun k names acc -> match (acc, names) with None, _ :: _ :: _ -> Some (k, List.rev names) | _ -> acc) tbl None
+end
