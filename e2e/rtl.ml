@@ -326,6 +326,9 @@ let run_until_idle ?(limit = 2_000_000) t =
    threads) after go's slot-0 cycle is the RTL's cycle 0: until then the
    bench's levels hold (those of its cycle 0) and the pins are recorded at
    negative cycles. *)
+(* W7f: the host driver's pushes parked before go (push_flow, below) *)
+let after_go : (t -> unit) ref = ref (fun _ -> ())
+
 let go t =
   let slot () = match t.slot with Some r -> Bits.to_int (Cs.Reg.to_bits r) | None -> 0 in
   let run what = if not (run_until_idle t) then failwith ("e2e: " ^ what ^ " did not finish") in
@@ -375,6 +378,7 @@ let go t =
     t.go_at <- t.cycle;
     t.ready <- ready;
     t.zero <- Some (t.cycle + ready));
+  !after_go t;
   (* the hold: the bench's cycle-0 levels until the board is ready *)
   while now t < 0 do
     ignore (cycle t)
@@ -517,6 +521,36 @@ let push_words t inst name ~shown ws =
   let f = fifo t inst name in
   let ws = List.init (H.words_of_width f.f_width) (fun k -> Option.value ~default:0 (List.nth_opt ws k)) in
   submit t [ H.Write (H.window f.f_ch, List.concat_map H.le16 ws) ] (fun _ -> host_ev t "push" inst name shown)
+
+(* W7f: the host driver's words (Host_bytes): a ring's room read
+   (count), then as many words as fit in one frame, again behind the
+   host's other calls until all are in. Before go (the calls before the
+   first cycle run until the host is idle) the rest is parked until go. *)
+let flows : (string, int Queue.t * bool ref) Hashtbl.t = Hashtbl.create 4
+let parked : (string, t * string * string) Hashtbl.t = Hashtbl.create 4
+
+let rec flow t inst name =
+  let f = fifo t inst name in
+  let key = key_of t inst name in
+  let q, active = Hashtbl.find flows key in
+  submit t (H.count_ops f) (fun res ->
+      let count = match res with [ b ] -> List.hd (H.words16 b) | _ -> 0 in
+      let n = min (Queue.length q) (max 0 ((f.f_depth * H.words_of_width f.f_width) - count)) in
+      let ws = List.init n (fun _ -> Queue.take q) in
+      if ws <> [] then submit_front t [ H.Write (H.window f.f_ch, List.concat_map H.le16 ws) ] (fun _ -> List.iter (fun w -> host_ev t "push" inst name (Printf.sprintf "%x" w)) ws);
+      if Queue.is_empty q then active := false else if started t then flow t inst name else Hashtbl.replace parked key (t, inst, name))
+
+let push_flow t inst name w =
+  let key = key_of t inst name in
+  let q, active = match Hashtbl.find_opt flows key with Some x -> x | None -> let x = (Queue.create (), ref false) in Hashtbl.replace flows key x; x in
+  Queue.add (w land 0xFFFF) q;
+  if not !active then (active := true; flow t inst name)
+
+let () =
+  after_go :=
+    fun t ->
+      let mine = Hashtbl.fold (fun key (t', inst, name) acc -> if t' == t then (key, inst, name) :: acc else acc) parked [] in
+      List.iter (fun (key, inst, name) -> Hashtbl.remove parked key; flow t inst name) mine
 
 (* a packed FIFO's lone last byte goes as a word of its own *)
 let flush_pushes t =

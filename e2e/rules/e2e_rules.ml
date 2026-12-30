@@ -81,17 +81,26 @@ let core_aborted (pr : Jscore.Core.process) =
 (* the harness's slack per pin: edge = max 2 (bit / 8), gap = 3 bits,
    start = max 64 gap; on a pin a core process (the reference: [lookup])
    aborts, edge at least Core.Window.abort_slack (an Abort's edge lands in
-   Window.abort) *)
-let tolerances ?(lookup = fun _ -> None) (prog : Ir.program) =
+   Window.abort); [take inst]: cycles more of edge on each pin of a core
+   instance (the reference at CORE_TAKE=late takes each Get at the end of
+   its Core.Window.take, up to the image's lag after the chip may: every
+   change after it as late, and an interval after it as long) *)
+let tolerances ?(lookup = fun _ -> None) ?(take = fun _ -> 0) (prog : Ir.program) =
   let bt = bit_times prog in
-  let aborted = Hashtbl.create 8 in
+  let aborted = Hashtbl.create 8 and slack = Hashtbl.create 8 in
   List.iter
     (fun (inst : Ir.instance) ->
       match lookup inst with
       | None -> ()
-      | Some pr -> List.iter (fun n -> List.iter (fun ((p : Ir.pin), ph) -> if p.pin_name = n then Hashtbl.replace aborted (phys ph) ()) inst.pins) (core_aborted pr))
+      | Some pr ->
+          List.iter (fun n -> List.iter (fun ((p : Ir.pin), ph) -> if p.pin_name = n then Hashtbl.replace aborted (phys ph) ()) inst.pins) (core_aborted pr);
+          let k = take inst in
+          if k > 0 then List.iter (fun (_, ph) -> let ph = phys ph in Hashtbl.replace slack ph (max k (Option.value ~default:0 (Hashtbl.find_opt slack ph)))) inst.pins)
     prog.instances;
-  let ab pin (t : Trace.tol) = if Hashtbl.mem aborted pin then { t with edge = max t.edge Jscore.Core.Window.abort_slack } else t in
+  let ab pin (t : Trace.tol) =
+    let t = if Hashtbl.mem aborted pin then { t with edge = max t.edge Jscore.Core.Window.abort_slack } else t in
+    match Hashtbl.find_opt slack pin with Some k -> { t with edge = t.edge + k } | None -> t
+  in
   fun pin ->
     ab pin
       (match Hashtbl.find_opt bt pin with

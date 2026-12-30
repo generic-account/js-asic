@@ -339,7 +339,16 @@ let deframe bits =
    take 2 MHz), 20 low and 20 high. TxD is looped to RxD. The transmitter
    changes TxD where it sees TxC fall (t_hold 0): on the wire 3 cycles
    after the fall (2 to see it, 1 to drive), 17 before the rise that the
-   receiver and the decoder here read. *)
+   receiver and the decoder here read.
+   e2e (r5 W7f): the core reference wins. The host's pacing is not what
+   differs: the closed-loop reference gets each push when the RTL's host
+   made it (2231.. 3617 for frame 1, not the bench's 2000), and both
+   references agree with the RTL on every host value. The old program's
+   first bit changes TxD at once (cycle 2, checked below on the bench's
+   interpreter); the core transmitter sends a raw 1 first (W7d), so its
+   first flag starts at a TxC fall, one bit (40 cycles) later, and the
+   RTL follows the core: E2E_REF=old sees every edge 40 late and FAILs
+   at the comparison's cut (16803 vs the RTL's 16843, past it). *)
 let hdlc () =
   print_endline "hdlc: frames with zero insertion and an abort, transmitter looped to receiver";
   check_eq "x25 check value (\"123456789\")" show_hex 0x906E (x25 (List.init 9 (fun i -> Char.code "123456789".[i])));

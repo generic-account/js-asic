@@ -32,6 +32,8 @@ type t = {
   crec : Trace.pins;
   mutable note : string;
   opops : (string * string * int) Queue.t; (* pops the old side owes: instance, FIFO, its last cycle *)
+  drivers : (string * Jscore.Host_bytes.driver) list; (* an instance's frame FIFO pairs (Registry.pairs) *)
+  pend : (string * string * int) Queue.t; (* the driver's core pushes waiting for room: instance, channel, word *)
 }
 
 let chips : t list ref = ref []
@@ -51,7 +53,8 @@ let create ?jitter prog =
   let core, note = if C.covers ~lookup prog then ((try Some (C.create ~lookup prog) with C.Unsupported m -> prerr_endline ("core unsupported: " ^ m); None), "") else (None, "no core version") in
   let note = if core = None && note = "" then "core: unsupported" else note in
   let otrace = Trace.create () and ctrace = Trace.create () in
-  let t = { core; old; prog; test = !current_test; otrace; orec = Trace.pins otrace; ctrace; crec = Trace.pins ctrace; note; opops = Queue.create () } in
+  let drivers = List.concat_map (fun (ii : Ir.instance) -> List.map (fun p -> (ii.i_name, Jscore.Host_bytes.driver p)) (Jscore_boards.Registry.pairs ii)) prog.instances in
+  let t = { core; old; prog; test = !current_test; otrace; orec = Trace.pins otrace; ctrace; crec = Trace.pins ctrace; note; opops = Queue.create (); drivers; pend = Queue.create () } in
   chips := t :: !chips;
   t
 
@@ -78,8 +81,21 @@ let opops_run t =
   in
   go ()
 
+(* the host driver's pushes, in order, as there is room *)
+let pend_run t =
+  match t.core with
+  | None -> ()
+  | Some c ->
+      let rec go () =
+        match Queue.peek_opt t.pend with
+        | Some (i, n, w) when C.room c i n > 0 -> ignore (Queue.take t.pend); ignore (C.push c i n (B.of_int ~width:16 w)); go ()
+        | _ -> ()
+      in
+      go ()
+
 let step t levels =
   opops_run t;
+  pend_run t;
   let n = R.cycle t.old in
   samp t.orec n (R.outputs t.old);
   let o = R.step t.old levels in
@@ -109,7 +125,14 @@ let read t i n =
 
 let write_elt t i n k v = both t ~old:(fun () -> R.write_elt t.old i n k v) ~core:(fun () -> C.write_elt (Option.get t.core) i n k v)
 let read_elt t i n k = match t.core with Some c -> C.read_elt c i n k | None -> R.read_elt t.old i n k
-let push t i n v = both t ~old:(fun () -> R.push t.old i n v) ~core:(fun () -> C.push (Option.get t.core) i n v)
+let push t i n v =
+  match List.find_opt (fun (i', (d : Jscore.Host_bytes.driver)) -> i' = i && (n = d.pair.bytes || n = d.pair.length)) t.drivers with
+  | Some (_, d) when t.core <> None ->
+      List.iter (fun (ch, w) -> Queue.add (i, ch, w) t.pend) (Jscore.Host_bytes.push d n (B.to_int v));
+      pend_run t;
+      guard t (fun () -> ignore (R.push t.old i n v));
+      true
+  | _ -> both t ~old:(fun () -> R.push t.old i n v) ~core:(fun () -> C.push (Option.get t.core) i n v)
 
 let pop t i n =
   match t.core with

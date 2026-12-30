@@ -345,7 +345,7 @@ type io = {
 }
 
 (* an instance as the thread's rules see it *)
-type cx = { name : string; io : io; ports : port list; entries : entry list; chans : chan list }
+type cx = { name : string; io : io; ports : port list; entries : entry list; chans : chan list; take_lag : int option (* the image's Window.take lag *) }
 
 let b1 = I.of_bool
 let bi w v = I.of_int ~width:w v
@@ -454,6 +454,7 @@ let configure cx pt (c : Core.coder) ~ev =
   let st = pt.st in
   pt.pp <- pp;
   pt.bank <- bank;
+  (match c.until with Some u when not (Core.net_ok u) -> unsupported "%s: until on cond %d, not Plain (Core.net_ok: a net is the entry's LUT output)" cx.name u.k | _ -> ());
   pt.coder <- Some c;
   set_st pt @@ { st with mode = bi 16 r.mode; xr = bi 3 r.xr; xc = bi 4 r.xc; xu = bi 3 r.xu; xcd = bi 11 r.xcd; a = (if a = 0 then I.zero 16 else w16 a); b = w16 b;
              cs = I.uresize st.cs pp.sb;
@@ -537,7 +538,11 @@ let put_cmd cx pt (item : Core.item) ~ev =
   | Seg { level; len } ->
       let len = ev len in
       if I.to_int len > 65535 then unsupported "%s: a segment of %d cycles" cx.name (I.to_int len);
-      let follow = match level with `Follow c -> pt.follow <- Some (find_entry cx c); true | _ -> false in
+      let follow =
+        match level with
+        | `Follow c -> if not (Core.net_ok c) then unsupported "%s: Seg Follow of cond %d, not Plain (Core.net_ok)" cx.name c.k; pt.follow <- Some (find_entry cx c); true
+        | _ -> false
+      in
       let f, wd = CmdI.item ~where ~coder:pt.coder ~lanes:false item ~v:(I.zero 16) ~n:1 ~len ~follow in
       (f, I.to_int wd)
 
@@ -585,7 +590,7 @@ module Concrete = struct
     if not (port_result pt) then Blocked Retry
     else
       let from = match b with Some (Take_from c) -> c | _ -> cx.io.cycle in
-      if take_late && cx.io.cycle < snd (Core.Window.take ~now:from) then Blocked (Take_from from)
+      if take_late && cx.io.cycle < snd (Core.Window.take ?lag:cx.take_lag ~now:from ()) then Blocked (Take_from from)
       else (
         pt.rd <- true;
         Go (CmdI.result ~coder:pt.coder ~lanes:(lanes_on pt) ~n (pout pt).q))
@@ -650,7 +655,7 @@ let reg_get inst (r : Core.reg) = I.to_int (T.reg inst.th r)
 
 (* ---- create ---- *)
 
-let create ?jitter ~(lookup : Ir.instance -> Core.process option) (prog : Ir.program) =
+let create ?jitter ?(take_lag = fun (_ : Ir.instance) -> None) ~(lookup : Ir.instance -> Core.process option) (prog : Ir.program) =
   ignore jitter;
   let io = { cycle = 0; wire1 = Array.make pins true; wire2 = Array.make pins true; conflicts = Array.make pins false } in
   let insts =
@@ -700,7 +705,7 @@ let create ?jitter ~(lookup : Ir.instance -> Core.process option) (prog : Ir.pro
                     set_st pt @@ { pt.st with xc = bi 4 (1 lor (Bool.to_int cpol lsl 1) lor (Bool.to_int cpha lsl 2) lor (Bool.to_int od_clock lsl 3)) }
                 | _ -> ())
           (Core.Load.configs pr);
-        let cx = { name = ii.i_name; io; ports; entries; chans = List.map (fun c -> { ch = c; q = Queue.create (); overflow = false; underrun = false; elt = elt_words c.Core.c_name }) pr.chans } in
+        let cx = { name = ii.i_name; io; ports; entries; take_lag = take_lag ii; chans = List.map (fun c -> { ch = c; q = Queue.create (); overflow = false; underrun = false; elt = elt_words c.Core.c_name }) pr.chans } in
         { cx; pr; th = T.thread pr })
       prog.instances
   in
@@ -1000,10 +1005,13 @@ let push t name cname v =
 
 let pop t name cname =
   let c = chan_of t name cname in
-  if Queue.length c.q < c.elt then (c.underrun <- true; None)
+  (* a host pop of nothing is None, no flag (the old interpreter's; the RTL host reads the count first) *)
+  if Queue.length c.q < c.elt then None
   else Some (B.concat_lsb (List.init c.elt (fun _ -> B.of_int ~width:16 (Queue.take c.q))))
 
 let level t name cname = let c = chan_of t name cname in Queue.length c.q / c.elt
+(* the words a host push may add now (Host_bytes driver: no overflow flag) *)
+let room t name cname = let c = chan_of t name cname in c.ch.depth - Queue.length c.q
 let fifo_flags t name cname = let c = chan_of t name cname in (c.overflow, c.underrun)
 let clear_fifo_flags t name cname = let c = chan_of t name cname in c.overflow <- false; c.underrun <- false
 let conflict t x = t.io.conflicts.(index x)

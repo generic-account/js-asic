@@ -68,7 +68,10 @@ let clock_pause stretch () =
    for the first to end, at any cycle up to 4096. Ending just before a's
    word does, the reference continues it and the chip, a few ops behind,
    underruns: refused at every slot count *)
-let runtime_seg ?(lo = 1) () =
+(* W5e: [req]: x's range from the program's Lib.require instead (the
+   length a bare R x: the lowering's range 1..4095, met with the path's
+   bound on its register) *)
+let runtime_seg ?(lo = 1) ?req () =
   let a = pin "a" and b = pin "b" in
   proc "rt_seg" [ (a, `Out); (b, `Out) ] (fun () ->
       let x = param "x" 12 in
@@ -76,8 +79,8 @@ let runtime_seg ?(lo = 1) () =
           blocks =
             [ { name = "go";
                 body =
-                  [ Config (a, coder ~idle:High (rate (K 10) (K 10))); Config (b, line ()); Put (a, tx_word (K 0x5555) 16, None);
-                    seg b `High (Op (Or, R x, K lo)); seg b `Low (K 20); seg b `High (K 20); Put (a, tx_word ~last:true (K 0) 16, None); End None ] } ] } ])
+                  [ Config (a, coder ~idle:High (rate (K 10) (K 10))); Config (b, line ()) ] @ (match req with Some l -> require x ~lo:l ~hi:4095 1 | None -> []) @ [ Put (a, tx_word (K 0x5555) 16, None);
+                    seg b `High (if req = None then Op (Or, R x, K lo) else R x); seg b `Low (K 20); seg b `High (K 20); Put (a, tx_word ~last:true (K 0) 16, None); End None ] } ] } ])
 
 (* the same with no stream on a: nothing the wait can be late for; a
    length of at least 256 (Or 256: 256..4095), so the short segment after
@@ -214,6 +217,8 @@ let () =
   Printf.printf "     (%s)\n" (snd (CT.slots (lower (runtime_seg ())))).why;
   (* the old rule (the length as its low end, 1 cycle): 1 slot *)
   expect "the same, x at least 1000 (Or 1000: 1000..4095, past a's word)" (slots (runtime_seg ~lo:1000 ())) (Some 1);
+  expect "the same, the program requiring x 1000..4095 (Lib.require)" (slots (runtime_seg ~req:1000 ())) (Some 1);
+  expect "the same, requiring x 1..4095" (slots (runtime_seg ~req:1 ())) None;
   expect "run-time seg alone" (slots (runtime_seg_alone ())) (Some 1);
   (match lower (runtime_seg_wide ()) with
   | exception CL.Unsupported m -> Printf.printf "ok   run-time seg of 16 bits refused: %s\n" m

@@ -91,7 +91,7 @@ let node () =
       let shared =
       let f = code "f:go" in
       (* p := 2 (N + 1) bit times; z := th + 10 (N + 1) (the response's end); dd := z + 4 (N + 1): T_response_max (2.3.2) *)
-      times f k p ~cnt:i (Op (Add, R count, K 1)) (R b2);
+      times ~most:9 f k p ~cnt:i (Op (Add, R count, K 1)) (R b2);
       emit f
         (copy32 z p @ shl32 z 2 @ add32 k z z p @ add32 k z th z @ add32 k dd z p @ add32 k dd dd p
         @ start_sum @ [ Set (n, K 0); If (R publish, [ Goto "f:Respond" ], []) ]);
