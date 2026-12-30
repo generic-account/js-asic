@@ -60,6 +60,7 @@ type t = {
   p_wr : Cs.Node.t option; (* the port bus in W: a write, its op (the cycle-0 rule) *)
   p_op : Cs.Node.t option;
   mutable first_wr : int option; (* the sim cycle of the first item written after go *)
+  mutable first_item_zero : bool; (* the cycle-0 rule (go): set where the reference is the core's *)
   mutable arm : int option; (* go is on its way: the hold, set at the cycle its table applies *)
   (* r4-e2e-start: the closed-loop reference's hooks (e2e/interp.ml):
      each cycle from cycle 0, before it runs, with the bench's levels; and
@@ -149,6 +150,7 @@ let create img =
       p_wr = Cs.lookup_node_by_name sim "port_wr";
       p_op = Cs.lookup_node_by_name sim "port_op";
       first_wr = None;
+      first_item_zero = false;
       arm = None;
       on_cycle = (fun _ _ -> ());
       on_host = (fun _ _ _ _ -> ());
@@ -369,9 +371,11 @@ let go t =
      at Core.Window.start's lower end). Seen by the hold: cycle 0 moves
      back there, the trace so far is restamped and the closed-loop
      reference catches up the cycles between (the bench's cycle-0 levels);
-     not seen (a board whose threads first wait): the ready cycle. *)
+     not seen (a board whose threads first wait), or the reference is the
+     old interpreter (its own costs: [first_item_zero] false): the ready
+     cycle. *)
   match (t.first_wr, t.zero) with
-  | Some w, Some z when w < z ->
+  | Some w, Some z when t.first_item_zero && w < z ->
       let d = z - w in
       t.zero <- Some w;
       t.trace.rev <-

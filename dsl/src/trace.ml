@@ -8,7 +8,7 @@
    A trace is a list of events in time order, each stamped with the cycle
    it happens in (60 MHz cycles from the chip's cycle 0; the RTL's cycle 0
    is the cycle its first item is written to a port (the port bus in W),
-   as the reference's first Put is at its cycle 0 (Core.Window.start), or,
+   as the core reference's first Put is at its cycle 0 (Core.Window.start), or,
    when no thread writes one by the board's ready cycle (the board's
    ready cycles after the cycle its slot table takes effect, see
    hw/src/bhost.ml "go", "first" and "ready"), that cycle; the bench

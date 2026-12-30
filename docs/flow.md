@@ -203,7 +203,7 @@ two sides: the interpreter itself, and one RTL chip per bench chip
   params, pushes, starts, then each started thread's first start
   (pre-run, ready PC), then go.
 - The RTL's cycle 0 is the cycle its first item is written to a port
-  (the port bus in W; r5 W8), as the reference's first Put is at its
+  (the port bus in W; r5 W8) where the reference is the core's, as its first Put is at its
   cycle 0 (Core.Window.start); if no thread writes one by the board's
   ready cycle after go (section 2), that cycle. Until the ready cycle the
   RTL sees the bench's cycle-0 levels (the closed-loop reference steps
