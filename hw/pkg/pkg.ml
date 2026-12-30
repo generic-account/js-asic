@@ -59,7 +59,27 @@ type t =
   ; cond_filters : int (* ... with the N-cycle filter *)
   ; data_sram : sram
   ; channels : int (* bchan's FIFOs, 1..8 (the ISA's channel field is 3 bits) *)
+  ; hw : string list
+      (* chip-level hardware tokens: each a structure the RTL builds only
+         when listed (so dropping one is an edit of this list, or
+         CHIP_PKG=C-yield: [find]); [hw_tokens] *)
   }
+
+(* the chip-level tokens (docs/arch.md sections 3.1, 3.3, 3.5; r4-intC's
+   Tier 1, ported in r5 W3b):
+   yield    1P: the threads' data SRAM request is an op that goes, so a
+            blocked one leaves the port to the host; no slot entry is kept
+            empty when the image shows a free cycle in every 8
+            (Issue_rule.Yield; barrel.ml [mem_req]) (F3)
+   cascade  cond: tick select 3 of a counter entry counts the previous
+            entry's wraps: a held time of up to 4095 x 4096 ticks, exact,
+            in two entries (cond.ml section 1, Cond_spec) (F4)
+   hsnap    host SPI: the high byte of a 16-bit value read low byte then
+            high in one frame is the one of the low byte's cycle (untorn;
+            host_spi.ml [snap], Bhost section 2) (R5) *)
+let hw_tokens = [ "yield"; "cascade"; "hsnap" ]
+
+let has p tok = List.mem tok p.hw
 
 let pins = 20
 
@@ -95,6 +115,7 @@ let default =
   ; cond_filters = 4
   ; data_sram = Two_port
   ; channels = 8
+  ; hw = []
   }
 
 let mux_pkg name ~threads ~ports =
@@ -109,13 +130,15 @@ let mux_pkg name ~threads ~ports =
   ; cond_filters = 0
   ; data_sram = One_port
   ; channels = 8
+  ; hw = []
   }
 
 let a = mux_pkg "A" ~threads:8 ~ports:10
 let a8 = mux_pkg "A8" ~threads:8 ~ports:8
 let b = mux_pkg "B" ~threads:6 ~ports:6
 let b8 = mux_pkg "B8" ~threads:6 ~ports:8
-let c = { (mux_pkg "C" ~threads:4 ~ports:6) with channels = 6 }
+let tier1 = [ "yield"; "cascade"; "hsnap" ]
+let c = { (mux_pkg "C" ~threads:4 ~ports:6) with channels = 6; hw = tier1 }
 (* R5: C with the line coder (docs/studies/linecode-2.md design S) on all
    6 ports: token +coder (tport.ml section 7: x15 and a row mux from the
    chip's bank, bchip 0x3300), and the old line hardware off (-manch,
@@ -123,6 +146,7 @@ let c = { (mux_pkg "C" ~threads:4 ~ports:6) with channels = 6 }
 let r5 =
   { (mux_pkg "R5" ~threads:4 ~ports:6) with
     channels = 6;
+    hw = tier1;
     feat =
       [ (Lead, [ "-code"; "-manch"; "+coder" ])
       ; (Uio, [ "-code"; "-manch"; "+coder" ])
@@ -149,11 +173,18 @@ let check p =
   if p.on_entries < 1 || p.on_entries > 4 then bad "on_entries %d (1..4)" p.on_entries;
   if p.channels < 1 || p.channels > 8 then bad "channels %d (1..8)" p.channels;
   if p.cond_stamps < 0 || p.cond_stamps > 4 || p.cond_filters < 0 || p.cond_filters > 4 then bad "cond stamps / filters 0..4";
+  List.iter (fun t -> if not (List.mem t hw_tokens) then bad "hw token %s (%s)" t (String.concat ", " hw_tokens)) p.hw;
+  if has p "yield" && p.data_sram <> One_port then bad "yield is a 1P token";
   p
 
 let find n =
+  (* "C-yield-hsnap": package C without those chip tokens (an item's
+     before / after: hw/pkg_area.sh, e2e) *)
+  let n, drop = match String.split_on_char '-' n with n :: d -> (n, d) | [] -> (n, []) in
   match List.find_opt (fun p -> String.equal (String.lowercase_ascii p.name) (String.lowercase_ascii n)) all with
-  | Some p -> p
+  | Some p ->
+      List.iter (fun t -> if not (List.mem t p.hw) then invalid_arg (Printf.sprintf "CHIP_PKG=%s: %s has no token %s" n p.name t)) drop;
+      if drop = [] then p else { p with hw = List.filter (fun t -> not (List.mem t drop)) p.hw }
   | None -> invalid_arg (Printf.sprintf "CHIP_PKG=%s: no such package (%s)" n (String.concat ", " (List.map (fun p -> p.name) all)))
 
 (* the package of this process *)
@@ -163,9 +194,13 @@ let current =
 let is_default = current == default || current.name = "default"
 
 (* the slot table entries a program's threads may use: a 1P package
-   keeps one empty for the host (bchip.ml, "1P"); the checker, the fit
-   table and the image builder read this *)
-let slot_entries p = match p.data_sram with One_port -> 7 | Two_port -> 8
+   keeps one empty for the host (bchip.ml, "1P"), unless it has yield:
+   then all 8, and the image builder shows a free data SRAM cycle in
+   every 8 (Issue_rule.Yield, compile/barrel_image.ml) or keeps the entry
+   empty after all; the checker, the fit table and the image builder read
+   this *)
+let yields p = p.data_sram = One_port && has p "yield"
+let slot_entries p = match p.data_sram with One_port when not (yields p) -> 7 | One_port | Two_port -> 8
 
 (* bits of a port number in the mux selects *)
 let port_bits p = let rec go b = if 1 lsl b >= p.ports + 1 then b else go (b + 1) in go 1
@@ -176,3 +211,4 @@ let describe p =
     (if p.mux then " (any-pin mux)" else " (port p on pin p)")
     p.on_entries p.cond_stamps p.cond_filters
     (match p.data_sram with Two_port -> "2P" | One_port -> "1P (host waits)")
+  ^ if p.hw = [] then "" else ", hw " ^ String.concat " " p.hw

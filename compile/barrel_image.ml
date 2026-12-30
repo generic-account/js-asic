@@ -488,12 +488,60 @@ let trim_holds (prog : B.op array) ~lo ~hi ~k =
   done
 (* /r4-t *)
 
-let build ?(caps = Barrel_caps.none) ?(asks = []) ?(bank = []) ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy list) =
+(* yield (F3, Pkg.yields): the 8th slot entry is the threads' when the
+   image shows a free data SRAM cycle in every 8 (Issue_rule.Yield, the
+   rule; this applies it to the image's code). [mem_run prog starts ons
+   ~entries]: the thread's run bound from its reachable code (from
+   [starts]: its entries' and first starts' PCs) *)
+let yield = Chip_pkg.Pkg.yields pkg
+
+let mem_run (prog : B.op array) starts ons ~entries =
+  let n = Array.length prog in
+  let seen = Array.make n false in
+  let rec go = function
+    | [] -> ()
+    | i :: rest when i < 0 || i >= n || seen.(i) -> go rest
+    | i :: rest ->
+        seen.(i) <- true;
+        let o = prog.(i) in
+        let next = (if Barrel_code.terminal o then [] else [ i + 1 ]) @ Option.to_list (Barrel_code.target o) in
+        go (next @ rest)
+  in
+  go starts;
+  let mem = B.data_sram_op and facts = B.issue_facts in
+  let joined i = not (Chip_pkg.Issue_rule.Yield.ends_run ~entries (facts prog.(i - 1)) (facts prog.(i))) in
+  let run i =
+    let k = ref 0 in
+    while i + !k < n && mem prog.(i + !k) && (!k = 0 || joined (i + !k)) do incr k done;
+    !k
+  in
+  let straight = ref 0 and vector = ref 0 in
+  Array.iteri
+    (fun i o ->
+      if seen.(i) then (
+        if mem o then straight := max !straight (run i);
+        match o with B.On { target; _ } when target >= 0 && target < n -> vector := max !vector (run target) | _ -> ()))
+    prog;
+  Chip_pkg.Issue_rule.Yield.run_bound ~straight:!straight ~ons ~vector:!vector
+
+(* [threads]: (tid, start PCs, ~on entries, entries). Error: why not *)
+let free_cycle prog table threads =
+  let runs = List.map (fun (tid, starts, ons, k) -> (tid, mem_run prog starts ons ~entries:k, k)) threads in
+  if Chip_pkg.Issue_rule.Yield.free_cycle ~empty_entry:(Array.exists (fun e -> e < 0) table) (List.map (fun (_, r, k) -> (r, k)) runs) then Ok ()
+  else
+    Error
+      (Printf.sprintf "no free data SRAM cycle in 8 shown (%s)"
+         (String.concat ", " (List.map (fun (t, r, k) -> Printf.sprintf "thread %d: memory-op run %d, %d entries" t r k) runs)))
+
+let rec build ?(caps = Barrel_caps.none) ?(asks = []) ?(bank = []) ?(limit = max_slots) ?why ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy list) =
+  let asks0 = asks in
+  let max_slots = limit in
   let problems = ref [] and gaps = ref [] and asks = ref asks in
   let problem fmt = Printf.ksprintf (fun s -> if not (List.mem s !problems) then problems := !problems @ [ s ]) fmt in
   let gap fmt = Printf.ksprintf (fun s -> if not (List.mem s !gaps) then gaps := !gaps @ [ s ]) fmt in
   if List.length members > max_threads then problem "threads %d > %d" (List.length members) max_threads;
   if copies <> [] && not caps.Barrel_caps.copy then gap "copies: %d pin copies (bchip has no copy path)" (List.length copies);
+  Option.iter (fun w -> gap "yield: one slot entry kept empty (%s)" w) why;
   let polys = ref [] in
   let poly_of wp =
     let rec ix i = function [] -> None | x :: r -> if x = wp then Some i else ix (i + 1) r in
@@ -875,6 +923,17 @@ let build ?(caps = Barrel_caps.none) ?(asks = []) ?(bank = []) ~board (members :
   if !cflags > 8 then problem "soft flags %d > 8" !cflags;
   let cond_num = Array.make ne 0 in
   List.iteri (fun n i -> cond_num.(i) <- n land 7) (lows @ rest);
+  (* a cascade's high entry (ts 3, Cond_spec.pair) right after its low,
+     both with a counter; the package's cascade *)
+  List.iteri
+    (fun i ((_, _, _, (held, _), _, ts), _, _) ->
+      if held && ts = 3 then
+        if not Js_asic.Cond_spec.cascade then problem "condition entry %d: a cascade pair, package %s has no cascade" cond_num.(i) pkg.name
+        else
+          match List.find_opt (fun j -> cond_num.(j) = cond_num.(i) - 1 && List.mem j lows) (List.init ne Fun.id) with
+          | Some j when (let (_, _, _, (h, _), _, tj), _, _ = List.nth !cents j in h && tj <> 3) && cond_num.(i) < Cond_net.low_entries -> ()
+          | _ -> problem "condition entry %d: a cascade's high entry not right after its low" cond_num.(i))
+    !cents;
   let conds_img =
     let by_num = List.sort compare (List.mapi (fun i _ -> (cond_num.(i), i)) !cents) in
     List.map
@@ -1241,7 +1300,9 @@ let build ?(caps = Barrel_caps.none) ?(asks = []) ?(bank = []) ~board (members :
   let want = List.map (fun (t : H.thread) -> (t.tid, t.t_slots)) threads_img in
   let used = List.fold_left (fun s (_, k) -> s + k) 0 want in
   if used > max_slots then
-    (if max_slots < 8 then problem "slot entries %d > %d (a 1P package keeps one empty: the host's data SRAM cycles)" used max_slots
+    (if max_slots < 8 then
+       problem "slot entries %d > %d (a 1P package keeps one empty: the host's data SRAM cycles%s)" used max_slots
+         (match why with Some w -> "; yield: " ^ w | None -> "")
      else problem "slot entries %d > 8" used);
   (* r3-b1: the fit report's count: the entries needed (spares aside) *)
   let used = if used <= max_slots then need else used in
@@ -1249,6 +1310,20 @@ let build ?(caps = Barrel_caps.none) ?(asks = []) ?(bank = []) ~board (members :
   let table = slot_table want in
   if used <= max_slots then
     List.iter (fun (t, k) -> if not (slot_gaps_ok table (t, k)) then problem "slot table: thread %d's %d entries are not evenly spaced (H6)" t k) want;
+  (* yield: a free data SRAM cycle in every 8, or the entry stays empty
+     after all (built again at 7) *)
+  match
+    if max_slots = 8 && yield && used <= max_slots then
+      free_cycle prog table
+        (List.map
+           (fun (tid, _, _, (r : Barrel_lower.result), entries, _, _, slots) ->
+             let readies = List.concat_map (fun (t : H.thread) -> if t.tid = tid then List.map (fun (_, (f : H.first)) -> f.ready_pc) t.firsts else []) threads_img in
+             (tid, List.map snd entries @ readies, r.ons, slots))
+           threads)
+    else Ok ()
+  with
+  | Error w -> build ~caps ~asks:asks0 ~bank ~limit:7 ~why:w ~board members ~copies
+  | Ok () ->
   let image =
     {
       H.board;

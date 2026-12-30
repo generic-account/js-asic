@@ -83,7 +83,6 @@ module tt_um_generic_account_js_asic (
     wire [4:0] _40072;
     wire [7:0] _40076;
     wire [7:0] _40069;
-    wire [7:0] _40068;
     wire [7:0] _40067;
     wire [7:0] _40066;
     wire [2:0] _40064;
@@ -31636,6 +31635,7 @@ module tt_um_generic_account_js_asic (
     wire _39899;
     wire _39902;
     wire [7:0] _39944;
+    wire [7:0] _39894;
     wire _39895;
     wire _39892;
     wire _39893;
@@ -31952,10 +31952,9 @@ module tt_um_generic_account_js_asic (
     assign _40072 = 5'b00000;
     assign _40076 = { _40072,
                       _40075 };
-    assign _40069 = 8'b00000011;
-    assign _40068 = 8'b00000100;
+    assign _40069 = 8'b00000100;
     assign _40067 = 8'b00000110;
-    assign _40066 = 8'b00001011;
+    assign _40066 = 8'b00001100;
     assign _40064 = _6500[2:0];
     always @* begin
         case (_40064)
@@ -31966,7 +31965,7 @@ module tt_um_generic_account_js_asic (
         2:
             _40071 <= _40067;
         3:
-            _40071 <= _40068;
+            _40071 <= _40069;
         4:
             _40071 <= _40069;
         5:
@@ -103997,7 +103996,7 @@ module tt_um_generic_account_js_asic (
     assign _8540 = _5696 & _8539;
     assign _39852 = ~ _8540;
     assign _39853 = _5696 & _39852;
-    assign _8533 = _6508 == _40068;
+    assign _8533 = _6508 == _40069;
     assign _8531 = _6497 & _6506;
     assign _8534 = _8531 & _8533;
     assign _39854 = _8534 | _39853;
@@ -104042,7 +104041,7 @@ module tt_um_generic_account_js_asic (
     end
     assign _8505 = _6508[1:0];
     assign _8507 = _8505 == _8259;
-    assign _8503 = _6508 < _40068;
+    assign _8503 = _6508 < _40069;
     assign _6496 = ~ _6495;
     assign _6476 = _6473 & _6475;
     assign _6497 = _6476 & _6496;
@@ -104074,14 +104073,14 @@ module tt_um_generic_account_js_asic (
             _39933 <= _39932;
         endcase
     end
-    assign _39925 = _6508 < _40068;
+    assign _39925 = _6508 < _40069;
     assign _39922 = _6508 < _40141;
     assign _39923 = ~ _39922;
     assign _39926 = _39923 & _39925;
     assign _39934 = _39926 ? _39933 : _40141;
     assign _39918 = 8'b00000101;
     assign _39919 = _6508 < _39918;
-    assign _39916 = _6508 < _40068;
+    assign _39916 = _6508 < _40069;
     assign _39917 = ~ _39916;
     assign _39920 = _39917 & _39919;
     assign _39937 = _39920 ? _39936 : _39934;
@@ -104103,7 +104102,8 @@ module tt_um_generic_account_js_asic (
     assign _39899 = ~ _39898;
     assign _39902 = _39899 & _39901;
     assign _39944 = _39902 ? _39943 : _39942;
-    assign _39895 = _6508 < _40066;
+    assign _39894 = 8'b00001011;
+    assign _39895 = _6508 < _39894;
     assign _39892 = _6508 < _39900;
     assign _39893 = ~ _39892;
     assign _39896 = _39893 & _39895;
