@@ -212,8 +212,9 @@ let spi_pair () =
 
 (* ---------------- i2c_pair: controller and target on one chip ---------------- *)
 
-(* Both nodes on uio 0 / uio 1 of one chip (a wired AND inside the chip).
-   Node 1 reads register 0x07 of device 0x50; node 2 is that target. The
+(* The nodes on pins of their own (node 1 uio 0 / uio 1, node 2 uio 2 /
+   uio 3: a chip pin has one driver), tied on the board (the nets sda and
+   scl: the wired AND outside the chip). Node 1 reads register 0x07 of device 0x50; node 2 is that target. The
    bus's timing against UM10204 Table 10, Fast-mode (in cycles of 16.7
    ns): t_HD;STA >= 0.6 us (36), t_LOW >= 1.3 us (78), t_HIGH >= 0.6 us
    (36), f_SCL <= 400 kHz (period >= 150), t_SU;STA >= 36, t_SU;STO >= 36,
@@ -221,7 +222,7 @@ let spi_pair () =
    the repeated START and STOP. *)
 let i2c_pair () =
   print_endline "i2c_pair (board): node 1 reads node 2's register";
-  let bn = bench [ Proto.ir Boards.i2c_pair ] [ ("sda", [ (0, uio 0) ]); ("scl", [ (0, uio 1) ]) ] in
+  let bn = bench [ Proto.ir Boards.i2c_pair ] [ ("sda", [ (0, uio 0); (0, uio 2) ]); ("scl", [ (0, uio 1); (0, uio 3) ]) ] in
   let c0 = chip bn 0 and a = "i2c_node#1" and b = "i2c_node#2" in
   I.write c0 a "device" (bits 7 0x50);
   I.write c0 a "register" (bits 8 0x07);

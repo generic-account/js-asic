@@ -603,6 +603,13 @@ let create ?jitter ?(lookup = lookup_default) (prog : Ir.program) =
         { cx; pr; th = T.thread pr })
       prog.instances
   in
+  (* one driver a pin (Core.Wiring) *)
+  (match
+     Core.Wiring.shared_drive
+       (List.map (fun i -> (i.cx.name, i.pr, fun (p : Core.pin) -> Option.map (fun pt -> pt.phys) (List.find_opt (fun pt -> pt.pin.p_id = p.p_id) i.cx.ports))) insts)
+   with
+  | Some (k, names) -> unsupported "pin %s driven by %s (one driver a pin: tie two pins on the board)" (Trace.pin_name k) (String.concat " and " names)
+  | None -> ());
   { prog; insts; io; agree = Hashtbl.create 4 }
 
 let cycle t = t.io.cycle
