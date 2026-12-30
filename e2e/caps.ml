@@ -22,6 +22,7 @@ let caps =
     ("modbus_start_bits", 2_000_000) (* INT2: two frames and a response timeout; the core done at 995412 (W7a), 1.2M cut the RTL before the bench's results *);
     ("cec", 8_510_000) (* r5-w7c: the bench's length (the core board passes) *);
     ("modbus", 1_000_000) (* r4-fit: done at 976651 (19200 baud, t3.5 121874) *);
+    ("lin", 700_000) (* W5e: the bench's run (slot 2's response ends ~582k); at 400k both chips were cut inside it *);
     ("onewire_search", 1_800_000) (* W7c: three AN187 passes, the core done at 1795339 *);
     ("onewire_match", 1_200_000) (* W7c: two transactions, the core done at 1190536 *);
     ("sd", 900_000) (* W7b: init at 400 kHz, then the block read: ~830k *);

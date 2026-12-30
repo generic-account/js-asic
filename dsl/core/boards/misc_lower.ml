@@ -123,9 +123,12 @@ let blinker () =
       (* 12 bits: a run-time Seg length's range is its register's (1..4095 exact on the port) *)
       let hi_len = param "hi_len" 12 and t = var "t" 16 in
       [ { tr_name = "blink";
-          blocks = [ { name = "go"; body = [ Config (o, coder ~idle:Low (rate (K 1) (K 1))); Stamp t; Set (t, Op (Add, R t, K 24)); seg ~at:t o `High (R hi_len);
-                (* the low queued in the high's last cycles (a deadline from hi_len: the check cannot follow it; it takes it as never) *)
-                Set (t, Op (Sub, Op (Add, R t, R hi_len), K 8)); Wait ([], Some (At_t t, None)); seg o `Low (K 0); delay 20; End None ] } ] } ])
+          (* the low queued behind the high at once (W5e: no WAIT at the
+             high's end less 8: that deadline, from hi_len, and the high's
+             end are one unknown the check does not relate); hi_len 16..4095
+             (fail 0): the high outlasts the low's queueing (the check's
+             range of the length, met with the run-time length's) *)
+          blocks = [ { name = "go"; body = [ Config (o, coder ~idle:Low (rate (K 1) (K 1))) ] @ require hi_len ~lo:16 ~hi:4095 0 @ [ Stamp t; Set (t, Op (Add, R t, K 24)); seg ~at:t o `High (R hi_len); seg o `Low (K 0); delay 20; End None ] } ] } ])
 
 (* ---- flag_holds: holds through drives (segments on one port: exact) ---- *)
 let holder () =

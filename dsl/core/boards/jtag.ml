@@ -28,7 +28,7 @@ let host () =
       let tdi_bytes = chan ~depth:64 ~to_host:false "tdi_bytes" and tdo_bytes = chan ~depth:64 ~to_host:true "tdo_bytes" in
       let left = var "left" 16 and out_byte = var "out_byte" 8 and in_byte = var "in_byte" 8 in
       let last = var "last" 3 and last_bit = var "last_bit" 1 and last_out = var "last_out" 1 and capture_ok = var "capture_ok" 1 in
-      let tl = var "tl" 8 and th = var "th" 8 and t = var "t" 16 and w = var "w" 16 and gap = var "gap" 5 and first = var "first" 1 in
+      let tl = var "tl" 8 and th = var "th" 8 and hl = var "hl" 8 and t = var "t" 16 and w = var "w" 16 and gap = var "gap" 5 and first = var "first" 1 in
       let clock = clock_out ~stretch:None ~sample:Rise ~t_low:(R tl) ~t_high:(R th) tck in
       let tap = Lib.coder ~idle:Low ~msb:true clock and scan = Lib.coder ~idle:High ~read_from:tdo clock in
       (* every transaction: the clock's phases from half_period, the ports *)
@@ -36,6 +36,11 @@ let host () =
         require half_period ~hi:255 bad_param
         @ [ Set (tl, R half_period); If (R half_period <: K 3, [ Set (tl, K 3) ], []);
           Set (th, R half_period); If (R half_period <: K 5, [ Set (th, K 5) ], []);
+          (* a hand-off's high phase as the At's lead: at least 28 cycles
+             (the code from the last rise's stamp to the other port's AT
+             is 19 ops: at th 5 the AT was 14 cycles late, W5e); TCK
+             pauses low that much longer at a fast TCK (stretch None) *)
+          Set (hl, R th); If (R th <: K 28, [ Set (hl, K 28) ], []);
           Config (tms, tap); Config (tdi, scan); Config (trst_n, seg_pin ()) ]
       in
       (* a word sent and read back (TDI's reads TDO): its last rise is a hand-off *)
@@ -67,15 +72,17 @@ let host () =
              [ scan_put (R out_byte) (R last); Put (tdi, xw (R last_out) (K 1), None); Get (tdi, in_byte, 8);
                Set (in_byte, Op (Shr, R in_byte, Op (Sub, K 8, R last))); set_level tms `High ]);
           Get (tdi, last_bit, 1) ]
-        @ handoff ~t ~b:(R th +: K 7)
+        @ handoff ~t ~b:(R hl +: K 7)
         @ [ If (R left ==: R length, [ Set (t, R t +: K 3) ], []); walk ~at:t 0b10 2; Set (in_byte, Op (Or, R in_byte, Op (Shl, R last_bit, R last))) ]
       in
       (* Shift-IR / Shift-DR: bytes LSB first, TDO back; the first byte's
          two bits nearest TDO are the IR capture (7.1.1) *)
       let shift ~pre v n =
         [ Set (left, R length); Pop (tdi_bytes, out_byte); Wait ([ (Room tdo_bytes, None) ], None); walk v n; Get (tms, w, n) ]
-        @ handoff ~t ~b:(R th +: K 5)
-        @ [ If (Op (Geu, K 8, R left), [ Set (t, R t +: K 8) ], []); Set (first, K 1); Goto (pre ^ "byte") ]
+        @ handoff ~t ~b:(R hl +: K 5)
+        (* the last bits' code before their first word's AT: 30 more (was
+           8, the old op time: 19 cycles short at 8 slots, W5e) *)
+        @ [ If (Op (Geu, K 8, R left), [ Set (t, R t +: K 30) ], []); Set (first, K 1); Goto (pre ^ "byte") ]
       in
       let byte_loop pre =
         [ { name = pre ^ "byte";
