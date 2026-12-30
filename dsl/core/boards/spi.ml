@@ -91,9 +91,11 @@ let mode1_target () =
       let m1 = coder ~idle:High ~msb:true (Clock_in { clock = sck; sample = Fall; hold = 0 }) in
       let reply = [ Put (miso, Lib_clocked.xfer_word ~last:true (R tb) 8, None); Get (miso, w, 8); Abort (`Port miso); Push (tlog, K 1); delay 5; Push (tlog, K 2) ] in
       [ { tr_name = "reply"; blocks = [ { name = "r"; body = [ Config (miso, m1) ] @ wait_edge cs_fall @ reply } ] };
-        (* the machine's ~on (cs_n high: back to Sel), armed once CS is low *)
+        (* the machine's ~on (cs_n rises: back to Sel), armed before the
+           wait for CS's fall (CS cannot rise before it falls), so the word
+           follows the fall as closely as in reply *)
         { tr_name = "reply_on";
-          blocks = [ { name = "o"; body = [ Config (miso, m1) ] }; { name = "Sel"; body = [ Abort (`Port miso) ] @ wait_edge cs_fall @ [ Abort (`Cond cs_rise); On [ (Fired cs_rise, "Sel") ] ] @ reply } ] } ])
+          blocks = [ { name = "o"; body = [ Config (miso, m1) ] }; { name = "Sel"; body = [ Abort (`Port miso); Abort (`Cond cs_rise); On [ (Fired cs_rise, "Sel") ] ] @ wait_edge cs_fall @ reply } ] } ])
 
 (* its controller: SCK rests low, rises at each bit's start, MISO read on
    the fall. MISO is a ui pin (no clock out there): SCK's own port is the
