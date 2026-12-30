@@ -69,7 +69,7 @@ let keyboard_device () =
               clock_cycle "Send_clk";
               (* the 11th fall: the byte is through *)
               { name = "Send_end";
-                body = [ Put (clk, low t_low, None); Put (clk, rel 0, None); If (R answering, [ Set (answering, K 0) ], [ Set (pending, K 0) ]); Set (last, R out); Goto "Idle" ] };
+                body = [ Put (clk, low t_low, None); Put (clk, rel 0, None); Config (data, to_pc) (* the stop bit out: DATA high (a low parity bit with CLK high would read as a request) *); If (R answering, [ Set (answering, K 0) ], [ Set (pending, K 0) ]); Set (last, R out); Goto "Idle" ] };
               (* the PC's request: 20 us, then 11 clocks; 8 data and
                  parity read, then the stop *)
               { name = "Request";
