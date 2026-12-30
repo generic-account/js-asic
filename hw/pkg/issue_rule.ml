@@ -85,7 +85,8 @@ module Track = struct
     t
 
   (* the thread's newest op blocks until [t]: it goes then, and its slots
-     are counted from there *)
+     are counted from there (the schedule check's: the event at the
+     thread's slot; the barrel's own rule is [Go]'s) *)
   let wait st t =
     match st.last with
     | (t0, f) :: older when t > t0 ->
@@ -93,6 +94,31 @@ module Track = struct
         st.last <- (t, f) :: older
     | _ -> ()
 end
+
+(* A blocked op (the barrel retries it at each of its thread's slots)
+   issued at [t0] that can go from cycle [r] goes at [t0] if r <= t0, else
+   at the first slot of the thread's grid at or after r: r <= t < r + g, t -
+   t0 a multiple of g (g the thread's slot gap, a power of two: Track.g).
+   Over a domain of times ([A.t]) and facts ([A.b]): the validator's
+   symbolic times (verif/cert/cc.ml) take it as constraints on a fresh t;
+   [go] is it at int *)
+module Go (A : sig
+  type t
+  type b
+
+  val le : t -> t -> b (* a <= b *)
+  val lt : t -> t -> b
+  val add : t -> int -> t
+  val low_zero : t -> t -> int -> b (* the low k bits of a - b are 0 *)
+end) =
+struct
+  (* t is where the op goes, given it does not go at t0 (t0 < r) *)
+  let slot ~g ~t0 ~r t =
+    let rec lg k = if 1 lsl k >= g then k else lg (k + 1) in
+    [ A.le r t; A.lt t (A.add r g) ] @ if g > 1 then [ A.low_zero t t0 (lg 0) ] else []
+end
+
+let go ~g ~t0 ~r = if r <= t0 then t0 else t0 + ((r - t0 + g - 1) / g * g)
 
 (* yield (F3; Pkg token "yield", 1P packages): the threads' data SRAM
    request is an op of X that goes (hw/src/barrel.ml [mem_req]), so a

@@ -170,11 +170,11 @@ let master () =
         label c no_p;
         let fin = fresh c "fin" and lastb = fresh c "lastb" in
         emit c [ If (R reads ==: K 0, [ Goto fin ], []); Set (crc8, K 0); If (R crc_last, [ Set (cnt2, R reads -: K 1) ], [ Set (cnt2, R reads) ]); If (R cnt2 ==: K 0, [ Goto lastb ], []) ];
-        times c cnt2 (R cnt2) (fun () -> read_byte c b; emit c [ Crc (crc8, crc8_spec, R b, 8); Push (rx_bytes, R b) ]);
+        times c cnt2 (R cnt2) (fun () -> read_byte c b; emit c [ Crc (crc8, None, crc8_spec, R b, 8); Push (rx_bytes, R b) ]);
         label c lastb;
         emit c [ If (R crc_last ==: K 0, [ Goto fin ], []) ];
         read_byte c b;
-        emit c [ Crc (crc8, crc8_spec, R b, 8); Set (crc_ok, R crc8 ==: K 0) ];
+        emit c [ Crc (crc8, None, crc8_spec, R b, 8); Set (crc_ok, R crc8 ==: K 0) ];
         label c fin;
         emit c (finish_bus);
         finish c
@@ -197,7 +197,7 @@ let master () =
                   [ Set (dir, R id_bit) ],
                   [ If (Op (Ltu, R idx, R last_discrepancy), [ Set (dir, bit (R r0) 0) ], [ Set (dir, R idx ==: R last_discrepancy) ]); If (R dir ==: K 0, [ Set (last_zero, R idx) ], []) ] ) ]
           @ write_bit (R dir)
-          @ [ Crc (crc8, crc8_spec, R dir, 1);
+          @ [ Crc (crc8, None, crc8_spec, R dir, 1);
               (* rom_no := dir @: rom_no[63:1] *)
               Set (r0, Op (Or, R r0 >>: 1, R r1 <<: 15));
               Set (r1, Op (Or, R r1 >>: 1, R r2 <<: 15));

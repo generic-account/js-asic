@@ -26,8 +26,9 @@
    Time is in chip cycles (60 MHz). Each thread runs its statements in
    ZERO time, except the blocking ones, which end in the cycle their event
    happens: Put on a port whose queue is full, Get with no result, Wait,
-   Pop on an empty / Push on a full channel, Config on a busy port. [now]
-   is the cycle the last blocking statement ended.
+   Pop on an empty / Push on a full channel, Config on a busy port; a Get
+   ends (takes its result) anywhere in Window.take from the cycle it may.
+   [now] is the cycle the last blocking statement ended.
 
    Pins change only through ports, and are seen only through ports and
    condition entries, with the chip's fixed pin delays (Port_spec: an
@@ -48,8 +49,8 @@
    repeating Word ([rep]) at its [until] end or when something is queued;
    a Seg after [len] cycles ([len = 0]: when the next item starts; its
    level holds). A read Word's bits are the port's result; Get takes
-   results in order; one not taken before the next is deposited is an
-   overrun (flag over; the new one is dropped). Port flags: under, over,
+   results in order; one not taken (the Get's end, Window.take) before
+   the next is deposited is an overrun (flag over; the new one is dropped). Port flags: under, over,
    mis (readback, or a code violation), lost (arbitration lost: the word
    goes on as a read, the queued item is dropped), late (an [At] the port
    could not meet). End does not reset ports: their last levels hold.
@@ -252,6 +253,14 @@ module Window = struct
      own cycle, so a margin the chip cannot meet at the slots it has is a
      refusal, not a late item *)
   let at ~now = (now + Chip_pkg.Pkg.at_min, now + Chip_pkg.Pkg.at_max)
+
+  (* where a Get may end (its take of the result), the earliest cycle it
+     may being [now] (the result valid, or the Get's now if later): up to
+     Pkg.take_lag later (the target's IN behind the code the reference runs
+     in zero time). The take is the overrun's reference point: a deposit
+     before the take overruns, so one inside the window may or may not.
+     The interpreter takes at [now] (CORE_TAKE=late: at the window's end) *)
+  let take ~now = (now, now + Chip_pkg.Pkg.take_lag)
 
   (* a paused clock's next item, the one before ended at [fin] *)
   let paused ~fin ~stretch = (fin, match stretch with None -> max_int | Some m -> fin + m)

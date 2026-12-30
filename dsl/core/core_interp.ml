@@ -63,6 +63,8 @@
      fired cleared at once (a rise in that cycle is kept);
    - a statement's events are levels this cycle: Taken p = txr, Result p
      = rxv (and not taken this cycle), Flag p = a flag set;
+   - Get: takes the result in the first cycle it is there (Window.take's
+     start; CORE_TAKE=late: Window.take's end);
    - Wait's deadline: Within d fires at now + d (Window.within's lower
      end), At_t r at the first cycle >= now that is r mod 2^16; events
      win over the deadline in the same cycle;
@@ -384,10 +386,18 @@ let edge_bits (e : Core.edge) =
 let is_nrz (c : Linecoder.t) = c.name = "nrz" && not c.inv
 let lanes_on (pt : port) = match pt.coder with Some c -> c.lanes <> [] | None -> false
 
-let configure cx pt (c : Core.coder) ~ev =
-  let ev x = I.to_int (ev x) in
+(* A coder's port registers (tport.ml section 2; Port_spec's state): the
+   one definition the interpreter (below) and the validator
+   (verif/cert/cc.ml, which compares the ISA's PCFG writes with it) use.
+   Nets as the interpreter wires them (0 the Clock_in clock, 1 the
+   read_from pin, 2 the until entry, 3 a following segment's entry); the
+   timer's phases as the coder gives them: [`Rate (a, b)] expressions (the
+   caller evaluates them), or constant cycles. *)
+type cregs = { mode : int; xr : int; xc : int; xu : int; xcd : int; phases : [ `Rate of Core.expr * Core.expr | `K of int * int ] }
+
+let coder_regs ~where (c : Core.coder) =
   (if c.lanes <> [] then
-     let bad why = unsupported "%s: lanes on %s %s" cx.name pt.pin.p_name why in
+     let bad why = unsupported "%s: lanes %s" where why in
      if List.length c.lanes <> 3 then bad "(not 3 more pins)";
      if not (is_nrz c.code) then bad "with a code";
      if c.od then bad "with od";
@@ -400,19 +410,19 @@ let configure cx pt (c : Core.coder) ~ev =
   let level_bits = match c.idle with Low -> 1 lsl Tport.m_idle_drv | High -> (1 lsl Tport.m_idle_drv) lor (1 lsl Tport.m_idle_lvl) | Released -> if rel_high then 1 lsl Tport.m_idle_lvl else 0 in
   let od = if c.od then 1 lsl Tport.m_od else 0 in
   let edges = ref None in
-  let want e = match !edges with None -> edges := Some e | Some e' when e' = e -> () | Some _ -> unsupported "%s: two edge selections on %s" cx.name pt.pin.p_name in
-  let timing_mode, a, b, xc =
+  let want e = match !edges with None -> edges := Some e | Some e' when e' = e -> () | Some _ -> unsupported "%s: two edge selections" where in
+  let timing_mode, phases, xc =
     match c.timing with
-    | Rate { a; b } -> (0, ev a, ev b, 0)
+    | Rate { a; b } -> (0, `Rate (a, b), 0)
     | Clock_in { sample; hold; _ } ->
-        if sample = Both then unsupported "%s: Clock_in on both edges" cx.name;
+        if sample = Both then unsupported "%s: Clock_in on both edges" where;
         want sample;
-        (1 lsl Tport.m_ck, hold, 1, 0)
+        (1 lsl Tport.m_ck, `K (hold, 1), 0)
     | Clock_out { a; b; cpol; cpha; od_clock; _ } ->
-        (0, ev a, ev b, 1 lor (Bool.to_int cpol lsl 1) lor (Bool.to_int cpha lsl 2) lor (Bool.to_int od_clock lsl 3))
+        (0, `Rate (a, b), 1 lor (Bool.to_int cpol lsl 1) lor (Bool.to_int cpha lsl 2) lor (Bool.to_int od_clock lsl 3))
     | Edges e ->
         want e;
-        (1 lsl Tport.m_stamp, 1, 1, 0)
+        (1 lsl Tport.m_stamp, `K (1, 1), 0)
   in
   let es = match c.start_on with Some e -> want e; 1 lsl Tport.m_es | None -> 0 in
   let rsy = match c.resync with Some e -> want e; 1 lsl Tport.m_rsy | None -> 0 in
@@ -424,19 +434,26 @@ let configure cx pt (c : Core.coder) ~ev =
      sense *)
   let nsel = match (c.read_from, c.timing) with Some _, (Rate _ | Clock_out _) when es lor rsy <> 0 -> (1 lsl Tport.m_nsel) lor (1 lsl Tport.m_csel) | _ -> 0 in
   let mode = level_bits lor od lor timing_mode lor es lor rsy lor hs lor ln lor eb lor nsel in
+  let xcd = if is_nrz c.code then 0 else Linecoder.port_word c.code in
+  let xr = match c.read_from with Some _ -> 1 lor (1 lsl 1) | None -> 0 in
+  let xu = match c.until with Some _ -> 1 lor (2 lsl 1) | None -> 0 in
+  { mode; xr; xc; xu; xcd; phases }
+
+let configure cx pt (c : Core.coder) ~ev =
+  let ev x = I.to_int (ev x) in
+  let r = coder_regs ~where:(cx.name ^ " " ^ pt.pin.p_name) c in
+  let rel_high = c.idle = Released && not (is_nrz c.code) in
+  let a, b = match r.phases with `Rate (a, b) -> (ev a, ev b) | `K (a, b) -> (a, b) in
   let pp = { (if is_nrz c.code then { Port_spec.default with sb = 2; rows = 4 } else { Port_spec.default with sb = Linecoder.sb_of c.code; rows = 1 lsl Linecoder.sb_of c.code }) with w = 16; tk = 0 } in
   let bank =
     List.init pp.rows (fun s -> if (not (is_nrz c.code)) && s < Linecoder.states c.code then I.of_bits (Linecoder.row_bits c.code s) else I.zero (Linecoder.row_w ~sb:pp.sb))
   in
-  let xcd = if is_nrz c.code then 0 else Linecoder.port_word c.code in
-  let xr = match c.read_from with Some _ -> 1 lor (1 lsl 1) | None -> 0 in
-  let xu = match c.until with Some _ -> 1 lor (2 lsl 1) | None -> 0 in
   let w16 v = if v < 1 || v > 65536 then unsupported "%s: a timer phase of %d cycles" cx.name v else bi 16 (v land 0xFFFF) in
   let st = pt.st in
   pt.pp <- pp;
   pt.bank <- bank;
   pt.coder <- Some c;
-  set_st pt @@ { st with mode = bi 16 mode; xr = bi 3 xr; xc = bi 4 xc; xu = bi 3 xu; xcd = bi 11 xcd; a = (if a = 0 then I.zero 16 else w16 a); b = w16 b;
+  set_st pt @@ { st with mode = bi 16 r.mode; xr = bi 3 r.xr; xc = bi 4 r.xc; xu = bi 3 r.xu; xcd = bi 11 r.xcd; a = (if a = 0 then I.zero 16 else w16 a); b = w16 b;
              cs = I.uresize st.cs pp.sb;
              (* the pin takes the coder's idle level and drive at once (the
                 port is idle: Config blocks while busy). tport's mode write
@@ -446,55 +463,95 @@ let configure cx pt (c : Core.coder) ~ev =
 
 (* ---- port commands ---- *)
 
-let put_cmd cx pt (item : Core.item) ~ev =
-  let ev x = I.to_int (ev x) in
-  let fl k b = if b then 1 lsl k else 0 in
-  match item with
-  | Word { v; n; drive; read; check; rep; last; raw } ->
-      let n = ev n in
-      if n < 1 || n > 16 then unsupported "%s: a word of %d bits" cx.name n;
-      let v = ev v in
-      let flags =
-        fl Tport.f_tx drive lor fl Tport.f_keep read lor fl Tport.f_last last lor fl Tport.f_rep rep lor fl Tport.f_mon (check = `Mon)
-        lor fl Tport.f_arb (check = `Arb) lor fl Tport.f_raw raw
-      in
-      if lanes_on pt then (
-        (* 4 bits a cell, the value's top nibble first *)
-        if n mod 4 <> 0 then unsupported "%s: a lanes word of %d bits (4 a cell)" cx.name n;
-        if check <> `No || raw then unsupported "%s: a lanes word with a check or raw" cx.name;
-        (((n / 4) - 1) lor flags, (v lsl (16 - n)) land 0xFFFF))
-      else
-        let msb = match pt.coder with Some c -> c.msb | None -> false in
-        (* a hunting word on a coded line: tport compares cells, the pattern's
-           bits flipped as the code reads them (Linecoder.hunt_flip) *)
-        let v =
-          match pt.coder with
-          | Some c when c.hunt && read && (not drive) && not (is_nrz c.code) -> (
-              match Linecoder.hunt_flip c.code with
-              | Some true -> v lxor ((1 lsl n) - 1)
-              | Some false -> v
-              | None -> unsupported "%s: a hunt on code %s (not one cell a bit)" cx.name c.code.name)
-          | _ -> v
+(* The bus commands a statement makes (tport.ml section 2: f, wd), over
+   any Comb.S: the one definition the interpreter (Bits, below) and the
+   validator (verif/cert/cc.ml, Smt_comb) both use. [item]: a Put's item
+   command (f, wd) on a port under [coder] ([lanes]: its lanes are on),
+   the word's value [v], its count [n] (1..16), a segment's length [len],
+   [follow]: a following segment's (its entry is the caller's);
+   [result]: what a Get of n bits returns from the port's result q. *)
+module Cmd (C : Hardcaml.Comb.S) = struct
+  module Sm = Js_asic.Bisa_sem.Make (C)
+
+  let fl k b = if b then 1 lsl k else 0
+
+  let item ~where ~(coder : Core.coder option) ~lanes (item : Core.item) ~(v : C.t) ~n ~(len : C.t) ~follow =
+    match item with
+    | Word { drive; read; check; rep; last; raw; _ } ->
+        if n < 1 || n > 16 then unsupported "%s: a word of %d bits" where n;
+        let flags =
+          fl Tport.f_tx drive lor fl Tport.f_keep read lor fl Tport.f_last last lor fl Tport.f_rep rep lor fl Tport.f_mon (check = `Mon)
+          lor fl Tport.f_arb (check = `Arb) lor fl Tport.f_raw raw
         in
-        (* a hunting word's pattern (the word's bit order) as tport hs
-           compares it: the newest read at bit 0, the wire order reversed *)
-        let hunting = match pt.coder with Some c -> c.hunt && read && not drive | None -> false in
-        let wd = I.to_int (Sem.out_word ~msb:(b1 (if hunting then not msb else msb)) ~n:(bi 5 n) (bi 16 v)) in
-        ((n - 1) lor flags, wd)
+        if lanes then (
+          (* 4 bits a cell, the value's top nibble first *)
+          if n mod 4 <> 0 then unsupported "%s: a lanes word of %d bits (4 a cell)" where n;
+          if check <> `No || raw then unsupported "%s: a lanes word with a check or raw" where;
+          (((n / 4) - 1) lor flags, C.(sll v (16 - n))))
+        else
+          let msb = match coder with Some c -> c.msb | None -> false in
+          let hunting = match coder with Some c -> c.hunt && read && not drive | None -> false in
+          (* a hunting word on a coded line: tport compares cells, the
+             pattern's bits flipped as the code reads them (Linecoder.hunt_flip) *)
+          let v =
+            match coder with
+            | Some c when hunting && not (is_nrz c.code) -> (
+                match Linecoder.hunt_flip c.code with
+                | Some true -> C.(v ^: of_int ~width:16 ((1 lsl n) - 1))
+                | Some false -> v
+                | None -> unsupported "%s: a hunt on code %s (not one cell a bit)" where c.code.name)
+            | _ -> v
+          in
+          (* a hunting word's pattern (the word's bit order) as tport hs
+             compares it: the newest read at bit 0, the wire order reversed *)
+          let wd = Sm.out_word ~msb:(C.of_bool (if hunting then not msb else msb)) ~n:(C.of_int ~width:5 n) v in
+          ((n - 1) lor flags, wd)
+    | Seg { level; _ } ->
+        (* a coded line's Released segment is High (the pull-up), as its idle *)
+        let rel_high = match coder with Some c -> not (is_nrz c.code) | None -> false in
+        let lvl, drv = match level with `Low -> (false, true) | `High -> (true, true) | `Released -> (rel_high, false) | `Follow _ -> (false, true) in
+        let zero = C.(len ==:. 0) in
+        (* len 0: a 1-cycle segment with last (its level holds) *)
+        let last = match C.to_constant zero |> Hardcaml.Constant.to_int with 1 -> true | _ -> false | exception _ -> unsupported "%s: a segment of a run-time length 0 or not" where in
+        let f = fl Tport.f_seg true lor fl Tport.f_keep lvl lor fl Tport.f_tx drv lor fl Tport.f_last last lor fl Port_spec.f_follow follow in
+        (f, if last then C.of_int ~width:16 1 else len)
+
+  let result ~(coder : Core.coder option) ~lanes ~n (q : C.t) =
+    if lanes then C.uresize (C.sel_bottom q n) 16
+    else
+      let msb = match coder with Some c -> c.msb | None -> false in
+      Sm.align ~msb:(C.of_bool msb) ~raw:C.gnd ~n:(C.of_int ~width:5 n) q
+end
+
+module CmdI = Cmd (I)
+
+let put_cmd cx pt (item : Core.item) ~ev =
+  let where = cx.name in
+  match item with
+  | Word { v; n; _ } ->
+      let n = I.to_int (ev n) in
+      let f, wd = CmdI.item ~where ~coder:pt.coder ~lanes:(lanes_on pt) item ~v:(ev v) ~n ~len:(I.zero 16) ~follow:false in
+      (f, I.to_int wd)
   | Seg { level; len } ->
       let len = ev len in
-      if len > 65535 then unsupported "%s: a segment of %d cycles" cx.name len;
-      let lvl, drv, fol = match level with `Low -> (false, true, false) | `High -> (true, true, false) | `Released -> (false, false, false) | `Follow c -> pt.follow <- Some (find_entry cx c); (false, true, true) in
-      let f = fl Tport.f_seg true lor fl Tport.f_keep lvl lor fl Tport.f_tx drv lor fl Tport.f_last (len = 0) lor fl Port_spec.f_follow fol in
-      (f, if len = 0 then 1 else len)
+      if I.to_int len > 65535 then unsupported "%s: a segment of %d cycles" cx.name (I.to_int len);
+      let follow = match level with `Follow c -> pt.follow <- Some (find_entry cx c); true | _ -> false in
+      let f, wd = CmdI.item ~where ~coder:pt.coder ~lanes:false item ~v:(I.zero 16) ~n:1 ~len ~follow in
+      (f, I.to_int wd)
 
 module Concrete = struct
   module V = I
 
   type ctx = cx
 
-  (* Wait: the cycle it began; Put At: its delay segment written *)
-  type blocked = Wait_from of int | At_written | Retry
+  (* Wait: the cycle it began; Put At: its delay segment written; Get: the
+     cycle its result was there (CORE_TAKE=late) *)
+  type blocked = Wait_from of int | At_written | Take_from of int | Retry
+
+  (* where in Core.Window.take a Get ends: at its start (the default, the
+     earliest), or at its end (CORE_TAKE=late: the latest take the target
+     may make, for the e2e reference's sensitivity to it) *)
+  let take_late = Sys.getenv_opt "CORE_TAKE" = Some "late"
 
   let decide _ v = tb v
   let where cx = Printf.sprintf "%d %s" cx.io.cycle cx.name
@@ -520,16 +577,15 @@ module Concrete = struct
           pt.cmd <- Some (Tport.op_item, f, wd);
           Go ()
 
-  let get cx _ p n =
+  let get cx b p n =
     let pt = find_port cx p in
     if not (port_result pt) then Blocked Retry
-    else (
-      pt.rd <- true;
-      let q = (pout pt).q in
-      if lanes_on pt then Go (I.uresize (I.sel_bottom q n) 16)
-      else
-        let msb = match pt.coder with Some c -> c.msb | None -> false in
-        Go (Sem.align ~msb:(b1 msb) ~raw:I.gnd ~n:(bi 5 n) q))
+    else
+      let from = match b with Some (Take_from c) -> c | _ -> cx.io.cycle in
+      if take_late && cx.io.cycle < snd (Core.Window.take ~now:from) then Blocked (Take_from from)
+      else (
+        pt.rd <- true;
+        Go (CmdI.result ~coder:pt.coder ~lanes:(lanes_on pt) ~n (pout pt).q))
 
   let abort cx _ = function
     | `Port p ->
