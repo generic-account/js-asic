@@ -2,7 +2,7 @@
 ; bchip builds inline, the tport and cond variants. Touches nothing else.
 (executable
  (name area_gen)
- (modules area_gen bchan_var)
+ (modules area_gen)
  (libraries js_asic hardcaml str)
  (preprocess (pps ppx_hardcaml ppx_jane)))
 
