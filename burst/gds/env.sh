@@ -1,6 +1,6 @@
 # Sourced by setup.sh and task.sh: nix-portable inside $BURST_ENV, and `np CMD...` runs CMD in its store namespace.
 E="${BURST_ENV:?}"
-export NP_RUNTIME="${NP_RUNTIME:-bwrap}"  # Colab: NP_RUNTIME=proot if bwrap has no user namespaces NP_LOCATION="$E" NP_GIT="$(command -v git)"
+export NP_RUNTIME=bwrap NP_LOCATION="$E" NP_GIT="$(command -v git)"
 LL_FLAKE='github:librelane/librelane/3.1.0'
 NIXOPTS=(--extra-experimental-features 'nix-command flakes'
   --option extra-substituters https://nix-cache.fossi-foundation.org
