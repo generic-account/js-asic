@@ -456,8 +456,11 @@ let brs_bench () =
 let brs_head ~id ~dlc = canfd_head ~id ~dlc lor (1 lsl 5)
 
 (* the frame's bit starts from SOF (stuffed, BRS = 1, then the CRC
-   delimiter): nominal 120, BRS 98, data 30, the delimiter 52 *)
-let brs_times ~id ~dlc ~data =
+   delimiter), the nominal pair (a, b) and the data pair (a2, b2): nominal
+   a + b, BRS a + b2, data a2 + b2, the delimiter a2 + b (default 500k /
+   2M: 120, 98, 30, 52) *)
+let brs_times ?(nom = (90, 30)) ?(dat = (22, 8)) ~id ~dlc ~data () =
+  let a, b = nom and a2, b2 = dat in
   let wire = canfd_wire ~brs:true ~id ~dlc ~data () @ [ true ] in
   (* BRS: wire bit 16 of SOF ID(11) RRS IDE FDF res BRS, plus the stuff
      bits before it (none can follow it: FDF 1 res 0) *)
@@ -468,7 +471,7 @@ let brs_times ~id ~dlc ~data =
   in
   let ibrs = List.length pre - 1 + nstuff 0 None pre in
   let n = List.length wire in
-  let dur i = if i < ibrs then 120 else if i = ibrs then 98 else if i < n - 1 then 30 else 52 in
+  let dur i = if i < ibrs then a + b else if i = ibrs then a + b2 else if i < n - 1 then a2 + b2 else a2 + b in
   let _, starts = List.fold_left (fun (t, acc) i -> (t + dur i, t :: acc)) (0, []) (List.init n Fun.id) in
   (wire, List.rev starts, List.fold_left (fun t i -> t + dur i) 0 (List.init n Fun.id))
 
@@ -496,7 +499,7 @@ let can_fd_brs () =
       [ ("A: pending", ca, "pending"); ("A: tx_errors", ca, "tx_errors"); ("B: rx_errors", cb, "rx_errors") ];
     let bus = edges bn "bus" in
     let sof = fst (List.hd bus) in
-    let ((_, _, len) as tm) = brs_times ~id:0x123 ~dlc:2 ~data:[ 0xBE; 0xEF ] in
+    let ((_, _, len) as tm) = brs_times ~id:0x123 ~dlc:2 ~data:[ 0xBE; 0xEF ] () in
     let ack = sof + len in
     Printf.printf "  (SOF at %d, the ACK slot at %d)\n" sof ack;
     check_eq "frame edges, SOF to the CRC delimiter (the switched grid)" show_edges (brs_edges ~sof tm) (List.filter (fun (c, _) -> c < ack - 10) bus);
@@ -520,7 +523,7 @@ let can_fd_brs_error () =
     I.start cb n_fd "node";
     run_until ~limit:20_000 bn (fun () -> edges bn "bus" <> []);
     let sof = fst (List.hd (edges bn "bus")) in
-    let wire, starts, _ = brs_times ~id:0x123 ~dlc:2 ~data:[ 0xBE; 0xEF ] in
+    let wire, starts, _ = brs_times ~id:0x123 ~dlc:2 ~data:[ 0xBE; 0xEF ] () in
     (* the first recessive bit after 3 data-phase bits past BRS *)
     let ix = List.filteri (fun i _ -> i > 22) (List.combine wire starts) in
     let t0 = match List.find_opt (fun (b, _) -> b) ix with Some (_, t) -> sof + t | None -> failwith "no recessive data bit" in
@@ -531,6 +534,96 @@ let can_fd_brs_error () =
     check_eq "B: the frame in error (head 0), then the retry" show_hexes [ 0; (1 lsl 36) lor brs_head ~id:0x123 ~dlc:2 ] hb;
     let d = drain cb n_fd "rx_data" in
     check_eq "B: the retry's bytes last (the host drops those before the head 0)" show_hexes [ 0xBE; 0xEF ] (List.filteri (fun i _ -> i >= List.length d - 2) d);
+    check_eq "A: tx_errors (8 for the error, less 1 for the retry)" show_int 7 (int (I.read ca n_fd "tx_errors"));
+    check_eq "A: pending" show_int 0 (int (I.read ca n_fd "pending"))
+  end
+
+(* ---- CAN FD with BRS at 4 Mbit/s and TDC (r5 W3d: shadow words) ----
+
+   can_fd_tdc_node (dsl/core/boards/can_fd.ml ~tdc): 500 kbit/s nominal,
+   4 Mbit/s data (15 cycles, sampled at 11), a transceiver loop delay of
+   10 cycles (167 ns; with the pads' and the peer's cycles more than the
+   sample point): can_tx's own read at its sample point sees the bit
+   before (the board without tdc: 64 tx_errors, 8 tries, measured), so
+   the data phase is checked by the shadow words on can_rx's port, whose
+   grid follows the bus (the secondary sample point). The limit: the
+   delayed fall of a dominant bit must come back while can_tx still
+   drives it (the delay with the pads' cycles under one data bit: 12
+   here retimes can_tx's grid by a cycle each, as its resync takes its
+   own late edge; ISO's transmitter does not resync in the data phase).
+   One chip and a peer: the transceiver (can_rx is can_tx 10
+   cycles late, wired-AND with the peer's drive) and a receiver that
+   ACKs each frame in its ACK slot (from the SOF it sees, the frame's
+   length known) and can corrupt one stretch of the first frame. *)
+let tdc_d = 10
+let tdc_nom = (90, 30) and tdc_dat = (11, 4)
+
+let tdc_bench () =
+  let ren (p : Protodsl.Ir.program) = { p with prog_name = "can_fd_tdc_board"; instances = List.map (fun (ii : Protodsl.Ir.instance) -> { ii with process = { ii.process with p_name = "can_fd_tdc_node" } }) p.instances } in
+  let bn = bench [ ren (Proto.ir Can_fd.can_fd_board) ] [ ("tx", [ (0, uo 0) ]); ("rx", [ (0, ui 0) ]) ] in
+  (bn, chip bn 0)
+
+(* the peer: [len] cycles from SOF to the CRC delimiter's end (its ACK
+   slot then, one nominal bit); [corrupt (off, w)]: rx low from SOF + off
+   for w cycles, in the first frame; [frames]: the SOFs it saw *)
+let tdc_xcvr ~len ?corrupt (w : world) =
+  let rx = w.pin "rx" in
+  let ring = Array.make tdc_d true and k = ref 0 in
+  let high = ref 0 and sof = ref None and frames = ref 0 in
+  let tick () =
+    let t = w.time () in
+    let tx_late = ring.(!k) in
+    ring.(!k) <- w.lvl "tx";
+    k := (!k + 1) mod tdc_d;
+    (* a SOF: a fall of the delayed tx after 1000 cycles high *)
+    if (not tx_late) && !high >= 1000 then begin sof := Some t; incr frames end;
+    high := if tx_late then !high + 1 else 0;
+    let ack = match !sof with Some s -> t >= s + len && t < s + len + 120 | None -> false in
+    let bad = match (!sof, corrupt) with Some s, Some (off, wd) when !frames = 1 -> t >= s + off && t < s + off + wd | _ -> false in
+    rx := if tx_late && (not ack) && not bad then None else Some false
+  in
+  (frames, tick)
+
+let tdc_send c =
+  List.iter (fun x -> ignore (I.push c n_fd "tx_data" (bits 8 x))) [ 0xBE; 0xEF ];
+  ignore (I.push c n_fd "tx_heads" (B.of_int64 ~width:36 (Int64.of_int (brs_head ~id:0x123 ~dlc:2))));
+  I.start c n_fd "node"
+
+(* A sends id 0x123, DLC 2 (BE EF), BRS at 4M, through the 10-cycle loop:
+   no error (TDC), the edges SOF..CRC delimiter on A's switched grid,
+   one frame *)
+let can_fd_tdc () =
+  print_endline "can_fd_tdc: BRS 1 at 4 Mbit/s data, a 10-cycle loop delay, TDC by shadow words";
+  if not Dut.core_ref then print_endline "  SKIP (a core-only board: the core is not the reference here)"
+  else begin
+    let bn, ca = tdc_bench () in
+    let ((_, _, len) as tm) = brs_times ~nom:tdc_nom ~dat:tdc_dat ~id:0x123 ~dlc:2 ~data:[ 0xBE; 0xEF ] () in
+    let p = peer ~auto:true bn (tdc_xcvr ~len) in
+    tdc_send ca;
+    run bn 40_000;
+    List.iter (fun (nm, v) -> check_eq nm show_int 0 (int (I.read ca n_fd v))) [ ("A: pending", "pending"); ("A: tx_errors", "tx_errors") ];
+    check_eq "the peer saw one frame" show_int 1 !(p.mine);
+    let tx = edges bn "tx" in
+    let sof = fst (List.hd tx) in
+    Printf.printf "  (SOF at %d, the CRC delimiter's end at %d)\n" sof (sof + len);
+    check_eq "tx edges, SOF to the CRC delimiter (the switched grid)" show_edges (brs_edges ~sof tm) (List.filter (fun (c, _) -> c < sof + len - 10) tx)
+  end
+
+(* the error case: one data-phase bit (15 cycles, a recessive bit of the
+   first data byte) forced dominant on rx: A's shadow sees it (mis), A
+   flags the error, retries, the retry is good *)
+let can_fd_tdc_error () =
+  print_endline "can_fd_tdc_error: a data-phase bit corrupted on the bus, seen by TDC";
+  if not Dut.core_ref then print_endline "  SKIP (a core-only board: the core is not the reference here)"
+  else begin
+    let bn, ca = tdc_bench () in
+    let wire, starts, len = brs_times ~nom:tdc_nom ~dat:tdc_dat ~id:0x123 ~dlc:2 ~data:[ 0xBE; 0xEF ] () in
+    let off = match List.find_opt (fun (b, _) -> b) (List.filteri (fun i _ -> i > 22) (List.combine wire starts)) with Some (_, t) -> t | None -> failwith "no recessive data bit" in
+    Printf.printf "  (rx forced low from SOF + %d for 15)\n" off;
+    let p = peer ~auto:true bn (tdc_xcvr ~len ~corrupt:(off, 15)) in
+    tdc_send ca;
+    run bn 80_000;
+    check_eq "the peer saw two frames (the retry)" show_int 2 !(p.mine);
     check_eq "A: tx_errors (8 for the error, less 1 for the retry)" show_int 7 (int (I.read ca n_fd "tx_errors"));
     check_eq "A: pending" show_int 0 (int (I.read ca n_fd "pending"))
   end
@@ -664,4 +757,4 @@ let dshot_bidir () =
 
 let tests =
   [ ("modbus", modbus); ("modbus_errors", modbus_errors); ("modbus_start_bits", modbus_start_bits); ("lin", lin); ("can_fd", can_fd);
-    ("can_fd_arbitration", can_fd_arbitration); ("can_fd_brs", can_fd_brs); ("can_fd_brs_error", can_fd_brs_error); ("dshot", dshot); ("dshot_bidir", dshot_bidir) ]
+    ("can_fd_arbitration", can_fd_arbitration); ("can_fd_brs", can_fd_brs); ("can_fd_brs_error", can_fd_brs_error); ("can_fd_tdc", can_fd_tdc); ("can_fd_tdc_error", can_fd_tdc_error); ("dshot", dshot); ("dshot_bidir", dshot_bidir) ]

@@ -43,6 +43,8 @@ let all =
        data, sample points 75 % / 73 %: core only (the old DSL has no rate
        switch; its bench renames can_fd_node's old process) *)
     ("can_fd_brs_node", { make = (fun () -> Can_fd.can_fd_node ~brs:(90, 30, 22, 8) ~name:"can_fd_brs_node" ()); min_period = [] });
+    (* TDC (shadow words on can_rx's port): 4 Mbit/s data (15 cycles, 73 %) *)
+    ("can_fd_tdc_node", { make = (fun () -> Can_fd.can_fd_node ~brs:(90, 30, 11, 4) ~tdc:true ~name:"can_fd_tdc_node" ()); min_period = [] });
     ("hdlc_transmitter", { make = Hdlc.transmitter; min_period = [ ("txc", 30) ] });
     ("hdlc_receiver", { make = Hdlc.receiver; min_period = [ ("rxc", 30) ] });
     ("ir_tx", { make = Ir.ir_tx; min_period = [] });
