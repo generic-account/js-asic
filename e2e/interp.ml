@@ -167,6 +167,7 @@ let image (prog : Ir.program) =
                         (match c.inst.error with Some m -> " ERROR " ^ m | None -> "") (if c.why = "" then "" else " (check: " ^ c.why ^ ")"))
                 prog.instances l;
               if bank <> [] then Printf.printf "  core bank (%s): %d rows of %d\n" prog.prog_name rows (List.length bank);
+              flush stdout;
               (List.map fst l, bank)
           in
           let b = Jscompile.Barrel_image.of_program ~bank ~board:prog.prog_name prog insts in

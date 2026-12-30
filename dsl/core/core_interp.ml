@@ -289,11 +289,6 @@ let resolve = R.resolve
 let default_jitter : (int * int) option ref = ref None
 let jitter_of_string = R.jitter_of_string
 
-(* ---- the registry: process name -> its core version ---- *)
-let registry : (string, Core.process) Hashtbl.t = Hashtbl.create 16
-let register (p : Core.process) = Hashtbl.replace registry p.pr_name p
-let lookup_default (ii : Ir.instance) = Hashtbl.find_opt registry ii.process.p_name
-
 type entry = { cond : Core.cond; cfg : CS.cfg; mutable cs : CS.state; mutable clr_fired : bool }
 
 type port = {
@@ -558,7 +553,7 @@ let reg_get inst (r : Core.reg) = B.to_int (T.reg inst.th r)
 
 (* ---- create ---- *)
 
-let create ?jitter ?(lookup = lookup_default) (prog : Ir.program) =
+let create ?jitter ~(lookup : Ir.instance -> Core.process option) (prog : Ir.program) =
   ignore jitter;
   let io = { cycle = 0; wire1 = Array.make pins true; wire2 = Array.make pins true; conflicts = Array.make pins false } in
   let insts =
@@ -690,16 +685,6 @@ let outputs t =
           | None -> ())
         inst.cx.ports)
     t.insts;
-  List.iter
-    (fun (c : Ir.copy) ->
-      let p = index c.pin and f = index c.from in
-      (* as the old interpreter: [from]'s drive if a port of the chip is
-         on it (none while it does not drive), else its level *)
-      let driven = List.exists (fun i -> List.exists (fun pt -> pt.phys = f) i.cx.ports) t.insts in
-      if not o.(p).enable then
-        if driven then (if o.(f).enable then o.(p) <- { value = o.(f).value <> c.inverted; enable = true })
-        else o.(p) <- { value = t.io.wire2.(f) <> c.inverted; enable = true })
-    t.prog.copies;
   (* a uo pin is always driven (interp.mli) *)
   Array.mapi (fun i (x : out) -> if i >= 8 && i < 16 then { x with enable = true } else x) o
 
@@ -843,4 +828,6 @@ let conflict t x = t.io.conflicts.(index x)
 let clear_conflict t x = t.io.conflicts.(index x) <- false
 
 (* every process of the program has a core version *)
-let covers ?(lookup = lookup_default) (prog : Ir.program) = List.for_all (fun (i : Ir.instance) -> lookup i <> None) prog.instances
+(* a program's Ir copies are Seg Follow in the core (W3): a program with
+   any has no core version (the old reference runs it) *)
+let covers ~(lookup : Ir.instance -> Core.process option) (prog : Ir.program) = prog.copies = [] && List.for_all (fun (i : Ir.instance) -> lookup i <> None) prog.instances

@@ -120,10 +120,11 @@ let anchorer () =
 let blinker () =
   let o = pin "o" in
   proc "blinker" [ (o, `Out) ] (fun () ->
-      let hi_len = param "hi_len" 16 and t = var "t" 16 in
+      (* 12 bits: a run-time Seg length's range is its register's (1..4095 exact on the port) *)
+      let hi_len = param "hi_len" 12 and t = var "t" 16 in
       [ { tr_name = "blink";
           blocks = [ { name = "go"; body = [ Config (o, coder ~idle:Low (rate (K 1) (K 1))); Stamp t; Set (t, Op (Add, R t, K 24)); seg ~at:t o `High (R hi_len);
-                (* the low queued in the high's last cycles (the schedule check takes a run-time length as 1) *)
+                (* the low queued in the high's last cycles (a deadline from hi_len: the check cannot follow it; it takes it as never) *)
                 Set (t, Op (Sub, Op (Add, R t, R hi_len), K 8)); Wait ([], Some (At_t t, None)); seg o `Low (K 0); delay 20; End None ] } ] } ])
 
 (* ---- flag_holds: holds through drives (segments on one port: exact) ---- *)
