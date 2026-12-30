@@ -159,7 +159,7 @@ type expr =
 type timing =
   | Rate of { a : expr; b : expr } (* a bit: change, read a later, the next change b later *)
   | Clock_in of { clock : pin; sample : edge; hold : int (* the change comes hold after the other edge *) }
-  | Clock_out of { clock : pin; a : int; b : int; cpol : bool; cpha : bool; od_clock : bool; stretch : int option (* the most a pause may add; None: any *) }
+  | Clock_out of { clock : pin; a : expr; b : expr (* as Rate's: the phase from a change to the read, the read to the next change *); cpol : bool; cpha : bool; od_clock : bool; stretch : int option (* the most a pause may add; None: any *) }
   | Edges of edge (* no items: each selected edge's cycle is a result *)
 
 type coder = {
@@ -227,19 +227,6 @@ type process = {
 
 let version = 1
 
-(* The host interface is the old process's, by name; a host value wider
-   than 16 bits (a param or result) is several regs, one a word, low
-   first: word 0 is named [x], word k [x.k] (host_word_name). A channel
-   element wider than 16 bits is that many words in the channel, low
-   first. *)
-let host_word_name x k = if k = 0 then x else Printf.sprintf "%s.%d" x k
-
-(* [x.k] -> (x, k); any other name -> (name, 0) *)
-let host_word name =
-  match String.rindex_opt name '.' with
-  | Some i -> (match int_of_string_opt (String.sub name (i + 1) (String.length name - i - 1)) with Some k when k > 0 -> (String.sub name 0 i, k) | _ -> (name, 0))
-  | None -> (name, 0)
-
 (* ==== Window: the target's timing freedom (the one definition) ==== *)
 module Window = struct
   (* where an item put at [now] on an idle port may start (its first level on the pad) *)
@@ -296,4 +283,22 @@ module Load = struct
               (fun acc s -> match s with Config (p, c) when not (List.exists (fun ((q : pin), _) -> q.p_id = p.p_id) acc) -> acc @ [ (p, c) ] | _ -> acc)
               acc (prefix b))
       [] pr.transactions
+end
+
+(* ==== Host: wide host values (the one definition) ====
+   Registers are 16 bits; a host value of more (a 32-bit param, result)
+   is several registers, word k (bits 16k up) named [name#k] (k >= 1),
+   word 0 [name]: the host writes and reads the value whole, the words
+   are where the image's page has them (the old process's reg, word k).
+   A channel element wider than 16 bits is that many words in the ring,
+   low word first, as the host pushes and pops them. *)
+module Host = struct
+  (* a register's host name and word *)
+  let word name =
+    match String.rindex_opt name '#' with
+    | Some i -> (match int_of_string_opt (String.sub name (i + 1) (String.length name - i - 1)) with Some k when k >= 1 -> (String.sub name 0 i, k) | _ -> (name, 0))
+    | None -> (name, 0)
+
+  let name base k = if k = 0 then base else Printf.sprintf "%s#%d" base k
+  let words width = (width + 15) / 16
 end

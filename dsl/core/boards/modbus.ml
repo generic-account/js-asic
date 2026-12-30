@@ -2,7 +2,7 @@
    request and its reply a transaction) in the core. Host names as the
    old file's: params baud_divisor no_parity t1_5 t3_5 response_timeout
    turnaround length (t1_5, t3_5 24 bits, the timeouts 32: two words
-   each, Core.host_word_name), FIFOs request / reply, result received,
+   each, Core.Host.name), FIFOs request / reply, result received,
    var rx_address, pins tx de rx, transaction transact; fail codes in
    the old order: Bad_length 0, Bus_busy 1, No_response 2, Frame_error
    3, Parity_error 4, Crc_error 5, Too_short 6, Too_long 7,

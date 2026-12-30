@@ -91,8 +91,8 @@ type t32 = { hi : reg; lo : reg }
 
 let var32 name = { hi = var (name ^ "_hi") 16; lo = var (name ^ "_lo") 16 }
 
-(* a host param over 16 bits: words [x] and [x.1] (Core.host_word_name) *)
-let param32 name = let lo = param name 16 in { lo; hi = param (host_word_name name 1) 16 }
+(* a host param over 16 bits: words [x] and [x#1] (Core.Host) *)
+let param32 name = let lo = param name 16 in { lo; hi = param (Host.name name 1) 16 }
 
 type clock = { c : t32; tmp : reg; rh : reg; rl : reg; t : reg }
 

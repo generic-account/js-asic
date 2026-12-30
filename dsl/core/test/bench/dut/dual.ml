@@ -122,7 +122,7 @@ let result t =
           Out_channel.with_open_text (f "old") (fun oc -> output_string oc (Trace.to_string t.otrace));
           Out_channel.with_open_text (f "core") (fun oc -> output_string oc (Trace.to_string t.ctrace))
       | None -> ());
-      match Trace.compare ~tol:(Trace.tolerances t.prog) t.otrace t.ctrace with
+      match Trace.compare ~tol:(E2e_rules.tolerances t.prog) t.otrace t.ctrace with
       | None when t.note = "" -> ("PASS", Printf.sprintf "%d cycles" (C.cycle c))
       | None -> ("FAIL", t.note)
       | Some d -> ("FAIL", Trace.show_div d ^ if t.note = "" then "" else "; " ^ t.note)

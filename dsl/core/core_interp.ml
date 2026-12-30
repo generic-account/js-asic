@@ -310,7 +310,7 @@ type port = {
   mutable rd : bool;
 }
 
-type chan = { ch : Core.chan; q : int Queue.t; mutable overflow : bool; mutable underrun : bool }
+type chan = { ch : Core.chan; q : int Queue.t; mutable overflow : bool; mutable underrun : bool; elt : int (* the host's element: words (Core.Host) *) }
 
 (* the chip's pads and time *)
 type io = {
@@ -387,7 +387,7 @@ let configure cx pt (c : Core.coder) ~ev =
         want sample;
         (1 lsl Tport.m_ck, hold, 1, 0)
     | Clock_out { a; b; cpol; cpha; od_clock; _ } ->
-        (0, a, b, 1 lor (Bool.to_int cpol lsl 1) lor (Bool.to_int cpha lsl 2) lor (Bool.to_int od_clock lsl 3))
+        (0, ev a, ev b, 1 lor (Bool.to_int cpol lsl 1) lor (Bool.to_int cpha lsl 2) lor (Bool.to_int od_clock lsl 3))
     | Edges e ->
         want e;
         (1 lsl Tport.m_stamp, 1, 1, 0)
@@ -551,6 +551,7 @@ type t = {
   prog : Ir.program;
   insts : inst list;
   io : io;
+  agree : (int, bool * bool) Hashtbl.t; (* a shared clock pin: the level and enable its data ports last agreed on *)
 }
 
 let reg_get inst (r : Core.reg) = B.to_int (T.reg inst.th r)
@@ -576,6 +577,9 @@ let create ?jitter ?(lookup = lookup_default) (prog : Ir.program) =
                     coder = None; follow = None; cmd = None; rd = false })
             pr.pins
         in
+        (* the host's element width of a channel: the old process's (Core.Host) *)
+        let widths = Jscompile.Barrel_image.chans_of ii.process in
+        let elt_words n = Hashtbl.fold (fun _ (c : Ir.channel) acc -> if c.chan_name = n then Core.Host.words c.chan_width else acc) widths 1 in
         let entries = List.map (fun (c : Core.cond) -> { cond = c; cfg = CS.cfg_of c; cs = CS.reset; clr_fired = false }) pr.conds in
         (* load time (Core.Load): each load-time Config's idle level and
            drive (and od) from before cycle 0 *)
@@ -586,17 +590,57 @@ let create ?jitter ?(lookup = lookup_default) (prog : Ir.program) =
             | Some pt ->
                 let lb = match c.idle with Low -> 1 lsl Tport.m_idle_drv | High -> (1 lsl Tport.m_idle_drv) lor (1 lsl Tport.m_idle_lvl) | Released -> 0 in
                 let mode = lb lor if c.od then 1 lsl Tport.m_od else 0 in
-                pt.st <- { pt.st with mode = bi 16 mode; glvl = b1 (c.idle = High); glane = B.repeat (b1 (c.idle = High)) 3; gdrv = b1 (c.idle <> Released) })
+                pt.st <- { pt.st with mode = bi 16 mode; glvl = b1 (c.idle = High); glane = B.repeat (b1 (c.idle = High)) 3; gdrv = b1 (c.idle <> Released) };
+                (* a clock out's register is load time too (the image's boot
+                   sets x1): its clock pin rests at cpol from load *)
+                match c.timing with
+                | Clock_out { cpol; cpha; od_clock; _ } ->
+                    pt.coder <- Some c;
+                    pt.st <- { pt.st with xc = bi 4 (1 lor (Bool.to_int cpol lsl 1) lor (Bool.to_int cpha lsl 2) lor (Bool.to_int od_clock lsl 3)) }
+                | _ -> ())
           (Core.Load.configs pr);
-        let cx = { name = ii.i_name; io; ports; entries; chans = List.map (fun c -> { ch = c; q = Queue.create (); overflow = false; underrun = false }) pr.chans } in
+        let cx = { name = ii.i_name; io; ports; entries; chans = List.map (fun c -> { ch = c; q = Queue.create (); overflow = false; underrun = false; elt = elt_words c.Core.c_name }) pr.chans } in
         { cx; pr; th = T.thread pr })
       prog.instances
   in
-  { prog; insts; io }
+  { prog; insts; io; agree = Hashtbl.create 4 }
 
 let cycle t = t.io.cycle
 
 (* ---- the pads ---- *)
+
+(* the data ports clocking [clock] (Clock_out), their (ck_o, ck_oe) *)
+let clock_srcs inst (clock : Core.pin) =
+  List.filter_map
+    (fun pt -> match pt.coder with Some { timing = Clock_out { clock = c; _ }; _ } when c.p_id = clock.p_id -> let po = pout pt in Some (tb po.ck_o, tb po.ck_oe) | _ -> None)
+    inst.cx.ports
+
+(* bchip's shared clock: the data ports sit at the clock's idle outside
+   their words, so the merged net is the one away from the level they last
+   all agreed on: all, or any and not agree (bchip.ml, merged) *)
+let clock_merge t inst (clock : Core.pin) =
+  match clock_srcs inst clock with
+  | [ x ] -> x
+  | l ->
+      let ag_o, ag_e = Option.value ~default:(false, false) (Hashtbl.find_opt t.agree (find_port inst.cx clock).phys) in
+      let m f ag = let all_ = List.for_all f l and any = List.exists f l in all_ || (any && not ag) in
+      (m fst ag_o, m snd ag_e)
+
+(* one cycle: each shared clock's agree flop *)
+let clock_agree t =
+  List.iter
+    (fun inst ->
+      List.iter
+        (fun pt ->
+          match List.filter (fun q -> match q.coder with Some { timing = Clock_out { clock; _ }; _ } -> clock.p_id = pt.pin.p_id | _ -> false) inst.cx.ports with
+          | _ :: _ :: _ ->
+              let l = clock_srcs inst pt.pin in
+              let ag_o, ag_e = Option.value ~default:(false, false) (Hashtbl.find_opt t.agree pt.phys) in
+              let upd f ag = let all_ = List.for_all f l and any = List.exists f l in if all_ || not any then all_ else ag in
+              Hashtbl.replace t.agree pt.phys (upd fst ag_o, upd snd ag_e)
+          | _ -> ())
+        inst.cx.ports)
+    t.insts
 
 let outputs t =
   let o = Array.make pins { value = false; enable = false } in
@@ -612,11 +656,13 @@ let outputs t =
           match pt.coder with
           | Some c ->
               let po = pout pt in
-              (* a Clock_out's clock pin shows the data port's clock *)
+              (* a Clock_out's clock pin shows the data port's clock; one
+                 several data ports clock (in turn) shows their merge *)
               (match c.timing with
               | Clock_out { clock; _ } ->
                   let ck = find_port inst.cx clock in
-                  o.(ck.phys) <- { value = tb po.ck_o; enable = tb po.ck_oe || ck.uo }
+                  let v, e = clock_merge t inst clock in
+                  o.(ck.phys) <- { value = v; enable = e || ck.uo }
               | _ -> ());
               (* the lanes' pins show the leader's lanes *)
               List.iteri
@@ -646,6 +692,7 @@ let step t (wire : bool array) =
   let io = t.io in
   let outs = outputs t in
   Array.iteri (fun i (o : out) -> if o.enable && o.value <> wire.(i) then io.conflicts.(i) <- true) outs;
+  clock_agree t;
   (* 2: threads *)
   List.iter (fun inst -> T.run inst.cx inst.th) t.insts;
   (* 3: ports and entries step on this cycle's inputs *)
@@ -723,26 +770,24 @@ let status t name =
 let find_reg i name =
   match List.find_opt (fun (r : Core.reg) -> r.r_name = name) i.pr.regs with Some r -> r | None -> invalid_arg (Printf.sprintf "%s: no register %s" i.cx.name name)
 
-(* a host name wider than 16 bits is several regs, one a 16-bit word,
-   low first: [x] (word 0), [x.1], [x.2], ... (Core.host_word); a word
-   with no reg is dropped (written) or reads 0 *)
-let host_words i rname =
-  let r0 = find_reg i rname in
-  let rec more k acc = match List.find_opt (fun (r : Core.reg) -> r.r_name = Core.host_word_name rname k) i.pr.regs with Some r -> more (k + 1) (r :: acc) | None -> List.rev acc in
-  more 1 [ r0 ]
+(* a host value's words: [rname], then [rname#1], ... (Core.Host) *)
+let host_regs i rname =
+  let rec go k = match List.find_opt (fun (r : Core.reg) -> r.r_name = Core.Host.name rname k) i.pr.regs with Some r -> r :: go (k + 1) | None -> [] in
+  match go 0 with [] -> [ find_reg i rname ] | l -> l
 
 let write t name rname v =
   let i = inst t name in
   if status t name = Busy then invalid_arg (name ^ ": busy");
-  let rs = host_words i rname in
-  if (List.hd rs).r_kind <> `Param then invalid_arg (rname ^ ": not a param");
-  let v = B.uresize v (16 * max (List.length rs) ((B.width v + 15) / 16)) in
-  List.iteri (fun k r -> T.set_reg i.th r (B.select v ((16 * k) + 15) (16 * k))) rs
+  List.iteri
+    (fun k (r : Core.reg) ->
+      if r.r_kind <> `Param then invalid_arg (rname ^ ": not a param");
+      let w = B.width v in
+      T.set_reg i.th r (if 16 * k >= w then B.zero 16 else B.uresize (B.select v (min (w - 1) ((16 * k) + 15)) (16 * k)) 16))
+    (host_regs i rname)
 
 let read t name rname =
   let i = inst t name in
-  let rs = host_words i rname in
-  B.concat_lsb (List.mapi (fun k (r : Core.reg) -> if k = List.length rs - 1 then B.sel_bottom (T.reg i.th r) r.r_width else T.reg i.th r) rs)
+  B.concat_lsb (List.map (fun (r : Core.reg) -> B.sel_bottom (T.reg i.th r) r.r_width) (host_regs i rname))
 
 let find_table i name =
   match List.find_opt (fun (x : Core.table) -> x.t_name = name) i.pr.tables with Some x -> x | None -> invalid_arg (Printf.sprintf "%s: no table %s" i.cx.name name)
@@ -761,20 +806,19 @@ let chan_of t name cname =
   let i = inst t name in
   match List.find_opt (fun c -> c.ch.c_name = cname) i.cx.chans with Some c -> c | None -> invalid_arg (Printf.sprintf "%s: no channel %s" name cname)
 
-(* a value wider than 16 bits is pushed as its 16-bit words, low first
-   (as the chip's host does: Bhost.push_ops) *)
+(* a host element is [elt] words, low first (Core.Host) *)
 let push t name cname v =
   let c = chan_of t name cname in
-  let n = (B.width v + 15) / 16 in
-  let v = B.uresize v (16 * n) in
-  if Queue.length c.q + n > c.ch.depth then (c.overflow <- true; false)
-  else (for k = 0 to n - 1 do Queue.add (B.to_int (B.select v ((16 * k) + 15) (16 * k))) c.q done; true)
+  let v = B.uresize v (16 * c.elt) in
+  if Queue.length c.q + c.elt > c.ch.depth then (c.overflow <- true; false)
+  else (List.iter (fun k -> Queue.add (B.to_int (B.select v ((16 * k) + 15) (16 * k))) c.q) (List.init c.elt Fun.id); true)
 
 let pop t name cname =
   let c = chan_of t name cname in
-  match Queue.take_opt c.q with Some v -> Some (bi 16 v) | None -> c.underrun <- true; None
+  if Queue.length c.q < c.elt then (c.underrun <- true; None)
+  else Some (B.concat_lsb (List.init c.elt (fun _ -> bi 16 (Queue.take c.q))))
 
-let level t name cname = Queue.length (chan_of t name cname).q
+let level t name cname = let c = chan_of t name cname in Queue.length c.q / c.elt
 let fifo_flags t name cname = let c = chan_of t name cname in (c.overflow, c.underrun)
 let clear_fifo_flags t name cname = let c = chan_of t name cname in c.overflow <- false; c.underrun <- false
 let conflict t x = t.io.conflicts.(index x)
