@@ -11,3 +11,4 @@ sbus_core docs/studies/heldout-1-src 1300000
 updi_core docs/studies/heldout-1-src 4000000
 smbus_core docs/studies/heldout-1-src 2600000
 spacewire docs/studies/heldout-1-src 13200 BIT=13
+i3c docs/studies/heldout-1-src 66000
