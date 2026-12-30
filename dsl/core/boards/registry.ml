@@ -19,6 +19,8 @@ let all =
     ("m_sender", { make = Coded.m_sender; min_period = [] });
     ("m_receiver", { make = Coded.m_receiver; min_period = [] });
     ("nrzi_sender", { make = Coded.nrzi_sender; min_period = [] });
-    ("nrzi_receiver", { make = Coded.nrzi_receiver; min_period = [] }) ]
+    ("nrzi_receiver", { make = Coded.nrzi_receiver; min_period = [] });
+    ("flash_reader", { make = Qspi.flash_reader; min_period = [] });
+    ("sd_host", { make = Sd.sd_host; min_period = [] }) ]
 
 let find name = List.assoc_opt name all
