@@ -14,8 +14,8 @@
    repeating word each fall), its last cell read 37 cycles after the
    fall at both speeds (between a 1's low, 15, and a 0's, 60 or 150; the
    old read low speed at 82, its middle). After
-   a read our next bit goes At its stamp + 90 (past the target's bit:
-   fall to fall at least a bit). The ACK timeout, 1 ms, a deadline on
+   a read our next bit goes At its stamp + 125 (high speed 30: the read
+   ends 45 after the fall, so fall to fall is a bit). The ACK timeout, 1 ms, a deadline on
    each wait for the target. A frame is a loop over a register (the
    command and the 4 header bytes one loop, its value by index); a
    transaction ends with its last bit done (onewire.ml's drain), so the
@@ -27,7 +27,8 @@ open Lib
 
 let no_sync = 0 and bad_sync = 1 and no_ack = 2 and nacked = 3 and parity = 4
 let ms n = n * 60_000
-let after_read = 90
+(* the read word ends 45 after the target's fall: a bit (165 / 75) from it *)
+let after_read_ls = 125 and after_read_hs = 30
 
 let swim_host () =
   let swim = pin "swim" and nrst = pin "nrst" in
@@ -48,7 +49,7 @@ let swim_host () =
         [ If (R fast, [ cw 0x10 5 ], [ cw 0x400 11 ]); Set (f, Op (Shl, R f, K 1)) ]
       in
       let rxw ~rep = Word { v = K 0; n = K 3; drive = false; read = true; check = `No; rep; last = not rep; raw = false } in
-      let stamp_next = [ Stamp t; Set (t, Op (Add, R t, K after_read)) ] in
+      let stamp_next = [ Stamp t; If (R fast, [ Set (t, Op (Add, R t, K after_read_hs)) ], [ Set (t, Op (Add, R t, K after_read_ls)) ]) ] in
       let finish = [ seg swim `Released 0; seg swim `Released 0; Wait ([ (Taken swim, None) ], None) ] in
       (* a transaction's code, its labels prefixed p *)
       let tr name p ~pre ~nh ~data ~post =
@@ -109,8 +110,8 @@ let swim_host () =
         @ List.concat (List.init 4 (fun _ -> [ seg swim `Low 30001; seg swim `Released 29999 ]))
         @ List.concat (List.init 3 (fun _ -> [ seg swim `Low 15001; seg swim `Released 14999 ]))
         (* the last low taken: our falls are over *)
-        @ [ seg swim `Low 15001; seg swim `Released 0; delay 10; Abort (`Cond fall); Wait ([ (Fired fall, None) ], Some (Within (ms 1 + 16_200), Some "c:no_sync")); Stamp t1;
-            Wait ([ (Level high, None) ], Some (Within 6000, Some "c:bad_sync")); Stamp t; Set (sync_len, Op (Sub, R t, R t1));
+        @ [ seg swim `Low 15001; seg swim `Released 0; seg swim `Released 0; Wait ([ (Taken swim, None) ], None); delay 10; Abort (`Cond fall); Wait ([ (Fired fall, None) ], Some (Within (ms 1 + 16_200), Some "c:no_sync")); Stamp t1;
+            Wait ([ (Level high, None) ], Some (Within 6000, Some "c:bad_sync")); Stamp t; Set (sync_len, Op (Add, Op (Sub, R t, R t1), K 1)) (* the Level entry sees the rise 1 earlier than Fired the fall *);
             If (Op (Ltu, R sync_len, K 860), [ End (Some bad_sync) ], []); If (Op (Ltu, K 1060, R sync_len), [ End (Some bad_sync) ], []); delay 60;
             Set (wn, K 1); Set (wah, K 0); Set (wal, K 0x7F80); Set (cmd, K 0b010); Stamp t; Set (t, Op (Add, R t, K 100)) ]
       in
