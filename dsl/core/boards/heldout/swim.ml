@@ -14,7 +14,7 @@
    repeating word each fall), its last cell read 37 cycles after the
    fall at both speeds (between a 1's low, 15, and a 0's, 60 or 150; the
    old read low speed at 82, its middle). After
-   a read our next bit goes At its stamp + 125 (high speed 30: the read
+   a read our next bit goes At its stamp + 125 (high speed 90, the schedule check's need at 8 slots; the read
    ends 45 after the fall, so fall to fall is a bit). The ACK timeout, 1 ms, a deadline on
    each wait for the target. A frame is a loop over a register (the
    command and the 4 header bytes one loop, its value by index); a
@@ -28,7 +28,7 @@ open Lib
 let no_sync = 0 and bad_sync = 1 and no_ack = 2 and nacked = 3 and parity = 4
 let ms n = n * 60_000
 (* the read word ends 45 after the target's fall: a bit (165 / 75) from it *)
-let after_read_ls = 125 and after_read_hs = 30
+let after_read_ls = 125 and after_read_hs = 90
 
 let swim_host () =
   let swim = pin "swim" and nrst = pin "nrst" in
