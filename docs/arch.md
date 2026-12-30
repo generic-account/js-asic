@@ -150,7 +150,7 @@ cycle), ISA A. Every statement needs it; nothing here is protocol-shaped.
 | ALU (no CRC) | 9.1k | Set, If | |
 | decode + 161 D->X bits | 11.3k | | X-stage decode: -5.2k, path 7.73 ns |
 | W-stage port bus | 7.8k | Config, Put, Get, Abort | |
-| slot table / issue | 6.2k | | yield (F3, ~0) kept |
+| slot table / issue | 6.2k | | yield (F3) built (W3b): token `yield` of C / R5, the rule `Issue_rule.Yield`; area within synthesis noise (R5 without it measured 1.7k larger) |
 | thread timer (T, T reached, AT guard) | 7.9k | Wait deadline, Put At, Stamp | 16 bits (H1 stays: long times are library deadline chains) |
 | ~on entries | 8.7k | On | 2 a thread |
 | host tables, read-back, prog staging | 14.4k | host | |
@@ -202,7 +202,7 @@ i2c START / STOP, usb SE0, stable / timeouts, quadrature, carrier gates.
 |---|---|---|
 | entries x 8, 2 sources | 22.4k | keep (1 source would save 10.9k but loses every two-pin event) |
 | counters x 4 | 11.7k | keep, exact tick (shared strobe -2.7k, inexact: rejected) |
-| cascade (F4) | +0.8k | keep: long holds without software (dali, dmx512, lin) |
+| cascade (F4) | +1.4k (W3b, R5 measured) | built (W3b): token `cascade` of C / R5; a core `Held t` past one entry's reach (4095 x 256) takes a pair (`Cond_spec.pair`), exact at u = 1 up to 16.7M cycles: long holds without software (dali, dmx512, lin) |
 | stamps (0 at C) | (+1.0k each) | none: F13 is `Edges` on a port |
 | filters (0 at C) / netf (F10) | (+0.36k each / +1.0k) | none: `Held t` is the filter |
 
@@ -228,9 +228,10 @@ its frame in a table (Store / Idx), bytes are packed by the host driver
 
 Load (program, data, rings, CRC polys, cond entries, nets, **the coder
 bank and each port's coder word**), params / results / vars by page word,
-push / pop, status, start / stop. Kept: hsnap (R5, +0.2-1.7k: untorn
-reads), the 1P yield (F3), odr (R6', +0.37k: od oe from the next state),
-the chip ID. Glue (pin mux, clock nets, pin drivers, sync) ~19.9k.
+push / pop, status, start / stop. Kept: hsnap (R5: untorn reads; built in
+W3b, token `hsnap` of C / R5, ~0 measured at R5: 17 flops), the 1P yield
+(F3, built in W3b), odr (R6', +0.37k: od oe from the next state; left to
+W3, which owns tport), the chip ID. Glue (pin mux, clock nets, pin drivers, sync) ~19.9k.
 
 ### 3.6 Budget
 
@@ -238,7 +239,7 @@ the chip ID. Glue (pin mux, clock nets, pin drivers, sync) ~19.9k.
 |---|---|---|
 | C today | 332.8k | measured |
 | + coder bank on 6 ports, manch off | 353.2k (+21.4k; C with the new rsy rule 331.7k) | measured (r5-coder, package R5) |
-| + lend / F17, Seg follow, cascade, hsnap, odr | +~4.8k | r4-intC measurements + est. |
+| + lend / F17, Seg follow, cascade, hsnap, odr | +~4.8k | r4-intC measurements + est.; W3b measured yield + cascade + hsnap together +1.2k at R5 (338.1k -> 339.3k on dsl-v4 029a6f6) |
 | - OUTC stash | -1.5k | measured |
 | bchan 8 -> 6 power-of-two | -14.3k | measured (variant) |
 | per-row data flags in the bank | -1.2k | est. (r5-coder) |

@@ -10,7 +10,7 @@ module O = struct
 end
 
 let create (i : _ I.t) : _ O.t =
-  let o, (selected, rise, mosi, count) = Host_spi.create_with_monitor i in
+  let o, (selected, rise, mosi, count), _ = Host_spi.create_with_monitor i in
   let b = o.bus in
   let strobe = b.write |: b.read in
   let spec = Reg_spec.create ~clock:i.clock ~clear:i.clear () in

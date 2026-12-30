@@ -93,3 +93,34 @@ module Track = struct
         st.last <- (t, f) :: older
     | _ -> ()
 end
+
+(* yield (F3; Pkg token "yield", 1P packages): the threads' data SRAM
+   request is an op of X that goes (hw/src/barrel.ml [mem_req]), so a
+   cycle whose X holds no memory op going is the host's (hw/src/data1p.ml:
+   its writes and read fetches take those). data1p's contract (data1p_props
+   7, 8) asks for such a free cycle at least once in every 8. The one
+   definition of when an image gives it (compile/barrel_image.ml applies it
+   to every image, both compilers'; Pkg.slot_entries is 8 under yield):
+   - an empty slot entry is such a cycle in every 8 (the table repeats
+     every 8 cycles);
+   - a thread with k entries has k X cycles in any 8; they are all memory
+     ops going only if it goes k memory ops (Bisa.data_sram_op) in a row:
+     no other op, no bubble, no blocked op between (a blocked op retries:
+     no request). From one op to its next: the next address, a branch's
+     target, or an ~on vector (a fire replaces the fetch; each fire
+     disarms its entry and arming it again is an ON, no memory op). So the
+     thread's run is at most [run_bound] = the longest run of consecutive
+     memory ops in its reachable code + its ~on entries x the longest run
+     at a vector's start. A thread with all 8 entries issues each cycle at
+     most, so two ops [separation] puts 2 or more apart have an empty X
+     cycle between them ([ends_run]: they end a run); with fewer entries
+     no such split is counted (a bound).
+   - [free_cycle]: an empty entry, or a thread whose run bound is below its
+     entry count. Else the image keeps one entry empty (7 for threads). *)
+module Yield = struct
+  let ends_run ~entries (j : Int.facts) (i : Int.facts) = entries >= 8 && Int.separation j i > 1
+  let run_bound ~straight ~ons ~vector = straight + (ons * vector)
+
+  (* [runs]: (run bound, entries) per thread *)
+  let free_cycle ~empty_entry (runs : (int * int) list) = empty_entry || List.exists (fun (r, k) -> r < k) runs
+end
