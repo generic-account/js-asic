@@ -687,13 +687,30 @@ let ends_flow l = match List.rev l with (Goto _ | End _) :: _ -> true | _ -> fal
 
 let sflg e j v = emit e (B.Pcfg { p = B.cond_port 0; reg = B.ca_sflg; sub = 0; b = I (if v then 1 lsl j else 1 lsl (8 + j)) })
 
+(* a register narrower than 16 bits holds its value's low bits (core.ml:
+   a write keeps r_width bits): an AND after a write that may be wider
+   (found by verif/cert/cc: a Pop of a host word into an 8-bit reg) *)
+let rec fits w (x : expr) =
+  match x with
+  | K c -> c >= 0 && c < 1 lsl w
+  | R r -> r.r_width <= w
+  | Ext (_, _, len) -> len <= w
+  | Par _ | Op ((Eq | Ne | Ltu | Geu), _, _) | Pin _ | Ev _ -> true
+  | Op (And, a, b) -> fits w a || fits w b
+  | Op ((Andn | Shr), a, _) -> fits w a
+  | _ -> false
+
+let narrow e (r : reg) k ?x () =
+  if r.r_width < 16 && not (match x with Some x -> fits r.r_width x | None -> false) then
+    emit e (B.Alu { f = AND; rd = k; ra = k; b = I ((1 lsl r.r_width) - 1); aux = 0 })
+
 let rec stmt e (s : stmt) =
   match s with
   | Set (r, x) -> (
       (match home e r with
-      | `R k when safe e k x -> into e k x
-      | `R k -> into e 0 x; emit e (B.Alu { f = MOV; rd = k; ra = 0; b = R 0; aux = 0 })
-      | `M off -> into e 0 x; emit e (B.St { rd = 0; off }));
+      | `R k when safe e k x -> into e k x; narrow e r k ~x ()
+      | `R k -> into e 0 x; narrow e r 0 ~x (); emit e (B.Alu { f = MOV; rd = k; ra = 0; b = R 0; aux = 0 })
+      | `M off -> into e 0 x; narrow e r 0 ~x (); emit e (B.St { rd = 0; off }));
       match Hashtbl.find_opt e.flags r.r_id with
       | None -> ()
       | Some j -> (
@@ -722,9 +739,10 @@ let rec stmt e (s : stmt) =
       let rb = opnd e 1 x in
       let steps = if n <= 8 then [ (false, n) ] else [ (false, 8); (true, n - 8) ] in
       let ops d = List.iter (fun (hi, n) -> emit e (B.Crc { rd = d; rb; n; lsb = c.lsb; hi; poly; wide = false })) steps in
+      let x = K ((1 lsl c.width) - 1) in
       match home e st with
-      | `R k -> ops k
-      | `M off -> emit e (B.Ld { rd = 0; off }); ops 0; emit e (B.St { rd = 0; off }))
+      | `R k -> ops k; narrow e st k ~x ()
+      | `M off -> emit e (B.Ld { rd = 0; off }); ops 0; narrow e st 0 ~x (); emit e (B.St { rd = 0; off }))
   | If (c, [ Goto l ], b) -> branch e ~when_true:true c l; List.iter (stmt e) b
   | If (c, a, [ Goto l ]) -> branch e ~when_true:false c l; List.iter (stmt e) a
   | If (c, a, b) ->
@@ -749,9 +767,10 @@ let rec stmt e (s : stmt) =
   | Get (p, r, n) -> (
       let k = port e p in
       let al = if msb_of e p then B.Msb else B.Lsb in
+      let x = K ((1 lsl n) - 1) in
       match home e r with
-      | `R d -> emit e (B.In { r = d; p = k; n = N n; al })
-      | `M off -> emit e (B.In { r = 0; p = k; n = N n; al }); emit e (B.St { rd = 0; off }))
+      | `R d -> emit e (B.In { r = d; p = k; n = N n; al }); narrow e r d ~x ()
+      | `M off -> emit e (B.In { r = 0; p = k; n = N n; al }); narrow e r 0 ~x (); emit e (B.St { rd = 0; off }))
   | Abort (`Port p) ->
       emit e (B.Pabort { p = port e p });
       if Hashtbl.mem e.checked p.p_id then emit e (B.Pstat { r = 0; p = port e p })
@@ -767,12 +786,12 @@ let rec stmt e (s : stmt) =
   | Push (ch, x) -> let r = opnd e 0 x in emit e (B.Push { ch = chan e ch; rd = r; pair = false })
   | Pop (ch, r) -> (
       match home e r with
-      | `R d -> emit e ~m:Mwait_ext (B.Pop { rd = d; ch = chan e ch; pair = false; nowait = false })
-      | `M off -> emit e ~m:Mwait_ext (B.Pop { rd = 0; ch = chan e ch; pair = false; nowait = false }); emit e (B.St { rd = 0; off }))
+      | `R d -> emit e ~m:Mwait_ext (B.Pop { rd = d; ch = chan e ch; pair = false; nowait = false }); narrow e r d ()
+      | `M off -> emit e ~m:Mwait_ext (B.Pop { rd = 0; ch = chan e ch; pair = false; nowait = false }); narrow e r 0 (); emit e (B.St { rd = 0; off }))
   | Stamp r -> (
       match home e r with
-      | `R d -> emit e (B.Time { rd = d })
-      | `M off -> emit e (B.Time { rd = 0 }); emit e (B.St { rd = 0; off }))
+      | `R d -> emit e (B.Time { rd = d }); narrow e r d ()
+      | `M off -> emit e (B.Time { rd = 0 }); narrow e r 0 (); emit e (B.St { rd = 0; off }))
   | End None -> emit e B.Done
   | End (Some x) -> emit e (B.Fail { e = x })
 
