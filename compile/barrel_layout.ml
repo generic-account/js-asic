@@ -41,6 +41,10 @@ type t = {
   ports : (int list * int list * int option) list; (* the code's line k -> (tx pins, rx pins, clock pin), chip ports (Bisa.port_of_pin) *)
   tables : (int * int list) list; (* LDX tables: offset from [table_base], the words *)
   nets : int list; (* the code's chip net k (PCFG mode csel, rnet) -> its condition entry (a plain copy of the pin) *)
+  follow : int option;
+    (* the local entry a Seg Follow follows (core_lower): it must be chip
+       entry 3, as tport's follow reads chip net 3, a wire, with no PCFG
+       field the image could renumber the way it does [nets]' *)
   conds : cond list; (* the condition entries, local entry k (the code's pseudo-port 24 + k, sources 120 + k ...) *)
   flags : int; (* soft flags, local k (SFLG masks) *)
   co : (int * int) list; (* clock-out: (clock pin's chip port, the data port whose ck_o drives it) *)
@@ -53,4 +57,4 @@ type t = {
 (* LDX table words: [table_base + off] (Barrel_lower.mux) *)
 let table_base = 0x200
 
-let empty = { homes = []; chans = []; depths = []; ports = []; tables = []; nets = []; conds = []; flags = 0; co = []; boot = []; cond_init = []; pneeds = []; lx = lx_empty }
+let empty = { homes = []; chans = []; depths = []; ports = []; tables = []; nets = []; follow = None; conds = []; flags = 0; co = []; boot = []; cond_init = []; pneeds = []; lx = lx_empty }

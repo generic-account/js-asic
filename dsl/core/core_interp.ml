@@ -48,7 +48,7 @@
      (Core.Load) also sets them at create (the pin's level from before
      cycle 0);
      Nets: 0 the Clock_in clock pin, 1 the read_from pin, 2 the until
-     entry's level, 3 a following segment's entry level;
+     entry's L (its LUT output, bchip), 3 a following segment's entry's L;
    - Put: one bus command; with At t, the barrel's delay segment
      (Port_spec.at_seg: the item's first level on the pad exactly at t;
      late if t - now is not in 5..4098), then the item; the Put ends when
@@ -884,8 +884,20 @@ let step t (wire : bool array) =
     (fun inst ->
       let cx = inst.cx in
       let ps p = pin_s io (find_port cx p).phys in
+      let lane_s pt = match pt.coder with Some { lanes = _ :: _ as l; _ } -> I.concat_lsb (List.map (fun p -> b1 (ps p)) l) | _ -> I.zero 3 in
+      let srcv (s : Core.src) =
+        match s with
+        | Spin p -> ps p
+        | Sentry k -> (match List.find_opt (fun e -> e.cond.k = k) cx.entries with Some e -> entry_level e | None -> false)
+        | Sflag r -> reg_get inst r land 1 = 1
+      in
+      (* the entries' sources (levels from this cycle's state) before any steps *)
+      let ins = List.map (fun e -> (e, srcv e.cond.a, match e.cond.b with Some b -> srcv b | None -> false)) cx.entries in
       let nets pt =
-        let lv = function Some e -> entry_level e | None -> false in
+        (* a net is the entry's L, its LUT on this cycle's sources (bchip:
+           no register; Core.net_ok: a Plain entry), not its level (L a
+           cycle late) *)
+        let lv = function Some e -> let _, a, b = List.find (fun (e', _, _) -> e' == e) ins in tb (CS.lut e.cfg e.cs ~a:(b1 a) ~b:(b1 b)) | None -> false in
         let n0, n1, n2 =
           match pt.coder with
           | None -> (false, false, false)
@@ -896,15 +908,6 @@ let step t (wire : bool array) =
         in
         I.concat_lsb [ b1 n0; b1 n1; b1 n2; b1 (lv pt.follow) ]
       in
-      let lane_s pt = match pt.coder with Some { lanes = _ :: _ as l; _ } -> I.concat_lsb (List.map (fun p -> b1 (ps p)) l) | _ -> I.zero 3 in
-      let srcv (s : Core.src) =
-        match s with
-        | Spin p -> ps p
-        | Sentry k -> (match List.find_opt (fun e -> e.cond.k = k) cx.entries with Some e -> entry_level e | None -> false)
-        | Sflag r -> reg_get inst r land 1 = 1
-      in
-      (* the entries' sources (levels from this cycle's state) before any steps *)
-      let ins = List.map (fun e -> (e, srcv e.cond.a, match e.cond.b with Some b -> srcv b | None -> false)) cx.entries in
       List.iter
         (fun pt ->
           let op, f, wd = match pt.cmd with Some c -> c | None -> (0, 0, 0) in
