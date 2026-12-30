@@ -308,8 +308,10 @@ let create ?jitter (prog : Ir.program) =
       try
         let r = Rtl.create img in
         r.on_cycle <- on_cycle t;
-        (* the cycle-0 rule (Rtl.go) is the core's: its first Put is at cycle 0 *)
-        r.first_item_zero <- (match t.c with Cref.Core _ -> true | Cref.Old _ -> false);
+        (* the cycle-0 rule (Rtl.go) is the core's: its first Put is at
+           cycle 0; a core reference beside today's image (no E2E_CORE)
+           keeps the ready cycle *)
+        r.first_item_zero <- (match t.c with Cref.Core _ -> Sys.getenv_opt "E2E_CORE" <> None | Cref.Old _ -> false);
         r.on_host <- on_host t r;
         t.rtl <- Some r
       with e -> t.note <- "RTL not built: " ^ Printexc.to_string e)

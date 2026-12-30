@@ -1,0 +1,20 @@
+; The language extensions' benches (dsl/interp/test_ext, with the
+; held-out protocols' list, as e2e/test_ext copies them) on the core
+; interpreter (Dut = ../bench/dut: Dual, the old interpreter beside it).
+; test_ext.exe [TEST ...]; CORE_OUT=file.
+(rule
+ (targets harness.ml t_ext_alpha.ml t_ext_clock.ml t_ext_data.ml t_ext_timing.ml test_ext.ml
+  heldout.ml mdb.ml t_mdb.ml sdi12.ml t_sdi12.ml dht22.ml t_dht22.ml pt2262.ml t_pt2262.ml knx.ml t_knx.ml)
+ (deps
+  (glob_files %{project_root}/dsl/interp/test_ext/*.ml)
+  (glob_files %{project_root}/dsl/heldout/*.ml)
+  %{project_root}/dsl/interp/test/harness.ml)
+ (action
+  (bash
+   "for t in %{targets}; do f=%{project_root}/dsl/interp/test_ext/$t; [ -f $f ] || f=%{project_root}/dsl/heldout/$t; [ -f $f ] || f=%{project_root}/dsl/interp/test/$t; sed -e 's/^\\(  let tests = .*\\) in$/\\1 @ Heldout.tests in/' $f > $t; done")))
+
+(executable
+ (name test_ext)
+ (libraries protodsl protointerp jscore hardcaml dut_core)
+ (preprocess
+  (pps ppx_proto)))

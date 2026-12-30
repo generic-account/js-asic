@@ -14,6 +14,9 @@ let all =
     ("spi_target", { make = Spi.target; min_period = [ ("sck", 10) ] });
     ("spi_controller", { make = Spi.controller; min_period = [] });
     ("ctl20", { make = Spi.ctl20; min_period = [] });
+    ("jtag_host", { make = Jtag.host; min_period = [] });
+    ("mdio_controller", { make = Mdio.controller; min_period = [] });
+    ("swd_host", { make = Swd.host; min_period = [] });
     ("mode1_target", { make = Spi.mode1_target; min_period = [ ("sck", 12) ] });
     ("mode1_controller", { make = Spi.mode1_controller; min_period = [] });
     ("clocked_reader", { make = Spi.clocked_reader; min_period = [] });
@@ -23,15 +26,26 @@ let all =
     ("usb_device", { make = Usb_ls.device; min_period = [] });
     ("m_sender", { make = Coded.m_sender; min_period = [] });
     ("m_receiver", { make = Coded.m_receiver; min_period = [] });
+    ("manch_skipper", { make = Coded.m_skipper; min_period = [] });
     ("nrzi_sender", { make = Coded.nrzi_sender; min_period = [] });
     ("nrzi_receiver", { make = Coded.nrzi_receiver; min_period = [] });
     ("flash_reader", { make = Qspi.flash_reader; min_period = [] });
     ("sd_host", { make = Sd.sd_host; min_period = [] });
+    ("encoder_master", { make = Biss.encoder_master; min_period = [] });
+    ("audio_rx", { make = I2s.rx; min_period = [ ("sck", 20) ] });
+    ("audio_tx", { make = I2s.tx; min_period = [ ("sck", 20) ] });
+    ("audio_clocks", { make = I2s.clocks; min_period = [] });
     (* W7a: async serial *)
     ("transmitter", { make = Dmx512.transmitter; min_period = [] });
     ("receiver", { make = Dmx512.receiver; min_period = [] });
     ("master", { make = Modbus.master; min_period = [ ("tx", 200); ("de", 200); ("rx", 200) ] (* cycles_of ~min:200 *) });
-    ("lin_node", { make = Lin.node; min_period = [ ("lin_tx", 2500); ("lin_rx", 2500) ] (* 20 kbit/s, 14 % *) }) ]
+    ("lin_node", { make = Lin.node; min_period = [ ("lin_tx", 2500); ("lin_rx", 2500) ] (* 20 kbit/s, 14 % *) });
+    (* the open-drain family (W7c) *)
+    ("odf_sender", { make = Odf.odf_sender; min_period = [] });
+    ("odf_receiver", { make = Odf.odf_receiver; min_period = [ ("cc", 20) ] });
+    ("ps2_host", { make = Ps2_host.host; min_period = [ ("kclk", 40) ] });
+    ("ps2_host_pre", { make = Ps2_host.host_pre; min_period = [ ("kclk", 40) ] });
+    ("smb_target", { make = Smbus.smb_target; min_period = [ ("scl", 40) ] }) ]
   @ List.map (fun (n, make, min_period) -> (n, { make; min_period })) (Misc.all @ Misc_paths.all @ Misc_lower.all @ Misc_fuzz.all)
 
 (* an old instance's core version: the first entry of its process's name
