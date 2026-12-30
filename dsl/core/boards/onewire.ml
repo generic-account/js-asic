@@ -118,7 +118,7 @@ let master () =
       let reset_pulse =
         [ If (Pin dq ==: K 0, [ End (Some bus_short) ], []);
           If (R fast, reset_at ~g:150 ~h:4200 ~i:510 ~j:2400, reset_at ~g:0 ~h:28800 ~i:4200 ~j:24600);
-          If (R present ==: K 0, [ End (Some no_presence) ], []) ]
+          If (R present ==: K 0, [ (* the old program's steps after J, as finish_bus *) delay 50; End (Some no_presence) ], []) ]
       in
       (* a transaction ends once its last slot has: the port drained, then
          the old program's own steps after it (its Done no earlier than
@@ -143,7 +143,7 @@ let master () =
         (* DS18B20 "Powering": the strong pullup once the last slot lets the bus go *)
         let no_p = fresh c "nop" in
         emit c [ If (Op (Or, R pullup, R pullup1) ==: K 0, [ Goto no_p ], []) ];
-        emit c (drain dq @ [ Wait ([ (Level dq_high, None) ], None); Set (p_lo, R pullup); Set (p_hi, R pullup1) ]);
+        emit c ([ Set (p_lo, R pullup); Set (p_hi, R pullup1) ] @ drain dq @ [ Wait ([ (Level dq_high, None) ], None) ]);
         (* high from idle at t, low At t + pullup: the wait counted down in
            chunks of 2000 (an At is 5..4098 cycles ahead) *)
         let pl = fresh c "pl" and pe = fresh c "pe" in
