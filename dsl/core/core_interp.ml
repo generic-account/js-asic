@@ -69,7 +69,15 @@
    - On: before each statement (and each retry of a blocked one), the
      first armed event that holds disarms and jumps;
    - blocks fall through to the next block when their statements end;
-   - [?jitter] is accepted and ignored: the core has no costs. *)
+   - [?jitter] is accepted and ignored: the core has no costs.
+
+   Speed (r5-w8c), the same definitions: values are Ibits (ibits.ml:
+   Comb.S over native ints, Bits' operators; the interface stays Bits);
+   a port's step that repeats the last one (a fixed point, or a running
+   timer: step_port) and an entry's fixed point (step_entry) are not
+   computed again, and a port's outputs and the pins are computed once
+   per state. CORE_MEMO_CHECK=1 computes every skipped step and fails on
+   a difference. *)
 open Protodsl
 module R = Protointerp.Interp
 module B = Hardcaml.Bits
