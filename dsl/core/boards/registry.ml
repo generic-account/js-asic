@@ -38,7 +38,13 @@ let all =
     ("transmitter", { make = Dmx512.transmitter; min_period = [] });
     ("receiver", { make = Dmx512.receiver; min_period = [] });
     ("master", { make = Modbus.master; min_period = [ ("tx", 200); ("de", 200); ("rx", 200) ] (* cycles_of ~min:200 *) });
-    ("lin_node", { make = Lin.node; min_period = [ ("lin_tx", 2500); ("lin_rx", 2500) ] (* 20 kbit/s, 14 % *) }) ]
+    ("lin_node", { make = Lin.node; min_period = [ ("lin_tx", 2500); ("lin_rx", 2500) ] (* 20 kbit/s, 14 % *) });
+    (* the open-drain family (W7c) *)
+    ("odf_sender", { make = Odf.odf_sender; min_period = [] });
+    ("odf_receiver", { make = Odf.odf_receiver; min_period = [ ("cc", 20) ] });
+    ("ps2_host", { make = Ps2_host.host; min_period = [ ("kclk", 40) ] });
+    ("ps2_host_pre", { make = Ps2_host.host_pre; min_period = [ ("kclk", 40) ] });
+    ("smb_target", { make = Smbus.smb_target; min_period = [ ("scl", 40) ] }) ]
   @ List.map (fun (n, make, min_period) -> (n, { make; min_period })) (Misc.all @ Misc_paths.all @ Misc_lower.all @ Misc_fuzz.all)
 
 (* an old instance's core version: the first entry of its process's name
