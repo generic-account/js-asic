@@ -565,7 +565,23 @@ let put e (pn : pin) (it : item) (at : reg option) =
         else match n with K b when b mod 4 = 0 -> K (b / 4) | _ -> unsup "a lanes word on %s of %s bits (a multiple of 4, constant)" pn.p_name (match n with K b -> string_of_int b | _ -> "run-time")
       in
       (* a run-time n: the schedule check takes its range (1..16) *)
-      let cnt, nb, nhi = match n with K n -> (B.N n, n, n) | x -> let lo, hi = range x in (B.Nr (opnd e 1 x), max 1 lo, max 1 (min 16 hi)) in
+      (* a run-time n worked out into temp 1; one needing both temps
+         would overwrite the word in temp 0 (found by cc on i2s audio_tx's
+         low word): the word spilled while n is worked out *)
+      let rn x =
+        if r = 0 && need e x > 1 then (
+          let w = e.spill_base + e.spill_d in
+          e.spill_d <- e.spill_d + 1;
+          e.spill_max <- max e.spill_max e.spill_d;
+          emit e (B.St { rd = 0; off = w });
+          let k = opnd e 1 x in
+          let k = if k = 0 then (emit e (B.Alu { f = MOV; rd = 1; ra = 0; b = R 0; aux = 0 }); 1) else k in
+          emit e (B.Ld { rd = 0; off = w });
+          e.spill_d <- e.spill_d - 1;
+          k)
+        else opnd e 1 x
+      in
+      let cnt, nb, nhi = match n with K n -> (B.N n, n, n) | x -> let lo, hi = range x in (B.Nr (rn x), max 1 lo, max 1 (min 16 hi)) in
       emit e ~m:(Mword { n = nb; nhi; read; rep; last }) (B.Out { p = k; r; n = cnt; f; msb = msb_of e pn })
   | Seg { level = `Follow _; _ } -> unsup "Seg Follow: tport follows net 3 (the image does not place an entry there)"
   | Seg { level; len } -> (
