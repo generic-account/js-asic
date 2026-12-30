@@ -531,7 +531,11 @@ let run1 (pg : L.program) k ~roots =
         in
         let js = List.filter (fun j -> m land (1 lsl j) <> 0) (List.map fst !es_map) in
         next { s with clr = List.sort_uniq compare (List.filter ok js @ List.filter (fun j -> not (List.mem j js)) s.clr) }
-    | B.Out { p; f; _ } -> List.iter next (put ~arb:f.arb s p m)
+    | B.Out { p; f; r; _ } ->
+        (* a run-time length's range: the lowering's (its register's
+           width) met with the path's bound on r (a Lib.require on it) *)
+        let m = match (m, List.assoc_opt r s.bd) with L.Msegr (lo, hi), Some (a, b) when max lo a <= min hi b -> L.Msegr (max lo a, min hi b) | _ -> m in
+        List.iter next (put ~arb:f.arb s p m)
     | B.Drv { p; _ } -> List.iter next (put s p m)
     | B.At { p } ->
         (* the port's AT window (Pkg.at_min..at_max, Core.Window.at) from
