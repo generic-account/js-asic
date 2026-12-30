@@ -136,3 +136,16 @@ let clocked_holder () =
       let frame = [ Put (o, Lib_clocked.xfer_word ~last:true (R r8) 8, None); Get (o, w, 8) ] in
       (* the release is 10 after the last read; the next word from idle is on the pad 3 after its Put *)
       [ { tr_name = "clocked_hold"; blocks = [ { name = "h"; body = [ Config (o, c20) ] @ frame @ [ delay (10 + 154 - 3) ] @ frame } ] } ])
+
+(* ---- a target's receive loop, back-to-back bytes (t_lower.ml
+   target_reader, flag_self_arm): one repeating read word ---- *)
+let target_reader () =
+  let tsck = pin "tsck" and tmosi = pin "tmosi" in
+  proc "target_reader" [ (tsck, `In); (tmosi, `In) ] (fun () ->
+      let byte = var "byte" 8 in
+      let got = chan ~to_host:true "got" in
+      let tl = coder ~msb:true (Clock_in { clock = tsck; sample = Rise; hold = 0 }) in
+      [ { tr_name = "target";
+          blocks =
+            [ { name = "Start"; body = [ Config (tmosi, tl); delay 10; Put (tmosi, rx_word ~rep:true 8, None) ] };
+              { name = "Read"; body = [ Get (tmosi, byte, 8); Push (got, R byte); Goto "Read" ] } ] } ])

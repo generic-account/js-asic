@@ -13,6 +13,7 @@ let all =
     ("mode1_controller", { make = Spi.mode1_controller; min_period = [] });
     ("clocked_reader", { make = Spi.clocked_reader; min_period = [] });
     ("clocked_holder", { make = Spi.clocked_holder; min_period = [] });
+    ("target_reader", { make = Spi.target_reader; min_period = [ ("tsck", 80) ] });
     ("i2c_node", { make = I2c.node; min_period = [ ("scl", 150) ] });
     ("usb_device", { make = Usb_ls.device; min_period = [] });
     ("m_sender", { make = Coded.m_sender; min_period = [] });
