@@ -29,6 +29,8 @@ let t_start = us 3700 and t_start_period = us 4500
 
 (* At margin: a Put At t needs t - now in 5..4098, and the RTL issues an op every 8 cycles at 1 slot: a wait for a cycle already past waits 2^16 more *)
 let margin = 200
+(* the end of the signal free time in which a fall is not someone else's start (above the RTL's lag) *)
+let deaf = 300
 let k16 n = K (n land 0xFFFF)
 
 let cec_device () =
@@ -46,6 +48,8 @@ let cec_device () =
       let seg lvl = Seg { level = lvl; len = K 0 } in
       (* to [ofs] cycles after the bit's start *)
       let wait_at ofs = [ Set (w, Op (Add, R tb, k16 ofs)); Wait ([], Some (At_t w, None)) ] in
+      (* the same, cut short by a fall: someone else's start *)
+      let wait_or_fall ofs = [ Set (w, Op (Add, R tb, k16 ofs)); Wait ([ (Fired falls_c, Some "Their_start") ], Some (At_t w, None)) ] in
       let put_at ofs lvl = wait_at (ofs - margin) @ [ Set (w, Op (Add, R w, K margin)); Put (cec, seg lvl, Some w) ] in
       (* we send bit [b] from tb; v := the line at the read point *)
       let sbit b =
@@ -87,17 +91,24 @@ let cec_device () =
               [ If (R pending, [ If (Op (Eq, Pin cec, K 0), [ Goto "Their_start" ], [ Goto "Waiting" ]) ], []);
                 Abort (`Cond falls_c);
                 Wait ([ (Fired falls_c, Some "Their_start"); (Data outgoing, None) ], None) ]
+              (* the free time counts from the message's arrival, the line high since *)
+              @ [ Stamp tb ]
               @ List.concat (List.init 9 (fun k -> [ Pop (outgoing, w); Store (msg, K k, R w) ]))
-              @ [ Set (left, Ext (R w, 0, 4)); Set (pending, K 1); Set (tries, K 0); Set (nfree, K 5) ] };
+              @ [ Set (left, Ext (R w, 0, 4)); Set (pending, K 1); Set (tries, K 0); Set (nfree, K 5); Set (n, R nfree);
+                  If (Op (Eq, Pin cec, K 1), [ Goto "Free" ], []) ] };
           (* the line free nfree bit periods, from its being seen high *)
-          { name = "Waiting"; body = [ Wait ([ (Level high_c, None) ], None); Abort (`Cond falls_c); Set (n, R nfree) ] };
+          { name = "Waiting"; body = [ Wait ([ (Level high_c, None) ], None); Abort (`Cond falls_c); Stamp tb; Set (n, R nfree) ] };
+          (* each bit period exact from tb (no drift); a fall in the last
+             [deaf] cycles is a start simultaneous with ours: we send ours
+             and arbitrate (a late thread sees the other's fall first) *)
           { name = "Free";
             body =
-              [ Wait ([ (Fired falls_c, Some "Their_start") ], Some (Within bit, None)); Set (n, Op (Sub, R n, K 1)); If (Op (Ne, R n, K 0), [ Goto "Free" ], []) ] };
+              wait_or_fall 60_000 @ wait_or_fall 120_000 @ wait_or_fall (bit - deaf) @ wait_at bit
+              @ [ Set (tb, Op (Add, R tb, k16 bit)); Set (n, Op (Sub, R n, K 1)); If (Op (Ne, R n, K 0), [ Goto "Free" ], []) ] };
           (* ---- sending: the start bit, then the header with arbitration ---- *)
           { name = "Start_bit";
             body =
-              [ Stamp tb; Set (tb, Op (Add, R tb, K 400)) ]
+              [ Set (tb, Op (Add, R tb, K 400)) ]
               @ put_at 0 `Low @ wait_at 60_000 @ wait_at 120_000 @ wait_at 180_000 @ put_at t_start `Released
               (* someone else's start bit overlaps ours: let it go, try later *)
               @ wait_at (t_start_period - 100)
