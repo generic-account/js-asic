@@ -174,10 +174,6 @@ let wiegand_reader () =
               { name = "Done_good"; body = report 0 @ [ Goto "Idle" ] };
               { name = "Fault"; body = report 5 @ arm @ [ Goto "Resync" ] } ] } ])
 
-(* an entry's previous values are 0 at reset (Cond_spec.reset), so a pin
-   high from reset shows a rise in cycle 1: a rise is armed after it *)
-let after_reset = delay 2
-
 (* ---- t_paths "frame_buffer": a frame from a host FIFO, cut by a pin
    and sent again. The frame is kept in a table (docs/arch.md 3.4: no
    FIFO cursor): popped once, then sent from the table, as often as it
@@ -198,13 +194,18 @@ let fb_sender () =
           blocks =
             [ { name = "init"; body = [ Config (tx, fb_line High); Set (i, K 0) ] };
               { name = "load"; body = [ If (Op (Eq, R i, R words), [ Goto "Frame" ], []); Pop (fb_out, x); Store (buf, R i, R x); Set (i, Op (Add, R i, K 1)); Goto "load" ] };
+              (* the cut armed after the reset cycles (lib_misc after_reset),
+                 the frame's first items queued before *)
               { name = "Frame";
-                body = [ Set (i, K 0); Put (tx, tx_word (K 0) 1, None); after_reset; Abort (`Cond cut); On [ (Fired cut, "Cut") ] ] };
+                body =
+                  [ Set (i, K 0); Put (tx, tx_word (K 0) 1, None);
+                    If (Op (Ne, R words, K 1), [ Put (tx, word ~last:false (Idx (buf, K 0)), None); Set (i, K 1) ], []);
+                    after_reset; Abort (`Cond cut); On [ (Fired cut, "Cut") ] ] };
               { name = "next";
                 body =
-                  [ Set (i, Op (Add, R i, K 1));
-                    If (Op (Eq, R i, R words), [ Put (tx, word ~last:true (Idx (buf, Op (Sub, R i, K 1))), None); Get (tx, x, 8); On []; End None ], []);
-                    Put (tx, word ~last:false (Idx (buf, Op (Sub, R i, K 1))), None);
+                  [ If (Op (Eq, Op (Add, R i, K 1), R words), [ Put (tx, word ~last:true (Idx (buf, R i)), None); Get (tx, x, 8); On []; End None ], []);
+                    Put (tx, word ~last:false (Idx (buf, R i)), None);
+                    Set (i, Op (Add, R i, K 1));
                     Goto "next" ] };
               { name = "Cut"; body = [ Abort (`Port tx); delay 100; Goto "Frame" ] } ] } ])
 
@@ -225,14 +226,12 @@ let fb_receiver () =
               { name = "frame";
                 body =
                   [ Abort (`Port rx); Put (rx, Word { v = K 0; n = K 1; drive = false; read = true; check = `No; rep = false; last = false; raw = false }, None);
-                    Put (rx, rx_word ~last:true 7, None); If (Op (Ltu, K 1, R words), [ Put (rx, rx_word ~last:true 8, None) ], []);
+                    Put (rx, rx_word ~last:true 7, None);
                     Get (rx, h, 1); Get (rx, x, 7); Push (fb_in, Op (Or, Op (Shl, R h, K 7), R x)); Set (i, K 1) ] };
               { name = "word";
                 body =
                   [ If (Op (Eq, R i, R words), [ Goto "frame" ], []);
-                    Set (i, Op (Add, R i, K 1));
-                    If (Op (Ltu, R i, R words), [ Put (rx, rx_word ~last:true 8, None) ], []);
-                    Get (rx, x, 8); Push (fb_in, R x); Goto "word" ] } ] } ])
+                    Set (i, Op (Add, R i, K 1)); Put (rx, rx_word ~last:true 8, None); Get (rx, x, 8); Push (fb_in, R x); Goto "word" ] } ] } ])
 
 (* the registry's entries (registry.ml): old name, core version, min periods *)
 let all = [ ("timer", timer, []); ("long_timer", long_timer, []); ("ctl20", ctl20, []); ("sent_transmitter", sent_transmitter, []); ("wiegand_reader", wiegand_reader, []); ("fb_sender", fb_sender, []); ("fb_receiver", fb_receiver, []) ]
