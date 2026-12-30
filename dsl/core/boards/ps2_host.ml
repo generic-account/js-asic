@@ -12,8 +12,10 @@ open Core
 open Lib
 
 (* the start bit has no clock of its own (the device starts clocking on
-   it): a low segment, the rest (data, stop) from KCLK's first fall *)
-let frame kdat fall byte = [ Put (kdat, Seg { level = `Low; len = K 0 }, None) ] @ wait_edge fall @ send ~last:true ~msb:false kdat [ F (byte, 8); C (1, 1) ]
+   it, its first fall 10 cycles after it sees it): a low segment to that
+   fall, the rest (data, stop) queued behind it, so the port's word takes
+   over at the fall, as if the start bit had been read there *)
+let frame kdat byte = [ Put (kdat, Seg { level = `Low; len = K 12 }, None) ] @ send ~last:true ~msb:false kdat [ F (byte, 8); C (1, 1) ]
 
 let configs kclk kdat = [ Config (kclk, Lib_od.seg_coder ()); Config (kdat, Lib_od.od_coder (Clock_in { clock = kclk; sample = Rise; hold = 0 })) ]
 
@@ -25,12 +27,11 @@ let host () =
   proc "ps2_host" [ (kclk, `Od); (kdat, `Od) ] (fun () ->
       let byte = param "byte" 8 in
       let fall = falls kclk in
-      [ { tr_name = "host_send"; blocks = [ { name = "s"; body = configs kclk kdat @ request kclk @ frame kdat fall byte } ] };
-        { tr_name = "host_send_late"; blocks = [ { name = "l"; body = configs kclk kdat @ request kclk @ wait_edge fall @ frame kdat fall byte } ] } ])
+      [ { tr_name = "host_send"; blocks = [ { name = "s"; body = configs kclk kdat @ request kclk @ frame kdat byte } ] };
+        { tr_name = "host_send_late"; blocks = [ { name = "l"; body = configs kclk kdat @ request kclk @ wait_edge fall @ frame kdat byte } ] } ])
 
 let host_pre () =
   let kclk = pin "kclk" and kdat = pin "kdat" in
   proc "ps2_host_pre" [ (kclk, `Od); (kdat, `Od) ] (fun () ->
       let byte = param "byte" 8 in
-      let fall = falls kclk in
-      [ { tr_name = "host_send_pre"; blocks = [ { name = "p"; body = configs kclk kdat @ frame kdat fall byte } ] } ])
+      [ { tr_name = "host_send_pre"; blocks = [ { name = "p"; body = configs kclk kdat @ frame kdat byte } ] } ])
