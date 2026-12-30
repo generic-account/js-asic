@@ -169,7 +169,7 @@ let can_node () =
                     If (Op (Ne, R v, K 0b101), [ If (Op (Eq, Ext (R v, 1, 1), K 1), [ Set (tx_errors, Op (Add, R tx_errors, K 8)); Goto "Error_flag" ], err_tx) ], []);
                     Wait ([ (Taken can_tx, None) ], None) ]
                   @ flag_err
-                  @ [ Set (pending, K 0); If (Op (Ne, R tx_errors, K 0), [ Set (tx_errors, Op (Sub, R tx_errors, K 1)) ], []); Goto "Intermission" ] };
+                  @ [ Set (pending, K 0); If (Op (Ne, R tx_errors, K 0), [ Set (tx_errors, Op (Sub, R tx_errors, K 1)) ], []); put (rd ~raw:true ~last:true 2); Goto "Intermission" ] };
               (* lost: the word goes on as a read, its queued word
                  dropped: a read in its place, then on as a receiver *)
               { name = "Lost1"; body = [ Set (transmitted, K 0); Set (lostv, K 1); put (rd 5); get 13; Goto "Rx_id" ] };
@@ -206,7 +206,7 @@ let can_node () =
                     put (rd ~raw:true ~last:true 7);
                     get 1; If (Op (Eq, R v, K 0), err, []) (* the ACK delimiter *) ]
                   @ flag_err
-                  @ [ get 7; If (Op (Ne, Ext (R v, 1, 6), K 0x3F), err, []);
+                  @ [ get 7; put (rd ~raw:true ~last:true 2); If (Op (Ne, Ext (R v, 1, 6), K 0x3F), err, []);
                       (* the frame counts at the 6th EOF bit: fewer than 8 bytes sit at f's bottom: move them up *)
                       Goto "Deliver" ] };
               (* a CRC error: the ACK slot read (recessive), then the error after the ACK delimiter *)
@@ -217,17 +217,18 @@ let can_node () =
                   @ [ If (Op (Ltu, K 127, R rx_errors), [ Set (rx_errors, K 119) ], [ If (Op (Ne, R rx_errors, K 0), [ Set (rx_errors, Op (Sub, R rx_errors, K 1)) ], []) ]);
                       Goto "Intermission" ] };
               (* 3 recessive bits; a pending frame goes then *)
-              (* 2 recessive bits read after the EOF (a dominant one: an
+              (* 2 recessive bits read after the EOF (put in its last bit: in
+                 time to go on its grid; a dominant one: an
                  overload, here an error); the 3rd: Idle, armed for a SOF
                  (a pending frame goes then) *)
               { name = "Intermission";
-                body = [ If (R pending, [ Goto "Inter_send" ], []); put (rd ~raw:true ~last:true 2); Wait ([ (Result can_tx, None) ], None); get 2; If (Op (Ne, R v, K 3), err, []); Goto "Idle" ] };
+                body = [ If (R pending, [ Goto "Inter_send" ], []); Wait ([ (Result can_tx, None) ], None); get 2; If (Op (Ne, R v, K 3), err, []); Goto "Idle" ] };
               (* a frame waiting: its SOF after the 3rd bit (a segment from bit 2
                  on; a SOF of another node in bit 3 is not followed: ours
                  comes a bit later) *)
               { name = "Inter_send";
                 body =
-                  [ put (rd ~raw:true ~last:true 2); get 2; If (Op (Ne, R v, K 3), err, []);
+                  [ get 2; If (Op (Ne, R v, K 3), err, []);
                     (* a lost flag of the frame just read stays until an Abort:
                        here, at bit 2's sample point; bit 2's rest and bit 3
                        recessive as a segment (less the 3 cycles from idle) *)
