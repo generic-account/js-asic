@@ -97,8 +97,8 @@ let delay d = Wait ([], Some (Within d, None))
 
 (* ---- line coders ---- *)
 
-let coder ?(od = false) ?(idle = Released) ?(msb = false) ?start_on ?resync ?(hunt = false) ?read_from ?until ?(code = Linecoder.nrz) timing =
-  { timing; code; od; idle; msb; start_on; resync; hunt; read_from; until; lanes = [] }
+let coder ?(od = false) ?(idle = Released) ?(msb = false) ?start_on ?resync ?(hunt = false) ?read_from ?until ?follow ?(code = Linecoder.nrz) timing =
+  { timing; code; od; idle; msb; start_on; resync; hunt; read_from; until; lanes = []; follow }
 
 let rate a b = Rate { a; b; alt = None }
 (* two pairs: a Word with [alt] runs at (a2, b2) (core.ml: the switch at

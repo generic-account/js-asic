@@ -518,5 +518,5 @@ end
 
 include Make (struct
     let name = "tport_props"
-    let feat = { Tport.all with hs = true; coder = true; odr = true; alt = true; shadow = true }
+    let feat = { Tport.all with hs = true; coder = true; odr = true; alt = true; shadow = true; ifol = true }
   end)

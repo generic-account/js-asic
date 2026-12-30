@@ -16,7 +16,7 @@ let cout = { c_name = "cout"; c_id = 1; to_host = true; depth = 4 }
 let r0 = reg 0 "r0" and r1 = reg 1 "r1"
 
 let coder ?start_on idle =
-  { timing = Rate { a = K 10; b = K 10; alt = None }; code = Linecoder.nrz; od = false; idle; msb = false; start_on; resync = None; hunt = false; read_from = None; until = None; lanes = [] }
+  { timing = Rate { a = K 10; b = K 10; alt = None }; code = Linecoder.nrz; od = false; idle; msb = false; start_on; resync = None; hunt = false; read_from = None; until = None; lanes = []; follow = None }
 
 let word ?(drive = false) ?(read = false) v n = Word { v; n = K n; drive; read; check = `No; rep = false; last = true; raw = false; alt = false }
 

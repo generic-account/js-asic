@@ -98,10 +98,11 @@ type params = {
   rsy_new : bool; (* the resync rule of linecode-2.md section 6 (the RTL's since tport 4) *)
   lanes : bool; (* the port has lanes (mode bit 15) *)
   f8 : bool; (* the result register apart from the queue (F8): Put and Get uncoupled *)
-  mutant : [ `None | `Early_switch | `Shadow_drives ];
+  mutant : [ `None | `Early_switch | `Shadow_drives | `Ifol_late ];
     (* the checks' mutants of tport 7's rules (never the contract): the
        pair's b switched at any read with the next item queued (a read
-       early); a shadow word driving the pin *)
+       early); a shadow word driving the pin; ifol ignored (the idle
+       level not following) *)
 }
 
 (* the core's port (core.ml): every feature, F8; the RTL's (Tport
@@ -194,13 +195,13 @@ module Make (C : Hardcaml.Comb.S) = struct
 
   (* the second rate pair (tport 7, feature alt; x10 a2, x11 b2, mode bit
      13 altr): an item's bits run at the pair it is given when it becomes
-     the head item: [alt] (its select) and, with altr, only if the item
-     before ran at the second pair ([prev]) or the read that ended it read
-     a 1 ([rb]: CAN FD's BRS). From idle (or behind an until end) prev and
-     rb are 0. The phase from the item before's last read to the new
+     the head item: [alt] (its select) and, with altr: behind an alt
+     item ([palt]) that item's pair ([prev]), behind any other the read
+     that ended it ([rb]: a 1 switches, CAN FD's BRS). From idle (or
+     behind an until end) prev and rb are 0. The phase from the item before's last read to the new
      item's first change (its b) is already the new item's: the switch is
      at that read's sample point. Its reads re-time (rsy) with its own a *)
-  let pair ~alt ~altr ~prev ~rb = alt &: (~:altr |: prev |: rb)
+  let pair ~alt ~altr ~palt ~prev ~rb = alt &: (~:altr |: mux2 palt prev rb)
 
   (* after a loss: the word is a repeating RX word, kept, not last; the
      pending item is dropped *)
@@ -400,8 +401,8 @@ module Make (C : Hardcaml.Comb.S) = struct
     let cfgw k = cfg &: (sel_bottom f 2 ==:. k) in
     let cfgx x = cfgw Tport.r_ext &: (select f 8 2 ==:. x) in
     let mask_mode v =
-      (* the bits this port has (no manch 3; lanes 15 if [lanes]) *)
-      v &: of_int ~width:16 (0xFFFF land lnot ((1 lsl 3) lor if p.lanes then 0 else 1 lsl 15))
+      (* the bits this port has (lanes 15 if [lanes]) *)
+      v &: of_int ~width:16 (0xFFFF land lnot (if p.lanes then 0 else 1 lsl 15))
     in
     { s with
       mode = mux2 (cfgw Tport.r_mode) (mask_mode wd) s.mode;
@@ -556,10 +557,14 @@ module Make (C : Hardcaml.Comb.S) = struct
     let hsel ~q1 ~bus ~cur = mux2 head_from_q1 q1 (mux2 push0 bus cur) in
     let p1 cur bus = mux2 push1 bus cur in
     let stop_like = w_stop |: lend in
+    (* the idle level (tport 7, mode bit 3 ifol): net 3's while the port is
+       off (no item, not a segment), each cycle, as a following segment's *)
+    let ifol = match p.mutant with `Ifol_late -> gnd | _ -> m s Tport.m_ifol in
+    let idle_l = mux2 ifol (bit i.nets 3) idle_lvl in
     (* the head's pair: behind a read (take: the bit it read), a segment's
        start, or from idle (an until end, an item into the empty queue) *)
     let altr = m s Tport.m_altr in
-    let sel_take = pair ~alt:s.q1alt ~altr ~prev:s.gsel ~rb:rxbit in
+    let sel_take = pair ~alt:s.q1alt ~altr ~palt:s.q0alt ~prev:s.gsel ~rb:rxbit in
     let b_sel = match p.mutant with `Early_switch -> mux2 (q1v' &: ~:uword) sel_take s.gsel | _ -> mux2 take sel_take s.gsel in
     let a_of sel = mux2 sel s.a2 s.a in
     let gstart = startword &: hs &: ~:(s.q0tx) &: s.q0keep &: (g_off |: s.gseg) in
@@ -593,8 +598,8 @@ module Make (C : Hardcaml.Comb.S) = struct
       gy = acc |: (lend &: ~:w_stop &: (q1v' |: push0));
       gsel =
         prio ~default:s.gsel
-          [ (take, sel_take); (head_from_q1 &: startseg, pair ~alt:s.q1alt ~altr ~prev:s.gsel ~rb:gnd);
-            (head_from_q1, pair ~alt:s.q1alt ~altr ~prev:gnd ~rb:gnd); (push0, pair ~alt:f_alt ~altr ~prev:gnd ~rb:gnd) ];
+          [ (take, sel_take); (head_from_q1 &: startseg, pair ~alt:s.q1alt ~altr ~palt:s.q0alt ~prev:s.gsel ~rb:gnd);
+            (head_from_q1, pair ~alt:s.q1alt ~altr ~palt:gnd ~prev:gnd ~rb:gnd); (push0, pair ~alt:f_alt ~altr ~palt:gnd ~prev:gnd ~rb:gnd) ];
       q0dat = hsel ~q1:s.q1dat ~bus:f_dat ~cur:s.q0dat;
       q0n = hsel ~q1:s.q1n ~bus:f_n ~cur:(mux2 (rpt &: ~:uword) s.gn s.q0n);
       q0tx = hsel ~q1:s.q1tx ~bus:f_tx ~cur:(mux2 perd tx' s.q0tx);
@@ -623,11 +628,11 @@ module Make (C : Hardcaml.Comb.S) = struct
       gres = mux2 w_stop gnd (mux2 (deposit &: ~:over) vdd (mux2 i.rd gnd s.gres));
       gfl = set |: (s.gfl &: ~:clr);
       glvl =
-        prio ~default:(mux2 (s.gseg &: s.gfol &: g_ch) (bit i.nets 3) s.glvl)
-          [ (stop_like |: (idle &: ~:(s.gseg)) |: gpark, idle_lvl); (startseg, mux2 s.q0fol (bit i.nets 3) s.q0keep); (word_ev, word_lvl) ];
+        prio ~default:(mux2 (s.gseg &: s.gfol &: g_ch) (bit i.nets 3) (mux2 (ifol &: g_off &: ~:(s.gseg)) (bit i.nets 3) s.glvl))
+          [ (stop_like |: (idle &: ~:(s.gseg)) |: gpark, idle_l); (startseg, mux2 s.q0fol (bit i.nets 3) s.q0keep); (word_ev, word_lvl) ];
       glane =
-        prio ~default:(mux2 (s.gseg &: s.gfol &: g_ch) (rep3 (bit i.nets 3)) s.glane)
-          [ (stop_like |: (idle &: ~:(s.gseg)) |: gpark, rep3 idle_lvl); (startseg, rep3 (mux2 s.q0fol (bit i.nets 3) s.q0keep)); (word_ev, word_lane) ];
+        prio ~default:(mux2 (s.gseg &: s.gfol &: g_ch) (rep3 (bit i.nets 3)) (mux2 (ifol &: g_off &: ~:(s.gseg)) (rep3 (bit i.nets 3)) s.glane))
+          [ (stop_like |: (idle &: ~:(s.gseg)) |: gpark, rep3 idle_l); (startseg, rep3 (mux2 s.q0fol (bit i.nets 3) s.q0keep)); (word_ev, word_lane) ];
       gdrv = prio ~default:s.gdrv [ (stop_like |: (idle &: ~:(s.gseg)), idle_drv); (gpark, gnd); (start |: nextb, match p.mutant with `Shadow_drives -> txs | _ -> s.q0tx) ];
       gph =
         prio ~default:s.gph

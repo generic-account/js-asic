@@ -125,13 +125,21 @@
    - a second rate pair (Rate's [alt], version 2; tport 7, Port_spec.pair):
      a Word with [alt] runs at (a2, b2), the others at (a, b). An item's
      pair is fixed when it becomes the running item: behind the item
-     before (at its last read) it is its [alt] and, with [on_one], only
-     if the item before ran at (a2, b2) too or that last read read a 1
-     (CAN FD's BRS: a receiver learns the switch at that bit); from idle
-     its [alt] (not with [on_one]). The phase from the item before's last
+     before (at its last read) it is its [alt] and, with [on_one]: behind
+     an alt Word that Word's pair, behind any other only if that last
+     read read a 1 (CAN FD's BRS: a receiver learns the switch at that
+     bit; a frame without BRS stays at (a, b)); from idle its [alt] (not
+     with [on_one]). The phase from the item before's last
      read to the new item's first change is already the new pair's b: the
      switch is at that read's sample point. A resync re-times with the
      running item's a. An alt Word needs a Rate with [alt];
+   - an idle that follows (a coder's [follow], version 2; tport 7 ifol):
+     while no item runs (none queued, none running, not in a Seg) the pin
+     is driven at the entry's level, as a Seg Follow's: its LUT output
+     each cycle, a cycle later on the pad (Core.net_ok: a Plain entry;
+     the chip's net 3, one follow entry a process). The idle must be Low
+     or High (driven). From a load-time Config (Core.Load) the pin
+     follows from load: a copy with no thread spent;
    - a shadow word (version 2; tport 7): a Word with [drive = false] and
      [check = Mon] (no rep, not on a hunt): the coder runs it as a sent
      word (its cells, stuff bits included, are the expected levels), the
@@ -207,6 +215,7 @@ type coder = {
   read_from : pin option; (* reads sample this pin (a tx / rx pair in lockstep) *)
   until : cond option; (* a repeating read word ends when the entry is high (a Plain entry: [net_ok]) *)
   lanes : pin list; (* [] or 3 more pins: 4 bits a cell (rules settled, above) *)
+  follow : cond option; (* the idle level follows this entry (rules settled, above; version 2) *)
 }
 
 (* an entry a port reads as its net (a coder's [until], a Seg [Follow]):
@@ -269,7 +278,8 @@ type process = {
 }
 
 (* 2 (r5 W3d): Rate's [alt] (a second rate pair), Word's [alt]; the
-   shadow word (drive false, check Mon) has its meaning (tport 7) *)
+   shadow word (drive false, check Mon) has its meaning; a coder's
+   [follow] (tport 7) *)
 let version = 2
 
 (* ==== Window: the target's timing freedom (the one definition) ==== *)

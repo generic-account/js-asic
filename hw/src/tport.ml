@@ -103,7 +103,10 @@
    mode bits:
      0 idle_lvl, 1 idle_drv: the pin between items.
      2 od: open drain.
-     3 (free; was manch, retired in version 5)
+     3 ifol (feature ifol, version 7): the idle level follows net 3: while
+       no item runs (phase off, not a segment) the pin's level is net 3's,
+       each cycle, a cycle later (as a following segment's), driven per
+       idle_drv (section 3; the core's coder [follow])
      4 ck: clocked by net[csel].
      5 nsel: edges (and plain reads) from net[csel], not the pin.
      7:6 csel.
@@ -117,7 +120,7 @@
      12 hs: RX words from idle hunt their pattern (feature hs; section 3).
      13 altr (feature alt): an alt item behind a non-alt one switches to
        the second pair only if the read that ended the item before read a
-       1 (section 3).
+       1, behind an alt one it keeps that one's pair (section 3).
      14 stamp: timestamp each selected edge (no items).
      15 lanes: 4 lanes (leader).
    extended registers (CFG f[1:0] = 3, number x = f[8:2]; absent bits
@@ -266,9 +269,9 @@
    - Second rate pair (feature alt): an item runs at (a, b) or (a2, b2),
      decided when it becomes the current item (Port_spec.pair): from
      idle, its select f[13] unless altr; behind the item before (at its
-     last read, or a segment's start) its select and (no altr, or the
-     item before ran at the second pair, or the read that ended it read a
-     1). The b after the item before's last read is already the new
+     last read, or a segment's start) its select and (no altr; or, the
+     item before an alt item, the pair it ran at; or, not alt, the read
+     that ended it read a 1). The b after the item before's last read is already the new
      item's: the switch is at that read's sample point (CAN FD's BRS and
      CRC delimiter). Resync re-times with the current item's a. An item
      that comes after that last read starts as one from idle. With arb, a driven 1 read
@@ -381,6 +384,9 @@ type features =
   ; alt : bool
     (* the second rate pair (x10 a2, x11 b2, mode bit 13 altr) and an item's
        select f[13] (section 3; package token of R5) *)
+  ; ifol : bool
+    (* with follow: mode bit 3, the idle level follows net 3 (the core's
+       coder follow; package token of R5) *)
   ; shadow : bool
     (* with mon: a word with mon and no tx is a shadow word (section 3;
        package token of R5) *)
@@ -439,6 +445,7 @@ let all =
   ; hs = false
   ; coder = false
   ; alt = false
+  ; ifol = false
   ; shadow = false
   ; odr = false
   ; tick = 8
@@ -520,6 +527,7 @@ let m_efall = 9
 let m_es = 10
 let m_rsy = 11
 let m_hs = 12
+let m_ifol = 3 (* feature ifol: the idle level follows net 3 *)
 let m_altr = 13 (* feature alt: an alt item behind a non-alt one switches only on a 1 read (CAN FD's BRS) *)
 let m_stamp = 14
 let m_lanes = 15
@@ -709,6 +717,7 @@ struct
     | 11 -> ft.rsy
     | 12 -> ft.hs
     | 13 -> ft.alt
+    | 3 -> ft.ifol && has_follow p
     | 14 -> ft.stamp
     | 15 -> ft.lanes
     | _ -> false
@@ -1010,7 +1019,9 @@ struct
     let b_alt = if ft.alt then gr ~en:item_ok (bit i.f f_alt) else gnd in
     let altr = mb m_altr in
     let rbit = mux2 (cx &: ~:k_txs) cxo.bit rx in
-    let sel_new = b_alt &: (~:altr |: (cv &: k_alt) |: (cv &: erd &: rbit)) in
+    (* k_as: the current item's select (Port_spec.pair's palt) *)
+    let k_as = if ft.alt then gr ~en:take_buf b_alt else gnd in
+    let sel_new = b_alt &: (~:altr |: (cv &: mux2 k_as k_alt (erd &: rbit))) in
     k_alt <== (if ft.alt then gr ~en:take_buf sel_new else gnd);
     let b_eff = if ft.alt then mux2 (mux2 take_buf sel_new k_alt) b2 b else b in
     (* es: an RX word starts at a selected edge after it is current. After
@@ -1136,10 +1147,13 @@ struct
     in
     let idle_now = stop_like |: (idle_end &: ~:sg) in
     let fnet = if has_follow p then net_at (of_int ~width:2 follow_net) else gnd in
+    (* ifol: off and not a segment, the level is net 3's (Port_spec's idle_l) *)
+    let ifol = if ft.ifol && has_follow p then mb m_ifol else gnd in
+    let idle_l = mux2 ifol fnet idle_lvl in
     let lvl_d =
       priority_select_with_default
-        ~default:(mux2 sfol (rep4 fnet) lvl)
-        [ { With_valid.valid = idle_now |: es_park; value = rep4 idle_lvl }
+        ~default:(mux2 sfol (rep4 fnet) (mux2 (ifol &: p_off &: ~:sg) (rep4 fnet) lvl))
+        [ { With_valid.valid = idle_now |: es_park; value = rep4 idle_l }
         ; { valid = seg_start; value = rep4 (mux2 k_fol fnet k_keep) }
         ; { valid = wbit; value = lvl_word }
         ]

@@ -138,6 +138,7 @@ struct
         bit (1 % 2) Tp.m_idle_lvl lor bit (1 % 2) Tp.m_idle_drv lor bit ((not ln) && 1 % 3) Tp.m_od lor bit ck Tp.m_ck
         lor bit (1 % 4) Tp.m_nsel lor (csel lsl Tp.m_csel) lor (edge lsl Tp.m_erise) lor bit es Tp.m_es lor bit rsy Tp.m_rsy
         lor bit hs Tp.m_hs lor bit st Tp.m_stamp lor bit ln Tp.m_lanes lor bit (ft.alt && 1 % 2) Tp.m_altr
+        lor bit (ft.ifol && Tp.has_follow P.p && 1 % 3) Tp.m_ifol
       in
       let mode = if ck || st then mode lor (if edge = 0 then 1 lsl Tp.m_erise else 0) else mode in
       let cw r v = (Tp.op_cfg, r, v) in
@@ -292,10 +293,10 @@ let () =
      packed, or random rows), raw words, hs *)
   go "coder" (module Run (struct let p = { Tp.default with feat = { Tp.default.feat with hs = true; coder = true; odr = true } } let hs = true let coder = true let lanes = false let ps = PS.rtl end));
   (* tport 7 at R5's features: + alt (x10 / x11 at random, altr in 1
-     config of 2, alt items half the time) and shadow (RX words with mon) *)
-  let r5f = { Tp.default.feat with hs = true; coder = true; odr = true; alt = true; shadow = true } in
+     config of 2, alt items half the time) and shadow (RX words with mon), ifol (mode bit 3 in 1 config of 3) *)
+  let r5f = { Tp.default.feat with hs = true; coder = true; odr = true; alt = true; shadow = true; ifol = true } in
   go "r5" (module Run (struct let p = { Tp.default with feat = r5f } let hs = true let coder = true let lanes = false let ps = PS.rtl end));
-  go "alt" (module Run (struct let p = { Tp.default with feat = { Tp.default.feat with alt = true; shadow = true } } let hs = false let coder = false let lanes = false let ps = PS.rtl end));
+  go "alt" (module Run (struct let p = { Tp.default with feat = { Tp.default.feat with alt = true; shadow = true; ifol = true } } let hs = false let coder = false let lanes = false let ps = PS.rtl end));
   (* the proofs' instance (hw/src/tport_props.ml: d = 4, w = 3, tick 2,
      the coder; Port_spec at its params): what a counterexample's scale sees *)
   go "props" (module Run (struct let p = Js_asic.Tport_props.p let hs = true let coder = true let lanes = false let ps = Js_asic.Tport_props.pp end));
@@ -306,6 +307,7 @@ let () =
     go "mutant v4" (module Run (struct let p = Tp.default let hs = false let coder = false let lanes = false let ps = PS.v4 end));
     (* tport 7's rules: the switch a read early; a shadow word that drives *)
     go "mutant early_switch" (module Run (struct let p = { Tp.default with feat = r5f } let hs = true let coder = true let lanes = false let ps = { PS.rtl with mutant = `Early_switch } end));
-    go "mutant shadow_drives" (module Run (struct let p = { Tp.default with feat = r5f } let hs = true let coder = true let lanes = false let ps = { PS.rtl with mutant = `Shadow_drives } end))
+    go "mutant shadow_drives" (module Run (struct let p = { Tp.default with feat = r5f } let hs = true let coder = true let lanes = false let ps = { PS.rtl with mutant = `Shadow_drives } end));
+    go "mutant ifol_late" (module Run (struct let p = { Tp.default with feat = r5f } let hs = true let coder = true let lanes = false let ps = { PS.rtl with mutant = `Ifol_late } end))
   end;
   if !bad > 0 then exit 1

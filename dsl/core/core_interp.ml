@@ -430,18 +430,37 @@ let coder_regs ~where (c : Core.coder) =
   let rsy = match c.resync with Some e -> want e; 1 lsl Tport.m_rsy | None -> 0 in
   let hs = if c.hunt then 1 lsl Tport.m_hs else 0 in
   let ln = if c.lanes <> [] then 1 lsl Tport.m_lanes else 0 in
+  (* an idle that follows (core.ml): net 3, the entry's L; driven *)
+  let ifol =
+    match c.follow with
+    | None -> 0
+    | Some f ->
+        if not (Core.net_ok f) then unsupported "%s: an idle that follows cond %d, not Plain (Core.net_ok)" where f.k;
+        if c.idle = Released then unsupported "%s: an idle that follows with idle Released (it drives: Low or High)" where;
+        if c.lanes <> [] then unsupported "%s: an idle that follows with lanes" where;
+        1 lsl Tport.m_ifol
+  in
   let eb = match !edges with Some e -> edge_bits e | None -> 0 in
   (* edges with read_from: from the read pin (net 1, nsel), as core_lower
      configures it: the port's own pin may be an output the chip does not
      sense *)
   let nsel = match (c.read_from, c.timing) with Some _, (Rate _ | Clock_out _) when es lor rsy <> 0 -> (1 lsl Tport.m_nsel) lor (1 lsl Tport.m_csel) | _ -> 0 in
-  let mode = level_bits lor od lor timing_mode lor es lor rsy lor hs lor ln lor eb lor nsel in
+  let mode = level_bits lor od lor timing_mode lor es lor rsy lor hs lor ln lor eb lor nsel lor ifol in
   let xcd = if is_nrz c.code then 0 else Linecoder.port_word c.code in
   let xr = match c.read_from with Some _ -> 1 lor (1 lsl 1) | None -> 0 in
   let xu = match c.until with Some _ -> 1 lor (2 lsl 1) | None -> 0 in
   let alt = match c.timing with Rate { alt = Some { a2; b2; _ }; _ } -> Some (a2, b2) | _ -> None in
   if alt <> None && c.lanes <> [] then unsupported "%s: a second rate pair with lanes" where;
   { mode; xr; xc; xu; xcd; phases; alt }
+
+(* the entry a port's net 3 is (a Seg Follow's, an idle's: one a port) *)
+let set_follow cx pt (f : Core.cond option) =
+  match f with
+  | None -> ()
+  | Some c ->
+      let e = find_entry cx c in
+      (match pt.follow with Some e' when e' != e -> unsupported "%s %s: two follow entries (tport has one net 3)" cx.name pt.pin.p_name | _ -> ());
+      pt.follow <- Some e
 
 let configure cx pt (c : Core.coder) ~ev =
   let ev x = I.to_int (ev x) in
@@ -459,6 +478,7 @@ let configure cx pt (c : Core.coder) ~ev =
   pt.bank <- bank;
   (match c.until with Some u when not (Core.net_ok u) -> unsupported "%s: until on cond %d, not Plain (Core.net_ok: a net is the entry's LUT output)" cx.name u.k | _ -> ());
   pt.coder <- Some c;
+  set_follow cx pt c.follow;
   set_st pt @@ { st with mode = bi 16 r.mode; xr = bi 3 r.xr; xc = bi 4 r.xc; xu = bi 3 r.xu; xcd = bi 11 r.xcd; a = (if a = 0 then I.zero 16 else w16 a); b = w16 b;
              a2 = (if a2 = 0 then I.zero 16 else w16 a2); b2 = w16 b2;
              cs = I.uresize st.cs pp.sb;
@@ -705,7 +725,9 @@ let create ?jitter ?(take_lag = fun (_ : Ir.instance) -> None) ~(lookup : Ir.ins
             | None -> ()
             | Some pt ->
                 let lb = match c.idle with Low -> 1 lsl Tport.m_idle_drv | High -> (1 lsl Tport.m_idle_drv) lor (1 lsl Tport.m_idle_lvl) | Released -> 0 in
-                let mode = lb lor if c.od then 1 lsl Tport.m_od else 0 in
+                let mode = lb lor (if c.od then 1 lsl Tport.m_od else 0) lor if c.follow <> None then 1 lsl Tport.m_ifol else 0 in
+                (* an idle that follows: its entry is net 3 from load *)
+                (match c.follow with Some f -> pt.follow <- List.find_opt (fun e -> e.cond.k = f.k) entries | None -> ());
                 set_st pt @@ { pt.st with mode = bi 16 mode; glvl = b1 (c.idle = High); glane = I.repeat (b1 (c.idle = High)) 3; gdrv = b1 (c.idle <> Released) };
                 (* a clock out's register is load time too (the image's boot
                    sets x1): its clock pin rests at cpol from load *)

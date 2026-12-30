@@ -187,14 +187,14 @@ let need_shadow = 16
 let needs_of (m, x) =
   let module T = Js_asic.Tport in
   List.filter_map (fun (bit, n) -> if m land (1 lsl bit) <> 0 then Some n else None)
-    [ (T.m_od, "od"); (3 (* tport 4's Manchester mode, retired: no port has it *), "manch"); (T.m_ck, "ck"); (T.m_es, "es"); (T.m_rsy, "rsy"); (T.m_hs, "hs"); (T.m_lanes, "lanes"); (T.m_altr, "alt") ]
+    [ (T.m_od, "od"); (T.m_ifol, "ifol"); (T.m_ck, "ck"); (T.m_es, "es"); (T.m_rsy, "rsy"); (T.m_hs, "hs"); (T.m_lanes, "lanes"); (T.m_altr, "alt") ]
   @ List.filter_map (fun (k, n) -> if List.mem k x then Some n else None)
       [ (T.x_rnet, "rnet"); (T.x_ck, "co"); (T.x_tick, "tick"); (T.x_coder, "coder"); (T.x_a2, "alt"); (T.x_b2, "alt"); (need_shadow, "shadow") ]
   |> List.sort_uniq compare
 
 let has (f : Js_asic.Tport.features) = function
   | "od" -> f.od | "manch" -> false | "ck" -> f.ck | "es" -> f.es | "rsy" -> f.rsy | "hs" -> f.hs | "lanes" -> f.lanes
-  | "rnet" -> f.rnet | "co" -> f.co | "tick" -> f.tick > 0 | "coder" -> f.coder | "alt" -> f.alt | "shadow" -> f.shadow | _ -> true
+  | "rnet" -> f.rnet | "co" -> f.co | "tick" -> f.tick > 0 | "coder" -> f.coder | "alt" -> f.alt | "shadow" -> f.shadow | "ifol" -> f.ifol && f.mon | _ -> true
 
 (* [uses]: pin -> the features its configuration uses. A matching of
    pins to ports (augmenting paths): pin 0 takes port 0 (the lead, whose

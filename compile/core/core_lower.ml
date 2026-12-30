@@ -478,8 +478,26 @@ let code_regs e (pn : pin) (c : coder) =
    out for a pin whose every Config has its load-time Config's (idle, od)
    and that has no Seg (a Seg's level holds after it): such a pin is
    always at that idle level between items already. *)
+(* a follow's entry (a Seg Follow's, a coder's idle follow): chip net 3
+   is entry k's LUT output (bchip.ml), so the cond must be Plain
+   (Core.net_ok) and its entry chip entry 3 (Lay.follow: the image numbers
+   it so; net_entry marks it low). One entry per process: tport has one
+   follow net *)
+let follow_entry e (pn : pin) (c : cond) =
+  if not (Core.net_ok c) then unsup "Follow on %s: cond %d is not Plain (Core.net_ok: the chip's net is the entry's LUT output)" pn.p_name c.k;
+  let j = cond_entry e c in
+  ignore (net_entry e j);
+  match e.follow with Some j' when j' <> j -> unsup "Follow of two conds (cond %d and another): the chip has one follow net (3)" c.k | _ -> e.follow <- Some j
+
 let config e (pn : pin) (c : coder) =
   let k = port e pn in
+  (* an idle that follows (core.ml; tport ifol, mode bit 3): driven, net 3 *)
+  (match c.follow with
+  | Some f ->
+      if c.idle = Released then unsup "an idle that follows on %s with idle Released (Low or High: it drives)" pn.p_name;
+      if c.lanes <> [] then unsup "an idle that follows with lanes on %s" pn.p_name;
+      follow_entry e pn f
+  | None -> ());
   let is_load = e.at_load && List.assoc_opt pn.p_id e.load = Some c in
   Hashtbl.replace e.coders pn.p_id c;
   (* lanes: tport's lead port (port 0, uio 0) with its lanes uio 1..3
@@ -503,7 +521,7 @@ let config e (pn : pin) (c : coder) =
     | Rate _ | Clock_out _ -> 0
   in
   let mode =
-    idle lor bit Tp.m_od c.od lor cm lor tm lor bit Tp.m_altr (match c.timing with Rate { alt = Some { on_one; _ }; _ } -> on_one | _ -> false) lor bit Tp.m_es (c.start_on <> None) lor bit Tp.m_rsy (c.resync <> None) lor bit Tp.m_hs c.hunt lor bit Tp.m_lanes (c.lanes <> [])
+    idle lor bit Tp.m_od c.od lor cm lor tm lor bit Tp.m_ifol (c.follow <> None) lor bit Tp.m_altr (match c.timing with Rate { alt = Some { on_one; _ }; _ } -> on_one | _ -> false) lor bit Tp.m_es (c.start_on <> None) lor bit Tp.m_rsy (c.resync <> None) lor bit Tp.m_hs c.hunt lor bit Tp.m_lanes (c.lanes <> [])
     lor (if c.start_on <> None || c.resync <> None then edges else 0)
     (* edges (start_on, resync) with read_from: from the read pin too (nsel,
        csel its net); the port's own pin may be an output the chip does
@@ -543,7 +561,7 @@ let config e (pn : pin) (c : coder) =
     (* the idle before cycle 0: the port's first mode's idle bits; a clock out's
        register, unless an open-drain clock resting low (released at reset) *)
     let od_low (x, v) = x = Tp.x_ck && v land 8 <> 0 && v land 2 = 0 in
-    e.boot <- e.boot @ [ (k, (mode land (bit Tp.m_idle_lvl true lor bit Tp.m_idle_drv true lor bit Tp.m_od true), List.filter (fun ((x, _) as xv) -> x = Tp.x_ck && not (od_low xv)) ext)) ]
+    e.boot <- e.boot @ [ (k, (mode land (bit Tp.m_idle_lvl true lor bit Tp.m_idle_drv true lor bit Tp.m_od true lor bit Tp.m_ifol true), List.filter (fun ((x, _) as xv) -> x = Tp.x_ck && not (od_low xv)) ext)) ]
   end;
   let m = Mcfg (k, tinfo_of e k pn c) in
   let pcfgi ?(m = Mnone) reg sub v =
@@ -650,13 +668,7 @@ let put e (pn : pin) (it : item) (at : reg option) =
          numbers it so; net_entry marks it low). One entry per process:
          tport has one follow net *)
       let follow = match level with `Follow c -> Some c | _ -> None in
-      Option.iter
-        (fun (c : cond) ->
-          if not (Core.net_ok c) then unsup "Seg Follow on %s: cond %d is not Plain (Core.net_ok: the chip's net is the entry's LUT output)" pn.p_name c.k;
-          let j = cond_entry e c in
-          ignore (net_entry e j);
-          match e.follow with Some j' when j' <> j -> unsup "Seg Follow of two conds (cond %d and another): the chip has one follow net (3)" c.k | _ -> e.follow <- Some j)
-        follow;
+      Option.iter (follow_entry e pn) follow;
       (* DRV 3: released, the level high (aux bit 0: barrel's seg_f), a coded line's Released (below) *)
       let rel_high = e.coder_pkg && match coder_of e pn with Some c -> not (is_nrz c.code) | None -> false in
       (* a coded line's Released is High (core.ml; Core_interp's rule too):

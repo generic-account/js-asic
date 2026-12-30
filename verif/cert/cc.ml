@@ -1756,6 +1756,9 @@ module Dsym = struct
        PCFGs went: an armed On races it) *)
     let cend = match (pt.last, idle_from pt) with None, _ -> px.c | Some _, Some i -> later px.c i | Some _, None -> unsup "a Config while %s repeats" p.p_name in
     let cr = CI.coder_regs ~where:p.p_name c in
+    (* tport 7's second pair: cc's port timeline has one bit time (the
+       switch at a last read is not modelled) *)
+    if cr.alt <> None then unsup "a second rate pair on %s (cc times one pair)" p.p_name;
     let ua, ub = match cr.phases with `Rate (a, b) -> (ev a, ev b) | `K (a, b) -> (S.of_int ~width:16 (a land 0xFFFF), S.of_int ~width:16 (b land 0xFFFF)) in
     (* a run-time phase inside the semantics (core.ml: exact up to 4095
        cycles, or a multiple of 16; others are refused, not rounded; b at
@@ -1802,6 +1805,7 @@ module Dsym = struct
        once the ISA's OUT went: an armed On races it) *)
     let cend = match ready px pt with Some r -> later px.c r | None -> px.c in
     let lanes = cfg.coder.lanes <> [] in
+    (match item with Word { drive = false; check = `Mon; _ } -> unsup "a shadow word on %s (cc has no expected-level check)" p.p_name | _ -> ());
     let f, wd, len =
       match item with
       | Word { v; n; _ } ->
