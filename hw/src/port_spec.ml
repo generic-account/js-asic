@@ -580,12 +580,14 @@ module Make (C : Hardcaml.Comb.S) = struct
   (* the barrel's AT (barrel.ml W, the @T guard H3) for an item exact at
      [t] (its first level on the pad at t), written in cycle [now]: the
      delay segment (f, wd), holding the pin's level [lvl] and drive [drv];
-     marked late unless 5 <= t - now <= 4098 on an idle port. [t] and
-     [now] are 16-bit. The item itself is the next command (by t - 3). *)
+     marked late unless Pkg.at_min <= t - now <= Pkg.at_max (5..4098) on
+     an idle port. [t] and [now] are 16-bit. The item itself is the next
+     command (by t - 3). *)
   let at_seg ~t ~now ~busy ~lvl ~drv =
-    let delay = t -: now -:. 3 in
-    let d_past = msb delay |: (select delay 15 1 ==:. 0) in
-    let d_far = ~:(msb delay) &: (select delay 14 12 <>:. 0) in
+    let st = Chip_pkg.Pkg.port_start in
+    let delay = t -: now -:. st in
+    let d_past = msb delay |: (delay <:. Chip_pkg.Pkg.at_min - st) in
+    let d_far = ~:(msb delay) &: (delay >:. Chip_pkg.Pkg.at_max - st) in
     let late = d_past |: d_far |: busy in
     let delay = mux2 d_past (of_int ~width:16 1) (mux2 d_far (of_int ~width:16 4095) delay) in
     let fb k = of_int ~width:Tport.f_width (1 lsl k) in

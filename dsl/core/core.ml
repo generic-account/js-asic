@@ -79,7 +79,8 @@
    Rules settled by the prototype (r5-interp, r5-lower):
    - an item's start is its first level on the pad: from idle the window
      is [now + 3, +inf) (E_change at now + 2, Port_spec); [At t] puts it
-     there exactly, and needs t - now in 5..4098 (else flag late);
+     there exactly, and needs t - now in Window.at (5..4098; else flag
+     late);
    - a pin is at its line's idle level from load: the first Config of a
      pin, before any blocking statement of the entry block, is the
      image's (load time: [Load], below), and every Config puts the pin
@@ -90,9 +91,12 @@
      register holds its form (msb: top-aligned; lsb: reflected low);
    - a port has one edge selection: [start_on], [resync] and [Edges]
      must agree; Clock_in samples one edge;
-   - a Rate phase or Seg length is exact up to 4095 cycles, or a
-     multiple of 16 up to 65520, or of 256 up to 1048320 (the port's
-     tick); others are refused, not rounded;
+   - a Rate phase is exact up to 4095 cycles, or a multiple of 16 up
+     to 65520, or of 256 up to 1048320 (the port's tick); others are
+     refused, not rounded. A Seg length is exact up to 65535 (the
+     compiler chains segments of at most 4095); a run-time one is
+     bounded by its range (its registers' widths, its constants), which
+     must lie within 0..4095;
    - a coder starts each item from idle with its line's idle level
      (coder.idle; Released is High, the pull-up), as tport 4 does;
    - blocks fall through to the next; in one cycle a Wait's event wins
@@ -233,8 +237,17 @@ let version = 1
 (* ==== Window: the target's timing freedom (the one definition) ==== *)
 module Window = struct
   (* where an item put at [now] on an idle port may start (its first level on the pad) *)
-  let start_lat = 3 (* the first level on the pad *)
+  let start_lat = Chip_pkg.Pkg.port_start (* 3: the first level on the pad *)
   let start ~now = (now + start_lat, max_int)
+
+  (* the T a [Put ... (Some t)] may name: exact there if t - now is in
+     this window (Pkg.at_min..at_max, 5..4098; else the port's flag late).
+     The reference's now is the Put's; the target's is its AT's write (W),
+     later by the code between its TIME and its AT: the schedule check
+     (core_time.ml) holds that code to this same window from the TIME's
+     own cycle, so a margin the chip cannot meet at the slots it has is a
+     refusal, not a late item *)
+  let at ~now = (now + Chip_pkg.Pkg.at_min, now + Chip_pkg.Pkg.at_max)
 
   (* a paused clock's next item, the one before ended at [fin] *)
   let paused ~fin ~stretch = (fin, match stretch with None -> max_int | Some m -> fin + m)

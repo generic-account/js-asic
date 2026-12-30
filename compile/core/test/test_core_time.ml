@@ -1,0 +1,117 @@
+(* Regressions of the core compiler's schedule check (core_time.ml) and
+   lowering (core_lower.ml), W5b. Each process is lowered on a plain
+   placement (pin k on port 8 + k) and checked; the expected slots are
+   the exact rule's (hw/pkg/pkg.ml figures). *)
+open Jscore
+open Core
+open Lib
+module CL = Jscore_compile.Core_lower
+module CT = Jscore_compile.Core_time
+
+let place (pr : process) : CL.place =
+  { port = (fun p -> 8 + Option.get (List.find_index (fun ((q : pin), _) -> q.p_id = p.p_id) pr.pins));
+    reg_id = (fun _ -> None); chan_id = (fun _ -> None); min_period = (fun _ -> None) }
+
+let lower pr = CL.lower (place pr) pr
+let slots pr = fst (CT.slots (lower pr))
+let fails = ref 0
+
+let expect name got want =
+  let s = function Some k -> string_of_int k | None -> ">8" in
+  if got = want then Printf.printf "ok   %s: slots %s\n" name (s got)
+  else (incr fails; Printf.printf "FAIL %s: slots %s, want %s\n" name (s got) (s want))
+
+let seg p l n = Put (p, Seg { level = l; len = n }, None)
+let line () = coder ~idle:Low (rate (K 1) (K 1))
+
+(* 3: an At from a Stamp m cycles ahead. At 1 slot (a slot every 8
+   cycles; the Config's 3 PCFGs first): TIME issues at 24 (its X reads
+   26: T = 26 + m), ADD 32, SETT 40, AT 48 (a control op holds 3: its W 51,
+   T - W >= Pkg.at_min = 5 needs m >= 30), LDI 56, OUT 64 (written in W 67
+   by T - Pkg.port_start: m >= 44). Before W7d the AT was not checked at
+   all (SETT forgot T: the RTL flagged late); W7d's rule was 5 cycles from
+   the OUT's arrival at the port (m >= 49 at 1 slot) *)
+let at_from_stamp m () =
+  let o = pin "o" in
+  proc "at_stamp" [ (o, `Out) ] (fun () ->
+      let t = var "t" 16 in
+      [ { tr_name = "go"; blocks = [ { name = "go"; body = [ Config (o, line ()); Stamp t; Set (t, Op (Add, R t, K m)); Put (o, Seg { level = `High; len = K 10 }, Some t); seg o `Low (K 0); End None ] } ] } ])
+
+(* 1: a run-time Seg length: the old check took it as 1 cycle. Port a
+   sends a 16-bit word (320 cycles) the next one continues; port b's
+   segment of x cycles (1..4095) and two of 20: the third Put waits
+   for the first to end, at any cycle up to 4096. Ending just before a's
+   word does, the reference continues it and the chip, a few ops behind,
+   underruns: refused at every slot count *)
+let runtime_seg ?(lo = 1) () =
+  let a = pin "a" and b = pin "b" in
+  proc "rt_seg" [ (a, `Out); (b, `Out) ] (fun () ->
+      let x = param "x" 12 in
+      [ { tr_name = "go";
+          blocks =
+            [ { name = "go";
+                body =
+                  [ Config (a, coder ~idle:High (rate (K 10) (K 10))); Config (b, line ()); Put (a, tx_word (K 0x5555) 16, None);
+                    seg b `High (Op (Or, R x, K lo)); seg b `Low (K 20); seg b `High (K 20); Put (a, tx_word ~last:true (K 0) 16, None); End None ] } ] } ])
+
+(* the same with no stream on a: nothing the wait can be late for; a
+   length of at least 256 (Or 256: 256..4095), so the short segment after
+   it is queued in time (a run-time length of 1 is not: the chip cannot
+   queue an item behind a 1-cycle segment it has just started) *)
+let runtime_seg_alone () =
+  let b = pin "b" in
+  proc "rt_seg1" [ (b, `Out) ] (fun () ->
+      let x = param "x" 12 in
+      [ { tr_name = "go"; blocks = [ { name = "go"; body = [ Config (b, line ()); seg b `High (Op (Or, R x, K 256)); seg b `Low (K 20); seg b `High (K 20); seg b `Low (K 0); End None ] } ] } ])
+
+(* 1: a run-time length past the port's 12-bit count is refused *)
+let runtime_seg_wide () =
+  let b = pin "b" in
+  proc "rt_seg16" [ (b, `Out) ] (fun () ->
+      let x = param "x" 16 in
+      [ { tr_name = "go"; blocks = [ { name = "go"; body = [ Config (b, line ()); seg b `High (R x); End None ] } ] } ])
+
+(* 4: a Seg past 4095 cycles: a chain of 3 segments *)
+let long_seg () =
+  let b = pin "b" in
+  proc "long_seg" [ (b, `Out) ] (fun () -> [ { tr_name = "go"; blocks = [ { name = "go"; body = [ Config (b, line ()); seg b `High (K 10000); seg b `Low (K 0); End None ] } ] } ])
+
+(* 5: an expression needing 3 temps: a spill *)
+let three_temps () =
+  let b = pin "b" in
+  proc "temps" [ (b, `Out) ] (fun () ->
+      let a = var "a" 16 and c = var "c" 16 and d = var "d" 16 and e = var "e" 16 and y = var "y" 16 in
+      [ { tr_name = "go";
+          blocks =
+            [ { name = "go";
+                body =
+                  [ Config (b, line ()); Set (a, K 1); Set (c, K 2); Set (d, K 3); Set (e, K 4);
+                    Set (y, Op (Add, Op (Xor, Op (Add, R a, R c), Op (Add, R d, R e)), Op (Xor, Op (Sub, R a, R c), Op (Sub, R d, R e))));
+                    seg b `High (Ext (R y, 0, 8)); End None ] } ] } ])
+
+let () =
+  if Sys.getenv_opt "DBG" <> None then
+    List.iter (fun pr -> let pg = lower pr in Array.iteri (fun i o -> Printf.printf "  %2d %s\n" i (Js_asic.Bisa.show o)) pg.ops; let _, r = CT.slots pg in print_endline r.why) [ at_from_stamp 44 (); runtime_seg_alone () ]
+
+let count f (pg : CL.program) = Array.fold_left (fun n o -> if f o then n + 1 else n) 0 pg.ops
+
+let () =
+  expect "at: stamp + 5" (slots (at_from_stamp 5 ())) None;
+  expect "at: stamp + 43 (1 slot needs 44)" (slots (at_from_stamp 43 ())) (Some 2);
+  expect "at: stamp + 44" (slots (at_from_stamp 44 ())) (Some 1);
+  expect "run-time seg vs a stream" (slots (runtime_seg ())) None;
+  Printf.printf "     (%s)\n" (snd (CT.slots (lower (runtime_seg ())))).why;
+  (* the old rule (the length as its low end, 1 cycle): 1 slot *)
+  expect "the same, x at least 1000 (Or 1000: 1000..4095, past a's word)" (slots (runtime_seg ~lo:1000 ())) (Some 1);
+  expect "run-time seg alone" (slots (runtime_seg_alone ())) (Some 1);
+  (match lower (runtime_seg_wide ()) with
+  | exception CL.Unsupported m -> Printf.printf "ok   run-time seg of 16 bits refused: %s\n" m
+  | _ -> incr fails; print_endline "FAIL run-time seg of 16 bits lowered");
+  (let pg = lower (long_seg ()) in
+   let n = count (function Js_asic.Bisa.Out { f; _ } -> f.seg | _ -> false) pg in
+   if n = 3 then Printf.printf "ok   seg 10000: a chain of %d\n" n else (incr fails; Printf.printf "FAIL seg 10000: %d segments\n" n);
+   expect "seg 10000" (fst (CT.slots pg)) (Some 1));
+  (let pg = lower (three_temps ()) in
+   let st = count (function Js_asic.Bisa.St _ -> true | _ -> false) pg in
+   if st >= 1 then Printf.printf "ok   3 temps: lowered with a spill (%d ST)\n" st else (incr fails; print_endline "FAIL 3 temps: no spill"));
+  if !fails > 0 then (Printf.printf "%d failed\n" !fails; exit 1)
