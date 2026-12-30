@@ -41,7 +41,7 @@ let dp_slave () =
       let w = var "w" 11 and sd = var "sd" 8 and i = var "i" 9 and need = var "need" 9 and j = var "j" 9 and bad = var "bad" 1 in
       let da = var "da" 8 and sa = var "sa" 8 and fc = var "fc" 8 and sum = var "sum" 8 and le = var "le" 8 and kind = var "kind" 4 in
       let oda = var "oda" 8 and osa = var "osa" 8 and ofc = var "ofc" 8 and rlen = var "rlen" 8 and rsum = var "rsum" 8 and n = var "n" 8 and b = var "b" 8 in
-      let ts = var "ts" 16 and t = var "t" 16 and now_ = var "now" 16 in
+      let ts = var "ts" 16 and t = var "t" 16 and now_ = var "now" 16 and lead = var "lead" 12 in
       let tsyn = entry (Spin rx) ~mode:(Held (165 - 1)) (fun a _ _ _ -> a) in
       let c k = Idx (buf, K k) in
       let report e = [ Push (events, Op (Or, Op (Shl, R fc, K 8), R sa)); Push (events, Op (Or, K (e lsl 4), R kind)) ] in
@@ -53,14 +53,16 @@ let dp_slave () =
       let ours = Op (Or, Op (Eq, Op (And, R da, K 0x7F), R address), Op (Eq, Op (And, R da, K 0x7F), K 0x7F)) in
       (* the answer's first character exactly TSDR after the request (or as soon as the port can) *)
       let start_answer first =
-        [ Set (t, Op (Add, R ts, R tsdr)); Stamp now_;
-          If (Op (Ne, Op (And, Op (Sub, Op (Sub, R t, R now_), K 40), K 0x8000), K 0), [ Set (t, Op (Add, R now_, K 40)) ], []);
+        [ Stamp now_; Set (t, Op (Sub, Op (Add, R ts, R tsdr), R now_));
+          If (Op (Ne, Op (And, Op (Sub, R t, K 40), K 0x8000), K 0), [ Set (t, K 40) ], []);
+          (* the lead as a 12-bit register (tsdr <= 4000): T = a stamp plus a bounded register *)
+          Set (lead, R t); Set (t, Op (Add, R now_, R lead));
           Put (de, Seg { level = `High; len = K 0 }, Some t); Set (t, Op (Add, R t, K 1)); Put (tx, tx_word (charw first) 11, Some t) ]
       in
       let end_answer = [ Wait ([ (Taken tx, None) ], None); delay (char_len - 2); Put (de, Seg { level = `Low; len = K 0 }, None); Goto "Sync" ] in
       [ { tr_name = "serve";
           blocks =
-            [ { name = "go"; body = [ Config (tx, line ()); Config (de, coder ~idle:Low (rate (K 2) (K 3))); Config (rx, line ~start_on:Fall ()) ] };
+            [ { name = "go"; body = require ~hi:4000 tsdr 0 @ [ Config (tx, line ()); Config (de, coder ~idle:Low (rate (K 2) (K 3))); Config (rx, line ~start_on:Fall ()) ] };
               { name = "Sync"; body = [ Abort (`Port rx); Wait ([ (Level tsyn, None) ], None); Set (bad, K 0); Set (fc, K 0); Set (sa, K 0); Put (rx, rx_word ~rep:true 11, None) ] };
               { name = "Request";
                 body =

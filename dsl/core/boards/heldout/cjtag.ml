@@ -28,7 +28,7 @@ let cjtag_dts () =
       let tdi_bytes = chan ~to_host:false ~depth:64 "tdi_bytes" and tdo_bytes = chan ~to_host:true ~depth:64 "tdo_bytes" in
       let left = var "left" 16 and out_byte = var "out_byte" 8 and in_byte = var "in_byte" 8 and nb = var "nb" 4 and edges = var "edges" 4 and tdo = var "tdo" 1 and t = var "t" 16 and w = var "w" 16 in
       let line idle = Lib_clocked.line ~idle ~data_idle:Released ~msb:false ~stretch:None ~sample:Rise ~t_low:(R half_period) ~t_high:(R half_period) tckc in
-      let setup = require ~lo:3 half_period 0 @ [ Config (tmsc, line false) ] in
+      let setup = require ~lo:3 ~hi:2000 half_period 0 @ [ Config (tmsc, line false) ] in
       (* the end of the word read last: its high phase (Lib_clocked.wait_change) *)
       let ended = Lib_clocked.wait_change ~t ~b:(R half_period) in
       (* one OScan1 packet: nTDI, TMS driven, TDO read *)
