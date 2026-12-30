@@ -326,7 +326,9 @@ let spi_target ?(tag = "") ?(reads_only = false) ?(rel = 12) ~hmin ~csetup ~setu
     let since_rise = reg_fb s ~width:8 ~f:(fun x -> mux2 m.cs_fall (zero 8) (mux2 (m.cs_rise |: (x <>:. 0 &: (x <>:. 255))) (x +:. 1) x)) in
     assert_ ctx (Printf.sprintf "spi_miso_released_%d_after_cs" rel) ~:(m.cs_n &: (since_rise >=:. rel) &: oe);
     List.iter [ "sck", m.pad_sck; "mosi", m.pad_mosi; "csn", m.pad_cs_n; "oe", oe; "miso", miso; "rise", m.rise; "pop", pop; "push", push; "din", a.din ] ~f:(fun (n, x) -> ignore (x -- ("dbg_" ^ n) : Signal.t));
-    List.iter [ 0; 15; 16 ] ~f:(fun pt -> assert_ ctx (Printf.sprintf "spi_port%d_no_fault" pt) ~:(fault_flags c img pt));
+    (* the pins that are ports (R5: a pin clocked by a clock net alone, SCK, has none) *)
+    let is_port pin = List.is_empty img.pinmux || List.exists img.pinmux ~f:(fun (_, q) -> q = pin) in
+    List.iter (List.filter [ 0; 15; 16 ] ~f:is_port) ~f:(fun pt -> assert_ ctx (Printf.sprintf "spi_port%d_no_fault" pt) ~:(fault_flags c img pt));
     assert_ ctx "spi_thread_running" (bit (c.probe "running") (thread_of img inst).tid);
     cover ctx "spi_write_word" (np ==:. 2);
     cover ctx "spi_read_2_bytes" (rd_bit &: first_tr &: (k ==:. 1) &: (pos ==:. 7));
