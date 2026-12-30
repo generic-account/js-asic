@@ -78,9 +78,22 @@
    within 2^15 ahead exactly, a T past at once); a SETT's T the cycle
    within 2^15 of the SETT, from a TIME or an earlier T.
 
-   Not yet (UNSUPPORTED, never PROVED): Clock_in read timing, multi-event
-   Waits, arbitrated words (arb), soft flags (SFLG), LDX, CALL, lanes, a
-   schedule corec gives no slot count for. *)
+   W6c: CALL / RET (Bisa_step's, LR constant at a cut: a mode per call
+   site); Put At (Window.at: T the core's cycle, T - W in at_min..at_max,
+   the item's first level exactly at T); a port's flags (under, over, mis,
+   lost: the Flag event, sticky until Abort; kept only where the image
+   waits on it) and arb (lost: the word goes on as a repeating read, the
+   queued item dropped, Port_spec's after_loss); Waits on two events (the
+   first listed that holds wins); Clock_in reads at the clock's edges (at
+   least Registry's min_period apart; a queued word reads the next edge
+   after the word before, the obligation); a long Within's chunks
+   summarized (one path past them, not one per chunk); an LDX from a
+   constant table a named word, a page table's per index.
+
+   Not yet (UNSUPPORTED, never PROVED): soft flags (SFLG: no window for
+   the flag's cycle), an item queued behind a repeating (or lost) word,
+   Waits on three or more events, lanes, a schedule corec gives no slot
+   count for. *)
 module S = Jsverif.Smt
 module SC = Jsverif.Smt_comb
 module B = Js_asic.Bisa
@@ -519,11 +532,11 @@ let under_from pt =
   let co = match pt.ccfg with Some { coder = { timing = Clock_out _; _ }; _ } -> true | _ -> false in
   match pt.last with Some { fin = Some f; last = false; _ } when not co -> Some f | _ -> None
 
-(* a port's flags matter where the image waits on its event (a WAIT's or
-   an ON's source; no cond entry has one): else none are kept *)
+(* a port's flags matter where the image reads its event (a WAIT's, an
+   ON's or an EVT's source; no cond entry has one): else none are kept *)
 let flag_obs px pt =
   let e = B.src_port pt.k 2 in
-  Array.exists (function B.Wait { src0; src1; _ } -> src0 = e || src1 = e | B.On { src; _ } -> src = e | _ -> false) px.cert.ops
+  Array.exists (function B.Wait { src0; src1; _ } -> src0 = e || src1 = e | B.On { src; _ } | B.Evt { src; _ } -> src = e | _ -> false) px.cert.ops
 
 (* the cycles a flag of the port is set in: the ones made, the newest
    item's underrun to come, a deposit over a held result *)
@@ -1051,6 +1064,16 @@ let rec drain px =
           pt.deps <- [];
           pt.rep_next <- None;
           pt.taken <- None;
+          (* the core's Abort clears the flags; the port's STOP does not:
+             the PSTAT after it does (Tport: a CLR of the flags read),
+             its word a scratch register's (unknown after) *)
+          (if flag_obs px pt then
+             match px.cert.ops.(isa.pc) with
+             | B.Pstat { r; p = p' } as ps when p' = p ->
+                 let t = issue px ps in
+                 let _ = exec px ps ~t () in
+                 isa.st <- { isa.st with regs = List.mapi (fun j v -> if j = r then fresh "pstat" 16 else v) isa.st.regs }
+             | _ -> mismatch "op %d: no PSTAT after the PABORT of %s (its flags stay set)" isa.pc pt.pin.p_name);
           pt.fl <- [];
           isa.ops <- 0;
           go ()
