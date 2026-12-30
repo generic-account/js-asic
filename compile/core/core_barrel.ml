@@ -93,14 +93,14 @@ let compile_program ~lookup ~board (ir : Ir.program) (old : Jscompile.Barrel.ins
   let words, rows, packed, err =
     match bank prs with Ok (w, n, f) -> (w, n, Some f, None) | Error m -> ([], 0, None, Some ("bank: " ^ m))
   in
-  (* one driver a pin (Co.Wiring): the image is refused *)
+  (* one driver a pin, one port user a pin (Co.Wiring): the image is refused *)
+  let placed = List.map (fun ((ii : Ir.instance), pr) -> (ii.i_name, pr, fun (p : Co.pin) -> List.find_map (fun ((q : Ir.pin), ph) -> if q.pin_name = p.p_name then Some ph else None) ii.pins)) prs in
+  let phn = function Ir.Ui i -> Printf.sprintf "ui%d" i | Uo i -> Printf.sprintf "uo%d" i | Uio i -> Printf.sprintf "uio%d" i in
   let err =
-    match
-      Co.Wiring.shared_drive
-        (List.map (fun ((ii : Ir.instance), pr) -> (ii.i_name, pr, fun (p : Co.pin) -> List.find_map (fun ((q : Ir.pin), ph) -> if q.pin_name = p.p_name then Some ph else None) ii.pins)) prs)
-    with
-    | Some (ph, names) -> Some (Printf.sprintf "pin %s driven by %s (one driver a pin: tie two pins on the board)" (match ph with Ir.Ui i -> Printf.sprintf "ui%d" i | Uo i -> Printf.sprintf "uo%d" i | Uio i -> Printf.sprintf "uio%d" i) (String.concat " and " names))
-    | None -> err
+    match (Co.Wiring.shared_drive placed, Co.Wiring.shared_port placed) with
+    | Some (ph, names), _ -> Some (Printf.sprintf "pin %s driven by %s (one driver a pin: tie two pins on the board)" (phn ph) (String.concat " and " names))
+    | None, Some (ph, names) -> Some (Printf.sprintf "pin %s a port of %s (one port user a pin: a chip pin is one port; tie two pins on the board)" (phn ph) (String.concat " and " names))
+    | None, None -> err
   in
   let insts =
     List.map2

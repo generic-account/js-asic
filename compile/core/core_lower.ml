@@ -616,9 +616,11 @@ let rec wait e evs dl =
   | Some (Within d, l) when d > chunk ->
       let k = (d + chunk - 1) / chunk in
       let c = (d + k - 1) / k in
+      (* exact: the first chunk takes the remainder (k - 1 chunks of c after it; was k of c, up to k - 1 cycles long) *)
+      let c0 = d - ((k - 1) * c) in
       let top = gensym e "lw" and tl = gensym e "lwt" and again = gensym e "lwa" and go = gensym e "lwgo" in
       emit e (B.Ldi { rd = 1; imm = k });
-      emit e (B.Addt { b = I c; base = 1 });
+      emit e (B.Addt { b = I c0; base = 1 });
       label e top;
       wait1 e evs (Some (`Set, Some tl));
       jump e (fun t -> B.Jmp { target = t }) go;

@@ -161,6 +161,43 @@ let stamp_plus_param ~require () =
                   [ Config (o, line ()) ] @ (if require then [ If (Op (Ltu, R d, K 64), [ End (Some 1) ], []); If (Op (Geu, R d, K 30000), [ End (Some 1) ], []) ] else [])
                   @ [ Stamp t; Set (t, Op (Add, R t, R d)); Wait ([], Some (At_t t, None)); seg o `High (K 0); End None ] } ] } ])
 
+(* W5d (10): one port user a pin (Core.Wiring.shared_port): two
+   processes reading one chip pin through its port are refused; a reader
+   through a condition entry beside a port user is not *)
+let rx_user name =
+  let i = pin "i" in
+  proc name [ (i, `In) ] (fun () ->
+      let x = var "x" 8 in
+      [ { tr_name = "go"; blocks = [ { name = "go"; body = [ Config (i, coder ~idle:High (rate (K 4) (K 4))); Put (i, rx_word 8, None); Get (i, x, 8); End None ] } ] } ])
+
+let cond_user name =
+  let i = pin "i" in
+  proc name [ (i, `In) ] (fun () ->
+      let hi = is_high i in
+      [ { tr_name = "go"; blocks = [ { name = "go"; body = [ Wait ([ (Level hi, None) ], None); End None ] } ] } ])
+
+let wiring () =
+  let at _ = Some 0 in
+  (match Wiring.shared_port [ ("a", rx_user "a", at); ("b", rx_user "b", at) ] with
+  | Some (_, [ "a"; "b" ]) -> print_endline "ok   two port users of a pin refused"
+  | _ -> incr fails; print_endline "FAIL two port users of a pin not refused");
+  match Wiring.shared_port [ ("a", rx_user "a", at); ("b", cond_user "b", at) ] with
+  | None -> print_endline "ok   a port user and a cond reader of a pin taken"
+  | Some _ -> incr fails; print_endline "FAIL a cond reader counted as a port user"
+
+(* W5d (11): a chunked Within is exact: the first ADDT takes the
+   remainder, k - 1 chunks of c after it (was k of c: Within 846000 was
+   29 x 29173 = 846017) *)
+let within_chunks d =
+  let o = pin "o" in
+  let pr = proc "within" [ (o, `Out) ] (fun () -> [ { tr_name = "go"; blocks = [ { name = "go"; body = [ Config (o, line ()); Wait ([], Some (Within d, None)); seg o `High (K 0); End None ] } ] } ]) in
+  let pg = lower pr in
+  let first = ref 0 and rest = ref 0 and k = ref 0 in
+  Array.iter (function Js_asic.Bisa.Addt { b = I c; base = 1 } -> first := c | Js_asic.Bisa.Addt { b = I c; base = 0 } -> rest := c | Js_asic.Bisa.Ldi { rd = 1; imm } -> k := imm | _ -> ()) pg.ops;
+  let total = !first + ((!k - 1) * !rest) in
+  if total = d then Printf.printf "ok   Within %d: %d + %d x %d\n" d !first (!k - 1) !rest
+  else (incr fails; Printf.printf "FAIL Within %d chunked to %d\n" d total)
+
 let count f (pg : CL.program) = Array.fold_left (fun n o -> if f o then n + 1 else n) 0 pg.ops
 
 let () =
@@ -202,4 +239,7 @@ let () =
   expect "deadline at stamp + param (unbounded): refused" (slots (stamp_plus_param ~require:false ())) None;
   Printf.printf "     (%s)\n" (snd (CT.slots (lower (stamp_plus_param ~require:false ())))).why;
   expect "deadline at stamp + param (the program requires 64..29999: inside Window.at_t)" (slots (stamp_plus_param ~require:true ())) (Some 1);
+  wiring ();
+  within_chunks 846000;
+  within_chunks 60001;
   if !fails > 0 then (Printf.printf "%d failed\n" !fails; exit 1)

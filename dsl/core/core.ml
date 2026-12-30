@@ -355,14 +355,38 @@ end
 module Wiring = struct
   let drives = function `In -> false | `Out | `Od | `Io -> true
 
-  let shared_drive (placed : (string * process * (pin -> 'k option)) list) =
+  (* the first chip pin (key) that two instances' [uses] name, and those instances *)
+  let shared uses (placed : (string * process * (pin -> 'k option)) list) =
     let tbl = Hashtbl.create 16 in
     List.iter
       (fun (name, pr, at) ->
         List.iter
-          (fun (p, dir) ->
-            if drives dir then match at p with Some k -> Hashtbl.replace tbl k (name :: Option.value ~default:[] (Hashtbl.find_opt tbl k)) | None -> ())
-          pr.pins)
+          (fun p -> match at p with Some k -> (match Hashtbl.find_opt tbl k with Some l when List.mem name l -> () | l -> Hashtbl.replace tbl k (name :: Option.value ~default:[] l)) | None -> ())
+          (uses pr))
       placed;
     Hashtbl.fold (fun k names acc -> match (acc, names) with None, _ :: _ :: _ -> Some (k, List.rev names) | _ -> acc) tbl None
+
+  let shared_drive placed = shared (fun pr -> List.filter_map (fun (p, dir) -> if drives dir then Some p else None) pr.pins) placed
+
+  (* One port user a pin (W5d, from dali): a chip pin is one port, so at
+     most one instance may use it as a port (Config, Put, Get, Abort of
+     the port; a Clock_out's clock pin; a coder's lanes). Two such users
+     would share its items, results and aborts on the chip (dali's
+     controller and monitor on dali_rx). Readers through condition
+     entries ([Spin]), a coder's [read_from] and [Pin] are not port users:
+     several may read a pin. *)
+  let port_pins pr =
+    let acc = ref [] in
+    let add p = if not (List.memq p !acc) && not (List.exists (fun q -> q.p_id = p.p_id) !acc) then acc := p :: !acc in
+    let coder (c : coder) = List.iter add c.lanes; match c.timing with Clock_out { clock; _ } -> add clock | _ -> () in
+    let rec stmt = function
+      | Config (p, c) -> add p; coder c
+      | Put (p, _, _) | Get (p, _, _) | Abort (`Port p) -> add p
+      | If (_, a, b) -> List.iter stmt a; List.iter stmt b
+      | _ -> ()
+    in
+    List.iter (fun t -> List.iter (fun b -> List.iter stmt b.body) t.blocks) pr.transactions;
+    List.rev !acc
+
+  let shared_port placed = shared port_pins placed
 end
