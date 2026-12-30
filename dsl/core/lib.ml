@@ -150,6 +150,21 @@ let shadow_word ?(read = false) ?(last = false) ?(alt = false) v n = Word { v; n
 (* a word that neither drives nor reads: it keeps the grid (a later item queues behind it) *)
 let skip_word ?(last = false) n = Word { v = K 0; n = K n; drive = false; read = false; check = `No; rep = false; last; raw = false; alt = false }
 
+(* ---- tport 7: two rate pairs and shadow words (general; CAN FD's BRS
+   and TDC use them) ---- *)
+
+(* a rate-switching frame: an item at the coder's second pair (Rate's
+   alt); [switch_from k] puts the items from the k-th on there. The switch
+   is at the last read of the item before (core.ml) *)
+let at_alt it = match it with Word w -> Word { w with alt = true } | Seg _ -> it
+let switch_from k items = List.mapi (fun i it -> if i >= k then at_alt it else it) items
+
+(* an echo compare: the word another pin sends, expected on this port (a
+   shadow word: run as sent, undriven, each read compared: mis on a
+   difference; with [read] its reads are a result) *)
+let echo ?(read = false) it =
+  match it with Word w -> Word { w with drive = false; read; check = `Mon; rep = false } | Seg _ -> invalid_arg "Lib.echo: a segment"
+
 (* a process from its declarations (the refs above) and transactions *)
 let proc name pins f =
   reset ();

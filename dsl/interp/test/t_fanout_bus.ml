@@ -325,8 +325,8 @@ let lin () =
    then the stuff count field as can_fd.ml sends it (sc_gray, 0, and its
    even parity, unstuffed) and the CRC-21 (poly 0x102899, init 1 0..0)
    over the unstuffed bits, unstuffed. *)
-let canfd_wire ~id ~dlc ~data =
-  let pre = (false :: msb_bits 11 id) @ [ false; false; true; false; false; false ] @ msb_bits 4 dlc @ List.concat_map (msb_bits 8) data in
+let canfd_wire ?(brs = false) ~id ~dlc ~data () =
+  let pre = (false :: msb_bits 11 id) @ [ false; false; true; false; brs; false ] @ msb_bits 4 dlc @ List.concat_map (msb_bits 8) data in
   let rec stuff run last = function
     | [] -> []
     | b :: rest ->
@@ -378,7 +378,7 @@ let can_fd () =
   let bus = edges bn "bus" in
   let sof = fst (List.hd bus) in
   Printf.printf "  (SOF at %d)\n" sof;
-  let wire = canfd_wire ~id:0x123 ~dlc:2 ~data:[ 0xBE; 0xEF ] @ [ true ] in
+  let wire = canfd_wire ~id:0x123 ~dlc:2 ~data:[ 0xBE; 0xEF ] () @ [ true ] in
   let n = List.length wire in
   let _, _, want = List.fold_left (fun (i, prev, acc) b -> (i + 1, b, if b <> prev then (sof + (480 * i), b) :: acc else acc)) (0, true, []) wire in
   let ack = sof + (480 * n) in
@@ -418,7 +418,7 @@ let can_fd_arbitration () =
     [ ("A", ca); ("B", cb) ];
   let bus = edges bn "bus" in
   let sof = fst (List.hd bus) in
-  let wb = canfd_wire ~id:0x100 ~dlc:2 ~data:[ 0x12; 0x34 ] @ [ true ] in
+  let wb = canfd_wire ~id:0x100 ~dlc:2 ~data:[ 0x12; 0x34 ] () @ [ true ] in
   let ack = sof + (480 * List.length wb) in
   let after = List.filter (fun (c, _) -> c >= ack - 30) bus in
   (match after with
@@ -431,11 +431,109 @@ let can_fd_arbitration () =
       let late = sof2 - (ack + 480) - (11 * 480) in
       Printf.printf "  (A's SOF %d cycles after ACK-del + EOF 7 + intermission 3)\n" late;
       check "A's retry: SOF in the first bit after the intermission (11 recessive bits after the ACK slot)" (late >= 0 && late < 480);
-      let wa = canfd_wire ~id:0x123 ~dlc:1 ~data:[ 0x5A ] @ [ true ] in
+      let wa = canfd_wire ~id:0x123 ~dlc:1 ~data:[ 0x5A ] () @ [ true ] in
       let _, _, want = List.fold_left (fun (i, prev, acc) b -> (i + 1, b, if b <> prev then (sof2 + (480 * i), b) :: acc else acc)) (0, true, []) wa in
       let ack2 = sof2 + (480 * List.length wa) in
       check_eq "A's frame edges" show_edges (List.rev want) (List.filter (fun (c, _) -> c >= sof2 && c < ack2 - 30) bus)
   | _ -> check ("after B's frame: " ^ show_edges (take 4 after)) false)
+
+(* ---- CAN FD with the bit rate switch (BRS = 1; r5 W3d, tport 7) ----
+
+   The core-only board can_fd_brs_node (dsl/core/boards/can_fd.ml ~brs):
+   500 kbit/s nominal (120 cycles, sampled at 90), 2 Mbit/s data (30,
+   sampled at 22). ISO 11898-1 10.4.2.4 (and 11.3.1.2): the data phase is
+   from BRS's sample point to the CRC delimiter's; so BRS lasts 90 + 8
+   cycles, the data bits 30, the CRC delimiter 22 + 30. The old DSL has
+   no rate switch: the bench places the old can_fd board renamed (its
+   pins and host names), and runs only where the core is the reference
+   (Dut.core_ref). *)
+let brs_bench () =
+  let ren (p : Protodsl.Ir.program) = { p with instances = List.map (fun (ii : Protodsl.Ir.instance) -> { ii with process = { ii.process with p_name = "can_fd_brs_node" } }) p.instances } in
+  let a = ren (Proto.ir Can_fd.can_fd_board) and b = ren (Proto.ir Can_fd.can_fd_board) in
+  let bn = bench [ a; b ] [ ("bus", [ (0, uo 0); (0, ui 0); (1, uo 0); (1, ui 0) ]) ] in
+  (bn, chip bn 0, chip bn 1)
+
+let brs_head ~id ~dlc = canfd_head ~id ~dlc lor (1 lsl 5)
+
+(* the frame's bit starts from SOF (stuffed, BRS = 1, then the CRC
+   delimiter): nominal 120, BRS 98, data 30, the delimiter 52 *)
+let brs_times ~id ~dlc ~data =
+  let wire = canfd_wire ~brs:true ~id ~dlc ~data () @ [ true ] in
+  (* BRS: wire bit 16 of SOF ID(11) RRS IDE FDF res BRS, plus the stuff
+     bits before it (none can follow it: FDF 1 res 0) *)
+  let pre = (false :: msb_bits 11 id) @ [ false; false; true; false; true ] in
+  let rec nstuff run last = function
+    | [] -> 0
+    | b :: rest -> let run = if Some b = last then run + 1 else 1 in if run = 5 then 1 + nstuff 1 (Some (not b)) rest else nstuff run (Some b) rest
+  in
+  let ibrs = List.length pre - 1 + nstuff 0 None pre in
+  let n = List.length wire in
+  let dur i = if i < ibrs then 120 else if i = ibrs then 98 else if i < n - 1 then 30 else 52 in
+  let _, starts = List.fold_left (fun (t, acc) i -> (t + dur i, t :: acc)) (0, []) (List.init n Fun.id) in
+  (wire, List.rev starts, List.fold_left (fun t i -> t + dur i) 0 (List.init n Fun.id))
+
+let brs_edges ~sof (wire, starts, _) =
+  let _, want = List.fold_left2 (fun (prev, acc) b t -> (b, if b <> prev then (sof + t, b) :: acc else acc)) (true, []) wire starts in
+  List.rev want
+
+(* A sends id 0x123, DLC 2 (BE EF) with BRS to B: B delivers it (its head
+   with brs); every edge from SOF to the CRC delimiter is on A's switched
+   grid; B's ACK in the nominal slot after it *)
+let can_fd_brs () =
+  print_endline "can_fd_brs: node A sends id 0x123, DLC 2, BRS 1 (2 Mbit/s data) to node B";
+  if not Dut.core_ref then print_endline "  SKIP (a core-only board: the core is not the reference here)"
+  else begin
+    let bn, ca, cb = brs_bench () in
+    List.iter (fun x -> ignore (I.push ca n_fd "tx_data" (bits 8 x))) [ 0xBE; 0xEF ];
+    ignore (I.push ca n_fd "tx_heads" (B.of_int64 ~width:36 (Int64.of_int (brs_head ~id:0x123 ~dlc:2))));
+    I.start ca n_fd "node";
+    I.start cb n_fd "node";
+    run bn 60_000;
+    check_eq "B: rx_heads (1, head with brs)" show_hexes [ (1 lsl 36) lor brs_head ~id:0x123 ~dlc:2 ] (heads cb);
+    check_eq "B: rx_data" show_hexes [ 0xBE; 0xEF ] (drain cb n_fd "rx_data");
+    List.iter
+      (fun (nm, c, v) -> check_eq nm show_int 0 (int (I.read c n_fd v)))
+      [ ("A: pending", ca, "pending"); ("A: tx_errors", ca, "tx_errors"); ("B: rx_errors", cb, "rx_errors") ];
+    let bus = edges bn "bus" in
+    let sof = fst (List.hd bus) in
+    let ((_, _, len) as tm) = brs_times ~id:0x123 ~dlc:2 ~data:[ 0xBE; 0xEF ] in
+    let ack = sof + len in
+    Printf.printf "  (SOF at %d, the ACK slot at %d)\n" sof ack;
+    check_eq "frame edges, SOF to the CRC delimiter (the switched grid)" show_edges (brs_edges ~sof tm) (List.filter (fun (c, _) -> c < ack - 10) bus);
+    match List.filter (fun (c, _) -> c >= ack - 10) bus with
+    | [ (f, false); (r, true) ] -> check "ACK: B dominant within 8 cycles of A's slot, one nominal bit (+- 8)" (abs (f - ack) <= 8 && abs (r - f - 120) <= 8)
+    | l -> check ("ACK slot: " ^ show_edges l) false
+  end
+
+(* the error case: one data-phase bit of A's frame forced dominant (a
+   recessive bit of the first data byte): A's read-back sees it (mis), B's
+   frame is in error (CRC or stuff); both flag it, A retries, B delivers
+   the retry once, after the head 0 of the frame in error *)
+let can_fd_brs_error () =
+  print_endline "can_fd_brs_error: a data-phase bit of A's BRS frame corrupted";
+  if not Dut.core_ref then print_endline "  SKIP (a core-only board: the core is not the reference here)"
+  else begin
+    let bn, ca, cb = brs_bench () in
+    List.iter (fun x -> ignore (I.push ca n_fd "tx_data" (bits 8 x))) [ 0xBE; 0xEF ];
+    ignore (I.push ca n_fd "tx_heads" (B.of_int64 ~width:36 (Int64.of_int (brs_head ~id:0x123 ~dlc:2))));
+    I.start ca n_fd "node";
+    I.start cb n_fd "node";
+    run_until ~limit:20_000 bn (fun () -> edges bn "bus" <> []);
+    let sof = fst (List.hd (edges bn "bus")) in
+    let wire, starts, _ = brs_times ~id:0x123 ~dlc:2 ~data:[ 0xBE; 0xEF ] in
+    (* the first recessive bit after 3 data-phase bits past BRS *)
+    let ix = List.filteri (fun i _ -> i > 22) (List.combine wire starts) in
+    let t0 = match List.find_opt (fun (b, _) -> b) ix with Some (_, t) -> sof + t | None -> failwith "no recessive data bit" in
+    Printf.printf "  (SOF %d; bus forced low %d .. %d)\n" sof t0 (t0 + 30);
+    drive bn "bus" (fun t -> if t >= t0 && t < t0 + 30 then Some { I.value = false; enable = true } else None);
+    run bn 120_000;
+    let hb = heads cb in
+    check_eq "B: the frame in error (head 0), then the retry" show_hexes [ 0; (1 lsl 36) lor brs_head ~id:0x123 ~dlc:2 ] hb;
+    let d = drain cb n_fd "rx_data" in
+    check_eq "B: the retry's bytes last (the host drops those before the head 0)" show_hexes [ 0xBE; 0xEF ] (List.filteri (fun i _ -> i >= List.length d - 2) d);
+    check_eq "A: tx_errors (8 for the error, less 1 for the retry)" show_int 7 (int (I.read ca n_fd "tx_errors"));
+    check_eq "A: pending" show_int 0 (int (I.read ca n_fd "pending"))
+  end
 
 (* ---------------- DShot ---------------- *)
 
@@ -566,4 +664,4 @@ let dshot_bidir () =
 
 let tests =
   [ ("modbus", modbus); ("modbus_errors", modbus_errors); ("modbus_start_bits", modbus_start_bits); ("lin", lin); ("can_fd", can_fd);
-    ("can_fd_arbitration", can_fd_arbitration); ("dshot", dshot); ("dshot_bidir", dshot_bidir) ]
+    ("can_fd_arbitration", can_fd_arbitration); ("can_fd_brs", can_fd_brs); ("can_fd_brs_error", can_fd_brs_error); ("dshot", dshot); ("dshot_bidir", dshot_bidir) ]

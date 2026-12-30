@@ -39,6 +39,10 @@ let all =
     ("esc_driver", { make = Pulses.esc_driver; min_period = [] });
     ("can_node", { make = Can.can_node; min_period = [] });
     ("can_fd_node", { make = Can_fd.can_fd_node; min_period = [] });
+    (* r5 W3d: BRS = 1 (tport 7's second pair), 500 kbit/s nominal, 2 Mbit/s
+       data, sample points 75 % / 73 %: core only (the old DSL has no rate
+       switch; its bench renames can_fd_node's old process) *)
+    ("can_fd_brs_node", { make = (fun () -> Can_fd.can_fd_node ~brs:(90, 30, 22, 8) ~name:"can_fd_brs_node" ()); min_period = [] });
     ("hdlc_transmitter", { make = Hdlc.transmitter; min_period = [ ("txc", 30) ] });
     ("hdlc_receiver", { make = Hdlc.receiver; min_period = [ ("rxc", 30) ] });
     ("ir_tx", { make = Ir.ir_tx; min_period = [] });
@@ -85,3 +89,8 @@ let lookup (ii : Protodsl.Ir.instance) =
 let packed = [ ("eth_tx", [ { Jscore.Host_bytes.bytes = "tx_bytes"; length = "tx_length" } ]) ]
 
 let pairs (ii : Protodsl.Ir.instance) = match lookup ii with Some _ -> Option.value ~default:[] (List.assoc_opt ii.process.p_name packed) | None -> []
+
+(* processes with no old version (their bench renames an old process for
+   its placement and host names): the core is their only reference, the
+   old interpreter beside it (Dual) is not compared *)
+let core_only = [ "can_fd_brs_node"; "can_fd_tdc_node" ]
