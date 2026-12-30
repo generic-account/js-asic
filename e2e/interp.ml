@@ -51,9 +51,11 @@ exception Timing_violation = R.Timing_violation
 
 type status = R.status = Idle | Busy | Done | Failed of int | Stopped
 
-(* E2E_REF=core (r5-interp): the closed-loop reference is the core
-   interpreter (dsl/core/core_interp.ml) for a program whose processes all
-   have core versions (Core_interp.covers); else the old one. *)
+(* The closed-loop reference is the core interpreter
+   (dsl/core/core_interp.ml) for a program whose processes all have core
+   versions (Core_interp.covers: the ported boards, registry.ml); else
+   the old one. E2E_REF=old: the old one always (r5 W1: core is the
+   default). *)
 module Cref = struct
   module C = Jscore.Core_interp
 
@@ -67,7 +69,7 @@ module Cref = struct
     | None -> None
 
   let create prog =
-    if Sys.getenv_opt "E2E_REF" = Some "core" && C.covers ~lookup prog then Core (C.create ~lookup prog) else Old (R.create prog)
+    if Sys.getenv_opt "E2E_REF" <> Some "old" && C.covers ~lookup prog then Core (C.create ~lookup prog) else Old (R.create prog)
 
   let status = function Old r -> R.status r | Core c -> C.status c
   let start = function Old r -> R.start r | Core c -> C.start c

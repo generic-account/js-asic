@@ -1,4 +1,4 @@
-(* Port_spec over Bits (Port_spec.rtl: the RTL's resync rule, tport 4's) against the
+(* Port_spec (hw/src/port_spec.ml) over Bits (Port_spec.rtl: tport 4's resync rule and result buffer) against the
    real timed port (Tport.Make, Cyclesim) at the default features, and
    again with hs: the same inputs each cycle from reset (random legal
    command streams, pins and nets), every output compared each cycle
@@ -14,8 +14,11 @@
    -manch -code): x15 on in 2 configs of 3 (din, dout, inv, base at
    random; plain timing, es / rsy / hs as above), a random bank per seed
    (two library codes packed by Linecoder.pack, or random rows), raw words
-   (f[12]). The step is Linecoder.Step in both (no copy). Not covered:
-   manch, lanes, the code table, x9 (not in the RTL), x15's car and vend
+   (f[12]). The step is Linecoder.Step in both (no copy). Fourth run
+   ("lanes", tport's lead port): mode bit 15 in 2 configs of 3 (plain or
+   co timing; no od, es, rsy, hs, mon / arb), n in nibbles, random
+   lane_s; lane_o and lane_oe compared too. Not covered: manch, the code
+   table, F8 (not in the RTL: [PS.rtl] couples the result as tport 4), x9 (not in the RTL), x15's car and vend
    (not in Port_spec: the core has neither).
    DBG=seed [DBG_FROM=cycle]: each cycle's spec state and the RTL's
    internals (Tport's m) from that cycle on. ONLY=run: one run.
@@ -26,13 +29,14 @@
    seed (one reused across seeds showed stale state after its reset). *)
 module B = Hardcaml.Bits
 module Tp = Js_asic.Tport
-module PS = Jscore.Port_spec
+module PS = Js_asic.Port_spec
 module S = PS.Make (B)
 
 module Run (P : sig
   val p : Tp.params
   val hs : bool
   val coder : bool
+  val lanes : bool
   val ps : PS.params
 end) =
 struct
@@ -79,7 +83,7 @@ struct
         go 5
   let ( % ) a n = Random.int n < a
 
-  type cfg = { ck : bool; st : bool; half : int; mode : int }
+  type cfg = { ck : bool; st : bool; half : int; mode : int; ln : bool }
 
   (* run one seed; [Ok ()] or the first divergence *)
   let run seed cycles =
@@ -93,30 +97,32 @@ struct
     if P.coder then new_bank ();
     i.bank := B.concat_lsb !bank;
     let s = ref (S.reset ps) in
-    let cfg = ref { ck = false; st = false; half = 8; mode = 0 } in
+    let cfg = ref { ck = false; st = false; half = 8; mode = 0; ln = false } in
     let pending = Queue.create () in
     let hist = ref [] in
-    let pin = ref 0 and nets = ref 0 in
+    let pin = ref 0 and nets = ref 0 and lanes = ref 0 in
     let prev_wd = ref 0 and prev_f = ref 0 in
     let err = ref None in
     let t = ref 0 in
     (* a new config: CFG writes, queued *)
     let new_cfg () =
       let con = P.coder && 2 % 3 in
-      let kind = if con then (match Random.int 6 with 1 | 2 | 3 -> 0 | k -> k) else Random.int 6 in
+      (* lanes (the lead port): plain or co, no od, es, rsy, hs, mon / arb *)
+      let ln = P.lanes && 2 % 3 in
+      let kind = if con then (match Random.int 6 with 1 | 2 | 3 -> 0 | k -> k) else if ln then (if 1 % 3 then 2 else 0) else Random.int 6 in
       let ck = kind = 1 and co = kind = 2 and st = kind = 3 in
       let plain = not (ck || co || st) in
       let a = if ck then Random.int 4 else 1 + Random.int 6 in
       let b = 1 + Random.int 6 in
       let edge = if 3 % 4 then 1 + Random.int 3 else 0 in
-      let es, rsy = if plain then (match Random.int 4 with 0 -> (true, false) | 1 -> (false, true) | _ -> (false, false)) else (false, false) in
-      let hs = P.hs && (not es) && 1 % 2 in
+      let es, rsy = if plain && not ln then (match Random.int 4 with 0 -> (true, false) | 1 -> (false, true) | _ -> (false, false)) else (false, false) in
+      let hs = P.hs && (not es) && (not ln) && 1 % 2 in
       let bit b k = if b then 1 lsl k else 0 in
       let csel = Random.int 4 in
       let mode =
-        bit (1 % 2) Tp.m_idle_lvl lor bit (1 % 2) Tp.m_idle_drv lor bit (1 % 3) Tp.m_od lor bit ck Tp.m_ck
+        bit (1 % 2) Tp.m_idle_lvl lor bit (1 % 2) Tp.m_idle_drv lor bit ((not ln) && 1 % 3) Tp.m_od lor bit ck Tp.m_ck
         lor bit (1 % 4) Tp.m_nsel lor (csel lsl Tp.m_csel) lor (edge lsl Tp.m_erise) lor bit es Tp.m_es lor bit rsy Tp.m_rsy
-        lor bit hs Tp.m_hs lor bit st Tp.m_stamp
+        lor bit hs Tp.m_hs lor bit st Tp.m_stamp lor bit ln Tp.m_lanes
       in
       let mode = if ck || st then mode lor (if edge = 0 then 1 lsl Tp.m_erise else 0) else mode in
       let cw r v = (Tp.op_cfg, r, v) in
@@ -134,7 +140,7 @@ struct
                   else 0) ]
            else []));
       cov_co := co;
-      cfg := { ck; st; half = a + 4 + Random.int 6; mode }
+      cfg := { ck; st; half = a + 4 + Random.int 6; mode; ln }
     in
     let item () =
       let c = !cfg in
@@ -146,9 +152,11 @@ struct
       else
         let tx = 2 % 3 and keep = 1 % 2 in
         let rep = 1 % 4 in
-        let plain = not (c.ck || c.st) in
+        let plain = not (c.ck || c.st || c.ln) in
         let mon = plain && tx && 1 % 4 and arb = plain && tx && 1 % 4 in
-        let n, keep, arb = if tx && rep then (16, false, false) else (1 + Random.int 16, keep, arb) in
+        (* lanes: n counts nibbles *)
+        let full = if c.ln then 4 else 16 in
+        let n, keep, arb = if tx && rep then (full, false, false) else (1 + Random.int full, keep, arb) in
         ( Tp.op_item,
           (n - 1) lor bit (P.coder && 1 % 6) Tp.f_raw lor bit tx Tp.f_tx lor bit keep Tp.f_keep lor bit (1 % 3) Tp.f_last lor bit rep Tp.f_rep lor bit mon Tp.f_mon lor bit arb Tp.f_arb
           lor bit (1 % 8) Tp.f_late,
@@ -156,7 +164,7 @@ struct
     in
     (try
        while !t < cycles && !err = None do
-         let so = S.outputs !s in
+         let so = S.outputs ps !s in
          (* the command *)
          let busy = B.to_bool so.busy in
          let cmd =
@@ -178,6 +186,7 @@ struct
          Array.iteri (fun j c -> if (fl lsr j) land 1 = 1 then cov_fl.(j) <- c + 1) cov_fl;
          (* pins: slow random; the ck net a square wave *)
          if 1 % 12 then pin := 1 - !pin;
+         if 1 % 12 then lanes := Random.int 8;
          nets := !nets lxor (if 1 % 10 then 1 lsl Random.int 4 else 0);
          if !cfg.ck then (
            let k = (!cfg.mode lsr Tp.m_csel) land 3 in
@@ -185,7 +194,7 @@ struct
            nets := !nets land lnot (1 lsl k) lor (lv lsl k));
          set i.wr 1 wr; set i.op 2 op; set i.f Tp.f_width f; set i.wd 16 wd; set i.rd 1 rd;
          set i.wd_q 16 !prev_wd; set i.f_q Tp.f_width !prev_f;
-         set i.pin_s 1 !pin; set i.nets 4 !nets; set i.lane_s 3 0; set i.tbase 16 (!t land 0xffff);
+         set i.pin_s 1 !pin; set i.nets 4 !nets; set i.lane_s 3 !lanes; set i.tbase 16 (!t land 0xffff);
          prev_wd := wd; prev_f := f;
          Hardcaml.Cyclesim.cycle sim;
          (* compare (Before: this cycle's outputs) *)
@@ -193,10 +202,11 @@ struct
            if !err = None && not (B.equal r g) then err := Some (Printf.sprintf "cycle %d %s: rtl %s spec %s" !t name (B.to_string r) (B.to_string g))
          in
          chk "pin_o" !(o.pin_o) so.pin_o; chk "pin_oe" !(o.pin_oe) so.pin_oe; chk "ck_o" !(o.ck_o) so.ck_o; chk "ck_oe" !(o.ck_oe) so.ck_oe;
+         if P.lanes then (chk "lane_o" !(o.lane_o) so.lane_o; chk "lane_oe" !(o.lane_oe) so.lane_oe);
          chk "txr" !(o.txr) so.txr; chk "rxv" !(o.rxv) so.rxv; chk "flags" !(o.flags) so.flags; chk "busy" !(o.busy) so.busy;
          if B.to_bool so.rxv then chk "q" !(o.q) so.q;
          let inp = { S.wr = B.of_int ~width:1 wr; op = B.of_int ~width:2 op; f = B.of_int ~width:Tp.f_width f; wd = B.of_int ~width:16 wd;
-                     rd = B.of_int ~width:1 rd; pin_s = B.of_int ~width:1 !pin; nets = B.of_int ~width:4 !nets; tbase = B.of_int ~width:16 (!t land 0xffff); bank = !bank } in
+                     rd = B.of_int ~width:1 rd; pin_s = B.of_int ~width:1 !pin; lane_s = B.of_int ~width:3 !lanes; nets = B.of_int ~width:4 !nets; tbase = B.of_int ~width:16 (!t land 0xffff); bank = !bank } in
          let s' = S.step ps !s inp in
          (match Sys.getenv_opt "DBG" with
           | Some d when int_of_string d = seed && !t >= (match Sys.getenv_opt "DBG_FROM" with Some x -> int_of_string x | None -> 0) ->
@@ -244,12 +254,14 @@ let () =
   in
   let only = Sys.getenv_opt "ONLY" in
   let go name m = if only = None || only = Some name then go name m in
-  go "default" (module Run (struct let p = Tp.default let hs = false let coder = false let ps = PS.rtl end));
-  go "hs" (module Run (struct let p = { Tp.default with feat = { Tp.default.feat with hs = true } } let hs = true let coder = false let ps = PS.rtl end));
+  go "default" (module Run (struct let p = Tp.default let hs = false let coder = false let lanes = false let ps = PS.rtl end));
+  go "hs" (module Run (struct let p = { Tp.default with feat = { Tp.default.feat with hs = true } } let hs = true let coder = false let lanes = false let ps = PS.rtl end));
   (* tport 4 at R5's features: the coder (x15 on in 2 configs of 3: din,
      dout, inv, car, vend, base at random), a random bank (library codes
      packed, or random rows), raw words, hs *)
-  go "coder" (module Run (struct let p = { Tp.default with feat = { Tp.default.feat with hs = true; manch = false; code = false; coder = true } } let hs = true let coder = true let ps = PS.rtl end));
+  go "coder" (module Run (struct let p = { Tp.default with feat = { Tp.default.feat with hs = true; manch = false; code = false; coder = true } } let hs = true let coder = true let lanes = false let ps = PS.rtl end));
+  (* the lead port: lanes (plain or co timing) *)
+  go "lanes" (module Run (struct let p = { Tp.default with feat = { Tp.default.feat with lanes = true } } let hs = false let coder = false let lanes = true let ps = { PS.rtl with lanes = true } end));
   (* the check checks: tport 3's resync rule (Port_spec.v3) is not the RTL's: some seed must diverge *)
-  if Sys.getenv_opt "MUTANT" <> None then go "mutant rsy_v3" (module Run (struct let p = Tp.default let hs = false let coder = false let ps = PS.v3 end));
+  if Sys.getenv_opt "MUTANT" <> None then go "mutant rsy_v3" (module Run (struct let p = Tp.default let hs = false let coder = false let lanes = false let ps = PS.v3 end));
   if !bad > 0 then exit 1

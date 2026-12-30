@@ -243,7 +243,7 @@ tests as the byte-identity check. The prototype did not do it (section
   `pipe = 4`, `accept = 2`, `sync = 3`) on op offsets from the segment's
   origin; a blocking op restarts the origin on the slot grid at a
   symbolic cycle `T`, `r <= T < r + g`, `T - t0 = 0 mod g`.
-- Port: `hw/src/tport_contract.ml` (r4-cert2-port), the contract's one
+- Port: `hw/src/port_spec.ml` (r4-cert2-port's tport_contract, merged into Port_spec in r5 W1), the contract's one
   executable definition, over Comb.S: a TX item written at W starts at
   `max(due, W + accept)` (due: the last read + b), its slots at
   `s + j*(a + b)`, a read `a` after its change; a and b are w-bit counts
@@ -302,7 +302,7 @@ Outside the subset `cv` says `unsupported: ...` (not PROVED).
 |---|---|
 | `Bisa_step` / `Bisa_sem` (ISA) | one definition, = RTL by make formal-isa |
 | issue rule (`Barrel_model`) | one definition (hw/pkg/issue_rule.ml, `separation`), proved against the RTL: make formal-isa task ISSUE (k-induction; cover c_ISSUE). Op facts: Hz's decode (RTL) vs barrel_time.facts (ops) not yet linked |
-| port contract (tport section 3) | one definition, `hw/src/tport_contract.ml`; tport_props' ghost uses it and checks the plain timer's event times against it (make formal); cv and isa_exec call it. Barrel-side figures (pipe, sync) stay Barrel_model's (A8) |
+| port contract (tport section 3) | one definition, `hw/src/port_spec.ml` (was tport_contract.ml); tport_props' ghost uses it and checks the plain timer's event times against it (make formal); cv and isa_exec call it. Barrel-side figures (pipe, sync) stay Barrel_model's (A8) |
 | `Ir_eval` (expressions) | one definition (functor) |
 | IR side of cv | the interpreter itself, `Interp.Make (Symd)`; the walker is deleted |
 | `Symd` (the symbolic domain, verif/cert/symd.ml) | trusted, ~190 lines: terms for values and times, a branch a fork (solver-pruned), the outside world's inputs (wire at a cycle, the cycle of an edge, a host word and its cycle) and run lengths as fresh symbols |
@@ -386,7 +386,7 @@ Example (tx-bit-order):
 
 ### 9.1 With the proved port contract (r4-cert2-port)
 
-cv's port model is now `Tport_contract` (section 4). Both uart
+cv's port model is now `Port_spec` (was `Tport_contract`) (section 4). Both uart
 instances are **REFUTED**, by a real bug the transcription hid: the
 port's a and b are 12-bit counts (0 = 4096), the compiler writes
 `a = d >> 1`, `b = d - a` from the 16-bit `baud_divisor` with no tick

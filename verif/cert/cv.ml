@@ -32,7 +32,7 @@
    - issue: Barrel_model.issue (the issue rule, shared with the
      compiler) on Barrel_time.facts; a blocked op goes at its first slot
      at or after the cycle it can (its slot grid);
-   - port: Tport_contract (hw/src/tport_contract.ml, the definition
+   - port: Port_spec (hw/src/port_spec.ml, the definition
      tport_props proves of the RTL: start, txr again, E_read a after
      E_change, the next change b later, a and b as w-bit counts, es
      re-arm from the last read, result valid, over at the next deposit)
@@ -50,9 +50,12 @@ module SC = Jsverif.Smt_comb
 module B = Js_asic.Bisa
 module St = Js_asic.Bisa_step.Make (Jsverif.Smt_comb)
 module R = Protodsl.Barrel_model
-(* the port's contract (hw/src/tport_contract.ml), proved of the RTL by
+(* the port's contract (hw/src/port_spec.ml), proved of the RTL by
    tport_props: event times, absolute (unsigned) *)
-module K = Js_asic.Tport_contract.Make (Jsverif.Smt_comb) (struct let signed = false end)
+module K = struct
+  include Js_asic.Port_spec.Make (Jsverif.Smt_comb)
+  include Times (struct let signed = false end)
+end
 module I = Protodsl.Ir
 module IM = Map.Make (Int)
 module SM = Map.Make (String)
@@ -299,8 +302,8 @@ let rec xrun env (st : xst) : (xst * xfin) list =
           if mode <> Some 3 && mode <> Some 1 && mode <> Some 0 && mode <> Some 2 then unsup "TX on port mode %s" (match mode with Some m -> string_of_int m | None -> "?");
           (* accepted at W = t + pipe once txr: on an idle port at once,
              else from the cycle after the item before left the buffer
-             (Tport_contract.ready); starts at the later of the queue's
-             end and W + accept (Tport_contract.start) *)
+             (Port_spec.Times.ready); starts at the later of the queue's
+             end and W + accept (Port_spec.Times.start) *)
           let ready = match pt.shape with Busy { left; _ } -> S.sub (K.ready ~left) (tc R.pipe) | Idle -> tc 0 | Arm _ -> unsup "TX on an armed port" in
           block env st op t0 ready (fun st t ->
               let x, _ = exec_word env { st with now = t } ~q:(S.zero 16) ~mem:(fun _ -> S.zero 16) in
