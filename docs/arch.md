@@ -310,6 +310,14 @@ Open: the hunt prefill on a
 dout line (W3: prefill with the idle cell), lend (`until` on a cond) in
 the RTL (W3), raw words from OUT (Bisa bump, W3).
 
+Gate of r5-arch (c8e2420) vs dsl-v4 d1560bb: build, hw / xcheck / compile /
+dsl tests, make formal (6/6) and make prove (55/55 proved) green. make rev
+e2e at C: 93 PASS / 55 FAIL / 38 SKIP / 1 CRASH (base 87 / 58 / 34 / 7), no
+PASS -> FAIL; gains long_timer, modbus, tnrzi, 4 fuzz CRASH -> SKIP. At R5
+(old programs, no baseline) 89 PASS: vs C, 4 PASS -> SKIP, all manch users
+the R5 mux refuses (m_tx / m_rx PASS on the core at R5; dali_monitor, mskip
+port in W7c / W7d).
+
 ## 6. Migration plan
 
 Each item is one agent's branch off dsl-v4 (after r5-arch merges), with
