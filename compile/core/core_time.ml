@@ -78,6 +78,7 @@ type st = {
   lnow : int;
   ports : (int * port) list;
   tT : int option;
+  tx : bool; (* T is exact (SETT from a stamp): a deadline there must not be met late *)
   at : (int * int option) list; (* port -> the T its next item starts at *)
   trail : int list; (* the last jump targets, for reports *)
   kv : (int * int) list; (* registers of known value (loop counters: [counted]) *)
@@ -110,7 +111,7 @@ let key s =
             List.map (fun i -> ((if i.rep then rel i.start else max (-1) (rel i.start)), rel i.fin, i.n, i.read, i.rep, i.last, rel i.dep, (i.sps, i.sp))) x.items))
          s.ports)
   in
-  (s.pc, rel s.lnow, ports, Option.map (fun v -> max (-1) (rel v)) s.tT, List.sort compare (List.map (fun (p, v) -> (p, Option.map rel v)) s.at),
+  (s.pc, rel s.lnow, ports, (Option.map (fun v -> max (-1) (rel v)) s.tT, s.tx), List.sort compare (List.map (fun (p, v) -> (p, Option.map rel v)) s.at),
    (s.iss.base - s.t) mod (max 1 s.iss.g), List.map (fun (u, f) -> (u - s.t, f)) s.iss.last, s.lr, s.kv, List.map (fun (l, (v, _)) -> (l, rel v, 0)) s.tv)
 
 (* drop items that ended and hold no result *)
@@ -255,7 +256,7 @@ let run1 (pg : L.program) k ~roots =
             List.iteri (fun i (pc, n) -> if i < 8 then Printf.eprintf "pc %d: %d states\n" pc n) l;
             let pcs = List.filter (fun (k, _) -> k = fst (List.hd l)) [] in ignore pcs;
             let shown = ref 0 in
-            Hashtbl.iter (fun ((pc, ln, ports, tt, at, ib, il, lr, kvv, tvv) as _k) () -> if pc = fst (List.hd l) && !shown < 12 then (incr shown; Printf.eprintf "  kv %s tv %s\n" (String.concat "," (List.map (fun (a, b) -> Printf.sprintf "%d=%d" a b) kvv)) (String.concat "," (List.map (fun (a, b, c) -> Printf.sprintf "%d=%d+%d" a b c) tvv)); Printf.eprintf "  lnow %d T %s at %d iss %d/%s lr %s items %s\n" ln (match tt with Some v -> string_of_int v | None -> "-") (List.length at) ib (String.concat "," (List.map (fun (u, _) -> string_of_int u) il)) (match lr with Some r -> string_of_int r | None -> "-") (String.concat ";" (List.map (fun (p, _, its) -> Printf.sprintf "p%d:%s" p (String.concat "," (List.map (fun (a, b, _, _, _, _, d, _) -> Printf.sprintf "(%d,%d,%d)" a b d) its))) ports)))) seen);
+            Hashtbl.iter (fun ((pc, ln, ports, tt, at, ib, il, lr, kvv, tvv) as _k) () -> if pc = fst (List.hd l) && !shown < 12 then (incr shown; Printf.eprintf "  kv %s tv %s\n" (String.concat "," (List.map (fun (a, b) -> Printf.sprintf "%d=%d" a b) kvv)) (String.concat "," (List.map (fun (a, b, c) -> Printf.sprintf "%d=%d+%d" a b c) tvv)); Printf.eprintf "  lnow %d T %s at %d iss %d/%s lr %s items %s\n" ln (match fst tt with Some v -> string_of_int v | None -> "-") (List.length at) ib (String.concat "," (List.map (fun (u, _) -> string_of_int u) il)) (match lr with Some r -> string_of_int r | None -> "-") (String.concat ";" (List.map (fun (p, _, its) -> Printf.sprintf "p%d:%s" p (String.concat "," (List.map (fun (a, b, _, _, _, _, d, _) -> Printf.sprintf "(%d,%d,%d)" a b d) its))) ports)))) seen);
           raise (Miss "state budget"));
         try step s with Miss m when not (String.contains m '<') -> raise (Miss (m ^ " via <" ^ String.concat " " (List.map string_of_int s.trail))))
   and issue s op =
@@ -306,11 +307,18 @@ let run1 (pg : L.program) k ~roots =
             match m with L.Mcfg (_, ti) -> next (set_port s p { x with ti = Some ti }) | _ -> next s)
           (if fin > min_int then List.map snd (settle s fin sp) else [ s ]))
     (* T from a stamp (SETT): an At's time and a deadline's *)
-    | B.Addt { b = I d; base = 1 } -> next { s with tT = Some (s.t + d) }
+    | B.Addt { b = I d; base = 1 } -> next { s with tT = Some (s.t + d); tx = false }
     | B.Addt { b = I d; base = 0 } -> next { s with tT = Option.map (fun v -> v + d) s.tT }
-    | B.Sett { ra } -> next { s with tT = Option.map fst (List.assoc_opt ra tv0) }
+    | B.Sett { ra } -> next { s with tT = Option.map fst (List.assoc_opt ra tv0); tx = true }
     | B.Addt _ -> next { s with tT = None }
     | B.Wait { src0; src1; target } ->
+        (* an exact deadline (At_t, Window: the cycle r): the WAIT's X must
+           see T no later than T itself, i.e. it issues by T in this frame;
+           a later WAIT sees T reached at once and ends late (W7c) *)
+        (match s.tT with
+        | Some v when s.tx && (src0 = B.src_t || src1 = B.src_t) && s.t > v ->
+            raise (Miss (Printf.sprintf "pc %d: an At_t deadline met %d cycles late" s.pc (s.t - v)))
+        | _ -> ());
         let when_ src =
           match B.decode_src src with
           | S_never | S_free -> None
@@ -470,7 +478,7 @@ let run1 (pg : L.program) k ~roots =
   in
   try
     List.iter
-      (fun pc -> go { pc; t = 0; iss = Tr.start k; lr = None; kv = []; lnow = 0; ports = []; tT = None; at = []; trail = []; tv = [] })
+      (fun pc -> go { pc; t = 0; iss = Tr.start k; lr = None; kv = []; lnow = 0; ports = []; tT = None; tx = false; at = []; trail = []; tv = [] })
       roots;
     while !handlers <> [] do
       let h = !handlers in

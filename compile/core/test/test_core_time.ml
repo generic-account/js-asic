@@ -37,6 +37,17 @@ let at_from_stamp m () =
       let t = var "t" 16 in
       [ { tr_name = "go"; blocks = [ { name = "go"; body = [ Config (o, line ()); Stamp t; Set (t, Op (Add, R t, K m)); Put (o, Seg { level = `High; len = K 10 }, Some t); seg o `Low (K 0); End None ] } ] } ])
 
+(* W7c: an exact deadline (Wait At_t) m cycles after a Stamp: the WAIT
+   must issue by T (its X sees T reached x_stage later). At 1 slot TIME
+   issues at 24 (after the Config's 3 PCFGs), ADD 32, SETT 40, WAIT 48:
+   m >= 24. The old check took the WAIT to end at T whenever it came (the
+   RTL's T reached is sticky: a late WAIT ends at once, late) *)
+let wait_from_stamp m () =
+  let o = pin "o" in
+  proc "wait_stamp" [ (o, `Out) ] (fun () ->
+      let t = var "t" 16 in
+      [ { tr_name = "go"; blocks = [ { name = "go"; body = [ Config (o, line ()); Stamp t; Set (t, Op (Add, R t, K m)); Wait ([], Some (At_t t, None)); seg o `High (K 0); End None ] } ] } ])
+
 (* 1: a run-time Seg length: the old check took it as 1 cycle. Port a
    sends a 16-bit word (320 cycles) the next one continues; port b's
    segment of x cycles (1..4095) and two of 20: the third Put waits
@@ -99,6 +110,9 @@ let () =
   expect "at: stamp + 5" (slots (at_from_stamp 5 ())) None;
   expect "at: stamp + 43 (1 slot needs 44)" (slots (at_from_stamp 43 ())) (Some 2);
   expect "at: stamp + 44" (slots (at_from_stamp 44 ())) (Some 1);
+  expect "wait At_t: stamp + 2" (slots (wait_from_stamp 2 ())) None;
+  expect "wait At_t: stamp + 23 (1 slot needs 24)" (slots (wait_from_stamp 23 ())) (Some 2);
+  expect "wait At_t: stamp + 24" (slots (wait_from_stamp 24 ())) (Some 1);
   expect "run-time seg vs a stream" (slots (runtime_seg ())) None;
   Printf.printf "     (%s)\n" (snd (CT.slots (lower (runtime_seg ())))).why;
   (* the old rule (the length as its low end, 1 cycle): 1 slot *)
