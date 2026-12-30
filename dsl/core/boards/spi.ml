@@ -8,7 +8,7 @@ open Lib
 let target () =
   let sck = pin "sck" and mosi = pin "mosi" and cs_n = pin "cs_n" and miso = pin "miso" in
   proc "spi_target" [ (sck, `In); (mosi, `In); (cs_n, `In); (miso, `Io) ] (fun () ->
-      let cmd = var "cmd" 8 and hi = var "hi" 3 and data = var "data" 8 and wr = var "wr" 1 in
+      let cmd = var "cmd" 8 and hi = var "hi" 3 and data = var "data" 8 in
       let read_data = chan ~to_host:false "read_data" and writes = chan ~to_host:true "writes" in
       let cs_rise = rises cs_n and cs_fall = falls cs_n in
       (* MOSI and MISO each a port clocked by SCK (full duplex: two queues) *)
@@ -22,11 +22,7 @@ let target () =
               (* the machine's ~on (is cs_n high), re-armed in its handler *)
               { name = "Command";
                 body =
-                  (* in a write, the last byte's result may still be in the
-                     port when CS rises (Window.take: its Get takes it up to
-                     the take lag later): take it before the Abort drops it *)
-                  [ If (R wr, [ If (Ev (Result mosi), [ Get (mosi, data, 8); Push (writes, Op (Or, Op (Shl, R cmd, K 8), R data)) ], []) ], []);
-                    Set (wr, K 0); Abort (`Port miso); Abort (`Port mosi); Abort (`Cond cs_rise); On [ (Fired cs_rise, "Command") ] ]
+                  [ Abort (`Port miso); Abort (`Port mosi); Abort (`Cond cs_rise); On [ (Fired cs_rise, "Command") ] ]
                   @ wait_edge cs_fall
                   @ [ (* the command's first 3 bits decide read or write while the
                          other 5 arrive; MISO keeps the command's grid, so a read
@@ -39,8 +35,13 @@ let target () =
                       (* a write: the data bytes queue behind the command's rest *)
                       Put (mosi, rx_word ~rep:true 8, None);
                       Get (mosi, cmd, 5);
-                      Set (cmd, Op (Or, Op (Shl, R hi, K 5), R cmd)); Set (wr, K 1) ] };
-              { name = "Write"; body = [ Get (mosi, data, 8); Push (writes, Op (Or, Op (Shl, R cmd, K 8), R data)); Goto "Write" ] };
+                      Set (cmd, Op (Or, Op (Shl, R hi, K 5), R cmd)) ] };
+              (* a write's bytes: no ~on here. The last byte's result may
+                 still be in the port when CS rises (its Get takes it up to
+                 the image's take lag later, Window.take), and the On would
+                 cut it off: the wait takes a result before CS's rise *)
+              { name = "Write";
+                body = [ On []; Wait ([ (Result mosi, None); (Fired cs_rise, Some "Command") ], None); Get (mosi, data, 8); Push (writes, Op (Or, Op (Shl, R cmd, K 8), R data)); Goto "Write" ] };
               { name = "Read"; body = send_byte @ [ Goto "Read" ] } ] } ])
 
 (* the tests' SPI controller (dsl/interp/test/protos.ml): mode 0, MSB
@@ -93,13 +94,24 @@ let mode1_target () =
       let tlog = chan ~to_host:true "tlog" in
       let cs_fall = falls cs_n and cs_rise = rises cs_n in
       let m1 = coder ~idle:High ~msb:true (Clock_in { clock = sck; sample = Fall; hold = 0 }) in
-      let reply = [ Put (miso, Lib_clocked.xfer_word ~last:true (R tb) 8, None); Get (miso, w, 8); Abort (`Port miso); Push (tlog, K 1); delay 5; Push (tlog, K 2) ] in
-      [ { tr_name = "reply"; blocks = [ { name = "r"; body = [ Config (miso, m1) ] @ wait_edge cs_fall @ reply } ] };
+      let reply ~on =
+        [ Put (miso, Lib_clocked.xfer_word ~last:true (R tb) 8, None); Get (miso, w, 8) ]
+        (* reply_on: the step after the word is not cut by CS's rise. The
+           thread knows the last fall only by the Get, which may take up to
+           the image's take lag after it (Window.take): a cut there would
+           depend on the take, not the pins (CORE_TAKE=late lost the 2).
+           The transaction ends after it, which a rise in it would do too.
+           MISO's release first: its edge as soon after the word as in reply *)
+        @ [ Abort (`Port miso) ]
+        @ (if on then [ On [] ] else [])
+        @ [ Push (tlog, K 1); delay 5; Push (tlog, K 2) ]
+      in
+      [ { tr_name = "reply"; blocks = [ { name = "r"; body = [ Config (miso, m1) ] @ wait_edge cs_fall @ reply ~on:false } ] };
         (* the machine's ~on (cs_n rises: back to Sel), armed before the
            wait for CS's fall (CS cannot rise before it falls), so the word
            follows the fall as closely as in reply *)
         { tr_name = "reply_on";
-          blocks = [ { name = "o"; body = [ Config (miso, m1) ] }; { name = "Sel"; body = [ Abort (`Port miso); Abort (`Cond cs_rise); On [ (Fired cs_rise, "Sel") ] ] @ wait_edge cs_fall @ reply } ] } ])
+          blocks = [ { name = "o"; body = [ Config (miso, m1) ] }; { name = "Sel"; body = [ Abort (`Port miso); Abort (`Cond cs_rise); On [ (Fired cs_rise, "Sel") ] ] @ wait_edge cs_fall @ reply ~on:true } ] } ])
 
 (* its controller: SCK rests low, rises at each bit's start, MISO read on
    the fall. MISO is a ui pin (no clock out there): SCK's own port is the

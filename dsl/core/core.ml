@@ -61,7 +61,7 @@
    n). [Fired c] is its rise, sticky until [Abort (Cond c)]; [Level c] its
    value.
 
-   Wait blocks until one of its events holds; a deadline ends it on the
+   Wait blocks until one of its events holds (the first listed that holds wins); a deadline ends it on the
    timeout path: [Within d] is the window [now + d, +inf), [At_t r] the
    exact cycle in r (mod 2^16) within [now, now + 2^15) (Window.at_t:
    the RTL's signed compare; a T past or further ahead is reached at

@@ -4,7 +4,9 @@
 # by ' ;; '), recompiles the uart boards with their certificates (corec
 # -cert) and runs cc on them; the patches are reverted after. A mutant is
 # killed when cc refutes an instance, or when the compiler refuses the
-# board (docs/studies/certify.md section 4).
+# board, or when its schedule check (core_time) fails at every slot
+# count, so the image is unchecked and never certified
+# (docs/studies/certify.md section 4).
 #   bash verif/cert/mutants.sh OUTDIR [name...]
 set -u
 cd "$(dirname "$0")/../.."
@@ -51,6 +53,8 @@ for n in $names; do
   restore
   if ! ./_build/default/compile/core/bin/corec.exe -cert "$d" $B > "$d/corec.txt" 2>&1 || ! ls "$d"/*.ccert > /dev/null 2>&1; then echo "$n: KILLED (compiler refuses)"; continue; fi
   ${MUT_TIMEOUT:+timeout $MUT_TIMEOUT} ./_build/default/verif/cert/cc.exe "$d"/*.ccert > "$d/cc.txt" 2>&1
-  if grep -q REFUTED "$d/cc.txt"; then echo "$n: KILLED"; grep REFUTED "$d/cc.txt" | cut -c1-200 | head -3; else echo "$n: SURVIVED"; cat "$d/cc.txt"; fi
+  if grep -q REFUTED "$d/cc.txt"; then echo "$n: KILLED"; grep REFUTED "$d/cc.txt" | cut -c1-200 | head -3
+  # the schedule check fails at every slot count: an unchecked image, never certified
+  elif ! grep -q PROVED "$d/cc.txt" && grep -q 'the schedule check failed' "$d/cc.txt"; then echo "$n: KILLED (the schedule check: unchecked)"; grep -h UNCHECKED "$d/corec.txt" | cut -c1-200 | head -2; else echo "$n: SURVIVED"; cat "$d/cc.txt"; fi
 done
 dune build -j 2 compile/core/bin/corec.exe verif/cert/cc.exe

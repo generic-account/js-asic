@@ -43,8 +43,9 @@
      fresh symbols, the same to both sides (the thread's reads in the
      cycles after an event see what the core sees at the event: the
      schedule check's "external events at now, the worst case"); host
-     words and run lengths below 2^28 cycles; a board's stated parameter
-     bounds (Registry [assume]).
+     words and run lengths below 2^28 cycles; a param within its width
+     (a range the program requires, Lib.require, is its own branch to
+     End, and a mode keeps it where it holds at the cut).
 
    The proof: cuts are the core's blocking statements where time passes
    (or a statement met twice in one instant); a cut's mode is the state
@@ -1029,7 +1030,10 @@ let rec drain px =
              now, the result valid), where the ISA's is *)
           let ctake =
             let s = later c (unrel px (TS.valid_from ~deposit:(rel px d.d))) in
-            let lag = match px.cert.take with Some l when l > Pkg.take_lag -> unsup "a take lag %d past Pkg.take_lag" l | l -> l in
+            (* the image's lag (the cert's), within the chip's: past it
+               the image is outside Window.take on every package *)
+            let lag = px.cert.take in
+            Option.iter (fun l -> oblige (sp "the image's take lag %d within Pkg.take_lag %d (Window.take)" l Pkg.take_lag) (S.of_bool (l <= Pkg.take_lag))) lag;
             let _, lag = Core.Window.take ?lag ~now:0 () in
             oblige (sp "port %s: the take within %d cycles of the core's (Window.take)" pt.pin.p_name lag) (tle take (Lin.addk s lag));
             later s take
@@ -1282,10 +1286,8 @@ type raw = {
   r_phs : (string * string) list; (* phase symbol -> its canonical name *)
 }
 
-let assumptions : (string * int * int) list ref = ref [] (* a board's parameter bounds (Registry) *)
-
-(* a param's home within the host's contract (its width, the board's
-   bounds): a fact a mode keeps (as the configurations' [cfg_ok]) *)
+(* a param's home within the host's contract (its width): a fact a mode
+   keeps (as the configurations' [cfg_ok]) *)
 (* a param's range as the program requires it (Lib.require: an If on
    [R p < K lo] or [R p >= K (hi + 1)] whose branch is [End _], the rest
    of the path within it): the bounds a mode keeps when they hold at the
@@ -1314,10 +1316,9 @@ let param_fact (cert : cert) (pr : Core.process) (r : Core.reg) ~(page : (int, S
     | Some v ->
         let k x = S.of_int ~width:16 x in
         let w = if r.r_width < 16 then [ S.ult v (k (1 lsl r.r_width)) ] else [] in
-        let b = match List.find_opt (fun (n, _, _) -> n = r.r_name) !assumptions with Some (_, lo, hi) -> [ S.ule (k lo) v; S.ule v (k hi) ] | None -> [] in
         let rlo, rhi = require_bounds pr r in
         let q = (match rlo with Some l -> [ S.ule (k l) v ] | None -> []) @ match rhi with Some h -> [ S.ule v (k h) ] | None -> [] in
-        (if w @ b = [] then [] else [ ("pw." ^ r.r_name, S.ands (w @ b)) ]) @ if q = [] then [] else [ ("pq." ^ r.r_name, S.ands q) ]
+        (if w = [] then [] else [ ("pw." ^ r.r_name, S.ands w) ]) @ if q = [] then [] else [ ("pq." ^ r.r_name, S.ands q) ]
 
 let snapshot px ~(cpc : Core.stmt list) ~ccur ~cblocks ~(regs : (int, S.t) Hashtbl.t) ~armed =
   (* a Config's idle the ISA has not driven: the mode's idle bits, unless
@@ -1962,9 +1963,6 @@ let start (cert : cert) (pr : Core.process) (tr : Core.transaction) =
            Core.Host: a narrower param's page word is not masked by the
            image) *)
         if r.r_width < 16 then assume (S.ult v (S.of_int ~width:16 (1 lsl r.r_width)));
-        (match List.find_opt (fun (n, _, _) -> n = r.r_name) !assumptions with
-         | Some (_, lo, hi) -> assume (S.ule (S.of_int ~width:16 lo) v); assume (S.ule v (S.of_int ~width:16 hi))
-         | None -> ());
         (match List.assoc_opt r.r_name cert.homes with
          | Some (`P o) -> Hashtbl.replace isa.page o v
          | Some (`R k) -> isa.st <- { isa.st with regs = List.mapi (fun j x -> if j = k then v else x) isa.st.regs }
@@ -2311,8 +2309,7 @@ let () =
         in
         match found with
         | None -> Unsupported ("no core process for " ^ cert.board ^ "." ^ cert.instance)
-        | Some (pr, e) -> (
-            assumptions := e.assume;
+        | Some (pr, _) -> (
             try check_boot file cert pr; check_conds cert pr; prove cert pr with Refute why -> Refuted why)
       in
       let dt = Unix.gettimeofday () -. t0 in
