@@ -1,1 +1,5 @@
 # NAME SRC E2E_MAX_CYCLES [bench env]: set 3 on the core
+snes docs/studies/heldout-3-src 3600000
+apa102 docs/studies/heldout-3-src 400000
+midi docs/studies/heldout-3-src 600000
+uart_flow docs/studies/heldout-3-src 1000000

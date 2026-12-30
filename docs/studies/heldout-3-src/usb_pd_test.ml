@@ -3,7 +3,7 @@
    from the spec (BMC edge intervals, 4b5b, CRC-32), and a behavioural
    transmitter for off-rate partners, bad CRCs and retries. *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 

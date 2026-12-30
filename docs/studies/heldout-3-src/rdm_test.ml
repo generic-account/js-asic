@@ -6,7 +6,7 @@
    de is high (RE = not DE). The bus is decoded here: BREAKs, MABs and
    8N2 bytes. *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 

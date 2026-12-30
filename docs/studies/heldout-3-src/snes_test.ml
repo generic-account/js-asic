@@ -3,7 +3,7 @@
    from snes.ml's header: latch 720 cycles high, clock 360 low / 360 high,
    first fall 360 after the latch fall, 16 falls, a poll every ~1 000 000. *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 

@@ -4,7 +4,7 @@
    frame to the module (EE) every 4 ms; the host checks the CRC and
    supplies the answer (LINK_STATISTICS, its CRC computed here). *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 

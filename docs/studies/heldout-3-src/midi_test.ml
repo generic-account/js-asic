@@ -4,7 +4,7 @@
    (another device's running status, realtime between status and data,
    data with no status, a sysex). *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 
