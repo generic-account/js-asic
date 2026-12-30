@@ -33,7 +33,7 @@ let hdlc_tx = line ~tx:txd ~bit_order:Lsb_first (Timing.clocked_by ~sample:Rise 
    aborts the frame being sent and drops its bytes. *)
 type tx_error = Bad_length
 
-let%from_host tx_bytes = bits 8 ~depth:512 and tx_length = bits 16
+let%from_host tx_bytes = bits 8 ~depth:256 and tx_length = bits 16
 let%from_host abort_request = bits 1
 let%var length = bits 16 and dropped = bits 8 and request = bits 1
 
@@ -46,7 +46,7 @@ let%transaction transmit =
       | Frame ->
           [ pop tx_length ~into:length;
             (* 2.2.9: at least 32 bits between flags, with the FCS *)
-            branch ((length <:. 2) |: (length >:. 512)) [ fail Bad_length ];
+            branch ((length <:. 2) |: (length >:. 256)) [ fail Bad_length ];
             send hdlc_tx
               [ reserved flag; zero_insertion [ fcs16 [ stream tx_bytes ~words:length ~else_:[ goto Aborting ] ] ]; reserved flag ];
             length := zero 16;
@@ -72,7 +72,7 @@ let hdlc_rx = line ~rx:rxd ~bit_order:Lsb_first (Timing.clocked_by ~sample:Rise 
    error: [stream] drops a partial last word without saying how many
    bits it had (6, the flag's 0 and five 1s, when whole). Smallest fix:
    [stream ?rest:v], the bits of the dropped word into [v]. *)
-let%to_host rx_bytes = bits 8 ~depth:512 and rx_status = bits 18
+let%to_host rx_bytes = bits 8 ~depth:256 and rx_status = bits 18
 
 let%var count = bits 16 and fcs_ok = bits 1 and seventh = bits 1
 

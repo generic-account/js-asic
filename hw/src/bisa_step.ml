@@ -18,7 +18,7 @@
    Choices where the text is silent:
    - DONE / FAIL: the next pc is not checked (the thread stops).
    - A word the encoder cannot make (a port op on 20-23, a non-cond op on
-     24-31, DRV level 3, a wide CRC on an odd rd, an RDP of port >= 20)
+     24-31, a wide CRC on an odd rd, an RDP of port >= 20)
      is outside the spec: [encodable] is false and the proof assumes it
      away.
    - PCFG's f[8:2] (sub) is compared only for reg 3 (tport reads it only
@@ -169,8 +169,7 @@ module Make (C : Comb.S) = struct
     let cond_ok = any [ B.op_pcfg; B.op_pcfgi; B.op_pstat; B.op_pabort; B.op_in ] in
     let port_op = any [ B.op_out; B.op_in; B.op_pcfg; B.op_pcfgi; B.op_pstat; B.op_pabort; B.op_drv; B.op_inc; B.op_rdp ] in
     let crc_ok = ~:(is B.op_crc &: bit w B.F.c_wide &: bit w (snd B.F.rd)) in
-    let drv_ok = ~:(is B.op_drv &: (sel_bottom (fld w B.F.aux) 2 ==:. 3)) (* level = aux 1:0; 3 undefined *) in
-    (~:port_op |: real |: (cond &: cond_ok)) &: crc_ok &: drv_ok
+    (~:port_op |: real |: (cond &: cond_ok)) &: crc_ok
   ;;
 
   (* the records muxed field by field *)
@@ -320,8 +319,10 @@ module Make (C : Comb.S) = struct
               p_op = of_int ~width:2 Tport.op_item
             ; p_f =
                 fbit Tport.f_seg |: fbit Tport.f_raw |: fbit Tport.f_last
-                |: mux2 (lv ==:. 1) (fbit Tport.f_keep) (zero fw)
-                |: mux2 (lv ==:. 2) (zero fw) (fbit Tport.f_tx)
+                (* the barrel's seg_f: the level aux bit 0, driven unless bit 1
+                   (3: released, the level high) *)
+                |: mux2 (bit lv 0) (fbit Tport.f_keep) (zero fw)
+                |: mux2 (bit lv 1) (zero fw) (fbit Tport.f_tx)
             ; p_wd = of_int ~width:16 1
             ; p_wd_care = vdd
             } )

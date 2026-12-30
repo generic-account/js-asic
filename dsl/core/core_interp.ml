@@ -207,7 +207,11 @@ module Make (D : D) = struct
         let i = ev i in
         store (table th tb) i (ev e);
         Next
-    | Crc (r, c, e, n) -> set_reg th r (E.crc c ~state:(reg th r) (ev e) n); Next
+    | Crc (r, hi, c, e, n) ->
+        let lo, h = E.crc c ~state:(reg th r) ~state1:(Option.map (reg th) hi) (ev e) n in
+        set_reg th r lo;
+        Option.iter (fun q -> set_reg th q h) hi;
+        Next
     | If (c, a, b) ->
         th.pc <- (if truth cx (ev c) then a else b) @ List.tl th.pc;
         Next
@@ -240,7 +244,7 @@ module Make (D : D) = struct
     match s with
     | Set (r, _) -> "Set " ^ r.r_name
     | Store (tb, _, _) -> "Store " ^ tb.t_name
-    | Crc (r, _, _, _) -> "Crc " ^ r.r_name
+    | Crc (r, _, _, _, _) -> "Crc " ^ r.r_name
     | If _ -> "If"
     | Goto l -> "Goto " ^ l
     | Config (p, _) -> "Config " ^ p.p_name
@@ -427,7 +431,11 @@ let coder_regs ~where (c : Core.coder) =
   let hs = if c.hunt then 1 lsl Tport.m_hs else 0 in
   let ln = if c.lanes <> [] then 1 lsl Tport.m_lanes else 0 in
   let eb = match !edges with Some e -> edge_bits e | None -> 0 in
-  let mode = level_bits lor od lor timing_mode lor es lor rsy lor hs lor ln lor eb in
+  (* edges with read_from: from the read pin (net 1, nsel), as core_lower
+     configures it: the port's own pin may be an output the chip does not
+     sense *)
+  let nsel = match (c.read_from, c.timing) with Some _, (Rate _ | Clock_out _) when es lor rsy <> 0 -> (1 lsl Tport.m_nsel) lor (1 lsl Tport.m_csel) | _ -> 0 in
+  let mode = level_bits lor od lor timing_mode lor es lor rsy lor hs lor ln lor eb lor nsel in
   let xcd = if is_nrz c.code then 0 else Linecoder.port_word c.code in
   let xr = match c.read_from with Some _ -> 1 lor (1 lsl 1) | None -> 0 in
   let xu = match c.until with Some _ -> 1 lor (2 lsl 1) | None -> 0 in
@@ -635,6 +643,7 @@ type t = {
   io : io;
   agree : (int, bool * bool) Hashtbl.t; (* a shared clock pin: the level and enable its data ports last agreed on *)
   mutable outs : out array option; (* the pins (outputs): functions of the state, which only [step] changes *)
+  driver : string option array; (* each pin's one driving instance (Core.Wiring.driver) *)
 }
 
 let reg_get inst (r : Core.reg) = I.to_int (T.reg inst.th r)
@@ -695,13 +704,14 @@ let create ?jitter ~(lookup : Ir.instance -> Core.process option) (prog : Ir.pro
         { cx; pr; th = T.thread pr })
       prog.instances
   in
-  (* one driver a pin, one port user a pin (Core.Wiring) *)
+  (* one driver a pin, one port user a pin (Core.Wiring); a pin shows its driver *)
   let placed = List.map (fun i -> (i.cx.name, i.pr, fun (p : Core.pin) -> Option.map (fun pt -> pt.phys) (List.find_opt (fun pt -> pt.pin.p_id = p.p_id) i.cx.ports))) insts in
   (match (Core.Wiring.shared_drive placed, Core.Wiring.shared_port placed) with
   | Some (k, names), _ -> unsupported "pin %s driven by %s (one driver a pin: tie two pins on the board)" (Trace.pin_name k) (String.concat " and " names)
   | None, Some (k, names) -> unsupported "pin %s a port of %s (one port user a pin: a chip pin is one port; tie two pins on the board)" (Trace.pin_name k) (String.concat " and " names)
   | None, None -> ());
-  { prog; insts; io; agree = Hashtbl.create 4; outs = None }
+  let driver = Array.init pins (Core.Wiring.driver placed) in
+  { prog; insts; io; agree = Hashtbl.create 4; outs = None; driver }
 
 let cycle t = t.io.cycle
 
@@ -748,15 +758,15 @@ let clock_agree t =
 
 let compute_outputs t =
   let o = Array.make pins { value = false; enable = false } in
-  let drv = Array.make pins false in
+  (* a pin shows its one driver (Core.Wiring); the instances reading it
+     (a slave reading SCK) do not *)
+  let shows inst k = match t.driver.(k) with None -> true | Some n -> n = inst.cx.name in
   List.iter
     (fun inst ->
       List.iter
         (fun pt ->
           let po = pout pt in
-          (* the first driver in chip order wins a pin shared by instances *)
-          if not drv.(pt.phys) then o.(pt.phys) <- { value = tb po.pin_o; enable = tb po.pin_oe || pt.uo };
-          if tb po.pin_oe then drv.(pt.phys) <- true)
+          if shows inst pt.phys then o.(pt.phys) <- { value = tb po.pin_o; enable = tb po.pin_oe || pt.uo })
         inst.cx.ports;
       List.iter
         (fun pt ->
@@ -769,8 +779,7 @@ let compute_outputs t =
               | Clock_out { clock; _ } ->
                   let ck = find_port inst.cx clock in
                   let v, e = clock_merge t inst clock in
-                  o.(ck.phys) <- { value = v; enable = e || ck.uo };
-                  if e then drv.(ck.phys) <- true (* a driver too: a later instance's port on the pin (a slave reading SCK) does not take it *)
+                  o.(ck.phys) <- { value = v; enable = e || ck.uo }
               | _ -> ());
               (* the lanes' pins show the leader's lanes *)
               List.iteri

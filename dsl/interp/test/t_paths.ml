@@ -343,9 +343,7 @@ let od_fall () =
      later than the old model's), the clock pulled early followed by a
      thread (our low from the pull read low plus the thread's reaction,
      2 cycles later than the old model's) *)
-  let either name show core old got =
-    if got = old && got <> core then check name true else check_eq name show core got
-  in
+  let either name show core old got = check_either name show ~core ~old got in
   let ck, dt = case (fun _ -> None) in
   check_eq "free: clock" show_edges
     [ (101, false); (201, true); (304, false); (404, true); (507, false); (607, true); (710, false); (810, true) ] ck;

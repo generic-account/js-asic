@@ -87,7 +87,11 @@ let stable_for c n = entry (Sentry c.k) ~mode:(Held (n - 1)) (fun a _ _ _ -> a)
 let wait_edge ?timeout c = [ Abort (`Cond c); Wait ([ (Fired c, None) ], timeout) ]
 let wait_level ?timeout c = [ Wait ([ (Level c, None) ], timeout) ]
 let within d l = Some (Within d, Some l)
-let hold_for pn ~level len = [ Put (pn, Seg { level; len = K len }, None) ]
+(* a level for len cycles: segments of at most 4095 (a port times a
+   Seg's length exactly to 4095), the last at least half the others *)
+let hold_for pn ~level len =
+  let k = (len + 4094) / 4095 in
+  List.init k (fun i -> Put (pn, Seg { level; len = K ((len / k) + if i < len mod k then 1 else 0) }, None))
 (* time passing with no pin change: a deadline-only wait (window: at least d) *)
 let delay d = Wait ([], Some (Within d, None))
 
@@ -180,12 +184,13 @@ let receive ~msb ~tmp pn items =
     (put 0 :: (if n > 1 then [ put 1 ] else []))
     @ List.concat (List.init n (fun i -> take ws.(i) @ if i + 2 < n then [ put (i + 2) ] else []))
 
-(* a CRC over fields (<= 8 bits a step) *)
-let crc_over st spec items =
+(* a CRC over fields (<= 8 bits a step); hi: a wide CRC's high half *)
+let crc_over ?hi st spec items =
+  let crc x n = Crc (st, hi, spec, x, n) in
   List.concat_map
     (function
-      | F (x, n) -> if n <= 8 then [ Crc (st, spec, R x, n) ] else [ Crc (st, spec, R x, 8); Crc (st, spec, Ext (R x, 8, n - 8), n - 8) ]
-      | C (c, n) | X (c, n, _) -> if n <= 8 then [ Crc (st, spec, K c, n) ] else [ Crc (st, spec, K (c land 0xFF), 8); Crc (st, spec, K (c lsr 8), n - 8) ])
+      | F (x, n) -> if n <= 8 then [ crc (R x) n ] else [ crc (R x) 8; crc (Ext (R x, 8, n - 8)) (n - 8) ]
+      | C (c, n) | X (c, n, _) -> if n <= 8 then [ crc (K c) n ] else [ crc (K (c land 0xFF)) 8; crc (K (c lsr 8)) (n - 8) ])
     items
 
 (* ---- UART characters (chars ~parity:`Even ~stop:1, 8 data bits) ---- *)

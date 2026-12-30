@@ -96,7 +96,7 @@ let crc_sender () =
   proc "crc_sender" [ (o, `Out) ] (fun () ->
       let c = var "c" 16 in
       [ tr "crc_const"
-          [ b "go" [ Config (o, line 20); Set (c, K 0); Crc (c, { width = 8; poly = 7; lsb = false }, K (5 lsl 1), 7);
+          [ b "go" [ Config (o, line 20); Set (c, K 0); Crc (c, None, { width = 8; poly = 7; lsb = false }, K (5 lsl 1), 7);
                      tx o ~last:true (Op (Or, K (5 lsl 8), Op (Shr, R c, K 8))) 15; End None ] ] ])
 
 let par_sender () =
@@ -104,7 +104,7 @@ let par_sender () =
   proc "par_sender" [ (o, `Out) ] (fun () ->
       let c = var "c" 16 in
       [ tr "par_const"
-          [ b "go" [ Config (o, line 20); Set (c, K 0); Crc (c, { width = 1; poly = 1; lsb = false }, K (1 lsl 5), 3);
+          [ b "go" [ Config (o, line 20); Set (c, K 0); Crc (c, None, { width = 1; poly = 1; lsb = false }, K (1 lsl 5), 3);
                      tx o ~last:true (Op (Or, K (1 lsl 1), Op (Shr, R c, K 15))) 4; End None ] ] ])
 
 (* D8: a negated edge holds at once: an entry of "not a rise" *)

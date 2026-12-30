@@ -84,21 +84,25 @@ module Make (C : Hardcaml.Comb.S) = struct
   (* a register's new value: the low r_width bits *)
   let set (r : reg) v = C.uresize (C.sel_bottom v r.r_width) 16
 
-  (* the CRC step (Crc r spec e n), width <= 16: the barrel's CRC op
-     (Bisa_sem.crc, narrow) on the register as it is, with the chip
+  (* the CRC step (Crc r hi spec e n): the barrel's CRC op (Bisa_sem.crc;
+     narrow, width <= 16; wide, 17..32, on hi : r, [state1] the high
+     half's value) on the register as it is, with the chip
      table's entry (the poly MSB-aligned in 32 bits); n <= 8 one step on
      e's low byte, n > 8 two (the low byte's 8 bits, then the high byte's
      n - 8). So the register holds the barrel's form of the state: lsb,
      reflected in its low [width] bits; msb, in its top [width] bits. And
      the bits fed are the op's: lsb, the low n bits of the byte from bit
      0; msb, the byte's bits from 7 down (n < 8: its top n bits). *)
-  let crc (c : crc) ~state v n =
+  let crc (c : crc) ~state ~state1 v n =
     if n < 1 || n > 16 then invalid_arg "Core_eval: Crc n";
-    if c.width < 1 || c.width > 16 then invalid_arg "Core_eval: Crc width (> 16: C11, open)";
+    if c.width < 1 || c.width > 32 then invalid_arg "Core_eval: Crc width";
+    let wide = c.width > 16 in
+    if wide <> Option.is_some state1 then invalid_arg "Core_eval: Crc: a width over 16 takes a register pair, and only it";
+    let hi0 = Option.value state1 ~default:(k16 0) in
     let poly32 = C.of_int ~width:32 ((c.poly lsl (32 - c.width)) land 0xFFFFFFFF) in
     let steps = if n <= 8 then [ (false, n) ] else [ (false, 8); (true, n - 8) ] in
     List.fold_left
-      (fun st (hi, bits) ->
-        fst (S.crc ~wide:C.gnd ~poly32 ~rd:st ~rd1:(k16 0) ~rb:v ~nm1:(C.of_int ~width:3 (bits - 1)) ~lsb:(C.of_bool c.lsb) ~hi:(C.of_bool hi)))
-      state steps
+      (fun (st, st1) (hi, bits) ->
+        S.crc ~wide:(C.of_bool wide) ~poly32 ~rd:st ~rd1:st1 ~rb:v ~nm1:(C.of_int ~width:3 (bits - 1)) ~lsb:(C.of_bool c.lsb) ~hi:(C.of_bool hi))
+      (state, hi0) steps
 end

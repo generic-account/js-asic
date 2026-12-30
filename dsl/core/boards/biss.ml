@@ -103,7 +103,7 @@ let encoder_master () =
           { name = l "found";
             body =
               frame ~check:[] ~tail:8
-              @ [ Set (c, K 0); Crc (c, crc6, R hi >>: 8, 8); Crc (c, crc6, R hi, 8); Crc (c, crc6, R lo >>: 8, 8); Crc (c, crc6, R lo, 8); Crc (c, crc6, R x ^: K 0x3F, 8);
+              @ [ Set (c, K 0); Crc (c, None, crc6, R hi >>: 8, 8); Crc (c, None, crc6, R hi, 8); Crc (c, None, crc6, R lo >>: 8, 8); Crc (c, None, crc6, R lo, 8); Crc (c, None, crc6, R x ^: K 0x3F, 8);
                   If (R c <>: K 0, [ Goto (fail crc_error) ], []);
                   If (bit (R x) 7 ==: K 0, [ Goto (fail encoder_error) ], []);
                   Set (warning, bit (R x) 6 ^: K 1);
