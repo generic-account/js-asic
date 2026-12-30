@@ -9144,6 +9144,7 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
                :: acc)
              st.homes [];
          chans = st.chans;
+         depths = [];
          ports =
            List.map
              (fun (key, _) ->

@@ -723,17 +723,26 @@ let status t name =
 let find_reg i name =
   match List.find_opt (fun (r : Core.reg) -> r.r_name = name) i.pr.regs with Some r -> r | None -> invalid_arg (Printf.sprintf "%s: no register %s" i.cx.name name)
 
+(* a host name wider than 16 bits is several regs, one a 16-bit word,
+   low first: [x] (word 0), [x.1], [x.2], ... (Core.host_word); a word
+   with no reg is dropped (written) or reads 0 *)
+let host_words i rname =
+  let r0 = find_reg i rname in
+  let rec more k acc = match List.find_opt (fun (r : Core.reg) -> r.r_name = Core.host_word_name rname k) i.pr.regs with Some r -> more (k + 1) (r :: acc) | None -> List.rev acc in
+  more 1 [ r0 ]
+
 let write t name rname v =
   let i = inst t name in
   if status t name = Busy then invalid_arg (name ^ ": busy");
-  let r = find_reg i rname in
-  if r.r_kind <> `Param then invalid_arg (rname ^ ": not a param");
-  T.set_reg i.th r (B.uresize v 16)
+  let rs = host_words i rname in
+  if (List.hd rs).r_kind <> `Param then invalid_arg (rname ^ ": not a param");
+  let v = B.uresize v (16 * max (List.length rs) ((B.width v + 15) / 16)) in
+  List.iteri (fun k r -> T.set_reg i.th r (B.select v ((16 * k) + 15) (16 * k))) rs
 
 let read t name rname =
   let i = inst t name in
-  let r = find_reg i rname in
-  B.sel_bottom (T.reg i.th r) r.r_width
+  let rs = host_words i rname in
+  B.concat_lsb (List.mapi (fun k (r : Core.reg) -> if k = List.length rs - 1 then B.sel_bottom (T.reg i.th r) r.r_width else T.reg i.th r) rs)
 
 let find_table i name =
   match List.find_opt (fun (x : Core.table) -> x.t_name = name) i.pr.tables with Some x -> x | None -> invalid_arg (Printf.sprintf "%s: no table %s" i.cx.name name)
@@ -752,9 +761,14 @@ let chan_of t name cname =
   let i = inst t name in
   match List.find_opt (fun c -> c.ch.c_name = cname) i.cx.chans with Some c -> c | None -> invalid_arg (Printf.sprintf "%s: no channel %s" name cname)
 
+(* a value wider than 16 bits is pushed as its 16-bit words, low first
+   (as the chip's host does: Bhost.push_ops) *)
 let push t name cname v =
   let c = chan_of t name cname in
-  if Queue.length c.q >= c.ch.depth then (c.overflow <- true; false) else (Queue.add (B.to_int v land 0xFFFF) c.q; true)
+  let n = (B.width v + 15) / 16 in
+  let v = B.uresize v (16 * n) in
+  if Queue.length c.q + n > c.ch.depth then (c.overflow <- true; false)
+  else (for k = 0 to n - 1 do Queue.add (B.to_int (B.select v ((16 * k) + 15) (16 * k))) c.q done; true)
 
 let pop t name cname =
   let c = chan_of t name cname in

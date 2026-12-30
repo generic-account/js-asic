@@ -69,7 +69,7 @@ type place = {
   port : pin -> int; (* chip port (Bisa.port_of_pin) *)
   reg_id : string -> int option; (* the old process's IR reg id of a host-visible name *)
   chan_id : string -> int option; (* the old process's IR channel id *)
-  min_period : string -> int option; (* hint: a Clock_in clock pin's shortest period (the core does not say) *)
+  min_period : string -> int option; (* hint: a Clock_in clock pin's shortest period, or a run-time Rate pin's shortest bit (the core does not say) *)
 }
 
 type env = {
@@ -325,7 +325,13 @@ let tinfo_of e k (pn : pin) (c : coder) =
   (* a coded line's bit: at least the code's fewest cells a bit (a cell is a + b) *)
   let cpb = if c.code = Linecoder.nrz then 1 else match Linecoder.cells_per_bit c.code with lo, _ -> max 1 lo | exception _ -> 1 in
   match c.timing with
-  | Rate { a; b } -> { p = k; p_top = cpb * (cv a + cv b); sample = cv a; ours_clock = false; pause = false; free = false }
+  | Rate { a = K a; b = K b } -> { p = k; p_top = cpb * (a + b); sample = a; ours_clock = false; pause = false; free = false }
+  | Rate { a; b } -> (
+      (* a run-time rate: the board's shortest bit for the pin (its
+         registry hint, as a Clock_in's min_period), else a and b of 8 *)
+      match e.pl.min_period pn.p_name with
+      | Some m -> { p = k; p_top = cpb * m; sample = (match a with K n -> n | _ -> m / 2); ours_clock = false; pause = false; free = false }
+      | None -> { p = k; p_top = cpb * (cv a + cv b); sample = cv a; ours_clock = false; pause = false; free = false })
   | Clock_in { clock; _ } ->
       let mp = match e.pl.min_period clock.p_name with Some m -> m | None -> 10 in
       ignore pn;
@@ -1017,7 +1023,7 @@ let lower ?(nregs = 6) ?(packed = fun _ -> None) ?(share = false) (pl : place) (
     pr.transactions;
   let cnt r = try Hashtbl.find counts r.r_id with Not_found -> 0 in
   (* a var the old process has by name is the host's (I.read): its home is the page *)
-  let vars = List.filter (fun r -> (r.r_kind = `Var || r.r_kind = `Flag) && cnt r > 0 && pl.reg_id r.r_name = None) pr.regs in
+  let vars = List.filter (fun r -> (r.r_kind = `Var || r.r_kind = `Flag) && cnt r > 0 && pl.reg_id (fst (Core.host_word r.r_name)) = None) pr.regs in
   let sorted = List.stable_sort (fun a b -> compare (cnt b) (cnt a)) vars in
   let max_on =
     let m = ref 0 in
@@ -1180,9 +1186,10 @@ let lower ?(nregs = 6) ?(packed = fun _ -> None) ?(share = false) (pl : place) (
   let homes =
     List.filter_map
       (fun r ->
-        match pl.reg_id r.r_name with
+        let x, k = Core.host_word r.r_name in
+        match pl.reg_id x with
         | None -> None
-        | Some id -> Some ((id, 0), match Hashtbl.find e.home r.r_id with `R k -> Lay.Reg k | `M o -> Lay.Page o))
+        | Some id -> Some ((id, k), match Hashtbl.find e.home r.r_id with `R k -> Lay.Reg k | `M o -> Lay.Page o))
       pr.regs
   in
   let lconds = List.rev e.lconds in
@@ -1190,6 +1197,7 @@ let lower ?(nregs = 6) ?(packed = fun _ -> None) ?(share = false) (pl : place) (
     { Lay.empty with
       homes;
       chans = lay_chans;
+      depths = List.map2 (fun id c -> (id, c.depth)) lay_chans chans;
       ports = List.map (fun (p, _) -> ([ pl.port p ], [], None)) pr.pins;
       tables = List.rev !tdata;
       nets = List.rev e.netl;

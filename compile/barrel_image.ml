@@ -594,7 +594,7 @@ let build ?(caps = Barrel_caps.none) ?(asks = []) ?(bank = []) ~board (members :
                       (fun id ->
                         let c = !next_ch in
                         incr next_ch;
-                        (match Hashtbl.find_opt pchans id with Some ch -> chans := !chans @ [ (c, ch, tid) ] | None -> ());
+                        (match Hashtbl.find_opt pchans id with Some (ch : Ir.channel) -> chans := !chans @ [ (c, (match List.assoc_opt id lay.depths with Some d -> let k = H.words_of_width ch.chan_width in { ch with chan_depth = (d + k - 1) / k } | None -> ch), tid) ] | None -> ());
                         c)
                       lay.chans
                   in

@@ -40,10 +40,7 @@ let pins = R.pins
 let index = R.index
 let resolve = R.resolve
 
-let lookup (ii : Ir.instance) =
-  match Jscore_boards.Registry.find ii.process.p_name with
-  | Some r -> let p = r.make () in if Jscore_compile.Core_barrel.matches ii p then Some p else None
-  | None -> None
+let lookup ii = Option.map fst (Jscore_boards.Registry.lookup ~matches:Jscore_compile.Core_barrel.matches ii)
 
 let create ?jitter prog =
   let old = R.create ?jitter prog in

@@ -3,4 +3,4 @@
 ; version (registry.ml): what e2e's E2E_CORE hook compiles instead.
 (library
  (name jscore_boards)
- (libraries jscore linecoder))
+ (libraries jscore linecoder protodsl))

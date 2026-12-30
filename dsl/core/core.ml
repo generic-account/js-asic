@@ -227,6 +227,19 @@ type process = {
 
 let version = 1
 
+(* The host interface is the old process's, by name; a host value wider
+   than 16 bits (a param or result) is several regs, one a word, low
+   first: word 0 is named [x], word k [x.k] (host_word_name). A channel
+   element wider than 16 bits is that many words in the channel, low
+   first. *)
+let host_word_name x k = if k = 0 then x else Printf.sprintf "%s.%d" x k
+
+(* [x.k] -> (x, k); any other name -> (name, 0) *)
+let host_word name =
+  match String.rindex_opt name '.' with
+  | Some i -> (match int_of_string_opt (String.sub name (i + 1) (String.length name - i - 1)) with Some k when k > 0 -> (String.sub name 0 i, k) | _ -> (name, 0))
+  | None -> (name, 0)
+
 (* ==== Window: the target's timing freedom (the one definition) ==== *)
 module Window = struct
   (* where an item put at [now] on an idle port may start (its first level on the pad) *)
