@@ -21,7 +21,11 @@
      deposit that would overrun it (the reference aborts at lnow, in zero
      time; a repeating read deposits on its grid until the Abort lands);
    - an external event (a pin, a cond entry, a channel) is taken to
-     come at lnow, the worst case.
+     come at lnow: the worst case for an item's lateness, NOT for an
+     Abort or Get of a repeating read still running (a later event
+     leaves less time before its next deposit): a program that ends such
+     a read on an external event races it (W7d, usb_ls); stop the read
+     at a port-timed point, or end it by [until].
    States are memoised at every pc, times relative to t (capped), so
    loops end when they repeat. A shared subroutine (CALL / RET, one
    level: the LR) is followed inline, its return pc in the state. *)
@@ -48,12 +52,16 @@ type st = {
   at : (int * int option) list; (* port -> the T its next item starts at *)
   trail : int list; (* the last jump targets, for reports *)
   kv : (int * int) list; (* registers of known value (loop counters: [counted]) *)
+  tv : (int * (int * int)) list; (* registers (r) and page words (1000 + off) holding a cycle (TIME, then +- constants): an At's T; with the constants added since the TIME *)
 }
 
 let copy_iss = Tr.copy
 let facts = B.issue_facts
 
 exception Miss of string
+
+(* the stamps' reach (tv_step): the most constants a path adds to a TIME *)
+let tv_reach = ref 0 and tv_seen = ref 0
 
 let get_port s p = match List.assoc_opt p s.ports with Some x -> x | None -> { ti = None; items = [] }
 let set_port s p x = { s with ports = (p, x) :: List.remove_assoc p s.ports }
@@ -72,7 +80,7 @@ let key s =
          s.ports)
   in
   (s.pc, rel s.lnow, ports, Option.map (fun v -> max (-1) (rel v)) s.tT, List.sort compare (List.map (fun (p, v) -> (p, Option.map rel v)) s.at),
-   (s.iss.base - s.t) mod (max 1 s.iss.g), List.map (fun (u, f) -> (u - s.t, f)) s.iss.last, s.lr, s.kv)
+   (s.iss.base - s.t) mod (max 1 s.iss.g), List.map (fun (u, f) -> (u - s.t, f)) s.iss.last, s.lr, s.kv, List.map (fun (l, (v, a)) -> (l, rel v, a)) s.tv)
 
 (* drop items that ended and hold no result *)
 let prune s =
@@ -111,6 +119,10 @@ let prune s =
       (fun m (_, x) -> List.fold_left (fun m i -> min m (min i.start (min i.fin i.dep))) m x.items)
       (match s.tT with Some v -> min s.t v | None -> s.t) s.ports
   in
+  (* a stamp's time further in the past than any constant a path adds to
+     one ([tv_reach], the run's fixpoint) acts as any older one: past
+     for a deadline, too late for an At *)
+  let s = { s with tv = List.map (fun (l, (v, a)) -> (l, (max v (s.t - !tv_reach - 8), a))) s.tv } in
   if s.lnow < floor - 1 then { s with lnow = floor - 1 } else s
 
 (* the end of an item's present repetition after time v *)
@@ -162,9 +174,32 @@ let in_flight (x : port) i =
     Some { i with start; dep = 0 }
   else None
 
+(* A Stamp (TIME) and the times computed from it (ADD / SUB of a
+   constant, moves, spills to page words), so an [At] from a stamp is
+   checked against its T (the window: 5 cycles ahead at least) and a
+   deadline from one resumes at it. TIME reads the cycle it issues in (as
+   ADDT now+ does here) *)
+let tv_step s (op : B.op) =
+  let get l = List.assoc_opt l s.tv in
+  let add n = Option.map (fun (v, a) -> let a = a + abs n in if a > !tv_seen then tv_seen := a; (v + n, a)) in
+  let set l v tv = let tv = List.remove_assoc l tv in match v with Some v -> (l, v) :: tv | None -> tv in
+  let v', dst =
+    match op with
+    | B.Time { rd } -> (Some (s.t, 0), Some rd)
+    | B.Alu { f = ADD; rd; ra; b = I n; _ } -> (add n (get ra), Some rd)
+    | B.Alu { f = SUB; rd; ra; b = I n; _ } -> (add (-n) (get ra), Some rd)
+    | B.Alu { f = MOV; rd; ra; _ } -> (get ra, Some rd)
+    | B.Ld { rd; off } -> (get (1000 + off), Some rd)
+    | B.St { rd; off } -> (get rd, Some (1000 + off))
+    | _ -> (None, None)
+  in
+  let tv = match dst with Some l -> set l v' s.tv | None -> s.tv in
+  (* every other register this op writes loses its time *)
+  List.fold_left (fun tv w -> if Some w = dst then tv else List.remove_assoc w tv) tv (B.effects op).w |> List.sort compare
+
 type result = { ok : bool; why : string; pauses : int; states : int }
 
-let run (pg : L.program) k ~roots =
+let run1 (pg : L.program) k ~roots =
   let cnt = counted pg in
   let trace = Sys.getenv_opt "CT_TRACE" = Some (string_of_int k) in
   let seen = Hashtbl.create 4096 in
@@ -182,12 +217,12 @@ let run (pg : L.program) k ~roots =
         if !states > (match Sys.getenv_opt "CT_BUDGET" with Some v -> int_of_string v | None -> 50_000) then (
           if Sys.getenv_opt "CT_DEBUG" <> None then (
             let h = Hashtbl.create 64 in
-            Hashtbl.iter (fun (pc, _, _, _, _, _, _, _, _) () -> Hashtbl.replace h pc (1 + try Hashtbl.find h pc with Not_found -> 0)) seen;
+            Hashtbl.iter (fun (pc, _, _, _, _, _, _, _, _, _) () -> Hashtbl.replace h pc (1 + try Hashtbl.find h pc with Not_found -> 0)) seen;
             let l = List.sort (fun (_, a) (_, b) -> compare b a) (Hashtbl.fold (fun k v a -> (k, v) :: a) h []) in
             List.iteri (fun i (pc, n) -> if i < 8 then Printf.eprintf "pc %d: %d states\n" pc n) l;
             let pcs = List.filter (fun (k, _) -> k = fst (List.hd l)) [] in ignore pcs;
             let shown = ref 0 in
-            Hashtbl.iter (fun ((pc, ln, ports, tt, at, ib, il, lr, _) as _k) () -> if pc = fst (List.hd l) && !shown < 12 then (incr shown; Printf.eprintf "  lnow %d T %s at %d iss %d/%s lr %s items %s\n" ln (match tt with Some v -> string_of_int v | None -> "-") (List.length at) ib (String.concat "," (List.map (fun (u, _) -> string_of_int u) il)) (match lr with Some r -> string_of_int r | None -> "-") (String.concat ";" (List.map (fun (p, _, its) -> Printf.sprintf "p%d:%s" p (String.concat "," (List.map (fun (a, b, _, _, _, _, d) -> Printf.sprintf "(%d,%d,%d)" a b d) its))) ports)))) seen);
+            Hashtbl.iter (fun ((pc, ln, ports, tt, at, ib, il, lr, kvv, tvv) as _k) () -> if pc = fst (List.hd l) && !shown < 12 then (incr shown; Printf.eprintf "  kv %s tv %s\n" (String.concat "," (List.map (fun (a, b) -> Printf.sprintf "%d=%d" a b) kvv)) (String.concat "," (List.map (fun (a, b, _) -> Printf.sprintf "%d=%d" a b) tvv)); Printf.eprintf "  lnow %d T %s at %d iss %d/%s lr %s items %s\n" ln (match tt with Some v -> string_of_int v | None -> "-") (List.length at) ib (String.concat "," (List.map (fun (u, _) -> string_of_int u) il)) (match lr with Some r -> string_of_int r | None -> "-") (String.concat ";" (List.map (fun (p, _, its) -> Printf.sprintf "p%d:%s" p (String.concat "," (List.map (fun (a, b, _, _, _, _, d) -> Printf.sprintf "(%d,%d,%d)" a b d) its))) ports)))) seen);
           raise (Miss "state budget"));
         try step s with Miss m when not (String.contains m '<') -> raise (Miss (m ^ " via <" ^ String.concat " " (List.map string_of_int s.trail))))
   and issue s op =
@@ -201,7 +236,8 @@ let run (pg : L.program) k ~roots =
     let op = pg.ops.(s0.pc) and m = pg.meta.(s0.pc) in
     let s = issue s0 op in
     let way = kv_branch s.kv op in
-    let s = { s with kv = kv_step cnt s.kv op } in
+    let tv0 = s.tv in
+    let s = { s with kv = kv_step cnt s.kv op; tv = tv_step s op } in
     if trace then Printf.eprintf "  pc %d t %d lnow %d %s\n" s.pc s.t s.lnow (B.show op);
     match op with
     | B.Out { p; _ } -> next (put s p m)
@@ -216,7 +252,9 @@ let run (pg : L.program) k ~roots =
         let s = if fin > min_int then wait_until { s with lnow = max s.lnow fin } (fin - pipe) else s in
         match m with L.Mcfg (_, ti) -> next (set_port s p { x with ti = Some ti }) | _ -> next s)
     | B.Addt { b = I d; base = 1 } -> next { s with tT = Some (s.t + d) }
-    | B.Addt _ | B.Sett _ -> next { s with tT = None }
+    | B.Addt { b = I d; base = 0 } -> next { s with tT = Option.map (fun v -> v + d) s.tT }
+    | B.Sett { ra } -> next { s with tT = Option.map fst (List.assoc_opt ra tv0) }
+    | B.Addt _ -> next { s with tT = None }
     | B.Wait { src0; src1; target } ->
         let when_ src =
           match B.decode_src src with
@@ -244,7 +282,7 @@ let run (pg : L.program) k ~roots =
         (* one root per handler (its first arming's port timings) *)
         if not (Hashtbl.mem armed target) then (
           Hashtbl.replace armed target ();
-          handlers := { s with pc = target; lr = None; kv = []; ports = List.map (fun (p, x) -> (p, { x with items = List.filter_map (in_flight x) x.items })) s.ports; at = [] } :: !handlers);
+          handlers := { s with pc = target; lr = None; kv = []; tv = []; ports = List.map (fun (p, x) -> (p, { x with items = List.filter_map (in_flight x) x.items })) s.ports; at = [] } :: !handlers);
         next s
     | B.Done | B.Fail _ -> ()
     | B.Call { target } ->
@@ -326,7 +364,7 @@ let run (pg : L.program) k ~roots =
   in
   try
     List.iter
-      (fun pc -> go { pc; t = 0; iss = Tr.start k; lr = None; kv = []; lnow = 0; ports = []; tT = None; at = []; trail = [] })
+      (fun pc -> go { pc; t = 0; iss = Tr.start k; lr = None; kv = []; lnow = 0; ports = []; tT = None; at = []; trail = []; tv = [] })
       roots;
     while !handlers <> [] do
       let h = !handlers in
@@ -335,6 +373,16 @@ let run (pg : L.program) k ~roots =
     done;
     { ok = true; why = ""; pauses = !pauses; states = !states }
   with Miss why -> { ok = false; why; pauses = !pauses; states = !states }
+
+(* to the fixpoint of [tv_reach]: the most a path adds to a stamp *)
+let run pg k ~roots =
+  tv_reach := 0;
+  let rec go () =
+    tv_seen := 0;
+    let r = run1 pg k ~roots in
+    if !tv_seen > !tv_reach && !tv_reach < 4200 then (tv_reach := min 4200 !tv_seen; go ()) else r
+  in
+  go ()
 
 (* the ON handlers and the transactions' entries *)
 let roots (pg : L.program) = List.sort_uniq compare (List.map snd pg.entries)

@@ -306,6 +306,22 @@ First causes found on the way (each fixed or ruled in core.ml):
 hunt pattern order (wire order; the compiler reverses), CRC form (the
 barrel op's), the coder's fresh level (the line's idle), a register
 allocation bug (Sethi-Ullman on page vars), On acts at once (fuzz.md F4).
+W7d (usb_ls at R5, 4 slots: the check passed, the RTL overran dm at
+cycle 2423): the schedule check (core_time) dropped a port's items at
+an Abort with no obligation, so a repeating read left running after the
+token's last Get deposited twice before the PABORT landed (22 cycles
+late at 4..7 slots). Now an Abort carries the overrun obligation of the
+oldest untaken result (as a Get does), and an On handler's root keeps a
+running repeating read (a deposit at the event, untaken) instead of
+assuming the handler aborts first. Residual, stated in core_time: an
+external event is taken at lnow, which for these obligations is the
+best case; a read racing an external end (usb's EOP on a cond) has an
+unbounded window the check cannot see, so the library stops the read at
+a port-timed point (usb_ls: Abort after the token's last bit) and
+`until` (W3) is the sound form. Also: a coded line's Released segment
+has the level High (DRV 3), so a word after it starts from the line's
+idle as one from idle does; Core_interp's host push splits a wide value
+into its 16-bit words as the RTL host does.
 Open: the hunt prefill on a
 dout line (W3: prefill with the idle cell), lend (`until` on a cond) in
 the RTL (W3), raw words from OUT (Bisa bump, W3).
