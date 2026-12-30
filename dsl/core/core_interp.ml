@@ -441,12 +441,24 @@ let coder_regs ~where (c : Core.coder) =
   let xu = match c.until with Some _ -> 1 lor (2 lsl 1) | None -> 0 in
   { mode; xr; xc; xu; xcd; phases }
 
+(* the interpreter's port under a coder (core.ml's: a 16-bit timer, no
+   tick; the coder's state bits and rows), and the pin's level and drive
+   a Config puts it at (its idle; a coded line's Released is High): the
+   one definition configure below and the line lemmas (verif/spec/
+   line_core.ml) use *)
+let port_params (c : Core.coder) =
+  { (if is_nrz c.code then { Port_spec.default with sb = 2; rows = 4 } else { Port_spec.default with sb = Linecoder.sb_of c.code; rows = 1 lsl Linecoder.sb_of c.code }) with w = 16; tk = 0 }
+
+let idle_pin (c : Core.coder) =
+  let rel_high = c.idle = Released && not (is_nrz c.code) in
+  (c.idle = High || rel_high, c.idle <> Released)
+
 let configure cx pt (c : Core.coder) ~ev =
   let ev x = I.to_int (ev x) in
   let r = coder_regs ~where:(cx.name ^ " " ^ pt.pin.p_name) c in
-  let rel_high = c.idle = Released && not (is_nrz c.code) in
   let a, b = match r.phases with `Rate (a, b) -> (ev a, ev b) | `K (a, b) -> (a, b) in
-  let pp = { (if is_nrz c.code then { Port_spec.default with sb = 2; rows = 4 } else { Port_spec.default with sb = Linecoder.sb_of c.code; rows = 1 lsl Linecoder.sb_of c.code }) with w = 16; tk = 0 } in
+  let pp = port_params c in
+  let lvl, drv = idle_pin c in
   let bank =
     List.init pp.rows (fun s -> if (not (is_nrz c.code)) && s < Linecoder.states c.code then I.of_bits (Linecoder.row_bits c.code s) else I.zero (Linecoder.row_w ~sb:pp.sb))
   in
@@ -462,7 +474,7 @@ let configure cx pt (c : Core.coder) ~ev =
                 port is idle: Config blocks while busy). tport's mode write
                 does not move the pin (it moves at the next event): the
                 compiler adds what makes it so *)
-             glvl = b1 (c.idle = High || rel_high); glane = I.repeat (b1 (c.idle = High)) 3; gdrv = b1 (c.idle <> Released) }
+             glvl = b1 lvl; glane = I.repeat (b1 (c.idle = High)) 3; gdrv = b1 drv }
 
 (* ---- port commands ---- *)
 
