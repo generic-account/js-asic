@@ -55,13 +55,17 @@ let device () =
       let not_se0 = levels2 dp dm (fun a b -> a || b) in
       (* SE0 held: not_se0's complement through the held entry's LUT (no SE0 entry of its own) *)
       let se0_for n = entry (Sentry not_se0.k) ~mode:(Held (n - 1)) (fun a _ _ _ -> not a) in
-      (* 30 cycles of SE0 (of the EOP's 80): the time the last byte's work needs before Data_end0 cuts in *)
+      (* 30 cycles of SE0 (of the EOP's 80): a token's EOP (the answer is timed from it) *)
       let se0_seen = se0_for 30 in
+      (* SE0 now: the end of a data packet's bits (the read line's until:
+         the repeating 1-bit read stops at the EOP, its last bit's result
+         deposited before) *)
+      let se0 = entry (Sentry not_se0.k) (fun a _ _ _ -> not a) in
       let dp_high = is_high dp in
       let bus_reset = se0_for 180 in
       let idle_j = levels2 dm dp (fun m p -> m && not p) in
       let suspend = stable_for idle_j 180_000 in
-      let usb = coder ~code:Linecoder.nrzi ~hunt:true ~idle:Released (rate (K 20) (K 20)) in
+      let usb = coder ~code:Linecoder.nrzi ~hunt:true ~until:se0 ~idle:Released (rate (K 20) (K 20)) in
       let usb_p = coder ~code:Linecoder.nrzi ~idle:Released (rate (K 20) (K 20)) in
       let report ev detail = Push (events, Op (Or, K (ev lsl 8), detail)) in
       (* both lines: D- and its complement on D+ *)
@@ -220,10 +224,12 @@ let device () =
           { name = "Ignore"; body = [ Abort (`Port dm); Wait ([ (Level se0_seen, None) ], Some (Within 6000, Some "Idle")); Wait ([ (Level not_se0, None) ], None); Goto "Idle" ] };
           { name = "Data"; body = [ Set (crc, K 0xFFFF); Set (out_count, K 0) ] @ hunt_put @ [ next_packet ~fail:"Idle_t" ] @ head_get };
           (* the first byte's bit 0 came with the head *)
-          { name = "Data_pid"; body = [ Set (n, K 7); Abort (`Cond se0_seen); On (base_on @ [ (Fired se0_seen, "Data_end0") ]) ] };
+          (* the data's end: the read stopped by until (no preemption:
+             every bit's result is taken, then the SE0, in that order) *)
+          { name = "Data_pid"; body = [ Set (n, K 7) ] };
           { name = "Data_bit";
             body =
-              [ Get (dm, b, 1) ]
+              [ Wait ([ (Result dm, None); (Level se0, Some "Data_end0") ], None); Get (dm, b, 1) ]
               @ rx_bit ~again:"Data_bit" ~err:"Data_bad"
                   ~take:[ Set (n, Op (Sub, R n, K 1)); If (Op (Ne, R n, K 0), [ Goto "Data_bit" ], []);
                           If (Op (Eq, R out_count, K 0), [ Set (pid, Op (And, R acc, K 0xFF)) ], []);
@@ -235,11 +241,11 @@ let device () =
              cannot tell apart *)
           { name = "Data_bad";
             body =
-              [ On base_on; Set (good, K 0); Abort (`Port dm);
+              [ Set (good, K 0); Abort (`Port dm);
                 If (R was_setup, [ report 5 (R out_count); Goto "Idle" ], []); report 6 (R out_count); Goto "Idle" ] };
           { name = "Data_end0";
             body =
-              [ On base_on; Abort (`Port dm); Set (good, Op (And, Op (Eq, R crc, K 0xB001), Op (And, pid_ok, Op (Eq, Ext (R pid, 0, 3), K 3))));
+              [ Abort (`Port dm); Set (good, Op (And, Op (Eq, R crc, K 0xB001), Op (And, pid_ok, Op (Eq, Ext (R pid, 0, 3), K 3))));
                 Wait ([ (Level not_se0, None) ], Some (Within (bt 3), Some "Data_bad")); Stamp t0 ] };
           { name = "Data_end"; body = [ If (R was_setup, [ Goto "Setup" ], []); Goto "Out" ] };
           { name = "Setup";

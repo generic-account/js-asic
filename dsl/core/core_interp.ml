@@ -768,9 +768,14 @@ let push t name cname v =
   let words = List.init n (fun k -> B.to_int (B.select (B.uresize v (16 * n)) ((16 * k) + 15) (16 * k))) in
   if Queue.length c.q + List.length words > c.ch.depth then (c.overflow <- true; false) else (List.iter (fun x -> Queue.add x c.q) words; true)
 
-let pop t name cname =
+(* and back: a [width]-bit host value (the old FIFO's) from its words, all or none *)
+let pop ?(width = 16) t name cname =
   let c = chan_of t name cname in
-  match Queue.take_opt c.q with Some v -> Some (bi 16 v) | None -> c.underrun <- true; None
+  let n = Js_asic.Bhost.words_of_width width in
+  if Queue.length c.q < n then (c.underrun <- true; None)
+  else
+    let ws = List.init n (fun _ -> Queue.take c.q) in
+    Some (B.uresize (B.concat_lsb (List.map (bi 16) ws)) (max width 16))
 
 let level t name cname = Queue.length (chan_of t name cname).q
 let fifo_flags t name cname = let c = chan_of t name cname in (c.overflow, c.underrun)

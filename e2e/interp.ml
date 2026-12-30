@@ -59,7 +59,7 @@ type status = R.status = Idle | Busy | Done | Failed of int | Stopped
 module Cref = struct
   module C = Jscore.Core_interp
 
-  type t = Old of R.t | Core of C.t
+  type t = Old of R.t | Core of C.t * (string -> string -> int) (* a FIFO's old width, by instance and name *)
 
   (* the core boards' registry (by the old process name), where the
      instance's host names match *)
@@ -69,20 +69,25 @@ module Cref = struct
     | None -> None
 
   let create prog =
-    if Sys.getenv_opt "E2E_REF" <> Some "old" && C.covers ~lookup prog then Core (C.create ~lookup prog) else Old (R.create prog)
+    let width inst name =
+      match List.find_opt (fun (ii : Ir.instance) -> ii.i_name = inst) prog.Ir.instances with
+      | Some ii -> Hashtbl.fold (fun _ (c : Ir.channel) acc -> if c.chan_name = name then c.chan_width else acc) (Jscompile.Barrel_image.chans_of ii.process) 16
+      | None -> 16
+    in
+    if Sys.getenv_opt "E2E_REF" <> Some "old" && C.covers ~lookup prog then Core (C.create ~lookup prog, width) else Old (R.create prog)
 
-  let status = function Old r -> R.status r | Core c -> C.status c
-  let start = function Old r -> R.start r | Core c -> C.start c
-  let stop = function Old r -> R.stop r | Core c -> C.stop c
-  let write = function Old r -> R.write r | Core c -> C.write c
-  let write_elt = function Old r -> R.write_elt r | Core c -> C.write_elt c
-  let push = function Old r -> R.push r | Core c -> C.push c
-  let pop = function Old r -> R.pop r | Core c -> C.pop c
-  let read = function Old r -> R.read r | Core c -> C.read c
-  let read_elt = function Old r -> R.read_elt r | Core c -> C.read_elt c
-  let cycle = function Old r -> R.cycle r | Core c -> C.cycle c
-  let outputs = function Old r -> R.outputs r | Core c -> C.outputs c
-  let step = function Old r -> R.step r | Core c -> C.step c
+  let status = function Old r -> R.status r | Core (c, _) -> C.status c
+  let start = function Old r -> R.start r | Core (c, _) -> C.start c
+  let stop = function Old r -> R.stop r | Core (c, _) -> C.stop c
+  let write = function Old r -> R.write r | Core (c, _) -> C.write c
+  let write_elt = function Old r -> R.write_elt r | Core (c, _) -> C.write_elt c
+  let push = function Old r -> R.push r | Core (c, _) -> C.push c
+  let pop = function Old r -> R.pop r | Core (c, w) -> fun inst name -> C.pop ~width:(w inst name) c inst name
+  let read = function Old r -> R.read r | Core (c, _) -> C.read c
+  let read_elt = function Old r -> R.read_elt r | Core (c, _) -> C.read_elt c
+  let cycle = function Old r -> R.cycle r | Core (c, _) -> C.cycle c
+  let outputs = function Old r -> R.outputs r | Core (c, _) -> C.outputs c
+  let step = function Old r -> R.step r | Core (c, _) -> C.step c
 end
 
 type t = {
@@ -210,7 +215,14 @@ let pop_slack (prog : Ir.program) =
 
 (* ---------------- The closed-loop reference ---------------- *)
 
-let hex b = Printf.sprintf "%x" (B.to_int b)
+(* a value wider than an int (usb_ls's 68-bit ep0_in) whole: the closed
+   loop reads its pushes back from these *)
+let hex b =
+  if B.width b <= 62 then Printf.sprintf "%x" (B.to_int b)
+  else
+    let s = Hardcaml.Constant.to_hex_string ~signedness:Unsigned (B.to_constant b) in
+    let rec strip i = if i < String.length s - 1 && s.[i] = '0' then strip (i + 1) else i in
+    String.sub s (strip 0) (String.length s - strip 0)
 let show_status = function Idle -> "idle" | Busy -> "busy" | Done -> "done" | Failed k -> Printf.sprintf "failed %d" k | Stopped -> "stopped"
 
 (* the cycles between the chip's taking a start (its frame's end) and the
@@ -246,7 +258,9 @@ let cwhen_idle t inst f = if Queue.is_empty t.cwait && Cref.status t.c inst <> B
 
 let crefuse t what e = if t.cnote = "" then t.cnote <- Printf.sprintf "the closed-loop reference refused %s: %s" what (Printexc.to_string e)
 
-let cbits t inst name v = B.of_int ~width:(Option.value ~default:62 (Hashtbl.find_opt t.widths (inst, name))) (int_of_string ("0x" ^ v))
+let cbits t inst name v =
+  let w = Option.value ~default:62 (Hashtbl.find_opt t.widths (inst, name)) in
+  if w <= 62 then B.of_int ~width:w (int_of_string ("0x" ^ v)) else B.of_hex ~width:w v
 
 (* the pops waiting, in order; each tried once a cycle until its last *)
 let cpops_run t now =

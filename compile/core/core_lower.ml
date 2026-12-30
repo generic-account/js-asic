@@ -498,7 +498,14 @@ let put e (pn : pin) (it : item) (at : reg option) =
       let rel_high = e.coder_pkg && match coder_of e pn with Some c -> not (is_nrz c.code) | None -> false in
       emit e ~m:(Mseg 0) (B.Drv { p = k; level = (match level with `Low -> 0 | `High -> 1 | _ -> if rel_high then 3 else 2) })
   | Seg { level; len } ->
-      let c = match len with K n -> n | _ -> 1 in
+      (* the schedule check's shortest: a constant; r + c with r's every
+         value (its width) inside the timer: c; else 1 *)
+      let c =
+        match len with
+        | K n -> n
+        | Op (Add, R r, K c) | Op (Add, K c, R r) when c >= 1 && c + (1 lsl r.r_width) - 1 <= 4095 -> c
+        | _ -> 1
+      in
       (match len with K n when n > 4095 -> unsup "Seg of %d cycles (the port's timer has 12 bits)" n | _ -> ());
       let r = opnd e 0 len in
       (* a coded line's Released is High (core.ml; Core_interp's rule too):

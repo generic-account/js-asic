@@ -13,6 +13,13 @@ let all =
     ("m_receiver", { make = Coded.m_receiver; min_period = [] });
     ("manch_skipper", { make = Coded.m_skipper; min_period = [] });
     ("nrzi_sender", { make = Coded.nrzi_sender; min_period = [] });
-    ("nrzi_receiver", { make = Coded.nrzi_receiver; min_period = [] }) ]
+    ("nrzi_receiver", { make = Coded.nrzi_receiver; min_period = [] });
+    ("stuff_sender", { make = Coded.stuff_sender; min_period = [] });
+    ("stuff_receiver", { make = Coded.stuff_receiver; min_period = [] });
+    ("table_sender", { make = Coded.table_sender; min_period = [] });
+    ("strip", { make = Pulses.strip; min_period = [] });
+    ("esc_driver", { make = Pulses.esc_driver; min_period = [] });
+    ("ir_tx", { make = Ir.ir_tx; min_period = [] });
+    ("ir_rx", { make = Ir.ir_rx; min_period = [] }) ]
 
 let find name = List.assoc_opt name all

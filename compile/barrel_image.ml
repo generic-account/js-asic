@@ -943,6 +943,13 @@ let build ?(caps = Barrel_caps.none) ?(asks = []) ?(bank = []) ~board (members :
           | Pcfg ({ reg = 0; b = I v; _ } as x) when v land pm_ck <> 0 -> Pcfg { x with b = I ((v land lnot 0xC0) lor (net ((v lsr 6) land 3) lsl 6)) }
           | Pcfg ({ reg = 3; sub; b = I v; _ } as x) when sub = x_rnet && v land 1 = 1 -> Pcfg { x with b = I ((v land lnot 6) lor (net ((v lsr 1) land 3) lsl 1)) }
           | Pcfg ({ reg = 3; sub; b = I v; _ } as x) when sub = Js_asic.Tport.x_until && v land 1 = 1 -> Pcfg { x with b = I ((v land lnot 6) lor (net ((v lsr 1) land 3) lsl 1)) }
+          | Pcfg { reg = 3; sub; b = R r; _ } as o
+            when (sub = x_rnet || sub = Js_asic.Tport.x_until) && k > base && (match prog.(k - 1) with Ldi { rd; imm } -> rd = r && imm land 1 = 1 | _ -> false) ->
+              (* an extended register's value too wide for the immediate
+                 form (sub >= 4: core_lower's LDI r; PCFG r, adjacent):
+                 the LDI's net renumbered *)
+              (match prog.(k - 1) with Ldi ({ imm = v; _ } as l) -> prog.(k - 1) <- Ldi { l with imm = (v land lnot 6) lor (net ((v lsr 1) land 3) lsl 1) } | _ -> ());
+              o
           | Pcfg { reg; sub; b = R _; _ } when (reg = 0 || (reg = 3 && (sub = x_rnet || sub = Js_asic.Tport.x_until))) && Array.length nets > 0 ->
               problem "%s: a register-form PCFG of a net field (the image cannot renumber its nets)" name;
               prog.(k)

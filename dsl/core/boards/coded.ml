@@ -89,3 +89,53 @@ let nrzi_receiver () =
                     Put (rx, Word { v = K 0x80; n = K 8; drive = false; read = true; check = `No; rep = false; last = true; raw = false }, None);
                     Get (rx, r, 8);
                     Push (got, R r) ] } ] } ])
+
+(* ---- t_paths.ml stuffing: after 3 equal bits their complement, 20
+   cycles a bit, MSB first. A code of its own (Linecoder's CAN code with
+   3 for 5: din / dout, a cell a change or not, the row the run) ---- *)
+
+let stuff3 =
+  Linecoder.mk ~din:true ~dout:true "stuff after 3"
+    (Array.init 4 (fun r ->
+         if r = 0 then [| Linecoder.e false true 1; Linecoder.e true true 1 |]
+         else if r < 3 then [| Linecoder.e false true (r + 1); Linecoder.e true true 1 |]
+         else [| Linecoder.e true false 1; Linecoder.e true false 1 |]))
+
+let stuff_sender () =
+  let tx = pin "tx" in
+  proc "stuff_sender" [ (tx, `Out) ] (fun () ->
+      let b = param "b" 8 in
+      [ { tr_name = "stuff_send";
+          blocks = [ { name = "send"; body = [ Config (tx, coder ~idle:High ~msb:true ~code:stuff3 (rate (K 10) (K 10))); Put (tx, tx_word ~last:true (R b) 8, None) ] } ] } ])
+
+(* the old receive waits for rx's fall, then reads: the word starts at the
+   fall (start_on). A 4th equal bit is a violation of the code: the port's
+   mis flag, the old ~else_ (Bad: 1 @ r, r not written) *)
+let stuff_receiver () =
+  let rx = pin "rx" in
+  proc "stuff_receiver" [ (rx, `In) ] (fun () ->
+      let r = var "r" 8 and v = var "v" 8 in
+      let sgot = chan ~to_host:true "sgot" in
+      [ { tr_name = "stuff_receive";
+          blocks =
+            [ { name = "Go";
+                body =
+                  [ Config (rx, coder ~msb:true ~start_on:Fall ~code:stuff3 (rate (K 10) (K 10)));
+                    Put (rx, rx_word ~last:true 8, None);
+                    Wait ([ (Flag rx, Some "Bad"); (Result rx, None) ], None);
+                    Get (rx, v, 8); Set (r, R v); Push (sgot, R r); End None ] };
+              { name = "Bad"; body = [ Abort (`Port rx); Push (sgot, Op (Or, K 0x100, R r)) ] } ] } ])
+
+(* ---- t_lower.ml table_nrzi: NRZI on a pulse line (b1 = 0 changes the
+   level: from idle low, a 1), the symbol the level's: high 200 low 100
+   for 1, high 100 low 200 for 0: 3 cells of 100, high, the level, low
+   (Linecoder's ws2812 code). The NRZI of one bit from idle low is its
+   complement (here in the thread: the code's cells are not the bit's) ---- *)
+
+let table_sender () =
+  let t = pin "t" in
+  proc "table_sender" [ (t, `Out) ] (fun () ->
+      let b1 = param "b1" 1 in
+      [ { tr_name = "nrzi_send";
+          blocks =
+            [ { name = "send"; body = [ Config (t, coder ~idle:Low ~code:Linecoder.ws2812 (rate (K 50) (K 50))); Put (t, tx_word ~last:true (Op (Xor, R b1, K 1)) 1, None) ] } ] } ])

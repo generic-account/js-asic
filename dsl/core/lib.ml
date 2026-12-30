@@ -75,7 +75,11 @@ let stable_for c n = entry (Sentry c.k) ~mode:(Held (n - 1)) (fun a _ _ _ -> a)
 let wait_edge ?timeout c = [ Abort (`Cond c); Wait ([ (Fired c, None) ], timeout) ]
 let wait_level ?timeout c = [ Wait ([ (Level c, None) ], timeout) ]
 let within d l = Some (Within d, Some l)
-let hold_for pn ~level len = [ Put (pn, Seg { level; len = K len }, None) ]
+(* a level for len cycles: segments of at most 4095 (a port times a
+   Seg's length exactly to 4095), the last at least half the others *)
+let hold_for pn ~level len =
+  let k = (len + 4094) / 4095 in
+  List.init k (fun i -> Put (pn, Seg { level; len = K ((len / k) + if i < len mod k then 1 else 0) }, None))
 (* time passing with no pin change: a deadline-only wait (window: at least d) *)
 let delay d = Wait ([], Some (Within d, None))
 
