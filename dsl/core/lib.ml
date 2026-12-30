@@ -180,3 +180,15 @@ let crc_over st spec items =
 
 (* start 0, data LSB first, even parity, stop 1: an 11-bit word *)
 let char_word byte = Op (Or, Op (Shl, R byte, K 1), Op (Or, Op (Shl, Par (R byte), K 9), K 0x400))
+
+(* ---- the host's byte packing, the thread's side (Host_bytes) ---- *)
+
+(* blocks [name ^ "_frame"], [name ^ "_lo"], [name ^ "_hi"]: pop a frame
+   of Host_bytes.pack's form from [ch] and run [body] with each byte in
+   [byte] (8 bits) in order, then the next frame; [count], [word]: 16-bit
+   vars *)
+let unpack_bytes ~name ch ~count ~word ~byte body =
+  let next l = [ Set (count, Op (Sub, R count, K 1)); If (Op (Eq, R count, K 0), [ Goto (name ^ "_frame") ], [ Goto l ]) ] in
+  [ { name = name ^ "_frame"; body = [ Pop (ch, count); If (Op (Eq, R count, K 0), [ Goto (name ^ "_frame") ], []) ] };
+    { name = name ^ "_lo"; body = (Pop (ch, word) :: Set (byte, Ext (R word, 0, 8)) :: body) @ next (name ^ "_hi") };
+    { name = name ^ "_hi"; body = (Set (byte, Ext (R word, 8, 8)) :: body) @ next (name ^ "_lo") } ]
