@@ -18,10 +18,9 @@
    - X+1 (W): the port / cond commands, the result taken (p_rd), the
      retry (replay) equal the spec's; T's flags, T, LR, ~on entries,
      running / done / failed / err equal the spec's X part;
-   - X+2: T's registers and its stash equal the spec's final state.
+   - X+2: T's registers equal the spec's final state.
    Frame (every cycle): T's context changes only by T's X (or the host's
-   start / stop of T), its registers only by T's W write, its stash only
-   by T. Lemmas: T reached is the ISA's sticky (a ghost), the time base
+   start / stop of T), its registers only by T's W write. Lemmas: T reached is the ISA's sticky (a ghost), the time base
    steps by 1, a cancelled op in W does nothing.
 
    Assumptions: the host starts / stops T only with nothing of T in F,
@@ -66,7 +65,6 @@ let classes : (string * (Signal.t -> Signal.t)) list =
     ; "STX", is B.op_stx
     ; "PUSH", is B.op_push
     ; "POP", is B.op_pop
-    ; "CHK", is B.op_chk
     ; "OUT", (fun w -> is B.op_out w &: ~:(at w))
     ; "AT", (fun w -> is B.op_out w &: at w)
     ; "DRV", is B.op_drv
@@ -79,7 +77,6 @@ let classes : (string * (Signal.t -> Signal.t)) list =
     ; "PSTAT_C", (fun w -> is B.op_pstat w &: cond w)
     ; "PABORT", (fun w -> is B.op_pabort w &: ~:(cond w))
     ; "PABORT_C", (fun w -> is B.op_pabort w &: cond w)
-    ; "OUTC", is B.op_outc
     ; "INC", is B.op_inc
     ; "TIME", is B.op_time
     ; "SETT", is B.op_sett
@@ -135,7 +132,6 @@ let create (i : _ I.t) : _ O.t =
       ; vec = sel (List.nth_exn pr.pr_on_vec k)
       })
   in
-  let stash_mine = pr.pr_stash_v &: (pr.pr_stash_tid ==: tid) in
   let arch regs : S.st =
     { regs
     ; fl = { z = bit fl4 0; c = bit fl4 1; n = bit fl4 2; p = bit fl4 3 }
@@ -146,8 +142,6 @@ let create (i : _ I.t) : _ O.t =
     ; done_ = sel pr.pr_done
     ; failed = sel pr.pr_failed
     ; err = sel pr.pr_err
-    ; stash_v = stash_mine
-    ; stash_d = pr.pr_stash_d
     }
   in
   (* the RF with W's write of this cycle *)
@@ -181,7 +175,6 @@ let create (i : _ I.t) : _ O.t =
     ; c_q = bi.c_q
     ; t_ok = bi.ch_t_ok
     ; t_addr = bi.ch_t_addr
-    ; stash_other = pr.pr_stash_other
     ; page = sel pr.pr_pages
     ; polys = pr.pr_polys
     }
@@ -267,14 +260,12 @@ let create (i : _ I.t) : _ O.t =
     &: n "w_ctx" (ctx_eq (arch rf) x1.st')
   in
   ignore (n "v1" v1, n "word1" word1, n "spec_wd" fin.wd, n "spec_f" fin.f, n "spec_retry" fin.retry);
-  (* ---- X+2: registers and stash *)
+  (* ---- X+2: registers *)
   let v2 = r v1 in
   let fin2 = S.zip_st (fun a _ -> r a) fin.st_f fin.st_f in
   let word2 = r word1 in
   let r_ok =
     n "r_regs" (List.fold2_exn rf fin2.regs ~init:vdd ~f:(fun acc a b -> acc &: (a ==: b)))
-    &: n "r_stash" ((stash_mine ==: fin2.stash_v)
-    &: implies stash_mine (pr.pr_stash_d ==: fin2.stash_d))
   in
   List.iteri fin2.regs ~f:(fun j v -> ignore (n (Printf.sprintf "spec_r%d" j) v, n (Printf.sprintf "rtl_r%d" j) (List.nth_exn rf j)));
   ignore (n "v2" v2, n "word2" word2);
@@ -294,8 +285,6 @@ let create (i : _ I.t) : _ O.t =
     implies (~:x_prev &: ~:host_prev) (ctx_eq ctx_now ctx_prev)
     &: implies (~:w_prev &: ~:host_prev)
          (List.fold2_exn ctx_now.regs ctx_prev.regs ~init:vdd ~f:(fun acc a b -> acc &: (a ==: b)))
-    &: implies (~:x_prev &: ~:w_prev &: ~:host_prev)
-         ((ctx_now.stash_v ==: ctx_prev.stash_v) &: implies ctx_now.stash_v (ctx_now.stash_d ==: ctx_prev.stash_d))
   in
   (* a cancelled op in W does nothing *)
   let cancelled_w = mine_w_any &: ~:v1 in
