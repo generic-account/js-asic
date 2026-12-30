@@ -6,8 +6,9 @@
    FIFOs response / srq / commands, var awake (a soft flag), pin sen_sdi,
    transaction serve.
 
-   The line: 1200 baud (50000 cycles a bit: Rate 25008 + 24992, the
-   tick's multiples of 16), 7E1 words of 10 bits in the coder's inverted
+   The line: 1200 baud (50000 cycles a bit: Rate 24000 + 26000, the
+   tick's multiples of 16; read 48% into a bit: a host waiting on the
+   v1 machine's end, which reads earlier than mid-bit, finds us done), 7E1 words of 10 bits in the coder's inverted
    NRZ (marking low), tri-state at rest (released; the sensor's pull-down
    marks it); a receive re-arms at each start bit's rise (start_on). Break
    and marking are segments. The windows are deadlines on the next start
@@ -23,9 +24,9 @@ open Lib
 
 let bit = 50_000
 let char_len = 10 * bit
-let stop_read = (9 * bit) + 25_008 (* a word's last read, from its start *)
+let stop_read = (9 * bit) + 24_000 (* a word's last read, from its start *)
 let bang = 0x21 and cr = 0x0D and lf = 0x0A
-let line ?start_on () = coder ~idle:Released ?start_on ~code:(Linecoder.inverted Linecoder.nrz) (rate (K 25_008) (K 24_992))
+let line ?start_on () = coder ~idle:Released ?start_on ~code:(Linecoder.inverted Linecoder.nrz) (rate (K 24_000) (K 26_000))
 let ch7 v = fst (Lib_async.char_word ~parity:`Even ~bits:7 v)
 let lvl p l = Put (p, Seg { level = l; len = K 0 }, None)
 let rx_char ~p = [ Put (p, rx_word ~rep:true 10, None) ]
@@ -61,7 +62,7 @@ let recorder () =
             body =
               [ If (framing w, [ Goto (p ^ "Garbled") ], []); Set (rc, rdata w); If (parity_bad w, [ Set (bad, K 1) ], []);
                 Push (answer, Op (Or, Op (Shl, parity_bad w, K 7), R rc)); Set (nin, Op (Add, R nin, K 1));
-                If (Op (Eq, R rc, K lf), [ If (R bad, [ Goto (p ^ "Garbled") ], []); end_attempt 0; Set (chars_in, R nin); End None ], []) ] };
+                If (Op (Eq, R rc, K lf), [ If (R bad, [ Goto (p ^ "Garbled") ], []); end_attempt 0; Set (chars_in, R nin); Abort (`Port rec_sdi); End None ], []) ] };
           { name = p ^ "Next"; body = next ~d:(char_len + 99_600 - stop_read) ~late:(p ^ "Garbled") @ [ Goto (p ^ "Got") ] };
           { name = p ^ "Garbled"; body = [ end_attempt 1; Goto (p ^ "Retry") ] } ]
       in
@@ -84,7 +85,7 @@ let recorder () =
                   @ [ Put (rec_sdi, tx_word (ch7 (R c)) 10, None); If (Op (Eq, R c, K bang), [ Goto "Sent" ], []);
                       If (Op (Eq, Op (Or, Op (Or, R out.(0), R out.(1)), Op (Or, Op (Or, R out.(2), R out.(3)), Op (Or, R out.(4), R out.(5)))), K 0), [ End (Some 1) ], []); Goto "Char" ] };
               (* the response's start within 16.67 ms of the command's end *)
-              { name = "Sent"; body = sent rec_sdi @ rx_char ~p:rec_sdi };
+              { name = "Sent"; body = sent rec_sdi @ rx_char ~p:rec_sdi @ [ Goto "Reply" ] };
               { name = "Retry";
                 body =
                   [ Abort (`Port rec_sdi); Set (tries, Op (Add, R tries, K 1)); If (Op (Eq, R tries, R tries_max), [ End (Some 0) ], []);
@@ -92,7 +93,7 @@ let recorder () =
             @ reply "" (next ~d:1_000_200 ~late:"Retry" @ [ Goto "Got" ]) };
         { tr_name = "listen";
           blocks =
-            listen_wait @ [ { name = "l:Retry"; body = [ End (Some 0) ] }; { name = "l:first"; body = [ Set (nin, K 0); Set (bad, K 0); Get (rec_sdi, w, 10) ] } ]
+            listen_wait @ [ { name = "l:Retry"; body = [ Abort (`Port rec_sdi); End (Some 0) ] }; { name = "l:first"; body = [ Set (nin, K 0); Set (bad, K 0); Get (rec_sdi, w, 10) ] } ]
             @ List.filter (fun (b : block) -> b.name <> "l:Reply") (reply "l:" []) } ])
 
 let sensor () =
@@ -144,7 +145,7 @@ let sensor () =
                       If (Op (Eq, Ext (R so, 0, 7), K lf), sent sen_sdi @ rearm @ [ Goto "Cmd" ], []); Goto "Talk" ] };
                 { name = "Ack"; body = [ On [ (Level break_seen, "Woke") ]; lvl sen_sdi `Low ] } ]
             @ at_blocks "a:at" ([ Put (sen_sdi, tx_word (ch7 (R address)) 10, Some k.t); tx (K cr); tx (K lf) ] @ sent sen_sdi @ rearm @ [ Goto "Cmd" ])
-            @ [ { name = "Srq_mark"; body = [ On [ (Level break_seen, "Woke") ]; lvl sen_sdi `Low; delay 504_000; Pop (srq, s7); tx (R s7) ] };
+            @ [ { name = "Srq_mark"; body = [ On [ (Level break_seen, "Woke") ]; Abort (`Port sen_sdi); lvl sen_sdi `Low; delay 504_000; Pop (srq, s7); tx (R s7) ] };
                 { name = "Srq_talk"; body = [ If (Op (Eq, R s7, K lf), sent sen_sdi @ rearm @ [ Goto "Cmd" ], []); Pop (srq, s7); tx (R s7); Goto "Srq_talk" ] } ] } ])
 
 let all = [ ("recorder", recorder, []); ("sensor", sensor, []) ]
