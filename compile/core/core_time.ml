@@ -331,13 +331,33 @@ let run1 (pg : L.program) k ~roots =
            each deadline, or moves it on with ADDT T+): forgotten after it,
            else a loop through a WAIT without a deadline keeps an old T and
            its states never repeat *)
-        let resume ev pc =
+        (* resumed by its other source at e, a result port this WAIT
+           also waits on held no result then (an event wins in its
+           cycle): its next deposit is after e *)
+        let rxv src = match B.decode_src src with S_rxv p -> Some p | _ -> None in
+        let none_by e other s =
+          match rxv other with
+          | Some p when other <> B.src_none ->
+              let x = get_port s p in
+              (* a repeating word's grid moves with it (start: dep less its reads, as put_t lays them) *)
+              let ti = pt x in
+              let mv i = if i.read && i.dep < inf && i.dep <= e then { i with dep = e + 1; start = (if i.rep then e + 1 - ((i.n - 1) * ti.p_top) - ti.sample else i.start) } else i in
+              set_port s p { x with items = List.map mv x.items }
+          | _ -> s
+        in
+        let resume ev other pc =
           match ev with
           | None -> ()
-          | Some (e, sp) -> List.iter (fun (d, s) -> let e = e + d in at_pc (wait_until { s with lnow = max s.lnow e; tT = None } (max e s.t)) pc) (settle s e sp)
+          | Some (e, sp) ->
+              List.iter
+                (fun (d, s) ->
+                  let e = e + d in
+                  let s = if rxv other <> None then none_by e other s else s in
+                  at_pc (wait_until { s with lnow = max s.lnow e; tT = None } (max e s.t)) pc)
+                (settle s e sp)
         in
-        resume (when_ src0) (s.pc + 1);
-        if src1 <> B.src_none then resume (when_ src1) target
+        resume (when_ src0) src1 (s.pc + 1);
+        if src1 <> B.src_none then resume (when_ src1) src0 target
     (* a channel op may block: it ends no earlier than it issues *)
     | B.Pop _ | B.Push _ -> next { s with lnow = max s.lnow s.t }
     | B.Cin _ -> next s

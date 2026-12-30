@@ -73,7 +73,7 @@ type place = {
   port : pin -> int; (* chip port (Bisa.port_of_pin) *)
   reg_id : string -> int option; (* the old process's IR reg id of a host-visible name *)
   chan_id : string -> int option; (* the old process's IR channel id *)
-  min_period : string -> int option; (* hint: a Clock_in clock pin's shortest period (the core does not say) *)
+  min_period : string -> int option; (* hint: a Clock_in clock pin's shortest period, or a run-time Rate pin's shortest bit (the core does not say) *)
 }
 
 type env = {
@@ -373,7 +373,13 @@ let tinfo_of e k (pn : pin) (c : coder) =
   (* a coded line's bit: at least the code's fewest cells a bit (a cell is a + b) *)
   let cpb = if c.code = Linecoder.nrz then 1 else match Linecoder.cells_per_bit c.code with lo, _ -> max 1 lo | exception _ -> 1 in
   match c.timing with
-  | Rate { a; b } -> { p = k; p_top = cpb * (cv a + cv b); sample = cv a; ours_clock = false; pause = false; free = false }
+  | Rate { a = K a; b = K b } -> { p = k; p_top = cpb * (a + b); sample = a; ours_clock = false; pause = false; free = false }
+  | Rate { a; b } -> (
+      (* a run-time rate: the board's shortest bit for the pin (its
+         registry hint, as a Clock_in's min_period), else a and b of 8 *)
+      match e.pl.min_period pn.p_name with
+      | Some m -> { p = k; p_top = cpb * m; sample = (match a with K n -> n | _ -> m / 2); ours_clock = false; pause = false; free = false }
+      | None -> { p = k; p_top = cpb * (cv a + cv b); sample = cv a; ours_clock = false; pause = false; free = false })
   | Clock_in { clock; _ } ->
       let mp = match e.pl.min_period clock.p_name with Some m -> m | None -> 10 in
       ignore pn;
@@ -414,7 +420,7 @@ let code_regs e (pn : pin) (c : coder) =
       unsup "a Manchester read on %s: manch mode is not the coder (package R5)" pn.p_name;
     (bit Tp.m_manch true, []))
   else if c.code = Linecoder.nrzi then (
-    if not (Js_asic.Bchip.port_feat (port e pn)).Tp.code then
+    if not (Js_asic.Bchip.pin_feat (port e pn)).Tp.code then
       unsup "code nrzi on %s: port %d has neither the code table nor the coder (package %s)" pn.p_name (port e pn) Chip_pkg.Pkg.current.name;
     (0, Tp.Code.regs Tp.Code.nrzi))
   else unsup "code %s: needs the coder bank (package R5)" c.code.Linecoder.name
@@ -1292,6 +1298,7 @@ let lower ?(nregs = 6) ?(packed = fun _ -> None) ?(share = false) (pl : place) (
     { Lay.empty with
       homes;
       chans = lay_chans;
+      depths = List.map2 (fun id c -> (id, c.depth)) lay_chans chans;
       ports = List.map (fun (p, _) -> ([ pl.port p ], [], None)) pr.pins;
       tables = List.rev !tdata;
       nets = List.rev e.netl;

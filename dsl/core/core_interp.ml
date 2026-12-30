@@ -670,7 +670,8 @@ let outputs t =
               | Clock_out { clock; _ } ->
                   let ck = find_port inst.cx clock in
                   let v, e = clock_merge t inst clock in
-                  o.(ck.phys) <- { value = v; enable = e || ck.uo }
+                  o.(ck.phys) <- { value = v; enable = e || ck.uo };
+                  if e then drv.(ck.phys) <- true (* a driver too: a later instance's port on the pin (a slave reading SCK) does not take it *)
               | _ -> ());
               (* the lanes' pins show the leader's lanes *)
               List.iteri
