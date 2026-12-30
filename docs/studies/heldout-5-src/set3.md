@@ -22,7 +22,7 @@ How each column was measured:
 | 7b | I2S TDM fast (tdm_fast_board: rx_all, tx_all) | as-is | 13, 15 | 18, 19 | 1, 1 checked | fits 56 w | 0 fail | **PASS** (11440 cycles) | 17+14 / 1+1 / FAIL |
 | 8 | 1-Wire overdrive (onewire_od_board) | as-is | 177 | 275 | 1 checked | fits 290 w | 0 fail | GCE run (300k) | workaround / 196 / 1-2 / FAIL (open-loop artefact) |
 | 9 | CRSF (crsf_board) | as-is (the host checks the CRC, as the old did) | 62 | 99 | 1 checked | fits 114 w | 0 fail | GCE run (500k) | workaround / 137 / 1 (2 pins) / FAIL (`frames` pop empty) |
-| 10 | Oregon v2.1 (oregon_board: tx, rx) | core gap (compiler: no hunt on multi-cell codes; NRZ cells + software decode instead) | 21, 26 | 108, 85 | 1, 1 checked | fits 212 w, 2 sl | ORESULT | GCE run (45M) | workaround / 230+310 / 1+1 / inconclusive |
+| 10 | Oregon v2.1 (oregon_board: tx, rx) | core gap (compiler: no hunt on multi-cell codes; NRZ cells + software decode instead) | 21, 24 | 108, 82 | 1, 1 checked | fits 209 w, 2 sl | 0 fail (about 40 min: 41M cycles) | GCE run (45M) | workaround / 230+310 / 1+1 / inconclusive |
 | 11 | S.BUS2 sensor (sbus2_board: 2 sensors) | as-is | 74, 74 | 178, 178 | 4, 4 checked | fits 393 w, 8 sl | 0 fail | GCE run (3.5M) | workaround / 375 / 1 / FAIL (ui0 overrun) |
 | 12 | Tamagawa T-format (tamagawa_board) | as-is | 195 | 359 | 4 checked | fits 374 w | 0 fail | **PASS** (25994 cycles, 48 s) | workaround / 373 / 1 / FAIL |
 | 13 | EnDat 2.2 at 2 MHz (endat_board) | core gap (Core_interp reset artefact) | 153 | 324 | 8 checked (ENDAT_MIN_HALF=15; 6/8/10/12 UNCHECKED: clock pause in the hunt / word loop) | fits 330 w, 8 sl | **4 fail**, all from the first transaction's reset artefact (below); the round-trip delay is compensated (reads right up to 12 cycles at 2 MHz) | GCE run (1M) | workaround, no delay compensation / 202 / >8 at 2 MHz / SKIP at 2 MHz |
@@ -33,10 +33,10 @@ How each column was measured:
 
 Counts:
 - 16 protocols: 11 as-is, 1 lib, 4 core gap, 0 ISA/HW gap. The one HW limit is the rdm pair variant: R5's 6 channels.
-- Core_interp: 14 of 16 pass. uart_flow fails by 1 cycle of CTS latency; endat fails only from the reset artefact. Oregon: ORESULT.
+- Core_interp: 14 of 16 pass (oregon included). uart_flow fails by 1 cycle of CTS latency; endat fails only from the reset artefact.
 - Local e2e: 3 PASS (psi5, tamagawa, i2s fast) and 1 FAIL (i2s masked). The other 12 benches are GCE runs, with the caps in list3.txt.
 
-The "core ... PASS/FAIL" lines compare the board against the old interpreter in lockstep. They are informative only. They fail for tamagawa, endat, swim, tm1637, usb_pd, rdm, apa102 and onewire_od. In every case the cause is different transaction timing: a different turnaround, the clock's first phase, or "params are written while idle" once the old program's transaction ends earlier. None is a bench failure.
+The "core ... PASS/FAIL" lines compare the board against the old interpreter in lockstep. They are informative only. They fail for tamagawa, endat, swim, tm1637, usb_pd, rdm, apa102, onewire_od and oregon. In every case the cause is different transaction timing: a different turnaround, the clock's first phase, or "params are written while idle" once the old program's transaction ends earlier. None is a bench failure.
 
 ## Gaps by layer
 
@@ -75,7 +75,7 @@ The "core ... PASS/FAIL" lines compare the board against the old interpreter in 
   - B: accept 5 (the spec has no 4-cycle bound; the old bench does).
 - **Port rules found by porting.** These are not bugs; they should be in the core.ml comment or a lib note.
   - A Config leaves a len-0 idle item current. So a second Put on a segment pin behind an `At t` item blocks until t. Put the other ports' At items first (tamagawa, sbus2: UNCHECKED → checked at 4 slots).
-  - A hunting word's result is the n cells **after** its pattern (usb_pd read the SOP twice until fixed).
+  - A hunting word's result is the n cells **after** its pattern (usb_pd compared the SOP one word late, and oregon lost its first nibble, until both were fixed).
   - The result of a runtime-length LSB-first word is left-aligned (endat).
   - A runtime Seg length is bounded by its register's width (swim: Ext to 8 bits).
 - **A cond's Fired lags the port's deposit** (oregon / psi5 timing notes). It is informative only.
@@ -108,7 +108,7 @@ ops i2s_tdm_fast tdm_tx_all: ADDT=1 BNEI=2 DONE=1 JMP=2 LD=1 OUT=2 PCFG=5 POP=1 
 ops onewire_od_board onewire_od_master: ADD=12 ADDT=6 AND=14 AT=3 BEQI=8 BNEI=17 CMP=3 DONE=3 DRV=12 EXT=4 FAIL=9 IN=2 JMP=8 LD=7 LDI=50 OR=2 OUT=42 PCFG=9 POP=2 PUSH=2 RDP=9 SET=3 SETT=9 SHL=2 SHR=6 ST=3 SUB=10 TIME=3 WAIT=15
 ops crsf_board crsf_module: ADD=1 ADDT=1 AND=5 BEQI=10 DRV=1 EVT=1 EXT=10 IN=5 JMP=8 LD=7 LDI=6 OR=4 OUT=4 PABORT=2 PCFG=6 POP=1 PUSH=7 SHL=4 ST=11 SUB=3 WAIT=2
 ops oregon_board oregon_tx: ADD=1 AND=25 BNEI=1 DONE=1 LD=19 LDI=6 MOV=3 OR=12 OUT=6 PCFG=5 POP=1 SHL=12 SHR=4 ST=8 SUB=1 XOR=3
-ops oregon_board oregon_rx: ADD=2 AND=6 BNC=1 BNZ=2 BZ=1 CMP=4 DONE=1 EXT=3 FAIL=1 IN=2 JMP=2 LD=14 LDI=9 OR=5 OUT=3 PABORT=2 PCFG=4 PUSH=4 SHL=5 SHR=3 ST=9 SUB=1 XOR=1
+ops oregon_board oregon_rx: ADD=2 AND=6 BNC=1 BNZ=2 BZ=1 CMP=4 DONE=1 EXT=3 FAIL=1 IN=1 JMP=2 LD=14 LDI=8 OR=5 OUT=2 PABORT=2 PCFG=4 PUSH=4 SHL=5 SHR=3 ST=9 SUB=1 XOR=1
 ops sbus2_board sbus2_sensor#1: ADD=12 ADDT=2 AND=7 AT=2 BEQI=5 BNEI=2 BNZ=1 CMP=1 DRV=1 EVT=1 EXT=18 IN=3 JMP=4 LD=15 LDI=12 OR=11 OUT=10 PABORT=2 PAR=3 PCFG=9 POP=1 PUSH=4 SETT=8 SHL=12 SHR=2 ST=6 SUB=8 TIME=1 WAIT=7 WAIT_deadline=2 XOR=6
 ops sbus2_board sbus2_sensor#2: (same as #1)
 ops tamagawa tamagawa_master: ADD=9 ADDT=17 AND=19 AT=9 BEQI=5 BNEI=21 BZ=1 CMP=6 DONE=1 DRV=3 EXT=37 FAIL=21 IN=17 JMP=5 LD=26 LDI=7 MOV=12 OR=15 OUT=14 PABORT=20 PAR=1 PCFG=9 SET=5 SETT=9 SHL=13 ST=16 TIME=3 WAIT_deadline=17 XOR=21
