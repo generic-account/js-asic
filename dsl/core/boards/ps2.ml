@@ -38,7 +38,7 @@ let keyboard_device () =
       let request_to_send = levels2 clk data (fun c d -> c && not d) in
       let bus_idle = entry ~b:(Spin data) (Spin clk) ~mode:(Held 2999) (fun c _ d _ -> c && d) in
       let inhibited = entry (Spin clk) ~mode:(Held 3599) (fun c _ _ _ -> not c) in
-      let data_high = is_high data in
+      let data_high = is_high data and data_low = is_low data in
       let to_pc = coder ~od:true (Clock_in { clock = clk; sample = Fall; hold = t_hold_tx }) in
       let from_pc = coder ~od:true (Clock_in { clock = clk; sample = Rise; hold = t_hold_rx }) in
       let clk_c = coder ~od:true (rate (K t_low) (K t_high)) in
@@ -94,9 +94,14 @@ let keyboard_device () =
                  after where the next would be; our clock rests *)
               { name = "Ack";
                 body =
-                  [ Put (clk, rel 0, None); Put (data, low t_low, None); Config (data, to_pc);
-                    (* the ACK's release seen (else, CLK high, it is a request) *)
-                    Wait ([ (Level data_high, None) ], None);
+                  [ Put (clk, rel 0, None);
+                    (* the ACK running (seen low): its second part and the
+                       release queued behind it (a segment long enough to be
+                       cut once seen) *)
+                    Wait ([ (Level data_low, None) ], None); Put (data, low t_low, None); Put (data, rel 100, None);
+                    (* the release seen (else, CLK high, it is a request); then
+                       the port back to the PC's direction *)
+                    Wait ([ (Level data_high, None) ], None); Abort (`Port data); Config (data, to_pc);
                     If (R late, reply 0xFE, []); If (Op (Eq, R parity_ok, K 0), reply 0xFE, []); Push (commands, R cmd);
                     If (Op (Eq, R cmd, K 0xFE), [ Set (answer, R last); Set (answering, K 1); Goto "Idle" ], []);
                     If (Op (Eq, R cmd, K 0xEE), reply 0xEE, []) ]
