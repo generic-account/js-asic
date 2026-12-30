@@ -40,8 +40,9 @@ interpreter), compile/core (compiler), hw/coder + tport (coder bank).
   so the validator proves only the thread side.
 - **Migration**: 10 work items (section 6), parallel after W1; the old
   DSL, interpreter and compiler (~25k lines) go at W10.
-- **Owner decisions**: 5 (section 7): area plan, F8 on all ports, host
-  byte packing, 6 channels, the rsy rule everywhere.
+- **Owner decisions** (section 7, accepted 2026-12-30): the ~345k plan
+  with F8 on all ports, host byte packing, 6 channels, the rsy rule
+  everywhere.
 
 ## 1. Principle: the core is the machine's contract
 
@@ -184,7 +185,7 @@ one result, a timer, flags, and the coder. Base (drive only) 7.6k a port,
 | coder: bank (R = 8 x 13 bits) + stepper a port | +3.25-3.37k a port, bank + glue 1.5k (R5 measured) | code | 25 codes, 6 at once (linecode-2.md) | **add** (decided) |
 | lend + gated-segment rule (F17) | ~0.3k a port est. (vend measured inside the coder) | until | usb eop, spi cs frames | add |
 | Seg follows a net (F15) | ~0.05k est. a port | Seg `Follow` | copies, uart_proxy, usb D+ copy, gated carriers | add |
-| result register apart from the queue (F8) | +0.72k a port (r4-intC, uio) | (owner decision b) | biss, ssi, fb_rx, sd, usb_fs | see section 7 |
+| result register apart from the queue (F8) | +0.72k a port (r4-intC, uio) | Put / Get uncoupled | biss, ssi, fb_rx, sd, usb_fs | **add** (decided b) |
 
 The broadcast bus to each port is 80 shared bits (+ wr, rd, pin_s): the
 wire cost that dominates routing. wd_q / f_q (29 bits) are the latch data
@@ -218,10 +219,10 @@ SRAM). The cost is per channel (~5k), not the ring arithmetic.
 | 4, power-of-two | 23.5k | |
 
 Decision: power-of-two rings (the library rounds a depth up; -3.6k, a
-shorter path). Channel count: 6 (owner decision d, section 7). cursor
+shorter path). Channel count: 6 (decided, section 7 d). cursor
 (F6), bytes (F7) and thresh (F5) are **not built**: a retransmit keeps
 its frame in a table (Store / Idx), bytes are packed by the host driver
-(owner decision c), a room threshold is a thread's poll of the level.
+(decided, section 7 c), a room threshold is a thread's poll of the level.
 
 ### 3.5 Host interface (host_spi 4.4k, data1p 6.0k, glue)
 
@@ -241,8 +242,8 @@ the chip ID. Glue (pin mux, clock nets, pin drivers, sync) ~19.9k.
 | - OUTC stash | -1.5k | measured |
 | bchan 8 -> 6 power-of-two | -14.3k | measured (variant) |
 | per-row data flags in the bank | -1.2k | est. (r5-coder) |
-| **r5 target** | **~341k** (with F8: ~345k) | |
-| (option) F8 on 6 ports | +4.3k | r4-intC x 6 |
+| **r5 target** | **~345k** (F8 included) | |
+| F8 on 6 ports (decided b) | +4.3k | r4-intC x 6 |
 | (option) X-stage decode | -5.2k (path 7.73) | measured |
 
 ## 4. Held items and removals, decided
@@ -253,7 +254,7 @@ the chip ID. Glue (pin mux, clock nets, pin drivers, sync) ~19.9k.
 | F15 copy path | `Seg {level = Follow c}`: a segment whose level is a condition entry's output | copies, uart_proxy, usb_ls's D+ copy, inverted or gated copies (the LUT), all one mux a port; the copy entry was 3.0k |
 | F13 timestamps | No cond stamps. Exact edge times: a port in `Edges` timing (stamp mode, every class). Our own times: `Stamp` + `At` | 0 area; timers' `~elapsed` = a stamp port on the pin |
 | F17 gated segment | The core's queue rule: an item queued behind a repeating read that ends by `until` starts at that end | one AND term; speculation (USB FS turnaround) is a library function |
-| Tier tokens (r4-intC, not merged) | keep yield, cascade, hsnap, odr; retire F2 (the coder bank); generalise netf into `Held`; ahead (F8) is owner decision b; do not build cursor, bytes, thresh | section 3 |
+| Tier tokens (r4-intC, not merged) | keep yield, cascade, hsnap, odr; retire F2 (the coder bank); generalise netf into `Held`; ahead (F8) generalised to every port (decided b); do not build cursor, bytes, thresh | section 3 |
 | Removed hardware | manch (all ports), the code table (RTL and Tport.Code), cond stamps and filters (0 at C; delete the options), OUTC stash + OUTC / INC / CHK / RDP / EVT / POP pair ops, bchan 8 -> 6 power-of-two | measured, section 3 |
 | fit.md H1 (16-bit time) | stays 16 bits; long anchors are library deadline chains (exact when each step is < 2^15) | a wider T / anchor costs every thread |
 | fit.md until_odd | a word ended by `until` deposits its bits so far; the count: open (a port flag field) | core.ml "open" |
@@ -332,49 +333,17 @@ Order: W1 and W4 now; W2, W5, W8 after W1; W3 after W2; W6 after W5;
 W7a-e in parallel once W5 compiles uart; W9 then W10. W3 and W4 land the
 new package (R5 + bchan 6) with one area/route run (make pnr).
 
-## 7. Owner decisions
+## 7. Owner decisions (decided 2026-12-30)
 
-Each with the numbers and a recommendation. Everything else in this
-document is decided.
+All five accepted as recommended:
 
-**(a) Area: the r5 design at about 341k µm² (guide ~350k, soft).**
-R5 measured 353.2k; minus bchan 8 -> 6 power-of-two (-14.3k, measured
-variant), the OUTC stash (-1.5k), per-row data flags computed once in
-the bank (-1.2k, est.); plus lend / F17 / Seg follow / cascade / hsnap /
-odr (+~4.8k, from r4-intC's measured tokens and estimates). With (b) A:
-~345k. Recommendation: build it, route once after W3 + W4 (make pnr).
-Further levers if routing needs them, measured: X-stage decode -5.2k
-(path 7.73 ns), 4 channels -10k more, shared prescalers -6.4k (but
-inexact: not recommended).
+| | decision | numbers |
+|---|---|---|
+| a | build the ~341k design; route once after W3 + W4 (make pnr) | R5 353.2k measured, -14.3k bchan, -1.5k OUTC stash, -1.2k bank flags, +4.8k kept / added features |
+| b | F8: a result register apart from the queue, on all 6 ports (the port holds 2 items and 1 result, uncoupled) | +0.72k a port (r4-intC), ~+4.3k: ~345k |
+| c | channels carry 16-bit words; bytes are packed by a host driver library; no `bytes` hardware | saves r4-intC's +6.5k |
+| d | 6 channels, power-of-two rings (aligned base, mask) | 33.3k vs 47.5k |
+| e | the rsy rule (an edge in the read's own cycle re-times it) on every package | CAN / DALI / USB PD rerun in W3 |
 
-**(b) F8: a result register apart from the queue, on every port.**
-- A: build it (+0.72k a port measured on r4-intC's uio, ~+4.3k on 6).
-  The core's port is then "2 items queued, 1 result held", with no
-  coupling: a Put never waits on an unread result. Receive-ahead for
-  biss / ssi (encoder_master), fb_rx, sd block reads, usb_fs; the
-  library's Get-before-Put ordering hazard goes.
-- B: keep today's coupling (txr = 0 while a result is held): 0 area;
-  the core's Put blocks while a result is unread (one more blocking rule
-  in Port_spec), and those receivers need more slots or fail (fit.md).
-- **Recommend A**: simpler semantics for 1.3% of the chip.
-
-**(c) Byte channels vs host-side packing.**
-- A: 16-bit word channels only; a host driver library packs bytes (the
-  benches' host calls go through it), the thread unpacks with Ext. 0
-  area. Data SRAM as with bytes for packed frames (ethernet 1514 bytes =
-  757 words); an odd tail is the library's length field.
-- B: r4-intC's `bytes` (+6.5k measured on chip C): byte POPs, the old
-  benches' 8-bit pushes unchanged.
-- **Recommend A** (no hardware; bytes are a host-side encoding).
-
-**(d) Channels: 6 power-of-two rings.**
-- A: 6 (33.3k, -14.3k vs today). The most any ported or fanout board
-  uses is 4; a two-board image over 6 is refused by the image builder,
-  naming the channels.
-- B: 8 power-of-two (43.9k, -3.6k).
-- **Recommend A.**
-
-**(e) rsy rule on every package.** The rule change (an edge in the read's
-own cycle re-times it) is in tport 4 for all packages, as 10BASE-T needs.
-CAN, USB PD and DALI receivers change semantics and need their e2e
-rerun (W3). Recommend: keep it everywhere (one port semantics).
+Levers held for routing, measured: X-stage decode -5.2k (path 7.73
+ns), 4 channels -10k, shared prescalers -6.4k (inexact).

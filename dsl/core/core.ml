@@ -93,6 +93,9 @@
      (coder.idle; Released is High, the pull-up), as tport 4 does;
    - blocks fall through to the next; in one cycle a Wait's event wins
      over its deadline; port flags clear only by Abort;
+   - a port holds 2 items and 1 result, uncoupled: a Put never waits on
+     an unread result (F8, docs/arch.md 7b; tport gets it in W3, until
+     then Port_spec's rtl mode couples them as tport 4 does);
    - open: a word ended by [until] deposits its bits so far (top
      aligned), but its bit count is not yet visible (fit.md until_odd).
 
