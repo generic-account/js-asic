@@ -1,3 +1,6 @@
 # NAME SRC E2E_MAX_CYCLES [bench env]: set 4 on the core
 # (the caps from sets 3-4's probes; set 1-2's from their results files)
 hx711 docs/studies/heldout-4-src 150000
+psx docs/studies/heldout-4-src 200000
+irda docs/studies/heldout-4-src 120000
+hdq docs/studies/heldout-4-src 400000

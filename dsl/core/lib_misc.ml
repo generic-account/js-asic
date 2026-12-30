@@ -97,3 +97,35 @@ let stuff ~after ~w ~n ~run ~lb ~bt v k =
    reset shows high (and a rise). A wait or an On at a transaction's
    start comes after them (a start at cycle 0: the benches) *)
 let after_reset = delay 3
+
+(* ---- held-out set 4 (docs/studies/heldout-5-src/set4.md) ---- *)
+
+(* ---- a pulse alphabet sent as segments (IrDA RZI, SIRC, HDQ, X10,
+   PECI ...: a bit is a few levels of unequal, exact lengths, which a
+   coder's equal cells cannot time): [seg_bits ~pre pn ~v ~cnt n ~zero
+   ~one] is the block [pre] sending the low [n] bits of [v] (a register,
+   shifted out: LSB first; [~msb:true] the top of n first), each bit the
+   segments [zero] or [one] ((level, cycles) lists, each length 1..65535:
+   core.ml's exact Seg; a length 0 is not allowed: it would hold until
+   the next item). [cnt] counts the bits ([segs pn l]: the Puts of one
+   symbol). It falls through to the next block. The thread keeps the
+   queue (2 items) full: a bit's segments are put while the one before
+   runs. *)
+let segs pn l = List.map (fun (level, len) -> if len < 1 || len > 65535 then invalid_arg "Lib_misc.segs: a length outside 1..65535" else Put (pn, Seg { level; len = K len }, None)) l
+
+let seg_bits ?(msb = false) ~pre pn ~v ~cnt n ~zero ~one =
+  let segs = segs pn in
+  let b = if msb then Ext (R v, n - 1, 1) else Ext (R v, 0, 1) in
+  let shift = if msb then Op (Shl, R v, K 1) else Op (Shr, R v, K 1) in
+  [ { name = pre; body = [ Set (cnt, K n) ] };
+    { name = pre ^ "_b"; body = [ If (b, segs one, segs zero); Set (v, shift); Set (cnt, Op (Sub, R cnt, K 1)); If (Op (Ne, R cnt, K 0), [ Goto (pre ^ "_b") ], []) ] } ]
+
+(* [sent pn level]: wait until the items put on [pn] have ended (a
+   transaction that ends with its line). A Put ends when the port's bus
+   takes the item, which may be while two are still ahead of it (the
+   running one and the queued one: Core_interp's command stage), so the
+   room (Taken) shows twice: when the hold segment at [level] put behind
+   them is queued, and when it runs (the items before it ended). A cycle
+   passes before each wait: a cycle's events are its levels before the
+   statement before took the room. *)
+let sent pn level = [ Put (pn, Seg { level; len = K 0 }, None); delay 1; Wait ([ (Taken pn, None) ], None); delay 1; Wait ([ (Taken pn, None) ], None) ]
