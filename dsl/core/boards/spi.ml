@@ -53,14 +53,7 @@ let controller () =
           blocks =
             [ { name = "init";
                 body =
-                  [ Config (mosi, spi); Config (cs_n, Lib_clocked.seg_pin ()); Lib_clocked.set_level cs_n `Low;
-                    (* 11, not the old 10: the e2e bench's target is open loop, timed
-                       for the old controller, and the chip (later from idle than
-                       the core reference by its op latency) and the closed-loop
-                       reference must both read its miso inside one bit: 11 and 12
-                       do at C and R5 (10: the reference reads a bit early, 13: the
-                       RTL a bit late) *)
-                    delay 11;
+                  [ Config (mosi, spi); Config (cs_n, Lib_clocked.seg_pin ()); Lib_clocked.set_level cs_n `Low; delay 10;
                     Put (mosi, Lib_clocked.xfer_word (R b0) 8, None); Put (mosi, Lib_clocked.xfer_word (R b1) 8, None); Get (mosi, r0, 8);
                     Put (mosi, Lib_clocked.xfer_word ~last:true (R b2) 8, None); Get (mosi, r1, 8); Get (mosi, r2, 8);
                     (* the last read is at the last bit's rise: its high phase (6), then the hold *)
@@ -116,7 +109,7 @@ let mode1_controller () =
           blocks =
             [ { name = "x";
                 body =
-                  [ Config (c_sck, m1c); Config (c_cs, Lib_clocked.seg_pin ()); Lib_clocked.set_level c_cs `Low; delay 11 (* as spi_controller's: the open-loop target *); Put (c_sck, rx_word ~last:true 8, None); Get (c_sck, cr, 8);
+                  [ Config (c_sck, m1c); Config (c_cs, Lib_clocked.seg_pin ()); Lib_clocked.set_level c_cs `Low; delay 10; Put (c_sck, rx_word ~last:true 8, None); Get (c_sck, cr, 8);
                     (* the last read is at the last fall: its low phase, then the hold *)
                     delay (6 + 10); Lib_clocked.set_level c_cs `High; delay 10; Lib_clocked.set_level c_cs `Released ] } ] } ])
 

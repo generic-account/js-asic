@@ -40,6 +40,9 @@ let jitter_of_string = R.jitter_of_string
 let pins = R.pins
 let index = R.index
 let resolve = R.resolve
+let closed = R.closed
+let peer = R.peer
+let twin = R.twin
 
 let lookup (ii : Ir.instance) = Option.map fst (Jscore_boards.Registry.lookup ii)
 
