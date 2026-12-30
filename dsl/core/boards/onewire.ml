@@ -16,8 +16,9 @@
    after the low (AN126's 14.9 us from the fall), the slot's rest [b]
    released. Speed (fast) picks the lengths (constants: the schedule
    check times constant segments) and the Rate. The reset's low is segments (each <= 4095 cycles), the
-   presence read and the bus checks by time (At from the low's start).
-   The strong pullup: spu high At t and low At t + pullup (exact), the
+   presence read and the bus checks by time (from a stamp at the low's
+   start).
+   The strong pullup: spu high from idle at t, low At t + pullup, the
    26-bit wait counted down in two registers (At_t chunks).
 
    The device reads on a Rate line started by dq's fall (start_on), a
@@ -71,10 +72,6 @@ type speed = { lo1 : int; rel1 : int; lo0 : int; rel0 : int; ra : int; rb : int 
 
 let standard = { lo1 = 360; rel1 = 3840; lo0 = 3600; rel0 = 600; ra = 534; rb = 3306 }
 let overdrive = { lo1 = 60; rel1 = 450; lo0 = 450; rel0 = 150; ra = 57; rb = 393 }
-(* an At from a Stamp: the ops between them on the target (an At must be
-   5 or more cycles ahead when its OUT issues) *)
-let at_margin = 40
-
 let slot_coder sp = coder ~od:true (rate (K sp.ra) (K sp.rb))
 
 let master () =
@@ -107,7 +104,9 @@ let master () =
       let read_byte c r = emit c [ Set (r, K 0) ]; times c cnt (K 8) (fun () -> emit c (read_bit bit_r @ [ Set (r, Op (Or, R r >>: 1, R bit_r <<: 7)) ])) in
       (* AN126 "Reset": low H, the presence read I after the release, J more *)
       let reset_at ~g ~h ~i ~j =
-        [ Stamp t; Set (t, R t +: K (at_margin + g)); Put (dq, Seg { level = `Low; len = K (h / ((h + 4094) / 4095)) }, Some t) ]
+        (* from idle (now + 3), timed from the stamp just after *)
+        (if g > 0 then [ Put (dq, Seg { level = `Released; len = K g }, None) ] else [])
+        @ [ List.hd (segs dq `Low h); Stamp t; Set (t, R t +: K (Window.start_lat + g)) ]
         @ List.tl (segs dq `Low h)
         @ [ Put (dq, Seg { level = `Released; len = K 0 }, None) ]
         @ [ Set (t, R t +: K (h + i)); Wait ([], Some (At_t t, None)); Set (present, Pin dq ==: K 0);
@@ -145,10 +144,10 @@ let master () =
         let no_p = fresh c "nop" in
         emit c [ If (Op (Or, R pullup, R pullup1) ==: K 0, [ Goto no_p ], []) ];
         emit c (drain dq @ [ Wait ([ (Level dq_high, None) ], None); Set (p_lo, R pullup); Set (p_hi, R pullup1) ]);
-        (* high At t, low At t + pullup (exact): the wait counted down in
+        (* high from idle at t, low At t + pullup: the wait counted down in
            chunks of 2000 (an At is 5..4098 cycles ahead) *)
         let pl = fresh c "pl" and pe = fresh c "pe" in
-        emit c [ Stamp t; Set (t, R t +: K at_margin); Put (spu, Seg { level = `High; len = K 0 }, Some t) ];
+        emit c [ Put (spu, Seg { level = `High; len = K 0 }, None); Stamp t; Set (t, R t +: K Window.start_lat) ];
         label c pl;
         emit c
           [ If (Op (And, R p_hi ==: K 0, Op (Ltu, K 4000, R p_lo) ==: K 0), [ Goto pe ], []);
