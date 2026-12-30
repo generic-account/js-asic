@@ -24,7 +24,7 @@ ports and wakes threads on events. Eight FIFO channels (rings in the data
 SRAM) carry data between the threads and the host.
 
 <!-- generated:package -->
-This chip is package **R5**: 4 threads, 6 ports (any-pin mux), ~on 2, cond stamps 0 filters 0, data SRAM 1P (host waits).
+This chip is package **R5**: 4 threads, 6 ports (any-pin mux), ~on 2, cond stamps 0 filters 0, data SRAM 1P (host waits), hw yield cascade hsnap.
 <!-- /generated -->
 
 In a pin mux package, any port can sit on any of the 20 protocol pins:
@@ -94,7 +94,7 @@ Gap between bytes:
 
 The chip ID:
 <!-- generated:id -->
-`06 0C 07 05 03` (package 6, host protocol 12, ISA 7, port 5, condition unit 3)
+`06 0D 07 05 04` (package 6, host protocol 13, ISA 7, port 5, condition unit 4)
 <!-- /generated -->
 
 Register map:

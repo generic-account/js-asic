@@ -1,5 +1,5 @@
 (* Program image and host protocol of the barrel chip (bchip.ml).
-   Interface version [version] = 11 (2: ISA A rev 2's port per pin: the
+   Interface version [version] = 13 (2: ISA A rev 2's port per pin: the
    port binding is the thread line -> chip ports map; clock nets, pin
    drivers and the boot program. 3: pin drivers 1 + j, the shared clock of
    clock nets 2j and 2j + 1, and 3, of all four; 4: each entry's first
@@ -22,7 +22,11 @@
    count (Chip_pkg channels: 6 at C and R5) bounds the channel numbers);
    12 (r5 W3): the chip is package R5 (tport 5: no Manchester mode or
    code table, x9 until, OUT raw words; Bisa 7), so an image's port
-   registers and pin needs are tport 5's (the "coder" need: x15).
+   registers and pin needs are tport 5's (the "coder" need: x15);
+   13 (r5 W3b, chip tokens yield and hsnap of C and R5): with yield no
+   slot entry is kept empty when the image shows a free data SRAM cycle in
+   every 8, and with hsnap a 16-bit value read low byte then high in one
+   frame is untorn (section 2)).
    The
    owner of both: this file. Writers:
    compile/barrel_image.ml (jsc -target barrel-a -emit DIR). Readers: the
@@ -216,11 +220,20 @@
    1P packages (one-port data SRAM, bchip.ml "1P"): the host's data SRAM
    and channel window accesses take cycles the threads leave free, and
    the image keeps a slot table entry empty, so one comes every 8 cycles
-   at the latest. The host waits for them: after each byte of a frame it
-   holds sclk low [host_gap] chip cycles (16) more before the next byte.
-   A word write then lands, and a read's next word is buffered, before the
-   host's next byte (a read byte of a word not yet buffered shows the
-   word buffered before).
+   at the latest. With chip token yield (version 13) a blocked thread
+   request leaves the port free too, and the image keeps no entry empty
+   when the builder shows a free cycle in every 8 from the code
+   (Chip_pkg.Issue_rule.Yield; else it keeps one). The host waits for
+   them: after each byte of a frame it holds sclk low [host_gap] chip
+   cycles (16) more before the next byte. A word write then lands, and a
+   read's next word is buffered, before the host's next byte (a read byte
+   of a word not yet buffered shows the word buffered before).
+   Multi-byte reads (version 13, chip token hsnap; host_spi.ml [snap]): a
+   16-bit value that changes (a channel's count, a cond stamp or counter,
+   a data SRAM or window word) read low byte, then high byte, in one
+   incrementing frame: the high byte is the one of the low byte's cycle
+   (an 8-flop snapshot), so the pair is untorn. Without hsnap the bytes
+   are read at different cycles; a host reads twice until it agrees.
 
    ==== 3. Gaps (version 6) ====
    The image records what the compiler gives; the builder adds a gap line
@@ -228,7 +241,7 @@
    - copies (Ir.copy): bchip has no copy path. *)
 
 let pkg = Chip_pkg.Pkg.current
-let version = 12
+let version = 13
 
 (* section 2, the chip ID (version 9): what bchip's read-only ID register
    answers at [id_addr] + k, byte k: the package (Chip_pkg.Pkg.id), then
