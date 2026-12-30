@@ -9,3 +9,4 @@ qspi_dtr_core docs/studies/heldout-1-src 20000
 spdif docs/studies/heldout-1-src 20000
 sbus_core docs/studies/heldout-1-src 1300000
 updi_core docs/studies/heldout-1-src 4000000
+smbus_core docs/studies/heldout-1-src 2600000
