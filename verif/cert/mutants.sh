@@ -1,37 +1,36 @@
 #!/usr/bin/env bash
-# Compiler mutants for the certifying validator (verif/cert/cv.ml): each
-# patches compile/barrel_lower.ml, recompiles the uart board with its
-# certificate and runs cv on it; the patch is reverted after. A mutant is
-# killed when cv refutes (it must print a counterexample), or when the
-# compiler refuses the program.
+# Compiler mutants for the validator on the core (verif/cert/cc.ml, W6):
+# each patches compile/core/core_lower.ml, recompiles the uart boards with
+# their certificates (corec -cert) and runs cc on them; the patch is
+# reverted after. A mutant is killed when cc refutes an instance, or when
+# the compiler refuses the board.
 #   bash verif/cert/mutants.sh OUTDIR [name...]
 set -u
 cd "$(dirname "$0")/../.."
 OUT=${1:?outdir}; shift
-F=compile/barrel_lower.ml
-L=$(grep -n 'clamp st r (time_min b) ~up:true' $F | head -1 | cut -d: -f1)
+F=compile/core/core_lower.ml
+BOARDS=${MUT_BOARDS:-uart}
 declare -A M=(
-  [keep-revert]='s/let keep = keep \&\& cont = None/let keep = keep \&\& false \&\& cont = None/'
-  [tx-bit-order]='s/if fr.lsb then alu st SHL ch br (I 1)/if not fr.lsb then alu st SHL ch br (I 1)/'
-  [rx-bit-order]='s/if not fr.lsb then alux st BREV t t/if fr.lsb then alux st BREV t t/'
-  [tx-parity]='s/if p = `Odd then alu st XOR q q (I 1)/if p = `Even then alu st XOR q q (I 1)/'
-  [rx-parity]='s/if p = `Odd then alu st XOR s s (I 1)/if p = `Even then alu st XOR s s (I 1)/'
-  [tx-stop]='s/alu st OR ch ch (I (mask stop lsl (nbits - stop)))/alu st OR ch ch (I (mask (stop - 1) lsl (nbits - stop)))/'
-  [read-point]='s/None -> alu st SHR t r (I (if l.coding = Manchester then 1 else 1))/None -> alu st SHR t r (I 2)/'
-  [drop-clamp]="${L}s/(match b with Some b -> clamp st r (time_min b) ~up:true | None -> ());/ignore b;/"
+  [narrow-drop]='s/if r.r_width < 16 \&\& not (match x with/if false \&\& not (match x with/'
+  [in-align]='s/let al = if msb_of e p then B.Msb else B.Lsb in/let al = if msb_of e p then B.Lsb else B.Msb in/'
+  [last-flag]='s/keep = read; last; rep;/keep = read; last = not last; rep;/'
+  [out-count]='s/match n with K n -> (B.N n, n) | x ->/match n with K n -> (B.N (n + 1), n) | x ->/'
+  [od-flip]='s/idle lor bit Tp.m_od c.od lor/idle lor bit Tp.m_od (not c.od) lor/'
+  [idle-high]='s/| High -> bit Tp.m_idle_drv true lor bit Tp.m_idle_lvl true |/| High -> bit Tp.m_idle_drv true |/'
+  [ltu-cc]='s/| Ltu -> C | Geu -> NC/| Ltu -> NC | Geu -> C/'
+  [in-late]='s/| `R d -> emit e (B.In { r = d; p = k; n = N n; al }); narrow/| `R d -> for _ = 1 to 40 do emit e B.Nop done; emit e (B.In { r = d; p = k; n = N n; al }); narrow/'
 )
-names=${*:-keep-revert tx-bit-order rx-bit-order tx-parity rx-parity tx-stop read-point drop-clamp}
+names=${*:-narrow-drop in-align last-flag out-count od-flip idle-high ltu-cc in-late}
 mkdir -p "$OUT"
 for n in $names; do
   d="$OUT/$n"; mkdir -p "$d"
   cp $F "$d/orig.ml"
   sed -i "${M[$n]}" $F
   if cmp -s $F "$d/orig.ml"; then echo "$n: PATCH DID NOT APPLY"; continue; fi
-  dune build compile/bin/jsc.exe verif/cert/cv.exe 2> "$d/build.txt" || { echo "$n: build failed"; cp "$d/orig.ml" $F; continue; }
+  dune build compile/core/bin/corec.exe verif/cert/cc.exe 2> "$d/build.txt" || { echo "$n: build failed"; cp "$d/orig.ml" $F; continue; }
   cp "$d/orig.ml" $F
-  if ! ./_build/default/compile/bin/jsc.exe -target barrel-a -cert "$d" uart > "$d/jsc.txt" 2>&1; then echo "$n: KILLED (compiler refuses)"; continue; fi
-  JS_SMT=${JS_SMT:-bitwuzla} ./_build/default/verif/cert/cv.exe "$d" uart > "$d/cv.txt" 2>&1
-  if grep -q REFUTED "$d/cv.txt"; then echo "$n: KILLED"; else echo "$n: SURVIVED"; fi
-  sed -n '/REFUTED/,/inputs/p' "$d/cv.txt" | head -12
+  if ! ./_build/default/compile/core/bin/corec.exe -cert "$d" $BOARDS > "$d/corec.txt" 2>&1 || ! ls "$d"/*.ccert > /dev/null 2>&1; then echo "$n: KILLED (compiler refuses)"; continue; fi
+  ${MUT_TIMEOUT:+timeout $MUT_TIMEOUT} ./_build/default/verif/cert/cc.exe "$d"/*.ccert > "$d/cc.txt" 2>&1
+  if grep -q REFUTED "$d/cc.txt"; then echo "$n: KILLED"; grep REFUTED "$d/cc.txt" | cut -c1-200 | head -3; else echo "$n: SURVIVED"; cat "$d/cc.txt"; fi
 done
-dune build compile/bin/jsc.exe verif/cert/cv.exe
+dune build compile/core/bin/corec.exe verif/cert/cc.exe

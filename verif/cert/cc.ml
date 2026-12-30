@@ -76,6 +76,16 @@ let unsup fmt = Printf.ksprintf (fun s -> raise (Unsup s)) fmt
 let mismatch fmt = Printf.ksprintf (fun s -> raise (Mismatch s)) fmt
 let sp = Printf.sprintf
 let trace = match Sys.getenv_opt "CC_TRACE" with Some v -> int_of_string_opt v |> Option.value ~default:1 | None -> 0
+(* the core's now after a Push / Pop is the cycle the thread's PUSH / POP
+   goes (Core_time's lnow; a blocked one: the world's room / word time,
+   the same on both sides). Diagnostics, not the gate:
+   CC_HOST_LATE=1: the core's now after a channel op may be as late as the
+   ISA's next write / take (vacuous for a Get's timing: a mutant with 40
+   NOPs before each IN proves);
+   CC_TAKE_WINDOW=L: a Get takes its result anywhere in [now, now + L]
+   (Core has no such window today: Core.Window would have to define it) *)
+let host_late = Sys.getenv_opt "CC_HOST_LATE" = Some "1"
+let take_win = Option.bind (Sys.getenv_opt "CC_TAKE_WINDOW") int_of_string_opt
 let pipe = Pkg.port_pipe
 let sync = Pkg.port_sync
 let accept = Pkg.port_accept
@@ -600,7 +610,16 @@ let rec drain px =
           let take = w_of t in
           (* the core's take: at its now (floating: the host's latency
              chosen as the ISA's), when the result is valid *)
-          let ctake = if floating then later c take else later c (unrel px (TS.valid_from ~deposit:(rel px d.d))) in
+          let ctake =
+            if floating && host_late then later c take
+            else
+              let s = later c (unrel px (TS.valid_from ~deposit:(rel px d.d))) in
+              match take_win with
+              | None -> s
+              | Some l ->
+                  oblige (sp "port %s: the take within %d cycles of the core's (CC_TAKE_WINDOW)" pt.pin.p_name l) (tle take (Lin.addk s l));
+                  later s take
+          in
           pt.deps <- List.tl pt.deps;
           (* the next deposit: lost to it on both sides or neither *)
           let q =
@@ -1063,7 +1082,6 @@ let cut_point (px : prod) =
 
 (* the core's now fixed: floating (after a channel op), at the earliest *)
 let fix (px : prod) = px.floating <- false
-let host_late = Sys.getenv_opt "CC_HOST_LATE" = Some "1"
 
 module Dsym = struct
   module V = SC
@@ -1420,19 +1438,35 @@ let prove (cert : cert) (pr : Core.process) =
   | Unsup why -> Unsupported why
   | CI.Unsupported why -> Unsupported why
 
-(* the load-time levels: the certificate's boot lines against Core.Load *)
+(* the load-time levels: the certificate's boot lines (a port's idle
+   bits: idle_lvl, idle_drv, od) against Core.Load's Configs through
+   coder_regs (the interpreter's registers) *)
 let check_boot file (cert : cert) (pr : Core.process) =
   let boots = ref [] in
   let ic = open_in file in
-  (try while true do match String.split_on_char ' ' (input_line ic) with [ "boot"; k; v ] -> boots := (int_of_string k, int_of_string v) :: !boots | _ -> () done with End_of_file -> ());
+  (try
+     while true do
+       match String.split_on_char ' ' (input_line ic) with
+       | "boot" :: k :: m :: _ -> boots := (int_of_string k, int_of_string m) :: !boots
+       | _ -> ()
+     done
+   with End_of_file -> ());
   close_in ic;
+  let mask = (1 lsl Tp.m_idle_lvl) lor (1 lsl Tp.m_idle_drv) lor (1 lsl Tp.m_od) in
   List.iter
     (fun ((pn : Core.pin), (c : Core.coder)) ->
-      let r = CI.coder_regs ~where:pn.p_name c in
-      let lvl = r.mode land (1 lsl Tp.m_idle_lvl) <> 0 and drv = r.mode land (1 lsl Tp.m_idle_drv) <> 0 in
-      let want = Bool.to_int lvl lor (Bool.to_int drv lsl 1) in
+      (* idle_lvl of an undriven idle only seeds the line coder's state: on
+         a package without the coder (Port_spec has no use for it) it is no
+         observable *)
+      let coder = List.exists (fun p -> (Js_asic.Bchip.port_feat p).Tp.coder) (List.init Js_asic.Bchip.ports Fun.id) in
+      let obs v = if (not coder) && v land (1 lsl Tp.m_idle_drv) = 0 then v land lnot (1 lsl Tp.m_idle_lvl) else v in
+      let want = obs ((CI.coder_regs ~where:pn.p_name c).mode land mask) in
       match List.assoc_opt pn.p_name cert.pins with
-      | Some k -> (match List.assoc_opt k !boots with Some v when v = want -> () | Some v -> raise (Refute (sp "pin %s: load level/drive %d, the core's %d" pn.p_name v want)) | None -> if want <> 0 then raise (Refute (sp "pin %s: no load level" pn.p_name)))
+      | Some k -> (
+          match List.assoc_opt k !boots with
+          | Some v when obs v = want -> ()
+          | Some v -> raise (Refute (sp "pin %s: load idle bits %d, the core's %d" pn.p_name v want))
+          | None -> if want <> 0 then raise (Refute (sp "pin %s: no load idle bits (the core's %d)" pn.p_name want)))
       | None -> ())
     (Core.Load.configs pr)
 

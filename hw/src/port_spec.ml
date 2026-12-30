@@ -9,13 +9,13 @@
      word. The cycle machine ([step]) is built from them, and so are the
      proofs' ghost (hw/src/tport_props.ml at Signal: make formal proves
      the RTL against them), Bisa_step's PSTAT, and the ISA-level provers'
-     port model (verif/tv/isa_exec.ml, verif/cert/cv.ml, at Smt_comb);
+     port model (verif/tv/isa_exec.ml, verif/cert/cc.ml, at Smt_comb);
    - the event times ([Times]): the closed forms of the timer (bit j's
      change at start + j bt, its read a later, an item from idle at its
      write + [accept], a result valid the cycle after its last read, ...),
      the cycle machine's recurrences summed: tport_props checks each of
-     them against the RTL; cv reads them as its event times. Times are
-     values of one width: absolute cycles (cv: unsigned) or cycles
+     them against the RTL; cc reads them as its event times. Times are
+     values of one width: absolute cycles (cc: signed differences) or cycles
      relative to now (the props: an event k cycles ago is -k, signed);
      [later] is the max in that order;
    - the cycle machine ([state], [step], [outputs]): a pure next-state

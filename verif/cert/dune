@@ -1,15 +1,3 @@
-; cv: the certifying validator (docs/studies/certify.md): per pair of
-; consecutive cuts, loop-free symbolic execution of the ISA program and of
-; the IR, functional and timing obligations, unbounded by induction over
-; the cut graph.
-(copy_files# ../tv/cert.ml)
-
-(executable
- (name cv)
- (modules cv symd cert)
- (flags (:standard -w -26-27-32-33-35-37-39-69))
- (libraries protodsl protointerp js_asic jscompile jsverif unix protoboards))
-
 ; cc: the validator on the core (W6): Core_interp's thread over Smt_comb
 ; against Bisa_step over Smt_comb, per corec -cert certificate.
 (executable
