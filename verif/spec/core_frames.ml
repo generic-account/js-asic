@@ -59,17 +59,18 @@ type subject = {
   start : (string * int) list; (* vars known at the start *)
   widths : (string * int) list; (* a param as the monitor reads it: its width *)
   lanes_line : string; (* a lanes line's slots (4 a cell) *)
+  pop_restrict : (string * (S.t -> S.t)) list; (* the bound on a channel's words (as the monitor reads them): assumed *)
 }
 
-let subject ?(cuts = false) ?(stop_blocks = []) ?(stop_at = []) ?(cut_stops = true) ?(zip = []) ?(chans = []) ?(states = []) ?(restrict = []) ?(start = []) ?(widths = []) ?(lanes_line = "-/lanes") ~name ~make ~tx ~bound ~fuel ~stop_after ~lines () =
-  { name; make; tx; bound; fuel; cuts; stop_after; stop_blocks; stop_at; cut_stops; lines; zip; chans; states; restrict; start; widths; lanes_line }
+let subject ?(cuts = false) ?(stop_blocks = []) ?(stop_at = []) ?(cut_stops = true) ?(zip = []) ?(chans = []) ?(states = []) ?(restrict = []) ?(start = []) ?(widths = []) ?(lanes_line = "-/lanes") ?(pop_restrict = []) ~name ~make ~tx ~bound ~fuel ~stop_after ~lines () =
+  { name; make; tx; bound; fuel; cuts; stop_after; stop_blocks; stop_at; cut_stops; lines; zip; chans; states; restrict; start; widths; lanes_line; pop_restrict }
 
 exception Stop of ending
 exception Drop of string (* not a run of the world (a Get with nothing to take, a Wait with nothing to end it) *)
 exception Bound of string
 
 (* a read word queued on a port *)
-type rd = { n : int; rep : bool; drive : bool; wd : S.t; mutable taken : int }
+type rd = { rid : int; n : int; rep : bool; drive : bool; wd : S.t; mutable taken : int }
 
 type ctx = {
   sb : subject;
@@ -80,6 +81,9 @@ type ctx = {
   mutable alts : bool list list;
   coders : (int, Core.coder) Hashtbl.t;
   queues : (int, rd list) Hashtbl.t;
+  outst : (int, int list) Hashtbl.t; (* per port: the items put not known to be done (a Put may block when 2 are) *)
+  mutable nid : int;
+  entries : (string, int) Hashtbl.t; (* block entries so far *)
   cnt : (string, int) Hashtbl.t;
   memo : (string * int, S.t) Hashtbl.t; (* (event / pin, instant) -> its value *)
   mutable instant : int;
@@ -118,15 +122,21 @@ let rec cond_name (pr : Core.process) (c : Core.cond) =
     | Sflag r -> r.r_name
   in
   let lut a a' b b' = c.lut land (1 lsl (Bool.to_int a lor (Bool.to_int a' lsl 1) lor (Bool.to_int b lsl 2) lor (Bool.to_int b' lsl 3))) <> 0 in
-  let only_a f = List.for_all (fun (a, a', b, b') -> lut a a' b b' = f a a') (List.concat_map (fun a -> List.concat_map (fun a' -> List.concat_map (fun b -> List.map (fun b' -> (a, a', b, b')) [ false; true ]) [ false; true ]) [ false; true ]) [ false; true ]) in
+  let bs = [ false; true ] in
+  let all4 = List.concat_map (fun a -> List.concat_map (fun a' -> List.concat_map (fun b -> List.map (fun b' -> (a, a', b, b')) bs) bs) bs) bs in
+  (* one source's function, by its name (Irsem's words) *)
+  let fns = [ ((fun x x' -> x && not x'), "rises(%s)"); ((fun x x' -> (not x) && x'), "falls(%s)"); ((fun x _ -> x), "is(%s,1)"); ((fun x _ -> not x), "is(%s,0)") ] in
+  let named s = function Core.Sentry _ as e when s = "is(%s,1)" -> src e | e -> Printf.sprintf (Scanf.format_from_string s "%s") (src e) in
   let base =
-    match c.a with
-    | Spin _ when c.b = None && only_a (fun a a' -> a && not a') -> Printf.sprintf "rises(%s)" (src c.a)
-    | Spin _ when c.b = None && only_a (fun a a' -> (not a) && a') -> Printf.sprintf "falls(%s)" (src c.a)
-    | Spin _ when c.b = None && only_a (fun a _ -> a) -> Printf.sprintf "is(%s,1)" (src c.a)
-    | Spin _ when c.b = None && only_a (fun a _ -> not a) -> Printf.sprintf "is(%s,0)" (src c.a)
-    | Sentry _ when c.b = None && only_a (fun a _ -> a) -> src c.a
-    | _ -> Printf.sprintf "lut%04x(%s%s)" c.lut (src c.a) (match c.b with Some b -> "," ^ src b | None -> "")
+    let only_a f = List.for_all (fun (a, a', b, b') -> lut a a' b b' = f a a') all4 in
+    let both f g = List.for_all (fun (a, a', b, b') -> lut a a' b b' = (f a a' && g b b')) all4 in
+    match (List.find_opt (fun (f, _) -> only_a f) fns, c.b) with
+    | Some (_, nm), None -> named nm c.a
+    | _, Some b -> (
+        match List.find_map (fun (f, nf) -> List.find_map (fun (g, ng) -> if both f g then Some (nf, ng) else None) fns) fns with
+        | Some (nf, ng) -> Printf.sprintf "&:(%s,%s)" (named nf c.a) (named ng b)
+        | None -> Printf.sprintf "lut%04x(%s,%s)" c.lut (src c.a) (src b))
+    | _ -> Printf.sprintf "lut%04x(%s)" c.lut (src c.a)
   in
   match c.mode with Plain -> base | Held t -> Printf.sprintf "stable(%s,%d)" base (t + 1) | Count -> Printf.sprintf "count(%s)" base | Count_to n -> Printf.sprintf "count(%s,%d)" base n
 
@@ -184,7 +194,6 @@ module Dfr = struct
          | Some ((s, k) as e) ->
              ignore s;
              let hi = match S.to_bool (S.subst (fun y -> if y = x then Some S.tru else None) v) with Some h -> b = h | None -> b in
-             cx.pend <- List.filter (fun e' -> e' != e) cx.pend;
              (match k with
               | `Data c -> emit cx (Avail (c, hi)); if not hi then cx.msgs <- cx.msgs + 1
               | `Armed -> if hi then (emit cx Cut; cx.cut <- true)
@@ -238,8 +247,10 @@ module Dfr = struct
      block *)
   let entry cx =
     let _, cur, _ = !cur_th () in
+    let k = 1 + Option.value ~default:0 (Hashtbl.find_opt cx.entries cur) in
+    Hashtbl.replace cx.entries cur k;
     let stop_at = List.exists (fun (n, k) -> match List.assoc_opt n (!vars_of ()) with Some v -> S.to_int v = Some k | None -> false) cx.sb.stop_at in
-    if cx.toks <> [] && (cx.msgs >= cx.sb.stop_after || (cx.cut && cx.sb.cut_stops) || List.mem cur cx.sb.stop_blocks || stop_at) then
+    if cx.toks <> [] && (cx.msgs >= cx.sb.stop_after || (cx.cut && cx.sb.cut_stops) || (k >= 2 && List.mem cur cx.sb.stop_blocks) || stop_at) then
       raise (Stop (Again (Option.value ~default:cur (List.assoc_opt cur cx.sb.states))))
 
   let tick cx = cx.instant <- cx.instant + 1
@@ -296,13 +307,19 @@ module Dfr = struct
     hook cx;
     let coder = Hashtbl.find_opt cx.coders p.p_id in
     let lanes = match coder with Some c -> c.lanes <> [] | None -> false in
+    (* the port holds 2 items: a Put behind 2 not known done may block (time passes) *)
+    let out = Option.value ~default:[] (Hashtbl.find_opt cx.outst p.p_id) in
+    cx.nid <- cx.nid + 1;
+    let id = cx.nid in
+    Hashtbl.replace cx.outst p.p_id (out @ [ id ]);
+    let may_block = List.length out >= 2 in
     (match coder with Some c when c.hunt -> raise (CI.Unsupported "a hunting word") | _ -> ());
     (match item with
      | Word { drive = true; _ } when lanes -> raise (CI.Unsupported "a driven lanes word")
      | Word { v; n; drive; read; rep; _ } ->
          let n = const_n cx (ev n) in
          let _, wd = Cmd.item ~where:"frames" ~coder ~lanes item ~v:(ev v) ~n ~len:(S.zero 16) ~follow:false in
-         if read then Hashtbl.replace cx.queues p.p_id (Option.value ~default:[] (Hashtbl.find_opt cx.queues p.p_id) @ [ { n; rep; drive; wd; taken = 0 } ])
+         if read then Hashtbl.replace cx.queues p.p_id (Option.value ~default:[] (Hashtbl.find_opt cx.queues p.p_id) @ [ { rid = id; n; rep; drive; wd; taken = 0 } ])
          else if rep then raise (CI.Unsupported "a repeating word that does not read")
          else
            for j = 0 to n - 1 do
@@ -310,7 +327,7 @@ module Dfr = struct
            done
      | Seg { level; _ } -> (
          match level with `Low -> emit cx (Drv (p.p_name, Low)) | `High -> emit cx (Drv (p.p_name, High)) | `Released -> emit cx (Drv (p.p_name, Released)) | `Follow _ -> ()));
-    tick cx;
+    if may_block then tick cx;
     CI.Go ()
 
   let get cx _ (p : Core.pin) n =
@@ -336,11 +353,14 @@ module Dfr = struct
     in
     r.taken <- r.taken + 1;
     if not r.rep then Hashtbl.replace cx.queues p.p_id rest;
+    (* the items up to the one read are done (a repeating word runs on) *)
+    let rec drop = function [] -> [] | i :: rest -> if i = r.rid then (if r.rep then i :: rest else rest) else drop rest in
+    Hashtbl.replace cx.outst p.p_id (drop (Option.value ~default:[] (Hashtbl.find_opt cx.outst p.p_id)));
     tick cx;
     CI.Go (Cmd.result ~coder ~lanes ~n q)
 
   let abort cx _ = function
-    | `Port (p : Core.pin) -> hook cx; Hashtbl.replace cx.queues p.p_id []; CI.Go ()
+    | `Port (p : Core.pin) -> hook cx; Hashtbl.replace cx.queues p.p_id []; Hashtbl.replace cx.outst p.p_id []; CI.Go ()
     | `Cond _ -> CI.Go ()
 
   let wait cx _ ~fired dl =
@@ -370,7 +390,9 @@ module Dfr = struct
     hook cx;
     cx.msgs <- cx.msgs + 1;
     let v = fresh cx (Printf.sprintf "host[%s]" c.c_name) 16 in
-    emit cx (Popped (c.c_name, S.extract v (chan_w cx c - 1) 0));
+    let w = S.extract v (chan_w cx c - 1) 0 in
+    (match List.assoc_opt c.c_name cx.sb.pop_restrict with Some f -> cx.pc <- f w :: cx.pc | None -> ());
+    emit cx (Popped (c.c_name, w));
     tick cx;
     CI.Go v
 
@@ -383,7 +405,7 @@ end
 module T = CI.Make (Dfr)
 
 let mk_ctx sb script =
-  { sb; toks = []; pc = []; script; taken = []; alts = []; coders = Hashtbl.create 8; queues = Hashtbl.create 8; cnt = Hashtbl.create 16; memo = Hashtbl.create 32; instant = 0; pend = []; fired = None; checked = [];
+  { sb; toks = []; pc = []; script; taken = []; alts = []; coders = Hashtbl.create 8; queues = Hashtbl.create 8; outst = Hashtbl.create 8; nid = 0; entries = Hashtbl.create 8; cnt = Hashtbl.create 16; memo = Hashtbl.create 32; instant = 0; pend = []; fired = None; checked = [];
     steps = 0; msgs = 0; cut = false; fits = []; zipped = Hashtbl.create 2 }
 
 (* the paths of a subject's transaction *)
@@ -476,6 +498,13 @@ let subjects =
     (* dummy 0 is the core program's Bad_length (one Word of 1..16 clocks, W5d): the bound starts at 1 *)
     subject ~name:"qspi_read" ~make:B.Qspi.flash_reader ~tx:"fast_read_quad" ~bound:"length <= 2, 1 <= dummy <= 8" ~fuel:100 ~stop_after:99 ~lines:[ ("io0", "io0/io1") ] ~chans:[ ("data", 8) ]
       ~restrict:[ ("length", Frames.le 16 2); ("dummy", fun v -> S.band (Frames.le 8 8 v) (S.neq v (S.zero 8))) ] ();
+    (* break_extra, mab_extra past 27000: the core program's Bad_param (W5d: the At_t window) *)
+    subject ~name:"dmx_tx" ~make:B.Dmx512.transmitter ~tx:"transmit" ~bound:"one packet; length <= 2 or > 512; break_extra, mab_extra <= 27000" ~fuel:100 ~stop_after:99 ~stop_blocks:[ "packet" ]
+      ~lines:[ ("dmx_tx", "dmx_tx/dmx_rx") ] ~chans:[ ("tx_lengths", 16); ("tx_slots", 8) ]
+      ~restrict:[ ("break_extra", Frames.le 16 27000); ("mab_extra", Frames.le 16 27000) ]
+      ~pop_restrict:[ ("tx_lengths", fun v -> S.bor (Frames.le 16 2 v) (S.ult (S.of_int ~width:16 512) v)) ] ();
+    subject ~name:"i2c_target" ~make:B.I2c.node ~tx:"target" ~bound:(Printf.sprintf "%d host words; START / STOP at any instant" depth) ~fuel:80 ~cuts:true ~stop_after:depth ~stop_blocks:[ "t:Idle" ]
+      ~lines:[ ("sda", "sda/sda") ] ~chans:[ ("read_data", 8); ("writes", 16) ] ();
     subject ~name:"qspi_poll" ~make:B.Qspi.flash_reader ~tx:"wait_ready" ~bound:"max_polls <= 2" ~fuel:100 ~stop_after:99 ~lines:[ ("io0", "io0/io1") ] ~restrict:[ ("max_polls", Frames.le 16 2) ] () ]
 
 let find n = match List.find_opt (fun s -> s.name = n) subjects with Some s -> s | None -> failwith ("core frames: no subject " ^ n)
@@ -485,6 +514,8 @@ let monitors : (string * string * (path -> (string * S.t) list) * (path -> S.t l
   [ ("uart_tx", "8E1 encoder: every byte popped is sent exactly", Frames.Uart.tx, None);
     ("uart_rx", "8E1 decoder: valid char -> its byte; bad parity/stop -> error word", Frames.Uart.rx, None);
     ("spi_target", "mode 0 register target: command, writes to host, reads from host, CS anywhere", Frames.Spi.target, None);
+    ("dmx_tx", "transmitter: BREAK, MAB, START code + slots 8N2 LSB first, <= 512", Frames.Dmx.tx, None);
+    ("i2c_target", "target: address ACK, register writes to the host, reads from the host, NACK ends; START/STOP anywhere", Frames.I2c_target.target, Some Frames.I2c.assume);
     ("qspi_read", "1-1-4 fast read: CS#, 6Bh, address, dummy, data bytes", Frames.Qspi.read, None);
     ("qspi_poll", "status poll: CS#, 05h, WIP", Frames.Qspi.poll, None) ]
 
