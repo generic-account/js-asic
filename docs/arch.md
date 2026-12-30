@@ -318,7 +318,12 @@ external event is taken at lnow, which for these obligations is the
 best case; a read racing an external end (usb's EOP on a cond) has an
 unbounded window the check cannot see, so the library stops the read at
 a port-timed point (usb_ls: Abort after the token's last bit) and
-`until` (W3) is the sound form. Also: a coded line's Released segment
+`until` (W3) is the sound form. Second hole, same board: an At from a
+Stamp (SETT) was never checked (SETT forgot T); core_time now follows
+TIME and its constants (registers, page spills) so the At's 5-cycle
+rule is checked and a deadline from one resumes at it (i2c node: 2 -> 4
+slots, its START stamp after the first word's Put; usb_ls 4). Also: a
+coded line's Released segment
 has the level High (DRV 3), so a word after it starts from the line's
 idle as one from idle does; Core_interp's host push splits a wide value
 into its 16-bit words as the RTL host does.

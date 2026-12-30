@@ -395,7 +395,10 @@ let push t inst name v =
   Hashtbl.replace t.widths (inst, name) (B.width v);
   if ok then (
     host t "push" inst name (hex v);
-    on_rtl t (fun r -> Rtl.push r inst name (B.to_int v)));
+    (* a value wider than an int (usb_ls's 68-bit ep0_in) as its 16-bit words, low first *)
+    let n = Js_asic.Bhost.words_of_width (B.width v) in
+    if B.width v > 62 then on_rtl t (fun r -> Rtl.push_words r inst name ~shown:(hex v) (List.init n (fun k -> B.to_int (B.select (B.uresize v (16 * n)) ((16 * k) + 15) (16 * k)))))
+    else on_rtl t (fun r -> Rtl.push r inst name (B.to_int v)));
   ok
 
 let pop t inst name =
