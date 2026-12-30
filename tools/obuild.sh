@@ -76,6 +76,13 @@ lib() {
   echo "lib $name"
   rm -f "$B"/*
   local incs=""; for d in $deps; do incs="$incs -I $OUT/lib/$d"; done
+  local P=""; [ -n "$pkgs" ] && P="-package $pkgs"
+  # a library of one module named as the library: dune does not wrap it
+  if [ "$(ls "$ROOT/$dir"/*.ml | wc -l)" = 1 ] && [ -e "$ROOT/$dir/$name.ml" ]; then
+    cp "$ROOT/$dir/$name.ml" "$B/" && { [ -e "$ROOT/$dir/$name.mli" ] && cp "$ROOT/$dir/$name.mli" "$B/" || true; }
+    (cd "$B" && { [ -e $name.mli ] && eval $OF $P $ppx $W $incs -c $name.mli || true; } && eval $OF $P $ppx $W $incs -c $name.ml && $OF -a $name.cmx -o $name.cmxa) || { echo "obuild: $dir/$name.ml failed"; exit 1; }
+    return
+  fi
   # alias module
   local alias=$B/$name.ml
   : > "$alias"
