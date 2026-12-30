@@ -35,7 +35,7 @@ let mstp_master () =
   proc "mstp_master" [ (tx, `Out); (de, `Out); (rx, `In) ] (fun () ->
       let ts = param "ts" 7 and max_master = param "max_master" 7 and slot_wait = param32 "slot_wait" in
       let tx_q = chan ~to_host:false ~depth:64 "tx_q" and rx_data = chan ~to_host:true ~depth:64 "rx_data" in
-      let rx_hdr = chan ~to_host:true ~depth:8 "rx_hdr" and events = chan ~to_host:true ~depth:16 "events" in
+      let rx_hdr = chan ~to_host:true ~depth:16 "rx_hdr" and events = chan ~to_host:true ~depth:16 "events" in
       let ft = var "ft" 8 and da = var "da" 8 and sa = var "sa" 8 and lh = var "lh" 8 and ll = var "ll" 8 and v = var "v" 8 and w = var "w" 10 in
       let s = var "s" 16 and n = var "n" 16 and hok = var "hok" 1 and dok = var "dok" 1 in
       let tft = var "tft" 8 and tda = var "tda" 8 and tlh = var "tlh" 8 and tll = var "tll" 8 in

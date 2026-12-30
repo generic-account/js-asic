@@ -35,7 +35,7 @@ let pocsag_tx () =
   let out = pin "pg_out" in
   proc "pocsag_tx" [ (out, `Out) ] (fun () ->
       let div = Lib_async.param32 "div" and batches = param "batches" 8 in
-      let tx_cw = chan ~to_host:false ~depth:32 "tx_cw" in
+      let tx_cw = chan ~to_host:false ~depth:64 "tx_cw" in
       let q = var "q" 8 and r12 = var "r12" 12 and rr = Lib_async.var32 "rr" and qc = var "qc" 8 and b = var "b" 1 in
       let w = Lib_async.var32 "w" and nb = var "nb" 6 and ph = var "ph" 2 and cnt = var "cnt" 6 and nbat = var "nbat" 8 in
       let lo = var "lo" 16 and hi = var "hi" 5 and s = var "s" 16 and k = Lib_async.clock () in
@@ -85,13 +85,13 @@ let pocsag_rx () =
   let inp = pin "pg_in" in
   proc "pocsag_rx" [ (inp, `In) ] (fun () ->
       let div = Lib_async.param32 "div" and addr = Lib_async.param32 "addr" in
-      let rx_out = chan ~to_host:true ~depth:16 "rx_out" in
+      let rx_out = chan ~to_host:true ~depth:32 "rx_out" in
       let syn_t = table "syn_t" single_syndromes in
       let bt = var "bt" 16 and half = var "half" 16 and hi = var "hi" 16 and lo = var "lo" 16 and s = var "s" 16 and k = var "k" 4 in
       let inmsg = var "inmsg" 1 and st = var "st" 2 and fixed = var "fixed" 1 and j = var "j" 5 and pos = var "pos" 5 and par = var "par" 1 in
       let data_lo = Op (Or, R lo >>: 11, R hi <<: 5) and data_hi = Ext (R hi, 11, 4) in
       let out kind lo16 hi4 = [ Push (rx_out, lo16); Push (rx_out, Op (Or, hi4, Op (Or, K (kind lsl 6), R st <<: 4))) ] in
-      let end_msg = If (R inmsg, [ Set (inmsg, K 0); Set (st, K 0) ] @ out 3 (K 0) (K 0), []) in
+      let end_msg = If (R inmsg, Set (inmsg, K 0) :: out 3 (K 0) (K 0), []) in
       let rx w = Put (inp, rx_word w, None) in
       let hunt = Word { v = K (sync lsr 16); n = K 16; drive = false; read = true; check = `No; rep = false; last = false; raw = false } in
       [ { tr_name = "decode";
@@ -100,8 +100,10 @@ let pocsag_rx () =
                 body = Lib.require ~lo:2048 ~hi:8190 div.lo 0 @ [ If (R div.hi <>: K 0, [ End (Some 0) ], []); Set (bt, R div.lo); Set (half, R bt >>: 1);
                        Config (inp, coder ~msb:true ~hunt:true (Lib_async.half_rate bt half)) ] };
               (* the words are queued one ahead of their Gets (two in the port), so
-                 the read grid runs on *)
-              { name = "Hunt"; body = [ end_msg; Abort (`Port inp); Put (inp, hunt, None); rx 16; Get (inp, hi, 16); rx 16; Get (inp, lo, 16); If (R lo <>: K (sync land 0xFFFF), [ Goto "Hunt" ], []); rx 16; Set (k, K 0) ] };
+                 the read grid runs on. The hunting word matches the sync's high
+                 half; its result is the 16 reads after the match (tport hs): the
+                 low half *)
+              { name = "Hunt"; body = [ end_msg; Abort (`Port inp); Put (inp, hunt, None); rx 16; Get (inp, lo, 16); If (R lo <>: K (sync land 0xFFFF), [ Goto "Hunt" ], []); rx 16; Set (k, K 0) ] };
               { name = "Word";
                 body =
                   [ (* the next codeword's words, or the sync's (after a batch's 16th) *)

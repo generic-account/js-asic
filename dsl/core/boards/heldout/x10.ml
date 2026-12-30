@@ -43,7 +43,9 @@ let x10_tx () =
         e start;
         List.iter (fun (b : block) -> l b.name; e b.body) blocks
       in
-      e [ Config (tx, coder ~idle:Low (rate (K 125) (K 125))); Config (zc, Lib_misc.edges Both) ];
+      (* an edge port reports the pin's first level after load as an edge
+         (Core_interp: a result at cycle ~2): dropped *)
+      e [ Config (tx, coder ~idle:Low (rate (K 125) (K 125))); Config (zc, Lib_misc.edges Both); delay 16; Abort (`Port zc) ];
       l "Next";
       e ([ Pop (cmds, c); Set (code, Op (Or, Idx (house, Ext (R c, 5, 4)) <<: 5, Ext (R c, 0, 5))) ] @ pattern @ [ Set (k, K 22); Set (rep, K 0) ]);
       l "Half";

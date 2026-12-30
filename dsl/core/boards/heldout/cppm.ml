@@ -25,7 +25,7 @@ let max_ch = 131_071
 let cppm_decoder () =
   let ppm = pin "ppm" in
   proc "cppm_decoder" [ (ppm, `In) ] (fun () ->
-      let frames = chan ~to_host:true ~depth:8 "frames" in
+      let frames = chan ~to_host:true ~depth:16 "frames" in
       let k = Lib_async.clock () in
       let e = Lib_async.var32 "e" and prev = Lib_async.var32 "prev" and gap = Lib_async.var32 "gap" and mx = Lib_async.var32 "mx" in
       let ts = var "ts" 16 and idx = var "idx" 4 in
