@@ -407,8 +407,20 @@ let config e (pn : pin) (c : coder) =
     idle lor bit Tp.m_od c.od lor cm lor tm lor bit Tp.m_es (c.start_on <> None) lor bit Tp.m_rsy (c.resync <> None) lor bit Tp.m_hs c.hunt
     lor (if c.start_on <> None || c.resync <> None then edges else 0)
   in
+  (* a Rate phase past the 12-bit timer: the port's tick (x8: 16 or 256
+     cycles a count; core.ml: exact multiples only, others refused) *)
+  let tick =
+    match c.timing with
+    | Rate { a = K x; b = K y } when max x y > 4095 ->
+        let fits u = x mod u = 0 && y mod u = 0 && x / u <= 4095 && y / u <= 4095 in
+        if fits 16 then Some (1, 16) else if fits 256 then Some (2, 256)
+        else unsup "a Rate of %d / %d cycles (a phase past 4095 is a multiple of 16 up to 65520, or of 256)" x y
+    | Rate { a; b } when (match (a, b) with K _, K _ -> false | _ -> true) -> None (* from registers: up to 4095 *)
+    | _ -> None
+  in
   let ext =
-    (match c.timing with Clock_out { cpol; cpha; od_clock; _ } -> [ (Tp.x_ck, 1 lor bit 1 cpol lor bit 2 cpha lor bit 3 od_clock) ] | _ -> [])
+    (match tick with Some (k, _) -> [ (Tp.x_tick, k) ] | None -> [])
+    @ (match c.timing with Clock_out { cpol; cpha; od_clock; _ } -> [ (Tp.x_ck, 1 lor bit 1 cpol lor bit 2 cpha lor bit 3 od_clock) ] | _ -> [])
     @ (match c.read_from with Some q -> [ (Tp.x_rnet, 1 lor ((net e (port e q) land 3) lsl 1)) ] | None -> [])
     @ cx
   in
@@ -431,6 +443,7 @@ let config e (pn : pin) (c : coder) =
   let ab reg = function K n -> pcfgi reg 0 n | x -> let r = opnd e 0 x in emit e (B.Pcfg { p = k; reg; sub = 0; b = R r }) in
   (match c.timing with
   | Rate { a = K x; b = K y } when cm land bit Tp.m_manch true <> 0 -> pcfgi 1 0 (x + y); pcfgi 2 0 (x + y)
+  | Rate { a = K x; b = K y } when tick <> None -> let u = snd (Option.get tick) in pcfgi 1 0 (x / u); pcfgi 2 0 (y / u)
   | Rate { a; b } -> ab 1 a; ab 2 b
   | Clock_in { hold; _ } -> pcfgi 1 0 hold; pcfgi 2 0 1
   | Clock_out { a; b; od_clock; _ } ->
