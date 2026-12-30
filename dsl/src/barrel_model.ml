@@ -347,7 +347,7 @@ let accept = Chip_pkg.Pkg.port_accept (* the port's start delay: hw/pkg/pkg.ml, 
      counts of the port's tick (tport x8): 1, 16 or 256 cycles, the
      smallest that holds every phase of the line ([tick_for]); a phase is
      then its count, rounded, times the tick ([in_ticks]). *)
-let t_max = 32768 - 64
+let t_max = Chip_pkg.Pkg.timer_max
 let at_max = 4096
 let phase_max = 4095
 let ticks = [ (0, 1); (1, 16); (2, 256) ] (* x8 value, cycles a count *)

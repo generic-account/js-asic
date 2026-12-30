@@ -43,7 +43,17 @@ module B = Js_asic.Bisa
 module H = Js_asic.Bhost
 module L = Barrel_lower
 module Lay = Barrel_layout
-module R = Protodsl.Barrel_model
+(* the issue model: hw/pkg/issue_rule.ml (a thread's issue cycles) with
+   each op's facts Bisa.issue_facts, and the pipe and timer figures of
+   hw/pkg/pkg.ml: the ones the compilers' schedule checks use *)
+module R = struct
+  include Chip_pkg.Issue_rule.Track
+
+  let issue_start = start
+  let issue_now = now
+  let pipe = Chip_pkg.Pkg.port_pipe
+  let t_max = Chip_pkg.Pkg.timer_max
+end
 
 (* [asks]: with target capabilities the chip lacks turned on
    (Barrel_caps: jsc -caps; none by default), the hardware each one
@@ -91,15 +101,15 @@ let slot_table (want : (int * int) list) =
   let free i = tbl.(i) < 0 in
   List.iter
     (fun (t, k) ->
-      let m = Protodsl.Barrel_model.even_slots k in
+      let m = R.even_slots k in
       let step = 8 / m in
       match List.find_opt (fun o -> List.for_all (fun j -> free (o + (j * step))) (List.init m Fun.id)) (List.init step Fun.id) with
       | Some o -> List.iter (fun j -> tbl.(o + (j * step)) <- t) (List.init m Fun.id)
       | None -> ())
-    (List.stable_sort (fun (_, a) (_, b) -> compare (Protodsl.Barrel_model.even_slots b) (Protodsl.Barrel_model.even_slots a)) want);
+    (List.stable_sort (fun (_, a) (_, b) -> compare (R.even_slots b) (R.even_slots a)) want);
   List.iter
     (fun (t, k) ->
-      for _ = 1 to k - Protodsl.Barrel_model.even_slots k do
+      for _ = 1 to k - R.even_slots k do
         let mine = List.filter (fun i -> tbl.(i) = t) (List.init 8 Fun.id) in
         let d i = List.fold_left (fun m j -> min m (min (abs (i - j)) (8 - abs (i - j)))) 8 mine in
         match List.filter free (List.init 8 Fun.id) with
@@ -115,7 +125,7 @@ let slot_table (want : (int * int) list) =
    the bound Barrel_model's issue rule assumes *)
 let slot_gaps_ok tbl (t, k) =
   let mine = List.filter (fun i -> tbl.(i) = t) (List.init 8 Fun.id) in
-  let g = 8 / Protodsl.Barrel_model.even_slots (max 1 (min 8 k)) in
+  let g = 8 / R.even_slots (max 1 (min 8 k)) in
   (* the first cycle at or after x that is one of t's slots *)
   let next x = List.fold_left (fun b i -> min b (x + ((((i - x) mod 8) + 8) mod 8))) max_int mine in
   mine <> []
@@ -123,8 +133,8 @@ let slot_gaps_ok tbl (t, k) =
 
 (* the channel event sources (Bisa.src_chan): has data 24..31, has room 56..63 *)
 let chan_src s = if s >= 24 && s < 32 then Some (s - 24, 24) else if s >= 56 && s < 64 then Some (s - 56, 56) else None
-let pm_ck = Barrel_lower.Pm.ck
-let x_rnet = Barrel_lower.Pm.x_rnet
+let pm_ck = 1 lsl Js_asic.Tport.m_ck
+let x_rnet = Js_asic.Tport.x_rnet
 
 (* ---------------- The pin mux (pin mux packages) ---------------- *)
 
@@ -168,10 +178,10 @@ let map_op f (o : B.op) : B.op =
 (* the port features a pin's configuration uses: its modes' bits and the
    extended registers it sets (Barrel_layout.pneeds) *)
 let needs_of (m, x) =
-  let module P = Barrel_lower.Pm in
-  List.filter_map (fun (bit, n) -> if m land bit <> 0 then Some n else None)
-    [ (P.od, "od"); (P.manch, "manch"); (P.ck, "ck"); (P.es, "es"); (P.rsy, "rsy"); (P.hs, "hs"); (P.lanes, "lanes") ]
-  @ List.filter_map (fun (k, n) -> if List.mem k x then Some n else None) [ (P.x_rnet, "rnet"); (P.x_co, "co"); (P.x_tick, "tick") ]
+  let module T = Js_asic.Tport in
+  List.filter_map (fun (bit, n) -> if m land (1 lsl bit) <> 0 then Some n else None)
+    [ (T.m_od, "od"); (T.m_manch, "manch"); (T.m_ck, "ck"); (T.m_es, "es"); (T.m_rsy, "rsy"); (T.m_hs, "hs"); (T.m_lanes, "lanes") ]
+  @ List.filter_map (fun (k, n) -> if List.mem k x then Some n else None) [ (T.x_rnet, "rnet"); (T.x_ck, "co"); (T.x_tick, "tick") ]
 
 let has (f : Js_asic.Tport.features) = function
   | "od" -> f.od | "manch" -> f.manch | "ck" -> f.ck | "es" -> f.es | "rsy" -> f.rsy | "hs" -> f.hs | "lanes" -> f.lanes
@@ -348,7 +358,7 @@ let ready_cycles ?(first = 0) (prog : B.op array) pc k =
     | None -> best := max !best (R.issue_now st)
     | Some o ->
         let st = { st with R.last = st.R.last } in
-        let f = Barrel_time.facts o in
+        let f = B.issue_facts o in
         let t =
           if n = 0 then (
             st.R.base <- first + 1;
@@ -414,13 +424,13 @@ let trim_holds (prog : B.op array) ~lo ~hi ~k =
     let st = R.issue_start k in
     let g = st.R.g in
     let t_drv = R.issue_now st in
-    st.R.last <- [ (t_drv, Barrel_time.facts prog.(pc - 1)) ];
+    st.R.last <- [ (t_drv, B.issue_facts prog.(pc - 1)) ];
     let t_addt = ref 0 in
     let rec go pc ret ~waited steps =
       if steps > 64 || not (inr pc) then None
       else
         let o = prog.(pc) in
-        let t = R.issue st (Barrel_time.facts o) in
+        let t = R.issue st (B.issue_facts o) in
         match o with
         | _ when waited && hold_effect o -> Some (t - t_drv)
         | Wait { src0; src1; _ } when (not waited) && src0 = B.src_t && src1 = B.src_none ->
@@ -428,7 +438,7 @@ let trim_holds (prog : B.op array) ~lo ~hi ~k =
             let tt = !t_addt + n' in
             let pass = if tt <= t then t else t + ((tt - t + g - 1) / g * g) in
             st.R.base <- pass;
-            st.R.last <- [ (pass, Barrel_time.facts o) ];
+            st.R.last <- [ (pass, B.issue_facts o) ];
             go (pc + 1) ret ~waited:true (steps + 1)
         | Jmp { target } | B { cc = Always; target } -> go target ret ~waited (steps + 1)
         | Call { target } -> go target ((pc + 1) :: ret) ~waited (steps + 1)
@@ -438,7 +448,7 @@ let trim_holds (prog : B.op array) ~lo ~hi ~k =
         | _ -> go (pc + 1) ret ~waited (steps + 1)
     in
     (* the ADDT itself *)
-    t_addt := R.issue st (Barrel_time.facts prog.(pc));
+    t_addt := R.issue st (B.issue_facts prog.(pc));
     go (pc + 1) ret ~waited:false 0
   in
   for pc = lo + 1 to hi - 1 do

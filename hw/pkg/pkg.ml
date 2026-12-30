@@ -71,6 +71,10 @@ let port_accept = 2
    figures (compile/core/core_time.ml, dsl/src/barrel_model.ml) *)
 let port_pipe = 4
 let port_sync = 3
+
+(* the thread timer: T at most this far ahead of the ADDT that sets it (T
+   reached is a 16-bit compare: under 2^15, less a margin) *)
+let timer_max = 32768 - 64
 let drive_pins = 15 (* uio[0..7] = 0..7, uo[0..6] = 8..14 *)
 
 let fixed_cls p = if p = 0 then Lead else if p < 8 then Uio else if p < 15 then Uo else Ui
