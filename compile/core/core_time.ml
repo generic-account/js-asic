@@ -97,7 +97,7 @@ let settle_max = 24
 
 let get_port s p = match List.assoc_opt p s.ports with Some x -> x | None -> { ti = None; items = [] }
 let set_port s p x = { s with ports = (p, x) :: List.remove_assoc p s.ports }
-let pt (x : port) = match x.ti with Some ti -> ti | None -> { L.p = 0; p_top = 40; sample = 20; ours_clock = false; pause = false; free = false }
+let pt (x : port) = match x.ti with Some ti -> ti | None -> { L.p = 0; p_top = 40; sample = 20; ours_clock = false; pause = false; stretch = None; free = false }
 
 let cap v = if v >= inf then inf else max (-100000) (min 100000 v)
 
@@ -456,7 +456,14 @@ let run1 (pg : L.program) k ~roots =
       | Some i when not i.last || i.rep ->
           let e = if i.rep then rep_end x i (max s.lnow (w + accept)) else i.fin in
           if w > e - accept then (
-            if ti.ours_clock && ti.pause then (incr pauses; (w + accept, max 0 (e + i.sp - (w + accept))))
+            if ti.ours_clock && ti.pause then (
+              (* a clock we drive pauses: the item must start inside
+                 Window.paused (its stretch: Clock_out's bound) *)
+              let st = w + accept in
+              if not (Jscore.Core.Window.inside (Jscore.Core.Window.paused ~fin:e ~stretch:ti.stretch) st) then
+                raise (Miss (Printf.sprintf "pc %d: port %d's clock pauses %d cycles, past its stretch %d (Window.paused)" s.pc p (st - e) (Option.value ti.stretch ~default:0)));
+              incr pauses;
+              (st, max 0 (e + i.sp - st)))
             else raise (Miss (Printf.sprintf "pc %d: port %d's item is %d cycles late" s.pc p (w - (e - accept)))))
           else (e, i.sp)
       | Some i -> let st = max i.fin (w + accept) in (st, max 0 (i.fin + i.sp - st))
