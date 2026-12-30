@@ -86,6 +86,8 @@ type st = {
   bd : (int * (int * int)) list; (* registers and page words (1000 + off) of known bounds (lo, hi) on this path: from the branches that tested them (CMP / BLTUI / BEQI, [refine]), moved with LD / ST / MOV *)
   al : (int * int) list; (* register -> the page word (1000 + off) it holds (LD, ST): a bound learnt on one is the other's *)
   cmpf : (int * int) option; (* the op before was CMP ra, #imm: the flags a branch reads *)
+  tg : (int * int) list; (* tv's open times: location -> the unknown's tag (one per ADD of a bounded register executed: [tv_step]) *)
+  ttag : int option; (* T's unknown's tag (SETT): a WAIT ended by T at v + d fixes it, so T and every time sharing it are exact from there *)
 }
 
 let copy_iss = Tr.copy
@@ -104,6 +106,13 @@ let pt (x : port) = match x.ti with Some ti -> ti | None -> { L.p = 0; p_top = 4
 
 let cap v = if v >= inf then inf else max (-100000) (min 100000 v)
 
+(* tags renamed in order of appearance (T's first, then by location), so equal states have equal keys *)
+let tag_key s =
+  let order = Option.to_list s.ttag @ List.map snd (List.sort compare s.tg) in
+  let rank = ref [] in
+  List.iter (fun g -> if not (List.mem_assoc g !rank) then rank := (g, List.length !rank) :: !rank) order;
+  (Option.map (fun g -> List.assoc g !rank) s.ttag, List.map (fun (l, g) -> (l, List.assoc g !rank)) (List.sort compare s.tg))
+
 let key s =
   let rel v = if v >= inf then inf else cap (v - s.t) in
   let ports =
@@ -115,7 +124,7 @@ let key s =
          s.ports)
   in
   (s.pc, rel s.lnow, ports, (Option.map (fun (v, sp) -> (max (-1) (rel v), sp)) s.tT, s.tx), List.sort compare (List.map (fun (p, v) -> (p, Option.map (fun (v, sp) -> (rel v, sp)) v)) s.at),
-   (s.iss.base - s.t) mod (max 1 s.iss.g), List.map (fun (u, f) -> (u - s.t, f)) s.iss.last, s.lr, s.kv, List.map (fun (l, (v, _, sp)) -> (l, rel v, sp)) s.tv, (s.bd, s.al, s.cmpf))
+   (s.iss.base - s.t) mod (max 1 s.iss.g), List.map (fun (u, f) -> (u - s.t, f)) s.iss.last, s.lr, s.kv, List.map (fun (l, (v, _, sp)) -> (l, rel v, sp)) s.tv, (s.bd, s.al, s.cmpf, tag_key s))
 
 (* drop items that ended and hold no result *)
 let prune s =
@@ -228,8 +237,11 @@ let in_flight (x : port) i =
    .. at_max) and a deadline from one resumes at it. Times are in the
    issue frame: TIME's and ADDT now+'s X reads are Pkg.x_stage after the
    issue, and a WAIT's X sees T reached at the issue T - x_stage *)
+let tag_seq = ref 0
+
 let tv_step s (op : B.op) =
   let get l = List.assoc_opt l s.tv in
+  let gtag l = List.assoc_opt l s.tg in
   let add n = Option.map (fun (v, a, sp) -> let a = min 4200 (a + abs n) in if a > !tv_seen then tv_seen := a; (v + n, a, sp)) in
   (* a stamp plus a register of known bounds: open by its span *)
   let addr x y = match (get x, List.assoc_opt y s.bd) with Some (v, a, sp), Some (lo, hi) -> let a = min 4200 (a + lo) in if a > !tv_seen then tv_seen := a; Some (v + lo, a, min 65535 (sp + hi - lo)) | _ -> None in
@@ -246,8 +258,22 @@ let tv_step s (op : B.op) =
     | _ -> (None, None)
   in
   let tv = match dst with Some l -> set l v' s.tv | None -> s.tv in
+  (* the open part's tag: a new unknown at an ADD of a bounded register, else the source's *)
+  let tag =
+    match (op, v') with
+    | _, None -> None
+    | B.Alu { f = ADD; ra; b = R rb; _ }, Some (_, _, sp) ->
+        let src = match get ra with Some (_, _, sp0) when sp0 = sp -> gtag ra | _ -> (match get rb with Some (_, _, sp0) when sp0 = sp -> gtag rb | _ -> None) in
+        if sp = 0 then None else (match src with Some g -> Some g | None -> incr tag_seq; Some !tag_seq)
+    | (B.Alu { ra; _ }), _ -> gtag ra
+    | B.Ld { off; _ }, _ -> gtag (1000 + off)
+    | B.St { rd; _ }, _ -> gtag rd
+    | _ -> None
+  in
+  let tg = match dst with Some l -> (let tg = List.remove_assoc l s.tg in match tag with Some g -> (l, g) :: tg | None -> tg) | None -> s.tg in
+  let drop l = List.fold_left (fun l w -> if Some w = dst then l else List.remove_assoc w l) l (B.effects op).w |> List.sort compare in
   (* every other register this op writes loses its time *)
-  List.fold_left (fun tv w -> if Some w = dst then tv else List.remove_assoc w tv) tv (B.effects op).w |> List.sort compare
+  (drop tv, drop tg)
 
 (* Bounds (a path's knowledge, [bd]): a branch on a register against an
    immediate bounds it on each way (CMP ra, #n then BC / BNC: ra < n or
@@ -259,24 +285,29 @@ let tv_step s (op : B.op) =
 let bd_step s (op : B.op) =
   let w = (B.effects op).w in
   let get l = List.assoc_opt l s.bd in
-  let set l v bd = let bd = List.remove_assoc l bd in match v with Some v -> (l, v) :: bd | None -> bd in
+  (* [walk r]: r's bound came from a constant added in place (a temp's
+     x + #n: core_lower's r0 / r1); kept for the op that reads it (a
+     stamp plus it), never moved on to a home (ST, MOV): there a loop's
+     counter would walk its bound a step a turn, and its states never
+     repeat. Marked in bd under the key -1 - r *)
+  let walk r = List.mem_assoc (-1 - r) s.bd in
+  let set l v bd = let bd = List.remove_assoc l (List.remove_assoc (-1 - l) bd) in match v with Some v -> (l, v) :: bd | None -> bd in
   let bd, al =
     match op with
     | B.Ld { rd; off } -> (set rd (get (1000 + off)) s.bd, (rd, 1000 + off) :: List.remove_assoc rd s.al)
     | B.St { rd; off } ->
         (* the page word's other copies are stale *)
         let al = List.filter (fun (r, o) -> o <> 1000 + off || r = rd) s.al in
-        (set (1000 + off) (get rd) s.bd, (rd, 1000 + off) :: List.remove_assoc rd al)
-    | B.Alu { f = MOV; rd; ra; _ } when rd <> ra -> (set rd (get ra) s.bd, match List.assoc_opt ra s.al with Some o -> (rd, o) :: List.remove_assoc rd s.al | None -> List.remove_assoc rd s.al)
+        (set (1000 + off) (if walk rd then None else get rd) s.bd, (rd, 1000 + off) :: List.remove_assoc rd al)
+    | B.Alu { f = MOV; rd; ra; _ } when rd <> ra -> (set rd (if walk ra then None else get ra) s.bd, match List.assoc_opt ra s.al with Some o -> (rd, o) :: List.remove_assoc rd s.al | None -> List.remove_assoc rd s.al)
     | B.Alu { f = MOV; _ } -> (s.bd, s.al)
     (* the bounds an ALU op's result has from its operands' (interval
        arithmetic, none where it can wrap): LDI #n is n; ADD / SUB of a
-       constant or a bounded register (a constant not in place, rd = ra: a
-       loop's counter would walk its bound a step a turn, and its states
-       never repeat); SHR / SHL / AND of a constant
-       (in place too: these settle in a few turns) *)
+       constant or a bounded register (a constant in place only in a
+       temp, r0 / r1, marked [walk]); SHR / SHL / AND of a constant (in
+       place too: these settle in a few turns) *)
     | B.Ldi { rd; imm } -> (set rd (Some (imm, imm)) s.bd, List.remove_assoc rd s.al)
-    | B.Alu { f = (ADD | SUB | SHR | SHL | AND) as f; rd; ra; b; _ } when rd <> ra || (match (f, b) with (B.ADD | SUB), B.I _ -> false | _ -> true) ->
+    | B.Alu { f = (ADD | SUB | SHR | SHL | AND) as f; rd; ra; b; _ } when rd <> ra || rd <= 1 || (match (f, b) with (B.ADD | SUB), B.I _ -> false | _ -> true) ->
         let rb = match b with B.I n -> Some (n, n) | B.R r -> get r in
         let v =
           match (f, get ra, rb) with
@@ -287,8 +318,10 @@ let bd_step s (op : B.op) =
           | B.AND, _, Some (n, n') when n = n' -> Some (0, (match get ra with Some (_, ha) -> min ha n | None -> n))
           | _ -> None
         in
-        (set rd v (List.fold_left (fun bd r -> if r = rd then bd else List.remove_assoc r bd) s.bd w), List.filter (fun (r, _) -> not (List.mem r w)) s.al)
-    | _ -> (List.fold_left (fun bd r -> List.remove_assoc r bd) s.bd w, List.filter (fun (r, _) -> not (List.mem r w)) s.al)
+        let walks = v <> None && (walk ra || (rd = ra && match (f, b) with (B.ADD | SUB), B.I _ -> true | _ -> false) || (match b with B.R r -> walk r | _ -> false)) in
+        let bd = set rd v (List.fold_left (fun bd r -> if r = rd then bd else List.remove_assoc (-1 - r) (List.remove_assoc r bd)) s.bd w) in
+        ((if walks then (-1 - rd, (0, 0)) :: bd else bd), List.filter (fun (r, _) -> not (List.mem r w)) s.al)
+    | _ -> (List.fold_left (fun bd r -> List.remove_assoc (-1 - r) (List.remove_assoc r bd)) s.bd w, List.filter (fun (r, _) -> not (List.mem r w)) s.al)
   in
   (* an indexed store (STX) writes a table's word, never a register's home
      (Store's index is within its table: core.ml; the lowering places the
@@ -356,7 +389,8 @@ let run1 (pg : L.program) k ~roots =
     let s = issue s0 op in
     let way = kv_branch s.kv op in
     let tv0 = s.tv and cmpf0 = s.cmpf in
-    let s = bd_step { s with kv = kv_step cnt s.kv op; tv = tv_step s op } op in
+    let tg0 = s.tg in
+    let s = let tv, tg = tv_step s op in bd_step { s with kv = kv_step cnt s.kv op; tv; tg } op in
     (* a branch's way, with what it says of the register it tests (a contradiction: the way cannot happen) *)
     let way_to taken f = match refine s cmpf0 op taken with `Dead -> () | `Same -> f s | `Bd bd -> f { s with bd } in
     if trace then Printf.eprintf "  pc %d t %d lnow %d %s\n" s.pc s.t s.lnow (B.show op);
@@ -408,10 +442,10 @@ let run1 (pg : L.program) k ~roots =
             | _ -> next s)
           (if fin > min_int then List.map snd (settle s fin sp) else [ s ]))
     (* T from a stamp (SETT): an At's time and a deadline's *)
-    | B.Addt { b = I d; base = 1 } -> next { s with tT = Some (s.t + d, 0); tx = false }
+    | B.Addt { b = I d; base = 1 } -> next { s with tT = Some (s.t + d, 0); tx = false; ttag = None }
     | B.Addt { b = I d; base = 0 } -> next { s with tT = Option.map (fun (v, sp) -> (v + d, sp)) s.tT }
-    | B.Sett { ra } -> next { s with tT = Option.map (fun (v, _, sp) -> (v, sp)) (List.assoc_opt ra tv0); tx = true }
-    | B.Addt _ -> next { s with tT = None }
+    | B.Sett { ra } -> next { s with tT = Option.map (fun (v, _, sp) -> (v, sp)) (List.assoc_opt ra tv0); tx = true; ttag = List.assoc_opt ra tg0 }
+    | B.Addt _ -> next { s with tT = None; ttag = None }
     | B.Wait { src0; src1; target } ->
         (* an exact deadline (At_t, Window: the cycle r): the WAIT's X must
            see T no later than T itself, i.e. it issues by T in this frame;
@@ -461,7 +495,15 @@ let run1 (pg : L.program) k ~roots =
                   let e = e + d in
                   let s = if rxv other <> None then none_by e other s else s in
                   (* ended by T, T stays (a chain's ADDT T+ moves it on); by an event, it is forgotten (a later use refused) *)
-                  at_pc (wait_until { s with lnow = max s.lnow e; tT = (if src = B.src_t then s.tT else None) } (max e s.t)) pc)
+                  (* ended by T at v + d: T's unknown is fixed there, so T and the times sharing it ([ttag]) are exact *)
+                  let s =
+                    match (s.tT, s.ttag) with
+                    | Some (v, sp), Some g when src = B.src_t && sp > 0 ->
+                        let fix (l, (v', a, sp')) = if List.assoc_opt l s.tg = Some g && sp' = sp then (l, (v' + d, a, 0)) else (l, (v', a, sp')) in
+                        { s with tT = Some (v + d, 0); ttag = None; tv = List.map fix s.tv; tg = List.filter (fun (l, g') -> not (g' = g && match List.assoc_opt l s.tv with Some (_, _, sp') -> sp' = sp | None -> false)) s.tg }
+                    | _ -> s
+                  in
+                  at_pc (wait_until { s with lnow = max s.lnow e; tT = (if src = B.src_t then s.tT else None); ttag = (if src = B.src_t then s.ttag else None) } (max e s.t)) pc)
                 (if src = B.src_t then t_points s e sp other else settle s e sp)
         in
         resume src0 src1 (s.pc + 1);
@@ -477,7 +519,7 @@ let run1 (pg : L.program) k ~roots =
         (* one root per handler (its first arming's port timings) *)
         if not (Hashtbl.mem armed target) then (
           Hashtbl.replace armed target ();
-          handlers := { s with pc = target; lr = None; kv = []; tv = []; bd = []; al = []; cmpf = None; ports = List.map (fun (p, x) -> (p, { x with items = List.filter_map (in_flight x) x.items })) s.ports; at = [] } :: !handlers);
+          handlers := { s with pc = target; lr = None; kv = []; tv = []; tg = []; ttag = None; bd = []; al = []; cmpf = None; ports = List.map (fun (p, x) -> (p, { x with items = List.filter_map (in_flight x) x.items })) s.ports; at = [] } :: !handlers);
         next s
     | B.Done | B.Fail _ -> ()
     | B.Call { target } ->
@@ -647,12 +689,12 @@ let run1 (pg : L.program) k ~roots =
   in
   try
     List.iter
-      (fun pc -> go { pc; t = 0; iss = Tr.start k; lr = None; kv = []; lnow = 0; ports = []; tT = None; tx = false; at = []; trail = []; tv = []; bd = []; al = []; cmpf = None })
+      (fun pc -> go { pc; t = 0; iss = Tr.start k; lr = None; kv = []; lnow = 0; ports = []; tT = None; tx = false; at = []; trail = []; tv = []; tg = []; ttag = None; bd = []; al = []; cmpf = None })
       roots;
     while !handlers <> [] do
       let h = !handlers in
       handlers := [];
-      List.iter (fun s -> go { s with t = 0; lnow = 0; iss = Tr.start k; tT = None }) h
+      List.iter (fun s -> go { s with t = 0; lnow = 0; iss = Tr.start k; tT = None; ttag = None }) h
     done;
     { ok = true; why = ""; pauses = !pauses; states = !states }
   with Miss why -> { ok = false; why; pauses = !pauses; states = !states }
