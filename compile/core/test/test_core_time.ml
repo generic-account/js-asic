@@ -118,6 +118,48 @@ let () =
   if Sys.getenv_opt "DBG" <> None then
     List.iter (fun pr -> let pg = lower pr in Array.iteri (fun i o -> Printf.printf "  %2d %s\n" i (Js_asic.Bisa.show o)) pg.ops; let _, r = CT.slots pg in print_endline r.why) [ at_from_stamp 44 (); runtime_seg_alone () ]
 
+(* W5c (lin_node): two transactions defining a block of the same name;
+   the image's labels were one namespace, so A's Goto "x" went to B's x
+   (the last). Now [tr/x] each: A's code at its own x drives High, B's
+   Low; a label naming another transaction's block is refused *)
+let same_label () =
+  let o = pin "o" in
+  proc "same_label" [ (o, `Out) ] (fun () ->
+      [ { tr_name = "a"; blocks = [ { name = "a0"; body = [ Config (o, line ()); Goto "x" ] }; { name = "x"; body = [ seg o `High (K 0); End None ] } ] };
+        { tr_name = "b"; blocks = [ { name = "b0"; body = [ Config (o, line ()); Goto "x" ] }; { name = "x"; body = [ seg o `Low (K 0); End None ] } ] } ])
+
+let foreign_label () =
+  let o = pin "o" in
+  proc "foreign" [ (o, `Out) ] (fun () ->
+      [ { tr_name = "a"; blocks = [ { name = "a0"; body = [ Config (o, line ()); Goto "y" ] } ] }; { tr_name = "b"; blocks = [ { name = "y"; body = [ End None ] } ] } ])
+
+(* W5c: identical code in two transactions (each holds every block, as
+   lin_node's roles do) is one copy on the share path (merge_blocks) *)
+let twin () =
+  let o = pin "o" in
+  proc "twin" [ (o, `Out) ] (fun () ->
+      let v = var "v" 16 in
+      let common = List.init 4 (fun k -> { name = Printf.sprintf "c%d" k; body = [ Set (v, Op (Add, R v, K k)); seg o `High (K 3); seg o `Low (K 3); Goto (Printf.sprintf "c%d" ((k + 1) mod 4)) ] }) in
+      [ { tr_name = "a"; blocks = { name = "a0"; body = [ Config (o, line ()); Goto "c0" ] } :: common };
+        { tr_name = "b"; blocks = { name = "b0"; body = [ Config (o, line ()); Goto "c2" ] } :: common } ])
+
+(* W5c: a deadline at a stamp plus a param. The old check took a T it
+   could not follow as 100000 cycles on (and never checked the exact
+   one): passed at 1 slot whatever the param (0 is the WAIT late: the RTL
+   ends it at once, the reference waits a wrap). Now refused; with the
+   program checking its param first (at least 64: the bound the branch
+   gives, a stamp plus 64..65535) it is checked *)
+let stamp_plus_param ~require () =
+  let o = pin "o" in
+  proc "stamp_param" [ (o, `Out) ] (fun () ->
+      let t = var "t" 16 and d = param "d" 16 in
+      [ { tr_name = "go";
+          blocks =
+            [ { name = "go";
+                body =
+                  [ Config (o, line ()) ] @ (if require then [ If (Op (Ltu, R d, K 64), [ End (Some 1) ], []) ] else [])
+                  @ [ Stamp t; Set (t, Op (Add, R t, R d)); Wait ([], Some (At_t t, None)); seg o `High (K 0); End None ] } ] } ])
+
 let count f (pg : CL.program) = Array.fold_left (fun n o -> if f o then n + 1 else n) 0 pg.ops
 
 let () =
@@ -145,4 +187,18 @@ let () =
   (let pg = lower (three_temps ()) in
    let st = count (function Js_asic.Bisa.St _ -> true | _ -> false) pg in
    if st >= 1 then Printf.printf "ok   3 temps: lowered with a spill (%d ST)\n" st else (incr fails; print_endline "FAIL 3 temps: no spill"));
+  (let pg = lower (same_label ()) in
+   let has l = List.mem_assoc l pg.labels in
+   let code l = let a = List.assoc l pg.labels in List.init 2 (fun i -> Js_asic.Bisa.show pg.ops.(a + i)) in
+   if has "a/x" && has "b/x" && code "a/x" <> code "b/x" then print_endline "ok   a block name in two transactions: one each (a/x, b/x)"
+   else (incr fails; print_endline "FAIL a block name in two transactions"));
+  (match lower (foreign_label ()) with
+  | exception CL.Unsupported m -> Printf.printf "ok   a label of another transaction refused: %s\n" m
+  | _ -> incr fails; print_endline "FAIL a label of another transaction lowered");
+  (let n = Array.length (lower (twin ())).ops and m = Array.length (CL.lower ~share:true (place (twin ())) (twin ())).ops in
+   if m < n - 8 then Printf.printf "ok   identical blocks in two transactions: %d words, shared %d\n" n m
+   else (incr fails; Printf.printf "FAIL identical blocks: %d words, shared %d\n" n m));
+  expect "deadline at stamp + param (unbounded): refused" (slots (stamp_plus_param ~require:false ())) None;
+  Printf.printf "     (%s)\n" (snd (CT.slots (lower (stamp_plus_param ~require:false ())))).why;
+  expect "deadline at stamp + param (the program requires >= 64)" (slots (stamp_plus_param ~require:true ())) (Some 1);
   if !fails > 0 then (Printf.printf "%d failed\n" !fails; exit 1)

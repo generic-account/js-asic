@@ -46,7 +46,7 @@ let bank (prs : (Ir.instance * Co.process) list) =
   Core_lower.bank (List.concat_map (fun ((ii : Ir.instance), pr) -> List.map (fun (p, c) -> (ii.i_name ^ "." ^ p, c)) (Core_lower.codes pr)) prs)
 
 let compile ?min_period ?packed ?share ~board (ii : Ir.instance) (pr : Co.process) =
-  let base = { Jscompile.Barrel.board; name = ii.i_name; process = ii.process.p_name; lowered = None; error = None; a_words = 0; slots_a = None; alone_a = None; hot_a = None; roundtrip = [] } in
+  let base = { Jscompile.Barrel.board; name = ii.i_name; process = ii.process.p_name; lowered = None; error = None; a_words = 0; slots_a = None; alone_a = None; hot_a = None; roundtrip = []; unchecked = None } in
   match missing ii pr with
   | _ :: _ as l -> { inst = { base with error = Some ("core: host names missing: " ^ String.concat ", " l) }; prog = None; slots = None; why = "" }
   | [] -> (
@@ -56,6 +56,13 @@ let compile ?min_period ?packed ?share ~board (ii : Ir.instance) (pr : Co.proces
           let slots, r = Core_time.slots pg in
           let most = if Jscompile.Barrel_image.max_slots >= 8 then 8 else 4 in
           let n = Array.length pg.ops in
+          (* a miss names its pc's block (Core_lower.where) and the limit: the slots *)
+          let why =
+            if r.ok then ""
+            else
+              let w = match Scanf.sscanf_opt r.why "pc %d:%n" (fun pc _ -> pc) with Some pc -> Printf.sprintf "%s (%s)" r.why (Core_lower.where pg.labels pc) | None -> r.why in
+              Printf.sprintf "at %d slots (the most): %s" 8 w
+          in
           {
             inst =
               { base with
@@ -64,17 +71,15 @@ let compile ?min_period ?packed ?share ~board (ii : Ir.instance) (pr : Co.proces
                 slots_a = slots;
                 (* past the most at the check: the image runs it at the
                    package's most evenly spaced count (8; 4 on a 1P
-                   package, which keeps an entry empty), late (a gap) *)
+                   package, which keeps an entry empty), UNCHECKED: the
+                   image's gaps say so with the reason, corec and e2e
+                   print it, its certificate has slots none *)
                 alone_a = (match slots with None -> Some most | s -> s);
+                unchecked = (match slots with None -> Some why | Some _ -> None);
                 roundtrip = Jscompile.Barrel.roundtrip_a pg.ops };
             prog = Some pg;
             slots;
-            (* a miss names its pc's block (Core_lower.where) and the limit: the slots *)
-            why =
-              (if r.ok then ""
-               else
-                 let w = match Scanf.sscanf_opt r.why "pc %d:%n" (fun pc _ -> pc) with Some pc -> Printf.sprintf "%s (%s)" r.why (Core_lower.where pg.labels pc) | None -> r.why in
-                 Printf.sprintf "at %d slots (the most): %s" 8 w);
+            why;
           })
 
 (* a program's instances: those [lookup] gives a core process for

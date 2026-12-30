@@ -29,6 +29,7 @@ type inst = {
   alone_a : int option; (* ISA A, each transfer alone (no junction): what an image runs with when slots_a is None *)
   hot_a : Tm.xresult option; (* the transfer that needs the most slots *)
   roundtrip : string list; (* words that do not decode to themselves *)
+  unchecked : string option; (* the core compiler: slots_a None, the image runs it at alone_a anyway, its schedule check failed at every count: why (corec, the image's gaps, e2e's note; its certificate says slots none) *)
 }
 
 let bits n = n * B.a_bits
@@ -128,7 +129,7 @@ let compile_instance board (inst : Ir.instance) =
   match best with
   | Error m ->
       { board; name = inst.i_name; process = inst.process.p_name; lowered = None; error = Some m; a_words = 0; slots_a = None; alone_a = None; hot_a = None;
-        roundtrip = [] }
+        roundtrip = []; unchecked = None }
   | Ok r ->
       let la = Barrel_code.layout_a r.code in
       let ra = List.map Tm.analyse r.xfers in
@@ -148,6 +149,7 @@ let compile_instance board (inst : Ir.instance) =
         alone_a = List.fold_left (fun acc (x : Tm.xresult) -> match (acc, x.slots_alone) with Some a, Some s -> Some (max a s) | _ -> None) (Some 1) ra;
         hot_a = worst ra;
         roundtrip = roundtrip_a la.a_ops;
+        unchecked = None;
       }
 
 let compile_program board (p : Ir.program) = List.map (compile_instance board) p.instances

@@ -41,7 +41,10 @@
        chain                               a long deadline's step (T moved on
                                            by the ADDT before the loop)
        stamp                               TIME: a cycle >= now
-     slots <k>|none                      the schedule check's slots
+     slots <k>|none                      the schedule check's slots (none:
+                                         no count passed; the image runs it
+                                         UNCHECKED, Barrel.inst unchecked:
+                                         a certifier refuses it)
      end *)
 module B = Js_asic.Bisa
 module L = Core_lower

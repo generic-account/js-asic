@@ -710,6 +710,10 @@ let build ?(caps = Barrel_caps.none) ?(asks = []) ?(bank = []) ~board (members :
             let slots =
               match (bi.slots_a, bi.alone_a) with
               | Some s, _ -> s
+              | None, Some s when bi.unchecked <> None ->
+                  (* the core compiler's fallback: no slot count passed its schedule check *)
+                  gap "%s: UNCHECKED: runs at %d slots, the schedule check failing at every count: %s" bi.name s (Option.get bi.unchecked);
+                  s
               | None, Some s ->
                   (* its transfers fit, the work between two of them does not
                      at any slot count: it runs, late there *)

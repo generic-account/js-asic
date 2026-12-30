@@ -100,6 +100,10 @@ let clock () = { c = var32 "clk"; tmp = var "clk_s" 16; rh = var "clk_rh" 16; rl
 
 let chunk = 30_000
 
+(* the least time left a deadline is waited for (wait_until): the code
+   from the clock's sync to the WAIT, at the package's most slots *)
+let lead = 128
+
 (* the clock from 0 at a stamp *)
 let clock_start k = [ Stamp k.c.lo; Set (k.c.hi, K 0) ]
 
@@ -134,22 +138,30 @@ let min32 x a = if_lt32 a x (copy32 x a) []
    clock as synced after [d] (a few cycles past it: shorter code). Its
    blocks go into [c] at the current point. *)
 let wait_until ?(exact = true) c k evs d ~expired =
-  let top = gensym "wu" and near = gensym "wu_n" and fin = gensym "wu_t" and go = gensym "wu_go" in
+  let top = gensym "wu" and near = gensym "wu_n" and near2 = gensym "wu_w" and fin = gensym "wu_t" and go = gensym "wu_go" in
   label c top;
   let past = (* already past: the clock as synced *) If (Op (Ne, Op (And, R k.rh, K 0x8000), K 0), [ Goto expired ], []) in
   let far = If (Op (Eq, R k.rh, K 0), [ If (Op (Ltu, R k.rl, K (chunk + 1)), [ Goto near ], []) ], []) in
+  (* the deadline's T is the clock (a stamp) plus the time left (rl, at
+     most a chunk on the near way, at least [lead]), so the schedule check
+     bounds it (core_time: a stamp plus a bounded register): never a
+     T the code may reach late. Exact: less than [lead] left is the
+     deadline reached (the clock exactly d); not exact: the wait goes on
+     to the clock plus [lead] (past d by less than it) *)
   if exact then (
     emit c (sync k @ sub32 k d k.c @ [ past; far; Set (k.t, Op (Add, R k.c.lo, K chunk)); Wait (evs, Some (At_t k.t, Some top)); Goto go ]);
     label c near;
-    emit c [ Wait (evs, Some (At_t d.lo, Some fin)); Goto go ];
+    emit c [ If (Op (Ltu, R k.rl, K lead), [ Goto fin ], []); Set (k.t, Op (Add, R k.c.lo, R k.rl)); Wait (evs, Some (At_t k.t, Some fin)); Goto go ];
     label c fin;
     emit c (copy32 k.c d @ [ Goto expired ]))
   else (
     (* d reached: d - clock <= 0 *)
     emit c
       (sync k @ sub32 k d k.c
-      @ [ past; If (Op (Eq, Op (Or, R k.rh, R k.rl), K 0), [ Goto expired ], []); Set (k.t, R d.lo); far; Set (k.t, Op (Add, R k.c.lo, K chunk)) ]);
+      @ [ past; If (Op (Eq, Op (Or, R k.rh, R k.rl), K 0), [ Goto expired ], []); far; Set (k.t, Op (Add, R k.c.lo, K chunk)); Goto near2 ]);
     label c near;
+    emit c [ If (Op (Ltu, R k.rl, K lead), [ Set (k.t, Op (Add, R k.c.lo, K lead)) ], [ Set (k.t, Op (Add, R k.c.lo, R k.rl)) ]) ];
+    label c near2;
     emit c [ Wait (evs, Some (At_t k.t, Some top)); Goto go ]);
   label c go
 

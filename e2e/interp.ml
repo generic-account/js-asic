@@ -202,6 +202,10 @@ let max_cycles test =
   | None -> Caps.cap test
 let begin_test name = current_test := name
 
+(* the core instances an image runs past their schedule check (Barrel.inst
+   unchecked: no slot count passed), by program: each verdict says so *)
+let unchecked : (string, string list) Hashtbl.t = Hashtbl.create 8
+
 (* images by program (a test builds the same program for several chips) *)
 let images : (string, (Js_asic.Bhost.image, string) result) Hashtbl.t = Hashtbl.create 16
 
@@ -226,6 +230,7 @@ let image (prog : Ir.program) =
                   match (c : Jscore_compile.Core_barrel.compiled option) with
                   | None -> (match ci.error with Some m when lookup ii <> None -> Printf.printf "  core %s (%s): ERROR %s\n" ii.i_name ii.process.p_name m | _ -> ())
                   | Some c ->
+                      Option.iter (fun _ -> Hashtbl.replace unchecked prog.prog_name (ii.i_name :: Option.value ~default:[] (Hashtbl.find_opt unchecked prog.prog_name))) c.inst.unchecked;
                       let bi = List.nth insts (Option.get (List.find_index (fun (x : Ir.instance) -> x == ii) prog.instances)) in
                       Printf.printf "  core %s (%s): words %d slots %s (old: words %d slots %s)%s%s\n" ii.i_name ii.process.p_name c.inst.a_words
                         (match c.slots with Some k -> string_of_int k | None -> ">8") bi.a_words (match bi.slots_a with Some k -> string_of_int k | None -> ">8")
@@ -642,6 +647,7 @@ let () =
         (fun t ->
           let v, d = result t in
           let d = String.map (fun c -> if c = '\n' then ' ' else c) d in
+          let d = match Hashtbl.find_opt unchecked t.prog.prog_name with Some l -> d ^ "; UNCHECKED schedule (core_time failed at every slot count): " ^ String.concat ", " (List.rev l) | None -> d in
           Printf.printf "%-22s %-18s %s %s\n%!" t.test t.prog.prog_name v d;
           (match t.rtl with
           | Some r ->
