@@ -239,8 +239,8 @@ two sides: the interpreter itself, and one RTL chip per bench chip
   7.3M and modbus_errors 1.4M; tools/rev/e2e.sh runs the table's tests
   first, `E2E_LONG=0` skips those over 1M); otherwise 400k. An entry is either the test's own
   length, where the verdict needs it (wiegand_good and wiegand_errors
-  3.42M, long_stable 4.91M), or a cap just past the first divergence
-  the RTL shows (cec 1M; its wire's first low is at 720005). ir_nec and
+  3.42M, long_stable 4.91M; cec 8.51M since r5 W7c, its core board
+  passing), or a cap just past the first divergence the RTL shows. ir_nec and
   ir_nec_bad_inverse need 7.3M cycles (20-30 min each) and still fail
   there (ir_rx reports nothing), so they stay at 400k; run them by hand
   with `E2E_MAX_CYCLES=7300000`. The RTL costs about 0.2 ms a cycle a

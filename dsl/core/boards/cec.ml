@@ -10,8 +10,8 @@
    One port, segments only: a bit is our fall at its start (At-timed),
    the release 0.6 ms (a 1) or 1.5 ms (a 0) later, the line read 1.05 ms
    after the fall, the next fall 2.4 ms after this one. Every time is
-   from the bit's start [tb] (16-bit, so the waits between are each under
-   2^16 cycles). A follower times each bit from the fall it sees (Fired,
+   from the bit's start [tb] (16-bit; the waits between at
+   most [span] apart). A follower times each bit from the fall it sees (Fired,
    Stamp) and, to ACK, holds the line low to 1.5 ms. The sender reads back
    each bit: a 1 read as 0 is a lost arbitration in the initiator bits
    (it goes on as a follower) and a failure elsewhere (monitored). Signal
@@ -27,8 +27,15 @@ let bit = us 2400 (* 144000 *)
 let t_one = us 600 and t_zero = us 1500 and t_read = us 1050
 let t_start = us 3700 and t_start_period = us 4500
 
-(* At margin: a Put At t needs t - now in 5..4098, and the RTL issues an op every 8 cycles at 1 slot: a wait for a cycle already past waits 2^16 more *)
+(* At margin: a Put At t needs t - now in 5..4098 (above a late thread's lag) *)
 let margin = 200
+
+(* An At_t wait's target is at most [span] ahead of the wait before it
+   (the RTL's T must be set less than 2^15 ahead: Bisa's T reached is
+   time - T >= 0 as a signed 16-bit difference), so a longer wait goes
+   through points [span] apart: [steps a b], the points after a before b *)
+let span = 30_000
+let rec steps a b = if b - a <= span then [] else (a + span) :: steps (a + span) b
 (* the end of the signal free time in which a fall is not someone else's start (above the RTL's lag) *)
 let deaf = 300
 let k16 n = K (n land 0xFFFF)
@@ -51,19 +58,23 @@ let cec_device () =
       (* the same, cut short by a fall: someone else's start *)
       let wait_or_fall ofs = [ Set (w, Op (Add, R tb, k16 ofs)); Wait ([ (Fired falls_c, Some "Their_start") ], Some (At_t w, None)) ] in
       let put_at ofs lvl = wait_at (ofs - margin) @ [ Set (w, Op (Add, R w, K margin)); Put (cec, seg lvl, Some w) ] in
+      (* from the wait at [a] *)
+      let wait_to a b = List.concat_map wait_at (steps a b @ [ b ]) in
+      let put_from a ofs lvl = List.concat_map wait_at (steps a (ofs - margin)) @ put_at ofs lvl in
       (* we send bit [b] from tb; v := the line at the read point *)
       let sbit b =
         put_at 0 `Low
-        @ [ If (b, put_at t_one `Released @ wait_at t_read @ [ Set (v, Pin cec) ], wait_at t_read @ [ Set (v, Pin cec) ] @ put_at t_zero `Released);
+        @ [ If (b, put_from 0 t_one `Released @ wait_to t_one t_read @ [ Set (v, Pin cec) ], wait_to 0 t_read @ [ Set (v, Pin cec) ] @ put_from t_read t_zero `Released);
             Abort (`Cond falls_c) ]
-        @ wait_at 110_000 @ [ Set (tb, Op (Add, R tb, k16 bit)) ]
+        (* the next bit's put_at 0 is span from here *)
+        @ wait_to t_read (bit - span) @ [ Set (tb, Op (Add, R tb, k16 bit)) ]
       in
       (* a follower's bit from the fall it sees; [pull]: held low to 1.5 ms (a 0) *)
       let rbit ~ack =
         [ Wait ([ (Fired falls_c, None) ], None); Stamp tb ]
         @ (if ack then [ If (R pull, [ Put (cec, seg `Low, None) ], []) ] else [])
-        @ wait_at t_read @ [ Set (v, Pin cec); Abort (`Cond falls_c) ]
-        @ if ack then [ If (R pull, put_at t_zero `Released, []) ] else []
+        @ wait_to 0 t_read @ [ Set (v, Pin cec); Abort (`Cond falls_c) ]
+        @ if ack then [ If (R pull, put_from t_read t_zero `Released, []) ] else []
       in
       let one_bit = If (R sending, sbit (Ext (R cur, 7, 1)), rbit ~ack:false) in
       (* 8 bits MSB first from cur (sending) into acc; [arb]: the first 4 arbitrate *)
@@ -103,15 +114,15 @@ let cec_device () =
              and arbitrate (a late thread sees the other's fall first) *)
           { name = "Free";
             body =
-              wait_or_fall 60_000 @ wait_or_fall 120_000 @ wait_or_fall (bit - deaf) @ wait_at bit
+              List.concat_map wait_or_fall (steps 0 (bit - deaf) @ [ bit - deaf ]) @ wait_at bit
               @ [ Set (tb, Op (Add, R tb, k16 bit)); Set (n, Op (Sub, R n, K 1)); If (Op (Ne, R n, K 0), [ Goto "Free" ], []) ] };
           (* ---- sending: the start bit, then the header with arbitration ---- *)
           { name = "Start_bit";
             body =
               [ Set (tb, Op (Add, R tb, K 400)) ]
-              @ put_at 0 `Low @ wait_at 60_000 @ wait_at 120_000 @ wait_at 180_000 @ put_at t_start `Released
+              @ put_at 0 `Low @ put_from 0 t_start `Released
               (* someone else's start bit overlaps ours: let it go, try later *)
-              @ wait_at (t_start_period - 100)
+              @ wait_to t_start (t_start_period - 1000)
               @ [ If (Op (Eq, Pin cec, K 0), [ Set (nfree, K 5); Goto "Idle" ], []);
                   Set (tb, Op (Add, R tb, k16 t_start_period));
                   Set (idx, K 0); Set (cur, byte_i);

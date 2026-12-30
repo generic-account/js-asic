@@ -123,12 +123,13 @@ let cec () =
   let want hdr data eom2 = bits_msb 8 hdr @ [ false; false ] @ bits_msb 8 data @ [ eom2; false ] in
   check_eq "first message on the wire: 0x14, EOM 0, ACK 0, 0x8F, EOM 1, ACK 0" show_bools (want 0x14 0x8F true) (decode m1);
   check_eq "second message: 0x41, EOM 0, ACK 0, 0x36, EOM 1, ACK 0" show_bools (want 0x41 0x36 true) (decode m2);
-  (* start bit: drive low, hold 3.7 ms, drive released: the release lands
-     at the next hold's S, one cycle (the drive) after the first hold's E *)
+  (* start bit: drive low, hold 3.7 ms, drive released: in the old model
+     the release lands at the next hold's S, one cycle (the drive) after
+     the first hold's E; the core's two At-timed puts are exact (222000) *)
   List.iter
     (fun (n, m) ->
       let f0, w0 = List.hd m in
-      check_eq (n ^ ": start bit low 3.7 ms (+ the drive's cycle)") show_int 222001 w0;
+      check (Printf.sprintf "%s: start bit low 3.7 ms (+ at most the drive's cycle): %d in 222000..222001" n w0) (w0 = 222000 || w0 = 222001);
       let f1 = fst (List.nth m 1) in
       check (Printf.sprintf "%s: start bit period %d in 4.3..4.7 ms" n (f1 - f0)) (f1 - f0 >= 258000 && f1 - f0 <= 282000);
       let periods = diffs (List.map fst (List.tl m)) in
