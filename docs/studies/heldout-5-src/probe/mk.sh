@@ -22,7 +22,7 @@ case "$SRC" in /*) S=$SRC ;; *) S=$ROOT/$SRC ;; esac
 cp "$S/$N.ml" "$S/${N}_test.ml" "$D/src/"
 # the modules of SRC that NAME.ml / NAME_test.ml name (set 1's smbus_ctl,
 # spdif_rx, updi_prog, ...), one level deep
-X=$(grep -ohE '\b[A-Z][a-z0-9]*(_[a-z0-9]+)*\.' "$S/$N.ml" "$S/${N}_test.ml" | tr -d . | sort -u | while read -r m; do f=${m,}; [ "$f" != "$N" ] && [ "$f" != "${N}_test" ] && [ -f "$S/$f.ml" ] && echo "$f"; done | tr '\n' ' ')
+X=$(grep -ohE '\b[A-Z][a-z0-9_]*\b' "$S/$N.ml" "$S/${N}_test.ml" | sort -u | while read -r m; do f=${m,}; [ "$f" != "$N" ] && [ "$f" != "${N}_test" ] && [ -f "$S/$f.ml" ] && echo "$f"; done | tr '\n' ' ')
 for f in $X; do cp "$S/$f.ml" "$D/src/"; done
 XC=$(echo $X | tr ' ' ','); XC=${XC:+,$XC}
 cat > "$D/i/dune" <<EOD
