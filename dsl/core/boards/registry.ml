@@ -35,6 +35,7 @@ let all =
     ("ps2_host", { make = Ps2_host.host; min_period = [ ("kclk", 40) ] });
     ("ps2_host_pre", { make = Ps2_host.host_pre; min_period = [ ("kclk", 40) ] });
     ("smb_target", { make = Smbus.smb_target; min_period = [ ("scl", 40) ] });
+    ("keyboard_device", { make = Ps2.keyboard_device; min_period = [ ("clk", 4800) ] });
     ("flash_reader", { make = Qspi.flash_reader; min_period = [] });
     ("sd_host", { make = Sd.sd_host; min_period = [] });
     ("encoder_master", { make = Biss.encoder_master; min_period = [] });
