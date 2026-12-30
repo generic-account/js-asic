@@ -122,7 +122,9 @@ module Pm = struct
   let idle_lvl = m T.m_idle_lvl
   let idle_drv = m T.m_idle_drv
   let od = m T.m_od
-  let manch = m T.m_manch
+  (* the retired Manchester mode (tport 4's mode bit 3; tport 5 has none):
+     the image builder refuses a pin that uses it (Barrel_image.needs_of) *)
+  let manch = m 3
   let ck = m T.m_ck
   let csel k = (k land 3) lsl T.m_csel
   let erise = m T.m_erise
@@ -6446,56 +6448,6 @@ let fix_lead st x a at =
         (* /r3-a *)
   | _ -> ()
 
-(* A send on a pulse line (no read) as words through the port's line-code
-   table (tport section 7), when its symbols fit one: two segments with
-   the same levels whose lengths take two values (2 phases, a length
-   each), or one period whose symbols differ in a middle part (3 phases);
-   then the line as a period line, its a / b and table registers. *)
-(* lx-alpha: items with a sym (inline segments: not through the table, not pinned) *)
-let has_sym its = let f = ref false in List.iter (T.iter_node (function Sym _ -> f := true | _ -> ())) its; !f
-(* /lx-alpha *)
-
-let pulse_table (line : line) =
-  let module K = Js_asic.Tport.Code in
-  match line.timing with
-  | Pulses { zero = [ (l1, x0); (l2, y0) ]; one = [ (m1, x1); (m2, y1) ]; read = None }
-    when l1 = m1 && l2 = m2 && l1 <> l2 && line.coding <> Manchester -> (
-      let od = match line.tx with Some p -> p.kind = Open_drain | None -> false in
-      let lv = function High -> Some K.lvl1 | Low -> Some K.lvl0 | Released -> if od then Some K.lvl1 else None in
-      let x0 = time_min x0 and y0 = time_min y0 and x1 = time_min x1 and y1 = time_min y1 in
-      let two_len l = match List.sort_uniq compare l with [ a ] -> Some (a, a) | [ a; b ] -> Some (a, b) | _ -> None in
-      match (lv l1, lv l2) with
-      | Some v1, Some v2 ->
-          (* r4-lowerfix (rev-lower 5): the line's coding stays (NRZI:
-             the software's prefix xor picks the symbol, as the
-             interpreter codes the bit before its symbol) *)
-          let as_period (t : K.t) a b = Some ({ line with timing = Period { bit = Cycles (min (x0 + y0) (x1 + y1)); sample = None; resync = None } }, (a, b, K.regs t)) in
-          let three =
-            (* one period; the symbols part at t0 / t1 *)
-            if x0 + y0 <> x1 + y1 || x0 = x1 then None
-            else
-              let p0 = min x0 x1 and p1 = abs (x0 - x1) and p2 = x0 + y0 - max x0 x1 in
-              match two_len [ p0; p1; p2 ] with
-              | Some (a, b) when p2 > 0 ->
-                  let len p = p = b && a <> b in
-                  (* the middle: the symbol that switches first is at l2 there *)
-                  let mid0 = if x0 < x1 then v2 else v1 and mid1 = if x1 < x0 then v2 else v1 in
-                  let t = { K.k3 = true; ph = [ K.both (K.e ~b:(len p0) v1); (K.e ~b:(len p1) mid0, K.e ~b:(len p1) mid1); K.both (K.e ~b:(len p2) v2) ]; lut = 0 } in
-                  as_period t a b
-              | _ -> None
-          in
-          (match three with
-          | Some r -> Some r
-          | None -> (
-              match two_len [ x0; y0; x1; y1 ] with
-              | Some (a, b) ->
-                  let len p = p = b && a <> b in
-                  let t = K.two (K.e ~b:(len x0) v1, K.e ~b:(len x1) v1) (K.e ~b:(len y0) v2, K.e ~b:(len y1) v2) in
-                  as_period t a b
-              | None -> None))
-      | _ -> None)
-  | _ -> None
-
 (* Shared clocks: the process's clock-out data ports by clock pin; each
    port's peers are the others on its pin (jtag: tap and scan; qspi: spi
    tx, spi rx, quad). The chip merges their clock nets (bchip's pin driver
@@ -7223,6 +7175,10 @@ let machine_setups : (int * line) list ref = ref []
 let rec param_only (x : expr) = (match x.e with Reg ((Var | Result), _, _) -> false | _ -> true) && List.for_all param_only (T.sub_exprs x)
 
 (* pulses_transfer's configuration of the port it uses *)
+(* lx-alpha: items with a sym (inline segments) *)
+let has_sym its = let f = ref false in List.iter (T.iter_node (function Sym _ -> f := true | _ -> ())) its; !f
+(* /lx-alpha *)
+
 let pulse_conf st (line : line) ~recv zero one read =
   let read = match read with Some r -> time_min r | None -> first_diff zero one in
   let pin = if recv then (match line.rx with Some p -> p | None -> Option.get line.tx) else match line.tx with Some p -> p | None -> Option.get line.rx in
@@ -7250,11 +7206,8 @@ let machine_pins st (body : node list) =
     | Send (line, its) | Receive (line, _, its) -> (
         let recv, hunt = match n with Receive (_, h, _) -> (true, h) | _ -> (false, None) in
         (* r3-a: a pulse send through the line-code table: its period line *)
-        let line, tab =
-          match (n, pulse_table line) with
-          | Send (_, its), Some (l, tab) when (match line.tx with Some p -> (port_feat (pin_no st p)).code | None -> false) && not (has_sym its) (* lx-alpha *) -> (l, Some tab)
-          | _ -> (line, None)
-        in
+        (* (tport 5 retired the line-code table: no table path) *)
+        let tab = None in
         (* /r3-a *)
         match line.timing with
         (* r3-a *)
@@ -8024,9 +7977,7 @@ and step1 st ?(anchor = None) (n : node) =
           split_flush st)
         l_else l_end
   | Send (line, its) -> (
-      match pulse_table line with
-      | Some (l, tab) when (match line.tx with Some p -> (port_feat (pin_no st p)).code | None -> false) && not (has_sym its) (* lx-alpha *) -> transfer ~tab st st.inst.i_name l ~recv:false None its
-      | _ -> transfer st st.inst.i_name line ~recv:false None its)
+      transfer st st.inst.i_name line ~recv:false None its)
   (* r3-b2: a ~within: its else block goes on after the receive; when it
      can fall through, the line is not left open there (that path stopped
      its port), and the ports' configuration is unknown if it ran a

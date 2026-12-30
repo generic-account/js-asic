@@ -50,41 +50,40 @@
      [rsy_new], an edge in the read's own cycle re-times that read:
      linecode-2.md section 6), hs (an RX word from idle hunts its
      pattern), rnet (reads from net[rsel]), od, idle level and drive;
-   - until (x9, not in the RTL yet: F2 lend with F9 keep and F17): a
-     repeating RX word ends at a read that sees net[esel] high (that read
-     is no bit of it; its k bits so far, if any, are deposited as a
-     result, newest at q[d-1], then a 1, then 0s: with until on, each
-     RX word's accumulator starts as 1 at q[d-1], so a result is the word
-     whose bits after the k-th are 1 0 0 ..., and k is visible (core.ml
-     "until count"); while it is current a queued item does not end it
-     (the gated rule), and that item starts at the end as an item written
-     to the idle port in the cycle of that read (its E_change 2 later);
-     with nothing queued the port goes idle (pin to idle, as STOP);
-   - a segment that follows net 3 (f[13], core Seg `Follow: net 3 is
-     the entry's level): its level is the net's each cycle (a cycle later);
+   - until (x9; tport 5: lend with F17): a repeating RX word ends at a
+     read that sees net[esel] high (that read is no bit of it; its k bits
+     so far, if any, are deposited as a result, newest at q[d-1], then a
+     1, then 0s: with until on, each RX word's accumulator starts as 1 at
+     q[d-1] (also at each repeat), so a result is the word whose bits
+     after the k-th are 1 0 0 ..., and k is visible (core.ml "until
+     count"); while it is current a queued item does not end it (the
+     gated rule), and that item starts at the end as an item written to
+     the idle port in the cycle of that read (its E_change 2 later); with
+     nothing queued the port goes idle (pin to idle, as STOP);
+   - a segment that follows net 3 (f[9], mon, on a segment: Tport.f_follow;
+     core Seg `Follow: net 3 is the entry's level): its level is the
+     net's each cycle (a cycle later);
    - the coder (x15, Linecoder.Step: the one step): each E_change steps
      a cell (the pin's level, the aux on ck), each E_read takes or emits
      a bit; a word owns its constant cells after its last bit up to the
      next data cell or an end row (the step's [stop] of the next row);
-     raw words bypass it; a violation read sets mis. x15 off: NRZ (the
-     tport of today, which is what the RTL is compared on);
+     raw words bypass it; a violation read sets mis. x15 off: NRZ, and
+     the coder's state holds;
    - lanes (mode bit 15, [lanes]: tport's lead port): a cell is 4 bits,
      MSB nibble first: a TX word's nibble j is wd[d-1-4j : d-4-4j], the
      pin its bit 0 and lane_o[2:0] its bits 1..3; a read shifts
      {lane_s, pin_s} into the low nibble (n counts nibbles);
    - the result register apart from the queue (F8, docs/arch.md 7b;
-     [f8]): txr is 1 whenever the queue has room; without it (tport 4,
-     [rtl]) neither a held result nor a keep word in its last bit lets an
-     item in (the RTL's one buffer holds the result).
-   Not covered: Manchester mode (manch: the coder replaces it), the code
-   table x2..x5 (replaced by the coder), stuff, psel. Bit order (msb) is
-   the caller's (Bisa_sem's out_word and align).
+     [f8]): txr is 1 whenever the queue has room (tport 5); without it
+     (tport 4, [v4]) neither a held result nor a keep word in its last
+     bit lets an item in (that RTL's one buffer held the result).
+   Bit order (msb) is the caller's (Bisa_sem's out_word and align).
 
    Legal use (the thread's side, tport.ml section 2): CFG only while not
    busy; at most one of ck, stamp, co; rsy and es only without them; hs
    not with es; mon / arb not with ck or stamp; no items in stamp mode;
    a repeating TX word has n = d, no keep, no arb; lanes not with od,
-   the coder, hs, mon / arb, ck or stamp (lanes: plain or co). *)
+   the coder, hs, mon / arb, until, ck or stamp (lanes: plain or co). *)
 
 type params = {
   d : int; (* 16 *)
@@ -97,14 +96,16 @@ type params = {
   f8 : bool; (* the result register apart from the queue (F8): Put and Get uncoupled *)
 }
 
-(* the core's port (core.ml): every feature, F8 *)
+(* the core's port (core.ml): every feature, F8; the RTL's (Tport
+   version 5) lead port *)
 let default = { d = 16; w = 12; tk = 8; sb = 3; rows = 8; rsy_new = true; lanes = true; f8 = true }
 
-(* the RTL's (Tport version 4, a uio port: the new resync rule, the
-   result in the item buffer, no lanes; version 3 had rsy_new = false,
-   [v3]); the lead port is [rtl] with lanes *)
-let rtl = { default with lanes = false; f8 = false }
-let v3 = { rtl with rsy_new = false }
+(* a uio port of the RTL (no lanes); the old rules as mutants the checks
+   must catch: tport 4 (the result in the item buffer, [v4]), tport 3
+   (the old resync rule, [v3]) *)
+let rtl = { default with lanes = false }
+let v4 = { rtl with f8 = false }
+let v3 = { v4 with rsy_new = false }
 
 (* an item written to an idle port has its E_change this many cycles
    later (the first in which it is eligible). Its one source is
@@ -112,18 +113,17 @@ let v3 = { rtl with rsy_new = false }
    timing) reads too; the props prove it of the RTL *)
 let accept = Chip_pkg.Pkg.port_accept
 
-(* the until register (x9 here; tier2's x9 is the line register):
-   bit 0 on, 2:1 esel *)
-let x_until = 9
-let xu_on = 0
-let xu_esel = 1
+(* the until register (x9): bit 0 on, 2:1 esel *)
+let x_until = Tport.x_until
+let xu_on = Tport.xu_on
+let xu_esel = Tport.xu_esel
 
 (* the coder's port word (Linecoder.port_word) *)
-let x_coder = 15
+let x_coder = Tport.x_coder
 
-(* f[13], beyond the RTL's bus: a segment's level follows net 3 (core
-   Seg `Follow) while it is current, and holds its last value after *)
-let f_follow = 13
+(* on a segment, f[9]: its level follows net 3 (core Seg `Follow) while
+   it is current, and holds its last value after *)
+let f_follow = Tport.f_follow
 
 (* phases (tport.ml) *)
 let ph_off = 0
@@ -344,6 +344,7 @@ module Make (C : Hardcaml.Comb.S) = struct
     gpark : t; (* es: the pin released to wait for the edge *)
     elig : t; edge_wait : t; head_in_buf : t; in_buffer : t;
     lost : t; lastr : t; keep : t; (* the word keeps its reads (after a loss) *)
+    lend : t; (* until ended the current word *)
     rearm : t; pop0 : t; push0 : t; push1 : t; head_from_q1 : t;
     w_stop : t; fire : t; tsel : t; tgt_sc : t;
     ed : t; eprev : t; (* a selected edge now; the edge source a cycle ago *)
@@ -425,7 +426,8 @@ module Make (C : Hardcaml.Comb.S) = struct
        are taken and the next cell needs a bit, or (last) the next row has
        end; raw at its n-th cell *)
     let nrow = row cell.nxt in
-    let nxt_need = Step.(mux2 (tconst ~sb:p.sb nrow) gnd vdd) and nxt_end = Step.row_end ~sb:p.sb nrow in
+    let nflags = Step.flags ~sb:p.sb nrow in
+    let nxt_need = bit nflags 1 and nxt_end = bit nflags 0 in
     let next_stop = mux2 (con &: s.q0tx) (s.q0raw |: nxt_need |: (s.q0last &: nxt_end)) vdd in
     (* reads: readback on the raw level *)
     (* arb's lost: with the coder only at a cell that takes a bit *)
@@ -473,8 +475,8 @@ module Make (C : Hardcaml.Comb.S) = struct
     let fb k = bit i.f k in
     let f_tx = fb Tport.f_tx and f_keep = fb Tport.f_keep and f_last = fb Tport.f_last and f_rep = fb Tport.f_rep and f_seg = fb Tport.f_seg in
     let f_mon = fb Tport.f_mon and f_arb = fb Tport.f_arb and f_raw = fb Tport.f_raw in
-    (* f[13] (not on the RTL's bus): a segment whose level follows net 3 *)
-    let f_fol = if width i.f > f_follow then fb f_follow else gnd in
+    (* a segment whose level follows net 3 *)
+    let f_fol = fb f_follow &: f_seg in
     let f_dat = sel_bottom i.wd d in
     (* the queue after this cycle *)
     let pop0 = startseg |: take |: tail |: lend in
@@ -486,6 +488,10 @@ module Make (C : Hardcaml.Comb.S) = struct
     let p1 cur bus = mux2 push1 bus cur in
     let stop_like = w_stop |: lend in
     let gstart = startword &: hs &: ~:(s.q0tx) &: s.q0keep &: (g_off |: s.gseg) in
+    (* the hunt's history starts as idle cells: the line's idle level, or
+       with the coder the cell c' an idle line reads as (pl fresh = idle ^
+       inv: (idle ^ inv) & ~dout) *)
+    let idle_cell = mux2 con ((idle_lvl ^: bit s.xcd Linecoder.xc_inv) &: ~:(bit s.xcd Linecoder.xc_dout)) idle_lvl in
     let phc k = of_int ~width:3 k in
     let one = of_int ~width:cw 1 in
     let cw_load = g_cw &: ed_n &: ~:(s.a ==:. 0) in
@@ -503,9 +509,10 @@ module Make (C : Hardcaml.Comb.S) = struct
       v &: of_int ~width:16 (0xFFFF land lnot ((1 lsl 3) lor (1 lsl 13) lor if p.lanes then 0 else 1 lsl 15))
     in
     (* until on: each RX word's accumulator starts as 1 at the top (the
-       count of a word ended by until) *)
+       count of a word ended by until); a TX word's (and a segment's) is
+       its data *)
     let marker = of_int ~width:d (1 lsl (d - 1)) in
-    let acc0 v = mux2 un marker v in
+    let acc0 ~tx ~seg v = mux2 (un &: ~:tx &: ~:seg) marker v in
     ( {
       mode = mux2 (cfgw Tport.r_mode) (mask_mode i.wd) s.mode;
       xr = mux2 (cfgx Tport.x_rnet) (sel_bottom i.wd 3) s.xr;
@@ -534,9 +541,9 @@ module Make (C : Hardcaml.Comb.S) = struct
       q1rep = p1 s.q1rep f_rep; q1seg = p1 s.q1seg f_seg; q1mon = p1 s.q1mon f_mon; q1arb = p1 s.q1arb f_arb; q1raw = p1 s.q1raw f_raw; q1fol = p1 s.q1fol f_fol;
       gk = mux2 (head_from_q1 |: push0 |: rpt |: lend) (zero lb) (mux2 (bit_in &: ~:(s.gk ==: s.q0n)) (s.gk +:. 1) s.gk);
       gfull = mux2 (head_from_q1 |: push0 |: rpt |: lend |: w_stop) gnd (mux2 (perd_d &: full_after) vdd s.gfull);
-      gacc = mux2 head_from_q1 (acc0 s.q1dat) (mux2 push0 (acc0 f_dat) (mux2 (rpt &: un) marker (mux2 bit_in acc_sh s.gacc)));
+      gacc = mux2 head_from_q1 (acc0 ~tx:s.q1tx ~seg:s.q1seg s.q1dat) (mux2 push0 (acc0 ~tx:f_tx ~seg:f_seg f_dat) (mux2 (rpt &: un &: ~:tx') marker (mux2 bit_in acc_sh s.gacc)));
       ghunt = mux2 (w_stop |: gmatch) gnd (mux2 gstart vdd s.ghunt);
-      ghist = mux2 gstart (repeat idle_lvl d) (mux2 (s.ghunt &: perd) hist_new s.ghist);
+      ghist = mux2 gstart (repeat idle_cell d) (mux2 (s.ghunt &: perd) hist_new s.ghist);
       gn = mux2 acc f_n s.gn;
       glast = mux2 startseg s.q0last (mux2 tail last' s.glast);
       (* a word that ends at a read that takes no bit (the coder's constant
@@ -561,10 +568,10 @@ module Make (C : Hardcaml.Comb.S) = struct
       gsraw = mux2 pech (startseg &: s.q0raw) s.gsraw;
       gfol = mux2 (stop_like |: gpark) gnd (mux2 pech (startseg &: s.q0fol) s.gfol);
       (* the coder's state: stepped at each read; fresh after idle, a
-         segment, a raw word *)
+         segment, a raw word; it holds while the coder is off *)
       (* while hunting s stays (the base), pl follows the line *)
-      cs = prio ~default:s.cs [ (perd &: ~:(s.ghunt), mux2 s.q0raw base cell.nxt); (fresh_now, base) ];
-      cpl = prio ~default:s.cpl [ (perd, cell.pl_n); (fresh_now, pl_e) ];
+      cs = prio ~default:s.cs [ (perd &: ~:(s.ghunt) &: con, mux2 s.q0raw base cell.nxt); (fresh_now &: con, base) ];
+      cpl = prio ~default:s.cpl [ (perd &: con, cell.pl_n); (fresh_now &: con, pl_e) ];
       (* the aux: a TX word's (RX: cpol) *)
       caux = mux2 word_ev (mux2 s.q0tx cell.aux (cpol s)) s.caux;
       cfresh = prio ~default:s.cfresh [ (stop_like |: idle |: startseg, vdd); (word_ev, gnd) ];
@@ -572,7 +579,7 @@ module Make (C : Hardcaml.Comb.S) = struct
       nets1 = i.nets;
     },
     { pech; perd; start; startseg; startword; nextb; word_ev; idle; gpark; elig; edge_wait; head_in_buf;
-      in_buffer = s.q1v |: head_in_buf; lost; lastr; keep = keep'; rearm; pop0; push0; push1; head_from_q1;
+      in_buffer = s.q1v |: head_in_buf; lost; lastr; keep = keep'; lend; rearm; pop0; push0; push1; head_from_q1;
       w_stop; fire; tsel; tgt_sc; ed; eprev } )
 
   let step p s i = fst (step_ev p s i)

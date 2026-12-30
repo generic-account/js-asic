@@ -517,67 +517,6 @@ let%expect_test "UART loopback, ports configured by PCFGI" =
     |}]
 ;;
 
-(* Manchester (1 = low then high), half bit [hb], LSB first, from [o] *)
-let manch_wave ?(idle = 0) ~o ~hb bits c =
-  if c < o
-  then idle
-  else (
-    let j = (c - o) / (2 * hb) in
-    match List.nth bits j with
-    | None -> idle
-    | Some b -> if (c - o) % (2 * hb) < hb then 1 - b else b)
-;;
-
-let%expect_test "Manchester transmit, 3 cycles a half bit (10BASE-T style), a thread with 2 slots" =
-  let t = create () in
-  chan t 0 ~base:0x100 ~size:16;
-  (* the frame: preamble and SFD as LSB-first words, then a payload *)
-  let frame = [ 0x5555; 0x5555; 0x5555; 0xD555; 0x1234; 0xBEEF ] in
-  let prog =
-    port_cfg 4 ~mode:[ P.m_manch; P.m_idle_drv ] ~a:3 ~b:3
-    @ A.
-        [ pop 5 0 (* the number of words *)
-        ; time 0
-        ; addi 0 0 300
-        ; sett 0
-        ; st 0 0
-        ; at 4
-        ; subi 5 5 1
-        ; label "loop"
-        ; pop 2 0
-        ; out ~f:(fl ~tx:true ()) 4 2 16
-        ; subi 5 5 1
-        ; bnz "loop"
-        ; pop 2 0
-        ; out ~f:(fl ~tx:true ~last:true ()) 4 2 16
-        ; pcfg 4 P.r_mode 1
-        ; pstat 3 4
-        ; st 3 1
-        ; done_
-        ]
-  in
-  load t ~org:0 prog;
-  page t 2 1;
-  slots t [ 2; -1; -1; -1; 2; -1; -1; -1 ];
-  push t 0 (List.length frame :: frame);
-  start t 2 0;
-  ignore (wait_done t 2 : int);
-  let c_t = cycle_of t (List.hd_exn (mem t 16 1)) in
-  let bits = List.concat_map frame ~f:(fun w -> bits_lsb w 16) in
-  let hi = c_t + (List.length bits * 6) + 40 in
-  check_pin t ~name:"manchester pin" ~bit:4 ~c0:c_t ~lo:(c_t - 50) ~hi (manch_wave ~o:c_t ~hb:3 bits);
-  check_pin t ~name:"manchester oe" ~what:oe_at ~bit:4 ~c0:c_t ~lo:(c_t - 50) ~hi (fun _ -> 1);
-  Stdio.printf "first edges from T: %s\n"
-    (String.concat ~sep:" " (List.take (String.split (edges t ~bit:4 ~c0:c_t ~lo:(c_t - 50) ~hi) ~on:' ') 12));
-  Stdio.printf "status %02x\n" (List.hd_exn (mem t 17 1));
-  [%expect {|
-    manchester pin exact, cycles T-50..T+615
-    manchester oe exact, cycles T-50..T+615
-    first edges from T: +3 +9 +15 +21 +27 +33 +39 +45 +51 +57 +63 +69
-    status 10
-    |}]
-;;
-
 let%expect_test "clocked_by receive (SPI target, mode 0) from pins: ui0 sck, ui1 mosi" =
   let t = create () in
   chan t 0 ~base:0x100 ~size:16;
@@ -1161,7 +1100,7 @@ let%expect_test "fewer slots: each issue rounds up to the thread's next slot" =
 
 (* every op form survives encode_a / decode_a *)
 let%expect_test "Bisa encode_a / decode_a round trip, every op form" =
-  let f = { B.tx = true; keep = false; last = true; rep = false; seg = true; mon = false; arb = true } in
+  let f = { B.tx = true; keep = false; last = true; rep = false; seg = true; mon = false; arb = true; raw = false } in
   let ops =
     List.concat_map B.alu_ops ~f:(fun g ->
       [ B.Alu { f = g; rd = 3; ra = 5; b = B.R 6; aux = 0x9a }; B.Alu { f = g; rd = 7; ra = 1; b = B.I 0xbeef; aux = (if B.takes_aux g then 0xbeef else 0) } ])

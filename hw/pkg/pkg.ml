@@ -35,7 +35,8 @@
    default set and applies [feat]'s tokens, "+f" / "-f"). In the mux
    packages: port 0 the lead (lanes and the hunt; its lanes drive uio 1..3
    wherever its own pin is), port 1 a uio port (the hunt), the rest uo ports with od and
-   stamp added (a uo port can sit on a uio pin); no line-code table. *)
+   stamp added (a uo port can sit on a uio pin). R5 adds the line coder
+   (tport section 7) on every port. *)
 
 type cls =
   | Ui
@@ -103,7 +104,7 @@ let mux_pkg name ~threads ~ports =
   ; ports
   ; mux = true
   ; classes = Lead :: Uio :: List.init (ports - 2) (fun _ -> Uo)
-  ; feat = [ (Lead, [ "-code" ]); (Uio, [ "-code" ]); (Uo, [ "+od"; "+stamp" ]) ]
+  ; feat = [ (Uo, [ "+od"; "+stamp" ]) ]
   ; on_entries = 2
   ; cond_stamps = 0
   ; cond_filters = 0
@@ -116,18 +117,13 @@ let a8 = mux_pkg "A8" ~threads:8 ~ports:8
 let b = mux_pkg "B" ~threads:6 ~ports:6
 let b8 = mux_pkg "B8" ~threads:6 ~ports:8
 let c = { (mux_pkg "C" ~threads:4 ~ports:6) with channels = 6 }
-(* R5: C with the line coder (docs/studies/linecode-2.md design S) on all
-   6 ports: token +coder (tport.ml section 7: x15 and a row mux from the
-   chip's bank, bchip 0x3300), and the old line hardware off (-manch,
-   -code: Manchester mode and the code table are retired with the coder) *)
+(* R5, the chip (docs/arch.md): C with the line coder (linecode-2.md
+   design S) on all 6 ports: token +coder (tport.ml section 7: x15 and a
+   row mux from the chip's bank, bchip 0x3300) *)
 let r5 =
   { (mux_pkg "R5" ~threads:4 ~ports:6) with
     channels = 6;
-    feat =
-      [ (Lead, [ "-code"; "-manch"; "+coder" ])
-      ; (Uio, [ "-code"; "-manch"; "+coder" ])
-      ; (Uo, [ "+od"; "+stamp"; "-manch"; "+coder" ])
-      ]
+    feat = [ (Lead, [ "+coder" ]); (Uio, [ "+coder" ]); (Uo, [ "+od"; "+stamp"; "+coder" ]) ]
   }
 
 let all = [ default; a; a8; b; b8; c; r5 ]

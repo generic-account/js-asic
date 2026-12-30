@@ -172,7 +172,6 @@ let config e (pn : pin) (c : coder) =
   Hashtbl.replace e.coders pn.p_id c;
   let mode =
     bit Tp.m_idle_lvl (c.idle <> Low) lor bit Tp.m_idle_drv (c.idle <> Released) lor bit Tp.m_od c.od
-    lor bit Tp.m_manch (c.code = Manchester)
     lor (match c.timing with Clock_in { sample; _ } -> bit Tp.m_ck true lor bit Tp.m_erise (sample <> Fall) lor bit Tp.m_efall (sample <> Rise) | _ -> 0)
     lor (match c.start_on with Some ed -> bit Tp.m_es true lor bit Tp.m_erise (ed <> Fall) lor bit Tp.m_efall (ed <> Rise) | None -> 0)
     lor bit Tp.m_rsy (c.resync <> None) lor bit Tp.m_hs c.hunt
@@ -197,10 +196,9 @@ let config e (pn : pin) (c : coder) =
       pcfgi 3 Tp.x_ck (1 lor bit 1 cpol lor bit 2 cpha lor bit 3 od_clock));
   (match c.read_from with Some q -> pcfgi 3 Tp.x_rnet (1 lor ((port e q land 3) lsl 1)) | None -> ());
   (match c.code with
-  | Table name ->
-      let t = match name with "nrzi" -> Tp.Code.nrzi | "manchester" -> Tp.Code.manchester | _ -> unsup "code table %s" name in
-      List.iter (fun (x, v) -> pcfgi 3 x v) (Tp.Code.regs t)
-  | Nrz | Manchester -> ());
+  | Table name -> unsup "code table %s: retired (tport 5; the coder is the core's)" name
+  | Manchester -> unsup "Manchester: retired (tport 5; the coder is the core's)"
+  | Nrz -> ());
   (match c.stuff with Some _ -> unsup "coder.stuff: not on this package (r4-usbfs F2)" | None -> ());
   match c.until with Some _ -> unsup "coder.until: not on this package (r4-usbfs F2)" | None -> ()
 

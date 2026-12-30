@@ -55,7 +55,7 @@
                     CIN has the read mux first: a host read in that cycle
                     holds the byte it had)
      0x3210 + k     clock net k's source: the port (0..19) whose ck_o /
-                    ck_oe (clock out, or the code table's aux) drive it, k < 4
+                    ck_oe (clock out, or the coder's aux) drive it, k < 4
      0x3220 + p     pin p's driver, p < 15 (uio[0..7] = 0..7, uo[0..6] =
                     8..14; ui pins can't be driven): 0 its own port, 4 + k
                     clock net k (out and oe; a uo pin takes the level only,
@@ -188,10 +188,10 @@ let silicon () =
      uo    ports 8..14  (uo[0..6]): no od, no stamp; the pad is always
            driven (TT uo has no enable), with pin_o
      uio   ports 1..7   (uio[1..7]): everything but lanes, with the
-           line-code table and the pattern hunt (hs)
+           pattern hunt (hs)
      lead  port 0       (uio[0]): the same, with lanes (io1..3 =
            uio[1..3], the qspi group)
-   Not built (generator flags, A/B in .hub/tmp/T_report.md): stuff, psel. *)
+   The line coder (+coder) is a package token (R5: every port). *)
 type cls = Chip_pkg.Pkg.cls =
   | Ui
   | Uo
@@ -226,8 +226,8 @@ let params ?(silicon = false) c =
     match c with
     | Ui -> { all with drive = false; od = false; mon = false; lanes = false; co = false; hs = true }
     | Uo -> { all with od = false; stamp = false; lanes = false }
-    | Uio -> { all with lanes = false; code = true; hs = true }
-    | Lead -> { all with lanes = true; code = true; hs = true }
+    | Uio -> { all with lanes = false; hs = true }
+    | Lead -> { all with lanes = true; hs = true }
   in
   (* the package's feature tokens for this class (Chip_pkg: +f / -f) *)
   let toks = Option.value ~default:[] (List.Assoc.find pkg.feat c ~equal:Poly.( = )) in
@@ -235,10 +235,10 @@ let params ?(silicon = false) c =
     List.fold toks ~init:feat ~f:(fun f t ->
       let on = Char.( = ) t.[0] '+' in
       match String.drop_prefix t 1 with
-      | "drive" -> { f with drive = on } | "od" -> { f with od = on } | "manch" -> { f with manch = on }
+      | "drive" -> { f with drive = on } | "od" -> { f with od = on }
       | "ck" -> { f with ck = on } | "mon" -> { f with mon = on } | "rsy" -> { f with rsy = on }
       | "es" -> { f with es = on } | "stamp" -> { f with stamp = on } | "lanes" -> { f with lanes = on }
-      | "co" -> { f with co = on } | "rnet" -> { f with rnet = on } | "code" -> { f with code = on }
+      | "co" -> { f with co = on } | "rnet" -> { f with rnet = on }
       | "hs" -> { f with hs = on } | "coder" -> { f with coder = on }
       | x -> invalid_arg ("Bchip.params: feature " ^ x))
   in
@@ -260,7 +260,6 @@ let pin_feat q =
     let any f = List.exists fs ~f in
     { Tport.drive = any (fun f -> f.drive)
     ; od = any (fun f -> f.od)
-    ; manch = any (fun f -> f.manch)
     ; ck = any (fun f -> f.ck)
     ; mon = any (fun f -> f.mon)
     ; rsy = any (fun f -> f.rsy)
@@ -269,12 +268,7 @@ let pin_feat q =
     ; lanes = q = 0 && (port_feat 0).lanes
     ; co = any (fun f -> f.co)
     ; rnet = any (fun f -> f.rnet)
-    ; code = any (fun f -> f.code)
-    ; stuff = any (fun f -> f.stuff)
-    ; psel = any (fun f -> f.psel)
     ; hs = any (fun f -> f.hs)
-    ; code_rx = any (fun f -> f.code_rx)
-    ; hs1 = any (fun f -> f.hs1)
     ; coder = any (fun f -> f.coder)
     ; tick = List.fold fs ~init:0 ~f:(fun m f -> max m f.tick)
     })
@@ -644,6 +638,12 @@ let create (i : _ I.t) : _ O.t =
            else r ~enable:en wv)))
   in
   let bank = bank -- "coder_bank" in
+  (* each row's flags {need, end}, once for every port (Linecoder.Step.flags) *)
+  let bank_f =
+    let module Cs = Linecoder.Step (Signal) in
+    let sb = Linecoder.sb_of_rows tp.rows in
+    concat_lsb (List.init tp.rows ~f:(fun k -> Cs.flags ~sb (select bank (((k + 1) * row_w) - 1) (k * row_w))))
+  in
   let ps k = List.nth_exn pin_s k in
   (* the pin mux (mux packages): port p's pin, a 5-bit select written by
      the host (Bhost "pinmux"; reset 0, uio 0) *)
@@ -664,6 +664,7 @@ let create (i : _ I.t) : _ O.t =
         ; lane_s = (if p = 0 then concat_lsb [ ps 1; ps 2; ps 3 ] else zero 3)
         ; nets = net_v
         ; bank
+        ; bank_f
         ; wr = bit bo.p_wr p
         ; op = bo.p_op
         ; f = p_f

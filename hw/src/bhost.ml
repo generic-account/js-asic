@@ -19,7 +19,10 @@
    ports), loaded at 0x3300 + 2r); 11: rings are powers of two (bchan.ml):
    a chan record's size is 2^k words, its base a multiple of the size, and
    the load writes k (0x3102 + 8ch), not the size; the package's channel
-   count (Chip_pkg channels: 6 at C and R5) bounds the channel numbers).
+   count (Chip_pkg channels: 6 at C and R5) bounds the channel numbers);
+   12 (r5 W3): the chip is package R5 (tport 5: no Manchester mode or
+   code table, x9 until, OUT raw words; Bisa 7), so an image's port
+   registers and pin needs are tport 5's (the "coder" need: x15).
    The
    owner of both: this file. Writers:
    compile/barrel_image.ml (jsc -target barrel-a -emit DIR). Readers: the
@@ -225,7 +228,7 @@
    - copies (Ir.copy): bchip has no copy path. *)
 
 let pkg = Chip_pkg.Pkg.current
-let version = 11
+let version = 12
 
 (* section 2, the chip ID (version 9): what bchip's read-only ID register
    answers at [id_addr] + k, byte k: the package (Chip_pkg.Pkg.id), then

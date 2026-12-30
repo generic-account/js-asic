@@ -1,4 +1,4 @@
-(* Port_spec (hw/src/port_spec.ml) over Bits (Port_spec.rtl: tport 4's resync rule and result buffer) against the
+(* Port_spec (hw/src/port_spec.ml) over Bits (Port_spec.rtl: tport 5, F8's result register) against the
    real timed port (Tport.Make, Cyclesim) at the default features, and
    again with hs: the same inputs each cycle from reset (random legal
    command streams, pins and nets), every output compared each cycle
@@ -10,22 +10,21 @@
    not with es; mon / arb only plain or co; no items in stamp mode; a
    repeating TX word has n = 16, no keep, no arb; ck: the clock net is a
    square wave whose half period exceeds the hold (no sample edge within
-   it). Third run ("coder", tport 4 at R5's port features: +coder +hs,
-   -manch -code): x15 on in 2 configs of 3 (din, dout, inv, base at
+   it); x9 (until) on in 1 config of 3 (a random net), segments with
+   f_mon (Follow, net 3) while plain. Third run ("coder", tport 5 at R5's
+   port features: +coder +hs): x15 on in 2 configs of 3 (din, dout, inv, base at
    random; plain timing, es / rsy / hs as above), a random bank per seed
    (two library codes packed by Linecoder.pack, or random rows), raw words
    (f[12]). The step is Linecoder.Step in both (no copy). Fourth run
    ("lanes", tport's lead port): mode bit 15 in 2 configs of 3 (plain or
    co timing; no od, es, rsy, hs, mon / arb), n in nibbles, random
-   lane_s; lane_o and lane_oe compared too. Not covered: manch, the code
-   table, F8 (not in the RTL: [PS.rtl] couples the result as tport 4), x9 (not in the RTL), x15's car and vend
-   (not in Port_spec: the core has neither).
+   lane_s; lane_o and lane_oe compared too.
    DBG=seed [DBG_FROM=cycle]: each cycle's spec state and the RTL's
    internals (Tport's m) from that cycle on. ONLY=run: one run.
 
    test_port_spec.exe [SEEDS [CYCLES]] (default 200 x 3000, ~5 min; runtest: 30 x 1500).
-   MUTANT=1 adds a run with Port_spec.v3 (tport 3's resync rule), which
-   must diverge (16 of 100 seeds x 3000 do): the check is sensitive. A Cyclesim per
+   MUTANT=1 adds a run with Port_spec.v4 (tport 4's coupled result, no
+   F8), which must diverge: the check is sensitive. A Cyclesim per
    seed (one reused across seeds showed stale state after its reset). *)
 module B = Hardcaml.Bits
 module Tp = Js_asic.Tport
@@ -130,12 +129,12 @@ struct
       let tick = if ck then 0 else if 1 % 8 then 1 else 0 in
       List.iter (fun c -> Queue.add c pending)
         ([ x Tp.x_ck 0; cw Tp.r_mode mode; cw Tp.r_a a; cw Tp.r_b b; x Tp.x_rnet (Random.int 8); x Tp.x_tick tick;
-          x Tp.x_ck (bit co Tp.xc_co lor (Random.int 8 lsl 1)) ]
+          x Tp.x_ck (bit co Tp.xc_co lor (Random.int 8 lsl 1));
+          x Tp.x_until (if (not ln) && 1 % 3 then bit true Tp.xu_on lor (Random.int 4 lsl Tp.xu_esel) else 0) ]
         @ (if P.coder then
              let base = Random.int ps.rows in
              [ x PS.x_coder
                  (if con then bit true Linecoder.xc_on lor bit (1 % 4) Linecoder.xc_din lor bit (1 % 3) Linecoder.xc_dout lor bit (1 % 3) Linecoder.xc_inv
-                              (* car and vend: not in Port_spec (the core has neither) *)
                               lor (base lsl Linecoder.xc_base)
                   else 0) ]
            else []));
@@ -147,7 +146,8 @@ struct
       let bit b k = if b then 1 lsl k else 0 in
       if 1 % 4 then
         let raw = 1 % 3 in
-        (Tp.op_item, bit true Tp.f_seg lor bit (1 % 2) Tp.f_tx lor bit (1 % 2) Tp.f_keep lor bit (1 % 3) Tp.f_last lor bit raw Tp.f_raw lor bit (1 % 8) Tp.f_late,
+        let fol = (not (c.ck || c.st || c.ln)) && 1 % 4 in
+        (Tp.op_item, bit true Tp.f_seg lor bit fol Tp.f_mon lor bit (1 % 2) Tp.f_tx lor bit (1 % 2) Tp.f_keep lor bit (1 % 3) Tp.f_last lor bit raw Tp.f_raw lor bit (1 % 8) Tp.f_late,
          1 + Random.int 8)
       else
         let tx = 2 % 3 and keep = 1 % 2 in
@@ -256,12 +256,12 @@ let () =
   let go name m = if only = None || only = Some name then go name m in
   go "default" (module Run (struct let p = Tp.default let hs = false let coder = false let lanes = false let ps = PS.rtl end));
   go "hs" (module Run (struct let p = { Tp.default with feat = { Tp.default.feat with hs = true } } let hs = true let coder = false let lanes = false let ps = PS.rtl end));
-  (* tport 4 at R5's features: the coder (x15 on in 2 configs of 3: din,
-     dout, inv, car, vend, base at random), a random bank (library codes
+  (* tport 5 at R5's features: the coder (x15 on in 2 configs of 3: din,
+     dout, inv, base at random), a random bank (library codes
      packed, or random rows), raw words, hs *)
-  go "coder" (module Run (struct let p = { Tp.default with feat = { Tp.default.feat with hs = true; manch = false; code = false; coder = true } } let hs = true let coder = true let lanes = false let ps = PS.rtl end));
+  go "coder" (module Run (struct let p = { Tp.default with feat = { Tp.default.feat with hs = true; coder = true } } let hs = true let coder = true let lanes = false let ps = PS.rtl end));
   (* the lead port: lanes (plain or co timing) *)
   go "lanes" (module Run (struct let p = { Tp.default with feat = { Tp.default.feat with lanes = true } } let hs = false let coder = false let lanes = true let ps = { PS.rtl with lanes = true } end));
-  (* the check checks: tport 3's resync rule (Port_spec.v3) is not the RTL's: some seed must diverge *)
-  if Sys.getenv_opt "MUTANT" <> None then go "mutant rsy_v3" (module Run (struct let p = Tp.default let hs = false let coder = false let lanes = false let ps = PS.v3 end));
+  (* the check checks: tport 4's coupled result (Port_spec.v4) is not the RTL's: some seed must diverge *)
+  if Sys.getenv_opt "MUTANT" <> None then go "mutant v4" (module Run (struct let p = Tp.default let hs = false let coder = false let lanes = false let ps = PS.v4 end));
   if !bad > 0 then exit 1
