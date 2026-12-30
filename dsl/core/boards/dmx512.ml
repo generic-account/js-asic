@@ -51,7 +51,7 @@ let transmitter () =
           Wait ([ (Level gap_ok, None) ], None);
           (* the BREAK from t, exactly: low until the MAB, high until the START code *)
           Stamp t;
-          Set (t, Op (Add, R t, K 16));
+          Set (t, Op (Add, R t, K at_margin));
           Put (tx, Seg { level = `Low; len = K 0 }, Some t);
           (* since_break restarts (low a cycle) *)
           Set (since_break, K 0);
