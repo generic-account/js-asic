@@ -215,10 +215,14 @@ let shl32 x n = [ Set (x.hi, Op (Or, Op (Shl, R x.hi, K n), Op (Shr, R x.lo, K (
 (* x := x shifted right by n (1..15) *)
 let shr32 x n = [ Set (x.lo, Op (Or, Op (Shr, R x.lo, K n), Op (Shl, R x.hi, K (16 - n)))); Set (x.hi, Op (Shr, R x.hi, K n)) ]
 
-(* x := m * e (e 16 bits), a loop counting m down in [cnt] *)
-let times c k x ~cnt m e =
+(* x := m * e (e 16 bits), a loop counting m down in [cnt]; with
+   [~most:n] (m at most n), n turns whatever m, each adding e while
+   fewer than m are in (e masked: no branch), so the loop takes one
+   time (the schedule check follows a known count, not one path per m) *)
+let times ?most c k x ~cnt m e =
   let l = gensym "times" and l_ = gensym "times_" in
-  emit c (set32 x 0 @ [ Set (cnt, m) ]);
+  emit c (set32 x 0 @ [ Set (cnt, match most with Some n -> K n | None -> m) ]);
   label c l;
+  let e = match most with Some n -> Op (And, e, Op (Sub, K 0, Op (Ltu, Op (Sub, K n, m), R cnt))) | None -> e in
   emit c ([ If (Op (Eq, R cnt, K 0), [ Goto l_ ], []) ] @ add32e k x x e @ [ Set (cnt, Op (Sub, R cnt, K 1)); Goto l ]);
   label c l_
