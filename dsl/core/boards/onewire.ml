@@ -56,8 +56,13 @@ let segs pn level len =
   List.init k (fun i -> Put (pn, Seg { level; len = K ((len / k) + if i < len mod k then 1 else 0) }, None))
 
 (* a segment's level holds after it (the port's last level): a release ends a low *)
-(* the port's last item done: a last segment (len 0: one cycle, the port may go idle) behind it, taken *)
-let drain pn = [ Put (pn, Seg { level = `Released; len = K 0 }, None); Wait ([ (Taken pn, None) ], None) ]
+(* the port's last item done: two last segments (len 0) behind it, the
+   second taken. A queued item leaves the buffer at the last read of the
+   word before (Port_spec), a segment at its start: so the second leaves
+   it as the first starts, at the end of the item before *)
+let drain pn =
+  let rel = Put (pn, Seg { level = `Released; len = K 0 }, None) in
+  [ rel; rel; Wait ([ (Taken pn, None) ], None) ]
 
 (* AN126 Table 1 (cycles): a 1 low lo1 then released rel1, a 0 low lo0
    then rel0; a read slot is a 1, read 14.9 us (1.95 us) after its fall:
