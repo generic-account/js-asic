@@ -13,6 +13,12 @@ let all =
     ("m_receiver", { make = Coded.m_receiver; min_period = [] });
     ("nrzi_sender", { make = Coded.nrzi_sender; min_period = [] });
     ("nrzi_receiver", { make = Coded.nrzi_receiver; min_period = [] });
+    (* the open-drain family (W7c) *)
+    ("odf_sender", { make = Odf.odf_sender; min_period = [] });
+    ("odf_receiver", { make = Odf.odf_receiver; min_period = [ ("cc", 20) ] });
+    ("ps2_host", { make = Ps2_host.host; min_period = [ ("kclk", 40) ] });
+    ("ps2_host_pre", { make = Ps2_host.host_pre; min_period = [ ("kclk", 40) ] });
+    ("smb_target", { make = Smbus.smb_target; min_period = [ ("scl", 40) ] });
     ("onewire_master", { make = Onewire.master; min_period = [] });
     ("onewire_device", { make = Onewire.device; min_period = [] }) ]
 
