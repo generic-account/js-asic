@@ -12,7 +12,8 @@
    the thread, the checksum (the nibbles' 8-bit sum, low nibble first).
    Receiver: the line read as NRZ cells (compile/core hunts only on codes
    of one cell a bit, set3.md), resynced on both edges (a sensor's clock
-   is off by a few %); a 16-cell word hunts the sync's cells, then one
+   is off by a few %); a 16-cell word hunts the sync's cells (its
+   result the first nibble's cells after them), then one
    16-cell word a nibble (cells d ~d ~d d a bit, LSB first), each put
    before the one before is taken (the grid goes on; one word past the
    message, aborted). *)
@@ -59,7 +60,8 @@ let oregon_rx () =
             [ { name = "init";
                 body =
                   [ Config (rf_in, coder ~hunt:true ~resync:Both (rate (K ca) (K cb))); Set (rsum, K 0); Set (csum, K 0); Set (ri, K 0); Set (rlen2, Op (Sub, R rx_len, K 2));
-                    Put (rf_in, hunt, None); Put (rf_in, rx_word 16, None); Get (rf_in, w, 16) ] };
+                    (* the hunting word's result: the 16 cells after the sync, the first nibble *)
+                    Put (rf_in, hunt, None) ] };
               { name = "Decode";
                 body =
                   [ Put (rf_in, rx_word 16, None); Get (rf_in, w, 16);
