@@ -9,6 +9,9 @@ let all =
     ("spi_target", { make = Spi.target; min_period = [ ("sck", 10) ] });
     ("spi_controller", { make = Spi.controller; min_period = [] });
     ("ctl20", { make = Spi.ctl20; min_period = [] });
+    ("jtag_host", { make = Jtag.host; min_period = [] });
+    ("mdio_controller", { make = Mdio.controller; min_period = [] });
+    ("swd_host", { make = Swd.host; min_period = [] });
     ("i2c_node", { make = I2c.node; min_period = [ ("scl", 150) ] });
     ("usb_device", { make = Usb_ls.device; min_period = [] });
     ("m_sender", { make = Coded.m_sender; min_period = [] });

@@ -28,3 +28,14 @@ let xfer_word ?(last = false) v n = Word { v; n = K n; drive = true; read = true
 (* a pin moved only by segments (chip selects, resets): its coder *)
 let seg_pin ?(idle = Released) () = Lib.coder ~idle (Lib.rate (K 1) (K 1))
 let set_level pn level = Put (pn, Seg { level; len = K 0 }, None)
+
+(* On our clock, right after a Get of a word's last read (it ends in
+   the cycle of that sample edge on the pad): [t] := the line's next
+   change, [b] later (the phase after the sample edge, plus any pause).
+   An item put At t on an IDLE port continues the clock's grid there: a
+   hand-off to another data port of the same clock (At needs b >= 5); on
+   the same port queue the item instead (At on a busy port is later). *)
+let handoff ~t ~b = [ Stamp t; Set (t, Op (Add, R t, b)) ]
+
+(* ... and wait to then: the word's end (a transaction ends with its line) *)
+let wait_change ~t ~b = handoff ~t ~b @ [ Wait ([], Some (At_t t, None)) ]
