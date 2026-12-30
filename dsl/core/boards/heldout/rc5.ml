@@ -59,7 +59,10 @@ let rc5_rx () =
       (* the line high 100 ms with a code kept: forget it (the old machine's ~on) *)
       let quiet = entry (Sentry high.k) ~mode:(Held (6_000_000 - 1)) (fun a _ _ _ -> a) in
       let forget = entry ~b:(Sflag has_last) (Sentry quiet.k) (fun a _ b _ -> a && b) in
-      let rc5 = coder ~msb:true ~start_on:Fall ~resync:Fall (rate (K 26688) (K 26688)) in
+      (* each read word hunts its own start edge (after the last read before
+         it): w2 starts at A0's middle, an edge of either way; the idle
+         line is high, so w1 still starts at S1's fall *)
+      let rc5 = coder ~msb:true ~start_on:Both ~resync:Both (rate (K 26688) (K 26688)) in
       let raw n = Word { v = K 0; n = K n; drive = false; read = true; check = `No; rep = false; last = n = 13; raw = true } in
       (* cells c0 .. c26 from S1's middle (c_j: w1 bit 13 - j, then w2 bit
          12 - (j - 14)); an RC-5 bit is its first half's level (1 = high):

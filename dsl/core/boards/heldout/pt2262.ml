@@ -50,7 +50,8 @@ let encoder ~pin_name ~hs ~ls ~hl ~ll ~sync_low () =
   let nm x = pin_name ^ "_" ^ x in
   proc ("encoder_" ^ pin_name) [ (rf, `Out) ] (fun () ->
       let ev1527 = param (nm "ev1527") 1 and words = chan ~to_host:false ~depth:4 (nm "words") in
-      let lo = var "lo" 16 and hi = var "hi" 16 and reps = var "reps" 8 and n = var "n" 5 and m = var "m" 5 in
+      let lo = var "lo" 16 and hi = var "hi" 16 and reps = var "reps" 8 and n = var "n" 5 and m = var "m" 5 and b = var "b" 1 in
+      (* the bit sent, rotated back in at the bottom: the word again for the next repeat *)
       let pulse h l = seg_run rf `High (us h) @ seg_run rf `Low (us l) in
       (* the sync's long low: k equal pieces (of at most 65535 cycles) in a loop *)
       let sl = us sync_low in
@@ -65,7 +66,7 @@ let encoder ~pin_name ~hs ~ls ~hl ~ll ~sync_low () =
               (* bit 23 first *)
               { name = "Bit";
                 body =
-                  [ If (Ext (R hi, 7, 1), pulse hl ll, pulse hs ls) ] @ shift_in ~hi ~lo (Ext (R hi, 7, 1))
+                  [ Set (b, Ext (R hi, 7, 1)); If (R b, pulse hl ll, pulse hs ls) ] @ shift_in ~hi ~lo (R b)
                   @ [ Set (n, Op (Sub, R n, K 1)); If (Op (Ne, R n, K 0), [ Goto "Bit" ], []); If (R ev1527, [ Goto "Gap" ], []) ] };
               { name = "Sync"; body = seg_run rf `High (us hs) @ [ Set (m, K k) ] };
               { name = "Sync_low";
