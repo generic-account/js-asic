@@ -58,6 +58,20 @@ let () =
   | _ -> check "later start: latency reported" false);
   check "cut: the RTL's changes past it beyond the reference's are not compared" (T.compare ~tol ~cut:200 (tr (frame 10)) (tr (frame 10 @ [ pin 205 8 false ])) = None);
   check "cut: the reference's past it are not compared" (T.compare ~tol ~cut:200 (tr a) (tr (frame 10)) = None);
+  (* r5 W8: a clock the chip drives (uo1, pin 9) and its data (uo0):
+     the clock's intervals by Core.Window.interval, the data at its rising
+     edges *)
+  let interval = Jscore.Core.Window.interval in
+  let ck ts = List.mapi (fun k t -> pin t 9 (k mod 2 = 0)) ts in
+  let rule m p = if p = 9 then T.Clock { tol = tol 9; stretch = m } else T.Data { clock = 9; sample = `Rise } in
+  let cmp ?(m = None) a b = let st = ref [] in let d, _ = T.compare_report ~rule:(rule m) ~interval ~stretch:st (tr a) (tr b) in (d, !st) in
+  let base = ck [ 10; 20; 30; 40; 50; 60 ] @ [ pin 5 8 true; pin 25 8 false ] in
+  check "clock: identical, stretch 0" (cmp base base = (None, [ (9, 0) ]));
+  let paused = ck [ 10; 20; 30; 70; 80; 90 ] @ [ pin 5 8 true; pin 27 8 false ] in
+  check "clock: a pause stretches (unbounded), data at the sample edges" (cmp base paused = (None, [ (9, 30) ]));
+  check "clock: a pause past the bound fails" (fst (cmp ~m:(Some 10) base paused) <> None);
+  check "clock: a shrunk interval fails" (fst (cmp base (ck [ 10; 20; 25; 35; 45; 55 ] @ [ pin 5 8 true; pin 22 8 false ])) <> None);
+  check "data: a wrong level at a sample edge fails" (fst (cmp base (ck [ 10; 20; 30; 40; 50; 60 ] @ [ pin 5 8 true; pin 45 8 false ])) <> None);
   check "host pops equal" (same [ host 5 "pop" "5a" ] [ host 900 "pop" "5a" ]);
   check "host pop differs" (not (same [ host 5 "pop" "5a" ] [ host 900 "pop" "5b" ]));
   check "a fault fails" (not (same a (a @ [ T.Fault { t = 3; what = "port 8 underrun" } ])));
