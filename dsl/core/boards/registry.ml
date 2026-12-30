@@ -16,7 +16,7 @@ let all =
     ("m_receiver", { make = Coded.m_receiver; min_period = [] });
     ("nrzi_sender", { make = Coded.nrzi_sender; min_period = [] });
     ("nrzi_receiver", { make = Coded.nrzi_receiver; min_period = [] }) ]
-  @ List.map (fun (n, make, min_period) -> (n, { make; min_period })) Misc.all
+  @ List.map (fun (n, make, min_period) -> (n, { make; min_period })) (Misc.all @ Misc_lower.all @ Misc_fuzz.all)
 
 (* an old instance's core version: the first entry of its process's name
    whose host names match (the one definition e2e, the core bench and
