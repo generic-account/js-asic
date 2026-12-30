@@ -100,7 +100,7 @@ let settle_max = 24
 
 let get_port s p = match List.assoc_opt p s.ports with Some x -> x | None -> { ti = None; items = [] }
 let set_port s p x = { s with ports = (p, x) :: List.remove_assoc p s.ports }
-let pt (x : port) = match x.ti with Some ti -> ti | None -> { L.p = 0; p_top = 40; sample = 20; ours_clock = false; pause = false; stretch = None; free = false }
+let pt (x : port) = match x.ti with Some ti -> ti | None -> { L.p = 0; p_top = 40; sample = 20; ours_clock = false; pause = false; stretch = None; free = false; rt = (None, None); cpb = 1 }
 
 let cap v = if v >= inf then inf else max (-100000) (min 100000 v)
 
@@ -269,6 +269,25 @@ let bd_step s (op : B.op) =
         (set (1000 + off) (get rd) s.bd, (rd, 1000 + off) :: List.remove_assoc rd al)
     | B.Alu { f = MOV; rd; ra; _ } when rd <> ra -> (set rd (get ra) s.bd, match List.assoc_opt ra s.al with Some o -> (rd, o) :: List.remove_assoc rd s.al | None -> List.remove_assoc rd s.al)
     | B.Alu { f = MOV; _ } -> (s.bd, s.al)
+    (* the bounds an ALU op's result has from its operands' (interval
+       arithmetic, none where it can wrap): LDI #n is n; ADD / SUB of a
+       constant or a bounded register (a constant not in place, rd = ra: a
+       loop's counter would walk its bound a step a turn, and its states
+       never repeat); SHR / SHL / AND of a constant
+       (in place too: these settle in a few turns) *)
+    | B.Ldi { rd; imm } -> (set rd (Some (imm, imm)) s.bd, List.remove_assoc rd s.al)
+    | B.Alu { f = (ADD | SUB | SHR | SHL | AND) as f; rd; ra; b; _ } when rd <> ra || (match (f, b) with (B.ADD | SUB), B.I _ -> false | _ -> true) ->
+        let rb = match b with B.I n -> Some (n, n) | B.R r -> get r in
+        let v =
+          match (f, get ra, rb) with
+          | B.ADD, Some (la, ha), Some (lb, hb) -> if ha + hb <= 0xFFFF then Some (la + lb, ha + hb) else None
+          | B.SUB, Some (la, ha), Some (lb, hb) -> if la - hb >= 0 then Some (la - hb, ha - lb) else None
+          | B.SHR, Some (la, ha), Some (n, n') when n = n' && n < 16 -> Some (la lsr n, ha lsr n)
+          | B.SHL, Some (la, ha), Some (n, n') when n = n' && n < 16 -> if ha lsl n <= 0xFFFF then Some (la lsl n, ha lsl n) else None
+          | B.AND, _, Some (n, n') when n = n' -> Some (0, (match get ra with Some (_, ha) -> min ha n | None -> n))
+          | _ -> None
+        in
+        (set rd v (List.fold_left (fun bd r -> if r = rd then bd else List.remove_assoc r bd) s.bd w), List.filter (fun (r, _) -> not (List.mem r w)) s.al)
     | _ -> (List.fold_left (fun bd r -> List.remove_assoc r bd) s.bd w, List.filter (fun (r, _) -> not (List.mem r w)) s.al)
   in
   (* an indexed store (STX) writes a table's word, never a register's home
@@ -373,7 +392,20 @@ let run1 (pg : L.program) k ~roots =
             let fin = fin_of s in
             let x = get_port s p in
             let s = if fin > min_int then wait_until { s with lnow = max s.lnow fin } (fin - pipe) else s in
-            match m with L.Mcfg (_, ti) -> next (set_port s p { x with ti = Some ti }) | _ -> next s)
+            match (m, op) with
+            | L.Mcfg (_, ti), _ -> next (set_port s p { x with ti = Some ti })
+            | _, B.Pcfg { reg = (1 | 2) as reg; sub = 0; b = R r; _ } when (match x.ti with Some { rt = (a, b); _ } -> (if reg = 1 then a else b) <> None | None -> false) ->
+                (* a run-time phase: its low bound on this path (the
+                   shortest bit: the thread's least time), from the
+                   branches that tested its register (the program
+                   requires its range, Lib.require); none: refused *)
+                let ti = Option.get x.ti in
+                let adj = Option.get (if reg = 1 then fst ti.rt else snd ti.rt) in
+                let lo = match List.assoc_opt r s.bd with Some (lo, _) -> lo - adj | None -> raise (Miss (Printf.sprintf "pc %d: port %d's run-time phase %s (r%d) has no bound (require its range: Lib.require)" s.pc p (if reg = 1 then "a" else "b") r)) in
+                if lo < 1 then raise (Miss (Printf.sprintf "pc %d: port %d's run-time phase %s can be %d (require at least 1: Lib.require)" s.pc p (if reg = 1 then "a" else "b") lo));
+                let a = if reg = 1 then lo else ti.sample and b = if reg = 2 then lo else (ti.p_top / ti.cpb) - ti.sample in
+                next (set_port s p { x with ti = Some { ti with sample = a; p_top = ti.cpb * (a + b) } })
+            | _ -> next s)
           (if fin > min_int then List.map snd (settle s fin sp) else [ s ]))
     (* T from a stamp (SETT): an At's time and a deadline's *)
     | B.Addt { b = I d; base = 1 } -> next { s with tT = Some (s.t + d, 0); tx = false }

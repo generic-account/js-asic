@@ -44,8 +44,12 @@ let char_stop ?(parity = `None) ?(bits = 8) w = Ext (R w, 1 + bits + (if parity 
 let char_parity_bad ?(bits = 8) ~parity w =
   match parity with `None -> K 0 | `Even -> Par (Ext (R w, 1, bits + 1)) | `Odd -> Op (Xor, Par (Ext (R w, 1, bits + 1)), K 1)
 
-(* a bit time of [bt] cycles read at its middle: the coder timing *)
-let half_rate bt half = rate (R half) (Op (Sub, R bt, R half))
+(* a bit time of [bt] cycles read at its middle (half = bt >> 1): the
+   coder timing. The second phase is bt - half written as half + bt's
+   low bit (the same value), so the schedule check's bounds (interval
+   arithmetic: core_time) give it half's low bound, not bt's less half's
+   high one *)
+let half_rate bt half = rate (R half) (Op (Add, R half, Op (And, R bt, K 1)))
 
 (* ---- exact times past the Put At window ----
    [after t d]: t := t + d (any d of 16 bits less [at_margin]), waiting

@@ -52,7 +52,17 @@ module Lay = Jscompile.Barrel_layout
 module C = Jscompile.Barrel_code
 
 (* the schedule check's view of a port's timing *)
-type pinfo = { p : int; p_top : int; (* cycles a bit at top speed *) sample : int; ours_clock : bool; pause : bool; stretch : int option (* a pause's bound (Window.paused); None: any *); free : bool (* the thread's own clock times it: no obligations *) }
+type pinfo = {
+  p : int;
+  p_top : int; (* cycles a bit at top speed *)
+  sample : int;
+  ours_clock : bool;
+  pause : bool;
+  stretch : int option; (* a pause's bound (Window.paused); None: any *)
+  free : bool; (* the thread's own clock times it: no obligations *)
+  rt : int option * int option; (* phase a / b run-time (Rate, Clock_out): the PCFG's register less this constant (the lowering's); the schedule check takes the phase's low bound from the branches that tested it (core_time: the program requires its range), p_top = cpb * (a + b), sample = a *)
+  cpb : int; (* cells a bit at the fewest *)
+}
 
 type meta =
   | Mnone
@@ -73,7 +83,7 @@ type place = {
   port : pin -> int; (* chip port (Bisa.port_of_pin) *)
   reg_id : string -> int option; (* the old process's IR reg id of a host-visible name *)
   chan_id : string -> int option; (* the old process's IR channel id *)
-  min_period : string -> int option; (* hint: a Clock_in clock pin's shortest period, or a run-time Rate pin's shortest bit (the core does not say) *)
+  min_period : string -> int option; (* hint: a Clock_in clock pin's shortest period (the peer's promise; the core does not say) *)
 }
 
 type env = {
@@ -390,19 +400,21 @@ let bit b c = if c then 1 lsl b else 0
 let edge_bits = function Some Rise -> bit Tp.m_erise true | Some Fall -> bit Tp.m_efall true | Some Both -> bit Tp.m_erise true lor bit Tp.m_efall true | None -> 0
 
 let tinfo_of e k (pn : pin) (c : coder) =
-  (* a run-time a or b: 8 cycles (the core states no bound; the schedule check needs one) *)
-  let cv = function K n -> n | _ -> 8 in
+  (* a run-time phase: unknown here (0); the schedule check learns its
+     low bound at its PCFG ([rt]) or refuses the port's timing. Was: 8
+     cycles (the [cv] default), or a trusted registry hint (W7a: modbus,
+     lin): now the program checks its param's range (Lib.require, the
+     owner's decision A, W5d) *)
+  let cv = function K n -> n | _ -> 0 in
+  let rt adj = function K _ -> None | _ -> Some adj in
   (* a coded line's bit: at least the code's fewest cells a bit (a cell is a + b) *)
   let cpb = if c.code = Linecoder.nrz then 1 else match Linecoder.cells_per_bit c.code with lo, _ -> max 1 lo | exception _ -> 1 in
+  let base = { p = k; p_top = 0; sample = 0; ours_clock = false; pause = false; stretch = None; free = false; rt = (None, None); cpb = 1 } in
   match c.timing with
-  | Rate { a = K a; b = K b } -> { p = k; p_top = cpb * (a + b); sample = a; ours_clock = false; pause = false; stretch = None; free = false }
-  | Rate { a; b } -> (
-      (* a run-time rate: the board's shortest bit for the pin (its
-         registry hint, as a Clock_in's min_period), else a and b of 8 *)
-      match e.pl.min_period pn.p_name with
-      | Some m -> { p = k; p_top = cpb * m; sample = (match a with K n -> n | _ -> m / 2); ours_clock = false; pause = false; stretch = None; free = false }
-      | None -> { p = k; p_top = cpb * (cv a + cv b); sample = cv a; ours_clock = false; pause = false; stretch = None; free = false })
+  | Rate { a; b } -> { base with p_top = cpb * (cv a + cv b); sample = cv a; rt = (rt 0 a, rt 0 b); cpb }
   | Clock_in { clock; _ } ->
+      (* the other side's clock: its shortest period a registry hint (a
+         promise of the peer's, no program can check it) *)
       let mp = match e.pl.min_period clock.p_name with Some m -> m | None -> 10 in
       ignore pn;
       (* a clock pin this transaction drives itself (its own port's items:
@@ -410,11 +422,11 @@ let tinfo_of e k (pn : pin) (c : coder) =
          later Puts, so an item cannot be late for them nor a result
          overrun: the schedule check keeps no timeline for this port *)
       let ours = List.mem clock.p_id e.driven in
-      { p = k; p_top = mp; sample = mp / 2; ours_clock = ours; pause = ours; stretch = None; free = ours }
-  | Clock_out { a; b; stretch; _ } -> { p = k; p_top = cv a + cv b; sample = cv a; ours_clock = true; pause = true; stretch; free = false }
+      { base with p_top = mp; sample = mp / 2; ours_clock = ours; pause = ours; free = ours }
+  | Clock_out { a; b; stretch; od_clock; _ } -> { base with p_top = cv a + cv b; sample = cv a; ours_clock = true; pause = true; stretch; rt = (rt 0 a, rt (if od_clock then 3 else 0) b) }
   (* a stamp port has no items: its results are the pin's edges (outside
      time), so the schedule check keeps no timeline for it *)
-  | Edges _ -> { p = k; p_top = 1; sample = 0; ours_clock = false; pause = false; stretch = None; free = true }
+  | Edges _ -> { base with p_top = 1; free = true }
 
 let need_pin e k m x =
   let m0, x0 = Option.value ~default:(0, []) (List.assoc_opt k e.pneeds) in

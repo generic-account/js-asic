@@ -1,7 +1,9 @@
 (* dsl/fanout/jtag.ml (JTAG TAP host, IEEE 1149.1-2013) in the core.
    Host names: params half_period length run_clocks, FIFOs tdi_bytes /
    tdo_bytes, pins tck tms tdi tdo trst_n, transactions reset scan_ir
-   scan_dr run_test; fail codes Bad_length 0, Bad_ir_capture 1.
+   scan_dr run_test; fail codes Bad_length 0, Bad_ir_capture 1, Bad_param 2
+   (W5d: half_period past 255, its 8 bits: the bound the schedule check
+   is given for TCK's phases and the deadlines from them, Lib.require).
 
    TMS and TDI are two data ports clocking TCK in turn (Clock_out on both:
    bchip's shared clock; their words never overlap). TCK low max(half, 3),
@@ -17,7 +19,7 @@ open Core
 open Lib
 open Lib_clocked
 
-let bad_length = 0 and bad_ir_capture = 1
+let bad_length = 0 and bad_ir_capture = 1 and bad_param = 2
 
 let host () =
   let tck = pin "tck" and tms = pin "tms" and tdi = pin "tdi" and tdo = pin "tdo" and trst_n = pin "trst_n" in
@@ -31,7 +33,8 @@ let host () =
       let tap = Lib.coder ~idle:Low ~msb:true clock and scan = Lib.coder ~idle:High ~read_from:tdo clock in
       (* every transaction: the clock's phases from half_period, the ports *)
       let setup =
-        [ Set (tl, R half_period); If (R half_period <: K 3, [ Set (tl, K 3) ], []);
+        require half_period ~hi:255 bad_param
+        @ [ Set (tl, R half_period); If (R half_period <: K 3, [ Set (tl, K 3) ], []);
           Set (th, R half_period); If (R half_period <: K 5, [ Set (th, K 5) ], []);
           Config (tms, tap); Config (tdi, scan); Config (trst_n, seg_pin ()) ]
       in

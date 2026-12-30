@@ -82,10 +82,13 @@ let sent_transmitter () =
             [ { name = "check";
                 body =
                   [ Config (tx, coder ~idle:High (rate (K 1) (K 1)));
-                    If (Op (Or, Op (Ltu, R tick, K 180), Op (Ltu, K 5400, R tick)), [ End (Some 0) ], []);
+                    (* the tick's range as two tests (Lib.require): the schedule check learns the Rate's phases from them *)
+                  ]
+                  @ require tick ~lo:180 ~hi:5400 0
+                  @ [
                     If (Op (Or, Op (Eq, R nn, K 0), Op (Ltu, K 6, R nn)), [ End (Some 0) ], []);
                     Set (half, Op (Shr, R tick, K 1));
-                    Config (tx, coder ~idle:High (rate (R half) (Op (Sub, R tick, R half)))) ] };
+                    Config (tx, coder ~idle:High (Lib_async.half_rate tick half)) ] };
               { name = "frame";
                 body =
                   [ Pop (tx_frames, lo); Pop (tx_frames, hi); Set (crc, K 5); Set (used, K 56);
