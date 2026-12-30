@@ -230,3 +230,40 @@ let () =
   let ok = back = Some (B.of_int ~width:16 0xA5C3) in
   Printf.printf "lanes: sent a5c3, got %s %s\n" (match back with Some v -> Printf.sprintf "%04x" (B.to_int v) | None -> "none") (if ok then "PASS" else "FAIL");
   if not ok then exit 1
+
+(* the host driver's byte packing (Host_bytes, owner decision c): the host
+   pushes frames of packed bytes (odd and even lengths), the thread
+   unpacks them (Lib.unpack_bytes) onto the UART line; the receiver above
+   gets the bytes back *)
+let () =
+  let count = reg 2 "count" and wd = reg 3 "word" and byte = reg ~w:8 4 "byte" in
+  let send = [ Set (r0, Op (Or, Op (Shl, R byte, K 1), K 0x200)); Put (tx, word ~drive:true (R r0) 10, None) ] in
+  let p =
+    { proc with pr_name = "core_packed"; regs = [ r0; r1; count; wd; byte ];
+      transactions =
+        { tr_name = "tx"; blocks = { name = "init"; body = [ Config (tx, coder High) ] } :: Lib.unpack_bytes ~name:"u" cin ~count ~word:wd ~byte send }
+        :: List.tl proc.transactions }
+  in
+  CI.register p;
+  let ir_pin name id = { Protodsl.Ir.pin_name = name; pin_id = id; kind = Protodsl.Ir.Output; min_gap = None } in
+  let i n pins = { Protodsl.Ir.i_name = n; process = { p_name = "core_packed"; transactions = [] }; pins } in
+  let prog = { Protodsl.Ir.prog_name = "packed"; instances = [ i "t" [ (ir_pin "tx" 0, Uo 0); (ir_pin "rx" 1, Ui 1) ]; i "r" [ (ir_pin "tx" 0, Uo 1); (ir_pin "rx" 1, Ui 0) ] ]; copies = [] } in
+  let c = CI.create prog in
+  CI.start c "t" "tx";
+  CI.start c "r" "rx";
+  let frames = [ [ 0x48; 0x69; 0x21 ]; [ 0x00; 0xFF ] ] in
+  let words = List.concat_map Jscore.Host_bytes.pack frames in
+  let q = Queue.of_seq (List.to_seq words) in
+  let got = ref [] in
+  for _ = 1 to 1500 do
+    (match Queue.peek_opt q with Some w when CI.push c "t" "cin" (B.of_int ~width:16 w) -> ignore (Queue.take q) | _ -> ());
+    let w = Array.map (fun (x : CI.out) -> CI.resolve [ x ]) (CI.outputs c) in
+    w.(0) <- w.(8);
+    ignore (CI.step c w);
+    match CI.pop c "r" "cout" with Some v -> got := B.to_int v :: !got | None -> ()
+  done;
+  let got = List.rev !got and want = List.concat frames in
+  let back, left = Jscore.Host_bytes.unpack words in
+  let ok = got = want && back = want && left = [] in
+  Printf.printf "host bytes: %d words for %d bytes, got %s %s\n" (List.length words) (List.length want) (String.concat " " (List.map (Printf.sprintf "%02x") got)) (if ok then "PASS" else "FAIL");
+  if not ok then exit 1

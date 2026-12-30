@@ -107,16 +107,7 @@ type t = {
 
 let current_test = ref "-"
 let chips : t list ref = ref []
-(* The RTL's cycle cap: E2E_MAX_CYCLES if set, else the test's entry in
-   [long_tests], else 400k. An entry is the test's length (the cycle its
-   last check reads, rounded up) where the RTL passes or fails on the
-   protocol only then, or a cap past the first divergence the RTL shows
-   (cec: its wire's first low at 720005). The RTL costs about 0.2 ms a
-   cycle a chip, so ir_nec and ir_nec_bad_inverse (7.3M cycles: 20-30
-   min each, still failing: ir_rx reports nothing) stay at 400k; run them
-   by hand with E2E_MAX_CYCLES=7300000. docs/flow.md section 3. *)
-let long_tests = [ ("wiegand_good", 3_420_000); ("wiegand_errors", 3_420_000); ("long_stable", 4_910_000); ("cec", 1_000_000); ("dali_long", 1_750_000) (* r4-fuzz2: the frame at Te 25000 *); ("modbus", 1_000_000) (* r4-fit: done at 976651 (19200 baud, t3.5 121874) *); ("modbus_start_bits", 1_200_000) (* r4-fit: two frames and a response timeout *) ]
-
+(* the RTL's cycle cap: Caps (one table) *)
 (* r4-lowerfix: the timing switches' tests (dsl/interp/test/t_lower.ml,
    named flag_...) compare pins strictly: every change within [strict_k]
    cycles of the reference's, its absolute cycle (from cycle 0, the
@@ -130,16 +121,23 @@ let strict test = (String.length test > 5 && String.sub test 0 5 = "flag_") || L
 let strict_k test = Option.value (List.assoc_opt test strict_ks) ~default:4
 
 let tolerances test prog =
-  let tol = Trace.tolerances prog in
+  let tol = E2e_rules.tolerances prog in
   if strict test then (
     let k = strict_k test in
     fun _ -> { Trace.edge = k; gap = max_int; start = max k 4 })
   else tol
 
+(* each pin's rule (E2e_rules): the clocks the chip drives under
+   Core.Window.interval, their data at the sample edges; a strict test's
+   pins all [Edges] *)
+let rules test prog =
+  let tol = tolerances test prog in
+  if strict test then fun p -> Trace.Edges (tol p) else E2e_rules.rules ~lookup:(fun ii -> if Sys.getenv_opt "E2E_REF" = Some "old" then None else Cref.lookup ii) ~tol prog
+
 let max_cycles test =
   match Sys.getenv_opt "E2E_MAX_CYCLES" with
   | Some s -> int_of_string s
-  | None -> Option.value (List.assoc_opt test long_tests) ~default:400_000
+  | None -> Caps.cap test
 let begin_test name = current_test := name
 
 (* images by program (a test builds the same program for several chips) *)
@@ -207,7 +205,7 @@ let resolve = R.resolve
    cycle plus this slack (docs/flow.md section 3); after it, the value is
    not there (a missing pop: the comparator fails it). *)
 let pop_slack (prog : Ir.program) =
-  let tol = Trace.tolerances prog in
+  let tol = E2e_rules.tolerances prog in
   List.fold_left (fun acc p -> max acc (tol p).Trace.start) 64 (List.init R.pins Fun.id)
 
 (* ---------------- The closed-loop reference ---------------- *)
@@ -308,6 +306,8 @@ let create ?jitter (prog : Ir.program) =
       try
         let r = Rtl.create img in
         r.on_cycle <- on_cycle t;
+        (* the cycle-0 rule (Rtl.go) is the core's: its first Put is at cycle 0 *)
+        r.first_item_zero <- (match t.c with Cref.Core _ -> true | Cref.Old _ -> false);
         r.on_host <- on_host t r;
         t.rtl <- Some r
       with e -> t.note <- "RTL not built: " ^ Printexc.to_string e)
@@ -454,7 +454,14 @@ let result t =
               Out_channel.with_open_text (f "open") (fun oc -> output_string oc (Trace.to_string t.itrace));
               Out_channel.with_open_text (f "rtl") (fun oc -> output_string oc (Trace.to_string got))
           | None -> ());
-          let div, lats = Trace.compare_report ~tol:(tolerances t.test t.prog) ~late:(late t.prog r.img) ~cut want got in
+          let stretch = ref [] in
+          let div, lats = Trace.compare_report ~rule:(rules t.test t.prog) ~interval:E2e_rules.interval ~stretch ~late:(late t.prog r.img) ~cut want got in
+          (* the worst stretch of a clock the chip drives (Window.interval) *)
+          let stretch =
+            match List.sort (fun (_, a) (_, b) -> compare b a) !stretch with
+            | (p, s) :: _ -> Printf.sprintf "; stretch %s %d" (Trace.pin_name p) s
+            | [] -> ""
+          in
           (* the start latency per instance: the largest excess over the
              reference's of a start's first change (its earliest pin) *)
           let per_start = Hashtbl.create 8 in
@@ -482,23 +489,23 @@ let result t =
              reference stops with it, so the bench's results after the cut
              are not checked; where its host values differ from the
              bench's interpreter's the run fails (not reached) *)
-          let capped = match drift with Some d when t.limit_hit -> Printf.sprintf "the RTL cut at %d (E2E_MAX_CYCLES, long_tests) before the bench's results: open-loop ref %s" (max_cycles t.test) (Trace.show_div d) | _ -> "" in
+          let capped = match drift with Some d when t.limit_hit -> Printf.sprintf "the RTL cut at %d (E2E_MAX_CYCLES, e2e/caps.ml) before the bench's results: open-loop ref %s" (max_cycles t.test) (Trace.show_div d) | _ -> "" in
           let cnote = String.concat "; " (List.filter (( <> ) "") [ t.cnote; capped ]) in
           let drift = match drift with Some d when capped = "" -> "; open-loop ref differs: " ^ Trace.show_div d | _ -> "" in
           let note = if cnote = "" then "" else "; " ^ cnote in
           match div with
           | None when cnote = "" ->
               ( "PASS",
-                Printf.sprintf "%d cycles%s, %d pin changes%s%s" (R.cycle t.i) (if t.limit_hit then Printf.sprintf " (RTL to %d)" (max_cycles t.test) else "")
-                  (List.length (List.filter (function Trace.Pin _ -> true | _ -> false) (Trace.events got))) latency drift )
-          | None -> ("FAIL", cnote ^ latency)
+                Printf.sprintf "%d cycles%s, %d pin changes%s%s%s" (R.cycle t.i) (if t.limit_hit then Printf.sprintf " (RTL to %d)" (max_cycles t.test) else "")
+                  (List.length (List.filter (function Trace.Pin _ -> true | _ -> false) (Trace.events got))) latency stretch drift )
+          | None -> ("FAIL", cnote ^ latency ^ stretch)
           | Some d ->
               let n f = List.length (List.filter f (Trace.events got)) in
               ( "FAIL",
-                Printf.sprintf "%s [RTL: %d pin changes, %d host results, %d faults]%s%s%s" (Trace.show_div d)
+                Printf.sprintf "%s [RTL: %d pin changes, %d host results, %d faults]%s%s%s%s" (Trace.show_div d)
                   (n (function Trace.Pin _ -> true | _ -> false))
                   (n (function Trace.Host _ -> true | _ -> false))
-                  (n (function Trace.Fault _ -> true | _ -> false)) note latency drift )))
+                  (n (function Trace.Fault _ -> true | _ -> false)) note latency stretch drift )))
 
 let () =
   at_exit (fun () ->

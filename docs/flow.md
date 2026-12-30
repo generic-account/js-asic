@@ -56,11 +56,11 @@ version; readers reject a version they do not know.
 | interface | owner | version | consumers |
 |---|---|---|---|
 | IR | `dsl/src/ir.ml` | `Ir.version` 3 (2: no engine class; 3: the language extensions, docs/studies/lang-ext.md) | interpreter, checker, both compilers, image builder, trace tolerances |
-| ISA encoding (A; B deleted in round 4, never built) | `hw/src/bisa.ml` | `Bisa.version` 5 (ISA A rev 2 + undefined-opcode fault + the condition unit; SFLG's opcode 45 undefined; 4: an RX OUT with keep reads its register, the hunt pattern: a RAW, no encoding change; 5: AT exact for 5 <= T - w <= 4098, T - w = 4 marked late) | compiler (`compile/barrel_*`), image, ISA interpreter (`compile/barrel_check.ml`), the RTL decoder (`hw/src/bdecode.ml`) |
+| ISA encoding (A; B deleted in round 4, never built) | `hw/src/bisa.ml` | `Bisa.version` 6 (ISA A rev 2 + undefined-opcode fault + the condition unit; SFLG's opcode 45 undefined; 4: an RX OUT with keep reads its register, the hunt pattern: a RAW, no encoding change; 5: AT exact for 5 <= T - w <= 4098, T - w = 4 marked late; 6 (r5 W4): CHK and OUTC removed, opcodes 30 and 38 undefined, OUTC's stash gone) | compiler (`compile/barrel_*`), image, ISA interpreter (`compile/barrel_check.ml`), the RTL decoder (`hw/src/bdecode.ml`) |
 | port interface | `hw/src/tport.ml` (spec §1-6) | `Tport.version` 4 (2: late, x8 tick; 3, rev-tport: lanes released under od, an es RX word after any item waits for its edge, no phantom edge after a mode write, AT exact from T - w = 5; a repeating TX word is legal at n = 16 only, no keep / arb; 4: the rsy rule (an edge in the read's own cycle re-times that read: linecode-2 §6), the line coder (feature coder: x15, the bank input, raw words f[12], vend; §7), package R5) | barrel.ml's W stage, bchip, the compiler's port model |
 | condition unit | `hw/src/cond.ml` | `Cond.version` 3 (the counters' tick select, restarted prescaler) | bchip, the compiler's cond net (`dsl/src/cond_net.ml`), TV |
-| program image + host protocol | `hw/src/bhost.ml` | `Bhost.version` 10 (shared clocks, first start, cond records, cond tick select, go clears the cond counts, the boot leaves thread 0 idle; 8 merges round 4's two 7s: every entry's ready cycle is counted at C's rule, the RTL's only issue policy, and the chip packages' `pkg` and `pinmux` records and the 1P host's `host_gap`, in the non-default packages; 9: the chip ID, a read-only register at 0x32E0 (bchip): the package's number and the Bhost, Bisa, Tport and Cond versions; the image records it (`id`) and the host checks it before the load); 10: the coder bank (`bank` records, bchip 0x3300 + 2r) | image builder (writer), e2e (reader, host), a board host driver |
-| chip package | `hw/pkg/pkg.ml` (`CHIP_PKG`) | packages `default` (today's chip), `A`, `A8`, `B`, `B8`, `C` (docs/studies/packages.md): threads, ports, any-pin mux, port classes, ~on entries, cond stamps / filters, 1P data SRAM | the RTL (barrel, bchip, bhost, data1p), the checker (`Proto.Barrel`), the compiler and image builder, the props, e2e, `make rev`, `make pnr PKG=`, `make formal-pkg PKG=` |
+| program image + host protocol | `hw/src/bhost.ml` | `Bhost.version` 11 (shared clocks, first start, cond records, cond tick select, go clears the cond counts, the boot leaves thread 0 idle; 8 merges round 4's two 7s: every entry's ready cycle is counted at C's rule, the RTL's only issue policy, and the chip packages' `pkg` and `pinmux` records and the 1P host's `host_gap`, in the non-default packages; 9: the chip ID, a read-only register at 0x32E0 (bchip): the package's number and the Bhost, Bisa, Tport and Cond versions; the image records it (`id`) and the host checks it before the load); 10: the coder bank (`bank` records, bchip 0x3300 + 2r); 11 (r5 W4): rings of 2^k words at a multiple of their size, the load writes k (bchan +2), channel numbers below the package's count | image builder (writer), e2e (reader, host), a board host driver |
+| chip package | `hw/pkg/pkg.ml` (`CHIP_PKG`) | packages `default` (today's chip), `A`, `A8`, `B`, `B8`, `C` (docs/studies/packages.md): threads, ports, any-pin mux, port classes, ~on entries, cond stamps / filters, 1P data SRAM, channels (8; `C` and `R5`: 6) | the RTL (barrel, bchip, bhost, data1p), the checker (`Proto.Barrel`), the compiler and image builder, the props, e2e, `make rev`, `make pnr PKG=`, `make formal-pkg PKG=` |
 | trace format + comparator | `dsl/src/trace.ml` | `Trace.version` 1 | e2e (interpreter and RTL sides), `compile/barrel_trace.ml` (ISA interpreter, untimed) |
 
 **Image** (`.img`, text): program words from address 0, data SRAM
@@ -107,7 +107,7 @@ chip's. `gap` lines record what the chip cannot take yet.
 thread's first op in X one cycle after its first slot table entry, then
 the issue rule at its slots along the latest path, plus the pipe: exact
 at 1, 2, 4 or 8 slots, an upper bound at others) of the cycles
-from go to the thread's first port item (OUT, IN, AT, DRV, OUTC, INC),
+from go to the thread's first port item (OUT, IN, AT, DRV, INC),
 WAIT or timer op (ADDT, SETT, TIME: a hold counts from there) reaching
 its port, given its host data are there. The board's
 ready cycle is the largest of its started threads'. **The rule: a bench
@@ -140,6 +140,15 @@ closed-loop one, section 3).
   later host start (after cycle 0) must come within [-edge, bound] of
   the reference's: the chip's start latency past the reference's, with
   the bound from the ready-cycle model (section 3).
+- A clock the chip drives (an old line's `Clocked`, a core line's
+  `Clock_out`; r5 W8, the owner's pause rule): its intervals after the
+  first change by `Core.Window.interval` (they may only stretch, never
+  shrink, by at most the line's `stretch`; old lines: unbounded); the
+  worst stretch per test is in the e2e line (`stretch <pin> <n>`) and
+  make rev's summary. Its data pins: their states in order and their
+  state at each of the clock's sample edges, not their times. The rules
+  per pin and the tolerances above come from `e2e/rules` (the harness);
+  `dsl/src/trace.ml` is the mechanism only.
 - Host calls: per call, the same values in the same order (push, pop,
   write, read, start, stop), plus each instance's final status.
 - Faults: any fault fails.
@@ -193,9 +202,13 @@ two sides: the interpreter itself, and one RTL chip per bench chip
   calls made before that cycle are queued behind the load and the boot:
   params, pushes, starts, then each started thread's first start
   (pre-run, ready PC), then go.
-- The RTL's cycle 0 is the board's ready cycle after go (section 2):
-  until then the RTL sees the bench's cycle-0 levels and its pins are
-  recorded at negative cycles. The interpreter stays the reference and
+- The RTL's cycle 0 is the cycle its first item is written to a port
+  (the port bus in W; r5 W8) where the reference is the core's, as its first Put is at its
+  cycle 0 (Core.Window.start); if no thread writes one by the board's
+  ready cycle after go (section 2), that cycle. Until the ready cycle the
+  RTL sees the bench's cycle-0 levels (the closed-loop reference steps
+  the cycles from cycle 0 on them); its pins before cycle 0 are recorded
+  at negative cycles. The interpreter stays the reference and
   is not shifted. Each RTL chip has its own (a bench's chips are
   separate RTLs). After each chip's line the harness prints, per started
   thread, the declared ready cycle and the cycle after go its first item
@@ -210,7 +223,9 @@ two sides: the interpreter itself, and one RTL chip per bench chip
   `dir/<n>.vcd`, in creation order (slow: for tracing one test).
 - The RTL is cut at a cycle cap. Both traces are compared up to that
   cycle. The cap is `E2E_MAX_CYCLES` if set; otherwise the test's entry
-  in `long_tests`; otherwise 400k. An entry is either the test's own
+  in `e2e/caps.ml` (the one table; r5 W8 added ir_nec, ir_nec_bad_inverse
+  7.3M and modbus_errors 1.4M; tools/rev/e2e.sh runs the table's tests
+  first, `E2E_LONG=0` skips those over 1M); otherwise 400k. An entry is either the test's own
   length, where the verdict needs it (wiegand_good and wiegand_errors
   3.42M, long_stable 4.91M), or a cap just past the first divergence
   the RTL shows (cec 1M; its wire's first low is at 720005). ir_nec and
@@ -714,7 +729,7 @@ r4-noflags deleted the rest (list after the table).
 | `CHIP_PKG` | `hw/pkg/pkg.ml` (`Pkg.current`), every step of `make rev`, `make pnr/tt/formal-pkg PKG=` | the chip package: one of the package definitions (default `default`). Not a switch inside a definition: each package is a whole chip |
 | `STEPS`, `E2E_JOBS` | `tools/rev/rev.sh` | the steps of `make rev`; e2e parallelism |
 | `E2E_EXE`, `E2E_TIMEOUT` | `tools/rev/e2e.sh`, `tools/chipcheck/xsim.sh` | the e2e executable; a test's wall-clock limit |
-| `E2E_MAX_CYCLES` | `e2e/interp.ml` | a test's cycle cap (default 400k, or the test's `long_tests` entry): a run budget |
+| `E2E_MAX_CYCLES` | `e2e/interp.ml` | a test's cycle cap (default 400k, or the test's `e2e/caps.ml` entry): a run budget |
 | `E2E_OUT`, `E2E_TRACES`, `E2E_IMAGES`, `E2E_VCD`, `E2E_DETAILS` | `e2e/interp.ml`, `e2e/rtl.ml` | e2e output: the result line's file, both traces, each program's image and listing, each chip's waveform, jsc -v per program |
 | `E2E_HW_TRACE` | `verif/e2e_hw/gen.ml` | a trace print |
 | `BARREL_SEEDS` | `hw/test/test_barrel.ml` | random programs per test (default 12) |

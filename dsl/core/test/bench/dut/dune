@@ -1,4 +1,4 @@
 (library
  (name dut_core)
  (wrapped false)
- (libraries protodsl protointerp jscore jscore_boards jscore_compile hardcaml))
+ (libraries protodsl protointerp jscore jscore_boards jscore_compile hardcaml e2e_rules))

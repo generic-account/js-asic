@@ -12,7 +12,7 @@
      port <p> <line key>                  port p carries this line
      tick <p> <u>                         port p's count is u cycles (pulse
                                           segments, AT)
-     chan <index> <channel id>            CHK/POP/PUSH channel numbers
+     chan <index> <channel id>            POP/PUSH channel numbers
      pin <chip pin> <pin id>              DRV/RDP/pin-low chip ports
      cent <k> <a> <b> <lut> <held> <thr> <ts>
                                           condition entry k (pseudo-port
