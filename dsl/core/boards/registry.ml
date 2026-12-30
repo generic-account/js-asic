@@ -13,6 +13,9 @@ let all =
     ("m_receiver", { make = Coded.m_receiver; min_period = [] });
     ("nrzi_sender", { make = Coded.nrzi_sender; min_period = [] });
     ("nrzi_receiver", { make = Coded.nrzi_receiver; min_period = [] });
+    (* the open-drain family (W7c) *)
+    ("odf_sender", { make = Odf.odf_sender; min_period = [] });
+    ("odf_receiver", { make = Odf.odf_receiver; min_period = [ ("cc", 20) ] });
     ("keyboard_device", { make = Ps2.keyboard_device; min_period = [ ("clk", 4800) ] }) ]
 
 let find name = List.assoc_opt name all

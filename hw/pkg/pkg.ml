@@ -10,14 +10,17 @@
    (docs/studies/area-levers.md, docs/studies/packages.md) found the
    packages below; each is a real, functional chip:
 
-   | package | threads | ports | pin mux | ~on | cond stamps/filters | data SRAM |
-   | default | 8       | 20    | no (port p on pin p) | 4 | 4 / 4 | 2P_1024x16 |
-   | A       | 8       | 10    | yes      | 2   | 0 / 0               | 1P_1024x16 |
-   | A8      | 8       | 8     | yes      | 2   | 0 / 0               | 1P |
-   | B       | 6       | 6     | yes      | 2   | 0 / 0               | 1P |
-   | B8      | 6       | 8     | yes      | 2   | 0 / 0               | 1P |
-   | C       | 4       | 6     | yes      | 2   | 0 / 0               | 1P |
-   | R5      | 4       | 6     | yes      | 2   | 0 / 0               | 1P | (C, line coder on every port)
+   | package | threads | ports | pin mux | ~on | cond stamps/filters | data SRAM | channels |
+   | default | 8       | 20    | no (port p on pin p) | 4 | 4 / 4 | 2P_1024x16 | 8 |
+   | A       | 8       | 10    | yes      | 2   | 0 / 0               | 1P_1024x16 | 8 |
+   | A8      | 8       | 8     | yes      | 2   | 0 / 0               | 1P | 8 |
+   | B       | 6       | 6     | yes      | 2   | 0 / 0               | 1P | 8 |
+   | B8      | 6       | 8     | yes      | 2   | 0 / 0               | 1P | 8 |
+   | C       | 4       | 6     | yes      | 2   | 0 / 0               | 1P | 6 |
+   | R5      | 4       | 6     | yes      | 2   | 0 / 0               | 1P | 6 | (C, line coder on every port)
+
+   Channels (hw/src/bchan.ml): FIFO rings of 2^k 16-bit words in the data
+   SRAM; C and R5 have 6 (docs/arch.md section 7 d).
 
    Pins: always the 20 port pins of the TT top, numbered as the default
    chip's ports: uio[k] = k (0..7), uo[k] = 8 + k (0..6), ui[k] = 15 + k
@@ -55,6 +58,7 @@ type t =
   ; cond_stamps : int (* condition entries with a stamp (of the 4 with a counter) *)
   ; cond_filters : int (* ... with the N-cycle filter *)
   ; data_sram : sram
+  ; channels : int (* bchan's FIFOs, 1..8 (the ISA's channel field is 3 bits) *)
   }
 
 let pins = 20
@@ -90,6 +94,7 @@ let default =
   ; cond_stamps = 4
   ; cond_filters = 4
   ; data_sram = Two_port
+  ; channels = 8
   }
 
 let mux_pkg name ~threads ~ports =
@@ -103,19 +108,21 @@ let mux_pkg name ~threads ~ports =
   ; cond_stamps = 0
   ; cond_filters = 0
   ; data_sram = One_port
+  ; channels = 8
   }
 
 let a = mux_pkg "A" ~threads:8 ~ports:10
 let a8 = mux_pkg "A8" ~threads:8 ~ports:8
 let b = mux_pkg "B" ~threads:6 ~ports:6
 let b8 = mux_pkg "B8" ~threads:6 ~ports:8
-let c = mux_pkg "C" ~threads:4 ~ports:6
+let c = { (mux_pkg "C" ~threads:4 ~ports:6) with channels = 6 }
 (* R5: C with the line coder (docs/studies/linecode-2.md design S) on all
    6 ports: token +coder (tport.ml section 7: x15 and a row mux from the
    chip's bank, bchip 0x3300), and the old line hardware off (-manch,
    -code: Manchester mode and the code table are retired with the coder) *)
 let r5 =
   { (mux_pkg "R5" ~threads:4 ~ports:6) with
+    channels = 6;
     feat =
       [ (Lead, [ "-code"; "-manch"; "+coder" ])
       ; (Uio, [ "-code"; "-manch"; "+coder" ])
@@ -140,6 +147,7 @@ let check p =
   if (not p.mux) && p.classes <> List.init pins fixed_cls then bad "without the pin mux the classes are the pins'";
   if p.mux && List.hd p.classes <> Lead then bad "port 0 is the lead";
   if p.on_entries < 1 || p.on_entries > 4 then bad "on_entries %d (1..4)" p.on_entries;
+  if p.channels < 1 || p.channels > 8 then bad "channels %d (1..8)" p.channels;
   if p.cond_stamps < 0 || p.cond_stamps > 4 || p.cond_filters < 0 || p.cond_filters > 4 then bad "cond stamps / filters 0..4";
   p
 
