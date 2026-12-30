@@ -335,7 +335,7 @@ let tinfo_of e k (pn : pin) (c : coder) =
          overrun: the schedule check keeps no timeline for this port *)
       let ours = List.mem clock.p_id e.driven in
       { p = k; p_top = mp; sample = mp / 2; ours_clock = ours; pause = ours; free = ours }
-  | Clock_out { a; b; stretch; _ } -> { p = k; p_top = a + b; sample = a; ours_clock = true; pause = stretch <> None; free = false }
+  | Clock_out { a; b; stretch; _ } -> { p = k; p_top = cv a + cv b; sample = cv a; ours_clock = true; pause = stretch <> None; free = false }
   | Edges _ -> { p = k; p_top = 1; sample = 0; ours_clock = false; pause = false; free = false }
 
 let need_pin e k m x =
@@ -389,7 +389,10 @@ let config e (pn : pin) (c : coder) =
   let k = port e pn in
   let is_load = e.at_load && List.assoc_opt pn.p_id e.load = Some c in
   Hashtbl.replace e.coders pn.p_id c;
-  if c.lanes <> [] then unsup "lanes";
+  (* lanes: tport's lead port (port 0, uio 0) with its lanes uio 1..3
+     (bchip: the lead's lane outputs drive them; their own ports idle) *)
+  if c.lanes <> [] && (k <> 0 || List.map (port e) c.lanes <> [ 1; 2; 3 ]) then
+    unsup "lanes on %s: the lead port's group (uio 0, lanes uio 1..3; here ports %d, %s)" pn.p_name k (String.concat " " (List.map (fun q -> string_of_int (port e q)) c.lanes));
   (match c.until with Some _ -> unsup "coder.until: needs the coder bank's violation end (r5-coder)" | None -> ());
   let cm, cx = code_regs e pn c in
   (* a coded line's Released idle is High (the pull-up, core.ml): idle_lvl
@@ -404,7 +407,7 @@ let config e (pn : pin) (c : coder) =
     | Rate _ | Clock_out _ -> 0
   in
   let mode =
-    idle lor bit Tp.m_od c.od lor cm lor tm lor bit Tp.m_es (c.start_on <> None) lor bit Tp.m_rsy (c.resync <> None) lor bit Tp.m_hs c.hunt
+    idle lor bit Tp.m_od c.od lor cm lor tm lor bit Tp.m_es (c.start_on <> None) lor bit Tp.m_rsy (c.resync <> None) lor bit Tp.m_hs c.hunt lor bit Tp.m_lanes (c.lanes <> [])
     lor (if c.start_on <> None || c.resync <> None then edges else 0)
   in
   let ext =
@@ -437,13 +440,14 @@ let config e (pn : pin) (c : coder) =
       (* an open-drain clock's high phase counts from the release, the
          semantics' from the clock read high: 3 cycles later (the pad and
          the synchroniser) *)
-      pcfgi 1 0 a; pcfgi 2 0 (if od_clock then b + 3 else b)
+      ab 1 a; ab 2 (if od_clock then (match b with K n -> K (n + 3) | b -> Op (Add, b, K 3)) else b)
   | Edges _ -> ());
   List.iter (fun (x, v) -> pcfgi 3 x v) ext;
   if not (is_load || Hashtbl.mem e.drv_free pn.p_id) then
     emit e ~m:(Mseg 0) (B.Drv { p = k; level = (match c.idle with Low -> 0 | High -> 1 | Released -> 2) })
 
 let coder_of e (pn : pin) = Hashtbl.find_opt e.coders pn.p_id
+let lanes_of e pn = match coder_of e pn with Some c -> c.lanes <> [] | None -> false
 let msb_of e pn = match coder_of e pn with Some c -> c.msb | None -> false
 
 let put e (pn : pin) (it : item) (at : reg option) =
@@ -484,6 +488,14 @@ let put e (pn : pin) (it : item) (at : reg option) =
       in
       let r = match v with K 0 when (not drive) && not hunting -> 0 | _ -> opnd e 0 v in
       let f = { B.no_flags with tx = drive; keep = read; last; rep; mon = check = `Mon; arb = check = `Arb } in
+      (* a lanes word counts cells (4 bits); OUT sends its register's low
+         n cells' bits, the lanes the top nibbles: TX lanes words have no
+         ISA form (an RX word sends nothing) *)
+      let n =
+        if not (lanes_of e pn) then n
+        else if drive then unsup "a lanes TX word on %s: OUT puts the register's low n bits, the lanes send the top nibbles" pn.p_name
+        else match n with K b when b mod 4 = 0 -> K (b / 4) | _ -> unsup "a lanes word on %s of %s bits (a multiple of 4, constant)" pn.p_name (match n with K b -> string_of_int b | _ -> "run-time")
+      in
       let cnt, nb = match n with K n -> (B.N n, n) | x -> (B.Nr (opnd e 1 x), 1 (* the schedule check takes the shortest *)) in
       emit e ~m:(Mword { n = nb; read; rep; last }) (B.Out { p = k; r; n = cnt; f; msb = msb_of e pn })
   | Seg { level = `Follow _; _ } -> unsup "Seg Follow: a cond-driven level (needs the cond PAD path)"
@@ -630,6 +642,13 @@ let rec stmt e (s : stmt) =
   | Goto l -> jump e (fun t -> B.Jmp { target = t }) l
   | Config (p, c) -> config e p c
   | Put (p, it, at) -> put e p it at
+  | Get (p, r, n) when lanes_of e p ->
+      (* a lanes result: raw (the nibbles shift into the low bits), its low n bits *)
+      let k = port e p in
+      let d = match home e r with `R d -> d | `M _ -> 0 in
+      emit e (B.In { r = d; p = k; n = N (max 1 (n / 4)); al = Raw });
+      if n < 16 then emit e (B.Alu { f = EXT; rd = d; ra = d; b = I ((n - 1) lsl 4); aux = (n - 1) lsl 4 });
+      (match home e r with `M off -> emit e (B.St { rd = 0; off }) | `R _ -> ())
   | Get (p, r, n) -> (
       let k = port e p in
       let al = if msb_of e p then B.Msb else B.Lsb in
@@ -1017,7 +1036,7 @@ let lower ?(nregs = 6) ?(packed = fun _ -> None) ?(share = false) (pl : place) (
     pr.transactions;
   let cnt r = try Hashtbl.find counts r.r_id with Not_found -> 0 in
   (* a var the old process has by name is the host's (I.read): its home is the page *)
-  let vars = List.filter (fun r -> (r.r_kind = `Var || r.r_kind = `Flag) && cnt r > 0 && pl.reg_id r.r_name = None) pr.regs in
+  let vars = List.filter (fun r -> (r.r_kind = `Var || r.r_kind = `Flag) && cnt r > 0 && pl.reg_id (fst (Host.word r.r_name)) = None) pr.regs in
   let sorted = List.stable_sort (fun a b -> compare (cnt b) (cnt a)) vars in
   let max_on =
     let m = ref 0 in
@@ -1180,9 +1199,10 @@ let lower ?(nregs = 6) ?(packed = fun _ -> None) ?(share = false) (pl : place) (
   let homes =
     List.filter_map
       (fun r ->
-        match pl.reg_id r.r_name with
+        let base, k = Host.word r.r_name in
+        match pl.reg_id base with
         | None -> None
-        | Some id -> Some ((id, 0), match Hashtbl.find e.home r.r_id with `R k -> Lay.Reg k | `M o -> Lay.Page o))
+        | Some id -> Some ((id, k), match Hashtbl.find e.home r.r_id with `R k -> Lay.Reg k | `M o -> Lay.Page o))
       pr.regs
   in
   let lconds = List.rev e.lconds in

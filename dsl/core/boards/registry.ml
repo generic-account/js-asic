@@ -7,6 +7,8 @@ let all =
   [ ("transmitter", { make = Uart.transmitter; min_period = [] });
     ("receiver", { make = Uart.receiver; min_period = [] });
     ("spi_target", { make = Spi.target; min_period = [ ("sck", 10) ] });
+    ("spi_controller", { make = Spi.controller; min_period = [] });
+    ("ctl20", { make = Spi.ctl20; min_period = [] });
     ("i2c_node", { make = I2c.node; min_period = [ ("scl", 150) ] });
     ("usb_device", { make = Usb_ls.device; min_period = [] });
     ("m_sender", { make = Coded.m_sender; min_period = [] });
