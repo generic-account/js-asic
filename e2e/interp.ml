@@ -66,7 +66,10 @@ module Cref = struct
   let lookup (ii : Ir.instance) = Option.map fst (Jscore_boards.Registry.lookup ii)
 
   let create prog =
-    if Sys.getenv_opt "E2E_REF" <> Some "old" && C.covers ~lookup prog then Core (C.create ~lookup prog) else Old (R.create prog)
+    (* a program the core refuses (Core.Wiring: two drivers or port
+       users of a pin) has no core image either: the old reference, the
+       image's refusal its SKIP *)
+    if Sys.getenv_opt "E2E_REF" <> Some "old" && C.covers ~lookup prog then (match C.create ~lookup prog with c -> Core c | exception C.Unsupported _ -> Old (R.create prog)) else Old (R.create prog)
 
   let status = function Old r -> R.status r | Core c -> C.status c
   let start = function Old r -> R.start r | Core c -> C.start c
