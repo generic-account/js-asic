@@ -78,7 +78,10 @@
      last (nothing follows: no underrun), rep (repeat while nothing is
      queued, with this n), seg (a segment: level keep, driven tx, count r),
      mon (readback compare: sticky mis), arb (arbitration: a 1 sent and a 0
-     read is lost). The word: the low n bits of r, LSB first; with msb, the
+     read is lost), raw (aux 3: tport's f[12]: on a word with the port's
+     coder on, cells not bits; on a segment, it counts cycles whatever the
+     tick). On a segment, mon is follow (its level is net 3's, tport
+     f_follow). The word: the low n bits of r, LSB first; with msb, the
      low n bits MSB first (W reverses them on the way: wd = brev_n r). n
      from the n field, or (nr) from register rs: n = rs (1..16; W sends
      f[3:0] = rs[3:0] - 1).
@@ -121,7 +124,8 @@
    | CI  | op    | reg (25:24) | - | port (22:18) | sub (17:16) | imm16 (15:0) | (PCFGI)
    P's f: tx 7, keep 8, last 9, rep 10, seg 11, mon 12, arb 13 (tport's
    f[10:4]); PCFG: sub (f's 7 bits), reg = aux 1:0. aux: OUT 0 at (AT), 1
-   nr, 2 msb; IN 1 nr, 2 msb, 3 raw; DRV level = aux 1:0.
+   nr, 2 msb, 3 raw (tport f[12]); IN 1 nr, 2 msb, 3 raw; DRV level = aux
+   1:0.
    ALU (R or I): rd := ra f b, b = rb (R) or imm16 (I). ADD ADDC SUB SUBC
    set Z C N (C = carry; SUB: C = borrow); ADDC SUBC CMPC chain Z (Z only
    if Z was set); AND OR XOR ANDN MOV set Z N; TST: the flags of AND only;
@@ -165,7 +169,7 @@
 
 (* Interface version (docs/flow.md): bump with any encoding change; the
    image (hw/src/bhost.ml) holds words of this encoding. *)
-let version = 6
+let version = 7
 (* 2: undefined opcodes FAIL #255 (reserved); PSTAT bit 7 late; T reached
    sticky; AT guarded (flag late). 3: the condition unit (sources 84-87,
    116-127, pseudo-ports 24-31, CIN; cond counters' tick select), SFLG gone
@@ -175,7 +179,9 @@ let version = 6
    (never built), A unchanged, so no bump. 5: AT's exact window starts at
    T - w = 5 (4 is late: rev-tport 5); no encoding change. 6 (r5 W4): CHK
    (30) and OUTC (38) gone, undefined (neither compiler emits them; OUTC's
-   stash goes with it) *)
+   stash goes with it). 7 (r5 W3): OUT aux 3 is raw (tport f[12]: a raw
+   coder word, a cycle-counting segment); OUT's seg + mon is a segment
+   following net 3 (tport 5) *)
 
 (* ---------------- Ops ---------------- *)
 
@@ -189,10 +195,10 @@ type cc = Always | Z | NZ | C | NC | N | P | NP
 
 type count = N of int (* 1..16 *) | Nr of reg
 
-(* tport's item flags *)
-type pf = { tx : bool; keep : bool; last : bool; rep : bool; seg : bool; mon : bool; arb : bool }
+(* tport's item flags (raw: OUT's aux 3, the others the P format's f) *)
+type pf = { tx : bool; keep : bool; last : bool; rep : bool; seg : bool; mon : bool; arb : bool; raw : bool }
 
-let no_flags = { tx = false; keep = false; last = false; rep = false; seg = false; mon = false; arb = false }
+let no_flags = { tx = false; keep = false; last = false; rep = false; seg = false; mon = false; arb = false; raw = false }
 let tx_flags = { no_flags with tx = true }
 let rx_flags = { no_flags with keep = true }
 
@@ -215,7 +221,7 @@ type op =
   | Out of { p : int; r : reg; n : count; f : pf; msb : bool }
   | At of { p : int }
   | In of { r : reg; p : int; n : count; al : align }
-  | Drv of { p : int; level : int (* 0 low, 1 high, 2 released *) }
+  | Drv of { p : int; level : int (* 0 low, 1 high, 2 released, 3 released with the level high (a coded line's fresh level) *) }
   | Pcfg of { p : int; reg : int (* 0 mode, 1 a, 2 b, 3 extended *); sub : int; b : src (* I: PCFGI, sub < 4 *) }
   | Pstat of { r : reg; p : int }
   | Pabort of { p : int }
@@ -448,7 +454,7 @@ let pf_bits f =
   b2i f.tx lor (b2i f.keep lsl 1) lor (b2i f.last lsl 2) lor (b2i f.rep lsl 3) lor (b2i f.seg lsl 4) lor (b2i f.mon lsl 5) lor (b2i f.arb lsl 6)
 
 let pf_of b =
-  { tx = bit b 0; keep = bit b 1; last = bit b 2; rep = bit b 3; seg = bit b 4; mon = bit b 5; arb = bit b 6 }
+  { tx = bit b 0; keep = bit b 1; last = bit b 2; rep = bit b 3; seg = bit b 4; mon = bit b 5; arb = bit b 6; raw = false }
 
 let p_word ?(cond = false) op ~r ~port ~n ~pf ~rs ~aux =
   chk "r" r 3;
@@ -491,7 +497,7 @@ let encode_a (o : op) =
   | Pop { rd; ch; pair; nowait } -> m_word op_pop rd 0 ch ((b2i pair lsl F.m_pair) lor (b2i nowait lsl F.m_nowait))
   | Out { p; r; n; f; msb } ->
       let n, rs, nr = count_bits n in
-      p_word op_out ~r ~port:p ~n ~pf:(pf_bits f) ~rs ~aux:((b2i nr lsl F.a_nr) lor (b2i msb lsl F.a_msb))
+      p_word op_out ~r ~port:p ~n ~pf:(pf_bits f) ~rs ~aux:((b2i nr lsl F.a_nr) lor (b2i msb lsl F.a_msb) lor (b2i f.raw lsl F.a_raw))
   | At { p } -> p_word op_out ~r:0 ~port:p ~n:0 ~pf:0 ~rs:0 ~aux:(1 lsl F.a_at)
   | In { r; p; n; al } ->
       let n, rs, nr = count_bits n in
@@ -560,7 +566,7 @@ let decode_a w : op =
   else if op = op_stx then Stx { rd; ra; off = lo }
   else if op = op_push then Push { ch = rb; rd; pair = bit lo F.m_pair }
   else if op = op_pop then Pop { rd; ch = rb; pair = bit lo F.m_pair; nowait = bit lo F.m_nowait }
-  else if op = op_out then if bit aux F.a_at then At { p = port } else Out { p = port; r = rd; n = cnt; f = pf; msb = bit aux F.a_msb }
+  else if op = op_out then if bit aux F.a_at then At { p = port } else Out { p = port; r = rd; n = cnt; f = { pf with raw = bit aux F.a_raw }; msb = bit aux F.a_msb }
   else if op = op_in && is_cond_port port then Cin { r = rd; k = port - 24; cnt = (pf_of (get w F.pf)).keep }
   else if op = op_in then In { r = rd; p = port; n = cnt; al }
   else if op = op_drv then Drv { p = port; level = aux land 3 }
@@ -715,7 +721,7 @@ let show (o : op) =
   | Out { p = pt; r; n; f; msb } -> p "OUT p%d, r%d, %s%s%s" pt r (sn n) (show_pf f) (if msb then " msb" else "")
   | At { p = pt } -> p "AT p%d" pt
   | In { r; p = pt; n; al } -> p "IN r%d, p%d, %s%s" r pt (sn n) (show_al al)
-  | Drv { p = pt; level } -> p "DRV p%d, %s" pt (match level with 0 -> "low" | 1 -> "high" | _ -> "rel")
+  | Drv { p = pt; level } -> p "DRV p%d, %s" pt (match level with 0 -> "low" | 1 -> "high" | 2 -> "rel" | _ -> "rel high")
   | Pcfg { p = pt; reg; sub; b } -> p "PCFG p%d, %s, %s" pt (match reg with 0 -> "mode" | 1 -> "a" | 2 -> "b" | _ -> p "x%d" sub) (sb b)
   | Pstat { r; p = pt } -> p "PSTAT r%d, p%d" r pt
   | Pabort { p = pt } -> p "PABORT p%d" pt

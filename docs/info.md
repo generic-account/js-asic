@@ -94,7 +94,7 @@ none: back to back
 
 The chip ID:
 <!-- generated:id -->
-`00 0C 06 04 04` (package 0, host protocol 12, ISA 6, port 4, condition unit 4)
+`00 0D 07 05 04` (package 0, host protocol 13, ISA 7, port 5, condition unit 4)
 <!-- /generated -->
 
 Register map:

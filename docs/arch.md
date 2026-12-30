@@ -293,6 +293,20 @@ Other measurements:
 - Area: R5 (C + coder on 6 ports, manch / code off) **353.2k** vs C
   331.7k (+21.4k: ports +3.25-3.37k each, bank + glue 1.5k); path 9.90
   ns (bank latch to port), ports 6.6 ns.
+- W3 (tport 5, Bisa 7, Bhost 12; the chip is R5): the tport proofs PASS
+  with the coder on (default props, R5's tport / lead / uio / uo), the
+  bank a free input held constant, the coder's state and its "all bits
+  taken" (dn) tied to the ghost's (Linecoder.Step in both). Port_spec vs
+  RTL: random streams at default / hs / coder / lanes and at the props'
+  features (until 1 config in 3, Follow segments, es + rsy). e2e at R5
+  (core image; old and core refs): no PASS -> FAIL vs W2 (spi_pair FAIL
+  -> PASS, mskip SKIP -> PASS, i2c_pair FAIL -> SKIP at 8 slot entries;
+  the manch boards were SKIP at R5 before). Area (hw/pkg_area.sh R5):
+  **345.2k** vs 336.8k at the base (+8.4k: F8's result register and the
+  until n on every port, until / Follow; manch, the code table,
+  stuff / psel / hs1, car / vend out); path 9.21 ns (9.41). Open: Follow
+  is refused by the compiler until the image places an entry on net 3; a
+  repeating coded TX word does not rotate after all its bits are taken.
 - i2c's controller by the F11 decision (SCL on its own port, SDA `Clock_in`
   on SCL's net with the hold, a stretching target as a Wait on SCL, our
   falls and START At-timed from SCL's rise): PASS at C and default with
@@ -307,6 +321,27 @@ First causes found on the way (each fixed or ruled in core.ml):
 hunt pattern order (wire order; the compiler reverses), CRC form (the
 barrel op's), the coder's fresh level (the line's idle), a register
 allocation bug (Sethi-Ullman on page vars), On acts at once (fuzz.md F4).
+W7d (usb_ls at R5, 4 slots: the check passed, the RTL overran dm at
+cycle 2423): the schedule check (core_time) dropped a port's items at
+an Abort with no obligation, so a repeating read left running after the
+token's last Get deposited twice before the PABORT landed (22 cycles
+late at 4..7 slots). Now an Abort carries the overrun obligation of the
+oldest untaken result (as a Get does), and an On handler's root keeps a
+running repeating read (a deposit at the event, untaken) instead of
+assuming the handler aborts first. Residual, stated in core_time: an
+external event is taken at lnow, which for these obligations is the
+best case; a read racing an external end (usb's EOP on a cond) has an
+unbounded window the check cannot see, so the library stops the read at
+a port-timed point (usb_ls: Abort after the token's last bit) and
+`until` (W3) is the sound form. Second hole, same board: an At from a
+Stamp (SETT) was never checked (SETT forgot T); core_time now follows
+TIME and its constants (registers, page spills) so the At's 5-cycle
+rule is checked and a deadline from one resumes at it (i2c node: 2 -> 4
+slots, its START stamp after the first word's Put; usb_ls 4). Also: a
+coded line's Released segment
+has the level High (DRV 3), so a word after it starts from the line's
+idle as one from idle does; Core_interp's host push splits a wide value
+into its 16-bit words as the RTL host does.
 Open: the hunt prefill on a
 dout line (W3: prefill with the idle cell), lend (`until` on a cond) in
 the RTL (W3), raw words from OUT (Bisa bump, W3).

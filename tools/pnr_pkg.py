@@ -10,7 +10,7 @@ x = 1294.56, both at the top right, y = 359.1, a 124 um PDN gap; density
 import json, os, sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-ONE_P = {"A", "A8", "B", "B8", "C"}  # hw/pkg/pkg.ml: data_sram = One_port
+ONE_P = {"A", "A8", "B", "B8", "C", "R5"}  # hw/pkg/pkg.ml: data_sram = One_port
 
 
 def config(pkg):

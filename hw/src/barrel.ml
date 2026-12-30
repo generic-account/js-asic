@@ -824,12 +824,13 @@ let create_probed (i : _ I.t) : _ O.t * probe =
   (* ports: the instruction's fields are registered at the end of X; W
      translates them into one Tport bus command (tport.ml section 2,
      Bisa section 2):
-       OUT    ITEM, f = {pf, n - 1} (pf = f[10:4]), wd = r, or with msb
+       OUT    ITEM, f = {raw, pf, n - 1} (pf = f[10:4], raw = aux 3 at
+              f[12]), wd = r, or with msb
               the low n bits of r reversed (here, in W); n - 1 from the
               word or rs - 1 (nr, in X)
        AT     only the delay segment, holding the pin's level and drive,
               count T - w - 3 (w: this W cycle)
-       DRV    ITEM segment, last, count 1: level 0 low, 1 high, 2 released
+       DRV    ITEM segment, last, count 1: level 0 low, 1 high, 2 released, 3 released with the level high (aux bit 0 the level, bit 1 undriven)
        PCFG   CFG, f = {sub, reg} (f[8:2], f[1:0]), wd = r
        PSTAT  CLR of the flags it read in X
        PABORT STOP
@@ -889,7 +890,7 @@ let create_probed (i : _ I.t) : _ O.t * probe =
       (mux2
          (is_w Bdecode.Pop.drive)
          (seg_f ~lvl:(bit wp_aux 0) ~drv:~:(bit wp_aux 1) ~last:vdd)
-         (uresize (wp_flags @: wp_n) fw))
+         (uresize (wp_flags @: wp_n) fw |: mux2 (bit wp_aux Bisa.F.a_raw) (fb Tport.f_raw) (zero fw)))
   in
   let word = wp_a in
   let wd_item = mux2 wp_msb (log_shift srl (reverse word) ~:wp_n) word in
