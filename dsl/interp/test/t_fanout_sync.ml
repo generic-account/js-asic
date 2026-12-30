@@ -121,9 +121,11 @@ let mdio () =
   check_eq "poll: done" show_status I.Done (I.status c m);
   check_eq "poll: BMSR reads" show_int 3 p.bmsr_reads;
   check_eq "poll: value" show_hex 0x7829 (int (I.read c m "value"));
-  each model (fun p ->
-      p.bmsr_reads <- 0;
-      p.regs.(1) <- 0x7809);
+  (* the bench's copy only: the other copies may still be in the first
+     poll (their side runs late: stretch), and the second poll times out
+     on bit 2 either way *)
+  p.bmsr_reads <- 0;
+  regs.(1) <- 0x7809;
   ignore (transact "poll" [ ("mask", 16, 0x04); ("want", 16, 0x04); ("tries", 8, 2) ]);
   check_eq "poll: timeout after 1 + 2 reads" show_status (I.Failed 1) (I.status c m);
   check_eq "poll: reads" show_int 3 p.bmsr_reads
