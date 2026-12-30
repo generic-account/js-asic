@@ -140,6 +140,15 @@ closed-loop one, section 3).
   later host start (after cycle 0) must come within [-edge, bound] of
   the reference's: the chip's start latency past the reference's, with
   the bound from the ready-cycle model (section 3).
+- A clock the chip drives (an old line's `Clocked`, a core line's
+  `Clock_out`; r5 W8, the owner's pause rule): its intervals after the
+  first change by `Core.Window.interval` (they may only stretch, never
+  shrink, by at most the line's `stretch`; old lines: unbounded); the
+  worst stretch per test is in the e2e line (`stretch <pin> <n>`) and
+  make rev's summary. Its data pins: their states in order and their
+  state at each of the clock's sample edges, not their times. The rules
+  per pin and the tolerances above come from `e2e/rules` (the harness);
+  `dsl/src/trace.ml` is the mechanism only.
 - Host calls: per call, the same values in the same order (push, pop,
   write, read, start, stop), plus each instance's final status.
 - Faults: any fault fails.
@@ -193,9 +202,13 @@ two sides: the interpreter itself, and one RTL chip per bench chip
   calls made before that cycle are queued behind the load and the boot:
   params, pushes, starts, then each started thread's first start
   (pre-run, ready PC), then go.
-- The RTL's cycle 0 is the board's ready cycle after go (section 2):
-  until then the RTL sees the bench's cycle-0 levels and its pins are
-  recorded at negative cycles. The interpreter stays the reference and
+- The RTL's cycle 0 is the cycle its first item is written to a port
+  (the port bus in W; r5 W8), as the reference's first Put is at its
+  cycle 0 (Core.Window.start); if no thread writes one by the board's
+  ready cycle after go (section 2), that cycle. Until the ready cycle the
+  RTL sees the bench's cycle-0 levels (the closed-loop reference steps
+  the cycles from cycle 0 on them); its pins before cycle 0 are recorded
+  at negative cycles. The interpreter stays the reference and
   is not shifted. Each RTL chip has its own (a bench's chips are
   separate RTLs). After each chip's line the harness prints, per started
   thread, the declared ready cycle and the cycle after go its first item
@@ -210,7 +223,9 @@ two sides: the interpreter itself, and one RTL chip per bench chip
   `dir/<n>.vcd`, in creation order (slow: for tracing one test).
 - The RTL is cut at a cycle cap. Both traces are compared up to that
   cycle. The cap is `E2E_MAX_CYCLES` if set; otherwise the test's entry
-  in `long_tests`; otherwise 400k. An entry is either the test's own
+  in `e2e/caps.ml` (the one table; r5 W8 added ir_nec, ir_nec_bad_inverse
+  7.3M and modbus_errors 1.4M; tools/rev/e2e.sh runs the table's tests
+  first, `E2E_LONG=0` skips those over 1M); otherwise 400k. An entry is either the test's own
   length, where the verdict needs it (wiegand_good and wiegand_errors
   3.42M, long_stable 4.91M), or a cap just past the first divergence
   the RTL shows (cec 1M; its wire's first low is at 720005). ir_nec and
@@ -714,7 +729,7 @@ r4-noflags deleted the rest (list after the table).
 | `CHIP_PKG` | `hw/pkg/pkg.ml` (`Pkg.current`), every step of `make rev`, `make pnr/tt/formal-pkg PKG=` | the chip package: one of the package definitions (default `default`). Not a switch inside a definition: each package is a whole chip |
 | `STEPS`, `E2E_JOBS` | `tools/rev/rev.sh` | the steps of `make rev`; e2e parallelism |
 | `E2E_EXE`, `E2E_TIMEOUT` | `tools/rev/e2e.sh`, `tools/chipcheck/xsim.sh` | the e2e executable; a test's wall-clock limit |
-| `E2E_MAX_CYCLES` | `e2e/interp.ml` | a test's cycle cap (default 400k, or the test's `long_tests` entry): a run budget |
+| `E2E_MAX_CYCLES` | `e2e/interp.ml` | a test's cycle cap (default 400k, or the test's `e2e/caps.ml` entry): a run budget |
 | `E2E_OUT`, `E2E_TRACES`, `E2E_IMAGES`, `E2E_VCD`, `E2E_DETAILS` | `e2e/interp.ml`, `e2e/rtl.ml` | e2e output: the result line's file, both traces, each program's image and listing, each chip's waveform, jsc -v per program |
 | `E2E_HW_TRACE` | `verif/e2e_hw/gen.ml` | a trace print |
 | `BARREL_SEEDS` | `hw/test/test_barrel.ml` | random programs per test (default 12) |
