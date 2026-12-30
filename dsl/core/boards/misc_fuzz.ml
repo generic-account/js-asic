@@ -132,7 +132,7 @@ let clocked_holder () =
   let o = pin "o" and k = pin "k" in
   proc "clocked_holder" [ (o, `Out); (k, `Out) ] (fun () ->
       let r8 = var "r8" 8 in
-      let c = coder ~idle:High (Clock_out { clock = k; a = 10; b = 10; cpol = false; cpha = false; od_clock = false; stretch = None }) in
+      let c = coder ~idle:High (Clock_out { clock = k; a = K 10; b = K 10; cpol = false; cpha = false; od_clock = false; stretch = None }) in
       [ tr "clocked_hold" [ b "go" [ Config (o, c); tx o (R r8) 8; seg o `High 154; tx o ~last:true (R r8) 8; End None ] ] ])
 
 (* a FIFO only tested *)
