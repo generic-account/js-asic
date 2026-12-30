@@ -1,8 +1,11 @@
-(* The core version of each old DSL process (by the old process's name;
-   several where boards share a name, told apart by their host names),
+(* The core version of each old DSL process (by the old process's name),
    with the compiler hints the core does not carry: a Clock_in clock pin's
    shortest period, or a pin's shortest bit where its Rate is run-time
-   (the schedule check's top speed). *)
+   (the schedule check's top speed). Several old processes share a name
+   (the benches' small ones: timer, receiver, ...; uart's and dmx512's
+   transmitter): an entry is the core version of the one whose host
+   names it has (Core_barrel.matches), and [lookup] takes the first that
+   matches. *)
 type entry = { make : unit -> Jscore.Core.process; min_period : (string * int) list }
 
 let all =
@@ -29,11 +32,12 @@ let all =
     ("receiver", { make = Dmx512.receiver; min_period = [] });
     ("master", { make = Modbus.master; min_period = [ ("tx", 200); ("de", 200); ("rx", 200) ] (* cycles_of ~min:200 *) });
     ("lin_node", { make = Lin.node; min_period = [ ("lin_tx", 2500); ("lin_rx", 2500) ] (* 20 kbit/s, 14 % *) }) ]
-
-let find name = List.assoc_opt name all
+  @ List.map (fun (n, make, min_period) -> (n, { make; min_period })) (Misc.all @ Misc_paths.all @ Misc_lower.all @ Misc_fuzz.all)
 
 (* an old instance's core version: the first entry of its process's name
-   whose host names [matches] it (two boards may share a process name:
-   uart's and dmx512's transmitter); the process and its entry *)
-let lookup ~matches (ii : Protodsl.Ir.instance) =
-  List.find_map (fun (n, r) -> if n <> ii.process.p_name then None else let p = r.make () in if matches ii p then Some (p, r) else None) all
+   whose host names match (the one definition e2e, the core bench and
+   corec use) *)
+let lookup (ii : Protodsl.Ir.instance) =
+  List.find_map
+    (fun (n, r) -> if n <> ii.process.p_name then None else let p = r.make () in if Jscore_compile.Core_barrel.matches ii p then Some (p, r) else None)
+    all

@@ -13,9 +13,9 @@ let () =
     (fun (name, p) ->
       if only = [] || List.mem name only then
         let ir = Protodsl.Proto.ir p in
-        if List.exists (fun (ii : Protodsl.Ir.instance) -> Jscore_boards.Registry.find ii.process.p_name <> None) ir.instances then (
+        let lookup (ii : Protodsl.Ir.instance) = Option.map (fun (pr, (r : Jscore_boards.Registry.entry)) -> (pr, r.min_period)) (Jscore_boards.Registry.lookup ii) in
+        if List.exists (fun ii -> lookup ii <> None) ir.instances then (
           let old = Barrel.compile_program name ir in
-          let lookup ii = Option.map (fun (p, (r : Jscore_boards.Registry.entry)) -> (p, r.min_period)) (Jscore_boards.Registry.lookup ~matches:CB.matches ii) in
           let l, bank, rows = CB.compile_program ~lookup ~board:name ir old in
           List.iter2
             (fun (ii : Protodsl.Ir.instance) (((ci : Barrel.inst), c), (bi : Barrel.inst)) ->
