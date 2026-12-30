@@ -564,6 +564,7 @@ let rec build ?(caps = Barrel_caps.none) ?(asks = []) ?(bank = []) ?(limit = max
   (* condition entries: (key, low, owned), in allocation order (a
      position; numbers after all threads: [cond_num]) *)
   let cents = ref [] and cflags = ref 0 in
+  let follow = ref [] (* the positions chip entry 3 must be (Lay.follow), with their threads *) in
   let cond_fix = ref [] (* (base, length, local entry -> position, local flag -> chip flag, local net -> local entry) *) in
   let cond_init = Hashtbl.create 8 (* r3-de: tid -> its first start's cond ops (Lay.cond_init), its entry -> position map *) in
   let cond_pos (c : Lay.cond) key =
@@ -692,6 +693,7 @@ let rec build ?(caps = Barrel_caps.none) ?(asks = []) ?(bank = []) ?(limit = max
                       let src : Lay.csrc -> _ = function Cpin p -> `P p | Cflag j -> `F fmap.(j) | Cent j when j = k -> `S | Cent j -> `E emap.(j) | Czero -> `Z in
                       emap.(k) <- cond_pos c (src c.a, src c.b, c.lut, (c.held, c.count_to), c.thr, c.ts))
                     lay.conds;
+                  Option.iter (fun j -> follow := (emap.(j), bi.name) :: !follow) lay.follow;
                   let reloc k (o : B.op) : B.op =
                     let o = Barrel_code.retarget (fun t -> t + base) o in
                     let o = if pkg.mux then map_op pmap o else o in
@@ -925,6 +927,13 @@ let rec build ?(caps = Barrel_caps.none) ?(asks = []) ?(bank = []) ?(limit = max
   if !next_ch > max_chans then
     problem "channels %d > %d (package %s): %s" !next_ch max_chans pkg.name
       (String.concat ", " (List.mapi (fun c n -> Printf.sprintf "%d %s" c n) !ch_names));
+  (* a Seg Follow's entry is chip entry 3 (Lay.follow); fewer than 3
+     entries besides it: null ones (sources 0, LUT 0) below it *)
+  let fpos = List.sort_uniq compare (List.map fst !follow) in
+  (match fpos with
+  | _ :: _ :: _ -> problem "Seg Follow of %d different entries (%s): the chip has one follow net (3)" (List.length fpos) (String.concat ", " (List.sort_uniq compare (List.map snd !follow)))
+  | [ _ ] -> while List.length !cents < 4 do cents := !cents @ [ ((`Z, `Z, 0, (false, false), 0, 0), false, false) ] done
+  | [] -> ());
   (* condition entries: those needing a counter or a net in 0-3 *)
   let ne = List.length !cents in
   let lows = List.filter (fun i -> let _, l, _ = List.nth !cents i in l) (List.init ne Fun.id) in
@@ -933,7 +942,10 @@ let rec build ?(caps = Barrel_caps.none) ?(asks = []) ?(bank = []) ?(limit = max
   if List.length lows > Cond_net.low_entries then problem "condition entries with a counter or a net %d > %d" (List.length lows) Cond_net.low_entries;
   if !cflags > 8 then problem "soft flags %d > 8" !cflags;
   let cond_num = Array.make ne 0 in
-  List.iteri (fun n i -> cond_num.(i) <- n land 7) (lows @ rest);
+  (* the follow entry (a low one) at 3: the other lows, at most 3 (the
+     count above), stay below it *)
+  let order = match fpos with [ f ] -> let o = List.filter (( <> ) f) (lows @ rest) in List.filteri (fun n _ -> n < 3) o @ [ f ] @ List.filteri (fun n _ -> n >= 3) o | _ -> lows @ rest in
+  List.iteri (fun n i -> cond_num.(i) <- n land 7) order;
   (* a cascade's high entry (ts 3, Cond_spec.pair) right after its low,
      both with a counter; the package's cascade *)
   List.iteri

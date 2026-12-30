@@ -234,14 +234,14 @@ let sd_host () =
             (* the CRC16 (queued), then the end bit *)
             rx ~last:true clk 1; Get (clk, w, 16); Set (data_ok, Op (Eq, R w, R crc)); Get (clk, w, 1);
             If (Op (Eq, R w, K 0), fail data_end_bit, []);
-            If (Op (Eq, R data_ok, K 0), [ Goto "r:Bad" ], []) ];
-        get_status c;
-        emit c [ End None ];
-        label c "r:Bad";
-        get_status c;
-        emit c (fail data_crc);
+            Set (n, Op (Eq, R data_ok, K 0)); Goto "r:Status" ];
+        (* one CMD13 for the three ends (W5e: the word budget): n the
+           outcome, 0 done, 1 Data_crc, 2 Read_timeout *)
         label c "r:Timeout";
+        emit c [ Set (n, K 2) ];
+        label c "r:Status";
         get_status c;
+        emit c [ If (Op (Eq, R n, K 0), [ End None ], []); If (Op (Eq, R n, K 1), fail data_crc, []) ];
         emit c (fail read_timeout);
         { tr_name = "read_block"; blocks = finish c }
       in

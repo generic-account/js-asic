@@ -137,6 +137,18 @@ let watcher () =
               { name = "A"; body = arm @ [ entry 2; seg `High 51; seg `Low 0; delay 101; Goto "Idle" ] };
               { name = "B"; body = arm @ [ entry 3; Abort (`Port o); seg `Low 0; delay 30; Goto "Idle" ] } ] } ])
 
+(* ---- Seg Follow (W5e 6, t_paths follow): once fi is low, fo follows
+   it 300 cycles, is low 50, follows 200, then low (a 1-cycle following
+   segment would hold fi's last level: Core_interp). Two entries: the
+   wait's and the follow's (chip entry 3, null ones padding below) *)
+let follower () =
+  let fo = pin "fo" and fi = pin "fi" in
+  proc "follower" [ (fo, `Out); (fi, `In) ] (fun () ->
+      let c = is_high fi in
+      let seg l n = Put (fo, Seg { level = l; len = K n }, None) in
+      [ { tr_name = "follow";
+          blocks = [ { name = "go"; body = [ Config (fo, coder ~idle:Low (rate (K 1) (K 1))); Wait ([ (Level (is_low fi), None) ], None); seg (`Follow c) 300; seg `Low 50; seg (`Follow c) 200; seg `Low 0; End None ] } ] } ])
+
 (* ---- lanes [d1; d0], 2 bits a bit time: a port a lane (the core's
    lanes are 3 more pins: 4 bits a cell). d1's port clocks k (Clock_out,
    mode 0, 6 + 6); d0's runs at the same rate from the same exact start
@@ -180,4 +192,4 @@ let l_receiver () =
 let all =
   [ ("hunter", hunter, []); ("until_reader", until_reader, []); ("mon_sender", mon_sender, []); ("mon_into_sender", mon_into_sender, []);
     ("one_streamer", one_streamer, []); ("after_sender", after_sender, []); ("wait_afterer", wait_afterer, []);
-    ("watcher", watcher, []); ("l_sender", l_sender, []); ("l_receiver", l_receiver, [ ("ki", 12) ]) ]
+    ("watcher", watcher, []); ("follower", follower, []); ("l_sender", l_sender, []); ("l_receiver", l_receiver, [ ("ki", 12) ]) ]

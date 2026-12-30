@@ -60,6 +60,15 @@ module P = struct
   let%transaction until_read = [ receive lsb_rx [ stream got ~until:(is stop high) ~count:n ] ]
   let%process until_reader = [ until_read ]
 
+  (* ---- Seg Follow (W5e 6): the core version (misc_paths.ml follower)
+     follows fi; the old DSL has none (a copy is the chip's), so here fo
+     is high where the core's follows: the e2e's reference is the core's
+     (Core_interp: the RTL's check of Lay.follow, chip entry 3) ---- *)
+  let%pin fo = output and fi = input
+  let%transaction follow =
+    [ wait (is fi low); drive fo high; hold (cycles 300); drive fo low; hold (cycles 50); drive fo high; hold (cycles 200); drive fo low ]
+  let%process follower = [ follow ]
+
   (* ---- monitored ---- *)
   type mon_error = Collision
 
@@ -854,8 +863,20 @@ let spi_mode1 () =
   check_eq "reply_on: miso idle from 107" show_edges [ (107, true) ] (edges_from bn "miso" 100);
   check_eq "reply_on: done" show_status I.Done (I.status cb "mode1_target")
 
+(* fi: low from 40, toggles at 100, 180, 260 .. (80 apart) to 900: the
+   follower starts after it is low and is done by 700 *)
+let follow () =
+  print_endline "Seg Follow: fo follows fi (the core version), low 50 between";
+  let p = program "follow" [ place P.follower P.[ fo => uo 0; fi => ui 0 ] ] in
+  let bn = bench [ p ] [ ("fi", [ (0, ui 0) ]); ("fo", [ (0, uo 0) ]) ] in
+  let c = chip bn 0 in
+  drive bn "fi" (fun cy -> if cy < 40 || cy >= 900 then high_ else if ((cy - 20) / 80) mod 2 = 0 then high_ else low_);
+  I.start c "follower" "follow";
+  run bn 700;
+  check_eq "done by 700" show_status I.Done (I.status c "follower")
+
 let tests =
-  [ ("nrzi", nrzi); ("hunt", hunt); ("until", until); ("monitored", monitored); ("monitored_held", monitored_held); ("monitored_into", monitored_into); ("stream_one", stream_one);
+  [ ("follow", follow); ("nrzi", nrzi); ("hunt", hunt); ("until", until); ("monitored", monitored); ("monitored_held", monitored_held); ("monitored_into", monitored_into); ("stream_one", stream_one);
     ("send_into", send_into); ("stuffing", stuffing);
     ("stop_bit", stop_bit); ("push_pull", push_pull); ("frame_buffer", frame_buffer); ("timers", timers); ("long_stable", long_stable);
     ("spi_mode1", spi_mode1); ("manchester", manchester); ("lanes", lanes);
