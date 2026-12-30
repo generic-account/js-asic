@@ -19,12 +19,16 @@ declare -A M=(
   [od-flip]='s/idle lor bit Tp.m_od c.od lor/idle lor bit Tp.m_od (not c.od) lor/'
   [idle-high]='s/| High -> bit Tp.m_idle_drv true lor bit Tp.m_idle_lvl true |/| High -> bit Tp.m_idle_drv true |/'
   [ltu-cc]='s/| Ltu -> C | Geu -> NC/| Ltu -> NC | Geu -> C/'
+  [drv-flip]='s/with `Low -> 0 | `High -> 1 | _ -> if rel_high/with `Low -> 1 | `High -> 0 | _ -> if rel_high/'
   [in-late]='s/| `R d -> emit e (B.In { r = d; p = k; n = N n; al }); narrow/| `R d -> for _ = 1 to 150 do emit e B.Nop done; emit e (B.In { r = d; p = k; n = N n; al }); narrow/ ;; compile/core/core_time.ml:s/if lag > hi then raise/if false \&\& lag > hi then raise/'
 )
-names=${*:-narrow-drop in-align last-flag out-count od-flip idle-high ltu-cc in-late}
+# the boards a mutant is run on (default MUT_BOARDS, uart)
+declare -A MB=([drv-flip]=qspi)
+names=${*:-narrow-drop in-align last-flag out-count od-flip idle-high ltu-cc in-late drv-flip}
 mkdir -p "$OUT"
 for n in $names; do
   d="$OUT/$n"; mkdir -p "$d"
+  B=${MB[$n]:-$BOARDS}
   files=(); bad=0
   spec=${M[$n]}
   while [ -n "$spec" ]; do
@@ -38,7 +42,7 @@ for n in $names; do
   [ $bad = 1 ] && { restore; continue; }
   dune build -j 2 compile/core/bin/corec.exe verif/cert/cc.exe 2> "$d/build.txt" || { echo "$n: build failed"; restore; continue; }
   restore
-  if ! ./_build/default/compile/core/bin/corec.exe -cert "$d" $BOARDS > "$d/corec.txt" 2>&1 || ! ls "$d"/*.ccert > /dev/null 2>&1; then echo "$n: KILLED (compiler refuses)"; continue; fi
+  if ! ./_build/default/compile/core/bin/corec.exe -cert "$d" $B > "$d/corec.txt" 2>&1 || ! ls "$d"/*.ccert > /dev/null 2>&1; then echo "$n: KILLED (compiler refuses)"; continue; fi
   ${MUT_TIMEOUT:+timeout $MUT_TIMEOUT} ./_build/default/verif/cert/cc.exe "$d"/*.ccert > "$d/cc.txt" 2>&1
   if grep -q REFUTED "$d/cc.txt"; then echo "$n: KILLED"; grep REFUTED "$d/cc.txt" | cut -c1-200 | head -3; else echo "$n: SURVIVED"; cat "$d/cc.txt"; fi
 done

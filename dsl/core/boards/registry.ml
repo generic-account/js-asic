@@ -31,7 +31,7 @@ let all =
     ("manch_skipper", { make = Coded.m_skipper; min_period = []; assume = [] });
     ("nrzi_sender", { make = Coded.nrzi_sender; min_period = []; assume = [] });
     ("nrzi_receiver", { make = Coded.nrzi_receiver; min_period = []; assume = [] });
-    ("flash_reader", { make = Qspi.flash_reader; min_period = []; assume = [] });
+    ("flash_reader", { make = Qspi.flash_reader; min_period = []; assume = [ ("dummy", 1, 16) (* the dummy clocks are one word: Word n is 1..16 *) ] });
     ("sd_host", { make = Sd.sd_host; min_period = []; assume = [] });
     ("encoder_master", { make = Biss.encoder_master; min_period = []; assume = [] });
     ("audio_rx", { make = I2s.rx; min_period = [ ("sck", 20) ]; assume = [] });
