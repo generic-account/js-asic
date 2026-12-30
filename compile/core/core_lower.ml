@@ -480,6 +480,7 @@ let config e (pn : pin) (c : coder) =
   if c.lanes <> [] && c.until <> None then unsup "lanes with until on %s: tport's lanes are not with until" pn.p_name;
   let cm, cx = code_regs e pn c in
   (* until (tport x9): the port's until net is the cond's entry *)
+  (match c.until with Some u when not (Core.net_ok u) -> unsup "until on %s: cond %d is not Plain (Core.net_ok: the chip's net is the entry's LUT output)" pn.p_name u.k | _ -> ());
   let cx = match c.until with Some u -> (Tp.x_until, 1 lor ((net_entry e (cond_entry e u) land 3) lsl 1)) :: cx | None -> cx in
   (* a coded line's Released idle is High (the pull-up, core.ml): idle_lvl
      1 undriven, the coder's fresh level (Core_interp's rule too) *)
