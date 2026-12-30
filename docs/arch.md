@@ -22,9 +22,9 @@ interpreter), compile/core (compiler), hw/coder + tport (coder bank).
   only freedom, one definition for interpreter, validator, comparator).
 - **It runs.** Core boards for uart, spi target, i2c, usb_ls, Manchester
   and NRZI compile (compile/core) to images the existing chip loads, and
-  pass end to end on the RTL where today's do, and more: i2c's target
-  side passes (today FAIL, >8 slots; the core needs 2), usb_ls fits (920
-  words vs 1167), NRZI rx needs 1 slot (today 8), Manchester and NRZI run
+  pass end to end on the RTL where today's do, and more: i2c, i2c_register_arbitration
+  and arb_rw pass on every side (today FAIL, >8 slots; the core needs 2,
+  with F11 as library composition), usb_ls fits the program (913 words vs 1167), NRZI rx needs 1 slot (today 8), Manchester and NRZI run
   through the **coder bank on package R5**. Words are within ±20% of
   today's on the small boards. Port_spec equals the tport RTL on random
   streams (200 x 3000 cycles), with the coder too.
@@ -272,12 +272,12 @@ compile/core's (E2E_CORE=1); "today" is jsc's.
 
 | bench | core stmts | core words / slots | today words / slots | C, core image, old ref | C, core ref | today at C |
 |---|---|---|---|---|---|---|
-| uart tx / rx (uart, uart_duplex, uart_after_framing, stop_bit) | 8 / 15 | 19 / 1, 25 / 1 | 17 / 1, 28 / 1 | PASS | rx PASS; tx: start @FIX_UART@ | PASS |
+| uart tx / rx (uart, uart_duplex, uart_after_framing, stop_bit) | 8 / 15 | 19 / 1, 25 / 1 | 17 / 1, 28 / 1 | PASS | PASS (load-time Config, r5-fix) | PASS |
 | spi target (spi_write, spi_read, spi_pair, tt_spi) | 30 | 54 / 1 | 40 / 1 | PASS (spi_pair: C overrun, as today) | PASS | PASS |
-| i2c node (i2c, i2c_register_arbitration, arb_rw, i2c_pair) | 168 | 324 / 2 | 325 / >8 | target side PASS (today FAIL); controller side: @FIX_I2C@ | target PASS | FAIL |
-| usb_ls device | 441 | ~920 / >8 | 1167 / >8 (SKIP: words) | @FIX_USB@ | | SKIP |
-| Manchester tx / rx (coder bank, R5) | | 8 / 1, 10 / 1 | 7 / 1, 11 / 2 | PASS / PASS at R5 | rx PASS, tx start window | PASS at C; SKIP at R5 (no manch) |
-| NRZI tx / rx (coder bank, R5) | | 10 / 1, 11 / 1 | 35 / 1, 38 / 8 | PASS / PASS at R5 | rx PASS, tx start window | tx PASS, rx SKIP (8 > 7 entries) |
+| i2c node (i2c, i2c_register_arbitration, arb_rw, i2c_pair) | 168 | 448 / 2 | 325 / >8 | i2c, i2c_register_arbitration, arb_rw PASS (all sides; today FAIL); i2c_pair FAIL as today (two nodes on one pin pair) | PASS (same) | FAIL |
+| usb_ls device | 441 | 913 / >8 | 972-1167 / >8 | SKIP at C (8 slot entries > 7: the software NRZI / destuffing loop); default: SETUP, data, ACK timing match, then D- fresh level on the old code table path | | SKIP |
+| Manchester tx / rx (coder bank, R5) | | 8 / 1, 10 / 1 | 7 / 1, 11 / 2 | PASS / PASS at R5 | PASS / PASS | PASS at C; SKIP at R5 (no manch) |
+| NRZI tx / rx (coder bank, R5) | | 10 / 1, 11 / 1 | 35 / 1, 38 / 8 | PASS / PASS at R5 | PASS / PASS | tx PASS, rx SKIP (8 > 7 entries) |
 
 Other measurements:
 - Port_spec vs the tport RTL (Cyclesim, every output each cycle, random
@@ -291,6 +291,11 @@ Other measurements:
 - Area: R5 (C + coder on 6 ports, manch / code off) **353.2k** vs C
   331.7k (+21.4k: ports +3.25-3.37k each, bank + glue 1.5k); path 9.90
   ns (bank latch to port), ports 6.6 ns.
+- i2c's controller by the F11 decision (SCL on its own port, SDA `Clock_in`
+  on SCL's net with the hold, a stretching target as a Wait on SCL, our
+  falls and START At-timed from SCL's rise): PASS at C and default with
+  both references. Cost: SCL's pin takes a port (it was a clock-out pin),
+  4 cond entries.
 - Core interpreter vs the old interpreter (dual bench, same stimulus):
   uart, spi_write, spi_read, stop_bit, tt_demo traces PASS; the benches'
   own timing checks differ by design (1 cycle pin latency, zero-time
@@ -300,8 +305,7 @@ First causes found on the way (each fixed or ruled in core.ml):
 hunt pattern order (wire order; the compiler reverses), CRC form (the
 barrel op's), the coder's fresh level (the line's idle), a register
 allocation bug (Sethi-Ullman on page vars), On acts at once (fuzz.md F4).
-Open: the start window vs the image's pre-run (W8: cycle 0 is the cycle
-the first item is written, so its pad is at 3), the hunt prefill on a
+Open: the hunt prefill on a
 dout line (W3: prefill with the idle cell), lend (`until` on a cond) in
 the RTL (W3), raw words from OUT (Bisa bump, W3).
 
@@ -320,7 +324,7 @@ interpreter and compiler stay until W10.
 | W5 | **compiler on the core** (compile/core) | W1 | L | lowering 1:1 + register allocation + schedule check (Barrel_model.issue) + image (Barrel_image kept), shared subroutines, the window obligations as certificate lines | barrel_lower.ml (8.9k lines), barrel_time, barrel_outline, Proto's Barrel checker, barrel_model.ml (3.1k) |
 | W6 | **validator on the core** (verif/cert) | W5, W2 | L | the IR side is Core_interp's thread rules symbolically, ports and conds are the port contract / Cond_spec over Smt_comb; obligations are Window membership; times as stamp + constants (no max chains: cv's 10-75 s became ~20 min with them); Push / Pop block both sides with pkg.ml's FIFO depth, host times adversarial; op facts and Barrel_model's pipe figures from Bisa_step / issue_rule only | certify.md's per-construct cases, its port model |
 | W7a-e | **library + boards per family** (dsl/core/lib + boards) | W1, W5 | M each, parallel | (a) async serial: uart, lin, dmx512, modbus, midi, sbus, sdi12; (b) clocked: spi, qspi, jtag, swd, mdio, sd, i2s, biss / ssi; (c) open drain: i2c, smbus, onewire, cec, dali, ps2; (d) coded: manchester, eth10, usb_ls / fs, can / can_fd, hdlc, dshot / ws2812 / nec / sirc; (e) timed / misc: timers, copies, pulses (sent, wiegand, ir), tt demo. Each board passes its bench on Core_interp and the RTL | the family's Proto constructs (section 2 list) as their last user goes |
-| W8 | **e2e + harness** | W1 | M | reference = Core_interp; cycle 0 = the cycle the first item is written (its pad at 3, Window.start); the stretch comparison (Window.interval) for Clock_out pins; a host driver library (byte packing, owner c); the per-test caps | Trace's interval tolerances as semantics |
+| W8 | **e2e + harness** | W1 | M | reference = Core_interp; the stretch comparison (Window.interval) for Clock_out pins; a host driver library (byte packing, owner c); the per-test caps | Trace's interval tolerances as semantics |
 | W9 | **held-out sets 1-4** on the core (acceptance) | W7 | M | heldout-*.md rerun: expressible / fits / e2e per protocol | - |
 | W10 | **retirement** | all boards pass | S | delete dsl/src (proto, ir, ir_eval, cond_net, barrel_model, limits, trace's old parts), dsl/interp, compile/barrel_lower etc., the docs' old sections (proto.mli, lang-ext studies stay as history) | ~25k lines |
 
