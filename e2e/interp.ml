@@ -178,8 +178,7 @@ let image (prog : Ir.program) =
               if bank <> [] then Printf.printf "  core bank (%s): %d rows of %d\n" prog.prog_name rows (List.length bank);
               (List.map fst l, bank)
           in
-          let b = Jscompile.Barrel_image.of_program ~board:prog.prog_name prog insts in
-          let b = if bank = [] then b else { b with image = { b.image with bank } } in
+          let b = Jscompile.Barrel_image.of_program ~bank ~board:prog.prog_name prog insts in
           (* E2E_DETAILS: the compiler's per-instance report (jsc -v) *)
           if Sys.getenv_opt "E2E_DETAILS" <> None then List.iter (fun i -> Jscompile.Barrel.details i; Jscompile.Barrel.listing i) insts;
           (match Sys.getenv_opt "E2E_IMAGES" with

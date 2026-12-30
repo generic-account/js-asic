@@ -44,12 +44,12 @@ type compiled = { inst : Jscompile.Barrel.inst; prog : Core_lower.program option
 let bank (prs : (Ir.instance * Co.process) list) =
   Core_lower.bank (List.concat_map (fun ((ii : Ir.instance), pr) -> List.map (fun (p, c) -> (ii.i_name ^ "." ^ p, c)) (Core_lower.codes pr)) prs)
 
-let compile ?min_period ?packed ~board (ii : Ir.instance) (pr : Co.process) =
+let compile ?min_period ?packed ?share ~board (ii : Ir.instance) (pr : Co.process) =
   let base = { Jscompile.Barrel.board; name = ii.i_name; process = ii.process.p_name; lowered = None; error = None; a_words = 0; slots_a = None; alone_a = None; hot_a = None; roundtrip = [] } in
   match missing ii pr with
   | _ :: _ as l -> { inst = { base with error = Some ("core: host names missing: " ^ String.concat ", " l) }; prog = None; slots = None; why = "" }
   | [] -> (
-      match Core_lower.lower ?packed (place ?min_period ii) pr with
+      match Core_lower.lower ?packed ?share (place ?min_period ii) pr with
       | exception Core_lower.Unsupported m -> { inst = { base with error = Some ("core: " ^ m) }; prog = None; slots = None; why = "" }
       | pg ->
           let slots, r = Core_time.slots pg in
@@ -65,7 +65,12 @@ let compile ?min_period ?packed ~board (ii : Ir.instance) (pr : Co.process) =
                 roundtrip = Jscompile.Barrel.roundtrip_a pg.ops };
             prog = Some pg;
             slots;
-            why = (if r.ok then "" else r.why);
+            (* a miss names its pc's block (Core_lower.where) and the limit: the slots *)
+            why =
+              (if r.ok then ""
+               else
+                 let w = match Scanf.sscanf_opt r.why "pc %d:%n" (fun pc _ -> pc) with Some pc -> Printf.sprintf "%s (%s)" r.why (Core_lower.where pg.labels pc) | None -> r.why in
+                 Printf.sprintf "at %d slots (the most): %s" 8 w);
           })
 
 (* a program's instances: those [lookup] gives a core process for
@@ -91,5 +96,32 @@ let compile_program ~lookup ~board (ir : Ir.program) (old : Jscompile.Barrel.ins
                 let c = compile ~min_period ?packed ~board ii pr in
                 (c.inst, Some c)))
       cores old
+  in
+  (* the word budget: past it (the program's words, less [reserve] for the
+     boot and the first starts' copies), the core instances share code
+     (Core_lower.share_code), the largest first, each kept only if its
+     slots stay; CORE_SHARE=1 shares every one *)
+  let reserve = 48 in
+  let words_of l = List.fold_left (fun a ((i : Jscompile.Barrel.inst), _) -> a + i.a_words) 0 l in
+  let force = Sys.getenv_opt "CORE_SHARE" = Some "1" in
+  let insts =
+    if (not force) && words_of insts <= Jscompile.Barrel_image.prog_words - reserve then insts
+    else
+      let order = List.sort (fun (_, (a : Jscompile.Barrel.inst)) (_, b) -> compare b.a_words a.a_words) (List.mapi (fun k (i, _) -> (k, i)) insts) in
+      let rank = function Some k -> k | None -> 9 in
+      List.fold_left
+        (fun cur (k, _) ->
+          if (not force) && words_of cur <= Jscompile.Barrel_image.prog_words - reserve then cur
+          else
+            match (List.nth cur k, List.nth cores k) with
+            | (_, Some (c : compiled)), (ii, Some (pr, min_period)) ->
+                let c' = compile ~min_period ?packed ~share:true ~board ii pr in
+                if Sys.getenv_opt "CORE_SHARE_DEBUG" <> None then
+                  Printf.eprintf "share %s: words %d -> %d, slots %s -> %s%s %s\n" ii.i_name c.inst.a_words c'.inst.a_words
+                    (match c.slots with Some k -> string_of_int k | None -> ">8") (match c'.slots with Some k -> string_of_int k | None -> ">8")
+                    (match c'.inst.error with Some m -> " " ^ m | None -> "") c'.why;
+                if c'.inst.error = None && c'.inst.a_words < c.inst.a_words && rank c'.slots <= rank c.slots then List.mapi (fun j x -> if j = k then (c'.inst, Some c') else x) cur else cur
+            | _ -> cur)
+        insts order
   in
   (insts, (if List.for_all (( = ) 0) words then [] else words), rows)

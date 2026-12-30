@@ -650,6 +650,25 @@ let effects ?(crc_wide = fun (_ : int) -> false) (o : op) =
   | Dbnz { ra; _ } -> { none with r = [ ra ]; w = [ ra ] }
   | Wait _ -> none
 
+(* An op's facts for the issue rule (hw/pkg/issue_rule.ml): the registers
+   from [effects] (the RTL's Hz takes the same from its decode: Bdecode's
+   rd_a / rd_b), the rest by class as barrel.ml's Hz has them. The one
+   definition both compilers' schedule checks read. *)
+let issue_facts (op : op) : Chip_pkg.Issue_rule.Int.facts =
+  let e = effects op in
+  let m l = List.fold_left (fun a r -> a lor (1 lsl r)) 0 l in
+  let p = { Chip_pkg.Issue_rule.Track.plain with reads = m e.r; writes = m e.w } in
+  let port = { p with port_op = true; port_user = true } in
+  let ctl = { p with control = true } in
+  match op with
+  | Crc _ | Ld _ | Ldx _ -> { p with late = true }
+  | Pop _ -> { port with late = true }
+  | Push _ | Out _ | At _ | In _ | Cin _ | Drv _ | Pcfg _ | Pstat _ | Pabort _ | Inc _ -> port
+  | Rdp _ | Evt _ -> { p with port_user = true }
+  | Sett _ | Addt _ | B _ | Bi _ | Dbnz _ | Jmp _ | Call _ | Ret | Done | Fail _ | On _ | Off _ -> ctl
+  | Wait _ -> { ctl with port_user = true }
+  | Nop | Alu _ | Ldi _ | St _ | Stx _ | Time _ -> p
+
 (* ---------------- Printing ---------------- *)
 
 let alu_name f =

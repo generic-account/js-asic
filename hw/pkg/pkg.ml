@@ -68,6 +68,17 @@ let pins = 20
    the RTL by tport_props through hw/src/port_spec.ml; the compiler's
    and checker's timing, dsl/src/barrel_model.ml, read it here) *)
 let port_accept = 2
+
+(* a thread's op reaches its port this many cycles after it issues (the
+   barrel's F to W), and an IN sees a read bit this long after the bit's
+   read (the port's result register and the IN's X); the schedule checks'
+   figures (compile/core/core_time.ml, dsl/src/barrel_model.ml) *)
+let port_pipe = 4
+let port_sync = 3
+
+(* the thread timer: T at most this far ahead of the ADDT that sets it (T
+   reached is a 16-bit compare: under 2^15, less a margin) *)
+let timer_max = 32768 - 64
 let drive_pins = 15 (* uio[0..7] = 0..7, uo[0..6] = 8..14 *)
 
 let fixed_cls p = if p = 0 then Lead else if p < 8 then Uio else if p < 15 then Uo else Ui
