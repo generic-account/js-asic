@@ -31,6 +31,7 @@ type t = {
   ctrace : Trace.t;
   crec : Trace.pins;
   mutable note : string;
+  opops : (string * string * int) Queue.t; (* pops the old side owes: instance, FIFO, its last cycle *)
 }
 
 let chips : t list ref = ref []
@@ -39,18 +40,18 @@ let jitter_of_string = R.jitter_of_string
 let pins = R.pins
 let index = R.index
 let resolve = R.resolve
+let closed = R.closed
+let peer = R.peer
+let twin = R.twin
 
-let lookup (ii : Ir.instance) =
-  match Jscore_boards.Registry.find ii.process.p_name with
-  | Some r -> let p = r.make () in if Jscore_compile.Core_barrel.matches ii p then Some p else None
-  | None -> None
+let lookup (ii : Ir.instance) = Option.map fst (Jscore_boards.Registry.lookup ii)
 
 let create ?jitter prog =
   let old = R.create ?jitter prog in
   let core, note = if C.covers ~lookup prog then ((try Some (C.create ~lookup prog) with C.Unsupported m -> prerr_endline ("core unsupported: " ^ m); None), "") else (None, "no core version") in
   let note = if core = None && note = "" then "core: unsupported" else note in
   let otrace = Trace.create () and ctrace = Trace.create () in
-  let t = { core; old; prog; test = !current_test; otrace; orec = Trace.pins otrace; ctrace; crec = Trace.pins ctrace; note } in
+  let t = { core; old; prog; test = !current_test; otrace; orec = Trace.pins otrace; ctrace; crec = Trace.pins ctrace; note; opops = Queue.create () } in
   chips := t :: !chips;
   t
 
@@ -62,7 +63,23 @@ let cycle t = match t.core with Some c -> C.cycle c | None -> R.cycle t.old
 let outputs t = match t.core with Some c -> C.outputs c | None -> R.outputs t.old
 let samp r n o = Trace.sample r n (Array.map (fun (o : out) -> (o.enable && o.value, o.enable)) o)
 
+(* a pop the core made is the old side's next value within [pop_slack]
+   cycles (its timing differs by design: e2e's rule, e2e/interp.ml) *)
+let pop_slack = 64
+
+let opops_run t =
+  let rec go () =
+    match Queue.peek_opt t.opops with
+    | None -> ()
+    | Some (i, n, last) -> (
+        match (try R.pop t.old i n with _ -> None) with
+        | Some x -> ignore (Queue.take t.opops); host t.otrace (R.cycle t.old) "pop" i n (hex x); go ()
+        | None -> if R.cycle t.old >= last then (ignore (Queue.take t.opops); go ()))
+  in
+  go ()
+
 let step t levels =
+  opops_run t;
   let n = R.cycle t.old in
   samp t.orec n (R.outputs t.old);
   let o = R.step t.old levels in
@@ -100,7 +117,9 @@ let pop t i n =
   | Some c ->
       let v = C.pop c i n in
       (match v with Some x -> host t.ctrace (R.cycle t.old) "pop" i n (hex x) | None -> ());
-      (match (try R.pop t.old i n with _ -> None) with Some x -> host t.otrace (R.cycle t.old) "pop" i n (hex x) | None -> ());
+      (match v with
+      | Some _ -> Queue.add (i, n, R.cycle t.old + pop_slack) t.opops; opops_run t
+      | None -> if Queue.is_empty t.opops then (match (try R.pop t.old i n with _ -> None) with Some x -> host t.otrace (R.cycle t.old) "pop" i n (hex x) | None -> ()));
       v
 
 let level t i n = match t.core with Some c -> C.level c i n | None -> R.level t.old i n

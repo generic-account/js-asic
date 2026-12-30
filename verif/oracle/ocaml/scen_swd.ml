@@ -13,12 +13,14 @@ let swd st =
   let p = Proto.ir Boards.probe_and_can in
   let bn = bench [ p ] [ ("swclk", [ (0, Proto.uo 0) ]); ("swdio", [ (0, Proto.uio 0) ]) ] in
   let c = chip bn 0 and h = "swd_host" in
-  let m = E.swd_model [] in
+  (* the model's SWDIO drive: ours (a world whose pin is [out]), gated *)
+  let out = ref None in
+  let m, model = E.swd_target [] { (bench_world bn 0) with pin = (fun _ -> out) } in
   (* the model takes any 1 at a rise as a start bit and does not check a
      request's stop, park and parity bits, so it would answer a line
      reset's ones: it is detached for line_reset, then resynchronised *)
-  let model = E.swd_driver bn m and attached = ref true in
-  drive bn "swdio" (fun c -> if !attached then model c else None);
+  let attached = ref true in
+  drive bn "swdio" (fun _ -> if !attached then (model (); Option.map (fun v -> { I.value = v; enable = true }) !out) else None);
   let n = Scen.int_in st 1 8 in
   for i = 1 to n do
     let kind = Scen.pick st [ "read"; "read"; "write"; "write"; "line_reset" ] in

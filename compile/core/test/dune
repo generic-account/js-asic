@@ -1,0 +1,11 @@
+; The schedule check's and the lowering's regressions (W5b): small core
+; processes, each a hole the old check passed and the RTL missed, or a
+; form the lowering refused.
+(executable
+ (name test_core_time)
+ (libraries jscore jscore_compile js_asic))
+
+(rule
+ (alias runtest)
+ (action
+  (run ./test_core_time.exe)))

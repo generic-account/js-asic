@@ -57,7 +57,7 @@ version; readers reject a version they do not know.
 |---|---|---|---|
 | IR | `dsl/src/ir.ml` | `Ir.version` 3 (2: no engine class; 3: the language extensions, docs/studies/lang-ext.md) | interpreter, checker, both compilers, image builder, trace tolerances |
 | ISA encoding (A; B deleted in round 4, never built) | `hw/src/bisa.ml` | `Bisa.version` 7 (ISA A rev 2 + undefined-opcode fault + the condition unit; SFLG's opcode 45 undefined; 4: an RX OUT with keep reads its register, the hunt pattern: a RAW, no encoding change; 5: AT exact for 5 <= T - w <= 4098, T - w = 4 marked late; 6 (r5 W4): CHK and OUTC removed, opcodes 30 and 38 undefined, OUTC's stash gone; 7 (r5 W3): OUT aux 3 is raw, tport f[12]) | compiler (`compile/barrel_*`), image, ISA interpreter (`compile/barrel_check.ml`), the RTL decoder (`hw/src/bdecode.ml`) |
-| port interface | `hw/src/tport.ml` (spec §1-6) | `Tport.version` 5 (2: late, x8 tick; 3, rev-tport: lanes released under od, an es RX word after any item waits for its edge, no phantom edge after a mode write, AT exact from T - w = 5; a repeating TX word is legal at n = 16 only, no keep / arb; 4: the rsy rule (an edge in the read's own cycle re-times that read: linecode-2 §6), the line coder (feature coder: x15, the bank input, raw words f[12]; §7), package R5; 5 (r5 W3): F8 (a result register: txr = not full), x9 until (a repeating RX word ends at its net's rise, F17's gated-segment rule), Follow segments (seg + mon: net 3), the until count marker, hunt prefill with the idle cell, the bank's row flags an input (computed once in bchip); Manchester mode, the code table (x2..x5), stuff / psel / hs1, x15's car and vend deleted) | barrel.ml's W stage, bchip, the compiler's port model |
+| port interface | `hw/src/tport.ml` (spec §1-6) | `Tport.version` 5 (2: late, x8 tick; 3, rev-tport: lanes released under od, an es RX word after any item waits for its edge, no phantom edge after a mode write, AT exact from T - w = 5; a repeating TX word is legal at n = 16 only, no keep / arb; 4: the rsy rule (an edge in the read's own cycle re-times that read: linecode-2 §6), the line coder (feature coder: x15, the bank input, raw words f[12]; §7), package R5; 5 (r5 W3): F8 (a result register: txr = not full), x9 until (a repeating RX word ends at its net's rise, F17's gated-segment rule), Follow segments (seg + mon: net 3), the until count marker, hunt prefill with the idle cell, the bank's row flags an input (computed once in bchip); Manchester mode, the code table (x2..x5), stuff / psel / hs1, x15's car and vend deleted; R5 by hw/pkg_area.sh: 345.2k µm², path 9.21 ns, vs 336.8k / 9.41 ns at tport 4) | barrel.ml's W stage, bchip, the compiler's port model |
 | condition unit | `hw/src/cond.ml` | `Cond.version` 3 (the counters' tick select, restarted prescaler) | bchip, the compiler's cond net (`dsl/src/cond_net.ml`), TV |
 | program image + host protocol | `hw/src/bhost.ml` | `Bhost.version` 12 (shared clocks, first start, cond records, cond tick select, go clears the cond counts, the boot leaves thread 0 idle; 8 merges round 4's two 7s: every entry's ready cycle is counted at C's rule, the RTL's only issue policy, and the chip packages' `pkg` and `pinmux` records and the 1P host's `host_gap`, in the non-default packages; 9: the chip ID, a read-only register at 0x32E0 (bchip): the package's number and the Bhost, Bisa, Tport and Cond versions; the image records it (`id`) and the host checks it before the load); 10: the coder bank (`bank` records, bchip 0x3300 + 2r); 11 (r5 W4): rings of 2^k words at a multiple of their size, the load writes k (bchan +2), channel numbers below the package's count; 12 (r5 W3): the chip is package R5, tport 5's port registers (x9, x15; the coder pin need) | image builder (writer), e2e (reader, host), a board host driver |
 | chip package | `hw/pkg/pkg.ml` (`CHIP_PKG`) | packages `default`, `A`, `A8`, `B`, `B8`, `C`, `R5` (the chip: test/tt.txt; docs/arch.md) (docs/studies/packages.md): threads, ports, any-pin mux, port classes, ~on entries, cond stamps / filters, 1P data SRAM, channels (8; `C` and `R5`: 6) | the RTL (barrel, bchip, bhost, data1p), the checker (`Proto.Barrel`), the compiler and image builder, the props, e2e, `make rev`, `make pnr PKG=`, `make formal-pkg PKG=` |
@@ -164,7 +164,19 @@ two sides: the interpreter itself, and one RTL chip per bench chip
 
 - The interpreter answers every call and drives the bench. The RTL
   therefore sees the bench interpreter's world (open loop), and the
-  peers on other pins are that interpreter's.
+  peers on other pins are that interpreter's, except a closed-loop peer
+  (r5-w8b): the other side of a clock the chip drives (the flash, SD
+  card, MDIO PHY, JTAG TAP, SSI/BiSS encoder, SWD target models:
+  `Harness.peer`; the SPI target chips of spi_write/read, spi_mode1,
+  tt_spi: `Harness.twin`, their program on the old interpreter, the
+  bench's calls on that chip made there too). Such a peer has a copy per
+  side: the bench's, the RTL's (its pins from go on, `Rtl.inputs` with
+  the chip's drive in the cycle) and the closed-loop reference's, each
+  on a world of the chip's closed nets (nets only the chip and its twins
+  are on), so each side meets a peer that answers the clock it drives,
+  pauses and latency included. A test's changes to a model go to every
+  copy (`Harness.each`). Clocks the bench drives (i2s_slave's codec,
+  spi_pair, hdlc) stay open loop.
 - The reference is closed-loop (r4-e2e-start): a second interpreter per
   RTL chip, stepped with the RTL cycle for cycle from its cycle 0 on the
   levels the RTL gets, and given each host call (start, stop, write,
@@ -187,7 +199,7 @@ two sides: the interpreter itself, and one RTL chip per bench chip
   it). Where the bench's interpreter and the closed-loop reference
   differ in host values, the line says "open-loop ref differs": the
   bench's stimulus was timed for the open-loop interpreter, not for the
-  RTL (mdio's PHY answers the bench interpreter's MDC). The comparator's
+  RTL. The comparator's
   old rule for this (an interval across any later host start was a gap)
   is gone. At the end both run one pop slack of cycles more, and the
   reference's pins are compared up to the last cycle less it; the RTL's

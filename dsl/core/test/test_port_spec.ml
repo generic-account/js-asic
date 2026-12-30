@@ -48,12 +48,12 @@ struct
   let circuit = lazy (Sim.create T.create)
 
   (* DBG: the port's internals (Tport's m) beside its outputs *)
-  let dbg_names = [ "cx_s"; "cx_pl"; "erd"; "hunt"; "lastrd"; "left"; "k_keep"; "k_tx"; "k_raw"; "cx_dn"; "ph"; "full"; "cv" ]
+  let dbg_names = [ "cx_s"; "cx_pl"; "erd"; "hunt"; "lastrd"; "left"; "k_keep"; "k_tx"; "k_raw"; "cx_dn"; "ph"; "full"; "cv"; "sr"; "k_n"; "lend"; "rx"; "mode" ]
   let dbg_create () =
     let module Sg = Hardcaml.Signal in
     let i = T.I.map T.I.port_names_and_widths ~f:(fun (n, w) -> Sg.input n w) in
     let o, m = T.build i in
-    let dbg = [ m.cx_s; m.cx_pl; m.erd; m.hunt; m.lastrd; m.left; m.k_keep; m.k_tx; m.k_raw; m.cx_dn; m.ph; m.full; m.cv ] in
+    let dbg = [ m.cx_s; m.cx_pl; m.erd; m.hunt; m.lastrd; m.left; m.k_keep; m.k_tx; m.k_raw; m.cx_dn; m.ph; m.full; m.cv; m.sr; m.k_n; m.lend; m.rx; m.mode ] in
     let outs = T.O.to_list (T.O.map2 T.O.port_names o ~f:Sg.output) @ List.map2 (fun n s -> Sg.output ("dbg_" ^ n) s) dbg_names dbg in
     let sim = Hardcaml.Cyclesim.create (Hardcaml.Circuit.create_exn ~name:"tport_dbg" outs) in
     let i = T.I.map T.I.port_names_and_widths ~f:(fun (n, w) -> try Hardcaml.Cyclesim.in_port sim n with _ -> ref (B.zero w)) in

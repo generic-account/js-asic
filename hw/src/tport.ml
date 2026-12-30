@@ -221,7 +221,9 @@
      item queued behind it does not end it (the gated rule, F17): the port
      goes idle at that read (pin to idle, as STOP, without under) and the
      queued item starts as one written to the idle port in that cycle
-     (its E_change 2 later).
+     (its E_change 2 later). Its repeats keep its own n (the buffer then
+     holds the queued item's; other repeats take the last accepted
+     item's n, as a repeat after a loss).
    - follow (f[9] on a segment): while the segment is current the pin's
      level is net 3's (a cycle later), and it holds its last value after.
 
@@ -930,9 +932,9 @@ struct
     let rearm = lastrd &: es_m &: ~:tx' &: mux2 take_buf (~:b_tx &: ~:b_seg) rep' in
     let tail = lastrd &: ~:take_buf &: ~:rep' in
     (* receive deposit, stamps; an until end deposits the bits so far
-       (some were taken: the register's 1 has moved down) *)
+       when some were taken (left < n, or the coder's dn) *)
     let stamp_ev = st_m &: ed in
-    let ldep = lend &: (sel_bottom sr (d - 1) <>:. 0) in
+    let ldep = lend &: ((left <>: k_n) |: cx_dn) in
     let deposit = (lastrd &: keep') |: stamp_ev |: ldep in
     let over_now = deposit &: res &: ~:(i.rd) in
     let dep_ok = deposit &: ~:over_now in
@@ -960,7 +962,10 @@ struct
     let mk_take = un &: ~:b_tx &: ~:b_seg &: ~:hs_on in
     let mk = un &: ((word_start &: ~:k_tx &: hs_on &: ~:hunt_start) |: hunt_found |: (rpt &: ~:tx')) in
     let mk_take, mk = if has_until p then (mk_take, mk) else (gnd, gnd) in
-    sr <== gr ~en:(take_buf |: bit_in |: mk) (mux2 take_buf (mux2 mk_take marker buf) (mux2 mk marker sr_sh));
+    (* a repeating coded TX word has turned once when its bits are all
+       taken: a constant cell's take after that does not turn it again *)
+    let sr_in = bit_in &: ~:(rot &: cx_dn) in
+    sr <== gr ~en:(take_buf |: sr_in |: mk) (mux2 take_buf (mux2 mk_take marker buf) (mux2 mk marker sr_sh));
     let kk =
       gr
         ~en:(take_buf |: erd)
