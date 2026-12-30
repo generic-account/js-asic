@@ -245,7 +245,7 @@ let params ?(silicon = false) c =
       | "ck" -> { f with ck = on } | "mon" -> { f with mon = on } | "rsy" -> { f with rsy = on }
       | "es" -> { f with es = on } | "stamp" -> { f with stamp = on } | "lanes" -> { f with lanes = on }
       | "co" -> { f with co = on } | "rnet" -> { f with rnet = on }
-      | "hs" -> { f with hs = on } | "coder" -> { f with coder = on }
+      | "hs" -> { f with hs = on } | "coder" -> { f with coder = on } | "odr" -> { f with odr = on }
       | x -> invalid_arg ("Bchip.params: feature " ^ x))
   in
   { Tport.default with feat; nets; silicon }
@@ -276,6 +276,7 @@ let pin_feat q =
     ; rnet = any (fun f -> f.rnet)
     ; hs = any (fun f -> f.hs)
     ; coder = any (fun f -> f.coder)
+    ; odr = any (fun f -> f.odr)
     ; tick = List.fold fs ~init:0 ~f:(fun m f -> max m f.tick)
     })
 ;;

@@ -196,7 +196,12 @@
      the read moves to a after the edge, in the change phase the change
      happens now. An edge in the read's own cycle re-times that read too
      (version 4: linecode-2.md section 6).
-   - Pins: pin_o = lvl & ~od, pin_oe = drv & ~(od & lvl).
+   - Pins: pin_o = lvl & ~od, pin_oe = drv & ~(od & lvl). With feature
+     odr (package token: C and R5) pin_oe is a flop loaded with that value
+     of the next state: the same value in every cycle, without the static
+     hazard of a gate of drv and lvl, which change in one edge (a released
+     low segment, then a TX 1: a sub-ns pull-low on an open-drain line;
+     rev-chip #6).
    - Clock out (co, x1; plain timer): ck = cpol while no word's bit is
      current. In a word's bit: cpha 0: cpol from E_change to E_read, ~cpol
      from E_read to the next E_change; cpha 1: the opposite. ck_o = ck &
@@ -350,6 +355,10 @@ type features =
   ; rnet : bool (* reads from net[rsel] *)
   ; hs : bool (* hunt of an RX word's start pattern *)
   ; coder : bool (* the line coder (section 7): x15, a row mux from the chip's bank *)
+  ; odr : bool
+    (* with od: pin_oe is a flop loaded with drv & ~(od & lvl) of the next
+       state: the same value in every cycle as the gate, without its static
+       hazard when drv and lvl change in one edge (package token, C / R5) *)
   ; tick : int
     (* the tick select (x8): 0 none; t > 0: the timer counts every cycle,
        every 2^(t/2)-th or every 2^t-th (chip: 8, /16 and /256) *)
@@ -364,8 +373,11 @@ type params =
   ; rows : int (* R, the coder bank's rows (the chip's; every class the same: I.bank) *)
   }
 
-let version = 5
-(* 5 (r5 W3): the result register apart from the item buffer on every
+let version = 6
+(* 6 (r5 W3c): odr (feature, package token of C and R5): an open-drain
+   pin's oe is a flop of the next state's drv & ~(od & lvl), the same
+   value each cycle as version 5's gate, no static hazard (rev-chip #6).
+   5 (r5 W3): the result register apart from the item buffer on every
    port (F8: txr = the queue has room); until (x9: lend on a net, the
    gated-segment rule F17); a segment with f[9] (mon) follows net 3
    (F15); the hunt's prefill is the idle cell; the bank's per-row flags
@@ -393,6 +405,7 @@ let all =
   ; rnet = true
   ; hs = false
   ; coder = false
+  ; odr = false
   ; tick = 8
   }
 ;;
@@ -497,6 +510,7 @@ let check p =
   if p.feat.lanes && not p.feat.drive then raise_s [%message "Tport: lanes needs drive"];
   if p.feat.co && not p.feat.drive then raise_s [%message "Tport: co needs drive"];
   if p.feat.rnet && p.nets = 0 then raise_s [%message "Tport: rnet needs nets"];
+  if p.feat.odr && not p.feat.od then raise_s [%message "Tport: odr needs od"];
   if p.rows < 2 || p.rows > 16 then raise_s [%message "Tport: rows 2..16"]
 ;;
 
@@ -1046,22 +1060,36 @@ struct
     in
     let idle_now = stop_like |: (idle_end &: ~:sg) in
     let fnet = if has_follow p then net_at (of_int ~width:2 follow_net) else gnd in
-    lvl
-    <== r
-          (priority_select_with_default
-             ~default:(mux2 sfol (rep4 fnet) lvl)
-             [ { With_valid.valid = idle_now |: es_park; value = rep4 idle_lvl }
-             ; { valid = seg_start; value = rep4 (mux2 k_fol fnet k_keep) }
-             ; { valid = wbit; value = lvl_word }
-             ]);
-    drv
-    <== r
-          (priority_select_with_default
-             ~default:drv
-             [ { With_valid.valid = idle_now; value = idle_drv }
-             ; { valid = es_park; value = gnd }
-             ; { valid = seg_start |: wbit; value = k_tx }
-             ]);
+    let lvl_d =
+      priority_select_with_default
+        ~default:(mux2 sfol (rep4 fnet) lvl)
+        [ { With_valid.valid = idle_now |: es_park; value = rep4 idle_lvl }
+        ; { valid = seg_start; value = rep4 (mux2 k_fol fnet k_keep) }
+        ; { valid = wbit; value = lvl_word }
+        ]
+    in
+    lvl <== r lvl_d;
+    let drv_d =
+      priority_select_with_default
+        ~default:drv
+        [ { With_valid.valid = idle_now; value = idle_drv }
+        ; { valid = es_park; value = gnd }
+        ; { valid = seg_start |: wbit; value = k_tx }
+        ]
+    in
+    drv <== r drv_d;
+    (* the open-drain enable: drv & ~(od & lvl); with odr a flop of that
+       value of the next state (od as a mode write leaves it: its latch
+       loads wd_q the cycle after, the value the flop's next cycle sees) *)
+    let pin_oe =
+      if ft.od && ft.odr
+      then (
+        let od_d = mux2 (cfgw r_mode) (bit i.wd m_od) od_m in
+        r (drv_d &: ~:(od_d &: lsb lvl_d)))
+      else if ft.od
+      then drv &: ~:(od_m &: lv0)
+      else drv
+    in
     (* the clock out: cpol while no word bit is current; in a bit, cpha for
        [E_change, E_read), ~cpha for [E_read, next E_change) *)
     (if aux_out
@@ -1117,7 +1145,7 @@ struct
     let ck_now = cpol ^: cph in
     let o =
       { O.pin_o = (if ft.od then lv0 &: ~:od_m else lv0)
-      ; pin_oe = (if ft.od then drv &: ~:(od_m &: lv0) else drv)
+      ; pin_oe
       ; lane_o = (if ft.lanes then select lvl 3 1 else zero 3)
       ; lane_oe =
           (if ft.lanes then drv &: ln_m &: (if ft.od then ~:od_m else vdd) else gnd)
