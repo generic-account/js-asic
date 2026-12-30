@@ -26,9 +26,6 @@ open Lib
 
 let bad_write_fcs = 0 and bad_read_fcs = 1 and stuck_high = 2
 
-(* the wait's latency: a level seen this many cycles after the pin's change *)
-let seen = 3
-
 let peci_originator () =
   let pn = pin "peci" in
   proc "peci_originator" [ (pn, `Od) ] (fun () ->
@@ -71,12 +68,12 @@ let peci_originator () =
                     Crc (crc, None, fcs, R b, 8); byte (R b); Set (i, R i +: K 1); Goto "write" ] };
               { name = "wfcs";
                 body =
-                  [ If (R rl ==: K 0, [ client ~last:true () ], [ client () ]); Get (pn, b, 8); Set (b, Op (Xor, R b, K 0xFF)); Set (fcs_w, R b); If (R b <>: R crc >>: 8, [ Abort (`Port pn); End (Some bad_write_fcs) ], []);
+                  [ If (R rl ==: K 0, [ client ~last:true () ], [ client () ]); Get (pn, b, 8); Set (b, Op (Xor, R b, K 0xFF)); Set (fcs_w, R b); If (R b <>: (R crc >>: 8), [ Abort (`Port pn); End (Some bad_write_fcs) ], []);
                     Set (i, K 0); Set (crc, K 0); If (R rl ==: K 0, [ Goto "done" ], []); client () ] };
               (* each read byte's word queued before the last one's Get *)
               { name = "read";
                 body = [ If (R i +: K 1 ==: R rl, [ client ~last:true () ], [ client () ]); Get (pn, b, 8); Set (b, Op (Xor, R b, K 0xFF)); Push (rd, R b); Crc (crc, None, fcs, R b, 8); Set (i, R i +: K 1); If (R i <>: R rl, [ Goto "read" ], []); Get (pn, b, 8); Set (b, Op (Xor, R b, K 0xFF));
-                         If (R b <>: R crc >>: 8, [ Abort (`Port pn); End (Some bad_read_fcs) ], []) ] };
+                         If (R b <>: (R crc >>: 8), [ Abort (`Port pn); End (Some bad_read_fcs) ], []) ] };
               (* >= 2 tBIT idle before the next message *)
               { name = "done"; body = Lib_misc.sent pn `Released @ [ Stamp t; Set (t, R t +: (R tbit_m <<: 1)); Wait ([], Some (At_t t, None)); End None ] };
               { name = "stuck"; body = [ Abort (`Port pn); End (Some stuck_high) ] } ] } ])
