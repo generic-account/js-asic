@@ -52,7 +52,7 @@ module Lay = Jscompile.Barrel_layout
 module C = Jscompile.Barrel_code
 
 (* the schedule check's view of a port's timing *)
-type pinfo = { p : int; p_top : int; (* cycles a bit at top speed *) sample : int; ours_clock : bool; pause : bool; free : bool (* the thread's own clock times it: no obligations *) }
+type pinfo = { p : int; p_top : int; (* cycles a bit at top speed *) sample : int; ours_clock : bool; pause : bool; stretch : int option (* a pause's bound (Window.paused); None: any *); free : bool (* the thread's own clock times it: no obligations *) }
 
 type meta =
   | Mnone
@@ -373,13 +373,13 @@ let tinfo_of e k (pn : pin) (c : coder) =
   (* a coded line's bit: at least the code's fewest cells a bit (a cell is a + b) *)
   let cpb = if c.code = Linecoder.nrz then 1 else match Linecoder.cells_per_bit c.code with lo, _ -> max 1 lo | exception _ -> 1 in
   match c.timing with
-  | Rate { a = K a; b = K b } -> { p = k; p_top = cpb * (a + b); sample = a; ours_clock = false; pause = false; free = false }
+  | Rate { a = K a; b = K b } -> { p = k; p_top = cpb * (a + b); sample = a; ours_clock = false; pause = false; stretch = None; free = false }
   | Rate { a; b } -> (
       (* a run-time rate: the board's shortest bit for the pin (its
          registry hint, as a Clock_in's min_period), else a and b of 8 *)
       match e.pl.min_period pn.p_name with
-      | Some m -> { p = k; p_top = cpb * m; sample = (match a with K n -> n | _ -> m / 2); ours_clock = false; pause = false; free = false }
-      | None -> { p = k; p_top = cpb * (cv a + cv b); sample = cv a; ours_clock = false; pause = false; free = false })
+      | Some m -> { p = k; p_top = cpb * m; sample = (match a with K n -> n | _ -> m / 2); ours_clock = false; pause = false; stretch = None; free = false }
+      | None -> { p = k; p_top = cpb * (cv a + cv b); sample = cv a; ours_clock = false; pause = false; stretch = None; free = false })
   | Clock_in { clock; _ } ->
       let mp = match e.pl.min_period clock.p_name with Some m -> m | None -> 10 in
       ignore pn;
@@ -388,11 +388,11 @@ let tinfo_of e k (pn : pin) (c : coder) =
          later Puts, so an item cannot be late for them nor a result
          overrun: the schedule check keeps no timeline for this port *)
       let ours = List.mem clock.p_id e.driven in
-      { p = k; p_top = mp; sample = mp / 2; ours_clock = ours; pause = ours; free = ours }
-  | Clock_out { a; b; stretch; _ } -> { p = k; p_top = cv a + cv b; sample = cv a; ours_clock = true; pause = stretch <> None; free = false }
+      { p = k; p_top = mp; sample = mp / 2; ours_clock = ours; pause = ours; stretch = None; free = ours }
+  | Clock_out { a; b; stretch; _ } -> { p = k; p_top = cv a + cv b; sample = cv a; ours_clock = true; pause = true; stretch; free = false }
   (* a stamp port has no items: its results are the pin's edges (outside
      time), so the schedule check keeps no timeline for it *)
-  | Edges _ -> { p = k; p_top = 1; sample = 0; ours_clock = false; pause = false; free = true }
+  | Edges _ -> { p = k; p_top = 1; sample = 0; ours_clock = false; pause = false; stretch = None; free = true }
 
 let need_pin e k m x =
   let m0, x0 = Option.value ~default:(0, []) (List.assoc_opt k e.pneeds) in
