@@ -28,7 +28,15 @@ let uio = List.init 8 (fun k -> 16 + k)
 
 exception Full of string
 
-(* place [prs] (registry name, process) in order: the chip pins of each *)
+(* a coder's lane group (Core: a lead pin and 3 lanes): the chip's one
+   group is uio 0 (the lead) and uio 1..3 *)
+let lane_group (pr : Core.process) =
+  let rec stmts l = List.concat_map (fun s -> s :: (match s with Core.If (_, a, b) -> stmts a @ stmts b | _ -> [])) l in
+  List.concat_map (fun (t : Core.transaction) -> List.concat_map (fun (b : Core.block) -> stmts b.body) t.blocks) pr.transactions
+  |> List.find_map (function Core.Config (lead, (c : Core.coder)) when c.lanes <> [] -> Some (lead :: c.lanes) | _ -> None)
+
+(* place [prs] (registry name, process) in order: the chip pins of each
+   (a lane group first, at uio 0..3) *)
 let place (prs : (string * Core.process) list) =
   let used = Hashtbl.create 24 in
   let take bank =
@@ -42,7 +50,13 @@ let place (prs : (string * Core.process) list) =
       let k = 1 + Option.value ~default:0 (Hashtbl.find_opt count pr.pr_name) in
       Hashtbl.replace count pr.pr_name k;
       let name = if k = 1 then pr.pr_name else Printf.sprintf "%s#%d" pr.pr_name k in
-      let at = List.map (fun ((p : Core.pin), dir) -> (p.p_name, take (match dir with `In -> ui | `Out -> uo | `Od | `Io -> uio))) pr.pins in
+      let lanes =
+        match lane_group pr with
+        | Some g when List.for_all (fun i -> not (Hashtbl.mem used i)) [ 16; 17; 18; 19 ] ->
+            List.mapi (fun k (p : Core.pin) -> Hashtbl.replace used (16 + k) (); (p.p_name, 16 + k)) g
+        | _ -> []
+      in
+      let at = List.map (fun ((p : Core.pin), dir) -> (p.p_name, match List.assoc_opt p.p_name lanes with Some i -> i | None -> take (match dir with `In -> ui | `Out -> uo | `Od | `Io -> uio))) pr.pins in
       { name; key; pr; at })
     prs
 

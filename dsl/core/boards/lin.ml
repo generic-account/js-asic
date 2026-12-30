@@ -55,7 +55,7 @@ let node () =
   proc "lin_node" [ (tx, `Out); (rx, `In) ] (fun () ->
       let bit_cycles = param "bit_cycles" 16 and event = param "event" 1 in
       let f0 = param "frames" 16 and f1 = param (Host.name "frames" 1) 16 and f2 = param (Host.name "frames" 2) 16 in
-      let bit_time = var "bit_time" 16 and half = var "half" 16 in
+      let bit_time = result "bit_time" 16 and half = var "half" 16 in
       let tx_data = chan ~to_host:false "tx_data" and schedule = chan ~to_host:false "schedule" in
       let rx_bytes = chan ~depth:64 ~to_host:true "rx_bytes" and status = chan ~to_host:true "status" in
       let pid = var "pid" 8 and count = var "count" 4 and classic = var "classic" 1 and publish = var "publish" 1 and fresh = var "fresh" 1 in

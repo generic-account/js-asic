@@ -457,7 +457,8 @@ let configure cx pt (c : Core.coder) ~ev =
   pt.bank <- bank;
   (match c.until with Some u when not (Core.net_ok u) -> unsupported "%s: until on cond %d, not Plain (Core.net_ok: a net is the entry's LUT output)" cx.name u.k | _ -> ());
   pt.coder <- Some c;
-  (match c.timing with Rate _ | Clock_out _ -> pt.bit <- max pt.bit (a + b) | _ -> ());
+  (* a line's bit; not a segment pin's 1-cycle coder (Lib_clocked.seg_pin: rate 1 1) *)
+  (match c.timing with Rate _ | Clock_out _ when a + b > 2 -> pt.bit <- max pt.bit (a + b) | _ -> ());
   set_st pt @@ { st with mode = bi 16 r.mode; xr = bi 3 r.xr; xc = bi 4 r.xc; xu = bi 3 r.xu; xcd = bi 11 r.xcd; a = (if a = 0 then I.zero 16 else w16 a); b = w16 b;
              cs = I.uresize st.cs pp.sb;
              (* the pin takes the coder's idle level and drive at once (the
@@ -740,7 +741,18 @@ let create ?jitter ?(take_lag = fun (_ : Ir.instance) -> None) ~(lookup : Ir.ins
 let cycle t = t.io.cycle
 
 (* each chip pin's longest configured bit so far (e2e's line tolerance) *)
-let bits t = List.concat_map (fun i -> List.filter_map (fun pt -> if pt.bit > 0 then Some (pt.phys, pt.bit) else None) i.cx.ports) t.insts
+let bits t =
+  List.concat_map
+    (fun i ->
+      List.concat_map
+        (fun pt ->
+          if pt.bit <= 0 then []
+          else
+            (* the line's clock (a Clock_out's) and lanes have its bit too *)
+            let others = match pt.coder with Some c -> (match c.timing with Clock_out { clock; _ } -> [ clock ] | _ -> []) @ c.lanes | None -> [] in
+            (pt.phys, pt.bit) :: List.filter_map (fun (q : Core.pin) -> List.find_map (fun p2 -> if p2.pin.p_id = q.p_id then Some (p2.phys, pt.bit) else None) i.cx.ports) others)
+        i.cx.ports)
+    t.insts
 
 (* ---- the pads ---- *)
 

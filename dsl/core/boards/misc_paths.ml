@@ -36,7 +36,7 @@ let hunter () =
 let until_reader () =
   let rx = pin "rx" and stop = pin "stop" in
   proc "until_reader" [ (rx, `In); (stop, `In) ] (fun () ->
-      let n = var "n" 4 and w = var "w" 9 in
+      let n = result "n" 4 and w = var "w" 9 in
       let got = chan ~to_host:true "got" in
       let st = is_high stop in
       [ { tr_name = "until_read";
