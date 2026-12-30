@@ -38,7 +38,13 @@
    Plain "no edge now" net would end the read at its first read without
    an edge. Nor a marker item queued behind the read to see its end:
    the schedule check does not model the gated rule (a queued item ends
-   a repeating word there). *)
+   a repeating word there).
+
+   The old board is not this one's reference (core ref wins, as hdlc):
+   it sends the bytes as they come, where this copies the frame first,
+   so its jam and backoff fall elsewhere (the bench's trace compare,
+   ethernet_collision uo0 #197), and beside the chip (E2E_REF=old) its
+   host calls are the bytes, the chip's the packed words. *)
 open Jscore
 open Core
 open Lib
