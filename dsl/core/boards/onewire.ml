@@ -113,9 +113,13 @@ let master () =
         @ [ Put (dq, Seg { level = `Released; len = K 0 }, None) ]
         @ [ Set (t, R t +: K (h + i)); Wait ([], Some (At_t t, None)); Set (present, Pin dq ==: K 0);
             (* the bus checked a little before J ends (still released: a
-               short), the next slot from J's end *)
+               short), the next slot from J's end and 8 cycles more: a
+               master beside it whose reset started up to 10 cycles later
+               (the old program's steps before it: 4..7 cycles) checks
+               the bus at its J's end before this slot's fall (J is a
+               minimum: AN126's 410 us recovery) *)
             Set (t, R t +: K (j - 200)); Wait ([], Some (At_t t, None)); If (Pin dq ==: K 0, [ End (Some bus_short) ], []);
-            Set (t, R t +: K 200); Wait ([], Some (At_t t, None)) ]
+            Set (t, R t +: K (200 + 8)); Wait ([], Some (At_t t, None)) ]
       in
       let reset_pulse =
         [ If (Pin dq ==: K 0, [ End (Some bus_short) ], []);
