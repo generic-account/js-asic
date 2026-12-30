@@ -1,4 +1,4 @@
-(* Cond_spec (dsl/core/cond_spec.ml) against the cond unit's RTL
+(* Cond_spec (hw/src/cond_spec.ml) against the cond unit's RTL
    (hw/src/cond.ml, the chip's sizes) in Cyclesim: entry 0 (counter,
    tick, stamp; filter N = 1) on pins 0 and 1, a random LUT and mode,
    random pins and CLRs; level, fired and the stamp compared each cycle.
@@ -6,7 +6,7 @@
 open Hardcaml
 module Cond = Js_asic.Cond
 module U = Cond.Make (struct let p = Cond.chip end)
-module CS = Jscore.Cond_spec.Make (Bits)
+module CS = Js_asic.Cond_spec.Make (Bits)
 module Sim = Cyclesim.With_interface (U.I) (U.O)
 
 let seeds = try int_of_string Sys.argv.(1) with _ -> 200

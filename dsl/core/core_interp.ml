@@ -75,7 +75,7 @@ module R = Protointerp.Interp
 module B = Hardcaml.Bits
 module Port_spec = Js_asic.Port_spec
 module PS = Port_spec.Make (B)
-module CS = Cond_spec.Make (B)
+module CS = Js_asic.Cond_spec.Make (B)
 module Sem = Js_asic.Bisa_sem.Make (B)
 module Tport = Js_asic.Tport
 
@@ -580,7 +580,7 @@ let create ?jitter ?(lookup = lookup_default) (prog : Ir.program) =
         (* the host's element width of a channel: the old process's (Core.Host) *)
         let widths = Jscompile.Barrel_image.chans_of ii.process in
         let elt_words n = Hashtbl.fold (fun _ (c : Ir.channel) acc -> if c.chan_name = n then Core.Host.words c.chan_width else acc) widths 1 in
-        let entries = List.map (fun (c : Core.cond) -> { cond = c; cfg = CS.cfg_of c; cs = CS.reset; clr_fired = false }) pr.conds in
+        let entries = List.map (fun (c : Core.cond) -> { cond = c; cfg = CS.cfg_of ~lut:c.lut c.mode; cs = CS.reset; clr_fired = false }) pr.conds in
         (* load time (Core.Load): each load-time Config's idle level and
            drive (and od) from before cycle 0 *)
         List.iter
