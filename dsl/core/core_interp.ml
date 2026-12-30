@@ -73,10 +73,13 @@
 open Protodsl
 module R = Protointerp.Interp
 module B = Hardcaml.Bits
+(* the values inside: Hardcaml.Comb.S over native ints (ibits.ml), the
+   same operators as Bits; the interface (interp.mli's) stays Bits *)
+module I = Ibits
 module Port_spec = Js_asic.Port_spec
-module PS = Port_spec.Make (B)
-module CS = Js_asic.Cond_spec.Make (B)
-module Sem = Js_asic.Bisa_sem.Make (B)
+module PS = Port_spec.Make (I)
+module CS = Js_asic.Cond_spec.Make (I)
+module Sem = Js_asic.Bisa_sem.Make (I)
 module Tport = Js_asic.Tport
 
 type out = R.out = { value : bool; enable : bool }
@@ -297,7 +300,8 @@ type port = {
   uo : bool;
   mutable pp : Port_spec.params;
   mutable st : PS.state;
-  mutable bank : B.t list;
+  mutable po : PS.outputs; (* PS.outputs pp st: set with st (set_st) *)
+  mutable bank : I.t list;
   mutable coder : Core.coder option;
   mutable follow : entry option; (* the entry a following segment follows *)
   (* this cycle *)
@@ -318,9 +322,9 @@ type io = {
 (* an instance as the thread's rules see it *)
 type cx = { name : string; io : io; ports : port list; entries : entry list; chans : chan list }
 
-let b1 = B.of_bool
-let bi w v = B.of_int ~width:w v
-let tb = B.to_bool
+let b1 = I.of_bool
+let bi w v = I.of_int ~width:w v
+let tb = I.to_bool
 let pin_s (io : io) phys = io.wire2.(phys)
 
 let find_port cx (p : Core.pin) =
@@ -333,7 +337,9 @@ let find_chan cx (c : Core.chan) =
   match List.find_opt (fun x -> x.ch.c_id = c.c_id) cx.chans with Some x -> x | None -> unsupported "%s: no channel %s" cx.name c.c_name
 
 let entry_level e = tb (CS.out e.cfg e.cs)
-let pout pt = PS.outputs pt.pp pt.st
+(* a port's outputs are functions of its state: computed once per state *)
+let set_st pt s = pt.st <- s; pt.po <- PS.outputs pt.pp s
+let pout pt = pt.po
 let port_result pt = tb (pout pt).rxv && not pt.rd && pt.cmd <> Some (Tport.op_stop, 0, 0)
 let port_room pt = tb (pout pt).txr && pt.cmd = None
 
@@ -343,7 +349,7 @@ let event_level cx (ev : Core.event) =
   | Level c -> entry_level (find_entry cx c)
   | Taken p -> port_room (find_port cx p)
   | Result p -> port_result (find_port cx p)
-  | Flag p -> B.to_int (pout (find_port cx p)).flags <> 0
+  | Flag p -> I.to_int (pout (find_port cx p)).flags <> 0
   | Data c -> not (Queue.is_empty (find_chan cx c).q)
   | Room c ->
       let ch = find_chan cx c in
@@ -362,7 +368,7 @@ let rel_high_now (pt : port) = match pt.coder with Some c -> not (is_nrz c.code)
 let lanes_on (pt : port) = match pt.coder with Some c -> c.lanes <> [] | None -> false
 
 let configure cx pt (c : Core.coder) ~ev =
-  let ev x = B.to_int (ev x) in
+  let ev x = I.to_int (ev x) in
   (if c.lanes <> [] then
      let bad why = unsupported "%s: lanes on %s %s" cx.name pt.pin.p_name why in
      if List.length c.lanes <> 3 then bad "(not 3 more pins)";
@@ -399,7 +405,7 @@ let configure cx pt (c : Core.coder) ~ev =
   let mode = level_bits lor od lor timing_mode lor es lor rsy lor hs lor ln lor eb in
   let pp = { (if is_nrz c.code then { Port_spec.default with sb = 2; rows = 4 } else { Port_spec.default with sb = Linecoder.sb_of c.code; rows = 1 lsl Linecoder.sb_of c.code }) with w = 16; tk = 0 } in
   let bank =
-    List.init pp.rows (fun s -> if (not (is_nrz c.code)) && s < Linecoder.states c.code then Linecoder.row_bits c.code s else B.zero (Linecoder.row_w ~sb:pp.sb))
+    List.init pp.rows (fun s -> if (not (is_nrz c.code)) && s < Linecoder.states c.code then I.of_bits (Linecoder.row_bits c.code s) else I.zero (Linecoder.row_w ~sb:pp.sb))
   in
   let xcd = if is_nrz c.code then 0 else Linecoder.port_word c.code in
   let xr = match c.read_from with Some _ -> 1 lor (1 lsl 1) | None -> 0 in
@@ -409,18 +415,18 @@ let configure cx pt (c : Core.coder) ~ev =
   pt.pp <- pp;
   pt.bank <- bank;
   pt.coder <- Some c;
-  pt.st <- { st with mode = bi 16 mode; xr = bi 3 xr; xc = bi 4 xc; xu = bi 3 xu; xcd = bi 11 xcd; a = (if a = 0 then B.zero 16 else w16 a); b = w16 b;
-             cs = B.uresize st.cs pp.sb;
+  set_st pt @@ { st with mode = bi 16 mode; xr = bi 3 xr; xc = bi 4 xc; xu = bi 3 xu; xcd = bi 11 xcd; a = (if a = 0 then I.zero 16 else w16 a); b = w16 b;
+             cs = I.uresize st.cs pp.sb;
              (* the pin takes the coder's idle level and drive at once (the
                 port is idle: Config blocks while busy). tport's mode write
                 does not move the pin (it moves at the next event): the
                 compiler adds what makes it so *)
-             glvl = b1 (c.idle = High || rel_high); glane = B.repeat (b1 (c.idle = High)) 3; gdrv = b1 (c.idle <> Released) }
+             glvl = b1 (c.idle = High || rel_high); glane = I.repeat (b1 (c.idle = High)) 3; gdrv = b1 (c.idle <> Released) }
 
 (* ---- port commands ---- *)
 
 let put_cmd cx pt (item : Core.item) ~ev =
-  let ev x = B.to_int (ev x) in
+  let ev x = I.to_int (ev x) in
   let fl k b = if b then 1 lsl k else 0 in
   match item with
   | Word { v; n; drive; read; check; rep; last; raw } ->
@@ -452,7 +458,7 @@ let put_cmd cx pt (item : Core.item) ~ev =
         (* a hunting word's pattern (the word's bit order) as tport hs
            compares it: the newest read at bit 0, the wire order reversed *)
         let hunting = match pt.coder with Some c -> c.hunt && read && not drive | None -> false in
-        let wd = B.to_int (Sem.out_word ~msb:(b1 (if hunting then not msb else msb)) ~n:(bi 5 n) (bi 16 v)) in
+        let wd = I.to_int (Sem.out_word ~msb:(b1 (if hunting then not msb else msb)) ~n:(bi 5 n) (bi 16 v)) in
         ((n - 1) lor flags, wd)
   | Seg { level; len } ->
       let len = ev len in
@@ -462,7 +468,7 @@ let put_cmd cx pt (item : Core.item) ~ev =
       (f, if len = 0 then 1 else len)
 
 module Concrete = struct
-  module V = B
+  module V = I
 
   type ctx = cx
 
@@ -471,7 +477,7 @@ module Concrete = struct
 
   let decide _ v = tb v
   let where cx = Printf.sprintf "%d %s" cx.io.cycle cx.name
-  let show v = Printf.sprintf "%x" (B.to_int v)
+  let show v = Printf.sprintf "%x" (I.to_int v)
   let pin cx p = b1 (pin_s cx.io (find_port cx p).phys)
   let event cx e = b1 (event_level cx e)
 
@@ -486,7 +492,7 @@ module Concrete = struct
       match at with
       | Some t when b <> Some At_written ->
           let f, wd = PS.at_seg ~t ~now:(bi 16 (cx.io.cycle land 0xFFFF)) ~busy:(pout pt).busy ~lvl:pt.st.glvl ~drv:pt.st.gdrv in
-          pt.cmd <- Some (Tport.op_item, B.to_int f, B.to_int (B.sel_bottom wd 16));
+          pt.cmd <- Some (Tport.op_item, I.to_int f, I.to_int (I.sel_bottom wd 16));
           Blocked At_written
       | _ ->
           let f, wd = put_cmd cx pt item ~ev in
@@ -499,10 +505,10 @@ module Concrete = struct
     else (
       pt.rd <- true;
       let q = (pout pt).q in
-      if lanes_on pt then Go (B.uresize (B.sel_bottom q n) 16)
+      if lanes_on pt then Go (I.uresize (I.sel_bottom q n) 16)
       else
         let msb = match pt.coder with Some c -> c.msb | None -> false in
-        Go (Sem.align ~msb:(b1 msb) ~raw:B.gnd ~n:(bi 5 n) q))
+        Go (Sem.align ~msb:(b1 msb) ~raw:I.gnd ~n:(bi 5 n) q))
 
   let abort cx _ = function
     | `Port p ->
@@ -510,11 +516,11 @@ module Concrete = struct
         if pt.cmd <> None && pt.cmd <> Some (Tport.op_stop, 0, 0) then Blocked Retry
         else (
           pt.cmd <- Some (Tport.op_stop, 0, 0);
-          pt.st <- { pt.st with gfl = B.zero 5 };
+          set_st pt @@ { pt.st with gfl = I.zero 5 };
           Go ())
     | `Cond c ->
         let e = find_entry cx c in
-        e.cs <- { e.cs with fired = B.gnd };
+        e.cs <- { e.cs with fired = I.gnd };
         e.clr_fired <- true;
         Go ()
 
@@ -527,13 +533,13 @@ module Concrete = struct
         match dl with
         | None -> false
         | Some (`Within d) -> now >= fst (Core.Window.within ~now:from d)
-        | Some (`At r) -> now >= from + ((B.to_int r - from) land 0xFFFF)
+        | Some (`At r) -> now >= from + ((I.to_int r - from) land 0xFFFF)
       in
       if due then Go `Deadline else Blocked (Wait_from from)
 
   let push cx _ c v =
     let ch = find_chan cx c in
-    if Queue.length ch.q >= ch.ch.depth then Blocked Retry else (Queue.add (B.to_int v land 0xFFFF) ch.q; Go ())
+    if Queue.length ch.q >= ch.ch.depth then Blocked Retry else (Queue.add (I.to_int v land 0xFFFF) ch.q; Go ())
 
   let pop cx _ c =
     let ch = find_chan cx c in
@@ -553,7 +559,7 @@ type t = {
   agree : (int, bool * bool) Hashtbl.t; (* a shared clock pin: the level and enable its data ports last agreed on *)
 }
 
-let reg_get inst (r : Core.reg) = B.to_int (T.reg inst.th r)
+let reg_get inst (r : Core.reg) = I.to_int (T.reg inst.th r)
 
 (* ---- create ---- *)
 
@@ -572,7 +578,7 @@ let create ?jitter ~(lookup : Ir.instance -> Core.process option) (prog : Ir.pro
               | Some (ip, ph) ->
                   (match ip.kind with Lanes _ -> unsupported "%s: lanes pin %s (core lanes are pins of their own)" ii.i_name p.p_name | _ -> ());
                   let pp = { Port_spec.default with w = 16; tk = 0; sb = 2; rows = 4 } in
-                  { pin = p; phys = index ph; uo = (match ph with Uo _ -> true | _ -> false); pp; st = PS.reset pp; bank = List.init 4 (fun _ -> B.zero (Linecoder.row_w ~sb:2));
+                  { pin = p; phys = index ph; uo = (match ph with Uo _ -> true | _ -> false); pp; st = PS.reset pp; po = PS.outputs pp (PS.reset pp); bank = List.init 4 (fun _ -> I.zero (Linecoder.row_w ~sb:2));
                     coder = None; follow = None; cmd = None; rd = false })
             pr.pins
         in
@@ -589,13 +595,13 @@ let create ?jitter ~(lookup : Ir.instance -> Core.process option) (prog : Ir.pro
             | Some pt ->
                 let lb = match c.idle with Low -> 1 lsl Tport.m_idle_drv | High -> (1 lsl Tport.m_idle_drv) lor (1 lsl Tport.m_idle_lvl) | Released -> 0 in
                 let mode = lb lor if c.od then 1 lsl Tport.m_od else 0 in
-                pt.st <- { pt.st with mode = bi 16 mode; glvl = b1 (c.idle = High); glane = B.repeat (b1 (c.idle = High)) 3; gdrv = b1 (c.idle <> Released) };
+                set_st pt @@ { pt.st with mode = bi 16 mode; glvl = b1 (c.idle = High); glane = I.repeat (b1 (c.idle = High)) 3; gdrv = b1 (c.idle <> Released) };
                 (* a clock out's register is load time too (the image's boot
                    sets x1): its clock pin rests at cpol from load *)
                 match c.timing with
                 | Clock_out { cpol; cpha; od_clock; _ } ->
                     pt.coder <- Some c;
-                    pt.st <- { pt.st with xc = bi 4 (1 lor (Bool.to_int cpol lsl 1) lor (Bool.to_int cpha lsl 2) lor (Bool.to_int od_clock lsl 3)) }
+                    set_st pt @@ { pt.st with xc = bi 4 (1 lor (Bool.to_int cpol lsl 1) lor (Bool.to_int cpha lsl 2) lor (Bool.to_int od_clock lsl 3)) }
                 | _ -> ())
           (Core.Load.configs pr);
         let cx = { name = ii.i_name; io; ports; entries; chans = List.map (fun c -> { ch = c; q = Queue.create (); overflow = false; underrun = false; elt = elt_words c.Core.c_name }) pr.chans } in
@@ -677,7 +683,7 @@ let outputs t =
               List.iteri
                 (fun k l ->
                   let lp = find_port inst.cx l in
-                  o.(lp.phys) <- { value = tb (B.bit po.lane_o k); enable = tb po.lane_oe || lp.uo })
+                  o.(lp.phys) <- { value = tb (I.bit po.lane_o k); enable = tb po.lane_oe || lp.uo })
                 c.lanes
           | None -> ())
         inst.cx.ports)
@@ -711,9 +717,9 @@ let step t (wire : bool array) =
                 (match c.read_from with Some p -> ps p | None -> false),
                 lv (Option.map (find_entry cx) c.until) )
         in
-        B.concat_lsb [ b1 n0; b1 n1; b1 n2; b1 (lv pt.follow) ]
+        I.concat_lsb [ b1 n0; b1 n1; b1 n2; b1 (lv pt.follow) ]
       in
-      let lane_s pt = match pt.coder with Some { lanes = _ :: _ as l; _ } -> B.concat_lsb (List.map (fun p -> b1 (ps p)) l) | _ -> B.zero 3 in
+      let lane_s pt = match pt.coder with Some { lanes = _ :: _ as l; _ } -> I.concat_lsb (List.map (fun p -> b1 (ps p)) l) | _ -> I.zero 3 in
       let srcv (s : Core.src) =
         match s with
         | Spin p -> ps p
@@ -729,13 +735,13 @@ let step t (wire : bool array) =
             { PS.wr = b1 (pt.cmd <> None); op = bi 2 op; f = bi 14 f; wd = bi 16 wd; rd = b1 pt.rd; pin_s = b1 (pin_s io pt.phys); lane_s = lane_s pt; nets = nets pt; tbase;
               bank = pt.bank }
           in
-          pt.st <- PS.step pt.pp pt.st i;
+          set_st pt @@ PS.step pt.pp pt.st i;
           pt.cmd <- None;
           pt.rd <- false)
         cx.ports;
       List.iter
         (fun (e, a, b) ->
-          e.cs <- CS.step e.cfg e.cs ~a:(b1 a) ~b:(b1 b) ~clr_fired:(b1 e.clr_fired) ~clr_cnt:B.gnd ~tbase;
+          e.cs <- CS.step e.cfg e.cs ~a:(b1 a) ~b:(b1 b) ~clr_fired:(b1 e.clr_fired) ~clr_cnt:I.gnd ~tbase;
           e.clr_fired <- false)
         ins)
     t.insts;
@@ -782,12 +788,12 @@ let write t name rname v =
     (fun k (r : Core.reg) ->
       if r.r_kind <> `Param then invalid_arg (rname ^ ": not a param");
       let w = B.width v in
-      T.set_reg i.th r (if 16 * k >= w then B.zero 16 else B.uresize (B.select v (min (w - 1) ((16 * k) + 15)) (16 * k)) 16))
+      T.set_reg i.th r (I.of_bits (if 16 * k >= w then B.zero 16 else B.uresize (B.select v (min (w - 1) ((16 * k) + 15)) (16 * k)) 16)))
     (host_regs i rname)
 
 let read t name rname =
   let i = inst t name in
-  B.concat_lsb (List.map (fun (r : Core.reg) -> B.sel_bottom (T.reg i.th r) r.r_width) (host_regs i rname))
+  B.concat_lsb (List.map (fun (r : Core.reg) -> I.to_bits (I.sel_bottom (T.reg i.th r) r.r_width)) (host_regs i rname))
 
 let find_table i name =
   match List.find_opt (fun (x : Core.table) -> x.t_name = name) i.pr.tables with Some x -> x | None -> invalid_arg (Printf.sprintf "%s: no table %s" i.cx.name name)
@@ -795,12 +801,12 @@ let find_table i name =
 let write_elt t name tname k v =
   let i = inst t name in
   let a = T.table i.th (find_table i tname) in
-  if k < Array.length a then a.(k) <- B.uresize v 16
+  if k < Array.length a then a.(k) <- I.of_bits (B.uresize v 16)
 
 let read_elt t name tname k =
   let i = inst t name in
   let a = T.table i.th (find_table i tname) in
-  if k < Array.length a then a.(k) else bi 16 0
+  if k < Array.length a then I.to_bits a.(k) else B.of_int ~width:16 0
 
 let chan_of t name cname =
   let i = inst t name in
@@ -816,7 +822,7 @@ let push t name cname v =
 let pop t name cname =
   let c = chan_of t name cname in
   if Queue.length c.q < c.elt then (c.underrun <- true; None)
-  else Some (B.concat_lsb (List.init c.elt (fun _ -> bi 16 (Queue.take c.q))))
+  else Some (B.concat_lsb (List.init c.elt (fun _ -> B.of_int ~width:16 (Queue.take c.q))))
 
 let level t name cname = let c = chan_of t name cname in Queue.length c.q / c.elt
 let fifo_flags t name cname = let c = chan_of t name cname in (c.overflow, c.underrun)
