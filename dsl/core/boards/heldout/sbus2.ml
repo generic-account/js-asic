@@ -55,7 +55,8 @@ let sbus2_sensor () =
               { name = "Slot"; body = [ If (Op (Ne, R j, K 0), Lib_async.after t (K (us 330)) @ [ Set (j, Op (Sub, R j, K 1)); Goto "Slot" ], []) ] };
               { name = "Answer";
                 body =
-                  [ Put (sb_oe, Seg { level = `High; len = K (36 * bit) }, Some t); Put (sb_oe, Seg { level = `Low; len = K 0 }, None); send_at (R id); send (Op (Shr, R value, K 8)); send (Op (And, R value, K 0xFF));
+                  (* the ID At t before sb_oe's segments (the second waits for room: till t) *)
+                  [ send_at (R id); Put (sb_oe, Seg { level = `High; len = K (36 * bit) }, Some t); Put (sb_oe, Seg { level = `Low; len = K 0 }, None); send (Op (Shr, R value, K 8)); send (Op (And, R value, K 0xFF));
                   ]
                   @ Lib_async.after t (K (36 * bit)) @ [ report 1; Goto "Sync" ] };
               { name = "Lost"; body = [ report 3; Goto "Sync" ] } ] } ])

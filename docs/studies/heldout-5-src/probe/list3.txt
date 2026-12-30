@@ -14,3 +14,4 @@ tamagawa docs/studies/heldout-3-src 200000
 endat docs/studies/heldout-3-src 1000000
 swim docs/studies/heldout-3-src 4000000
 usb_pd docs/studies/heldout-3-src 2000000
+rdm docs/studies/heldout-3-src 2500000

@@ -14,7 +14,11 @@
    (tHoldLowBMC) and released. Receiver: a 16-cell hunting word (the
    preamble's last bit, Sync-1, two bits), the SOP's other 26 cells
    compared, then a word a symbol, each put before the one before is
-   taken; the CRC over the bytes and the received CRC: the residue.
+   taken (no deadline after the hunt's: the cells come at the coder's
+   rate, edges or none; without the hunt's the schedule check runs
+   past 200 s, with it it reports an overrun of the queued word on
+   that path, set3.md); the CRC over the bytes and the received CRC:
+   the residue.
    The CRCReceiveTimer a deadline from our EOP's end (re-armed if a
    message comes meanwhile: set3.md). *)
 open Jscore
@@ -48,7 +52,6 @@ let pd_phy () =
       let rx_report code = Push (rx_status, Op (Or, Op (Or, K (code lsl 13), Op (Shl, Ext (R hdr, 9, 3), K 8)), R n)) in
       let tx_report code = Push (tx_status, Op (Or, K (code lsl 6), R tx_id)) in
       let byte_crc = Crc (clo, Some chi, crc32, R byte, 8) in
-      let within l = Wait ([ (Result cc, None) ], Some (Within 4000, Some l)) in
       [ { tr_name = "serve";
           blocks =
             [ { name = "init";
@@ -62,11 +65,11 @@ let pd_phy () =
                 body =
                   [ Set (n, K 0); Set (clo, K 0xFFFF); Set (chi, K 0xFFFF); Set (have_lo, K 0); Set (hdr, K 0);
                     Put (cc, rx 16 hunt_c, None); Put (cc, rx 16 0, None); Wait ([ (Result cc, None) ], Some (Within 25_000, Some "Bad")); Get (cc, x, 16);
-                    Put (cc, rx 10 0, None); within "Bad"; Get (cc, x, 16); If (Op (Ne, R x, K rest_lo), [ Goto "Bad" ], []);
-                    Put (cc, rx 10 0, None); within "Bad"; Get (cc, x, 10); If (Op (Ne, R x, K rest_hi), [ Goto "Bad" ], []) ] };
+                    Put (cc, rx 10 0, None); Get (cc, x, 16); If (Op (Ne, R x, K rest_lo), [ Goto "Bad" ], []);
+                    Put (cc, rx 10 0, None); Get (cc, x, 10); If (Op (Ne, R x, K rest_hi), [ Goto "Bad" ], []) ] };
               { name = "Sym";
                 body =
-                  [ Put (cc, rx 10 0, None); within "Bad"; Get (cc, x, 10);
+                  [ Put (cc, rx 10 0, None); Get (cc, x, 10);
                     (* each bit's first cell a change *)
                     If (Op (Ne, Op (And, R x, K 0x155), K 0), [ Goto "Bad_sym" ], []);
                     Set (x, Op (Xor, R x, K 0x3FF));
