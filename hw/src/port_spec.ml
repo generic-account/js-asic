@@ -1,23 +1,41 @@
-(* A port's contract as a pure next-state function: the one executable
-   definition of what a core port (core.ml: items on one pin under a
-   coder) does, cycle by cycle. It is hw/src/tport.ml's sections 2-3 in
-   the terms of the proofs' ghost (hw/src/tport_props.ml): a 2-place item
-   queue, the reads done per word, the reads' register, the result
-   buffer, the flags, the pin's level and drive, and a timing machine
-   that counts cycles up from each event to the next.
+(* A port's contract: the one executable definition of what a port (core
+   items on one pin under a coder, core.ml; the RTL port hw/src/tport.ml
+   sections 2-3) does, written once over Hardcaml.Comb.S. It has three
+   parts, one definition each:
 
-   A functor over Hardcaml.Comb.S with no OCaml control flow on values:
-   the interpreter runs it over Bits; over Signal it is a ghost the RTL
-   port can be proved to refine (the later formal link: tport_props
-   with this as its ghost).
+   - the rules (section "the contract" below): a phase's duration (the
+     timer: a, b, a segment's count, the tick), txr, over, the readback's
+     mis and lost, what a loss does to the word and the queue, the PSTAT
+     word. The cycle machine ([step]) is built from them, and so are the
+     proofs' ghost (hw/src/tport_props.ml at Signal: make formal proves
+     the RTL against them), Bisa_step's PSTAT, and the ISA-level provers'
+     port model (verif/tv/isa_exec.ml, verif/cert/cv.ml, at Smt_comb);
+   - the event times ([Times]): the closed forms of the timer (bit j's
+     change at start + j bt, its read a later, an item from idle at its
+     write + [accept], a result valid the cycle after its last read, ...),
+     the cycle machine's recurrences summed: tport_props checks each of
+     them against the RTL; cv reads them as its event times. Times are
+     values of one width: absolute cycles (cv: unsigned) or cycles
+     relative to now (the props: an event k cycles ago is -k, signed);
+     [later] is the max in that order;
+   - the cycle machine ([state], [step], [outputs]): a pure next-state
+     function, no OCaml control flow on values: the interpreter
+     (dsl/core/core_interp.ml) runs it over Bits, one per port, and it is
+     compared with the RTL on random streams (dsl/core/test/test_port_spec).
+     It is the RTL's sections 2-3 in the terms of the proofs' ghost: a
+     2-place item queue, the reads done per word, the reads' register, the
+     result register, the flags, the pin's level and drive (and the 3
+     lanes), and a timing machine that counts cycles up from each event to
+     the next.
 
    One [step] is one cycle. Inputs: the port's bus command of the cycle
    (tport.ml section 2: wr, op, f, wd; rd takes the result), the pin's
-   synchronised level [pin_s] (the pad 2 cycles ago), the 4 nets
+   synchronised level [pin_s] (the pad 2 cycles ago), its 3 lane
+   partners' [lane_s], the 4 nets
    (synchronised: other pins, or condition entry levels), the time base,
    and the coder bank (chip config). Outputs (functions of the state
-   alone): pin_o, pin_oe, ck_o, ck_oe (the clock out, or the coder's aux
-   pin), txr, rxv, q (the result), flags, busy.
+   alone): pin_o, pin_oe, lane_o, lane_oe, ck_o, ck_oe (the clock out,
+   or the coder's aux pin), txr, rxv, q (the result), flags, busy.
 
    What it covers (at d = 16, w = 12, tick 8, 4 nets):
    - items: words (n, tx = drive, keep = read, mon / arb, rep, last, raw:
@@ -34,8 +52,11 @@
      pattern), rnet (reads from net[rsel]), od, idle level and drive;
    - until (x9, not in the RTL yet: F2 lend with F9 keep and F17): a
      repeating RX word ends at a read that sees net[esel] high (that read
-     is no bit of it; its bits so far, if any, are deposited as a result,
-     newest at q[d-1]); while it is current a queued item does not end it
+     is no bit of it; its k bits so far, if any, are deposited as a
+     result, newest at q[d-1], then a 1, then 0s: with until on, each
+     RX word's accumulator starts as 1 at q[d-1], so a result is the word
+     whose bits after the k-th are 1 0 0 ..., and k is visible (core.ml
+     "until count"); while it is current a queued item does not end it
      (the gated rule), and that item starts at the end as an item written
      to the idle port in the cycle of that read (its E_change 2 later);
      with nothing queued the port goes idle (pin to idle, as STOP);
@@ -46,18 +67,24 @@
      a bit; a word owns its constant cells after its last bit up to the
      next data cell or an end row (the step's [stop] of the next row);
      raw words bypass it; a violation read sets mis. x15 off: NRZ (the
-     tport of today, which is what the RTL is compared on).
-   Not covered: lanes, Manchester mode (manch: the coder replaces it),
-   the code table x2..x5 (replaced by the coder), stuff, psel, ahead's
-   result register. Bit order (msb) is the caller's (Bisa_sem's out_word
-   and align).
+     tport of today, which is what the RTL is compared on);
+   - lanes (mode bit 15, [lanes]: tport's lead port): a cell is 4 bits,
+     MSB nibble first: a TX word's nibble j is wd[d-1-4j : d-4-4j], the
+     pin its bit 0 and lane_o[2:0] its bits 1..3; a read shifts
+     {lane_s, pin_s} into the low nibble (n counts nibbles);
+   - the result register apart from the queue (F8, docs/arch.md 7b;
+     [f8]): txr is 1 whenever the queue has room; without it (tport 4,
+     [rtl]) neither a held result nor a keep word in its last bit lets an
+     item in (the RTL's one buffer holds the result).
+   Not covered: Manchester mode (manch: the coder replaces it), the code
+   table x2..x5 (replaced by the coder), stuff, psel. Bit order (msb) is
+   the caller's (Bisa_sem's out_word and align).
 
    Legal use (the thread's side, tport.ml section 2): CFG only while not
    busy; at most one of ck, stamp, co; rsy and es only without them; hs
    not with es; mon / arb not with ck or stamp; no items in stamp mode;
-   a repeating TX word has n = d, no keep, no arb. *)
-
-module Tport = Js_asic.Tport
+   a repeating TX word has n = d, no keep, no arb; lanes not with od,
+   the coder, hs, mon / arb, ck or stamp (lanes: plain or co). *)
 
 type params = {
   d : int; (* 16 *)
@@ -66,14 +93,24 @@ type params = {
   sb : int; (* the coder's state bits (Linecoder.sb_of_rows) *)
   rows : int; (* the bank's rows *)
   rsy_new : bool; (* the resync rule of linecode-2.md section 6 (the RTL's since tport 4) *)
+  lanes : bool; (* the port has lanes (mode bit 15) *)
+  f8 : bool; (* the result register apart from the queue (F8): Put and Get uncoupled *)
 }
 
-let default = { d = 16; w = 12; tk = 8; sb = 3; rows = 8; rsy_new = true }
+(* the core's port (core.ml): every feature, F8 *)
+let default = { d = 16; w = 12; tk = 8; sb = 3; rows = 8; rsy_new = true; lanes = true; f8 = true }
 
-(* the RTL's rule (Tport version 4: the new resync rule; version 3 had
-   rsy_new = false, [v3]) *)
-let rtl = default
-let v3 = { default with rsy_new = false }
+(* the RTL's (Tport version 4, a uio port: the new resync rule, the
+   result in the item buffer, no lanes; version 3 had rsy_new = false,
+   [v3]); the lead port is [rtl] with lanes *)
+let rtl = { default with lanes = false; f8 = false }
+let v3 = { rtl with rsy_new = false }
+
+(* an item written to an idle port has its E_change this many cycles
+   later (the first in which it is eligible). Its one source is
+   hw/pkg/pkg.ml, which Barrel_model (the compiler's and checker's
+   timing) reads too; the props prove it of the RTL *)
+let accept = Chip_pkg.Pkg.port_accept
 
 (* the until register (x9 here; tier2's x9 is the line register):
    bit 0 on, 2:1 esel *)
@@ -96,6 +133,106 @@ let ph_cw = 4
 
 module Make (C : Hardcaml.Comb.S) = struct
   open C
+
+  (* ==== the contract: durations and the per-cycle rules ==== *)
+
+  (* a phase of count c (the w-bit a, b or a segment's count; 0 means
+     2^w) at the tick select tsel (x8): c u cycles, u = 1, 2^(tick/2),
+     2^tick, 2^tick; [tick] the port's prescaler width (0: none) *)
+  let phase ~w ~tick ?tsel c =
+    let c = sel_bottom c w in
+    let ext = mux2 (c ==:. 0) (of_int ~width:(w + 1) (1 lsl w)) (uresize c (w + 1)) in
+    let ext = uresize ext (w + 1 + tick) in
+    match tsel with None -> ext | Some s -> mux s (List.map (fun k -> sll ext k) [ 0; tick / 2; tick; tick ])
+
+  (* a bit of a word: its E_read a after its E_change, the next E_change
+     b after the read *)
+  let bit_time ~a ~b =
+    let n = 1 + max (width a) (width b) in
+    uresize a n +: uresize b n
+
+  let times j d = List.fold_left (fun acc _ -> acc +: d) (zero (width d)) (List.init j Fun.id)
+
+  (* an item is accepted this cycle (txr): none in the buffer (pending, or
+     the head written last cycle); and, coupled (no F8: the RTL's one
+     buffer holds the result), no result held and no keep word in its
+     last bit *)
+  let txr ~uncoupled ~in_buffer ~held ~keep_last = if uncoupled then ~:in_buffer else ~:in_buffer &: ~:held &: ~:keep_last
+
+  (* a deposit while a result is held and not taken this cycle: over,
+     the new word dropped *)
+  let over ~deposit ~held ~taken = deposit &: held &: ~:taken
+
+  (* readback at an E_read of a driven TX word: arb, a driven 1 read as
+     0, loses; mon (or arb otherwise) a different level is a mismatch *)
+  let lost ~arb ~tx ~drv ~lvl ~rx = arb &: tx &: drv &: lvl &: ~:rx
+  let mis ~mon ~tx ~drv ~lvl ~rx ~arb = mon &: tx &: drv &: (rx ^: lvl) &: ~:(arb &: lvl &: ~:rx)
+
+  (* after a loss: the word is a repeating RX word, kept, not last; the
+     pending item is dropped *)
+  type kind = { tx : t; keep : t; rep : t; last : t }
+
+  let after_loss ~lost k = { tx = k.tx &: ~:lost; keep = k.keep |: lost; rep = k.rep |: lost; last = k.last &: ~:lost }
+  let pending_kept ~lost pending = pending &: ~:lost
+
+  (* PSTAT rd, p: {late 7, busy 6, rxv 5, txr 4, flags[3:0]} (flags: 0
+     under, 1 over, 2 mis, 3 lost; Tport.fl_* ) *)
+  let pstat ~late ~busy ~rxv ~txr ~flags = uresize (late @: busy @: rxv @: txr @: sel_bottom flags 4) 16
+
+  (* ==== event times: the timer's closed forms ==== *)
+  module Times (O : sig
+    val signed : bool (* times relative to now: signed; absolute: unsigned *)
+  end) =
+  struct
+    let lt a b = if O.signed then a <+ b else a <: b
+    let later a b = mux2 (lt a b) b a
+    let after t d = t +: uresize d (width t)
+    let after_n t k = t +: of_int ~width:(width t) k
+
+    (* E_read of a bit whose E_change is [change] *)
+    let read ~change ~a = after change a
+
+    (* the next E_change after a bit read at [read] *)
+    let next_change ~read ~b = after read b
+
+    (* a word started at [start]: bit j's E_change, its E_read *)
+    let change_j ~start ~bt j = after start (times j bt)
+
+    let read_j ~start ~a ~bt j =
+      let tj = times j bt in
+      let n = 1 + max (width a) (width tj) in
+      after start (uresize a n +: uresize tj n)
+
+    (* an item written in cycle [write] to an idle port starts at *)
+    let start_idle ~write = after_n write accept
+
+    (* ... to a port whose next E_change is due at [due] (the last read of
+       the item before + b): the later (a late item: the port idles at due) *)
+    let start ~due ~write = later due (start_idle ~write)
+
+    (* the item written in [write] leaves the buffer (becomes the head) at
+       the later of write + 1 and the last pop of the head before it (a
+       word's last read, a segment's start); txr is 1 from the cycle after
+       (unless [txr] says no) *)
+    let left ~write ~pop = later (after_n write 1) pop
+
+    let ready ~left = after_n left 1
+
+    (* an es RX word hunts its first selected edge from: after an RX word,
+       the cycle after that word's last read; from idle, its start *)
+    let hunt_from ~last_read = after_n last_read 1
+
+    (* a result: deposited at the word's last read, valid (rxv) from the
+       cycle after; it must be taken by the next deposit (that cycle counts) *)
+    let deposit ~last_read = last_read
+    let valid_from ~deposit = after_n deposit 1
+
+    (* the time reading of [over]: a result held until [take] (rd) is lost
+       to a deposit before it *)
+    let overrun ~deposit ~take = lt deposit take
+  end
+
+  (* ==== the cycle machine ==== *)
 
   type state = {
     (* config *)
@@ -120,6 +257,7 @@ module Make (C : Hardcaml.Comb.S) = struct
     glast : t; (* the last item that ended had last *)
     gfl : t; (* flags, 5 *)
     glvl : t; gdrv : t; (* the pin *)
+    glane : t; (* 3: the lanes' levels (io1..io3) *)
     gph : t; (* 3 *)
     gcnt : t; (* w + 1 + tk *)
     gtgt : t; (* w *)
@@ -133,11 +271,11 @@ module Make (C : Hardcaml.Comb.S) = struct
 
   type inputs = {
     wr : t; op : t; (* 2 *) f : t; (* 13 *) wd : t; (* 16 *) rd : t;
-    pin_s : t; nets : t; (* 4 *) tbase : t; (* 16 *)
+    pin_s : t; lane_s : t; (* 3 *) nets : t; (* 4 *) tbase : t; (* 16 *)
     bank : t list; (* rows x Linecoder.row_w ~sb *)
   }
 
-  type outputs = { pin_o : t; pin_oe : t; ck_o : t; ck_oe : t; txr : t; rxv : t; q : t; flags : t; busy : t }
+  type outputs = { pin_o : t; pin_oe : t; lane_o : t; lane_oe : t; ck_o : t; ck_oe : t; txr : t; rxv : t; q : t; flags : t; busy : t }
 
   let lb p = Base.Int.ceil_log2 p.d
 
@@ -147,7 +285,7 @@ module Make (C : Hardcaml.Comb.S) = struct
     { mode = z 16; xr = z 3; xc = z 4; xt = z 2; xu = z 3; xcd = z 11; a = z p.w; b = z p.w;
       q0v = gnd; q0s = gnd; q0dat = z p.d; q0n = z lb; q0tx = gnd; q0keep = gnd; q0last = gnd; q0rep = gnd; q0seg = gnd; q0mon = gnd; q0arb = gnd; q0raw = gnd; q0fol = gnd;
       q1v = gnd; q1dat = z p.d; q1n = z lb; q1tx = gnd; q1keep = gnd; q1last = gnd; q1rep = gnd; q1seg = gnd; q1mon = gnd; q1arb = gnd; q1raw = gnd; q1fol = gnd;
-      gy = gnd; gk = z lb; gfull = gnd; gacc = z p.d; gres = gnd; gbuf = z p.d; gn = z lb; glast = gnd; gfl = z 5; glvl = gnd; gdrv = gnd;
+      gy = gnd; gk = z lb; gfull = gnd; gacc = z p.d; gres = gnd; gbuf = z p.d; gn = z lb; glast = gnd; gfl = z 5; glvl = gnd; gdrv = gnd; glane = z 3;
       gph = z 3; gcnt = z (p.w + 1 + p.tk); gtgt = z p.w; gseg = gnd; gsraw = gnd; gfol = gnd; ghunt = gnd; ghist = z p.d;
       cs = z p.sb; cpl = gnd; caux = gnd; cfresh = vdd; pin1 = gnd; nets1 = z 4 }
 
@@ -168,19 +306,22 @@ module Make (C : Hardcaml.Comb.S) = struct
     let cpha = bit s.xc 2 in
     mux2 in_bit (mux2 (con s) s.caux (cpol s ^: (co s &: ((g_rd &: cpha) |: (g_ch &: ~:(s.gseg) &: ~:cpha))))) (cpol s)
 
-  let outputs s =
+  let outputs p s =
     let od = m s Tport.m_od in
     let ck = ck_lvl s in
     { pin_o = s.glvl &: ~:od;
       pin_oe = s.gdrv &: ~:(od &: s.glvl);
+      (* lanes are push-pull: with od (not legal with lanes) released *)
+      lane_o = s.glane;
+      lane_oe = s.gdrv &: m s Tport.m_lanes &: ~:od;
       ck_o = ck &: ~:(cod s);
       ck_oe = (co s |: (con s &: s.gdrv)) &: ~:(cod s &: ck);
-      (* not while the buffer is full, a result is held, or a keep word
-         is in its last bit (the result needs the buffer) *)
+      (* a keep word in its last bit (not while hunting: no result is near) *)
       txr =
-        ~:(s.q1v |: (s.q0v &: ~:(s.q0s) &: s.gy &: ~:(s.q1v)))
-        &: ~:(s.gres)
-        &: ~:(s.q0v &: s.q0s &: s.q0keep &: ((s.gk ==: s.q0n) |: s.gfull) &: ~:(s.ghunt));
+        txr ~uncoupled:p.f8
+          ~in_buffer:(s.q1v |: (s.q0v &: ~:(s.q0s) &: s.gy &: ~:(s.q1v)))
+          ~held:s.gres
+          ~keep_last:(s.q0v &: s.q0s &: s.q0keep &: ((s.gk ==: s.q0n) |: s.gfull) &: ~:(s.ghunt));
       rxv = s.gres;
       q = s.gbuf;
       flags = s.gfl;
@@ -217,16 +358,14 @@ module Make (C : Hardcaml.Comb.S) = struct
     let g_rw = s.gph ==:. 3 in
     let head_in_buf = s.q0v &: ~:(s.q0s) &: s.gy &: ~:(s.q1v) in
     let elig = s.q0v &: ~:(s.q0s) &: ~:head_in_buf in
-    let o = outputs s in
+    let o = outputs p s in
     let txr = o.txr in
     let edge_wait = ~:(s.q0seg) &: ~:(s.q0tx) &: (es |: rsy) in
     let dom = s.gdrv &: ~:(s.glvl) in
     (* timing: cycles since the event; due at the target times the tick *)
     let cw = w + 1 + tk in
-    let tgt_ext = mux2 (s.gtgt ==:. 0) (of_int ~width:(w + 1) (1 lsl w)) (uresize s.gtgt (w + 1)) in
     let tsel = mux2 (s.gseg &: s.gsraw) (zero 2) s.xt in
-    let shifts = [ 0; tk / 2; tk; tk ] in
-    let tgt_sc = mux tsel (List.map (fun k -> sll (uresize tgt_ext cw) k) shifts) in
+    let tgt_sc = phase ~w ~tick:tk ~tsel s.gtgt in
     let fire = (g_ch |: g_rd) &: (s.gcnt ==: tgt_sc) in
     let rs = rsy &: ~:ck &: ed &: ~:dom &: ((g_ch &: ~:(s.gseg)) |: g_rd) in
     (* es: an RX word after a TX word or a segment waits for its edge from
@@ -252,6 +391,9 @@ module Make (C : Hardcaml.Comb.S) = struct
     let pl_e = mux2 fresh_now (s.glvl ^: bit s.xcd Linecoder.xc_inv) s.cpl in
     let row k = mux k (List.filteri (fun j _ -> j < 1 lsl p.sb) i.bank) in
     let bit0 = mux s.gk (bits_lsb s.q0dat) in
+    (* lanes: the current TX nibble (MSB nibble first) *)
+    let ln = m s Tport.m_lanes in
+    let tnib = mux s.gk (List.init (d / 4) (fun j -> select s.q0dat (d - 1 - (4 * j)) (d - 4 - (4 * j)))) in
     let cell =
       Step.step ~sb:p.sb ~row:(row cs_e) ~tx:s.q0tx ~bypass:s.q0raw ~d:bit0 ~c:rx ~pl:pl_e ~din:(bit s.xcd Linecoder.xc_din)
         ~dout:(bit s.xcd Linecoder.xc_dout) ~inv:(bit s.xcd Linecoder.xc_inv) ~base
@@ -265,14 +407,16 @@ module Make (C : Hardcaml.Comb.S) = struct
     let next_stop = mux2 (con &: s.q0tx) (s.q0raw |: nxt_need |: (s.q0last &: nxt_end)) vdd in
     (* reads: readback on the raw level *)
     (* arb's lost: with the coder only at a cell that takes a bit *)
-    let lost = s.q0arb &: perd &: s.q0tx &: s.gdrv &: s.glvl &: ~:rx &: btake in
-    let mis = s.q0mon &: perd &: s.q0tx &: s.gdrv &: (rx ^: s.glvl) &: ~:(s.q0arb &: s.glvl &: ~:rx) in
+    let lost = perd &: btake &: lost ~arb:s.q0arb ~tx:s.q0tx ~drv:s.gdrv ~lvl:s.glvl ~rx in
+    let mis = perd &: mis ~mon:s.q0mon ~tx:s.q0tx ~drv:s.gdrv ~lvl:s.glvl ~rx ~arb:s.q0arb in
     (* a violation: any coder read but a hunt's (tport: keep or not) *)
     let mis = mis |: (perd &: ~:(s.ghunt) &: con &: cell.mis) in
-    let tx' = s.q0tx &: ~:lost and keep' = s.q0keep |: lost and rep' = s.q0rep |: lost and last' = s.q0last &: ~:lost in
-    let q1v' = s.q1v &: ~:lost in
+    let k' = after_loss ~lost { tx = s.q0tx; keep = s.q0keep; rep = s.q0rep; last = s.q0last } in
+    let tx' = k'.tx and keep' = k'.keep and rep' = k'.rep and last' = k'.last in
+    let q1v' = pending_kept ~lost s.q1v in
     let rxbit = mux2 (con &: ~:(s.q0tx)) cell.bit rx in
-    let acc_sh = rxbit @: select s.gacc (d - 1) 1 in
+    (* lanes: a read shifts the 4 pins into the low nibble *)
+    let acc_sh = mux2 ln (select s.gacc (d - 5) 0 @: i.lane_s @: i.pin_s) (rxbit @: select s.gacc (d - 1) 1) in
     (* hunt: reads are not the word's until the last n (idle_lvl before)
        are its data, newest at bit 0 *)
     (* with the coder the hunt compares the cells c' (after inv and dout),
@@ -298,7 +442,7 @@ module Make (C : Hardcaml.Comb.S) = struct
     let stamp_ev = st &: ed in
     let ldep = lend &: ((s.gk <>:. 0) |: s.gfull) in
     let deposit = (lastr &: keep') |: stamp_ev |: ldep in
-    let over = deposit &: s.gres &: ~:(i.rd) in
+    let over = over ~deposit ~held:s.gres ~taken:i.rd in
     (* the bus: an item is accepted when ready *)
     let acc = w_item &: txr &: ~:lost in
     let f_n = sel_bottom i.f lb in
@@ -325,11 +469,19 @@ module Make (C : Hardcaml.Comb.S) = struct
     let late = acc &: fb Tport.f_late in
     let set = concat_lsb [ idle &: ~:(s.glast) &: ~:co; over; mis; lost; late ] in
     let clr = mux2 w_clr (sel_bottom i.f 5) (zero 5) in
-    let word_lvl = mux2 s.q0tx (mux2 con cell.lvl bit0) idle_lvl in
+    let word_lvl1 = mux2 s.q0tx (mux2 con cell.lvl bit0) idle_lvl in
+    let word_lvl = mux2 (ln &: s.q0tx) (lsb tnib) word_lvl1 in
+    (* the lanes take the pin's level outside a lanes TX word (tport's rep4) *)
+    let rep3 x = repeat x 3 in
+    let word_lane = mux2 ln (mux2 s.q0tx (select tnib 3 1) (rep3 idle_lvl)) (rep3 word_lvl1) in
     let mask_mode v =
-      (* the bits this port has (no manch 3, no lanes 15, 13 free) *)
-      v &: of_int ~width:16 (0xFFFF land lnot ((1 lsl 3) lor (1 lsl 13) lor (1 lsl 15)))
+      (* the bits this port has (no manch 3, 13 free; lanes 15 if [lanes]) *)
+      v &: of_int ~width:16 (0xFFFF land lnot ((1 lsl 3) lor (1 lsl 13) lor if p.lanes then 0 else 1 lsl 15))
     in
+    (* until on: each RX word's accumulator starts as 1 at the top (the
+       count of a word ended by until) *)
+    let marker = of_int ~width:d (1 lsl (d - 1)) in
+    let acc0 v = mux2 un marker v in
     {
       mode = mux2 (cfgw Tport.r_mode) (mask_mode i.wd) s.mode;
       xr = mux2 (cfgx Tport.x_rnet) (sel_bottom i.wd 3) s.xr;
@@ -358,7 +510,7 @@ module Make (C : Hardcaml.Comb.S) = struct
       q1rep = p1 s.q1rep f_rep; q1seg = p1 s.q1seg f_seg; q1mon = p1 s.q1mon f_mon; q1arb = p1 s.q1arb f_arb; q1raw = p1 s.q1raw f_raw; q1fol = p1 s.q1fol f_fol;
       gk = mux2 (head_from_q1 |: push0 |: rpt |: lend) (zero lb) (mux2 (bit_in &: ~:(s.gk ==: s.q0n)) (s.gk +:. 1) s.gk);
       gfull = mux2 (head_from_q1 |: push0 |: rpt |: lend |: w_stop) gnd (mux2 (perd_d &: full_after) vdd s.gfull);
-      gacc = mux2 head_from_q1 s.q1dat (mux2 push0 f_dat (mux2 bit_in acc_sh s.gacc));
+      gacc = mux2 head_from_q1 (acc0 s.q1dat) (mux2 push0 (acc0 f_dat) (mux2 (rpt &: un) marker (mux2 bit_in acc_sh s.gacc)));
       ghunt = mux2 (w_stop |: gmatch) gnd (mux2 gstart vdd s.ghunt);
       ghist = mux2 gstart (repeat idle_lvl d) (mux2 (s.ghunt &: perd) hist_new s.ghist);
       gn = mux2 acc f_n s.gn;
@@ -371,6 +523,9 @@ module Make (C : Hardcaml.Comb.S) = struct
       glvl =
         prio ~default:(mux2 (s.gseg &: s.gfol &: g_ch) (bit i.nets 3) s.glvl)
           [ (stop_like |: (idle &: ~:(s.gseg)) |: gpark, idle_lvl); (startseg, mux2 s.q0fol (bit i.nets 3) s.q0keep); (word_ev, word_lvl) ];
+      glane =
+        prio ~default:(mux2 (s.gseg &: s.gfol &: g_ch) (rep3 (bit i.nets 3)) s.glane)
+          [ (stop_like |: (idle &: ~:(s.gseg)) |: gpark, rep3 idle_lvl); (startseg, rep3 (mux2 s.q0fol (bit i.nets 3) s.q0keep)); (word_ev, word_lane) ];
       gdrv = prio ~default:s.gdrv [ (stop_like |: (idle &: ~:(s.gseg)), idle_drv); (gpark, gnd); (start |: nextb, s.q0tx) ];
       gph =
         prio ~default:s.gph

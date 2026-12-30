@@ -165,3 +165,68 @@ let () =
   Printf.printf "until: %d results (%s), the segment drives from %d (en at %d) %s\n" (List.length rs)
     (String.concat " " (List.map (fun v -> Printf.sprintf "%x" (B.to_int v)) rs)) !drive_at en_at
     (if List.length rs = 2 && !drive_at > en_at + 3 && !drive_at <= en_at + 3 + 4 + 3 then "PASS" else "FAIL")
+  ;
+  (* the count of a word ended by until (core.ml): the last result's bits
+     after the k-th are 1 0 0 ..., k in 1..3 for a 4-bit word *)
+  match rs with
+  | [ _; last ] ->
+      let v = B.to_int last in
+      let low = if v = 0 then -1 else (let rec go j = if (v lsr j) land 1 = 1 then j else go (j + 1) in go 0) in
+      let k = 3 - low in
+      Printf.printf "until count: %x, k = %d %s\n" v k (if low >= 0 && k >= 1 && k <= 3 then "PASS" else "FAIL");
+      if not (low >= 0 && k >= 1 && k <= 3) then exit 1
+  | _ -> exit 1
+
+(* F8: a port holds 2 items and 1 result, uncoupled: a Put while a result
+   is unread does not wait for the Get (coupled, this program would never
+   end: its Get comes after that Put) *)
+let () =
+  let d = { p_name = "d"; p_id = 0 } in
+  let cd = { (coder Released) with timing = Rate { a = K 2; b = K 2 } } in
+  let rd = word ~read:true (K 0) 4 in
+  let p =
+    { proc with pr_name = "core_f8"; pins = [ (d, `In) ];
+      transactions = [ { tr_name = "go"; blocks = [ { name = "a"; body = [ Config (d, cd); Put (d, rd, None); Wait ([ (Result d, None) ], None); Put (d, rd, None);
+        Get (d, r1, 4); Push (cout, R r1); Get (d, r1, 4); Push (cout, R r1); End None ] } ] } ] }
+  in
+  CI.register p;
+  let ir_pin name id = { Protodsl.Ir.pin_name = name; pin_id = id; kind = Protodsl.Ir.Input; min_gap = None } in
+  let prog = { Protodsl.Ir.prog_name = "f8"; instances = [ { i_name = "u"; process = { p_name = "core_f8"; transactions = [] }; pins = [ (ir_pin "d" 0, Ui 0) ] } ]; copies = [] } in
+  let ci = CI.create prog in
+  CI.start ci "u" "go";
+  for k = 0 to 200 do
+    let w = Array.map (fun (x : CI.out) -> CI.resolve [ x ]) (CI.outputs ci) in
+    w.(0) <- k / 4 mod 2 = 0;
+    ignore (CI.step ci w)
+  done;
+  let rs = List.filter_map (fun _ -> CI.pop ci "u" "cout") [ 1; 2; 3 ] in
+  let ok = List.length rs = 2 && CI.status ci "u" = CI.Done in
+  Printf.printf "f8: %d results, %s %s\n" (List.length rs) (if CI.status ci "u" = CI.Done then "done" else "not done") (if ok then "PASS" else "FAIL");
+  if not ok then exit 1
+
+(* lanes: a 16-bit word on 4 pins (4 cells of 4 bits, the top nibble
+   first), read back on 4 other pins in lockstep *)
+let () =
+  let pn k = { p_name = Printf.sprintf "t%d" k; p_id = k } and qn k = { p_name = Printf.sprintf "r%d" k; p_id = 4 + k } in
+  let lanes f = { (coder Low) with msb = true; timing = Rate { a = K 5; b = K 5 }; lanes = List.init 3 (fun k -> f (k + 1)) } in
+  let p =
+    { proc with pr_name = "core_lanes"; pins = List.init 4 (fun k -> (pn k, `Out)) @ List.init 4 (fun k -> (qn k, `In));
+      transactions =
+        [ { tr_name = "tx"; blocks = [ { name = "a"; body = [ Config (pn 0, lanes pn); Put (pn 0, word ~drive:true (K 0xA5C3) 16, None); Put (pn 0, Seg { level = `Low; len = K 0 }, None); End None ] } ] };
+          { tr_name = "rx"; blocks = [ { name = "a"; body = [ Config (qn 0, { (lanes qn) with idle = Released }); Put (qn 0, word ~read:true (K 0) 16, None); Get (qn 0, r1, 16); Push (cout, R r1); End None ] } ] } ] }
+  in
+  CI.register p;
+  let ip name id kind = { Protodsl.Ir.pin_name = name; pin_id = id; kind; min_gap = None } in
+  let pins = List.init 4 (fun k -> (ip (Printf.sprintf "t%d" k) k Protodsl.Ir.Output, Protodsl.Ir.Uo k)) @ List.init 4 (fun k -> (ip (Printf.sprintf "r%d" k) (4 + k) Protodsl.Ir.Input, Protodsl.Ir.Ui k)) in
+  let prog = { Protodsl.Ir.prog_name = "lanes"; instances = [ { i_name = "t"; process = { p_name = "core_lanes"; transactions = [] }; pins }; { i_name = "r"; process = { p_name = "core_lanes"; transactions = [] }; pins = List.map (fun (p, ph) -> (p, match ph with Protodsl.Ir.Uo k -> Protodsl.Ir.Uo (4 + k) | x -> x)) pins } ]; copies = [] } in
+  let ci = CI.create prog in
+  for k = 0 to 200 do
+    if k = 20 then (CI.start ci "t" "tx"; CI.start ci "r" "rx");
+    let w = Array.map (fun (x : CI.out) -> CI.resolve [ x ]) (CI.outputs ci) in
+    for j = 0 to 3 do w.(j) <- w.(8 + j) done;
+    ignore (CI.step ci w)
+  done;
+  let back = CI.pop ci "r" "cout" in
+  let ok = back = Some (B.of_int ~width:16 0xA5C3) in
+  Printf.printf "lanes: sent a5c3, got %s %s\n" (match back with Some v -> Printf.sprintf "%04x" (B.to_int v) | None -> "none") (if ok then "PASS" else "FAIL");
+  if not ok then exit 1
