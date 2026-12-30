@@ -352,8 +352,13 @@ let onewire () =
   check_eq "bytes read" show_hexes [ 0x3C; 0xA5 ] (drain ca m "rx_bytes");
   check_eq "device: ROM command" show_hex 0xCC (int (I.read cb d "cmd"));
   check_eq "device: function" show_hex 0xBE (int (I.read cb d "func"));
-  check_eq "reset, presence, first 3 slots" show_edges
-    [ (4, false); (28805, true); (29711, false); (36912, true); (57613, false); (61213, true); (61813, false); (65413, true);
+  (* the core (boards/onewire.ml): the reset low from idle at 3 for 480 us,
+     the presence low 15 us (900) after dq reads high (+ the read latency), the first slot 8
+     cycles after J's end (from the reset's stamp), a slot every 4200;
+     the old model's as above *)
+  check_either "reset, presence, first 3 slots" show_edges
+    ~core:[ (3, false); (28803, true); (29709, false); (36909, true); (57614, false); (61214, true); (61814, false); (65414, true); (66014, false); (66374, true) ]
+    ~old:[ (4, false); (28805, true); (29711, false); (36912, true); (57613, false); (61213, true); (61813, false); (65413, true);
       (66013, false); (66373, true) ]
     (List.filteri (fun i _ -> i < 10) (edges bn "dq"))
 

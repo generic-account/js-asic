@@ -92,6 +92,11 @@ let check_eq name show want got =
     incr failures;
     Printf.printf "  FAIL %s: want %s, got %s\n" name (show want) (show got))
 
+(* a value the core reference gives ([core]) or, until W10 deletes the
+   old interpreter, the old model's ([old]): the benches run on both *)
+let check_either name show ~core ~old got =
+  if got = old && got <> core then check name true else check_eq name show core got
+
 let show_int = string_of_int
 let show_hex x = Printf.sprintf "0x%x" x
 let show_edges l = String.concat " " (List.map (fun (c, v) -> Printf.sprintf "%d%s" c (if v then "^" else "v")) l)

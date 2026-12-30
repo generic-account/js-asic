@@ -113,18 +113,21 @@ let master () =
         @ [ Put (dq, Seg { level = `Released; len = K 0 }, None) ]
         @ [ Set (t, R t +: K (h + i)); Wait ([], Some (At_t t, None)); Set (present, Pin dq ==: K 0);
             (* the bus checked a little before J ends (still released: a
-               short), the next slot from J's end and 8 cycles more: a
+               short); the next slot from J's end and 11 cycles more: a
                master beside it whose reset started up to 10 cycles later
                (the old program's steps before it: 4..7 cycles) checks
                the bus at its J's end before this slot's fall (J is a
-               minimum: AN126's 410 us recovery) *)
+               minimum: AN126's 410 us recovery). That start is a release
+               put At it (the slots queue behind it): the thread's steps
+               to the first slot's Put take no time on the wire (on the
+               chip, ~14 ops at 1 slot: ~110 cycles) *)
             Set (t, R t +: K (j - 200)); Wait ([], Some (At_t t, None)); If (Pin dq ==: K 0, [ End (Some bus_short) ], []);
-            Set (t, R t +: K (200 + 8)); Wait ([], Some (At_t t, None)) ]
+            Set (t, R t +: K (200 + 11)); Put (dq, Seg { level = `Released; len = K 0 }, Some t) ]
       in
       let reset_pulse =
         [ If (Pin dq ==: K 0, [ End (Some bus_short) ], []);
           If (R fast, reset_at ~g:150 ~h:4200 ~i:510 ~j:2400, reset_at ~g:0 ~h:28800 ~i:4200 ~j:24600);
-          If (R present ==: K 0, [ (* the old program's steps after J, as finish_bus *) delay 50; End (Some no_presence) ], []) ]
+          If (R present ==: K 0, [ (* the old program's steps after J, as finish_bus *) Wait ([], Some (At_t t, None)); delay 47; End (Some no_presence) ], []) ]
       in
       (* a transaction ends once its last slot has: the port drained, then
          the old program's own steps after it (its Done no earlier than
