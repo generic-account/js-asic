@@ -136,7 +136,7 @@ module Make (C : Hardcaml.Comb.S) = struct
     let v = C.(a -: k16 1) in
     (v, C.(v <>:. 0))
 
-  (* OUT / OUTC: the word as the port gets it, wire order (LSB first):
+  (* OUT: the word as the port gets it, wire order (LSB first):
      the low n bits of r (n: 5 bits, 1..16), reversed with msb (1 bit) *)
   let out_word ~msb ~n r = C.mux2 msb (brev ~n r) C.(r &: mask16 n)
 
