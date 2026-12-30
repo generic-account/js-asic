@@ -26,11 +26,10 @@ let mnemonic (o : B.op) =
 
 let candidates = [ "INC"; "POP?"; "POP2?"; "SAR"; "TST"; "ADDC"; "SUBC"; "CMPC"; "SEL"; "INS"; "BREV"; "CIN_cnt"; "pin_low_src"; "WAIT_two_events" ]
 
-let report programs =
+let report_ir programs =
   let lookup (ii : Protodsl.Ir.instance) = Option.map (fun (pr, (r : Jscore_boards.Registry.entry)) -> (pr, r.min_period)) (Jscore_boards.Registry.lookup ii) in
   List.iter
-    (fun (name, p) ->
-      let ir = Protodsl.Proto.ir p in
+    (fun (name, ir) ->
       let old = Barrel.compile_program name ir in
       List.iter (fun (ii : Protodsl.Ir.instance) -> if lookup ii = None then Printf.printf "%-14s %-16s NO CORE VERSION (process %s)\n" name ii.i_name ii.process.p_name) ir.instances;
       match CB.compile_program ~lookup ~board:name ir old with
@@ -62,3 +61,7 @@ let report programs =
           | b -> Printf.printf "%-14s image %s: %s\n" name Chip_pkg.Pkg.current.name (if b.problems = [] then Printf.sprintf "fits (%d words, %d slots)" b.words b.slots_used else "REFUSED: " ^ String.concat "; " b.problems)
           | exception e -> Printf.printf "%-14s image EXCEPTION %s\n" name (Printexc.to_string e)))
     programs
+
+(* programs as the old DSL declares them ([report_ir]: as IR, the
+   dsl/heldout benches' [program] gives) *)
+let report programs = report_ir (List.map (fun (n, p) -> (n, Protodsl.Proto.ir p)) programs)

@@ -182,6 +182,6 @@ let%transaction bus_reset = [ drive vtx low; hold (ms 100); drive vtx high; hold
 
 let%process mdb_vmc = [ command; bus_reset ]
 
-let%program mdb_board = chip ~engines:Chip.[ times 2 full ] [ place mdb_vmc [ vtx => uo 0; vrx => ui 0 ]; place mdb_peripheral [ ptx => uio 1; prx => ui 1 ] ]
+let%program mdb_board = chip [ place mdb_vmc [ vtx => uo 0; vrx => ui 0 ]; place mdb_peripheral [ ptx => uio 1; prx => ui 1 ] ]
 
 let programs = [ ("mdb", mdb_board) ]

@@ -3,7 +3,7 @@
    schedule; the decoders' last report must be the net count, and each
    index latch the count at the index position. *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 
@@ -50,7 +50,7 @@ let run_dec name prog inst ~fifo ~index ~edge_cycles ~moves =
 
 let moves = [ 1000; -437; 250; -1200 ]
 
-let () =
+let run () =
   List.iter
     (fun ec ->
       run_dec "v1 (one loop, pins vs vars)" Quad_enc.quad_board "quad_decoder" ~fifo:"position" ~index:"index_latch" ~edge_cycles:ec ~moves;
@@ -58,4 +58,4 @@ let () =
       run_dec "v2 quiet (no motion reports)" Quad_enc.quad_quiet_board "quad_fast_quiet" ~fifo:"position2" ~index:"index2" ~edge_cycles:ec ~moves;
       run_dec "lean (no checks, no index)" Quad_enc.quad_lean_board "quad_lean" ~fifo:"lposition" ~index:"" ~edge_cycles:ec ~moves)
     [ 600; 60 ];
-  exit (if !failures = 0 then 0 else 1)
+  ()

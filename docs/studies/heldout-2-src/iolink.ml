@@ -215,11 +215,10 @@ let%transaction device =
 
 let%process iolink_device = [ device ]
 
-let%program iolink_board = chip ~engines:Chip.[ full ] [ place iolink_master [ txd => uo 0; en => uo 1; rxd => ui 0 ] ]
+let%program iolink_board = chip [ place iolink_master [ txd => uo 0; en => uo 1; rxd => ui 0 ] ]
 
 let%program iolink_loop =
-  chip ~engines:Chip.[ times 2 full ]
-    [ place iolink_master [ txd => uo 0; en => uo 1; rxd => ui 0 ];
+  chip [ place iolink_master [ txd => uo 0; en => uo 1; rxd => ui 0 ];
       place iolink_device [ dtx => uo 2; den => uo 3; drx => ui 1 ] ]
 
 let programs = [ ("iolink", iolink_board); ("iolink_loop", iolink_loop) ]

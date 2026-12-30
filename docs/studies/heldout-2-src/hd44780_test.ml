@@ -4,7 +4,7 @@
    the datasheet requires (tAS, PWEH, tcycE, tDSW, tH) and that nothing is
    written while BF = 1. *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 
@@ -115,7 +115,7 @@ let lcd_out k b t =
   | Some (f, u, n) when t >= f && t <= u -> Some { I.value = (n lsr k) land 1 = 1; enable = true }
   | _ -> None
 
-let () =
+let run () =
   let bn =
     bench [ Proto.ir Hd44780.hd44780_board ]
       [ ("rs", [ (0, uo 0) ]); ("rw", [ (0, uo 1) ]); ("e", [ (0, uo 2) ]); ("d4", [ (0, uio 0) ]); ("d5", [ (0, uio 1) ]); ("d6", [ (0, uio 2) ]); ("d7", [ (0, uio 3) ]) ]
@@ -170,4 +170,4 @@ let () =
   check "BF was polled while busy" (m.busy_reads > 0);
   List.iter print_endline (List.rev m.violations);
   check "no timing or busy violations" (m.violations = []);
-  exit (if !failures = 0 then 0 else 1)
+  ()

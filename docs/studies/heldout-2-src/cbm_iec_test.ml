@@ -4,7 +4,7 @@
    EOI "!" / UNTALK. Device 9 must acknowledge ATN and stay out. Then a
    controller alone: Not_present. *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 
@@ -12,7 +12,7 @@ let uio = Proto.uio
 let us n = n * 60
 let level_at edges t = List.fold_left (fun v (c, l) -> if c <= t then l else v) true edges
 
-let () =
+let run () =
   let bn =
     bench [ Proto.ir Cbm_iec.iec_loop_board; Proto.ir Cbm_iec.iec_device_board ]
       [ ("atn", [ (0, uio 0); (1, uio 0) ]); ("clk", [ (0, uio 1); (1, uio 1) ]); ("data", [ (0, uio 2); (1, uio 2) ]) ]
@@ -75,4 +75,4 @@ let () =
   run bn2 1;
   run_until ~limit:200_000 bn2 (fun () -> I.status c2 "controller" <> I.Busy);
   check "no device: Not_present" (I.status c2 "controller" = I.Failed 0);
-  exit (if !failures = 0 then 0 else 1)
+  ()
