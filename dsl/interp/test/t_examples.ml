@@ -165,8 +165,13 @@ let spi_bytes bn rises =
    T2 (from 500): target 2 (ui 3) reads (0x85): its bytes 0xC3, 0x3C; target
    1 stays off MISO, so no conflict. MISO changes 3 cycles after the SCK
    fall on the wire (seen 2 late, issued 1 before the wire): spi.ml's
-   change edge. T3 (from 1000): both selected, both read: both drive MISO,
-   a bus conflict; the first in the chip's order (target 1, 0xF0) drives. *)
+   change edge. MISO is a pin each (uio 0, uio 1: a chip pin has one
+   driver) tied on the board (the net miso). T3 (from 1000): both
+   selected, both read: both drive the tied net, a contention outside
+   the chip; the bench's net resolves low first (0xF0 and 0x0F: 0x00).
+   The pads' conflict flag is not checked: the core reference sets it
+   for a pad driving against its net, the old one for two drivers of a
+   chip pin, which the board no longer has. *)
 let spi_pair () =
   print_endline "spi_pair (board): two targets on one MISO";
   let n = 1600 and half = 8 in
@@ -176,7 +181,7 @@ let spi_pair () =
   let r3 = spi_xfer m ~half ~at:1000 ~cs:[ 0; 1 ] [ 0x80; 0 ] in
   let bn =
     bench [ Proto.ir Boards.spi_pair ]
-      [ ("sck", [ (0, ui 0) ]); ("mosi", [ (0, ui 1) ]); ("cs1", [ (0, ui 2) ]); ("cs2", [ (0, ui 3) ]); ("miso", [ (0, uio 0) ]) ]
+      [ ("sck", [ (0, ui 0) ]); ("mosi", [ (0, ui 1) ]); ("cs1", [ (0, ui 2) ]); ("cs2", [ (0, ui 3) ]); ("miso", [ (0, uio 0); (0, uio 1) ]) ]
   in
   drive bn "sck" (play m.sck);
   drive bn "mosi" (play m.mosi);
@@ -204,16 +209,14 @@ let spi_pair () =
   List.iter (fun v -> ignore (I.push c0 t1 "read_data" (bits 8 v))) [ 0xF0 ];
   List.iter (fun v -> ignore (I.push c0 t2 "read_data" (bits 8 v))) [ 0x0F ];
   run bn (n - 900);
-  check_eq "T3: both drive; target 1 wins" show_hexes [ 0xFF; 0xF0 ] (spi_bytes bn r3);
-  check "T3: bus conflict flagged on uio 0" (I.conflict c0 (uio 0));
-  I.clear_conflict c0 (uio 0);
-  check "conflict cleared" (not (I.conflict c0 (uio 0)));
+  check_eq "T3: both drive the tied net; low wins" show_hexes [ 0xFF; 0x00 ] (spi_bytes bn r3);
   List.iter (fun t -> check_eq (t ^ " still serving") show_status I.Busy (I.status c0 t)) [ t1; t2 ]
 
 (* ---------------- i2c_pair: controller and target on one chip ---------------- *)
 
-(* Both nodes on uio 0 / uio 1 of one chip (a wired AND inside the chip).
-   Node 1 reads register 0x07 of device 0x50; node 2 is that target. The
+(* The nodes on pins of their own (node 1 uio 0 / uio 1, node 2 uio 2 /
+   uio 3: a chip pin has one driver), tied on the board (the nets sda and
+   scl: the wired AND outside the chip). Node 1 reads register 0x07 of device 0x50; node 2 is that target. The
    bus's timing against UM10204 Table 10, Fast-mode (in cycles of 16.7
    ns): t_HD;STA >= 0.6 us (36), t_LOW >= 1.3 us (78), t_HIGH >= 0.6 us
    (36), f_SCL <= 400 kHz (period >= 150), t_SU;STA >= 36, t_SU;STO >= 36,
@@ -221,7 +224,7 @@ let spi_pair () =
    the repeated START and STOP. *)
 let i2c_pair () =
   print_endline "i2c_pair (board): node 1 reads node 2's register";
-  let bn = bench [ Proto.ir Boards.i2c_pair ] [ ("sda", [ (0, uio 0) ]); ("scl", [ (0, uio 1) ]) ] in
+  let bn = bench [ Proto.ir Boards.i2c_pair ] [ ("sda", [ (0, uio 0); (0, uio 2) ]); ("scl", [ (0, uio 1); (0, uio 3) ]) ] in
   let c0 = chip bn 0 and a = "i2c_node#1" and b = "i2c_node#2" in
   I.write c0 a "device" (bits 7 0x50);
   I.write c0 a "register" (bits 8 0x07);

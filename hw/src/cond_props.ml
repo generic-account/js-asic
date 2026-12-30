@@ -6,25 +6,26 @@
    pins, tbase, reads, at any time); [ok] must hold in every cycle after
    the first ([clear], the unit's reset, is held in cycle 0).
 
-   A ghost written from cond.ml's spec (§1, §3) in its own terms: config as
-   written by the bus, source values from the ghost's own sources (the pins,
-   the ghost's flags, the ghost entries' outs: chaining is end to end, not
-   per entry), a history of each entry's L over the last 8 cycles (with
-   validity since reset), the filter as "flip when the last N L differ from
-   f", the counter recurrence per mode, fired and stamp from the ghost's
-   out and its previous value. [ok] says:
-   1. level, lut (L), fired, flags and rdata equal the ghost's in every cycle: exact
-      fire timing (rise of out, the cycle after), stickiness (cleared only
-      by CLR, a rise in the CLR's cycle kept), stamp = tbase of the rise,
-      the filter, the counter in all modes, chaining, soft flags.
+   The ghost is the entry's contract itself, hw/src/cond_spec.ml
+   (Cond_spec.Make (Signal) at this size: L, the counter and its tick in
+   every mode, out, fired, the stamp), stepped per entry on the ghost's
+   own sources. Hand-written here only what the spec does not define:
+   the bus (config as written, CLR, SFLG and the soft flags), the source
+   map (pins, flags, the entries' outs: chaining end to end), the RTL's
+   N-cycle filter (f flips when the last N L differ from it; a history of
+   L over 8 cycles, fed to the spec's step as its f), rdata and the pads.
+   [ok] says:
+   1. level, lut (L), fired, flags and rdata equal the ghost's in every
+      cycle (exact fire timing, stickiness, stamp, filter, counter,
+      chaining, soft flags).
    1b. Pads: pad_en, pad_o, pad_oe are the PAD-written entry's level
       (push-pull, or open drain: low or released) one cycle later.
-   2. Held, declaratively: in held mode, at least thr cycles after the
-      last ctl write or CLR of cnt, with tick select 0, out(t) =
-      f(t-thr) & .. & f(t) (f's history kept here); with any tick u,
-      out(t) = f(t) & (run(t) >= thr * u), run(t) the cycles before t
-      since the last zeroing that f was 1 without a break (cond.ml
-      section 1: the held time is exact, thr * u).
+   2. Held, declaratively (a check of the spec's recurrence, not a
+      definition): in held mode, at least thr cycles after the last ctl
+      write or CLR of cnt, with tick select 0, out(t) = f(t-thr) & .. &
+      f(t); with any tick u, out(t) = f(t) & (run(t) >= thr * u), run(t)
+      the cycles before t since the last zeroing that f was 1 without a
+      break (cond.ml section 1: the held time is exact, thr * u).
    3. Helpers for induction: the unit's f, cnt, out_prev, stamps, source
       prevs equal the ghost's, and its filter count equals the run of the
       last L's differing from f (< 8). *)
@@ -75,6 +76,8 @@ end
 module O = struct
   type 'a t = { ok : 'a } [@@deriving hardcaml]
 end
+
+module CS = Cond_spec.Make (Signal)
 
 let all l = List.fold l ~init:vdd ~f:( &: )
 let ( ==> ) a b = ~:a |: b
@@ -156,37 +159,43 @@ let create (i : _ I.t) : _ O.t =
     check (ust.lut_cfg ==: glut);
     if has_filt then check (uresize ust.nm1_cfg 4 +:. 1 ==: gn);
     if has_cnt then check (ust.mode_cfg ==: gmode &: (ust.thr_cfg ==: gthr) &: (ust.ts_cfg ==: gts));
-    (* a, a', b, b' *)
-    let vals =
-      List.mapi gsel ~f:(fun j s ->
-        let v = source s in
-        let pv = r v in
-        check (List.nth_exn ust.pv j ==: pv);
-        v, pv)
-    in
-    let a, a' = List.nth_exn vals 0
-    and b, b' = List.nth_exn vals 1 in
-    (* L as a sum of minterms of the table *)
-    let l =
-      List.fold (List.init 16 ~f:Fn.id) ~init:gnd ~f:(fun acc n ->
-        let lit k x = if (n lsr k) land 1 = 1 then x else ~:x in
-        acc |: (bit glut n &: lit 0 a &: lit 1 a' &: lit 2 b &: lit 3 b'))
-    in
-    (* L history: hist.(k) = L(t-1-k), valid.(k) = that cycle was after reset *)
+    (* the ghost: the entry's contract (hw/src/cond_spec.ml) at this size *)
+    let cfg = { CS.lut = glut; mode = gmode; thr = gthr; ts = gts } in
+    let reset = CS.reset_n ~cnt_bits:cb ~tick:p.tick ~tb:p.tb in
+    let gs = CS.map (fun x -> wire (width x)) reset in
+    let a = source (List.nth_exn gsel 0)
+    and b = source (List.nth_exn gsel 1) in
+    check (List.nth_exn ust.pv 0 ==: gs.pa);
+    check (List.nth_exn ust.pv 1 ==: gs.pb);
+    let l = CS.lut cfg gs ~a ~b in
+    (* the filter (not in the spec: the RTL's, some packages): f flips to
+       L when the last N L differ from it. L history: hist.(k) = L(t-1-k),
+       valid.(k) = that cycle was after reset *)
+    let f = gs.f in
     let hist = Array.init depth ~f:(fun _ -> wire 1) in
     let valid = Array.init depth ~f:(fun _ -> wire 1) in
     Array.iteri hist ~f:(fun k h -> h <== r (if k = 0 then l else hist.(k - 1)));
     Array.iteri valid ~f:(fun k v -> v <== r (if k = 0 then vdd else valid.(k - 1)));
     Array.iteri valid ~f:(fun k v -> if k > 0 then check (v ==> valid.(k - 1)));
-    (* filter *)
-    let f = wire 1 in
     let differs k = valid.(k) &: (hist.(k) ^: f) in
     let window_ok =
       (* all of L(t-N+1) .. L(t-1) differ from f *)
       all (List.init depth ~f:(fun k -> (gn >:. k + 1) ==> differs k))
     in
     let flip = (l ^: f) &: window_ok in
-    f <== r (mux2 flip l f);
+    let zero_it = (w_clr &: wb (8 + e)) |: cfgw e Cond.f_ctl in
+    let next =
+      CS.step
+        ~f:(fun _ -> mux2 flip l f)
+        cfg
+        gs
+        ~a
+        ~b
+        ~clr_fired:(w_clr &: wb e)
+        ~clr_cnt:zero_it
+        ~tbase:i.tbase
+    in
+    ignore (CS.map2 (fun x n -> x <== r n; x) gs next : CS.state);
     check (ust.f ==: f);
     (* the filter's count is the run of L's differing from f *)
     let run =
@@ -195,39 +204,11 @@ let create (i : _ I.t) : _ O.t =
     in
     check (run <:. depth);
     if has_filt then check (uresize ust.cf 4 ==: run);
-    (* counter *)
-    let cnt = wire cb in
-    let zero_it = (w_clr &: wb (8 + e)) |: cfgw e Cond.f_ctl in
-    (* the tick: u = 1, 2, 4 (ts 0, 1, 2-3); the u-th cycle of each u of
-       f's run since its start (gpre: that run mod 4) *)
-    let gpre = wire 2 in
-    gpre <== r (mux2 (zero_it |: ~:f) (zero 2) (gpre +:. 1));
+    let cnt = gs.cnt
+    and gpre = gs.pre in
     if has_cnt then check (ust.pre ==: gpre);
-    let tk = (gts ==:. 0) |: ((gts ==:. 1) &: bit gpre 0) |: ((gts >=:. 2) &: (gpre ==:. 3)) in
-    let f_c = uresize (f &: tk) cb in
-    let sat x = mux2 (x >:. maxc) (of_int ~width:(cb + 1) maxc) x in
-    let wide x = uresize x (cb + 1) in
-    let next =
-      mux
-        gmode
-        [ zero cb
-        ; mux2 f (sel_bottom (sat (wide cnt +: uresize tk (cb + 1))) cb) (zero cb)
-        ; cnt +: f_c
-        ; sel_bottom (sat (wide cnt +: wide f_c)) cb
-        ]
-    in
-    cnt <== r (mux2 zero_it (zero cb) next);
     if has_cnt then check (ust.cnt ==: cnt);
-    let ge = cnt >=: gthr in
-    let out =
-      if has_cnt
-      then
-        (gmode ==:. Cond.m_plain &: f)
-        |: (gmode ==:. Cond.m_held &: f &: ge)
-        |: (gmode ==:. Cond.m_count &: f)
-        |: (gmode ==:. Cond.m_count_to &: ge)
-      else f
-    in
+    let out = CS.out cfg gs in
     List.nth_exn gouts e <== out;
     (* 2. held, declaratively: f's history and the age of the setting *)
     if has_cnt
@@ -259,12 +240,9 @@ let create (i : _ I.t) : _ O.t =
       in
       check ((gmode ==:. Cond.m_held &: (gts ==:. 0)) ==> (cnt ==: hrun)));
     (* fired, stamp *)
-    let out_prev = r out in
-    check (ust.out_prev ==: out_prev);
-    let rise = out &: ~:out_prev in
-    let fired = wire 1 in
-    fired <== r (rise |: (fired &: ~:(w_clr &: wb e)));
-    let stamp = r ~enable:rise i.tbase in
+    check (ust.out_prev ==: gs.out_prev);
+    let fired = gs.fired
+    and stamp = gs.stamp in
     if has_stamp then check (ust.stamp ==: stamp);
     let rd =
       mux2

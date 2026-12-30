@@ -21,6 +21,21 @@ let m_sender () =
                   [ Config (tx, coder ~idle:High ~msb:true ~code:Linecoder.manchester (rate (K 5) (K 5)));
                     Put (tx, tx_word ~last:true (R b) 8, None) ] } ] } ])
 
+(* t_fuzz.ml's mskip (r4-fuzz3 F1): a skip of one bit, then d4. The
+   output's idle is high (driven: a uo pin); the skip is the line at its
+   idle level for a bit (a Seg), then the word, from the segment's level *)
+let m_skipper () =
+  let o = pin "o" in
+  proc "manch_skipper" [ (o, `Out) ] (fun () ->
+      let d4 = param "d4" 4 in
+      [ { tr_name = "manch_skip";
+          blocks =
+            [ { name = "send";
+                body =
+                  [ Config (o, coder ~idle:High ~msb:true ~code:Linecoder.manchester (rate (K 5) (K 5)));
+                    Put (o, Seg { level = `High; len = K 20 }, None);
+                    Put (o, tx_word ~last:true (R d4) 4, None) ] } ] } ])
+
 (* the old receive waits for rx's fall (a 1's first half from idle high),
    then reads: here the word starts at that fall (start_on), each fall
    re-times the cell (resync; a Manchester fall is always a cell boundary) *)

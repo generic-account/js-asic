@@ -37,6 +37,7 @@ let lx_empty = { arrays = []; shared = []; flag_ids = [] }
 type t = {
   homes : ((int * int) * home) list; (* (IR reg id, 16-bit word k) -> where it lives *)
   chans : int list; (* the code's channel index i -> the IR chan_id *)
+  depths : (int * int) list; (* IR chan_id -> its ring's depth in 16-bit words, where the code sets it (a core process's channel; else the IR's) *)
   ports : (int list * int list * int option) list; (* the code's line k -> (tx pins, rx pins, clock pin), chip ports (Bisa.port_of_pin) *)
   tables : (int * int list) list; (* LDX tables: offset from [table_base], the words *)
   nets : int list; (* the code's chip net k (PCFG mode csel, rnet) -> its condition entry (a plain copy of the pin) *)
@@ -52,4 +53,4 @@ type t = {
 (* LDX table words: [table_base + off] (Barrel_lower.mux) *)
 let table_base = 0x200
 
-let empty = { homes = []; chans = []; ports = []; tables = []; nets = []; conds = []; flags = 0; co = []; boot = []; cond_init = []; pneeds = []; lx = lx_empty }
+let empty = { homes = []; chans = []; depths = []; ports = []; tables = []; nets = []; conds = []; flags = 0; co = []; boot = []; cond_init = []; pneeds = []; lx = lx_empty }

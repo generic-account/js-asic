@@ -6,6 +6,9 @@ open Core
 module CI = Core_interp
 module B = Hardcaml.Bits
 
+(* the instances' core version: the process of that name *)
+let lookup1 (p : process) (ii : Protodsl.Ir.instance) = if ii.process.p_name = p.pr_name then Some p else None
+
 let reg ?(w = 16) ?(kind = `Var) id name = { r_name = name; r_id = id; r_width = w; r_kind = kind }
 let tx = { p_name = "tx"; p_id = 0 } and rx = { p_name = "rx"; p_id = 1 }
 let cin = { c_name = "cin"; c_id = 0; to_host = false; depth = 4 }
@@ -55,12 +58,12 @@ let () =
       copies = [];
     }
   in
-  CI.register proc;
-  let ci = CI.create prog in
+  let lookup = lookup1 proc in
+  let ci = CI.create ~lookup prog in
   (* two instances' transactions: one thread an instance, so run tx and rx in two placements *)
   ignore ci;
   let prog2 = { prog with instances = [ { (List.hd prog.instances) with i_name = "t" }; { (List.hd prog.instances) with i_name = "r"; pins = [ (ir_pin "tx" 0, Uo 1); (ir_pin "rx" 1, Ui 0) ] } ] } in
-  let c = CI.create prog2 in
+  let c = CI.create ~lookup prog2 in
   CI.start c "t" "tx";
   CI.start c "r" "rx";
   let bytes = [ 0x55; 0xA3; 0x00; 0xFF ] in
@@ -97,11 +100,11 @@ let coded name (code : Linecoder.t) =
         ];
     }
   in
-  CI.register p;
+  let lookup = lookup1 p in
   let ir_pin name id = { Protodsl.Ir.pin_name = name; pin_id = id; kind = Protodsl.Ir.Output; min_gap = None } in
   let i n pins = { Protodsl.Ir.i_name = n; process = { p_name = "core_coded"; transactions = [] }; pins } in
   let prog = { Protodsl.Ir.prog_name = "coded"; instances = [ i "t" [ (ir_pin "tx" 0, Uo 0); (ir_pin "rx" 1, Ui 1) ]; i "r" [ (ir_pin "tx" 0, Uo 1); (ir_pin "rx" 1, Ui 0) ] ]; copies = [] } in
-  let c = CI.create prog in
+  let c = CI.create ~lookup prog in
   let lv = Array.make 400 false in
   for k = 0 to 399 do
     if k = 20 then (CI.start c "t" "tx"; CI.start c "r" "rx");
@@ -145,10 +148,10 @@ let () =
       transactions = [ { tr_name = "go"; blocks = [ { name = "a"; body = [ Config (d, cd); Put (d, rd, None); Put (d, Seg { level = `High; len = K 0 }, None);
         Get (d, r1, 4); Push (cout, R r1); Get (d, r1, 4); Push (cout, R r1); Wait ([ (Taken d, None) ], None); End None ] } ] } ] }
   in
-  CI.register p;
+  let lookup = lookup1 p in
   let ir_pin name id = { Protodsl.Ir.pin_name = name; pin_id = id; kind = Protodsl.Ir.Inout; min_gap = None } in
   let prog = { Protodsl.Ir.prog_name = "until"; instances = [ { i_name = "u"; process = { p_name = "core_until"; transactions = [] }; pins = [ (ir_pin "d" 0, Uio 0); (ir_pin "en" 1, Ui 0) ] } ]; copies = [] } in
-  let ci = CI.create prog in
+  let ci = CI.create ~lookup prog in
   CI.start ci "u" "go";
   let drive_at = ref (-1) and en_at = 100 in
   for k = 0 to 200 do
@@ -189,10 +192,10 @@ let () =
       transactions = [ { tr_name = "go"; blocks = [ { name = "a"; body = [ Config (d, cd); Put (d, rd, None); Wait ([ (Result d, None) ], None); Put (d, rd, None);
         Get (d, r1, 4); Push (cout, R r1); Get (d, r1, 4); Push (cout, R r1); End None ] } ] } ] }
   in
-  CI.register p;
+  let lookup = lookup1 p in
   let ir_pin name id = { Protodsl.Ir.pin_name = name; pin_id = id; kind = Protodsl.Ir.Input; min_gap = None } in
   let prog = { Protodsl.Ir.prog_name = "f8"; instances = [ { i_name = "u"; process = { p_name = "core_f8"; transactions = [] }; pins = [ (ir_pin "d" 0, Ui 0) ] } ]; copies = [] } in
-  let ci = CI.create prog in
+  let ci = CI.create ~lookup prog in
   CI.start ci "u" "go";
   for k = 0 to 200 do
     let w = Array.map (fun (x : CI.out) -> CI.resolve [ x ]) (CI.outputs ci) in
@@ -215,11 +218,11 @@ let () =
         [ { tr_name = "tx"; blocks = [ { name = "a"; body = [ Config (pn 0, lanes pn); Put (pn 0, word ~drive:true (K 0xA5C3) 16, None); Put (pn 0, Seg { level = `Low; len = K 0 }, None); End None ] } ] };
           { tr_name = "rx"; blocks = [ { name = "a"; body = [ Config (qn 0, { (lanes qn) with idle = Released }); Put (qn 0, word ~read:true (K 0) 16, None); Get (qn 0, r1, 16); Push (cout, R r1); End None ] } ] } ] }
   in
-  CI.register p;
+  let lookup = lookup1 p in
   let ip name id kind = { Protodsl.Ir.pin_name = name; pin_id = id; kind; min_gap = None } in
   let pins = List.init 4 (fun k -> (ip (Printf.sprintf "t%d" k) k Protodsl.Ir.Output, Protodsl.Ir.Uo k)) @ List.init 4 (fun k -> (ip (Printf.sprintf "r%d" k) (4 + k) Protodsl.Ir.Input, Protodsl.Ir.Ui k)) in
   let prog = { Protodsl.Ir.prog_name = "lanes"; instances = [ { i_name = "t"; process = { p_name = "core_lanes"; transactions = [] }; pins }; { i_name = "r"; process = { p_name = "core_lanes"; transactions = [] }; pins = List.map (fun (p, ph) -> (p, match ph with Protodsl.Ir.Uo k -> Protodsl.Ir.Uo (4 + k) | x -> x)) pins } ]; copies = [] } in
-  let ci = CI.create prog in
+  let ci = CI.create ~lookup prog in
   for k = 0 to 200 do
     if k = 20 then (CI.start ci "t" "tx"; CI.start ci "r" "rx");
     let w = Array.map (fun (x : CI.out) -> CI.resolve [ x ]) (CI.outputs ci) in
@@ -244,11 +247,11 @@ let () =
         { tr_name = "tx"; blocks = { name = "init"; body = [ Config (tx, coder High) ] } :: Lib.unpack_bytes ~name:"u" cin ~count ~word:wd ~byte send }
         :: List.tl proc.transactions }
   in
-  CI.register p;
+  let lookup = lookup1 p in
   let ir_pin name id = { Protodsl.Ir.pin_name = name; pin_id = id; kind = Protodsl.Ir.Output; min_gap = None } in
   let i n pins = { Protodsl.Ir.i_name = n; process = { p_name = "core_packed"; transactions = [] }; pins } in
   let prog = { Protodsl.Ir.prog_name = "packed"; instances = [ i "t" [ (ir_pin "tx" 0, Uo 0); (ir_pin "rx" 1, Ui 1) ]; i "r" [ (ir_pin "tx" 0, Uo 1); (ir_pin "rx" 1, Ui 0) ] ]; copies = [] } in
-  let c = CI.create prog in
+  let c = CI.create ~lookup prog in
   CI.start c "t" "tx";
   CI.start c "r" "rx";
   let frames = [ [ 0x48; 0x69; 0x21 ]; [ 0x00; 0xFF ] ] in
