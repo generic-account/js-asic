@@ -1,6 +1,10 @@
 ; The boards in the core (dsl/core/core.ml + lib.ml), one module per
 ; board (or family), and the registry from the OLD DSL process name to its
 ; core version (registry.ml): what e2e's E2E_CORE hook compiles instead.
+; heldout/: the held-out protocols (docs/studies/heldout-5.md), each the
+; core version of a docs/studies/heldout-N-src process.
+(include_subdirs unqualified)
+
 (library
  (name jscore_boards)
  (libraries jscore linecoder protodsl jscore_compile))

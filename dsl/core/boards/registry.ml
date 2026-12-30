@@ -66,7 +66,7 @@ let all =
     ("receiver", { make = Dmx512.receiver; min_period = []; assume = [] });
     ("master", { make = Modbus.master; min_period = []; assume = [] });
     ("lin_node", { make = Lin.node; min_period = []; assume = [] }) ]
-  @ List.map (fun (n, make, min_period) -> (n, { make; min_period; assume = [] })) (Misc.all @ Misc_paths.all @ Misc_lower.all @ Misc_fuzz.all)
+  @ List.map (fun (n, make, min_period) -> (n, { make; min_period; assume = [] })) (Misc.all @ Misc_paths.all @ Misc_lower.all @ Misc_fuzz.all @ Heldout_boards.all)
 
 (* an old instance's core version: the first entry of its process's name
    whose host names match (the one definition e2e, the core bench and

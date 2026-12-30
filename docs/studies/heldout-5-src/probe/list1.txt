@@ -1,0 +1,1 @@
+# NAME SRC E2E_MAX_CYCLES [bench env]: set 1 on the core
