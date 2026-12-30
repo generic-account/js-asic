@@ -34,6 +34,7 @@ type t = {
   sim : Sim.t;
   i : Bits.t ref Bc.I.t;
   o : Bits.t ref Bc.O.t;
+  o_after : Bits.t ref Bc.O.t; (* the outputs after the edge: the next cycle's drive (the pads are registered) *)
   img : H.image;
   trace : Trace.t;
   rec_ : Trace.pins;
@@ -68,6 +69,10 @@ type t = {
      [now]): op, instance, name, the value (None: a pop given up) *)
   mutable on_cycle : int -> bool array -> unit;
   mutable on_host : string -> string -> string -> string option -> unit;
+  (* r5-w8b: the closed-loop peers (e2e/interp.ml, worlds): from go on,
+     each cycle's levels in from the bench's and the chip's drive in this
+     cycle ([drive]) *)
+  mutable inputs : bool array -> bool array;
   uid : int; (* r4-oracles / r4-fuzz3: the chip's number, in creation order (the host's half words, [key_of]) *)
 }
 
@@ -124,6 +129,7 @@ let create img =
       sim;
       i = Cs.inputs sim;
       o = Cs.outputs ~clock_edge:Before sim;
+      o_after = Cs.outputs ~clock_edge:After sim;
       img;
       trace = Trace.create ();
       rec_ = Trace.pins (Trace.create ());
@@ -154,6 +160,7 @@ let create img =
       arm = None;
       on_cycle = (fun _ _ -> ());
       on_host = (fun _ _ _ _ -> ());
+      inputs = Fun.id;
       uid = (incr chip_n; !chip_n);
     }
   in
@@ -224,23 +231,37 @@ let end_frame t =
 
 (* one cycle: the bench's levels in, the chip's pins out (what it does to
    them in this cycle) *)
+(* the protocol pins (the IR's indexes) as (value, enable): uo 0..6,
+   uio 0..7; the host's (uo 7) and the inputs not *)
+let pins_of (o : Bits.t ref Bc.O.t) =
+  let uo = value o.uo_out and uo_ = value o.uio_out and oe = value o.uio_oe in
+  Array.init 24 (fun p ->
+      if p < 8 then (false, false)
+      else if p < 15 then ((uo lsr (p - 8)) land 1 = 1, true)
+      else if p = 15 then (false, false) (* uo7: the host's miso *)
+      else ((uo_ lsr (p - 16)) land 1 = 1, (oe lsr (p - 16)) land 1 = 1))
+
+(* what the chip drives in the cycle about to run (the pads' registers) *)
+let drive t = pins_of t.o_after
+
 let cycle t =
   next_frame t;
   let cs, sclk, mosi, sample = if t.cur <> None && t.spi_at < Array.length t.spi then t.spi.(t.spi_at) else (false, false, false, false) in
   let b x k = if x then 1 lsl k else 0 in
   let ui = ref (b (not cs) 7 lor b sclk 5 lor b mosi 6) in
+  let levels = if started t then t.inputs t.levels else t.levels in
   for k = 0 to 4 do
-    if t.levels.(k) then ui := !ui lor (1 lsl k)
+    if levels.(k) then ui := !ui lor (1 lsl k)
   done;
   let uio = ref 0 in
   for k = 0 to 7 do
-    if t.levels.(16 + k) then uio := !uio lor (1 lsl k)
+    if levels.(16 + k) then uio := !uio lor (1 lsl k)
   done;
   t.i.ui_in := Bits.of_int ~width:8 !ui;
   t.i.uio_in := Bits.of_int ~width:8 !uio;
   let tbl () = match t.table with Some r -> Some (Cs.Reg.to_bits r) | None -> None in
   let before = if t.arm <> None then tbl () else None in
-  if started t && now t >= 0 then t.on_cycle (now t) t.levels;
+  if started t && now t >= 0 then t.on_cycle (now t) levels;
   sim_cycle t.sim t.i;
   (* the cycle-0 rule: the port bus's first item write after go (W) *)
   (match (t.p_wr, t.p_op, t.first_wr) with
@@ -257,14 +278,7 @@ let cycle t =
   | _ -> ());
   if sample then t.rx <- (value t.o.uo_out lsr 7 land 1 = 1) :: t.rx;
   (* the pins *)
-  let uo = value t.o.uo_out and uo_ = value t.o.uio_out and oe = value t.o.uio_oe in
-  let outs =
-    Array.init 24 (fun p ->
-        if p < 8 then (false, false)
-        else if p < 15 then ((uo lsr (p - 8)) land 1 = 1, true)
-        else if p = 15 then (false, false) (* uo7: the host's miso *)
-        else ((uo_ lsr (p - 16)) land 1 = 1, (oe lsr (p - 16)) land 1 = 1))
-  in
+  let outs = pins_of t.o in
   if started t then Trace.sample t.rec_ (now t) outs;
   (* the ready measure: each started thread's first item (Barrel_image.first_item) in X *)
   (match (t.x_v, t.x_t, t.x_pc) with

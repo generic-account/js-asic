@@ -164,7 +164,19 @@ two sides: the interpreter itself, and one RTL chip per bench chip
 
 - The interpreter answers every call and drives the bench. The RTL
   therefore sees the bench interpreter's world (open loop), and the
-  peers on other pins are that interpreter's.
+  peers on other pins are that interpreter's, except a closed-loop peer
+  (r5-w8b): the other side of a clock the chip drives (the flash, SD
+  card, MDIO PHY, JTAG TAP, SSI/BiSS encoder, SWD target models:
+  `Harness.peer`; the SPI target chips of spi_write/read, spi_mode1,
+  tt_spi: `Harness.twin`, their program on the old interpreter, the
+  bench's calls on that chip made there too). Such a peer has a copy per
+  side: the bench's, the RTL's (its pins from go on, `Rtl.inputs` with
+  the chip's drive in the cycle) and the closed-loop reference's, each
+  on a world of the chip's closed nets (nets only the chip and its twins
+  are on), so each side meets a peer that answers the clock it drives,
+  pauses and latency included. A test's changes to a model go to every
+  copy (`Harness.each`). Clocks the bench drives (i2s_slave's codec,
+  spi_pair, hdlc) stay open loop.
 - The reference is closed-loop (r4-e2e-start): a second interpreter per
   RTL chip, stepped with the RTL cycle for cycle from its cycle 0 on the
   levels the RTL gets, and given each host call (start, stop, write,
@@ -187,7 +199,7 @@ two sides: the interpreter itself, and one RTL chip per bench chip
   it). Where the bench's interpreter and the closed-loop reference
   differ in host values, the line says "open-loop ref differs": the
   bench's stimulus was timed for the open-loop interpreter, not for the
-  RTL (mdio's PHY answers the bench interpreter's MDC). The comparator's
+  RTL. The comparator's
   old rule for this (an interval across any later host start was a gap)
   is gone. At the end both run one pop slack of cycles more, and the
   reference's pins are compared up to the last cycle less it; the RTL's

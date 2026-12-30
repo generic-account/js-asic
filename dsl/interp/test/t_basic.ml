@@ -80,6 +80,9 @@ let spi_bench () =
       [ ("sck", [ (0, uo 0); (1, ui 0) ]); ("mosi", [ (0, uo 1); (1, ui 1) ]); ("miso", [ (0, ui 0); (1, uio 0) ]);
         ("cs_n", [ (0, uio 0); (1, ui 2) ]) ]
   in
+  (* the target answers the controller's clock as each side drives it
+     (Harness.twin) *)
+  twin bn 0 1;
   (bn, chip bn 0, chip bn 1)
 
 let spi_write () =

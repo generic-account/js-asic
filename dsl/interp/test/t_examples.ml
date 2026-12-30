@@ -337,14 +337,16 @@ let swd_step m (o : I.out array) =
   m.prev_clk <- clk
 
 (* The model drives from the cycle after the rise: it decides in cycle c
-   (from the chip's outputs of c) what it drives in c + 1. *)
-let swd_driver bn m =
-  let pending = ref None in
-  fun _ ->
-    let now = !pending in
-    swd_step m (I.outputs (chip bn 0));
-    pending := m.out;
-    Option.map (fun v -> { I.value = v; enable = true }) now
+   (from the chip's drive in c) what it drives in c + 1. A peer
+   (Harness.peer: a copy per side in the e2e). *)
+let swd_target resp (w : world) =
+  let m = swd_model resp in
+  let swdio = w.pin "swdio" and pending = ref None in
+  ( m,
+    fun () ->
+      swdio := !pending;
+      swd_step m (w.outs ());
+      pending := m.out )
 
 (* A reference CAN encoder (ISO 11898-1), as in test_interp.ml: SOF to
    the CRC, stuffed; a standard data frame. *)
@@ -377,8 +379,8 @@ let probe_and_can () =
     bench [ p; p ] [ ("swclk", [ (0, uo 0) ]); ("swdio", [ (0, uio 0) ]); ("bus", [ (0, uo 1); (0, ui 0); (1, uo 1); (1, ui 0) ]) ]
   in
   let ca = chip bn 0 and cb = chip bn 1 in
-  let m = swd_model [ Wait; Ok_read 0x2BA01477; Ok_write; Bad_parity 0x12345678 ] in
-  drive bn "swdio" (swd_driver bn m);
+  let target = peer ~auto:true bn (swd_target [ Wait; Ok_read 0x2BA01477; Ok_write; Bad_parity 0x12345678 ]) in
+  let m = target.mine in
   let module B = Hardcaml.Bits in
   let word = B.concat_msb [ bits 1 0; bits 11 0x123; bits 18 0; bits 1 0; bits 4 2; B.of_int64 ~width:64 0xBEEF000000000000L ] in
   ignore (I.push ca "can_node" "tx_queue" word);
@@ -406,7 +408,7 @@ let probe_and_can () =
   let host_edges = List.filter (fun (c, _) -> c >= t_read && c <= req_end) (edges bn "swdio") in
   check "host's request edges 1 cycle after an SWCLK fall"
     (host_edges <> [] && List.for_all (fun (c, _) -> List.mem (c - 1) falls) host_edges);
-  m.requests <- [];
+  each target (fun m -> m.requests <- []);
   I.write ca "swd_host" "ap" (bits 1 1);
   I.write ca "swd_host" "addr" (bits 2 1);
   I.write ca "swd_host" "wdata" (bits 32 0xDEADBEEF);
