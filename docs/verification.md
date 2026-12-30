@@ -18,8 +18,149 @@ share their interfaces (the ISA semantics, the IR semantics, the bit slot).
  timing: deadlines per slot (compile/barrel_check.ml, xcheck; separate)
 ```
 
-`make prove` runs layers 2 and 3. Without dune, use `make prove-hand`
+The core's chain (the core program in place of the DSL program, cc in
+place of TV) and the inventory of what has carried over from this one:
+"The chain on the core" below. `make prove` runs layers 2 and 3 (spec
+runs the core's 3a and 3b too). Without dune, use `make prove-hand`
 (it builds with `verif/handbuild.py` into `_build/hand`).
+
+## The chain on the core (r5 W10b)
+
+The owner's rule: every guarantee of the old DSL's chain (below, from
+"What each layer proves") carries over to the core before the old DSL
+is deleted (W10c). This section is the core's chain and the inventory of
+what has carried over. The old sections stay as they are until W10c.
+
+```
+ standard ── (3a) frame monitors (frames.ml, unchanged) ──┐
+                                                          │ Core_interp.Make: the core's
+ core program (dsl/core: Core.process) ───────────────────┤ thread rules, one copy
+                                                          │ (3a: Core_frames' untimed domain;
+ ISA A image (corec) ── (2) cc: core vs ISA, timed ───────┘  cc: Dsym)
+      │                         │
+ (1) RTL refines ISA            └─ Core.Window: the core's timing freedom (cc's obligations)
+      │
+ Port_spec (the port's cycle machine) ── tport (Port_spec <- RTL: test/props)
+      │
+ (3b) line lemmas on Port_spec: the port's bits <-> waveforms (line_core.ml)
+ gates <- RTL: eqy (unchanged)
+ chip miter: the chip running a core image against monitor + adversary (verif/e2e_hw)
+```
+
+### Composition on the core
+
+For a protocol P whose board instance has a core version:
+
+1. Layer 1: the barrel runs each ISA A instruction as Bisa_step says
+   (unchanged: the ISA and RTL are the same; `make formal-isa PKG=R5`
+   is to be run, the proofs exist for default, B and C).
+2. Layer 2 (cc, verif/cert, docs/studies/certify.md): every ISA trace of
+   the corec image is a trace of the core program under Core_interp's
+   rules, with each port command and take inside the core's
+   `Core.Window` of the core's time (functional + timing, unbounded).
+   This replaces TV *and* the timing check (barrel_check / xcheck).
+3. Layer 3a (Core_frames): every Core_interp trace of the core program,
+   every input symbolic, satisfies P's monitor. The monitors are
+   frames.ml's, unchanged (Frame_tok: the tokens and the checker, split
+   out of Frame_kit; Frame_kit keeps the old Irsem runner).
+4. Layer 3b (Line_core): Port_spec, configured as Core_interp's
+   `configure` does (Core_interp.port_params, idle_pin: one definition)
+   and fed the program's items (Core_interp.Cmd.item), makes and reads
+   the waveforms the positional samplers (Line_kit) describe; the old
+   positional lemmas (line_uart.ml) then hold for the core's port at its
+   own sample point.
+5. Port_spec <- RTL: tport refines Port_spec (the port props; unchanged).
+6. Gates: eqy (unchanged).
+
+The chip miter (verif/e2e_hw) checks the composition end to end for a
+few scenarios, bounded: the chip (RTL) running the corec image, set up
+by the host sequence, against a protocol monitor and an adversary.
+
+| interface | shared object | check |
+|---|---|---|
+| 1↔2 | Bisa_step / Bisa_sem | by construction (cc runs Bisa_step over Smt_comb) |
+| 2↔3a | Core_interp.Make (the thread rules), Core_interp.Cmd (the bus words) | by construction: cc and Core_frames instantiate the same functor |
+| 3a↔3b | a port's bits in wire order (Cmd.item / Cmd.result) | Line_core feeds Port_spec Cmd.item's words and reads Cmd.result's value |
+| 2↔3b | Core.Window (when a command lands) and Port_spec.Times | cc proves the ISA inside the window; Line_core's T is Window.start_lat |
+| 1↔gates | the RTL Verilog | eqy |
+
+### Inventory: old guarantee -> core counterpart
+
+Status: **covered** (the core check exists and passes), **ported**
+(this work: the check restated on the core, passing, with teeth),
+**to port** (the gap, with what it needs), **n/a** (with why).
+
+| layer | old guarantee (per protocol) | core counterpart | status |
+|---|---|---|---|
+| 1 | RTL refines ISA, every class, packages default/B/C (formal-isa) | the same (ISA, RTL unchanged) | covered; PKG=R5 run: to do (GCE, ~1.5 h task time) |
+| 2 | TV: 31 PROVED of 48 instances (uart tx/rx, spi_ctrl, spi_target, i2c_node, ... survey) | cc (timed, unbounded) | covered: uart tx/rx, uart_proxy rx, qspi flash_reader, mdio (PROVED, C and R5). To port (W6c, cc): dmx512 rx, i2s tx (Window.abort, owner), biss (REFUTED); dmx512 tx (SFLG), i2s rx (Clock_in), i2c_node (arb), usb_ls (coded), sent (LDX), swd (CALL) UNSUPPORTED; wiegand timeout; spi_pair not compiled (Core.Wiring) |
+| timing | barrel_check + xcheck: every slot in its deadline | core_time's schedule check + cc's Window obligations | covered where cc PROVED |
+| 3a | uart/transmitter | Core_frames uart_tx (Uart.transmitter) | ported: PROVED, teeth killed |
+| 3a | uart/receiver | uart_rx (Uart.receiver) | ported: PROVED, teeth killed |
+| 3a | spi_pair/spi_target | spi_target (Spi.target; MISO/MOSI ports zipped) | ported: PROVED, teeth killed |
+| 3a | spi_ctrl/spi_controller | none: the proof-only board verif/protocols/spi_ctrl has no core version; the core Spi.controller takes params / results, not the monitor's pops | to port: a monitor variant for Spi.controller's interface (or a core version of the proof board) |
+| 3a | i2c_pair/i2c_node read_register (controller) | none | to port: START / STOP are orders of SDA vs SCL edges on two ports; the untimed abstraction does not order two ports' drives. Needs Port_spec time in the token producer (or one-port SDA/SCL) |
+| 3a | i2c_pair/i2c_node target | i2c_target (I2c.node "target") | ported: PROVED, teeth killed |
+| 3a | probe_and_can can_node receiver, receiver ext, transmitter, transmitter ext DLC 9, arbitration (5 subjects) | none | to port: the core's CAN puts stuffing in the coder (Linecoder: a coded line), so the token producer must run the coder's cells (Linecoder rows) to make line bits; the frames over fixed inputs then carry over |
+| 3a | onewire command, search_first | none | to port: write slots are Seg lengths (a pulse), the monitor wants bits: a decode of Seg (t0/t1 lengths) to a slot |
+| 3a | qspi fast_read_quad | qspi_read (Qspi.flash_reader; lanes) | ported: PROVED, teeth killed |
+| 3a | qspi wait_ready | qspi_poll | ported: PROVED, teeth killed |
+| 3a | dmx512/transmitter | dmx_tx | ported: PROVED, teeth killed |
+| 3a | dmx512/receiver | none | to port: the BREAK is an On plus software counting of ~1000 ticks per path: past the fuel; needs a loop cut (a count invariant) in Core_frames |
+| 3a | advisory: uart false start (refuted) | the core receiver (start_on fall, no mid-bit check) | n/a: same finding, a program feature question, not a guarantee |
+| 3b | uart/rx, rxlim (+teeth) at p=16, the DSL's read point | core/rx16: Port_spec's result = the positional reads at the port's sample point, found by search: s=8 (bridge at +/-4%, past the limit, so one s holds), teeth s=7 and s=9 refuted; then Line_uart.rx and rx_limit at s=8: +/-2.8%, teeth at 2.9% (the old figures) | ported: PROVED, 180 s |
+| 3b | uart/tx, txlim, txbmc (ideal waveform premise) | core/tx16: Port_spec's pin = ideal 8E1 from T = Window.start_lat, 2 chars back to back, teeth at T+1; Line_uart.tx / tx_limit apply as stated (their premise) | ported: PROVED, 0.2 s |
+| 3b | uart/rx64, rxlim64, tx64 (p=64) | the bridges at p=64 | to port: the same code at p=64 (a larger unrolled problem, not run) |
+| 3b | uart/rxbmc, cyc | DSL-independent (two samplers of Line_kit agree) | covered (no DSL in them) |
+| 3b | uart/g1..g6 (glitches, maj3/maj5 pad filters), cyc, at the DSL's read point p/2 = 8 | the core's sample point is the same s=8 (core/rx16), so these positional lemmas hold for the core's port as they stand | covered (by core/rx16's bridge) |
+| chip | e2e_hw scenarios on the old jsc image: uart_tx_p16_n2, uart_rx x5, spi_target x3 (BOUNDED / PASS), each with its mutant (one expected bit flipped: FAIL) | the same scenarios on the corec image (gen.ml `image`: Core_barrel, chip package R5; E2E_HW_OLD=1 for the old) | ported: uart scenarios (results below); spi_target: n/a until spi_pair compiles on the core (Core.Wiring: two instances on one pin, a board change) |
+| gates | eqy per block and top | unchanged | covered |
+
+Mutants (teeth). 3a: each core subject also runs with its monitor's
+deliberate error (Frames.mutant: odd parity, LSB first, ACK high, ...),
+which must be refuted (14/14: 7 claims, 7 teeth). 3b: the bridge
+refuted one cycle either side of the sample point and one cycle late
+on tx. Chip: `gen -mutant` flips an expected bit, its bmc3 must FAIL.
+cc's own mutants: docs/studies/certify.md section 4 (16/16).
+
+### Assumptions the core chain adds or changes
+
+- The untimed abstraction (3a): between two blocking statements every
+  event and pin has one value (an instant); a Put ticks the instant only
+  when 2 items are outstanding on its port (the port holds 2: a Put
+  blocks only behind 2). When a bit happens is not in 3a.
+- Zipped lines (3a): a line whose slots come from two ports (SPI's MISO
+  and MOSI) is the two ports' bit streams zipped in order: that they
+  stay in step (both clocked by the same SCK edge) is assumed, not
+  proved (Port_spec / timing's).
+- Bounds (3a): a path ends at a block entry with n host words, after a
+  cut, or at a re-entry of a named block; the induction across that
+  stop is by inspection, as in the old chain. Count bounds are stated
+  per subject (`restrict`, `pop_restrict`: dmx lengths <= 2 or > 512,
+  qspi length <= 2, dummy 1..8, max_polls <= 2), each a branch the
+  program takes alike for larger values.
+- Run-time counts (3a): a word of a run-time bit count forks over 1..16.
+- Line lemmas (3b): the bridge is for one character from an idle port;
+  each later character starts from the same port state (the receive
+  word repeats: Port_spec back at its hunt), by inspection. The pad's 2
+  synchroniser cycles are outside (pin_s is the synchronised input).
+- The chip miter on core images: package R5 (one coder bank), and the
+  host sequence of e2e/rtl.ml (unchanged) for the core image's params
+  (Core.Host: name#k words).
+- The old chain's IR assumptions (Irsem) no longer apply; its ISA port
+  model assumptions (isa_exec.ml) are replaced by cc's (certify.md
+  section 1).
+
+### What is left before the old chain can be deleted
+
+- cc for the instances it does not prove (W6c; Window.abort is an owner
+  decision): until then layer 2 on the core covers 5 instances, TV 31.
+- 3a: spi_ctrl, i2c controller, CAN x5, onewire x2, dmx512 rx (the
+  "to port" rows).
+- 3b: the p=64 bridges (rx64, rxlim64, tx64).
+- Chip miter: spi_target scenarios need spi_pair on the core (a board
+  change: W10a).
+- formal-isa at PKG=R5.
 
 ## What each layer proves
 

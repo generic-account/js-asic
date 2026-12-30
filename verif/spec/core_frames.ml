@@ -191,8 +191,7 @@ module Dfr = struct
     (match S.vars v with
      | [ (x, _) ] -> (
          match List.find_opt (fun ((s : S.t), _) -> match s.node with S.Var y -> y = x | _ -> false) cx.pend with
-         | Some ((s, k) as e) ->
-             ignore s;
+         | Some (_, k) ->
              let hi = match S.to_bool (S.subst (fun y -> if y = x then Some S.tru else None) v) with Some h -> b = h | None -> b in
              (match k with
               | `Data c -> emit cx (Avail (c, hi)); if not hi then cx.msgs <- cx.msgs + 1

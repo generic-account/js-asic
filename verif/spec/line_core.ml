@@ -113,8 +113,10 @@ let rx_bridge ~p ~tol_ppm ~jitter ~sample () =
   in
   (problem tx.cs goal show, h)
 
-(* the sample point: the one at which the bridge holds (searched around
-   half a bit); its neighbours are the teeth *)
+(* the sample point: the one at which the bridge holds at [tol_ppm]
+   (searched from p/2-2); at a tolerance past the positional sampler's
+   limit an edge can fall between any two sample points, so at most one
+   holds, and its neighbours are the teeth *)
 let find_sample ~p ~tol_ppm ~jitter =
   let ok s =
     let pb, _ = rx_bridge ~p ~tol_ppm ~jitter ~sample:s () in
@@ -149,14 +151,18 @@ let subject = "core uart (Port_spec)"
 
 let all () : (string * (unit -> Jsverif.Report.t list)) list =
   let tol_ppm = 20_000 and jitter = 1 in
+  (* the bridge's tolerance: past the sampler's limit (2.8% at p=16,
+     line_uart.ml), so the lemmas below (within it) are lemmas of the port *)
+  let btol = 40_000 in
   let bridge p () =
-    match find_sample ~p ~tol_ppm ~jitter with
+    match find_sample ~p ~tol_ppm:btol ~jitter with
     | None -> [ report ~subject ~claim:"rx: Port_spec = the positional sampler at some s" ~bound:(pf "p=%d" p) (Jsverif.Report.Refuted "no sample point in p/2-2 .. p/2+6") 0. ]
     | Some s ->
-        let r = prove ~subject ~claim:(pf "rx: Port_spec's result = the positional reads at s=%d" s) ~bound:(pf "p=%d tol=+/-%s jit=%d, 1 char" p (pct tol_ppm) jitter) (fun () -> fst (rx_bridge ~p ~tol_ppm ~jitter ~sample:s ())) in
-        let t1 = teeth ~subject ~claim:(pf "teeth: not at s=%d" (s + 1)) ~bound:(pf "p=%d" p) (fun () -> fst (rx_bridge ~p ~tol_ppm ~jitter ~sample:(s + 1) ())) in
+        let b = pf "p=%d tol=+/-%s jit=%d, 1 char" p (pct btol) jitter in
+        let r = prove ~subject ~claim:(pf "rx: Port_spec's result = the positional reads at s=%d" s) ~bound:b (fun () -> fst (rx_bridge ~p ~tol_ppm:btol ~jitter ~sample:s ())) in
+        let t k = teeth ~subject ~claim:(pf "teeth: not at s=%d" k) ~bound:b (fun () -> fst (rx_bridge ~p ~tol_ppm:btol ~jitter ~sample:k ())) in
         (* the positional lemmas at the port's sample point *)
-        r :: t1 :: Line_uart.rx ~subject ~sample:s ~p ~tol_ppm ~jitter ~mode:Step () :: Line_uart.rx_limit ~subject ~sample:s ~p ~jitter ~mode:Step ()
+        r :: t (s - 1) :: t (s + 1) :: Line_uart.rx ~subject ~sample:s ~p ~tol_ppm ~jitter ~mode:Step () :: Line_uart.rx_limit ~subject ~sample:s ~p ~jitter ~mode:Step ()
   in
   let tx p () =
     (* T: Core.Window.start's now + 3, the Put at cycle 0 *)
