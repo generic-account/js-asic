@@ -5,7 +5,7 @@
    or not). A pulse: [delay] cycles more of the copy, then the idle Low
    for [length] (a Config), then the following idle again (a Config): no
    items. The source is the pin "pulse_out_from" (Core_interp.placement:
-   the program's copy onto pulse_out's pin). delay and length 32 to 32767
+   the program's copy onto pulse_out's pin). delay and length 32 to 32000
    (exact deadlines past a stamp: Window.at_t); else error 1. *)
 open Jscore
 open Core
@@ -21,7 +21,7 @@ let glitcher () =
           blocks =
             [ { name = "go";
                 body =
-                  [ copy ] @ require ~lo:32 ~hi:32767 delay 1 @ require ~lo:32 ~hi:32767 length 1
+                  [ copy ] @ require ~lo:32 ~hi:32000 delay 1 @ require ~lo:32 ~hi:32000 length 1
                   @ [ Stamp t ] @ after delay
                   @ [ Config (po, coder ~idle:Low (rate (K 1) (K 1))) ]
                   @ after length @ [ copy; End None ] } ] } ])

@@ -2242,7 +2242,7 @@ let check_boot file (cert : cert) (pr : Core.process) =
      done
    with End_of_file -> ());
   close_in ic;
-  let mask = (1 lsl Tp.m_idle_lvl) lor (1 lsl Tp.m_idle_drv) lor (1 lsl Tp.m_od) in
+  let mask = (1 lsl Tp.m_idle_lvl) lor (1 lsl Tp.m_idle_drv) lor (1 lsl Tp.m_od) lor (1 lsl Tp.m_ifol) (* tport 7: an idle that follows *) in
   List.iter
     (fun ((pn : Core.pin), (c : Core.coder)) ->
       (* idle_lvl of an undriven idle only seeds the line coder's state: on

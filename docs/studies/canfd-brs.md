@@ -1,9 +1,13 @@
 # CAN FD bit rate switch (BRS) and transmitter delay compensation (TDC)
 
-A study for the owner (W7f item 5). It changes no hardware: the variants
-live in hw/src/tport.ml behind `TPORT_VARIANT`, which is off by default.
-With it off, `CHIP_PKG=R5 gen.exe` writes a src/tt_um_generic_account_js_asic.v
-byte-identical to the committed one.
+A study for the owner (W7f item 5). Decided: A (b + d), built in r5 W3d
+as tport 7's features alt and shadow (hw/src/port_spec.ml, the one
+definition; docs/flow.md's table: R5 355.2k µm², +10.1k with C1's ifol
++0.1k). The `TPORT_VARIANT` variants are gone from hw/src/tport.ml:
+the study's sources (canfd-brs-src) and section 4 run only at faa9e2d.
+The boards: dsl/core/boards/can_fd.ml ~brs (500k / 2M) and ~tdc (4M,
+the shadow words on can_rx's port); benches t_fanout_bus.ml can_fd_brs,
+can_fd_tdc and their error cases.
 
 ## 1. The problem
 
@@ -187,7 +191,7 @@ Not recommended:
 - c: 32 flops a port for a single protocol, where d covers it by
   composition.
 
-## 4. Reproduce
+## 4. Reproduce (at faa9e2d)
 
 ```
 dune build ./hw/bin/gen.exe
