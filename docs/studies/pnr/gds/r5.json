@@ -1,0 +1,23 @@
+{
+ "name": "r5",
+ "rtl": "r5-int1 @b8991d7 (dsl-v4 0820f3f has the same RTL), make pnr PKG=R5 = src/config_R5.json",
+ "librelane_rc": "stopped (burst max-hours 3, flow 2h47m)",
+ "precheck_rc": "not reached",
+ "last_step": "47-openroad-drtantennarepair (DRT after the post-DRT antenna repair)",
+ "synth_chip_area": 335166,
+ "std_area_at_drt": 422605,
+ "macro_area": 219856,
+ "instances_at_drt": 28987,
+ "hold_buffers": {"post_cts": 334, "post_grt": 2244},
+ "post_grt_hold_endpoints": 1683,
+ "timing_repair_buffers_area": 65502,
+ "dpl_utilization": {"gpl": 0.478, "post_cts": 0.500, "post_grt": 0.532},
+ "grt_overflow": {"first_grt": {"Metal2": 3, "Metal3": 110, "Metal4": 5}, "after_post_grt_repair": {"Metal2": 2, "Metal3": 670, "Metal4": 1}},
+ "grt_usage_pct": {"Metal2": 65.14, "Metal3": 65.76, "Metal4": 19.51},
+ "drt_1": [20744, 9890, 8675, 1819, 1402, 1384, 1383, 1360, 1300, "... plateau 1150-1300 ...", 1080, 1074],
+ "drt_1_final": {"iterations": 64, "violations": 1074, "Metal4_shorts": 1028, "Metal3_shorts": 18, "Metal4_spacing": 28},
+ "drt_2_after_antenna_repair": {"start": 2585, "iter60": 979, "Metal4_shorts": 966, "Metal3_shorts": 5, "Metal4_spacing": 8},
+ "antenna": {"grt_violations": 62, "diodes": 78},
+ "timing": "not recorded: the per-step logs were lost at the max-hours stop (task.sh tars them at the end); post-GRT repair found 182 setup and 1683 hold endpoints",
+ "gce": {"machine": "c2d-standard-16", "usd": 1.03, "burst": "d10378b5597a4e2ca19bfd5062bb374c"}
+}
