@@ -10,8 +10,8 @@
      sb = the state bits (3 at R = 8), ew = sb + 3; row = {end 2ew, e1
      2ew-1:ew, e0 ew-1:0}: 13 bits at R = 8.
    - The port's coder config (tport x15, [port_word]): 0 on, 1 din, 2
-     dout, 3 inv, 4 car, 6:5 car's net, 7 vend (an RX word ends at a
-     violation), 10:8 base.
+     dout, 3 inv, 10:8 base (bits 7:4 free: tport 5 retired the carrier
+     and the violation end; the core has neither).
 
    The step, per cell, with row = bank[s] (kr = y0 == y1, kt = kr & z0 ==
    z1):
@@ -21,7 +21,9 @@
    - take (TX consume, RX emit) = e_x.t, bit = x ^ (din & pl);
    - mis = RX & kr & (c' != y0); next s = e_x.n; pl' = TX ? level ^ inv :
      c ^ inv;
-   - need = ~kt (the cell needs a data bit), stop = need | end.
+   - need = ~kt (the cell needs a data bit), stop = need | end; a row's
+     [flags] {need 1, end 0}: the chip computes them once for the bank
+     (tport's bank_f), Port_spec from the row.
    - raw (bypass): the cell is the data bit (din, dout, inv apply), aux
      its complement, take = 1, next s = base, need = 1. *)
 
@@ -54,6 +56,10 @@ module Step (C : Hardcaml.Comb.S) = struct
   (* a row is constant for the reader (kr) and for the sender (kt: z too) *)
   let rconst ~sb row = bit (e0 ~sb row) 0 ==: bit (e1 ~sb row) 0
   let tconst ~sb row = rconst ~sb row &: (bit (e0 ~sb row) 1 ==: bit (e1 ~sb row) 1)
+
+  (* a row's {need 1, end 0}: a TX cell of this row needs a data bit; the
+     row ends a frame *)
+  let flags ~sb row = ~:(tconst ~sb row) @: row_end ~sb row
 
   let step ~sb ~row ~tx ~bypass ~d ~c ~pl ~din ~dout ~inv ~base =
     let ew = entry_w ~sb in
@@ -130,14 +136,10 @@ let xc_on = 0
 let xc_din = 1
 let xc_dout = 2
 let xc_inv = 3
-let xc_car = 4
-let xc_cnet = 5 (* 2 bits *)
-let xc_vend = 7
 let xc_base = 8 (* sb bits *)
 
-let port_word ?(car = false) ?(cnet = 0) ?(vend = false) c =
-  1 lor (Bool.to_int c.din lsl xc_din) lor (Bool.to_int c.dout lsl xc_dout) lor (Bool.to_int c.inv lsl xc_inv)
-  lor (Bool.to_int car lsl xc_car) lor ((cnet land 3) lsl xc_cnet) lor (Bool.to_int vend lsl xc_vend) lor (c.base lsl xc_base)
+let port_word c =
+  1 lor (Bool.to_int c.din lsl xc_din) lor (Bool.to_int c.dout lsl xc_dout) lor (Bool.to_int c.inv lsl xc_inv) lor (c.base lsl xc_base)
 
 (* the step over Bits, on a code alone or packed (its tab the whole bank) *)
 module B = Step (Hardcaml.Bits)

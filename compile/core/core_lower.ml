@@ -159,6 +159,20 @@ let net e q =
       Hashtbl.replace e.nets q k;
       k
 
+(* the net of a condition entry [j] (an until's): marked low, so the
+   image places it among the four nets *)
+let net_entry e j =
+  match List.find_index (( = ) j) (List.rev e.netl) with
+  | Some k -> k
+  | None ->
+      let n = List.length e.lconds in
+      e.lconds <- List.mapi (fun i (c : Lay.cond) -> if n - 1 - i = j then { c with low = true } else c) e.lconds;
+      let k = List.length e.netl in
+      e.netl <- j :: e.netl;
+      k
+
+let cond_entry e (c : cond) = match Hashtbl.find_opt e.centry c.k with Some j -> j | None -> unsup "cond %d: not declared" c.k
+
 (* the core's conds, in k order; [owned]: the code clears or waits on their fired bit *)
 let declare_conds e (pr : process) ~owned =
   let by_k = Hashtbl.create 8 in
@@ -350,8 +364,7 @@ let is_nrz (c : Linecoder.t) = c = Linecoder.nrz
 (* the code's registers of the line code. With the coder (package R5,
    tport section 7): x15 = Linecoder.port_word of the code packed in the
    image's bank (nrz: x15 0, written only on a pin that is coded
-   elsewhere). Without: today's port (nrz, manchester, the old code
-   table's nrzi). *)
+   elsewhere). Without: nrz only. *)
 let code_regs e (pn : pin) (c : coder) =
   if e.coder_pkg then
     if is_nrz c.code then (0, if Hashtbl.mem e.coded pn.p_id then [ (Tp.x_coder, 0) ] else [])
@@ -360,16 +373,6 @@ let code_regs e (pn : pin) (c : coder) =
       | Some pc -> (0, [ (Tp.x_coder, Linecoder.port_word pc) ])
       | None -> unsup "code %s on %s: not in the image's bank" c.code.Linecoder.name pn.p_name
   else if is_nrz c.code then (0, [])
-  else if c.code = Linecoder.manchester then (
-    (* tport's manch mode reads edges, not cells: TX only (its a and b are
-       the half bits: the cell, below) *)
-    if List.exists (fun st -> match st with Put (p, Word { read = true; drive = false; _ }, _) -> p.p_id = pn.p_id | _ -> false) e.puts then
-      unsup "a Manchester read on %s: manch mode is not the coder (package R5)" pn.p_name;
-    (bit Tp.m_manch true, []))
-  else if c.code = Linecoder.nrzi then (
-    if not (Js_asic.Bchip.port_feat (port e pn)).Tp.code then
-      unsup "code nrzi on %s: port %d has neither the code table nor the coder (package %s)" pn.p_name (port e pn) Chip_pkg.Pkg.current.name;
-    (0, Tp.Code.regs Tp.Code.nrzi))
   else unsup "code %s: needs the coder bank (package R5)" c.code.Linecoder.name
 
 (* The load-time rule (core.ml, Core.Load): a load-time Config's idle bits
@@ -393,8 +396,9 @@ let config e (pn : pin) (c : coder) =
   let is_load = e.at_load && List.assoc_opt pn.p_id e.load = Some c in
   Hashtbl.replace e.coders pn.p_id c;
   if c.lanes <> [] then unsup "lanes";
-  (match c.until with Some _ -> unsup "coder.until: needs the coder bank's violation end (r5-coder)" | None -> ());
   let cm, cx = code_regs e pn c in
+  (* until (tport x9): the port's until net is the cond's entry *)
+  let cx = match c.until with Some u -> (Tp.x_until, 1 lor ((net_entry e (cond_entry e u) land 3) lsl 1)) :: cx | None -> cx in
   (* a coded line's Released idle is High (the pull-up, core.ml): idle_lvl
      1 undriven, the coder's fresh level (Core_interp's rule too) *)
   let rel_high = e.coder_pkg && not (is_nrz c.code) in
@@ -433,7 +437,6 @@ let config e (pn : pin) (c : coder) =
   pcfgi ~m 0 0 mode;
   let ab reg = function K n -> pcfgi reg 0 n | x -> let r = opnd e 0 x in emit e (B.Pcfg { p = k; reg; sub = 0; b = R r }) in
   (match c.timing with
-  | Rate { a = K x; b = K y } when cm land bit Tp.m_manch true <> 0 -> pcfgi 1 0 (x + y); pcfgi 2 0 (x + y)
   | Rate { a; b } -> ab 1 a; ab 2 b
   | Clock_in { hold; _ } -> pcfgi 1 0 hold; pcfgi 2 0 1
   | Clock_out { a; b; od_clock; _ } ->
@@ -459,7 +462,7 @@ let put e (pn : pin) (it : item) (at : reg option) =
   | None -> ());
   match it with
   | Word { v; n; drive; read; check; rep; last; raw } ->
-      if raw then unsup "Word raw: needs the coder bank (r5-coder)";
+      if raw && not e.coder_pkg then unsup "Word raw: needs the coder (package R5)";
       let hunting = match coder_of e pn with Some c -> c.hunt | None -> false in
       (* a hunt on a coded line (the coder): tport compares cells, the
          pattern's bits flipped as the code reads them (Linecoder.hunt_flip) *)
@@ -486,10 +489,10 @@ let put e (pn : pin) (it : item) (at : reg option) =
         else v
       in
       let r = match v with K 0 when (not drive) && not hunting -> 0 | _ -> opnd e 0 v in
-      let f = { B.no_flags with tx = drive; keep = read; last; rep; mon = check = `Mon; arb = check = `Arb } in
+      let f = { B.no_flags with tx = drive; keep = read; last; rep; mon = check = `Mon; arb = check = `Arb; raw } in
       let cnt, nb = match n with K n -> (B.N n, n) | x -> (B.Nr (opnd e 1 x), 1 (* the schedule check takes the shortest *)) in
       emit e ~m:(Mword { n = nb; read; rep; last }) (B.Out { p = k; r; n = cnt; f; msb = msb_of e pn })
-  | Seg { level = `Follow _; _ } -> unsup "Seg Follow: a cond-driven level (needs the cond PAD path)"
+  | Seg { level = `Follow _; _ } -> unsup "Seg Follow: tport follows net 3 (the image does not place an entry there)"
   | Seg { level; len = K 0 } ->
       (* DRV 3: released, the level high (aux bit 0: barrel's seg_f), a coded line's Released (below) *)
       let rel_high = e.coder_pkg && match coder_of e pn with Some c -> not (is_nrz c.code) | None -> false in

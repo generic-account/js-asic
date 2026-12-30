@@ -96,13 +96,12 @@
      multiple of 16 up to 65520, or of 256 up to 1048320 (the port's
      tick); others are refused, not rounded;
    - a coder starts each item from idle with its line's idle level
-     (coder.idle; Released is High, the pull-up), as tport 4 does;
+     (coder.idle; Released is High, the pull-up), as tport does;
    - blocks fall through to the next; in one cycle a Wait's event wins
      over its deadline; port flags clear only by Abort;
    - a port holds 2 items and 1 result, uncoupled: a Put never waits on
      an unread result (F8, docs/arch.md 7b; Port_spec [f8], the
-     interpreter's; tport gets it in W3, until then Port_spec.rtl couples
-     them as tport 4 does);
+     interpreter's and tport 5's: its result register);
    - until count (fit.md until_odd): a repeating read word ended by its
      [until] after k >= 1 of its n bits deposits a result: the word
      whose bits after the k-th (in wire order) are 1, 0, 0, ... So a Get

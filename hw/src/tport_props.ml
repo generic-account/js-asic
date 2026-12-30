@@ -1,13 +1,15 @@
 (* Properties of [Tport] (the timed port), on a small instance: 4-bit
-   words, a 3-bit timer, 2 nets, every feature of the class but lanes. All
+   words, a 3-bit timer, 4 nets, every feature of the class but lanes. All
    inputs are free; [ok] must hold in every cycle after the first
    ([clear], the port's reset, is held in cycle 0); [legal] is assumed
    (the thread's side of the contract, see below).
 
    The ghost is the port's contract itself: hw/src/port_spec.ml's cycle
-   machine (Port_spec.Make (Signal), at Port_spec.rtl's rules: tport 4's
-   resync rule, the result in the item buffer), stepped on the same bus,
-   pin and nets as the RTL. There is no second cycle machine here. [ok]
+   machine (Port_spec.Make (Signal), at Port_spec.rtl's rules: tport 5,
+   the result register apart from the queue), stepped on the same bus,
+   pin, nets and coder bank (a free input: the same rows to both, any
+   value each cycle) as the RTL. There is no second cycle machine here;
+   the coder's step is Linecoder.Step in both. [ok]
    says:
    1. Events exactly when the spec makes them: the RTL's E_change and
       E_read are the spec's ([Port_spec.ev]: pech, perd).
@@ -31,10 +33,9 @@
    most one of ck, stamp, co; rsy and es only without them; hs not with
    es; mon / arb not with ck or stamp; no items in stamp mode; a repeating
    TX word of n = d, without keep or arb; ck: no sample edge within the
-   hold. Not covered here (the spec has none of them or the RTL none):
-   Manchester mode and the code table (x2..x5; retired by the coder, W3),
-   until (x9) and follow (f[13]), not in the RTL; lanes; stuff, psel.
-   The coder (x15) is off: W3's hook is marked "W3" below. *)
+   hold; the coder (x15) not with ck, stamp or co. Every feature of the
+   class is covered (the coder, until, follow, raw words, the hunt) but
+   lanes (by simulation: test_port_spec's lanes run). *)
 open! Base
 open Hardcaml
 open Signal
@@ -43,7 +44,7 @@ open Signal
    ports (hw/pkg/pkg.ml) are this module at its classes' features
    (gen.ml: tport for the default chip's uio class, and per package class
    tport_<cls> when the package's classes differ), scaled to d = 4, w = 3,
-   2 nets, tick 2; lanes are not covered. *)
+   4 nets, tick 2; lanes are not covered. *)
 module Make (F : sig
     val name : string
     val feat : Tport.features
@@ -57,7 +58,7 @@ let tk = 2 (* the tick select: every cycle, every 2nd, every 4th *)
 let p =
   { Tport.d
   ; w
-  ; nets = 2
+  ; nets = 4
   ; feat = { F.feat with lanes = false; tick = (if F.feat.tick > 0 then tk else 0) }
   ; silicon = false
   ; rows = 8
@@ -86,7 +87,8 @@ module I = struct
     ; clear : 'a
     ; tbase : 'a [@bits 4]
     ; pin_s : 'a
-    ; nets : 'a [@bits 2]
+    ; nets : 'a [@bits 4]
+    ; bank : 'a [@bits 8 * Linecoder.row_w ~sb:3]
     ; wr : 'a
     ; op : 'a [@bits 2]
     ; f : 'a [@bits Tport.f_width]
@@ -105,10 +107,11 @@ module O = struct
 end
 
 let create (i : _ I.t) =
-  (* W3 (the coder ghost): the bank is free (an input of the props, the
-     same rows to both) and [legal]'s x15 assumption goes; the coder's
-     helpers are m.cx_s = g.cs, m.cx_pl = g.cpl, m.cx_dn = g.gfull *)
-  let bank = List.init p.rows ~f:(fun _ -> zero T.row_w) in
+  (* the coder bank: free (the same rows to both); its per-row flags as
+     the chip computes them (Linecoder.Step.flags, bchip) *)
+  let bank = List.init p.rows ~f:(fun r -> select i.bank (((r + 1) * T.row_w) - 1) (r * T.row_w)) in
+  let module Cs = Linecoder.Step (Signal) in
+  let bank_f = concat_lsb (List.map bank ~f:(Cs.flags ~sb:T.sb)) in
   let ti =
     { T.I.clock = i.clock
     ; reset = i.clear
@@ -116,7 +119,8 @@ let create (i : _ I.t) =
     ; pin_s = i.pin_s
     ; lane_s = zero 3
     ; nets = i.nets
-    ; bank = concat_lsb bank
+    ; bank = i.bank
+    ; bank_f
     ; wr = i.wr
     ; op = i.op
     ; f = i.f
@@ -141,7 +145,7 @@ let create (i : _ I.t) =
     ; rd = i.rd
     ; pin_s = i.pin_s
     ; lane_s = zero 3
-    ; nets = uresize i.nets 4
+    ; nets = i.nets
     ; tbase = uresize i.tbase 16
     ; bank
     }
@@ -156,6 +160,7 @@ let create (i : _ I.t) =
   and es = gm Tport.m_es
   and st = gm Tport.m_stamp
   and hs = gm Tport.m_hs in
+  let un = bit g.xu Port_spec.xu_on in
   let co = K.co g
   and cpol = K.cpol g in
   let gst k = g.gph ==:. k in
@@ -204,21 +209,23 @@ let create (i : _ I.t) =
   let a_w1 = age ev.push1 in
   let a_w0 = wire aw in
   a_w0
-  <== reg spec (mux2 ev.push0 (of_int ~width:aw 1) (mux2 ev.head_from_q1 (inc a_w1) (inc a_w0)));
+  <== reg spec
+        (mux2 (ev.push0 |: (ev.lend &: ev.head_from_q1)) (of_int ~width:aw 1) (mux2 ev.head_from_q1 (inc a_w1) (inc a_w0)));
   (* a due E_change b after the last read (cleared by what ends it) *)
   let gdv = wire 1
   and gact = wire 1
   and gra = wire 1
   and gpk = wire 1 in
   let w_stop = ev.w_stop in
-  let rearm_or_stop = w_stop |: ev.idle |: ev.startseg |: ev.gpark |: ev.rearm in
+  (* an until end is an end to idle: what is queued starts as from idle *)
+  let rearm_or_stop = w_stop |: ev.lend |: ev.idle |: ev.startseg |: ev.gpark |: ev.rearm in
   let flag ~set ~clr =
     let r = wire 1 in
     r <== reg spec (mux2 w_stop gnd (mux2 set vdd (mux2 clr gnd r)));
     r
   in
-  gdv <== flag ~set:(plain &: ev.perd &: ~:(ev.rearm)) ~clr:(rearm_or_stop |: ev.word_ev);
-  gact <== flag ~set:(ev.startseg |: ev.word_ev) ~clr:(ev.idle |: ev.gpark |: ev.rearm);
+  gdv <== flag ~set:(plain &: ev.perd &: ~:(ev.rearm) &: ~:(ev.lend)) ~clr:(rearm_or_stop |: ev.word_ev);
+  gact <== flag ~set:(ev.startseg |: ev.word_ev) ~clr:(ev.idle |: ev.lend |: ev.gpark |: ev.rearm);
   gra <== flag ~set:ev.rearm ~clr:(ev.idle |: ev.startseg |: ev.word_ev |: ev.gpark);
   gpk <== flag ~set:ev.gpark ~clr:(ev.idle |: ev.startseg |: ev.word_ev);
   let gib = reg spec ev.in_buffer
@@ -275,7 +282,7 @@ let create (i : _ I.t) =
     ; (* 2. outputs: ready, results, flags, the pin, the clock out *)
       eq o.txr go.txr
     ; eq o.rxv go.rxv
-    ; g.gres ==> eq o.q go.q
+    ; eq o.q go.q
     ; eq o.flags go.flags
     ; eq m.lvl g.glvl
     ; eq m.drv g.gdrv
@@ -283,7 +290,6 @@ let create (i : _ I.t) =
     ; eq o.pin_oe go.pin_oe
     ; eq o.ck_o go.ck_o
     ; eq o.ck_oe go.ck_oe
-    ; ~:(m.full &: m.res)
     ; (* 4. helpers: the port's registers are the ghost's *)
       eq m.cv (g.q0v &: ~:(ev.head_in_buf))
     ; eq m.full ev.in_buffer
@@ -306,7 +312,10 @@ let create (i : _ I.t) =
                   &: (g.q1v ==> (s <=: n1))
                   ==> (bit m.sr j ==: mux (sel_bottom s' lb) (bits_lsb g.q0dat))))
              ==:. -1)
-            (eq m.sr g.gacc)
+            (* until on: an RX word that may hunt has its pattern in the
+               register until it starts, and while it hunts (the spec's
+               accumulator is the 1 already) *)
+            (mux2 (un &: ~:(g.q0tx) &: ~:(g.q0seg) &: hs &: (~:(g.q0s) |: g.ghunt)) (eq m.sr g.q0dat) (eq m.sr g.gacc))
     ; (g.q0v &: g.q0tx &: g.q0rep &: ~:(g.q0seg)) ==> (~:(g.q0arb) &: ~:(g.q0keep) &: (g.q0n ==:. d - 1))
     ; (g.q1v &: g.q1tx &: g.q1rep &: ~:(g.q1seg)) ==> (~:(g.q1arb) &: ~:(g.q1keep) &: (g.q1n ==:. d - 1))
     ; (* the last item accepted is the pending one, or else a repeating TX
@@ -314,8 +323,9 @@ let create (i : _ I.t) =
       g.q1v ==> eq g.gn g.q1n
     ; (g.q0v &: ~:(g.q1v) &: g.q0tx &: g.q0rep &: ~:(g.q0seg)) ==> eq g.gn g.q0n
     ; (* a TX word that does not repeat: its unsent bits are in the reads'
-         register below the reads (its data shifted by the reads done) *)
-      (g.q0v &: g.q0tx &: ~:(g.q0rep))
+         register below the reads (its data shifted by the reads done;
+         with the coder, until all are taken) *)
+      (g.q0v &: g.q0tx &: ~:(g.q0rep) &: ~:(g.gfull))
       ==> (concat_lsb
              (List.init d ~f:(fun j ->
                 let s = uresize g.gk (lb + 1) +:. j in
@@ -331,10 +341,24 @@ let create (i : _ I.t) =
            &: eq m.k_arb g.q0arb
            &: eq m.k_raw g.q0raw)
     ; m.cv ==> eq m.left (g.q0n -: g.gk)
+    ; (if Tport.has_until p then m.cv ==> eq m.k_n g.q0n else vdd)
     ; (g.q0v &: g.q0s) ==> (~:(g.q0seg) &: (g.gk <=: g.q0n))
-    ; (* the spec's "all bits taken" is the coder's: off, a word ends at
-         its last read *)
-      g.gfull ==> ~:(g.q0v)
+    ; (* the spec's "all bits taken" is the coder's dn (but in the cycle
+         an item written to an empty queue waits in the buffer: the spec
+         clears it at the write, the RTL when it leaves the buffer);
+         without the coder a word ends at its last read *)
+      (if p.feat.coder then (m.cv |: ~:(m.full)) ==> eq m.cx_dn g.gfull else g.gfull ==> ~:(g.q0v))
+    ; eq m.cx_s g.cs
+    ; eq m.cx_pl g.cpl
+    ; eq m.xcoder g.xcd
+    ; eq m.xuntil g.xu
+    ; eq m.sfol g.gfol
+    ; g.gfol ==> g.gseg
+    ; (g.q0v &: g.q0fol) ==> (g.q0seg &: g.q0mon)
+    ; (g.q1v &: g.q1fol) ==> (g.q1seg &: g.q1mon)
+    ; (g.q0v &: g.q0seg &: g.q0mon) ==> g.q0fol
+    ; (g.q1v &: g.q1seg &: g.q1mon) ==> g.q1fol
+    ; eq m.rq g.gbuf
     ; m.full ==> eq m.buf (mux2 g.q1v g.q1dat g.q0dat)
     ; m.full
       ==> (eq m.b_tx (mux2 g.q1v g.q1tx g.q0tx)
@@ -348,7 +372,6 @@ let create (i : _ I.t) =
            &: eq m.b_n (mux2 g.q1v g.q1n g.q0n))
     ; eq m.b_n g.gn
     ; (~:(m.cv) &: ~:(m.ph ==:. Tport.ph_off)) ==> eq m.k_last g.glast
-    ; g.gres ==> eq m.buf g.gbuf
     ; eq m.ph g.gph
     ; eq m.sg g.gseg
     ; g.gseg ==> g_ch
@@ -375,11 +398,11 @@ let create (i : _ I.t) =
     ; ~:(hs &: es)
     ; (* the hunt's helpers *)
       eq m.hunt g.ghunt
-    ; (g.q0v &: ~:(g.q0s) &: hs) ==> eq g.gacc g.q0dat
+    ; (g.q0v &: ~:(g.q0s) &: hs &: ~:(un &: ~:(g.q0tx) &: ~:(g.q0seg))) ==> eq g.gacc g.q0dat
     ; g.ghunt
       ==> (eq m.hh g.ghist
            &: (g.gk ==:. 0)
-           &: eq g.gacc g.q0dat
+           &: mux2 un (g.gacc ==:. 1 lsl (d - 1)) (eq g.gacc g.q0dat)
            &: g.q0v
            &: g.q0s
            &: ~:(g.q0tx)
@@ -397,15 +420,7 @@ let create (i : _ I.t) =
     ; g_cw ==> ck
     ; g_rw ==> ck
     ; g_rd ==> ~:ck
-    ; (* not covered (legal): Manchester, the code table, until; the coder
-         off (W3) *)
-      ~:(bit m.mode Tport.m_manch)
-    ; ~:(bit m.xcode Tport.xt_on)
-    ; ~:(bit g.xu Port_spec.xu_on)
-    ; ~:(bit m.xcoder Linecoder.xc_on)
-    ; ~:(K.con g)
-    ; (* follow (f[13]) is beyond the RTL's bus *)
-      ~:(g.q0fol |: g.q1fol |: g.gfol)
+    ; K.con g ==> ~:(ck |: st |: co)
     ]
   in
   (* ghost and monitor state, named for reading counterexample traces *)
@@ -432,22 +447,29 @@ let create (i : _ I.t) =
     let absent = List.filter (List.init width ~f:Fn.id) ~f:(fun k -> not (present k)) in
     List.fold absent ~init:vdd ~f:(fun acc k -> acc &: ~:(bit v k))
   in
-  (* a valid config: mode word [v] with clock out [c] *)
-  let valid v c =
+  (* a valid config: mode word [v] with clock out [c] and the coder [x] *)
+  let valid v c x =
     let vb k = bit v k in
     let kinds = [ vb Tport.m_ck; vb Tport.m_stamp; c ] in
     let plain = ~:(List.reduce_exn kinds ~f:( |: )) in
     at_most_one kinds
-    &: ((vb Tport.m_rsy |: vb Tport.m_es) ==> plain)
+    &: ((vb Tport.m_rsy |: vb Tport.m_es |: x) ==> plain)
     &: ~:(vb Tport.m_hs &: vb Tport.m_es)
-    &: ~:(vb Tport.m_manch)
   in
+  let con = K.con g in
   let legal =
-    (w_cfg ==> ~:(o.busy))
-    &: (cfgw Tport.r_mode ==> (only 16 T.mode_present i.wd &: valid i.wd co))
+    (* the bank is the image's: written at the load, before any port runs
+       (Bhost section 2), so constant here from the reset on *)
+    (i.clear |: (i.bank ==: reg (Reg_spec.create ~clock:i.clock ()) i.bank))
+    &: (w_cfg ==> ~:(o.busy))
+    &: (cfgw Tport.r_mode ==> (only 16 T.mode_present i.wd &: valid i.wd co con))
     &: (cfgx Tport.x_rnet ==> only 16 T.xrnet_present i.wd)
-    &: (cfgx Tport.x_ck ==> (only 16 T.xck_present i.wd &: valid g.mode (bit i.wd Tport.xc_co)))
+    &: (cfgx Tport.x_ck ==> (only 16 T.xck_present i.wd &: valid g.mode (bit i.wd Tport.xc_co) con))
     &: (cfgx Tport.x_tick ==> only 16 T.xtick_present i.wd)
+    &: (cfgx Tport.x_until ==> only 16 T.xuntil_present i.wd)
+    &: (cfgx Tport.x_coder ==> (only 16 T.xcoder_present i.wd &: valid g.mode co (bit i.wd Linecoder.xc_on)))
+    (* item flags the class has *)
+    &: (w_item ==> ((if p.feat.drive then vdd else ~:f_tx) &: (if p.feat.mon then vdd else ~:(f_mon |: f_arb)) &: (if p.feat.tick > 0 || p.feat.coder then vdd else ~:(fb Tport.f_raw))))
     &: (w_item ==> ~:st)
     (* a repeating TX word: n = d, no keep, no arbitration *)
     &: ((w_item &: f_tx &: f_rep &: ~:f_seg) ==> (~:f_arb &: ~:f_keep &: (f_n ==:. d - 1)))
@@ -455,10 +477,6 @@ let create (i : _ I.t) =
        edge to its E_change *)
     &: ((ck &: g_ch &: ~:(g.gseg)) ==> ~:(ev.ed))
     &: ((w_item &: (f_mon |: f_arb)) ==> ~:(ck |: st))
-    (* not covered: the code table (x5), until (x9); W3: the coder (x15) *)
-    &: (cfgx Tport.x_code ==> ~:(bit i.wd Tport.xt_on))
-    &: (cfgx Port_spec.x_until ==> ~:(bit i.wd Port_spec.xu_on))
-    &: (cfgx Tport.x_coder ==> ~:(bit i.wd Linecoder.xc_on))
   in
   { O.ok; legal }
 ;;
@@ -466,5 +484,5 @@ end
 
 include Make (struct
     let name = "tport_props"
-    let feat = { Tport.all with code = true; hs = true }
+    let feat = { Tport.all with hs = true; coder = true }
   end)
