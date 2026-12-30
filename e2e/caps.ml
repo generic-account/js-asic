@@ -3,7 +3,7 @@
    tests first). A test not here: 400k. An entry is the test's length (the
    cycle its last check reads, rounded up) where the RTL passes or fails
    on the protocol only then, or a cap past the first divergence the RTL
-   shows (cec: its wire's first low at 720005). The RTL costs about 0.2 ms
+   shows. The RTL costs about 0.2 ms
    a cycle a chip (ir_nec: ~25 min). E2E_MAX_CYCLES overrides it for all;
    docs/flow.md section 3. *)
 let default = 400_000
@@ -15,11 +15,15 @@ let caps =
     ("long_stable", 4_910_000);
     ("wiegand_good", 3_420_000);
     ("wiegand_errors", 3_420_000);
+    ("dali_collision", 3_900_000) (* r5-w7c: the bench's length *);
+    ("dali", 3_000_000) (* r5-w7c: the bench's length *);
     ("dali_long", 1_750_000) (* r4-fuzz2: the frame at Te 25000 *);
     ("modbus_errors", 1_400_000) (* 11 runs, 0.8-1.35M cycles *);
     ("modbus_start_bits", 1_200_000) (* r4-fit: two frames and a response timeout *);
-    ("cec", 1_000_000);
+    ("cec", 8_510_000) (* r5-w7c: the bench's length (the core board passes) *);
     ("modbus", 1_000_000) (* r4-fit: done at 976651 (19200 baud, t3.5 121874) *);
+    ("onewire_search", 1_800_000) (* W7c: three AN187 passes, the core done at 1795339 *);
+    ("onewire_match", 1_200_000) (* W7c: two transactions, the core done at 1190536 *);
     ("sd", 900_000) (* W7b: init at 400 kHz, then the block read: ~830k *);
   ]
 
