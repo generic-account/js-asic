@@ -1,4 +1,5 @@
-(* The barrel engine: 8 threads on one 4-stage pipeline, issued by an
+(* The barrel engine: the package's threads (hw/pkg/pkg.ml: 1..8; the
+   default chip 8, C and R5 4) on one 4-stage pipeline, issued by an
    8-entry slot table (docs/studies/barrel-study.md §1). Grown from the
    measurement prototype (proto/barrel/barrel.ml): same stages, latch RF,
    CRC split across X/W; now with ISA A revision 2 (hw/src/bisa.ml, the
@@ -13,9 +14,11 @@
         runs and is eligible. The thread's armed ~on entries are
         checked: one that fires replaces the PC with its vector (and is
         disarmed). Program SRAM read at the PC.
-     D  SRAM word -> Bdecode.decode; RF reads: the pair port (32 bits, the
-        pair of Ctl.pa) and the B port (Ctl.rb).
-     X  ALU, branch, waits, blocking checks, CRC steps 1-4; the context
+     D  SRAM word -> Bdecode.decode (for the RF reads and the hazard
+        check only); RF reads: the pair port (32 bits, the pair of Ctl.pa)
+        and the B port (Ctl.rb). The raw 32-bit word goes on to X.
+     X  Bdecode.decode again, of the registered word (X-stage decode: 32
+        flops instead of the ~161 of a registered Ctl); ALU, branch, waits, blocking checks, CRC steps 1-4; the context
         writes (PC, flags, T, LR, ~on, running) land at the end of X; data
         SRAM and channel requests leave at the end of X.
      W  CRC steps 5-8; LD / POP data from the SRAM; the RF write; the port
@@ -591,7 +594,7 @@ let create_probed (i : _ I.t) : _ O.t * probe =
       ~rword:(s.tidd @: ctl.rb)
   in
   (* ---- X ---- *)
-  let c = Ctl.map ctl ~f:(fun x -> r x) in
+  let c = Bdecode.decode (r i.instr) in
   (* W's write into D's reads (any result) and into X's (an X result:
      W's flopped [w_res]; a late one never meets a reader in X) *)
   let w_early = wire 1 in
