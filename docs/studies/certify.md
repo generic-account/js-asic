@@ -104,7 +104,7 @@ a take window derived from the issue model, then cc reads it.
 
 `bash verif/cert/mutants.sh OUT [name...]`: each patches
 compile/core/core_lower.ml, recompiles uart with its certificates and
-runs cc (rx under `CC_HOST_LATE=1` semantics, see 3):
+runs cc (`CC_TAKE_WINDOW=24`, see 3; all 8 killed after r5-w5b):
 
 | mutant | killed by |
 |---|---|
@@ -115,7 +115,7 @@ runs cc (rx under `CC_HOST_LATE=1` semantics, see 3):
 | od-flip | both: load idle bits |
 | idle-high (High idle without idle_lvl) | tx: load idle bits |
 | ltu-cc (Ltu / Geu condition codes swapped) | both: the port's configuration |
-| in-late (40 NOPs before each IN) | SURVIVED under `CC_HOST_LATE`; KILLED with `CC_TAKE_WINDOW=64` |
+| in-late (40 NOPs before each IN) | rx: the take within 24 cycles (SURVIVED under `CC_HOST_LATE`) |
 
 Found on the way (fixed in compile/core): a register narrower than 16
 bits was not masked after a write (uart tx: a host word >= 256 sent its

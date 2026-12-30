@@ -3,7 +3,8 @@
 # each patches compile/core/core_lower.ml, recompiles the uart boards with
 # their certificates (corec -cert) and runs cc on them; the patch is
 # reverted after. A mutant is killed when cc refutes an instance, or when
-# the compiler refuses the board.
+# the compiler refuses the board. Run with CC_TAKE_WINDOW=24 for the
+# receiver (docs/studies/certify.md section 3).
 #   bash verif/cert/mutants.sh OUTDIR [name...]
 set -u
 cd "$(dirname "$0")/../.."
@@ -14,7 +15,7 @@ declare -A M=(
   [narrow-drop]='s/if r.r_width < 16 \&\& not (match x with/if false \&\& not (match x with/'
   [in-align]='s/let al = if msb_of e p then B.Msb else B.Lsb in/let al = if msb_of e p then B.Lsb else B.Msb in/'
   [last-flag]='s/keep = read; last; rep;/keep = read; last = not last; rep;/'
-  [out-count]='s/match n with K n -> (B.N n, n) | x ->/match n with K n -> (B.N (n + 1), n) | x ->/'
+  [out-count]='s/match n with K n -> (B.N n, n, n) | x ->/match n with K n -> (B.N (n + 1), n, n) | x ->/'
   [od-flip]='s/idle lor bit Tp.m_od c.od lor/idle lor bit Tp.m_od (not c.od) lor/'
   [idle-high]='s/| High -> bit Tp.m_idle_drv true lor bit Tp.m_idle_lvl true |/| High -> bit Tp.m_idle_drv true |/'
   [ltu-cc]='s/| Ltu -> C | Geu -> NC/| Ltu -> NC | Geu -> C/'
