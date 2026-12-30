@@ -122,7 +122,7 @@ let blinker () =
   proc "blinker" [ (o, `Out) ] (fun () ->
       let hi_len = param "hi_len" 16 and t = var "t" 16 in
       [ { tr_name = "blink";
-          blocks = [ { name = "go"; body = [ Config (o, coder ~idle:Low (rate (K 1) (K 1))); Stamp t; Set (t, Op (Add, R t, K 12)); seg ~at:t o `High (R hi_len);
+          blocks = [ { name = "go"; body = [ Config (o, coder ~idle:Low (rate (K 1) (K 1))); Stamp t; Set (t, Op (Add, R t, K 24)); seg ~at:t o `High (R hi_len);
                 (* the low queued in the high's last cycles (the schedule check takes a run-time length as 1) *)
                 Set (t, Op (Sub, Op (Add, R t, R hi_len), K 8)); Wait ([], Some (At_t t, None)); seg o `Low (K 0); delay 20; End None ] } ] } ])
 
@@ -188,7 +188,8 @@ let drive_holder () =
           blocks =
             [ { name = "go";
                 body =
-                  [ Config (q, coder ~idle:Low (rate (K 1) (K 1))); Config (tx, ser_coder); Stamp t; Set (t, Op (Add, R t, K 12)); Set (u, Op (Add, R t, K 600));
+                  [ Config (q, coder ~idle:Low (rate (K 1) (K 1))); Config (tx, ser_coder); Stamp t; Set (t, Op (Add, R t, K 24)); Set (u, Op (Add, R t, K 600));
+                    (* q from an exact time (a plain put's latency differs between the core and the chip by more than the bench's window) *)
                     seg ~at:t q `High (K 300); seg q `Low (K 200); seg q `High (K 0);
                     Put (tx, wd ~last:true (frame (R x1)) 10, Some u);
                     Wait ([ (Level hi, None) ], None); End None ] } ] } ])
@@ -201,9 +202,9 @@ let rester () =
           blocks =
             [ { name = "go";
                 body =
-                  [ Config (q, coder ~idle:Low (rate (K 1) (K 1))); Config (tx, ser_coder); Stamp t; Set (t, Op (Add, R t, K 12));
-                    (* the rest (q low) at the frame's release *)
-                    seg ~at:t q `High (K 200); seg q `Low (K 0); Put (tx, wd ~last:true (frame (R x1)) 10, Some t); End None ] } ] } ])
+                  [ Config (q, coder ~idle:Low (rate (K 1) (K 1))); Config (tx, ser_coder); Stamp t; Set (t, Op (Add, R t, K 40));
+                    (* the rest (q low) at the frame's release; the frame's put first (the later one is late by its latency) *)
+                    Put (tx, wd ~last:true (frame (R x1)) 10, Some t); seg ~at:t q `High (K 200); seg q `Low (K 0); End None ] } ] } ])
 
 (* ---- flag_lead: NRZI from idle ---- *)
 let leader () =
