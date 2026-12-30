@@ -398,6 +398,7 @@ type port = {
   mutable idle_due : int option; (* a run-time Config's idle level (DRV's), not yet driven *)
   mutable at_due : Lin.t option; (* an AT's delay segment written: the next item's E_change (T - 1) *)
   mutable fl : Lin.t list; (* the cycles a sticky flag was set in (since the last Abort): under, over, mis, lost *)
+  mutable ck_ok : S.t option; (* Clock_in: the newest word starts before the clock's next edge after the word before it *)
   cq : ccmd Queue.t;
 }
 
@@ -473,6 +474,12 @@ let phases pt =
       (a, b)
 
 let bt_of pt = let a, b = phases pt in lin_of (K.bit_time ~a:(sm a) ~b:(sm b))
+
+(* the world's clocks (Registry's min_period: a clock pin's shortest
+   period, the schedule check's assumption): selected edges at least that
+   far apart (2 with none given: a level change between) *)
+let min_period : (string * int) list ref = ref []
+let ck_of pt = match pt.ccfg with Some { coder = { timing = Clock_in { clock; _ }; _ }; _ } -> Some (max 2 (Option.value ~default:2 (List.assoc_opt clock.p_name !min_period))) | _ -> None
 let mode_bit (cr : CI.cregs) k = cr.mode land (1 lsl k) <> 0
 
 (* the cycle from which the port takes the next item; the cycle it is idle
@@ -521,6 +528,7 @@ let flag_times pt =
 (* the ISA writes an item in cycle w (the port takes it: w >= ready) *)
 let write_item px pt ~(w : Lin.t) ~f ~(len : S.t) =
   let fl k = f land (1 lsl k) <> 0 in
+  pt.ck_ok <- None;
   let n = (f land 15) + 1 in
   let tx = fl Tp.f_tx and keep = fl Tp.f_keep and rep = fl Tp.f_rep and last = fl Tp.f_last and seg = fl Tp.f_seg in
   let prev = pt.last in
@@ -540,7 +548,24 @@ let write_item px pt ~(w : Lin.t) ~f ~(len : S.t) =
     else
       let cells = cells_of pt n in
       let s, lastr =
-        if keep && not tx then repetition px pt ~from:s ~cells
+        if ck_of pt <> None then (
+          (* Clock_in: the word's reads at the clock's selected edges (the
+             world's), the first after its start (Port_spec: perd in ph_rw
+             at ed); behind a word on the same clock, the clock's next edge
+             after that word's last read if this one starts before it *)
+          let p = Option.get (ck_of pt) in
+          if tx || (not keep) || rep then unsup "a driven or repeating word on %s's clock (Clock_in)" pt.pin.p_name;
+          let e1 =
+            match prev with
+            | Some { pop; seg = false; keep = true; tx = false; _ } ->
+                let en = ftime ~from:(Lin.addk pop p) "ck" in
+                pt.ck_ok <- Some (tlt s en);
+                if choose (tlt s en) then en else ftime ~from:(later (Lin.addk s 1) (Lin.addk en p)) "ck"
+            | _ -> ftime ~from:(Lin.addk s 1) "ck"
+          in
+          let rec reads e j = if j = cells then e else reads (ftime ~from:(Lin.addk e p) "ck") (j + 1) in
+          (s, reads e1 1))
+        else if keep && not tx then repetition px pt ~from:s ~cells
         else
           (* a driven word, or one that neither drives nor reads (clocks
              only), on its own grid (read back too when keep: its bits are
@@ -570,7 +595,7 @@ let write_item px pt ~(w : Lin.t) ~f ~(len : S.t) =
       in
       let rep = rep || lost in
       let _, b = phases pt in
-      let fin = if rep then None else Some (unrel px (TS.next_change ~read:(rel px lastr) ~b:(sm b))) in
+      let fin = if rep then None else if ck_of pt <> None then Some lastr else Some (unrel px (TS.next_change ~read:(rel px lastr) ~b:(sm b))) in
       if keep then (
         pt.deps <- pt.deps @ [ { d = unrel px (TS.deposit ~last_read:(rel px lastr)); q = fresh ("q." ^ pt.pin.p_name) 16 } ];
         if rep then pt.rep_next <- Some (unrel px (TS.hunt_from ~last_read:(rel px lastr))));
@@ -588,10 +613,16 @@ let write_item px pt ~(w : Lin.t) ~f ~(len : S.t) =
    write made (Core.Window): from idle, on the pad at or after c +
    start_lat (its first E_change at or after c + start_lat - 1);
    queued behind an item that has not ended at c, at that item's end *)
-let item_window ~what ~(c : Lin.t) ~(it : item) ~(prev : item option) ~(coder : Core.coder) =
+let item_window ?ck_ok ~what ~(c : Lin.t) ~(it : item) ~(prev : item option) ~(coder : Core.coder) () =
   let lo, _ = Core.Window.start ~now:0 in
   oblige (sp "%s: starts at or after now + %d (Window.start)" what lo) (tle (Lin.addk c (lo - 1)) it.s);
   match prev with
+  | Some { fin = Some due; last = false; _ } when (match coder.timing with Clock_in _ -> true | _ -> false) -> (
+      (* a word on a clock we read, queued behind a word: it reads the
+         clock's next edge after that word's last when the core's does *)
+      match ck_ok with
+      | Some ok -> oblige (sp "%s: reads the clock's next edge (queued)" what) (S.implies (tlt (Lin.addk c accept) due) ok)
+      | None -> oblige (sp "%s: continues the item before (queued)" what) (S.implies (tlt (Lin.addk c accept) due) (teq it.s due)))
   | Some { fin = Some due; last = false; _ } -> (
       (* a clock we drive pauses (the schedule check's rule: any item
          behind on a Clock_out line, queued in time by the core or not):
@@ -1087,7 +1118,7 @@ let rec drain px =
            | Some _, Some e ->
                pt.at_due <- None;
                oblige (sp "%s At: its first level on the pad exactly at T (Window.at)" what) (teq it.s e)
-           | _ -> item_window ~what ~c ~it ~prev ~coder:cfg.coder);
+           | _ -> item_window ?ck_ok:pt.ck_ok ~what ~c ~it ~prev ~coder:cfg.coder ());
           isa.ops <- 0;
           go ()
       | Some _ -> mismatch "op %d: OUT where the core takes a result" isa.pc)
@@ -1271,7 +1302,8 @@ type mode = {
   pitems : (string * ((int * bool) option * int * bool)) list;
   prng : (string * av * av) list; (* per port: its phases' ranges (cycles) *) (* per port: the live item (f, ends), deposits due, a repetition hunting *)
   ccfgs : (string * ccfg option) list;
-  pfl : (string * int) list; (* per port its flags: -1 set (seen by both), else the number of set cycles kept as times *)
+  pfl : (string * int) list;
+  pbuf : (string * bool) list; (* per port: the newest item has left the buffer at now (a Put does not wait) *) (* per port its flags: -1 set (seen by both), else the number of set cycles kept as times *)
   bv : (string * int * av) list; (* name, width, value *)
   tm : (string * tv) list;
   cfg_ok : (string * bool) list;
@@ -1439,6 +1471,7 @@ let snapshot px ~(cpc : Core.stmt list) ~ccur ~cblocks ~(regs : (int, S.t) Hasht
   let shape = Buffer.create 64 in
   let pitems = ref [] in
   let pfls = ref [] in
+  let pbufs = ref [] in
   let oks = ref [] in
   List.iter
     (fun pt ->
@@ -1456,6 +1489,8 @@ let snapshot px ~(cpc : Core.stmt list) ~ccur ~cblocks ~(regs : (int, S.t) Hasht
       (if live = None then match under_from pt with Some f -> pt.fl <- f :: pt.fl | None -> ());
       (* the flags: set for both sides from here on (the core at now, the
          ISA's X at its base), else their cycles (a later one dropped) *)
+      (* a mismatch / loss that may be none (2^29 on): decided here *)
+      pt.fl <- List.filter (fun f -> choose (tlt f (Lin.addk px.c span))) pt.fl;
       let fls = List.filter (fun f -> not (List.exists (fun g -> g != f && valid (tlt g f)) pt.fl)) pt.fl in
       let fls = List.fold_left (fun acc f -> if List.exists (fun g -> Lin.equal g f) acc then acc else acc @ [ f ]) [] fls in
       let seen f = valid (S.band (tle (unrel px (TS.valid_from ~deposit:(rel px f))) px.c) (tle (Lin.addk (unrel px (TS.readable ~deposit:(rel px f))) x_off) (x_of base))) in
@@ -1463,13 +1498,19 @@ let snapshot px ~(cpc : Core.stmt list) ~ccur ~cblocks ~(regs : (int, S.t) Hasht
       if nfl > 0 then List.iteri (fun j f -> addt (sp "%s.fl%d" nm j) f) fls;
       pfls := (nm, nfl) :: !pfls;
       Buffer.add_string shape (sp "F%d;" nfl);
-      Buffer.add_string shape (sp "%s:%s;" nm (match live with Some i -> show_item i | None -> "-"));
+      (* the newest item in the buffer (a Put would block) or the head:
+         structure (joined, a loop's two states would lose the ISA's lag) *)
+      let head = match live with Some i -> dle (Lin.addk i.left 1) px.c | None -> true in
+      pbufs := (nm, head) :: !pbufs;
+      Buffer.add_string shape (sp "%s:%s;" nm (match live with Some i -> show_item i ^ (if head then "h" else "b") | None -> "-"));
       (match live with
        | Some i ->
            (* the item's times from its pop (exact over the phases) *)
            addt (nm ^ ".pop") i.pop;
            addt ~from:i.pop (nm ^ ".s") i.s;
            addt ~from:i.pop (nm ^ ".left") i.left;
+           (* and from now: when the next Put may go (the ISA's lag behind it) *)
+           addt (nm ^ ".lnow") i.left;
            (match i.fin with Some f -> addt ~from:i.pop (nm ^ ".fin") f | None -> ())
        | None -> ());
       List.iteri (fun j d -> addt (sp "%s.d%d" nm j) d.d; addb (sp "%s.q%d" nm j) d.q) pt.deps;
@@ -1496,6 +1537,7 @@ let snapshot px ~(cpc : Core.stmt list) ~ccur ~cblocks ~(regs : (int, S.t) Hasht
       shape = Buffer.contents shape; pitems = List.rev !pitems; prng = [];
       ccfgs = List.map (fun pt -> (pt.pin.p_name, pt.ccfg)) px.ports;
       pfl = List.rev !pfls;
+      pbuf = List.rev !pbufs;
       bv = []; tm = []; cfg_ok = []; joins = 0 }
   in
   { r_mode = m; r_bv = bvl; r_tm = tml; r_ok = List.rev !oks; r_ph; r_phs = phs }
@@ -1619,8 +1661,12 @@ let abstract (r : raw) ~(like : mode option) =
         | _ ->
             (* the phases' part, exact; the rest: a range *)
             let ph, rest = List.partition (fun (x, _) -> List.mem_assoc x r.r_phs) d.Lin.m in
-            let pl = Lin.subst (fun x -> Some (Lin.v (List.assoc x r.r_phs))) { Lin.c = 0; m = ph } in
-            let rest = { Lin.c = d.Lin.c; m = rest } in
+            (* a phase that is a constant at this cut (its range): its part
+               is the constant's (loops whose times are other multiples of
+               it join as ranges, not as unknowns) *)
+            let ph, kc = List.fold_left (fun (keep, kc) (x, k) -> match prange (List.assoc x r.r_phs) with Const v -> (keep, kc + (k * v)) | _ -> ((x, k) :: keep, kc)) ([], 0) ph in
+            let pl = Lin.subst (fun x -> Some (Lin.v (List.assoc x r.r_phs))) { Lin.c = 0; m = List.rev ph } in
+            let rest = { Lin.c = d.Lin.c + kc; m = rest } in
             let rng = match Lin.const rest with Some k -> (Some k, Some k) | None -> (bound ~signed:true (sm rest) ~dir:`Min, bound ~signed:true (sm rest) ~dir:`Max) in
             if trace > 1 && fst rng = None then Printf.eprintf "  unbounded below: %s = %s\n%!" n (Lin.show rest);
             (n, { lin = Some pl; rng }))
@@ -1663,10 +1709,24 @@ let covers (m : mode) (s : mode) =
 
 let widen = 3
 
+(* widening to thresholds: a bound that moves goes to the next of
+   0, +-1, +-16, +-256, ... +-2^24 past it (then none): a loop's lag
+   that grows by a few cycles a join stops at a power of 16 *)
+let thr_up y =
+  if y > cap then None
+  else if y > 0 then (let rec go k = if 1 lsl k >= y then 1 lsl k else go (k + 4) in Some (go 0))
+  else if y = 0 then Some 0
+  else (let rec go k = if k = 0 || 1 lsl k <= - y then - (1 lsl k) else go (k - 4) in Some (go 24))
+let thr_down y = Option.map (fun x -> - x) (thr_up (- y))
+let wide_lo l1 l2 = match (l1, l2) with Some x, Some y -> if y >= x then l1 else thr_down y | _ -> None
+let wide_hi h1 h2 = match (h1, h2) with Some x, Some y -> if y <= x then h1 else thr_up y | _ -> None
+
+(* [a] the mode's, [b] the new state's; widened (to thresholds) from the
+   [widen]-th join, also when b only grows a *)
 let join_av ~wide a b =
-  if le_av a b then b
-  else if le_av b a then a
-  else if wide then Free
+  if le_av b a then a
+  else if wide then (match (a, b) with Rng (l1, h1), Rng (l2, h2) -> Rng (wide_lo l1 l2, wide_hi h1 h2) | Rng (l1, h1), Const y -> Rng (wide_lo l1 (Some y), wide_hi h1 (Some y)) | Const x, Const y -> Rng (wide_lo (Some x) (Some y), wide_hi (Some x) (Some y)) | Const x, Rng (l2, h2) -> Rng (wide_lo (Some x) l2, wide_hi (Some x) h2) | _ -> Free)
+  else if le_av a b then b
   else
     let r = function Const x -> Some (Some x, Some x) | Rng (l, h) -> Some (l, h) | _ -> None in
     match (r a, r b) with
@@ -1680,12 +1740,12 @@ let join_tv ~wide a b =
   | _ ->
   let lin = a.lin in
   let rng =
-    if le_rng a.rng b.rng then b.rng
-    else if le_rng b.rng a.rng then a.rng
+    if le_rng b.rng a.rng then a.rng
+    else if (not wide) && le_rng a.rng b.rng then b.rng
     else
       let (l1, h1), (l2, h2) = (a.rng, b.rng) in
-      let l = match (l1, l2) with Some x, Some y -> if wide && x <> y then None else Some (min x y) | _ -> None in
-      let h = match (h1, h2) with Some x, Some y -> if wide && x <> y then None else Some (max x y) | _ -> None in
+      let l = if wide then wide_lo l1 l2 else match (l1, l2) with Some x, Some y -> Some (min x y) | _ -> None in
+      let h = if wide then wide_hi h1 h2 else match (h1, h2) with Some x, Some y -> Some (max x y) | _ -> None in
       (l, h)
   in
   { lin; rng }
@@ -1747,6 +1807,102 @@ let cut_point ?(always = false) (px : prod) =
    ISA's X) or At_t r (exactly r's cycle, T from a TIME plus a constant,
    after now). An armed On races it ([race]: `Cut). The core's now after
    it: the ISA's X (the event seen there), or the At_t cycle. *)
+(* A long Within (core_lower.wait: Within d past a chunk, k chunks of
+   at most [chunk] cycles counted in a register: WAIT src, T -> tl; tl:
+   DBNZ r -> again; JMP late; again: ADDT T+ c; JMP top) is not followed
+   chunk by chunk (a path per chunk, each as long as the chunks before:
+   wiegand's 1.5 M cycles are 50 chunks). From a chunk's WAIT with k >= 2
+   chunks left (r = k, T its end), the final chunk's WAIT issues at a
+   slot whose X is in (D - c, D - c + G] (D = T + (k - 1) c, the last
+   chunk's end; G the code between a chunk's WAIT and the next one at
+   these slots (Issue_rule.Track), plus a slot). Before it, the event (or
+   an armed ON's) is seen at a slot whose X is in [e, e + G] (in a chunk:
+   the first slot after e; between two: the next WAIT's issue), and not
+   before the WAIT's own X; the earlier of the event and the ON's wins
+   (the ON a tie, as [race]); after it the final chunk is the plain WAIT.
+   The registers the loop counts (r, T) are its own: after an event or an
+   ON before the final chunk r is in 1..k, T and the flags unknown. A
+   superset of the ISA's runs: sound. *)
+let chain_summary px (op : B.op) ~srcs =
+  let isa = px.isa in
+  let ops = px.cert.ops in
+  let at i = if i >= 0 && i < Array.length ops then Some ops.(i) else None in
+  match op with
+  | B.Wait { src0; src1; target = tl_lab } when src1 = B.src_t && src0 <> B.src_none && List.mem src0 srcs && List.length srcs = 1 -> (
+      match (at tl_lab, isa.tl) with
+      | Some (B.Dbnz { ra; target = again } as dbnz), Some tl -> (
+          match (at again, at (again + 1), const_of (List.nth isa.st.regs ra)) with
+          | Some (B.Addt { b = I c; base = 0 } as addt), Some (B.Jmp { target } as jmp), Some k when target = isa.pc && k >= 2 ->
+              let g = isa.tr.g in
+              let tr = { Iss.Track.g; base = 0; last = [ (0, B.issue_facts op) ] } in
+              List.iter (fun o -> ignore (Iss.Track.issue tr (B.issue_facts o))) [ dbnz; addt; jmp ];
+              let big = Iss.Track.issue tr (B.issue_facts op) + g in
+              let d_final = Lin.addk tl ((k - 1) * c) in
+              let t0 = issue px op in
+              let x0 = x_of t0 in
+              (* a slot of the thread's grid whose X is in [lo, lo + big] *)
+              let slot_in lo hi =
+                let tn = Lin.v (fresh_name "Tc") in
+                let rec lg k = if 1 lsl k >= g then k else lg (k + 1) in
+                if g > 1 then assume (S.eq (S.extract (sm (Lin.sub tn t0)) (lg 0 - 1) 0) (S.zero (lg 0)));
+                assume (tle lo (x_of tn));
+                assume (tle (x_of tn) hi);
+                tn
+              in
+              let i_last = slot_in (Lin.addk d_final (1 - c)) (Lin.addk d_final (big - c)) in
+              let xl = x_of i_last in
+              (* the event's, the ON entries': before the final chunk *)
+              let seen te =
+                if dle te x0 then Some t0
+                else if choose (tle te xl) then Some (slot_in te (Lin.addk te big))
+                else None
+              in
+              let ev = match ev_te px src0 with Some te -> Option.map (fun t -> (`E, t)) (seen te) | None -> None in
+              let ons = List.filter_map (fun (k, src, vec) -> match ev_te px src with Some te -> Option.map (fun t -> (`O (k, vec), t)) (seen te) | None -> None) (armed_on px) in
+              (* the earliest (an ON at a tie, the lowest entry among them: listed first) *)
+              let win =
+                List.fold_left
+                  (fun acc (w, t) -> match acc with None -> Some (w, t) | Some (_, ta) -> if (match w with `O _ -> choose (tle t ta) | `E -> choose (tlt t ta)) then Some (w, t) else acc)
+                  None (ons @ Option.to_list ev)
+              in
+              let forget () =
+                let r = fresh "chunks" 16 in
+                assume (S.ule (S.of_int ~width:16 1) r);
+                assume (S.ule r (S.of_int ~width:16 k));
+                isa.st <- { isa.st with regs = List.mapi (fun j v -> if j = ra then r else v) isa.st.regs; tt = fresh "tt" 16; fl = { z = fresh "fz" 1 |> S.eq (S.of_int ~width:1 1); c = fresh "fc" 1 |> S.eq (S.of_int ~width:1 1); n = fresh "fn" 1 |> S.eq (S.of_int ~width:1 1); p = fresh "fp" 1 |> S.eq (S.of_int ~width:1 1) } };
+                isa.tl <- None;
+                isa.t_rel <- false
+              in
+              (match win with
+               | Some (`O (k', vec), ts) ->
+                   forget ();
+                   px.isa.base <- ts;
+                   px.isa.tr <- { Iss.Track.g; base = 0; last = [ (0, B.issue_facts (B.Jmp { target = vec })) ] };
+                   fire px k' vec;
+                   px.c <- later px.c (x_of ts);
+                   px.cut <- true;
+                   Some `Cut
+               | Some (`E, ts) ->
+                   forget ();
+                   px.isa.base <- ts;
+                   px.isa.tr <- { Iss.Track.g; base = 0; last = [ (0, B.issue_facts op) ] };
+                   isa.pc <- isa.pc + 1;
+                   isa.ops <- 0;
+                   px.c <- later px.c (x_of ts);
+                   Some (`Ev 0)
+               | None ->
+                   (* the final chunk: its WAIT issues at i_last, r = 1, T = D *)
+                   isa.st <- { isa.st with regs = List.mapi (fun j v -> if j = ra then S.of_int ~width:16 1 else v) isa.st.regs; tt = low16 d_final };
+                   isa.tl <- Some d_final;
+                   isa.stl <- (low16 d_final, d_final) :: isa.stl;
+                   isa.t_rel <- true;
+                   px.isa.base <- i_last;
+                   px.isa.tr <- { Iss.Track.g; base = 0; last = [ (- g, Iss.Track.plain) ] };
+                   Some `Again)
+          | _ -> None)
+      | _ -> None)
+  | _ -> None
+
 let wait_memo : [ `Ev of int | `Dl | `Cut ] option ref = ref None
 
 (* the Wait's events: one or two (the ISA's WAIT has two sources, the
@@ -1760,6 +1916,11 @@ let wait_isa px ~(evs : Core.event list) (dl : (Core.time * Core.label option) o
   let srcs = List.map (src_of_event px) evs in
   let rec go first =
     let op = px.cert.ops.(isa.pc) in
+    match chain_summary px op ~srcs with
+    | Some (`Again) -> go first
+    | Some (`Ev k) -> `Ev k
+    | Some `Cut -> `Cut
+    | None ->
     let src0, src1 = match op with B.Wait { src0; src1; _ } -> (src0, src1) | _ -> mismatch "op %d %s where the core waits" isa.pc (B.show op) in
     let is_ev sx = List.mem sx srcs in
     let has_t = src0 = B.src_t || src1 = B.src_t in
@@ -2030,7 +2191,7 @@ let mk_ports (cert : cert) (pr : Core.process) =
   List.map
     (fun ((pn : Core.pin), _) ->
       match List.assoc_opt pn.p_name cert.pins with
-      | Some k -> { pin = pn; k; regs = K.reset isa_params; ph = None; ccfg = None; last = None; deps = []; rep_next = None; taken = None; idle_due = None; at_due = None; fl = []; cq = Queue.create () }
+      | Some k -> { pin = pn; k; regs = K.reset isa_params; ph = None; ccfg = None; last = None; deps = []; rep_next = None; taken = None; idle_due = None; at_due = None; fl = []; ck_ok = None; cq = Queue.create () }
       | None -> unsup "pin %s not in the certificate" pn.p_name)
     pr.pins
 
@@ -2200,6 +2361,11 @@ let instance (cert : cert) (pr : Core.process) (m : mode) =
                pt.last <- Some { f; tx = fl Tp.f_tx; keep = fl Tp.f_keep; rep = fl Tp.f_rep; last = fl Tp.f_last; seg = fl Tp.f_seg; s = time ~from:(nm ^ ".pop") (nm ^ ".s"); left = time ~from:(nm ^ ".pop") (nm ^ ".left"); pop = time (nm ^ ".pop"); fin = (if ends then Some (time ~from:(nm ^ ".pop") (nm ^ ".fin")) else None) }
            | None -> ());
           pt.deps <- List.init nd (fun j -> { d = time (sp "%s.d%d" nm j); q = bv (sp "%s.q%d" nm j) });
+          (match (pt.last, List.assoc_opt nm m.pbuf) with
+           | Some i, Some h ->
+               assume (if h then tle (Lin.addk i.left 1) c else tlt c (Lin.addk i.left 1));
+               assume (teq (time (nm ^ ".lnow")) i.left)
+           | _ -> ());
           (match List.assoc_opt nm m.pfl with
            | Some -1 ->
                (* set, seen by both: a cycle well before now and the base *)
@@ -2307,6 +2473,7 @@ let prove (cert : cert) (pr : Core.process) =
   (* a cut: covered by its mode (one query), or the mode joined with it *)
   let on_cut (r : raw) =
     let key = r.r_mode.key in
+    if trace > 1 then Printf.eprintf "  cut %s base %s (from %s)\n%!" (String.sub key 0 (min 30 (String.length key))) (match List.assoc_opt "base" r.r_tm with Some l -> Lin.show l ^ " now " ^ (match !cur with Some px -> Lin.show px.c | None -> "") | None -> "-") (String.concat ">" (List.rev_map (fun x -> String.sub x 0 (min 12 (String.length x))) (List.filteri (fun i _ -> i < 4) (match !cur with Some px -> px.visited | None -> []))));
     match Hashtbl.find_opt modes key with
     | None ->
         let s = abstract r ~like:None in
@@ -2321,7 +2488,7 @@ let prove (cert : cert) (pr : Core.process) =
         let j = join m s in
         Hashtbl.replace modes key j;
         if trace > 0 then Printf.eprintf "join at %s (%d)\n  %s\n%!" key j.joins (show_mode j);
-        if j.joins > 12 then unsup "no fixed point at %s" key;
+        if j.joins > 40 then unsup "no fixed point at %s" key;
         if not (Queue.fold (fun a k -> a || k = key) false work) then Queue.add key work
   in
   try
@@ -2427,7 +2594,8 @@ let () =
         in
         match found with
         | None -> Unsupported ("no core process for " ^ cert.board ^ "." ^ cert.instance)
-        | Some (pr, _) -> (
+        | Some (pr, (en : Jscore_boards.Registry.entry)) -> (
+            min_period := en.min_period;
             try check_boot file cert pr; check_conds cert pr; prove cert pr with Refute why -> Refuted why)
       in
       let dt = Unix.gettimeofday () -. t0 in
