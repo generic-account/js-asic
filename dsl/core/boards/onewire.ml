@@ -26,6 +26,7 @@
 open Jscore
 open Core
 open Lib
+open Lib_od
 
 let bus_short = 0 and no_presence = 1 and no_devices = 2 and rom_crc = 3 and search_done = 4
 
@@ -65,6 +66,10 @@ type speed = { lo1 : int; rel1 : int; lo0 : int; rel0 : int; ra : int; rb : int 
 
 let standard = { lo1 = 360; rel1 = 3840; lo0 = 3600; rel0 = 600; ra = 534; rb = 3306 }
 let overdrive = { lo1 = 60; rel1 = 450; lo0 = 450; rel0 = 150; ra = 57; rb = 393 }
+(* an At from a Stamp: the ops between them on the target (an At must be
+   5 or more cycles ahead when its OUT issues) *)
+let at_margin = 40
+
 let slot_coder sp = coder ~od:true (rate (K sp.ra) (K sp.rb))
 
 let master () =
@@ -97,17 +102,24 @@ let master () =
       let read_byte c r = emit c [ Set (r, K 0) ]; times c cnt (K 8) (fun () -> emit c (read_bit bit_r @ [ Set (r, Op (Or, R r >>: 1, R bit_r <<: 7)) ])) in
       (* AN126 "Reset": low H, the presence read I after the release, J more *)
       let reset_at ~g ~h ~i ~j =
-        [ Stamp t; Set (t, R t +: K (8 + g)); Put (dq, Seg { level = `Low; len = K (h / ((h + 4094) / 4095)) }, Some t) ]
+        [ Stamp t; Set (t, R t +: K (at_margin + g)); Put (dq, Seg { level = `Low; len = K (h / ((h + 4094) / 4095)) }, Some t) ]
         @ List.tl (segs dq `Low h)
         @ [ Put (dq, Seg { level = `Released; len = K 0 }, None) ]
-        @ [ Set (t, R t +: K (h + i)); Wait ([], Some (At_t t, None)); Set (present, Pin dq ==: K 0); Set (t, R t +: K j); Wait ([], Some (At_t t, None)) ]
+        @ [ Set (t, R t +: K (h + i)); Wait ([], Some (At_t t, None)); Set (present, Pin dq ==: K 0);
+            (* the bus checked a little before J ends (still released: a
+               short), the next slot from J's end *)
+            Set (t, R t +: K (j - 200)); Wait ([], Some (At_t t, None)); If (Pin dq ==: K 0, [ End (Some bus_short) ], []);
+            Set (t, R t +: K 200); Wait ([], Some (At_t t, None)) ]
       in
       let reset_pulse =
         [ If (Pin dq ==: K 0, [ End (Some bus_short) ], []);
           If (R fast, reset_at ~g:150 ~h:4200 ~i:510 ~j:2400, reset_at ~g:0 ~h:28800 ~i:4200 ~j:24600);
-          If (Pin dq ==: K 0, [ End (Some bus_short) ], []);
           If (R present ==: K 0, [ End (Some no_presence) ], []) ]
       in
+      (* a transaction ends once its last slot has: the port drained, then
+         the old program's own steps after it (its Done no earlier than
+         the old one's: a bench writes params once it reads Done) *)
+      let finish_bus = drain dq @ [ delay 50; End None ] in
       let restart = [ Set (last_discrepancy, K 0); Set (last_device, K 0) ] in
       (* ---- command ---- *)
       let command =
@@ -131,7 +143,7 @@ let master () =
         (* high At t, low At t + pullup (exact): the wait counted down in
            chunks of 2000 (an At is 5..4098 cycles ahead) *)
         let pl = fresh c "pl" and pe = fresh c "pe" in
-        emit c [ Stamp t; Set (t, R t +: K 8); Put (spu, Seg { level = `High; len = K 0 }, Some t) ];
+        emit c [ Stamp t; Set (t, R t +: K at_margin); Put (spu, Seg { level = `High; len = K 0 }, Some t) ];
         label c pl;
         emit c
           [ If (Op (And, R p_hi ==: K 0, Op (Ltu, K 4000, R p_lo) ==: K 0), [ Goto pe ], []);
@@ -151,7 +163,7 @@ let master () =
         read_byte c b;
         emit c [ Crc (crc8, crc8_spec, R b, 8); Set (crc_ok, R crc8 ==: K 0) ];
         label c fin;
-        emit c (drain dq @ [ End None ]);
+        emit c (finish_bus);
         finish c
       in
       (* ---- AN187 search ---- *)
@@ -184,11 +196,11 @@ let master () =
           [ If (Op (Or, R crc8 <>: K 0, Op (And, R r0, K 0xFF) ==: K 0), restart @ [ End (Some rom_crc) ], []);
             Set (last_discrepancy, R last_zero);
             Set (last_device, R last_zero ==: K 0) ];
-        emit c (List.map2 (fun f r -> Set (f, R r)) found rom_no @ [ Set (last, R last_device) ] @ drain dq @ [ End None ]);
+        emit c (List.map2 (fun f r -> Set (f, R r)) found rom_no @ [ Set (last, R last_device) ] @ finish_bus);
         finish c
       in
-      [ { tr_name = "reset"; blocks = [ { name = "r:go"; body = init @ reset_pulse @ drain dq @ [ End None ] } ] };
-        { tr_name = "standard_speed"; blocks = [ { name = "s:go"; body = [ Set (fast, K 0) ] @ init @ reset_pulse @ drain dq @ [ End None ] } ] };
+      [ { tr_name = "reset"; blocks = [ { name = "r:go"; body = init @ reset_pulse @ finish_bus } ] };
+        { tr_name = "standard_speed"; blocks = [ { name = "s:go"; body = [ Set (fast, K 0) ] @ init @ reset_pulse @ finish_bus } ] };
         { tr_name = "command"; blocks = command };
         { tr_name = "search_first"; blocks = search "f:" ~first:true };
         { tr_name = "search_next"; blocks = search "n:" ~first:false } ])
@@ -212,9 +224,11 @@ let device () =
       let byte r = emit c [ Set (r, K 0) ]; times c cnt (K 8) (fun () -> emit c [ Get (dq, bit_r, 1); Set (r, Op (Or, R r >>: 1, R bit_r <<: 7)) ]) in
       byte cmd;
       byte func;
-      (* d0, d1 in the master's read slots: a 0 held low from the slot's fall *)
+      (* d0, d1 in the master's read slots, the old line's pulses from the
+         slot's seen fall: a 0 low 60 us, a 1 low 6 us (inside the
+         master's own low) *)
       emit c [ Abort (`Port dq); Set (sh, Op (Or, R d0, R d1 <<: 8)) ];
       times c cnt (K 16) (fun () ->
-          emit c (wait_edge fall @ [ If (bit (R sh) 0 ==: K 0, segs dq `Low 3600 @ [ Put (dq, Seg { level = `Released; len = K 0 }, None) ], []); Set (sh, R sh >>: 1) ]));
+          emit c (wait_edge fall @ [ If (bit (R sh) 0, low_pulse dq (K 360), low_pulse dq (K 3600)); Set (sh, R sh >>: 1) ]));
       emit c [ Goto "d:serve" ];
       [ { tr_name = "serve"; blocks = finish c } ])
