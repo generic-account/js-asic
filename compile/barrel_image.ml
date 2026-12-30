@@ -30,12 +30,15 @@
    ready cycle (section below). Data SRAM: the pages from word 0 (16-word pages, each thread
    ceil(page/16) of them, zeroed), then the LDX tables, then the channel
    rings (a FIFO of w <= 8 bits whose code moves pairs is packed: two
-   values a ring word; otherwise one value per 16 bits of w). Slot table:
+   values a ring word; otherwise one value per 16 bits of w), each
+   rounded up to 2^k words and placed at a multiple of its size, largest
+   first (bchan.ml's rings; Bhost version 11). Slot table:
    each thread its slot count (the compiler's, ISA A), spread over the 8
    entries.
 
    [problems]: what makes the image unloadable (program or data SRAM
-   overflow, threads, slot entries, channels, CRC entries, a pin on the
+   overflow, threads, slot entries, channels (more than the package's,
+   each named), CRC entries, a pin on the
    host SPI, a word that does not encode). [gaps] (in the image): what the
    chip v1 cannot take yet (Bhost section 3). *)
 open Protodsl
@@ -517,6 +520,7 @@ let build ?(caps = Barrel_caps.none) ?(asks = []) ~board (members : (Ir.instance
   let ckuse = ref [] (* (clock pin, its data ports, instance) *) in
   let boot = ref [] (* (port, mode idle bits, co ext) *) in
   let chans = ref [] (* chip ch, Ir.channel *) in
+  let ch_names = ref [] (* per chip channel, in order: instance.channel *) in
   let code = ref [] (* reversed blocks *) and pc = ref 0 in
   let shared = Hashtbl.create 8 (* Barrel.code_key -> (entries, chip chans) *) in
   let tables = ref [] (* (copy's table base placeholder id, words) *) and table_words = ref 0 in
@@ -585,6 +589,8 @@ let build ?(caps = Barrel_caps.none) ?(asks = []) ~board (members : (Ir.instance
                         let c = !next_ch in
                         incr next_ch;
                         (match Hashtbl.find_opt pchans id with Some ch -> chans := !chans @ [ (c, ch, tid) ] | None -> ());
+                        ch_names :=
+                          !ch_names @ [ Printf.sprintf "%s.%s" bi.name (match Hashtbl.find_opt pchans id with Some ch -> ch.Ir.chan_name | None -> "ch" ^ string_of_int id) ];
                         c)
                       lay.chans
                   in
@@ -851,7 +857,9 @@ let build ?(caps = Barrel_caps.none) ?(asks = []) ~board (members : (Ir.instance
         cknets := !cknets @ dps;
         pindrv := !pindrv @ [ (cp, 4 + k) ]))
     single;
-  if !next_ch > max_chans then problem "channels %d > %d" !next_ch max_chans;
+  if !next_ch > max_chans then
+    problem "channels %d > %d (package %s): %s" !next_ch max_chans pkg.name
+      (String.concat ", " (List.mapi (fun c n -> Printf.sprintf "%d %s" c n) !ch_names));
   (* condition entries: those needing a counter or a net in 0-3 *)
   let ne = List.length !cents in
   let lows = List.filter (fun i -> let _, l, _ = List.nth !cents i in l) (List.init ne Fun.id) in
@@ -955,6 +963,7 @@ let build ?(caps = Barrel_caps.none) ?(asks = []) ~board (members : (Ir.instance
   (* a shared word as its thread's LD / ST offset (page + off, 10 bits) and as its host offset *)
   let shared_off tid j = shared_at + j - page_of tid in
   (* /lx-data *)
+  let pow2 n = let rec go k = if k >= n then k else go (2 * k) in go 1 in
   (* packing: a byte FIFO whose code moves pairs *)
   let packed = Hashtbl.create 8 in
   (* a pair also moves as one 16-bit port word (INC, OUTC of a byte channel) *)
@@ -975,11 +984,20 @@ let build ?(caps = Barrel_caps.none) ?(asks = []) ~board (members : (Ir.instance
         let bytes = caps.Barrel_caps.bytes && (not pk) && ch.chan_width <= 8 && ch.chan_depth > 1 in
         if bytes then byte_rings := (ch.chan_name, ch.chan_depth) :: !byte_rings;
         let size = if pk || bytes then (ch.chan_depth + 1) / 2 else ch.chan_depth * H.words_of_width ch.chan_width in
-        let size = max 1 size in
-        let base = !next in
-        next := !next + size;
-        (c, ch, tid, pk, { H.ch = c; base = base land 1023; size }))
+        (c, ch, tid, pk, pow2 (max 1 size)))
       !chans
+  in
+  (* rings are 2^k words at a multiple of their size (bchan.ml): placed
+     largest first, each at the next multiple of its size *)
+  let rings =
+    let placed = Hashtbl.create 8 in
+    List.iter
+      (fun (c, _, _, _, size) ->
+        let base = (!next + size - 1) / size * size in
+        next := base + size;
+        Hashtbl.replace placed c base)
+      (List.stable_sort (fun (_, _, _, _, a) (_, _, _, _, b) -> compare b a) rings);
+    List.map (fun (c, ch, tid, pk, size) -> (c, ch, tid, pk, { H.ch = c; base = Hashtbl.find placed c land 1023; size })) rings
   in
   (if !byte_rings <> [] then
      let saved = List.fold_left (fun a (_, d) -> a + d - ((d + 1) / 2)) 0 !byte_rings in

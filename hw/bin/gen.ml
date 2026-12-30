@@ -204,7 +204,7 @@ let doc_sections () =
        ; [ hex (H.thread_addr 0 + 2) ^ " + 4t"; "1"; "write 0: stop thread t" ]
        ; [ hex (H.page_addr 0) ^ " + t"; "1"; "thread t's data page (LD/ST base 16 x page)" ]
        ; [ hex (H.poly_addr 0) ^ " + 4k"; "4"; "CRC table entry k" ]
-       ; [ hex (H.chan_addr 0) ^ " + 8c"; "4 / 2"; "channel c's ring: base, size (write); count at +4 (read)" ]
+       ; [ hex (H.chan_addr 0) ^ " + 8c"; "3 / 2"; "channel c's ring: base (2), k (1: 2^k words; base a multiple of it) (write); count at +4 (read)" ]
        ; [ hex (H.cknet_addr 0) ^ " + k"; "1"; "clock net k's source port" ]
        ; [ hex (H.pindrv_addr 0) ^ " + p"; "1"; "pin p's driver" ]
        ]

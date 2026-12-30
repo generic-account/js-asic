@@ -1,5 +1,5 @@
 (* Program image and host protocol of the barrel chip (bchip.ml).
-   Interface version [version] = 10 (2: ISA A rev 2's port per pin: the
+   Interface version [version] = 11 (2: ISA A rev 2's port per pin: the
    port binding is the thread line -> chip ports map; clock nets, pin
    drivers and the boot program. 3: pin drivers 1 + j, the shared clock of
    clock nets 2j and 2j + 1, and 3, of all four; 4: each entry's first
@@ -16,7 +16,11 @@
    read-only register (bchip 0x32E0: the package and the interface
    versions), recorded in the image (id) and checked by the host before
    it loads); 10: the line coder's bank (bank, packages with coder
-   ports), loaded at 0x3300 + 2r). The
+   ports), loaded at 0x3300 + 2r); 11: rings are powers of two (bchan.ml):
+   a chan record's size is 2^k words, its base a multiple of the size, and
+   the load writes k (0x3102 + 8ch), not the size; the package's channel
+   count (Chip_pkg channels: 6 at C and R5) bounds the channel numbers).
+   The
    owner of both: this file. Writers:
    compile/barrel_image.ml (jsc -target barrel-a -emit DIR). Readers: the
    e2e harness (e2e/), a board-side host driver.
@@ -35,7 +39,9 @@
                  first), host FIFOs (chip channel, width, direction), and
                  its port binding (the thread's line k -> its chip ports;
                  the code names chip ports itself, one port per pin)
-     chans       the chip channels' rings: (channel, SRAM base, size)
+     chans       the chip channels' rings: (channel, SRAM base, size); the
+                 size a power of two (1..1024), the base a multiple of it
+                 (version 11)
      polys       the CRC table: entries 0..3, (width, poly MSB-aligned in
                  32 bits: the IR's poly << (32 - width), the CRC op's form)
      conds       the condition unit's entries (bchip.ml, cond.ml section
@@ -127,8 +133,9 @@
                  commits; the word goes in at the first cycle with no
                  issue: the loader writes the program before any thread runs);
                  data words: 0x2000 + 2w, low byte then high (the high
-                 byte writes); rings: 0x3100 + 8ch (base, size, 16 bits
-                 each, little endian: writing them empties the ring); CRC
+                 byte writes); rings: 0x3100 + 8ch (base, 16 bits little
+                 endian, then k = log2 size at +2: writing them empties
+                 the ring); CRC
                  table: 0x3050 + 4k (4 bytes, little endian); pages: 0x3040
                  + t; cond entries: 0x3280 + 8k + 2f (field f: src, lut,
                  ctl, thr; low byte then high, which commits; a field of 0
@@ -218,7 +225,7 @@
    - copies (Ir.copy): bchip has no copy path. *)
 
 let pkg = Chip_pkg.Pkg.current
-let version = 10
+let version = 11
 
 (* section 2, the chip ID (version 9): what bchip's read-only ID register
    answers at [id_addr] + k, byte k: the package (Chip_pkg.Pkg.id), then
@@ -434,6 +441,22 @@ let window ch = M.win_base + (M.win_stride * ch)
 let le16 x = [ x land 255; (x lsr 8) land 255 ]
 let le32 x = le16 (x land 0xffff) @ le16 ((x lsr 16) land 0xffff)
 
+(* a ring's load (version 11): base, then k; refused unless the ring is
+   2^k words at a multiple of its size, on a channel of the package *)
+let ring_k size =
+  let rec go k = if k > 10 then None else if 1 lsl k = size then Some k else go (k + 1) in
+  go 0
+
+let chan_ops c =
+  match ring_k c.size with
+  | Some k when c.base land (c.size - 1) = 0 && c.base >= 0 && c.base < 1024 && c.ch >= 0 && c.ch < pkg.channels ->
+      Write (chan_addr c.ch, le16 c.base @ [ k ])
+  | _ ->
+      failwith
+        (Printf.sprintf "Bhost.chan_ops: channel %d's ring (base %d, size %d) is not 2^k words at a multiple of its size on one of the package's %d channels" c.ch
+           c.base c.size pkg.channels)
+
+
 (* program in bursts of [burst] words (a burst is one frame; auto increment) *)
 let burst = 32
 
@@ -456,7 +479,7 @@ let load_ops img =
         |> List.map (function (a, _) :: _ as ws -> Write (data_base + (2 * a), List.concat_map (fun (_, w) -> le16 w) ws) | [] -> assert false))
       img.data
   in
-  let chans = List.map (fun c -> Write (chan_addr c.ch, le16 c.base @ le16 c.size)) img.chans in
+  let chans = List.map chan_ops img.chans in
   let polys = List.mapi (fun k (_, p) -> Write (poly_addr k, le32 p)) img.polys in
   let pages = List.map (fun t -> Write (page_addr t.tid, [ t.page ])) img.threads in
   let conds =

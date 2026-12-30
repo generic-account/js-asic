@@ -696,8 +696,10 @@ let create_probed (i : _ I.t) : _ O.t * probe =
   in
   let zres = alu_res ==:. 0 in
   let is_chk = c.fl_src ==:. Bdecode.Flsrc.chk in
-  let hd = mux c.ch (bits_lsb i.ch_has_data)
-  and hr = mux c.ch (bits_lsb i.ch_has_room) in
+  (* a channel number past the package's: never data, never room *)
+  let past = List.init (8 - Bchan.channels) ~f:(fun _ -> gnd) in
+  let hd = mux c.ch (bits_lsb i.ch_has_data @ past)
+  and hr = mux c.ch (bits_lsb i.ch_has_room @ past) in
   let new_flags =
     let we k = bit c.fl_we k in
     concat_lsb

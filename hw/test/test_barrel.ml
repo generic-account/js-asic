@@ -151,7 +151,7 @@ let start t tid pc = write t (H.thread_addr tid) [ pc land 255; pc lsr 8 ]
 let page t tid p = write t (H.page_addr tid) [ p ]
 let status t tid = List.hd_exn (read t (H.thread_addr tid) 1)
 let mem t w n = words16 (read t (H.data_base + (2 * w)) (2 * n))
-let chan t ch ~base ~size = write t (H.chan_addr ch) (le16 base @ le16 size)
+let chan t ch ~base ~size = match H.chan_ops { ch; base; size } with H.Write (a, bs) -> write t a bs | H.Read _ -> assert false
 let count t ch = List.hd_exn (words16 (read t (H.count_addr ch) 2))
 let push t ch ws = write t (H.window ch) (List.concat_map ws ~f:le16)
 let pop t ch n = words16 (read t (H.window ch) (2 * n))
@@ -261,8 +261,8 @@ let%expect_test "a thread owning all 8 slots" =
 
 let%expect_test "FIFO host to thread and back" =
   let t = create () in
-  chan t 2 ~base:0x100 ~size:5;
-  chan t 3 ~base:0x200 ~size:7;
+  chan t 2 ~base:0x100 ~size:4;
+  chan t 3 ~base:0x200 ~size:8;
   let prog =
     A.
       [ label "loop"
@@ -276,7 +276,7 @@ let%expect_test "FIFO host to thread and back" =
   slots t [ -1; -1; -1; 5; -1; -1; -1; -1 ];
   start t 5 0x40;
   let sent = List.init 12 ~f:(fun k -> (k * 0x1111) land 0xffff) in
-  (* in bursts that fit the 5-word ring *)
+  (* in bursts that fit the 4-word ring *)
   let got = ref [] in
   List.iter (List.chunks_of sent ~length:4) ~f:(fun ws ->
     push t 2 ws;

@@ -431,7 +431,7 @@ let rtl_run (p : prog) words_of (expect_running : int) =
   Array.iteri
     (fun c ch ->
       if ch.size > 0 then (
-        write t (0x3100 + (8 * c)) (le16 (ring_base c) @ le16 ch.size);
+        (match Js_asic.Bhost.chan_ops { ch = c; base = ring_base c; size = ch.size } with Js_asic.Bhost.Write (a, bs) -> write t a bs | Js_asic.Bhost.Read _ -> assert false);
         match ch.kind with Pre (_, ws) when ws <> [] -> write t (0x4000 + (0x100 * c)) (List.concat_map le16 ws) | _ -> ()))
     p.chans;
   List.iter
@@ -748,11 +748,13 @@ let gen seed =
   let arr = Array.of_list tids in
   let any () = arr.(Random.State.int rng (Array.length arr)) in
   let chans =
+    (* rings of 2^k words (bchan.ml) on the package's channels *)
     Array.init 8 (fun c ->
-        if c < 4 then
-          if chance rng 0.7 then { kind = Pipe (any (), any ()); size = rint rng 1 (if chance rng 0.5 then 4 else 64) } else { kind = Off; size = 0 }
+        if c >= Js_asic.Bchan.channels then { kind = Off; size = 0 }
+        else if c < 4 then
+          if chance rng 0.7 then { kind = Pipe (any (), any ()); size = 1 lsl rint rng 0 (if chance rng 0.5 then 2 else 6) } else { kind = Off; size = 0 }
         else if chance rng 0.7 then
-          let size = rint rng 1 64 in
+          let size = 1 lsl rint rng 0 6 in
           { kind = Pre (any (), List.init (Random.State.int rng (size + 1)) (fun _ -> Random.State.int rng 0x10000)); size }
         else { kind = Off; size = 0 })
   in
@@ -913,7 +915,7 @@ let cases () =
         ])
     tables
   @ [ (let l s = lbl 5 s in
-       let chans = Array.init 8 (fun c -> if c = 4 then { kind = Pre (5, [ 0xcb3a; 0x8937 ]); size = 20 } else { kind = Off; size = 0 }) in
+       let chans = Array.init 8 (fun c -> if c = 4 then { kind = Pre (5, [ 0xcb3a; 0x8937 ]); size = 32 } else { kind = Off; size = 0 }) in
        one_thread ~tid:5 ~chans ~slots:[| 7; 5; 4; 5; 7; 7; 5; 5 |] "seed 5 shrunk"
          [ o (B.Ldi { rd = 0; imm = 0 }); o (B.Ldi { rd = 5; imm = 7 }); o (B.Ldi { rd = 6; imm = 0 });
            o (B.Pcfg { p = 5; reg = 0; sub = 0; b = I 0 }); o (B.Pcfg { p = 5; reg = 1; sub = 0; b = I 4 }); o (B.Pcfg { p = 5; reg = 2; sub = 0; b = I 5 });
