@@ -21,6 +21,9 @@
      PCFGI 24, SFLG (immediate masks: a constant, or a branch on e).
    - Store t i e: STX (a written table is page-relative: the image places it).
    - Crc r s e n: CRC (n > 8, lsb: two steps, low byte then high).
+     A pair (r, Some h): CRC wide on an even register k = r, k + 1 = h
+     (the allocation gives the pair such registers when it can); else
+     the pair moves through r0 : r1 (the operand then in a register).
    - If / Goto: B / BxxI / JMP.
    - Config p c: PCFGI mode, a, b (PCFG from a register for a run-time
      rate), the extended registers (clock out, rnet, code table). With
@@ -492,9 +495,28 @@ let config e (pn : pin) (c : coder) =
   let mode =
     idle lor bit Tp.m_od c.od lor cm lor tm lor bit Tp.m_es (c.start_on <> None) lor bit Tp.m_rsy (c.resync <> None) lor bit Tp.m_hs c.hunt lor bit Tp.m_lanes (c.lanes <> [])
     lor (if c.start_on <> None || c.resync <> None then edges else 0)
+    (* edges (start_on, resync) with read_from: from the read pin too (nsel,
+       csel its net); the port's own pin may be an output the chip does
+       not sense (a uo pad) *)
+    lor (match c.read_from with
+        | Some q when (c.start_on <> None || c.resync <> None) && (match c.timing with Clock_in _ -> false | _ -> true) ->
+            bit Tp.m_nsel true lor ((net e (port e q) land 3) lsl Tp.m_csel)
+        | _ -> 0)
+  in
+  (* a Rate phase past the 12-bit timer: the port's tick (x8: 16 or 256
+     cycles a count; core.ml: exact multiples only, others refused) *)
+  let tick =
+    match c.timing with
+    | Rate { a = K x; b = K y } when max x y > 4095 ->
+        let fits u = x mod u = 0 && y mod u = 0 && x / u <= 4095 && y / u <= 4095 in
+        if fits 16 then Some (1, 16) else if fits 256 then Some (2, 256)
+        else unsup "a Rate of %d / %d cycles (a phase past 4095 is a multiple of 16 up to 65520, or of 256)" x y
+    | Rate { a; b } when (match (a, b) with K _, K _ -> false | _ -> true) -> None (* from registers: up to 4095 *)
+    | _ -> None
   in
   let ext =
-    (match c.timing with Clock_out { cpol; cpha; od_clock; _ } -> [ (Tp.x_ck, 1 lor bit 1 cpol lor bit 2 cpha lor bit 3 od_clock) ] | _ -> [])
+    (match tick with Some (k, _) -> [ (Tp.x_tick, k) ] | None -> [])
+    @ (match c.timing with Clock_out { cpol; cpha; od_clock; _ } -> [ (Tp.x_ck, 1 lor bit 1 cpol lor bit 2 cpha lor bit 3 od_clock) ] | _ -> [])
     @ (match c.read_from with Some q -> [ (Tp.x_rnet, 1 lor ((net e (port e q) land 3) lsl 1)) ] | None -> [])
     @ cx
   in
@@ -516,6 +538,7 @@ let config e (pn : pin) (c : coder) =
   pcfgi ~m 0 0 mode;
   let ab reg = function K n -> pcfgi reg 0 n | x -> let r = opnd e 0 x in emit e (B.Pcfg { p = k; reg; sub = 0; b = R r }) in
   (match c.timing with
+  | Rate { a = K x; b = K y } when tick <> None -> let u = snd (Option.get tick) in pcfgi 1 0 (x / u); pcfgi 2 0 (y / u)
   | Rate { a; b } -> ab 1 a; ab 2 b
   | Clock_in { hold; _ } -> pcfgi 1 0 hold; pcfgi 2 0 1
   | Clock_out { a; b; od_clock; _ } ->
@@ -579,7 +602,23 @@ let put e (pn : pin) (it : item) (at : reg option) =
         else match n with K b when b mod 4 = 0 -> K (b / 4) | _ -> unsup "a lanes word on %s of %s bits (a multiple of 4, constant)" pn.p_name (match n with K b -> string_of_int b | _ -> "run-time")
       in
       (* a run-time n: the schedule check takes its range (1..16) *)
-      let cnt, nb, nhi = match n with K n -> (B.N n, n, n) | x -> let lo, hi = range x in (B.Nr (opnd e 1 x), max 1 lo, max 1 (min 16 hi)) in
+      (* a run-time n worked out into temp 1; one needing both temps
+         would overwrite the word in temp 0 (found by cc on i2s audio_tx's
+         low word): the word spilled while n is worked out *)
+      let rn x =
+        if r = 0 && need e x > 1 then (
+          let w = e.spill_base + e.spill_d in
+          e.spill_d <- e.spill_d + 1;
+          e.spill_max <- max e.spill_max e.spill_d;
+          emit e (B.St { rd = 0; off = w });
+          let k = opnd e 1 x in
+          let k = if k = 0 then (emit e (B.Alu { f = MOV; rd = 1; ra = 0; b = R 0; aux = 0 }); 1) else k in
+          emit e (B.Ld { rd = 0; off = w });
+          e.spill_d <- e.spill_d - 1;
+          k)
+        else opnd e 1 x
+      in
+      let cnt, nb, nhi = match n with K n -> (B.N n, n, n) | x -> let lo, hi = range x in (B.Nr (rn x), max 1 lo, max 1 (min 16 hi)) in
       emit e ~m:(Mword { n = nb; nhi; read; rep; last }) (B.Out { p = k; r; n = cnt; f; msb = msb_of e pn })
   | Seg { level = `Follow _; _ } -> unsup "Seg Follow: tport follows net 3 (the image does not place an entry there)"
   | Seg { level; len } -> (
@@ -749,16 +788,26 @@ let rec stmt e (s : stmt) =
       match table_off e t with
       | `Page o -> emit e (B.Stx { rd = rv; ra = ri; off = Lay.page_rel + o })
       | `Const _ -> unsup "Store into constant table %s" t.t_name)
-  | Crc (st, c, x, n) -> (
+  | Crc (st, hi_r, c, x, n) -> (
       let poly = crc_poly e c in
       if n > 8 && not c.lsb then unsup "Crc over %d bits MSB first" n;
-      let rb = opnd e 1 x in
+      let wide = hi_r <> None in
       let steps = if n <= 8 then [ (false, n) ] else [ (false, 8); (true, n - 8) ] in
-      let ops d = List.iter (fun (hi, n) -> emit e (B.Crc { rd = d; rb; n; lsb = c.lsb; hi; poly; wide = false })) steps in
-      let x = K ((1 lsl c.width) - 1) in
-      match home e st with
-      | `R k -> ops k; narrow e st k ~x ()
-      | `M off -> emit e (B.Ld { rd = 0; off }); ops 0; narrow e st 0 ~x (); emit e (B.St { rd = 0; off }))
+      let ops rb d = List.iter (fun (hi, n) -> emit e (B.Crc { rd = d; rb; n; lsb = c.lsb; hi; poly; wide })) steps in
+      (* the crc's bits: a register narrower than them holds their low bits (narrow) *)
+      let xw = K ((1 lsl min 16 c.width) - 1) and xh = K ((1 lsl max 0 (c.width - 16)) - 1) in
+      let nh d = match hi_r with Some h -> narrow e h d ~x:xh () | None -> () in
+      match (home e st, Option.map (home e) hi_r) with
+      | `R k, None -> ops (opnd e 1 x) k; narrow e st k ~x:xw ()
+      | `M off, None ->
+          let rb = opnd e 1 x in
+          emit e (B.Ld { rd = 0; off }); ops rb 0; narrow e st 0 ~x:xw (); emit e (B.St { rd = 0; off })
+      | `R k, Some (`R k1) when k land 1 = 0 && k1 = k + 1 -> ops (opnd e 0 x) k; narrow e st k ~x:xw (); nh k1
+      | lo, Some hi ->
+          let rb = match x with R r -> (match home e r with `R k -> k | `M _ -> unsup "a wide Crc off a register pair: its operand %s in the page" r.r_name) | _ -> unsup "a wide Crc off a register pair: its operand not a register" in
+          let ld d = function `R k -> emit e (B.Alu { f = MOV; rd = d; ra = k; b = R k; aux = 0 }) | `M off -> emit e (B.Ld { rd = d; off }) in
+          let put d = function `R k -> emit e (B.Alu { f = MOV; rd = k; ra = d; b = R d; aux = 0 }) | `M off -> emit e (B.St { rd = d; off }) in
+          ld 0 lo; ld 1 hi; ops rb 0; narrow e st 0 ~x:xw (); nh 1; put 0 lo; put 1 hi)
   | If (c, [ Goto l ], b) -> branch e ~when_true:true c l; List.iter (stmt e) b
   | If (c, a, [ Goto l ]) -> branch e ~when_true:false c l; List.iter (stmt e) a
   | If (c, a, b) ->
@@ -815,7 +864,7 @@ let rec stmt e (s : stmt) =
 let stmt_kind = function
   | Set (r, _) -> "Set " ^ r.r_name
   | Store (t, _, _) -> "Store " ^ t.t_name
-  | Crc (r, _, _, _) -> "Crc " ^ r.r_name
+  | Crc (r, _, _, _, _) -> "Crc " ^ r.r_name
   | If _ -> "If"
   | Goto l -> "Goto " ^ l
   | Config (p, _) -> "Config " ^ p.p_name
@@ -842,7 +891,7 @@ let where (pg_labels : (string * int) list) pc =
 let rec uses acc = function
   | Set (r, x) -> ex (bump acc r) x
   | Store (_, i, v) -> ex (ex acc i) v
-  | Crc (r, _, x, _) -> ex (bump (bump acc r) r) x
+  | Crc (r, h, _, x, _) -> ex (bump (bump (match h with Some q -> bump (bump acc q) q | None -> acc) r) r) x
   | If (c, a, b) -> List.fold_left uses (List.fold_left uses (ex acc c) a) b
   | Put (_, Word { v; n; _ }, t) -> ex (ex (match t with Some r -> bump acc r | None -> acc) v) n
   | Put (_, Seg { len; _ }, t) -> ex (match t with Some r -> bump acc r | None -> acc) len
@@ -958,7 +1007,9 @@ let interference (pr : process) =
       match s with
       | Set (r, x) -> def r (ex_ids IS.empty x)
       | Store (_, i, v) -> ex_ids (ex_ids out i) v
-      | Crc (r, _, x, _) -> point (IS.add r.r_id out); IS.add r.r_id (ex_ids out x)
+      | Crc (r, h, _, x, _) ->
+          let ids = IS.add r.r_id (match h with Some q -> IS.add q.r_id out | None -> out) in
+          point ids; ex_ids ids x
       | If (c, a, b) -> ex_ids (IS.union (sts (key ^ "t") out a) (sts (key ^ "f") out b)) c
       | Goto l -> li l
       | Config (_, { timing = Rate { a; b }; _ }) -> ex_ids (ex_ids out a) b
@@ -1329,9 +1380,29 @@ let lower ?(nregs = 6) ?(packed = fun _ -> None) ?(share = false) (pl : place) (
      interferes with has; none free: the page *)
   let conflict = interference pr in
   let given = ref [] in
+  (* a wide Crc's pair (lo, hi): both at once, lo on an even register *)
+  let pairs = ref [] in
+  all_stmts pr (function Crc (lo, Some hi, _, _, _) -> if not (List.mem_assoc lo.r_id !pairs) then pairs := (lo.r_id, hi) :: !pairs | _ -> ());
+  let taken_by (r : reg) = List.filter_map (fun (q, k) -> if conflict r.r_id q then Some k else None) !given in
+  let pair_of (r : reg) =
+    match List.assoc_opt r.r_id !pairs with
+    | Some hi -> Some (r, hi)
+    | None -> Option.map (fun (lo, _) -> (List.find (fun q -> q.r_id = lo) pr.regs, r)) (List.find_opt (fun (_, h) -> h.r_id = r.r_id) !pairs)
+  in
   List.iter
     (fun r ->
-      let taken = List.filter_map (fun (q, k) -> if conflict r.r_id q then Some k else None) !given in
+      if Hashtbl.mem e.home r.r_id then ()
+      else
+      match pair_of r with
+      | Some (lo, hi) when List.memq lo vars && List.memq hi vars -> (
+          let tl = taken_by lo and th = taken_by hi in
+          match List.find_opt (fun k -> k land 1 = 0 && not (List.mem k tl) && not (List.mem (k + 1) th)) (List.init (nregs - 1) (fun i -> 2 + i)) with
+          | Some k ->
+              Hashtbl.replace e.home lo.r_id (`R k); Hashtbl.replace e.home hi.r_id (`R (k + 1));
+              given := (lo.r_id, k) :: (hi.r_id, k + 1) :: !given; promoted := !promoted + 2
+          | None -> ())
+      | _ ->
+      let taken = taken_by r in
       if Sys.getenv_opt "RA_DEBUG" <> None then
         Printf.eprintf "%s (%d): conflicts %s\n" r.r_name (cnt r) (String.concat " " (List.filter_map (fun q -> if conflict r.r_id q.r_id then Some q.r_name else None) pr.regs));
       match List.find_opt (fun k -> not (List.mem k taken)) (List.init nregs (fun i -> 2 + i)) with

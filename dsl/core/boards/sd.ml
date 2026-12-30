@@ -70,7 +70,7 @@ let sd_host () =
       (* ---- a command (4.7.2): 8 clocks CMD released (N_CC / N_RC), then
          0 1 index(6) argument(32) CRC7 1; the argument in a1 (31..16),
          a0 (15..0) *)
-      let crc_byte e = Crc (crc, crc7, e, 8) in
+      let crc_byte e = Crc (crc, None, crc7, e, 8) in
       let issue c idx =
         emit c
           [ Put (cmd, word ~drive:false ~read:false (K 0) 8, None);
@@ -124,14 +124,14 @@ let sd_host () =
         let put i = let b, _, _ = ws.(i) in rx ~last:(i = k - 1) p b in
         (put 0, List.concat (List.init k (fun i -> let b, r, after = ws.(i) in (if i + 1 < k then [ put (i + 1) ] else []) @ (Get (p, r, b) :: after))))
       in
-      let crc_word x = [ Crc (crc, crc7, Op (Shr, x, K 8), 8); Crc (crc, crc7, x, 8) ] in
+      let crc_word x = [ Crc (crc, None, crc7, Op (Shr, x, K 8), 8); Crc (crc, None, crc7, x, 8) ] in
       let tail = (8, w, [ Set (resp_ok, Op (Eq, Op (Shr, R w, K 1), Op (Shr, R crc, K 9))); If (Op (Eq, bit (R w) 0, K 0), fail bad_response, []) ]) in
-      let hdr_crc = [ Set (crc, K 0); Crc (crc, crc7, Op (Shl, R w, K 2), 6) ] in
+      let hdr_crc = [ Set (crc, K 0); Crc (crc, None, crc7, Op (Shl, R w, K 2), 6) ] in
       let hdr_is v = (6, w, If (ne (R w) (K v), fail bad_response, []) :: hdr_crc) in
       let r1_ws idx = [ hdr_is idx; (16, status_hi, crc_word (R status_hi)); (16, status, crc_word (R status)); tail ] in
       (* R2: 0 111111, CID[127:8] (cid#7 .. cid), CRC7 over those, 1 *)
       let r2_ws =
-        [ (6, w, [ If (ne (R w) (K 0x3F), fail bad_response, []); Set (crc, K 0) ]); (8, cid.(7), [ Crc (crc, crc7, R cid.(7), 8) ]) ]
+        [ (6, w, [ If (ne (R w) (K 0x3F), fail bad_response, []); Set (crc, K 0) ]); (8, cid.(7), [ Crc (crc, None, crc7, R cid.(7), 8) ]) ]
         @ List.init 7 (fun j -> let r = cid.(6 - j) in (16, r, crc_word (R r)))
         @ [ tail ]
       in
@@ -228,7 +228,7 @@ let sd_host () =
         emit c [ Set (m, Op (Shl, R w, K 15)); rx clk 16; Get (clk, w, 15); Set (w, Op (Or, R w, R m)); Set (crc, K 0); Set (n, K 256) ];
         label c "r:Word";
         emit c
-          [ Crc (crc, crc16, Op (Shr, R w, K 8), 8); Crc (crc, crc16, R w, 8);
+          [ Crc (crc, None, crc16, Op (Shr, R w, K 8), 8); Crc (crc, None, crc16, R w, 8);
             Push (block_data, Op (Shr, R w, K 8)); Push (block_data, Op (And, R w, K 0xFF));
             If (ne (R n) (K 1), [ rx clk 16; Get (clk, w, 16); Set (n, Op (Sub, R n, K 1)); Goto "r:Word" ], []);
             (* the CRC16 (queued), then the end bit *)

@@ -137,6 +137,7 @@ let slot_gaps_ok tbl (t, k) =
 (* the channel event sources (Bisa.src_chan): has data 24..31, has room 56..63 *)
 let chan_src s = if s >= 24 && s < 32 then Some (s - 24, 24) else if s >= 56 && s < 64 then Some (s - 56, 56) else None
 let pm_ck = 1 lsl Js_asic.Tport.m_ck
+let pm_nsel = 1 lsl Js_asic.Tport.m_nsel
 let x_rnet = Js_asic.Tport.x_rnet
 
 (* ---------------- The pin mux (pin mux packages) ---------------- *)
@@ -1003,14 +1004,16 @@ let rec build ?(caps = Barrel_caps.none) ?(asks = []) ?(bank = []) ?(limit = max
           | Pstat ({ p; _ } as x) when B.is_cond_port p -> Pstat { x with p = cp p }
           | Pabort { p } when B.is_cond_port p -> Pabort { p = cp p }
           | Cin x -> Cin { x with k = e x.k }
-          | Pcfg ({ reg = 0; b = I v; _ } as x) when v land pm_ck <> 0 -> Pcfg { x with b = I ((v land lnot 0xC0) lor (net ((v lsr 6) land 3) lsl 6)) }
+          | Pcfg ({ reg = 0; b = I v; _ } as x) when v land (pm_ck lor pm_nsel) <> 0 -> Pcfg { x with b = I ((v land lnot 0xC0) lor (net ((v lsr 6) land 3) lsl 6)) }
           | Pcfg ({ reg = 3; sub; b = I v; _ } as x) when sub = x_rnet && v land 1 = 1 -> Pcfg { x with b = I ((v land lnot 6) lor (net ((v lsr 1) land 3) lsl 1)) }
           | Pcfg ({ reg = 3; sub; b = I v; _ } as x) when sub = Js_asic.Tport.x_until && v land 1 = 1 -> Pcfg { x with b = I ((v land lnot 6) lor (net ((v lsr 1) land 3) lsl 1)) }
-          (* a net field past the immediate's subs (x_until: core_lower's
-             pcfgi, LDI r then PCFG r): its LDI renumbered as the immediate *)
-          | Pcfg ({ reg = 3; sub; b = R r; _ } as x) when sub = Js_asic.Tport.x_until && k > base && (match prog.(k - 1) with Ldi { rd; imm } -> rd = r && imm land 1 = 1 | _ -> false) ->
-              (match prog.(k - 1) with Ldi ({ imm; _ } as l) -> prog.(k - 1) <- Ldi { l with imm = (imm land lnot 6) lor (net ((imm lsr 1) land 3) lsl 1) } | _ -> ());
-              Pcfg x
+          | Pcfg { reg = 3; sub; b = R r; _ } as o
+            when (sub = x_rnet || sub = Js_asic.Tport.x_until) && k > base && (match prog.(k - 1) with Ldi { rd; imm } -> rd = r && imm land 1 = 1 | _ -> false) ->
+              (* an extended register's value too wide for the immediate
+                 form (sub >= 4: core_lower's LDI r; PCFG r, adjacent):
+                 the LDI's net renumbered *)
+              (match prog.(k - 1) with Ldi ({ imm = v; _ } as l) -> prog.(k - 1) <- Ldi { l with imm = (v land lnot 6) lor (net ((v lsr 1) land 3) lsl 1) } | _ -> ());
+              o
           | Pcfg { reg; sub; b = R _; _ } when (reg = 0 || (reg = 3 && (sub = x_rnet || sub = Js_asic.Tport.x_until))) && Array.length nets > 0 ->
               problem "%s: a register-form PCFG of a net field (the image cannot renumber its nets)" name;
               prog.(k)

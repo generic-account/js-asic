@@ -69,7 +69,7 @@ let inf = max_int / 4
    start / its end and deposit up to that much later than [start] / [fin],
    [dep] (the range's low end: the shortest, the worst for the item after
    it); [settle] fixes them when the thread waits on one *)
-type it = { start : int; fin : int; n : int; read : bool; rep : bool; last : bool; mutable dep : int (* next deposit; inf: none *); sps : int; sp : int }
+type it = { start : int; fin : int; n : int; read : bool; rep : bool; last : bool; arb : bool; mutable dep : int (* next deposit; inf: none *); sps : int; sp : int }
 type port = { ti : L.pinfo option; items : it list }
 
 type st = {
@@ -123,7 +123,7 @@ let key s =
       (List.map
          (fun (p, x) ->
            (p, (match x.ti with Some ti -> ti.p_top | None -> 0),
-            List.map (fun i -> ((if i.rep then rel i.start else max (-1) (rel i.start)), rel i.fin, i.n, i.read, i.rep, i.last, rel i.dep, (i.sps, i.sp))) x.items))
+            List.map (fun i -> ((if i.rep then rel i.start else max (-1) (rel i.start)), rel i.fin, i.n, i.read, i.rep, i.last, i.arb, rel i.dep, (i.sps, i.sp))) x.items))
          s.ports)
   in
   (s.pc, rel s.lnow, ports, (Option.map (fun (v, sp) -> (max (-1) (rel v), sp)) s.tT, s.tx), List.sort compare (List.map (fun (p, v) -> (p, Option.map (fun (v, sp) -> (rel v, sp)) v)) s.at),
@@ -477,7 +477,7 @@ let run1 (pg : L.program) k ~roots =
             List.iteri (fun i (pc, n) -> if i < 8 then Printf.eprintf "pc %d: %d states\n" pc n) l;
             let pcs = List.filter (fun (k, _) -> k = fst (List.hd l)) [] in ignore pcs;
             let shown = ref 0 in
-            Hashtbl.iter (fun ((pc, ln, ports, tt, at, ib, il, lr, kvv, tvv, _) as _k) () -> if pc = fst (List.hd l) && !shown < 12 then (incr shown; Printf.eprintf "  kv %s tv %s\n" (String.concat "," (List.map (fun (a, b) -> Printf.sprintf "%d=%d" a b) kvv)) (String.concat "," (List.map (fun (a, b, c) -> Printf.sprintf "%d=%d+%d" a b c) tvv)); Printf.eprintf "  lnow %d T %s at %d iss %d/%s lr %s items %s\n" ln (match fst tt with Some (v, _) -> string_of_int v | None -> "-") (List.length at) ib (String.concat "," (List.map (fun (u, _) -> string_of_int u) il)) (match lr with Some r -> string_of_int r | None -> "-") (String.concat ";" (List.map (fun (p, _, its) -> Printf.sprintf "p%d:%s" p (String.concat "," (List.map (fun (a, b, _, _, _, _, d, _) -> Printf.sprintf "(%d,%d,%d)" a b d) its))) ports)))) seen);
+            Hashtbl.iter (fun ((pc, ln, ports, tt, at, ib, il, lr, kvv, tvv, _) as _k) () -> if pc = fst (List.hd l) && !shown < 12 then (incr shown; Printf.eprintf "  kv %s tv %s\n" (String.concat "," (List.map (fun (a, b) -> Printf.sprintf "%d=%d" a b) kvv)) (String.concat "," (List.map (fun (a, b, c) -> Printf.sprintf "%d=%d+%d" a b c) tvv)); Printf.eprintf "  lnow %d T %s at %d iss %d/%s lr %s items %s\n" ln (match fst tt with Some (v, _) -> string_of_int v | None -> "-") (List.length at) ib (String.concat "," (List.map (fun (u, _) -> string_of_int u) il)) (match lr with Some r -> string_of_int r | None -> "-") (String.concat ";" (List.map (fun (p, _, its) -> Printf.sprintf "p%d:%s" p (String.concat "," (List.map (fun (a, b, _, _, _, _, _, d, _) -> Printf.sprintf "(%d,%d,%d)" a b d) its))) ports)))) seen);
           raise (Miss "state budget"));
         try step s with Miss m when not (String.contains m '<') -> raise (Miss (m ^ " via <" ^ String.concat " " (List.map string_of_int s.trail))))
   and issue s op =
@@ -521,7 +521,7 @@ let run1 (pg : L.program) k ~roots =
         in
         let js = List.filter (fun j -> m land (1 lsl j) <> 0) (List.map fst !es_map) in
         next { s with clr = List.sort_uniq compare (List.filter ok js @ List.filter (fun j -> not (List.mem j js)) s.clr) }
-    | B.Out { p; _ } -> List.iter next (put s p m)
+    | B.Out { p; f; _ } -> List.iter next (put ~arb:f.arb s p m)
     | B.Drv { p; _ } -> List.iter next (put s p m)
     | B.At { p } ->
         (* the port's AT window (Pkg.at_min..at_max, Core.Window.at) from
@@ -594,6 +594,17 @@ let run1 (pg : L.program) k ~roots =
           | S_rxv p -> Some (match List.filter (fun i -> i.read && i.dep < inf) (get_port s p).items with i :: _ -> (max s.lnow i.dep, i.sp) | [] -> (max s.lnow s.t + 100000, 0))
           | _ -> Some (s.lnow, 0) (* outside: at once (see the header) *)
         in
+        (* a port's flag while an arbitration word runs: lost (the word
+           goes on as a read, the item queued behind it is dropped,
+           core.ml); the other flags come with their item kept *)
+        let lost src s =
+          match B.decode_src src with
+          | S_event p when List.mem_assoc p s.ports -> (
+              let x = get_port s p in
+              let rec cut = function [] -> [] | i :: _ when i.arb && i.fin > s.lnow -> [ i ] | i :: rest -> i :: cut rest in
+              if List.exists (fun i -> i.arb && i.fin > s.lnow) x.items then set_port s p { x with items = cut x.items } else s)
+          | _ -> s
+        in
         (* T is used by this WAIT only (the lowering sets it again before
            each deadline, or moves it on with ADDT T+): forgotten after it,
            else a loop through a WAIT without a deadline keeps an old T and
@@ -634,6 +645,7 @@ let run1 (pg : L.program) k ~roots =
           | _ -> s
         in
         let resume src other pc =
+          let s = lost src s in
           match when_ src with
           | None -> ()
           | Some (e, sp) ->
@@ -749,8 +761,8 @@ let run1 (pg : L.program) k ~roots =
       List.map (fun d -> (d, s)) ds
   (* open times on a port other than p: two unknowns the check does not relate *)
   and spread_of s p = List.exists (fun (q, x) -> q <> p && List.exists (fun i -> i.sps > 0 || i.sp > 0) x.items) s.ports
-  and put s p m = if (pt (get_port s p)).free then [ { s with at = List.remove_assoc p s.at } ] else put_t s p m
-  and put_t s0 p m =
+  and put ?(arb = false) s p m = if (pt (get_port s p)).free then [ { s with at = List.remove_assoc p s.at } ] else put_t ~arb s p m
+  and put_t ~arb s0 p m =
     let w0 = s0.t + pipe in
     (* the port holds one running and one queued item: wait for the queued one to start *)
     let queued s = List.filter (fun i -> i.start > w0 && i.fin > w0) (get_port s p).items in
@@ -765,8 +777,8 @@ let run1 (pg : L.program) k ~roots =
               wait_until { s with lnow = max s.lnow st } (st + 1 - pipe))
             (List.map snd (settle s0 i.start i.sps))
     in
-    List.map (fun s -> put1 s p m (s.t + pipe)) ss
-  and put1 s p m w =
+    List.map (fun s -> put1 ~arb s p m (s.t + pipe)) ss
+  and put1 ~arb s p m w =
     let x = get_port s p in
     let ti = pt x in
     let dur, n, read, rep, last, dsp =
@@ -812,7 +824,7 @@ let run1 (pg : L.program) k ~roots =
     in
     let items = List.map (fun i -> if i.rep && i.fin >= inf then { i with fin = start; sp = sps } else i) x.items in
     let dep = if read then start + ((n - 1) * ti.p_top) + ti.sample else inf in
-    let it = { start; fin = (if dur >= inf then inf else start + dur); n; read; rep; last; dep; sps; sp = sps + dsp } in
+    let it = { start; fin = (if dur >= inf then inf else start + dur); n; read; rep; last; arb; dep; sps; sp = sps + dsp } in
     let s = { s with at = List.remove_assoc p s.at } in
     set_port s p { x with items = items @ [ it ] }
   and get s p = if (pt (get_port s p)).free then [ { s with lnow = max s.lnow s.t } ] else get_t s p

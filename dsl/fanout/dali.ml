@@ -128,5 +128,8 @@ let%transaction listen =
 
 let%process monitor = [ listen ]
 
+(* the monitor reads the bus on its own pin (ui 1, tied to ui 0 on the
+   board): a chip pin is one port (Core.Wiring), and both processes put
+   read words on their dali_rx port *)
 let%program dali_board =
-  chip [ place controller [ dali_tx => uo 0; dali_rx => ui 0 ]; place monitor [ dali_rx => ui 0 ] ]
+  chip [ place controller [ dali_tx => uo 0; dali_rx => ui 0 ]; place monitor [ dali_rx => ui 1 ] ]

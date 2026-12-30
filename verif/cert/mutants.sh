@@ -20,11 +20,18 @@ declare -A M=(
   [idle-high]='s/| High -> bit Tp.m_idle_drv true lor bit Tp.m_idle_lvl true |/| High -> bit Tp.m_idle_drv true |/'
   [ltu-cc]='s/| Ltu -> C | Geu -> NC/| Ltu -> NC | Geu -> C/'
   [drv-flip]='s/with `Low -> 0 | `High -> 1 | _ -> if rel_high/with `Low -> 1 | `High -> 0 | _ -> if rel_high/'
+  [level-src]='s/| Level c -> B.src_level (centry e c)/| Level c -> B.src_fired (centry e c)/'
+  [count-spill]='s/if r = 0 \&\& need e x > 1 then (/if false \&\& need e x > 1 then (/'
+  [cond-clr]='s/reg = B.ca_clr; sub = 0; b = I (1 lsl centry e c)/reg = B.ca_clr; sub = 0; b = I (2 lsl centry e c)/'
+  [on-drop]='s/List.iteri (fun i (ev, l) -> jump e (fun t -> B.On/List.iteri (fun i (ev, l) -> if false then jump e (fun t -> B.On/'
+  [idle-level]='s/emit e ~m:(Mseg 0) (B.Drv { p = k; level = (match c.idle with Low -> 0 | High -> 1 | Released -> 2) })/emit e ~m:(Mseg 0) (B.Drv { p = k; level = (match c.idle with Low -> 0 | High -> 0 | Released -> 2) })/'
+  [at-t-late]='s/| `T (At_t r) -> let x = opnd e 1 (R r) in emit e (B.Sett { ra = x })/| `T (At_t r) -> let x = opnd e 1 (Op (Add, R r, K 1)) in emit e (B.Sett { ra = x })/'
+  [abort-drop]='s/      emit e (B.Pabort { p = port e p });/      ignore (port e p);/'
   [in-late]='s/| `R d -> emit e (B.In { r = d; p = k; n = N n; al }); narrow/| `R d -> for _ = 1 to 150 do emit e B.Nop done; emit e (B.In { r = d; p = k; n = N n; al }); narrow/ ;; compile/core/core_time.ml:s/if lag > hi then raise/if false \&\& lag > hi then raise/'
 )
 # the boards a mutant is run on (default MUT_BOARDS, uart)
-declare -A MB=([drv-flip]=qspi)
-names=${*:-narrow-drop in-align last-flag out-count od-flip idle-high ltu-cc in-late drv-flip}
+declare -A MB=([drv-flip]=qspi [level-src]=biss [abort-drop]=biss [count-spill]=i2s_slave [cond-clr]=i2s_slave [on-drop]=i2s_slave [idle-level]=dmx512 [at-t-late]=mdio)
+names=${*:-narrow-drop in-align last-flag out-count od-flip idle-high ltu-cc in-late drv-flip level-src abort-drop count-spill cond-clr on-drop idle-level at-t-late}
 mkdir -p "$OUT"
 for n in $names; do
   d="$OUT/$n"; mkdir -p "$d"

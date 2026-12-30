@@ -91,7 +91,9 @@
    - a hunting word's pattern [v] is in the word's own bit order (as a
      sent word: first on the wire per [msb]);
    - [Crc] is the barrel's CRC op (Bisa_sem): one definition; the
-     register holds its form (msb: top-aligned; lsb: reflected low);
+     register holds its form (msb: top-aligned; lsb: reflected low); a
+     width over 16 takes a register pair (lo, Some hi), the op's 32-bit
+     state hi : lo, and no other width does;
    - a port has one edge selection: [start_on], [resync] and [Edges]
      must agree; Clock_in samples one edge;
    - a Rate phase is exact up to 4095 cycles, or a multiple of 16 up
@@ -205,7 +207,10 @@ type label = string
 type stmt =
   | Set of reg * expr
   | Store of table * expr * expr
-  | Crc of reg * crc * expr * int (* reg := the CRC step over the low n bits *)
+  | Crc of reg * reg option * crc * expr * int
+    (* reg := the CRC step over the low n bits; width > 16: Some hi, the
+       state's high half (hi : reg, a register pair: the barrel's wide CRC,
+       C11) *)
   | If of expr * stmt list * stmt list
   | Goto of label
   | Config of pin * coder (* blocks while the port is busy *)
@@ -363,12 +368,13 @@ end
    push_pull). Several may read it (In). A bus of two nodes is two pins
    tied on the board (a wired-AND outside the chip). [placed] is each
    instance's name, its process and where it places a pin (a chip pin's
-   key); the first pin two of them drive, and those instances. *)
+   key). [shared_drive]: the first pin two of them drive, and those
+   instances; [driver]: a pin's one driver. *)
 module Wiring = struct
   let drives = function `In -> false | `Out | `Od | `Io -> true
 
-  (* the first chip pin (key) that two instances' [uses] name, and those instances *)
-  let shared uses (placed : (string * process * (pin -> 'k option)) list) =
+  (* each chip pin (key) [uses] names: its instances (in [placed]'s order) *)
+  let users uses (placed : (string * process * (pin -> 'k option)) list) =
     let tbl = Hashtbl.create 16 in
     List.iter
       (fun (name, pr, at) ->
@@ -376,9 +382,18 @@ module Wiring = struct
           (fun p -> match at p with Some k -> (match Hashtbl.find_opt tbl k with Some l when List.mem name l -> () | l -> Hashtbl.replace tbl k (name :: Option.value ~default:[] l)) | None -> ())
           (uses pr))
       placed;
-    Hashtbl.fold (fun k names acc -> match (acc, names) with None, _ :: _ :: _ -> Some (k, List.rev names) | _ -> acc) tbl None
+    tbl
 
-  let shared_drive placed = shared (fun pr -> List.filter_map (fun (p, dir) -> if drives dir then Some p else None) pr.pins) placed
+  (* the first chip pin that two instances' [uses] name, and those instances *)
+  let shared uses placed =
+    Hashtbl.fold (fun k names acc -> match (acc, names) with None, _ :: _ :: _ -> Some (k, List.rev names) | _ -> acc) (users uses placed) None
+
+  let drive_pins pr = List.filter_map (fun (p, dir) -> if drives dir then Some p else None) pr.pins
+  let shared_drive placed = shared drive_pins placed
+
+  (* a pin's one driver (what the pin shows: Core_interp's outputs), None
+     when no instance drives it *)
+  let driver placed = let tbl = users drive_pins placed in fun k -> match Hashtbl.find_opt tbl k with Some [ n ] -> Some n | _ -> None
 
   (* One port user a pin (W5d, from dali): a chip pin is one port, so at
      most one instance may use it as a port (Config, Put, Get, Abort of

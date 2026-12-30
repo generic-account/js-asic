@@ -47,7 +47,7 @@ let master () =
         let wv = Op (Or, Op (Or, Op (Shl, v, K 1), Op (Shl, Op (Or, Par v, R no_parity), K 9)), K 0x400) in
         (* de's word first: the one before it ends first (de leads tx by 1 us) *)
         [ Put (de, ones, None); Put (tx, Word { v = wv; n = K 11; drive = true; read = false; check = `No; rep = false; last = true; raw = false }, at) ]
-        @ (if crc_it then [ Crc (crc16, crc, v, 8) ] else [])
+        @ (if crc_it then [ Crc (crc16, None, crc, v, 8) ] else [])
         (* the tx Put waited for its turn: the character before this one
            started (the first: this one's start is near), the clock from
            there (its Put may wait over 2^16 cycles) *)
@@ -119,7 +119,7 @@ let master () =
         @ copy32 prev k.c
         @ [ If (Op (And, Op (Xor, R no_parity, K 1), Par (Ext (R w, 1, 9))), [ Set (parity_bad, K 1) ], []);
             Set (byte, Ext (R w, 1, 8));
-            Crc (crc16, crc, R byte, 8);
+            Crc (crc16, None, crc, R byte, 8);
             If (Op (Eq, R n, K 0), [ Set (rx_address, R byte) ], []);
             If (Op (Eq, R n, K 1), [ Set (rx_fn, R byte) ], []);
             (* only our slave's bytes go to the host *)
