@@ -34,6 +34,9 @@ let missing (ii : Ir.instance) (pr : Co.process) =
   @ Hashtbl.fold (fun _ (c : Ir.channel) acc -> if has_chan c.chan_name then acc else c.chan_name :: acc) chans []
   @ List.filter_map (fun ((p : Ir.pin), _) -> if List.exists (fun ((q : Co.pin), _) -> q.p_name = p.pin_name) pr.pins then None else Some p.pin_name) ii.pins
 
+(* an old instance's FIFO's host width (Core.Host: a wide element is its words) *)
+let chan_width (ii : Ir.instance) name = Hashtbl.fold (fun _ (c : Ir.channel) acc -> if c.chan_name = name then Some c.chan_width else acc) (Jscompile.Barrel_image.chans_of ii.process) None
+
 (* the core process is this old process's version: no host name missing *)
 let matches ii pr = missing ii pr = []
 

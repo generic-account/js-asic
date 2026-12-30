@@ -551,13 +551,14 @@ type t = {
   prog : Ir.program;
   insts : inst list;
   io : io;
+  host_width : string -> string -> int option; (* a FIFO's host width (instance, FIFO): a wide element is its words *)
 }
 
 let reg_get inst (r : Core.reg) = B.to_int (T.reg inst.th r)
 
 (* ---- create ---- *)
 
-let create ?jitter ?(lookup = lookup_default) (prog : Ir.program) =
+let create ?jitter ?(lookup = lookup_default) ?(host_width = fun _ _ -> None) (prog : Ir.program) =
   ignore jitter;
   let io = { cycle = 0; wire1 = Array.make pins true; wire2 = Array.make pins true; conflicts = Array.make pins false } in
   let insts =
@@ -592,7 +593,8 @@ let create ?jitter ?(lookup = lookup_default) (prog : Ir.program) =
         { cx; pr; th = T.thread pr })
       prog.instances
   in
-  { prog; insts; io }
+  let host_width i c = match List.find_opt (fun (ii : Ir.instance) -> ii.i_name = i) prog.instances with Some ii -> host_width ii c | None -> None in
+  { prog; insts; io; host_width }
 
 let cycle t = t.io.cycle
 
@@ -768,7 +770,12 @@ let push t name cname v =
 
 let pop t name cname =
   let c = chan_of t name cname in
-  match Queue.take_opt c.q with Some v -> Some (bi 16 v) | None -> c.underrun <- true; None
+  let w = Option.value (t.host_width name cname) ~default:16 in
+  let n = Core.Host.words w in
+  if Queue.length c.q < n then (c.underrun <- true; None)
+  else
+    let ws = List.init n (fun _ -> Queue.take c.q) in
+    Some (B.uresize (B.concat_lsb (List.map (bi 16) ws)) (max w 16))
 
 let level t name cname = Queue.length (chan_of t name cname).q
 let fifo_flags t name cname = let c = chan_of t name cname in (c.overflow, c.underrun)

@@ -66,7 +66,7 @@ module Cref = struct
   let lookup (ii : Ir.instance) = Option.map fst (Jscore_boards.Registry.lookup ii)
 
   let create prog =
-    if Sys.getenv_opt "E2E_REF" <> Some "old" && C.covers ~lookup prog then Core (C.create ~lookup prog) else Old (R.create prog)
+    if Sys.getenv_opt "E2E_REF" <> Some "old" && C.covers ~lookup prog then Core (C.create ~lookup ~host_width:Jscore_compile.Core_barrel.chan_width prog) else Old (R.create prog)
 
   let status = function Old r -> R.status r | Core c -> C.status c
   let start = function Old r -> R.start r | Core c -> C.start c

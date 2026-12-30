@@ -45,7 +45,7 @@ let lookup (ii : Ir.instance) = Option.map fst (Jscore_boards.Registry.lookup ii
 
 let create ?jitter prog =
   let old = R.create ?jitter prog in
-  let core, note = if C.covers ~lookup prog then ((try Some (C.create ~lookup prog) with C.Unsupported m -> prerr_endline ("core unsupported: " ^ m); None), "") else (None, "no core version") in
+  let core, note = if C.covers ~lookup prog then ((try Some (C.create ~lookup ~host_width:Jscore_compile.Core_barrel.chan_width prog) with C.Unsupported m -> prerr_endline ("core unsupported: " ^ m); None), "") else (None, "no core version") in
   let note = if core = None && note = "" then "core: unsupported" else note in
   let otrace = Trace.create () and ctrace = Trace.create () in
   let t = { core; old; prog; test = !current_test; otrace; orec = Trace.pins otrace; ctrace; crec = Trace.pins ctrace; note; opops = Queue.create () } in
