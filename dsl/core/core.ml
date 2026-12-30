@@ -258,11 +258,14 @@ module Window = struct
 
   (* where a Get may end (its take of the result), the earliest cycle it
      may being [now] (the result valid, or the Get's now if later): up to
-     Pkg.take_lag later (the target's IN behind the code the reference runs
-     in zero time). The take is the overrun's reference point: a deposit
-     before the take overruns, so one inside the window may or may not.
-     The interpreter takes at [now] (CORE_TAKE=late: at the window's end) *)
-  let take ~now = (now, now + Chip_pkg.Pkg.take_lag)
+     [lag] later (the target's IN behind the code the reference runs in
+     zero time): the image's, the longest the schedule check finds at its
+     slot count (compile/core/core_time.ml, Issue_rule's grid; at most
+     Pkg.take_lag, the chip-wide bound and the default). The take is the
+     overrun's reference point: a deposit before the take overruns, so one
+     inside the window may or may not. The interpreter takes at [now]
+     (CORE_TAKE=late: at the window's end) *)
+  let take ?(lag = Chip_pkg.Pkg.take_lag) ~now () = (now, now + lag)
 
   (* a paused clock's next item, the one before ended at [fin] *)
   let paused ~fin ~stretch = (fin, match stretch with None -> max_int | Some m -> fin + m)

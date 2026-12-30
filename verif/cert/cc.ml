@@ -177,6 +177,7 @@ type cert = {
   flags : (string * int) list;
   polys : (int * int) list;
   tables : (string * [ `C of int | `P of int ]) list;
+  take : int option; (* the image's Window.take lag (cert [take]) *)
   tdata : (int, int) Hashtbl.t; (* the constant region: table_base + offset -> word *)
   stretch : (int * int option) list;
   wins : (int * string) list;
@@ -188,7 +189,7 @@ type cert = {
 let read_cert file =
   let ic = open_in file in
   let words = ref [] in
-  let c = ref { file; board = ""; instance = ""; process = ""; ops = [||]; entries = []; labels = []; homes = []; pins = []; chans = []; cents = []; flags = []; polys = []; tables = []; tdata = Hashtbl.create 8; stretch = []; wins = []; conds = []; slots = None; pmap = Fun.id } in
+  let c = ref { file; board = ""; instance = ""; process = ""; ops = [||]; entries = []; labels = []; homes = []; pins = []; chans = []; cents = []; flags = []; polys = []; tables = []; take = None; tdata = Hashtbl.create 8; stretch = []; wins = []; conds = []; slots = None; pmap = Fun.id } in
   let i = int_of_string in
   (try
      while true do
@@ -204,6 +205,7 @@ let read_cert file =
        | [ "cent"; k; j ] -> c := { !c with cents = !c.cents @ [ (i k, i j) ] }
        | [ "flag"; n; k ] -> c := { !c with flags = !c.flags @ [ (n, i k) ] }
        | [ "poly"; _; w; q ] -> c := { !c with polys = !c.polys @ [ (i w, i q) ] }
+       | [ "take"; n ] -> c := { !c with take = Some (i n) }
        | "tdata" :: o :: ws -> List.iteri (fun j w -> Hashtbl.replace !c.tdata (Jscompile.Barrel_layout.table_base + i o + j) (i w)) ws
        | [ "table"; n; k; o ] -> c := { !c with tables = !c.tables @ [ (n, if k = "c" then `C (i o) else `P (i o)) ] }
        | [ "stretch"; k; n ] -> c := { !c with stretch = !c.stretch @ [ (i k, if n = "any" then None else Some (i n)) ] }
@@ -1027,7 +1029,8 @@ let rec drain px =
              now, the result valid), where the ISA's is *)
           let ctake =
             let s = later c (unrel px (TS.valid_from ~deposit:(rel px d.d))) in
-            let _, lag = Core.Window.take ~now:0 in
+            let lag = match px.cert.take with Some l when l > Pkg.take_lag -> unsup "a take lag %d past Pkg.take_lag" l | l -> l in
+            let _, lag = Core.Window.take ?lag ~now:0 () in
             oblige (sp "port %s: the take within %d cycles of the core's (Window.take)" pt.pin.p_name lag) (tle take (Lin.addk s lag));
             later s take
           in
@@ -1283,17 +1286,38 @@ let assumptions : (string * int * int) list ref = ref [] (* a board's parameter 
 
 (* a param's home within the host's contract (its width, the board's
    bounds): a fact a mode keeps (as the configurations' [cfg_ok]) *)
-let param_fact (cert : cert) (_ : Core.process) (r : Core.reg) ~(page : (int, S.t) Hashtbl.t) ~(regs : S.t list) =
-  if r.r_kind <> `Param then None
+(* a param's range as the program requires it (Lib.require: an If on
+   [R p < K lo] or [R p >= K (hi + 1)] whose branch is [End _], the rest
+   of the path within it): the bounds a mode keeps when they hold at the
+   cut (as core_time learns them from the branches) *)
+let require_bounds (pr : Core.process) (r : Core.reg) =
+  let lo = ref None and hi = ref None in
+  let rec scan = function
+    | Core.If (c, a, b) ->
+        (match (c, a, b) with
+         | Op (Ltu, R x, K n), [ End _ ], [] when x.r_id = r.r_id -> lo := Some (max n (Option.value ~default:0 !lo))
+         | Op (Geu, R x, K n), [ End _ ], [] when x.r_id = r.r_id -> hi := Some (min (n - 1) (Option.value ~default:0xFFFF !hi))
+         | _ -> ());
+        List.iter scan a;
+        List.iter scan b
+    | _ -> ()
+  in
+  List.iter (fun (t : Core.transaction) -> List.iter (fun (b : Core.block) -> List.iter scan b.body) t.blocks) pr.transactions;
+  (!lo, !hi)
+
+let param_fact (cert : cert) (pr : Core.process) (r : Core.reg) ~(page : (int, S.t) Hashtbl.t) ~(regs : S.t list) =
+  if r.r_kind <> `Param then []
   else
     let hv = match List.assoc_opt r.r_name cert.homes with Some (`P o) -> Hashtbl.find_opt page o | Some (`R k) -> Some (List.nth regs k) | None -> None in
     match hv with
-    | None -> None
+    | None -> []
     | Some v ->
         let k x = S.of_int ~width:16 x in
         let w = if r.r_width < 16 then [ S.ult v (k (1 lsl r.r_width)) ] else [] in
         let b = match List.find_opt (fun (n, _, _) -> n = r.r_name) !assumptions with Some (_, lo, hi) -> [ S.ule (k lo) v; S.ule v (k hi) ] | None -> [] in
-        if w @ b = [] then None else Some ("pw." ^ r.r_name, S.ands (w @ b))
+        let rlo, rhi = require_bounds pr r in
+        let q = (match rlo with Some l -> [ S.ule (k l) v ] | None -> []) @ match rhi with Some h -> [ S.ule v (k h) ] | None -> [] in
+        (if w @ b = [] then [] else [ ("pw." ^ r.r_name, S.ands (w @ b)) ]) @ if q = [] then [] else [ ("pq." ^ r.r_name, S.ands q) ]
 
 let snapshot px ~(cpc : Core.stmt list) ~ccur ~cblocks ~(regs : (int, S.t) Hashtbl.t) ~armed =
   (* a Config's idle the ISA has not driven: the mode's idle bits, unless
@@ -1363,7 +1387,7 @@ let snapshot px ~(cpc : Core.stmt list) ~ccur ~cblocks ~(regs : (int, S.t) Hasht
       (match (pt.rep_next, List.rev pt.deps) with Some h, d :: _ -> addt ~from:d.d (nm ^ ".hunt") h | Some h, [] -> addt (nm ^ ".hunt") h | None, _ -> ());
       pitems := (nm, ((match live with Some i -> Some (i.f, i.fin <> None) | None -> None), List.length pt.deps, pt.rep_next <> None)) :: !pitems)
     px.ports;
-  List.iter (fun r -> match param_fact px.cert px.pr r ~page:isa.page ~regs:isa.st.regs with Some f -> oks := f :: !oks | None -> ()) px.pr.regs;
+  List.iter (fun r -> List.iter (fun f -> oks := f :: !oks) (param_fact px.cert px.pr r ~page:isa.page ~regs:isa.st.regs)) px.pr.regs;
   let bvl = List.rev !bv and tml = List.rev !tm in
   let structure =
     Hashtbl.hash_param 1000 10000
@@ -2076,9 +2100,7 @@ let instance (cert : cert) (pr : Core.process) (m : mode) =
      width, the board's bounds), kept when they held there *)
   List.iter
     (fun (r : Core.reg) ->
-      match param_fact cert pr r ~page ~regs with
-      | Some (nm, c) when List.assoc_opt nm m.cfg_ok = Some true -> assume c
-      | _ -> ())
+      List.iter (fun (nm, c) -> if List.assoc_opt nm m.cfg_ok = Some true then assume c) (param_fact cert pr r ~page ~regs))
     pr.regs;
   let (th : T.thread) = T.thread pr in
   th.blocks <- m.cblocks;

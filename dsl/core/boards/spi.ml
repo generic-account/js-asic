@@ -8,7 +8,7 @@ open Lib
 let target () =
   let sck = pin "sck" and mosi = pin "mosi" and cs_n = pin "cs_n" and miso = pin "miso" in
   proc "spi_target" [ (sck, `In); (mosi, `In); (cs_n, `In); (miso, `Io) ] (fun () ->
-      let cmd = var "cmd" 8 and hi = var "hi" 3 and data = var "data" 8 in
+      let cmd = var "cmd" 8 and hi = var "hi" 3 and data = var "data" 8 and wr = var "wr" 1 in
       let read_data = chan ~to_host:false "read_data" and writes = chan ~to_host:true "writes" in
       let cs_rise = rises cs_n and cs_fall = falls cs_n in
       (* MOSI and MISO each a port clocked by SCK (full duplex: two queues) *)
@@ -22,7 +22,11 @@ let target () =
               (* the machine's ~on (is cs_n high), re-armed in its handler *)
               { name = "Command";
                 body =
-                  [ Abort (`Port miso); Abort (`Port mosi); Abort (`Cond cs_rise); On [ (Fired cs_rise, "Command") ] ]
+                  (* in a write, the last byte's result may still be in the
+                     port when CS rises (Window.take: its Get takes it up to
+                     the take lag later): take it before the Abort drops it *)
+                  [ If (R wr, [ If (Ev (Result mosi), [ Get (mosi, data, 8); Push (writes, Op (Or, Op (Shl, R cmd, K 8), R data)) ], []) ], []);
+                    Set (wr, K 0); Abort (`Port miso); Abort (`Port mosi); Abort (`Cond cs_rise); On [ (Fired cs_rise, "Command") ] ]
                   @ wait_edge cs_fall
                   @ [ (* the command's first 3 bits decide read or write while the
                          other 5 arrive; MISO keeps the command's grid, so a read
@@ -35,7 +39,7 @@ let target () =
                       (* a write: the data bytes queue behind the command's rest *)
                       Put (mosi, rx_word ~rep:true 8, None);
                       Get (mosi, cmd, 5);
-                      Set (cmd, Op (Or, Op (Shl, R hi, K 5), R cmd)) ] };
+                      Set (cmd, Op (Or, Op (Shl, R hi, K 5), R cmd)); Set (wr, K 1) ] };
               { name = "Write"; body = [ Get (mosi, data, 8); Push (writes, Op (Or, Op (Shl, R cmd, K 8), R data)); Goto "Write" ] };
               { name = "Read"; body = send_byte @ [ Goto "Read" ] } ] } ])
 

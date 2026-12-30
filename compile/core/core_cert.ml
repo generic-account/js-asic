@@ -48,6 +48,8 @@
        chain                               a long deadline's step (T moved on
                                            by the ADDT before the loop)
        stamp                               TIME: a cycle >= now
+     take <lag>                          Core.Window.take's lag at those slots
+                                         (the schedule check's longest IN)
      slots <k>|none                      the schedule check's slots (none:
                                          no count passed; the image runs it
                                          UNCHECKED, Barrel.inst unchecked:
@@ -56,7 +58,7 @@
 module B = Js_asic.Bisa
 module L = Core_lower
 
-let write ~dir ~board ~(instance : string) ~(process : string) ?slots (pg : L.program) =
+let write ~dir ~board ~(instance : string) ~(process : string) ?slots ?take (pg : L.program) =
   (try Sys.mkdir dir 0o755 with Sys_error _ -> ());
   let f = Filename.concat dir (Printf.sprintf "%s.%s.ccert" board instance) in
   Out_channel.with_open_text f (fun oc ->
@@ -99,5 +101,6 @@ let write ~dir ~board ~(instance : string) ~(process : string) ?slots (pg : L.pr
           | _ -> ())
         ops;
       p "slots %s\n" (match slots with Some k -> string_of_int k | None -> "none");
+      (match take with Some l -> p "take %d\n" l | None -> ());
       p "end\n");
   f
