@@ -289,7 +289,9 @@ let resolve = R.resolve
 let default_jitter : (int * int) option ref = ref None
 let jitter_of_string = R.jitter_of_string
 
-type entry = { cond : Core.cond; cfg : CS.cfg; mutable cs : CS.state; mutable clr_fired : bool }
+(* [lo]: a cascade pair's low entry (Cond_spec.pair: a Held past one
+   entry's reach); [cfg] / [cs] are then its high entry, the cond's *)
+type entry = { cond : Core.cond; cfg : CS.cfg; mutable cs : CS.state; mutable clr_fired : bool; mutable lo : (CS.cfg * CS.state) option }
 
 type port = {
   pin : Core.pin;
@@ -575,7 +577,16 @@ let create ?jitter ~(lookup : Ir.instance -> Core.process option) (prog : Ir.pro
         (* the host's element width of a channel: the old process's (Core.Host) *)
         let widths = Jscompile.Barrel_image.chans_of ii.process in
         let elt_words n = Hashtbl.fold (fun _ (c : Ir.channel) acc -> if c.chan_name = n then Core.Host.words c.chan_width else acc) widths 1 in
-        let entries = List.map (fun (c : Core.cond) -> { cond = c; cfg = CS.cfg_of ~lut:c.lut c.mode; cs = CS.reset; clr_fired = false }) pr.conds in
+        let entries =
+          List.map
+            (fun (c : Core.cond) ->
+              match (Js_asic.Cond_spec.pair c.mode, c.mode) with
+              | Some _, Held t ->
+                  let lo, hi = CS.pair_cfg ~lut:c.lut t in
+                  { cond = c; cfg = hi; cs = CS.reset; clr_fired = false; lo = Some (lo, CS.reset) }
+              | _ -> { cond = c; cfg = CS.cfg_of ~lut:c.lut c.mode; cs = CS.reset; clr_fired = false; lo = None })
+            pr.conds
+        in
         (* load time (Core.Load): each load-time Config's idle level and
            drive (and od) from before cycle 0 *)
         List.iter
@@ -738,7 +749,14 @@ let step t (wire : bool array) =
         cx.ports;
       List.iter
         (fun (e, a, b) ->
-          e.cs <- CS.step e.cfg e.cs ~a:(b1 a) ~b:(b1 b) ~clr_fired:(b1 e.clr_fired) ~clr_cnt:B.gnd ~tbase;
+          let a = b1 a and b = b1 b in
+          (match e.lo with
+           | None -> e.cs <- CS.step e.cfg e.cs ~a ~b ~clr_fired:(b1 e.clr_fired) ~clr_cnt:B.gnd ~tbase
+           | Some (lc, ls) ->
+               (* the pair: H ticks on L's wrap, L restarts at its thr *)
+               let w = CS.wrap lc ls in
+               e.lo <- Some (lc, CS.step ~succ:B.vdd lc ls ~a ~b ~clr_fired:B.gnd ~clr_cnt:B.gnd ~tbase);
+               e.cs <- CS.step ~casc:w e.cfg e.cs ~a ~b ~clr_fired:(b1 e.clr_fired) ~clr_cnt:B.gnd ~tbase);
           e.clr_fired <- false)
         ins)
     t.insts;
