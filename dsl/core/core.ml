@@ -4,14 +4,18 @@
    - expressions: [Core_eval.Make (C : Comb.S)]: 16-bit words, the ALU's
      operators (hw/src/bisa_sem.ml's), used over Bits by the interpreter,
      over Smt_comb by the validator;
-   - a port (one pin under a coder): [Port_spec.Make (C)], the timed port's
-     contract (hw/src/tport.ml sections 2-3) as a pure next-state function:
+   - a port (one pin under a coder): [Port_spec.Make (C)] (hw/src/port_spec.ml),
+     the timed port's contract (hw/src/tport.ml sections 2-3): its rules
+     and timer (the proofs' ghost and the ISA provers use them) and a
+     pure next-state function:
      the item queue, the timer (a, b, tick), the clock in / out, the coder
      step ([Linecoder.Step], hw/coder), the flags, the pin. The RTL port
      is proved to refine it (formal); the interpreter steps it over Bits;
    - a condition entry: [Cond_spec.Make (C)] (hw/src/cond.ml's contract);
    - a thread (the statements below) and the chip (threads, ports, conds,
-     channels, host): [Core_interp], cycle by cycle;
+     channels, host): [Core_interp], cycle by cycle; its thread rules are
+     [Core_interp.Make (D)], over a domain that owns the blocking
+     statements (the validator's symbolic one too);
    - the timing freedom the target has: [Window] (this file, below): the
      one definition the interpreter (it takes the earliest point), the
      certifying validator (it proves the target lands inside) and the e2e
@@ -94,10 +98,22 @@
    - blocks fall through to the next; in one cycle a Wait's event wins
      over its deadline; port flags clear only by Abort;
    - a port holds 2 items and 1 result, uncoupled: a Put never waits on
-     an unread result (F8, docs/arch.md 7b; tport gets it in W3, until
-     then Port_spec's rtl mode couples them as tport 4 does);
-   - open: a word ended by [until] deposits its bits so far (top
-     aligned), but its bit count is not yet visible (fit.md until_odd).
+     an unread result (F8, docs/arch.md 7b; Port_spec [f8], the
+     interpreter's; tport gets it in W3, until then Port_spec.rtl couples
+     them as tport 4 does);
+   - until count (fit.md until_odd): a repeating read word ended by its
+     [until] after k >= 1 of its n bits deposits a result: the word
+     whose bits after the k-th (in wire order) are 1, 0, 0, ... So a Get
+     of n bits shows k: LSB first, the k bits are the top k and the 1 is
+     bit n - 1 - k; MSB first, the k bits are the low k and the 1 is bit
+     k (a word that had all n bits deposits them, with the 1 just past
+     its n bits when n < 16). k = 0 deposits nothing. No field: the port's
+     accumulator starts each word of an until line as 1 0 0 ...;
+   - lanes (a coder's [lanes], 3 more pins): a cell is 4 bits, the pin
+     its bit 0 and the lanes bits 1..3; words go most significant nibble
+     first ([msb], n a multiple of 4: the value's top nibble first; a
+     result's n bits as read, first at the top); NRZ, plain or Clock_out
+     timing; no od, hunt, until, start_on, resync, check or raw.
 
    What is NOT in the semantics: costs, slots, registers, ISA, which port
    a pin uses. The target's only freedom is the windows (Window); the
@@ -157,7 +173,7 @@ type coder = {
   hunt : bool; (* a read word from idle first finds its own value *)
   read_from : pin option; (* reads sample this pin (a tx / rx pair in lockstep) *)
   until : cond option; (* a repeating read word ends when the entry is high *)
-  lanes : pin list; (* [] or 3 more pins: 4 bits a cell *)
+  lanes : pin list; (* [] or 3 more pins: 4 bits a cell (rules settled, above) *)
 }
 
 (* ---- port items ---- *)

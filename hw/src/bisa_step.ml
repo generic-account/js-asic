@@ -29,7 +29,7 @@ module B = Bisa
 
 module Make (C : Comb.S) = struct
   open C
-  module K = Tport_contract.Make (C) (struct let signed = false end)
+  module K = Port_spec.Make (C)
   module D = Bisa_sem.Make (C)
 
   type flags = D.flags =

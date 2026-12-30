@@ -36,9 +36,12 @@ module IM = Map.Make (Int)
 module SM = Map.Make (String)
 open Isa_sem
 
-(* the port's contract (hw/src/tport_contract.ml: readback, loss, PSTAT),
+(* the port's contract (hw/src/port_spec.ml: readback, loss, PSTAT),
    the definition tport_props proves of the RTL *)
-module K = Js_asic.Tport_contract.Make (Jsverif.Smt_comb) (struct let signed = false end)
+module K = struct
+  include Js_asic.Port_spec.Make (Jsverif.Smt_comb)
+  include Times (struct let signed = false end)
+end
 
 let sb b = if b then S.tru else S.fls
 

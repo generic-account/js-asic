@@ -98,11 +98,15 @@ module T = Tport.Make (struct
     let p = p
   end)
 
-(* the contract (the one definition, hw/src/tport_contract.ml) at
+(* the port's contract (the one definition, hw/src/port_spec.ml) at
    Signal, times relative to now *)
-module K = Tport_contract.Make (Signal) (struct
-    let signed = true
-  end)
+module K = struct
+  include Port_spec.Make (Signal)
+
+  include Times (struct
+      let signed = true
+    end)
+end
 
 module I = struct
   type 'a t =
@@ -281,7 +285,7 @@ let create (i : _ I.t) =
   (* a keep word in its last bit (not while hunting: no result is near) *)
   let blk = q0v &: q0s &: q0keep &: (gk ==: q0n) &: ~:ghunt in
   let in_buffer = q1v |: head_in_buf in
-  let txr = K.txr ~in_buffer ~held:gres ~keep_last:blk in
+  let txr = K.txr ~uncoupled:false ~in_buffer ~held:gres ~keep_last:blk in
   let edge_wait = ~:q0seg &: ~:q0tx &: (es |: rsy) in
   let dom = gdrv &: ~:glvl in
   let mrx = manch &: ~:q0tx in

@@ -65,7 +65,7 @@ let pins = 20
 
 (* the timed port's start delay: an item written to an idle port has its
    E_change this many cycles later (hw/src/tport.ml section 3; proved of
-   the RTL by tport_props through hw/src/tport_contract.ml; the compiler's
+   the RTL by tport_props through hw/src/port_spec.ml; the compiler's
    and checker's timing, dsl/src/barrel_model.ml, read it here) *)
 let port_accept = 2
 let drive_pins = 15 (* uio[0..7] = 0..7, uo[0..6] = 8..14 *)
