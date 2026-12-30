@@ -94,7 +94,7 @@ none: back to back
 
 The chip ID:
 <!-- generated:id -->
-`00 0A 05 04 03` (package 0, host protocol 10, ISA 5, port 4, condition unit 3)
+`00 0B 06 04 03` (package 0, host protocol 11, ISA 6, port 4, condition unit 3)
 <!-- /generated -->
 
 Register map:
@@ -110,7 +110,7 @@ Register map:
 | 0x3012 + 4t | 1 | write 0: stop thread t |
 | 0x3040 + t | 1 | thread t's data page (LD/ST base 16 x page) |
 | 0x3050 + 4k | 4 | CRC table entry k |
-| 0x3100 + 8c | 4 / 2 | channel c's ring: base, size (write); count at +4 (read) |
+| 0x3100 + 8c | 3 / 2 | channel c's ring: base (2), k (1: 2^k words; base a multiple of it) (write); count at +4 (read) |
 | 0x3210 + k | 1 | clock net k's source port |
 | 0x3220 + p | 1 | pin p's driver |
 | 0x3280 + 8k + 2f | 2 | condition entry k, field f (src, lut, ctl, thr) |
