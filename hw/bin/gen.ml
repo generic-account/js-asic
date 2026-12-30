@@ -26,6 +26,9 @@ end
 
 let props : (string * (module Props)) list =
   [ "host_spi", (module Js_asic.Host_spi_props)
+  ; (* the hsnap token's block, proved at every package (built only with
+       the token: bchip.ml) *)
+    "host_snap", (module Js_asic.Host_snap_props)
   ; "barrel", (module Js_asic.Barrel_props)
   ; "bchan", (module Js_asic.Bchan_props)
   ; "tport", (module Js_asic.Tport_props)

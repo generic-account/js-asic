@@ -1,7 +1,8 @@
 (* Properties of the barrel chip's channel pointers (bchan.ml). All
    inputs free: the host bus (config writes, empties), the thread's and the
    host's push / pop requests; [legal] assumes each side asks for one op
-   at a time (the barrel and bchip never ask for both). [clear] is the
+   at a time (the barrel and bchip never ask for both; under yield, no
+   host push of a channel whose thread push has room). [clear] is the
    block's reset, held in cycle 0. [ok] in every later cycle, for every
    channel, with size = 2^k when k <= 10, else 0 (off):
 
@@ -45,9 +46,14 @@ module O = struct
   [@@deriving hardcaml]
 end
 
+(* yield (bchip: Bchan's [no_push_conflict]): the chip never pushes a
+   channel from both sides in one cycle while the thread's has room *)
+let yield_ = Chip_pkg.Pkg.yields Chip_pkg.Pkg.current
+
 let create (i : _ I.t) : _ O.t =
   let o, m =
     Bchan.create_with_monitor
+      ~no_push_conflict:yield_
       { clock = i.clock
       ; reset = i.clear
       ; bus = i.bus
@@ -123,6 +129,14 @@ let create (i : _ I.t) : _ O.t =
     ~:(o.t_ok &: past i.t_ch) &: ~:(o.h_ok &: past i.h_ch)
   in
   { ok = all ((none_past -- "ok_past") :: List.init Bchan.channels ~f:per)
-  ; legal = ~:(i.t_push &: i.t_pop) &: ~:(i.h_push &: i.h_pop)
+  ; legal =
+      ~:(i.t_push &: i.t_pop)
+      &: ~:(i.h_push &: i.h_pop)
+      &:
+      if yield_
+      then
+        ~:(i.t_push &: i.h_push &: (i.t_ch ==: i.h_ch)
+           &: mux i.t_ch (bits_lsb o.has_room @ List.init (8 - Bchan.channels) ~f:(fun _ -> gnd)))
+      else vdd
   }
 ;;
