@@ -14,8 +14,8 @@
    times, so the library's 32-bit clock, Lib_async.wait_until, its wait
    restarted by a low level). Collision: an On on the port's flag cuts the
    send: the port stops, and the line is driven low at once (the
-   colliding bit is low) to 15 bit times past the bit's end (its read +
-   half a bit, the read [flag_seen] cycles before the stamp), then the backoff again and
+   colliding bit is low) to 15 bit times past the bit's end (the stamp
+   in the On's target is the bit's middle, bench-found, + half a bit), then the backoff again and
    a retry of the same message (kept in a table: the old form popped the
    FIFO again). *)
 open Jscore
@@ -24,9 +24,6 @@ open Lib
 
 let bit = 3600
 let break_bits = 15
-
-(* the cycles from a bit's read to the stamp after its port's flag fires (On) *)
-let flag_seen = 6
 
 let loconet_rx () =
   let ln = pin "lnet" in
@@ -87,8 +84,13 @@ let loconet_tx () =
       e ((char (R acc) :: Lib_misc.sent ln `Released) @ [ On []; Push (tx_done, K 1); Goto "Next" ]);
       (* the echo differed (at a bit's read, its middle): stop; the BREAK
          from the bit's end *)
+      (* the BREAK's end waited for by time (two At_t steps, each under 2^15
+         ahead) before [sent]: its hold segment, put while the BREAK runs,
+         ended it at once (bench-found: the low ran 6 bits, not 15) *)
       l "Coll";
-      e ([ Stamp t; Abort (`Port ln); Set (t, R t +: K 16); Put (ln, Seg { level = `Low; len = K ((bit / 2) + (break_bits * bit) - 16 - flag_seen) }, Some t) ]
+      let brk = (bit / 2) + (break_bits * bit) - 16 in
+      e ([ Stamp t; Abort (`Port ln); Set (t, R t +: K 16); Put (ln, Seg { level = `Low; len = K brk }, Some t) ]
+        @ Lib_async.after t (K (brk / 2)) @ Lib_async.after t (K (brk - (brk / 2))) @ [ Wait ([], Some (At_t t, None)) ]
         @ Lib_misc.sent ln `Released @ [ Push (tx_done, K 2); Goto "Try" ]);
       [ { tr_name = "transmit"; blocks = Lib_async.blocks c } ])
 
