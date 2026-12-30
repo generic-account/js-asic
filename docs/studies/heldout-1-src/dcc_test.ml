@@ -1,6 +1,6 @@
 (* DCC: station rail A (and its inverted copy, rail B) into the decoder. *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 
@@ -28,7 +28,7 @@ let run_rail name rail =
   let w = List.sort_uniq compare (widths ea) in
   print_endline ("  half periods " ^ show_ints w)
 
-let () =
+let run () =
   run_rail "rail A" 0;
   run_rail "rail B (inverted)" 1;
-  exit (if !failures = 0 then 0 else 1)
+  ()

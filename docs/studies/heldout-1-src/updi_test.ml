@@ -1,13 +1,13 @@
 (* UPDI: the programmer against the model target, one open-drain wire. *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 
 let uio = Proto.uio
 let p = "updi_programmer" and t = "updi_target"
 
-let () =
+let run () =
   print_endline "updi: programmer <-> model target";
   let bn = bench [ Proto.ir Updi.updi_board ] [ ("updi", [ (0, uio 0) ]) ] in
   let c = chip bn 0 in
@@ -46,4 +46,4 @@ let () =
   run bn 1;
   run_until ~limit:4_000_000 bn (fun () -> I.status c p <> I.Busy);
   check_eq "silent target" show_status (I.Failed 1) (I.status c p);
-  exit (if !failures = 0 then 0 else 1)
+  ()

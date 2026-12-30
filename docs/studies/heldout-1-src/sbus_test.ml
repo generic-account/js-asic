@@ -1,6 +1,6 @@
 (* S.BUS: the transmitter (inverted by a copy) into both receivers. *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 
@@ -13,7 +13,7 @@ let unpack bytes =
   let bit k = (List.nth bytes (k / 8) lsr (k mod 8)) land 1 in
   List.init 16 (fun c -> List.fold_left (fun a j -> a lor (bit ((11 * c) + j) lsl j)) 0 (List.init 11 Fun.id))
 
-let () =
+let run () =
   print_endline "sbus: transmitter -> (inverted copy) -> raw receiver; uart level -> receiver";
   let bn = bench [ Proto.ir Sbus.sbus_board ] [ ("uart", [ (0, uo 0); (0, ui 0) ]); ("sbus", [ (0, uo 1); (0, ui 1) ]) ] in
   let c = chip bn 0 in
@@ -45,4 +45,4 @@ let () =
       check_eq "raw flags" show_hex fl (List.nth b 23);
       check_eq "raw footer" show_hex 0 (List.nth b 24))
     frames;
-  exit (if !failures = 0 then 0 else 1)
+  ()

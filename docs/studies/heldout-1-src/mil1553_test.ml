@@ -2,7 +2,7 @@
    one chip, joined by a model bus: positive while an enabled transmitter
    drives high, negative while one drives low. *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 
@@ -46,7 +46,7 @@ let word_starts from =
 let heard () = drain c "bus_monitor" "heard"
 let rtw () = drain c "remote_terminal" "rx_words"
 
-let () =
+let run () =
   I.write c "remote_terminal" "rt_addr" (bits 5 5);
   I.write c "remote_terminal" "status_flags" (bits 5 0);
   I.write c "remote_terminal" "bit_word" (bits 16 0xB17B);
@@ -113,4 +113,4 @@ let () =
   run 3000;
   check_eq "monitor" show_hexes [ 0x30000 lor cmd ~addr:5 ~tr:0 ~sa:3 ~wc:2; 0x14242; 0x30000 lor c4; 0x30000 lor status lor 0x400 ] (heard ());
   ignore pos_log;
-  exit (if !failures = 0 then 0 else 1)
+  ()

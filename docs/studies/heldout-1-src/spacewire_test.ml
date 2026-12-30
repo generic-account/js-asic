@@ -2,13 +2,13 @@
    plug): the state machine must reach Run on its own NULLs and FCT, then
    data, EOP and a time-code go through. *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 
 let uo = Proto.uo and ui = Proto.ui and uio = Proto.uio
 
-let () =
+let run () =
   let bit = match Sys.getenv_opt "BIT" with Some s -> int_of_string s | None -> 6 in
   Printf.printf "spacewire: loopback at %d cycles a bit (%.1f Mbit/s)\n" bit (60. /. float bit);
   let bn =
@@ -29,4 +29,4 @@ let () =
   check_eq "tokens" show_hexes [ 0x41; 0x42; 0xC3; 0x201; 0x32A ] toks;
   check_eq "still Run" show_int 5 (int (I.read c "spw_tx" "state_now"));
   check "no rx error" (List.for_all (fun (_, v) -> not v) (edges bn "err"));
-  exit (if !failures = 0 then 0 else 1)
+  ()

@@ -1,7 +1,7 @@
 (* QSPI DTR bench: the 3-engine controller against a behavioural flash
    (EDh: SDR command, DTR address + mode, 7 dummy clocks, DTR data). *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 
@@ -10,7 +10,7 @@ let mem a = ((a * 37) + 11) land 0xFF
 
 type st = { mutable seen_cmd : int; mutable seen_am : int; mutable edges : int; mutable cmd : int; mutable am : int; mutable out : int option; mutable nib : int; mutable pre_sck : bool }
 
-let () =
+let run () =
   print_endline "qspi dtr: controller + 2 readers vs behavioural flash";
   let bn =
     bench [ Proto.ir Qspi_dtr.qspi_dtr_board ]
@@ -67,4 +67,4 @@ let () =
   let bytes = List.concat (List.map2 (fun h l -> [ ((h lsr 4) lsl 4) lor (l lsr 4); ((h land 15) lsl 4) lor (l land 15) ]) hi lo) in
   check_eq "data" show_hexes (List.init n (fun i -> mem (0x012340 + i))) bytes;
   check_eq "status" (fun s -> s) "done" (show_status (I.status c "dtr_controller" ));
-  exit (if !failures = 0 then 0 else 1)
+  ()

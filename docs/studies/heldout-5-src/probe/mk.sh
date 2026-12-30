@@ -20,11 +20,16 @@ H=$ROOT/h3build; mkdir -p "$H"; cp "$P/corerep.ml" "$H/"; cp "$ROOT/docs/studies
 D=$H/$N; rm -rf "$D"; mkdir -p "$D/i" "$D/e" "$D/src"
 case "$SRC" in /*) S=$SRC ;; *) S=$ROOT/$SRC ;; esac
 cp "$S/$N.ml" "$S/${N}_test.ml" "$D/src/"
+# the modules of SRC that NAME.ml / NAME_test.ml name (set 1's smbus_ctl,
+# spdif_rx, updi_prog, ...), one level deep
+X=$(grep -ohE '\b[A-Z][a-z0-9]*(_[a-z0-9]+)*\.' "$S/$N.ml" "$S/${N}_test.ml" | tr -d . | sort -u | while read -r m; do f=${m,}; [ "$f" != "$N" ] && [ "$f" != "${N}_test" ] && [ -f "$S/$f.ml" ] && echo "$f"; done | tr '\n' ' ')
+for f in $X; do cp "$S/$f.ml" "$D/src/"; done
+XC=$(echo $X | tr ' ' ','); XC=${XC:+,$XC}
 cat > "$D/i/dune" <<EOD
-(copy_files# ../src/{$N,${N}_test}.ml)
+(copy_files# ../src/{$N,${N}_test$XC}.ml)
 (copy_files# ../../../dsl/interp/test/harness.ml)
 (copy_files# ../../{jscrep,corerep}.ml)
-(executable (name main) (modules harness jscrep corerep $N ${N}_test main)
+(executable (name main) (modules harness jscrep corerep $X $N ${N}_test main)
  (libraries protodsl protointerp dut_core jscompile jscore jscore_compile jscore_boards js_asic hardcaml) (preprocess (pps ppx_proto)))
 EOD
 cat > "$D/i/main.ml" <<EOD
@@ -39,9 +44,9 @@ let () =
   end
 EOD
 cat > "$D/e/dune" <<EOD
-(copy_files# ../src/{$N,${N}_test}.ml)
+(copy_files# ../src/{$N,${N}_test$XC}.ml)
 (copy_files# ../../../dsl/interp/test/harness.ml)
-(executable (name main) (modules harness $N ${N}_test main)
+(executable (name main) (modules harness $X $N ${N}_test main)
  (libraries protodsl protointerp jscompile js_asic e2e dut_e2e hardcaml) (preprocess (pps ppx_proto)))
 EOD
 cat > "$D/e/main.ml" <<EOD

@@ -175,7 +175,7 @@ let%process bus_monitor = [ monitor ]
 let%program rt_board = chip [ place remote_terminal [ tx => uo 0; tx_en => uo 1; rx => ui 0; rx_n => ui 1 ] ]
 
 let%program bench_board =
-  chip ~engines:Chip.[ times 3 std ]
+  chip
     [ place remote_terminal [ tx => uo 0; tx_en => uo 1; rx => ui 0; rx_n => ui 1 ];
       place bus_controller [ tx => uo 2; tx_en => uo 3 ];
       place bus_monitor [ rx => ui 2; rx_n => ui 3 ] ]
