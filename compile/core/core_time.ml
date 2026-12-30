@@ -17,6 +17,9 @@
      clock we drive with [pause], a pause);
    - a Get takes the result deposited at or after lnow: it must issue
      before the next deposit (overrun);
+   - an Abort drops a read's untaken result: it must act before the
+     deposit that would overrun it (the reference aborts at lnow, in zero
+     time; a repeating read deposits on its grid until the Abort lands);
    - an external event (a pin, a cond entry, a channel) is taken to
      come at lnow, the worst case.
    States are memoised at every pc, times relative to t (capped), so
@@ -147,6 +150,18 @@ let kv_branch kv (op : B.op) =
   | B.Dbnz { ra; _ } -> Option.map (fun x -> (x - 1) land 0xFFFF <> 0) (List.assoc_opt ra kv)
   | _ -> None
 
+(* a handler's entry (its event at its cycle 0, the convention: an
+   external event at lnow): the ports' items are gone (a handler aborts
+   them) except a repeating read still running: it goes on depositing on
+   its grid, the worst phase a deposit at the event, not taken (the
+   preempted Get is cut off; its result stays) *)
+let in_flight (x : port) i =
+  if i.rep && i.read && i.fin >= inf then
+    let ti = pt x in
+    let start = -(((i.n - 1) * ti.p_top) + ti.sample) in
+    Some { i with start; dep = 0 }
+  else None
+
 type result = { ok : bool; why : string; pauses : int; states : int }
 
 let run (pg : L.program) k ~roots =
@@ -193,7 +208,7 @@ let run (pg : L.program) k ~roots =
     | B.Drv { p; _ } -> next (put s p m)
     | B.At { p } -> next { s with at = (p, s.tT) :: List.remove_assoc p s.at }
     | B.In { p; _ } -> next (get s p)
-    | B.Pabort { p } when p < 24 -> next (set_port s p { (get_port s p) with items = [] })
+    | B.Pabort { p } when p < 24 -> abort_ok s p; next (set_port s p { (get_port s p) with items = [] })
     | B.Pcfg { p; _ } when p < 24 -> (
         let x = get_port s p in
         let fin = List.fold_left (fun a i -> max a i.fin) min_int x.items in
@@ -229,7 +244,7 @@ let run (pg : L.program) k ~roots =
         (* one root per handler (its first arming's port timings) *)
         if not (Hashtbl.mem armed target) then (
           Hashtbl.replace armed target ();
-          handlers := { s with pc = target; lr = None; kv = []; ports = List.map (fun (p, x) -> (p, { x with items = [] })) s.ports; at = [] } :: !handlers);
+          handlers := { s with pc = target; lr = None; kv = []; ports = List.map (fun (p, x) -> (p, { x with items = List.filter_map (in_flight x) x.items })) s.ports; at = [] } :: !handlers);
         next s
     | B.Done | B.Fail _ -> ()
     | B.Call { target } ->
@@ -237,6 +252,19 @@ let run (pg : L.program) k ~roots =
         at_pc { s with lr = Some (s.pc + 1) } target
     | B.Ret -> (match s.lr with Some r -> at_pc { s with lr = None } r | None -> raise (Miss (Printf.sprintf "pc %d: a RET outside a subroutine" s.pc)))
     | _ -> next s
+  (* the oldest untaken result's overrun: the deposit after it (a
+     repeating read's next on its grid, else the next read item's) *)
+  and overrun_at (x : port) i rest = if i.rep && i.fin >= inf then i.dep + (i.n * (pt x).p_top) else match rest with j :: _ -> j.dep | [] -> inf
+  and abort_ok s p =
+    let x = get_port s p in
+    if not (pt x).free then
+      match List.filter (fun i -> i.read && i.dep < inf) x.items with
+      | [] -> ()
+      | i :: rest ->
+          let d2 = overrun_at x i rest in
+          (* d2 <= lnow: the reference has the overrun too *)
+          if d2 < inf && d2 > s.lnow && s.t + pipe > d2 + 1 then
+            raise (Miss (Printf.sprintf "pc %d: an Abort of port %d lands %d cycles after its read overruns" s.pc p (s.t + pipe - d2 - 1)))
   and put s p m = if (pt (get_port s p)).free then s else put_t s p m
   and put_t s p m =
     let x = get_port s p in
@@ -289,10 +317,7 @@ let run (pg : L.program) k ~roots =
     | i :: rest ->
         let dep = i.dep in
         let s = wait_until { s with lnow = max s.lnow dep } (dep + sync) in
-        let d2 =
-          if i.rep && i.fin >= inf then dep + (i.n * ti.p_top)
-          else match rest with j :: _ -> j.dep | [] -> inf
-        in
+        let d2 = overrun_at x i rest in
         if d2 < inf && s.t + pipe > d2 + 1 then raise (Miss (Printf.sprintf "pc %d: port %d overruns by %d cycles" s.pc p (s.t + pipe - d2 - 1)));
         let items =
           List.map (fun j -> if j == i then { j with dep = (if j.rep && j.fin >= inf then dep + (j.n * ti.p_top) else inf) } else j) x.items

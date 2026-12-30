@@ -11,8 +11,9 @@
 
    D+: the old board copies D- inverted onto D+ (a chip copy the RTL has
    not got); here D+ is a port of its own that gets the same transmit
-   items as D- (the same rate, the same start: in lockstep), idle low, so
-   its NRZI is D-'s complement, and its EOP segments.
+   items as D- (the same rate, the same start: in lockstep), the head's
+   first bit flipped (head2), so its NRZI is D-'s complement, and its
+   EOP segments.
 
    Routines are a library pattern: a return index in a var and a dispatch
    at the routine's end (no CALL in the core). *)
@@ -65,6 +66,13 @@ let device () =
       let report ev detail = Push (events, Op (Or, K (ev lsl 8), detail)) in
       (* both lines: D- and its complement on D+ *)
       let put2 ?at it = [ Put (dm, it, at); Put (dp, it, at) ] in
+      (* a packet's head word on both lines, At t0. Each line's coder
+         starts a packet from its idle level, High for both (a coded
+         line's Released, core.ml), so D+ gets the head with its first
+         bit (the SYNC's first 0) flipped: its first cell stays high where
+         D-'s falls, and from there every cell is D-'s complement (NRZI
+         complements share their changes) *)
+      let head2 w = [ Put (dm, tx_word (K w) 16, Some t0); Put (dp, tx_word (K (w lxor 1)) 16, Some t0) ] in
       (* ---- routines ---- *)
       let calls = Hashtbl.create 4 in
       let call r ~cont = let l = try Hashtbl.find calls r with Not_found -> [] in Hashtbl.replace calls r (l @ [ cont ]); [ Set (ret, K (List.length l)); Goto r ] in
@@ -119,7 +127,7 @@ let device () =
       let turnaround = bt 2 + 12 in
       let respond_head p =
         let w, _ = head_word p in
-        [ Set (t0, Op (Add, R t0, K turnaround)) ] @ put2 ~at:t0 (tx_word (K w) 16)
+        [ Set (t0, Op (Add, R t0, K turnaround)) ] @ head2 w
       in
       (* the bookkeeping after the answer is queued (it is due 80 cycles after the stamp) *)
       let respond ?(after = []) p = respond_head p @ after @ eop @ [ Goto "Idle" ] in
@@ -131,7 +139,7 @@ let device () =
       (* a token's EOP in two halves, its checks between: the SE0 seen (the
          stamp: the J's start is 2 bit times after the SE0's, which se0_seen
          sees 30 cycles in, both through the same synchroniser), then the J *)
-      let eop_seen ~fail = [ Wait ([ (Level se0_seen, None) ], Some (Within (bt 3), Some fail)); Stamp t0; Set (t0, Op (Add, R t0, K (bt 2 - 30))); Abort (`Port dm) ] in
+      let eop_seen ~fail = [ Wait ([ (Level se0_seen, None) ], Some (Within (bt 3), Some fail)); Stamp t0; Set (t0, Op (Add, R t0, K (bt 2 - 30))) ] in
       let eop_done = [ Wait ([ (Level not_se0, None) ], Some (Within (bt 3), Some "Idle")) ] in
       let next_packet ~fail = Wait ([ (Level dp_high, None) ], Some (Within (bt 16), Some fail)) in
       let byte_of data = Op (And, Op (Shr, Idx (data, Op (Shr, R i, K 1)), Op (Shl, Op (And, R i, K 1), K 3)), K 0xFF) in
@@ -147,7 +155,7 @@ let device () =
             body =
               (let w0, r0 = head_word data0 and w1, r1 = head_word data1 in
                [ Set (t0, Op (Add, R t0, K turnaround));
-                 If (R toggle, put2 ~at:t0 (tx_word (K w1) 16) @ [ Set (run, K r1) ], put2 ~at:t0 (tx_word (K w0) 16) @ [ Set (run, K r0) ]);
+                 If (R toggle, head2 w1 @ [ Set (run, K r1) ], head2 w0 @ [ Set (run, K r0) ]);
                  (* a new packet: its 4 data words, then its length (after the head is queued: it is due 80 cycles after the stamp) *)
                  If (Op (Eq, R ready, K 0),
                      List.concat (List.init 4 (fun k -> [ Pop (queue, txv); Store (data, K k, R txv) ])) @ [ Pop (queue, len); Set (ready, K 1) ], []);
@@ -188,7 +196,12 @@ let device () =
           (* the token's 11 bits and its CRC5 in one 16-bit read; the PID and CRC checks after it *)
           { name = "Packet_crc";
             body =
-              [ If (Op (Xor, pid_ok, K 1), [ Goto "Ignore" ], []); If (Op (Ne, Ext (R pid, 0, 2), K 1), [ Goto "Ignore" ], []);
+              (* the read stops with the token's last bit: the EOP comes on
+                 a cond, and a read left running would overrun at the
+                 SE0's second cell unless the Abort beat it (a race with
+                 the external event the schedule check cannot bound) *)
+              [ Abort (`Port dm);
+                If (Op (Xor, pid_ok, K 1), [ Goto "Ignore" ], []); If (Op (Ne, Ext (R pid, 0, 2), K 1), [ Goto "Ignore" ], []);
                 Set (addr, Op (And, R acc, K 0x7F)); Set (endp, Ext (R acc, 7, 4)); Set (crc, K 0x1F);
                 Crc (crc, crc5, R acc, 8); Crc (crc, crc5, Op (Shr, R acc, K 8), 3); Crc (crc, crc5, Op (Shr, R acc, K 11), 5) ]
               (* the checks and the dispatch between the EOP's halves (the answer is due 80 cycles after the J's start) *)

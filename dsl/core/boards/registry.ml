@@ -11,6 +11,7 @@ let all =
     ("usb_device", { make = Usb_ls.device; min_period = [] });
     ("m_sender", { make = Coded.m_sender; min_period = [] });
     ("m_receiver", { make = Coded.m_receiver; min_period = [] });
+    ("manch_skipper", { make = Coded.m_skipper; min_period = [] });
     ("nrzi_sender", { make = Coded.nrzi_sender; min_period = [] });
     ("nrzi_receiver", { make = Coded.nrzi_receiver; min_period = [] }) ]
 
