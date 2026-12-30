@@ -12,7 +12,7 @@
    and an RX port whose pin the bench holds constant (an RX word reads n
    equal bits), and channels are either pipes (one producer thread, one
    consumer thread, blocking ops only) or host-prefilled (one consumer:
-   CHK and POP nowait are then deterministic). Timing-dependent results
+   POP nowait is then deterministic). Timing-dependent results
    (TIME, PSTAT, RDP of a TX pin, IN raw) only go to r7, which no op
    reads; the reference marks r7 unknown after them. P is unknown until an
    op defines it. WAIT on T only as a delay (src1 never) after ADDT now.
@@ -193,10 +193,6 @@ let step w th =
                 (* P: nowait only (bisa.ml section 3; Barrel_check clears it on every POP) *)
                 if nowait then (s.p <- false; th.p_known <- true);
                 go ())
-          | Chk { ch } ->
-              s.z <- Queue.is_empty w.q.(ch);
-              s.c <- Queue.length w.q.(ch) < w.csize.(ch);
-              go ()
           | Out { p; r; n; f; msb } ->
               let k = Bc.count s n in
               let v = rv r in
@@ -236,12 +232,6 @@ let step w th =
               Queue.clear w.res.(p);
               go ()
           | Cin _ -> raise (Unknown_behaviour "cin")
-          | Outc { p; ch; n; f; msb } ->
-              if Queue.is_empty w.q.(ch) then false
-              else
-                let v = Queue.pop w.q.(ch) in
-                emit w p { c_op = 0; c_f = item_f n f; c_wd = (if msb then Bc.wire ~msb:true n v else v); fm = all; wm = m16 };
-                go ()
           | Inc { ch; p; n; al } ->
               if Queue.is_empty w.res.(p) || Queue.length w.q.(ch) >= w.csize.(ch) then false
               else (
@@ -431,7 +421,7 @@ let rtl_run (p : prog) words_of (expect_running : int) =
   Array.iteri
     (fun c ch ->
       if ch.size > 0 then (
-        write t (0x3100 + (8 * c)) (le16 (ring_base c) @ le16 ch.size);
+        (match Js_asic.Bhost.chan_ops { ch = c; base = ring_base c; size = ch.size } with Js_asic.Bhost.Write (a, bs) -> write t a bs | Js_asic.Bhost.Read _ -> assert false);
         match ch.kind with Pre (_, ws) when ws <> [] -> write t (0x4000 + (0x100 * c)) (List.concat_map le16 ws) | _ -> ()))
     p.chans;
   List.iter
@@ -658,11 +648,8 @@ let rec simple g ~loop =
             else [ op g (B.Push { ch; rd = reg g; pair = chance rng 0.2 }) ]
           else
             let ch = pick rng co in
-            if chance rng 0.25 then [ op g (B.Outc { p = tx; ch; n = rint rng 1 16; f = pf ~tx:true ~last:(chance rng 0.5) (); msb = chance rng 0.3 }) ]
-            else
-              let nowait = List.mem ch g.pre && chance rng 0.5 in
-              [ op g (B.Pop { rd = dst g ~loop; ch; pair = chance rng 0.2; nowait }) ])
-  | 26 -> (match g.pre with [] -> simple g ~loop | l -> [ op g (B.Chk { ch = pick rng l }) ])
+            let nowait = List.mem ch g.pre && chance rng 0.5 in
+            [ op g (B.Pop { rd = dst g ~loop; ch; pair = chance rng 0.2; nowait }) ])
   | _ -> [ op g (B.Sett { ra = reg g }); op g (B.Addt { b = (if chance rng 0.5 then I (imm g) else R (reg g)); base = 0 }) ]
 
 (* gen unit i is units[i + 1] (units[0] is the prologue), after label
@@ -748,11 +735,13 @@ let gen seed =
   let arr = Array.of_list tids in
   let any () = arr.(Random.State.int rng (Array.length arr)) in
   let chans =
+    (* rings of 2^k words (bchan.ml) on the package's channels *)
     Array.init 8 (fun c ->
-        if c < 4 then
-          if chance rng 0.7 then { kind = Pipe (any (), any ()); size = rint rng 1 (if chance rng 0.5 then 4 else 64) } else { kind = Off; size = 0 }
+        if c >= Js_asic.Bchan.channels then { kind = Off; size = 0 }
+        else if c < 4 then
+          if chance rng 0.7 then { kind = Pipe (any (), any ()); size = 1 lsl rint rng 0 (if chance rng 0.5 then 2 else 6) } else { kind = Off; size = 0 }
         else if chance rng 0.7 then
-          let size = rint rng 1 64 in
+          let size = 1 lsl rint rng 0 6 in
           { kind = Pre (any (), List.init (Random.State.int rng (size + 1)) (fun _ -> Random.State.int rng 0x10000)); size }
         else { kind = Off; size = 0 })
   in
@@ -913,7 +902,7 @@ let cases () =
         ])
     tables
   @ [ (let l s = lbl 5 s in
-       let chans = Array.init 8 (fun c -> if c = 4 then { kind = Pre (5, [ 0xcb3a; 0x8937 ]); size = 20 } else { kind = Off; size = 0 }) in
+       let chans = Array.init 8 (fun c -> if c = 4 then { kind = Pre (5, [ 0xcb3a; 0x8937 ]); size = 32 } else { kind = Off; size = 0 }) in
        one_thread ~tid:5 ~chans ~slots:[| 7; 5; 4; 5; 7; 7; 5; 5 |] "seed 5 shrunk"
          [ o (B.Ldi { rd = 0; imm = 0 }); o (B.Ldi { rd = 5; imm = 7 }); o (B.Ldi { rd = 6; imm = 0 });
            o (B.Pcfg { p = 5; reg = 0; sub = 0; b = I 0 }); o (B.Pcfg { p = 5; reg = 1; sub = 0; b = I 4 }); o (B.Pcfg { p = 5; reg = 2; sub = 0; b = I 5 });

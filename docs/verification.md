@@ -50,7 +50,7 @@ instruction in X (not cancelled):
 - X+1 (W): port and cond commands (op, flags under the spec's mask, the
   word under its mask when used), the taken result, the retry (replay),
   and T's flags, T, LR, ~on entries, run state and error equal the spec's;
-- X+2: T's registers and its OUTC stash equal the spec's.
+- X+2: T's registers equal the spec's.
 
 The infra task proves the lemmas the classes use as induction strengthening:
 frame (T's state changes only by T's ops or the host), the ghost pc against
@@ -332,11 +332,8 @@ IR semantics (Irsem, where the DSL leaves room):
   and streams of a run-time count are counted loops (zero test per
   pass).
 
-- A stream without ~else_ that the lowering sends with OUTC (a plain
-  word of at most 16 bits) waits for its word: TV's IR side takes the
-  word there (no underrun). Its 0s-on-underrun rule is then the timing
-  layer's (the port's late / under flags), not TV's. Streams sent with
-  POP? (wider words, CRC, chars) keep the 0s rule and TV checks it.
+- Streams are sent with POP? (OUTC left ISA A at Bisa 6): the 0s rule
+  on an underrun holds and TV checks it.
 
 ISA port model (isa_exec.ml; versions in docs/flow.md's interface table):
 

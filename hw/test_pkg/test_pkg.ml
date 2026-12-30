@@ -174,7 +174,7 @@ let page t tid p = write t (H.page_addr tid) [ p ]
 let status t tid = List.hd_exn (read t (H.thread_addr tid) 1)
 let mem t w n = words16 (read t (H.data_base + (2 * w)) (2 * n))
 let mem_write t w ws = write t (H.data_base + (2 * w)) (List.concat_map ws ~f:le16)
-let chan t ch ~base ~size = write t (H.chan_addr ch) (le16 base @ le16 size)
+let chan t ch ~base ~size = match H.chan_ops { ch; base; size } with H.Write (a, bs) -> write t a bs | H.Read _ -> assert false
 let count t ch = List.hd_exn (words16 (read t (H.count_addr ch) 2))
 let push t ch ws = write t (H.window ch) (List.concat_map ws ~f:le16)
 let pop t ch n = words16 (read t (H.window ch) (2 * n))
@@ -316,8 +316,8 @@ let%expect_test "package: the host's data SRAM access never delays a thread" =
 
 let%expect_test "package: channels host to thread and back, the host reads a word a thread writes" =
   let t = create () in
-  chan t 2 ~base:0x100 ~size:5;
-  chan t 3 ~base:0x200 ~size:7;
+  chan t 2 ~base:0x100 ~size:4;
+  chan t 3 ~base:0x200 ~size:8;
   load t ~org:0x40 A.[ label "loop"; pop 0 2; addi 0 0 0x101; push 3 0; st 0 0; b "loop" ];
   page t 5 0x30;
   (* thread 5 when the package has it, else thread 0 *)

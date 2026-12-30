@@ -151,7 +151,7 @@ let start t tid pc = write t (H.thread_addr tid) [ pc land 255; pc lsr 8 ]
 let page t tid p = write t (H.page_addr tid) [ p ]
 let status t tid = List.hd_exn (read t (H.thread_addr tid) 1)
 let mem t w n = words16 (read t (H.data_base + (2 * w)) (2 * n))
-let chan t ch ~base ~size = write t (H.chan_addr ch) (le16 base @ le16 size)
+let chan t ch ~base ~size = match H.chan_ops { ch; base; size } with H.Write (a, bs) -> write t a bs | H.Read _ -> assert false
 let count t ch = List.hd_exn (words16 (read t (H.count_addr ch) 2))
 let push t ch ws = write t (H.window ch) (List.concat_map ws ~f:le16)
 let pop t ch n = words16 (read t (H.window ch) (2 * n))
@@ -261,8 +261,8 @@ let%expect_test "a thread owning all 8 slots" =
 
 let%expect_test "FIFO host to thread and back" =
   let t = create () in
-  chan t 2 ~base:0x100 ~size:5;
-  chan t 3 ~base:0x200 ~size:7;
+  chan t 2 ~base:0x100 ~size:4;
+  chan t 3 ~base:0x200 ~size:8;
   let prog =
     A.
       [ label "loop"
@@ -276,7 +276,7 @@ let%expect_test "FIFO host to thread and back" =
   slots t [ -1; -1; -1; 5; -1; -1; -1; -1 ];
   start t 5 0x40;
   let sent = List.init 12 ~f:(fun k -> (k * 0x1111) land 0xffff) in
-  (* in bursts that fit the 5-word ring *)
+  (* in bursts that fit the 4-word ring *)
   let got = ref [] in
   List.iter (List.chunks_of sent ~length:4) ~f:(fun ws ->
     push t 2 ws;
@@ -989,8 +989,7 @@ let rand_op rng ~lbl =
     (if n 2 = 0 then A.beqi else A.bnei) a (n 4) lbl, fact ~src:[ a ] ~ctrl:true ()
   | 15 -> A.b ~cc:(B.cc_of (n 8)) lbl, fact ~ctrl:true ()
   | 16 -> A.nop, fact ()
-  | 17 -> A.chk (n 8), fact ~port_user:true ()
-  | 18 ->
+  | 17 | 18 ->
     let d = r () in
     A.pstat d (n 20), fact ~dst:[ d ] ~port_op:true ~port_user:true ()
   | 19 ->
@@ -1090,18 +1089,18 @@ let%expect_test "random programs: the same results; every issue as the rule" =
   done;
   [%test_pred: int] (fun n -> n > 1000) !issues;
   [%expect {|
-    seed  1: 3 threads, pages 8bab1a5a0a318cd5eb2cf30a7b50213b
+    seed  1: 3 threads, pages 6d11a4b637bcd46f8c24465eba66252d
     seed  2: 2 threads, pages 07965b3a3e04cb4765e917acb51206b1
-    seed  3: 4 threads, pages 7fa187dfba58166325c93670a4ced86e
-    seed  4: 1 threads, pages 29f68268b704c50c0cdb20c7cac87504
-    seed  5: 4 threads, pages 60b48e179c8cea138105e944e0084401
-    seed  6: 1 threads, pages 1a87bf6edec06958a98d994b5e49d5f1
-    seed  7: 4 threads, pages bb5d0b0403784f4458f8e6928adde1ed
-    seed  8: 1 threads, pages 5d1759c9913f6d9aad02587707f046a9
-    seed  9: 1 threads, pages 278544fc2eb18dc99824793e1135e3f6
-    seed 10: 4 threads, pages 8fa6c35b2f4cfe630133d44c25795f1e
-    seed 11: 3 threads, pages 9fc86f98fd39161c4842c129772e9844
-    seed 12: 3 threads, pages cdfcf646842168f31e88b5ba9d6bb054
+    seed  3: 4 threads, pages e1a9e5cbf104ce3ef62d7848a2eea32d
+    seed  4: 1 threads, pages 8907e6e9078d4bcf9213c0f670b3defd
+    seed  5: 4 threads, pages 3fccf9d73f885a8406335e8f18e40d80
+    seed  6: 1 threads, pages 7b17b248b359ce00d2aed935a59c575d
+    seed  7: 4 threads, pages 2cc596fce5bb34e65769b12746a50abb
+    seed  8: 1 threads, pages 1b8b1563c608cd93c60d96f88be6c4fa
+    seed  9: 1 threads, pages d99ccd0dd56117fd68b7118ecc533ad8
+    seed 10: 4 threads, pages 31ddde10975d71a6adcd18f4b281af6d
+    seed 11: 3 threads, pages b2b01f9002ec71ad8fdb1fd39a69b5d4
+    seed 12: 3 threads, pages 73c6e5258e505039a4179c6b962854d9
     |}]
 ;;
 
@@ -1134,8 +1133,8 @@ let%expect_test "8 slots: independent code issues every cycle; dependent code st
   check "CRC chain" A.[ crc 0 4; crc 0 4; crc 0 5 ] (rep 2 2);
   check "CRC pair half" A.[ crc ~wide:true 2 4; mov 5 3 ] [ 2 ];
   check "narrow CRC: rd alone" A.[ crc 2 4; mov 5 3 ] [ 1 ];
-  (* PCFGI's reg field (25:24) and port (22:18) hold no register; OUTC's
-     r field is its channel: no RAW on r6 / r7 / r0 *)
+  (* PCFGI's reg field (25:24) and port (22:18) hold no register: no RAW
+     on r6 / r7 / r0 *)
   check "PCFGI reads no register" A.[ ldi 6 1; ldi 7 1; ldi 4 1; pcfgi 16 3 0x55 ] [ 1; 1; 1 ];
   check "PCFG reads its register" A.[ ldi 3 1; pcfg 16 1 3 ] [ 1 ];
   (* an RX word's register is its hunt pattern under mode hs (Bisa 4):
@@ -1145,8 +1144,8 @@ let%expect_test "8 slots: independent code issues every cycle; dependent code st
   check "branch untaken, taken" A.[ ldi 1 1; nop; nop; bnei 1 1 "x"; beqi 1 1 "x"; label "x"; nop ]
     [ 1; 1; 1; 3; 3 ];
   check "ADDT" A.[ addt 5; nop; nop ] [ 3; 1 ];
-  check "port op, port user" A.[ pstat 1 3; pstat 2 3; nop; chk 0 ] [ 2; 1; 1 ];
-  check "port op, other work" A.[ pstat 1 3; ldi 2 0; chk 0 ] [ 1; 1 ];
+  check "port op, port user" A.[ pstat 1 3; pstat 2 3; nop ] [ 2; 1 ];
+  check "port op, other work" A.[ pstat 1 3; ldi 2 0 ] [ 1 ];
   [%expect {| |}]
 ;;
 
@@ -1178,7 +1177,6 @@ let%expect_test "Bisa encode_a / decode_a round trip, every op form" =
         ; Push { ch = 7; rd = 1; pair = true }
         ; Pop { rd = 2; ch = 3; pair = false; nowait = true }
         ; Pop { rd = 2; ch = 3; pair = true; nowait = false }
-        ; Chk { ch = 5 }
         ; Out { p = 19; r = 3; n = N 16; f; msb = true }
         ; Out { p = 0; r = 7; n = Nr 6; f = no_flags; msb = false }
         ; At { p = 12 }
@@ -1191,7 +1189,6 @@ let%expect_test "Bisa encode_a / decode_a round trip, every op form" =
         ; Pcfg { p = 19; reg = 1; sub = 0; b = I 7 }
         ; Pstat { r = 5; p = 18 }
         ; Pabort { p = 9 }
-        ; Outc { p = 2; ch = 6; n = 12; f; msb = true }
         ; Inc { ch = 1; p = 17; n = 3; al = Msb }
         ; Time { rd = 4 }
         ; Sett { ra = 3 }
@@ -1230,7 +1227,7 @@ let%expect_test "Bisa encode_a / decode_a round trip, every op form" =
   let bad = List.filter ops ~f:(fun o -> not (Poly.equal (B.decode_a (B.encode_a o)) o)) in
   Stdio.printf "%d forms, %d bad\n" (List.length ops) (List.length bad);
   List.iter bad ~f:(fun o -> Stdio.printf "  %s -> %s\n" (B.show o) (B.show (B.decode_a (B.encode_a o))));
-  [%expect {| 100 forms, 0 bad |}]
+  [%expect {| 98 forms, 0 bad |}]
 ;;
 
 let rows l =
@@ -1423,9 +1420,9 @@ let%expect_test "CRC narrow / wide, msb / lsb: check values of 123456789" =
 ;;
 
 (* uio5 loops back to itself (TX with readback: a keep word returns the
-   bits read; the read point a = 4 is past the pad synchroniser). OUTC sends channel 1's words, INC puts the read-back words
+   bits read; the read point a = 4 is past the pad synchroniser). POP + OUT send channel 1's words, INC puts the read-back words
    into channel 0; then OUT / IN with n from a register; alignments. *)
-let%expect_test "OUTC / INC round trip through a channel and a port; IN lsb / msb / raw, OUT msb, nr" =
+let%expect_test "POP + OUT / INC round trip through a channel and a port; IN lsb / msb / raw, OUT msb, nr" =
   let t = create () in
   t.loop <- (fun out oe -> out land oe lor (lnot oe land 0xff));
   chan t 0 ~base:0x100 ~size:32;
@@ -1434,7 +1431,7 @@ let%expect_test "OUTC / INC round trip through a channel and a port; IN lsb / ms
   let rb = fl ~tx:true ~keep:true () in
   let pass k (msb, al) =
     let l = "l" ^ Int.to_string k in
-    A.[ ldi 5 3; label l; outc ~f:rb ~msb 5 1 8; inc ~al 0 5 8; dbnz 5 l ]
+    A.[ ldi 5 3; label l; pop 7 1; out ~f:rb ~msb 5 7 8; inc ~al 0 5 8; dbnz 5 l ]
   in
   let prog =
     port_cfg 5 ~mode:[ P.m_idle_lvl; P.m_idle_drv ] ~a:4 ~b:4
@@ -1467,44 +1464,6 @@ let%expect_test "OUTC / INC round trip through a channel and a port; IN lsb / ms
      0: 00a5 0013 00f0 00a5 00c8 000f 00a5 00c8
      8: 000f 00a5 0013 00f0 000d 000d b000
     left in ch1: 0
-    |}]
-;;
-
-(* the replay test with OUTC: the refused item's popped word is kept (the
-   stash) and sent by the replayed OUTC, nothing lost or duplicated *)
-let%expect_test "OUTC refused in W replays from the stash (no lost word)" =
-  List.iter [ 4; 5; 6 ] ~f:(fun a ->
-    let t = create () in
-    chan t 0 ~base:0x100 ~size:16;
-    chan t 1 ~base:0x140 ~size:16;
-    push t 1 [ 0b01; 0b10; 0b11 ];
-    let replays = ref 0 in
-    let node = Option.value_exn (Cyclesim.lookup_node_by_name t.sim "port_replay") in
-    t.loop <- (fun out oe -> out land oe lor (lnot oe land 0xff));
-    t.probe <- (fun () -> replays := !replays + Cyclesim.Node.to_int node);
-    let send =
-      port_cfg 5 ~mode:[ P.m_idle_lvl; P.m_idle_drv ] ~a ~b:5
-      @ A.
-          [ outc ~f:(fl ~tx:true ~keep:true ()) 5 1 2
-          ; outc ~f:(fl ~tx:true ~keep:true ()) 5 1 2
-          ; outc ~f:(fl ~tx:true ~keep:true ~last:true ()) 5 1 2
-          ; done_
-          ]
-    in
-    let take = A.[ label "l"; in_ ~al:B.Raw 4 5 16; shri 4 4 14; push 0 4; b "l" ] in
-    load t ~org:0 send;
-    load t ~org:0x40 take;
-    slots t [ 0; -1; -1; -1; 1; -1; -1; -1 ];
-    start t 1 0x40;
-    start t 0 0;
-    ignore (wait_done t 0 : int);
-    run t 200;
-    let k = count t 0 in
-    Stdio.printf "a %d: replays %d, read back %d: %s; ch1 left %d\n" a !replays k (hex (pop t 0 k)) (count t 1));
-  [%expect {|
-    a 4: replays 0, read back 3: 0001 0002 0003; ch1 left 0
-    a 5: replays 2, read back 3: 0001 0002 0003; ch1 left 0
-    a 6: replays 0, read back 3: 0001 0002 0003; ch1 left 0
     |}]
 ;;
 

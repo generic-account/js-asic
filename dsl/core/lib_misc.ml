@@ -90,3 +90,10 @@ let stuff ~after ~w ~n ~run ~lb ~bt v k =
              If (Op (And, Op (Ne, R run, K 0), Op (Eq, R bt, R lb)), [ Set (run, Op (Add, R run, K 1)) ], [ Set (run, K 1); Set (lb, R bt) ]) ]
            @ put (R bt)
            @ [ If (Op (Eq, R run, K after), put (Op (Xor, R lb, K 1)) @ [ Set (lb, Op (Xor, R lb, K 1)); Set (run, K 1) ], []) ]))
+
+(* the pins read high (the pull-up) before the pads' first levels are
+   through the synchronisers, and an entry's previous values are 0 at
+   reset (Cond_spec.reset): in cycles 0 .. 2 an entry on a pin low from
+   reset shows high (and a rise). A wait or an On at a transaction's
+   start comes after them (a start at cycle 0: the benches) *)
+let after_reset = delay 3

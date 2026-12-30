@@ -336,7 +336,9 @@ let tinfo_of e k (pn : pin) (c : coder) =
       let ours = List.mem clock.p_id e.driven in
       { p = k; p_top = mp; sample = mp / 2; ours_clock = ours; pause = ours; free = ours }
   | Clock_out { a; b; stretch; _ } -> { p = k; p_top = a + b; sample = a; ours_clock = true; pause = stretch <> None; free = false }
-  | Edges _ -> { p = k; p_top = 1; sample = 0; ours_clock = false; pause = false; free = false }
+  (* a stamp port has no items: its results are the pin's edges (outside
+     time), so the schedule check keeps no timeline for it *)
+  | Edges _ -> { p = k; p_top = 1; sample = 0; ours_clock = false; pause = false; free = true }
 
 let need_pin e k m x =
   let m0, x0 = Option.value ~default:(0, []) (List.assoc_opt k e.pneeds) in
