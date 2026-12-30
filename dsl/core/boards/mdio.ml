@@ -27,10 +27,8 @@ let controller () =
       let line = Lib_clocked.line ~data_idle:Released ~stretch:None ~sample:Rise ~t_low:(K 12) ~t_high:(K 12) mdc in
       let released_rx n = Word { v = K 0; n = K n; drive = false; read = true; check = `No; rep = false; last = true; raw = false } in
       (* PRE (22.2.4.5.2), ST, OP, PHYAD, REGAD; a write's TA (10) too *)
-      let header op ta =
-        [ If (R no_preamble ==: K 0, [ Put (mdio, tx_word (K 0xFFFF) 16, None); Put (mdio, tx_word (K 0xFFFF) 16, None) ], []) ]
-        @ send ~msb:true mdio ([ C (0b01, 2); C (op, 2); F (phy, 5); F (register, 5) ] @ ta)
-      in
+      let pre = [ If (R no_preamble ==: K 0, [ Put (mdio, tx_word (K 0xFFFF) 16, None); Put (mdio, tx_word (K 0xFFFF) 16, None) ], []) ] in
+      let header ?(pre = pre) op ta = pre @ send ~msb:true mdio ([ C (0b01, 2); C (op, 2); F (phy, 5); F (register, 5) ] @ ta) in
       (* the frame's end: the high phase after the last rise read (and
          [end_extra]: the old interpreter's end) *)
       let end_extra = 2 in
@@ -41,8 +39,8 @@ let controller () =
       (* TA (22.2.4.5.7): its first bit released, the second the PHY's 0
          (an absent PHY leaves it high: fail at that bit's end, no data
          bit clocked); DATA read behind it *)
-      let read_frame =
-        header 0b10 []
+      let read_frame ?pre () =
+        header ?pre 0b10 []
         @ [ Put (mdio, skip_word 1, None); Put (mdio, released_rx 1, None); Get (mdio, w, 1);
             If (R w ==: K 1, wait_fall @ [ End (Some no_response) ], []);
             Put (mdio, released_rx 16, None) ]
@@ -52,17 +50,19 @@ let controller () =
       in
       let write_frame = header 0b01 [ C (0b10, 2) ] @ send ~msb:true mdio [ F (wdata, 16) ] @ idle @ finish in
       let setup = [ Config (mdio, line) ] in
-      [ { tr_name = "read"; blocks = [ { name = "r:go"; body = setup @ read_frame @ [ End None ] } ] };
+      [ { tr_name = "read"; blocks = [ { name = "r:go"; body = setup @ read_frame () @ [ End None ] } ] };
         { tr_name = "write"; blocks = [ { name = "w:go"; body = setup @ write_frame @ [ End None ] } ] };
         (* read until (value & mask) = (want & mask), [tries] more times at
            most, [interval] cycles apart (24 bits: 2^16-cycle steps of two
            At_t waits, then the rest) *)
         { tr_name = "poll";
           blocks =
-            [ { name = "p:go"; body = setup @ [ Set (count, R tries) ] };
-              { name = "p:read";
+            [ (* the first PRE words before the count (the start latency) *)
+              { name = "p:go"; body = setup @ pre @ [ Set (count, R tries); Goto "p:frame" ] };
+              { name = "p:read"; body = pre };
+              { name = "p:frame";
                 body =
-                  read_frame
+                  read_frame ~pre:[] ()
                   @ [ If (Op (And, R value, R mask) ==: Op (And, R want, R mask), [ End None ], []);
                       If (R count ==: K 0, [ End (Some poll_timeout) ], []);
                       Set (count, R count -: K 1); Set (hi, R interval1) ] };
