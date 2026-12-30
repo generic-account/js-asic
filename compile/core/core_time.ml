@@ -105,7 +105,7 @@ let settle_max = 24
 
 let get_port s p = match List.assoc_opt p s.ports with Some x -> x | None -> { ti = None; items = [] }
 let set_port s p x = { s with ports = (p, x) :: List.remove_assoc p s.ports }
-let pt (x : port) = match x.ti with Some ti -> ti | None -> { L.p = 0; p_top = 40; sample = 20; ours_clock = false; pause = false; stretch = None; free = false; rt = (None, None); cpb = 1; es = 0 }
+let pt (x : port) = match x.ti with Some ti -> ti | None -> { L.p = 0; p_top = 40; sample = 20; ours_clock = false; pause = false; stretch = None; free = false; rt = (None, None); cpb = 1; es = 0; ut = false }
 
 let cap v = if v >= inf then inf else max (-100000) (min 100000 v)
 
@@ -814,6 +814,11 @@ let run1 (pg : L.program) k ~roots =
     let prev = match List.rev live with i :: _ -> Some i | [] -> None in
     let start, sps =
       match prev with
+      | Some i when i.rep && i.read && i.fin >= inf && ti.ut ->
+          (* the gated rule (tport F17, Core's queue): the item does not end
+             the repeating read; it starts at the until end, an external
+             event the check has no time for (eth_rx keeps clear of it) *)
+          raise (Miss (Printf.sprintf "pc %d: an item queued on port %d behind its repeating read with an until end (the gated rule: it starts at the until event, a time the check does not follow)" s.pc p))
       | Some i when not i.last || i.rep ->
           let e = if i.rep then rep_end x i (max s.lnow (w + accept)) else i.fin in
           if w > e - accept then (

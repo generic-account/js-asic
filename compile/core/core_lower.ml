@@ -66,6 +66,7 @@ type pinfo = {
   rt : int option * int option; (* phase a / b run-time (Rate, Clock_out): the PCFG's register less this constant (the lowering's); the schedule check takes the phase's low bound from the branches that tested it (core_time: the program requires its range), p_top = cpb * (a + b), sample = a *)
   cpb : int; (* cells a bit at the fewest *)
   es : int; (* the edges an RX word starts at (start_on): 1 rise, 2 fall *)
+  ut : bool; (* an until end (the gated rule: an item queued behind its repeating read does not end it) *)
 }
 
 type meta =
@@ -414,7 +415,7 @@ let tinfo_of e k (pn : pin) (c : coder) =
   (* a coded line's bit: at least the code's fewest cells a bit (a cell is a + b) *)
   let cpb = if c.code = Linecoder.nrz then 1 else match Linecoder.cells_per_bit c.code with lo, _ -> max 1 lo | exception _ -> 1 in
   let es = match c.start_on with Some Rise -> 1 | Some Fall -> 2 | Some Both -> 3 | None -> 0 in
-  let base = { p = k; p_top = 0; sample = 0; ours_clock = false; pause = false; stretch = None; free = false; rt = (None, None); cpb = 1; es } in
+  let base = { p = k; p_top = 0; sample = 0; ours_clock = false; pause = false; stretch = None; free = false; rt = (None, None); cpb = 1; es; ut = c.until <> None } in
   match c.timing with
   | Rate { a; b } -> { base with p_top = cpb * (cv a + cv b); sample = cv a; rt = (rt 0 a, rt 0 b); cpb }
   | Clock_in { clock; _ } ->
