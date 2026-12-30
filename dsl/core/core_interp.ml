@@ -63,6 +63,8 @@
      fired cleared at once (a rise in that cycle is kept);
    - a statement's events are levels this cycle: Taken p = txr, Result p
      = rxv (and not taken this cycle), Flag p = a flag set;
+   - Get: takes the result in the first cycle it is there (Window.take's
+     start; CORE_TAKE=late: Window.take's end);
    - Wait's deadline: Within d fires at now + d (Window.within's lower
      end), At_t r at the first cycle >= now that is r mod 2^16; events
      win over the deadline in the same cycle;
@@ -517,8 +519,14 @@ module Concrete = struct
 
   type ctx = cx
 
-  (* Wait: the cycle it began; Put At: its delay segment written *)
-  type blocked = Wait_from of int | At_written | Retry
+  (* Wait: the cycle it began; Put At: its delay segment written; Get: the
+     cycle its result was there (CORE_TAKE=late) *)
+  type blocked = Wait_from of int | At_written | Take_from of int | Retry
+
+  (* where in Core.Window.take a Get ends: at its start (the default, the
+     earliest), or at its end (CORE_TAKE=late: the latest take the target
+     may make, for the e2e reference's sensitivity to it) *)
+  let take_late = Sys.getenv_opt "CORE_TAKE" = Some "late"
 
   let decide _ v = tb v
   let where cx = Printf.sprintf "%d %s" cx.io.cycle cx.name
@@ -544,12 +552,15 @@ module Concrete = struct
           pt.cmd <- Some (Tport.op_item, f, wd);
           Go ()
 
-  let get cx _ p n =
+  let get cx b p n =
     let pt = find_port cx p in
     if not (port_result pt) then Blocked Retry
-    else (
-      pt.rd <- true;
-      Go (CmdB.result ~coder:pt.coder ~lanes:(lanes_on pt) ~n (pout pt).q))
+    else
+      let from = match b with Some (Take_from c) -> c | _ -> cx.io.cycle in
+      if take_late && cx.io.cycle < snd (Core.Window.take ~now:from) then Blocked (Take_from from)
+      else (
+        pt.rd <- true;
+        Go (CmdB.result ~coder:pt.coder ~lanes:(lanes_on pt) ~n (pout pt).q))
 
   let abort cx _ = function
     | `Port p ->

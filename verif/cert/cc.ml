@@ -34,7 +34,7 @@
    - ports: one timeline per port made by the ISA's commands, timed by
      Port_spec's closed forms (Times: start, left, ready, read_j,
      change_j, hunt_from, deposit, valid_from, overrun; phase, bit_time)
-     with hw/pkg/pkg.ml's pipe / sync / accept; the core is held to the
+     with hw/pkg/pkg.ml's stages / pipe / accept; the core is held to the
      same timeline (its windows are where it may differ);
    - the windows: Core.Window (start_lat, within);
    - the outside world (assumed, adversarial): its answers at each
@@ -82,17 +82,8 @@ let mismatch fmt = Printf.ksprintf (fun s -> raise (Mismatch s)) fmt
 let sp = Printf.sprintf
 let trace = match Sys.getenv_opt "CC_TRACE" with Some v -> int_of_string_opt v |> Option.value ~default:1 | None -> 0
 (* the core's now after a Push / Pop is the cycle the thread's PUSH / POP
-   goes (Core_time's lnow; a blocked one: the world's room / word time,
-   the same on both sides). Diagnostics, not the gate:
-   CC_HOST_LATE=1: the core's now after a channel op may be as late as the
-   ISA's next write / take (vacuous for a Get's timing: a mutant with 40
-   NOPs before each IN proves);
-   CC_TAKE_WINDOW=L: a Get takes its result anywhere in [now, now + L]
-   (Core has no such window today: Core.Window would have to define it) *)
-let host_late = Sys.getenv_opt "CC_HOST_LATE" = Some "1"
-let take_win = Option.bind (Sys.getenv_opt "CC_TAKE_WINDOW") int_of_string_opt
-let pipe = Pkg.port_pipe
-let sync = Pkg.port_sync
+   is in X (Core_time's lnow; a blocked one: the world's room / word time,
+   the same on both sides) *)
 let accept = Pkg.port_accept
 
 (* ==== linear times: c + sum k_i v_i (v_i 32-bit symbols) ==== *)
@@ -167,12 +158,13 @@ type cert = {
   stretch : (int * int option) list;
   wins : (int * string) list;
   slots : int option;
+  pmap : int -> int; (* the certificate's pins (ops, pin and boot lines) to the ports cc runs them on *)
 }
 
 let read_cert file =
   let ic = open_in file in
   let words = ref [] in
-  let c = ref { file; board = ""; instance = ""; process = ""; ops = [||]; entries = []; labels = []; homes = []; pins = []; chans = []; cents = []; flags = []; polys = []; tables = []; stretch = []; wins = []; slots = None } in
+  let c = ref { file; board = ""; instance = ""; process = ""; ops = [||]; entries = []; labels = []; homes = []; pins = []; chans = []; cents = []; flags = []; polys = []; tables = []; stretch = []; wins = []; slots = None; pmap = Fun.id } in
   let i = int_of_string in
   (try
      while true do
@@ -199,7 +191,18 @@ let read_cert file =
   let n = List.fold_left (fun m (a, _) -> max m (a + 1)) 0 !words in
   let ops = Array.make n B.Nop in
   List.iter (fun (a, w) -> ops.(a) <- B.decode_a w) !words;
-  { !c with ops }
+  (* a mux package (C, R5: 6 ports) runs the thread's code on the ports the
+     image builder allocates to its pins (Barrel_image.map_op, a bijection);
+     Bisa_step treats every port alike, so the pins are taken in their
+     order *)
+  let pmap =
+    if not Pkg.current.mux then Fun.id
+    else (
+      if List.length !c.pins > Pkg.current.ports then unsup "%d pins, package %s has %d ports" (List.length !c.pins) Pkg.current.name Pkg.current.ports;
+      let m = List.mapi (fun i (_, k) -> (k, i)) !c.pins in
+      fun k -> match List.assoc_opt k m with Some i -> i | None -> unsup "the code uses pin %d, not one of the process's" k)
+  in
+  { !c with ops = Array.map (Jscompile.Barrel_image.map_op pmap) ops; pins = List.map (fun (n, k) -> (n, pmap k)) !c.pins; pmap }
 
 (* ==== paths: forks on terms, explored by re-running with a decision script ==== *)
 type path = {
@@ -268,13 +271,17 @@ let ftime ~(from : Lin.t) base =
 let dle a b = match Lin.const (Lin.sub b a) with Some d -> d >= 0 | None -> choose (tle a b)
 let later a b = if dle a b then b else a
 
-(* ==== the ISA's cycles (trusted figures, hw/pkg/pkg.ml and barrel.ml's
-   stages): an op issued (F) at t is in X at W - 1 (TIME's value, ADDT's
-   base, the event sources and blocking checks it sees) and in W at t +
-   port_pipe (its port command: the port's write cycle, Bisa_step's
-   time_w). A result is readable by an IN issued sync after its deposit. *)
-let x_of t = Lin.addk t (pipe - 1)
-let w_of t = Lin.addk t pipe
+(* ==== the ISA's cycles (hw/pkg/pkg.ml, barrel.ml's stages), in the
+   port's frame (Port_spec's cycles, the core's): an op issued (F) at t
+   writes its port command at t + Pkg.port_pipe (Port_spec's [write];
+   Bisa_step's time_w, the AT's base) and is in X Pkg.w_stage - x_stage
+   before (TIME's value, ADDT's base, the event sources and blocking checks
+   it sees). A result is readable by an IN issued Port_spec.readable after
+   its deposit. *)
+let w_off = Pkg.port_pipe
+let x_off = Pkg.port_pipe - (Pkg.w_stage - Pkg.x_stage)
+let x_of t = Lin.addk t x_off
+let w_of t = Lin.addk t w_off
 
 (* times through Port_spec.Times (absolute, unsigned): the closed forms
    are Port_spec's; a term comes back as a Lin *)
@@ -312,7 +319,7 @@ type ccfg = { coder : Core.coder; cr : CI.cregs; ua : S.t; ub : S.t }
 type ccmd =
   | Ccfg (* a Config: the ISA's PCFGs on the port may go *)
   | Citem of { f : int; wd : S.t; c : Lin.t; len : S.t; cfg : ccfg; what : string }
-  | Ctake of { c : Lin.t; n : int; cfg : ccfg; floating : bool }
+  | Ctake of { c : Lin.t; n : int; cfg : ccfg }
   | Cpush of { v : S.t }
   | Cpop of { v : S.t }
 
@@ -356,8 +363,7 @@ type isa = {
 type prod = {
   cert : cert;
   pr : Core.process;
-  mutable c : Lin.t; (* the core's now; floating: its least value *)
-  mutable floating : bool; (* after a channel op: the host's latency, chosen at the next port command *)
+  mutable c : Lin.t; (* the core's now *)
   ports : port list;
   chans : chan list;
   isa : isa;
@@ -503,17 +509,25 @@ let cfg_ok pt (cf : ccfg) =
 
 let issue px (op : B.op) = Lin.addk px.isa.base (Iss.Track.issue px.isa.tr (B.issue_facts op))
 
-(* the op issued at t0 goes when it can, at cycle r or after: its first
-   slot at or after r (the thread's grid, g cycles) *)
+(* the op issued at t0 goes when it can, at cycle r or after: the
+   barrel's rule for a blocked op (Issue_rule.Go: its first slot at or
+   after r, the thread's grid) on a fresh cycle *)
+module Go = Iss.Go (struct
+  type t = Lin.t
+  type b = S.t
+
+  let le = tle
+  let lt = tlt
+  let add = Lin.addk
+  let low_zero a b k = S.eq (S.extract (sm (Lin.sub a b)) (k - 1) 0) (S.zero k)
+end)
+
 let go_at px (op : B.op) (t0 : Lin.t) (r : Lin.t) =
   if dle r t0 then t0
   else
     let g = px.isa.tr.g in
-    let tn = ftime ~from:r "T" in
-    assume (tlt tn (Lin.addk r g));
-    if g > 1 then (
-      let lg = Base.Int.ceil_log2 g in
-      assume (S.eq (S.extract (sm (Lin.sub tn t0)) (lg - 1) 0) (S.zero lg)));
+    let tn = Lin.v (fresh_name "T") in
+    List.iter assume (Go.slot ~g ~t0 ~r tn);
     px.isa.base <- tn;
     px.isa.tr <- { Iss.Track.g; base = 0; last = [ (0, B.issue_facts op) ] };
     tn
@@ -575,7 +589,7 @@ let rec drain px =
       if Queue.peek_opt pt.cq <> Some Ccfg then () else
       let t0 = issue px op in
       (* PCFG blocks while the port is busy: it goes in X at or after idle *)
-      let t = match (pt.last, idle_from pt) with None, _ -> t0 | Some _, Some i -> go_at px op t0 (Lin.addk i (1 - pipe)) | Some _, None -> unsup "a PCFG while port %d repeats" p in
+      let t = match (pt.last, idle_from pt) with None, _ -> t0 | Some _, Some i -> go_at px op t0 (Lin.addk i (- x_off)) | Some _, None -> unsup "a PCFG while port %d repeats" p in
       let x, _ = exec px op ~t () in
       pt.regs <- K.cfg_write isa_params pt.regs ~cfg:x.p_cmd ~f:x.p_f ~wd:x.p_wd;
       go ()
@@ -586,7 +600,7 @@ let rec drain px =
       | None -> ()
       | Some (Citem { f; wd; c; len; cfg; what }) ->
           let t0 = issue px op in
-          let t = match ready px pt with Some r -> go_at px op t0 (Lin.addk r (-pipe)) | None -> t0 in
+          let t = match ready px pt with Some r -> go_at px op t0 (Lin.addk r (- w_off)) | None -> t0 in
           let x, _ = exec px op ~t () in
           let w = w_of t in
           oblige (sp "%s: the item's flags" what) (S.eq x.p_f (S.of_int ~width:Tp.f_width f));
@@ -607,23 +621,18 @@ let rec drain px =
       while Queue.peek_opt pt.cq = Some Ccfg do ignore (Queue.take pt.cq) done;
       match Queue.take_opt pt.cq with
       | None -> ()
-      | Some (Ctake { c; n; cfg; floating }) ->
+      | Some (Ctake { c; n; cfg }) ->
           let d = match next_dep px pt ~n with Some d -> d | None -> mismatch "op %d: IN with no result due" isa.pc in
           let t0 = issue px op in
-          (* readable sync after the deposit *)
-          let t = go_at px op t0 (Lin.addk d.d sync) in
+          let t = go_at px op t0 (unrel px (TS.readable ~deposit:(rel px d.d))) in
           let take = w_of t in
-          (* the core's take: at its now (floating: the host's latency
-             chosen as the ISA's), when the result is valid *)
+          (* the core's take: in Core.Window.take from the cycle it may (its
+             now, the result valid), where the ISA's is *)
           let ctake =
-            if floating && host_late then later c take
-            else
-              let s = later c (unrel px (TS.valid_from ~deposit:(rel px d.d))) in
-              match take_win with
-              | None -> s
-              | Some l ->
-                  oblige (sp "port %s: the take within %d cycles of the core's (CC_TAKE_WINDOW)" pt.pin.p_name l) (tle take (Lin.addk s l));
-                  later s take
+            let s = later c (unrel px (TS.valid_from ~deposit:(rel px d.d))) in
+            let _, lag = Core.Window.take ~now:0 in
+            oblige (sp "port %s: the take within %d cycles of the core's (Window.take)" pt.pin.p_name lag) (tle take (Lin.addk s lag));
+            later s take
           in
           pt.deps <- List.tl pt.deps;
           (* the next deposit: lost to it on both sides or neither *)
@@ -664,7 +673,6 @@ let rec drain px =
           let x, _ = exec px op ~t () in
           oblige (sp "push %s: the word" cn.ch.c_name) (S.eq x.mem_din v);
           px.c <- later px.c (x_of t);
-          px.floating <- true;
           isa.ops <- 0;
           go ()
       | Some _ -> mismatch "op %d: PUSH where the core pops" isa.pc)
@@ -678,7 +686,6 @@ let rec drain px =
           let t = go_at px op t0 (ftime ~from:t0 "data") in
           let _ = exec px op ~t ~pop_word:v () in
           px.c <- later px.c (x_of t);
-          px.floating <- true;
           isa.ops <- 0;
           go ()
       | Some _ -> mismatch "op %d: POP where the core pushes" isa.pc)
@@ -686,11 +693,6 @@ let rec drain px =
       let t = issue px op in
       let _ = exec px op ~t () in
       go ()
-
-(* the issue cycle the ISA's next op would have (without issuing it) *)
-let peek_issue px op =
-  let tr = Iss.Track.copy px.isa.tr in
-  Lin.addk px.isa.base (Iss.Track.issue tr (B.issue_facts op))
 
 (* ==== modes: the state at a cut, abstracted ==== *)
 
@@ -707,7 +709,6 @@ type mode = {
   ccur : string;
   cblocks : Core.block list;
   ipc : int;
-  floating : bool;
   g : int;
   gbase : int; (* the grid's offset from the base, mod g *)
   last : (int * Iss.Int.facts) list; (* the tracker, offsets from the base *)
@@ -882,13 +883,13 @@ let snapshot px ~(cpc : Core.stmt list) ~ccur ~cblocks ~(regs : (int, S.t) Hasht
   let bvl = List.rev !bv and tml = List.rev !tm in
   let structure =
     Hashtbl.hash
-      ( cpc, gbase, last, px.floating, Buffer.contents shape, List.map (fun (n, _, _) -> n) bvl, List.map fst tml,
+      ( cpc, gbase, last, Buffer.contents shape, List.map (fun (n, _, _) -> n) bvl, List.map fst tml,
         List.map (fun pt -> match pt.ccfg with Some cf -> Some (cf.coder, cf.cr) | None -> None) px.ports )
   in
   let lasts = String.concat "," (List.map (fun (u, (f : Iss.Int.facts)) -> sp "%d:%x:%x:%b%b%b%b" u f.reads f.writes f.late f.port_op f.port_user f.control) last) in
   let m =
     { key = sp "%s/%d/%d/%d|%d/%s" ccur (List.length cpc) isa.pc (Hashtbl.hash cpc) structure lasts;
-      cpc; ccur; cblocks; ipc = isa.pc; floating = px.floating; g = isa.tr.g; gbase; last;
+      cpc; ccur; cblocks; ipc = isa.pc; g = isa.tr.g; gbase; last;
       shape = Buffer.contents shape; pitems = List.rev !pitems; prng = [];
       ccfgs = List.map (fun pt -> (pt.pin.p_name, pt.ccfg)) px.ports;
       bv = []; tm = []; cfg_ok = []; joins = 0 }
@@ -995,7 +996,7 @@ let le_rng (l1, h1) (l2, h2) = le_av (Rng (l1, h1)) (Rng (l2, h2))
 let le_tv a b = match b.lin with Some lb -> (match a.lin with Some la -> Lin.equal la lb && le_rng a.rng b.rng | None -> false) | None -> true
 
 let same_struct (s : mode) (m : mode) =
-  s.key = m.key && s.cpc = m.cpc && s.ipc = m.ipc && s.floating = m.floating && s.g = m.g && s.gbase = m.gbase && s.last = m.last && s.shape = m.shape
+  s.key = m.key && s.cpc = m.cpc && s.ipc = m.ipc && s.g = m.g && s.gbase = m.gbase && s.last = m.last && s.shape = m.shape
   && List.length s.bv = List.length m.bv && List.length s.tm = List.length m.tm
   && List.for_all2 (fun (a, _, _) (b, _, _) -> a = b) s.bv m.bv
   && List.for_all2 (fun (a, _) (b, _) -> a = b) s.tm m.tm
@@ -1052,7 +1053,7 @@ let show_av = function Const k -> sp "%d" k | Rng (l, h) -> sp "[%s,%s]" (match 
 let show_tv t = match t.lin with Some l -> (if l.Lin.m = [] then "" else Lin.show l ^ "+") ^ show_av (match t.rng with Some a, Some b when a = b -> Const a | r -> Rng (fst r, snd r)) | None -> "*"
 
 let show_mode m =
-  sp "%s isa %d%s shape %s ok %s ph %s\n    %s\n    %s" m.key m.ipc (if m.floating then " floating" else "") m.shape
+  sp "%s isa %d shape %s ok %s ph %s\n    %s\n    %s" m.key m.ipc m.shape
     (String.concat "," (List.map (fun (n, b) -> sp "%s:%b" n b) m.cfg_ok))
     (String.concat "," (List.map (fun (n, a, b) -> sp "%s:%s/%s" n (show_av a) (show_av b)) m.prng))
     (String.concat " " (List.map (fun (n, _, a) -> n ^ "=" ^ show_av a) m.bv))
@@ -1085,8 +1086,6 @@ let cut_point (px : prod) =
     raise (At_cut m))
   else px.visited <- pt :: px.visited
 
-(* the core's now fixed: floating (after a channel op), at the earliest *)
-let fix (px : prod) = px.floating <- false
 
 module Dsym = struct
   module V = SC
@@ -1105,7 +1104,6 @@ module Dsym = struct
     let pt = find_port px p in
     drain px;
     cut_point px;
-    fix px;
     (* blocks while busy *)
     (match (pt.last, idle_from pt) with None, _ -> () | Some _, Some i -> px.c <- later px.c i | Some _, None -> unsup "a Config while %s repeats" p.p_name);
     let cr = CI.coder_regs ~where:p.p_name c in
@@ -1122,13 +1120,6 @@ module Dsym = struct
     drain px;
     cut_point px;
     let cfg = match pt.ccfg with Some c -> c | None -> unsup "a Put before Config on %s" p.p_name in
-    (* after a channel op the core's now is the thread's (the host's
-       latency ends where the thread takes the word: Core_time's "the
-       event at lnow"; CC_HOST_LATE=1: up to the item's write) *)
-    if px.floating && host_late then (
-      let op = px.cert.ops.(px.isa.pc) in
-      (match op with B.Out _ -> px.c <- later px.c (Lin.addk (w_of (peek_issue px op)) (-1)) | _ -> ()));
-    fix px;
     (* blocks until the port takes it *)
     (match ready px pt with Some r -> px.c <- later px.c r | None -> ());
     let lanes = cfg.coder.lanes <> [] in
@@ -1155,11 +1146,9 @@ module Dsym = struct
     cut_point px;
     let cfg = match pt.ccfg with Some c -> c | None -> unsup "a Get before Config" in
     let d = match next_dep px pt ~n with Some d -> d | None -> unsup "a Get on %s with no result to come" p.p_name in
-    let floating = px.floating in
-    fix px;
     ignore d;
     pt.taken <- None;
-    Queue.add (Ctake { c = px.c; n; cfg; floating }) pt.cq;
+    Queue.add (Ctake { c = px.c; n; cfg }) pt.cq;
     drain px;
     let q = match pt.taken with Some q -> q | None -> mismatch "the ISA does not take the result where the core's Get on %s does" p.p_name in
     CI.Go (Cmd.result ~coder:(Some cfg.coder) ~lanes:(cfg.coder.lanes <> []) ~n q)
@@ -1172,7 +1161,6 @@ module Dsym = struct
     let cn = find_chan px c in
     drain px;
     cut_point px;
-    fix px;
     Queue.add (Cpush { v }) cn.ccq;
     drain px;
     CI.Go ()
@@ -1182,7 +1170,6 @@ module Dsym = struct
     let cn = find_chan px c in
     drain px;
     cut_point px;
-    fix px;
     let v = fresh ("host." ^ c.c_name) 16 in
     Queue.add (Cpop { v }) cn.ccq;
     drain px;
@@ -1220,7 +1207,7 @@ let start (cert : cert) (pr : Core.process) (tr : Core.transaction) =
   let c = Lin.v (fresh_name "c") in
   let entry = match List.assoc_opt tr.tr_name cert.entries with Some a -> a | None -> unsup "no entry for %s" tr.tr_name in
   let isa = { st = st0 (); pc = entry; page = Hashtbl.create 8; base = c; tr = Iss.Track.start (slots cert); ops = 0 } in
-  let px = { cert; pr; c; floating = false; ports = mk_ports cert pr; chans = mk_chans cert pr; isa; skip = false; visited = [] } in
+  let px = { cert; pr; c; ports = mk_ports cert pr; chans = mk_chans cert pr; isa; skip = false; visited = [] } in
   let (th : T.thread) = T.thread pr in
   T.begin_ th tr;
   List.iter
@@ -1266,7 +1253,7 @@ let instance (cert : cert) (pr : Core.process) (m : mode) =
   List.iter (fun (n, _, _) -> if String.length n > 2 && String.sub n 0 2 = "pg" then Hashtbl.replace page (int_of_string (String.sub n 2 (String.length n - 2))) (bv n)) m.bv;
   let ports = mk_ports cert pr in
   let isa = { st; pc = m.ipc; page; base = c; tr = { Iss.Track.g = m.g; base = m.gbase; last = m.last }; ops = 0 } in
-  let px = { cert; pr; c; floating = m.floating; ports; chans = mk_chans cert pr; isa; skip = true; visited = [] } in
+  let px = { cert; pr; c; ports; chans = mk_chans cert pr; isa; skip = true; visited = [] } in
   (* times: now plus their offsets *)
   let canon = Hashtbl.create 8 in
   List.iter
@@ -1452,7 +1439,7 @@ let check_boot file (cert : cert) (pr : Core.process) =
   (try
      while true do
        match String.split_on_char ' ' (input_line ic) with
-       | "boot" :: k :: m :: _ -> boots := (int_of_string k, int_of_string m) :: !boots
+       | "boot" :: k :: m :: _ -> boots := (cert.pmap (int_of_string k), int_of_string m) :: !boots
        | _ -> ()
      done
    with End_of_file -> ());
@@ -1483,7 +1470,9 @@ let () =
     (fun file ->
       let t0 = Unix.gettimeofday () in
       n_queries := 0;
-      let cert = read_cert file in
+      match (try Ok (read_cert file) with Unsup why -> Error why) with
+      | Error why -> incr bad; Printf.printf "%-32s UNSUPPORTED %.1f s: %s\n%!" (Filename.basename file) (Unix.gettimeofday () -. t0) why
+      | Ok cert ->
       let res =
         (* the instance's core version: the board's instance, Registry.lookup
            (the one definition corec, e2e and the core bench use) *)

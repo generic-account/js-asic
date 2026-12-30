@@ -113,6 +113,12 @@ let v3 = { v4 with rsy_new = false }
    timing) reads too; the props prove it of the RTL *)
 let accept = Chip_pkg.Pkg.port_accept
 
+(* a result deposited in cycle d is seen by an IN issued at or after d +
+   [readable] (Pkg.port_sync: the port's result register and the barrel's
+   X): the IN's earliest issue ([Times.readable]; the schedule check,
+   compile/core/core_time.ml, and the validator, verif/cert/cc.ml) *)
+let readable = Chip_pkg.Pkg.port_sync
+
 (* the until register (x9): bit 0 on, 2:1 esel *)
 let x_until = Tport.x_until
 let xu_on = Tport.xu_on
@@ -226,6 +232,7 @@ module Make (C : Hardcaml.Comb.S) = struct
        cycle after; it must be taken by the next deposit (that cycle counts) *)
     let deposit ~last_read = last_read
     let valid_from ~deposit = after_n deposit 1
+    let readable ~deposit = after_n deposit readable
 
     (* the time reading of [over]: a result held until [take] (rd) is lost
        to a deposit before it *)
