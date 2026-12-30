@@ -43,6 +43,7 @@ let fast_stepper b =
 let run_fast b n =
   let st = fast_stepper b in
   for _ = 1 to n do
+    List.iter (fun f -> f ()) b.pre;
     st ()
   done
 
@@ -176,32 +177,42 @@ type gear = {
 
 let dali_bench ~answers ~collide =
   let bn = bench [ Proto.ir Dali.dali_board ] [ ("bus", [ (0, uo 0); (0, ui 0) ]) ] in
-  let g = { answers; last_edge = 0; first_edge = 0; prev = true; sending = None; active = false } in
   let te = 25000 in
-  drive bn "bus" (fun now ->
+  (* a peer (Harness.peer): on the RTL its own copy answers the RTL's frames *)
+  let gear (w : world) =
+    let g = { answers; last_edge = 0; first_edge = 0; prev = true; sending = None; active = false } in
+    let p = w.pin "bus" in
+    let tick () =
+      let now = w.time () in
       (* the bus as of the last cycle *)
-      let lv = level bn "bus" in
+      let lv = w.lvl "bus" in
       if lv <> g.prev then (
         if not g.active then g.first_edge <- now;
         g.last_edge <- now;
         g.active <- true);
       g.prev <- lv;
       let coll = match collide with Some c -> now >= c && now < c + te | None -> false in
-      match g.sending with
-      | Some (t0, halves) ->
-          let k = (now - t0) / te in
-          if k >= List.length halves then (g.sending <- None; g.last_edge <- now; pull_low coll)
-          else pull_low (coll || not (List.nth halves k))
-      | None ->
-          (if g.active && now - g.last_edge >= 420000 then (
-             g.active <- false;
-             (* only a whole forward frame (16 bits and more) is answered *)
-             match g.answers with
-             | x :: rest when g.last_edge - g.first_edge >= 16 * 2 * te ->
-                 g.answers <- rest;
-                 g.sending <- Some (now + 1, List.concat_map (fun b -> [ not b; b ]) (true :: bits_msb 8 x))
-             | _ -> ()));
-          pull_low coll);
+      let low =
+        match g.sending with
+        | Some (t0, halves) ->
+            let k = (now - t0) / te in
+            if k >= List.length halves then (g.sending <- None; g.last_edge <- now; coll) else coll || not (List.nth halves k)
+        | None ->
+            (if g.active && now - g.last_edge >= 420000 then (
+               g.active <- false;
+               (* only a whole forward frame (16 bits and more) is answered *)
+               match g.answers with
+               | x :: rest when g.last_edge - g.first_edge >= 16 * 2 * te ->
+                   g.answers <- rest;
+                   g.sending <- Some (now + 1, List.concat_map (fun b -> [ not b; b ]) (true :: bits_msb 8 x))
+               | _ -> ()));
+            coll
+      in
+      p := if low then Some false else None
+    in
+    (g, tick)
+  in
+  ignore (peer ~auto:true bn gear);
   bn
 
 (* The frames on the bus: each from its first fall, until 2 bit times of
