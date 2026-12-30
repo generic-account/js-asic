@@ -102,12 +102,14 @@ let master () =
       (* no character of a frame in yet: the response timeout *)
       wait_until c k [ (Result rx, Some "got") ] dexp ~expired:"Timed_out";
       label c "Char_f";
-      (* in a frame: 3.5 characters of silence end it *)
+      (* in a frame: 3.5 characters of silence (to the next start bit) end it *)
       emit c (add32 k dl prev t3_5);
-      wait_until c k [ (Result rx, Some "got") ] dl ~expired:"Check";
+      wait_until c k [ (Fired fall, Some "fell") ] dl ~expired:"Check";
+      label c "fell";
+      emit c [ Wait ([ (Result rx, Some "got") ], None) ];
       label c "got";
       emit c
-        ([ Get (rx, w, 11) ] @ sync k
+        ([ Get (rx, w, 11); Abort (`Cond fall) ] @ sync k
         @ [ (* a stop bit 0 (or the second, without parity): a framing error *)
             If (Op (Or, Op (Eq, Ext (R w, 10, 1), K 0), Op (And, R no_parity, Op (Eq, Ext (R w, 9, 1), K 0))),
               [ Set (broken, K 1); Set (in_frame, K 1) ] @ copy32 prev k.c @ [ Goto "Char" ], []);
