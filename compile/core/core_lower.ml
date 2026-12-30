@@ -363,7 +363,10 @@ let code_regs e (pn : pin) (c : coder) =
     if List.exists (fun st -> match st with Put (p, Word { read = true; drive = false; _ }, _) -> p.p_id = pn.p_id | _ -> false) e.puts then
       unsup "a Manchester read on %s: manch mode is not the coder (package R5)" pn.p_name;
     (bit Tp.m_manch true, []))
-  else if c.code = Linecoder.nrzi then (0, Tp.Code.regs Tp.Code.nrzi)
+  else if c.code = Linecoder.nrzi then (
+    if not (Js_asic.Bchip.port_feat (port e pn)).Tp.code then
+      unsup "code nrzi on %s: port %d has neither the code table nor the coder (package %s)" pn.p_name (port e pn) Chip_pkg.Pkg.current.name;
+    (0, Tp.Code.regs Tp.Code.nrzi))
   else unsup "code %s: needs the coder bank (package R5)" c.code.Linecoder.name
 
 (* The load-time rule (core.ml, Core.Load): a load-time Config's idle bits
@@ -657,6 +660,32 @@ let rec stmt e (s : stmt) =
   | End None -> emit e B.Done
   | End (Some x) -> emit e (B.Fail { e = x })
 
+(* a statement's name and its port / reg, for refusals *)
+let stmt_kind = function
+  | Set (r, _) -> "Set " ^ r.r_name
+  | Store (t, _, _) -> "Store " ^ t.t_name
+  | Crc (r, _, _, _) -> "Crc " ^ r.r_name
+  | If _ -> "If"
+  | Goto l -> "Goto " ^ l
+  | Config (p, _) -> "Config " ^ p.p_name
+  | Put (p, Word _, _) -> "Put " ^ p.p_name ^ " Word"
+  | Put (p, Seg _, _) -> "Put " ^ p.p_name ^ " Seg"
+  | Get (p, r, _) -> "Get " ^ p.p_name ^ " " ^ r.r_name
+  | Abort (`Port p) -> "Abort " ^ p.p_name
+  | Abort (`Cond c) -> Printf.sprintf "Abort cond %d" c.k
+  | Wait _ -> "Wait"
+  | On l -> Printf.sprintf "On (%d)" (List.length l)
+  | Push (c, _) -> "Push " ^ c.c_name
+  | Pop (c, _) -> "Pop " ^ c.c_name
+  | Stamp r -> "Stamp " ^ r.r_name
+  | End _ -> "End"
+
+(* the block (label) and offset of a pc *)
+let where (pg_labels : (string * int) list) pc =
+  match List.fold_left (fun best (l, a) -> if a <= pc && (match best with Some (_, b) -> a >= b | None -> true) then Some (l, a) else best) None pg_labels with
+  | Some (l, a) -> Printf.sprintf "%s+%d" l (pc - a)
+  | None -> "?"
+
 (* ---- a process ---- *)
 
 let rec uses acc = function
@@ -838,6 +867,14 @@ type program = {
   entries : (string * int) list; (* transaction -> pc *)
   homes : (string * string) list; (* reg -> r<k> / [off] *)
   result : L.result;
+  (* the correspondence the certificate states (core_cert.ml) *)
+  labels : (string * int) list; (* the blocks' and transactions' labels -> pc *)
+  pins : (string * int) list; (* pin -> chip port *)
+  chan_ix : (string * int) list; (* channel -> the code's index *)
+  cents : (int * int) list; (* core cond k -> local entry *)
+  flag_ix : (string * int) list; (* Flag reg -> local soft flag *)
+  table_at : (string * [ `Const of int | `Page of int ]) list;
+  stretch : (int * int option) list; (* a Clock_out port -> its stretch (None: any) *)
 }
 
 (* the package's ports have the line coder (tport section 7) *)
@@ -1065,6 +1102,10 @@ let lower ?(nregs = 6) ?(packed = fun _ -> None) ?(share = false) (pl : place) (
         twords := !twords + t.t_len))
     pr.tables;
   declare_conds e pr ~owned:(Hashtbl.mem owned);
+  (let n = List.length e.lconds and lows = List.length (List.filter (fun (c : Lay.cond) -> c.low) e.lconds) in
+   let names () = String.concat ", " (List.map (fun (c : cond) -> Printf.sprintf "cond %d (%s)" c.k (match c.mode with Plain -> "plain" | Held t -> Printf.sprintf "held %d" t | Count -> "count" | Count_to n -> Printf.sprintf "count to %d" n)) pr.conds) in
+   if n > Js_asic.Cond.chip.entries then unsup "condition entries %d > %d (the nets' copies included): %s" n Js_asic.Cond.chip.entries (names ());
+   if lows > Js_asic.Cond.chip.cnt_entries then unsup "condition entries with a counter or a net %d > %d: %s" lows Js_asic.Cond.chip.cnt_entries (names ()));
   (* the code *)
   let entries = ref [] in
   List.iter
@@ -1084,7 +1125,12 @@ let lower ?(nregs = 6) ?(packed = fun _ -> None) ?(share = false) (pl : place) (
         (fun i b ->
           label e b.name;
           let pre = if i = 0 then List.length (Core.Load.prefix b) else 0 in
-          List.iteri (fun j s -> e.at_load <- j < pre; stmt e s; e.at_load <- false) b.body;
+          List.iteri
+            (fun j s ->
+              e.at_load <- j < pre;
+              (try stmt e s with Unsupported m -> unsup "%s.%s statement %d (%s): %s" t.tr_name b.name (j + 1) (stmt_kind s) m);
+              e.at_load <- false)
+            b.body;
           if i = List.length t.blocks - 1 && not (ends_flow b.body) then emit e B.Done)
         t.blocks)
     pr.transactions;
@@ -1160,7 +1206,17 @@ let lower ?(nregs = 6) ?(packed = fun _ -> None) ?(share = false) (pl : place) (
       polys = e.polys; promoted = !promoted; issues = []; layout }
   in
   let homes_s = List.map (fun r -> (r.r_name, match Hashtbl.find e.home r.r_id with `R k -> Printf.sprintf "r%d" k | `M o -> Printf.sprintf "[%d]" o)) pr.regs in
-  { ops = Array.of_list ops; meta = Array.of_list meta; entries = List.rev_map (fun n -> (n, tgt ("tr:" ^ n))) !entries; homes = homes_s; result }
+  let blocks = List.concat_map (fun t -> ("tr:" ^ t.tr_name) :: List.map (fun b -> b.name) t.blocks) pr.transactions in
+  let stretch = ref [] in
+  all_stmts pr (function Config (p, { timing = Clock_out { stretch = st; _ }; _ }) -> let k = pl.port p in if not (List.mem_assoc k !stretch) then stretch := (k, st) :: !stretch | _ -> ());
+  { ops = Array.of_list ops; meta = Array.of_list meta; entries = List.rev_map (fun n -> (n, tgt ("tr:" ^ n))) !entries; homes = homes_s; result;
+    labels = List.filter_map (fun x -> Option.map (fun a -> (x, a)) (Hashtbl.find_opt labels x)) blocks;
+    pins = List.map (fun ((p : pin), _) -> (p.p_name, pl.port p)) pr.pins;
+    chan_ix = List.map (fun c -> (c.c_name, Hashtbl.find e.chans c.c_id)) chans;
+    cents = List.sort compare (Hashtbl.fold (fun k j a -> (k, j) :: a) e.centry []);
+    flag_ix = List.filter_map (fun r -> Option.map (fun j -> (r.r_name, j)) (Hashtbl.find_opt e.flags r.r_id)) pr.regs;
+    table_at = List.map (fun (t : table) -> (t.t_name, Hashtbl.find e.tables t.t_id)) pr.tables;
+    stretch = List.rev !stretch }
 
 let count_stmts (pr : process) =
   let n = ref 0 in

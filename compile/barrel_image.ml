@@ -476,7 +476,7 @@ let trim_holds (prog : B.op array) ~lo ~hi ~k =
   done
 (* /r4-t *)
 
-let build ?(caps = Barrel_caps.none) ?(asks = []) ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy list) =
+let build ?(caps = Barrel_caps.none) ?(asks = []) ?(bank = []) ~board (members : (Ir.instance * Barrel.inst) list) ~(copies : Ir.copy list) =
   let problems = ref [] and gaps = ref [] and asks = ref asks in
   let problem fmt = Printf.ksprintf (fun s -> if not (List.mem s !problems) then problems := !problems @ [ s ]) fmt in
   let gap fmt = Printf.ksprintf (fun s -> if not (List.mem s !gaps) then gaps := !gaps @ [ s ]) fmt in
@@ -935,6 +935,10 @@ let build ?(caps = Barrel_caps.none) ?(asks = []) ~board (members : (Ir.instance
       done)
     !cond_fix;
   if Array.length prog > prog_words then problem "program %d words > %d" (Array.length prog) prog_words;
+  (* the coder bank (Bhost version 10): the core compiler's (Core_barrel.bank) *)
+  let coder_ports = List.exists (fun p -> (Js_asic.Bchip.port_feat p).Js_asic.Tport.coder) (List.init Js_asic.Bchip.ports Fun.id) in
+  if bank <> [] && not coder_ports then problem "a coder bank of %d rows: package %s has no coder ports" (List.length bank) pkg.name;
+  if List.length bank > Js_asic.Tport.default.rows then problem "coder bank %d rows > %d" (List.length bank) Js_asic.Tport.default.rows;
   (* data: pages, tables, rings *)
   let next = ref 0 in
   let pages =
@@ -1238,15 +1242,15 @@ let build ?(caps = Barrel_caps.none) ?(asks = []) ~board (members : (Ir.instance
       boot = boot_pc;
       pinmux;
       chip_id = H.chip_id;
-      bank = [];
+      bank;
       gaps = !gaps;
     }
   in
   { image; problems = !problems; words = Array.length words; data_words = !next; slots_used = used; asks = !asks }
 
 (* a whole board: its program compiled (Barrel.compile_program) *)
-let of_program ?(caps = Barrel_caps.none) ~board (p : Ir.program) (insts : Barrel.inst list) =
-  build ~caps ~asks:(Barrel_caps.asks caps p) ~board (List.combine p.instances insts) ~copies:p.copies
+let of_program ?(caps = Barrel_caps.none) ?bank ~board (p : Ir.program) (insts : Barrel.inst list) =
+  build ~caps ~asks:(Barrel_caps.asks caps p) ?bank ~board (List.combine p.instances insts) ~copies:p.copies
 
 
 (* ---------------- jsc -emit ---------------- *)

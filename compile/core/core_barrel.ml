@@ -65,7 +65,12 @@ let compile ?min_period ?packed ?share ~board (ii : Ir.instance) (pr : Co.proces
                 roundtrip = Jscompile.Barrel.roundtrip_a pg.ops };
             prog = Some pg;
             slots;
-            why = (if r.ok then "" else r.why);
+            (* a miss names its pc's block (Core_lower.where) and the limit: the slots *)
+            why =
+              (if r.ok then ""
+               else
+                 let w = match Scanf.sscanf_opt r.why "pc %d:%n" (fun pc _ -> pc) with Some pc -> Printf.sprintf "%s (%s)" r.why (Core_lower.where pg.labels pc) | None -> r.why in
+                 Printf.sprintf "at %d slots (the most): %s" 8 w);
           })
 
 (* a program's instances: those [lookup] gives a core process for
