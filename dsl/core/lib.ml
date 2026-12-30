@@ -40,6 +40,18 @@ let ( <: ) a b = Op (Ltu, a, b)
 let bit x i = Ext (x, i, 1)
 let r x = R x
 
+(* ---- a param's range, checked at run time ----
+   [require r ~lo ~hi e]: the transaction ends with fail code [e] unless
+   lo <= r <= hi. The schedule check (core_time) learns r's bounds from
+   these two branches (CMP / BLTUI on the param's word) where a run-time
+   phase (a Rate's, a Clock_out's) or a deadline at a stamp plus r needs
+   one: the owner's decision A (W5d), in place of a trusted registry hint.
+   Put it first in each transaction that relies on it (a path's bounds
+   start empty at each entry and each ON handler). *)
+let require ?(lo = 0) ?(hi = 0xFFFF) r e =
+  (if lo > 0 then [ If (Op (Ltu, R r, K lo), [ End (Some e) ], []) ] else [])
+  @ if hi < 0xFFFF then [ If (Op (Geu, R r, K (hi + 1)), [ End (Some e) ], []) ] else []
+
 (* ---- conditions: condition-unit entries (cond.ml) ---- *)
 
 (* the LUT of f over (a, a', b, b'): bit {b' b a' a} *)

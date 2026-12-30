@@ -50,11 +50,18 @@ let controller () =
       in
       let write_frame = header 0b01 [ C (0b10, 2) ] @ send ~msb:true mdio [ F (wdata, 16) ] @ idle @ finish in
       let setup = [ Config (mdio, line) ] in
+      let step d = [ Set (t, R t +: K d); Wait ([], Some (At_t t, None)) ] in
       [ { tr_name = "read"; blocks = [ { name = "r:go"; body = setup @ read_frame () @ [ End None ] } ] };
         { tr_name = "write"; blocks = [ { name = "w:go"; body = setup @ write_frame @ [ End None ] } ] };
         (* read until (value & mask) = (want & mask), [tries] more times at
-           most, [interval] cycles apart (24 bits: 2^16-cycle steps of two
-           At_t waits, then the rest) *)
+           most, [interval] cycles apart (24 bits), timed from one stamp
+           at the frame's end (exact: T moves on by constants and the
+           low word's bounded parts): 2^16-cycle steps of four 2^14 waits
+           (At_t reaches a T 2^15 or more ahead at once: Window.at_t;
+           this was two of 2^15), then the low word in parts of 2^15 and
+           2^14 (its top bits, masked off as they are waited) and the
+           rest, at least Lib_async.lead (a rest under it is waited as
+           lead: the deadline's code must issue before it) *)
         { tr_name = "poll";
           blocks =
             [ (* the first PRE words before the count (the start latency) *)
@@ -65,12 +72,12 @@ let controller () =
                   read_frame ~pre:[] ()
                   @ [ If (Op (And, R value, R mask) ==: Op (And, R want, R mask), [ End None ], []);
                       If (R count ==: K 0, [ End (Some poll_timeout) ], []);
-                      Set (count, R count -: K 1); Set (hi, R interval1) ] };
+                      Set (count, R count -: K 1); Set (hi, R interval1); Stamp t ] };
               { name = "p:hold";
                 body =
-                  [ If
-                      ( R hi <>: K 0,
-                        [ Stamp t; Set (t, R t +: K 0x8000); Wait ([], Some (At_t t, None)); Set (t, R t +: K 0x8000); Wait ([], Some (At_t t, None));
-                          Set (hi, R hi -: K 1); Goto "p:hold" ],
-                        [] );
-                    Stamp t; Set (t, R t +: R interval); Wait ([], Some (At_t t, None)); Goto "p:read" ] } ] } ])
+                  [ If (R hi <>: K 0, List.concat (List.init 4 (fun _ -> step 0x4000)) @ [ Set (hi, R hi -: K 1); Goto "p:hold" ], []);
+                    Set (w, R interval);
+                    If (Op (Geu, R w, K 0x8000), step 0x4000 @ step 0x4000 @ [ Set (w, Op (And, R w, K 0x7FFF)) ], []);
+                    If (Op (Geu, R w, K 0x4000), step 0x4000 @ [ Set (w, Op (And, R w, K 0x3FFF)) ], []);
+                    If (Op (Ltu, R w, K Lib_async.lead), [ Set (t, R t +: K Lib_async.lead) ], [ Set (t, R t +: R w) ]);
+                    Wait ([], Some (At_t t, None)); Goto "p:read" ] } ] } ])

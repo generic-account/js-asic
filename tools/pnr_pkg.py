@@ -44,6 +44,13 @@ def config(pkg):
     if pkg != "B":
         c["CTS_CLK_BUFFERS"] = ["sg13cmos5l_buf_8", "sg13cmos5l_buf_4", "sg13cmos5l_buf_2"]
         c["GRT_RESIZER_HOLD_SLACK_MARGIN"] = 0.2
+    # R5 (C + coder bank, F8, until; synth 335k vs C's 322k): at density 40 it does not route (GRT M3 156
+    # before hold repair, 670 after 2244 hold buffers at margin 0.2; DRT plateau ~1000 M4 shorts). At density
+    # 48 GRT is 0 and DRT 0 at every margin (gds.md, sweep r5-pnr1); margin 0.1 adds 113 post-GRT hold buffers
+    # instead of 1953 (std 390k vs 420k) and leaves fast-corner hold at -0.034 ns (6 endpoints) vs -0.027 (4).
+    if pkg == "R5":
+        c["PL_TARGET_DENSITY_PCT"] = 48
+        c["GRT_RESIZER_HOLD_SLACK_MARGIN"] = 0.1
     return c
 
 

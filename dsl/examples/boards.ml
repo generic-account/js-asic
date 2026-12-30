@@ -8,11 +8,13 @@ let%program spi_pair =
     [ Spi.(place spi_target [ sck => ui 0; mosi => ui 1; cs_n => ui 2; miso => uio 0 ]);
       Spi.(place spi_target [ sck => ui 0; mosi => ui 1; cs_n => ui 3; miso => uio 0 ]) ]
 
-(* Two I2C devices on one bus: open drain, so they share it as the wire does. *)
+(* Two I2C devices on one bus: open drain, each on pins of its own (a
+   chip pin has one driver), the pins tied on the board (uio 0 to uio 2,
+   uio 1 to uio 3: the wired AND outside the chip). *)
 let%program i2c_pair =
   chip
     [ I2c.(place i2c_node [ sda => uio 0; scl => uio 1 ]);
-      I2c.(place i2c_node [ sda => uio 0; scl => uio 1 ]) ]
+      I2c.(place i2c_node [ sda => uio 2; scl => uio 3 ]) ]
 
 (* A UART man-in-the-middle: the line from device A (ui 0) passes through
    to device B (uo 0), the host sees every byte, and a glitch can force it low. *)

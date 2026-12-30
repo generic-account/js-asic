@@ -63,7 +63,9 @@
 
    Wait blocks until one of its events holds; a deadline ends it on the
    timeout path: [Within d] is the window [now + d, +inf), [At_t r] the
-   exact cycle in r (mod 2^16). On arms preemption (at most the package's
+   exact cycle in r (mod 2^16) within [now, now + 2^15) (Window.at_t:
+   the RTL's signed compare; a T past or further ahead is reached at
+   once). On arms preemption (at most the package's
    [on_entries]; [On []] disarms): when an armed event happens (or already holds
    as it is armed: it acts at once, before the next statement; fuzz.md
    F4), the entry disarms (a level fires once), the running statement is cut off in that cycle (items already
@@ -274,6 +276,19 @@ module Window = struct
   let abort_slack = Chip_pkg.Pkg.port_pipe + 1
   let abort ~now = (now, now + abort_slack)
 
+  (* an exact deadline [At_t r] armed at [now]: T is reached in the
+     first cycle from now where the ISA's compare holds
+     (Bisa_sem.t_reached: time - T as a signed 16-bit difference >= 0;
+     the one definition, imported over Ibits): at now + d, d = (r - now)
+     mod 2^16, when d <= 2^15, else at once (a T already past). [at_t_ok]
+     says whether r is in [now, now + 2^15) (Core_interp flags one
+     outside, the schedule check refuses a T that can be: at_t_span) *)
+  let at_t_span = 0x8000
+  module Tr = Js_asic.Bisa_sem.Make (Ibits)
+  let reached ~time r = Ibits.to_bool (Tr.t_reached ~time:(Ibits.of_int ~width:16 time) ~t:(Ibits.of_int ~width:16 r))
+  let at_t_ok ~now r = (r - now) land 0xFFFF < at_t_span
+  let at_t ~now r = if reached ~time:now r then now else now + ((r - now) land 0xFFFF)
+
   (* a deadline [Within d] *)
   let within ~now d = (now + d, max_int)
   let inside (lo, hi) t = lo <= t && t <= hi
@@ -339,4 +354,51 @@ module Host = struct
 
   let name base k = if k = 0 then base else Printf.sprintf "%s#%d" base k
   let words width = (width + 15) / 16
+end
+
+(* ==== Wiring: one driver a pin (the one definition) ====
+   A chip pin is one port (bchip: no pin_share), so at most one instance
+   of a program may drive it: two instances placing a pin with a driving
+   direction (Out, Od, Io) are refused, whatever their programs do (W7e's
+   push_pull). Several may read it (In). A bus of two nodes is two pins
+   tied on the board (a wired-AND outside the chip). [placed] is each
+   instance's name, its process and where it places a pin (a chip pin's
+   key); the first pin two of them drive, and those instances. *)
+module Wiring = struct
+  let drives = function `In -> false | `Out | `Od | `Io -> true
+
+  (* the first chip pin (key) that two instances' [uses] name, and those instances *)
+  let shared uses (placed : (string * process * (pin -> 'k option)) list) =
+    let tbl = Hashtbl.create 16 in
+    List.iter
+      (fun (name, pr, at) ->
+        List.iter
+          (fun p -> match at p with Some k -> (match Hashtbl.find_opt tbl k with Some l when List.mem name l -> () | l -> Hashtbl.replace tbl k (name :: Option.value ~default:[] l)) | None -> ())
+          (uses pr))
+      placed;
+    Hashtbl.fold (fun k names acc -> match (acc, names) with None, _ :: _ :: _ -> Some (k, List.rev names) | _ -> acc) tbl None
+
+  let shared_drive placed = shared (fun pr -> List.filter_map (fun (p, dir) -> if drives dir then Some p else None) pr.pins) placed
+
+  (* One port user a pin (W5d, from dali): a chip pin is one port, so at
+     most one instance may use it as a port (Config, Put, Get, Abort of
+     the port; a Clock_out's clock pin; a coder's lanes). Two such users
+     would share its items, results and aborts on the chip (dali's
+     controller and monitor on dali_rx). Readers through condition
+     entries ([Spin]), a coder's [read_from] and [Pin] are not port users:
+     several may read a pin. *)
+  let port_pins pr =
+    let acc = ref [] in
+    let add p = if not (List.memq p !acc) && not (List.exists (fun q -> q.p_id = p.p_id) !acc) then acc := p :: !acc in
+    let coder (c : coder) = List.iter add c.lanes; match c.timing with Clock_out { clock; _ } -> add clock | _ -> () in
+    let rec stmt = function
+      | Config (p, c) -> add p; coder c
+      | Put (p, _, _) | Get (p, _, _) | Abort (`Port p) -> add p
+      | If (_, a, b) -> List.iter stmt a; List.iter stmt b
+      | _ -> ()
+    in
+    List.iter (fun t -> List.iter (fun b -> List.iter stmt b.body) t.blocks) pr.transactions;
+    List.rev !acc
+
+  let shared_port placed = shared port_pins placed
 end

@@ -46,7 +46,7 @@ let bank (prs : (Ir.instance * Co.process) list) =
   Core_lower.bank (List.concat_map (fun ((ii : Ir.instance), pr) -> List.map (fun (p, c) -> (ii.i_name ^ "." ^ p, c)) (Core_lower.codes pr)) prs)
 
 let compile ?min_period ?packed ?share ~board (ii : Ir.instance) (pr : Co.process) =
-  let base = { Jscompile.Barrel.board; name = ii.i_name; process = ii.process.p_name; lowered = None; error = None; a_words = 0; slots_a = None; alone_a = None; hot_a = None; roundtrip = [] } in
+  let base = { Jscompile.Barrel.board; name = ii.i_name; process = ii.process.p_name; lowered = None; error = None; a_words = 0; slots_a = None; alone_a = None; hot_a = None; roundtrip = []; unchecked = None } in
   match missing ii pr with
   | _ :: _ as l -> { inst = { base with error = Some ("core: host names missing: " ^ String.concat ", " l) }; prog = None; slots = None; why = "" }
   | [] -> (
@@ -54,24 +54,32 @@ let compile ?min_period ?packed ?share ~board (ii : Ir.instance) (pr : Co.proces
       | exception Core_lower.Unsupported m -> { inst = { base with error = Some ("core: " ^ m) }; prog = None; slots = None; why = "" }
       | pg ->
           let slots, r = Core_time.slots pg in
+          let most = if Jscompile.Barrel_image.max_slots >= 8 then 8 else 4 in
           let n = Array.length pg.ops in
+          (* a miss names its pc's block (Core_lower.where) and the limit: the slots *)
+          let why =
+            if r.ok then ""
+            else
+              let w = match Scanf.sscanf_opt r.why "pc %d:%n" (fun pc _ -> pc) with Some pc -> Printf.sprintf "%s (%s)" r.why (Core_lower.where pg.labels pc) | None -> r.why in
+              Printf.sprintf "at %d slots (the most): %s" 8 w
+          in
           {
             inst =
               { base with
                 lowered = Some pg.result;
                 a_words = n;
                 slots_a = slots;
-                (* past 8 at the check: the image runs it at 8, late (a gap) *)
-                alone_a = (match slots with None -> Some 8 | s -> s);
+                (* past the most at the check: the image runs it at the
+                   package's most evenly spaced count (8; 4 on a 1P
+                   package, which keeps an entry empty), UNCHECKED: the
+                   image's gaps say so with the reason, corec and e2e
+                   print it, its certificate has slots none *)
+                alone_a = (match slots with None -> Some most | s -> s);
+                unchecked = (match slots with None -> Some why | Some _ -> None);
                 roundtrip = Jscompile.Barrel.roundtrip_a pg.ops };
             prog = Some pg;
             slots;
-            (* a miss names its pc's block (Core_lower.where) and the limit: the slots *)
-            why =
-              (if r.ok then ""
-               else
-                 let w = match Scanf.sscanf_opt r.why "pc %d:%n" (fun pc _ -> pc) with Some pc -> Printf.sprintf "%s (%s)" r.why (Core_lower.where pg.labels pc) | None -> r.why in
-                 Printf.sprintf "at %d slots (the most): %s" 8 w);
+            why;
           })
 
 (* a program's instances: those [lookup] gives a core process for
@@ -83,7 +91,16 @@ let compile_program ~lookup ~board (ir : Ir.program) (old : Jscompile.Barrel.ins
   let cores = List.map (fun ii -> (ii, lookup ii)) ir.instances in
   let prs = List.filter_map (fun (ii, x) -> Option.map (fun (pr, _) -> (ii, pr)) x) cores in
   let words, rows, packed, err =
-    match bank prs with Ok (w, n, f) -> (w, n, Some f, None) | Error m -> ([], 0, None, Some m)
+    match bank prs with Ok (w, n, f) -> (w, n, Some f, None) | Error m -> ([], 0, None, Some ("bank: " ^ m))
+  in
+  (* one driver a pin, one port user a pin (Co.Wiring): the image is refused *)
+  let placed = List.map (fun ((ii : Ir.instance), pr) -> (ii.i_name, pr, fun (p : Co.pin) -> List.find_map (fun ((q : Ir.pin), ph) -> if q.pin_name = p.p_name then Some ph else None) ii.pins)) prs in
+  let phn = function Ir.Ui i -> Printf.sprintf "ui%d" i | Uo i -> Printf.sprintf "uo%d" i | Uio i -> Printf.sprintf "uio%d" i in
+  let err =
+    match (Co.Wiring.shared_drive placed, Co.Wiring.shared_port placed) with
+    | Some (ph, names), _ -> Some (Printf.sprintf "pin %s driven by %s (one driver a pin: tie two pins on the board)" (phn ph) (String.concat " and " names))
+    | None, Some (ph, names) -> Some (Printf.sprintf "pin %s a port of %s (one port user a pin: a chip pin is one port; tie two pins on the board)" (phn ph) (String.concat " and " names))
+    | None, None -> err
   in
   let insts =
     List.map2
@@ -92,7 +109,7 @@ let compile_program ~lookup ~board (ir : Ir.program) (old : Jscompile.Barrel.ins
         | None -> (bi, None)
         | Some (pr, min_period) -> (
             match err with
-            | Some m -> ({ bi with error = Some ("core: bank: " ^ m); lowered = None }, None)
+            | Some m -> ({ bi with error = Some ("core: " ^ m); lowered = None }, None)
             | None ->
                 let c = compile ~min_period ?packed ~board ii pr in
                 (c.inst, Some c)))

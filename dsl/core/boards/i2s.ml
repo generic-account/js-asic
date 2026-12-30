@@ -6,7 +6,9 @@
    params slots tdm padded (half_period), FIFOs rx_samples (28 bits: 2
    words), tx_samples (24 bits: 2 words), tx_lost, pins sck ws sd_in /
    sd_out / sck_out ws_out, transactions receive_audio / send_audio /
-   make_clocks.
+   make_clocks; audio_clocks' fail code Bad_param 0 (W5d: half_period
+   under 16, the shortest SCK phase the schedule check is given,
+   Lib.require).
 
    A slot is two words: the sample's top 16 bits, then its low 8 (and
    the 8 zeros of a 32-bit slot: n = 8 + 8 padded, a run-time length),
@@ -95,7 +97,7 @@ let clocks () =
       [ { tr_name = "make_clocks";
           blocks =
             [ { name = "init";
-                body = [ Config (ws, line); Set (k, K 0); Set (last, R slots -: K 1); If (R tdm, [], [ Put (ws, Seg { level = `High; len = K 1 }, None) ]) ] };
+                body = require half ~lo:16 0 @ [ Config (ws, line); Set (k, K 0); Set (last, R slots -: K 1); If (R tdm, [], [ Put (ws, Seg { level = `High; len = K 1 }, None) ]) ] };
               (* WS over slot k from its first bit: I2S low in slot 0, high
                  in slot 1; TDM high in slot 0's first bit only *)
               { name = "Slot";

@@ -3,7 +3,9 @@
    240 cycles a bit; a slot is a character of 11 bits (start 0, 8 data
    LSB first, 2 stop bits). Host names as the old file's: transmitter:
    params break_extra mab_extra, FIFOs tx_lengths tx_slots, pins dmx_tx
-   dmx_de, transaction transmit (fail Bad_length 0); receiver: params
+   dmx_de, transaction transmit (fail Bad_length 0, Bad_param 1: W5d,
+   break_extra or mab_extra past 27000, so the BREAK's and the MAB's
+   deadlines stay within Window.at_t's 2^15: Lib.require); receiver: params
    first_slot footprint start_code, FIFOs rx_slots rx_status, pin dmx_rx,
    transaction receive_packets (status codes Packet 0, Framing_error 1,
    Short_mab 2, No_data 3, Other_code 4, in bits 15..12).
@@ -38,6 +40,8 @@ let transmitter () =
       let gap_ok = stable_long (Sflag since_break) 72_240 (* 1204 us *) in
       let c = code "init" in
       emit c
+        (require break_extra ~hi:27000 1 @ require mab_extra ~hi:27000 1);
+      emit c
         [ Config (tx, coder ~idle:High (rate (K (bit / 2)) (K (bit / 2))));
           Config (de, coder ~idle:Low (rate (K 1) (K 1)));
           Put (de, Seg { level = `High; len = K 0 }, None);
@@ -51,7 +55,7 @@ let transmitter () =
           Wait ([ (Level gap_ok, None) ], None);
           (* the BREAK from t, exactly: low until the MAB, high until the START code *)
           Stamp t;
-          Set (t, Op (Add, R t, K 16));
+          Set (t, Op (Add, R t, K at_margin));
           Put (tx, Seg { level = `Low; len = K 0 }, Some t);
           (* since_break restarts (low a cycle) *)
           Set (since_break, K 0);

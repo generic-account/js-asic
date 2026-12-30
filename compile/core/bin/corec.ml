@@ -26,7 +26,7 @@ let () =
                   Printf.printf "%-12s %-16s core stmts %4d words %4d slots %-3s | today words %4d slots %-3s%s%s\n" name ii.i_name (Jscore_compile.Core_lower.count_stmts pr)
                     c.inst.a_words (sl c.slots) bi.a_words (sl bi.slots_a)
                     (match c.inst.error with Some m -> "  ERROR " ^ m | None -> "")
-                    (if c.why = "" then "" else "  (check " ^ c.why ^ ")");
+                    (match c.inst.unchecked with Some w -> "  UNCHECKED (the image runs it at " ^ sl c.inst.alone_a ^ " slots; check " ^ w ^ ")" | None -> if c.why = "" then "" else "  (check " ^ c.why ^ ")");
                   (match (cert, c.prog) with
                   | Some dir, Some pg -> ignore (Jscore_compile.Core_cert.write ~dir ~board:name ~instance:ii.i_name ~process:ii.process.p_name ?slots:c.slots pg)
                   | _ -> ());
