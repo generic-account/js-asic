@@ -29,14 +29,16 @@ open Lib
 
 let cell_a = 1041 and cell_b = 1042
 let bit = 3 * (cell_a + cell_b) (* 6249 *)
-let line = coder ~od:true ~code:Linecoder.knx (rate (K cell_a) (K cell_b))
+let line ?start_on () = coder ~od:true ?start_on ~code:Linecoder.knx (rate (K cell_a) (K cell_b))
+let rx_line = line ~start_on:Fall () and tx_line = line ()
 let charw v = fst (Lib_async.char_word ~parity:`Even v)
 let fill = Seg { level = `Released; len = K (2 * bit) }
 let k16 n = K (n land 0xFFFF)
 
-(* the ACK's start from the stamp of the check octet's result (its start
-   + 11 bits, the thread's lag after it; tuned on the bench) *)
-let ack_after = (26 * 6250) - (11 * bit) - 30
+(* the ACK's start from the stamp of the check octet's result (deposited
+   at its last bit's read: its start + 10 bits + a cell's read; the
+   thread's lag after it, tuned on the bench) *)
+let ack_after = (26 * 6250) - (10 * bit) - cell_a - 30
 let span = 30_000
 let margin = 200
 (* the first point nearer: a Stamp's own window puts it a little ahead of now *)
@@ -83,9 +85,9 @@ let knx_device () =
         @ [ Set (t, Op (Add, R t, K margin)); Put (bus, tx_word ~last:true (charw (R ab)) 11, Some t); Wait ([ (Taken bus, None) ], None); delay (11 * bit) ]
       in
       let blocks =
-        [ { name = "init"; body = [ Config (bus, line); Set (pending, K 0); Set (long, K 0) ] };
+        [ { name = "init"; body = [ Config (bus, rx_line); Set (pending, K 0); Set (long, K 0) ] };
           (* ---------------- receiving ---------------- *)
-          { name = "Listen"; body = rx_reset @ [ Abort (`Port bus); rx ] };
+          { name = "Listen"; body = rx_reset @ [ Abort (`Port bus); Config (bus, rx_line); rx ] };
           { name = "L_wait";
             body =
               [ If (R pending,
@@ -110,7 +112,7 @@ let knx_device () =
                   Goto "Rx_wait" ] };
           { name = "Groups";
             body = [ If (Op (Ltu, R gi, R n_groups), [ If (Op (Eq, Idx (groups, R gi), R dst), [ Set (hit, K 1) ], []); Set (gi, Op (Add, R gi, K 1)); Goto "Groups" ], [ Goto "Rx_wait" ]) ] };
-          { name = "Rx_end"; body = [ Abort (`Port bus) ] };
+          { name = "Rx_end"; body = [ Abort (`Port bus); Config (bus, tx_line) ] };
           { name = "Answer";
             body =
               [ If (R daf, [ Set (for_us, R hit) ], [ Set (for_us, Op (Eq, R dst, R my_ia)) ]);
@@ -120,7 +122,7 @@ let knx_device () =
               @ send_ack @ [ Goto "Listen" ] };
           { name = "Broken"; body = [ Push (rx_status, K 1); Goto "Listen" ] };
           (* ---------------- sending ---------------- *)
-          { name = "Tx"; body = [ Abort (`Port bus); Set (long, K 0); Set (k, K 0); Set (xr, K 0xFF) ] };
+          { name = "Tx"; body = [ Abort (`Port bus); Config (bus, tx_line); Set (long, K 0); Set (k, K 0); Set (xr, K 0xFF) ] };
           { name = "Tx_char";
             body =
               [ If (Op (Eq, R k, R len), [ Set (byte, R xr) ], [ Set (byte, Idx (frame, R k)); If (Op (Eq, R k, K 0), [ Set (byte, ctrl_of (R byte)) ], []) ]);
@@ -135,7 +137,7 @@ let knx_device () =
                 If (Op (Ltu, R len, R k), [], [ Goto "Tx_char" ]) ] };
           { name = "Ack";
             body =
-              [ Abort (`Port bus); rx; Wait ([ (Result bus, None) ], Some (Within (28 * bit), Some "No_ack")); Get (bus, w, 11); Set (byte, data);
+              [ Abort (`Port bus); Config (bus, rx_line); rx; Wait ([ (Result bus, None) ], Some (Within (28 * bit), Some "No_ack")); Get (bus, w, 11); Set (byte, data);
                 If (char_ok,
                     [ If (Op (Eq, R byte, K 0xCC), [ Push (tx_status, K 0); Goto "Done" ], []);
                       If (Op (Eq, R byte, K 0xC0), [ Set (last, K 2); Set (long, K 1); Goto "Retry" ], []);
@@ -149,7 +151,7 @@ let knx_device () =
           (* lost arbitration in octet k: the word went on as a read (the
              winner's octet); octets 0 .. k - 1 were ours: all parsed while
              the next octet's word runs *)
-          { name = "Lost"; body = [ Abort (`Port bus); rx; Set (lostb, data); Set (lost_ok, char_ok); Set (rp, R k) ] @ rx_reset @ [ Set (j, K 0) ] };
+          { name = "Lost"; body = [ Abort (`Port bus); Config (bus, rx_line); rx; Set (lostb, data); Set (lost_ok, char_ok); Set (rp, R k) ] @ rx_reset @ [ Set (j, K 0) ] };
           { name = "Replay";
             body =
               [ If (Op (Eq, R j, R rp), [ Set (byte, R lostb) ] @ octet (R lost_ok) @ [ Goto "Rx_wait" ], []);

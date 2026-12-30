@@ -1,5 +1,6 @@
-(* Commodore IEC: chip 0 = controller + device 8 on the same pins (wired
-   AND), chip 1 = device 9 on the same bus. LISTEN 8 / SECOND 15 / "IN" +
+(* Commodore IEC: chip 0 = the controller, chip 1 = device 8, chip 2 =
+   device 9, on one bus (wired AND; heldout-5: was controller + device 8
+   on chip 0's pins, which the core refuses: one driver a chip pin). LISTEN 8 / SECOND 15 / "IN" +
    EOI "X" / UNLISTEN, then TALK 8 / SECOND 15 / turnaround / read "OK" +
    EOI "!" / UNTALK. Device 9 must acknowledge ATN and stay out. Then a
    controller alone: Not_present. *)
@@ -14,15 +15,15 @@ let level_at edges t = List.fold_left (fun v (c, l) -> if c <= t then l else v) 
 
 let run () =
   let bn =
-    bench [ Proto.ir Cbm_iec.iec_loop_board; Proto.ir Cbm_iec.iec_device_board ]
-      [ ("atn", [ (0, uio 0); (1, uio 0) ]); ("clk", [ (0, uio 1); (1, uio 1) ]); ("data", [ (0, uio 2); (1, uio 2) ]) ]
+    bench [ Proto.ir Cbm_iec.iec_controller_board; Proto.ir Cbm_iec.iec_device_board; Proto.ir Cbm_iec.iec_device_board ]
+      [ ("atn", [ (0, uio 0); (1, uio 0); (2, uio 0) ]); ("clk", [ (0, uio 1); (1, uio 1); (2, uio 1) ]); ("data", [ (0, uio 2); (1, uio 2); (2, uio 2) ]) ]
   in
-  let c = chip bn 0 and d9 = chip bn 1 in
-  I.write c "device" "dev" (bits 5 8);
+  let c = chip bn 0 and d8 = chip bn 1 and d9 = chip bn 2 in
+  I.write d8 "device" "dev" (bits 5 8);
   I.write d9 "device" "dev" (bits 5 9);
-  I.start c "device" "serve";
+  I.start d8 "device" "serve";
   I.start d9 "device" "serve";
-  List.iter (fun v -> ignore (I.push c "device" "to_send" (bits 9 v))) [ 0x4F; 0x4B; 0x121 ];
+  List.iter (fun v -> ignore (I.push d8 "device" "to_send" (bits 9 v))) [ 0x4F; 0x4B; 0x121 ];
   let atn b = b and data b = 0x100 lor b and eoi b = 0x200 lor b in
   let toks = [ atn 0x28; atn 0x6F; data 0x49; data 0x4E; eoi 0x58; atn 0x3F; atn 0x48; atn 0x6F; 0x300; atn 0x5F; 0x301 ] in
   List.iter (fun v -> ignore (I.push c "controller" "tokens" (bits 10 v))) toks;
@@ -32,8 +33,8 @@ let run () =
   run_until ~limit:4_000_000 bn (fun () -> I.status c "controller" <> I.Busy);
   Printf.printf "  session: %s at cycle %d (%.1f ms)\n" (show_status (I.status c "controller")) bn.now (float bn.now /. 60000.);
   check "session done" (I.status c "controller" = I.Done);
-  check_eq "device 8 data (EOI @ byte)" show_hexes [ 0x49; 0x4E; 0x158 ] (drain c "device" "data_in");
-  check_eq "device 8 commands" show_hexes [ 0x28; 0x6F; 0x48; 0x6F ] (drain c "device" "commands");
+  check_eq "device 8 data (EOI @ byte)" show_hexes [ 0x49; 0x4E; 0x158 ] (drain d8 "device" "data_in");
+  check_eq "device 8 commands" show_hexes [ 0x28; 0x6F; 0x48; 0x6F ] (drain d8 "device" "commands");
   check_eq "controller received" show_hexes [ 0x4F; 0x4B; 0x121 ] (drain c "controller" "received");
   check_eq "device 9 commands" show_hexes [] (drain d9 "device" "commands");
   check_eq "device 9 data" show_hexes [] (drain d9 "device" "data_in");
