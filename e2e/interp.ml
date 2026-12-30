@@ -63,10 +63,7 @@ module Cref = struct
 
   (* the core boards' registry (by the old process name), where the
      instance's host names match *)
-  let lookup (ii : Ir.instance) =
-    match Jscore_boards.Registry.find ii.process.p_name with
-    | Some r -> let p = r.make () in if Jscore_compile.Core_barrel.matches ii p then Some p else None
-    | None -> None
+  let lookup (ii : Ir.instance) = Option.map fst (Jscore_boards.Registry.lookup ii)
 
   let create prog =
     if Sys.getenv_opt "E2E_REF" <> Some "old" && C.covers ~lookup prog then Core (C.create ~lookup prog) else Old (R.create prog)
@@ -156,11 +153,7 @@ let image (prog : Ir.program) =
           let insts, bank =
             if Sys.getenv_opt "E2E_CORE" = None then (insts, [])
             else
-              let lookup (ii : Ir.instance) =
-                match Jscore_boards.Registry.find ii.process.p_name with
-                | Some r -> let p = r.make () in if Jscore_compile.Core_barrel.matches ii p then Some (p, r.min_period) else None (* else another process of that name *)
-                | None -> None
-              in
+              let lookup (ii : Ir.instance) = Option.map (fun (p, (r : Jscore_boards.Registry.entry)) -> (p, r.min_period)) (Jscore_boards.Registry.lookup ii) in
               (* one coder bank for the image (r5-coded: package R5) *)
               let l, bank, rows = Jscore_compile.Core_barrel.compile_program ~lookup ~board:prog.prog_name prog insts in
               List.iter2
@@ -315,8 +308,10 @@ let create ?jitter (prog : Ir.program) =
       try
         let r = Rtl.create img in
         r.on_cycle <- on_cycle t;
-        (* the cycle-0 rule (Rtl.go) is the core's: its first Put is at cycle 0 *)
-        r.first_item_zero <- (match t.c with Cref.Core _ -> true | Cref.Old _ -> false);
+        (* the cycle-0 rule (Rtl.go) is the core's: its first Put is at
+           cycle 0; a core reference beside today's image (no E2E_CORE)
+           keeps the ready cycle *)
+        r.first_item_zero <- (match t.c with Cref.Core _ -> Sys.getenv_opt "E2E_CORE" <> None | Cref.Old _ -> false);
         r.on_host <- on_host t r;
         t.rtl <- Some r
       with e -> t.note <- "RTL not built: " ^ Printexc.to_string e)
