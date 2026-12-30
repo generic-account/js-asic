@@ -292,6 +292,20 @@ Other measurements:
 - Area: R5 (C + coder on 6 ports, manch / code off) **353.2k** vs C
   331.7k (+21.4k: ports +3.25-3.37k each, bank + glue 1.5k); path 9.90
   ns (bank latch to port), ports 6.6 ns.
+- W3 (tport 5, Bisa 7, Bhost 12; the chip is R5): the tport proofs PASS
+  with the coder on (default props, R5's tport / lead / uio / uo), the
+  bank a free input held constant, the coder's state and its "all bits
+  taken" (dn) tied to the ghost's (Linecoder.Step in both). Port_spec vs
+  RTL: random streams at default / hs / coder / lanes and at the props'
+  features (until 1 config in 3, Follow segments, es + rsy). e2e at R5
+  (core image; old and core refs): no PASS -> FAIL vs W2 (spi_pair FAIL
+  -> PASS, mskip SKIP -> PASS, i2c_pair FAIL -> SKIP at 8 slot entries;
+  the manch boards were SKIP at R5 before). Area (hw/pkg_area.sh R5):
+  **345.2k** vs 336.8k at the base (+8.4k: F8's result register and the
+  until n on every port, until / Follow; manch, the code table,
+  stuff / psel / hs1, car / vend out); path 9.21 ns (9.41). Open: Follow
+  is refused by the compiler until the image places an entry on net 3; a
+  repeating coded TX word does not rotate after all its bits are taken.
 - i2c's controller by the F11 decision (SCL on its own port, SDA `Clock_in`
   on SCL's net with the hold, a stretching target as a Wait on SCL, our
   falls and START At-timed from SCL's rise): PASS at C and default with

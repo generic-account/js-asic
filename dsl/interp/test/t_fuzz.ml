@@ -293,6 +293,7 @@ let tt_spi () =
         ("utx", [ (1, uo 0) ]); ("urx", [ (1, ui 0) ]) ]
   in
   drive bn "urx" (fun _ -> Some { I.value = true; enable = true });
+  twin bn 0 1;
   let ca = chip bn 0 and cb = chip bn 1 in
   let names = List.map (fun (i : Ir.instance) -> i.i_name) tt.instances in
   let tx = List.nth names 0 and rx = List.nth names 1 and spi = List.nth names 2 in

@@ -37,6 +37,11 @@ type t = E.t
 let pins = R.pins
 let index = R.index
 let resolve = R.resolve
+
+(* the RTL is in the bench: the bench's peers are its own (Protointerp's no-ops) *)
+let closed = R.closed
+let peer = R.peer
+let twin = R.twin
 let mode = "rtl"
 
 type host_op = { chip : int; at : int; op : string; inst : string; port : string; value : string }

@@ -182,12 +182,12 @@ let map_op f (o : B.op) : B.op =
 let needs_of (m, x) =
   let module T = Js_asic.Tport in
   List.filter_map (fun (bit, n) -> if m land (1 lsl bit) <> 0 then Some n else None)
-    [ (T.m_od, "od"); (T.m_manch, "manch"); (T.m_ck, "ck"); (T.m_es, "es"); (T.m_rsy, "rsy"); (T.m_hs, "hs"); (T.m_lanes, "lanes") ]
-  @ List.filter_map (fun (k, n) -> if List.mem k x then Some n else None) [ (T.x_rnet, "rnet"); (T.x_ck, "co"); (T.x_tick, "tick") ]
+    [ (T.m_od, "od"); (3 (* tport 4's Manchester mode, retired: no port has it *), "manch"); (T.m_ck, "ck"); (T.m_es, "es"); (T.m_rsy, "rsy"); (T.m_hs, "hs"); (T.m_lanes, "lanes") ]
+  @ List.filter_map (fun (k, n) -> if List.mem k x then Some n else None) [ (T.x_rnet, "rnet"); (T.x_ck, "co"); (T.x_tick, "tick"); (T.x_coder, "coder") ]
 
 let has (f : Js_asic.Tport.features) = function
-  | "od" -> f.od | "manch" -> f.manch | "ck" -> f.ck | "es" -> f.es | "rsy" -> f.rsy | "hs" -> f.hs | "lanes" -> f.lanes
-  | "rnet" -> f.rnet | "co" -> f.co | "tick" -> f.tick > 0 | _ -> true
+  | "od" -> f.od | "manch" -> false | "ck" -> f.ck | "es" -> f.es | "rsy" -> f.rsy | "hs" -> f.hs | "lanes" -> f.lanes
+  | "rnet" -> f.rnet | "co" -> f.co | "tick" -> f.tick > 0 | "coder" -> f.coder | _ -> true
 
 (* [uses]: pin -> the features its configuration uses. A matching of
    pins to ports (augmenting paths): pin 0 takes port 0 (the lead, whose
@@ -942,7 +942,13 @@ let build ?(caps = Barrel_caps.none) ?(asks = []) ?(bank = []) ~board (members :
           | Cin x -> Cin { x with k = e x.k }
           | Pcfg ({ reg = 0; b = I v; _ } as x) when v land pm_ck <> 0 -> Pcfg { x with b = I ((v land lnot 0xC0) lor (net ((v lsr 6) land 3) lsl 6)) }
           | Pcfg ({ reg = 3; sub; b = I v; _ } as x) when sub = x_rnet && v land 1 = 1 -> Pcfg { x with b = I ((v land lnot 6) lor (net ((v lsr 1) land 3) lsl 1)) }
-          | Pcfg { reg; sub; b = R _; _ } when (reg = 0 || (reg = 3 && sub = x_rnet)) && Array.length nets > 0 ->
+          | Pcfg ({ reg = 3; sub; b = I v; _ } as x) when sub = Js_asic.Tport.x_until && v land 1 = 1 -> Pcfg { x with b = I ((v land lnot 6) lor (net ((v lsr 1) land 3) lsl 1)) }
+          (* a net field past the immediate's subs (x_until: core_lower's
+             pcfgi, LDI r then PCFG r): its LDI renumbered as the immediate *)
+          | Pcfg ({ reg = 3; sub; b = R r; _ } as x) when sub = Js_asic.Tport.x_until && k > base && (match prog.(k - 1) with Ldi { rd; imm } -> rd = r && imm land 1 = 1 | _ -> false) ->
+              (match prog.(k - 1) with Ldi ({ imm; _ } as l) -> prog.(k - 1) <- Ldi { l with imm = (imm land lnot 6) lor (net ((imm lsr 1) land 3) lsl 1) } | _ -> ());
+              Pcfg x
+          | Pcfg { reg; sub; b = R _; _ } when (reg = 0 || (reg = 3 && (sub = x_rnet || sub = Js_asic.Tport.x_until))) && Array.length nets > 0 ->
               problem "%s: a register-form PCFG of a net field (the image cannot renumber its nets)" name;
               prog.(k)
           | o -> o)

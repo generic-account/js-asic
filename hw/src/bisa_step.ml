@@ -304,7 +304,7 @@ module Make (C : Comb.S) = struct
           item vdd
             { base with
               p_op = of_int ~width:2 Tport.op_item
-            ; p_f = uresize (pf @: sel_bottom (n -:. 1) 4) fw
+            ; p_f = uresize (pf @: sel_bottom (n -:. 1) 4) fw |: mux2 (abit B.F.a_raw) (fbit Tport.f_raw) (zero fw)
             ; p_wd = D.out_word ~msb ~n v
               (* the word is used only by a tx, keep or seg item (Bisa.effects) *)
             ; p_wd_care = bit pf 0 |: bit pf 1 |: bit pf 4
