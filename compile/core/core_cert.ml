@@ -34,7 +34,8 @@
                                            at its end, or on a Clock_out port
                                            with a stretch in Window.paused
        at <port>                           an item at the T the SETT before it
-                                           set: exactly there (5..4098 ahead)
+                                           set: exactly there (Window.at:
+                                           Pkg.at_min..at_max, 5..4098 ahead)
        within <d>                          a WAIT's deadline: Window.within ~now d
        exact                               a WAIT's deadline: the T of its SETT
        chain                               a long deadline's step (T moved on

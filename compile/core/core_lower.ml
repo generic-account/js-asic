@@ -2,7 +2,8 @@
    pattern per statement, no pattern recognition across statements. Based
    on the study's prototype (docs/studies/dsl-core-src/lower.ml). What is
    left is ordinary compiler work: expressions into ops with two temps
-   (r0, r1), the most used vars in r2..r7 (the rest, and every param and
+   (r0, r1; a deeper one spills a page word per depth: [pair]), the most
+   used vars in r2..r7 (the rest, and every param and
    result, in the data page), labels, and dropping a JMP to the next op.
 
    The output is what the image builder (compile/barrel_image.ml) takes
@@ -32,7 +33,9 @@
      a load-time Config (Core.Load) also gives the image's boot its idle
      bits, any other one ends with a DRV of its idle level (config, below).
    - Put p item t: [SETT t; AT p]; OUT (a Word, a Seg with a length) or
-     DRV (a Seg of length 0).
+     DRV (a Seg of length 0); a Seg past 4095 cycles: a chain of OUTs of
+     the level; a run-time length: its range (range) within 1..4095, a
+     BEQI to the DRV when it may be 0.
    - Get p r n: IN (msb aligned if the coder is MSB first).
    - Abort (Port p): PABORT p (+ PSTAT r0, p: the flags, if the program
      reads them); Abort (Cond c): PCFGI 24, CLR, the fired bit.
@@ -49,13 +52,14 @@ module Lay = Jscompile.Barrel_layout
 module C = Jscompile.Barrel_code
 
 (* the schedule check's view of a port's timing *)
-type pinfo = { p : int; p_top : int; (* cycles a bit at top speed *) sample : int; ours_clock : bool; pause : bool; free : bool (* the thread's own clock times it: no obligations *) }
+type pinfo = { p : int; p_top : int; (* cycles a bit at top speed *) sample : int; ours_clock : bool; pause : bool; stretch : int option (* a pause's bound (Window.paused); None: any *); free : bool (* the thread's own clock times it: no obligations *) }
 
 type meta =
   | Mnone
   | Mcfg of int * pinfo (* the first PCFG of a Config: the port's new timing *)
-  | Mword of { n : int; read : bool; rep : bool; last : bool }
+  | Mword of { n : int; nhi : int (* n's range: a run-time n *); read : bool; rep : bool; last : bool }
   | Mseg of int (* cycles; 0 = held until the next item (DRV) *)
+  | Msegr of int * int (* a run-time length's range (range, below), 1..4095 *)
   | Mwait_ext (* a WAIT / POP whose event comes from outside (a pin, a cond entry, a channel) *)
 
 type ins = I of B.op * meta | L of string | J of (int -> B.op) * string * meta (* a jump to a label *)
@@ -69,7 +73,7 @@ type place = {
   port : pin -> int; (* chip port (Bisa.port_of_pin) *)
   reg_id : string -> int option; (* the old process's IR reg id of a host-visible name *)
   chan_id : string -> int option; (* the old process's IR channel id *)
-  min_period : string -> int option; (* hint: a Clock_in clock pin's shortest period (the core does not say) *)
+  min_period : string -> int option; (* hint: a Clock_in clock pin's shortest period, or a run-time Rate pin's shortest bit (the core does not say) *)
 }
 
 type env = {
@@ -100,6 +104,9 @@ type env = {
   mutable at_load : bool; (* lowering an entry block's Load.prefix *)
   drv_free : (int, unit) Hashtbl.t; (* pins whose later Configs need no DRV (below) *)
   mutable driven : int list; (* pin ids the transaction being lowered puts driven items on *)
+  mutable spill_base : int; (* the page words of expression spills (pair) start here *)
+  mutable spill_d : int;
+  mutable spill_max : int;
 }
 
 let emit e ?(m = Mnone) o =
@@ -220,6 +227,30 @@ let cc_code = function B.Always -> 0 | Z -> 1 | NZ -> 2 | C -> 3 | NC -> 4 | N -
 let table_off e (t : table) = match Hashtbl.find_opt e.tables t.t_id with Some x -> x | None -> unsup "table %s not declared" t.t_name
 let k16 n = n land 0xFFFF
 
+(* the values an expression can take (lo, hi) within 0..0xFFFF, from its
+   constants and its registers' widths (Core.reg r_width): what bounds a
+   run-time length for the schedule check and the port's timer *)
+let rec range (x : expr) =
+  let full = (0, 0xFFFF) in
+  let ok (lo, hi) = if lo >= 0 && hi <= 0xFFFF && lo <= hi then (lo, hi) else full in
+  let pow2m1 v = let rec go m = if m >= v then m else go ((m lsl 1) lor 1) in go 0 in
+  match x with
+  | K n -> let n = k16 n in (n, n)
+  | R r -> (0, (1 lsl r.r_width) - 1)
+  | Ext (a, lsb, len) -> let lo, hi = range a in if hi lsr lsb < 1 lsl len then (lo lsr lsb, hi lsr lsb) else (0, (1 lsl len) - 1)
+  | Op (And, a, b) -> let _, ha = range a and _, hb = range b in (0, min ha hb)
+  | Op (Or, a, b) | Op (Xor, a, b) ->
+      let la, ha = range a and lb, hb = range b in
+      ((match x with Op (Or, _, _) -> max la lb | _ -> 0), pow2m1 (max ha hb))
+  | Op (Add, a, b) -> let la, ha = range a and lb, hb = range b in ok (la + lb, ha + hb)
+  | Op (Sub, a, b) -> let la, ha = range a and lb, hb = range b in ok (la - hb, ha - lb)
+  | Op (Shr, a, K n) -> let lo, hi = range a in (lo lsr n, hi lsr n)
+  | Op (Shl, a, K n) -> let lo, hi = range a in ok (lo lsl n, hi lsl n)
+  | Op ((Eq | Ne | Ltu | Geu), _, _) | Par _ | Pin _ | Ev _ -> (0, 1)
+  | Rev (_, n) -> (0, (1 lsl n) - 1)
+  | Idx ({ t_init = Some a; _ }, _) when Array.length a > 0 -> (Array.fold_left (fun m v -> min m (k16 v)) 0xFFFF a, Array.fold_left (fun m v -> max m (k16 v)) 0 a)
+  | _ -> full
+
 (* a register holding x's value: a var in a register as is, else x worked out into [tmp] *)
 let rec opnd e tmp (x : expr) =
   match x with
@@ -231,7 +262,6 @@ let rec opnd e tmp (x : expr) =
   | _ -> into e tmp x; tmp
 
 and into e d (x : expr) =
-  let other = if d = 0 then 1 else 0 in
   match x with
   | K n -> emit e (B.Ldi { rd = d; imm = k16 n })
   | R r -> (
@@ -260,16 +290,36 @@ and into e d (x : expr) =
   | Op (f, a, K n) ->
       let ra = opnd e d a in
       emit e (B.Alu { f = alu_of f; rd = d; ra; b = I (k16 n); aux = 0 })
-  | Op (f, a, b) when need e a >= need e b ->
-      let ra = opnd e d a in
-      if need e b > 1 then unsup "an expression needing more than 2 temps";
-      let rb = opnd e (if ra = d then other else d) b in
-      emit e (B.Alu { f = alu_of f; rd = d; ra; b = R rb; aux = 0 })
   | Op (f, a, b) ->
-      let rb = opnd e d b in
-      if need e a > 1 then unsup "an expression needing more than 2 temps";
-      let ra = opnd e (if rb = d then other else d) a in
+      let ra, rb = pair e d a b in
       emit e (B.Alu { f = alu_of f; rd = d; ra; b = R rb; aux = 0 })
+
+(* the registers holding a and b, worked out into d and the other temp
+   (Sethi-Ullman: the side needing more temps first). Both sides needing
+   two or more: the first is spilled to a page word of its own (one per
+   nesting depth, after the tables: [spill]) while the second takes both
+   temps, then loaded back into the other temp *)
+and pair e d a b =
+  let other = if d = 0 then 1 else 0 in
+  let na = need e a and nb = need e b in
+  let first, second, swap = if na >= nb then (a, b, false) else (b, a, true) in
+  let r1, r2 =
+    if min na nb <= 1 then
+      let r1 = opnd e d first in
+      (r1, opnd e (if r1 = d then other else d) second)
+    else (
+      let r1 = opnd e d first in
+      let w = e.spill_base + e.spill_d in
+      e.spill_d <- e.spill_d + 1;
+      e.spill_max <- max e.spill_max e.spill_d;
+      emit e (B.St { rd = r1; off = w });
+      let r2 = opnd e d second in
+      let back = if r2 = other then d else other in
+      emit e (B.Ld { rd = back; off = w });
+      e.spill_d <- e.spill_d - 1;
+      (back, r2))
+  in
+  if swap then (r2, r1) else (r1, r2)
 
 (* temps an expression needs (Sethi-Ullman; a var in a register: 0, one
    in the page: 1, its load) *)
@@ -284,9 +334,7 @@ and cmp e d a b =
   match b with
   | K n -> let ra = opnd e d a in emit e (B.Alu { f = CMP; rd = 0; ra; b = I (k16 n); aux = 0 })
   | _ ->
-      let other = if d = 0 then 1 else 0 in
-      let ra = opnd e d a in
-      let rb = opnd e (if ra = d then other else d) b in
+      let ra, rb = pair e d a b in
       emit e (B.Alu { f = CMP; rd = 0; ra; b = R rb; aux = 0 })
 
 (* x reads a var whose home is register k *)
@@ -339,7 +387,13 @@ let tinfo_of e k (pn : pin) (c : coder) =
   (* a coded line's bit: at least the code's fewest cells a bit (a cell is a + b) *)
   let cpb = if c.code = Linecoder.nrz then 1 else match Linecoder.cells_per_bit c.code with lo, _ -> max 1 lo | exception _ -> 1 in
   match c.timing with
-  | Rate { a; b } -> { p = k; p_top = cpb * (cv a + cv b); sample = cv a; ours_clock = false; pause = false; free = false }
+  | Rate { a = K a; b = K b } -> { p = k; p_top = cpb * (a + b); sample = a; ours_clock = false; pause = false; stretch = None; free = false }
+  | Rate { a; b } -> (
+      (* a run-time rate: the board's shortest bit for the pin (its
+         registry hint, as a Clock_in's min_period), else a and b of 8 *)
+      match e.pl.min_period pn.p_name with
+      | Some m -> { p = k; p_top = cpb * m; sample = (match a with K n -> n | _ -> m / 2); ours_clock = false; pause = false; stretch = None; free = false }
+      | None -> { p = k; p_top = cpb * (cv a + cv b); sample = cv a; ours_clock = false; pause = false; stretch = None; free = false })
   | Clock_in { clock; _ } ->
       let mp = match e.pl.min_period clock.p_name with Some m -> m | None -> 10 in
       ignore pn;
@@ -348,9 +402,11 @@ let tinfo_of e k (pn : pin) (c : coder) =
          later Puts, so an item cannot be late for them nor a result
          overrun: the schedule check keeps no timeline for this port *)
       let ours = List.mem clock.p_id e.driven in
-      { p = k; p_top = mp; sample = mp / 2; ours_clock = ours; pause = ours; free = ours }
-  | Clock_out { a; b; stretch; _ } -> { p = k; p_top = a + b; sample = a; ours_clock = true; pause = stretch <> None; free = false }
-  | Edges _ -> { p = k; p_top = 1; sample = 0; ours_clock = false; pause = false; free = false }
+      { p = k; p_top = mp; sample = mp / 2; ours_clock = ours; pause = ours; stretch = None; free = ours }
+  | Clock_out { a; b; stretch; _ } -> { p = k; p_top = cv a + cv b; sample = cv a; ours_clock = true; pause = true; stretch; free = false }
+  (* a stamp port has no items: its results are the pin's edges (outside
+     time), so the schedule check keeps no timeline for it *)
+  | Edges _ -> { p = k; p_top = 1; sample = 0; ours_clock = false; pause = false; stretch = None; free = true }
 
 let need_pin e k m x =
   let m0, x0 = Option.value ~default:(0, []) (List.assoc_opt k e.pneeds) in
@@ -392,7 +448,11 @@ let config e (pn : pin) (c : coder) =
   let k = port e pn in
   let is_load = e.at_load && List.assoc_opt pn.p_id e.load = Some c in
   Hashtbl.replace e.coders pn.p_id c;
-  if c.lanes <> [] then unsup "lanes";
+  (* lanes: tport's lead port (port 0, uio 0) with its lanes uio 1..3
+     (bchip: the lead's lane outputs drive them; their own ports idle) *)
+  if c.lanes <> [] && (k <> 0 || List.map (port e) c.lanes <> [ 1; 2; 3 ]) then
+    unsup "lanes on %s: the lead port's group (uio 0, lanes uio 1..3; here ports %d, %s)" pn.p_name k (String.concat " " (List.map (fun q -> string_of_int (port e q)) c.lanes));
+  if c.lanes <> [] && c.until <> None then unsup "lanes with until on %s: tport's lanes are not with until" pn.p_name;
   let cm, cx = code_regs e pn c in
   (* until (tport x9): the port's until net is the cond's entry *)
   let cx = match c.until with Some u -> (Tp.x_until, 1 lor ((net_entry e (cond_entry e u) land 3) lsl 1)) :: cx | None -> cx in
@@ -408,7 +468,7 @@ let config e (pn : pin) (c : coder) =
     | Rate _ | Clock_out _ -> 0
   in
   let mode =
-    idle lor bit Tp.m_od c.od lor cm lor tm lor bit Tp.m_es (c.start_on <> None) lor bit Tp.m_rsy (c.resync <> None) lor bit Tp.m_hs c.hunt
+    idle lor bit Tp.m_od c.od lor cm lor tm lor bit Tp.m_es (c.start_on <> None) lor bit Tp.m_rsy (c.resync <> None) lor bit Tp.m_hs c.hunt lor bit Tp.m_lanes (c.lanes <> [])
     lor (if c.start_on <> None || c.resync <> None then edges else 0)
   in
   let ext =
@@ -440,13 +500,14 @@ let config e (pn : pin) (c : coder) =
       (* an open-drain clock's high phase counts from the release, the
          semantics' from the clock read high: 3 cycles later (the pad and
          the synchroniser) *)
-      pcfgi 1 0 a; pcfgi 2 0 (if od_clock then b + 3 else b)
+      ab 1 a; ab 2 (if od_clock then (match b with K n -> K (n + 3) | b -> Op (Add, b, K 3)) else b)
   | Edges _ -> ());
   List.iter (fun (x, v) -> pcfgi 3 x v) ext;
   if not (is_load || Hashtbl.mem e.drv_free pn.p_id) then
     emit e ~m:(Mseg 0) (B.Drv { p = k; level = (match c.idle with Low -> 0 | High -> 1 | Released -> 2) })
 
 let coder_of e (pn : pin) = Hashtbl.find_opt e.coders pn.p_id
+let lanes_of e pn = match coder_of e pn with Some c -> c.lanes <> [] | None -> false
 let msb_of e pn = match coder_of e pn with Some c -> c.msb | None -> false
 
 let put e (pn : pin) (it : item) (at : reg option) =
@@ -487,22 +548,53 @@ let put e (pn : pin) (it : item) (at : reg option) =
       in
       let r = match v with K 0 when (not drive) && not hunting -> 0 | _ -> opnd e 0 v in
       let f = { B.no_flags with tx = drive; keep = read; last; rep; mon = check = `Mon; arb = check = `Arb; raw } in
-      let cnt, nb = match n with K n -> (B.N n, n) | x -> (B.Nr (opnd e 1 x), 1 (* the schedule check takes the shortest *)) in
-      emit e ~m:(Mword { n = nb; read; rep; last }) (B.Out { p = k; r; n = cnt; f; msb = msb_of e pn })
+      (* a lanes word counts cells (4 bits); OUT sends its register's low
+         n cells' bits, the lanes the top nibbles: TX lanes words have no
+         ISA form (an RX word sends nothing) *)
+      let n =
+        if not (lanes_of e pn) then n
+        else if drive then unsup "a lanes TX word on %s: OUT puts the register's low n bits, the lanes send the top nibbles" pn.p_name
+        else match n with K b when b mod 4 = 0 -> K (b / 4) | _ -> unsup "a lanes word on %s of %s bits (a multiple of 4, constant)" pn.p_name (match n with K b -> string_of_int b | _ -> "run-time")
+      in
+      (* a run-time n: the schedule check takes its range (1..16) *)
+      let cnt, nb, nhi = match n with K n -> (B.N n, n, n) | x -> let lo, hi = range x in (B.Nr (opnd e 1 x), max 1 lo, max 1 (min 16 hi)) in
+      emit e ~m:(Mword { n = nb; nhi; read; rep; last }) (B.Out { p = k; r; n = cnt; f; msb = msb_of e pn })
   | Seg { level = `Follow _; _ } -> unsup "Seg Follow: tport follows net 3 (the image does not place an entry there)"
-  | Seg { level; len = K 0 } ->
+  | Seg { level; len } -> (
       (* DRV 3: released, the level high (aux bit 0: barrel's seg_f), a coded line's Released (below) *)
       let rel_high = e.coder_pkg && match coder_of e pn with Some c -> not (is_nrz c.code) | None -> false in
-      emit e ~m:(Mseg 0) (B.Drv { p = k; level = (match level with `Low -> 0 | `High -> 1 | _ -> if rel_high then 3 else 2) })
-  | Seg { level; len } ->
-      let c = match len with K n -> n | _ -> 1 in
-      (match len with K n when n > 4095 -> unsup "Seg of %d cycles (the port's timer has 12 bits)" n | _ -> ());
-      let r = opnd e 0 len in
+      let drv () = emit e ~m:(Mseg 0) (B.Drv { p = k; level = (match level with `Low -> 0 | `High -> 1 | _ -> if rel_high then 3 else 2) }) in
       (* a coded line's Released is High (core.ml; Core_interp's rule too):
          the segment's level, undriven, so a word after it starts from it *)
-      let rel_high = e.coder_pkg && match coder_of e pn with Some c -> not (is_nrz c.code) | None -> false in
       let f = { B.no_flags with seg = true; keep = level = `High || (level = `Released && rel_high); tx = level <> `Released } in
-      emit e ~m:(Mseg c) (B.Out { p = k; r; n = N 1; f; msb = false })
+      (* the port's segment count is 12 bits (0 is 4096, Port_spec.phase) *)
+      let seg ~m r = emit e ~m (B.Out { p = k; r; n = N 1; f; msb = false }) in
+      match len with
+      | K 0 -> drv ()
+      | K c when c <= 4095 -> seg ~m:(Mseg c) (opnd e 0 len)
+      | K c ->
+          (* past the count: a chain of segments of the level, each at most
+             4095, as even as can be (the item after each is queued behind
+             it, so the line holds the level throughout: exact, the schedule
+             check holds every link to its queue time) *)
+          let n = (c + 4094) / 4095 in
+          List.iteri (fun j () -> let piece = (c / n) + if j < c mod n then 1 else 0 in seg ~m:(Mseg piece) (opnd e 0 (K piece))) (List.init n (fun _ -> ()))
+      | _ ->
+          (* a run-time length: exact for 1..4095 (its range, from its
+             registers' widths and constants); 0 is the held segment (DRV),
+             as the semantics has it *)
+          let lo, hi = range len in
+          if hi > 4095 then unsup "a run-time Seg length of range %d..%d: past 4095 cycles (the port's 12-bit count; bound it by its register's width, an Ext or an And)" lo hi;
+          let r = opnd e 0 len in
+          if lo > 0 then seg ~m:(Msegr (lo, hi)) r
+          else (
+            let lz = gensym e "seg0" and lend = gensym e "segd" in
+            jump e (fun t -> B.Bi { kind = Beq; ra = r; imm = 0; target = t }) lz;
+            seg ~m:(Msegr (1, hi)) r;
+            jump e (fun t -> B.Jmp { target = t }) lend;
+            label e lz;
+            drv ();
+            label e lend))
 
 (* ---- events ---- *)
 
@@ -639,6 +731,13 @@ let rec stmt e (s : stmt) =
   | Goto l -> jump e (fun t -> B.Jmp { target = t }) l
   | Config (p, c) -> config e p c
   | Put (p, it, at) -> put e p it at
+  | Get (p, r, n) when lanes_of e p ->
+      (* a lanes result: raw (the nibbles shift into the low bits), its low n bits *)
+      let k = port e p in
+      let d = match home e r with `R d -> d | `M _ -> 0 in
+      emit e (B.In { r = d; p = k; n = N (max 1 (n / 4)); al = Raw });
+      if n < 16 then emit e (B.Alu { f = EXT; rd = d; ra = d; b = I ((n - 1) lsl 4); aux = (n - 1) lsl 4 });
+      (match home e r with `M off -> emit e (B.St { rd = 0; off }) | `R _ -> ())
   | Get (p, r, n) -> (
       let k = port e p in
       let al = if msb_of e p then B.Msb else B.Lsb in
@@ -1026,7 +1125,7 @@ let lower ?(nregs = 6) ?(packed = fun _ -> None) ?(share = false) (pl : place) (
     pr.transactions;
   let cnt r = try Hashtbl.find counts r.r_id with Not_found -> 0 in
   (* a var the old process has by name is the host's (I.read): its home is the page *)
-  let vars = List.filter (fun r -> (r.r_kind = `Var || r.r_kind = `Flag) && cnt r > 0 && pl.reg_id r.r_name = None) pr.regs in
+  let vars = List.filter (fun r -> (r.r_kind = `Var || r.r_kind = `Flag) && cnt r > 0 && pl.reg_id (fst (Host.word r.r_name)) = None) pr.regs in
   let sorted = List.stable_sort (fun a b -> compare (cnt b) (cnt a)) vars in
   let max_on =
     let m = ref 0 in
@@ -1037,7 +1136,8 @@ let lower ?(nregs = 6) ?(packed = fun _ -> None) ?(share = false) (pl : place) (
     { pl; home = Hashtbl.create 16; coders = Hashtbl.create 8; out = []; fresh = 0; polys = []; checked = Hashtbl.create 4; cache = None; centry = Hashtbl.create 8;
       chans = Hashtbl.create 8; tables = Hashtbl.create 4; flags = Hashtbl.create 4; nets = Hashtbl.create 4; lconds = []; netl = []; pneeds = []; boot = []; co = []; max_on;
       coder_pkg = coder_pkg (); packed; coded = Hashtbl.create 4; puts = [];
-      load = List.map (fun ((p : pin), c) -> (p.p_id, c)) (Core.Load.configs pr); at_load = false; drv_free = Hashtbl.create 4; driven = [] }
+      load = List.map (fun ((p : pin), c) -> (p.p_id, c)) (Core.Load.configs pr); at_load = false; drv_free = Hashtbl.create 4; driven = [];
+      spill_base = 0; spill_d = 0; spill_max = 0 }
   in
   all_stmts pr (function Put _ as s -> e.puts <- s :: e.puts | _ -> ());
   all_stmts pr (function Config (p, c) when not (is_nrz c.code) -> Hashtbl.replace e.coded p.p_id () | _ -> ());
@@ -1111,6 +1211,7 @@ let lower ?(nregs = 6) ?(packed = fun _ -> None) ?(share = false) (pl : place) (
         twords := !twords + t.t_len))
     pr.tables;
   declare_conds e pr ~owned:(Hashtbl.mem owned);
+  e.spill_base <- !page;
   (let n = List.length e.lconds and lows = List.length (List.filter (fun (c : Lay.cond) -> c.low) e.lconds) in
    let names () = String.concat ", " (List.map (fun (c : cond) -> Printf.sprintf "cond %d (%s)" c.k (match c.mode with Plain -> "plain" | Held t -> Printf.sprintf "held %d" t | Count -> "count" | Count_to n -> Printf.sprintf "count to %d" n)) pr.conds) in
    if n > Js_asic.Cond.chip.entries then unsup "condition entries %d > %d (the nets' copies included): %s" n Js_asic.Cond.chip.entries (names ());
@@ -1143,6 +1244,7 @@ let lower ?(nregs = 6) ?(packed = fun _ -> None) ?(share = false) (pl : place) (
           if i = List.length t.blocks - 1 && not (ends_flow b.body) then emit e B.Done)
         t.blocks)
     pr.transactions;
+  page := !page + e.spill_max;
   (* drop a JMP to a label right after it; then resolve *)
   let rec peep = function
     | (J (f, t, _) as j) :: rest -> (
@@ -1189,9 +1291,10 @@ let lower ?(nregs = 6) ?(packed = fun _ -> None) ?(share = false) (pl : place) (
   let homes =
     List.filter_map
       (fun r ->
-        match pl.reg_id r.r_name with
+        let base, k = Host.word r.r_name in
+        match pl.reg_id base with
         | None -> None
-        | Some id -> Some ((id, 0), match Hashtbl.find e.home r.r_id with `R k -> Lay.Reg k | `M o -> Lay.Page o))
+        | Some id -> Some ((id, k), match Hashtbl.find e.home r.r_id with `R k -> Lay.Reg k | `M o -> Lay.Page o))
       pr.regs
   in
   let lconds = List.rev e.lconds in
@@ -1199,6 +1302,7 @@ let lower ?(nregs = 6) ?(packed = fun _ -> None) ?(share = false) (pl : place) (
     { Lay.empty with
       homes;
       chans = lay_chans;
+      depths = List.map2 (fun id c -> (id, c.depth)) lay_chans chans;
       ports = List.map (fun (p, _) -> ([ pl.port p ], [], None)) pr.pins;
       tables = List.rev !tdata;
       nets = List.rev e.netl;

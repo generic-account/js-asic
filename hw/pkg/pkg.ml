@@ -77,6 +77,27 @@ let port_accept = 2
 let port_pipe = 4
 let port_sync = 3
 
+(* an item's first level on the pad after the cycle its command is written
+   to an idle port (W; its E_change port_accept later, the pad a cycle
+   after): Core.Window.start's latency *)
+let port_start = port_accept + 1
+
+(* where in a thread's op the barrel reads or writes time, cycles after
+   its issue (F; hw/src/barrel.ml "Stages"): TIME's value and ADDT's now
+   are the time in X; a port command (AT's delay) is written in W *)
+let x_stage = 2
+let w_stage = port_pipe - 1
+
+(* an item exact at T (the barrel's AT, the @T guard H3; Port_spec.at_seg):
+   written in cycle w, its delay segment T - w - port_start is exact from 2
+   (the item queued behind it is accepted in time) to the port's 12-bit
+   count (4095): T - w in at_min..at_max, else the port's flag late. The one
+   definition: Port_spec.at_seg, Core.Window.at (the reference: w is the
+   Put's now), the schedule check (compile/core/core_time.ml: w is the AT's
+   W, T from the TIME that stamped it) *)
+let at_min = port_start + 2
+let at_max = port_start + 4095
+
 (* the thread timer: T at most this far ahead of the ADDT that sets it (T
    reached is a 16-bit compare: under 2^15, less a margin) *)
 let timer_max = 32768 - 64

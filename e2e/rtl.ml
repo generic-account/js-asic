@@ -457,7 +457,14 @@ let read t inst name =
       let ws = ref (List.map (fun b -> List.hd (H.words16 b)) res) in
       let words = List.map (fun off -> if off >= 0 then (match !ws with w :: rest -> ws := rest; w | [] -> 0) else 0) r.r_offs in
       let v = H.join words land if r.r_width >= 62 then -1 else (1 lsl r.r_width) - 1 in
-      host_ev t "read" inst name (Printf.sprintf "%x" v))
+      (* r5-w7c: wider than an int, in full (the top word masked) *)
+      let wide () =
+        let n = List.length words in
+        let s = String.concat "" (List.rev (List.mapi (fun k w -> Printf.sprintf "%04x" (if k = n - 1 && r.r_width mod 16 <> 0 then w land ((1 lsl (r.r_width mod 16)) - 1) else w)) words)) in
+        let rec strip s = if String.length s > 1 && s.[0] = '0' then strip (String.sub s 1 (String.length s - 1)) else s in
+        strip s
+      in
+      host_ev t "read" inst name (if r.r_width > 62 then wide () else Printf.sprintf "%x" v))
 
 let fifo t inst name =
   let th = thread t inst in
@@ -484,9 +491,17 @@ let push t inst name v =
     | None -> Hashtbl.replace half key (v land 255))
   else submit t (H.push_ops f v) (fun _ -> host_ev t "push" inst name (Printf.sprintf "%x" v))
 
-(* a value wider than an int: its words, low first (Bhost.push_ops' order) *)
+(* r5-w7c: a value wider than an int (Core.Host: its 16-bit words, low
+   first), shown as [shown] *)
+let write_words t inst name ~shown ws =
+  let th, r = reg t inst name in
+  let ws = List.init (List.length r.r_offs) (fun k -> Option.value ~default:0 (List.nth_opt ws k)) in
+  let ops = List.concat (List.map2 (fun off w -> if off >= 0 then [ H.Write (H.data_base + (2 * H.word_addr th off), H.le16 w) ] else []) r.r_offs ws) in
+  when_idle t th.tid ops (fun _ -> host_ev t "write" inst name shown)
+
 let push_words t inst name ~shown ws =
   let f = fifo t inst name in
+  let ws = List.init (H.words_of_width f.f_width) (fun k -> Option.value ~default:0 (List.nth_opt ws k)) in
   submit t [ H.Write (H.window f.f_ch, List.concat_map H.le16 ws) ] (fun _ -> host_ev t "push" inst name shown)
 
 (* a packed FIFO's lone last byte goes as a word of its own *)
