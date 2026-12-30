@@ -817,6 +817,7 @@ let spi_mode1 () =
     let a = program "m1c" [ place P.mode1_controller P.[ c_sck => uo 0; c_cs => uio 0; c_miso => ui 0 ] ] in
     let b = program "m1t" [ place P.mode1_target P.[ sck => ui 0; cs_n => ui 1; miso => uo 0 ] ] in
     let bn = bench [ a; b ] [ ("sck", [ (0, uo 0); (1, ui 0) ]); ("cs_n", [ (0, uio 0); (1, ui 1) ]); ("miso", [ (1, uo 0); (0, ui 0) ]) ] in
+    twin bn 0 1;
     let ca = chip bn 0 and cb = chip bn 1 in
     I.write cb "mode1_target" "tb" (bits 8 0xA4);
     I.start ca "mode1_controller" "xfer";

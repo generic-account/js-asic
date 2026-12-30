@@ -16,6 +16,7 @@ type bench = {
   edges : (int * bool) list array; (* reversed *)
   last : bool option array;
   mutable vcd : Vcd.t option;
+  mutable pre : (unit -> unit) list; (* r5-w8b: peers ticked by [step] (Harness.peer ~auto) *)
 }
 
 let bench ?vcd chips nets =
@@ -29,6 +30,7 @@ let bench ?vcd chips nets =
       edges = Array.map (fun _ -> []) nets;
       last = Array.map (fun _ -> None) nets;
       vcd = None;
+      pre = [];
     }
   in
   Option.iter (fun f -> b.vcd <- Some (Vcd.create f (Array.to_list (Array.map fst nets)))) vcd;
@@ -42,6 +44,7 @@ let drive b name f = b.ext.(net b name) <- f
 let chip b i = b.chips.(i)
 
 let step b =
+  List.iter (fun f -> f ()) b.pre;
   let outs = Array.map I.outputs b.chips in
   let wires = Array.map (fun o -> Array.map (fun x -> I.resolve [ x ]) o) outs in
   let levels =
@@ -71,6 +74,102 @@ let run_until ?(limit = 5_000_000) b f =
     if !n >= limit then failwith (Printf.sprintf "run_until: not after %d cycles (at %d)" limit b.now);
     step b;
     incr n
+  done
+
+(* ---------------- Peers (r5-w8b) ---------------- *)
+
+(* A peer: a model of the other side of a clock a chip drives (a flash,
+   a PHY, a card, an encoder, a TAP, an SWD target), written against a
+   [world]: the levels of the cycle before ([lvl]: a net's), its drivers
+   ([pin]: None released, Some v driven; on its net from this cycle on),
+   the chip's drive in this cycle ([outs]) and the world's cycle ([time]).
+   [peer b make] makes the bench's copy (its tick: the test runs it before
+   each step, [sim]; with [~auto] each [step] does) and gives [make] to the chip's machine, which makes a
+   copy per world it has (e2e/interp.ml: the RTL's and the closed-loop
+   reference's, each ticked once a cycle on its own side's pins). So every
+   side meets a peer that follows the clock it sees. [make]'s state is its
+   own (a copy each); [each p f] does f to every copy (the test's changes
+   to the model between transactions). *)
+type world = { lvl : string -> bool; pin : string -> bool option ref; outs : unit -> I.out array; time : unit -> int }
+
+let bench_world b c =
+  {
+    lvl = (fun n -> match b.last.(net b n) with Some v -> v | None -> true);
+    pin =
+      (fun n ->
+        let r = ref None in
+        drive b n (fun _ -> Option.map (fun v -> { I.value = v; enable = true }) !r);
+        r);
+    outs = (fun () -> I.outputs b.chips.(c));
+    time = (fun () -> b.now);
+  }
+
+(* the bench's level of a net, and a driver on it *)
+let lvl b name = (bench_world b 0).lvl name
+let pin b name = (bench_world b 0).pin name
+
+(* (level, rose, fell) of the cycle before, once a cycle *)
+let watch (w : world) name =
+  let prev = ref (w.lvl name) in
+  fun () ->
+    let v = w.lvl name in
+    let r = (v, v && not !prev, (not v) && !prev) in
+    prev := v;
+    r
+
+(* chip [c]'s closed nets with [twins]: each net with an end on c and
+   every end on c or a twin; (name, c's pins) *)
+let closed_nets b c twins =
+  Array.to_list b.nets
+  |> List.filter (fun (_, ends) -> List.exists (fun (k, _) -> k = c) ends && List.for_all (fun (k, _) -> k = c || List.mem k twins) ends)
+  |> List.map (fun (n, ends) -> (n, List.filter_map (fun (k, p) -> if k = c then Some p else None) ends))
+
+type 'a peer = { mine : 'a; tick : unit -> unit; all : 'a list ref }
+
+let peer ?(chip = 0) ?(auto = false) b make =
+  let a, tick = make (bench_world b chip) in
+  if auto then b.pre <- b.pre @ [ tick ];
+  let all = ref [ a ] in
+  I.closed b.chips.(chip) ~nets:(closed_nets b chip []);
+  I.peer b.chips.(chip) (fun ~lvl ~pin ~outs ~now ->
+      let a, t = make { lvl; pin; outs; time = now } in
+      all := a :: !all;
+      t);
+  { mine = a; tick; all }
+
+let each p f = List.iter f !(p.all)
+
+(* [twin b c k]: chip k (the other side of a clock chip c drives: an SPI
+   target) as a peer of chip c: its program in each of c's worlds, the
+   test's calls on k made there too; call it before the test's first
+   call on k *)
+let twin b c k =
+  I.closed b.chips.(c) ~nets:(closed_nets b c [ k ]);
+  let mine = closed_nets b c [ k ] |> List.map fst in
+  let on n = List.filter_map (fun (j, p) -> if j = k then Some p else None) (List.assoc n (Array.to_list b.nets)) in
+  let nets = List.map (fun n -> (n, on n)) mine in
+  let others =
+    Array.to_list b.nets
+    |> List.filter (fun (n, _) -> not (List.mem n mine))
+    |> List.filter_map (fun (n, _) -> match on n with [] -> None | ps -> Some (ps, fun () -> lvl b n))
+  in
+  I.twin b.chips.(c) b.chips.(k) ~nets ~others
+
+(* Step until [until] holds (checked before each cycle), running [tick]
+   (the bench's peers) before each step *)
+let sim ?(limit = 20_000_000) b ~until tick =
+  let n = ref 0 in
+  while not (until ()) do
+    if !n >= limit then failwith (Printf.sprintf "sim: not after %d cycles (at %d)" limit b.now);
+    tick ();
+    step b;
+    incr n
+  done
+
+let sim_for b n tick =
+  for _ = 1 to n do
+    tick ();
+    step b
   done
 
 let edges b name = List.rev b.edges.(net b name)

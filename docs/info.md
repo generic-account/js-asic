@@ -24,7 +24,7 @@ ports and wakes threads on events. Eight FIFO channels (rings in the data
 SRAM) carry data between the threads and the host.
 
 <!-- generated:package -->
-This chip is package **default**: 8 threads, 20 ports (port p on pin p), ~on 4, cond stamps 4 filters 4, data SRAM 2P.
+This chip is package **R5**: 4 threads, 6 ports (any-pin mux), ~on 2, cond stamps 0 filters 0, data SRAM 1P (host waits).
 <!-- /generated -->
 
 In a pin mux package, any port can sit on any of the 20 protocol pins:
@@ -45,30 +45,30 @@ Source: Hardcaml in `hw/src` (`bchip.ml` is the top). `src/` is generated
 <!-- generated:pins -->
 | pin | use |
 | --- | --- |
-| `ui[0]` | port 15 (in) |
-| `ui[1]` | port 16 (in) |
-| `ui[2]` | port 17 (in) |
-| `ui[3]` | port 18 (in) |
-| `ui[4]` | port 19 (in) |
+| `ui[0]` | pin 15 (in; any port, pin mux) |
+| `ui[1]` | pin 16 (in; any port, pin mux) |
+| `ui[2]` | pin 17 (in; any port, pin mux) |
+| `ui[3]` | pin 18 (in; any port, pin mux) |
+| `ui[4]` | pin 19 (in; any port, pin mux) |
 | `ui[5]` | SPI SCLK |
 | `ui[6]` | SPI MOSI |
 | `ui[7]` | SPI CS_N |
-| `uo[0]` | port 8 (out) |
-| `uo[1]` | port 9 (out) |
-| `uo[2]` | port 10 (out) |
-| `uo[3]` | port 11 (out) |
-| `uo[4]` | port 12 (out) |
-| `uo[5]` | port 13 (out) |
-| `uo[6]` | port 14 (out) |
+| `uo[0]` | pin 8 (out; any port, pin mux) |
+| `uo[1]` | pin 9 (out; any port, pin mux) |
+| `uo[2]` | pin 10 (out; any port, pin mux) |
+| `uo[3]` | pin 11 (out; any port, pin mux) |
+| `uo[4]` | pin 12 (out; any port, pin mux) |
+| `uo[5]` | pin 13 (out; any port, pin mux) |
+| `uo[6]` | pin 14 (out; any port, pin mux) |
 | `uo[7]` | SPI MISO |
-| `uio[0]` | port 0 (in/out, qspi lead) |
-| `uio[1]` | port 1 (in/out) |
-| `uio[2]` | port 2 (in/out) |
-| `uio[3]` | port 3 (in/out) |
-| `uio[4]` | port 4 (in/out) |
-| `uio[5]` | port 5 (in/out) |
-| `uio[6]` | port 6 (in/out) |
-| `uio[7]` | port 7 (in/out) |
+| `uio[0]` | pin 0 (in/out; any port, pin mux) |
+| `uio[1]` | pin 1 (in/out; any port, pin mux) |
+| `uio[2]` | pin 2 (in/out; any port, pin mux) |
+| `uio[3]` | pin 3 (in/out; any port, pin mux) |
+| `uio[4]` | pin 4 (in/out; any port, pin mux) |
+| `uio[5]` | pin 5 (in/out; any port, pin mux) |
+| `uio[6]` | pin 6 (in/out; any port, pin mux) |
+| `uio[7]` | pin 7 (in/out; any port, pin mux) |
 <!-- /generated -->
 
 After reset, no `uio` pin is driven and every `uo` protocol pin is low.
@@ -89,12 +89,12 @@ between frames.
 
 Gap between bytes:
 <!-- generated:gap -->
-none: back to back
+16 chip cycles with SCLK low after each byte
 <!-- /generated -->
 
 The chip ID:
 <!-- generated:id -->
-`00 0B 06 04 03` (package 0, host protocol 11, ISA 6, port 4, condition unit 3)
+`06 0C 07 05 03` (package 6, host protocol 12, ISA 7, port 5, condition unit 3)
 <!-- /generated -->
 
 Register map:
@@ -113,6 +113,8 @@ Register map:
 | 0x3100 + 8c | 3 / 2 | channel c's ring: base (2), k (1: 2^k words; base a multiple of it) (write); count at +4 (read) |
 | 0x3210 + k | 1 | clock net k's source port |
 | 0x3220 + p | 1 | pin p's driver |
+| 0x3240 + k | 1 | pin mux: port k's pin |
+| 0x3260 + q | 1 | pin mux: pin q's driving port + 1 (0: released, low) |
 | 0x3280 + 8k + 2f | 2 | condition entry k, field f (src, lut, ctl, thr) |
 | 0x32C0 | 2 | write 0xFFFF: clear every condition's fired bit and count (go) |
 | 0x32E0 | 5 | the chip ID (read only) |

@@ -64,21 +64,15 @@ let () =
           let p0 = Js_asic.Bchip.params ~silicon:true c in
           let f0 = p0.feat in
           let min =
-            { f0 with co = false; rnet = false; code = false; stuff = false; psel = false; hs = false }
+            { f0 with co = false; rnet = false; hs = false; coder = false }
           in
           let variants =
             [ "min", min
             ; "co", { min with co = true }
             ; "rnet", { min with rnet = true }
-            ; "code", { min with code = true }
-            ; "code_nomanch", { min with code = true; manch = false }
-            ; "nomanch", { min with manch = false }
-            ; "stuff", { min with stuff = true }
-            ; "psel", { min with psel = true }
+            ; "coder", { min with coder = true }
             ; "hs", { min with hs = true }
-            ; "hs1", { min with hs = true; hs1 = true }
-            ; "codetx", { min with code = true; code_rx = false }
-            ; "all", { f0 with co = f0.drive; rnet = true; code = true; stuff = true; psel = f0.drive; hs = true }
+            ; "all", { f0 with co = f0.drive; rnet = true; hs = true; coder = true }
             ]
           in
           List.iter

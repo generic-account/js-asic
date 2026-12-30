@@ -7,8 +7,8 @@
      soon as txr; TX: the pin and the aux (ck_o) in every cycle of every
      cell; RX: the bits read and the violation flag (cells flipped at
      random);
-   - raw words (f[12]) between coded ones, vend (an RX word ends at a
-     violation), the carrier gate;
+   - raw words (f[12]) between coded ones; until (x9): a repeating RX
+     word ended by a net, its count;
    - 10BASE-T on the coder with rsy (the resync rule of linecode-2
      section 6): the port decodes the frame itself (eth_rx: the SFD hunt
      rows, then Manchester), at skew up to +-3 % and jitter +-0.5 cycle;
@@ -17,7 +17,7 @@ module Tp = Js_asic.Tport
 module L = Linecoder
 open Hardcaml
 
-let p = { Tp.default with feat = { Tp.all with manch = false; coder = true; hs = true } }
+let p = { Tp.default with feat = { Tp.all with coder = true; hs = true } }
 
 module T = Tp.Make (struct
     let p = p
@@ -53,6 +53,9 @@ let create bank =
     ; other = (fun _ -> 0); net0 = (fun _ -> 0); pin = Hashtbl.create 1024; bus = None; rd = false }
   in
   h.i.bank := bank;
+  (* the rows' flags, as the chip computes them once (bchip) *)
+  (let module Cs = L.Step (Bits) in
+   h.i.bank_f := Bits.concat_lsb (List.init p.rows (fun r -> Cs.flags ~sb (Bits.select bank (((r + 1) * row_w) - 1) (r * row_w)))));
   h.i.reset := Bits.vdd;
   Cyclesim.cycle sim;
   h.i.reset := Bits.gnd;
@@ -187,16 +190,15 @@ let tx_job ?(rawk = -1) ~bank (c : L.t) ~a ~b ~bits =
 
 (* an RX frame: the sender's cells on the wire, a cell every a + b cycles,
    each sampled at its middle by the port's reads; one in ~20 flipped *)
-let rx_job ?(vend = false) ~bank (c : L.t) ~sender ~a ~b ~bits =
+let rx_job ~bank (c : L.t) ~sender ~a ~b ~bits =
   let h = create bank in
-  cfg h ~mode:[] ~a ~b ~x15:(L.port_word ~vend c) ();
+  cfg h ~mode:[] ~a ~b ~x15:(L.port_word c) ();
   let cells = List.map (fun l -> if Random.int 20 = 0 then not l else l) (L.levels (fst (L.encode ~level:sender.L.inv sender bits))) in
   let cells = Array.of_list cells in
   (* the reference over the cells (then the idle line, 0): the bits, and
-     whether a violation comes before the last bit; with vend one 16-bit
-     word, ended at its 16th bit or at the first violation *)
+     whether a violation comes before the last bit *)
   let ext = Array.append cells (Array.make 64 false) in
-  let st = ref (L.fresh c ~level:c.inv) and got = ref [] and mis_before = ref false and vmis = ref false in
+  let st = ref (L.fresh c ~level:c.inv) and got = ref [] and mis_before = ref false in
   let viols = ref [] in
   (try
      Array.iteri
@@ -204,21 +206,19 @@ let rx_job ?(vend = false) ~bank (c : L.t) ~sender ~a ~b ~bits =
          let bt, v, st' = L.rx_cell c !st ~cell in
          st := st';
          if v then viols := ci :: !viols;
-         if vend && v then (vmis := true; raise Exit);
          (match bt with Some x -> got := x :: !got; if !viols <> [] then mis_before := true | None -> ());
-         if vend && List.length !got = 16 then raise Exit;
-         if (not vend) && ci >= Array.length cells - 1 then raise Exit)
+         if ci >= Array.length cells - 1 then raise Exit)
        ext
    with Exit -> ());
   let ref_bits = List.rev !got in
   let nb = List.length ref_bits in
-  let words = Array.of_list (if vend then [ List.init 16 (fun _ -> false) ] else if nb = 0 then [] else split_words ~min_n:6 (List.init nb (fun _ -> false))) in
+  let words = Array.of_list (if nb = 0 then [] else split_words ~min_n:6 (List.init nb (fun _ -> false))) in
   let nw = Array.length words in
   let per = a + b in
   let k = ref 0 and s = ref (-1) and res = ref [] in
   let tick () =
     if rxv h then (h.rd <- true; res := (q h, List.length words.(List.length !res)) :: !res)
-    else if !k < nw && (txr h || !k = 0) && h.bus = None && (not vend || !k = 0) then begin
+    else if !k < nw && (txr h || !k = 0) && h.bus = None then begin
       if !k = 0 then begin
         s := h.now + 2;
         (* read j at s + a + j per samples the wire at s + a - 2 + j per *)
@@ -232,13 +232,9 @@ let rx_job ?(vend = false) ~bank (c : L.t) ~sender ~a ~b ~bits =
   let check () =
     let res = List.rev !res in
     let mis = flags h land 4 <> 0 in
-    let want_mis = if vend then !vmis else !mis_before in
-    let got =
-      if vend then (match res with [ (v, _) ] -> List.filteri (fun i _ -> i >= 16 - nb) (bits_of v 16) | _ -> [])
-      else List.concat_map (fun (v, n) -> List.filteri (fun i _ -> i >= 16 - n) (bits_of v 16)) res
-    in
+    let want_mis = !mis_before in
+    let got = List.concat_map (fun (v, n) -> List.filteri (fun i _ -> i >= 16 - n) (bits_of v 16)) res in
     if flags h land 1 <> 0 then Some "under: the bench was late"
-    else if vend && List.length res <> 1 then Some (Printf.sprintf "vend: %d results" (List.length res))
     else if got <> ref_bits then Some (Printf.sprintf "bits: got %d, want %d" (List.length got) nb)
     else if mis <> want_mis then Some (Printf.sprintf "mis %b, want %b" mis want_mis)
     else None
@@ -301,7 +297,7 @@ let%expect_test "the coder on 6 ports at once, one bank: TX cells and RX bits ag
   List.iter print_endline (List.rev !fails);
   [%expect {| 231 port runs, 0 failures |}]
 
-let%expect_test "raw words between coded words; vend; the carrier" =
+let%expect_test "raw words between coded words; until ends a repeating RX word (its count)" =
   Random.init 9;
   let bad = ref 0 in
   for _ = 1 to 20 do
@@ -311,46 +307,57 @@ let%expect_test "raw words between coded words; vend; the carrier" =
         let bank = bank_bits (L.bank_words ~rows:p.rows (tab, endf)) in
         let c = List.hd cs in
         let bits = rnd (20 + Random.int 40) in
-        let nwords = List.length (split_words bits) in
-        ignore nwords;
         let j = tx_job ~rawk:1 ~bank c ~a:1 ~b:2 ~bits in
         match run [ j ] ~cycles:2000 with [] -> () | e -> incr bad; List.iter print_endline e)
       [ L.manchester; L.usb; L.can; L.nrzi ]
   done;
   Printf.printf "raw: %d failures\n" !bad;
-  (* vend: an HDLC receive ends at the closing flag (its 6th 1) *)
-  let bad = ref 0 in
-  for _ = 1 to 30 do
-    List.iter (fun c ->
-        let tab, endf, cs = L.pack ~rows:p.rows [ c ] in
-        let bank = bank_bits (L.bank_words ~rows:p.rows (tab, endf)) in
-        let c = List.hd cs in
-        let j = rx_job ~vend:true ~bank c ~sender:c ~a:1 ~b:1 ~bits:(rnd 12) in
-        match run [ j ] ~cycles:400 with [] -> () | e -> incr bad; List.iter print_endline e)
-      [ L.hdlc_nrz; L.manchester; L.usb ]
-  done;
-  Printf.printf "vend: %d failures\n" !bad;
-  (* the carrier: marks are the level AND net[cnet] *)
-  let tab, endf, cs = L.pack ~rows:p.rows [ L.nec ] in
-  let h = create (bank_bits (L.bank_words ~rows:p.rows (tab, endf))) in
+  (* until: a Manchester receive of 8-bit words (rep) ended by net 1
+     after [k] bits: the full words, then the k mod 8 bits so far with
+     the 1 after them (none if k mod 8 = 0); a TX word queued behind it
+     starts 2 cycles after that read (the gated rule) *)
+  let tab, endf, cs = L.pack ~rows:p.rows [ L.manchester ] in
+  let bank = bank_bits (L.bank_words ~rows:p.rows (tab, endf)) in
   let c = List.hd cs in
-  h.net0 <- (fun t -> if t mod 4 < 2 then 0b10 else 0);
-  cfg h ~mode:[ Tp.m_idle_drv ] ~a:3 ~b:3 ~x15:(L.port_word ~car:true ~cnet:1 c) ();
-  let w0 = h.now in
-  write1 h ~op:Tp.op_item ~f:(item_f ~tx:true ~last:true 8) ~wd:0xA5;
-  for _ = 1 to 300 do step h done;
-  let cells = L.levels (fst (L.encode c (bits_of 0xA5 8))) in
-  let bad = ref 0 in
-  List.iteri (fun ci l -> for j = 0 to 5 do
-      let t = w0 + 3 + (ci * 6) + j in
-      let o, _, _ = Hashtbl.find h.pin t in
-      let want = Bool.to_int l land (if (t - 2) mod 4 < 2 then 1 else 0) in
-      if o <> want then incr bad done) cells;
-  Printf.printf "carrier: %d cells, %d bad cycles\n" (List.length cells) !bad;
+  List.iter
+    (fun k ->
+      let h = create bank in
+      let bits = rnd k in
+      let cells = Array.of_list (L.levels (fst (L.encode c bits))) in
+      let per = 4 in
+      cfg h ~mode:[] ~a:2 ~b:2 ~x15:(L.port_word c) ();
+      write1 h ~op:Tp.op_cfg ~f:(Tp.f_ext Tp.x_until) ~wd:(1 lor (1 lsl Tp.xu_esel));
+      let s = h.now + 2 in
+      let t0 = s + 2 - 2 - (per / 2) in
+      h.other <- (fun t -> let j = (t - t0) / per in if t < t0 || j >= Array.length cells then 0 else Bool.to_int cells.(j));
+      (* net 1 rises between the last cell's read and the next *)
+      let tn = t0 + (Array.length cells * per) + 1 in
+      h.net0 <- (fun t -> if t + 2 >= tn then 0b10 else 0);
+      write1 h ~op:Tp.op_item ~f:(item_f ~keep:true ~rep:true 8) ~wd:0;
+      while not (txr h) do step h done;
+      write1 h ~op:Tp.op_item ~f:(item_f ~tx:true ~last:true 4) ~wd:0xF;
+      let res = ref [] and tx_at = ref (-1) in
+      for _ = 1 to (Array.length cells * per) + 60 do
+        if rxv h then (h.rd <- true; res := q h :: !res);
+        step h;
+        if !tx_at < 0 && Hashtbl.find_opt h.pin (h.now - 1) |> Option.map (fun (_, oe, _) -> oe = 1) = Some true then tx_at := h.now - 1
+      done;
+      let want =
+        let rec go l = match l with
+          | [] -> []
+          | _ when List.length l >= 8 -> (word_of (List.filteri (fun i _ -> i < 8) l) lsl 8 lor 0x80) :: go (List.filteri (fun i _ -> i >= 8) l)
+          | l -> let m = List.length l in [ ((word_of l lsl (16 - m)) lor (1 lsl (15 - m))) land 0xffff ]
+        in
+        go bits
+      in
+      let got = List.rev !res in
+      Printf.printf "k %2d: %d results %s, the TX word %s\n" k (List.length got) (if got = want then "ok" else "WRONG") (if !tx_at > 0 then "follows" else "missing"))
+    [ 8; 13; 21 ];
   [%expect {|
     raw: 0 failures
-    vend: 0 failures
-    carrier: 25 cells, 0 bad cycles
+    k  8: 1 results ok, the TX word follows
+    k 13: 2 results ok, the TX word follows
+    k 21: 3 results ok, the TX word follows
     |}]
 
 (* ---- 10BASE-T: the port decodes (eth_rx) with rsy on both edges ---- *)

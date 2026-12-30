@@ -6,9 +6,10 @@
    monitor: FIFOs heard / heard_sizes, pin dali_rx, transaction listen.
 
    The line: bi-phase (1 = low then high, two cells a bit), Te a cell,
-   MSB first. No line coder: the ports move NRZ cells at the cell rate
-   (read half way through each), and the bi-phase is a table (nibble ->
-   8 cells) on the way out and the even cells on the way in, so the board
+   MSB first. No line coder: the ports move NRZ cells, and the bi-phase is
+   a table (bit -> a word of 16 sub-cells of Te / 8, exact on the Te grid)
+   on the way out and a word's even cells (cells of 25008, read half way
+   through each) on the way in, so the board
    needs no coder (runs at package C). dali_tx's port reads dali_rx back
    (read_from) for the monitored forward frame (check Mon: a difference
    is flag mis). A received frame: the thread waits for the start fall,
@@ -36,20 +37,22 @@ let te = 25000
 let cell_a = 12496 and cell_b = 12512
 let us n = n * 60
 let ms n = n * 60_000
+(* the sent line: sub-cells of Te / 8 (3125: within the port's 12-bit
+   timer, no tick, so every edge on the Te grid); a word of 16 is a bit *)
+let sub_a = 1562 and sub_b = 1563
 let ok = 0 and no_answer = 1 and garbled = 2 and not_sent = 3
 let bus_power_down = 0
 
 (* the line as cells: NRZ at the cell rate, MSB (the first cell) first *)
 let cell_coder ?read_from ?resync ~idle () = coder ~msb:true ~idle ?read_from ?resync (rate (K cell_a) (K cell_b))
 
-(* bi-phase in cells: a bit b is the cells (not b, b); a byte is 16
-   cells, its bit j at cells 2j (b) and 2j + 1 (not b); the start bit
-   (a 1) the 2 cells 01. Sent: a nibble's 8 cells from a table; read: a
-   byte is a word's even cells (GAP: a cell pair that is not bi-phase is
-   not reported, as the old reader's) *)
-let nibble_cells = Array.init 16 (fun x -> List.fold_left (fun a j -> let b = (x lsr j) land 1 in a lor (b lsl (2 * j)) lor ((1 - b) lsl ((2 * j) + 1))) 0 [ 0; 1; 2; 3 ])
+(* bi-phase in cells (read): a bit b is the cells (not b, b); a byte is
+   16 cells, its bit j at cells 2j (b) and 2j + 1 (not b); the start bit
+   (a 1) the 2 cells 01. A byte is a word's even cells (GAP: a cell pair
+   that is not bi-phase is not reported, as the old reader's) *)
 let start_cells = 0b01
-let cells_of tbl x = Op (Or, Op (Shl, Idx (tbl, Ext (x, 4, 4)), K 8), Idx (tbl, Ext (x, 0, 4)))
+(* a bit in sub-cells, MSB (the first) first: 1 = 8 low then 8 high *)
+let bit_subs = [| 0xFF00; 0x00FF |]
 let byte_of w = List.fold_left (fun a j -> Op (Or, a, Op (Shl, Ext (w, 2 * j, 1), K j))) (Ext (w, 0, 1)) [ 1; 2; 3; 4; 5; 6; 7 ]
 let read_cells ?(last = false) n = Word { v = K 0; n = K n; drive = false; read = true; check = `No; rep = false; last; raw = false }
 
@@ -70,9 +73,12 @@ let controller () =
       let rx_high = is_high rx in
       (* a bus held low 10 ms is going down (the rest of 500 ms in the handler) *)
       let low10 = held_level rx ~level:false (ms 10) in
-      let txc = cell_coder ~idle:High ~read_from:rx () in
+      let txc = coder ~msb:true ~idle:High ~read_from:rx (rate (K sub_a) (K sub_b)) in
       let rxc = cell_coder ~idle:Released () in
-      let tbl = table "nibble_cells" nibble_cells in
+      let mon ?(last = true) v n = Word { v; n = K n; drive = true; read = true; check = `Mon; rep = false; last; raw = false } in
+      let bt = table "bit_subs" bit_subs in
+      let s = var "s" 16 and n = var "n" 5 and ph = var "ph" 1 in
+      let bit_word ~last = Put (tx, mon ~last (Idx (bt, Ext (R s, 15, 1))) 16, None) in
       let wants = Ext (R w1, 10, 1) and twice = Ext (R w1, 9, 1) and long = Ext (R w1, 8, 1) in
       let arm extra = On ((Level low10, "Down") :: extra) in
       let report s = [ Set (st, K s); Push (answers, Op (Or, Op (Shl, R st, K 8), R answer)); Goto "Next" ] in
@@ -83,28 +89,31 @@ let controller () =
         let rec chain k = if k = 4 then deadline 4 else [ If (Op (Eq, R priority, K k), deadline k, chain (k + 1)) ] in
         chain 0 @ [ If (Op (Eq, Pin rx, K 0), [ Goto again ], []) ]
       in
-      let mon ?(last = true) v n = Word { v; n = K n; drive = true; read = true; check = `Mon; rep = false; last; raw = false } in
       [ { tr_name = "control";
           blocks =
             [ { name = "init"; body = [ Config (tx, txc); Config (rx, rxc); arm [] ] };
               { name = "Next";
                 body = [ Pop (commands, lo); Pop (commands, w1); Set (answer, K 0); Set (collisions, K 0); Set (second, K 0) ] };
               { name = "Settle"; body = arm [] :: settle_wait ~again:"Settle" };
-              (* the frame: start + [hi] + lo, monitored; a difference cuts it *)
+              (* the frame: start + [hi] + lo, monitored, a bit a word (one
+                 queued ahead); a difference cuts it *)
               { name = "Send";
                 body =
                   [ Abort (`Port tx); arm [ (Flag tx, "Collision") ];
-                    Put (tx, mon ~last:false (K start_cells) 2, None);
-                    If (long, [ Put (tx, mon ~last:false (cells_of tbl (Ext (R w1, 0, 8))) 16, None); Get (tx, w, 2) ], []);
-                    Put (tx, mon ~last:false (cells_of tbl (Ext (R lo, 8, 8))) 16, None);
-                    If (long, [ Get (tx, w, 16) ], [ Get (tx, w, 2) ]);
-                    Put (tx, mon (cells_of tbl (Ext (R lo, 0, 8))) 16, None);
-                    Get (tx, w, 16); Get (tx, w, 16);
+                    Put (tx, mon ~last:false (K bit_subs.(1)) 16, None);
+                    If (long, [ Set (s, Op (Shl, Ext (R w1, 0, 8), K 8)); Set (n, K 8); Set (ph, K 1) ], [ Set (s, R lo); Set (n, K 16); Set (ph, K 0) ]) ] };
+              { name = "Bits";
+                body =
+                  [ If (Op (Eq, R n, K 0), [ Set (s, R lo); Set (n, K 16); Set (ph, K 0) ], []);
+                    If (Op (And, Op (Eq, R n, K 1), Op (Eq, R ph, K 0)), [ Goto "Last" ], []);
+                    bit_word ~last:false; Get (tx, w, 16);
+                    Set (s, Op (Shl, R s, K 1)); Set (n, Op (Sub, R n, K 1)); Goto "Bits" ] };
+              { name = "Last";
+                body =
+                  [ bit_word ~last:true; Get (tx, w, 16); Get (tx, w, 16);
                     arm [];
-                    (* the frame's end: its last cell after the read point *)
-                    (* two deadlines (a chunked one leaves the schedule
-                       check both ways at its counter's branch) *)
-                    delay (cell_b + 8);
+                    (* the frame's end: its last sub-cell after the read point *)
+                    delay (sub_b + 8);
                     If (Op (And, twice, Op (Xor, R second, K 1)), [ Set (second, K 1); Goto "Again" ], []);
                     If (wants, [ Goto "Answer" ], []) ]
                   @ report ok };
@@ -133,7 +142,7 @@ let controller () =
                  the break from the bit's end (the difference is read half a cell before it) *)
               { name = "Collision";
                 body =
-                  [ arm []; Abort (`Port tx); delay ((te / 2) - 4); Put (tx, Seg { level = `Low; len = K 0 }, None); delay (us 1300);
+                  [ arm []; Abort (`Port tx); delay (te - sub_a - 3 - 1); Put (tx, Seg { level = `Low; len = K 0 }, None); delay (us 1300 + 9);
                     (* the port idle again: its idle level, high *)
                     Abort (`Port tx);
                     Set (collisions, Op (Add, R collisions, K 1)); Set (second, K 0);
