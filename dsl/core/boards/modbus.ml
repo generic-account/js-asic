@@ -37,7 +37,7 @@ let master () =
       let broken = var "broken" 1 and parity_bad = var "parity_bad" 1 and in_frame = var "in_frame" 1 in
       let bt = var "bt" 16 and half = var "half" 16 in
       let k = clock () in
-      let c11 = var32 "c11" and two = var32 "two" and tg = var32 "tg" and prev = var32 "prev" and dl = var32 "dl" and dexp = var32 "dexp" in
+      let c11 = var32 "c11" and two = var32 "two" and tg = var32 "tg" and prev = var32 "prev" and dl = var32 "dl" and dexp = var32 "dexp" and rf = var32 "rf" in
       let high = is_high rx and fall = falls rx in
       let crc = { width = 16; poly = 0x8005; lsb = true } in
       let rate = half_rate bt half in
@@ -48,6 +48,11 @@ let master () =
         (* de's word first: the one before it ends first (de leads tx by 1 us) *)
         [ Put (de, ones, None); Put (tx, Word { v = wv; n = K 11; drive = true; read = false; check = `No; rep = false; last = true; raw = false }, at) ]
         @ (if crc_it then [ Crc (crc16, crc, v, 8) ] else [])
+        (* the tx Put waited for its turn: the character before this one
+           started (the first: this one's start is near), the clock from
+           there (its Put may wait over 2^16 cycles) *)
+        @ (match at with Some _ -> sub32e k rf tg (K 4096) | None -> sub32 k tg c11 @ sub32e k rf { hi = k.rh; lo = k.rl } (K 4096))
+        @ sync_from k rf
         @ add32 k tg tg c11
       in
       let fin e = [ Abort (`Port rx); End e ] in

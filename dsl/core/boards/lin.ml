@@ -1,6 +1,6 @@
 (* dsl/fanout/lin.ml (LIN 2.2A node through a transceiver: lin_tx = TXD,
    lin_rx = RXD, dominant 0) in the core. Host names as the old file's:
-   param bit_cycles, frames (44 bits: words frames, frames.1, frames.2),
+   param bit_cycles, frames (44 bits: words frames, frames#1, frames#2: Core.Host),
    event; var bit_time (the host reads the measured bit); FIFOs tx_data
    (64 bits: 4 words an element, the first data byte in the low byte),
    schedule (32 bits: 2 words), rx_bytes, status (code(4) bytes(4)
@@ -25,7 +25,10 @@
      bit then the PID back to back, as a commander sends the header);
      a published response continues the PID's grid exactly (At);
    - T_response_max (14 (N + 1) bit times from the header's end), the
-     slots, the 4 s bus idle: 32-bit deadlines on the waits;
+     slots, the 4 s bus idle: 32-bit deadlines on the waits; the clock
+     is synced after each character's Put (a Put waits for its turn):
+     characters under 2^16 cycles (bit times under 6553: 9.2 kbit/s
+     and up at 60 MHz);
    - a break while reading characters shows as a framing error first
      (reported, then the break: the old order). *)
 open Jscore
@@ -91,19 +94,19 @@ let node () =
       label f "f:Late";
       emit f [ If (Op (Eq, R n, K 0), [ report 2 ], [ report 3 ]); Goto "f:exit" ];
       (* no response space: the response continues the header's (commander) or the PID's (responder) grid *)
+      (* the sum as the bytes go (the checksum is last); a sync after each
+         Put: a Put waits for its character's turn (the clock needs one
+         every 2^16 cycles: characters under 65536 cycles) *)
       label f "f:Respond";
-      emit f [ Set (i, K 0) ];
-      label f "f:sum";
-      emit f ([ If (Op (Eq, R i, R count), [ Goto "f:sum_" ], []) ] @ byte_i @ add_byte (R b) @ [ Set (i, Op (Add, R i, K 1)); Goto "f:sum" ]);
-      label f "f:sum_";
+      (* the commander's first byte continues the header; the responder's starts At the PID's end *)
       emit f
-        ([ Set (i, K 0) ] @ byte_i
-        @ (if cmd then [ Put (tx, char (R b), None) ] else [ Set (x, Op (Sub, R th.lo, K at_margin)); Wait ([], Some (At_t x, None)); Put (tx, char (R b), Some th.lo) ])
-        @ [ Set (i, K 1) ]);
+        ([ Abort (`Port rx) (* the PID's repeating read: our own bytes are not read *); Set (i, K 0) ]
+        @ if cmd then []
+          else byte_i @ add_byte (R b) @ [ Set (x, Op (Sub, R th.lo, K at_margin)); Wait ([], Some (At_t x, None)); Put (tx, char (R b), Some th.lo) ] @ sync k @ [ Set (i, K 1) ]);
       label f "f:resp";
-      emit f ([ If (Op (Eq, R i, R count), [ Goto "f:resp_" ], []) ] @ byte_i @ [ Put (tx, char (R b), None); Set (i, Op (Add, R i, K 1)); Goto "f:resp" ]);
+      emit f ([ If (Op (Eq, R i, R count), [ Goto "f:resp_" ], []) ] @ byte_i @ add_byte (R b) @ [ Put (tx, char (R b), None) ] @ sync k @ [ Set (i, Op (Add, R i, K 1)); Goto "f:resp" ]);
       label f "f:resp_";
-      emit f [ Put (tx, char (Op (Xor, Op (And, R sum, K 0xFF), K 0xFF)), None) ];
+      emit f (Put (tx, char (Op (Xor, Op (And, R sum, K 0xFF), K 0xFF)), None) :: sync k);
       emit f (copy32 dd z);
       emit f [ Set (ph, K 0); Goto "f:wait" ];
       label f "f:sent";
@@ -139,7 +142,10 @@ let node () =
       emit c
         ([ On [ (Flag tx, "f:BitErr") ];
            (* 2.3.1.1, 2.3.1.2: 13 dominant bits, the delimiter, the sync byte, the PID *)
-           Put (tx, mon (K 0x2000) 14, Some tb.lo); Put (tx, char (K 0x55), None); Put (tx, char (R pid), None) ]
+           Put (tx, mon (K 0x2000) 14, Some tb.lo); Put (tx, char (K 0x55), None) ]
+        @ sync k
+        @ [ Put (tx, char (R pid), None) ]
+        @ sync k
         (* tp: the PID's start, 24 bits after the break's (2 + 2 x 10 + 2); th: the header's end *)
         @ add32 k tp tb b24 @ add32 k th tp b10
         (* the next slot from this break *)
