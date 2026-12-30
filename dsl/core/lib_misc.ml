@@ -97,3 +97,13 @@ let stuff ~after ~w ~n ~run ~lb ~bt v k =
    reset shows high (and a rise). A wait or an On at a transaction's
    start comes after them (a start at cycle 0: the benches) *)
 let after_reset = delay 3
+
+(* ---- held-out set 1 (r5-w9-s1) ---- *)
+
+(* a 16-bit register's odd bits packed into its low 8 (bit 2k + 1 to bit
+   k), the rest 0, in place ([inv]: of its complement): the second halves
+   of a line read as half cells, two a bit (S/PDIF's NRZI half slots:
+   a bit's second half a change for a 1) *)
+let odd_bits ?(inv = false) r =
+  let step s m = Set (r, Op (And, Op (Or, R r, Op (Shr, R r, K s)), K m)) in
+  [ Set (r, Op (And, Op (Shr, (if inv then Op (Xor, R r, K 0xFFFF) else R r), K 1), K 0x5555)); step 1 0x3333; step 2 0x0F0F; step 4 0x00FF ]
