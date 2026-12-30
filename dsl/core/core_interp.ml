@@ -649,7 +649,10 @@ let outputs t =
       List.iter
         (fun pt ->
           let po = pout pt in
-          o.(pt.phys) <- { value = tb po.pin_o; enable = tb po.pin_oe || pt.uo })
+          (* a pin several instances place (a clock master's SCK, read
+             back by its slaves): the one that drives it *)
+          let x = { value = tb po.pin_o; enable = tb po.pin_oe || pt.uo } in
+          if x.enable || not o.(pt.phys).enable then o.(pt.phys) <- x)
         inst.cx.ports;
       List.iter
         (fun pt ->
