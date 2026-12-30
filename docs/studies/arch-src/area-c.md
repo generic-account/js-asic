@@ -205,7 +205,8 @@ the OUTC stash 1.5k, the shifter/INS mask in the ALU 9.1k, and the 161 decoded f
 ## 7. Follow-up: scratch variants
 
 The method is the same: barrel_area.sh, applied to variants of the real RTL. The bchan variants
-are in bchan_var.ml, a parameterised copy of bchan.ml; `BCHAN=1 area_gen.exe` builds them. The
+were in bchan_var.ml, a parameterised copy of bchan.ml (`BCHAN=1 area_gen.exe`); its pow2 variant
+became hw/src/bchan.ml at r5 W4 and the copy was deleted. The
 barrel, tport and cond variants are one-line scratch edits, listed below. They were built and then
 reverted, and none is committed. Raw outputs are in area-c-raw/followup/.
 

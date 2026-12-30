@@ -58,7 +58,6 @@ LDX
 STX
 PUSH
 POP
-CHK
 OUT
 AT
 DRV
@@ -71,7 +70,6 @@ PSTAT
 PSTAT_C
 PABORT
 PABORT_C
-OUTC
 INC
 TIME
 SETT
@@ -143,7 +141,6 @@ c_LDX cover
 c_STX cover
 c_PUSH cover
 c_POP cover
-c_CHK cover
 c_OUT cover
 c_AT cover
 c_DRV cover
@@ -156,7 +153,6 @@ c_PSTAT cover
 c_PSTAT_C cover
 c_PABORT cover
 c_PABORT_C cover
-c_OUTC cover
 c_INC cover
 c_TIME cover
 c_SETT cover
@@ -241,7 +237,6 @@ c_LDX: read -define COVER -define NO_INFRA -define COVER_LDX
 c_STX: read -define COVER -define NO_INFRA -define COVER_STX
 c_PUSH: read -define COVER -define NO_INFRA -define COVER_PUSH
 c_POP: read -define COVER -define NO_INFRA -define COVER_POP
-c_CHK: read -define COVER -define NO_INFRA -define COVER_CHK
 c_OUT: read -define COVER -define NO_INFRA -define COVER_OUT
 c_AT: read -define COVER -define NO_INFRA -define COVER_AT
 c_DRV: read -define COVER -define NO_INFRA -define COVER_DRV
@@ -254,7 +249,6 @@ c_PSTAT: read -define COVER -define NO_INFRA -define COVER_PSTAT
 c_PSTAT_C: read -define COVER -define NO_INFRA -define COVER_PSTAT_C
 c_PABORT: read -define COVER -define NO_INFRA -define COVER_PABORT
 c_PABORT_C: read -define COVER -define NO_INFRA -define COVER_PABORT_C
-c_OUTC: read -define COVER -define NO_INFRA -define COVER_OUTC
 c_INC: read -define COVER -define NO_INFRA -define COVER_INC
 c_TIME: read -define COVER -define NO_INFRA -define COVER_TIME
 c_SETT: read -define COVER -define NO_INFRA -define COVER_SETT
@@ -327,7 +321,6 @@ LDX: read -define CHECK_LDX
 STX: read -define CHECK_STX
 PUSH: read -define CHECK_PUSH
 POP: read -define CHECK_POP
-CHK: read -define CHECK_CHK
 OUT: read -define CHECK_OUT
 AT: read -define CHECK_AT
 DRV: read -define CHECK_DRV
@@ -340,7 +333,6 @@ PSTAT: read -define CHECK_PSTAT
 PSTAT_C: read -define CHECK_PSTAT_C
 PABORT: read -define CHECK_PABORT
 PABORT_C: read -define CHECK_PABORT_C
-OUTC: read -define CHECK_OUTC
 INC: read -define CHECK_INC
 TIME: read -define CHECK_TIME
 SETT: read -define CHECK_SETT

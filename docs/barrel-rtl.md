@@ -227,9 +227,8 @@ source; bdecode.ml decodes them with `Bisa`'s field table into `Ctl`:
   sticky flag late (flag 4) when it takes the item. late is seen through
   the port event source (64+p) and PSTAT bit 7; e2e treats it as a fault.
   The delay segment counts cycles whatever the port's tick (f_raw).
-- OUTC / INC (A/B: fused channel ops) → ITEM with wd = the bchan FIFO
-  word popped in W, or IN with the word pushed to the FIFO. A stash holds
-  a popped word over a W replay.
+- INC (a fused channel op) → IN with the word pushed to the FIFO. (OUTC,
+  POP + OUT fused, and its replay stash left at Bisa 6, r5 W4.)
 - DRV p, level → a held segment: count 1, last; the level is the op's
   aux 1:0 (0 low, 1 high, 2 released), not a register (bisa.ml §1).
 - PCFG p, reg, sub, rb / PCFGI p, reg, sub, imm16 → CFG (f[1:0] = reg,
