@@ -136,11 +136,16 @@ let node () =
         [ If (Op (Eq, R ph, K 0), [ Wait ([], Some (At_t k.t, None)); Goto "f:sent" ], []);
           If (R role, [], [ If (Op (Eq, R ph, K 3), [ Goto "f:resp0" ], []); Goto "r:Pid" ]);
           If (Op (Eq, R ph, K 1), [ Goto "c:brk" ], []); Goto "c:pid" ];
+      (* both roles' start: the bit time's range checked (fail Bad_param 0), the tx coder *)
+      label f "f:init";
+      emit f (need_bc @ [ Set (bit_time, R bit_cycles) ] @ set_half @ [ Config (tx, tx_c); If (R role, [ Goto "c:init2" ], [ Goto "r:init2" ]) ]);
       blocks f
       in
       (* ---------------- commander ---------------- *)
       let c = code "c:init" in
-      emit c ([ Set (role, K 1) ] @ need_bc @ [ Set (bit_time, R bit_cycles) ] @ set_half @ [ Config (tx, tx_c); Config (rx, rx_c) ] @ bit_times @ clock_start k @ add32e k tb k.c (K slot_lead));
+      emit c [ Set (role, K 1); Goto "f:init" ];
+      label c "c:init2";
+      emit c ([ Config (rx, rx_c) ] @ bit_times @ clock_start k @ add32e k tb k.c (K slot_lead));
       label c "c:Next";
       emit c
         ([ On []; Abort (`Port tx); Abort (`Port rx); Pop (schedule, el); Pop (schedule, eh) ]
@@ -174,8 +179,10 @@ let node () =
       (* ---------------- responder ---------------- *)
       let c = code "r:init" in
       emit c
-        ([ Set (role, K 0) ] @ need_bc @ [ Set (bit_time, R bit_cycles) ] @ set_half
-        @ [ Config (tx, tx_c); Config (rx, edges); Set (fresh, K 0);
+        [ Set (role, K 0); Goto "f:init" ];
+      label c "r:init2";
+      emit c
+        ([ Config (rx, edges); Set (fresh, K 0);
             Store (es, K 0, Op (And, R f0, K 0x7FF));
             Store (es, K 1, Op (Or, Op (Shr, R f0, K 11), Op (Shl, Op (And, R f1, K 0x3F), K 5)));
             Store (es, K 2, Op (Or, Op (Shr, R f1, K 6), Op (Shl, Op (And, R f2, K 1), K 10)));
@@ -198,6 +205,8 @@ let node () =
       emit c [ report 9; Abort (`Port rx) ];
       label c "r:Asleep" (* a wake-up pulse is 250 us to 5 ms dominant; a responder sees one of 150 us *);
       emit c [ Wait ([ (Level wake_low, None) ], None); report 10; Wait ([ (Level high, None) ], None); Goto "r:Idle" ];
+      label c "r:BadBit" (* the sync byte's bit time out of range *);
+      emit c [ report 7; Goto "r:Idle" ];
       label c "r:Break";
       emit c
         ([ Set (n, K 0);
@@ -212,13 +221,13 @@ let node () =
             Set (b, Op (Add, Op (Shr, R bit_cycles, K 3), Op (Shr, R bit_cycles, K 6))) (* 14.1 % *);
             Set (x, Op (Sub, R bit_cycles, R b));
             Set (b, Op (Add, R bit_cycles, R b));
-            If (Op (Ltu, R q, R x), [ report 7; Goto "r:Idle" ], []);
-            If (Op (Ltu, R b, R q), [ report 7; Goto "r:Idle" ], []);
+            If (Op (Ltu, R q, R x), [ Goto "r:BadBit" ], []);
+            If (Op (Ltu, R b, R q), [ Goto "r:BadBit" ], []);
             (* the same limits as constants (bit_cycles 2600..5700: q in
                2236..6501 passed the two above): the bounds the schedule
                check takes for the measured bit's Rate *)
-            If (Op (Ltu, R q, K 2236), [ report 7; Goto "r:Idle" ], []);
-            If (Op (Geu, R q, K 6502), [ report 7; Goto "r:Idle" ], []);
+            If (Op (Ltu, R q, K 2236), [ Goto "r:BadBit" ], []);
+            If (Op (Geu, R q, K 6502), [ Goto "r:BadBit" ], []);
             Set (bit_time, R q) ]
         @ set_half @ bit_times
         @ [ Abort (`Port rx); Config (rx, rx_c); Config (tx, tx_c) ]

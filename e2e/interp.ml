@@ -548,6 +548,8 @@ let clear_conflict t x = R.clear_conflict t.i x
 
 let isa = lazy (try Rtl.isa_probe () with e -> Error ("probe raised " ^ Printexc.to_string e))
 
+let traces_n = ref 0
+
 let result t =
   match t.rtl with
   | None -> ("SKIP", if t.note = "" then "no RTL" else t.note)
@@ -579,7 +581,9 @@ let result t =
           let want = t.ctrace and got = r.trace in
           (match Sys.getenv_opt "E2E_TRACES" with
           | Some dir ->
-              let f s = Filename.concat dir (Printf.sprintf "%s.%s.%s.trace" t.test t.prog.prog_name s) in
+              (* a test's chips each their own files (two of one program: .1, .2) *)
+              incr traces_n;
+              let f s = Filename.concat dir (Printf.sprintf "%s.%s.%d.%s.trace" t.test t.prog.prog_name !traces_n s) in
               Out_channel.with_open_text (f "interp") (fun oc -> output_string oc (Trace.to_string want));
               Out_channel.with_open_text (f "open") (fun oc -> output_string oc (Trace.to_string t.itrace));
               Out_channel.with_open_text (f "rtl") (fun oc -> output_string oc (Trace.to_string got))
