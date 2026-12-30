@@ -2,8 +2,8 @@
 ; and Cond_spec against the cond unit (hw/src/cond.ml), in Cyclesim:
 ; random legal command streams, every output each cycle.
 (executables
- (names test_port_spec test_cond_spec test_core_interp)
- (modules test_port_spec test_cond_spec test_core_interp)
+ (names test_port_spec test_cond_spec test_core_interp test_ibits)
+ (modules test_port_spec test_cond_spec test_core_interp test_ibits)
  (libraries jscore js_asic hardcaml linecoder protodsl))
 
 (rule
@@ -12,4 +12,5 @@
   (progn
    (run ./test_port_spec.exe 30 1500)
    (run ./test_cond_spec.exe 100 2000)
-   (run ./test_core_interp.exe))))
+   (run ./test_core_interp.exe)
+   (run ./test_ibits.exe))))
