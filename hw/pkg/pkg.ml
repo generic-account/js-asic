@@ -176,7 +176,14 @@ let a8 = mux_pkg "A8" ~threads:8 ~ports:8
 let b = mux_pkg "B" ~threads:6 ~ports:6
 let b8 = mux_pkg "B8" ~threads:6 ~ports:8
 let tier1 = [ "yield"; "cascade"; "hsnap" ]
-let c = { (mux_pkg "C" ~threads:4 ~ports:6) with channels = 6; hw = tier1 }
+(* odr (tport.ml: an open-drain pin's oe from the next state, no static
+   hazard) on every od class of C and R5 *)
+let c =
+  { (mux_pkg "C" ~threads:4 ~ports:6) with
+    channels = 6;
+    hw = tier1;
+    feat = [ (Lead, [ "+odr" ]); (Uio, [ "+odr" ]); (Uo, [ "+od"; "+stamp"; "+odr" ]) ]
+  }
 (* R5, the chip (docs/arch.md): C with the line coder (linecode-2.md
    design S) on all 6 ports: token +coder (tport.ml section 7: x15 and a
    row mux from the chip's bank, bchip 0x3300) *)
@@ -184,7 +191,7 @@ let r5 =
   { (mux_pkg "R5" ~threads:4 ~ports:6) with
     channels = 6;
     hw = tier1;
-    feat = [ (Lead, [ "+coder" ]); (Uio, [ "+coder" ]); (Uo, [ "+od"; "+stamp"; "+coder" ]) ]
+    feat = [ (Lead, [ "+coder"; "+odr" ]); (Uio, [ "+coder"; "+odr" ]); (Uo, [ "+od"; "+stamp"; "+coder"; "+odr" ]) ]
   }
 
 let all = [ default; a; a8; b; b8; c; r5 ]

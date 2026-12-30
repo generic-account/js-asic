@@ -1,4 +1,4 @@
-(* Port_spec (hw/src/port_spec.ml) over Bits (Port_spec.rtl: tport 5, F8's result register) against the
+(* Port_spec (hw/src/port_spec.ml) over Bits (Port_spec.rtl: tport 6, F8's result register) against the
    real timed port (Tport.Make, Cyclesim) at the default features, and
    again with hs: the same inputs each cycle from reset (random legal
    command streams, pins and nets), every output compared each cycle
@@ -11,8 +11,8 @@
    repeating TX word has n = 16, no keep, no arb; ck: the clock net is a
    square wave whose half period exceeds the hold (no sample edge within
    it); x9 (until) on in 1 config of 3 (a random net), segments with
-   f_mon (Follow, net 3) while plain. Third run ("coder", tport 5 at R5's
-   port features: +coder +hs): x15 on in 2 configs of 3 (din, dout, inv, base at
+   f_mon (Follow, net 3) while plain. Third run ("coder", tport 6 at R5's
+   port features: +coder +hs +odr, the oe a flop): x15 on in 2 configs of 3 (din, dout, inv, base at
    random; plain timing, es / rsy / hs as above), a random bank per seed
    (two library codes packed by Linecoder.pack, or random rows), raw words
    (f[12]). The step is Linecoder.Step in both (no copy). Fourth run
@@ -280,10 +280,10 @@ let () =
   let go name m = if only = None || only = Some name then go name m in
   go "default" (module Run (struct let p = Tp.default let hs = false let coder = false let lanes = false let ps = PS.rtl end));
   go "hs" (module Run (struct let p = { Tp.default with feat = { Tp.default.feat with hs = true } } let hs = true let coder = false let lanes = false let ps = PS.rtl end));
-  (* tport 5 at R5's features: the coder (x15 on in 2 configs of 3: din,
+  (* tport 6 at R5's features: odr, the coder (x15 on in 2 configs of 3: din,
      dout, inv, base at random), a random bank (library codes
      packed, or random rows), raw words, hs *)
-  go "coder" (module Run (struct let p = { Tp.default with feat = { Tp.default.feat with hs = true; coder = true } } let hs = true let coder = true let lanes = false let ps = PS.rtl end));
+  go "coder" (module Run (struct let p = { Tp.default with feat = { Tp.default.feat with hs = true; coder = true; odr = true } } let hs = true let coder = true let lanes = false let ps = PS.rtl end));
   (* the proofs' instance (hw/src/tport_props.ml: d = 4, w = 3, tick 2,
      the coder; Port_spec at its params): what a counterexample's scale sees *)
   go "props" (module Run (struct let p = Js_asic.Tport_props.p let hs = true let coder = true let lanes = false let ps = Js_asic.Tport_props.pp end));
