@@ -57,6 +57,9 @@ type t = {
   x_pc : Cs.Reg.t option;
   mutable seen : (int * int) list; (* thread -> the cycle after go its first item was in X *)
   table : Cs.Reg.t option; (* the active slot table *)
+  p_wr : Cs.Node.t option; (* the port bus in W: a write, its op (the cycle-0 rule) *)
+  p_op : Cs.Node.t option;
+  mutable first_wr : int option; (* the sim cycle of the first item written after go *)
   mutable arm : int option; (* go is on its way: the hold, set at the cycle its table applies *)
   (* r4-e2e-start: the closed-loop reference's hooks (e2e/interp.ml):
      each cycle from cycle 0, before it runs, with the bench's levels; and
@@ -67,7 +70,7 @@ type t = {
   uid : int; (* r4-oracles / r4-fuzz3: the chip's number, in creation order (the host's half words, [key_of]) *)
 }
 
-let names = [ "port_flags"; "slot_ctr"; "slot_table"; "sched_vx"; "sched_tidx"; "pcx" ]
+let names = [ "port_flags"; "slot_ctr"; "slot_table"; "sched_vx"; "sched_tidx"; "pcx"; "port_wr"; "port_op" ]
 
 let config = { Cs.Config.default with is_internal_port = Some (fun s -> List.exists (fun n -> List.mem n names) (Hardcaml.Signal.names s)) }
 
@@ -143,6 +146,9 @@ let create img =
       x_pc = Cs.lookup_reg_by_name sim "pcx";
       seen = [];
       table = Cs.lookup_reg_by_name sim "slot_table";
+      p_wr = Cs.lookup_node_by_name sim "port_wr";
+      p_op = Cs.lookup_node_by_name sim "port_op";
+      first_wr = None;
       arm = None;
       on_cycle = (fun _ _ -> ());
       on_host = (fun _ _ _ _ -> ());
@@ -234,6 +240,11 @@ let cycle t =
   let before = if t.arm <> None then tbl () else None in
   if started t && now t >= 0 then t.on_cycle (now t) t.levels;
   sim_cycle t.sim t.i;
+  (* the cycle-0 rule: the port bus's first item write after go (W) *)
+  (match (t.p_wr, t.p_op, t.first_wr) with
+  | Some w, Some op, None when t.go_at > 0 && t.cycle >= t.go_at ->
+      if Bits.to_int (Cs.Node.to_bits w) <> 0 && Bits.to_int (Cs.Node.to_bits op) = Js_asic.Tport.op_item then t.first_wr <- Some t.cycle
+  | _ -> ());
   (* go's table applied at this edge: the next cycle is go's slot-0 cycle *)
   (match t.arm with
   | Some ready when tbl () <> before ->
@@ -351,7 +362,30 @@ let go t =
   (* the hold: the bench's cycle-0 levels until the board is ready *)
   while now t < 0 do
     ignore (cycle t)
-  done
+  done;
+  (* the cycle-0 rule (docs/arch.md section 5): cycle 0 is the cycle the
+     board's first item is written to its port (the port bus in W), as the
+     reference's first Put is at its cycle 0 (its first level on the pad
+     at Core.Window.start's lower end). Seen by the hold: cycle 0 moves
+     back there, the trace so far is restamped and the closed-loop
+     reference catches up the cycles between (the bench's cycle-0 levels);
+     not seen (a board whose threads first wait): the ready cycle. *)
+  match (t.first_wr, t.zero) with
+  | Some w, Some z when w < z ->
+      let d = z - w in
+      t.zero <- Some w;
+      t.trace.rev <-
+        List.map
+          (function
+            | Trace.Pin x -> Trace.Pin { x with t = x.t + d }
+            | Fault x -> Fault { x with t = x.t + d }
+            | Host x when x.t >= 0 -> Host { x with t = x.t + d }
+            | e -> e)
+          t.trace.rev;
+      for k = 0 to d - 1 do
+        t.on_cycle k t.levels
+      done
+  | _ -> ()
 
 (* each started thread: (instance, its declared ready, the cycle after go
    its first item was in X, if it was) *)
