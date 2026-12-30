@@ -12,6 +12,7 @@ let all =
     ("m_sender", { make = Coded.m_sender; min_period = [] });
     ("m_receiver", { make = Coded.m_receiver; min_period = [] });
     ("nrzi_sender", { make = Coded.nrzi_sender; min_period = [] });
-    ("nrzi_receiver", { make = Coded.nrzi_receiver; min_period = [] }) ]
+    ("nrzi_receiver", { make = Coded.nrzi_receiver; min_period = [] });
+    ("keyboard_device", { make = Ps2.keyboard_device; min_period = [ ("clk", 4800) ] }) ]
 
 let find name = List.assoc_opt name all
