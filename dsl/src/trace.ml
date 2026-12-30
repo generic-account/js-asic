@@ -7,11 +7,15 @@
    ==== 1. Events ====
    A trace is a list of events in time order, each stamped with the cycle
    it happens in (60 MHz cycles from the chip's cycle 0; the RTL's cycle 0
-   is its ready cycle: the board's ready cycles after the cycle its slot
-   table takes effect, see hw/src/bhost.ml "go", "first" and "ready"; the
-   bench holds its cycle-0 levels until then, so a bench never drives a
-   line before the chip's threads are ready. Pin changes the RTL makes
-   before its cycle 0 are stamped with negative cycles):
+   is the cycle its first item is written to a port (the port bus in W),
+   as the core reference's first Put is at its cycle 0 (Core.Window.start), or,
+   when no thread writes one by the board's ready cycle (the board's
+   ready cycles after the cycle its slot table takes effect, see
+   hw/src/bhost.ml "go", "first" and "ready"), that cycle; the bench
+   holds its cycle-0 levels until the ready cycle, so a bench never drives
+   a line before the chip's threads are ready (e2e/rtl.ml "go"). Pin
+   changes the RTL makes before its cycle 0 are stamped with negative
+   cycles):
      Pin  (t, pin, level, oe)   pin p (the IR's index: ui 0..7, uo 8..15,
                                 uio 16..23) changes what the chip does to
                                 it in cycle t: drives [level] (oe) or
@@ -41,8 +45,9 @@
    ==== 2. Comparing (reference = the interpreter) ====
    [compare ~tol ref got]: the first divergence, or None.
    - Faults: any Fault in [got] is a divergence.
-   - Pins, per pin: the same sequence of states (level/released). Timing
-     per pin, with [tol p] = { edge; gap; start }: the first change within
+   - Pins, per pin, by its [rule] (section 3; the harness derives them,
+     e2e/rules): the same sequence of states (level/released). An [Edges]
+     pin's timing, with [tol] = { edge; gap; start }: the first change within
      [start] cycles of the reference's (a state both sides have at or
      before cycle 0, an idle level set up before it, is the pin's initial
      state: the change after it counts as the first; a change before cycle
@@ -62,10 +67,12 @@
      past the reference's (reported: [compare_report]'s latencies). [cut]:
      the reference's pins after it are not compared, and the RTL's after
      it only against the reference's left (the RTL's lag at the run's end).
-     [tolerances] derives them from the program's lines: gap = 3 bit
-     times, edge = max 2 (bit/8) (the DSL's timing is exact for the port's
-     edges; the slack is the synchroniser's and the run's phase), start =
-     the gap.
+     A [Clock] pin (a clock the chip drives) is timed as an [Edges] pin up
+     to its first change (and after a later start), then every interval by
+     the caller's [interval] (Core.Window.interval: it may only stretch,
+     within the line's bound), the worst stretch reported. A [Data] pin of
+     such a clock: its states in order and its state before each of the
+     clock's sample edges (the k-th on both sides), not its times.
    - Host: per (op, inst, name), the same sequence of values for push, pop
      (successful ones), write, read of results, start and stop; status
      and level are time-dependent and only the last status of each
@@ -138,66 +145,24 @@ let sample r t (outs : (bool * bool) array) =
         add r.tr (Pin { t; pin = p; level = oe && level; oe })))
     outs
 
-(* ---------------- Tolerances ---------------- *)
+(* ---------------- Pin rules ---------------- *)
 
+(* How a pin is compared (the harness derives them from the program:
+   e2e/rules): [Edges tol]: every change timed by the harness's slack
+   [tol] (section 2); [Clock]: a clock the chip drives (a Clock_out line):
+   its first change as an [Edges] pin's, each interval after by
+   [interval] (Core.Window.interval: it may only stretch, by at most
+   [stretch]; the comparator has no rule of its own); [Data]: a data pin
+   of such a clock: its states in order and its state at each of the
+   clock's [sample] edges (the k-th on both sides), not its times. *)
 type tol = { edge : int; gap : int; start : int }
 
+type rule = Edges of tol | Clock of { tol : tol; stretch : int option } | Data of { clock : int; sample : [ `Rise | `Fall | `Both ] }
+
+(* Core.Window.interval's signature: the comparator's caller passes it *)
+type interval = edge:int -> stretch:int option -> want:int -> got:int -> (int, string) result
+
 let default_tol = { edge = 2; gap = 0; start = 64 }
-
-let rec time_cycles (x : Ir.time) = match x with Ir.Cycles n -> Some n | Cycles_of (_, Some lo) -> time_cycles lo | Cycles_of (_, None) -> None
-
-(* each pin's longest bit time over the lines on it (None: none known) *)
-let bit_times (prog : Ir.program) =
-  let tbl = Hashtbl.create 16 in
-  let add pin c = match c with Some c -> Hashtbl.replace tbl pin (max c (Option.value ~default:0 (Hashtbl.find_opt tbl pin))) | None -> () in
-  List.iter
-    (fun (inst : Ir.instance) ->
-      let phys = Hashtbl.create 8 in
-      List.iter
-        (fun ((p : Ir.pin), ph) ->
-          let i = match ph with Ir.Ui i -> i | Uo i -> 8 + i | Uio i -> 16 + i in
-          Hashtbl.replace phys p.pin_id i;
-          match p.kind with Lanes l -> List.iteri (fun k (q : Ir.pin) -> Hashtbl.replace phys q.pin_id (i + k)) l | _ -> ())
-        inst.pins;
-      let pin_of (p : Ir.pin) = Hashtbl.find_opt phys p.pin_id in
-      let line (l : Ir.line) =
-        let bit =
-          match l.timing with
-          | Period { bit; _ } -> time_cycles bit
-          | Clocked { t_low; t_high; _ } -> ( match (time_cycles t_low, time_cycles t_high) with Some a, Some b -> Some (a + b) | _ -> None)
-          | Clocked_by { min_period; _ } -> time_cycles min_period
-          | Pulses { zero; one; _ } | Symbols { zero; one; _ } ->
-              let sum l = List.fold_left (fun acc (_, t) -> match (acc, time_cycles t) with Some a, Some b -> Some (a + b) | _ -> None) (Some 0) l in
-              ( match (sum zero, sum one) with Some a, Some b -> Some (max a b) | _ -> None)
-        in
-        let pins_of = function None -> [] | Some (p : Ir.pin) -> ( match p.kind with Lanes l -> p :: l | _ -> [ p ]) in
-        let clk = match l.timing with Clocked { clock; _ } | Clocked_by { clock; _ } -> [ clock ] | _ -> [] in
-        List.iter (fun p -> Option.iter (fun i -> add i bit) (pin_of p)) (pins_of l.tx @ pins_of l.rx @ clk)
-      in
-      let rec node (n : Ir.node) =
-        match n with
-        | Send (l, items) | Receive (l, _, items) -> line l; List.iter node items
-        | Expect (_, l) -> List.iter node l
-        | Crc { over; _ } | By_receiver over | Arbitration { over; _ } -> List.iter node over
-        | Stuffed { over; else_; _ } | Chars { over; else_; _ } -> List.iter node over; Option.iter (List.iter node) else_
-        | Monitored { over; else_ } -> List.iter node over; List.iter node else_
-        | Branch (_, a, b) -> List.iter node a; List.iter node b
-        | Wait (_, _, _, l) -> List.iter node l
-        | Machine { states; _ } -> List.iter (fun (_, l) -> List.iter node l) states
-        | Stream { else_; _ } -> Option.iter (List.iter node) else_
-        | Timed { step; else_; _ } -> node step; List.iter node else_ (* lx-timing *)
-        | _ -> ()
-      in
-      List.iter (fun (t : Ir.transaction) -> List.iter node t.body) inst.process.transactions)
-    prog.instances;
-  tbl
-
-let tolerances (prog : Ir.program) =
-  let bt = bit_times prog in
-  fun pin ->
-    match Hashtbl.find_opt bt pin with
-    | Some b when b > 0 -> { edge = max 2 (b / 8); gap = 3 * b; start = max 64 (3 * b) }
-    | _ -> default_tol
 
 (* ---------------- Comparing ---------------- *)
 
@@ -215,7 +180,8 @@ type late = { l_pins : int list; bound : int }
    the start *)
 type latency = { inst : string; tr : string; s_at : int; lpin : int; ref_lat : int; rtl_lat : int; lbound : int }
 
-let compare_pin ?(starts = []) ?cut ?(lat = ref []) ~timed ~tol p want got =
+(* a [Clock] pin's intervals: [interval]; the worst stretch into [worst] *)
+let compare_pin ?(starts = []) ?cut ?(lat = ref []) ?clock ~timed ~tol p want got =
   let name = pin_name p in
   (* the first change: within [start] of the reference's; a change the RTL
      made before its cycle 0 (its ready cycle) counts at cycle 0 *)
@@ -246,7 +212,12 @@ let compare_pin ?(starts = []) ?cut ?(lat = ref []) ~timed ~tol p want got =
             | None, Some pw, Some pg when pw <= 0 && pg <= 0 -> first tw tg
             | None, Some pw, Some pg ->
                 let dw = tw - pw and dg = tg - pg in
-                if dw < tol.gap && abs (dg - dw) > tol.edge then Some (Printf.sprintf "interval %d +- %d" dw tol.edge) else if dg < 1 then Some "a later change" else None
+                match clock with
+                | Some ((interval : interval), stretch, worst) -> (
+                    match interval ~edge:tol.edge ~stretch ~want:dw ~got:dg with
+                    | Ok x -> worst := max !worst x; if dg < 1 then Some "a later change" else None
+                    | Error m -> Some m)
+                | None -> if dw < tol.gap && abs (dg - dw) > tol.edge then Some (Printf.sprintf "interval %d +- %d" dw tol.edge) else if dg < 1 then Some "a later change" else None
           in
           match bad with
           | Some m ->
@@ -255,9 +226,43 @@ let compare_pin ?(starts = []) ?cut ?(lat = ref []) ~timed ~tol p want got =
   in
   go 0 None None (want, got)
 
+(* a [Data] pin: its states in order (untimed), and its state just before
+   each of the clock's sample edges, the k-th on both sides (the clock's
+   own comparison checks the edges' count and times) *)
+let compare_data ?cut ~sample ~clock:(cw, cg) p want got =
+  let name = pin_name p in
+  let edges evs =
+    let rec go prev acc = function
+      | [] -> List.rev acc
+      | (t, s) :: rest ->
+          (* released is high (the pull-up) *)
+          let hi c = c <> '0' in
+          let hit = prev <> '?' && hi prev <> hi s && match sample with `Rise -> hi s | `Fall -> not (hi s) | `Both -> true in
+          go s (if hit then t :: acc else acc) rest
+    in
+    go '?' [] evs
+  in
+  let at evs t = List.fold_left (fun acc (t', s) -> if t' < t then s else acc) 'z' evs in
+  match compare_pin ?cut ~timed:false ~tol:default_tol p want got with
+  | Some d -> Some d
+  | None ->
+      let ew = edges cw and eg = edges cg in
+      let ew = match cut with Some c -> List.filter (fun t -> t <= c) ew | None -> ew in
+      let rec go i = function
+        | tw :: rw, tg :: rg ->
+            let a = at want tw and b = at got tg in
+            if a <> b then Some { where = name; index = i; want = Printf.sprintf "%c at the clock's sample edge %d (cycle %d)" a i tw; got = Printf.sprintf "%c (cycle %d)" b tg; at = tw } else go (i + 1) (rw, rg)
+        | _ -> None
+      in
+      go 0 (ew, eg)
+
 let host_key = function Host { op; inst; name; _ } -> Some (op, inst, name) | _ -> None
 
-let compare_report ?(tol = fun _ -> default_tol) ?(late = fun _ _ -> None) ?cut (want : t) (got : t) =
+(* [rule p] (default [Edges (tol p)]); [interval]: Core.Window.interval
+   (needed by [Clock] pins; without it they are [Edges]); [stretch]: each
+   [Clock] pin's worst stretch, (pin, cycles) *)
+let compare_report ?(tol = fun _ -> default_tol) ?rule ?interval ?(stretch = ref []) ?(late = fun _ _ -> None) ?cut (want : t) (got : t) =
+  let rule = match rule with Some r -> r | None -> fun p -> Edges (tol p) in
   let lat = ref [] in
   let we = events want and ge = events got in
   let we = match cut with Some c -> List.filter (function Pin { t; _ } -> t <= c | _ -> true) we | None -> we in
@@ -271,7 +276,19 @@ let compare_report ?(tol = fun _ -> default_tol) ?(late = fun _ _ -> None) ?cut 
       let pin_divs =
         let starts = List.filter_map (function Host { t; op = "start"; inst; name; _ } when t > 0 -> Option.map (fun l -> (t, l, inst, name)) (late inst name) | _ -> None) we in
         let starts p = List.filter_map (fun (t, l, inst, name) -> if List.mem p l.l_pins then Some (t, l.bound, inst, name) else None) starts in
-        List.filter_map (fun p -> compare_pin ~starts:(starts p) ?cut ~lat ~timed ~tol:(tol p) p (pin_events we p) (pin_events ge p)) pins
+        List.filter_map
+          (fun p ->
+            let w = pin_events we p and g = pin_events ge p in
+            match (rule p, interval) with
+            | Edges tol, _ | Clock { tol; _ }, None -> compare_pin ~starts:(starts p) ?cut ~lat ~timed ~tol p w g
+            | Clock { tol; stretch = m }, Some iv ->
+                let worst = ref 0 in
+                let d = compare_pin ~starts:(starts p) ?cut ~lat ~clock:(iv, m, worst) ~timed ~tol p w g in
+                stretch := (p, !worst) :: !stretch;
+                d
+            | Data { clock; sample }, _ when timed -> compare_data ?cut ~sample ~clock:(pin_events we clock, pin_events ge clock) p w g
+            | Data _, _ -> compare_pin ?cut ~timed ~tol:default_tol p w g)
+          pins
         |> List.sort (fun a b -> compare (if a.at < 0 then max_int else a.at) (if b.at < 0 then max_int else b.at))
       in
       (* host calls *)
@@ -318,4 +335,4 @@ let compare_report ?(tol = fun _ -> default_tol) ?(late = fun _ _ -> None) ?cut 
       let div = match pin_divs with d :: _ -> Some d | [] -> ( match host_div with Some d -> Some d | None -> status_div) in
       (div, List.rev !lat)
 
-let compare ?tol ?late ?cut want got = fst (compare_report ?tol ?late ?cut want got)
+let compare ?tol ?rule ?interval ?late ?cut want got = fst (compare_report ?tol ?rule ?interval ?late ?cut want got)
