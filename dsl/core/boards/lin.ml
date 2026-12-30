@@ -44,6 +44,11 @@ let ms = 60_000
    expired at once and the break word was late @T, cycle 295) *)
 let slot_lead = 1000
 
+(* the waits before an At end this far ahead of it (lib_async's 64 is
+   less than the not-exact wait's overshoot, Lib_async.lead 128, plus the
+   code from the wait to the AT: the PID read and the break were late @T) *)
+let at_margin = 400
+
 (* ID -> PID (2.3.1.3): P0 = ID0 ^ ID1 ^ ID2 ^ ID4, P1 = not (ID1 ^ ID3 ^ ID4 ^ ID5) *)
 let protect x id = [ Set (x, Op (Or, id, Op (Shl, Par (Op (And, id, K 0x17)), K 6))); Set (x, Op (Or, R x, Op (Shl, Op (Xor, Par (Op (And, id, K 0x3A)), K 1), K 7))) ]
 
