@@ -1,1 +1,3 @@
 # NAME SRC E2E_MAX_CYCLES [bench env]: set 2 on the core
+microwire docs/studies/heldout-2-src 400000
+dht22 dsl/heldout 2100000 DHT22_MIN_INTERVAL_US=2900
