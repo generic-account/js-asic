@@ -19,23 +19,8 @@ module Bi = Js_asic.Bisa
 
 let cost ops = List.length ops
 
-(* An op's facts for the issue rule, from its meaning: the registers
-   from Bisa.effects (the RTL's Hz takes the same from its decode:
-   Bdecode's rd_a / rd_b), the rest by class as barrel.ml's Hz has them. *)
-let facts (op : Bi.op) : R.facts =
-  let e = Bi.effects op in
-  let m l = List.fold_left (fun a r -> a lor (1 lsl r)) 0 l in
-  let p = { R.plain with reads = m e.r; writes = m e.w } in
-  let port = { p with port_op = true; port_user = true } in
-  let ctl = { p with control = true } in
-  match op with
-  | Nop | Alu _ | Ldi _ | St _ | Stx _ | Time _ -> p
-  | Crc _ | Ld _ | Ldx _ -> { p with late = true }
-  | Pop _ -> { port with late = true }
-  | Push _ | Out _ | At _ | In _ | Cin _ | Drv _ | Pcfg _ | Pstat _ | Pabort _ | Outc _ | Inc _ -> port
-  | Chk _ | Rdp _ | Evt _ -> { p with port_user = true }
-  | Sett _ | Addt _ | B _ | Bi _ | Dbnz _ | Jmp _ | Call _ | Ret | Done | Fail _ | On _ | Off _ -> ctl
-  | Wait _ -> { ctl with port_user = true }
+(* an op's facts for the issue rule: Bisa.issue_facts, the one definition *)
+let facts : Bi.op -> R.facts = Bi.issue_facts
 
 let facts_of ops = List.map facts ops
 

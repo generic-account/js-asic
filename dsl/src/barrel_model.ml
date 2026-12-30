@@ -300,41 +300,19 @@ let separation = Chip_pkg.Issue_rule.Int.separation
 (* the worst separation after any op *)
 let worst_separation = separation any any
 
-(* A thread with k slots is counted at its evenly spaced part: the
-   largest power of two m <= k, one slot every 8 / m cycles (H6: k = 3
-   slots can't be evenly spaced in 8, and its worst gap is not 8/3; the
-   rest of its slots only make it earlier). The image's slot table
-   (compile/barrel_image.ml) gives every thread m entries exactly 8 / m
-   apart, so this is a bound of the real table: exact for k = 1, 2, 4, 8. *)
-let even_slots k =
-  if k < 1 || k > 8 then invalid_arg "slot count";
-  if k >= 8 then 8 else if k >= 4 then 4 else if k >= 2 then 2 else 1
+(* A thread's issue cycles: hw/pkg/issue_rule.ml [Track], the one
+   definition (the core compiler's schedule check uses it too) *)
+module Tr = Chip_pkg.Issue_rule.Track
 
-let slot_gap k = 8 / even_slots k
+let even_slots = Tr.even_slots
+let slot_gap = Tr.slot_gap
 
-(* The issue cycles of a thread's ops, one after the other: each at its
-   thread's first slot (every [g] cycles from [base]) at or after the
-   previous op's + 1 and every older op's + its separation. Starts as if
-   an op had issued at 0. *)
-type issue = { g : int; mutable base : int; mutable last : (int * facts) list (* newest first *) }
+type issue = Tr.t = { g : int; mutable base : int; mutable last : (int * facts) list (* newest first *) }
 
-let issue_start k = { g = slot_gap k; base = 0; last = [ (0, plain) ] }
-let issue_now st = match st.last with (t, _) :: _ -> t | [] -> 0
-
-let issue st f =
-  let lower = List.fold_left (fun m (t, j) -> max m (t + separation j f)) (issue_now st + 1) st.last in
-  let t = st.base + ((lower - st.base + st.g - 1) / st.g * st.g) in
-  st.last <- (t, f) :: (match st.last with a :: b :: _ -> [ a; b ] | l -> l);
-  t
-
-(* the thread's newest op blocks until [t]: it goes then, and its slots
-   are counted from there *)
-let issue_wait st t =
-  match st.last with
-  | (t0, f) :: older when t > t0 ->
-      st.base <- t;
-      st.last <- (t, f) :: older
-  | _ -> ()
+let issue_start = Tr.start
+let issue_now = Tr.now
+let issue = Tr.issue
+let issue_wait = Tr.wait
 
 (* the cycles a pass of a loop body takes in steady state *)
 let pass_cycles k body =
@@ -354,7 +332,7 @@ let issue_gap k =
   let w = worst_separation in
   (w + g - 1) / g * g
 
-let pipe = 4
+let pipe = Chip_pkg.Pkg.port_pipe
 let accept = Chip_pkg.Pkg.port_accept (* the port's start delay: hw/pkg/pkg.ml, proved by tport_props *)
 
 (* The timing guards (hw/src/barrel.ml, tport.ml section 2; council-1
@@ -396,7 +374,7 @@ let skip_chunks (l : line) n =
     | _ -> Some 16
   in
   Option.map (fun k -> let rec go n = if n <= 0 then [] else let c = min k n in c :: go (n - c) in go n) k
-let sync = 3 (* an IN's data is seen this long after the bit's read: the compiler's figure *)
+let sync = Chip_pkg.Pkg.port_sync
 let fifo_start = 16 (* a send's first item: held until this many bits are queued (or the last) *)
 let gap k = issue_gap k
 

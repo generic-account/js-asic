@@ -281,6 +281,26 @@ and cmp e d a b =
       let rb = opnd e (if ra = d then other else d) b in
       emit e (B.Alu { f = CMP; rd = 0; ra; b = R rb; aux = 0 })
 
+(* x reads a var whose home is register k *)
+let rec reads_reg e k = function
+  | K _ | Pin _ | Ev _ -> false
+  | R x -> home e x = `R k
+  | Op (_, a, b) -> reads_reg e k a || reads_reg e k b
+  | Ext (a, _, _) | Par a | Rev (a, _) | Idx (_, a) -> reads_reg e k a
+
+(* [into e k x] reads register k only before it first writes it (so x may
+   read a var that shares k: registers are shared by vars that do not
+   interfere, and r's own old value) *)
+let rec safe e k x =
+  (not (reads_reg e k x))
+  ||
+  match x with
+  | R _ -> true
+  | Op ((Eq | Ne | Ltu | Geu), a, b) -> safe e k a && not (reads_reg e k b)
+  | Op (_, a, K _) | Ext (a, _, _) | Par a | Rev (a, _) | Idx (_, a) -> safe e k a
+  | Op (_, a, b) -> if need e a >= need e b then safe e k a && not (reads_reg e k b) else safe e k b && not (reads_reg e k a)
+  | K _ | Pin _ | Ev _ -> true
+
 (* a branch to [l] when c is false / true *)
 let branch e ~when_true (c : expr) l =
   match c with
@@ -565,7 +585,7 @@ let rec stmt e (s : stmt) =
   match s with
   | Set (r, x) -> (
       (match home e r with
-      | `R k when not (reads r x) || (match x with Op (_, _, b) -> not (reads r b) | _ -> true) -> into e k x
+      | `R k when safe e k x -> into e k x
       | `R k -> into e 0 x; emit e (B.Alu { f = MOV; rd = k; ra = 0; b = R 0; aux = 0 })
       | `M off -> into e 0 x; emit e (B.St { rd = 0; off }));
       match Hashtbl.find_opt e.flags r.r_id with
@@ -669,6 +689,155 @@ and ex acc = function
 let rec iter_stmts f l = List.iter (fun s -> f s; match s with If (_, a, b) -> iter_stmts f a; iter_stmts f b | _ -> ()) l
 let all_stmts (pr : process) f = List.iter (fun t -> List.iter (fun b -> iter_stmts f b.body) t.blocks) pr.transactions
 
+(* ---- liveness (register allocation) ----
+   Backward over the statements, blocks joined by Goto and the fall
+   through; End goes to every transaction's entry (vars persist between
+   transactions). An On handler can be entered at any op while it is
+   armed (the chip cuts in between ops): at each statement that blocks or
+   writes a var, the live-in of every handler that may be armed there (a
+   forward pass: On replaces the armed set, a handler is entered with what
+   was armed where it fired) is live too, and at an On its handlers'; the
+   other statements change no register, and liveness carries the rest
+   back to the vars' writes. Two vars interfere
+   when both are live at a point (or one is written where the other is
+   live after): the coloring below gives them different registers. *)
+module IS = Set.Make (Int)
+module SS = Set.Make (String)
+
+let rec ex_ids acc = function
+  | R r -> IS.add r.r_id acc
+  | K _ | Pin _ | Ev _ -> acc
+  | Op (_, a, b) -> ex_ids (ex_ids acc a) b
+  | Ext (a, _, _) | Par a | Rev (a, _) | Idx (_, a) -> ex_ids acc a
+
+(* a fixpoint over the blocks: [step get key s v] the value after s from
+   v before it (joining into labels with [join]); [init] the transactions'
+   entries' value *)
+let armed_sets (pr : process) =
+  let at = Hashtbl.create 64 and inb = Hashtbl.create 32 in
+  let get l = try Hashtbl.find inb l with Not_found -> SS.empty in
+  let changed = ref false in
+  let join l v = let o = get l in let n = SS.union o v in if not (SS.equal o n) then (changed := true; Hashtbl.replace inb l n) in
+  let entries = List.filter_map (fun (t : transaction) -> match t.blocks with b :: _ -> Some b.name | [] -> None) pr.transactions in
+  let rec sts key v l = List.fold_left (fun (v, i) s -> (st (key ^ "/" ^ string_of_int i) v s, i + 1)) (v, 0) l |> fst
+  and st key v s =
+    Hashtbl.replace at key (SS.union v (try Hashtbl.find at key with Not_found -> SS.empty));
+    match s with
+    | On hs ->
+        let n = SS.of_list (List.map snd hs) in
+        (* a handler starts with what was armed where it fired, less itself *)
+        SS.iter (fun l -> join l (SS.remove l n)) n;
+        n
+    | If (_, a, b) -> SS.union (sts (key ^ "t") v a) (sts (key ^ "f") v b)
+    | Goto l -> join l v; SS.empty
+    | Wait (evs, dl) ->
+        let cont = List.exists (fun (_, l) -> l = None) evs || (match dl with Some (_, None) -> true | None -> evs = [] | _ -> false) in
+        List.iter (fun (_, l) -> Option.iter (fun l -> join l v) l) evs;
+        (match dl with Some (_, Some l) -> join l v | _ -> ());
+        if cont then v else SS.empty
+    | End _ -> List.iter (fun l -> join l v) entries; SS.empty
+    | _ -> v
+  in
+  let pass () =
+    changed := false;
+    List.iter
+      (fun (t : transaction) ->
+        let rec go = function
+          | [] -> ()
+          | (b : block) :: rest ->
+              let v = sts b.name (get b.name) b.body in
+              (match rest with n :: _ -> join n.name v | [] -> List.iter (fun l -> join l v) entries);
+              go rest
+        in
+        go t.blocks)
+      pr.transactions;
+    (* a handler armed where it fires *)
+    Hashtbl.iter (fun _ v -> SS.iter (fun l -> join l (SS.remove l v)) v) at;
+    !changed
+  in
+  let n = ref 0 in
+  while pass () && !n < 200 do incr n done;
+  fun key -> try Hashtbl.find at key with Not_found -> SS.empty
+
+let interference (pr : process) =
+  let armed = armed_sets pr in
+  let live_in = Hashtbl.create 32 in
+  let li l = try Hashtbl.find live_in l with Not_found -> IS.empty in
+  let entries () = List.fold_left (fun a (t : transaction) -> match t.blocks with b :: _ -> IS.union a (li b.name) | [] -> a) IS.empty pr.transactions in
+  let points = ref [] in
+  let record = ref false in
+  let point l = if !record then points := l :: !points in
+  (* live before [s], given live after it *)
+  let rec st key out (s : stmt) =
+    (* the handlers that can cut in here and find a register changed: at a
+       blocking statement or one that writes a var (the others leave every
+       register as it was); at On, the ones it arms *)
+    let hs = match s with
+      | On l -> SS.of_list (List.map snd l)
+      | Set _ | Crc _ | Get _ | Pop _ | Stamp _ | Put _ | Wait _ | Push _ | Config _ -> armed key
+      | Store _ | If _ | Goto _ | Abort _ | End _ -> SS.empty
+    in
+    let h = SS.fold (fun l a -> IS.union a (li l)) hs IS.empty in
+    let out = IS.union h out in
+    let def r x = point (IS.add r.r_id out); IS.union x (IS.remove r.r_id out) in
+    let b =
+      match s with
+      | Set (r, x) -> def r (ex_ids IS.empty x)
+      | Store (_, i, v) -> ex_ids (ex_ids out i) v
+      | Crc (r, _, x, _) -> point (IS.add r.r_id out); IS.add r.r_id (ex_ids out x)
+      | If (c, a, b) -> ex_ids (IS.union (sts (key ^ "t") out a) (sts (key ^ "f") out b)) c
+      | Goto l -> li l
+      | Config (_, { timing = Rate { a; b }; _ }) -> ex_ids (ex_ids out a) b
+      | Config _ | Abort _ | On _ -> out
+      | Put (_, it, at) ->
+          let o = match it with Word { v; n; _ } -> ex_ids (ex_ids out v) n | Seg { len; _ } -> ex_ids out len in
+          (match at with Some r -> IS.add r.r_id o | None -> o)
+      | Get (_, r, _) | Pop (_, r) | Stamp r -> def r IS.empty
+      | Wait ([], None) -> out
+      | Wait (evs, dl) ->
+          let tgt = function Some l -> li l | None -> out in
+          let x = List.fold_left (fun a (_, l) -> IS.union a (tgt l)) IS.empty evs in
+          (match dl with Some (t, l) -> IS.union (IS.union x (tgt l)) (match t with At_t r -> IS.singleton r.r_id | Within _ -> IS.empty) | None -> x)
+      | Push (_, x) -> ex_ids out x
+      | End _ -> entries ()
+    in
+    let b = IS.union h b in
+    point b;
+    b
+  and sts key out l =
+    let n = List.length l in
+    fst (List.fold_right (fun s (o, i) -> (st (key ^ "/" ^ string_of_int i) o s, i - 1)) l (out, n - 1))
+  in
+  let pass () =
+    let changed = ref false in
+    List.iter
+      (fun (t : transaction) ->
+        let rec go = function
+          | [] -> ()
+          | (b : block) :: rest ->
+              let fall = match rest with n :: _ -> li n.name | [] -> entries () in
+              let x = sts b.name fall b.body in
+              if not (IS.equal x (li b.name)) then (changed := true; Hashtbl.replace live_in b.name x);
+              go rest
+        in
+        go t.blocks)
+      pr.transactions;
+    !changed
+  in
+  let n = ref 0 in
+  while pass () && !n < 200 do incr n done;
+  record := true;
+  ignore (pass ());
+  (match Sys.getenv_opt "RA_LIVE" with
+  | Some v ->
+      let id = List.find_map (fun r -> if r.r_name = v then Some r.r_id else None) pr.regs in
+      Hashtbl.iter (fun l x -> if Option.fold ~none:false ~some:(fun i -> IS.mem i x) id then Printf.eprintf "live in %s\n" l) live_in;
+      List.iter (fun (t : transaction) -> List.iter (fun (b : block) -> Printf.eprintf "armed %s: %s\n" b.name (String.concat "," (SS.elements (armed (b.name ^ "/0")))))  t.blocks) pr.transactions
+  | None -> ());
+  let edges = Hashtbl.create 64 in
+  List.iter (fun p -> IS.iter (fun a -> IS.iter (fun b -> if a <> b then Hashtbl.replace edges (a, b) ()) p) p) !points;
+  fun a b -> Hashtbl.mem edges (a, b)
+
 type program = {
   ops : B.op array;
   meta : meta array;
@@ -700,15 +869,25 @@ let bank ?(rows = Js_asic.Tport.default.rows) (lines : (string * Linecoder.t) li
       Error (Printf.sprintf "%s; the lines: %s" m (String.concat ", " (List.map (fun (p, (c : Linecoder.t)) -> Printf.sprintf "%s %s (%d rows)" p c.name (Linecoder.states c)) lines)))
 
 let lower ?(nregs = 6) ?(packed = fun _ -> None) (pl : place) (pr : process) =
-  (* register allocation: vars (and flags) by weighted use (a block that
-     loops on itself counts 16 times), the most used in r2..r7 *)
+  (* register allocation: vars (and flags) by weighted use (a block on a
+     cycle of one or two blocks, a loop's body, counts 16 times), the most
+     used in r2..r7 *)
   let counts = Hashtbl.create 16 in
   List.iter
     (fun t ->
+      (* the block graph: Gotos and the fall through *)
+      let rec gotos = function Goto l -> [ l ] | If (_, x, y) -> List.concat_map gotos x @ List.concat_map gotos y | _ -> [] in
+      let succ = Hashtbl.create 16 in
+      List.iteri
+        (fun i b ->
+          let fall = if ends_flow b.body then [] else match List.nth_opt t.blocks (i + 1) with Some n -> [ n.name ] | None -> [] in
+          Hashtbl.replace succ b.name (fall @ List.concat_map gotos b.body))
+        t.blocks;
+      let succ_of n = try Hashtbl.find succ n with Not_found -> [] in
+      let hot (b : block) = List.exists (fun c -> c = b.name || List.mem b.name (succ_of c)) (succ_of b.name) in
       List.iter
         (fun b ->
-          let rec self = function Goto l -> l = b.name | If (_, x, y) -> List.exists self x || List.exists self y | _ -> false in
-          let w = if List.exists self b.body then 16 else 1 in
+          let w = if hot b then 16 else 1 in
           List.iter (fun (r, n) -> Hashtbl.replace counts r.r_id ((try Hashtbl.find counts r.r_id with Not_found -> 0) + (w * n))) (List.fold_left uses [] b.body))
         t.blocks)
     pr.transactions;
@@ -763,10 +942,18 @@ let lower ?(nregs = 6) ?(packed = fun _ -> None) (pl : place) (pr : process) =
   (* homes *)
   let page = ref 0 in
   let promoted = ref 0 in
-  List.iteri
-    (fun i r ->
-      if i < nregs then (Hashtbl.replace e.home r.r_id (`R (2 + i)); incr promoted)
-      else (Hashtbl.replace e.home r.r_id (`M !page); incr page))
+  (* the most used first, each in the lowest of r2..r7 that no var it
+     interferes with has; none free: the page *)
+  let conflict = interference pr in
+  let given = ref [] in
+  List.iter
+    (fun r ->
+      let taken = List.filter_map (fun (q, k) -> if conflict r.r_id q then Some k else None) !given in
+      if Sys.getenv_opt "RA_DEBUG" <> None then
+        Printf.eprintf "%s (%d): conflicts %s\n" r.r_name (cnt r) (String.concat " " (List.filter_map (fun q -> if conflict r.r_id q.r_id then Some q.r_name else None) pr.regs));
+      match List.find_opt (fun k -> not (List.mem k taken)) (List.init nregs (fun i -> 2 + i)) with
+      | Some k -> Hashtbl.replace e.home r.r_id (`R k); given := (r.r_id, k) :: !given; incr promoted
+      | None -> Hashtbl.replace e.home r.r_id (`M !page); incr page)
     sorted;
   List.iter (fun r -> if not (Hashtbl.mem e.home r.r_id) then (Hashtbl.replace e.home r.r_id (`M !page); incr page)) pr.regs;
   List.iteri (fun j r -> Hashtbl.replace e.flags r.r_id j) (List.filter (fun r -> r.r_kind = `Flag) pr.regs);
@@ -822,7 +1009,30 @@ let lower ?(nregs = 6) ?(packed = fun _ -> None) (pl : place) (pr : process) =
     | x :: rest -> x :: peep rest
     | [] -> []
   in
-  let l = peep (List.rev e.out) in
+  (* jump threading: a jump to a label whose first op is a JMP goes to that
+     JMP's target (the nested Ifs' JMP chains); then code after an
+     unconditional JMP, DONE or FAIL up to the next label is dropped (it
+     cannot run) *)
+  let is_jmp f = match f 0 with B.Jmp _ -> true | _ -> false in
+  let thread l =
+    let a = Array.of_list l in
+    let at = Hashtbl.create 64 in
+    Array.iteri (fun i x -> match x with L x -> Hashtbl.replace at x i | _ -> ()) a;
+    let rec first i = if i >= Array.length a then None else match a.(i) with L _ -> first (i + 1) | x -> Some x in
+    let rec final seen x =
+      match Option.bind (Hashtbl.find_opt at x) first with
+      | Some (J (f, y, _)) when is_jmp f && not (List.mem y seen) -> final (y :: seen) y
+      | _ -> x
+    in
+    List.map (function J (f, x, m) -> J (f, final [ x ] x, m) | i -> i) l
+  in
+  let rec dead = function
+    | (I ((B.Done | B.Fail _), _) as x) :: rest -> x :: dead (skip rest)
+    | (J (f, _, _) as x) :: rest when is_jmp f -> x :: dead (skip rest)
+    | x :: rest -> x :: dead rest
+    | [] -> []
+  and skip = function L _ :: _ as l -> l | _ :: rest -> skip rest | [] -> [] in
+  let l = peep (dead (thread (peep (List.rev e.out)))) in
   let labels = Hashtbl.create 64 and lab_ids = Hashtbl.create 64 in
   let pc = ref 0 in
   List.iter (function L x -> Hashtbl.replace labels x !pc; if not (Hashtbl.mem lab_ids x) then Hashtbl.replace lab_ids x (Hashtbl.length lab_ids + 1) | _ -> incr pc) l;

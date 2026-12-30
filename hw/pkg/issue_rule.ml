@@ -50,3 +50,46 @@ module Int = Make (struct
   let mux2 c a b = if c then a else b
   let n k = k
 end)
+
+(* The issue cycles of one thread's ops at [bool] / [int] (the compilers'
+   schedule checks: compile/core/core_time.ml, compile/barrel_time.ml via
+   dsl/src/barrel_model.ml): each op at its thread's first slot (every [g]
+   cycles from [base]) at or after the previous op's + 1 and every older
+   op's + [separation]. A thread with k slot entries is counted at its
+   evenly spaced part, m = the largest power of two <= k, one slot every
+   8 / m cycles (H6: the image's slot table, compile/barrel_image.ml,
+   gives every thread m entries exactly 8 / m apart, so this bounds the
+   real table: exact for k = 1, 2, 4, 8). Starts as if an op had issued
+   at 0. *)
+module Track = struct
+  type facts = Int.facts
+
+  let plain = { Int.reads = 0; writes = 0; late = false; port_op = false; port_user = false; control = false }
+
+  let even_slots k =
+    if k < 1 || k > 8 then invalid_arg "slot count";
+    if k >= 8 then 8 else if k >= 4 then 4 else if k >= 2 then 2 else 1
+
+  let slot_gap k = 8 / even_slots k
+
+  type t = { g : int; mutable base : int; mutable last : (int * facts) list (* newest first, the 3 newest *) }
+
+  let start k = { g = slot_gap k; base = 0; last = [ (0, plain) ] }
+  let copy s = { g = s.g; base = s.base; last = s.last }
+  let now st = match st.last with (t, _) :: _ -> t | [] -> 0
+
+  let issue st f =
+    let lower = List.fold_left (fun m (t, j) -> max m (t + Int.separation j f)) (now st + 1) st.last in
+    let t = st.base + ((lower - st.base + st.g - 1) / st.g * st.g) in
+    st.last <- (t, f) :: (match st.last with a :: b :: _ -> [ a; b ] | l -> l);
+    t
+
+  (* the thread's newest op blocks until [t]: it goes then, and its slots
+     are counted from there *)
+  let wait st t =
+    match st.last with
+    | (t0, f) :: older when t > t0 ->
+        st.base <- t;
+        st.last <- (t, f) :: older
+    | _ -> ()
+end

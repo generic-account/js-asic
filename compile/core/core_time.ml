@@ -1,12 +1,13 @@
-(* compile/core: the schedule check, from the study (docs/studies/dsl-core-src/ctime.ml). *)
-(* The schedule check of lowered core code: the fewest slots at which the
+(* The schedule check of lowered core code (from the study's
+   docs/studies/dsl-core-src/ctime.ml): the fewest slots at which the
    real machine meets every slack the core's zero-time semantics leaves
-   (core.ml, "Target"). It explores the program's paths (both ways at
-   every branch and two-source WAIT), op by op with the issue rule
-   (Protodsl.Barrel_model.issue, the RTL's; op facts from
-   compile/barrel_time.ml's [facts]) against each port's timeline (the
-   tport contract: pipe 4, an item accepted 2 cycles before its start,
-   a result readable [sync] after its last read), keeping two clocks:
+   (core.ml, Window). It explores the program's paths (both ways at every
+   branch and two-source WAIT), op by op with the issue rule
+   (hw/pkg/issue_rule.ml: [separation] and the thread's slots, [Track];
+   each op's facts Bisa.issue_facts: the one issue model) against each
+   port's timeline (the tport contract: pipe 4, an item accepted 2 cycles
+   before its start, a result readable [sync] after its last read; the
+   figures of hw/pkg/pkg.ml), keeping two clocks:
    - [lnow], the logical time: the cycle the last blocking op's event
      happened (the semantics' now);
    - [t], the cycle the thread issues its newest op.
@@ -19,14 +20,15 @@
    - an external event (a pin, a cond entry, a channel) is taken to
      come at lnow, the worst case.
    States are memoised at every pc, times relative to t (capped), so
-   loops end when they repeat. *)
+   loops end when they repeat. A shared subroutine (CALL / RET, one
+   level: the LR) is followed inline, its return pc in the state. *)
 module B = Js_asic.Bisa
-module R = Protodsl.Barrel_model
+module Tr = Chip_pkg.Issue_rule.Track
 module L = Core_lower
 
-let pipe = R.pipe
-let accept = R.accept
-let sync = R.sync
+let pipe = Chip_pkg.Pkg.port_pipe
+let accept = Chip_pkg.Pkg.port_accept
+let sync = Chip_pkg.Pkg.port_sync
 let inf = max_int / 4
 
 type it = { start : int; fin : int; n : int; read : bool; rep : bool; last : bool; mutable dep : int (* next deposit; inf: none *) }
@@ -35,17 +37,18 @@ type port = { ti : L.pinfo option; items : it list }
 type st = {
   pc : int;
   t : int;
-  iss : R.issue;
+  iss : Tr.t;
+  lr : int option; (* inside a subroutine: the pc RET goes to *)
   lnow : int;
   ports : (int * port) list;
   tT : int option;
   at : (int * int option) list; (* port -> the T its next item starts at *)
   trail : int list; (* the last jump targets, for reports *)
+  kv : (int * int) list; (* registers of known value (loop counters: [counted]) *)
 }
 
-let copy_iss (s : R.issue) = { R.g = s.g; base = s.base; last = s.last }
-
-let facts = Jscompile.Barrel_time.facts
+let copy_iss = Tr.copy
+let facts = B.issue_facts
 
 exception Miss of string
 
@@ -66,7 +69,7 @@ let key s =
          s.ports)
   in
   (s.pc, rel s.lnow, ports, Option.map (fun v -> max (-1) (rel v)) s.tT, List.sort compare (List.map (fun (p, v) -> (p, Option.map rel v)) s.at),
-   (s.iss.base - s.t) mod (max 1 s.iss.g), List.map (fun (u, f) -> (u - s.t, f)) s.iss.last)
+   (s.iss.base - s.t) mod (max 1 s.iss.g), List.map (fun (u, f) -> (u - s.t, f)) s.iss.last, s.lr, s.kv)
 
 (* drop items that ended and hold no result *)
 let prune s =
@@ -74,7 +77,12 @@ let prune s =
   (* a repeating word's start matters only modulo its repetition: move it up to the present one *)
   let norm x i =
     let np = i.n * (pt x).p_top in
-    if i.rep && i.fin >= inf && np > 0 && i.start < lo - np then { i with start = i.start + ((lo - i.start) / np - 1) * np } else i
+    let i = if i.rep && i.fin >= inf && np > 0 && i.start < lo - np then { i with start = i.start + ((lo - i.start) / np - 1) * np } else i in
+    (* a repeating read's result deposited before lnow and not taken: the
+       reference's Get takes it at lnow too (an overrun both have), and the
+       deposit the target must not miss is the grid's first after lnow: the
+       same with the old deposit moved up the grid to just below lnow *)
+    if i.rep && i.read && i.fin >= inf && np > 0 && i.dep < inf && i.dep < s.lnow then { i with dep = i.dep + ((s.lnow - i.dep) / np * np) } else i
   in
   (* an item that ended before the thread's present cycle t holds nothing
      for later Puts when it is [last] (a Put after it starts afresh) or an
@@ -85,14 +93,65 @@ let prune s =
     List.filteri
       (fun k i -> (i.read && i.dep < inf) || (i.fin > lo && not (i.fin <= s.t && (i.last || k < n - 1)))) l
   in
-  { s with ports = List.map (fun (p, x) -> (p, { x with items = List.map (norm x) (keep x.items) })) s.ports }
+  (* an item that ended well before both clocks (kept for its result): its
+     times are only compared with later ones, so they act as any time below
+     [m] does *)
+  let m = lo - pipe - 1 in
+  let old i = if i.fin < m && i.start < m && (i.dep >= inf || i.dep < m) then { i with start = m; fin = m; dep = (if i.dep >= inf then inf else m) } else i in
+  let s = { s with ports = List.map (fun (p, x) -> (p, { x with items = List.map (fun i -> old (norm x i)) (keep x.items) })) s.ports } in
+  (* lnow is only compared with the items' times, the thread's t and T
+     (each >= [floor]): below them every value of it acts the same, so it
+     is raised to just below them (else a loop whose only waits are a full
+     queue's moves t on and keeps an old lnow: its states never repeat) *)
+  let floor =
+    List.fold_left
+      (fun m (_, x) -> List.fold_left (fun m i -> min m (min i.start (min i.fin i.dep))) m x.items)
+      (match s.tT with Some v -> min s.t v | None -> s.t) s.ports
+  in
+  if s.lnow < floor - 1 then { s with lnow = floor - 1 } else s
 
 (* the end of an item's present repetition after time v *)
 let rep_end (x : port) i v = let np = i.n * (pt x).p_top in if v < i.start then i.start + np else i.start + ((v - i.start) / np + 1) * np
 
+(* Loop counters: the registers an immediate branch or DBNZ tests (r2..r7)
+   are followed while their values are known (LDI, then ALU ops with an
+   immediate, 0..[kv_max]), so a counted loop's branches go the one way its
+   count says (a byte's work after every 8th bit, not after any bit) *)
+let kv_max = 64
+
+let counted (pg : L.program) =
+  Array.fold_left (fun a o -> match o with B.Bi { ra; _ } | B.Dbnz { ra; _ } when ra >= 2 && not (List.mem ra a) -> ra :: a | _ -> a) [] pg.ops
+
+let kv_step cnt kv (op : B.op) =
+  let get r = List.assoc_opt r kv in
+  let v' = match op with
+    | B.Ldi { imm; _ } -> Some imm
+    | B.Alu { f; ra; b = I n; _ } -> (
+        match (get ra, f) with
+        | Some x, B.ADD -> Some ((x + n) land 0xFFFF) | Some x, SUB -> Some ((x - n) land 0xFFFF)
+        | Some x, AND -> Some (x land n) | Some x, OR -> Some (x lor n) | Some x, XOR -> Some (x lxor n)
+        | Some x, SHL -> Some ((x lsl n) land 0xFFFF) | Some x, SHR -> Some (x lsr n) | _ -> None)
+    | B.Alu { f = MOV; ra; _ } -> get ra
+    | B.Dbnz { ra; _ } -> Option.map (fun x -> (x - 1) land 0xFFFF) (get ra)
+    | _ -> None
+  in
+  List.fold_left
+    (fun kv w -> if not (List.mem w cnt) then kv else let kv = List.remove_assoc w kv in match v' with Some v when v <= kv_max -> (w, v) :: kv | _ -> kv)
+    kv (B.effects op).w
+  |> List.sort compare
+
+(* a branch's way when its register is known: Some true taken *)
+let kv_branch kv (op : B.op) =
+  match op with
+  | B.Bi { kind; ra; imm; _ } -> Option.map (fun x -> match kind with Beq -> x = imm | Bne -> x <> imm | Bltu -> x < imm) (List.assoc_opt ra kv)
+  | B.Dbnz { ra; _ } -> Option.map (fun x -> (x - 1) land 0xFFFF <> 0) (List.assoc_opt ra kv)
+  | _ -> None
+
 type result = { ok : bool; why : string; pauses : int; states : int }
 
 let run (pg : L.program) k ~roots =
+  let cnt = counted pg in
+  let trace = Sys.getenv_opt "CT_TRACE" = Some (string_of_int k) in
   let seen = Hashtbl.create 4096 in
   let pauses = ref 0 and states = ref 0 and handlers = ref [] and armed = Hashtbl.create 16 in
   let n = Array.length pg.ops in
@@ -108,23 +167,27 @@ let run (pg : L.program) k ~roots =
         if !states > (match Sys.getenv_opt "CT_BUDGET" with Some v -> int_of_string v | None -> 50_000) then (
           if Sys.getenv_opt "CT_DEBUG" <> None then (
             let h = Hashtbl.create 64 in
-            Hashtbl.iter (fun (pc, _, _, _, _, _, _) () -> Hashtbl.replace h pc (1 + try Hashtbl.find h pc with Not_found -> 0)) seen;
+            Hashtbl.iter (fun (pc, _, _, _, _, _, _, _, _) () -> Hashtbl.replace h pc (1 + try Hashtbl.find h pc with Not_found -> 0)) seen;
             let l = List.sort (fun (_, a) (_, b) -> compare b a) (Hashtbl.fold (fun k v a -> (k, v) :: a) h []) in
             List.iteri (fun i (pc, n) -> if i < 8 then Printf.eprintf "pc %d: %d states\n" pc n) l;
             let pcs = List.filter (fun (k, _) -> k = fst (List.hd l)) [] in ignore pcs;
-            Hashtbl.iter (fun ((pc, ln, ports, _, _, _, _) as _k) () -> if pc = fst (List.hd l) && Random.int 20000 = 0 then Printf.eprintf "  lnow %d ports %d items %s\n" ln (List.length ports) (String.concat ";" (List.map (fun (p, _, its) -> Printf.sprintf "p%d:%s" p (String.concat "," (List.map (fun (a, b, _, _, _, _, d) -> Printf.sprintf "(%d,%d,%d)" a b d) its))) ports))) seen);
+            let shown = ref 0 in
+            Hashtbl.iter (fun ((pc, ln, ports, tt, at, ib, il, lr, _) as _k) () -> if pc = fst (List.hd l) && !shown < 12 then (incr shown; Printf.eprintf "  lnow %d T %s at %d iss %d/%s lr %s items %s\n" ln (match tt with Some v -> string_of_int v | None -> "-") (List.length at) ib (String.concat "," (List.map (fun (u, _) -> string_of_int u) il)) (match lr with Some r -> string_of_int r | None -> "-") (String.concat ";" (List.map (fun (p, _, its) -> Printf.sprintf "p%d:%s" p (String.concat "," (List.map (fun (a, b, _, _, _, _, d) -> Printf.sprintf "(%d,%d,%d)" a b d) its))) ports)))) seen);
           raise (Miss "state budget"));
         try step s with Miss m when not (String.contains m '<') -> raise (Miss (m ^ " via <" ^ String.concat " " (List.map string_of_int s.trail))))
   and issue s op =
     let iss = copy_iss s.iss in
-    let t = R.issue iss (facts op) in
+    let t = Tr.issue iss (facts op) in
     { s with t; iss }
-  and wait_until s v = if v > s.t then (let iss = copy_iss s.iss in R.issue_wait iss v; { s with t = v; iss }) else s
+  and wait_until s v = if v > s.t then (let iss = copy_iss s.iss in Tr.wait iss v; { s with t = v; iss }) else s
   and next s = go { s with pc = s.pc + 1 }
   and at_pc s pc = go { s with pc; trail = (if List.length s.trail > 12 then List.filteri (fun i _ -> i < 12) (pc :: s.trail) else pc :: s.trail) }
   and step s0 =
     let op = pg.ops.(s0.pc) and m = pg.meta.(s0.pc) in
     let s = issue s0 op in
+    let way = kv_branch s.kv op in
+    let s = { s with kv = kv_step cnt s.kv op } in
+    if trace then Printf.eprintf "  pc %d t %d lnow %d %s\n" s.pc s.t s.lnow (B.show op);
     match op with
     | B.Out { p; _ } -> next (put s p m)
     | B.Drv { p; _ } -> next (put s p m)
@@ -143,9 +206,9 @@ let run (pg : L.program) k ~roots =
         let when_ src =
           match B.decode_src src with
           | S_never | S_free -> None
-          | S_t -> Some (match s.tT with Some v -> v | None -> s.lnow + 100000)
+          | S_t -> Some (match s.tT with Some v -> v | None -> max s.lnow s.t + 100000)
           | S_txr p -> Some (match List.filter (fun i -> i.start > s.t) (get_port s p).items with i :: _ -> i.start | [] -> s.lnow)
-          | S_rxv p -> Some (match List.filter (fun i -> i.read && i.dep < inf) (get_port s p).items with i :: _ -> max s.lnow i.dep | [] -> s.lnow + 100000)
+          | S_rxv p -> Some (match List.filter (fun i -> i.read && i.dep < inf) (get_port s p).items with i :: _ -> max s.lnow i.dep | [] -> max s.lnow s.t + 100000)
           | _ -> Some s.lnow (* outside: at once, the worst case *)
         in
         (* T is used by this WAIT only (the lowering sets it again before
@@ -159,16 +222,20 @@ let run (pg : L.program) k ~roots =
     | B.Pop _ | B.Push _ -> next { s with lnow = max s.lnow s.t }
     | B.Cin _ -> next s
     | B.B { cc = Always; target } | B.Jmp { target } -> at_pc s target
-    | B.B { target; _ } | B.Bi { target; _ } | B.Dbnz { target; _ } -> next s; at_pc s target
+    | B.B { target; _ } | B.Bi { target; _ } | B.Dbnz { target; _ } -> (
+        match way with Some true -> at_pc s target | Some false -> next s | None -> next s; at_pc s target)
     | B.On { target; _ } ->
         (* the handler runs from an arbitrary cycle with the ports as configured here, idle (handlers Abort first) *)
         (* one root per handler (its first arming's port timings) *)
         if not (Hashtbl.mem armed target) then (
           Hashtbl.replace armed target ();
-          handlers := { s with pc = target; ports = List.map (fun (p, x) -> (p, { x with items = [] })) s.ports; at = [] } :: !handlers);
+          handlers := { s with pc = target; lr = None; kv = []; ports = List.map (fun (p, x) -> (p, { x with items = [] })) s.ports; at = [] } :: !handlers);
         next s
-    | B.Done | B.Fail _ | B.Ret -> ()
-    | B.Call _ -> raise (Miss "CALL not used by the lowering")
+    | B.Done | B.Fail _ -> ()
+    | B.Call { target } ->
+        if s.lr <> None then raise (Miss (Printf.sprintf "pc %d: a CALL inside a subroutine (one LR)" s.pc));
+        at_pc { s with lr = Some (s.pc + 1) } target
+    | B.Ret -> (match s.lr with Some r -> at_pc { s with lr = None } r | None -> raise (Miss (Printf.sprintf "pc %d: a RET outside a subroutine" s.pc)))
     | _ -> next s
   and put s p m = if (pt (get_port s p)).free then s else put_t s p m
   and put_t s p m =
@@ -234,12 +301,12 @@ let run (pg : L.program) k ~roots =
   in
   try
     List.iter
-      (fun pc -> go { pc; t = 0; iss = R.issue_start k; lnow = 0; ports = []; tT = None; at = []; trail = [] })
+      (fun pc -> go { pc; t = 0; iss = Tr.start k; lr = None; kv = []; lnow = 0; ports = []; tT = None; at = []; trail = [] })
       roots;
     while !handlers <> [] do
       let h = !handlers in
       handlers := [];
-      List.iter (fun s -> go { s with t = 0; lnow = 0; iss = R.issue_start k; tT = None }) h
+      List.iter (fun s -> go { s with t = 0; lnow = 0; iss = Tr.start k; tT = None }) h
     done;
     { ok = true; why = ""; pauses = !pauses; states = !states }
   with Miss why -> { ok = false; why; pauses = !pauses; states = !states }
