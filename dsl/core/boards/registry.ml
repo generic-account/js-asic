@@ -65,7 +65,10 @@ let all =
     ("transmitter", { make = Dmx512.transmitter; min_period = []; assume = [] });
     ("receiver", { make = Dmx512.receiver; min_period = []; assume = [] });
     ("master", { make = Modbus.master; min_period = []; assume = [] });
-    ("lin_node", { make = Lin.node; min_period = []; assume = [] }) ]
+    ("lin_node", { make = Lin.node; min_period = []; assume = [] });
+    (* W7f: 10BASE-T *)
+    ("eth_tx", { make = Eth10.transmitter; min_period = []; assume = [] });
+    ("eth_rx", { make = Eth10.receiver; min_period = []; assume = [] }) ]
   @ List.map (fun (n, make, min_period) -> (n, { make; min_period; assume = [] })) (Misc.all @ Misc_paths.all @ Misc_lower.all @ Misc_fuzz.all)
 
 (* an old instance's core version: the first entry of its process's name
@@ -75,3 +78,10 @@ let lookup (ii : Protodsl.Ir.instance) =
   List.find_map
     (fun (n, r) -> if n <> ii.process.p_name then None else let p = r.make () in if Jscore_compile.Core_barrel.matches ii p then Some (p, r) else None)
     all
+
+(* the host driver's frame FIFO pairs (Host_bytes.pair) of a core
+   version, by the old process's name: the old bytes-then-length pushes
+   become the core's packed words (e2e and the core bench drive them) *)
+let packed = [ ("eth_tx", [ { Jscore.Host_bytes.bytes = "tx_bytes"; length = "tx_length" } ]) ]
+
+let pairs (ii : Protodsl.Ir.instance) = match lookup ii with Some _ -> Option.value ~default:[] (List.assoc_opt ii.process.p_name packed) | None -> []

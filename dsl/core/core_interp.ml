@@ -1000,10 +1000,13 @@ let push t name cname v =
 
 let pop t name cname =
   let c = chan_of t name cname in
-  if Queue.length c.q < c.elt then (c.underrun <- true; None)
+  (* a host pop of nothing is None, no flag (the old interpreter's; the RTL host reads the count first) *)
+  if Queue.length c.q < c.elt then None
   else Some (B.concat_lsb (List.init c.elt (fun _ -> B.of_int ~width:16 (Queue.take c.q))))
 
 let level t name cname = let c = chan_of t name cname in Queue.length c.q / c.elt
+(* the words a host push may add now (Host_bytes driver: no overflow flag) *)
+let room t name cname = let c = chan_of t name cname in c.ch.depth - Queue.length c.q
 let fifo_flags t name cname = let c = chan_of t name cname in (c.overflow, c.underrun)
 let clear_fifo_flags t name cname = let c = chan_of t name cname in c.overflow <- false; c.underrun <- false
 let conflict t x = t.io.conflicts.(index x)
