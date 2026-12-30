@@ -113,7 +113,9 @@ let pp ~name ~tr segs () =
       [ { tr_name = tr;
           blocks =
             [ { name = "go";
-                body = [ Config (io, coder (rate (K 1) (K 1))) ] @ List.map (fun (l, n) -> Put (io, Seg { level = l; len = K n }, None)) segs @ [ delay (total + 3); End None ] } ] } ])
+                body = [ Config (io, coder (rate (K 1) (K 1))) ] @ List.map (fun (l, n) -> Put (io, Seg { level = l; len = K n }, None)) segs
+                  (* the last: released, the port idle after it (no underrun) *)
+                  @ [ Put (io, Seg { level = `Released; len = K 0 }, None); delay (total + 3); End None ] } ] } ])
 
 let pp_a = pp ~name:"pp_a" ~tr:"drive_a" [ (`High, 100); (`Released, 10) ]
 let pp_b = pp ~name:"pp_b" ~tr:"drive_b" [ (`Released, 50); (`Low, 100); (`Released, 10) ]
@@ -151,7 +153,9 @@ let watcher () =
    by ki. d1 carries bits 7 5 3 1, d0 bits 6 4 2 0 (MSB first) *)
 let odd v = List.fold_left (fun a k -> Op (Or, a, Op (Shl, Ext (v, (2 * k) + 1, 1), K k))) (K 0) [ 0; 1; 2; 3 ]
 let even v = List.fold_left (fun a k -> Op (Or, a, Op (Shl, Ext (v, 2 * k, 1), K k))) (K 0) [ 0; 1; 2; 3 ]
-let weave hi lo = List.fold_left (fun a k -> Op (Or, a, Op (Or, Op (Shl, Ext (hi, k, 1), K ((2 * k) + 1)), Op (Shl, Ext (lo, k, 1), K (2 * k))))) (K 0) [ 0; 1; 2; 3 ]
+(* r := the bits of hi and lo interleaved, a step a bit (2 temps an expression) *)
+let weave r hi lo =
+  Set (r, K 0) :: List.concat_map (fun k -> [ Set (r, Op (Or, R r, Op (Shl, Ext (hi, k, 1), K ((2 * k) + 1)))); Set (r, Op (Or, R r, Op (Shl, Ext (lo, k, 1), K (2 * k)))) ]) [ 0; 1; 2; 3 ]
 
 let l_sender () =
   let k = pin "k" and d1 = pin "d1" and d0 = pin "d0" in
@@ -164,7 +168,7 @@ let l_sender () =
                   [ Config (d1, coder ~idle:High ~msb:true (Clock_out { clock = k; a = 6; b = 6; cpol = false; cpha = false; od_clock = false; stretch = None }));
                     Config (d0, coder ~idle:High ~msb:true (rate (K 6) (K 6)));
                     (* hold 20, then both lanes from one exact start (At) *)
-                    Stamp t; Set (t, Op (Add, R t, K 21)); Set (x, odd (R b)); Set (y, even (R b));
+                    Set (x, odd (R b)); Set (y, even (R b)); Stamp t; Set (t, Op (Add, R t, K 21));
                     Put (d1, word ~drive:true ~read:true ~last:true (R x) (K 4), Some t);
                     Put (d0, tx_word ~last:true (R y) 4, Some t); Get (d1, x, 4); End None ] } ] } ])
 
@@ -179,7 +183,7 @@ let l_receiver () =
             [ { name = "go";
                 body =
                   [ Config (e1, ck); Config (e0, ck); Put (e1, rx_word ~last:true 4, None); Put (e0, rx_word ~last:true 4, None);
-                    Get (e1, x, 4); Get (e0, y, 4); Set (r, weave (R x) (R y)); Push (got, R r); End None ] } ] } ])
+                    Get (e1, x, 4); Get (e0, y, 4) ] @ weave r (R x) (R y) @ [ Push (got, R r); End None ] } ] } ])
 
 (* the registry's entries (registry.ml): old name, core version, min periods *)
 let all =

@@ -190,23 +190,18 @@ let fb_sender () =
       let buf = table "buf" (Array.make 64 0) in
       let cut = rises abort in
       let word ~last v = Word { v; n = K 8; drive = true; read = last; check = `No; rep = false; last; raw = false } in
+      (* word i; the last one read back, its Get the frame's end *)
+      let arm = [ after_reset; Abort (`Cond cut); On [ (Fired cut, "Cut") ] ] in
+      let fin = [ Get (tx, x, 8); On []; End None ] in
+      let last_or ~pre k = If (Op (Eq, Op (Add, R i, K 1), R words), [ Put (tx, word ~last:true (Idx (buf, R i)), None) ] @ pre @ fin, Put (tx, word ~last:false (Idx (buf, R i)), None) :: Set (i, Op (Add, R i, K 1)) :: k) in
       [ { tr_name = "fb_send";
           blocks =
             [ { name = "init"; body = [ Config (tx, fb_line High); Set (i, K 0) ] };
               { name = "load"; body = [ If (Op (Eq, R i, R words), [ Goto "Frame" ], []); Pop (fb_out, x); Store (buf, R i, R x); Set (i, Op (Add, R i, K 1)); Goto "load" ] };
               (* the cut armed after the reset cycles (lib_misc after_reset),
                  the frame's first items queued before *)
-              { name = "Frame";
-                body =
-                  [ Set (i, K 0); Put (tx, tx_word (K 0) 1, None);
-                    If (Op (Ne, R words, K 1), [ Put (tx, word ~last:false (Idx (buf, K 0)), None); Set (i, K 1) ], []);
-                    after_reset; Abort (`Cond cut); On [ (Fired cut, "Cut") ] ] };
-              { name = "next";
-                body =
-                  [ If (Op (Eq, Op (Add, R i, K 1), R words), [ Put (tx, word ~last:true (Idx (buf, R i)), None); Get (tx, x, 8); On []; End None ], []);
-                    Put (tx, word ~last:false (Idx (buf, R i)), None);
-                    Set (i, Op (Add, R i, K 1));
-                    Goto "next" ] };
+              { name = "Frame"; body = [ Put (tx, tx_word (K 0) 1, None); Set (i, K 0); last_or ~pre:arm arm ] };
+              { name = "next"; body = [ last_or ~pre:[] [ Goto "next" ] ] };
               { name = "Cut"; body = [ Abort (`Port tx); delay 100; Goto "Frame" ] } ] } ])
 
 let fb_receiver () =
