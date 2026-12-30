@@ -19,6 +19,13 @@ open Lib
 (* the timeout: t := now + max (rc, 600) *)
 let timeout rc t = [ Stamp t; If (Op (Ltu, R rc, K 600), [ Set (t, Op (Add, R t, K 600)) ], [ Set (t, Op (Add, R t, R rc)) ]) ]
 
+(* the entries over a soft flag see its write a cycle or two later (the
+   cascade's filter): a wait right after the write would see the old
+   level and wake at once, so the update waits them out *)
+(* the pads reach the entries and Pin reads 2 cycles late: the first
+   sample waits for the levels driven at start *)
+let settle = Wait ([], Some (Within 2, None))
+
 let pins3 () = (pin "enc_a", pin "enc_b", pin "enc_z")
 
 let quad_decoder () =
@@ -33,13 +40,14 @@ let quad_decoder () =
       let report = [ Push (position, R count); Push (position, R errs); Set (since, K 0) ] in
       [ { tr_name = "track";
           blocks =
-            [ { name = "go"; body = require ~hi:32767 rc 0 @ [ Set (pa, Pin a); Set (pb, Pin b); Set (pz, Pin z) ] };
+            [ { name = "go"; body = require ~hi:32767 rc 0 @ [ Wait ([], Some (Within 4, None)); Set (pa, Pin a); Set (pb, Pin b); Set (pz, Pin z) ] };
               { name = "Track"; body = timeout rc t @ [ Wait ([ (Level moved, None) ], Some (At_t t, Some "report")) ] };
               { name = "step";
                 body =
                   [ Set (na, Pin a); Set (nb, Pin b); Set (nz, Pin z);
-                    If (Op (Xor, Op (Xor, R na, R pa), Op (Xor, R nb, R pb)), [ If (Op (Xor, R na, R pb), [ Set (count, Op (Add, R count, K 1)) ], [ Set (count, Op (Sub, R count, K 1)) ]) ], [ Set (errs, Op (Add, R errs, K 1)) ]);
-                    Set (pa, R na); Set (pb, R nb);
+                    If (Op (Xor, Op (Xor, R na, R pa), Op (Xor, R nb, R pb)), [ If (Op (Xor, R na, R pb), [ Set (count, Op (Add, R count, K 1)) ], [ Set (count, Op (Sub, R count, K 1)) ]) ],
+                        [ If (Op (And, Op (Xor, R na, R pa), Op (Xor, R nb, R pb)), [ Set (errs, Op (Add, R errs, K 1)) ], []) ]);
+                    Set (pa, R na); Set (pb, R nb); settle;
                     If (Op (And, R nz, Op (Xor, R pz, K 1)), [ Push (index_latch, R count); If (R zero_at, [ Set (count, K 0) ], []) ], []);
                     Set (pz, R nz); Set (since, Op (Add, R since, K 1)); If (Op (Eq, R since, K 0), report, []); Goto "Track" ] };
               { name = "report"; body = report @ [ Goto "Track" ] } ] } ])
@@ -65,12 +73,12 @@ let fast ~motion name tr ~fifo ~index () =
             body =
               [ If (ma, [ If (mb, [ Set (errs2, Op (Add, R errs2, K 1)); Goto (st (not sa) (not sb)) ], step (sa = sb) @ [ Goto (st (not sa) sb) ]) ],
                     [ If (mb, step (sa <> sb) @ [ Goto (st sa (not sb)) ],
-                          [ If (Op (And, Pin z, Op (Xor, R pz2, K 1)), [ Push (index2, R count2); If (R zero_at, [ Set (count2, K 0) ], []) ], []); Set (pz2, Pin z); Goto here ]) ]) ] };
+                          [ If (Op (And, Pin z, Op (Xor, R pz2, K 1)), [ Push (index2, R count2); If (R zero_at, [ Set (count2, K 0) ], []) ], []); Set (pz2, Pin z); settle; Goto here ]) ]) ] };
           { name = here ^ "_rep"; body = report @ [ Goto here ] } ]
       in
       [ { tr_name = tr;
           blocks =
-            [ { name = "Init"; body = require ~hi:32767 rc 0 @ [ Set (pz2, Pin z); Set (errs2, K 0);
+            [ { name = "Init"; body = require ~hi:32767 rc 0 @ [ Wait ([], Some (Within 4, None)); Set (pz2, Pin z); Set (errs2, K 0);
                 If (Pin a, [ If (Pin b, [ Goto "S11" ], [ Goto "S10" ]) ], [ If (Pin b, [ Goto "S01" ], [ Goto "S00" ]) ]) ] } ]
             @ state false false @ state false true @ state true false @ state true true } ])
 
@@ -87,9 +95,12 @@ let quad_lean () =
       let moved = entry ~b:(Sentry xb.k) (Sentry xa.k) (fun a _ b _ -> a || b) in
       [ { tr_name = "track_lean";
           blocks =
-            [ { name = "go"; body = require ~hi:32767 rc 0 @ [ Set (la, Pin a); Set (lb, Pin b) ] };
+            [ { name = "go"; body = require ~hi:32767 rc 0 @ [ Wait ([], Some (Within 4, None)); Set (la, Pin a); Set (lb, Pin b) ] };
               { name = "Track"; body = timeout rc t @ [ Wait ([ (Level moved, None) ], Some (At_t t, Some "report")) ] };
-              { name = "step"; body = [ Set (la, Pin a); If (Op (Xor, R la, R lb), [ Set (lcount, Op (Add, R lcount, K 1)) ], [ Set (lcount, Op (Sub, R lcount, K 1)) ]); Set (lb, Pin b); Goto "Track" ] };
+              { name = "step";
+                body =
+                  [ If (Op (And, Op (Eq, Pin a, R la), Op (Eq, Pin b, R lb)), [ settle; Goto "Track" ], []);
+                    Set (la, Pin a); If (Op (Xor, R la, R lb), [ Set (lcount, Op (Add, R lcount, K 1)) ], [ Set (lcount, Op (Sub, R lcount, K 1)) ]); Set (lb, Pin b); settle; Goto "Track" ] };
               { name = "report"; body = [ Push (lposition, R lcount); Goto "Track" ] } ] } ])
 
 let all = [ ("quad_decoder", quad_decoder, []); ("quad_fast", quad_fast, []); ("quad_fast_quiet", quad_fast_quiet, []); ("quad_lean", quad_lean, []) ]
