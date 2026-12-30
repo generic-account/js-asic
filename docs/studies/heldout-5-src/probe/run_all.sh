@@ -16,7 +16,8 @@ L=$(cat ${1:-$P/list[1-4].txt} | awk '!/^#/ && NF')
 echo "$L" | while read -r n src _; do bash "$P/mk.sh" "$n" "$src" > /dev/null; done
 dune build -j ${BUILD_JOBS:-2} $(echo "$L" | awk '{print "./h3build/"$1"/i/main.exe ./h3build/"$1"/e/main.exe"}') 2>&1 | tail -30
 echo "${BASE:-$(git rev-parse --short HEAD 2>/dev/null)} $CHIP_PKG" > "$OUT/base.txt"
-echo "$L" | while read -r n _; do ./_build/default/h3build/$n/i/main.exe -core > "$OUT/$n.core" 2>&1 || true; done
+# the bench env (BIT=13, ...) applies to -core too: a board may size itself from it
+echo "$L" | while read -r n _ _ e; do env $e ./_build/default/h3build/$n/i/main.exe -core > "$OUT/$n.core" 2>&1 || true; done
 run() { side=$1; shift; echo "$L" | xargs -P "${JOBS:-$(nproc)}" -L 1 bash -c '
   n=$0; c=$2; shift 2; s=$(date +%s)
   if [ "'$side'" = interp ]; then env "$@" timeout ${T_TIMEOUT:-3000} ./_build/default/h3build/$n/i/main.exe > "'"$OUT"'/$n.interp" 2>&1; echo "exit $? secs $(( $(date +%s) - s ))" >> "'"$OUT"'/$n.interp"
