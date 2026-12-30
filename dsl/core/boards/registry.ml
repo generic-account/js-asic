@@ -1,6 +1,9 @@
 (* The core version of each old DSL process (by the old process's name),
    with the compiler hints the core does not carry: a Clock_in clock pin's
-   shortest period (the schedule check's top speed). *)
+   shortest period (the schedule check's top speed). Several old processes
+   share a name (the benches' small ones: timer, receiver, ...): an entry
+   is the core version of the one whose host names it has
+   (Core_barrel.matches), and [lookup] takes the first that matches. *)
 type entry = { make : unit -> Jscore.Core.process; min_period : (string * int) list }
 
 let all =
@@ -13,5 +16,12 @@ let all =
     ("m_receiver", { make = Coded.m_receiver; min_period = [] });
     ("nrzi_sender", { make = Coded.nrzi_sender; min_period = [] });
     ("nrzi_receiver", { make = Coded.nrzi_receiver; min_period = [] }) ]
+  @ List.map (fun (n, make, min_period) -> (n, { make; min_period })) Misc.all
 
-let find name = List.assoc_opt name all
+(* an old instance's core version: the first entry of its process's name
+   whose host names match (the one definition e2e, the core bench and
+   corec use) *)
+let lookup (ii : Protodsl.Ir.instance) =
+  List.find_map
+    (fun (n, r) -> if n <> ii.process.p_name then None else let p = r.make () in if Jscore_compile.Core_barrel.matches ii p then Some (p, r) else None)
+    all
