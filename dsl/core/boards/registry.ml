@@ -21,6 +21,10 @@ let all =
     ("nrzi_sender", { make = Coded.nrzi_sender; min_period = [] });
     ("nrzi_receiver", { make = Coded.nrzi_receiver; min_period = [] });
     ("flash_reader", { make = Qspi.flash_reader; min_period = [] });
-    ("sd_host", { make = Sd.sd_host; min_period = [] }) ]
+    ("sd_host", { make = Sd.sd_host; min_period = [] });
+    ("encoder_master", { make = Biss.encoder_master; min_period = [] });
+    ("audio_rx", { make = I2s.rx; min_period = [ ("sck", 20) ] });
+    ("audio_tx", { make = I2s.tx; min_period = [ ("sck", 20) ] });
+    ("audio_clocks", { make = I2s.clocks; min_period = [] }) ]
 
 let find name = List.assoc_opt name all
