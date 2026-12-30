@@ -292,7 +292,13 @@ let resolve = R.resolve
 let default_jitter : (int * int) option ref = ref None
 let jitter_of_string = R.jitter_of_string
 
-type entry = { cond : Core.cond; cfg : CS.cfg; mutable cs : CS.state; mutable clr_fired : bool }
+type entry = { cond : Core.cond; cfg : CS.cfg; mutable cs : CS.state; mutable clr_fired : bool; mutable efix : (I.t * I.t * I.t) option (* step_entry *) }
+
+(* what the last step of a port showed (step_port) *)
+type memo =
+  | No
+  | Fixed of PS.state * PS.inputs (* step s i = s *)
+  | Count of PS.state * PS.inputs * I.t (* step s i = s with gcnt + 1, while gcnt is not this target *)
 
 type port = {
   pin : Core.pin;
@@ -301,6 +307,7 @@ type port = {
   mutable pp : Port_spec.params;
   mutable st : PS.state;
   mutable po : PS.outputs; (* PS.outputs pp st: set with st (set_st) *)
+  mutable memo : memo; (* step_port *)
   mutable bank : I.t list;
   mutable coder : Core.coder option;
   mutable follow : entry option; (* the entry a following segment follows *)
@@ -338,7 +345,7 @@ let find_chan cx (c : Core.chan) =
 
 let entry_level e = tb (CS.out e.cfg e.cs)
 (* a port's outputs are functions of its state: computed once per state *)
-let set_st pt s = pt.st <- s; pt.po <- PS.outputs pt.pp s
+let set_st pt s = pt.st <- s; pt.po <- PS.outputs pt.pp s; pt.memo <- No
 let pout pt = pt.po
 let port_result pt = tb (pout pt).rxv && not pt.rd && pt.cmd <> Some (Tport.op_stop, 0, 0)
 let port_room pt = tb (pout pt).txr && pt.cmd = None
@@ -521,6 +528,7 @@ module Concrete = struct
     | `Cond c ->
         let e = find_entry cx c in
         e.cs <- { e.cs with fired = I.gnd };
+        e.efix <- None;
         e.clr_fired <- true;
         Go ()
 
@@ -578,14 +586,14 @@ let create ?jitter ~(lookup : Ir.instance -> Core.process option) (prog : Ir.pro
               | Some (ip, ph) ->
                   (match ip.kind with Lanes _ -> unsupported "%s: lanes pin %s (core lanes are pins of their own)" ii.i_name p.p_name | _ -> ());
                   let pp = { Port_spec.default with w = 16; tk = 0; sb = 2; rows = 4 } in
-                  { pin = p; phys = index ph; uo = (match ph with Uo _ -> true | _ -> false); pp; st = PS.reset pp; po = PS.outputs pp (PS.reset pp); bank = List.init 4 (fun _ -> I.zero (Linecoder.row_w ~sb:2));
+                  { pin = p; phys = index ph; uo = (match ph with Uo _ -> true | _ -> false); pp; st = PS.reset pp; po = PS.outputs pp (PS.reset pp); memo = No; bank = List.init 4 (fun _ -> I.zero (Linecoder.row_w ~sb:2));
                     coder = None; follow = None; cmd = None; rd = false })
             pr.pins
         in
         (* the host's element width of a channel: the old process's (Core.Host) *)
         let widths = Jscompile.Barrel_image.chans_of ii.process in
         let elt_words n = Hashtbl.fold (fun _ (c : Ir.channel) acc -> if c.chan_name = n then Core.Host.words c.chan_width else acc) widths 1 in
-        let entries = List.map (fun (c : Core.cond) -> { cond = c; cfg = CS.cfg_of ~lut:c.lut c.mode; cs = CS.reset; clr_fired = false }) pr.conds in
+        let entries = List.map (fun (c : Core.cond) -> { cond = c; cfg = CS.cfg_of ~lut:c.lut c.mode; cs = CS.reset; clr_fired = false; efix = None }) pr.conds in
         (* load time (Core.Load): each load-time Config's idle level and
            drive (and od) from before cycle 0 *)
         List.iter
@@ -693,6 +701,67 @@ let outputs t =
 
 (* ---- one cycle ---- *)
 
+(* A port's step is PS.step (a pure function of the state and the
+   inputs), but most cycles of a port repeat the last one, and those are
+   not computed again:
+   - a fixed point (an idle port on still inputs): the last step, from the
+     state now on the same inputs, gave this state: so does this one;
+   - counting (a phase's timer runs): the last step, on the same inputs,
+     changed only the timer, gcnt to gcnt + 1, and did not fire. PS.step
+     reads gcnt only in [fire] (gcnt = the phase's target, [ev.tgt_sc],
+     a function of the other fields) and in gcnt's own next value, so
+     from the same state with another gcnt c (c not the target) it gives
+     the same state with c + 1. (The last gcnt was >= 1, so c + 1 was
+     not the reset value, 1: the step counted, it did not restart.)
+   Inputs are the same when equal but for the time base outside stamp
+   mode (PS.step reads it only into a stamp's result). The port's outputs
+   do not read gcnt. CORE_MEMO_CHECK=1: each skipped step is computed too
+   and compared (also the outputs) *)
+let memo_check = Sys.getenv_opt "CORE_MEMO_CHECK" <> None
+let tzero = I.zero 16
+let veq (a : I.t) b = I.equal a b
+
+let same_inputs (a : PS.inputs) (b : PS.inputs) =
+  veq a.wr b.wr && veq a.op b.op && veq a.f b.f && veq a.wd b.wd && veq a.rd b.rd && veq a.pin_s b.pin_s && veq a.lane_s b.lane_s && veq a.nets b.nets && veq a.tbase b.tbase
+  && (a.bank == b.bank || List.equal veq a.bank b.bank)
+
+let[@cold] memo_differs pt what = failwith (Printf.sprintf "Core_interp: the memo of %s's step differs (%s)" pt.pin.p_name what)
+
+let check_memo pt (i : PS.inputs) s' =
+  if memo_check then (
+    let s = PS.step pt.pp pt.st i in
+    if s <> s' then memo_differs pt "state";
+    if PS.outputs pt.pp s <> pt.po then memo_differs pt "outputs")
+
+let step_port pt (i : PS.inputs) =
+  let key = if I.to_int (I.bit pt.st.mode Tport.m_stamp) = 0 then { i with tbase = tzero } else i in
+  match pt.memo with
+  | Fixed (s, k) when s == pt.st && same_inputs k key -> check_memo pt i s
+  | Count (s, k, tgt) when s == pt.st && (not (veq s.gcnt tgt)) && same_inputs k key ->
+      let s' = { s with gcnt = I.( +:. ) s.gcnt 1 } in
+      check_memo pt i s';
+      pt.st <- s';
+      pt.memo <- Count (s', k, tgt)
+  | _ ->
+      let s = pt.st in
+      let s', ev = PS.step_ev pt.pp s i in
+      if s' = s then pt.memo <- Fixed (s, key) (* the state stays *)
+      else (
+        set_st pt s';
+        if I.to_int s.gcnt >= 1 && (not (I.to_bool ev.fire)) && veq s'.gcnt (I.( +:. ) s.gcnt 1) && { s' with gcnt = s.gcnt } = s then pt.memo <- Count (s', key, ev.tgt_sc))
+
+(* an entry's step (CS.step, pure) likewise: a fixed point on the same
+   sources and clears stays. The time base is read only into the stamp at
+   a rise, and a fixed point has none (its out_prev is its out) *)
+let step_entry e ~a ~b ~tbase =
+  let a = I.of_bool a and b = I.of_bool b and clr = I.of_bool e.clr_fired in
+  match e.efix with
+  | Some (a0, b0, c0) when veq a a0 && veq b b0 && veq clr c0 ->
+      if memo_check && CS.step e.cfg e.cs ~a ~b ~clr_fired:clr ~clr_cnt:I.gnd ~tbase <> e.cs then failwith "Core_interp: the memo of an entry's step differs"
+  | _ ->
+      let s' = CS.step e.cfg e.cs ~a ~b ~clr_fired:clr ~clr_cnt:I.gnd ~tbase in
+      if s' = e.cs then e.efix <- Some (a, b, clr) else (e.cs <- s'; e.efix <- None)
+
 let step t (wire : bool array) =
   let io = t.io in
   let outs = outputs t in
@@ -735,13 +804,13 @@ let step t (wire : bool array) =
             { PS.wr = b1 (pt.cmd <> None); op = bi 2 op; f = bi 14 f; wd = bi 16 wd; rd = b1 pt.rd; pin_s = b1 (pin_s io pt.phys); lane_s = lane_s pt; nets = nets pt; tbase;
               bank = pt.bank }
           in
-          set_st pt @@ PS.step pt.pp pt.st i;
+          step_port pt i;
           pt.cmd <- None;
           pt.rd <- false)
         cx.ports;
       List.iter
         (fun (e, a, b) ->
-          e.cs <- CS.step e.cfg e.cs ~a:(b1 a) ~b:(b1 b) ~clr_fired:(b1 e.clr_fired) ~clr_cnt:I.gnd ~tbase;
+          step_entry e ~a ~b ~tbase;
           e.clr_fired <- false)
         ins)
     t.insts;
