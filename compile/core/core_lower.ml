@@ -1182,7 +1182,7 @@ let lower ?(nregs = 6) ?(packed = fun _ -> None) ?(share = false) (pl : place) (
       (fun r ->
         match pl.reg_id r.r_name with
         | None -> None
-        | Some id -> Some ((id, 0), match Hashtbl.find e.home r.r_id with `R k -> Lay.Reg k | `M o -> Lay.Page o))
+        | Some id -> Some ((id, snd (Host.part r.r_name)), match Hashtbl.find e.home r.r_id with `R k -> Lay.Reg k | `M o -> Lay.Page o))
       pr.regs
   in
   let lconds = List.rev e.lconds in

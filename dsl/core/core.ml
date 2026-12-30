@@ -284,3 +284,24 @@ module Load = struct
               acc (prefix b))
       [] pr.transactions
 end
+
+(* ==== Host: values wider than a word (the one definition) ====
+   The core's registers and FIFO words are 16 bits; the host's values may
+   be wider. A host value of w bits is ceil(w / 16) words, the low word
+   first (hw/src/bhost.ml's split, the page's and the ring's order):
+   - a param, result or var [n] of w > 16 bits is the registers [n] (bits
+     15..0), [n.1] (31..16), [n.2], ...: [part] reads a register's name;
+   - a FIFO element of w > 16 bits is that many words, pushed (popped) in
+     that order; the program pops (pushes) them one by one. *)
+module Host = struct
+  let part name =
+    match String.rindex_opt name '.' with
+    | Some i -> (
+        match int_of_string_opt (String.sub name (i + 1) (String.length name - i - 1)) with
+        | Some k when k > 0 -> (String.sub name 0 i, k)
+        | _ -> (name, 0))
+    | None -> (name, 0)
+
+  let name base k = if k = 0 then base else Printf.sprintf "%s.%d" base k
+  let words w = (w + 15) / 16
+end
