@@ -7,6 +7,6 @@
 
 (executable
  (name test_interp)
- (libraries protodsl protointerp jscore hardcaml protoboards dut_core)
+ (libraries protodsl e2e_peers protointerp jscore hardcaml protoboards dut_core)
  (preprocess
   (pps ppx_proto)))

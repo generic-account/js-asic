@@ -30,6 +30,6 @@
 (executable
  (name oracle_main)
  (flags (:standard -w -a -open Oracle_rtltap))
- (libraries protodsl protoboards protointerp oracle_rtltap e2e hardcaml unix)
+ (libraries protodsl e2e_peers protoboards protointerp oracle_rtltap e2e hardcaml unix)
  (preprocess
   (pps ppx_proto)))

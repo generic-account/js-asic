@@ -10,7 +10,7 @@
 (executable
  (name test_interp)
  (modules :standard \ test_trace)
- (libraries protodsl protointerp jscompile js_asic e2e hardcaml protoboards dut_e2e)
+ (libraries protodsl e2e_peers protointerp jscompile js_asic e2e hardcaml protoboards dut_e2e)
  (preprocess
   (pps ppx_proto)))
 

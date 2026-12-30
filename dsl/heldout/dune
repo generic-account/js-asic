@@ -13,7 +13,7 @@
 
 (executables
  (names test_heldout barrel_check)
- (libraries protodsl protointerp hardcaml dut_interp)
+ (libraries protodsl e2e_peers protointerp hardcaml dut_interp)
  (preprocess
   (pps ppx_proto)))
 

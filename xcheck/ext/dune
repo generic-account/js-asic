@@ -19,6 +19,6 @@
 
 (executable
  (name xcheck_ext)
- (libraries protodsl protointerp js_asic jscompile hardcaml dut_interp)
+ (libraries protodsl e2e_peers protointerp js_asic jscompile hardcaml dut_interp)
  (preprocess
   (pps ppx_proto)))

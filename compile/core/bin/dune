@@ -1,9 +1,7 @@
-; corec: every board instance whose process has a core version
-; (dsl/core/boards/registry.ml), compiled by the core compiler and by
-; today's jsc, side by side (core stmts, words, slots; the image's fit).
+; corec: every core board (dsl/core/boards/registry.ml: each registered
+; program alone, and the boards of several) compiled by the core compiler
+; (core stmts, words, slots; the image's fit); -cert DIR: certificates.
 ; LIST=1: the core code; CT_WHY=1: the schedule check's per-k reasons.
 (executable
  (name corec)
- (libraries protodsl js_asic jscompile protoboards jscore jscore_compile jscore_boards)
- (preprocess
-  (pps ppx_proto)))
+ (libraries js_asic jscompile jscore jscore_compile jscore_boards))

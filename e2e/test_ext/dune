@@ -17,6 +17,6 @@
 
 (executable
  (name test_ext)
- (libraries protodsl protointerp jscompile js_asic e2e hardcaml dut_e2e)
+ (libraries protodsl e2e_peers protointerp jscompile js_asic e2e hardcaml dut_e2e)
  (preprocess
   (pps ppx_proto)))

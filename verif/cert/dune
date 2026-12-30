@@ -4,4 +4,4 @@
  (name cc)
  (modules cc)
  (flags (:standard -w -26-27-32-33-35-37-38-39-69))
- (libraries jscore jscore_boards js_asic jscompile jsverif chip_pkg linecoder protodsl protoboards unix))
+ (libraries jscore jscore_boards js_asic jscompile jsverif chip_pkg linecoder unix))
