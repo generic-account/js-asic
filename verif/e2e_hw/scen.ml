@@ -74,8 +74,16 @@ let port_flags (c : chip) pt =
   select (c.probe "p_flags") ((nf * pt) + nf - 1) (nf * pt)
 ;;
 
-let fault_flags (c : chip) pt =
-  let f = port_flags c pt in
+(* the port at a pin (chip pin numbers, as the default chip's ports): in
+   a pin mux package (R5) the one the image allocates (Bhost pinmux) *)
+let port_at (img : H.image) pin =
+  match img.pinmux with
+  | [] -> pin
+  | l -> Option.value_exn ~message:(Printf.sprintf "no port at pin %d" pin) (List.find_map l ~f:(fun (p, q) -> if q = pin then Some p else None))
+;;
+
+let fault_flags (c : chip) (img : H.image) pin =
+  let f = port_flags c (port_at img pin) in
   List.map Js_asic.Tport.[ fl_under; fl_over; fl_late ] ~f:(bit f) |> reduce ~f:( |: )
 ;;
 
@@ -152,8 +160,8 @@ let uart_tx ~p ~n ~first =
     let since = reg_fb (espec ctx) ~width:12 ~f:(fun x -> mux2 start (one 12) (mux2 (x ==:. 4095) x (x +:. 1))) in
     assert_ ctx "tx_back_to_back"
       ~:((ns >=:. 1) &: (ns <:. n) &: ((start &: (since <>:. 11 * p)) |: (since >:. 11 * p)));
-    assert_ ctx "tx_port_no_fault" ~:(fault_flags c tx_port);
-    assert_ ctx "tx_thread_running" (lsb (c.probe "running"));
+    assert_ ctx "tx_port_no_fault" ~:(fault_flags c img tx_port);
+    assert_ ctx "tx_thread_running" (bit (c.probe "running") (thread_of img "transmitter").tid);
     cover ctx "tx_all_chars" (nf ==:. n);
     finish ctx
   in
@@ -206,8 +214,8 @@ let uart_rx ?(brk = 2 * 16) ?(tag = "") ~p ~n ~dmax ~glitches ~lmax ~gap () =
     assert_ ctx "rx_slot" ~:(push &: (a.addr <>: (of_int ~width:10 ring.base +: uresize np 10)));
     let age = reg_fb (espec ctx) ~width:10 ~f:(fun x -> mux2 (push |: (nsent ==: np)) (zero 10) (x +:. 1)) in
     assert_ ctx (Printf.sprintf "rx_word_within_%d" lmax) (age <:. lmax);
-    assert_ ctx "rx_port_no_fault" ~:(fault_flags c rx_port);
-    assert_ ctx "rx_thread_running" (bit (c.probe "running") 1);
+    assert_ ctx "rx_port_no_fault" ~:(fault_flags c img rx_port);
+    assert_ ctx "rx_thread_running" (bit (c.probe "running") (thread_of img "receiver").tid);
     cover ctx "rx_all_words" (np ==:. n);
     finish ctx
   in
@@ -318,8 +326,8 @@ let spi_target ?(tag = "") ?(reads_only = false) ?(rel = 12) ~hmin ~csetup ~setu
     let since_rise = reg_fb s ~width:8 ~f:(fun x -> mux2 m.cs_fall (zero 8) (mux2 (m.cs_rise |: (x <>:. 0 &: (x <>:. 255))) (x +:. 1) x)) in
     assert_ ctx (Printf.sprintf "spi_miso_released_%d_after_cs" rel) ~:(m.cs_n &: (since_rise >=:. rel) &: oe);
     List.iter [ "sck", m.pad_sck; "mosi", m.pad_mosi; "csn", m.pad_cs_n; "oe", oe; "miso", miso; "rise", m.rise; "pop", pop; "push", push; "din", a.din ] ~f:(fun (n, x) -> ignore (x -- ("dbg_" ^ n) : Signal.t));
-    List.iter [ 0; 15; 16 ] ~f:(fun pt -> assert_ ctx (Printf.sprintf "spi_port%d_no_fault" pt) ~:(fault_flags c pt));
-    assert_ ctx "spi_thread_running" (lsb (c.probe "running"));
+    List.iter [ 0; 15; 16 ] ~f:(fun pt -> assert_ ctx (Printf.sprintf "spi_port%d_no_fault" pt) ~:(fault_flags c img pt));
+    assert_ ctx "spi_thread_running" (bit (c.probe "running") (thread_of img inst).tid);
     cover ctx "spi_write_word" (np ==:. 2);
     cover ctx "spi_read_2_bytes" (rd_bit &: first_tr &: (k ==:. 1) &: (pos ==:. 7));
     finish ctx
