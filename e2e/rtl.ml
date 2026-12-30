@@ -484,6 +484,11 @@ let push t inst name v =
     | None -> Hashtbl.replace half key (v land 255))
   else submit t (H.push_ops f v) (fun _ -> host_ev t "push" inst name (Printf.sprintf "%x" v))
 
+(* a value wider than an int: its words, low first (Bhost.push_ops' order) *)
+let push_words t inst name ~shown ws =
+  let f = fifo t inst name in
+  submit t [ H.Write (H.window f.f_ch, List.concat_map H.le16 ws) ] (fun _ -> host_ev t "push" inst name shown)
+
 (* a packed FIFO's lone last byte goes as a word of its own *)
 let flush_pushes t =
   let mine = Printf.sprintf "%d:" (uid t) in

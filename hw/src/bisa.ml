@@ -221,7 +221,7 @@ type op =
   | Out of { p : int; r : reg; n : count; f : pf; msb : bool }
   | At of { p : int }
   | In of { r : reg; p : int; n : count; al : align }
-  | Drv of { p : int; level : int (* 0 low, 1 high, 2 released *) }
+  | Drv of { p : int; level : int (* 0 low, 1 high, 2 released, 3 released with the level high (a coded line's fresh level) *) }
   | Pcfg of { p : int; reg : int (* 0 mode, 1 a, 2 b, 3 extended *); sub : int; b : src (* I: PCFGI, sub < 4 *) }
   | Pstat of { r : reg; p : int }
   | Pabort of { p : int }
@@ -717,7 +717,7 @@ let show (o : op) =
   | Out { p = pt; r; n; f; msb } -> p "OUT p%d, r%d, %s%s%s" pt r (sn n) (show_pf f) (if msb then " msb" else "")
   | At { p = pt } -> p "AT p%d" pt
   | In { r; p = pt; n; al } -> p "IN r%d, p%d, %s%s" r pt (sn n) (show_al al)
-  | Drv { p = pt; level } -> p "DRV p%d, %s" pt (match level with 0 -> "low" | 1 -> "high" | _ -> "rel")
+  | Drv { p = pt; level } -> p "DRV p%d, %s" pt (match level with 0 -> "low" | 1 -> "high" | 2 -> "rel" | _ -> "rel high")
   | Pcfg { p = pt; reg; sub; b } -> p "PCFG p%d, %s, %s" pt (match reg with 0 -> "mode" | 1 -> "a" | 2 -> "b" | _ -> p "x%d" sub) (sb b)
   | Pstat { r; p = pt } -> p "PSTAT r%d, p%d" r pt
   | Pabort { p = pt } -> p "PABORT p%d" pt
