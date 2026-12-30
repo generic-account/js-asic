@@ -20,6 +20,8 @@ let caps =
     ("modbus_start_bits", 1_200_000) (* r4-fit: two frames and a response timeout *);
     ("cec", 1_000_000);
     ("modbus", 1_000_000) (* r4-fit: done at 976651 (19200 baud, t3.5 121874) *);
+    ("onewire_search", 1_800_000) (* W7c: three AN187 passes, the core done at 1795339 *);
+    ("onewire_match", 1_200_000) (* W7c: two transactions, the core done at 1190536 *);
     ("sd", 900_000) (* W7b: init at 400 kHz, then the block read: ~830k *);
   ]
 
