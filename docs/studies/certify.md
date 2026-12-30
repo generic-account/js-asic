@@ -59,22 +59,25 @@ forked by the solver; each end must be covered by a mode of its cut (one
 validity query), which gives induction with no depth bound. Solver:
 yices (`JS_SMT` overrides; z3 hung on one query, bitwuzla slower).
 
-## 2. Results (local, CHIP_PKG=C and R5, dsl-v4 + r5-w6c)
+## 2. Results (local, CHIP_PKG=C and R5, dsl-v4 19cee1b + r5-w6c)
 
 | instance | C | R5 | first blocker / figures |
 |---|---|---|---|
 | uart.transmitter | PROVED | PROVED | 3 modes, 63 paths, 9 s |
 | uart.receiver, uart_proxy.receiver | PROVED | PROVED | 4 modes, 95 paths, 32-35 s (Window.take, section 3) |
 | qspi.flash_reader | PROVED | PROVED | 6 modes, 56 paths, 12 s |
-| biss.encoder_master, dmx512.receiver, i2s_* audio_tx | REFUTED | REFUTED | Window.abort: the STOP of an Abort of a running port more than 5 cycles after the core's now (the schedule check does not hold it, core.ml; section 2.1) |
-| mdio.mdio_controller | REFUTED (cc) | REFUTED (cc) | put mdio: the item's word (a register kept across the At_t wait; open) |
-| i2s_* audio_rx, spi_pair.spi_target #1 #2 | UNSUPPORTED | UNSUPPORTED | a Clock_in read's timing |
+| mdio.mdio_controller | PROVED | | 6 modes, 111 paths, 92 s (registers kept across the hold: terms; T past 2^15 from its stamp: a hold in steps) |
+| dmx512.receiver, i2s_* audio_tx | REFUTED | REFUTED | Window.abort: the STOP of an Abort of a running port more than 5 cycles after the core's now (the schedule check does not hold it, core.ml; section 2.1) |
+| biss.encoder_master | REFUTED | | 494 s: the ISA does not take the result where the core's Get on ma does (open: cc or compiler) |
+| dmx512.transmitter (checked since W5d) | UNSUPPORTED | UNSUPPORTED | a soft flag (SFLG: a cond entry over a Flag the program sets; no window for its timing) |
+| i2s_* audio_rx | UNSUPPORTED | UNSUPPORTED | a Clock_in read's timing |
 | i2c_pair.i2c_node #1 #2 | UNSUPPORTED | UNSUPPORTED | an arbitrated word (arb) |
 | wiegand.wiegand_reader | timeout (300 s) | timeout | paths: every report's Push races the Fault entry and the host's room |
 | usb_ls.usb_device (R5) | | UNSUPPORTED | a coded line |
 | sent.sent_transmitter | UNSUPPORTED | UNSUPPORTED | LDX (a table) |
 | probe_and_can.swd_host | UNSUPPORTED | UNSUPPORTED | CALL |
-| dmx512.transmitter, i2s_master.audio_clocks, jtag, lin, modbus, sd | UNSUPPORTED | UNSUPPORTED | no slot count: an unchecked image (W5d), never certified |
+| i2s_master.audio_clocks, jtag, lin, modbus, sd | UNSUPPORTED | UNSUPPORTED | no slot count: an unchecked image (W5d), never certified |
+| spi_pair | | | not compiled since W5d (Core.Wiring: two instances on one pin) |
 
 ### 2.1 r5 W6c: condition entries, On, Abort
 
@@ -108,10 +111,21 @@ Each from its one definition:
   width; a narrower var's home stays within the width at a cut when it
   does on the path (the core keeps the low bits);
 - a register that is a term over other slots (e.g. a word built from two
-  vars) is kept as that term at a cut.
+  vars), or equal to the T register, is kept as that term at a cut;
+- a run-time Config puts the pin at its idle level (core.ml): the ISA's
+  DRV of that level right after its PCFGs (core_lower), its level the
+  obligation; without one (core_lower's drv_free pins) only where no
+  segment holds the pin. A load-time Config (Core.Load: the first of the
+  pin in an entry block's prefix) is the image's boot. No window is
+  checked for the idle's cycle (core.ml: "in the next cycle"; open);
+- At_t (W5c's Window.at_t): T within [now, now + 2^15) exactly there,
+  the obligation; a T already past at once (where the mode's ranges do
+  not show it under 2^15 past: UNSUPPORTED). A SETT's T is the cycle
+  within 2^15 of the SETT (mod 2^16), from a TIME or an earlier SETT's T
+  (mdio's hold: 2^14 steps from one stamp).
 
 Mutants (section 4): level-src, abort-drop, cond-clr, on-drop,
-count-spill.
+count-spill, idle-level, at-t-late.
 
 Found by cc (fixed in compile/core): a run-time word count needing both
 temps overwrote the word in temp 0 (i2s audio_tx's low word, `Shl (Ext
@@ -178,7 +192,7 @@ CC_TAKE_WINDOW and CC_HOST_LATE (the diagnostics) are deleted.
 
 `bash verif/cert/mutants.sh OUT [name...]`: each patches compile/core
 (`FILE:SED`, several per mutant), recompiles its boards (uart; qspi,
-biss, i2s_slave for some) with their certificates and runs cc (14/14
+biss, i2s_slave, dmx512, mdio for some) with their certificates and runs cc (16/16
 killed at C):
 
 | mutant | killed by |
@@ -197,6 +211,8 @@ killed at C):
 | cond-clr (the CLR of the next entry) | i2s: abort cond: the CLR of its fired bit |
 | on-drop (no ON) | i2s: structure (OUT where the core takes a result) |
 | count-spill (the spill of section 2.1 off) | i2s audio_tx: the item's word |
+| idle-level (a run-time Config's idle DRV High as Low) | dmx512 tx: DRV 0 after a Config of dmx_tx, its idle is 1 |
+| at-t-late (At_t's SETT at T + 1) | mdio: At_t: T is the core's deadline |
 
 biss and i2s refute unmutated (Window.abort, section 2.1); their
 mutants are killed by another obligation, earlier on the path (biss in

@@ -72,9 +72,14 @@
    same unknown on both sides within its width; a register that is a
    term over other slots is kept as that term at a cut.
 
+   A run-time Config's idle: the ISA's DRV of the idle level after its
+   PCFGs (or none where no segment holds the pin). At_t: Window.at_t (T
+   within 2^15 ahead exactly, a T past at once); a SETT's T the cycle
+   within 2^15 of the SETT, from a TIME or an earlier T.
+
    Not yet (UNSUPPORTED, never PROVED): Clock_in read timing, multi-event
-   Waits, arbitrated words (arb), LDX, CALL, lanes, At_t 2^15 or more
-   ahead (W5c), a schedule corec gives no slot count for. *)
+   Waits, arbitrated words (arb), soft flags (SFLG), LDX, CALL, lanes, a
+   schedule corec gives no slot count for. *)
 module S = Jsverif.Smt
 module SC = Jsverif.Smt_comb
 module B = Js_asic.Bisa
@@ -286,7 +291,8 @@ let model_val (v : S.t) =
       | _ -> None)
 
 let assume c = match S.to_bool c with Some true -> () | _ -> p.pc <- c :: p.pc
-let oblige name c = match S.to_bool c with Some true -> () | _ -> p.obl <- (name, c) :: p.obl
+let cur_pc = ref 0 (* the ISA op being paired (traces) *)
+let oblige name c = match S.to_bool c with Some true -> () | _ -> p.obl <- ((if trace > 0 then Printf.sprintf "%s [op %d]" name !cur_pc else name), c) :: p.obl
 
 let fresh_name base =
   let k = Option.value ~default:0 (Hashtbl.find_opt p.cnt base) in
@@ -384,6 +390,7 @@ type port = {
   mutable deps : dep list; (* deposits made or due, not yet taken *)
   mutable rep_next : Lin.t option; (* a repeating read word: its next repetition hunts its edge from *)
   mutable taken : S.t option; (* the result the last take got *)
+  mutable idle_due : int option; (* a run-time Config's idle level (DRV's), not yet driven *)
   cq : ccmd Queue.t;
 }
 
@@ -805,6 +812,7 @@ let rec drain px =
   let isa = px.isa in
   if isa.pc < 0 || isa.pc >= Array.length px.cert.ops then mismatch "the ISA runs off its program (pc %d)" isa.pc;
   let op = px.cert.ops.(isa.pc) in
+  cur_pc := isa.pc;
   if trace > 3 then Printf.eprintf "  isa %d %s\n%!" isa.pc (B.show op);
   let go () = drain px in
   if fire_frozen px then go () else
@@ -842,7 +850,14 @@ let rec drain px =
         List.find_map
           (fun (sv, sl) ->
             match model_val (S.sub rv sv) with
-            | Some k when valid (S.eq rv (S.add sv (S.of_int ~width:16 k))) -> Some (Lin.addk sl (if k >= 32768 then k - 65536 else k))
+            | Some k when valid (S.eq rv (S.add sv (S.of_int ~width:16 k))) ->
+                (* T mod 2^16: the cycle the RTL's signed compare means, the
+                   one within 2^15 of the SETT's (a TIME 2^15 or more
+                   before it, e.g. a hold in steps, wraps) *)
+                let x = x_of t in
+                let near l = valid (S.band (tle (Lin.addk x (-0x8000)) l) (tlt l (Lin.addk x 0x8000))) in
+                List.find_map (fun k' -> let l = Lin.addk sl k' in if near l then Some l else None) [ k - 65536; k; k + 65536 ]
+                |> (function Some l -> Some l | None -> Some (Lin.addk sl (if k >= 32768 then k - 65536 else k)))
             | _ -> None)
           isa.stl
       in
@@ -850,7 +865,11 @@ let rec drain px =
       let tl =
         match (tl, isa.stl) with
         | Some l, _ -> Some l
-        | None, (sv, sl) :: _ ->
+        | None, (sv0, sl0) :: _ ->
+            (* from a TIME or an earlier SETT's T (a hold in steps) *)
+            let x = x_of t in
+            let base_ok (sv, sl) = valid (S.ult (S.sub rv sv) (S.of_int ~width:16 0x8000)) && valid (S.band (tle (Lin.addk x (-0x8000)) sl) (tle sl x)) in
+            let sv, sl = match List.find_opt base_ok isa.stl with Some e -> e | None -> (sv0, sl0) in
             let w = S.sub rv sv in
             if choose (S.ult w (S.of_int ~width:16 0x8000)) then (
               let d = fresh "sett" 32 in
@@ -860,7 +879,7 @@ let rec drain px =
         | None, [] -> None
       in
       let _ = exec px op ~t () in
-      (match tl with Some l -> isa.tl <- Some l | None -> unsup "SETT r%d: a T the validator cannot follow (no TIME plus a constant)" ra);
+      (match tl with Some l -> isa.tl <- Some l; isa.stl <- isa.stl @ [ (rv, l) ] | None -> unsup "SETT r%d: a T the validator cannot follow (no TIME plus a constant)" ra);
       isa.t_rel <- false;
       go ()
   | B.At _ | B.Cin _ | B.Inc _ | B.Pstat _ | B.Call _ | B.Ret ->
@@ -901,7 +920,7 @@ let rec drain px =
       | None -> ()
       | Some _ -> mismatch "op %d: PABORT where the core makes another command on %s" isa.pc pt.pin.p_name)
   | B.Pcfg { p; reg; _ } when B.is_cond_port p -> (
-      if reg <> B.ca_clr then unsup "a cond PCFG (aux %d)" reg;
+      if reg <> B.ca_clr then unsup "a cond PCFG (aux %d%s)" reg (if reg = B.ca_sflg then ": a soft flag, SFLG" else "");
       match Queue.take_opt px.condq with
       | None -> ()
       | Some (Cclr j) ->
@@ -924,9 +943,26 @@ let rec drain px =
             pt.regs <- K.cfg_write isa_params pt.regs ~cfg:x.p_cmd ~f:x.p_f ~wd:x.p_wd;
             go ())
       | _ -> ())
+  | B.Drv { p; level } when (port_k px p).idle_due <> None ->
+      (* a run-time Config puts the pin at its idle level (core.ml): the
+         ISA's DRV of that level, held until the next item *)
+      let pt = port_k px p in
+      let lvl = Option.get pt.idle_due in
+      pt.idle_due <- None;
+      if level <> lvl then mismatch "op %d: DRV %d after a Config of %s, its idle is %d" isa.pc level pt.pin.p_name lvl;
+      let t = issue px op in
+      let x, _ = exec px op ~t () in
+      let f = match S.to_int x.p_f with Some f -> f | None -> unsup "a DRV's flags" in
+      ignore (write_item px pt ~w:(w_of t) ~f ~len:(k0 16));
+      go ()
   | B.Out { p; _ } | B.Drv { p; _ } -> (
       let pt = port_k px p in
       while (match Queue.peek_opt pt.cq with Some (Ccfg _) -> true | _ -> false) do ignore (Queue.take pt.cq) done;
+      (* a Config's idle without a DRV: the pin is at the mode's idle bits
+         (cfg_ok) unless a segment holds it *)
+      (if pt.idle_due <> None then (
+         (match pt.last with Some { seg = true; _ } -> mismatch "op %d: an item after a Config of %s, a segment holding the pin (no idle DRV)" isa.pc pt.pin.p_name | _ -> ());
+         pt.idle_due <- None));
       match Queue.take_opt pt.cq with
       | None -> ()
       | Some (Citem { f; wd; c; len; cfg; what }) ->
@@ -1238,6 +1274,14 @@ let param_fact (cert : cert) (_ : Core.process) (r : Core.reg) ~(page : (int, S.
         if w @ b = [] then None else Some ("pw." ^ r.r_name, S.ands (w @ b))
 
 let snapshot px ~(cpc : Core.stmt list) ~ccur ~cblocks ~(regs : (int, S.t) Hashtbl.t) ~armed =
+  (* a Config's idle the ISA has not driven: the mode's idle bits, unless
+     a segment holds the pin *)
+  List.iter
+    (fun pt ->
+      if pt.idle_due <> None then (
+        (match pt.last with Some { seg = true; _ } -> unsup "a cut before the idle DRV of a Config of %s" pt.pin.p_name | _ -> ());
+        pt.idle_due <- None))
+    px.ports;
   let isa = px.isa in
   if pending px then unsup "a cut with commands of the core the ISA has not made";
   (* the tracker from its newest op *)
@@ -1377,6 +1421,10 @@ let abstract (r : raw) ~(like : mode option) =
     let is_reg = String.length n = 2 && n.[0] = 'r' in
     if (not is_reg) || S.is_const v then None
     else
+      (* the same value as the T register (a deadline kept in a register) *)
+      match List.find_opt (fun (n', (v' : S.t)) -> n' = "tt" && v'.width = v.width && valid (S.eq v v')) raw_of with
+      | Some (n', v') -> Some (Term (S.var ("@" ^ n') v'.width))
+      | None ->
       let vs = term_vars v in
       let slot x = List.find_map (fun (n', (v' : S.t)) -> match v'.node with S.Var y when y = x && n' <> n -> Some (n', v'.width) | _ -> None) raw_of in
       if vs <> [] && List.for_all (fun x -> slot x <> None) vs then
@@ -1606,8 +1654,14 @@ let wait_isa px ~(ev : Core.event option) (dl : (Core.time * Core.label option) 
                let tl = Option.get tl in
                let cr = match !th_ref () with _, _, _, regs, _ -> Option.value ~default:(k0 16) (Hashtbl.find_opt regs r.r_id) in
                oblige "At_t: T is the core's deadline" (S.eq (low16 tl) (S.extract cr 15 0));
-               if not (choose (tle c tl)) then unsup "an At_t deadline before now";
-               px.c <- later px.c tl
+               (* Window.at_t: T within [now, now + 2^15) is reached exactly
+                  there; a T already past (now - T < 2^15, the ISA's signed
+                  compare) at once, now *)
+               let span = Core.Window.at_t_span in
+               if choose (tle c tl) then (
+                 oblige (sp "At_t: T within %d cycles of now (Window.at_t)" span) (tlt tl (Lin.addk c span));
+                 px.c <- later px.c tl)
+               else if not (valid (tlt c (Lin.addk tl span))) then (if trace > 1 then Printf.eprintf "  At_t past: c %s T %s\n%!" (Lin.show c) (Lin.show tl); unsup "an At_t T that may be %d cycles or more past (the mode's ranges)" span)
            | None -> ());
           ignore first;
           `Dl)
@@ -1668,9 +1722,23 @@ module Dsym = struct
      | `K _ -> ());
     let prev = pt.ccfg in
     pt.ccfg <- Some { coder = c; cr; ua; ub };
+    (* a load-time Config (Core.Load: the first of the pin in an entry
+       block's prefix) is the image's boot; any other puts the pin at its
+       idle level (core.ml) *)
+    let is_load =
+      let cpc, ccur, cblocks, _, _ = !th_ref () in
+      match cblocks with
+      | b :: _ when b.Core.name = ccur ->
+          let rec within l k = k > 0 && (l == cpc || match l with _ :: r -> within r (k - 1) | [] -> false) in
+          within b.body (List.length (Core.Load.prefix b))
+          && List.exists (fun ((q : Core.pin), lc) -> q.p_id = p.p_id && lc = c) (Core.Load.configs px.pr)
+      | _ -> false
+    in
+    let prev_idle = pt.idle_due in
+    if not is_load then pt.idle_due <- Some (match c.idle with Low -> 0 | High -> 1 | Released -> 2);
     Queue.add (Ccfg cend) pt.cq;
     drain px;
-    if px.cut then (pt.ccfg <- prev; CI.Blocked ()) else (px.c <- later px.c cend; CI.Go ())
+    if px.cut then (pt.ccfg <- prev; pt.idle_due <- prev_idle; CI.Blocked ()) else (px.c <- later px.c cend; CI.Go ())
 
   let put () _ (p : Core.pin) (item : Core.item) ~at ~ev =
     let px = px () in
@@ -1803,7 +1871,7 @@ let mk_ports (cert : cert) (pr : Core.process) =
   List.map
     (fun ((pn : Core.pin), _) ->
       match List.assoc_opt pn.p_name cert.pins with
-      | Some k -> { pin = pn; k; regs = K.reset isa_params; ph = None; ccfg = None; last = None; deps = []; rep_next = None; taken = None; cq = Queue.create () }
+      | Some k -> { pin = pn; k; regs = K.reset isa_params; ph = None; ccfg = None; last = None; deps = []; rep_next = None; taken = None; idle_due = None; cq = Queue.create () }
       | None -> unsup "pin %s not in the certificate" pn.p_name)
     pr.pins
 
@@ -1875,12 +1943,28 @@ let instance (cert : cert) (pr : Core.process) (m : mode) =
     Hashtbl.replace bvs n v
   in
   List.iter mkbv m.bv;
-  List.iter
-    (fun (n, _, a) ->
-      match a with
-      | Term t -> Hashtbl.replace bvs n (subst_term (fun x -> if x.[0] = '@' then Hashtbl.find_opt bvs (String.sub x 1 (String.length x - 1)) else None) t)
-      | _ -> ())
-    m.bv;
+  (* a term over a slot that is a term too: that one first *)
+  let terms = List.filter_map (fun (n, _, a) -> match a with Term t -> Some (n, t) | _ -> None) m.bv in
+  let made = Hashtbl.create 4 in
+  let rec make depth n t =
+    if depth > List.length terms then unsup "terms over each other at a cut";
+    if not (Hashtbl.mem made n) then (
+      let v =
+        subst_term
+          (fun x ->
+            if x.[0] <> '@' then None
+            else
+              let y = String.sub x 1 (String.length x - 1) in
+              (match List.assoc_opt y terms with Some t' -> make (depth + 1) y t' | None -> ());
+              Hashtbl.find_opt bvs y)
+          t
+      in
+      Hashtbl.replace bvs n v;
+      Hashtbl.replace made n ())
+  in
+  List.iter (fun (n, t) -> make 0 n t) terms;
+  (* a var whose home is a term slot: that term *)
+  List.iter (fun (n, _, a) -> match a with Same h when List.mem_assoc h terms -> Hashtbl.replace bvs n (Hashtbl.find bvs h) | _ -> ()) m.bv;
   let bv n = match Hashtbl.find_opt bvs n with Some v -> v | None -> unsup "no slot %s" n in
   let regs = List.init 8 (fun i -> bv (sp "r%d" i)) in
   let fl = bv "fl" in
@@ -1945,7 +2029,9 @@ let instance (cert : cert) (pr : Core.process) (m : mode) =
   if List.mem_assoc "T" m.tm then (
     let tl = time "T" in
     isa.tl <- Some tl;
-    isa.st <- { isa.st with tt = low16 tl });
+    assume (S.eq isa.st.tt (low16 tl));
+    (* the T register's value is that cycle's (a SETT from it follows it) *)
+    isa.stl <- [ (isa.st.tt, tl) ]);
   List.iter
     (fun pt ->
       let nm = pt.pin.p_name in
