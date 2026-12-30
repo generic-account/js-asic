@@ -12,8 +12,8 @@
    preamble's 8 words, the SOP's 4, a word a nibble, the CRC-32 (the
    barrel's wide CRC, reflected) complemented, EOP, then low 90 cycles
    (tHoldLowBMC) and released. Receiver: a 16-cell hunting word (the
-   preamble's last bit, Sync-1, two bits), the SOP's other 26 cells
-   compared, then a word a symbol, each put before the one before is
+   preamble's last bit, Sync-1, two bits; its result the 16 cells after
+   it), the SOP's other 26 cells compared, then a word a symbol, each put before the one before is
    taken (no deadline after the hunt's: the cells come at the coder's
    rate, edges or none; without the hunt's the schedule check runs
    past 200 s, with it it reports an overrun of the queued word on
@@ -64,8 +64,9 @@ let pd_phy () =
               { name = "Rx_start";
                 body =
                   [ Set (n, K 0); Set (clo, K 0xFFFF); Set (chi, K 0xFFFF); Set (have_lo, K 0); Set (hdr, K 0);
-                    Put (cc, rx 16 hunt_c, None); Put (cc, rx 16 0, None); Wait ([ (Result cc, None) ], Some (Within 25_000, Some "Bad")); Get (cc, x, 16);
-                    Put (cc, rx 10 0, None); Get (cc, x, 16); If (Op (Ne, R x, K rest_lo), [ Goto "Bad" ], []);
+                    (* the hunting word's result: the 16 cells after its pattern *)
+                    Put (cc, rx 16 hunt_c, None); Put (cc, rx 10 0, None); Wait ([ (Result cc, None) ], Some (Within 25_000, Some "Bad")); Get (cc, x, 16);
+                    If (Op (Ne, R x, K rest_lo), [ Goto "Bad" ], []);
                     Put (cc, rx 10 0, None); Get (cc, x, 10); If (Op (Ne, R x, K rest_hi), [ Goto "Bad" ], []) ] };
               { name = "Sym";
                 body =
