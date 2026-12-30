@@ -460,7 +460,9 @@ and bounded s = function
          let nb = List.map meet ls in
          if List.exists (fun (_, (a, b)) -> a > b) nb then `Dead else `Bd (List.sort compare (nb @ List.filter (fun (l, _) -> not (List.mem_assoc l nb)) s.bd))
 
-type result = { ok : bool; why : string; pauses : int; states : int }
+(* take: the longest lag of an IN behind the reference's take on any
+   path (0: no IN), the image's Core.Window.take ~lag *)
+type result = { ok : bool; why : string; pauses : int; states : int; take : int }
 
 let run1 (pg : L.program) k ~roots =
   let cnt = counted pg in
@@ -468,7 +470,7 @@ let run1 (pg : L.program) k ~roots =
   es_map := es_ents pg;
   let trace = Sys.getenv_opt "CT_TRACE" = Some (string_of_int k) in
   let seen = Hashtbl.create 4096 in
-  let pauses = ref 0 and states = ref 0 and handlers = ref [] and armed = Hashtbl.create 16 in
+  let pauses = ref 0 and states = ref 0 and handlers = ref [] and armed = Hashtbl.create 16 and take = ref 0 in
   let n = Array.length pg.ops in
   let rec go s =
     if s.pc < 0 || s.pc >= n then ()
@@ -868,7 +870,8 @@ let run1 (pg : L.program) k ~roots =
                any phase of the port's: the reference takes at lnow, the IN
                when it is issued or readable) *)
             let lag = max (s.t + pipe - s.lnow) (max t_in (lnow0 + sync + s.iss.g - 1) + pipe - lnow0) in
-            let _, hi = Jscore.Core.Window.take ~now:0 in
+            let _, hi = Jscore.Core.Window.take ~now:0 () in
+            take := max !take lag;
             if lag > hi then raise (Miss (Printf.sprintf "pc %d: the IN on port %d takes %d cycles after the reference's Get (past Window.take's %d)" s.pc p lag hi));
             let d2 = overrun_at x i rest in
             (* d2 <= the reference's Get (lnow): it overruns too *)
@@ -888,8 +891,8 @@ let run1 (pg : L.program) k ~roots =
       handlers := [];
       List.iter (fun s -> go { s with t = 0; lnow = 0; iss = Tr.start k; tT = None; ttag = None }) h
     done;
-    { ok = true; why = ""; pauses = !pauses; states = !states }
-  with Miss why -> { ok = false; why; pauses = !pauses; states = !states }
+    { ok = true; why = ""; pauses = !pauses; states = !states; take = !take }
+  with Miss why -> { ok = false; why; pauses = !pauses; states = !states; take = !take }
 
 (* to the fixpoint of [tv_reach]: the most a path adds to a stamp *)
 let run pg k ~roots =

@@ -37,7 +37,7 @@ let missing (ii : Ir.instance) (pr : Co.process) =
 (* the core process is this old process's version: no host name missing *)
 let matches ii pr = missing ii pr = []
 
-type compiled = { inst : Jscompile.Barrel.inst; prog : Core_lower.program option; slots : int option; why : string }
+type compiled = { inst : Jscompile.Barrel.inst; prog : Core_lower.program option; slots : int option; why : string; take : int option (* Window.take's lag at those slots *) }
 
 (* the image's coder bank over the core processes it runs (package R5):
    Ok (bank words, rows used, each code's packed version), or Error
@@ -48,10 +48,10 @@ let bank (prs : (Ir.instance * Co.process) list) =
 let compile ?min_period ?packed ?share ~board (ii : Ir.instance) (pr : Co.process) =
   let base = { Jscompile.Barrel.board; name = ii.i_name; process = ii.process.p_name; lowered = None; error = None; a_words = 0; slots_a = None; alone_a = None; hot_a = None; roundtrip = []; unchecked = None } in
   match missing ii pr with
-  | _ :: _ as l -> { inst = { base with error = Some ("core: host names missing: " ^ String.concat ", " l) }; prog = None; slots = None; why = "" }
+  | _ :: _ as l -> { inst = { base with error = Some ("core: host names missing: " ^ String.concat ", " l) }; prog = None; slots = None; why = ""; take = None }
   | [] -> (
       match Core_lower.lower ?packed ?share (place ?min_period ii) pr with
-      | exception Core_lower.Unsupported m -> { inst = { base with error = Some ("core: " ^ m) }; prog = None; slots = None; why = "" }
+      | exception Core_lower.Unsupported m -> { inst = { base with error = Some ("core: " ^ m) }; prog = None; slots = None; why = ""; take = None }
       | pg ->
           let slots, r = Core_time.slots pg in
           let most = if Jscompile.Barrel_image.max_slots >= 8 then 8 else 4 in
@@ -80,6 +80,7 @@ let compile ?min_period ?packed ?share ~board (ii : Ir.instance) (pr : Co.proces
             prog = Some pg;
             slots;
             why;
+            take = (match slots with Some _ -> Some r.take | None -> None);
           })
 
 (* a program's instances: those [lookup] gives a core process for

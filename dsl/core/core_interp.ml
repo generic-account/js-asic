@@ -345,7 +345,7 @@ type io = {
 }
 
 (* an instance as the thread's rules see it *)
-type cx = { name : string; io : io; ports : port list; entries : entry list; chans : chan list }
+type cx = { name : string; io : io; ports : port list; entries : entry list; chans : chan list; take_lag : int option (* the image's Window.take lag *) }
 
 let b1 = I.of_bool
 let bi w v = I.of_int ~width:w v
@@ -590,7 +590,7 @@ module Concrete = struct
     if not (port_result pt) then Blocked Retry
     else
       let from = match b with Some (Take_from c) -> c | _ -> cx.io.cycle in
-      if take_late && cx.io.cycle < snd (Core.Window.take ~now:from) then Blocked (Take_from from)
+      if take_late && cx.io.cycle < snd (Core.Window.take ?lag:cx.take_lag ~now:from ()) then Blocked (Take_from from)
       else (
         pt.rd <- true;
         Go (CmdI.result ~coder:pt.coder ~lanes:(lanes_on pt) ~n (pout pt).q))
@@ -655,7 +655,7 @@ let reg_get inst (r : Core.reg) = I.to_int (T.reg inst.th r)
 
 (* ---- create ---- *)
 
-let create ?jitter ~(lookup : Ir.instance -> Core.process option) (prog : Ir.program) =
+let create ?jitter ?(take_lag = fun (_ : Ir.instance) -> None) ~(lookup : Ir.instance -> Core.process option) (prog : Ir.program) =
   ignore jitter;
   let io = { cycle = 0; wire1 = Array.make pins true; wire2 = Array.make pins true; conflicts = Array.make pins false } in
   let insts =
@@ -705,7 +705,7 @@ let create ?jitter ~(lookup : Ir.instance -> Core.process option) (prog : Ir.pro
                     set_st pt @@ { pt.st with xc = bi 4 (1 lor (Bool.to_int cpol lsl 1) lor (Bool.to_int cpha lsl 2) lor (Bool.to_int od_clock lsl 3)) }
                 | _ -> ())
           (Core.Load.configs pr);
-        let cx = { name = ii.i_name; io; ports; entries; chans = List.map (fun c -> { ch = c; q = Queue.create (); overflow = false; underrun = false; elt = elt_words c.Core.c_name }) pr.chans } in
+        let cx = { name = ii.i_name; io; ports; entries; take_lag = take_lag ii; chans = List.map (fun c -> { ch = c; q = Queue.create (); overflow = false; underrun = false; elt = elt_words c.Core.c_name }) pr.chans } in
         { cx; pr; th = T.thread pr })
       prog.instances
   in

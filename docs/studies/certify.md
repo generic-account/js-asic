@@ -40,10 +40,11 @@ The cc.ml header lists the pieces; in short:
   `Port_spec.Times` with `Pkg`'s pipe / sync / accept; the core is held
   to that timeline, differing only inside its windows;
 - the world: fresh symbols, the same to both sides; times within 2^28 of
-  each other; a board's `assume` bounds (`Registry`, e.g. uart's
-  `baud_divisor <= 8192`: the port's 12-bit counts; a run-time parameter
-  the compiler cannot refuse; qspi's `dummy` in 1..16: one word); a
-  param within its width (the host's contract, Core.Host: the image does
+  each other; no stated parameter bounds: a range the program requires
+  (`Lib.require`, e.g. uart's `baud_divisor <= 8192`, the port's 12-bit
+  counts; qspi's `dummy` in 1..16, one word) is its own branch to `End`,
+  which cc follows, and a mode keeps the bound where it holds at the cut
+  (the `cfg_ok` rule, as core_time learns it); a param within its width (the host's contract, Core.Host: the image does
   not mask a narrower param's page word; found on qspi's 8-bit
   `address#1`).
 - a mux package (C, R5: 6 ports): the thread's code runs on the ports
@@ -168,32 +169,51 @@ the reference runs in zero time. So a deposit in that lag (a host that
 stalls the receiver's Push while characters arrive) overran on the ISA
 only (REFUTED before W6b).
 
-The semantics now has the window (one figure, Pkg.take_lag): a Get ends
-anywhere in `Core.Window.take ~now = (now, now + take_lag)` from the
-cycle it may; a deposit before the take overruns, so one inside the
-window may or may not. take_lag = Pkg.take_ops (16) ops at the slowest
-grid (8 cycles) = 128. Read by:
-- Core_interp: takes at the window's start (CORE_TAKE=late: at its end);
-- core_time: every IN held to it, from the deposit as timed and from
-  lnow with the deposit at any earlier phase (the event lnow is from may
-  come at any phase); at take_lag = 128 no slot count changes at C or R5
-  (the certificates are byte-identical);
-- cc: the obligation "the take within 128 cycles of the core's".
+The semantics has the window: a Get ends anywhere in
+`Core.Window.take ?lag ~now = (now, now + lag)` from the cycle it may; a
+deposit before the take overruns, so one inside the window may or may
+not. The lag is the image's (r5 W6, INT2's late-take item): core_time's
+longest IN lag behind the reference's take on any path, at the image's
+slot count and grid (Issue_rule), so the tightest true bound; at most
+Pkg.take_lag = Pkg.take_ops (16) ops at the slowest grid (8) = 128, the
+default for an image with none (unchecked). The compiler's result
+carries it (Core_time.result.take, Core_barrel.compiled.take), the
+certificate states it (`take N`), and:
+- Core_interp: takes at the window's start (CORE_TAKE=late: at its end,
+  the image's lag from e2e's compile);
+- core_time: every IN held to Pkg.take_lag, from the deposit as timed and
+  from lnow with the deposit at any earlier phase; the lag it measures is
+  the image's;
+- cc: the obligations "the image's take lag within Pkg.take_lag" and "the
+  take within <the cert's lag> cycles of the core's" (a cert that states
+  less than the code takes is refuted at that IN).
 
-The figure is an owner decision (open): the longest such lag of the
-ported boards at their slot counts is 107 (dmx512.receiver at 1 slot;
-i2s audio_rx 100 at 1, usb_ls 90 at 4, spi_target 59 at 1, biss 43 at 2,
-uart rx 20 at 1). A tighter window costs slots: at 64, i2s audio_rx and
-dmx512.receiver go 1 -> 2 slots and usb_ls 4 -> 8 (R5); at 24, also
-spi_target 1 -> 4, biss 2 -> 8, and dmx512.receiver is refused (34 at 8).
-CC_TAKE_WINDOW and CC_HOST_LATE (the diagnostics) are deleted.
+R5 lags: dmx512.receiver 107 (1 slot), i2s audio_rx 116 (1), qspi 43 (1),
+mdio 26 (2), swd_host 25 (4), uart rx 20 (1), biss 17 (8), dali.monitor
+15, hdlc rx 14, i2c_node 8 (4); every other image 0 (no IN).
+
+CORE_TAKE=late at R5 (the core reference, E2E_CORE=1), against INT2's 27
+PASS->FAIL at 128: with the image's lag every one passes but mdio and
+CAN. The bench was stricter than the spec on pin timing: the reference
+at the late take is one legal run, the chip another, up to the lag
+apart, so e2e (E2e_rules.tolerances ~take) widens each core instance's
+pins' edge slack by its lag at CORE_TAKE=late (qspi, qspi_errors, m1t:
+"interval 33 < 53", Clock_out's may-only-stretch against a late
+reference). Two boards were wrong (a Get raced CS's rise On: the result
+taken late is lost): spi_target (the last write byte: the Write block
+waits on Result before CS's rise, no On) and spi.mode1_target reply_on
+(the 2 after the byte: the On disarmed after the Get). Still failing:
+mdio (the bench's host stimulus is timed by its own copy: the late copy
+is still in the first poll when the second starts; the test says so),
+CAN (can_b, can_arbitration x2: can_node is unchecked, so 128 and no
+derived lag: open). CC_TAKE_WINDOW and CC_HOST_LATE are deleted.
 
 ## 4. Mutants
 
 `bash verif/cert/mutants.sh OUT [name...]`: each patches compile/core
 (`FILE:SED`, several per mutant), recompiles its boards (uart; qspi,
 biss, i2s_slave, dmx512, mdio for some) with their certificates and runs cc (16/16
-killed at C):
+killed at R5; ltu-cc by the schedule check):
 
 | mutant | killed by |
 |---|---|
@@ -203,8 +223,8 @@ killed at C):
 | out-count (OUT n + 1 bits) | both: the item's flags |
 | od-flip | both: load idle bits |
 | idle-high (High idle without idle_lvl) | tx: load idle bits |
-| ltu-cc (Ltu / Geu condition codes swapped) | both: the port's configuration |
-| in-late (150 NOPs before each IN, core_time's take check off) | rx: the take within 128 cycles (Window.take) |
+| ltu-cc (Ltu / Geu condition codes swapped) | the schedule check (both unchecked: the swapped require lets the port's phase be 0; was cc: the port's configuration, under the registry's assume) |
+| in-late (150 NOPs before each IN, core_time's take check off) | rx: the image's take lag 158 within Pkg.take_lag 128 (Window.take) |
 | drv-flip (DRV Low / High swapped) | qspi: put cs_n: the item's flags |
 | level-src (a Level entry read as its fired bit) | biss: WAIT on other sources than the core's |
 | abort-drop (no PABORT) | biss: the core ends with commands the ISA has not made |

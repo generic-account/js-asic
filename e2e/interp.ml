@@ -56,6 +56,10 @@ type status = R.status = Idle | Busy | Done | Failed of int | Stopped
    versions (Core_interp.covers: the ported boards, registry.ml); else
    the old one. E2E_REF=old: the old one always (r5 W1: core is the
    default). *)
+(* the core image's Window.take lag per instance (prog/instance: its
+   schedule check's at its slot count), for the core reference *)
+let take_lags : (string, int) Hashtbl.t = Hashtbl.create 16
+
 module Cref = struct
   module C = Jscore.Core_interp
 
@@ -69,7 +73,8 @@ module Cref = struct
     (* a program the core refuses (Core.Wiring: two drivers or port
        users of a pin) has no core image either: the old reference, the
        image's refusal its SKIP *)
-    if Sys.getenv_opt "E2E_REF" <> Some "old" && C.covers ~lookup prog then (match C.create ~lookup prog with c -> Core c | exception C.Unsupported _ -> Old (R.create prog)) else Old (R.create prog)
+    let take_lag (ii : Ir.instance) = Hashtbl.find_opt take_lags (prog.Ir.prog_name ^ "/" ^ ii.i_name) in
+    if Sys.getenv_opt "E2E_REF" <> Some "old" && C.covers ~lookup prog then (match C.create ~take_lag ~lookup prog with c -> Core c | exception C.Unsupported _ -> Old (R.create prog)) else Old (R.create prog)
 
   let status = function Old r -> R.status r | Core c -> C.status c
   let start = function Old r -> R.start r | Core c -> C.start c
@@ -189,7 +194,13 @@ let strict_k test = Option.value (List.assoc_opt test strict_ks) ~default:4
 let core_lookup ii = if Sys.getenv_opt "E2E_REF" = Some "old" then None else Cref.lookup ii
 
 let tolerances test prog =
-  let tol = E2e_rules.tolerances ~lookup:core_lookup prog in
+  (* CORE_TAKE=late: each core instance's pins by its image's take lag
+     (Core_interp's: Pkg.take_lag for one with none) *)
+  let take (ii : Ir.instance) =
+    if Sys.getenv_opt "CORE_TAKE" <> Some "late" then 0
+    else Option.value ~default:(snd (Jscore.Core.Window.take ~now:0 ())) (Hashtbl.find_opt take_lags (prog.Ir.prog_name ^ "/" ^ ii.i_name))
+  in
+  let tol = E2e_rules.tolerances ~lookup:core_lookup ~take prog in
   if strict test then (
     let k = strict_k test in
     fun _ -> { Trace.edge = k; gap = max_int; start = max k 4 })
@@ -236,6 +247,7 @@ let image (prog : Ir.program) =
                   match (c : Jscore_compile.Core_barrel.compiled option) with
                   | None -> (match ci.error with Some m when lookup ii <> None -> Printf.printf "  core %s (%s): ERROR %s\n" ii.i_name ii.process.p_name m | _ -> ())
                   | Some c ->
+                      (match (c.inst.error, c.take) with None, Some l -> Hashtbl.replace take_lags (prog.prog_name ^ "/" ^ ii.i_name) l | _ -> ());
                       Option.iter (fun _ -> Hashtbl.replace unchecked prog.prog_name (ii.i_name :: Option.value ~default:[] (Hashtbl.find_opt unchecked prog.prog_name))) c.inst.unchecked;
                       let bi = List.nth insts (Option.get (List.find_index (fun (x : Ir.instance) -> x == ii) prog.instances)) in
                       Printf.printf "  core %s (%s): words %d slots %s (old: words %d slots %s)%s%s\n" ii.i_name ii.process.p_name c.inst.a_words
@@ -388,6 +400,8 @@ let create ?jitter (prog : Ir.program) =
   let i = R.create ?jitter prog in
   let itrace = Trace.create () in
   let ctrace = Trace.create () in
+  (* the image first: its core instances' take lags are the reference's *)
+  ignore (image prog);
   let t =
     { i; rtl = None; prog; test = !current_test; note = ""; itrace; irec = Trace.pins itrace; stopped = []; limit_hit = false;
       c = Cref.create prog; ctrace; crec = Trace.pins ctrace; cwait = Queue.create (); cpops = Queue.create (); widths = Hashtbl.create 8; cnote = ""; worlds = None; mirrors = [];
