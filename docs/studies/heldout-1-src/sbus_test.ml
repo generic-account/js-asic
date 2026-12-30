@@ -13,9 +13,12 @@ let unpack bytes =
   let bit k = (List.nth bytes (k / 8) lsr (k mod 8)) land 1 in
   List.init 16 (fun c -> List.fold_left (fun a j -> a lor (bit ((11 * c) + j) lsl j)) 0 (List.init 11 Fun.id))
 
-let run () =
+(* [one]: sbus_core.ml's board, the transmitter on the S.BUS pin itself
+   (uo 1) and both receivers on that line (ui 0, ui 1) *)
+let run_with ?(one = false) prog () =
   print_endline "sbus: transmitter -> (inverted copy) -> raw receiver; uart level -> receiver";
-  let bn = bench [ Proto.ir Sbus.sbus_board ] [ ("uart", [ (0, uo 0); (0, ui 0) ]); ("sbus", [ (0, uo 1); (0, ui 1) ]) ] in
+  let nets = if one then [ ("sbus", [ (0, uo 1); (0, ui 0); (0, ui 1) ]) ] else [ ("uart", [ (0, uo 0); (0, ui 0) ]); ("sbus", [ (0, uo 1); (0, ui 1) ]) ] in
+  let bn = bench [ Proto.ir prog ] nets in
   let c = chip bn 0 in
   I.write c "sbus_transmitter" "high_speed" (bits 1 1);
   I.start c "sbus_receiver" "receive_frames";
@@ -46,3 +49,5 @@ let run () =
       check_eq "raw footer" show_hex 0 (List.nth b 24))
     frames;
   ()
+
+let run = run_with Sbus.sbus_board

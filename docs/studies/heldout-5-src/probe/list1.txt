@@ -7,3 +7,4 @@ mil1553 docs/studies/heldout-1-src 60000
 ps2kbd_core docs/studies/heldout-1-src 1300000
 qspi_dtr_core docs/studies/heldout-1-src 20000
 spdif docs/studies/heldout-1-src 20000
+sbus_core docs/studies/heldout-1-src 1300000
