@@ -565,6 +565,7 @@ type t = {
   insts : inst list;
   io : io;
   agree : (int, bool * bool) Hashtbl.t; (* a shared clock pin: the level and enable its data ports last agreed on *)
+  mutable outs : out array option; (* the pins (outputs): functions of the state, which only [step] changes *)
 }
 
 let reg_get inst (r : Core.reg) = I.to_int (T.reg inst.th r)
@@ -616,7 +617,7 @@ let create ?jitter ~(lookup : Ir.instance -> Core.process option) (prog : Ir.pro
         { cx; pr; th = T.thread pr })
       prog.instances
   in
-  { prog; insts; io; agree = Hashtbl.create 4 }
+  { prog; insts; io; agree = Hashtbl.create 4; outs = None }
 
 let cycle t = t.io.cycle
 
@@ -661,7 +662,7 @@ let clock_agree t =
         inst.cx.ports)
     t.insts
 
-let outputs t =
+let compute_outputs t =
   let o = Array.make pins { value = false; enable = false } in
   let drv = Array.make pins false in
   List.iter
@@ -698,6 +699,14 @@ let outputs t =
     t.insts;
   (* a uo pin is always driven (interp.mli) *)
   Array.mapi (fun i (x : out) -> if i >= 8 && i < 16 then { x with enable = true } else x) o
+
+let outputs t =
+  match t.outs with
+  | Some o -> Array.copy o
+  | None ->
+      let o = compute_outputs t in
+      t.outs <- Some o;
+      Array.copy o
 
 (* ---- one cycle ---- *)
 
@@ -765,6 +774,7 @@ let step_entry e ~a ~b ~tbase =
 let step t (wire : bool array) =
   let io = t.io in
   let outs = outputs t in
+  t.outs <- None;
   Array.iteri (fun i (o : out) -> if o.enable && o.value <> wire.(i) then io.conflicts.(i) <- true) outs;
   Array.iteri (fun i k -> if k > 1 then io.conflicts.(i) <- true) (drivers t);
   clock_agree t;
