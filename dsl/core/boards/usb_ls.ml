@@ -52,11 +52,12 @@ let device () =
       let commands = chan ~to_host:false "commands" and ep0_in = chan ~to_host:false ~depth:10 "ep0_in" and ep1_in = chan ~to_host:false ~depth:10 "ep1_in" in
       let out_bytes = chan ~to_host:true ~depth:32 "out_bytes" and events = chan ~to_host:true "events" in
       let not_se0 = levels2 dp dm (fun a b -> a || b) in
-      let se0 = levels2 dp dm (fun a b -> (not a) && not b) in
+      (* SE0 held: not_se0's complement through the held entry's LUT (no SE0 entry of its own) *)
+      let se0_for n = entry (Sentry not_se0.k) ~mode:(Held (n - 1)) (fun a _ _ _ -> not a) in
       (* 30 cycles of SE0 (of the EOP's 80): the time the last byte's work needs before Data_end0 cuts in *)
-      let se0_seen = stable_for se0 30 in
+      let se0_seen = se0_for 30 in
       let dp_high = is_high dp in
-      let bus_reset = stable_for se0 180 in
+      let bus_reset = se0_for 180 in
       let idle_j = levels2 dm dp (fun m p -> m && not p) in
       let suspend = stable_for idle_j 180_000 in
       let usb = coder ~code:Linecoder.nrzi ~hunt:true ~idle:Released (rate (K 20) (K 20)) in
@@ -166,9 +167,13 @@ let device () =
           { name = l "eop"; body = eop @ hunt_put @ [ next_packet ~fail:"Idle_t" ] @ head_get };
           { name = l "ack"; body = [ Set (pid, pid_of_head) ] @ end_of_packet ~fail:"Idle" @ [ If (Op (And, pid_ok, pid_is ack), [ Set (toggle, Op (Xor, R toggle, K 1)); Set (ready, K 0); report 4 (K ep) ], []); Goto "Idle" ] } ]
       in
-      let base_on = [ (Fired bus_reset, "Reset"); (Fired suspend, "Suspended") ] in
+      (* a bus reset or a suspend: one ~on entry (packages with 2 have one
+         left for se0_seen), the handler tells them apart by their levels
+         (they exclude each other: SE0 against J) *)
+      let reset_or_suspend = entry ~b:(Sentry suspend.k) (Sentry bus_reset.k) (fun a _ b _ -> a || b) in
+      let base_on = [ (Fired reset_or_suspend, "Base") ] in
       let blocks =
-        [ { name = "start"; body = [ Config (dm, usb); Config (dp, usb_p); Abort (`Cond bus_reset); Abort (`Cond suspend); On base_on ] };
+        [ { name = "start"; body = [ Config (dm, usb); Config (dp, usb_p); Abort (`Cond reset_or_suspend); On base_on ] };
           { name = "Idle";
             body = [ If (Ev (Data commands), [ Goto "Command" ], []) ] @ hunt_put @ [ Wait ([ (Level dp_high, None) ], Some (Within 6000, Some "Idle_t")); Goto "Packet" ] };
           { name = "Idle_t"; body = [ Abort (`Port dm); Goto "Idle" ] };
@@ -228,13 +233,14 @@ let device () =
           ]
         @ serve_in ~ep:0 ~halted:stall0 ~queue:ep0_in ~ready:ep0_ready ~len:ep0_len ~data:ep0_data ~toggle:ep0_in_toggle
         @ serve_in ~ep:1 ~halted:halt1 ~queue:ep1_in ~ready:ep1_ready ~len:ep1_len ~data:ep1_data ~toggle:ep1_toggle
-        @ [ { name = "Reset";
+        @ [ { name = "Base"; body = [ If (Ev (Level bus_reset), [ Goto "Reset" ], []); Goto "Suspended" ] };
+            { name = "Reset";
               body =
-                [ Abort (`Port dm); Abort (`Cond bus_reset); On base_on;
+                [ Abort (`Port dm); Abort (`Cond reset_or_suspend); On base_on;
                   Set (my_addr, K 0); Set (stall0, K 0); Set (halt1, K 0); Set (ep0_ready, K 0); Set (ep1_ready, K 0);
                   Set (ep0_out_toggle, K 0); Set (ep0_in_toggle, K 0); Set (ep1_toggle, K 0); report 1 (K 0);
                   Wait ([ (Level not_se0, None) ], None); Goto "Idle" ] };
-            { name = "Suspended"; body = [ Abort (`Port dm); Abort (`Cond suspend); On base_on; report 2 (K 0) ] };
+            { name = "Suspended"; body = [ Abort (`Port dm); Abort (`Cond reset_or_suspend); On base_on; report 2 (K 0) ] };
             { name = "Asleep"; body = [ Wait ([ (Level dp_high, None) ], Some (Within 60000, Some "Asleep_t")); report 3 (K 0); Goto "Idle" ] };
             { name = "Asleep_t"; body = [ If (Ev (Data commands), [ Goto "Wake" ], []); Goto "Asleep" ] };
             { name = "Wake"; body = [ Pop (commands, cmdw); Set (op, Op (Shr, R cmdw, K 7)); Set (arg, Op (And, R cmdw, K 0x7F)) ] @ call "apply" ~cont:"Wake2" };

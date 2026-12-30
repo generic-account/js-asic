@@ -28,7 +28,9 @@
      image: [bank], Linecoder.pack ~rows:8 of every core process's codes,
      the image's bank records; refused, naming the lines, past 8 rows);
      a = the cell's read point, b the rest of the cell; a coded line's
-     Released idle has idle_lvl 1 (the pull-up: the coder's fresh level).
+     Released idle has idle_lvl 1 (the pull-up: the coder's fresh level);
+     a load-time Config (Core.Load) also gives the image's boot its idle
+     bits, any other one ends with a DRV of its idle level (config, below).
    - Put p item t: [SETT t; AT p]; OUT (a Word, a Seg with a length) or
      DRV (a Seg of length 0).
    - Get p r n: IN (msb aligned if the coder is MSB first).
@@ -47,7 +49,7 @@ module Lay = Jscompile.Barrel_layout
 module C = Jscompile.Barrel_code
 
 (* the schedule check's view of a port's timing *)
-type pinfo = { p : int; p_top : int; (* cycles a bit at top speed *) sample : int; ours_clock : bool; pause : bool }
+type pinfo = { p : int; p_top : int; (* cycles a bit at top speed *) sample : int; ours_clock : bool; pause : bool; free : bool (* the thread's own clock times it: no obligations *) }
 
 type meta =
   | Mnone
@@ -94,6 +96,10 @@ type env = {
   packed : Linecoder.t -> Linecoder.t option; (* a code's packed version (its base in the image's bank) *)
   coded : (int, unit) Hashtbl.t; (* pins with a coded Config (a Config to nrz then writes x15 0) *)
   mutable puts : stmt list; (* the process's Puts (what a pin's coder must do) *)
+  load : (int * coder) list; (* pin id -> its load-time coder (Core.Load) *)
+  mutable at_load : bool; (* lowering an entry block's Load.prefix *)
+  drv_free : (int, unit) Hashtbl.t; (* pins whose later Configs need no DRV (below) *)
+  mutable driven : int list; (* pin ids the transaction being lowered puts driven items on *)
 }
 
 let emit e ?(m = Mnone) o =
@@ -305,13 +311,18 @@ let tinfo_of e k (pn : pin) (c : coder) =
   (* a coded line's bit: at least the code's fewest cells a bit (a cell is a + b) *)
   let cpb = if c.code = Linecoder.nrz then 1 else match Linecoder.cells_per_bit c.code with lo, _ -> max 1 lo | exception _ -> 1 in
   match c.timing with
-  | Rate { a; b } -> { p = k; p_top = cpb * (cv a + cv b); sample = cv a; ours_clock = false; pause = false }
+  | Rate { a; b } -> { p = k; p_top = cpb * (cv a + cv b); sample = cv a; ours_clock = false; pause = false; free = false }
   | Clock_in { clock; _ } ->
       let mp = match e.pl.min_period clock.p_name with Some m -> m | None -> 10 in
       ignore pn;
-      { p = k; p_top = mp; sample = mp / 2; ours_clock = false; pause = false }
-  | Clock_out { a; b; stretch; _ } -> { p = k; p_top = a + b; sample = a; ours_clock = true; pause = stretch <> None }
-  | Edges _ -> { p = k; p_top = 1; sample = 0; ours_clock = false; pause = false }
+      (* a clock pin this transaction drives itself (its own port's items:
+         an I2C controller's SCL): its edges come only from the thread's own
+         later Puts, so an item cannot be late for them nor a result
+         overrun: the schedule check keeps no timeline for this port *)
+      let ours = List.mem clock.p_id e.driven in
+      { p = k; p_top = mp; sample = mp / 2; ours_clock = ours; pause = ours; free = ours }
+  | Clock_out { a; b; stretch; _ } -> { p = k; p_top = a + b; sample = a; ours_clock = true; pause = stretch <> None; free = false }
+  | Edges _ -> { p = k; p_top = 1; sample = 0; ours_clock = false; pause = false; free = false }
 
 let need_pin e k m x =
   let m0, x0 = Option.value ~default:(0, []) (List.assoc_opt k e.pneeds) in
@@ -341,8 +352,25 @@ let code_regs e (pn : pin) (c : coder) =
   else if c.code = Linecoder.nrzi then (0, Tp.Code.regs Tp.Code.nrzi)
   else unsup "code %s: needs the coder bank (package R5)" c.code.Linecoder.name
 
+(* The load-time rule (core.ml, Core.Load): a load-time Config's idle bits
+   (idle level, drive, od; a clock out's register) are the image's boot
+   (Bhost: thread 0 runs them before the threads start, docs/flow.md
+   section 2), so the pin sits at idle from load; its PCFGs still run (the
+   first start's pre-run, or at run time: they hold the rates, from
+   params). Any other Config puts the pin at its idle level in the next
+   cycle: tport's mode write does not move the pin (it moves at the next
+   item's end), so after its PCFGs the compiler adds a DRV of the idle
+   level (0 low, 1 high, 2 released). Config waits for the port idle
+   (PCFG blocks while busy), so the DRV cuts no queued item and drops no
+   result (a PABORT would drop both); it is a 1-cycle held segment with
+   last, the next item starts from idle behind it. Its level is on the pad
+   at now + 3 (Window.start), the reference's at now + 1. The DRV is left
+   out for a pin whose every Config has its load-time Config's (idle, od)
+   and that has no Seg (a Seg's level holds after it): such a pin is
+   always at that idle level between items already. *)
 let config e (pn : pin) (c : coder) =
   let k = port e pn in
+  let is_load = e.at_load && List.assoc_opt pn.p_id e.load = Some c in
   Hashtbl.replace e.coders pn.p_id c;
   if c.lanes <> [] then unsup "lanes";
   (match c.until with Some _ -> unsup "coder.until: needs the coder bank's violation end (r5-coder)" | None -> ());
@@ -371,7 +399,7 @@ let config e (pn : pin) (c : coder) =
   | Clock_out { clock; _ } -> if not (List.mem (port e clock, k) e.co) then e.co <- e.co @ [ (port e clock, k) ]
   | _ -> ());
   need_pin e k mode (List.map fst ext);
-  if not (List.mem_assoc k e.boot) then begin
+  if is_load && not (List.mem_assoc k e.boot) then begin
     (* the idle before cycle 0: the port's first mode's idle bits; a clock out's
        register, unless an open-drain clock resting low (released at reset) *)
     let od_low (x, v) = x = Tp.x_ck && v land 8 <> 0 && v land 2 = 0 in
@@ -394,7 +422,9 @@ let config e (pn : pin) (c : coder) =
          the synchroniser) *)
       pcfgi 1 0 a; pcfgi 2 0 (if od_clock then b + 3 else b)
   | Edges _ -> ());
-  List.iter (fun (x, v) -> pcfgi 3 x v) ext
+  List.iter (fun (x, v) -> pcfgi 3 x v) ext;
+  if not (is_load || Hashtbl.mem e.drv_free pn.p_id) then
+    emit e ~m:(Mseg 0) (B.Drv { p = k; level = (match c.idle with Low -> 0 | High -> 1 | Released -> 2) })
 
 let coder_of e (pn : pin) = Hashtbl.find_opt e.coders pn.p_id
 let msb_of e pn = match coder_of e pn with Some c -> c.msb | None -> false
@@ -694,10 +724,21 @@ let lower ?(nregs = 6) ?(packed = fun _ -> None) (pl : place) (pr : process) =
   let e =
     { pl; home = Hashtbl.create 16; coders = Hashtbl.create 8; out = []; fresh = 0; polys = []; checked = Hashtbl.create 4; cache = None; centry = Hashtbl.create 8;
       chans = Hashtbl.create 8; tables = Hashtbl.create 4; flags = Hashtbl.create 4; nets = Hashtbl.create 4; lconds = []; netl = []; pneeds = []; boot = []; co = []; max_on;
-      coder_pkg = coder_pkg (); packed; coded = Hashtbl.create 4; puts = [] }
+      coder_pkg = coder_pkg (); packed; coded = Hashtbl.create 4; puts = [];
+      load = List.map (fun ((p : pin), c) -> (p.p_id, c)) (Core.Load.configs pr); at_load = false; drv_free = Hashtbl.create 4; driven = [] }
   in
   all_stmts pr (function Put _ as s -> e.puts <- s :: e.puts | _ -> ());
   all_stmts pr (function Config (p, c) when not (is_nrz c.code) -> Hashtbl.replace e.coded p.p_id () | _ -> ());
+  (* the pins whose later Configs need no DRV (config, above) *)
+  List.iter
+    (fun (pid, (lc : coder)) ->
+      let ok = ref true in
+      all_stmts pr (function
+        | Config (p, c) when p.p_id = pid && (c.idle <> lc.idle || c.od <> lc.od) -> ok := false
+        | Put (p, Seg _, _) when p.p_id = pid -> ok := false
+        | _ -> ());
+      if !ok then Hashtbl.replace e.drv_free pid ())
+    e.load;
   (* pins whose flags the program reads or sets *)
   let rec ev_pins = function Flag p -> [ p ] | _ -> [] and exp_pins = function
     | Ev ev -> ev_pins ev
@@ -755,11 +796,21 @@ let lower ?(nregs = 6) ?(packed = fun _ -> None) (pl : place) (pr : process) =
   List.iter
     (fun t ->
       entries := t.tr_name :: !entries;
+      e.driven <- [];
+      List.iter
+        (fun b ->
+          iter_stmts
+            (function
+              | Put (p, Word { drive = true; _ }, _) | Put (p, Seg { level = `Low | `High; _ }, _) -> e.driven <- p.p_id :: e.driven
+              | _ -> ())
+            b.body)
+        t.blocks;
       label e ("tr:" ^ t.tr_name);
       List.iteri
         (fun i b ->
           label e b.name;
-          List.iter (stmt e) b.body;
+          let pre = if i = 0 then List.length (Core.Load.prefix b) else 0 in
+          List.iteri (fun j s -> e.at_load <- j < pre; stmt e s; e.at_load <- false) b.body;
           if i = List.length t.blocks - 1 && not (ends_flow b.body) then emit e B.Done)
         t.blocks)
     pr.transactions;

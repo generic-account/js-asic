@@ -51,7 +51,7 @@ exception Miss of string
 
 let get_port s p = match List.assoc_opt p s.ports with Some x -> x | None -> { ti = None; items = [] }
 let set_port s p x = { s with ports = (p, x) :: List.remove_assoc p s.ports }
-let pt (x : port) = match x.ti with Some ti -> ti | None -> { L.p = 0; p_top = 40; sample = 20; ours_clock = false; pause = false }
+let pt (x : port) = match x.ti with Some ti -> ti | None -> { L.p = 0; p_top = 40; sample = 20; ours_clock = false; pause = false; free = false }
 
 let cap v = if v >= inf then inf else max (-100000) (min 100000 v)
 
@@ -76,7 +76,16 @@ let prune s =
     let np = i.n * (pt x).p_top in
     if i.rep && i.fin >= inf && np > 0 && i.start < lo - np then { i with start = i.start + ((lo - i.start) / np - 1) * np } else i
   in
-  { s with ports = List.map (fun (p, x) -> (p, { x with items = List.map (norm x) (List.filter (fun i -> i.fin > lo || (i.read && i.dep < inf)) x.items) })) s.ports }
+  (* an item that ended before the thread's present cycle t holds nothing
+     for later Puts when it is [last] (a Put after it starts afresh) or an
+     item follows it: drop it too, else a loop whose only waits are
+     external (lnow stays put) keeps every item it ever put *)
+  let keep l =
+    let n = List.length l in
+    List.filteri
+      (fun k i -> (i.read && i.dep < inf) || (i.fin > lo && not (i.fin <= s.t && (i.last || k < n - 1)))) l
+  in
+  { s with ports = List.map (fun (p, x) -> (p, { x with items = List.map (norm x) (keep x.items) })) s.ports }
 
 (* the end of an item's present repetition after time v *)
 let rep_end (x : port) i v = let np = i.n * (pt x).p_top in if v < i.start then i.start + np else i.start + ((v - i.start) / np + 1) * np
@@ -139,7 +148,11 @@ let run (pg : L.program) k ~roots =
           | S_rxv p -> Some (match List.filter (fun i -> i.read && i.dep < inf) (get_port s p).items with i :: _ -> max s.lnow i.dep | [] -> s.lnow + 100000)
           | _ -> Some s.lnow (* outside: at once, the worst case *)
         in
-        let resume ev pc = match ev with None -> () | Some e -> at_pc (wait_until { s with lnow = max s.lnow e } (max e (s.t))) pc in
+        (* T is used by this WAIT only (the lowering sets it again before
+           each deadline, or moves it on with ADDT T+): forgotten after it,
+           else a loop through a WAIT without a deadline keeps an old T and
+           its states never repeat *)
+        let resume ev pc = match ev with None -> () | Some e -> at_pc (wait_until { s with lnow = max s.lnow e; tT = None } (max e (s.t))) pc in
         resume (when_ src0) (s.pc + 1);
         if src1 <> B.src_none then resume (when_ src1) target
     (* a channel op may block: it ends no earlier than it issues *)
@@ -157,7 +170,8 @@ let run (pg : L.program) k ~roots =
     | B.Done | B.Fail _ | B.Ret -> ()
     | B.Call _ -> raise (Miss "CALL not used by the lowering")
     | _ -> next s
-  and put s p m =
+  and put s p m = if (pt (get_port s p)).free then s else put_t s p m
+  and put_t s p m =
     let x = get_port s p in
     let ti = pt x in
     let w = s.t + pipe in
@@ -199,7 +213,8 @@ let run (pg : L.program) k ~roots =
     let it = { start; fin = (if dur >= inf then inf else start + dur); n; read; rep; last; dep } in
     let s = { s with at = List.remove_assoc p s.at } in
     set_port s p { x with items = items @ [ it ] }
-  and get s p =
+  and get s p = if (pt (get_port s p)).free then { s with lnow = max s.lnow s.t } else get_t s p
+  and get_t s p =
     let x = get_port s p in
     let ti = pt x in
     match List.filter (fun i -> i.read && i.dep < inf) x.items with
