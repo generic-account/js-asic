@@ -186,12 +186,14 @@ let c =
   }
 (* R5, the chip (docs/arch.md): C with the line coder (linecode-2.md
    design S) on all 6 ports: token +coder (tport.ml section 7: x15 and a
-   row mux from the chip's bank, bchip 0x3300) *)
+   row mux from the chip's bank, bchip 0x3300); +alt (the second rate
+   pair, tport 7: CAN FD's bit rate switch) and +shadow (shadow words,
+   tport 7: TDC by composition) on all 6 (docs/studies/canfd-brs.md A) *)
 let r5 =
   { (mux_pkg "R5" ~threads:4 ~ports:6) with
     channels = 6;
     hw = tier1;
-    feat = [ (Lead, [ "+coder"; "+odr" ]); (Uio, [ "+coder"; "+odr" ]); (Uo, [ "+od"; "+stamp"; "+coder"; "+odr" ]) ]
+    feat = [ (Lead, [ "+coder"; "+odr"; "+alt"; "+shadow" ]); (Uio, [ "+coder"; "+odr"; "+alt"; "+shadow" ]); (Uo, [ "+od"; "+stamp"; "+coder"; "+odr"; "+alt"; "+shadow" ]) ]
   }
 
 let all = [ default; a; a8; b; b8; c; r5 ]

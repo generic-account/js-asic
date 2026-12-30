@@ -54,7 +54,7 @@ let cls = function
 
 (* every class, in order: one representative op each *)
 let all =
-  let pf = { tx = false; keep = false; last = false; rep = false; seg = false; mon = false; arb = false; raw = false } in
+  let pf = { tx = false; keep = false; last = false; rep = false; seg = false; mon = false; arb = false; raw = false; alt = false } in
   [ Nop ]
   @ List.concat_map (fun f -> [ Alu { f; rd = 0; ra = 0; b = R 0; aux = 0 }; Alu { f; rd = 0; ra = 0; b = I 0; aux = 0 } ]) alus
   @ [ Ldi { rd = 0; imm = 0 }; Crc { rd = 0; rb = 0; n = 1; lsb = true; hi = false; poly = 0; wide = false }; Crc { rd = 0; rb = 0; n = 1; lsb = true; hi = false; poly = 0; wide = true }

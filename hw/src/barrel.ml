@@ -850,6 +850,7 @@ let create_probed (i : _ I.t) : _ O.t * probe =
   and wp_flags = r c.p_flags
   and wp_aux = r c.p_aux
   and wp_msb = r c.p_msb
+  and wp_alt = r c.p_alt
   and wp_a = r (mux2 (c.use_imm &: (c.p_op ==:. Bdecode.Pop.cfg)) c.imm a)
   and wp_t = r t_x
   and wp_fl = r fl_x
@@ -893,7 +894,8 @@ let create_probed (i : _ I.t) : _ O.t * probe =
       (mux2
          (is_w Bdecode.Pop.drive)
          (seg_f ~lvl:(bit wp_aux 0) ~drv:~:(bit wp_aux 1) ~last:vdd)
-         (uresize (wp_flags @: wp_n) fw |: mux2 (bit wp_aux Bisa.F.a_raw) (fb Tport.f_raw) (zero fw)))
+         (uresize (wp_flags @: wp_n) fw |: mux2 (bit wp_aux Bisa.F.a_raw) (fb Tport.f_raw) (zero fw)
+          |: mux2 wp_alt (fb Tport.f_alt) (zero fw)))
   in
   let word = wp_a in
   let wd_item = mux2 wp_msb (log_shift srl (reverse word) ~:wp_n) word in

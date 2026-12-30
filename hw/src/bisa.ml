@@ -85,6 +85,9 @@
      low n bits MSB first (W reverses them on the way: wd = brev_n r). n
      from the n field, or (nr) from register rs: n = rs (1..16; W sends
      f[3:0] = rs[3:0] - 1).
+   - OUTA p, r, n, f: OUT with alt (tport f[13]: the item runs at the
+     port's second rate pair, tport 7). The same fields; aux bit 0 is
+     nothing (AT is OUT's).
    - AT p: a delay segment holding the pin's level and drive until T: the
      port's next item starts at exactly T (write AT by T - 5, the item by
      T - 3). Guarded in W (w: AT's W cycle): exact for 5 <= T - w <= 4098
@@ -169,7 +172,7 @@
 
 (* Interface version (docs/flow.md): bump with any encoding change; the
    image (hw/src/bhost.ml) holds words of this encoding. *)
-let version = 7
+let version = 8
 (* 2: undefined opcodes FAIL #255 (reserved); PSTAT bit 7 late; T reached
    sticky; AT guarded (flag late). 3: the condition unit (sources 84-87,
    116-127, pseudo-ports 24-31, CIN; cond counters' tick select), SFLG gone
@@ -181,7 +184,9 @@ let version = 7
    (30) and OUTC (38) gone, undefined (neither compiler emits them; OUTC's
    stash goes with it). 7 (r5 W3): OUT aux 3 is raw (tport f[12]: a raw
    coder word, a cycle-counting segment); OUT's seg + mon is a segment
-   following net 3 (tport 5) *)
+   following net 3 (tport 5). 8 (r5 W3d): OUTA (opcode 38): OUT with
+   tport's f[13] alt (the item runs at the port's second rate pair, tport
+   7); its aux bit 0 is not AT (AT is OUT's only) *)
 
 (* ---------------- Ops ---------------- *)
 
@@ -196,9 +201,9 @@ type cc = Always | Z | NZ | C | NC | N | P | NP
 type count = N of int (* 1..16 *) | Nr of reg
 
 (* tport's item flags (raw: OUT's aux 3, the others the P format's f) *)
-type pf = { tx : bool; keep : bool; last : bool; rep : bool; seg : bool; mon : bool; arb : bool; raw : bool }
+type pf = { tx : bool; keep : bool; last : bool; rep : bool; seg : bool; mon : bool; arb : bool; raw : bool; alt : bool (* OUTA: tport's f[13] *) }
 
-let no_flags = { tx = false; keep = false; last = false; rep = false; seg = false; mon = false; arb = false; raw = false }
+let no_flags = { tx = false; keep = false; last = false; rep = false; seg = false; mon = false; arb = false; raw = false; alt = false }
 let tx_flags = { no_flags with tx = true }
 let rx_flags = { no_flags with keep = true }
 
@@ -336,6 +341,7 @@ and op_pcfg = 34
 and op_pstat = 35
 and op_pabort = 36
 and op_drv = 37
+and op_outa = 38 (* OUT with alt (tport f[13], Bisa 8) *)
 and op_inc = 39
 and op_time = 40
 and op_sett = 41
@@ -357,14 +363,14 @@ and op_wait = 58
 and op_on = 59
 and op_off = 60
 
-(* The assigned opcodes. Every other opcode (30, 31, 38, 45, 47, 61, 62, 63), and
+(* The assigned opcodes. Every other opcode (30, 31, 45, 47, 61, 62, 63), and
    opcode 0 in any word but the all-zero NOP, is undefined: it runs as
    FAIL #[fail_undef] (the thread stops, failed, with that code). The one
    definition: [defined_opcode]; decode_a gives such a word as that FAIL,
    and bdecode.ml's RTL decodes it so. *)
 let opcodes =
   List.init op_alu_last (fun k -> k + 1)
-  @ [ op_ldi; op_crc; op_ld; op_st; op_ldx; op_stx; op_push; op_pop; op_out; op_in; op_pcfg; op_pstat; op_pabort; op_drv; op_inc; op_time; op_sett;
+  @ [ op_ldi; op_crc; op_ld; op_st; op_ldx; op_stx; op_push; op_pop; op_out; op_outa; op_in; op_pcfg; op_pstat; op_pabort; op_drv; op_inc; op_time; op_sett;
       op_addt; op_rdp; op_evt; op_pcfgi; op_b; op_beqi; op_bnei; op_bltui; op_dbnz; op_jmp; op_call; op_ret; op_done; op_fail; op_wait; op_on; op_off ]
 
 let defined_opcode k = List.mem k opcodes
@@ -454,7 +460,7 @@ let pf_bits f =
   b2i f.tx lor (b2i f.keep lsl 1) lor (b2i f.last lsl 2) lor (b2i f.rep lsl 3) lor (b2i f.seg lsl 4) lor (b2i f.mon lsl 5) lor (b2i f.arb lsl 6)
 
 let pf_of b =
-  { tx = bit b 0; keep = bit b 1; last = bit b 2; rep = bit b 3; seg = bit b 4; mon = bit b 5; arb = bit b 6; raw = false }
+  { tx = bit b 0; keep = bit b 1; last = bit b 2; rep = bit b 3; seg = bit b 4; mon = bit b 5; arb = bit b 6; raw = false; alt = false }
 
 let p_word ?(cond = false) op ~r ~port ~n ~pf ~rs ~aux =
   chk "r" r 3;
@@ -497,7 +503,7 @@ let encode_a (o : op) =
   | Pop { rd; ch; pair; nowait } -> m_word op_pop rd 0 ch ((b2i pair lsl F.m_pair) lor (b2i nowait lsl F.m_nowait))
   | Out { p; r; n; f; msb } ->
       let n, rs, nr = count_bits n in
-      p_word op_out ~r ~port:p ~n ~pf:(pf_bits f) ~rs ~aux:((b2i nr lsl F.a_nr) lor (b2i msb lsl F.a_msb) lor (b2i f.raw lsl F.a_raw))
+      p_word (if f.alt then op_outa else op_out) ~r ~port:p ~n ~pf:(pf_bits f) ~rs ~aux:((b2i nr lsl F.a_nr) lor (b2i msb lsl F.a_msb) lor (b2i f.raw lsl F.a_raw))
   | At { p } -> p_word op_out ~r:0 ~port:p ~n:0 ~pf:0 ~rs:0 ~aux:(1 lsl F.a_at)
   | In { r; p; n; al } ->
       let n, rs, nr = count_bits n in
@@ -566,7 +572,8 @@ let decode_a w : op =
   else if op = op_stx then Stx { rd; ra; off = lo }
   else if op = op_push then Push { ch = rb; rd; pair = bit lo F.m_pair }
   else if op = op_pop then Pop { rd; ch = rb; pair = bit lo F.m_pair; nowait = bit lo F.m_nowait }
-  else if op = op_out then if bit aux F.a_at then At { p = port } else Out { p = port; r = rd; n = cnt; f = { pf with raw = bit aux F.a_raw }; msb = bit aux F.a_msb }
+  else if op = op_out && bit aux F.a_at then At { p = port }
+  else if op = op_out || op = op_outa then Out { p = port; r = rd; n = cnt; f = { pf with raw = bit aux F.a_raw; alt = op = op_outa }; msb = bit aux F.a_msb }
   else if op = op_in && is_cond_port port then Cin { r = rd; k = port - 24; cnt = (pf_of (get w F.pf)).keep }
   else if op = op_in then In { r = rd; p = port; n = cnt; al }
   else if op = op_drv then Drv { p = port; level = aux land 3 }
@@ -695,7 +702,7 @@ let show_pf f =
   String.concat ""
     (List.filter_map
        (fun (b, s) -> if b then Some (" " ^ s) else None)
-       [ (f.tx, "tx"); (f.keep, "keep"); (f.last, "last"); (f.rep, "rep"); (f.seg, "seg"); (f.mon, "mon"); (f.arb, "arb") ])
+       [ (f.tx, "tx"); (f.keep, "keep"); (f.last, "last"); (f.rep, "rep"); (f.seg, "seg"); (f.mon, "mon"); (f.arb, "arb"); (f.alt, "alt") ])
 
 let show_al = function Lsb -> "" | Msb -> " msb" | Raw -> " raw"
 

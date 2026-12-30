@@ -203,8 +203,11 @@ let create (i : _ I.t) =
   let is_now t = t ==:. 0 in
   let plain = ~:ck &: ~:rsy in
   let phase c = K.phase ~w ~tick:p.feat.tick ~tsel:ev.tsel c in
-  let pa = phase g.a
-  and pb = phase g.b in
+  (* the head's pair (alt); the b a read loaded: its pair at that read *)
+  let gbs = wire 1 in
+  gbs <== reg spec (mux2 ev.perd ev.b_sel gbs);
+  let pa = phase (K.a_cur g)
+  and pb = phase (mux2 gbs g.b2 g.b) in
   let a_ech = age ev.word_ev
   and a_erd = age ev.perd
   and a_pop = age ev.pop0 in
@@ -257,8 +260,8 @@ let create (i : _ I.t) =
       (plain &: waiting &: ~:gwait1 &: ~:gpk &: (gra |: ~:gact))
       ==> is_now (mux2 gra (K.hunt_from ~last_read:(rel a_erd)) (K.start_idle ~write:(rel a_w0)))
     ; (* helpers *)
-      (plain &: g_rd) ==> (eq a_ech (uresize g.gcnt aw) &: eq g.gtgt g.a)
-    ; gdv ==> (plain &: g_ch &: ~:(g.gseg) &: eq a_erd (uresize g.gcnt aw) &: eq g.gtgt g.b)
+      (plain &: g_rd) ==> (eq a_ech (uresize g.gcnt aw) &: eq g.gtgt (K.a_cur g))
+    ; gdv ==> (plain &: g_ch &: ~:(g.gseg) &: eq a_erd (uresize g.gcnt aw) &: eq g.gtgt (mux2 gbs g.b2 g.b))
     ; (plain &: g_ch &: ~:(g.gseg)) ==> gdv
     ; ev.head_in_buf ==> (a_w0 ==:. 1)
     ; (g.q0v &: ~:(g.q0s) &: ~:(ev.head_in_buf)) ==> (a_w0 >=:. 2)
@@ -343,7 +346,8 @@ let create (i : _ I.t) =
            &: eq m.k_seg g.q0seg
            &: eq m.k_mon g.q0mon
            &: eq m.k_arb g.q0arb
-           &: eq m.k_raw g.q0raw)
+           &: eq m.k_raw g.q0raw
+           &: eq m.k_alt g.gsel)
     ; m.cv ==> eq m.left (g.q0n -: g.gk)
     ; (if Tport.has_until p then m.cv ==> eq m.k_n g.q0n else vdd)
     ; (g.q0v &: g.q0s) ==> (~:(g.q0seg) &: (g.gk <=: g.q0n))
@@ -383,7 +387,8 @@ let create (i : _ I.t) =
            &: eq m.b_mon (mux2 g.q1v g.q1mon g.q0mon)
            &: eq m.b_arb (mux2 g.q1v g.q1arb g.q0arb)
            &: eq m.b_raw (mux2 g.q1v g.q1raw g.q0raw)
-           &: eq m.b_n (mux2 g.q1v g.q1n g.q0n))
+           &: eq m.b_n (mux2 g.q1v g.q1n g.q0n)
+           &: eq m.b_alt (mux2 g.q1v g.q1alt g.q0alt))
     ; eq m.b_n g.gn
     ; (~:(m.cv) &: ~:(m.ph ==:. Tport.ph_off)) ==> eq m.k_last g.glast
     ; eq m.ph g.gph
@@ -428,6 +433,9 @@ let create (i : _ I.t) =
            &: ~:(g.q0seg))
     ; eq m.a g.a
     ; eq m.b g.b
+    ; eq m.a2 g.a2
+    ; eq m.b2 g.b2
+    ; (if p.feat.alt then vdd else ~:(g.gsel) &: ~:(g.q0v &: g.q0alt) &: ~:(g.q1v &: g.q1alt))
     ; eq m.res g.gres
     ; (g_rd |: g_rw) ==> (g.q0v &: g.q0s &: ~:(g.q0seg))
     ; (g_cw &: g.q0v &: g.q0s) ==> ~:(g.q0seg)
@@ -486,10 +494,17 @@ let create (i : _ I.t) =
     &: (cfgx Tport.x_ck ==> (only 16 T.xck_present i.wd &: valid g.mode (bit i.wd Tport.xc_co) con))
     &: (cfgx Tport.x_tick ==> only 16 T.xtick_present i.wd)
     &: (cfgx Tport.x_until ==> only 16 T.xuntil_present i.wd)
+    (* the second pair: only on an alt port, its w bits *)
+    &: ((cfgx Tport.x_a2 |: cfgx Tport.x_b2) ==> (if p.feat.alt then only 16 (fun k -> k < w) i.wd else gnd))
     &: (cfgx Tport.x_coder ==> (only 16 T.xcoder_present i.wd &: valid g.mode co (bit i.wd Linecoder.xc_on)))
     (* item flags the class has *)
     &: (w_item ==> ((if p.feat.drive then vdd else ~:f_tx) &: (if p.feat.mon then vdd else ~:(f_mon |: f_arb)) &: (if p.feat.tick > 0 || p.feat.coder then vdd else ~:(fb Tport.f_raw))))
     &: (w_item ==> ~:st)
+    (* an alt item only on an alt port *)
+    &: ((w_item &: fb Tport.f_alt) ==> (if p.feat.alt then vdd else gnd))
+    (* a shadow word (mon, no tx): only on a shadow port, without arb or
+       rep, not in hs mode *)
+    &: ((w_item &: f_mon &: ~:f_tx &: ~:f_seg) ==> (if p.feat.shadow then ~:f_arb &: ~:f_rep &: ~:hs else gnd))
     (* a repeating TX word: n = d, no keep, no arbitration *)
     &: ((w_item &: f_tx &: f_rep &: ~:f_seg) ==> (~:f_arb &: ~:f_keep &: (f_n ==:. d - 1)))
     (* ck (section 3): no sample edge within the hold, from a change
@@ -503,5 +518,5 @@ end
 
 include Make (struct
     let name = "tport_props"
-    let feat = { Tport.all with hs = true; coder = true; odr = true }
+    let feat = { Tport.all with hs = true; coder = true; odr = true; alt = true; shadow = true }
   end)

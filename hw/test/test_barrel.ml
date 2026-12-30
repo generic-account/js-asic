@@ -1100,7 +1100,7 @@ let%expect_test "fewer slots: each issue rounds up to the thread's next slot" =
 
 (* every op form survives encode_a / decode_a *)
 let%expect_test "Bisa encode_a / decode_a round trip, every op form" =
-  let f = { B.tx = true; keep = false; last = true; rep = false; seg = true; mon = false; arb = true; raw = false } in
+  let f = { B.tx = true; keep = false; last = true; rep = false; seg = true; mon = false; arb = true; raw = false; alt = false } in
   let ops =
     List.concat_map B.alu_ops ~f:(fun g ->
       [ B.Alu { f = g; rd = 3; ra = 5; b = B.R 6; aux = 0x9a }; B.Alu { f = g; rd = 7; ra = 1; b = B.I 0xbeef; aux = (if B.takes_aux g then 0xbeef else 0) } ])

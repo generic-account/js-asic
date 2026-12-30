@@ -114,6 +114,7 @@ struct
     let pending = Queue.create () in
     let hist = ref [] in
     let pin = ref 0 and nets = ref 0 and lanes = ref 0 in
+    let ft = P.p.feat in
     let prev_wd = ref 0 and prev_f = ref 0 in
     let err = ref None in
     let t = ref 0 in
@@ -136,7 +137,7 @@ struct
       let mode =
         bit (1 % 2) Tp.m_idle_lvl lor bit (1 % 2) Tp.m_idle_drv lor bit ((not ln) && 1 % 3) Tp.m_od lor bit ck Tp.m_ck
         lor bit (1 % 4) Tp.m_nsel lor (csel lsl Tp.m_csel) lor (edge lsl Tp.m_erise) lor bit es Tp.m_es lor bit rsy Tp.m_rsy
-        lor bit hs Tp.m_hs lor bit st Tp.m_stamp lor bit ln Tp.m_lanes
+        lor bit hs Tp.m_hs lor bit st Tp.m_stamp lor bit ln Tp.m_lanes lor bit (ft.alt && 1 % 2) Tp.m_altr
       in
       let mode = if ck || st then mode lor (if edge = 0 then 1 lsl Tp.m_erise else 0) else mode in
       let cw r v = (Tp.op_cfg, r, v) in
@@ -146,6 +147,7 @@ struct
         ([ x Tp.x_ck 0; cw Tp.r_mode mode; cw Tp.r_a a; cw Tp.r_b b; x Tp.x_rnet (Random.int 8); x Tp.x_tick tick;
           x Tp.x_ck (bit co Tp.xc_co lor (Random.int 8 lsl 1));
           x Tp.x_until (if un then bit true Tp.xu_on lor (Random.int 4 lsl Tp.xu_esel) else 0) ]
+        @ (if ft.alt then [ x Tp.x_a2 (1 + Random.int 6); x Tp.x_b2 (1 + Random.int 6) ] else [])
         @ (if P.coder then
              let base = Random.int ps.rows in
              [ x PS.x_coder
@@ -162,7 +164,8 @@ struct
       if 1 % 4 then
         let raw = 1 % 3 in
         let fol = (not (c.ck || c.st || c.ln)) && 1 % 4 in
-        (Tp.op_item, bit true Tp.f_seg lor bit fol Tp.f_mon lor bit (1 % 2) Tp.f_tx lor bit (1 % 2) Tp.f_keep lor bit (1 % 3) Tp.f_last lor bit raw Tp.f_raw lor bit (1 % 8) Tp.f_late,
+        (Tp.op_item, bit true Tp.f_seg lor bit fol Tp.f_mon lor bit (1 % 2) Tp.f_tx lor bit (1 % 2) Tp.f_keep lor bit (1 % 3) Tp.f_last lor bit raw Tp.f_raw lor bit (1 % 8) Tp.f_late
+                     lor bit (ft.alt && 1 % 2) Tp.f_alt,
          1 + Random.int 8)
       else
         (* until: repeating RX words with keep (ended by the net) half the time *)
@@ -171,12 +174,16 @@ struct
         let rep = uw || 1 % 4 in
         let plain = not (c.ck || c.st || c.ln) in
         let mon = plain && tx && 1 % 4 and arb = plain && tx && 1 % 4 in
+        (* a shadow word (feature shadow): mon without tx, no rep, arb or hs *)
+        let hs_on = (c.mode lsr Tp.m_hs) land 1 = 1 in
+        let shadow = ft.shadow && plain && (not tx) && (not rep) && (not hs_on) && 1 % 3 in
+        let mon = mon || shadow in
         (* lanes: n counts nibbles *)
         let full = if c.ln then 4 else ps.d in
         let n, keep, arb = if tx && rep then (full, false, false) else (1 + Random.int full, keep, arb) in
         ( Tp.op_item,
           (n - 1) lor bit (P.coder && 1 % 6) Tp.f_raw lor bit tx Tp.f_tx lor bit keep Tp.f_keep lor bit (1 % 3) Tp.f_last lor bit rep Tp.f_rep lor bit mon Tp.f_mon lor bit arb Tp.f_arb
-          lor bit (1 % 8) Tp.f_late,
+          lor bit (1 % 8) Tp.f_late lor bit (ft.alt && 1 % 2) Tp.f_alt,
           Random.int 0x10000 )
     in
     (try
@@ -284,11 +291,21 @@ let () =
      dout, inv, base at random), a random bank (library codes
      packed, or random rows), raw words, hs *)
   go "coder" (module Run (struct let p = { Tp.default with feat = { Tp.default.feat with hs = true; coder = true; odr = true } } let hs = true let coder = true let lanes = false let ps = PS.rtl end));
+  (* tport 7 at R5's features: + alt (x10 / x11 at random, altr in 1
+     config of 2, alt items half the time) and shadow (RX words with mon) *)
+  let r5f = { Tp.default.feat with hs = true; coder = true; odr = true; alt = true; shadow = true } in
+  go "r5" (module Run (struct let p = { Tp.default with feat = r5f } let hs = true let coder = true let lanes = false let ps = PS.rtl end));
+  go "alt" (module Run (struct let p = { Tp.default with feat = { Tp.default.feat with alt = true; shadow = true } } let hs = false let coder = false let lanes = false let ps = PS.rtl end));
   (* the proofs' instance (hw/src/tport_props.ml: d = 4, w = 3, tick 2,
      the coder; Port_spec at its params): what a counterexample's scale sees *)
   go "props" (module Run (struct let p = Js_asic.Tport_props.p let hs = true let coder = true let lanes = false let ps = Js_asic.Tport_props.pp end));
   (* the lead port: lanes (plain or co timing) *)
   go "lanes" (module Run (struct let p = { Tp.default with feat = { Tp.default.feat with lanes = true } } let hs = false let coder = false let lanes = true let ps = { PS.rtl with lanes = true } end));
   (* the check checks: tport 4's coupled result (Port_spec.v4) is not the RTL's: some seed must diverge *)
-  if Sys.getenv_opt "MUTANT" <> None then go "mutant v4" (module Run (struct let p = Tp.default let hs = false let coder = false let lanes = false let ps = PS.v4 end));
+  if Sys.getenv_opt "MUTANT" <> None then begin
+    go "mutant v4" (module Run (struct let p = Tp.default let hs = false let coder = false let lanes = false let ps = PS.v4 end));
+    (* tport 7's rules: the switch a read early; a shadow word that drives *)
+    go "mutant early_switch" (module Run (struct let p = { Tp.default with feat = r5f } let hs = true let coder = true let lanes = false let ps = { PS.rtl with mutant = `Early_switch } end));
+    go "mutant shadow_drives" (module Run (struct let p = { Tp.default with feat = r5f } let hs = true let coder = true let lanes = false let ps = { PS.rtl with mutant = `Shadow_drives } end))
+  end;
   if !bad > 0 then exit 1
