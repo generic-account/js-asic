@@ -600,14 +600,24 @@ let cycle t = t.io.cycle
 
 (* ---- the pads ---- *)
 
+(* the ports that drive each pin (instances sharing a pin: an inout
+   each, push-pull) *)
+let drivers t =
+  let n = Array.make pins 0 in
+  List.iter (fun inst -> List.iter (fun pt -> if tb (pout pt).pin_oe then n.(pt.phys) <- n.(pt.phys) + 1) inst.cx.ports) t.insts;
+  n
+
 let outputs t =
   let o = Array.make pins { value = false; enable = false } in
+  let drv = Array.make pins false in
   List.iter
     (fun inst ->
       List.iter
         (fun pt ->
           let po = pout pt in
-          o.(pt.phys) <- { value = tb po.pin_o; enable = tb po.pin_oe || pt.uo })
+          (* the first driver in chip order wins a pin shared by instances *)
+          if not drv.(pt.phys) then o.(pt.phys) <- { value = tb po.pin_o; enable = tb po.pin_oe || pt.uo };
+          if tb po.pin_oe then drv.(pt.phys) <- true)
         inst.cx.ports;
       List.iter
         (fun pt ->
@@ -648,6 +658,7 @@ let step t (wire : bool array) =
   let io = t.io in
   let outs = outputs t in
   Array.iteri (fun i (o : out) -> if o.enable && o.value <> wire.(i) then io.conflicts.(i) <- true) outs;
+  Array.iteri (fun i k -> if k > 1 then io.conflicts.(i) <- true) (drivers t);
   (* 2: threads *)
   List.iter (fun inst -> T.run inst.cx inst.th) t.insts;
   (* 3: ports and entries step on this cycle's inputs *)
