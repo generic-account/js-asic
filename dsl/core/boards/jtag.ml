@@ -38,34 +38,31 @@ let host () =
       (* a word sent and read back (TDI's reads TDO): its last rise is a hand-off *)
       let xw v n = Word { v; n; drive = true; read = true; check = `No; rep = false; last = true; raw = false } in
       let walk ?at v n = Put (tms, xw (K v) (K n), at) in
-      (* t := the next fall after the last rise of the word just taken *)
-      let next_fall = handoff ~t ~b:(R th) in
       (* the transaction's end: the last word's high phase (and 2 cycles:
          the old interpreter's end) *)
       let finish p n = Get (p, w, n) :: wait_change ~t ~b:(R th +: K 2) in
-      (* The old interpreter's op time (Proto.Cost) pauses TCK at each scan
-         word that follows a read: [gap] more low-phase cycles, by path (5
-         after a walk, 10 after a byte, 3 more for the capture test, 8 more
-         into the last bits, 7 after the last bit). Kept so the traces
-         compare; TCK may pause any time. A scan word after the walk: At
-         the fall plus the gap (the TDI port is idle); after a byte: behind
-         a TDI segment of the gap at the idle level (as the old line rests
-         between words). *)
-      let scan_put v n =
-        If (R first, [ Set (t, R t +: R gap); Put (tdi, xw v n, Some t); Set (first, K 0) ], [ Put (tdi, Seg { level = `High; len = R gap }, None); Put (tdi, xw v n, None) ])
-      in
-      (* the last 1..8 bits: TMS rises with the last (in TCK's high phase
-         before it: from idle after the read before, or behind the walk);
-         Exit1 -> Update -> Run-Test/Idle put At the fall after it *)
+      (* The old interpreter's op time (Proto.Cost) pauses TCK before each
+         scan word that follows a read: more low-phase cycles, by path (5
+         after a walk, 10 after a byte, 3 more after the capture test, 8
+         more into the last bits, 7 after the last bit). Kept so the traces
+         compare; TCK may pause any time. The first scan word after the walk
+         is put At the fall plus that (the TDI port is idle); a byte puts
+         the pause behind itself at once, a TDI segment at the idle level
+         (as the old line rests between words), so the next word has the
+         pause and the byte's high phase to be put. *)
+      let scan_put v n = If (R first, [ Put (tdi, xw v n, Some t); Set (first, K 0) ], [ Put (tdi, xw v n, None) ]) in
+      (* the last 1..8 bits, the last bit queued behind them: TMS rises with
+         it (in TCK's high phase before it, from idle after the read before;
+         or behind the walk); Exit1 -> Update -> Run-Test/Idle put At the
+         fall after it *)
       let final_byte =
-        [ Set (gap, R gap +: K 8);
-          Set (last, Op (And, Op (Sub, Ext (R left, 0, 3), K 1), K 7));
+        [ Set (last, Op (And, Op (Sub, Ext (R left, 0, 3), K 1), K 7));
           Set (last_out, Ext (Op (Shr, R out_byte, R last), 0, 1));
           If
             (R last ==: K 0,
              [ Set (in_byte, K 0); set_level tms `High; scan_put (R last_out) (K 1) ],
-             [ scan_put (R out_byte) (R last); Get (tdi, in_byte, 8); Set (in_byte, Op (Shr, R in_byte, Op (Sub, K 8, R last)));
-               set_level tms `High; Put (tdi, xw (R last_out) (K 1), None) ]);
+             [ scan_put (R out_byte) (R last); Put (tdi, xw (R last_out) (K 1), None); Get (tdi, in_byte, 8);
+               Set (in_byte, Op (Shr, R in_byte, Op (Sub, K 8, R last))); set_level tms `High ]);
           Get (tdi, last_bit, 1) ]
         @ handoff ~t ~b:(R th +: K 7)
         @ [ If (R left ==: R length, [ Set (t, R t +: K 3) ], []); walk ~at:t 0b10 2; Set (in_byte, Op (Or, R in_byte, Op (Shl, R last_bit, R last))) ]
@@ -74,18 +71,23 @@ let host () =
          two bits nearest TDO are the IR capture (7.1.1) *)
       let shift ~pre v n =
         [ Set (left, R length); Pop (tdi_bytes, out_byte); Wait ([ (Room tdo_bytes, None) ], None); walk v n; Get (tms, w, n) ]
-        @ next_fall
-        @ [ Set (gap, K 5); Set (first, K 1); Goto (pre ^ "byte") ]
+        @ handoff ~t ~b:(R th +: K 5)
+        @ [ If (Op (Geu, K 8, R left), [ Set (t, R t +: K 8) ], []); Set (first, K 1); Goto (pre ^ "byte") ]
       in
       let byte_loop pre =
         [ { name = pre ^ "byte";
             body =
               [ If
                   ( Op (Ltu, K 8, R left),
-                    [ scan_put (R out_byte) (K 8); Get (tdi, in_byte, 8); Set (gap, K 10) ],
+                    [ scan_put (R out_byte) (K 8);
+                      Set (gap, K 10);
+                      If (R left ==: R length, [ Set (gap, K 13) ], []);
+                      If (Op (Geu, K 16, R left), [ Set (gap, R gap +: K 8) ], []);
+                      Put (tdi, Seg { level = `High; len = R gap }, None);
+                      Get (tdi, in_byte, 8) ],
                     final_byte );
                 Push (tdo_bytes, R in_byte);
-                If (R left ==: R length, [ Set (capture_ok, Ext (R in_byte, 0, 2) ==: K 0b01); Set (gap, R gap +: K 3) ], []);
+                If (R left ==: R length, [ Set (capture_ok, Ext (R in_byte, 0, 2) ==: K 0b01) ], []);
                 If (Op (Ltu, K 8, R left), [ Set (left, R left -: K 8); Pop (tdi_bytes, out_byte); Wait ([ (Room tdo_bytes, None) ], None); Goto (pre ^ "byte") ], []) ] } ]
       in
       [ (* TRST* low 1 us (+ the old drive step), released 1 us, then five
