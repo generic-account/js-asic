@@ -165,7 +165,7 @@ let l_sender () =
           blocks =
             [ { name = "go";
                 body =
-                  [ Config (d1, coder ~idle:High ~msb:true (Clock_out { clock = k; a = 6; b = 6; cpol = false; cpha = false; od_clock = false; stretch = None }));
+                  [ Config (d1, coder ~idle:High ~msb:true (Clock_out { clock = k; a = K 6; b = K 6; cpol = false; cpha = false; od_clock = false; stretch = None }));
                     Config (d0, coder ~idle:High ~msb:true (rate (K 6) (K 6)));
                     (* hold 20, then both lanes from one exact start (At) *)
                     Set (x, odd (R b)); Set (y, even (R b)); Stamp t; Set (t, Op (Add, R t, K 21));

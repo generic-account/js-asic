@@ -56,24 +56,6 @@ let long_timer () =
             @ [ { name = "s1"; body = [ drive `High 0; Wait ([ (Level st, None) ], None); drive `Low 0; Wait ([ (Level lo, None) ], None) ] };
                 { name = "s2"; body = [ Wait ([ (Level st, None) ], None); drive `High 1000; drive `Low 0; End None ] } ] } ])
 
-(* ---- t_fuzz Ctl20: an SPI controller, mode 0, SCK period 20, three
-   bytes out. Host: params b0 b1 b2; pins sck mosi (out), cs_n (inout). *)
-let ctl20 () =
-  let sck = pin "sck" and mosi = pin "mosi" and cs_n = pin "cs_n" in
-  proc "ctl20" [ (sck, `Out); (mosi, `Out); (cs_n, `Io) ] (fun () ->
-      let b0 = param "b0" 8 and b1 = param "b1" 8 and b2 = param "b2" 8 and r = var "r" 8 in
-      let spi = coder ~idle:High ~msb:true (Clock_out { clock = sck; a = 10; b = 10; cpol = false; cpha = false; od_clock = false; stretch = None }) in
-      let seg l n = Put (cs_n, Seg { level = l; len = K n }, None) in
-      [ { tr_name = "transfer";
-          blocks =
-            [ { name = "go";
-                body =
-                  [ Config (mosi, spi); Config (cs_n, coder (rate (K 1) (K 1))); delay 200; seg `Low 0; delay 20 ]
-                  (* the last byte read back: its Get is the send's end *)
-                  @ [ Put (mosi, tx_word (R b0) 8, None); Put (mosi, tx_word (R b1) 8, None);
-                      Put (mosi, Word { v = R b2; n = K 8; drive = true; read = true; check = `No; rep = false; last = true; raw = false }, None);
-                      Get (mosi, r, 8); delay 20; seg `High 20; seg `Released 0; End None ] } ] } ])
-
 (* ---- dsl/fanout/sent.ml: SAE J2716 SENT transmitter. A tick is a bit
    of a Rate line (tick_cycles a bit); a pulse of v is 5 low ticks, 7
    high, then v more high: words of bits, queued back to back (one grid).
@@ -229,4 +211,4 @@ let fb_receiver () =
                     Set (i, Op (Add, R i, K 1)); Put (rx, rx_word ~last:true 8, None); Get (rx, x, 8); Push (fb_in, R x); Goto "word" ] } ] } ])
 
 (* the registry's entries (registry.ml): old name, core version, min periods *)
-let all = [ ("timer", timer, []); ("long_timer", long_timer, []); ("ctl20", ctl20, []); ("sent_transmitter", sent_transmitter, []); ("wiegand_reader", wiegand_reader, []); ("fb_sender", fb_sender, []); ("fb_receiver", fb_receiver, []) ]
+let all = [ ("timer", timer, []); ("long_timer", long_timer, []); ("sent_transmitter", sent_transmitter, []); ("wiegand_reader", wiegand_reader, []); ("fb_sender", fb_sender, []); ("fb_receiver", fb_receiver, []) ]
