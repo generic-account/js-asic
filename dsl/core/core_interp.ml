@@ -360,6 +360,10 @@ let edge_bits (e : Core.edge) =
   match e with Rise -> 1 lsl Tport.m_erise | Fall -> 1 lsl Tport.m_efall | Both -> (1 lsl Tport.m_erise) lor (1 lsl Tport.m_efall)
 
 let is_nrz (c : Linecoder.t) = c.name = "nrz" && not c.inv
+(* a coded line's Released is High (the pull-up, core.ml): a Released
+   segment's level too, so a word after it starts from the line's idle
+   level as one from idle does (compile/core's rule too) *)
+let rel_high_now (pt : port) = match pt.coder with Some c -> not (is_nrz c.code) | None -> false
 let lanes_on (pt : port) = match pt.coder with Some c -> c.lanes <> [] | None -> false
 
 let configure cx pt (c : Core.coder) ~ev =
@@ -458,7 +462,7 @@ let put_cmd cx pt (item : Core.item) ~ev =
   | Seg { level; len } ->
       let len = ev len in
       if len > 65535 then unsupported "%s: a segment of %d cycles" cx.name len;
-      let lvl, drv, fol = match level with `Low -> (false, true, false) | `High -> (true, true, false) | `Released -> (false, false, false) | `Follow c -> pt.follow <- Some (find_entry cx c); (false, true, true) in
+      let lvl, drv, fol = match level with `Low -> (false, true, false) | `High -> (true, true, false) | `Released -> (rel_high_now pt, false, false) | `Follow c -> pt.follow <- Some (find_entry cx c); (false, true, true) in
       let f = fl Tport.f_seg true lor fl Tport.f_keep lvl lor fl Tport.f_tx drv lor fl Tport.f_last (len = 0) lor fl Port_spec.f_follow fol in
       (f, if len = 0 then 1 else len)
 
