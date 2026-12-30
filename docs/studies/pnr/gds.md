@@ -135,6 +135,31 @@ GRT hold margin of 0.2, which is rpC-ck8h's setting. src/config_{A,A8,B,B8,C}.js
 
 The GDS action still needs `make pnr PKG=<p>` (src/config.json) and the GitHub GDS workflow.
 
+## Package R5 (r5 INT1, one run)
+
+The RTL is r5-int1 @b8991d7 (W3's coder bank, tport 5, Bisa 7, merged with W5b and W8b). It is the
+same RTL that dsl-v4 0820f3f has. The config is `make pnr PKG=R5`, i.e. src/config_R5.json as
+tools/pnr_pkg.py emits it: density 40, buf_8 CTS, GRT hold margin 0.2, the 1P floorplan. The run was
+a single c2d-standard-16 VM with --max-hours 3, $1.03. Metrics are in gds/r5.json.
+
+| run | synth | std um2 at DRT | GRT ovf (M3) | DRT violations | antenna | precheck | hold buffers | time |
+|---|---|---|---|---|---|---|---|---|
+| r5 | 335.2k | 422.6k (util 53.2%) | 110, then **670** after post-GRT repair | 20744, 9890, 8675, 1819, ... plateau 1150-1300 ... 1074 at iter 64 (M4 shorts 1028); after the antenna repair, 2585 ... 979 at iter 60 (M4 shorts 966) | 62 at GRT, 78 diodes | not reached | 334 post-CTS, **2244 post-GRT** (1683 endpoints) | >167 min (max hours) |
+
+**R5 does not route at these settings.** The failure follows the rpB-h3 pattern: post-GRT hold
+repair finds 1683 endpoints and inserts 2244 hold buffers. Utilisation goes from 50.0% to 53.2%,
+M3 GRT overflow from 110 to 670, and DRT then plateaus at ~1000 violations. Almost all of these
+are Metal4 shorts (966 of 979), the M4-over-SRAM plateau that notes.md describes. That puts R5 at
+about the same distance from routing as dvB at density 40 (plateau ~1300-1600) and rpB-h3 (~1450).
+It is not a near miss. Timing at 60 MHz was not recorded: the per-step STA logs were lost when
+max-hours stopped the run, and post-GRT repair saw 182 setup endpoints.
+
+The levers that worked before are the next candidates. This was not swept, by the brief.
+- Density 48, as in dvB-d48.
+- A lower GRT hold margin: 0.1, which is B's setting, instead of 0.2. Most of the hold buffers come
+  from the 0.2 margin.
+- Fewer Metal4 straps over the macros.
+
 ## Cost
 
 These are GCE estimates from burst status per sweep (vm_hours):
