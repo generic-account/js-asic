@@ -8,4 +8,4 @@ ps2kbd_core docs/studies/heldout-1-src 1300000
 qspi_dtr_core docs/studies/heldout-1-src 20000
 spdif docs/studies/heldout-1-src 20000
 sbus_core docs/studies/heldout-1-src 1300000
-updi_core docs/studies/heldout-1-src 3700000
+updi_core docs/studies/heldout-1-src 4000000

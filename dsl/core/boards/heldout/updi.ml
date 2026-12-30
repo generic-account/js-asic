@@ -10,11 +10,11 @@
    Bad_param 5 (divisor outside 64..8190: Lib.require, the Rate's bounds
    for the schedule check). Target params divisor_t guard, FIFO writes
    (24 bits: 2 words, low first), pin updi_t, transaction serve; Bad_param
-   0 (divisor_t outside 128..8190, guard outside 64..30000).
+   0 (divisor_t outside 128..8180, guard outside 64..30000).
 
    How the old behaviour maps (no new statement or field):
-   - one open-drain port a node, NRZ at the divisor's bit (read at its
-     middle: Lib_async.half_rate), start_on Fall; a character 8E2 is one
+   - the programmer: one open-drain port, NRZ at the divisor's bit (read
+     at its middle: Lib_async.half_rate), start_on Fall; a character 8E2 is one
      12-bit word (Lib_async.char_word); sent ones are [last] (a gap after
      any of them is no underrun);
    - an answer is one repeating read word (each repeat re-armed by the
@@ -23,30 +23,45 @@
      the stop bits checked (Framing), the even parity (Parity: at once,
      the old one at the stream's end);
    - the answer timeout (24 bits: past the core's 16-bit times) is a
-     32-bit deadline on each Get's result (Lib_async's clock and
-     wait_until), from the answer's read word queued (the old one from
-     the instruction's end: up to 2 characters earlier here);
-   - a transaction that only sends ends with a Config of its port (it
-     blocks while the port is busy: the old send's end);
+     deadline on each Get's result, stepped by at most 2^14 + 256 cycles
+     from a stamp (the last step at least 256: a timeout under 256 waits
+     256). It is a character's: from the answer's read word queued, then
+     from each result (the old one: the whole answer's, from the
+     instruction's end; a deadline kept across Gets is one the schedule
+     check sees as possibly past, "met late");
+   - a transaction that only sends ends at its last character's end
+     (an idle segment queued behind it, taken) plus half a bit (the
+     listener's read of the second stop bit; the old send's end);
    - BREAK: a low segment held by a 24.6 ms delay (core_lower chunks it);
      the enable pulse 48 cycles low, the waits on the pin's level;
-   - the 8 transactions share one copy of the answer code (each holds
-     every block, its own first; the continuations by [ret]: the
-     compiler merges identical blocks, Core_lower.merge_blocks).
-   Target (the bench partner): the same port; the first character of an
-   instruction checked for a false start (the line high again before its
-   start bit's middle: the programmer's enable pulse, 800 ns; the old
-   interpreter re-found the SYNC's fall in the past, the core cannot), a
-   fall's entry and a deadline at the stamp plus half a bit; replies
-   after [guard] cycles from the last character's result (a deadline at
-   a stamp, then from idle). *)
+   - one copy of the start (require, the port's Config) and of the
+     answer code: each transaction's entry sets [tr_id] and goes to
+     "init", which goes to its body; the continuations after an answer
+     by [ret]. Each transaction holds every block (a label is its
+     transaction's); the compiler merges them but leaves each
+     transaction a jump stub per block (JMP 298 of 619 words). Repeated
+     per transaction, the start became a CALLed subroutine, out of which
+     the schedule check does not carry the require's bounds ("run-time
+     phase has no bound"): hence the one copy.
+   Target (the bench partner): the same port, plain Rate (no start_on):
+   each character from its start bit's fall (a condition entry), checked
+   for a false start (the line high again before the bit's middle: the
+   programmer's enable pulse, 800 ns; the old interpreter re-found the
+   SYNC's fall in the past, the core cannot), then its 11 other bits a
+   read word At the next bit's start (stamp + bit; one source for the
+   edge: a start_on port with the entry beside it overran in the
+   schedule check, which cannot tie the two to one fall); replies after
+   [guard] cycles from the last character's result, the reply's last
+   character 11 bits (its second stop bit is the idle line: the
+   listener is back before the programmer's next start, which comes from
+   the middle of that bit). Operands: n characters into a shift
+   register, then the instruction's action. *)
 open Jscore
 open Core
 open Lib
 open Lib_async
 
 let no_enable = 0 and no_response = 1 and framing = 2 and parity = 3 and nack = 4 and bad_param = 5
-let ms = 60_000
 
 (* a constant 8E2 character's word *)
 let const_char c = let p = ref 0 in for i = 0 to 7 do p := !p lxor ((c lsr i) land 1) done; K ((c lsl 1) lor (!p lsl 9) lor 0xC00)
@@ -65,8 +80,8 @@ let updi_programmer () =
       let key = Array.init 4 (fun k -> param (Host.name "key" k) 16) in
       let got = result "got" 8 in
       let rx_bytes = chan ~depth:256 ~to_host:true "rx_bytes" in
-      let bt = var "bt" 16 and half = var "half" 16 and w = var "w" 16 and r = var "r" 8 and n = var "n" 9 and ret = var "ret" 3 and tr_id = var "tr_id" 3 in
-      let k = clock () and dl = var32 "dl" in
+      let bt = var "bt" 16 and half = var "half" 16 and w = var "w" 12 and r = var "r" 8 and n = var "n" 9 and ret = var "ret" 3 and tr_id = var "tr_id" 3 in
+      let t = var "t" 16 and rl = var "rl" 16 and rh = var "rh" 8 and x = var "x" 16 in
       let lo = is_low updi and hi = is_high updi in
       let line = coder ~od:true ~idle:Released ~start_on:Fall (half_rate bt half) in
       let sync = put_char updi (K 0x55) in
@@ -78,9 +93,21 @@ let updi_programmer () =
          rx_bytes, the end *)
       let answer ~cnt rt = [ Set (n, cnt); Set (ret, K rt); Goto "a:go" ] in
       let a = code "a:go" in
-      emit a ([ Put (updi, rx_word ~rep:true 12, None) ] @ clock_start k @ add32 k dl k.c tmo);
+      (* the timeout (rh:rl cycles left) in steps of at most 2^14 from a
+         stamp: each deadline t a stamp plus constants and one bounded
+         register (the schedule check follows it), at most 2^14 ahead *)
+      emit a [ Put (updi, rx_word ~rep:true 12, None) ];
+      label a "a:arm";
+      emit a [ Stamp t; Set (rl, R tmo.lo); Set (rh, R tmo.hi) ];
+      label a "a:next";
+      emit a
+        [ If (Op (Or, R rh, Op (Ltu, K 0x4100, R rl)), [ Set (t, Op (Add, R t, K 0x4000)); Set (rh, Op (Sub, R rh, Op (Ltu, R rl, K 0x4000))); Set (rl, Op (Sub, R rl, K 0x4000)) ],
+            [ If (Op (Eq, R rl, K 0), [ Goto "a:silent" ], []);
+              (* the last step at least 256 cycles (a deadline the thread
+                 meets; only a timeout under 256 is longer) *)
+              Set (x, Op (And, R rl, K 0x7FFF)); If (Op (Ltu, R x, K 256), [ Set (x, K 256) ], []); Set (t, Op (Add, R t, R x)); Set (rl, K 0) ]) ];
       label a "a:byte";
-      wait_until ~exact:false a k [ (Result updi, Some "a:got") ] dl ~expired:"a:silent";
+      emit a [ Wait ([ (Result updi, Some "a:got") ], Some (At_t t, Some "a:next")) ];
       label a "a:got";
       emit a
         [ Get (updi, w, 12);
@@ -89,7 +116,7 @@ let updi_programmer () =
           Set (r, char_data w);
           If (Op (Eq, R ret, K 4), [ Push (rx_bytes, R r) ], []);
           Set (n, Op (Sub, R n, K 1));
-          If (Op (Ne, R n, K 0), [ Goto "a:byte" ], []);
+          If (Op (Ne, R n, K 0), [ Goto "a:arm" ], []);
           Abort (`Port updi);
           If (Op (And, Op (Ltu, Op (Sub, R ret, K 1), K 3), Op (Ne, R r, K 0x40)), [ End (Some nack) ], []);
           If (Op (Eq, R ret, K 1), [ Goto "k:sts_data" ], []);
@@ -108,7 +135,7 @@ let updi_programmer () =
       (* the last character's end (an idle segment queued behind it,
          taken there) and half a bit more (the listener's read of the
          second stop bit) *)
-      emit a [ Put (updi, Seg { level = `Released; len = K 0 }, None); Wait ([ (Taken updi, None) ], None); Stamp w; Set (w, Op (Add, R w, R half)); Wait ([], Some (At_t w, None)); Abort (`Port updi); End None ];
+      emit a [ Put (updi, Seg { level = `Released; len = K 0 }, None); Wait ([ (Taken updi, None) ], None); Stamp t; Set (t, Op (Add, R t, R half)); Wait ([], Some (At_t t, None)); Abort (`Port updi); End None ];
       let shared = blocks a in
       let break = [ Put (updi, Seg { level = `Low; len = K 0 }, None); delay 1_476_000; Put (updi, Seg { level = `Released; len = K 0 }, None); delay 3000 ] in
       let bodies =
