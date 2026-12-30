@@ -2430,6 +2430,15 @@ let reset_path script =
 
 exception Refute of string
 
+(* CC_SKIP=a,b: the obligations whose name holds one of these are not
+   checked (a diagnosis: is an image refuted by these alone? a proof
+   under it says so, and is not a PROVED) *)
+let skips = match Sys.getenv_opt "CC_SKIP" with Some s when s <> "" -> String.split_on_char ',' s | _ -> []
+let n_skipped = ref 0
+let skipped name =
+  let has sub = let n = String.length sub and m = String.length name in let rec go i = i + n <= m && (String.sub name i n = sub || go (i + 1)) in go 0 in
+  List.exists has skips && (incr n_skipped; true)
+
 (* one run of the product from [mk] under the path's script *)
 let run_once (mk : unit -> prod * T.thread) =
   let (px : prod), (th : T.thread) = mk () in
@@ -2459,7 +2468,7 @@ let run_once (mk : unit -> prod * T.thread) =
      construct: its prefix is a real run) *)
   List.iter
     (fun (name, c) ->
-      if feasible (S.bnot c) then (
+      if (not (skipped name)) && feasible (S.bnot c) then (
         let m = match S.Solver.check (Lazy.force solver) (S.ands (S.bnot c :: p.pc)) with S.Solver.Sat m -> m | _ -> [] in
         let vals = String.concat " " (List.filter_map (fun (x, v) -> if String.length x < 40 then Some (sp "%s=%d" x (int_of_string ("0b" ^ v) |> fun k -> if String.length v = 32 then to_signed 32 k else k)) else None) m) in
         raise (Refute (sp "%s\n  where %s" name vals))))
@@ -2593,6 +2602,7 @@ let () =
     (fun file ->
       let t0 = Unix.gettimeofday () in
       n_queries := 0;
+      n_skipped := 0;
       match (try Ok (read_cert file) with Unsup why -> Error why) with
       | Error why -> incr bad; Printf.printf "%-32s UNSUPPORTED %.1f s: %s\n%!" (Filename.basename file) (Unix.gettimeofday () -. t0) why
       | Ok cert ->
@@ -2617,6 +2627,7 @@ let () =
       let dt = Unix.gettimeofday () -. t0 in
       let name = sp "%s.%s" cert.board cert.instance in
       (match res with
+       | Proved (m, n) when !n_skipped > 0 -> incr bad; Printf.printf "%-32s PROVED-SKIPPING %s (%d obligations not checked: not a proof; %d modes, %d paths) %.1f s\n%!" name (String.concat "," skips) !n_skipped m n dt
        | Proved (m, n) -> Printf.printf "%-32s PROVED (functional + timing, unbounded: %d modes, %d paths, %d queries) %.1f s\n%!" name m n !n_queries dt
        | Refuted why -> incr bad; Printf.printf "%-32s REFUTED %.1f s: %s\n%!" name dt why
        | Unsupported why -> incr bad; Printf.printf "%-32s UNSUPPORTED %.1f s: %s\n%!" name dt why))
