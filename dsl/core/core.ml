@@ -183,9 +183,15 @@ type coder = {
   resync : edge option; (* these edges re-time the bit *)
   hunt : bool; (* a read word from idle first finds its own value *)
   read_from : pin option; (* reads sample this pin (a tx / rx pair in lockstep) *)
-  until : cond option; (* a repeating read word ends when the entry is high *)
+  until : cond option; (* a repeating read word ends when the entry is high (a Plain entry: [net_ok]) *)
   lanes : pin list; (* [] or 3 more pins: 4 bits a cell (rules settled, above) *)
 }
+
+(* an entry a port reads as its net (a coder's [until], a Seg [Follow]):
+   the chip's nets are the entries' LUT outputs, before their modes
+   (bchip.ml), so a net is the entry's level only when it is Plain; a
+   held or counting entry is refused there (Core_interp, core_lower) *)
+let net_ok (c : cond) = c.mode = Plain
 
 (* ---- port items ---- *)
 type item =

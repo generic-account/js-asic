@@ -276,6 +276,18 @@ Not a revision (round 3): checker 10/29, image fits 18/29, e2e all-pass
 of 128 (round 2: 16 / 76 / 35); formal 12 pass; the chip 867k um2 with
 SRAMs, 71.8% core use, longest path 8.69 ns.
 
+- **r5 W7f** (hdlc, spi_pair; e2e at C and R5 x core / old refs,
+  E2E_CORE=1). hdlc: core ref PASS at R5, old ref FAIL by decision (the
+  core reference wins): the old transmitter's first bit changes TxD at
+  once, the core's sends a raw 1 first (W7d), so its frames are one bit
+  (40 cycles) later and the RTL follows the core; the host pushes are
+  not the cause (the closed-loop reference takes them when the RTL's
+  host did; host values agree on both refs). At C: SKIP (the coder
+  bank). spi_pair: the board within the one-port-user rule (W5d): each
+  target its own MOSI pin (ui 1, ui 4) tied on the board, as MISO
+  already was; SCK stays shared (a clock net is no port). PASS at C and
+  R5 on both refs; T3's old RTL overrun on ui1 was the two targets'
+  reads on one port (ui1), gone with the pin each.
 - **round 4, r4-hwformal** (layer 1, docs/verification.md): the barrel
   refines ISA A per instruction (`make formal-isa`: 86 classes PROVED by
   k-induction, each reached from reset). Five decoder fixes (bdecode.ml,
