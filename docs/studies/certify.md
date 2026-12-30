@@ -59,15 +59,18 @@ yices (`JS_SMT` overrides; z3 hung on one query, bitwuzla slower).
 | uart.transmitter | PROVED | 3 | 63 | 1326 | 19-50 s |
 | uart.receiver, uart_proxy.receiver | REFUTED (section 3) | | | | 240-590 s |
 
-UNSUPPORTED (never PROVED), first blocker per instance (after merging
-r5-w5b, 25 certificates):
+UNSUPPORTED (never PROVED; `make certify` fails on it), first blocker
+per instance (dsl-v4 at INT1 0820f3f, 24 certificates; usb_ls is not
+compiled on the default package: nrzi needs the R5 coder bank):
 
 - PABORT / Abort: spi_pair.spi_target #1 #2, wiegand.wiegand_reader;
 - timers (ADDT): i2c_pair.i2c_node #1 #2, biss.encoder_master,
   qspi.flash_reader;
 - condition entries (cond PCFG): dmx512.receiver, i2s_master.audio_rx /
-  audio_tx, i2s_slave.audio_rx / audio_tx, usb_ls.usb_device;
-- no slot count (corec's own schedule check fails at every k: At from a
+  audio_tx, i2s_slave.audio_rx / audio_tx;
+- no slot count, i.e. an unchecked image (corec's schedule check fails
+  at every k; core_barrel's 8-slot fallback runs it unchecked, cc never
+  certifies it: At from a
   Stamp it cannot follow, At_t late, an Abort after an overrun):
   dmx512.transmitter, i2s_master.audio_clocks, jtag.jtag_host,
   lin.lin_node, modbus.master, sd.sd_host;
