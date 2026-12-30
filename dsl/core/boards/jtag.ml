@@ -111,9 +111,17 @@ let host () =
             [ { name = "d:go"; body = setup @ [ If (R length ==: K 0, [ End (Some bad_length) ], []) ] @ shift ~pre:"d:" 0b100 3 } ]
             @ byte_loop "d:"
             @ [ { name = "d:end"; body = finish tms 2 @ [ End None ] } ] };
-        (* Run-Test/Idle: TMS low for run_clocks TCK cycles *)
+        (* Run-Test/Idle: TMS low for run_clocks TCK cycles, in words of
+           16 read back, each taken as the next is queued (one result out) *)
         { tr_name = "run_test";
           blocks =
-            [ { name = "t:go"; body = setup @ [ If (R run_clocks ==: K 0, [ End None ], []); Set (left, R run_clocks) ] };
+            [ { name = "t:go";
+                body =
+                  setup
+                  @ [ If (R run_clocks ==: K 0, [ End None ], []); Set (left, R run_clocks);
+                      If (Op (Ltu, K 16, R left), [ Put (tms, xw (K 0) (K 16), None); Set (left, R left -: K 16) ], [ Put (tms, xw (K 0) (R left), None); Goto "t:last" ]) ] };
               { name = "t:loop";
-                body = [ If (Op (Ltu, K 16, R left), [ Put (tms, tx_word (K 0) 16, None); Set (left, R left -: K 16); Goto "t:loop" ], []); Put (tms, xw (K 0) (R left), None) ] @ finish tms 16 @ [ End None ] } ] } ])
+                body =
+                  [ If (Op (Ltu, K 16, R left), [ Put (tms, xw (K 0) (K 16), None); Set (left, R left -: K 16); Get (tms, w, 16); Goto "t:loop" ], []);
+                    Put (tms, xw (K 0) (R left), None); Get (tms, w, 16) ] };
+              { name = "t:last"; body = finish tms 16 @ [ End None ] } ] } ])
