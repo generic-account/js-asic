@@ -74,8 +74,11 @@ let node () =
       let b2 = var "b2" 16 and b10 = var32 "b10" and b24 = var32 "b24" in
       (* b2, b10, b24: 2 (16 bits: bit times under 2^15), 10 and 24 bit times (32 bits), from bit_time *)
       let bit_times = [ Set (b2, Op (Shl, R bit_time, K 1)) ] @ of16 b10 (R b2) @ shl32 b10 2 @ add32e k b10 b10 (R b2) @ add32 k b24 b10 b10 @ add32e k b24 b24 (R b2) @ add32e k b24 b24 (R b2) in
-      (* ---- shared by both roles: from the PID's end [th], the response (count, classic, pid set) ---- *)
-      let shared ~cmd =
+      (* ---- shared by both roles (one copy: [role] 1 the commander, 0 the
+         responder): from the PID's end [th], the response (count, classic,
+         pid set) ---- *)
+      let role = var "role" 1 in
+      let shared =
       let f = code "f:go" in
       (* p := 2 (N + 1) bit times; z := th + 10 (N + 1) (the response's end); dd := z + 4 (N + 1): T_response_max (2.3.2) *)
       times f k p ~cnt:i (Op (Add, R count, K 1)) (R b2);
@@ -100,9 +103,8 @@ let node () =
       label f "f:Respond";
       (* the commander's first byte continues the header; the responder's starts At the PID's end *)
       emit f
-        ([ Abort (`Port rx) (* the PID's repeating read: our own bytes are not read *); Set (i, K 0) ]
-        @ if cmd then []
-          else byte_i @ add_byte (R b) @ [ Set (x, Op (Sub, R th.lo, K at_margin)); Wait ([], Some (At_t x, None)); Put (tx, char (R b), Some th.lo) ] @ sync k @ [ Set (i, K 1) ]);
+        [ Abort (`Port rx) (* the PID's repeating read: our own bytes are not read *); Set (i, K 0);
+          If (R role, [], byte_i @ add_byte (R b) @ [ Set (x, Op (Sub, R th.lo, K at_margin)); Wait ([], Some (At_t x, None)); Put (tx, char (R b), Some th.lo) ] @ sync k @ [ Set (i, K 1) ]) ];
       label f "f:resp";
       emit f ([ If (Op (Eq, R i, R count), [ Goto "f:resp_" ], []) ] @ byte_i @ add_byte (R b) @ [ Put (tx, char (R b), None) ] @ sync k @ [ Set (i, Op (Add, R i, K 1)); Goto "f:resp" ]);
       label f "f:resp_";
@@ -114,19 +116,18 @@ let node () =
       label f "f:BitErr";
       emit f [ Abort (`Port tx); report 6 ];
       label f "f:exit";
-      emit f [ Goto (if cmd then "c:Next" else "r:Idle") ];
+      emit f [ If (R role, [ Goto "c:Next" ], [ Goto "r:Idle" ]) ];
       (* the waits with no event, one loop: to dd, then on by [ph] *)
       label f "f:wait";
       wait_until ~exact:false f k [] dd ~expired:"f:waited";
       label f "f:waited";
       emit f
-        (if cmd then [ If (Op (Eq, R ph, K 0), [ Goto "f:sent" ], []); If (Op (Eq, R ph, K 1), [ Goto "c:brk" ], []); Goto "c:pid" ]
-         else [ If (R ph, [ Goto "r:Pid" ], []); Goto "f:sent" ]);
+        [ If (Op (Eq, R ph, K 0), [ Goto "f:sent" ], []); If (R role, [], [ Goto "r:Pid" ]); If (Op (Eq, R ph, K 1), [ Goto "c:brk" ], []); Goto "c:pid" ];
       blocks f
       in
       (* ---------------- commander ---------------- *)
       let c = code "c:init" in
-      emit c ([ Set (bit_time, R bit_cycles) ] @ set_half @ [ Config (tx, tx_c); Config (rx, rx_c) ] @ bit_times @ clock_start k @ add32e k tb k.c (K 128));
+      emit c ([ Set (role, K 1); Set (bit_time, R bit_cycles) ] @ set_half @ [ Config (tx, tx_c); Config (rx, rx_c) ] @ bit_times @ clock_start k @ add32e k tb k.c (K 128));
       label c "c:Next";
       emit c
         ([ On []; Abort (`Port tx); Abort (`Port rx); Pop (schedule, el); Pop (schedule, eh) ]
@@ -156,11 +157,11 @@ let node () =
       label c "c:pid";
       (* the PID read back, then each response character from its start bit *)
       emit c [ Put (rx, rx_word 10, Some tp.lo); Put (rx, rx_word ~rep:true 10, None); Get (rx, w, 10); Goto "f:go" ];
-      let commander = blocks c @ shared ~cmd:true in
+      let commander = blocks c in
       (* ---------------- responder ---------------- *)
       let c = code "r:init" in
       emit c
-        ([ Set (bit_time, R bit_cycles) ] @ set_half
+        ([ Set (role, K 0); Set (bit_time, R bit_cycles) ] @ set_half
         @ [ Config (tx, tx_c); Config (rx, edges); Set (fresh, K 0);
             Store (es, K 0, Op (And, R f0, K 0x7FF));
             Store (es, K 1, Op (Or, Op (Shr, R f0, K 11), Op (Shl, Op (And, R f1, K 0x3F), K 5)));
@@ -231,7 +232,7 @@ let node () =
       emit c
         (* event triggered (2.3.3.2): only with new data *)
         [ If (Op (And, R event, Op (Xor, R fresh, K 1)), [ Goto "r:Idle" ], []); Set (publish, K 1); On [ (Flag tx, "f:BitErr") ]; Goto "f:go" ];
-      let responder = blocks c @ shared ~cmd:false in
+      let responder = blocks c in
       (* network management: a dominant pulse of 1 ms wakes the cluster *)
       let wake =
         [ { name = "w:go";
@@ -240,4 +241,7 @@ let node () =
               @ after x (K ms)
               @ [ Put (tx, Seg { level = `High; len = K 0 }, Some x) ] } ]
       in
-      [ { tr_name = "run_schedule"; blocks = commander }; { tr_name = "serve"; blocks = responder }; { tr_name = "wake"; blocks = wake } ])
+      (* a label is its transaction's (core.ml): both hold every block, each
+         its own role's entry first; the compiler keeps one copy of the
+         identical code (Core_lower.merge_blocks) *)
+      [ { tr_name = "run_schedule"; blocks = commander @ responder @ shared }; { tr_name = "serve"; blocks = responder @ commander @ shared }; { tr_name = "wake"; blocks = wake } ])
