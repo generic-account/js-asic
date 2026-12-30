@@ -160,6 +160,84 @@ The levers that worked before are the next candidates. This was not swept, by th
   from the 0.2 margin.
 - Fewer Metal4 straps over the macros.
 
+## Package R5: density 48 routes (sweep r5-pnr1)
+
+### Why C routed and R5 did not
+
+R5's config at c2de373 is C's config, key for key: density 40, buf_8 CTS, GRT hold margin 0.2,
+the same floorplan, PDN (with the pin trim) and SDC. The difference is the netlist. These numbers are
+from the dvC log (burst 530047de) and the R5 log (d10378b5):
+
+| | dvC (routed) | R5 d40 (not routed) |
+|---|---|---|
+| synth | 321.9k | 335.2k (+4.1%) |
+| GPL final HPWL | 1.034 m | 1.105 m (+6.8%) |
+| post-CTS setup endpoints | 42 | 595 |
+| first GRT: M2 / M3 / M4 usage, M3 overflow | 58.4 / 62.5 / 13.9 %, 0 | 63.0 / 65.0 / 18.6 %, 156 |
+| post-GRT hold repair (margin 0.2) | 1559 endpoints, 2002 buffers (+5.5%) | 1683 endpoints, 2244 buffers (+6.0%) |
+| GRT after that repair, M3 overflow | 0 | 670 |
+| DRT | 0 at iteration 5 | plateau ~1000, M4 shorts |
+
+C also took ~2000 hold buffers, but it started at GRT 0. R5 already overflowed M3 before hold
+repair, and the buffers took it to 670. The DRT plateau is the M4-over-SRAM pattern of notes.md
+(pnr9's located report: every M4 short lay over the macros, against their M4 power columns). It shows
+up whenever M3 is full around the macros. d10378b5 kept no DRC report or DEF (it was stopped at max
+hours), so the shorts of that run cannot be located. All four runs below route, so no located report
+was needed.
+
+rpB / dvB-d48 against R5: CTS buf_4/buf_2 (R5: buf_8 first), GRT hold margin 0.05 (R5: 0.2),
+density 48 (R5: 40). Hold margins PL 0.1, macro placement, halo, PDN, layer adjustments and SDC are
+the same. dvB (345.8k synth) went from GRT 1285 at density 40 to 0 at 48, and its GPL HPWL fell
+from 1.099 to 1.021 m. Density is the lever. At 40, GPL's routability mode raises R5's target to
+about 0.48 by itself.
+
+### Sweep
+
+R5 netlist of d10378b5 (RTL unchanged to dsl-v4 2041223). Overrides gds/o_r5*.json on
+src/config_R5.json at c2de373. All four use density 48 and DRT_OPT_ITERS 20 (early stop: routed runs
+need at most 9). Burst d33a306d, 4 tasks on c2d-standard-16 (3 VMs: C2D quota), $1.69. Metrics are in
+gds/<run>.json and the precheck in gds/r5d48g10.precheck.md. task.sh now copies every step's small
+reports into $BURST_OUT/live while the flow runs, so per-step STA survives a max-hours stop.
+
+| run | CTS / GRT hold margin | GRT ovf (M2/M3/M4), every GRT | DRT per iteration (first pass) | antenna | hold buffers (post-CTS / post-GRT) | std um2 | util | setup WS typ / slow / fast | hold WS typ / slow / fast (vios) | Fmax typ/slow/fast | precheck | time |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| r5d48 | buf_8 / 0.2 | 0/0/0 | 17347, 7807, 7522, 359, 27, 22, 15, 0 | 0 | 396 / 1953 | 419567 | 52.9% | 0 / -6.66 / 0 | 0.092 / 0.295 / **-0.027 (4)** | 60 / 40 / 60 | all pass | 65 |
+| **r5d48g10** | buf_8 / 0.1 | 0/0/0 | 17153, 7731, 7296, 352, 6, 0 | 0 | 396 / 113 | 389690 | 50.5% | 0 / -6.13 / 0 | 0.027 / 0.111 / **-0.034 (6)** | 60 / 40 / 60 | **all pass** | 52 |
+| r5d48g05 | buf_8 / 0.05 | 0/0/0 | 16918, 7852, 7231, 237, 23, 17, 0 | 0 | 396 / 29 | 388242 | 50.3% | 0 / -6.30 / 0 | -0.188 / -0.118 / -0.210 (30) | 60 / 40 / 60 | all pass | 51 |
+| r5B (B's config) | buf_4 / 0.05 | 0/0/0 (M3 3 once) | 17227, 7756, 6921, 224, 5, 5, 0 | 0 | 343 / 56 | 386418 | 50.2% | 0 / -6.44 / 0 | -0.043 / -0.014 / -0.037 (4) | 60 / 40 / 60 | all pass | 53 |
+
+Each run passed DRT 0 and LVS 0, then 2-3 short DRT passes after the post-DRT antenna repair, each
+back to 0. Post-GRT typ STA (GRT parasitics) gave setup 0 in every run, with hold +0.151 / +0.061 /
+-0.042 / +0.063. Time is the flow only, in minutes.
+
+1. **R5 routes at density 48 with every hold setting.** GRT is 0 before and after hold repair, DRT
+   reaches 0 in 6-8 iterations, and the TT precheck passes every check, the pin check (P5) included.
+2. **No run meets hold at every corner, so librelane rc is 2 (deferred hold check).**
+   - At margins 0.1 and 0.2, 4-6 fast-corner endpoints are 7-34 ps short. Doubling the margin
+     buys 7 ps and costs 1840 buffers, 30k um2 and 2.4 points of utilisation.
+   - About half of those endpoints also fail setup at the slow corner, e.g. the data_sram/A_DIN[8,9]
+     endpoints at -2.7 ns slow. The resizer repairs hold on all three corners without
+     -allow_setup_violations, so it does not add delay there. The rest are GRT-vs-routed estimate
+     error on latch->flop and flop->flop paths.
+   - Margin 0.05 fails at every corner. B's buf_4 clock fails typ hold (-0.043): C's clock-wire
+     skew, as in rpC-fix.
+3. **Fmax at slow is 40 MHz** (25 ns passes, 22.5 fails), against 44.4 for dvC. Typ and fast meet 60.
+   Slow-corner setup WS is -6.1 to -6.7 ns at 60 MHz.
+
+### Kept config and the next step
+
+src/config_R5.json = r5d48g10: density 48, buf_8 CTS, GRT hold margin 0.1 (tools/pnr_pkg.py). It has
+the most routing margin of the routed buf_8 runs, and its fast-hold miss is the same size as at 0.2.
+It is not sign-off clean: 6 fast-corner hold endpoints, at most -34 ps. Next levers (one run, untested):
+- `RSZ_CORNERS` = fast + typ, so slow-corner setup, which is not a sign-off corner here, no longer
+  blocks hold buffers;
+- or `PL_RESIZER_HOLD_SLACK_MARGIN` 0.2, which fixes these endpoints before GRT, where the buffers
+  cost no routing.
+
+Colab fallback: the same staged directory runs with `burst sweep grid.toml --backend colab --high-mem`.
+It is untested. nix-portable needs bwrap user namespaces there (env.sh sets NP_RUNTIME=bwrap).
+The flow took 51-65 min on 16 vCPU, so on 8 vCPU expect roughly 1.5-2 h per config.
+
 ## Cost
 
 These are GCE estimates from burst status per sweep (vm_hours):
@@ -175,6 +253,7 @@ These are GCE estimates from burst status per sweep (vm_hours):
 | s6 | 3 | c3-std-8 | ~0.6 |
 | s7 | 2 | c3-std-8 | 0.53 |
 | s8 | 2 | c3-std-8 | 0.43 |
+| r5-pnr1 (d332e8ef: setup failed, nothing ran; d33a306d) | 4 | c2d-std-16 | 0.04 + 1.69 |
 | **total, this study** | | | **~9.4** |
 
 burst spend shows js-asic at ~$30.7 this month; that figure includes other agents' runs.
