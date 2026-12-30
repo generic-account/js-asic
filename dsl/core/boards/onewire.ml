@@ -18,7 +18,7 @@
    check times constant segments) and the Rate. The reset's low is segments (each <= 4095 cycles), the
    presence read and the bus checks by time (from a stamp at the low's
    start).
-   The strong pullup: spu high from idle at t, low At t + pullup, the
+   The strong pullup: spu high from idle at t, low after a wait to t + pullup, the
    26-bit wait counted down in two registers (At_t chunks).
 
    The device reads on a Rate line started by dq's fall (start_on), a
@@ -157,7 +157,7 @@ let master () =
             Set (p_lo, R p_lo -: K 2000);
             Goto pl ];
         label c pe;
-        emit c [ Set (t, R t +: R p_lo); Put (spu, Seg { level = `Low; len = K 0 }, Some t); Set (t, R t +: K 1); Wait ([], Some (At_t t, None)) ];
+        emit c [ Set (t, R t +: R p_lo); Wait ([], Some (At_t t, None)); Put (spu, Seg { level = `Low; len = K 0 }, None) ];
         label c no_p;
         let fin = fresh c "fin" and lastb = fresh c "lastb" in
         emit c [ If (R reads ==: K 0, [ Goto fin ], []); Set (crc8, K 0); If (R crc_last, [ Set (cnt2, R reads -: K 1) ], [ Set (cnt2, R reads) ]); If (R cnt2 ==: K 0, [ Goto lastb ], []) ];
