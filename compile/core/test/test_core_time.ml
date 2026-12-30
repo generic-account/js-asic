@@ -203,6 +203,29 @@ let within_chunks d =
 
 let count f (pg : CL.program) = Array.fold_left (fun n o -> if f o then n + 1 else n) 0 pg.ops
 
+(* W5e 6: Seg Follow (F15): o follows i (a Plain entry) for 200 cycles,
+   then for 1 (len 0, last); a segment of its length to the schedule
+   check. The OUTs are seg + mon (tport f_follow), driven; the entry is
+   the layout's follow (chip entry 3, Barrel_image) and low (a net). A
+   held entry is refused (Core.net_ok) *)
+let follower ?(held = false) () =
+  let o = pin "o" and i = pin "i" in
+  proc "follower" [ (o, `Out); (i, `In) ] (fun () ->
+      let c = if held then stable_for (is_high i) 4 else is_high i in
+      [ { tr_name = "go"; blocks = [ { name = "go"; body = [ Config (o, line ()); seg o (`Follow c) (K 200); seg o (`Follow c) (K 0); End None ] } ] } ])
+
+let follow () =
+  let pg = lower (follower ()) in
+  let fol = count (function Js_asic.Bisa.Out { f; _ } -> f.seg && f.mon && f.tx | _ -> false) pg in
+  let lay = pg.result.layout in
+  let low = match lay.follow with Some j -> (List.nth lay.conds j).low | None -> false in
+  if fol = 2 && low then Printf.printf "ok   Seg Follow: %d following OUTs, entry %d the layout's follow (low)\n" fol (Option.get lay.follow)
+  else (incr fails; Printf.printf "FAIL Seg Follow: %d following OUTs, follow %s\n" fol (match lay.follow with Some j -> string_of_int j | None -> "none"));
+  expect "Seg Follow 200 then 0" (fst (CT.slots pg)) (Some 1);
+  match lower (follower ~held:true ()) with
+  | exception CL.Unsupported m -> Printf.printf "ok   Seg Follow of a held entry refused: %s\n" m
+  | _ -> incr fails; print_endline "FAIL Seg Follow of a held entry lowered"
+
 let () =
   expect "at: stamp + 5" (slots (at_from_stamp 5 ())) None;
   expect "at: stamp + 43 (1 slot needs 44)" (slots (at_from_stamp 43 ())) (Some 2);
@@ -247,4 +270,5 @@ let () =
   wiring ();
   within_chunks 846000;
   within_chunks 60001;
+  follow ();
   if !fails > 0 then (Printf.printf "%d failed\n" !fails; exit 1)
