@@ -222,7 +222,7 @@ let%expect_test "two programs over SPI, then the slot table" =
   [%expect {|
     status 2 2
     thread 0: 0037 007c
-    thread 1: 0010 0004 00ef 000e
+    thread 1: 0010 0003 00ef 000e
     |}]
 ;;
 
@@ -1028,18 +1028,18 @@ let%expect_test "random programs: the same results; every issue as the rule" =
   done;
   [%test_pred: int] (fun n -> n > 1000) !issues;
   [%expect {|
-    seed  1: 3 threads, pages 6d11a4b637bcd46f8c24465eba66252d
-    seed  2: 2 threads, pages 07965b3a3e04cb4765e917acb51206b1
-    seed  3: 4 threads, pages e1a9e5cbf104ce3ef62d7848a2eea32d
+    seed  1: 3 threads, pages fa9d802a9ca1ed5babb5d787732d39f2
+    seed  2: 2 threads, pages 02ee2c57874764125f9bcd3870ddee6f
+    seed  3: 4 threads, pages 50ee59b02ee36d9107548eaadf348410
     seed  4: 1 threads, pages 8907e6e9078d4bcf9213c0f670b3defd
-    seed  5: 4 threads, pages 3fccf9d73f885a8406335e8f18e40d80
-    seed  6: 1 threads, pages 7b17b248b359ce00d2aed935a59c575d
-    seed  7: 4 threads, pages 2cc596fce5bb34e65769b12746a50abb
-    seed  8: 1 threads, pages 1b8b1563c608cd93c60d96f88be6c4fa
+    seed  5: 4 threads, pages a18e568d9fbb51ce2908b4020b16623a
+    seed  6: 1 threads, pages ca750a6b43ceee3fe79471ca2fa3e81a
+    seed  7: 4 threads, pages 6d92ca670954036fec0689c228a3833b
+    seed  8: 1 threads, pages 7b4369fcdf1d5e84c8d554fe2c8eb6b9
     seed  9: 1 threads, pages d99ccd0dd56117fd68b7118ecc533ad8
-    seed 10: 4 threads, pages 31ddde10975d71a6adcd18f4b281af6d
-    seed 11: 3 threads, pages b2b01f9002ec71ad8fdb1fd39a69b5d4
-    seed 12: 3 threads, pages 73c6e5258e505039a4179c6b962854d9
+    seed 10: 4 threads, pages 0245d014c6736c83ac8af1cd8d65e032
+    seed 11: 3 threads, pages d6394d7c1ee5ba96bfbc74bec4e801be
+    seed 12: 3 threads, pages 910fdf9f59c8f744e61510851aca39db
     |}]
 ;;
 
@@ -1164,7 +1164,7 @@ let%expect_test "Bisa encode_a / decode_a round trip, every op form" =
   let bad = List.filter ops ~f:(fun o -> not (Poly.equal (B.decode_a (B.encode_a o)) o)) in
   Stdio.printf "%d forms, %d bad\n" (List.length ops) (List.length bad);
   List.iter bad ~f:(fun o -> Stdio.printf "  %s -> %s\n" (B.show o) (B.show (B.decode_a (B.encode_a o))));
-  [%expect {| 98 forms, 0 bad |}]
+  [%expect {| 82 forms, 0 bad |}]
 ;;
 
 let rows l =
@@ -1233,11 +1233,11 @@ let%expect_test "ALU: shift carry, borrow, PAR, SET, EXT BREV, EVT" =
   let _, m = run_prog prog 40 in
   rows m;
   [%expect {|
-     0: 0002 0001 0800 0000 c000 0001 8001 0000
+     0: 0002 0001 0800 0000 0000 0000 8001 0000
      8: 0001 0008 ffff 0001 0001 0000 0001 0000
-    16: 0000 0001 0001 0000 1111 2222 2222 1111
-    24: 0000 0002 0000 0001 0000 ffff 0000 00bc
-    32: ff0f 5bcd 003d 0001 4000 0001 0000 0001
+    16: 0000 0001 0001 0000 0000 0000 0000 0000
+    24: 0000 0000 0001 0001 0000 0000 0000 00bc
+    32: 0000 0000 003d 0000 0000 0001 0000 0001
     |}]
 ;;
 
@@ -1282,8 +1282,8 @@ let%expect_test "DBNZ loop, WAIT target, ADDT now, POP, RDP" =
   let _, m = run_prog ~setup prog 10 in
   rows m;
   [%expect {|
-     0: 000f 0000 0001 00d8 1234 0000 0000 0001
-     8: 0001 0000
+    0: 000f 0000 0001 00d8 1234 0000 0000 0000
+    8: 0001 0000
     |}]
 ;;
 

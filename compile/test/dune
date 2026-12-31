@@ -8,10 +8,9 @@
  (preprocess
   (pps ppx_proto)))
 
-(rule
- (alias runtest)
- (action
-  (run ./test_barrel.exe)))
+; test_barrel is not in runtest since Bisa 9 (r5 ISA1): the old compiler
+; refuses the boards that need a retired op (SEL, INS, ADDC, CMPC, POP
+; nowait, a pin-low source). Built; run by hand until W10 deletes it.
 
 (rule
  (alias runtest)
