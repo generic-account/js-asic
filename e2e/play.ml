@@ -28,7 +28,7 @@
 module Board = Jscore.Board
 module Reg = Jscore_boards.Registry
 module B = Hardcaml.Bits
-module Trace = Protodsl.Trace
+module Trace = Jstrace.Trace
 
 type ev = Lv of bool array | S of int | D of int list | Call of string list | Closed of string * int list | Peer | Twin of int * (string * int list) list
 

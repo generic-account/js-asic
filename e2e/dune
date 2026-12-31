@@ -5,4 +5,4 @@
 ; signature. docs/flow.md.
 (library
  (name e2e)
- (libraries protodsl protointerp jscompile js_asic hardcaml jscore jscore_compile jscore_boards e2e_rules e2e_peers))
+ (libraries jstrace protodsl protointerp jscompile js_asic hardcaml jscore jscore_compile jscore_boards e2e_rules e2e_peers))

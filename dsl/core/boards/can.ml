@@ -55,7 +55,7 @@ let can_node () =
       let f4 = var "f4" 16 and f5 = var "f5" 16 and f6 = var "f6" 16 in
       let rt = table "rxd" (Array.make 4 0) in
       let v = var "v" 16 and crc = var "crc" 16 and n = var "n" 4 and len = var "len" 4 and k = var "k" 4 in
-      let ide = var "ide" 1 and dlc = var "dlc" 4 and t = var "t" 16 in
+      let ide = result "ide" 1 and dlc = result "dlc" 4 and t = var "t" 16 in
       let tx_queue = chan ~to_host:false ~depth:16 "tx_queue" and rx_frames = chan ~to_host:true ~depth:16 "rx_frames" in
       let rx_high = is_high can_rx and rx_low = is_low can_rx in
       let bus_idle = stable_for rx_high (11 * 120) in

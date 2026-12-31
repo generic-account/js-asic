@@ -26,8 +26,8 @@ let host () =
   proc "jtag_host" [ (tck, `Out); (tms, `Out); (tdi, `Out); (tdo, `In); (trst_n, `Od) ] (fun () ->
       let half_period = param "half_period" 8 and length = param "length" 16 and run_clocks = param "run_clocks" 16 in
       let tdi_bytes = chan ~depth:64 ~to_host:false "tdi_bytes" and tdo_bytes = chan ~depth:64 ~to_host:true "tdo_bytes" in
-      let left = var "left" 16 and out_byte = var "out_byte" 8 and in_byte = var "in_byte" 8 in
-      let last = var "last" 3 and last_bit = var "last_bit" 1 and last_out = var "last_out" 1 and capture_ok = var "capture_ok" 1 in
+      let left = result "left" 16 and out_byte = result "out_byte" 8 and in_byte = result "in_byte" 8 in
+      let last = result "last" 3 and last_bit = result "last_bit" 1 and last_out = result "last_out" 1 and capture_ok = result "capture_ok" 1 in
       let tl = var "tl" 8 and th = var "th" 8 and hl = var "hl" 8 and t = var "t" 16 and w = var "w" 16 and gap = var "gap" 5 and first = var "first" 1 in
       let clock = clock_out ~stretch:None ~sample:Rise ~t_low:(R tl) ~t_high:(R th) tck in
       let tap = Lib.coder ~idle:Low ~msb:true clock and scan = Lib.coder ~idle:High ~read_from:tdo clock in

@@ -29,7 +29,7 @@
    values, where it has them: a difference from the closed-loop
    reference's is noted ("open-loop ref differs"). *)
 module C = Jscore.Core_interp
-module Trace = Protodsl.Trace
+module Trace = Jstrace.Trace
 module B = Hardcaml.Bits
 module Board = Jscore.Board
 module CB = Jscore_compile.Core_barrel

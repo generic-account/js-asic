@@ -21,7 +21,7 @@
    barrel's @T guard) rises. The ready
    measure: per started thread the cycle after go its first item (a port
    item, WAIT or timer op: Barrel_image.first_item) was in X (sched_vx, sched_tidx, pcx). *)
-open Protodsl
+module Trace = Jstrace.Trace
 module H = Js_asic.Bhost
 module Bc = Js_asic.Bchip
 module Sim = Hardcaml.Cyclesim.With_interface (Bc.I) (Bc.O)

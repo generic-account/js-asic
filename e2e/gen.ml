@@ -187,6 +187,9 @@ let run key =
   let quiet = ref 0 in
   let cycles = gen_cycles () in
   let n = ref 0 in
+  (* a random host word the program accepts (its requires) but the core
+     refuses: the program's FAIL (a require missing), no RTL verdict *)
+  try
   while !n < cycles && !quiet < 2000 do
     host x ~on_chip:true;
     Option.iter (fun (_, y) -> host y ~on_chip:false) py;
@@ -212,5 +215,9 @@ let run key =
     incr n
   done;
   Chip.report ()
+  with C.Unsupported m ->
+    let line = Printf.sprintf "e2e %s %s FAIL the reference refuses a host word in the program's ranges (E2E_SEED %d): %s" test key (seed ()) m in
+    print_endline line;
+    Option.iter (fun f -> Out_channel.with_open_gen [ Open_append; Open_creat ] 0o644 f (fun oc -> output_string oc (line ^ "\n"))) (Sys.getenv_opt "E2E_OUT")
 
 let keys () = List.map (fun (e : Reg.entry) -> e.key) Reg.all
