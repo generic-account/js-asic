@@ -3,7 +3,7 @@
    the thread(s) is compared bit-exactly to the same filter run in OCaml
    over the bits the model sent. *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 
@@ -99,7 +99,7 @@ let run_board ?(hold = 1) name prog insts ~stereo =
     Printf.printf "  right ref           : %s\n" (show_ints (List.map signed (List.filteri (fun i _ -> i < 12) want)));
     check "right PCM bit-exact" (n >= 4 && got = want))
 
-let () =
+let run () =
   run_board ~hold:2 "raw words to host" Pdm.pdm_raw [ "pdm_raw_proc" ] ~stereo:false;
   List.iter (fun hold -> run_board ~hold "mono, CIC in the thread" Pdm.pdm_mono [ "pdm_left" ] ~stereo:false) [ 2; 4 ];
   List.iter (fun hold -> run_board ~hold "stereo, two threads" Pdm.pdm_stereo [ "pdm_left"; "pdm_right" ] ~stereo:true) [ 2; 4 ];
@@ -109,4 +109,4 @@ let () =
   run_board ~hold:1 "stereo, hold 1 (expected to misread)" Pdm.pdm_stereo [ "pdm_left"; "pdm_right" ] ~stereo:true;
   Printf.printf "  hold 1: %s\n" (if !failures > f then "misreads, as expected (the read is 2 cycles after the edge on the wire)" else "reads right");
   failures := f;
-  exit (if !failures = 0 then 0 else 1)
+  ()

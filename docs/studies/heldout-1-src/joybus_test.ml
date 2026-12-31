@@ -1,6 +1,6 @@
 (* joybus: the console polls the controller on one shared open-drain pin. *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 
@@ -48,7 +48,7 @@ let session gc =
   let st, _, _ = poll bn c ~cmd:0x020000 ~nc:1 ~nr:3 in
   check_eq "unknown command" show_status (I.Failed 0) st
 
-let () =
+let run () =
   session false;
   session true;
-  exit (if !failures = 0 then 0 else 1)
+  ()

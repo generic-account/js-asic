@@ -226,6 +226,6 @@ let%transaction serve = [ machine Idle ~on:[ (bus_reset, Reset); (suspend, Suspe
 let%process usb_device = [ serve ]
 
 let%program usb_fs_board =
-  chip ~engines:Chip.[ full ] ~copies:[ copy (uio 1) ~from:(uio 0) ~inverted:true ] [ place usb_device [ dp => uio 0; dm => uio 1 ] ]
+  chip ~copies:[ copy (uio 1) ~from:(uio 0) ~inverted:true ] [ place usb_device [ dp => uio 0; dm => uio 1 ] ]
 
 let programs = [ ("usb_fs", usb_fs_board) ]

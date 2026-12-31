@@ -107,7 +107,7 @@ let%process fall_reader = [ read_falls ]
 
 (* three engines: the default chip has two *)
 let%program qspi_dtr_board =
-  chip ~engines:Chip.[ times 3 std ]
+  chip
     [ place dtr_controller [ sck => uio 5; cs_n => uio 0; io0 => uio 1; io1 => uio 2; io2 => uio 3; io3 => uio 4 ];
       place rise_reader [ r_sck => uio 5; r_cs => uio 0; r0 => uio 1; r1 => uio 2; r2 => uio 3; r3 => uio 4 ];
       place fall_reader [ r_sck => uio 5; r_cs => uio 0; r0 => uio 1; r1 => uio 2; r2 => uio 3; r3 => uio 4 ] ]

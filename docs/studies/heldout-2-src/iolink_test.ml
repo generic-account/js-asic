@@ -2,7 +2,7 @@
    of the two TxDs, both idle high). WURQ, the rate search (COM3 first),
    then 3 cyclic TYPE_2 M-sequences, 2 PDout octets, 2 PDin octets. *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 
@@ -17,7 +17,7 @@ let compress c =
   lor ((b 3 lxor b 2) lsl 1)
   lor (b 1 lxor b 0)
 
-let () =
+let run () =
   print_endline "iolink: master <-> device on one wire";
   let bn = bench [ Proto.ir Iolink.iolink_loop ] [ ("cq", [ (0, uo 0); (0, uo 2); (0, ui 0); (0, ui 1) ]); ("en", [ (0, uo 1) ]); ("den", [ (0, uo 3) ]) ] in
   let c = chip bn 0 in
@@ -63,4 +63,4 @@ let () =
   let cq = edges_from bn "cq" t0 in
   let rec lows = function (a, false) :: (b, true) :: r -> (b - a) :: lows r | _ :: r -> lows r | [] -> [] in
   print_endline ("  shortest low on C/Q " ^ show_int (List.fold_left min max_int (lows cq)));
-  exit (if !failures = 0 then 0 else 1)
+  ()

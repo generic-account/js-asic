@@ -4,7 +4,7 @@
    decoded here from its edges by the spec's rule (0 = rising, 1 = falling
    at mid-bit), and the CRC worked out here from its definition. *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 

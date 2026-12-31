@@ -1,7 +1,7 @@
 (* PROFIBUS DP at 12 Mbaud: test master -> slave (SRD with data), slave's
    response back. Two nets: master D -> slave R, slave D -> master R. *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 
@@ -35,7 +35,7 @@ let run_case name ~da ~data ~resp ~bad_sum =
   Printf.printf "  master %s; slave events %s; slave rx_data %s\n" (show_status (I.status c "dp_master")) (show_hexes ev) (show_hexes rx);
   (ev, rx, c, bn)
 
-let () =
+let run () =
   (* 1: data exchange with a prepared response: SD2 both ways *)
   let data = [ 0x11; 0x22; 0x33 ] and resp = [ 0x33; 0x44 ] in
   let ev, rx, c, bn = run_case "SRD with data, SD2 response" ~da:5 ~data ~resp:(Some resp) ~bad_sum:false in
@@ -57,10 +57,10 @@ let () =
   check_eq "slave event Ok_sd2" show_int 1 (List.length ev);
   check_eq "response SC" show_hex 0xE5 (int (I.read c "dp_master" "m_first"));
   (* 3: another station: no response *)
-  let ev, rx, c, _ = run_case "SRD to station 6: silence" ~da:6 ~data ~resp:(Some resp) ~bad_sum:false in
+  let ev, _rx, c, _ = run_case "SRD to station 6: silence" ~da:6 ~data ~resp:(Some resp) ~bad_sum:false in
   check_eq "no event" show_int 0 (List.length ev);
   check "master still waiting" (I.status c "dp_master" = I.Busy);
   (* 4: a bad FCS over the data units: the slave cannot see it (GAP) *)
-  let ev, _, c, _ = run_case "SRD with a wrong FCS (documents the sum gap)" ~da:5 ~data ~resp:(Some resp) ~bad_sum:true in
+  let _ev, _, c, _ = run_case "SRD with a wrong FCS (documents the sum gap)" ~da:5 ~data ~resp:(Some resp) ~bad_sum:true in
   Printf.printf "  slave answered anyway: %b (the standard says discard)\n" (I.status c "dp_master" = I.Done);
-  exit (if !failures = 0 then 0 else 1)
+  ()

@@ -227,7 +227,7 @@ let%process spw_rx = [ receive_link ]
 (* one link end: TX and RX, the status nets on uio 3..6 *)
 (* TX's unrolled characters take 321 program words: a full engine *)
 let%program spacewire_board =
-  chip ~engines:Chip.[ std; full ]
+  chip
     [ place spw_tx
         [ dout => uo 0; sout => uo 1; got_null_in => uio 3; got_fct_in => uio 4; rx_err_in => uio 5; rx_enable => uio 6 ];
       place spw_rx [ din => ui 0; sin => ui 1; got_null => uio 3; got_fct => uio 4; rx_err => uio 5; enabled => uio 6 ] ]

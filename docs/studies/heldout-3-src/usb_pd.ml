@@ -236,6 +236,6 @@ let%transaction serve = [ awaiting := gnd; machine Idle ~on:[ (stable awaiting ~
 
 let%process pd_phy = [ serve ]
 
-let%program usb_pd_board = chip ~engines:Chip.[ full ] [ place pd_phy [ cc => uio 0 ] ]
+let%program usb_pd_board = chip [ place pd_phy [ cc => uio 0 ] ]
 
 let programs = [ ("usb_pd_board", usb_pd_board) ]

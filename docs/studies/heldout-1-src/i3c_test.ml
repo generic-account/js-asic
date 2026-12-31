@@ -2,7 +2,7 @@
    here from the spec): ENTDAA, private write (T = odd parity), private
    read (T = more data; controller ends with Sr), and an IBI. *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 
@@ -120,7 +120,7 @@ let model bn ~scl ~sda =
     prev_sda := d;
     match m.drive with None -> None | Some v -> Some { I.value = v; enable = true }
 
-let () =
+let run () =
   print_endline "i3c: controller vs behavioural target";
   let bn = bench [ Proto.ir I3c.i3c_board ] [ ("scl", [ (0, uo 0) ]); ("sda", [ (0, uio 0); (0, uio 1) ]) ] in
   let c = chip bn 0 in
@@ -148,4 +148,4 @@ let () =
   check_eq "reads" show_hexes [ 0x11; 0x22; 0x33; 0x44 ] (drain c "i3c_controller" "rdata");
   check_eq "ibi" show_hexes [ (((0x08 lsl 1) lor 1) lsl 8) lor 0x5C ] (drain c "i3c_controller" "ibis");
   check_eq "status" show_hexes [ (4 lsl 13) lor 0x09; 0x03; 0x02; (3 lsl 13) lor 0x02 ] (drain c "i3c_controller" "status");
-  exit (if !failures = 0 then 0 else 1)
+  ()

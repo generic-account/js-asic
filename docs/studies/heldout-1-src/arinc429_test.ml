@@ -1,7 +1,7 @@
 (* ARINC 429: transmitter looped to receiver; also the wire bits of one word
    against the specification's bit order. *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 
@@ -9,7 +9,7 @@ let uo = Proto.uo and ui = Proto.ui
 
 let parity x = let rec go x p = if x = 0 then p else go (x lsr 1) (p lxor (x land 1)) in go x 0
 
-let () =
+let run () =
   print_endline "arinc429: tx looped to rx";
   let bn = bench [ Proto.ir Arinc429.arinc_board ] [ ("a", [ (0, uo 0); (0, ui 0) ]); ("b", [ (0, uo 1); (0, ui 1) ]) ] in
   let c = chip bn 0 in
@@ -35,4 +35,4 @@ let () =
   check "gap after bit 32 >= 4 bit times" (gap - 600 >= 4 * 600);
   check_eq "rx words" show_hexes (List.map (fun w -> (1 lsl 31) lor w) words) (drain c "arinc_rx" "rx_words");
   check_eq "rx errors" show_ints [] (drain c "arinc_rx" "rx_errors");
-  exit (if !failures = 0 then 0 else 1)
+  ()
