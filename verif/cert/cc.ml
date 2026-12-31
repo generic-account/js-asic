@@ -413,6 +413,7 @@ type port = {
   mutable idle_due : int option; (* a run-time Config's idle level (DRV's), not yet driven *)
   mutable at_due : Lin.t option; (* an AT's delay segment written: the next item's E_change (T - 1) *)
   mutable fl : Lin.t list; (* the cycles a sticky flag was set in (since the last Abort): under, over, mis, lost *)
+  mutable cst : (S.t * S.t) option; (* a coded line: the coder's state (s, pl) after the newest word (Port_spec's cs, cpl); None: none kept *)
   mutable ck_ok : S.t option; (* Clock_in: the newest word starts before the clock's next edge after the word before it *)
   cq : ccmd Queue.t;
 }
@@ -512,6 +513,74 @@ let repetition px pt ~(from : Lin.t) ~cells =
   let a, _ = phases pt in
   (s, unrel px (TS.read_j ~start:(rel px s) ~a:(sm a) ~bt:(sm (bt_of pt)) (cells - 1)))
 
+(* a coded line (x15 on): a word's cells from Port_spec's rules, the
+   step Linecoder.Step over Smt_comb (the one step; the code's rows as
+   the core's port has them, Core_interp.port_params): per cell the row
+   of the state, a TX cell takes the head bit (bit gk of the word) or
+   not, an RX cell reads the world's level (a fresh bit); a TX word ends
+   when its bits are taken and the next row stops (needs a bit, raw, or
+   an end row when last), an RX word at the take of its n-th bit. The
+   state is fresh (the code's base, the line's idle level before inv) at
+   a word from idle or after a segment, else the word before's. The cell
+   count is a path per value (as a word's run-time n); its state after
+   is the port's [cst]. *)
+module LS = Linecoder.Step (Jsverif.Smt_comb)
+
+let coded pt = match pt.ccfg with Some { coder; _ } when not (CI.is_nrz coder.code) -> Some coder.code | _ -> None
+
+let coded_cells px pt (code : Linecoder.t) ~tx ~raw ~last ~n ~(wd : S.t) ~(st0 : S.t * S.t) =
+  let sb = Linecoder.sb_of code in
+  let rw = Linecoder.row_w ~sb in
+  let rows = List.init (1 lsl sb) (fun s -> if s < Linecoder.states code then S.const_bits (Hardcaml.Bits.to_bstr (Linecoder.row_bits code s)) else S.zero rw) in
+  let row cs = SC.mux cs rows in
+  let b1 x = S.of_int ~width:1 (Bool.to_int x) in
+  let din = b1 code.din and dout = b1 code.dout and inv = b1 code.inv and base = S.of_int ~width:sb code.base in
+  let hi = try snd (Linecoder.cells_per_bit code) with _ -> 4 in
+  let cmax = (n * max 1 hi) + Linecoder.states code + 2 in
+  let lb = 5 in
+  let nm1 = S.of_int ~width:lb (n - 1) in
+  let bits = List.init 16 (fun i -> S.extract wd i i) in
+  let ended = ref S.fls in
+  let ends = ref [] in
+  let rec go j (cs, pl, gk, full) =
+    if j < cmax then (
+      let d = SC.mux gk bits in
+      let c = if tx then S.zero 1 else fresh ("cell." ^ pt.pin.p_name) 1 in
+      let o = LS.step ~sb ~row:(row cs) ~tx:(b1 tx) ~bypass:(b1 raw) ~d ~c ~pl ~din ~dout ~inv ~base in
+      let btake = S.eq o.take (b1 true) in
+      let atn = S.eq gk nm1 in
+      let full_after = S.bor full (S.band btake atn) in
+      let lastr =
+        if tx then (
+          let fl = LS.flags ~sb (row o.nxt) in
+          let need = S.eq (S.extract fl 1 1) (b1 true) and en = S.eq (S.extract fl 0 0) (b1 true) in
+          S.band full_after (S.ors [ S.of_bool raw; need; (if last then en else S.fls) ]))
+        else S.band btake (S.bor atn full)
+      in
+      let now_end = S.band lastr (S.bnot !ended) in
+      ends := (j + 1, now_end, (o.nxt, o.pl_n)) :: !ends;
+      ended := S.bor !ended lastr;
+      let gk' = S.ite (S.band btake (S.bnot atn)) (S.add gk (S.of_int ~width:lb 1)) gk in
+      go (j + 1) (o.nxt, o.pl_n, gk', full_after))
+  in
+  go 0 (fst st0, snd st0, S.zero lb, S.fls);
+  let rec pick = function
+    | [] -> unsup "a coded word on %s with no end within %d cells" pt.pin.p_name cmax
+    | (k, e, st) :: r -> if choose e then (k, st) else pick r
+  in
+  pick (List.rev !ends)
+
+(* the coder's state a word starts in: fresh, or the word before's *)
+let coded_st0 pt (code : Linecoder.t) ~(fresh_line : bool) =
+  let sb = Linecoder.sb_of code in
+  match (fresh_line, pt.cst) with
+  | false, Some st -> st
+  | false, None -> unsup "a coded word on %s continuing a word whose coder state is not kept" pt.pin.p_name
+  | true, _ ->
+      if S.to_int (S.extract pt.regs.mode Tp.m_ifol Tp.m_ifol) <> Some 0 then unsup "a coded word on %s from an idle that follows" pt.pin.p_name;
+      let lvl = match pt.last with Some { seg = true; keep; _ } -> S.of_int ~width:1 (Bool.to_int keep) | _ -> S.extract pt.regs.mode Tp.m_idle_lvl Tp.m_idle_lvl in
+      (S.of_int ~width:sb code.base, S.xor lvl (S.of_int ~width:1 (Bool.to_int code.inv)))
+
 let cells_of pt n = match pt.ccfg with Some { coder; _ } when CI.is_nrz coder.code -> n | _ -> unsup "a coded line (cells a bit) on %s" pt.pin.p_name
 
 (* the deposit the next take gets: made by a repeating word as needed *)
@@ -522,7 +591,15 @@ let next_dep px pt ~n =
       match pt.rep_next with
       | None -> None
       | Some from ->
-          let _, lr = repetition px pt ~from ~cells:(cells_of pt n) in
+          let cells =
+            match coded pt with
+            | None -> cells_of pt n
+            | Some code ->
+                let k, st = coded_cells px pt code ~tx:false ~raw:false ~last:false ~n ~wd:(S.zero 16) ~st0:(coded_st0 pt code ~fresh_line:false) in
+                pt.cst <- Some st;
+                k
+          in
+          let _, lr = repetition px pt ~from ~cells in
           let d = { d = unrel px (TS.deposit ~last_read:(rel px lr)); q = fresh ("q." ^ pt.pin.p_name) 16 } in
           pt.deps <- [ d ];
           pt.rep_next <- Some (unrel px (TS.hunt_from ~last_read:(rel px lr)));
@@ -547,7 +624,7 @@ let flag_times pt =
   pt.fl @ Option.to_list (under_from pt) @ (match pt.deps with _ :: d :: _ -> [ d.d ] | _ -> [])
 
 (* the ISA writes an item in cycle w (the port takes it: w >= ready) *)
-let write_item px pt ~(w : Lin.t) ~f ~(len : S.t) =
+let write_item ?(wd = S.zero 16) px pt ~(w : Lin.t) ~f ~(len : S.t) =
   let fl k = f land (1 lsl k) <> 0 in
   pt.ck_ok <- None;
   let n = (f land 15) + 1 in
@@ -565,9 +642,23 @@ let write_item px pt ~(w : Lin.t) ~f ~(len : S.t) =
       let l = fresh ("len." ^ pt.pin.p_name) 32 in
       assume (S.eq l (S.zext len 32));
       let l = match l.node with S.Var x -> Lin.v x | _ -> assert false in
+      pt.cst <- None;
       { f; tx; keep; rep; last; seg; s; left; pop = s; fin = Some (Lin.add s l) }
     else
-      let cells = cells_of pt n in
+      let cells =
+        match coded pt with
+        | None -> cells_of pt n
+        | Some code ->
+            if ck_of pt <> None then unsup "a coded word on %s's clock (Clock_in)" pt.pin.p_name;
+            (* fresh: from idle (the port idle at its start: none before, or
+               it ended before this one starts) or after a segment *)
+            let fresh_line = match prev with None -> true | Some { seg = true; _ } -> true | Some { fin = Some due; _ } -> not (choose (teq s due)) | Some { fin = None; _ } -> false in
+            let st0 = coded_st0 pt code ~fresh_line in
+            let k, st = coded_cells px pt code ~tx:(tx || fl Tp.f_mon) ~raw:(fl Tp.f_raw) ~last ~n ~wd ~st0 in
+            pt.cst <- Some st;
+            k
+      in
+      if coded pt <> None && fl Tp.f_mon && not tx then unsup "a shadow word on a coded line %s" pt.pin.p_name;
       let s, lastr =
         if ck_of pt <> None then (
           (* Clock_in: the word's reads at the clock's selected edges (the
@@ -1151,7 +1242,7 @@ let rec drain px =
           let plain_read = f land (1 lsl Tp.f_tx) = 0 && f land (1 lsl Tp.f_seg) = 0 && not (mode_bit cfg.cr Tp.m_hs) in
           if not plain_read then oblige (sp "%s: the item's word" what) (S.implies x.p_wd_care (S.eq (S.band x.p_wd x.p_wdmask) (S.band wd x.p_wdmask)));
           oblige (sp "%s: the port's configuration" what) (cfg_ok pt cfg);
-          let it, prev = write_item px pt ~w ~f ~len in
+          let it, prev = write_item ~wd:x.p_wd px pt ~w ~f ~len in
           (match (at, pt.at_due) with
            | Some _, Some e ->
                pt.at_due <- None;
@@ -1533,6 +1624,7 @@ let snapshot px ~(cpc : Core.stmt list) ~ccur ~cblocks ~(regs : (int, S.t) Hasht
       if nfl > 0 then List.iteri (fun j f -> addt (sp "%s.fl%d" nm j) f) fls;
       pfls := (nm, nfl) :: !pfls;
       Buffer.add_string shape (sp "F%d;" nfl);
+      (match pt.cst with Some (cs, pl) -> addb (nm ^ ".cs") cs; addb (nm ^ ".cpl") pl; Buffer.add_string shape "C;" | None -> ());
       Buffer.add_string shape (sp "%s:%s;" nm (match live with Some i -> show_item i | None -> "-"));
       (match live with
        | Some i ->
@@ -1814,7 +1906,9 @@ let mode_points : (string, unit) Hashtbl.t = Hashtbl.create 16
 
 (* a cut is made at a point met before on the run (a loop) or that has a
    mode: every loop is cut, a run between cuts is finite *)
+let cut_all = Sys.getenv_opt "CC_CUT" = Some "all"
 let cut_point ?(always = false) (px : prod) =
+  let always = always || cut_all in
   let cpc, ccur, cblocks, regs, armed = !th_ref () in
   let pt = sp "%s/%d/%d/%d" ccur (List.length cpc) px.isa.pc (Hashtbl.hash cpc) in
   if always && not px.skip then Hashtbl.replace mode_points pt ();
@@ -2223,7 +2317,7 @@ let mk_ports (cert : cert) (pr : Core.process) =
   List.map
     (fun ((pn : Core.pin), _) ->
       match List.assoc_opt pn.p_name cert.pins with
-      | Some k -> { pin = pn; k; regs = K.reset isa_params; ph = None; ccfg = None; last = None; deps = []; rep_next = None; taken = None; idle_due = None; at_due = None; fl = []; ck_ok = None; cq = Queue.create () }
+      | Some k -> { pin = pn; k; regs = K.reset isa_params; ph = None; ccfg = None; last = None; deps = []; rep_next = None; taken = None; idle_due = None; at_due = None; fl = []; cst = None; ck_ok = None; cq = Queue.create () }
       | None -> unsup "pin %s not in the certificate" pn.p_name)
     pr.pins
 
@@ -2332,6 +2426,7 @@ let instance (cert : cert) (pr : Core.process) (m : mode) =
       let nm = pt.pin.p_name in
       let g f = bv (sp "%s.%s" nm f) in
       pt.regs <- { pt.regs with mode = g "mode"; xr = g "xr"; xc = g "xc"; xt = g "xt"; xu = g "xu"; xcd = g "xcd"; a = g "a"; b = g "b" };
+      (match (Hashtbl.find_opt bvs (nm ^ ".cs"), Hashtbl.find_opt bvs (nm ^ ".cpl")) with Some cs, Some pl -> pt.cst <- Some (cs, pl) | _ -> ());
       let a, b = phases pt in
       (match List.find_opt (fun (n, _, _) -> n = nm) m.prng with
        | Some (_, ra, rb) ->
