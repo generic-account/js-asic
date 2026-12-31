@@ -77,7 +77,7 @@ and W9's Colab run, section "RTL e2e"); "-" not run.
 | 1 | SpaceWire | HW (DS receive) | tx 144 w 4c, rx 148 w 1c (vacuous) | fits (BIT=13) | pass | FAIL (software RX too slow) | workaround; 329/126; 1 |
 | 1 | I3C SDR | as-is | 678 w 4c | fits | pass | FAIL (open-loop reference; 0 RTL faults) | workaround; 338; 2 |
 | 2 | USB FS | core (tooling) | not written (registry shadow) | - | - | - | fails at 5 cycles/bit |
-| 2 | PROFIBUS DP | HW (slot entries) | slave 804 w 8c, master 167 w 4c | slave fits; with master 12 > 8 | pass | (GCE) | workaround; 2062/955; 2 |
+| 2 | PROFIBUS DP | HW (slot entries) | slave 804 w 8c, master 167 w 4c | slave fits; with master 12 > 8 | pass | pending (Colab) | workaround; 2062/955; 2 |
 | 2 | KNX TP1 | HW (channels, SRAM for 2) | 609 w U | one fits; two: 10 ch, 1220 w | pass | (GCE) | workaround; 2482/797; 1 |
 | 2 | SDI-12 | as-is | rec 270 w 4c, sensor 412 w 4c | fits | pass | (GCE) | workaround; 506/222, 327/157 |
 | 2 | IO-Link COM3 | HW (slot entries, loop) | master 593 w U, device 380 U | master fits; loop 16 > 8 | pass | pending (Colab) | workaround; 1589/619 |
