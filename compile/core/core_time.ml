@@ -19,9 +19,14 @@
      before the next deposit (overrun), and its IN take within
      Core.Window.take (Pkg.take_lag) of the reference's, a deposit before
      lnow at any phase;
-   - an Abort drops a read's untaken result: it must act before the
-     deposit that would overrun it (the reference aborts at lnow, in zero
-     time; a repeating read deposits on its grid until the Abort lands);
+   - an Abort drops a read's untaken result: where an ON is armed on the
+     port's flag event, it must act before the deposit that would overrun
+     it (the reference aborts at lnow, in zero time; a repeating read
+     deposits on its grid until the Abort lands); else the overrun is
+     unseen (dropped with the result, its flag cleared by the PSTAT);
+   - an Abort cutting an item that drives the pin lands in
+     Core.Window.abort of lnow: the longest such lag is the image's
+     (result [abort]), at most Pkg.take_lag;
    - an At's T (from a Stamp and constants, followed through registers
      and page words: [tv_step]) is in Core.Window.at (Pkg.at_min ..
      at_max) of the AT's write, and the item after it is queued by T;
