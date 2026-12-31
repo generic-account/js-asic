@@ -94,7 +94,7 @@ Gap between bytes:
 
 The chip ID:
 <!-- generated:id -->
-`06 0D 08 07 04` (package 6, host protocol 13, ISA 8, port 7, condition unit 4)
+`06 0D 09 07 04` (package 6, host protocol 13, ISA 9, port 7, condition unit 4)
 <!-- /generated -->
 
 Register map:
