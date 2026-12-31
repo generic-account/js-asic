@@ -528,7 +528,7 @@ module LS = Linecoder.Step (Jsverif.Smt_comb)
 
 let coded pt = match pt.ccfg with Some { coder; _ } when not (CI.is_nrz coder.code) -> Some coder.code | _ -> None
 
-let coded_cells px pt (code : Linecoder.t) ~tx ~raw ~last ~n ~(wd : S.t) ~(st0 : S.t * S.t) =
+let coded_cells ~name (code : Linecoder.t) ~tx ~raw ~last ~n ~(wd : S.t) ~(st0 : S.t * S.t) =
   let sb = Linecoder.sb_of code in
   let rw = Linecoder.row_w ~sb in
   let rows = List.init (1 lsl sb) (fun s -> if s < Linecoder.states code then S.const_bits (Hardcaml.Bits.to_bstr (Linecoder.row_bits code s)) else S.zero rw) in
@@ -537,7 +537,7 @@ let coded_cells px pt (code : Linecoder.t) ~tx ~raw ~last ~n ~(wd : S.t) ~(st0 :
   let din = b1 code.din and dout = b1 code.dout and inv = b1 code.inv and base = S.of_int ~width:sb code.base in
   let hi = try snd (Linecoder.cells_per_bit code) with _ -> 4 in
   let cmax = (n * max 1 hi) + Linecoder.states code + 2 in
-  let lb = 5 in
+  let lb = 4 in
   let nm1 = S.of_int ~width:lb (n - 1) in
   let bits = List.init 16 (fun i -> S.extract wd i i) in
   let ended = ref S.fls in
@@ -545,27 +545,21 @@ let coded_cells px pt (code : Linecoder.t) ~tx ~raw ~last ~n ~(wd : S.t) ~(st0 :
   let rec go j (cs, pl, gk, full) =
     if j < cmax then (
       let d = SC.mux gk bits in
-      let c = if tx then S.zero 1 else fresh ("cell." ^ pt.pin.p_name) 1 in
+      let c = if tx then S.zero 1 else fresh ("cell." ^ name) 1 in
       let o = LS.step ~sb ~row:(row cs) ~tx:(b1 tx) ~bypass:(b1 raw) ~d ~c ~pl ~din ~dout ~inv ~base in
-      let btake = S.eq o.take (b1 true) in
-      let atn = S.eq gk nm1 in
-      let full_after = S.bor full (S.band btake atn) in
-      let lastr =
-        if tx then (
-          let fl = LS.flags ~sb (row o.nxt) in
-          let need = S.eq (S.extract fl 1 1) (b1 true) and en = S.eq (S.extract fl 0 0) (b1 true) in
-          S.band full_after (S.ors [ S.of_bool raw; need; (if last then en else S.fls) ]))
-        else S.band btake (S.bor atn full)
-      in
+      let btake = o.take in
+      let at_n = S.eq gk nm1 in
+      let full_after, lastr = K.word_last ~con:(b1 true) ~txs:(b1 tx) ~raw:(b1 raw) ~last:(b1 last) ~nflags:(LS.flags ~sb (row o.nxt)) ~btake ~at_n ~full in
+      let lastr = S.eq lastr (b1 true) in
       let now_end = S.band lastr (S.bnot !ended) in
       ends := (j + 1, now_end, (o.nxt, o.pl_n)) :: !ends;
       ended := S.bor !ended lastr;
-      let gk' = S.ite (S.band btake (S.bnot atn)) (S.add gk (S.of_int ~width:lb 1)) gk in
+      let gk' = K.gk_next ~bit_in:btake ~at_n gk in
       go (j + 1) (o.nxt, o.pl_n, gk', full_after))
   in
-  go 0 (fst st0, snd st0, S.zero lb, S.fls);
+  go 0 (fst st0, snd st0, S.zero lb, S.zero 1);
   let rec pick = function
-    | [] -> unsup "a coded word on %s with no end within %d cells" pt.pin.p_name cmax
+    | [] -> unsup "a coded word on %s with no end within %d cells" name cmax
     | (k, e, st) :: r -> if choose e then (k, st) else pick r
   in
   pick (List.rev !ends)
@@ -579,7 +573,7 @@ let coded_st0 pt (code : Linecoder.t) ~(fresh_line : bool) =
   | true, _ ->
       if S.to_int (S.extract pt.regs.mode Tp.m_ifol Tp.m_ifol) <> Some 0 then unsup "a coded word on %s from an idle that follows" pt.pin.p_name;
       let lvl = match pt.last with Some { seg = true; keep; _ } -> S.of_int ~width:1 (Bool.to_int keep) | _ -> S.extract pt.regs.mode Tp.m_idle_lvl Tp.m_idle_lvl in
-      (S.of_int ~width:sb code.base, S.xor lvl (S.of_int ~width:1 (Bool.to_int code.inv)))
+      K.coder_fresh ~sb ~xcd:pt.regs.xcd ~glvl:lvl
 
 let cells_of pt n = match pt.ccfg with Some { coder; _ } when CI.is_nrz coder.code -> n | _ -> unsup "a coded line (cells a bit) on %s" pt.pin.p_name
 
@@ -595,7 +589,7 @@ let next_dep px pt ~n =
             match coded pt with
             | None -> cells_of pt n
             | Some code ->
-                let k, st = coded_cells px pt code ~tx:false ~raw:false ~last:false ~n ~wd:(S.zero 16) ~st0:(coded_st0 pt code ~fresh_line:false) in
+                let k, st = coded_cells ~name:pt.pin.p_name code ~tx:false ~raw:false ~last:false ~n ~wd:(S.zero 16) ~st0:(coded_st0 pt code ~fresh_line:false) in
                 pt.cst <- Some st;
                 k
           in
@@ -654,7 +648,7 @@ let write_item ?(wd = S.zero 16) px pt ~(w : Lin.t) ~f ~(len : S.t) =
                it ended before this one starts) or after a segment *)
             let fresh_line = match prev with None -> true | Some { seg = true; _ } -> true | Some { fin = Some due; _ } -> not (choose (teq s due)) | Some { fin = None; _ } -> false in
             let st0 = coded_st0 pt code ~fresh_line in
-            let k, st = coded_cells px pt code ~tx:(tx || fl Tp.f_mon) ~raw:(fl Tp.f_raw) ~last ~n ~wd ~st0 in
+            let k, st = coded_cells ~name:pt.pin.p_name code ~tx:(tx || fl Tp.f_mon) ~raw:(fl Tp.f_raw) ~last ~n ~wd ~st0 in
             pt.cst <- Some st;
             k
       in
@@ -2728,7 +2722,34 @@ let check_conds (cert : cert) (pr : Core.process) =
       | None -> let m, thr, ts, _ = Js_asic.Cond_spec.of_mode c.mode in want j (m, thr, ts))
     pr.conds
 
+(* cc -selftest: the coded-word cells (coded_cells, Port_spec's end rule
+   over Linecoder.Step) against Linecoder.encode (the coder's frame of
+   bits from fresh, its last word) for the library's codes, random words *)
+let selftest () =
+  let codes = Linecoder.[ nrzi; nrzm; manchester; manchester_ii; biphase_mark; biphase_space; diff_manchester; miller; usb; hdlc_nrz; hdlc_nrzi; can; ws2812; nec; sirc; dcc; joybus; peci; inverted nrz ] in
+  Random.init 7;
+  let bad = ref 0 and n_ok = ref 0 in
+  List.iter
+    (fun (code : Linecoder.t) ->
+      for _ = 1 to 200 do
+        let n = 1 + Random.int 16 and level = Random.bool () in
+        let bits = List.init n (fun _ -> Random.bool ()) in
+        let w = List.fold_left (fun (acc, i) b -> ((if b then acc lor (1 lsl i) else acc), i + 1)) (0, 0) bits |> fst in
+        let cells, (st : Linecoder.st) = Linecoder.encode ~level code bits in
+        let sb = Linecoder.sb_of code in
+        let st0 = K.coder_fresh ~sb ~xcd:(S.of_int ~width:11 (Linecoder.port_word code)) ~glvl:(S.of_int ~width:1 (Bool.to_int (level <> code.inv))) in
+        let k, (cs, pl) = coded_cells ~name:"selftest" code ~tx:true ~raw:false ~last:true ~n ~wd:(S.of_int ~width:16 w) ~st0 in
+        if k <> List.length cells || S.to_int cs <> Some st.s || S.to_int pl <> Some (Bool.to_int st.pl) then (
+          incr bad;
+          if !bad <= 10 then Printf.printf "selftest %s: %d bits %x level %b: cc %d cells (s %s), encode %d (s %d)\n" code.name n w level k (S.show cs) (List.length cells) st.s)
+        else incr n_ok
+      done)
+    codes;
+  Printf.printf "selftest: %d words agree, %d differ\n" !n_ok !bad;
+  exit (if !bad > 0 then 1 else 0)
+
 let () =
+  if Array.length Sys.argv = 2 && Sys.argv.(1) = "-selftest" then selftest ();
   let files = List.tl (Array.to_list Sys.argv) in
   if files = [] then (prerr_endline "usage: cc CCERT ..."; exit 2);
   let bad = ref 0 in
