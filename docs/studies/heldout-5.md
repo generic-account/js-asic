@@ -297,3 +297,52 @@ entries, lanes TX, channels, the run-time phase width, ports, DS receive,
 the input delay), and the core has 9 semantic gaps (sections above). The
 next claim needs a fresh sealed set after compiler gap 1 and core gaps 1-2
 are fixed.
+
+## RTL e2e results of the Colab run (f3cd82f0, R5, core reference)
+
+The "pending (Colab)" cells above are filled by this table. Tests: `dune build @runtest` exit 0. Totals: 22 PASS, 14 FAIL, 6 SKIP over 41 benches (benches with caps of 1.3M cycles or less; 18 longer ones wait for a January GCE run).
+
+| bench | verdict | first difference |
+|---|---|---|
+| arinc429 | PASS | 94400 cycles, 256 pin changes; later-start latency: arinc_tx 1 starts excess max 26/36 |
+| dcc_core | PASS | 1200000 cycles, 535 pin changes |
+| flexray_core | PASS | 1700 cycles, 72 pin changes; later-start latency: flexray_tx 1 starts excess max 10/28 |
+| joybus_core | PASS | 37814 cycles, 259 pin changes; later-start latency: console 3 starts excess max 34/44; open-loop ref differs:  |
+| - | FAIL | uo0 #0 (cycle 5210): want 1 at 5210 (first change within 180 cycles), got 1 at 8639 (interval -) [RTL: 610 pin |
+| ps2kbd_core | FAIL | fault #0 (cycle 82436): want none, got port 0 (uio0) underrun [RTL: 263 pin changes, 15 host results, 2 faults |
+| qspi_dtr_core | PASS | 4005 cycles, 104 pin changes; later-start latency: dtr_controller 1 starts excess max 76/93; UNCHECKED schedul |
+| spdif | FAIL | ui0 #0 (cycle 0): want 1 at 0, got no more changes [RTL: 0 pin changes, 9 host results, 0 faults]; open-loop r |
+| spacewire | FAIL | uio3 #1 (cycle 1284): want 1 at 1284 (first change within 64 cycles), got 1 at 1422 (interval 1434) [RTL: 1030 |
+| i3c | FAIL | uo0 #56 (cycle 1681): want 1 at 1681 (interval 8 +- 2), got 1 at 2001 (interval 392) [RTL: 269 pin changes, 14 |
+| microwire | FAIL | host start microwire_controller.read #4 (cycle -1): want nothing, got - [RTL: 581 pin changes, 56 host results |
+| rffe | FAIL | host pop rffe_master.rbytes #7 (cycle -1): want 0, got nothing [RTL: 832 pin changes, 76 host results, 0 fault |
+| pdm | SKIP | image: slot entries 8 > 7 (a 1P package keeps one empty: the host's data SRAM cycles; yield: no free data SRAM |
+| cbm_iec | PASS | 638567 cycles, 18 pin changes |
+| cbm_iec | PASS | 61212 cycles, 2 pin changes |
+| mdb_ret | PASS | 963150 cycles, 26 pin changes; UNCHECKED schedule (core_time failed at every slot count): mdb_peripheral |
+| profibus | SKIP | image: slot entries 12 > 8 |
+| profibus | SKIP | image: slot entries 12 > 8 |
+| iolink | SKIP | image: slot entries 16 > 8; UNCHECKED schedule (core_time failed at every slot count): iolink_master, iolink_d |
+| cjtag | FAIL | uo0 #215 (cycle 6173): want 0 at 6173, got no more changes [RTL: 319 pin changes, 15 host results, 0 faults];  |
+| apa102 | PASS | 20291 cycles, 7920 pin changes; stretch uo0 3; open-loop ref differs: final status apa102_driver #0 (cycle -1) |
+| midi | PASS | 381160 cycles, 1 pin changes |
+| uart_flow | PASS | 31260 cycles, 19 pin changes |
+| psi5 | PASS | 112000 cycles, 188 pin changes; later-start latency: psi5_ecu 1 starts excess max 14/32 |
+| tm1637 | PASS | 2914 cycles, 26 pin changes |
+| i2s_tdm | PASS | 11440 cycles, 161 pin changes; open-loop ref differs: final status tdm_rx_all #0 (cycle -1): want busy, got do |
+| onewire_od | PASS | 7269 cycles, 2 pin changes |
+| crsf | PASS | 451001 cycles, 138 pin changes |
+| tamagawa | PASS | 25994 cycles, 119 pin changes; later-start latency: tamagawa_master 12 starts excess max 51/68; open-loop ref  |
+| endat | FAIL | uo0 #1 (cycle 56): want 0 at 56 (stretch 38 > 0), got 0 at 90 (interval 93) [RTL: 1796 pin changes, 261 host r |
+| hx711 | FAIL | uo0 #200 (cycle 26741): want 1 at 26741 (after hx711_reader.power_down's start at 26738: the chip's latency pa |
+| psx | PASS | 9552 cycles, 23 pin changes; later-start latency: psx_host 1 starts excess max 15/32; stretch uo1 0 |
+| irda | PASS | 35030 cycles, 0 pin changes |
+| hdq | FAIL | fault #0 (cycle 102540): want none, got port 0 (uio0) underrun [RTL: 18 pin changes, 3 host results, 1 faults] |
+| x10 | FAIL | fault #0 (cycle 61066): want none, got port 3 (uo0) underrun [RTL: 1440 pin changes, 4 host results, 1 faults] |
+| dpaux | SKIP | image: dp_source: not compiled (core: transact.got statement 2 (Config aux): until on aux: cond 2 is not Plain |
+| ltc | PASS | 483000 cycles, 0 pin changes |
+| pocsag | PASS | 264000 cycles, 70 pin changes; UNCHECKED schedule (core_time failed at every slot count): pocsag_tx |
+| loconet | SKIP | image: slot entries 9 > 8; UNCHECKED schedule (core_time failed at every slot count): loconet_tx |
+| bacnet | FAIL | fault #0 (cycle 158246): want none, got port 3 (uo1) underrun [RTL: 133 pin changes, 14 host results, 1 faults |
+| peci | FAIL | fault #0 (cycle 2168): want none, got port 0 (uio0) underrun [RTL: 22 pin changes, 17 host results, 1 faults]; |
+| asi | PASS | 11000 cycles, 0 pin changes |
