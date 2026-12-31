@@ -158,7 +158,7 @@ let play_chip ~test ~(peers : Chip.t -> unit) (all : chip list) (c : chip) =
         | [] -> ()
         | e :: rest -> (
             match e with
-            | Lv a -> lv.old <- a; cycle (); run rest
+            | Lv a -> lv.old <- Array.copy a; cycle (); run rest
             | D ps -> List.iter (fun p -> lv.old.(p) <- not lv.old.(p)) ps; cycle (); run rest
             | S n -> for _ = 1 to n do cycle () done; run rest
             | Call a -> apply t name a; run rest
@@ -194,7 +194,7 @@ let play_chip ~test ~(peers : Chip.t -> unit) (all : chip list) (c : chip) =
         if l.pending > 0 then l.pending <- l.pending - 1
         else
           let rec go = function
-            | Lv a :: r -> l.old <- a; l.rest <- r
+            | Lv a :: r -> l.old <- Array.copy a; l.rest <- r
             | D ps :: r -> List.iter (fun p -> l.old.(p) <- not l.old.(p)) ps; l.rest <- r
             | S n :: r -> l.pending <- n - 1; l.rest <- r
             | _ :: r -> go r

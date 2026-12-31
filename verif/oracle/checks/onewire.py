@@ -176,6 +176,15 @@ def gen_search(tr):
 
 check(protocol="onewire", oracle="sigrok onewire_link+onewire_network", kind="board",
       tests=("onewire", "onewire_match", "onewire_pullup", "onewire_search"), fn=board,
+      # onewire_match / onewire_search replay the old bench's devices open
+      # loop (their recorded answers keep the old master's slot times): the
+      # core master reads them at its own (e2e notes the same: "open-loop
+      # ref differs", rx_bytes #8 and found #1); the gen kinds run it
+      # against device models, closed loop
+      known=((r"^command@\d+: host popped \[\], the bus carried \['0x12', '0x34'\]", "test model"),
+             (r"^command@\d+: crc_ok 1, the bus's CRC byte says 0", "test model"),
+             (r"^search_next@\d+: found 0x5666554433221128, the bus's search wrote", "test model"),
+             (r"^search_next@\d+: no reset on the bus", "test model")),
       direction="board tests: bus vs host")
 check(protocol="onewire", oracle="sigrok onewire_link+onewire_network", kind="gen", scen="onewire_cmd", fn=gen_cmd, cases=100,
       direction="our master + device models -> decoder",

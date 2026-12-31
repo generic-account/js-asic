@@ -660,7 +660,7 @@ module Dmx = struct
   let rx (p : path) =
     let first = param "first_slot" and footprint = param "footprint" and sc = param "start_code" in
     let bs = bits_of line p.toks in
-    let cut = List.mem Cut p.toks in
+    let cut_seen = ref false in
     let st code x = S.concat (S.of_int ~width:4 code) x in
     (* walk the tokens: expected host words, each under a condition *)
     let exp = ref [] and alive = ref S.tru and phase = ref `Idle and k = ref 0 in
@@ -668,6 +668,8 @@ module Dmx = struct
     let rec go = function
       | [] -> ()
       | Waited (key, true) :: r when String.starts_with ~prefix:"stable(is(dmx_rx,0)" key -> phase := `Break; go r
+      (* the core's BREAK: an On (a cut) to the MAB; the first starts the packet *)
+      | Cut :: r when !phase = `Idle && not !cut_seen -> cut_seen := true; phase := `Break; go r
       | Waited (key, f) :: r when String.starts_with ~prefix:"is(dmx_rx,0)" key && !phase = `Break ->
           if f then (emit S.tru "rx_status" (st 2 (S.zero 12)); phase := `Idle) else (phase := `Code; k := 0);
           go r
@@ -692,6 +694,8 @@ module Dmx = struct
       | _ :: r -> go r
     and skip_bits n l = if n = 0 then l else match l with Bit _ :: r -> skip_bits (n - 1) r | _ :: r -> skip_bits n r | [] -> [] in
     go p.toks;
+    (* cut: a BREAK not the packet's start (the path ends there: the expected tail may be missing) *)
+    let cut = List.length (List.filter (( = ) Cut) p.toks) > (if !cut_seen then 1 else 0) in
     [ ("never drives the line", all (List.map (fun (b : bit) -> S.bnot b.oe) bs));
       ( "host words: Short_mab; START code other than ours -> Other_code; slot k in [first_slot, first_slot + footprint) -> its byte (LSB first); a stop bit 0 -> Framing_error",
         expect_words ~prefix:cut !exp (pushed_all p.toks) ) ]

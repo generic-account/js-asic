@@ -12,10 +12,12 @@
    they are one net here, and chips joined by a net are one bench. A net's
    name: the closed net's (the old bench's name, recorded), else the
    common stem of its pins' names (ir_out, ir_in: ir; can_tx, can_rx:
-   can), else its first pin's; a name two nets of a bench would share is
-   <instance>.<pin>, then <instance>.<pin>@<chip>. A net's level each
-   cycle: low if a member drives it low, else its line's (the recorded
-   level, or the closed net's). *)
+   can), else its first pin's; a name two nets of a chip would share is
+   <instance>.<pin>, one two chips' nets would share the first chip's
+   (the others' <name>@<chip>). A net's level each
+   cycle: the AND of what its driving members drive (a pin a chip drives
+   is the chip's level, not the recording's), else its line's (the
+   recorded level, or the closed net's). *)
 module P = E2e.Play
 module Chip = E2e.Chip
 module Board = Jscore.Board
@@ -66,7 +68,6 @@ let make_chip ~test ~now (all : P.chip list) (k : int) (c : P.chip) (b, name, ma
   let vals = Hashtbl.create 24 and drv = Hashtbl.create 24 in
   let world = ref None in
   let twins = ref [] in
-  let reads = ref [] (* reads after the transaction's end *) in
   let models = ref 0 in
   (* starts and writes wait for the instance to be idle, in order (as
      the e2e chip's host: Chip.cwhen_idle) *)
@@ -78,10 +79,10 @@ let make_chip ~test ~now (all : P.chip list) (k : int) (c : P.chip) (b, name, ma
     | Some ((i, n), w) when I.push t i n w -> ignore (Queue.pop flows); drain_flows ()
     | _ -> ()
   in
-  let when_idle i f = if Queue.is_empty waiting && I.status t i <> Busy then f () else Queue.add (i, f) waiting in
+  let when_idle ?(read = false) i f = if Queue.is_empty waiting && I.status t i <> Busy then f () else Queue.add (i, f, read) waiting in
   let rec drain_waiting () =
     match Queue.peek_opt waiting with
-    | Some (i, f) when I.status t i <> Busy -> ignore (Queue.pop waiting); f (); drain_waiting ()
+    | Some (i, f, _) when I.status t i <> Busy -> ignore (Queue.pop waiting); f (); drain_waiting ()
     | _ -> ()
   in
   let apply call =
@@ -91,7 +92,8 @@ let make_chip ~test ~now (all : P.chip list) (k : int) (c : P.chip) (b, name, ma
     | [ "write"; i; n; v; w ] ->
         let v = P.bits_of (int_of_string w) v in
         when_idle (name i) (fun () -> I.write t (name i) n v)
-    | [ "read"; i; n; w ] -> if w = "1" then reads := (name i, n) :: !reads else ignore (I.read t (name i) n)
+    (* a read after the transaction's end: in the host's order (before a later start) *)
+    | [ "read"; i; n; w ] -> if w = "1" then when_idle ~read:true (name i) (fun () -> ignore (I.read t (name i) n)) else ignore (I.read t (name i) n)
     (* a host value as the test gave it (the tap splits it into words) *)
     | [ "push"; i; n; v; w ] -> ignore (I.push t (name i) n (P.bits_of (int_of_string w) v))
     | [ "flow"; i; n; v ] -> Queue.add ((name i, n), B.of_int ~width:16 (int_of_string ("0x" ^ v))) flows
@@ -118,7 +120,7 @@ let make_chip ~test ~now (all : P.chip list) (k : int) (c : P.chip) (b, name, ma
     if l.pending > 0 then l.pending <- l.pending - 1
     else
       let rec go = function
-        | P.Lv a :: r -> l.old <- a; l.rest <- r
+        | P.Lv a :: r -> l.old <- Array.copy a; l.rest <- r
         | D ps :: r -> List.iter (fun p -> l.old.(p) <- not l.old.(p)) ps; l.rest <- r
         | S n :: r -> l.pending <- n - 1; l.rest <- r
         | _ :: r -> go r
@@ -131,25 +133,30 @@ let make_chip ~test ~now (all : P.chip list) (k : int) (c : P.chip) (b, name, ma
     List.iter (fun (_, _, _, (l : P.levels)) -> advance l) !twins;
     drain_waiting ();
     drain_flows ();
-    (* reads waiting for their transaction's end *)
-    reads := List.filter (fun (i, n) -> if I.status t i = Busy then true else (ignore (I.read t i n); false)) !reads;
     let levels = P.board_levels lv in
     let outs = I.outputs t in
     let levels = match !world with Some w -> Chip.world_step w outs levels | None -> levels in
-    Array.iteri (fun x (o : I.out) -> Hashtbl.replace drv x o.enable; Hashtbl.replace vals x (if o.enable then o.value && levels.(x) else levels.(x))) outs;
+    Array.iteri (fun x (o : I.out) -> Hashtbl.replace drv x o.enable; Hashtbl.replace vals x (if o.enable then o.value else levels.(x))) outs;
     I.step t levels
   in
   let evs = ref c.evs and pending = ref 0 in
+  (* past the recording's end, while a transaction runs: the old bench's
+     length cut a slower core transaction short (its inputs hold), up to a
+     quarter of the recording more (at least 2000 cycles, at most 20000) *)
+  let length = List.fold_left (fun n -> function P.Lv _ | D _ -> n + 1 | S k -> n + k | _ -> n) 0 c.evs in
+  let extra = ref (min 20000 (max 2000 (length / 4))) in
+  let busy () = List.exists (fun (bi : Board.inst) -> I.status t bi.name = Busy) b.insts in
   (* the events up to the next cycle, and that cycle; false at the end *)
   let rec step () =
     if !pending > 0 then (decr pending; cycle (); true)
     else
       match !evs with
+      | [] when !extra > 0 && busy () -> decr extra; cycle (); true
       | [] -> false
       | e :: rest -> (
           evs := rest;
           match e with
-          | P.Lv a -> lv.old <- a; cycle (); true
+          | P.Lv a -> lv.old <- Array.copy a; cycle (); true
           | D ps -> List.iter (fun p -> lv.old.(p) <- not lv.old.(p)) ps; cycle (); true
           | S n -> if n > 0 then (pending := n - 1; cycle (); true) else step ()
           | Call a -> apply a; step ()
@@ -171,7 +178,11 @@ let make_chip ~test ~now (all : P.chip list) (k : int) (c : P.chip) (b, name, ma
           | Twin (k, tnets) -> twin k tnets; step ())
   in
   let finish () =
-    List.iter (fun (i, n) -> ignore (I.read t i n)) !reads;
+    (* reads still waiting for their transaction's end: read now *)
+    Queue.iter (fun (_, f, read) -> if read then f ()) waiting;
+    (* the words left in the to-host channels, popped (the board tests' last
+       drains: a kept scenario pops only what its bench popped mid-run) *)
+    List.iter (fun (bi : Board.inst) -> List.iter (fun (ch : Jscore.Core.chan) -> if ch.to_host then ignore (I.final_pops t bi.name ch.c_name)) bi.pr.chans) b.insts;
     (* the final statuses, as the board test's last reads *)
     List.iter (fun (bi : Board.inst) -> I.record t "status" bi.name "" (I.status_now t bi.name)) b.insts
   in
@@ -250,9 +261,20 @@ let run test =
         let pos k = let rec go i = function (c : chip) :: rest -> if c.k = k then i else go (i + 1) rest | [] -> 0 in go 0 cs in
         let ns = List.filter (fun (l : member list) -> match l with m :: _ -> find m.k = r | [] -> false) nets in
         let named = List.map (fun (l : member list) -> ((match List.find_map (fun (m : member) -> List.assoc_opt (idx_of m.k, m.old) closed) l with Some (_, n) -> n | None -> stem l), l)) ns in
-        let count f n = List.length (List.filter (fun x -> f x = n) named) in
-        let named = List.map (fun (n, l) -> if count fst n > 1 then ((match l with (m : member) :: _ -> m.inst ^ "." ^ m.pn | [] -> n), l) else (n, l)) named in
-        let named = List.map (fun (n, l) -> if count fst n > 1 then ((match l with (m : member) :: _ -> Printf.sprintf "%s@%d" n m.k | [] -> n), l) else (n, l)) named in
+        let chip_of (l : member list) = match l with m :: _ -> m.k | [] -> -1 in
+        (* a name two nets share: on one chip, <instance>.<pin>; on several,
+           the first chip's keeps it, the others' get @<chip> *)
+        let named =
+          List.map
+            (fun (n, l) ->
+              if List.exists (fun (n', l') -> n' = n && l' != l && chip_of l' = chip_of l) named then ((match l with (m : member) :: _ -> m.inst ^ "." ^ m.pn | [] -> n), l) else (n, l))
+            named
+        in
+        let named =
+          List.map
+            (fun (n, l) -> if List.exists (fun (n', l') -> n' = n && l' != l && chip_of l' < chip_of l) named then (Printf.sprintf "%s@%d" n (chip_of l), l) else (n, l))
+            named
+        in
         let bn =
           { Harness.chips = Array.of_list (List.map (fun (c : chip) -> c.t) cs); boards = Array.of_list (List.map (fun (c : chip) -> c.b) cs);
             nets = Array.of_list (List.map (fun (n, l) -> (n, List.sort_uniq compare (List.map (fun (m : member) -> (pos m.k, m.old)) l))) named);

@@ -131,8 +131,26 @@ semantics change only where the row says "none").
 
 ## 5. The old fuzzer (tools/fuzz/dsl)
 
-What it covered, for FZ1 (the core fuzzer) to cover again: see the
-section added when it is deleted.
+Deleted with the old DSL (it generates old-DSL programs: Ast, Build
+into Proto; nothing of it applies to the core). What it covered, for
+FZ1 (the core fuzzer) to cover again (docs/reviews/fuzz.md has its
+findings D1-D10, each fixed in the old compiler, with a regression in
+t_fuzz.ml):
+
+| area | what the generator made (lib/gen.ml, lib/ast.ml) | the core's cover today |
+|---|---|---|
+| shapes | single (one process of random steps) and pair (a sender's random frame K+1 times, a receiver mirroring it on the loopback uo0 -> ui0 and pushing what it read) | none random: the kept scenarios (fixed benches) |
+| steps | assignments (one or a concatenation of destinations), push, pop, hold, drive (lo / hi / released), branch, wait (with a timeout and its steps), send, receive, receive ~hunt, fail, forward gotos and counted back edges in machines, ~on entries | the e2e grid's programs; tools/fuzz/isa (random ISA programs vs Bisa_step, below the core) |
+| expressions | & \| ^ + -, compares, not, slices, concatenations, mux2 / mux, constant and log shifts, ures; conditions is / rises / falls / has_data / stable, negated edges (D8) | Core.Op over the same; cc proves the ISA's ops |
+| frame items | field (with ~bits: D5), reserved / expect constants, ibranch, crc (cw, poly, init, ok; D3, D6), chars (parity, stop bits; D4, D7), stuffed (after n; D9), skip, stream, monitored (read back) | the core's coders and Lib (Linecoder rows); the boards that use each |
+| lines | NRZ / NRZI / Manchester, LSB or MSB first, a period, a clock pin with its edge; an open-drain line on uio0 read back | Linecoder tables, the boards |
+| bench | uo0..uo2 looped to ui0..ui2, uio0 on a pull-up, run to every instance's end (<= 40000 cycles) + 400, then read results and drain channels | E2e.Play's benches |
+| comparison | the old interpreter (E2e.Interp) vs the RTL chip running jsc's image: pins and host calls (dsl/src/trace.ml), shrunk on a mismatch | e2e: Core_interp vs the RTL (Chip) per scenario |
+| checker vs compiler | -dry: the checker (Proto, barrel_model) and the compiler agree on what fits (D10) | corec's refusals (one compiler, nothing to disagree with) |
+
+What goes uncovered until FZ1: random core programs (the core has
+random ISA programs and fixed core benches, not random core programs),
+so a lowering bug in a shape no board uses is found only by a new board.
 
 ## 6. Packages
 
