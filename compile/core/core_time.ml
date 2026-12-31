@@ -583,6 +583,19 @@ let run1 ?follow (pg : L.program) k ~roots =
                 Hashtbl.replace kc (pc, pshape, tt, at, ib, il, lr, kvv, tvv', (al, cmpf, tgk, clr, fcl, ev)) ())
               seen;
             Printf.eprintf "states %d; forgetting spans and bounds %d; and item times %d; and lnow %d\n" (Hashtbl.length seen) (Hashtbl.length ka) (Hashtbl.length kb) (Hashtbl.length kc);
+            (* at the pc with the most states: how many values each part of the key takes *)
+            let byp = Hashtbl.create 64 in
+            Hashtbl.iter (fun ((pc, _, _, _, _, _, _, _, _, _, _) as k) () -> Hashtbl.replace byp pc (k :: Option.value ~default:[] (Hashtbl.find_opt byp pc))) seen;
+            let pc0, ks = Hashtbl.fold (fun pc l (bp, bl) -> if List.length l > List.length bl then (pc, l) else (bp, bl)) byp (-1, []) in
+            let nd f = List.length (List.sort_uniq compare (List.map f ks)) in
+            Printf.eprintf "pc %d (%d states): lnow %d ports %d T %d at %d iss %d/%d lr %d kv %d tv %d bd %d al %d cmpf %d tags %d clr %d fcl %d ev %d\n" pc0 (List.length ks)
+              (nd (fun (_, a, _, _, _, _, _, _, _, _, _) -> Hashtbl.hash a)) (nd (fun (_, _, a, _, _, _, _, _, _, _, _) -> Hashtbl.hash a)) (nd (fun (_, _, _, a, _, _, _, _, _, _, _) -> Hashtbl.hash a))
+              (nd (fun (_, _, _, _, a, _, _, _, _, _, _) -> Hashtbl.hash a)) (nd (fun (_, _, _, _, _, a, _, _, _, _, _) -> Hashtbl.hash a)) (nd (fun (_, _, _, _, _, _, a, _, _, _, _) -> Hashtbl.hash a))
+              (nd (fun (_, _, _, _, _, _, _, a, _, _, _) -> Hashtbl.hash a)) (nd (fun (_, _, _, _, _, _, _, _, a, _, _) -> Hashtbl.hash a)) (nd (fun (_, _, _, _, _, _, _, _, _, a, _) -> Hashtbl.hash a))
+              (nd (fun (_, _, _, _, _, _, _, _, _, _, (a, _, _, _, _, _, _)) -> Hashtbl.hash a)) (nd (fun (_, _, _, _, _, _, _, _, _, _, (_, a, _, _, _, _, _)) -> Hashtbl.hash a))
+              (nd (fun (_, _, _, _, _, _, _, _, _, _, (_, _, a, _, _, _, _)) -> Hashtbl.hash a)) (nd (fun (_, _, _, _, _, _, _, _, _, _, (_, _, _, a, _, _, _)) -> Hashtbl.hash a))
+              (nd (fun (_, _, _, _, _, _, _, _, _, _, (_, _, _, _, a, _, _)) -> Hashtbl.hash a)) (nd (fun (_, _, _, _, _, _, _, _, _, _, (_, _, _, _, _, a, _)) -> Hashtbl.hash a))
+              (nd (fun (_, _, _, _, _, _, _, _, _, _, (_, _, _, _, _, _, a)) -> Hashtbl.hash a));
             let h = Hashtbl.create 64 in
             Hashtbl.iter (fun (pc, _, _, _, _, _, _, _, _, _, _) () -> Hashtbl.replace h pc (1 + try Hashtbl.find h pc with Not_found -> 0)) seen;
             let l = List.sort (fun (_, a) (_, b) -> compare b a) (Hashtbl.fold (fun k v a -> (k, v) :: a) h []) in
