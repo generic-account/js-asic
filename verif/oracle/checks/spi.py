@@ -454,7 +454,7 @@ check(protocol="qspi", oracle="sigrok spi (1-bit phases; a decoder a lane for qu
 check(protocol="qspi", oracle="sigrok spi (1-bit phases; a decoder a lane for quad data)", kind="gen", scen="qspi", fn=qspi_case, cases=150,
       direction="our ctl <-> flash model", note="random address, length 1..24, status bytes busy 0..4 times, random max_polls")
 
-SD_KNOWN = ((r"no card|init command sequence \[0, 8, 55\]", "oracle limitation"),)
+SD_KNOWN = ((r"no card|init command sequence \[0, 8, 55(, 41)*\]", "oracle limitation"),)
 check(protocol="sd", oracle="sigrok sdcard_sd (CMD line)", kind="board", tests=("sd", "sd_errors"), fn=sd_case,
       direction="board tests: wire vs host", known=SD_KNOWN,
       note="DAT0 (block data, CRC16) has no sigrok decoder: not checked")

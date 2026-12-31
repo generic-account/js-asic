@@ -359,7 +359,12 @@ module I2c = struct
     (* the target role reads the winner's ACK itself: a lost address byte is
        8 bits; a controller that lost may stop clocking at once (UM10204
        3.1.8: it "can generate clock pulses until the end of the byte") *)
-    let whole = List.for_all (fun g -> List.length g = 9) (match (p.ending, List.rev xfers) with (Again _ | Failed "2"), l :: r when List.length l = 8 -> r | _ -> xfers) in
+    (* a stretch timeout (SCL held low past our bound) ends the transfer
+       where it is: its last transfer may be short *)
+    let whole =
+      List.for_all (fun g -> List.length g = 9)
+        (match (p.ending, List.rev xfers) with (Again _ | Failed "2"), l :: r when List.length l = 8 -> r | Failed "3", l :: r when List.length l < 9 -> r | _ -> xfers)
+    in
     let any_lost = S.ors (List.map lost_in (List.filteri (fun i _ -> i <> 3) xfers)) in
     let monitored_err = match xfers with _ :: g :: _ when List.length g = 9 -> S.ors (List.filteri (fun i _ -> i < 8) g |> List.map (fun b -> S.neq (S.bnot (pulls b)) b.rx)) | _ -> S.fls in
     let sr_low = S.ors (List.filter_map (function Smp v -> Some (S.bnot v) | _ -> None) syms) in

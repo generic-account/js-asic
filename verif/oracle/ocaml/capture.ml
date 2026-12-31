@@ -69,6 +69,7 @@ let make_chip ~test ~now (all : P.chip list) (k : int) (c : P.chip) (b, name, ma
   let world = ref None in
   let twins = ref [] in
   let models = ref 0 in
+  let got = Hashtbl.create 4 (* (instance, channel) -> the scenario's pops that got a word *) in
   (* starts and writes wait for the instance to be idle, in order (as
      the e2e chip's host: Chip.cwhen_idle) *)
   let waiting = Queue.create () in
@@ -97,7 +98,7 @@ let make_chip ~test ~now (all : P.chip list) (k : int) (c : P.chip) (b, name, ma
     (* a host value as the test gave it (the tap splits it into words) *)
     | [ "push"; i; n; v; w ] -> ignore (I.push t (name i) n (P.bits_of (int_of_string w) v))
     | [ "flow"; i; n; v ] -> Queue.add ((name i, n), B.of_int ~width:16 (int_of_string ("0x" ^ v))) flows
-    | [ "pop"; i; n; w ] -> ignore (I.pop ~w:(int_of_string w) t (name i) n)
+    | [ "pop"; i; n; w ] -> if I.pop ~w:(int_of_string w) t (name i) n <> None then Hashtbl.replace got (name i, n) (1 + Option.value ~default:0 (Hashtbl.find_opt got (name i, n)))
     | _ -> failwith ("scenario: call " ^ String.concat " " call)
   in
   let twin k tnets =
@@ -140,12 +141,16 @@ let make_chip ~test ~now (all : P.chip list) (k : int) (c : P.chip) (b, name, ma
     I.step t levels
   in
   let evs = ref c.evs and pending = ref 0 in
-  (* past the recording's end, while a transaction runs: the old bench's
-     length cut a slower core transaction short (its inputs hold), up to a
-     quarter of the recording more (at least 2000 cycles, at most 20000) *)
+  (* past the recording's end, while a transaction runs that had ended in
+     the recording: the old bench's length cut a slower core transaction
+     short (its inputs hold), up to a quarter of the recording more (at
+     least 2000 cycles, at most 20000) *)
   let length = List.fold_left (fun n -> function P.Lv _ | D _ -> n + 1 | S k -> n + k | _ -> n) 0 c.evs in
   let extra = ref (min 20000 (max 2000 (length / 4))) in
-  let busy () = List.exists (fun (bi : Board.inst) -> I.status t bi.name = Busy) b.insts in
+  (* the old bench's final statuses (the recording's): run on while an
+     instance has not reached its own (a recorded "busy" runs on no further) *)
+  let want = List.filter_map (function "status" :: i :: "-" :: st when st <> [ "busy" ] -> Some (name i, String.concat " " st) | _ -> None) c.opened in
+  let busy () = List.exists (fun (i, st) -> I.status t i = Busy && I.status_now t i <> st) want in
   (* the events up to the next cycle, and that cycle; false at the end *)
   let rec step () =
     if !pending > 0 then (decr pending; cycle (); true)
@@ -180,9 +185,20 @@ let make_chip ~test ~now (all : P.chip list) (k : int) (c : P.chip) (b, name, ma
   let finish () =
     (* reads still waiting for their transaction's end: read now *)
     Queue.iter (fun (_, f, read) -> if read then f ()) waiting;
-    (* the words left in the to-host channels, popped (the board tests' last
-       drains: a kept scenario pops only what its bench popped mid-run) *)
-    List.iter (fun (bi : Board.inst) -> List.iter (fun (ch : Jscore.Core.chan) -> if ch.to_host then ignore (I.final_pops t bi.name ch.c_name)) bi.pr.chans) b.insts;
+    (* the old board test's pops a slower core had no word for yet, popped
+       now; a to-host channel the recording never pops, drained (the old
+       test's last drain: the recording has only its bench's own pops) *)
+    let recorded i ch = List.length (List.filter (function "pop" :: i' :: ch' :: _ -> name i' = i && ch' = ch | _ -> false) c.opened) in
+    List.iter
+      (fun (bi : Board.inst) ->
+        List.iter
+          (fun (ch : Jscore.Core.chan) ->
+            if ch.to_host then
+              let k = recorded bi.name ch.c_name and j = Option.value ~default:0 (Hashtbl.find_opt got (bi.name, ch.c_name)) in
+              if k = 0 then ignore (I.final_pops t bi.name ch.c_name)
+              else for _ = j + 1 to k do ignore (I.pop t bi.name ch.c_name) done)
+          bi.pr.chans)
+      b.insts;
     (* the final statuses, as the board test's last reads *)
     List.iter (fun (bi : Board.inst) -> I.record t "status" bi.name "" (I.status_now t bi.name)) b.insts
   in
