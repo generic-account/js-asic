@@ -89,7 +89,7 @@
      counts cycles whatever the tick select (the barrel's AT and DRV
      segments); on a word with the coder on, a raw word (section 7).
      f[13] alt (feature alt): the item runs at the second rate pair
-     (section 3). wd[d-1:0]: the word, LSB sent first; a segment's count in wd[w-1:0]
+     (section 3; plain timing only: not ck, co). wd[d-1:0]: the word, LSB sent first; a segment's count in wd[w-1:0]
      (0 means 2^w); with hs, an RX word's data is its hunt pattern.
      The kinds: TX word (tx); RX word (keep); TX with readback (tx, keep);
      segment (seg; level = f[5], driven = f[4]).

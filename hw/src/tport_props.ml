@@ -418,8 +418,10 @@ let create (i : _ I.t) =
     ; (* the hunt's helpers *)
       eq m.hunt g.ghunt
     ; (g.q0v &: ~:(g.q0s) &: hs &: ~:(un &: ~:(g.q0tx) &: ~:(g.q0seg))) ==> eq g.gacc g.q0dat
-    ; (* until: an RX word not started holds the 1 at the top *)
-      (g.q0v &: ~:(g.q0s) &: un &: ~:(g.q0tx) &: ~:(g.q0seg)) ==> (g.gacc ==:. 1 lsl (d - 1))
+    ; (* until: an RX word not started holds the 1 at the top (a shadow
+         word not: Port_spec's acc0, its data as a sent word's) *)
+      (g.q0v &: ~:(g.q0s) &: un &: ~:(g.q0tx) &: ~:(g.q0seg) &: ~:(K.shadow ~mon:g.q0mon ~tx:g.q0tx ~seg:g.q0seg ~arb:g.q0arb))
+      ==> (g.gacc ==:. 1 lsl (d - 1))
     ; g.ghunt
       ==> (eq m.hh g.ghist
            &: (g.gk ==:. 0)
@@ -456,7 +458,7 @@ let create (i : _ I.t) =
     ; g.gtgt, "g_tgt"; g.gseg, "g_seg"; m.cnt, "m_cnt"; m.pre, "m_pre"; m.ph, "m_ph"; ev.perd, "g_perd"
     ; ev.pech, "g_pech"; g.q0v, "g_q0v"; g.q0s, "g_q0s"; m.erd, "m_erd"; m.ech, "m_ech"; i.wr, "i_wr"
     ; i.op, "i_op"; m.hunt, "m_hunt"; g.ghunt, "g_hunt"; g.gfull, "g_full"; g.q0rep, "g_q0rep"; g.q0keep, "g_q0keep"
-    ; m.lend, "m_lend"; ev.lend, "g_lend"; g.xu, "g_xu"; g.mode, "g_mode"; g.q0seg, "g_q0seg"; m.sfol, "m_sfol"; m.cx_pl, "m_cxpl"; g.cpl, "g_cpl"; g.cfresh, "g_cfresh"; g.q0raw, "g_q0raw"; m.cx_s, "m_cxs"; g.cs, "g_cs"; m.cx_dn, "m_cxdn"; g.glvl, "g_lvl" ]
+    ; m.lend, "m_lend"; ev.lend, "g_lend"; g.xu, "g_xu"; g.mode, "g_mode"; g.q0seg, "g_q0seg"; m.sfol, "m_sfol"; m.cx_pl, "m_cxpl"; g.cpl, "g_cpl"; g.cfresh, "g_cfresh"; g.q0raw, "g_q0raw"; m.cx_s, "m_cxs"; g.cs, "g_cs"; m.cx_dn, "m_cxdn"; g.glvl, "g_lvl"; g.gsel, "g_sel"; g.q0alt, "g_q0alt"; g.q1alt, "g_q1alt"; g.a, "g_a"; g.a2, "g_a2"; g.b, "g_b"; g.b2, "g_b2"; g.q0mon, "g_q0mon"; g.q0last, "g_q0last" ]
     ~f:(fun (x, n) -> ignore (x -- n : Signal.t));
   (* named, so a counterexample trace shows which check fails *)
   let checks =
@@ -500,8 +502,9 @@ let create (i : _ I.t) =
     (* item flags the class has *)
     &: (w_item ==> ((if p.feat.drive then vdd else ~:f_tx) &: (if p.feat.mon then vdd else ~:(f_mon |: f_arb)) &: (if p.feat.tick > 0 || p.feat.coder then vdd else ~:(fb Tport.f_raw))))
     &: (w_item ==> ~:st)
-    (* an alt item only on an alt port *)
-    &: ((w_item &: fb Tport.f_alt) ==> (if p.feat.alt then vdd else gnd))
+    (* an alt item only on an alt port, in plain timing (the pair is a
+       Rate's: not ck, co; tport section 2) *)
+    &: ((w_item &: fb Tport.f_alt) ==> (if p.feat.alt then ~:(ck |: co) else gnd))
     (* a shadow word (mon, no tx): only on a shadow port, without arb or
        rep, not in hs mode *)
     &: ((w_item &: f_mon &: ~:f_tx &: ~:f_seg) ==> (if p.feat.shadow then ~:f_arb &: ~:f_rep &: ~:hs else gnd))
