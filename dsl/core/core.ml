@@ -41,6 +41,10 @@
    - from idle: at the window [now + 3, +inf) (Window.start); exactly at
      t with [Put ... (Some t)]; or at the coder's start event ([start_on]
      edge, [hunt] pattern) after it.
+   - [start_on] acts on every read word the port runs, not only one from
+     idle: each repeat, and a read word queued behind another item, waits
+     for its edge too (Port_spec: after a read word from the cycle after
+     its last read; after a sent word or a Seg from that item's end).
    - on a [Clock_out] line, an item that comes after the one before it
      ended (not [last]) pauses the clock: it starts in
      [end, end + stretch] (Window.paused); [stretch = None] is unbounded.
@@ -59,7 +63,9 @@
    sources (pin, another entry, a soft flag) and their previous values
    through a LUT, then a mode (plain, held for t cycles, count, count to
    n). [Fired c] is its rise, sticky until [Abort (Cond c)]; [Level c] its
-   value.
+   value. A [Held t] past 4095 cycles counts in the entry's tick (16 or
+   256): a t that is not a multiple of it never fires, and nothing
+   refuses it today (W9, S.BUS).
 
    Wait blocks until one of its events holds (the first listed that holds wins); a deadline ends it on the
    timeout path: [Within d] is the window [now + d, +inf), [At_t r] the
@@ -89,7 +95,8 @@
      image's (load time: [Load], below), and every Config puts the pin
      at its idle level in the next cycle;
    - a hunting word's pattern [v] is in the word's own bit order (as a
-     sent word: first on the wire per [msb]);
+     sent word: first on the wire per [msb]); its result is the cells
+     read after the pattern, not the pattern;
    - [Crc] is the barrel's CRC op (Bisa_sem): one definition; the
      register holds its form (msb: top-aligned; lsb: reflected low); a
      width over 16 takes a register pair (lo, Some hi), the op's 32-bit
@@ -103,7 +110,9 @@
      bounded by its range (its registers' widths, its constants), which
      must lie within 0..4095;
    - a coder starts each item from idle with its line's idle level
-     (coder.idle; Released is High, the pull-up), as tport does;
+     (coder.idle; Released is High, the pull-up), as tport does; an
+     inverted code (Linecoder.inverted) does not complement the idle:
+     the pin idles at coder.idle as given;
    - blocks fall through to the next; in one cycle a Wait's event wins
      over its deadline; port flags clear only by Abort;
    - a port holds 2 items and 1 result, uncoupled: a Put never waits on
@@ -209,9 +218,9 @@ type coder = {
   od : bool;
   idle : level;
   msb : bool; (* words go MSB first *)
-  start_on : edge option; (* a read word (and each repeat) from idle starts at this edge *)
+  start_on : edge option; (* every read word (each repeat, one queued behind another item, one from idle) starts at this edge *)
   resync : edge option; (* these edges re-time the bit *)
-  hunt : bool; (* a read word from idle first finds its own value *)
+  hunt : bool; (* a read word from idle first finds its own value; its result is the cells after it *)
   read_from : pin option; (* reads sample this pin (a tx / rx pair in lockstep) *)
   until : cond option; (* a repeating read word ends when the entry is high (a Plain entry: [net_ok]) *)
   lanes : pin list; (* [] or 3 more pins: 4 bits a cell (rules settled, above) *)

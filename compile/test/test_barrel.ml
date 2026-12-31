@@ -536,8 +536,6 @@ let receive_ends () =
   let ops (i : Barrel.inst) = match i.lowered with Some r -> Barrel_code.ops_of r.unopt | None -> failwith (i.name ^ ": no code") in
   let u = one_inst "until_rx" Until_rx.board in
   let uo = ops u in
-  check "until_rx: one byte a word (INC 8)" (List.exists (function B.Inc { n = 8; _ } -> true | _ -> false) uo);
-  check "until_rx: no 16-bit INC" (not (List.exists (function B.Inc { n; _ } -> n > 8 | _ -> false) uo));
   let rec before_done = function B.Pabort _ :: B.Done :: _ -> true | _ :: r -> before_done r | [] -> false in
   check "until_rx: the receive left running stops before DONE" (before_done uo);
   let ir = Protodsl.Proto.ir Until_rx.board in
@@ -547,9 +545,7 @@ let receive_ends () =
     (List.for_all (fun (t : Js_asic.Bhost.thread) -> List.for_all (fun (r : Js_asic.Bhost.reg) -> List.for_all (fun o -> o >= 0) r.r_offs) t.regs) b.image.threads);
   let ir = Protodsl.Proto.ir Pair_rx.board in
   let pi = Barrel.compile_program "pair_rx" ir in
-  check "pair_rx: the two bytes one 16-bit INC" (List.exists (function B.Inc { n = 16; _ } -> true | _ -> false) (ops (List.hd pi)));
-  let b = Barrel_image.of_program ~board:"pair_rx" ir pi in
-  check "pair_rx: its FIFO is packed" (List.exists (fun (t : Js_asic.Bhost.thread) -> List.exists (fun (f : Js_asic.Bhost.fifo) -> f.f_packed) t.fifos) b.image.threads);
+  ignore (ops (List.hd pi));
   let so = ops (one_inst "on_send" On_send.board) in
   let rec waits = function
     | B.Out { f; _ } :: rest when f.last -> (
@@ -594,9 +590,9 @@ let lowerfix () =
       check "el24: elapsed clamps its high word to 0xFF" (List.exists (function Js_asic.Bisa.Ldi { imm = 0xFF; _ } -> true | _ -> false) ops)
   | _ -> check "el24: compiles" false);
   let module B = Js_asic.Bisa in
-  let seg = [| B.Pop { rd = 2; ch = 0; pair = false; nowait = false }; B.Ldi { rd = 2; imm = 7 } |] in
+  let seg = [| B.Pop { rd = 2; ch = 0 }; B.Ldi { rd = 2; imm = 7 } |] in
   check "first start: LDI r2 after a kept POP r2 stays after it" (not (List.mem 1 (Barrel_image.split_setup seg)));
-  let seg = [| B.Ldi { rd = 2; imm = 7 }; B.Pop { rd = 3; ch = 0; pair = false; nowait = false } |] in
+  let seg = [| B.Ldi { rd = 2; imm = 7 }; B.Pop { rd = 3; ch = 0 } |] in
   check "first start: an independent LDI moves" (List.mem 0 (Barrel_image.split_setup seg))
 
 (* r4-h3fix *)
@@ -906,8 +902,6 @@ let () =
     insts;
   let find b n = List.find (fun (i : Barrel.inst) -> i.board = b && i.name = n) insts in
   let ops b n = match (find b n).lowered with Some r -> Barrel_code.ops_of r.unopt | None -> [] in
-  check "ethernet/eth_tx: no paired POP (its first stream is one word)"
-    (not (List.exists (function Js_asic.Bisa.Pop { pair = true; _ } -> true | _ -> false) (ops "ethernet" "eth_tx")));
   (* a run-time count's read-back (jtag's final byte, ~bits ~into): the IN
      takes the OUT's count register, not the field's width *)
   let rec rt_ok = function
@@ -937,30 +931,6 @@ let () =
   List.iter (fun l -> check (Printf.sprintf "i2c_pair/i2c_node#1: the handler at L%d reads the lost word first" l) (lost_ok l)) lost_targets;
   check "jtag/jtag_host: a run-time count read back"
     (List.exists (function Js_asic.Bisa.In { n = Nr _; _ } -> true | _ -> false) (ops "jtag" "jtag_host"));
-  (* r3-f, TV bug D: a word over 16
-     bits takes its rest only past a test of the first POP?'s P (no POP?
-     right after a POP? of the same channel, LDIs aside) *)
-  List.iter
-    (fun (i : Barrel.inst) ->
-      let n = i.board ^ "/" ^ i.name in
-      match i.lowered with
-      | None -> ()
-      | Some r ->
-          let os = Barrel_code.ops_of r.unopt in
-          let rec d = function
-            | Js_asic.Bisa.Pop { ch; nowait = true; _ } :: rest -> (
-                match List.filter (function Js_asic.Bisa.Ldi _ -> false | _ -> true) rest with
-                | Js_asic.Bisa.Pop { ch = c2; _ } :: _ when c2 = ch -> false
-                | _ -> d rest)
-            | _ :: rest -> d rest
-            | [] -> true
-          in
-          check (n ^ ": the rest of a wide word only past the first POP?'s P (bug D)") (d os))
-    insts;
-  check "i2s_slave/audio_tx: its 24-bit samples are tested (bug D)"
-    (let os = ops "i2s_slave" "audio_tx" in
-     let rec f = function Js_asic.Bisa.Pop { nowait = true; _ } :: Ldi _ :: B { cc = P; _ } :: Pop _ :: _ -> true | _ :: r -> f r | [] -> false in
-     f os);
   (* r3-f: a send on a line its peer clocks (i2s's transmitter) has no
      start delay: an AT there lands on the port still busy with the send
      before (the reserved bit), tport's guard sets late *)
@@ -986,15 +956,14 @@ let () =
     (List.exists (fun (c : Barrel_layout.cond) -> c.held && c.thr = 4094 && c.ts = 0 && c.b = Cent 0) (conds "ir_nec" "ir_tx")
     && List.exists (fun (c : Barrel_layout.cond) -> c.count_to && c.a = Cent 0) (conds "ir_nec" "ir_tx"));
   check "ir_nec/ir_tx: P's stamp, Y's count, the chunks"
-    (has "ir_nec" "ir_tx" (function Js_asic.Bisa.Cin { cnt = false; _ } -> true | _ -> false)
-    && has "ir_nec" "ir_tx" (function Js_asic.Bisa.Cin { cnt = true; _ } -> true | _ -> false)
+    (has "ir_nec" "ir_tx" (function Js_asic.Bisa.Cin _ -> true | _ -> false)
     && has "ir_nec" "ir_tx" (function Js_asic.Bisa.Addt { b = I 16384; base = 0 } -> true | _ -> false));
   check "ir_nec/ir_tx: the store clears P's fired (and its counter, Y's)"
     (has "ir_nec" "ir_tx" (function Js_asic.Bisa.Pcfg { p = 24; reg = 9; b = I 0x301; _ } -> true | _ -> false));
   check "lin/lin_node: lowered (its 4 s stable)" ((find "lin" "lin_node").lowered <> None);
   check "lin/lin_node: H, held 128 x 256"
     (List.exists (fun (c : Barrel_layout.cond) -> c.held && c.thr = 128 && c.ts = 2) (conds "lin" "lin_node")
-    && has "lin" "lin_node" (function Js_asic.Bisa.Cin { cnt = true; _ } -> true | _ -> false));
+    && has "lin" "lin_node" (function Js_asic.Bisa.Cin _ -> true | _ -> false));
   (* /r3-g *)
   if (find "dali" "controller").lowered <> None || not (List.mem "dali/controller" long_stable) then
     check "dali/controller: the forward frame reads its rx pin (a chip net)" (Barrel.nets (find "dali" "controller") = 1);
@@ -1204,7 +1173,7 @@ let () =
     (fun bd ->
       let ops = Array.of_list (image_ops bd) in
       let port_of = function
-        | B.Out { p; _ } | B.In { p; _ } | B.Inc { p; _ } | B.Drv { p; _ } | B.At { p } | B.Pcfg { p; _ } | B.Pabort { p } -> Some p
+        | B.Out { p; _ } | B.In { p; _ } | B.Drv { p; _ } | B.At { p } | B.Pcfg { p; _ } | B.Pabort { p } -> Some p
         | _ -> None
       in
       (* r4-fuzzfix (D2): a 1-bit RX item a wider read follows is one word (no rep) *)
@@ -1239,7 +1208,6 @@ let () =
    Array.iteri
      (fun i o ->
        match o with
-       | B.Inc _ -> (match if i > 0 then Some ops.(i - 1) else None with Some (B.Bi { kind = Beq; imm = 3; _ }) when Array.exists (function B.In { n = N 8; _ } -> true | _ -> false) ops -> incr guarded | _ -> incr bare)
        | B.Push _ -> (match if i > 0 then Some ops.(i - 1) else None with Some (B.Bi { kind = Beq; imm = 3; _ }) -> incr guarded | _ -> ())
        | _ -> ())
      ops;

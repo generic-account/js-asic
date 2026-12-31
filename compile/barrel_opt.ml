@@ -58,15 +58,12 @@ let eff ?(hunts = fun (_ : int) -> true) ~crc_wide (o : B.op) =
   let fread =
     match o with
     | B { cc; _ } -> cc_flag cc
-    | Alu { f = ADDC | SUBC; _ } -> fc
-    | Alu { f = CMPC; _ } -> fz lor fc
-    | Alu { f = SEL; aux; _ } -> if aux land 1 = 1 then fc else fz
     | Alu { f = SET; aux; _ } -> cc_flag (B.cc_of (aux land 7))
     | _ -> 0
   in
   let fkill =
     match o with
-    | Alu { f = ADD | ADDC | SUB | SUBC | CMP | CMPC | SHL | SHR; _ } -> fz lor fc lor fn
+    | Alu { f = ADD | SUB | CMP | SHL | SHR; _ } -> fz lor fc lor fn
     | Alu { f = AND | OR | XOR | ANDN | MOV; _ } -> fz lor fn
     | _ -> 0
   in
@@ -299,7 +296,7 @@ let dce ?persist ~crc_wide p =
 
 (* terms, hash-consed: an id per distinct term; atoms are the page words
    (current contents) and opaque results (of the latest run of an op) *)
-type key = K of int | M of int | O of int * int | A of B.alu * int * int * int (* f, aux, a, b (b: term or ~-imm-1) *) | I3 of int * int * int (* INS: aux, old rd, ra *)
+type key = K of int | M of int | O of int * int | A of B.alu * int * int * int (* f, aux, a, b (b: term or ~-imm-1) *)
 
 type terms = { ids : (key, int) Hashtbl.t; atoms : (int, int list) Hashtbl.t (* id -> atom ids *); size : (int, int) Hashtbl.t; mutable next : int }
 
@@ -380,7 +377,7 @@ let step tm ~crc_wide i (o : B.op) (s : state) clock =
   let def_term s rd v = if v < 0 || tsize tm v > max_size || List.exists (fun a -> List.mem a (atoms tm v)) [ opaque 0; opaque 1 ] then def_opaque s rd 0 else set s rd v in
   match o with
   | Ldi { rd; imm } -> def_term s rd (const tm imm)
-  | Alu { f = CMP | CMPC; _ } -> s
+  | Alu { f = CMP; _ } -> s
   | Alu { f = MOV; rd; ra; _ } ->
       if t ra >= 0 then set s rd (t ra)
       else
@@ -388,16 +385,7 @@ let step tm ~crc_wide i (o : B.op) (s : state) clock =
            copy's: both hold it, so later reads may take the source *)
         let s = def_opaque s rd 0 in
         if ra <> rd then set s ra s.r.(rd) else s
-  | Alu { f = ADDC | SUBC | SEL | SET; rd; _ } -> def_opaque s rd 0
-  | Alu { f = INS; rd; ra; aux; _ } when aux land 15 = 0 && t rd >= 0 && const_of tm (t rd) = Some 0 && t ra >= 0 ->
-      (* r4-size: into a 0 at bit 0, an EXT of ra (all 16 bits: ra) *)
-      if aux lsr 4 = 15 then set s rd (t ra)
-      else (
-        match const_of tm (t ra) with
-        | Some c -> def_term s rd (const tm (Option.get (fold_alu EXT aux c 0)))
-        | None -> def_term s rd (intern tm (A (EXT, aux, t ra, 0)) [ t ra ]))
-  | Alu { f = INS; rd; ra; aux; _ } ->
-      if t rd >= 0 && t ra >= 0 then def_term s rd (intern tm (I3 (aux, t rd, t ra)) [ t rd; t ra ]) else def_opaque s rd 0
+  | Alu { f = SET; rd; _ } -> def_opaque s rd 0
   | Alu { f = (EXT | BREV | PAR) as f; rd; ra; aux; _ } ->
       if t ra < 0 then def_opaque s rd 0
       else (
@@ -446,7 +434,6 @@ let step tm ~crc_wide i (o : B.op) (s : state) clock =
 (* rewrite op's register reads (not its destination's own read) *)
 let rename_reads (o : B.op) (f : int -> int) : B.op =
   match o with
-  | Alu ({ f = INS; _ } as a) -> Alu { a with ra = f a.ra }
   | Alu ({ f = MOV | EXT | BREV | PAR; _ } as a) -> Alu { a with ra = f a.ra }
   | Alu ({ f = SET; _ } as a) -> Alu a
   | Alu ({ b = R rb; _ } as a) -> Alu { a with ra = f a.ra; b = R (f rb) }
@@ -549,11 +536,6 @@ let values ~crc_wide ~entries p =
               incr gone
           | Ldi { rd; imm } when st.r.(rd) >= 0 && st.r.(rd) = const tm imm ->
               p.alive.(i) <- false;
-              incr gone
-          (* r4-size: INS into a known 0 at bit 0 is EXT (the same result
-             and flags, Z N; the 0's LDI may then go) *)
-          | Alu { f = INS; rd; ra; aux; _ } when aux land 15 = 0 && aux lsr 4 < 15 && st.r.(rd) >= 0 && const_of tm st.r.(rd) = Some 0 ->
-              p.ops.(i) <- B.Alu { f = EXT; rd; ra; b = R 0; aux };
               incr gone
           | _ -> ());
           if p.alive.(i) then p.ops.(i) <- rename_reads p.ops.(i) holder);

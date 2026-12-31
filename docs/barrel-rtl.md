@@ -37,7 +37,7 @@ same rule.
   behind a port or channel op in X (port state is up to date the cycle
   after W). The reads are the op's real ones (`Bisa.effects`; the
   decoder's `rd_a` / `rd_b`): a field that holds no register (PCFGI's
-  reg and port, OUTC / INC's channel, an OUT that neither drives nor
+  reg and port, an OUT that neither drives nor
   sends a segment) is no read, so no false RAW.
 - **Forwarding.** W to D (any result, the CRC's and the data SRAM's
   included) and W to X (an X result, W's flopped `w_res`).
@@ -79,7 +79,7 @@ ops); the checker has op counts only and costs each op at the worst
 separation, 3.
 
 Tests (hw/test/test_barrel.ml): the chip tests; random programs with 1
-to 4 threads and random slot tables (ALU, LD/LDX/ST, CRC, EXT/INS/BREV,
+to 4 threads and random slot tables (ALU, LD/LDX/ST, CRC, EXT/BREV,
 branches, a counted loop, CHK, PSTAT, ADDT) whose results must be the
 recorded ones (those of the deleted interlock A, which ran them in
 order) and whose every issue must be the rule's (the test's own model of
@@ -227,8 +227,8 @@ source; bdecode.ml decodes them with `Bisa`'s field table into `Ctl`:
   sticky flag late (flag 4) when it takes the item. late is seen through
   the port event source (64+p) and PSTAT bit 7; e2e treats it as a fault.
   The delay segment counts cycles whatever the port's tick (f_raw).
-- INC (a fused channel op) → IN with the word pushed to the FIFO. (OUTC,
-  POP + OUT fused, and its replay stash left at Bisa 6, r5 W4.)
+- (INC, IN fused with a PUSH, left at Bisa 9 (ISA1: no program used it);
+  OUTC, POP + OUT fused, and its replay stash left at Bisa 6, r5 W4.)
 - DRV p, level → a held segment: count 1, last; the level is the op's
   aux 1:0 (0 low, 1 high, 2 released), not a register (bisa.ml §1).
 - PCFG p, reg, sub, rb / PCFGI p, reg, sub, imm16 → CFG (f[1:0] = reg,
@@ -245,11 +245,14 @@ source; bdecode.ml decodes them with `Bisa`'s field table into `Ctl`:
 - PABORT → STOP (drops current, pending and the held result).
 - IN → rd in W: the word in the low n bits (`msb` reverses).
 - DBNZ ra, L: ra - 1, branch if non-zero, in X (no port side).
-- Event sources: txr (kind 0), rxv (1), any flag (2, late included),
-  pin low (3). Source 88 (T reached) is sticky per thread: the 16-bit
+- Event sources: txr (kind 0), rxv (1), any flag (2, late included)
+  (pin low, kind 3, left at Bisa 9: no program waited on it; RDP reads
+  a pin). Source 88 (T reached) is sticky per thread: the 16-bit
   compare ~msb(time - T) sets it, and only SETT/ADDT clear it, so a T
   passed more than 2^15 cycles ago still reads reached (council H4).
-- Undefined opcodes (31, 45 (SFLG's, freed in Bisa 3), 47, 61..63; opcode
+- Undefined opcodes (2, 4, 11, 13, 14, 16, 19 (ADDC, SUBC, SAR, CMPC,
+  TST, SEL, INS) and 39 (INC), freed in Bisa 9; 31, 45 (SFLG's, freed in
+  Bisa 3), 47, 61..63; opcode
   0 with a non-zero word) run as FAIL #255 (`Bisa.fail_undef`, reserved:
   `encode_a (Fail 255)` raises): the thread stops, the host sees failed
   (status bit 2) with code 255 at 0x3011 (council H5). One definition,

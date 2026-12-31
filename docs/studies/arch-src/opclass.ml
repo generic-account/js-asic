@@ -5,7 +5,7 @@
    not. *)
 open Js_asic.Bisa
 
-let alus = [ ADD; ADDC; SUB; SUBC; AND; OR; XOR; ANDN; SHL; SHR; SAR; CMP; CMPC; TST; MOV; SEL; SET; EXT; INS; BREV; PAR ]
+let alus = alu_ops
 let alu_name f = List.hd (String.split_on_char ' ' (show (Alu { f; rd = 0; ra = 0; b = R 0; aux = 0 })))
 
 (* the format (bisa.ml's word builders) and the class *)
@@ -20,8 +20,8 @@ let cls = function
   | St _ -> "M", "ST"
   | Ldx _ -> "M", "LDX"
   | Stx _ -> "M", "STX"
-  | Push { pair; _ } -> "M", if pair then "PUSH pair" else "PUSH"
-  | Pop { pair; nowait; _ } -> "M", "POP" ^ (if pair then " pair" else "") ^ if nowait then " nowait" else ""
+  | Push _ -> "M", "PUSH"
+  | Pop _ -> "M", "POP"
   | Out { n = Nr _; _ } -> "P", "OUT n=reg"
   | Out { f; _ } -> "P", if f.seg then "OUT seg" else if f.tx then "OUT tx" else "OUT rx"
   | At _ -> "P", "AT"
@@ -32,8 +32,7 @@ let cls = function
   | Pcfg { reg; b; _ } -> "P", Printf.sprintf "PCFG %s%s" (match reg with 0 -> "mode" | 1 -> "a" | 2 -> "b" | _ -> "ext") (match b with I _ -> " imm" | R _ -> " r")
   | Pstat { p; _ } -> "P", if is_cond_port p then "PSTAT cond" else "PSTAT"
   | Pabort _ -> "P", "PABORT"
-  | Cin { cnt; _ } -> "P", if cnt then "CIN cnt" else "CIN"
-  | Inc _ -> "P", "INC"
+  | Cin _ -> "P", "CIN"
   | Time _ -> "R", "TIME"
   | Sett _ -> "R", "SETT"
   | Addt { b; base } -> (match b with R _ -> "R" | I _ -> "I"), Printf.sprintf "ADDT %s%s" (if base = 0 then "T" else "now") (match b with I _ -> " imm" | R _ -> " r")
@@ -59,15 +58,14 @@ let all =
   @ List.concat_map (fun f -> [ Alu { f; rd = 0; ra = 0; b = R 0; aux = 0 }; Alu { f; rd = 0; ra = 0; b = I 0; aux = 0 } ]) alus
   @ [ Ldi { rd = 0; imm = 0 }; Crc { rd = 0; rb = 0; n = 1; lsb = true; hi = false; poly = 0; wide = false }; Crc { rd = 0; rb = 0; n = 1; lsb = true; hi = false; poly = 0; wide = true }
     ; Ld { rd = 0; off = 0 }; St { rd = 0; off = 0 }; Ldx { rd = 0; ra = 0; off = 0 }; Stx { rd = 0; ra = 0; off = 0 }
-    ; Push { ch = 0; rd = 0; pair = false }; Push { ch = 0; rd = 0; pair = true } ]
-  @ List.concat_map (fun (pair, nowait) -> [ Pop { rd = 0; ch = 0; pair; nowait } ]) [ false, false; true, false; false, true; true, true ]
-  @ [ Out { p = 0; r = 0; n = N 1; f = { pf with tx = true }; msb = false }; Out { p = 0; r = 0; n = N 1; f = pf; msb = false }
+    ; Push { ch = 0; rd = 0 }; Pop { rd = 0; ch = 0 }
+    ; Out { p = 0; r = 0; n = N 1; f = { pf with tx = true }; msb = false }; Out { p = 0; r = 0; n = N 1; f = pf; msb = false }
     ; Out { p = 0; r = 0; n = N 1; f = { pf with seg = true }; msb = false }; Out { p = 0; r = 0; n = Nr 0; f = pf; msb = false }; At { p = 0 }
     ; In { r = 0; p = 0; n = N 1; al = Lsb }; In { r = 0; p = 0; n = N 1; al = Msb }; In { r = 0; p = 0; n = N 1; al = Raw }; In { r = 0; p = 0; n = Nr 0; al = Lsb } ]
   @ List.map (fun level -> Drv { p = 0; level }) [ 0; 1; 2 ]
   @ List.concat_map (fun reg -> [ Pcfg { p = 0; reg; sub = 0; b = R 0 }; Pcfg { p = 0; reg; sub = 0; b = I 0 } ]) [ 0; 1; 2; 3 ]
   @ [ Pcfg { p = 24; reg = 0; sub = 0; b = R 0 }; Pcfg { p = 24; reg = 0; sub = 0; b = I 0 }; Pstat { r = 0; p = 0 }; Pstat { r = 0; p = 24 }; Pabort { p = 0 }
-    ; Cin { r = 0; k = 0; cnt = false }; Cin { r = 0; k = 0; cnt = true }; Inc { ch = 0; p = 0; n = 1; al = Lsb }
+    ; Cin { r = 0; k = 0 }
     ; Time { rd = 0 }; Sett { ra = 0 }; Addt { b = R 0; base = 0 }; Addt { b = I 0; base = 0 }; Addt { b = R 0; base = 1 }; Addt { b = I 0; base = 1 }
     ; Rdp { rd = 0; p = 0 }; Evt { rd = 0; src = 0 }; B { cc = Always; target = 0 }; B { cc = Z; target = 0 }
     ; Bi { kind = Beq; ra = 0; imm = 0; target = 0 }; Bi { kind = Bne; ra = 0; imm = 0; target = 0 }; Bi { kind = Bltu; ra = 0; imm = 0; target = 0 }

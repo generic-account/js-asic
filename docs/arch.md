@@ -156,11 +156,17 @@ cycle), ISA A. Every statement needs it; nothing here is protocol-shaped.
 | host tables, read-back, prog staging | 14.4k | host | |
 | OUTC stash | 1.5k | none | **retire** (OUTC / INC unused by both compilers) |
 
-ISA ops the core does not emit (area-c.md section 6; trim in W9): OUTC,
-INC, CHK, RDP, EVT, POP pair / nowait, PUSH pair, PCFG mode from a
-register, CIN cnt, IN raw. Kept for the compiler (not the core): CALL /
-RET (shared subroutines: the word budget), DBNZ, SEL / INS / BREV, ADDC
-family (none: the core is 16-bit; wide CRC stays).
+ISA trim (Bisa 9, r5 ISA1; the op histogram over every registered core
+program, the 61 held-out protocols included: docs/studies/heldout-5.md,
+"ISA evidence" and its ISA1 re-run): removed, never emitted: INC, POP
+nowait, the PUSH / POP pair hints, SAR, TST, ADDC / SUBC / CMPC, SEL,
+INS, CIN's counter read (cnt) and the pin-low event sources (OUTC and
+CHK left at Bisa 6). Kept, emitted by the core compiler: RDP (the `Pin`
+expression), EVT (a Wait over more than 2 events, an `Ev` in an
+expression), WAIT with two events, BREV (`Rev`: ARINC 429), CALL / RET
+(shared code: the word budget), DBNZ, IN raw (qspi's lanes), PCFG from a
+register (run-time rates). The ALU is 16-bit (wide arithmetic is
+library code); the wide CRC stays.
 
 ### 3.2 Ports (6, 66.8k in place) and the coder bank
 
@@ -259,7 +265,7 @@ measured at R5), the chip ID. Glue (pin mux, clock nets, pin drivers, sync) ~19.
 | F13 timestamps | No cond stamps. Exact edge times: a port in `Edges` timing (stamp mode, every class). Our own times: `Stamp` + `At` | 0 area; timers' `~elapsed` = a stamp port on the pin |
 | F17 gated segment | The core's queue rule: an item queued behind a repeating read that ends by `until` starts at that end | one AND term; speculation (USB FS turnaround) is a library function |
 | Tier tokens (r4-intC, not merged) | keep yield, cascade, hsnap, odr; retire F2 (the coder bank); generalise netf into `Held`; ahead (F8) generalised to every port (decided b); do not build cursor, bytes, thresh | section 3 |
-| Removed hardware | manch (all ports), the code table (RTL and Tport.Code), cond stamps and filters (0 at C; delete the options), OUTC stash + OUTC / INC / CHK / RDP / EVT / POP pair ops, bchan 8 -> 6 power-of-two | measured, section 3 |
+| Removed hardware | manch (all ports), the code table (RTL and Tport.Code), cond stamps and filters (0 at C; delete the options), OUTC stash + OUTC / CHK (Bisa 6); INC, POP nowait / pair, SAR, TST, ADDC / SUBC / CMPC, SEL, INS, CIN cnt, the pin-low sources (Bisa 9; RDP and EVT stay: the core emits them), bchan 8 -> 6 power-of-two | measured, section 3 |
 | fit.md H1 (16-bit time) | stays 16 bits; long anchors are library deadline chains (exact when each step is < 2^15) | a wider T / anchor costs every thread |
 | fit.md until_odd | a word ended by `until` deposits its bits so far; the count: open (a port flag field) | core.ml "open" |
 | fit.md od_fall | the port spec is the spec: the release is at the port's event; the library places it | single source |

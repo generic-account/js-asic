@@ -24,8 +24,10 @@
    | 32..51   | port p's rxv (a result is held)          | 56..63   | channel c has room |
    | 64..83   | port p's event (a sticky flag is set)    | 88 T reached [2], 89 always, 95 never |
    | 84..87   | cond entry 0..3 fired [1]                | 116..119 | cond entry 4..7 fired [1] |
-   | 96..115  | pin p is low (its synchronised level)    | 120..127 | cond entry k's level [1] |
-   Free: 20..23 (kind 0 index 20-23: no such ports), 52..55, 90..94.
+   |          |                                          | 120..127 | cond entry k's level [1] |
+   Free (read 0): 20..23 (kind 0 index 20-23: no such ports), 52..55,
+   90..94, 96..115 (pin p low until Bisa 9: no program waited on a pin;
+   a pin is read by RDP or watched by a cond entry's level).
    [1] the chip-wide condition unit (hw/src/cond.ml, the spec of record;
    bchip.ml wires it): 8 entries of glue logic over the synchronised pins,
    the 8 soft flags and each other's outputs. level k = entry k's out
@@ -53,12 +55,12 @@
    - PSTAT r, 24 + k: r := {busy 6 = 0, rxv 5 = fired k, txr 4 = level k,
      flags 3:0 = 0}; a CLR of fired k if it read 1 (as a port's PSTAT
      clears what it read: a rise in X's cycle or later is kept).
-   - CIN r, 24 + k (opcode IN, P format; pf keep bit 8 = cnt): blocks
-     until fired k, r := entry k's stamp (tbase of out's rise; 0 on
-     entries without a stamp), CLR of fired k in W. With cnt (keep): r :=
-     entry k's counter, no wait, no clear. P := 0.
+   - CIN r, 24 + k (opcode IN, P format): blocks until fired k, r :=
+     entry k's stamp (tbase of out's rise; 0 on entries without a
+     stamp), CLR of fired k in W. P := 0. (Its counter read, cnt, left at
+     Bisa 9: no program read a counter; the host still reads it.)
    - PABORT 24 + k: CLR of fired k and of counter k.
-   Every other port op on 24..31 (OUT, AT, DRV, IN, INC, RDP) does
+   Every other port op on 24..31 (OUT, AT, DRV, IN, RDP) does
    not encode. A command leaves in W (the cycle after X), so it is seen
    from the cycle after W, as a port's.
 
@@ -109,8 +111,7 @@
    - PSTAT r, p: r := {late 7, busy 6, rxv 5, txr 4, flags 3:0 (lost
      mis over under)}; CLR of the flags it read.
    - PABORT p: STOP (current and pending items, a held result).
-   - INC ch, p, n: IN + PUSH: the aligned result goes to the channel's
-     tail word (blocks until rxv and room).
+   (INC ch, p, n, IN + PUSH fused, left at Bisa 9: no program used it.)
 
    =====================================================================
    3. ISA A: 32-bit words, one op
@@ -129,17 +130,18 @@
    f[10:4]); PCFG: sub (f's 7 bits), reg = aux 1:0. aux: OUT 0 at (AT), 1
    nr, 2 msb, 3 raw (tport f[12]); IN 1 nr, 2 msb, 3 raw; DRV level = aux
    1:0.
-   ALU (R or I): rd := ra f b, b = rb (R) or imm16 (I). ADD ADDC SUB SUBC
-   set Z C N (C = carry; SUB: C = borrow); ADDC SUBC CMPC chain Z (Z only
-   if Z was set); AND OR XOR ANDN MOV set Z N; TST: the flags of AND only;
-   SHL SHR SAR by b (0..15, the low 4 bits; C = the last bit out, Z N);
-   CMP CMPC: the flags of ra - b; SEL rd := (aux0 ? C : Z) ? ra : b; SET
-   rd := cc(aux 2:0) ? 1 : 0; EXT rd := ra[pos +: len]; INS rd[pos +: len]
-   := ra[len-1:0] (aux: pos 3:0, len-1 7:4; Z N); BREV rd := ra's low n
-   bits reversed (aux 3:0 = n-1; Z N); PAR rd := xor of ra's bits (Z: even).
-   SEL SET write no flags. aux is bits 15:0 in both forms: in the I form
-   of SEL SET EXT INS BREV it is imm16 itself ([takes_aux]; decode_a
-   gives aux = imm there, encode_a requires it). LDI rd := imm16.
+   ALU (R or I): rd := ra f b, b = rb (R) or imm16 (I). ADD SUB set Z C
+   N (C = carry; SUB: C = borrow); AND OR XOR ANDN MOV set Z N; SHL SHR
+   by b (0..15, the low 4 bits; C = the last bit out, Z N); CMP: the
+   flags of ra - b; SET rd := cc(aux 2:0) ? 1 : 0; EXT rd := ra[pos +:
+   len] (aux: pos 3:0, len-1 7:4; Z N); BREV rd := ra's low n bits
+   reversed (aux 3:0 = n-1; Z N); PAR rd := xor of ra's bits (Z: even).
+   SET writes no flags. aux is bits 15:0 in both forms: in the I form of
+   SET EXT BREV it is imm16 itself ([takes_aux]; decode_a gives aux = imm
+   there, encode_a requires it). LDI rd := imm16. (ADDC SUBC CMPC, SAR,
+   TST, SEL and INS left at Bisa 9: no program used them; their opcodes
+   2, 4, 11, 13, 14, 16, 19 are undefined. Wide arithmetic is library
+   code over 16-bit words.)
    The executable form of this paragraph and of CRC, B cc, BxxI, DBNZ,
    OUT's word and IN's alignment is bisa_sem.ml (one definition for the
    interpreters, TV and the RTL proofs).
@@ -150,10 +152,10 @@
    chip table entry aux 6:5 (32 bits, MSB-aligned).
    Memory (M): LD rd, [page + imm]; ST rd, [page + imm]; LDX rd, [ra +
    imm]; STX rd, [ra + imm] (10-bit word addresses). Channels: PUSH ch, rd
-   (blocks while full); POP rd, ch (blocks while empty; imm1 nowait: rd :=
-   0 and P := 1 if empty, else P := 0; imm0 pair: the word holds two bytes,
-   low first: a hint, the same in hardware). The level of a channel is
-   its sources (data, room: WAIT, EVT).
+   (blocks while full); POP rd, ch (blocks while empty). The level of a
+   channel is its sources (data, room: WAIT, EVT); a non-blocking check
+   is EVT of has data. (POP's nowait and the pair hints of PUSH / POP,
+   imm bits 1:0, left at Bisa 9: ignored.)
    Ports (P): section 2.
    Time: TIME rd; SETT ra (T := ra); ADDT b (R/I; T := base + b, base (rd
    field) 0 T, 1 now); RDP rd, p (rd := pin p's synchronised level); EVT
@@ -167,12 +169,12 @@
    go on; else src1: jump to L; else wait); ON k, src, L (arm ~on entry k:
    when src is 1 at an issue, the thread jumps to L, cutting the blocking
    op); OFF mask. NOP = all zeros. Undefined opcodes (not in [opcodes]:
-   30, 31, 38, 45, 47, 61..63, and opcode 0 in a word that is not all zeros) stop
+   2, 4, 11, 13, 14, 16, 19, 30, 31, 39, 45, 47, 61..63, and opcode 0 in a word that is not all zeros) stop
    the thread as FAIL #255 does (host status: failed, code 255). *)
 
 (* Interface version (docs/flow.md): bump with any encoding change; the
    image (hw/src/bhost.ml) holds words of this encoding. *)
-let version = 8
+let version = 9
 (* 2: undefined opcodes FAIL #255 (reserved); PSTAT bit 7 late; T reached
    sticky; AT guarded (flag late). 3: the condition unit (sources 84-87,
    116-127, pseudo-ports 24-31, CIN; cond counters' tick select), SFLG gone
@@ -186,13 +188,19 @@ let version = 8
    coder word, a cycle-counting segment); OUT's seg + mon is a segment
    following net 3 (tport 5). 8 (r5 W3d): OUTA (opcode 38): OUT with
    tport's f[13] alt (the item runs at the port's second rate pair, tport
-   7); its aux bit 0 is not AT (AT is OUT's only) *)
+   7); its aux bit 0 is not AT (AT is OUT's only). 9 (r5 ISA1): the ops
+   no program emits (every registered core program, the held-out
+   protocols included) left: ADDC SUBC CMPC SAR TST SEL INS (opcodes 2, 4,
+   11, 13, 14, 16, 19 undefined), INC (39 undefined), POP nowait and the
+   PUSH / POP pair hints (imm bits ignored), CIN's counter read (the pf
+   keep bit ignored), the pin-low event sources 96..115 (free: read 0).
+   The other opcodes keep their numbers (images unchanged) *)
 
 (* ---------------- Ops ---------------- *)
 
 type reg = int (* 0..7 *)
 
-type alu = ADD | ADDC | SUB | SUBC | AND | OR | XOR | ANDN | SHL | SHR | SAR | CMP | CMPC | TST | MOV | SEL | SET | EXT | INS | BREV | PAR
+type alu = ADD | SUB | AND | OR | XOR | ANDN | SHL | SHR | CMP | MOV | SET | EXT | BREV | PAR
 
 type src = R of reg | I of int (* imm16 *)
 
@@ -221,8 +229,8 @@ type op =
   | St of { rd : reg; off : int }
   | Ldx of { rd : reg; ra : reg; off : int }
   | Stx of { rd : reg; ra : reg; off : int }
-  | Push of { ch : int; rd : reg; pair : bool }
-  | Pop of { rd : reg; ch : int; pair : bool; nowait : bool }
+  | Push of { ch : int; rd : reg }
+  | Pop of { rd : reg; ch : int }
   | Out of { p : int; r : reg; n : count; f : pf; msb : bool }
   | At of { p : int }
   | In of { r : reg; p : int; n : count; al : align }
@@ -230,8 +238,7 @@ type op =
   | Pcfg of { p : int; reg : int (* 0 mode, 1 a, 2 b, 3 extended *); sub : int; b : src (* I: PCFGI, sub < 4 *) }
   | Pstat of { r : reg; p : int }
   | Pabort of { p : int }
-  | Cin of { r : reg; k : int (* cond entry *); cnt : bool (* the counter: no wait, no clear *) }
-  | Inc of { ch : int; p : int; n : int; al : align }
+  | Cin of { r : reg; k : int (* cond entry *) }
   | Time of { rd : reg }
   | Sett of { ra : reg }
   | Addt of { b : src; base : int (* 0 T, 1 now *) }
@@ -252,7 +259,6 @@ type op =
 (* event sources *)
 let src_port p k = (32 * k) + p (* k: 0 txr, 1 rxv, 2 event *)
 let src_chan c k = (32 * k) + 24 + c (* k: 0 has data, 1 has room *)
-let src_pin_low p = 96 + p
 let src_level k = 120 + k (* cond entry k's out *)
 let src_fired k = if k < 4 then 84 + k else 112 + k (* cond entry k's sticky rise *)
 let src_t = 88
@@ -266,7 +272,6 @@ type source =
   | S_event of int
   | S_data of int (* channel *)
   | S_room of int
-  | S_pin_low of int (* port *)
   | S_level of int (* cond entry *)
   | S_fired of int
   | S_t
@@ -282,7 +287,6 @@ let decode_src s =
   else if s >= 120 && s < 128 then S_level (s - 120)
   else if s >= 84 && s < 88 then S_fired (s - 84)
   else if s >= 116 && s < 120 then S_fired (s - 112)
-  else if s >= 96 && s < 96 + 20 then S_pin_low (s - 96)
   else if k <= 2 && i >= 24 then (if k = 0 then S_data (i - 24) else if k = 1 then S_room (i - 24) else S_free)
   else if k <= 2 && i < 20 then (match k with 0 -> S_txr i | 1 -> S_rxv i | _ -> S_event i)
   else S_free
@@ -316,16 +320,14 @@ let port_of_pin ~bank i =
 (* the ALU ops that read aux (bits 15:0): in the I form it is the same
    field as imm16, so [aux] = the immediate there (the RTL's reading:
    Bdecode's imm is "imm16, or aux"); the other ops' aux is 0 *)
-let takes_aux = function SEL | SET | EXT | INS | BREV -> true | _ -> false
+let takes_aux = function SET | EXT | BREV -> true | _ -> false
 
-let alu_ops = [ ADD; ADDC; SUB; SUBC; AND; OR; XOR; ANDN; SHL; SHR; SAR; CMP; CMPC; TST; MOV; SEL; SET; EXT; INS; BREV; PAR ]
-
-let alu_code f =
-  let rec ix i = function [] -> assert false | g :: r -> if g = f then i else ix (i + 1) r in
-  1 + ix 0 alu_ops
-
-let alu_of_code k = List.nth alu_ops (k - 1)
-let op_alu_last = List.length alu_ops (* 1..21 *)
+(* the ALU ops and their opcodes (1..21; the gaps 2, 4, 11, 13, 14, 16, 19
+   are the ops left at Bisa 9: undefined) *)
+let alu_table = [ (ADD, 1); (SUB, 3); (AND, 5); (OR, 6); (XOR, 7); (ANDN, 8); (SHL, 9); (SHR, 10); (CMP, 12); (MOV, 15); (SET, 17); (EXT, 18); (BREV, 20); (PAR, 21) ]
+let alu_ops = List.map fst alu_table
+let alu_code f = List.assoc f alu_table
+let alu_of_code_opt k = List.find_map (fun (f, c) -> if c = k then Some f else None) alu_table
 
 let op_ldi = 22
 and op_crc = 23
@@ -342,7 +344,6 @@ and op_pstat = 35
 and op_pabort = 36
 and op_drv = 37
 and op_outa = 38 (* OUT with alt (tport f[13], Bisa 8) *)
-and op_inc = 39
 and op_time = 40
 and op_sett = 41
 and op_addt = 42
@@ -363,14 +364,15 @@ and op_wait = 58
 and op_on = 59
 and op_off = 60
 
-(* The assigned opcodes. Every other opcode (30, 31, 45, 47, 61, 62, 63), and
+(* The assigned opcodes. Every other opcode (the ALU gaps above, 30, 31,
+   39, 45, 47, 61, 62, 63), and
    opcode 0 in any word but the all-zero NOP, is undefined: it runs as
    FAIL #[fail_undef] (the thread stops, failed, with that code). The one
    definition: [defined_opcode]; decode_a gives such a word as that FAIL,
    and bdecode.ml's RTL decodes it so. *)
 let opcodes =
-  List.init op_alu_last (fun k -> k + 1)
-  @ [ op_ldi; op_crc; op_ld; op_st; op_ldx; op_stx; op_push; op_pop; op_out; op_outa; op_in; op_pcfg; op_pstat; op_pabort; op_drv; op_inc; op_time; op_sett;
+  List.map snd alu_table
+  @ [ op_ldi; op_crc; op_ld; op_st; op_ldx; op_stx; op_push; op_pop; op_out; op_outa; op_in; op_pcfg; op_pstat; op_pabort; op_drv; op_time; op_sett;
       op_addt; op_rdp; op_evt; op_pcfgi; op_b; op_beqi; op_bnei; op_bltui; op_dbnz; op_jmp; op_call; op_ret; op_done; op_fail; op_wait; op_on; op_off ]
 
 let defined_opcode k = List.mem k opcodes
@@ -409,10 +411,6 @@ module F = struct
   let a_nr = 1
   let a_msb = 2
   let a_raw = 3
-
-  (* M imm bits (POP) *)
-  let m_pair = 0
-  let m_nowait = 1
 
   (* CRC aux bits *)
   let c_lsb = 3
@@ -487,7 +485,7 @@ let encode_a (o : op) =
   | Alu { f; rd; ra; b = R rb; aux } -> r_word (alu_code f) rd ra rb aux
   | Alu { f; rd; ra; b = I imm; aux } ->
       if aux <> (if takes_aux f then imm land 0xFFFF else 0) then
-        bad "Bisa: an ALU op with an immediate: aux is the immediate (bits 15:0) for SEL SET EXT INS BREV, else 0";
+        bad "Bisa: an ALU op with an immediate: aux is the immediate (bits 15:0) for SET EXT BREV, else 0";
       i_word (alu_code f) rd ra imm
   | Ldi { rd; imm } -> i_word op_ldi rd 0 imm
   | Crc { rd; rb; n; lsb; hi; poly; wide } ->
@@ -499,8 +497,8 @@ let encode_a (o : op) =
   | St { rd; off } -> m_word op_st rd 0 0 off
   | Ldx { rd; ra; off } -> m_word op_ldx rd ra 0 off
   | Stx { rd; ra; off } -> m_word op_stx rd ra 0 off
-  | Push { ch; rd; pair } -> m_word op_push rd 0 ch (b2i pair lsl F.m_pair)
-  | Pop { rd; ch; pair; nowait } -> m_word op_pop rd 0 ch ((b2i pair lsl F.m_pair) lor (b2i nowait lsl F.m_nowait))
+  | Push { ch; rd } -> m_word op_push rd 0 ch 0
+  | Pop { rd; ch } -> m_word op_pop rd 0 ch 0
   | Out { p; r; n; f; msb } ->
       let n, rs, nr = count_bits n in
       p_word (if f.alt then op_outa else op_out) ~r ~port:p ~n ~pf:(pf_bits f) ~rs ~aux:((b2i nr lsl F.a_nr) lor (b2i msb lsl F.a_msb) lor (b2i f.raw lsl F.a_raw))
@@ -524,10 +522,9 @@ let encode_a (o : op) =
       fld op_pcfgi F.op lor fld reg F.ci_reg lor fld p F.port lor fld (if reg = 3 then sub else 0) F.ci_sub lor (imm land 0xFFFF)
   | Pstat { r; p } -> p_word ~cond:true op_pstat ~r ~port:p ~n:0 ~pf:0 ~rs:0 ~aux:0
   | Pabort { p } -> p_word ~cond:true op_pabort ~r:0 ~port:p ~n:0 ~pf:0 ~rs:0 ~aux:0
-  | Cin { r; k; cnt } ->
+  | Cin { r; k } ->
       chk "cond entry" k 3;
-      p_word ~cond:true op_in ~r ~port:(cond_port k) ~n:15 ~pf:(pf_bits { no_flags with keep = cnt }) ~rs:0 ~aux:(1 lsl F.a_raw)
-  | Inc { ch; p; n; al } -> chk "n-1" (n - 1) 4; p_word op_inc ~r:ch ~port:p ~n:(n - 1) ~pf:0 ~rs:0 ~aux:(align_aux al)
+      p_word ~cond:true op_in ~r ~port:(cond_port k) ~n:15 ~pf:0 ~rs:0 ~aux:(1 lsl F.a_raw)
   | Time { rd } -> r_word op_time rd 0 0 0
   | Sett { ra } -> r_word op_sett 0 ra 0 0
   | Addt { b = R rb; base } -> chk "base" base 1; r_word op_addt base 0 rb 0
@@ -560,8 +557,8 @@ let decode_a w : op =
     (* an undefined word: what the RTL runs (bdecode.ml's undef, from the
        same [defined_opcode]) *)
   else if op = 0 || not (defined_opcode op) then Fail { e = fail_undef }
-  else if op >= 1 && op <= op_alu_last then
-    let f = alu_of_code op in
+  else if alu_of_code_opt op <> None then
+    let f = Option.get (alu_of_code_opt op) in
     if ib = 1 then Alu { f; rd; ra; b = I lo; aux = (if takes_aux f then lo else 0) } else Alu { f; rd; ra; b = R rb; aux = lo }
   else if op = op_ldi then Ldi { rd; imm = lo }
   else if op = op_crc then
@@ -570,11 +567,11 @@ let decode_a w : op =
   else if op = op_st then St { rd; off = lo }
   else if op = op_ldx then Ldx { rd; ra; off = lo }
   else if op = op_stx then Stx { rd; ra; off = lo }
-  else if op = op_push then Push { ch = rb; rd; pair = bit lo F.m_pair }
-  else if op = op_pop then Pop { rd; ch = rb; pair = bit lo F.m_pair; nowait = bit lo F.m_nowait }
+  else if op = op_push then Push { ch = rb; rd }
+  else if op = op_pop then Pop { rd; ch = rb }
   else if op = op_out && bit aux F.a_at then At { p = port }
   else if op = op_out || op = op_outa then Out { p = port; r = rd; n = cnt; f = { pf with raw = bit aux F.a_raw; alt = op = op_outa }; msb = bit aux F.a_msb }
-  else if op = op_in && is_cond_port port then Cin { r = rd; k = port - 24; cnt = (pf_of (get w F.pf)).keep }
+  else if op = op_in && is_cond_port port then Cin { r = rd; k = port - 24 }
   else if op = op_in then In { r = rd; p = port; n = cnt; al }
   else if op = op_drv then Drv { p = port; level = aux land 3 }
   else if op = op_pcfg && is_cond_port port then Pcfg { p = port; reg = aux; sub = 0; b = R rd }
@@ -585,7 +582,6 @@ let decode_a w : op =
     Pcfg { p = port; reg; sub = (if reg = 3 then get w F.ci_sub else 0); b = I lo }
   else if op = op_pstat then Pstat { r = rd; p = port }
   else if op = op_pabort then Pabort { p = port }
-  else if op = op_inc then Inc { ch = rd; p = port; n = pn; al }
   else if op = op_time then Time { rd }
   else if op = op_sett then Sett { ra }
   else if op = op_addt then Addt { b = (if ib = 1 then I lo else R rb); base = rd land 1 }
@@ -608,9 +604,8 @@ let decode_a w : op =
 (* ---------------- Effects (registers read and written: the issue rule's facts, liveness) ---------------- *)
 
 let blocks = function
-  | Pop { nowait = false; _ } | Push _ | Out _ | At _ | In _ | Drv _ | Inc _ | Wait _ -> true
+  | Pop _ | Push _ | Out _ | At _ | In _ | Drv _ | Cin _ | Wait _ -> true
   | Pcfg { p; _ } -> not (is_cond_port p)
-  | Cin { cnt; _ } -> not cnt
   | _ -> false
 
 let jumps = function
@@ -632,10 +627,9 @@ let effects ?(crc_wide = fun (_ : int) -> false) (o : op) =
   | Nop -> none
   | Alu { f; rd; ra; b; _ } ->
       let rb = match b with R r -> [ r ] | I _ -> [] in
-      let carry = match f with ADDC | SUBC | CMPC | SEL | SET -> true | _ -> false in
-      let writes = match f with CMP | CMPC | TST -> [] | _ -> [ rd ] in
-      let reads = match f with MOV -> [ ra ] | INS -> [ rd; ra ] | EXT | BREV | PAR -> [ ra ] | SET -> [] | _ -> ra :: rb in
-      { r = reads; w = writes; rf = carry; wf = (match f with SEL | SET -> false | _ -> true) }
+      let writes = match f with CMP -> [] | _ -> [ rd ] in
+      let reads = match f with MOV | EXT | BREV | PAR -> [ ra ] | SET -> [] | _ -> ra :: rb in
+      { r = reads; w = writes; rf = f = SET; wf = f <> SET }
   | Ldi { rd; _ } -> { none with w = [ rd ] }
   | Crc { rd; rb; poly; wide; _ } ->
       let acc = if wide || crc_wide poly then [ rd; rd + 1 ] else [ rd ] in
@@ -645,7 +639,7 @@ let effects ?(crc_wide = fun (_ : int) -> false) (o : op) =
   | Ldx { rd; ra; _ } -> { none with r = [ ra ]; w = [ rd ] }
   | Stx { rd; ra; _ } -> { none with r = [ rd; ra ] }
   | Push { rd; _ } -> { none with r = [ rd ] }
-  | Pop { rd; nowait; _ } -> { none with w = [ rd ]; wf = nowait }
+  | Pop { rd; _ } -> { none with w = [ rd ] }
   (* an RX word (keep) reads its word too: with the port's hunt (mode hs)
      it is the pattern (version 4) *)
   | Out { r; n; f; _ } -> { none with r = ((if f.seg || f.tx || f.keep then [ r ] else []) @ match n with Nr x -> [ x ] | N _ -> []) }
@@ -656,7 +650,6 @@ let effects ?(crc_wide = fun (_ : int) -> false) (o : op) =
   | Pstat { r; _ } | Time { rd = r } | Rdp { rd = r; _ } | Evt { rd = r; _ } -> { none with w = [ r ] }
   | Sett { ra } -> { none with r = [ ra ] }
   | Addt { b = R rb; _ } -> { none with r = [ rb ] }
-  | Inc _ -> { none with wf = true }
   | Addt _ | At _ | Drv _ | Pabort _ | Jmp _ | Call _ | Ret | Done | Fail _ | On _ | Off _ -> none
   | B { cc; _ } -> { none with rf = cc <> Always }
   | Bi { ra; _ } -> { none with r = [ ra ] }
@@ -676,7 +669,7 @@ let issue_facts (op : op) : Chip_pkg.Issue_rule.Int.facts =
   match op with
   | Crc _ | Ld _ | Ldx _ -> { p with late = true }
   | Pop _ -> { port with late = true }
-  | Push _ | Out _ | At _ | In _ | Cin _ | Drv _ | Pcfg _ | Pstat _ | Pabort _ | Inc _ -> port
+  | Push _ | Out _ | At _ | In _ | Cin _ | Drv _ | Pcfg _ | Pstat _ | Pabort _ -> port
   | Rdp _ | Evt _ -> { p with port_user = true }
   | Sett _ | Addt _ | B _ | Bi _ | Dbnz _ | Jmp _ | Call _ | Ret | Done | Fail _ | On _ | Off _ -> ctl
   | Wait _ -> { ctl with port_user = true }
@@ -684,15 +677,15 @@ let issue_facts (op : op) : Chip_pkg.Issue_rule.Int.facts =
 
 (* An op that uses the data SRAM port in X (barrel.ml's mem_ld, mem_st
    and channel ops: [mem_req]); Issue_rule.Yield's runs count these *)
-let data_sram_op (op : op) = match op with Ld _ | St _ | Ldx _ | Stx _ | Push _ | Pop _ | Inc _ -> true | _ -> false
+let data_sram_op (op : op) = match op with Ld _ | St _ | Ldx _ | Stx _ | Push _ | Pop _ -> true | _ -> false
 
 (* ---------------- Printing ---------------- *)
 
 let alu_name f =
   match f with
-  | ADD -> "ADD" | ADDC -> "ADDC" | SUB -> "SUB" | SUBC -> "SUBC" | AND -> "AND" | OR -> "OR" | XOR -> "XOR" | ANDN -> "ANDN"
-  | SHL -> "SHL" | SHR -> "SHR" | SAR -> "SAR" | CMP -> "CMP" | CMPC -> "CMPC" | TST -> "TST" | MOV -> "MOV" | SEL -> "SEL"
-  | SET -> "SET" | EXT -> "EXT" | INS -> "INS" | BREV -> "BREV" | PAR -> "PAR"
+  | ADD -> "ADD" | SUB -> "SUB" | AND -> "AND" | OR -> "OR" | XOR -> "XOR" | ANDN -> "ANDN"
+  | SHL -> "SHL" | SHR -> "SHR" | CMP -> "CMP" | MOV -> "MOV"
+  | SET -> "SET" | EXT -> "EXT" | BREV -> "BREV" | PAR -> "PAR"
 
 let cc_name = function Always -> "" | Z -> "Z" | NZ -> "NZ" | C -> "C" | NC -> "NC" | N -> "N" | NP -> "NP" | P -> "P"
 let sb = function R r -> Printf.sprintf "r%d" r | I i -> Printf.sprintf "#%d" i
@@ -710,10 +703,10 @@ let show (o : op) =
   let p = Printf.sprintf in
   match o with
   | Nop -> "NOP"
-  | Alu { f = (CMP | CMPC | TST) as f; ra; b; _ } -> p "%s r%d, %s" (alu_name f) ra (sb b)
+  | Alu { f = CMP as f; ra; b; _ } -> p "%s r%d, %s" (alu_name f) ra (sb b)
   | Alu { f = (MOV | PAR) as f; rd; ra; _ } -> p "%s r%d, r%d" (alu_name f) rd ra
   | Alu { f = SET; rd; aux; _ } -> p "SET%s r%d" (cc_name (cc_of aux)) rd
-  | Alu { f = (EXT | INS) as f; rd; ra; aux; _ } -> p "%s r%d, r%d, %d, %d" (alu_name f) rd ra (aux land 15) ((aux lsr 4) + 1)
+  | Alu { f = EXT as f; rd; ra; aux; _ } -> p "%s r%d, r%d, %d, %d" (alu_name f) rd ra (aux land 15) ((aux lsr 4) + 1)
   | Alu { f = BREV; rd; ra; aux; _ } -> p "BREV r%d, r%d, %d" rd ra ((aux land 15) + 1)
   | Alu { f; rd; ra; b; aux } -> p "%s r%d, r%d, %s%s" (alu_name f) rd ra (sb b) (if aux <> 0 then p " [%d]" aux else "")
   | Ldi { rd; imm } -> p "LDI r%d, #%d" rd imm
@@ -723,8 +716,8 @@ let show (o : op) =
   | St { rd; off } -> p "ST r%d, [%d]" rd off
   | Ldx { rd; ra; off } -> p "LDX r%d, [r%d+%d]" rd ra off
   | Stx { rd; ra; off } -> p "STX r%d, [r%d+%d]" rd ra off
-  | Push { ch; rd; pair } -> p "PUSH%s ch%d, r%d" (if pair then "2" else "") ch rd
-  | Pop { rd; ch; pair; nowait } -> p "POP%s%s r%d, ch%d" (if pair then "2" else "") (if nowait then "?" else "") rd ch
+  | Push { ch; rd } -> p "PUSH ch%d, r%d" ch rd
+  | Pop { rd; ch } -> p "POP r%d, ch%d" rd ch
   | Out { p = pt; r; n; f; msb } -> p "OUT p%d, r%d, %s%s%s" pt r (sn n) (show_pf f) (if msb then " msb" else "")
   | At { p = pt } -> p "AT p%d" pt
   | In { r; p = pt; n; al } -> p "IN r%d, p%d, %s%s" r pt (sn n) (show_al al)
@@ -732,8 +725,7 @@ let show (o : op) =
   | Pcfg { p = pt; reg; sub; b } -> p "PCFG p%d, %s, %s" pt (match reg with 0 -> "mode" | 1 -> "a" | 2 -> "b" | _ -> p "x%d" sub) (sb b)
   | Pstat { r; p = pt } -> p "PSTAT r%d, p%d" r pt
   | Pabort { p = pt } -> p "PABORT p%d" pt
-  | Cin { r; k; cnt } -> p "CIN r%d, c%d%s" r k (if cnt then " cnt" else "")
-  | Inc { ch; p = pt; n; al } -> p "INC ch%d, p%d, %d%s" ch pt n (show_al al)
+  | Cin { r; k } -> p "CIN r%d, c%d" r k
   | Time { rd } -> p "TIME r%d" rd
   | Sett { ra } -> p "SETT r%d" ra
   | Addt { b; base } -> p "ADDT %s%s" (match base with 0 -> "T+" | _ -> "now+") (sb b)

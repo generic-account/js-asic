@@ -10,12 +10,8 @@ infra
 ISSUE
 ADD_r
 ADD_i
-ADDC_r
-ADDC_i
 SUB_r
 SUB_i
-SUBC_r
-SUBC_i
 AND_r
 AND_i
 OR_r
@@ -28,24 +24,14 @@ SHL_r
 SHL_i
 SHR_r
 SHR_i
-SAR_r
-SAR_i
 CMP_r
 CMP_i
-CMPC_r
-CMPC_i
-TST_r
-TST_i
 MOV_r
 MOV_i
-SEL_r
-SEL_i
 SET_r
 SET_i
 EXT_r
 EXT_i
-INS_r
-INS_i
 BREV_r
 BREV_i
 PAR_r
@@ -59,6 +45,7 @@ STX
 PUSH
 POP
 OUT
+OUTA
 AT
 DRV
 IN
@@ -70,7 +57,6 @@ PSTAT
 PSTAT_C
 PABORT
 PABORT_C
-INC
 TIME
 SETT
 ADDT
@@ -93,12 +79,8 @@ NOP
 UNDEF
 c_ADD_r cover
 c_ADD_i cover
-c_ADDC_r cover
-c_ADDC_i cover
 c_SUB_r cover
 c_SUB_i cover
-c_SUBC_r cover
-c_SUBC_i cover
 c_AND_r cover
 c_AND_i cover
 c_OR_r cover
@@ -111,24 +93,14 @@ c_SHL_r cover
 c_SHL_i cover
 c_SHR_r cover
 c_SHR_i cover
-c_SAR_r cover
-c_SAR_i cover
 c_CMP_r cover
 c_CMP_i cover
-c_CMPC_r cover
-c_CMPC_i cover
-c_TST_r cover
-c_TST_i cover
 c_MOV_r cover
 c_MOV_i cover
-c_SEL_r cover
-c_SEL_i cover
 c_SET_r cover
 c_SET_i cover
 c_EXT_r cover
 c_EXT_i cover
-c_INS_r cover
-c_INS_i cover
 c_BREV_r cover
 c_BREV_i cover
 c_PAR_r cover
@@ -142,6 +114,7 @@ c_STX cover
 c_PUSH cover
 c_POP cover
 c_OUT cover
+c_OUTA cover
 c_AT cover
 c_DRV cover
 c_IN cover
@@ -153,7 +126,6 @@ c_PSTAT cover
 c_PSTAT_C cover
 c_PABORT cover
 c_PABORT_C cover
-c_INC cover
 c_TIME cover
 c_SETT cover
 c_ADDT cover
@@ -189,12 +161,8 @@ smtbmc bitwuzla
 [script]
 c_ADD_r: read -define COVER -define NO_INFRA -define COVER_ADD_r
 c_ADD_i: read -define COVER -define NO_INFRA -define COVER_ADD_i
-c_ADDC_r: read -define COVER -define NO_INFRA -define COVER_ADDC_r
-c_ADDC_i: read -define COVER -define NO_INFRA -define COVER_ADDC_i
 c_SUB_r: read -define COVER -define NO_INFRA -define COVER_SUB_r
 c_SUB_i: read -define COVER -define NO_INFRA -define COVER_SUB_i
-c_SUBC_r: read -define COVER -define NO_INFRA -define COVER_SUBC_r
-c_SUBC_i: read -define COVER -define NO_INFRA -define COVER_SUBC_i
 c_AND_r: read -define COVER -define NO_INFRA -define COVER_AND_r
 c_AND_i: read -define COVER -define NO_INFRA -define COVER_AND_i
 c_OR_r: read -define COVER -define NO_INFRA -define COVER_OR_r
@@ -207,24 +175,14 @@ c_SHL_r: read -define COVER -define NO_INFRA -define COVER_SHL_r
 c_SHL_i: read -define COVER -define NO_INFRA -define COVER_SHL_i
 c_SHR_r: read -define COVER -define NO_INFRA -define COVER_SHR_r
 c_SHR_i: read -define COVER -define NO_INFRA -define COVER_SHR_i
-c_SAR_r: read -define COVER -define NO_INFRA -define COVER_SAR_r
-c_SAR_i: read -define COVER -define NO_INFRA -define COVER_SAR_i
 c_CMP_r: read -define COVER -define NO_INFRA -define COVER_CMP_r
 c_CMP_i: read -define COVER -define NO_INFRA -define COVER_CMP_i
-c_CMPC_r: read -define COVER -define NO_INFRA -define COVER_CMPC_r
-c_CMPC_i: read -define COVER -define NO_INFRA -define COVER_CMPC_i
-c_TST_r: read -define COVER -define NO_INFRA -define COVER_TST_r
-c_TST_i: read -define COVER -define NO_INFRA -define COVER_TST_i
 c_MOV_r: read -define COVER -define NO_INFRA -define COVER_MOV_r
 c_MOV_i: read -define COVER -define NO_INFRA -define COVER_MOV_i
-c_SEL_r: read -define COVER -define NO_INFRA -define COVER_SEL_r
-c_SEL_i: read -define COVER -define NO_INFRA -define COVER_SEL_i
 c_SET_r: read -define COVER -define NO_INFRA -define COVER_SET_r
 c_SET_i: read -define COVER -define NO_INFRA -define COVER_SET_i
 c_EXT_r: read -define COVER -define NO_INFRA -define COVER_EXT_r
 c_EXT_i: read -define COVER -define NO_INFRA -define COVER_EXT_i
-c_INS_r: read -define COVER -define NO_INFRA -define COVER_INS_r
-c_INS_i: read -define COVER -define NO_INFRA -define COVER_INS_i
 c_BREV_r: read -define COVER -define NO_INFRA -define COVER_BREV_r
 c_BREV_i: read -define COVER -define NO_INFRA -define COVER_BREV_i
 c_PAR_r: read -define COVER -define NO_INFRA -define COVER_PAR_r
@@ -238,6 +196,7 @@ c_STX: read -define COVER -define NO_INFRA -define COVER_STX
 c_PUSH: read -define COVER -define NO_INFRA -define COVER_PUSH
 c_POP: read -define COVER -define NO_INFRA -define COVER_POP
 c_OUT: read -define COVER -define NO_INFRA -define COVER_OUT
+c_OUTA: read -define COVER -define NO_INFRA -define COVER_OUTA
 c_AT: read -define COVER -define NO_INFRA -define COVER_AT
 c_DRV: read -define COVER -define NO_INFRA -define COVER_DRV
 c_IN: read -define COVER -define NO_INFRA -define COVER_IN
@@ -249,7 +208,6 @@ c_PSTAT: read -define COVER -define NO_INFRA -define COVER_PSTAT
 c_PSTAT_C: read -define COVER -define NO_INFRA -define COVER_PSTAT_C
 c_PABORT: read -define COVER -define NO_INFRA -define COVER_PABORT
 c_PABORT_C: read -define COVER -define NO_INFRA -define COVER_PABORT_C
-c_INC: read -define COVER -define NO_INFRA -define COVER_INC
 c_TIME: read -define COVER -define NO_INFRA -define COVER_TIME
 c_SETT: read -define COVER -define NO_INFRA -define COVER_SETT
 c_ADDT: read -define COVER -define NO_INFRA -define COVER_ADDT
@@ -273,12 +231,8 @@ c_UNDEF: read -define COVER -define NO_INFRA -define COVER_UNDEF
 c_ISSUE: read -define COVER -define NO_INFRA -define COVER_ISSUE
 ADD_r: read -define CHECK_ADD_r
 ADD_i: read -define CHECK_ADD_i
-ADDC_r: read -define CHECK_ADDC_r
-ADDC_i: read -define CHECK_ADDC_i
 SUB_r: read -define CHECK_SUB_r
 SUB_i: read -define CHECK_SUB_i
-SUBC_r: read -define CHECK_SUBC_r
-SUBC_i: read -define CHECK_SUBC_i
 AND_r: read -define CHECK_AND_r
 AND_i: read -define CHECK_AND_i
 OR_r: read -define CHECK_OR_r
@@ -291,24 +245,14 @@ SHL_r: read -define CHECK_SHL_r
 SHL_i: read -define CHECK_SHL_i
 SHR_r: read -define CHECK_SHR_r
 SHR_i: read -define CHECK_SHR_i
-SAR_r: read -define CHECK_SAR_r
-SAR_i: read -define CHECK_SAR_i
 CMP_r: read -define CHECK_CMP_r
 CMP_i: read -define CHECK_CMP_i
-CMPC_r: read -define CHECK_CMPC_r
-CMPC_i: read -define CHECK_CMPC_i
-TST_r: read -define CHECK_TST_r
-TST_i: read -define CHECK_TST_i
 MOV_r: read -define CHECK_MOV_r
 MOV_i: read -define CHECK_MOV_i
-SEL_r: read -define CHECK_SEL_r
-SEL_i: read -define CHECK_SEL_i
 SET_r: read -define CHECK_SET_r
 SET_i: read -define CHECK_SET_i
 EXT_r: read -define CHECK_EXT_r
 EXT_i: read -define CHECK_EXT_i
-INS_r: read -define CHECK_INS_r
-INS_i: read -define CHECK_INS_i
 BREV_r: read -define CHECK_BREV_r
 BREV_i: read -define CHECK_BREV_i
 PAR_r: read -define CHECK_PAR_r
@@ -322,6 +266,7 @@ STX: read -define CHECK_STX
 PUSH: read -define CHECK_PUSH
 POP: read -define CHECK_POP
 OUT: read -define CHECK_OUT
+OUTA: read -define CHECK_OUTA
 AT: read -define CHECK_AT
 DRV: read -define CHECK_DRV
 IN: read -define CHECK_IN
@@ -333,7 +278,6 @@ PSTAT: read -define CHECK_PSTAT
 PSTAT_C: read -define CHECK_PSTAT_C
 PABORT: read -define CHECK_PABORT
 PABORT_C: read -define CHECK_PABORT_C
-INC: read -define CHECK_INC
 TIME: read -define CHECK_TIME
 SETT: read -define CHECK_SETT
 ADDT: read -define CHECK_ADDT

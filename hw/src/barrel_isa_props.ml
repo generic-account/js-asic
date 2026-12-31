@@ -78,7 +78,6 @@ let classes : (string * (Signal.t -> Signal.t)) list =
     ; "PSTAT_C", (fun w -> is B.op_pstat w &: cond w)
     ; "PABORT", (fun w -> is B.op_pabort w &: ~:(cond w))
     ; "PABORT_C", (fun w -> is B.op_pabort w &: cond w)
-    ; "INC", is B.op_inc
     ; "TIME", is B.op_time
     ; "SETT", is B.op_sett
     ; "ADDT", is B.op_addt
@@ -231,7 +230,7 @@ let create (i : _ I.t) : _ O.t =
     &: (o.ch_pop ==: x.ch_pop)
     &: implies (x.ch_push |: x.ch_pop) (o.ch_sel ==: x.ch_sel))
     &: n "x_c" ((o.c_rd ==: x.c_rd)
-    &: implies x.c_rd ((o.c_rsel ==: x.c_rsel) &: (o.c_rcnt ==: x.c_rcnt)))
+    &: implies x.c_rd (o.c_rsel ==: x.c_rsel))
   in
   ignore (n "mine_x" mine_x, n "word_x" word_x, n "spec_blocked" x.blocked, n "pcx" pr.pr_pcx, n "g_next" g_next_eff, n "firex" firex);
   (* ---- X+1 (W) *)

@@ -11,8 +11,7 @@
    timing. So each thread owns its data region (pages 4t..4t+3), a TX port
    and an RX port whose pin the bench holds constant (an RX word reads n
    equal bits), and channels are either pipes (one producer thread, one
-   consumer thread, blocking ops only) or host-prefilled (one consumer:
-   POP nowait is then deterministic). Timing-dependent results
+   consumer thread, blocking ops only) or host-prefilled (one consumer). Timing-dependent results
    (TIME, PSTAT, RDP of a TX pin, IN raw) only go to r7, which no op
    reads; the reference marks r7 unknown after them. P is unknown until an
    op defines it. WAIT on T only as a delay (src1 never) after ADDT now.
@@ -172,9 +171,8 @@ let step w th =
               let bv = match b with R r -> rv r | I i -> i land m16 in
               let p_in = match f with SET -> (match B.cc_of (aux land 7) with P | NP -> true | _ -> false) | _ -> false in
               Bc.alu s f rd ra bv aux;
-              (* CMP CMPC TST write no register *)
-              (* INS reads rd: an unknown r7 stays unknown *)
-              if rd = 7 && not (List.mem f [ B.CMP; CMPC; TST ]) then th.r7_known <- (not (p_in && not th.p_known)) && (f <> INS || th.r7_known);
+              (* CMP writes no register *)
+              if rd = 7 && f <> B.CMP then th.r7_known <- not (p_in && not th.p_known);
               if f = PAR then ();
               go ()
           | Ldi { rd; imm } -> setr rd imm ~known:true; go ()
@@ -185,13 +183,11 @@ let step w th =
           | Stx { rd; ra; off } -> w.mem.((rv ra + off) land 1023) <- rv rd; go ()
           | Push { ch; rd; _ } ->
               if Queue.length w.q.(ch) < w.csize.(ch) then (Queue.push (rv rd) w.q.(ch); go ()) else false
-          | Pop { rd; ch; nowait; _ } ->
-              if Queue.is_empty w.q.(ch) then
-                if nowait then (setr rd 0 ~known:true; s.p <- true; th.p_known <- true; go ()) else false
+          | Pop { rd; ch } ->
+              if Queue.is_empty w.q.(ch) then false
               else (
                 setr rd (Queue.pop w.q.(ch)) ~known:true;
-                (* P: nowait only (bisa.ml section 3; Barrel_check clears it on every POP) *)
-                if nowait then (s.p <- false; th.p_known <- true);
+                (* P: not written by POP (Barrel_check clears it on every POP) *)
                 go ())
           | Out { p; r; n; f; msb } ->
               let k = Bc.count s n in
@@ -232,14 +228,6 @@ let step w th =
               Queue.clear w.res.(p);
               go ()
           | Cin _ -> raise (Unknown_behaviour "cin")
-          | Inc { ch; p; n; al } ->
-              if Queue.is_empty w.res.(p) || Queue.length w.q.(ch) >= w.csize.(ch) then false
-              else (
-                let v = Queue.pop w.res.(p) in
-                Queue.push (Bc.align al n v) w.q.(ch);
-                s.p <- false;
-                th.p_known <- false;
-                go ())
           | Time { rd } -> setr rd 0 ~known:false; go ()
           | Sett _ -> th.tfresh <- false; go ()
           | Addt { base; _ } -> if base = 1 then th.tfresh <- true; go ()
@@ -535,7 +523,7 @@ let dont_care w =
       done;
       !m
 
-let alu_uses_aux (f : B.alu) = match f with SEL | SET | EXT | INS | BREV -> true | _ -> false
+let alu_uses_aux (f : B.alu) = match f with SET | EXT | BREV -> true | _ -> false
 
 (* noise: random don't-care bits; for ALU ops that ignore aux, aux too *)
 let noisy rng o =
@@ -567,9 +555,8 @@ let gen_alu g ~loop =
   let rd = dst g ~loop and ra = reg g in
   let aux =
     match f with
-    | SEL -> Random.State.int rng 2
     | SET -> Random.State.int rng 8
-    | EXT | INS -> let pos = Random.State.int rng 16 and len = rint rng 1 16 in pos lor ((len - 1) lsl 4)
+    | EXT -> let pos = Random.State.int rng 16 and len = rint rng 1 16 in pos lor ((len - 1) lsl 4)
     | BREV -> Random.State.int rng 16
     | _ -> 0
   in
@@ -642,14 +629,10 @@ let rec simple g ~loop =
       | pr, co ->
           if pr <> [] && (co = [] || chance rng 0.5) then
             let ch = pick rng pr in
-            if chance rng 0.25 then
-              let n = rint rng 1 16 in
-              [ op g (B.Out { p = rx; r = reg g; n = N n; f = pf ~keep:true (); msb = false }); op g (B.Inc { ch; p = rx; n; al = pick rng [ B.Lsb; Msb ] }) ]
-            else [ op g (B.Push { ch; rd = reg g; pair = chance rng 0.2 }) ]
+            [ op g (B.Push { ch; rd = reg g }) ]
           else
             let ch = pick rng co in
-            let nowait = List.mem ch g.pre && chance rng 0.5 in
-            [ op g (B.Pop { rd = dst g ~loop; ch; pair = chance rng 0.2; nowait }) ])
+            [ op g (B.Pop { rd = dst g ~loop; ch }) ])
   | _ -> [ op g (B.Sett { ra = reg g }); op g (B.Addt { b = (if chance rng 0.5 then I (imm g) else R (reg g)); base = 0 }) ]
 
 (* gen unit i is units[i + 1] (units[0] is the prologue), after label
@@ -874,28 +857,13 @@ let cases () =
               o (B.Ldi { rd = 6; imm = 1 }); o (B.Ldi { rd = 5; imm = 2 }); Lbl (l "y") ];
           one_thread ~slots "taken B over an ALU op"
             [ o (B.Ldi { rd = 6; imm = 0 }); j (fun lk -> B.B { cc = Always; target = lk (l "x") }); o (B.Ldi { rd = 6; imm = 9 }); Lbl (l "x"); o (B.Ldi { rd = 5; imm = 2 }) ];
-          (let chans = Array.init 8 (fun c -> if c = 0 then { kind = Pipe (0, 0); size = 8 } else { kind = Off; size = 0 }) in
-           let rx = rx_port 0 in
-           let cfg = [ o (B.Pcfg { p = rx; reg = 0; sub = 0; b = I 0 }); o (B.Pcfg { p = rx; reg = 1; sub = 0; b = I 2 }); o (B.Pcfg { p = rx; reg = 2; sub = 0; b = I 2 }) ] in
-           let inc n al = [ o (B.Out { p = rx; r = 0; n = N n; f = pf ~keep:true (); msb = false }); o (B.Inc { ch = 0; p = rx; n; al }) ] in
-           one_thread ~chans ~slots "INC lsb/msb n=4,5,16 from a high pin" (cfg @ inc 4 Lsb @ inc 5 Lsb @ inc 16 Lsb @ inc 4 Msb @ inc 5 Msb));
           (let rx = rx_port 0 in
            let cfg = [ o (B.Pcfg { p = rx; reg = 0; sub = 0; b = I 0 }); o (B.Pcfg { p = rx; reg = 1; sub = 0; b = I 2 }); o (B.Pcfg { p = rx; reg = 2; sub = 0; b = I 2 }) ] in
            let in_ r n al = [ o (B.Out { p = rx; r = 0; n = N n; f = pf ~keep:true (); msb = false }); o (B.In { r; p = rx; n = N n; al }) ] in
            one_thread ~slots "IN lsb/msb n=4,5,16 from a high pin" (cfg @ in_ 1 4 Lsb @ in_ 2 5 Lsb @ in_ 3 16 Lsb @ in_ 4 4 Msb @ in_ 5 5 Msb));
-          one_thread ~slots "ADDC / SUBC chain Z (Z stays 0 after a zero result)"
-            [ o (B.Ldi { rd = 0; imm = 1 }); o (B.Ldi { rd = 1; imm = 0 }); o (B.Alu { f = CMP; rd = 0; ra = 0; b = R 1; aux = 0 }) (* Z 0 C 0 *);
-              o (B.Alu { f = ADDC; rd = 2; ra = 1; b = R 1; aux = 0 }) (* 0: Z stays 0 *); o (B.Alu { f = SET; rd = 3; ra = 0; b = R 0; aux = 1 });
-              o (B.Alu { f = CMP; rd = 0; ra = 0; b = R 1; aux = 0 }); o (B.Alu { f = SUBC; rd = 4; ra = 1; b = R 1; aux = 0 }); o (B.Alu { f = SET; rd = 5; ra = 0; b = R 0; aux = 1 }) ];
-          (let rx = rx_port 0 in
-           let chans = Array.init 8 (fun c -> if c = 0 then { kind = Pipe (0, 0); size = 8 } else { kind = Off; size = 0 }) in
-           one_thread ~chans ~slots "INC with aux nr set (I2, fixed upstream)"
-             [ o (B.Pcfg { p = rx; reg = 1; sub = 0; b = I 2 }); o (B.Pcfg { p = rx; reg = 2; sub = 0; b = I 2 }); o (B.Ldi { rd = 6; imm = 0xF });
-               o (B.Out { p = rx; r = 0; n = N 5; f = pf ~keep:true (); msb = false });
-               Noisy ((1 lsl B.F.a_nr) lor (6 lsl 4), B.Inc { ch = 0; p = rx; n = 5; al = Lsb }) ]);
           one_thread ~slots "blocked: WAIT never, never" [ o (B.Ldi { rd = 1; imm = 1 }); o (B.Wait { src0 = B.src_none; src1 = B.src_none; target = 0 }) ];
           (let chans = Array.init 8 (fun c -> if c = 1 then { kind = Pipe (0, 0); size = 4 } else { kind = Off; size = 0 }) in
-           one_thread ~chans ~slots "blocked: POP of an empty channel" [ o (B.Ldi { rd = 1; imm = 1 }); o (B.Pop { rd = 2; ch = 1; pair = false; nowait = false }) ]);
+           one_thread ~chans ~slots "blocked: POP of an empty channel" [ o (B.Ldi { rd = 1; imm = 1 }); o (B.Pop { rd = 2; ch = 1 }) ]);
           one_thread ~slots "blocked: IN with no word" [ o (B.Ldi { rd = 1; imm = 1 }); o (B.In { r = 2; p = rx_port 0; n = N 4; al = Lsb }) ];
           one_thread ~slots "JMP over a ST"
             [ o (B.Ldi { rd = 6; imm = 7 }); j (fun lk -> B.Jmp { target = lk (l "x") }); o (B.St { rd = 6; off = 3 }); Lbl (l "x"); o (B.Ldi { rd = 5; imm = 2 }) ];
@@ -908,7 +876,7 @@ let cases () =
            o (B.Pcfg { p = 5; reg = 0; sub = 0; b = I 0 }); o (B.Pcfg { p = 5; reg = 1; sub = 0; b = I 4 }); o (B.Pcfg { p = 5; reg = 2; sub = 0; b = I 5 });
            o (B.Alu { f = AND; rd = 0; ra = 0; b = I 31; aux = 0 }); o (B.Alu { f = OR; rd = 0; ra = 0; b = I 320; aux = 0 }); o (B.Stx { rd = 5; ra = 0; off = 1 });
            j (fun lk -> B.Jmp { target = lk (l "x") }); j (fun lk -> B.On { entry = 2; src = B.src_always; target = lk (l "y") }); Lbl (l "x");
-           o (B.Pop { rd = 6; ch = 4; pair = true; nowait = true }); o (B.Pcfg { p = 5; reg = 3; sub = 127; b = R 6 }); Lbl (l "y") ]) ]
+           o (B.Pop { rd = 6; ch = 4 }); o (B.Pcfg { p = 5; reg = 3; sub = 127; b = R 6 }); Lbl (l "y") ]) ]
 
 let run_cases () =
   let bad = ref 0 in

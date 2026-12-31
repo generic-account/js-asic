@@ -909,11 +909,11 @@ let rec stmt e (s : stmt) =
       (* On replaces the armed set: the entries it does not name are disarmed *)
       if e.max_on > n then emit e (B.Off { mask = ((1 lsl e.max_on) - 1) land lnot ((1 lsl n) - 1) });
       List.iteri (fun i (ev, l) -> jump e (fun t -> B.On { entry = i; src = src e ev; target = t }) l) hs
-  | Push (ch, x) -> let r = opnd e 0 x in emit e (B.Push { ch = chan e ch; rd = r; pair = false })
+  | Push (ch, x) -> let r = opnd e 0 x in emit e (B.Push { ch = chan e ch; rd = r })
   | Pop (ch, r) -> (
       match home e r with
-      | `R d -> emit e ~m:Mwait_ext (B.Pop { rd = d; ch = chan e ch; pair = false; nowait = false }); narrow e r d ()
-      | `M off -> emit e ~m:Mwait_ext (B.Pop { rd = 0; ch = chan e ch; pair = false; nowait = false }); narrow e r 0 (); emit e (B.St { rd = 0; off }))
+      | `R d -> emit e ~m:Mwait_ext (B.Pop { rd = d; ch = chan e ch }); narrow e r d ()
+      | `M off -> emit e ~m:Mwait_ext (B.Pop { rd = 0; ch = chan e ch }); narrow e r 0 (); emit e (B.St { rd = 0; off }))
   | Stamp r -> (
       match home e r with
       | `R d -> emit e (B.Time { rd = d }); narrow e r d ()

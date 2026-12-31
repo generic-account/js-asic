@@ -319,13 +319,13 @@ let rec stmt e (s : stmt) =
   | Wait (evs, dl) -> wait e evs dl
   | On [] -> emit e (B.Off { mask = 0xF })
   | On hs -> List.iteri (fun i (ev, l) -> jump e (fun t -> B.On { entry = i; src = src e ev; target = t }) l) hs
-  | Push (ch, x) -> let r = opnd e 0 x in emit e (B.Push { ch = ch.c_id; rd = r; pair = false })
+  | Push (ch, x) -> let r = opnd e 0 x in emit e (B.Push { ch = ch.c_id; rd = r })
   | Pop (ch, r) -> (
       match home e r with
-      | `R d -> emit e ~m:Mwait_ext (B.Pop { rd = d; ch = ch.c_id; pair = false; nowait = false })
-      | `M off -> emit e ~m:Mwait_ext (B.Pop { rd = 0; ch = ch.c_id; pair = false; nowait = false }); emit e (B.St { rd = 0; off }))
+      | `R d -> emit e ~m:Mwait_ext (B.Pop { rd = d; ch = ch.c_id })
+      | `M off -> emit e ~m:Mwait_ext (B.Pop { rd = 0; ch = ch.c_id }); emit e (B.St { rd = 0; off }))
   | Stamp (r, what) -> (
-      let o d = match what with `Rise c -> emit e ~m:Mwait_ext (B.Cin { r = d; k = c.k; cnt = false }) | `Now -> emit e (B.Time { rd = d }) in
+      let o d = match what with `Rise c -> emit e ~m:Mwait_ext (B.Cin { r = d; k = c.k }) | `Now -> emit e (B.Time { rd = d }) in
       match home e r with
       | `R d -> o d
       | `M off -> o 0; emit e (B.St { rd = 0; off }))

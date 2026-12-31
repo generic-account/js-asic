@@ -5,27 +5,26 @@
 
    Register ports (D): the pair port reads Ctl.pa (A = pa's register, the
    pair for CRC), the word port Ctl.rb (B).
-     ALU R/I    A = ra, B = rb (I: b = imm16)       INS: B = rd (the old value)
+     ALU R/I    A = ra, B = rb (I: b = imm16)
      CRC        A = rd's pair, B = rb               LD/ST/LDX/STX: A = ra, B = rd
      PUSH       B = rd                              B format (BEQI.., DBNZ): A = ra (25:23)
    DBNZ: the adder's a + ffff (Ctl.dbnz forces b), written to ra; taken iff
    ra <> 1 (the result is not 0), compared on a.
      P format   A = r (25:23), B = rs (6:4)
-   ALU datapath (barrel.ml X): one adder (ADD ADDC SUB SUBC CMP CMPC, DBNZ),
-   the logic ops, one left shifter (SHL, INS), one right shifter with an
-   input select (a, reverse a, the port's q, reverse q) and a mask (SHR SAR
-   EXT BREV, and IN's alignment), MOV, SEL, a one-bit result (SET, EVT,
-   RDP) and PAR. Shift amounts and mask lengths come from [sh_k] / [sh_len]
+   ALU datapath (barrel.ml X): one adder (ADD SUB CMP, DBNZ), the logic
+   ops, one left shifter (SHL), one right shifter with an input select (a,
+   reverse a, the port's q, reverse q) and a mask (SHR EXT BREV, and IN's
+   alignment), MOV, a one-bit result (SET, EVT, RDP) and PAR. Shift amounts and mask lengths come from [sh_k] / [sh_len]
    (constants of the word), from b's low 4 bits, or from rs - 1 (nr).
 
    Pseudo-ports 24-31 (the condition unit, Bisa section 1): the P-format
    ops decode as for a port (Ctl.port >= 24); barrel.ml's X and W stages
    send them to the cond unit instead of a tport. Ctl.p_aux is the cond
-   aux (P format: aux 3:0; PCFGI: {sub 17:16, reg 25:24}); CIN is IN raw,
-   its counter read the pf keep bit (Ctl.p_flags bit 1).
+   aux (P format: aux 3:0; PCFGI: {sub 17:16, reg 25:24}); CIN is IN raw.
 
-   An undefined opcode (Bisa.defined_opcode: 31, 45 (SFLG's, freed), 47,
-   61-63; opcode 0 only as the all-zero NOP) decodes as FAIL
+   An undefined opcode (Bisa.defined_opcode: the ALU gaps 2, 4, 11, 13,
+   14, 16, 19 and 39 (Bisa 9's removed ops), 30, 31, 45, 47, 61-63; opcode
+   0 only as the all-zero NOP) decodes as FAIL
    #Bisa.fail_undef: the thread stops with failed set and FAIL code 255
    (host status, barrel.ml). *)
 open! Base
@@ -50,7 +49,6 @@ module Op = struct
   let pstat = Bisa.op_pstat
   let pabort = Bisa.op_pabort
   let drv = Bisa.op_drv
-  let inc = Bisa.op_inc
   let time = Bisa.op_time
   let sett = Bisa.op_sett
   let addt = Bisa.op_addt
@@ -78,13 +76,12 @@ module Alu = struct
   let or_ = 2
   let xor = 3
   let andn = 4
-  let left = 5 (* SHL; INS (with Ctl.ins) *)
-  let right = 6 (* SHR SAR EXT BREV IN: the right shifter, masked *)
+  let left = 5 (* SHL *)
+  let right = 6 (* SHR EXT BREV IN: the right shifter, masked *)
   let mova = 7 (* MOV: a *)
   let movb = 8 (* LDI: b (imm16) *)
-  let sel = 9
-  let bit = 10 (* SET / EVT / RDP: Ctl.bsrc, zero-extended *)
-  let par = 11
+  let bit = 9 (* SET / EVT / RDP: Ctl.bsrc, zero-extended *)
+  let par = 10
 end
 
 (* the right shifter's input (Ctl.r_in) *)
@@ -120,10 +117,9 @@ module Wsrc = struct
   let res = 0
   let mem = 1
   let crc = 2
-  let zero = 3 (* POP nowait on an empty channel (set in X) *)
 end
 
-(* Ctl.p_op; Ctl.fused makes IN an INC *)
+(* Ctl.p_op *)
 module Pop = struct
   let none = 0
   let out = 1
@@ -138,14 +134,8 @@ end
 (* Ctl.ch_op *)
 module Chop = struct
   let none = 0
-  let push = 1 (* PUSH, INC *)
+  let push = 1
   let pop = 2
-end
-
-(* Ctl.fl_src: where the written flags come from *)
-module Flsrc = struct
-  let alu = 0 (* Z N from the result, C from the adder / shifters; P from the port's event *)
-  let pop = 3 (* POP nowait: P = empty *)
 end
 
 (* Ctl.cmpi *)
@@ -161,7 +151,6 @@ module Src = struct
   let tx_ready p = Bisa.src_port p 0
   let rx_valid p = Bisa.src_port p 1
   let event p = Bisa.src_port p 2
-  let pin_low p = Bisa.src_pin_low p
   let level k = Bisa.src_level k
   let fired k = Bisa.src_fired k
   let has_data c = Bisa.src_chan c 0
@@ -181,23 +170,17 @@ module Ctl = struct
     ; use_imm : 'a (* b = imm instead of the B read *)
     ; imm : 'a [@bits 16] (* imm16, or aux *)
     ; alu : 'a [@bits 4]
-    ; sub : 'a (* invert b, carry in 1 (or ~C); C out = borrow *)
-    ; carry : 'a (* carry in from C *)
-    ; ins : 'a (* left: merge into B (INS) *)
-    ; sar : 'a (* right: sign fill *)
+    ; sub : 'a (* invert b, carry in 1; C out = borrow *)
     ; r_in : 'a [@bits 2] (* Rin *)
     ; k_src : 'a [@bits 2] (* Ksrc *)
     ; sh_k : 'a [@bits 4]
     ; len_nr : 'a (* mask length - 1 = rs - 1, else sh_len *)
     ; sh_len : 'a [@bits 4] (* mask length - 1 *)
-    ; sel_c : 'a (* SEL on C, else Z *)
     ; bsrc : 'a [@bits 2]
     ; wr : 'a (* write rd *)
     ; wsrc : 'a [@bits 2]
     ; res : 'a [@bits 2]
-    ; fl_we : 'a [@bits 4] (* Z C N P *)
-    ; fl_src : 'a [@bits 2]
-    ; z_chain : 'a (* Z = old Z & result zero (ADDC SUBC CMPC) *)
+    ; fl_we : 'a [@bits 4] (* Z C N P: Z N from the result, C from the adder / shifters, P from the port's event *)
     ; crc : 'a
     ; crc_wide : 'a (* rd:rd+1, else rd alone *)
     ; br : 'a
@@ -213,9 +196,7 @@ module Ctl = struct
     ; mem_x : 'a (* address ra + imm, else page + imm *)
     ; ch_op : 'a [@bits 2]
     ; ch : 'a [@bits 3]
-    ; nowait : 'a (* POP: no block when empty *)
     ; p_op : 'a [@bits 3]
-    ; fused : 'a (* INC (p_op in, ch_op push) *)
     ; port : 'a [@bits 5]
     ; p_n : 'a [@bits 4] (* n - 1; PCFG: the register (f[1:0]) *)
     ; p_nr : 'a (* n from rs *)
@@ -245,7 +226,7 @@ let decode (w : Signal.t) : Signal.t Ctl.t =
   let is k = op ==:. k in
   let any l = List.fold l ~init:gnd ~f:(fun acc k -> acc |: is k) in
   let alu l = any (List.map l ~f:Op.alu) in
-  let is_alu = (op >=:. 1) &: (op <=:. Bisa.op_alu_last) in
+  let is_alu = alu Bisa.alu_ops in
   (* an undefined opcode: FAIL #Bisa.fail_undef *)
   let undef =
     let defined = List.fold (List.init 64 ~f:Fn.id) ~init:gnd ~f:(fun acc k -> if Bisa.defined_opcode k then acc |: is k else acc) in
@@ -263,12 +244,11 @@ let decode (w : Signal.t) : Signal.t Ctl.t =
   (* OUT and OUTA (alt); AT is OUT's aux bit 0 only *)
   let at_op = is Op.out &: abit Bisa.F.a_at in
   let out_item = (is Op.out &: ~:(abit Bisa.F.a_at)) |: is Op.outa in
-  let p_fmt = any [ Op.out; Op.outa; Op.in_; Op.pcfg; Op.pstat; Op.pabort; Op.drv; Op.inc; Op.rdp ] in
-  let is_in = any [ Op.in_; Op.inc ] in
-  let is_ins = is (Op.alu Bisa.INS) in
+  let p_fmt = any [ Op.out; Op.outa; Op.in_; Op.pcfg; Op.pstat; Op.pabort; Op.drv; Op.rdp ] in
+  let is_in = is Op.in_ in
   let pa = mux2 (is Op.crc |: b_fmt |: p_fmt) rd ra in
   let rb_read =
-    mux2 (any [ Op.st; Op.stx; Op.push ] |: is_ins) rd (mux2 p_fmt rs rb)
+    mux2 (any [ Op.st; Op.stx; Op.push ]) rd (mux2 p_fmt rs rb)
   in
   let dbnz = is Op.dbnz in
   let pcfgi = is Op.pcfgi in
@@ -280,31 +260,29 @@ let decode (w : Signal.t) : Signal.t Ctl.t =
   let alu_sel =
     table
       ~default:(c4 Alu.add)
-      [ alu Bisa.[ AND; TST ], c4 Alu.and_
+      [ alu Bisa.[ AND ], c4 Alu.and_
       ; alu Bisa.[ OR ], c4 Alu.or_
       ; alu Bisa.[ XOR ], c4 Alu.xor
       ; alu Bisa.[ ANDN ], c4 Alu.andn
-      ; alu Bisa.[ SHL; INS ], c4 Alu.left
-      ; alu Bisa.[ SHR; SAR; EXT; BREV ] |: is_in, c4 Alu.right
+      ; alu Bisa.[ SHL ], c4 Alu.left
+      ; alu Bisa.[ SHR; EXT; BREV ] |: is_in, c4 Alu.right
       ; alu Bisa.[ MOV ], c4 Alu.mova
       ; is Op.ldi, c4 Alu.movb
-      ; alu Bisa.[ SEL ], c4 Alu.sel
       ; alu Bisa.[ SET ] |: any [ Op.evt; Op.rdp ], c4 Alu.bit
       ; alu Bisa.[ PAR ], c4 Alu.par
       ]
   in
-  let arith = alu Bisa.[ ADD; ADDC; SUB; SUBC; CMP; CMPC ] in
-  let sub = alu Bisa.[ SUB; SUBC; CMP; CMPC ] in
-  let carry = alu Bisa.[ ADDC; SUBC; CMPC ] in
-  let shift = alu Bisa.[ SHL; SHR; SAR ] in
+  let arith = alu Bisa.[ ADD; SUB; CMP ] in
+  let sub = alu Bisa.[ SUB; CMP ] in
+  let shift = alu Bisa.[ SHL; SHR ] in
   (* IN's alignment: lsb q >> (16 - n), msb reverse q masked to n, raw q *)
   (* CIN (IN on a pseudo-port 24..31): r := the entry's word as it is;
      decode_a reads no n, aux or rs for it (the encoder writes n 15, raw) *)
   let cin = is Op.in_ &: (select (f Bisa.F.port) 4 3 ==:. 3) in
   let in_raw = abit Bisa.F.a_raw |: cin
   and in_msb = abit Bisa.F.a_msb &: ~:(abit Bisa.F.a_raw) &: ~:cin
-  (* nr (n from rs) is OUT's and IN's only (Bisa.decode_a): INC and CIN
-     ignore aux bit 1 *)
+  (* nr (n from rs) is OUT's and IN's only (Bisa.decode_a): CIN ignores
+     aux bit 1 *)
   and nr = abit Bisa.F.a_nr &: any [ Op.out; Op.outa; Op.in_ ] &: ~:cin in
   let pn = f Bisa.F.n in
   let r_in =
@@ -316,14 +294,14 @@ let decode (w : Signal.t) : Signal.t Ctl.t =
   in
   let sh_k =
     table
-      ~default:(select imm 3 0) (* EXT / INS pos *)
+      ~default:(select imm 3 0) (* EXT pos *)
       [ is (Op.alu Bisa.BREV), ~:(select imm 3 0); is_in, mux2 in_lsb ~:pn (zero 4) ]
   in
   let len_nr = is_in &: nr &: ~:in_raw in
   let sh_len =
-    table ~default:(ones 4) [ alu Bisa.[ EXT; INS ], select imm 7 4; is_in &: ~:in_raw, pn ]
+    table ~default:(ones 4) [ alu Bisa.[ EXT ], select imm 7 4; is_in &: ~:in_raw, pn ]
   in
-  let writes_alu = is_alu &: ~:(alu Bisa.[ CMP; CMPC; TST ]) in
+  let writes_alu = is_alu &: ~:(alu Bisa.[ CMP ]) in
   let wr =
     writes_alu
     |: dbnz
@@ -334,17 +312,15 @@ let decode (w : Signal.t) : Signal.t Ctl.t =
   in
   let res = mux2 (is Op.time) (c2 Res.time) (mux2 (is Op.pstat) (c2 Res.status) (c2 Res.alu)) in
   (* flags: bit 0 Z, 1 C, 2 N, 3 P *)
-  let zn = is_alu &: ~:(alu Bisa.[ SEL; SET ]) in
-  let pop_nw = is Op.pop &: bit imm Bisa.F.m_nowait in
+  let zn = is_alu &: ~:(alu Bisa.[ SET ]) in
   let fl_we =
     concat_lsb
       [ zn
       ; arith |: shift
       ; zn &: ~:(alu Bisa.[ PAR ])
-      ; is_in |: pop_nw
+      ; is_in
       ]
   in
-  let fl_src = mux2 (is Op.pop) (c2 Flsrc.pop) (c2 Flsrc.alu) in
   let p_op =
     let c k = of_int ~width:3 k in
     let at = at_op in
@@ -359,11 +335,10 @@ let decode (w : Signal.t) : Signal.t Ctl.t =
       ; is Op.drv, c Pop.drive
       ]
   in
-  let fused = is Op.inc in
   let ch_op =
     table
       ~default:(c2 Chop.none)
-      [ any [ Op.push; Op.inc ], c2 Chop.push; is Op.pop, c2 Chop.pop ]
+      [ is Op.push, c2 Chop.push; is Op.pop, c2 Chop.pop ]
   in
   let cmpi =
     table
@@ -374,7 +349,7 @@ let decode (w : Signal.t) : Signal.t Ctl.t =
   (* the registers the op really reads (Bisa.effects; barrel.ml's Hz
      takes its RAW hazards from these): the A word (pa), the B word (rb).
      Not reads: SET, LDI, PCFGI (its reg field overlaps rd / pa), AT, DRV,
-     INC (rd holds the channel), an OUT that neither drives, keeps
+     an OUT that neither drives, keeps
      nor sends a segment (its word is not used; an RX word's is the hunt
      pattern under mode hs: Bisa version 4) *)
   let pf_bit k = bit (f Bisa.F.pf) k in
@@ -387,7 +362,6 @@ let decode (w : Signal.t) : Signal.t Ctl.t =
   in
   let rd_b =
     (is_alu &: ~:imm_bit &: ~:(alu Bisa.[ MOV; EXT; BREV; PAR; SET ]))
-    |: is_ins (* the merge reads rd (rb_read), in the I form too *)
     |: any [ Op.crc; Op.st; Op.stx; Op.push ]
     |: (is Op.addt &: ~:imm_bit)
     (* aux bit 0 (at) is OUT's only: IN ignores it (decode_a) *)
@@ -402,22 +376,16 @@ let decode (w : Signal.t) : Signal.t Ctl.t =
   ; imm
   ; alu = alu_sel
   ; sub
-  ; carry
-  ; ins = is_ins
-  ; sar = is (Op.alu Bisa.SAR)
   ; r_in
   ; k_src
   ; sh_k
   ; len_nr
   ; sh_len
-  ; sel_c = lsb imm (* aux bit 0: aux = word 15:0 in both forms (Bisa section 3) *)
   ; bsrc = table ~default:(c2 Bsrc.cc) [ is Op.evt, c2 Bsrc.ev; is Op.rdp, c2 Bsrc.pin ]
   ; wr
   ; wsrc
   ; res
   ; fl_we
-  ; fl_src
-  ; z_chain = carry
   ; crc = is Op.crc
   ; crc_wide = bit imm Bisa.F.c_wide
   ; br = any [ Op.b; Op.jmp ] |: b_fmt
@@ -432,10 +400,8 @@ let decode (w : Signal.t) : Signal.t Ctl.t =
   ; mem_st = any [ Op.st; Op.stx ]
   ; mem_x = any [ Op.ldx; Op.stx ]
   ; ch_op
-  ; ch = mux2 fused rd rb
-  ; nowait = pop_nw
+  ; ch = rb
   ; p_op
-  ; fused
   ; port = f Bisa.F.port
   ; p_n = mux2 pcfgi (uresize (f Bisa.F.ci_reg) 4) (mux2 (is Op.pcfg) (uresize (select aux4 1 0) 4) pn)
   ; p_nr = nr &: any [ Op.out; Op.outa; Op.in_ ]
@@ -488,11 +454,9 @@ module Asm = struct
   let mov rd ra = alu B.MOV rd ra 0
   let ldi rd imm = k (B.Ldi { rd; imm })
   let ext rd ra ~pos ~len = alu ~aux:(pos lor ((len - 1) lsl 4)) B.EXT rd ra 0
-  let ins rd ra ~pos ~len = alu ~aux:(pos lor ((len - 1) lsl 4)) B.INS rd ra 0
   let brev rd ra n = alu ~aux:(n - 1) B.BREV rd ra 0
   let par rd ra = alu B.PAR rd ra 0
   let set cc rd = alu ~aux:(B.cc_code cc) B.SET rd 0 0
-  let sel ?(on_c = false) rd ra rb = alu ~aux:(Bool.to_int on_c) B.SEL rd ra rb
 
   let crc ?(n = 8) ?(lsb = false) ?(hi = false) ?(poly = 0) ?(wide = false) rd rb =
     k (B.Crc { rd; rb; n; lsb; hi; poly; wide })
@@ -503,8 +467,8 @@ module Asm = struct
   let ldx rd ra off = k (B.Ldx { rd; ra; off })
   let st rd off = k (B.St { rd; off })
   let stx rd ra off = k (B.Stx { rd; ra; off })
-  let push ch rd = k (B.Push { ch; rd; pair = false })
-  let pop ?(nowait = false) rd ch = k (B.Pop { rd; ch; pair = false; nowait })
+  let push ch rd = k (B.Push { ch; rd })
+  let pop rd ch = k (B.Pop { rd; ch })
 
   (* ports *)
   let out ?(f = B.tx_flags) ?(msb = false) ?nr p r n =
@@ -518,10 +482,9 @@ module Asm = struct
   let pcfgi ?(sub = 0) p reg imm = k (B.Pcfg { p; reg; sub; b = B.I imm })
   let pstat r p = k (B.Pstat { r; p })
   let pabort p = k (B.Pabort { p })
-  let inc ?(al = B.Lsb) ch p n = k (B.Inc { ch; p; n; al })
 
   (* the condition unit: CIN, and a cond command (PCFGI 24 + e, aux) *)
-  let cin ?(cnt = false) r e = k (B.Cin { r; k = e; cnt })
+  let cin r e = k (B.Cin { r; k = e })
   let ccmd e aux imm = k (B.Pcfg { p = B.cond_port e; reg = aux; sub = 0; b = B.I imm })
   let ccmdr e aux r = k (B.Pcfg { p = B.cond_port e; reg = aux; sub = 0; b = B.R r })
 

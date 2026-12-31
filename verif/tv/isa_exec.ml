@@ -76,7 +76,6 @@ type st = {
   fuel : int;
   ns : string;
   fired : bool; (* an ~on fired on this path *)
-  cph : (bool * int) IM.t; (* a wide channel word's POP?s: its first found it empty, entries still to pop *)
 }
 
 type fin = Done | Fail of int | At of int | Bound of string | Unsup of string | Stuck of string (* blocks for ever *)
@@ -150,7 +149,6 @@ let src_key env src =
   match B.decode_src src with
   | S_always -> "true"
   | S_level k | S_fired k -> Printf.sprintf "cond%d" k
-  | S_pin_low p -> Printf.sprintf "pinlow%d" (pin_id env p)
   | S_data c -> Printf.sprintf "data:%d" (chan_id env c)
   | S_room c -> Printf.sprintf "room:%d" (chan_id env c)
   | _ -> unsup "event source %d" src
@@ -343,7 +341,7 @@ let step_op env st : (st, fin) Either.t list =
   match o with
   | Nop -> ok st
   | Alu { f; rd; ra; b; aux } ->
-      let v, fl = Sem.alu f ~rd:st.r.(rd) ~a:st.r.(ra) ~b:(src_val st b) ~aux:(k16 aux) st.fl in
+      let v, fl = Sem.alu f ~a:st.r.(ra) ~b:(src_val st b) ~aux:(k16 aux) st.fl in
       let st = { st with fl } in
       ok (match v with Some v -> setr st rd v | None -> st)
   | Ldi { rd; imm } -> ok (setr st rd (k16 (imm land 0xFFFF)))
@@ -373,47 +371,17 @@ let step_op env st : (st, fin) Either.t list =
       match S.to_int st.r.(ra) with
       | Some i -> ok { st with page = IM.add (off + i) st.r.(rd) st.page }
       | None -> unsup "STX at a run-time index")
-  | Push { ch; rd; pair } ->
+  | Push { ch; rd } -> ok (emit st (E.Push (chan_id env ch, [ st.r.(rd) ])))
+  | Pop { rd; ch } ->
       let c = chan_id env ch in
+      let v, st = host_input env st c in
+      (* a wide word's later entry: the same pop as its first *)
       let st =
-        if pair then emit (emit st (E.Push (c, [ S.zext (S.extract st.r.(rd) 7 0) 16 ]))) (E.Push (c, [ S.zext (S.extract st.r.(rd) 15 8) 16 ]))
-        else emit st (E.Push (c, [ st.r.(rd) ]))
+        match st.evs with
+        | E.Pop (c', l) :: r when c' = c && List.length l < E.chunks (env.chan_of c).chan_width -> { st with evs = E.Pop (c, l @ [ v ]) :: r }
+        | _ -> emit st (E.Pop (c, [ v ]))
       in
-      ok st
-  | Pop { rd; ch; pair; nowait } ->
-      let c = chan_id env ch in
-      let take st =
-        let v, st = host_input env st c in
-        (* a wide word's later entry: the same pop as its first *)
-        let st =
-          match st.evs with
-          | E.Pop (c', l) :: r when c' = c && List.length l < E.chunks (env.chan_of c).chan_width -> { st with evs = E.Pop (c, l @ [ v ]) :: r }
-          | _ -> emit st (E.Pop (c, [ v ]))
-        in
-        (* a pair: two words of a byte FIFO, the first in the low byte *)
-        let v, st =
-          if pair then (
-            let v2, st = host_input env st c in
-            let st = emit st (E.Pop (c, [ v2 ])) in
-            (S.concat (S.extract v2 7 0) (S.extract v 7 0), st))
-          else (v, st)
-        in
-        let st = setr st rd v in
-        if nowait then { st with fl = { st.fl with p = S.fls } } else st
-      in
-      (* a wide word's entries are there together (the host writes the
-         word's entries before the engine pops it): a POP? after the
-         word's first answers as the first did, with no decision *)
-      let chunks = E.chunks (env.chan_of c).chan_width in
-      let phase st empty = if chunks > 1 then { st with cph = IM.add c (empty, (if pair then chunks - 2 else chunks - 1)) st.cph } else st in
-      let none st = { (setr st rd (k16 0)) with fl = { st.fl with p = S.tru } } in
-      if not nowait then ok (take st)
-      else (
-        match IM.find_opt c st.cph with
-        | Some (empty, n) when n > 0 ->
-            let st = { st with cph = IM.add c (empty, n - (if pair then 2 else 1)) st.cph } in
-            ok (if empty then none st else take st)
-        | _ -> [ Either.Left (take (phase (emit st (E.Avail (c, true))) false)); Either.Left (none (phase (emit st (E.Avail (c, false))) true)) ])
+      ok (setr st rd v)
   | Out { p; r; f; _ } when f.seg ->
       (* a segment (pulse lines): a level (tx: driven, keep: high) for r
          counts of the port's tick; an item *)
@@ -442,12 +410,6 @@ let step_op env st : (st, fin) Either.t list =
           let v, st = align ~lanes st al reads n in
           ok { (setr st r v) with fl = { st.fl with p = flags_ev (port st p) } })
         (counts st n)
-  | Inc { ch; p; n; al } ->
-      with_fire st [ p ] @@ fun st ->
-      let lanes = match (port st p).mode with Some m -> m land 0x8000 <> 0 | None -> false in
-      let st, reads = take env p st in
-      let v, st = align ~lanes st al reads n in
-      ok { (emit st (E.Push (chan_id env ch, [ v ]))) with fl = { st.fl with p = flags_ev (port st p) } }
   | Pcfg { p; reg; b; _ } when B.is_cond_port p ->
       (* a cond command: configuration (the image's records), SFLG, CLR *)
       if reg = B.ca_sflg then
@@ -498,20 +460,18 @@ let step_op env st : (st, fin) Either.t list =
       ok (set_port (setr st r v) p { pt with lost = S.fls; mis = S.fls })
   | Pabort { p } when B.is_cond_port p -> ok st
   | Pabort { p } -> ok (set_port st p { (port st p) with res = []; rep = None; idle = true; drop = false; armed = false })
-  | Cin { r; k; cnt } ->
-      if cnt then let v, st = junk st "count" 16 in ok (setr st r v)
-      else
-        let key = Printf.sprintf "cond%d" k in
-        (match st.evs with
-        | E.Sample _ :: E.Wait (k', true) :: _ when k' = key ->
-            (* a stamp read again after the fired test that follows it (a
-               consistent-read retry, Barrel_lower.long_timer): each retry
-               is one more firing; past one, the path is bounded *)
-            [ Either.Right (Bound "a stamp re-read") ]
-        | _ ->
-            let st = emit st (E.Wait (key, true)) in
-            let v, st = junk st "stamp" 16 in
-            ok { (setr st r v) with fl = { st.fl with p = S.fls } })
+  | Cin { r; k } ->
+      let key = Printf.sprintf "cond%d" k in
+      (match st.evs with
+      | E.Sample _ :: E.Wait (k', true) :: _ when k' = key ->
+          (* a stamp read again after the fired test that follows it (a
+             consistent-read retry, Barrel_lower.long_timer): each retry
+             is one more firing; past one, the path is bounded *)
+          [ Either.Right (Bound "a stamp re-read") ]
+      | _ ->
+          let st = emit st (E.Wait (key, true)) in
+          let v, st = junk st "stamp" 16 in
+          ok { (setr st r v) with fl = { st.fl with p = S.fls } })
   | Time { rd } -> ok (setr st rd (S.var (st.ns ^ Printf.sprintf "time@%d" st.run) 16))
   | Sett _ | Addt _ -> ok st
   | Rdp { rd; p } ->
@@ -521,7 +481,6 @@ let step_op env st : (st, fin) Either.t list =
       if is_port_event src then ok (setr st rd (S.zext (flags_ev (port st (src - 64))) 16))
       else
         let v, st = sample st (src_key env src) in
-        let v = match B.decode_src src with S_pin_low _ -> S.bnot v | _ -> v in
         let n = Array.length env.ops in
         let op a = if a < n then Some env.ops.(a) else None in
         (match (B.decode_src src, op st.pc, op (st.pc + 1)) with
@@ -707,7 +666,6 @@ let port_shape (a : port) (b : port) =
 
 let mergeable (a : st) (b : st) =
   a.pc = b.pc && a.lr = b.lr && a.fired = b.fired && a.run = b.run && a.ons = b.ons
-  && IM.equal ( = ) a.cph b.cph
   && SM.equal ( = ) (SM.remove "junk" a.pos) (SM.remove "junk" b.pos)
   && SM.equal ( == ) a.samples b.samples
   && List.length a.evs = List.length b.evs

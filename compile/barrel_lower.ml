@@ -52,6 +52,12 @@ let unsupported = T.unsupported
    nodes' places in the lowering, each group's to fill. *)
 let lx_refuse what = unsupported "barrel: %s is not lowered yet (docs/studies/lang-ext.md)" what
 
+(* Bisa 9 (r5 ISA1) removed the ops no core program emits (ADDC SUBC CMPC
+   SAR TST SEL INS, INC, POP nowait, CIN cnt, the pin-low event sources).
+   This compiler (the old DSL, retired at W10) used them: a construct that
+   needs one is refused here, not lowered with the kept ops. *)
+let retired what = unsupported "barrel: %s is not in ISA A since Bisa 9 (no core program uses it; the old compiler refuses it)" what
+
 (* ---------------- Timing trace ---------------- *)
 
 type ev_kind =
@@ -741,7 +747,7 @@ let rec use_src ?(clear = true) st (u : Cond_net.use) =
   match u with
   | Always -> B.src_always
   | Never -> B.src_none
-  | Pin_low p -> B.src_pin_low (pin_no st p)
+  | Pin_low p -> retired "a pin-low event source"
   | Level k -> B.src_level k
   | Fired k ->
       if clear then clr_fired st k;
@@ -788,7 +794,7 @@ and write_thr_ts st k (x : expr) =
   (match h1 with
   | None -> ()
   | Some (h, own_h) ->
-      alu st SUBC t h (I 0);
+      retired "SUBC";
       if own_h then release st h;
       (* words past the second: not 0 caps it *)
       List.iter
@@ -816,7 +822,7 @@ and write_thr_ts st k (x : expr) =
       alu st OR r r (R c);
       alu st CMP 0 t (I 16);
       emit st (Ldi { rd = c; imm = Cond_net.max_thr });
-      emit st (Alu { f = SEL; rd = r; ra = r; b = R c; aux = 1 });
+      retired "SEL";
       release st c;
       emit st (Ldi { rd = s; imm = 2 });
       emit st (Jmp { target = fin });
@@ -824,7 +830,7 @@ and write_thr_ts st k (x : expr) =
   (* h < 65536: u = 1 below 4096, else 16 *)
   alu st SHR t r (I 4);
   alu st CMP 0 r (I (Cond_net.max_thr + 1));
-  emit st (Alu { f = SEL; rd = r; ra = r; b = R t; aux = 1 });
+  retired "SEL";
   emit st (Alu { f = SET; rd = s; ra = 0; b = R 0; aux = B.cc_code NC });
   place st fin;
   (* the ctl (held, N 1, ts) only when ts changes *)
@@ -909,11 +915,11 @@ let cond_init_ops st =
           let h1 = match List.tl ws with [] -> None | w :: _ -> Some (fst (reg_of st w)) in
           let r = alloc st and a = alloc st and s = alloc st in
           alu st SUB r lo (I 1);
-          (match h1 with Some h -> alu st SUBC h h (I 0) | None -> ());
+          (match h1 with Some h -> retired "SUBC" | None -> ());
           (* u = 1 or 16 *)
           alu st SHR a r (I 4);
           alu st CMP 0 r (I (Cond_net.max_thr + 1));
-          emit st (Alu { f = SEL; rd = a; ra = r; b = R a; aux = 1 });
+          retired "SEL";
           emit st (Alu { f = SET; rd = s; ra = 0; b = R 0; aux = B.cc_code NC });
           (match h1 with
           | None -> ()
@@ -925,11 +931,11 @@ let cond_init_ops st =
               alu st OR r r (R c);
               alu st CMP 0 h (I 16);
               emit st (Ldi { rd = c; imm = Cond_net.max_thr });
-              emit st (Alu { f = SEL; rd = r; ra = r; b = R c; aux = 1 });
+              retired "SEL";
               emit st (Ldi { rd = c; imm = 2 });
               alu st CMP 0 h (I 0);
-              emit st (Alu { f = SEL; rd = a; ra = a; b = R r; aux = 0 });
-              emit st (Alu { f = SEL; rd = s; ra = s; b = R c; aux = 0 });
+              retired "SEL";
+              retired "SEL";
               release st c);
           let off = match home st (-1000 - k) 0 with Hpage o -> o | Hreg _ -> assert false in
           emit st (St { rd = s; off });
@@ -952,7 +958,7 @@ let cond_init_ops st =
 
 let alux st f rd ra b aux = emit st (Alu { f; rd; ra; b; aux })
 let ext st rd ra pos len = alux st EXT rd ra (R 0) (pos lor ((len - 1) lsl 4))
-let ins st rd ra pos len = alux st INS rd ra (R 0) (pos lor ((len - 1) lsl 4))
+let ins st rd ra pos len = retired "INS"
 let set_cc st rd (cc : B.cc) = alux st SET rd 0 (R 0) (B.cc_code cc)
 
 (* a counted loop's back edge: c := c - 1, to l unless 0 (DBNZ, or SUB and B NZ) *)
@@ -982,7 +988,7 @@ let clamp st r m ~up =
   emit st (Ldi { rd = t; imm = m land 0xFFFF });
   emit st (Alu { f = CMP; rd = 0; ra = r; b = I (m land 0xFFFF); aux = 0 });
   (* C: r < m *)
-  emit st (Alu { f = SEL; rd = r; ra = (if up then t else r); b = R (if up then r else t); aux = 1 });
+  retired "SEL";
   release st t
 
 (* op on two words, into a fresh temp (or [dst]) *)
@@ -1064,7 +1070,7 @@ and evalc st ?dst (x : expr) : cv =
         let ws =
           List.mapi
             (fun k (wa, wb) ->
-              let f = match (o, k) with "+:", 0 -> B.ADD | "+:", _ -> ADDC | _, 0 -> SUB | _ -> SUBC in
+              let f = match (o, k) with "+:", 0 -> B.ADD | "+:", _ -> retired "ADDC" | _, 0 -> SUB | _ -> retired "SUBC" in
               let ra, own = reg_of st wa in
               let d = if n = 1 && dst <> None then Option.get dst else alloc st in
               alu st f d ra (src_of wb);
@@ -1084,7 +1090,7 @@ and evalc st ?dst (x : expr) : cv =
         (fun k (wa, wb) ->
           let wa, wb = if o = "==:" then (match (wa, wb) with Wi _, Wr _ -> (wb, wa) | _ -> (wa, wb)) else (wa, wb) in
           let ra, own = reg_of st wa in
-          emit st (Alu { f = (if k = 0 then CMP else CMPC); rd = 0; ra; b = src_of wb; aux = 0 });
+          emit st (Alu { f = (if k = 0 then CMP else retired "CMPC"); rd = 0; ra; b = src_of wb; aux = 0 });
           if own then release st ra)
         (List.combine va.ws vb.ws);
       release_ws st va.ws;
@@ -1155,7 +1161,7 @@ and mux st ?dst s cases width =
               let rt, ot = reg_of st t in
               let rf, of_ = reg_of st f in
               let d = if chunks width = 1 && dst <> None then Option.get dst else alloc st in
-              alux st SEL d rt (R rf) on_c;
+              retired "SEL";
               if ot then release st rt;
               if of_ then release st rf;
               Wr (d, not (chunks width = 1 && dst <> None)))
@@ -1177,7 +1183,7 @@ and mux st ?dst s cases width =
           List.iteri
             (fun k a ->
               let ra, own = reg_of st (List.nth vc.ws k) in
-              alux st SEL a ra (R a) 0;
+              retired "SEL";
               if own then release st ra)
             accs;
           release_ws st vc.ws))
@@ -1237,7 +1243,7 @@ and lx_addr st (t : table) (i : expr) ~last =
             emit st (Ldi { rd = a; imm = last });
             emit st (Alu { f = CMP; rd = 0; ra = r; b = I t.len; aux = 0 });
             (* C (the borrow): r < len; SEL on C takes a register *)
-            alux st SEL a r (R a) 1;
+            retired "SEL";
             if own then release st r;
             a)
         in
@@ -1408,15 +1414,15 @@ and shift st amt l width =
     emit st (Ldi { rd = t; imm = 0 });
     emit st (Alu { f = CMP; rd = 0; ra = ar; b = I 16; aux = 0 });
     if left then (
-      alux st SEL hi hi (R lo) 1;
-      alux st SEL lo lo (R t) 1)
+      retired "SEL";
+      retired "SEL")
     else (
-      alux st SEL lo lo (R hi) 1;
-      alux st SEL hi hi (R t) 1);
+      retired "SEL";
+      retired "SEL");
     if 1 lsl amt.width > 32 then (
       emit st (Alu { f = CMP; rd = 0; ra = ar; b = I 32; aux = 0 });
-      alux st SEL hi hi (R t) 1;
-      alux st SEL lo lo (R t) 1);
+      retired "SEL";
+      retired "SEL");
     if left && width < 32 then alu st AND hi hi (I (mask (width - 16)));
     release st t;
     release st m;
@@ -1435,7 +1441,7 @@ and shift st amt l width =
       let z = alloc st in
       emit st (Ldi { rd = z; imm = 0 });
       emit st (Alu { f = CMP; rd = 0; ra = ar; b = I 16; aux = 0 });
-      alux st SEL d d (R z) 1;
+      retired "SEL";
       release st z);
     if left && width < 16 then alu st AND d d (I (mask width));
     if own then release st r;
@@ -2281,7 +2287,7 @@ let nrzi_tx ?last st fr d n =
       (match last with
       | Some f -> f t
       | None -> if fr.lsb && n > 1 then alu st SHL t d (I (17 - n)) else alu st SHR t d (I 1));
-      alu st SUBC lvl lvl (R lvl);
+      retired "SUBC";
       release st t
 
 let nrzi_rx st fr d n =
@@ -2304,7 +2310,7 @@ let nrzi_rx st fr d n =
         alu st OR t t (R lvl));
       (* the level: C := the last bit (LSB first n - 1, MSB first 0), lvl := -C *)
       if fr.lsb && n > 1 then alu st SHL lvl d (I (17 - n)) else alu st SHR lvl d (I 1);
-      alu st SUBC lvl lvl (R lvl);
+      retired "SUBC";
       (* /r3-de *)
       alu st XOR d d (R t);
       alu st XOR d d (I (mask n));
@@ -2331,7 +2337,7 @@ let sum_feed st acc code r n =
         if width < 16 then alu st AND acc acc (I (mask width))
     | `Add_carry ->
         alu st ADD acc acc (R t);
-        if width = 16 then alu st ADDC acc acc (I 0)
+        if width = 16 then retired "ADDC"
         else (
           (* the carry out of [width] bits added back in *)
           alu st SHR t acc (I width);
@@ -2404,7 +2410,7 @@ let rec port_put st fr (w : w) n =
         let pos = if m then 0 else k in
         (match w with
         | Wi v -> if v land mask n <> 0 then alu st OR a a (I ((v land mask n) lsl pos))
-        | Wr (r, _) -> alux st INS a r (R 0) (pos lor ((n - 1) lsl 4)));
+        | Wr (r, _) -> retired "INS");
         st.pack <- Some (p, a, k + n, f', m');
         fr.last_out <- true
     | None -> ())
@@ -2478,7 +2484,7 @@ let reads_follow = ref false
 (* r4-fuzz3 (F3): a read of a port's RX word: an IN, or a stream's INC
    (the port's word straight to a channel), its port and bits; the next
    item is hoisted before either (rx_item) *)
-let port_read (o : B.op) = match o with B.In { p; n = N k; _ } -> Some (p, k) | B.In { p; n = Nr _; _ } -> Some (p, -1) | B.Inc { p; n; _ } -> Some (p, n) | _ -> None
+let port_read (o : B.op) = match o with B.In { p; n = N k; _ } -> Some (p, k) | B.In { p; n = Nr _; _ } -> Some (p, -1) | _ -> None
 
 let rx_item st fr n =
   if fr.recv && fr.rxn <> Some n then (
@@ -2491,7 +2497,7 @@ let rx_item st fr n =
        fine: that path aborts the port *)
     let movable (o : B.op) =
       match o with
-      | Out { p; _ } | In { p; _ } | At { p } | Drv { p; _ } | Pcfg { p; _ } | Pabort { p } | Inc { p; _ } | Pstat { p; _ } -> p <> fr.port
+      | Out { p; _ } | In { p; _ } | At { p } | Drv { p; _ } | Pcfg { p; _ } | Pabort { p } | Pstat { p; _ } -> p <> fr.port
       | Call _ | Ret | Jmp _ | Wait _ | Done | Fail _ | On _ | Off _ | Dbnz _ -> false
       | B { cc = Always; _ } -> false
       | _ -> true
@@ -2797,7 +2803,7 @@ let soft_tx ?regs st fr ~after ~value =
         let nx = label st in
         let zero = label st in
         let pend = ref [] in
-        let append_one () = emit st (Alu { f = ADDC; rd = acc; ra = acc; b = R acc; aux = 0 }) in
+        let append_one () = retired "ADDC" in
         let append_zero () = alu st ADD acc acc (R acc) in
         let check_full () =
           let back = label st in
@@ -3360,7 +3366,7 @@ let nrzi_partial_ops ~src ~acc ~n ~lvl ~p ~f ~skip ~lp ~done_ : B.op list =
     Alu { f = SUB; rd = src; ra = src; b = I 1; aux = 0 }; Alu { f = XOR; rd = acc; ra = acc; b = R src; aux = 0 } ]
   @ List.concat_map (fun k -> [ B.Alu { f = SHR; rd = src; ra = acc; b = I k; aux = 0 }; Alu { f = XOR; rd = acc; ra = acc; b = R src; aux = 0 } ]) [ 1; 2; 4; 8 ]
   @ [ Alu { f = XOR; rd = acc; ra = acc; b = R lvl; aux = 0 }; Alu { f = SHR; rd = src; ra = acc; b = I 1; aux = 0 };
-      Alu { f = SUBC; rd = lvl; ra = lvl; b = R lvl; aux = 0 }; Out { p; r = acc; n = Nr n; f; msb = true } ]
+      retired "SUBC"; Out { p; r = acc; n = Nr n; f; msb = true } ]
 
 let nrzi_partial_sub st fr (s : soft) lvl =
   let src = List.nth s.s_regs 0 and acc = List.nth s.s_regs 1 in
@@ -3451,7 +3457,7 @@ let flush_soft_partial st fr =
               List.iter (fun k -> alu st SHR m d (I k); alu st XOR d d (R m)) [ 1; 2; 4; 8 ];
               alu st XOR d d (R lvl);
               alu st SHR m d (I 1);
-              alu st SUBC lvl lvl (R lvl));
+              retired "SUBC");
           release st m;
           out_item st fr ~msb:true d (Nr n);
           release st d);
@@ -3918,7 +3924,7 @@ and drain_checked st fr =
   let targets = lazy (List.filter_map (function C.Op o -> C.target o | C.Lab _ -> None) st.c.rev) in
   let touches (o : B.op) =
     match o with
-    | Out { p; _ } | In { p; _ } | At { p } | Drv { p; _ } | Pcfg { p; _ } | Pabort { p } | Inc { p; _ } | Pstat { p; _ } | Rdp { p; _ } -> p = port
+    | Out { p; _ } | In { p; _ } | At { p } | Drv { p; _ } | Pcfg { p; _ } | Pabort { p } | Pstat { p; _ } | Rdp { p; _ } -> p = port
     | Call _ | Ret | Done | Fail _ | On _ | Off _ -> true
     | _ -> false
   in
@@ -3980,7 +3986,7 @@ and arb_split st fr l e over =
   let rec scan acc = function
     | C.Op (On { target; _ }) :: _ when target = l -> Some acc
     | C.Op (Out { p; f; n = N k; _ } as o) :: rest when p = port && f.arb && not f.seg -> scan ((o, k) :: acc) rest
-    | C.Op (Out { p; _ } | In { p; _ } | At { p } | Drv { p; _ } | Pcfg { p; _ } | Pabort { p } | Inc { p; _ } | Pstat { p; _ } | Rdp { p; _ }) :: _
+    | C.Op (Out { p; _ } | In { p; _ } | At { p } | Drv { p; _ } | Pcfg { p; _ } | Pabort { p } | Pstat { p; _ } | Rdp { p; _ }) :: _
       when p = port -> None
     | C.Op o :: rest when (not (B.jumps o)) && (match o with Call _ | Ret | Done | Fail _ | On _ | Off _ -> false | _ -> true) -> scan acc rest
     | _ -> None
@@ -4281,7 +4287,7 @@ and item1 st fr ~sending (n : node) =
                   alu st SUB c c (I (16 * i));
                   let z = alloc st in
                   emit st (Ldi { rd = z; imm = 0 });
-                  alux st SEL c z (R c) 1;
+                  retired "SEL";
                   release st z);
                 clamp st c n ~up:false;
                 let w = word k in
@@ -4550,7 +4556,7 @@ and item1 st fr ~sending (n : node) =
           (match ok with
           | Some { e = Reg (_, _, id); _ } ->
               let res = rf (residue ~width ~poly ~init ~xor_out) in
-              List.iteri (fun k r -> alu st (if k = 0 then CMP else CMPC) 0 r (I (if wide && (k = 0) = hi_first then res lsr 16 else res land 0xFFFF))) regs;
+              List.iteri (fun k r -> alu st (if k = 0 then CMP else retired "CMPC") 0 r (I (if wide && (k = 0) = hi_first then res lsr 16 else res land 0xFFFF))) regs;
               let t = alloc st in
               set_cc st t Z;
               store_word st id 0 (Wr (t, true));
@@ -4563,7 +4569,7 @@ and item1 st fr ~sending (n : node) =
               let nb = wbits k in
               let g = get_word st fr nb in
               if xo k <> 0 then alu st XOR r r (I (xo k));
-              alu st (if k = 0 then CMP else CMPC) 0 g (R r);
+              alu st (if k = 0 then CMP else retired "CMPC") 0 g (R r);
               release st g)
             regs;
           (match ok with
@@ -4647,7 +4653,7 @@ and item1 st fr ~sending (n : node) =
                  port op, jump or label *)
               let rec since acc = function
                 | C.Op (In { p; _ } as o) :: rest when p = fr.port -> Some (List.rev acc, o, rest)
-                | (C.Op o as i) :: rest when (not (B.jumps o)) && (match o with Out _ | In _ | At _ | Drv _ | Pcfg _ | Pabort _ | Inc _ | Pstat _ | Rdp _ | Call _ | Ret | Done | Fail _ | On _ | Off _ | Wait _ -> false | _ -> true) -> since (i :: acc) rest
+                | (C.Op o as i) :: rest when (not (B.jumps o)) && (match o with Out _ | In _ | At _ | Drv _ | Pcfg _ | Pabort _ | Pstat _ | Rdp _ | Call _ | Ret | Done | Fail _ | On _ | Off _ | Wait _ -> false | _ -> true) -> since (i :: acc) rest
                 | _ -> None
               in
               match since [] st.c.rev with
@@ -4788,7 +4794,7 @@ and item1 st fr ~sending (n : node) =
             crc_feed st fr g nb;
             if crc && fr.lsb then alux st BREV g g (R 0) (nb - 1);
             let r = value k in
-            alu st (if j = 0 then CMP else CMPC) 0 g (R r);
+            alu st (if j = 0 then CMP else retired "CMPC") 0 g (R r);
             release st r;
             release st g)
           (if crc || fr.lsb then ks else List.rev ks);
@@ -5000,11 +5006,11 @@ and stream st fr ~sending (s : node) =
         emit st (In { r; p = fr.port; n = N (k + w); al = al fr });
         event_ev st Ev_in (k + w);
         if fr.lsb then alu st SHR r r (I k) else alu st AND r r (I (mask w));
-        emit st (Push { ch = dst; rd = r; pair = false });
+        emit st (Push { ch = dst; rd = r });
         release st r
       in
       let inc () =
-        emit st (Inc { ch = dst; p = fr.port; n = w; al = al fr });
+        retired "INC";
         event_ev st Ev_in w
       in
       (match Option.map (fun b -> int_of_string ("0b" ^ b)) (const_value wx) with
@@ -5051,14 +5057,14 @@ and stream st fr ~sending (s : node) =
           emit st (In { r; p = fr.port; n = N (k + w); al = al fr });
           event_ev st Ev_in (k + w);
           if fr.lsb then alu st SHR r r (I k) else alu st AND r r (I (mask w));
-          emit st (Push { ch = dst; rd = r; pair = false });
+          emit st (Push { ch = dst; rd = r });
           release st r;
           alu st SUB c c (I 1);
           emit st (Bi { kind = Beq; ra = c; imm = 0; target = dn });
           let lp = label st in
           place st lp;
           loop_trace st None (fun () ->
-              emit st (Inc { ch = dst; p = fr.port; n = w; al = al fr });
+              retired "INC";
               event_ev st Ev_in w;
               dec_branch st c lp);
           emit st (Jmp { target = dn }))
@@ -5129,7 +5135,7 @@ and stream st fr ~sending (s : node) =
           (* /r3-b1 *)
           let full, next = if sat_top <> None then (label st, label st) else (0, 0) in
           if_full full;
-          emit st (Inc { ch = dst; p = fr.port; n = unit_bits; al = al fr });
+          retired "INC";
           event_ev st Ev_in unit_bits;
           (match counter with Some c -> alu st ADD c c (I (if pair then 2 else 1)) | None -> ());
           if sat_top <> None then (
@@ -5143,7 +5149,7 @@ and stream st fr ~sending (s : node) =
             place st next))
         else if sending && fr.oe then (
           let r = alloc st in
-          emit st (Pop { rd = r; ch = ci; pair; nowait = true });
+          retired "POP nowait";
           (match el with Some l -> emit st (B { cc = P; target = l }) | None -> ());
           (* a word over 16 bits: its entries (low first), sent in line
              order, each its own width *)
@@ -5158,7 +5164,7 @@ and stream st fr ~sending (s : node) =
              if el = None then (
                List.iter (fun q -> emit st (Ldi { rd = q; imm = 0 })) extra;
                emit st (B { cc = P; target = skip }));
-             List.iter (fun q -> emit st (Pop { rd = q; ch = ci; pair = false; nowait = true })) extra;
+             List.iter (fun q -> retired "POP nowait") extra;
              place st skip));
           let rs = r :: extra in
           (* /r3-f *)
@@ -5178,7 +5184,7 @@ and stream st fr ~sending (s : node) =
           List.iter (fun (k, r) -> crc_feed st fr r (width k)) got;
           let full = if sat_top <> None then label st else 0 in
           if_full full;
-          List.iter (fun k -> emit st (Push { ch = dst; rd = List.assoc k got; pair })) ks;
+          List.iter (fun k -> emit st (Push { ch = dst; rd = List.assoc k got })) ks;
           (match el with Some l -> emit st (B { cc = P; target = l }) | None -> ());
           (match counter with Some c -> alu st ADD c c (I (if pair then 2 else 1)) | None -> ());
           if sat_top <> None then place st full;
@@ -5458,7 +5464,7 @@ let soft_pulses_answer st ~(pin : pin) ~zero ~one =
     | (Released, t) :: r -> List.rev ((Released, Cycles (max 8 (time_min t - answer_wake))) :: r)
     | _ -> l
   in
-  let sym l = match last_seg (List.concat_map seg (shorten l)) with ld :: rest -> ld :: B.Wait { src0 = B.src_pin_low pn; src1 = B.src_none; target = 0 } :: rest | [] -> [] in
+  let sym l = match last_seg (List.concat_map seg (shorten l)) with ld :: rest -> ld :: B.Wait { src0 = retired "a pin-low wait"; src1 = B.src_none; target = 0 } :: rest | [] -> [] in
   let idle : B.op = Pcfg { p = pn; reg = 3; sub = Pm.x_wait; b = R 0 } in
   match List.find_opt (fun s -> s.s_key = key) st.softs with
   | Some s -> s
@@ -5513,7 +5519,7 @@ let soft_pulses_rx st fr ~(pin : pin) ~zero ~one ~read ~answer =
       let body : B.op list =
         if answer then
           (* the symbol's start seen (the pin low): hold it low to the read, release *)
-          [ Wait { src0 = B.src_pin_low pn; src1 = B.src_none; target = 0 }; Ldi { rd = b; imm = Rm.in_ticks u (max 1 read) land 0xFFF };
+          [ Wait { src0 = retired "a pin-low wait"; src1 = B.src_none; target = 0 }; Ldi { rd = b; imm = Rm.in_ticks u (max 1 read) land 0xFFF };
             Out { p = pn; r = b; n = N 1; f = { B.no_flags with seg = true; tx = true }; msb = false }; Drv { p = pn; level = 2 };
             Alu { f = ADD; rd = dacc; ra = dacc; b = R dacc; aux = 0 } ]
         else
@@ -6004,12 +6010,12 @@ let soft_stable st (l : Cond_net.long) (c : expr) =
   (* rem = hi:lo from anchor a, then the chunks; [h]: H's level checked after each *)
   let tail a hi lo ~h =
     let t = alloc st in
-    alux st TST 0 hi (I 0x8000) 0;
+    retired "TST";
     emit st (B { cc = NZ; target = fin });
     alu st OR t hi (R lo);
     emit st (B { cc = Z; target = fin });
     alu st SUB lo lo (I 1);
-    alu st SUBC hi hi (I 0);
+    retired "SUBC";
     (* K = (rem - 1) >> 14 into hi (rem < 2^30), r0 = ((rem - 1) & (chunk - 1)) + 1 *)
     alu st SHR t lo (I 14);
     alu st SHL hi hi (I 2);
@@ -6049,7 +6055,7 @@ let soft_stable st (l : Cond_net.long) (c : expr) =
       emit st (Evt { rd = r; src = B.src_fired h });
       alu st CMP 0 r (I 0);
       emit st (B { cc = Z; target = nof });
-      emit st (Cin { r; k = h; cnt = false });
+      emit st (Cin { r; k = h });
       if not (stampless ()) then emit st (St { rd = r; off = sv });
       place st nof;
       emit st (Evt { rd = r; src = B.src_level h });
@@ -6058,7 +6064,7 @@ let soft_stable st (l : Cond_net.long) (c : expr) =
       emit st (B { cc = NZ; target = high });
       (* H low: its next rise *)
       let a = alloc st in
-      emit st (Cin { r = a; k = h; cnt = false });
+      emit st (Cin { r = a; k = h });
       if stampless () then (
         emit st (Time { rd = a });
         if stampless_lag > 0 then alu st SUB a a (I stampless_lag))
@@ -6073,27 +6079,27 @@ let soft_stable st (l : Cond_net.long) (c : expr) =
       let t = alloc st in
       if stampless () then (
         (* r4-fit: E = cnt x 256 - hh, a lower bound *)
-        emit st (Cin { r = hi; k = h; cnt = true });
+        retired "CIN cnt";
         alu st SHL t hi (I 8);
         alu st SHR hi hi (I 8);
         alu st SUB t t (I (Cond_net.long_thr * 256));
-        alu st SUBC hi hi (I 0))
+        retired "SUBC")
       else (
       emit st (Ld { rd = lo; off = sv });
       alu st SUB lo a (R lo) (* d = (now - stamp) mod 2^16 *);
-      emit st (Cin { r = hi; k = h; cnt = true });
+      retired "CIN cnt";
       alu st SHL t hi (I 8);
       alu st SHR hi hi (I 8);
       let k0 = (Cond_net.long_thr * 256) + 1024 in
       alu st SUB t t (I k0);
-      alu st SUBC hi hi (I 0) (* base = cnt x 256 - k0: hi:t *);
+      retired "SUBC";
       alu st SUB lo lo (R t);
       alu st ADD t t (R lo);
-      alu st ADDC hi hi (I 0) (* E = base + ((d - base) mod 2^16) *));
+      retired "ADDC");
       emit st (Ldi { rd = lo; imm = r0 land 0xFFFF });
       alu st SUB lo lo (R t);
       emit st (Ldi { rd = t; imm = r0 lsr 16 });
-      alu st SUBC t t (R hi);
+      retired "SUBC";
       alu st MOV hi t (R 0);
       release st t;
       place st common;
@@ -6111,13 +6117,13 @@ let soft_stable st (l : Cond_net.long) (c : expr) =
         let nx = label st in
         emit st (Evt { rd = a; src = B.src_fired p });
         emit st (Bi { kind = Beq; ra = a; imm = 0; target = nx });
-        emit st (Cin { r = a; k = p; cnt = false });
+        emit st (Cin { r = a; k = p });
         place st nx;
-        emit st (Cin { r = a; k = p; cnt = false });
+        emit st (Cin { r = a; k = p });
         emit st (Time { rd = a });
         if stampless_lag > 0 then alu st SUB a a (I stampless_lag))
-      else emit st (Cin { r = a; k = p; cnt = false });
-      emit st (Cin { r = yv; k = y; cnt = true });
+      else emit st (Cin { r = a; k = p });
+      retired "CIN cnt";
       let r = alloc st in
       emit st (Evt { rd = r; src = B.src_fired p });
       alu st CMP 0 r (I 0);
@@ -6129,7 +6135,7 @@ let soft_stable st (l : Cond_net.long) (c : expr) =
       emit st (Ldi { rd = lo; imm = rc land 0xFFFF });
       alu st SUB lo lo (R r);
       emit st (Ldi { rd = r; imm = rc lsr 16 });
-      alu st SUBC r r (R yv);
+      retired "SUBC";
       release st yv;
       let hi = r in
       tail a hi lo ~h:None);
@@ -6312,7 +6318,7 @@ let hunt st fr (h : hunt) =
           let t2 = alloc st in
           alu st XOR t2 b (R lv);
           alu st SHR b b (I 1);
-          alu st SUBC lv lv (R lv);
+          retired "SUBC";
           alu st AND b t2 (I 1);
           release st t2
       | None -> ());
@@ -6711,7 +6717,7 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
             emit st (Rdp { rd = r; p = port });
             (* 0 / 1 -> 0 / 0xFFFF: C := bit 0, r := 0 - 0 - C *)
             emit st (Alu { f = SHR; rd = r; ra = r; b = I 1; aux = 0 });
-            emit st (Alu { f = SUBC; rd = r; ra = r; b = R r; aux = 0 }))
+            retired "SUBC")
           else if continuing <> None then
             (* r4-fuzz2: a transfer that continues the grid carries the
                level on (proto.mli Grid): the one the transfer before kept *)
@@ -6902,7 +6908,7 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
           | _ -> None
         and touches (o : B.op) =
           match o with
-          | Out { p; _ } | In { p; _ } | At { p } | Drv { p; _ } | Pcfg { p; _ } | Pabort { p } | Inc { p; _ } | Pstat { p; _ } | Rdp { p; _ } -> p = port
+          | Out { p; _ } | In { p; _ } | At { p } | Drv { p; _ } | Pcfg { p; _ } | Pabort { p } | Pstat { p; _ } | Rdp { p; _ } -> p = port
           | Call _ | Ret | Done | Fail _ | On _ | Off _ -> true
           | _ -> false
         and targets = lazy (List.filter_map (function C.Op o -> C.target o | C.Lab _ -> None) st.c.rev) in
@@ -6916,7 +6922,7 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
            the next wait would cut the ACK off before its bit *)
         let rec last_ours = function
           | C.Op (Out { p; f; _ }) :: _ when p = port -> f.tx && (not f.rep) && not f.keep
-          | C.Op (In { p; _ } | Pabort { p } | Pcfg { p; _ } | Drv { p; _ } | At { p } | Inc { p; _ }) :: _ when p = port -> false
+          | C.Op (In { p; _ } | Pabort { p } | Pcfg { p; _ } | Drv { p; _ } | At { p }) :: _ when p = port -> false
           | C.Op o :: rest when not (B.jumps o) -> last_ours rest
           | _ -> false
         in
@@ -6934,7 +6940,7 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
                 st.timed_ops <- o1 :: st.timed_ops;
                 st.attr <- (o1, (match List.assq_opt o0 st.attr with Some c -> c | None -> st.cat)) :: st.attr;
                 C.Op o1 :: mark (k - 1) rest
-            | C.Op (Out { p; _ } | In { p; _ } | Pabort { p } | Pcfg { p; _ } | Drv { p; _ } | At { p } | Inc { p; _ }) :: _ as rest when p = port -> rest
+            | C.Op (Out { p; _ } | In { p; _ } | Pabort { p } | Pcfg { p; _ } | Drv { p; _ } | At { p }) :: _ as rest when p = port -> rest
             | x :: rest -> x :: mark (k - 1) rest
             | [] -> []
           in
@@ -6957,7 +6963,7 @@ let rec transfer ?tab st name (line : line) ~recv (hunt_ : hunt option) (its : n
         if x.x_mode = Tours && cport = None then (
           let rec find ins = function
             | C.Op (Out { p; r; n; f; msb } as o0) :: _ when p = port && f.keep && f.rep && (not f.tx) && ins = 1 -> Some (B.Out { p; r; n; f = { f with rep = false }; msb }, o0)
-            | C.Op (In { p; _ } | Inc { p; _ }) :: rest when p = port -> find (ins + 1) rest
+            | C.Op (In { p; _ }) :: rest when p = port -> find (ins + 1) rest
             | C.Op o :: rest when plain o || (match o with Push _ | Pop _ -> true | _ -> false) -> find ins rest
             | C.Op (Out { p; _ } | Pcfg { p; _ }) :: rest when p <> port -> find ins rest
             | C.Lab _ :: rest when ins = 0 -> find ins rest (* the stream's end, after its read *)
@@ -7562,7 +7568,7 @@ let hoist_lead st (x : xfer) ~w0 ~w1 ~busy =
      port is idle as the step starts, or the step itself waits for it
      first, and the step has no other op on it *)
   let port = x.x_port in
-  let on_port (o : B.op) = match o with Out { p; _ } | At { p } | In { p; _ } | Drv { p; _ } | Pcfg { p; _ } | Pstat { p; _ } | Pabort { p } | Inc { p; _ } | Rdp { p; _ } -> p = port | _ -> false in
+  let on_port (o : B.op) = match o with Out { p; _ } | At { p } | In { p; _ } | Drv { p; _ } | Pcfg { p; _ } | Pstat { p; _ } | Pabort { p } | Rdp { p; _ } -> p = port | _ -> false in
   let waits_idle = List.exists (function B.Pcfg { p; reg = 3; sub; _ } -> p = port && sub = Pm.x_wait | _ -> false) wops in
   let others = List.exists (fun o -> on_port o && not (match o with B.Pcfg { reg = 3; sub; _ } -> sub = Pm.x_wait | Drv _ -> true | _ -> false)) wops in
   (* a monitored send's ON (its ~else_ on the port's mismatch) arms before
@@ -7736,7 +7742,7 @@ and lx_xfer st inner (line : line) its ~mark ~from ~at ~on_edge ~else_ =
   let theirs = recv && (on_edge <> None || chars || line.coding = Manchester) in
   if theirs && at <> None && line.coding = Manchester then no "on a Manchester line (its start is its first transition, either way: a port start event, hardware ask 6)";
   let is_item (o : B.op) = match o with Out { p; _ } -> p = port | _ -> false in
-  let is_in (o : B.op) = match o with In { p; _ } | Inc { p; _ } -> p = port | _ -> false in
+  let is_in (o : B.op) = match o with In { p; _ } -> p = port | _ -> false in
   let pending = ref [] in
   let hook w m f =
     let tag = ref false in
@@ -7871,7 +7877,7 @@ and lx_xfer st inner (line : line) its ~mark ~from ~at ~on_edge ~else_ =
     (match mark with
     | Some _ ->
         hook `After is_in (fun () ->
-            let bits = match List.find_opt is_in st.acc with Some (In { n = N b; _ }) -> b | Some (Inc { n; _ }) -> n | _ -> no "a mark on a receive whose first word has a run-time size" in
+            let bits = match List.find_opt is_in st.acc with Some (In { n = N b; _ }) -> b | _ -> no "a mark on a receive whose first word has a run-time size" in
             let k = ((bits - 1) * p) + sample + Rm.sync + Rm.lx_in_lag in
             let r = alloc st in
             emit st (Time { rd = r });
@@ -8113,12 +8119,12 @@ and step1 st ?(anchor = None) (n : node) =
       (match n with
       | Some n ->
           alux st CMP 0 lo (I (n land 0xFFFF)) 0;
-          alux st CMPC 0 hi (I ((n lsr 16) land 0xFFFF)) 0;
+          retired "CMPC";
           emit st (B { cc = Z; target = tmo })
       | None -> ());
       emit st (Addt { b = I q; base = 0 });
       alu st ADD lo lo (I q);
-      alu st ADDC hi hi (I 0);
+      retired "ADDC";
       emit st (Jmp { target = lp });
       (* elapsed into the var: on each exit (rev-lower 2: a timeout's
          before its steps, which may jump), the registers kept for the
@@ -8129,9 +8135,9 @@ and step1 st ?(anchor = None) (n : node) =
         if last then el_store ~r:tn st;
         alu st ADD t0 t0 (R lo);
         alu st SUB t0 t0 (R tn);
-        alu st SAR tn t0 (I 15);
+        retired "SAR";
         alu st SUB lo lo (R t0);
-        alu st SUBC hi hi (R tn);
+        retired "SUBC";
         release st tn;
         (* all 1s past the var's bits (rev-lower 4: 24 bits too; a
            timeout near 2^width may end a few cycles past it) *)
@@ -8514,7 +8520,7 @@ and step1 st ?(anchor = None) (n : node) =
       in
       for e = 0 to n - 1 do
         let r = alloc st in
-        emit st (Pop { rd = r; ch = ci; pair = false; nowait = false });
+        emit st (Pop { rd = r; ch = ci });
         List.iter
           (fun (id, k, start, len) ->
             (* the var word's bits that are in this entry *)
@@ -8546,7 +8552,7 @@ and step1 st ?(anchor = None) (n : node) =
       for k = 0 to chunks x.width - 1 do
         let w = eval_word st x k in
         let r, own = reg_of st w in
-        emit st (Push { ch = ci; rd = r; pair = false });
+        emit st (Push { ch = ci; rd = r });
         if own then release st r;
         release_w st w
       done
@@ -8556,7 +8562,7 @@ and step1 st ?(anchor = None) (n : node) =
       List.iter
         (fun w ->
           let r, own = reg_of st w in
-          emit st (Push { ch = ci; rd = r; pair = false });
+          emit st (Push { ch = ci; rd = r });
           if own then release st r)
         v.ws;
       release_ws st v.ws
@@ -8881,7 +8887,7 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
          the setup goes to the entry, where the first start's pre-run
          takes it before go (spi_mode1's controller: CS low, hold 10, the
          receive's 7 setup ops) *)
-      let port_of (o : B.op) = match o with Pcfg { p; _ } | Out { p; _ } | In { p; _ } | Drv { p; _ } | At { p } | Pabort { p } | Inc { p; _ } | Pstat { p; _ } -> Some p | _ -> None in
+      let port_of (o : B.op) = match o with Pcfg { p; _ } | Out { p; _ } | In { p; _ } | Drv { p; _ } | At { p } | Pabort { p } | Pstat { p; _ } -> Some p | _ -> None in
       let to_entry moved out =
         let mp = List.filter_map (function C.Op o -> port_of o | C.Lab _ -> None) moved in
         let me = List.map (function C.Op o -> B.effects o | C.Lab _ -> B.effects Nop) moved in
@@ -8910,7 +8916,7 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
            cycle takes it, as the pre-run's *)
         let untimed_start l before =
           let timed (o : B.op) =
-            match o with Out _ | In _ | At _ | Drv _ | Inc _ | Wait _ | Addt _ | Sett _ | Time _ | On _ | Off _ | Call _ | Ret -> true | _ -> false
+            match o with Out _ | In _ | At _ | Drv _ | Wait _ | Addt _ | Sett _ | Time _ | On _ | Off _ | Call _ | Ret -> true | _ -> false
           in
           (* the code from the nearest entry label to l, in order *)
           let rec back acc = function

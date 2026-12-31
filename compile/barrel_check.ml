@@ -70,7 +70,7 @@ let set_flags s (fl : Sem.flags) =
 let cc s c = Bt.to_bool (Sem.cc (flags s) c)
 
 let alu s (f : B.alu) rd ra b aux =
-  let v, fl = Sem.alu f ~rd:(w16 s.r.(rd)) ~a:(w16 s.r.(ra)) ~b:(w16 b) ~aux:(w16 aux) (flags s) in
+  let v, fl = Sem.alu f ~a:(w16 s.r.(ra)) ~b:(w16 b) ~aux:(w16 aux) (flags s) in
   set_flags s fl;
   Option.iter (fun v -> s.r.(rd) <- i16 v) v
 
@@ -122,13 +122,14 @@ let step s ~events =
     | Ld { rd; off } -> s.r.(rd) <- ld s off
     | St { rd; off } -> Hashtbl.replace s.page off s.r.(rd)
     | Ldx { rd; ra; off } -> s.r.(rd) <- table s.seed (s.r.(ra) + off)
-    | Push { ch; rd; pair } ->
-        ev s "push%d%s=%d" ch (if pair then "p" else "") s.r.(rd);
+    | Push { ch; rd } ->
+        ev s "push%d=%d" ch s.r.(rd);
         s.p <- draw s mod 16 = 0
-    | Pop { rd; ch; pair; nowait } ->
+    | Pop { rd; ch } ->
         let d = draw s in
-        if nowait && d mod 8 = 0 then (s.r.(rd) <- 0; s.p <- true) else (s.r.(rd) <- (d lsr 3) land m16; s.p <- false);
-        ev s "pop%d%s" ch (if pair then "p" else "")
+        s.r.(rd) <- (d lsr 3) land m16;
+        s.p <- false;
+        ev s "pop%d" ch
     | Out { p; r; n; f; msb } ->
         let k = count s n in
         (* the word as it goes out (wire order), and what it carries *)
@@ -141,17 +142,12 @@ let step s ~events =
         s.r.(r) <- align al k ((d lsr 3) land m16);
         s.p <- d mod 8 = 0;
         ev s "in%d/%d" p k
-    | Inc { ch; p; n; al } ->
-        let d = draw s in
-        ev s "in%d/%d" p n;
-        ev s "push%d=%d" ch (align al n ((d lsr 3) land m16));
-        s.p <- d mod 8 = 0
     | Pcfg { p; reg; sub; b } -> ev s "pcfg%d/%d/%d=%d" p reg sub (match b with R r -> s.r.(r) | I i -> i land m16)
     | Pstat { r; p } -> s.r.(r) <- draw s land 0xFF; ev s "pstat%d" p
-    | Cin { r; k; cnt } ->
+    | Cin { r; k } ->
         s.r.(r) <- (draw s lsr 3) land m16;
         s.p <- false;
-        ev s "cin%d%s" k (if cnt then "c" else "")
+        ev s "cin%d" k
     | Pabort { p } -> ev s "pabort%d" p
     | Time { rd } -> s.r.(rd) <- draw s land m16
     | Sett { ra } -> ev s "sett=%d" s.r.(ra)

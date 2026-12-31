@@ -188,7 +188,7 @@ let%expect_test "two programs over SPI, then the slot table" =
       ; done_
       ]
   in
-  (* thread 1: a 32-bit add with carry and a few logic ops; page 2 *)
+  (* thread 1: two adds and a few logic ops; page 2 *)
   let prog_b =
     A.
       [ ldi 0 0xfff0
@@ -196,7 +196,7 @@ let%expect_test "two programs over SPI, then the slot table" =
       ; ldi 2 0x0020
       ; ldi 3 0x0002
       ; add 0 0 2
-      ; alu B.ADDC 1 1 3
+      ; add 1 1 3
       ; xori 4 0 0x00ff
       ; ext 5 4 ~pos:4 ~len:4
       ; st 0 0
@@ -881,7 +881,7 @@ let rand_op rng ~lbl =
     let d = r ()
     and a = r ()
     and b = r () in
-    let op = List.nth_exn B.[ ADD; ADDC; SUB; SUBC; AND; OR; XOR; ANDN; SHL; SHR; SAR; SEL ] (n 12) in
+    let op = List.nth_exn B.[ ADD; SUB; AND; OR; XOR; ANDN; SHL; SHR ] (n 8) in
     A.alu op d a b, fact ~src:[ a; b ] ~dst:[ d ] ()
   | 2 ->
     let d = r ()
@@ -913,8 +913,8 @@ let rand_op rng ~lbl =
     A.ext d a ~pos:(n 16) ~len:(1 + n 16), fact ~src:[ a ] ~dst:[ d ] ()
   | 11 ->
     let d = r ()
-    and b = r () in
-    A.ins d b ~pos:(n 16) ~len:(1 + n 16), fact ~src:[ d; b ] ~dst:[ d ] ()
+    and a = r () in
+    A.par d a, fact ~src:[ a ] ~dst:[ d ] ()
   | 12 ->
     let d = r ()
     and a = r () in
@@ -1113,9 +1113,8 @@ let%expect_test "Bisa encode_a / decode_a round trip, every op form" =
         ; St { rd = 2; off = 7 }
         ; Ldx { rd = 3; ra = 4; off = 12 }
         ; Stx { rd = 5; ra = 6; off = 0x3ff }
-        ; Push { ch = 7; rd = 1; pair = true }
-        ; Pop { rd = 2; ch = 3; pair = false; nowait = true }
-        ; Pop { rd = 2; ch = 3; pair = true; nowait = false }
+        ; Push { ch = 7; rd = 1 }
+        ; Pop { rd = 2; ch = 3 }
         ; Out { p = 19; r = 3; n = N 16; f; msb = true }
         ; Out { p = 0; r = 7; n = Nr 6; f = no_flags; msb = false }
         ; At { p = 12 }
@@ -1128,7 +1127,6 @@ let%expect_test "Bisa encode_a / decode_a round trip, every op form" =
         ; Pcfg { p = 19; reg = 1; sub = 0; b = I 7 }
         ; Pstat { r = 5; p = 18 }
         ; Pabort { p = 9 }
-        ; Inc { ch = 1; p = 17; n = 3; al = Msb }
         ; Time { rd = 4 }
         ; Sett { ra = 3 }
         ; Addt { b = R 5; base = 1 }
@@ -1142,8 +1140,8 @@ let%expect_test "Bisa encode_a / decode_a round trip, every op form" =
         ; Pcfg { p = 25; reg = 8; sub = 0; b = I 0xabcd }
         ; Pstat { r = 3; p = 29 }
         ; Pabort { p = 30 }
-        ; Cin { r = 6; k = 2; cnt = false }
-        ; Cin { r = 1; k = 7; cnt = true }
+        ; Cin { r = 6; k = 2 }
+        ; Cin { r = 1; k = 7 }
         ; Wait { src0 = src_fired 5; src1 = src_level 2; target = 3 }
         ; On { entry = 1; src = src_fired 0; target = 2 }
         ; B { cc = NP; target = 4095 }
@@ -1159,7 +1157,7 @@ let%expect_test "Bisa encode_a / decode_a round trip, every op form" =
         ; Fail { e = 0xa5 }
         ; Wait { src0 = src_t; src1 = src_none; target = 0 }
         ; Wait { src0 = src_port 3 1; src1 = src_chan 2 1; target = 999 }
-        ; On { entry = 3; src = src_pin_low 4; target = 42 }
+        ; On { entry = 3; src = src_level 4; target = 42 }
         ; Off { mask = 9 }
         ]
   in
@@ -1184,7 +1182,7 @@ let run_prog ?(setup = fun _ -> ()) prog n =
   t, mem t 0 n
 ;;
 
-let%expect_test "ALU: shift carry, borrow, PAR, SEL, SET, chains, EXT INS BREV TST, EVT" =
+let%expect_test "ALU: shift carry, borrow, PAR, SET, EXT BREV, EVT" =
   let prog =
     A.
       [ ldi 0 0x8001
@@ -1192,9 +1190,7 @@ let%expect_test "ALU: shift carry, borrow, PAR, SEL, SET, chains, EXT INS BREV T
       ; set B.C 2
       ; alui B.SHR 3 0 4 (* 0800, C = bit 3 = 0 *)
       ; set B.C 4
-      ; alui B.SAR 5 0 1 (* c000, C = 1 *)
-      ; set B.C 6
-      ; st 1 0; st 2 1; st 3 2; st 4 3; st 5 4; st 6 5
+      ; st 1 0; st 2 1; st 3 2; st 4 3
       ; shli 1 0 0 (* by 0: 8001, C = 0, N = 1 *)
       ; set B.C 2
       ; set B.N 3
@@ -1217,50 +1213,16 @@ let%expect_test "ALU: shift carry, borrow, PAR, SEL, SET, chains, EXT INS BREV T
       ; par 4 3 (* 1, Z = 0 *)
       ; set B.Z 5
       ; st 1 16; st 2 17; st 4 18; st 5 19
-      ; ldi 0 0x1111
-      ; ldi 1 0x2222
-      ; cmpi 0 0x1111 (* Z = 1, C = 0 *)
-      ; sel 2 0 1
-      ; sel ~on_c:true 3 0 1
-      ; cmpi 0 0x2000 (* Z = 0, C = 1 *)
-      ; sel 4 0 1
-      ; sel ~on_c:true 5 0 1
-      ; st 2 20; st 3 21; st 4 22; st 5 23
       ; ldi 0 0xffff
-      ; ldi 1 1
       ; ldi 2 1
-      ; ldi 3 0
       ; add 0 0 2 (* 0, C = 1, Z = 1 *)
-      ; alu B.ADDC 1 1 3 (* 2, Z = 1 & 0 *)
-      ; set B.Z 4
-      ; cmp 0 0
-      ; alu B.CMPC 0 1 1 (* Z = 1 & 1 *)
+      ; set B.C 4
       ; set B.Z 5
-      ; ldi 6 0
-      ; cmp 6 6
-      ; alu B.CMPC 0 1 6 (* Z = 1 & 0 *)
-      ; set B.Z 7
-      ; st 0 24; st 1 25; st 4 26; st 5 27; st 7 28
-      ; ldi 0 0
-      ; ldi 1 1
-      ; ldi 2 1
-      ; ldi 3 0
-      ; sub 0 0 2 (* ffff, borrow *)
-      ; alu B.SUBC 1 1 3 (* 1 - 0 - 1 = 0 *)
-      ; st 0 29; st 1 30
+      ; st 0 24; st 4 26; st 5 27
       ; ldi 0 0xabcd
       ; ext 1 0 ~pos:4 ~len:8 (* bc *)
-      ; ldi 2 0xffff
-      ; ldi 3 0
-      ; ins 2 3 ~pos:4 ~len:4 (* ff0f *)
-      ; ldi 3 5
-      ; ins 0 3 ~pos:12 ~len:4 (* 5bcd *)
       ; brev 4 1 8 (* 3d *)
-      ; alui B.TST 0 1 3 (* bc & 3 = 0: Z *)
-      ; set B.Z 5
-      ; ldi 6 0
-      ; ins 6 3 ~pos:14 ~len:4 (* 4000 *)
-      ; st 1 31; st 2 32; st 0 33; st 4 34; st 5 35; st 6 36
+      ; st 1 31; st 4 34
       ; evt 0 B.src_always
       ; evt 1 B.src_none
       ; mov 2 0
@@ -1279,7 +1241,7 @@ let%expect_test "ALU: shift carry, borrow, PAR, SEL, SET, chains, EXT INS BREV T
     |}]
 ;;
 
-let%expect_test "DBNZ loop, WAIT target, ADDT now, POP nowait, RDP" =
+let%expect_test "DBNZ loop, WAIT target, ADDT now, POP, RDP" =
   let prog =
     A.
       [ ldi 0 5
@@ -1302,11 +1264,8 @@ let%expect_test "DBNZ loop, WAIT target, ADDT now, POP nowait, RDP" =
       ; time 2
       ; sub 3 2 1
       ; st 3 3 (* 8 + 200 + 8 *)
-      ; pop ~nowait:true 4 0 (* the host's word, P = 0 *)
-      ; set B.P 5
-      ; pop ~nowait:true 6 0 (* empty: 0, P = 1 *)
-      ; set B.P 7
-      ; st 4 4; st 5 5; st 6 6; st 7 7
+      ; pop 4 0 (* the host's word *)
+      ; st 4 4
       ; rdp 0 15 (* ui0 *)
       ; rdp 1 16 (* ui1 *)
       ; st 0 8; st 1 9
@@ -1359,9 +1318,9 @@ let%expect_test "CRC narrow / wide, msb / lsb: check values of 123456789" =
 ;;
 
 (* uio5 loops back to itself (TX with readback: a keep word returns the
-   bits read; the read point a = 4 is past the pad synchroniser). POP + OUT send channel 1's words, INC puts the read-back words
+   bits read; the read point a = 4 is past the pad synchroniser). POP + OUT send channel 1's words, IN + PUSH put the read-back words
    into channel 0; then OUT / IN with n from a register; alignments. *)
-let%expect_test "POP + OUT / INC round trip through a channel and a port; IN lsb / msb / raw, OUT msb, nr" =
+let%expect_test "POP + OUT / IN + PUSH round trip through a channel and a port; IN lsb / msb / raw, OUT msb, nr" =
   let t = create () in
   t.loop <- (fun out oe -> out land oe lor (lnot oe land 0xff));
   chan t 0 ~base:0x100 ~size:32;
@@ -1370,7 +1329,7 @@ let%expect_test "POP + OUT / INC round trip through a channel and a port; IN lsb
   let rb = fl ~tx:true ~keep:true () in
   let pass k (msb, al) =
     let l = "l" ^ Int.to_string k in
-    A.[ ldi 5 3; label l; pop 7 1; out ~f:rb ~msb 5 7 8; inc ~al 0 5 8; dbnz 5 l ]
+    A.[ ldi 5 3; label l; pop 7 1; out ~f:rb ~msb 5 7 8; in_ ~al 6 5 8; push 0 6; dbnz 5 l ]
   in
   let prog =
     port_cfg 5 ~mode:[ P.m_idle_lvl; P.m_idle_drv ] ~a:4 ~b:4

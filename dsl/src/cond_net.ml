@@ -318,7 +318,7 @@ let level_first (x : expr) = has_edge x && not (pulse x)
 type use =
   | Always
   | Never
-  | Pin_low of pin (* Bisa.src_pin_low: no entry *)
+  | Pin_low of pin (* no entry: the pin-low source, left at Bisa 9 (barrel_lower refuses it) *)
   | Level of int
   | Fired of int (* the entry's sticky rise *)
 

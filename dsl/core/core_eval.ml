@@ -34,7 +34,7 @@ module Make (C : Hardcaml.Comb.S) = struct
   let nofl = { S.z = C.gnd; c = C.gnd; n = C.gnd; p = C.gnd }
 
   let alu op a b ~aux =
-    match S.alu op ~rd:(k16 0) ~a ~b ~aux nofl with Some v, _ -> v | None, _ -> assert false
+    match S.alu op ~a ~b ~aux nofl with Some v, _ -> v | None, _ -> assert false
 
   let op2 (o : op2) a b =
     let open C in

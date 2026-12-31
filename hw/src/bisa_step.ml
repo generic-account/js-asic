@@ -68,7 +68,7 @@ module Make (C : Comb.S) = struct
     ; busy : t
     ; pflags : t list (* 20 x 5 *)
     ; q : t list (* 20 x 16 *)
-    ; pin_low : t
+    ; pin_low : t (* RDP's pin level (inverted) *)
     ; data : t
     ; room : t
     ; level : t
@@ -95,7 +95,7 @@ module Make (C : Comb.S) = struct
   let event e = concat_lsb (List.map e.pflags ~f:(fun f -> f <>:. 0))
 
   let source e src =
-    D.event_src ~txr:e.txr ~rxv:e.rxv ~event:(event e) ~pin_low:e.pin_low ~data:e.data ~room:e.room ~level:e.level
+    D.event_src ~txr:e.txr ~rxv:e.rxv ~event:(event e) ~data:e.data ~room:e.room ~level:e.level
       ~fired:e.fired ~treached:e.treached src
   ;;
 
@@ -119,7 +119,6 @@ module Make (C : Comb.S) = struct
     ; st' : st (* with the X effects; W's register load below *)
     ; ld : t (* rd := the data SRAM's word at W (LD LDX POP) *)
     ; ld_rd : t
-    ; nowait_empty : t
     ; mem_ren : t
     ; mem_wen : t
     ; mem_addr : t
@@ -129,7 +128,6 @@ module Make (C : Comb.S) = struct
     ; ch_sel : t
     ; c_rd : t
     ; c_rsel : t
-    ; c_rcnt : t
     ; (* W commands *)
       p_cmd : t
     ; p_port : t
@@ -167,7 +165,7 @@ module Make (C : Comb.S) = struct
     let cond = select port 4 3 ==:. 3 in
     let real = port <:. nports in
     let cond_ok = any [ B.op_pcfg; B.op_pcfgi; B.op_pstat; B.op_pabort; B.op_in ] in
-    let port_op = any [ B.op_out; B.op_outa; B.op_in; B.op_pcfg; B.op_pcfgi; B.op_pstat; B.op_pabort; B.op_drv; B.op_inc; B.op_rdp ] in
+    let port_op = any [ B.op_out; B.op_outa; B.op_in; B.op_pcfg; B.op_pcfgi; B.op_pstat; B.op_pabort; B.op_drv; B.op_rdp ] in
     let crc_ok = ~:(is B.op_crc &: bit w B.F.c_wide &: bit w (snd B.F.rd)) in
     (~:port_op |: real |: (cond &: cond_ok)) &: crc_ok
   ;;
@@ -193,10 +191,10 @@ module Make (C : Comb.S) = struct
 
   let zip_x m (a : x) (b : x) =
     { blocked = m a.blocked b.blocked; item = m a.item b.item; next_pc = m a.next_pc b.next_pc; st' = zip_st m a.st' b.st'
-    ; ld = m a.ld b.ld; ld_rd = m a.ld_rd b.ld_rd; nowait_empty = m a.nowait_empty b.nowait_empty
+    ; ld = m a.ld b.ld; ld_rd = m a.ld_rd b.ld_rd
     ; mem_ren = m a.mem_ren b.mem_ren; mem_wen = m a.mem_wen b.mem_wen; mem_addr = m a.mem_addr b.mem_addr
     ; mem_din = m a.mem_din b.mem_din; ch_push = m a.ch_push b.ch_push; ch_pop = m a.ch_pop b.ch_pop; ch_sel = m a.ch_sel b.ch_sel
-    ; c_rd = m a.c_rd b.c_rd; c_rsel = m a.c_rsel b.c_rsel; c_rcnt = m a.c_rcnt b.c_rcnt; p_cmd = m a.p_cmd b.p_cmd
+    ; c_rd = m a.c_rd b.c_rd; c_rsel = m a.c_rsel b.c_rsel; p_cmd = m a.p_cmd b.p_cmd
     ; p_port = m a.p_port b.p_port; p_op = m a.p_op b.p_op; p_f = m a.p_f b.p_f; p_fmask = m a.p_fmask b.p_fmask
     ; p_wd = m a.p_wd b.p_wd; p_wd_care = m a.p_wd_care b.p_wd_care; p_wdmask = m a.p_wdmask b.p_wdmask; p_rd = m a.p_rd b.p_rd
     ; at = m a.at b.at; c_cmd = m a.c_cmd b.c_cmd
@@ -236,9 +234,9 @@ module Make (C : Comb.S) = struct
     let src_val b = mux2 ib imm (reg b) in
     (* the default: nothing happens, the next op follows *)
     let base =
-      { blocked = gnd; item = gnd; next_pc = pc1; st' = st; ld = gnd; ld_rd = rd; nowait_empty = gnd
+      { blocked = gnd; item = gnd; next_pc = pc1; st' = st; ld = gnd; ld_rd = rd
       ; mem_ren = gnd; mem_wen = gnd; mem_addr = zero 10; mem_din = zero 16; ch_push = gnd; ch_pop = gnd; ch_sel = zero 3
-      ; c_rd = gnd; c_rsel = zero 3; c_rcnt = gnd; p_cmd = gnd; p_port = port; p_op = zero 2; p_f = zero fw; p_fmask = ones fw
+      ; c_rd = gnd; c_rsel = zero 3; p_cmd = gnd; p_port = port; p_op = zero 2; p_f = zero fw; p_fmask = ones fw
       ; p_wd = zero 16; p_wd_care = gnd; p_wdmask = ones 16; p_rd = zero nports; at = gnd
       ; c_cmd = gnd; c_op = zero 2; c_k = ck; c_fld = zero 3; c_fld_care = gnd; c_wd = zero 16; addr; tt_x = st.tt }
     in
@@ -256,7 +254,7 @@ module Make (C : Comb.S) = struct
       (* ALU, R and I *)
       List.map B.alu_ops ~f:(fun f ->
         let auxv = imm (* aux = word 15:0 in both forms (bisa.ml, r4-single) *) in
-        let v, fl = D.alu f ~rd:(reg rd) ~a:(reg ra) ~b:(src_val rb) ~aux:auxv st.fl in
+        let v, fl = D.alu f ~a:(reg ra) ~b:(src_val rb) ~aux:auxv st.fl in
         ( is (B.alu_code f)
         , let x = flags fl base in
           match v with
@@ -285,11 +283,7 @@ module Make (C : Comb.S) = struct
       ; ( is B.op_push
         , block ~:(e.t_ok) { base with ch_push = vdd; ch_sel = rb; mem_wen = e.t_ok; mem_addr = e.t_addr; mem_din = reg rd } )
       ; ( is B.op_pop
-        , let nowait = bit imm B.F.m_nowait in
-          let x = { base with ch_pop = vdd; ch_sel = rb; mem_ren = e.t_ok; mem_addr = e.t_addr; ld = e.t_ok } in
-          let x = { x with nowait_empty = nowait &: ~:(e.t_ok) } in
-          let x = mux2_x nowait (flags { st.fl with p = ~:(e.t_ok) } x) x in
-          block (~:nowait &: ~:(e.t_ok)) x )
+        , block ~:(e.t_ok) { base with ch_pop = vdd; ch_sel = rb; mem_ren = e.t_ok; mem_addr = e.t_addr; ld = e.t_ok } )
       ]
       @ (* ports *)
       let txr = pbit e.txr
@@ -332,13 +326,10 @@ module Make (C : Comb.S) = struct
           let x = wr rd v (flags { st.fl with p = pbit (event e) } base) in
           block ~:rxv { x with p_rd = onehot5 port } )
       ; ( is B.op_in &: cond
-        , let cnt = bit pf 1 in
-          let x = wr rd e.c_q (flags { st.fl with p = gnd } base) in
-          let x = { x with c_rd = vdd; c_rsel = ck; c_rcnt = cnt } in
-          let x =
-            mux2_x cnt x { x with c_cmd = vdd; c_op = of_int ~width:2 Cond.op_clr; c_wd = zero 8 @: binary_to_onehot ck }
-          in
-          block (~:cnt &: ~:(mux ck (bits_lsb e.fired))) x )
+        , let x = wr rd e.c_q (flags { st.fl with p = gnd } base) in
+          block
+            ~:(mux ck (bits_lsb e.fired))
+            { x with c_rd = vdd; c_rsel = ck; c_cmd = vdd; c_op = of_int ~width:2 Cond.op_clr; c_wd = zero 8 @: binary_to_onehot ck } )
       ; ( (is B.op_pcfg |: is B.op_pcfgi) &: ~:cond
         , let i = is B.op_pcfgi in
           let reg3 = mux2 i (uresize (fld w B.F.ci_reg) 2) (sel_bottom aux 2) in
@@ -378,13 +369,6 @@ module Make (C : Comb.S) = struct
       ; is B.op_pabort &: ~:cond, { base with p_cmd = vdd; p_op = of_int ~width:2 Tport.op_stop; p_fmask = zero fw }
       ; ( is B.op_pabort &: cond
         , { base with c_cmd = vdd; c_op = of_int ~width:2 Cond.op_clr; c_wd = binary_to_onehot ck @: binary_to_onehot ck } )
-      ; ( is B.op_inc
-        , let n = uresize pn 5 +:. 1 in
-          let v = align (abit B.F.a_raw) (abit B.F.a_msb) n (pword e.q) in
-          let x = flags { st.fl with p = pbit (event e) } base in
-          block
-            (~:rxv |: ~:(e.t_ok))
-            { x with ch_push = rxv; ch_sel = rd; mem_wen = rxv &: e.t_ok; mem_addr = e.t_addr; mem_din = v; p_rd = onehot5 port } )
       ; is B.op_time, wr rd e.time base
       ; is B.op_sett, { base with st' = { base.st' with tt = reg ra } }
       ; ( is B.op_addt
@@ -471,11 +455,8 @@ module Make (C : Comb.S) = struct
     in
     let wd = mux2 x.at at_wd x.p_wd in
     let f = mux2 x.at at_f x.p_f in
-    let ldv = mux2 x.nowait_empty (zero 16) e.mem_dout in
     let st_ok =
-      { x.st' with
-        regs = List.mapi x.st'.regs ~f:(fun j r -> mux2 ((x.ld |: x.nowait_empty) &: (x.ld_rd ==:. j)) ldv r)
-      }
+      { x.st' with regs = List.mapi x.st'.regs ~f:(fun j r -> mux2 (x.ld &: (x.ld_rd ==:. j)) e.mem_dout r) }
     in
     (* refused: the op did not happen *)
     { st_f = mux2_st retry st0 st_ok; retry; pc_f = mux2 retry x.addr x.next_pc; wd; f }

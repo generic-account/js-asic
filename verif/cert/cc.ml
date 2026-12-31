@@ -742,16 +742,16 @@ let with_src (e : St.env_x) src (b : S.t) : St.env_x =
   | S_room c -> { e with room = set_bit e.room c b }
   | S_level k -> { e with level = set_bit e.level k b }
   | S_fired k -> { e with fired = set_bit e.fired k b }
-  | S_pin_low p -> { e with pin_low = set_bit e.pin_low p b }
   | S_t -> { e with treached = b }
   | S_event p -> { e with pflags = List.mapi (fun i f -> if i = p then S.ite b (S.of_int ~width:5 1) (S.zero 5) else f) e.pflags }
   | S_always | S_never | S_free -> e
 
-let exec px (op : B.op) ~(t : Lin.t) ?(q = k0 16) ?(pop_word = k0 16) ?(treached = S.fls) ?(data = S.ones 8) ?(room = S.ones 8) ?(srcv = []) () =
+let exec px (op : B.op) ~(t : Lin.t) ?(q = k0 16) ?(pop_word = k0 16) ?(treached = S.fls) ?(data = S.ones 8) ?(room = S.ones 8) ?(srcv = []) ?(pins_low = []) () =
   let isa = px.isa in
   let word = S.of_int ~width:32 (B.encode_a op) in
   let e = env_x px ~x:(x_of t) ~q ~treached ~data ~room in
   let e = List.fold_left (fun e (src, v) -> with_src e src v) e srcv in
+  let e = List.fold_left (fun (e : St.env_x) (p, v) -> { e with pin_low = set_bit e.pin_low p v }) e pins_low in
   let x = St.exec ~st:isa.st ~word ~addr:(S.of_int ~width:12 isa.pc) ~e in
   if S.to_bool x.blocked <> Some false && not (valid (S.bnot x.blocked)) then unsup "op %d (%s) blocks on what the validator gave it" isa.pc (B.show op);
   (* LDX: a constant table's word (the region the image loads), or a
@@ -824,7 +824,7 @@ let ev_te px src : Lin.t option =
       match flag_times (port_k px p) with
       | [] -> None
       | f :: r -> let f = List.fold_left (fun a b -> if dle a b then a else b) f r in Some (Lin.addk (unrel px (TS.readable ~deposit:(rel px f))) x_off))
-  | S_t | S_always | S_never | S_free | S_pin_low _ -> unsup "an event source %d" src
+  | S_t | S_always | S_never | S_free -> unsup "an event source %d" src
 
 let is_world src = match B.decode_src src with S_fired _ | S_level _ | S_data _ | S_room _ -> true | _ -> false
 
@@ -927,7 +927,7 @@ let race ?(advance = true) px ~(t0 : Lin.t) ~(t : Lin.t) ~(bound : Lin.t) =
 
 exception Cut of string
 
-let port_of_op (op : B.op) = match op with B.Out { p; _ } | B.In { p; _ } | B.Pstat { p; _ } | B.Pabort { p } | B.At { p } | B.Drv { p; _ } | B.Inc { p; _ } -> Some p | _ -> None
+let port_of_op (op : B.op) = match op with B.Out { p; _ } | B.In { p; _ } | B.Pstat { p; _ } | B.Pabort { p } | B.At { p } | B.Drv { p; _ } -> Some p | _ -> None
 
 (* the ISA consumes the core's commands; stops at an op that needs one not
    yet made (or WAIT, DONE, FAIL) *)
@@ -1028,7 +1028,7 @@ let rec drain px =
           pt.at_due <- Some (Lin.addk tl (-1));
           go ()
       | Some _ -> mismatch "op %d: AT where the core puts no item at a time" isa.pc)
-  | B.Cin _ | B.Inc _ | B.Pstat _ ->
+  | B.Cin _ | B.Pstat _ ->
       unsup "op %d %s" isa.pc (B.show op)
   (* CALL / RET (core_lower's shared code: one level, LR): Bisa_step's
      rules, the default below; a RET's target is LR's value, a constant
@@ -1042,7 +1042,7 @@ let rec drain px =
       go ()
   | B.Rdp { p; _ } ->
       let t = issue px op in
-      let _ = exec px op ~t ~srcv:[ (B.src_pin_low p, S.bnot (pin_val px p)) ] () in
+      let _ = exec px op ~t ~pins_low:[ (p, S.bnot (pin_val px p)) ] () in
       go ()
   | B.Pabort { p } -> (
       if B.is_cond_port p then unsup "a cond PABORT";
@@ -1221,8 +1221,7 @@ let rec drain px =
           isa.ops <- 0;
           go ()
       | Some _ -> mismatch "op %d: IN where the core puts an item" isa.pc)
-  | B.Push { ch; rd; pair; _ } -> (
-      if pair then unsup "a pair PUSH";
+  | B.Push { ch; _ } -> (
       let cn = chan_ix px ch in
       match Queue.take_opt cn.ccq with
       | None -> ()
@@ -1237,8 +1236,7 @@ let rec drain px =
           isa.ops <- 0;
           go ()
       | Some _ -> mismatch "op %d: PUSH where the core pops" isa.pc)
-  | B.Pop { ch; pair; nowait; _ } -> (
-      if pair || nowait then unsup "a pair / nowait POP";
+  | B.Pop { ch; _ } -> (
       let cn = chan_ix px ch in
       match Queue.take_opt cn.ccq with
       | None -> ()

@@ -101,7 +101,7 @@ module Hz = struct
   (* register words read: the A operand (pa's word; a wide CRC the whole
      pair) and the B operand (rb's word), as Bisa.effects has them (the
      decoder's [rd_a] / [rd_b]): no false RAW on a field that holds no
-     register (PCFGI's reg, INC's channel) *)
+     register (PCFGI's reg) *)
   let reads (d : Signal.t Ctl.t) =
     let wide = d.crc &: d.crc_wide in
     en (d.rd_a &: ~:wide) (words d.pa) |: en d.rd_b (words d.rb) |: en wide (pair d.pa)
@@ -387,7 +387,6 @@ module O = struct
     ; c_k : 'a [@bits 3]
     ; c_fld : 'a [@bits 3]
     ; c_rsel : 'a [@bits 3] (* its read select, from X *)
-    ; c_rcnt : 'a
     ; c_rd : 'a (* X reads rdata (CIN) *)
     ; tbase : 'a [@bits 16]
     ; running : 'a [@bits threads]
@@ -531,8 +530,7 @@ let create_probed (i : _ I.t) : _ O.t * probe =
     for p = 0 to ports - 1 do
       a.(Bisa.src_port p 0) <- bit i.p_txr p;
       a.(Bisa.src_port p 1) <- bit i.p_rxv p;
-      a.(Bisa.src_port p 2) <- bit p_event p;
-      a.(Bisa.src_pin_low p) <- bit i.p_watch p
+      a.(Bisa.src_port p 2) <- bit p_event p
     done;
     for c = 0 to Bchan.channels - 1 do
       a.(Bisa.src_chan c 0) <- bit i.ch_has_data c;
@@ -636,36 +634,29 @@ let create_probed (i : _ I.t) : _ O.t * probe =
   let c_k = select c.port 2 0 in
   let c_level_x = mux c_k (bits_lsb i.c_level)
   and c_fired_x = mux c_k (bits_lsb i.c_fired) in
-  let cin_cnt = is_c &: bit c.p_flags 1 (* CIN cnt: the pf keep bit *) in
   let cond = mux c.cc [ vdd; z; ~:z; cf; ~:cf; nf; pf; ~:pf ] in
   let tr_x = pick treached tidx in
   let ev0 = ev c.src0 tr_x
   and ev1 = ev c.src1 tr_x in
-  (* adder: SUB / CMP: a + ~b + 1, C = borrow; SUBC / CMPC: a + ~b + ~C *)
+  (* adder: SUB / CMP: a + ~b + 1, C = borrow *)
   let b_in = mux2 c.sub ~:bop bop |: repeat c.dbnz 16 in
-  let cin = mux2 c.carry (cf ^: c.sub) c.sub in
-  let sum = uresize a 17 +: uresize b_in 17 +: uresize cin 17 in
+  let sum = uresize a 17 +: uresize b_in 17 +: uresize c.sub 17 in
   let add_c = msb sum ^: c.sub in
   (* shift amount and mask length: constants of the word, b, or rs (nr) *)
   let nm1r = select bx 3 0 -:. 1 in
   let shk = mux c.k_src [ c.sh_k; select bop 3 0; ~:nm1r; c.sh_k ] in
   let lenm1 = mux2 c.len_nr nm1r c.sh_len in
   let mask = log_shift srl (ones 16) ~:lenm1 in
-  (* right shifter (SHR SAR EXT BREV, IN's alignment): {x, 0} >> k, the
+  (* right shifter (SHR EXT BREV, IN's alignment): {x, 0} >> k, the
      bit below the result is C (the last bit out) *)
   let pq = mux2 is_c i.c_q (pword i.p_q) in
   let xr = mux c.r_in [ a; reverse a; pq; reverse pq ] in
-  let r18 = log_shift sra ((c.sar &: msb xr) @: xr @: gnd) shk in
+  let r18 = log_shift srl (gnd @: xr @: gnd) shk in
   let right = select r18 16 1 &: mask
   and right_c = lsb r18 in
-  (* left shifter (SHL, INS): {0, x} << k, the bit above is C *)
+  (* left shifter (SHL): {0, x} << k, the bit above is C *)
   let l17 = log_shift sll (gnd @: (a &: mask)) shk in
-  let left16 = sel_bottom l17 16 in
-  let ins_rng =
-    let top = uresize shk 5 +: uresize lenm1 5 in
-    concat_lsb (List.init 16 ~f:(fun j -> (shk <=:. j) &: (top >=:. j)))
-  in
-  let left = mux2 c.ins (bx &: ~:ins_rng |: left16) left16 in
+  let left = sel_bottom l17 16 in
   let pin_lvl = ~:(pbit i.p_watch) in
   let bitv = mux c.bsrc [ cond; ev0; pin_lvl; gnd ] in
   let parity = List.reduce_exn (bits_lsb a) ~f:( ^: ) in
@@ -681,7 +672,6 @@ let create_probed (i : _ I.t) : _ O.t * probe =
       ; right
       ; a
       ; bop
-      ; mux2 (mux2 c.sel_c cf z) a bop
       ; uresize bitv 16
       ; uresize parity 16
       ]
@@ -696,10 +686,10 @@ let create_probed (i : _ I.t) : _ O.t * probe =
   let new_flags =
     let we k = bit c.fl_we k in
     concat_lsb
-      [ mux2 (we 0) (mux2 c.z_chain (z &: zres) zres) z
+      [ mux2 (we 0) zres z
       ; mux2 (we 1) alu_c cf
       ; mux2 (we 2) (msb alu_res) nf
-      ; mux2 (we 3) (mux2 (c.fl_src ==:. Bdecode.Flsrc.pop) ~:(i.ch_t_ok) (pbit p_event)) pf
+      ; mux2 (we 3) (pbit p_event) pf
       ]
   in
   let imm8 = uresize c.imm8 16 in
@@ -709,17 +699,15 @@ let create_probed (i : _ I.t) : _ O.t * probe =
   let p_item = is_p Bdecode.Pop.out |: is_p Bdecode.Pop.at |: is_p Bdecode.Pop.drive in
   let txr_x = is_c |: pbit i.p_txr
   and rxv_x = mux2 is_c c_fired_x (pbit i.p_rxv) in
-  (* the thread's channel request (to Bchan; t_ok comes back): INC only
-     asks when its port has the result, so a refused port never moves a
-     pointer *)
+  (* the thread's channel request (to Bchan; t_ok comes back) *)
   let ch_pop_x = vx &: is_ch Bdecode.Chop.pop in
-  let ch_push_x = vx &: is_ch Bdecode.Chop.push &: (~:(c.fused) |: rxv_x) in
+  let ch_push_x = vx &: is_ch Bdecode.Chop.push in
   let blocked =
     (p_item &: ~:txr_x)
-    |: (is_p Bdecode.Pop.in_ &: ~:rxv_x &: ~:cin_cnt)
+    |: (is_p Bdecode.Pop.in_ &: ~:rxv_x)
     |: (is_p Bdecode.Pop.cfg &: pbit i.p_busy)
     |: (is_ch Bdecode.Chop.push &: ~:(i.ch_t_ok))
-    |: (is_ch Bdecode.Chop.pop &: ~:(c.nowait) &: ~:(i.ch_t_ok))
+    |: (is_ch Bdecode.Chop.pop &: ~:(i.ch_t_ok))
     |: (c.wait &: ~:ev0 &: ~:ev1)
   in
   let go = vx &: ~:blocked in
@@ -807,8 +795,8 @@ let create_probed (i : _ I.t) : _ O.t * probe =
   let ch_req = is_ch Bdecode.Chop.push |: is_ch Bdecode.Chop.pop in
   let mem_addr = mux2 ch_req i.ch_t_addr direct in
   (* yield (1P packages with the token, F3; Chip_pkg.Issue_rule.Yield):
-     the request is an op that goes (a blocked one, and an INC whose port
-     has no result, leave the port to the host); else as 2P *)
+     the request is an op that goes (a blocked one leaves the port to the
+     host); else as 2P *)
   let yield = Chip_pkg.Pkg.yields pkg in
   let mem_ren = go &: (c.mem_ld |: if yield then ch_pop_x else is_ch Bdecode.Chop.pop) in
   let mem_wen = go &: (c.mem_st |: if yield then ch_push_x else is_ch Bdecode.Chop.push) in
@@ -822,8 +810,8 @@ let create_probed (i : _ I.t) : _ O.t * probe =
     then vx &: (c.mem_ld |: c.mem_st |: ch_req)
     else gnd
   in
-  (* PUSH: rd (the B read); INC: IN's aligned result *)
-  let mem_din = mux2 c.fused alu_res bx in
+  (* PUSH: rd (the B read) *)
+  let mem_din = bx in
   (* ports: the instruction's fields are registered at the end of X; W
      translates them into one Tport bus command (tport.ml section 2,
      Bisa section 2):
@@ -837,12 +825,12 @@ let create_probed (i : _ I.t) : _ O.t * probe =
        PCFG   CFG, f = {sub, reg} (f[8:2], f[1:0]), wd = r
        PSTAT  CLR of the flags it read in X
        PABORT STOP
-     IN / INC take the result with rd in W. An item that finds txr = 0 in
+     IN takes the result with rd in W. An item that finds txr = 0 in
      W (it was 1 in X) is not accepted by the port; it replays. *)
   let pflags = split_lsb ~part_width:Tport.nflags i.p_flags in
   let fl_x = pmux c.port pflags ~default:(zero Tport.nflags) in
   (* a port command in W; on a pseudo-port also CIN (its CLR) *)
-  let p_cmd = go &: (c.p_op <>:. Bdecode.Pop.none) &: (~:(is_p Bdecode.Pop.in_) |: (is_c &: ~:cin_cnt)) in
+  let p_cmd = go &: (c.p_op <>:. Bdecode.Pop.none) &: (~:(is_p Bdecode.Pop.in_) |: is_c) in
   let wp_v = r p_cmd
   and wp_port = r c.port
   and wp_op = r c.p_op
@@ -964,9 +952,7 @@ let create_probed (i : _ I.t) : _ O.t * probe =
   let w_we = r (go &: (c.wr |: c.crc)) in
   let w_pairw = r (c.crc &: c.crc_wide) in
   let w_reg = r c.rd in
-  let w_src =
-    r (mux2 (c.nowait &: ~:(i.ch_t_ok)) (of_int ~width:2 Bdecode.Wsrc.zero) c.wsrc)
-  in
+  let w_src = r c.wsrc in
   let w_res = r res16 in
   w_res_fwd <== w_res;
   w_early <== ~:((w_src ==:. Bdecode.Wsrc.mem) |: (w_src ==:. Bdecode.Wsrc.crc));
@@ -985,7 +971,7 @@ let create_probed (i : _ I.t) : _ O.t * probe =
   w_data
   <== mux
         w_src
-        [ w_res @: w_res; i.mem_dout @: i.mem_dout; mux2 w_pairw crc_out (crc16 @: crc16); zero 32 ];
+        [ w_res @: w_res; i.mem_dout @: i.mem_dout; mux2 w_pairw crc_out (crc16 @: crc16) ];
   (* host read back (registered) *)
   let bits_of l = uresize (concat_lsb l) 8 in
   let tsel = select (off -:. 0x10) 4 2 in
@@ -1040,7 +1026,6 @@ let create_probed (i : _ I.t) : _ O.t * probe =
   ; c_k = select wp_port 2 0
   ; c_fld = select wp_aux 2 0
   ; c_rsel = c_k
-  ; c_rcnt = cin_cnt
   ; c_rd = vx &: is_c &: is_p Bdecode.Pop.in_
   ; tbase = time
   ; running = concat_lsb running

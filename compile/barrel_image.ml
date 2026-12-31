@@ -29,8 +29,9 @@
    and a ready copy after the code and the boot, and per thread entry its
    ready cycle (section below). Data SRAM: the pages from word 0 (16-word pages, each thread
    ceil(page/16) of them, zeroed), then the LDX tables, then the channel
-   rings (a FIFO of w <= 8 bits whose code moves pairs is packed: two
-   values a ring word; otherwise one value per 16 bits of w), each
+   rings (one value per 16 bits of w; with the bytes capability two
+   byte values a ring word; the pair-packed FIFOs went with the PUSH /
+   POP pair hints and INC at Bisa 9), each
    rounded up to 2^k words and placed at a multiple of its size, largest
    first (bchan.ml's rings; Bhost version 11). Slot table:
    each thread its slot count (the compiler's, ISA A), spread over the 8
@@ -158,13 +159,13 @@ let x_rnet = Js_asic.Tport.x_rnet
 
 (* the pins an op uses as ports: its port field (not a cond pseudo-port),
    its port and pin event sources (Bisa section 1) *)
-let src_pin s = if s < 20 then Some s else if s >= 32 && s < 52 then Some (s - 32) else if s >= 64 && s < 84 then Some (s - 64) else if s >= 96 && s < 116 then Some (s - 96) else None
-let map_src f s = if s < 20 then f s else if s >= 32 && s < 52 then 32 + f (s - 32) else if s >= 64 && s < 84 then 64 + f (s - 64) else if s >= 96 && s < 116 then 96 + f (s - 96) else s
+let src_pin s = if s < 20 then Some s else if s >= 32 && s < 52 then Some (s - 32) else if s >= 64 && s < 84 then Some (s - 64) else None
+let map_src f s = if s < 20 then f s else if s >= 32 && s < 52 then 32 + f (s - 32) else if s >= 64 && s < 84 then 64 + f (s - 64) else s
 
 let op_pins (o : B.op) =
   match o with
   | Pcfg { p; _ } | Pstat { p; _ } | Pabort { p } when B.is_cond_port p -> []
-  | Pcfg { p; _ } | Out { p; _ } | In { p; _ } | Drv { p; _ } | At { p } | Pabort { p } | Inc { p; _ } | Pstat { p; _ } | Rdp { p; _ } -> [ p ]
+  | Pcfg { p; _ } | Out { p; _ } | In { p; _ } | Drv { p; _ } | At { p } | Pabort { p } | Pstat { p; _ } | Rdp { p; _ } -> [ p ]
   | Wait { src0; src1; _ } -> List.filter_map src_pin [ src0; src1 ]
   | On { src; _ } | Evt { src; _ } -> Option.to_list (src_pin src)
   | _ -> []
@@ -179,7 +180,6 @@ let map_op f (o : B.op) : B.op =
   | Drv x -> Drv { x with p = f x.p }
   | At { p } -> At { p = f p }
   | Pabort { p } -> Pabort { p = f p }
-  | Inc x -> Inc { x with p = f x.p }
   | Pstat x -> Pstat { x with p = f x.p }
   | Rdp x -> Rdp { x with p = f x.p }
   | Wait x -> Wait { x with src0 = map_src f x.src0; src1 = map_src f x.src1 }
@@ -344,9 +344,9 @@ let setup_segment (prog : B.op array) pc =
   (seg, split_setup seg)
 
 (* what a thread's timing starts from: its first port item (OUT, IN, AT,
-   DRV, INC), WAIT, or timer op (ADDT, SETT, TIME: a hold counts
+   DRV), WAIT, or timer op (ADDT, SETT, TIME: a hold counts
    from there) *)
-let first_item (o : B.op) = match o with Out _ | In _ | At _ | Drv _ | Inc _ | Wait _ | Addt _ | Sett _ | Time _ -> true | _ -> false
+let first_item (o : B.op) = match o with Out _ | In _ | At _ | Drv _ | Wait _ | Addt _ | Sett _ | Time _ -> true | _ -> false
 
 (* The cycles from go's slot-0 cycle (cycle 0 of the slot table) to the
    first item's reaching its port, from [pc], for a thread with [k] slots
@@ -426,7 +426,7 @@ let ready_cycles ?(first = 0) (prog : B.op array) pc k =
    Barrel_lower's hold chain). JS_BARREL_HOLD_TRIM=0: off. *)
 let hold_effect (o : B.op) =
   match o with
-  | Drv _ | Rdp _ | Out _ | In _ | At _ | Inc _ | Time _ | Evt _ | Cin _ | Sett _ | Addt _ | Pstat _ | Push _ | Pop _ | Done | Fail _ -> true
+  | Drv _ | Rdp _ | Out _ | In _ | At _ | Time _ | Evt _ | Cin _ | Sett _ | Addt _ | Pstat _ | Push _ | Pop _ | Done | Fail _ -> true
   | _ -> false
 
 let trim_holds (prog : B.op array) ~lo ~hi ~k =
@@ -709,7 +709,6 @@ let rec build ?(caps = Barrel_caps.none) ?(asks = []) ?(bank = []) ?(limit = max
                     match o with
                     | Push x -> Push { x with ch = ch x.ch }
                     | Pop x -> Pop { x with ch = ch x.ch }
-                    | Inc x -> Inc { x with ch = ch x.ch }
                     | Wait x -> Wait { x with src0 = src x.src0; src1 = src x.src1 }
                     | On x -> On { x with src = src x.src }
                     | Evt x -> Evt { x with src = src x.src }
@@ -1069,22 +1068,11 @@ let rec build ?(caps = Barrel_caps.none) ?(asks = []) ?(bank = []) ?(limit = max
   let shared_off tid j = shared_at + j - page_of tid in
   (* /lx-data *)
   let pow2 n = let rec go k = if k >= n then k else go (2 * k) in go 1 in
-  (* packing: a byte FIFO whose code moves pairs *)
-  let packed = Hashtbl.create 8 in
-  (* a pair also moves as one 16-bit port word (INC of a byte channel) *)
-  let width_of c = List.find_map (fun (c', (ch : Ir.channel), _) -> if c' = c then Some ch.chan_width else None) !chans in
-  Array.iter
-    (fun (o : B.op) ->
-      match o with
-      | Push { ch; pair = true; _ } | Pop { ch; pair = true; _ } -> Hashtbl.replace packed ch ()
-      | Inc { ch; n; _ } when n > 8 && width_of ch = Some 8 -> Hashtbl.replace packed ch ()
-      | _ -> ())
-    prog;
   let byte_rings = ref [] in
   let rings =
     List.map
       (fun (c, (ch : Ir.channel), tid) ->
-        let pk = Hashtbl.mem packed c && ch.chan_width <= 8 in
+        let pk = false (* no op moves a byte pair (Bisa 9) *) in
         (* the bytes capability: every byte FIFO two a ring word, whatever its code moves *)
         let bytes = caps.Barrel_caps.bytes && (not pk) && ch.chan_width <= 8 && ch.chan_depth > 1 in
         if bytes then byte_rings := (ch.chan_name, ch.chan_depth) :: !byte_rings;

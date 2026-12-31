@@ -699,7 +699,7 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
     let sflags = List.fold_left (fun m (k, v) -> E.IM.add k (match List.assoc_opt v vars with Some _ when List.mem (v, 0) lv -> S.bit (wv (v, 0)) 0 | _ -> fl (Printf.sprintf "sf%d" k)) m) E.IM.empty cert.flags in
     let st =
       { X.r; fl = { z = fl "Z"; c = fl "C"; n = fl "N"; p = fl "P" }; pc = c.addr; lr = c.key.lr; page = !page; ons = Array.of_list c.key.ons; ports; sflags; evs = []; cond = []; run = 0;
-        samples = E.SM.empty; pos = E.SM.empty; fuel = 6000; ns = ""; fired = false; cph = E.IM.empty }
+        samples = E.SM.empty; pos = E.SM.empty; fuel = 6000; ns = ""; fired = false }
     in
     (* a loop head: its relations put the loop's symbols in their places *)
     match c.ir.lp with
@@ -1049,7 +1049,7 @@ let run_instance ?(log = fun (_ : string) -> ()) (solver : S.Solver.s) (cert : C
       let st0 =
         { X.r = Array.init 8 (fun i -> S.var (Printf.sprintf "j.pre.r%d" i) 16); fl = { z = S.var "j.pre.Z" 1; c = S.var "j.pre.C" 1; n = S.var "j.pre.N" 1; p = S.var "j.pre.P" 1 };
           pc = addr; lr = None; page = E.IM.empty; ons = Array.make 4 None; ports = E.IM.empty; sflags = E.IM.empty; evs = []; cond = []; run = 0; samples = E.SM.empty;
-          pos = E.SM.empty; fuel = 100; ns = ""; fired = false; cph = E.IM.empty }
+          pos = E.SM.empty; fuel = 100; ns = ""; fired = false }
       in
       let run order =
         List.fold_left

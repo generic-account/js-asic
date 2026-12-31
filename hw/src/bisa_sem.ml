@@ -14,13 +14,12 @@
    or IN's alignment computes (docs/single-source.md). Words are 16 bits,
    flags 1 bit. Where section 3 is silent the rule is written here and in
    bisa.ml, and follows the RTL:
-   - ADDC, SUBC and CMPC chain Z (Z := Z and the result is 0); C is the
-     carry (ADD, ADDC) or the borrow (SUB, SUBC, CMP, CMPC);
-   - EXT, INS and BREV set Z N; SEL, SET write no flags; PAR sets Z
-     only (Z = even parity); TST, CMP, CMPC write no register;
-   - SHL SHR SAR shift by b's low 4 bits; C = the last bit out (0 for a
-     shift by 0);
-   - the aux of an op that takes one (SEL SET EXT INS BREV) is word bits
+   - C is the carry (ADD) or the borrow (SUB, CMP);
+   - EXT and BREV set Z N; SET writes no flags; PAR sets Z only (Z = even
+     parity); CMP writes no register;
+   - SHL SHR shift by b's low 4 bits; C = the last bit out (0 for a shift
+     by 0);
+   - the aux of an op that takes one (SET EXT BREV) is word bits
      15:0 in both forms (Bisa.decode_a gives it as [aux]);
    - a wide CRC's state is rd+1 (high) : rd (low) (section 1: the odd
      register the high half).
@@ -50,50 +49,39 @@ module Make (C : Hardcaml.Comb.S) = struct
   let brev ~n v = C.(log_shift srl (reverse v) (k 5 16 -: uresize n 5))
 
   (* rd's new value (None: not written) and the flags; [b] is rb's value
-     or the immediate, [rd] rd's old value (INS), [aux] word bits 15:0 *)
-  let alu (f : Bisa.alu) ~rd ~a ~b ~aux fl : t option * flags =
+     or the immediate, [aux] word bits 15:0 *)
+  let alu (f : Bisa.alu) ~a ~b ~aux fl : t option * flags =
     let open C in
     let z17 x = uresize x 17 in
-    let arith ~sub ~cin ~chain =
-      let cin = if cin then uresize fl.c 17 else zero 17 in
-      let v = if sub then z17 a -: z17 b -: cin else z17 a +: z17 b +: cin in
+    let arith ~sub =
+      let v = if sub then z17 a -: z17 b else z17 a +: z17 b in
       let r = select v 15 0 in
-      let fl' = zn { fl with c = bit v 16 } r in
-      (r, if chain then { fl' with z = fl.z &: fl'.z } else fl')
+      (r, zn { fl with c = bit v 16 } r)
     in
     let logic v = (Some v, zn fl v) in
     let shift_amount = select b 3 0 in
     let nz_amount = shift_amount <>:. 0 in
     let pos = select aux 3 0 and len = uresize (select aux 7 4) 5 +:. 1 in
     match f with
-    | ADD -> let r, fl = arith ~sub:false ~cin:false ~chain:false in (Some r, fl)
-    | ADDC -> let r, fl = arith ~sub:false ~cin:true ~chain:true in (Some r, fl)
-    | SUB -> let r, fl = arith ~sub:true ~cin:false ~chain:false in (Some r, fl)
-    | SUBC -> let r, fl = arith ~sub:true ~cin:true ~chain:true in (Some r, fl)
-    | CMP -> let _, fl = arith ~sub:true ~cin:false ~chain:false in (None, fl)
-    | CMPC -> let _, fl = arith ~sub:true ~cin:true ~chain:true in (None, fl)
+    | ADD -> let r, fl = arith ~sub:false in (Some r, fl)
+    | SUB -> let r, fl = arith ~sub:true in (Some r, fl)
+    | CMP -> let _, fl = arith ~sub:true in (None, fl)
     | AND -> logic (a &: b)
     | OR -> logic (a |: b)
     | XOR -> logic (a ^: b)
     | ANDN -> logic (a &: ~:b)
     | MOV -> logic a
-    | TST -> (None, zn fl (a &: b))
     | SHL ->
         let w = log_shift sll (uresize a 32) shift_amount in
         let v = select w 15 0 in
         (Some v, zn { fl with c = nz_amount &: bit w 16 } v)
-    | SHR | SAR ->
-        let top = if f = SAR then msb a else gnd in
-        let a33 = concat_msb [ repeat top 16; a; gnd ] in
+    | SHR ->
+        let a33 = concat_msb [ zero 16; a; gnd ] in
         let sh = log_shift srl a33 shift_amount in
         let v = select sh 16 1 in
         (Some v, zn { fl with c = nz_amount &: bit sh 0 } v)
-    | SEL -> (Some (mux2 (mux2 (bit aux 0) fl.c fl.z) a b), fl)
     | SET -> (Some (uresize (cc_code fl (select aux 2 0)) 16), fl)
     | EXT -> logic (log_shift srl a pos &: mask16 len)
-    | INS ->
-        let m = log_shift sll (mask16 len) pos in
-        logic ((rd &: ~:m) |: (log_shift sll a pos &: m))
     | BREV -> logic (brev ~n:(uresize (select aux 3 0) 5 +:. 1) a)
     | PAR ->
         let v = uresize (reduce ~f:( ^: ) (bits_lsb a)) 16 in
@@ -140,7 +128,7 @@ module Make (C : Hardcaml.Comb.S) = struct
      the low n bits of r (n: 5 bits, 1..16), reversed with msb (1 bit) *)
   let out_word ~msb ~n r = C.mux2 msb (brev ~n r) C.(r &: mask16 n)
 
-  (* IN / INC: the port's q (first bit at q[16 - n]) as the op returns it:
+  (* IN: the port's q (first bit at q[16 - n]) as the op returns it:
      lsb q >> (16 - n); msb: q reversed, the low n bits; raw: q *)
   let align ~msb ~raw ~n q =
     C.mux2 raw q (C.mux2 msb C.(reverse q &: mask16 n) C.(log_shift srl q (k 5 16 -: uresize n 5)))
@@ -148,10 +136,10 @@ module Make (C : Hardcaml.Comb.S) = struct
   let align_of (al : Bisa.align) ~n q = align ~msb:(b1 (al = Msb)) ~raw:(b1 (al = Raw)) ~n q
 
   (* [event_src]: a 7-bit event source's level (bisa.ml section 1's
-     table, decoded by Bisa.decode_src): [txr] [rxv] [event] [pin_low] one
-     bit per port, [data] [room] per channel, [level] [fired] per cond
+     table, decoded by Bisa.decode_src): [txr] [rxv] [event] one bit per
+     port, [data] [room] per channel, [level] [fired] per cond
      entry, [treached] the thread's T reached *)
-  let event_src ~txr ~rxv ~event ~pin_low ~data ~room ~level ~fired ~treached src =
+  let event_src ~txr ~rxv ~event ~data ~room ~level ~fired ~treached src =
     let b v i = if i < C.width v then C.bit v i else C.gnd in
     C.mux src
       (List.init 128 (fun s ->
@@ -161,7 +149,6 @@ module Make (C : Hardcaml.Comb.S) = struct
          | S_event p -> b event p
          | S_data c -> b data c
          | S_room c -> b room c
-         | S_pin_low p -> b pin_low p
          | S_level k -> b level k
          | S_fired k -> b fired k
          | S_t -> treached

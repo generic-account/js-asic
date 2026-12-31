@@ -636,7 +636,7 @@ let create (i : _ I.t) : _ O.t =
       ; wd = c_wd
       ; wd_q
       ; rsel = mux2 bo.c_rd bo.c_rsel (select bus.addr 3 1)
-      ; rcnt = mux2 bo.c_rd bo.c_rcnt (bit bus.addr 5)
+      ; rcnt = ~:(bo.c_rd) &: bit bus.addr 5 (* the barrel reads stamps only (CIN; Bisa 9) *)
       }
   in
   let net_v = sel_bottom cu.lut nets in
