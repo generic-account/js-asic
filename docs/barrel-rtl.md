@@ -160,6 +160,14 @@ versions; bchip.ml's header), on the host read mux. Package B, whole chip
 count. The longest path went from 8.85 ns to 7.99 ns, which is synthesis
 noise: the ID's read is off the critical path.
 
+ISA1 (r5, Bisa 9: INC, POP nowait, the pair hints, SAR, TST, ADDC /
+SUBC / CMPC, SEL, INS, CIN cnt and the pin-low sources removed; no
+program used them), package R5, dsl-v4 72030da: the barrel block
+(barrel_area.sh, CHIP_PKG=R5) 142,739 → 140,539 µm² (−2.2k, 11,079 →
+10,749 cells), 6.82 → 6.92 ns; the whole chip (hw/pkg_area.sh R5)
+355,584 → 355,617 µm² (+33: the flattened chip's synthesis noise eats
+the block's gain), its longest path 10.08 → 9.40 ns.
+
 The standalone tport numbers include a few tie cells for constant
 outputs; these disappear in the chip. Each port's gates are dllrq + and2
 (the PDK excludes lgcp_1).
