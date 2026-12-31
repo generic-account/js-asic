@@ -545,13 +545,36 @@ let idle_from pt = match pt.last with Some { fin = Some f; _ } -> Some (Lin.addk
 
 (* a read word's repetition hunting from [from]: its last read (an edge
    at or after [from] when the port starts on an edge) *)
-let repetition px pt ~(from : Lin.t) ~cells =
+let repetition ?(hunt = 0) px pt ~(from : Lin.t) ~cells =
   let ccf = match pt.ccfg with Some c -> c | None -> unsup "a read before Config" in
   let cr = ccf.cr in
-  if mode_bit cr Tp.m_ck || mode_bit cr Tp.m_hs || mode_bit cr Tp.m_rsy || mode_bit cr Tp.m_stamp then unsup "a read on port %s's timing (clocked, hunt, resync, stamp)" pt.pin.p_name;
+  if mode_bit cr Tp.m_ck || mode_bit cr Tp.m_stamp then unsup "a read on port %s's timing (clocked, stamp)" pt.pin.p_name;
   let s = if mode_bit cr Tp.m_es then ftime ~from "edge" else from in
   let a, _ = phases pt in
-  (s, unrel px (TS.read_j ~start:(rel px s) ~a:(sm a) ~bt:(sm (bt_of pt)) (cells - 1)))
+  let bt = bt_of pt in
+  if mode_bit cr Tp.m_rsy then (
+    (* rsy (Port_spec: an edge in a bit's change phase is its change, an
+       edge in its read phase restarts the read's a): each read at least
+       a + 1 after the read before (an edge right after it), a after the
+       start; later as the world's edges choose, no bound. A hunt's match
+       is one of them at or after its n-th *)
+    let next r = ftime ~from:(Lin.add (Lin.addk r 1) a) "rd" in
+    let r0 = ftime ~from:(Lin.add s a) "rd" in
+    let rec chain r j = if j = 0 then r else chain (next r) (j - 1) in
+    let m = if hunt > 0 then chain r0 (hunt - 1) else r0 in
+    (s, chain m (if hunt > 0 then cells else cells - 1)))
+  else
+  if hunt > 0 then (
+    (* hs (Port_spec: a read word from idle, or after a segment, hunts:
+       its reads are not the word's until the last n match its pattern):
+       the match at a read the world chooses, at or after the n-th of the
+       grid (any cycle there: a superset of the grid's), the word's cells
+       on the grid after it *)
+    let np = hunt in
+    let m = ftime ~from:(unrel px (TS.read_j ~start:(rel px s) ~a:(sm a) ~bt:(sm bt) (np - 1))) "match" in
+    (s, Lin.add m (Lin.scale cells bt)))
+  else (
+    (s, unrel px (TS.read_j ~start:(rel px s) ~a:(sm a) ~bt:(sm bt) (cells - 1))))
 
 (* a coded line (x15 on): a word's cells from Port_spec's rules, the
    step Linecoder.Step over Smt_comb (the one step; the code's rows as
@@ -679,9 +702,20 @@ let write_item ?(wd = S.zero 16) px pt ~(w : Lin.t) ~f ~(len : S.t) =
       pt.cst <- None;
       { f; tx; keep; rep; last; seg; s; left; pop = s; fin = Some (Lin.add s l) }
     else
+      (* hs: a read word from idle or after a segment hunts its pattern
+         (n cells), then reads its n bits (Port_spec's gstart) *)
+      let from_idle = match prev with None -> true | Some { seg = true; _ } -> true | Some { fin = Some due; _ } -> not (choose (teq s due)) | Some { fin = None; _ } -> false in
+      let hunting = keep && (not tx) && (match pt.ccfg with Some { cr; _ } -> mode_bit cr Tp.m_hs | None -> false) && from_idle in
       let cells =
         match coded pt with
         | None -> cells_of pt n
+        | Some code when hunting ->
+            (* while hunting the state stays the base, pl follows the line *)
+            let sb = Linecoder.sb_of code in
+            let base, _ = K.coder_fresh ~sb ~xcd:pt.regs.xcd ~glvl:(S.zero 1) in
+            let k, st = coded_cells ~name:pt.pin.p_name code ~tx:false ~raw:(fl Tp.f_raw) ~last ~n ~wd ~st0:(base, fresh ("pl." ^ pt.pin.p_name) 1) in
+            pt.cst <- Some st;
+            k
         | Some code ->
             if ck_of pt <> None then unsup "a coded word on %s's clock (Clock_in)" pt.pin.p_name;
             (* fresh: from idle (the port idle at its start: none before, or
@@ -739,7 +773,7 @@ let write_item ?(wd = S.zero 16) px pt ~(w : Lin.t) ~f ~(len : S.t) =
           in
           let rec reads e j = if j = cells then e else reads (ftime ~from:(Lin.addk e p) "ck") (j + 1) in
           (s, reads e1 1)))
-        else if keep && not tx then repetition px pt ~from:s ~cells
+        else if keep && not tx then repetition ~hunt:(if hunting then n else 0) px pt ~from:s ~cells
         else
           (* a driven word, or one that neither drives nor reads (clocks
              only), on its own grid (read back too when keep: its bits are
@@ -1915,9 +1949,32 @@ let join_av ~wide a b =
     | Some (l1, h1), Some (l2, h2) -> Rng ((match (l1, l2) with Some x, Some y -> Some (min x y) | _ -> None), match (h1, h2) with Some x, Some y -> Some (max x y) | _ -> None)
     | _ -> Free
 
-let join_tv ~wide a b =
+(* a time over the phases as a range alone, the phases' ranges known
+   (interval arithmetic): two arrivals with different phase multiples
+   (a word of a run-time length, items in a loop) join as ranges when
+   the phases are bounded, not as nothing *)
+let tv_range (prng : (string * av * av) list) (t : tv) =
+  match (t.lin, t.rng) with
+  | Some l, (Some lo, Some hi) ->
+      let pr x = match String.split_on_char '.' x with [ ab; nm ] -> (match List.find_opt (fun (n, _, _) -> n = nm) prng with Some (_, a, b) -> Some (if ab = "pa" then a else b) | None -> None) | _ -> None in
+      List.fold_left
+        (fun acc (x, k) ->
+          match (acc, pr x) with
+          | Some (lo, hi), Some (Const a) -> Some (lo + (k * a), hi + (k * a))
+          | Some (lo, hi), Some (Rng (Some a, Some b)) -> Some (if k >= 0 then (lo + (k * a), hi + (k * b)) else (lo + (k * b), hi + (k * a)))
+          | _ -> None)
+        (Some (lo + l.Lin.c, hi + l.Lin.c)) l.Lin.m
+      |> Option.map (fun (lo, hi) -> { lin = Some (Lin.k 0); rng = (Some lo, Some hi) })
+  | _ -> None
+
+let join_tv ?(prng = []) ~wide a b =
   match (a.lin, b.lin) with
-  | Some x, Some y when not (Lin.equal x y) -> { lin = None; rng = (None, None) }
+  | Some x, Some y when not (Lin.equal x y) -> (
+      match (tv_range prng a, tv_range prng b) with
+      | Some ra, Some rb ->
+          let (l1, h1), (l2, h2) = (ra.rng, rb.rng) in
+          { lin = Some (Lin.k 0); rng = ((match (l1, l2) with Some x, Some y -> if wide then wide_lo l1 l2 else Some (min x y) | _ -> None), match (h1, h2) with Some x, Some y -> if wide then wide_hi h1 h2 else Some (max x y) | _ -> None) }
+      | _ -> { lin = None; rng = (None, None) })
   | None, _ | _, None -> { lin = None; rng = (None, None) }
   | _ ->
   let lin = a.lin in
@@ -1934,11 +1991,13 @@ let join_tv ~wide a b =
 
 let join (m : mode) (s : mode) =
   let wide = m.joins >= widen in
+  let prng = if List.length m.prng = List.length s.prng then List.map2 (fun (n, a, b) (_, c, d) -> (n, join_av ~wide a c, join_av ~wide b d)) m.prng s.prng else unsup "phases at one cut and not at another" in
   { m with
     bv = List.map2 (fun (n, w, a) (_, _, b) -> (n, w, join_av ~wide a b)) m.bv s.bv;
-    tm = List.map2 (fun (n, a) (_, b) -> (n, join_tv ~wide a b)) m.tm s.tm;
+    (* the joined phase ranges cover both sides' phases *)
+    tm = List.map2 (fun (n, a) (_, b) -> (n, join_tv ~prng ~wide a b)) m.tm s.tm;
     cfg_ok = List.map2 (fun (n, a) (_, b) -> (n, a && b)) m.cfg_ok s.cfg_ok;
-    prng = (if List.length m.prng = List.length s.prng then List.map2 (fun (n, a, b) (_, c, d) -> (n, join_av ~wide a c, join_av ~wide b d)) m.prng s.prng else unsup "phases at one cut and not at another");
+    prng;
     joins = m.joins + 1 }
 
 let show_av = function Term t -> "~" ^ (let x = S.show t in String.sub x 0 (min 40 (String.length x))) | Const k -> sp "%d" k | Rng (l, h) -> sp "[%s,%s]" (match l with Some x -> string_of_int x | None -> "-") (match h with Some x -> string_of_int x | None -> "+") | Same x -> "=" ^ x | Free -> "*"
