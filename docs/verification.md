@@ -691,6 +691,15 @@ threads). Every class PROVED (unbounded) and every cover REACHED (step
 | C (4 threads, 6 ports, 2 ~on) | 86 | 86 | 131 s (ADDC_r) | 85 | 63 s |
 | B (6 threads, 6 ports, 2 ~on) | 86 | 86 | 254 s (ADD_r) | 85 | 57 s |
 
+Round 5, r5-isa1 (Bisa 9: INC, POP nowait, the pair hints, SAR, TST,
+ADDC / SUBC / CMPC, SEL, INS, CIN cnt and the pin-low sources removed;
+their classes and covers deleted from barrel_isa.sby, OUTA's added, which
+had been missing; dsl-v4 72030da + r5-isa1; local, one task at a time):
+`make formal-isa PKG=R5`: 71 prove tasks (infra, ISSUE and 69 classes)
+all PROVED (unbounded), the longest 178 s (XOR_r); 70 covers all REACHED
+(step 13; c_ISSUE step 11), the longest 158 s; 11,617 s of task time.
+verif/hw/isa_grid*.toml list the same classes, package R5 only.
+
 AT was UNKNOWN before (induction fails at depth 6 and 10, basecase
 clean). No invariant was missing: Bisa_step still had AT's pre-Bisa-5
 guard (late iff d = T - w - 3 <= 0, so T - w = 4 exact), while bisa.ml
