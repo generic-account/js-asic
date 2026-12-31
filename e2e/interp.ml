@@ -234,7 +234,7 @@ let image (prog : Ir.program) =
                   | None -> (match ci.error with Some m when lookup ii <> None -> Printf.printf "  core %s (%s): ERROR %s\n" ii.i_name ii.process.p_name m | _ -> ())
                   | Some c ->
                       (match (c.inst.error, c.take) with None, Some l -> Hashtbl.replace take_lags (prog.prog_name ^ "/" ^ ii.i_name) l | _ -> ());
-                      Option.iter (fun _ -> Hashtbl.replace unchecked prog.prog_name (ii.i_name :: Option.value ~default:[] (Hashtbl.find_opt unchecked prog.prog_name))) c.inst.unchecked;
+                      Option.iter (fun w -> Hashtbl.replace unchecked prog.prog_name ((ii.i_name ^ " (" ^ Jscore_compile.Core_barrel.unchecked_class w ^ ")") :: Option.value ~default:[] (Hashtbl.find_opt unchecked prog.prog_name))) c.inst.unchecked;
                       let bi = List.nth insts (Option.get (List.find_index (fun (x : Ir.instance) -> x == ii) prog.instances)) in
                       Printf.printf "  core %s (%s): words %d slots %s (old: words %d slots %s)%s%s\n" ii.i_name ii.process.p_name c.inst.a_words
                         (match c.slots with Some k -> string_of_int k | None -> ">8") bi.a_words (match bi.slots_a with Some k -> string_of_int k | None -> ">8")

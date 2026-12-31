@@ -335,6 +335,22 @@ let () =
   expect "a late Abort of a repeating read (its overrun unseen)" (slots (late_abort ~on:false 12 ())) (Some 1);
   expect "the same with an ON on the port's flag: refused" (slots (late_abort ~on:true 12 ())) None;
   Printf.printf "     (%s)\n" (snd (CT.slots (lower (late_abort ~on:true 12 ())))).why;
+  (* W5g: the two kinds of "no". A miss refuses with a witness that
+     replays alone; a gap (here the unbounded deadline: a value the check
+     does not follow) is a tool gap's, run at its fallback, the fewest
+     slots with no miss on the paths followed (1 here: not 8) *)
+  (let k, r = CT.slots (lower (at_from_stamp 5 ())) in
+   let pg = lower (at_from_stamp 5 ()) in
+   match (CT.verdict (k, r), r.witness) with
+   | `Refused, Some w -> (
+       match CT.replay pg w with
+       | Ok m -> Printf.printf "ok   at: stamp + 5 refused with a witness of %d steps, replayed alone (%s)\n" (List.length w.steps) m
+       | Error e -> incr fails; Printf.printf "FAIL at: stamp + 5's witness does not replay: %s\n" e)
+   | _ -> incr fails; print_endline "FAIL at: stamp + 5 not refused with a witness");
+  (let k, r = CT.slots (lower (stamp_plus_param ~require:false ())) in
+   match CT.verdict (k, r) with
+   | `Gap cls when r.fb = Some 1 -> Printf.printf "ok   deadline at stamp + param: a tool gap (%s), its fallback 1 slot\n" (String.concat ", " cls)
+   | _ -> incr fails; Printf.printf "FAIL deadline at stamp + param: not a gap at fallback 1 (fb %s)\n" (match r.fb with Some k -> string_of_int k | None -> "none"));
   wiring ();
   within_chunks 846000;
   within_chunks 60001;

@@ -100,10 +100,33 @@ type st = {
   clr : int list; (* start-edge entries ([es_ents]) cleared since their port's last take, before its next word can start: a WAIT on one ended otherwise saw no start edge ([quiet]) *)
 }
 
+(* a witness step: the op at [w_pc] issued at cycle [w_t] (at the run's
+   slot count), the logical time [w_lnow] before it (a WAIT's or a Get's
+   event is the next step's lnow). A witness: the steps from a root to the
+   op that misses, the root's state (a transaction's entry, or a handler's
+   from its arming), the slot count, the stamps' reach ([tv_reach]) and
+   the miss. [replay] follows it alone. *)
+type wstep = { w_pc : int; w_t : int; w_lnow : int }
+type witness = { steps : wstep list; root : st; wk : int; reach : int; miss : string }
+
 let copy_iss = Tr.copy
 let facts = B.issue_facts
 
+(* Two kinds of "no" (the owner's rule, 2026-12-31: a refusal only for a
+   real reason):
+   - [Miss]: an obligation the explored path breaks, with its numbers: a
+     refusal, and the path to it is its witness ([wstep], [result.witness]);
+   - [Gap]: a form or a value the check cannot follow (its class and why):
+     a tool gap, not a finding against the program. The path it is met on
+     is not followed further (what lies past it is unchecked at any slot
+     count); the other paths are, and their misses still refuse.
+   The state budget is a gap of the whole run. *)
 exception Miss of string
+exception Gap of string * string
+exception Budget
+
+let gap cls m = raise (Gap (cls, m))
+
 
 (* the stamps' reach (tv_step): the most constants a path adds to a TIME *)
 let tv_reach = ref 0 and tv_seen = ref 0
@@ -472,15 +495,23 @@ and bounded s = function
    path (0: no IN), the image's Core.Window.take ~lag *)
 (* abort: likewise, the longest an Abort cutting a driving item lands
    behind the reference's (0: none), the image's Core.Window.abort ~lag *)
-type result = { ok : bool; why : string; pauses : int; states : int; take : int; abort : int }
+(* gaps: the tool gaps met (class, the first reason of the class);
+   witness: a refusal's path, from its root to the op that misses; fb:
+   the slot count a gap's process runs at (set by [slots]: the fewest
+   whose run found no miss, only gaps) *)
+type result = { ok : bool; why : string; pauses : int; states : int; take : int; abort : int; gaps : (string * string) list; witness : witness option; fb : int option }
 
-let run1 (pg : L.program) k ~roots =
+let run1 ?follow (pg : L.program) k ~roots =
   let cnt = counted pg in
   live := live_regs pg;
   es_map := es_ents pg;
   let trace = Sys.getenv_opt "CT_TRACE" = Some (string_of_int k) in
   let seen = Hashtbl.create 4096 in
   let pauses = ref 0 and states = ref 0 and handlers = ref [] and armed = Hashtbl.create 16 and take = ref 0 and abort = ref 0 in
+  let gaps = ref [] and path = ref [] and witness = ref None and depth = ref 0 in
+  (* [follow]: a witness's steps: only the states on it are explored *)
+  let on_path s = match follow with None -> true | Some ((w : wstep array), _) -> !depth < Array.length w && (let x = w.(!depth) in x.w_pc = s.pc && x.w_t = s.t && x.w_lnow = s.lnow) in
+  let budget = match Sys.getenv_opt "CT_BUDGET" with Some v -> int_of_string v | None -> 100_000 in
   let n = Array.length pg.ops in
   let flag_on p = Array.exists (function B.On { src; _ } -> src = B.src_port p 2 | _ -> false) pg.ops in
   let rec go s =
@@ -488,11 +519,11 @@ let run1 (pg : L.program) k ~roots =
     else
       let s = prune s in
       let kk = key s in
-      if Hashtbl.mem seen kk then ()
+      if Hashtbl.mem seen kk || not (on_path s) then ()
       else (
         Hashtbl.add seen kk ();
         incr states;
-        if !states > (match Sys.getenv_opt "CT_BUDGET" with Some v -> int_of_string v | None -> 100_000) then (
+        if !states > budget then (
           if Sys.getenv_opt "CT_DEBUG" <> None then (
             let h = Hashtbl.create 64 in
             Hashtbl.iter (fun (pc, _, _, _, _, _, _, _, _, _, _) () -> Hashtbl.replace h pc (1 + try Hashtbl.find h pc with Not_found -> 0)) seen;
@@ -501,8 +532,17 @@ let run1 (pg : L.program) k ~roots =
             let pcs = List.filter (fun (k, _) -> k = fst (List.hd l)) [] in ignore pcs;
             let shown = ref 0 in
             Hashtbl.iter (fun ((pc, ln, ports, tt, at, ib, il, lr, kvv, tvv, _) as _k) () -> if pc = fst (List.hd l) && !shown < 12 then (incr shown; Printf.eprintf "  kv %s tv %s\n" (String.concat "," (List.map (fun (a, b) -> Printf.sprintf "%d=%d" a b) kvv)) (String.concat "," (List.map (fun (a, b, c) -> Printf.sprintf "%d=%d+%d" a b c) tvv)); Printf.eprintf "  lnow %d T %s at %d iss %d/%s lr %s items %s\n" ln (match fst tt with Some (v, _) -> string_of_int v | None -> "-") (List.length at) ib (String.concat "," (List.map (fun (u, _) -> string_of_int u) il)) (match lr with Some r -> string_of_int r | None -> "-") (String.concat ";" (List.map (fun (p, _, its) -> Printf.sprintf "p%d:%s" p (String.concat "," (List.map (fun (a, b, _, _, _, _, _, _, d, _) -> Printf.sprintf "(%d,%d,%d)" a b d) its))) ports)))) seen);
-          raise (Miss "state budget"));
-        try step s with Miss m when not (String.contains m '<') -> raise (Miss (m ^ " via <" ^ String.concat " " (List.map string_of_int s.trail))))
+          raise Budget);
+        path := (s, { w_pc = s.pc; w_t = s.t; w_lnow = s.lnow }) :: !path;
+        incr depth;
+        (try step s with
+        | Miss m when not (String.contains m '<') ->
+            let l = List.rev !path in
+            witness := Some { steps = List.map snd l; root = fst (List.hd l); wk = k; reach = !tv_reach; miss = m };
+            raise (Miss (m ^ " via <" ^ String.concat " " (List.map string_of_int s.trail)))
+        | Gap (c, m) -> if not (List.mem_assoc c !gaps) then gaps := !gaps @ [ (c, m) ]);
+        decr depth;
+        path := List.tl !path)
   and issue s op =
     let iss = copy_iss s.iss in
     let t = Tr.issue iss (facts op) in
@@ -566,7 +606,7 @@ let run1 (pg : L.program) k ~roots =
         | None when not (pt (get_port s p)).free ->
             (* T not from a stamp and constants (an edge's time, a sum of
                registers): its margin cannot be bounded, so it is not taken *)
-            raise (Miss (Printf.sprintf "pc %d: AT on port %d at a T the check cannot follow (a Stamp plus constants and a bounded register)" s.pc p))
+            (gap "value not followed" (Printf.sprintf "pc %d: AT on port %d at a T the check cannot follow (a Stamp plus constants and a bounded register)" s.pc p))
         | _ -> ());
         next { s with at = (p, s.tT) :: List.remove_assoc p s.at }
     | B.In { p; _ } -> List.iter next (get s p)
@@ -574,7 +614,7 @@ let run1 (pg : L.program) k ~roots =
     | B.Pcfg { p; _ } when p < 24 -> (
         let fin_of s = List.fold_left (fun a i -> max a i.fin) min_int (get_port s p).items in
         let fin = fin_of s in
-        if fin >= inf then raise (Miss (Printf.sprintf "pc %d: a Config while port %d repeats" s.pc p));
+        if fin >= inf then (gap "form not followed" (Printf.sprintf "pc %d: a Config while port %d repeats" s.pc p));
         let sp = List.fold_left (fun a i -> max a i.sp) 0 (get_port s p).items in
         List.iter
           (fun s ->
@@ -590,7 +630,7 @@ let run1 (pg : L.program) k ~roots =
                    requires its range, Lib.require); none: refused *)
                 let ti = Option.get x.ti in
                 let adj = Option.get (if reg = 1 then fst ti.rt else snd ti.rt) in
-                let lo = match List.assoc_opt r s.bd with Some (lo, _) -> lo - adj | None -> raise (Miss (Printf.sprintf "pc %d: port %d's run-time phase %s (r%d) has no bound (require its range: Lib.require)" s.pc p (if reg = 1 then "a" else "b") r)) in
+                let lo = match List.assoc_opt r s.bd with Some (lo, _) -> lo - adj | None -> (gap "value not followed" (Printf.sprintf "pc %d: port %d's run-time phase %s (r%d) has no bound (require its range: Lib.require)" s.pc p (if reg = 1 then "a" else "b") r)) in
                 if lo < 1 then raise (Miss (Printf.sprintf "pc %d: port %d's run-time phase %s can be %d (require at least 1: Lib.require)" s.pc p (if reg = 1 then "a" else "b") lo));
                 let a = if reg = 1 then lo else ti.sample and b = if reg = 2 then lo else (ti.p_top / ti.cpb) - ti.sample in
                 next (set_port s p { x with ti = Some { ti with sample = a; p_top = ti.cpb * (a + b) } })
@@ -613,7 +653,7 @@ let run1 (pg : L.program) k ~roots =
             raise (Miss (Printf.sprintf "pc %d: a deadline up to %d cycles ahead, past Window.at_t's %d" s.pc (v + sp - s.t) Jscore.Core.Window.at_t_span))
         | None when src0 = B.src_t || src1 = B.src_t ->
             (* was: taken 100000 cycles on, unchecked *)
-            raise (Miss (Printf.sprintf "pc %d: a deadline at a T the check cannot follow (a Stamp plus constants and a bounded register)" s.pc))
+            (gap "value not followed" (Printf.sprintf "pc %d: a deadline at a T the check cannot follow (a Stamp plus constants and a bounded register)" s.pc))
         | _ -> ());
         let when_ src =
           match B.decode_src src with
@@ -723,9 +763,9 @@ let run1 (pg : L.program) k ~roots =
         next s
     | B.Done | B.Fail _ -> ()
     | B.Call { target } ->
-        if s.lr <> None then raise (Miss (Printf.sprintf "pc %d: a CALL inside a subroutine (one LR)" s.pc));
+        if s.lr <> None then (gap "form not followed" (Printf.sprintf "pc %d: a CALL inside a subroutine (one LR)" s.pc));
         at_pc { s with lr = Some (s.pc + 1) } target
-    | B.Ret -> (match s.lr with Some r -> at_pc { s with lr = None } r | None -> raise (Miss (Printf.sprintf "pc %d: a RET outside a subroutine" s.pc)))
+    | B.Ret -> (match s.lr with Some r -> at_pc { s with lr = None } r | None -> (gap "form not followed" (Printf.sprintf "pc %d: a RET outside a subroutine" s.pc)))
     | _ -> next s
   (* the oldest untaken result's overrun: the deposit after it (a
      repeating read's next on its grid, else the next read item's) *)
@@ -773,10 +813,10 @@ let run1 (pg : L.program) k ~roots =
     else
       let fixed = List.concat_map (fun (_, x) -> List.filter (fun i -> i.sps = 0 && i.sp = 0) x.items) s.ports in
       if List.exists (fun i -> i.rep && i.fin >= inf) fixed then
-        raise (Miss (Printf.sprintf "pc %d: a wait of a run-time length (up to %d cycles open) while a repeating word runs" s.pc sp));
+        (gap "form not followed" (Printf.sprintf "pc %d: a wait of a run-time length (up to %d cycles open) while a repeating word runs" s.pc sp));
       let os = List.concat_map (fun i -> (if i.last then [] else [ i.fin ]) @ if i.dep < inf then [ i.dep ] else []) fixed @ Option.to_list (Option.map fst s.tT) in
       let ds = List.sort_uniq compare (0 :: sp :: List.filter_map (fun o -> if o > v && o <= v + sp then Some (o - 1 - v) else None) os) in
-      if List.length ds > settle_max then raise (Miss (Printf.sprintf "pc %d: a wait of a run-time length across %d obligations" s.pc (List.length ds)));
+      if List.length ds > settle_max then (gap "form not followed" (Printf.sprintf "pc %d: a wait of a run-time length across %d obligations" s.pc (List.length ds)));
       let shift d =
         let mv i = if i.sps = 0 && i.sp = 0 then i else
           let a = min d i.sps and b = min d i.sp in
@@ -808,14 +848,14 @@ let run1 (pg : L.program) k ~roots =
             if i.rep && i.fin >= inf && i.dep < inf then
               let np = match x_of i with Some _ -> i.n * i.ip | None -> 1 in
               if np <= 0 then [] else
-              let rec go o acc = if o > v + sp then acc else if List.length acc > settle_max then raise (Miss (Printf.sprintf "pc %d: a deadline open by %d cycles across a repeating word's deposits" s.pc sp)) else go (o + np) (o :: acc) in
+              let rec go o acc = if o > v + sp then acc else if List.length acc > settle_max then (gap "form not followed" (Printf.sprintf "pc %d: a deadline open by %d cycles across a repeating word's deposits" s.pc sp)) else go (o + np) (o :: acc) in
               go i.dep []
             else [])
           fixed
       in
       let os = List.concat_map (fun i -> (if i.last || i.rep then [] else [ i.fin ]) @ if i.dep < inf && not i.rep then [ i.dep ] else []) fixed @ reps in
       let ds = List.sort_uniq compare (0 :: sp :: List.filter_map (fun o -> if o > v && o <= v + sp then Some (o - 1 - v) else None) os) in
-      if List.length ds > settle_max then raise (Miss (Printf.sprintf "pc %d: a deadline open by %d cycles across %d obligations" s.pc sp (List.length ds)));
+      if List.length ds > settle_max then (gap "form not followed" (Printf.sprintf "pc %d: a deadline open by %d cycles across %d obligations" s.pc sp (List.length ds)));
       List.map (fun d -> (d, s)) ds
   (* open times on a port other than p: two unknowns the check does not relate *)
   and spread_of s p = List.exists (fun (q, x) -> q <> p && List.exists (fun i -> i.sps > 0 || i.sp > 0) x.items) s.ports
@@ -845,14 +885,14 @@ let run1 (pg : L.program) k ~roots =
     let dur, n, read, rep, last, dsp, alt =
       match m with
       | L.Mword { n; nhi; read; rep; last; alt } ->
-          if rep && nhi > n then raise (Miss (Printf.sprintf "pc %d: a repeating word of a run-time length on port %d" s.pc p));
+          if rep && nhi > n then (gap "form not followed" (Printf.sprintf "pc %d: a repeating word of a run-time length on port %d" s.pc p));
           ((if rep then inf else n * ip), n, read, rep, last, (nhi - n) * ip, alt)
       | L.Mseg 0 -> (1, 0, false, false, true, 0, false)
       | L.Mseg c -> (c, 0, false, false, false, 0, false)
       | L.Msegr (lo, hi) -> (lo, 0, false, false, false, hi - lo, false)
       | _ -> (ti.p_top, 1, false, false, false, 0, false)
     in
-    if dsp > 0 && spread_of s p then raise (Miss (Printf.sprintf "pc %d: a run-time length on port %d while another port's is open" s.pc p));
+    if dsp > 0 && spread_of s p then (gap "form not followed" (Printf.sprintf "pc %d: a run-time length on port %d while another port's is open" s.pc p));
     (* the semantics: the item before, if it has not ended at lnow, is
        continued (an open end: taken as live, at its earliest end) *)
     let live = List.filter (fun i -> i.fin + i.sp > s.lnow) x.items in
@@ -878,7 +918,7 @@ let run1 (pg : L.program) k ~roots =
           (* the gated rule (tport F17, Core's queue): the item does not end
              the repeating read; it starts at the until end, an external
              event the check has no time for (eth_rx keeps clear of it) *)
-          raise (Miss (Printf.sprintf "pc %d: an item queued on port %d behind its repeating read with an until end (the gated rule: it starts at the until event, a time the check does not follow)" s.pc p))
+          (gap "form not followed" (Printf.sprintf "pc %d: an item queued on port %d behind its repeating read with an until end (the gated rule: it starts at the until event, a time the check does not follow)" s.pc p))
       | Some i when not i.last || i.rep ->
           let e = if i.rep then rep_end x i (max s.lnow (w + accept)) else i.fin in
           if w > e - accept then (
@@ -912,7 +952,7 @@ let run1 (pg : L.program) k ~roots =
   and get_t s0 p =
     let reads s = List.filter (fun i -> i.read && i.dep < inf) (get_port s p).items in
     match reads s0 with
-    | [] -> raise (Miss (Printf.sprintf "pc %d: a Get on port %d with no read item" s0.pc p))
+    | [] -> (gap "form not followed" (Printf.sprintf "pc %d: a Get on port %d with no read item" s0.pc p))
     | i0 :: _ ->
         List.map
           (fun s ->
@@ -943,16 +983,23 @@ let run1 (pg : L.program) k ~roots =
           (List.map snd (settle s0 i0.dep i0.sp))
   in
   try
+    (match follow with Some (_, root) -> go root; handlers := [] | None -> ());
     List.iter
       (fun pc -> go { pc; t = 0; iss = Tr.start k; lr = None; kv = []; lnow = 0; ports = []; tT = None; tx = false; at = []; trail = []; tv = []; tg = []; ttag = None; bd = []; al = []; cmpf = None; clr = []; fcl = []; ev = None })
-      roots;
+      (if follow = None then roots else []);
     while !handlers <> [] do
       let h = !handlers in
       handlers := [];
       List.iter (fun s -> go { s with t = 0; lnow = 0; iss = Tr.start k; tT = None; ttag = None }) h
     done;
-    { ok = true; why = ""; pauses = !pauses; states = !states; take = !take; abort = !abort }
-  with Miss why -> { ok = false; why; pauses = !pauses; states = !states; take = !take; abort = !abort }
+    let why = match !gaps with (c, m) :: _ -> Printf.sprintf "%s: %s" c m | [] -> "" in
+    { ok = !gaps = []; why; pauses = !pauses; states = !states; take = !take; abort = !abort; gaps = !gaps; witness = None; fb = None }
+  with
+  | Miss why -> { ok = false; why; pauses = !pauses; states = !states; take = !take; abort = !abort; gaps = !gaps; witness = !witness; fb = None }
+  | Budget ->
+      let gaps = !gaps @ [ ("state budget", Printf.sprintf "more than %d states" budget) ] in
+      let c, m = List.hd gaps in
+      { ok = false; why = Printf.sprintf "%s: %s" c m; pauses = !pauses; states = !states; take = !take; abort = !abort; gaps; witness = None; fb = None }
 
 (* to the fixpoint of [tv_reach]: the most a path adds to a stamp *)
 let run pg k ~roots =
@@ -967,13 +1014,65 @@ let run pg k ~roots =
 (* the ON handlers and the transactions' entries *)
 let roots (pg : L.program) = List.sort_uniq compare (List.map snd pg.entries)
 
+(* The slots: the fewest at which the check passes (Some k). Else the
+   run at 8 says which "no" it is: a miss there (r.witness) refuses the
+   process, the image running it at 8 anyway; only gaps there, and the
+   process is a tool gap's: it runs at [fb], the fewest slots whose run
+   found no miss on the paths it followed (gaps cut, budget stopped).
+   Why that is sound as a fallback (W5g, the owner's rule: a gap must not
+   cost the program resources): on the paths followed, every obligation
+   holds at fb as at a checked count; what the gap leaves (the paths past
+   it, the states past the budget) is unchecked at every count, 8
+   included, so 8 entries bought no check, only took the table from a
+   second process. The image still gives a thread every spare entry (its
+   r3-b1 pass, 1 -> 2 -> 4 -> 8 while the table has room, a gap's
+   process too): alone on a chip it runs at 8 as before. *)
 let slots pg =
   let rs = roots pg in
+  let fb = ref None in
   let rec first k =
-    if k > 8 then (None, run pg 8 ~roots:rs)
+    let r = run pg (min k 8) ~roots:rs in
+    if Sys.getenv_opt "CT_WHY" <> None then Printf.eprintf "  k=%d: %s\n" k (if r.ok then "ok" else r.why);
+    if r.ok then (Some k, r)
     else (
-      let r = run pg k ~roots:rs in
-      if Sys.getenv_opt "CT_WHY" <> None then Printf.eprintf "  k=%d: %s\n" k (if r.ok then "ok" else r.why);
-      if r.ok then (Some k, r) else first (k + 1))
+      if r.witness = None && !fb = None then fb := Some k;
+      if k >= 8 then (None, { r with fb = (if r.witness = None then Some (Option.value !fb ~default:8) else None) }) else first (k + 1))
   in
   first (match Sys.getenv_opt "CT_K" with Some v -> int_of_string v | None -> 1)
+
+(* A witness replayed alone: from its root, only the states on its steps
+   (no other path, so no state the memo merged with another's): Ok the
+   miss it ends in, the same as the witness's; Error what happened
+   instead (a check bug: the refusal does not stand on its own path) *)
+let replay (pg : L.program) (w : witness) =
+  tv_reach := w.reach;
+  tv_seen := 0;
+  let r = run1 ~follow:(Array.of_list w.steps, w.root) pg w.wk ~roots:[] in
+  let core m = match String.index_opt m '<' with Some i -> String.trim (String.sub m 0 (max 0 (i - 4))) | None -> m in
+  if r.ok then Error "the path ends with no miss"
+  else if core r.why = w.miss then Ok w.miss
+  else Error ("ends in another reason: " ^ r.why)
+
+(* a witness as text: each block it enters (Core_lower.where), the cycle
+   of its first op there and the logical time, a WAIT's / IN's event (the
+   next step's lnow) where it moves; the miss *)
+let show_witness (pg : L.program) (w : witness) =
+  let b = Buffer.create 512 in
+  let block pc = let x = L.where pg.labels pc in match String.rindex_opt x '+' with Some i -> String.sub x 0 i | None -> x in
+  let last = ref "" in
+  let a = Array.of_list w.steps in
+  Array.iteri
+    (fun i st ->
+      let l = block st.w_pc in
+      if l <> !last then (last := l; Printf.bprintf b "  %-28s pc %4d  t %6d  now %6d\n" l st.w_pc st.w_t st.w_lnow);
+      (match pg.ops.(st.w_pc) with
+      | (B.Wait _ | B.In _) as op when i + 1 < Array.length a && a.(i + 1).w_lnow <> st.w_lnow ->
+          Printf.bprintf b "    pc %4d %s: event at %d\n" st.w_pc (B.show op) a.(i + 1).w_lnow
+      | _ -> ()))
+    a;
+  Printf.bprintf b "  at %d slots: %s\n" w.wk w.miss;
+  Buffer.contents b
+
+(* the class of a process the check does not pass: [`Refused] (a miss
+   at 8, with a witness) or [`Gap] (the gaps' classes) *)
+let verdict (k, (r : result)) = match k with Some k -> `Checked k | None -> if r.witness <> None then `Refused else `Gap (List.map fst r.gaps)
