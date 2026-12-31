@@ -466,7 +466,9 @@ and bounded s = function
 
 (* take: the longest lag of an IN behind the reference's take on any
    path (0: no IN), the image's Core.Window.take ~lag *)
-type result = { ok : bool; why : string; pauses : int; states : int; take : int }
+(* abort: likewise, the longest an Abort cutting a driving item lands
+   behind the reference's (0: none), the image's Core.Window.abort ~lag *)
+type result = { ok : bool; why : string; pauses : int; states : int; take : int; abort : int }
 
 let run1 (pg : L.program) k ~roots =
   let cnt = counted pg in
@@ -474,7 +476,7 @@ let run1 (pg : L.program) k ~roots =
   es_map := es_ents pg;
   let trace = Sys.getenv_opt "CT_TRACE" = Some (string_of_int k) in
   let seen = Hashtbl.create 4096 in
-  let pauses = ref 0 and states = ref 0 and handlers = ref [] and armed = Hashtbl.create 16 and take = ref 0 in
+  let pauses = ref 0 and states = ref 0 and handlers = ref [] and armed = Hashtbl.create 16 and take = ref 0 and abort = ref 0 in
   let n = Array.length pg.ops in
   let flag_on p = Array.exists (function B.On { src; _ } -> src = B.src_port p 2 | _ -> false) pg.ops in
   let rec go s =
@@ -615,6 +617,11 @@ let run1 (pg : L.program) k ~roots =
           | S_t -> s.tT
           | S_txr p -> Some (match List.filter (fun i -> i.start > s.t) (get_port s p).items with i :: _ -> (i.start, i.sps) | [] -> (s.lnow, 0))
           | S_rxv p -> Some (match List.filter (fun i -> i.read && i.dep < inf) (get_port s p).items with i :: _ -> (max s.lnow i.dep, i.sp) | [] -> (max s.lnow s.t + 100000, 0))
+          (* a port's flag is set by one of its items (an underrun at an
+             end, a mismatch or a loss in a word): not before the first
+             live one starts *)
+          | S_event p when List.exists (fun i -> i.fin + i.sp > s.lnow) (get_port s p).items ->
+              Some (max s.lnow (List.fold_left (fun a i -> if i.fin + i.sp > s.lnow then min a i.start else a) inf (get_port s p).items), 0)
           | _ -> Some (s.lnow, 0) (* outside: at once (see the header) *)
         in
         (* a port's flag while an arbitration word runs: lost (the word
@@ -748,8 +755,9 @@ let run1 (pg : L.program) k ~roots =
     let cut = s.t + pipe in
     if (not (pt x).free) && List.exists (fun i -> i.drv && i.fin + i.sp > s.lnow && i.start < cut) x.items then
       let now = match s.ev with Some (l, c) when l = s.lnow -> max l c | _ -> s.lnow in
-      let _, hi = Jscore.Core.Window.abort ~now in
-      if cut > hi then raise (Miss (Printf.sprintf "pc %d: an Abort of port %d cuts its item %d cycles after the reference's (past Window.abort's %d)" s.pc p (cut - now) Jscore.Core.Window.abort_slack))
+      let _, hi = Jscore.Core.Window.abort ~lag:Chip_pkg.Pkg.take_lag ~now () in
+      abort := max !abort (cut - now);
+      if cut > hi then raise (Miss (Printf.sprintf "pc %d: an Abort of port %d cuts its item %d cycles after the reference's (past Window.abort's %d)" s.pc p (cut - now) (hi - now)))
   (* The thread waits on an item's time v that a run-time length leaves
      open by up to sp (v + d, d in 0..sp; the reference waits as long):
      the d the check tries, the ends and, for each fixed obligation inside
@@ -923,8 +931,8 @@ let run1 (pg : L.program) k ~roots =
       handlers := [];
       List.iter (fun s -> go { s with t = 0; lnow = 0; iss = Tr.start k; tT = None; ttag = None }) h
     done;
-    { ok = true; why = ""; pauses = !pauses; states = !states; take = !take }
-  with Miss why -> { ok = false; why; pauses = !pauses; states = !states; take = !take }
+    { ok = true; why = ""; pauses = !pauses; states = !states; take = !take; abort = !abort }
+  with Miss why -> { ok = false; why; pauses = !pauses; states = !states; take = !take; abort = !abort }
 
 (* to the fixpoint of [tv_reach]: the most a path adds to a stamp *)
 let run pg k ~roots =

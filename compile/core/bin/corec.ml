@@ -25,7 +25,7 @@ let () =
               (match c.inst.error with Some m -> "  ERROR " ^ m | None -> "")
               (match c.inst.unchecked with Some w -> "  UNCHECKED (the image runs it at " ^ sl c.inst.alone_a ^ " slots; check " ^ w ^ ")" | None -> if c.why = "" then "" else "  (check " ^ c.why ^ ")");
             (match (cert, c.prog) with
-            | Some dir, Some pg -> ignore (Jscore_compile.Core_cert.write ~dir ~board:name ~instance:i.name ~process:i.key ?slots:c.slots ?take:c.take pg)
+            | Some dir, Some pg -> ignore (Jscore_compile.Core_cert.write ~dir ~board:name ~instance:i.name ~process:i.key ?slots:c.slots ?take:c.take ?abort:c.abort pg)
             | _ -> ());
             match c.prog with
             | Some pg when Sys.getenv_opt "LIST" <> None ->

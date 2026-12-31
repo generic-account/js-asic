@@ -192,6 +192,7 @@ type cert = {
   polys : (int * int) list;
   tables : (string * [ `C of int | `P of int ]) list;
   take : int option; (* the image's Window.take lag (cert [take]) *)
+  abort : int option; (* the image's Window.abort lag (cert [abort]) *)
   tdata : (int, int) Hashtbl.t; (* the constant region: table_base + offset -> word *)
   stretch : (int * int option) list;
   wins : (int * string) list;
@@ -203,7 +204,7 @@ type cert = {
 let read_cert file =
   let ic = open_in file in
   let words = ref [] in
-  let c = ref { file; board = ""; instance = ""; process = ""; ops = [||]; entries = []; labels = []; homes = []; pins = []; chans = []; cents = []; flags = []; polys = []; tables = []; take = None; tdata = Hashtbl.create 8; stretch = []; wins = []; conds = []; slots = None; pmap = Fun.id } in
+  let c = ref { file; board = ""; instance = ""; process = ""; ops = [||]; entries = []; labels = []; homes = []; pins = []; chans = []; cents = []; flags = []; polys = []; tables = []; take = None; abort = None; tdata = Hashtbl.create 8; stretch = []; wins = []; conds = []; slots = None; pmap = Fun.id } in
   let i = int_of_string in
   (try
      while true do
@@ -220,6 +221,7 @@ let read_cert file =
        | [ "flag"; n; k ] -> c := { !c with flags = !c.flags @ [ (n, i k) ] }
        | [ "poly"; _; w; q ] -> c := { !c with polys = !c.polys @ [ (i w, i q) ] }
        | [ "take"; n ] -> c := { !c with take = Some (i n) }
+       | [ "abort"; n ] -> c := { !c with abort = Some (i n) }
        | "tdata" :: o :: ws -> List.iteri (fun j w -> Hashtbl.replace !c.tdata (Jscompile.Barrel_layout.table_base + i o + j) (i w)) ws
        | [ "table"; n; k; o ] -> c := { !c with tables = !c.tables @ [ (n, if k = "c" then `C (i o) else `P (i o)) ] }
        | [ "stretch"; k; n ] -> c := { !c with stretch = !c.stretch @ [ (i k, if n = "any" then None else Some (i n)) ] }
@@ -1056,7 +1058,8 @@ let rec drain px =
           let w = w_of t in
           (* the STOP takes effect on the pin when written: within
              Window.abort of the core's now, if an item runs past it *)
-          let _, hi = Core.Window.abort ~now:0 in
+          Option.iter (fun l -> oblige (sp "the image's abort lag %d within Pkg.take_lag %d (Window.abort)" l Pkg.take_lag) (S.of_bool (l <= Pkg.take_lag))) px.cert.abort;
+          let _, hi = Core.Window.abort ?lag:px.cert.abort ~now:0 () in
           (* an item that drives the pin (tx, a segment); a read's STOP is
              not seen: its results and flags are dropped on both sides *)
           let runs = match pt.last with Some { fin = Some f; tx; seg; _ } when tx || seg -> tlt (Lin.addk c hi) f | Some { fin = None; tx; seg; _ } when tx || seg -> S.tru | _ -> S.fls in

@@ -220,9 +220,10 @@ let gated queued () =
 
 (* W5f (A1): Window.abort held. A 1000-cycle segment cut at a deadline
    100 on (Wait At_t, then Abort): the cut (the PABORT's write) lands at
-   most abort_slack (the WAIT's wake 3 + the port pipe 4) after the
-   reference's; [work] assignments between the WAIT and the Abort delay it
-   past that at every slot count *)
+   most the image's Window.abort lag after the reference's (the least,
+   abort_slack: the WAIT's wake 3 + the port pipe 4, at 8 slots), the lag
+   at most Pkg.take_lag: [work] assignments between the WAIT and the
+   Abort delay it past that at every slot count *)
 let abort_cut work () =
   let o = pin "o" in
   proc "abort_cut" [ (o, `Out) ] (fun () ->
@@ -323,9 +324,14 @@ let () =
   expect "until read alone" (slots (gated false ())) (Some 1);
   expect "an item queued behind an until read (the gated rule): refused" (slots (gated true ())) None;
   Printf.printf "     (%s)\n" (snd (CT.slots (lower (gated true ())))).why;
-  expect "abort right after its deadline (Window.abort: 8 slots)" (slots (abort_cut 0 ())) (Some 8);
-  expect "abort 12 assignments after its deadline: refused" (slots (abort_cut 12 ())) None;
-  Printf.printf "     (%s)\n" (snd (CT.slots (lower (abort_cut 12 ())))).why;
+  (let k, r = CT.slots (lower (abort_cut 0 ())) in
+   expect "abort right after its deadline" k (Some 1);
+   if r.abort > 0 && r.abort <= 20 then Printf.printf "ok   its Window.abort lag at 1 slot: %d\n" r.abort else (incr fails; Printf.printf "FAIL abort lag %d\n" r.abort));
+  (let pg = lower (abort_cut 0 ()) in let r = CT.run pg 8 ~roots:(CT.roots pg) in
+   if r.ok && r.abort <= Jscore.Core.Window.abort_slack then Printf.printf "ok   at 8 slots its lag is the least, %d (abort_slack %d)\n" r.abort Jscore.Core.Window.abort_slack
+   else (incr fails; Printf.printf "FAIL lag at 8 slots %d\n" r.abort));
+  expect "abort 200 assignments after its deadline (past Pkg.take_lag): refused" (slots (abort_cut 200 ())) None;
+  Printf.printf "     (%s)\n" (snd (CT.slots (lower (abort_cut 200 ())))).why;
   expect "a late Abort of a repeating read (its overrun unseen)" (slots (late_abort ~on:false 12 ())) (Some 1);
   expect "the same with an ON on the port's flag: refused" (slots (late_abort ~on:true 12 ())) None;
   Printf.printf "     (%s)\n" (snd (CT.slots (lower (late_abort ~on:true 12 ())))).why;

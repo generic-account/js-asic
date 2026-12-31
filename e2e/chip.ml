@@ -39,7 +39,7 @@ type out = C.out = { value : bool; enable : bool }
 
 (* ---- images, by board ---- *)
 
-type image = { img : Js_asic.Bhost.image; takes : (string * int) list (* instance -> Window.take lag *); unchecked : string list }
+type image = { img : Js_asic.Bhost.image; takes : (string * int) list (* instance -> Window.take lag *); aborts : (string * int) list (* instance -> Window.abort lag *); unchecked : string list }
 
 let images : (string, (image, string) result) Hashtbl.t = Hashtbl.create 16
 
@@ -53,10 +53,11 @@ let image (b : Board.t) =
       let r =
         try
           let l, bank, rows = CB.compile_board ~min_period:Reg.min_period b in
-          let takes = ref [] and unchecked = ref [] in
+          let takes = ref [] and aborts = ref [] and unchecked = ref [] in
           List.iter2
             (fun (i : Board.inst) (_, (c : CB.compiled)) ->
               (match (c.inst.error, c.take) with None, Some l -> takes := (i.name, l) :: !takes | _ -> ());
+              (match (c.inst.error, c.abort) with None, Some l -> aborts := (i.name, l) :: !aborts | _ -> ());
               Option.iter (fun _ -> unchecked := i.name :: !unchecked) c.inst.unchecked;
               Printf.printf "  core %s (%s): words %d slots %s%s%s\n" i.name i.key c.inst.a_words
                 (match c.slots with Some k -> string_of_int k | None -> ">8")
@@ -73,7 +74,7 @@ let image (b : Board.t) =
                   Array.iteri (fun k w -> Printf.fprintf oc "%4d %08x %s\n" k w (try Js_asic.Bisa.show (Js_asic.Bisa.decode_a w) with _ -> "?")) built.image.prog)
           | None -> ());
           if built.image.gaps <> [] then Printf.printf "  image gaps (%s): %s\n" b.b_name (String.concat "; " built.image.gaps);
-          if built.problems = [] then Ok { img = built.image; takes = !takes; unchecked = List.rev !unchecked } else Error ("image: " ^ String.concat "; " built.problems)
+          if built.problems = [] then Ok { img = built.image; takes = !takes; aborts = !aborts; unchecked = List.rev !unchecked } else Error ("image: " ^ String.concat "; " built.problems)
         with e -> Error ("compile: " ^ Printexc.to_string e)
       in
       Hashtbl.replace images key r;
@@ -175,7 +176,10 @@ let show_status = function C.Idle -> "idle" | Busy -> "busy" | Done -> "done" | 
 
 let tolerances t =
   let take (i : string) = if Sys.getenv_opt "CORE_TAKE" <> Some "late" then 0 else Option.value ~default:(snd (Jscore.Core.Window.take ~now:0 ())) (C.take_lag t.c i) in
-  let tol = E2e_rules.board_tolerances ~take ~bits:(C.bits t.c) ~min_period:Reg.min_period t.board in
+  (* an aborted pin's edge: the image's Window.abort lag (Core.Window.abort) *)
+  let aborts = match image t.board with Ok i -> i.aborts | Error _ -> [] in
+  let abort (i : string) = Option.value ~default:Jscore.Core.Window.abort_slack (List.assoc_opt i aborts) in
+  let tol = E2e_rules.board_tolerances ~take ~abort ~bits:(C.bits t.c) ~min_period:Reg.min_period t.board in
   if strict t.test then (let k = strict_k t.test in fun _ -> { Trace.edge = k; gap = max_int; start = max k 4 }) else tol
 
 let rules t = let tol = tolerances t in if strict t.test then fun p -> Trace.Edges (tol p) else E2e_rules.board_rules ~tol t.board

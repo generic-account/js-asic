@@ -276,23 +276,27 @@ module Window = struct
   (* a paused clock's next item, the one before ended at [fin] *)
   let paused ~fin ~stretch = (fin, match stretch with None -> max_int | Some m -> fin + m)
 
-  (* where an [Abort (`Port p)] that cuts a running item takes effect on
-     the pin: the reference at now; the target's STOP when its PABORT is
-     written, at the earliest the op right behind the WAIT that ended at
-     now: the WAIT's wake (a control op holds the thread's next issue:
-     Issue_rule's separation after it, 3) plus the PABORT's port pipe
-     (Pkg.port_pipe, 4). So the window's slack is 7: it is met by a
-     PABORT right after its WAIT at 8 slots (a WAIT ended by a deadline:
-     its X sees T x_stage after its issue, so 2 to spare), and a board
-     holds it by its library putting the Abort first after the event
-     (Lib: Abort before any other work). The schedule check holds every
-     Abort that cuts an item driving the pin to it (compile/core/
-     core_time.ml [abort_cut]), the validator as the obligation, and the
-     e2e comparator takes it as the edge tolerance of a pin a core
-     process aborts (e2e/rules/e2e_rules.ml) *)
+  (* where an [Abort (`Port p)] that cuts a running item driving the pin
+     (a tx word, a segment) takes effect on the pin: the reference at now;
+     the target's STOP when its PABORT is written. At the earliest that is
+     the op right behind the WAIT that ended at now: the WAIT's wake (a
+     control op holds the thread's next issue: Issue_rule's separation
+     after it, 3) plus the PABORT's port pipe (Pkg.port_pipe, 4), so the
+     least slack is [abort_slack] = 7, met by a PABORT right after its
+     WAIT at 8 slots (the lowering puts a block's leading Abort right
+     after the WAIT that jumps there). Code the reference runs in zero
+     time between the event and the Abort (a decision on a Get's word,
+     an error count: can, modbus, lin) delays it more: as for
+     Window.take, the window is [lag] long, the image's (the longest the
+     schedule check finds at its slot count, compile/core/core_time.ml
+     [abort_cut]; at least abort_slack, at most Pkg.take_lag, the bound
+     and the default). The validator holds the STOP to it (its
+     obligation), the e2e comparator takes it as the edge tolerance of a
+     pin the instance aborts (e2e/rules/e2e_rules.ml). A read's STOP is
+     not seen: its results and flags are dropped on both sides *)
   let wake = Chip_pkg.Issue_rule.(Int.separation { Track.plain with control = true } Track.plain)
   let abort_slack = wake + Chip_pkg.Pkg.port_pipe
-  let abort ~now = (now, now + abort_slack)
+  let abort ?(lag = abort_slack) ~now () = (now, now + max abort_slack lag)
 
   (* an exact deadline [At_t r] armed at [now]: T is reached in the
      first cycle from now where the ISA's compare holds

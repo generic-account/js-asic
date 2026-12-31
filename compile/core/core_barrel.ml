@@ -72,7 +72,7 @@ let missing (ii : Ir.instance) (pr : Co.process) =
 (* the core process is this old process's version: no host name missing *)
 let matches ii pr = missing ii pr = []
 
-type compiled = { inst : Jscompile.Barrel.inst; prog : Core_lower.program option; slots : int option; why : string; take : int option (* Window.take's lag at those slots *) }
+type compiled = { inst : Jscompile.Barrel.inst; prog : Core_lower.program option; slots : int option; why : string; take : int option (* Window.take's lag at those slots *); abort : int option (* Window.abort's lag at those slots *) }
 
 (* the image's coder bank over the core processes it runs (package R5):
    Ok (bank words, rows used, each code's packed version), or Error
@@ -87,7 +87,7 @@ let base ~board ~name ~process = { Jscompile.Barrel.board; name; process; lowere
 let compile_place ?packed ?share ~board ~name ~process (place : Core_lower.place) (pr : Co.process) =
   let base = base ~board ~name ~process in
       match Core_lower.lower ?packed ?share place pr with
-      | exception Core_lower.Unsupported m -> { inst = { base with error = Some ("core: " ^ m) }; prog = None; slots = None; why = ""; take = None }
+      | exception Core_lower.Unsupported m -> { inst = { base with error = Some ("core: " ^ m) }; prog = None; slots = None; why = ""; take = None; abort = None }
       | pg ->
           let slots, r = Core_time.slots pg in
           let most = if Jscompile.Barrel_image.max_slots >= 8 then 8 else 4 in
@@ -117,11 +117,12 @@ let compile_place ?packed ?share ~board ~name ~process (place : Core_lower.place
             slots;
             why;
             take = (match slots with Some _ -> Some r.take | None -> None);
+            abort = (match slots with Some _ -> Some (max Jscore.Core.Window.abort_slack r.abort) | None -> None);
           }
 
 let compile ?min_period ?packed ?share ~board (ii : Ir.instance) (pr : Co.process) =
   match missing ii pr with
-  | _ :: _ as l -> { inst = { (base ~board ~name:ii.i_name ~process:ii.process.p_name) with error = Some ("core: host names missing: " ^ String.concat ", " l) }; prog = None; slots = None; why = ""; take = None }
+  | _ :: _ as l -> { inst = { (base ~board ~name:ii.i_name ~process:ii.process.p_name) with error = Some ("core: host names missing: " ^ String.concat ", " l) }; prog = None; slots = None; why = ""; take = None; abort = None }
   | [] -> compile_place ?packed ?share ~board ~name:ii.i_name ~process:ii.process.p_name (place ?min_period ii) pr
 
 (* the word budget: past it (the program's words, less [reserve] for the
@@ -175,7 +176,7 @@ let compile_board ?(min_period = fun (_ : string) -> []) (b : Jscore.Board.t) =
   let err = match wiring_error (Jscore.Board.placed b) Jscore.Board.pin_name with Some m -> Some m | None -> err in
   let one ?share (i : Jscore.Board.inst) =
     match err with
-    | Some m -> { inst = { (base ~board ~name:i.name ~process:i.key) with error = Some ("core: " ^ m) }; prog = None; slots = None; why = ""; take = None }
+    | Some m -> { inst = { (base ~board ~name:i.name ~process:i.key) with error = Some ("core: " ^ m) }; prog = None; slots = None; why = ""; take = None; abort = None }
     | None -> compile_place ?packed ?share ~board ~name:i.name ~process:i.key (place_core ~min_period:(min_period i.key) i) i.pr
   in
   let insts = List.map (fun i -> let c = one i in (c.inst, Some c)) b.insts in
