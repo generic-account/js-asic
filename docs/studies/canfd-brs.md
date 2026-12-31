@@ -2,7 +2,7 @@
 
 A study for the owner (W7f item 5). Decided: A (b + d), built in r5 W3d
 as tport 7's features alt and shadow (hw/src/port_spec.ml, the one
-definition; docs/flow.md's table: R5 355.2k µm², +10.1k with C1's ifol
+definition; docs/flow.md's table: R5 355.6k µm², +10.6k with C1's ifol
 +0.1k). The `TPORT_VARIANT` variants are gone from hw/src/tport.ml:
 the study's sources (canfd-brs-src) and section 4 run only at faa9e2d.
 The boards: dsl/core/boards/can_fd.ml ~brs (500k / 2M) and ~tdc (4M,
