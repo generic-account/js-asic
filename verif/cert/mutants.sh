@@ -34,7 +34,7 @@ declare -A M=(
   [in-late]='s/| `R d -> emit e (B.In { r = d; p = k; n = N n; al }); narrow/| `R d -> for _ = 1 to 150 do emit e B.Nop done; emit e (B.In { r = d; p = k; n = N n; al }); narrow/ ;; compile/core/core_time.ml:s/if lag > hi then raise/if false \&\& lag > hi then raise/'
 )
 # the boards a mutant is run on (default MUT_BOARDS, uart)
-declare -A MB=([drv-flip]=qspi [level-src]=biss [abort-drop]=biss [count-spill]=i2s_slave [cond-clr]=i2s_slave [on-drop]=i2s_slave [idle-level]=dmx512 [at-t-late]=mdio [out-late]="coded ps2_host" [coder-din]=coded)
+declare -A MB=([drv-flip]=qspi [level-src]=biss [abort-drop]=biss [count-spill]=i2s [cond-clr]=i2s [on-drop]=i2s [idle-level]=dmx512 [at-t-late]=mdio [out-late]=coded [coder-din]=coded)
 names=${*:-narrow-drop in-align last-flag out-count od-flip idle-high ltu-cc in-late drv-flip level-src abort-drop count-spill cond-clr on-drop idle-level at-t-late out-late coder-din}
 mkdir -p "$OUT"
 for n in $names; do

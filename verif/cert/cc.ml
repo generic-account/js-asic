@@ -1934,6 +1934,25 @@ let thr_up y =
   else if y = 0 then Some 0
   else (let rec go k = if k = 0 || 1 lsl k <= - y then - (1 lsl k) else go (k - 4) in Some (go 24))
 let thr_down y = Option.map (fun x -> - x) (thr_up (- y))
+
+(* the program's constants as thresholds too (the image's immediates:
+   LDI, ADDT, ALU; the core's Within deadlines), each +-: a deadline or a
+   chunk the loop keeps stops at its own value, not at the next power of
+   16 (dmx512's 30000-cycle chunks of a Within 60000). CC_THR=0: off *)
+let prog_thr : int list ref = ref []
+let set_thresholds (cert : cert) (pr : Core.process) =
+  if Sys.getenv_opt "CC_THR" <> Some "0" then (
+    let ks = ref [] in
+    Array.iter (function B.Ldi { imm; _ } | B.Addt { b = I imm; _ } | B.Alu { b = I imm; _ } -> ks := imm :: !ks | _ -> ()) cert.ops;
+    let rec scan = function
+      | Core.Wait (_, Some (Core.Within d, _)) -> ks := d :: !ks
+      | Core.If (_, a, b) -> List.iter scan a; List.iter scan b
+      | _ -> ()
+    in
+    List.iter (fun (t : Core.transaction) -> List.iter (fun (b : Core.block) -> List.iter scan b.body) t.blocks) pr.transactions;
+    prog_thr := List.sort_uniq compare (List.concat_map (fun k -> if k > 1 && k <= cap then [ k; - k ] else []) !ks))
+let thr_up y = match (thr_up y, List.find_opt (fun k -> k >= y) !prog_thr) with Some a, Some b -> Some (min a b) | a, None -> a | None, b -> b
+let thr_down y = match (thr_down y, List.rev !prog_thr |> List.find_opt (fun k -> k <= y)) with Some a, Some b -> Some (max a b) | a, None -> a | None, b -> b
 let wide_lo l1 l2 = match (l1, l2) with Some x, Some y -> if y >= x then l1 else thr_down y | _ -> None
 let wide_hi h1 h2 = match (h1, h2) with Some x, Some y -> if y <= x then h1 else thr_up y | _ -> None
 
@@ -2725,6 +2744,7 @@ let paths mk ~on_cut =
   !n
 
 let prove (cert : cert) (pr : Core.process) =
+  set_thresholds cert pr;
   let modes : (string, mode) Hashtbl.t = Hashtbl.create 16 in
   let work = Queue.create () in
   let npaths = ref 0 in
