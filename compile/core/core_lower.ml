@@ -1204,8 +1204,14 @@ let share_code ~(hot : string -> bool) (l : ins list) =
     Array.iteri (fun i x -> (match x with L x when String.length x > 0 && not (String.contains x '.') -> cur := hot x | _ -> ()); warm.(i) <- !cur) a;
     (* runs: maximal stretches with no label *)
     let best = ref None in
+    (* among equal savings the smallest start wins (then the shorter, a
+       tail before a body): the order of [occ]'s Hashtbl is not the
+       program's (ISA1: lin_node's words moved with the op type's hash) *)
     let consider kind i len saving =
-      match !best with Some (_, _, _, s) when s >= saving -> () | _ -> best := Some (kind, i, len, saving)
+      let rank (k, i, len, _) = (i, len, match k with `T -> 0 | `S -> 1) in
+      match !best with
+      | Some ((_, _, _, s) as b) when s > saving || (s = saving && rank b <= rank (kind, i, len, saving)) -> ()
+      | _ -> best := Some (kind, i, len, saving)
     in
     let occ = Hashtbl.create 1024 in
     let add k i = Hashtbl.replace occ k (i :: (try Hashtbl.find occ k with Not_found -> [])) in
