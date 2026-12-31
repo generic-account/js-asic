@@ -1151,6 +1151,7 @@ type program = {
   flag_ix : (string * int) list; (* Flag reg -> local soft flag *)
   table_at : (string * [ `Const of int | `Page of int ]) list;
   stretch : (int * int option) list; (* a Clock_out port -> its stretch (None: any) *)
+  pbounds : (int * (int * int)) list; (* a param narrower than 16 bits: its home (a page word 1000 + off, or a register) -> 0 .. 2^width - 1, the host's contract (Core.Host; cc's pw.) *)
 }
 
 (* the package's ports have the line coder (tport section 7) *)
@@ -1633,7 +1634,11 @@ let lower ?(nregs = 6) ?(packed = fun _ -> None) ?(share = false) (pl : place) (
     cents = List.sort compare (Hashtbl.fold (fun k j a -> (k, j) :: a) e.centry []);
     flag_ix = List.filter_map (fun r -> Option.map (fun j -> (r.r_name, j)) (Hashtbl.find_opt e.flags r.r_id)) pr.regs;
     table_at = List.map (fun (t : table) -> (t.t_name, Hashtbl.find e.tables t.t_id)) pr.tables;
-    stretch = List.rev !stretch }
+    stretch = List.rev !stretch;
+    pbounds =
+      List.filter_map
+        (fun r -> if r.r_kind = `Param && r.r_width < 16 then Some ((match Hashtbl.find e.home r.r_id with `R k -> k | `M o -> 1000 + o), (0, (1 lsl r.r_width) - 1)) else None)
+        pr.regs }
 
 let count_stmts (pr : process) =
   let n = ref 0 in

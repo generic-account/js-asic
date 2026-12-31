@@ -153,10 +153,10 @@ let twin () =
    program checking its param first (64..29999: the bounds the branches
    give; 2^15 or more ahead the RTL reaches T at once, Window.at_t) it
    is checked *)
-let stamp_plus_param ~require () =
+let stamp_plus_param ?(width = 16) ~require () =
   let o = pin "o" in
   proc "stamp_param" [ (o, `Out) ] (fun () ->
-      let t = var "t" 16 and d = param "d" 16 in
+      let t = var "t" 16 and d = param "d" width in
       [ { tr_name = "go";
           blocks =
             [ { name = "go";
@@ -321,6 +321,14 @@ let () =
   expect "deadline at stamp + param (unbounded): refused" (slots (stamp_plus_param ~require:false ())) None;
   Printf.printf "     (%s)\n" (snd (CT.slots (lower (stamp_plus_param ~require:false ())))).why;
   expect "deadline at stamp + param (the program requires 64..29999: inside Window.at_t)" (slots (stamp_plus_param ~require:true ())) (Some 1);
+  (* W5g: a param narrower than 16 bits is within its width (the host's
+     contract): a deadline at stamp + an 8-bit param is followed, and
+     refused for a real reason (d = 0: the deadline is past), with a
+     witness; no longer a tool gap *)
+  (let k, r = CT.slots (lower (stamp_plus_param ~width:8 ~require:false ())) in
+   match CT.verdict (k, r) with
+   | `Refused -> Printf.printf "ok   deadline at stamp + an 8-bit param: refused with a witness (%s)\n" r.why
+   | _ -> incr fails; Printf.printf "FAIL deadline at stamp + an 8-bit param: not refused with a witness (%s)\n" r.why);
   expect "until read alone" (slots (gated false ())) (Some 1);
   expect "an item queued behind an until read (the gated rule): refused" (slots (gated true ())) None;
   Printf.printf "     (%s)\n" (snd (CT.slots (lower (gated true ())))).why;

@@ -507,6 +507,35 @@ let run1 ?follow (pg : L.program) k ~roots =
   es_map := es_ents pg;
   let trace = Sys.getenv_opt "CT_TRACE" = Some (string_of_int k) in
   let seen = Hashtbl.create 4096 in
+  (* Subsumption (W5g): a state whose stamps' open spans ([tv]) and
+     bounds ([bd]) lie inside an explored state's, all else equal, is
+     not explored again. Sound: from the wider state every way a branch
+     can go on the narrower one is followed (a bound only kills ways:
+     [refine]), a run-time length or phase is taken at its range's worst
+     (the low end) or tried across it ([settle], [t_points]: the ends and
+     the points before each obligation; between two such points lateness
+     grows with the open time, so the wider span's points cover the
+     narrower's), a deadline's Window.at_t check reads the span's top (the
+     wider's is higher). So every obligation the narrower meets is met,
+     or missed, on the wider's paths. CT_SUBSUME=0: off *)
+  let subsume = Sys.getenv_opt "CT_SUBSUME" <> Some "0" in
+  let cover = Hashtbl.create 4096 in
+  let split (pc, ln, ports, tt, at, ib, il, lr, kvv, tvv, (bd, al, cmpf, tgk, clr, fcl, ev)) =
+    ( (pc, ln, ports, tt, at, ib, il, lr, kvv, List.map (fun (l, v, _) -> (l, v)) tvv, (List.filter (fun (l, _) -> l < 0) bd, al, cmpf, tgk, clr, fcl, ev)),
+      (List.map (fun (_, _, sp) -> sp) tvv, List.filter (fun (l, _) -> l >= 0) bd) )
+  in
+  let covers (sa, ba) (sb, bb) =
+    List.for_all2 (fun a b -> b <= a) sa sb
+    && List.for_all (fun (l, (lo, hi)) -> match List.assoc_opt l bb with Some (lo', hi') -> lo <= lo' && hi' <= hi | None -> false) ba
+  in
+  let covered kk =
+    subsume
+    &&
+    let c, sub = split kk in
+    let l = Option.value ~default:[] (Hashtbl.find_opt cover c) in
+    if List.exists (fun x -> covers x sub) l then true
+    else (Hashtbl.replace cover c (sub :: List.filter (fun x -> not (covers sub x)) l); false)
+  in
   let pauses = ref 0 and states = ref 0 and handlers = ref [] and armed = Hashtbl.create 16 and take = ref 0 and abort = ref 0 in
   let gaps = ref [] and path = ref [] and witness = ref None and depth = ref 0 in
   (* [follow]: a witness's steps: only the states on it are explored *)
@@ -519,12 +548,24 @@ let run1 ?follow (pg : L.program) k ~roots =
     else
       let s = prune s in
       let kk = key s in
-      if Hashtbl.mem seen kk || not (on_path s) then ()
+      if Hashtbl.mem seen kk || (not (on_path s)) || covered kk then ()
       else (
         Hashtbl.add seen kk ();
         incr states;
         if !states > budget then (
           if Sys.getenv_opt "CT_DEBUG" <> None then (
+            (* how many states remain when keys forget: (a) open spans and
+               bounds, (b) also the items' times, (c) also lnow *)
+            let ka = Hashtbl.create 4096 and kb = Hashtbl.create 4096 and kc = Hashtbl.create 4096 in
+            Hashtbl.iter
+              (fun (pc, ln, ports, tt, at, ib, il, lr, kvv, tvv, (_, al, cmpf, tgk, clr, fcl, ev)) () ->
+                let tvv' = List.map (fun (l, v, _) -> (l, v)) tvv in
+                let pshape = List.map (fun (p, top, its) -> (p, top, List.map (fun (_, _, n, rd, drv, rep, last, arb, dep, (_, _, alt, ip, is)) -> (n, rd, drv, rep, last, arb, dep >= inf, alt, ip, is)) its)) ports in
+                Hashtbl.replace ka (pc, ln, ports, tt, at, ib, il, lr, kvv, tvv', (al, cmpf, tgk, clr, fcl, ev)) ();
+                Hashtbl.replace kb (pc, ln, pshape, tt, at, ib, il, lr, kvv, tvv', (al, cmpf, tgk, clr, fcl, ev)) ();
+                Hashtbl.replace kc (pc, pshape, tt, at, ib, il, lr, kvv, tvv', (al, cmpf, tgk, clr, fcl, ev)) ())
+              seen;
+            Printf.eprintf "states %d; forgetting spans and bounds %d; and item times %d; and lnow %d\n" (Hashtbl.length seen) (Hashtbl.length ka) (Hashtbl.length kb) (Hashtbl.length kc);
             let h = Hashtbl.create 64 in
             Hashtbl.iter (fun (pc, _, _, _, _, _, _, _, _, _, _) () -> Hashtbl.replace h pc (1 + try Hashtbl.find h pc with Not_found -> 0)) seen;
             let l = List.sort (fun (_, a) (_, b) -> compare b a) (Hashtbl.fold (fun k v a -> (k, v) :: a) h []) in
@@ -985,7 +1026,8 @@ let run1 ?follow (pg : L.program) k ~roots =
   try
     (match follow with Some (_, root) -> go root; handlers := [] | None -> ());
     List.iter
-      (fun pc -> go { pc; t = 0; iss = Tr.start k; lr = None; kv = []; lnow = 0; ports = []; tT = None; tx = false; at = []; trail = []; tv = []; tg = []; ttag = None; bd = []; al = []; cmpf = None; clr = []; fcl = []; ev = None })
+      (* a transaction's entry: each narrower param within its width (W5g: pbounds) *)
+      (fun pc -> go { pc; t = 0; iss = Tr.start k; lr = None; kv = []; lnow = 0; ports = []; tT = None; tx = false; at = []; trail = []; tv = []; tg = []; ttag = None; bd = List.sort compare pg.pbounds; al = []; cmpf = None; clr = []; fcl = []; ev = None })
       (if follow = None then roots else []);
     while !handlers <> [] do
       let h = !handlers in
