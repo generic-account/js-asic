@@ -172,7 +172,7 @@ let interval : Trace.interval = Jscore.Core.Window.interval
    longest a + b of a Rate or Clock_out Config on the pin) or, for a
    Clock_in clock pin, the registry's shortest period ([min_period]:
    registry name -> (pin, cycles)). *)
-let board_tolerances ?(take = fun _ -> 0) ~bits ~min_period (b : Jscore.Board.t) =
+let board_tolerances ?(take = fun _ -> 0) ?(abort = fun _ -> Jscore.Core.Window.abort_slack) ~bits ~min_period (b : Jscore.Board.t) =
   let bt = Hashtbl.create 16 in
   let add pin c = Hashtbl.replace bt pin (max c (Option.value ~default:0 (Hashtbl.find_opt bt pin))) in
   List.iter (fun (pin, c) -> add pin c) bits;
@@ -180,13 +180,13 @@ let board_tolerances ?(take = fun _ -> 0) ~bits ~min_period (b : Jscore.Board.t)
   let aborted = Hashtbl.create 8 and slack = Hashtbl.create 8 in
   List.iter
     (fun (i : Jscore.Board.inst) ->
-      List.iter (fun n -> Option.iter (fun x -> Hashtbl.replace aborted x ()) (List.assoc_opt n i.at)) (core_aborted i.pr);
+      List.iter (fun n -> Option.iter (fun x -> Hashtbl.replace aborted x (max (abort i.name) (Option.value ~default:0 (Hashtbl.find_opt aborted x)))) (List.assoc_opt n i.at)) (core_aborted i.pr);
       let k = take i.name in
       if k > 0 then List.iter (fun (_, x) -> Hashtbl.replace slack x (max k (Option.value ~default:0 (Hashtbl.find_opt slack x)))) i.at)
     b.insts;
   fun pin ->
     let t = match Hashtbl.find_opt bt pin with Some b when b > 0 -> { Trace.edge = max 2 (b / 8); gap = 3 * b; start = max 64 (3 * b) } | _ -> Trace.default_tol in
-    let t = if Hashtbl.mem aborted pin then { t with edge = max t.edge Jscore.Core.Window.abort_slack } else t in
+    let t = match Hashtbl.find_opt aborted pin with Some a -> { t with edge = max t.edge (snd (Jscore.Core.Window.abort ~lag:a ~now:0 ())) } | None -> t in
     match Hashtbl.find_opt slack pin with Some k -> { t with edge = t.edge + k } | None -> t
 
 let board_clocks (b : Jscore.Board.t) =

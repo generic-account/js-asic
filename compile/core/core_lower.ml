@@ -127,6 +127,7 @@ type env = {
   mutable spill_base : int; (* the page words of expression spills (pair) start here *)
   mutable spill_d : int;
   mutable spill_max : int;
+  heads : (string, pin) Hashtbl.t; (* blocks that begin with Abort (`Port p): a WAIT's jump there aborts first (below) *)
 }
 
 let emit e ?(m = Mnone) o =
@@ -722,6 +723,11 @@ let put e (pn : pin) (it : item) (at : reg option) =
 
 let external_ev = function Fired _ | Level _ | Data _ | Room _ -> true | Taken _ | Result _ | Flag _ -> false
 
+(* Abort (`Port p): PABORT, and the PSTAT that clears its flags where the program reads them *)
+let abort_port e (p : pin) =
+  emit e (B.Pabort { p = port e p });
+  if Hashtbl.mem e.checked p.p_id then emit e (B.Pstat { r = 0; p = port e p })
+
 (* a deadline past what T holds (2^15): chunks of at most [chunk], counted in r1 *)
 let chunk = 30000
 
@@ -764,12 +770,12 @@ and wait1 e evs dl =
   match srcs with
   | [] -> ()
   | [ (s, None) ] -> emit e ~m:mm (B.Wait { src0 = s; src1 = B.src_none; target = 0 })
-  | [ (s, Some l) ] -> emit e ~m:mm (B.Wait { src0 = s; src1 = B.src_none; target = 0 }); jump e (fun t -> B.Jmp { target = t }) l
+  | [ (s, Some l) ] -> emit e ~m:mm (B.Wait { src0 = s; src1 = B.src_none; target = 0 }); to_label e l
   | [ (s0, None); (s1, Some l) ] -> jump e ~m:mm (fun t -> B.Wait { src0 = s0; src1 = s1; target = t }) l
   | [ (s0, Some l0); (s1, l1) ] ->
       let go = gensym e "go" in
       jump e ~m:mm (fun t -> B.Wait { src0 = s0; src1 = s1; target = t }) (Option.value l1 ~default:go);
-      jump e (fun t -> B.Jmp { target = t }) l0;
+      to_label e l0;
       label e go
   | [ (s0, None); (s1, None) ] ->
       let go = gensym e "go" in
@@ -786,6 +792,15 @@ and wait1 e evs dl =
         srcs;
       jump e (fun t -> B.Jmp { target = t }) top;
       label e go
+
+(* the jump from a WAIT's fall-through to [l]: a block that begins with
+   Abort (`Port p) has its PABORT here, before the JMP to the rest of the
+   block (its label ~a): the Abort right after the WAIT, so its STOP lands
+   in Window.abort (wake + pipe; a JMP between costs another wake) *)
+and to_label e l =
+  match Hashtbl.find_opt e.heads l with
+  | Some p -> abort_port e p; jump e (fun t -> B.Jmp { target = t }) (l ^ "~a")
+  | None -> jump e (fun t -> B.Jmp { target = t }) l
 
 (* ---- statements ---- *)
 
@@ -897,9 +912,7 @@ let rec stmt e (s : stmt) =
       match home e r with
       | `R d -> emit e (B.In { r = d; p = k; n = N n; al }); narrow e r d ~x ()
       | `M off -> emit e (B.In { r = 0; p = k; n = N n; al }); narrow e r 0 ~x (); emit e (B.St { rd = 0; off }))
-  | Abort (`Port p) ->
-      emit e (B.Pabort { p = port e p });
-      if Hashtbl.mem e.checked p.p_id then emit e (B.Pstat { r = 0; p = port e p })
+  | Abort (`Port p) -> abort_port e p
   | Abort (`Cond c) -> emit e (B.Pcfg { p = B.cond_port 0; reg = B.ca_clr; sub = 0; b = I (1 lsl centry e c) })
   | Wait (evs, dl) -> wait e evs dl
   | On [] -> emit e (B.Off { mask = (1 lsl e.max_on) - 1 })
@@ -1399,7 +1412,7 @@ let lower ?(nregs = 6) ?(packed = fun _ -> None) ?(share = false) (pl : place) (
       chans = Hashtbl.create 8; tables = Hashtbl.create 4; flags = Hashtbl.create 4; nets = Hashtbl.create 4; lconds = []; netl = []; follow = None; pneeds = []; boot = []; co = []; max_on;
       coder_pkg = coder_pkg (); packed; coded = Hashtbl.create 4; puts = [];
       load = List.map (fun ((p : pin), c) -> (p.p_id, c)) (Core.Load.configs pr); at_load = false; drv_free = Hashtbl.create 4; driven = [];
-      spill_base = 0; spill_d = 0; spill_max = 0 }
+      spill_base = 0; spill_d = 0; spill_max = 0; heads = Hashtbl.create 8 }
   in
   all_stmts pr (function Put _ as s -> e.puts <- s :: e.puts | _ -> ());
   all_stmts pr (function Config (p, c) when not (is_nrz c.code) -> Hashtbl.replace e.coded p.p_id () | _ -> ());
@@ -1499,6 +1512,7 @@ let lower ?(nregs = 6) ?(packed = fun _ -> None) ?(share = false) (pl : place) (
    if n > Js_asic.Cond.chip.entries then unsup "condition entries %d > %d (the nets' copies included): %s" n Js_asic.Cond.chip.entries (names ());
    if lows > Js_asic.Cond.chip.cnt_entries then unsup "condition entries with a counter or a net %d > %d: %s" lows Js_asic.Cond.chip.cnt_entries (names ()));
   (* the code *)
+  List.iter (fun t -> List.iteri (fun i (b : block) -> match b.body with Abort (`Port p) :: _ when i > 0 -> Hashtbl.replace e.heads b.name p | _ -> ()) t.blocks) pr.transactions;
   let entries = ref [] in
   List.iter
     (fun t ->
@@ -1516,6 +1530,7 @@ let lower ?(nregs = 6) ?(packed = fun _ -> None) ?(share = false) (pl : place) (
       List.iteri
         (fun i b ->
           label e b.name;
+          let b = match b.body with Abort (`Port p) :: rest when Hashtbl.mem e.heads b.name -> abort_port e p; label e (b.name ^ "~a"); { b with body = rest } | _ -> b in
           let pre = if i = 0 then List.length (Core.Load.prefix b) else 0 in
           List.iteri
             (fun j s ->

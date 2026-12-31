@@ -3,9 +3,21 @@
 ; form the lowering refused.
 (executable
  (name test_core_time)
+ (modules test_core_time)
  (libraries jscore jscore_compile js_asic))
 
 (rule
  (alias runtest)
  (action
   (run ./test_core_time.exe)))
+
+; the registry's held-out flag (W5f item 7)
+(executable
+ (name test_registry)
+ (modules test_registry)
+ (libraries jscore jscore_boards))
+
+(rule
+ (alias runtest)
+ (action
+  (run ./test_registry.exe)))

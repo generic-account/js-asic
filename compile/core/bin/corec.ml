@@ -1,5 +1,6 @@
 (* corec [-cert DIR] [BOARD ...]: each core board (Registry.boards: every
-   registered program alone, and the boards of several) compiled by the
+   registered program alone, and the boards of several; the held-out
+   protocols' with HELDOUT=1, or named) compiled by the
    core compiler: per instance its statements, words and slots; the
    image's fit. -cert: each instance's certificate (Core_cert) in DIR,
    named by the program's registry name (verif/cert/cc.ml finds the
@@ -24,7 +25,7 @@ let () =
               (match c.inst.error with Some m -> "  ERROR " ^ m | None -> "")
               (match c.inst.unchecked with Some w -> "  UNCHECKED (the image runs it at " ^ sl c.inst.alone_a ^ " slots; check " ^ w ^ ")" | None -> if c.why = "" then "" else "  (check " ^ c.why ^ ")");
             (match (cert, c.prog) with
-            | Some dir, Some pg -> ignore (Jscore_compile.Core_cert.write ~dir ~board:name ~instance:i.name ~process:i.key ?slots:c.slots ?take:c.take pg)
+            | Some dir, Some pg -> ignore (Jscore_compile.Core_cert.write ~dir ~board:name ~instance:i.name ~process:i.key ?slots:c.slots ?take:c.take ?abort:c.abort pg)
             | _ -> ());
             match c.prog with
             | Some pg when Sys.getenv_opt "LIST" <> None ->
@@ -36,4 +37,4 @@ let () =
         let built = Barrel_image.build ~bank ~board:name (List.map (fun (m, (c : CB.compiled)) -> (m, c.inst)) l) ~copies:[] in
         Printf.printf "%-24s image: %s\n%!" name
           (if built.problems = [] then Printf.sprintf "ok, %d words, %d slots" built.words built.slots_used else String.concat "; " built.problems)))
-    Reg.boards
+    (if only = [] then Reg.boards else Reg.boards_all)

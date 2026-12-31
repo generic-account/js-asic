@@ -19,7 +19,7 @@ let progs proto l =
 
 let plain proto l = progs proto (List.map (fun m -> (m, [])) l)
 
-let all =
+let core =
   List.concat
     [ plain "uart" [ Uart.transmitter; Uart.receiver ];
       progs "spi"
@@ -63,10 +63,21 @@ let all =
       plain "eth10" [ Eth10.receiver ];
       (* C1 (r5 W3d): the glitcher with uart_proxy's copy (tport 7 ifol) *)
       plain "glitch" [ Glitch.glitcher ];
-      (* the benches' own programs (test-local: timing switches, paths, fuzz cases); the held-out protocols (heldout/, W9) *)
+      (* the benches' own programs (test-local: timing switches, paths, fuzz cases) *)
       List.concat_map
         (fun (proto, l) -> progs proto (List.map (fun (_, make, mp) -> (make, mp)) l))
-        ([ ("misc", Misc.all); ("misc_paths", Misc_paths.all); ("misc_lower", Misc_lower.all); ("misc_fuzz", Misc_fuzz.all) ] @ Heldout_boards.protocols) ]
+        [ ("misc", Misc.all); ("misc_paths", Misc_paths.all); ("misc_lower", Misc_lower.all); ("misc_fuzz", Misc_fuzz.all) ] ]
+
+(* the held-out protocols (heldout/, W9): registered (found by name:
+   [find], cc, corec BOARD) but listed in the default corec run and e2e
+   grid only with HELDOUT=1 (W10a decision 4, B: CI stays short) *)
+let heldout = List.concat_map (fun (proto, l) -> progs proto (List.map (fun (_, make, mp) -> (make, mp)) l)) Heldout_boards.protocols
+
+let all = core @ heldout
+let with_heldout = Sys.getenv_opt "HELDOUT" = Some "1"
+
+(* the programs a default run lists: [core], and [heldout] with HELDOUT=1 *)
+let listed = if with_heldout then all else core
 
 let () =
   let seen = Hashtbl.create 64 in
@@ -95,7 +106,9 @@ let multi =
     (* 10BASE-T: transmit and receive on their own engines, one line *)
     board "ethernet" [ "eth10.eth_tx"; "eth10.eth_rx" ] ~ties:[ [ ("eth_tx", "rd"); ("eth_rx", "rd") ] ] ]
 
-let boards = List.map solo all @ multi
+(* the boards a run lists ([listed]); [boards_all] every one (a board named on corec's command line) *)
+let boards = List.map solo listed @ multi
+let boards_all = List.map solo all @ multi
 
 let packed key = match find key with Some e -> e.packed | None -> []
 let min_period key = match find key with Some e -> e.min_period | None -> []

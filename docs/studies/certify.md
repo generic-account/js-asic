@@ -136,7 +136,15 @@ out. Images: only i2s audio_tx / audio_rx change (2 words), and those
 images do not load at C or R5 (core slot entries 9 / 17 > 8: the old
 compiler's image runs), so no e2e changes.
 
-Open (owner): Window.abort. core.ml's 5 cycles are not held by the
+Resolved (W5f, decision A1 and its lag): Window.abort counts the WAIT's
+wake (abort_slack = 3 + port_pipe 4 = 7) and, as Window.take, takes the
+image's lag (core_time's longest Abort cut at its slot count, cert line
+`abort <lag>`, at most Pkg.take_lag); it holds only for items that drive
+the pin (a read's STOP is not seen: cc and core_time agree). cc then
+gets past the abort on dmx512.receiver (REFUTED next at a Within 60000
+chunked deadline, chain_summary: open) and i2s audio_rx (REFUTED at a
+Clock_in queued read's next edge: open); i2s audio_tx is UNSUPPORTED (a
+driven word on a Clock_in line). Was: Open (owner): Window.abort. core.ml's 5 cycles are not held by the
 schedule check; the measured lags are spi_target 75, i2c 23, i2s 17,
 dmx512 139 cycles. Either the check holds it (slots) or the window
 grows; until then every instance with an Abort of a running port

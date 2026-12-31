@@ -218,6 +218,43 @@ let gated queued () =
                   @ (if queued then [ Put (rx, word false, None) ] else [])
                   @ [ Wait ([ (Result rx, None) ], None); Get (rx, w, 9); Abort (`Port rx); End None ] } ] } ])
 
+(* W5f (A1): Window.abort held. A 1000-cycle segment cut at a deadline
+   100 on (Wait At_t, then Abort): the cut (the PABORT's write) lands at
+   most the image's Window.abort lag after the reference's (the least,
+   abort_slack: the WAIT's wake 3 + the port pipe 4, at 8 slots), the lag
+   at most Pkg.take_lag: [work] assignments between the WAIT and the
+   Abort delay it past that at every slot count *)
+let abort_cut work () =
+  let o = pin "o" in
+  proc "abort_cut" [ (o, `Out) ] (fun () ->
+      let t = var "t" 16 and v = var "v" 16 in
+      [ { tr_name = "go";
+          blocks =
+            [ { name = "go";
+                body =
+                  [ Config (o, line ()); Stamp t; Set (t, Op (Add, R t, K 100)); seg o `High (K 1000); Wait ([], Some (At_t t, None)) ]
+                  @ List.init work (fun k -> Set (v, Op (Add, R v, K k))) @ [ Abort (`Port o); seg o `Low (K 0); End None ] } ] } ])
+
+(* W5f item 5: an Abort of a repeating read [work] assignments after its
+   result came, untaken: the target's STOP lands past the next deposit
+   (an overrun the reference does not have), unseen (the STOP drops it,
+   the PSTAT after clears its flag) unless an ON is armed on the port's
+   flag event ([on]): then refused *)
+let late_abort ~on work () =
+  let rx = pin "rx" in
+  proc "late_abort" [ (rx, `In) ] (fun () ->
+      let v = var "v" 16 in
+      let word = Word { v = K 0; n = K 2; drive = false; read = true; check = `No; rep = true; last = true; raw = false; alt = false } in
+      [ { tr_name = "go";
+          blocks =
+            [ { name = "go";
+                body =
+                  [ Config (rx, coder ~msb:false (rate (K 2) (K 2))) ]
+                  @ (if on then [ On [ (Flag rx, "f") ] ] else [])
+                  @ [ Put (rx, word, None); Wait ([ (Result rx, None) ], None) ]
+                  @ List.init work (fun k -> Set (v, Op (Add, R v, K k))) @ [ Abort (`Port rx); End None ] };
+              { name = "f"; body = [ Abort (`Port rx); End (Some 1) ] } ] } ])
+
 let count f (pg : CL.program) = Array.fold_left (fun n o -> if f o then n + 1 else n) 0 pg.ops
 
 (* W5e 6: Seg Follow (F15): o follows i (a Plain entry) for 200 cycles,
@@ -287,6 +324,17 @@ let () =
   expect "until read alone" (slots (gated false ())) (Some 1);
   expect "an item queued behind an until read (the gated rule): refused" (slots (gated true ())) None;
   Printf.printf "     (%s)\n" (snd (CT.slots (lower (gated true ())))).why;
+  (let k, r = CT.slots (lower (abort_cut 0 ())) in
+   expect "abort right after its deadline" k (Some 1);
+   if r.abort > 0 && r.abort <= 20 then Printf.printf "ok   its Window.abort lag at 1 slot: %d\n" r.abort else (incr fails; Printf.printf "FAIL abort lag %d\n" r.abort));
+  (let pg = lower (abort_cut 0 ()) in let r = CT.run pg 8 ~roots:(CT.roots pg) in
+   if r.ok && r.abort <= Jscore.Core.Window.abort_slack then Printf.printf "ok   at 8 slots its lag is the least, %d (abort_slack %d)\n" r.abort Jscore.Core.Window.abort_slack
+   else (incr fails; Printf.printf "FAIL lag at 8 slots %d\n" r.abort));
+  expect "abort 200 assignments after its deadline (past Pkg.take_lag): refused" (slots (abort_cut 200 ())) None;
+  Printf.printf "     (%s)\n" (snd (CT.slots (lower (abort_cut 200 ())))).why;
+  expect "a late Abort of a repeating read (its overrun unseen)" (slots (late_abort ~on:false 12 ())) (Some 1);
+  expect "the same with an ON on the port's flag: refused" (slots (late_abort ~on:true 12 ())) None;
+  Printf.printf "     (%s)\n" (snd (CT.slots (lower (late_abort ~on:true 12 ())))).why;
   wiring ();
   within_chunks 846000;
   within_chunks 60001;
