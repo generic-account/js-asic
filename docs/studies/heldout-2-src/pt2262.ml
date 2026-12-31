@@ -167,7 +167,6 @@ let%transaction decode =
 let%process decoder = [ decode ]
 
 let%program pt2262_board =
-  chip ~engines:Chip.[ full; times 2 std ]
-    [ place E1.proc [ E1.rf_out => uo 0 ]; place E2.proc [ E2.rf_out => uo 1 ]; place decoder [ rf_in => ui 0 ] ]
+  chip [ place E1.proc [ E1.rf_out => uo 0 ]; place E2.proc [ E2.rf_out => uo 1 ]; place decoder [ rf_in => ui 0 ] ]
 
 let programs = [ ("pt2262", pt2262_board) ]

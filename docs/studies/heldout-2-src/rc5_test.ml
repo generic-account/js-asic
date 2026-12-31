@@ -3,7 +3,7 @@
    cycle of [t - 1112, t] (1112 = the carrier's off time), so a burst of 32
    carrier periods is low for exactly 32 * 1668 = 53376 cycles. *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 
@@ -94,8 +94,8 @@ let run_once ~stretch =
   check "first burst: 32 carrier periods of 1668 cycles (35.97 kHz)" (List.length rises = 32 && List.for_all (fun d -> d = 1668) (diffs rises));
   ()
 
-let () =
+let run () =
   run_once ~stretch:0;
   (* a TSOP's output distortion: bursts 150 us longer (spaces shorter) *)
   run_once ~stretch:9000;
-  exit (if !failures = 0 then 0 else 1)
+  ()

@@ -1,1 +1,16 @@
 # NAME SRC E2E_MAX_CYCLES [bench env]: set 2 on the core
+microwire docs/studies/heldout-2-src 400000
+dht22 dsl/heldout 2100000 DHT22_MIN_INTERVAL_US=2900
+rc5 docs/studies/heldout-2-src 17000000
+hd44780 docs/studies/heldout-2-src 2000000
+quad_enc docs/studies/heldout-2-src 1800000
+rffe docs/studies/heldout-2-src 400000 RFFE_HIGH=4
+pdm docs/studies/heldout-2-src 400000
+cbm_iec docs/studies/heldout-2-src 700000
+mdb dsl/heldout 1200000
+sdi12 dsl/heldout 60000000
+knx dsl/heldout 4500000
+pt2262 dsl/heldout 50000000
+profibus docs/studies/heldout-2-src 200000
+iolink docs/studies/heldout-2-src 300000
+cjtag docs/studies/heldout-2-src 250000
