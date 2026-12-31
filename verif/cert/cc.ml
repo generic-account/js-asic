@@ -43,8 +43,9 @@
      fresh symbols, the same to both sides (the thread's reads in the
      cycles after an event see what the core sees at the event: the
      schedule check's "external events at now, the worst case"); host
-     words and run lengths below 2^28 cycles; a board's stated parameter
-     bounds (Registry [assume]).
+     words and run lengths below 2^28 cycles; a param within its width
+     (a range the program requires, Lib.require, is its own branch to
+     End, and a mode keeps it where it holds at the cut).
 
    The proof: cuts are the core's blocking statements where time passes
    (or a statement met twice in one instant); a cut's mode is the state
@@ -177,6 +178,8 @@ type cert = {
   flags : (string * int) list;
   polys : (int * int) list;
   tables : (string * [ `C of int | `P of int ]) list;
+  take : int option; (* the image's Window.take lag (cert [take]) *)
+  tdata : (int, int) Hashtbl.t; (* the constant region: table_base + offset -> word *)
   stretch : (int * int option) list;
   wins : (int * string) list;
   conds : (int * (string * string * int * int * int * int)) list; (* local entry -> a, b, lut, mode, thr, ts (as the image loads it) *)
@@ -187,7 +190,7 @@ type cert = {
 let read_cert file =
   let ic = open_in file in
   let words = ref [] in
-  let c = ref { file; board = ""; instance = ""; process = ""; ops = [||]; entries = []; labels = []; homes = []; pins = []; chans = []; cents = []; flags = []; polys = []; tables = []; stretch = []; wins = []; conds = []; slots = None; pmap = Fun.id } in
+  let c = ref { file; board = ""; instance = ""; process = ""; ops = [||]; entries = []; labels = []; homes = []; pins = []; chans = []; cents = []; flags = []; polys = []; tables = []; take = None; tdata = Hashtbl.create 8; stretch = []; wins = []; conds = []; slots = None; pmap = Fun.id } in
   let i = int_of_string in
   (try
      while true do
@@ -203,6 +206,8 @@ let read_cert file =
        | [ "cent"; k; j ] -> c := { !c with cents = !c.cents @ [ (i k, i j) ] }
        | [ "flag"; n; k ] -> c := { !c with flags = !c.flags @ [ (n, i k) ] }
        | [ "poly"; _; w; q ] -> c := { !c with polys = !c.polys @ [ (i w, i q) ] }
+       | [ "take"; n ] -> c := { !c with take = Some (i n) }
+       | "tdata" :: o :: ws -> List.iteri (fun j w -> Hashtbl.replace !c.tdata (Jscompile.Barrel_layout.table_base + i o + j) (i w)) ws
        | [ "table"; n; k; o ] -> c := { !c with tables = !c.tables @ [ (n, if k = "c" then `C (i o) else `P (i o)) ] }
        | [ "stretch"; k; n ] -> c := { !c with stretch = !c.stretch @ [ (i k, if n = "any" then None else Some (i n)) ] }
        | "win" :: a :: kind :: _ -> c := { !c with wins = !c.wins @ [ (i a, kind) ] }
@@ -662,9 +667,29 @@ let exec px (op : B.op) ~(t : Lin.t) ?(q = k0 16) ?(pop_word = k0 16) ?(treached
   let e = List.fold_left (fun e (src, v) -> with_src e src v) e srcv in
   let x = St.exec ~st:isa.st ~word ~addr:(S.of_int ~width:12 isa.pc) ~e in
   if S.to_bool x.blocked <> Some false && not (valid (S.bnot x.blocked)) then unsup "op %d (%s) blocks on what the validator gave it" isa.pc (B.show op);
-  let mem_dout = match op with B.Ld { off; _ } -> page_word px off | B.Pop _ -> pop_word | B.Ldx _ -> unsup "LDX (a table)" | _ -> k0 16 in
+  (* LDX: a constant table's word (the region the image loads), or a
+     page table's (page-relative: one path per index) *)
+  let page_ix (a : S.t) =
+    let rec pick n = if n > 1024 then unsup "LDX / STX: an index with no value" else match model_val a with Some k when choose (S.eq a (S.of_int ~width:a.width k)) -> k | _ -> pick (n + 1) in
+    pick 0
+  in
+  let rel = Jscompile.Barrel_layout.page_rel in
+  let mem_dout =
+    match op with
+    | B.Ld { off; _ } -> page_word px off
+    | B.Pop _ -> pop_word
+    | B.Ldx { ra; off; _ } when off >= rel -> page_word px (page_ix (S.extract (S.add (List.nth isa.st.regs ra) (S.of_int ~width:16 (off - rel))) 9 0))
+    | B.Ldx _ ->
+        let a = x.mem_addr in
+        Hashtbl.fold (fun ad w acc -> S.ite (S.eq a (S.of_int ~width:a.width ad)) (S.of_int ~width:16 w) acc) px.cert.tdata (fresh "mem" 16)
+    | _ -> k0 16
+  in
   let w = St.finish ~st0:isa.st x { time_w = low16 (w_of t); txr_w = S.ones St.nports; lvl_w = S.zero St.nports; drv_w = S.zero St.nports; busy_w = S.zero St.nports; mem_dout } in
-  (match op with B.St { off; _ } -> Hashtbl.replace isa.page off x.mem_din | B.Stx _ -> unsup "STX (a table)" | _ -> ());
+  (match op with
+   | B.St { off; _ } -> Hashtbl.replace isa.page off x.mem_din
+   | B.Stx { ra; off; _ } when off >= rel -> Hashtbl.replace isa.page (page_ix (S.extract (S.add (List.nth isa.st.regs ra) (S.of_int ~width:16 (off - rel))) 9 0)) x.mem_din
+   | B.Stx _ -> unsup "STX outside the page"
+   | _ -> ());
   isa.st <- w.st_f;
   let rec pcs (v : S.t) = match S.to_int v with Some a -> a | None -> (match S.ite_parts v with Some (c, a, b) -> if choose c then pcs a else pcs b | None -> unsup "a computed jump at %d" isa.pc) in
   isa.pc <- pcs w.pc_f;
@@ -1005,7 +1030,11 @@ let rec drain px =
              now, the result valid), where the ISA's is *)
           let ctake =
             let s = later c (unrel px (TS.valid_from ~deposit:(rel px d.d))) in
-            let _, lag = Core.Window.take ~now:0 in
+            (* the image's lag (the cert's), within the chip's: past it
+               the image is outside Window.take on every package *)
+            let lag = px.cert.take in
+            Option.iter (fun l -> oblige (sp "the image's take lag %d within Pkg.take_lag %d (Window.take)" l Pkg.take_lag) (S.of_bool (l <= Pkg.take_lag))) lag;
+            let _, lag = Core.Window.take ?lag ~now:0 () in
             oblige (sp "port %s: the take within %d cycles of the core's (Window.take)" pt.pin.p_name lag) (tle take (Lin.addk s lag));
             later s take
           in
@@ -1257,21 +1286,39 @@ type raw = {
   r_phs : (string * string) list; (* phase symbol -> its canonical name *)
 }
 
-let assumptions : (string * int * int) list ref = ref [] (* a board's parameter bounds (Registry) *)
+(* a param's home within the host's contract (its width): a fact a mode
+   keeps (as the configurations' [cfg_ok]) *)
+(* a param's range as the program requires it (Lib.require: an If on
+   [R p < K lo] or [R p >= K (hi + 1)] whose branch is [End _], the rest
+   of the path within it): the bounds a mode keeps when they hold at the
+   cut (as core_time learns them from the branches) *)
+let require_bounds (pr : Core.process) (r : Core.reg) =
+  let lo = ref None and hi = ref None in
+  let rec scan = function
+    | Core.If (c, a, b) ->
+        (match (c, a, b) with
+         | Op (Ltu, R x, K n), [ End _ ], [] when x.r_id = r.r_id -> lo := Some (max n (Option.value ~default:0 !lo))
+         | Op (Geu, R x, K n), [ End _ ], [] when x.r_id = r.r_id -> hi := Some (min (n - 1) (Option.value ~default:0xFFFF !hi))
+         | _ -> ());
+        List.iter scan a;
+        List.iter scan b
+    | _ -> ()
+  in
+  List.iter (fun (t : Core.transaction) -> List.iter (fun (b : Core.block) -> List.iter scan b.body) t.blocks) pr.transactions;
+  (!lo, !hi)
 
-(* a param's home within the host's contract (its width, the board's
-   bounds): a fact a mode keeps (as the configurations' [cfg_ok]) *)
-let param_fact (cert : cert) (_ : Core.process) (r : Core.reg) ~(page : (int, S.t) Hashtbl.t) ~(regs : S.t list) =
-  if r.r_kind <> `Param then None
+let param_fact (cert : cert) (pr : Core.process) (r : Core.reg) ~(page : (int, S.t) Hashtbl.t) ~(regs : S.t list) =
+  if r.r_kind <> `Param then []
   else
     let hv = match List.assoc_opt r.r_name cert.homes with Some (`P o) -> Hashtbl.find_opt page o | Some (`R k) -> Some (List.nth regs k) | None -> None in
     match hv with
-    | None -> None
+    | None -> []
     | Some v ->
         let k x = S.of_int ~width:16 x in
         let w = if r.r_width < 16 then [ S.ult v (k (1 lsl r.r_width)) ] else [] in
-        let b = match List.find_opt (fun (n, _, _) -> n = r.r_name) !assumptions with Some (_, lo, hi) -> [ S.ule (k lo) v; S.ule v (k hi) ] | None -> [] in
-        if w @ b = [] then None else Some ("pw." ^ r.r_name, S.ands (w @ b))
+        let rlo, rhi = require_bounds pr r in
+        let q = (match rlo with Some l -> [ S.ule (k l) v ] | None -> []) @ match rhi with Some h -> [ S.ule v (k h) ] | None -> [] in
+        (if w = [] then [] else [ ("pw." ^ r.r_name, S.ands w) ]) @ if q = [] then [] else [ ("pq." ^ r.r_name, S.ands q) ]
 
 let snapshot px ~(cpc : Core.stmt list) ~ccur ~cblocks ~(regs : (int, S.t) Hashtbl.t) ~armed =
   (* a Config's idle the ISA has not driven: the mode's idle bits, unless
@@ -1341,7 +1388,7 @@ let snapshot px ~(cpc : Core.stmt list) ~ccur ~cblocks ~(regs : (int, S.t) Hasht
       (match (pt.rep_next, List.rev pt.deps) with Some h, d :: _ -> addt ~from:d.d (nm ^ ".hunt") h | Some h, [] -> addt (nm ^ ".hunt") h | None, _ -> ());
       pitems := (nm, ((match live with Some i -> Some (i.f, i.fin <> None) | None -> None), List.length pt.deps, pt.rep_next <> None)) :: !pitems)
     px.ports;
-  List.iter (fun r -> match param_fact px.cert px.pr r ~page:isa.page ~regs:isa.st.regs with Some f -> oks := f :: !oks | None -> ()) px.pr.regs;
+  List.iter (fun r -> List.iter (fun f -> oks := f :: !oks) (param_fact px.cert px.pr r ~page:isa.page ~regs:isa.st.regs)) px.pr.regs;
   let bvl = List.rev !bv and tml = List.rev !tm in
   let structure =
     Hashtbl.hash_param 1000 10000
@@ -1585,9 +1632,10 @@ let mode_points : (string, unit) Hashtbl.t = Hashtbl.create 16
 
 (* a cut is made at a point met before on the run (a loop) or that has a
    mode: every loop is cut, a run between cuts is finite *)
-let cut_point (px : prod) =
+let cut_point ?(always = false) (px : prod) =
   let cpc, ccur, cblocks, regs, armed = !th_ref () in
   let pt = sp "%s/%d/%d/%d" ccur (List.length cpc) px.isa.pc (Hashtbl.hash cpc) in
+  if always && not px.skip then Hashtbl.replace mode_points pt ();
   if px.skip then (px.skip <- false; px.visited <- [ pt ])
   else if List.mem pt px.visited || Hashtbl.mem mode_points pt then (
     let t0 = Unix.gettimeofday () and q0 = !n_queries in
@@ -1745,7 +1793,10 @@ module Dsym = struct
     let pt = find_port px p in
     if at <> None then unsup "Put At";
     drain px;
-    cut_point px;
+    (* a word of a run-time count forks a path per count: a cut there,
+       so the paths after it are not multiplied (sent's nibbles) *)
+    let rt = match item with Word { n; _ } -> S.to_int (ev n) = None | Seg _ -> false in
+    cut_point ~always:rt px;
     let cfg = match pt.ccfg with Some c -> c | None -> unsup "a Put before Config on %s" p.p_name in
     (* blocks until the port takes it: its end (the core's now after it,
        once the ISA's OUT went: an armed On races it) *)
@@ -1912,9 +1963,6 @@ let start (cert : cert) (pr : Core.process) (tr : Core.transaction) =
            Core.Host: a narrower param's page word is not masked by the
            image) *)
         if r.r_width < 16 then assume (S.ult v (S.of_int ~width:16 (1 lsl r.r_width)));
-        (match List.find_opt (fun (n, _, _) -> n = r.r_name) !assumptions with
-         | Some (_, lo, hi) -> assume (S.ule (S.of_int ~width:16 lo) v); assume (S.ule v (S.of_int ~width:16 hi))
-         | None -> ());
         (match List.assoc_opt r.r_name cert.homes with
          | Some (`P o) -> Hashtbl.replace isa.page o v
          | Some (`R k) -> isa.st <- { isa.st with regs = List.mapi (fun j x -> if j = k then v else x) isa.st.regs }
@@ -2050,9 +2098,7 @@ let instance (cert : cert) (pr : Core.process) (m : mode) =
      width, the board's bounds), kept when they held there *)
   List.iter
     (fun (r : Core.reg) ->
-      match param_fact cert pr r ~page ~regs with
-      | Some (nm, c) when List.assoc_opt nm m.cfg_ok = Some true -> assume c
-      | _ -> ())
+      List.iter (fun (nm, c) -> if List.assoc_opt nm m.cfg_ok = Some true then assume c) (param_fact cert pr r ~page ~regs))
     pr.regs;
   let (th : T.thread) = T.thread pr in
   th.blocks <- m.cblocks;
@@ -2263,8 +2309,7 @@ let () =
         in
         match found with
         | None -> Unsupported ("no core process for " ^ cert.board ^ "." ^ cert.instance)
-        | Some (pr, e) -> (
-            assumptions := e.assume;
+        | Some (pr, _) -> (
             try check_boot file cert pr; check_conds cert pr; prove cert pr with Refute why -> Refuted why)
       in
       let dt = Unix.gettimeofday () -. t0 in

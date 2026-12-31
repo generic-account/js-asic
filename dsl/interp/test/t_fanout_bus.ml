@@ -257,6 +257,10 @@ let lin () =
   check_eq "PIDs (2.3.1.3 table: 0x10 -> 0x50, 0x20 -> 0x20, 0x3C -> 0x3C)" show_hexes [ 0x50; 0x20; 0x3C ] (List.map lin_pid [ 0x10; 0x20; 0x3C ]);
   let a = Proto.ir Lin.lin_board and b = Proto.ir Lin.lin_board in
   let bn = bench [ a; b ] [ ("lin", [ (0, uo 0); (0, ui 0); (1, uo 0); (1, ui 0) ]) ] in
+  (* the responder answers the commander's header as each side times it
+     (Harness.twin: e2e's commander chip, its first break later than the
+     old program's, meets a responder on its own grid) *)
+  twin bn 0 1;
   let ca = chip bn 0 and cb = chip bn 1 and n = "lin_node" in
   let slot = 4688 in
   I.write ca n "bit_cycles" (bits 16 3000);

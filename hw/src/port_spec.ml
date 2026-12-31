@@ -36,6 +36,10 @@
    and the coder bank (chip config). Outputs (functions of the state
    alone): pin_o, pin_oe, lane_o, lane_oe, ck_o, ck_oe (the clock out,
    or the coder's aux pin), txr, rxv, q (the result), flags, busy.
+   pin_oe is drv & ~(od & lvl) of the state with or without the RTL's odr
+   (tport 6: there a flop loaded with that value of the next state, the
+   same value each cycle; no field here, tport_props proves the RTL's
+   oe equal to [outputs]'s).
 
    What it covers (at d = 16, w = 12, tick 8, 4 nets):
    - items: words (n, tx = drive, keep = read, mon / arb, rep, last, raw:

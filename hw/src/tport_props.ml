@@ -5,7 +5,7 @@
    (the thread's side of the contract, see below).
 
    The ghost is the port's contract itself: hw/src/port_spec.ml's cycle
-   machine (Port_spec.Make (Signal), at Port_spec.rtl's rules: tport 5,
+   machine (Port_spec.Make (Signal), at Port_spec.rtl's rules: tport 6,
    the result register apart from the queue), stepped on the same bus,
    pin, nets and coder bank (a free input: the same rows to both, any
    value each cycle) as the RTL. There is no second cycle machine here;
@@ -15,7 +15,9 @@
       E_read are the spec's ([Port_spec.ev]: pech, perd).
    2. Outputs exactly the spec's ([Port_spec.outputs]): txr, rxv, the
       result while valid, flags, pin_o / pin_oe, ck_o / ck_oe; and the
-      pin's level and drive.
+      pin's level and drive. With odr (the default props and the C / R5
+      classes) pin_oe is the RTL's flop of the next state, against the
+      spec's function of the state.
    3. The spec's closed-form event times ([Port_spec.Times], what cv and
       isa_exec read) against the spec's own events, plain timer: E_read a
       after the E_change, E_change b after the read, an item's start from
@@ -501,5 +503,5 @@ end
 
 include Make (struct
     let name = "tport_props"
-    let feat = { Tport.all with hs = true; coder = true }
+    let feat = { Tport.all with hs = true; coder = true; odr = true }
   end)

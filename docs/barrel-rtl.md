@@ -9,10 +9,10 @@ the chip to `src/` as the TT top; its LibreLane config is
 
 | file | what |
 |---|---|
-| hw/src/barrel.ml | slot table + issue policy (`Sched`, `Hz`), 4-stage pipeline, latch RF and contexts, ALU, CRC (X/W split), waits, ~on vectors, timers, host control registers |
+| hw/src/barrel.ml | the package's threads (hw/pkg/pkg.ml: 8 in the default chip, 4 in C / R5), slot table + issue policy (`Sched`, `Hz`), 4-stage pipeline (decode in D for the RF reads and hazards, again in X from the registered word), latch RF and contexts, ALU, CRC (X/W split), waits, ~on vectors, timers, host control registers |
 | hw/src/bdecode.ml | the study's 32-bit ISA: `decode` → `Ctl` (all the pipeline sees), `Asm` for tests |
-| hw/src/bchan.ml | 8 FIFO channels: pointers for ring buffers in the data SRAM, thread side + host side |
-| hw/src/bchip.ml | the TT top: barrel + program SRAM + 2P data SRAM + channels + 20 timed ports (tport.ml) + pad synchronisers and nets + host SPI + pins |
+| hw/src/bchan.ml | the package's FIFO channels (8 default, 6 in C / R5): pointers for ring buffers in the data SRAM, thread side + host side |
+| hw/src/bchip.ml | the TT top: barrel + program SRAM + data SRAM (2P default, 1P in the mux packages) + channels + the package's timed ports (tport.ml; 20 default, 6 in C / R5, any-pin mux) + pad synchronisers and nets + host SPI + pins |
 | hw/src/tport.ml | the timed pin port (its spec is the top comment) |
 | hw/src/barrel_props.ml, bchan_props.ml | SBY properties (formal/barrel.sby, formal/bchan.sby) |
 | hw/test/test_barrel.ml | chip tests over the SPI pins (port tests: UART, Manchester, SPI target, replay) |

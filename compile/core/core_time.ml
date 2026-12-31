@@ -87,9 +87,10 @@ type st = {
   tv : (int * (int * int * int)) list; (* registers (r) and page words (1000 + off) holding a cycle (TIME, then +- constants, + a bounded register: [bd]): an At's T; with the constants added since the TIME, and how much later it may be (the register's span) *)
   bd : (int * (int * int)) list; (* registers and page words (1000 + off) of known bounds (lo, hi) on this path: from the branches that tested them (CMP / BLTUI / BEQI, [refine]), moved with LD / ST / MOV *)
   al : (int * int) list; (* register -> the page word (1000 + off) it holds (LD, ST): a bound learnt on one is the other's *)
-  cmpf : (int * int) option; (* the op before was CMP ra, #imm: the flags a branch reads *)
+  cmpf : (int * int * bool) option; (* the op before was CMP ra, #imm (r, n, false: C is r < n), or a CMP of a register with one of known value n (r, n, true when C is n < r): the flags a branch reads *)
   tg : (int * int) list; (* tv's open times: location -> the unknown's tag (one per ADD of a bounded register executed: [tv_step]) *)
   ttag : int option; (* T's unknown's tag (SETT): a WAIT ended by T at v + d fixes it, so T and every time sharing it are exact from there *)
+  clr : int list; (* start-edge entries ([es_ents]) cleared since their port's last take, before its next word can start: a WAIT on one ended otherwise saw no start edge ([quiet]) *)
 }
 
 let copy_iss = Tr.copy
@@ -104,7 +105,7 @@ let settle_max = 24
 
 let get_port s p = match List.assoc_opt p s.ports with Some x -> x | None -> { ti = None; items = [] }
 let set_port s p x = { s with ports = (p, x) :: List.remove_assoc p s.ports }
-let pt (x : port) = match x.ti with Some ti -> ti | None -> { L.p = 0; p_top = 40; sample = 20; ours_clock = false; pause = false; stretch = None; free = false; rt = (None, None); cpb = 1 }
+let pt (x : port) = match x.ti with Some ti -> ti | None -> { L.p = 0; p_top = 40; sample = 20; ours_clock = false; pause = false; stretch = None; free = false; rt = (None, None); cpb = 1; es = 0; ut = false }
 
 let cap v = if v >= inf then inf else max (-100000) (min 100000 v)
 
@@ -126,15 +127,102 @@ let key s =
          s.ports)
   in
   (s.pc, rel s.lnow, ports, (Option.map (fun (v, sp) -> (max (-1) (rel v), sp)) s.tT, s.tx), List.sort compare (List.map (fun (p, v) -> (p, Option.map (fun (v, sp) -> (rel v, sp)) v)) s.at),
-   (s.iss.base - s.t) mod (max 1 s.iss.g), (* an op 3 or more cycles before t holds nothing (separation <= 3) *) List.map (fun (u, f) -> (max (-3) (u - s.t), f)) s.iss.last, s.lr, s.kv, List.map (fun (l, (v, _, sp)) -> (l, rel v, sp)) s.tv, (s.bd, s.al, s.cmpf, tag_key s))
+   (s.iss.base - s.t) mod (max 1 s.iss.g), (* an op 3 or more cycles before t holds nothing (separation <= 3) *) List.map (fun (u, f) -> (max (-3) (u - s.t), f)) s.iss.last, s.lr, s.kv, List.map (fun (l, (v, _, sp)) -> (l, rel v, sp)) s.tv, (s.bd, s.al, s.cmpf, tag_key s, s.clr))
+
+(* the registers live at each pc (read before written on some path
+   from it: Bisa.effects; a RET goes to every CALL's next op): what a
+   dead register held (a time, a bound, a known value) is never read,
+   so [prune] forgets it, and states that differ only there are one
+   (lin: the T of a chunk a wait ended early, left in r2 a loop turn,
+   kept every turn's state apart) *)
+module IS = Set.Make (Int)
+
+let live_regs (pg : L.program) =
+  let n = Array.length pg.ops in
+  (* registers 0..7 as bits 0..7; a page word [off] (LD / ST: the homes;
+     an indexed op reads or writes a table, never a home) as bit 8 + its
+     index among the offsets the code uses *)
+  let offs = Array.fold_left (fun a o -> match o with B.Ld { off; _ } | B.St { off; _ } -> IS.add off a | _ -> a) IS.empty pg.ops |> IS.elements in
+  let oix = Hashtbl.create 64 in
+  List.iteri (fun i o -> Hashtbl.replace oix o (8 + i)) offs;
+  let wide = 8 + List.length offs > 62 in
+  let bits l = List.fold_left (fun a r -> if r >= 0 && r < 62 then a lor (1 lsl r) else a) 0 l in
+  let pbit off = if wide then 0 else 1 lsl Hashtbl.find oix off in
+  let rets = Array.to_list pg.ops |> List.mapi (fun i o -> match o with B.Call _ -> Some (i + 1) | _ -> None) |> List.filter_map Fun.id in
+  let succ i =
+    match pg.ops.(i) with
+    | B.Jmp { target } | B.B { cc = Always; target } | B.Call { target } -> [ target ]
+    | B.B { target; _ } | B.Bi { target; _ } | B.Dbnz { target; _ } | B.Wait { target; _ } | B.On { target; _ } -> [ i + 1; target ]
+    | B.Ret -> rets
+    | B.Done | B.Fail _ -> []
+    | _ -> [ i + 1 ]
+  in
+  let use = Array.map (fun o -> bits (B.effects o).r lor (match o with B.Ld { off; _ } -> pbit off | _ -> 0)) pg.ops
+  and def = Array.map (fun o -> bits (B.effects o).w lor (match o with B.St { off; _ } -> pbit off | _ -> 0)) pg.ops in
+  let live = Array.make n 0 in
+  let changed = ref true in
+  while !changed do
+    changed := false;
+    for i = n - 1 downto 0 do
+      let out = List.fold_left (fun a j -> if j >= 0 && j < n then a lor live.(j) else a) 0 (succ i) in
+      let v = use.(i) lor (out land lnot def.(i)) in
+      if v <> live.(i) then (live.(i) <- v; changed := true)
+    done
+  done;
+  (* past 54 page words: every page word live (their facts kept) *)
+  (live, fun off -> if wide then None else Hashtbl.find_opt oix off)
+
+let live = ref ([||], fun (_ : int) -> (None : int option))
+
+(* Start edges. A port that starts its RX words at an edge (start_on:
+   tport es) starts each repeat at an edge after the word's last read;
+   a plain condition entry on its pin that fires on every such edge
+   (its LUT over a, a': a rise bit 1, a fall bit 2; no counter) has its
+   sticky Fired bit set by that edge. So when the entry was cleared
+   after the port's last take and before its next word could start
+   (the next deposit's start edge, on the check's grid), a WAIT on the
+   entry that ends by its other source at e saw no start edge since:
+   the port's next deposit is at least the word's read time (n - 1 bits
+   and the sample) after e (less [es_lat]: the two paths' latencies from
+   the pad). A wait for 3.5 silent characters on the start bit's fall
+   with the reply's repeating read running (modbus) then holds no
+   deposit. [es_ents]: entry -> (its pin's port, the edges it fires on) *)
+let es_lat = 16
+
+let es_ents (pg : L.program) =
+  List.concat
+    (List.mapi
+       (fun j (c : Jscompile.Barrel_layout.cond) ->
+         match (c.a, c.b) with
+         | Jscompile.Barrel_layout.Cpin q, Czero when (not c.held) && not c.count_to ->
+             let ed = (if c.lut land 2 <> 0 then 1 else 0) lor if c.lut land 4 <> 0 then 2 else 0 in
+             if ed = 0 then [] else [ (j, (q, ed)) ]
+         | _ -> [])
+       pg.result.layout.conds)
+
+let es_map = ref []
 
 (* drop items that ended and hold no result *)
 let prune s =
+  (* a dead register's facts (page words, 1000 + off, kept; and [al]: a
+     branch after a CMP on a dead temp bounds the page word it holds) *)
+  let s =
+    let la, ix = !live in
+    if s.pc < 0 || s.pc >= Array.length la then s
+    else
+      let lv = la.(s.pc) in
+      let dead l = (l >= 0 && l < 8 && lv land (1 lsl l) = 0) || (l >= 1000 && match ix (l - 1000) with Some b -> lv land (1 lsl b) = 0 | None -> false) in
+      let dead_bd l = dead l || (l < 0 && dead (-1 - l)) in
+      { s with tv = List.filter (fun (l, _) -> not (dead l)) s.tv; tg = List.filter (fun (l, _) -> not (dead l)) s.tg;
+        kv = List.filter (fun (r, _) -> not (dead r)) s.kv; bd = List.filter (fun (l, _) -> not (dead_bd l)) s.bd }
+  in
   let lo = min s.lnow s.t in
   (* a repeating word's start matters only modulo its repetition: move it up to the present one *)
   let norm x i =
     let np = i.n * (pt x).p_top in
-    let i = if i.rep && i.sps = 0 && i.fin >= inf && np > 0 && i.start < lo - np then { i with start = i.start + ((lo - i.start) / np - 1) * np } else i in
+    (* one representative: (lo - 2 np, lo - np] (was: only a start below
+       lo - np moved, so two starts a repetition apart stayed two states) *)
+    let i = if i.rep && i.sps = 0 && i.fin >= inf && np > 0 && i.start <= lo then { i with start = i.start + ((lo - i.start) / np - 1) * np } else i in
     (* a repeating read's result deposited before lnow and not taken: the
        reference's Get takes it at lnow too (an overrun both have), and the
        deposit the target must not miss is the grid's first after lnow: the
@@ -309,7 +397,7 @@ let bd_step s (op : B.op) =
        temp, r0 / r1, marked [walk]); SHR / SHL / AND of a constant (in
        place too: these settle in a few turns) *)
     | B.Ldi { rd; imm } -> (set rd (Some (imm, imm)) s.bd, List.remove_assoc rd s.al)
-    | B.Alu { f = (ADD | SUB | SHR | SHL | AND) as f; rd; ra; b; _ } when rd <> ra || rd <= 1 || (match (f, b) with (B.ADD | SUB), B.I _ -> false | _ -> true) ->
+    | B.Alu { f = (ADD | SUB | SHR | SHL | AND) as f; rd; ra; b; _ } when rd <> ra || rd <= 1 || (match (f, b) with B.ADD, B.I _ -> false | _ -> true) ->
         let rb = match b with B.I n -> Some (n, n) | B.R r -> get r in
         let v =
           match (f, get ra, rb) with
@@ -320,7 +408,14 @@ let bd_step s (op : B.op) =
           | B.AND, _, Some (n, n') when n = n' -> Some (0, (match get ra with Some (_, ha) -> min ha n | None -> n))
           | _ -> None
         in
-        let walks = v <> None && (walk ra || (rd = ra && match (f, b) with (B.ADD | SUB), B.I _ -> true | _ -> false) || (match b with B.R r -> walk r | _ -> false)) in
+        (* a count down (SUB of a constant, in place) to a small bound
+           (at most [kv_max]) walks home: its loop's zero test bounds it
+           from below (refine: not 0 is at least 1), so the loop ends
+           within hi turns (lib_async's [times]: a count of 1..9) *)
+        let down = match (f, b, v) with B.SUB, B.I _, Some (_, hi) -> hi <= kv_max && not (walk ra) | _ -> false in
+        (* any other constant in place in a home: no bound (it would walk) *)
+        let v = if rd = ra && rd > 1 && (not down) && (match (f, b) with B.SUB, B.I _ -> true | _ -> false) then None else v in
+        let walks = v <> None && (walk ra || (rd = ra && (not down) && match (f, b) with (B.ADD | SUB), B.I _ -> true | _ -> false) || (match b with B.R r -> walk r | _ -> false)) in
         let bd = set rd v (List.fold_left (fun bd r -> if r = rd then bd else List.remove_assoc (-1 - r) (List.remove_assoc r bd)) s.bd w) in
         ((if walks then (-1 - rd, (0, 0)) :: bd else bd), List.filter (fun (r, _) -> not (List.mem r w)) s.al)
     | _ -> (List.fold_left (fun bd r -> List.remove_assoc (-1 - r) (List.remove_assoc r bd)) s.bd w, List.filter (fun (r, _) -> not (List.mem r w)) s.al)
@@ -328,7 +423,14 @@ let bd_step s (op : B.op) =
   (* an indexed store (STX) writes a table's word, never a register's home
      (Store's index is within its table: core.ml; the lowering places the
      tables after the homes): it moves no bound *)
-  let cmpf = match op with B.Alu { f = CMP; ra; b = I n; _ } -> Some (ra, n) | _ -> None in
+  let point r = match get r with Some (a, b) when a = b -> Some a | _ -> None in
+  let cmpf =
+    match op with
+    | B.Alu { f = CMP; ra; b = I n; _ } -> Some (ra, n, false)
+    (* a constant the lowering put in a temp (Ltu (K 8, R left): LDI r0, #8; CMP r0, r1) *)
+    | B.Alu { f = CMP; ra; b = R rb; _ } -> (match (point ra, point rb) with Some n, None -> Some (rb, n, true) | None, Some n -> Some (ra, n, false) | _ -> None)
+    | _ -> None
+  in
   { s with bd = List.sort compare bd; al = List.sort compare al; cmpf }
 
 (* the bound a branch's way gives (Some (ra, lo, hi)); [cmpf] the CMP before it *)
@@ -336,11 +438,18 @@ let rec refine s cmpf (op : B.op) taken = bounded s (way_bound cmpf op taken)
 and way_bound cmpf (op : B.op) taken =
   let lt r n = if taken then Some (r, 0, n - 1) else Some (r, n, 0xFFFF) in
   match op with
-  | B.B { cc = C; _ } -> Option.bind cmpf (fun (r, n) -> lt r n)
-  | B.B { cc = NC; _ } -> Option.bind cmpf (fun (r, n) -> if taken then Some (r, n, 0xFFFF) else Some (r, 0, n - 1))
+  (* C: r < n, or n < r reversed; NC the other way *)
+  | B.B { cc = (C | NC) as cc; _ } ->
+      Option.bind cmpf (fun (r, n, rev) ->
+          let c = if cc = C then taken else not taken in
+          match (rev, c) with false, true -> Some (r, 0, n - 1) | false, false -> Some (r, n, 0xFFFF) | true, true -> Some (r, n + 1, 0xFFFF) | true, false -> Some (r, 0, n))
   | B.Bi { kind = Bltu; ra; imm; _ } -> lt ra imm
   | B.Bi { kind = Beq; ra; imm; _ } when taken -> Some (ra, imm, imm)
   | B.Bi { kind = Bne; ra; imm; _ } when not taken -> Some (ra, imm, imm)
+  (* not 0: at least 1 (a flag tested twice: the second test goes its
+     one way, e.g. lin's publish, tested in c:brk and again in f:go) *)
+  | B.Bi { kind = Beq; ra; imm = 0; _ } -> Some (ra, 1, 0xFFFF)
+  | B.Bi { kind = Bne; ra; imm = 0; _ } -> Some (ra, 1, 0xFFFF)
   | _ -> None
 and bounded s = function
   | None -> `Same
@@ -351,13 +460,17 @@ and bounded s = function
          let nb = List.map meet ls in
          if List.exists (fun (_, (a, b)) -> a > b) nb then `Dead else `Bd (List.sort compare (nb @ List.filter (fun (l, _) -> not (List.mem_assoc l nb)) s.bd))
 
-type result = { ok : bool; why : string; pauses : int; states : int }
+(* take: the longest lag of an IN behind the reference's take on any
+   path (0: no IN), the image's Core.Window.take ~lag *)
+type result = { ok : bool; why : string; pauses : int; states : int; take : int }
 
 let run1 (pg : L.program) k ~roots =
   let cnt = counted pg in
+  live := live_regs pg;
+  es_map := es_ents pg;
   let trace = Sys.getenv_opt "CT_TRACE" = Some (string_of_int k) in
   let seen = Hashtbl.create 4096 in
-  let pauses = ref 0 and states = ref 0 and handlers = ref [] and armed = Hashtbl.create 16 in
+  let pauses = ref 0 and states = ref 0 and handlers = ref [] and armed = Hashtbl.create 16 and take = ref 0 in
   let n = Array.length pg.ops in
   let rec go s =
     if s.pc < 0 || s.pc >= n then ()
@@ -397,8 +510,34 @@ let run1 (pg : L.program) k ~roots =
     (* a branch's way, with what it says of the register it tests (a contradiction: the way cannot happen) *)
     let way_to taken f = match refine s cmpf0 op taken with `Dead -> () | `Same -> f s | `Bd bd -> f { s with bd } in
     if trace then Printf.eprintf "  pc %d t %d lnow %d %s\n" s.pc s.t s.lnow (B.show op);
+    (* an op on a port ends its start-edge entries' quiet ([clr]): a take, a new item, a Config, an Abort *)
+    let s = match op with
+      | B.Out { p; _ } | B.Drv { p; _ } | B.In { p; _ } | B.Pabort { p } | B.Pcfg { p; _ } when p < 24 && s.clr <> [] ->
+          { s with clr = List.filter (fun j -> match List.assoc_opt j !es_map with Some (q, _) -> q <> p | None -> false) s.clr }
+      | _ -> s
+    in
     match op with
-    | B.Out { p; f; _ } -> List.iter next (put ~arb:f.arb s p m)
+    | B.Pcfg { p; reg; sub = 0; b = I m } when p = B.cond_port 0 && reg = B.ca_clr ->
+        (* a clear of start-edge entries: quiet from here when their
+           port's next word cannot have started (its next deposit's start
+           edge after the clear takes effect, a pipe on) *)
+        let ok j =
+          match List.assoc_opt j !es_map with
+          | Some (q, ed) ->
+              let x = get_port s q in
+              let ti = pt x in
+              ti.es <> 0 && ti.es land lnot ed = 0
+              && List.exists (fun i -> i.read && i.rep && i.fin >= inf && i.sps = 0 && i.sp = 0) x.items
+              && List.for_all (fun i -> (not i.read) || i.dep >= inf || i.dep - (((i.n - 1) * ti.p_top) + ti.sample) > s.t + pipe) x.items
+          | None -> false
+        in
+        let js = List.filter (fun j -> m land (1 lsl j) <> 0) (List.map fst !es_map) in
+        next { s with clr = List.sort_uniq compare (List.filter ok js @ List.filter (fun j -> not (List.mem j js)) s.clr) }
+    | B.Out { p; f; r; _ } ->
+        (* a run-time length's range: the lowering's (its register's
+           width) met with the path's bound on r (a Lib.require on it) *)
+        let m = match (m, List.assoc_opt r s.bd) with L.Msegr (lo, hi), Some (a, b) when max lo a <= min hi b -> L.Msegr (max lo a, min hi b) | _ -> m in
+        List.iter next (put ~arb:f.arb s p m)
     | B.Drv { p; _ } -> List.iter next (put s p m)
     | B.At { p } ->
         (* the port's AT window (Pkg.at_min..at_max, Core.Window.at) from
@@ -500,6 +639,27 @@ let run1 (pg : L.program) k ~roots =
               set_port s p { x with items = List.map mv x.items }
           | _ -> s
         in
+        let fired src = match B.decode_src src with S_fired j -> Some j | _ -> None in
+        (* resumed by [src] at e, the WAIT's start-edge entry [other] quiet:
+           its port's next deposit is a word's read time after e *)
+        let quiet e other s =
+          match fired other with
+          | Some j when other <> B.src_none && List.mem j s.clr -> (
+              match List.assoc_opt j !es_map with
+              | Some (q, _) ->
+                  let x = get_port s q in
+                  let ti = pt x in
+                  let mv i =
+                    if i.read && i.rep && i.fin >= inf && i.sps = 0 && i.sp = 0 then
+                      let off = ((i.n - 1) * ti.p_top) + ti.sample in
+                      let d = e - es_lat + off in
+                      if i.dep < inf && d > i.dep then { i with dep = d; start = d - off } else i
+                    else i
+                  in
+                  set_port s q { x with items = List.map mv x.items }
+              | None -> s)
+          | _ -> s
+        in
         let resume src other pc =
           let s = lost src s in
           match when_ src with
@@ -509,6 +669,9 @@ let run1 (pg : L.program) k ~roots =
                 (fun (d, s) ->
                   let e = e + d in
                   let s = if rxv other <> None then none_by e other s else s in
+                  let s = quiet e other s in
+                  (* ended by a start-edge entry: an edge came, no quiet *)
+                  let s = match fired src with Some j -> { s with clr = List.filter (( <> ) j) s.clr } | None -> s in
                   (* ended by T, T stays (a chain's ADDT T+ moves it on); by an event, it is forgotten (a later use refused) *)
                   (* ended by T at v + d: T's unknown is fixed there, so T and the times sharing it ([ttag]) are exact *)
                   let s =
@@ -534,7 +697,7 @@ let run1 (pg : L.program) k ~roots =
         (* one root per handler (its first arming's port timings) *)
         if not (Hashtbl.mem armed target) then (
           Hashtbl.replace armed target ();
-          handlers := { s with pc = target; lr = None; kv = []; tv = []; tg = []; ttag = None; bd = []; al = []; cmpf = None; ports = List.map (fun (p, x) -> (p, { x with items = List.filter_map (in_flight x) x.items })) s.ports; at = [] } :: !handlers);
+          handlers := { s with pc = target; lr = None; kv = []; tv = []; tg = []; ttag = None; bd = []; al = []; cmpf = None; clr = []; ports = List.map (fun (p, x) -> (p, { x with items = List.filter_map (in_flight x) x.items })) s.ports; at = [] } :: !handlers);
         next s
     | B.Done | B.Fail _ -> ()
     | B.Call { target } ->
@@ -651,6 +814,11 @@ let run1 (pg : L.program) k ~roots =
     let prev = match List.rev live with i :: _ -> Some i | [] -> None in
     let start, sps =
       match prev with
+      | Some i when i.rep && i.read && i.fin >= inf && ti.ut ->
+          (* the gated rule (tport F17, Core's queue): the item does not end
+             the repeating read; it starts at the until end, an external
+             event the check has no time for (eth_rx keeps clear of it) *)
+          raise (Miss (Printf.sprintf "pc %d: an item queued on port %d behind its repeating read with an until end (the gated rule: it starts at the until event, a time the check does not follow)" s.pc p))
       | Some i when not i.last || i.rep ->
           let e = if i.rep then rep_end x i (max s.lnow (w + accept)) else i.fin in
           if w > e - accept then (
@@ -702,7 +870,8 @@ let run1 (pg : L.program) k ~roots =
                any phase of the port's: the reference takes at lnow, the IN
                when it is issued or readable) *)
             let lag = max (s.t + pipe - s.lnow) (max t_in (lnow0 + sync + s.iss.g - 1) + pipe - lnow0) in
-            let _, hi = Jscore.Core.Window.take ~now:0 in
+            let _, hi = Jscore.Core.Window.take ~now:0 () in
+            take := max !take lag;
             if lag > hi then raise (Miss (Printf.sprintf "pc %d: the IN on port %d takes %d cycles after the reference's Get (past Window.take's %d)" s.pc p lag hi));
             let d2 = overrun_at x i rest in
             (* d2 <= the reference's Get (lnow): it overruns too *)
@@ -715,15 +884,15 @@ let run1 (pg : L.program) k ~roots =
   in
   try
     List.iter
-      (fun pc -> go { pc; t = 0; iss = Tr.start k; lr = None; kv = []; lnow = 0; ports = []; tT = None; tx = false; at = []; trail = []; tv = []; tg = []; ttag = None; bd = []; al = []; cmpf = None })
+      (fun pc -> go { pc; t = 0; iss = Tr.start k; lr = None; kv = []; lnow = 0; ports = []; tT = None; tx = false; at = []; trail = []; tv = []; tg = []; ttag = None; bd = []; al = []; cmpf = None; clr = [] })
       roots;
     while !handlers <> [] do
       let h = !handlers in
       handlers := [];
       List.iter (fun s -> go { s with t = 0; lnow = 0; iss = Tr.start k; tT = None; ttag = None }) h
     done;
-    { ok = true; why = ""; pauses = !pauses; states = !states }
-  with Miss why -> { ok = false; why; pauses = !pauses; states = !states }
+    { ok = true; why = ""; pauses = !pauses; states = !states; take = !take }
+  with Miss why -> { ok = false; why; pauses = !pauses; states = !states; take = !take }
 
 (* to the fixpoint of [tv_reach]: the most a path adds to a stamp *)
 let run pg k ~roots =

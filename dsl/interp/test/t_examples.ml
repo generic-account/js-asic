@@ -166,7 +166,8 @@ let spi_bytes bn rises =
    1 stays off MISO, so no conflict. MISO changes 3 cycles after the SCK
    fall on the wire (seen 2 late, issued 1 before the wire): spi.ml's
    change edge. MISO is a pin each (uio 0, uio 1: a chip pin has one
-   driver) tied on the board (the net miso). T3 (from 1000): both
+   driver) tied on the board (the net miso); MOSI too (ui 1, ui 4: a
+   chip pin is one port). T3 (from 1000): both
    selected, both read: both drive the tied net, a contention outside
    the chip; the bench's net resolves low first (0xF0 and 0x0F: 0x00).
    The pads' conflict flag is not checked: the core reference sets it
@@ -181,7 +182,7 @@ let spi_pair () =
   let r3 = spi_xfer m ~half ~at:1000 ~cs:[ 0; 1 ] [ 0x80; 0 ] in
   let bn =
     bench [ Proto.ir Boards.spi_pair ]
-      [ ("sck", [ (0, ui 0) ]); ("mosi", [ (0, ui 1) ]); ("cs1", [ (0, ui 2) ]); ("cs2", [ (0, ui 3) ]); ("miso", [ (0, uio 0); (0, uio 1) ]) ]
+      [ ("sck", [ (0, ui 0) ]); ("mosi", [ (0, ui 1); (0, ui 4) ]); ("cs1", [ (0, ui 2) ]); ("cs2", [ (0, ui 3) ]); ("miso", [ (0, uio 0); (0, uio 1) ]) ]
   in
   drive bn "sck" (play m.sck);
   drive bn "mosi" (play m.mosi);

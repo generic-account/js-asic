@@ -61,7 +61,7 @@
    n). [Fired c] is its rise, sticky until [Abort (Cond c)]; [Level c] its
    value.
 
-   Wait blocks until one of its events holds; a deadline ends it on the
+   Wait blocks until one of its events holds (the first listed that holds wins); a deadline ends it on the
    timeout path: [Within d] is the window [now + d, +inf), [At_t r] the
    exact cycle in r (mod 2^16) within [now, now + 2^15) (Window.at_t:
    the RTL's signed compare; a T past or further ahead is reached at
@@ -183,9 +183,15 @@ type coder = {
   resync : edge option; (* these edges re-time the bit *)
   hunt : bool; (* a read word from idle first finds its own value *)
   read_from : pin option; (* reads sample this pin (a tx / rx pair in lockstep) *)
-  until : cond option; (* a repeating read word ends when the entry is high *)
+  until : cond option; (* a repeating read word ends when the entry is high (a Plain entry: [net_ok]) *)
   lanes : pin list; (* [] or 3 more pins: 4 bits a cell (rules settled, above) *)
 }
+
+(* an entry a port reads as its net (a coder's [until], a Seg [Follow]):
+   the chip's nets are the entries' LUT outputs, before their modes
+   (bchip.ml), so a net is the entry's level only when it is Plain; a
+   held or counting entry is refused there (Core_interp, core_lower) *)
+let net_ok (c : cond) = c.mode = Plain
 
 (* ---- port items ---- *)
 type item =
@@ -258,11 +264,14 @@ module Window = struct
 
   (* where a Get may end (its take of the result), the earliest cycle it
      may being [now] (the result valid, or the Get's now if later): up to
-     Pkg.take_lag later (the target's IN behind the code the reference runs
-     in zero time). The take is the overrun's reference point: a deposit
-     before the take overruns, so one inside the window may or may not.
-     The interpreter takes at [now] (CORE_TAKE=late: at the window's end) *)
-  let take ~now = (now, now + Chip_pkg.Pkg.take_lag)
+     [lag] later (the target's IN behind the code the reference runs in
+     zero time): the image's, the longest the schedule check finds at its
+     slot count (compile/core/core_time.ml, Issue_rule's grid; at most
+     Pkg.take_lag, the chip-wide bound and the default). The take is the
+     overrun's reference point: a deposit before the take overruns, so one
+     inside the window may or may not. The interpreter takes at [now]
+     (CORE_TAKE=late: at the window's end) *)
+  let take ?(lag = Chip_pkg.Pkg.take_lag) ~now () = (now, now + lag)
 
   (* a paused clock's next item, the one before ended at [fin] *)
   let paused ~fin ~stretch = (fin, match stretch with None -> max_int | Some m -> fin + m)

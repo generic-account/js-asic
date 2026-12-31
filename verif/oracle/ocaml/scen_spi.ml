@@ -38,7 +38,7 @@ let spi_targets st =
   Tap.notef "half" "%d" half;
   let bn =
     bench [ Proto.ir Boards.spi_pair ]
-      [ ("sck", [ (0, ui 0) ]); ("mosi", [ (0, ui 1) ]); ("cs1", [ (0, ui 2) ]); ("cs2", [ (0, ui 3) ]); ("miso", [ (0, uio 0) ]) ]
+      [ ("sck", [ (0, ui 0) ]); ("mosi", [ (0, ui 1); (0, ui 4) ]); ("cs1", [ (0, ui 2) ]); ("cs2", [ (0, ui 3) ]); ("miso", [ (0, uio 0) ]) ]
   in
   drive bn "sck" (T_examples.play m.sck);
   drive bn "mosi" (T_examples.play m.mosi);

@@ -68,7 +68,10 @@ let clock_pause stretch () =
    for the first to end, at any cycle up to 4096. Ending just before a's
    word does, the reference continues it and the chip, a few ops behind,
    underruns: refused at every slot count *)
-let runtime_seg ?(lo = 1) () =
+(* W5e: [req]: x's range from the program's Lib.require instead (the
+   length a bare R x: the lowering's range 1..4095, met with the path's
+   bound on its register) *)
+let runtime_seg ?(lo = 1) ?req () =
   let a = pin "a" and b = pin "b" in
   proc "rt_seg" [ (a, `Out); (b, `Out) ] (fun () ->
       let x = param "x" 12 in
@@ -76,8 +79,8 @@ let runtime_seg ?(lo = 1) () =
           blocks =
             [ { name = "go";
                 body =
-                  [ Config (a, coder ~idle:High (rate (K 10) (K 10))); Config (b, line ()); Put (a, tx_word (K 0x5555) 16, None);
-                    seg b `High (Op (Or, R x, K lo)); seg b `Low (K 20); seg b `High (K 20); Put (a, tx_word ~last:true (K 0) 16, None); End None ] } ] } ])
+                  [ Config (a, coder ~idle:High (rate (K 10) (K 10))); Config (b, line ()) ] @ (match req with Some l -> require x ~lo:l ~hi:4095 1 | None -> []) @ [ Put (a, tx_word (K 0x5555) 16, None);
+                    seg b `High (if req = None then Op (Or, R x, K lo) else R x); seg b `Low (K 20); seg b `High (K 20); Put (a, tx_word ~last:true (K 0) 16, None); End None ] } ] } ])
 
 (* the same with no stream on a: nothing the wait can be late for; a
    length of at least 256 (Or 256: 256..4095), so the short segment after
@@ -198,7 +201,47 @@ let within_chunks d =
   if total = d then Printf.printf "ok   Within %d: %d + %d x %d\n" d !first (!k - 1) !rest
   else (incr fails; Printf.printf "FAIL Within %d chunked to %d\n" d total)
 
+(* W5e: the gated rule. A repeating read with an until end, then [queued]
+   an item put behind it: that item starts at the until event (the old
+   check had it end the read at its next repetition): refused *)
+let gated queued () =
+  let rx = pin "rx" and stop = pin "stop" in
+  proc "gated" [ (rx, `In); (stop, `In) ] (fun () ->
+      let w = var "w" 9 in
+      let st = is_high stop in
+      let word rep = Word { v = K 0; n = K 8; drive = false; read = true; check = `No; rep; last = true; raw = false } in
+      [ { tr_name = "go";
+          blocks =
+            [ { name = "go";
+                body =
+                  [ Config (rx, coder ~msb:false ~until:st (rate (K 10) (K 10))); Put (rx, word true, None) ]
+                  @ (if queued then [ Put (rx, word false, None) ] else [])
+                  @ [ Wait ([ (Result rx, None) ], None); Get (rx, w, 9); Abort (`Port rx); End None ] } ] } ])
+
 let count f (pg : CL.program) = Array.fold_left (fun n o -> if f o then n + 1 else n) 0 pg.ops
+
+(* W5e 6: Seg Follow (F15): o follows i (a Plain entry) for 200 cycles,
+   then for 1 (len 0, last); a segment of its length to the schedule
+   check. The OUTs are seg + mon (tport f_follow), driven; the entry is
+   the layout's follow (chip entry 3, Barrel_image) and low (a net). A
+   held entry is refused (Core.net_ok) *)
+let follower ?(held = false) () =
+  let o = pin "o" and i = pin "i" in
+  proc "follower" [ (o, `Out); (i, `In) ] (fun () ->
+      let c = if held then stable_for (is_high i) 4 else is_high i in
+      [ { tr_name = "go"; blocks = [ { name = "go"; body = [ Config (o, line ()); seg o (`Follow c) (K 200); seg o (`Follow c) (K 0); End None ] } ] } ])
+
+let follow () =
+  let pg = lower (follower ()) in
+  let fol = count (function Js_asic.Bisa.Out { f; _ } -> f.seg && f.mon && f.tx | _ -> false) pg in
+  let lay = pg.result.layout in
+  let low = match lay.follow with Some j -> (List.nth lay.conds j).low | None -> false in
+  if fol = 2 && low then Printf.printf "ok   Seg Follow: %d following OUTs, entry %d the layout's follow (low)\n" fol (Option.get lay.follow)
+  else (incr fails; Printf.printf "FAIL Seg Follow: %d following OUTs, follow %s\n" fol (match lay.follow with Some j -> string_of_int j | None -> "none"));
+  expect "Seg Follow 200 then 0" (fst (CT.slots pg)) (Some 1);
+  match lower (follower ~held:true ()) with
+  | exception CL.Unsupported m -> Printf.printf "ok   Seg Follow of a held entry refused: %s\n" m
+  | _ -> incr fails; print_endline "FAIL Seg Follow of a held entry lowered"
 
 let () =
   expect "at: stamp + 5" (slots (at_from_stamp 5 ())) None;
@@ -214,6 +257,8 @@ let () =
   Printf.printf "     (%s)\n" (snd (CT.slots (lower (runtime_seg ())))).why;
   (* the old rule (the length as its low end, 1 cycle): 1 slot *)
   expect "the same, x at least 1000 (Or 1000: 1000..4095, past a's word)" (slots (runtime_seg ~lo:1000 ())) (Some 1);
+  expect "the same, the program requiring x 1000..4095 (Lib.require)" (slots (runtime_seg ~req:1000 ())) (Some 1);
+  expect "the same, requiring x 1..4095" (slots (runtime_seg ~req:1 ())) None;
   expect "run-time seg alone" (slots (runtime_seg_alone ())) (Some 1);
   (match lower (runtime_seg_wide ()) with
   | exception CL.Unsupported m -> Printf.printf "ok   run-time seg of 16 bits refused: %s\n" m
@@ -239,7 +284,11 @@ let () =
   expect "deadline at stamp + param (unbounded): refused" (slots (stamp_plus_param ~require:false ())) None;
   Printf.printf "     (%s)\n" (snd (CT.slots (lower (stamp_plus_param ~require:false ())))).why;
   expect "deadline at stamp + param (the program requires 64..29999: inside Window.at_t)" (slots (stamp_plus_param ~require:true ())) (Some 1);
+  expect "until read alone" (slots (gated false ())) (Some 1);
+  expect "an item queued behind an until read (the gated rule): refused" (slots (gated true ())) None;
+  Printf.printf "     (%s)\n" (snd (CT.slots (lower (gated true ())))).why;
   wiring ();
   within_chunks 846000;
   within_chunks 60001;
+  follow ();
   if !fails > 0 then (Printf.printf "%d failed\n" !fails; exit 1)

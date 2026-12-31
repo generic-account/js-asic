@@ -196,7 +196,12 @@
      the read moves to a after the edge, in the change phase the change
      happens now. An edge in the read's own cycle re-times that read too
      (version 4: linecode-2.md section 6).
-   - Pins: pin_o = lvl & ~od, pin_oe = drv & ~(od & lvl).
+   - Pins: pin_o = lvl & ~od, pin_oe = drv & ~(od & lvl). With feature
+     odr (package token: C and R5) pin_oe is a flop loaded with that value
+     of the next state: the same value in every cycle, without the static
+     hazard of a gate of drv and lvl, which change in one edge (a released
+     low segment, then a TX 1: a sub-ns pull-low on an open-drain line;
+     rev-chip #6).
    - Clock out (co, x1; plain timer): ck = cpol while no word's bit is
      current. In a word's bit: cpha 0: cpol from E_change to E_read, ~cpol
      from E_read to the next E_change; cpha 1: the opposite. ck_o = ck &
@@ -350,6 +355,10 @@ type features =
   ; rnet : bool (* reads from net[rsel] *)
   ; hs : bool (* hunt of an RX word's start pattern *)
   ; coder : bool (* the line coder (section 7): x15, a row mux from the chip's bank *)
+  ; odr : bool
+    (* with od: pin_oe is a flop loaded with drv & ~(od & lvl) of the next
+       state: the same value in every cycle as the gate, without its static
+       hazard when drv and lvl change in one edge (package token, C / R5) *)
   ; tick : int
     (* the tick select (x8): 0 none; t > 0: the timer counts every cycle,
        every 2^(t/2)-th or every 2^t-th (chip: 8, /16 and /256) *)
@@ -364,8 +373,11 @@ type params =
   ; rows : int (* R, the coder bank's rows (the chip's; every class the same: I.bank) *)
   }
 
-let version = 5
-(* 5 (r5 W3): the result register apart from the item buffer on every
+let version = 6
+(* 6 (r5 W3c): odr (feature, package token of C and R5): an open-drain
+   pin's oe is a flop of the next state's drv & ~(od & lvl), the same
+   value each cycle as version 5's gate, no static hazard (rev-chip #6).
+   5 (r5 W3): the result register apart from the item buffer on every
    port (F8: txr = the queue has room); until (x9: lend on a net, the
    gated-segment rule F17); a segment with f[9] (mon) follows net 3
    (F15); the hunt's prefill is the idle cell; the bank's per-row flags
@@ -393,6 +405,7 @@ let all =
   ; rnet = true
   ; hs = false
   ; coder = false
+  ; odr = false
   ; tick = 8
   }
 ;;
@@ -416,6 +429,28 @@ let f_arb = 10
 let f_late = 11 (* the barrel's @T guard: set flag late when the item is accepted *)
 let f_raw = 12 (* a segment that counts cycles, not ticks (the barrel's AT and DRV); a raw coder word *)
 let f_width = 13
+
+(* The CAN FD bit rate switch study (docs/studies/canfd-brs.md): area
+   variants, off by default (no variant: the netlist is unchanged).
+   TPORT_VARIANT=rate: a second rate pair (x10 a2, x11 b2) and an item
+   select; the item's pair times from the last read of the item before
+   it (a switch at that bit's sample point). The select is a 14th bus
+   bit in the design; here it is read from f_late's bit, a live stand-in
+   (the measurement counts its flop, not the bus wire).
+   TPORT_VARIANT=tdc: a delay line of the mon check (16 cycles, x12 the
+   delay): a driven bit is compared with the read the delay later
+   (transmitter delay compensation's secondary sample point).
+   TPORT_VARIANT=shadow: an RX word with mon is a shadow word: the coder
+   sends it (the expected cells) but the pin is not driven, and each read
+   is compared with the sent level (mis): a TDC check on the rx pin's own
+   port, resynced to the received edges. *)
+let variant = Option.value (Sys.getenv "TPORT_VARIANT") ~default:""
+let v_rate = String.equal variant "rate"
+let v_tdc = String.equal variant "tdc"
+let v_shadow = String.equal variant "shadow"
+let x_a2 = 10
+let x_b2 = 11
+let x_tdc = 12
 
 (* on a segment, f_mon: its level follows net 3 (the core's Seg Follow) *)
 let f_follow = f_mon
@@ -497,6 +532,7 @@ let check p =
   if p.feat.lanes && not p.feat.drive then raise_s [%message "Tport: lanes needs drive"];
   if p.feat.co && not p.feat.drive then raise_s [%message "Tport: co needs drive"];
   if p.feat.rnet && p.nets = 0 then raise_s [%message "Tport: rnet needs nets"];
+  if p.feat.odr && not p.feat.od then raise_s [%message "Tport: odr needs od"];
   if p.rows < 2 || p.rows > 16 then raise_s [%message "Tport: rows 2..16"]
 ;;
 
@@ -753,6 +789,17 @@ struct
     let a = concat_lsb (cstore ~en:(cfgw r_a) (List.init w ~f:Fn.id))
     and b = concat_lsb (cstore ~en:(cfgw r_b) (List.init w ~f:Fn.id)) in
     let a_zero = a ==:. 0 in
+    (* variant rate: the second pair, the current item's select *)
+    let alt =
+      if v_rate
+      then (
+        let k_alt = wire 1 in
+        let a2 = concat_lsb (cstore ~en:(cfgx x_a2) (List.init w ~f:Fn.id))
+        and b2 = concat_lsb (cstore ~en:(cfgx x_b2) (List.init w ~f:Fn.id)) in
+        Some (k_alt, a2, b2))
+      else None
+    in
+    let a_eff = match alt with Some (k_alt, a2, _) -> mux2 k_alt a2 a | None -> a in
     (* state *)
     let lw = if ft.lanes then 4 else 1 in
     let cnt = wire w
@@ -856,7 +903,9 @@ struct
     let cx_as tx =
       Cs.step ~sb ~row:cx_row ~tx ~bypass:k_raw ~d:bcur ~c:rx ~pl:cx_pl_eff ~din:cx_din ~dout:cx_dout ~inv:cx_inv ~base:cx_base
     in
-    let cxo = cx_as k_tx in
+    let k_sh = if v_shadow then Some (k_mon &: ~:k_tx &: ~:k_seg) else None in
+    let k_txs = match k_sh with Some k_sh -> k_tx |: k_sh | None -> k_tx in
+    let cxo = cx_as k_txs in
     (* the reader's step of the same cell: s and pl after a lost cell *)
     let cxr = cx_as gnd in
     let nf = mux cxo.nxt rflags in
@@ -876,8 +925,8 @@ struct
     (* the word end: RX at its n-th bit; TX when its bits are all taken
        and the next cell needs a bit, or (last) the next row has end; raw
        at its n-th cell; without the coder at its n-th bit *)
-    let next_stop = mux2 (cx &: k_tx) (k_raw |: nx_need |: (k_last &: nx_end)) vdd in
-    let lastrd = erd_d &: mux2 (cx &: ~:k_tx) (btake &: (last |: cx_dn)) (full_after &: next_stop) in
+    let next_stop = mux2 (cx &: k_txs) (k_raw |: nx_need |: (k_last &: nx_end)) vdd in
+    let lastrd = erd_d &: mux2 (cx &: ~:k_txs) (btake &: (last |: cx_dn)) (full_after &: next_stop) in
     (* hunt: the last n cells read (newest at bit 0; before the hunt, idle
        cells) against the item's data, n = left + 1 while hunting *)
     let hh = wire d in
@@ -889,8 +938,26 @@ struct
     let lost_now = if ft.mon then k_arb &: erd &: k_tx &: drv &: lv0 &: ~:rx &: btake else gnd in
     let mis_now =
       if ft.mon
-      then k_mon &: erd &: k_tx &: drv &: (rx ^: lv0) &: ~:(k_arb &: lv0 &: ~:rx)
+      then (match k_sh with
+        | Some k_sh -> k_mon &: erd &: ((k_tx &: drv) |: k_sh) &: (rx ^: lv0) &: ~:(k_arb &: lv0 &: ~:rx)
+        | None -> k_mon &: erd &: k_tx &: drv &: (rx ^: lv0) &: ~:(k_arb &: lv0 &: ~:rx))
       else gnd
+    in
+    (* variant tdc: the check of a driven bit (not arb) the delay later *)
+    let mis_now =
+      if v_tdc && ft.mon
+      then (
+        let dly = creg ~en:(cfgx x_tdc) ~width:4 (fun _ -> true) in
+        let on = dly <>:. 0 in
+        let hs_ = wire 16
+        and hl_ = wire 16 in
+        let strobe = k_mon &: erd &: k_tx &: drv &: ~:k_arb in
+        hs_ <== r (select hs_ 14 0 @: strobe);
+        hl_ <== r (select hl_ 14 0 @: lv0);
+        let at x = mux (dly -:. 1) (bits_lsb x) in
+        let late_mis = at hs_ &: (rx ^: at hl_) in
+        mux2 on ((mis_now &: k_arb) |: late_mis) mis_now)
+      else mis_now
     in
     let mis_now = mis_now |: (erd &: cx &: ~:hunt_v &: cxo.mis) in
     let tx' = k_tx &: ~:lost_now
@@ -924,6 +991,16 @@ struct
     let frees = (lastrd &: ~:uword) |: seg_start in
     let take_buf = pend &: (frees |: ~:cv) &: ~:w_stop in
     let rpt = lastrd &: ~:take_buf &: rep' in
+    (* variant rate: an item's select, stored with it; the b after the
+       last read of the item before it is already the new item's pair *)
+    let b_eff =
+      match alt with
+      | Some (k_alt, _, b2) ->
+        let b_alt = List.hd_exn (store ~en:item_ok ~src:i.f ~src_q:i.f_q [ f_late ]) in
+        k_alt <== gr ~en:take_buf b_alt;
+        mux2 (mux2 take_buf b_alt k_alt) b2 b
+      | None -> b
+    in
     (* es: an RX word starts at a selected edge after it is current. After
        an RX word's last read, when an RX word follows (its repeat, or the
        pending one taken), the port re-arms at once; after a TX word or a
@@ -941,7 +1018,7 @@ struct
     (* the shift; a repeating TX word rotates the whole register (legal
        for n = d only, section 2) *)
     let rot = k_rep &: k_tx in
-    let rxd_s = mux2 (cx &: ~:k_tx) cxo.bit rx in
+    let rxd_s = mux2 (cx &: ~:k_txs) cxo.bit rx in
     let sr_sh1 = mux2 rot (lsb sr) rxd_s @: select sr (d - 1) 1 in
     let sr_sh =
       if ft.lanes
@@ -1018,7 +1095,7 @@ struct
     cnt
     <== gr
           ~en:(load |: ((p_ch |: p_rd) &: wrap))
-          (mux2 seg_start (sel_bottom sr w) (mux2 load_a a (mux2 load_b b (cnt -:. 1))));
+          (mux2 seg_start (sel_bottom sr w) (mux2 load_a a_eff (mux2 load_b b_eff (cnt -:. 1))));
     (if ft.tick > 0
      then pre <== r (mux2 load (zero ft.tick) (mux2 (p_ch |: p_rd) (pre +:. 1) pre))
      else pre <== gnd);
@@ -1038,7 +1115,7 @@ struct
              ]);
     (* the pin *)
     let rep4 x = if lw = 1 then x else repeat x lw in
-    let lvl_word1 = mux2 k_tx (mux2 cx cxo.lvl bcur) idle_lvl in
+    let lvl_word1 = mux2 k_txs (mux2 cx cxo.lvl bcur) idle_lvl in
     let lvl_word =
       if ft.lanes
       then mux2 ln_m (mux2 k_tx (select sr (d - 1) (d - 4)) (rep4 idle_lvl)) (rep4 lvl_word1)
@@ -1046,22 +1123,36 @@ struct
     in
     let idle_now = stop_like |: (idle_end &: ~:sg) in
     let fnet = if has_follow p then net_at (of_int ~width:2 follow_net) else gnd in
-    lvl
-    <== r
-          (priority_select_with_default
-             ~default:(mux2 sfol (rep4 fnet) lvl)
-             [ { With_valid.valid = idle_now |: es_park; value = rep4 idle_lvl }
-             ; { valid = seg_start; value = rep4 (mux2 k_fol fnet k_keep) }
-             ; { valid = wbit; value = lvl_word }
-             ]);
-    drv
-    <== r
-          (priority_select_with_default
-             ~default:drv
-             [ { With_valid.valid = idle_now; value = idle_drv }
-             ; { valid = es_park; value = gnd }
-             ; { valid = seg_start |: wbit; value = k_tx }
-             ]);
+    let lvl_d =
+      priority_select_with_default
+        ~default:(mux2 sfol (rep4 fnet) lvl)
+        [ { With_valid.valid = idle_now |: es_park; value = rep4 idle_lvl }
+        ; { valid = seg_start; value = rep4 (mux2 k_fol fnet k_keep) }
+        ; { valid = wbit; value = lvl_word }
+        ]
+    in
+    lvl <== r lvl_d;
+    let drv_d =
+      priority_select_with_default
+        ~default:drv
+        [ { With_valid.valid = idle_now; value = idle_drv }
+        ; { valid = es_park; value = gnd }
+        ; { valid = seg_start |: wbit; value = k_tx }
+        ]
+    in
+    drv <== r drv_d;
+    (* the open-drain enable: drv & ~(od & lvl); with odr a flop of that
+       value of the next state (od as a mode write leaves it: its latch
+       loads wd_q the cycle after, the value the flop's next cycle sees) *)
+    let pin_oe =
+      if ft.od && ft.odr
+      then (
+        let od_d = mux2 (cfgw r_mode) (bit i.wd m_od) od_m in
+        r (drv_d &: ~:(od_d &: lsb lvl_d)))
+      else if ft.od
+      then drv &: ~:(od_m &: lv0)
+      else drv
+    in
     (* the clock out: cpol while no word bit is current; in a bit, cpha for
        [E_change, E_read), ~cpha for [E_read, next E_change) *)
     (if aux_out
@@ -1117,7 +1208,7 @@ struct
     let ck_now = cpol ^: cph in
     let o =
       { O.pin_o = (if ft.od then lv0 &: ~:od_m else lv0)
-      ; pin_oe = (if ft.od then drv &: ~:(od_m &: lv0) else drv)
+      ; pin_oe
       ; lane_o = (if ft.lanes then select lvl 3 1 else zero 3)
       ; lane_oe =
           (if ft.lanes then drv &: ln_m &: (if ft.od then ~:od_m else vdd) else gnd)

@@ -56,6 +56,10 @@ type status = R.status = Idle | Busy | Done | Failed of int | Stopped
    versions (Core_interp.covers: the ported boards, registry.ml); else
    the old one. E2E_REF=old: the old one always (r5 W1: core is the
    default). *)
+(* the core image's Window.take lag per instance (prog/instance: its
+   schedule check's at its slot count), for the core reference *)
+let take_lags : (string, int) Hashtbl.t = Hashtbl.create 16
+
 module Cref = struct
   module C = Jscore.Core_interp
 
@@ -69,7 +73,8 @@ module Cref = struct
     (* a program the core refuses (Core.Wiring: two drivers or port
        users of a pin) has no core image either: the old reference, the
        image's refusal its SKIP *)
-    if Sys.getenv_opt "E2E_REF" <> Some "old" && C.covers ~lookup prog then (match C.create ~lookup prog with c -> Core c | exception C.Unsupported _ -> Old (R.create prog)) else Old (R.create prog)
+    let take_lag (ii : Ir.instance) = Hashtbl.find_opt take_lags (prog.Ir.prog_name ^ "/" ^ ii.i_name) in
+    if Sys.getenv_opt "E2E_REF" <> Some "old" && C.covers ~lookup prog then (match C.create ~take_lag ~lookup prog with c -> Core c | exception C.Unsupported _ -> Old (R.create prog)) else Old (R.create prog)
 
   let status = function Old r -> R.status r | Core c -> C.status c
   let start = function Old r -> R.start r | Core c -> C.start c
@@ -166,6 +171,9 @@ type t = {
   mutable cnote : string; (* a call the reference refused *)
   mutable worlds : (world * world) option; (* r5-w8b: the RTL's, the reference's *)
   mutable mirrors : R.t list; (* r5-w8b: this chip's twins in other chips' worlds (its host calls go to them too) *)
+  (* W7f: the host driver's frame FIFO pairs (Host_bytes, Registry.pairs):
+     an instance's driver to the chip, and one back for an old reference *)
+  drivers : (string * Jscore.Host_bytes.driver * Jscore.Host_bytes.driver) list;
 }
 
 let current_test = ref "-"
@@ -186,7 +194,13 @@ let strict_k test = Option.value (List.assoc_opt test strict_ks) ~default:4
 let core_lookup ii = if Sys.getenv_opt "E2E_REF" = Some "old" then None else Cref.lookup ii
 
 let tolerances test prog =
-  let tol = E2e_rules.tolerances ~lookup:core_lookup prog in
+  (* CORE_TAKE=late: each core instance's pins by its image's take lag
+     (Core_interp's: Pkg.take_lag for one with none) *)
+  let take (ii : Ir.instance) =
+    if Sys.getenv_opt "CORE_TAKE" <> Some "late" then 0
+    else Option.value ~default:(snd (Jscore.Core.Window.take ~now:0 ())) (Hashtbl.find_opt take_lags (prog.Ir.prog_name ^ "/" ^ ii.i_name))
+  in
+  let tol = E2e_rules.tolerances ~lookup:core_lookup ~take prog in
   if strict test then (
     let k = strict_k test in
     fun _ -> { Trace.edge = k; gap = max_int; start = max k 4 })
@@ -233,6 +247,7 @@ let image (prog : Ir.program) =
                   match (c : Jscore_compile.Core_barrel.compiled option) with
                   | None -> (match ci.error with Some m when lookup ii <> None -> Printf.printf "  core %s (%s): ERROR %s\n" ii.i_name ii.process.p_name m | _ -> ())
                   | Some c ->
+                      (match (c.inst.error, c.take) with None, Some l -> Hashtbl.replace take_lags (prog.prog_name ^ "/" ^ ii.i_name) l | _ -> ());
                       Option.iter (fun _ -> Hashtbl.replace unchecked prog.prog_name (ii.i_name :: Option.value ~default:[] (Hashtbl.find_opt unchecked prog.prog_name))) c.inst.unchecked;
                       let bi = List.nth insts (Option.get (List.find_index (fun (x : Ir.instance) -> x == ii) prog.instances)) in
                       Printf.printf "  core %s (%s): words %d slots %s (old: words %d slots %s)%s%s\n" ii.i_name ii.process.p_name c.inst.a_words
@@ -339,6 +354,10 @@ let cpops_run t now =
 (* lx-data: an array element's host name, [name[i]] (write_elt below) *)
 let elt name = try Scanf.sscanf name "%[^[][%d]%!" (fun a i -> Some (a, i)) with _ -> None
 
+(* an instance's frame FIFO pair driver that [name] is one of *)
+let driver t inst name =
+  List.find_map (fun (i, (d : Jscore.Host_bytes.driver), b) -> if i = inst && (name = d.pair.bytes || name = d.pair.length) then Some (d, b) else None) t.drivers
+
 let on_host t r op inst name v =
   let now = Rtl.now r in
   match (op, v) with
@@ -347,7 +366,13 @@ let on_host t r op inst name v =
   | "write", Some v ->
       let w () = match elt name with Some (a, i) -> Cref.write_elt t.c inst a i (cbits t inst name v) | None -> Cref.write t.c inst name (cbits t inst name v) in
       cwhen_idle t inst (fun () -> (try w () with e -> crefuse t "a write" e); crecord t (Rtl.now r) "write" inst name v)
-  | "push", Some v -> if Cref.push t.c inst name (cbits t inst name v) then crecord t now "push" inst name v else crefuse t "a push" (Failure "full")
+  | "push", Some v -> (
+      let one name v b = if Cref.push t.c inst name b then crecord t now "push" inst name v else crefuse t "a push" (Failure "full") in
+      match (t.c, driver t inst name) with
+      | Cref.Old _, Some (_, back) ->
+          List.iter (fun (n, b) -> let v = Printf.sprintf "%x" b in one n v (cbits t inst n v)) (Jscore.Host_bytes.back back name (int_of_string ("0x" ^ v)))
+      | Cref.Core _, Some _ -> one name v (B.of_int ~width:16 (int_of_string ("0x" ^ v)))
+      | _ -> one name v (cbits t inst name v))
   | "read", _ -> crecord t now "read" inst name (hex (match elt name with Some (a, i) -> Cref.read_elt t.c inst a i | None -> Cref.read t.c inst name))
   | "pop", Some _ -> Queue.add (inst, name, now + pop_slack t.prog) t.cpops; cpops_run t now
   | "pop", None -> Queue.add (inst, name, now) t.cpops; cpops_run t now
@@ -375,9 +400,12 @@ let create ?jitter (prog : Ir.program) =
   let i = R.create ?jitter prog in
   let itrace = Trace.create () in
   let ctrace = Trace.create () in
+  (* the image first: its core instances' take lags are the reference's *)
+  ignore (image prog);
   let t =
     { i; rtl = None; prog; test = !current_test; note = ""; itrace; irec = Trace.pins itrace; stopped = []; limit_hit = false;
-      c = Cref.create prog; ctrace; crec = Trace.pins ctrace; cwait = Queue.create (); cpops = Queue.create (); widths = Hashtbl.create 8; cnote = ""; worlds = None; mirrors = [] }
+      c = Cref.create prog; ctrace; crec = Trace.pins ctrace; cwait = Queue.create (); cpops = Queue.create (); widths = Hashtbl.create 8; cnote = ""; worlds = None; mirrors = [];
+      drivers = List.concat_map (fun (ii : Ir.instance) -> List.map (fun p -> (ii.i_name, Jscore.Host_bytes.driver p, Jscore.Host_bytes.driver p)) (Jscore_boards.Registry.pairs ii)) prog.instances }
   in
   (match image prog with
   | Ok img -> (
@@ -525,6 +553,12 @@ let push t inst name v =
   let ok = R.push t.i inst name v in
   mirror t (fun r -> R.push r inst name v);
   Hashtbl.replace t.widths (inst, name) (B.width v);
+  match driver t inst name with
+  | Some (d, _) when ok ->
+      (* W7f: the host driver's words, pushed as there is room *)
+      List.iter (fun (ch, w) -> host t "push" inst ch (Printf.sprintf "%x" w); on_rtl t (fun r -> Rtl.push_flow r inst ch w)) (Jscore.Host_bytes.push d name (B.to_int v));
+      ok
+  | _ ->
   if ok then (
     host t "push" inst name (hex v);
     on_rtl t (fun r -> if B.width v > 62 then Rtl.push_words r inst name ~shown:(hex v) (words16 v) else Rtl.push r inst name (B.to_int v)));

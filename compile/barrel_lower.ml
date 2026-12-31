@@ -9086,6 +9086,7 @@ let lower ?chosen ?(promote = 0) (inst : instance) =
              st.ports;
          tables = List.rev st.table_data;
          nets = st.cn.net;
+         follow = None;
          conds =
            List.mapi
              (fun k (e : Cond_net.entry) ->

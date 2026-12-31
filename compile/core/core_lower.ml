@@ -65,6 +65,8 @@ type pinfo = {
   free : bool; (* the thread's own clock times it: no obligations *)
   rt : int option * int option; (* phase a / b run-time (Rate, Clock_out): the PCFG's register less this constant (the lowering's); the schedule check takes the phase's low bound from the branches that tested it (core_time: the program requires its range), p_top = cpb * (a + b), sample = a *)
   cpb : int; (* cells a bit at the fewest *)
+  es : int; (* the edges an RX word starts at (start_on): 1 rise, 2 fall *)
+  ut : bool; (* an until end (the gated rule: an item queued behind its repeating read does not end it) *)
 }
 
 type meta =
@@ -105,6 +107,7 @@ type env = {
   nets : (int, int) Hashtbl.t; (* chip port -> net index (a plain copy entry of the pin) *)
   mutable lconds : Lay.cond list; (* reversed *)
   mutable netl : int list; (* reversed: net k -> local entry *)
+  mutable follow : int option; (* the local entry the Seg Follows follow (Lay.follow: chip entry 3) *)
   mutable pneeds : (int * (int * int list)) list;
   mutable boot : (int * (int * (int * int) list)) list;
   mutable co : (int * int) list;
@@ -412,7 +415,8 @@ let tinfo_of e k (pn : pin) (c : coder) =
   let rt adj = function K _ -> None | _ -> Some adj in
   (* a coded line's bit: at least the code's fewest cells a bit (a cell is a + b) *)
   let cpb = if c.code = Linecoder.nrz then 1 else match Linecoder.cells_per_bit c.code with lo, _ -> max 1 lo | exception _ -> 1 in
-  let base = { p = k; p_top = 0; sample = 0; ours_clock = false; pause = false; stretch = None; free = false; rt = (None, None); cpb = 1 } in
+  let es = match c.start_on with Some Rise -> 1 | Some Fall -> 2 | Some Both -> 3 | None -> 0 in
+  let base = { p = k; p_top = 0; sample = 0; ours_clock = false; pause = false; stretch = None; free = false; rt = (None, None); cpb = 1; es; ut = c.until <> None } in
   match c.timing with
   | Rate { a; b } -> { base with p_top = cpb * (cv a + cv b); sample = cv a; rt = (rt 0 a, rt 0 b); cpb }
   | Clock_in { clock; _ } ->
@@ -478,6 +482,7 @@ let config e (pn : pin) (c : coder) =
   if c.lanes <> [] && c.until <> None then unsup "lanes with until on %s: tport's lanes are not with until" pn.p_name;
   let cm, cx = code_regs e pn c in
   (* until (tport x9): the port's until net is the cond's entry *)
+  (match c.until with Some u when not (Core.net_ok u) -> unsup "until on %s: cond %d is not Plain (Core.net_ok: the chip's net is the entry's LUT output)" pn.p_name u.k | _ -> ());
   let cx = match c.until with Some u -> (Tp.x_until, 1 lor ((net_entry e (cond_entry e u) land 3) lsl 1)) :: cx | None -> cx in
   (* a coded line's Released idle is High (the pull-up, core.ml): idle_lvl
      1 undriven, the coder's fresh level (Core_interp's rule too) *)
@@ -618,16 +623,37 @@ let put e (pn : pin) (it : item) (at : reg option) =
       in
       let cnt, nb, nhi = match n with K n -> (B.N n, n, n) | x -> let lo, hi = range x in (B.Nr (rn x), max 1 lo, max 1 (min 16 hi)) in
       emit e ~m:(Mword { n = nb; nhi; read; rep; last }) (B.Out { p = k; r; n = cnt; f; msb = msb_of e pn })
-  | Seg { level = `Follow _; _ } -> unsup "Seg Follow: tport follows net 3 (the image does not place an entry there)"
   | Seg { level; len } -> (
+      (* F15, Follow: the segment's level is chip net 3's, a cycle later
+         (tport f_follow: mon on a segment, driven); chip net k is entry
+         k's LUT output (bchip.ml), so the cond must be Plain
+         (Core.net_ok) and its entry chip entry 3 (Lay.follow: the image
+         numbers it so; net_entry marks it low). One entry per process:
+         tport has one follow net *)
+      let follow = match level with `Follow c -> Some c | _ -> None in
+      Option.iter
+        (fun (c : cond) ->
+          if not (Core.net_ok c) then unsup "Seg Follow on %s: cond %d is not Plain (Core.net_ok: the chip's net is the entry's LUT output)" pn.p_name c.k;
+          let j = cond_entry e c in
+          ignore (net_entry e j);
+          match e.follow with Some j' when j' <> j -> unsup "Seg Follow of two conds (cond %d and another): the chip has one follow net (3)" c.k | _ -> e.follow <- Some j)
+        follow;
       (* DRV 3: released, the level high (aux bit 0: barrel's seg_f), a coded line's Released (below) *)
       let rel_high = e.coder_pkg && match coder_of e pn with Some c -> not (is_nrz c.code) | None -> false in
-      let drv () = emit e ~m:(Mseg 0) (B.Drv { p = k; level = (match level with `Low -> 0 | `High -> 1 | _ -> if rel_high then 3 else 2) }) in
       (* a coded line's Released is High (core.ml; Core_interp's rule too):
          the segment's level, undriven, so a word after it starts from it *)
-      let f = { B.no_flags with seg = true; keep = level = `High || (level = `Released && rel_high); tx = level <> `Released } in
+      let f = { B.no_flags with seg = true; keep = level = `High || (level = `Released && rel_high); tx = level <> `Released; mon = follow <> None } in
       (* the port's segment count is 12 bits (0 is 4096, Port_spec.phase) *)
       let seg ~m r = emit e ~m (B.Out { p = k; r; n = N 1; f; msb = false }) in
+      (* len 0, held: DRV of the level; a Follow's, a 1-cycle following
+         segment with last (its level holds after it: tport), as
+         Core_interp has it (the schedule check's Mseg 0: a 1-cycle last
+         item) *)
+      let drv () =
+        match level with
+        | `Follow _ -> emit e ~m:(Mseg 0) (B.Out { p = k; r = opnd e 0 (K 1); n = N 1; f = { f with last = true }; msb = false })
+        | _ -> emit e ~m:(Mseg 0) (B.Drv { p = k; level = (match level with `Low -> 0 | `High -> 1 | _ -> if rel_high then 3 else 2) })
+      in
       match len with
       | K 0 -> drv ()
       | K c when c <= 4095 -> seg ~m:(Mseg c) (opnd e 0 len)
@@ -1333,7 +1359,7 @@ let lower ?(nregs = 6) ?(packed = fun _ -> None) ?(share = false) (pl : place) (
   in
   let e =
     { pl; home = Hashtbl.create 16; coders = Hashtbl.create 8; out = []; fresh = 0; polys = []; checked = Hashtbl.create 4; cache = None; centry = Hashtbl.create 8;
-      chans = Hashtbl.create 8; tables = Hashtbl.create 4; flags = Hashtbl.create 4; nets = Hashtbl.create 4; lconds = []; netl = []; pneeds = []; boot = []; co = []; max_on;
+      chans = Hashtbl.create 8; tables = Hashtbl.create 4; flags = Hashtbl.create 4; nets = Hashtbl.create 4; lconds = []; netl = []; follow = None; pneeds = []; boot = []; co = []; max_on;
       coder_pkg = coder_pkg (); packed; coded = Hashtbl.create 4; puts = [];
       load = List.map (fun ((p : pin), c) -> (p.p_id, c)) (Core.Load.configs pr); at_load = false; drv_free = Hashtbl.create 4; driven = [];
       spill_base = 0; spill_d = 0; spill_max = 0 }
@@ -1525,6 +1551,7 @@ let lower ?(nregs = 6) ?(packed = fun _ -> None) ?(share = false) (pl : place) (
       ports = List.map (fun (p, _) -> ([ pl.port p ], [], None)) pr.pins;
       tables = List.rev !tdata;
       nets = List.rev e.netl;
+      follow = e.follow;
       conds = lconds;
       flags = Hashtbl.length e.flags;
       co = e.co;
