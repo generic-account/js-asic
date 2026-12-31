@@ -41,7 +41,7 @@ let line ?hunt ?resync ~code () = coder ~idle:High ~msb:false ?hunt ?resync ~cod
 (* the preambles as raw cells, first sent at bit 0: 1 a change *)
 let pre_b = 0x39 and pre_m = 0xC9 and pre_w = 0x69
 
-let raw_word ?(read = false) ?(drive = true) v n = Word { v; n = K n; drive; read; check = `No; rep = false; last = false; raw = true }
+let raw_word ?(read = false) ?(drive = true) v n = Word { v; n = K n; drive; read; check = `No; rep = false; last = false; raw = true; alt = false }
 
 let spdif_tx () =
   let out = pin "spdif_out" in
@@ -84,7 +84,7 @@ let spdif_rx () =
             [ { name = "init"; body = [ Config (inp, line ~hunt:true ~resync:Both ~code:Linecoder.nrzi ()) ] };
               { name = "Sync";
                 body =
-                  [ Put (inp, Word { v = K 0b0110; n = K 4; drive = false; read = true; check = `No; rep = false; last = false; raw = false }, None);
+                  [ Put (inp, Word { v = K 0b0110; n = K 4; drive = false; read = true; check = `No; rep = false; last = false; raw = false; alt = false }, None);
                     (* the hunting word's result: the 4 cells after its match, halves 4..7 *)
                     rd; Get (inp, h, 4) ] };
               (* slots 4..11, 12..19, 20..27, then 28..31 and the next preamble *)

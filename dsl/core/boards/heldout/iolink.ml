@@ -28,7 +28,7 @@ let data w = Ext (w, 1, 8)
 let char_ok w = Op (And, Op (Eq, Ext (w, 0, 1), K 0), Op (And, Op (Eq, Ext (w, 10, 1), K 1), Op (Xor, Par (Ext (w, 1, 9)), K 1)))
 let txc p v = Put (p, tx_word (charw v) 11, None)
 (* the last character: read back (its stop read ends the send) *)
-let txc_last p v = Put (p, Word { v = charw v; n = K 11; drive = true; read = true; check = `No; rep = false; last = true; raw = false }, None)
+let txc_last p v = Put (p, Word { v = charw v; n = K 11; drive = true; read = true; check = `No; rep = false; last = true; raw = false; alt = false }, None)
 
 (* A.1.6: D5 = c7^c5^c3^c1, D4 = c6^c4^c2^c0, D3 = c7^c6, D2 = c5^c4, D1 = c3^c2, D0 = c1^c0 *)
 let compress c =

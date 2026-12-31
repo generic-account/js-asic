@@ -72,7 +72,7 @@ let ack0 sda = Put (sda, tx_word ~last:true (K 0) 1, None)
 let b name body = { name; body }
 
 (* a sent byte read back under arbitration *)
-let arb_word v = Word { v; n = K 8; drive = true; read = true; check = `Arb; rep = false; last = true; raw = false }
+let arb_word v = Word { v; n = K 8; drive = true; read = true; check = `Arb; rep = false; last = true; raw = false; alt = false }
 
 (* START or STOP seen by a target: an SDA edge with SCL high *)
 let start_stop sda scl = entry ~b:(Spin scl) (Spin sda) (fun a a' s _ -> a <> a' && s)

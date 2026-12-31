@@ -63,7 +63,7 @@ let rc5_rx () =
          it): w2 starts at A0's middle, an edge of either way; the idle
          line is high, so w1 still starts at S1's fall *)
       let rc5 = coder ~msb:true ~start_on:Both ~resync:Both (rate (K 26688) (K 26688)) in
-      let raw n = Word { v = K 0; n = K n; drive = false; read = true; check = `No; rep = false; last = n = 13; raw = true } in
+      let raw n = Word { v = K 0; n = K n; drive = false; read = true; check = `No; rep = false; last = n = 13; raw = true; alt = false } in
       (* cells c0 .. c26 from S1's middle (c_j: w1 bit 13 - j, then w2 bit
          12 - (j - 14)); an RC-5 bit is its first half's level (1 = high):
          S2 c1, T c3, A4..A0 c5..c13, C5..C0 c15..c25 *)

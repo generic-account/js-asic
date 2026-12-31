@@ -36,7 +36,7 @@ let card_clock () =
   proc "card_clock" [ (clk, `Out) ] (fun () ->
       [ { tr_name = "run_clock";
           blocks =
-            [ { name = "go"; body = [ Config (clk, coder ~idle:Low (rate (K 4) (K 4))); Put (clk, Word { v = K 0xAAAA; n = K 16; drive = true; read = false; check = `No; rep = true; last = false; raw = false }, None) ] };
+            [ { name = "go"; body = [ Config (clk, coder ~idle:Low (rate (K 4) (K 4))); Put (clk, Word { v = K 0xAAAA; n = K 16; drive = true; read = false; check = `No; rep = true; last = false; raw = false; alt = false }, None) ] };
               { name = "run"; body = [ delay 30_000; Goto "run" ] } ] } ])
 
 let reader () =

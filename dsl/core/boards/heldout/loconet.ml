@@ -63,7 +63,7 @@ let loconet_tx () =
       let low = is_low ln and high = is_high ln in
       let c = Lib_async.code "go" in
       let e = Lib_async.emit c and l = Lib_async.label c in
-      let char x = Put (ln, Word { v = fst (Lib_async.char_word x); n = K 10; drive = true; read = false; check = `Mon; rep = false; last = false; raw = false }, None) in
+      let char x = Put (ln, Word { v = fst (Lib_async.char_word x); n = K 10; drive = true; read = false; check = `Mon; rep = false; last = false; raw = false; alt = false }, None) in
       e ([ Config (ln, Lib_od.od_coder (rate (K (bit / 2)) (K (bit / 2)))) ] @ Lib_async.clock_start k);
       l "Next";
       e [ Pop (tx_q, op_t); Set (var_t, Ext (R op_t, 5, 2) ==: K 3);

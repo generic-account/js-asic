@@ -38,7 +38,7 @@ let send_word ?at ?(fin = false) ~tx ~p ~cmd w =
   (* raw cells go through the code's inversion: the sync's levels complemented *)
   let sync = if cmd then 0b000111 else 0b111000 in
   let par = Op (Xor, Par w, K 1) in
-  [ Put (tx, Word { v = K sync; n = K 6; drive = true; read = false; check = `No; rep = false; last = false; raw = true }, at); Put (tx, tx_word w 16, None) ]
+  [ Put (tx, Word { v = K sync; n = K 6; drive = true; read = false; check = `No; rep = false; last = false; raw = true; alt = false }, at); Put (tx, tx_word w 16, None) ]
   @ if fin then [ Put (tx, Lib_clocked.xfer_word ~last:true par 1, None); Get (tx, p, 1) ] else [ Put (tx, tx_word par 1, None) ]
 
 (* after a sync's first half: the mid-sync edge, then the word into r, p := parity ok, t := its end *)

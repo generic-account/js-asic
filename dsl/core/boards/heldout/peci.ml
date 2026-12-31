@@ -39,7 +39,7 @@ let peci_originator () =
       let line x = [ Set (qb, R x >>: 2); Set (qa, R x -: R qb) ] @ Lib.require ~lo:6 ~hi:3072 qa 0 @ Lib.require ~lo:2 ~hi:1023 qb 0 @ [ Config (pn, coder ~od:true ~idle:Released ~msb:true ~code (rate (R qa) (R qb))) ] in
       let byte v = Put (pn, tx_word v 8, None) in
       (* the message's last word is [last]: no PECI-high cell after it *)
-      let client ?(last = false) () = Put (pn, Word { v = K 0; n = K 8; drive = true; read = true; check = `No; rep = false; last; raw = false }, None) in
+      let client ?(last = false) () = Put (pn, Word { v = K 0; n = K 8; drive = true; read = true; check = `No; rep = false; last; raw = false; alt = false }, None) in
       let released = is_high pn in
       [ { tr_name = "message";
           blocks =

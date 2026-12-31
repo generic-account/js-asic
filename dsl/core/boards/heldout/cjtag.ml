@@ -18,7 +18,7 @@ open Jscore
 open Core
 open Lib
 
-let word ?(drive = true) ?(read = false) ?(last = false) v n = Word { v; n; drive; read; check = `No; rep = false; last; raw = false }
+let word ?(drive = true) ?(read = false) ?(last = false) v n = Word { v; n; drive; read; check = `No; rep = false; last; raw = false; alt = false }
 
 let cjtag_dts () =
   let tckc = pin "tckc" and tmsc = pin "tmsc" in

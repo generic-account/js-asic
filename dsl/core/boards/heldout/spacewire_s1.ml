@@ -65,7 +65,7 @@ let spw_tx () =
       let set s = Set (state, K s) in
       (* a character: w (a word sends its low n bits, n a constant) on
          both ports, then the parity it leaves *)
-      let word v n = Word { v; n = K n; drive = true; read = false; check = `No; rep = false; last = false; raw = false } in
+      let word v n = Word { v; n = K n; drive = true; read = false; check = `No; rep = false; last = false; raw = false; alt = false } in
       let put ?at n p = [ Put (dout, word (R w) n, at); Put (sout, word (Op (Xor, R w, K 0x5555)) n, at); Set (par, p) ] in
       let null ?at () = Set (w, Op (Or, K 0x2E, R par)) :: put ?at 8 (K 0) in
       let fct = Set (w, Op (Or, K 2, R par)) :: put 4 (K 0) in

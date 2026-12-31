@@ -45,7 +45,7 @@ let endat_master () =
       let rem = var "rem" 6 and nb = var "nb" 5 and i = var "i" 2 and sh = var "sh" 16 in
       let pw = table "pw" (Array.make 4 0) in
       let line ~msb = coder ~idle:High ~msb ~read_from:data_in (Lib_clocked.clock_out ~stretch:(Some 0) ~sample:Fall ~t_low:(R half) ~t_high:(R half) clk) in
-      let rx ?(last = false) n = Word { v = K 0; n; drive = false; read = true; check = `No; rep = false; last; raw = false } in
+      let rx ?(last = false) n = Word { v = K 0; n; drive = false; read = true; check = `No; rep = false; last; raw = false; alt = false } in
       let data_high = is_high data_in in
       let ready = [ Wait ([ (Level data_high, None) ], Some (Within (us 50), Some "Busy")) ] in
       (* the request: the 8-bit word in m At t, DE high At t, [more];

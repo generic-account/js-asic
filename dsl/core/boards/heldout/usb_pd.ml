@@ -47,7 +47,7 @@ let pd_phy () =
       let awaiting = var "awaiting" 1 and tx_id = var "tx_id" 3 and rid = var "rid" 3 and last_rid = var "last_rid" 3 and seen = var "seen" 1 in
       let cells = table "cells" (Array.of_list (List.map cells_of enc)) and dect = table "dec" (Array.of_list dec) in
       let fall = falls cc and quiet = Lib_misc.held_long (Spin cc) (us 12) in
-      let rx ?(hunt = false) nb v = Word { v = K v; n = K nb; drive = false; read = true; check = `No; rep = false; last = false; raw = false } |> fun it -> ignore hunt; it in
+      let rx ?(hunt = false) nb v = Word { v = K v; n = K nb; drive = false; read = true; check = `No; rep = false; last = false; raw = false; alt = false } |> fun it -> ignore hunt; it in
       let send v = Put (cc, tx_word v 10, None) in
       let rx_report code = Push (rx_status, Op (Or, Op (Or, K (code lsl 13), Op (Shl, Ext (R hdr, 9, 3), K 8)), R n)) in
       let tx_report code = Push (tx_status, Op (Or, K (code lsl 6), R tx_id)) in

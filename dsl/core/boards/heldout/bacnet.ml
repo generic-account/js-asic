@@ -43,7 +43,7 @@ let mstp_master () =
       let k = clock () and nt = var32 "nt" and wt = var32 "wt" and dexp = var32 "dexp" and tend = var "tend" 16 in
       let hcrc = { width = 8; poly = 0x81; lsb = true } and dcrc = { width = 16; poly = 0x1021; lsb = true } in
       let rt = rate (K (bit / 2)) (K (bit - (bit / 2))) in
-      let ones = Word { v = K 0x3FF; n = K 10; drive = true; read = false; check = `No; rep = false; last = false; raw = false } in
+      let ones = Word { v = K 0x3FF; n = K 10; drive = true; read = false; check = `No; rep = false; last = false; raw = false; alt = false } in
       let ev x = Push (events, K x) in
       let next a = [ If (R a ==: R max_master, [ Set (a, K 0) ], [ Set (a, R a +: K 1) ]) ] in
       let for_me = Op (Or, R da ==: R ts, R da ==: K 0xFF) in
@@ -54,7 +54,7 @@ let mstp_master () =
         [ Wait ([ (Result rx, None) ], Some (Within 30_000, Some bad)); Get (rx, w, 10) ] @ sync k
         @ [ If (Ext (R w, 9, 1), [], [ Goto bad ]); Set (x, Ext (R w, 1, 8)) ]
       in
-      let char ?at x = [ Put (de, ones, at); Put (tx, Word { v = fst (char_word x); n = K 10; drive = true; read = false; check = `No; rep = false; last = false; raw = false }, at) ] in
+      let char ?at x = [ Put (de, ones, at); Put (tx, Word { v = fst (char_word x); n = K 10; drive = true; read = false; check = `No; rep = false; last = false; raw = false; alt = false }, at) ] in
       (* the frame tft tda ts tlh tll (+ n octets from tx_q), T_turnaround
          after [tend]; then the watch's silence from its end *)
       let send ret =

@@ -56,7 +56,7 @@ let psi5_ecu () =
       let frames = chan ~to_host:true "frames" in
       let t = var "t" 16 and tn = var "tn" 16 and a = var "a" 3 and b = var "b" 8 and c = var "c" 5 and rdata = var "rdata" 10 and want = var "want" 16 in
       let quiet = stable_for (is_low e_in) 720 in
-      let head = Word { v = K 0; n = K 3; drive = false; read = true; check = `No; rep = false; last = false; raw = true } in
+      let head = Word { v = K 0; n = K 3; drive = false; read = true; check = `No; rep = false; last = false; raw = true; alt = false } in
       let margin = 64 in
       let s = var "s" 16 and rem = var "rem" 16 in
       let by evs = Lib_misc.wait_by ~s ~rem tn evs ~late:"Next" in

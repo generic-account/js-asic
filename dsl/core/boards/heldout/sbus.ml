@@ -49,7 +49,7 @@ let sbus_transmitter () =
       let chans = chan ~to_host:false ~depth:16 "tx_channels" and flags = chan ~to_host:false "tx_flags" in
       let f = var "f" 8 and ch = var "ch" 11 and acc = var "acc" 16 and hi = var "hi" 8 and nb = var "nb" 5 and k = var "k" 5 in
       let t = var "t" 16 and steps = var "steps" 6 in
-      let put ?(last = false) v = let w, n = char v in Put (tx, Word { v = w; n = K n; drive = true; read = false; check = `No; rep = false; last; raw = false }, None) in
+      let put ?(last = false) v = let w, n = char v in Put (tx, Word { v = w; n = K n; drive = true; read = false; check = `No; rep = false; last; raw = false; alt = false }, None) in
       let s7, b7 = Lib_misc.until_long ~pre:"p7" ~t ~k:steps (7 * 60_000) and s14, b14 = Lib_misc.until_long ~pre:"p14" ~t ~k:steps (14 * 60_000) in
       [ { tr_name = "transmit";
           blocks =

@@ -18,7 +18,7 @@ let hx711_reader () =
       let hi = var "hi" 8 and lo = var "lo" 16 and w = var "w" 1 and x = var "x" 3 in
       let ready = is_low dout in
       let adc = coder ~idle:Low ~msb:true ~read_from:dout (Lib_clocked.clock_out ~idle:false ~stretch:None ~sample:Fall ~t_low:(K 60) ~t_high:(K 60) sck) in
-      let rx ?(last = false) n = Word { v = K 0; n; drive = false; read = true; check = `No; rep = false; last; raw = false } in
+      let rx ?(last = false) n = Word { v = K 0; n; drive = false; read = true; check = `No; rep = false; last; raw = false; alt = false } in
       let conversion =
         [ Wait ([ (Level ready, None) ], None); delay 6; Put (sck, rx (K 8), None); Put (sck, rx (K 16), None);
           (* the extra clocks are a read too: the conversion ends at their
