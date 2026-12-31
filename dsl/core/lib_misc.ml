@@ -97,3 +97,84 @@ let stuff ~after ~w ~n ~run ~lb ~bt v k =
    reset shows high (and a rise). A wait or an On at a transaction's
    start comes after them (a start at cycle 0: the benches) *)
 let after_reset = delay 3
+
+(* ---- held-out set 1 (r5-w9-s1) ---- *)
+
+(* a 16-bit register's odd bits packed into its low 8 (bit 2k + 1 to bit
+   k), the rest 0, in place ([inv]: of its complement): the second halves
+   of a line read as half cells, two a bit (S/PDIF's NRZI half slots:
+   a bit's second half a change for a 1) *)
+let odd_bits ?(inv = false) r =
+  let step s m = Set (r, Op (And, Op (Or, R r, Op (Shr, R r, K s)), K m)) in
+  [ Set (r, Op (And, Op (Shr, (if inv then Op (Xor, R r, K 0xFFFF) else R r), K 1), K 0x5555)); step 1 0x3333; step 2 0x0F0F; step 4 0x00FF ]
+
+(* ---- held-out set 3 (W9) ---- *)
+
+(* [wait_by ~s ~rem d evs ~late]: wait for [evs] (labels as Wait's: None
+   goes on after) until the 16-bit time in [d] (a stamp plus a constant:
+   a period's end, a reply window), then to [late]; [late] at once when
+   less than [lead] cycles are left or [d] has passed (d - now as a signed
+   16-bit difference). The deadline's T is a stamp here plus the time
+   left, bounded by the two branches, so the schedule check follows it:
+   an [At_t d] straight after code that an external event starts may be
+   reached late, which the check refuses. [s], [rem]: 16-bit scratch. *)
+let wait_by ?(lead = 128) ~s ~rem d evs ~late =
+  [ Stamp s; Set (rem, Op (Sub, R d, R s)); If (Op (Geu, R rem, K 0x8000), [ Goto late ], []); If (Op (Ltu, R rem, K lead), [ Goto late ], []);
+    Set (s, Op (Add, R s, R rem)); Wait (evs, Some (At_t s, Some late)) ]
+
+(* [at_by ~s ~rem d]: d := a T for a [Put (p, item, Some d)] at the 16-bit
+   time in [d]: d itself when it is [lead] to 4000 cycles ahead of a
+   stamp here (Window.at), else (d near or past) the stamp plus [lead]:
+   a stamp plus a bounded register, which the schedule check follows (a
+   T computed from an earlier deadline may be past when the code reaches
+   its AT). *)
+let at_by ?(lead = 64) ~s ~rem d =
+  [ Stamp s; Set (rem, Op (Sub, R d, R s));
+    If (Op (Geu, R rem, K 4000), [ Set (rem, K lead) ], []); If (Op (Ltu, R rem, K lead), [ Set (rem, K lead) ], []); Set (d, Op (Add, R s, R rem)) ]
+
+(* ---- held-out set 4 (docs/studies/heldout-5-src/set4.md) ---- *)
+
+(* ---- a pulse alphabet sent as segments (IrDA RZI, SIRC, HDQ, X10,
+   PECI ...: a bit is a few levels of unequal, exact lengths, which a
+   coder's equal cells cannot time): [seg_bits ~pre pn ~v ~cnt n ~zero
+   ~one] is the block [pre] sending the low [n] bits of [v] (a register,
+   shifted out: LSB first; [~msb:true] the top of n first), each bit the
+   segments [zero] or [one] ((level, cycles) lists, each length 1..65535:
+   core.ml's exact Seg; a length 0 is not allowed: it would hold until
+   the next item). [cnt] counts the bits ([segs pn l]: the Puts of one
+   symbol). It falls through to the next block. The thread keeps the
+   queue (2 items) full: a bit's segments are put while the one before
+   runs. *)
+let segs pn l = List.map (fun (level, len) -> if len < 1 || len > 65535 then invalid_arg "Lib_misc.segs: a length outside 1..65535" else Put (pn, Seg { level; len = K len }, None)) l
+
+let seg_bits ?(msb = false) ~pre pn ~v ~cnt n ~zero ~one =
+  let segs = segs pn in
+  let b = if msb then Ext (R v, n - 1, 1) else Ext (R v, 0, 1) in
+  let shift = if msb then Op (Shl, R v, K 1) else Op (Shr, R v, K 1) in
+  [ { name = pre; body = [ Set (cnt, K n) ] };
+    { name = pre ^ "_b"; body = [ If (b, segs one, segs zero); Set (v, shift); Set (cnt, Op (Sub, R cnt, K 1)); If (Op (Ne, R cnt, K 0), [ Goto (pre ^ "_b") ], []) ] } ]
+
+(* [sent pn level]: wait until the items put on [pn] have ended (a
+   transaction that ends with its line). A Put ends when the port's bus
+   takes the item, which may be while two are still ahead of it (the
+   running one and the queued one: Core_interp's command stage), so the
+   room (Taken) shows twice: when the hold segment at [level] put behind
+   them is queued, and when it runs (the items before it ended). A cycle
+   passes before each wait: a cycle's events are its levels before the
+   statement before took the room. *)
+let sent pn level = [ Put (pn, Seg { level; len = K 0 }, None); delay 1; Wait ([ (Taken pn, None) ], None); delay 1; Wait ([ (Taken pn, None) ], None) ]
+
+(* ---- a character read without a port (the pin another process's port
+   owns: Core.Wiring's one port a pin; HART's demod_in, LocoNet's rx):
+   [soft_char ~name ~pin ~fall ~t ~w ~n ~bit ~bits] is the block [name]
+   (the start fall, [fall] a falls entry on [pin], stamped into [t]; the
+   start bit's middle read: high is a glitch, back to [name]) and the
+   block [name ^ "_bit"] reading [bits] more bits at their middles into
+   [w] from the top (the first bit at w's bit 0 once all are in; [n]
+   counts), each wait an At_t from the stamp in steps of at most 30 000
+   cycles (the 2^15 window). It falls through to the next block. *)
+let soft_char ~name ~pin ~fall ~t ~w ~n ~bit ~bits =
+  let steps d = let k = (d + 29_999) / 30_000 in List.concat (List.init k (fun i -> let s = (d / k) + if i < d mod k then 1 else 0 in [ Set (t, Op (Add, R t, K s)); Wait ([], Some (At_t t, None)) ])) in
+  [ { name; body = [ Abort (`Cond fall); Wait ([ (Fired fall, None) ], None); Stamp t ] @ steps (bit / 2) @ [ If (Pin pin, [ Goto name ], []); Set (n, K bits) ] };
+    { name = name ^ "_bit";
+      body = steps bit @ [ Set (w, Op (Or, Op (Shr, R w, K 1), Op (Shl, Pin pin, K (bits - 1)))); Set (n, Op (Sub, R n, K 1)); If (Op (Ne, R n, K 0), [ Goto (name ^ "_bit") ], []) ] } ]

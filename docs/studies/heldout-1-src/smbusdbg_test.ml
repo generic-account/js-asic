@@ -1,5 +1,5 @@
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 

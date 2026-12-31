@@ -69,7 +69,7 @@ let all =
     (* W7f: 10BASE-T *)
     ("eth_tx", { make = Eth10.transmitter; min_period = [] });
     ("eth_rx", { make = Eth10.receiver; min_period = [] }) ]
-  @ List.map (fun (n, make, min_period) -> (n, { make; min_period })) (Misc.all @ Misc_paths.all @ Misc_lower.all @ Misc_fuzz.all)
+  @ List.map (fun (n, make, min_period) -> (n, { make; min_period })) (Misc.all @ Misc_paths.all @ Misc_lower.all @ Misc_fuzz.all @ Heldout_boards.all)
 
 (* an old instance's core version: the first entry of its process's name
    whose host names match (the one definition e2e, the core bench and

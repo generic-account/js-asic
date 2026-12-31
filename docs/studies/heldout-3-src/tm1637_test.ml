@@ -3,7 +3,7 @@
    bytes read on CLK's rise, ACK low from the 8th fall to the 9th fall,
    commands 40/44/42, C0+addr, 80|08|b; key byte driven on CLK's falls. *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 

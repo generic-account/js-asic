@@ -199,7 +199,6 @@ let%transaction srd =
 let%process dp_master = [ srd ]
 
 let%program profibus_board =
-  chip ~engines:Chip.[ times 2 full ]
-    [ place dp_slave [ tx => uo 0; de => uo 1; rx => ui 0 ]; place dp_master [ mtx => uo 2; mde => uo 3; mrx => ui 1 ] ]
+  chip [ place dp_slave [ tx => uo 0; de => uo 1; rx => ui 0 ]; place dp_master [ mtx => uo 2; mde => uo 3; mrx => ui 1 ] ]
 
 let programs = [ ("profibus", profibus_board) ]

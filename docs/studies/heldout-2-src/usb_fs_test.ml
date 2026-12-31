@@ -1,7 +1,7 @@
 (* usb_fs board vs a full-speed host model (adapted from the usb_ls bench
    in dsl/interp/test/t_fanout_misc.ml): 5 cycles a bit, J = D+ high. *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 module B = Hardcaml.Bits
@@ -111,7 +111,7 @@ let usb_run c h ~cycles =
   done;
   !conflicts
 
-let () =
+let run () =
   Printf.printf "usb_fs: usb_fs_board vs a full-speed host model, %d cycles a bit\n" p;
   let setup = [ 0x80; 0x06; 0x00; 0x01; 0x00; 0x00; 0x40; 0x00 ] in
   let c = I.create (Proto.ir Usb_fs.usb_fs_board) in
@@ -148,4 +148,4 @@ let () =
     [ ("ack", [ 0x80; 0xD2 ]);
       ("data1", [ 0x80; 0x4B; 0x12; 0x01; 0x10; 0x01 ] @ bytes_of (usb_crc16 (List.concat_map (bits_lsb 8) [ 0x12; 0x01; 0x10; 0x01 ])));
       ("nak", [ 0x80; 0x5A ]) ];
-  exit (if !failures = 0 then 0 else 1)
+  ()

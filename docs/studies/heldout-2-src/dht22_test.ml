@@ -2,7 +2,7 @@
    sensor's bit timing stretched to the data sheet's limits by an outside
    model; a bad checksum; no sensor. *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 
@@ -74,7 +74,7 @@ let ext_sensor name (go, rel, reh, lo, h0, h1, en) data =
   done;
   (I.status c "dht22_host", int (I.read c "dht22_host" "rh"), int (I.read c "dht22_host" "temp"))
 
-let () =
+let run () =
   loop ();
   let data = (0x0292 lsl 24) lor (0x0065 lsl 8) lor ((0x02 + 0x92 + 0x00 + 0x65) land 0xFF) in
   List.iter
@@ -86,4 +86,4 @@ let () =
     [ ("typical", (30, 80, 80, 50, 26, 70, 50));
       ("fast", (20, 75, 75, 48, 22, 68, 45));
       ("slow", (200, 85, 85, 55, 30, 75, 55)) ];
-  exit (if !failures = 0 then 0 else 1)
+  ()

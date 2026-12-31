@@ -6,7 +6,7 @@
    RS-485 pair: the master's TX while its DE is high, else the encoder's
    driver, else idle high (fail-safe bias). *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 
