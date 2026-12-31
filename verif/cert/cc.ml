@@ -666,7 +666,35 @@ let write_item ?(wd = S.zero 16) px pt ~(w : Lin.t) ~f ~(len : S.t) =
              at ed); behind a word on the same clock, the clock's next edge
              after that word's last read if this one starts before it *)
           let p = Option.get (ck_of pt) in
-          if tx || (not keep) || rep then unsup "a driven or repeating word on %s's clock (Clock_in)" pt.pin.p_name;
+          if tx then (
+            (* a driven word on a clock we read (Port_spec, ck: a bit's
+               change, then its read at the next sample edge (ph_rw); the
+               next bit's change at the next other edge, a later when a is
+               not 0 (cw_load), at that edge when a = 0; a word behind a
+               word starts at that other edge after its last read if it
+               is eligible there (start_idle at or before), else the port
+               idles there and the word starts from idle). The world's
+               edges: a sample edge at least the clock's min period after
+               the one before, an other edge strictly between *)
+            if rep then unsup "a repeating driven word on %s's clock (Clock_in)" pt.pin.p_name;
+            let hz = choose (S.eq (S.extract pt.regs.a (isa_params.w - 1) 0) (S.zero isa_params.w)) in
+            let a, _ = phases pt in
+            let hold o = if hz then o else Lin.add o a in
+            let si = unrel px (TS.start_idle ~write:(rel px w)) in
+            let s, last_e =
+              match prev with
+              | Some { pop; seg = false; fin = Some _; _ } ->
+                  let oc = hold (ftime ~from:(Lin.addk pop 1) "cko") in
+                  let ok = tle si oc in
+                  pt.ck_ok <- Some ok;
+                  ((if choose ok then oc else si), Some pop)
+              | _ -> (s, None)
+            in
+            let e0 = ftime ~from:(match last_e with Some e -> later (Lin.addk s 1) (Lin.addk e p) | None -> Lin.addk s 1) "ck" in
+            let rec reads e j = if j = cells then e else (let ch = hold (ftime ~from:(Lin.addk e 1) "cko") in reads (ftime ~from:(later (Lin.addk ch 1) (Lin.addk e p)) "ck") (j + 1)) in
+            (s, reads e0 1))
+          else (
+          if (not keep) || rep then unsup "a repeating or unread word on %s's clock (Clock_in)" pt.pin.p_name;
           let e1 =
             match prev with
             | Some { pop; seg = false; keep = true; tx = false; _ } ->
@@ -676,7 +704,7 @@ let write_item ?(wd = S.zero 16) px pt ~(w : Lin.t) ~f ~(len : S.t) =
             | _ -> ftime ~from:(Lin.addk s 1) "ck"
           in
           let rec reads e j = if j = cells then e else reads (ftime ~from:(Lin.addk e p) "ck") (j + 1) in
-          (s, reads e1 1))
+          (s, reads e1 1)))
         else if keep && not tx then repetition px pt ~from:s ~cells
         else
           (* a driven word, or one that neither drives nor reads (clocks
