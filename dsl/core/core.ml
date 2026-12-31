@@ -278,16 +278,20 @@ module Window = struct
 
   (* where an [Abort (`Port p)] that cuts a running item takes effect on
      the pin: the reference at now; the target's STOP when its PABORT is
-     written, at the earliest an op right behind the blocking one: its
-     port pipe (Pkg.port_pipe) plus the cycle it issues after, so the
-     window's slack is port_pipe + 1. The e2e comparator takes it as the
-     edge tolerance of a pin a core process aborts (e2e/rules/e2e_rules.ml;
-     m1t: IN -> PABORT is 3 cycles), the validator as the obligation. NOT
-     yet held by the schedule check: the boards' code between an event and
-     its PABORT is longer (spi_target 75 cycles at 1 slot, i2c_node 23 at 4,
-     i2s 17 at 8, dmx512 139 at 1) and their pins pass on the line's own
-     tolerance (bit / 8); holding it there refuses them (open: the owner) *)
-  let abort_slack = Chip_pkg.Pkg.port_pipe + 1
+     written, at the earliest the op right behind the WAIT that ended at
+     now: the WAIT's wake (a control op holds the thread's next issue:
+     Issue_rule's separation after it, 3) plus the PABORT's port pipe
+     (Pkg.port_pipe, 4). So the window's slack is 7: it is met by a
+     PABORT right after its WAIT at 8 slots (a WAIT ended by a deadline:
+     its X sees T x_stage after its issue, so 2 to spare), and a board
+     holds it by its library putting the Abort first after the event
+     (Lib: Abort before any other work). The schedule check holds every
+     Abort that cuts an item driving the pin to it (compile/core/
+     core_time.ml [abort_cut]), the validator as the obligation, and the
+     e2e comparator takes it as the edge tolerance of a pin a core
+     process aborts (e2e/rules/e2e_rules.ml) *)
+  let wake = Chip_pkg.Issue_rule.(Int.separation { Track.plain with control = true } Track.plain)
+  let abort_slack = wake + Chip_pkg.Pkg.port_pipe
   let abort ~now = (now, now + abort_slack)
 
   (* an exact deadline [At_t r] armed at [now]: T is reached in the

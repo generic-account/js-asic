@@ -143,13 +143,16 @@ endef
 # core instance of every ported board compiled with its certificate
 # (corec -cert) and validated against the core semantics, functional +
 # timing, unbounded. CERTIFY_BOARDS: some boards only (default: all).
+# cc runs per image under CERTIFY_TIMEOUT seconds (default 1800), each
+# result printed as it lands (verif/cert/certify.sh; also in cc.txt).
 CERTIFY_DIR := _build/certify
+CERTIFY_TIMEOUT ?= 1800
 .PHONY: certify
 certify:
 	dune build compile/core/bin/corec.exe verif/cert/cc.exe
 	rm -rf $(CERTIFY_DIR) && mkdir -p $(CERTIFY_DIR)
 	_build/default/compile/core/bin/corec.exe -cert $(CERTIFY_DIR) $(CERTIFY_BOARDS) > $(CERTIFY_DIR)/corec.txt
-	_build/default/verif/cert/cc.exe $(CERTIFY_DIR)/*.ccert
+	bash verif/cert/certify.sh _build/default/verif/cert/cc.exe $(CERTIFY_DIR) $(CERTIFY_TIMEOUT)
 
 .PHONY: prove prove-hand
 prove:

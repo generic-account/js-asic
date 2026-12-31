@@ -1057,7 +1057,9 @@ let rec drain px =
           (* the STOP takes effect on the pin when written: within
              Window.abort of the core's now, if an item runs past it *)
           let _, hi = Core.Window.abort ~now:0 in
-          let runs = match pt.last with Some { fin = Some f; _ } -> tlt (Lin.addk c hi) f | Some { fin = None; _ } -> S.tru | None -> S.fls in
+          (* an item that drives the pin (tx, a segment); a read's STOP is
+             not seen: its results and flags are dropped on both sides *)
+          let runs = match pt.last with Some { fin = Some f; tx; seg; _ } when tx || seg -> tlt (Lin.addk c hi) f | Some { fin = None; tx; seg; _ } when tx || seg -> S.tru | _ -> S.fls in
           oblige (sp "abort %s: the STOP within %d cycles of now (Window.abort)" pt.pin.p_name hi) (S.implies runs (tle w (Lin.addk c hi)));
           (* the port drops its items and its result (both sides) *)
           pt.last <- None;

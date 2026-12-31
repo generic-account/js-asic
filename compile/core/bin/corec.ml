@@ -1,5 +1,6 @@
 (* corec [-cert DIR] [BOARD ...]: each core board (Registry.boards: every
-   registered program alone, and the boards of several) compiled by the
+   registered program alone, and the boards of several; the held-out
+   protocols' with HELDOUT=1, or named) compiled by the
    core compiler: per instance its statements, words and slots; the
    image's fit. -cert: each instance's certificate (Core_cert) in DIR,
    named by the program's registry name (verif/cert/cc.ml finds the
@@ -36,4 +37,4 @@ let () =
         let built = Barrel_image.build ~bank ~board:name (List.map (fun (m, (c : CB.compiled)) -> (m, c.inst)) l) ~copies:[] in
         Printf.printf "%-24s image: %s\n%!" name
           (if built.problems = [] then Printf.sprintf "ok, %d words, %d slots" built.words built.slots_used else String.concat "; " built.problems)))
-    Reg.boards
+    (if only = [] then Reg.boards else Reg.boards_all)

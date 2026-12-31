@@ -75,7 +75,11 @@ let tx () =
       [ { tr_name = "send_audio";
           blocks =
             [ { name = "init"; body = [ Config (sd, slot_coder ~idle:Low sck); Set (last, R slots -: K 1) ] @ arm };
-              { name = "Sync"; body = [ If (R tdm, wait_edge ws_rise, wait_edge ws_fall); Set (slot, K 0); Put (sd, word ~drive:true (K 0) (K 1), None) ] @ sample @ [ put_hi ] };
+              (* the frame's start edge, then the port aborted first (a word
+                 left running by a lost frame stops there: Window.abort, the
+                 Abort right after its WAIT) *)
+              { name = "Sync";
+                body = [ If (R tdm, wait_edge ws_rise @ [ Abort (`Port sd) ], wait_edge ws_fall @ [ Abort (`Port sd) ]); Set (slot, K 0); Put (sd, word ~drive:true (K 0) (K 1), None) ] @ sample @ [ put_hi ] };
               (* the slot's low word; the next slot's sample and top word
                  queued as it starts; WS checked as that starts (it changed
                  a bit before) *)
@@ -83,8 +87,11 @@ let tx () =
                 body =
                   [ put_lo ] @ sample
                   @ [ put_hi; Wait ([ (Taken sd, None) ], None); Set (wrap, R slot ==: R last);
-                      (* out of place: I2S (WS xor wrap) = 0, TDM = 1 *)
-                      If (Op (Eq, Op (Xor, Pin ws, R wrap), R tdm), [ Abort (`Port sd); Push (lost, R slot); Goto "Sync" ], []);
+                      (* out of place: I2S (WS xor wrap) = 0, TDM = 1; the word
+                         running goes on to the next frame edge (Sync aborts it
+                         there: an Abort here, after the test, would land past
+                         Window.abort) *)
+                      If (Op (Eq, Op (Xor, Pin ws, R wrap), R tdm), [ Push (lost, R slot); Goto "Sync" ], []);
                       Set (slot, next_of slot wrap); Goto "Slot" ] };
               { name = "Lost"; body = [ Abort (`Port sd) ] @ arm @ [ Push (lost, K 15); Goto "Sync" ] } ] } ])
 

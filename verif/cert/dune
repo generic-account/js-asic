@@ -5,3 +5,9 @@
  (modules cc)
  (flags (:standard -w -26-27-32-33-35-37-38-39-69))
  (libraries jscore jscore_boards js_asic jscompile jsverif chip_pkg linecoder unix))
+
+; certify.sh (make certify's per-image cc with a timeout): its regression
+(rule
+ (alias runtest)
+ (deps certify.sh test_certify.sh)
+ (action (run bash test_certify.sh)))

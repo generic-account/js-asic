@@ -220,4 +220,5 @@ let run key =
     print_endline line;
     Option.iter (fun f -> Out_channel.with_open_gen [ Open_append; Open_creat ] 0o644 f (fun oc -> output_string oc (line ^ "\n"))) (Sys.getenv_opt "E2E_OUT")
 
-let keys () = List.map (fun (e : Reg.entry) -> e.key) Reg.all
+(* the grid's programs: Registry.listed (the held-out protocols' with HELDOUT=1) *)
+let keys () = List.map (fun (e : Reg.entry) -> e.key) Reg.listed
