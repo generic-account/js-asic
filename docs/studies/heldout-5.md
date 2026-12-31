@@ -64,14 +64,14 @@ and W9's Colab run, section "RTL e2e"); "-" not run.
 | set | protocol | cat. | core (main process) | R5 image | Core_interp | RTL (R5, core ref) | old |
 |---|---|---|---|---|---|---|---|
 | 1 | ARINC 429 | as-is | tx 53 w 1c, rx 54 w 1c | fits | pass | PASS | workaround; 223/80 w; 1 |
-| 1 | DCC | as-is | station 71 w 1c, decoder 57 w 2c | fits | pass | see e2e | yes (copy); 80/42; 1 |
+| 1 | DCC | as-is | station 71 w 1c, decoder 57 w 2c | fits | pass | pending (Colab) | yes (copy); 80/42; 1 |
 | 1 | FlexRay | as-is | tx 107 w 2c, rx 103 w 4c | fits | pass | PASS | workaround (FES not compliant); 82/122; 2 |
 | 1 | Joybus | as-is | console 60 w 1c, pad 86 w 2c | fits | pass | PASS | workaround; 75/169; 1 |
 | 1 | MIL-STD-1553 | core | RT 446 w 4c, BC 117 2c, BM 29 1c | fits | pass | FAIL (RT misses a sync: a read At a Stamp after a Wait) | workaround; 205/40/20; 1 |
-| 1 | PS/2 keyboard + host | as-is | dev 128 w 1c, host 81 w 1c | fits | pass | see e2e | workaround; 68/63; 1 |
+| 1 | PS/2 keyboard + host | as-is | dev 128 w 1c, host 81 w 1c | fits | pass | pending (Colab) | workaround; 68/63; 1 |
 | 1 | QSPI DTR | HW (lanes TX) | 257 w U (1 cycle late at 8) | fits | pass | PASS | no as one controller (3 engines) |
 | 1 | S/PDIF | lib (odd_bits) | tx 77 w 1c, rx 125 w 2c | fits | pass | FAIL (ui0 at cycle 0: a looped input's level) | workaround; FAIL barrel |
-| 1 | S.BUS | as-is | tx 106 w 1c, rx 121 w 2c | fits | pass | see e2e | workaround (copy); 52/106; 1 |
+| 1 | S.BUS | as-is | tx 106 w 1c, rx 121 w 2c | fits | pass | pending (Colab) | workaround (copy); 52/106; 1 |
 | 1 | UPDI | as-is | programmer 636 w 2c, target 343 w 1c | fits (1000 w) | pass | (GCE: cap 4M) | workaround; 623/543; 1 |
 | 1 | SMBus + PEC, ARP | as-is | ctl 371 w U (state budget), dev 122 1c, arp 256 1c | per chip fits; all four 1057 w: no | pass | (GCE: cap 2.6M) | workaround; 443/196/415; 1 |
 | 1 | SpaceWire | HW (DS receive) | tx 144 w 4c, rx 148 w 1c (vacuous) | fits (BIT=13) | pass | FAIL (software RX too slow) | workaround; 329/126; 1 |
@@ -80,55 +80,67 @@ and W9's Colab run, section "RTL e2e"); "-" not run.
 | 2 | PROFIBUS DP | HW (slot entries) | slave 804 w 8c, master 167 w 4c | slave fits; with master 12 > 8 | pass | (GCE) | workaround; 2062/955; 2 |
 | 2 | KNX TP1 | HW (channels, SRAM for 2) | 609 w U | one fits; two: 10 ch, 1220 w | pass | (GCE) | workaround; 2482/797; 1 |
 | 2 | SDI-12 | as-is | rec 270 w 4c, sensor 412 w 4c | fits | pass | (GCE) | workaround; 506/222, 327/157 |
-| 2 | IO-Link COM3 | HW (slot entries, loop) | master 593 w U, device 380 U | master fits; loop 16 > 8 | pass | see e2e | workaround; 1589/619 |
+| 2 | IO-Link COM3 | HW (slot entries, loop) | master 593 w U, device 380 U | master fits; loop 16 > 8 | pass | pending (Colab) | workaround; 1589/619 |
 | 2 | RC-5 + 36 kHz | as-is | tx 104 w 1c, rx 126 w 1c | fits | pass | (GCE: 17M) | workaround; 67/51; RX not on the port |
-| 2 | PDM mic | HW (stereo: slot entries) | raw 10 w 1c, mono 70 w 4c | mono fits; stereo 8 > 7 | pass | see e2e | workaround; 40; stereo impossible |
+| 2 | PDM mic | HW (stereo: slot entries) | raw 10 w 1c, mono 70 w 4c | mono fits; stereo 8 > 7 | pass | pending (Colab) | workaround; 40; stereo impossible |
 | 2 | Quadrature + index | as-is | v1 123 w 1c, lean 77 1c, fast 370 U | fits | pass (1 MHz edges) | (GCE: 1.8M) | yes; 19-166; 0.43-0.88 MHz |
-| 2 | Commodore IEC | core (one driver a pin) | ctl 257 w 1c, dev 208 1c | fits (3 chips) | pass | see e2e | yes; 197; 1+1 |
+| 2 | Commodore IEC | core (one driver a pin) | ctl 257 w 1c, dev 208 1c | fits (3 chips) | pass | pending (Colab) | yes; 197; 1+1 |
 | 2 | HD44780 4-bit | HW (lanes TX) | 461 w U | fits | pass | (GCE: 2M) | yes; 161; 1 |
-| 2 | cJTAG OScan1 | HW (per-bit OE, uo read) | 576 w U | fits | pass | see e2e | workaround; 496; 2 |
-| 2 | Microwire 93C46 | as-is | 131 w 2c | fits | pass | see e2e | yes; 53; 2 (SK pauses) |
-| 2 | MIPI RFFE | HW (pin input delay) | 102 w 8c | fits | pass at 10 MHz (fails at 2+2, 2+3) | see e2e | workaround; 76; 15 MHz |
+| 2 | cJTAG OScan1 | HW (per-bit OE, uo read) | 576 w U | fits | pass | pending (Colab) | workaround; 496; 2 |
+| 2 | Microwire 93C46 | as-is | 131 w 2c | fits | pass | pending (Colab) | yes; 53; 2 (SK pauses) |
+| 2 | MIPI RFFE | HW (pin input delay) | 102 w 8c | fits | pass at 10 MHz (fails at 2+2, 2+3) | pending (Colab) | workaround; 76; 15 MHz |
 | 2 | DHT22 | core (run-time interval across idle) | host 126 w 1c, sensor 77 1c | fits | 1 failure | (GCE: 2.1M) | workaround; 71; 1+1 |
-| 2 | MDB | as-is | vmc 213 w U, periph 210 U | fits | pass | see e2e | workaround; 162/204 |
+| 2 | MDB | as-is | vmc 213 w U, periph 210 U | fits | pass | pending (Colab) | workaround; 162/204 |
 | 2 | PT2262 / EV1527 | as-is | enc 102-212 w 1c, decoders U | fits | pass | (GCE: 50M) | workaround; 306 decoder |
 | 3 | USB PD BMC | core (no hunt on 2-cell codes) | 349 w U (an overrun on a hunt-deadline path) | fits | pass (partner ±9 %) | (GCE: 2M) | workaround; refused; FAIL |
 | 3 | PSI5 | lib (wait_by, at_by) | sensors 56 w 1c, ECU 100 w 2c | fits | pass | PASS | workaround; 63/82; PASS |
 | 3 | DMX512 + RDM | as-is | 692 w U (state budget) | fits; pair: 10 ch > 6 | pass | (GCE: 2.5M) | workaround; 957; FAIL |
-| 3 | MIDI running status | as-is | tx 57 w 2c, rx 121 w 2c | fits | pass | see e2e | as-is; 40/75; FAIL loopback |
-| 3 | APA102 | as-is | 59 w 1c | fits | pass | see e2e | as-is; 42; SKIP (>8) |
-| 3 | TM1637 | as-is | 334 w 2c | fits | pass | see e2e | as-is; 146; FAIL |
+| 3 | MIDI running status | as-is | tx 57 w 2c, rx 121 w 2c | fits | pass | pending (Colab) | as-is; 40/75; FAIL loopback |
+| 3 | APA102 | as-is | 59 w 1c | fits | pass | pending (Colab) | as-is; 42; SKIP (>8) |
+| 3 | TM1637 | as-is | 334 w 2c | fits | pass | pending (Colab) | as-is; 146; FAIL |
 | 3 | SNES | as-is | 36 + 19 w 1c | fits | pass | (GCE: 3.6M) | as-is; 22/19; FAIL |
 | 3 | Oregon v2.1 | core (no hunt on 2-cell codes) | tx 108 w 1c, rx 82 1c | fits | pass | (GCE: 45M) | workaround; 83/147; inconclusive |
-| 3 | 1-Wire overdrive | as-is | 275 w 1c | fits | pass | see e2e | workaround; 166; FAIL |
+| 3 | 1-Wire overdrive | as-is | 275 w 1c | fits | pass | pending (Colab) | workaround; 166; FAIL |
 | 3 | S.BUS2 | as-is | 178 w 4c | fits | pass | (GCE: 3.5M) | workaround; 231; FAIL |
-| 3 | CRSF | as-is | 99 w 1c | fits | pass | see e2e | workaround; 83 (2 pins); FAIL |
+| 3 | CRSF | as-is | 99 w 1c | fits | pass | pending (Colab) | workaround; 83 (2 pins); FAIL |
 | 3 | Tamagawa T | as-is | 359 w 4c | fits | pass | PASS | workaround; 214; FAIL |
-| 3 | EnDat 2.2 | core (cycle-0 levels) | 324 w 8c at 2 MHz | fits | 4 failures (reset artefact) | see e2e | workaround, no delay comp.; 160; SKIP |
+| 3 | EnDat 2.2 | core (cycle-0 levels) | 324 w 8c at 2 MHz | fits | 4 failures (reset artefact) | pending (Colab) | workaround, no delay comp.; 160; SKIP |
 | 3 | STM8 SWIM | as-is | 858 w 8c | fits | pass (both speeds) | (GCE: 4M) | workaround; refused (>8) |
-| 3 | UART RTS/CTS | core (CTS latency, FIFO level) | tx 14 w 1c, rx 44 1c | fits | 2 failures | see e2e | workaround; 10/44; FAIL |
+| 3 | UART RTS/CTS | core (CTS latency, FIFO level) | tx 14 w 1c, rx 44 1c | fits | 2 failures | pending (Colab) | workaround; 10/44; FAIL |
 | 3 | I2S TDM-8 | as-is | masked 123 + 166 w 1c; fast 18 + 19 | fits | pass | fast PASS; masked FAIL (uio0 stops at 12623, 0 faults) | refused / FAIL |
 | 4 | SIRC + 40 kHz | lib (seg_bits) | tx 158 w 1c, rx 92 1c | fits | pass | (GCE: 10.3M) | workaround; 108/100 |
 | 4 | HART / Bell 202 | lib (soft_char) | tx 90, demod 13, rx 35 w, all 1c | fits | pass | (GCE: 4.7M) | workaround; FAIL |
 | 4 | ISO 7816-3 | as-is | reader 451 w U (52 cycles late) | 9 entries > 8 | pass | (GCE: 3.5M) | workaround; 380; PASS |
-| 4 | DP AUX | as-is | 99 w U (At from an Edges result) | fits | pass | see e2e | workaround; 271; FAIL |
-| 4 | LTC | lib (Lib_async clock) | reader 373 w 1c, gen 25 1c | fits | pass (short) | see e2e | workaround; 197/232; FAIL |
-| 4 | POCSAG | HW (run-time phase > 4095) | tx 119 w U, rx 255 U | each fits; loop 16 > 8 | pass | see e2e | workaround; tx PASS, rx refused |
-| 4 | LocoNet | lib (soft_char) | rx 76 w, tx 191 U (state budget) | 16 entries > 8 | pass | see e2e | workaround; 183/94; FAIL |
-| 4 | BACnet MS/TP | lib (32-bit times) | 963 w U | fits | pass | see e2e | workaround; 724; FAIL |
-| 4 | IrDA SIR | lib (seg_bits) | tx 28, rx 16 w 1c | fits | pass | see e2e | TX workaround; RX PASS, TX FAIL |
-| 4 | PECI | as-is | 239 w U (an At_t 108 late) | fits | pass | see e2e | refused at every bit time |
+| 4 | DP AUX | as-is | 99 w U (At from an Edges result) | fits | pass | pending (Colab) | workaround; 271; FAIL |
+| 4 | LTC | lib (Lib_async clock) | reader 373 w 1c, gen 25 1c | fits | pass (short) | pending (Colab) | workaround; 197/232; FAIL |
+| 4 | POCSAG | HW (run-time phase > 4095) | tx 119 w U, rx 255 U | each fits; loop 16 > 8 | pass | pending (Colab) | workaround; tx PASS, rx refused |
+| 4 | LocoNet | lib (soft_char) | rx 76 w, tx 191 U (state budget) | 16 entries > 8 | pass | pending (Colab) | workaround; 183/94; FAIL |
+| 4 | BACnet MS/TP | lib (32-bit times) | 963 w U | fits | pass | pending (Colab) | workaround; 724; FAIL |
+| 4 | IrDA SIR | lib (seg_bits) | tx 28, rx 16 w 1c | fits | pass | pending (Colab) | TX workaround; RX PASS, TX FAIL |
+| 4 | PECI | as-is | 239 w U (an At_t 108 late) | fits | pass | pending (Colab) | refused at every bit time |
 | 4 | CPPM + 8 servos | core (no shared state: K1), HW (6 ports) | decoder 144 w U; generator: none | refused | old only (SKIP) | - (no core reference) | dec as-is; FAIL |
 | 4 | HX711 | as-is | 58 w 1c | fits | pass | case 1 PASS, case 2 FAIL (stop during a Wait) | as-is; 51; same |
-| 4 | PlayStation pad | as-is | 80 w 1c | fits | pass | see e2e | workaround (/SEL); FAIL |
-| 4 | AS-Interface | as-is | 142 w 4c | fits | pass | see e2e | interp only; SKIP |
-| 4 | X10 | lib (seg_bits) | 348 w U (At from an Edges result) | fits | pass (short) | see e2e | refused; wa FAIL |
-| 4 | TI HDQ (direct) | lib (seg_bits, sent) | 450 w 4c | fits | pass | see e2e | refused; wa PASS |
+| 4 | PlayStation pad | as-is | 80 w 1c | fits | pass | pending (Colab) | workaround (/SEL); FAIL |
+| 4 | AS-Interface | as-is | 142 w 4c | fits | pass | pending (Colab) | interp only; SKIP |
+| 4 | X10 | lib (seg_bits) | 348 w U (At from an Edges result) | fits | pass (short) | pending (Colab) | refused; wa FAIL |
+| 4 | TI HDQ (direct) | lib (seg_bits, sent) | 450 w 4c | fits | pass | pending (Colab) | refused; wa PASS |
 
 ## RTL e2e
 
 One run per board at R5 with the core reference (E2E_CORE=1, E2E_REF
-unset), no old-reference cells. RESULTS_PLACEHOLDER
+unset), no old-reference cells. Done so far: the set agents' local runs
+(PASS: ARINC 429, FlexRay, Joybus, QSPI DTR, PSI5, Tamagawa, I2S TDM fast,
+HX711 case 1; FAIL: MIL-STD-1553, S/PDIF, SpaceWire, I2S TDM masked, HX711
+case 2, I3C against an open-loop reference, Microwire on a harness race).
+**Pending**: Colab run f3cd82f0a310467d9f19254c0b38b377 (queued behind
+other projects' runs at hand-back): `dune build @runtest`, then
+`ONLY=e2e probe/run_all.sh` over the 41 list lines with caps <= 1.3M
+cycles ("pending (Colab)" in the table); collect with `burst collect`,
+results in summary.txt. Not queued (caps 1.3M-60M, a GCE run in
+January's budget): UPDI, SMBus, KNX, SDI-12, RC-5, quadrature,
+HD44780, DHT22, PT2262, USB PD, RDM, SNES, Oregon, S.BUS2, SWIM, SIRC,
+HART, ISO 7816 (the "(GCE: cap)" cells). CPPM has no core reference: no
+e2e cell.
 
 ## Gaps by layer, ranked by protocols affected
 
