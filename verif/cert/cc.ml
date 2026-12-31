@@ -276,7 +276,47 @@ let check q =
   if trace > 2 && dt > 3. then Printf.eprintf "  SLOW %s\n%!" (let x = S.show q in String.sub x 0 (min 3000 (String.length x)));
   r
 
-let feasible c = match check (S.ands (c :: p.pc)) with S.Solver.Unsat -> false | _ -> true
+(* the path condition's part a query depends on (its cone: the
+   conditions that share a variable with it, transitively). The path's
+   other conditions are about other variables; when the path is feasible
+   they hold apart, so the answer is the same; when not (an infeasible
+   path), a sliced query may say sat where the whole says unsat: a path
+   followed that has no run, an obligation's failure then checked on the
+   whole condition before it refutes (run_once). Never a proof the whole
+   would not give. CC_SLICE=0: the whole *)
+let vmemo : (int, string list) Hashtbl.t = Hashtbl.create 4096
+let rec vars_of (t : S.t) =
+  match Hashtbl.find_opt vmemo t.id with
+  | Some v -> v
+  | None ->
+      let v = match t.node with S.Var x -> [ x ] | S.Const _ -> [] | _ -> List.sort_uniq compare (List.concat_map vars_of (S.children t)) in
+      Hashtbl.replace vmemo t.id v;
+      v
+
+let slicing = Sys.getenv_opt "CC_SLICE" <> Some "0"
+
+let slice c pc =
+  if not slicing then pc
+  else
+    let want = Hashtbl.create 16 in
+    List.iter (fun x -> Hashtbl.replace want x ()) (vars_of c);
+    let keep = ref [] and rest = ref pc and changed = ref true in
+    while !changed do
+      changed := false;
+      rest :=
+        List.filter
+          (fun t ->
+            let vs = vars_of t in
+            if vs = [] || List.exists (Hashtbl.mem want) vs then (
+              keep := t :: !keep;
+              List.iter (fun x -> if not (Hashtbl.mem want x) then (Hashtbl.replace want x (); changed := true)) vs;
+              false)
+            else true)
+          !rest
+    done;
+    !keep
+
+let feasible c = match check (S.ands (c :: slice c p.pc)) with S.Solver.Unsat -> false | _ -> true
 
 let choose c =
   match S.to_bool c with
@@ -2588,6 +2628,9 @@ let run_once (mk : unit -> prod * T.thread) =
       if pending px then mismatch "the core ends with commands the ISA has not made";
       Ended
     with
+    (* a path the sliced queries followed that has no run (its whole
+       condition unsat): no finding *)
+    | (Mismatch _ | Unsup _ | CI.Unsupported _ | Refute _) when slicing && check (S.ands p.pc) = S.Solver.Unsat -> Ended
     | At_cut m -> Cut_at m
     | Stuck | Outside -> Ended
     | (Unsup _ | CI.Unsupported _) as x -> Unsup_at x
@@ -2597,7 +2640,10 @@ let run_once (mk : unit -> prod * T.thread) =
   List.iter
     (fun (name, c) ->
       if (not (skipped name)) && feasible (S.bnot c) then (
-        let m = match S.Solver.check (Lazy.force solver) (S.ands (S.bnot c :: p.pc)) with S.Solver.Sat m -> m | _ -> [] in
+        match S.Solver.check (Lazy.force solver) (S.ands (S.bnot c :: p.pc)) with
+        | S.Solver.Unsat -> () (* the sliced query's sat: the path has no run *)
+        | r ->
+        let m = match r with S.Solver.Sat m -> m | _ -> [] in
         let vals = String.concat " " (List.filter_map (fun (x, v) -> if String.length x < 40 then Some (sp "%s=%d" x (int_of_string ("0b" ^ v) |> fun k -> if String.length v = 32 then to_signed 32 k else k)) else None) m) in
         raise (Refute (sp "%s\n  where %s" name vals))))
     p.obl;
