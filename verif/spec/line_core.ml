@@ -114,7 +114,7 @@ let rx_bridge ~p ~tol_ppm ~jitter ~sample () =
   (problem tx.cs goal show, h)
 
 (* the sample point: the one at which the bridge holds at [tol_ppm]
-   (searched from p/2-2); at a tolerance past the positional sampler's
+   (searched from p/2 outwards, to +/-4); at a tolerance past the positional sampler's
    limit an edge can fall between any two sample points, so at most one
    holds, and its neighbours are the teeth *)
 let find_sample ~p ~tol_ppm ~jitter =
@@ -125,7 +125,7 @@ let find_sample ~p ~tol_ppm ~jitter =
     S.Solver.close sv;
     r = S.Solver.Unsat
   in
-  List.find_opt ok (List.init 9 (fun i -> (p / 2) - 2 + i))
+  List.find_opt ok (List.concat_map (fun d -> if d = 0 then [ p / 2 ] else [ (p / 2) - d; (p / 2) + d ]) (List.init 5 Fun.id))
 
 (* ---- tx: Port_spec's pin = the ideal waveform from T ---- *)
 let tx_problem ~p ~t0 () =
@@ -151,16 +151,17 @@ let subject = "core uart (Port_spec)"
 
 let all () : (string * (unit -> Jsverif.Report.t list)) list =
   let tol_ppm = 20_000 and jitter = 1 in
-  (* the bridge's tolerance: past the sampler's limit (2.8% at p=16,
-     line_uart.ml), so the lemmas below (within it) are lemmas of the port *)
-  let btol = 40_000 in
+  (* the bridge's tolerance: past the sampler's limit (2.8% at p=16, 4.1%
+     at p=64, line_uart.ml), so the lemmas below (within it) are lemmas of
+     the port *)
+  let btol p = if p >= 64 then 60_000 else 40_000 in
   let bridge p () =
-    match find_sample ~p ~tol_ppm:btol ~jitter with
-    | None -> [ report ~subject ~claim:"rx: Port_spec = the positional sampler at some s" ~bound:(pf "p=%d" p) (Jsverif.Report.Refuted "no sample point in p/2-2 .. p/2+6") 0. ]
+    match find_sample ~p ~tol_ppm:(btol p) ~jitter with
+    | None -> [ report ~subject ~claim:"rx: Port_spec = the positional sampler at some s" ~bound:(pf "p=%d" p) (Jsverif.Report.Refuted "no sample point in p/2-4 .. p/2+4") 0. ]
     | Some s ->
-        let b = pf "p=%d tol=+/-%s jit=%d, 1 char" p (pct btol) jitter in
-        let r = prove ~subject ~claim:(pf "rx: Port_spec's result = the positional reads at s=%d" s) ~bound:b (fun () -> fst (rx_bridge ~p ~tol_ppm:btol ~jitter ~sample:s ())) in
-        let t k = teeth ~subject ~claim:(pf "teeth: not at s=%d" k) ~bound:b (fun () -> fst (rx_bridge ~p ~tol_ppm:btol ~jitter ~sample:k ())) in
+        let b = pf "p=%d tol=+/-%s jit=%d, 1 char" p (pct (btol p)) jitter in
+        let r = prove ~subject ~claim:(pf "rx: Port_spec's result = the positional reads at s=%d" s) ~bound:b (fun () -> fst (rx_bridge ~p ~tol_ppm:(btol p) ~jitter ~sample:s ())) in
+        let t k = teeth ~subject ~claim:(pf "teeth: not at s=%d" k) ~bound:b (fun () -> fst (rx_bridge ~p ~tol_ppm:(btol p) ~jitter ~sample:k ())) in
         (* the positional lemmas at the port's sample point *)
         r :: t (s - 1) :: t (s + 1) :: Line_uart.rx ~subject ~sample:s ~p ~tol_ppm ~jitter ~mode:Step () :: Line_uart.rx_limit ~subject ~sample:s ~p ~jitter ~mode:Step ()
   in
@@ -170,4 +171,4 @@ let all () : (string * (unit -> Jsverif.Report.t list)) list =
     [ prove ~subject ~claim:(pf "tx: Port_spec's pin = 8E1, every bit %d cycles from T=%d, 2 chars back to back" p t0) ~bound:(pf "p=%d, bytes symbolic" p) (tx_problem ~p ~t0);
       teeth ~subject ~claim:(pf "teeth: not from T=%d" (t0 + 1)) ~bound:(pf "p=%d" p) (tx_problem ~p ~t0:(t0 + 1)) ]
   in
-  [ ("rx16", bridge 16); ("tx16", tx 16) ]
+  [ ("rx16", bridge 16); ("tx16", tx 16); ("rx64", bridge 64); ("tx64", tx 64) ]

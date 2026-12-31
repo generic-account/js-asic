@@ -93,7 +93,7 @@ Status: **covered** (the core check exists and passes), **ported**
 | layer | old guarantee (per protocol) | core counterpart | status |
 |---|---|---|---|
 | 1 | RTL refines ISA, every class, packages default/B/C (formal-isa) | the same (ISA, RTL unchanged) | covered; PKG=R5 run: to do (GCE, ~1.5 h task time) |
-| 2 | TV: 31 PROVED of 48 instances (uart tx/rx, spi_ctrl, spi_target, i2c_node, ... survey) | cc (timed, unbounded) | covered: uart tx/rx, uart_proxy rx, qspi flash_reader, mdio (PROVED, C and R5). To port (W6c, cc): dmx512 rx, i2s tx (Window.abort, owner), biss (REFUTED); dmx512 tx (SFLG), i2s rx (Clock_in), i2c_node (arb), usb_ls (coded), sent (LDX), swd (CALL) UNSUPPORTED; wiegand timeout; spi_pair not compiled (Core.Wiring) |
+| 2 | TV: 31 PROVED of 48 instances (uart tx/rx, spi_ctrl, spi_target, i2c_node, ... survey) | cc (timed, unbounded) | covered: uart tx/rx, uart_proxy rx, qspi flash_reader, mdio (PROVED, C and R5). To port (W6c, cc): dmx512 rx, i2s tx (Window.abort, owner), biss (REFUTED); dmx512 tx (SFLG), i2s rx (Clock_in), i2c_node (arb), usb_ls (coded), sent (LDX), swd (CALL) UNSUPPORTED; wiegand timeout; spi_pair.spi_target UNSUPPORTED (a clocked read's timing; it compiles on the core now) |
 | timing | barrel_check + xcheck: every slot in its deadline | core_time's schedule check + cc's Window obligations | covered where cc PROVED |
 | 3a | uart/transmitter | Core_frames uart_tx (Uart.transmitter) | ported: PROVED, teeth killed |
 | 3a | uart/receiver | uart_rx (Uart.receiver) | ported: PROVED, teeth killed |
@@ -110,10 +110,10 @@ Status: **covered** (the core check exists and passes), **ported**
 | 3a | advisory: uart false start (refuted) | the core receiver (start_on fall, no mid-bit check) | n/a: same finding, a program feature question, not a guarantee |
 | 3b | uart/rx, rxlim (+teeth) at p=16, the DSL's read point | core/rx16: Port_spec's result = the positional reads at the port's sample point, found by search: s=8 (bridge at +/-4%, past the limit, so one s holds), teeth s=7 and s=9 refuted; then Line_uart.rx and rx_limit at s=8: +/-2.8%, teeth at 2.9% (the old figures) | ported: PROVED, 180 s |
 | 3b | uart/tx, txlim, txbmc (ideal waveform premise) | core/tx16: Port_spec's pin = ideal 8E1 from T = Window.start_lat, 2 chars back to back, teeth at T+1; Line_uart.tx / tx_limit apply as stated (their premise) | ported: PROVED, 0.2 s |
-| 3b | uart/rx64, rxlim64, tx64 (p=64) | the bridges at p=64 | to port: the same code at p=64 (a larger unrolled problem, not run) |
-| 3b | uart/rxbmc, cyc | DSL-independent (two samplers of Line_kit agree) | covered (no DSL in them) |
+| 3b | uart/rx64, rxlim64, tx64 (p=64) | core/rx64 (bridge at +/-6%: s=32 = p/2, teeth s=31, s=33; rx and rx_limit at s=32: +/-4.1%, teeth 4.2%) and core/tx64 (T=3, teeth T=4) | ported: PROVED (rx64 ~17 min: the bridge 468 s, run twice with the search) |
+| 3b | uart/rxbmc, cyc | positional / per-cycle samplers at s = p/2: the core's sample point (core/rx16) | covered (no DSL in them) |
 | 3b | uart/g1..g6 (glitches, maj3/maj5 pad filters), cyc, at the DSL's read point p/2 = 8 | the core's sample point is the same s=8 (core/rx16), so these positional lemmas hold for the core's port as they stand | covered (by core/rx16's bridge) |
-| chip | e2e_hw scenarios on the old jsc image: uart_tx_p16_n2, uart_rx x5, spi_target x3 (BOUNDED / PASS), each with its mutant (one expected bit flipped: FAIL) | the same scenarios on the corec image (gen.ml `image`: Core_barrel, chip package R5; E2E_HW_OLD=1 for the old) | ported: uart scenarios (results below); spi_target: n/a until spi_pair compiles on the core (Core.Wiring: two instances on one pin, a board change) |
+| chip | e2e_hw scenarios on the old jsc image: uart_tx_p16_n2, uart_rx x5, spi_target x3 (BOUNDED / PASS), each with its mutant (one expected bit flipped: FAIL) | the same scenarios on the corec image (gen.ml `image`: Core_barrel, chip package R5; E2E_HW_OLD=1 for the old) | ported: all 9 scenarios build at R5 on the core image; random-sim smoke holds, every uart mutant fails in simulation (spi's only under bmc3, as before); bmc3 results below |
 | gates | eqy per block and top | unchanged | covered |
 
 Mutants (teeth). 3a: each core subject also runs with its monitor's
@@ -157,9 +157,6 @@ cc's own mutants: docs/studies/certify.md section 4 (16/16).
   decision): until then layer 2 on the core covers 5 instances, TV 31.
 - 3a: spi_ctrl, i2c controller, CAN x5, onewire x2, dmx512 rx (the
   "to port" rows).
-- 3b: the p=64 bridges (rx64, rxlim64, tx64).
-- Chip miter: spi_target scenarios need spi_pair on the core (a board
-  change: W10a).
 - formal-isa at PKG=R5.
 
 ## What each layer proves
