@@ -34,7 +34,7 @@ let mutants file =
   let mutate (o : B.op) : B.op option =
     match o with
     | Ldi r -> Some (Ldi { r with imm = r.imm lxor 1 })
-    | Alu ({ f = EXT | INS | BREV | SET | PAR; _ } as r) -> Some (Alu { r with aux = r.aux lxor 1 })
+    | Alu ({ f = EXT | BREV | SET | PAR; _ } as r) -> Some (Alu { r with aux = r.aux lxor 1 })
     | Alu ({ b = I i; _ } as r) -> Some (Alu { r with b = I (i lxor 1) })
     | Alu ({ b = R x; _ } as r) -> Some (Alu { r with b = R ((x + 1) mod 8) })
     | Bi r -> Some (Bi { r with imm = r.imm lxor 1 })

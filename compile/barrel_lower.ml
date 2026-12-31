@@ -58,6 +58,10 @@ let lx_refuse what = unsupported "barrel: %s is not lowered yet (docs/studies/la
    needs one is refused here, not lowered with the kept ops. *)
 let retired what = unsupported "barrel: %s is not in ISA A since Bisa 9 (no core program uses it; the old compiler refuses it)" what
 
+(* the code after a [retired] is dead, and its names unused (kept as it
+   was until W10 deletes this compiler) *)
+[@@@warning "-21-26-27"]
+
 (* ---------------- Timing trace ---------------- *)
 
 type ev_kind =

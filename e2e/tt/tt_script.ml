@@ -73,7 +73,7 @@ let spi_reads = [ 0x3c; 0xc3 ]
 let () =
   let file = Sys.argv.(1) in
   let l, bank, _ = CB.compile_board ~min_period:Reg.min_period tt_demo in
-  List.iter (fun (m, (c : CB.compiled)) -> match c.inst.error with Some e -> failwith (Printf.sprintf "tt_script: %s: %s" m e) | None -> ()) l;
+  List.iter2 (fun (i : Jscore.Board.inst) (_, (c : CB.compiled)) -> match c.inst.error with Some e -> failwith (Printf.sprintf "tt_script: %s: %s" i.name e) | None -> ()) tt_demo.insts l;
   let b = Jscompile.Barrel_image.build ~bank ~board:tt_demo.b_name (List.map (fun (m, (c : CB.compiled)) -> (m, c.inst)) l) ~copies:[] in
   if b.problems <> [] then failwith ("tt_script: the demo board does not fit: " ^ String.concat "; " b.problems);
   let img = b.image in

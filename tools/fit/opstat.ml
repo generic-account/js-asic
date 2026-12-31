@@ -49,7 +49,7 @@ let () =
   for i = 0 to n - 2 do
     (match ops.(i), ops.(i + 1) with
      | Ld { rd; _ }, Alu { ra; b; f; _ } when f <> MOV && (ra = rd || b = R rd) -> incr ldf
-     | Alu { rd; f; _ }, St { rd = r2; _ } when f <> CMP && f <> TST && rd = r2 -> incr stf
+     | Alu { rd; f; _ }, St { rd = r2; _ } when f <> CMP && rd = r2 -> incr stf
      | _ -> ());
     (match ops.(i) with
      | Dbnz { target; _ } | Bi { target; _ } | B { target; cc = (Z | NZ | C | NC | N | P | NP) } when target <= i -> incr back

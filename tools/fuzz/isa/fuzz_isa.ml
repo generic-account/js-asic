@@ -539,7 +539,6 @@ type gctx = {
   t : int;
   produce : int list; (* pipe channels this thread pushes *)
   consume : int list; (* pipe / prefilled channels it pops *)
-  pre : int list; (* prefilled channels it consumes *)
   noise : float;
 }
 
@@ -685,8 +684,8 @@ let unit_ g i n nsubs =
       | 1 -> let opc = pick rng [ 31; 45; 47; 61; 62; 63; 0 ] in [ Raw ((opc lsl 26) lor (1 + Random.State.bits rng land 0x3FFFFFF)) ]
       | _ -> simple g ~loop:false)
 
-let gen_thread rng t ~produce ~consume ~pre =
-  let g = { rng; t; produce; consume; pre; noise = (if chance rng 0.5 then 0.3 else 0.0) } in
+let gen_thread rng t ~produce ~consume ~pre:_ =
+  let g = { rng; t; produce; consume; noise = (if chance rng 0.5 then 0.3 else 0.0) } in
   let tx = tx_port t and rx = rx_port t in
   let prologue =
     List.init 8 (fun r -> op g (B.Ldi { rd = r; imm = imm g }))
