@@ -89,7 +89,7 @@
      counts cycles whatever the tick select (the barrel's AT and DRV
      segments); on a word with the coder on, a raw word (section 7).
      f[13] alt (feature alt): the item runs at the second rate pair
-     (section 3; plain timing only: not ck, co). wd[d-1:0]: the word, LSB sent first; a segment's count in wd[w-1:0]
+     (section 3; a word, in plain timing only: not ck, co). wd[d-1:0]: the word, LSB sent first; a segment's count in wd[w-1:0]
      (0 means 2^w); with hs, an RX word's data is its hunt pattern.
      The kinds: TX word (tx); RX word (keep); TX with readback (tx, keep);
      segment (seg; level = f[5], driven = f[4]).
@@ -639,6 +639,7 @@ type monitor =
   ; cx_pl : Signal.t (* its pl *)
   ; cx_dn : Signal.t (* the current word's bits are all taken (Port_spec's gfull) *)
   ; k_alt : Signal.t (* the current item's pair (Port_spec's gsel) *)
+  ; k_as : Signal.t (* the current item's select (Port_spec's q0alt; tport_props) *)
   ; b_alt : Signal.t (* the pending item's select *)
   ; a2 : Signal.t
   ; b2 : Signal.t
@@ -1022,7 +1023,9 @@ struct
     (* k_as: the current item's select (Port_spec.pair's palt) *)
     let k_as = if ft.alt then gr ~en:take_buf b_alt else gnd in
     let sel_new = b_alt &: (~:altr |: (cv &: mux2 k_as k_alt (erd &: rbit))) in
-    k_alt <== (if ft.alt then gr ~en:take_buf sel_new else gnd);
+    (* a stop or a config write puts the first pair back (Port_spec's gsel) *)
+    let sel_clr = w_stop |: w_cfg in
+    k_alt <== (if ft.alt then gr ~en:(take_buf |: sel_clr) (mux2 sel_clr gnd sel_new) else gnd);
     let b_eff = if ft.alt then mux2 (mux2 take_buf sel_new k_alt) b2 b else b in
     (* es: an RX word starts at a selected edge after it is current. After
        an RX word's last read, when an RX word follows (its repeat, or the
@@ -1320,6 +1323,7 @@ struct
       ; cx_pl
       ; cx_dn
       ; k_alt
+      ; k_as
       ; b_alt
       ; a2
       ; b2

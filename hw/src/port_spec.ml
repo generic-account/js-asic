@@ -200,7 +200,8 @@ module Make (C : Hardcaml.Comb.S) = struct
      that ended it ([rb]: a 1 switches, CAN FD's BRS). From idle (or
      behind an until end) prev and rb are 0. The phase from the item before's last read to the new
      item's first change (its b) is already the new item's: the switch is
-     at that read's sample point. Its reads re-time (rsy) with its own a *)
+     at that read's sample point. Its reads re-time (rsy) with its own a.
+     A stop or a config write puts the first pair back *)
   let pair ~alt ~altr ~palt ~prev ~rb = alt &: (~:altr |: mux2 palt prev rb)
 
   (* after a loss: the word is a repeating RX word, kept, not last; the
@@ -598,7 +599,7 @@ module Make (C : Hardcaml.Comb.S) = struct
       gy = acc |: (lend &: ~:w_stop &: (q1v' |: push0));
       gsel =
         prio ~default:s.gsel
-          [ (take, sel_take); (head_from_q1 &: startseg, pair ~alt:s.q1alt ~altr ~palt:s.q0alt ~prev:s.gsel ~rb:gnd);
+          [ (w_stop |: w_cfg, gnd); (take, sel_take); (head_from_q1 &: startseg, pair ~alt:s.q1alt ~altr ~palt:s.q0alt ~prev:s.gsel ~rb:gnd);
             (head_from_q1, pair ~alt:s.q1alt ~altr ~palt:gnd ~prev:gnd ~rb:gnd); (push0, pair ~alt:f_alt ~altr ~palt:gnd ~prev:gnd ~rb:gnd) ];
       q0dat = hsel ~q1:s.q1dat ~bus:f_dat ~cur:s.q0dat;
       q0n = hsel ~q1:s.q1n ~bus:f_n ~cur:(mux2 (rpt &: ~:uword) s.gn s.q0n);
