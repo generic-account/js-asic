@@ -6,13 +6,10 @@
 
    Also registers "i2c_node" (one i2c_node on uio 0 = SDA, uio 1 = SCL)
    for the cocotbext-i2c cosim (cosim/rev_i2c.py). *)
-open Protodsl
 open Harness
 module I = Interp
 
-let () =
-  Serve.reg "i2c_node"
-    (Proto.Declare.program "i2c_node" (Proto.chip [ Proto.place I2c.i2c_node Proto.[ I2c.sda => uio 0; I2c.scl => uio 1 ] ]))
+let () = Serve.reg "i2c_node" (lazy (solo "i2c.i2c_node"))
 
 let status_str = function
   | I.Idle -> "idle"
@@ -25,9 +22,8 @@ let status_str = function
 let rec addr7 st = let a = Random.State.int st 128 in if a land 0x7C = 0x78 then addr7 st else a
 
 let i2c_read st =
-  let a = program "i2c_a" [ Proto.place I2c.i2c_node Proto.[ I2c.sda => uio 0; I2c.scl => uio 1 ] ] in
-  let b = program "i2c_b" [ Proto.place I2c.i2c_node Proto.[ I2c.sda => uio 0; I2c.scl => uio 1 ] ] in
-  let bn = bench [ a; b ] [ ("sda", [ (0, Proto.uio 0); (1, Proto.uio 0) ]); ("scl", [ (0, Proto.uio 1); (1, Proto.uio 1) ]) ] in
+  let a = solo "i2c.i2c_node" in
+  let bn = bench [ a; a ] [ ("sda", [ (0, uio 0); (1, uio 0) ]); ("scl", [ (0, uio 1); (1, uio 1) ]) ] in
   let ca = chip bn 0 and cb = chip bn 1 in
   let dev = addr7 st in
   let mine = if Random.State.int st 5 = 0 then (dev + 1 + Random.State.int st 126) mod 128 else dev in

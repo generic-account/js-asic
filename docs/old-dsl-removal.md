@@ -94,8 +94,40 @@ producer, the monitors unchanged):
 | push_pull (pp_a / pp_b: two push-pull drivers on one uio pin) | t_fanout_*: push_pull | owner: the core's one-driver-a-pin rule (Core.Wiring) |
 | dshot_bidir (esc_driver_bidir) | dshot_bidir.scn | to port |
 | until_odd (eth_reader) | until_odd.scn | to port |
-| dsl/interp/test_ext (39 tests: t_ext_alpha/clock/data/timing) | old benches, run on Core_interp via Dual | to port: recorded as kept scenarios where the core has the programs |
-| dsl/heldout benches (16: mdb x4, sdi12, dht22 x4, pt2262 x2, knx x5) | old benches | to port: as above |
+| dsl/interp/test_ext: ps2_preload, ps2_pre, release_at_edge (the 3 with core programs) | old benches | exists: kept scenarios (W10a: e2e/scenarios) |
+| dsl/interp/test_ext: the other 36 (below) | old benches of old-DSL constructs (docs/studies/lang-ext.md), each on a program written for the construct | owner: no core program; see 4a |
+| dsl/heldout benches (16: mdb x4, sdi12, dht22 x4, pt2262 x2, knx x5) | old benches with models | to port: recorded as kept scenarios (the core has every program); see 4b |
+
+### 4a. The lang-ext benches with no core program
+
+Each tests one construct of the old language against a partner, on a
+program written for that test (dsl/interp/test_ext; Dual: "no core
+version" for every chip). The core has none of these constructs as
+such: it has the ports, coders and conditions they lowered to, tested
+by its own tests (compile/core/test, dsl/core/test) and, in use, by the
+protocols that needed the construct. Run on the old interpreter at
+this commit: all ok (W10c, `test_ext.exe` per test).
+
+| tests | construct | the core's use of it (kept scenario / gen bench) |
+|---|---|---|
+| bmc_loopback | biphase mark line | heldout spdif, dcc (gen) |
+| symbols_tol, symbols_violation, knx_like | symbol tables with tolerances | ir_nec, knx_tp1, pt2262 (gen; scenarios ir_nec*) |
+| chars_widths | 9-bit / E1 characters | mdb (9-bit), uart_after_framing |
+| pulses_released, raw_cells | open-drain symbols, raw cells | onewire*, dht22; table_nrzi, table_three |
+| strobe_read, strobe_read_rtl | clocked ~read (strobe) | hx711, hd44780 (gen) |
+| park, park_period, park_period40 | clocked line park | (none: the core's clocked lines idle by the coder's idle level) |
+| ddr | ~sample:Both | (none on the chip: one edge a port) |
+| field_order, field_order_rtl | field ~order | fuzz_bits_msb, fuzz_chars_msb |
+| rs485_de, rs485_de_lead | line ~de | modbus*, dmx512 (the de pin a Seg) |
+| sums, pec, pec_slow, peek_first, retry, groups | accumulators, PEC, peek, stream ~keep / commit, host tables | smbus (PEC), mdb, iolink, knx_tp1 (gen) |
+| shared, shared_slow | shared vars between processes | (none: the core's processes share no state: Core.Wiring) |
+| hold_from, hold_from100, wait_from, wait_from100, answer, window_rx, on_edge, slots, min_gap, min_gap_q | F1 timing (~from, ~at, receive ~on_edge, slots, min_gap) | the core's At / Within windows (Core.Window), every timed protocol |
+| lint | the old DSL's lint (no chip) | delete: a property of the old front end |
+
+The owner's call (A/B): A, drop them with the old DSL (the constructs
+go with it; the protocols above carry their core form), or B, write a
+core program per construct row with its partner as a gen bench (a
+semantics change only where the row says "none").
 
 ## 5. The old fuzzer (tools/fuzz/dsl)
 

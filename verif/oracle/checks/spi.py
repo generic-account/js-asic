@@ -76,8 +76,8 @@ def low_intervals(sig, n):
 
 def targets_of(bench):
     """cs net -> (bench chip, instance) for the programs used here."""
-    if "cs1" in bench.nets:
-        return {"cs1": (0, "spi_target#1"), "cs2": (0, "spi_target#2")}
+    if "spi_target.cs_n" in bench.nets:  # spi_pair (the board test: two chip selects)
+        return {"spi_target.cs_n": (0, "spi_target"), "spi_target#2.cs_n": (0, "spi_target#2")}
     if "cs_n" in bench.nets and "mosi" in bench.nets:
         for chip, pin in bench.pins["cs_n"]:
             if pin == "ui2":
@@ -116,7 +116,7 @@ def check_targets(tr, b, mm):
                 want += [0xFF] * (len(mo) - 1)
                 want_writes += [(cmd << 8) | v for v in mo[1:]]
             if others and list(tg).index(cs) > 0:
-                continue  # both selected: target 1 drives MISO (the DSL's first driver), checked from cs1
+                continue  # both selected: checked from the first target's CS (on the core both drive the tied MISO: a wired AND, BOTH_SEL)
             if mi != want:
                 mm.append(Mismatch(ss, f"{cs}: MISO {[hex(x) for x in mi]} want {[hex(x) for x in want]} (cmd {cmd:#x}){' [both selected]' if others else ''}",
                                    ann_near(d, ss, 20)))
@@ -419,9 +419,14 @@ SPI_DIR = "our SPI target/controller <-> decoder"
 # byte after the first is lost. The board tests run at 12.
 SPI_RTL = ((".", "RTL known"),)
 
-check(protocol="spi", known_rtl=SPI_RTL, oracle="sigrok spi", kind="board", tests=("spi_write", "spi_read", "spi_pair", "spi_mode1", "lanes"),
+# both targets selected at once (the test's controller): on the core both
+# drive the tied MISO (spi_pair's tie, Registry.multi), the bench a wired
+# AND; the old DSL let the first driver win. A test of contention, not of
+# the target.
+BOTH_SEL = ((r"\[both selected\]", "test model"),)
+check(protocol="spi", known_rtl=SPI_RTL, known=BOTH_SEL, oracle="sigrok spi", kind="board", tests=("spi_write", "spi_read", "spi_pair", "spi_mode1", "lanes"),
       fn=spi_board, direction="board tests: wire vs host")
-check(protocol="spi", known_rtl=SPI_RTL, oracle="sigrok spi", kind="gen", scen="spi_targets", fn=spi_board, cases=150, direction="model ctl -> our 2 targets",
+check(protocol="spi", known_rtl=SPI_RTL, known=BOTH_SEL, oracle="sigrok spi", kind="gen", scen="spi_targets", fn=spi_board, cases=150, direction="model ctl -> our 2 targets",
       note="spi_pair board; random half period 5..20, writes/reads of 1..6 bytes, gaps, read FIFO underruns")
 check(protocol="spi", known_rtl=SPI_RTL, oracle="sigrok spi", kind="gen", scen="spi_controller", fn=spi_board, cases=100, direction="our ctl <-> our target")
 check(protocol="spi", oracle="sigrok spi", kind="gen", scen="spi_mode1", fn=spi_board, cases=60, direction="mode 1 target -> ctl")

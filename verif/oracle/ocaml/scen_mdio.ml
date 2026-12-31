@@ -3,16 +3,15 @@
    random writes, reads (sometimes of an absent PHY), polls, and now and
    then a suppressed preamble. Each transaction's expected frames go in
    the notes; the Python side decodes MDC/MDIO with sigrok's mdio decoder. *)
-open Protodsl
 open Harness
 module I = Interp
-module S = T_fanout_sync
+module S = E2e_peers.Peers
 
 (* faults: reads of absent PHYs and suppressed preambles, after which the
    decoder loses framing for a while (checks/mdio.py); kept apart so the
    clean scenario checks every frame. *)
 let mdio ~faults st =
-  let bn = bench [ Proto.ir Mdio.mdio_board ] [ ("mdc", [ (0, Proto.uo 0) ]); ("mdio", [ (0, Proto.uio 0) ]) ] in
+  let bn = bench [ solo "mdio.mdio_controller" ] [ ("mdc", [ (0, uo 0) ]); ("mdio", [ (0, uio 0) ]) ] in
   let c = chip bn 0 and m = "mdio_controller" in
   let addr = Random.State.int st 32 in
   let regs = Array.init 32 (fun _ -> Random.State.int st 0x10000) in
@@ -42,7 +41,7 @@ let mdio ~faults st =
     List.iter (fun (n, w, v) -> I.write c m n (bits w v)) params;
     I.start c m kind;
     step bn;
-    sim bn ~until:(fun () -> not (S.busy c m)) phy;
+    sim bn ~until:(fun () -> not (Models.busy c m)) phy;
     if kind <> "write" then ignore (I.read c m "value");
     sim_for bn (Scen.int_in st 0 50) phy
   done;

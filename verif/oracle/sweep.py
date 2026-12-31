@@ -268,7 +268,7 @@ def spi_case(rng, value, kind, target):
 
 
 def i2c_case(rng, value, kind, target):
-    """Register writes into our I2C target (i2c_pair, i2c_node#1: SDA uio0,
+    """Register writes into our I2C target (i2c_pair, i2c_node: SDA uio0,
     SCL uio1, open drain) at 100 kbit/s. kind 'spike' = a spike of value
     ns on SCL in each SCL low and each SCL high phase (UM10204 Table 10:
     Fast-mode inputs suppress spikes up to 50 ns, t_SP)."""
@@ -310,11 +310,11 @@ def i2c_case(rng, value, kind, target):
         t += 40e6
     chip = cosim.Chip("i2c_pair")
     try:
-        chip.write("i2c_node#1", "my_addr", my)
-        chip.start("i2c_node#1", "target")
+        chip.write("i2c_node", "my_addr", my)
+        chip.start("i2c_node", "target")
         acc = []
-        w.drive(chip, ["uio0", "uio1"], tail_cycles=600, idle={"uio0", "uio1"}, poll=lambda: acc.extend(chip.drain("i2c_node#1", "writes")))
-        got = results(chip, "i2c_node#1", "writes", acc)
+        w.drive(chip, ["uio0", "uio1"], tail_cycles=600, idle={"uio0", "uio1"}, poll=lambda: acc.extend(chip.drain("i2c_node", "writes")))
+        got = results(chip, "i2c_node", "writes", acc)
     finally:
         chip.close()
     return got == want, f"addr {my:#x} spike {value} ns: got {[hex(x) for x in got]} want {[hex(x) for x in want]}"

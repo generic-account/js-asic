@@ -10,11 +10,11 @@ open Jsverif
 
 let () =
   let args = List.tl (Array.to_list Sys.argv) in
-  (match args with [ "-dump"; n ] -> Frame_kit.dump (Frames.subject n); exit 0 | _ -> ());
+  (match args with [ "-dump"; n ] -> Frame_kit.dump (Frames_old.subject n); exit 0 | _ -> ());
   let want k = args = [] || List.mem k args in
   let rs = ref [] in
   let add l = List.iter (fun r -> Report.print stdout r; flush stdout) l; rs := !rs @ l in
-  if want "frames" then add (Frames.all ());
+  if want "frames" then add (Frames_old.all ());
   if want "core" then add (Core_frames.all ~only:[] ());
   if want "lines" then add (Lines.all ());
   Report.summary stdout !rs;

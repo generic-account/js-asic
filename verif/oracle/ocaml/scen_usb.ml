@@ -5,10 +5,9 @@
    ACKed) or none (NAK). The chip is stepped without a bench: the tap
    records its pins (D+ uio0, D- uio1). The Python side decodes them with
    sigrok's usb_signalling + usb_packet. *)
-open Protodsl
 open Harness
 module I = Interp
-module M = T_fanout_misc
+module M = Models
 module B = Hardcaml.Bits
 
 let in_word bytes =
@@ -17,7 +16,7 @@ let in_word bytes =
   B.concat_msb [ bits 4 n; B.of_int64 ~width:64 v ]
 
 let usb st =
-  let c = I.create (Proto.ir Usb_ls.usb_ls_board) in
+  let c = I.create (solo "usb_ls.usb_device") in
   let d = "usb_device" in
   let setup = Scen.bytes st 8 in
   let ep0 = Scen.bytes st (Scen.int_in st 0 8) in

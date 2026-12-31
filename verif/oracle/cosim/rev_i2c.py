@@ -1,5 +1,5 @@
 """Reverse I2C with cocotbext-i2c (dsl/examples/i2c.ml, the i2c_pair board:
-SDA = uio0, SCL = uio1, open drain; instance i2c_node#1 is used, #2 stays
+SDA = uio0, SCL = uio1, open drain; instance i2c_node is used, #2 stays
 idle and released).
 
 master_to_target: cocotbext's I2cMaster (its own bit-level send_start /
@@ -29,7 +29,7 @@ from cocotbext.i2c import I2cMaster, I2cMemory
 from cosim import Bridge, Chip, sigrok, write_results
 
 PINS = [("od", "uio0", "sda_o", "sda"), ("od", "uio1", "scl_o", "scl")]
-NODE = "i2c_node#1"
+NODE = "i2c_node"
 ERR_NACK = 1  # type error = Bus_busy | Nack | ...
 
 

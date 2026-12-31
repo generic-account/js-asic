@@ -4,10 +4,9 @@
    parity bit; sometimes an outside inhibit (CLK held low 100..200 us) at
    a random time. Notes: "plan" (cycle:byte:good), "inhibit". The Python
    side decodes CLK/DATA with sigrok's ps2 (checks/ps2.py). *)
-open Protodsl
 open Harness
 module I = Interp
-module P = T_fanout_pulse
+module P = Models
 
 let ps2_rand st =
   let keys = Scen.bytes st (Scen.int_in st 0 3) in

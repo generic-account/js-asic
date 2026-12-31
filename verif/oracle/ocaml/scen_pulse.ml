@@ -2,12 +2,10 @@
    NEC IR, WS2812, Wiegand. The partners (gear, demodulator, reader
    models) are the board tests' own (dsl/interp/test/t_fanout_*.ml); the
    oracle is sigrok on the wires (checks/pulse.py). *)
-open Protodsl
 open Harness
 module I = Interp
 module B = Hardcaml.Bits
 
-let uo = Proto.uo and ui = Proto.ui and uio = Proto.uio
 
 (* CEC: two devices on one wire, distinct addresses; 1 or 2 messages of 1..3
    blocks, to the other device or broadcast; sometimes both queue at reset
@@ -21,7 +19,7 @@ let cec st =
     let v = List.fold_left (fun acc x -> B.concat_msb [ acc; bits 8 x ]) (bits 4 (n - 1)) bytes in
     B.concat_msb [ v; B.zero (128 - (8 * n)) ]
   in
-  let p = Proto.ir Cec.cec_board in
+  let p = solo "cec.cec_device" in
   let bn = bench [ p; p ] [ ("cec", [ (0, uio 0); (1, uio 0) ]) ] in
   let a = chip bn 0 and b = chip bn 1 and d = "cec_device" in
   I.write a d "my_addr" (bits 4 a_addr);
@@ -33,7 +31,7 @@ let cec st =
   Tap.notef "both" "%b" both;
   I.start a d "device";
   I.start b d "device";
-  T_fanout_pulse.run_fast bn (if both then 12_500_000 else 6_500_000);
+  Models.run_fast bn (if both then 12_500_000 else 6_500_000);
   (* the pops are logged (the trace holds them) *)
   List.iter (fun c -> List.iter (fun f -> ignore (drain c d f)) [ "incoming"; "sent" ]) [ a; b ]
 
@@ -44,7 +42,7 @@ let dali st =
   let n = Scen.int_in st 1 2 in
   let k = Scen.int_in st 0 n in
   let answers = Scen.bytes st k in
-  let bn = T_fanout_pulse.dali_bench ~answers ~collide:None in
+  let bn = Models.dali_bench ~answers ~collide:None in
   let c = chip bn 0 in
   I.write c "controller" "priority" (bits 3 (Scen.int_in st 0 4));
   for _ = 1 to n do
@@ -55,7 +53,7 @@ let dali st =
   (* a command at priority 4 takes about 3.04M cycles: 20.3 ms settle, a
      17-bit forward frame, the gear's 7 ms, a 9-bit answer, the 1.7 ms
      stop condition (2.9M cut dali#6 and #7 before the controller's report) *)
-  T_fanout_pulse.run_fast bn (n * 3_400_000);
+  Models.run_fast bn (n * 3_400_000);
   ignore (drain c "controller" "answers");
   ignore (drain c "monitor" "heard");
   ignore (drain c "monitor" "heard_sizes")
@@ -68,20 +66,21 @@ let ir_nec st =
   let addr = if ext then Random.State.int st 0x10000 else Random.State.int st 256 in
   let cmd = Random.State.int st 256 in
   let reps = Scen.int_in st 0 2 in
-  let bn = T_fanout_pulse.ir_bench () in
+  let bn = Models.ir_bench () in
   let c = chip bn 0 in
   I.write c "ir_tx" "tx_extended" (bits 1 (Bool.to_int ext));
   I.write c "ir_rx" "rx_extended" (bits 1 (Bool.to_int ext));
   ignore (I.push c "ir_tx" "tx_cmd" (bits 32 ((reps lsl 24) lor (addr lsl 8) lor cmd)));
   I.start c "ir_tx" "send_nec";
   I.start c "ir_rx" "receive_nec";
-  T_fanout_pulse.run_fast bn (4_200_000 + (reps * 6_480_000) + 300_000);
-  ignore (drain c "ir_rx" "rx_events")
+  Models.run_fast bn (4_200_000 + (reps * 6_480_000) + 300_000);
+  ignore (drain ~w:26 c "ir_rx" "rx_events")
 
 (* WS2812: both strips, random counts and pixels (sometimes fewer pixels
    pushed than the count: an underrun after them). *)
 let ws2812 st =
-  let bn = bench [ Proto.ir Ws2812.ws2812_board ] [ ("d1", [ (0, uo 0) ]); ("d2", [ (0, uo 1) ]) ] in
+  let b = board "ws2812" [ "pulses.strip"; "pulses.strip" ] in
+  let bn = bench [ b ] [ ("d1", pins b 0 [ ("strip", "dout") ]); ("d2", pins b 0 [ ("strip#2", "dout") ]) ] in
   let c = chip bn 0 in
   List.iter
     (fun s ->
@@ -92,14 +91,14 @@ let ws2812 st =
         ignore (I.push c s "pixels" (bits 24 (Random.State.int st 0x1000000)))
       done;
       I.start c s "show")
-    [ "strip#1"; "strip#2" ];
-  run_until ~limit:200_000 bn (fun () -> I.status c "strip#1" <> I.Busy && I.status c "strip#2" <> I.Busy);
+    [ "strip"; "strip#2" ];
+  run_until ~limit:200_000 bn (fun () -> I.status c "strip" <> I.Busy && I.status c "strip#2" <> I.Busy);
   run bn 100
 
 (* Wiegand: the board test's reader model sends 1..2 H10301 cards (some with
    a parity flipped), pulse widths 20..100 us, intervals 0.2..2 ms. *)
 let wiegand st =
-  let open T_fanout_misc in
+  let open Models in
   let ncards = Scen.int_in st 1 2 in
   let at = ref 1_510_000 and ps = ref [] and cards = ref [] in
   for _ = 1 to ncards do

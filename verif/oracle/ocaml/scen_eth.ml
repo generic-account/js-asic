@@ -4,10 +4,9 @@
    host drains rx_bytes as they come (a 16-word FIFO). The Python side
    Manchester-decodes A's td and parses the frames with scapy and zlib's
    CRC-32. *)
-open Protodsl
 open Harness
 module I = Interp
-module E = T_examples
+module E = Models
 
 let eth st =
   let bn = E.eth_bench () in
@@ -22,17 +21,17 @@ let eth st =
   for _ = 1 to frames do
     let n = if long then 1514 else Scen.int_in st 60 300 in
     let ty = Scen.pick st [ [ 0x08; 0x00 ]; [ 0x88; 0xB5 ]; [ 0x86; 0xDD ]; Scen.bytes st 2 ] in
-    E.queue_frame ca (mac () @ mac () @ ty @ Scen.bytes st (n - 14))
+    E.queue_frame bn ca (mac () @ mac () @ ty @ Scen.bytes st (n - 14))
   done;
   List.iter (fun c -> I.start c "eth_tx" "transmit"; I.start c "eth_rx" "receive_frames") [ ca; cb ];
   let statuses = ref 0 in
   run_until ~limit:400_000 bn (fun () ->
       ignore (drain cb "eth_rx" "rx_bytes");
-      statuses := !statuses + List.length (drain cb "eth_rx" "rx_status");
+      statuses := !statuses + List.length (drain ~w:18 cb "eth_rx" "rx_status");
       !statuses >= frames);
   run bn 1000;
   ignore (drain cb "eth_rx" "rx_bytes");
-  ignore (drain cb "eth_rx" "rx_status");
+  ignore (drain ~w:18 cb "eth_rx" "rx_status");
   Tap.notef "rx_overflow" "%b" (fst (I.fifo_flags cb "eth_rx" "rx_bytes"))
 
 let () = Scen.register "ethernet" eth

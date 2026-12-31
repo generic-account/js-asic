@@ -1,19 +1,8 @@
-; oracle_main.exe: the board tests (dsl/interp/test) and the oracle's scenarios
-; (../ocaml) on the barrel chip RTL, closed loop, with Interp ../rtltap; traces for
-; the Python checks (../run.py). docs/verification-oracles.md.
-; the protocols: dsl/boards (protoboards)
+; oracle_main.exe: the board tests (the kept scenarios, e2e/scenarios) and
+; the oracle's scenarios (../ocaml) on the barrel chip RTL, closed loop, with Interp ../rtltap; traces for the Python checks
+; (../run.py). docs/verification-oracles.md. r5 W10c: on the core boards.
 
 (copy_files# ../ocaml/*.ml)
-
-; the board tests (dsl/interp/test, the same files) on Dut = dut.ml:
-; the barrel chip RTL in the bench, closed loop (../rtltap). harness0.ml is dsl/interp/test's harness.ml, which
-; ../ocaml/harness.ml extends
-(copy_files#
- (files ../../../dsl/interp/test/{protos,t_*}.ml)
- (only_sources true))
-
-(rule
- (copy %{project_root}/dsl/interp/test/harness.ml harness0.ml))
 
 ; the scenarios register themselves at init: scens.ml names them all, so
 ; they are linked
@@ -30,6 +19,4 @@
 (executable
  (name oracle_main)
  (flags (:standard -w -a -open Oracle_rtltap))
- (libraries protodsl e2e_peers protoboards protointerp oracle_rtltap e2e hardcaml unix)
- (preprocess
-  (pps ppx_proto)))
+ (libraries jscore jscore_boards e2e e2e_peers oracle_rtltap jsframes jsverif hardcaml unix))

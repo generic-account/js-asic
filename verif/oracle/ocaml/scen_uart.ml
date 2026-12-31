@@ -1,7 +1,6 @@
 (* UART (dsl/examples/uart.ml, 8E1): the transmitter sends random bytes at
    a random divisor; the Python side decodes the wire with sigrok's uart
    decoder and compares with the bytes the host pushed. *)
-open Protodsl
 open Harness
 module I = Interp
 
@@ -10,7 +9,7 @@ let uart_tx st =
   let n = Scen.int_in st 1 24 in
   let data = Scen.bytes st n in
   Tap.notef "baud_divisor" "%d" div;
-  let bn = bench [ Proto.ir Boards.uart ] [ ("tx", [ (0, Proto.uo 0) ]) ] in
+  let bn = bench [ solo "uart.transmitter" ] [ ("tx", [ (0, uo 0) ]) ] in
   let c = chip bn 0 in
   I.write c "transmitter" "baud_divisor" (bits 16 div);
   (* gaps: some bytes pushed late, so the line idles between characters *)

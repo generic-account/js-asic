@@ -174,9 +174,10 @@ def ir_fn(tr):
     b = tr.benches[0]
     ext = tr.values("write", "ir_tx", "tx_extended")[-1]
     rx_ext = tr.values("write", "ir_rx", "rx_extended")[-1]
-    s = session(b, ["ir"], tail=1200000)
+    ir = "ir" if "ir" in b.nets else "ir_out"  # the LED pin (board test: the scenario's names)
+    s = session(b, [ir], tail=1200000)
     # the modulated LED output, active high; the decoder detects the 38 kHz carrier itself
-    d = s.add("ir_nec", {"ir": "ir"}, {"polarity": "active-high", "cd_freq": 38000, "extended": "yes" if ext else "no"})
+    d = s.add("ir_nec", {"ir": ir}, {"polarity": "active-high", "cd_freq": 38000, "extended": "yes" if ext else "no"})
     s.run()
     mm = dec_error(d)
     anns = [(ss, c, t[0]) for ss, es, c, t in d.annotations() if c in ("addr", "addr-inv", "cmd", "cmd-inv", "repeat-code", "warning")]
@@ -229,8 +230,9 @@ def ir_bad_inverse(tr):
     """Extended address sent, a standard receiver: sigrok (extended=no)
     flags the address#; our receiver reports Bad_inverse (2)."""
     b = tr.benches[0]
-    s = session(b, ["ir"], tail=1200000)
-    d = s.add("ir_nec", {"ir": "ir"}, {"polarity": "active-high", "cd_freq": 38000, "extended": "no"})
+    ir = "ir" if "ir" in b.nets else "ir_out"  # the LED pin (board test: the scenario's names)
+    s = session(b, [ir], tail=1200000)
+    d = s.add("ir_nec", {"ir": ir}, {"polarity": "active-high", "cd_freq": 38000, "extended": "no"})
     s.run()
     warn = [t[0] for ss, es, c, t in d.annotations() if c == "warning"]
     rx = tr.values("pop", "ir_rx", "rx_events")
@@ -254,7 +256,7 @@ def ws_fn(tr):
     mm = []
     info = []
     for k, net in enumerate(sorted(b.nets)):
-        inst = f"strip#{k + 1}"
+        inst = net.split(".")[0] if "." in net else ("strip" if k == 0 else f"strip#{k + 1}")  # core: strip, strip#2
         px = tr.values("push", inst, "pixels")
         count = tr.values("write", inst, "count")[-1]
         s = session(b, [net], tail=4000)

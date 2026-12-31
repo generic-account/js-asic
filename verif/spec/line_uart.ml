@@ -55,10 +55,12 @@ let timing_steps rx edges =
    (a direct check of the same thing). *)
 type mode = Step | Bmc of int
 
-(* [sample]: where the receiver reads a bit, from the start's fall (the
-   old DSL's read_point by default; the core's from Port_spec, line_core.ml) *)
+(* [sample]: where the receiver reads a bit, from the start's fall (mid
+   bit, p / 2, by default; the core's from Port_spec, line_core.ml) *)
+let mid_bit p = p / 2
+
 let rx_problem ?sample ~p ~tol_ppm ~jitter ~mode () =
-  let sample = match sample with Some s -> s | None -> Protodsl.Ir.read_point Nrz p in
+  let sample = match sample with Some s -> s | None -> mid_bit p in
   let chars = match mode with Step -> 1 | Bmc n -> n in
   let start_max = 4 * p in
   let span = start_max + (chars * (hi_of (12 * p) tol_ppm + jitter + 2)) in
@@ -199,8 +201,8 @@ let cycle_problem ~p ~tol_ppm ~jitter () =
   let adv = { p; tol_ppm; jitter; idle_min = 0; idle_max = None; start_min = 2; start_max = Some start_max; max_pos = h - p - 2 } in
   let tx = period_tx ~w adv bits in
   let wv = wave S.tru tx.wsegs in
-  let found, reads, _ = period_rx_cycles ~p ~sample:(Protodsl.Ir.read_point Nrz p) ~n:n_bits ~chars:1 ~w (cycles wv ~w h) in
-  let pfound, _, preads, _ = List.hd (period_rx ~p ~sample:(Protodsl.Ir.read_point Nrz p) ~n:n_bits ~chars:1 wv ~from:(c ~w 0)) in
+  let found, reads, _ = period_rx_cycles ~p ~sample:(mid_bit p) ~n:n_bits ~chars:1 ~w (cycles wv ~w h) in
+  let pfound, _, preads, _ = List.hd (period_rx ~p ~sample:(mid_bit p) ~n:n_bits ~chars:1 wv ~from:(c ~w 0)) in
   let goal = S.ands ((List.hd found =: pfound) :: List.map2 S.eq (List.hd reads) preads) in
   let show ev = pf "sent %s per-cycle read %s positional %s (edges %s)" (bits_str ev (List.hd bits)) (bits_str ev (List.hd reads)) (bits_str ev preads) (ints_str ev (List.hd tx.edges)) in
   (problem tx.cs goal show, h)
@@ -231,7 +233,7 @@ let glitch_problem ~p ~tol_ppm ~jitter ~filter:fw ~glitches:(ng, gmax) ~where ()
   in
   List.iteri (fun i (a, _) -> if i > 0 then cs := (a >=: (snd (List.nth gl (i - 1)) +! max 1 fw)) :: !cs) gl;
   let sg = filtered ~n:fw (wave ~glitches:gl S.tru tx.wsegs) in
-  let found, f, reads, pts = List.hd (period_rx ~p ~sample:(Protodsl.Ir.read_point Nrz p) ~n:n_bits ~chars:1 sg ~from:h) in
+  let found, f, reads, pts = List.hd (period_rx ~p ~sample:(mid_bit p) ~n:n_bits ~chars:1 sg ~from:h) in
   (match where with
   | Anywhere -> ()
   | Avoid_reads ->
