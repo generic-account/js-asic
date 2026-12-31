@@ -211,6 +211,6 @@ let%transaction device =
 let%process knx_device = [ device ]
 
 (* two devices on one bus *)
-let%program knx_board = chip ~engines:Chip.[ times 2 full ] [ place knx_device [ bus => uio 0 ]; place knx_device [ bus => uio 1 ] ]
+let%program knx_board = chip [ place knx_device [ bus => uio 0 ]; place knx_device [ bus => uio 1 ] ]
 
 let programs = [ ("knx", knx_board) ]

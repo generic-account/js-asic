@@ -210,11 +210,11 @@ let%transaction serve = [ muted := gnd; kind := zero 2; forever [ machine Wait_b
 
 let%process rdm_responder = [ serve ]
 
-let%program rdm_board = chip ~engines:Chip.[ times 2 full ] [ place rdm_responder [ rdm_tx => uo 0; rdm_de => uo 1; rdm_rx => ui 0 ] ]
+let%program rdm_board = chip [ place rdm_responder [ rdm_tx => uo 0; rdm_de => uo 1; rdm_rx => ui 0 ] ]
 
 (* two responders on one bus (the collision bench) *)
 let%program rdm_pair =
-  chip ~engines:Chip.[ times 2 full ]
+  chip
     [ place rdm_responder [ rdm_tx => uo 0; rdm_de => uo 1; rdm_rx => ui 0 ]; place rdm_responder [ rdm_tx => uo 2; rdm_de => uo 3; rdm_rx => ui 1 ] ]
 
 let programs = [ ("rdm_board", rdm_board); ("rdm_pair", rdm_pair) ]

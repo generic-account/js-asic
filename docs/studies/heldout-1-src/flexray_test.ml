@@ -1,7 +1,7 @@
 (* FlexRay: both transmitters looped to the receiver; the wire bits against
    a model coder (TSS, FSS, BSS per byte, FES, header and frame CRC). *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 
@@ -54,11 +54,11 @@ let run name start =
   print_endline ("  rx_frames " ^ show_hexes rx ^ " headers " ^ show_hexes (drain c "flexray_rx" "rx_headers") ^ " payload " ^ show_hexes (drain c "flexray_rx" "rx_payload"));
   (sampled = wire @ [ 1 ], rx)
 
-let () =
+let run () =
   let ok, rx = run "host-coded" "send_frame_hostcoded" in
   check "wire is FlexRay" ok;
   check_eq "rx: crc ok, FES ok, hcrc, cycle, length" show_hexes [ (3 lsl 24) lor (hcrc lsl 13) lor (cyc lsl 7) lor len ] rx;
   let ok, rx = run "chars" "send_frame" in
   check "wire is not FlexRay (extra 1 before FES)" (not ok);
   check_eq "rx: crc ok, FES missing" show_hexes [ (2 lsl 24) lor (hcrc lsl 13) lor (cyc lsl 7) lor len ] rx;
-  exit (if !failures = 0 then 0 else 1)
+  ()

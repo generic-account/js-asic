@@ -3,7 +3,7 @@
    TDO, TS driving TDO from the fall that starts bit 3 to the next fall;
    a 1149.1 TAP with a 4-bit IR (captures 0001) and a 1-bit bypass DR. *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 module B = Hardcaml.Bits
@@ -60,7 +60,7 @@ let end_packet m =
   (match s with Cap_ir -> m.irsh <- 0b0001 | Cap_dr -> m.dr <- 0 | Up_ir -> m.ir <- m.irsh | Tlr -> m.ir <- 0xF | _ -> ());
   m.tap <- s
 
-let () =
+let run () =
   print_endline "cjtag: cjtag_board vs a TAP.7 OScan1 target model";
   let c = I.create (Proto.ir Cjtag.cjtag_board) in
   let d = "cjtag_dts" in
@@ -131,4 +131,4 @@ let () =
   check_eq "bypass: TDO = TDI one bit late (0x3A5 -> 0x74A)" show_hexes [ 0x4A; 0x07 ] (drain c d "tdo_bytes");
   check_eq "packets: 6 + (4+4+2) + (3+12+2)" show_int 33 m.packets;
   check_eq "no TMSC conflicts" show_int 0 m.conflicts;
-  exit (if !failures = 0 then 0 else 1)
+  ()

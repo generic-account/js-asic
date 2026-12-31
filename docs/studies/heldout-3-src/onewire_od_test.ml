@@ -10,7 +10,7 @@
      8..24), a low of >= 48 us is an overdrive reset (tRSTL od 48..80).
    Cycles are 60 MHz (1 us = 60). *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 

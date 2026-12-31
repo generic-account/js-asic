@@ -6,7 +6,7 @@ open Protodsl.Proto
 
 let targets_chip () =
   Declare.program "smbus_targets"
-    (chip ~engines:Chip.[ times 3 std ]
+    (chip
        [ Smbus_dev.(place smbus_device [ sda => uio 0; scl => uio 1 ]);
          Smbus_dev.(place arp_agent [ asda => uio 0; ascl => uio 1 ]);
          Smbus_dev.(place arp_agent [ asda => uio 0; ascl => uio 1 ]) ])

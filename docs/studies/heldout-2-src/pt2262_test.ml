@@ -3,7 +3,7 @@
    words, the channel adds random noise pulses (50..400 us high, 0.3..3 ms
    apart), as an OOK receiver's AGC does in silence. *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 
@@ -33,7 +33,7 @@ let diffs = function [] -> [] | x :: rest -> List.rev (fst (List.fold_left (fun 
 (* tri-state symbols to pulse pairs: '0' -> 00, '1' -> 11, 'F' -> 01, A0 first *)
 let pt_raw s = String.fold_left (fun acc ch -> (acc lsl 2) lor match ch with '0' -> 0 | '1' -> 3 | _ -> 1) 0 s
 
-let () =
+let run () =
   print_endline "pt2262: encoders -> noisy OOK channel -> decoder";
   let bn = bench [ Proto.ir Pt2262.pt2262_board ] [ ("a", [ (0, uo 0) ]); ("b", [ (0, uo 1) ]); ("rx", [ (0, ui 0) ]) ] in
   let src = ref "a" and noise_until = ref 0 in
@@ -82,4 +82,4 @@ let () =
   let pv = if List.length got2 = 1 then (List.hd got2 lsr 25) land 1 else -1 in
   check_eq "EV1527 A5C3E:7 (skewed 600/1400 us): one confirmed code" show_hexes [ (pv lsl 25) lor (r2 lsl 1) lor 1 ] got2;
   Printf.printf "  (unit measured %d cycles; sync 16600 us / 32 = 31125)\n" (int (I.read c "decoder" "unit_cycles"));
-  exit (if !failures = 0 then 0 else 1)
+  ()

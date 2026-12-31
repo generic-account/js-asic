@@ -4,7 +4,7 @@
    receiver's level, or a sensor's tx while its oe is high (idle low).
    Slot k of a group starts 2000 + 660 k us after the frame's end. *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 

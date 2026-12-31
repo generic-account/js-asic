@@ -1,12 +1,12 @@
 (* PS/2: our keyboard device and our host on the same two open-drain pins. *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 
 let uio = Proto.uio
 
-let () =
+let run () =
   print_endline "ps2: host and keyboard on uio 0 (CLK), uio 1 (DATA)";
   let bn = bench [ Proto.ir Ps2kbd.ps2kbd_board ] [ ("clk", [ (0, uio 0) ]); ("data", [ (0, uio 1) ]) ] in
   let c = chip bn 0 in
@@ -28,4 +28,4 @@ let () =
   let e = edges bn "clk" in
   let rec lows = function (t1, false) :: (t2, true) :: r -> (t2 - t1) :: lows r | _ :: r -> lows r | [] -> [] in
   print_endline ("  CLK low phases (cycles): " ^ show_ints (List.sort_uniq compare (lows e)));
-  exit (if !failures = 0 then 0 else 1)
+  ()

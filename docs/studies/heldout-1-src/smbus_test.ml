@@ -1,7 +1,7 @@
 (* SMBus: the controller (chip 0) against a register device at 0x20 and two
    ARP agents (chip 1), one open-drain bus. *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 
@@ -21,9 +21,12 @@ let crc8 l =
 let udid1 = "0x0102030405060708090A0B0C0D0E0F10" and udid2 = "0x0102030405060708090A0B0C0D0E0F01"
 let hexbytes s = List.init 16 (fun i -> int_of_string ("0x" ^ String.sub s (2 + (2 * i)) 2))
 
-let () =
+(* [targets], [sda], [scl]: the targets chip and its pins on the bus
+   (smbus_core_test.ml: each target on its own pins, tied) *)
+let run_with ?targets ?(sda = [ (1, uio 0) ]) ?(scl = [ (1, uio 1) ]) () =
   print_endline "smbus: controller <-> device 0x20 + 2 ARP agents";
-  let bn = bench [ Proto.ir Smbus_ctl.smbus_ctl_board; Proto.ir (Smbus.targets_chip ()) ] [ ("sda", [ (0, uio 0); (1, uio 0) ]); ("scl", [ (0, uio 1); (1, uio 1) ]) ] in
+  let targets = match targets with Some p -> p | None -> Smbus.targets_chip () in
+  let bn = bench [ Proto.ir Smbus_ctl.smbus_ctl_board; Proto.ir targets ] [ ("sda", (0, uio 0) :: sda); ("scl", (0, uio 1) :: scl) ] in
   let c = chip bn 0 and t = chip bn 1 in
   I.write t dev "my_addr" (bits 7 0x20);
   I.write t dev "pec_en" (bits 1 1);
@@ -98,4 +101,6 @@ let () =
   check_eq "UDID read: agent 1's" show_hexes ((hexbytes udid1) @ [ (0x50 lsl 1) lor 1 ]) (drain c ctl "rx_block");
   (* a device that stretches for ever: t_timeout *)
   check_eq "clock timeout" show_status (I.Failed 3) (msg "read, no data: timeout" (p 4 0x20 ~cmd:0x22));
-  exit (if !failures = 0 then 0 else 1)
+  ()
+
+let run = run_with

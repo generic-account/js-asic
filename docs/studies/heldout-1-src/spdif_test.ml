@@ -1,6 +1,6 @@
 (* S/PDIF loopback: chip-coded and host-coded transmitters into the receiver. *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 
@@ -68,13 +68,15 @@ let exact () =
     if rel = 1 || rel = 2 || rel = 4 then Some ((rel lsl 28) lor (w land 0xFFFFFFF)) else None
   in
   let got = List.filter_map host (drain c "spdif_rx" "rx_subframes") in
-  (* the first, read while the receiver locks on from reset, has parity_ok 0 *)
-  check "first flagged" ((List.hd got lsr 27) land 1 = 0);
-  check_eq "subframes 1..6" show_hexes (List.filteri (fun i _ -> i >= 1 && i < 7) expect) (List.tl got)
+  (* the first, read while the receiver locks on from reset, has parity_ok 0
+     (the old reader), or is read right (a receiver that hunts the first
+     preamble: the core's) *)
+  check "first flagged or right" ((List.hd got lsr 27) land 1 = 0 || List.hd got = List.hd expect);
+  check_eq "subframes 1..6" show_hexes (List.filteri (fun i _ -> i >= 1 && i < 7) expect) (List.filteri (fun i _ -> i < 6) (List.tl got))
 
-let () =
+let run () =
   run_board "chip-coded" Spdif.spdif_board "spdif_tx" 8 (fun c n -> List.iter (fun w -> ignore (I.push c n "tx_subframes" (bits 28 w))) words);
   run_board "host-coded" Spdif.spdif_host_coded_board "spdif_txh" 4 (fun c n ->
       List.iteri (fun i w -> List.iter (fun h -> ignore (I.push c n "tx_halves" (bits 16 h))) (halves i w)) (List.filteri (fun i _ -> i < 4) words));
   exact ();
-  exit (if !failures = 0 then 0 else 1)
+  ()

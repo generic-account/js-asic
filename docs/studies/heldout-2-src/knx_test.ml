@@ -1,6 +1,6 @@
 (* KNX TP1: two devices on one wired-AND bus (uio 0 and uio 1 on one net). *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 module B = Hardcaml.Bits
@@ -87,9 +87,9 @@ let no_ack () =
   check_eq "ctrl of the 4 sends (repeat bit cleared)" show_hexes [ 0xBC; 0x9C; 0x9C; 0x9C ] ctrls;
   check_eq "device 2 rx status (not for us)" show_ints [ 0; 0; 0; 0 ] (drain c d2 "rx_status")
 
-let () =
+let run () =
   group_write ();
   collision ();
   source_arbitration ();
   no_ack ();
-  exit (if !failures = 0 then 0 else 1)
+  ()

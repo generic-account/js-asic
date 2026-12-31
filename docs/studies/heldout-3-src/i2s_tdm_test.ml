@@ -7,7 +7,7 @@
    slots (changing with the codec's data) and is high-Z in the rest; the
    chip transmits in [tx_slots]. A slot nobody drives reads all 1s (pull-up). *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 

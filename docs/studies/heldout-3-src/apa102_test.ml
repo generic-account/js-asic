@@ -3,7 +3,7 @@
    taken in turn), and the clock edges after the last LED frame counted
    against the n/2 rule. *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 

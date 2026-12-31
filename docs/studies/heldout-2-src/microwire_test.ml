@@ -4,7 +4,7 @@
    after SK rises; WRITE/ERASE/ERAL/WRAL need EWEN; programming starts at
    CS fall and lasts tWC; with CS high, DO shows READY/BUSY. *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 
@@ -83,7 +83,7 @@ let tick e now ~cs ~sk ~di =
   e.sk <- sk;
   (match e.pending with (t, v) :: r when t <= now -> e.do_ <- v; e.pending <- r | _ -> ())
 
-let () =
+let run () =
   let p = Proto.ir Microwire.microwire_board in
   let bn = bench [ p ] [ ("do", [ (0, ui 0) ]); ("cs", [ (0, uo 0) ]); ("sk", [ (0, uo 1) ]); ("di", [ (0, uo 2) ]) ] in
   let c = chip bn 0 in
@@ -139,4 +139,4 @@ let () =
   drive bn "do" (fun _ -> Some { I.value = false; enable = true });
   go "instr" "erase with DO stuck low";
   check "stuck busy -> Busy_timeout" (I.status c "microwire_controller" = I.Failed 1);
-  exit (if !failures = 0 then 0 else 1)
+  ()

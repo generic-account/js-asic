@@ -4,7 +4,7 @@
    BPC (0 in SCLK high, released at the fall). A weak bus holder keeps
    SDATA's last level when nobody drives (RFFE has no pull-up). *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 
@@ -92,7 +92,7 @@ let tick s ~sclk ~sd =
   s.sclk <- sclk;
   s.sd <- sd
 
-let () =
+let run () =
   let p = Proto.ir Rffe.rffe_board in
   let bn = bench [ p ] [ ("sdata", [ (0, uio 0) ]); ("sclk", [ (0, uo 0) ]) ] in
   let c = chip bn 0 in
@@ -150,4 +150,4 @@ let () =
   s.corrupt <- true;
   ignore (seq_ ~cmd:0b011_00011 ~na:0 ~nd:1 ~rd:true [] "register read, slave sends bad parity");
   check "bad parity -> Bad_parity" (I.status c m = I.Failed 0);
-  exit (if !failures = 0 then 0 else 1)
+  ()

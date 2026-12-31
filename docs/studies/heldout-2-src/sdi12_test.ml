@@ -1,7 +1,7 @@
 (* SDI-12: recorder (uio 0) and sensor (uio 1) on one wire with a
    pull-down (the sensors' marking), stepped here (Harness nets pull up). *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 module B = Hardcaml.Bits
@@ -73,7 +73,7 @@ let runs b from =
   let rec go = function (c1, v) :: ((c2, _) :: _ as r) -> (v, c2 - c1) :: go r | _ -> [] in
   go e
 
-let () =
+let run () =
   let b = make () in
   I.write b.c "recorder" "tries_max" (bits 3 4);
   I.write b.c "recorder" "listen_ms" (bits 26 (60_000 * 300));
@@ -145,4 +145,4 @@ let () =
   print_endline "sdi12: after 100 ms of marking the sensor sleeps (needs a break)";
   for _ = 1 to 7_000_000 do step b done;
   check_eq "sensor awake flag" show_int 0 (int (I.read b.c "sensor" "awake"));
-  exit (if !failures = 0 then 0 else 1)
+  ()

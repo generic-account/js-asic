@@ -23,6 +23,7 @@
    read as odd over the inverted bits, 2 stop) and pushes each byte; the
    host then unpacks the 11-bit channels. *)
 open Protodsl.Proto
+[@@@warning "-8"] (* the nested machines share one state type (r5: built at this tree) *)
 
 let baud = cycles 600
 
@@ -119,7 +120,7 @@ let%process sbus_receiver_raw = [ receive_raw ]
 
 (* uo 0: the UART level; uo 1: the S.BUS (inverted) line. *)
 let%program sbus_board =
-  chip ~engines:Chip.[ times 3 std ] ~copies:[ copy ~inverted:true ~from:(uo 0) (uo 1) ]
+  chip ~copies:[ copy ~inverted:true ~from:(uo 0) (uo 1) ]
     [ place sbus_transmitter [ sbus_tx => uo 0 ]; place sbus_receiver [ sbus_rx => ui 0 ]; place sbus_receiver_raw [ sbus_inv => ui 1 ] ]
 
 let programs = [ ("sbus", sbus_board) ]

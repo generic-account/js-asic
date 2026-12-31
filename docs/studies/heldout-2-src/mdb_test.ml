@@ -1,7 +1,7 @@
 (* MDB at 9600 baud: the VMC polls a coin changer (address 0x08). Nets:
    VMC TX -> peripheral RX; peripheral TX (open drain, pulled up) -> VMC RX. *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 
@@ -50,7 +50,7 @@ let run_case name ~cmd ~resp ~addr =
     (show_chars (decode bn "vmc")) (show_chars (decode bn "per")) (show_hexes pc) (show_hexes st);
   (bn, c, st, pc)
 
-let () =
+let run () =
   (* POLL (0x0B) with a 2-byte answer, then the VMC's ACK *)
   let cmd = [ 0x0B ] and resp = [ 0x01; 0x02 ] in
   let bn, c, st, pc = run_case "POLL, data response" ~cmd ~resp:(Some resp) ~addr:1 in
@@ -74,7 +74,7 @@ let () =
   check_eq "statuses (Cmd_ok, Acked)" show_hexes [ 0x0004; 0x2004 ] st;
   check_eq "vmc done" show_status I.Done (I.status c "mdb_vmc");
   (* another address: silence, VMC times out *)
-  let bn, c, st, _ = run_case "other address: no response" ~cmd:[ 0x33 ] ~resp:None ~addr:1 in
+  let bn, c, _st, _ = run_case "other address: no response" ~cmd:[ 0x33 ] ~resp:None ~addr:1 in
   check_eq "silent" show_int 0 (List.length (decode bn "per"));
   check_eq "vmc failed No_response" show_status (I.Failed 0) (I.status c "mdb_vmc");
-  exit (if !failures = 0 then 0 else 1)
+  ()
