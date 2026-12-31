@@ -3,7 +3,7 @@
    B deasserts RTS, and A must stop within the character it is sending;
    then B's host drains and A resumes. *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 

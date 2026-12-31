@@ -9,7 +9,7 @@
    releases it (the bus's fail-safe bias reads high). DATA on the wire is
    the master's D while its DE is high, else the encoder's driver. *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 

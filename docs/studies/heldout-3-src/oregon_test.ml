@@ -7,7 +7,7 @@
    0, 23.5 C (5 3 2, sign 0), 45 % (5 4), 0; checksum 0x32 (sum of the 15
    nibbles = 50). *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 

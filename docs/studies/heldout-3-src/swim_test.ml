@@ -8,7 +8,7 @@
    are 2 + 20 (or 20 + 2) SWIM clocks of 7.5 cycles, 22 at low speed and
    10 at high speed (SWIM_CSR.HS). *)
 open Protodsl
-open Protointerp
+open Dut
 open Harness
 module I = Interp
 
