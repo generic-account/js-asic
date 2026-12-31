@@ -326,6 +326,14 @@ the list; the owner's call): CIN (plain), PCFGI, OUTA, NOP. Kept and used:
 BREV (2), WAIT two events (62 in 31), RDP (118 in 23), EVT (112 in 50),
 CALL / RET (5).
 
+After the removal (corec at R5 again, same boards): every listing and
+image the same but lin.lin_node's, 1000 -> 1001 words (image 1020 ->
+1021, UNCHECKED both): core_lower's word compaction picks among equal
+savings in Hashtbl order over keys that hold ops, and the op type
+changed, so a tie broke the other way. Its e2e at R5 (core reference,
+lin.scn and gen:lin.lin_node) PASS. The certificates of the RDP users
+and lin get the same cc verdicts as at the base.
+
 ## Stopping rule (method section 5)
 
 Not met, and not applicable as such: these sets are spent (a rerun, not a
