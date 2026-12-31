@@ -90,7 +90,7 @@ let run_until ?(limit = 5_000_000) b f =
    side meets a peer that follows the clock it sees. [make]'s state is its
    own (a copy each); [each p f] does f to every copy (the test's changes
    to the model between transactions). *)
-type world = { lvl : string -> bool; pin : string -> bool option ref; outs : unit -> I.out array; time : unit -> int }
+type world = E2e_peers.Peers.world = { lvl : string -> bool; pin : string -> bool option ref; outs : unit -> I.out array; time : unit -> int }
 
 let bench_world b c =
   {
@@ -109,13 +109,7 @@ let lvl b name = (bench_world b 0).lvl name
 let pin b name = (bench_world b 0).pin name
 
 (* (level, rose, fell) of the cycle before, once a cycle *)
-let watch (w : world) name =
-  let prev = ref (w.lvl name) in
-  fun () ->
-    let v = w.lvl name in
-    let r = (v, v && not !prev, (not v) && !prev) in
-    prev := v;
-    r
+let watch = E2e_peers.Peers.watch
 
 (* chip [c]'s closed nets with [twins]: each net with an end on c and
    every end on c or a twin; (name, c's pins) *)

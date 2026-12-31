@@ -1,0 +1,133 @@
+scenario 1 flag_self_arm
+chip 0 tgt
+inst target_reader#1 spi.target_reader tsck=0 tmosi=16
+inst target_reader#2 spi.target_reader tsck=1 tmosi=17
+inst target_reader#3 spi.target_reader tsck=2 tmosi=18
+c start target_reader#1 target
+c start target_reader#2 target
+c start target_reader#3 target
+lv 111111110000000011111111
+s 199
+d 0 1 2
+s 39
+d 0 1 2
+s 39
+d 0 1 2 16 17 18
+s 39
+d 0 1 2
+s 39
+d 0 1 2 16 17 18
+s 39
+d 0 1 2
+s 39
+d 0 1 2 16 17 18
+s 39
+d 0 1 2
+s 39
+d 0 1 2
+s 39
+d 0 1 2
+s 39
+d 0 1 2 16 17 18
+s 39
+d 0 1 2
+s 39
+d 0 1 2 16 17 18
+s 39
+d 0 1 2
+s 39
+d 0 1 2 16 17 18
+s 39
+d 0 1 2
+s 39
+d 0 1 2 16 17 18
+s 39
+d 0 1 2
+s 39
+d 0 1 2
+s 39
+d 0 1 2
+s 39
+d 0 1 2 16 17 18
+s 39
+d 0 1 2
+s 39
+d 0 1 2
+s 39
+d 0 1 2
+s 39
+d 0 1 2
+s 39
+d 0 1 2
+s 39
+d 0 1 2
+s 39
+d 0 1 2
+s 39
+d 0 1 2 16 17 18
+s 39
+d 0 1 2
+s 39
+d 0 1 2
+s 39
+d 0 1 2
+s 39
+d 0 1 2 16 17 18
+s 39
+d 0 1 2
+s 39
+d 0 1 2
+s 39
+d 0 1 2
+s 39
+d 0 1 2
+s 39
+d 0 1 2
+s 39
+d 0 1 2
+s 39
+d 0 1 2
+s 39
+d 0 1 2 16 17 18
+s 39
+d 0 1 2
+s 39
+d 0 1 2
+s 39
+d 0 1 2
+s 39
+d 0 1 2
+s 39
+d 0 1 2
+s 39
+d 0 1 2
+s 39
+d 0 1 2
+s 39
+d 16 17 18
+s 199
+c pop target_reader#1 got 8
+c pop target_reader#1 got 8
+c pop target_reader#1 got 8
+c pop target_reader#2 got 8
+c pop target_reader#2 got 8
+c pop target_reader#2 got 8
+c pop target_reader#3 got 8
+c pop target_reader#3 got 8
+c pop target_reader#3 got 8
+o start target_reader#1 target -
+o start target_reader#2 target -
+o start target_reader#3 target -
+o pop target_reader#1 got a5
+o pop target_reader#1 got 3c
+o pop target_reader#1 got f0
+o pop target_reader#2 got a5
+o pop target_reader#2 got 3c
+o pop target_reader#2 got f0
+o pop target_reader#3 got a5
+o pop target_reader#3 got 3c
+o pop target_reader#3 got f0
+o status target_reader#1 - busy
+o status target_reader#2 - busy
+o status target_reader#3 - busy
+end 2320

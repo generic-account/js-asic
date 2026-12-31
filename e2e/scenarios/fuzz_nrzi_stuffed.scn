@@ -1,0 +1,24 @@
+scenario 1 fuzz_nrzi_stuffed
+chip 0 nstuff
+inst nrzi_stuffer misc_fuzz.nrzi_stuffer o=8
+c start nrzi_stuffer nrzi_stuffed
+lv 111111111000000011111111
+d 8
+s 19
+d 8
+s 19
+d 8
+s 19
+d 8
+s 39
+d 8
+s 19
+d 8
+s 19
+d 8
+s 19
+d 8
+s 238
+o start nrzi_stuffer nrzi_stuffed -
+o status nrzi_stuffer - done
+end 400

@@ -1,0 +1,31 @@
+scenario 1 monitored_into
+chip 0 mon
+inst mon_into_sender misc_paths.mon_into_sender tx=8 rx=0
+c write mon_into_sender b 1 8
+c start mon_into_sender mon_into
+lv 011111110000000011111111
+s 999
+o write mon_into_sender b 1
+o start mon_into_sender mon_into -
+o status mon_into_sender - failed 0
+end 1000
+chip 1 mon
+inst mon_into_sender misc_paths.mon_into_sender tx=8 rx=0
+c write mon_into_sender b f0 8
+c start mon_into_sender mon_into
+lv 011111110000000011111111
+s 999
+o write mon_into_sender b f0
+o start mon_into_sender mon_into -
+o status mon_into_sender - failed 0
+end 1000
+chip 2 mon
+inst mon_into_sender misc_paths.mon_into_sender tx=8 rx=0
+c write mon_into_sender b 0 8
+c start mon_into_sender mon_into
+lv 011111110000000011111111
+s 999
+o write mon_into_sender b 0
+o start mon_into_sender mon_into -
+o status mon_into_sender - done
+end 1000

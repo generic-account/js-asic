@@ -1,0 +1,97 @@
+scenario 1 fuzz_rx_bits
+chip 0 rxbits
+inst rx1_sender misc_fuzz.rx1_sender o=8
+inst bits_receiver misc_fuzz.bits_receiver i=0
+c write rx1_sender p8 a5 8
+c start bits_receiver bits_recv
+c start rx1_sender rx1_send
+lv 111111111000000011111111
+s 50
+d 0 8
+s 39
+d 0 8
+s 39
+d 0 8
+s 39
+d 0 8
+s 39
+d 0 8
+s 79
+d 0 8
+s 39
+d 0 8
+s 39
+d 0 8
+s 428
+c pop bits_receiver log 16
+o write rx1_sender p8 a5
+o start bits_receiver bits_recv -
+o start rx1_sender rx1_send -
+o pop bits_receiver log a0
+o status rx1_sender - done
+o status bits_receiver - done
+end 800
+chip 1 lbits
+inst lbits_sender misc_fuzz.lbits_sender o=8
+inst lbits_receiver misc_fuzz.lbits_receiver i=0
+c write lbits_sender q16 1234 16
+c start lbits_receiver lbits_recv
+c start lbits_sender lbits_send
+lv 111111111000000011111111
+s 50
+d 0 8
+s 119
+d 0 8
+s 39
+d 0 8
+s 39
+d 0 8
+s 79
+d 0 8
+s 119
+d 0 8
+s 39
+d 0 8
+s 79
+d 0 8
+s 39
+d 0 8
+s 119
+d 0 8
+s 268
+c pop lbits_receiver log 16
+o write lbits_sender q16 1234
+o start lbits_receiver lbits_recv -
+o start lbits_sender lbits_send -
+o pop lbits_receiver log 14
+o status lbits_sender - done
+o status lbits_receiver - done
+end 1000
+chip 2 huntbits
+inst hunt_sender misc_fuzz.hunt_sender o=8
+inst hunt_receiver misc_fuzz.hunt_receiver i=0
+c write hunt_sender p8 15 8
+c start hunt_receiver hunt_recv
+c start hunt_sender hunt_send
+lv 111111111000000011111111
+s 39
+d 0 8
+s 119
+d 0 8
+s 39
+d 0 8
+s 39
+d 0 8
+s 39
+d 0 8
+s 39
+d 0 8
+s 479
+c pop hunt_receiver log 16
+o write hunt_sender p8 15
+o start hunt_receiver hunt_recv -
+o start hunt_sender hunt_send -
+o pop hunt_receiver log 40
+o status hunt_sender - done
+o status hunt_receiver - done
+end 800

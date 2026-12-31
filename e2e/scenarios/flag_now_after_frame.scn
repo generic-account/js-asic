@@ -1,0 +1,25 @@
+scenario 1 flag_now_after_frame
+chip 0 nowaf
+inst drive_holder misc_lower.drive_holder q=10 tx=12 a=0
+c write drive_holder x1 f 8
+c start drive_holder drive_holds
+lv 011111110000100011111111
+s 1
+d 10
+s 300
+d 10
+s 200
+d 10
+s 99
+d 12
+s 19
+d 12
+s 79
+d 12
+s 79
+d 12
+s 215
+o write drive_holder x1 f
+o start drive_holder drive_holds -
+o status drive_holder - busy
+end 1000

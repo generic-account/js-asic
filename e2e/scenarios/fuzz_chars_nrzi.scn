@@ -1,0 +1,29 @@
+scenario 1 fuzz_chars_nrzi
+chip 0 nchars
+inst nchars_sender misc_fuzz.nchars_sender o=8
+inst nchars_receiver misc_fuzz.nchars_receiver i=0
+c write nchars_sender p8 a5 8
+c start nchars_receiver nchars_recv
+c start nchars_sender nchars_send
+lv 111111111000000011111111
+s 50
+d 0 8
+s 39
+d 0 8
+s 39
+d 0 8
+s 19
+d 0 8
+s 39
+d 0 8
+s 79
+d 0 8
+s 528
+c pop nchars_receiver log 16
+o write nchars_sender p8 a5
+o start nchars_receiver nchars_recv -
+o start nchars_sender nchars_send -
+o pop nchars_receiver log a5
+o status nchars_sender - done
+o status nchars_receiver - done
+end 800

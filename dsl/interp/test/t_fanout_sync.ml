@@ -8,6 +8,7 @@
 open Protodsl
 open Dut
 open Harness
+include E2e_peers.Peers (* the device models (e2e/peers), re-exported for their users (verif/oracle) *)
 module I = Interp
 
 let ui = Proto.ui and uo = Proto.uo and uio = Proto.uio
@@ -17,62 +18,7 @@ let ui = Proto.ui and uo = Proto.uo and uio = Proto.uio
 (* lvl, pin, watch, sim, sim_for, peer: Harness *)
 
 let busy c inst = I.status c inst = I.Busy
-let rises l = List.filter_map (fun (c, v) -> if v then Some c else None) l
-let falls l = List.filter_map (fun (c, v) -> if v then None else Some c) l
-let diffs l = match l with [] -> [] | x :: r -> fst (List.fold_left (fun (acc, p) y -> (acc @ [ y - p ], y)) ([], x) r)
-let uniq l = List.sort_uniq compare l
-let between lo hi l = List.filter (fun c -> c >= lo && c < hi) l
-let msb_bits n v = List.init n (fun i -> (v lsr (n - 1 - i)) land 1 = 1)
-let lsb_bits n v = List.init n (fun i -> (v lsr i) land 1 = 1)
-let of_msb l = List.fold_left (fun a b -> (a lsl 1) lor if b then 1 else 0) 0 l
-let of_lsb l = List.fold_right (fun b a -> (a lsl 1) lor if b then 1 else 0) l 0
 
-(* ---------------- MDIO (IEEE 802.3 clause 22) ---------------- *)
-
-(* A PHY at [addr] (22.2.4.5): it samples MDIO on each MDC rise; after
-   PRE and ST (01) it takes OP, PHYAD, REGAD; on a read it drives TA's
-   second bit (0) and DATA, each just after a rise (22.3.4: 0..300 ns), and
-   lets go after the rise that reads D0. [on_read reg] counts reads. *)
-type phy = { regs : int array; mutable bmsr_reads : int (* reads of register 1 *); mutable ready_on : int (* BMSR's bit 5 set at this read (0: never) *) }
-
-let mdio_phy ~addr (p : phy) (w : world) =
-  let regs = p.regs in
-  let on_read r = if r = 1 then (p.bmsr_reads <- p.bmsr_reads + 1; if p.bmsr_reads = p.ready_on then regs.(1) <- regs.(1) lor 0x20) in
-  let out = w.pin "mdio" and mdc = watch w "mdc" in
-  let hist = ref 0 and st = ref `Idle and n = ref 0 and hdr = ref 0 and data = ref 0 in
-  fun () ->
-    let _, rose, _ = mdc () in
-    if rose then (
-      let b = if w.lvl "mdio" then 1 else 0 in
-      match !st with
-      | `Idle ->
-          hist := ((!hist lsl 1) lor b) land 7;
-          if !hist = 0b101 then (st := `Hdr; n := 0; hdr := 0)
-      | `Hdr ->
-          hdr := (!hdr lsl 1) lor b;
-          incr n;
-          if !n = 12 then (
-            let op = !hdr lsr 10 and phy = (!hdr lsr 5) land 31 and reg = !hdr land 31 in
-            hist := 0;
-            if phy <> addr then st := `Idle
-            else if op = 0b10 then (on_read reg; data := regs.(reg); st := `Ta reg)
-            else if op = 0b01 then (n := 0; data := 0; st := `Wr reg)
-            else st := `Idle)
-      | `Ta _ ->
-          out := Some false;
-          n := 16;
-          st := `Rd
-      | `Rd ->
-          if !n > 0 then (
-            out := Some ((!data lsr (!n - 1)) land 1 = 1);
-            decr n)
-          else (out := None; st := `Idle)
-      | `Wr reg ->
-          data := (!data lsl 1) lor b;
-          incr n;
-          if !n = 18 then (
-            if !data lsr 16 = 0b10 then regs.(reg) <- !data land 0xFFFF;
-            st := `Idle))
 
 (* MDC: 200 ns low, 200 ns high (12 + 12 cycles; 22.3.4: each at least
    160 ns, the period at least 400 ns). The controller changes MDIO
@@ -148,65 +94,6 @@ let mdio_absent () =
   check_eq "16 MDC rises (ST OP PHYAD REGAD TA)" show_int 16 (List.length (rises mdc));
   check_eq "MDC half periods (12 cycles), the last one too" show_ints [ 12 ] (uniq (diffs (List.map fst mdc)))
 
-(* ---------------- JTAG (IEEE 1149.1) ---------------- *)
-
-type tap =
-  | Tlr | Rti | Sel_dr | Cap_dr | Sh_dr | Ex1_dr | Pause_dr | Ex2_dr | Upd_dr
-  | Sel_ir | Cap_ir | Sh_ir | Ex1_ir | Pause_ir | Ex2_ir | Upd_ir
-
-(* Figure 6-1: the state after a TCK rise with TMS. *)
-let tap_next s tms =
-  match s, tms with
-  | Tlr, true -> Tlr | Tlr, false -> Rti
-  | Rti, true -> Sel_dr | Rti, false -> Rti
-  | Sel_dr, true -> Sel_ir | Sel_dr, false -> Cap_dr
-  | (Cap_dr | Sh_dr), true -> Ex1_dr | (Cap_dr | Sh_dr), false -> Sh_dr
-  | Ex1_dr, true -> Upd_dr | Ex1_dr, false -> Pause_dr
-  | Pause_dr, true -> Ex2_dr | Pause_dr, false -> Pause_dr
-  | Ex2_dr, true -> Upd_dr | Ex2_dr, false -> Sh_dr
-  | (Upd_dr | Upd_ir), true -> Sel_dr | (Upd_dr | Upd_ir), false -> Rti
-  | Sel_ir, true -> Tlr | Sel_ir, false -> Cap_ir
-  | (Cap_ir | Sh_ir), true -> Ex1_ir | (Cap_ir | Sh_ir), false -> Sh_ir
-  | Ex1_ir, true -> Upd_ir | Ex1_ir, false -> Pause_ir
-  | Pause_ir, true -> Ex2_ir | Pause_ir, false -> Pause_ir
-  | Ex2_ir, true -> Upd_ir | Ex2_ir, false -> Sh_ir
-
-(* A TAP with a 4-bit IR (capture 0101: 01 nearest TDO, 7.1.1), IDCODE
-   (0001, 32 bits), USER (1000, 13 bits) and BYPASS (1111). Capture and
-   shift on the rise, update on the fall in Update-xR, TDO from the fall
-   (4.5); TRST* low resets it (6.1.1.1). *)
-type tap_model = {
-  mutable st : tap;
-  mutable ir : int;
-  mutable ir_sr : int;
-  mutable dr_sr : int;
-  mutable user : int;
-  mutable rises_ : int;
-}
-
-let tap_model ~idcode ~stuck (w : world) =
-  let m = { st = Tlr; ir = 1; ir_sr = 0; dr_sr = 0; user = 0x0123; rises_ = 0 } in
-  let tdo = w.pin "tdo" and tck = watch w "tck" in
-  let dr_len () = match m.ir with 1 -> 32 | 8 -> 13 | _ -> 1 in
-  let tick () =
-    let _, rose, fell = tck () in
-    if not (w.lvl "trst") then m.st <- Tlr;
-    if rose then (
-      m.rises_ <- m.rises_ + 1;
-      let tdi = if w.lvl "tdi" then 1 else 0 in
-      (match m.st with
-      | Cap_ir -> m.ir_sr <- 0b0101
-      | Cap_dr -> m.dr_sr <- (match m.ir with 1 -> idcode | 8 -> m.user | _ -> 0)
-      | Sh_ir -> m.ir_sr <- (m.ir_sr lsr 1) lor (tdi lsl 3)
-      | Sh_dr -> m.dr_sr <- (m.dr_sr lsr 1) lor (tdi lsl (dr_len () - 1))
-      | _ -> ());
-      m.st <- tap_next m.st (w.lvl "tms");
-      if m.st = Tlr then m.ir <- 1);
-    if fell then (
-      (match m.st with Upd_ir -> m.ir <- m.ir_sr | Upd_dr -> if m.ir = 8 then m.user <- m.dr_sr | _ -> ());
-      tdo := Some (stuck || match m.st with Sh_ir -> m.ir_sr land 1 = 1 | Sh_dr -> m.dr_sr land 1 = 1 | _ -> true))
-  in
-  (m, tick)
 
 (* TCK: half_period 6, so 6 cycles low and 6 high (t_high at least 5).
    TMS and TDI change t_hold (2 cycles) after TCK's fall is issued: on the
@@ -415,70 +302,6 @@ let hdlc () =
   check_eq "the first" show_edges [ (2, false) ] (List.filteri (fun i _ -> i = 0) odd);
   check_eq "transmitter serving" show_status I.Busy (I.status c tx)
 
-(* ---------------- SSI and BiSS C ---------------- *)
-
-(* BiSS C CRC6: x^6 + x + 1 (0x43), start 0, over the data MSB first, sent
-   inverted. *)
-let crc6 bits = List.fold_left (fun r b -> let f = b <> ((r lsr 5) land 1 = 1) in ((r lsl 1) lxor if f then 0x03 else 0) land 0x3F) 0 bits
-
-type enc = {
-  mutable p : int;
-  mutable gray_ : bool;
-  mutable ack : int;
-  mutable never : bool; (* never answers *)
-  mutable ne : bool;
-  mutable nw : bool;
-  mutable bad_crc : bool;
-  mutable frames : int;
-  mutable held_low : bool; (* SLO held low (the encoder in its monoflop time) *)
-  mutable mark : int; (* a frame count the test counts from *)
-}
-
-let enc0 = { p = 0; gray_ = false; ack = 0; never = false; ne = true; nw = true; bad_crc = false; frames = 0; held_low = false; mark = 0 }
-
-(* The encoder: SLO high when ready. The first MA fall latches the
-   position. SSI: a bit on each rise from the first, MSB first, then low.
-   BiSS C: SLO stays high at the first rise, then from the second: Ack
-   ([ack] lows), Start, CDS (0), position, nE, nW, ~CRC6, then low. Then
-   low until MA has been high for t_m (or the BiSS timeout) = 20 us. *)
-let encoder ~biss ~nbits e0 (w : world) =
-  let e = { e0 with frames = 0 } in
-  let slo = w.pin "slo" and ma = watch w "ma" in
-  let st = ref `Idle and high_for = ref 0 in
-  slo := Some true;
-  e, fun () ->
-    let lv, rose, fell = ma () in
-    if e.held_low then slo := Some false else
-    match !st with
-    | `Idle ->
-        if fell then (
-          e.frames <- e.frames + 1;
-          let v = if e.gray_ then e.p lxor (e.p lsr 1) else e.p in
-          let pos = msb_bits nbits v in
-          st :=
-            `Shift
-              (if not biss then pos
-               else if e.never then List.init 1000 (fun i -> i = 0)
-               else
-                 let data = pos @ [ e.ne; e.nw ] in
-                 let c = crc6 data lxor 0x3F lxor if e.bad_crc then 1 else 0 in
-                 (true :: List.init e.ack (fun _ -> false)) @ [ true; false ] @ data @ msb_bits 6 c))
-    | `Shift l ->
-        (* MA high for 20 us mid-frame: the master gave up; back to ready *)
-        high_for := if lv && not rose then !high_for + 1 else 0;
-        if !high_for >= 1200 then (slo := Some true; st := `Idle)
-        else if rose then (
-          match l with
-          | b :: rest ->
-              slo := Some b;
-              st := `Shift rest
-          | [] ->
-              slo := Some false;
-              high_for := 0;
-              st := `Mono)
-    | `Mono ->
-        high_for := if lv then !high_for + 1 else 0;
-        if !high_for >= 1200 then (slo := Some true; st := `Idle)
 
 (* MA: ma_half 30, so 30 high and 30 low (1 MHz). Sampled on the fall:
    SSI reads the first fall (ready: 1), 13 bits, the 0 after the LSB:

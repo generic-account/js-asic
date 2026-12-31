@@ -1,0 +1,18 @@
+scenario 1 fuzz_bits_msb
+chip 0 bits
+inst bits_sender misc_fuzz.bits_sender o=8
+c write bits_sender q16 1234 16
+c start bits_sender bits_send
+lv 111111111000000011111111
+d 8
+s 59
+d 8
+s 19
+d 8
+s 19
+d 8
+s 198
+o write bits_sender q16 1234
+o start bits_sender bits_send -
+o status bits_sender - done
+end 300

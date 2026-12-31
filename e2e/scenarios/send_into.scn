@@ -1,0 +1,97 @@
+scenario 1 send_into
+chip 0 xchg
+inst spi_exchanger misc_paths.spi_exchanger s_sck=8 s_mosi=9 s_miso=0 s_cs=16
+c write spi_exchanger b a6 8
+c start spi_exchanger exchange
+lv 011111110100000011111111
+s 1
+d 16
+s 49
+d 8
+s 39
+d 8 9
+s 39
+d 8
+s 39
+d 8 9
+s 39
+d 8
+s 39
+d 8 9
+s 39
+d 8
+s 39
+d 8
+s 39
+d 8
+s 39
+d 8 9
+s 39
+d 8
+s 39
+d 8
+s 39
+d 8
+s 39
+d 8 9
+s 39
+d 8
+s 39
+d 8 9
+s 10
+d 16
+s 2336
+c read spi_exchanger rb 1
+o write spi_exchanger b a6
+o start spi_exchanger exchange -
+o read spi_exchanger rb 0
+o status spi_exchanger - done
+end 3000
+chip 1 xchg
+inst spi_exchanger misc_paths.spi_exchanger s_sck=8 s_mosi=9 s_miso=0 s_cs=16
+c write spi_exchanger b a6 8
+c start spi_exchanger exchange
+lv 111111110100000011111111
+s 1
+d 16
+s 49
+d 8
+s 39
+d 8 9
+s 39
+d 8
+s 39
+d 8 9
+s 39
+d 8
+s 39
+d 8 9
+s 39
+d 8
+s 39
+d 8
+s 39
+d 8
+s 39
+d 8 9
+s 39
+d 8
+s 39
+d 8
+s 39
+d 8
+s 39
+d 8 9
+s 39
+d 8
+s 39
+d 8 9
+s 10
+d 16
+s 2336
+c read spi_exchanger rb 1
+o write spi_exchanger b a6
+o start spi_exchanger exchange -
+o read spi_exchanger rb ff
+o status spi_exchanger - done
+end 3000

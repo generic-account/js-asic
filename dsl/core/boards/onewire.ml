@@ -222,7 +222,7 @@ let device () =
   let dq = pin "dq" in
   proc "onewire_device" [ (dq, `Od) ] (fun () ->
       let d0 = param "d0" 8 and d1 = param "d1" 8 in
-      let cmd = var "cmd" 8 and func = var "func" 8 in
+      let cmd = result "cmd" 8 and func = result "func" 8 in
       let bit_r = var "bit_r" 1 and sh = var "sh" 16 and cnt = var "cnt" 16 in
       let low400 = stable_for (is_low dq) 24_000 and dq_high = is_high dq and fall = falls dq in
       let c = code "d:" in

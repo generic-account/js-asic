@@ -1,0 +1,113 @@
+scenario 1 fuzz_stream_bit
+chip 0 streambit
+inst s_sender misc_fuzz.s_sender o=8
+inst s_receiver misc_fuzz.s_receiver i=0
+c push s_sender inb 10 8
+c start s_receiver s1_recv
+c start s_sender s1_send
+lv 111111111000000011111111
+s 50
+d 0 8
+s 159
+d 0 8
+s 39
+d 0 8
+s 159
+d 0 8
+s 1588
+c pop s_receiver outb 8
+c pop s_receiver log 16
+c push s_sender inb 10 8
+c push s_sender inb 22 8
+c push s_sender inb 33 8
+c start s_receiver s3_recv
+c start s_sender s3_send
+s 51
+d 0 8
+s 159
+d 0 8
+s 39
+d 0 8
+s 159
+d 0 8
+s 39
+d 0 8
+s 119
+d 0 8
+s 39
+d 0 8
+s 79
+d 0 8
+s 79
+d 0 8
+s 79
+d 0 8
+s 79
+d 0 8
+s 119
+d 0 8
+s 948
+c pop s_receiver outb 8
+c pop s_receiver outb 8
+c pop s_receiver outb 8
+c pop s_receiver log 16
+c push s_sender inb 10 8
+c push s_sender inb 22 8
+c push s_sender inb 33 8
+c start s_receiver f3_recv
+c start s_sender f3_send
+s 51
+d 0 8
+s 199
+d 0 8
+s 39
+d 0 8
+s 159
+d 0 8
+s 39
+d 0 8
+s 119
+d 0 8
+s 39
+d 0 8
+s 79
+d 0 8
+s 79
+d 0 8
+s 79
+d 0 8
+s 79
+d 0 8
+s 119
+d 0 8
+s 908
+c pop s_receiver outb 8
+c pop s_receiver outb 8
+c pop s_receiver outb 8
+c pop s_receiver log 16
+o push s_sender inb 10
+o start s_receiver s1_recv -
+o start s_sender s1_send -
+o pop s_receiver outb 10
+o pop s_receiver log 0
+o push s_sender inb 10
+o push s_sender inb 22
+o push s_sender inb 33
+o start s_receiver s3_recv -
+o start s_sender s3_send -
+o pop s_receiver outb 10
+o pop s_receiver outb 22
+o pop s_receiver outb 33
+o pop s_receiver log 0
+o push s_sender inb 10
+o push s_sender inb 22
+o push s_sender inb 33
+o start s_receiver f3_recv -
+o start s_sender f3_send -
+o pop s_receiver outb 10
+o pop s_receiver outb 22
+o pop s_receiver outb 33
+o pop s_receiver log 0
+o status s_sender - done
+o status s_receiver - done
+end 6000

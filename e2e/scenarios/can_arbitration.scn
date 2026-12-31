@@ -1,0 +1,245 @@
+scenario 1 can_arbitration
+chip 0 can_a
+inst can_node can.can_node can_tx=9 can_rx=0
+c push can_node tx_queue 918000015a00000000000000 99
+c start can_node node
+lv 111111110100000011111111
+s 1347
+d 0 9
+s 359
+d 0 9
+s 119
+d 0 9
+s 599
+d 0 9
+s 119
+d 0 9
+s 599
+d 0 9
+s 119
+d 0 9
+s 359
+d 0 9
+s 119
+d 0 9
+s 479
+d 0 9
+s 119
+d 0 9
+s 239
+d 0 9
+s 119
+d 0 9
+s 359
+d 0 9
+s 239
+d 0 9
+s 119
+d 0 9
+s 119
+d 0 9
+s 239
+d 0 9
+s 119
+d 0 9
+s 479
+d 0 9
+s 359
+d 0 9
+s 599
+d 0 9
+s 119
+d 0 9
+s 119
+d 0 9
+s 239
+d 0 9
+s 119
+d 0 9
+s 1360
+d 0 9
+s 359
+d 0 9
+s 119
+d 0 9
+s 239
+d 0 9
+s 119
+d 0 9
+s 359
+d 0 9
+s 239
+d 0 9
+s 599
+d 0 9
+s 119
+d 0 9
+s 119
+d 0 9
+s 119
+d 0 9
+s 119
+d 0 9
+s 119
+d 0 9
+s 119
+d 0 9
+s 239
+d 0 9
+s 119
+d 0 9
+s 119
+d 0 9
+s 599
+d 0 9
+s 239
+d 0 9
+s 239
+d 0 9
+s 119
+d 0 9
+s 239
+d 0 9
+s 239
+d 0 9
+s 239
+d 0 9
+s 242
+d 0 9
+s 119
+d 0 9
+s 45167
+c pop can_node rx_frames 99
+c read can_node pending 0
+c read can_node tx_errors 0
+c read can_node rx_errors 0
+o push can_node tx_queue 918000015a00000000000000
+o start can_node node -
+o pop can_node rx_frames 800000021234000000000000
+o read can_node pending 0
+o read can_node tx_errors 0
+o read can_node rx_errors 0
+o status can_node - busy
+end 60000
+chip 1 can_b
+inst can_node can.can_node can_tx=9 can_rx=0
+c push can_node tx_queue 800000021234000000000000 99
+c start can_node node
+lv 111111110100000011111111
+s 1347
+d 0 9
+s 359
+d 0 9
+s 119
+d 0 9
+s 599
+d 0 9
+s 119
+d 0 9
+s 599
+d 0 9
+s 119
+d 0 9
+s 359
+d 0 9
+s 119
+d 0 9
+s 479
+d 0 9
+s 119
+d 0 9
+s 239
+d 0 9
+s 119
+d 0 9
+s 359
+d 0 9
+s 239
+d 0 9
+s 119
+d 0 9
+s 119
+d 0 9
+s 239
+d 0 9
+s 119
+d 0 9
+s 479
+d 0 9
+s 359
+d 0 9
+s 599
+d 0 9
+s 119
+d 0 9
+s 119
+d 0 9
+s 239
+d 0 9
+s 119
+d 0 9
+s 1360
+d 0 9
+s 359
+d 0 9
+s 119
+d 0 9
+s 239
+d 0 9
+s 119
+d 0 9
+s 359
+d 0 9
+s 239
+d 0 9
+s 599
+d 0 9
+s 119
+d 0 9
+s 119
+d 0 9
+s 119
+d 0 9
+s 119
+d 0 9
+s 119
+d 0 9
+s 119
+d 0 9
+s 239
+d 0 9
+s 119
+d 0 9
+s 119
+d 0 9
+s 599
+d 0 9
+s 239
+d 0 9
+s 239
+d 0 9
+s 119
+d 0 9
+s 239
+d 0 9
+s 239
+d 0 9
+s 239
+d 0 9
+s 242
+d 0 9
+s 119
+d 0 9
+s 45167
+c pop can_node rx_frames 99
+c read can_node pending 0
+c read can_node tx_errors 0
+c read can_node rx_errors 0
+o push can_node tx_queue 800000021234000000000000
+o start can_node node -
+o pop can_node rx_frames 918000015a00000000000000
+o read can_node pending 0
+o read can_node tx_errors 0
+o read can_node rx_errors 0
+o status can_node - busy
+end 60000

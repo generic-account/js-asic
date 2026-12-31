@@ -1,13 +1,15 @@
-(* A core process placed like an old instance, as the image builder takes
-   it (Barrel.inst): the old instance gives the pins' chip ports and the
-   host interface's IR ids (the image's regs, FIFOs and pins are the old
-   process's, by name), the core process the code (core_lower.ml), the
-   schedule check (core_time.ml) its slots. *)
+(* A core process placed for the image builder (Barrel.inst): either a
+   core board's instance (Jscore.Board, W10a: its pins' chip pins, its own
+   regs and channels as the host interface) or, until W10c, an old
+   instance (the old process's pins and IR ids, by name). The core process
+   gives the code (core_lower.ml), the schedule check (core_time.ml) its
+   slots. *)
 open Protodsl
 module B = Js_asic.Bisa
 module Co = Jscore.Core
 
 let port_of_phys = function Ir.Ui i -> B.port_of_pin ~bank:0 i | Uo i -> B.port_of_pin ~bank:1 i | Uio i -> B.port_of_pin ~bank:2 i
+let port_of_index i = if i < 8 then B.port_of_pin ~bank:0 i else if i < 16 then B.port_of_pin ~bank:1 (i - 8) else B.port_of_pin ~bank:2 (i - 16)
 
 (* a pin's chip pin: Core_interp.placement (a copy's source too) *)
 let placement ~copies ii (p : Co.pin) = Option.map snd (Jscore.Core_interp.placement ~copies ii p.p_name)
@@ -26,6 +28,39 @@ let place ?(min_period = []) ?(copies = []) (ii : Ir.instance) : Core_lower.plac
     chan_id = (fun n -> Hashtbl.fold (fun id (c : Ir.channel) acc -> if c.chan_name = n then Some id else acc) chans None);
     min_period = (fun n -> List.assoc_opt n min_period);
   }
+
+(* ---- a core board's instance (W10a) ----
+   Its host interface is the process's own: its params and results (a
+   wide one is its words name, name#1, ...: Core.Host; the id is word 0's
+   reg), its channels (16-bit words: the host driver packs, docs/arch.md
+   section 7 c). *)
+let host_regs (pr : Co.process) =
+  let base = List.filter (fun (r : Co.reg) -> (r.r_kind = `Param || r.r_kind = `Result) && snd (Co.Host.word r.r_name) = 0) pr.regs in
+  List.map
+    (fun (r : Co.reg) ->
+      let parts = List.filter (fun (q : Co.reg) -> fst (Co.Host.word q.r_name) = r.r_name && (q.r_kind = `Param || q.r_kind = `Result)) pr.regs in
+      let top = List.fold_left (fun acc (q : Co.reg) -> max acc (snd (Co.Host.word q.r_name))) 0 parts in
+      let w_top = List.fold_left (fun acc (q : Co.reg) -> if snd (Co.Host.word q.r_name) = top then q.r_width else acc) 16 parts in
+      ((match r.r_kind with `Param -> Ir.Param | _ -> Ir.Result), r.r_name, r.r_id, (16 * top) + w_top))
+    base
+
+let place_core ?(min_period = []) (i : Jscore.Board.inst) : Core_lower.place =
+  let regs = host_regs i.pr in
+  {
+    port =
+      (fun (p : Co.pin) ->
+        match List.assoc_opt p.p_name i.at with
+        | Some x -> port_of_index x
+        | None -> raise (Core_lower.Unsupported (Printf.sprintf "pin %s: not placed (%s)" p.p_name i.name)));
+    reg_id = (fun n -> List.find_map (fun (_, name, id, _) -> if name = n then Some id else None) regs);
+    chan_id = (fun n -> List.find_map (fun (c : Co.chan) -> if c.c_name = n then Some c.c_id else None) i.pr.chans);
+    min_period = (fun n -> List.assoc_opt n min_period);
+  }
+
+let member_core (i : Jscore.Board.inst) : Jscompile.Barrel_image.member =
+  let chans = Hashtbl.create 4 in
+  List.iter (fun (c : Co.chan) -> Hashtbl.replace chans c.c_id { Ir.chan_name = c.c_name; chan_id = c.c_id; chan_width = 16; chan_depth = c.depth; to_host = c.to_host }) i.pr.chans;
+  { m_regs = host_regs i.pr; m_chans = chans; m_pins = List.map snd i.at }
 
 (* the host interface the old process has and the core one lacks (names): the bench drives these *)
 let missing (ii : Ir.instance) (pr : Co.process) =
@@ -48,12 +83,13 @@ type compiled = { inst : Jscompile.Barrel.inst; prog : Core_lower.program option
 let bank (prs : (Ir.instance * Co.process) list) =
   Core_lower.bank (List.concat_map (fun ((ii : Ir.instance), pr) -> List.map (fun (p, c) -> (ii.i_name ^ "." ^ p, c)) (Core_lower.codes pr)) prs)
 
-let compile ?min_period ?packed ?share ?copies ~board (ii : Ir.instance) (pr : Co.process) =
-  let base = { Jscompile.Barrel.board; name = ii.i_name; process = ii.process.p_name; lowered = None; error = None; a_words = 0; slots_a = None; alone_a = None; hot_a = None; roundtrip = []; unchecked = None } in
-  match missing ii pr with
-  | _ :: _ as l -> { inst = { base with error = Some ("core: host names missing: " ^ String.concat ", " l) }; prog = None; slots = None; why = ""; take = None }
-  | [] -> (
-      match Core_lower.lower ?packed ?share (place ?min_period ?copies ii) pr with
+(* [name]: the instance's, [process]: the image's process name (its code
+   key: equal instances share code) *)
+let base ~board ~name ~process = { Jscompile.Barrel.board; name; process; lowered = None; error = None; a_words = 0; slots_a = None; alone_a = None; hot_a = None; roundtrip = []; unchecked = None }
+
+let compile_place ?packed ?share ~board ~name ~process (place : Core_lower.place) (pr : Co.process) =
+  let base = base ~board ~name ~process in
+      match Core_lower.lower ?packed ?share place pr with
       | exception Core_lower.Unsupported m -> { inst = { base with error = Some ("core: " ^ m) }; prog = None; slots = None; why = ""; take = None }
       | pg ->
           let slots, r = Core_time.slots pg in
@@ -84,28 +120,85 @@ let compile ?min_period ?packed ?share ?copies ~board (ii : Ir.instance) (pr : C
             slots;
             why;
             take = (match slots with Some _ -> Some r.take | None -> None);
-          })
+          }
 
-(* a program's instances: those [lookup] gives a core process for
-   (process, min_period) compiled from it, the others kept as [old] has
-   them; one coder bank for the image over every core process's codes.
-   Returns each instance (with its core compile, if any), the bank's words
-   (the image's [bank]) and the rows the codes use. *)
+let compile ?min_period ?packed ?share ?copies ~board (ii : Ir.instance) (pr : Co.process) =
+  match missing ii pr with
+  | _ :: _ as l -> { inst = { (base ~board ~name:ii.i_name ~process:ii.process.p_name) with error = Some ("core: host names missing: " ^ String.concat ", " l) }; prog = None; slots = None; why = ""; take = None }
+  | [] -> compile_place ?packed ?share ~board ~name:ii.i_name ~process:ii.process.p_name (place ?min_period ?copies ii) pr
+
+(* the word budget: past it (the program's words, less [reserve] for the
+   boot and the first starts' copies), the core instances share code
+   (Core_lower.share_code), the largest first, each kept only if its
+   slots stay; CORE_SHARE=1 shares every one. [insts]: each instance and
+   its core compile; [recompile k] compiles instance k with sharing *)
+let budget (insts : (Jscompile.Barrel.inst * compiled option) list) (recompile : int -> compiled option) =
+  let reserve = 48 in
+  let words_of l = List.fold_left (fun a ((i : Jscompile.Barrel.inst), _) -> a + i.a_words) 0 l in
+  let force = Sys.getenv_opt "CORE_SHARE" = Some "1" in
+  if (not force) && words_of insts <= Jscompile.Barrel_image.prog_words - reserve then insts
+  else
+    let order = List.sort (fun (_, (a : Jscompile.Barrel.inst)) (_, b) -> compare b.a_words a.a_words) (List.mapi (fun k (i, _) -> (k, i)) insts) in
+    let rank = function Some k -> k | None -> 9 in
+    List.fold_left
+      (fun cur (k, _) ->
+        if (not force) && words_of cur <= Jscompile.Barrel_image.prog_words - reserve then cur
+        else
+          match List.nth cur k with
+          | _, Some (c : compiled) -> (
+              match recompile k with
+              | Some c' ->
+                  if Sys.getenv_opt "CORE_SHARE_DEBUG" <> None then
+                    Printf.eprintf "share %s: words %d -> %d, slots %s -> %s%s %s\n" c.inst.name c.inst.a_words c'.inst.a_words
+                      (match c.slots with Some k -> string_of_int k | None -> ">8") (match c'.slots with Some k -> string_of_int k | None -> ">8")
+                      (match c'.inst.error with Some m -> " " ^ m | None -> "") c'.why;
+                  if c'.inst.error = None && c'.inst.a_words < c.inst.a_words && rank c'.slots <= rank c.slots then List.mapi (fun j x -> if j = k then (c'.inst, Some c') else x) cur else cur
+              | None -> cur)
+          | _ -> cur)
+      insts order
+
+let wiring_error placed phn =
+  match (Co.Wiring.shared_drive placed, Co.Wiring.shared_port placed) with
+  | Some (ph, names), _ -> Some (Printf.sprintf "pin %s driven by %s (one driver a pin: tie two pins on the board)" (phn ph) (String.concat " and " names))
+  | None, Some (ph, names) -> Some (Printf.sprintf "pin %s a port of %s (one port user a pin: a chip pin is one port; tie two pins on the board)" (phn ph) (String.concat " and " names))
+  | None, None -> None
+
+(* a core board (W10a): every instance compiled (Registry's min_period by
+   [min_period] of the instance's registry name), one coder bank for the
+   image. Returns each instance's image member and compile, the bank's
+   words and the rows the codes use. *)
+let compile_board ?(min_period = fun (_ : string) -> []) (b : Jscore.Board.t) =
+  let board = b.b_name in
+  let prs = List.map (fun (i : Jscore.Board.inst) -> (i, i.pr)) b.insts in
+  let words, rows, packed, err =
+    match Core_lower.bank (List.concat_map (fun ((i : Jscore.Board.inst), pr) -> List.map (fun (p, c) -> (i.name ^ "." ^ p, c)) (Core_lower.codes pr)) prs) with
+    | Ok (w, n, f) -> (w, n, Some f, None)
+    | Error m -> ([], 0, None, Some ("bank: " ^ m))
+  in
+  let err = match wiring_error (Jscore.Board.placed b) Jscore.Board.pin_name with Some m -> Some m | None -> err in
+  let one ?share (i : Jscore.Board.inst) =
+    match err with
+    | Some m -> { inst = { (base ~board ~name:i.name ~process:i.key) with error = Some ("core: " ^ m) }; prog = None; slots = None; why = ""; take = None }
+    | None -> compile_place ?packed ?share ~board ~name:i.name ~process:i.key (place_core ~min_period:(min_period i.key) i) i.pr
+  in
+  let insts = List.map (fun i -> let c = one i in (c.inst, Some c)) b.insts in
+  let insts = budget insts (fun k -> if err = None then Some (one ~share:true (List.nth b.insts k)) else None) in
+  (List.map2 (fun i (_, c) -> (member_core i, Option.get c)) b.insts insts, (if List.for_all (( = ) 0) words then [] else words), rows)
+
+(* an old program's instances (until W10c): those [lookup] gives a core
+   process for (process, min_period) compiled from it, the others kept as
+   [old] has them; one coder bank for the image over every core process's
+   codes. Returns each instance (with its core compile, if any), the
+   bank's words (the image's [bank]) and the rows the codes use. *)
 let compile_program ~lookup ~board (ir : Ir.program) (old : Jscompile.Barrel.inst list) =
   let cores = List.map (fun ii -> (ii, lookup ii)) ir.instances in
   let prs = List.filter_map (fun (ii, x) -> Option.map (fun (pr, _) -> (ii, pr)) x) cores in
   let words, rows, packed, err =
     match bank prs with Ok (w, n, f) -> (w, n, Some f, None) | Error m -> ([], 0, None, Some ("bank: " ^ m))
   in
-  (* one driver a pin, one port user a pin (Co.Wiring): the image is refused *)
   let placed = List.map (fun ((ii : Ir.instance), pr) -> (ii.i_name, pr, placement ~copies:ir.copies ii)) prs in
   let phn = function Ir.Ui i -> Printf.sprintf "ui%d" i | Uo i -> Printf.sprintf "uo%d" i | Uio i -> Printf.sprintf "uio%d" i in
-  let err =
-    match (Co.Wiring.shared_drive placed, Co.Wiring.shared_port placed) with
-    | Some (ph, names), _ -> Some (Printf.sprintf "pin %s driven by %s (one driver a pin: tie two pins on the board)" (phn ph) (String.concat " and " names))
-    | None, Some (ph, names) -> Some (Printf.sprintf "pin %s a port of %s (one port user a pin: a chip pin is one port; tie two pins on the board)" (phn ph) (String.concat " and " names))
-    | None, None -> err
-  in
+  let err = match wiring_error placed phn with Some m -> Some m | None -> err in
   let insts =
     List.map2
       (fun (ii, x) (bi : Jscompile.Barrel.inst) ->
@@ -119,31 +212,7 @@ let compile_program ~lookup ~board (ir : Ir.program) (old : Jscompile.Barrel.ins
                 (c.inst, Some c)))
       cores old
   in
-  (* the word budget: past it (the program's words, less [reserve] for the
-     boot and the first starts' copies), the core instances share code
-     (Core_lower.share_code), the largest first, each kept only if its
-     slots stay; CORE_SHARE=1 shares every one *)
-  let reserve = 48 in
-  let words_of l = List.fold_left (fun a ((i : Jscompile.Barrel.inst), _) -> a + i.a_words) 0 l in
-  let force = Sys.getenv_opt "CORE_SHARE" = Some "1" in
   let insts =
-    if (not force) && words_of insts <= Jscompile.Barrel_image.prog_words - reserve then insts
-    else
-      let order = List.sort (fun (_, (a : Jscompile.Barrel.inst)) (_, b) -> compare b.a_words a.a_words) (List.mapi (fun k (i, _) -> (k, i)) insts) in
-      let rank = function Some k -> k | None -> 9 in
-      List.fold_left
-        (fun cur (k, _) ->
-          if (not force) && words_of cur <= Jscompile.Barrel_image.prog_words - reserve then cur
-          else
-            match (List.nth cur k, List.nth cores k) with
-            | (_, Some (c : compiled)), (ii, Some (pr, min_period)) ->
-                let c' = compile ~min_period ?packed ~share:true ~copies:ir.copies ~board ii pr in
-                if Sys.getenv_opt "CORE_SHARE_DEBUG" <> None then
-                  Printf.eprintf "share %s: words %d -> %d, slots %s -> %s%s %s\n" ii.i_name c.inst.a_words c'.inst.a_words
-                    (match c.slots with Some k -> string_of_int k | None -> ">8") (match c'.slots with Some k -> string_of_int k | None -> ">8")
-                    (match c'.inst.error with Some m -> " " ^ m | None -> "") c'.why;
-                if c'.inst.error = None && c'.inst.a_words < c.inst.a_words && rank c'.slots <= rank c.slots then List.mapi (fun j x -> if j = k then (c'.inst, Some c') else x) cur else cur
-            | _ -> cur)
-        insts order
+    budget insts (fun k -> match List.nth cores k with ii, Some (pr, min_period) -> Some (compile ~min_period ?packed ~share:true ~copies:ir.copies ~board ii pr) | _ -> None)
   in
   (insts, (if List.for_all (( = ) 0) words then [] else words), rows)

@@ -6,6 +6,7 @@
 open Protodsl
 open Dut
 open Harness
+include E2e_peers.Peers (* the device models (e2e/peers), re-exported for their users (verif/oracle) *)
 module I = Interp
 
 let ui = Proto.ui and uo = Proto.uo and uio = Proto.uio
@@ -270,87 +271,6 @@ let i2c_pair () =
 
 (* ---------------- probe_and_can: SWD and CAN side by side ---------------- *)
 
-(* An SWD target model (ADIv5.2 B4), on SWCLK rises (the wire level in the
-   rise's cycle). A request starts with a 1 at a rise: Start APnDP RnW A2
-   A3 Par Stop Park (rises 1..8), turnaround (9), ACK (10..12, ours, LSB
-   first: OK = 1,0,0). A read with OK: RDATA (13..44) and its even parity
-   (45), ours, then turnaround (46). A write with OK: turnaround (13),
-   WDATA (14..45), parity (46), the host's 8 idle bits (47..54). WAIT and
-   FAULT: turnaround (13), the end. Our bits change the cycle after the
-   rise before theirs, as a target that changes on the rising edge. *)
-type swd_resp = Ok_read of int | Ok_write | Wait | Bad_parity of int
-
-type swd_model = {
-  mutable n : int; (* rise in the frame; 0: between frames *)
-  mutable req : bool list;
-  mutable resp : swd_resp list;
-  mutable cur : swd_resp;
-  mutable out : bool option; (* what we drive *)
-  mutable sent : bool list; (* our bits still to drive after the next rise *)
-  mutable wbits : bool list;
-  mutable requests : (int * int * int * bool) list; (* apndp, rnw, a[3:2], parity good *)
-  mutable writes : (int * bool) list; (* wdata, parity good *)
-  mutable len : int;
-  mutable prev_clk : bool;
-  mutable clash : bool;
-}
-
-let swd_model resp =
-  { n = 0; req = []; resp; cur = Wait; out = None; sent = []; wbits = []; requests = []; writes = []; len = 0; prev_clk = false; clash = false }
-
-let parity l = List.fold_left ( <> ) false l
-
-let swd_step m (o : I.out array) =
-  let clk = o.(I.index (uo 0)).value in
-  let host = o.(I.index (uio 0)) in
-  if host.enable && m.out <> None then m.clash <- true;
-  if clk && not m.prev_clk then (
-    let b = if host.enable then host.value else true in
-    if m.n = 0 then (if b then (m.n <- 1; m.req <- [ true ]))
-    else (
-      m.n <- m.n + 1;
-      if m.n <= 8 then m.req <- m.req @ [ b ];
-      if m.n >= 14 && m.n <= 46 && m.cur = Ok_write then m.wbits <- m.wbits @ [ b ]);
-    (match m.n with
-    | 8 -> (
-        match m.req with
-        | [ _; ap; rnw; a2; a3; par; _; _ ] ->
-            let bit x = if x then 1 else 0 in
-            m.requests <- m.requests @ [ (bit ap, bit rnw, bit a2 + (2 * bit a3), par = parity [ ap; rnw; a2; a3 ]) ];
-            (match m.resp with r :: rest -> m.cur <- r; m.resp <- rest | [] -> m.cur <- Wait);
-            let ack = match m.cur with Wait -> [ false; true; false ] | _ -> [ true; false; false ] in
-            let data =
-              match m.cur with
-              | Ok_read d -> lsb_bits 32 d @ [ parity (lsb_bits 32 d) ]
-              | Bad_parity d -> lsb_bits 32 d @ [ not (parity (lsb_bits 32 d)) ]
-              | _ -> []
-            in
-            m.sent <- ack @ data;
-            m.len <- (match m.cur with Ok_read _ | Bad_parity _ -> 46 | Ok_write -> 54 | Wait -> 13)
-        | _ -> ())
-    | _ -> ());
-    (* after rise 9 .. : our next bit, or release *)
-    if m.n >= 9 then (
-      match m.sent with
-      | b :: rest when m.n >= 9 ->
-          m.out <- Some b;
-          m.sent <- rest
-      | _ -> m.out <- None);
-    if m.n = 46 && m.cur = Ok_write then m.writes <- m.writes @ [ (of_lsb_bits (List.filteri (fun i _ -> i < 32) m.wbits), List.nth m.wbits 32 = parity (List.filteri (fun i _ -> i < 32) m.wbits)) ];
-    if m.n >= 8 && m.n = m.len then (m.n <- 0; m.wbits <- []; m.out <- None));
-  m.prev_clk <- clk
-
-(* The model drives from the cycle after the rise: it decides in cycle c
-   (from the chip's drive in c) what it drives in c + 1. A peer
-   (Harness.peer: a copy per side in the e2e). *)
-let swd_target resp (w : world) =
-  let m = swd_model resp in
-  let swdio = w.pin "swdio" and pending = ref None in
-  ( m,
-    fun () ->
-      swdio := !pending;
-      swd_step m (w.outs ());
-      pending := m.out )
 
 (* A reference CAN encoder (ISO 11898-1), as in test_interp.ml: SOF to
    the CRC, stuffed; a standard data frame. *)

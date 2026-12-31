@@ -1,0 +1,18 @@
+scenario 1 flag_fuzz_hold
+chip 0 hold
+inst holder misc_fuzz.holder o=8
+c write holder p8 0 8
+c start holder hold_between
+lv 111111111000000011111111
+d 8
+s 159
+d 8
+s 29
+d 8
+s 139
+d 8
+s 168
+o write holder p8 0
+o start holder hold_between -
+o status holder - done
+end 500

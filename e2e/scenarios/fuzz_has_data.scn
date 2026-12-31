@@ -1,0 +1,13 @@
+scenario 1 fuzz_has_data
+chip 0 hasdata
+inst has_dater misc_fuzz.has_dater 
+c push has_dater inq 7 16
+c start has_dater has_data_only
+lv 111111110000000011111111
+s 99
+c pop has_dater log 16
+o push has_dater inq 7
+o start has_dater has_data_only -
+o pop has_dater log 1
+o status has_dater - done
+end 100

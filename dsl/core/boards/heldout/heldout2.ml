@@ -1,2 +1,3 @@
 (* Held-out set 2: its protocols' core boards, (old process name, make, min_period) *)
-let all = Microwire.all @ Dht22.all @ Rc5.all @ Hd44780.all @ Quad_enc.all @ Rffe.all @ Pdm.all @ Cbm_iec.all @ Mdb.all @ Sdi12.all @ Knx_tp1.all @ Pt2262.all @ Profibus.all @ Iolink.all @ Cjtag.all
+let protocols = [ ("microwire", Microwire.all); ("dht22", Dht22.all); ("rc5", Rc5.all); ("hd44780", Hd44780.all); ("quad_enc", Quad_enc.all); ("rffe", Rffe.all); ("pdm", Pdm.all); ("cbm_iec", Cbm_iec.all); ("mdb", Mdb.all); ("sdi12", Sdi12.all); ("knx_tp1", Knx_tp1.all); ("pt2262", Pt2262.all); ("profibus", Profibus.all); ("iolink", Iolink.all); ("cjtag", Cjtag.all) ]
+let all = List.concat_map snd protocols

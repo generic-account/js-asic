@@ -1,0 +1,107 @@
+scenario 1 onewire_pullup
+chip 0 onewire_board
+inst onewire_master onewire.onewire_master dq=16 spu=8
+c write onewire_master rom_command 0 2
+c write onewire_master writes 1 8
+c write onewire_master reads 0 8
+c write onewire_master pullup 1770 26
+c push onewire_master tx_bytes 44 8
+c start onewire_master command
+lv 111111110000000011111111
+s 3
+d 16
+s 28800
+d 16
+s 1799
+d 16
+s 7199
+d 16
+s 19807
+d 16
+s 3599
+d 16
+s 599
+d 16
+s 3599
+d 16
+s 599
+d 16
+s 359
+d 16
+s 3839
+d 16
+s 359
+d 16
+s 3839
+d 16
+s 3599
+d 16
+s 599
+d 16
+s 3599
+d 16
+s 599
+d 16
+s 359
+d 16
+s 3839
+d 16
+s 359
+d 16
+s 3839
+d 16
+s 3599
+d 16
+s 599
+d 16
+s 3599
+d 16
+s 599
+d 16
+s 359
+d 16
+s 3839
+d 16
+s 3599
+d 16
+s 599
+d 16
+s 3599
+d 16
+s 599
+d 16
+s 3599
+d 16
+s 599
+d 16
+s 359
+d 16
+s 3839
+d 16
+s 3599
+d 16
+s 601
+d 8
+s 6002
+d 8
+s 1
+o write onewire_master rom_command 0
+o write onewire_master writes 1
+o write onewire_master reads 0
+o write onewire_master pullup 1770
+o push onewire_master tx_bytes 44
+o start onewire_master command -
+o status onewire_master - done
+end 130820
+chip 1 onewire_board
+inst onewire_master onewire.onewire_master dq=16 spu=8
+c start onewire_master reset
+lv 111111110000000011111111
+s 3
+d 16
+s 28800
+d 16
+s 28804
+o start onewire_master reset -
+o status onewire_master - failed 1
+end 57610

@@ -1,0 +1,166 @@
+scenario 1 ssi
+chip 0 encoder_board
+inst encoder_master biss.encoder_master ma=8 slo=0
+closed ma 8
+closed slo 0
+peer
+c write encoder_master ma_half 1e 9
+c write encoder_master position_bits d 6
+c write encoder_master gray 0 1
+c start encoder_master read_ssi
+lv 111111111000000011111111
+s 31
+d 8
+s 29
+d 8
+s 29
+d 8
+s 29
+d 8
+s 29
+d 8
+s 29
+d 8
+d 0
+s 28
+d 8
+s 29
+d 8
+d 0
+s 28
+d 8
+s 29
+d 8
+d 0
+s 28
+d 8
+s 29
+d 8
+d 0
+s 28
+d 8
+s 29
+d 8
+d 0
+s 28
+d 8
+s 29
+d 8
+d 0
+s 28
+d 8
+s 29
+d 8
+s 29
+d 8
+s 29
+d 8
+s 29
+d 8
+s 29
+d 8
+s 29
+d 8
+s 29
+d 8
+d 0
+s 28
+d 8
+s 29
+d 8
+s 29
+d 8
+s 29
+d 8
+s 29
+d 8
+s 29
+c read encoder_master position 1
+d 8
+s 1199
+d 0
+s 99
+c write encoder_master gray 1 1
+c start encoder_master read_ssi
+s 32
+d 8
+s 29
+d 8
+d 0
+s 28
+d 8
+s 29
+d 8
+d 0
+s 28
+d 8
+s 29
+d 8
+d 0
+s 28
+d 8
+s 29
+d 8
+s 29
+d 8
+s 29
+d 8
+s 29
+d 8
+s 29
+d 8
+d 0
+s 28
+d 8
+s 29
+d 8
+d 0
+s 28
+d 8
+s 29
+d 8
+s 29
+d 8
+s 29
+d 8
+s 29
+d 8
+s 29
+d 8
+d 0
+s 28
+d 8
+s 29
+d 8
+d 0
+s 28
+d 8
+s 29
+d 8
+s 29
+d 8
+s 29
+d 8
+s 29
+d 8
+s 29
+d 8
+s 29
+d 8
+s 29
+d 8
+s 19
+c read encoder_master position 1
+c start encoder_master read_ssi
+s 6001
+o write encoder_master ma_half 1e
+o write encoder_master position_bits d
+o write encoder_master gray 0
+o start encoder_master read_ssi -
+o read encoder_master position 1abc
+o write encoder_master gray 1
+o start encoder_master read_ssi -
+o read encoder_master position f0f
+o start encoder_master read_ssi -
+o status encoder_master - failed 0
+end 9125

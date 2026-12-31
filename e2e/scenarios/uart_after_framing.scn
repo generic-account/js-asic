@@ -1,0 +1,37 @@
+scenario 1 uart_after_framing
+chip 0 uart
+inst transmitter uart.transmitter tx=8
+inst receiver uart.receiver rx=0
+c write receiver baud_divisor 10 16
+c start receiver receive_bytes
+lv 111111111000000011111111
+s 99
+d 0
+s 175
+d 0
+s 7
+d 0
+s 31
+d 0
+s 15
+d 0
+s 15
+d 0
+s 31
+d 0
+s 15
+d 0
+s 15
+d 0
+s 31
+d 0
+s 555
+c pop receiver rx_data 9
+c pop receiver rx_data 9
+o write receiver baud_divisor 10
+o start receiver receive_bytes -
+o pop receiver rx_data 102
+o pop receiver rx_data 5a
+o status transmitter - idle
+o status receiver - busy
+end 1000

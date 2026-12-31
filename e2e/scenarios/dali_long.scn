@@ -1,0 +1,121 @@
+scenario 1 dali_long
+chip 0 dali_monitor
+inst monitor dali.monitor dali_rx=0
+c start monitor listen
+lv 111111110000000011111111
+s 999
+d 0
+s 24999
+d 0
+s 49999
+d 0
+s 24999
+d 0
+s 24999
+d 0
+s 24999
+d 0
+s 24999
+d 0
+s 24999
+d 0
+s 24999
+d 0
+s 24999
+d 0
+s 24999
+d 0
+s 24999
+d 0
+s 24999
+d 0
+s 24999
+d 0
+s 24999
+d 0
+s 49999
+d 0
+s 24999
+d 0
+s 24999
+d 0
+s 49999
+d 0
+s 24999
+d 0
+s 24999
+d 0
+s 49999
+d 0
+s 49999
+d 0
+s 24999
+d 0
+s 24999
+d 0
+s 24999
+d 0
+s 24999
+d 0
+s 24999
+d 0
+s 24999
+d 0
+s 49999
+d 0
+s 49999
+d 0
+s 49999
+d 0
+s 49999
+d 0
+s 24999
+d 0
+s 24999
+d 0
+s 49999
+d 0
+s 49999
+d 0
+s 49999
+d 0
+s 49999
+d 0
+s 24999
+d 0
+s 24999
+d 0
+s 49999
+d 0
+s 24999
+d 0
+s 24999
+d 0
+s 24999
+d 0
+s 24999
+d 0
+s 24999
+d 0
+s 24999
+d 0
+s 49999
+d 0
+s 24999
+d 0
+s 24999
+d 0
+s 24999
+d 0
+s 99999
+c pop monitor heard 8
+c pop monitor heard 8
+c pop monitor heard 8
+c pop monitor heard_sizes 2
+o start monitor listen -
+o pop monitor heard 1
+o pop monitor heard 90
+o pop monitor heard a5
+o pop monitor heard_sizes 3
+o status monitor - busy
+end 1751000

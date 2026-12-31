@@ -1,0 +1,59 @@
+scenario 1 manchester
+chip 0 m_tx
+inst m_sender coded.m_sender tx=8
+c write m_sender b a5 8
+c start m_sender m_send
+lv 111111111000000011111111
+d 8
+s 9
+d 8
+s 19
+d 8
+s 19
+d 8
+s 19
+d 8
+s 9
+d 8
+s 9
+d 8
+s 19
+d 8
+s 19
+d 8
+s 19
+d 8
+s 148
+o write m_sender b a5
+o start m_sender m_send -
+o status m_sender - done
+end 300
+chip 1 m_rx
+inst m_receiver coded.m_receiver rx=0
+c start m_receiver m_receive
+lv 111111110000000011111111
+d 0
+s 9
+d 0
+s 19
+d 0
+s 19
+d 0
+s 19
+d 0
+s 9
+d 0
+s 9
+d 0
+s 19
+d 0
+s 19
+d 0
+s 19
+d 0
+s 148
+c pop m_receiver got 8
+o start m_receiver m_receive -
+o pop m_receiver got a5
+o status m_receiver - done
+end 300

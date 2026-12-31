@@ -1,0 +1,31 @@
+scenario 1 flag_hoist
+chip 0 hoist
+inst hoister misc_lower.hoister a=0 tx=12
+c write hoister x1 12 8
+c write hoister x2 34 8
+c write hoister x3 56 8
+c write hoister x4 78 8
+c start hoister hoisted
+lv 011111110000100011111111
+s 299
+d 0
+s 4
+d 12
+s 39
+d 12
+s 19
+d 12
+s 39
+d 12
+s 19
+d 12
+s 59
+d 12
+s 114
+o write hoister x1 12
+o write hoister x2 34
+o write hoister x3 56
+o write hoister x4 78
+o start hoister hoisted -
+o status hoister - done
+end 600

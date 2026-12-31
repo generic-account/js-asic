@@ -56,8 +56,8 @@ let can_fd_node ?brs ?(tdc = false) ?(name = "can_fd_node") () =
   let fd = brs <> None in
   if tdc && not fd then invalid_arg "can_fd_node: tdc needs brs";
   proc name [ (can_tx, `Out); (can_rx, `In) ] (fun () ->
-      let pending = var "pending" 1 and transmitted = var "transmitted" 1 and lostv = var "lostv" 1 in
-      let tx_errors = var "tx_errors" 9 and rx_errors = var "rx_errors" 8 in
+      let pending = result "pending" 1 and transmitted = result "transmitted" 1 and lostv = var "lostv" 1 in
+      let tx_errors = result "tx_errors" 9 and rx_errors = result "rx_errors" 8 in
       let h = Array.init 3 (fun i -> var (Printf.sprintf "h%d" i) 16) in
       let f = Array.init 3 (fun i -> var (Printf.sprintf "f%d" i) 16) in
       let v = var "v" 16 and t = var "t" 16 and u = var "u" 16 and ok = var "ok" 1 in

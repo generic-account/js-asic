@@ -1,0 +1,5 @@
+; The peers: models of the other side of a clock a chip drives (peers.ml),
+; shared by the e2e (Chip.peer) and the interpreter benches (Harness.peer).
+(library
+ (name e2e_peers)
+ (libraries jscore))

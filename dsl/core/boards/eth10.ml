@@ -62,7 +62,7 @@ let transmitter () =
   let td = pin "td" and td_en = pin "td_en" and rd = pin "rd" in
   proc "eth_tx" [ (td, `Out); (td_en, `Out); (rd, `In) ] (fun () ->
       let seed = param "seed" 16 in
-      let length = var "length" 16 and collided = var "collided" 1 and attempts = var "attempts" 5 and mask = var "mask" 10 and random = var "random" 16 in
+      let length = var "length" 16 and collided = var "collided" 1 and attempts = result "attempts" 5 and mask = var "mask" 10 and random = var "random" 16 in
       let slots = var "slots" 10 and elapsed = var "elapsed" 10 in
       let k = var "k" 16 and nw = var "nw" 16 and w = var "w" 16 and crl = var "crl" 16 and crh = var "crh" 16 in
       let tx_length = chan ~to_host:false ~depth:4 "tx_length" and tx_bytes = chan ~to_host:false ~depth:16 "tx_bytes" in

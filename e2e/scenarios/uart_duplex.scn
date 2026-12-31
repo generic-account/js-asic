@@ -1,0 +1,169 @@
+scenario 1 uart_duplex
+chip 0 uart
+inst transmitter uart.transmitter tx=8
+inst receiver uart.receiver rx=0
+c write transmitter baud_divisor 14 16
+c write receiver baud_divisor 20 16
+c push transmitter tx_data 55 8
+c push transmitter tx_data a5 8
+c push transmitter tx_data 0 8
+c start transmitter send_bytes
+c start receiver receive_bytes
+lv 111111111000000011111111
+s 1
+d 0 8
+s 19
+d 8
+s 11
+d 0
+s 7
+d 8
+s 19
+d 8
+s 19
+d 8
+s 19
+d 8
+s 19
+d 8
+s 19
+d 8
+s 19
+d 8
+s 39
+d 8
+s 19
+d 8
+s 19
+d 8
+s 19
+d 8
+s 19
+d 8
+s 7
+d 0
+s 11
+d 8
+s 19
+d 0
+s 19
+d 8
+s 11
+d 0
+s 7
+d 8
+s 19
+d 8
+s 19
+d 8
+s 19
+d 8
+s 19
+d 8
+s 7
+d 0
+s 127
+d 0
+s 63
+d 8
+s 31
+d 0
+s 825
+c pop receiver rx_data 9
+c pop receiver rx_data 9
+o write transmitter baud_divisor 14
+o write receiver baud_divisor 20
+o push transmitter tx_data 55
+o push transmitter tx_data a5
+o push transmitter tx_data 0
+o start transmitter send_bytes -
+o start receiver receive_bytes -
+o pop receiver rx_data ff
+o pop receiver rx_data 3c
+o status transmitter - busy
+o status receiver - busy
+end 1500
+chip 1 uart
+inst transmitter uart.transmitter tx=8
+inst receiver uart.receiver rx=0
+c write receiver baud_divisor 14 16
+c write transmitter baud_divisor 20 16
+c push transmitter tx_data ff 8
+c push transmitter tx_data 3c 8
+c start transmitter send_bytes
+c start receiver receive_bytes
+lv 111111111000000011111111
+s 1
+d 0 8
+s 19
+d 0
+s 11
+d 8
+s 7
+d 0
+s 19
+d 0
+s 19
+d 0
+s 19
+d 0
+s 19
+d 0
+s 19
+d 0
+s 19
+d 0
+s 39
+d 0
+s 19
+d 0
+s 19
+d 0
+s 19
+d 0
+s 19
+d 0
+s 7
+d 8
+s 11
+d 0
+s 19
+d 8
+s 19
+d 0
+s 11
+d 8
+s 7
+d 0
+s 19
+d 0
+s 19
+d 0
+s 19
+d 0
+s 19
+d 0
+s 7
+d 8
+s 127
+d 8
+s 63
+d 0
+s 31
+d 8
+s 825
+c pop receiver rx_data 9
+c pop receiver rx_data 9
+c pop receiver rx_data 9
+o write receiver baud_divisor 14
+o write transmitter baud_divisor 20
+o push transmitter tx_data ff
+o push transmitter tx_data 3c
+o start transmitter send_bytes -
+o start receiver receive_bytes -
+o pop receiver rx_data 55
+o pop receiver rx_data a5
+o pop receiver rx_data 0
+o status transmitter - busy
+o status receiver - busy
+end 1500

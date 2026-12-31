@@ -1,0 +1,195 @@
+scenario 1 dmx512
+chip 0 dmx512_board
+inst transmitter dmx512.transmitter dmx_tx=8 dmx_de=9
+inst receiver dmx512.receiver dmx_rx=0
+c write transmitter break_extra 0 16
+c write transmitter mab_extra 0 16
+c write receiver first_slot 2 16
+c write receiver footprint 3 16
+c write receiver start_code 0 8
+c push transmitter tx_lengths 5 16
+c push transmitter tx_slots 0 8
+c push transmitter tx_slots a 8
+c push transmitter tx_slots 14 8
+c push transmitter tx_slots 1e 8
+c push transmitter tx_slots 28 8
+c push transmitter tx_slots 32 8
+c push transmitter tx_lengths 5 16
+c push transmitter tx_slots 0 8
+c push transmitter tx_slots a 8
+c push transmitter tx_slots 14 8
+c push transmitter tx_slots 1e 8
+c push transmitter tx_slots 28 8
+c push transmitter tx_slots 32 8
+c start transmitter transmit
+c start receiver receive_packets
+lv 111111111000000011111111
+s 6
+d 9
+s 72241
+d 0 8
+s 5523
+d 0 8
+s 720
+d 0 8
+s 2159
+d 0 8
+s 479
+d 0 8
+s 479
+d 0 8
+s 239
+d 0 8
+s 239
+d 0 8
+s 239
+d 0 8
+s 959
+d 0 8
+s 479
+d 0 8
+s 719
+d 0 8
+s 239
+d 0 8
+s 239
+d 0 8
+s 239
+d 0 8
+s 719
+d 0 8
+s 479
+d 0 8
+s 479
+d 0 8
+s 959
+d 0 8
+s 719
+d 0 8
+s 479
+d 0 8
+s 959
+d 0 8
+s 239
+d 0 8
+s 239
+d 0 8
+s 239
+d 0 8
+s 479
+d 0 8
+s 479
+d 0 8
+s 479
+d 0 8
+s 239
+d 0 8
+s 479
+d 0 8
+s 479
+d 0 8
+s 479
+d 0 8
+s 50637
+d 0 8
+s 5523
+d 0 8
+s 720
+d 0 8
+s 2159
+d 0 8
+s 479
+d 0 8
+s 479
+d 0 8
+s 239
+d 0 8
+s 239
+d 0 8
+s 239
+d 0 8
+s 959
+d 0 8
+s 479
+d 0 8
+s 719
+d 0 8
+s 239
+d 0 8
+s 239
+d 0 8
+s 239
+d 0 8
+s 719
+d 0 8
+s 479
+d 0 8
+s 479
+d 0 8
+s 959
+d 0 8
+s 719
+d 0 8
+s 479
+d 0 8
+s 959
+d 0 8
+s 239
+d 0 8
+s 239
+d 0 8
+s 239
+d 0 8
+s 479
+d 0 8
+s 479
+d 0 8
+s 479
+d 0 8
+s 239
+d 0 8
+s 479
+d 0 8
+s 479
+d 0 8
+s 479
+d 0 8
+s 833902
+c pop receiver rx_slots 8
+c pop receiver rx_slots 8
+c pop receiver rx_slots 8
+c pop receiver rx_slots 8
+c pop receiver rx_slots 8
+c pop receiver rx_slots 8
+c pop receiver rx_status 16
+o write transmitter break_extra 0
+o write transmitter mab_extra 0
+o write receiver first_slot 2
+o write receiver footprint 3
+o write receiver start_code 0
+o push transmitter tx_lengths 5
+o push transmitter tx_slots 0
+o push transmitter tx_slots a
+o push transmitter tx_slots 14
+o push transmitter tx_slots 1e
+o push transmitter tx_slots 28
+o push transmitter tx_slots 32
+o push transmitter tx_lengths 5
+o push transmitter tx_slots 0
+o push transmitter tx_slots a
+o push transmitter tx_slots 14
+o push transmitter tx_slots 1e
+o push transmitter tx_slots 28
+o push transmitter tx_slots 32
+o start transmitter transmit -
+o start receiver receive_packets -
+o pop receiver rx_slots 14
+o pop receiver rx_slots 1e
+o pop receiver rx_slots 28
+o pop receiver rx_slots 14
+o pop receiver rx_slots 1e
+o pop receiver rx_slots 28
+o pop receiver rx_status 5
+o status transmitter - busy
+o status receiver - busy
+end 1000000

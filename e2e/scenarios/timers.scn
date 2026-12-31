@@ -1,0 +1,36 @@
+scenario 1 timers
+chip 0 timer
+inst timer misc.timer a=0
+c write timer plen 1e 16
+c start timer timers
+lv 011111110000000011111111
+s 99
+d 0
+s 33
+c pop timer log 16
+s 53
+c pop timer log 16
+s 74
+c pop timer log 16
+s 39
+d 0
+s 99
+d 0
+s 36
+d 0
+s 162
+d 0
+s 99
+c read timer e1 1
+c read timer e2 1
+c read timer e3 1
+o write timer plen 1e
+o start timer timers -
+o pop timer log 1
+o pop timer log 2
+o pop timer log 3
+o read timer e1 90
+o read timer e2 25
+o read timer e3 f
+o status timer - done
+end 700

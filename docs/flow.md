@@ -266,8 +266,12 @@ two sides: the interpreter itself, and one RTL chip per bench chip
   DONE) and checks that it ran. The same program in bdecode's encoding
   checks the harness itself (load, start, go, read, status).
 
-Run one test by hand: `_build/hand/bin/e2e uart` (dune:
-`e2e/test/test_interp.exe uart`).
+Run one test by hand: `_build/hand/bin/e2e e2e/scenarios/uart.scn` or
+`_build/hand/bin/e2e gen:uart.transmitter` (dune: `e2e/run/e2e_run.exe`;
+`e2e_run list` names the generated benches). W10a: the grid is core
+native: the kept scenarios (e2e/scenarios/*.scn, e2e/play.ml) and a
+generated bench per registered program (e2e/gen.ml), each chip's
+reference Core_interp of its board (Jscore.Board).
 
 ## 4. State at this commit (what the summary shows)
 

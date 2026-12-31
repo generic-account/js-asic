@@ -29,7 +29,7 @@ let flash_reader () =
       let dummy = param "dummy" 8 and length = param "length" 16 and max_polls = param "max_polls" 16 in
       let address = param "address" 16 and address_hi = param "address#1" 8 in
       let data = chan ~depth:64 ~to_host:true "data" in
-      let left = var "left" 16 and status = var "status" 8 and polls = var "polls" 16 and b = var "b" 8 in
+      let left = var "left" 16 and status = result "status" 8 and polls = var "polls" 16 and b = var "b" 8 in
       let clock = Lib_clocked.clock_out ~stretch:None ~sample:Rise ~t_low:(K t_half) ~t_high:(K t_half) sck in
       let spi = Lib.coder ~idle:Released ~msb:true ~read_from:io1 clock in
       let quad = { (Lib.coder ~idle:Released ~msb:true clock) with lanes = [ io1; io2; io3 ] } in

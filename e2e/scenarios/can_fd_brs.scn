@@ -1,0 +1,163 @@
+scenario 1 can_fd_brs
+chip 0 can_fd_brs_board
+inst can_fd_node can_fd.can_fd_brs_node can_tx=8 can_rx=0
+c push can_fd_node tx_data be 8
+c push can_fd_node tx_data ef 8
+c push can_fd_node tx_heads 123000022 36
+c start can_fd_node node
+lv 111111111000000011111111
+s 1324
+d 0 8
+s 359
+d 0 8
+s 119
+d 0 8
+s 239
+d 0 8
+s 119
+d 0 8
+s 359
+d 0 8
+s 239
+d 0 8
+s 239
+d 0 8
+s 119
+d 0 8
+s 119
+d 0 8
+s 97
+d 0 8
+s 89
+d 0 8
+s 29
+d 0 8
+s 29
+d 0 8
+s 29
+d 0 8
+s 29
+d 0 8
+s 149
+d 0 8
+s 59
+d 0 8
+s 89
+d 0 8
+s 29
+d 0 8
+s 119
+d 0 8
+s 179
+d 0 8
+s 29
+d 0 8
+s 149
+d 0 8
+s 29
+d 0 8
+s 149
+d 0 8
+s 29
+d 0 8
+s 29
+d 0 8
+s 119
+d 0 8
+s 29
+d 0 8
+s 54
+d 0 8
+s 119
+d 0 8
+s 55071
+c read can_fd_node pending 0
+c read can_fd_node tx_errors 0
+o push can_fd_node tx_data be
+o push can_fd_node tx_data ef
+o push can_fd_node tx_heads 123000022
+o start can_fd_node node -
+o read can_fd_node pending 0
+o read can_fd_node tx_errors 0
+o status can_fd_node - busy
+end 60000
+chip 1 can_fd_brs_board
+inst can_fd_node can_fd.can_fd_brs_node can_tx=8 can_rx=0
+c start can_fd_node node
+lv 111111111000000011111111
+s 1324
+d 0 8
+s 359
+d 0 8
+s 119
+d 0 8
+s 239
+d 0 8
+s 119
+d 0 8
+s 359
+d 0 8
+s 239
+d 0 8
+s 239
+d 0 8
+s 119
+d 0 8
+s 119
+d 0 8
+s 97
+d 0 8
+s 89
+d 0 8
+s 29
+d 0 8
+s 29
+d 0 8
+s 29
+d 0 8
+s 29
+d 0 8
+s 149
+d 0 8
+s 59
+d 0 8
+s 89
+d 0 8
+s 29
+d 0 8
+s 119
+d 0 8
+s 179
+d 0 8
+s 29
+d 0 8
+s 149
+d 0 8
+s 29
+d 0 8
+s 149
+d 0 8
+s 29
+d 0 8
+s 29
+d 0 8
+s 119
+d 0 8
+s 29
+d 0 8
+s 54
+d 0 8
+s 119
+d 0 8
+s 55071
+c pop can_fd_node rx_heads 48
+c pop can_fd_node rx_data 16
+c pop can_fd_node rx_data 16
+c read can_fd_node rx_errors 0
+o start can_fd_node node -
+o pop can_fd_node rx_heads 1123000022
+o pop can_fd_node rx_data be
+o pop can_fd_node rx_data ef
+o read can_fd_node rx_errors 0
+o status can_fd_node - busy
+end 60000

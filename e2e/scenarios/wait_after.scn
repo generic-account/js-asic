@@ -1,0 +1,27 @@
+scenario 1 wait_after
+chip 0 wait_after
+inst wait_afterer misc_paths.wait_afterer aout=8 bin=0
+c start wait_afterer wait_after
+lv 011111110000000011111111
+s 199
+d 0
+s 4
+d 8
+s 94
+d 0
+s 199
+d 0
+s 99
+d 0
+s 4
+d 8
+s 294
+d 0
+s 4
+d 8
+s 399
+d 8
+s 94
+o start wait_afterer wait_after -
+o status wait_afterer - busy
+end 1400

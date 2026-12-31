@@ -1,0 +1,13 @@
+scenario 1 flag_wide
+chip 0 wide
+inst wider misc_lower.wider a=0
+c start wider wide
+lv 011111110000000011111111
+s 99999
+d 0
+s 99
+c pop wider wlog 20
+o start wider wide -
+o pop wider wlog 61a
+o status wider - done
+end 100100

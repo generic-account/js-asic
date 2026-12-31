@@ -1,0 +1,67 @@
+scenario 1 nrzi
+chip 0 nrzi_tx
+inst nrzi_sender coded.nrzi_sender tx=8
+c write nrzi_sender b a5 8
+c start nrzi_sender nrzi_send
+lv 111111111000000011111111
+d 8
+s 19
+d 8
+s 19
+d 8
+s 19
+d 8
+s 19
+d 8
+s 19
+d 8
+s 19
+d 8
+s 59
+d 8
+s 39
+d 8
+s 19
+d 8
+s 39
+d 8
+s 39
+d 8
+s 78
+o write nrzi_sender b a5
+o start nrzi_sender nrzi_send -
+o status nrzi_sender - done
+end 400
+chip 1 nrzi_rx
+inst nrzi_receiver coded.nrzi_receiver rx=0
+c start nrzi_receiver nrzi_receive
+lv 111111110000000011111111
+d 0
+s 19
+d 0
+s 19
+d 0
+s 19
+d 0
+s 19
+d 0
+s 19
+d 0
+s 19
+d 0
+s 59
+d 0
+s 39
+d 0
+s 19
+d 0
+s 39
+d 0
+s 39
+d 0
+s 78
+c pop nrzi_receiver got 8
+o start nrzi_receiver nrzi_receive -
+o pop nrzi_receiver got a5
+o status nrzi_receiver - done
+end 400

@@ -1,0 +1,18 @@
+scenario 1 table_three
+chip 0 tthree
+inst three_sender misc_lower.three_sender t3=18
+c write three_sender b2 1 2
+c start three_sender three_send
+lv 111111110000000011011111
+d 18
+s 4999
+d 18
+s 9999
+d 18
+s 9999
+d 18
+s 5998
+o write three_sender b2 1
+o start three_sender three_send -
+o status three_sender - done
+end 31000

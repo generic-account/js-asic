@@ -1,0 +1,313 @@
+scenario 1 can_fd_arbitration
+chip 0 can_fd_board
+inst can_fd_node can_fd.can_fd_node can_tx=8 can_rx=0
+c push can_fd_node tx_data 5a 8
+c push can_fd_node tx_heads 123000001 36
+c start can_fd_node node
+lv 111111111000000011111111
+s 5306
+d 0 8
+s 1439
+d 0 8
+s 479
+d 0 8
+s 2399
+d 0 8
+s 479
+d 0 8
+s 2399
+d 0 8
+s 959
+d 0 8
+s 2399
+d 0 8
+s 959
+d 0 8
+s 1919
+d 0 8
+s 479
+d 0 8
+s 959
+d 0 8
+s 479
+d 0 8
+s 1439
+d 0 8
+s 959
+d 0 8
+s 479
+d 0 8
+s 479
+d 0 8
+s 2879
+d 0 8
+s 479
+d 0 8
+s 479
+d 0 8
+s 959
+d 0 8
+s 479
+d 0 8
+s 479
+d 0 8
+s 2879
+d 0 8
+s 959
+d 0 8
+s 479
+d 0 8
+s 959
+d 0 8
+s 479
+d 0 8
+s 479
+d 0 8
+s 959
+d 0 8
+s 479
+d 0 8
+s 479
+d 0 8
+s 5326
+d 0 8
+s 1439
+d 0 8
+s 479
+d 0 8
+s 959
+d 0 8
+s 479
+d 0 8
+s 1439
+d 0 8
+s 959
+d 0 8
+s 959
+d 0 8
+s 479
+d 0 8
+s 2399
+d 0 8
+s 479
+d 0 8
+s 479
+d 0 8
+s 479
+d 0 8
+s 479
+d 0 8
+s 479
+d 0 8
+s 479
+d 0 8
+s 959
+d 0 8
+s 479
+d 0 8
+s 479
+d 0 8
+s 2399
+d 0 8
+s 959
+d 0 8
+s 479
+d 0 8
+s 479
+d 0 8
+s 959
+d 0 8
+s 479
+d 0 8
+s 959
+d 0 8
+s 479
+d 0 8
+s 479
+d 0 8
+s 479
+d 0 8
+s 479
+d 0 8
+s 479
+d 0 8
+s 479
+d 0 8
+s 3362
+d 0 8
+s 479
+d 0 8
+s 128882
+c pop can_fd_node rx_heads 37
+c pop can_fd_node rx_data 8
+c pop can_fd_node rx_data 8
+c read can_fd_node pending 0
+c read can_fd_node tx_errors 0
+c read can_fd_node rx_errors 0
+o push can_fd_node tx_data 5a
+o push can_fd_node tx_heads 123000001
+o start can_fd_node node -
+o pop can_fd_node rx_heads 1100000002
+o pop can_fd_node rx_data 12
+o pop can_fd_node rx_data 34
+o read can_fd_node pending 0
+o read can_fd_node tx_errors 0
+o read can_fd_node rx_errors 0
+o status can_fd_node - busy
+end 200000
+chip 1 can_fd_board
+inst can_fd_node can_fd.can_fd_node can_tx=8 can_rx=0
+c push can_fd_node tx_data 12 8
+c push can_fd_node tx_data 34 8
+c push can_fd_node tx_heads 100000002 36
+c start can_fd_node node
+lv 111111111000000011111111
+s 5306
+d 0 8
+s 1439
+d 0 8
+s 479
+d 0 8
+s 2399
+d 0 8
+s 479
+d 0 8
+s 2399
+d 0 8
+s 959
+d 0 8
+s 2399
+d 0 8
+s 959
+d 0 8
+s 1919
+d 0 8
+s 479
+d 0 8
+s 959
+d 0 8
+s 479
+d 0 8
+s 1439
+d 0 8
+s 959
+d 0 8
+s 479
+d 0 8
+s 479
+d 0 8
+s 2879
+d 0 8
+s 479
+d 0 8
+s 479
+d 0 8
+s 959
+d 0 8
+s 479
+d 0 8
+s 479
+d 0 8
+s 2879
+d 0 8
+s 959
+d 0 8
+s 479
+d 0 8
+s 959
+d 0 8
+s 479
+d 0 8
+s 479
+d 0 8
+s 959
+d 0 8
+s 479
+d 0 8
+s 479
+d 0 8
+s 5326
+d 0 8
+s 1439
+d 0 8
+s 479
+d 0 8
+s 959
+d 0 8
+s 479
+d 0 8
+s 1439
+d 0 8
+s 959
+d 0 8
+s 959
+d 0 8
+s 479
+d 0 8
+s 2399
+d 0 8
+s 479
+d 0 8
+s 479
+d 0 8
+s 479
+d 0 8
+s 479
+d 0 8
+s 479
+d 0 8
+s 479
+d 0 8
+s 959
+d 0 8
+s 479
+d 0 8
+s 479
+d 0 8
+s 2399
+d 0 8
+s 959
+d 0 8
+s 479
+d 0 8
+s 479
+d 0 8
+s 959
+d 0 8
+s 479
+d 0 8
+s 959
+d 0 8
+s 479
+d 0 8
+s 479
+d 0 8
+s 479
+d 0 8
+s 479
+d 0 8
+s 479
+d 0 8
+s 479
+d 0 8
+s 3362
+d 0 8
+s 479
+d 0 8
+s 128882
+c pop can_fd_node rx_heads 37
+c pop can_fd_node rx_data 8
+c read can_fd_node pending 0
+c read can_fd_node tx_errors 0
+c read can_fd_node rx_errors 0
+o push can_fd_node tx_data 12
+o push can_fd_node tx_data 34
+o push can_fd_node tx_heads 100000002
+o start can_fd_node node -
+o pop can_fd_node rx_heads 1123000001
+o pop can_fd_node rx_data 5a
+o read can_fd_node pending 0
+o read can_fd_node tx_errors 0
+o read can_fd_node rx_errors 0
+o status can_fd_node - busy
+end 200000

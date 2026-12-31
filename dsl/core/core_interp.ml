@@ -332,6 +332,7 @@ type port = {
   (* this cycle *)
   mutable cmd : (int * int * int) option; (* op, f, wd *)
   mutable rd : bool;
+  mutable bit : int; (* the longest bit (a + b) a Rate or Clock_out Config gave it: e2e's line tolerance (W10a) *)
 }
 
 type chan = { ch : Core.chan; q : int Queue.t; mutable overflow : bool; mutable underrun : bool; elt : int (* the host's element: words (Core.Host) *) }
@@ -491,6 +492,8 @@ let configure cx pt (c : Core.coder) ~ev =
   (match c.until with Some u when not (Core.net_ok u) -> unsupported "%s: until on cond %d, not Plain (Core.net_ok: a net is the entry's LUT output)" cx.name u.k | _ -> ());
   pt.coder <- Some c;
   set_follow cx pt c.follow;
+  (* a line's bit; not a segment pin's 1-cycle coder (Lib_clocked.seg_pin: rate 1 1) *)
+  (match c.timing with Rate _ | Clock_out _ when a + b > 2 -> pt.bit <- max pt.bit (a + b) | _ -> ());
   set_st pt @@ { st with mode = bi 16 r.mode; xr = bi 3 r.xr; xc = bi 4 r.xc; xu = bi 3 r.xu; xcd = bi 11 r.xcd; a = (if a = 0 then I.zero 16 else w16 a); b = w16 b;
              a2 = (if a2 = 0 then I.zero 16 else w16 a2); b2 = w16 b2;
              cs = I.uresize st.cs pp.sb;
@@ -685,7 +688,6 @@ module T = Make (Concrete)
 type inst = { cx : cx; pr : Core.process; th : T.thread }
 
 type t = {
-  prog : Ir.program;
   insts : inst list;
   io : io;
   agree : (int, bool * bool) Hashtbl.t; (* a shared clock pin: the level and enable its data ports last agreed on *)
@@ -728,28 +730,25 @@ let copy_run ~(lookup : Ir.instance -> Core.process option) (prog : Ir.program) 
 
 (* ---- create ---- *)
 
-let create ?jitter ?(take_lag = fun (_ : Ir.instance) -> None) ~(lookup : Ir.instance -> Core.process option) (prog : Ir.program) =
-  ignore jitter;
+(* [insts]: each instance's name, process, its pins' chip pins (index, by
+   pin name; None: not placed), a channel's host element in words, and its
+   image's Window.take lag *)
+let create_placed (insts : (string * Core.process * (string -> int option) * (string -> int) * int option) list) =
   let io = { cycle = 0; wire1 = Array.make pins true; wire2 = Array.make pins true; conflicts = Array.make pins false } in
   let insts =
     List.map
-      (fun (ii : Ir.instance) ->
-        let pr = match lookup ii with Some p -> p | None -> unsupported "process %s has no core version" ii.process.p_name in
+      (fun (iname, (pr : Core.process), at, elt_words, take_lag) ->
         let ports =
           List.map
             (fun ((p : Core.pin), _dir) ->
-              match placement ~copies:prog.copies ii p.p_name with
-              | None -> unsupported "%s: pin %s is not placed" ii.i_name p.p_name
-              | Some (ip, ph) ->
-                  (match ip with Some ({ kind = Lanes _; _ } : Ir.pin) -> unsupported "%s: lanes pin %s (core lanes are pins of their own)" ii.i_name p.p_name | _ -> ());
+              match at p.p_name with
+              | None -> unsupported "%s: pin %s is not placed" iname p.p_name
+              | Some phys ->
                   let pp = { Port_spec.default with w = 16; tk = 0; sb = 2; rows = 4 } in
-                  { pin = p; phys = index ph; uo = (match ph with Uo _ -> true | _ -> false); pp; st = PS.reset pp; po = PS.outputs pp (PS.reset pp); memo = No; bank = List.init 4 (fun _ -> I.zero (Linecoder.row_w ~sb:2));
-                    coder = None; follow = None; cmd = None; rd = false })
+                  { pin = p; phys; uo = phys >= 8 && phys < 16; pp; st = PS.reset pp; po = PS.outputs pp (PS.reset pp); memo = No; bank = List.init 4 (fun _ -> I.zero (Linecoder.row_w ~sb:2));
+                    coder = None; follow = None; cmd = None; rd = false; bit = 0 })
             pr.pins
         in
-        (* the host's element width of a channel: the old process's (Core.Host) *)
-        let widths = Jscompile.Barrel_image.chans_of ii.process in
-        let elt_words n = Hashtbl.fold (fun _ (c : Ir.channel) acc -> if c.chan_name = n then Core.Host.words c.chan_width else acc) widths 1 in
         let entries =
           List.map
             (fun (c : Core.cond) ->
@@ -780,20 +779,56 @@ let create ?jitter ?(take_lag = fun (_ : Ir.instance) -> None) ~(lookup : Ir.ins
                     set_st pt @@ { pt.st with xc = bi 4 (1 lor (Bool.to_int cpol lsl 1) lor (Bool.to_int cpha lsl 2) lor (Bool.to_int od_clock lsl 3)) }
                 | _ -> ())
           (Core.Load.configs pr);
-        let cx = { name = ii.i_name; io; ports; entries; take_lag = take_lag ii; chans = List.map (fun c -> { ch = c; q = Queue.create (); overflow = false; underrun = false; elt = elt_words c.Core.c_name }) pr.chans } in
+        let cx = { name = iname; io; ports; entries; take_lag; chans = List.map (fun c -> { ch = c; q = Queue.create (); overflow = false; underrun = false; elt = elt_words c.Core.c_name }) pr.chans } in
         { cx; pr; th = T.thread pr })
-      prog.instances
+      insts
   in
   (* one driver a pin, one port user a pin (Core.Wiring); a pin shows its driver *)
   let placed = List.map (fun i -> (i.cx.name, i.pr, fun (p : Core.pin) -> Option.map (fun pt -> pt.phys) (List.find_opt (fun pt -> pt.pin.p_id = p.p_id) i.cx.ports))) insts in
   (match (Core.Wiring.shared_drive placed, Core.Wiring.shared_port placed) with
-  | Some (k, names), _ -> unsupported "pin %s driven by %s (one driver a pin: tie two pins on the board)" (Trace.pin_name k) (String.concat " and " names)
-  | None, Some (k, names) -> unsupported "pin %s a port of %s (one port user a pin: a chip pin is one port; tie two pins on the board)" (Trace.pin_name k) (String.concat " and " names)
+  | Some (k, names), _ -> unsupported "pin %s driven by %s (one driver a pin: tie two pins on the board)" (Board.pin_name k) (String.concat " and " names)
+  | None, Some (k, names) -> unsupported "pin %s a port of %s (one port user a pin: a chip pin is one port; tie two pins on the board)" (Board.pin_name k) (String.concat " and " names)
   | None, None -> ());
   let driver = Array.init pins (Core.Wiring.driver placed) in
-  { prog; insts; io; agree = Hashtbl.create 4; outs = None; driver }
+  { insts; io; agree = Hashtbl.create 4; outs = None; driver }
+
+(* a core board (Board.t): a channel's host element is one 16-bit word
+   (docs/arch.md section 7 c) *)
+let create_board ?(take_lag = fun (_ : string) -> None) (b : Board.t) =
+  create_placed (List.map (fun (i : Board.inst) -> (i.name, i.pr, (fun n -> List.assoc_opt n i.at), (fun _ -> 1), take_lag i.name)) b.insts)
+
+(* an old DSL program whose instances [lookup] gives core versions of (the
+   core bench, until W10c): the old placement, the old channels' element *)
+let create ?jitter ?(take_lag = fun (_ : Ir.instance) -> None) ~(lookup : Ir.instance -> Core.process option) (prog : Ir.program) =
+  ignore jitter;
+  create_placed
+    (List.map
+       (fun (ii : Ir.instance) ->
+         let pr = match lookup ii with Some p -> p | None -> unsupported "process %s has no core version" ii.process.p_name in
+         List.iter (fun ((ip : Ir.pin), _) -> match ip.kind with Lanes _ -> unsupported "%s: lanes pin %s (core lanes are pins of their own)" ii.i_name ip.pin_name | _ -> ()) ii.pins;
+         (* the old placement, a copy's source too (placement) *)
+         let at n = Option.map (fun (_, ph) -> index ph) (placement ~copies:prog.copies ii n) in
+         (* the host's element width of a channel: the old process's (Core.Host) *)
+         let widths = Jscompile.Barrel_image.chans_of ii.process in
+         let elt_words n = Hashtbl.fold (fun _ (c : Ir.channel) acc -> if c.chan_name = n then Core.Host.words c.chan_width else acc) widths 1 in
+         (ii.i_name, pr, at, elt_words, take_lag ii))
+       prog.instances)
 
 let cycle t = t.io.cycle
+
+(* each chip pin's longest configured bit so far (e2e's line tolerance) *)
+let bits t =
+  List.concat_map
+    (fun i ->
+      List.concat_map
+        (fun pt ->
+          if pt.bit <= 0 then []
+          else
+            (* the line's clock (a Clock_out's) and lanes have its bit too *)
+            let others = match pt.coder with Some c -> (match c.timing with Clock_out { clock; _ } -> [ clock ] | _ -> []) @ c.lanes | None -> [] in
+            (pt.phys, pt.bit) :: List.filter_map (fun (q : Core.pin) -> List.find_map (fun p2 -> if p2.pin.p_id = q.p_id then Some (p2.phys, pt.bit) else None) i.cx.ports) others)
+        i.cx.ports)
+    t.insts
 
 (* ---- the pads ---- *)
 
@@ -1015,6 +1050,8 @@ let step t (wire : bool array) =
 (* ---- the host ---- *)
 
 let inst t name = match List.find_opt (fun i -> i.cx.name = name) t.insts with Some i -> i | None -> invalid_arg ("Core_interp: no instance " ^ name)
+
+let take_lag t name = (inst t name).cx.take_lag
 
 let start t name tr =
   let i = inst t name in

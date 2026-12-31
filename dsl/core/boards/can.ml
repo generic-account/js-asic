@@ -46,8 +46,8 @@ open Lib
 let can_node () =
   let can_tx = pin "can_tx" and can_rx = pin "can_rx" in
   proc "can_node" [ (can_tx, `Out); (can_rx, `In) ] (fun () ->
-      let pending = var "pending" 1 and transmitted = var "transmitted" 1 and lostv = var "lostv" 1 in
-      let tx_errors = var "tx_errors" 9 and rx_errors = var "rx_errors" 8 in
+      let pending = result "pending" 1 and transmitted = result "transmitted" 1 and lostv = var "lostv" 1 in
+      let tx_errors = result "tx_errors" 9 and rx_errors = result "rx_errors" 8 in
       (* the head's w4 w5 w6; its data (w3 .. w0: bytes 0 1 .. 6 7) in a table *)
       let w4 = var "w4" 16 and w5 = var "w5" 16 and w6 = var "w6" 16 in
       let dt = table "txd" (Array.make 4 0) and a1 = var "a1" 13 in
@@ -55,7 +55,7 @@ let can_node () =
       let f4 = var "f4" 16 and f5 = var "f5" 16 and f6 = var "f6" 16 in
       let rt = table "rxd" (Array.make 4 0) in
       let v = var "v" 16 and crc = var "crc" 16 and n = var "n" 4 and len = var "len" 4 and k = var "k" 4 in
-      let ide = var "ide" 1 and dlc = var "dlc" 4 and t = var "t" 16 in
+      let ide = result "ide" 1 and dlc = result "dlc" 4 and t = var "t" 16 in
       let tx_queue = chan ~to_host:false ~depth:16 "tx_queue" and rx_frames = chan ~to_host:true ~depth:16 "rx_frames" in
       let rx_high = is_high can_rx and rx_low = is_low can_rx in
       let bus_idle = stable_for rx_high (11 * 120) in

@@ -563,26 +563,8 @@ let tdc_bench () =
   let bn = bench [ ren (Proto.ir Can_fd.can_fd_board) ] [ ("tx", [ (0, uo 0) ]); ("rx", [ (0, ui 0) ]) ] in
   (bn, chip bn 0)
 
-(* the peer: [len] cycles from SOF to the CRC delimiter's end (its ACK
-   slot then, one nominal bit); [corrupt (off, w)]: rx low from SOF + off
-   for w cycles, in the first frame; [frames]: the SOFs it saw *)
-let tdc_xcvr ~len ?corrupt (w : world) =
-  let rx = w.pin "rx" in
-  let ring = Array.make tdc_d true and k = ref 0 in
-  let high = ref 0 and sof = ref None and frames = ref 0 in
-  let tick () =
-    let t = w.time () in
-    let tx_late = ring.(!k) in
-    ring.(!k) <- w.lvl "tx";
-    k := (!k + 1) mod tdc_d;
-    (* a SOF: a fall of the delayed tx after 1000 cycles high *)
-    if (not tx_late) && !high >= 1000 then begin sof := Some t; incr frames end;
-    high := if tx_late then !high + 1 else 0;
-    let ack = match !sof with Some s -> t >= s + len && t < s + len + 120 | None -> false in
-    let bad = match (!sof, corrupt) with Some s, Some (off, wd) when !frames = 1 -> t >= s + off && t < s + off + wd | _ -> false in
-    rx := if tx_late && (not ack) && not bad then None else Some false
-  in
-  (frames, tick)
+(* the peer: E2e_peers.Peers.can_fd_xcvr (the e2e scenarios' too) *)
+let tdc_xcvr ~len ?corrupt w = E2e_peers.Peers.can_fd_xcvr ~d:tdc_d ~len ?corrupt w
 
 let tdc_send c =
   List.iter (fun x -> ignore (I.push c n_fd "tx_data" (bits 8 x))) [ 0xBE; 0xEF ];

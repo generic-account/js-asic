@@ -1,0 +1,262 @@
+scenario 1 spi_read
+chip 0 spi_ctl
+inst spi_controller spi.spi_controller sck=8 mosi=9 miso=0 cs_n=16
+closed sck 8
+closed mosi 9
+closed miso 0
+closed cs_n 16
+twin 1 sck=0 mosi=1 miso=16 cs_n=2
+c write spi_controller b0 85 8
+c write spi_controller b1 0 8
+c write spi_controller b2 0 8
+c start spi_controller transfer
+lv 111111110100000011111111
+s 1
+d 16
+s 15
+d 8
+s 5
+d 8 9
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8 9
+s 5
+d 8
+s 5
+d 8 9
+s 5
+d 8
+s 5
+d 8 9
+s 5
+d 8
+s 5
+d 8 9
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 2
+d 0
+s 2
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 2
+d 0
+s 2
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 2
+d 0
+s 2
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 2
+d 0
+s 2
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 2
+d 0
+s 2
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8 9
+s 10
+d 16
+s 4
+d 0
+s 183
+c read spi_controller r0 1
+c read spi_controller r1 1
+c read spi_controller r2 1
+o write spi_controller b0 85
+o write spi_controller b1 0
+o write spi_controller b2 0
+o start spi_controller transfer -
+o read spi_controller r0 ff
+o read spi_controller r1 c3
+o read spi_controller r2 3c
+o status spi_controller - done
+end 500
+chip 1 spi_tgt
+inst spi_target spi.spi_target sck=0 mosi=1 cs_n=2 miso=16
+c push spi_target read_data c3 8
+c push spi_target read_data 3c 8
+c start spi_target serve
+lv 011111110000000011111111
+s 1
+d 2
+s 15
+d 0
+s 5
+d 0 1
+s 5
+d 0
+s 5
+d 0
+s 5
+d 0
+s 5
+d 0
+s 5
+d 0
+s 5
+d 0
+s 5
+d 0
+s 5
+d 0 1
+s 5
+d 0
+s 5
+d 0 1
+s 5
+d 0
+s 5
+d 0 1
+s 5
+d 0
+s 5
+d 0 1
+s 5
+d 0
+s 5
+d 0
+s 5
+d 0
+s 5
+d 0
+s 2
+d 16
+s 2
+d 0
+s 5
+d 0
+s 5
+d 0
+s 5
+d 0
+s 5
+d 0
+s 5
+d 0
+s 5
+d 0
+s 5
+d 0
+s 2
+d 16
+s 2
+d 0
+s 5
+d 0
+s 5
+d 0
+s 5
+d 0
+s 2
+d 16
+s 2
+d 0
+s 5
+d 0
+s 5
+d 0
+s 5
+d 0
+s 2
+d 16
+s 2
+d 0
+s 5
+d 0
+s 5
+d 0
+s 5
+d 0
+s 5
+d 0
+s 5
+d 0
+s 5
+d 0
+s 5
+d 0
+s 2
+d 16
+s 2
+d 0
+s 5
+d 0
+s 5
+d 0
+s 5
+d 0 1
+s 10
+d 2
+s 4
+d 16
+s 183
+o push spi_target read_data c3
+o push spi_target read_data 3c
+o start spi_target serve -
+o status spi_target - busy
+end 500

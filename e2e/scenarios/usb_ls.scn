@@ -1,0 +1,536 @@
+scenario 1 usb_ls
+chip 0 usb_ls_board
+inst usb_device usb_ls.usb_device dp=16 dm=17
+copies 1
+c push usb_device ep0_in 40000000001100112 68
+c start usb_device serve
+lv 111111111111111101111111
+s 99
+d 17
+s 599
+d 17
+s 399
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 119
+d 16 17
+s 119
+d 16 17
+s 79
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 79
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 17
+s 79
+d 17
+s 199
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 159
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 119
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 79
+d 16 17
+s 119
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 79
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 79
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 79
+d 16 17
+s 159
+d 16 17
+s 119
+d 16 17
+s 39
+d 16 17
+s 79
+d 16 17
+s 79
+d 16 17
+s 39
+d 16 17
+s 79
+d 16
+s 79
+d 17
+s 99
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 79
+d 16 17
+s 79
+d 16 17
+s 39
+d 16 17
+s 79
+d 16 17
+s 119
+d 16
+s 81
+d 17
+s 400
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 119
+d 16 17
+s 39
+d 16 17
+s 79
+d 16 17
+s 119
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 79
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 17
+s 79
+d 17
+s 123
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 159
+d 16 17
+s 79
+d 16 17
+s 39
+d 16 17
+s 79
+d 16 17
+s 39
+d 16 17
+s 79
+d 16 17
+s 39
+d 16 17
+s 79
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 79
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 79
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 79
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 159
+d 16 17
+s 39
+d 16 17
+s 119
+d 16 17
+s 119
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 119
+d 16 17
+s 39
+d 16
+s 81
+d 17
+s 120
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 79
+d 16 17
+s 79
+d 16 17
+s 39
+d 16 17
+s 79
+d 16 17
+s 119
+d 16
+s 79
+d 17
+s 439
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 119
+d 16 17
+s 39
+d 16 17
+s 79
+d 16 17
+s 119
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 79
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 79
+d 16 17
+s 79
+d 17
+s 79
+d 17
+s 118
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 39
+d 16 17
+s 79
+d 16 17
+s 79
+d 16 17
+s 119
+d 16 17
+s 79
+d 16 17
+s 39
+d 16
+s 81
+d 17
+s 4588
+c pop usb_device events 12
+c pop usb_device events 12
+c pop usb_device events 12
+c pop usb_device out_bytes 8
+c pop usb_device out_bytes 8
+c pop usb_device out_bytes 8
+c pop usb_device out_bytes 8
+c pop usb_device out_bytes 8
+c pop usb_device out_bytes 8
+c pop usb_device out_bytes 8
+c pop usb_device out_bytes 8
+c pop usb_device out_bytes 8
+c pop usb_device out_bytes 8
+o push usb_device ep0_in 40000000001100112
+o start usb_device serve -
+o pop usb_device events 100
+o pop usb_device events 58a
+o pop usb_device events 400
+o pop usb_device out_bytes 80
+o pop usb_device out_bytes 6
+o pop usb_device out_bytes 0
+o pop usb_device out_bytes 1
+o pop usb_device out_bytes 0
+o pop usb_device out_bytes 0
+o pop usb_device out_bytes 40
+o pop usb_device out_bytes 0
+o pop usb_device out_bytes dd
+o pop usb_device out_bytes 94
+o status usb_device - busy
+end 20000

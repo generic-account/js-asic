@@ -1,0 +1,15 @@
+scenario 1 flag_stable_start
+chip 0 clr
+inst steadier misc_lower.steadier a=0 q=10
+c write steadier n1 5 16
+c start steadier steady
+lv 111111110000000011111111
+s 602
+d 10
+s 10
+d 10
+s 285
+o write steadier n1 5
+o start steadier steady -
+o status steadier - done
+end 900

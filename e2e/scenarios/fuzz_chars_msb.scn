@@ -1,0 +1,41 @@
+scenario 1 fuzz_chars_msb
+chip 0 chars
+inst chars_sender misc_fuzz.chars_sender o=8
+inst chars_receiver misc_fuzz.chars_receiver i=0
+c write chars_sender q16 1234 16
+c start chars_receiver chars_recv
+c start chars_sender chars_send
+lv 111111111000000011111111
+s 50
+d 0 8
+s 79
+d 0 8
+s 19
+d 0 8
+s 39
+d 0 8
+s 19
+d 0 8
+s 19
+d 0 8
+s 39
+d 0 8
+s 59
+d 0 8
+s 39
+d 0 8
+s 19
+d 0 8
+s 19
+d 0 8
+s 39
+d 0 8
+s 348
+c pop chars_receiver log 16
+o write chars_sender q16 1234
+o start chars_receiver chars_recv -
+o start chars_sender chars_send -
+o pop chars_receiver log 1234
+o status chars_sender - done
+o status chars_receiver - done
+end 800

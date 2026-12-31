@@ -33,7 +33,7 @@ let master () =
       let request = chan ~depth:256 ~to_host:false "request" and reply = chan ~depth:256 ~to_host:true "reply" in
       let received = result "received" 16 in
       let byte = var "byte" 8 and crc16 = var "crc16" 16 and address = var "address" 8 and fn = var "fn" 8 in
-      let n = var "n" 16 and rx_address = var "rx_address" 8 and rx_fn = var "rx_fn" 8 and w = var "w" 16 and left = var "left" 8 in
+      let n = var "n" 16 and rx_address = result "rx_address" 8 and rx_fn = var "rx_fn" 8 and w = var "w" 16 and left = var "left" 8 in
       let broken = var "broken" 1 and parity_bad = var "parity_bad" 1 and in_frame = var "in_frame" 1 in
       let bt = var "bt" 16 and half = var "half" 16 in
       let k = clock () in

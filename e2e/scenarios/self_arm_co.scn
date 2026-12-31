@@ -1,0 +1,53 @@
+scenario 1 self_arm_co
+chip 0 sarm
+inst clocked_reader spi.clocked_reader sck=8 miso=19
+c start clocked_reader reader
+lv 111111110000000011111111
+s 2999
+o start clocked_reader reader -
+o status clocked_reader - busy
+end 3000
+chip 1 sarm
+inst clocked_reader spi.clocked_reader sck=8 miso=19
+c push clocked_reader requests 1 8
+c start clocked_reader reader
+lv 111111110000000011111111
+s 32
+d 8
+s 19
+d 8
+s 19
+d 8
+s 19
+d 8
+s 19
+d 8
+s 19
+d 8
+s 19
+d 8
+s 19
+d 8
+s 19
+d 8
+s 19
+d 8
+s 19
+d 8
+s 19
+d 8
+s 19
+d 8
+s 19
+d 8
+s 19
+d 8
+s 19
+d 8
+s 2666
+c pop clocked_reader got 8
+o push clocked_reader requests 1
+o start clocked_reader reader -
+o pop clocked_reader got ff
+o status clocked_reader - busy
+end 3000

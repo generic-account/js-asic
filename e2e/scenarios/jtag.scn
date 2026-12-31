@@ -1,0 +1,537 @@
+scenario 1 jtag
+chip 0 jtag_board
+inst jtag_host jtag.jtag_host tck=8 tms=9 tdi=10 tdo=0 trst_n=16
+closed tck 8
+closed tms 9
+closed tdi 10
+closed tdo 0
+closed trst 16
+peer
+c write jtag_host half_period 6 8
+c start jtag_host reset
+lv 111111110010000011111111
+d 0
+d 16
+s 60
+d 16
+s 61
+d 9
+s 3
+d 8
+s 5
+d 8
+d 0
+s 4
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 1
+d 9
+s 3
+d 8
+s 5
+d 8
+s 1
+c write jtag_host length 4 16
+c push jtag_host tdi_bytes 1 8
+c start jtag_host scan_ir
+s 5
+d 9
+s 3
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 1
+d 9
+s 3
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 18
+d 8
+s 5
+d 8
+d 0
+d 10
+s 3
+d 8
+s 5
+d 8
+d 0
+s 4
+d 8
+s 4
+d 9
+d 8
+d 0
+s 4
+d 8
+s 5
+d 8
+d 0
+d 10
+s 13
+d 8
+s 5
+d 8
+s 1
+d 9
+s 3
+d 8
+s 5
+d 8
+s 1
+c pop jtag_host tdo_bytes 8
+s 10
+c write jtag_host length 20 16
+c push jtag_host tdi_bytes 0 8
+c push jtag_host tdi_bytes 0 8
+c push jtag_host tdi_bytes 0 8
+c push jtag_host tdi_bytes 0 8
+c start jtag_host scan_dr
+s 5
+d 9
+s 3
+d 8
+s 5
+d 8
+s 1
+d 9
+s 3
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 6
+d 10
+s 3
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+d 0
+s 4
+d 8
+s 5
+d 8
+d 0
+s 4
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+d 0
+s 4
+d 8
+s 5
+d 8
+s 1
+d 10
+s 12
+d 10
+s 3
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+d 0
+s 4
+d 8
+s 5
+d 8
+d 0
+s 4
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 1
+d 10
+s 9
+d 10
+s 3
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+d 0
+s 4
+d 8
+s 5
+d 8
+d 0
+s 4
+d 8
+s 5
+d 8
+d 0
+s 4
+d 8
+s 5
+d 8
+s 1
+d 10
+s 17
+d 10
+s 3
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+d 0
+s 4
+d 8
+s 5
+d 8
+d 0
+s 4
+d 8
+s 5
+d 8
+d 0
+s 4
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+d 0
+s 4
+d 8
+s 4
+d 9
+d 8
+d 0
+s 4
+d 8
+s 5
+d 8
+d 0
+d 10
+s 10
+d 8
+s 5
+d 8
+s 1
+d 9
+s 3
+d 8
+s 5
+d 8
+s 1
+c pop jtag_host tdo_bytes 8
+c pop jtag_host tdo_bytes 8
+c pop jtag_host tdo_bytes 8
+c pop jtag_host tdo_bytes 8
+c write jtag_host length 4 16
+c push jtag_host tdi_bytes 8 8
+c start jtag_host scan_ir
+s 5
+d 9
+s 3
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 1
+d 9
+s 3
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 14
+d 10
+s 3
+d 8
+s 5
+d 8
+d 0
+s 4
+d 8
+s 5
+d 8
+d 0
+s 4
+d 8
+s 4
+d 9
+d 8
+d 0
+d 10
+s 3
+d 8
+s 5
+d 8
+d 0
+s 14
+d 8
+s 5
+d 8
+s 1
+d 9
+s 3
+d 8
+s 5
+d 8
+s 1
+c pop jtag_host tdo_bytes 8
+c write jtag_host length d 16
+c push jtag_host tdi_bytes bc 8
+c push jtag_host tdi_bytes 1a 8
+c start jtag_host scan_dr
+s 5
+d 9
+s 3
+d 8
+s 5
+d 8
+s 1
+d 9
+s 3
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 6
+d 10
+s 3
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+d 0
+d 10
+s 3
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+d 0
+s 4
+d 8
+s 5
+d 8
+d 0
+d 10
+s 3
+d 8
+s 5
+d 8
+s 1
+d 10
+s 3
+d 8
+s 5
+d 8
+d 0
+s 21
+d 10
+s 3
+d 8
+s 5
+d 8
+d 0
+d 10
+s 3
+d 8
+s 5
+d 8
+s 1
+d 10
+s 3
+d 8
+s 5
+d 8
+s 1
+d 10
+s 3
+d 8
+s 4
+d 9
+d 8
+s 5
+d 8
+s 5
+d 8
+d 0
+s 11
+d 8
+s 5
+d 8
+s 1
+d 9
+s 3
+d 8
+s 5
+d 8
+s 1
+c pop jtag_host tdo_bytes 8
+c pop jtag_host tdo_bytes 8
+c write jtag_host run_clocks a 16
+c start jtag_host run_test
+s 9
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 5
+d 8
+s 1
+o write jtag_host half_period 6
+o start jtag_host reset -
+o write jtag_host length 4
+o push jtag_host tdi_bytes 1
+o start jtag_host scan_ir -
+o pop jtag_host tdo_bytes 5
+o write jtag_host length 20
+o push jtag_host tdi_bytes 0
+o push jtag_host tdi_bytes 0
+o push jtag_host tdi_bytes 0
+o push jtag_host tdi_bytes 0
+o start jtag_host scan_dr -
+o pop jtag_host tdo_bytes 77
+o pop jtag_host tdo_bytes 4
+o pop jtag_host tdo_bytes a0
+o pop jtag_host tdo_bytes 4b
+o write jtag_host length 4
+o push jtag_host tdi_bytes 8
+o start jtag_host scan_ir -
+o pop jtag_host tdo_bytes 5
+o write jtag_host length d
+o push jtag_host tdi_bytes bc
+o push jtag_host tdi_bytes 1a
+o start jtag_host scan_dr -
+o pop jtag_host tdo_bytes 23
+o pop jtag_host tdo_bytes 1
+o write jtag_host run_clocks a
+o start jtag_host run_test -
+o status jtag_host - done
+end 1384

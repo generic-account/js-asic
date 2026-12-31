@@ -1,0 +1,60 @@
+scenario 1 oc_answer
+chip 0 oc_answer
+inst oc_master misc_paths.oc_master ck=8 dout=9 din=0
+c start oc_master cmd_answer
+lv 011111110100000011111111
+d 9
+s 19
+d 8
+s 19
+d 8 9
+s 19
+d 8
+s 19
+d 8
+s 19
+d 8
+s 19
+d 8 9
+s 19
+d 8
+s 19
+d 0 8 9
+s 19
+d 8
+s 19
+d 0 8
+s 19
+d 8
+s 19
+d 0 8
+s 19
+d 8
+s 19
+d 0 8
+s 19
+d 8
+s 19
+d 8
+s 19
+d 8
+s 19
+d 0 8
+s 19
+d 8
+s 19
+d 0 8
+s 19
+d 8
+s 19
+d 0 8
+s 19
+d 8
+s 19
+d 0 8
+s 718
+c pop oc_master got 8
+o start oc_master cmd_answer -
+o pop oc_master got a5
+o status oc_master - done
+end 1200

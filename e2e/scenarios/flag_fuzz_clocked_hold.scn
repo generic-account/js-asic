@@ -1,0 +1,76 @@
+scenario 1 flag_fuzz_clocked_hold
+chip 0 ckhold
+inst clocked_holder spi.clocked_holder o=8 k=10
+c start clocked_holder clocked_hold
+lv 111111111000000011111111
+d 8
+s 9
+d 10
+s 9
+d 10
+s 9
+d 10
+s 9
+d 10
+s 9
+d 10
+s 9
+d 10
+s 9
+d 10
+s 9
+d 10
+s 9
+d 10
+s 9
+d 10
+s 9
+d 10
+s 9
+d 10
+s 9
+d 10
+s 9
+d 10
+s 9
+d 10
+s 9
+d 8 10
+s 153
+d 8
+s 9
+d 10
+s 9
+d 10
+s 9
+d 10
+s 9
+d 10
+s 9
+d 10
+s 9
+d 10
+s 9
+d 10
+s 9
+d 10
+s 9
+d 10
+s 9
+d 10
+s 9
+d 10
+s 9
+d 10
+s 9
+d 10
+s 9
+d 10
+s 9
+d 10
+s 9
+d 8 10
+s 224
+o start clocked_holder clocked_hold -
+o status clocked_holder - done
+end 700

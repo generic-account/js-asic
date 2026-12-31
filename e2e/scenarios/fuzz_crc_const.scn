@@ -1,0 +1,35 @@
+scenario 1 fuzz_crc_const
+chip 0 crc
+inst crc_sender misc_fuzz.crc_sender o=8
+c start crc_sender crc_const
+lv 111111111000000011111111
+d 8
+s 79
+d 8
+s 19
+d 8
+s 19
+d 8
+s 19
+d 8
+s 59
+d 8
+s 39
+d 8
+s 19
+d 8
+s 338
+o start crc_sender crc_const -
+o status crc_sender - done
+end 600
+chip 1 parity
+inst par_sender misc_fuzz.par_sender o=8
+c start par_sender par_const
+lv 111111111000000011111111
+d 8
+s 39
+d 8
+s 258
+o start par_sender par_const -
+o status par_sender - done
+end 300

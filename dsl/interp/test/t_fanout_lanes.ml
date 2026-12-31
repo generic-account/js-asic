@@ -7,6 +7,7 @@
 open Protodsl
 open Dut
 open Harness
+include E2e_peers.Peers (* the device models (e2e/peers), re-exported for their users (verif/oracle) *)
 module I = Interp
 
 let uo = Proto.uo and uio = Proto.uio and ui = Proto.ui
@@ -14,11 +15,6 @@ let uo = Proto.uo and uio = Proto.uio and ui = Proto.ui
 (* ---------------- Model helpers (the peers: Harness) ---------------- *)
 
 let busy c inst = I.status c inst = I.Busy
-let rises l = List.filter_map (fun (c, v) -> if v then Some c else None) l
-let falls l = List.filter_map (fun (c, v) -> if v then None else Some c) l
-let uniq l = List.sort_uniq compare l
-let msb_bits n v = List.init n (fun i -> (v lsr (n - 1 - i)) land 1 = 1)
-let of_msb l = List.fold_left (fun a b -> (a lsl 1) lor if b then 1 else 0) 0 l
 
 (* The widths of a clock's high and low phases, from its edges. *)
 let phases l =
@@ -29,65 +25,7 @@ let phases l =
   let p = go [] l in
   (List.filter_map (fun (v, w) -> if v then Some w else None) p, List.filter_map (fun (v, w) -> if v then None else Some w) p)
 
-let crc_bits ~width ~poly ~init bits =
-  let mask = (1 lsl width) - 1 in
-  List.fold_left
-    (fun r b ->
-      let f = b <> ((r lsr (width - 1)) land 1 = 1) in
-      ((r lsl 1) lxor if f then poly else 0) land mask)
-    init bits
 
-let crc7 bits = crc_bits ~width:7 ~poly:0x09 ~init:0 bits
-let crc16 bits = crc_bits ~width:16 ~poly:0x1021 ~init:0 bits
-let bytes_bits l = List.concat_map (msb_bits 8) l
-
-(* ---------------- QSPI: a W25Q128JV-style flash ---------------- *)
-
-(* The flash (W25Q128JV 8.2.8 Fast Read Quad Output 6Bh, 8.2.4 Read
-   Status Register-1 05h): CS# low starts a command; it samples IO0 on
-   each SCK rise (instruction, then 24 address bits MSB first); for 6Bh,
-   after 8 dummy clocks it drives IO3..IO0 from the fall after the 40th
-   rise, a nibble a fall, high nibble first; for 05h it drives Status
-   Register-1 on IO1 from the fall after the 8th rise, MSB first, the
-   register repeating while CS# stays low ([status k] for byte k). It lets
-   go when CS# goes high. [conflicts] counts cycles where it drives a pin
-   the controller drives too (the chip's output enable). *)
-type flash = { mutable cmds : (int * int) list; (* instruction, address *) mutable conflicts : int; mutable reads : int; mutable polls : int (* status bytes begun *) }
-
-let qspi_flash ~mem ~status (w : world) =
-  let ios = Array.init 4 (fun k -> w.pin (Printf.sprintf "io%d" k)) in
-  let sck = watch w "sck" in
-  let f = { cmds = []; conflicts = 0; reads = 0; polls = 0 } in
-  let n = ref 0 and sh = ref 0 and cmd = ref 0 and addr = ref 0 in
-  let release () = Array.iter (fun r -> r := None) ios in
-  let tick () =
-    let _, rose, fell = sck () in
-    if w.lvl "cs_n" then (
-      if !n > 0 then f.cmds <- (!cmd, !addr) :: f.cmds;
-      n := 0;
-      sh := 0;
-      release ())
-    else (
-      if rose then (
-        sh := (!sh lsl 1) lor if w.lvl "io0" then 1 else 0;
-        incr n;
-        if !n = 8 then cmd := !sh land 0xFF;
-        if !n = 32 && !cmd = 0x6B then addr := !sh land 0xFFFFFF);
-      if fell then
-        if !cmd = 0x6B && !n >= 40 then (
-          let j = !n - 40 in
-          let byte = mem (!addr + (j / 2)) in
-          let nib = if j land 1 = 0 then byte lsr 4 else byte land 0xF in
-          if j land 1 = 0 then f.reads <- f.reads + 1;
-          Array.iteri (fun k r -> r := Some ((nib lsr k) land 1 = 1)) ios)
-        else if !cmd = 0x05 && !n >= 8 then (
-          let j = !n - 8 in
-          f.polls <- max f.polls ((j / 8) + 1);
-          ios.(1) := Some ((status (j / 8) lsr (7 - (j mod 8))) land 1 = 1)));
-    let o = w.outs () in
-    Array.iteri (fun k r -> if !r <> None && o.(I.index (uio k)).I.enable then f.conflicts <- f.conflicts + 1) ios
-  in
-  (f, tick)
 
 let qspi_nets = [ ("sck", [ (0, uo 0) ]); ("cs_n", [ (0, uio 4) ]); ("io0", [ (0, uio 0) ]); ("io1", [ (0, uio 1) ]); ("io2", [ (0, uio 2) ]); ("io3", [ (0, uio 3) ]) ]
 
@@ -104,7 +42,7 @@ let qspi () =
   print_endline "qspi: Fast Read Quad Output (6Bh) of 5 bytes, then a status poll (flash model)";
   let bn = bench [ Proto.ir Qspi.qspi_board ] qspi_nets in
   let c = chip bn 0 and m = "flash_reader" in
-  let mem a = ((a * 37) + 0x5A) land 0xFF in
+  let mem = qspi_mem in
   let { mine = f; tick = model; _ } = peer bn (qspi_flash ~mem ~status:(fun k -> if k < 3 then 0x03 else 0x02)) in
   (* IO2 / IO3 driven high by the controller (WP#, HOLD#) through the instruction *)
   let io23_high = ref true and io23_seen = ref false in
@@ -195,98 +133,6 @@ let qspi_errors () =
   sim bn ~until:(fun () -> not (busy c m)) model;
   check_eq "length 0: Bad_length" show_status (I.Failed 0) (I.status c m)
 
-(* ---------------- SD: a card ---------------- *)
-
-(* The card (SD Physical Layer Simplified Spec. v9.10): it samples CMD on
-   each CLK rise; a command is 48 bits from a 0 start bit (4.7.2); it
-   answers [ncr] clocks later (N_CR, 2..64: the response's start bit is
-   read at the [ncr]-th rise after the command's end bit), driving each bit
-   after a fall (6.6), and lets go after the end bit. DAT0 likewise: R1b
-   busy (low from the fall after the end bit), a read block N_AC clocks
-   after CMD17's end bit (4.12.4): 0, 512 bytes, CRC16, 1 (3.6, 4.5).
-   A v2 SDHC card (OCR CCS 1), RCA 1234h; ACMD41 busy [acmd41_busy]
-   times. *)
-type card = {
-  mutable cmds : (int * int * bool) list; (* index, argument, CRC7 good; last first *)
-  mutable frames : int list; (* the 48-bit frames *)
-  mutable conflicts : int;
-  mutable end_rises : (int * int) list; (* index, the cycle of its end bit's rise (wire) *)
-  mutable start_falls : int list; (* the falls the card drives a response's start bit after (wire) *)
-  mutable present : bool;
-}
-
-let card_rca = 0x1234
-(* CID[127:8] (5.2): MID 03, OID "SD", PNM "SD32G", PRV 80, PSN, MDT *)
-let card_cid_bits = bytes_bits [ 0x03; 0x53; 0x44; 0x53; 0x44; 0x33; 0x32; 0x47; 0x80; 0x12; 0x34; 0x56; 0x78; 0x01; 0x6A ]
-
-let sd_card ?(ncr = 2) ?(nac = 8) ?(busy_clocks = 20) ?(acmd41_busy = 1) ?(corrupt = false) ?(sdhc = true) ?(no_data = false) block (w : world) =
-  let cmd = w.pin "cmd" and dat = w.pin "dat0" in
-  let clk = watch w "clk" in
-  let k =
-    { cmds = []; frames = []; conflicts = 0; end_rises = []; start_falls = []; present = true }
-  in
-  let col = ref [] and cmd_q = ref [] and cmd_delay = ref 0 and dat_q = ref [] and dat_delay = ref 0 in
-  let app = ref false and acmd41 = ref 0 and after_cmd = ref (fun () -> ()) in
-  let r1 idx status = let b = [ false; false ] @ msb_bits 6 idx @ msb_bits 32 status in b @ msb_bits 7 (crc7 b) @ [ true ] in
-  let respond bits = cmd_q := List.map Option.some bits @ [ None ]; cmd_delay := ncr - 1 in
-  let handle idx arg =
-    let was_app = !app in
-    app := false;
-    match idx with
-    | 0 -> ()
-    | 8 -> respond (r1 8 arg)
-    | 55 -> app := true; respond (r1 55 0x120)
-    | 41 when was_app ->
-        incr acmd41;
-        let ocr = if !acmd41 > acmd41_busy then if sdhc then 0xC0FF8000 else 0x80FF8000 else 0x00FF8000 in
-        respond ([ false; false ] @ msb_bits 6 0x3F @ msb_bits 32 ocr @ msb_bits 8 0xFF)
-    | 2 -> respond ([ false; false ] @ msb_bits 6 0x3F @ card_cid_bits @ msb_bits 7 (crc7 card_cid_bits) @ [ true ])
-    | 3 -> let b = [ false; false ] @ msb_bits 6 3 @ msb_bits 16 card_rca @ msb_bits 16 0x0520 in respond (b @ msb_bits 7 (crc7 b) @ [ true ])
-    | 7 ->
-        respond (r1 7 0x0700);
-        (* R1b: DAT0 low from the fall after the end bit *)
-        after_cmd := fun () -> dat_q := List.init busy_clocks (fun _ -> Some false) @ [ None ]; dat_delay := 0
-    | 17 ->
-        respond (r1 17 0x0900);
-        if not no_data then
-        let d = bytes_bits block in
-        let crc = crc16 d lxor if corrupt then 1 else 0 in
-        dat_q := List.map Option.some ((false :: d) @ msb_bits 16 crc @ [ true ]) @ [ None ];
-        dat_delay := nac - 1
-    | _ -> respond (r1 idx 0x0900)
-  in
-  let tick () =
-    let _, rose, fell = clk () in
-    if k.present then (
-      if rose && !cmd_q = [] && !cmd = None then (
-        let b = w.lvl "cmd" in
-        if !col <> [] || not b then col := b :: !col;
-        if List.length !col = 48 then (
-          let bits = List.rev !col in
-          col := [];
-          let v = of_msb bits in
-          let idx = (v lsr 40) land 0x3F and arg = (v lsr 8) land 0xFFFFFFFF in
-          let ok = of_msb (List.filteri (fun i _ -> i >= 40 && i < 47) bits) = crc7 (List.filteri (fun i _ -> i < 40) bits) in
-          k.cmds <- (idx, arg, ok) :: k.cmds;
-          k.frames <- v :: k.frames;
-          k.end_rises <- (idx, w.time () - 1) :: k.end_rises;
-          if ok then handle idx arg));
-      if fell then (
-        (if !cmd_delay > 0 then decr cmd_delay
-         else
-           match !cmd_q with
-           | x :: r ->
-               if !cmd = None && x = Some false then k.start_falls <- (w.time () - 1) :: k.start_falls;
-               cmd := x;
-               cmd_q := r;
-               if r = [] then (!after_cmd (); after_cmd := fun () -> ())
-           | [] -> ());
-        if !dat_delay > 0 then decr dat_delay
-        else match !dat_q with x :: r -> dat := x; dat_q := r | [] -> ()));
-    let o = w.outs () in
-    if !cmd <> None && o.(I.index (uio 0)).I.enable then k.conflicts <- k.conflicts + 1
-  in
-  (k, tick)
 
 let sd_nets = [ ("clk", [ (0, uo 0) ]); ("cmd", [ (0, uio 0) ]); ("dat0", [ (0, ui 0) ]) ]
 
@@ -298,7 +144,6 @@ let sd_run bn c m tick name =
   sim bn ~until:(fun () -> not (busy c m)) tick;
   from
 
-let sd_block = List.init 512 (fun i -> ((i * 7) + (i lsr 8) + 3) land 0xFF)
 
 (* Init at 400 kHz (clk_half 75: 75 cycles low, 75 high, 2.5 us; f_OD
    100..400 kHz, t_WL / t_WH >= 1 us, 6.7.1), then one block at 3.75 MHz

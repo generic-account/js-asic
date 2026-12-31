@@ -1,0 +1,22 @@
+scenario 1 fuzz_nrzi_bits
+chip 0 nbits
+inst nbits_sender misc_fuzz.nbits_sender o=8
+c write nbits_sender d4 0 4
+c start nbits_sender nbits_send
+lv 111111111000000011111111
+d 8
+s 19
+d 8
+s 19
+d 8
+s 19
+d 8
+s 19
+d 8
+s 19
+d 8
+s 198
+o write nbits_sender d4 0
+o start nbits_sender nbits_send -
+o status nbits_sender - done
+end 300

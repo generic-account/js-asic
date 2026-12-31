@@ -1,4 +1,0 @@
-(library
- (name dut_e2e)
- (wrapped false)
- (libraries e2e))

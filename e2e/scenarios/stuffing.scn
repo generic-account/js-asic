@@ -1,0 +1,57 @@
+scenario 1 stuffing
+chip 0 stx
+inst stuff_sender coded.stuff_sender tx=8
+c write stuff_sender b f 8
+c start stuff_sender stuff_send
+lv 111111111000000011111111
+d 8
+s 59
+d 8
+s 19
+d 8
+s 19
+d 8
+s 59
+d 8
+s 19
+d 8
+s 218
+o write stuff_sender b f
+o start stuff_sender stuff_send -
+o status stuff_sender - done
+end 400
+chip 1 srx
+inst stuff_receiver coded.stuff_receiver rx=0
+c start stuff_receiver stuff_receive
+lv 111111110000000011111111
+d 0
+s 59
+d 0
+s 19
+d 0
+s 19
+d 0
+s 59
+d 0
+s 19
+d 0
+s 218
+c pop stuff_receiver sgot 9
+o start stuff_receiver stuff_receive -
+o pop stuff_receiver sgot f
+o status stuff_receiver - done
+end 400
+chip 2 srx
+inst stuff_receiver coded.stuff_receiver rx=0
+c start stuff_receiver stuff_receive
+lv 111111110000000011111111
+s 9
+d 0
+s 79
+d 0
+s 309
+c pop stuff_receiver sgot 9
+o start stuff_receiver stuff_receive -
+o pop stuff_receiver sgot 100
+o status stuff_receiver - done
+end 400

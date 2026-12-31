@@ -1,0 +1,32 @@
+scenario 1 follow
+chip 0 follow
+inst follower misc_paths.follower fo=8 fi=0
+c start follower follow
+lv 111111110000000011111111
+s 99
+d 0
+s 5
+d 8
+s 73
+d 0
+s 79
+d 0
+s 79
+d 0
+s 66
+d 8
+s 12
+d 0
+s 37
+d 8
+s 41
+d 0
+s 79
+d 0
+s 78
+d 8
+d 0
+s 39
+o start follower follow -
+o status follower - done
+end 700

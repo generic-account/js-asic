@@ -1,0 +1,409 @@
+scenario 1 lin
+chip 0 lin_board
+inst lin_node lin.lin_node lin_tx=8 lin_rx=0
+closed lin 8 0
+twin 1 lin=8,0
+c write lin_node bit_cycles bb8 16
+c push lin_node schedule 12500250 32
+c push lin_node schedule 125000e0 32
+c push lin_node tx_data bbaa 64
+c start lin_node run_schedule
+lv 111111111000000011111111
+s 101
+d 0 8
+s 38999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 14999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 5999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 5999
+d 0 8
+s 2999
+d 0 8
+s 5999
+d 0 8
+s 2999
+d 0 8
+s 8999
+d 0 8
+s 2999
+d 0 8
+s 5999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 5999
+d 0 8
+s 2999
+d 0 8
+s 5999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 111031
+d 0 8
+s 38999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 17999
+d 0 8
+s 2999
+d 0 8
+s 5999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 8999
+d 0 8
+s 2999
+d 0 8
+s 8999
+d 0 8
+s 2999
+d 0 8
+s 5999
+d 0 8
+s 2999
+d 0 8
+s 8999
+d 0 8
+s 2999
+d 0 8
+s 5999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 5999
+d 0 8
+s 5999
+d 0 8
+s 5999
+d 0 8
+s 5999
+d 0 8
+s 2999
+d 0 8
+s 8999
+d 0 8
+s 2999
+d 0 8
+s 8999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 5999
+d 0 8
+s 5999
+d 0 8
+s 150865
+c pop lin_node status 16
+c pop lin_node status 16
+c pop lin_node rx_bytes 8
+c pop lin_node rx_bytes 8
+c pop lin_node rx_bytes 8
+c pop lin_node rx_bytes 8
+o write lin_node bit_cycles bb8
+o push lin_node schedule 12500250
+o push lin_node schedule 125000e0
+o push lin_node tx_data bbaa
+o start lin_node run_schedule -
+o pop lin_node status 1250
+o pop lin_node status 420
+o pop lin_node rx_bytes 11
+o pop lin_node rx_bytes 22
+o pop lin_node rx_bytes 33
+o pop lin_node rx_bytes 44
+o status lin_node - busy
+end 700000
+chip 1 lin_board
+inst lin_node lin.lin_node lin_tx=8 lin_rx=0
+c write lin_node bit_cycles c80 16
+c write lin_node frames 2284e0 44
+c write lin_node event 0 1
+c push lin_node tx_data 44332211 64
+c start lin_node serve
+lv 111111111000000011111111
+s 101
+d 0 8
+s 38999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 14999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 5999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 5999
+d 0 8
+s 2999
+d 0 8
+s 5999
+d 0 8
+s 2999
+d 0 8
+s 8999
+d 0 8
+s 2999
+d 0 8
+s 5999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 5999
+d 0 8
+s 2999
+d 0 8
+s 5999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 111031
+d 0 8
+s 38999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 17999
+d 0 8
+s 2999
+d 0 8
+s 5999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 8999
+d 0 8
+s 2999
+d 0 8
+s 8999
+d 0 8
+s 2999
+d 0 8
+s 5999
+d 0 8
+s 2999
+d 0 8
+s 8999
+d 0 8
+s 2999
+d 0 8
+s 5999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 5999
+d 0 8
+s 5999
+d 0 8
+s 5999
+d 0 8
+s 5999
+d 0 8
+s 2999
+d 0 8
+s 8999
+d 0 8
+s 2999
+d 0 8
+s 8999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 2999
+d 0 8
+s 5999
+d 0 8
+s 5999
+d 0 8
+s 150865
+c pop lin_node status 16
+c pop lin_node status 16
+c pop lin_node rx_bytes 8
+c pop lin_node rx_bytes 8
+c read lin_node bit_time 0
+o write lin_node bit_cycles c80
+o write lin_node frames 2284e0
+o write lin_node event 0
+o push lin_node tx_data 44332211
+o start lin_node serve -
+o pop lin_node status 250
+o pop lin_node status 1420
+o pop lin_node rx_bytes aa
+o pop lin_node rx_bytes bb
+o read lin_node bit_time bb8
+o status lin_node - busy
+end 700000

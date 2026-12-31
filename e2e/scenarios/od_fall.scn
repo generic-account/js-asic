@@ -1,0 +1,209 @@
+scenario 1 od_fall
+chip 0 odf_tx
+inst odf_sender odf.odf_sender oc=16 od=17
+c write odf_sender nb a 4
+c start odf_sender odf_send
+lv 111111110000000011111111
+s 100
+d 16
+s 99
+d 16
+s 5
+d 17
+s 96
+d 16
+s 99
+d 16
+s 5
+d 17
+s 96
+d 16
+s 99
+d 16
+s 5
+d 17
+s 96
+d 16
+s 99
+d 16
+s 2
+d 17
+s 386
+o write odf_sender nb a
+o start odf_sender odf_send -
+o status odf_sender - done
+end 1200
+chip 1 odf_rx
+inst odf_receiver odf.odf_receiver cc=0 dd=1
+c start odf_receiver odf_receive
+lv 111111110000000011111111
+s 100
+d 0
+s 99
+d 0
+s 5
+d 1
+s 96
+d 0
+s 99
+d 0
+s 5
+d 1
+s 96
+d 0
+s 99
+d 0
+s 5
+d 1
+s 96
+d 0
+s 99
+d 0
+s 2
+d 1
+s 386
+c pop odf_receiver gotf 4
+o start odf_receiver odf_receive -
+o pop odf_receiver gotf a
+o status odf_receiver - done
+end 1200
+chip 2 odf_tx
+inst odf_sender odf.odf_sender oc=16 od=17
+c write odf_sender nb a 4
+c start odf_sender odf_send
+lv 111111110000000001111111
+s 29
+d 16
+s 102
+d 16
+s 99
+d 16
+s 5
+d 17
+s 96
+d 16
+s 99
+d 16
+s 5
+d 17
+s 96
+d 16
+s 99
+d 16
+s 5
+d 17
+s 96
+d 16
+s 99
+d 16
+s 2
+d 17
+s 354
+o write odf_sender nb a
+o start odf_sender odf_send -
+o status odf_sender - done
+end 1200
+chip 3 odf_rx
+inst odf_receiver odf.odf_receiver cc=0 dd=1
+c start odf_receiver odf_receive
+lv 011111110000000011111111
+s 29
+d 0
+s 102
+d 0
+s 99
+d 0
+s 5
+d 1
+s 96
+d 0
+s 99
+d 0
+s 5
+d 1
+s 96
+d 0
+s 99
+d 0
+s 5
+d 1
+s 96
+d 0
+s 99
+d 0
+s 2
+d 1
+s 354
+c pop odf_receiver gotf 4
+o start odf_receiver odf_receive -
+o pop odf_receiver gotf a
+o status odf_receiver - done
+end 1200
+chip 4 odf_tx
+inst odf_sender odf.odf_sender oc=16 od=17
+c write odf_sender nb a 4
+c start odf_sender odf_send
+lv 111111110000000011111111
+s 100
+d 16
+s 99
+d 16
+s 5
+d 17
+s 42
+d 16
+s 102
+d 16
+s 5
+d 17
+s 96
+d 16
+s 99
+d 16
+s 5
+d 17
+s 96
+d 16
+s 99
+d 16
+s 2
+d 17
+s 437
+o write odf_sender nb a
+o start odf_sender odf_send -
+o status odf_sender - done
+end 1200
+chip 5 odf_rx
+inst odf_receiver odf.odf_receiver cc=0 dd=1
+c start odf_receiver odf_receive
+lv 111111110000000011111111
+s 100
+d 0
+s 99
+d 0
+s 5
+d 1
+s 42
+d 0
+s 102
+d 0
+s 5
+d 1
+s 96
+d 0
+s 99
+d 0
+s 5
+d 1
+s 96
+d 0
+s 99
+d 0
+s 2
+d 1
+s 437
+c pop odf_receiver gotf 4
+o start odf_receiver odf_receive -
+o pop odf_receiver gotf a
+o status odf_receiver - done
+end 1200

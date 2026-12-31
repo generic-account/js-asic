@@ -59,7 +59,7 @@ PPX_PROTO="-ppx \"$OUT/ppx/proto.exe --as-ppx\""
 # ---- a wrapped library
 # the library graph (directories, dependencies, what an executable links)
 # is dune's: tools/dunelibs.py reads it from the dune files
-DL() { python3 "$ROOT/tools/dunelibs.py" --inline protoboards,dut_e2e "$@"; }
+DL() { python3 "$ROOT/tools/dunelibs.py" --inline protoboards "$@"; }
 
 # lib NAME "PACKAGES" "PPX" -- every DIR/*.ml(i), DIR and the dependencies
 # from dune
@@ -114,7 +114,7 @@ lib() {
 RT=hardcaml,ppx_hardcaml.runtime,ppx_compare.runtime-lib,ppx_hash.runtime-lib,ppx_here.runtime-lib,ppx_sexp_conv.runtime-lib,sexplib0,base,ppx_enumerate.runtime-lib,ppx_inline_test.config,ppx_inline_test.runtime-lib,ppx_assert.runtime-lib,ppx_expect.config,ppx_expect.runtime,ppx_module_timer.runtime,ppx_string.runtime,fieldslib,variantslib,bin_prot,typerep,ppx_stable_witness.runtime,ppx_bench.runtime-lib,stdio
 # every library the executables below link (dune's closure, deps first);
 # hw/src (js_asic) is the one under ppx_jane / ppx_hardcaml
-for l in $(DL link e2e/test/dune:test_interp compile/bin/dune hw/bin/dune); do
+for l in $(DL link e2e/run/dune:e2e_run compile/bin/dune hw/bin/dune); do
   case $l in js_asic) lib $l "$RT" "$PPX_JANE" ;; chip_pkg) lib $l "" "" ;; *) lib $l "hardcaml" "" ;; esac
 done
 
@@ -149,10 +149,10 @@ exe check "$RT" "$PPX_PROTO" "$(DL link dsl/examples/dune)" $BOARDS "$EX/check.m
 exe xcheck "$RT" "$PPX_PROTO" "$(DL link xcheck/dune)" $BOARDS "$ROOT"/xcheck/*.ml
 exe test_barrel_c "$RT" "$PPX_PROTO" "$(DL link compile/test/dune)" $BOARDS "$ROOT/compile/test/test_barrel.ml"
 
-# the e2e: the interpreter's board tests on Dut = e2e/dut/dut.ml (the RTL),
-# as e2e/test/dune links them
+# the e2e: the kept scenarios and the generated benches on the RTL
+# against the core reference (e2e/run/e2e_run.ml)
 if want e2e && [ -d "$ROOT/e2e" ]; then
-  exe e2e "$RT" "$PPX_PROTO" "$(DL link e2e/test/dune:test_interp)" $BOARDS "$ROOT/e2e/dut/dut.ml" "$ROOT"/dsl/interp/test/*.ml
+  exe e2e "$RT" "" "$(DL link e2e/run/dune:e2e_run)" "$ROOT/e2e/run/e2e_run.ml"
 fi
-exe test_trace "$RT" "" "$(DL link e2e/test/dune:test_trace)" "$ROOT/e2e/test/test_trace.ml"
+exe test_trace "$RT" "" "$(DL link e2e/run/dune:test_trace)" "$ROOT/e2e/run/test_trace.ml"
 echo "obuild: done ($OUT/bin)"

@@ -2611,17 +2611,8 @@ let () =
       | Error why -> incr bad; Printf.printf "%-32s UNSUPPORTED %.1f s: %s\n%!" (Filename.basename file) (Unix.gettimeofday () -. t0) why
       | Ok cert ->
       let res =
-        (* the instance's core version: the board's instance, Registry.lookup
-           (the one definition corec, e2e and the core bench use) *)
-        let found =
-          match List.assoc_opt cert.board All_boards.all with
-          | None -> None
-          | Some b -> (
-              let ir = Protodsl.Proto.ir b in
-              match List.find_opt (fun (ii : Protodsl.Ir.instance) -> ii.i_name = cert.instance && ii.process.p_name = cert.process) ir.instances with
-              | Some ii -> Jscore_boards.Registry.lookup ii
-              | None -> None)
-        in
+        (* the instance's core program: its registry name (corec writes it) *)
+        let found = Option.map (fun (e : Jscore_boards.Registry.entry) -> (e.make (), e)) (Jscore_boards.Registry.find cert.process) in
         match found with
         | None -> Unsupported ("no core process for " ^ cert.board ^ "." ^ cert.instance)
         | Some (pr, (en : Jscore_boards.Registry.entry)) -> (

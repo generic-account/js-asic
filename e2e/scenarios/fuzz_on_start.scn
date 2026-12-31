@@ -1,0 +1,13 @@
+scenario 1 fuzz_on_start
+chip 0 onstart
+inst on_starter misc_fuzz.on_starter 
+c push on_starter inq 8 16
+c start on_starter on_at_start
+lv 111111110000000011111111
+s 199
+c pop on_starter log 16
+o push on_starter inq 8
+o start on_starter on_at_start -
+o pop on_starter log 1
+o status on_starter - done
+end 200

@@ -1,0 +1,412 @@
+scenario 1 modbus_start_bits
+chip 0 modbus_board
+inst master modbus.master tx=8 de=9 rx=0
+c write master baud_divisor c35 16
+c write master no_parity 0 1
+c write master t1_5 14fb1 24
+c write master t3_5 1dc12 24
+c write master response_timeout 927c0 32
+c write master turnaround ea60 32
+c write master length 6 8
+c push master request 1 8
+c push master request 3 8
+c push master request 0 8
+c push master request 0 8
+c push master request 0 8
+c push master request 2 8
+c start master transact
+lv 111111111000000011111111
+s 121878
+d 9
+s 60
+d 8
+s 3124
+d 8
+s 3124
+d 8
+s 21874
+d 8
+s 6249
+d 8
+s 3124
+d 8
+s 6249
+d 8
+s 21874
+d 8
+s 3124
+d 8
+s 31249
+d 8
+s 3124
+d 8
+s 31249
+d 8
+s 3124
+d 8
+s 31249
+d 8
+s 3124
+d 8
+s 6249
+d 8
+s 3124
+d 8
+s 18749
+d 8
+s 6249
+d 8
+s 9374
+d 8
+s 3124
+d 8
+s 9374
+d 8
+s 12499
+d 8
+s 3124
+d 8
+s 6249
+d 8
+s 3124
+d 8
+s 3124
+d 8
+s 12499
+d 8
+s 6249
+d 9
+s 149999
+d 0
+s 6249
+d 0
+s 3124
+d 0
+s 18749
+d 0
+s 6249
+d 0
+s 3124
+d 0
+s 6249
+d 0
+s 21874
+d 0
+s 3124
+d 0
+s 3059
+c read master rx_address 0
+s 3190
+d 0
+s 3124
+d 0
+s 18749
+d 0
+s 6249
+d 0
+s 31249
+d 0
+s 3124
+d 0
+s 3124
+d 0
+s 3124
+d 0
+s 3124
+d 0
+s 3124
+d 0
+s 18749
+d 0
+s 3124
+d 0
+s 9374
+d 0
+s 12499
+d 0
+s 9374
+d 0
+s 3124
+d 0
+s 3124
+d 0
+s 9374
+d 0
+s 9374
+d 0
+s 3124
+d 0
+s 6249
+d 0
+s 140624
+d 0
+s 3124
+d 0
+s 3124
+d 0
+s 21874
+d 0
+s 6249
+d 0
+s 3124
+d 0
+s 6249
+d 0
+s 21874
+d 0
+s 3124
+d 0
+s 9374
+d 0
+s 3124
+d 0
+s 15624
+d 0
+s 6249
+d 0
+s 31249
+d 0
+s 3124
+d 0
+s 6249
+d 0
+s 3124
+d 0
+s 3124
+d 0
+s 3124
+d 0
+s 15624
+d 0
+s 3124
+d 0
+s 31249
+d 0
+s 3124
+d 0
+s 3124
+d 0
+s 6249
+d 0
+s 3124
+d 0
+s 3124
+d 0
+s 12499
+d 0
+s 6249
+d 0
+s 3124
+d 0
+s 6249
+d 0
+s 3124
+d 0
+s 6249
+d 0
+s 6249
+d 0
+s 9374
+d 0
+s 6249
+d 0
+s 6249
+d 0
+s 3124
+d 0
+s 12499
+d 0
+s 3124
+d 0
+s 123460
+c pop master reply 8
+c pop master reply 8
+c pop master reply 8
+c pop master reply 8
+c pop master reply 8
+c pop master reply 8
+c pop master reply 8
+c pop master reply 8
+c pop master reply 8
+c read master received 1
+o write master baud_divisor c35
+o write master no_parity 0
+o write master t1_5 14fb1
+o write master t3_5 1dc12
+o write master response_timeout 927c0
+o write master turnaround ea60
+o write master length 6
+o push master request 1
+o push master request 3
+o push master request 0
+o push master request 0
+o push master request 0
+o push master request 2
+o start master transact -
+o read master rx_address 2
+o pop master reply 1
+o pop master reply 3
+o pop master reply 4
+o pop master reply 0
+o pop master reply a
+o pop master reply 0
+o pop master reply b
+o pop master reply 9b
+o pop master reply f6
+o read master received 9
+o status master - done
+end 1354776
+chip 1 modbus_board
+inst master modbus.master tx=8 de=9 rx=0
+c write master baud_divisor c35 16
+c write master no_parity 0 1
+c write master t1_5 14fb1 24
+c write master t3_5 1dc12 24
+c write master response_timeout 927c0 32
+c write master turnaround ea60 32
+c write master length 6 8
+c push master request 1 8
+c push master request 3 8
+c push master request 0 8
+c push master request 0 8
+c push master request 0 8
+c push master request 2 8
+c start master transact
+lv 111111111000000011111111
+s 121878
+d 9
+s 60
+d 8
+s 3124
+d 8
+s 3124
+d 8
+s 21874
+d 8
+s 6249
+d 8
+s 3124
+d 8
+s 6249
+d 8
+s 21874
+d 8
+s 3124
+d 8
+s 31249
+d 8
+s 3124
+d 8
+s 31249
+d 8
+s 3124
+d 8
+s 31249
+d 8
+s 3124
+d 8
+s 6249
+d 8
+s 3124
+d 8
+s 18749
+d 8
+s 6249
+d 8
+s 9374
+d 8
+s 3124
+d 8
+s 9374
+d 8
+s 12499
+d 8
+s 3124
+d 8
+s 6249
+d 8
+s 3124
+d 8
+s 3124
+d 8
+s 12499
+d 8
+s 6249
+d 9
+s 149999
+d 0
+s 6249
+d 0
+s 3124
+d 0
+s 18749
+d 0
+s 6249
+d 0
+s 3124
+d 0
+s 6249
+d 0
+s 21874
+d 0
+s 3124
+d 0
+s 6249
+d 0
+s 3124
+d 0
+s 18749
+d 0
+s 6249
+d 0
+s 31249
+d 0
+s 3124
+d 0
+s 3124
+d 0
+s 3124
+d 0
+s 3124
+d 0
+s 3124
+d 0
+s 18749
+d 0
+s 3124
+d 0
+s 9374
+d 0
+s 12499
+d 0
+s 9374
+d 0
+s 3124
+d 0
+s 3124
+d 0
+s 9374
+d 0
+s 9374
+d 0
+s 3124
+d 0
+s 6249
+d 0
+s 210940
+o write master baud_divisor c35
+o write master no_parity 0
+o write master t1_5 14fb1
+o write master t3_5 1dc12
+o write master response_timeout 927c0
+o write master turnaround ea60
+o write master length 6
+o push master request 1
+o push master request 3
+o push master request 0
+o push master request 0
+o push master request 0
+o push master request 2
+o start master transact -
+o status master - failed 2
+end 995381

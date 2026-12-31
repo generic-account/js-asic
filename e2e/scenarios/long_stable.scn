@@ -1,0 +1,27 @@
+scenario 1 long_stable
+chip 0 long_timer
+inst long_timer misc.long_timer la=0 lq=8
+c start long_timer long_waits
+lv 011111110000000011111111
+s 1899999
+d 0
+s 100003
+d 8
+s 499995
+d 0
+s 9
+d 0
+s 1100004
+d 8
+s 99984
+d 0
+s 99
+d 0
+s 1100004
+d 8
+s 999
+d 8
+s 98894
+o start long_timer long_waits -
+o status long_timer - done
+end 4900000

@@ -1,0 +1,113 @@
+scenario 1 uart
+chip 0 uart_tx
+inst transmitter uart.transmitter tx=8
+c write transmitter baud_divisor 14 16
+c push transmitter tx_data 5a 8
+c push transmitter tx_data a3 8
+c push transmitter tx_data 1 8
+c start transmitter send_bytes
+lv 111111111000000011111111
+s 1
+d 8
+s 39
+d 8
+s 19
+d 8
+s 19
+d 8
+s 39
+d 8
+s 19
+d 8
+s 19
+d 8
+s 39
+d 8
+s 19
+d 8
+s 19
+d 8
+s 39
+d 8
+s 59
+d 8
+s 19
+d 8
+s 19
+d 8
+s 19
+d 8
+s 19
+d 8
+s 19
+d 8
+s 19
+d 8
+s 19
+d 8
+s 159
+d 8
+s 794
+o write transmitter baud_divisor 14
+o push transmitter tx_data 5a
+o push transmitter tx_data a3
+o push transmitter tx_data 1
+o start transmitter send_bytes -
+o status transmitter - busy
+end 1437
+chip 1 uart_rx
+inst receiver uart.receiver rx=0
+c write receiver baud_divisor 14 16
+c start receiver receive_bytes
+lv 111111110000000011111111
+s 1
+d 0
+s 39
+d 0
+s 19
+d 0
+s 19
+d 0
+s 39
+d 0
+s 19
+d 0
+s 19
+d 0
+s 39
+d 0
+s 19
+d 0
+s 19
+d 0
+s 39
+d 0
+s 59
+d 0
+s 19
+d 0
+s 19
+d 0
+s 19
+d 0
+s 19
+d 0
+s 19
+d 0
+s 19
+d 0
+s 19
+d 0
+s 159
+d 0
+s 794
+c pop receiver rx_data 9
+c pop receiver rx_data 9
+c pop receiver rx_data 9
+o write receiver baud_divisor 14
+o start receiver receive_bytes -
+o pop receiver rx_data 5a
+o pop receiver rx_data a3
+o pop receiver rx_data 101
+o status receiver - busy
+end 1437

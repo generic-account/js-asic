@@ -1,0 +1,229 @@
+scenario 1 i2c_pair
+chip 0 i2c_pair
+inst i2c_node#1 i2c.i2c_node sda=16 scl=17
+inst i2c_node#2 i2c.i2c_node sda=18 scl=19
+c write i2c_node#1 device 50 7
+c write i2c_node#1 register 7 8
+c write i2c_node#2 my_addr 50 7
+c push i2c_node#2 read_data a5 8
+c start i2c_node#1 read_register
+c start i2c_node#2 target
+lv 111111110000000011111111
+s 80
+d 16 18
+s 38
+d 17 19
+s 17
+d 16 18
+s 59
+d 17 19
+s 74
+d 17 19
+s 17
+d 16 18
+s 59
+d 17 19
+s 74
+d 17 19
+s 17
+d 16 18
+s 59
+d 17 19
+s 74
+d 17 19
+s 17
+d 16 18
+s 59
+d 17 19
+s 74
+d 17 19
+s 77
+d 17 19
+s 74
+d 17 19
+s 77
+d 17 19
+s 74
+d 17 19
+s 77
+d 17 19
+s 74
+d 17 19
+s 77
+d 17 19
+s 74
+d 17 19
+s 17
+d 16 18
+s 2
+d 16 18
+s 56
+d 17 19
+s 74
+d 17 19
+s 77
+d 17 19
+s 74
+d 17 19
+s 77
+d 17 19
+s 74
+d 17 19
+s 77
+d 17 19
+s 74
+d 17 19
+s 77
+d 17 19
+s 74
+d 17 19
+s 77
+d 17 19
+s 74
+d 17 19
+s 17
+d 16 18
+s 59
+d 17 19
+s 74
+d 17 19
+s 77
+d 17 19
+s 74
+d 17 19
+s 77
+d 17 19
+s 74
+d 17 19
+s 20
+d 16 18
+s 56
+d 17 19
+s 74
+d 17 19
+s 20
+d 16 18
+s 75
+d 17 19
+s 42
+d 16 18
+s 38
+d 17 19
+s 17
+d 16 18
+s 59
+d 17 19
+s 74
+d 17 19
+s 17
+d 16 18
+s 59
+d 17 19
+s 74
+d 17 19
+s 17
+d 16 18
+s 59
+d 17 19
+s 74
+d 17 19
+s 17
+d 16 18
+s 59
+d 17 19
+s 74
+d 17 19
+s 77
+d 17 19
+s 74
+d 17 19
+s 77
+d 17 19
+s 74
+d 17 19
+s 77
+d 17 19
+s 74
+d 17 19
+s 17
+d 16 18
+s 59
+d 17 19
+s 74
+d 17 19
+s 20
+d 16 18
+s 56
+d 17 19
+s 74
+d 17 19
+s 20
+d 16 18
+s 56
+d 17 19
+s 74
+d 17 19
+s 20
+d 16 18
+s 56
+d 17 19
+s 74
+d 17 19
+s 20
+d 16 18
+s 56
+d 17 19
+s 74
+d 17 19
+s 20
+d 16 18
+s 56
+d 17 19
+s 74
+d 17 19
+s 77
+d 17 19
+s 74
+d 17 19
+s 20
+d 16 18
+s 56
+d 17 19
+s 74
+d 17 19
+s 20
+d 16 18
+s 56
+d 17 19
+s 74
+d 17 19
+s 20
+d 16 18
+s 56
+d 17 19
+s 74
+d 17 19
+s 77
+d 17 19
+s 74
+d 17 19
+s 36
+d 16 18
+s 78
+d 17 19
+s 41
+d 16 18
+s 504
+c read i2c_node#1 value 1
+c read i2c_node#2 reg 0
+o write i2c_node#1 device 50
+o write i2c_node#1 register 7
+o write i2c_node#2 my_addr 50
+o push i2c_node#2 read_data a5
+o start i2c_node#1 read_register -
+o start i2c_node#2 target -
+o read i2c_node#1 value a5
+o read i2c_node#2 reg 7
+o status i2c_node#1 - done
+o status i2c_node#2 - busy
+end 6470

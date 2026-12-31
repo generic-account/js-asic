@@ -46,7 +46,7 @@ let node_of ~name tm =
   let sda = pin "sda" and scl = pin "scl" in
   proc name [ (sda, `Od); (scl, `Od) ] (fun () ->
       let my_addr = param "my_addr" 7 and device = param "device" 7 and register = param "register" 8 and value = result "value" 8 in
-      let addr = var "addr" 7 and reg = var "reg" 8 and data = var "data" 8 and w = var "w" 8 and nack = var "nack" 1 in
+      let addr = var "addr" 7 and reg = result "reg" 8 and data = var "data" 8 and w = var "w" 8 and nack = var "nack" 1 in
       let read_data = chan ~to_host:false "read_data" and writes = chan ~to_host:true "writes" in
       let started = edge_while sda ~rising:false scl ~level:true and stopped = edge_while sda ~rising:true scl ~level:true in
       let free = entry ~b:(Spin sda) (Spin scl) ~mode:(Held (t_buf - 1)) (fun a _ b _ -> a && b) in

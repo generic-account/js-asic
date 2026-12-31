@@ -1,2 +1,3 @@
 (* Held-out set 1: its protocols' core boards, (old process name, make, min_period) *)
-let all = Arinc429.all @ Dcc.all @ Flexray.all @ Joybus.all @ Mil1553.all @ Ps2kbd.all @ Qspi_dtr.all @ Spdif.all @ Sbus.all @ Smbus_s1.all @ Updi.all @ Spacewire_s1.all @ I3c_s1.all
+let protocols = [ ("arinc429", Arinc429.all); ("dcc", Dcc.all); ("flexray", Flexray.all); ("joybus", Joybus.all); ("mil1553", Mil1553.all); ("ps2kbd", Ps2kbd.all); ("qspi_dtr", Qspi_dtr.all); ("spdif", Spdif.all); ("sbus", Sbus.all); ("smbus_s1", Smbus_s1.all); ("updi", Updi.all); ("spacewire_s1", Spacewire_s1.all); ("i3c_s1", I3c_s1.all) ]
+let all = List.concat_map snd protocols

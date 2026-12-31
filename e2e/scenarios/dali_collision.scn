@@ -1,0 +1,120 @@
+scenario 1 dali_collision
+chip 0 dali_board
+inst controller dali.controller dali_tx=8 dali_rx=0
+inst monitor dali.monitor dali_rx=1
+closed bus 8 0 1
+peer
+c write controller priority 0 3
+c push controller commands 4000190 27
+c start controller control
+c start monitor listen
+lv 111111111000000011111111
+s 846002
+d 0 1 8
+s 49998
+d 0 1 8
+d 0 1 8
+s 78006
+d 0 1 8
+s 846004
+d 0 1 8
+s 24999
+d 0 1 8
+s 49999
+d 0 1 8
+s 24999
+d 0 1 8
+s 24999
+d 0 1 8
+s 24999
+d 0 1 8
+s 24999
+d 0 1 8
+s 24999
+d 0 1 8
+s 24999
+d 0 1 8
+s 24999
+d 0 1 8
+s 24999
+d 0 1 8
+s 24999
+d 0 1 8
+s 24999
+d 0 1 8
+s 24999
+d 0 1 8
+s 24999
+d 0 1 8
+s 49999
+d 0 1 8
+s 24999
+d 0 1 8
+s 24999
+d 0 1 8
+s 49999
+d 0 1 8
+s 24999
+d 0 1 8
+s 24999
+d 0 1 8
+s 49999
+d 0 1 8
+s 49999
+d 0 1 8
+s 24999
+d 0 1 8
+s 24999
+d 0 1 8
+s 24999
+d 0 1 8
+s 24999
+d 0 1 8
+s 24999
+d 0 1 8
+s 24999
+d 0 1 8
+s 24999
+d 0 1 8
+s 420001
+d 0 1 8
+s 24999
+d 0 1 8
+s 49999
+d 0 1 8
+s 24999
+d 0 1 8
+s 24999
+d 0 1 8
+s 49999
+d 0 1 8
+s 24999
+d 0 1 8
+s 24999
+d 0 1 8
+s 24999
+d 0 1 8
+s 24999
+d 0 1 8
+s 24999
+d 0 1 8
+s 24999
+d 0 1 8
+s 49999
+d 0 1 8
+s 24999
+d 0 1 8
+s 24999
+d 0 1 8
+s 24999
+d 0 1 8
+s 359982
+c pop controller answers 10
+o write controller priority 0
+o push controller commands 4000190
+o start controller control -
+o start monitor listen -
+o pop controller answers 3c
+o status controller - busy
+o status monitor - busy
+end 3900000

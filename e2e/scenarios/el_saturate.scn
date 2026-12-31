@@ -1,0 +1,13 @@
+scenario 1 el_saturate
+chip 0 sat
+inst saturator misc_lower.saturator a=0
+c start saturator sat
+lv 011111110000000011111111
+s 132071
+d 0
+s 99
+c pop saturator slog 17
+o start saturator sat -
+o pop saturator slog 1ffff
+o status saturator - done
+end 132172

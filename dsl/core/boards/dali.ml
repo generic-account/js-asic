@@ -65,7 +65,7 @@ let controller () =
   proc "controller" [ (tx, `Out); (rx, `In) ] (fun () ->
       let priority = param "priority" 3 in
       let commands = chan ~depth:32 ~to_host:false "commands" and answers = chan ~to_host:true "answers" in
-      let lo = var "lo" 16 and w1 = var "w1" 16 and answer = var "answer" 8 and collisions = var "collisions" 3 and second = var "second" 1 in
+      let lo = result "lo" 16 and w1 = var "w1" 16 and answer = result "answer" 8 and collisions = result "collisions" 3 and second = result "second" 1 in
       let st = var "st" 2 and w = var "w" 16 in
       let falls_rx = falls rx in
       (* 101 8.x: inside a frame the bus never holds a level for more than a bit *)
@@ -163,7 +163,7 @@ let monitor () =
   let rx = pin "dali_rx" in
   proc "monitor" [ (rx, `In) ] (fun () ->
       let heard = chan ~to_host:true "heard" and heard_sizes = chan ~to_host:true "heard_sizes" in
-      let size = var "size" 2 and w = var "w" 16 in
+      let size = result "size" 2 and w = var "w" 16 in
       let gap = quiet rx (us 1250) in
       let rxc = cell_coder ~idle:Released () in
       let falls_rx = falls rx in

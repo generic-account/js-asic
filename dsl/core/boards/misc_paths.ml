@@ -36,7 +36,7 @@ let hunter () =
 let until_reader () =
   let rx = pin "rx" and stop = pin "stop" in
   proc "until_reader" [ (rx, `In); (stop, `In) ] (fun () ->
-      let n = var "n" 4 and w = var "w" 9 in
+      let n = result "n" 4 and w = var "w" 9 in
       let got = chan ~to_host:true "got" in
       let st = is_high stop in
       [ { tr_name = "until_read";
@@ -110,6 +110,37 @@ let wait_afterer () =
    on it run one after the other (pp_b's low at 163, not 53), while
    Core_interp gives each instance a port of its own. The core has no
    statement for a second driver of a pin. *)
+
+(* ---- send slow_spi [field b ~into:rb] (W10a): a send's read-back on
+   our clock, SPI mode 0, 40-cycle phases, CS by segments *)
+let spi_exchanger () =
+  let s_sck = pin "s_sck" and s_mosi = pin "s_mosi" and s_miso = pin "s_miso" and s_cs = pin "s_cs" in
+  proc "spi_exchanger" [ (s_sck, `Out); (s_mosi, `Out); (s_miso, `In); (s_cs, `Io) ] (fun () ->
+      let b = param "b" 8 and rb = result "rb" 8 in
+      let spi = Lib_clocked.line ~rx:s_miso ~stretch:None ~sample:Rise ~t_low:(K 40) ~t_high:(K 40) s_sck in
+      [ { tr_name = "exchange";
+          blocks =
+            [ { name = "go";
+                body =
+                  [ Config (s_mosi, spi); Config (s_cs, Lib_clocked.seg_pin ()); Lib_clocked.set_level s_cs `Low; delay 10;
+                    Put (s_mosi, Lib_clocked.xfer_word ~last:true (R b) 8, None); Get (s_mosi, rb, 8);
+                    (* the last read is at the last bit's rise: its high phase, then the hold *)
+                    delay (40 + 10); Lib_clocked.set_level s_cs `Released; delay 10; End None ] } ] } ])
+
+(* ---- (W10a) a receive continuing a send on our clock, rx on an input
+   pin: the command 0110 (4 bits, LSB first), then 8 bits read *)
+let oc_master () =
+  let ck = pin "ck" and dout = pin "dout" and din = pin "din" in
+  proc "oc_master" [ (ck, `Out); (dout, `Out); (din, `In) ] (fun () ->
+      let rv = var "rv" 8 in
+      let got = chan ~to_host:true "got" in
+      let oc = Lib_clocked.line ~msb:false ~rx:din ~stretch:None ~sample:Rise ~t_low:(K 20) ~t_high:(K 20) ck in
+      [ { tr_name = "cmd_answer";
+          blocks =
+            [ { name = "go";
+                body =
+                  [ Config (dout, oc); Put (dout, tx_word (K 0b0110) 4, None); Put (dout, Lib_clocked.xfer_word ~last:true (K 0xFF) 8, None);
+                    Get (dout, rv, 8); Push (got, R rv); End None ] } ] } ])
 
 (* ---- protos.ml Watcher: machine Idle ~on:[(is a high, A); (is b high,
    B)]: the old ~on acts as its condition becomes true (the entry's rise:
@@ -192,4 +223,5 @@ let l_receiver () =
 let all =
   [ ("hunter", hunter, []); ("until_reader", until_reader, []); ("mon_sender", mon_sender, []); ("mon_into_sender", mon_into_sender, []);
     ("one_streamer", one_streamer, []); ("after_sender", after_sender, []); ("wait_afterer", wait_afterer, []);
-    ("watcher", watcher, []); ("follower", follower, []); ("l_sender", l_sender, []); ("l_receiver", l_receiver, [ ("ki", 12) ]) ]
+    ("watcher", watcher, []); ("follower", follower, []); ("l_sender", l_sender, []); ("l_receiver", l_receiver, [ ("ki", 12) ]);
+    ("spi_exchanger", spi_exchanger, []); ("oc_master", oc_master, []) ]

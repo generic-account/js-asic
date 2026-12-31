@@ -15,7 +15,7 @@ let timer () =
   let a = pin "a" in
   proc "timer" [ (a, `In) ] (fun () ->
       let plen = param "plen" 16 and len = var "len" 16 and f = flag "f" in
-      let e1 = var "e1" 16 and e2 = var "e2" 16 and e3 = var "e3" 4 and t = var "t" 16 and x = var "x" 16 in
+      let e1 = result "e1" 16 and e2 = result "e2" 16 and e3 = result "e3" 4 and t = var "t" 16 and x = var "x" 16 in
       let log = chan ~to_host:true "log" in
       let hi = is_high a and lo = is_low a in
       let fs = entry (Sflag f) ~mode:(Held 49) (fun a _ _ _ -> a) in

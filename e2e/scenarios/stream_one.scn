@@ -1,0 +1,35 @@
+scenario 1 stream_one
+chip 0 one
+inst one_streamer misc_paths.one_streamer tx=8
+c push one_streamer one_out 5a 8
+c push one_streamer one_out c3 8
+c start one_streamer stream_one
+lv 111111111000000011111111
+d 8
+s 19
+d 8
+s 19
+d 8
+s 19
+d 8
+s 39
+d 8
+s 19
+d 8
+s 19
+d 8
+s 19
+d 8
+s 838
+c start one_streamer stream_one
+s 41
+d 8
+s 79
+d 8
+s 878
+o push one_streamer one_out 5a
+o push one_streamer one_out c3
+o start one_streamer stream_one -
+o start one_streamer stream_one -
+o status one_streamer - done
+end 2000

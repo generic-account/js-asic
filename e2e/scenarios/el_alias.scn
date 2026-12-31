@@ -1,0 +1,29 @@
+scenario 1 el_alias
+chip 0 alias
+inst aliaser misc_lower.aliaser a=0
+c start aliaser alias
+lv 011111110000000011111111
+s 1299
+d 0
+s 539
+d 0
+s 159
+c pop aliaser log 16
+o start aliaser alias -
+o pop aliaser log 8
+o status aliaser - done
+end 2000
+chip 1 alias
+inst aliaser misc_lower.aliaser a=0
+c start aliaser walias
+lv 011111110000000011111111
+s 1299
+d 0
+s 539
+d 0
+s 159
+c pop aliaser wlog 20
+o start aliaser walias -
+o pop aliaser wlog 8
+o status aliaser - done
+end 2000

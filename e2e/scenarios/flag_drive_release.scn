@@ -1,0 +1,33 @@
+scenario 1 flag_drive_release
+chip 0 de
+inst de_sender misc_lower.de_sender de=11 tx=12
+c write de_sender x1 55 8
+c start de_sender frame_de
+lv 111111110000100011111111
+s 1
+d 11 12
+s 19
+d 12
+s 19
+d 12
+s 19
+d 12
+s 19
+d 12
+s 19
+d 12
+s 19
+d 12
+s 19
+d 12
+s 19
+d 12
+s 19
+d 12
+s 19
+d 11
+s 197
+o write de_sender x1 55
+o start de_sender frame_de -
+o status de_sender - done
+end 400

@@ -12,7 +12,7 @@ open Lib
 let smb_target () =
   let scl = pin "scl" and sda = pin "sda" in
   proc "smb_target" [ (scl, `In); (sda, `Od) ] (fun () ->
-      let tb = var "tb" 8 and ack = var "ack" 1 in
+      let tb = result "tb" 8 and ack = var "ack" 1 in
       let cfg = Config (sda, Lib_od.od_coder ~msb:true (Clock_in { clock = scl; sample = Rise; hold = 0 })) in
       let ack_word ~read = Word { v = K 0; n = K 1; drive = true; read; check = `No; rep = false; last = true; raw = false; alt = false } in
       [ { tr_name = "ack_early";
