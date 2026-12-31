@@ -410,8 +410,12 @@ let prog_mem ~clock (a : port) =
        ()).(0)
 ;;
 
-(* 1P data memory (the 1P packages): registered read, holds when not read *)
+(* 1P data memory (the 1P packages): registered read, holds when not read.
+   [mem_models] (formal only): the model's port A, its port B idle *)
 let data_mem_1p ~clock (a : port) =
+  match !mem_models with
+  | Some m -> fst (m.data ~clock a { a with ren = Signal.gnd; wen = Signal.gnd })
+  | None ->
   if silicon ()
   then
     Instantiation.create

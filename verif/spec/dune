@@ -4,8 +4,8 @@
 (copy_files# ../protocols/*.ml)
 
 (executables
- (names spec_main frames_main)
+ (names spec_main frames_main core_frames_main)
  (flags (:standard -warn-error -a))
- (libraries protodsl js_asic jscompile jsverif unix str protoboards)
+ (libraries protodsl js_asic jscompile jsverif unix str protoboards jscore jscore_boards)
  (preprocess
   (pps ppx_proto)))

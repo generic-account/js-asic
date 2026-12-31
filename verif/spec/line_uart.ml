@@ -55,7 +55,10 @@ let timing_steps rx edges =
    (a direct check of the same thing). *)
 type mode = Step | Bmc of int
 
-let rx_problem ~p ~tol_ppm ~jitter ~mode () =
+(* [sample]: where the receiver reads a bit, from the start's fall (the
+   old DSL's read_point by default; the core's from Port_spec, line_core.ml) *)
+let rx_problem ?sample ~p ~tol_ppm ~jitter ~mode () =
+  let sample = match sample with Some s -> s | None -> Protodsl.Ir.read_point Nrz p in
   let chars = match mode with Step -> 1 | Bmc n -> n in
   let start_max = 4 * p in
   let span = start_max + (chars * (hi_of (12 * p) tol_ppm + jitter + 2)) in
@@ -70,7 +73,7 @@ let rx_problem ~p ~tol_ppm ~jitter ~mode () =
   let wv = wave S.tru segs in
   let h = fresh ~w "hunt" in
   let from, cs = match mode with Step -> (h, cs &&: (h <: List.hd (List.hd edges))) | Bmc _ -> (c ~w 0, cs) in
-  let rx = period_rx ~p ~sample:(Protodsl.Ir.read_point Nrz p) ~n:n_bits ~chars wv ~from in
+  let rx = period_rx ~p ~sample ~n:n_bits ~chars wv ~from in
   let post =
     match mode with
     | Step ->
@@ -88,19 +91,19 @@ let rx_problem ~p ~tol_ppm ~jitter ~mode () =
   in
   problem ~steps:(timing_steps rx edges) cs goal show
 
-let rx_bound ~p ~tol_ppm ~jitter ~mode =
-  pf "p=%d s=%d tol=+/-%s jit=%d, %s" p (p / 2) (pct tol_ppm) jitter
+let rx_bound ?sample ~p ~tol_ppm ~jitter ~mode () =
+  pf "p=%d s=%d tol=+/-%s jit=%d, %s" p (match sample with Some s -> s | None -> p / 2) (pct tol_ppm) jitter
     (match mode with Step -> "any chars (induction)" | Bmc n -> pf "%d chars, any idle" n)
 
 let rx_claim = function Step -> "every char's sampled bits = sent; stop read < next fall" | Bmc _ -> "sampled start/data/parity/stop = sent bits"
 
-let rx ~p ~tol_ppm ~jitter ~mode = prove ~subject:"uart rx" ~claim:(rx_claim mode) ~bound:(rx_bound ~p ~tol_ppm ~jitter ~mode) (rx_problem ~p ~tol_ppm ~jitter ~mode)
+let rx ?(subject = "uart rx") ?sample ~p ~tol_ppm ~jitter ~mode () = prove ~subject ~claim:(rx_claim mode) ~bound:(rx_bound ?sample ~p ~tol_ppm ~jitter ~mode ()) (rx_problem ?sample ~p ~tol_ppm ~jitter ~mode)
 
-let rx_limit ~p ~jitter ~mode =
-  boundary ~subject:"uart rx" ~claim:"tolerance" ~bound:(rx_bound ~p ~tol_ppm:0 ~jitter ~mode ^ " (tol searched)") ~lo:0 ~hi:100_000 ~step:1_000
-    ~teeth_with:((fun tol_ppm -> rx_problem ~p ~tol_ppm ~jitter ~mode:(Bmc 2) ()), " (2 chars misread)")
+let rx_limit ?(subject = "uart rx") ?sample ~p ~jitter ~mode () =
+  boundary ~subject ~claim:"tolerance" ~bound:(rx_bound ?sample ~p ~tol_ppm:0 ~jitter ~mode () ^ " (tol searched)") ~lo:0 ~hi:100_000 ~step:1_000
+    ~teeth_with:((fun tol_ppm -> rx_problem ?sample ~p ~tol_ppm ~jitter ~mode:(Bmc 2) ()), " (2 chars misread)")
     ~name:(fun v -> "+/-" ^ pct v)
-    (fun tol_ppm -> rx_problem ~p ~tol_ppm ~jitter ~mode ())
+    (fun tol_ppm -> rx_problem ?sample ~p ~tol_ppm ~jitter ~mode ())
 
 (* ---------------- tx ---------------- *)
 
@@ -273,11 +276,11 @@ let cycle_check ~p ~tol_ppm ~jitter =
 
 let all () : (string * (unit -> Jsverif.Report.t list)) list =
   let one f () = [ f () ] in
-  [ ("rx", one (fun () -> rx ~p:16 ~tol_ppm:20_000 ~jitter:1 ~mode:Step));
-    ("rxbmc", one (fun () -> rx ~p:16 ~tol_ppm:20_000 ~jitter:1 ~mode:(Bmc 2)));
-    ("rx64", one (fun () -> rx ~p:64 ~tol_ppm:20_000 ~jitter:1 ~mode:Step));
-    ("rxlim", fun () -> rx_limit ~p:16 ~jitter:1 ~mode:Step);
-    ("rxlim64", fun () -> rx_limit ~p:64 ~jitter:1 ~mode:Step);
+  [ ("rx", one (fun () -> rx ~p:16 ~tol_ppm:20_000 ~jitter:1 ~mode:Step ()));
+    ("rxbmc", one (fun () -> rx ~p:16 ~tol_ppm:20_000 ~jitter:1 ~mode:(Bmc 2) ()));
+    ("rx64", one (fun () -> rx ~p:64 ~tol_ppm:20_000 ~jitter:1 ~mode:Step ()));
+    ("rxlim", fun () -> rx_limit ~p:16 ~jitter:1 ~mode:Step ());
+    ("rxlim64", fun () -> rx_limit ~p:64 ~jitter:1 ~mode:Step ());
     ("tx", one (fun () -> tx ~p:16 ~tol_ppm:20_000 ~meta:1 ~mode:Step));
     ("txbmc", one (fun () -> tx ~p:16 ~tol_ppm:20_000 ~meta:1 ~mode:(Bmc 2)));
     ("tx64", one (fun () -> tx ~p:64 ~tol_ppm:20_000 ~meta:1 ~mode:Step));

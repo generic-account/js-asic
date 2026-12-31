@@ -22,8 +22,14 @@ Everything builds and runs with issue variant C (the only one on dsl-v4).
 
 ## How a miter is built (gen.ml, env.ml, scen.ml)
 
-- **Image**: `Barrel.compile_program` + `Barrel_image.of_program` of the
-  board (dsl/examples/boards.ml), exactly what e2e runs.
+- **Image** (r5 W10b): the core's, as corec and e2e (`E2E_CORE=1`) build
+  it: each instance's core version (dsl/core/boards/registry.ml) compiled
+  by `Core_barrel.compile_program`, then `Barrel_image.of_program ~bank`;
+  every instance of the scenario's board must have one. Package R5
+  (`CHIP_PKG=R5`: the pin mux, 1P data SRAM; the scenario's pins map to
+  the ports the image allocates, `Scen.port_at`; the data model is
+  Bchip's 1P memory's formal hook). `E2E_HW_OLD=1`: the old jsc image
+  (`Barrel.compile_program` alone), the rows of the results table below.
 - **Setup, folded**: gen runs e2e/rtl.ml's setup on the chip in Cyclesim
   and records every input (`Rtl.record`). The miter replays it through
   inputs b_rst_n, b_ui, b_uio (b_end ends the setup), in Cyclesim again,
