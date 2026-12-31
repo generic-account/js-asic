@@ -77,6 +77,15 @@ let matches ii pr = missing ii pr = []
 
 type compiled = { inst : Jscompile.Barrel.inst; prog : Core_lower.program option; slots : int option; why : string; take : int option (* Window.take's lag at those slots *); abort : int option (* Window.abort's lag at those slots *); verdict : [ `Checked of int | `Refused | `Gap of string list | `None ] (* Core_time.verdict; `None: not compiled *); witness : Core_time.witness option }
 
+(* A witness as host input (the e2e's wit: bench): the transaction its
+   path starts (None: a handler's), and each param's bounds on the path
+   (its home's: a page word [off] or a register) *)
+let witness_host (pg : Core_lower.program) (w : Core_time.witness) =
+  let root = match w.steps with s :: _ -> s.w_pc | [] -> -1 in
+  let tr = List.find_map (fun (n, pc) -> if pc = root then Some n else None) pg.entries in
+  let loc h = match Scanf.sscanf_opt h "[%d]" Fun.id with Some o -> Some (1000 + o) | None -> Scanf.sscanf_opt h "r%d" Fun.id in
+  (tr, List.filter_map (fun (name, h) -> match loc h with Some l -> Option.map (fun b -> (name, b)) (List.assoc_opt l w.bounds) | None -> None) pg.homes)
+
 (* an UNCHECKED instance's list (W5g): "refused with witness" or "tool
    gap (classes)", from its reason as compile_place words it *)
 let unchecked_class why =

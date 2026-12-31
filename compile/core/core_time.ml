@@ -107,7 +107,7 @@ type st = {
    from its arming), the slot count, the stamps' reach ([tv_reach]) and
    the miss. [replay] follows it alone. *)
 type wstep = { w_pc : int; w_t : int; w_lnow : int }
-type witness = { steps : wstep list; root : st; wk : int; reach : int; miss : string }
+type witness = { steps : wstep list; root : st; wk : int; reach : int; miss : string; bounds : (int * (int * int)) list (* the path's bounds at the miss ([bd]: registers, page words 1000 + off): the host values it took *) }
 
 let copy_iss = Tr.copy
 let facts = B.issue_facts
@@ -538,7 +538,7 @@ let run1 ?follow (pg : L.program) k ~roots =
         (try step s with
         | Miss m when not (String.contains m '<') ->
             let l = List.rev !path in
-            witness := Some { steps = List.map snd l; root = fst (List.hd l); wk = k; reach = !tv_reach; miss = m };
+            witness := Some { steps = List.map snd l; root = fst (List.hd l); wk = k; reach = !tv_reach; miss = m; bounds = s.bd };
             raise (Miss (m ^ " via <" ^ String.concat " " (List.map string_of_int s.trail)))
         | Gap (c, m) -> if not (List.mem_assoc c !gaps) then gaps := !gaps @ [ (c, m) ]);
         decr depth;
