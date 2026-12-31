@@ -5,7 +5,7 @@
    that start with one of the given prefixes. Progress goes to stderr. *)
 open Jsverif
 
-let groups () = [ ("uart", Line_uart.all ()) ]
+let groups () = [ ("uart", Line_uart.all ()); ("core", Line_core.all ()) ]
 
 let all () =
   let want = match Sys.getenv_opt "JS_LINES" with Some s when s <> "" -> Some (String.split_on_char ',' s) | _ -> None in
