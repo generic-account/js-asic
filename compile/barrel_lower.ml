@@ -122,9 +122,12 @@ module Pm = struct
   let idle_lvl = m T.m_idle_lvl
   let idle_drv = m T.m_idle_drv
   let od = m T.m_od
-  (* the retired Manchester mode (tport 4's mode bit 3; tport 5 has none):
-     the image builder refuses a pin that uses it (Barrel_image.needs_of) *)
+  (* the retired Manchester mode (tport 4's mode bit 3; tport 5 has none,
+     tport 7's bit 3 is ifol): the image builder refuses a pin that uses
+     it (Barrel_image.needs_of), recorded in the pin's needs as
+     [need_manch], not a register *)
   let manch = m 3
+  let need_manch = 17
   let ck = m T.m_ck
   let csel k = (k land 3) lsl T.m_csel
   let erise = m T.m_erise
@@ -5806,8 +5809,8 @@ let configure ?(skip = []) st port (c : pconf) =
   | _ -> ());
   if not (List.mem_assoc port st.boot) then st.boot <- (port, c) :: st.boot;
   (let m, x = Option.value ~default:(0, []) (List.assoc_opt port st.pneeds) in
-   let x = List.sort_uniq compare (x @ List.map fst c.ext) in
-   st.pneeds <- (port, (m lor c.mode, x)) :: List.remove_assoc port st.pneeds);
+   let x = List.sort_uniq compare (x @ List.map fst c.ext @ if c.mode land Pm.manch <> 0 then [ Pm.need_manch ] else []) in
+   st.pneeds <- (port, (m lor (c.mode land lnot Pm.manch), x)) :: List.remove_assoc port st.pneeds);
   if List.assoc_opt port st.pconf <> Some c then (
     with_cat st "port configuration" @@ fun () ->
     let set reg sub v =

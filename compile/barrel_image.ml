@@ -189,7 +189,7 @@ let needs_of (m, x) =
   List.filter_map (fun (bit, n) -> if m land (1 lsl bit) <> 0 then Some n else None)
     [ (T.m_od, "od"); (T.m_ifol, "ifol"); (T.m_ck, "ck"); (T.m_es, "es"); (T.m_rsy, "rsy"); (T.m_hs, "hs"); (T.m_lanes, "lanes"); (T.m_altr, "alt") ]
   @ List.filter_map (fun (k, n) -> if List.mem k x then Some n else None)
-      [ (T.x_rnet, "rnet"); (T.x_ck, "co"); (T.x_tick, "tick"); (T.x_coder, "coder"); (T.x_a2, "alt"); (T.x_b2, "alt"); (need_shadow, "shadow") ]
+      [ (T.x_rnet, "rnet"); (T.x_ck, "co"); (T.x_tick, "tick"); (T.x_coder, "coder"); (T.x_a2, "alt"); (T.x_b2, "alt"); (need_shadow, "shadow"); (L.Pm.need_manch, "manch") ]
   |> List.sort_uniq compare
 
 let has (f : Js_asic.Tport.features) = function
