@@ -704,8 +704,8 @@ let write_item ?(wd = S.zero 16) px pt ~(w : Lin.t) ~f ~(len : S.t) =
     else
       (* hs: a read word from idle or after a segment hunts its pattern
          (n cells), then reads its n bits (Port_spec's gstart) *)
-      let from_idle = match prev with None -> true | Some { seg = true; _ } -> true | Some { fin = Some due; _ } -> not (choose (teq s due)) | Some { fin = None; _ } -> false in
-      let hunting = keep && (not tx) && (match pt.ccfg with Some { cr; _ } -> mode_bit cr Tp.m_hs | None -> false) && from_idle in
+      let from_idle () = match prev with None -> true | Some { seg = true; _ } -> true | Some { fin = Some due; _ } -> not (choose (teq s due)) | Some { fin = None; _ } -> false in
+      let hunting = keep && (not tx) && (match pt.ccfg with Some { cr; _ } -> mode_bit cr Tp.m_hs | None -> false) && from_idle () in
       let cells =
         match coded pt with
         | None -> cells_of pt n
@@ -1968,32 +1968,9 @@ let join_av ~wide a b =
     | Some (l1, h1), Some (l2, h2) -> Rng ((match (l1, l2) with Some x, Some y -> Some (min x y) | _ -> None), match (h1, h2) with Some x, Some y -> Some (max x y) | _ -> None)
     | _ -> Free
 
-(* a time over the phases as a range alone, the phases' ranges known
-   (interval arithmetic): two arrivals with different phase multiples
-   (a word of a run-time length, items in a loop) join as ranges when
-   the phases are bounded, not as nothing *)
-let tv_range (prng : (string * av * av) list) (t : tv) =
-  match (t.lin, t.rng) with
-  | Some l, (Some lo, Some hi) ->
-      let pr x = match String.split_on_char '.' x with [ ab; nm ] -> (match List.find_opt (fun (n, _, _) -> n = nm) prng with Some (_, a, b) -> Some (if ab = "pa" then a else b) | None -> None) | _ -> None in
-      List.fold_left
-        (fun acc (x, k) ->
-          match (acc, pr x) with
-          | Some (lo, hi), Some (Const a) -> Some (lo + (k * a), hi + (k * a))
-          | Some (lo, hi), Some (Rng (Some a, Some b)) -> Some (if k >= 0 then (lo + (k * a), hi + (k * b)) else (lo + (k * b), hi + (k * a)))
-          | _ -> None)
-        (Some (lo + l.Lin.c, hi + l.Lin.c)) l.Lin.m
-      |> Option.map (fun (lo, hi) -> { lin = Some (Lin.k 0); rng = (Some lo, Some hi) })
-  | _ -> None
-
-let join_tv ?(prng = []) ~wide a b =
+let join_tv ~wide a b =
   match (a.lin, b.lin) with
-  | Some x, Some y when not (Lin.equal x y) -> (
-      match (tv_range prng a, tv_range prng b) with
-      | Some ra, Some rb ->
-          let (l1, h1), (l2, h2) = (ra.rng, rb.rng) in
-          { lin = Some (Lin.k 0); rng = ((match (l1, l2) with Some x, Some y -> if wide then wide_lo l1 l2 else Some (min x y) | _ -> None), match (h1, h2) with Some x, Some y -> if wide then wide_hi h1 h2 else Some (max x y) | _ -> None) }
-      | _ -> { lin = None; rng = (None, None) })
+  | Some x, Some y when not (Lin.equal x y) -> { lin = None; rng = (None, None) }
   | None, _ | _, None -> { lin = None; rng = (None, None) }
   | _ ->
   let lin = a.lin in
@@ -2013,8 +1990,7 @@ let join (m : mode) (s : mode) =
   let prng = if List.length m.prng = List.length s.prng then List.map2 (fun (n, a, b) (_, c, d) -> (n, join_av ~wide a c, join_av ~wide b d)) m.prng s.prng else unsup "phases at one cut and not at another" in
   { m with
     bv = List.map2 (fun (n, w, a) (_, _, b) -> (n, w, join_av ~wide a b)) m.bv s.bv;
-    (* the joined phase ranges cover both sides' phases *)
-    tm = List.map2 (fun (n, a) (_, b) -> (n, join_tv ~prng ~wide a b)) m.tm s.tm;
+    tm = List.map2 (fun (n, a) (_, b) -> (n, join_tv ~wide a b)) m.tm s.tm;
     cfg_ok = List.map2 (fun (n, a) (_, b) -> (n, a && b)) m.cfg_ok s.cfg_ok;
     prng;
     joins = m.joins + 1 }
