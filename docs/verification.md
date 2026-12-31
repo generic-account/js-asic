@@ -113,7 +113,7 @@ Status: **covered** (the core check exists and passes), **ported**
 | 3b | uart/rx64, rxlim64, tx64 (p=64) | core/rx64 (bridge at +/-6%: s=32 = p/2, teeth s=31, s=33; rx and rx_limit at s=32: +/-4.1%, teeth 4.2%) and core/tx64 (T=3, teeth T=4) | ported: PROVED (rx64 ~17 min: the bridge 468 s, run twice with the search) |
 | 3b | uart/rxbmc, cyc | positional / per-cycle samplers at s = p/2: the core's sample point (core/rx16) | covered (no DSL in them) |
 | 3b | uart/g1..g6 (glitches, maj3/maj5 pad filters), cyc, at the DSL's read point p/2 = 8 | the core's sample point is the same s=8 (core/rx16), so these positional lemmas hold for the core's port as they stand | covered (by core/rx16's bridge) |
-| chip | e2e_hw scenarios on the old jsc image: uart_tx_p16_n2, uart_rx x5, spi_target x3 (BOUNDED / PASS), each with its mutant (one expected bit flipped: FAIL) | the same scenarios on the corec image (gen.ml `image`: Core_barrel, chip package R5; E2E_HW_OLD=1 for the old) | ported: all 9 scenarios build at R5 on the core image; random-sim smoke holds, every uart mutant fails in simulation (spi's only under bmc3, as before); bmc3 results below |
+| chip | e2e_hw scenarios on the old jsc image: uart_tx_p16_n2, uart_rx x5, spi_target x3 (BOUNDED / PASS), each with its mutant (one expected bit flipped: FAIL) | the same scenarios on the corec image (gen.ml `image`: Core_barrel, chip package R5; E2E_HW_OLD=1 for the old) | ported: all 9 scenarios on the core image at R5, no assertion fails in any bound reached; uart rx mutants killed by bmc3, uart_tx's in sim; spi mutants not yet reached (results below) |
 | gates | eqy per block and top | unchanged | covered |
 
 Mutants (teeth). 3a: each core subject also runs with its monitor's
@@ -122,6 +122,31 @@ which must be refuted (14/14: 7 claims, 7 teeth). 3b: the bridge
 refuted one cycle either side of the sample point and one cycle late
 on tx. Chip: `gen -mutant` flips an expected bit, its bmc3 must FAIL.
 cc's own mutants: docs/studies/certify.md section 4 (16/16).
+
+### Chip miter on the core image (R5): results
+
+`burst sweep` on Colab high-mem (2 workers x 3 tasks, bmc3 on the miter
+and on its mutant at once, 5400 s each; Colab is ~2x slower a frame than
+the GCE c2d of the old rows in verif/e2e_hw/README.md), dsl-v4 ebe9805 +
+r5-w10b. The setup is longer on the core image (10.2k cycles uart, 13.3k
+spi, against 6.5-8.6k): the solver starts at the board's cycle 0 either
+way.
+
+| scenario | miter (bmc3) | mutant (bmc3) | smoke (sim) |
+|---|---|---|---|
+| uart_tx_p16_n2 | BOUNDED 211 (5400 s) | not reached (209 frames; the mutant's first bad bit is at cycle 213 in sim) | holds; mutant fails at 213 |
+| uart_rx_p16_n2_d2 | BOUNDED 216 (the first word, written by ~193) | FAIL rx_word_exact frame 185, 525 s | holds; mutant fails |
+| uart_rx_p16_n2_d2_g | BOUNDED 192 | FAIL frame 185, 241 s | holds; mutant fails |
+| uart_rx_p16_n2_d0_brk8 | BOUNDED 352 | FAIL frame 185, 238 s | holds; mutant fails |
+| uart_rx_p16_n1_d0 | BOUNDED 252 of 296 (old image: PASS to 295 in 2043 s on GCE) | FAIL frame 185, 153 s | holds; mutant fails |
+| uart_rx_p16_n1_d2 | BOUNDED 192 (word by ~194: not quite) | FAIL frame 185, 332 s | holds; mutant fails |
+| spi_target_rd_..._r40 | BOUNDED 124 | not reached (122; old: frame 134 at ~4800 s) | holds; mutant not hit in 400 random cycles (as on the old image) |
+| spi_target_rd_..._r12 | BOUNDED 125 | not reached (120) | as above |
+| spi_target_..._r40 | BOUNDED 118 | not reached (124) | as above |
+
+No assertion fails on the core image in any bound reached. The uart rx
+mutants are killed (teeth); uart_tx's and spi's mutants need more frames
+than 5400 s gave: a second run (4 h each) is queued (w10b-chip2).
 
 ### Assumptions the core chain adds or changes
 
@@ -157,6 +182,8 @@ cc's own mutants: docs/studies/certify.md section 4 (16/16).
   decision): until then layer 2 on the core covers 5 instances, TV 31.
 - 3a: spi_ctrl, i2c controller, CAN x5, onewire x2, dmx512 rx (the
   "to port" rows).
+- Chip miter: the uart_tx and spi mutants killed by bmc3 (deeper runs);
+  depths to the old PASS (uart_rx_p16_n1_d0: 295).
 - formal-isa at PKG=R5.
 
 ## What each layer proves
