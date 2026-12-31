@@ -93,7 +93,7 @@ let pocsag_rx () =
       let out kind lo16 hi4 = [ Push (rx_out, lo16); Push (rx_out, Op (Or, hi4, Op (Or, K (kind lsl 6), R st <<: 4))) ] in
       let end_msg = If (R inmsg, Set (inmsg, K 0) :: out 3 (K 0) (K 0), []) in
       let rx w = Put (inp, rx_word w, None) in
-      let hunt = Word { v = K (sync lsr 16); n = K 16; drive = false; read = true; check = `No; rep = false; last = false; raw = false } in
+      let hunt = Word { v = K (sync lsr 16); n = K 16; drive = false; read = true; check = `No; rep = false; last = false; raw = false; alt = false } in
       [ { tr_name = "decode";
           blocks =
             [ { name = "go";

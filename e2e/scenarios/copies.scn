@@ -1,7 +1,7 @@
 scenario 1 copies
 chip 0 uart_proxy
 inst receiver uart.receiver rx=0
-inst glitcher glitch.glitcher pulse_out=8
+inst glitcher glitch.glitcher pulse_out=8 pulse_out_from=0
 copies 1
 c write glitcher delay 12c 16
 c write glitcher length 32 16

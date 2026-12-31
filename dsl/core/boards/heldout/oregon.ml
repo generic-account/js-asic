@@ -53,7 +53,7 @@ let oregon_rx () =
   proc "oregon_rx" [ (rf_in, `In) ] (fun () ->
       let rx_len = param "rx_len" 5 and rx_nibs = chan ~depth:20 ~to_host:true "rx_nibs" in
       let w = var "w" 16 and rn = var "rn" 4 and rsum = var "rsum" 8 and csum = var "csum" 8 and rlen2 = var "rlen2" 5 and ri = var "ri" 5 in
-      let hunt = Word { v = K sync_cells; n = K 16; drive = false; read = true; check = `No; rep = false; last = false; raw = false } in
+      let hunt = Word { v = K sync_cells; n = K 16; drive = false; read = true; check = `No; rep = false; last = false; raw = false; alt = false } in
       let cell i = Op (Shl, Ext (R w, (4 * i) + 3, 1), K i) in
       [ { tr_name = "receive_msg";
           blocks =

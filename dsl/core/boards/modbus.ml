@@ -41,12 +41,12 @@ let master () =
       let high = is_high rx and fall = falls rx in
       let crc = { width = 16; poly = 0x8005; lsb = true } in
       let rate = half_rate bt half in
-      let ones = Word { v = K 0x7FF; n = K 11; drive = true; read = false; check = `No; rep = false; last = false; raw = false } in
+      let ones = Word { v = K 0x7FF; n = K 11; drive = true; read = false; check = `No; rep = false; last = false; raw = false; alt = false } in
       (* a character on tx, its 1s on de; the CRC over it; the grid moves on *)
       let char ?at ?(crc_it = true) v =
         let wv = Op (Or, Op (Or, Op (Shl, v, K 1), Op (Shl, Op (Or, Par v, R no_parity), K 9)), K 0x400) in
         (* de's word first: the one before it ends first (de leads tx by 1 us) *)
-        [ Put (de, ones, None); Put (tx, Word { v = wv; n = K 11; drive = true; read = false; check = `No; rep = false; last = true; raw = false }, at) ]
+        [ Put (de, ones, None); Put (tx, Word { v = wv; n = K 11; drive = true; read = false; check = `No; rep = false; last = true; raw = false; alt = false }, at) ]
         @ (if crc_it then [ Crc (crc16, None, crc, v, 8) ] else [])
         (* the tx Put waited for its turn: the character before this one
            started (the first: this one's start is near), the clock from

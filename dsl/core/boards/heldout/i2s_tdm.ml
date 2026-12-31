@@ -70,7 +70,7 @@ let tdm_tx () =
       let fs_rise = rises fs and rise = rises bclk in
       let stop = stopped bclk in
       let ours s = Ext (R tx_slots, s, 1) in
-      let word ~drive ~read v n = Word { v; n = K n; drive; read; check = `No; rep = false; last = false; raw = false } in
+      let word ~drive ~read v n = Word { v; n = K n; drive; read; check = `No; rep = false; last = false; raw = false; alt = false } in
       (* item k: slot s's word from hi, or one that neither drives nor
          reads; the frame's last word reads FS *)
       let put k s = let read = k = 15 in If (ours s, [ Put (sd_out, word ~drive:true ~read (R hi) 16, None) ], [ Put (sd_out, word ~drive:false ~read (K 0) 16, None) ]) in

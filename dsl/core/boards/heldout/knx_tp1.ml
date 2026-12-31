@@ -128,8 +128,8 @@ let knx_device () =
               [ If (Op (Eq, R k, R len), [ Set (byte, R xr) ], [ Set (byte, Idx (frame, R k)); If (Op (Eq, R k, K 0), [ Set (byte, ctrl_of (R byte)) ], []) ]);
                 Set (xr, Op (Xor, R xr, R byte));
                 If (Op (Ltu, R k, K 3),
-                    [ Put (bus, Word { v = charw (R byte); n = K 11; drive = true; read = true; check = `Arb; rep = false; last = false; raw = false }, None) ],
-                    [ Put (bus, Word { v = charw (R byte); n = K 11; drive = true; read = true; check = `Mon; rep = false; last = false; raw = false }, None) ]);
+                    [ Put (bus, Word { v = charw (R byte); n = K 11; drive = true; read = true; check = `Arb; rep = false; last = false; raw = false; alt = false }, None) ],
+                    [ Put (bus, Word { v = charw (R byte); n = K 11; drive = true; read = true; check = `Mon; rep = false; last = false; raw = false; alt = false }, None) ]);
                 Put (bus, fill, None);
                 Get (bus, w, 11);
                 If (Op (Ne, R w, charw (R byte)), [ If (Op (Ltu, R k, K 3), [ Goto "Lost" ], [ Goto "Bit_error" ]) ], []);

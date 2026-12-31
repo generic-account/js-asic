@@ -37,7 +37,7 @@ let transmitter () =
       let tx_bytes = chan ~to_host:false ~depth:256 "tx_bytes" and tx_length = chan ~to_host:false ~depth:4 "tx_length" in
       let abort_request = chan ~to_host:false ~depth:4 "abort_request" in
       let line = coder ~idle:High ~code:Linecoder.hdlc_nrz (Clock_in { clock = txc; sample = Rise; hold = 0 }) in
-      let raw v n = Word { v = K v; n = K n; drive = true; read = false; check = `No; rep = false; last = false; raw = true } in
+      let raw v n = Word { v = K v; n = K n; drive = true; read = false; check = `No; rep = false; last = false; raw = true; alt = false } in
       let put it = Put (txd, it, None) in
       let on_abort = On [ (Data abort_request, "Abort") ] in
       [ { tr_name = "transmit";
@@ -60,7 +60,7 @@ let transmitter () =
               (* the ~on: cut at once, TxD high *)
               { name = "Abort"; body = [ Abort (`Port txd); put (Seg { level = `High; len = K 0 }); Pop (abort_request, request) ] };
               (* last: TxD idles high after it (the drop may take long); the fill restarts from idle *)
-              { name = "Aborting"; body = [ put (Word { v = K 0xFF; n = K 8; drive = true; read = false; check = `No; rep = false; last = true; raw = true }) ] };
+              { name = "Aborting"; body = [ put (Word { v = K 0xFF; n = K 8; drive = true; read = false; check = `No; rep = false; last = true; raw = true; alt = false }) ] };
               { name = "Drop"; body = [ If (Op (Eq, R sent, R length), [ Set (length, K 0); Set (sent, K 0); Goto "Fill" ], []); Pop (tx_bytes, b); Set (sent, Op (Add, R sent, K 1)); Goto "Drop" ] } ] } ])
 
 let receiver () =
@@ -85,7 +85,7 @@ let receiver () =
               (* six 1s: a 0 makes them a flag, a 1 an abort *)
               { name = "Closing";
                 body =
-                  [ Abort (`Port rxd); put (Word { v = K 0; n = K 1; drive = false; read = true; check = `No; rep = false; last = true; raw = true });
+                  [ Abort (`Port rxd); put (Word { v = K 0; n = K 1; drive = false; read = true; check = `No; rep = false; last = true; raw = true; alt = false });
                     Get (rxd, v, 1);
                     If (Op (Xor, R opened, K 1), [ If (R v, [ Goto "Hunt" ], []); Set (opened, K 1); Goto "Opened" ], []);
                     If (R v, [ If (Op (Eq, R count, K 0), [ Goto "Hunt" ], []); Push (rx_status, R count); Push (rx_status, K 3); Goto "Hunt" ], []);

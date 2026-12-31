@@ -43,6 +43,7 @@ module Op = struct
   let push = Bisa.op_push
   let pop = Bisa.op_pop
   let out = Bisa.op_out
+  let outa = Bisa.op_outa
   let in_ = Bisa.op_in
   let pcfg = Bisa.op_pcfg
   let pcfgi = Bisa.op_pcfgi
@@ -221,6 +222,7 @@ module Ctl = struct
     ; p_flags : 'a [@bits 7] (* f[10:4]: the item flags; PCFG: sub *)
     ; p_aux : 'a [@bits 4] (* DRV: level 1:0; a pseudo-port's cond aux *)
     ; p_msb : 'a (* OUT: the low n bits MSB first *)
+    ; p_alt : 'a (* OUTA: the item's alt (tport f[13]) *)
     ; sett : 'a
     ; addt : 'a
     ; addt_now : 'a (* ADDT base: now, else T *)
@@ -258,7 +260,10 @@ let decode (w : Signal.t) : Signal.t Ctl.t =
   let aux4 = f Bisa.F.aux in
   let abit k = bit aux4 k in
   let b_fmt = any [ Op.beqi; Op.bnei; Op.bltui; Op.dbnz ] in
-  let p_fmt = any [ Op.out; Op.in_; Op.pcfg; Op.pstat; Op.pabort; Op.drv; Op.inc; Op.rdp ] in
+  (* OUT and OUTA (alt); AT is OUT's aux bit 0 only *)
+  let at_op = is Op.out &: abit Bisa.F.a_at in
+  let out_item = (is Op.out &: ~:(abit Bisa.F.a_at)) |: is Op.outa in
+  let p_fmt = any [ Op.out; Op.outa; Op.in_; Op.pcfg; Op.pstat; Op.pabort; Op.drv; Op.inc; Op.rdp ] in
   let is_in = any [ Op.in_; Op.inc ] in
   let is_ins = is (Op.alu Bisa.INS) in
   let pa = mux2 (is Op.crc |: b_fmt |: p_fmt) rd ra in
@@ -300,7 +305,7 @@ let decode (w : Signal.t) : Signal.t Ctl.t =
   and in_msb = abit Bisa.F.a_msb &: ~:(abit Bisa.F.a_raw) &: ~:cin
   (* nr (n from rs) is OUT's and IN's only (Bisa.decode_a): INC and CIN
      ignore aux bit 1 *)
-  and nr = abit Bisa.F.a_nr &: any [ Op.out; Op.in_ ] &: ~:cin in
+  and nr = abit Bisa.F.a_nr &: any [ Op.out; Op.outa; Op.in_ ] &: ~:cin in
   let pn = f Bisa.F.n in
   let r_in =
     mux2 is_in (mux2 in_msb (c2 Rin.rev_q) (c2 Rin.q)) (mux2 (is (Op.alu Bisa.BREV)) (c2 Rin.rev_a) (c2 Rin.a))
@@ -342,10 +347,10 @@ let decode (w : Signal.t) : Signal.t Ctl.t =
   let fl_src = mux2 (is Op.pop) (c2 Flsrc.pop) (c2 Flsrc.alu) in
   let p_op =
     let c k = of_int ~width:3 k in
-    let at = is Op.out &: abit Bisa.F.a_at in
+    let at = at_op in
     table
       ~default:(c Pop.none)
-      [ is Op.out, c Pop.out
+      [ is Op.out |: is Op.outa, c Pop.out
       ; at, c Pop.at
       ; is_in, c Pop.in_
       ; is Op.pcfg |: pcfgi, c Pop.cfg
@@ -373,7 +378,7 @@ let decode (w : Signal.t) : Signal.t Ctl.t =
      nor sends a segment (its word is not used; an RX word's is the hunt
      pattern under mode hs: Bisa version 4) *)
   let pf_bit k = bit (f Bisa.F.pf) k in
-  let out_word = is Op.out &: ~:(abit Bisa.F.a_at) &: (pf_bit 0 |: pf_bit 1 |: pf_bit 4) in
+  let out_word = out_item &: (pf_bit 0 |: pf_bit 1 |: pf_bit 4) in
   let rd_a =
     (is_alu &: ~:set)
     |: any [ Op.crc; Op.ldx; Op.stx; Op.sett; Op.pcfg ]
@@ -386,7 +391,7 @@ let decode (w : Signal.t) : Signal.t Ctl.t =
     |: any [ Op.crc; Op.st; Op.stx; Op.push ]
     |: (is Op.addt &: ~:imm_bit)
     (* aux bit 0 (at) is OUT's only: IN ignores it (decode_a) *)
-    |: (((is Op.out &: ~:(abit Bisa.F.a_at)) |: is Op.in_) &: nr)
+    |: ((out_item |: is Op.in_) &: nr)
   in
   { rd
   ; pa
@@ -433,10 +438,11 @@ let decode (w : Signal.t) : Signal.t Ctl.t =
   ; fused
   ; port = f Bisa.F.port
   ; p_n = mux2 pcfgi (uresize (f Bisa.F.ci_reg) 4) (mux2 (is Op.pcfg) (uresize (select aux4 1 0) 4) pn)
-  ; p_nr = nr &: any [ Op.out; Op.in_ ]
+  ; p_nr = nr &: any [ Op.out; Op.outa; Op.in_ ]
   ; p_flags = mux2 pcfgi (uresize (f Bisa.F.ci_sub) 7) (f Bisa.F.pf)
   ; p_aux = mux2 pcfgi (f Bisa.F.ci_sub @: f Bisa.F.ci_reg) aux4
-  ; p_msb = is Op.out &: abit Bisa.F.a_msb
+  ; p_msb = (is Op.out |: is Op.outa) &: abit Bisa.F.a_msb
+  ; p_alt = is Op.outa
   ; sett = is Op.sett
   ; addt = is Op.addt
   ; addt_now = lsb rd

@@ -86,7 +86,7 @@ let nrzi_receiver () =
             [ { name = "receive";
                 body =
                   [ Config (rx, coder ~hunt:true ~resync:Both ~code:Linecoder.nrzi (rate (K 10) (K 10)));
-                    Put (rx, Word { v = K 0x80; n = K 8; drive = false; read = true; check = `No; rep = false; last = true; raw = false }, None);
+                    Put (rx, Word { v = K 0x80; n = K 8; drive = false; read = true; check = `No; rep = false; last = true; raw = false; alt = false }, None);
                     Get (rx, r, 8);
                     Push (got, R r) ] } ] } ])
 

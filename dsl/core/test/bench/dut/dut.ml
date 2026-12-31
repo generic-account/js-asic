@@ -5,3 +5,6 @@ include Protointerp
 module Interp = Dual
 
 let begin_test = Dual.begin_test
+
+(* the core is the reference here (a bench of a core-only board runs) *)
+let core_ref = true

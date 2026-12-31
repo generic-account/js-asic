@@ -45,10 +45,10 @@ let swim_host () =
       let speed = [ Set (fast, R hs) ] in
       (* a bit from f's bit 15: its cell word (the first At t, the rest queued) *)
       let bit_word ?at () =
-        let cw v n = Put (swim, Word { v = Op (Xor, K v, Op (And, Op (Sub, K 0, Ext (R f, 15, 1)), K (v lxor ((1 lsl n) - 2)))); n = K n; drive = true; read = false; check = `No; rep = false; last = false; raw = false }, at) in
+        let cw v n = Put (swim, Word { v = Op (Xor, K v, Op (And, Op (Sub, K 0, Ext (R f, 15, 1)), K (v lxor ((1 lsl n) - 2)))); n = K n; drive = true; read = false; check = `No; rep = false; last = false; raw = false; alt = false }, at) in
         [ If (R fast, [ cw 0x10 5 ], [ cw 0x400 11 ]); Set (f, Op (Shl, R f, K 1)) ]
       in
-      let rxw ~rep = Word { v = K 0; n = K 3; drive = false; read = true; check = `No; rep; last = not rep; raw = false } in
+      let rxw ~rep = Word { v = K 0; n = K 3; drive = false; read = true; check = `No; rep; last = not rep; raw = false; alt = false } in
       let stamp_next = [ Stamp t; If (R fast, [ Set (t, Op (Add, R t, K after_read_hs)) ], [ Set (t, Op (Add, R t, K after_read_ls)) ]) ] in
       let finish = [ seg swim `Released 0; seg swim `Released 0; Wait ([ (Taken swim, None) ], None) ] in
       (* a transaction's code, its labels prefixed p *)

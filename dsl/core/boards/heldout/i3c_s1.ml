@@ -64,7 +64,7 @@ let s_ok = 0 and s_nack = 1 and s_ibi_won = 2 and s_ended = 3 and s_daa_done = 4
 (* an SDA item of a transfer: sent, sent and read back (into a reg: arbitration on od), or read *)
 type it = Tx of expr * int | Xfer of expr * int * reg | Rx of reg * int
 
-let word ?(check = `No) ~drive ~read ~last v n = Word { v; n = K n; drive; read; check; rep = false; last; raw = false }
+let word ?(check = `No) ~drive ~read ~last v n = Word { v; n = K n; drive; read; check; rep = false; last; raw = false; alt = false }
 let seg level len = Seg { level; len = K len }
 let one = word ~drive:true ~read:false ~last:true (K 1) 1
 

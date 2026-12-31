@@ -110,7 +110,7 @@ let device () =
          the next field's first bit, into acc's top (acc[15:7]); run: the
          ones they end with (the PID ends with at most 4) *)
       let hunt_put =
-        [ Put (dm, Word { v = K 0b100000001; n = K 9; drive = false; read = true; check = `No; rep = false; last = false; raw = false }, None);
+        [ Put (dm, Word { v = K 0b100000001; n = K 9; drive = false; read = true; check = `No; rep = false; last = false; raw = false; alt = false }, None);
           Put (dm, rx_word ~rep:true 1, None) ]
       in
       let head_get =

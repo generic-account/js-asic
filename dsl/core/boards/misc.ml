@@ -71,7 +71,7 @@ let sent_transmitter () =
       let lo = var "lo" 16 and hi = var "hi" 16 and crc = var "crc" 4 and used = var "used" 10 and pad = var "pad" 10 and half = var "half" 16 and v = var "v" 16 in
       let tab = table "crc4" [| 0; 13; 7; 10; 14; 3; 9; 4; 1; 12; 6; 11; 15; 2; 8; 5 |] in
       let ones n = Put (tx, tx_word (K ((1 lsl n) - 1)) n, None) in
-      let ones_e n = Put (tx, Word { v = K 0xFFFF; n; drive = true; read = false; check = `No; rep = false; last = false; raw = false }, None) in
+      let ones_e n = Put (tx, Word { v = K 0xFFFF; n; drive = true; read = false; check = `No; rep = false; last = false; raw = false; alt = false }, None) in
       (* 5 low ticks then 7 high: LSB first *)
       let head = Put (tx, tx_word (K 0xFE0) 12, None) in
       let nibble x = [ Set (v, x); Set (used, Op (Add, R used, Op (Add, K 12, R v))); head; If (Op (Ne, R v, K 0), [ ones_e (R v) ], []) ] in
@@ -174,7 +174,7 @@ let fb_sender () =
       let fb_out = chan ~depth:64 ~to_host:false "fb_out" in
       let buf = table "buf" (Array.make 64 0) in
       let cut = rises abort in
-      let word ~last v = Word { v; n = K 8; drive = true; read = last; check = `No; rep = false; last; raw = false } in
+      let word ~last v = Word { v; n = K 8; drive = true; read = last; check = `No; rep = false; last; raw = false; alt = false } in
       (* word i; the last one read back, its Get the frame's end *)
       let arm = [ after_reset; Abort (`Cond cut); On [ (Fired cut, "Cut") ] ] in
       let fin = [ Get (tx, x, 8); On []; End None ] in
@@ -208,7 +208,7 @@ let fb_receiver () =
                  drops what a last word left (a hunt starts from idle) *)
               { name = "frame";
                 body =
-                  [ Abort (`Port rx); Put (rx, Word { v = K 0; n = K 1; drive = false; read = true; check = `No; rep = false; last = false; raw = false }, None);
+                  [ Abort (`Port rx); Put (rx, Word { v = K 0; n = K 1; drive = false; read = true; check = `No; rep = false; last = false; raw = false; alt = false }, None);
                     Put (rx, rx_word ~last:true 7, None); Get (rx, h, 1) ]
                   @
                   (* the port queues two items: the next once h is taken *)

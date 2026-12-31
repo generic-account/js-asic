@@ -60,7 +60,7 @@ let sd_host () =
       let cmd_c = coder ~idle:Released ~msb:true ~hunt:true clock in
       let dat_c = coder ~idle:Released ~msb:true ~hunt:true ~read_from:dat0 clock in
       let dat_plain = { dat_c with hunt = false } in
-      let word ?(last = false) ~drive ~read v k = Word { v; n = K k; drive; read; check = `No; rep = false; last; raw = false } in
+      let word ?(last = false) ~drive ~read v k = Word { v; n = K k; drive; read; check = `No; rep = false; last; raw = false; alt = false } in
       let tx ?last v k = Put (cmd, word ?last ~drive:true ~read:false v k, None) in
       let rx ?last p k = Put (p, word ?last ~drive:false ~read:true (K 0) k, None) in
       let fail e = [ End (Some e) ] in

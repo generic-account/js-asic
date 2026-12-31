@@ -11,14 +11,17 @@ module Co = Jscore.Core
 let port_of_phys = function Ir.Ui i -> B.port_of_pin ~bank:0 i | Uo i -> B.port_of_pin ~bank:1 i | Uio i -> B.port_of_pin ~bank:2 i
 let port_of_index i = if i < 8 then B.port_of_pin ~bank:0 i else if i < 16 then B.port_of_pin ~bank:1 (i - 8) else B.port_of_pin ~bank:2 (i - 16)
 
-let place ?(min_period = []) (ii : Ir.instance) : Core_lower.place =
+(* a pin's chip pin: Core_interp.placement (a copy's source too) *)
+let placement ~copies ii (p : Co.pin) = Option.map snd (Jscore.Core_interp.placement ~copies ii p.p_name)
+
+let place ?(min_period = []) ?(copies = []) (ii : Ir.instance) : Core_lower.place =
   let regs = Jscompile.Barrel_image.regs_of ii.process in
   let chans = Jscompile.Barrel_image.chans_of ii.process in
   {
     port =
       (fun (p : Co.pin) ->
-        match List.find_opt (fun ((q : Ir.pin), _) -> q.pin_name = p.p_name) ii.pins with
-        | Some (_, ph) -> port_of_phys ph
+        match placement ~copies ii p with
+        | Some ph -> port_of_phys ph
         | None -> raise (Core_lower.Unsupported (Printf.sprintf "pin %s: not placed by %s" p.p_name ii.i_name)));
     (* a wide host name's part (Core.Host) is the old reg's *)
     reg_id = (fun n -> List.find_map (fun (_, name, id, _) -> if name = n then Some id else None) regs);
@@ -120,10 +123,10 @@ let compile_place ?packed ?share ~board ~name ~process (place : Core_lower.place
             abort = (match slots with Some _ -> Some (max Jscore.Core.Window.abort_slack r.abort) | None -> None);
           }
 
-let compile ?min_period ?packed ?share ~board (ii : Ir.instance) (pr : Co.process) =
+let compile ?min_period ?packed ?share ?copies ~board (ii : Ir.instance) (pr : Co.process) =
   match missing ii pr with
   | _ :: _ as l -> { inst = { (base ~board ~name:ii.i_name ~process:ii.process.p_name) with error = Some ("core: host names missing: " ^ String.concat ", " l) }; prog = None; slots = None; why = ""; take = None; abort = None }
-  | [] -> compile_place ?packed ?share ~board ~name:ii.i_name ~process:ii.process.p_name (place ?min_period ii) pr
+  | [] -> compile_place ?packed ?share ~board ~name:ii.i_name ~process:ii.process.p_name (place ?min_period ?copies ii) pr
 
 (* the word budget: past it (the program's words, less [reserve] for the
    boot and the first starts' copies), the core instances share code
@@ -194,7 +197,7 @@ let compile_program ~lookup ~board (ir : Ir.program) (old : Jscompile.Barrel.ins
   let words, rows, packed, err =
     match bank prs with Ok (w, n, f) -> (w, n, Some f, None) | Error m -> ([], 0, None, Some ("bank: " ^ m))
   in
-  let placed = List.map (fun ((ii : Ir.instance), pr) -> (ii.i_name, pr, fun (p : Co.pin) -> List.find_map (fun ((q : Ir.pin), ph) -> if q.pin_name = p.p_name then Some ph else None) ii.pins)) prs in
+  let placed = List.map (fun ((ii : Ir.instance), pr) -> (ii.i_name, pr, placement ~copies:ir.copies ii)) prs in
   let phn = function Ir.Ui i -> Printf.sprintf "ui%d" i | Uo i -> Printf.sprintf "uo%d" i | Uio i -> Printf.sprintf "uio%d" i in
   let err = match wiring_error placed phn with Some m -> Some m | None -> err in
   let insts =
@@ -206,11 +209,11 @@ let compile_program ~lookup ~board (ir : Ir.program) (old : Jscompile.Barrel.ins
             match err with
             | Some m -> ({ bi with error = Some ("core: " ^ m); lowered = None }, None)
             | None ->
-                let c = compile ~min_period ?packed ~board ii pr in
+                let c = compile ~min_period ?packed ~copies:ir.copies ~board ii pr in
                 (c.inst, Some c)))
       cores old
   in
   let insts =
-    budget insts (fun k -> match List.nth cores k with ii, Some (pr, min_period) -> Some (compile ~min_period ?packed ~share:true ~board ii pr) | _ -> None)
+    budget insts (fun k -> match List.nth cores k with ii, Some (pr, min_period) -> Some (compile ~min_period ?packed ~share:true ~copies:ir.copies ~board ii pr) | _ -> None)
   in
   (insts, (if List.for_all (( = ) 0) words then [] else words), rows)

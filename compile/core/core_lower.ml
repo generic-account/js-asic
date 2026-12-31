@@ -67,12 +67,16 @@ type pinfo = {
   cpb : int; (* cells a bit at the fewest *)
   es : int; (* the edges an RX word starts at (start_on): 1 rise, 2 fall *)
   ut : bool; (* an until end (the gated rule: an item queued behind its repeating read does not end it) *)
+  p2 : (int * int * int) option;
+    (* a Rate's second pair (tport 7): an alt Word's bit time and sample
+       (with on_one the lower bounds of both pairs: its pair is the bus's
+       BRS), and the least b of the two (the bit a switch ends) *)
 }
 
 type meta =
   | Mnone
   | Mcfg of int * pinfo (* the first PCFG of a Config: the port's new timing *)
-  | Mword of { n : int; nhi : int (* n's range: a run-time n *); read : bool; rep : bool; last : bool }
+  | Mword of { n : int; nhi : int (* n's range: a run-time n *); read : bool; rep : bool; last : bool; alt : bool (* at the second rate pair *) }
   | Mseg of int (* cycles; 0 = held until the next item (DRV) *)
   | Msegr of int * int (* a run-time length's range (range, below), 1..4095 *)
   | Mwait_ext (* a WAIT / POP whose event comes from outside (a pin, a cond entry, a channel) *)
@@ -417,9 +421,18 @@ let tinfo_of e k (pn : pin) (c : coder) =
   (* a coded line's bit: at least the code's fewest cells a bit (a cell is a + b) *)
   let cpb = if c.code = Linecoder.nrz then 1 else match Linecoder.cells_per_bit c.code with lo, _ -> max 1 lo | exception _ -> 1 in
   let es = match c.start_on with Some Rise -> 1 | Some Fall -> 2 | Some Both -> 3 | None -> 0 in
-  let base = { p = k; p_top = 0; sample = 0; ours_clock = false; pause = false; stretch = None; free = false; rt = (None, None); cpb = 1; es; ut = c.until <> None } in
+  let base = { p = k; p_top = 0; sample = 0; ours_clock = false; pause = false; stretch = None; free = false; rt = (None, None); cpb = 1; es; ut = c.until <> None; p2 = None } in
   match c.timing with
-  | Rate { a; b } -> { base with p_top = cpb * (cv a + cv b); sample = cv a; rt = (rt 0 a, rt 0 b); cpb }
+  | Rate { a; b; alt = None } -> { base with p_top = cpb * (cv a + cv b); sample = cv a; rt = (rt 0 a, rt 0 b); cpb }
+  | Rate { a = K a; b = K b; alt = Some { a2 = K a2; b2 = K b2; on_one } } ->
+      (* two pairs: a Word without alt at (a, b), with alt at (a2, b2)
+         (on_one: either, the bus's BRS decides: the lower bounds, the
+         check's rule that the shortest bit is the worst for the thread);
+         the switch (the b after the last read before an item of the other
+         pair, and its queue obligation) is core_time's [put1] *)
+      let p2 = if on_one then (cpb * min (a + b) (a2 + b2), min a a2) else (cpb * (a2 + b2), a2) in
+      { base with p_top = cpb * (a + b); sample = a; cpb; p2 = Some (fst p2, snd p2, min b b2) }
+  | Rate { alt = Some _; _ } -> unsup "a second rate pair on %s with run-time phases (constants only)" pn.p_name
   | Clock_in { clock; _ } ->
       (* the other side's clock: its shortest period a registry hint (a
          promise of the peer's, no program can check it) *)
@@ -472,8 +485,26 @@ let code_regs e (pn : pin) (c : coder) =
    out for a pin whose every Config has its load-time Config's (idle, od)
    and that has no Seg (a Seg's level holds after it): such a pin is
    always at that idle level between items already. *)
+(* a follow's entry (a Seg Follow's, a coder's idle follow): chip net 3
+   is entry k's LUT output (bchip.ml), so the cond must be Plain
+   (Core.net_ok) and its entry chip entry 3 (Lay.follow: the image numbers
+   it so; net_entry marks it low). One entry per process: tport has one
+   follow net *)
+let follow_entry e (pn : pin) (c : cond) =
+  if not (Core.net_ok c) then unsup "Follow on %s: cond %d is not Plain (Core.net_ok: the chip's net is the entry's LUT output)" pn.p_name c.k;
+  let j = cond_entry e c in
+  ignore (net_entry e j);
+  match e.follow with Some j' when j' <> j -> unsup "Follow of two conds (cond %d and another): the chip has one follow net (3)" c.k | _ -> e.follow <- Some j
+
 let config e (pn : pin) (c : coder) =
   let k = port e pn in
+  (* an idle that follows (core.ml; tport ifol, mode bit 3): driven, net 3 *)
+  (match c.follow with
+  | Some f ->
+      if c.idle = Released then unsup "an idle that follows on %s with idle Released (Low or High: it drives)" pn.p_name;
+      if c.lanes <> [] then unsup "an idle that follows with lanes on %s" pn.p_name;
+      follow_entry e pn f
+  | None -> ());
   let is_load = e.at_load && List.assoc_opt pn.p_id e.load = Some c in
   Hashtbl.replace e.coders pn.p_id c;
   (* lanes: tport's lead port (port 0, uio 0) with its lanes uio 1..3
@@ -497,7 +528,7 @@ let config e (pn : pin) (c : coder) =
     | Rate _ | Clock_out _ -> 0
   in
   let mode =
-    idle lor bit Tp.m_od c.od lor cm lor tm lor bit Tp.m_es (c.start_on <> None) lor bit Tp.m_rsy (c.resync <> None) lor bit Tp.m_hs c.hunt lor bit Tp.m_lanes (c.lanes <> [])
+    idle lor bit Tp.m_od c.od lor cm lor tm lor bit Tp.m_ifol (c.follow <> None) lor bit Tp.m_altr (match c.timing with Rate { alt = Some { on_one; _ }; _ } -> on_one | _ -> false) lor bit Tp.m_es (c.start_on <> None) lor bit Tp.m_rsy (c.resync <> None) lor bit Tp.m_hs c.hunt lor bit Tp.m_lanes (c.lanes <> [])
     lor (if c.start_on <> None || c.resync <> None then edges else 0)
     (* edges (start_on, resync) with read_from: from the read pin too (nsel,
        csel its net); the port's own pin may be an output the chip does
@@ -511,17 +542,22 @@ let config e (pn : pin) (c : coder) =
      cycles a count; core.ml: exact multiples only, others refused) *)
   let tick =
     match c.timing with
-    | Rate { a = K x; b = K y } when max x y > 4095 ->
+    | Rate { alt = Some { a2 = K x2; b2 = K y2; _ }; a = K x; b = K y; _ } ->
+        if max (max x y) (max x2 y2) > 4095 then unsup "a Rate with a second pair past 4095 cycles (no tick: the pairs share it)";
+        None
+    | Rate { alt = Some _; _ } -> unsup "a second rate pair with run-time phases"
+    | Rate { a = K x; b = K y; _ } when max x y > 4095 ->
         let fits u = x mod u = 0 && y mod u = 0 && x / u <= 4095 && y / u <= 4095 in
         if fits 16 then Some (1, 16) else if fits 256 then Some (2, 256)
         else unsup "a Rate of %d / %d cycles (a phase past 4095 is a multiple of 16 up to 65520, or of 256)" x y
-    | Rate { a; b } when (match (a, b) with K _, K _ -> false | _ -> true) -> None (* from registers: up to 4095 *)
+    | Rate { a; b; _ } when (match (a, b) with K _, K _ -> false | _ -> true) -> None (* from registers: up to 4095 *)
     | _ -> None
   in
   let ext =
     (match tick with Some (k, _) -> [ (Tp.x_tick, k) ] | None -> [])
     @ (match c.timing with Clock_out { cpol; cpha; od_clock; _ } -> [ (Tp.x_ck, 1 lor bit 1 cpol lor bit 2 cpha lor bit 3 od_clock) ] | _ -> [])
     @ (match c.read_from with Some q -> [ (Tp.x_rnet, 1 lor ((net e (port e q) land 3) lsl 1)) ] | None -> [])
+    @ (match c.timing with Rate { alt = Some { a2 = K x2; b2 = K y2; _ }; _ } -> [ (Tp.x_a2, x2); (Tp.x_b2, y2) ] | _ -> [])
     @ cx
   in
   (match c.timing with
@@ -532,7 +568,7 @@ let config e (pn : pin) (c : coder) =
     (* the idle before cycle 0: the port's first mode's idle bits; a clock out's
        register, unless an open-drain clock resting low (released at reset) *)
     let od_low (x, v) = x = Tp.x_ck && v land 8 <> 0 && v land 2 = 0 in
-    e.boot <- e.boot @ [ (k, (mode land (bit Tp.m_idle_lvl true lor bit Tp.m_idle_drv true lor bit Tp.m_od true), List.filter (fun ((x, _) as xv) -> x = Tp.x_ck && not (od_low xv)) ext)) ]
+    e.boot <- e.boot @ [ (k, (mode land (bit Tp.m_idle_lvl true lor bit Tp.m_idle_drv true lor bit Tp.m_od true lor bit Tp.m_ifol true), List.filter (fun ((x, _) as xv) -> x = Tp.x_ck && not (od_low xv)) ext)) ]
   end;
   let m = Mcfg (k, tinfo_of e k pn c) in
   let pcfgi ?(m = Mnone) reg sub v =
@@ -542,8 +578,8 @@ let config e (pn : pin) (c : coder) =
   pcfgi ~m 0 0 mode;
   let ab reg = function K n -> pcfgi reg 0 n | x -> let r = opnd e 0 x in emit e (B.Pcfg { p = k; reg; sub = 0; b = R r }) in
   (match c.timing with
-  | Rate { a = K x; b = K y } when tick <> None -> let u = snd (Option.get tick) in pcfgi 1 0 (x / u); pcfgi 2 0 (y / u)
-  | Rate { a; b } -> ab 1 a; ab 2 b
+  | Rate { a = K x; b = K y; _ } when tick <> None -> let u = snd (Option.get tick) in pcfgi 1 0 (x / u); pcfgi 2 0 (y / u)
+  | Rate { a; b; _ } -> ab 1 a; ab 2 b
   | Clock_in { hold; _ } -> pcfgi 1 0 hold; pcfgi 2 0 1
   | Clock_out { a; b; od_clock; _ } ->
       (* an open-drain clock's high phase counts from the release, the
@@ -568,8 +604,15 @@ let put e (pn : pin) (it : item) (at : reg option) =
       emit e (B.At { p = k })
   | None -> ());
   match it with
-  | Word { v; n; drive; read; check; rep; last; raw } ->
+  | Word { v; n; drive; read; check; rep; last; raw; alt } ->
       if raw && not e.coder_pkg then unsup "Word raw: needs the coder (package R5)";
+      (match coder_of e pn with
+      | Some { timing = Rate { alt = Some _; _ }; _ } -> ()
+      | _ -> if alt then unsup "an alt Word on %s: its coder has no second rate pair" pn.p_name);
+      (* a shadow word (core.ml; tport 7 feature shadow): the port must have it *)
+      if check = `Mon && not drive then (
+        if rep || (match coder_of e pn with Some c -> c.hunt | None -> false) then unsup "a shadow word on %s with rep or a hunt" pn.p_name;
+        need_pin e k 0 [ Jscompile.Barrel_image.need_shadow ]);
       let hunting = match coder_of e pn with Some c -> c.hunt | None -> false in
       (* a hunt on a coded line (the coder): tport compares cells, the
          pattern's bits flipped as the code reads them (Linecoder.hunt_flip) *)
@@ -596,7 +639,7 @@ let put e (pn : pin) (it : item) (at : reg option) =
         else v
       in
       let r = match v with K 0 when (not drive) && not hunting -> 0 | _ -> opnd e 0 v in
-      let f = { B.no_flags with tx = drive; keep = read; last; rep; mon = check = `Mon; arb = check = `Arb; raw } in
+      let f = { B.no_flags with tx = drive; keep = read; last; rep; mon = check = `Mon; arb = check = `Arb; raw; alt } in
       (* a lanes word counts cells (4 bits); OUT sends its register's low
          n cells' bits, the lanes the top nibbles: TX lanes words have no
          ISA form (an RX word sends nothing) *)
@@ -623,7 +666,7 @@ let put e (pn : pin) (it : item) (at : reg option) =
         else opnd e 1 x
       in
       let cnt, nb, nhi = match n with K n -> (B.N n, n, n) | x -> let lo, hi = range x in (B.Nr (rn x), max 1 lo, max 1 (min 16 hi)) in
-      emit e ~m:(Mword { n = nb; nhi; read; rep; last }) (B.Out { p = k; r; n = cnt; f; msb = msb_of e pn })
+      emit e ~m:(Mword { n = nb; nhi; read; rep; last; alt }) (B.Out { p = k; r; n = cnt; f; msb = msb_of e pn })
   | Seg { level; len } -> (
       (* F15, Follow: the segment's level is chip net 3's, a cycle later
          (tport f_follow: mon on a segment, driven); chip net k is entry
@@ -632,13 +675,7 @@ let put e (pn : pin) (it : item) (at : reg option) =
          numbers it so; net_entry marks it low). One entry per process:
          tport has one follow net *)
       let follow = match level with `Follow c -> Some c | _ -> None in
-      Option.iter
-        (fun (c : cond) ->
-          if not (Core.net_ok c) then unsup "Seg Follow on %s: cond %d is not Plain (Core.net_ok: the chip's net is the entry's LUT output)" pn.p_name c.k;
-          let j = cond_entry e c in
-          ignore (net_entry e j);
-          match e.follow with Some j' when j' <> j -> unsup "Seg Follow of two conds (cond %d and another): the chip has one follow net (3)" c.k | _ -> e.follow <- Some j)
-        follow;
+      Option.iter (follow_entry e pn) follow;
       (* DRV 3: released, the level high (aux bit 0: barrel's seg_f), a coded line's Released (below) *)
       let rel_high = e.coder_pkg && match coder_of e pn with Some c -> not (is_nrz c.code) | None -> false in
       (* a coded line's Released is High (core.ml; Core_interp's rule too):
@@ -935,7 +972,7 @@ let rec uses acc = function
   | Get (_, r, _) | Pop (_, r) | Stamp r -> bump acc r
   | Push (_, x) -> ex acc x
   | Wait (_, Some (At_t r, _)) -> bump acc r
-  | Config (_, { timing = Rate { a; b }; _ }) -> ex (ex acc a) b
+  | Config (_, { timing = Rate { a; b; _ }; _ }) -> ex (ex acc a) b
   | _ -> acc
 
 and bump acc r = (r, 1) :: acc
@@ -1049,7 +1086,7 @@ let interference (pr : process) =
           point ids; ex_ids ids x
       | If (c, a, b) -> ex_ids (IS.union (sts (key ^ "t") out a) (sts (key ^ "f") out b)) c
       | Goto l -> li l
-      | Config (_, { timing = Rate { a; b }; _ }) -> ex_ids (ex_ids out a) b
+      | Config (_, { timing = Rate { a; b; _ }; _ }) -> ex_ids (ex_ids out a) b
       | Config _ | Abort _ | On _ -> out
       | Put (_, it, at) ->
           let o = match it with Word { v; n; _ } -> ex_ids (ex_ids out v) n | Seg { len; _ } -> ex_ids out len in

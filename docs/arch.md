@@ -186,8 +186,11 @@ one result, a timer, flags, and the coder. Base (drive only) 7.6k a port,
 | lend + gated-segment rule (F17) | ~0.3k a port est. (vend measured inside the coder) | until | usb eop, spi cs frames | add |
 | Seg follows a net (F15) | ~0.05k est. a port | Seg `Follow` | copies, uart_proxy, usb D+ copy, gated carriers | add |
 | result register apart from the queue (F8) | +0.72k a port (r4-intC, uio) | Put / Get uncoupled | biss, ssi, fb_rx, sd, usb_fs | **add** (decided b) |
+| second rate pair (tport 7 alt) | +10.5k on R5's 6 ports with shadow (pkg_area) | Rate alt, Word alt | CAN FD BRS, I3C, PECI | **add** (r5 W3d, owner A) |
+| shadow word (tport 7) | ~0 (with alt) | Word drive false + Mon | CAN FD TDC, echo compares | **add** (r5 W3d) |
+| idle follows net 3 (tport 7 ifol) | +0.1k | coder follow | uart_proxy's copy from load | **add** (C1) |
 
-The broadcast bus to each port is 80 shared bits (+ wr, rd, pin_s): the
+The broadcast bus to each port is 81 shared bits (80 before tport 7's f[13]) (+ wr, rd, pin_s): the
 wire cost that dominates routing. wd_q / f_q (29 bits) are the latch data
 a cycle late; folding them is a later routing lever, not a semantic one.
 

@@ -28,7 +28,7 @@ let stopped_for = 1200 (* 20 us *)
 (* no SCK edge for 20 us *)
 let clock_stopped sck = entry (Spin sck) ~mode:(Held (stopped_for - 1)) (fun a a' _ _ -> a = a')
 let slot_coder ?(idle = Released) sck = coder ~idle ~msb:true (Clock_in { clock = sck; sample = Rise; hold = 1 })
-let word ~drive ?(last = false) v n = Word { v; n; drive; read = not drive; check = `No; rep = false; last; raw = false }
+let word ~drive ?(last = false) v n = Word { v; n; drive; read = not drive; check = `No; rep = false; last; raw = false; alt = false }
 let lo_bits padded = K 8 +: (R padded <<: 3)
 (* the slot after [slot]: 0 after the last *)
 let next_of slot wrap = (R slot +: K 1) &: (R wrap -: K 1)

@@ -47,7 +47,7 @@ let dtr_controller () =
       let bitline = coder ~idle:Released ~msb:true cell in
       let quad = { bitline with lanes = [ io1; io2; io3 ] } in
       let clk = coder ~idle:Low ~msb:true cell in
-      let word ?(last = false) ~drive ~read v n = Word { v; n; drive; read; check = `No; rep = false; last; raw = false } in
+      let word ?(last = false) ~drive ~read v n = Word { v; n; drive; read; check = `No; rep = false; last; raw = false; alt = false } in
       let sck_word ?last n =
         let v = match n with K c -> K (0xAAAA lsr (16 - c)) | n -> Op (Shr, K 0xAAAA, Op (Sub, K 16, n)) in
         Put (sck, word ?last ~drive:true ~read:false v n, None)

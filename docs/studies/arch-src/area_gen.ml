@@ -78,7 +78,7 @@ let () =
         (* the base: drive only (no nets: rnet / ck need them) *)
         let base =
           { T.drive = f.drive; od = false; ck = false; mon = false; rsy = false; es = false
-          ; stamp = false; lanes = false; co = false; rnet = false; hs = false; tick = 0; coder = false; odr = false }
+          ; stamp = false; lanes = false; co = false; rnet = false; hs = false; tick = 0; coder = false; odr = false; alt = false; shadow = false; ifol = false }
         in
         tport dir (n "base") { p0 with feat = base };
         tport dir (n "base_nets0") { p0 with feat = base; nets = 0 })

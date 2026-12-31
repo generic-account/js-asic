@@ -6,7 +6,7 @@ open Core
 open Lib
 open Lib_misc
 
-let word ?(drive = false) ?(read = false) ?(check = `No) ?(rep = false) ?(last = false) v n = Word { v; n; drive; read; check; rep; last; raw = false }
+let word ?(drive = false) ?(read = false) ?(check = `No) ?(rep = false) ?(last = false) v n = Word { v; n; drive; read; check; rep; last; raw = false; alt = false }
 let p20 ?idle ?(msb = true) ?hunt ?read_from ?until () = coder ?idle ~msb ?hunt ?read_from ?until (rate (K 10) (K 10))
 
 (* ---- receive ~hunt:0x7E ~within ~else_:[r := ones 8] [field r]: a

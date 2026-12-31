@@ -56,7 +56,7 @@ let flash_reader () =
                   @ [ Put (io0, tx_word (Op (Or, K 0x6B00, R address_hi)) 16, None); Put (io0, tx_word (R address) 16, None);
                       (* the dummy clocks: io0 released (the flash drives
                          io0..io3 from the fall after the last one) *)
-                      Put (io0, Word { v = K 0; n = R dummy; drive = false; read = false; check = `No; rep = false; last = false; raw = false }, None);
+                      Put (io0, Word { v = K 0; n = R dummy; drive = false; read = false; check = `No; rep = false; last = false; raw = false; alt = false }, None);
                       lv io2 `Released; lv io3 `Released;
                       (* the data: the lanes line (Config waits for the dummy clocks' end) *)
                       Config (io0, quad) ] };

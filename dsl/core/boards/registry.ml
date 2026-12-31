@@ -33,7 +33,13 @@ let core =
       plain "coded" [ Coded.m_sender; Coded.m_receiver; Coded.m_skipper; Coded.nrzi_sender; Coded.nrzi_receiver; Coded.stuff_sender; Coded.stuff_receiver; Coded.table_sender ];
       plain "pulses" [ Pulses.strip; Pulses.esc_driver ];
       plain "can" [ Can.can_node ];
-      plain "can_fd" [ Can_fd.can_fd_node ];
+      (* r5 W3d: BRS = 1 (tport 7's second pair), 500 kbit/s nominal, 2 Mbit/s
+         data, sample points 75 % / 73 %; and TDC (shadow words on can_rx's
+         port) at 4 Mbit/s data (15 cycles, 73 %) *)
+      plain "can_fd"
+        [ Can_fd.can_fd_node;
+          (fun () -> Can_fd.can_fd_node ~brs:(90, 30, 22, 8) ~name:"can_fd_brs_node" ());
+          (fun () -> Can_fd.can_fd_node ~brs:(90, 30, 11, 4) ~tdc:true ~name:"can_fd_tdc_node" ()) ];
       progs "hdlc" [ (Hdlc.transmitter, [ ("txc", 30) ]); (Hdlc.receiver, [ ("rxc", 30) ]) ];
       plain "ir" [ Ir.ir_tx; Ir.ir_rx ];
       (* the open-drain family (W7c) *)
@@ -55,6 +61,7 @@ let core =
       (* W7f: 10BASE-T; the host driver packs the frame's bytes *)
       [ { (List.hd (plain "eth10" [ Eth10.transmitter ])) with packed = [ { Jscore.Host_bytes.bytes = "tx_bytes"; length = "tx_length" } ] } ];
       plain "eth10" [ Eth10.receiver ];
+      (* C1 (r5 W3d): the glitcher with uart_proxy's copy (tport 7 ifol) *)
       plain "glitch" [ Glitch.glitcher ];
       (* the benches' own programs (test-local: timing switches, paths, fuzz cases) *)
       List.concat_map
@@ -117,7 +124,7 @@ let legacy_names =
     ("i2c_node", [ "i2c.i2c_node" ]); ("usb_device", [ "usb_ls.usb_device" ]); ("m_sender", [ "coded.m_sender" ]); ("m_receiver", [ "coded.m_receiver" ]);
     ("manch_skipper", [ "coded.manch_skipper" ]); ("nrzi_sender", [ "coded.nrzi_sender" ]); ("nrzi_receiver", [ "coded.nrzi_receiver" ]);
     ("stuff_sender", [ "coded.stuff_sender" ]); ("stuff_receiver", [ "coded.stuff_receiver" ]); ("table_sender", [ "coded.table_sender" ]);
-    ("strip", [ "pulses.strip" ]); ("esc_driver", [ "pulses.esc_driver" ]); ("can_node", [ "can.can_node" ]); ("can_fd_node", [ "can_fd.can_fd_node" ]);
+    ("strip", [ "pulses.strip" ]); ("esc_driver", [ "pulses.esc_driver" ]); ("can_node", [ "can.can_node" ]); ("can_fd_node", [ "can_fd.can_fd_node" ]); ("can_fd_brs_node", [ "can_fd.can_fd_brs_node" ]); ("can_fd_tdc_node", [ "can_fd.can_fd_tdc_node" ]);
     ("hdlc_transmitter", [ "hdlc.hdlc_transmitter" ]); ("hdlc_receiver", [ "hdlc.hdlc_receiver" ]); ("ir_tx", [ "ir.ir_tx" ]); ("ir_rx", [ "ir.ir_rx" ]);
     ("odf_sender", [ "odf.odf_sender" ]); ("odf_receiver", [ "odf.odf_receiver" ]); ("ps2_host", [ "ps2_host.ps2_host" ]); ("ps2_host_pre", [ "ps2_host.ps2_host_pre" ]);
     ("smb_target", [ "smbus.smb_target" ]); ("keyboard_device", [ "ps2.keyboard_device" ]); ("cec_device", [ "cec.cec_device" ]);
@@ -136,3 +143,8 @@ let legacy_key (ii : Protodsl.Ir.instance) =
 
 let lookup (ii : Protodsl.Ir.instance) = Option.map (fun k -> let e = get k in (e.make (), e)) (legacy_key ii)
 let pairs (ii : Protodsl.Ir.instance) = match legacy_key ii with Some k -> packed k | None -> []
+
+(* processes with no old version (their bench renames an old process for
+   its placement and host names): the core is their only reference, the
+   old interpreter beside it (the core bench's Dual) is not compared *)
+let core_only = [ "can_fd_brs_node"; "can_fd_tdc_node" ]

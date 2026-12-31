@@ -209,7 +209,7 @@ let gated queued () =
   proc "gated" [ (rx, `In); (stop, `In) ] (fun () ->
       let w = var "w" 9 in
       let st = is_high stop in
-      let word rep = Word { v = K 0; n = K 8; drive = false; read = true; check = `No; rep; last = true; raw = false } in
+      let word rep = Word { v = K 0; n = K 8; drive = false; read = true; check = `No; rep; last = true; raw = false; alt = false } in
       [ { tr_name = "go";
           blocks =
             [ { name = "go";
@@ -244,7 +244,7 @@ let late_abort ~on work () =
   let rx = pin "rx" in
   proc "late_abort" [ (rx, `In) ] (fun () ->
       let v = var "v" 16 in
-      let word = Word { v = K 0; n = K 2; drive = false; read = true; check = `No; rep = true; last = true; raw = false } in
+      let word = Word { v = K 0; n = K 2; drive = false; read = true; check = `No; rep = true; last = true; raw = false; alt = false } in
       [ { tr_name = "go";
           blocks =
             [ { name = "go";

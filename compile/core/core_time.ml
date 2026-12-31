@@ -74,7 +74,7 @@ let inf = max_int / 4
    start / its end and deposit up to that much later than [start] / [fin],
    [dep] (the range's low end: the shortest, the worst for the item after
    it); [settle] fixes them when the thread waits on one *)
-type it = { start : int; fin : int; n : int; read : bool; drv : bool (* it drives the pin (OUT tx, DRV): an Abort cutting it is held to Window.abort *); rep : bool; last : bool; arb : bool; mutable dep : int (* next deposit; inf: none *); sps : int; sp : int }
+type it = { start : int; fin : int; n : int; read : bool; rep : bool; last : bool; arb : bool; drv : bool (* it drives the pin (OUT tx, DRV): an Abort cutting it is held to Window.abort *); alt : bool (* a Word at the second pair *); ip : int; is : int (* its bit time and sample (the port's, or its second pair's: L.pinfo.p2) *); mutable dep : int (* next deposit; inf: none *); sps : int; sp : int }
 type port = { ti : L.pinfo option; items : it list }
 
 type st = {
@@ -112,7 +112,7 @@ let settle_max = 24
 
 let get_port s p = match List.assoc_opt p s.ports with Some x -> x | None -> { ti = None; items = [] }
 let set_port s p x = { s with ports = (p, x) :: List.remove_assoc p s.ports }
-let pt (x : port) = match x.ti with Some ti -> ti | None -> { L.p = 0; p_top = 40; sample = 20; ours_clock = false; pause = false; stretch = None; free = false; rt = (None, None); cpb = 1; es = 0; ut = false }
+let pt (x : port) = match x.ti with Some ti -> ti | None -> { L.p = 0; p_top = 40; sample = 20; ours_clock = false; pause = false; stretch = None; free = false; rt = (None, None); cpb = 1; es = 0; ut = false; p2 = None }
 
 let cap v = if v >= inf then inf else max (-100000) (min 100000 v)
 
@@ -130,7 +130,7 @@ let key s =
       (List.map
          (fun (p, x) ->
            (p, (match x.ti with Some ti -> ti.p_top | None -> 0),
-            List.map (fun i -> ((if i.rep then rel i.start else max (-1) (rel i.start)), rel i.fin, i.n, i.read, i.drv, i.rep, i.last, i.arb, rel i.dep, (i.sps, i.sp))) x.items))
+            List.map (fun i -> ((if i.rep then rel i.start else max (-1) (rel i.start)), rel i.fin, i.n, i.read, i.drv, i.rep, i.last, i.arb, rel i.dep, (i.sps, i.sp, i.alt, i.ip, i.is))) x.items))
          s.ports)
   in
   (s.pc, rel s.lnow, ports, (Option.map (fun (v, sp) -> (max (-1) (rel v), sp)) s.tT, s.tx), List.sort compare (List.map (fun (p, v) -> (p, Option.map (fun (v, sp) -> (rel v, sp)) v)) s.at),
@@ -226,7 +226,7 @@ let prune s =
   let lo = min s.lnow s.t in
   (* a repeating word's start matters only modulo its repetition: move it up to the present one *)
   let norm x i =
-    let np = i.n * (pt x).p_top in
+    let np = ignore x; i.n * i.ip in
     (* one representative: (lo - 2 np, lo - np] (was: only a start below
        lo - np moved, so two starts a repetition apart stayed two states) *)
     let i = if i.rep && i.sps = 0 && i.fin >= inf && np > 0 && i.start <= lo then { i with start = i.start + ((lo - i.start) / np - 1) * np } else i in
@@ -281,7 +281,7 @@ let prune s =
   if s.lnow < floor - 1 then { s with lnow = floor - 1; ev = None } else s
 
 (* the end of an item's present repetition after time v *)
-let rep_end (x : port) i v = let np = i.n * (pt x).p_top in if v < i.start then i.start + np else i.start + ((v - i.start) / np + 1) * np
+let rep_end (_ : port) i v = let np = i.n * i.ip in if v < i.start then i.start + np else i.start + ((v - i.start) / np + 1) * np
 
 (* Loop counters: the registers an immediate branch or DBNZ tests (r2..r7)
    are followed while their values are known (LDI, then ALU ops with an
@@ -325,8 +325,7 @@ let kv_branch kv (op : B.op) =
    preempted Get is cut off; its result stays) *)
 let in_flight (x : port) i =
   if i.rep && i.read && i.fin >= inf then
-    let ti = pt x in
-    let start = -(((i.n - 1) * ti.p_top) + ti.sample) in
+    let start = ignore x; -(((i.n - 1) * i.ip) + i.is) in
     Some { i with start; dep = 0 }
   else None
 
@@ -540,7 +539,7 @@ let run1 (pg : L.program) k ~roots =
               let ti = pt x in
               ti.es <> 0 && ti.es land lnot ed = 0
               && List.exists (fun i -> i.read && i.rep && i.fin >= inf && i.sps = 0 && i.sp = 0) x.items
-              && List.for_all (fun i -> (not i.read) || i.dep >= inf || i.dep - (((i.n - 1) * ti.p_top) + ti.sample) > s.t + pipe) x.items
+              && List.for_all (fun i -> (not i.read) || i.dep >= inf || i.dep - (((i.n - 1) * i.ip) + i.is) > s.t + pipe) x.items
           | None -> false
         in
         let js = List.filter (fun j -> m land (1 lsl j) <> 0) (List.map fst !es_map) in
@@ -653,8 +652,7 @@ let run1 (pg : L.program) k ~roots =
           | Some p when other <> B.src_none ->
               let x = get_port s p in
               (* a repeating word's grid moves with it (start: dep less its reads, as put_t lays them) *)
-              let ti = pt x in
-              let mv i = if i.read && i.dep < inf && i.dep <= e then { i with dep = e + 1; start = (if i.rep then e + 1 - ((i.n - 1) * ti.p_top) - ti.sample else i.start) } else i in
+              let mv i = if i.read && i.dep < inf && i.dep <= e then { i with dep = e + 1; start = (if i.rep then e + 1 - ((i.n - 1) * i.ip) - i.is else i.start) } else i in
               set_port s p { x with items = List.map mv x.items }
           | _ -> s
         in
@@ -667,10 +665,9 @@ let run1 (pg : L.program) k ~roots =
               match List.assoc_opt j !es_map with
               | Some (q, _) ->
                   let x = get_port s q in
-                  let ti = pt x in
                   let mv i =
                     if i.read && i.rep && i.fin >= inf && i.sps = 0 && i.sp = 0 then
-                      let off = ((i.n - 1) * ti.p_top) + ti.sample in
+                      let off = ((i.n - 1) * i.ip) + i.is in
                       let d = e - es_lat + off in
                       if i.dep < inf && d > i.dep then { i with dep = d; start = d - off } else i
                     else i
@@ -732,7 +729,7 @@ let run1 (pg : L.program) k ~roots =
     | _ -> next s
   (* the oldest untaken result's overrun: the deposit after it (a
      repeating read's next on its grid, else the next read item's) *)
-  and overrun_at (x : port) i rest = if i.rep && i.fin >= inf then i.dep + (i.n * (pt x).p_top) else match rest with j :: _ -> j.dep | [] -> inf
+  and overrun_at (_ : port) i rest = if i.rep && i.fin >= inf then i.dep + (i.n * i.ip) else match rest with j :: _ -> j.dep | [] -> inf
   (* An Abort of a read dropping its untaken result: a deposit before the
      target's STOP lands (an overrun the reference, aborting at now, does
      not have) is dropped by the STOP with the result, and its flag over
@@ -809,7 +806,7 @@ let run1 (pg : L.program) k ~roots =
         List.concat_map
           (fun i ->
             if i.rep && i.fin >= inf && i.dep < inf then
-              let np = match x_of i with Some x -> i.n * (pt x).p_top | None -> 1 in
+              let np = match x_of i with Some _ -> i.n * i.ip | None -> 1 in
               if np <= 0 then [] else
               let rec go o acc = if o > v + sp then acc else if List.length acc > settle_max then raise (Miss (Printf.sprintf "pc %d: a deadline open by %d cycles across a repeating word's deposits" s.pc sp)) else go (o + np) (o :: acc) in
               go i.dep []
@@ -842,21 +839,39 @@ let run1 (pg : L.program) k ~roots =
   and put1 ~arb ~drv s p m w =
     let x = get_port s p in
     let ti = pt x in
-    let dur, n, read, rep, last, dsp =
+    (* an alt Word's bit time (L.pinfo.p2) *)
+    let alt_of = function L.Mword { alt = true; _ } -> ti.p2 | _ -> None in
+    let ip, is = match alt_of m with Some (p2, s2, _) -> (p2, s2) | None -> (ti.p_top, ti.sample) in
+    let dur, n, read, rep, last, dsp, alt =
       match m with
-      | L.Mword { n; nhi; read; rep; last } ->
+      | L.Mword { n; nhi; read; rep; last; alt } ->
           if rep && nhi > n then raise (Miss (Printf.sprintf "pc %d: a repeating word of a run-time length on port %d" s.pc p));
-          ((if rep then inf else n * ti.p_top), n, read, rep, last, (nhi - n) * ti.p_top)
-      | L.Mseg 0 -> (1, 0, false, false, true, 0)
-      | L.Mseg c -> (c, 0, false, false, false, 0)
-      | L.Msegr (lo, hi) -> (lo, 0, false, false, false, hi - lo)
-      | _ -> (ti.p_top, 1, false, false, false, 0)
+          ((if rep then inf else n * ip), n, read, rep, last, (nhi - n) * ip, alt)
+      | L.Mseg 0 -> (1, 0, false, false, true, 0, false)
+      | L.Mseg c -> (c, 0, false, false, false, 0, false)
+      | L.Msegr (lo, hi) -> (lo, 0, false, false, false, hi - lo, false)
+      | _ -> (ti.p_top, 1, false, false, false, 0, false)
     in
     if dsp > 0 && spread_of s p then raise (Miss (Printf.sprintf "pc %d: a run-time length on port %d while another port's is open" s.pc p));
     (* the semantics: the item before, if it has not ended at lnow, is
        continued (an open end: taken as live, at its earliest end) *)
     let live = List.filter (fun i -> i.fin + i.sp > s.lnow) x.items in
     let prev = match List.rev live with i :: _ -> Some i | [] -> None in
+    (* the second rate pair (core.ml, Port_spec.pair): a Word whose pair
+       may differ from the live Word before it switches at that word's
+       last read, which loads the new pair's b: it must be queued by then
+       (accepted [accept] + 1 before the read), and that word ends the
+       least b after it (L.pinfo.p2's: the lower bound) *)
+    let prev, x =
+      match (prev, ti.p2) with
+      | Some i, Some (_, _, bmin) when i.n > 0 && i.alt <> alt && (not i.rep) && i.fin < inf ->
+          let rd = i.start + ((i.n - 1) * i.ip) + i.is in
+          if w + accept + 1 > rd then
+            raise (Miss (Printf.sprintf "pc %d: port %d's item of the other rate pair is %d cycles late for the last read before it (the switch)" s.pc p (w + accept + 1 - rd)));
+          let i' = { i with fin = min i.fin (rd + bmin) } in
+          (Some i', { x with items = List.map (fun j -> if j == i then i' else j) x.items })
+      | _ -> (prev, x)
+    in
     let start, sps =
       match prev with
       | Some i when i.rep && i.read && i.fin >= inf && ti.ut ->
@@ -889,8 +904,8 @@ let run1 (pg : L.program) k ~roots =
               (st, List.fold_left (fun a i -> max a (i.fin + i.sp - st)) 0 x.items))
     in
     let items = List.map (fun i -> if i.rep && i.fin >= inf then { i with fin = start; sp = sps } else i) x.items in
-    let dep = if read then start + ((n - 1) * ti.p_top) + ti.sample else inf in
-    let it = { start; fin = (if dur >= inf then inf else start + dur); n; read; drv; rep; last; arb; dep; sps; sp = sps + dsp } in
+    let dep = if read then start + ((n - 1) * ip) + is else inf in
+    let it = { start; fin = (if dur >= inf then inf else start + dur); n; read; drv; rep; last; arb; alt; ip; is; dep; sps; sp = sps + dsp } in
     let s = { s with at = List.remove_assoc p s.at } in
     set_port s p { x with items = items @ [ it ] }
   and get s p = if (pt (get_port s p)).free then [ { s with lnow = max s.lnow s.t } ] else get_t s p
@@ -902,7 +917,7 @@ let run1 (pg : L.program) k ~roots =
         List.map
           (fun s ->
             let x = get_port s p in
-            let ti = pt x in
+            let _ = pt x in
             let i, rest = match reads s with i :: rest -> (i, rest) | [] -> assert false in
             let dep = i.dep in
             let t_in = s.t and lnow0 = s.lnow in
@@ -922,7 +937,7 @@ let run1 (pg : L.program) k ~roots =
             (* d2 <= the reference's Get (lnow): it overruns too *)
             if d2 < inf && d2 > s.lnow && s.t + pipe > d2 + 1 then raise (Miss (Printf.sprintf "pc %d: port %d overruns by %d cycles" s.pc p (s.t + pipe - d2 - 1)));
             let items =
-              List.map (fun j -> if j == i then { j with dep = (if j.rep && j.fin >= inf then dep + (j.n * ti.p_top) else inf) } else j) x.items
+              List.map (fun j -> if j == i then { j with dep = (if j.rep && j.fin >= inf then dep + (j.n * j.ip) else inf) } else j) x.items
             in
             set_port s p { x with items })
           (List.map snd (settle s0 i0.dep i0.sp))

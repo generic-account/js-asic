@@ -484,6 +484,32 @@ let te = 25000 in
   in
   (g, tick)
 
+(* ---------------- CAN FD transceiver (r5 W3d: TDC) ----------------
+
+   A transceiver and a receiver on the other side of one chip's CAN pins
+   (dsl/interp/test can_fd_tdc): rx is tx [d] cycles late (the loop
+   delay), wired-AND with the receiver's drive, which ACKs each frame in
+   its ACK slot: [len] cycles from SOF to the CRC delimiter's end (its ACK
+   slot then, one nominal bit); [corrupt (off, w)]: rx low from SOF + off
+   for w cycles, in the first frame; [frames]: the SOFs it saw *)
+let can_fd_xcvr ~d ~len ?corrupt (w : world) =
+  let rx = w.pin "rx" in
+  let ring = Array.make d true and k = ref 0 in
+  let high = ref 0 and sof = ref None and frames = ref 0 in
+  let tick () =
+    let t = w.time () in
+    let tx_late = ring.(!k) in
+    ring.(!k) <- w.lvl "tx";
+    k := (!k + 1) mod d;
+    (* a SOF: a fall of the delayed tx after 1000 cycles high *)
+    if (not tx_late) && !high >= 1000 then begin sof := Some t; incr frames end;
+    high := if tx_late then !high + 1 else 0;
+    let ack = match !sof with Some s -> t >= s + len && t < s + len + 120 | None -> false in
+    let bad = match (!sof, corrupt) with Some s, Some (off, wd) when !frames = 1 -> t >= s + off && t < s + off + wd | _ -> false in
+    rx := if tx_late && (not ack) && not bad then None else Some false
+  in
+  (frames, tick)
+
 (* ---- the kept scenarios' models (e2e/scenarios, Play) ----
    Per test, the models its chips' closed nets have, in the order the
    test made them (a model's tick only: the e2e copies do not report) *)
@@ -506,4 +532,7 @@ let scenarios : (string * (world -> unit -> unit) list) list =
         (fun w -> let k, t = sd_card sd_block w in k.present <- false; t) ] );
     ("probe_and_can", [ tick (swd_target [ Wait; Ok_read 0x2BA01477; Ok_write; Bad_parity 0x12345678 ]) ]);
     ("dali", [ tick (dali_gear ~answers:[ 0xA5 ] ~collide:None) ]);
-    ("dali_collision", [ tick (dali_gear ~answers:[ 0x3C ] ~collide:(Some 871002)) ]) ]
+    ("dali_collision", [ tick (dali_gear ~answers:[ 0x3C ] ~collide:(Some 871002)) ]);
+    (* r5 W3d: the 10-cycle loop; SOF to the CRC delimiter 2760 cycles (BE EF at 4M), the corrupted bit at SOF + 2119 *)
+    ("can_fd_tdc", [ tick (can_fd_xcvr ~d:10 ~len:2760) ]);
+    ("can_fd_tdc_error", [ tick (can_fd_xcvr ~d:10 ~len:2760 ~corrupt:(2119, 15)) ]) ]

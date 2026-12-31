@@ -396,7 +396,7 @@ let lanes_on (pt : port) = match pt.coder with Some c -> c.lanes <> [] | None ->
    read_from pin, 2 the until entry, 3 a following segment's entry); the
    timer's phases as the coder gives them: [`Rate (a, b)] expressions (the
    caller evaluates them), or constant cycles. *)
-type cregs = { mode : int; xr : int; xc : int; xu : int; xcd : int; phases : [ `Rate of Core.expr * Core.expr | `K of int * int ] }
+type cregs = { mode : int; xr : int; xc : int; xu : int; xcd : int; phases : [ `Rate of Core.expr * Core.expr | `K of int * int ]; alt : (Core.expr * Core.expr) option (* x10 a2, x11 b2 *) }
 
 let coder_regs ~where (c : Core.coder) =
   (if c.lanes <> [] then
@@ -416,7 +416,7 @@ let coder_regs ~where (c : Core.coder) =
   let want e = match !edges with None -> edges := Some e | Some e' when e' = e -> () | Some _ -> unsupported "%s: two edge selections" where in
   let timing_mode, phases, xc =
     match c.timing with
-    | Rate { a; b } -> (0, `Rate (a, b), 0)
+    | Rate { a; b; alt } -> ((match alt with Some { on_one = true; _ } -> 1 lsl Tport.m_altr | _ -> 0), `Rate (a, b), 0)
     | Clock_in { sample; hold; _ } ->
         if sample = Both then unsupported "%s: Clock_in on both edges" where;
         want sample;
@@ -431,16 +431,37 @@ let coder_regs ~where (c : Core.coder) =
   let rsy = match c.resync with Some e -> want e; 1 lsl Tport.m_rsy | None -> 0 in
   let hs = if c.hunt then 1 lsl Tport.m_hs else 0 in
   let ln = if c.lanes <> [] then 1 lsl Tport.m_lanes else 0 in
+  (* an idle that follows (core.ml): net 3, the entry's L; driven *)
+  let ifol =
+    match c.follow with
+    | None -> 0
+    | Some f ->
+        if not (Core.net_ok f) then unsupported "%s: an idle that follows cond %d, not Plain (Core.net_ok)" where f.k;
+        if c.idle = Released then unsupported "%s: an idle that follows with idle Released (it drives: Low or High)" where;
+        if c.lanes <> [] then unsupported "%s: an idle that follows with lanes" where;
+        1 lsl Tport.m_ifol
+  in
   let eb = match !edges with Some e -> edge_bits e | None -> 0 in
   (* edges with read_from: from the read pin (net 1, nsel), as core_lower
      configures it: the port's own pin may be an output the chip does not
      sense *)
   let nsel = match (c.read_from, c.timing) with Some _, (Rate _ | Clock_out _) when es lor rsy <> 0 -> (1 lsl Tport.m_nsel) lor (1 lsl Tport.m_csel) | _ -> 0 in
-  let mode = level_bits lor od lor timing_mode lor es lor rsy lor hs lor ln lor eb lor nsel in
+  let mode = level_bits lor od lor timing_mode lor es lor rsy lor hs lor ln lor eb lor nsel lor ifol in
   let xcd = if is_nrz c.code then 0 else Linecoder.port_word c.code in
   let xr = match c.read_from with Some _ -> 1 lor (1 lsl 1) | None -> 0 in
   let xu = match c.until with Some _ -> 1 lor (2 lsl 1) | None -> 0 in
-  { mode; xr; xc; xu; xcd; phases }
+  let alt = match c.timing with Rate { alt = Some { a2; b2; _ }; _ } -> Some (a2, b2) | _ -> None in
+  if alt <> None && c.lanes <> [] then unsupported "%s: a second rate pair with lanes" where;
+  { mode; xr; xc; xu; xcd; phases; alt }
+
+(* the entry a port's net 3 is (a Seg Follow's, an idle's: one a port) *)
+let set_follow cx pt (f : Core.cond option) =
+  match f with
+  | None -> ()
+  | Some c ->
+      let e = find_entry cx c in
+      (match pt.follow with Some e' when e' != e -> unsupported "%s %s: two follow entries (tport has one net 3)" cx.name pt.pin.p_name | _ -> ());
+      pt.follow <- Some e
 
 (* the interpreter's port under a coder (core.ml's: a 16-bit timer, no
    tick; the coder's state bits and rows), and the pin's level and drive
@@ -458,6 +479,7 @@ let configure cx pt (c : Core.coder) ~ev =
   let ev x = I.to_int (ev x) in
   let r = coder_regs ~where:(cx.name ^ " " ^ pt.pin.p_name) c in
   let a, b = match r.phases with `Rate (a, b) -> (ev a, ev b) | `K (a, b) -> (a, b) in
+  let a2, b2 = match r.alt with Some (a2, b2) -> (ev a2, ev b2) | None -> (0, 1) in
   let pp = port_params c in
   let lvl, drv = idle_pin c in
   let bank =
@@ -469,9 +491,11 @@ let configure cx pt (c : Core.coder) ~ev =
   pt.bank <- bank;
   (match c.until with Some u when not (Core.net_ok u) -> unsupported "%s: until on cond %d, not Plain (Core.net_ok: a net is the entry's LUT output)" cx.name u.k | _ -> ());
   pt.coder <- Some c;
+  set_follow cx pt c.follow;
   (* a line's bit; not a segment pin's 1-cycle coder (Lib_clocked.seg_pin: rate 1 1) *)
   (match c.timing with Rate _ | Clock_out _ when a + b > 2 -> pt.bit <- max pt.bit (a + b) | _ -> ());
   set_st pt @@ { st with mode = bi 16 r.mode; xr = bi 3 r.xr; xc = bi 4 r.xc; xu = bi 3 r.xu; xcd = bi 11 r.xcd; a = (if a = 0 then I.zero 16 else w16 a); b = w16 b;
+             a2 = (if a2 = 0 then I.zero 16 else w16 a2); b2 = w16 b2;
              cs = I.uresize st.cs pp.sb;
              (* the pin takes the coder's idle level and drive at once (the
                 port is idle: Config blocks while busy). tport's mode write
@@ -495,11 +519,17 @@ module Cmd (C : Hardcaml.Comb.S) = struct
 
   let item ~where ~(coder : Core.coder option) ~lanes (item : Core.item) ~(v : C.t) ~n ~(len : C.t) ~follow =
     match item with
-    | Word { drive; read; check; rep; last; raw; _ } ->
+    | Word { drive; read; check; rep; last; raw; alt; _ } ->
         if n < 1 || n > 16 then unsupported "%s: a word of %d bits" where n;
+        (match coder with
+        | Some { timing = Rate { alt = Some _; _ }; _ } -> ()
+        | _ -> if alt then unsupported "%s: an alt word on a coder without a second rate pair" where);
+        (* a shadow word (core.ml): not repeating, not on a hunt (tport's legal use) *)
+        if check = `Mon && (not drive) && (rep || match coder with Some c -> c.hunt | None -> false) then
+          unsupported "%s: a shadow word (drive false, check Mon) with rep or on a hunting coder" where;
         let flags =
           fl Tport.f_tx drive lor fl Tport.f_keep read lor fl Tport.f_last last lor fl Tport.f_rep rep lor fl Tport.f_mon (check = `Mon)
-          lor fl Tport.f_arb (check = `Arb) lor fl Tport.f_raw raw
+          lor fl Tport.f_arb (check = `Arb) lor fl Tport.f_raw raw lor fl Tport.f_alt alt
         in
         if lanes then (
           (* 4 bits a cell, the value's top nibble first *)
@@ -667,6 +697,37 @@ type t = {
 
 let reg_get inst (r : Core.reg) = I.to_int (T.reg inst.th r)
 
+(* ---- placement (the one definition: Core_interp, Core_barrel) ----
+   A core pin's chip pin is the old instance's pin of its name. A core pin
+   [p ^ "_from"] the instance does not place is the source of the
+   program's copy (not inverted) onto p's chip pin: the old chip copy, as
+   the core process's own (its idle follows that pin: Core.coder
+   [follow], C1). [placement] gives the old pin (None for a copy's
+   source) and the chip pin. *)
+let copy_from = "_from"
+
+let placement ~(copies : Ir.copy list) (ii : Ir.instance) name =
+  let at n = List.find_opt (fun ((q : Ir.pin), _) -> q.pin_name = n) ii.pins in
+  match at name with
+  | Some (q, ph) -> Some (Some q, ph)
+  | None -> (
+      let n = String.length name and k = String.length copy_from in
+      if n <= k || String.sub name (n - k) k <> copy_from then None
+      else
+        match at (String.sub name 0 (n - k)) with
+        | Some (_, ph) -> List.find_map (fun (c : Ir.copy) -> if c.pin = ph && not c.inverted then Some (None, c.from) else None) copies
+        | None -> None)
+
+(* the copies a core version runs: those whose target some instance's
+   core process reads the source of as [p ^ "_from"] *)
+let copy_run ~(lookup : Ir.instance -> Core.process option) (prog : Ir.program) (c : Ir.copy) =
+  List.exists
+    (fun (ii : Ir.instance) ->
+      match lookup ii with
+      | None -> false
+      | Some pr -> List.exists (fun ((p : Core.pin), _) -> match placement ~copies:[ c ] ii p.p_name with Some (None, _) -> true | _ -> false) pr.pins)
+    prog.instances
+
 (* ---- create ---- *)
 
 (* [insts]: each instance's name, process, its pins' chip pins (index, by
@@ -706,7 +767,9 @@ let create_placed (insts : (string * Core.process * (string -> int option) * (st
             | None -> ()
             | Some pt ->
                 let lb = match c.idle with Low -> 1 lsl Tport.m_idle_drv | High -> (1 lsl Tport.m_idle_drv) lor (1 lsl Tport.m_idle_lvl) | Released -> 0 in
-                let mode = lb lor if c.od then 1 lsl Tport.m_od else 0 in
+                let mode = lb lor (if c.od then 1 lsl Tport.m_od else 0) lor if c.follow <> None then 1 lsl Tport.m_ifol else 0 in
+                (* an idle that follows: its entry is net 3 from load *)
+                (match c.follow with Some f -> pt.follow <- List.find_opt (fun e -> e.cond.k = f.k) entries | None -> ());
                 set_st pt @@ { pt.st with mode = bi 16 mode; glvl = b1 (c.idle = High); glane = I.repeat (b1 (c.idle = High)) 3; gdrv = b1 (c.idle <> Released) };
                 (* a clock out's register is load time too (the image's boot
                    sets x1): its clock pin rests at cpol from load *)
@@ -743,7 +806,8 @@ let create ?jitter ?(take_lag = fun (_ : Ir.instance) -> None) ~(lookup : Ir.ins
        (fun (ii : Ir.instance) ->
          let pr = match lookup ii with Some p -> p | None -> unsupported "process %s has no core version" ii.process.p_name in
          List.iter (fun ((ip : Ir.pin), _) -> match ip.kind with Lanes _ -> unsupported "%s: lanes pin %s (core lanes are pins of their own)" ii.i_name ip.pin_name | _ -> ()) ii.pins;
-         let at n = List.find_map (fun ((ip : Ir.pin), ph) -> if ip.pin_name = n then Some (index ph) else None) ii.pins in
+         (* the old placement, a copy's source too (placement) *)
+         let at n = Option.map (fun (_, ph) -> index ph) (placement ~copies:prog.copies ii n) in
          (* the host's element width of a channel: the old process's (Core.Host) *)
          let widths = Jscompile.Barrel_image.chans_of ii.process in
          let elt_words n = Hashtbl.fold (fun _ (c : Ir.channel) acc -> if c.chan_name = n then Core.Host.words c.chan_width else acc) widths 1 in
@@ -1069,6 +1133,7 @@ let conflict t x = t.io.conflicts.(index x)
 let clear_conflict t x = t.io.conflicts.(index x) <- false
 
 (* every process of the program has a core version *)
-(* a program's Ir copies are Seg Follow in the core (W3): a program with
-   any has no core version (the old reference runs it) *)
-let covers ~(lookup : Ir.instance -> Core.process option) (prog : Ir.program) = prog.copies = [] && List.for_all (fun (i : Ir.instance) -> lookup i <> None) prog.instances
+(* a program's Ir copies: each one a core process runs (copy_run), else
+   the program has no core version (the old reference runs it) *)
+let covers ~(lookup : Ir.instance -> Core.process option) (prog : Ir.program) =
+  List.for_all (copy_run ~lookup prog) prog.copies && List.for_all (fun (i : Ir.instance) -> lookup i <> None) prog.instances

@@ -14,7 +14,7 @@ let rxl ?msb ?start_on ?resync ?hunt bit = line ?msb ?start_on ?resync ?hunt ~id
 let tx p ?(last = false) v n = Put (p, tx_word ~last v n, None)
 let rx p ?(last = true) n = Put (p, rx_word ~last n, None)
 let seg p l n = Put (p, Seg { level = l; len = K n }, None)
-let hunting ?(last = false) p v n = Put (p, Word { v = K v; n = K n; drive = false; read = true; check = `No; rep = false; last; raw = false }, None)
+let hunting ?(last = false) p v n = Put (p, Word { v = K v; n = K n; drive = false; read = true; check = `No; rep = false; last; raw = false; alt = false }, None)
 
 (* reads: each word put one ahead of its Get (the port's queue holds 2),
    so a word is queued while the one before is still in its last bit and
@@ -269,7 +269,7 @@ let nrzi_stuffer () =
   let o = pin "o" in
   proc "nrzi_stuffer" [ (o, `Out) ] (fun () ->
       let r8 = var "r8" 8 and w = var "w" 16 and n = var "n" 5 and run = var "run" 3 and lb = var "lb" 1 and bt = var "bt" 1 in
-      [ tr "nrzi_stuffed" [ b "go" ([ Config (o, nrzi20 ()) ] @ stuff ~after:4 ~w ~n ~run ~lb ~bt (R r8) 8 @ [ Put (o, Word { v = R w; n = R n; drive = true; read = false; check = `No; rep = false; last = true; raw = false }, None); End None ]) ] ])
+      [ tr "nrzi_stuffed" [ b "go" ([ Config (o, nrzi20 ()) ] @ stuff ~after:4 ~w ~n ~run ~lb ~bt (R r8) 8 @ [ Put (o, Word { v = R w; n = R n; drive = true; read = false; check = `No; rep = false; last = true; raw = false; alt = false }, None); End None ]) ] ])
 
 (* F1: a skip (a bit at the idle level) then d4, Manchester, MSB first *)
 let manch_skipper () =

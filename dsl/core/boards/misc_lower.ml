@@ -7,7 +7,7 @@ open Core
 open Lib
 open Lib_misc
 
-let wd ?(read = false) ?(last = false) v n = Word { v; n = K n; drive = true; read; check = `No; rep = false; last; raw = false }
+let wd ?(read = false) ?(last = false) v n = Word { v; n = K n; drive = true; read; check = `No; rep = false; last; raw = false; alt = false }
 let seg ?at p l n = Put (p, Seg { level = l; len = n }, at)
 
 (* ~elapsed as the core has it: from a wait's start (a Stamp: a window, the

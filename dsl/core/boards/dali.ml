@@ -54,7 +54,7 @@ let start_cells = 0b01
 (* a bit in sub-cells, MSB (the first) first: 1 = 8 low then 8 high *)
 let bit_subs = [| 0xFF00; 0x00FF |]
 let byte_of w = List.fold_left (fun a j -> Op (Or, a, Op (Shl, Ext (w, 2 * j, 1), K j))) (Ext (w, 0, 1)) [ 1; 2; 3; 4; 5; 6; 7 ]
-let read_cells ?(last = false) n = Word { v = K 0; n = K n; drive = false; read = true; check = `No; rep = false; last; raw = false }
+let read_cells ?(last = false) n = Word { v = K 0; n = K n; drive = false; read = true; check = `No; rep = false; last; raw = false; alt = false }
 
 (* no edge for [t] cycles (now included) *)
 let quiet p t = entry (Spin p) ~mode:(Held (t - 1)) (fun a a' _ _ -> a = a')
@@ -75,7 +75,7 @@ let controller () =
       let low10 = held_level rx ~level:false (ms 10) in
       let txc = coder ~msb:true ~idle:High ~read_from:rx (rate (K sub_a) (K sub_b)) in
       let rxc = cell_coder ~idle:Released () in
-      let mon ?(last = true) v n = Word { v; n = K n; drive = true; read = true; check = `Mon; rep = false; last; raw = false } in
+      let mon ?(last = true) v n = Word { v; n = K n; drive = true; read = true; check = `Mon; rep = false; last; raw = false; alt = false } in
       let bt = table "bit_subs" bit_subs in
       let s = var "s" 16 and n = var "n" 5 and ph = var "ph" 1 in
       let bit_word ~last = Put (tx, mon ~last (Idx (bt, Ext (R s, 15, 1))) 16, None) in
@@ -174,7 +174,7 @@ let monitor () =
               { name = "frame";
                 body =
                   [ Set (size, K 0); Abort (`Cond falls_rx); Wait ([ (Fired falls_rx, None) ], None); Put (rx, cells 2, None);
-                    Put (rx, Word { v = K 0; n = K 16; drive = false; read = true; check = `No; rep = true; last = false; raw = false }, None);
+                    Put (rx, Word { v = K 0; n = K 16; drive = false; read = true; check = `No; rep = true; last = false; raw = false; alt = false }, None);
                     Get (rx, w, 2); Abort (`Cond gap) ] };
               { name = "byte";
                 body =

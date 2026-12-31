@@ -66,6 +66,7 @@ let classes : (string * (Signal.t -> Signal.t)) list =
     ; "PUSH", is B.op_push
     ; "POP", is B.op_pop
     ; "OUT", (fun w -> is B.op_out w &: ~:(at w))
+    ; "OUTA", (fun w -> is B.op_outa w)
     ; "AT", (fun w -> is B.op_out w &: at w)
     ; "DRV", is B.op_drv
     ; "IN", (fun w -> is B.op_in w &: ~:(cond w))

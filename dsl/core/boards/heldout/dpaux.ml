@@ -35,7 +35,7 @@ let dp_source () =
       let fall = falls aux and quiet = stable_for (is_high aux) 180 in
       let tx = coder ~idle:Released ~msb:true ~code:Linecoder.manchester (rate (K (ui / 2)) (K (ui - (ui / 2)))) in
       let rx = coder ~idle:Released ~msb:true ~resync:Both ~until:quiet ~code:Linecoder.manchester (rate (K (ui / 2)) (K (ui - (ui / 2)))) in
-      let raw4 ?(last = false) v = Word { v = K v; n = K 4; drive = true; read = false; check = `No; rep = false; last; raw = true } in
+      let raw4 ?(last = false) v = Word { v = K v; n = K 4; drive = true; read = false; check = `No; rep = false; last; raw = true; alt = false } in
       let byte v = Put (aux, tx_word v 8, None) in
       [ { tr_name = "transact";
           blocks =
@@ -55,7 +55,7 @@ let dp_source () =
               { name = "got";
                 body =
                   [ (* t1 is a rise, t2 its fall: Edges takes both, in order; data from t2 + 2 UI (h) *)
-                    Abort (`Port aux); Config (aux, rx); Set (t2, R t2 +: R h); Put (aux, Word { v = K 0; n = K 8; drive = false; read = true; check = `No; rep = true; last = false; raw = false }, Some t2) ] };
+                    Abort (`Port aux); Config (aux, rx); Set (t2, R t2 +: R h); Put (aux, Word { v = K 0; n = K 8; drive = false; read = true; check = `No; rep = true; last = false; raw = false; alt = false }, Some t2) ] };
               { name = "rx"; body = [ Wait ([ (Result aux, Some "take"); (Level quiet, Some "fin") ], None) ] };
               { name = "take"; body = [ Get (aux, w, 16); If (Ext (R w, 8, 1), [ Push (reply, Ext (R w, 0, 8)); Set (rcount, R rcount +: K 1) ], []); Goto "rx" ] };
               { name = "fin"; body = [ Abort (`Port aux); End None ] };

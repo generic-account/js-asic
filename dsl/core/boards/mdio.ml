@@ -25,7 +25,7 @@ let controller () =
       let value = result "value" 16 in
       let count = var "count" 8 and w = var "w" 16 and t = var "t" 16 and hi = var "hi" 8 in
       let line = Lib_clocked.line ~data_idle:Released ~stretch:None ~sample:Rise ~t_low:(K 12) ~t_high:(K 12) mdc in
-      let released_rx n = Word { v = K 0; n = K n; drive = false; read = true; check = `No; rep = false; last = true; raw = false } in
+      let released_rx n = Word { v = K 0; n = K n; drive = false; read = true; check = `No; rep = false; last = true; raw = false; alt = false } in
       (* PRE (22.2.4.5.2), ST, OP, PHYAD, REGAD; a write's TA (10) too *)
       let pre = [ If (R no_preamble ==: K 0, [ Put (mdio, tx_word (K 0xFFFF) 16, None); Put (mdio, tx_word (K 0xFFFF) 16, None) ], []) ] in
       let header ?(pre = pre) op ta = pre @ send ~msb:true mdio ([ C (0b01, 2); C (op, 2); F (phy, 5); F (register, 5) ] @ ta) in

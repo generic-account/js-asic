@@ -167,7 +167,7 @@ module Make (C : Comb.S) = struct
     let cond = select port 4 3 ==:. 3 in
     let real = port <:. nports in
     let cond_ok = any [ B.op_pcfg; B.op_pcfgi; B.op_pstat; B.op_pabort; B.op_in ] in
-    let port_op = any [ B.op_out; B.op_in; B.op_pcfg; B.op_pcfgi; B.op_pstat; B.op_pabort; B.op_drv; B.op_inc; B.op_rdp ] in
+    let port_op = any [ B.op_out; B.op_outa; B.op_in; B.op_pcfg; B.op_pcfgi; B.op_pstat; B.op_pabort; B.op_drv; B.op_inc; B.op_rdp ] in
     let crc_ok = ~:(is B.op_crc &: bit w B.F.c_wide &: bit w (snd B.F.rd)) in
     (~:port_op |: real |: (cond &: cond_ok)) &: crc_ok
   ;;
@@ -296,14 +296,14 @@ module Make (C : Comb.S) = struct
       and rxv = pbit e.rxv in
       let item c x = block ~:txr { x with item = vdd; p_cmd = c } in
       let pfl = pword e.pflags in
-      [ ( is B.op_out &: ~:(abit B.F.a_at)
+      [ ( (is B.op_out &: ~:(abit B.F.a_at)) |: is B.op_outa
         , let n = count ~nr:(abit B.F.a_nr) in
           let msb = abit B.F.a_msb in
           let v = reg rd in
           item vdd
             { base with
               p_op = of_int ~width:2 Tport.op_item
-            ; p_f = uresize (pf @: sel_bottom (n -:. 1) 4) fw |: mux2 (abit B.F.a_raw) (fbit Tport.f_raw) (zero fw)
+            ; p_f = uresize (pf @: sel_bottom (n -:. 1) 4) fw |: mux2 (abit B.F.a_raw) (fbit Tport.f_raw) (zero fw) |: mux2 (is B.op_outa) (fbit Tport.f_alt) (zero fw)
             ; p_wd = D.out_word ~msb ~n v
               (* the word is used only by a tx, keep or seg item (Bisa.effects) *)
             ; p_wd_care = bit pf 0 |: bit pf 1 |: bit pf 4
@@ -349,7 +349,7 @@ module Make (C : Comb.S) = struct
               p_cmd = vdd
             ; p_op = of_int ~width:2 Tport.op_cfg
             ; p_f = uresize (sub @: reg3) fw
-            ; p_fmask = mux2 (reg3 ==:. 3) (ones fw) (uresize (ones 2) fw) |: (ones 4 @: zero 9)
+            ; p_fmask = mux2 (reg3 ==:. 3) (ones fw) (uresize (ones 2) fw) |: (ones (fw - 9) @: zero 9)
             ; p_wd = mux2 i imm (reg rd)
             ; p_wd_care = vdd
             } )

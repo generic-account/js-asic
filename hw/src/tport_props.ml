@@ -203,8 +203,11 @@ let create (i : _ I.t) =
   let is_now t = t ==:. 0 in
   let plain = ~:ck &: ~:rsy in
   let phase c = K.phase ~w ~tick:p.feat.tick ~tsel:ev.tsel c in
-  let pa = phase g.a
-  and pb = phase g.b in
+  (* the head's pair (alt); the b a read loaded: its pair at that read *)
+  let gbs = wire 1 in
+  gbs <== reg spec (mux2 ev.perd ev.b_sel gbs);
+  let pa = phase (K.a_cur g)
+  and pb = phase (mux2 gbs g.b2 g.b) in
   let a_ech = age ev.word_ev
   and a_erd = age ev.perd
   and a_pop = age ev.pop0 in
@@ -257,8 +260,8 @@ let create (i : _ I.t) =
       (plain &: waiting &: ~:gwait1 &: ~:gpk &: (gra |: ~:gact))
       ==> is_now (mux2 gra (K.hunt_from ~last_read:(rel a_erd)) (K.start_idle ~write:(rel a_w0)))
     ; (* helpers *)
-      (plain &: g_rd) ==> (eq a_ech (uresize g.gcnt aw) &: eq g.gtgt g.a)
-    ; gdv ==> (plain &: g_ch &: ~:(g.gseg) &: eq a_erd (uresize g.gcnt aw) &: eq g.gtgt g.b)
+      (plain &: g_rd) ==> (eq a_ech (uresize g.gcnt aw) &: eq g.gtgt (K.a_cur g))
+    ; gdv ==> (plain &: g_ch &: ~:(g.gseg) &: eq a_erd (uresize g.gcnt aw) &: eq g.gtgt (mux2 gbs g.b2 g.b))
     ; (plain &: g_ch &: ~:(g.gseg)) ==> gdv
     ; ev.head_in_buf ==> (a_w0 ==:. 1)
     ; (g.q0v &: ~:(g.q0s) &: ~:(ev.head_in_buf)) ==> (a_w0 >=:. 2)
@@ -276,6 +279,8 @@ let create (i : _ I.t) =
   (* ---------------- the checks: the RTL is the spec ---------------- *)
   let lb = K.lb pp in
   let shifts = [ 0; p.feat.tick / 2; p.feat.tick; p.feat.tick ] in
+  (* a TX word or a shadow word (the coder runs it as sent: Port_spec's txs) *)
+  let txs0 = g.q0tx |: K.shadow ~mon:g.q0mon ~tx:g.q0tx ~seg:g.q0seg ~arb:g.q0arb in
   let checks =
     [ (* 1. events exactly when the spec makes them *)
       eq m.ech ev.pech
@@ -326,10 +331,10 @@ let create (i : _ I.t) =
          head (its n reloads from it) *)
       g.q1v ==> eq g.gn g.q1n
     ; (g.q0v &: ~:(g.q1v) &: g.q0tx &: g.q0rep &: ~:(g.q0seg)) ==> eq g.gn g.q0n
-    ; (* a TX word that does not repeat: its unsent bits are in the reads'
-         register below the reads (its data shifted by the reads done;
-         with the coder, until all are taken) *)
-      (g.q0v &: g.q0tx &: ~:(g.q0rep) &: ~:(g.gfull))
+    ; (* a TX (or shadow) word that does not repeat: its unsent bits are
+         in the reads' register below the reads (its data shifted by the
+         reads done; with the coder, until all are taken) *)
+      (g.q0v &: txs0 &: ~:(g.q0rep) &: ~:(g.gfull))
       ==> (concat_lsb
              (List.init d ~f:(fun j ->
                 let s = uresize g.gk (lb + 1) +:. j in
@@ -343,7 +348,11 @@ let create (i : _ I.t) =
            &: eq m.k_seg g.q0seg
            &: eq m.k_mon g.q0mon
            &: eq m.k_arb g.q0arb
-           &: eq m.k_raw g.q0raw)
+           &: eq m.k_raw g.q0raw
+           &: eq m.k_as g.q0alt)
+    ; (* the pair select, also between items (the idle ck timer) *)
+      (m.cv |: ~:(g.q0v)) ==> eq m.k_alt g.gsel
+    ; (ck |: co) ==> (~:(g.gsel) &: ~:(m.k_alt))
     ; m.cv ==> eq m.left (g.q0n -: g.gk)
     ; (if Tport.has_until p then m.cv ==> eq m.k_n g.q0n else vdd)
     ; (g.q0v &: g.q0s) ==> (~:(g.q0seg) &: (g.gk <=: g.q0n))
@@ -357,8 +366,8 @@ let create (i : _ I.t) =
          it; a raw word ends at its last cell) *)
       (g.gfull &: g.q0v) ==> (g.q0s &: (g.gk ==: g.q0n))
     ; (* a raw or uncoded TX word ends at the read that takes its last bit *)
-      (g.gfull &: g.q0v &: g.q0tx) ==> (K.con g &: ~:(g.q0raw))
-    ; (g.gfull &: g.q0v &: g.q0tx &: ~:(g.q0raw) &: ~:(g.q0seg) &: K.con g)
+      (g.gfull &: g.q0v &: txs0) ==> (K.con g &: ~:(g.q0raw))
+    ; (g.gfull &: g.q0v &: txs0 &: ~:(g.q0raw) &: ~:(g.q0seg) &: K.con g)
       ==> (let module Cs = Linecoder.Step (Signal) in Cs.tconst ~sb:T.sb (mux g.cs bank))
     ; (* a started word has had its first change: the coder is not fresh *)
       (g.q0v &: g.q0s) ==> ~:(g.cfresh)
@@ -383,7 +392,8 @@ let create (i : _ I.t) =
            &: eq m.b_mon (mux2 g.q1v g.q1mon g.q0mon)
            &: eq m.b_arb (mux2 g.q1v g.q1arb g.q0arb)
            &: eq m.b_raw (mux2 g.q1v g.q1raw g.q0raw)
-           &: eq m.b_n (mux2 g.q1v g.q1n g.q0n))
+           &: eq m.b_n (mux2 g.q1v g.q1n g.q0n)
+           &: eq m.b_alt (mux2 g.q1v g.q1alt g.q0alt))
     ; eq m.b_n g.gn
     ; (~:(m.cv) &: ~:(m.ph ==:. Tport.ph_off)) ==> eq m.k_last g.glast
     ; eq m.ph g.gph
@@ -413,8 +423,10 @@ let create (i : _ I.t) =
     ; (* the hunt's helpers *)
       eq m.hunt g.ghunt
     ; (g.q0v &: ~:(g.q0s) &: hs &: ~:(un &: ~:(g.q0tx) &: ~:(g.q0seg))) ==> eq g.gacc g.q0dat
-    ; (* until: an RX word not started holds the 1 at the top *)
-      (g.q0v &: ~:(g.q0s) &: un &: ~:(g.q0tx) &: ~:(g.q0seg)) ==> (g.gacc ==:. 1 lsl (d - 1))
+    ; (* until: an RX word not started holds the 1 at the top (a shadow
+         word not: Port_spec's acc0, its data as a sent word's) *)
+      (g.q0v &: ~:(g.q0s) &: un &: ~:(g.q0tx) &: ~:(g.q0seg) &: ~:(K.shadow ~mon:g.q0mon ~tx:g.q0tx ~seg:g.q0seg ~arb:g.q0arb))
+      ==> (g.gacc ==:. 1 lsl (d - 1))
     ; g.ghunt
       ==> (eq m.hh g.ghist
            &: (g.gk ==:. 0)
@@ -428,6 +440,18 @@ let create (i : _ I.t) =
            &: ~:(g.q0seg))
     ; eq m.a g.a
     ; eq m.b g.b
+    ; eq m.a2 g.a2
+    ; eq m.b2 g.b2
+    ; (if p.feat.alt then vdd else ~:(g.gsel) &: ~:(g.q0v &: g.q0alt) &: ~:(g.q1v &: g.q1alt))
+    ; (* the legal items kept (for the induction): an alt item in plain
+         timing, a shadow word without hs or rep; an alt item a word; mon
+         and arb not with ck or stamp *)
+      ((g.q0v &: g.q0alt) |: (g.q1v &: g.q1alt)) ==> ~:(ck |: co)
+    ; ((g.q0v &: g.q0alt) ==> ~:(g.q0seg)) &: ((g.q1v &: g.q1alt) ==> ~:(g.q1seg))
+    ; ((g.q0v &: (g.q0mon |: g.q0arb)) |: (g.q1v &: (g.q1mon |: g.q1arb))) ==> ~:(ck |: st)
+    ; (let sh0 = g.q0v &: K.shadow ~mon:g.q0mon ~tx:g.q0tx ~seg:g.q0seg ~arb:g.q0arb
+       and sh1 = g.q1v &: K.shadow ~mon:g.q1mon ~tx:g.q1tx ~seg:g.q1seg ~arb:g.q1arb in
+       (sh0 ==> (~:hs &: ~:(g.q0rep))) &: (sh1 ==> (~:hs &: ~:(g.q1rep))))
     ; eq m.res g.gres
     ; (g_rd |: g_rw) ==> (g.q0v &: g.q0s &: ~:(g.q0seg))
     ; (g_cw &: g.q0v &: g.q0s) ==> ~:(g.q0seg)
@@ -448,7 +472,7 @@ let create (i : _ I.t) =
     ; g.gtgt, "g_tgt"; g.gseg, "g_seg"; m.cnt, "m_cnt"; m.pre, "m_pre"; m.ph, "m_ph"; ev.perd, "g_perd"
     ; ev.pech, "g_pech"; g.q0v, "g_q0v"; g.q0s, "g_q0s"; m.erd, "m_erd"; m.ech, "m_ech"; i.wr, "i_wr"
     ; i.op, "i_op"; m.hunt, "m_hunt"; g.ghunt, "g_hunt"; g.gfull, "g_full"; g.q0rep, "g_q0rep"; g.q0keep, "g_q0keep"
-    ; m.lend, "m_lend"; ev.lend, "g_lend"; g.xu, "g_xu"; g.mode, "g_mode"; g.q0seg, "g_q0seg"; m.sfol, "m_sfol"; m.cx_pl, "m_cxpl"; g.cpl, "g_cpl"; g.cfresh, "g_cfresh"; g.q0raw, "g_q0raw"; m.cx_s, "m_cxs"; g.cs, "g_cs"; m.cx_dn, "m_cxdn"; g.glvl, "g_lvl" ]
+    ; m.lend, "m_lend"; ev.lend, "g_lend"; g.xu, "g_xu"; g.mode, "g_mode"; g.q0seg, "g_q0seg"; m.sfol, "m_sfol"; m.cx_pl, "m_cxpl"; g.cpl, "g_cpl"; g.cfresh, "g_cfresh"; g.q0raw, "g_q0raw"; m.cx_s, "m_cxs"; g.cs, "g_cs"; m.cx_dn, "m_cxdn"; g.glvl, "g_lvl"; g.gsel, "g_sel"; g.q0alt, "g_q0alt"; g.q1alt, "g_q1alt"; g.a, "g_a"; g.a2, "g_a2"; g.b, "g_b"; g.b2, "g_b2"; g.q0mon, "g_q0mon"; g.q0last, "g_q0last" ]
     ~f:(fun (x, n) -> ignore (x -- n : Signal.t));
   (* named, so a counterexample trace shows which check fails *)
   let checks =
@@ -486,10 +510,18 @@ let create (i : _ I.t) =
     &: (cfgx Tport.x_ck ==> (only 16 T.xck_present i.wd &: valid g.mode (bit i.wd Tport.xc_co) con))
     &: (cfgx Tport.x_tick ==> only 16 T.xtick_present i.wd)
     &: (cfgx Tport.x_until ==> only 16 T.xuntil_present i.wd)
+    (* the second pair: only on an alt port, its w bits *)
+    &: ((cfgx Tport.x_a2 |: cfgx Tport.x_b2) ==> (if p.feat.alt then only 16 (fun k -> k < w) i.wd else gnd))
     &: (cfgx Tport.x_coder ==> (only 16 T.xcoder_present i.wd &: valid g.mode co (bit i.wd Linecoder.xc_on)))
     (* item flags the class has *)
     &: (w_item ==> ((if p.feat.drive then vdd else ~:f_tx) &: (if p.feat.mon then vdd else ~:(f_mon |: f_arb)) &: (if p.feat.tick > 0 || p.feat.coder then vdd else ~:(fb Tport.f_raw))))
     &: (w_item ==> ~:st)
+    (* an alt item only on an alt port, a word, in plain timing (the pair
+       is a Rate's: not ck, co; tport section 1) *)
+    &: ((w_item &: fb Tport.f_alt) ==> (if p.feat.alt then ~:(ck |: co) &: ~:f_seg else gnd))
+    (* a shadow word (mon, no tx): only on a shadow port, without arb or
+       rep, not in hs mode *)
+    &: ((w_item &: f_mon &: ~:f_tx &: ~:f_seg) ==> (if p.feat.shadow then ~:f_arb &: ~:f_rep &: ~:hs else gnd))
     (* a repeating TX word: n = d, no keep, no arbitration *)
     &: ((w_item &: f_tx &: f_rep &: ~:f_seg) ==> (~:f_arb &: ~:f_keep &: (f_n ==:. d - 1)))
     (* ck (section 3): no sample edge within the hold, from a change
@@ -503,5 +535,5 @@ end
 
 include Make (struct
     let name = "tport_props"
-    let feat = { Tport.all with hs = true; coder = true; odr = true }
+    let feat = { Tport.all with hs = true; coder = true; odr = true; alt = true; shadow = true; ifol = true }
   end)

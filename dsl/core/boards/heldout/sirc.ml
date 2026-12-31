@@ -36,7 +36,7 @@ let sirc_tx () =
         l top;
         e [ If (R p <: K 5, [ Goto fin ], []); Put (led, tx_word (K carrier) 15, None); Set (p, R p -: K 5); Goto top ];
         l fin;
-        e [ If (R p <>: K 0, [ Put (led, Word { v = K carrier; n = Op (Add, R p <<: 1, R p); drive = true; read = false; check = `No; rep = false; last = false; raw = false }, None) ], []) ]
+        e [ If (R p <>: K 0, [ Put (led, Word { v = K carrier; n = Op (Add, R p <<: 1, R p); drive = true; read = false; check = `No; rep = false; last = false; raw = false; alt = false }, None) ], []) ]
       in
       let space = Put (led, Seg { level = `Low; len = K t_unit }, None) in
       e [ Config (led, coder ~idle:Low (rate (K 250) (K 250))); Set (left, R frames);
