@@ -164,6 +164,21 @@ let stamp_plus_param ?(width = 16) ~require () =
                   [ Config (o, line ()) ] @ (if require then [ If (Op (Ltu, R d, K 64), [ End (Some 1) ], []); If (Op (Geu, R d, K 30000), [ End (Some 1) ], []) ] else [])
                   @ [ Stamp t; Set (t, Op (Add, R t, R d)); Wait ([], Some (At_t t, None)); seg o `High (K 0); End None ] } ] } ])
 
+(* W5g: a run-time bit time's two phases from one param, b >> 1 and
+   b - (b >> 1) (iolink's rate): the second is bounded by b's required
+   range (200..8190: 100..4095), not refused as unbounded (interval
+   arithmetic's 200 - 4095 < 0) *)
+let split_rate () =
+  let o = pin "o" in
+  proc "split_rate" [ (o, `Out) ] (fun () ->
+      let b = param "b" 16 in
+      [ { tr_name = "go";
+          blocks =
+            [ { name = "go";
+                body =
+                  require ~lo:200 ~hi:8190 b 0
+                  @ [ Config (o, coder ~idle:Low (rate (Op (Shr, R b, K 1)) (Op (Sub, R b, Op (Shr, R b, K 1))))); Put (o, tx_word ~last:true (K 5) 4, None); End None ] } ] } ])
+
 (* W5d (10): one port user a pin (Core.Wiring.shared_port): two
    processes reading one chip pin through its port are refused; a reader
    through a condition entry beside a port user is not *)
@@ -280,6 +295,8 @@ let follow () =
   | exception CL.Unsupported m -> Printf.printf "ok   Seg Follow of a held entry refused: %s\n" m
   | _ -> incr fails; print_endline "FAIL Seg Follow of a held entry lowered"
 
+let () = if Sys.getenv_opt "DBGS" <> None then (let pg = lower (split_rate ()) in Printf.printf "%s\n" (snd (CT.slots pg)).why; Array.iteri (fun i o -> Printf.printf "   %3d %s\n" i (Js_asic.Bisa.show o)) pg.ops)
+
 let () =
   expect "at: stamp + 5" (slots (at_from_stamp 5 ())) None;
   expect "at: stamp + 43 (1 slot needs 44)" (slots (at_from_stamp 43 ())) (Some 2);
@@ -329,6 +346,7 @@ let () =
    match CT.verdict (k, r) with
    | `Refused -> Printf.printf "ok   deadline at stamp + an 8-bit param: refused with a witness (%s)\n" r.why
    | _ -> incr fails; Printf.printf "FAIL deadline at stamp + an 8-bit param: not refused with a witness (%s)\n" r.why);
+  expect "rate (b >> 1, b - (b >> 1)), b required 200..8190" (slots (split_rate ())) (Some 1);
   expect "until read alone" (slots (gated false ())) (Some 1);
   expect "an item queued behind an until read (the gated rule): refused" (slots (gated true ())) None;
   Printf.printf "     (%s)\n" (snd (CT.slots (lower (gated true ())))).why;

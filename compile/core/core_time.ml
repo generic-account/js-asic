@@ -412,13 +412,19 @@ let bd_step s (op : B.op) =
      counter would walk its bound a step a turn, and its states never
      repeat. Marked in bd under the key -1 - r *)
   let walk r = List.mem_assoc (-1 - r) s.bd in
+  (* [al] also holds "r is page word o shifted right by n" (W5g): the code
+     -(32 o + n), so x - (x >> n) (a bit time's second phase from the
+     first: iolink's rate (b >> 1, b - (b >> 1))) is bounded by x's
+     bounds, not by interval arithmetic's (lo - hi >> n, below 0) *)
+  let shr_code o n = -((32 * o) + n) in
+  let shr_of c = if c < 0 then Some ((-c) / 32, (-c) mod 32) else None in
   let set l v bd = let bd = List.remove_assoc l (List.remove_assoc (-1 - l) bd) in match v with Some v -> (l, v) :: bd | None -> bd in
   let bd, al =
     match op with
     | B.Ld { rd; off } -> (set rd (get (1000 + off)) s.bd, (rd, 1000 + off) :: List.remove_assoc rd s.al)
     | B.St { rd; off } ->
-        (* the page word's other copies are stale *)
-        let al = List.filter (fun (r, o) -> o <> 1000 + off || r = rd) s.al in
+        (* the page word's other copies are stale, and its shifts *)
+        let al = List.filter (fun (r, o) -> (o <> 1000 + off || r = rd) && match shr_of o with Some (o', _) -> o' <> 1000 + off | None -> true) s.al in
         (set (1000 + off) (if walk rd then None else get rd) s.bd, (rd, 1000 + off) :: List.remove_assoc rd al)
     | B.Alu { f = MOV; rd; ra; _ } when rd <> ra -> (set rd (if walk ra then None else get ra) s.bd, match List.assoc_opt ra s.al with Some o -> (rd, o) :: List.remove_assoc rd s.al | None -> List.remove_assoc rd s.al)
     | B.Alu { f = MOV; _ } -> (s.bd, s.al)
@@ -433,7 +439,16 @@ let bd_step s (op : B.op) =
         let v =
           match (f, get ra, rb) with
           | B.ADD, Some (la, ha), Some (lb, hb) -> if ha + hb <= 0xFFFF then Some (la + lb, ha + hb) else None
-          | B.SUB, Some (la, ha), Some (lb, hb) -> if la - hb >= 0 then Some (la - hb, ha - lb) else None
+          | B.SUB, Some (la, ha), Some (lb, hb) when la - hb >= 0 -> Some (la - hb, ha - lb)
+          | B.SUB, _, _ -> (
+              (* x - (x >> n), both from page word o: monotone in x *)
+              match (b, List.assoc_opt ra s.al) with
+              | B.R rb, Some o when o >= 1000 -> (
+                  (* ra holds o's value: its bound is o's (kept while o is dead) *)
+                  match (Option.bind (List.assoc_opt rb s.al) shr_of, match get ra with Some x -> Some x | None -> get o) with
+                  | Some (o', n), Some (lo, hi) when o' = o -> Some (lo - (lo lsr n), hi - (hi lsr n))
+                  | _ -> None)
+              | _ -> None)
           | B.SHR, Some (la, ha), Some (n, n') when n = n' && n < 16 -> Some (la lsr n, ha lsr n)
           | B.SHL, Some (la, ha), Some (n, n') when n = n' && n < 16 -> if ha lsl n <= 0xFFFF then Some (la lsl n, ha lsl n) else None
           | B.AND, _, Some (n, n') when n = n' -> Some (0, (match get ra with Some (_, ha) -> min ha n | None -> n))
@@ -448,7 +463,9 @@ let bd_step s (op : B.op) =
         let v = if rd = ra && rd > 1 && (not down) && (match (f, b) with B.SUB, B.I _ -> true | _ -> false) then None else v in
         let walks = v <> None && (walk ra || (rd = ra && (not down) && match (f, b) with (B.ADD | SUB), B.I _ -> true | _ -> false) || (match b with B.R r -> walk r | _ -> false)) in
         let bd = set rd v (List.fold_left (fun bd r -> if r = rd then bd else List.remove_assoc (-1 - r) (List.remove_assoc r bd)) s.bd w) in
-        ((if walks then (-1 - rd, (0, 0)) :: bd else bd), List.filter (fun (r, _) -> not (List.mem r w)) s.al)
+        let al = List.filter (fun (r, _) -> not (List.mem r w)) s.al in
+        let al = match (f, b, List.assoc_opt ra s.al) with B.SHR, B.I n, Some o when o >= 1000 && n < 32 -> (rd, shr_code o n) :: al | _ -> al in
+        ((if walks then (-1 - rd, (0, 0)) :: bd else bd), al)
     | _ -> (List.fold_left (fun bd r -> List.remove_assoc (-1 - r) (List.remove_assoc r bd)) s.bd w, List.filter (fun (r, _) -> not (List.mem r w)) s.al)
   in
   (* an indexed store (STX) writes a table's word, never a register's home
@@ -486,7 +503,7 @@ and bounded s = function
   | None -> `Same
   | Some (r, lo, hi) ->
       let meet l = let a, b = Option.value ~default:(0, 0xFFFF) (List.assoc_opt l s.bd) in (l, (max a lo, min b hi)) in
-         let ls = r :: Option.to_list (List.assoc_opt r s.al) in
+         let ls = r :: List.filter (fun o -> o >= 1000) (Option.to_list (List.assoc_opt r s.al)) in
          let ls = ls @ List.filter_map (fun (q, o) -> if List.mem o ls && q <> r then Some q else None) s.al in
          let nb = List.map meet ls in
          if List.exists (fun (_, (a, b)) -> a > b) nb then `Dead else `Bd (List.sort compare (nb @ List.filter (fun (l, _) -> not (List.mem_assoc l nb)) s.bd))
