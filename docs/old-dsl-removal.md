@@ -1,0 +1,110 @@
+# Removing the old DSL (r5 W10c)
+
+The owner's goal: the old DSL (dsl/src `Proto`/`Ir`, dsl/interp, the
+old programs, the old compiler's front end and lowering, the old TV and
+spec runners on the old IR, the old fuzzer) and the chip packages other
+than R5 go, after everything they provide is on the core. Nothing is
+dropped silently: each item below is **exists** (the core counterpart is
+there and runs), **port** (ported by this work: where it now lives),
+**to port** (a gap, with what it needs), **owner** (needs the owner's
+decision; an A/B where a core semantics change is involved) or **delete**
+(nothing to carry over, with why).
+
+Status column at this commit; the history of each line is in git.
+
+## 1. Libraries and executables that link the old DSL
+
+`protodsl` = dsl/src (Proto, Ir, Ir_eval, Limits, Barrel_model,
+Cond_net; Trace re-exports jstrace); `protointerp` = dsl/interp
+(Interp, Vcd); `jscompile`'s old front end = compile/barrel.ml's
+compile_instance/compile_program, barrel_lower.ml (9.2k lines: Ir ->
+ISA A), barrel_cert, barrel_time, barrel_caps, barrel_outline,
+barrel_check (its ISA executor), target.ml, irshow.ml.
+
+| item | what links the old DSL | core replacement | status |
+|---|---|---|---|
+| dsl/src, dsl/ppx (protodsl, ppx_proto) | the language | dsl/core (Core, Lib) | delete after the links below are cut |
+| dsl/interp (protointerp) | the old interpreter | Core_interp | delete after the links are cut |
+| dsl/examples, dsl/fanout, dsl/boards (protoboards), dsl/examples/check | the old programs, their boards, the checker executable | dsl/core/boards (every protocol: registry.ml), Board.make | exists (W10a); delete |
+| dsl/heldout (mdb, sdi12, dht22, pt2262, knx + barrel_check, test_heldout) | the first held-out set on the old DSL, its benches | dsl/core/boards/heldout (mdb, sdi12, dht22, pt2262, knx_tp1: W9) and their gen: benches | programs exist; benches: see 4 |
+| dsl/neg | the old DSL's build-time refusals and their messages | the core's refusals are corec's (compile/core/test, Core.Wiring, Lib.require) | delete: a property of the old language's front end, not of a protocol |
+| dsl/interp/test, test_ext | the old benches | e2e/scenarios (124 recorded, W10a), gen: benches; test_ext / held-out: see 4 | see 4 |
+| dsl/core/test/bench, bench_ext (dut_core: Dual) | the old benches run on Core_interp with the old interpreter beside it | the kept scenarios and gen: benches (e2e) | delete after 4 |
+| compile/bin (jsc) | the old compiler | compile/core/bin (corec) | delete |
+| compile/barrel_lower, barrel_cert, barrel_time, barrel_caps, barrel_outline, target, irshow | the old lowering, its certificate, timing, caps, outliner | core_lower, core_cert, core_time | delete; `Barrel_lower.result`/`code` (core_lower's output type) and `Barrel.inst`'s old fields move to core-side types (6) |
+| compile/barrel.ml | `inst` (shared), compile_instance / compile_program / checker hooks (old) | the image's member record | keep `inst` (core fields only), delete the rest |
+| compile/barrel_image.ml | the image builder over `Ir.reg`/`Ir.channel`/`Ir.copy`, `of_program`, `emit_all` | the same builder on core-side types (member from Board.inst) | port (6): keep the builder, give it core types |
+| compile/barrel_check.ml (ISA executor), barrel_trace | fuzz_isa's reference, test_trace | Bisa_step (the one ISA semantics) | keep if no Ir (only Barrel_code); else move to Bisa_step |
+| compile/test test_barrel | the old back end over every old board | corec over every board (compile/core/test, make certify) | delete (out of runtest since ISA1) |
+| compile/test test_single | dsl/'s copies of chip figures (Barrel_model, Proto.Barrel, Cond_net) pinned to hw/src | none needed: the copies go with dsl/src | delete with protodsl (its purpose was the copies) |
+| compile/test test_bisa_sem | no old link | - | keep |
+| xcheck, xcheck/ext | the old checker vs the old compiler's timing | core_time's schedule check + cc's Window obligations | delete |
+| verif/tv (tv_main, isa_exec, isa_sem, cert) | TV of jsc certificates | cc (verif/cert) | exists (W6/W6c: cc PROVED set); delete |
+| verif/lib/irsem.ml | the old IR's symbolic semantics (TV, Frame_kit) | Core_interp.Make over Smt_comb (cc, Core_frames) | delete (smt, smt_comb, report stay) |
+| verif/spec frame_kit, frames.ml's subjects, verif/protocols (spi_ctrl proof board) | 3a on the old IR | Core_frames (W10b) over frames.ml's monitors | see 3 |
+| verif/spec line_uart.ml | `Ir.read_point Nrz p` (the old sample point) | Line_core's sample point (core/rx16: s = p/2) | port: the point as a local definition (p/2, the bridge proves it) |
+| verif/e2e_hw (gen, repro, scen) | the old boards (Boards.uart, spi_pair) as Ir.program, the core image via Registry.lookup | Registry.multi "uart", "spi_pair" (core boards) | port (6) |
+| verif/oracle (bin, bin_rtl, tap, rtltap, ocaml/scen_*) | the old board tests and the old interpreter (tap), E2e.Interp (rtltap) | a core harness: Core_interp / Chip | see 2 |
+| tools/fuzz/dsl (fuzz_dsl, repro, lib) | random old programs through jsc, Interp and the RTL | FZ1 (a core fuzzer, later) | see 5 |
+| tools/rev (check.sh, rev.sh's jsc image step), tools/obuild.sh, verif/handbuild.py, tools/dunelibs.py | the old checker per board, jsc -emit, the hand build of jsc/tv/spec | corec per board, e2e_run | port: rev without the check/jsc steps |
+| docs/studies/dsl-core-src (dslcore, report, opclass) | the core study's prototype (on protodsl/jscompile) | dsl/core | delete (superseded; the study's .md stays) |
+| docs/studies/heldout-{1..4}-src | the held-out studies' old-DSL sources (not built) | dsl/core/boards/heldout | delete (the studies' results stay in their .md; sources in git) |
+| e2e/interp.ml (E2e.Interp), e2e/vcd.ml | the old adapter: an Ir.program's chips, the old benches' API (oracle rtltap, fuzz, e2e_hw repro) | Chip / Play / Gen (W10a) | delete after 2, 5, 6 |
+| e2e/rules: time_cycles, iter_lines, bit_times, tolerances, clocks, rules (on Ir.program) | the old tolerance functions | board_tolerances, board_clocks, board_rules (core) | delete |
+| e2e/rtl.ml | `Interp.out` / `Vcd` (types) | Core_interp.out | port: the type from Core_interp |
+| dsl/core/core_interp.ml | R = Protointerp.Interp for `out`, `status`, `index`, `resolve`, `jitter_of_string`; `placement` / `copy_run` / `create` / `covers` on Ir.program | its own definitions; create_board | port (6) |
+| dsl/core/boards/registry.ml | `legacy_names`, `legacy_key`, `lookup`, `pairs`, `core_only` (old process names) | keys by core names (W10a) | delete with the old benches |
+| compile/core/core_barrel.ml | `port_of_phys`, `place`, `compile`, `missing`, `matches`, `bank`, `compile_program` on Ir | place_core, compile_board | port (6) |
+| dsl/core/test/test_core_interp.ml | Ir.program boards for some cases | Board.make | port |
+| hw/src/bhost.ml, dsl/core/boards/jtag.ml | comments naming Ir / Proto | - | port (comments) |
+
+## 2. The oracles (verif/oracle)
+
+Kept as they are: sigrok's decoders (run from ~/build-cache, not in the
+repo), the srd shim, cocotbext models (cosim/*.py, the venv), the Python
+checks' decoding. Only the harness changes: the traces come from the
+core programs.
+
+| item | old | core | status |
+|---|---|---|---|
+| board tests (`capture`, kind board) | dsl/interp/test's benches on the tap interpreter | the kept scenarios (e2e/scenarios, the same benches recorded) replayed on Core_interp and on the RTL chip (Play), every chip pin a net | port |
+| randomised cases (`gen`, scen_*.ml) | old-DSL benches per protocol | the same generators on core programs (Core_interp boards) | port |
+| `serve` (cosim, sweeps) | a chip of old processes stepped | a core board stepped (Core_interp; RTL: Chip) | port |
+| RTL target (bin_rtl, rtltap) | E2e.Interp closed loop | Chip (RTL closed loop against Core_interp) | port |
+| the e2e grid at R5 | - | `oracle:<check>` cells | port |
+
+## 3. Layer 3a monitors (Core_frames)
+
+W10b ported uart tx/rx, spi_target, i2c target, qspi x2, dmx tx (PROVED
+with teeth). Left (W10b's decision A: frames via the coder in the token
+producer, the monitors unchanged):
+
+| old subject | core program | status |
+|---|---|---|
+| spi_ctrl/spi_controller (verif/protocols/spi_ctrl) | Spi.controller | to port |
+| i2c_pair/i2c_node read_register (controller) | I2c.node "controller" | to port |
+| probe_and_can can_node x5 (rx, rx ext, tx, tx ext DLC 9, arbitration) | Can.can_node | to port (coder rows in the token producer) |
+| onewire command, search_first | Onewire.master | to port (Seg decode) |
+| dmx512/receiver | Dmx512.receiver | to port (BREAK count) |
+
+## 4. Programs and scenarios with no core version
+
+| item | old | status |
+|---|---|---|
+| push_pull (pp_a / pp_b: two push-pull drivers on one uio pin) | t_fanout_*: push_pull | owner: the core's one-driver-a-pin rule (Core.Wiring) |
+| dshot_bidir (esc_driver_bidir) | dshot_bidir.scn | to port |
+| until_odd (eth_reader) | until_odd.scn | to port |
+| dsl/interp/test_ext (39 tests: t_ext_alpha/clock/data/timing) | old benches, run on Core_interp via Dual | to port: recorded as kept scenarios where the core has the programs |
+| dsl/heldout benches (16: mdb x4, sdi12, dht22 x4, pt2262 x2, knx x5) | old benches | to port: as above |
+
+## 5. The old fuzzer (tools/fuzz/dsl)
+
+What it covered, for FZ1 (the core fuzzer) to cover again: see the
+section added when it is deleted.
+
+## 6. Packages
+
+| item | status |
+|---|---|
+| hw/pkg: default, A, A8, B, B8, C (R5 stays) | delete: R5 the only package (Pkg.current = r5) |
+| src/config_{A,A8,B,B8,C}.json, Makefile PKG= targets, CI's formal-pkg, test_single's per-package runs, formal grids | delete with them |
