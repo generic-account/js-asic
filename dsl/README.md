@@ -27,8 +27,10 @@ line, nothing else:
    (`Jscore.Core.process`). Its pins, with their directions (`` `In ``,
    `` `Out ``, `` `Od ``, `` `Io ``), are the board's: no pin list anywhere
    else. Params are `Lib.param`, results `Lib.result` (the host's
-   interface: the e2e writes and reads these names), channels `Lib.chan`
-   (16-bit words). Put a param's range in the program
+   interface: the e2e writes and reads these names; a `Lib.var` is the
+   program's own, so a reg the host reads is a `result`), channels
+   `Lib.chan` (16-bit words). A lane group (a coder's `lanes`) is placed
+   at uio 0..3. Put a param's range in the program
    (`Lib.require r ~lo ~hi code`): the schedule check, cc and the
    generated e2e bench all read it.
 2. **The registry line**: `core/boards/registry.ml`, in `all`:
@@ -59,7 +61,9 @@ second copy).
 reach): a kept scenario, `e2e/scenarios/<test>.scn` (data: the format is
 at the top of `e2e/play.ml`), with a device model in
 `e2e/peers/peers.ml` only where the library has no program for the other
-side (a flash, a card, a TAP).
+side (a flash, a card, a TAP). Today's 124 were recorded from the old
+benches (W10a: each chip's pin levels and host calls, replayed bit for
+bit; a closed net's peer or twin named): `e2e_run.exe e2e/scenarios/<test>.scn`.
 
 ## The chip it targets
 
