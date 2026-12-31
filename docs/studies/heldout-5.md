@@ -287,6 +287,45 @@ AREA2's retirement candidates (docs/studies/area-2.md, r5-area2):
 - CALL / RET: 5 instances (KNX, RDM pair, SWIM, UPDI), the word budget's
   shared subroutines.
 
+### ISA1 re-run (r5 ISA1, dsl-v4 72030da, R5)
+
+`CHIP_PKG=R5 LIST=1 corec` over every board of the registry (233
+boards: every registered program alone, the held-out ones included, and
+the 5 boards of several; 238 instances, 237 compiled: dpaux.dp_source is
+refused by the core compiler, as in W9). Op, static count, instances using
+it. SET is shown by its condition (SETZ, SETC, ...); WAIT (1 source)
+includes a WAIT on T alone, (src + T) a source with a deadline, (2 events)
+two sources neither T.
+
+| op | count | inst. | | op | count | inst. | | op | count | inst. |
+|---|---|---|---|---|---|---|---|---|---|---|
+| LDI | 3939 | 202 | | SETT | 644 | 75 | | SETC | 136 | 27 |
+| OUT | 2582 | 210 | | SUB | 594 | 113 | | DBNZ | 123 | 33 |
+| LD | 2522 | 161 | | SHR | 576 | 95 | | **RDP** | 118 | 23 |
+| JMP | 2482 | 175 | | DRV | 556 | 90 | | **EVT** | 112 | 50 |
+| PCFG | 1845 | 232 | | XOR | 403 | 90 | | BNZ | 108 | 45 |
+| ADD | 1484 | 138 | | FAIL | 349 | 69 | | STX | 102 | 23 |
+| AND | 1478 | 155 | | TIME | 343 | 77 | | ON | 98 | 38 |
+| ST | 1462 | 91 | | WAIT (src + T) | 316 | 68 | | PSTAT | 69 | 19 |
+| EXT | 1380 | 128 | | CRC | 297 | 32 | | **WAIT (2 events)** | 62 | 31 |
+| OR | 1320 | 150 | | PABORT | 296 | 92 | | **RET** | 57 | 5 |
+| SHL | 1225 | 142 | | AT | 273 | 48 | | BZ | 53 | 34 |
+| BEQI | 1027 | 142 | | POP | 270 | 95 | | SETNZ | 52 | 22 |
+| CMP | 971 | 120 | | BNC | 261 | 76 | | OFF | 36 | 19 |
+| BNEI | 897 | 119 | | **CALL** | 252 | 5 | | BLTUI | 29 | 14 |
+| WAIT (1 source) | 868 | 158 | | PAR | 232 | 47 | | ANDN | 7 | 4 |
+| IN | 754 | 145 | | SETZ | 224 | 63 | | **BREV** | 2 | 2 |
+| MOV | 712 | 101 | | DONE | 187 | 124 | | SETNC | 1 | 1 |
+| ADDT | 691 | 124 | | LDX | 150 | 34 | |  | |  |
+| PUSH | 673 | 138 | | BC | 144 | 48 | |  | |  |
+
+At 0 in every instance, and removed in Bisa 9: INC, POP nowait, POP2 /
+PUSH2 (pair hints), SAR, TST, ADDC, SUBC, CMPC, SEL, INS, CIN cnt, the
+pin-low event sources (WAIT / ON on 96..115). Also at 0 but kept (not on
+the list; the owner's call): CIN (plain), PCFGI, OUTA, NOP. Kept and used:
+BREV (2), WAIT two events (62 in 31), RDP (118 in 23), EVT (112 in 50),
+CALL / RET (5).
+
 ## Stopping rule (method section 5)
 
 Not met, and not applicable as such: these sets are spent (a rerun, not a
