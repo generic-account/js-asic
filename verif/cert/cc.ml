@@ -1663,7 +1663,11 @@ let abstract (r : raw) ~(like : mode option) =
       r.r_bv
   in
   (* a narrower var's home kept within the var's width (the core's
-     value is its low bits): the bound, when it holds *)
+     value is its low bits): the bound, when it holds. A home kept as a
+     term takes the bound instead (a wider set, so sound): a term joins a
+     range as Free, which would lose the bound once the term stops holding
+     (a count-down homed in a register: r = 255 & (tries - 1) at the first
+     cut, Free at the next, and the core's 0 against the ISA's 256) *)
   let bv =
     let bound = Hashtbl.create 4 in
     List.iter2
@@ -1678,7 +1682,7 @@ let abstract (r : raw) ~(like : mode option) =
         match Hashtbl.find_opt bound n with
         | Some b ->
             let top = (1 lsl b) - 1 in
-            (n, w, (match av with Free -> Rng (Some 0, Some top) | Rng (l, h) -> Rng ((match l with None -> Some 0 | l -> l), (match h with Some h when h <= top -> Some h | _ -> Some top)) | a -> a))
+            (n, w, (match av with Free -> Rng (Some 0, Some top) | Rng (l, h) -> Rng ((match l with None -> Some 0 | l -> l), (match h with Some h when h <= top -> Some h | _ -> Some top)) | Term _ -> Rng (Some 0, Some top) | a -> a))
         | None -> (n, w, av))
       bv
   in
