@@ -548,7 +548,17 @@ let idle_from pt = match pt.last with Some { fin = Some f; _ } -> Some (Lin.addk
 let repetition ?(hunt = 0) px pt ~(from : Lin.t) ~cells =
   let ccf = match pt.ccfg with Some c -> c | None -> unsup "a read before Config" in
   let cr = ccf.cr in
-  if mode_bit cr Tp.m_ck || mode_bit cr Tp.m_stamp then unsup "a read on port %s's timing (clocked, stamp)" pt.pin.p_name;
+  if mode_bit cr Tp.m_stamp then unsup "a read on port %s's timing (stamp)" pt.pin.p_name;
+  match ck_of pt with
+  | Some p ->
+      (* a repetition on a clock we read: its reads at the next sample
+         edges, each at least the clock's min period after the one before
+         (the word before's last read is [from] - 1) *)
+      if hunt > 0 then unsup "a hunt on %s's clock (Clock_in)" pt.pin.p_name;
+      let e1 = ftime ~from:(later from (Lin.addk from (p - 1))) "ck" in
+      let rec reads e j = if j = cells then e else reads (ftime ~from:(Lin.addk e p) "ck") (j + 1) in
+      (from, reads e1 1)
+  | None ->
   let s = if mode_bit cr Tp.m_es then ftime ~from "edge" else from in
   let a, _ = phases pt in
   let bt = bt_of pt in
@@ -762,10 +772,11 @@ let write_item ?(wd = S.zero 16) px pt ~(w : Lin.t) ~f ~(len : S.t) =
             let rec reads e j = if j = cells then e else (let ch = hold (ftime ~from:(Lin.addk e 1) "cko") in reads (ftime ~from:(later (Lin.addk ch 1) (Lin.addk e p)) "ck") (j + 1)) in
             (s, reads e0 1))
           else (
-          if (not keep) || rep then unsup "a repeating or unread word on %s's clock (Clock_in)" pt.pin.p_name;
+          (* a read word (kept or not, repeating or not): its reads at the
+             clock's sample edges *)
           let e1 =
             match prev with
-            | Some { pop; seg = false; keep = true; tx = false; _ } ->
+            | Some { pop; seg = false; tx = false; fin = Some _; _ } ->
                 let en = ftime ~from:(Lin.addk pop p) "ck" in
                 pt.ck_ok <- Some (tlt s en);
                 if choose (tlt s en) then en else ftime ~from:(later (Lin.addk s 1) (Lin.addk en p)) "ck"
