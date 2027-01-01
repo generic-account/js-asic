@@ -25,6 +25,8 @@ let uart_tx st =
       ignore (I.push c "transmitter" "tx_data" (bits 8 v)))
     rest;
   run_until bn (fun () -> I.level c "transmitter" "tx_data" = 0);
-  run bn (13 * div)
+  (* the FIFO empty, up to three characters still to go: the one on the
+     wire and the port's two queued items (core.ml: a port holds 2) *)
+  run bn (3 * 13 * div)
 
 let () = Scen.register "uart_tx" uart_tx

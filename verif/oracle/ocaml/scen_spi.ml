@@ -183,7 +183,9 @@ let i2s_master st =
   let b = board "i2s_master" [ "i2s.audio_clocks"; "i2s.audio_rx"; "i2s.audio_tx" ] in
   let bn = bench [ b ] [ ("sck", pins b 0 [ ("audio_clocks", "sck_out"); ("audio_rx", "sck"); ("audio_tx", "sck") ]); ("ws", pins b 0 [ ("audio_clocks", "ws_out"); ("audio_rx", "ws"); ("audio_tx", "ws") ]); ("sd", pins b 0 [ ("audio_tx", "sd_out"); ("audio_rx", "sd_in") ]) ] in
   let c = chip bn 0 in
-  let half = ri st 10 40 in
+  (* the core's audio_clocks refuses half_period under 16 (Bad_param: the
+     shortest SCK phase its schedule check is given, i2s.ml) *)
+  let half = ri st 16 40 in
   List.iter
     (fun inst -> I.write c inst "slots" (bits 4 2); I.write c inst "tdm" (bits 1 0); I.write c inst "padded" (bits 1 1))
     [ "audio_clocks"; "audio_rx"; "audio_tx" ];
