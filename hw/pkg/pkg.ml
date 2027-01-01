@@ -1,41 +1,34 @@
-(* Chip packages: the one description of the barrel chip's size, shared by
-   the RTL generator (hw/src: barrel.ml, bchip.ml, bhost.ml), the checker
-   (dsl/src/proto.ml's Barrel, barrel_model.ml) and the compiler and image
-   builder (compile/barrel_lower.ml, barrel_image.ml). Plain OCaml, no
-   dependencies.
+(* The chip package: the one description of the barrel chip's size,
+   shared by the RTL generator (hw/src: barrel.ml, bchip.ml, bhost.ml)
+   and the core compiler and image builder (compile/core,
+   compile/barrel_image.ml). Plain OCaml, no dependencies.
 
-   The package is chosen once per process by CHIP_PKG (default: [default],
-   today's chip; the RTL, images and jsc output at [default] are those of
-   the chip before packages). The routability study
-   (docs/studies/area-levers.md, docs/studies/packages.md) found the
-   packages below; each is a real, functional chip:
+   R5 is the chip (docs/arch.md) and the only package: the routability
+   study's others (default, A, A8, B, B8, C; docs/studies/packages.md)
+   were removed at r5 W10c. The record keeps the fields the
+   RTL is generated from, so the RTL generator reads the size from here:
 
    | package | threads | ports | pin mux | ~on | cond stamps/filters | data SRAM | channels |
-   | default | 8       | 20    | no (port p on pin p) | 4 | 4 / 4 | 2P_1024x16 | 8 |
-   | A       | 8       | 10    | yes      | 2   | 0 / 0               | 1P_1024x16 | 8 |
-   | A8      | 8       | 8     | yes      | 2   | 0 / 0               | 1P | 8 |
-   | B       | 6       | 6     | yes      | 2   | 0 / 0               | 1P | 8 |
-   | B8      | 6       | 8     | yes      | 2   | 0 / 0               | 1P | 8 |
-   | C       | 4       | 6     | yes      | 2   | 0 / 0               | 1P | 6 |
-   | R5      | 4       | 6     | yes      | 2   | 0 / 0               | 1P | 6 | (C, line coder on every port)
+   | R5      | 4       | 6     | yes     | 2   | 0 / 0               | 1P_1024x16 | 6 | (a line coder on every port)
+
+   CHIP_PKG may name R5 and drop chip tokens (find: "R5-yield").
 
    Channels (hw/src/bchan.ml): FIFO rings of 2^k 16-bit words in the data
-   SRAM; C and R5 have 6 (docs/arch.md section 7 d).
+   SRAM; R5 has 6 (docs/arch.md section 7 d).
 
-   Pins: always the 20 port pins of the TT top, numbered as the default
-   chip's ports: uio[k] = k (0..7), uo[k] = 8 + k (0..6), ui[k] = 15 + k
-   (0..4) (Bisa.port_of_pin). Without the mux port p is pin p (ports = 20).
-   With the mux (bchip.ml, "Pin mux"), port p reads the pin of its 5-bit
+   Pins: always the 20 port pins of the TT top: uio[k] = k (0..7),
+   uo[k] = 8 + k (0..6), ui[k] = 15 + k (0..4) (Bisa.port_of_pin).
+   Without the mux port p would be pin p (ports = 20; no package has
+   that now). With the mux (bchip.ml, "Pin mux"), port p reads the pin of its 5-bit
    input select and each drivable pin (uio, uo) is driven by the port of
    its output select; the image (Bhost "pinmux") gives both, and the image
    builder allocates the ports to the pins the threads use.
 
    Port classes ([classes], one per port) and their features
    (hw/src/tport.ml's features; bchip.ml [params] starts from the class's
-   default set and applies [feat]'s tokens, "+f" / "-f"). In the mux
-   packages: port 0 the lead (lanes and the hunt; its lanes drive uio 1..3
+   default set and applies [feat]'s tokens, "+f" / "-f"): port 0 the lead (lanes and the hunt; its lanes drive uio 1..3
    wherever its own pin is), port 1 a uio port (the hunt), the rest uo ports with od and
-   stamp added (a uo port can sit on a uio pin). R5 adds the line coder
+   stamp added (a uo port can sit on a uio pin), and the line coder
    (tport section 7) on every port. *)
 
 type cls =
@@ -141,21 +134,6 @@ let drive_pins = 15 (* uio[0..7] = 0..7, uo[0..6] = 8..14 *)
 
 let fixed_cls p = if p = 0 then Lead else if p < 8 then Uio else if p < 15 then Uo else Ui
 
-let default =
-  { name = "default"
-  ; threads = 8
-  ; ports = 20
-  ; mux = false
-  ; classes = List.init 20 fixed_cls
-  ; feat = []
-  ; on_entries = 4
-  ; cond_stamps = 4
-  ; cond_filters = 4
-  ; data_sram = Two_port
-  ; channels = 8
-  ; hw = []
-  }
-
 let mux_pkg name ~threads ~ports =
   { name
   ; threads
@@ -171,20 +149,10 @@ let mux_pkg name ~threads ~ports =
   ; hw = []
   }
 
-let a = mux_pkg "A" ~threads:8 ~ports:10
-let a8 = mux_pkg "A8" ~threads:8 ~ports:8
-let b = mux_pkg "B" ~threads:6 ~ports:6
-let b8 = mux_pkg "B8" ~threads:6 ~ports:8
 let tier1 = [ "yield"; "cascade"; "hsnap" ]
-(* odr (tport.ml: an open-drain pin's oe from the next state, no static
-   hazard) on every od class of C and R5 *)
-let c =
-  { (mux_pkg "C" ~threads:4 ~ports:6) with
-    channels = 6;
-    hw = tier1;
-    feat = [ (Lead, [ "+odr" ]); (Uio, [ "+odr" ]); (Uo, [ "+od"; "+stamp"; "+odr" ]) ]
-  }
-(* R5, the chip (docs/arch.md): C with the line coder (linecode-2.md
+(* R5, the chip (docs/arch.md): 4 threads, 6 ports, the Tier 1 tokens,
+   odr (tport.ml: an open-drain pin's oe from the next state, no static
+   hazard) on every od class, and the line coder (linecode-2.md
    design S) on all 6 ports: token +coder (tport.ml section 7: x15 and a
    row mux from the chip's bank, bchip 0x3300); +alt (the second rate
    pair, tport 7: CAN FD's bit rate switch) and +shadow (shadow words,
@@ -197,13 +165,12 @@ let r5 =
     feat = [ (Lead, [ "+coder"; "+odr"; "+alt"; "+shadow"; "+ifol" ]); (Uio, [ "+coder"; "+odr"; "+alt"; "+shadow"; "+ifol" ]); (Uo, [ "+od"; "+stamp"; "+coder"; "+odr"; "+alt"; "+shadow"; "+ifol" ]) ]
   }
 
-let all = [ default; a; a8; b; b8; c; r5 ]
+let all = [ r5 ]
 
 (* a package's number in the chip ID (bchip's ID register, Bhost
-   [chip_id]): its place in [all]. Append new packages; never reorder *)
-let id p =
-  let rec go k = function [] -> invalid_arg ("Chip_pkg.id: " ^ p.name) | q :: r -> if String.equal q.name p.name then k else go (k + 1) r in
-  go 0 all
+   [chip_id]): R5's is 6, as when the retired packages (default, A, A8,
+   B, B8, C) held 0..5; a new package takes the next *)
+let id p = if String.equal p.name r5.name then 6 else invalid_arg ("Chip_pkg.id: " ^ p.name)
 
 let check p =
   let bad fmt = Printf.ksprintf (fun s -> invalid_arg ("Chip_pkg " ^ p.name ^ ": " ^ s)) fmt in
@@ -221,7 +188,7 @@ let check p =
   p
 
 let find n =
-  (* "C-yield-hsnap": package C without those chip tokens (an item's
+  (* "R5-yield-hsnap": R5 without those chip tokens (an item's
      before / after: hw/pkg_area.sh, e2e) *)
   let n, drop = match String.split_on_char '-' n with n :: d -> (n, d) | [] -> (n, []) in
   match List.find_opt (fun p -> String.equal (String.lowercase_ascii p.name) (String.lowercase_ascii n)) all with
@@ -232,9 +199,7 @@ let find n =
 
 (* the package of this process *)
 let current =
-  check (match Sys.getenv_opt "CHIP_PKG" with None | Some "" -> default | Some n -> find n)
-
-let is_default = current == default || current.name = "default"
+  check (match Sys.getenv_opt "CHIP_PKG" with None | Some "" -> r5 | Some n -> find n)
 
 (* the slot table entries a program's threads may use: a 1P package
    keeps one empty for the host (bchip.ml, "1P"), unless it has yield:

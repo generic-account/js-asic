@@ -1,6 +1,6 @@
 """summary.py REV_DIR -- the one-page summary of a make rev run (markdown on
 stdout), from the steps' outputs (tools/rev/rev.sh):
-check.txt, images/fit.txt, e2e/e2e.txt, formal.log, area.txt, steps.txt.
+corec.txt, e2e/e2e.txt, formal.log, area.txt, steps.txt.
 A revision can be cut when the verdict line says so (docs/flow.md)."""
 import os
 import re
@@ -26,22 +26,20 @@ commit = " ".join(lines("commit.txt") or ["-"])
 pr(f"# js-asic revision summary ({commit})")
 pr("")
 
-# ---- per board
-checks = {}
-for l in lines("check.txt") or []:
-    m = re.match(r"check (\S+) (ok|FAIL)\s*(.*)", l)
+# ---- per board: corec's lines (compile/core/bin/corec.ml): an instance's
+# "BOARD INST core stmts N words W slots S[  ERROR m]", the board's
+# "BOARD image: ok, W words, S slots" or its problems
+checks, fits = {}, {}
+for l in lines("corec.txt") or []:
+    m = re.match(r"(\S+)\s+image: (ok, (\d+) words, (\d+) slots|.*)$", l)
     if m:
-        checks[m.group(1)] = (m.group(2), m.group(3))
-fits, progs, combos = {}, {}, []
-for l in lines("images/fit.txt") or []:
-    m = re.match(r"fit (\S+) (ok|NO) words (\d+) data (\d+) threads (\d+) slots (\d+) \| (.*?) \| (.*)", l)
+        ok = m.group(3) is not None
+        fits[m.group(1)] = dict(ok="ok" if ok else "NO", words=int(m.group(3)) if ok else 0, slots=int(m.group(4)) if ok else 0, problems="" if ok else m.group(2))
+        continue
+    m = re.match(r"(\S+)\s+(\S+)\s+core stmts.*?(  ERROR (.*))?$", l)
     if m:
-        name = m.group(1)
-        rec = dict(ok=m.group(2), words=int(m.group(3)), data=int(m.group(4)), threads=int(m.group(5)), slots=int(m.group(6)), problems=m.group(7), gaps=m.group(8))
-        (combos.append((name, rec)) if name.startswith("combo_") else fits.__setitem__(name, rec))
-    m = re.match(r"program (\S+) (\S+)", l)
-    if m:
-        progs[m.group(2)] = m.group(1)
+        prev = checks.get(m.group(1), ("ok", ""))
+        checks[m.group(1)] = ("FAIL", m.group(2) + ": " + m.group(4)) if m.group(3) else prev
 e2e, isa = {}, None
 for l in lines("e2e/e2e.txt") or []:
     if l.startswith("isa "):
@@ -50,8 +48,7 @@ for l in lines("e2e/e2e.txt") or []:
     m = re.match(r"e2e (\S+) (\S+) (PASS|FAIL|SKIP|CRASH)\s*(.*)", l)
     if m:
         test, prog, v, d = m.groups()
-        board = progs.get(prog, None)
-        e2e.setdefault(board or ("(" + prog + ")"), []).append((test, prog, v, d))
+        e2e.setdefault(prog if prog in fits else "(" + prog + ")", []).append((test, prog, v, d))
 
 boards = list(fits.keys()) or sorted(checks.keys())
 
@@ -72,8 +69,8 @@ def e2e_cell(rs):
 
 pr("## Boards")
 pr("")
-pr("| board | checker | words | data | slots | image | e2e | first divergence / reason |")
-pr("|---|---|---|---|---|---|---|---|")
+pr("| board | corec | words | slots | image | e2e | first divergence / reason |")
+pr("|---|---|---|---|---|---|---|")
 tot = dict(check=0, image=0, e2e=0, n=0)
 for b in boards:
     c = checks.get(b, ("-", ""))
@@ -81,13 +78,13 @@ for b in boards:
     cell, why = e2e_cell(e2e.get(b, []))
     img = "-" if not f else ("fits" if f["ok"] == "ok" else "NO")
     reason = why or (c[1] if c[0] == "FAIL" else "") or (f["problems"] if f and f["ok"] != "ok" else "")
-    pr(f"| {b} | {c[0]} | {f['words'] if f else '-'} | {f['data'] if f else '-'} | {f['slots'] if f else '-'} | {img} | {cell} | {cut(reason)} |")
+    pr(f"| {b} | {c[0]} | {f['words'] if f else '-'} | {f['slots'] if f else '-'} | {img} | {cell} | {cut(reason)} |")
     tot["n"] += 1
     tot["check"] += c[0] == "ok"
     tot["image"] += bool(f and f["ok"] == "ok")
     tot["e2e"] += bool(e2e.get(b)) and all(r[2] == "PASS" for r in e2e.get(b, []))
 pr("")
-pr(f"Totals: checker {tot['check']}/{tot['n']}, image fits {tot['image']}/{tot['n']}, e2e all-pass {tot['e2e']}/{tot['n']}.")
+pr(f"Totals: corec {tot['check']}/{tot['n']}, image fits {tot['image']}/{tot['n']}, e2e all-pass {tot['e2e']}/{tot['n']}.")
 # the clocks the chip drives (e2e/rules: Core.Window.interval): each
 # test's worst stretch of an interval past the reference's
 st = [(r[0], r[1], r[2], m.group(1), int(m.group(2))) for rs in e2e.values() for r in rs for m in [re.search(r"; stretch (\S+) (\d+)", r[3])] if m]
@@ -104,15 +101,11 @@ others = {k: v for k, v in e2e.items() if k.startswith("(")}
 if others:
     np = sum(1 for v in others.values() for r in v if r[2] == "PASS")
     na = sum(len(v) for v in others.values())
-    pr(f"Test-local programs (dsl/interp/test, not boards): e2e {np}/{na} pass.")
+    pr(f"Tests of no corec board (the program column not a board): e2e {np}/{na} pass.")
 if isa:
     pr("")
     pr(f"ISA probe: {isa}")
 pr("")
-pr("Combos: " + ", ".join(f"{n[6:]} {'fits' if r['ok'] == 'ok' else 'NO'}" for n, r in combos) + ".")
-gaps = sorted({g.split(":")[0] for r in list(fits.values()) for g in r["gaps"].split("; ") if g})
-if gaps:
-    pr(f"Image gaps (chip v1 cannot take): {', '.join(gaps)} (images/*.img 'gap' lines).")
 pr("")
 
 # ---- chip

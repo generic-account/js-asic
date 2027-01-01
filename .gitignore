@@ -18,6 +18,7 @@ formal/*/
 # written by hw/bin/gen.ml (make gen)
 formal/*_props.v
 formal/harness_*.sv
+formal/tport_*.sby
 _eqy*
 /h3build/
 # written for the per-instruction proofs

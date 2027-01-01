@@ -288,14 +288,12 @@ let pin_feat q =
 (* the condition unit (docs/studies/cond-unit.md's recommended size; the
    package's stamps and filters) *)
 let cond_params () =
-  if Chip_pkg.Pkg.is_default then { Cond.chip with silicon = silicon () }
-  else
-    { Cond.chip with
-      silicon = silicon ()
-    ; stamp_entries = pkg.cond_stamps
-    ; filt_entries = pkg.cond_filters
-    ; cascade = Chip_pkg.Pkg.has pkg "cascade"
-    }
+  { Cond.chip with
+    silicon = silicon ()
+  ; stamp_entries = pkg.cond_stamps
+  ; filt_entries = pkg.cond_filters
+  ; cascade = Chip_pkg.Pkg.has pkg "cascade"
+  }
 
 (* the port interface (the same for every class: absent features are
    constants inside) *)

@@ -2,9 +2,8 @@
 # obuild.sh [OUT] [TARGET...] -- build the tree with ocamlfind alone (no
 # dune: for sandboxes where dune cannot open its socket). Mirrors the dune
 # files: libraries wrapped as dune wraps them (Lib__Mod + an alias module),
-# the same ppx sets, the protocol files of dsl/boards (by the same globs).
-# Executables land in OUT/bin (default _build/hand):
-#   gen barrel_blocks jsc check xcheck test_barrel_c e2e test_trace
+# the same ppx sets. Executables land in OUT/bin (default _build/hand):
+#   gen barrel_blocks corec e2e test_trace
 # TARGET restricts the executables built (libraries always build, cached by
 # file time). Native code, -O default.
 set -e
@@ -38,28 +37,13 @@ ppx_driver() { # name packages...
   fi
 }
 ppx_driver jane ppx_jane ppx_hardcaml ppxlib
-ppx_driver metaquot ppxlib.metaquot ppxlib
 
-# ppx_proto: the repo's own rewriter
-PPD=$OUT/ppx/proto
-mkdir -p "$PPD"
-if ! fresh "$PPD/ppx_proto.cmxa" "$ROOT/dsl/ppx/ppx_proto.ml"; then
-  cp "$ROOT/dsl/ppx/ppx_proto.ml" "$PPD/"
-  (cd "$PPD" && $OF -package ppxlib -ppx "$OUT/ppx/metaquot.exe --as-ppx" $W -c ppx_proto.ml)
-  (cd "$PPD" && $OF -a ppx_proto.cmx -o ppx_proto.cmxa)
-fi
-if ! fresh "$OUT/ppx/proto.exe" "$PPD/ppx_proto.cmxa"; then
-  echo "let () = Ppxlib.Driver.standalone ()" > "$OUT/ppx/proto_main.ml"
-  q="-predicates ppx_driver,native,mt -r ppxlib"
-  ocamlfind ocamlopt $W -linkall $(ocamlfind query $q -i-format) $(ocamlfind query $q -a-format) -I "$PPD" "$PPD/ppx_proto.cmxa" "$OUT/ppx/proto_main.ml" -o "$OUT/ppx/proto.exe"
-fi
 PPX_JANE="-ppx \"$OUT/ppx/jane.exe --as-ppx\""
-PPX_PROTO="-ppx \"$OUT/ppx/proto.exe --as-ppx\""
 
 # ---- a wrapped library
 # the library graph (directories, dependencies, what an executable links)
 # is dune's: tools/dunelibs.py reads it from the dune files
-DL() { python3 "$ROOT/tools/dunelibs.py" --inline protoboards "$@"; }
+DL() { python3 "$ROOT/tools/dunelibs.py" "$@"; }
 
 # lib NAME "PACKAGES" "PPX" -- every DIR/*.ml(i), DIR and the dependencies
 # from dune
@@ -114,7 +98,7 @@ lib() {
 RT=hardcaml,ppx_hardcaml.runtime,ppx_compare.runtime-lib,ppx_hash.runtime-lib,ppx_here.runtime-lib,ppx_sexp_conv.runtime-lib,sexplib0,base,ppx_enumerate.runtime-lib,ppx_inline_test.config,ppx_inline_test.runtime-lib,ppx_assert.runtime-lib,ppx_expect.config,ppx_expect.runtime,ppx_module_timer.runtime,ppx_string.runtime,fieldslib,variantslib,bin_prot,typerep,ppx_stable_witness.runtime,ppx_bench.runtime-lib,stdio
 # every library the executables below link (dune's closure, deps first);
 # hw/src (js_asic) is the one under ppx_jane / ppx_hardcaml
-for l in $(DL link e2e/run/dune:e2e_run compile/bin/dune hw/bin/dune); do
+for l in $(DL link e2e/run/dune:e2e_run compile/core/bin/dune hw/bin/dune); do
   case $l in js_asic) lib $l "$RT" "$PPX_JANE" ;; chip_pkg) lib $l "" "" ;; *) lib $l "hardcaml" "" ;; esac
 done
 
@@ -135,19 +119,9 @@ exe() {
   (cd "$B" && eval $OF -package $pkgs -linkpkg $ppx $W $incs $libfiles $order -o "$OUT/bin/$name")
 }
 
-EX="$ROOT/dsl/examples"; FO="$ROOT/dsl/fanout"
-# every protocol file (dsl/boards/dune's globs) and the board list
-# (boards.ml, which places the examples, after them: ocamldep does not see
-# inside let%program)
-BOARDS="$(ls "$EX"/*.ml | grep -v '/check\.ml$\|/boards\.ml$') $EX/boards.ml $(ls "$FO"/*.ml) $ROOT/dsl/boards/all_boards.ml"
-
 exe gen "$RT" "" "$(DL link hw/bin/dune)" "$ROOT/hw/bin/gen.ml"
 exe barrel_blocks "$RT" "" "$(DL link hw/bin/dune)" "$ROOT/hw/bin/barrel_blocks.ml"
-exe jsc "$RT" "$PPX_PROTO" "$(DL link compile/bin/dune)" $BOARDS "$ROOT/compile/bin/jsc.ml"
-exe check "$RT" "$PPX_PROTO" "$(DL link dsl/examples/dune)" $BOARDS "$EX/check.ml"
-# xcheck/dune's executable: every module of its directory
-exe xcheck "$RT" "$PPX_PROTO" "$(DL link xcheck/dune)" $BOARDS "$ROOT"/xcheck/*.ml
-exe test_barrel_c "$RT" "$PPX_PROTO" "$(DL link compile/test/dune)" $BOARDS "$ROOT/compile/test/test_barrel.ml"
+exe corec "$RT" "" "$(DL link compile/core/bin/dune)" "$ROOT/compile/core/bin/corec.ml"
 
 # the e2e: the kept scenarios and the generated benches on the RTL
 # against the core reference (e2e/run/e2e_run.ml)

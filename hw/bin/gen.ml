@@ -40,19 +40,16 @@ let props : (string * (module Props)) list =
 (* the chip package's port classes (hw/pkg/pkg.ml): a tport proof per
    class whose features differ from the default props' (tport_props) *)
 let pkg_props : (string * (module Props)) list =
-  if Chip_pkg.Pkg.is_default
-  then []
-  else
-    List.sort_uniq compare Chip_pkg.Pkg.current.classes
-    |> List.map (fun c ->
-      let cn = Js_asic.Bchip.cls_name c in
-      let module P =
-        Js_asic.Tport_props.Make (struct
-          let name = "tport_" ^ cn ^ "_props"
-          let feat = (Js_asic.Bchip.params c).feat
-        end)
-      in
-      "tport_" ^ cn, (module P : Props))
+  List.sort_uniq compare Chip_pkg.Pkg.current.classes
+  |> List.map (fun c ->
+    let cn = Js_asic.Bchip.cls_name c in
+    let module P =
+      Js_asic.Tport_props.Make (struct
+        let name = "tport_" ^ cn ^ "_props"
+        let feat = (Js_asic.Bchip.params c).feat
+      end)
+    in
+    "tport_" ^ cn, (module P : Props))
 ;;
 
 let write_verilog file circuit =

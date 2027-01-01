@@ -32,7 +32,7 @@ jobs:
 
       - run: opam exec -- dune build
 
-      # make regen: make gen, or make tt-gen at the package test/tt.txt names
+      # make regen: make gen (package R5, the only one)
       - name: Generated files are up to date (src/, info.yaml, docs/info.md, test/tt.txt)
         run: |
           opam exec -- make regen
@@ -104,13 +104,11 @@ jobs:
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      # the default package's proofs (make gen writes formal/*_props.v,
-      # harness_*.sv), then the committed package's (test/tt.txt), if any
+      # the block proofs at the chip's package (make gen writes
+      # formal/*_props.v, harness_*.sv and a tport_<class>.sby per port class)
       - run: |
-          P=$(sed -n 's/^pkg //p' test/tt.txt)
           opam exec -- make gen
           make formal
-          if [ -n "$P" ] && [ "$P" != default ]; then opam exec -- make formal-pkg PKG=$P; fi
 
       - uses: actions/upload-artifact@v7
         if: always()

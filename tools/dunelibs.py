@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The repo's library graph, read from the dune files: the one source the
-hand builds (tools/obuild.sh, verif/handbuild.py, tools/rev/check.sh) take
+hand builds (tools/obuild.sh, verif/handbuild.py) take
 their library lists from, so a library dune gains is a library they link.
 
   dunelibs.py dir LIB          the library's source directory
@@ -9,9 +9,9 @@ their library lists from, so a library dune gains is a library they link.
                                X a library name or DIR/dune[:EXE] (the
                                libraries of that dune file's executable
                                stanza named EXE, or its only one)
-  --inline L,..                drop these libraries from the output (the
-                               hand builds compile protoboards' files into
-                               each executable)
+  --inline L,..                drop these libraries from the output (a
+                               hand build that compiles a library's files
+                               into the executable itself)
 
 Local: a library some dune file in the tree defines; others (hardcaml,
 unix, ...) are left out. Sorted dependencies first, ties by name."""
