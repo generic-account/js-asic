@@ -23,8 +23,8 @@ let dmx st =
     let n = Scen.int_in st 0 40 in
     let code = if Random.State.int st 4 = 0 then Scen.int_in st 1 255 else 0 in
     ignore (I.push c "transmitter" "tx_lengths" (bits 16 n));
-    ignore (I.push c "transmitter" "tx_slots" (bits 8 code));
-    List.iter (fun v -> ignore (I.push c "transmitter" "tx_slots" (bits 8 v))) (Scen.bytes st n);
+    (* the slots as the FIFO has room (32 words: the host driver's flow) *)
+    flow bn c "transmitter" "tx_slots" (List.map (bits 8) (code :: Scen.bytes st n));
     total := !total + n
   done;
   Tap.notef "first_slot" "%d" first;

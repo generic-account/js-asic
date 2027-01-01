@@ -86,3 +86,76 @@ let esc_driver () =
                     Put (esc, Seg { level = `Low; len = Op (Add, R r, K 60) }, None);
                     Put (esc, Seg { level = `Low; len = K 60 }, None);
                     Goto "Frame" ] } ] } ])
+
+(* ---- Bidirectional DShot (dsl/fanout/dshot.ml run_bidir; bench
+   t_fanout_bus.ml dshot_bidir): the frame inverted (dshot5's cells
+   complemented: low pulses; the pin idles released, high on the ESC's
+   pull-up), its CRC nibble inverted. Then the ESC's answer on the same
+   pin: 21 bits at 750 kbit/s (80 cycles, Nrzi, re-timed on falls),
+   from its first fall (a read word from idle starts at a resync edge);
+   no first 5 bits within 60 us (3600 cycles) and their 400 of the
+   frame's end: No_answer (1). The start bit (the fall itself: not
+   checked, the old board's [expect vdd]; its Nrzi value is the
+   interpreter's and the RTL's point of difference: from idle the
+   interpreter reads it against the idle level, a transition, 0, the RTL
+   against the level at the edge, 1: docs/old-dsl-removal.md 4) and 4
+   GCR quintets (read
+   inverted: a transition a 0, as the old board's not_gcr), each a nibble
+   by the table (16: no code, Bad_code 2);
+   the 4 nibbles XOR to F (else Bad_crc 3); Good (0) @ the first 3
+   nibbles. telemetry: status(2) @ value(12). After each answer the
+   pause (at least 120 cycles), released: a timed wait ---- *)
+
+let ungcr = [| 16; 16; 16; 16; 16; 16; 16; 16; 16; 9; 10; 11; 16; 13; 14; 15; 16; 16; 2; 3; 16; 5; 6; 7; 16; 0; 8; 1; 16; 4; 12; 16 |]
+
+let esc_driver_bidir () =
+  let esc = pin "esc" in
+  proc "esc_driver_bidir" [ (esc, `Io) ] (fun () ->
+      let pause = param "pause" 16 and word = var "word" 16 and left = var "left" 4 and f = var "f" 16 and p = var "p" 16 and t = var "t" 16 and s = var "s" 16 and rem = var "rem" 16 in
+      let hi = var "hi" 5 and lo = var "lo" 16 and n3 = var "n3" 5 and n2 = var "n2" 5 and n1 = var "n1" 5 and n0 = var "n0" 5 in
+      let commands = chan ~to_host:false "commands" and telemetry = chan ~to_host:true ~depth:4 "telemetry" in
+      let gcr = table "ungcr" ungcr in
+      let frame = coder ~idle:Released ~msb:true ~code:(Linecoder.inverted dshot5) (rate (K 10) (K 10)) in
+      let reply = coder ~idle:Released ~msb:true ~resync:Fall ~code:Linecoder.nrzi (rate (K 40) (K 40)) in
+      let report st v = [ Push (telemetry, Op (Or, K (st lsl 12), v)); Goto "Pause_wait" ] in
+      let stamp = [ Stamp t; Set (p, R pause); If (Op (Ltu, R p, K 120), [ Set (p, K 120) ], []) ] in
+      [ { tr_name = "run_bidir";
+          blocks =
+            [ { name = "Next";
+                body =
+                  [ If (Op (Eq, R left, K 0), [ If (Ev (Data commands), [ Pop (commands, word); Set (left, Ext (R word, 12, 4)) ], []) ], [ Set (left, Op (Sub, R left, K 1)) ]);
+                    Set (f, Op (Xor, Op (Xor, Op (Xor, Ext (R word, 8, 4), Ext (R word, 4, 4)), Ext (R word, 0, 4)), K 0xF));
+                    Set (f, Op (Or, Op (Shl, Ext (R word, 0, 12), K 4), R f));
+                    Config (esc, frame);
+                    Put (esc, tx_word ~last:true (R f) 16, None);
+                    (* the reply's coder once the frame is out: a read word
+                       from idle starts at the next resync edge, the
+                       answer's first fall *)
+                    Config (esc, reply);
+                    Put (esc, rx_word 5, None);
+                    Put (esc, rx_word ~last:true 16, None);
+                    Wait ([ (Result esc, None) ], within (3600 + (5 * 80)) "No_answer");
+                    Get (esc, hi, 5);
+                    Wait ([ (Result esc, None) ], None);
+                    Get (esc, lo, 16) ]
+                  @ stamp
+                  @ [ Set (n3, Idx (gcr, Op (Xor, Op (Or, Op (Shl, Ext (R hi, 0, 4), K 1), Ext (R lo, 15, 1)), K 31)));
+                    Set (n2, Idx (gcr, Op (Xor, Ext (R lo, 10, 5), K 31)));
+                    Set (n1, Idx (gcr, Op (Xor, Ext (R lo, 5, 5), K 31)));
+                    Set (n0, Idx (gcr, Op (Xor, Ext (R lo, 0, 5), K 31)));
+                    If (Ext (Op (Or, Op (Or, R n3, R n2), Op (Or, R n1, R n0)), 4, 1), report 2 (K 0), []);
+                    If (Op (Ne, Ext (Op (Xor, Op (Xor, R n3, R n2), Op (Xor, R n1, R n0)), 0, 4), K 0xF), report 3 (K 0), []) ]
+                  @ report 0 (Op (Or, Op (Or, Op (Shl, Ext (R n3, 0, 4), K 8), Op (Shl, Ext (R n2, 0, 4), K 4)), Ext (R n1, 0, 4))) };
+              { name = "No_answer"; body = (Abort (`Port esc) :: stamp) @ report 1 (K 0) };
+              (* the thread waits (the pin released at the reply coder's
+                 idle) from the stamp taken at the answer's end (before
+                 the decode, whose time is the target's) or the timeout:
+                 At_t steps of at most 30000 (the rest at least 120), the
+                 last by Lib_misc.wait_by, as the schedule check needs
+                 after the reply's event *)
+              { name = "Pause_wait";
+                body =
+                  [ If (Op (Geu, R p, K 30120), [ Set (t, Op (Add, R t, K 30000)); Wait ([], Some (At_t t, None)); Set (p, Op (Sub, R p, K 30000)); Goto "Pause_wait" ], []);
+                    Set (t, Op (Add, R t, R p)) ]
+                  @ Lib_misc.wait_by ~lead:64 ~s ~rem t [] ~late:"Next"
+                  @ [ Goto "Next" ] } ] } ])

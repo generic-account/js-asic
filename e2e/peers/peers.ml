@@ -510,6 +510,32 @@ let can_fd_xcvr ~d ~len ?corrupt (w : world) =
   in
   (frames, tick)
 
+(* ---------------- Bidirectional DShot: an ESC ---------------- *)
+
+(* The ESC's answer (Betaflight's bidirectional DShot; the board test
+   t_fanout_bus.ml dshot_bidir's model): 1830 cycles (about 30 us) after
+   the 16th rise of the first frame (its last low pulse's end), 21 bits at
+   750 kbit/s (80 cycles) from idle high: the first a fall, then each GCR
+   bit a transition (1) or none (0); the quintets e e e m..m c c c c,
+   the 4 nibbles XOR to F. It answers the first frame only (the driver's
+   next ones time out). [quintets] gives the answer's 4 quintets. *)
+let gcr5 = [| 0x19; 0x1B; 0x12; 0x13; 0x1D; 0x15; 0x16; 0x17; 0x1A; 0x09; 0x0A; 0x0B; 0x1E; 0x0D; 0x0E; 0x0F |]
+
+let erpm_quintets ?(crc_flip = 0) v12 =
+  let c = (0xF lxor (v12 lsr 8) lxor ((v12 lsr 4) land 0xF) lxor (v12 land 0xF)) land 0xF in
+  let v16 = (v12 lsl 4) lor (c lxor crc_flip) in
+  List.map (fun k -> gcr5.((v16 lsr (4 * k)) land 0xF)) [ 3; 2; 1; 0 ]
+
+let esc_bidir quintets (w : world) =
+  let g = List.concat_map (msb_bits 5) quintets in
+  let levels = Array.of_list (List.rev (snd (List.fold_left (fun (lv, acc) b -> let lv = if b then not lv else lv in (lv, lv :: acc)) (false, [ false ]) g))) in
+  let out = w.pin "esc" and esc = watch w "esc" and rises = ref 0 and start = ref None in
+  fun () ->
+    let _, rose, _ = esc () in
+    let t = w.time () in
+    if rose && !start = None then begin incr rises; if !rises = 16 then start := Some (t + 1830) end;
+    out := match !start with Some s when t >= s && t < s + (80 * Array.length levels) -> Some levels.((t - s) / 80) | _ -> None
+
 (* ---- the kept scenarios' models (e2e/scenarios, Play) ----
    Per test, the models its chips' closed nets have, in the order the
    test made them (a model's tick only: the e2e copies do not report) *)
@@ -535,4 +561,6 @@ let scenarios : (string * (world -> unit -> unit) list) list =
     ("dali_collision", [ tick (dali_gear ~answers:[ 0x3C ] ~collide:(Some 871002)) ]);
     (* r5 W3d: the 10-cycle loop; SOF to the CRC delimiter 2760 cycles (BE EF at 4M), the corrupted bit at SOF + 2119 *)
     ("can_fd_tdc", [ tick (can_fd_xcvr ~d:10 ~len:2760) ]);
-    ("can_fd_tdc_error", [ tick (can_fd_xcvr ~d:10 ~len:2760 ~corrupt:(2119, 15)) ]) ]
+    ("can_fd_tdc_error", [ tick (can_fd_xcvr ~d:10 ~len:2760 ~corrupt:(2119, 15)) ]);
+    (* W10c: good (0x4FA), the CRC nibble flipped, a quintet 1F (no GCR code) *)
+    ("dshot_bidir", [ esc_bidir (erpm_quintets 0x4FA); esc_bidir (erpm_quintets ~crc_flip:1 0x4FA); esc_bidir (0x1F :: List.tl (erpm_quintets 0x4FA)) ]) ]

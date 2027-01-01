@@ -81,19 +81,41 @@ producer, the monitors unchanged):
 
 | old subject | core program | status |
 |---|---|---|
-| spi_ctrl/spi_controller (verif/protocols/spi_ctrl) | Spi.controller | to port |
-| i2c_pair/i2c_node read_register (controller) | I2c.node "controller" | to port |
-| probe_and_can can_node x5 (rx, rx ext, tx, tx ext DLC 9, arbitration) | Can.can_node | to port (coder rows in the token producer) |
-| onewire command, search_first | Onewire.master | to port (Seg decode) |
-| dmx512/receiver | Dmx512.receiver | to port (BREAK count) |
+| spi_ctrl/spi_controller (verif/protocols/spi_ctrl) | `spi_ctrl ()` in core_frames.ml (one byte, MSB first) | PROVED with teeth |
+| i2c_pair/i2c_node read_register (controller) | I2c.node "controller" | PROVED with teeth (54 paths; Clock_in segs deferred to the SCL fall) |
+| probe_and_can can_node rx, rx ext, arbitration | Can.can_node | PROVED with teeth (concrete bus runs, Core_frames.Wire: 57 / 71 runs) |
+| probe_and_can can_node tx, tx ext DLC 9 | Can.can_node | **REFUTED**: owner A/B below |
+| onewire command, search_first | Onewire.master | PROVED with teeth (83 / 130 paths; Seg slot decode; pullup <= 4000) |
+| dmx512/receiver | Dmx512.receiver | PROVED with teeth (2063 paths; the first Cut in Idle starts the BREAK) |
+
+Full run: 28/30 PROVED with teeth (`core_frames_main.exe`).
+
+**Owner A/B: can_tx / can_tx_ext refuted** (dsl/core/boards/can.ml). The
+monitor (Frames.Can.tx, ISO 11898-1) rejects three behaviours of the
+core CAN transmitter:
+
+- (a) a dominant bit we send in SOF or arbitration that reads recessive
+  gives no bit error: an `Arb` word does not monitor (Core.check is
+  `No|`Mon|`Arb, exclusive; Port_spec's mis allows mon and arb together).
+  A: make check a set (core semantics change); B: compare in the program.
+- (b) a recessive stuff bit in the arbitration field that reads dominant
+  is neither a loss nor an error (tport takes a loss only at cells that
+  take a bit). Same A/B as (a).
+- (c) a dominant bit in our EOF is not detected: Tx_crc leaves at the EOF
+  word's start ("fault confinement simplified"). A: sample the EOF;
+  B: keep the simplification and narrow the monitor's claim.
+
+Witnesses: `core_frames_main.exe -failing can_tx` (v = 2,4,8,10,12,13,22,
+30,32,100-112; can_tx_ext v = 2,22,30,60,68,262-274), `-wire can_tx V`
+prints the run.
 
 ## 4. Programs and scenarios with no core version
 
 | item | old | status |
 |---|---|---|
 | push_pull (pp_a / pp_b: two push-pull drivers on one uio pin) | t_fanout_*: push_pull | owner: the core's one-driver-a-pin rule (Core.Wiring) |
-| dshot_bidir (esc_driver_bidir) | dshot_bidir.scn | to port |
-| until_odd (eth_reader) | until_odd.scn | to port |
+| dshot_bidir (esc_driver_bidir) | dshot_bidir.scn | ported: pulses.esc_driver_bidir; the scenario closed-loop (closed esc + peer: Peers.esc_bidir, the bench's ESC model; good / CRC flipped / no GCR code); e2e PASS at R5 (3 chips). Kept: ESC 2 only (quad_bidir, 4 ESCs: channels 8 > 6 at R5); the white-box read of not_gcr dropped (the telemetry carries it); a stop at 29000 (the RTL's Stamp after the reply lags the reference's by its decode, about 200 cycles a frame, a Stamp's window: the 4th frame fell past the RTL's end). Finding: from idle, a Nrzi read word's first bit (at its resync edge) reads 0 in the interpreter (against the idle level) and 1 in the RTL (against the level at the edge); the program does not check it |
+| until_odd (eth_reader) | until_odd.scn | ported: misc_paths.eth_reader (eth10's receiver's form at 20 cycles a bit: a hunting byte, a repeating one, ended by the carrier lost); e2e PASS at R5, the host values the old bench's (5 bytes, count 5). The old CRC (eok) never reached the host: not ported |
 | dsl/interp/test_ext: ps2_preload, ps2_pre, release_at_edge (the 3 with core programs) | old benches | exists: kept scenarios (W10a: e2e/scenarios) |
 | dsl/interp/test_ext: the other 36 (below) | old benches of old-DSL constructs (docs/studies/lang-ext.md), each on a program written for the construct | owner: no core program; see 4a |
 | dsl/heldout benches (16: mdb x4, sdi12, dht22 x4, pt2262 x2, knx x5) | old benches with models | to port: recorded as kept scenarios (the core has every program); see 4b |

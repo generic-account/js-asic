@@ -135,7 +135,7 @@ let flow b c inst ch words =
   | None ->
       let q = Queue.of_seq (List.to_seq words) in
       flow_qs := ((c, inst, ch), q) :: !flow_qs;
-      let rec go () = match Queue.peek_opt q with Some w when I.push c inst ch w -> ignore (Queue.pop q); go () | _ -> () in
+      let rec go () = match Queue.peek_opt q with Some w when I.room c inst ch >= (Hardcaml.Bits.width w + 15) / 16 && I.push c inst ch w -> ignore (Queue.pop q); go () | _ -> () in
       go ();
       b.pre <- b.pre @ [ go ]
 

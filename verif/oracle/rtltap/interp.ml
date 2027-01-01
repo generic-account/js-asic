@@ -118,7 +118,8 @@ let pop ?(w = 16) t inst ch =
     for _ = 1 to n do Chip.pop t.chip inst ch done;
     Some v
 
-let level t inst ch = C.level t.ci inst ch
+let room t inst ch = C.room t.ci inst ch
+let level ?(w = 16) t inst ch = C.level t.ci inst ch / ((w + 15) / 16)
 let fifo_flags t inst ch = C.fifo_flags t.ci inst ch
 
 let rtl_trace t = match t.chip.rtl with Some r -> Trace.events r.Rtl.trace | None -> []

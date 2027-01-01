@@ -81,7 +81,11 @@ let pop ?(w = 16) t inst ch =
 let ref_of (t : t) = t
 let fifo_flags = C.fifo_flags
 
-let level = C.level
+(* the words a push may add now *)
+let room = C.room
+
+(* host values waiting ([w] bits each: its words) *)
+let level ?(w = 16) t inst ch = C.level t inst ch / ((w + 15) / 16)
 
 let log_wire t wire =
   let r =

@@ -78,6 +78,8 @@ def targets_of(bench):
     """cs net -> (bench chip, instance) for the programs used here."""
     if "spi_target.cs_n" in bench.nets:  # spi_pair (the board test: two chip selects)
         return {"spi_target.cs_n": (0, "spi_target"), "spi_target#2.cs_n": (0, "spi_target#2")}
+    if "cs1" in bench.nets:  # spi_targets (gen: the model controller's two chip selects)
+        return {"cs1": (0, "spi_target"), "cs2": (0, "spi_target#2")}
     if "cs_n" in bench.nets and "mosi" in bench.nets:
         for chip, pin in bench.pins["cs_n"]:
             if pin == "ui2":

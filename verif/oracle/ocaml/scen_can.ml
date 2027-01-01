@@ -43,7 +43,7 @@ let can_classic st =
   I.start (chip bn 0) "can_node" "node";
   I.start (chip bn 1) "can_node" "node";
   (* per frame at most ~160 bits of 120 cycles, plus idle and intermission *)
-  let delivered () = I.level (chip bn 0) "can_node" "rx_frames" + I.level (chip bn 1) "can_node" "rx_frames" in
+  let delivered () = I.level ~w:99 (chip bn 0) "can_node" "rx_frames" + I.level ~w:99 (chip bn 1) "can_node" "rx_frames" in
   (try run_until ~limit:(4000 + (!total * 25_000)) bn (fun () -> delivered () >= !total) with Failure _ -> ());
   run bn 3000;
   for c = 0 to 1 do
@@ -77,7 +77,7 @@ let can_fd st =
   Tap.notef "frames" "%d" !total;
   I.start (chip bn 0) "can_fd_node" "node";
   I.start (chip bn 1) "can_fd_node" "node";
-  let delivered () = I.level (chip bn 0) "can_fd_node" "rx_heads" + I.level (chip bn 1) "can_fd_node" "rx_heads" in
+  let delivered () = I.level ~w:37 (chip bn 0) "can_fd_node" "rx_heads" + I.level ~w:37 (chip bn 1) "can_fd_node" "rx_heads" in
   (try run_until ~limit:(10_000 + (!bits_total * 480)) bn (fun () -> delivered () >= !total) with Failure _ -> ());
   run bn 8000;
   for c = 0 to 1 do

@@ -31,7 +31,7 @@ let core =
       progs "i2c" [ (I2c.node, [ ("scl", 150) ]) ];
       plain "usb_ls" [ Usb_ls.device ];
       plain "coded" [ Coded.m_sender; Coded.m_receiver; Coded.m_skipper; Coded.nrzi_sender; Coded.nrzi_receiver; Coded.stuff_sender; Coded.stuff_receiver; Coded.table_sender ];
-      plain "pulses" [ Pulses.strip; Pulses.esc_driver ];
+      plain "pulses" [ Pulses.strip; Pulses.esc_driver; Pulses.esc_driver_bidir ];
       plain "can" [ Can.can_node ];
       (* r5 W3d: BRS = 1 (tport 7's second pair), 500 kbit/s nominal, 2 Mbit/s
          data, sample points 75 % / 73 %; and TDC (shadow words on can_rx's
