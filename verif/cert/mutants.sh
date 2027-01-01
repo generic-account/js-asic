@@ -26,7 +26,7 @@ declare -A M=(
   [count-spill]='s/if r = 0 \&\& need e x > 1 then (/if false \&\& need e x > 1 then (/'
   [cond-clr]='s/reg = B.ca_clr; sub = 0; b = I (1 lsl centry e c)/reg = B.ca_clr; sub = 0; b = I (2 lsl centry e c)/'
   [on-drop]='s/List.iteri (fun i (ev, l) -> jump e (fun t -> B.On/List.iteri (fun i (ev, l) -> if false then jump e (fun t -> B.On/'
-  [idle-level]='s/emit e ~m:(Mseg 0) (B.Drv { p = k; level = (match c.idle with Low -> 0 | High -> 1 | Released -> 2) })/emit e ~m:(Mseg 0) (B.Drv { p = k; level = (match c.idle with Low -> 0 | High -> 0 | Released -> 2) })/'
+  [idle-level]='s/emit e ~m:(Mseg 0) (B.Drv { p = k; level = (match c.idle with Low -> 0 | High -> 1 | Released -> 2) })/emit e ~m:(Mseg 0) (B.Drv { p = k; level = (match c.idle with Low -> 1 | High -> 0 | Released -> 2) })/'
   [at-t-late]='s/| `T (At_t r) -> let x = opnd e 1 (R r) in emit e (B.Sett { ra = x })/| `T (At_t r) -> let x = opnd e 1 (Op (Add, R r, K 1)) in emit e (B.Sett { ra = x })/'
   [abort-drop]='s/^  emit e (B.Pabort { p = port e p });/  ignore (port e p);/'
   [out-late]='s/      emit e ~m:(Mword { n = nb; nhi; read; rep; last; alt }) (B.Out/      for _ = 1 to 300 do emit e B.Nop done; emit e ~m:(Mword { n = nb; nhi; read; rep; last; alt }) (B.Out/ ;; compile/core/core_time.ml:s/          if w > e - accept then (/          if false \&\& w > e - accept then (/'
@@ -34,7 +34,7 @@ declare -A M=(
   [in-late]='s/| `R d -> emit e (B.In { r = d; p = k; n = N n; al }); narrow/| `R d -> for _ = 1 to 150 do emit e B.Nop done; emit e (B.In { r = d; p = k; n = N n; al }); narrow/ ;; compile/core/core_time.ml:s/if lag > hi then raise/if false \&\& lag > hi then raise/'
 )
 # the boards a mutant is run on (default MUT_BOARDS, uart)
-declare -A MB=([drv-flip]=qspi.flash_reader [level-src]=misc_fuzz.neg_edger [abort-drop]=misc_fuzz.wait_leader [count-spill]=i2s.audio_tx [cond-clr]=misc_fuzz.rx1_receiver [on-drop]=misc_fuzz.on_starter [idle-level]=uart [at-t-late]=mdio.mdio_controller [out-late]="coded.m_sender coded.stuff_sender" [coder-din]="coded.m_sender coded.stuff_sender")
+declare -A MB=([drv-flip]=qspi.flash_reader [level-src]=misc_fuzz.neg_edger [abort-drop]=misc_fuzz.wait_leader [count-spill]=i2s.audio_tx [cond-clr]=misc_fuzz.rx1_receiver [on-drop]=misc_paths.watcher [idle-level]="spi.spi_controller glitch.glitcher" [at-t-late]=mdio.mdio_controller [out-late]=misc_fuzz.chars_sender [coder-din]="coded.m_sender coded.stuff_sender")
 names=${*:-narrow-drop in-align last-flag out-count od-flip idle-high ltu-cc in-late drv-flip level-src abort-drop count-spill cond-clr on-drop idle-level at-t-late out-late coder-din}
 mkdir -p "$OUT"
 for n in $names; do
