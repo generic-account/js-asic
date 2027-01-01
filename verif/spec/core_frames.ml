@@ -61,10 +61,11 @@ type subject = {
   lanes_line : string; (* a lanes line's slots (4 a cell) *)
   pop_restrict : (string * (S.t -> S.t)) list; (* the bound on a channel's words (as the monitor reads them): assumed *)
   stop_into : string list; (* end the path at the first entry of a block with one of these prefixes *)
+  slots : string list; (* pins whose segments are time slots (1-Wire): a low then a release of some length is a written bit (1: the low shorter), a low before a read word the read slot's start, a longer low a pulse *)
 }
 
-let subject ?(cuts = false) ?(stop_blocks = []) ?(stop_at = []) ?(cut_stops = 1) ?(zip = []) ?(chans = []) ?(states = []) ?(restrict = []) ?(start = []) ?(widths = []) ?(lanes_line = "-/lanes") ?(pop_restrict = []) ?(stop_into = []) ~name ~make ~tx ~bound ~fuel ~stop_after ~lines () =
-  { name; make; tx; bound; fuel; cuts; stop_after; stop_blocks; stop_at; cut_stops; lines; zip; chans; states; restrict; start; widths; lanes_line; pop_restrict; stop_into }
+let subject ?(cuts = false) ?(stop_blocks = []) ?(stop_at = []) ?(cut_stops = 1) ?(zip = []) ?(chans = []) ?(states = []) ?(restrict = []) ?(start = []) ?(widths = []) ?(lanes_line = "-/lanes") ?(pop_restrict = []) ?(stop_into = []) ?(slots = []) ~name ~make ~tx ~bound ~fuel ~stop_after ~lines () =
+  { name; make; tx; bound; fuel; cuts; stop_after; stop_blocks; stop_at; cut_stops; lines; zip; chans; states; restrict; start; widths; lanes_line; pop_restrict; stop_into; slots }
 
 exception Stop of ending
 exception Drop of string (* not a run of the world (a Get with nothing to take, a Wait with nothing to end it) *)
@@ -99,6 +100,8 @@ type ctx = {
   lostf : (int, S.t) Hashtbl.t; (* per port: the last arbitration word's loss (its flag) *)
   behind : (int, int) Hashtbl.t; (* a clocked port (Clock_in): the clock falls to its queued words' end (a word of n bits put on an idle port ends at the (n+1)-th) *)
   deferred : (string, tok list) Hashtbl.t; (* clock pin -> drives queued behind a running word, due at its next fall *)
+  slot_low : (int, int list) Hashtbl.t; (* a slots pin: the low segments put since it was released *)
+  low_line : (int, unit) Hashtbl.t; (* a slots pin last left low (a drive token given) *)
 }
 
 let solver = Frame_tok.solver
@@ -330,6 +333,7 @@ module Dfr = struct
     (match item with
      | Word { drive = true; _ } when lanes -> raise (CI.Unsupported "a driven lanes word")
      | Word { v; n; drive; read; rep; _ } ->
+         if List.mem p.p_name cx.sb.slots then Hashtbl.remove cx.slot_low p.p_id;
          let n = const_n cx (ev n) in
          let _, wd = Cmd.item ~where:"frames" ~coder ~lanes item ~v:(ev v) ~n ~len:(S.zero 16) ~follow:false in
          if read then Hashtbl.replace cx.queues p.p_id (Option.value ~default:[] (Hashtbl.find_opt cx.queues p.p_id) @ [ { rid = id; n; rep; drive; arb = (match item with Word { check = `Arb; _ } -> true | _ -> false); wd; taken = 0 } ])
@@ -338,6 +342,22 @@ module Dfr = struct
            for j = 0 to n - 1 do
              slot cx p ~oe:(S.of_bool drive) ~tx:(if drive then S.bit wd j else S.fls) ~rx:(fresh cx (Printf.sprintf "rx[%s]" p.p_name) 1)
            done
+     | Seg { level; len } when List.mem p.p_name cx.sb.slots -> (
+         let len = Option.value ~default:0 (S.to_int (ev len)) in
+         let lows = Option.value ~default:[] (Hashtbl.find_opt cx.slot_low p.p_id) in
+         match level with
+         | `Low -> Hashtbl.replace cx.slot_low p.p_id (lows @ [ len ])
+         | `Released -> (
+             Hashtbl.remove cx.slot_low p.p_id;
+             match lows with
+             | [ lo ] when len > 0 -> slot cx p ~oe:S.tru ~tx:(S.of_bool (lo < len)) ~rx:(fresh cx (Printf.sprintf "rx[%s]" p.p_name) 1)
+             | _ :: _ -> emit cx (Drv (p.p_name, Low)); emit cx (Drv (p.p_name, Released))
+             | [] -> if Hashtbl.mem cx.low_line p.p_id then (Hashtbl.remove cx.low_line p.p_id; emit cx (Drv (p.p_name, Released))))
+         | `High | `Follow _ ->
+             Hashtbl.remove cx.slot_low p.p_id;
+             if lows <> [] then emit cx (Drv (p.p_name, Low));
+             Hashtbl.remove cx.low_line p.p_id;
+             if level = `High then emit cx (Drv (p.p_name, High)))
      | Seg { level; _ } -> (
          let drv l =
            (* a segment queued behind a word on a port clocked by a pin
@@ -459,11 +479,34 @@ module T = CI.Make (Dfr)
 
 let mk_ctx sb script =
   { sb; toks = []; pc = []; script; taken = []; alts = []; coders = Hashtbl.create 8; queues = Hashtbl.create 8; outst = Hashtbl.create 8; nid = 0; entries = Hashtbl.create 8; cnt = Hashtbl.create 16; memo = Hashtbl.create 32; instant = 0; pend = []; fired = None; checked = [];
-    steps = 0; msgs = 0; cut = 0; fits = []; zipped = Hashtbl.create 2; lostf = Hashtbl.create 2; behind = Hashtbl.create 2; deferred = Hashtbl.create 2 }
+    steps = 0; msgs = 0; cut = 0; fits = []; zipped = Hashtbl.create 2; lostf = Hashtbl.create 2; behind = Hashtbl.create 2; deferred = Hashtbl.create 2; slot_low = Hashtbl.create 2; low_line = Hashtbl.create 2 }
 
 (* the paths of a subject's transaction *)
+(* a slots pin's written bit: If (e, a 1's slot, a 0's slot) (the low
+   shorter than the release in the first, longer in the second) is the
+   slot of bit e, one 1-bit driven word whose token is that slot (the Seg
+   decode, without a path per value of e) *)
+let slot_words (sb : subject) (pr : Core.process) =
+  let seg_slot = function
+    | [ Core.Put (p, Seg { level = `Low; len = K a }, None); Put (p', Seg { level = `Released; len = K b }, None) ] when p.p_id = p'.p_id && List.mem p.p_name sb.slots -> Some (p, a < b)
+    | _ -> None
+  in
+  let rec stmts l =
+    List.map
+      (function
+        | Core.If (e, a, b) as st -> (
+            match (seg_slot a, seg_slot b) with
+            | Some (p, true), Some (p', false) when p.p_id = p'.p_id ->
+                Core.Put (p, Word { v = e; n = K 1; drive = true; read = false; check = `No; rep = false; last = false; raw = false; alt = false }, None)
+            | _ -> ( match st with If (e, a, b) -> If (e, stmts a, stmts b) | s -> s))
+        | s -> s)
+      l
+  in
+  if sb.slots = [] then pr
+  else { pr with transactions = List.map (fun (t : Core.transaction) -> { t with blocks = List.map (fun (b : Core.block) -> { b with body = stmts b.body }) t.blocks }) pr.transactions }
+
 let paths (sb : subject) : path list * string list =
-  let pr = marked (sb.make ()) in
+  let pr = marked (slot_words sb (sb.make ())) in
   Dfr.pr_of := (fun () -> pr);
   let tr = match List.find_opt (fun (t : Core.transaction) -> t.tr_name = sb.tx) pr.transactions with Some t -> t | None -> failwith ("core frames: no transaction " ^ sb.tx) in
   (* params and vars: symbols of their width, named as the monitors read them *)
@@ -584,6 +627,10 @@ let subjects =
       ~restrict:[ ("first_slot", Frames.le 16 512); ("footprint", Frames.le 16 512) ] ();
     subject ~name:"i2c_ctrl" ~make:B.I2c.node ~tx:"read_register" ~bound:"the transaction; a lost address byte to the target role's first block" ~fuel:600 ~stop_after:99 ~stop_into:[ "l:" ]
       ~lines:[ ("sda", "sda/sda") ] ~chans:[ ("read_data", 8); ("writes", 16) ] ();
+    subject ~name:"ow_command" ~make:B.Onewire.master ~tx:"command" ~bound:"writes <= 1, reads <= 2; every ROM command, crc_last; pullup 0 or up to 4000 cycles (longer: the same, counted down in a loop: timing); standard speed at the start" ~fuel:600 ~stop_after:99
+      ~start:[ ("fast", 0) ] ~restrict:[ ("writes", Frames.le 8 1); ("reads", Frames.le 8 2); ("pullup", Frames.le 16 4000); ("pullup#1", fun v -> S.eq v (S.zero v.width)) ] ~slots:[ "dq" ] ~lines:[ ("dq", "dq/dq") ] ~chans:[ ("tx_bytes", 8); ("rx_bytes", 8) ] ();
+    subject ~name:"ow_search" ~make:B.Onewire.master ~tx:"search_first" ~bound:"search_first: the command and the first 4 id bits; either speed" ~fuel:600 ~stop_after:99
+      ~stop_at:[ ("idx", 5) ] ~states:[ ("f:bit2", "0") (* the id-bit loop: the old machine's state 0 *) ] ~slots:[ "dq" ] ~lines:[ ("dq", "dq/dq") ] ();
     subject ~name:"qspi_poll" ~make:B.Qspi.flash_reader ~tx:"wait_ready" ~bound:"max_polls <= 2" ~fuel:100 ~stop_after:99 ~lines:[ ("io0", "io0/io1") ] ~restrict:[ ("max_polls", Frames.le 16 2) ] () ]
 
 (* ---------------- concrete runs on a bus (CAN) ----------------
@@ -761,6 +808,8 @@ let monitors : (string * string * (path -> (string * S.t) list) * (path -> S.t l
     ("qspi_poll", "status poll: CS#, 05h, WIP", Frames.Qspi.poll, None);
     ("spi_ctrl", "mode 0 controller: CS frames 8 bits MSB first, both ways", Frames.Spi.controller, None);
     ("dmx_rx", "receiver: START code filter, slot window, framing, short MAB", Frames.Dmx.rx, None);
+    ("ow_command", "reset/presence, ROM command LSB first, ROM id, writes, reads, CRC-8, strong pullup", Frames.Onewire.command, None);
+    ("ow_search", "search: F0/EC, per id bit two reads and the direction written", Frames.Onewire.search, None);
     ("i2c_ctrl", "register read: S addr A reg A Sr addr A data N P; NACK, arbitration, busy, stretch", Frames.I2c.read_register, Some Frames.I2c.assume) ]
 
 let teeth_of (r : Jsverif.Report.t) (t : Jsverif.Report.t) =
