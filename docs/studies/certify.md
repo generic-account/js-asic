@@ -261,8 +261,144 @@ three images the brief names:
 - wiegand and sent are not closed by cc-only changes: wiegand is mode
   multiplication, and sent is solver hardness per query, not the
   number of paths.
-The recommendation and the A/B are in the hand-back (invariants emitted
-by corec / core_time against cc-only precision work).
+A was chosen (the coordinator, 2027-01-01): section 2.3.
+
+### 2.3 r5 W11: invariants in the certificate (A), witness replay
+
+The sweep at dsl-v4 940ba8a plus r5-w11 (132 certificates, R5, burst, 600
+s each): 79 PROVED, 25 REFUTED, 8 timeouts, 11 UNSUPPORTED, 9 unchecked.
+W5g's 33a3b44 fixed long_timer, saturator and wider; can_fd_node and
+can_fd_brs_node now get certificates (a timeout; a second rate pair).
+runtest passes at the default environment.
+
+The emission (Core_inv, compile/core): the schedule check runs once more
+at the image's slots with one hook (Core_time.observe: every state it
+reaches). The certificate then carries, per ISA pc:
+- `inv <pc> r<k> lo hi`: a loop counter's values (kv) hulled over the
+  states, and a var's home within the var's width where it is live;
+- `inv <pc> T lo hi`: T after the check's lnow, where every state has one;
+- `dead <pc> mask`: the registers, T and the flags that no path from the
+  pc reads before writing.
+
+cc (CC_INV=1): a new mode starts at the hints (a dead slot Free, unless a
+term or a home names it; a counter or a home at its range), and a slot
+that grows at a join goes straight to the tightest hint holding it.
+Still only a widening: every cut is checked covered by its mode, so a
+wrong hint costs precision or time, never soundness.
+
+Measured:
+- the same 132 verdicts on and off. dmx512.receiver 378 -> 293 s;
+  onewire_device 200 -> 451 s (Free slots fork more paths);
+- wiegand: joins 26 -> 4 (the registers start at their fixed point),
+  but it still times out. The cost is paths per mode: one Pulse mode's
+  exploration is 625 runs of about 0.35 s, from the Fault On's race at
+  every blocking op, the host's room at each report's two Pushes, and
+  the chunked 1.5 M-cycle Within. Hints on slots do not cut paths;
+- sent: the slow queries (11-58 s each) are on the path from the start,
+  before any cut, so an invariant at a cut cannot reach them. They are
+  bit-vector queries over shift-add multiples of the run-time phases,
+  with T's grid mod 8;
+- a bug found on the way (fixed, always on): a threshold of 2^16 on a
+  16-bit slot wrapped to 0 in the cover check, so the join never
+  covered the state. wiegand had no fixed point at CC_WIDEN=0 because of
+  it. A bound past the slot's width now holds of every value.
+
+So A as hints on the mode's slots does not close the timeouts. What would:
+- wiegand, biss, i2c_node, i2s audio_tx: fewer paths per mode. That
+  means summarising a race (an armed On against a blocking op: one path
+  with the On's slot a range, not one per op), the way chain_summary
+  already summarises a long Within;
+- sent: times over integers (LIA) for the phase multiples, or a Lin-level
+  decision (interval arithmetic over the phases' ranges) before the
+  bit-vector solver.
+
+Witness replay (the owner's rule: a REFUTED replays or it is a cc bug):
+- CC_WIT=DIR makes cc write each REFUTED's model to
+  `<board>.<inst>.cwit` (params, the vars' starting values, the host's
+  words, every other symbol);
+- `e2e_run cwit:<file>` replays it with Gen's bench. The params take the
+  model's values, and the one host channel's words are pushed at the
+  model's data cycles (data#k - c#0). A FAIL is REPLAYED.
+
+misc_fuzz.s_sender's "continues the item before (queued)" replays: the
+host's third word comes at 656, the ISA's OUT misses the running word's
+end, and the RTL raises an underrun that the reference does not. This is
+the class core_time's header names: an external event just before a
+queued item's end leaves the reference in time and the chip late; the
+check does not refuse it. It needs a window decision (a lag for a Put
+after an external wait, as Window.take has), not a cc fix.
+
+Every REFUTED replayed (burst, 25 witnesses):
+- FAIL, so REPLAYED (4): misc_fuzz.s_sender, misc.fb_sender,
+  can.can_node and pulses.esc_driver_bidir. The last two fail near the
+  bench's 100000-cycle end, so they still need their plain gen: run to
+  tell a replay from the bench;
+- PASS, not reproduced (17). Mostly receivers: the bench makes none of
+  the model's line world (cells, edges, levels), and its peer sends none
+  (0 pin changes on m_receiver, nrzi_receiver, eth_rx, fb_receiver,
+  s_receiver, audio_rx, ir_rx, target_reader);
+- no verdict (4): a multi-instance board's file name (probe_and_can,
+  spi_pair) is not mapped to its registry key yet.
+
+Next for the replay: the model's line world as the bench's drive. Each
+cc symbol of the world (a cell's read, an edge's cycle, a level at an
+instant) would be logged with its pin and time, so a scenario (.scn:
+levels per cycle, the host's calls) can be written from the model.
+
+### 2.4 r5 W11: the 32-bit times wrapped (spurious REFUTEDs), the replay's key
+
+Six REFUTEDs were cc's own bug. Each world delay was bounded (2^28 after
+its `from`), but a chain of 16 resync reads, each 2^28 after the one
+before, spans 2^32, so the times wrap and the orders the obligations read
+are wrong. The witnesses showed it: reads 2^28 apart, and no model with
+delays under 2^20. Now every event of a run between two cuts is within
+2^29 cycles (9 s) of the run's first time, a world assumption the header
+states.
+
+Sweep (burst, 132 certificates; before is 2.3's):
+
+| | before | after |
+|---|---|---|
+| PROVED | 79 | 85 |
+| REFUTED | 25 | 9 |
+| timeout | 8 | 14 |
+| UNSUPPORTED | 11 | 15 |
+
+- Now PROVED: coded.nrzi_receiver, misc.fb_receiver (203 s),
+  misc_fuzz.s_receiver (188 s), misc_lower.target_reader (238 s),
+  smbus.smb_target, spi.mode1_target (485 s). Every prior PROVED stays.
+  Mutants: 17/18 killed as before (count-spill still times out).
+- Now a timeout (were REFUTED through the wrap): can_node x2, i2s
+  audio_rx, spi_target x3.
+- Now UNSUPPORTED: coded.m_receiver, eth_rx x2, misc_paths.eth_reader
+  ("a coded word with no end within N cells": a world whose cells never
+  end the word, code violations forever; the cell unroll needs a cut).
+
+Also:
+- a REFUTED's witness is the smallest the solver finds with every world
+  delay under 2^8 .. 2^20, where there is one;
+- cc's queries are cached by term (they are hash-consed, and a run's
+  symbols are named the same on every run). On wiegand that is 5400 hits
+  in 120 s, but only 12% more runs;
+- feasibility queries ask no model (Smt.Solver.check ~model:false);
+- the .cwit carries the registry key (`key`), so probe_and_can and
+  spi_pair replay.
+
+The 9 REFUTEDs replayed:
+- REPLAYED: misc.fb_sender (its plain gen: passes) and misc_fuzz.s_sender
+  (its plain gen fails too, later-start latency);
+- pulses.esc_driver_bidir: its plain gen fails too (a telemetry pop).
+  Not separated from the bench;
+- not reproduced: dali.controller, ir_rx, ir_tx, ps2.keyboard_device,
+  ps2_host, pulses.strip. Their worlds are line levels and edges, which
+  the bench does not drive from the model yet;
+- can_node's earlier "replay" was the bench's end: its plain gen fails
+  the same way at cycle 100155. It is now a timeout, no witness.
+
+The timeouts' forks: on wiegand, 63% of the forks are at the two report
+PUSHes (the host's room against now, the On's slot and T), not at the On
+race. One path per room order is the cost; a summary there (room before
+the issue / after it, one path each) is the next step.
 
 ## 3. The Get's timing: Core.Window.take
 

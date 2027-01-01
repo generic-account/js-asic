@@ -43,7 +43,9 @@
      fresh symbols, the same to both sides (the thread's reads in the
      cycles after an event see what the core sees at the event: the
      schedule check's "external events at now, the worst case"); host
-     words and run lengths below 2^28 cycles; a param within its width
+     words and run lengths below 2^28 cycles; every event of a run
+     between two cuts within 2^29 cycles of the run's first time (so
+     the 32-bit times never wrap); a param within its width
      (a range the program requires, Lib.require, is its own branch to
      End, and a mode keeps it where it holds at the cut).
 
@@ -212,13 +214,15 @@ type cert = {
   wins : (int * string) list;
   conds : (int * (string * string * int * int * int * int)) list; (* local entry -> a, b, lut, mode, thr, ts (as the image loads it) *)
   slots : int option;
+  invs : (int * string * int * int) list; (* cert [inv]: per ISA pc a slot's range (Core_inv: hints) *)
+  dead : (int * int) list; (* cert [dead]: per ISA pc the registers no path reads before writing (bits 0..7) *)
   pmap : int -> int; (* the certificate's pins (ops, pin and boot lines) to the ports cc runs them on *)
 }
 
 let read_cert file =
   let ic = open_in file in
   let words = ref [] in
-  let c = ref { file; board = ""; instance = ""; process = ""; ops = [||]; entries = []; labels = []; homes = []; pins = []; chans = []; cents = []; flags = []; polys = []; tables = []; take = None; abort = None; tdata = Hashtbl.create 8; stretch = []; wins = []; conds = []; slots = None; pmap = Fun.id } in
+  let c = ref { file; board = ""; instance = ""; process = ""; ops = [||]; entries = []; labels = []; homes = []; pins = []; chans = []; cents = []; flags = []; polys = []; tables = []; take = None; abort = None; tdata = Hashtbl.create 8; stretch = []; wins = []; conds = []; slots = None; invs = []; dead = []; pmap = Fun.id } in
   let i = int_of_string in
   (try
      while true do
@@ -241,6 +245,8 @@ let read_cert file =
        | [ "stretch"; k; n ] -> c := { !c with stretch = !c.stretch @ [ (i k, if n = "any" then None else Some (i n)) ] }
        | "win" :: a :: kind :: _ -> c := { !c with wins = !c.wins @ [ (i a, kind) ] }
        | [ "cond"; j; a; b; lut; m; thr; ts ] -> c := { !c with conds = !c.conds @ [ (i j, (a, b, i lut, i m, i thr, i ts)) ] }
+       | [ "dead"; a; m ] -> c := { !c with dead = (i a, i m) :: !c.dead }
+       | [ "inv"; a; n; lo; hi ] -> c := { !c with invs = (i a, n, i lo, i hi) :: !c.invs }
        | [ "slots"; k ] -> c := { !c with slots = (if k = "none" then None else Some (i k)) }
        | _ -> ()
      done
@@ -280,10 +286,20 @@ let solver = lazy (S.Solver.create ~name:(match Sys.getenv_opt "JS_SMT" with Som
 let n_queries = ref 0
 
 let slow = ref 0.
+(* the answers by query (terms are hash-consed, and a path's symbols are
+   named the same on every run: a run re-asks its prefix's obligations and
+   forks); CC_QCACHE=0 off *)
+let qcache : (int, S.Solver.answer) Hashtbl.t = Hashtbl.create 4096
+let use_qcache = Sys.getenv_opt "CC_QCACHE" <> Some "0"
+let n_hits = ref 0
 let check q =
+  match (if use_qcache then Hashtbl.find_opt qcache q.S.id else None) with
+  | Some r -> incr n_hits; r
+  | None ->
   incr n_queries;
   let t0 = Unix.gettimeofday () in
-  let r = S.Solver.check (Lazy.force solver) q in
+  let r = S.Solver.check ~model:false (Lazy.force solver) q in
+  if use_qcache then Hashtbl.replace qcache q.S.id r;
   let dt = Unix.gettimeofday () -. t0 in
   slow := !slow +. dt;
   if trace > 1 && dt > 0.3 then Printf.eprintf "  slow query %.2f s (%d terms on the path)\n%!" dt (List.length p.pc);
@@ -332,6 +348,8 @@ let slice c pc =
 
 let feasible c = match check (S.ands (c :: slice c p.pc)) with S.Solver.Unsat -> false | _ -> true
 
+let cur_pc = ref 0 (* the ISA op being paired (traces) *)
+
 let choose c =
   match S.to_bool c with
   | Some b -> b
@@ -344,12 +362,16 @@ let choose c =
           b
       | [] ->
           let t = feasible c and f = feasible (S.bnot c) in
-          let b = match (t, f) with true, true -> if trace > 2 then Printf.eprintf "  fork %s\n%!" (let x = S.show c in String.sub x 0 (min 200 (String.length x))); p.alts <- List.rev (false :: p.taken) :: p.alts; true | true, false -> true | false, true -> false | false, false -> true in
+          let b = match (t, f) with true, true -> if trace > 2 then Printf.eprintf "  fork [op %d] %s\n%!" !cur_pc (let x = S.show c in String.sub x 0 (min 200 (String.length x))); p.alts <- List.rev (false :: p.taken) :: p.alts; true | true, false -> true | false, true -> false | false, false -> true in
           p.taken <- b :: p.taken;
           p.pc <- (if b then c else S.bnot c) :: p.pc;
           b)
 
 let valid c = not (feasible (S.bnot c))
+
+(* a REFUTED's model (the solver's values of the path's symbols), for
+   the witness file (CC_WIT) *)
+let wit_model : (string * string) list option ref = ref None
 
 (* a value of v on the path (a model's) *)
 let model_val (v : S.t) =
@@ -365,7 +387,6 @@ let model_val (v : S.t) =
       | _ -> None)
 
 let assume c = match S.to_bool c with Some true -> () | _ -> p.pc <- c :: p.pc
-let cur_pc = ref 0 (* the ISA op being paired (traces) *)
 let oblige name c = match S.to_bool c with Some true -> () | _ -> p.obl <- ((if trace > 0 then Printf.sprintf "%s [op %d]" name !cur_pc else name), c) :: p.obl
 
 let fresh_name base =
@@ -377,10 +398,19 @@ let fresh base w = S.var (fresh_name base) w
 
 (* a fresh cycle at or after [from] (by less than 2^28: the world's
    assumption, events within 4.5 s of each other) *)
+(* the world's delays on this path (for a witness's small model) *)
+let deltas : S.t list ref = ref []
+(* the path's first time: every event of a run between two cuts within
+   2^29 cycles (9 s) of it. Without it a chain of events each 2^28 after
+   the one before (16 resync reads) wraps the 32-bit times, and the
+   orders the obligations read are wrong (a spurious REFUTED) *)
+let origin : Lin.t option ref = ref None
 let ftime ~(from : Lin.t) base =
   let x = Lin.v (fresh_name base) in
   let d = Lin.to_smt (Lin.sub x from) in
   assume (S.ult d (Lin.tc span));
+  (match !origin with None -> origin := Some from | Some o -> assume (S.ult (Lin.to_smt (Lin.sub x o)) (Lin.tc (1 lsl 29))));
+  deltas := d :: !deltas;
   x
 
 (* a <= b, decided (forked) *)
@@ -1795,6 +1825,10 @@ let facts_of (r : raw) (m : mode) =
     | Const x -> S.eq v (k v.width x)
     | Rng (lo, hi) ->
         let le a b = if signed then sle a b else S.ule a b in
+        (* a bound past the width's range (a threshold of 2^16 on a 16-bit
+           register) holds of every value: dropped, not wrapped *)
+        let lo = match lo with Some l when (not signed) && l <= 0 -> None | Some l when signed && l <= - (1 lsl (v.width - 1)) -> None | l -> l in
+        let hi = match hi with Some h when (not signed) && h >= (1 lsl v.width) - 1 -> None | Some h when signed && h >= (1 lsl (v.width - 1)) - 1 -> None | h -> h in
         S.band (match lo with Some l -> le (k v.width l) v | None -> S.tru) (match hi with Some h -> le v (k v.width h) | None -> S.tru)
     | Free | Same _ | Term _ -> S.tru
   in
@@ -1948,7 +1982,7 @@ let covers (m : mode) (s : mode) =
   && List.length s.prng = List.length m.prng
   && List.for_all2 (fun (_, a, b) (_, c, d) -> le_av a c && le_av b d) s.prng m.prng
 
-let widen = 3
+let widen = match Sys.getenv_opt "CC_WIDEN" with Some v -> int_of_string v | None -> 3
 
 (* widening to thresholds: a bound that moves goes to the next of
    0, +-1, +-16, +-256, ... +-2^24 past it (then none): a loop's lag
@@ -2010,12 +2044,55 @@ let join_tv ~wide a b =
   in
   { lin; rng }
 
+(* the certificate's invariants (Core_inv, from the schedule check at
+   the image's slots). [dead]: registers no path from the ISA pc reads
+   before writing: Free in a new mode (a loop's temporaries do not climb
+   one join at a time). [inv]: a slot's range at the pc (a loop counter's
+   values, a branch's bounds, T after now): where a join grows a slot
+   still inside it, the slot goes to it at once, not to the next
+   threshold. Both only widen: every cut is still checked against its
+   mode. CC_INV=1: on (off by default: measured, docs/studies/certify.md 2.3) *)
+let use_inv = Sys.getenv_opt "CC_INV" = Some "1"
+let inv_cert : cert option ref = ref None
+let hints_at ipc = match !inv_cert with Some c when use_inv -> List.filter_map (fun (a, n, lo, hi) -> if a = ipc then Some (n, (lo, hi)) else None) c.invs |> List.sort (fun (_, (a, b)) (_, (c, d)) -> compare (b - a) (d - c)) | _ -> []
+let hinted (cert : cert) (m : mode) =
+  if not use_inv then m
+  else
+    let dm = Option.value ~default:0 (List.assoc_opt m.ipc cert.dead) in
+    (* bits 0..7 the registers, 8 T, 9 the flags *)
+    let is_dead n = (String.length n = 2 && n.[0] = 'r' && (match int_of_string_opt (String.sub n 1 1) with Some k -> dm land (1 lsl k) <> 0 | None -> false)) || (n = "tt" && dm land 0x100 <> 0) || (n = "fl" && dm land 0x200 <> 0) in
+    if trace > 0 && dm <> 0 then Printf.eprintf "  dead at isa %d: %x\n%!" m.ipc dm;
+    (* a slot another slot's term names keeps its value (the term is
+       over it), and so does a var's home *)
+    let named = List.concat_map (fun (_, _, av) -> match av with Term t -> List.filter_map (fun x -> if x.[0] = '@' then Some (String.sub x 1 (String.length x - 1)) else None) (term_vars t) | Same h -> [ h ] | _ -> []) m.bv in
+    let is_dead n = is_dead n && not (List.mem n named) in
+    let hs = hints_at m.ipc in
+    let bv = List.map (fun (n, w, av) ->
+      if is_dead n then (n, w, Free)
+      else match (av, List.find_opt (fun (n', r) -> n' = n && le_av av (Rng (Some (fst r), Some (snd r)))) hs) with
+        | (Const _ | Rng _), Some (_, (lo, hi)) -> (n, w, if lo <= 0 && hi >= 0xFFFF then Free else if lo = hi then Const lo else Rng (Some lo, Some hi))
+        | _ -> (n, w, av)) m.bv in
+    let tm = List.map (fun (n, tv) -> if n = "T" && dm land 0x100 <> 0 then (n, { lin = None; rng = (None, None) }) else (n, tv)) m.tm in
+    { m with bv; tm }
+
 let join (m : mode) (s : mode) =
   let wide = m.joins >= widen in
+  let hs = hints_at m.ipc in
+  (* the tightest hint that holds the grown slot *)
+  let to_hint n a j = match j with
+    | (Const _ | Rng (Some _, Some _)) when not (le_av j a) -> (
+        match List.find_opt (fun (n', (lo, hi)) -> n' = n && le_av j (Rng (Some lo, Some hi))) hs with
+        | Some (_, (lo, hi)) -> if lo <= 0 && hi >= 0xFFFF then Free else if lo = hi then Const lo else Rng (Some lo, Some hi)
+        | None -> j)
+    | _ -> j
+  in
+  let join_av ~wide a b = join_av ~wide a b in
   let prng = if List.length m.prng = List.length s.prng then List.map2 (fun (n, a, b) (_, c, d) -> (n, join_av ~wide a c, join_av ~wide b d)) m.prng s.prng else unsup "phases at one cut and not at another" in
   { m with
-    bv = List.map2 (fun (n, w, a) (_, _, b) -> (n, w, join_av ~wide a b)) m.bv s.bv;
-    tm = List.map2 (fun (n, a) (_, b) -> (n, join_tv ~wide a b)) m.tm s.tm;
+    bv = List.map2 (fun (n, w, a) (_, _, b) -> (n, w, let j = join_av ~wide:false a b in let h = to_hint n a j in if h != j then h else join_av ~wide a b)) m.bv s.bv;
+    tm = List.map2 (fun (n, a) (_, b) -> (n, match (n, List.assoc_opt "T" hs, join_tv ~wide:false a b) with
+      | "T", Some (lo, hi), ({ lin = Some l; rng = (Some x, Some y) } as j) when l.Lin.m = [] && x >= lo && y <= hi && not (le_tv j a) -> { j with rng = (Some lo, Some hi) }
+      | _ -> join_tv ~wide a b)) m.tm s.tm;
     cfg_ok = List.map2 (fun (n, a) (_, b) -> (n, a && b)) m.cfg_ok s.cfg_ok;
     prng;
     joins = m.joins + 1 }
@@ -2673,6 +2750,8 @@ let reset_path script =
   p.alts <- [];
   p.pc <- [];
   p.obl <- [];
+  deltas := [];
+  origin := None;
   Hashtbl.reset p.cnt
 
 exception Refute of string
@@ -2722,7 +2801,16 @@ let run_once (mk : unit -> prod * T.thread) =
         match S.Solver.check (Lazy.force solver) (S.ands (S.bnot c :: p.pc)) with
         | S.Solver.Unsat -> () (* the sliced query's sat: the path has no run *)
         | r ->
+        (* a small model where there is one (the world's delays each under
+           2^k): a witness the replay can run *)
+        let r =
+          let small k = S.ands (List.map (fun d -> S.ult d (S.of_int ~width:d.S.width (1 lsl k))) !deltas) in
+          match List.find_map (fun k -> match S.Solver.check (Lazy.force solver) (S.ands (small k :: S.bnot c :: p.pc)) with S.Solver.Sat _ as r' -> Some r' | _ -> None) [ 8; 12; 16; 20 ] with
+          | Some r' -> r'
+          | None -> r
+        in
         let m = match r with S.Solver.Sat m -> m | _ -> [] in
+        wit_model := Some m;
         let vals = String.concat " " (List.filter_map (fun (x, v) -> if String.length x < 40 then Some (sp "%s=%d" x (int_of_string ("0b" ^ v) |> fun k -> if String.length v = 32 then to_signed 32 k else k)) else None) m) in
         raise (Refute (sp "%s\n  where %s" name vals))))
     p.obl;
@@ -2739,13 +2827,44 @@ let paths mk ~on_cut =
     incr n;
     let t0 = Unix.gettimeofday () and q0 = !n_queries and s0 = !slow in
     (match run_once mk with Cut_at r -> on_cut r | Ended | Unsup_at _ -> ());
-    if trace > 0 then Printf.eprintf " run %d: %.1f s, %d queries (%.1f s solving), %d forks\n%!" !n (Unix.gettimeofday () -. t0) (!n_queries - q0) (!slow -. s0) (List.length p.taken);
+    if trace > 0 then Printf.eprintf " run %d: %.1f s, %d queries (%.1f s solving, %d cached), %d forks\n%!" !n (Unix.gettimeofday () -. t0) (!n_queries - q0) (!slow -. s0) !n_hits (List.length p.taken);
     todo := p.alts @ !todo
   done;
   !n
 
+(* a refutation found without an obligation's model: the path's *)
+let path_model () = if !wit_model = None then match S.Solver.check (Lazy.force solver) (S.ands p.pc) with S.Solver.Sat m -> wit_model := Some m | _ -> ()
+
+(* CC_WIT=DIR: a REFUTED's witness, DIR/<board>.<instance>.cwit, for
+   the replay on the RTL against the reference (e2e cwit:<key>, gen's
+   bench with these values): the finding, then the model's params
+   (param <name> <v>), the vars' starting values (var), the host's words
+   in order per channel (host <chan> <v>), and every other symbol (sym:
+   times, the world's levels and cells: what the replay does not set) *)
+let write_wit (cert : cert) why =
+  match (Sys.getenv_opt "CC_WIT", !wit_model) with
+  | Some dir, Some m ->
+      (try Sys.mkdir dir 0o755 with Sys_error _ -> ());
+      let f = Filename.concat dir (sp "%s.%s.cwit" cert.board cert.instance) in
+      Out_channel.with_open_text f (fun oc ->
+          Printf.fprintf oc "key %s\n" cert.process;
+          Printf.fprintf oc "refuted %s\n" (String.concat " " (String.split_on_char '\n' why));
+          let v b = int_of_string ("0b" ^ b) in
+          let split x = match String.index_opt x '#' with Some i -> (String.sub x 0 i, int_of_string (String.sub x (i + 1) (String.length x - i - 1))) | None -> (x, 0) in
+          let pre a x = String.length x > String.length a && String.sub x 0 (String.length a) = a in
+          let rest x a = String.sub x (String.length a) (String.length x - String.length a) in
+          List.sort (fun (a, _) (b, _) -> compare (split a) (split b)) m
+          |> List.iter (fun (x, b) ->
+                 let n, k = split x in
+                 if pre "param." n then Printf.fprintf oc "param %s %d\n" (rest n "param.") (v b)
+                 else if pre "var." n then Printf.fprintf oc "var %s %d\n" (rest n "var.") (v b)
+                 else if pre "host." n then Printf.fprintf oc "host %s %d %d\n" (rest n "host.") k (v b)
+                 else Printf.fprintf oc "sym %s %d\n" x (v b)))
+  | _ -> ()
+
 let prove (cert : cert) (pr : Core.process) =
   set_thresholds cert pr;
+  inv_cert := Some cert;
   let modes : (string, mode) Hashtbl.t = Hashtbl.create 16 in
   let work = Queue.create () in
   let npaths = ref 0 in
@@ -2755,12 +2874,13 @@ let prove (cert : cert) (pr : Core.process) =
     if trace > 1 then Printf.eprintf "  cut %s base %s (from %s)\n%!" (String.sub key 0 (min 30 (String.length key))) (match List.assoc_opt "base" r.r_tm with Some l -> Lin.show l ^ " now " ^ (match !cur with Some px -> Lin.show px.c | None -> "") | None -> "-") (String.concat ">" (List.rev_map (fun x -> String.sub x 0 (min 12 (String.length x))) (List.filteri (fun i _ -> i < 4) (match !cur with Some px -> px.visited | None -> []))));
     match Hashtbl.find_opt modes key with
     | None ->
-        let s = abstract r ~like:None in
+        let s = hinted cert (abstract r ~like:None) in
         Hashtbl.replace modes key s;
         Hashtbl.replace mode_points (List.hd (String.split_on_char '|' key)) ();
         Queue.add key work;
         if trace > 0 then Printf.eprintf "new mode %s\n%!" (show_mode s)
     | Some m when valid (facts_of r m) -> ()
+    | Some m when List.length m.bv <> List.length r.r_bv || List.length m.tm <> List.length r.r_tm || List.length m.prng <> List.length r.r_ph -> unsup "two shapes at one cut %s" key
     | Some m ->
         let s = abstract r ~like:(Some m) in
         if not (same_struct s m) then unsup "two shapes at one cut %s" key;
@@ -2783,8 +2903,8 @@ let prove (cert : cert) (pr : Core.process) =
     if trace > 0 then Hashtbl.iter (fun _ m -> Printf.eprintf "mode %s\n" (show_mode m)) modes;
     Proved (Hashtbl.length modes, !npaths)
   with
-  | Refute why -> Refuted why
-  | Mismatch why -> Refuted ("structure: " ^ why)
+  | Refute why -> path_model (); Refuted why
+  | Mismatch why -> path_model (); Refuted ("structure: " ^ why)
   | Unsup why -> Unsupported why
   | CI.Unsupported why -> Unsupported why
 
@@ -2894,6 +3014,7 @@ let () =
         | None -> Unsupported ("no core process for " ^ cert.board ^ "." ^ cert.instance)
         | Some (pr, (en : Jscore_boards.Registry.entry)) -> (
             min_period := en.min_period;
+            wit_model := None;
             try check_boot file cert pr; check_conds cert pr; prove cert pr with Refute why -> Refuted why)
       in
       let dt = Unix.gettimeofday () -. t0 in
@@ -2901,7 +3022,7 @@ let () =
       (match res with
        | Proved (m, n) when !n_skipped > 0 -> incr bad; Printf.printf "%-32s PROVED-SKIPPING %s (%d obligations not checked: not a proof; %d modes, %d paths) %.1f s\n%!" name (String.concat "," skips) !n_skipped m n dt
        | Proved (m, n) -> Printf.printf "%-32s PROVED (functional + timing, unbounded: %d modes, %d paths, %d queries) %.1f s\n%!" name m n !n_queries dt
-       | Refuted why -> incr bad; Printf.printf "%-32s REFUTED %.1f s: %s\n%!" name dt why
+       | Refuted why -> incr bad; write_wit cert why; Printf.printf "%-32s REFUTED %.1f s: %s\n%!" name dt why
        | Unsupported why -> incr bad; Printf.printf "%-32s UNSUPPORTED %.1f s: %s\n%!" name dt why))
     files;
   exit (if !bad > 0 then 1 else 0)

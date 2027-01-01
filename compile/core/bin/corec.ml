@@ -77,7 +77,7 @@ let () =
                 Printf.printf "  replay: %s\n%!" (match Jscore_compile.Core_time.replay pg w with Ok _ -> "the miss again (REPLAYED)" | Error e -> "NOT REPLAYED: " ^ e)
             | _ -> ());
             (match (cert, c.prog) with
-            | Some dir, Some pg -> ignore (Jscore_compile.Core_cert.write ~dir ~board:name ~instance:i.name ~process:i.key ?slots:c.slots ?take:c.take ?abort:c.abort pg)
+            | Some dir, Some pg -> ignore (Jscore_compile.Core_cert.write ~dir ~board:name ~instance:i.name ~process:i.key ?slots:c.slots ?take:c.take ?abort:c.abort ?inv:(Option.map (Jscore_compile.Core_inv.infer ~pr:i.pr pg) c.slots) pg)
             | _ -> ());
             match c.prog with
             | Some pg when Sys.getenv_opt "LIST" <> None ->
