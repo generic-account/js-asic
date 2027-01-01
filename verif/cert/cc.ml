@@ -43,7 +43,9 @@
      fresh symbols, the same to both sides (the thread's reads in the
      cycles after an event see what the core sees at the event: the
      schedule check's "external events at now, the worst case"); host
-     words and run lengths below 2^28 cycles; a param within its width
+     words and run lengths below 2^28 cycles; every event of a run
+     between two cuts within 2^29 cycles of the run's first time (so
+     the 32-bit times never wrap); a param within its width
      (a range the program requires, Lib.require, is its own branch to
      End, and a mode keeps it where it holds at the cut).
 
@@ -284,10 +286,20 @@ let solver = lazy (S.Solver.create ~name:(match Sys.getenv_opt "JS_SMT" with Som
 let n_queries = ref 0
 
 let slow = ref 0.
+(* the answers by query (terms are hash-consed, and a path's symbols are
+   named the same on every run: a run re-asks its prefix's obligations and
+   forks); CC_QCACHE=0 off *)
+let qcache : (int, S.Solver.answer) Hashtbl.t = Hashtbl.create 4096
+let use_qcache = Sys.getenv_opt "CC_QCACHE" <> Some "0"
+let n_hits = ref 0
 let check q =
+  match (if use_qcache then Hashtbl.find_opt qcache q.S.id else None) with
+  | Some r -> incr n_hits; r
+  | None ->
   incr n_queries;
   let t0 = Unix.gettimeofday () in
-  let r = S.Solver.check (Lazy.force solver) q in
+  let r = S.Solver.check ~model:false (Lazy.force solver) q in
+  if use_qcache then Hashtbl.replace qcache q.S.id r;
   let dt = Unix.gettimeofday () -. t0 in
   slow := !slow +. dt;
   if trace > 1 && dt > 0.3 then Printf.eprintf "  slow query %.2f s (%d terms on the path)\n%!" dt (List.length p.pc);
@@ -336,6 +348,8 @@ let slice c pc =
 
 let feasible c = match check (S.ands (c :: slice c p.pc)) with S.Solver.Unsat -> false | _ -> true
 
+let cur_pc = ref 0 (* the ISA op being paired (traces) *)
+
 let choose c =
   match S.to_bool c with
   | Some b -> b
@@ -348,7 +362,7 @@ let choose c =
           b
       | [] ->
           let t = feasible c and f = feasible (S.bnot c) in
-          let b = match (t, f) with true, true -> if trace > 2 then Printf.eprintf "  fork %s\n%!" (let x = S.show c in String.sub x 0 (min 200 (String.length x))); p.alts <- List.rev (false :: p.taken) :: p.alts; true | true, false -> true | false, true -> false | false, false -> true in
+          let b = match (t, f) with true, true -> if trace > 2 then Printf.eprintf "  fork [op %d] %s\n%!" !cur_pc (let x = S.show c in String.sub x 0 (min 200 (String.length x))); p.alts <- List.rev (false :: p.taken) :: p.alts; true | true, false -> true | false, true -> false | false, false -> true in
           p.taken <- b :: p.taken;
           p.pc <- (if b then c else S.bnot c) :: p.pc;
           b)
@@ -373,7 +387,6 @@ let model_val (v : S.t) =
       | _ -> None)
 
 let assume c = match S.to_bool c with Some true -> () | _ -> p.pc <- c :: p.pc
-let cur_pc = ref 0 (* the ISA op being paired (traces) *)
 let oblige name c = match S.to_bool c with Some true -> () | _ -> p.obl <- ((if trace > 0 then Printf.sprintf "%s [op %d]" name !cur_pc else name), c) :: p.obl
 
 let fresh_name base =
@@ -385,10 +398,19 @@ let fresh base w = S.var (fresh_name base) w
 
 (* a fresh cycle at or after [from] (by less than 2^28: the world's
    assumption, events within 4.5 s of each other) *)
+(* the world's delays on this path (for a witness's small model) *)
+let deltas : S.t list ref = ref []
+(* the path's first time: every event of a run between two cuts within
+   2^29 cycles (9 s) of it. Without it a chain of events each 2^28 after
+   the one before (16 resync reads) wraps the 32-bit times, and the
+   orders the obligations read are wrong (a spurious REFUTED) *)
+let origin : Lin.t option ref = ref None
 let ftime ~(from : Lin.t) base =
   let x = Lin.v (fresh_name base) in
   let d = Lin.to_smt (Lin.sub x from) in
   assume (S.ult d (Lin.tc span));
+  (match !origin with None -> origin := Some from | Some o -> assume (S.ult (Lin.to_smt (Lin.sub x o)) (Lin.tc (1 lsl 29))));
+  deltas := d :: !deltas;
   x
 
 (* a <= b, decided (forked) *)
@@ -2728,6 +2750,8 @@ let reset_path script =
   p.alts <- [];
   p.pc <- [];
   p.obl <- [];
+  deltas := [];
+  origin := None;
   Hashtbl.reset p.cnt
 
 exception Refute of string
@@ -2777,6 +2801,14 @@ let run_once (mk : unit -> prod * T.thread) =
         match S.Solver.check (Lazy.force solver) (S.ands (S.bnot c :: p.pc)) with
         | S.Solver.Unsat -> () (* the sliced query's sat: the path has no run *)
         | r ->
+        (* a small model where there is one (the world's delays each under
+           2^k): a witness the replay can run *)
+        let r =
+          let small k = S.ands (List.map (fun d -> S.ult d (S.of_int ~width:d.S.width (1 lsl k))) !deltas) in
+          match List.find_map (fun k -> match S.Solver.check (Lazy.force solver) (S.ands (small k :: S.bnot c :: p.pc)) with S.Solver.Sat _ as r' -> Some r' | _ -> None) [ 8; 12; 16; 20 ] with
+          | Some r' -> r'
+          | None -> r
+        in
         let m = match r with S.Solver.Sat m -> m | _ -> [] in
         wit_model := Some m;
         let vals = String.concat " " (List.filter_map (fun (x, v) -> if String.length x < 40 then Some (sp "%s=%d" x (int_of_string ("0b" ^ v) |> fun k -> if String.length v = 32 then to_signed 32 k else k)) else None) m) in
@@ -2795,7 +2827,7 @@ let paths mk ~on_cut =
     incr n;
     let t0 = Unix.gettimeofday () and q0 = !n_queries and s0 = !slow in
     (match run_once mk with Cut_at r -> on_cut r | Ended | Unsup_at _ -> ());
-    if trace > 0 then Printf.eprintf " run %d: %.1f s, %d queries (%.1f s solving), %d forks\n%!" !n (Unix.gettimeofday () -. t0) (!n_queries - q0) (!slow -. s0) (List.length p.taken);
+    if trace > 0 then Printf.eprintf " run %d: %.1f s, %d queries (%.1f s solving, %d cached), %d forks\n%!" !n (Unix.gettimeofday () -. t0) (!n_queries - q0) (!slow -. s0) !n_hits (List.length p.taken);
     todo := p.alts @ !todo
   done;
   !n
@@ -2815,6 +2847,7 @@ let write_wit (cert : cert) why =
       (try Sys.mkdir dir 0o755 with Sys_error _ -> ());
       let f = Filename.concat dir (sp "%s.%s.cwit" cert.board cert.instance) in
       Out_channel.with_open_text f (fun oc ->
+          Printf.fprintf oc "key %s\n" cert.process;
           Printf.fprintf oc "refuted %s\n" (String.concat " " (String.split_on_char '\n' why));
           let v b = int_of_string ("0b" ^ b) in
           let split x = match String.index_opt x '#' with Some i -> (String.sub x 0 i, int_of_string (String.sub x (i + 1) (String.length x - i - 1))) | None -> (x, 0) in

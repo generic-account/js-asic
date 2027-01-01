@@ -345,6 +345,61 @@ cc symbol of the world (a cell's read, an edge's cycle, a level at an
 instant) would be logged with its pin and time, so a scenario (.scn:
 levels per cycle, the host's calls) can be written from the model.
 
+### 2.4 r5 W11: the 32-bit times wrapped (spurious REFUTEDs), the replay's key
+
+Six REFUTEDs were cc's own bug. Each world delay was bounded (2^28 after
+its `from`), but a chain of 16 resync reads, each 2^28 after the one
+before, spans 2^32, so the times wrap and the orders the obligations read
+are wrong. The witnesses showed it: reads 2^28 apart, and no model with
+delays under 2^20. Now every event of a run between two cuts is within
+2^29 cycles (9 s) of the run's first time, a world assumption the header
+states.
+
+Sweep (burst, 132 certificates; before is 2.3's):
+
+| | before | after |
+|---|---|---|
+| PROVED | 79 | 85 |
+| REFUTED | 25 | 9 |
+| timeout | 8 | 14 |
+| UNSUPPORTED | 11 | 15 |
+
+- Now PROVED: coded.nrzi_receiver, misc.fb_receiver (203 s),
+  misc_fuzz.s_receiver (188 s), misc_lower.target_reader (238 s),
+  smbus.smb_target, spi.mode1_target (485 s). Every prior PROVED stays.
+  Mutants: 17/18 killed as before (count-spill still times out).
+- Now a timeout (were REFUTED through the wrap): can_node x2, i2s
+  audio_rx, spi_target x3.
+- Now UNSUPPORTED: coded.m_receiver, eth_rx x2, misc_paths.eth_reader
+  ("a coded word with no end within N cells": a world whose cells never
+  end the word, code violations forever; the cell unroll needs a cut).
+
+Also:
+- a REFUTED's witness is the smallest the solver finds with every world
+  delay under 2^8 .. 2^20, where there is one;
+- cc's queries are cached by term (they are hash-consed, and a run's
+  symbols are named the same on every run). On wiegand that is 5400 hits
+  in 120 s, but only 12% more runs;
+- feasibility queries ask no model (Smt.Solver.check ~model:false);
+- the .cwit carries the registry key (`key`), so probe_and_can and
+  spi_pair replay.
+
+The 9 REFUTEDs replayed:
+- REPLAYED: misc.fb_sender (its plain gen: passes) and misc_fuzz.s_sender
+  (its plain gen fails too, later-start latency);
+- pulses.esc_driver_bidir: its plain gen fails too (a telemetry pop).
+  Not separated from the bench;
+- not reproduced: dali.controller, ir_rx, ir_tx, ps2.keyboard_device,
+  ps2_host, pulses.strip. Their worlds are line levels and edges, which
+  the bench does not drive from the model yet;
+- can_node's earlier "replay" was the bench's end: its plain gen fails
+  the same way at cycle 100155. It is now a timeout, no witness.
+
+The timeouts' forks: on wiegand, 63% of the forks are at the two report
+PUSHes (the host's room against now, the On's slot and T), not at the On
+race. One path per room order is the cost; a summary there (room before
+the issue / after it, one path each) is the next step.
+
 ## 3. The Get's timing: Core.Window.take
 
 Push / Pop block on both sides: the host's room / word cycle is a world

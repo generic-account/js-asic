@@ -13,8 +13,9 @@ let () =
       else if String.length a > 4 && String.sub a 0 4 = "wit:" then E2e.Gen.run ~witness:true (String.sub a 4 (String.length a - 4))
       else if String.length a > 5 && String.sub a 0 5 = "cwit:" then (
         let f = String.sub a 5 (String.length a - 5) in
-        let parts = String.split_on_char '.' (Filename.basename f) in
-        let key = String.concat "." (List.filteri (fun i _ -> i < List.length parts - 2) parts) in
+        (* the program's registry key: the file's key line (cc writes the
+           certificate's process) *)
+        let key = In_channel.with_open_text f (fun ic -> match In_channel.input_line ic with Some l when String.length l > 4 && String.sub l 0 4 = "key " -> String.sub l 4 (String.length l - 4) | _ -> failwith ("cwit: no key line in " ^ f)) in
         E2e.Gen.run ~cwit:f key)
       else E2e.Play.play a)
     (List.tl (Array.to_list Sys.argv))

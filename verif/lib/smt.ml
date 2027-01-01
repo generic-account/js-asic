@@ -592,7 +592,8 @@ module Solver = struct
     pairs toks
 
   (* is [f] (1 bit) satisfiable? with [assumptions] (1-bit terms) *)
-  let check ?(want = []) s (f : t) =
+  (* [model:false]: sat / unsat only (no get-value) *)
+  let check ?(want = []) ?(model = true) s (f : t) =
     let t0 = Unix.gettimeofday () in
     define s f;
     List.iter (define s) want;
@@ -606,7 +607,7 @@ module Solver = struct
       | "unsat" -> Unsat
       | "sat" ->
           let vs = List.sort_uniq compare (vars f @ List.concat_map vars want) in
-          if vs = [] then Sat []
+          if vs = [] || not model then Sat []
           else (
             send s (Printf.sprintf "(get-value (%s))" (String.concat " " (List.map (fun (x, w) -> var_name x w) vs)));
             flush s.to_s;
