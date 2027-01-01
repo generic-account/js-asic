@@ -18,7 +18,6 @@ let cfg t e f v = H.write t (Js_asic.Bhost.cond_addr e f) (H.le16 v)
 let clr t v = H.write t Js_asic.Bhost.cond_clr_addr (H.le16 v)
 let sflg t v = H.write t (Js_asic.Bhost.cond_clr_addr + 2) (H.le16 v)
 let rd8 t a = List.hd_exn (H.read t a 1)
-let stamp t e = List.hd_exn (H.words16 (H.read t (0x3410 + (2 * e)) 2))
 let cnt t e = List.hd_exn (H.words16 (H.read t (0x3420 + (2 * e)) 2))
 
 (* ui[bit] goes to [v] in cycle [c] and stays *)
@@ -27,7 +26,7 @@ let set_ui (t : H.t) ~bit ~at v =
   t.ext_ui <- (fun c -> if c >= at then old c land lnot (1 lsl bit) lor (v lsl bit) else old c)
 ;;
 
-let%expect_test "host: configure entries, read level / fired / stamp / counter, CLR" =
+let%expect_test "host: configure entries, read level / fired / counter, CLR" =
   let t = H.create () in
   (* e0: ui0 (pin 15), a plain copy; e1: the rise of ui0, count mode *)
   cfg t 0 C.f_src 15;
@@ -40,8 +39,9 @@ let%expect_test "host: configure entries, read level / fired / stamp / counter, 
   set_ui t ~bit:0 ~at:p 1;
   H.run t 40;
   Stdio.printf "after ui0 rises: e0 %d e1 %d, levels %02x fired %02x\n" (rd8 t 0x3400) (rd8 t 0x3401) (rd8 t 0x3408) (rd8 t 0x3409);
-  (* stamps: tbase of the cycle out rose: pad + 2 + N (cond.ml section 2) *)
-  Stdio.printf "stamp e0 - pad = %d, e1 - pad = %d; e1 count %d\n" (H.cycle_of t (stamp t 0) - p) (H.cycle_of t (stamp t 1) - p) (cnt t 1);
+  (* R5 has no stamp entries (Pkg.cond_stamps 0; cond.ml's own tests
+     cover them): the count only *)
+  Stdio.printf "e1 count %d\n" (cnt t 1);
   set_ui t ~bit:0 ~at:(t.cycles + 5) 0;
   H.run t 20;
   set_ui t ~bit:0 ~at:(t.cycles + 5) 1;
@@ -56,7 +56,7 @@ let%expect_test "host: configure entries, read level / fired / stamp / counter, 
   [%expect {|
     pending 0, levels 00 fired 00
     after ui0 rises: e0 3 e1 2, levels 01 fired 03
-    stamp e0 - pad = 3, e1 - pad = 3; e1 count 1
+    e1 count 1
     two rises: e1 count 2
     CLR fired 0,1 and cnt 1: fired 00, e1 count 0, level 01
     flags 05
@@ -102,11 +102,13 @@ let%expect_test "program: WAIT on a fired bit, CIN stamp, PSTAT, EVT level" =
   ignore (H.wait_done t 0 : int);
   (match H.mem t 16 4 with
    | [ st; tm; ps; lv ] ->
-     Stdio.printf "stamp - pad %d, woke - pad %d, PSTAT after CIN %02x, level e0 %d\n" (H.cycle_of t st - p) (H.cycle_of t tm - p) ps lv
+     (* CIN's stamp word: R5 has no stamp entries (Pkg.cond_stamps 0) *)
+     ignore (st : int);
+     Stdio.printf "woke - pad %d, PSTAT after CIN %02x, level e0 %d\n" (H.cycle_of t tm - p) ps lv
    | _ -> assert false);
   Stdio.printf "fired %02x levels %02x\n" (rd8 t 0x3409) (rd8 t 0x3408);
   [%expect {|
-    stamp - pad 3, woke - pad 18, PSTAT after CIN 00, level e0 1
+    woke - pad 18, PSTAT after CIN 00, level e0 1
     fired 01 levels 01
     |}]
 ;;

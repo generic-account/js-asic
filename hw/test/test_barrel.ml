@@ -67,7 +67,7 @@ let time_base t =
 
 let set_tb_off t = t.tb_off <- (time_base t - t.cycles) land 0xffff
 
-let create () =
+let create_raw () =
   let sim = Sim.create ~config:Cyclesim.Config.trace_all Chip.create in
   let t =
     { sim
@@ -85,10 +85,6 @@ let create () =
   in
   t.i.ui_in := Bits.of_int ~width:8 0x80;
   reset t;
-  (* cycle 0 is the first after the reset *)
-  t.cycles <- 0;
-  Hashtbl.clear t.wave;
-  set_tb_off t;
   t
 ;;
 
@@ -132,6 +128,32 @@ let words16 bytes =
     | _ -> []
   in
   go bytes
+;;
+
+(* the pin mux (Bhost "pinmux"; R5 has 6 ports): port p reads [pin] and,
+   on a drivable pin, drives it (chip pins: uio k = k, uo k = 8 + k, ui k
+   = 15 + k) *)
+let bind t ~port ~pin =
+  write t (H.mux_in_addr port) [ pin ];
+  if pin < Chip_pkg.Pkg.drive_pins then write t (H.mux_out_addr pin) [ port + 1 ]
+;;
+
+(* a chip after reset, port p on uio p (p < 6: the tests' ports are the
+   pins they use; a test on other pins rebinds with [bind]) *)
+let create () =
+  let t = create_raw () in
+  let c0 = t.cycles in
+  for p = 0 to Chip_pkg.Pkg.current.ports - 1 do
+    bind t ~port:p ~pin:p
+  done;
+  (* the binding in a multiple of 8 cycles: the slot table's phase at
+     cycle 0 is the one a chip without it has *)
+  run t ((8 - ((t.cycles - c0) % 8)) % 8);
+  (* cycle 0 is the first after the reset and the binding *)
+  t.cycles <- 0;
+  Hashtbl.clear t.wave;
+  set_tb_off t;
+  t
 ;;
 
 let load t ~org items = write t (4 * org) (List.concat_map (A.assemble ~org items) ~f:le32)
@@ -273,8 +295,8 @@ let%expect_test "FIFO host to thread and back" =
       ]
   in
   load t ~org:0x40 prog;
-  slots t [ -1; -1; -1; 5; -1; -1; -1; -1 ];
-  start t 5 0x40;
+  slots t [ -1; -1; -1; 3; -1; -1; -1; -1 ];
+  start t 3 0x40;
   let sent = List.init 12 ~f:(fun k -> (k * 0x1111) land 0xffff) in
   (* in bursts that fit the 4-word ring *)
   let got = ref [] in
@@ -284,7 +306,7 @@ let%expect_test "FIFO host to thread and back" =
     let n = count t 3 in
     got := !got @ pop t 3 n);
   Stdio.printf "%s\n" (hex !got);
-  Stdio.printf "count %d %d, thread %x\n" (count t 2) (count t 3) (status t 5);
+  Stdio.printf "count %d %d, thread %x\n" (count t 2) (count t 3) (status t 3);
   [%expect {|
     0101 1212 2323 3434 4545 5656 6767 7878 8989 9a9a abab bcbc
     count 0 0, thread 1
@@ -488,6 +510,9 @@ let%expect_test "rst_n mid-run: pads released at once, state reset, the chip run
     restarted
     (List.hd_exn (mem t 17 1))
     st17;
+  (* the reset cleared the pin mux: bound again *)
+  bind t ~port:2 ~pin:2;
+  bind t ~port:3 ~pin:3;
   set_tb_off t;
   uart_loopback ~t ~imm:false ();
   [%expect {|
@@ -521,28 +546,29 @@ let%expect_test "clocked_by receive (SPI target, mode 0) from pins: ui0 sck, ui1
   let t = create () in
   chan t 0 ~base:0x100 ~size:16;
   (* net 0 = cond entry 0 = pin 15 (ui0, the clock), a plain copy; port
-     16 (ui1) is clocked by it *)
+     4 on pin 16 (ui1) is clocked by it *)
+  bind t ~port:4 ~pin:16;
   write t (H.cond_addr 0 0) (le16 15);
   write t (H.cond_addr 0 1) (le16 (Js_asic.Cond.lut (fun ~a ~a':_ ~b:_ ~b':_ -> a)));
   let prog =
-    port_cfg 16 ~mode:[ P.m_ck; P.m_erise ] ~a:0 ~b:1
+    port_cfg 4 ~mode:[ P.m_ck; P.m_erise ] ~a:0 ~b:1
     @ A.
         [ ldi 5 3
-        ; out ~f:(fl ~keep:true ~rep:true ()) 16 0 8
+        ; out ~f:(fl ~keep:true ~rep:true ()) 4 0 8
         ; label "next"
-        ; in_ ~al:B.Msb 3 16 8 (* SPI is MSB first *)
+        ; in_ ~al:B.Msb 3 4 8 (* SPI is MSB first *)
         ; push 0 3
         ; subi 5 5 1
         ; bnz "next"
-        ; pstat 3 16
+        ; pstat 3 4
         ; st 3 0
         ; done_
         ]
   in
   load t ~org:0 prog;
-  page t 6 1;
-  slots t [ -1; -1; -1; -1; -1; -1; 6; -1 ];
-  start t 6 0;
+  page t 3 1;
+  slots t [ -1; -1; -1; -1; -1; -1; 3; -1 ];
+  start t 3 0;
   run t 100;
   let sent = [ 0xC3; 0x5E; 0xA5 ] in
   let bits = List.concat_map sent ~f:(fun b -> List.rev (bits_lsb b 8)) in
@@ -558,7 +584,7 @@ let%expect_test "clocked_by receive (SPI target, mode 0) from pins: ui0 sck, ui1
          let j = (c - o) / 12 in
          let sck = if (c - o) % 12 >= 6 then 1 else 0 in
          sck lor (List.nth_exn bits j lsl 1)));
-  ignore (wait_done t 6 : int);
+  ignore (wait_done t 3 : int);
   let k = count t 0 in
   Stdio.printf "received %d: %s; status %02x\n" k (hex (pop t 0 k)) (List.hd_exn (mem t 16 1));
   [%expect {| received 3: 00c3 005e 00a5; status 50 |}]
@@ -930,7 +956,7 @@ let rand_op rng ~lbl =
   | 16 -> A.nop, fact ()
   | 17 | 18 ->
     let d = r () in
-    A.pstat d (n 20), fact ~dst:[ d ] ~port_op:true ~port_user:true ()
+    A.pstat d (n Chip_pkg.Pkg.current.ports), fact ~dst:[ d ] ~port_op:true ~port_user:true ()
   | 19 ->
     (* r7 (0..4) + 0x300..: words no thread writes *)
     let d = r () in
@@ -1074,12 +1100,12 @@ let%expect_test "8 slots: independent code issues every cycle; dependent code st
   check "narrow CRC: rd alone" A.[ crc 2 4; mov 5 3 ] [ 1 ];
   (* PCFGI's reg field (25:24) and port (22:18) hold no register: no RAW
      on r6 / r7 / r0 *)
-  check "PCFGI reads no register" A.[ ldi 6 1; ldi 7 1; ldi 4 1; pcfgi 16 3 0x55 ] [ 1; 1; 1 ];
-  check "PCFG reads its register" A.[ ldi 3 1; pcfg 16 1 3 ] [ 1 ];
+  check "PCFGI reads no register" A.[ ldi 6 1; ldi 7 1; ldi 4 1; pcfgi 4 3 0x55 ] [ 1; 1; 1 ];
+  check "PCFG reads its register" A.[ ldi 3 1; pcfg 4 1 3 ] [ 1 ];
   (* an RX word's register is its hunt pattern under mode hs (Bisa 4):
      a RAW like a TX word's *)
-  check "RX OUT reads its register" A.[ ldi 3 1; out ~f:B.rx_flags 16 3 8 ] [ 1 ];
-  check "TX OUT reads its register" A.[ ldi 3 1; out 9 3 8 ] [ 1 ];
+  check "RX OUT reads its register" A.[ ldi 3 1; out ~f:B.rx_flags 4 3 8 ] [ 1 ];
+  check "TX OUT reads its register" A.[ ldi 3 1; out 5 3 8 ] [ 1 ];
   check "branch untaken, taken" A.[ ldi 1 1; nop; nop; bnei 1 1 "x"; beqi 1 1 "x"; label "x"; nop ]
     [ 1; 1; 1; 3; 3 ];
   check "ADDT" A.[ addt 5; nop; nop ] [ 3; 1 ];
@@ -1266,8 +1292,8 @@ let%expect_test "DBNZ loop, WAIT target, ADDT now, POP, RDP" =
       ; st 3 3 (* 8 + 200 + 8 *)
       ; pop 4 0 (* the host's word *)
       ; st 4 4
-      ; rdp 0 15 (* ui0 *)
-      ; rdp 1 16 (* ui1 *)
+      ; rdp 0 4 (* port 4: ui0 *)
+      ; rdp 1 5 (* port 5: ui1 *)
       ; st 0 8; st 1 9
       ; done_
       ; label "bad"
@@ -1277,6 +1303,8 @@ let%expect_test "DBNZ loop, WAIT target, ADDT now, POP, RDP" =
   let setup t =
     chan t 0 ~base:0x100 ~size:4;
     push t 0 [ 0x1234 ];
+    bind t ~port:4 ~pin:15;
+    bind t ~port:5 ~pin:16;
     t.ext_ui <- (fun _ -> 0b01)
   in
   let _, m = run_prog ~setup prog 10 in
