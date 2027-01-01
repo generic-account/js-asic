@@ -355,6 +355,10 @@ let choose c =
 
 let valid c = not (feasible (S.bnot c))
 
+(* a REFUTED's model (the solver's values of the path's symbols), for
+   the witness file (CC_WIT) *)
+let wit_model : (string * string) list option ref = ref None
+
 (* a value of v on the path (a model's) *)
 let model_val (v : S.t) =
   match S.to_int v with
@@ -2774,6 +2778,7 @@ let run_once (mk : unit -> prod * T.thread) =
         | S.Solver.Unsat -> () (* the sliced query's sat: the path has no run *)
         | r ->
         let m = match r with S.Solver.Sat m -> m | _ -> [] in
+        wit_model := Some m;
         let vals = String.concat " " (List.filter_map (fun (x, v) -> if String.length x < 40 then Some (sp "%s=%d" x (int_of_string ("0b" ^ v) |> fun k -> if String.length v = 32 then to_signed 32 k else k)) else None) m) in
         raise (Refute (sp "%s\n  where %s" name vals))))
     p.obl;
@@ -2794,6 +2799,35 @@ let paths mk ~on_cut =
     todo := p.alts @ !todo
   done;
   !n
+
+(* a refutation found without an obligation's model: the path's *)
+let path_model () = if !wit_model = None then match S.Solver.check (Lazy.force solver) (S.ands p.pc) with S.Solver.Sat m -> wit_model := Some m | _ -> ()
+
+(* CC_WIT=DIR: a REFUTED's witness, DIR/<board>.<instance>.cwit, for
+   the replay on the RTL against the reference (e2e cwit:<key>, gen's
+   bench with these values): the finding, then the model's params
+   (param <name> <v>), the vars' starting values (var), the host's words
+   in order per channel (host <chan> <v>), and every other symbol (sym:
+   times, the world's levels and cells: what the replay does not set) *)
+let write_wit (cert : cert) why =
+  match (Sys.getenv_opt "CC_WIT", !wit_model) with
+  | Some dir, Some m ->
+      (try Sys.mkdir dir 0o755 with Sys_error _ -> ());
+      let f = Filename.concat dir (sp "%s.%s.cwit" cert.board cert.instance) in
+      Out_channel.with_open_text f (fun oc ->
+          Printf.fprintf oc "refuted %s\n" (String.concat " " (String.split_on_char '\n' why));
+          let v b = int_of_string ("0b" ^ b) in
+          let split x = match String.index_opt x '#' with Some i -> (String.sub x 0 i, int_of_string (String.sub x (i + 1) (String.length x - i - 1))) | None -> (x, 0) in
+          let pre a x = String.length x > String.length a && String.sub x 0 (String.length a) = a in
+          let rest x a = String.sub x (String.length a) (String.length x - String.length a) in
+          List.sort (fun (a, _) (b, _) -> compare (split a) (split b)) m
+          |> List.iter (fun (x, b) ->
+                 let n, k = split x in
+                 if pre "param." n then Printf.fprintf oc "param %s %d\n" (rest n "param.") (v b)
+                 else if pre "var." n then Printf.fprintf oc "var %s %d\n" (rest n "var.") (v b)
+                 else if pre "host." n then Printf.fprintf oc "host %s %d %d\n" (rest n "host.") k (v b)
+                 else Printf.fprintf oc "sym %s %d\n" x (v b)))
+  | _ -> ()
 
 let prove (cert : cert) (pr : Core.process) =
   set_thresholds cert pr;
@@ -2836,8 +2870,8 @@ let prove (cert : cert) (pr : Core.process) =
     if trace > 0 then Hashtbl.iter (fun _ m -> Printf.eprintf "mode %s\n" (show_mode m)) modes;
     Proved (Hashtbl.length modes, !npaths)
   with
-  | Refute why -> Refuted why
-  | Mismatch why -> Refuted ("structure: " ^ why)
+  | Refute why -> path_model (); Refuted why
+  | Mismatch why -> path_model (); Refuted ("structure: " ^ why)
   | Unsup why -> Unsupported why
   | CI.Unsupported why -> Unsupported why
 
@@ -2947,6 +2981,7 @@ let () =
         | None -> Unsupported ("no core process for " ^ cert.board ^ "." ^ cert.instance)
         | Some (pr, (en : Jscore_boards.Registry.entry)) -> (
             min_period := en.min_period;
+            wit_model := None;
             try check_boot file cert pr; check_conds cert pr; prove cert pr with Refute why -> Refuted why)
       in
       let dt = Unix.gettimeofday () -. t0 in
@@ -2954,7 +2989,7 @@ let () =
       (match res with
        | Proved (m, n) when !n_skipped > 0 -> incr bad; Printf.printf "%-32s PROVED-SKIPPING %s (%d obligations not checked: not a proof; %d modes, %d paths) %.1f s\n%!" name (String.concat "," skips) !n_skipped m n dt
        | Proved (m, n) -> Printf.printf "%-32s PROVED (functional + timing, unbounded: %d modes, %d paths, %d queries) %.1f s\n%!" name m n !n_queries dt
-       | Refuted why -> incr bad; Printf.printf "%-32s REFUTED %.1f s: %s\n%!" name dt why
+       | Refuted why -> incr bad; write_wit cert why; Printf.printf "%-32s REFUTED %.1f s: %s\n%!" name dt why
        | Unsupported why -> incr bad; Printf.printf "%-32s UNSUPPORTED %.1f s: %s\n%!" name dt why))
     files;
   exit (if !bad > 0 then 1 else 0)

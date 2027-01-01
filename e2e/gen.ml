@@ -29,7 +29,16 @@
    the high one for a miss "ahead"), the rest as gen's. A FAIL shows the
    miss (REPLAYED); a PASS is a witness that does not replay (a check
    bug, or a path these inputs do not take: the report says which it
-   needs). *)
+   needs).
+
+   cwit:<file> (W11): the validator's refutation (cc CC_WIT's file)
+   replayed the same way: each param at the model's value; where the
+   program has one channel from the host, its words are pushed at the
+   model's data cycles (data#k less the start's now c#0, the k-th), not
+   before the start; the other world values (line levels, cells, room)
+   are gen's. A FAIL replays it (REPLAYED); a PASS is a witness these
+   inputs do not reproduce (a cc bug, or a world the bench does not
+   make). *)
 module C = Jscore.Core_interp
 module Co = Jscore.Core
 module Board = Jscore.Board
@@ -109,9 +118,38 @@ let witness_of key =
   let l, _, _ = CB.compile_board ~min_period:Reg.min_period (Reg.solo (Reg.get key)) in
   List.find_map (fun (_, (c : CB.compiled)) -> match (c.witness, c.prog) with Some w, Some pg -> Some (CB.witness_host pg w, w) | _ -> None) l
 
-let run ?(witness = false) key =
+(* a cc witness file: (params, symbols) *)
+let read_cwit f =
+  let ps = ref [] and sy = ref [] and why = ref "" in
+  In_channel.with_open_text f (fun ic ->
+      let rec go () =
+        match In_channel.input_line ic with
+        | None -> ()
+        | Some l ->
+            (match String.split_on_char ' ' l with
+             | "refuted" :: w -> why := String.concat " " w
+             | [ "param"; n; v ] -> ps := (n, int_of_string v) :: !ps
+             | [ "sym"; n; v ] -> sy := (n, int_of_string v) :: !sy
+             | _ -> ());
+            go ()
+      in
+      go ());
+  (!why, !ps, !sy)
+
+let run ?(witness = false) ?cwit key =
   let e = Reg.get key in
-  let test = (if witness then "wit:" else "gen:") ^ key in
+  let test = (if witness then "wit:" else if cwit <> None then "cwit:" else "gen:") ^ key in
+  let cw = Option.map read_cwit cwit in
+  Option.iter (fun (why, ps, _) -> Printf.printf "%s: the refutation: %s; params %s\n%!" test why (String.concat " " (List.map (fun (n, v) -> Printf.sprintf "%s=%d" n v) ps))) cw;
+  (* the host's words on the one channel to the chip at the model's data cycles *)
+  let sched =
+    match cw with
+    | Some (_, _, sy) ->
+        let c0 = Option.value ~default:0 (List.assoc_opt "c#0" sy) in
+        let rel v = let d = (v - c0) land 0xFFFFFFFF in if d >= 0x80000000 then d - 0x100000000 else d in
+        List.filter_map (fun (n, v) -> match String.split_on_char '#' n with [ "data"; k ] -> Some (int_of_string k, max 0 (rel v)) | _ -> None) sy |> List.sort compare |> List.map snd
+    | None -> []
+  in
   let wit = if witness then witness_of key else None in
   if witness && wit = None then Printf.printf "e2e %s: no witness (the check passes, or a tool gap)\n%!" test
   else
@@ -147,6 +185,7 @@ let run ?(witness = false) key =
         let hi = max lo hi in
         (* the witness's bound on the param, met with its range *)
         let lo, hi = match List.assoc_opt r.r_name wb with Some (a, b) when max lo a <= min hi b -> (max lo a, min hi b) | _ -> (lo, hi) in
+        let lo, hi = match cw with Some (_, ps, _) -> (match List.assoc_opt r.r_name ps with Some v -> (v, v) | None -> (lo, hi)) | None -> (lo, hi) in
         if List.mem_assoc r.r_name wb then (let v = if ahead then hi else lo in Hashtbl.replace values r.r_name v; v) else
         (* half the time near the low end (a short run), else anywhere *)
         let v = if Random.State.bool rng then lo + Random.State.int rng (1 + min 64 (hi - lo)) else lo + Random.State.int rng (1 + min ((1 lsl 30) - 1) (hi - lo)) in
@@ -154,6 +193,8 @@ let run ?(witness = false) key =
         v
   in
   let width pr (r : Co.reg) = List.fold_left (fun w (q : Co.reg) -> let b, k = Co.Host.word q.r_name in if b = r.r_name then max w ((16 * k) + q.r_width) else w) r.r_width pr.Co.regs in
+  let one_in (s : side) = List.length (List.filter (fun (c : Co.chan) -> not c.to_host) s.inst.pr.chans) = 1 in
+  let pending = ref sched in
   let setup (s : side) ~on_chip =
     List.iter
       (fun r ->
@@ -164,7 +205,7 @@ let run ?(witness = false) key =
       (host_params s.inst.pr);
     List.iter
       (fun (ch : Co.chan) ->
-        if not ch.to_host then
+        if not ch.to_host && not (sched <> [] && s == x && one_in s) then
           let w = pop_width s.inst.pr ch in
           for _ = 1 to min ch.depth 8 do
             let v = Random.State.int rng (1 lsl min w 30) land 0xFFFF in
@@ -218,6 +259,14 @@ let run ?(witness = false) key =
      refuses: the program's FAIL (a require missing), no RTL verdict *)
   try
   while !n < cycles && !quiet < 2000 do
+    (* the witness's host words, each at its cycle *)
+    (match !pending with
+     | t :: rest when t <= !n && one_in x ->
+         pending := rest;
+         let ch = List.find (fun (c : Co.chan) -> not c.to_host) x.inst.pr.chans in
+         let v = Random.State.int rng (1 lsl min (pop_width x.inst.pr ch) 30) land 0xFFFF in
+         if C.push x.c x.inst.name ch.c_name (B.of_int ~width:16 v) then Chip.push chip x.inst.name ch.c_name v
+     | _ -> ());
     host x ~on_chip:true;
     Option.iter (fun (_, y) -> host y ~on_chip:false) py;
     let ox = C.outputs x.c in
@@ -238,7 +287,7 @@ let run ?(witness = false) key =
     Chip.step chip wx;
     ignore (C.step x.c wx);
     let busy (s : side) = C.status s.c s.inst.name = Busy || s.trs <> [] in
-    if busy x || (match py with Some (_, y) -> busy y | None -> false) then quiet := 0 else incr quiet;
+    if busy x || !pending <> [] || (match py with Some (_, y) -> busy y | None -> false) then quiet := 0 else incr quiet;
     incr n
   done;
   Chip.report ()
