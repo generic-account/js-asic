@@ -783,6 +783,23 @@ r4-noflags deleted the rest (list after the table).
 | `FUZZ_CASE`, `FUZZ_TRACE`, `FUZZ_RTRACE`, `FUZZ_BISECT` | `tools/fuzz/isa/fuzz_isa.ml` | the ISA fuzzer's case filter, traces, a bisect print |
 | script knobs: `JOBS`, `PAR`, `MEM`, `BLOCKS`, `NETLIST`, `PDK`, `CMOS5L_PDK`, `YOSYS`, `YOSYS_BIN`, `MUTANT`, `MUTANT_DESIGN`, `EQY_*`, `FSM_TIMEOUT`, `ISA_*`, `ENGINES`, `MUT_ENGINE`, `CASE_TIMEOUT`, `NO_TESTS`, `BURST_OUT` | `verif/eqy`, `verif/e2e_hw`, `verif/hw`, `verif/oracle`, `hw/*.sh`, `tools/chipcheck`, `burst/` | parallelism, memory, tool and PDK paths, which designs, solver engines and depths, time limits, output |
 
+**Variables that break the rule above** (they select behaviour, not
+volume or output; each is a finding to resolve, listed here so none is
+hidden; W10c inventory, not changed by it):
+
+| variable | read by | what it changes |
+|---|---|---|
+| `CORE_TAKE=late` | `dsl/core/core_interp.ml`, `e2e/chip.ml` | where a Get ends in `Core.Window.take` (the latest take instead of the earliest): the reference interpreter's semantics, for an A/B of the e2e reference |
+| `CORE_SHARE=1` | `compile/core/core_barrel.ml` | forces code sharing in the image budget even when the board fits (`CORE_SHARE_DEBUG`: its print) |
+| `CT_K`, `CT_BUDGET`, `CT_SUBSUME=0` | `compile/core/core_time.ml` | the schedule check's first slot count tried (default 1), its search budget (100k), subsumption off: can change a refusal or the slots chosen (`CT_TRACE`, `CT_DEBUG`, `CT_WHY`: prints) |
+| `CC_INV=1`, `CC_CUT=all`, `CC_WIDEN`, `CC_SLICE=0`, `CC_QCACHE=0`, `CC_THR=0` | `verif/cert/cc.ml` | the certifier's strategy: invariants on, a cut at every point, widening steps (3), slicing / the query cache / the program's thresholds off; cost, and UNKNOWN vs a verdict |
+| `CC_SKIP=a,b` | `verif/cert/cc.ml` | obligations whose names hold these are not checked (a diagnosis; the result is then not a PROVED) |
+| `CC_WIT=DIR`, `CC_TRACE` | `verif/cert/cc.ml` | output only: a refusal's witness files; a trace |
+| `RA_LIVE=reg`, `RA_DEBUG` | `compile/core/core_lower.ml` | output only: the register allocator's liveness / debug prints |
+| `CORE_DEBUG`, `CORE_DEBUG_REGS`, `CORE_MEMO_CHECK` | `dsl/core/core_interp.ml` | output only: traces; the memo's self-check |
+| `DBGS`, `DBGW`, `DBG_FROM`, `REPLAY` | `compile/core/test/test_core_time.ml`, `dsl/core/test/test_port_spec.ml` | a test's debug prints, a replay of one seed |
+| protocol knobs: `APA102_HALF`, `BIT` (spacewire_s1), `DHT22_MIN_INTERVAL_US`, `ENDAT_MIN_HALF`, `I3C_CELL`, `PDM_HALF`, `TAMA_BIT`, `TDM_P`, `TDM_P_MASKED`, `UART_FLOW_BIT`, `USB_PD_CELL` | `dsl/core/boards/heldout/*.ml` | a held-out program's timing constant (its default is the registered program); another value is another program |
+
 Removed with the old DSL at W10c (no code reads them): `E2E_EXE` (an
 argument of e2e.sh), `E2E_DETAILS`, `BPROMO`, `BDEBUG`, `JS_WHY_K`,
 `JS_TV_*`, `TV_TIMEOUT`, `TV_MUT_AT`, `TV_XFAIL`, `PROVE_BOARDS`,

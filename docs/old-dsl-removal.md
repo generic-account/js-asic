@@ -165,7 +165,7 @@ V` prints the run.
 | until_odd (eth_reader) | until_odd.scn | ported: misc_paths.eth_reader (eth10's receiver's form at 20 cycles a bit: a hunting byte, a repeating one, ended by the carrier lost); e2e PASS at R5, the host values the old bench's (5 bytes, count 5). The old CRC (eok) never reached the host: not ported |
 | dsl/interp/test_ext: ps2_preload, ps2_pre, release_at_edge (the 3 with core programs) | old benches | exists: kept scenarios (W10a: e2e/scenarios) |
 | dsl/interp/test_ext: the other 36 (below) | old benches of old-DSL constructs (docs/studies/lang-ext.md), each on a program written for the construct | dropped with the old DSL (the owner's A, 2027-01-01); see 4a |
-| dsl/heldout benches (16: mdb x4, sdi12, dht22 x4, pt2262 x2, knx x5) | old benches with models | to port: recorded as kept scenarios (the core has every program); see 4b |
+| dsl/heldout benches (16: mdb x4, sdi12, dht22 x4, pt2262 x2, knx x5) | old benches with models | port: 14 kept scenarios, 2 not kept (with why); see 4b |
 
 ### 4a. The lang-ext benches with no core program
 
@@ -198,6 +198,29 @@ go with it; the protocols above carry their core form), or B, write a
 core program per construct row with its partner as a gen bench (a
 semantics change only where the row says "none"). **Decided A
 (2027-01-01): dropped.**
+
+### 4b. The held-out benches
+
+Recorded from the old benches (dsl/heldout, test_heldout: the old
+interpreter with the bench's models, one process a test, `E2E_RECORD`),
+the inst keys the core programs' (dsl/core/boards/heldout: mdb.*,
+dht22.*, knx_tp1.knx_device, pt2262.*), caps in e2e/caps.ml (their
+recorded ends). e2e at R5 (burst b5be732f, the gate at 600c4a8+):
+
+| bench | scenario | e2e at R5 |
+|---|---|---|
+| mdb_ack, mdb_poll, mdb_ret, mdb_silent | kept | PASS (2 chips each) |
+| dht22_limits, dht22_loop, dht22_no_sensor, dht22_out_of_range | kept | PASS |
+| knx_collision, knx_group_write, knx_no_ack, knx_no_group, knx_source_arbitration | kept | SKIP: the image's channels 10 > 6 at R5 (knx_device's tx_len, tx_oct, tx_status, rx_bytes, ...): a known gap, with the owner (the coordinator's recommendation: drop knx from R5) |
+| pt2262_fast | kept | FAIL, 2 chips: pt2262_enc a port underrun (uo2) at cycle 2306033 of 2401000 (the RTL's thread late for an item, near the end); pt2262_soft's decoder.unit_cycles 0x176d against the reference's 0x1770 (3 cycles short of 6000, a measured interval). Chip side, not yet diagnosed; shown as FAIL in the grid |
+| pt2262 | not kept | 44.4M cycles, about 7 h of RTL (over the 2 h burst task cap); pt2262_fast is the same encoder / decoder pair at a faster unit |
+| sdi12 | not kept | 56.5M cycles (recorded: 116 calls, 428 steps), about 3 h of RTL, over the 2 h task cap; the recording is not in the repo. Its programs (sdi12.recorder, sdi12.sensor) stay in corec's HELDOUT set |
+
+New cell also failing: gen:pulses.esc_driver_bidir (the generated bench
+of the program ported at section 4: host pop telemetry #2 wants 1000,
+gets nothing). Bench side: the generated bench's peer does not answer a
+bidirectional DShot frame (the plain gen fails at W11's end too; the
+closed-loop scenario dshot_bidir PASSes). Shown as FAIL.
 
 ## 5. The old fuzzer (tools/fuzz/dsl)
 
