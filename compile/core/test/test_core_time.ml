@@ -48,6 +48,14 @@ let wait_from_stamp m () =
       let t = var "t" 16 in
       [ { tr_name = "go"; blocks = [ { name = "go"; body = [ Config (o, line ()); Stamp t; Set (t, Op (Add, R t, K m)); Wait ([], Some (At_t t, None)); seg o `High (K 0); End None ] } ] } ])
 
+(* the library's long deadline chain: n cycles after a Stamp *)
+let long_wait n () =
+  let o = pin "o" in
+  proc "long_wait" [ (o, `Out) ] (fun () ->
+      let t = var "t" 16 and k = var "k" 16 in
+      let pre, chain = Lib_misc.until_long ~pre:"lw" ~t ~k n in
+      [ { tr_name = "go"; blocks = [ { name = "go"; body = [ Config (o, line ()); Stamp t ] @ pre } ] @ chain @ [ { name = "out"; body = [ seg o `High (K 0); End None ] } ] } ])
+
 (* W7b: a clock we drive (Clock_out) pauses when the next word comes
    after the last one ended: the old check took any pause; with a stretch
    the pause must stay in Window.paused. Two 4-bit words (16 cycles, a
@@ -153,16 +161,45 @@ let twin () =
    program checking its param first (64..29999: the bounds the branches
    give; 2^15 or more ahead the RTL reaches T at once, Window.at_t) it
    is checked *)
-let stamp_plus_param ~require () =
+let stamp_plus_param ?(width = 16) ~require () =
   let o = pin "o" in
   proc "stamp_param" [ (o, `Out) ] (fun () ->
-      let t = var "t" 16 and d = param "d" 16 in
+      let t = var "t" 16 and d = param "d" width in
       [ { tr_name = "go";
           blocks =
             [ { name = "go";
                 body =
                   [ Config (o, line ()) ] @ (if require then [ If (Op (Ltu, R d, K 64), [ End (Some 1) ], []); If (Op (Geu, R d, K 30000), [ End (Some 1) ], []) ] else [])
                   @ [ Stamp t; Set (t, Op (Add, R t, R d)); Wait ([], Some (At_t t, None)); seg o `High (K 0); End None ] } ] } ])
+
+(* W5g: a run-time bit time's two phases from one param, b >> 1 and
+   b - (b >> 1) (iolink's rate): the second is bounded by b's required
+   range (200..8190: 100..4095), not refused as unbounded (interval
+   arithmetic's 200 - 4095 < 0) *)
+let split_rate () =
+  let o = pin "o" in
+  proc "split_rate" [ (o, `Out) ] (fun () ->
+      let b = param "b" 16 in
+      [ { tr_name = "go";
+          blocks =
+            [ { name = "go";
+                body =
+                  require ~lo:200 ~hi:8190 b 0
+                  @ [ Config (o, coder ~idle:Low (rate (Op (Shr, R b, K 1)) (Op (Sub, R b, Op (Shr, R b, K 1))))); Put (o, tx_word ~last:true (K 5) 4, None); End None ] } ] } ])
+
+(* W5g: a clamped phase (sd's half = max 8 clk_half: Set, then If
+   clk_half < 8 Set 8): half's bound on both ways of the If (the else
+   way learns clk_half >= 8, and half was stored from it) *)
+let clamped () =
+  let o = pin "o" in
+  proc "clamped" [ (o, `Out) ] (fun () ->
+      let c = param "c" 9 and h = var "h" 16 and v = var "v" 16 in
+      [ { tr_name = "go";
+          blocks =
+            [ { name = "go";
+                body =
+                  [ Set (h, R c); If (Op (Ltu, R c, K 8), [ Set (h, K 8) ], []); Set (v, K 3);
+                    Config (o, coder ~idle:Low (rate (R h) (R h))); Put (o, tx_word ~last:true (R v) 4, None); End None ] } ] } ])
 
 (* W5d (10): one port user a pin (Core.Wiring.shared_port): two
    processes reading one chip pin through its port are refused; a reader
@@ -240,6 +277,19 @@ let abort_cut work () =
    (an overrun the reference does not have), unseen (the STOP drops it,
    the PSTAT after clears its flag) unless an ON is armed on the port's
    flag event ([on]): then refused *)
+(* W5g (W11's cc): a handler's Abort of a driven word. The ON's wake is a
+   control op at the event (its first op 3 or more after), at any phase
+   of the thread's grid: at 4 slots (gap 2) the first op can be at 4, its
+   PABORT landing at 8 > Window.abort's 7; the old root took it at 2 *)
+let on_abort () =
+  let tx = pin "tx" and rx = pin "rx" in
+  proc "on_abort" [ (tx, `Out); (rx, `In) ] (fun () ->
+      let word = Word { v = K 0x55; n = K 8; drive = true; read = false; check = `No; rep = true; last = true; raw = false; alt = false } in
+      [ { tr_name = "go";
+          blocks =
+            [ { name = "go"; body = [ Config (tx, line ()); Config (rx, coder (rate (K 2) (K 2))); On [ (Flag rx, "f") ]; Put (tx, word, None); Wait ([], None) ] };
+              { name = "f"; body = [ Abort (`Port tx); End (Some 1) ] } ] } ])
+
 let late_abort ~on work () =
   let rx = pin "rx" in
   proc "late_abort" [ (rx, `In) ] (fun () ->
@@ -280,6 +330,8 @@ let follow () =
   | exception CL.Unsupported m -> Printf.printf "ok   Seg Follow of a held entry refused: %s\n" m
   | _ -> incr fails; print_endline "FAIL Seg Follow of a held entry lowered"
 
+let () = if Sys.getenv_opt "DBGS" <> None then (let pg = lower (split_rate ()) in Printf.printf "%s\n" (snd (CT.slots pg)).why; Array.iteri (fun i o -> Printf.printf "   %3d %s\n" i (Js_asic.Bisa.show o)) pg.ops)
+
 let () =
   expect "at: stamp + 5" (slots (at_from_stamp 5 ())) None;
   expect "at: stamp + 43 (1 slot needs 44)" (slots (at_from_stamp 43 ())) (Some 2);
@@ -287,6 +339,12 @@ let () =
   expect "wait At_t: stamp + 2" (slots (wait_from_stamp 2 ())) None;
   expect "wait At_t: stamp + 23 (1 slot needs 24)" (slots (wait_from_stamp 23 ())) (Some 2);
   expect "wait At_t: stamp + 24" (slots (wait_from_stamp 24 ())) (Some 1);
+  expect "Lib_misc.until_long 100000 (steps of 2^14)" (slots (long_wait 100_000 ())) (Some 1);
+  (* the lag is the image's Window.abort ~lag (the cert's): 8 at 4 slots
+     (the old root saw no driven item in the handler: 0) *)
+  (let r = CT.run (lower (on_abort ())) 4 ~roots:(CT.roots (lower (on_abort ()))) in
+   if r.ok && r.abort = 8 then print_endline "ok   a handler's Abort of a driven word: lag 8 at 4 slots (the ON's wake at any grid phase)"
+   else (incr fails; Printf.printf "FAIL a handler's Abort of a driven word: lag %d at 4 slots, want 8 (%s)\n" r.abort r.why));
   expect "clock out, stretch any" (slots (clock_pause None ())) (Some 1);
   expect "clock out, stretch 8" (slots (clock_pause (Some 8) ())) None;
   expect "clock out, stretch 400" (slots (clock_pause (Some 400) ())) (Some 1);
@@ -321,6 +379,16 @@ let () =
   expect "deadline at stamp + param (unbounded): refused" (slots (stamp_plus_param ~require:false ())) None;
   Printf.printf "     (%s)\n" (snd (CT.slots (lower (stamp_plus_param ~require:false ())))).why;
   expect "deadline at stamp + param (the program requires 64..29999: inside Window.at_t)" (slots (stamp_plus_param ~require:true ())) (Some 1);
+  (* W5g: a param narrower than 16 bits is within its width (the host's
+     contract): a deadline at stamp + an 8-bit param is followed, and
+     refused for a real reason (d = 0: the deadline is past), with a
+     witness; no longer a tool gap *)
+  (let k, r = CT.slots (lower (stamp_plus_param ~width:8 ~require:false ())) in
+   match CT.verdict (k, r) with
+   | `Refused -> Printf.printf "ok   deadline at stamp + an 8-bit param: refused with a witness (%s)\n" r.why
+   | _ -> incr fails; Printf.printf "FAIL deadline at stamp + an 8-bit param: not refused with a witness (%s)\n" r.why);
+  expect "rate (b >> 1, b - (b >> 1)), b required 200..8190" (slots (split_rate ())) (Some 1);
+  expect "a clamped phase (h = c, If c < 8 h = 8)" (slots (clamped ())) (Some 1);
   expect "until read alone" (slots (gated false ())) (Some 1);
   expect "an item queued behind an until read (the gated rule): refused" (slots (gated true ())) None;
   Printf.printf "     (%s)\n" (snd (CT.slots (lower (gated true ())))).why;
@@ -335,8 +403,26 @@ let () =
   expect "a late Abort of a repeating read (its overrun unseen)" (slots (late_abort ~on:false 12 ())) (Some 1);
   expect "the same with an ON on the port's flag: refused" (slots (late_abort ~on:true 12 ())) None;
   Printf.printf "     (%s)\n" (snd (CT.slots (lower (late_abort ~on:true 12 ())))).why;
+  (* W5g: the two kinds of "no". A miss refuses with a witness that
+     replays alone; a gap (here the unbounded deadline: a value the check
+     does not follow) is a tool gap's, run at its fallback, the fewest
+     slots with no miss on the paths followed (1 here: not 8) *)
+  (let k, r = CT.slots (lower (at_from_stamp 5 ())) in
+   let pg = lower (at_from_stamp 5 ()) in
+   match (CT.verdict (k, r), r.witness) with
+   | `Refused, Some w -> (
+       match CT.replay pg w with
+       | Ok m -> Printf.printf "ok   at: stamp + 5 refused with a witness of %d steps, replayed alone (%s)\n" (List.length w.steps) m
+       | Error e -> incr fails; Printf.printf "FAIL at: stamp + 5's witness does not replay: %s\n" e)
+   | _ -> incr fails; print_endline "FAIL at: stamp + 5 not refused with a witness");
+  (let k, r = CT.slots (lower (stamp_plus_param ~require:false ())) in
+   match CT.verdict (k, r) with
+   | `Gap cls when r.fb = Some 1 -> Printf.printf "ok   deadline at stamp + param: a tool gap (%s), its fallback 1 slot\n" (String.concat ", " cls)
+   | _ -> incr fails; Printf.printf "FAIL deadline at stamp + param: not a gap at fallback 1 (fb %s)\n" (match r.fb with Some k -> string_of_int k | None -> "none"));
   wiring ();
   within_chunks 846000;
   within_chunks 60001;
   follow ();
+  if Sys.getenv_opt "DBGW" <> None then
+    List.iter (fun pr -> let pg = lower pr in Array.iteri (fun i o -> Printf.printf "  %2d %s\n" i (Js_asic.Bisa.show o)) pg.ops; List.iter (fun k -> let r = CT.run pg k ~roots:(CT.roots pg) in Printf.printf "  at %d: %s (take %d abort %d)\n" k (if r.ok then "ok" else r.why) r.take r.abort) [ 1; 2; 4; 8 ]) [ on_abort () ];
   if !fails > 0 then (Printf.printf "%d failed\n" !fails; exit 1)

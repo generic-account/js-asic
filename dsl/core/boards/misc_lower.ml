@@ -14,8 +14,8 @@ let seg ?at p l n = Put (p, Seg { level = l; len = n }, at)
    target's own cycle) or from an edge (a port in Edges timing: exact) to
    an edge's stamp. A 16-bit stamp difference past 2^15 needs a count of
    deadline steps: [elapsed_long] waits for [p]'s next result counting
-   2^15 steps from [t] in [k]; the value is k 2^15 + the stamp's
-   difference: its low word in [lo], high in [hi]. *)
+   Lib_misc.step_max (2^14) steps from [t] in [k]; the value is k 2^14 +
+   the stamp's difference: its low word in [lo], high in [hi]. *)
 let elapsed_long ~pre ~p ~t ~k ~x ~lo ~hi =
   [ { name = pre; body = [ Set (k, K 0) ] };
     { name = pre ^ "_step";
@@ -24,10 +24,10 @@ let elapsed_long ~pre ~p ~t ~k ~x ~lo ~hi =
     { name = pre ^ "_got";
       body =
         [ Get (p, x, 16);
-          (* the base is t - 2^15: x - base = x - t + 2^15 *)
+          (* the base is t - 2^14: x - base = x - t + 2^14 *)
           Set (x, Op (Add, Op (Sub, R x, R t), K step_max));
-          Set (lo, Op (Add, R x, Op (Shl, Ext (R k, 0, 1), K 15)));
-          Set (hi, Op (Add, Op (Shr, R k, K 1), Op (Ltu, R lo, R x))) ] } ]
+          Set (lo, Op (Add, R x, Op (Shl, Ext (R k, 0, 2), K 14)));
+          Set (hi, Op (Add, Op (Shr, R k, K 2), Op (Ltu, R lo, R x))) ] } ]
 
 (* an edge port's stale results (and the pin's reset rise) dropped before a wait *)
 let fresh p = [ after_reset; Abort (`Port p) ]

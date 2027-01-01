@@ -20,7 +20,16 @@
      (the line's bit as the peer configured it: Core_interp.bits): the
      jitter a receiver's sample point tolerates.
 
-   E2E_SEED (default 1), E2E_GEN_CYCLES (default 100000). *)
+   E2E_SEED (default 1), E2E_GEN_CYCLES (default 100000).
+
+   wit:<key> (W5g): the schedule check's refusal of the program replayed
+   on the RTL against the reference: the same bench, the witness's
+   transaction started (Core_barrel.witness_host; a handler's: each in
+   turn) with each param at its bound on the witness's path (the low end,
+   the high one for a miss "ahead"), the rest as gen's. A FAIL shows the
+   miss (REPLAYED); a PASS is a witness that does not replay (a check
+   bug, or a path these inputs do not take: the report says which it
+   needs). *)
 module C = Jscore.Core_interp
 module Co = Jscore.Core
 module Board = Jscore.Board
@@ -94,9 +103,23 @@ let side b = let inst = List.hd b.Board.insts in { b; c = C.create_board b; inst
 
 let host_params (pr : Co.process) = List.filter (fun (r : Co.reg) -> r.r_kind = `Param && snd (Co.Host.word r.r_name) = 0) pr.regs
 
-let run key =
+module CB = Jscore_compile.Core_barrel
+
+let witness_of key =
+  let l, _, _ = CB.compile_board ~min_period:Reg.min_period (Reg.solo (Reg.get key)) in
+  List.find_map (fun (_, (c : CB.compiled)) -> match (c.witness, c.prog) with Some w, Some pg -> Some (CB.witness_host pg w, w) | _ -> None) l
+
+let run ?(witness = false) key =
   let e = Reg.get key in
-  let test = "gen:" ^ key in
+  let test = (if witness then "wit:" else "gen:") ^ key in
+  let wit = if witness then witness_of key else None in
+  if witness && wit = None then Printf.printf "e2e %s: no witness (the check passes, or a tool gap)\n%!" test
+  else
+  let wtr, wb = match wit with Some ((tr, b), _) -> (tr, b) | None -> (None, []) in
+  let ahead = match wit with Some (_, w) -> (let n = String.length w.miss in let rec go i = i + 5 <= n && (String.sub w.miss i 5 = "ahead" || go (i + 1)) in go 0) | None -> false in
+  Option.iter (fun ((tr, b), (w : Jscore_compile.Core_time.witness)) ->
+      Printf.printf "%s: the witness: %s; transaction %s; params %s\n%!" test w.miss (Option.value tr ~default:"(a handler's: each)")
+        (String.concat " " (List.map (fun (n, (lo, hi)) -> Printf.sprintf "%s=%d..%d" n lo hi) b))) wit;
   let rng = Random.State.make [| seed (); Hashtbl.hash key |] in
   let x = side (Reg.solo e) in
   let py = Option.map (fun (f : Reg.entry) -> (f, side (Reg.board (f.key ^ "~peer") [ f.key ]))) (peer_of e) in
@@ -122,6 +145,9 @@ let run key =
     | None ->
         let lo, hi = require_range pr r in
         let hi = max lo hi in
+        (* the witness's bound on the param, met with its range *)
+        let lo, hi = match List.assoc_opt r.r_name wb with Some (a, b) when max lo a <= min hi b -> (max lo a, min hi b) | _ -> (lo, hi) in
+        if List.mem_assoc r.r_name wb then (let v = if ahead then hi else lo in Hashtbl.replace values r.r_name v; v) else
         (* half the time near the low end (a short run), else anywhere *)
         let v = if Random.State.bool rng then lo + Random.State.int rng (1 + min 64 (hi - lo)) else lo + Random.State.int rng (1 + min ((1 lsl 30) - 1) (hi - lo)) in
         Hashtbl.replace values r.r_name v;
@@ -148,6 +174,7 @@ let run key =
           done)
       s.inst.pr.chans
   in
+  (match wtr with Some tr -> x.trs <- [ tr ] | None -> ());
   setup x ~on_chip:true;
   Option.iter (fun (_, y) -> setup y ~on_chip:false) py;
   (* the transactions in turn; the host's pops *)

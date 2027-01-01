@@ -12,6 +12,33 @@ decision; an A/B where a core semantics change is involved) or **delete**
 
 Status column at this commit; the history of each line is in git.
 
+**Paused (2027-01-01, the owner scaled down).** Landed on dsl-v4: this
+inventory, the oracle harness on the core (section 2), every 3a subject
+on Core_frames (section 3), dshot_bidir and until_odd on the core
+(section 4). Nothing of the old DSL is deleted on dsl-v4 yet. On branch
+r5-w10c (not merged, not green): the deletions and link cuts of
+section 1 (the whole tree builds without protodsl; e2e PASS on a
+sample) and R5 as the only package (section 6); open there:
+hw/test test_barrel and test_bchip_cond expect the default package
+(ports on pins, 8 threads, cond stamps) and fail at R5, so they need
+porting to R5 before the packages go. Left: the held-out benches
+(4b: recording them as scenarios from the old benches needs one
+process per test; a single run of the 16 timed out at 25 min and
+wrote nothing), the oracles' rerun of the fixed harness checks and the
+RTL target, the `oracle:` cells in the e2e grid, the gates at R5.
+
+Oracle gen kind on the core (interp target, first full run, before the
+harness fixes of 8d3935b): all pass for ethernet 30, spi_ctl 100,
+mode1 60, lanes 60, qspi 150, sd 40, i2s slave 60, i2c 150, mdio
+150, modbus 60, onewire 100 and 40; ps2 26/30 (not classified yet; the run was stopped after ps2 at the pause); partial before the fixes: can 4/60 (the
+level fix), dmx512 24/40 (flow), spi_targets 0/150 (cs), i2s master
+45/60 and lin 18/35 (the programs' param ranges), uart 74/200 (the
+run-out), jtag 113/150 (fixed: 150/150); as on the old DSL: can_fd
+0/30, mdio's second check 37/100. Board kind: as the old table except
+the known can_fd / mdio (DSL semantics) and test-model rows.
+Monitors vs sigrok (frames_vs.py): uart_tx 300/300, uart_rx 300/300,
+dmx_tx 200/200, spi_target 200/200 agree.
+
 ## 1. Libraries and executables that link the old DSL
 
 `protodsl` = dsl/src (Proto, Ir, Ir_eval, Limits, Barrel_model,

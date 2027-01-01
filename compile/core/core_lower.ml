@@ -1151,6 +1151,7 @@ type program = {
   flag_ix : (string * int) list; (* Flag reg -> local soft flag *)
   table_at : (string * [ `Const of int | `Page of int ]) list;
   stretch : (int * int option) list; (* a Clock_out port -> its stretch (None: any) *)
+  pbounds : (int * (int * int)) list; (* a param narrower than 16 bits: its home (a page word 1000 + off, or a register) -> 0 .. 2^width - 1, the host's contract (Core.Host; cc's pw.) *)
 }
 
 (* the package's ports have the line coder (tport section 7) *)
@@ -1204,8 +1205,14 @@ let share_code ~(hot : string -> bool) (l : ins list) =
     Array.iteri (fun i x -> (match x with L x when String.length x > 0 && not (String.contains x '.') -> cur := hot x | _ -> ()); warm.(i) <- !cur) a;
     (* runs: maximal stretches with no label *)
     let best = ref None in
+    (* among equal savings the smallest start wins (then the shorter, a
+       tail before a body): the order of [occ]'s Hashtbl is not the
+       program's (ISA1: lin_node's words moved with the op type's hash) *)
     let consider kind i len saving =
-      match !best with Some (_, _, _, s) when s >= saving -> () | _ -> best := Some (kind, i, len, saving)
+      let rank (k, i, len, _) = (i, len, match k with `T -> 0 | `S -> 1) in
+      match !best with
+      | Some ((_, _, _, s) as b) when s > saving || (s = saving && rank b <= rank (kind, i, len, saving)) -> ()
+      | _ -> best := Some (kind, i, len, saving)
     in
     let occ = Hashtbl.create 1024 in
     let add k i = Hashtbl.replace occ k (i :: (try Hashtbl.find occ k with Not_found -> [])) in
@@ -1627,7 +1634,11 @@ let lower ?(nregs = 6) ?(packed = fun _ -> None) ?(share = false) (pl : place) (
     cents = List.sort compare (Hashtbl.fold (fun k j a -> (k, j) :: a) e.centry []);
     flag_ix = List.filter_map (fun r -> Option.map (fun j -> (r.r_name, j)) (Hashtbl.find_opt e.flags r.r_id)) pr.regs;
     table_at = List.map (fun (t : table) -> (t.t_name, Hashtbl.find e.tables t.t_id)) pr.tables;
-    stretch = List.rev !stretch }
+    stretch = List.rev !stretch;
+    pbounds =
+      List.filter_map
+        (fun r -> if r.r_kind = `Param && r.r_width < 16 then Some ((match Hashtbl.find e.home r.r_id with `R k -> k | `M o -> 1000 + o), (0, (1 lsl r.r_width) - 1)) else None)
+        pr.regs }
 
 let count_stmts (pr : process) =
   let n = ref 0 in
