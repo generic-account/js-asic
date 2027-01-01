@@ -12,20 +12,22 @@ decision; an A/B where a core semantics change is involved) or **delete**
 
 Status column at this commit; the history of each line is in git.
 
-**Paused (2027-01-01, the owner scaled down).** Landed on dsl-v4: this
-inventory, the oracle harness on the core (section 2), every 3a subject
-on Core_frames (section 3), dshot_bidir and until_odd on the core
-(section 4). Nothing of the old DSL is deleted on dsl-v4 yet. On branch
-r5-w10c (not merged, not green): the deletions and link cuts of
-section 1 (the whole tree builds without protodsl; e2e PASS on a
-sample) and R5 as the only package (section 6); open there:
-hw/test test_barrel and test_bchip_cond expect the default package
-(ports on pins, 8 threads, cond stamps) and fail at R5, so they need
-porting to R5 before the packages go. Left: the held-out benches
-(4b: recording them as scenarios from the old benches needs one
-process per test; a single run of the 16 timed out at 25 min and
-wrote nothing), the oracles' rerun of the fixed harness checks and the
-RTL target, the `oracle:` cells in the e2e grid, the gates at R5.
+**Status (W10c, 2027-01-01).** The old DSL, jsc, TV,
+xcheck, the DSL fuzzer and the packages other than R5 are deleted
+(section 1, 6); every item below is ported, exists, deleted with its reason, or dropped by the
+owner's decision. Gates at R5 (burst 797ed81d, the merge with W11
+17e6b34): dune build + runtest rc=0; corec 127 images ok, 0 errors;
+certify the prior-PROVED set: 13 PROVED; make prove 69/71, the 2
+REFUTED can_tx, can_tx_ext (refuted before W10c too; the arbitration
+field's stuff bits, (b) with the owner, section 3); e2e 312 PASS, 20
+FAIL, 9 SKIP against W5g's 292 / 17 / 9: no PASS->FAIL; the 3 new FAILs
+are new cells (pt2262_fast x2, gen:pulses.esc_driver_bidir: 4b), the
+SKIPs knx x5 (channels, 4b) and, as before, dshot quad / quad_bidir and i2s master / slave; make tt-gen
+PKG=R5 no diff and tt-test PASS locally before the W11 merge (not rerun
+after it). With the owner: CAN (b); knx at R5; the
+Nrzi first bit (section 4); the behaviour-selecting variables
+(docs/flow.md section 7). Open: the oracles' rerun at R5 (interp and RTL) is still running
+locally; its results are not in this document yet.
 
 Oracle gen kind on the core (interp target, first full run, before the
 harness fixes of 8d3935b): all pass for ethernet 30, spi_ctl 100,
