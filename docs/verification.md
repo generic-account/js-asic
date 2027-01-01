@@ -3,7 +3,23 @@
 Goal: a protocol running on the barrel engine does what its standard says,
 for all inputs and adversarial lines. That is split into four layers. Each
 one is a separate proof with its own tool, and they compose because they
-share their interfaces (the ISA semantics, the IR semantics, the bit slot).
+share their interfaces (the ISA semantics, the core's thread rules, the
+port spec).
+
+The chain is the core's: "The chain on the core" below. `make certify`
+runs layer 2 (cc over corec's certificates, verif/cert/cc.ml), `make
+prove` layer 3 (3a: Core_frames; 3b: the line lemmas; verif/spec).
+
+**History:** the old DSL's chain (the diagram below and the sections from
+"What each layer proves" on) was removed at W10c (2a9cbf0): TV
+(verif/tv, tvgate.sh, tvall.sh) is replaced by cc (`make certify`); the
+old timing check (the checker's deadlines against the compiler's,
+xcheck) by core_time's schedule check (compile/core/core_time.ml) and
+cc's Window obligations; Irsem by Core_interp.Make; packages default, A,
+A8, B, B8 and C by R5 alone. Those sections stay as the record, numbers
+included.
+
+The old chain:
 
 ```
  standard ── (3a) frame monitors ──┐
@@ -18,18 +34,13 @@ share their interfaces (the ISA semantics, the IR semantics, the bit slot).
  timing: deadlines per slot (compile/barrel_check.ml, xcheck; separate)
 ```
 
-The core's chain (the core program in place of the DSL program, cc in
-place of TV) and the inventory of what has carried over from this one:
-"The chain on the core" below. `make prove` runs layers 2 and 3 (spec
-runs the core's 3a and 3b too). Without dune, use `make prove-hand`
-(it builds with `verif/handbuild.py` into `_build/hand`).
-
 ## The chain on the core (r5 W10b)
 
 The owner's rule: every guarantee of the old DSL's chain (below, from
 "What each layer proves") carries over to the core before the old DSL
 is deleted (W10c). This section is the core's chain and the inventory of
-what has carried over. The old sections stay as they are until W10c.
+what has carried over. The old DSL was deleted at W10c (2a9cbf0); the
+old sections stay as the record.
 
 ```
  standard ── (3a) frame monitors (frames.ml, unchanged) ──┐
@@ -62,7 +73,7 @@ For a protocol P whose board instance has a core version:
 3. Layer 3a (Core_frames): every Core_interp trace of the core program,
    every input symbolic, satisfies P's monitor. The monitors are
    frames.ml's, unchanged (Frame_tok: the tokens and the checker, split
-   out of Frame_kit; Frame_kit keeps the old Irsem runner).
+   out of Frame_kit; Frame_kit and its Irsem runner were removed at W10c).
 4. Layer 3b (Line_core): Port_spec, configured as Core_interp's
    `configure` does (Core_interp.port_params, idle_pin: one definition)
    and fed the program's items (Core_interp.Cmd.item), makes and reads
@@ -85,6 +96,10 @@ by the host sequence, against a protocol monitor and an adversary.
 | 1↔gates | the RTL Verilog | eqy |
 
 ### Inventory: old guarantee -> core counterpart
+
+Status at W10b, before the removal. Since then the 3a "to port" rows are
+ported except can_tx's arbitration stuff bits (docs/old-dsl-removal.md
+section 3), and the old column's checks were removed at W10c.
 
 Status: **covered** (the core check exists and passes), **ported**
 (this work: the check restated on the core, passing, with teeth),
@@ -178,6 +193,9 @@ than 5400 s gave: a second run (4 h each) is queued (w10b-chip2).
 
 ### What is left before the old chain can be deleted
 
+As it stood at W10b. The old chain was deleted at W10c (2a9cbf0); the
+status of each item since: docs/old-dsl-removal.md.
+
 - cc for the instances it does not prove (W6c; Window.abort is an owner
   decision): until then layer 2 on the core covers 5 instances, TV 31.
 - 3a: spi_ctrl, i2c controller, CAN x5, onewire x2, dmx512 rx (the
@@ -188,9 +206,14 @@ than 5400 s gave: a second run (4 h each) is queued (w10b-chip2).
 
 ## What each layer proves
 
+**History (the old DSL's chain, removed at W10c, 2a9cbf0).** Layer (2)
+TV, (3a) on Irsem, the old timing check (xcheck) and
+the packages other than R5 named below are gone; the current chain is
+"The chain on the core" above.
+
 ### (1) RTL refines the ISA (hw/src/barrel_isa_props.ml, `make formal-isa`)
 
-The barrel (issue variant C, `BARREL_VARIANT=C`) runs each ISA A
+The barrel (issue rule C, the only one; `BARREL_VARIANT` is gone) runs each ISA A
 instruction as the ISA says. The reference is `Bisa_step` (hw/src/
 bisa_step.ml): one instruction of one thread at the barrel's buses (data
 SRAM, channels, port and cond commands, the result it takes), built on
@@ -234,6 +257,11 @@ entry), not for promptness (fire_ok may defer it: timing's).
 Results: see "Layer 1 (this run)" below. Bugs found are listed there.
 
 ### (2) Each compiled program equals its DSL source (verif/tv)
+
+**Removed at W10c** (verif/tv, `jsc -cert`, compile/barrel_cert.ml):
+replaced by cc over corec's certificates (`make certify`,
+verif/cert/cc.ml, docs/studies/certify.md); timing by core_time's
+schedule check and cc's Window obligations. The record:
 
 `jsc -target barrel-a -cert DIR` writes a certificate per instance
 (compile/barrel_cert.ml; the hook in barrel_lower.ml is two refs). A
@@ -302,6 +330,11 @@ is the barrel checker's job, a separate check (compile/barrel_check.ml,
 xcheck).
 
 ### (3a) Each DSL program implements its protocol (verif/spec/frames.ml)
+
+**At W10c** the Irsem runner (Frame_kit) and the DSL subjects were
+removed; the monitors (frames.ml, over Frame_tok's tokens) run on core
+programs through Core_frames (verif/spec/core_frames.ml). The record of
+the old runner:
 
 A monitor is written from the standard: an encoder/decoder over tokens.
 The tokens are each line's bit slots (what we drive, what we read), our
@@ -413,6 +446,8 @@ arbitration.
 
 ### (4) Composition
 
+The old chain's (history); the current one: "Composition on the core".
+
 For a protocol P on the barrel chip:
 
 1. Layer 1: the barrel runs each ISA A instruction as Bisa_step says
@@ -459,6 +494,10 @@ each:
 | 1↔gates | the RTL Verilog (gen.exe, barrel_blocks.exe) | eqy (make eqy) |
 
 ## Assumptions (all of them; each is a place a proof can be wrong)
+
+The old chain's list: its IR, TV and per-package entries went with it at
+W10c. The core chain's additions and changes: "Assumptions the core
+chain adds or changes".
 
 IR semantics (Irsem, where the DSL leaves room):
 
@@ -612,6 +651,10 @@ Spec layer:
   controller's START during ours is not modelled.
 
 ## Results (this run)
+
+**History (before W10c, 2a9cbf0):** the TV, Irsem 3a and package rows
+are the old flow's, kept as they were. Current runs: `make certify`
+(cc.txt) and `make prove`.
 
 Layer 2 (tv), certificates from `jsc -target barrel-a -cert` (Bisa 3,
 dsl-v4 at 22d094f):
@@ -1157,6 +1200,8 @@ run-time count), so those are unchecked as well.
 
 ## Known TV incompleteness (false alarms; a refutation is not always a bug)
 
+History: TV was removed at W10c (cc's own limits: docs/studies/certify.md).
+
 Fixed in this round: relational invariants (var = param / var = var, the
 IR-side Houdini above: i2s_master/audio_clocks PROVED), wide words
 popped in pieces (one step, i2s audio_tx PROVED), lines sharing a port
@@ -1178,6 +1223,8 @@ Left:
   threshold. The barrel checker owns them.
 
 ## Stubs: what is not modelled yet
+
+The TV and IR entries are the old chain's (removed at W10c).
 
 - Modelled in round 4 (above): pulse lines and OUT seg, `wait
   ~elapsed`, streams with ~until / ~count, run-time field widths, skips
@@ -1206,47 +1253,36 @@ Left:
 
 ## How to add a protocol monitor
 
-1. Write the program (dsl/examples, dsl/fanout, or verif/protocols for a
-   board only the proofs use; verif/protocols/verif_boards.ml lists
-   those).
-2. Add a subject to `Frames.subjects` (`Frame_kit.subject`): board,
-   instance, transaction, the bound in words, fuel, whether ~on cuts are
-   explored, and after how many host words a path ends at a state entry;
-   optionally `stop_states` / `stop_at`, `restrict` (a run-time count's
-   bound), `start`, `env`, `bus` / `inputs` / `variants` (see 3a).
-3. Write the monitor in frames.ml from the standard, not from the DSL
-   program. It is a function `path -> (claim name, 1-bit term) list`
-   over `Frame_kit` tokens: `bits_of line`, `pops ch`, `pushes ch`,
-   `Drv`, `Waited`, `Sampled`, `p.ending`, `param`, `var`. Claims about
-   lengths are OCaml booleans (`S.of_bool`); claims about values are
-   terms. Put assumptions about physics in `~assume`.
-4. Make one deliberate error in the monitor under `!mutant`, so the
+1. Write the program and its registry line (dsl/README.md).
+2. Add a subject to `Core_frames.subjects` (`Core_frames.subject`: name,
+   the process, the transaction, the bound in words, fuel, after how
+   many host words a path ends, its lines and channels; optionally cuts,
+   stop blocks, `restrict` / `pop_restrict` (a run-time count's bound),
+   `zip`, `start`, `states`, `slots`), and the monitor to
+   `Core_frames.monitors`. A bus protocol run concretely (CAN):
+   `Core_frames.Wire`.
+3. Write the monitor in frames.ml from the standard, not from the
+   program: a function `path -> (claim name, 1-bit term) list` over
+   Frame_tok's tokens (verif/spec/frame_tok.ml). Put assumptions about
+   physics in `~assume`.
+4. Make one deliberate error in the monitor under `Frames.mutant`, so the
    teeth check has something to refute.
-5. Add it to `Frames.all`. To see what the program does, use
-   `frames -dump NAME`, which prints every path's tokens.
-6. Get TV on the same board: it needs no per-protocol work. Add the
-   board to `PROVE_BOARDS` in the Makefile, or use `tv -gen` for
-   verif/protocols boards.
-
-New ops and constructs go in as follows. A new ISA op is a case in
-`Isa_exec.step`, with data ops in `Isa_sem`. A new IR node or item is a
-case in Irsem's `step`/`item`, which both layers then use. A new
-certificate fact is a line in `Barrel_cert.write` and a field in
-`Cert.t`. A new obligation is a conjunct in `Tv.run_instance`'s `obl`.
+5. Run it: `core_frames_main.exe NAME`; `-dump NAME` prints every path's
+   tokens.
+6. Layer 2 needs no per-protocol work: the registry line enrols the
+   program in `make certify`.
 
 ## Running
 
 ```
-make prove                      # dune; PROVE_BOARDS=..., JS_SMT=z3|bitwuzla|cvc5|yices|boolector
-make prove-hand                 # same, built by verif/handbuild.py
+make certify                    # layer 2: cc on corec's certificates; CERTIFY_BOARDS=..., CERTIFY_TIMEOUT=s
+make prove                      # layer 3 (spec_main: core frames, lines); JS_SMT=z3|bitwuzla|cvc5|yices|boolector
 make formal-isa                 # layer 1: ISA_TASKS=ADD_r ..., ISA_JOBS=2; or verif/hw/isa_grid.toml on GCE (burst sweep)
 make formal-chip                # composition: chip miters (verif/e2e_hw/README.md)
 make eqy                        # gates vs RTL (verif/eqy/README.md)
-tv [-v] CERT_DIR [BOARD.INSTANCE ...]   # layer 2
-tv -gen DIR [BOARD ...]         # certificates for verif/protocols boards
-tv -dis FILE.cert               # disassemble a certificate
-spec [frames] [lines]           # layer 3
-frames [-dump NAME] [NAME ...] [advisory]
+cc CCERT ...                    # layer 2 on certificates (corec -cert DIR)
+spec [lines] [core]             # layer 3 (verif/spec/spec_main.ml)
+core_frames [-dump NAME] [NAME ...]   # 3a (verif/spec/core_frames_main.ml)
 JS_LINES=uart,spi spec lines    # a subset of the line lemmas
 ```
 

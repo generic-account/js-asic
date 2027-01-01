@@ -1,5 +1,10 @@
 # The architecture (r5, phase 1)
 
+**History:** the phase-1 design record (r5-arch). The old DSL, its
+interpreter, jsc, xcheck, TV and the packages other than R5 it names
+were removed at W10c (2a9cbf0, 007efaa); "today" below is that flow's.
+The current flow: dsl/README.md, docs/flow.md, docs/verification.md.
+
 The chip runs protocol programs written in a small core (section 2). The
 core's semantics is the hardware's own contract: a thread's statements in
 zero time, plus the port's contract, plus the condition entry's, plus
@@ -380,7 +385,7 @@ interpreter and compiler stay until W10.
 | W7a-e | **library + boards per family** (dsl/core/lib + boards) | W1, W5 | M each, parallel | (a) async serial: uart, lin, dmx512, modbus, midi, sbus, sdi12; (b) clocked: spi, qspi, jtag, swd, mdio, sd, i2s, biss / ssi; (c) open drain: i2c, smbus, onewire, cec, dali, ps2; (d) coded: manchester, eth10, usb_ls / fs, can / can_fd, hdlc, dshot / ws2812 / nec / sirc; (e) timed / misc: timers, copies, pulses (sent, wiegand, ir), tt demo. Each board passes its bench on Core_interp and the RTL | the family's Proto constructs (section 2 list) as their last user goes |
 | W8 | **e2e + harness** | W1 | M | reference = Core_interp; the stretch comparison (Window.interval) for Clock_out pins; a host driver library (byte packing, owner c); the per-test caps | Trace's interval tolerances as semantics |
 | W9 | **held-out sets 1-4** on the core (acceptance) | W7 | M | heldout-*.md rerun: expressible / fits / e2e per protocol | - |
-| W10 | **retirement** | all boards pass | S | delete dsl/src (proto, ir, ir_eval, cond_net, barrel_model, limits, trace's old parts), dsl/interp, compile/barrel_lower etc., the docs' old sections (proto.mli, lang-ext studies stay as history) | ~25k lines |
+| W10 | **retirement** (done at W10c: 2a9cbf0, 007efaa; docs/old-dsl-removal.md) | all boards pass | S | delete dsl/src (proto, ir, ir_eval, cond_net, barrel_model, limits, trace's old parts), dsl/interp, compile/barrel_lower etc., the docs' old sections (proto.mli, lang-ext studies stay as history) | ~25k lines |
 
 Order: W1 and W4 now; W2, W5, W8 after W1; W3 after W2; W6 after W5;
 W7a-e in parallel once W5 compiles uart; W9 then W10. W3 and W4 land the

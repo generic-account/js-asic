@@ -1,14 +1,15 @@
 <!---
 This file is used to generate your project datasheet. The sections marked
-"generated" are rewritten from the code by hw/bin/gen.ml (make gen; make tt
-PKG=X): edit the code, not them. Images: each < 512 kB, all < 1 MB.
+"generated" are rewritten from the code by hw/bin/gen.ml (make gen; make
+tt): edit the code, not them. Images: each < 512 kB, all < 1 MB.
 -->
 
 ## How it works
 
 js-asic is a protocol emulator. You describe a wire protocol (UART, SPI,
-I2C, 1-Wire, CAN, DMX, WS2812, ...) in a small OCaml DSL. The compiler
-(`jsc`) turns it into programs for this chip. The host loads them over SPI,
+I2C, 1-Wire, CAN, DMX, WS2812, ...) as a program in a small core
+language embedded in OCaml (`dsl/README.md`). The core compiler (corec,
+`compile/core`) turns it into programs for this chip. The host loads them over SPI,
 and the chip then plays the protocol on its pins in real time.
 
 The chip is a **barrel processor**. Several hardware threads share one
@@ -20,7 +21,7 @@ ops, and **port ops**. A port is a small timed shift engine (`hw/src/tport.ml`).
 It shifts bits out or samples them in at a programmed bit period, a clock
 edge or a timestamp, so one instruction can move a whole frame while the
 thread does other work. A condition unit (`hw/src/cond.ml`) watches pins and
-ports and wakes threads on events. Eight FIFO channels (rings in the data
+ports and wakes threads on events. Six FIFO channels (rings in the data
 SRAM) carry data between the threads and the host.
 
 <!-- generated:package -->
@@ -121,7 +122,7 @@ Register map:
 | 0x4000 + 0x100 c | 2 a word | channel c's data window: push (write, the high byte pushes) or pop (read, the odd byte pops) |
 <!-- /generated -->
 
-To load and run an image (a `.img` file from `jsc -target barrel-a -emit DIR`;
+To load and run an image (a `.img` file: `E2E_IMAGES=DIR` on an e2e run writes each board's;
 the format is in `hw/src/bhost.ml`, section 1), follow `Bhost.bringup`:
 
 1. Read the chip ID. Stop if it is not the image's `id` record.
@@ -157,7 +158,7 @@ board. Its script `test/tt.txt` is generated from the same code
 | UART receiver (8E1) | `ui[0]` RX | 3 bytes sent on RX reach the host's FIFO |
 | SPI target (mode 0) | `ui[1]` SCK, `ui[2]` MOSI, `ui[3]` CS_N, `uio[0]` MISO | a register write reaches the host; a read returns bytes the host pushed; MISO is released after CS_N rises |
 
-Run it with `make tt PKG=<package>`, or with `cd test && make` (RTL) and
+Run it with `make tt`, or with `cd test && make` (RTL) and
 `make GATES=yes` (gate level, using `test/gate_level_netlist.v`). The
 test needs `PDK_ROOT` set, for the IHP SRAM and cell models.
 

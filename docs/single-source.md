@@ -1,5 +1,9 @@
 # Single source (round 4)
 
+**History:** the round-4 audit. Most files it names (dsl/src,
+dsl/interp, jsc, verif/tv, xcheck, barrel_model, barrel_time,
+verif/handbuild.py) were removed at W10c (2a9cbf0). The rule stands.
+
 The rule: nothing is defined in more than one place with room to
 diverge. Each semantics has one executable definition, and every other
 copy is one of three things:

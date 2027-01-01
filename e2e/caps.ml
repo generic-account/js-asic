@@ -1,4 +1,4 @@
-(* The RTL's cycle cap per test: the one table (e2e/interp.ml reads it;
+(* The RTL's cycle cap per test: the one table (e2e/chip.ml reads it;
    tools/rev/e2e.sh reads its lines, one entry a line, to run the long
    tests first). A test not here: 400k. An entry is the test's length (the
    cycle its last check reads, rounded up) where the RTL passes or fails

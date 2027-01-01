@@ -67,10 +67,10 @@ REV := _build/rev
 hand:
 	tools/obuild.sh $(HAND)
 
-# rev: build, checker (barrel) per board, compile + image per board and
-# combo, e2e of every board test against the RTL chip, make formal, synth
-# area / timing of bchip, the LibreLane inputs; then $(REV)/summary.md.
-# STEPS="check image ..." runs a subset; E2E_JOBS=n the e2e parallelism.
+# rev: build, corec (every board's image) + the interfaces' self-test,
+# the e2e grid against the RTL chip, make formal, synth area / timing of
+# bchip, the LibreLane inputs; then $(REV)/summary.md (docs/flow.md).
+# STEPS="corec e2e ..." runs a subset; E2E_JOBS=n the e2e parallelism.
 rev: hand
 	tools/rev/rev.sh $(HAND) $(REV)
 

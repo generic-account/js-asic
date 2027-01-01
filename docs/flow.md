@@ -1,49 +1,51 @@
 # The revision flow: `make rev`
 
-One command takes every DSL board down to a simulated, synthesized barrel
+One command takes every core board (the registered programs,
+`dsl/core/boards/registry.ml`) down to a simulated, synthesized barrel
 chip. The rule: **at any commit where `make rev` ends with "a revision can
 be cut", we can tape out that commit.** Layout is a separate step
-(`make gen` writes its inputs to `src/`, below).
+(`make gen` writes its inputs to `src/`, below). The compiler's and the
+programs' validation is `make certify` and `make prove`
+(docs/verification.md), not steps of `make rev`.
 
 ```
-make rev                      # everything: about 20-30 min on 8 CPUs
-STEPS="check image" make rev  # a subset (check image e2e formal synth src)
+make rev                      # everything
+STEPS="corec e2e" make rev    # a subset (corec e2e formal synth src)
 E2E_JOBS=4 make rev           # e2e parallelism (default: the CPUs)
 ```
 
-Output goes to `_build/rev/`. The page to read is `summary.md`.
+Output goes to `_build/rev/`. The page to read is `summary.md`. The
+steps are `tools/rev/rev.sh`'s (its header is their list).
 
 ## 1. The pipeline
 
 ```
- dsl/examples, dsl/fanout  ──Proto──▶ IR (dsl/src/ir.ml) ─┬─▶ checker (barrel target)              check.txt
-                                                         ├─▶ jsc -target barrel-a: lower, ISA A   jsc.txt
-                                                         │     └─▶ image builder ──▶ images/*.img, fit.txt
-                                                         └─▶ interpreter ─┐
- hw/src/bchip.ml (TT top) ──Cyclesim── load image over SPI ───────────────┴─▶ traces ─▶ compare   e2e/e2e.txt
-                        ──gen──▶ Verilog ─▶ make formal                                            formal.log
-                                          ─▶ yosys + OpenSTA (hw/barrel_area.sh)                   area.txt
-                                          ─▶ LibreLane inputs                                      src/
+ dsl/core/boards ──corec (compile/core, compile/barrel_image.ml)──▶ words, slots, image fit   corec.txt
+ (registry.ml)   ──Core_interp (dsl/core/core_interp.ml) ─┐
+ hw/src/bchip.ml (TT top) ──Cyclesim── load image over SPI ┴─▶ traces ─▶ compare (dsl/trace)   e2e/e2e.txt
+                        ──gen──▶ Verilog ─▶ make formal                                        formal.log
+                                          ─▶ yosys + OpenSTA (hw/barrel_area.sh)               area.txt
+                                          ─▶ LibreLane inputs                                  src/
 ```
 
 | step | what it does | tool | output |
 |---|---|---|---|
 | build | the whole tree with ocamlfind (`tools/obuild.sh`, dune-style wrapping). It also works where dune cannot run, so make rev always builds this way. | `make hand` | `_build/hand/bin/*` |
-| check | the checker with the barrel target, one executable per board. A process's checks raise when it is declared, so one board's failure cannot hide another's. Each executable sets `Proto.target` in a first module (proto.mli); without it (how jsc, e2e, verif and xcheck build the boards) only the language's rules run, no target's resources or deadlines. | `tools/rev/check.sh` | `check.txt` |
-| image | the barrel back end (ISA A) for every board, then the image builder for every board and every combo, with the fit check. Also the interfaces' self-test. | `jsc -target barrel-a -emit DIR`, `test_trace` | `images/`, `jsc.txt`, `interfaces.txt` |
-| e2e | every board test of `dsl/interp/test` runs against the RTL chip, one process per test (section 3) | `tools/rev/e2e.sh` | `e2e/e2e.txt`, `e2e/<test>.log` |
-| formal | `gen` writes the props, then `make formal` (5 SBY proofs: barrel, bchan, cond, host_spi, tport) | sby | `formal.log` |
+| corec | the core compiler over every board (`Registry.boards`: each registered program alone, and the boards of several): per instance its words, slots and the schedule check's verdict (compile/core/core_time.ml), per board the image's fit. Then the interfaces' self-test (`e2e/run/test_trace.ml`: the trace comparator). | `corec`, `test_trace` | `corec.txt`, `interfaces.txt` |
+| e2e | every kept scenario (`e2e/scenarios/*.scn`) and every registered program's generated bench (`gen:<registry name>`, `e2e/gen.ml`) on the RTL chip against the core interpreter, one process each (section 3); then the oracle cells `oracle:<protocol>/<kind>` (`verif/oracle/e2e_cells.py`) where the oracles' venv and sigrok are, else one SKIP cell | `tools/rev/e2e.sh` | `e2e/e2e.txt`, `e2e/<test>.log`, `e2e/times.txt` |
+| formal | `gen` writes the props, then `make formal` (every `formal/*.sby`) | sby | `formal.log` |
 | synth | bchip: cell area (yosys, abc area script), longest path to a flop (OpenSTA, typ corner, 60 MHz) | `hw/barrel_area.sh` | `area.txt` |
-| src | the LibreLane inputs for the barrel top: the generated Verilog, `src/config.json`, macro blackboxes, PDN script, cell excludes (what `make gen` writes to the committed `src/`) | `gen` | `src/` |
-| summary | one page: per board the checker, words, data, slots, image fit, e2e result and first divergence; the combos; the chip's area, utilisation and path; formal; the verdict | `tools/rev/summary.py` | `summary.md` |
+| src | the LibreLane inputs for the barrel top: the generated Verilog, `src/config.json`, macro blackboxes, PDN script, cell excludes (what `make gen` writes to the committed `src/`); a check that every macro instance config.json places is in the Verilog | `gen` | `src/`, `src_check.txt` |
+| summary | one page: per board corec's verdict, words, slots, image fit, e2e result and first divergence; the clocks the chip drives (worst stretch); the chip's area, utilisation and path; formal; the verdict | `tools/rev/summary.py` | `summary.md` |
 
 Every step runs even if an earlier one failed. The verdict says a
-revision can be cut only when all of these hold:
-- every board passes the checker;
+revision can be cut only when all of these hold (`tools/rev/summary.py`):
+- every board compiles with no instance error;
 - every board's image fits;
-- every e2e test of every board passes;
+- every e2e cell of every board passes;
+- the LibreLane inputs check passes;
 - the interfaces' self-test passes;
-- all proofs pass;
+- no proof fails;
 - the path is under 16.67 ns;
 - utilisation (cells + both SRAMs over the core) is at most 65%.
 
@@ -55,13 +57,13 @@ version; readers reject a version they do not know.
 
 | interface | owner | version | consumers |
 |---|---|---|---|
-| IR | `dsl/src/ir.ml` | `Ir.version` 3 (2: no engine class; 3: the language extensions, docs/studies/lang-ext.md) | interpreter, checker, both compilers, image builder, trace tolerances |
-| ISA encoding (A; B deleted in round 4, never built) | `hw/src/bisa.ml` | `Bisa.version` 9 (ISA A rev 2 + undefined-opcode fault + the condition unit; SFLG's opcode 45 undefined; 4: an RX OUT with keep reads its register, the hunt pattern: a RAW, no encoding change; 5: AT exact for 5 <= T - w <= 4098, T - w = 4 marked late; 6 (r5 W4): CHK and OUTC removed, opcodes 30 and 38 undefined, OUTC's stash gone; 7 (r5 W3): OUT aux 3 is raw, tport f[12]; 8 (r5 W3d): OUTA, opcode 38: an OUT whose item runs at the port's second rate pair (tport f[13]), class OUTA in formal-isa; 9 (r5 ISA1): the ops no program emits removed: ADDC SUBC CMPC SAR TST SEL INS (opcodes 2, 4, 11, 13, 14, 16, 19 undefined), INC (39 undefined), POP nowait and the pair hints (imm bits ignored), CIN cnt (ignored), the pin-low event sources 96..115 (free); the other opcodes unchanged, so every core image's code is the same) | compiler (`compile/barrel_*`), image, ISA interpreter (`compile/barrel_check.ml`), the RTL decoder (`hw/src/bdecode.ml`) |
+| core language | `dsl/core/core.ml` | `Core.version` 2 (r5 W3d: Rate alt, Word alt, the shadow word, coder follow; the IR, `dsl/src/ir.ml` `Ir.version` 3, was removed at W10c) | the reference interpreter (`dsl/core/core_interp.ml`), corec (`compile/core`), its certificate (`compile/core/core_cert.ml`), cc (`verif/cert/cc.ml`), Core_frames (`verif/spec`), e2e |
+| ISA encoding (A; B deleted in round 4, never built) | `hw/src/bisa.ml` | `Bisa.version` 9 (ISA A rev 2 + undefined-opcode fault + the condition unit; SFLG's opcode 45 undefined; 4: an RX OUT with keep reads its register, the hunt pattern: a RAW, no encoding change; 5: AT exact for 5 <= T - w <= 4098, T - w = 4 marked late; 6 (r5 W4): CHK and OUTC removed, opcodes 30 and 38 undefined, OUTC's stash gone; 7 (r5 W3): OUT aux 3 is raw, tport f[12]; 8 (r5 W3d): OUTA, opcode 38: an OUT whose item runs at the port's second rate pair (tport f[13]), class OUTA in formal-isa; 9 (r5 ISA1): the ops no program emits removed: ADDC SUBC CMPC SAR TST SEL INS (opcodes 2, 4, 11, 13, 14, 16, 19 undefined), INC (39 undefined), POP nowait and the pair hints (imm bits ignored), CIN cnt (ignored), the pin-low event sources 96..115 (free); the other opcodes unchanged, so every core image's code is the same) | corec (`compile/core`), the image builder (`compile/barrel_image.ml`), ISA interpreter (`compile/barrel_check.ml`), the RTL decoder (`hw/src/bdecode.ml`) |
 | port interface | `hw/src/tport.ml` (spec §1-6) | `Tport.version` 7 (2: late, x8 tick; 3, rev-tport: lanes released under od, an es RX word after any item waits for its edge, no phantom edge after a mode write, AT exact from T - w = 5; a repeating TX word is legal at n = 16 only, no keep / arb; 4: the rsy rule (an edge in the read's own cycle re-times that read: linecode-2 §6), the line coder (feature coder: x15, the bank input, raw words f[12]; §7), package R5; 5 (r5 W3): F8 (a result register: txr = not full), x9 until (a repeating RX word ends at its net's rise, F17's gated-segment rule), Follow segments (seg + mon: net 3), the until count marker, hunt prefill with the idle cell, the bank's row flags an input (computed once in bchip); Manchester mode, the code table (x2..x5), stuff / psel / hs1, x15's car and vend deleted; R5 by hw/pkg_area.sh: 345.2k µm², path 9.21 ns, vs 336.8k / 9.41 ns at tport 4); 6 (r5 W3c): odr, a port feature (token of C and R5's od classes): an open-drain pin's oe is a flop of the next state's drv & ~(od & lvl), the same value each cycle, no static hazard; R5 by hw/pkg_area.sh: 350.0k µm², path 9.13 ns, vs 349.3k / 8.84 ns at tport 5 (dsl-v4 0c083cd); with the barrel's X-stage decode (r5 W3c, no ISA change) 345.0k / 9.36 ns; 7 (r5 W3d): features alt (a second rate pair: x10 a2, x11 b2, item f[13], mode bit 13 altr; the switch at the last read of the item before, an item behind a non-alt one switching only after a 1 read with altr: CAN FD's BRS; a stop or a config write puts the first pair back), shadow (an RX word with mon: the coder runs it as a TX word, the pin undriven, each read sets mis on a difference: TDC), ifol (mode bit 3, the retired Manchester bit: the idle level follows net 3 from a load-time Config, C1); the port bus 80 -> 81 bits; the core's version 2 (Rate alt, Word alt, coder follow, the shadow word); R5 by hw/pkg_area.sh: 355.6k µm², path 10.08 ns, vs 345.0k / 9.36 ns at tport 6 (ifol alone +0.1k; the pair cleared at a stop or config +0.4k)) | barrel.ml's W stage, bchip, the compiler's port model |
-| condition unit | `hw/src/cond.ml` | `Cond.version` 4 (3: the counters' tick select, restarted prescaler; 4 (r5 W3b): the counter cascade, ts 3 counts the previous entry's wraps behind the package token `cascade` (C, R5): a held time past one entry's reach is a pair of entries, exact to (A x 4096 - B) x u, `Cond_spec.pair`) | bchip, the compiler's cond net (`dsl/src/cond_net.ml`), TV |
+| condition unit | `hw/src/cond.ml` | `Cond.version` 4 (3: the counters' tick select, restarted prescaler; 4 (r5 W3b): the counter cascade, ts 3 counts the previous entry's wraps behind the package token `cascade` (C, R5): a held time past one entry's reach is a pair of entries, exact to (A x 4096 - B) x u, `Cond_spec.pair`) | bchip, corec (`compile/core/core_lower.ml`), the image builder, cc |
 | program image + host protocol | `hw/src/bhost.ml` | `Bhost.version` 13 (shared clocks, first start, cond records, cond tick select, go clears the cond counts, the boot leaves thread 0 idle; 8 merges round 4's two 7s: every entry's ready cycle is counted at C's rule, the RTL's only issue policy, and the chip packages' `pkg` and `pinmux` records and the 1P host's `host_gap`, in the non-default packages; 9: the chip ID, a read-only register at 0x32E0 (bchip): the package's number and the Bhost, Bisa, Tport and Cond versions; the image records it (`id`) and the host checks it before the load); 10: the coder bank (`bank` records, bchip 0x3300 + 2r); 11 (r5 W4): rings of 2^k words at a multiple of their size, the load writes k (bchan +2), channel numbers below the package's count; 12 (r5 W3): the chip is package R5, tport 5's port registers (x9, x15; the coder pin need); 13 (r5 W3b): the chip tokens of C and R5 (`Chip_pkg.Pkg.hw`): `yield` (a 1P image keeps no slot entry empty when it shows a free data SRAM cycle in every 8, `Issue_rule.Yield`) and `hsnap` (a 16-bit value read low then high byte in one frame is untorn) | image builder (writer), e2e (reader, host), a board host driver |
-| chip package | `hw/pkg/pkg.ml` (`CHIP_PKG`) | packages `default`, `A`, `A8`, `B`, `B8`, `C`, `R5` (the chip: test/tt.txt; docs/arch.md) (docs/studies/packages.md): threads, ports, any-pin mux, port classes, ~on entries, cond stamps / filters, 1P data SRAM, channels (8; `C` and `R5`: 6) | the RTL (barrel, bchip, bhost, data1p), the checker (`Proto.Barrel`), the compiler and image builder, the props, e2e, `make rev`, `make pnr PKG=`, `make formal-pkg PKG=` |
-| trace format + comparator | `dsl/src/trace.ml` | `Trace.version` 1 | e2e (interpreter and RTL sides), `compile/barrel_trace.ml` (ISA interpreter, untimed) |
+| chip package | `hw/pkg/pkg.ml` (`CHIP_PKG`) | package `R5` only (the chip: test/tt.txt; docs/arch.md); `CHIP_PKG` R5 or R5 without chip tokens (`Pkg.find`, e.g. `R5-yield`). The packages `default`, `A`, `A8`, `B`, `B8`, `C` were removed at W10c (docs/studies/packages.md): threads, ports, any-pin mux, port classes, ~on entries, cond stamps / filters, 1P data SRAM, channels (6) | the RTL (barrel, bchip, bhost, data1p), corec and the image builder, the props, e2e, `make rev`, `make gen/formal-isa/eqy PKG=` |
+| trace format + comparator | `dsl/trace/trace.ml` | `Trace.version` 1 | e2e (Core_interp and RTL sides), `compile/barrel_trace.ml` (ISA interpreter, untimed) |
 
 **Image** (`.img`, text): program words from address 0, data SRAM
 initial runs, the slot table, the CRC table, nets, clock nets and pin
@@ -140,15 +142,15 @@ closed-loop one, section 3).
   later host start (after cycle 0) must come within [-edge, bound] of
   the reference's: the chip's start latency past the reference's, with
   the bound from the ready-cycle model (section 3).
-- A clock the chip drives (an old line's `Clocked`, a core line's
-  `Clock_out`; r5 W8, the owner's pause rule): its intervals after the
-  first change by `Core.Window.interval` (they may only stretch, never
-  shrink, by at most the line's `stretch`; old lines: unbounded); the
+- A clock the chip drives (a core line's `Clock_out`; r5 W8, the
+  owner's pause rule): its intervals after the first change by
+  `Core.Window.interval` (they may only stretch, never shrink, by at
+  most the line's `stretch`); the
   worst stretch per test is in the e2e line (`stretch <pin> <n>`) and
   make rev's summary. Its data pins: their states in order and their
   state at each of the clock's sample edges, not their times. The rules
   per pin and the tolerances above come from `e2e/rules` (the harness);
-  `dsl/src/trace.ml` is the mechanism only.
+  `dsl/trace/trace.ml` is the mechanism only.
 - Host calls: per call, the same values in the same order (push, pop,
   write, read, start, stop), plus each instance's final status.
 - Faults: any fault fails.
@@ -156,6 +158,27 @@ closed-loop one, section 3).
   and both sides.
 
 ## 3. The barrel e2e
+
+The grid (W10a: core native): the kept scenarios (`e2e/scenarios/*.scn`,
+the format at the top of `e2e/play.ml`) and one generated bench per
+registered program (`gen:<registry name>`, `e2e/gen.ml`: its peer, host
+words and line jitter). Each chip of a bench is a core board's image on
+the RTL (`e2e/rtl.ml`) against the closed-loop reference, the core
+interpreter of the same board: `e2e/chip.ml`, whose head comment is the
+harness's definition (host calls at the cycle the RTL's host completed
+them, the later-start bound, the pop slack, closed nets, the tail). The
+comparison rules: `e2e/rules/e2e_rules.ml`. The RTL's cycle cap per
+test: `e2e/caps.ml`. An ISA probe runs first (`Rtl.isa_probe`). The
+oracle cells: `tools/rev/e2e.sh`'s header. Variables: section 7.
+
+Run one test by hand: `_build/hand/bin/e2e e2e/scenarios/uart.scn` or
+`_build/hand/bin/e2e gen:uart.transmitter` (dune: `e2e/run/e2e_run.exe`;
+`e2e_run list` names the generated benches).
+
+**History (before W10c, 2a9cbf0):** the rest of this section describes
+the harness over the old DSL's board tests (`e2e/interp.ml` over
+`dsl/interp/test`, both removed at W10c); its figures are that
+harness's.
 
 `e2e/interp.ml` implements the interpreter's interface (`Interp`) over
 two sides: the interpreter itself, and one RTL chip per bench chip
@@ -266,14 +289,12 @@ two sides: the interpreter itself, and one RTL chip per bench chip
   DONE) and checks that it ran. The same program in bdecode's encoding
   checks the harness itself (load, start, go, read, status).
 
-Run one test by hand: `_build/hand/bin/e2e e2e/scenarios/uart.scn` or
-`_build/hand/bin/e2e gen:uart.transmitter` (dune: `e2e/run/e2e_run.exe`;
-`e2e_run list` names the generated benches). W10a: the grid is core
-native: the kept scenarios (e2e/scenarios/*.scn, e2e/play.ml) and a
-generated bench per registered program (e2e/gen.ml), each chip's
-reference Core_interp of its board (Jscore.Board).
-
 ## 4. State at this commit (what the summary shows)
+
+**History (before W10c, 2a9cbf0):** the state at each round's commit,
+on the old flow (the checker, jsc's images, `dsl/interp/test`'s e2e, the
+packages other than R5: all removed at W10c). The current state is what
+`make rev`'s summary shows.
 
 Not a revision (round 3): checker 10/29, image fits 18/29, e2e all-pass
 3/29 (test-local programs 26/55); e2e tests 34 pass / 58 fail / 36 skip
@@ -698,41 +719,28 @@ SRAMs, 71.8% core use, longest path 8.69 ns.
 
 ## 5. How to add a protocol
 
-1. Write the process in `dsl/fanout/<name>.ml` (or `dsl/examples`), with
-   a `let%program <name>_board` that places it.
-2. Add the board to `dsl/boards/all_boards.ml` (the one list) and to
-   `tools/rev/check.sh` (one `fo_board` line). The file itself is picked
-   up by glob: dsl/boards/dune builds every `.ml` of dsl/examples and
-   dsl/fanout into the `protoboards` library that jsc, the tests, xcheck,
-   e2e and verif link; tools/obuild.sh and verif/handbuild.py use the
-   same globs.
-3. Write its board test in `dsl/interp/test/t_*.ml` against a partner:
-   cycles worked out by hand, checks against the standard. Add it to the
-   file's `tests` list. The e2e picks it up by name.
-4. Run `STEPS="check image e2e" make rev`. The summary row shows:
-   - whether the checker passes;
-   - its words, data and slots, and whether the image fits;
-   - its e2e first divergence.
-5. Fix the program until the row is clean; for a chip or compiler gap,
-   record it.
+A protocol is its program and one registry line: `dsl/README.md`
+("Adding a protocol"). Then run `STEPS="corec e2e" make rev`: the
+summary row shows corec's verdict, words and slots, whether the image
+fits, and the e2e cells' first divergence. Fix the program until the
+row is clean; for a chip or compiler gap, record it. Its certificate:
+`make certify CERTIFY_BOARDS=<board>`.
 
 ## 6. How to cut a revision
 
 1. `make rev` on a clean tree (the summary's header shows the commit and
    "(with uncommitted changes)" if any).
 2. The verdict must read "a revision can be cut at this commit". Archive
-   `_build/rev/summary.md` and `_build/rev/images/` with the tag.
-3. `make tt PKG=<package>` (the taped-out package, B or C; `make gen` is
-   the default package, which does not route):
-   - writes that package's barrel top to `src/` and `src/config.json`
-     (from `src/config_<PKG>.json`), `info.yaml`'s description and pinout
-     (`Bchip.pinout`), `docs/info.md`'s generated sections (the datasheet:
-     package, pins, chip ID, register map) and the TT cocotb test's script
-     `test/tt.txt` (`e2e/tt/tt_script.ml`: a UART + SPI target demo board
-     brought up by `Bhost.bringup`), then runs the cocotb test at RTL
-     (`make tt-gl`: gate level on a yosys netlist). `test/tt.txt` names the
-     package; CI's `make regen` rebuilds at it and fails if anything
-     differs from what is committed;
+   `_build/rev/summary.md` and `_build/rev/corec.txt` with the tag.
+3. `make tt` (package R5, the only one):
+   - writes the barrel top to `src/`, `info.yaml`'s description and
+     pinout (`Bchip.pinout`), `docs/info.md`'s generated sections (the
+     datasheet: package, pins, chip ID, register map) and the TT cocotb
+     test's script `test/tt.txt` (`e2e/tt/tt_script.ml`: a UART + SPI
+     target demo board brought up by `Bhost.bringup`), then runs the
+     cocotb test at RTL (`make tt-gl`: gate level on a yosys netlist).
+     `src/config.json` is `tools/pnr_pkg.py`'s. CI's `make regen`
+     rebuilds and fails if anything differs from what is committed;
    - commit and push. `.github/workflows/gds.yaml` (tt-gds-action,
      workflow_dispatch only) runs LibreLane, about 70 Actions minutes,
      and its gl_test runs `test/` on LibreLane's netlist.
@@ -746,7 +754,7 @@ SRAMs, 71.8% core use, longest path 8.69 ns.
 
 The owner's rule (docs/single-source.md): one executable definition per
 semantics. No environment variable changes what the compiler, the
-checker, the interpreter, the RTL or a prover does. What the chip has is
+interpreter, the RTL or a prover does. What the chip has is
 the package's (`hw/pkg/pkg.ml`), chosen by `CHIP_PKG` alone; anything
 else that selects behaviour is an explicit argument. The variables below
 are tooling only: budgets, output, verbosity, test volume, subsets.
@@ -754,27 +762,34 @@ r4-noflags deleted the rest (list after the table).
 
 | variable | read by | what |
 |---|---|---|
-| `CHIP_PKG` | `hw/pkg/pkg.ml` (`Pkg.current`), every step of `make rev`, `make pnr/tt/formal-pkg PKG=` | the chip package: one of the package definitions (default `default`). Not a switch inside a definition: each package is a whole chip |
+| `CHIP_PKG` | `hw/pkg/pkg.ml` (`Pkg.current`), every step of `make rev`, `make gen/tt/formal-isa/eqy PKG=` | the chip package: R5 (the default and the only one), or R5 without chip tokens (`Pkg.find`: `R5-yield`). Not a switch inside a definition |
 | `STEPS`, `E2E_JOBS` | `tools/rev/rev.sh` | the steps of `make rev`; e2e parallelism |
-| `E2E_EXE`, `E2E_TIMEOUT` | `tools/rev/e2e.sh`, `tools/chipcheck/xsim.sh` | the e2e executable; a test's wall-clock limit |
-| `E2E_MAX_CYCLES` | `e2e/interp.ml` | a test's cycle cap (default 400k, or the test's `e2e/caps.ml` entry): a run budget |
-| `E2E_OUT`, `E2E_TRACES`, `E2E_IMAGES`, `E2E_VCD`, `E2E_DETAILS` | `e2e/interp.ml`, `e2e/rtl.ml` | e2e output: the result line's file, both traces, each program's image and listing, each chip's waveform, jsc -v per program |
+| `E2E_ONLY`, `E2E_LONG`, `E2E_ORACLES`, `ORACLE_PY`, `ORACLE_TARGETS` | `tools/rev/e2e.sh` | those tests only; `E2E_LONG=0` skips the caps over 1M cycles; `E2E_ORACLES=0` no oracle cells; the oracles' Python and targets |
+| `E2E_TIMEOUT` | `tools/chipcheck/xsim.sh` | a test's wall-clock limit |
+| `E2E_MAX_CYCLES` | `e2e/chip.ml` | a test's cycle cap (default 400k, or the test's `e2e/caps.ml` entry): a run budget |
+| `E2E_OUT`, `E2E_TRACES`, `E2E_IMAGES`, `E2E_VCD` | `e2e/chip.ml`, `e2e/play.ml`, `e2e/gen.ml`, `e2e/rtl.ml` | e2e output: the result line's file, both traces, each board's image and listing, each chip's waveform |
+| `E2E_SEED`, `E2E_GEN_CYCLES` | `e2e/gen.ml` | a generated bench's seed (default 1) and length (default 100000) |
+| `HELDOUT`, `LIST`, `WITNESS`, `CORE_LISTS` | `dsl/core/boards/registry.ml`, `compile/core/bin/corec.ml` | corec: the held-out protocols' boards too, the code, each refusal's witness and replay, the two lists with BOARD args (corec.ml's header) |
+| `CERTIFY_BOARDS`, `CERTIFY_TIMEOUT` | Makefile (`make certify`) | the boards certified; cc's limit per image (default 1800 s) |
 | `E2E_HW_TRACE` | `verif/e2e_hw/gen.ml` | a trace print |
 | `BARREL_SEEDS` | `hw/test/test_barrel.ml` | random programs per test (default 12) |
 | `TPORT_VARIANTS` | `hw/bin/barrel_blocks.ml` | also write the per-feature tport netlists (area study) |
-| `BPROMO`, `BDEBUG` | `compile/barrel.ml`, `compile/barrel_lower.ml` | stderr prints when the register allocator runs out |
-| `DBG` | `dsl/heldout/t_sdi12.ml` | a bench's progress print |
-| `JS_WHY_K` | `compile/barrel_time.ml` | jsc -v's "why" report at k slots (default 8) |
-| `JS_SMT` | `verif/lib/smt.ml`, `verif/spec/line_kit.ml` | the SMT solver (z3, bitwuzla, cvc5, yices, boolector) |
-| `JS_TV_DEADLINE`, `JS_TV_MAX_PATHS`, `JS_TV_IR_MAX_FORKS`, `JS_TV_MAX_HEAP_MB`, `TV_TIMEOUT`, `JS_FRAMES_DEPTH` | `verif/tv`, `verif/lib/irsem.ml`, `verif/spec/frames.ml`, `verif/tvgate.sh`, Makefile | prover budgets: a budget hit is a TIMEOUT or a bounded depth, never a different verdict |
-| `PROVE_BOARDS`, `JS_LINES`, `TV_MUT_AT` | Makefile, `verif/spec/lines.ml`, `verif/tv/tv_main.ml` | subsets: the boards, line lemmas, mutant addresses checked |
-| `TV_XFAIL` | `verif/tv/tv_main.ml`, `verif/tvgate.sh` | the gate's known REFUTED list (a REFUTED not in it fails) |
-| `JS_TV_TRACE`, `JS_TV_BREAK`, `JS_LINES_DEBUG`, `JS_FRAMES_DEBUG` | `verif/tv`, `verif/spec` | prover traces, backtraces |
-| `ORACLE_*` | `verif/oracle` | the oracles' executables, seeds, counts, results, and `ORACLE_RTL_CHECK` (a per-cycle self-check of the RTL tap) |
-| `FUZZ_OUT`, `FUZZ_SHRINK`, `FUZZ_AVOID`, `FUZZ_CASE`, `FUZZ_TRACE`, `FUZZ_RTRACE`, `FUZZ_BISECT`, `DRY` | `tools/fuzz` | the fuzzers' output dir, shrink budget, generator exclusions, case filter, traces, a bisect print, a dry repro run |
+| `DBG` | `compile/core/test/test_core_time.ml`, `dsl/core/test/test_port_spec.ml` | a test's debug print |
+| `JS_SMT` | `verif/lib/smt.ml`, `verif/spec/line_kit.ml`, `verif/cert/cc.ml` | the SMT solver (z3, bitwuzla, cvc5, yices, boolector) |
+| `JS_FRAMES_DEPTH` | `verif/spec/frames.ml` | a prover budget: a bounded depth, never a different verdict |
+| `JS_LINES` | `verif/spec/lines.ml` | a subset of the line lemmas |
+| `JS_LINES_DEBUG`, `JS_FRAMES_DEBUG` | `verif/spec/line_kit.ml`, `verif/spec/frame_tok.ml` | prover traces |
+| `ORACLE_*` | `verif/oracle` | the oracles' executables, seeds, counts, scenarios, results |
+| `FUZZ_CASE`, `FUZZ_TRACE`, `FUZZ_RTRACE`, `FUZZ_BISECT` | `tools/fuzz/isa/fuzz_isa.ml` | the ISA fuzzer's case filter, traces, a bisect print |
 | script knobs: `JOBS`, `PAR`, `MEM`, `BLOCKS`, `NETLIST`, `PDK`, `CMOS5L_PDK`, `YOSYS`, `YOSYS_BIN`, `MUTANT`, `MUTANT_DESIGN`, `EQY_*`, `FSM_TIMEOUT`, `ISA_*`, `ENGINES`, `MUT_ENGINE`, `CASE_TIMEOUT`, `NO_TESTS`, `BURST_OUT` | `verif/eqy`, `verif/e2e_hw`, `verif/hw`, `verif/oracle`, `hw/*.sh`, `tools/chipcheck`, `burst/` | parallelism, memory, tool and PDK paths, which designs, solver engines and depths, time limits, output |
 
-Deleted (r4-noflags), each a debug, bisect or A/B switch now decided;
+Removed with the old DSL at W10c (no code reads them): `E2E_EXE` (an
+argument of e2e.sh), `E2E_DETAILS`, `BPROMO`, `BDEBUG`, `JS_WHY_K`,
+`JS_TV_*`, `TV_TIMEOUT`, `TV_MUT_AT`, `TV_XFAIL`, `PROVE_BOARDS`,
+`ORACLE_RTL_CHECK`, `FUZZ_OUT`, `FUZZ_SHRINK`, `FUZZ_AVOID`, `DRY`.
+
+**History:** deleted at r4-noflags (the files named below are the old
+DSL's, removed at W10c), each a debug, bisect or A/B switch now decided;
 the code is the "on" path, and every jsc image, report and certificate
 of every board, default package and C, is byte-identical:
 `JS_BARREL_{CO, DBNZ, FUSE, PCFGI, HOLD_CHAIN, ELAPSED_ANCHOR,

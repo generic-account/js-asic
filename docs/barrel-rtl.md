@@ -24,8 +24,9 @@ the chip to `src/` as the TT top; its LibreLane config is
 One issue policy: a scoreboard with forwarding (round 3's variant C;
 the interlock A and the scoreboard without forwarding B were deleted in
 round 4, see Cost below). barrel.ml's `Hz` and the shared rule in
-dsl/src/barrel_model.ml (the compiler's timing and the checker) are the
-same rule.
+hw/pkg/issue_rule.ml (the compiler's schedule check,
+compile/core/core_time.ml) are the same rule (make formal-isa's task
+ISSUE).
 
 - **Issue and reject.** A thread fetches in any of its slots. D accepts
   or rejects the instruction (`Hz.reject`). A rejected fetch is retried
@@ -74,9 +75,8 @@ and issue(j) + sep(j, i) for each older op j:
 Flags, T, LR and the ~on state are written at the end of X and read in X
 or F, so they never stall. Blocking ops and event arrival are inputs.
 The compiler applies the rule op by op to its code
-(compile/barrel_time.ml `facts`, the same rule as `Hz` over the ISA's
-ops); the checker has op counts only and costs each op at the worst
-separation, 3.
+(compile/core/core_time.ml over `Issue_rule`, each op's facts
+`Bisa.issue_facts`).
 
 Tests (hw/test/test_barrel.ml): the chip tests; random programs with 1
 to 4 threads and random slot tables (ALU, LD/LDX/ST, CRC, EXT/BREV,
