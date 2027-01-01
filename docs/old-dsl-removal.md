@@ -111,7 +111,7 @@ producer, the monitors unchanged):
 | spi_ctrl/spi_controller (verif/protocols/spi_ctrl) | `spi_ctrl ()` in core_frames.ml (one byte, MSB first) | PROVED with teeth |
 | i2c_pair/i2c_node read_register (controller) | I2c.node "controller" | PROVED with teeth (54 paths; Clock_in segs deferred to the SCL fall) |
 | probe_and_can can_node rx, rx ext, arbitration | Can.can_node | PROVED with teeth (concrete bus runs, Core_frames.Wire: 57 / 71 runs) |
-| probe_and_can can_node tx, tx ext DLC 9 | Can.can_node | **REFUTED**: owner A/B below |
+| probe_and_can can_node tx, tx ext DLC 9 | Can.can_node | **REFUTED** on the arbitration field's stuff bits only (the owner's decisions below: (a) B and (c) A done; (b) open) |
 | onewire command, search_first | Onewire.master | PROVED with teeth (83 / 130 paths; Seg slot decode; pullup <= 4000) |
 | dmx512/receiver | Dmx512.receiver | PROVED with teeth (2063 paths; the first Cut in Idle starts the BREAK) |
 
@@ -132,19 +132,39 @@ core CAN transmitter:
   word's start ("fault confinement simplified"). A: sample the EOF;
   B: keep the simplification and narrow the monitor's claim.
 
-Witnesses: `core_frames_main.exe -failing can_tx` (v = 2,4,8,10,12,13,22,
-30,32,100-112; can_tx_ext v = 2,22,30,60,68,262-274), `-wire can_tx V`
-prints the run.
+Witnesses then: `core_frames_main.exe -failing can_tx` (v = 2,4,8,10,12,
+13,22,30,32,100-112; can_tx_ext v = 2,22,30,60,68,262-274), `-wire can_tx
+V` prints the run.
+
+**The owner's decisions (2027-01-01) and what they did:**
+- (a) B, done: each arbitration word we win (and the SOF) is compared
+  with what we sent, in can.ml; a mismatch is a bit error (err_tx).
+- (c) A, done: our EOF is monitored to its end (a wait on the port's
+  flag for 7 bits after the EOF starts), the frame counted as sent only
+  after it.
+- (b): B (compare in the program) does not reach it. A stuff bit is the
+  coder's: the program's words are de-stuffed and the port's `Arb takes
+  only the cells that take a bit, so a stuff bit in the arbitration
+  field read opposite is seen by nothing the program can read. Left:
+  can_tx v = 12, 13 (flip 5: the recessive stuff bit after SOF + 4
+  dominant ID bits read dominant), 22 (flip 10: the dominant stuff bit
+  read recessive); can_tx_ext v = 68 (flip 33). **Needs the owner again:**
+  A (the core change: an `Arb word's stuff cells monitored, a mismatch a
+  bit error; tport and Core_interp) or narrowing the monitor's claim to
+  data bits of the arbitration field.
+- Everything else of CAN stays PROVED with teeth (can_rx, can_rx_ext,
+  can_arb), and the e2e scenarios can, can_arbitration, probe_and_can
+  PASS at R5.
 
 ## 4. Programs and scenarios with no core version
 
 | item | old | status |
 |---|---|---|
-| push_pull (pp_a / pp_b: two push-pull drivers on one uio pin) | t_fanout_*: push_pull | owner: the core's one-driver-a-pin rule (Core.Wiring) |
+| push_pull (pp_a / pp_b: two push-pull drivers on one uio pin) | t_fanout_*: push_pull | dropped (the owner's A, 2027-01-01): the core keeps one driver a pin (Core.Wiring) |
 | dshot_bidir (esc_driver_bidir) | dshot_bidir.scn | ported: pulses.esc_driver_bidir; the scenario closed-loop (closed esc + peer: Peers.esc_bidir, the bench's ESC model; good / CRC flipped / no GCR code); e2e PASS at R5 (3 chips). Kept: ESC 2 only (quad_bidir, 4 ESCs: channels 8 > 6 at R5); the white-box read of not_gcr dropped (the telemetry carries it); a stop at 29000 (the RTL's Stamp after the reply lags the reference's by its decode, about 200 cycles a frame, a Stamp's window: the 4th frame fell past the RTL's end). Finding: from idle, a Nrzi read word's first bit (at its resync edge) reads 0 in the interpreter (against the idle level) and 1 in the RTL (against the level at the edge); the program does not check it |
 | until_odd (eth_reader) | until_odd.scn | ported: misc_paths.eth_reader (eth10's receiver's form at 20 cycles a bit: a hunting byte, a repeating one, ended by the carrier lost); e2e PASS at R5, the host values the old bench's (5 bytes, count 5). The old CRC (eok) never reached the host: not ported |
 | dsl/interp/test_ext: ps2_preload, ps2_pre, release_at_edge (the 3 with core programs) | old benches | exists: kept scenarios (W10a: e2e/scenarios) |
-| dsl/interp/test_ext: the other 36 (below) | old benches of old-DSL constructs (docs/studies/lang-ext.md), each on a program written for the construct | owner: no core program; see 4a |
+| dsl/interp/test_ext: the other 36 (below) | old benches of old-DSL constructs (docs/studies/lang-ext.md), each on a program written for the construct | dropped with the old DSL (the owner's A, 2027-01-01); see 4a |
 | dsl/heldout benches (16: mdb x4, sdi12, dht22 x4, pt2262 x2, knx x5) | old benches with models | to port: recorded as kept scenarios (the core has every program); see 4b |
 
 ### 4a. The lang-ext benches with no core program
@@ -176,7 +196,8 @@ this commit: all ok (W10c, `test_ext.exe` per test).
 The owner's call (A/B): A, drop them with the old DSL (the constructs
 go with it; the protocols above carry their core form), or B, write a
 core program per construct row with its partner as a gen bench (a
-semantics change only where the row says "none").
+semantics change only where the row says "none"). **Decided A
+(2027-01-01): dropped.**
 
 ## 5. The old fuzzer (tools/fuzz/dsl)
 

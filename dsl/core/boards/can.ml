@@ -20,6 +20,12 @@
    frame from there (the vars hold the winner's), delivers it and sends
    its own after the intermission. The lost flag stays (flags clear only
    by Abort), so a port flag later in that frame is not taken as an error.
+   Won, each arbitration word's read-back is compared with what was sent
+   (a dominant bit read recessive: a bit error; the owner's B, r5 W10c);
+   the stuff bits in the field are the coder's and not compared (the
+   port's `Arb takes only the cells that take a bit). Our EOF is
+   monitored to its end (the owner's A): a dominant bit in it is a bit
+   error, and the frame is sent (pending cleared) only after it.
 
    Timing as the old board's: a frame to send is fetched while the bus
    goes idle (or, arriving at an idle bus, while its SOF goes: the SOF is
@@ -101,8 +107,16 @@ let can_node () =
       in
       (* the SOF: an arbitration word of 1 (it cannot lose), read back *)
       let sof = txw ~check:`Arb ~read:true (K 0) 1 in
-      let got_sof = [ Wait ([ (Result can_tx, None) ], None); get 1 ] in
-      let wait_got ~lost n = [ Wait ([ (Flag can_tx, Some lost); (Result can_tx, None) ], None); get n ] in
+      (* a bit we sent dominant that reads recessive is a bit error (ISO
+         11898-1 10.11.1; a recessive one read dominant is the port's
+         loss): the arbitration words are read back and compared with
+         what was sent, the SOF included (the owner's B, r5 W10c) *)
+      let bit_err sent = [ If (Op (Ne, R v, sent), err_tx, []) ] in
+      let got_sof = [ Wait ([ (Result can_tx, None) ], None); get 1 ] @ bit_err (K 0) in
+      let wait_got ?sent ~lost n = [ Wait ([ (Flag can_tx, Some lost); (Result can_tx, None) ], None); get n ] @ match sent with Some x -> bit_err x | None -> [] in
+      (* the extended ID's words, as sent: its top 5, then the rest with RTR, r1 *)
+      let ext_top5 = Ext (R w5, 2, 5) in
+      let ext15 = Op (Or, Op (Shl, Op (Or, Op (Shl, Ext (R w5, 0, 2), K 11), Ext (R w4, 5, 11)), K 2), Op (Shl, Ext (R w4, 4, 1), K 1)) in
       [ { tr_name = "node";
           blocks =
             [ { name = "Start"; body = [ Config (can_tx, can) ] };
@@ -133,18 +147,18 @@ let can_node () =
                     (* one branch: the schedule check follows each as a path *)
                     If (R ide, [ Goto "Load_ext" ], []);
                     Set (t, Ext (R w4, 0, 4)); put (txw (R t) 5) ]
-                  @ got_sof @ wait_got ~lost:"Lost1" 13 @ got1 @ feed (R t) 5 @ [ Goto "Tx_data" ] };
+                  @ got_sof @ wait_got ~sent:(R a1) ~lost:"Lost1" 13 @ got1 @ feed (R t) 5 @ [ Goto "Tx_data" ] };
               { name = "Load_ext";
                 body =
                   [ Set (t, Ext (R w5, 2, 5)); put (txw ~check:`Arb ~read:true (R t) 5) ]
-                  @ got_sof @ wait_got ~lost:"Lost1" 13 @ got1
+                  @ got_sof @ wait_got ~sent:(R a1) ~lost:"Lost1" 13 @ got1
                   @ [ (* id_ext (18) = w5[6:0] w4[15:5]: its top 5 (running), then 13 with rtr, r1 *)
                       Set (t, Op (Or, Op (Shl, Ext (R w5, 0, 2), K 11), Ext (R w4, 5, 11))); Set (t, Op (Shl, R t, K 2));
                       Set (t, Op (Or, R t, Op (Shl, Ext (R w4, 4, 1), K 1)));
                       put (txw ~check:`Arb ~read:true (R t) 15) ]
-                  @ wait_got ~lost:"Lost2" 5 @ got_top5
+                  @ wait_got ~sent:ext_top5 ~lost:"Lost2" 5 @ got_top5
                   @ [ Set (t, Ext (R w4, 0, 4)); put (txw (R t) 5) ]
-                  @ wait_got ~lost:"Lost3" 15 @ got15 @ feed (R t) 5 };
+                  @ wait_got ~sent:ext15 ~lost:"Lost3" 15 @ got15 @ feed (R t) 5 };
               (* the data (dlc bytes, 8 at most; none for a remote frame), the CRC, CRC delimiter + ACK + ACK delimiter read back (raw), the EOF *)
               { name = "Tx_data";
                 body =
@@ -169,7 +183,15 @@ let can_node () =
                     If (Op (Ne, R v, K 0b101), [ If (Op (Eq, Ext (R v, 1, 1), K 1), [ Set (tx_errors, Op (Add, R tx_errors, K 8)); Goto "Error_flag" ], err_tx) ], []);
                     Wait ([ (Taken can_tx, None) ], None) ]
                   @ flag_err
-                  @ [ Set (pending, K 0); If (Op (Ne, R tx_errors, K 0), [ Set (tx_errors, Op (Sub, R tx_errors, K 1)) ], []); put (rd ~raw:true ~last:true 2); Goto "Intermission" ] };
+                  @ [ put (rd ~raw:true ~last:true 2);
+                      (* our EOF sampled (the owner's A, r5 W10c): a dominant
+                         bit in it (the monitored word's flag, at each
+                         bit's sample point, the last at 6 x 120 + 90 from
+                         its start) is a bit error, and the frame is sent
+                         only at its end (840 cycles) *)
+                      Wait ([ (Flag can_tx, Some "Tx_eof") ], Some (Within (7 * 120), None));
+                      Set (pending, K 0); If (Op (Ne, R tx_errors, K 0), [ Set (tx_errors, Op (Sub, R tx_errors, K 1)) ], []); Goto "Intermission" ] };
+              { name = "Tx_eof"; body = err_tx };
               (* lost: the word goes on as a read, its queued word
                  dropped: a read in its place, then on as a receiver *)
               { name = "Lost1"; body = [ Set (transmitted, K 0); Set (lostv, K 1); put (rd 5); get 13; Goto "Rx_id" ] };
