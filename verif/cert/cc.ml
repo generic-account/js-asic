@@ -90,10 +90,24 @@
    summarized (one path past them, not one per chunk); an LDX from a
    constant table a named word, a page table's per index.
 
+   r5 W11: a coded line's cells by Port_spec's own rules (Linecoder.Step
+   over Smt_comb per cell, rows from the core's code, the coder state
+   carried from word to word at a cut, a fresh one from
+   Port_spec.coder_fresh; the word's end by Port_spec.word_last; `cc
+   -selftest` checks it against Linecoder.encode); a driven word on a
+   Clock_in line (a change per other edge plus the a hold, queued behind
+   the word before at its cko); Clock_in reads kept or not, repeating
+   (the next sample edges); hunting and resync reads (hunt_from, the rsy
+   re-timing per read); path conditions sliced to the query's cone (an
+   obligation re-checked on the whole path before it refutes;
+   CC_SLICE=0 off); widening thresholds from the program's constants
+   (immediates, Within deadlines; CC_THR=0 off).
+
    Not yet (UNSUPPORTED, never PROVED): soft flags (SFLG: no window for
    the flag's cycle), an item queued behind a repeating (or lost) word,
-   Waits on three or more events, lanes, a schedule corec gives no slot
-   count for. *)
+   Waits on three or more events, lanes, a shadow word or an ifol coder
+   on a coded line, a coded line on a Clock_in, a Stamp's hunt, a
+   schedule corec gives no slot count for. *)
 module S = Jsverif.Smt
 module SC = Jsverif.Smt_comb
 module B = Js_asic.Bisa
