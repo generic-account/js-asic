@@ -1,5 +1,6 @@
-; The interpreter with its host calls and per-pin wires logged (interp.ml),
-; for the oracle's board tests and scenarios (bin/): docs/verification-oracles.md.
+; The core interpreter with its host calls and per-pin wires logged
+; (interp.ml), for the oracle's board tests and scenarios (bin/):
+; docs/verification-oracles.md.
 (library
  (name oracle_tap)
- (libraries protodsl protointerp hardcaml))
+ (libraries jscore hardcaml))

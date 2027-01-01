@@ -5,7 +5,6 @@
    responder's nominal bit time off by up to +-10 % (it measures the sync
    byte). The Python side decodes the bus with sigrok's lin decoder (over
    uart) and works out the expected frames from the host's operations. *)
-open Protodsl
 open Harness
 module I = Interp
 module B = Hardcaml.Bits
@@ -15,10 +14,13 @@ let n = "lin_node"
 let word64 l = B.of_int64 ~width:64 (List.fold_left (fun (a, k) b -> (Int64.logor a (Int64.shift_left (Int64.of_int b) (8 * k)), k + 1)) (0L, 0) l |> fst)
 
 let lin st =
-  let p = Proto.ir Lin.lin_board in
-  let bn = bench [ p; p ] [ ("lin", [ (0, Proto.uo 0); (0, Proto.ui 0); (1, Proto.uo 0); (1, Proto.ui 0) ]) ] in
+  let p = solo "lin.lin_node" in
+  let bn = bench [ p; p ] [ ("lin", [ (0, uo 0); (0, ui 0); (1, uo 0); (1, ui 0) ]) ] in
   let ca = chip bn 0 and cb = chip bn 1 in
-  let bit = Scen.int_in st 3000 6250 in
+  (* the core node refuses bit_cycles outside 2600..5700 (Bad_param: the
+     range its schedule check is given, lin.ml): the responder's +-10 %
+     kept inside *)
+  let bit = Scen.int_in st 3000 5150 in
   let rbit = int_of_float (float bit *. Scen.float_in st 0.9 1.1) in
   Tap.notef "bit_cycles" "%d" bit;
   (* distinct IDs: 0 = responder publishes, 1..3 = responder subscribes, 4 = nobody's *)

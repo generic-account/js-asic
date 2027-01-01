@@ -3,12 +3,12 @@
    sometimes another; 0..40 slots), random BREAK and MAB extensions and a
    random footprint. The Python side decodes the line with sigrok's
    dmx512 decoder. *)
-open Protodsl
 open Harness
 module I = Interp
 
 let dmx st =
-  let bn = bench [ Proto.ir Dmx512.dmx512_board ] [ ("dmx", [ (0, Proto.uo 0); (0, Proto.ui 0) ]); ("de", [ (0, Proto.uo 1) ]) ] in
+  let b = board "dmx512" [ "dmx512.transmitter"; "dmx512.receiver" ] in
+  let bn = bench [ b ] [ ("dmx", [ (0, at b "transmitter" "dmx_tx"); (0, at b "receiver" "dmx_rx") ]); ("de", [ (0, at b "transmitter" "dmx_de") ]) ] in
   let c = chip bn 0 in
   let bx = Scen.int_in st 0 3000 and mx = Scen.int_in st 0 600 in
   I.write c "transmitter" "break_extra" (bits 16 bx);
@@ -23,8 +23,8 @@ let dmx st =
     let n = Scen.int_in st 0 40 in
     let code = if Random.State.int st 4 = 0 then Scen.int_in st 1 255 else 0 in
     ignore (I.push c "transmitter" "tx_lengths" (bits 16 n));
-    ignore (I.push c "transmitter" "tx_slots" (bits 8 code));
-    List.iter (fun v -> ignore (I.push c "transmitter" "tx_slots" (bits 8 v))) (Scen.bytes st n);
+    (* the slots as the FIFO has room (32 words: the host driver's flow) *)
+    flow bn c "transmitter" "tx_slots" (List.map (bits 8) (code :: Scen.bytes st n));
     total := !total + n
   done;
   Tap.notef "first_slot" "%d" first;

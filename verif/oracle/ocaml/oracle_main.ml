@@ -1,12 +1,17 @@
 (* oracle.exe: the OCaml side of the independent-oracle checks.
 
-     oracle.exe capture DIR [TEST..]      run the interpreter's board tests, a trace each
+     oracle.exe capture DIR [TEST..]      the board tests (the kept scenarios, e2e/scenarios), a trace each
      oracle.exe gen DIR SCEN N SEED       N randomised cases of scenario SCEN
      oracle.exe gencase DIR SCEN K SEED   case K alone
      oracle.exe serve PROGRAM             the cosim server (Serve), stdin/stdout
      oracle.exe list                      the board tests, scenarios and serve programs *)
 
-let board_tests = T_basic.tests
+(* the board tests: the kept scenarios (ORACLE_SCENARIOS: their directory,
+   default e2e/scenarios) *)
+let () = Option.iter (fun d -> Capture.dir := d) (Sys.getenv_opt "ORACLE_SCENARIOS")
+let board_tests () =
+  Sys.readdir !Capture.dir |> Array.to_list |> List.filter (fun f -> Filename.check_suffix f ".scn") |> List.map Filename.chop_extension |> List.sort compare
+  |> List.map (fun n -> (n, fun () -> Capture.run n))
 let () = ignore (module Scens : Scens.E)
 
 let quiet f =
@@ -30,7 +35,7 @@ let () =
             let status, fails = quiet (fun () -> Tap.run ~dir ~test:n f) in
             Printf.printf "%s %s %d\n%!" n (if status = "ok" then "ok" else "exception") fails
           end)
-        board_tests
+        (board_tests ())
   | [ "gen"; dir; name; n; seed ] -> (
       match List.assoc_opt name !Scen.all with
       | None -> prerr_endline ("no scenario " ^ name); exit 2
@@ -52,7 +57,7 @@ let () =
           if status <> "ok" then Printf.printf "%s case %d: %s\n%!" name case status)
   | [ "serve"; prog ] -> Serve.main prog
   | [ "list" ] ->
-      List.iter (fun (n, _) -> Printf.printf "test %s\n" n) board_tests;
+      List.iter (fun (n, _) -> Printf.printf "test %s\n" n) (board_tests ());
       List.iter (fun (n, _) -> Printf.printf "scen %s\n" n) !Scen.all;
       List.iter (fun (n, _) -> Printf.printf "serve %s\n" n) !Serve.programs
   | _ ->

@@ -4,14 +4,13 @@
    the host's Wait_timeout) then OK, or a read with a bad data parity, and
    line resets. The notes give each transaction's script; the Python side
    decodes SWCLK/SWDIO with sigrok's swd decoder. *)
-open Protodsl
 open Harness
 module I = Interp
-module E = T_examples
+module E = E2e_peers.Peers
 
 let swd st =
-  let p = Proto.ir Boards.probe_and_can in
-  let bn = bench [ p ] [ ("swclk", [ (0, Proto.uo 0) ]); ("swdio", [ (0, Proto.uio 0) ]) ] in
+  let p = multi "probe_and_can" in
+  let bn = bench [ p ] [ ("swclk", [ (0, at p "swd_host" "swclk") ]); ("swdio", [ (0, at p "swd_host" "swdio") ]) ] in
   let c = chip bn 0 and h = "swd_host" in
   (* the model's SWDIO drive: ours (a world whose pin is [out]), gated *)
   let out = ref None in
@@ -44,7 +43,7 @@ let swd st =
       m.n <- 0;
       m.out <- None;
       m.sent <- [];
-      m.prev_clk <- (I.outputs c).(I.index (Proto.uo 0)).value;
+      m.prev_clk <- (I.outputs c).(at p "swd_host" "swclk").value;
       attached := true);
     if kind = "read" then ignore (I.read c h "rdata");
     run bn (Scen.int_in st 0 60)

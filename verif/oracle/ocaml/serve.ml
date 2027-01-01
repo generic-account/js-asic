@@ -28,43 +28,20 @@
      onrtl                     -> "v 1" | "v 0 WHY" (on the RTL target: is
                                the chip the RTL's, or why not)
    Errors reply "err MESSAGE". *)
-open Protodsl
 module I = Interp
+module H = Harness
 
-let programs : (string * Ir.program Lazy.t) list ref = ref []
-let register name p = programs := !programs @ [ (name, p) ]
-let reg name p = register name (lazy (Proto.ir p))
+(* the boards the Python side names (cosim.py, sweep.py): core boards *)
+let programs : (string * Jscore.Board.t Lazy.t) list ref = ref []
+let reg name b = programs := !programs @ [ (name, b) ]
 
 let () =
-  reg "uart" Boards.uart;
-  reg "uart_proxy" Boards.uart_proxy;
-  reg "spi_pair" Boards.spi_pair;
-  reg "i2c_pair" Boards.i2c_pair;
-  reg "probe_and_can" Boards.probe_and_can;
-  reg "ethernet" Boards.ethernet;
-  reg "can_fd_board" Can_fd.can_fd_board;
-  reg "dali_board" Dali.dali_board;
-  reg "dmx512_board" Dmx512.dmx512_board;
-  reg "cec_board" Cec.cec_board;
-  reg "dshot_quad" Dshot.quad;
-  reg "dshot_quad_bidir" Dshot.quad_bidir;
-  reg "mdio_board" Mdio.mdio_board;
-  reg "lin_board" Lin.lin_board;
-  reg "hdlc_board" Hdlc.hdlc_board;
-  reg "encoder_board" Biss.encoder_board;
-  reg "modbus_board" Modbus.modbus_board;
-  reg "sent_board" Sent.sent_board;
-  reg "onewire_board" Onewire.onewire_board;
-  reg "jtag_board" Jtag.jtag_board;
-  reg "i2s_slave_board" I2s.i2s_slave_board;
-  reg "i2s_master_board" I2s.i2s_master_board;
-  reg "wiegand_board" Wiegand.wiegand_board;
-  reg "usb_ls_board" Usb_ls.usb_ls_board;
-  reg "ws2812_board" Ws2812.ws2812_board;
-  reg "ir_nec_board" Ir_nec.ir_nec_board;
-  reg "qspi_board" Qspi.qspi_board;
-  reg "sd_board" Sd.sd_board;
-  reg "ps2_board" Ps2.ps2_board
+  reg "uart" (lazy (H.multi "uart"));
+  reg "spi_pair" (lazy (H.multi "spi_pair"));
+  reg "i2c_pair" (lazy (H.multi "i2c_pair"));
+  reg "probe_and_can" (lazy (H.multi "probe_and_can"));
+  reg "ethernet" (lazy (H.multi "ethernet"));
+  reg "dmx512_board" (lazy (H.board "dmx512" [ "dmx512.transmitter"; "dmx512.receiver" ]))
 
 let hex b = "0x" ^ Hardcaml.Constant.to_hex_string ~signedness:Unsigned (Hardcaml.Bits.to_constant b)
 

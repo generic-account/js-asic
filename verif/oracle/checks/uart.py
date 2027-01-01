@@ -121,5 +121,5 @@ def board(tr):
 
 check(protocol="uart", oracle="sigrok uart", kind="board", tests=("uart", "uart_duplex", "uart_proxy"), fn=board,
       direction="board tests: wire vs host",
-      known=((r"^tx: tx char 2: expected 0x1, got 0x101", "test model"),),
-      note="test 'uart' pulls the third character's parity bit low from outside (cycles 622-642): the wire differs from what the host sent by design")
+      known=((r"^\w+: tx char 2: expected 0x1, got 0x101", "test model"), (r"^\w+: receiver word \(want = decoder\) 2: expected 0x1, got 0x101", "test model")),
+      note="test 'uart' pulls the third character's parity bit low from outside (cycles 622-642): the wire differs from what the host sent by design (on the core the receiver replays the recorded line, the pull at the old cycles)")

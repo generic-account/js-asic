@@ -6,8 +6,11 @@
    is given for TCK's phases and the deadlines from them, Lib.require).
 
    TMS and TDI are two data ports clocking TCK in turn (Clock_out on both:
-   bchip's shared clock; their words never overlap). TCK low max(half, 3),
-   high max(half, 5) cycles, sampled at the rise; TMS / TDI change at the
+   bchip's shared clock; their words never overlap). TCK low max(half, 4),
+   high max(half, 5) cycles, sampled at the rise (low 4, not 3: a TAP
+   whose TDO follows the fall a cycle later is read a bit late at 3, the
+   input path's latency; W10c, the sigrok oracle's gen jtag at half
+   periods 0..3); TMS / TDI change at the
    fall (the old t_hold is not kept). A hand-off from one port to the
    other continues the grid: the last word's result is taken at its last
    rise (Lib_clocked.handoff) and the other port's word is put At the next
@@ -34,7 +37,7 @@ let host () =
       (* every transaction: the clock's phases from half_period, the ports *)
       let setup =
         require half_period ~hi:255 bad_param
-        @ [ Set (tl, R half_period); If (R half_period <: K 3, [ Set (tl, K 3) ], []);
+        @ [ Set (tl, R half_period); If (R half_period <: K 4, [ Set (tl, K 4) ], []);
           Set (th, R half_period); If (R half_period <: K 5, [ Set (th, K 5) ], []);
           (* a hand-off's high phase as the At's lead: at least 28 cycles
              (the code from the last rise's stamp to the other port's AT

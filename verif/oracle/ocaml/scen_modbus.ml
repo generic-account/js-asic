@@ -5,7 +5,6 @@
    inside the frame, an exception reply, a wrong function, another slave's
    frame first, no reply; or a broadcast. The Python side decodes both
    wires with sigrok's uart and modbus decoders. *)
-open Protodsl
 open Harness
 module I = Interp
 
@@ -93,7 +92,7 @@ let modbus st =
   Tap.notef "parity" "%b" parity;
   Tap.notef "slave_bytes" "%s" (String.concat " " (List.map (fun (_, b, _) -> string_of_int b) chars));
   Tap.notef "fn" "%d" fn;
-  let bn = bench [ Proto.ir Modbus.modbus_board ] [ ("tx", [ (0, Proto.uo 0) ]); ("de", [ (0, Proto.uo 1) ]); ("rx", [ (0, Proto.ui 0) ]) ] in
+  let bn = bench [ solo "modbus.master" ] [ ("tx", [ (0, uo 0) ]); ("de", [ (0, uo 1) ]); ("rx", [ (0, ui 0) ]) ] in
   let c = chip bn 0 and m = "master" in
   I.write c m "baud_divisor" (bits 16 bit);
   I.write c m "no_parity" (bits 1 (Bool.to_int (not parity)));
@@ -125,7 +124,7 @@ let modbus st =
   (try run_until ~limit:(20 * (timeout + (List.length chars * ch) + (300 * ch))) bn (fun () -> I.status c m <> I.Busy)
    with Failure _ -> ());
   run bn (4 * ch);
-  Tap.note "status" (show_status (I.status c m));
+  Tap.note "status" (I.show_status (I.status c m));
   ignore (I.read c m "received");
   ignore (drain c m "reply")
 

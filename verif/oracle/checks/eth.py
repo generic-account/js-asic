@@ -73,11 +73,16 @@ def frames_on(b, td_net, en_net):
     return out
 
 
-def split(lengths, flat):
+def split(lengths, words):
+    """The frames the host queued: tx_bytes carries two bytes a word, low
+    first (eth10.ml: the host driver's packing), a frame's last word its
+    last byte alone when its length is odd."""
     out, i = [], 0
     for n in lengths:
-        out.append(bytes(flat[i:i + n]))
-        i += n
+        k = (n + 1) // 2
+        bs = [b for w in words[i:i + k] for b in (w & 0xFF, w >> 8)]
+        out.append(bytes(bs[:n]))
+        i += k
     return out
 
 
@@ -87,7 +92,9 @@ def run(tr):
     b = tr.benches[0]
     mm, info = [], []
     want = split(tr.values("push", "eth_tx", "tx_length", b.chips[0]), tr.values("push", "eth_tx", "tx_bytes", b.chips[0]))
-    got = frames_on(b, "a_td", "a_en")
+    td = "a_td" if "a_td" in b.nets else b.net_for("uo0")  # board test: the scenario's net names
+    en = "a_en" if "a_en" in b.nets else b.net_for("uo1")
+    got = frames_on(b, td, en)
     if len(got) != len(want):
         mm.append(Mismatch(-1, f"{len(got)} frames on A's td, host queued {len(want)}"))
     for i, ((t, data, pre, T), w) in enumerate(zip(got, want)):
@@ -106,11 +113,13 @@ def run(tr):
         if e.dst != ":".join(f"{x:02x}" for x in w[:6]) or e.type != int.from_bytes(w[12:14], "big"):
             mm.append(Mismatch(t, f"frame {i}: scapy reads dst {e.dst} type {e.type:#06x}"))
         info.append(f"{len(frame)}B T={T}")
-    rx = bytes(tr.values("pop", "eth_rx", "rx_bytes", b.chips[1]))
+    # B: the bench's second chip (the board test's benches: B's own, chip 1)
+    bchip = b.chips[1] if len(b.chips) > 1 else 1
+    rx = bytes(tr.values("pop", "eth_rx", "rx_bytes", bchip))
     want_rx = b"".join(d for _, d, _, _ in got if d)
     if rx != want_rx:
         mm.append(Mismatch(-1, f"B received {len(rx)} bytes, the frames + FCS on the wire are {len(want_rx)}"))
-    st = tr.values("pop", "eth_rx", "rx_status", b.chips[1])
+    st = tr.values("pop", "eth_rx", "rx_status", bchip)
     want_st = [len(d) for _, d, _, _ in got if d]  # Ok (0) @: length with the FCS
     if st != want_st:
         mm.append(Mismatch(-1, f"B rx_status {[hex(x) for x in st]}, expected Ok with {want_st}"))

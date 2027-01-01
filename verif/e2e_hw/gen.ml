@@ -15,30 +15,12 @@ module Bc = Js_asic.Bchip
 module H = Js_asic.Bhost
 module Cs = Cyclesim
 
-(* the image: the core's (corec's route: each instance's core version,
-   dsl/core/boards/registry.ml, compiled by Core_barrel, one coder bank;
-   chip package R5), the scenario's instances all core-compiled; or, with
-   E2E_HW_OLD=1, the old DSL's (Barrel.compile_program alone) *)
+(* the image: the core board's (corec's route, as e2e: E2e.Chip.image,
+   Core_barrel.compile_board + Barrel_image.build; chip package R5) *)
 let image (s : Scen.t) =
-  let prog = s.prog in
-  let insts = Jscompile.Barrel.compile_program prog.prog_name prog in
-  let insts, bank =
-    if Option.is_some (Sys.getenv "E2E_HW_OLD") then insts, []
-    else (
-      let lookup (ii : Protodsl.Ir.instance) =
-        Option.map (Jscore_boards.Registry.lookup ii) ~f:(fun (p, (r : Jscore_boards.Registry.entry)) -> p, r.min_period)
-      in
-      let l, bank, _ = Jscore_compile.Core_barrel.compile_program ~lookup ~board:prog.prog_name prog insts in
-      List.iter2_exn prog.instances l ~f:(fun (ii : Protodsl.Ir.instance) ((ci : Jscompile.Barrel.inst), c) ->
-        match c, ci.error with
-        | None, _ -> failwith ("image: no core version of " ^ ii.i_name)
-        | Some _, Some m -> failwith ("image: core " ^ ii.i_name ^ ": " ^ m)
-        | Some _, None -> ());
-      List.map l ~f:fst, bank)
-  in
-  let b = Jscompile.Barrel_image.of_program ~bank ~board:prog.prog_name prog insts in
-  if not (List.is_empty b.problems) then failwith ("image: " ^ String.concat ~sep:"; " b.problems);
-  b.image
+  match E2e.Chip.image s.prog with
+  | Ok i -> i.img
+  | Error m -> failwith ("image: " ^ m)
 ;;
 
 (* the e2e harness's setup on the chip with the program ROM (so the load

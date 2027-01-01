@@ -98,7 +98,7 @@ type t =
   { name : string
   ; doc : string
   ; board : string
-  ; prog : Protodsl.Ir.program
+  ; prog : Jscore.Board.t (* a core board: Registry.multi *)
   ; setup : E2e.Rtl.t -> unit (* host calls before go *)
   ; depth : int
   ; covers : string (* what the depth covers *)
@@ -113,7 +113,8 @@ let fifo_of (img : H.image) inst name =
   List.find_exn img.chans ~f:(fun c -> c.ch = f.f_ch)
 ;;
 
-let uart_prog = Protodsl.Proto.ir Boards.uart
+let multi name = List.find_exn Jscore_boards.Registry.multi ~f:(fun (b : Jscore.Board.t) -> String.equal b.b_name name)
+let uart_prog = multi "uart"
 let tx_port = 8 (* uo[0] *)
 let rx_port = 15 (* ui[0] *)
 
@@ -256,7 +257,7 @@ let uart_rx ?(brk = 2 * 16) ?(tag = "") ~p ~n ~dmax ~glitches ~lmax ~gap () =
    popped ahead, frames.ml); MISO released [rel] cycles after CS rises;
    no port fault; the thread running. *)
 let spi_target ?(tag = "") ?(reads_only = false) ?(rel = 12) ~hmin ~csetup ~setup:su ~hold ~csgap ~r ~lmax ~depth () =
-  let inst = "spi_target#1" in
+  let inst = "spi_target" in
   let build (img : H.image) =
     let ctx = new_ctx () in
     let rd_ring = fifo_of img inst "read_data" in
@@ -346,7 +347,7 @@ let spi_target ?(tag = "") ?(reads_only = false) ?(rel = 12) ~hmin ~csetup ~setu
         "spi_pair board, target 1: adversarial mode-0 controller%s (each SCK level >= %d cycles, CS fall to first rise >= %d, MOSI setup %d hold %d, CS high >= %d), %d symbolic read words"
         (if reads_only then " (read commands only)" else "") hmin csetup su hold csgap r
   ; board = "spi_pair"
-  ; prog = Protodsl.Proto.ir Boards.spi_pair
+  ; prog = multi "spi_pair"
   ; setup
   ; depth
   ; covers = Printf.sprintf "%d cycles: at full speed a %d-bit stream" depth (depth / (2 * hmin))

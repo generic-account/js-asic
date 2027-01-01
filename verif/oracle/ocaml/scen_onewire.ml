@@ -8,10 +8,9 @@
 
    Notes: "roms" (hex, per device), "scratch" (device 0's bytes), "status"
    per transaction run. *)
-open Protodsl
 open Harness
 module I = Interp
-module M = T_fanout_misc
+module M = Models
 
 let status_str = Scen_i2c.status_str
 let rom_int rom =
@@ -30,7 +29,7 @@ let onewire_cmd st =
   let scratch = if crc_last then List.filteri (fun i _ -> i < nscr - 1) scr @ [ M.crc8 (List.filteri (fun i _ -> i < nscr - 1) scr) ] else scr in
   let devs = List.mapi (fun i r -> M.ow_device r (if i = 0 then scratch else Scen.bytes st 3)) roms in
   let bn, c = M.ow_bench devs in
-  let m = M.m in
+  let m = "onewire_master" in
   (* Skip ROM only with one device when reading (others would answer too) *)
   let rc = if ndev = 1 && Random.State.bool st then 0 else 1 in
   let target = if Random.State.int st 6 = 0 then random_rom st else List.hd roms in
@@ -60,7 +59,7 @@ let onewire_search st =
   let roms = List.init ndev (fun _ -> random_rom st) in
   let devs = List.map (fun r -> M.ow_device r []) roms in
   let bn, c = M.ow_bench devs in
-  let m = M.m in
+  let m = "onewire_master" in
   Tap.note "roms" (String.concat " " (List.map rom_int roms));
   I.write c m "alarm" (bits 1 0);
   let sts = ref [] in

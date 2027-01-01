@@ -4,10 +4,9 @@
    reset / scan_ir / scan_dr / run_test with random lengths and bits.
    The Python side decodes TCK/TMS/TDI/TDO with sigrok's jtag decoder and
    compares the shifts with what the host pushed and popped. *)
-open Protodsl
 open Harness
 module I = Interp
-module S = T_fanout_sync
+module S = E2e_peers.Peers
 
 let jtag st =
   let hp = Scen.int_in st 0 20 in
@@ -16,9 +15,8 @@ let jtag st =
   Tap.notef "ir_len" "%d" ir_len;
   Tap.notef "dr_len" "%d" dr_len;
   let bn =
-    bench [ Proto.ir Jtag.jtag_board ]
-      [ ("tck", [ (0, Proto.uo 0) ]); ("tms", [ (0, Proto.uo 1) ]); ("tdi", [ (0, Proto.uo 2) ]); ("tdo", [ (0, Proto.ui 0) ]);
-        ("trst", [ (0, Proto.uio 0) ]) ]
+    bench [ solo "jtag.jtag_host" ]
+      [ ("tck", [ (0, uo 0) ]); ("tms", [ (0, uo 1) ]); ("tdi", [ (0, uo 2) ]); ("tdo", [ (0, ui 0) ]); ("trst", [ (0, uio 0) ]) ]
   in
   let c = chip bn 0 and h = "jtag_host" in
   (* the TAP model: shift registers as bool arrays, bit 0 nearest TDO *)
@@ -59,7 +57,7 @@ let jtag st =
     List.iter (fun v -> ignore (I.push c h "tdi_bytes" (bits 8 v))) pushes;
     I.start c h name;
     step bn;
-    sim bn ~until:(fun () -> not (S.busy c h)) tick;
+    sim bn ~until:(fun () -> not (Models.busy c h)) tick;
     ignore (drain c h "tdo_bytes");
     sim_for bn (Scen.int_in st 0 40) tick
   in

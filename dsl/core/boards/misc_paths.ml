@@ -219,9 +219,31 @@ let l_receiver () =
                   [ Config (e1, ck); Config (e0, ck); Put (e1, rx_word ~last:true 4, None); Put (e0, rx_word ~last:true 4, None);
                     Get (e1, x, 4); Get (e0, y, 4) ] @ weave r (R x) (R y) @ [ Push (got, R r); End None ] } ] } ])
 
+(* ---- t_lower.ml's until_odd (TV F): eth_rx's ~until stream on a
+   Manchester line (20 cycles a bit), an odd byte count. The core form as
+   eth10's receiver: a hunting first byte (the SFD's end, eth_rx), a
+   repeating byte read behind it, ended by the carrier lost (no edge for
+   2 bits, a held entry): a whole byte not taken yet, then the count.
+   The old ~until stream's odd tail (fit.md until_odd: a packed pair's
+   half lost) is the byte the End block takes. The old CRC (eok) was
+   never given to the host: not here *)
+let eth_reader () =
+  let erd = pin "erd" in
+  proc "eth_reader" [ (erd, `In) ] (fun () ->
+      let elen = var "elen" 16 and v = var "v" 8 in
+      let ebytes = chan ~to_host:true "ebytes" and elog = chan ~to_host:true ~depth:4 "elog" in
+      let lost = entry (Spin erd) ~mode:(Held 39) (fun a a' _ _ -> a = a') in
+      let line = coder ~resync:Both ~code:Linecoder.eth_rx (rate (K 5) (K 5)) in
+      let byte = [ Push (ebytes, R v); Set (elen, Op (Add, R elen, K 1)) ] in
+      [ { tr_name = "eth_like";
+          blocks =
+            [ { name = "Start"; body = [ Config (erd, line); Set (elen, K 0); Put (erd, rx_word 8, None); Put (erd, rx_word ~rep:true 8, None); Wait ([ (Result erd, None) ], None); Get (erd, v, 8) ] @ byte };
+              { name = "Bytes"; body = [ Wait ([ (Result erd, None); (Level lost, Some "Fin") ], None); Get (erd, v, 8) ] @ byte @ [ Goto "Bytes" ] };
+              { name = "Fin"; body = [ If (Ev (Result erd), Get (erd, v, 8) :: byte, []); Abort (`Port erd); Push (elog, R elen); End None ] } ] } ])
+
 (* the registry's entries (registry.ml): old name, core version, min periods *)
 let all =
   [ ("hunter", hunter, []); ("until_reader", until_reader, []); ("mon_sender", mon_sender, []); ("mon_into_sender", mon_into_sender, []);
     ("one_streamer", one_streamer, []); ("after_sender", after_sender, []); ("wait_afterer", wait_afterer, []);
     ("watcher", watcher, []); ("follower", follower, []); ("l_sender", l_sender, []); ("l_receiver", l_receiver, [ ("ki", 12) ]);
-    ("spi_exchanger", spi_exchanger, []); ("oc_master", oc_master, []) ]
+    ("spi_exchanger", spi_exchanger, []); ("oc_master", oc_master, []); ("eth_reader", eth_reader, []) ]

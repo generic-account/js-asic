@@ -20,7 +20,7 @@ def in_bytes(word):
 
 def decode(b):
     s = b.session(tail=200)
-    sig = s.add("usb_signalling", {"dp": "uio0", "dm": "uio1"}, {"signalling": "low-speed"})
+    sig = s.add("usb_signalling", {"dp": b.net_for("uio0"), "dm": b.net_for("uio1")}, {"signalling": "low-speed"})
     pk = s.add("usb_packet", {}, {"signalling": "low-speed"}, stack_on=sig)
     s.run()
     packets, errors = [], []

@@ -3,12 +3,10 @@
    first frames arbitrate). The Python side decodes the bus with sigrok's
    can decoder and compares with the hosts' frames and what each node
    delivered. *)
-open Protodsl
 open Harness
 module I = Interp
 module B = Hardcaml.Bits
 
-let ( => ) = Proto.( => )
 
 (* a random frame identity, distinct from those in [used] *)
 let rec fresh st used ~rtr_ok =
@@ -19,8 +17,9 @@ let rec fresh st used ~rtr_ok =
   if List.mem (ext, id, rtr) used then fresh st used ~rtr_ok else (ext, id, rtr)
 
 let can_classic st =
-  let p n = Proto.ir (Proto.Declare.program n (Proto.chip [ Proto.place Can.can_node Can.[ can_tx => Proto.uo 1; can_rx => Proto.ui 0 ] ])) in
-  let bn = bench [ p "can_a"; p "can_b" ] [ ("bus", [ (0, Proto.uo 1); (0, Proto.ui 0); (1, Proto.uo 1); (1, Proto.ui 0) ]) ] in
+  let p = solo "can.can_node" in
+  let tx = at p "can_node" "can_tx" and rx = at p "can_node" "can_rx" in
+  let bn = bench [ p; p ] [ ("bus", [ (0, tx); (0, rx); (1, tx); (1, rx) ]) ] in
   let used = ref [] in
   let total = ref 0 in
   for c = 0 to 1 do
@@ -44,18 +43,19 @@ let can_classic st =
   I.start (chip bn 0) "can_node" "node";
   I.start (chip bn 1) "can_node" "node";
   (* per frame at most ~160 bits of 120 cycles, plus idle and intermission *)
-  let delivered () = I.level (chip bn 0) "can_node" "rx_frames" + I.level (chip bn 1) "can_node" "rx_frames" in
+  let delivered () = I.level ~w:99 (chip bn 0) "can_node" "rx_frames" + I.level ~w:99 (chip bn 1) "can_node" "rx_frames" in
   (try run_until ~limit:(4000 + (!total * 25_000)) bn (fun () -> delivered () >= !total) with Failure _ -> ());
   run bn 3000;
   for c = 0 to 1 do
-    ignore (drain (chip bn c) "can_node" "rx_frames")
+    ignore (drain ~w:99 (chip bn c) "can_node" "rx_frames")
   done
 
 let dlc_len = [| 0; 1; 2; 3; 4; 5; 6; 7; 8; 12; 16; 20; 24; 32; 48; 64 |]
 
 let can_fd st =
-  let p = Proto.ir Can_fd.can_fd_board in
-  let bn = bench [ p; p ] [ ("bus", [ (0, Proto.uo 0); (0, Proto.ui 0); (1, Proto.uo 0); (1, Proto.ui 0) ]) ] in
+  let p = solo "can_fd.can_fd_node" in
+  let tx = at p "can_fd_node" "can_tx" and rx = at p "can_fd_node" "can_rx" in
+  let bn = bench [ p; p ] [ ("bus", [ (0, tx); (0, rx); (1, tx); (1, rx) ]) ] in
   let used = ref [] and total = ref 0 and bits_total = ref 0 in
   for c = 0 to 1 do
     for _ = 1 to Scen.int_in st (if c = 0 then 1 else 0) 2 do
@@ -77,11 +77,11 @@ let can_fd st =
   Tap.notef "frames" "%d" !total;
   I.start (chip bn 0) "can_fd_node" "node";
   I.start (chip bn 1) "can_fd_node" "node";
-  let delivered () = I.level (chip bn 0) "can_fd_node" "rx_heads" + I.level (chip bn 1) "can_fd_node" "rx_heads" in
+  let delivered () = I.level ~w:37 (chip bn 0) "can_fd_node" "rx_heads" + I.level ~w:37 (chip bn 1) "can_fd_node" "rx_heads" in
   (try run_until ~limit:(10_000 + (!bits_total * 480)) bn (fun () -> delivered () >= !total) with Failure _ -> ());
   run bn 8000;
   for c = 0 to 1 do
-    ignore (drain (chip bn c) "can_fd_node" "rx_heads");
+    ignore (drain ~w:37 (chip bn c) "can_fd_node" "rx_heads");
     ignore (drain (chip bn c) "can_fd_node" "rx_data")
   done
 

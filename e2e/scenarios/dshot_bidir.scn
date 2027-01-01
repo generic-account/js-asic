@@ -1,19 +1,12 @@
 scenario 1 dshot_bidir
 chip 0 quad_bidir
-inst esc_driver_bidir#1 - esc=16
-inst esc_driver_bidir#2 - esc=17
-inst esc_driver_bidir#3 - esc=18
-inst esc_driver_bidir#4 - esc=19
-o status esc_driver_bidir#1 - idle
+inst esc_driver_bidir#2 pulses.esc_driver_bidir esc=17
 o status esc_driver_bidir#2 - idle
-o status esc_driver_bidir#3 - idle
-o status esc_driver_bidir#4 - idle
 end 0
 chip 1 quad_bidir
-inst esc_driver_bidir#1 - esc=16
-inst esc_driver_bidir#2 - esc=17
-inst esc_driver_bidir#3 - esc=18
-inst esc_driver_bidir#4 - esc=19
+inst esc_driver_bidir#2 pulses.esc_driver_bidir esc=17
+closed esc 17
+peer
 c write esc_driver_bidir#2 pause 1388 16
 c push esc_driver_bidir#2 commands 82c 16
 c start esc_driver_bidir#2 run_bidir
@@ -238,28 +231,25 @@ s 61
 d 17
 s 74
 d 17
-s 8000
-c read esc_driver_bidir#2 not_gcr 0
+s 7000
+c stop esc_driver_bidir#2
+s 1000
 c pop esc_driver_bidir#2 telemetry 14
 c pop esc_driver_bidir#2 telemetry 14
 c pop esc_driver_bidir#2 telemetry 14
 o write esc_driver_bidir#2 pause 1388
 o push esc_driver_bidir#2 commands 82c
 o start esc_driver_bidir#2 run_bidir -
-o read esc_driver_bidir#2 not_gcr 142b1
 o pop esc_driver_bidir#2 telemetry 4fa
 o pop esc_driver_bidir#2 telemetry 1000
 o pop esc_driver_bidir#2 telemetry 1000
-o status esc_driver_bidir#1 - idle
-o status esc_driver_bidir#2 - busy
-o status esc_driver_bidir#3 - idle
-o status esc_driver_bidir#4 - idle
+o stop esc_driver_bidir#2 - -
+o status esc_driver_bidir#2 - stopped
 end 30000
 chip 2 quad_bidir
-inst esc_driver_bidir#1 - esc=16
-inst esc_driver_bidir#2 - esc=17
-inst esc_driver_bidir#3 - esc=18
-inst esc_driver_bidir#4 - esc=19
+inst esc_driver_bidir#2 pulses.esc_driver_bidir esc=17
+closed esc 17
+peer
 c write esc_driver_bidir#2 pause 1388 16
 c push esc_driver_bidir#2 commands 82c 16
 c start esc_driver_bidir#2 run_bidir
@@ -488,7 +478,9 @@ s 61
 d 17
 s 74
 d 17
-s 8006
+s 7006
+c stop esc_driver_bidir#2
+s 1000
 c pop esc_driver_bidir#2 telemetry 14
 c pop esc_driver_bidir#2 telemetry 14
 c pop esc_driver_bidir#2 telemetry 14
@@ -498,16 +490,13 @@ o start esc_driver_bidir#2 run_bidir -
 o pop esc_driver_bidir#2 telemetry 3000
 o pop esc_driver_bidir#2 telemetry 1000
 o pop esc_driver_bidir#2 telemetry 1000
-o status esc_driver_bidir#1 - idle
-o status esc_driver_bidir#2 - busy
-o status esc_driver_bidir#3 - idle
-o status esc_driver_bidir#4 - idle
+o stop esc_driver_bidir#2 - -
+o status esc_driver_bidir#2 - stopped
 end 30000
 chip 3 quad_bidir
-inst esc_driver_bidir#1 - esc=16
-inst esc_driver_bidir#2 - esc=17
-inst esc_driver_bidir#3 - esc=18
-inst esc_driver_bidir#4 - esc=19
+inst esc_driver_bidir#2 pulses.esc_driver_bidir esc=17
+closed esc 17
+peer
 c write esc_driver_bidir#2 pause 1388 16
 c push esc_driver_bidir#2 commands 82c 16
 c start esc_driver_bidir#2 run_bidir
@@ -736,7 +725,9 @@ s 61
 d 17
 s 74
 d 17
-s 8012
+s 7012
+c stop esc_driver_bidir#2
+s 1000
 c pop esc_driver_bidir#2 telemetry 14
 c pop esc_driver_bidir#2 telemetry 14
 c pop esc_driver_bidir#2 telemetry 14
@@ -746,8 +737,6 @@ o start esc_driver_bidir#2 run_bidir -
 o pop esc_driver_bidir#2 telemetry 2000
 o pop esc_driver_bidir#2 telemetry 1000
 o pop esc_driver_bidir#2 telemetry 1000
-o status esc_driver_bidir#1 - idle
-o status esc_driver_bidir#2 - busy
-o status esc_driver_bidir#3 - idle
-o status esc_driver_bidir#4 - idle
+o stop esc_driver_bidir#2 - -
+o status esc_driver_bidir#2 - stopped
 end 30000
