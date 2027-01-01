@@ -48,6 +48,14 @@ let wait_from_stamp m () =
       let t = var "t" 16 in
       [ { tr_name = "go"; blocks = [ { name = "go"; body = [ Config (o, line ()); Stamp t; Set (t, Op (Add, R t, K m)); Wait ([], Some (At_t t, None)); seg o `High (K 0); End None ] } ] } ])
 
+(* the library's long deadline chain: n cycles after a Stamp *)
+let long_wait n () =
+  let o = pin "o" in
+  proc "long_wait" [ (o, `Out) ] (fun () ->
+      let t = var "t" 16 and k = var "k" 16 in
+      let pre, chain = Lib_misc.until_long ~pre:"lw" ~t ~k n in
+      [ { tr_name = "go"; blocks = [ { name = "go"; body = [ Config (o, line ()); Stamp t ] @ pre } ] @ chain @ [ { name = "out"; body = [ seg o `High (K 0); End None ] } ] } ])
+
 (* W7b: a clock we drive (Clock_out) pauses when the next word comes
    after the last one ended: the old check took any pause; with a stretch
    the pause must stay in Window.paused. Two 4-bit words (16 cycles, a
@@ -269,6 +277,33 @@ let abort_cut work () =
    (an overrun the reference does not have), unseen (the STOP drops it,
    the PSTAT after clears its flag) unless an ON is armed on the port's
    flag event ([on]): then refused *)
+(* W5g (W11's cc): a handler's Abort of a driven word. The ON's wake is a
+   control op at the event (its first op 3 or more after), at any phase
+   of the thread's grid: at 4 slots (gap 2) the first op can be at 4, its
+   PABORT landing at 8 > Window.abort's 7; the old root took it at 2 *)
+let on_abort () =
+  let tx = pin "tx" and rx = pin "rx" in
+  proc "on_abort" [ (tx, `Out); (rx, `In) ] (fun () ->
+      let word = Word { v = K 0x55; n = K 8; drive = true; read = false; check = `No; rep = true; last = true; raw = false; alt = false } in
+      [ { tr_name = "go";
+          blocks =
+            [ { name = "go"; body = [ Config (tx, line ()); Config (rx, coder (rate (K 2) (K 2))); On [ (Flag rx, "f") ]; Put (tx, word, None); Wait ([], None) ] };
+              { name = "f"; body = [ Abort (`Port tx); End (Some 1) ] } ] } ])
+
+(* W5g (W11's cc): a resync read (rsy) reads each cell a + 1 after the
+   one before at the soonest, not on the (a + b) grid: repeating 2-bit
+   words at a = b = 8 deposit 18 apart, not 32, and [work] Sets between
+   the Gets must fit that *)
+let rsy_reader work () =
+  let rx = pin "rx" in
+  proc "rsy_reader" [ (rx, `In) ] (fun () ->
+      let v = var "v" 16 in
+      let word = Word { v = K 0; n = K 2; drive = false; read = true; check = `No; rep = true; last = true; raw = false; alt = false } in
+      [ { tr_name = "go";
+          blocks =
+            [ { name = "go"; body = [ Config (rx, coder ~resync:Both (rate (K 8) (K 8))); Put (rx, word, None) ] };
+              { name = "l"; body = [ Get (rx, v, 2) ] @ List.init work (fun k -> Set (v, Op (Add, R v, K k))) @ [ Goto "l" ] } ] } ])
+
 let late_abort ~on work () =
   let rx = pin "rx" in
   proc "late_abort" [ (rx, `In) ] (fun () ->
@@ -318,6 +353,21 @@ let () =
   expect "wait At_t: stamp + 2" (slots (wait_from_stamp 2 ())) None;
   expect "wait At_t: stamp + 23 (1 slot needs 24)" (slots (wait_from_stamp 23 ())) (Some 2);
   expect "wait At_t: stamp + 24" (slots (wait_from_stamp 24 ())) (Some 1);
+  (* W5g (W11's cc): Window.at_t counts T from the reference's now, and
+     the Stamp's cycle (TIME's X, 26 at 1 slot) is later than that now
+     (0): T = 26 + m must stay under 2^15 of now; the old rule counted
+     from the WAIT's issue (48) *)
+  expect "wait At_t: stamp + 32741 (T 32767 past now)" (slots (wait_from_stamp 32741 ())) (Some 1);
+  expect "wait At_t: stamp + 32767 (past Window.at_t from now)" (slots (wait_from_stamp 32767 ())) None;
+  expect "Lib_misc.until_long 100000 (steps of 2^14)" (slots (long_wait 100_000 ())) (Some 1);
+  (* the lag is the image's Window.abort ~lag (the cert's): 8 at 4 slots
+     (the old root saw no driven item in the handler: 0) *)
+  (let r = CT.run (lower (on_abort ())) 4 ~roots:(CT.roots (lower (on_abort ()))) in
+   if r.ok && r.abort = 8 then print_endline "ok   a handler's Abort of a driven word: lag 8 at 4 slots (the ON's wake at any grid phase)"
+   else (incr fails; Printf.printf "FAIL a handler's Abort of a driven word: lag %d at 4 slots, want 8 (%s)\n" r.abort r.why));
+  (* 1 slot: IN, ADD, JMP 24 cycles > 18; on the grid (32) it passed *)
+  expect "rsy reads, 1 Set between Gets (deposits a + 1 a cell apart: 18, not 32)" (slots (rsy_reader 1 ())) (Some 2);
+  expect "rsy reads, 3 Sets between Gets" (slots (rsy_reader 3 ())) (Some 4);
   expect "clock out, stretch any" (slots (clock_pause None ())) (Some 1);
   expect "clock out, stretch 8" (slots (clock_pause (Some 8) ())) None;
   expect "clock out, stretch 400" (slots (clock_pause (Some 400) ())) (Some 1);
@@ -396,4 +446,6 @@ let () =
   within_chunks 846000;
   within_chunks 60001;
   follow ();
+  if Sys.getenv_opt "DBGW" <> None then
+    List.iter (fun pr -> let pg = lower pr in Array.iteri (fun i o -> Printf.printf "  %2d %s\n" i (Js_asic.Bisa.show o)) pg.ops; List.iter (fun k -> let r = CT.run pg k ~roots:(CT.roots pg) in Printf.printf "  at %d: %s (take %d abort %d)\n" k (if r.ok then "ok" else r.why) r.take r.abort) [ 1; 2; 4; 8 ]) [ wait_from_stamp 32767 (); on_abort (); rsy_reader 1 (); rsy_reader 3 () ];
   if !fails > 0 then (Printf.printf "%d failed\n" !fails; exit 1)

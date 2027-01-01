@@ -3,7 +3,7 @@
    and blocks, as lib.ml. Nothing here has semantics of its own.
 
    - long times: an exact deadline chain from a time in a register (16-bit
-     At_t steps of 2^15), and a held entry past one counter (a cascade:
+     At_t steps of 2^14), and a held entry past one counter (a cascade:
      the next entry holds the previous one's level);
    - ~elapsed: exact edge times from a port in Edges timing (no cond
      stamps), differences of 16-bit stamps;
@@ -16,7 +16,12 @@ open Lib
 
 (* ---- long times ---- *)
 
-let step_max = 1 lsl 15
+(* a step of the chain: 2^14, not 2^15. Window.at_t counts T from the
+   reference's now, and a Stamp's cycle can be later than that now (the
+   TIME issues after it: W11's cc found T = stamp + 2^15 at 32800-32808
+   past now), so a step of 2^15 is outside the window; 2^14 leaves the
+   stamp 2^14 cycles of lag *)
+let step_max = 1 lsl 14
 
 (* the blocks [pre ^ "_long"] and [pre ^ "_rest"] wait until [t] + n
    (exactly; t is a 16-bit time a Stamp or an edge gave), with [k] a
