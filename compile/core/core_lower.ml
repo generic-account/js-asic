@@ -67,7 +67,6 @@ type pinfo = {
   cpb : int; (* cells a bit at the fewest *)
   es : int; (* the edges an RX word starts at (start_on): 1 rise, 2 fall *)
   ut : bool; (* an until end (the gated rule: an item queued behind its repeating read does not end it) *)
-  rsy : bool; (* resync reads (Port_spec rsy): a read cell at least a + 1 after the one before, a after the start (cc's rule, W11), not on the grid *)
   p2 : (int * int * int) option;
     (* a Rate's second pair (tport 7): an alt Word's bit time and sample
        (with on_one the lower bounds of both pairs: its pair is the bus's
@@ -422,7 +421,7 @@ let tinfo_of e k (pn : pin) (c : coder) =
   (* a coded line's bit: at least the code's fewest cells a bit (a cell is a + b) *)
   let cpb = if c.code = Linecoder.nrz then 1 else match Linecoder.cells_per_bit c.code with lo, _ -> max 1 lo | exception _ -> 1 in
   let es = match c.start_on with Some Rise -> 1 | Some Fall -> 2 | Some Both -> 3 | None -> 0 in
-  let base = { p = k; p_top = 0; sample = 0; ours_clock = false; pause = false; stretch = None; free = false; rt = (None, None); cpb = 1; es; ut = c.until <> None; rsy = c.resync <> None; p2 = None } in
+  let base = { p = k; p_top = 0; sample = 0; ours_clock = false; pause = false; stretch = None; free = false; rt = (None, None); cpb = 1; es; ut = c.until <> None; p2 = None } in
   match c.timing with
   | Rate { a; b; alt = None } -> { base with p_top = cpb * (cv a + cv b); sample = cv a; rt = (rt 0 a, rt 0 b); cpb }
   | Rate { a = K a; b = K b; alt = Some { a2 = K a2; b2 = K b2; on_one } } ->

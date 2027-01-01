@@ -135,7 +135,7 @@ let settle_max = 24
 
 let get_port s p = match List.assoc_opt p s.ports with Some x -> x | None -> { ti = None; items = [] }
 let set_port s p x = { s with ports = (p, x) :: List.remove_assoc p s.ports }
-let pt (x : port) = match x.ti with Some ti -> ti | None -> { L.p = 0; p_top = 40; sample = 20; ours_clock = false; pause = false; stretch = None; free = false; rt = (None, None); cpb = 1; es = 0; ut = false; rsy = false; p2 = None }
+let pt (x : port) = match x.ti with Some ti -> ti | None -> { L.p = 0; p_top = 40; sample = 20; ours_clock = false; pause = false; stretch = None; free = false; rt = (None, None); cpb = 1; es = 0; ut = false; p2 = None }
 
 let cap v = if v >= inf then inf else max (-100000) (min 100000 v)
 
@@ -288,22 +288,19 @@ let prune s =
     go false l
   in
   let s = { s with ports = List.map (fun (p, x) -> (p, { x with items = List.map (fun i -> old (norm x i)) (keep (dropped x.items)) })) s.ports } in
-  (* lnow is only compared with the items' times, the thread's t, T and
-     the stamps' times (each >= [floor]; T less Window.at_t's span): below them every value of it acts the same, so it
+  (* lnow is only compared with the items' times, the thread's t and T
+     (each >= [floor]): below them every value of it acts the same, so it
      is raised to just below them (else a loop whose only waits are a full
      queue's moves t on and keeps an old lnow: its states never repeat) *)
   let floor =
     List.fold_left
       (fun m (_, x) -> List.fold_left (fun m i -> min m (min i.start (min i.fin i.dep))) m x.items)
-      (match s.tT with Some (v, sp) -> min s.t (min v (v + sp - Jscore.Core.Window.at_t_span + 1)) | None -> s.t) s.ports
+      (match s.tT with Some (v, _) -> min s.t v | None -> s.t) s.ports
   in
   (* a stamp's time further in the past than any constant a path adds to
      one ([tv_reach], the run's fixpoint) acts as any older one: past
      for a deadline, too late for an At *)
   let s = { s with tv = List.map (fun (l, (v, a, sp)) -> (l, (max v (s.t - !tv_reach - 8), a, sp))) s.tv } in
-  (* and a stamp's time: Window.at_t counts a T from the reference's now
-     (lnow), which a Stamp's cycle can be later than *)
-  let floor = List.fold_left (fun m (_, (v, _, sp)) -> min m (v + sp - Jscore.Core.Window.at_t_span + 1)) floor s.tv in
   (* a clear landed by lnow bounds nothing *)
   let s = { s with fcl = List.filter (fun (_, c) -> c > s.lnow) s.fcl; ev = (match s.ev with Some (l, c) when l = s.lnow && c > s.lnow -> s.ev | _ -> None) } in
   if s.lnow < floor - 1 then { s with lnow = floor - 1; ev = None } else s
@@ -732,11 +729,9 @@ let run1 ?follow (pg : L.program) k ~roots =
         (match s.tT with
         | Some (v, _) when s.tx && (src0 = B.src_t || src1 = B.src_t) && s.t > v ->
             raise (Miss (Printf.sprintf "pc %d: an At_t deadline met %d cycles late" s.pc (s.t - v)))
-        | Some (v, sp) when (src0 = B.src_t || src1 = B.src_t) && v + sp - min s.lnow s.t >= Jscore.Core.Window.at_t_span ->
-            (* Window.at_t, from the reference's now (lnow: a Stamp's T can
-               be later than it, the TIME issues after now): a T 2^15 or more
-               ahead is reached at once *)
-            raise (Miss (Printf.sprintf "pc %d: a deadline up to %d cycles ahead, past Window.at_t's %d" s.pc (v + sp - min s.lnow s.t) Jscore.Core.Window.at_t_span))
+        | Some (v, sp) when (src0 = B.src_t || src1 = B.src_t) && v + sp - s.t >= Jscore.Core.Window.at_t_span ->
+            (* Window.at_t: the RTL reaches a T 2^15 or more ahead at once *)
+            raise (Miss (Printf.sprintf "pc %d: a deadline up to %d cycles ahead, past Window.at_t's %d" s.pc (v + sp - s.t) Jscore.Core.Window.at_t_span))
         | None when src0 = B.src_t || src1 = B.src_t ->
             (* was: taken 100000 cycles on, unchecked *)
             (gap "value not followed" (Printf.sprintf "pc %d: a deadline at a T the check cannot follow (a Stamp plus constants and a bounded register)" s.pc))
@@ -968,15 +963,6 @@ let run1 ?follow (pg : L.program) k ~roots =
     (* an alt Word's bit time (L.pinfo.p2) *)
     let alt_of = function L.Mword { alt = true; _ } -> ti.p2 | _ -> None in
     let ip, is = match alt_of m with Some (p2, s2, _) -> (p2, s2) | None -> (ti.p_top, ti.sample) in
-    (* a resync read (rsy): each cell read as soon as a + 1 after the one
-       before (the world's edge right after it re-times the next), a after
-       the start: the word's shortest (W11's cc: faster than the grid, so
-       the grid's deposits bound neither the take nor an overrun) *)
-    let ip, is =
-      match m with
-      | L.Mword { read = true; _ } when ti.rsy -> let a = is in (ti.cpb * (a + 1), (ti.cpb * (a + 1)) - 1)
-      | _ -> (ip, is)
-    in
     let dur, n, read, rep, last, dsp, alt =
       match m with
       | L.Mword { n; nhi; read; rep; last; alt } ->
