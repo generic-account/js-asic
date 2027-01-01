@@ -51,6 +51,13 @@
      take <lag>                          Core.Window.take's lag at those slots
      abort <lag>                         Core.Window.abort's lag at those slots
                                          (the schedule check's longest IN)
+     inv <addr> <slot> <lo> <hi>         a hint (Core_inv): at the op at addr
+                                         the slot (r<k>: a register, T: the
+                                         deadline after now) in lo..hi on
+                                         every state the check reached
+     dead <addr> <mask>                  a hint: the registers (bits 0..7), T
+                                         (8) and the flags (9) no path from
+                                         the op reads before writing
      slots <k>|none                      the schedule check's slots (none:
                                          no count passed; the image runs it
                                          UNCHECKED, Barrel.inst unchecked:
@@ -59,7 +66,7 @@
 module B = Js_asic.Bisa
 module L = Core_lower
 
-let write ~dir ~board ~(instance : string) ~(process : string) ?slots ?take ?abort (pg : L.program) =
+let write ~dir ~board ~(instance : string) ~(process : string) ?slots ?take ?abort ?(inv = []) (pg : L.program) =
   (try Sys.mkdir dir 0o755 with Sys_error _ -> ());
   let f = Filename.concat dir (Printf.sprintf "%s.%s.ccert" board instance) in
   Out_channel.with_open_text f (fun oc ->
@@ -104,5 +111,11 @@ let write ~dir ~board ~(instance : string) ~(process : string) ?slots ?take ?abo
       p "slots %s\n" (match slots with Some k -> string_of_int k | None -> "none");
       (match take with Some l -> p "take %d\n" l | None -> ());
       (match abort with Some l -> p "abort %d\n" l | None -> ());
+      List.iter (fun (h : Core_inv.hint) -> p "inv %d %s %d %d\n" h.pc h.slot h.lo h.hi) inv;
+      if inv <> [] then (
+        let tf = Core_inv.dead_tf pg in
+        let r = Core_inv.dead pg in
+        let pcs = List.sort_uniq compare (List.map fst r @ List.map fst tf) in
+        List.iter (fun a -> p "dead %d %d\n" a (Option.value ~default:0 (List.assoc_opt a r) lor (Option.value ~default:0 (List.assoc_opt a tf) lsl 8))) pcs);
       p "end\n");
   f

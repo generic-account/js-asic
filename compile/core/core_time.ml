@@ -526,6 +526,10 @@ and bounded s = function
    whose run found no miss, only gaps) *)
 type result = { ok : bool; why : string; pauses : int; states : int; take : int; abort : int; gaps : (string * string) list; witness : witness option; fb : int option }
 
+(* the certificate's invariant hook (Core_inv): every state the check
+   reaches, at its pc before the op issues *)
+let observe : (st -> unit) option ref = ref None
+
 let run1 ?follow (pg : L.program) k ~roots =
   let cnt = counted pg in
   live := live_regs pg;
@@ -578,6 +582,7 @@ let run1 ?follow (pg : L.program) k ~roots =
       if Hashtbl.mem seen kk || (not (on_path s)) || covered kk then ()
       else (
         Hashtbl.add seen kk ();
+        Option.iter (fun f -> f s) !observe;
         incr states;
         if !states > budget then (
           if Sys.getenv_opt "CT_DEBUG" <> None then (

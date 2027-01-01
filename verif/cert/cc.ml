@@ -212,13 +212,15 @@ type cert = {
   wins : (int * string) list;
   conds : (int * (string * string * int * int * int * int)) list; (* local entry -> a, b, lut, mode, thr, ts (as the image loads it) *)
   slots : int option;
+  invs : (int * string * int * int) list; (* cert [inv]: per ISA pc a slot's range (Core_inv: hints) *)
+  dead : (int * int) list; (* cert [dead]: per ISA pc the registers no path reads before writing (bits 0..7) *)
   pmap : int -> int; (* the certificate's pins (ops, pin and boot lines) to the ports cc runs them on *)
 }
 
 let read_cert file =
   let ic = open_in file in
   let words = ref [] in
-  let c = ref { file; board = ""; instance = ""; process = ""; ops = [||]; entries = []; labels = []; homes = []; pins = []; chans = []; cents = []; flags = []; polys = []; tables = []; take = None; abort = None; tdata = Hashtbl.create 8; stretch = []; wins = []; conds = []; slots = None; pmap = Fun.id } in
+  let c = ref { file; board = ""; instance = ""; process = ""; ops = [||]; entries = []; labels = []; homes = []; pins = []; chans = []; cents = []; flags = []; polys = []; tables = []; take = None; abort = None; tdata = Hashtbl.create 8; stretch = []; wins = []; conds = []; slots = None; invs = []; dead = []; pmap = Fun.id } in
   let i = int_of_string in
   (try
      while true do
@@ -241,6 +243,8 @@ let read_cert file =
        | [ "stretch"; k; n ] -> c := { !c with stretch = !c.stretch @ [ (i k, if n = "any" then None else Some (i n)) ] }
        | "win" :: a :: kind :: _ -> c := { !c with wins = !c.wins @ [ (i a, kind) ] }
        | [ "cond"; j; a; b; lut; m; thr; ts ] -> c := { !c with conds = !c.conds @ [ (i j, (a, b, i lut, i m, i thr, i ts)) ] }
+       | [ "dead"; a; m ] -> c := { !c with dead = (i a, i m) :: !c.dead }
+       | [ "inv"; a; n; lo; hi ] -> c := { !c with invs = (i a, n, i lo, i hi) :: !c.invs }
        | [ "slots"; k ] -> c := { !c with slots = (if k = "none" then None else Some (i k)) }
        | _ -> ()
      done
@@ -1795,6 +1799,10 @@ let facts_of (r : raw) (m : mode) =
     | Const x -> S.eq v (k v.width x)
     | Rng (lo, hi) ->
         let le a b = if signed then sle a b else S.ule a b in
+        (* a bound past the width's range (a threshold of 2^16 on a 16-bit
+           register) holds of every value: dropped, not wrapped *)
+        let lo = match lo with Some l when (not signed) && l <= 0 -> None | Some l when signed && l <= - (1 lsl (v.width - 1)) -> None | l -> l in
+        let hi = match hi with Some h when (not signed) && h >= (1 lsl v.width) - 1 -> None | Some h when signed && h >= (1 lsl (v.width - 1)) - 1 -> None | h -> h in
         S.band (match lo with Some l -> le (k v.width l) v | None -> S.tru) (match hi with Some h -> le v (k v.width h) | None -> S.tru)
     | Free | Same _ | Term _ -> S.tru
   in
@@ -1948,7 +1956,7 @@ let covers (m : mode) (s : mode) =
   && List.length s.prng = List.length m.prng
   && List.for_all2 (fun (_, a, b) (_, c, d) -> le_av a c && le_av b d) s.prng m.prng
 
-let widen = 3
+let widen = match Sys.getenv_opt "CC_WIDEN" with Some v -> int_of_string v | None -> 3
 
 (* widening to thresholds: a bound that moves goes to the next of
    0, +-1, +-16, +-256, ... +-2^24 past it (then none): a loop's lag
@@ -2010,12 +2018,55 @@ let join_tv ~wide a b =
   in
   { lin; rng }
 
+(* the certificate's invariants (Core_inv, from the schedule check at
+   the image's slots). [dead]: registers no path from the ISA pc reads
+   before writing: Free in a new mode (a loop's temporaries do not climb
+   one join at a time). [inv]: a slot's range at the pc (a loop counter's
+   values, a branch's bounds, T after now): where a join grows a slot
+   still inside it, the slot goes to it at once, not to the next
+   threshold. Both only widen: every cut is still checked against its
+   mode. CC_INV=1: on (off by default: measured, docs/studies/certify.md 2.3) *)
+let use_inv = Sys.getenv_opt "CC_INV" = Some "1"
+let inv_cert : cert option ref = ref None
+let hints_at ipc = match !inv_cert with Some c when use_inv -> List.filter_map (fun (a, n, lo, hi) -> if a = ipc then Some (n, (lo, hi)) else None) c.invs |> List.sort (fun (_, (a, b)) (_, (c, d)) -> compare (b - a) (d - c)) | _ -> []
+let hinted (cert : cert) (m : mode) =
+  if not use_inv then m
+  else
+    let dm = Option.value ~default:0 (List.assoc_opt m.ipc cert.dead) in
+    (* bits 0..7 the registers, 8 T, 9 the flags *)
+    let is_dead n = (String.length n = 2 && n.[0] = 'r' && (match int_of_string_opt (String.sub n 1 1) with Some k -> dm land (1 lsl k) <> 0 | None -> false)) || (n = "tt" && dm land 0x100 <> 0) || (n = "fl" && dm land 0x200 <> 0) in
+    if trace > 0 && dm <> 0 then Printf.eprintf "  dead at isa %d: %x\n%!" m.ipc dm;
+    (* a slot another slot's term names keeps its value (the term is
+       over it), and so does a var's home *)
+    let named = List.concat_map (fun (_, _, av) -> match av with Term t -> List.filter_map (fun x -> if x.[0] = '@' then Some (String.sub x 1 (String.length x - 1)) else None) (term_vars t) | Same h -> [ h ] | _ -> []) m.bv in
+    let is_dead n = is_dead n && not (List.mem n named) in
+    let hs = hints_at m.ipc in
+    let bv = List.map (fun (n, w, av) ->
+      if is_dead n then (n, w, Free)
+      else match (av, List.find_opt (fun (n', r) -> n' = n && le_av av (Rng (Some (fst r), Some (snd r)))) hs) with
+        | (Const _ | Rng _), Some (_, (lo, hi)) -> (n, w, if lo <= 0 && hi >= 0xFFFF then Free else if lo = hi then Const lo else Rng (Some lo, Some hi))
+        | _ -> (n, w, av)) m.bv in
+    let tm = List.map (fun (n, tv) -> if n = "T" && dm land 0x100 <> 0 then (n, { lin = None; rng = (None, None) }) else (n, tv)) m.tm in
+    { m with bv; tm }
+
 let join (m : mode) (s : mode) =
   let wide = m.joins >= widen in
+  let hs = hints_at m.ipc in
+  (* the tightest hint that holds the grown slot *)
+  let to_hint n a j = match j with
+    | (Const _ | Rng (Some _, Some _)) when not (le_av j a) -> (
+        match List.find_opt (fun (n', (lo, hi)) -> n' = n && le_av j (Rng (Some lo, Some hi))) hs with
+        | Some (_, (lo, hi)) -> if lo <= 0 && hi >= 0xFFFF then Free else if lo = hi then Const lo else Rng (Some lo, Some hi)
+        | None -> j)
+    | _ -> j
+  in
+  let join_av ~wide a b = join_av ~wide a b in
   let prng = if List.length m.prng = List.length s.prng then List.map2 (fun (n, a, b) (_, c, d) -> (n, join_av ~wide a c, join_av ~wide b d)) m.prng s.prng else unsup "phases at one cut and not at another" in
   { m with
-    bv = List.map2 (fun (n, w, a) (_, _, b) -> (n, w, join_av ~wide a b)) m.bv s.bv;
-    tm = List.map2 (fun (n, a) (_, b) -> (n, join_tv ~wide a b)) m.tm s.tm;
+    bv = List.map2 (fun (n, w, a) (_, _, b) -> (n, w, let j = join_av ~wide:false a b in let h = to_hint n a j in if h != j then h else join_av ~wide a b)) m.bv s.bv;
+    tm = List.map2 (fun (n, a) (_, b) -> (n, match (n, List.assoc_opt "T" hs, join_tv ~wide:false a b) with
+      | "T", Some (lo, hi), ({ lin = Some l; rng = (Some x, Some y) } as j) when l.Lin.m = [] && x >= lo && y <= hi && not (le_tv j a) -> { j with rng = (Some lo, Some hi) }
+      | _ -> join_tv ~wide a b)) m.tm s.tm;
     cfg_ok = List.map2 (fun (n, a) (_, b) -> (n, a && b)) m.cfg_ok s.cfg_ok;
     prng;
     joins = m.joins + 1 }
@@ -2746,6 +2797,7 @@ let paths mk ~on_cut =
 
 let prove (cert : cert) (pr : Core.process) =
   set_thresholds cert pr;
+  inv_cert := Some cert;
   let modes : (string, mode) Hashtbl.t = Hashtbl.create 16 in
   let work = Queue.create () in
   let npaths = ref 0 in
@@ -2755,12 +2807,13 @@ let prove (cert : cert) (pr : Core.process) =
     if trace > 1 then Printf.eprintf "  cut %s base %s (from %s)\n%!" (String.sub key 0 (min 30 (String.length key))) (match List.assoc_opt "base" r.r_tm with Some l -> Lin.show l ^ " now " ^ (match !cur with Some px -> Lin.show px.c | None -> "") | None -> "-") (String.concat ">" (List.rev_map (fun x -> String.sub x 0 (min 12 (String.length x))) (List.filteri (fun i _ -> i < 4) (match !cur with Some px -> px.visited | None -> []))));
     match Hashtbl.find_opt modes key with
     | None ->
-        let s = abstract r ~like:None in
+        let s = hinted cert (abstract r ~like:None) in
         Hashtbl.replace modes key s;
         Hashtbl.replace mode_points (List.hd (String.split_on_char '|' key)) ();
         Queue.add key work;
         if trace > 0 then Printf.eprintf "new mode %s\n%!" (show_mode s)
     | Some m when valid (facts_of r m) -> ()
+    | Some m when List.length m.bv <> List.length r.r_bv || List.length m.tm <> List.length r.r_tm || List.length m.prng <> List.length r.r_ph -> unsup "two shapes at one cut %s" key
     | Some m ->
         let s = abstract r ~like:(Some m) in
         if not (same_struct s m) then unsup "two shapes at one cut %s" key;
