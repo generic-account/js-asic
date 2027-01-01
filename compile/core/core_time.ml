@@ -244,7 +244,9 @@ let prune s =
       let dead l = (l >= 0 && l < 8 && lv land (1 lsl l) = 0) || (l >= 1000 && match ix (l - 1000) with Some b -> lv land (1 lsl b) = 0 | None -> false) in
       let dead_bd l = dead l || (l < 0 && dead (-1 - l)) in
       { s with tv = List.filter (fun (l, _) -> not (dead l)) s.tv; tg = List.filter (fun (l, _) -> not (dead l)) s.tg;
-        kv = List.filter (fun (r, _) -> not (dead r)) s.kv; bd = List.filter (fun (l, _) -> not (dead_bd l)) s.bd }
+        kv = List.filter (fun (r, _) -> not (dead r)) s.kv; bd = List.filter (fun (l, _) -> not (dead_bd l)) s.bd;
+        (* a page-word pair (W5g) with a dead side bounds nothing read *)
+        al = List.filter (fun (l, o) -> l < 1000 || not (dead l || dead o)) s.al }
   in
   let lo = min s.lnow s.t in
   (* a repeating word's start matters only modulo its repetition: move it up to the present one *)
@@ -531,7 +533,7 @@ let run1 ?follow (pg : L.program) k ~roots =
   let trace = Sys.getenv_opt "CT_TRACE" = Some (string_of_int k) in
   let seen = Hashtbl.create 4096 in
   (* Subsumption (W5g): a state whose stamps' open spans ([tv]) and
-     bounds ([bd]) lie inside an explored state's, all else equal, is
+     bounds ([bd], and the aliases that carry them, [al]) lie inside an explored state's, all else equal, is
      not explored again. Sound: from the wider state every way a branch
      can go on the narrower one is followed (a bound only kills ways:
      [refine]), a run-time length or phase is taken at its range's worst
@@ -544,11 +546,13 @@ let run1 ?follow (pg : L.program) k ~roots =
   let subsume = Sys.getenv_opt "CT_SUBSUME" <> Some "0" in
   let cover = Hashtbl.create 4096 in
   let split (pc, ln, ports, tt, at, ib, il, lr, kvv, tvv, (bd, al, cmpf, tgk, clr, fcl, ev)) =
-    ( (pc, ln, ports, tt, at, ib, il, lr, kvv, List.map (fun (l, v, _) -> (l, v)) tvv, (List.filter (fun (l, _) -> l < 0) bd, al, cmpf, tgk, clr, fcl, ev)),
-      (List.map (fun (_, _, sp) -> sp) tvv, List.filter (fun (l, _) -> l >= 0) bd) )
+    ( (pc, ln, ports, tt, at, ib, il, lr, kvv, List.map (fun (l, v, _) -> (l, v)) tvv, (List.filter (fun (l, _) -> l < 0) bd, cmpf, tgk, clr, fcl, ev)),
+      (List.map (fun (_, _, sp) -> sp) tvv, List.filter (fun (l, _) -> l >= 0) bd, al) )
   in
-  let covers (sa, ba) (sb, bb) =
-    List.for_all2 (fun a b -> b <= a) sa sb
+  (* the aliases ([al]) only carry bounds: fewer of them is wider too *)
+  let covers (sa, ba, aa) (sb, bb, ab) =
+    List.for_all (fun x -> List.mem x ab) aa
+    && List.for_all2 (fun a b -> b <= a) sa sb
     && List.for_all (fun (l, (lo, hi)) -> match List.assoc_opt l bb with Some (lo', hi') -> lo <= lo' && hi' <= hi | None -> false) ba
   in
   let covered kk =
