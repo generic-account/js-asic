@@ -1,0 +1,245 @@
+scenario 1 mdb_ret
+chip 0 mdb_vmc
+inst mdb_vmc mdb.mdb_vmc vtx=8 vrx=0
+c write mdb_vmc v_len 1 8
+c push mdb_vmc v_cmd b 8
+lv 111111111000000011111111
+s 9999
+c start mdb_vmc command
+s 5
+d 8
+s 6249
+d 8
+s 12499
+d 8
+s 6249
+d 8
+s 6249
+d 8
+s 24999
+d 8
+s 12499
+d 8
+s 6249
+d 8
+s 12499
+d 8
+s 6249
+d 8
+s 6249
+d 8
+s 31249
+d 8
+s 71885
+d 0
+s 6249
+d 0
+s 500
+d 0
+s 5249
+d 0
+s 498
+d 0
+s 49999
+d 0
+s 6249
+d 0
+s 12499
+d 0
+s 6249
+d 0
+s 43749
+d 0
+s 6249
+d 0
+s 6249
+d 0
+s 12499
+d 0
+s 37499
+d 0
+s 12502
+d 8
+s 12499
+d 8
+s 6249
+d 8
+s 6249
+d 8
+s 6249
+d 8
+s 6249
+d 8
+s 6249
+d 8
+s 6249
+d 8
+s 6249
+d 8
+s 6249
+d 8
+s 6252
+d 0
+s 6249
+d 0
+s 6249
+d 0
+s 49999
+d 0
+s 6249
+d 0
+s 12499
+d 0
+s 6249
+d 0
+s 43749
+d 0
+s 6249
+d 0
+s 6249
+d 0
+s 12499
+d 0
+s 37499
+d 0
+s 12502
+d 8
+s 62499
+d 8
+s 206249
+c pop mdb_vmc v_resp 8
+c pop mdb_vmc v_resp 8
+o write mdb_vmc v_len 1
+o push mdb_vmc v_cmd b
+o start mdb_vmc command -
+o pop mdb_vmc v_resp 1
+o pop mdb_vmc v_resp 2
+o status mdb_vmc - done
+end 963150
+chip 1 mdb_peripheral
+inst mdb_peripheral mdb.mdb_peripheral ptx=17 prx=1
+c write mdb_peripheral my_addr 1 5
+c start mdb_peripheral serve
+lv 111111110000000011111111
+s 10004
+d 1
+s 6249
+d 1
+s 12499
+d 1
+s 6249
+d 1
+s 6249
+d 1
+s 24999
+d 1
+s 12499
+d 1
+s 6249
+d 1
+s 12499
+d 1
+s 6249
+d 1
+s 6249
+d 1
+s 31249
+d 1
+s 66261
+c push mdb_peripheral p_resp_len 2 8
+c push mdb_peripheral p_resp 1 9
+c push mdb_peripheral p_resp 2 9
+s 5624
+d 17
+s 6249
+d 17
+s 500
+d 17
+s 5249
+d 17
+s 498
+d 17
+s 49999
+d 17
+s 6249
+d 17
+s 12499
+d 17
+s 6249
+d 17
+s 43749
+d 17
+s 6249
+d 17
+s 6249
+d 17
+s 12499
+d 17
+s 37499
+d 17
+s 12502
+d 1
+s 12499
+d 1
+s 6249
+d 1
+s 6249
+d 1
+s 6249
+d 1
+s 6249
+d 1
+s 6249
+d 1
+s 6249
+d 1
+s 6249
+d 1
+s 6249
+d 1
+s 6252
+d 17
+s 6249
+d 17
+s 6249
+d 17
+s 49999
+d 17
+s 6249
+d 17
+s 12499
+d 17
+s 6249
+d 17
+s 43749
+d 17
+s 6249
+d 17
+s 6249
+d 17
+s 12499
+d 17
+s 37499
+d 17
+s 12502
+d 1
+s 62499
+d 1
+s 206249
+c pop mdb_peripheral p_status 16
+c pop mdb_peripheral p_status 16
+c pop mdb_peripheral p_status 16
+c pop mdb_peripheral p_cmd 8
+c pop mdb_peripheral p_cmd 8
+o write mdb_peripheral my_addr 1
+o start mdb_peripheral serve -
+o push mdb_peripheral p_resp_len 2
+o push mdb_peripheral p_resp 1
+o push mdb_peripheral p_resp 2
+o pop mdb_peripheral p_status 2
+o pop mdb_peripheral p_status 5000
+o pop mdb_peripheral p_status 4000
+o pop mdb_peripheral p_cmd b
+o pop mdb_peripheral p_cmd b
+o status mdb_peripheral - busy
+end 963150

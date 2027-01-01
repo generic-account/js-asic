@@ -1,0 +1,16 @@
+scenario 1 dht22_no_sensor
+chip 0 dht22_host
+inst dht22_host dht22.dht22_host dq=16
+c write dht22_host min_interval 2bf20 28
+lv 111111110000000011111111
+s 179999
+c start dht22_host read
+s 5
+d 16
+s 59999
+d 16
+s 12301
+o write dht22_host min_interval 2bf20
+o start dht22_host read -
+o status dht22_host - failed 1
+end 252307

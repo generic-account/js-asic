@@ -1,0 +1,368 @@
+scenario 1 knx_group_write
+chip 0 knx
+inst knx_device#1 knx_tp1.knx_device bus=16
+inst knx_device#2 knx_tp1.knx_device bus=17
+c write knx_device#1 my_ia 1101 16
+c write knx_device#2 my_ia 1102 16
+c write knx_device#1 groups[0] 7fff 16
+c write knx_device#1 groups[1] 902 16
+c write knx_device#1 groups[2] 7fff 16
+c write knx_device#1 groups[3] a03 16
+c write knx_device#1 n_groups 4 5
+c write knx_device#2 groups[0] 7fff 16
+c write knx_device#2 groups[1] 902 16
+c write knx_device#2 groups[2] 7fff 16
+c write knx_device#2 groups[3] a03 16
+c write knx_device#2 n_groups 4 5
+c write knx_device#2 groups[0] 801 16
+c start knx_device#1 device
+c start knx_device#2 device
+lv 111111110000000011111111
+s 399999
+c push knx_device#1 tx_len 8 6
+c push knx_device#1 tx_oct bc 8
+c push knx_device#1 tx_oct 11 8
+c push knx_device#1 tx_oct 1 8
+c push knx_device#1 tx_oct 8 8
+c push knx_device#1 tx_oct 1 8
+c push knx_device#1 tx_oct e1 8
+c push knx_device#1 tx_oct 0 8
+c push knx_device#1 tx_oct 81 8
+s 62
+d 16 17
+s 2082
+d 16 17
+s 4165
+d 16 17
+s 2082
+d 16 17
+s 4165
+d 16 17
+s 2082
+d 16 17
+s 29161
+d 16 17
+s 2082
+d 16 17
+s 35410
+d 16 17
+s 2082
+d 16 17
+s 10414
+d 16 17
+s 2082
+d 16 17
+s 4165
+d 16 17
+s 2082
+d 16 17
+s 4165
+d 16 17
+s 2082
+d 16 17
+s 10414
+d 16 17
+s 2082
+d 16 17
+s 4165
+d 16 17
+s 2082
+d 16 17
+s 4165
+d 16 17
+s 2082
+d 16 17
+s 4165
+d 16 17
+s 2082
+d 16 17
+s 22912
+d 16 17
+s 2082
+d 16 17
+s 10414
+d 16 17
+s 2082
+d 16 17
+s 4165
+d 16 17
+s 2082
+d 16 17
+s 4165
+d 16 17
+s 2082
+d 16 17
+s 4165
+d 16 17
+s 2082
+d 16 17
+s 4165
+d 16 17
+s 2082
+d 16 17
+s 4165
+d 16 17
+s 2082
+d 16 17
+s 4165
+d 16 17
+s 2082
+d 16 17
+s 29161
+d 16 17
+s 2082
+d 16 17
+s 4165
+d 16 17
+s 2082
+d 16 17
+s 4165
+d 16 17
+s 2082
+d 16 17
+s 4165
+d 16 17
+s 2082
+d 16 17
+s 10414
+d 16 17
+s 2082
+d 16 17
+s 4165
+d 16 17
+s 2082
+d 16 17
+s 4165
+d 16 17
+s 2082
+d 16 17
+s 4165
+d 16 17
+s 2082
+d 16 17
+s 29161
+d 16 17
+s 2082
+d 16 17
+s 10414
+d 16 17
+s 2082
+d 16 17
+s 4165
+d 16 17
+s 2082
+d 16 17
+s 4165
+d 16 17
+s 2082
+d 16 17
+s 4165
+d 16 17
+s 2082
+d 16 17
+s 4165
+d 16 17
+s 2082
+d 16 17
+s 4165
+d 16 17
+s 2082
+d 16 17
+s 4165
+d 16 17
+s 2082
+d 16 17
+s 29161
+d 16 17
+s 2082
+d 16 17
+s 10414
+d 16 17
+s 2082
+d 16 17
+s 4165
+d 16 17
+s 2082
+d 16 17
+s 4165
+d 16 17
+s 2082
+d 16 17
+s 4165
+d 16 17
+s 2082
+d 16 17
+s 22912
+d 16 17
+s 2082
+d 16 17
+s 22912
+d 16 17
+s 2082
+d 16 17
+s 4165
+d 16 17
+s 2082
+d 16 17
+s 4165
+d 16 17
+s 2082
+d 16 17
+s 4165
+d 16 17
+s 2082
+d 16 17
+s 4165
+d 16 17
+s 2082
+d 16 17
+s 4165
+d 16 17
+s 2082
+d 16 17
+s 4165
+d 16 17
+s 2082
+d 16 17
+s 4165
+d 16 17
+s 2082
+d 16 17
+s 4165
+d 16 17
+s 2082
+d 16 17
+s 4165
+d 16 17
+s 2082
+d 16 17
+s 22912
+d 16 17
+s 2082
+d 16 17
+s 10414
+d 16 17
+s 2082
+d 16 17
+s 4165
+d 16 17
+s 2082
+d 16 17
+s 4165
+d 16 17
+s 2082
+d 16 17
+s 4165
+d 16 17
+s 2082
+d 16 17
+s 4165
+d 16 17
+s 2082
+d 16 17
+s 4165
+d 16 17
+s 2082
+d 16 17
+s 10414
+d 16 17
+s 2082
+d 16 17
+s 22912
+d 16 17
+s 2082
+d 16 17
+s 4165
+d 16 17
+s 2082
+d 16 17
+s 10414
+d 16 17
+s 2082
+d 16 17
+s 22912
+d 16 17
+s 2082
+d 16 17
+s 4165
+d 16 17
+s 2082
+d 16 17
+s 4165
+d 16 17
+s 2082
+d 16 17
+s 104178
+d 16 17
+s 2082
+d 16 17
+s 4165
+d 16 17
+s 2082
+d 16 17
+s 4165
+d 16 17
+s 2082
+d 16 17
+s 16663
+d 16 17
+s 2082
+d 16 17
+s 4165
+d 16 17
+s 2082
+d 16 17
+s 16663
+d 16 17
+s 2082
+d 16 17
+s 5222
+c pop knx_device#1 tx_status 2
+c pop knx_device#2 rx_bytes 8
+c pop knx_device#2 rx_bytes 8
+c pop knx_device#2 rx_bytes 8
+c pop knx_device#2 rx_bytes 8
+c pop knx_device#2 rx_bytes 8
+c pop knx_device#2 rx_bytes 8
+c pop knx_device#2 rx_bytes 8
+c pop knx_device#2 rx_bytes 8
+c pop knx_device#2 rx_bytes 8
+c pop knx_device#2 rx_status 4
+o write knx_device#1 my_ia 1101
+o write knx_device#2 my_ia 1102
+o write knx_device#1 groups[0] 7fff
+o write knx_device#1 groups[1] 902
+o write knx_device#1 groups[2] 7fff
+o write knx_device#1 groups[3] a03
+o write knx_device#1 n_groups 4
+o write knx_device#2 groups[0] 7fff
+o write knx_device#2 groups[1] 902
+o write knx_device#2 groups[2] 7fff
+o write knx_device#2 groups[3] a03
+o write knx_device#2 n_groups 4
+o write knx_device#2 groups[0] 801
+o start knx_device#1 device -
+o start knx_device#2 device -
+o push knx_device#1 tx_len 8
+o push knx_device#1 tx_oct bc
+o push knx_device#1 tx_oct 11
+o push knx_device#1 tx_oct 1
+o push knx_device#1 tx_oct 8
+o push knx_device#1 tx_oct 1
+o push knx_device#1 tx_oct e1
+o push knx_device#1 tx_oct 0
+o push knx_device#1 tx_oct 81
+o pop knx_device#1 tx_status 0
+o pop knx_device#2 rx_bytes bc
+o pop knx_device#2 rx_bytes 11
+o pop knx_device#2 rx_bytes 1
+o pop knx_device#2 rx_bytes 8
+o pop knx_device#2 rx_bytes 1
+o pop knx_device#2 rx_bytes e1
+o pop knx_device#2 rx_bytes 0
+o pop knx_device#2 rx_bytes 81
+o pop knx_device#2 rx_bytes 3a
+o pop knx_device#2 rx_status 8
+o status knx_device#1 - busy
+o status knx_device#2 - busy
+end 1276008

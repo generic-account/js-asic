@@ -1,0 +1,138 @@
+scenario 1 mdb_ack
+chip 0 mdb_vmc
+inst mdb_vmc mdb.mdb_vmc vtx=8 vrx=0
+c write mdb_vmc v_len 3 8
+c push mdb_vmc v_cmd d 8
+c push mdb_vmc v_cmd 5 8
+c push mdb_vmc v_cmd 10 8
+lv 111111111000000011111111
+s 9999
+c start mdb_vmc command
+s 5
+d 8
+s 6249
+d 8
+s 6249
+d 8
+s 6249
+d 8
+s 12499
+d 8
+s 24999
+d 8
+s 12499
+d 8
+s 6249
+d 8
+s 6249
+d 8
+s 6249
+d 8
+s 6249
+d 8
+s 37499
+d 8
+s 6249
+d 8
+s 31249
+d 8
+s 6249
+d 8
+s 24999
+d 8
+s 6249
+d 8
+s 12499
+d 8
+s 6249
+d 8
+s 18749
+d 8
+s 6249
+d 8
+s 18749
+d 8
+s 281885
+d 0
+s 56249
+d 0
+s 209382
+c read mdb_vmc v_single 1
+o write mdb_vmc v_len 3
+o push mdb_vmc v_cmd d
+o push mdb_vmc v_cmd 5
+o push mdb_vmc v_cmd 10
+o start mdb_vmc command -
+o read mdb_vmc v_single 0
+o status mdb_vmc - done
+end 826274
+chip 1 mdb_peripheral
+inst mdb_peripheral mdb.mdb_peripheral ptx=17 prx=1
+c write mdb_peripheral my_addr 1 5
+c start mdb_peripheral serve
+lv 111111110000000011111111
+s 10004
+d 1
+s 6249
+d 1
+s 6249
+d 1
+s 6249
+d 1
+s 12499
+d 1
+s 24999
+d 1
+s 12499
+d 1
+s 6249
+d 1
+s 6249
+d 1
+s 6249
+d 1
+s 6249
+d 1
+s 37499
+d 1
+s 6249
+d 1
+s 31249
+d 1
+s 6249
+d 1
+s 24999
+d 1
+s 6249
+d 1
+s 12499
+d 1
+s 6249
+d 1
+s 18749
+d 1
+s 6249
+d 1
+s 18749
+d 1
+s 281885
+d 17
+s 56249
+d 17
+s 209382
+c pop mdb_peripheral p_status 16
+c pop mdb_peripheral p_status 16
+c pop mdb_peripheral p_cmd 8
+c pop mdb_peripheral p_cmd 8
+c pop mdb_peripheral p_cmd 8
+c pop mdb_peripheral p_cmd 8
+o write mdb_peripheral my_addr 1
+o start mdb_peripheral serve -
+o pop mdb_peripheral p_status 4
+o pop mdb_peripheral p_status 2004
+o pop mdb_peripheral p_cmd d
+o pop mdb_peripheral p_cmd 5
+o pop mdb_peripheral p_cmd 10
+o pop mdb_peripheral p_cmd 22
+o status mdb_peripheral - busy
+end 826274

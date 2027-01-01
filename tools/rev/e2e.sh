@@ -9,6 +9,11 @@
 # E2E_MAX_CYCLES overrides it for all). Its tests run first, longest
 # first, so the long ones overlap the rest; E2E_LONG=0 leaves out those
 # over 1M cycles (ir_nec: ~25 min), a SKIP each. E2E_ONLY="t ...": those.
+# The oracles (verif/oracle: sigrok's decoders, cocotbext) are cells too,
+# oracle:<protocol>/<kind> (verif/oracle/e2e_cells.py), where their
+# Python venv and sigrok are (ORACLE_PY, default ~/build-cache/verifvenv;
+# E2E_ORACLES=0: none): run.py over the core programs on the interpreter
+# and the RTL (ORACLE_TARGETS), after the tests; elsewhere one SKIP cell.
 set -e
 EXE=$1; OUT=$2; JOBS=${3:-$(nproc)}
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
@@ -27,6 +32,16 @@ printf '%s\n' $ORDER | xargs -P "$JOBS" -I{} sh -c 's=$(date +%s); case {} in ge
 cat "$OUT"/*.out 2>/dev/null | grep '^e2e ' > "$OUT/e2e.txt" || true
 grep -h '^isa ' "$OUT"/*.out 2>/dev/null | head -1 >> "$OUT/e2e.txt" || true
 for t in $SKIPPED; do echo "e2e $t - SKIP E2E_LONG=0 (e2e/caps.ml: over 1M cycles)" >> "$OUT/e2e.txt"; done
+if [ -z "$E2E_ONLY" ] && [ "${E2E_ORACLES:-1}" != 0 ]; then
+  OPY=${ORACLE_PY:-$HOME/build-cache/verifvenv/bin/python}
+  if [ -x "$OPY" ] && [ -d "$HOME/build-cache/libsigrokdecode" ]; then
+    (cd "$ROOT" && "$OPY" verif/oracle/run.py --target "${ORACLE_TARGETS:-interp,rtl}" --jobs "$JOBS" --out "$OUT/oracles" > "$OUT/oracles.log" 2>&1) || true
+    if [ -e "$OUT/oracles/results.json" ]; then "$OPY" "$ROOT/verif/oracle/e2e_cells.py" "$OUT/oracles/results.json" >> "$OUT/e2e.txt"
+    else echo "e2e oracle:all - CRASH $(tail -1 "$OUT/oracles.log" | tr -d '\n')" >> "$OUT/e2e.txt"; fi
+  else
+    echo "e2e oracle:all - SKIP no oracle venv / sigrok here ($OPY, ~/build-cache/libsigrokdecode; docs/verification-oracles.md)" >> "$OUT/e2e.txt"
+  fi
+fi
 for t in $ORDER; do
   grep -q "^e2e $t " "$OUT/e2e.txt" && continue
   echo "e2e $t - CRASH $(tail -1 "$OUT/$t.log" | tr -d '\n')" >> "$OUT/e2e.txt"

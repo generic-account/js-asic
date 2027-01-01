@@ -26,6 +26,17 @@ let caps =
     ("onewire_search", 1_800_000) (* W7c: three AN187 passes, the core done at 1795339 *);
     ("onewire_match", 1_200_000) (* W7c: two transactions, the core done at 1190536 *);
     ("sd", 900_000) (* W7b: init at 400 kHz, then the block read: ~830k *);
+    ("dht22_limits", 510_000) (* W10c: the held-out bench's length (its recorded end) *);
+    ("dht22_loop", 2_030_000) (* W10c: the held-out bench's length (its recorded end) *);
+    ("knx_collision", 2_550_000) (* W10c: the held-out bench's length (its recorded end) *);
+    ("knx_group_write", 1_280_000) (* W10c: the held-out bench's length (its recorded end) *);
+    ("knx_no_ack", 4_270_000) (* W10c: the held-out bench's length (its recorded end) *);
+    ("knx_no_group", 4_290_000) (* W10c: the held-out bench's length (its recorded end) *);
+    ("knx_source_arbitration", 2_460_000) (* W10c: the held-out bench's length (its recorded end) *);
+    ("mdb_ack", 830_000) (* W10c: the held-out bench's length (its recorded end) *);
+    ("mdb_poll", 690_000) (* W10c: the held-out bench's length (its recorded end) *);
+    ("mdb_ret", 970_000) (* W10c: the held-out bench's length (its recorded end) *);
+    ("pt2262_fast", 2_410_000) (* W10c: the held-out bench's length (its recorded end) *);
   ]
 
 let cap test = Option.value (List.assoc_opt test caps) ~default
