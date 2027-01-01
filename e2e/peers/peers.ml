@@ -6,8 +6,8 @@
    the chip's drive in this cycle ([outs]) and the world's cycle ([time]).
    A model's [make] gives its state and its tick; the e2e makes a copy per
    world (Chip.peer: the RTL's and the closed-loop reference's), the
-   interpreter benches one (dsl/interp/test/harness.ml [peer]). Moved here
-   from the board tests (dsl/interp/test), which use them from here. *)
+   oracle benches one (verif/oracle/ocaml/harness.ml). Moved here from
+   the old DSL's board tests (gone at W10c). *)
 type out = Jscore.Core_interp.out = { value : bool; enable : bool }
 type world = { lvl : string -> bool; pin : string -> bool option ref; outs : unit -> out array; time : unit -> int }
 
@@ -487,7 +487,7 @@ let te = 25000 in
 (* ---------------- CAN FD transceiver (r5 W3d: TDC) ----------------
 
    A transceiver and a receiver on the other side of one chip's CAN pins
-   (dsl/interp/test can_fd_tdc): rx is tx [d] cycles late (the loop
+   (the old bench can_fd_tdc): rx is tx [d] cycles late (the loop
    delay), wired-AND with the receiver's drive, which ACKs each frame in
    its ACK slot: [len] cycles from SOF to the CRC delimiter's end (its ACK
    slot then, one nominal bit); [corrupt (off, w)]: rx low from SOF + off

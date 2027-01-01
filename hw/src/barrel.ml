@@ -90,9 +90,9 @@ module Ctl = Bdecode.Ctl
    taken or not, so that timing is a function of the code alone). *)
 
 (* What a decoded instruction is, for the issue rule; masks are over the
-   thread's 8 register words (bit k: rk). The timing models (compile/
-   barrel_time.ml's [facts], dsl/src/barrel_model.ml's [separation]) take
-   the same facts from the ISA's ops. *)
+   thread's 8 register words (bit k: rk). The compiler's timing
+   (compile/core/core_time.ml, through hw/pkg/issue_rule.ml) takes the
+   same facts from the ISA's ops. *)
 module Hz = struct
   let words r = binary_to_onehot r
   let pair r = concat_msb (List.concat_map (bits_msb (binary_to_onehot (select r 2 1))) ~f:(fun x -> [ x; x ]))

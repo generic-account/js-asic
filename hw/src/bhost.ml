@@ -29,7 +29,7 @@
    frame is untorn (section 2)).
    The
    owner of both: this file. Writers:
-   compile/barrel_image.ml (jsc -target barrel-a -emit DIR). Readers: the
+   compile/barrel_image.ml (corec's image). Readers: the
    e2e harness (e2e/), a board-side host driver.
 
    ==== 1. The image ====

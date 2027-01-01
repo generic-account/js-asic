@@ -1,9 +1,9 @@
 (* The frame layer's tokens and claim checker (layer 3a,
    docs/verification.md): what a monitor sees of a path, whichever
    semantics produced it. The monitors (frames.ml) use only this module
-   and Smt: the one definition of each standard. Two producers: the old
-   DSL's (Frame_kit, under Irsem: goes with the old DSL at W10c) and the
-   core's (Core_frames: Core_interp.Make over an untimed symbolic domain).
+   and Smt: the one definition of each standard. The producer: the core's
+   (Core_frames: Core_interp.Make over an untimed symbolic domain; the
+   old DSL's Frame_kit went with it at W10c).
 
    A monitor sees a path as tokens: the slots of each line (what we drive,
    what we read), our pin drives, waits, host words popped and pushed, and

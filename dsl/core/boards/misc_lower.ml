@@ -268,11 +268,6 @@ let three_sender () =
             [ { name = "send"; body = [ Config (t3, coder ~idle:Low ~msb:true ~code:Linecoder.ws2812 (rate (K 2500) (K 2500))); Put (t3, tx_word ~last:true (R b2) 2, None) ] } ] } ])
 
 (* the registry's entries (registry.ml): old name, core version, min periods *)
-(* not registered (their benches stay on today's compiler; jsc PASSes
-   them): hoister (flag_hoist: the RTL's frame starts 12 .. 14 cycles
-   after the edge, the bench's window 10) and drive_holder
-   (flag_now_after_frame: its Put At margin moves q from 2 to 21, outside
-   the old reference's window) *)
 let all : (string * (unit -> process) * (string * int) list) list =
   [ ("aliaser", aliaser, []); ("timer", timer, []); ("saturator", saturator, []); ("wider", wider, []); ("anchorer", anchorer, []); ("blinker", blinker, []);
     ("holder", holder, []); ("de_sender", de_sender, []); ("gapper", gapper, []);

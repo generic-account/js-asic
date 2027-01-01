@@ -11,7 +11,11 @@
 
    Boards: each program alone ([solo]), placed by Board.place from its own
    pins; and the boards of more than one program ([multi]), each its
-   programs and the wiring between them (Board.ties). *)
+   programs and the wiring between them (Board.ties).
+
+   The boards' headers name the old DSL's sources and benches they were
+   ported from (dsl/examples, dsl/fanout, dsl/interp/test, test_ext):
+   removed at W10c (2a9cbf0), read them at 2a9cbf0^. *)
 type entry = { key : string; make : unit -> Jscore.Core.process; min_period : (string * int) list; packed : Jscore.Host_bytes.pair list }
 
 let progs proto l =

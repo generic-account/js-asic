@@ -414,8 +414,8 @@ def i2s_board(tr):
 
 SPI_DIR = "our SPI target/controller <-> decoder"
 # On the RTL, spi_target is late at fast clocks: the compiler's checker
-# reports it "slots > 8 (between transfers)" (jsc -target barrel-a
-# spi_pair; docs/flow.md: its 8-bit receive on their clock is re-armed
+# reports it "slots > 8 (between transfers)" (the old
+# compiler, jsc, on spi_pair; docs/flow.md: its 8-bit receive on their clock is re-armed
 # each pass). The sweep finds multi-byte writes fail below an SCK period of
 # about 30 cycles (the declared minimum is 10): the first bit of each data
 # byte after the first is lost. The board tests run at 12.

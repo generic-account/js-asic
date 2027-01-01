@@ -464,7 +464,7 @@ module I2c_target = struct
 end
 
 (* ---------------- 1-Wire (Maxim AN126, AN187, AN27) ----------------
-   At the slot level (Irsem: a pulses line, one slot per time slot): a
+   At the slot level (one slot per time slot): a
    write slot is driven (oe, tx = the bit); a read slot is the device's
    (oe = 0, rx = the bit). Bytes go LSB first (AN126 "1-Wire
    operations"). The speed (standard / overdrive) and the slot shapes

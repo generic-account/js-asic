@@ -2,7 +2,7 @@
    Builds one chip miter (scen.ml) into DIR:
      e2e.v        the circuit (chip + environment), Hardcaml's Verilog
      replay.yw    the recorded setup (e2e/rtl.ml's host sequence for the
-                  board's jsc image), for fold.ys's [sim -r -w]
+                  board's corec image), for fold.ys's [sim -r -w]
      harness.sv   the proof top (free inputs anyseq, assumes, asserts)
      strip.txt    registers made symbolic after the fold
      info         depth, what it covers, the setup length

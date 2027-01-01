@@ -1,8 +1,10 @@
-"""The oracle runner: checks our protocol implementations (the DSL
-interpreter running dsl/examples and dsl/fanout) against code written by
+"""The oracle runner: checks our protocol implementations (the core
+interpreter running dsl/core/boards) against code written by
 other people: sigrok's decoders (srd_shim.py) on the waveforms we transmit,
 and cocotbext bus models (cosim.py) driving our receivers; on the
-interpreter and on the barrel chip's RTL.
+interpreter and on the barrel chip's RTL. The checks' and scenarios'
+headers name the old DSL's sources they were first written against
+(dsl/examples, dsl/fanout, dsl/interp/test): removed at W10c (2a9cbf0).
 
   python run.py [--target interp,rtl] [--n N] [--seed S] [--only PROTO,..]
                 [--kind board,gen,reverse] [--jobs J] [--out DIR]

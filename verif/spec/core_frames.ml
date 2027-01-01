@@ -121,7 +121,7 @@ let emit cx t = cx.toks <- t :: cx.toks
 let line_of cx (p : Core.pin) = Option.value ~default:p.p_name (List.assoc_opt p.p_name cx.sb.lines)
 let chan_w cx (c : Core.chan) = Option.value ~default:16 (List.assoc_opt c.c_name cx.sb.chans)
 
-(* a condition entry's name, in Irsem's words where it has them (falls(p),
+(* a condition entry's name, in the old DSL's words (falls(p),
    rises(p), is(p,v), stable(..)): the monitors' wait keys *)
 let rec cond_name (pr : Core.process) (c : Core.cond) =
   let src = function
@@ -132,7 +132,7 @@ let rec cond_name (pr : Core.process) (c : Core.cond) =
   let lut a a' b b' = c.lut land (1 lsl (Bool.to_int a lor (Bool.to_int a' lsl 1) lor (Bool.to_int b lsl 2) lor (Bool.to_int b' lsl 3))) <> 0 in
   let bs = [ false; true ] in
   let all4 = List.concat_map (fun a -> List.concat_map (fun a' -> List.concat_map (fun b -> List.map (fun b' -> (a, a', b, b')) bs) bs) bs) bs in
-  (* one source's function, by its name (Irsem's words) *)
+  (* one source's function, by its name *)
   let fns = [ ((fun x x' -> x && not x'), "rises(%s)"); ((fun x x' -> (not x) && x'), "falls(%s)"); ((fun x _ -> x), "is(%s,1)"); ((fun x _ -> not x), "is(%s,0)") ] in
   let named s = function Core.Sentry _ as e when s = "is(%s,1)" -> src e | e -> Printf.sprintf (Scanf.format_from_string s "%s") (src e) in
   let base =
@@ -234,7 +234,7 @@ module Dfr = struct
     cx.checked <- cx.checked @ [ n ];
     let v, nw = at_instant cx n 1 ~fresh_tok:(fun _ -> ()) in
     if nw then cx.pend <- (v, (match e with Data c -> `Data c.c_name | _ -> `Ev n)) :: cx.pend;
-    (* a level an If reads (not a Wait's): a sample, as Irsem's *)
+    (* a level an If reads (not a Wait's): a sample *)
     (match e with Level c when nw -> (match c.a with Spin p when c.b = None -> emit cx (Sampled (p.p_name, (if cond_name (!pr_of ()) c = Printf.sprintf "is(%s,0)" p.p_name then S.bnot v else v))) | _ -> ()) | _ -> ());
     v
 

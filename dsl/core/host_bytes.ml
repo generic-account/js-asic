@@ -32,7 +32,7 @@ let unpack (words : int list) =
 
 (* ---- the host driver of a frame FIFO pair (the benches' interface) ----
    An old process's byte FIFO and its frame-length FIFO (bytes pushed
-   one a call, then the frame's length: dsl/examples/eth10.ml) are, in
+   one a call, then the frame's length: the old DSL's eth10) are, in
    the core, the same two channels carrying [pack]'s words: the count on
    the length channel, then the bytes two a word on the bytes channel.
    The driver holds the bytes until the length comes, so the thread

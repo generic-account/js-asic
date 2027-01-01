@@ -15,7 +15,7 @@
    gets to them; their trace events are stamped with the cycle their last
    frame ended.
 
-   The trace (dsl/src/trace.ml): every protocol pin each cycle (uo[0..6],
+   The trace (dsl/trace/trace.ml): every protocol pin each cycle (uo[0..6],
    uio[0..7]; ui are inputs), host results, and a Fault when a port's
    underrun, overrun or late flag (tport.ml flags 0, 1, 4: late is the
    barrel's @T guard) rises. The ready

@@ -3,7 +3,7 @@
    Cyclesim, loaded over its SPI host) and on a reference executor whose
    op meanings are the spec's: Bisa.decode_a (the encoding), Barrel_check's
    ALU and condition codes (the ISA's data semantics, compile/
-   barrel_check.ml; verif/tv/isa_sem.ml is its symbolic copy), bisa.ml
+   barrel_check.ml, both Bisa_sem's), bisa.ml
    sections 1-3 for the rest (memory, channels, control, ~on, waits) and
    tport.ml section 2 for the port bus each port op writes.
 

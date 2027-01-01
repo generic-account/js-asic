@@ -80,13 +80,13 @@ let pins = 20
 (* the timed port's start delay: an item written to an idle port has its
    E_change this many cycles later (hw/src/tport.ml section 3; proved of
    the RTL by tport_props through hw/src/port_spec.ml; the compiler's
-   and checker's timing, dsl/src/barrel_model.ml, read it here) *)
+   timing, compile/core/core_time.ml, reads it here) *)
 let port_accept = 2
 
 (* a thread's op reaches its port this many cycles after it issues (the
    barrel's F to W), and an IN sees a read bit this long after the bit's
    read (the port's result register and the IN's X); the schedule checks'
-   figures (compile/core/core_time.ml, dsl/src/barrel_model.ml) *)
+   figures (compile/core/core_time.ml) *)
 let port_pipe = 4
 let port_sync = 3
 

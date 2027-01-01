@@ -1,6 +1,6 @@
 (* The chip miter's scenarios: the whole chip (Bchip.create) running a
-   board's jsc image (compile/barrel.ml, barrel_image.ml: what
-   jsc -target barrel-a emits), set up by the e2e harness's host sequence
+   board's corec image (compile/core/core_barrel.ml,
+   compile/barrel_image.ml), set up by the e2e harness's host sequence
    (e2e/rtl.ml, replayed: env.ml), against a monitor / adversary of the
    protocol's standard. README.md lists what each proves and assumes. *)
 open! Base

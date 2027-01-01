@@ -14,7 +14,7 @@
      completes, or the thread is cut off by On (then it is dropped). The
      concrete domain is the chip below; the validator (verif/cert, W6)
      runs the same rules over Smt_comb with its own hooks (the
-     r4-cert2 Interp.Make pattern, dsl/interp/interp.ml).
+     r4-cert2 Interp.Make pattern).
    - the chip ([Concrete], then the host's functions): ports, entries,
      channels, the host, the wiring, built only from the shared pieces:
      - ports: Port_spec.Make (Bits) (hw/src/port_spec.ml: the port's

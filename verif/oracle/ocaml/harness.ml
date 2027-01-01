@@ -1,4 +1,4 @@
-(* A bench of core boards (r5 W10c; dsl/interp/test/harness.ml's, on the
+(* A bench of core boards (r5 W10c; the old DSL's bench harness, on the
    core): chips wired pin to pin. Each net joins chip pins (and may have
    an outside driver); its level is [Interp.resolve] of every driver on it
    (open drain and transceiver buses: low wins), with a pull-up. A chip pin

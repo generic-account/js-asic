@@ -9,7 +9,7 @@
      word. The cycle machine ([step]) is built from them, and so are the
      proofs' ghost (hw/src/tport_props.ml at Signal: make formal proves
      the RTL against them), Bisa_step's PSTAT, and the ISA-level provers'
-     port model (verif/tv/isa_exec.ml, verif/cert/cc.ml, at Smt_comb);
+     port model (verif/cert/cc.ml, at Smt_comb);
    - the event times ([Times]): the closed forms of the timer (bit j's
      change at start + j bt, its read a later, an item from idle at its
      write + [accept], a result valid the cycle after its last read, ...),

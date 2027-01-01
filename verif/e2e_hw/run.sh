@@ -10,7 +10,7 @@ G=${GEN:-$H/../../_build/default/verif/e2e_hw/gen.exe}
 command -v yosys > /dev/null || export PATH=$HOME/.local/opt/oss-cad-suite/bin:$PATH
 mkdir -p $O
 MEM=${MEM:-3000000000}
-# the issue rule the owner proves (hw/src/barrel.ml, dsl/src/barrel_model.ml)
+# the issue rule the owner proves (hw/src/barrel.ml, hw/pkg/issue_rule.ml)
 prlimit --data=$MEM -- $G $S $O/$S > $O/$S.gen 2>&1 || { echo "$O/$S gen FAIL 0s $(tail -1 $O/$S.gen)" | tee -a $O/results.txt; exit 2; }
 prlimit --data=$MEM -- $G $S $O/$S.mutant -mutant > $O/$S.mutant.gen 2>&1
 ( cd $O/$S && prlimit --data=$MEM -- yosys -q -l aig.log -s $H/aig.ys > /dev/null 2>&1 ) &

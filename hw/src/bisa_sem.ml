@@ -5,8 +5,9 @@
 
    - [Make (Hardcaml.Bits)]: concrete, compile/barrel_check.ml's
      interpreter;
-   - [Make (Jsverif.Smt_comb)]: symbolic (SMT terms), verif/tv's ISA
-     executor (verif/tv/isa_sem.ml);
+   - [Make (Jsverif.Smt_comb)]: symbolic (SMT terms), the core
+     interpreter's symbolic copy (dsl/core/core_interp.ml, read by
+     verif/cert/cc.ml);
    - [Make (Hardcaml.Signal)]: logic, the reference the barrel RTL is
      proven to refine instruction by instruction (r4-hwformal).
 

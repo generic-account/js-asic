@@ -2,8 +2,7 @@
    policy", docs/barrel-rtl.md "Slots and hazards"): the one definition of
    the fewest cycles from the issue (F) of a thread's op [j] to that of a
    later op [i] of the same thread, from the two ops' facts. Read by the
-   checker and compiler at [bool] / [int] (dsl/src/barrel_model.ml
-   [separation]; compile/barrel_time.ml takes the facts from the ops) and by
+   compiler at [bool] / [int] (compile/core/core_time.ml) and by
    the RTL proof at Hardcaml signals (hw/src/barrel_isa_props.ml, task
    ISSUE of make formal-isa: the barrel issues every op of a thread at the
    first slot of the thread at or after the rule's bound).
@@ -52,8 +51,7 @@ module Int = Make (struct
 end)
 
 (* The issue cycles of one thread's ops at [bool] / [int] (the compilers'
-   schedule checks: compile/core/core_time.ml, compile/barrel_time.ml via
-   dsl/src/barrel_model.ml): each op at its thread's first slot (every [g]
+   schedule check, compile/core/core_time.ml): each op at its thread's first slot (every [g]
    cycles from [base]) at or after the previous op's + 1 and every older
    op's + [separation]. A thread with k slot entries is counted at its
    evenly spaced part, m = the largest power of two <= k, one slot every

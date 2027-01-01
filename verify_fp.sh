@@ -1,7 +1,7 @@
 #!/bin/bash
 # verify.sh [WORKTREE] -- round-2 per-item gate: dune build, hw tests,
-# xcheck, compile tests, dsl tests, make formal, make prove (TV +
-# spec layer, docs/verification.md). One line per step.
+# compile tests, dsl tests, make formal, make prove (the spec layer,
+# docs/verification.md). One line per step.
 # SKIP="formal hw" etc. to skip steps. Logs in $WT/_build/verify/.
 WT=${1:-$PWD}; cd "$WT" || exit 2
 export PATH=$HOME/.opam/js-asic/bin:$PATH:$HOME/.local/opt/oss-cad-suite/bin
@@ -12,7 +12,6 @@ run() { local name=$1; shift; if skip $name; then echo "$name SKIP"; return; fi
   echo "$name rc=$rc $(( $(date +%s)-t0 ))s $( [ $rc = 0 ] || tail -3 "$L/$name.log" | tr '\n' ' ' | cut -c1-300)"; }
 run build dune build
 run hw dune build @hw/test/runtest --force
-run xcheck dune build @xcheck/runtest --force
 run compile dune build @compile/test/runtest --force
 run dsl dune build @dsl/runtest --force
 formal() { mkdir -p _build/verify/src && _build/default/hw/bin/gen.exe _build/verify/src formal && make formal; }
@@ -20,4 +19,3 @@ run formal formal
 run prove make prove
 skip prove || grep -E "^--- |^(REFUTED|STUB|UNKNOWN) " "$L/prove.log" | cut -c1-160
 skip formal || echo "formal: $(grep -c 'DONE (PASS' "$L/formal.log") PASS, $(grep -c 'DONE (FAIL\|DONE (ERROR' "$L/formal.log") FAIL"
-skip xcheck || grep -h 'instances' "$L/xcheck.log" | tail -1 | sed "s/^/xcheck: /"
