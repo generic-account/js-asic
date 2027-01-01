@@ -4,4 +4,4 @@
 ; (core_barrel.ml: Barrel.inst with a Barrel_lower.result-shaped lowering).
 (library
  (name jscore_compile)
- (libraries jscore js_asic protodsl jscompile chip_pkg linecoder))
+ (libraries jscore js_asic jscompile chip_pkg linecoder))

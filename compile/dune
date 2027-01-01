@@ -1,5 +1,8 @@
-; The compiler: a built protocol program's IR (dsl/src/ir.ml) into barrel
-; engine programs (ISA A, hw/src/bisa.ml), their layout and host image.
+; The barrel back end's shared parts: the image builder (barrel_image.ml:
+; a board's compiled instances into the chip's host image, Bhost), the
+; lowered code's record and layout (barrel_lower, barrel_layout), ISA A
+; layout (barrel_code) and its executor (barrel_check, barrel_trace).
+; The core compiler (compile/core) fills them.
 (library
  (name jscompile)
- (libraries chip_pkg protodsl js_asic))
+ (libraries chip_pkg js_asic jstrace))

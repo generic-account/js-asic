@@ -1,6 +1,6 @@
 (* What the image builder (barrel_image.ml) needs from one instance's
-   lowering besides its code: Barrel_lower.result.layout, filled in at the
-   end of Barrel_lower.lower. *)
+   lowering besides its code: Barrel_lower.result.layout, filled in by
+   the core compiler (core_lower.ml). *)
 
 type home = Reg of int | Page of int
 
@@ -51,10 +51,10 @@ type t = {
   boot : (int * int * (int * int) list) list; (* per port: its first mode's idle bits (idle_lvl, idle_drv, od) and its clock-out ext register (number, value) *)
   lx : lx; (* lx-data *)
   cond_init : Js_asic.Bisa.op list; (* r3-de: ops at the head of each pre-run: run-time tick selects (local cond ports, page offsets; Barrel_lower.cond_init_ops) *)
-  pneeds : (int * int * int list) list; (* per pin the code configures: the OR of its modes (Barrel_lower.Pm bits), the extended registers it sets: what its port needs (Barrel_image's pin allocation, pin mux packages) *)
+  pneeds : (int * int * int list) list; (* per pin the code configures: the OR of its modes (Tport mode bits), the extended registers it sets: what its port needs (Barrel_image's pin allocation, pin mux packages) *)
 }
 
-(* LDX table words: [table_base + off] (Barrel_lower.mux) *)
+(* LDX table words: [table_base + off]  *)
 let table_base = 0x200
 
 let empty = { homes = []; chans = []; depths = []; ports = []; tables = []; nets = []; follow = None; conds = []; flags = 0; co = []; boot = []; cond_init = []; pneeds = []; lx = lx_empty }

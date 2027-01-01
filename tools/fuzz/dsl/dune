@@ -1,4 +1,0 @@
-; The DSL-level differential fuzzer (fuzz_dsl.ml, lib/): make fuzz-dsl SEED=1 N=200.
-(executable
- (name fuzz_dsl)
- (libraries fuzz_dsl_lib e2e protodsl unix))

@@ -42,9 +42,9 @@
    each named), CRC entries, a pin on the
    host SPI, a word that does not encode). [gaps] (in the image): what the
    chip v1 cannot take yet (Bhost section 3). *)
-open Protodsl
 module B = Js_asic.Bisa
 module H = Js_asic.Bhost
+module Trace = Jstrace.Trace
 module L = Barrel_lower
 module Lay = Barrel_layout
 (* the issue model: hw/pkg/issue_rule.ml (a thread's issue cycles) with
@@ -59,10 +59,7 @@ module R = struct
   let t_max = Chip_pkg.Pkg.timer_max
 end
 
-(* [asks]: with target capabilities the chip lacks turned on
-   (Barrel_caps: jsc -caps; none by default), the hardware each one
-   this image uses needs; empty for the chip as built *)
-type built = { image : H.image; problems : string list; words : int; data_words : int; slots_used : int; asks : string list }
+type built = { image : H.image; problems : string list; words : int; data_words : int; slots_used : int }
 
 let prog_words = 1 lsl Js_asic.Barrel.prog_abits
 let data_words = Js_asic.Bchip.data_words
@@ -73,33 +70,17 @@ let max_slots = Chip_pkg.Pkg.slot_entries pkg
 let max_chans = Js_asic.Bchan.channels
 let max_polys = 4
 
-(* every reg the process names: (kind, name, id, width) *)
-let regs_of (p : Ir.process) =
-  let tbl = Hashtbl.create 16 in
-  Target.process_nodes p (fun n ->
-      List.iter
-        (Target.iter_expr (fun (x : Ir.expr) ->
-             match x.e with Reg (k, name, id) -> if not (Hashtbl.mem tbl id) then Hashtbl.replace tbl id (k, name, x.width) | _ -> ()))
-        (Target.node_exprs n));
-  Hashtbl.fold (fun id (k, n, w) acc -> (k, n, id, w) :: acc) tbl [] |> List.sort compare
+(* An image member's host interface and pins (a core board instance's,
+   compile/core/core_barrel.ml): its host regs (kind, name, id, width),
+   its channels by id, its chip pins (index: ui k = k, uo k = 8 + k,
+   uio k = 16 + k) *)
+type reg_kind = Param | Result | Var | Shared
+type channel = { chan_name : string; chan_id : int; chan_width : int; chan_depth : int (* words *); to_host : bool }
+type member = { m_regs : (reg_kind * string * int * int) list; m_chans : (int, channel) Hashtbl.t; m_pins : int list }
 
-let chans_of (p : Ir.process) =
-  let tbl = Hashtbl.create 8 in
-  Target.process_nodes p (fun n ->
-      match n with
-      | Pop (c, _) | Push (c, _) | Stream { ch = c; _ } -> Hashtbl.replace tbl c.chan_id c
-      | _ -> ());
-  Target.process_nodes p (fun n -> List.iter (Target.iter_expr (fun (x : Ir.expr) -> match x.e with Has_data (c, _) | Has_room (c, _) -> Hashtbl.replace tbl c.chan_id c | _ -> ())) (Target.node_exprs n));
-  tbl
-
-(* An image member's host interface and pins (W10a: an old instance's, or
-   a core board instance's, compile/core/core_barrel.ml): its regs (kind,
-   name, id, width), its channels by id, its chip pins (index: ui k = k,
-   uo k = 8 + k, uio k = 16 + k) *)
-type member = { m_regs : (Ir.reg * string * int * int) list; m_chans : (int, Ir.channel) Hashtbl.t; m_pins : int list }
-
-let member_of_ir (ii : Ir.instance) =
-  { m_regs = regs_of ii.process; m_chans = chans_of ii.process; m_pins = List.map (fun (_, ph) -> match ph with Ir.Ui i -> i | Uo i -> 8 + i | Uio i -> 16 + i) ii.pins }
+(* a pin copy (the chip has no copy path: a copy is an image gap) *)
+type phys = Ui of int | Uo of int | Uio of int
+type copy = { pin : phys; from : phys; inverted : bool }
 
 (* the chip slot table: thread t gets [k] entries. The timing models
    (Barrel_model.slot_gap) count a thread at its evenly spaced part, m =
@@ -198,11 +179,11 @@ let needs_of (m, x) =
   List.filter_map (fun (bit, n) -> if m land (1 lsl bit) <> 0 then Some n else None)
     [ (T.m_od, "od"); (T.m_ifol, "ifol"); (T.m_ck, "ck"); (T.m_es, "es"); (T.m_rsy, "rsy"); (T.m_hs, "hs"); (T.m_lanes, "lanes"); (T.m_altr, "alt") ]
   @ List.filter_map (fun (k, n) -> if List.mem k x then Some n else None)
-      [ (T.x_rnet, "rnet"); (T.x_ck, "co"); (T.x_tick, "tick"); (T.x_coder, "coder"); (T.x_a2, "alt"); (T.x_b2, "alt"); (need_shadow, "shadow"); (L.Pm.need_manch, "manch") ]
+      [ (T.x_rnet, "rnet"); (T.x_ck, "co"); (T.x_tick, "tick"); (T.x_coder, "coder"); (T.x_a2, "alt"); (T.x_b2, "alt"); (need_shadow, "shadow") ]
   |> List.sort_uniq compare
 
 let has (f : Js_asic.Tport.features) = function
-  | "od" -> f.od | "manch" -> false | "ck" -> f.ck | "es" -> f.es | "rsy" -> f.rsy | "hs" -> f.hs | "lanes" -> f.lanes
+  | "od" -> f.od | "ck" -> f.ck | "es" -> f.es | "rsy" -> f.rsy | "hs" -> f.hs | "lanes" -> f.lanes
   | "rnet" -> f.rnet | "co" -> f.co | "tick" -> f.tick > 0 | "coder" -> f.coder | "alt" -> f.alt | "shadow" -> f.shadow | "ifol" -> f.ifol && f.mon | _ -> true
 
 (* [uses]: pin -> the features its configuration uses. A matching of
@@ -549,14 +530,13 @@ let free_cycle prog table threads =
       (Printf.sprintf "no free data SRAM cycle in 8 shown (%s)"
          (String.concat ", " (List.map (fun (t, r, k) -> Printf.sprintf "thread %d: memory-op run %d, %d entries" t r k) runs)))
 
-let rec build ?(caps = Barrel_caps.none) ?(asks = []) ?(bank = []) ?(limit = max_slots) ?why ~board (members : (member * Barrel.inst) list) ~(copies : Ir.copy list) =
-  let asks0 = asks in
+let rec build ?(bank = []) ?(limit = max_slots) ?why ~board (members : (member * Barrel.inst) list) ~(copies : copy list) =
   let max_slots = limit in
-  let problems = ref [] and gaps = ref [] and asks = ref asks in
+  let problems = ref [] and gaps = ref [] in
   let problem fmt = Printf.ksprintf (fun s -> if not (List.mem s !problems) then problems := !problems @ [ s ]) fmt in
   let gap fmt = Printf.ksprintf (fun s -> if not (List.mem s !gaps) then gaps := !gaps @ [ s ]) fmt in
   if List.length members > max_threads then problem "threads %d > %d" (List.length members) max_threads;
-  if copies <> [] && not caps.Barrel_caps.copy then gap "copies: %d pin copies (bchip has no copy path)" (List.length copies);
+  if copies <> [] then gap "copies: %d pin copies (bchip has no copy path)" (List.length copies);
   Option.iter (fun w -> gap "yield: one slot entry kept empty (%s)" w) why;
   let polys = ref [] in
   let poly_of wp =
@@ -593,7 +573,7 @@ let rec build ?(caps = Barrel_caps.none) ?(asks = []) ?(bank = []) ?(limit = max
      clock pin's data ports, collected over the threads, allocated after *)
   let ckuse = ref [] (* (clock pin, its data ports, instance) *) in
   let boot = ref [] (* (port, mode idle bits, co ext) *) in
-  let chans = ref [] (* chip ch, Ir.channel *) in
+  let chans = ref [] (* chip ch, channel *) in
   let ch_names = ref [] (* per chip channel, in order: instance.channel *) in
   let code = ref [] (* reversed blocks *) and pc = ref 0 in
   let shared = Hashtbl.create 8 (* Barrel.code_key -> (entries, chip chans) *) in
@@ -662,9 +642,9 @@ let rec build ?(caps = Barrel_caps.none) ?(asks = []) ?(bank = []) ?(limit = max
                       (fun id ->
                         let c = !next_ch in
                         incr next_ch;
-                        (match Hashtbl.find_opt pchans id with Some (ch : Ir.channel) -> chans := !chans @ [ (c, (match List.assoc_opt id lay.depths with Some d -> let k = H.words_of_width ch.chan_width in { ch with chan_depth = (d + k - 1) / k } | None -> ch), tid) ] | None -> ());
+                        (match Hashtbl.find_opt pchans id with Some (ch : channel) -> chans := !chans @ [ (c, (match List.assoc_opt id lay.depths with Some d -> let k = H.words_of_width ch.chan_width in { ch with chan_depth = (d + k - 1) / k } | None -> ch), tid) ] | None -> ());
                         ch_names :=
-                          !ch_names @ [ Printf.sprintf "%s.%s" bi.name (match Hashtbl.find_opt pchans id with Some ch -> ch.Ir.chan_name | None -> "ch" ^ string_of_int id) ];
+                          !ch_names @ [ Printf.sprintf "%s.%s" bi.name (match Hashtbl.find_opt pchans id with Some ch -> ch.chan_name | None -> "ch" ^ string_of_int id) ];
                         c)
                       lay.chans
                   in
@@ -677,7 +657,7 @@ let rec build ?(caps = Barrel_caps.none) ?(asks = []) ?(bank = []) ?(limit = max
                   let src s = match chan_src s with Some (c, b) -> b + ch c | None -> s in
                   (* the code's condition entries and soft flags -> the image's *)
                   (* lx-data: a shared var's flag is the program's, one for all its threads *)
-                  let shared_ids = List.filter_map (fun (k, _, id, _) -> if k = Ir.Shared then Some id else None) ii.m_regs in
+                  let shared_ids = List.filter_map (fun (k, _, id, _) -> if k = Shared then Some id else None) ii.m_regs in
                   let fmap =
                     Array.init lay.flags (fun j ->
                         match List.nth_opt lay.lx.flag_ids j with
@@ -747,7 +727,7 @@ let rec build ?(caps = Barrel_caps.none) ?(asks = []) ?(bank = []) ?(limit = max
                     List.init (H.words_of_width w) (fun j ->
                         match List.assoc_opt (id, j) homes with Some (Lay.Page o) -> o | Some (Reg _) -> -2 | None -> -1)
                   in
-                  { H.r_name = name; r_kind = (match k with Ir.Param -> H.Param | Result -> Result | Var -> Var | Shared -> Var (* lx-data: shared vars *)); r_width = w; r_offs = offs })
+                  { H.r_name = name; r_kind = (match k with Param -> H.Param | Result -> Result | Var -> Var | Shared -> Var (* lx-data: shared vars *)); r_width = w; r_offs = offs })
                 ii.m_regs
             in
             (* the thread's line k -> its chip ports (one port per pin) *)
@@ -942,8 +922,8 @@ let rec build ?(caps = Barrel_caps.none) ?(asks = []) ?(bank = []) ?(limit = max
   let ne = List.length !cents in
   let lows = List.filter (fun i -> let _, l, _ = List.nth !cents i in l) (List.init ne Fun.id) in
   let rest = List.filter (fun i -> not (List.mem i lows)) (List.init ne Fun.id) in
-  if ne > Cond_net.entries then problem "condition entries %d > %d" ne Cond_net.entries;
-  if List.length lows > Cond_net.low_entries then problem "condition entries with a counter or a net %d > %d" (List.length lows) Cond_net.low_entries;
+  if ne > Js_asic.Cond.chip.entries then problem "condition entries %d > %d" ne Js_asic.Cond.chip.entries;
+  if List.length lows > Js_asic.Cond.chip.cnt_entries then problem "condition entries with a counter or a net %d > %d" (List.length lows) Js_asic.Cond.chip.cnt_entries;
   if !cflags > 8 then problem "soft flags %d > 8" !cflags;
   let cond_num = Array.make ne 0 in
   (* the follow entry (a low one) at 3: the other lows, at most 3 (the
@@ -958,7 +938,7 @@ let rec build ?(caps = Barrel_caps.none) ?(asks = []) ?(bank = []) ?(limit = max
         if not Js_asic.Cond_spec.cascade then problem "condition entry %d: a cascade pair, package %s has no cascade" cond_num.(i) pkg.name
         else
           match List.find_opt (fun j -> cond_num.(j) = cond_num.(i) - 1 && List.mem j lows) (List.init ne Fun.id) with
-          | Some j when (let (_, _, _, (h, _), _, tj), _, _ = List.nth !cents j in h && tj <> 3) && cond_num.(i) < Cond_net.low_entries -> ()
+          | Some j when (let (_, _, _, (h, _), _, tj), _, _ = List.nth !cents j in h && tj <> 3) && cond_num.(i) < Js_asic.Cond.chip.cnt_entries -> ()
           | _ -> problem "condition entry %d: a cascade's high entry not right after its low" cond_num.(i))
     !cents;
   let conds_img =
@@ -1068,16 +1048,11 @@ let rec build ?(caps = Barrel_caps.none) ?(asks = []) ?(bank = []) ?(limit = max
   let shared_off tid j = shared_at + j - page_of tid in
   (* /lx-data *)
   let pow2 n = let rec go k = if k >= n then k else go (2 * k) in go 1 in
-  let byte_rings = ref [] in
   let rings =
     List.map
-      (fun (c, (ch : Ir.channel), tid) ->
+      (fun (c, (ch : channel), tid) ->
         let pk = false (* no op moves a byte pair (Bisa 9) *) in
-        (* the bytes capability: every byte FIFO two a ring word, whatever its code moves *)
-        let bytes = caps.Barrel_caps.bytes && (not pk) && ch.chan_width <= 8 && ch.chan_depth > 1 in
-        if bytes then byte_rings := (ch.chan_name, ch.chan_depth) :: !byte_rings;
-        let size = if pk || bytes then (ch.chan_depth + 1) / 2 else ch.chan_depth * H.words_of_width ch.chan_width in
-        (c, ch, tid, pk, pow2 (max 1 size)))
+        (c, ch, tid, pk, pow2 (max 1 (ch.chan_depth * H.words_of_width ch.chan_width))))
       !chans
   in
   (* rings are 2^k words at a multiple of their size (bchan.ml): placed
@@ -1092,12 +1067,6 @@ let rec build ?(caps = Barrel_caps.none) ?(asks = []) ?(bank = []) ?(limit = max
       (List.stable_sort (fun (_, _, _, _, a) (_, _, _, _, b) -> compare b a) rings);
     List.map (fun (c, ch, tid, pk, size) -> (c, ch, tid, pk, { H.ch = c; base = Hashtbl.find placed c land 1023; size })) rings
   in
-  (if !byte_rings <> [] then
-     let saved = List.fold_left (fun a (_, d) -> a + d - ((d + 1) / 2)) 0 !byte_rings in
-     asks :=
-       !asks
-       @ [ Printf.sprintf "byte rings: %d FIFOs (data SRAM %d words, %d without; the largest %s)" (List.length !byte_rings) !next (!next + saved)
-             (let n, d = List.fold_left (fun (n, d) (n', d') -> if d' > d then (n', d') else (n, d)) ("", 0) !byte_rings in Printf.sprintf "%s, %d bytes in %d words" n d ((d + 1) / 2)) ]);
   if !next > data_words then problem "data SRAM %d words > %d (pages %d, tables %d, rings %d)" !next data_words tables_at !table_words (!next - tables_at - !table_words);
   (* the LDX offsets, now that the table region is placed *)
   List.iter (fun (k, off) -> match prog.(k) with Ldx x -> prog.(k) <- Ldx { x with off = tables_at + off } | _ -> ()) !table_fix;
@@ -1298,7 +1267,7 @@ let rec build ?(caps = Barrel_caps.none) ?(asks = []) ?(bank = []) ?(limit = max
         let _, page, _ = List.find (fun (t, _, _) -> t = tid) pages in
         let fifos =
           List.filter_map
-            (fun (c, (ch : Ir.channel), t, pk, _) ->
+            (fun (c, (ch : channel), t, pk, _) ->
               if t = tid then Some { H.f_name = ch.chan_name; f_ch = c; f_width = ch.chan_width; f_depth = ch.chan_depth; f_to_host = ch.to_host; f_packed = pk } else None)
             rings
         in
@@ -1346,7 +1315,7 @@ let rec build ?(caps = Barrel_caps.none) ?(asks = []) ?(bank = []) ?(limit = max
            threads)
     else Ok ()
   with
-  | Error w -> build ~caps ~asks:asks0 ~bank ~limit:7 ~why:w ~board members ~copies
+  | Error w -> build ~bank ~limit:7 ~why:w ~board members ~copies
   | Ok () ->
   let image =
     {
@@ -1369,49 +1338,4 @@ let rec build ?(caps = Barrel_caps.none) ?(asks = []) ?(bank = []) ?(limit = max
       gaps = !gaps;
     }
   in
-  { image; problems = !problems; words = Array.length words; data_words = !next; slots_used = used; asks = !asks }
-
-(* a whole board: its program compiled (Barrel.compile_program) *)
-let of_program ?(caps = Barrel_caps.none) ?bank ~board (p : Ir.program) (insts : Barrel.inst list) =
-  build ~caps ~asks:(Barrel_caps.asks caps p) ?bank ~board (List.combine (List.map member_of_ir p.instances) insts) ~copies:p.copies
-
-
-(* ---------------- jsc -emit ---------------- *)
-
-let file_name s = String.map (fun c -> match c with 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '_' | '-' -> c | _ -> '_') s
-
-(* [compiled]: (board, IR, its instances). Each board's image, then each of
-   Barrel.combos', as DIR/<name>.img; the fit table on stdout and in
-   DIR/fit.txt: "fit <name> <ok|NO> words <n> data <n> threads <n> slots
-   <n> | problems | gaps" *)
-let emit_all ?(caps = Barrel_caps.none) ~dir (compiled : (string * Ir.program * Barrel.inst list) list) =
-  (try Sys.mkdir dir 0o755 with Sys_error _ -> ());
-  let pairs = List.concat_map (fun (b, (p : Ir.program), l) -> List.map (fun (ii, bi) -> (b, ii, bi)) (List.combine p.instances l)) compiled in
-  let boards = List.map (fun (b, (p : Ir.program), l) -> (b, build ~caps ~asks:(Barrel_caps.asks caps p) ~board:b (List.combine (List.map member_of_ir p.instances) l) ~copies:p.copies)) compiled in
-  let combos =
-    List.map
-      (fun (name, parts) ->
-        let members =
-          List.concat_map
-            (fun (b, only) -> List.filter_map (fun (b', ii, (bi : Barrel.inst)) -> if b' = b && (only = [] || List.mem bi.name only) then Some (member_of_ir ii, bi) else None) pairs)
-            parts
-        in
-        let copies = List.concat_map (fun (b, _) -> match List.find_opt (fun (b', _, _) -> b' = b) compiled with Some (_, p, _) -> p.copies | None -> []) parts in
-        ("combo " ^ name, build ~caps ~board:name members ~copies:(List.sort_uniq compare copies)))
-      Barrel.combos
-  in
-  let fit = Buffer.create 4096 in
-  Printf.bprintf fit "--- images (hw/src/bhost.ml v%d): words <= %d, data SRAM <= %d, threads <= %d, slot entries <= %d%s\n" Js_asic.Bhost.version prog_words data_words max_threads max_slots
-    (if Chip_pkg.Pkg.is_default then "" else ", package " ^ Chip_pkg.Pkg.describe pkg);
-  List.iter
-    (fun (name, b) ->
-      let f = file_name name in
-      Out_channel.with_open_text (Filename.concat dir (f ^ ".img")) (fun oc -> output_string oc (Js_asic.Bhost.to_string b.image));
-      Printf.bprintf fit "fit %s %s words %d data %d threads %d slots %d | %s | %s\n" f (if b.problems = [] then "ok" else "NO") b.words b.data_words
-        (List.length b.image.threads) b.slots_used (String.concat "; " b.problems) (String.concat "; " b.image.gaps);
-      (* with a capability on (Barrel_caps): what this image asks of the hardware *)
-      List.iter (fun a -> Printf.bprintf fit "  ask %s: %s\n" f a) b.asks)
-    (boards @ combos);
-  List.iter (fun (b, (p : Ir.program), _) -> Printf.bprintf fit "program %s %s\n" b p.prog_name) compiled;
-  Out_channel.with_open_text (Filename.concat dir "fit.txt") (fun oc -> Buffer.output_buffer oc fit);
-  print_string (Buffer.contents fit)
+  { image; problems = !problems; words = Array.length words; data_words = !next; slots_used = used }

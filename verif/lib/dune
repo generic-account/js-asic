@@ -1,6 +1,7 @@
 ; The verification layers' shared core (docs/verification.md): SMT terms
-; and a solver pipe, the IR's symbolic semantics, proof reports.
+; and a solver pipe (Smt; Smt_comb: Smt terms as a Hardcaml Comb), proof
+; reports.
 (library
  (name jsverif)
  (flags (:standard -warn-error -a))
- (libraries protodsl js_asic jscompile unix))
+ (libraries hardcaml unix))

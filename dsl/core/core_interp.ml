@@ -1,7 +1,6 @@
 (* The core interpreter: the chip, cycle by cycle, running core
-   processes (core.ml) placed by an old-DSL board (Ir.program: placement,
+   processes (core.ml) placed by a core board (Board.t: placement,
    instance names, host names). The reference (golden model) of the core.
-   Its interface is dsl/interp/interp.mli's (the concrete part).
 
    Two parts:
    - [Make (D)]: a thread, the core's statement rules (core.ml
@@ -16,7 +15,7 @@
      concrete domain is the chip below; the validator (verif/cert, W6)
      runs the same rules over Smt_comb with its own hooks (the
      r4-cert2 Interp.Make pattern, dsl/interp/interp.ml).
-   - the chip ([Concrete], then interp.mli's functions): ports, entries,
+   - the chip ([Concrete], then the host's functions): ports, entries,
      channels, the host, the wiring, built only from the shared pieces:
      - ports: Port_spec.Make (Bits) (hw/src/port_spec.ml: the port's
        contract, the one definition the proofs and the RTL check use), one
@@ -71,8 +70,7 @@
      win over the deadline in the same cycle;
    - On: before each statement (and each retry of a blocked one), the
      first armed event that holds disarms and jumps;
-   - blocks fall through to the next block when their statements end;
-   - [?jitter] is accepted and ignored: the core has no costs.
+   - blocks fall through to the next block when their statements end.
 
    Speed (r5-w8c), the same definitions: values are Ibits (ibits.ml:
    Comb.S over native ints, Bits' operators; the interface stays Bits);
@@ -81,11 +79,9 @@
    computed again, and a port's outputs and the pins are computed once
    per state. CORE_MEMO_CHECK=1 computes every skipped step and fails on
    a difference. *)
-open Protodsl
-module R = Protointerp.Interp
 module B = Hardcaml.Bits
 (* the values inside: Hardcaml.Comb.S over native ints (ibits.ml), the
-   same operators as Bits; the interface (interp.mli's) stays Bits *)
+   same operators as Bits; the interface stays Bits *)
 module I = Ibits
 module Port_spec = Js_asic.Port_spec
 module PS = Port_spec.Make (I)
@@ -93,8 +89,8 @@ module CS = Js_asic.Cond_spec.Make (I)
 module Sem = Js_asic.Bisa_sem.Make (I)
 module Tport = Js_asic.Tport
 
-type out = R.out = { value : bool; enable : bool }
-type status = R.status = Idle | Busy | Done | Failed of int | Stopped
+type out = { value : bool; enable : bool }
+type status = Idle | Busy | Done | Failed of int | Stopped
 
 exception Unsupported of string
 exception Timing_violation of string
@@ -303,10 +299,12 @@ end
 (* ==== the chip (the concrete domain) ==== *)
 
 let pins = 24
-let index = R.index
-let resolve = R.resolve
-let default_jitter : (int * int) option ref = ref None
-let jitter_of_string = R.jitter_of_string
+(* a wired pin's level: low if any driver drives low, else high if any
+   drives, else the pull-up ([pull]) *)
+let resolve ?(pull = true) l =
+  if List.exists (fun o -> o.enable && not o.value) l then false
+  else if List.exists (fun o -> o.enable) l then true
+  else pull
 
 (* [lo]: a cascade pair's low entry (Cond_spec.pair: a Held past one
    entry's reach); [cfg] / [cs] are then its high entry, the cond's *)
@@ -697,36 +695,10 @@ type t = {
 
 let reg_get inst (r : Core.reg) = I.to_int (T.reg inst.th r)
 
-(* ---- placement (the one definition: Core_interp, Core_barrel) ----
-   A core pin's chip pin is the old instance's pin of its name. A core pin
-   [p ^ "_from"] the instance does not place is the source of the
-   program's copy (not inverted) onto p's chip pin: the old chip copy, as
-   the core process's own (its idle follows that pin: Core.coder
-   [follow], C1). [placement] gives the old pin (None for a copy's
-   source) and the chip pin. *)
+(* a pin named [p ^ copy_from] is the source a process's line follows
+   onto p (Core.coder [follow]: the chip's copy as the process's own; a
+   pin of its board like any other) *)
 let copy_from = "_from"
-
-let placement ~(copies : Ir.copy list) (ii : Ir.instance) name =
-  let at n = List.find_opt (fun ((q : Ir.pin), _) -> q.pin_name = n) ii.pins in
-  match at name with
-  | Some (q, ph) -> Some (Some q, ph)
-  | None -> (
-      let n = String.length name and k = String.length copy_from in
-      if n <= k || String.sub name (n - k) k <> copy_from then None
-      else
-        match at (String.sub name 0 (n - k)) with
-        | Some (_, ph) -> List.find_map (fun (c : Ir.copy) -> if c.pin = ph && not c.inverted then Some (None, c.from) else None) copies
-        | None -> None)
-
-(* the copies a core version runs: those whose target some instance's
-   core process reads the source of as [p ^ "_from"] *)
-let copy_run ~(lookup : Ir.instance -> Core.process option) (prog : Ir.program) (c : Ir.copy) =
-  List.exists
-    (fun (ii : Ir.instance) ->
-      match lookup ii with
-      | None -> false
-      | Some pr -> List.exists (fun ((p : Core.pin), _) -> match placement ~copies:[ c ] ii p.p_name with Some (None, _) -> true | _ -> false) pr.pins)
-    prog.instances
 
 (* ---- create ---- *)
 
@@ -796,23 +768,6 @@ let create_placed (insts : (string * Core.process * (string -> int option) * (st
    (docs/arch.md section 7 c) *)
 let create_board ?(take_lag = fun (_ : string) -> None) (b : Board.t) =
   create_placed (List.map (fun (i : Board.inst) -> (i.name, i.pr, (fun n -> List.assoc_opt n i.at), (fun _ -> 1), take_lag i.name)) b.insts)
-
-(* an old DSL program whose instances [lookup] gives core versions of (the
-   core bench, until W10c): the old placement, the old channels' element *)
-let create ?jitter ?(take_lag = fun (_ : Ir.instance) -> None) ~(lookup : Ir.instance -> Core.process option) (prog : Ir.program) =
-  ignore jitter;
-  create_placed
-    (List.map
-       (fun (ii : Ir.instance) ->
-         let pr = match lookup ii with Some p -> p | None -> unsupported "process %s has no core version" ii.process.p_name in
-         List.iter (fun ((ip : Ir.pin), _) -> match ip.kind with Lanes _ -> unsupported "%s: lanes pin %s (core lanes are pins of their own)" ii.i_name ip.pin_name | _ -> ()) ii.pins;
-         (* the old placement, a copy's source too (placement) *)
-         let at n = Option.map (fun (_, ph) -> index ph) (placement ~copies:prog.copies ii n) in
-         (* the host's element width of a channel: the old process's (Core.Host) *)
-         let widths = Jscompile.Barrel_image.chans_of ii.process in
-         let elt_words n = Hashtbl.fold (fun _ (c : Ir.channel) acc -> if c.chan_name = n then Core.Host.words c.chan_width else acc) widths 1 in
-         (ii.i_name, pr, at, elt_words, take_lag ii))
-       prog.instances)
 
 let cycle t = t.io.cycle
 
@@ -905,7 +860,7 @@ let compute_outputs t =
           | None -> ())
         inst.cx.ports)
     t.insts;
-  (* a uo pin is always driven (interp.mli) *)
+  (* a uo pin is always driven (the chip's uo pads have no enable) *)
   Array.mapi (fun i (x : out) -> if i >= 8 && i < 16 then { x with enable = true } else x) o
 
 let outputs t =
@@ -1129,11 +1084,5 @@ let level t name cname = let c = chan_of t name cname in Queue.length c.q / c.el
 let room t name cname = let c = chan_of t name cname in c.ch.depth - Queue.length c.q
 let fifo_flags t name cname = let c = chan_of t name cname in (c.overflow, c.underrun)
 let clear_fifo_flags t name cname = let c = chan_of t name cname in c.overflow <- false; c.underrun <- false
-let conflict t x = t.io.conflicts.(index x)
-let clear_conflict t x = t.io.conflicts.(index x) <- false
-
-(* every process of the program has a core version *)
-(* a program's Ir copies: each one a core process runs (copy_run), else
-   the program has no core version (the old reference runs it) *)
-let covers ~(lookup : Ir.instance -> Core.process option) (prog : Ir.program) =
-  List.for_all (copy_run ~lookup prog) prog.copies && List.for_all (fun (i : Ir.instance) -> lookup i <> None) prog.instances
+let conflict t k = t.io.conflicts.(k)
+let clear_conflict t k = t.io.conflicts.(k) <- false

@@ -112,39 +112,3 @@ let boards_all = List.map solo all @ multi
 
 let packed key = match find key with Some e -> e.packed | None -> []
 let min_period key = match find key with Some e -> e.min_period | None -> []
-
-(* ---- transition (W10a): the old DSL's process names, until e2e's
-   recorded scenarios and the core bench (dsl/core/test/bench) no longer
-   need them; W10c deletes this with the old DSL ---- *)
-let legacy_names =
-  [ ("transmitter", [ "uart.transmitter"; "dmx512.transmitter" ]); ("receiver", [ "uart.receiver"; "dmx512.receiver" ]); ("spi_target", [ "spi.spi_target" ]);
-    ("spi_controller", [ "spi.spi_controller" ]); ("ctl20", [ "spi.ctl20" ]); ("jtag_host", [ "jtag.jtag_host" ]); ("mdio_controller", [ "mdio.mdio_controller" ]);
-    ("swd_host", [ "swd.swd_host" ]); ("mode1_target", [ "spi.mode1_target" ]); ("mode1_controller", [ "spi.mode1_controller" ]);
-    ("clocked_reader", [ "spi.clocked_reader" ]); ("clocked_holder", [ "spi.clocked_holder" ]); ("target_reader", [ "spi.target_reader" ]);
-    ("i2c_node", [ "i2c.i2c_node" ]); ("usb_device", [ "usb_ls.usb_device" ]); ("m_sender", [ "coded.m_sender" ]); ("m_receiver", [ "coded.m_receiver" ]);
-    ("manch_skipper", [ "coded.manch_skipper" ]); ("nrzi_sender", [ "coded.nrzi_sender" ]); ("nrzi_receiver", [ "coded.nrzi_receiver" ]);
-    ("stuff_sender", [ "coded.stuff_sender" ]); ("stuff_receiver", [ "coded.stuff_receiver" ]); ("table_sender", [ "coded.table_sender" ]);
-    ("strip", [ "pulses.strip" ]); ("esc_driver", [ "pulses.esc_driver" ]); ("can_node", [ "can.can_node" ]); ("can_fd_node", [ "can_fd.can_fd_node" ]); ("can_fd_brs_node", [ "can_fd.can_fd_brs_node" ]); ("can_fd_tdc_node", [ "can_fd.can_fd_tdc_node" ]);
-    ("hdlc_transmitter", [ "hdlc.hdlc_transmitter" ]); ("hdlc_receiver", [ "hdlc.hdlc_receiver" ]); ("ir_tx", [ "ir.ir_tx" ]); ("ir_rx", [ "ir.ir_rx" ]);
-    ("odf_sender", [ "odf.odf_sender" ]); ("odf_receiver", [ "odf.odf_receiver" ]); ("ps2_host", [ "ps2_host.ps2_host" ]); ("ps2_host_pre", [ "ps2_host.ps2_host_pre" ]);
-    ("smb_target", [ "smbus.smb_target" ]); ("keyboard_device", [ "ps2.keyboard_device" ]); ("cec_device", [ "cec.cec_device" ]);
-    ("controller", [ "dali.controller" ]); ("monitor", [ "dali.monitor" ]); ("onewire_master", [ "onewire.onewire_master" ]); ("onewire_device", [ "onewire.onewire_device" ]);
-    ("flash_reader", [ "qspi.flash_reader" ]); ("sd_host", [ "sd.sd_host" ]); ("encoder_master", [ "biss.encoder_master" ]); ("audio_rx", [ "i2s.audio_rx" ]);
-    ("audio_tx", [ "i2s.audio_tx" ]); ("audio_clocks", [ "i2s.audio_clocks" ]); ("master", [ "modbus.master" ]); ("lin_node", [ "lin.lin_node" ]);
-    ("eth_tx", [ "eth10.eth_tx" ]); ("eth_rx", [ "eth10.eth_rx" ]); ("glitcher", [ "glitch.glitcher" ]) ]
-  @ List.concat_map (fun (proto, l) -> List.map (fun (n, make, _) -> (n, [ proto ^ "." ^ (make ()).Jscore.Core.pr_name ])) l)
-      ([ ("misc", Misc.all); ("misc_paths", Misc_paths.all); ("misc_lower", Misc_lower.all); ("misc_fuzz", Misc_fuzz.all) ] @ Heldout_boards.protocols)
-
-(* an old instance's core version: the first program of its process's
-   name whose host names match (Core_barrel.matches) *)
-let legacy_key (ii : Protodsl.Ir.instance) =
-  List.concat_map (fun (n, ks) -> if n = ii.process.p_name then ks else []) legacy_names
-  |> List.find_opt (fun k -> match find k with Some e -> Jscore_compile.Core_barrel.matches ii (e.make ()) | None -> false)
-
-let lookup (ii : Protodsl.Ir.instance) = Option.map (fun k -> let e = get k in (e.make (), e)) (legacy_key ii)
-let pairs (ii : Protodsl.Ir.instance) = match legacy_key ii with Some k -> packed k | None -> []
-
-(* processes with no old version (their bench renames an old process for
-   its placement and host names): the core is their only reference, the
-   old interpreter beside it (the core bench's Dual) is not compared *)
-let core_only = [ "can_fd_brs_node"; "can_fd_tdc_node" ]

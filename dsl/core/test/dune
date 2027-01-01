@@ -4,7 +4,7 @@
 (executables
  (names test_port_spec test_cond_spec test_core_interp test_ibits)
  (modules test_port_spec test_cond_spec test_core_interp test_ibits)
- (libraries jscore js_asic hardcaml linecoder protodsl))
+ (libraries jscore js_asic hardcaml linecoder))
 
 (rule
  (alias runtest)

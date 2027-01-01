@@ -1,8 +1,8 @@
-(* The fixed interfaces' own checks: the trace comparator (dsl/src/
+(* The fixed interfaces' own checks: the trace comparator (dsl/trace/
    trace.ml) on hand-made traces, and the image text form (hw/src/
    bhost.ml) read back to itself for every image in the directories given.
    test_trace.exe [IMAGE_DIR ...]; exits 1 on a failure. *)
-open Protodsl
+module Trace = Jstrace.Trace
 module T = Trace
 
 let fails = ref 0

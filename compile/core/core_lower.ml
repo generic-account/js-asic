@@ -1611,10 +1611,10 @@ let lower ?(nregs = 6) ?(packed = fun _ -> None) ?(share = false) (pl : place) (
       pneeds = List.sort compare (List.map (fun (p, (m, x)) -> (p, m, x)) e.pneeds) }
   in
   let result =
-    { L.code; unopt = code; persist = 0; origin = []; attr = []; timed_ops = []; entries = List.rev_map (fun n -> (n, lid ("tr:" ^ n))) !entries; xfers = [];
+    { L.code; entries = List.rev_map (fun n -> (n, lid ("tr:" ^ n))) !entries;
       ports = List.length pr.pins; nets = List.length e.netl; clocks = List.length e.co; watches = List.length lconds;
       lows = List.length (List.filter (fun (c : Lay.cond) -> c.low) lconds); sflags = Hashtbl.length e.flags; ons = max_on; page = !page; tables = !twords;
-      polys = e.polys; promoted = !promoted; issues = []; layout }
+      polys = e.polys; promoted = !promoted; layout }
   in
   let homes_s = List.map (fun r -> (r.r_name, match Hashtbl.find e.home r.r_id with `R k -> Printf.sprintf "r%d" k | `M o -> Printf.sprintf "[%d]" o)) pr.regs in
   let blocks = List.concat_map (fun t -> ("tr:" ^ t.tr_name) :: List.map (fun b -> b.name) t.blocks) pr.transactions in

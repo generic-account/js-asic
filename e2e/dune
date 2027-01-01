@@ -1,8 +1,8 @@
 ; The barrel e2e: the barrel chip's RTL (hw/src/bchip.ml) in Cyclesim,
 ; loaded over its SPI host protocol (hw/src/bhost.ml) with each board's
-; image (compile/barrel_image.ml), against the reference interpreter;
-; traces compared (dsl/src/trace.ml). [E2e.Interp] has the interpreter's
-; signature. docs/flow.md.
+; image (compile/barrel_image.ml), against the core reference
+; interpreter (dsl/core/core_interp.ml); traces compared
+; (dsl/trace/trace.ml). docs/flow.md.
 (library
  (name e2e)
- (libraries jstrace protodsl protointerp jscompile js_asic hardcaml jscore jscore_compile jscore_boards e2e_rules e2e_peers))
+ (libraries jstrace jscompile js_asic hardcaml jscore jscore_compile jscore_boards e2e_rules e2e_peers))

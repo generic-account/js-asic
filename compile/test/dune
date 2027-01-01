@@ -1,69 +1,10 @@
-; test_barrel: the barrel ISA A back end over every board of
-; dsl/examples and dsl/fanout; test_bisa_sem: ISA A's data semantics
-; (hw/src/bisa_sem.ml); test_single: the chip figures dsl/ repeats.
+; test_bisa_sem: ISA A's data semantics (hw/src/bisa_sem.ml).
 
-(executables
- (names test_barrel test_bisa_sem test_single)
- (libraries chip_pkg protodsl js_asic jscompile protoboards)
- (preprocess
-  (pps ppx_proto)))
-
-; test_barrel is not in runtest since Bisa 9 (r5 ISA1): the old compiler
-; refuses the boards that need a retired op (SEL, INS, ADDC, CMPC, POP
-; nowait, a pin-low source). Built; run by hand until W10 deletes it.
+(executable
+ (name test_bisa_sem)
+ (libraries chip_pkg js_asic jscompile))
 
 (rule
  (alias runtest)
  (action
   (run ./test_bisa_sem.exe)))
-
-(rule
- (alias runtest)
- (deps %{project_root}/docs/flow.md)
- (action
-  (run ./test_single.exe)))
-
-(rule
- (alias runtest)
- (deps %{project_root}/docs/flow.md)
- (action
-  (setenv
-   CHIP_PKG
-   A
-   (run ./test_single.exe))))
-
-(rule
- (alias runtest)
- (deps %{project_root}/docs/flow.md)
- (action
-  (setenv
-   CHIP_PKG
-   A8
-   (run ./test_single.exe))))
-
-(rule
- (alias runtest)
- (deps %{project_root}/docs/flow.md)
- (action
-  (setenv
-   CHIP_PKG
-   B
-   (run ./test_single.exe))))
-
-(rule
- (alias runtest)
- (deps %{project_root}/docs/flow.md)
- (action
-  (setenv
-   CHIP_PKG
-   B8
-   (run ./test_single.exe))))
-
-(rule
- (alias runtest)
- (deps %{project_root}/docs/flow.md)
- (action
-  (setenv
-   CHIP_PKG
-   C
-   (run ./test_single.exe))))

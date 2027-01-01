@@ -1,12 +1,12 @@
 (* The ISA interpreter's runs (barrel_check.ml) in the trace format
-   (dsl/src/trace.ml): untimed (stamped with their order), one Host event
+   (dsl/trace/trace.ml): untimed (stamped with their order), one Host event
    "isa" per effect the run logs outside the thread (OUT, PUSH, PCFG,
    PSTART, PABORT, SETT, ADDT, DRV, SFLG, WAIT, ON, OFF, a firing, FAIL,
    DONE), name = the op, value = its operands. It has no pins (it models
    no port timing), so it is compared with other ISA-level traces (the
    lowered against the emitted program, as barrel_check.compare does),
    not with the interpreter's. *)
-open Protodsl
+module Trace = Jstrace.Trace
 
 let of_log ~inst (log : string) =
   let tr = Trace.create ~timed:false () in

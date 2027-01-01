@@ -1,33 +1,12 @@
-(* A core process placed for the image builder (Barrel.inst): either a
-   core board's instance (Jscore.Board, W10a: its pins' chip pins, its own
-   regs and channels as the host interface) or, until W10c, an old
-   instance (the old process's pins and IR ids, by name). The core process
-   gives the code (core_lower.ml), the schedule check (core_time.ml) its
-   slots. *)
-open Protodsl
+(* A core board's instance (Jscore.Board, W10a: its pins' chip pins, its
+   own regs and channels as the host interface) placed for the image
+   builder (Barrel.inst). The core process gives the code (core_lower.ml),
+   the schedule check (core_time.ml) its slots. *)
 module B = Js_asic.Bisa
 module Co = Jscore.Core
+module Img = Jscompile.Barrel_image
 
-let port_of_phys = function Ir.Ui i -> B.port_of_pin ~bank:0 i | Uo i -> B.port_of_pin ~bank:1 i | Uio i -> B.port_of_pin ~bank:2 i
 let port_of_index i = if i < 8 then B.port_of_pin ~bank:0 i else if i < 16 then B.port_of_pin ~bank:1 (i - 8) else B.port_of_pin ~bank:2 (i - 16)
-
-(* a pin's chip pin: Core_interp.placement (a copy's source too) *)
-let placement ~copies ii (p : Co.pin) = Option.map snd (Jscore.Core_interp.placement ~copies ii p.p_name)
-
-let place ?(min_period = []) ?(copies = []) (ii : Ir.instance) : Core_lower.place =
-  let regs = Jscompile.Barrel_image.regs_of ii.process in
-  let chans = Jscompile.Barrel_image.chans_of ii.process in
-  {
-    port =
-      (fun (p : Co.pin) ->
-        match placement ~copies ii p with
-        | Some ph -> port_of_phys ph
-        | None -> raise (Core_lower.Unsupported (Printf.sprintf "pin %s: not placed by %s" p.p_name ii.i_name)));
-    (* a wide host name's part (Core.Host) is the old reg's *)
-    reg_id = (fun n -> List.find_map (fun (_, name, id, _) -> if name = n then Some id else None) regs);
-    chan_id = (fun n -> Hashtbl.fold (fun id (c : Ir.channel) acc -> if c.chan_name = n then Some id else acc) chans None);
-    min_period = (fun n -> List.assoc_opt n min_period);
-  }
 
 (* ---- a core board's instance (W10a) ----
    Its host interface is the process's own: its params and results (a
@@ -41,7 +20,7 @@ let host_regs (pr : Co.process) =
       let parts = List.filter (fun (q : Co.reg) -> fst (Co.Host.word q.r_name) = r.r_name && (q.r_kind = `Param || q.r_kind = `Result)) pr.regs in
       let top = List.fold_left (fun acc (q : Co.reg) -> max acc (snd (Co.Host.word q.r_name))) 0 parts in
       let w_top = List.fold_left (fun acc (q : Co.reg) -> if snd (Co.Host.word q.r_name) = top then q.r_width else acc) 16 parts in
-      ((match r.r_kind with `Param -> Ir.Param | _ -> Ir.Result), r.r_name, r.r_id, (16 * top) + w_top))
+      ((match r.r_kind with `Param -> Img.Param | _ -> Img.Result), r.r_name, r.r_id, (16 * top) + w_top))
     base
 
 let place_core ?(min_period = []) (i : Jscore.Board.inst) : Core_lower.place =
@@ -57,35 +36,16 @@ let place_core ?(min_period = []) (i : Jscore.Board.inst) : Core_lower.place =
     min_period = (fun n -> List.assoc_opt n min_period);
   }
 
-let member_core (i : Jscore.Board.inst) : Jscompile.Barrel_image.member =
+let member_core (i : Jscore.Board.inst) : Img.member =
   let chans = Hashtbl.create 4 in
-  List.iter (fun (c : Co.chan) -> Hashtbl.replace chans c.c_id { Ir.chan_name = c.c_name; chan_id = c.c_id; chan_width = 16; chan_depth = c.depth; to_host = c.to_host }) i.pr.chans;
+  List.iter (fun (c : Co.chan) -> Hashtbl.replace chans c.c_id { Img.chan_name = c.c_name; chan_id = c.c_id; chan_width = 16; chan_depth = c.depth; to_host = c.to_host }) i.pr.chans;
   { m_regs = host_regs i.pr; m_chans = chans; m_pins = List.map snd i.at }
-
-(* the host interface the old process has and the core one lacks (names): the bench drives these *)
-let missing (ii : Ir.instance) (pr : Co.process) =
-  let regs = Jscompile.Barrel_image.regs_of ii.process in
-  let chans = Jscompile.Barrel_image.chans_of ii.process in
-  let has_reg n = List.exists (fun (r : Co.reg) -> r.r_name = n) pr.regs in
-  let has_chan n = List.exists (fun (c : Co.chan) -> c.c_name = n) pr.chans in
-  List.filter_map (fun (k, n, _, _) -> if k <> Ir.Var && not (has_reg n) then Some n else None) regs
-  @ Hashtbl.fold (fun _ (c : Ir.channel) acc -> if has_chan c.chan_name then acc else c.chan_name :: acc) chans []
-  @ List.filter_map (fun ((p : Ir.pin), _) -> if List.exists (fun ((q : Co.pin), _) -> q.p_name = p.pin_name) pr.pins then None else Some p.pin_name) ii.pins
-
-(* the core process is this old process's version: no host name missing *)
-let matches ii pr = missing ii pr = []
 
 type compiled = { inst : Jscompile.Barrel.inst; prog : Core_lower.program option; slots : int option; why : string; take : int option (* Window.take's lag at those slots *); abort : int option (* Window.abort's lag at those slots *) }
 
-(* the image's coder bank over the core processes it runs (package R5):
-   Ok (bank words, rows used, each code's packed version), or Error
-   naming the lines when they need more than the bank's rows *)
-let bank (prs : (Ir.instance * Co.process) list) =
-  Core_lower.bank (List.concat_map (fun ((ii : Ir.instance), pr) -> List.map (fun (p, c) -> (ii.i_name ^ "." ^ p, c)) (Core_lower.codes pr)) prs)
-
 (* [name]: the instance's, [process]: the image's process name (its code
    key: equal instances share code) *)
-let base ~board ~name ~process = { Jscompile.Barrel.board; name; process; lowered = None; error = None; a_words = 0; slots_a = None; alone_a = None; hot_a = None; roundtrip = []; unchecked = None }
+let base ~board ~name ~process = { Jscompile.Barrel.board; name; process; lowered = None; error = None; a_words = 0; slots_a = None; alone_a = None; roundtrip = []; unchecked = None }
 
 let compile_place ?packed ?share ~board ~name ~process (place : Core_lower.place) (pr : Co.process) =
   let base = base ~board ~name ~process in
@@ -122,11 +82,6 @@ let compile_place ?packed ?share ~board ~name ~process (place : Core_lower.place
             take = (match slots with Some _ -> Some r.take | None -> None);
             abort = (match slots with Some _ -> Some (max Jscore.Core.Window.abort_slack r.abort) | None -> None);
           }
-
-let compile ?min_period ?packed ?share ?copies ~board (ii : Ir.instance) (pr : Co.process) =
-  match missing ii pr with
-  | _ :: _ as l -> { inst = { (base ~board ~name:ii.i_name ~process:ii.process.p_name) with error = Some ("core: host names missing: " ^ String.concat ", " l) }; prog = None; slots = None; why = ""; take = None; abort = None }
-  | [] -> compile_place ?packed ?share ~board ~name:ii.i_name ~process:ii.process.p_name (place ?min_period ?copies ii) pr
 
 (* the word budget: past it (the program's words, less [reserve] for the
    boot and the first starts' copies), the core instances share code
@@ -185,35 +140,3 @@ let compile_board ?(min_period = fun (_ : string) -> []) (b : Jscore.Board.t) =
   let insts = List.map (fun i -> let c = one i in (c.inst, Some c)) b.insts in
   let insts = budget insts (fun k -> if err = None then Some (one ~share:true (List.nth b.insts k)) else None) in
   (List.map2 (fun i (_, c) -> (member_core i, Option.get c)) b.insts insts, (if List.for_all (( = ) 0) words then [] else words), rows)
-
-(* an old program's instances (until W10c): those [lookup] gives a core
-   process for (process, min_period) compiled from it, the others kept as
-   [old] has them; one coder bank for the image over every core process's
-   codes. Returns each instance (with its core compile, if any), the
-   bank's words (the image's [bank]) and the rows the codes use. *)
-let compile_program ~lookup ~board (ir : Ir.program) (old : Jscompile.Barrel.inst list) =
-  let cores = List.map (fun ii -> (ii, lookup ii)) ir.instances in
-  let prs = List.filter_map (fun (ii, x) -> Option.map (fun (pr, _) -> (ii, pr)) x) cores in
-  let words, rows, packed, err =
-    match bank prs with Ok (w, n, f) -> (w, n, Some f, None) | Error m -> ([], 0, None, Some ("bank: " ^ m))
-  in
-  let placed = List.map (fun ((ii : Ir.instance), pr) -> (ii.i_name, pr, placement ~copies:ir.copies ii)) prs in
-  let phn = function Ir.Ui i -> Printf.sprintf "ui%d" i | Uo i -> Printf.sprintf "uo%d" i | Uio i -> Printf.sprintf "uio%d" i in
-  let err = match wiring_error placed phn with Some m -> Some m | None -> err in
-  let insts =
-    List.map2
-      (fun (ii, x) (bi : Jscompile.Barrel.inst) ->
-        match x with
-        | None -> (bi, None)
-        | Some (pr, min_period) -> (
-            match err with
-            | Some m -> ({ bi with error = Some ("core: " ^ m); lowered = None }, None)
-            | None ->
-                let c = compile ~min_period ?packed ~copies:ir.copies ~board ii pr in
-                (c.inst, Some c)))
-      cores old
-  in
-  let insts =
-    budget insts (fun k -> match List.nth cores k with ii, Some (pr, min_period) -> Some (compile ~min_period ?packed ~share:true ~copies:ir.copies ~board ii pr) | _ -> None)
-  in
-  (insts, (if List.for_all (( = ) 0) words then [] else words), rows)

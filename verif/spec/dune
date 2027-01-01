@@ -2,9 +2,7 @@
 ; (docs/verification.md, layer 3): frame monitors (frames.ml, the one
 ; definition of each standard: the jsframes library with its tokens,
 ; frame_tok.ml) and line lemmas (lines). core_frames_main: the core
-; programs against the monitors; frames_main: the old DSL's (frames_old,
-; Frame_kit: goes with the old DSL).
-(copy_files# ../protocols/*.ml)
+; programs against the monitors (Core_frames); spec_main: all of it.
 
 (library
  (name jsframes)
@@ -14,9 +12,7 @@
  (libraries jsverif))
 
 (executables
- (names spec_main frames_main core_frames_main)
+ (names spec_main core_frames_main)
  (modules :standard \ frame_tok frames)
  (flags (:standard -warn-error -a))
- (libraries jsframes protodsl js_asic jscompile jsverif unix str protoboards jscore jscore_boards)
- (preprocess
-  (pps ppx_proto)))
+ (libraries jsframes js_asic jsverif unix str jscore jscore_boards))

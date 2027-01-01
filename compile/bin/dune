@@ -1,6 +1,0 @@
-; jsc: compile every board (dsl/boards) and print the summary.
-(executable
- (name jsc)
- (libraries protodsl js_asic jscompile protoboards)
- (preprocess
-  (pps ppx_proto)))

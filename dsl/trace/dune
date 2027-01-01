@@ -1,6 +1,4 @@
-; The trace format and its comparator (trace.ml), on its own (W10a): the
-; core-native e2e (e2e/chip.ml, play.ml, rtl.ml) uses it without the old
-; DSL; protodsl re-exports it as Protodsl.Trace (dsl/src/trace.ml) until
-; W10c.
+; The trace format and its comparator (trace.ml): the e2e (e2e/chip.ml,
+; play.ml, rtl.ml), the oracles and the TT harness use it.
 (library
  (name jstrace))

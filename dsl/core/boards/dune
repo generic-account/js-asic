@@ -7,4 +7,4 @@
 
 (library
  (name jscore_boards)
- (libraries jscore linecoder protodsl jscore_compile))
+ (libraries jscore linecoder jscore_compile))

@@ -1,6 +1,6 @@
-; How the e2e comparators (e2e/interp.ml, dsl/core/test/bench/dut/dual.ml)
-; compare each pin of a program (Trace.rule): the harness's slack per
-; line, and the clocks the chip drives under Core.Window.interval.
+; How the e2e comparator (e2e/chip.ml) compares each pin of a core board
+; (Trace.rule): the harness's slack per line, and the clocks the chip
+; drives under Core.Window.interval.
 (library
  (name e2e_rules)
- (libraries protodsl jscore))
+ (libraries jstrace jscore))
