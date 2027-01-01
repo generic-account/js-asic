@@ -58,7 +58,7 @@ let image (b : Board.t) =
             (fun (i : Board.inst) (_, (c : CB.compiled)) ->
               (match (c.inst.error, c.take) with None, Some l -> takes := (i.name, l) :: !takes | _ -> ());
               (match (c.inst.error, c.abort) with None, Some l -> aborts := (i.name, l) :: !aborts | _ -> ());
-              Option.iter (fun _ -> unchecked := i.name :: !unchecked) c.inst.unchecked;
+              Option.iter (fun w -> unchecked := (i.name ^ " (" ^ CB.unchecked_class w ^ ")") :: !unchecked) c.inst.unchecked;
               Printf.printf "  core %s (%s): words %d slots %s%s%s\n" i.name i.key c.inst.a_words
                 (match c.slots with Some k -> string_of_int k | None -> ">8")
                 (match c.inst.error with Some m -> " ERROR " ^ m | None -> "")
@@ -428,5 +428,15 @@ let report () =
       Printf.printf "%-22s %-18s %s %s\n%!" t.test t.board.b_name v d;
       Option.iter (fun oc -> Printf.fprintf oc "e2e %s %s %s %s\n%!" t.test t.board.b_name v d) out)
     (List.rev !chips);
+  (* the two lists (W5g): each UNCHECKED instance once, by board *)
+  let all = List.sort_uniq compare (List.concat_map (fun t -> List.map (fun u -> t.board.b_name ^ "/" ^ u) t.unchecked) !chips) in
+  let has w s = let n = String.length w in let rec go i = i + n <= String.length s && (String.sub s i n = w || go (i + 1)) in go 0 in
+  let refused, gaps = List.partition (has "(refused with witness)") all in
+  List.iter
+    (fun (h, l) ->
+      let line = Printf.sprintf "%s: %d%s" h (List.length l) (if l = [] then "" else " (" ^ String.concat ", " l ^ ")") in
+      print_endline line;
+      Option.iter (fun oc -> Printf.fprintf oc "e2e-list %s\n" line) out)
+    [ ("refused with witness", refused); ("tool gap (UNCHECKED)", gaps) ];
   Option.iter close_out out;
   chips := []

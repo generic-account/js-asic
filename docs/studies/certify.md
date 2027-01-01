@@ -167,6 +167,103 @@ run-time count (one path per value, 1..16); a driven word read back
 UNSUPPORTED); a word that neither drives nor reads (clocks); a lanes
 line (its read net no observable); a paused clock in Window.paused.
 
+### 2.2 r5 W11: every checked image at R5
+
+The sweep: every certificate corec -cert writes at CHIP_PKG=R5 (130
+instances), cc at 600 s each. Before: origin/dsl-v4 49fdd0a's cc
+(local, one at a time). After: r5-w11's cc (burst, GCE c2d-standard-8,
+8 at once).
+
+| | before | after |
+|---|---|---|
+| PROVED | 57 | 75 |
+| REFUTED (solver witness) | 12 | 26 |
+| UNSUPPORTED | 47 | 10 |
+| timeout (600 s) | 3 | 7 |
+| unchecked (no slot count: never certified) | 11 | 11 |
+
+Every image PROVED before is PROVED after. Newly PROVED (18): coded
+m_sender, nrzi_sender, stuff_sender, table_sender, stuff_receiver,
+manch_skipper; misc_fuzz manch_skipper, nbits_sender, nchars_sender,
+nchars_receiver, nrzi_gridder, nrzi_stuffer (29 s), hunt_receiver;
+misc_lower leader, three_sender; ps2_host_pre (7 s); spi target_reader
+(13 s); dmx512.receiver (377 s; a spurious REFUTED before). The slowest
+PROVED: dmx512.receiver 377 s, onewire_device 248 s, misc_paths.watcher
+51 s, mdio 29 s; the rest under 30 s.
+
+The rules added, each from its one definition:
+- a coded line: each cell is Linecoder.Step over Smt_comb, with the row
+  muxed by the coder state from the core's code (Linecoder.row_bits)
+  and the data bit chosen by the bit count. The word ends by
+  Port_spec.word_last, the bit count steps by Port_spec.gk_next, and a
+  fresh coder state comes from Port_spec.coder_fresh. These three are
+  now functions in Port_spec.Make, and the cycle machine's step calls
+  them too. The state after a word is carried to the next word and
+  through a cut (in the mode). `cc -selftest` (in runtest) checks the
+  cells against Linecoder.encode: 19 codes x 200 words agree;
+- a driven word on a Clock_in line: it changes at the other edge plus
+  the a hold; queued behind the word before, it starts at that word's
+  cko. A read word on a Clock_in, kept or not and repeating, reads at
+  the next sample edges;
+- hunting (hs) and resync reads: Port_spec's hunt_from, and the rsy
+  re-timing of each read (a + 1 after the one before);
+- the path condition sliced to each query's cone of variables. An
+  obligation is checked again on the whole path before it refutes
+  (CC_SLICE=0 turns slicing off);
+- widening thresholds from the program's constants: the immediates and
+  the Within deadlines, each ±1, beside the powers of 16 (CC_THR=0
+  turns them off). This is what PROVED dmx512.receiver: its Within
+  60000 had been widened to 2^14.
+
+REFUTED after (each with the solver's values for the world; replaying a
+witness through Core_interp + e2e is not automated yet, open):
+- the compiler or library against the semantics (for W5g):
+  - misc.long_timer, misc_lower.saturator, misc_lower.wider: At_t with
+    T 32800-32808 past now. The library's until_long steps 2^15 from a
+    Stamp that is later than now, so T lands outside Window.at_t;
+  - spi spi_target, spi_pair spi_target x2, spi.mode1_target,
+    ps2.keyboard_device: an abort STOP 8 cycles after now, where
+    Window.abort allows 7. core_time's abort lag does not count the
+    4-slot grid after an ON wake;
+  - coded m_receiver and nrzi_receiver, misc.fb_receiver,
+    misc_fuzz.s_receiver, eth_rx x2: a take later than Window.take, or
+    an overrun. Under rsy the world can deposit reads a + 1 apart,
+    faster than core_time's nominal grid, so the take lag core_time
+    derives is not a bound;
+- open, possibly cc's own imprecision (the mode's range for an item's
+  base is loose): "continues the item before (queued)" on can_node x2,
+  pulses.strip, ps2_host, ir_tx, misc_fuzz.s_sender; Within 4 on
+  smbus; the Clock_in queued read's next edge on i2s audio_rx and
+  misc_lower.target_reader; the word on ir_rx and fb_sender; a PABORT
+  where the core waits on dali.controller.
+
+Timeouts (600 s): sent (single yices queries take 11-55 s: linear sums
+of the phases, shift-add multiples), wiegand (modes multiplied by the
+tracker's `last` state, and every join re-runs the cut; about 490 runs
+in 120 s), biss.encoder_master, and now i2c_node x3 and i2s audio_tx.
+The last four were UNSUPPORTED before and now get past the driven word
+on a Clock_in, into path growth.
+
+UNSUPPORTED after (10): dmx512.transmitter (SFLG); eth_tx x2 (two shapes
+at one cut); hdlc rx and tx (a coded word on a Clock_in); jtag,
+misc_lower.blinker and pulses.esc_driver (a segment whose run-time length
+may be 0); misc_paths.follower (a following segment); odf_sender (a
+Put At outside Window.at).
+
+Direction (1), certificates that carry invariants, was measured on the
+three images the brief names:
+- CC_CUT=all (cut at every blocking statement) loses cfg_ok and the
+  time relations at the early cuts. It spuriously refutes uart tx/rx and
+  qspi. So cc's own abstraction cannot place cuts freely; the
+  invariants have to come from the compiler, which knows them;
+- dmx512.receiver needed only the program's constants as thresholds
+  (above);
+- wiegand and sent are not closed by cc-only changes: wiegand is mode
+  multiplication, and sent is solver hardness per query, not the
+  number of paths.
+The recommendation and the A/B are in the hand-back (invariants emitted
+by corec / core_time against cc-only precision work).
+
 ## 3. The Get's timing: Core.Window.take
 
 Push / Pop block on both sides: the host's room / word cycle is a world
@@ -219,32 +316,42 @@ derived lag: open). CC_TAKE_WINDOW and CC_HOST_LATE are deleted.
 ## 4. Mutants
 
 `bash verif/cert/mutants.sh OUT [name...]`: each patches compile/core
-(`FILE:SED`, several per mutant), recompiles its boards (uart; qspi,
-biss, i2s_slave, dmx512, mdio for some) with their certificates and runs cc (16/16
-killed at R5; ltu-cc by the schedule check):
+(`FILE:SED`, several per mutant), recompiles its boards (uart by
+default; one PROVED image that has the construct for the others, named
+as corec names them: registry program.instance) with their
+certificates, and runs cc. At R5 (W11): 17 of 18 killed; count-spill
+is undecided (cc times out on i2s audio_tx, mutated or not). A board
+name corec compiles nothing for is reported NO BOARD. Until W11 such a
+name counted as "KILLED (compiler refuses)": the old names qspi, biss,
+dmx512, mdio and i2s_slave had stopped matching, so 8 mutants were
+bogus kills.
 
-| mutant | killed by |
-|---|---|
-| narrow-drop (no mask after a write to a narrow register) | tx: the item's word |
-| in-align (IN MSB / LSB swapped) | rx: the pushed word |
-| last-flag (last flipped) | both: the item's flags |
-| out-count (OUT n + 1 bits) | both: the item's flags |
-| od-flip | both: load idle bits |
-| idle-high (High idle without idle_lvl) | tx: load idle bits |
-| ltu-cc (Ltu / Geu condition codes swapped) | the schedule check (both unchecked: the swapped require lets the port's phase be 0; was cc: the port's configuration, under the registry's assume) |
-| in-late (150 NOPs before each IN, core_time's take check off) | rx: the image's take lag 158 within Pkg.take_lag 128 (Window.take) |
-| drv-flip (DRV Low / High swapped) | qspi: put cs_n: the item's flags |
-| level-src (a Level entry read as its fired bit) | biss: WAIT on other sources than the core's |
-| abort-drop (no PABORT) | biss: the core ends with commands the ISA has not made |
-| cond-clr (the CLR of the next entry) | i2s: abort cond: the CLR of its fired bit |
-| on-drop (no ON) | i2s: structure (OUT where the core takes a result) |
-| count-spill (the spill of section 2.1 off) | i2s audio_tx: the item's word |
-| idle-level (a run-time Config's idle DRV High as Low) | dmx512 tx: DRV 0 after a Config of dmx_tx, its idle is 1 |
-| at-t-late (At_t's SETT at T + 1) | mdio: At_t: T is the core's deadline |
+| mutant | image | killed by |
+|---|---|---|
+| narrow-drop (no mask after a write to a narrow register) | uart | tx: the item's word |
+| in-align (IN MSB / LSB swapped) | uart | rx: the pushed word |
+| last-flag (last flipped) | uart | both: the item's flags |
+| out-count (OUT n + 1 bits) | uart | both: the item's flags |
+| od-flip | uart | both: load idle bits |
+| idle-high (High idle without idle_lvl) | uart | tx: load idle bits |
+| ltu-cc (Ltu / Geu condition codes swapped) | uart | the schedule check (both unchecked: the swapped require lets the port's phase be 0) |
+| in-late (150 NOPs before each IN, core_time's take check off) | uart | rx: the image's take lag 158 within Pkg.take_lag 128 (Window.take) |
+| drv-flip (DRV Low / High swapped) | qspi.flash_reader | put cs_n: the item's flags |
+| level-src (a Level entry read as its fired bit) | misc_fuzz.neg_edger | WAIT on other sources than the core's |
+| abort-drop (no PABORT) | misc_fuzz.wait_leader | structure: OUT where the core takes a result |
+| cond-clr (the CLR of the next entry) | misc_fuzz.rx1_receiver | abort cond: the CLR of its fired bit |
+| on-drop (no ON) | misc_paths.watcher | structure: WAIT on other sources than the core's |
+| count-spill (the spill of section 2.1 off) | i2s.audio_tx | undecided: cc times out (600 s) on the image |
+| idle-level (a run-time Config's idle DRV Low / High swapped) | glitch.glitcher, spi.spi_controller | DRV 1 after a Config of pulse_out, its idle is 0 |
+| at-t-late (At_t's SETT at T + 1) | mdio.mdio_controller | At_t: T is the core's deadline |
+| out-late (300 NOPs before each word's OUT, core_time's start check off) | misc_fuzz.chars_sender | put o: continues the item before (queued) |
+| coder-din (the coder's row word xor 2) | coded.m_sender, stuff_sender | put tx: the port's configuration |
 
-biss and i2s refute unmutated (Window.abort, section 2.1); their
-mutants are killed by another obligation, earlier on the path (biss in
-0.0-0.7 s against 6 s, i2s in 0.1-2.8 s against 7 s).
+out-late kills only through a queued word. An item put on an idle port
+may start at any time from now + 3 (Core.Window.start: max_int), so a
+late start from idle is the schedule check's to bound, not cc's. With
+the check off, uart tx and misc_lower.three_sender still PROVE under
+this mutant.
 
 Found on the way (fixed in compile/core): a register narrower than 16
 bits was not masked after a write (uart tx: a host word >= 256 sent its

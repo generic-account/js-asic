@@ -11,3 +11,9 @@
  (alias runtest)
  (deps certify.sh test_certify.sh)
  (action (run bash test_certify.sh)))
+
+; cc -selftest: coded words' cells (Port_spec's end rule over
+; Linecoder.Step) against Linecoder.encode
+(rule
+ (alias runtest)
+ (action (run %{exe:cc.exe} -selftest)))

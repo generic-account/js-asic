@@ -75,7 +75,23 @@ let missing (ii : Ir.instance) (pr : Co.process) =
 (* the core process is this old process's version: no host name missing *)
 let matches ii pr = missing ii pr = []
 
-type compiled = { inst : Jscompile.Barrel.inst; prog : Core_lower.program option; slots : int option; why : string; take : int option (* Window.take's lag at those slots *); abort : int option (* Window.abort's lag at those slots *) }
+type compiled = { inst : Jscompile.Barrel.inst; prog : Core_lower.program option; slots : int option; why : string; take : int option (* Window.take's lag at those slots *); abort : int option (* Window.abort's lag at those slots *); verdict : [ `Checked of int | `Refused | `Gap of string list | `None ] (* Core_time.verdict; `None: not compiled *); witness : Core_time.witness option }
+
+(* A witness as host input (the e2e's wit: bench): the transaction its
+   path starts (None: a handler's), and each param's bounds on the path
+   (its home's: a page word [off] or a register) *)
+let witness_host (pg : Core_lower.program) (w : Core_time.witness) =
+  let root = match w.steps with s :: _ -> s.w_pc | [] -> -1 in
+  let tr = List.find_map (fun (n, pc) -> if pc = root then Some n else None) pg.entries in
+  let loc h = match Scanf.sscanf_opt h "[%d]" Fun.id with Some o -> Some (1000 + o) | None -> Scanf.sscanf_opt h "r%d" Fun.id in
+  (tr, List.filter_map (fun (name, h) -> match loc h with Some l -> Option.map (fun b -> (name, b)) (List.assoc_opt l w.bounds) | None -> None) pg.homes)
+
+(* an UNCHECKED instance's list (W5g): "refused with witness" or "tool
+   gap (classes)", from its reason as compile_place words it *)
+let unchecked_class why =
+  let pre = "tool gap (" in
+  let n = String.length pre in
+  if String.length why > n && String.sub why 0 n = pre then String.sub why 0 (String.index why ')' + 1) else "refused with witness"
 
 (* the image's coder bank over the core processes it runs (package R5):
    Ok (bank words, rows used, each code's packed version), or Error
@@ -90,17 +106,22 @@ let base ~board ~name ~process = { Jscompile.Barrel.board; name; process; lowere
 let compile_place ?packed ?share ~board ~name ~process (place : Core_lower.place) (pr : Co.process) =
   let base = base ~board ~name ~process in
       match Core_lower.lower ?packed ?share place pr with
-      | exception Core_lower.Unsupported m -> { inst = { base with error = Some ("core: " ^ m) }; prog = None; slots = None; why = ""; take = None; abort = None }
+      | exception Core_lower.Unsupported m -> { inst = { base with error = Some ("core: " ^ m) }; prog = None; slots = None; why = ""; take = None; abort = None; verdict = `None; witness = None }
       | pg ->
           let slots, r = Core_time.slots pg in
           let most = if Jscompile.Barrel_image.max_slots >= 8 then 8 else 4 in
           let n = Array.length pg.ops in
           (* a miss names its pc's block (Core_lower.where) and the limit: the slots *)
+          let verdict = Core_time.verdict (slots, r) in
+          (* the reason's pc named by its block; a gap's reason is "class: pc ..." *)
+          let where m = match Scanf.sscanf_opt m "%_s@:%_[ ]pc %d:%n" (fun pc _ -> pc) with Some pc -> Some pc | None -> Scanf.sscanf_opt m "pc %d:%n" (fun pc _ -> pc) in
           let why =
             if r.ok then ""
             else
-              let w = match Scanf.sscanf_opt r.why "pc %d:%n" (fun pc _ -> pc) with Some pc -> Printf.sprintf "%s (%s)" r.why (Core_lower.where pg.labels pc) | None -> r.why in
-              Printf.sprintf "at %d slots (the most): %s" 8 w
+              let w = match where r.why with Some pc -> Printf.sprintf "%s (%s)" r.why (Core_lower.where pg.labels pc) | None -> r.why in
+              match verdict with
+              | `Gap cls -> Printf.sprintf "tool gap (%s): %s; no miss at %d slots on the paths followed" (String.concat ", " cls) w (Option.value r.fb ~default:8)
+              | _ -> Printf.sprintf "refused with witness at %d slots (the most): %s" 8 w
           in
           {
             inst =
@@ -108,12 +129,15 @@ let compile_place ?packed ?share ~board ~name ~process (place : Core_lower.place
                 lowered = Some pg.result;
                 a_words = n;
                 slots_a = slots;
-                (* past the most at the check: the image runs it at the
-                   package's most evenly spaced count (8; 4 on a 1P
-                   package, which keeps an entry empty), UNCHECKED: the
-                   image's gaps say so with the reason, corec and e2e
-                   print it, its certificate has slots none *)
-                alone_a = (match slots with None -> Some most | s -> s);
+                (* past the most at the check, UNCHECKED (the image's gaps
+                   say so with the reason, corec and e2e print it, its
+                   certificate has slots none): refused with a witness, the
+                   image runs it at the package's most evenly spaced count
+                   (8; 4 on a 1P package, which keeps an entry empty); a
+                   tool gap's at its fallback (Core_time.slots: no miss at
+                   that count on the paths followed), the image's spare
+                   entries on top *)
+                alone_a = (match slots with None -> Some (match (verdict, r.fb) with `Gap _, Some k -> min k most | _ -> most) | s -> s);
                 unchecked = (match slots with None -> Some why | Some _ -> None);
                 roundtrip = Jscompile.Barrel.roundtrip_a pg.ops };
             prog = Some pg;
@@ -121,11 +145,13 @@ let compile_place ?packed ?share ~board ~name ~process (place : Core_lower.place
             why;
             take = (match slots with Some _ -> Some r.take | None -> None);
             abort = (match slots with Some _ -> Some (max Jscore.Core.Window.abort_slack r.abort) | None -> None);
+            verdict;
+            witness = r.witness;
           }
 
 let compile ?min_period ?packed ?share ?copies ~board (ii : Ir.instance) (pr : Co.process) =
   match missing ii pr with
-  | _ :: _ as l -> { inst = { (base ~board ~name:ii.i_name ~process:ii.process.p_name) with error = Some ("core: host names missing: " ^ String.concat ", " l) }; prog = None; slots = None; why = ""; take = None; abort = None }
+  | _ :: _ as l -> { inst = { (base ~board ~name:ii.i_name ~process:ii.process.p_name) with error = Some ("core: host names missing: " ^ String.concat ", " l) }; prog = None; slots = None; why = ""; take = None; abort = None; verdict = `None; witness = None }
   | [] -> compile_place ?packed ?share ~board ~name:ii.i_name ~process:ii.process.p_name (place ?min_period ?copies ii) pr
 
 (* the word budget: past it (the program's words, less [reserve] for the
@@ -179,7 +205,7 @@ let compile_board ?(min_period = fun (_ : string) -> []) (b : Jscore.Board.t) =
   let err = match wiring_error (Jscore.Board.placed b) Jscore.Board.pin_name with Some m -> Some m | None -> err in
   let one ?share (i : Jscore.Board.inst) =
     match err with
-    | Some m -> { inst = { (base ~board ~name:i.name ~process:i.key) with error = Some ("core: " ^ m) }; prog = None; slots = None; why = ""; take = None; abort = None }
+    | Some m -> { inst = { (base ~board ~name:i.name ~process:i.key) with error = Some ("core: " ^ m) }; prog = None; slots = None; why = ""; take = None; abort = None; verdict = `None; witness = None }
     | None -> compile_place ?packed ?share ~board ~name:i.name ~process:i.key (place_core ~min_period:(min_period i.key) i) i.pr
   in
   let insts = List.map (fun i -> let c = one i in (c.inst, Some c)) b.insts in

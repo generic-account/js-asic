@@ -888,7 +888,9 @@ let rec build ?(caps = Barrel_caps.none) ?(asks = []) ?(bank = []) ?(limit = max
         Array.iteri
           (fun i (tid, ii, bi, r, entries, regs, ports, k) ->
             let k' = if k < 2 then 2 else if k < 4 then 4 else 8 in
-            if k < 8 && total () - k + k' <= max_slots && not (now_timed bi) then (
+            (* a core process the check does not pass ran at the most
+               before W5g: it is bumped whatever its delays *)
+            if k < 8 && total () - k + k' <= max_slots && (bi.Barrel.unchecked <> None || not (now_timed bi)) then (
               a.(i) <- (tid, ii, bi, r, entries, regs, ports, k');
               bumped := true))
           a
