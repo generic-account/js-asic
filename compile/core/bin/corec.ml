@@ -20,7 +20,7 @@ let sl = function Some k -> string_of_int k | None -> ">8"
    classes). From corec's own lines, so a saved run (-lists FILE) gives
    them too; a line of a run before W5g ("check at 8 slots (the most):
    why") is classed by its reason as Core_time raises it. *)
-let gap_words = [ "state budget"; "cannot follow"; "has no bound"; "a Config while"; "CALL inside"; "RET outside"; "while a repeating word runs"; "across"; "a repeating word of a run-time"; "while another port's is open"; "with an until end"; "with no read item" ]
+let gap_words = [ "state budget"; "cannot follow"; "has no bound"; "can be"; "a Config while"; "CALL inside"; "RET outside"; "while a repeating word runs"; "across"; "a repeating word of a run-time"; "while another port's is open"; "with an until end"; "with no read item" ]
 
 let contains s w = let n = String.length w in let rec go i = i + n <= String.length s && (String.sub s i n = w || go (i + 1)) in go 0
 
@@ -37,7 +37,7 @@ let classify line =
           else
             match List.find_opt (contains r) gap_words with
             | Some "state budget" -> Some (`Gap "state budget")
-            | Some w -> Some (`Gap (if List.mem w [ "cannot follow"; "has no bound" ] then "value not followed" else "form not followed"))
+            | Some w -> Some (`Gap (if List.mem w [ "cannot follow"; "has no bound"; "can be" ] then "value not followed" else "form not followed"))
             | None -> Some `Refused)
 
 let print_lists lines =

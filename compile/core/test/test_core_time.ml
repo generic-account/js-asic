@@ -179,6 +179,20 @@ let split_rate () =
                   require ~lo:200 ~hi:8190 b 0
                   @ [ Config (o, coder ~idle:Low (rate (Op (Shr, R b, K 1)) (Op (Sub, R b, Op (Shr, R b, K 1))))); Put (o, tx_word ~last:true (K 5) 4, None); End None ] } ] } ])
 
+(* W5g: a clamped phase (sd's half = max 8 clk_half: Set, then If
+   clk_half < 8 Set 8): half's bound on both ways of the If (the else
+   way learns clk_half >= 8, and half was stored from it) *)
+let clamped () =
+  let o = pin "o" in
+  proc "clamped" [ (o, `Out) ] (fun () ->
+      let c = param "c" 9 and h = var "h" 16 and v = var "v" 16 in
+      [ { tr_name = "go";
+          blocks =
+            [ { name = "go";
+                body =
+                  [ Set (h, R c); If (Op (Ltu, R c, K 8), [ Set (h, K 8) ], []); Set (v, K 3);
+                    Config (o, coder ~idle:Low (rate (R h) (R h))); Put (o, tx_word ~last:true (R v) 4, None); End None ] } ] } ])
+
 (* W5d (10): one port user a pin (Core.Wiring.shared_port): two
    processes reading one chip pin through its port are refused; a reader
    through a condition entry beside a port user is not *)
@@ -347,6 +361,7 @@ let () =
    | `Refused -> Printf.printf "ok   deadline at stamp + an 8-bit param: refused with a witness (%s)\n" r.why
    | _ -> incr fails; Printf.printf "FAIL deadline at stamp + an 8-bit param: not refused with a witness (%s)\n" r.why);
   expect "rate (b >> 1, b - (b >> 1)), b required 200..8190" (slots (split_rate ())) (Some 1);
+  expect "a clamped phase (h = c, If c < 8 h = 8)" (slots (clamped ())) (Some 1);
   expect "until read alone" (slots (gated false ())) (Some 1);
   expect "an item queued behind an until read (the gated rule): refused" (slots (gated true ())) None;
   Printf.printf "     (%s)\n" (snd (CT.slots (lower (gated true ())))).why;

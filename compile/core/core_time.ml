@@ -424,8 +424,14 @@ let bd_step s (op : B.op) =
     | B.Ld { rd; off } -> (set rd (get (1000 + off)) s.bd, (rd, 1000 + off) :: List.remove_assoc rd s.al)
     | B.St { rd; off } ->
         (* the page word's other copies are stale, and its shifts *)
-        let al = List.filter (fun (r, o) -> (o <> 1000 + off || r = rd) && match shr_of o with Some (o', _) -> o' <> 1000 + off | None -> true) s.al in
-        (set (1000 + off) (if walk rd then None else get rd) s.bd, (rd, 1000 + off) :: List.remove_assoc rd al)
+        let al = List.filter (fun (r, o) -> (o <> 1000 + off || r = rd) && r <> 1000 + off && match shr_of o with Some (o', _) -> o' <> 1000 + off | None -> true) s.al in
+        (* a page word stored from a copy of another (ST of a register
+           loaded from o'): the two are equal until either is stored, so a
+           branch bounding o' bounds it too (W5g: sd's half = clk_half,
+           then If clk_half < 8 half = 8: half's bound on both ways). Keyed
+           by 1000 + off in [al] (never a register's write) *)
+        let peq = match List.assoc_opt rd s.al with Some o' when o' >= 1000 && o' <> 1000 + off -> [ (1000 + off, o') ] | _ -> [] in
+        (set (1000 + off) (if walk rd then None else get rd) s.bd, peq @ ((rd, 1000 + off) :: List.remove_assoc rd al))
     | B.Alu { f = MOV; rd; ra; _ } when rd <> ra -> (set rd (if walk ra then None else get ra) s.bd, match List.assoc_opt ra s.al with Some o -> (rd, o) :: List.remove_assoc rd s.al | None -> List.remove_assoc rd s.al)
     | B.Alu { f = MOV; _ } -> (s.bd, s.al)
     (* the bounds an ALU op's result has from its operands' (interval
@@ -702,7 +708,7 @@ let run1 ?follow (pg : L.program) k ~roots =
                 let ti = Option.get x.ti in
                 let adj = Option.get (if reg = 1 then fst ti.rt else snd ti.rt) in
                 let lo = match List.assoc_opt r s.bd with Some (lo, _) -> lo - adj | None -> (gap "value not followed" (Printf.sprintf "pc %d: port %d's run-time phase %s (r%d) has no bound (require its range: Lib.require)" s.pc p (if reg = 1 then "a" else "b") r)) in
-                if lo < 1 then raise (Miss (Printf.sprintf "pc %d: port %d's run-time phase %s can be %d (require at least 1: Lib.require)" s.pc p (if reg = 1 then "a" else "b") lo));
+                if lo < 1 then (gap "value not followed" (Printf.sprintf "pc %d: port %d's run-time phase %s can be %d (require at least 1: Lib.require)" s.pc p (if reg = 1 then "a" else "b") lo));
                 let a = if reg = 1 then lo else ti.sample and b = if reg = 2 then lo else (ti.p_top / ti.cpb) - ti.sample in
                 next (set_port s p { x with ti = Some { ti with sample = a; p_top = ti.cpb * (a + b) } })
             | _ -> next s)
