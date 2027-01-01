@@ -4,11 +4,9 @@
    results status ocr cid rca (32-, 120-bit values as Core.Host words),
    FIFO block_data, pins clk cmd dat0, transactions init / read_block /
    any_command; fail codes as the old sd_error (No_response 0 ..
-   Data_end_bit 9), and Bad_clk_half 10 (W5g: clk_half below 8).
+   Data_end_bit 9).
 
-   CLK is ours: a clock out of half = clk_half cycles a phase (at least
-   8: Lib.require, so the schedule check and cc know the phase's range;
-   the old program took max 8 clk_half), read
+   CLK is ours: a clock out of half = max 8 clk_half cycles a phase, read
    at the rise, changed at the fall (6.6). Two data ports clock it in turn
    (bchip's shared clock): CMD's (tx and rx, hunting a response's start
    bit), and CLK's own port reading DAT0 (a ui pin: no clock out of its
@@ -25,7 +23,7 @@ open Core
 open Lib
 
 let no_response = 0 and bad_response = 1 and response_crc = 2 and card_error = 3 and unusable_card = 4
-let not_ready = 5 and busy_timeout = 6 and read_timeout = 7 and data_crc = 8 and data_end_bit = 9 and bad_clk_half = 10
+let not_ready = 5 and busy_timeout = 6 and read_timeout = 7 and data_crc = 8 and data_end_bit = 9
 
 let crc7 = { width = 7; poly = 0x09; lsb = false }
 let crc16 = { width = 16; poly = 0x1021; lsb = false }
@@ -67,8 +65,8 @@ let sd_host () =
       let rx ?last p k = Put (p, word ?last ~drive:false ~read:true (K 0) k, None) in
       let fail e = [ End (Some e) ] in
       let ne a b = Op (Ne, a, b) in
-      (* the half phase, at least 8 cycles (required); the ports' timing from it *)
-      let setup = require ~lo:8 clk_half bad_clk_half @ [ Set (half, R clk_half); Config (cmd, cmd_c); Config (clk, dat_c) ] in
+      (* the half phase, at least 8 cycles; the ports' timing from it *)
+      let setup = [ Set (half, R clk_half); If (Op (Ltu, R clk_half, K 8), [ Set (half, K 8) ], []); Config (cmd, cmd_c); Config (clk, dat_c) ] in
       (* ---- a command (4.7.2): 8 clocks CMD released (N_CC / N_RC), then
          0 1 index(6) argument(32) CRC7 1; the argument in a1 (31..16),
          a0 (15..0) *)
